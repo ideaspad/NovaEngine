@@ -93,6 +93,7 @@ struct VfxOutputBindingOverride {
     uint32_t emitterIndex = 0u;
     uint32_t outputIndex = 0u;
     vfx::OutputConfig config{};
+    vfx::VfxKey textureKey{};
 };
 
 // Descriptor for transactional device-rebuild resolution of one output slot.
@@ -154,6 +155,10 @@ public:
                                             const VfxOutputDeviceResolver& resolver) noexcept;
 
     [[nodiscard]] Result<void> CommitRebuildAtFrameBoundary(vfx::VfxSystem* vfxSystem = nullptr) noexcept;
+
+    // Same-device replacement only. The candidate upload has already succeeded.
+    // A new device always stages a full rebuild from the original keys.
+    void RebindTexture(StringView key, rhi::TextureHandle texture) noexcept;
 
     [[nodiscard]] const vfx::OutputConfig* FindBinding(uint32_t instanceGeneration, uint32_t emitterIndex,
                                                        uint32_t outputIndex,
@@ -268,6 +273,9 @@ struct VfxCanvasExtractionContext {
     uint32_t computeForceGpuRejectedCount = 0u;
     uint64_t computeStateUploadBytes = 0u;
     vfx::compute::ComputeExclusionReason lastComputeExclusion = vfx::compute::ComputeExclusionReason::None;
+
+    // An offscreen world camera must not duplicate screen-space output.
+    bool worldOutputsOnly = false;
 
     [[nodiscard]] uint64_t TotalUploadBytes() const noexcept {
         return quadUploadBytes + trailVertexUploadBytes + trailIndexUploadBytes + analyticBirthUploadBytes +

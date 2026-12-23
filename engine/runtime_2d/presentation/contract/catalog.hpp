@@ -1441,7 +1441,6 @@ static_assert(std::is_standard_layout_v<Nef1Header>);
     uint32_t emitterIds[kNef1MaxNodes]{};
     uint16_t nodeGroup[kNef1MaxNodes]{};
     uint32_t nodeMaxParticles[kNef1MaxNodes]{};
-    uint8_t nodeFeatures[kNef1MaxNodes]{};
     uint32_t nodeNeeds[kNef1MaxNodes]{};
     uint16_t groupMemberMask[kNef1MaxNodes]{};
     uint32_t groupMinEmitter[kNef1MaxNodes]{};
@@ -1507,7 +1506,6 @@ static_assert(std::is_standard_layout_v<Nef1Header>);
         emitterIds[i] = emitterId;
         nodeGroup[i] = grpRow;
         nodeMaxParticles[i] = maxP;
-        nodeFeatures[i] = feat;
         nodeNeeds[i] = needs;
         if (!CheckedAddU32(sumAlive, maxP, sumAlive) ||
             !CheckedAddU32(groupAliveSum[grpRow], maxP, groupAliveSum[grpRow])) {

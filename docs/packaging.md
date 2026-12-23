@@ -33,6 +33,47 @@
 - iOS 按 [ADR-0031](adr/0031-ios-metal-baseline.md) 从 Xcode 27 起，arm64 基线包部署到 iOS / iPadOS 15.0，基础 MSL 2.4。分别校验 Xcode 产品版本、精确 build 和 iPhoneOS SDK。锁清单、目标三元组、编译及链接参数、预热清单、NVSH v2、真实 MTLB、应用 Info.plist 与 Mach-O 的部署目标须一致。低于 15.0、错平台或版本不符时拒绝，不发布半成品。按 [N03 计划](../specs/metal-plan.md)补齐检查，按 [iOS 运行壳说明](../shells/ios/README.md) 在 Mac 上签发与验证。
 - 受控导出另以 `--toolchain-lock`、`--toolchain-sha256`、`--toolchain-inventory` 传入已复核的工具链锁、批准摘要和实装清单。缺锁的开发候选保留 `unlocked_candidate` 标记。即使内容验签通过，仍需独立核验编译环境、平台签发、真机运行及发布条件。
 
+**原生锁与交接。** Windows 与 Android 的已锁导出必须将同一组三个参数传给 `build_native.py`。不允许省略其中一项，也不能给未锁包事后补锁。源树或依赖更新后，应重新核对并批准锁，从导出开始重建。受控构建使用锁内 `cmake`、`ninja`、编译器和链接器绝对位置，核对 `dascript`、`rmlui` 源树。Android 另登记 `tools.clangxx`、`sdk.components.android.toolchain.cmake`。Vulkan 的 `dependencies.vma` 指向 `vk_mem_alloc.h`。Windows 使用 `cl` 和 `link`。清理外部编译选项覆盖后再运行。构建器在配置前、配置后及编译后重新测量锁内输入，并核对 CMake 缓存中的工具与指定参数。命令、源树、缓存、编译数据库和二进制摘要随 `native_build.json` 交接。候选模式的 `releaseApproved` 始终为假。锁只覆盖登记的文件与参数，操作系统、驱动、平台签发和安装后的运行仍须独立复核。
+
+Android 的已锁导出或启用官方 Spine 的导出还需向 `shells/android/package_game.py` 传入 `--native-build` 指向上述回执。打包记录 `audit.json` 的 `binarySha256` 对应编译输出，`shellSha256` 对应去符号后最终进入 APK 的库。按包名核对 `archives` 中的 APK 摘要。iOS 使用独立的 Mac 验证路径。
+
+Android 的 Activity、JNI 桥、打包器须来自同一快照。输入法使用 `textGeneration`、`textCaret`、`editOperation` 三个方法。保留旧 `editing`、`text` 或布尔返回的 `attach` 时，从相同快照重新导出、编译和打包。打包器同时核对 Java 方法签名和最终动态库导出的符号。
+
+**表现接入。** 编译及原生生成输入必须显式给出符合 `[A-Za-z0-9_-]{1,47}` 的 `gameId`。Android 和 iOS 在 `native::Ready` 中装配内嵌目录、有效载荷和项目材质，并传递 Spine、Compute 与 `Auto`、`CpuOnly`、`ForceGpu` 选路。Windows 在 Ready 之后独立核对外部清单并装配。启用能力与通过验收分开记录。工程及导出摘要的 `liveComputeHardwareVerified`、`claimOfficialVendorV15Pass` 只能为假，旧工程删除 `hardwareCaptureSha256` 及自报的通过声明并重新导出。
+
+原生生成器在 `native::Prepare` 填充只读的 `ProjectConfig.initialProjectTextures`。初始化期间借用嵌入的 PNG，运行时在脚本首次 `on_reset` 前解码并注册，`native::Ready` 不重复上传。图集清单最多 64 张纹理，纹理 ID 非零且唯一，宽高均为 1 至 4096，单张 PNG 上限 32 MiB。缺图、尺寸不符或解码失败应修复源资源，禁止跳过检查。该字段改变了配置布局，旧导出须重新生成，应用壳、运行时和 RHI 一并从同代源码重编。
+
+图集清单由 `runtime2d.atlasManifestJson` 指向。每张纹理可提供 `tiles`，例如 `[{"index":7,"x":24,"y":0,"w":40,"h":32}]`。省略或使用空数组时按整图处理。每页最多 4096 项，按唯一的 32 位无符号索引查找，矩形以左上角为原点。归一化端点须与像素矩形吻合。[导出器](../tools/project_builder/nova_builder/atlas_tiles.py)逐项校验。请同时更新 Web 页面、宿主、WASM 和内容。原生的 `InitialProjectTexturePng` 增加了借用的切片表，须用同一版头文件重建。详见[重导与兼容说明](./rfc/0019-runtime-transactions.md#项目-png-图集索引)。
+
+首次重置也可以打开项目窗口。`ProjectConfig.initialProjectUiFiles` 同步提供嵌入的 RML 和 RCSS。使用 UTF-8、以正斜杠分隔的项目相对路径，路径最多 127 字节，扩展名为 `.rml` 或 `.rcss`。文件内容须为非空 UTF-8 且不含 NUL。旧模板在 `Ready` 中注册界面文件，首次重置可能报告样式表缺失。迁移时将模板和运行时一同更新。
+
+**语言表和回退。** 项目的 `locales` 将规范语言标签映射到 `requiredProjectFiles` 中的 CSV 文件。标签使用小写的两至三字母语言、可选的首字母大写四字母脚本、可选的大写两字母或三位数字地区，如 `zh-Hant`、`de-DE`。三种固定覆盖和扩展表合计最多 16 张，每张不超过 16 MiB。Nano AOT 将全部语言表的键取并集，每个键按最长翻译预留空间，最多 256 个不同键。
+
+可用 `runtime2d.localeFallbackGraphJson` 指向已登记的 JSON 依赖。文件使用 `schemaVersion=1`，`locales` 必须与导出器解析的标签和路径完全一致，`defaultLocale` 必须存在。`fallbackEdges` 是按优先顺序排列的 `{"from":"zh-Hant","to":"zh-Hans"}` 对象数组。每个节点最多八条出边，单个起点所有可达语言含自身至多九种。未登记的端点、重复边和环均拒绝。非空图完整替换默认规则。未提供图或数组为空时，Web 和原生均由运行时建立项目默认链。
+
+显式 `runtime2d.initialLocale` 优先，否则选图内 `defaultLocale`，无图则沿用 `zh-Hans`。有语言表时必须登记所选语言。无表应用可使用空根表。导出器生成的 `runtime2d.localeFallbacks` 随启动清单交付，勿在源项目中手填该字段。
+
+**Spine 准入。** 原生运行包中 `presentationProfile.spine.required` 或 `officialVendorAdmitted` 任一为真时，必须显式启用 Spine 并提供非空目录。三端都将该条件传给挂载选项 `requireOfficialSpineVendor`，由运行时检查实际官方桥。纯模板可留给接入方继续配置，只有经实际装配、播放及独立验收的包才能作为 V15 证据。
+
+Windows 与 Android 的官方包须同时有签名的 `officialVendorAdmitted=true`、`OfficialSpineCpp42` 模式、4.2.x 版本和 Spine 许可声明。向 `build_native.py` 传 `--spine-vendor-dir` 指向与 [P03 准入](../engine/extension/spine/private/spine_vendor_42_admission.hpp) 相符的完整仓库根。保持上游字节原样，关闭检出时的换行转换。构建器在配置前后和编译后校验 `LICENSE`、`spine-cpp/spine-cpp` 源树及实际配置的目录和开关，生成回执记录提交号、源码与许可摘要。未声明官方准入的包不接受供应商目录，编译默认关闭 Spine。
+
+启用官方 Spine 且交付原生目录时，三种原生目标统一按工具链锁复核厂商检出。iOS 归档根据签名清单显式设置 `NOVA_ENABLE_SPINE` 和 `NOVA_SPINE_VENDOR_DIR`，关闭时清空路径。启用时从实装清单取目录，配置、归档和导出后各复核一次。旧归档需重新构建并按 [iOS 归档说明](../shells/ios/README.md#官方骨架扩展)复核。
+
+WebGL2 的解释执行和 Nano AOT 档用 `nova_build.py export --target web --compile-native`。启用官方实现时增加 `--spine-vendor-dir` 和既有的签名参数。必需或已准入均须满足上文的官方声明、4.2.x 版本、许可证和 P03 输入校验。若配置了工具链锁，实装清单必须指向同一已验证检出。编译的官方包在签名清单的 `webSpineVendor` 中记录提交、源码和许可摘要。只交付编译产物，不复制本地检出。关闭档传入供应商目录、纯模板传入目录、要求官方实现却缺少准入或真实链接证据都会失败。旧版带官方声明的 Web 编译包需同版重导，旧模板可保留为配置参考。挂载成功不等于独立 V15 验收。
+
+受控导出的实装清单还要登记 `dependencies.spine-cpp`。其 `path` 指向上述根下的 `spine-cpp/spine-cpp`，`origin` 填上游来源，`version` 填 `0cc0803ea7003a51a1939b87262c8bedb4986494`。由锁工具测量目录，独立复核后重导。开发候选的官方源码核对不代表整套工具链获批，也不能代替产品许可审查。
+
+**P24 同制品硬件回读。** [复核入口](../tests/presentation/P24/verify.py) 的 `--v01-evidence` 单独使用时只检查 V01 记录。独立 D3D12 专项目标单列结果。复核正式游戏帧时，同时传入 `--v01-archive` 指向帧回执、`--v01-reviewed-sha256` 指向独立复核人事先确认的回执原始字节摘要、`--v01-game-manifest` 指向已签名的最终清单。复核人与采集方分离。摘要不得从本次待检材料自行推导后作为批准输入。
+
+| 回执或附件 | 核对内容 |
+| --- | --- |
+| 帧回执 | `schemaVersion=1`、`scope=runtime-2d-game`、`gameId`、`toolchainLockSha256`，另附下列文件摘要和帧身份 |
+| `n04.json`、`native_build.json`、`game.bin` | 对应 `n04Sha256`、`nativeBuildSha256`、`binarySha256`。按 N04 目标公钥摘要复核签名和 `manifestSha256`。Android 的 `game.bin` 对应已去符号库，另附 `audit.json`、实际 APK 及 `androidAuditSha256`、`apk`、`apkSha256` |
+| V01 记录与 `frame.json` | 对应 `hardwareCaptureSha256` 和 `frameSha256`。帧回执与这两份记录共享 `revision`（编译输入源树 SHA-256）、`batch_id`、`device`、`driver`、`worldPlayDeviceGeneration`、`resourceId`、`buildId`、`manifestSha256`、`binarySha256`、`target`、`backend`、`frame`、`submitId`、`stateSha256`、`pixelsSha256` |
+| `state.bin`、`pixels.rgba` | 非空状态与实际 RGBA 回读，尺寸取 `frame.json` 的 `width` 和 `height`。同一资源的 `events` 列表按 `op` 记录 `dispatch`、`storageBarrier`、`drawInstanced` 或 `drawIndexedIndirect`，每项携带 `resourceId` |
+
+缺少同制品回执时保持未验。提交不完整、跨批次、重封装错配或回读缺失均失败。通过只限该帧和制品，不能替代完整游戏画面评估、N04 或发布审批。格式定义与反例见[回读工具](../tools/project_builder/nova_builder/hardware_evidence.py)和[合成测试](../tools/project_builder/test_hardware_evidence.py)。
+
 生成目录与项目源码分开维护。模板定制通过 `--overlay` 指向允许覆盖的文件，手工修改应保留在源工程中，成功发布时交付目录会被替换。
 
 ---
@@ -86,7 +127,7 @@ CLI 成功返回的 JSON 与 `build-manifest.json` 共用 `delivery` 和 `smokeR
 
 ### 25 实施决定
 
-**当前实现**　[构建器](../tools/project_builder/nova_builder/pipeline.py)在第 3 阶段冻结输入，第 4 阶段才合并两处 `simulationMode`。两处都缺时会选择 `default-sandbox`，未指定脚本入口时还可能选中字典序首个 `.das`。[模块解析器](../tools/project_builder/nova_builder/profiles.py)已处理必需依赖、冲突和环。`buildId` 只取输入摘要前 16 个十六进制字符，生成时未纳入实际模板、工具链字节和是否编译。只改 Web 模板或将模板导出改为编译导出，就可能得到同一 ID 下的不同制品。现有三类文件摘要见 [manifest.py](../tools/project_builder/nova_builder/manifest.py)。
+**当前实现**　[构建器](../tools/project_builder/nova_builder/pipeline.py)要求 Runtime2D 工程明确指定脚本驱动和入口，检查两处声明冲突及必需文件。第 3 阶段以项目、入口、源码、实际模板、目标、编译模式和可选工具链锁等生成 `buildId`。短 ID 只取摘要前 16 个十六进制字符。未锁候选无法据此证明编译环境一致。最终身份另核完整清单及[三类文件摘要](../tools/project_builder/nova_builder/manifest.py)。[模块解析器](../tools/project_builder/nova_builder/profiles.py)处理必需依赖、冲突和环。
 
 **配置与迁移决定**　按[游戏职责边界](architecture/GAME_BOUNDARY.md)，第 1 阶段读取一次 `nova.project.json`，拒绝重名键，分别校验命令行和工程中的运行模式。Web 的 `runtimeMode` 可缺省为 `runtime-2d`，玩法驱动必须显式声明。下表用于后续修改构建器、[宿主](../templates/web/runtime2d_host.js.tmpl)和 [Runtime2D](../engine/runtime_2d/runtime_app.cpp)，当前代码尚未全部执行这些检查。
 
@@ -110,6 +151,8 @@ CLI 成功返回的 JSON 与 `build-manifest.json` 共用 `delivery` 和 `smokeR
 4. **区分安装中断与交付后回退。** 离线导出沿用同盘、单写、独立暂存。现有[发布回归](../scripts/test_publish_recovery.py)覆盖旧目录改名后进程退出、重试再次失败、安装成功后中断和日志目录重叠。仅有备份时，下次有效导出先恢复原路径，恢复失败保留备份。新旧目录并存时以已安装目录为准。两次改名之间路径可能暂时不可读。日志目录与成品、备份和暂存树必须互不包含。
 
    安装所需空间计入旧包、候选包、构建中间产物和缓存，空间不足时停止安装。提交成功会清理临时备份，同代候选交付后冷启失败时按 §6 核对原活动制品的完整性和安全下限，可用时恢复原活动集合并复测首击。无同代有效制品时停止启动，从源修复重建。[本地原子恢复回归](../scripts/test_publish_recovery.py)覆盖发布中断与目录重叠，不能据此推断物理断电恢复。
+
+   提交前再次比对目标模板摘要，核对原生输入副本的完整文件集与每件摘要。生成目录必须未被占用，阶段日志使用专用目录。导出遇到可捕获的异常时，撤销本轮生成目录和日志替换，移除未发布的暂存清单，保留脱敏诊断。若日志恢复也遇到占用，按 `auxiliary_restore_failed` 指出的路径查找原日志，解除占用后再恢复。跨卷生成目录、日志和包无法在单次改名中同时提交。进程被强制终止后须核对正式目录、备份和生成输入的签名关联，不能直接引用暂存包。若两次改名之间中断且生成目录已落盘，重试会在目标、项目、锁与路径检查通过后先恢复旧包，再以 `invalid_native_package_dir` 拒绝覆盖已有生成目录。保留该目录供核对，换用未占用的 `--native-package-dir` 和独立日志目录重新导出。恢复旧包时应使用与之匹配的旧生成输入。
 
 ### 3.1 9 阶段本地构建流水线
 
@@ -137,6 +180,48 @@ python -B tools/project_builder/nova_build.py validate --manifest ./dist/web-pla
 `validate` 检查清单和文件。对同一目标的两次独立构建，可用 `diff-build --base <旧清单> --new <新清单>` 比较。正式游戏验收另见 [GAME-01 与 GAME-02](../specs/006-m5/work.md)。
 
 子进程按参数列表调用，失败保留脱敏日志。增量缓存按本章实施决定逐节点验证。
+
+#### 单发射器预检与迁移
+
+[RFC-0019](rfc/0019-runtime-transactions.md) 覆盖 Web 两档及 Windows、Android、iOS 原生导出。项目顶层或 `runtime2d.vfxJson` 指定的文件须登记在 `requiredProjectFiles` 中。第 4 阶段将实际入包字节交给同版 P12 主机工具的 `validate-emitter` 子命令，复用运行时 High 档单发射器解析器并核对源摘要。未使用 `vfxJson` 的项目不因这项检查新增依赖。原有表现目录 Effect 的烘焙依赖照旧。
+
+在仓库根目录使用已配置 MSVC、CMake、Ninja 和 Python 的开发者 PowerShell。将 `$Project` 设为游戏工程目录，`$Work` 设为仓外独立工作目录。同一版本的主机工具可复用。以下命令导出 Web 解释器模板。
+
+```powershell
+cmake -S tests/presentation/P12 -B "$Work/p12" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build "$Work/p12" --target nova_vfx_cook_cli --parallel 1
+$Cook = "$Work/p12/vfx/nova_vfx_cook_cli.exe"
+python -B tools/project_builder/nova_build.py export --project "$Project" --target web --profile release-2d-web-source --runtime-mode runtime-2d --out "$Work/web" --effect-compiler "$Cook"
+```
+
+也可在当前会话设置 `$env:NOVA_VFX_COOK_CLI = $Cook` 并省略参数。显式参数优先。旧版工具缺少该子命令时应从同版源码重建。工具缺失、命令失败、回执不匹配或数据无效均会中止导出，保留上一次成功的包。受控工具链和发布审批仍按原流程执行。
+
+- `vfxJson` 对应 schema 1 的单发射器。补齐 `lifetimeMin` 和 `lifetimeMax`，尺寸要写为二维数组，例如 `"initialSizeMin": [4, 4]` 和 `"initialSizeMax": [9, 9]`。schema 2 的单节点和多节点效果均通过 `presentationCatalog` 登记 Effect 及其依赖，沿用 NEF1 烘焙。
+- 顶层或 `outputs[]` 的非空 `textureKey` 最多 63 个 UTF-8 字节。可用 `particle`、`white`、`trail`、`sprite` 及对应的 `tex/` 前缀形式，也可使用图集中唯一指向一个纹理 ID 的原始 PNG 路径。仅登记 PNG 依赖不足以建立映射。保留原始路径的大小写和目录，不使用导出包中的 `content/` 前缀。顶层简写与 `outputs[]` 不能混用。
+- 原生 `InitialProjectTexturePng` 末尾新增借用的 `assetPath`，配置与素材无需重写。升级时重新生成原生输入并用同版头文件重编运行时与应用壳。已发布的旧包保持原样。解析通过后仍需在目标平台核验真实资源和渲染。
+
+### 3.1.1 在导出前检查实际入口脚本
+
+在项目的 `nova.project.json` 中填写 `simulationMode` 为 `script-driven`，把相对入口写入 `entryScript` 和 `requiredProjectFiles`。检查命令和导出器共用入口及依赖解析。使用已初始化的 Emscripten、Node、CMake、Ninja 及工程锁定的 daScript 源码和两个 WASM 归档。以下 PowerShell 命令在引擎根目录执行。`$Work` 为仓外工作目录，`$Project` 指向可信项目目录。两个环境变量分别指向 daScript 检出和包含 libnova_das_full.a 与 libnova_das_uriparser.a 的目录。
+
+```powershell
+emcmake cmake -S engine/runtime_2d -B "$Work/check" -G Ninja -DCMAKE_BUILD_TYPE=Release -DNOVA_BUILD_RUNTIME_2D_TESTS=OFF -DNOVA_RUNTIME_2D_ENABLE_UI=OFF -DNOVA_RUNTIME_2D_ENABLE_DASCRIPT=ON "-DDASCRIPT_DIR=$env:DASCRIPT_DIR" "-DNOVA_DAS_ARCHIVE_DIR=$env:NOVA_DAS_ARCHIVE_DIR"
+cmake --build "$Work/check" --target nova_check_script --parallel 2
+python -B tools/project_builder/nova_build.py check-script --project "$Project" --runner "$Work/check/bin/nova_check_script.js"
+```
+
+首次构建之后，仅修改项目脚本时重复最后一条即可。输出 JSON 包含相对路径、真实输入的 SHA-256、原始诊断和可用的行列。退出码 0 表示解释器加载和绑定成功，1 表示脚本编译或绑定失败，2 表示项目、环境、进程或输入变化。结果为 `source_changed` 时重新运行。检查器在独立进程加载源码，可能执行模块初始化，只传入可信源码和自行构建的工具。它不推进游戏，不检查 Nano 转换或画面。可用 `tests/authoring/fixture_project` 试编译，该夹具的 ID 和布局不适用于直接发行 Web 游戏。
+
+需要运行预览时，在完整项目的解释档导出命令上加 `--compile-native`，保留项目必需的签名、特效与 Spine 输入。只在本地回环地址提供导出目录的 HTTP 服务。页面就绪后等待 `globalThis.__novaRuntime2DReady` 返回成功，再调用 `globalThis.__novaRuntime2D.tryReload(name, dasSource)`，两个参数分别是相对入口名和新源码文本。检查 `ok`、`lastError` 与 `snapshot` 并实际推进下一步。不要修改已签名的发行包。Nano AOT 静态包需要重生成和构建。参见[解释档热更回归](../tests/reload_dascript/verify_web_reload.py)。
+
+### 3.1.2 用 P0 示例确认第一步交互
+
+[示例脚本](../tests/fixtures/p0_hud/p0_hud_world_rules.das)与同目录的 [HUD](../tests/fixtures/p0_hud/default_hud.rml) 和 [样式](../tests/fixtures/p0_hud/default_hud.rcss) 用于验证已启用 UI 的脚本世界。将两份界面文件挂载到 `ui/default_hud.rml` 和 `ui/default_hud.rcss`。把移动映射到 `Axis2D` 动作 ID 1。字段 ID 1、2、3 分别保存 i64 分数、i64 波次和 bool 存活标记。
+
+- 首次点击 **Action** 前，调用 `LoadVfxEmitterJson` 加载一个发射器。单独演示也可显式启用 `enableCompatibilityEmitter`。缺省发射器不存在时，事件会在下一固定步被拒绝。
+- 切换 **Language** 前，注册 `zh-Hans` 与 `en-US` 两张语言表。检查运行时的当前语言。该示例用固定英文标注按钮，未注册目标语言会导致切换失败。
+
+首帧应显示 `Nova2D P0 HUD`、关卡 1、分数 0 与 `READY`。连续点击两次 **Action**，分数应为 20。切换两次语言后仍为 20。点击 **Restart** 后分数归零，再点一次 **Action** 应为 10。按下移动键应改变角色位置，松开后停止。
 
 ### 3.2 正式导出验收（PKG-05、EXPORT-10）
 
@@ -236,7 +321,8 @@ Web 与 Android GLES3 分别选择各自的 ESSL 档，Android Vulkan 选择 SPI
    - **准备**。下载前先验证清单的签名、目标、版本和大小上限，下载后再核对实际字节与摘要。在独立目录准备候选 Manifest 与依赖闭包。限制同时驻留的旧版、候选、解码缓存和临时文件。活动记录绑定内容摘要、安全版本与提交代次（存档配对已按 [ADR-0016](./adr/0016-drop-save.md) 移出）。
    - **试运行**。在隔离 World 启动并验证脚本绑定、首场景与必要 UI。试运行禁止真实支付、发奖、云写入或覆盖活动内容。失败释放候选，旧内容仍须可运行。
    - **发布**。在安全点通过原子替换提交完整的内容版本记录，按宿主实际确认级别报告。确认后才放开活动切换。旧资源等 GPU 围栏与读者退出再释放。提交结果不明时先核对活动摘要，再决定继续或回退。
-   - **恢复**。试运行前标记候选和启动批次，达成健康条件后清除。按 Profile 登记连续失败阈值。残留标记仅代表异常中断，见[诊断](./diagnostics.md)。自动恢复先校验签名、吊销与可信最低安全版本（MinSecurityVersion）。候选的 Manifest 无权降低既有安全下限。若旧版本被吊销，进入修复界面，禁止自动切回不安全版本。无可信单调存储时明确离线防回滚能力的局限。
+   - [配对提交模型](../engine/packaging/paired_commit.hpp)用预期提交代次区分相同内容的多次安装。写凭据前断电继续旧批次，写凭据后按实际落盘记录校验并切换槽。未知代次不确认成功，代次耗尽时禁止启动新批次。此次追加字段改变试运行标记与内存存储的布局，需重编直接使用方，未改变配对记录和正式包格式。内存故障模型只验证状态转换。
+- **恢复**。试运行前标记候选和启动批次，达成健康条件后清除。按 Profile 登记连续失败阈值。残留标记仅代表异常中断，见[诊断](./diagnostics.md)。自动恢复先校验签名、吊销与可信最低安全版本（MinSecurityVersion）。候选的 Manifest 无权降低既有安全下限。若旧版本被吊销，进入修复界面，禁止自动切回不安全版本。无可信单调存储时明确离线防回滚能力的局限。
    - **验证**。在下载、校验、健康检查与切换提交前后分别注入中断，预期恢复完整旧版或完整候选版。另验旧版已吊销、空间耗尽、签名错误与健康检查超时。记录更新失败和恢复结果两项。灰度策略归外部发布服务，引擎不存发布私钥。
 
 ---

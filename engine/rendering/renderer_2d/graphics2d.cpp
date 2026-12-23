@@ -33,11 +33,6 @@ namespace {
     return next;
 }
 
-[[nodiscard]] uint64_t HashEntityUUID(EntityUUID uuid) noexcept {
-    const uint64_t words[2] = {uuid.high, uuid.low};
-    return Hash64(words, sizeof(words), UINT64_C(0x454E5432));
-}
-
 [[nodiscard]] ClipState2D IntersectClipStates(const ClipState2D& parent, const ClipState2D& child) noexcept {
     ClipState2D out;
     if (parent.empty || child.empty || parent.rect.width == 0u || parent.rect.height == 0u ||
@@ -192,63 +187,6 @@ bool IsBoundsVisible2D(const Rect2& worldBounds, const ViewBounds2D& view) noexc
         }
     }
     return true;
-}
-
-Result<void> FrozenScene2DSnapshot::ExtractFromScene(const SceneWorld& world, Span<const SceneSpriteBinding> bindings,
-                                                     AllocatorContext allocator, ClockSource clock) noexcept {
-    if (!allocator.IsValid()) {
-        return Result<void>::Failure(MakeGraphicsError(ErrorCode::InvalidArgument, "invalid allocator for extract", 1));
-    }
-    const uint64_t startNs = clock.IsAvailable() ? clock.NowNs() : 0u;
-    Array<FrozenSpriteRecord> records(allocator);
-    if (!bindings.IsEmpty() && !records.Reserve(bindings.Size())) {
-        return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfMemory, "frozen snapshot reserve failed", 2));
-    }
-
-    for (size_t i = 0; i < bindings.Size(); ++i) {
-        const SceneSpriteBinding& binding = bindings[i];
-        if (!binding.visual.visible) {
-            continue;
-        }
-        if (!world.Entities().IsAlive(binding.entity) || world.Entities().Pending(binding.entity)) {
-            continue;
-        }
-        const HierarchyComponent* node = world.Tree().Get(binding.entity);
-        if (node == nullptr) {
-            continue;
-        }
-        const EntityUUID uuid = world.Id(binding.entity);
-        if (!uuid.Valid()) {
-            continue;
-        }
-        FrozenSpriteRecord rec;
-        rec.entityId = uuid;
-        rec.entityStableId = HashEntityUUID(uuid);
-        rec.stableOrder = binding.stableOrder != 0u ? binding.stableOrder : binding.entity.raw;
-        rec.worldTransform = node->worldMatrix;
-        rec.visual = binding.visual;
-
-        const Vec2 origin(-binding.visual.pivot.x * binding.visual.size.x,
-                          -binding.visual.pivot.y * binding.visual.size.y);
-        const Rect2 localRect(origin, binding.visual.size);
-        rec.worldBounds = ComputeTransformedRectBounds2D(rec.worldTransform, localRect);
-
-        if (!records.TryPushBack(rec)) {
-            return Result<void>::Failure(
-                MakeGraphicsError(ErrorCode::OutOfCapacity, "frozen snapshot push failed", 3));
-        }
-    }
-
-    m_records = std::move(records);
-    m_sourceWorldKey = world.Key();
-    m_lastExtractCopyBytes = static_cast<uint64_t>(m_records.Size()) * sizeof(FrozenSpriteRecord);
-    if (clock.IsAvailable()) {
-        const uint64_t endNs = clock.NowNs();
-        m_lastExtractTimeNs = OptionalMetric<uint64_t>::Available(endNs >= startNs ? endNs - startNs : 0u);
-    } else {
-        m_lastExtractTimeNs = OptionalMetric<uint64_t>::Unavailable();
-    }
-    return Result<void>::Success();
 }
 
 Result<void> Graphics2D::Initialize(AllocatorContext allocator, size_t initialItemCapacity,

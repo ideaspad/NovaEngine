@@ -265,6 +265,24 @@ class ExportSchemaTests(unittest.TestCase):
         reordered["types"][-1]["tombstoneFieldIds"] = ["500", "999"]
         self.assertEqual(export_schema.check_schema_compatibility(base, reordered), [])
 
+        # ClassDB and generated binding gates retain existing consumer permissions.
+        guarded = copy.deepcopy(base)
+        score = next(p for p in guarded["types"][0]["properties"] if p["stableFieldId"] == "7")
+        score["flags"] = ["Readable", "Writable", "Save", "Observe", "Animatable", "Replicated"]
+        original = export_schema.canonical_json(guarded)
+        for flag in ("Readable", "Animatable", "Replicated"):
+            with self.subTest(flag=flag):
+                candidate = copy.deepcopy(guarded)
+                field = next(p for p in candidate["types"][0]["properties"] if p["stableFieldId"] == "7")
+                field["name"] = "new_score"
+                field["flags"].remove(flag)
+                errors = export_schema.check_schema_compatibility(guarded, candidate)
+                self.assertTrue(errors and "stableFieldId=7" in errors[0] and f"lost {flag}" in errors[0])
+                self.assertEqual(export_schema.canonical_json(guarded), original)
+                self.assertEqual(export_schema.check_schema_compatibility(candidate, guarded), [])
+                field["flags"].append(flag)
+                self.assertEqual(export_schema.check_schema_compatibility(guarded, candidate), [])
+
         # Same VariantType (Int64) + same byte width, exactTypeGuid i32 -> u32 must fail.
         retype_u32 = copy.deepcopy(base)
         for prop in retype_u32["types"][0]["properties"]:

@@ -89,7 +89,15 @@ def main(argv: list[str] | None = None) -> int:
         if run_cmd([node, str(build_dir / "bin/nova_p15_geometry_tests.js")]) != 0:
             return 1
     else:
-        if run_cmd([cmake, "-S", str(TEST_DIR), "-B", str(build_dir), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"]) != 0:
+        compiler = shutil.which("cl.exe")
+        if not compiler:
+            print("FAIL: --mode msvc requires the MSVC developer environment", file=sys.stderr)
+            return 1
+        # A combined SDK shell may also put Emscripten's clang on PATH.
+        compiler = Path(compiler).as_posix()
+        if run_cmd([cmake, "-S", str(TEST_DIR), "-B", str(build_dir), "-G", "Ninja",
+                    "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_C_COMPILER={compiler}",
+                    f"-DCMAKE_CXX_COMPILER={compiler}"]) != 0:
             return 1
         if run_cmd([cmake, "--build", str(build_dir), "-j", "4"]) != 0:
             return 1

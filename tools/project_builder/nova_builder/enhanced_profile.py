@@ -147,6 +147,9 @@ def resolve_presentation_profile(
     compute_raw = raw.get("compute", {})
     if not isinstance(compute_raw, dict):
         raise EnhancedProfileError("compute_config_invalid", "presentationProfile.compute must be an object")
+    for flag in ("enabled", "requiresStatefulGroups"):
+        if type(compute_raw.get(flag, False)) is not bool:
+            raise EnhancedProfileError("compute_config_invalid", f"compute.{flag} must be a boolean")
     compute_enabled = bool(compute_raw.get("enabled", False))
     requested_mode = str(compute_raw.get("requestedMode", "Auto"))
     if requested_mode not in VALID_SIM_MODES:
@@ -213,34 +216,36 @@ def resolve_presentation_profile(
             "computeUses": [],
         }
 
-    # Anti-spoofing: never allow claiming live GPU Compute verified from CPU fallback!
-    claimed_live_compute = bool(compute_raw.get("liveComputeHardwareVerified", False))
+    # Hardware evidence belongs to a later review of the final signed artifact.
+    claimed_live_compute = compute_raw.get("liveComputeHardwareVerified", False)
+    if type(claimed_live_compute) is not bool:
+        raise EnhancedProfileError("compute_claim_type", "liveComputeHardwareVerified must be boolean")
     if claimed_live_compute:
         if not compute_enabled or requested_mode == "CpuOnly":
             raise EnhancedProfileError(
                 "compute_spoof_cpu_fallback",
                 "Cannot set liveComputeHardwareVerified=true when Compute is disabled or CpuOnly",
             )
-        capture_sha = compute_raw.get("hardwareCaptureSha256")
-        if not isinstance(capture_sha, str) or not HEX64_RE.fullmatch(capture_sha):
-            raise EnhancedProfileError(
-                "compute_missing_hardware_capture",
-                "liveComputeHardwareVerified=true requires a verified 64-hex hardwareCaptureSha256",
-            )
+    if claimed_live_compute or "hardwareCaptureSha256" in compute_raw:
+        raise EnhancedProfileError("compute_external_evidence_required",
+                                   "Supply hardware evidence to P24 after export, outside the project")
 
     # Spine gating rules (P03/P16)
     spine_raw = raw.get("spine", {})
     if not isinstance(spine_raw, dict):
         raise EnhancedProfileError("spine_config_invalid", "presentationProfile.spine must be an object")
+    for flag in ("enabled", "required", "officialVendorAdmitted", "claimOfficialVendorV15Pass"):
+        if type(spine_raw.get(flag, False)) is not bool:
+            raise EnhancedProfileError("spine_config_invalid", f"spine.{flag} must be a boolean")
     spine_enabled = bool(spine_raw.get("enabled", False))
     spine_required = bool(spine_raw.get("required", False))
     official_vendor_admitted = bool(spine_raw.get("officialVendorAdmitted", False))
     claim_official_v15 = bool(spine_raw.get("claimOfficialVendorV15Pass", False))
 
-    if spine_required and not spine_enabled:
+    if (spine_required or official_vendor_admitted) and not spine_enabled:
         raise EnhancedProfileError(
             "spine_unavailable",
-            "Project marks Spine characters required, but presentationProfile.spine.enabled is false",
+            "Required or official Spine needs presentationProfile.spine.enabled=true",
         )
     if claim_official_v15 and not official_vendor_admitted:
         raise EnhancedProfileError(
@@ -269,6 +274,10 @@ def resolve_presentation_profile(
                     "spine_license_missing",
                     "officialVendorAdmitted=true requires an explicit Spine license entry in thirdPartyLicenses",
                 )
+
+    if spine_raw.get("claimOfficialVendorV15Pass", False) is not False:
+        raise EnhancedProfileError("spine_external_evidence_required",
+                                   "V15 parity requires independent post-build evidence")
 
     enabled_set = set(enabled_modules)
     rmlui_enabled = ("ui_rmlui" in enabled_set) or ("ui_rmlui_nofreetype" in enabled_set)
@@ -338,10 +347,16 @@ def validate_presentation_profile_manifest(
         errors.append(f"PRESENTATION_PROFILE_ERROR: invalid profileTier {tier!r}")
 
     backend = (manifest.get("capabilityTable") or {}).get("gpuBackend")
+    if (m_prof.get("target"), m_prof.get("profile"), m_prof.get("gpuBackend")) != (
+            manifest.get("target"), manifest.get("profile"), backend):
+        errors.append("PRESENTATION_PROFILE_ERROR: presentation target/profile/backend mismatch")
     comp = m_prof.get("compute", {})
     if isinstance(comp, dict):
+        if comp.get("liveComputeHardwareVerified") is not False or "hardwareCaptureSha256" in comp:
+            errors.append("PRESENTATION_PROFILE_ERROR: hardware evidence must be independently reviewed after export")
         comp_enabled = comp.get("enabled") is True
-        uses = ((comp.get("shaderFragment") or {}).get("computeUses"))
+        fragment = comp.get("shaderFragment")
+        uses = fragment.get("computeUses") if isinstance(fragment, dict) else None
         if comp_enabled:
             if tier != "enhanced":
                 errors.append("PRESENTATION_PROFILE_ERROR: Compute enabled in common-subset profileTier")
@@ -352,12 +367,25 @@ def validate_presentation_profile_manifest(
         else:
             if isinstance(uses, list) and len(uses) > 0:
                 errors.append("PRESENTATION_PROFILE_ERROR: Compute disabled but computeUses is non-empty")
-            if comp.get("liveComputeHardwareVerified") is True:
-                errors.append("PRESENTATION_PROFILE_ERROR: liveComputeHardwareVerified=true while Compute disabled")
+    else:
+        errors.append("PRESENTATION_PROFILE_ERROR: compute must be an object")
 
     spine = m_prof.get("spine", {})
     if isinstance(spine, dict):
-        if spine.get("claimOfficialVendorV15Pass") is True and spine.get("officialVendorAdmitted") is not True:
-            errors.append("PRESENTATION_PROFILE_ERROR: Spine V15 official pass claimed without officialVendorAdmitted=true")
-        if spine.get("required") is True and spine.get("enabled") is not True:
-            errors.append("PRESENTATION_PROFILE_ERROR: Spine required=true while spine.enabled=false")
+        if any(type(spine.get(key)) is not bool for key in ("enabled", "required", "officialVendorAdmitted")):
+            errors.append("PRESENTATION_PROFILE_ERROR: Spine switches must be booleans")
+        features = manifest.get("presentationFeatures")
+        if (isinstance(features, dict)
+                and spine.get("officialVendorAdmitted") is not features.get("officialSpineVendorAdmitted")):
+            errors.append("PRESENTATION_PROFILE_ERROR: Spine vendor admission differs from feature summary")
+        if spine.get("claimOfficialVendorV15Pass") is not False:
+            errors.append("PRESENTATION_PROFILE_ERROR: V15 requires independent post-build evidence")
+        required = spine.get("required") is True or spine.get("officialVendorAdmitted") is True
+        if required and spine.get("enabled") is not True:
+            errors.append("PRESENTATION_PROFILE_ERROR: required or official Spine while spine.enabled=false")
+        if required and (manifest.get("delivery") or {}).get("nativeBuildInputs"):
+            cat = manifest.get("presentationCatalog") or {}
+            if not isinstance(cat, dict) or cat.get("explicitEmpty") is not False or cat.get("spineEnabled") is not True:
+                errors.append("PRESENTATION_PROFILE_ERROR: official Spine requires an enabled nonempty catalog")
+    else:
+        errors.append("PRESENTATION_PROFILE_ERROR: spine must be an object")

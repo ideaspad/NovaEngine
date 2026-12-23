@@ -35,7 +35,9 @@ class DependencyTests(unittest.TestCase):
         uri = archives / "libnova_das_uriparser.a"
         full.write_bytes(b"full")
         hashes = tuple(hashlib.sha256(value).hexdigest() for value in (b"full", b"uri"))
-        with patch.dict(DAS["HASHES"], {"wasm": hashes}):
+        with patch.dict(DAS["HASHES"], {"wasm": hashes}), patch.dict(os.environ):
+            # Exercise the built-in two-archive pins independently of any SDK batch.
+            os.environ.pop("NOVA_VENDOR_LOCK", None)
             with self.assertRaisesRegex(RuntimeError, "wasm: missing .*libnova_das_uriparser"):
                 DAS["check_archives"](archives, "wasm")
             uri.write_bytes(b"uri")
@@ -75,8 +77,20 @@ class DependencyTests(unittest.TestCase):
 
     def test_source_build_preflight_needs_no_cache(self):
         with patch.dict(DAS["main"].__globals__, check_dascript=lambda d: self.assertEqual(d, self.das),
-                        check_tools=lambda _: None), redirect_stdout(io.StringIO()):
+                        check_tools=lambda _: None), redirect_stdout(io.StringIO()), patch.dict(os.environ):
+            os.environ.pop("NOVA_VENDOR_LOCK", None)
             DAS["main"]([*self.cli, "--target", "wasm", "--rebuild-vendor"])
+        self.assertFalse(self.out.exists())
+
+    def test_locked_preflight_rejects_missing_lock_and_source_rebuild(self):
+        stderr = io.StringIO()
+        with patch.dict(os.environ, NOVA_VENDOR_LOCK=str(self.root / "missing.json")):
+            with self.assertRaisesRegex(RuntimeError, "NOVA_VENDOR_LOCK: .*missing[.]json"):
+                DAS["check_archives"](self.cache / "wasm", "wasm")
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as rejected:
+                DAS["main"]([*self.cli, "--target", "wasm", "--rebuild-vendor"])
+            self.assertEqual(rejected.exception.code, 2)
+            self.assertIn("--rebuild-vendor cannot replace", stderr.getvalue())
         self.assertFalse(self.out.exists())
 
     def test_include_audit_follows_custom_paths(self):

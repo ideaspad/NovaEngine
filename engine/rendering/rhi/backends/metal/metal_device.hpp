@@ -1,8 +1,13 @@
 #pragma once
 
 #include "device/device_base.hpp"
+#include "metal_epoch.hpp"
 
 namespace nova::rhi {
+
+namespace metal {
+struct ComputeDraw;
+}
 
 struct MetalDiagnostics {
     // First presentation of the current swapchain configuration, in host seconds.
@@ -16,6 +21,9 @@ struct MetalDiagnostics {
     u64 skippedDrawables = 0;
     u64 libraryLoads = 0;
     u64 libraryHits = 0;
+    u64 computeDispatches = 0;
+    u64 directDraws = 0;
+    u64 indirectDraws = 0;
     i64 lastError = 0;
 };
 
@@ -27,6 +35,11 @@ public:
     ~MetalDevice() override;
 
     [[nodiscard]] Result<void> Open(void* layer, ISurface& surface, MetalDiagnostics& diagnostics);
+    // Before creating resources on an open device. Opt in only with a complete,
+    // offline-validated NVSH program. A failure leaves baseline rendering intact.
+    [[nodiscard]] Result<void> ConfigureComputeDraw(const ShaderModuleDesc& kernel, const ShaderModuleDesc& vertex,
+                                                    const ShaderModuleDesc& fragment, bool allowIndirect);
+    [[nodiscard]] Result<SubmissionToken> ExecuteComputeDraw(const metal::ComputeDraw& draw);
     [[nodiscard]] FormatCapabilities GetFormatCapabilities(Format format) const noexcept override;
     [[nodiscard]] Result<BufferHandle> CreateBuffer(const BufferDesc& desc) override;
     [[nodiscard]] Result<TextureHandle> CreateTexture(const TextureDesc& desc) override;
@@ -52,6 +65,7 @@ public:
 private:
     struct Impl;
     Impl* m_impl = nullptr;
+    metal::EpochRestore m_epochRestore;
     void OnBackendRetire(ResourceKind kind, u64 raw, u64 id, SubmissionToken token) noexcept override;
     void OnBackendDestroy(ResourceKind kind, u64 raw, u64 id) noexcept override;
     [[nodiscard]] Result<void> OnBackendPreflightFrame(const FramePreflightRequest& request) const noexcept override;

@@ -24,5 +24,6 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_compute.inc"
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_core.inc"
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_pipeline.inc"
+        "${CMAKE_CURRENT_LIST_DIR}/d3d12_timestamps.inc"
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_surface.inc")
 endif()

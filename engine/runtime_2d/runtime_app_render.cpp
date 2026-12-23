@@ -1,5 +1,7 @@
 #include "runtime_app_internal.hpp"
+#include "presentation/ui_slot/live_ui_slot.hpp"
 #include "presentation/assembly/material_pipeline_registry.hpp"
+#include "presentation/targets/target_graph_preflight.hpp"
 
 namespace nova::runtime2d {
 
@@ -87,6 +89,17 @@ struct OffscreenTargetCameraState {
 #endif
 };
 
+namespace targets = nova::presentation::targets;
+
+// Published handles live on LiveOffscreenTargetRecord. Every other backing stays with its
+// physical allocation while that allocation is a candidate, retiring, or available for reuse.
+struct OffscreenBacking {
+    targets::PhysicalAllocationId allocation{};
+    rhi::TextureHandle texture{};
+    rhi::SubmissionToken lastUse{};
+    bool transferred = false;
+};
+
 struct OffscreenCandidateWork {
     uint32_t recordIndex = 0u;
     uint32_t targetSlot = 0u;
@@ -104,6 +117,9 @@ struct OffscreenCandidateWork {
     uint64_t attempt = 0u;
     bool poolWriteBegun = false;
     rhi::SubmissionToken submittedToken{};
+    OffscreenBacking* backing = nullptr;
+    targets::PhysicalAllocationId previousAllocation{};
+    uint64_t contentVersion = 0u;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     ui_presentation::CameraInverseToken candidateCameraToken{};
     bool hadPrevTargetState = false;
@@ -121,14 +137,30 @@ struct OffscreenCoordinator {
     Runtime2DAppImpl* impl = nullptr;
     OffscreenTargetCameraState cameras[kMaxOffscreenCameraSlots]{};
     OffscreenCandidateWork candidates[kMaxOffscreenCameraSlots]{};
+    OffscreenBacking backings[targets::RenderTexturePool::kMaxPhysicalSlots]{};
+    Array<targets::TargetPassDecl> targetPasses{};
     uint32_t candidateCount = 0u;
+    uint64_t prepareNs = 0u;
     render::Batcher2D offscreenBatcher{};
     OffscreenRecoveryReport lastRecoveryReport{};
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     uint32_t failRebuildOrdinalForTest = UINT32_MAX;
+    uint32_t failPublishOrdinalForTest = UINT32_MAX;
 #endif
 
-    void ResetAll() noexcept {
+    void ReleaseBackings() noexcept {
+        for (OffscreenBacking& backing : backings) {
+            if (!backing.transferred && backing.texture.IsValid() && impl != nullptr &&
+                impl->device != nullptr && !impl->device->IsLost()) {
+                (void)impl->device->RetireOffscreenTexture(backing.texture);
+            }
+            backing = {};
+        }
+    }
+
+    void RetireWorld() noexcept {
+        ReleaseBackings();
+        targetPasses.Clear();
         for (size_t i = 0u; i < kMaxOffscreenCameraSlots; ++i) {
             cameras[i].candidateGraphics = render::Graphics2D{};
             cameras[i] = OffscreenTargetCameraState{};
@@ -139,7 +171,13 @@ struct OffscreenCoordinator {
         lastRecoveryReport = OffscreenRecoveryReport{};
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
         failRebuildOrdinalForTest = UINT32_MAX;
+        failPublishOrdinalForTest = UINT32_MAX;
 #endif
+    }
+
+    void ResetAll() noexcept {
+        RetireWorld();
+        targetPasses.Reset();
         active = false;
         rendererKey = nullptr;
         impl = nullptr;
@@ -250,41 +288,204 @@ void ComputeClampedViewport(const OffscreenCameraConfig& cam, uint32_t targetW, 
     outEmpty = (outClamped.width == 0u || outClamped.height == 0u);
 }
 
-void BuildOffscreenCameraTransforms(const OffscreenCameraConfig& cam, rhi::Rect2D clampedVp, uint32_t targetW,
-                                    uint32_t targetH, Mat3& outWorldToTargetPixel,
-                                    Transform2D& outTargetPixelToWorld) noexcept {
-    const float z = (isfinite(cam.zoom) && cam.zoom > 1e-4f) ? cam.zoom : 1.0f;
-    const float invZ = 1.0f / z;
-    const float rot = isfinite(cam.rotationRad) ? cam.rotationRad : 0.0f;
-    const float cx = isfinite(cam.position.x) ? cam.position.x : 0.0f;
-    const float cy = isfinite(cam.position.y) ? cam.position.y : 0.0f;
+[[nodiscard]] Result<camera::ViewProj2D> BuildOffscreenCameraTransforms(const OffscreenCameraConfig& cam,
+                                                                         rhi::Rect2D vp) noexcept {
+    camera::Camera2DState state{};
+    state.zoom = cam.zoom;
+    state.rotation = cam.rotationRad;
+    state.position = cam.position;
+    return camera::BuildTargetViewProj2D({vp.x, vp.y, vp.width, vp.height}, state);
+}
 
-    const float centerX = (clampedVp.width > 0u)
-                              ? (static_cast<float>(clampedVp.x) + static_cast<float>(clampedVp.width) * 0.5f)
-                              : (static_cast<float>(targetW) * 0.5f);
-    const float centerY = (clampedVp.height > 0u)
-                              ? (static_cast<float>(clampedVp.y) + static_cast<float>(clampedVp.height) * 0.5f)
-                              : (static_cast<float>(targetH) * 0.5f);
+// Pool eviction ends the allocation identity. An external view can still pin
+// the retired texture. Keep a non-owning handle until RHI releases that record,
+// and refuse replacement rather than allocating a second copy while it is live.
+[[nodiscard]] Result<void> ReleaseEvictedBackings(OffscreenCoordinator& coord, internal::LivePresentationBundle& b,
+                                                  rhi::IDevice& device) noexcept {
+    for (auto& slot : coord.backings) {
+        if (!slot.texture.IsValid()) continue;
+        if (!slot.transferred) {
+            if (b.renderTexturePool.GetPhysicalSlotState(slot.allocation) != targets::PhysicalSlotState::Free) continue;
+            coord.impl->renderer.InvalidateExternalTextureView(slot.texture);
+            const auto dropped = device.RetireOffscreenTexture(slot.texture);
+            if (!dropped) return dropped.GetError();
+            slot.transferred = true;
+        } else {
+            // Invalidation may have met a full deletion queue. A creation retry
+            // must also drain renderer-owned views without waiting for a new frame.
+            coord.impl->renderer.ReclaimRetiredExternalViews();
+            device.CollectGarbage();
+        }
+        if (device.GetTextureDesc(slot.texture).IsOk()) {
+            return MakeRuntimeError(ErrorCode::OutOfCapacity, "offscreen texture still referenced", 118u);
+        }
+        slot = {};
+    }
+    return {};
+}
 
-    const float cNeg = cosf(-rot);
-    const float sNeg = sinf(-rot);
-    outWorldToTargetPixel = Mat3::Identity();
-    outWorldToTargetPixel.m[0][0] = z * cNeg;
-    outWorldToTargetPixel.m[0][1] = -z * sNeg;
-    outWorldToTargetPixel.m[0][2] = centerX - (outWorldToTargetPixel.m[0][0] * cx + outWorldToTargetPixel.m[0][1] * cy);
-    outWorldToTargetPixel.m[1][0] = z * sNeg;
-    outWorldToTargetPixel.m[1][1] = z * cNeg;
-    outWorldToTargetPixel.m[1][2] = centerY - (outWorldToTargetPixel.m[1][0] * cx + outWorldToTargetPixel.m[1][1] * cy);
+void PollOffscreenBackings(OffscreenCoordinator& coord, internal::LivePresentationBundle& b,
+                           rhi::IDevice& device) noexcept {
+    device.Poll();
+    for (OffscreenBacking& backing : coord.backings) {
+        if (backing.lastUse.IsValid() && backing.lastUse.epoch == device.GetEpoch() &&
+            device.IsComplete(backing.lastUse)) {
+            b.targetFences.MarkQueueCompleted(b.renderTexturePool.CurrentDeviceEpoch(), 0u, backing.lastUse.value);
+            backing.lastUse = {};
+        }
+    }
+    b.renderTexturePool.PollCompletions(b.targetFences);
+}
 
-    const float cPos = cosf(rot);
-    const float sPos = sinf(rot);
-    outTargetPixelToWorld = Transform2D::Identity();
-    outTargetPixelToWorld.m00 = invZ * cPos;
-    outTargetPixelToWorld.m01 = -invZ * sPos;
-    outTargetPixelToWorld.m02 = cx - (outTargetPixelToWorld.m00 * centerX + outTargetPixelToWorld.m01 * centerY);
-    outTargetPixelToWorld.m10 = invZ * sPos;
-    outTargetPixelToWorld.m11 = invZ * cPos;
-    outTargetPixelToWorld.m12 = cy - (outTargetPixelToWorld.m10 * centerX + outTargetPixelToWorld.m11 * centerY);
+// Only one initial clear can run at a time. While its failed parent still
+// exists the pool no longer accounts for that image. Admit no replacement
+// (including camera candidates) until the RHI has reclaimed the parent.
+[[nodiscard]] Result<void> CheckUnpublishedOffscreenTexture(internal::LivePresentationBundle& b,
+                                                            rhi::IDevice& device) noexcept {
+    auto& texture = b.unpublishedOffscreenTexture;
+    if (!texture.IsValid()) return {};
+    if (texture.DeviceEpoch() == device.GetEpoch()) {
+        device.Poll();
+        if (device.IsLost()) return MakeRuntimeError(ErrorCode::DeviceLost, "offscreen device unavailable", 118u);
+        if (device.GetTextureDesc(texture).IsOk()) {
+            return MakeRuntimeError(ErrorCode::OutOfCapacity, "offscreen clear retirement pending", 118u);
+        }
+    }
+    texture = {};
+    return {};
+}
+
+[[nodiscard]] Result<void> ReserveOffscreenBacking(OffscreenCoordinator& coord, OffscreenCandidateWork& cand,
+                                                    uint64_t worldKey, internal::LivePresentationBundle& b,
+                                                    rhi::IDevice& device) noexcept {
+    const auto ready = CheckUnpublishedOffscreenTexture(b, device);
+    if (!ready) return ready.GetError();
+    auto& rec = b.offscreenTargets[cand.recordIndex];
+    const auto published = b.renderTexturePool.QueryPublishedVersion(worldKey, rec.handle);
+    if (published.IsErr()) {
+        return published.GetError();
+    }
+    cand.previousAllocation = published.Value().physicalAllocId;
+    cand.attempt = b.nextPresentationFrameId++;
+    const auto begin = b.renderTexturePool.BeginCandidateWrite(worldKey, rec.handle, cand.attempt, nullptr,
+                                                               &b.targetFences);
+    if (begin.IsErr()) {
+        return begin.GetError();
+    }
+    cand.poolWriteBegun = true;
+    cand.contentVersion = begin.Value().contentVersion;
+    const auto released = ReleaseEvictedBackings(coord, b, device);
+    if (!released) return released.GetError();
+    OffscreenBacking* available = nullptr;
+    for (OffscreenBacking& slot : coord.backings) {
+        if (slot.allocation == begin.Value().physicalAllocId) {
+            cand.backing = &slot;
+        } else if (!slot.texture.IsValid()) {
+            available = &slot;
+        }
+    }
+    if (cand.backing == nullptr) {
+        if (available == nullptr) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity,
+                                                         "offscreen physical cache full", cand.targetSlot));
+        }
+        const auto desc = device.GetTextureDesc(rec.gpuTexture);
+        if (desc.IsErr()) {
+            return desc.GetError();
+        }
+        rhi::TextureDesc textureDesc{};
+        textureDesc.label = StringView("nova.presentation.offscreen.candidate");
+        textureDesc.dimension = desc.Value().dimension;
+        textureDesc.format = desc.Value().format;
+        textureDesc.extent = desc.Value().extent;
+        textureDesc.mipLevels = desc.Value().mipLevels;
+        textureDesc.arrayLayers = desc.Value().arrayLayers;
+        textureDesc.sampleCount = desc.Value().sampleCount;
+        textureDesc.usage = desc.Value().usage;
+        const auto created = device.CreateTexture(textureDesc);
+        if (created.IsErr()) {
+            return created.GetError();
+        }
+        available->texture = created.Value();
+        available->allocation = begin.Value().physicalAllocId;
+        cand.backing = available;
+    }
+    return Result<void>::Success();
+}
+
+// Freeze the logical graph from the same extracted draw items that will be encoded. The RHI
+// preflight later checks the concrete command buffers, upload ranges and underlying views.
+[[nodiscard]] Result<void> ValidateOffscreenGraph(OffscreenCoordinator& coord, uint64_t worldKey,
+                                                  internal::LivePresentationBundle& b,
+                                                  const render::Graphics2D& mainGraphics,
+                                                  bool writesSurface) noexcept {
+    auto& passes = coord.targetPasses;
+    passes.Clear();
+    const uint32_t count = coord.candidateCount;
+    if (!passes.Reserve(count + 1u)) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "offscreen pass storage", count));
+    }
+    for (uint32_t i = 0; i <= count; ++i) {
+        if (!passes.TryEmplaceBack()) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "offscreen pass limit", i));
+        }
+        auto& pass = passes[i];
+        pass.passId = i + 1u;
+        pass.writesMainSurface = i == count && writesSurface;
+        pass.isPersistentOutputRoot = !pass.writesMainSurface;
+        if (i == count) {
+            continue;
+        }
+        const auto& c = coord.candidates[i];
+        const auto& rec = b.offscreenTargets[c.recordIndex];
+        const auto version = b.renderTexturePool.QueryCandidateVersion(worldKey, rec.handle);
+        if (version.IsErr()) {
+            return version.GetError();
+        }
+        if (c.backing == nullptr || c.backing->allocation != version.Value().physicalAllocId ||
+            c.contentVersion != version.Value().contentVersion || c.backing->texture == rec.gpuTexture) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "offscreen allocation changed",
+                                                          c.targetSlot));
+        }
+        targets::PassResourceDecl write{};
+        write.logicalHandle = rec.handle;
+        write.physicalAllocId = c.backing->allocation;
+        write.contentVersion = c.contentVersion;
+        write.deviceEpoch = version.Value().deviceEpoch;
+        write.subresource = version.Value().viewRange;
+        write.access = targets::PassResourceAccess::WriteAttachment;
+        write.declaredTargetUsage = targets::TargetUsageFlags::ColorAttachment | targets::TargetUsageFlags::Sampled;
+        if (!pass.TryAddResource(write)) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "offscreen attachment", c.targetSlot));
+        }
+    }
+    for (uint32_t i = 0; i <= count; ++i) {
+        const auto* cam = i < count ? FindCameraStateBySlot(coord, coord.candidates[i].targetSlot) : nullptr;
+        if (i < count && (cam == nullptr || cam->cameraGeneration != coord.candidates[i].cameraGeneration)) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "offscreen camera expired", i));
+        }
+        const auto items = cam != nullptr ? cam->candidateGraphics.Items() : mainGraphics.Items();
+        for (uint32_t j = 0; j < count; ++j) {
+            const auto& c = coord.candidates[j];
+            for (size_t item = 0u; item < items.Size(); ++item) {
+                if (items[item].sourceTexture != c.backing->texture) {
+                    continue;
+                }
+                auto read = passes[j].resources[0];
+                read.access = targets::PassResourceAccess::ReadSampled;
+                if (!passes[i].TryAddResource(read)) {
+                    return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "offscreen sampled targets",
+                                                                  c.targetSlot));
+                }
+                break;
+            }
+        }
+    }
+    const auto result = targets::PreflightTargetGraph(passes.AsSpan(), b.renderTexturePool.CurrentDeviceEpoch());
+    if (result.IsErr()) {
+        return result.GetError();
+    }
+    return Result<void>::Success();
 }
 
 void RestoreCandidateUiTargets(OffscreenCoordinator& coord, Runtime2DAppImpl& impl) noexcept {
@@ -306,7 +507,41 @@ void RestoreCandidateUiTargets(OffscreenCoordinator& coord, Runtime2DAppImpl& im
 #endif
 }
 
+// The main queue can accept a prefix before failing. The pool validates
+// every publication together, before swapping any logical or UI-visible data.
+[[nodiscard]] Result<void> PublishOffscreenCandidates(OffscreenCoordinator& coord, uint64_t worldKey,
+                                                       internal::LivePresentationBundle& b) noexcept {
+    FixedArray<targets::TargetPublishRequest, kMaxOffscreenCameraSlots> requests{};
+    const uint32_t poolEpoch = b.renderTexturePool.CurrentDeviceEpoch();
+    for (uint32_t i = 0u; i < coord.candidateCount; ++i) {
+        const auto& cand = coord.candidates[i];
+        if (!cand.poolWriteBegun || !cand.backing || !cand.submittedToken.IsValid() ||
+            !cand.backing->lastUse.IsValid() || cand.recordIndex >= b.offscreenTargets.Size()) {
+            return MakeRuntimeError(ErrorCode::StaleLease, "incomplete offscreen submission", cand.targetSlot);
+        }
+        const auto& rec = b.offscreenTargets[cand.recordIndex];
+        if (!rec.active || !rec.handle.IsValid() || rec.handle.slot != cand.targetSlot) {
+            return MakeRuntimeError(ErrorCode::StaleLease, "offscreen target changed", cand.targetSlot);
+        }
+        auto& req = requests[i];
+        req.handle = rec.handle;
+        req.frameAttempt = cand.attempt;
+        req.submitToken = {poolEpoch, 0u, cand.backing->lastUse.value};
+        req.physicalAllocId = cand.backing->allocation;
+        req.contentVersion = cand.contentVersion;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+        if (coord.failPublishOrdinalForTest == i) {
+            coord.failPublishOrdinalForTest = UINT32_MAX;
+            ++req.frameAttempt;
+        }
+#endif
+    }
+    return b.renderTexturePool.PublishCandidateBatch(
+        worldKey, Span<const targets::TargetPublishRequest>(requests.Data(), coord.candidateCount), &b.targetFences);
+}
+
 void AbortBegunOffscreenPoolWrites(OffscreenCoordinator& coord, Runtime2DAppImpl& impl) noexcept {
+    impl.renderer.DiscardPreparedOffscreenTargets();
     if (!impl.livePresentation.bundle) {
         return;
     }
@@ -320,7 +555,9 @@ void AbortBegunOffscreenPoolWrites(OffscreenCoordinator& coord, Runtime2DAppImpl
         if (c.recordIndex < b.offscreenTargets.Size()) {
             const auto& rec = b.offscreenTargets[c.recordIndex];
             if (rec.active && rec.handle.IsValid()) {
-                (void)b.renderTexturePool.PublishCandidate(worldKey, rec.handle, c.attempt, {}, false, &b.targetFences);
+                const uint64_t lastUse = c.backing != nullptr ? c.backing->lastUse.value : 0u;
+                const targets::SubmissionFenceToken token{b.renderTexturePool.CurrentDeviceEpoch(), 0u, lastUse};
+                (void)b.renderTexturePool.PublishCandidate(worldKey, rec.handle, c.attempt, token, false, &b.targetFences);
             }
         }
         c.poolWriteBegun = false;
@@ -332,6 +569,7 @@ void OnCoordinatorDeviceLost(void* rawCtx) noexcept {
     if (coord == nullptr || !coord->active) {
         return;
     }
+    coord->ReleaseBackings();
     coord->candidateCount = 0u;
     for (size_t i = 0u; i < kMaxOffscreenCameraSlots; ++i) {
         if (coord->cameras[i].configured) {
@@ -378,12 +616,6 @@ Result<void> OnCoordinatorDeviceRebound(void* rawCtx, uint32_t newGeneration, rh
             targetErr = MakeRuntimeError(ErrorCode::OutOfMemory, "injected offscreen target rebuild allocation failure",
                                          rec.handle.slot);
         }
-        if (!targetFailed && coord->failRebuildOrdinalForTest == ord) {
-            coord->failRebuildOrdinalForTest = UINT32_MAX;
-            targetFailed = true;
-            targetErr = MakeRuntimeError(ErrorCode::OutOfMemory,
-                                         "injected offscreen target ordinal rebuild allocation failure", rec.handle.slot);
-        }
 #endif
         if (targetFailed) {
             ++rep.failedTargetCount;
@@ -423,7 +655,7 @@ Result<void> OnCoordinatorDeviceRebound(void* rawCtx, uint32_t newGeneration, rh
             auto& rec = b.offscreenTargets[i];
             if (rec.gpuTexture.IsValid()) {
                 if (activeDevice != nullptr && !activeDevice->IsLost()) {
-                    (void)activeDevice->DestroyTexture(rec.gpuTexture);
+                    (void)activeDevice->RetireOffscreenTexture(rec.gpuTexture);
                 }
                 rec.gpuTexture = rhi::TextureHandle{};
             }
@@ -465,6 +697,7 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
                 coord->active = true;
                 coord->rendererKey = &impl.renderer;
                 coord->impl = &impl;
+                coord->targetPasses = Array<targets::TargetPassDecl>(impl.renderAllocator);
                 break;
             }
         }
@@ -474,6 +707,169 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
 
 } // namespace
 
+// Claim physical capacity before creating a texture or submitting an initial clear.
+// A released image may already have a cached backing. Move that ownership exactly
+// once after evictions succeed. Never take a still-published or in-flight image.
+Result<rhi::TextureHandle> Runtime2DAppImpl::ReserveInitialOffscreenBacking(
+    rhi::IDevice& targetDevice, WorldKey world, targets::LogicalTargetHandle handle, uint64_t attempt) noexcept {
+    if (!livePresentation.bundle) return MakeRuntimeError(ErrorCode::InvalidState, "presentation unavailable", 118u);
+    auto& b = *livePresentation.bundle;
+    const auto ready = CheckUnpublishedOffscreenTexture(b, targetDevice);
+    if (!ready) return ready.GetError();
+    auto* coord = FindCoordinatorByImpl(this);
+    if (coord) PollOffscreenBackings(*coord, b, targetDevice);
+    const auto begin = b.renderTexturePool.BeginCandidateWrite(world, handle, attempt, nullptr, &b.targetFences);
+    if (begin.IsErr()) return begin.GetError();
+    if (!coord) return rhi::TextureHandle{};
+
+    const auto cancel = [&](Error error) noexcept -> Result<rhi::TextureHandle> {
+        (void)b.renderTexturePool.PublishCandidate(world, handle, attempt, {}, false, &b.targetFences);
+        return error;
+    };
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    if (coord->failRebuildOrdinalForTest != UINT32_MAX) {
+        uint32_t ordinal = 0u;
+        for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
+            const auto& rec = b.offscreenTargets[i];
+            if (!rec.active || !rec.handle.IsValid()) continue;
+            if (rec.handle.slot == handle.slot && coord->failRebuildOrdinalForTest == ordinal) {
+                coord->failRebuildOrdinalForTest = UINT32_MAX;
+                return cancel(MakeRuntimeError(ErrorCode::OutOfMemory, "injected offscreen target rebuild failure",
+                                               handle.slot));
+            }
+            ++ordinal;
+        }
+    }
+#endif
+    const auto released = ReleaseEvictedBackings(*coord, b, targetDevice);
+    if (!released) return cancel(released.GetError());
+    for (auto& slot : coord->backings) {
+        if (slot.allocation != begin.Value().physicalAllocId || !slot.texture.IsValid()) continue;
+        const auto texture = slot.texture;
+        renderer.InvalidateExternalTextureView(texture);
+        // Initial clear takes ownership. On failure the RHI retires the image,
+        // but another view may keep it alive after the pool returns its bytes.
+        // Keep the reference until publication or confirmed reclamation.
+        slot.transferred = true;
+        return texture;
+    }
+    return rhi::TextureHandle{};
+}
+
+void Runtime2DAppImpl::CommitInitialOffscreenBacking(rhi::TextureHandle reused) noexcept {
+    if (!reused.IsValid()) return;
+    auto* coord = FindCoordinatorByImpl(this);
+    if (!coord) return;
+    for (auto& slot : coord->backings) {
+        if (slot.transferred && slot.texture == reused) {
+            slot = {};
+            return;
+        }
+    }
+}
+
+Result<void> Runtime2DAppImpl::PrepareOffscreenRetirement() noexcept {
+    auto* coord = FindCoordinatorByImpl(this);
+    if (coord && coord->candidateCount) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "offscreen submission pending", 84u);
+    }
+    if (!device || device->IsLost()) return {};
+    // Published textures and cached backings can each have an outstanding
+    // writer or reader. Only drain the device if one of those uses is pending.
+    const auto pending = [&](rhi::SubmissionToken token) noexcept {
+        return token.IsValid() && token.epoch == device->GetEpoch() && !device->IsComplete(token);
+    };
+    const auto& targets = livePresentation.bundle->offscreenTargets;
+    for (size_t i = 0u; i < targets.Size(); ++i) {
+        if (targets[i].active && pending(targets[i].gpuLastUse)) return device->WaitIdle();
+    }
+    if (coord) {
+        for (const auto& backing : coord->backings) {
+            if (pending(backing.lastUse)) return device->WaitIdle();
+        }
+    }
+    return {};
+}
+
+void Runtime2DAppImpl::RetireOffscreenWorldNoFail(WorldKey world) noexcept {
+    auto& b = *livePresentation.bundle;
+    const uint32_t epoch = b.renderTexturePool.CurrentDeviceEpoch();
+    const auto retire = [&](rhi::TextureHandle texture, rhi::SubmissionToken token) noexcept {
+        if (!texture.IsValid() || !device || device->IsLost()) return;
+        if (token.IsValid() && token.epoch == device->GetEpoch()) {
+            b.targetFences.MarkQueueCompleted(epoch, 0u, token.value);
+        }
+        renderer.InvalidateExternalTextureView(texture);
+    };
+    b.renderTexturePool.DestroyWorld(world);
+    for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
+        auto& rec = b.offscreenTargets[i];
+        if (!rec.active) continue;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        b.uiBridge.DestroyTarget(rec.handle.slot);
+#endif
+        retire(rec.gpuTexture, rec.gpuLastUse);
+        if (rec.gpuTexture.IsValid() && device && !device->IsLost()) {
+            (void)device->RetireOffscreenTexture(rec.gpuTexture);
+        }
+        rec = {};
+    }
+    if (auto* coord = FindCoordinatorByImpl(this)) {
+        for (const auto& backing : coord->backings) retire(backing.texture, backing.lastUse);
+        coord->RetireWorld();
+    }
+    b.renderTexturePool.PollCompletions(b.targetFences);
+}
+
+namespace {
+
+// Validate both screen projections before changing any live surface. The
+// runtime owns the primary viewport. Registration is an initialization step.
+Result<void> PrepareRuntimeSurface(camera::ScreenAdapter& screen, camera::Camera2DSystem& cameras,
+                                   const camera::SurfaceMetrics& metrics, camera::SafeAreaPolicy policy,
+                                   camera::ScaleMode scaleMode, float maxDpr, bool initialize) noexcept {
+    camera::ScreenAdapterConfig config{};
+    config.designWidth = static_cast<float>(metrics.logicalWidth);
+    config.designHeight = static_cast<float>(metrics.logicalHeight);
+    config.scaleMode = scaleMode;
+    config.safePolicy = policy;
+    config.maxDpr = maxDpr > 0.0f ? maxDpr : 2.0f;
+    config.renderScale = 1.0f;
+    const camera::NormalizedViewport fullViewport{};
+    Result<void> result = screen.CommitSurface(metrics, config, fullViewport);
+    if (result.IsOk() && initialize && !cameras.HasViewport(kPrimaryViewportId)) {
+        result = cameras.RegisterViewport(kPrimaryViewportId, config, fullViewport);
+    }
+    if (result.IsOk()) {
+        result = cameras.CommitViewport(kPrimaryViewportId, metrics, config, fullViewport);
+    }
+    return result;
+}
+
+} // namespace
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+Result<void> Runtime2DAppImpl::ApplyUiViewport(const camera::ScreenAdapter& adapter) noexcept {
+    const auto& metrics = adapter.CommittedMetrics();
+    const auto& bounds = adapter.Layout().uiSafeLogicalRect;
+    // Keep host pointer coordinates. Apply the safe origin exactly once, in
+    // RmlUi's layout, and only admit whole pixels inside the safe rectangle.
+    const double left = ceil(static_cast<double>(bounds.position.x));
+    const double top = ceil(static_cast<double>(bounds.position.y));
+    const double right = floor(static_cast<double>(bounds.End().x));
+    const double bottom = floor(static_cast<double>(bounds.End().y));
+    if (metrics.logicalWidth > INT32_MAX || metrics.logicalHeight > INT32_MAX ||
+        !(left >= 0.0 && top >= 0.0 && left < right && top < bottom &&
+          right <= metrics.logicalWidth && bottom <= metrics.logicalHeight)) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "surface has no valid UI viewport", 34u);
+    }
+    const ui::UiRectI rect{static_cast<int32_t>(left), static_cast<int32_t>(top),
+                           static_cast<int32_t>(right - left), static_cast<int32_t>(bottom - top)};
+    return uiSystem.SetContextViewport(uiCtx, static_cast<int32_t>(metrics.logicalWidth),
+                                       static_cast<int32_t>(metrics.logicalHeight), metrics.rawDpr, rect);
+}
+#endif
+
 Result<void> Runtime2DAppImpl::ConfigureScreenAdapter() noexcept {
     RegisterPresentationHost();
     if (OffscreenCoordinator* coord = EnsureCoordinatorRegistered(*this); coord != nullptr && renderer.IsInitialized()) {
@@ -481,34 +877,16 @@ Result<void> Runtime2DAppImpl::ConfigureScreenAdapter() noexcept {
         renderer.SetRuntimeAppLifecycleHooks(coord, &OnCoordinatorDeviceRebound, &OnCoordinatorDeviceLost,
                                              &OnCoordinatorShutdown);
     }
-    camera::ScreenAdapterConfig scfg{};
-    scfg.designWidth = static_cast<float>(width);
-    scfg.designHeight = static_cast<float>(height);
-    scfg.scaleMode = scaleMode;
-    scfg.safePolicy = safeAreaPolicy;
-    scfg.maxDpr = maxDpr > 0.0f ? maxDpr : 2.0f;
-    scfg.renderScale = 1.0f;
-
     camera::SurfaceMetrics metrics{};
     metrics.logicalWidth = width;
     metrics.logicalHeight = height;
     metrics.rawDpr = dpr > 0.0f ? dpr : 1.0f;
     metrics.safeArea = safeAreaInsets;
-
-    const camera::NormalizedViewport fullViewport{};
-    Result<void> r = screenAdapter.CommitSurface(metrics, scfg, fullViewport);
-    if (r.IsOk()) {
-        if (!camera.HasViewport(kPrimaryViewportId)) {
-            r = camera.RegisterViewport(kPrimaryViewportId, scfg, fullViewport);
-        }
-        if (r.IsOk()) {
-            r = camera.CommitViewport(kPrimaryViewportId, metrics, scfg, fullViewport);
-        }
+    Result<void> result = PrepareRuntimeSurface(screenAdapter, camera, metrics, safeAreaPolicy, scaleMode, maxDpr, true);
+    if (result.IsOk() && input.IsInitialized()) {
+        result = input.SetSurface(screenAdapter);
     }
-    if (r.IsOk() && input.IsInitialized()) {
-        r = input.SetSurface(screenAdapter);
-    }
-    return r;
+    return result;
 }
 
 void Runtime2DAppImpl::StageUpdate(float dt) noexcept {
@@ -553,6 +931,97 @@ void Runtime2DAppImpl::StageUpdate(float dt) noexcept {
     AdvanceLivePresentationFrame(ft, worldPaused, hostBlocked);
 }
 
+namespace {
+// The timeline is per play. It is sampled once per presentation update, never
+// per viewport. The candidate retains all unfinished and overdue segments.
+[[nodiscard]] Result<void> CommitLiveVfxPath(LiveVfxSlot& slot, vfx::VfxAnchorPath& candidate,
+                                              uint32_t steps) noexcept {
+    const uint64_t consumed = steps * vfx::VfxAnchorPath::kStep;
+    if (candidate.Pending() < consumed) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "VFX path too short");
+    }
+    if (steps) {
+        const Vec2 committed = candidate.Sample(consumed);
+        if (slot.gpu.Active()) {
+            if (slot.gpuLocal) {
+                slot.gpu.SetOrigin(committed);
+            } else if (slot.gpuBirthRemaining) {
+                // World particles stay where they were born. Only the emitter
+                // anchor continues following the host for diagnostic queries.
+                if (slot.gpuBirthRemaining <= consumed) {
+                    slot.gpu.SetOrigin(candidate.Sample(slot.gpuBirthRemaining));
+                    slot.gpuBirthRemaining = 0u;
+                } else {
+                    slot.gpuBirthRemaining -= consumed;
+                }
+            }
+            slot.gpu.Advance(steps);
+        } else {
+            const auto advanced = slot.instance.AdvanceAlongPath(steps, candidate);
+            if (!advanced) return advanced.GetError();
+        }
+        slot.sampledAnchor = committed;
+        candidate.Consume(consumed);
+    }
+    return {};
+}
+
+// This transaction uses only time and endpoints committed on previous frames.
+// A rejected sample cannot release an anchor, change its endpoint or accrue time.
+void DrainAcceptedVfxBacklog(LivePresentationBundle& b, LiveVfxSlot& slot) noexcept {
+    if (!slot.anchorPath || slot.anchorPath->Pending() != slot.clock.pending) return;
+    const auto due = slot.clock.pending / vfx::VfxAnchorPath::kStep;
+    const auto steps = due > slot.clock.kMaxStepsPerFrame ? slot.clock.kMaxStepsPerFrame
+                                                         : static_cast<uint32_t>(due);
+    if (steps == 0u) return;
+    const auto advanced = CommitLiveVfxPath(slot, *slot.anchorPath, steps);
+    if (!advanced) {
+        b.lastVfxAdvanceError = advanced.Code();
+        return;
+    }
+    slot.clock.pending = slot.anchorPath->Pending();
+    b.acceptedVfxLocalSteps += steps;
+    b.backlogOnlyVfxLocalSteps += steps;
+}
+
+[[nodiscard]] Result<void> AdvanceLiveVfxSlot(LivePresentationBundle& b, LiveVfxSlot& slot, uint32_t steps,
+                                               uint64_t elapsedUnits, bool& inputFull) noexcept {
+    inputFull = false;
+    if (!slot.anchorPath) {
+        if (steps == 0u) return {};
+        if (!slot.gpu.Active()) return slot.instance.AdvanceSteps(steps, {});
+        slot.gpu.Advance(steps);
+        return {};
+    }
+    auto candidate = *slot.anchorPath;
+    bool unbind = false;
+    Vec2 endpoint = candidate.End();
+    if (slot.anchorUuid.Valid()) {
+        const auto sample = SampleLiveVfxAnchor(b, slot);
+        if (sample) {
+            endpoint = sample.Value();
+        } else if (sample.Code() == ErrorCode::InvalidHandle || sample.Code() == ErrorCode::NotFound) {
+            unbind = true;
+        } else {
+            return sample.GetError();
+        }
+    }
+    if (candidate.Pending() != slot.clock.pending) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "VFX clock and anchor path differ");
+    }
+    const auto appended = candidate.Append(elapsedUnits, endpoint, steps * vfx::VfxAnchorPath::kStep);
+    if (!appended) {
+        inputFull = appended.Code() == ErrorCode::OutOfCapacity;
+        return appended.GetError();
+    }
+    const auto advanced = CommitLiveVfxPath(slot, candidate, steps);
+    if (!advanced) return advanced.GetError();
+    if (unbind) slot.anchorUuid = {};
+    *slot.anchorPath = candidate;
+    return {};
+}
+} // namespace
+
 void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, bool worldPaused,
                                                     bool hostBlocked) noexcept {
     if (!livePresentation.bundle) {
@@ -591,51 +1060,47 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
     twClock.isRedrawOnly = false;
     (void)tween::CheckedSecondsToNs(worldPaused ? 0.0 : static_cast<double>(ft.visualDt), twClock.visualDtNs);
     (void)tween::CheckedSecondsToNs(hostBlocked ? 0.0 : static_cast<double>(ft.uiUnscaledDt), twClock.uiUnscaledDtNs);
-    const tween::StepReport twRep = b.tweenEngine.Step(twClock, b.tweenPropertyBridge, nullptr);
+    const tween::StepReport twRep = b.tweenEngine->Step(twClock, b.tweenPropertyBridge, nullptr);
     if (twRep.error.IsOk() && !twRep.skippedDuplicateSequence) {
         ++b.tweenStepsExecuted;
+        b.RefreshBoundSprites();
     }
 
-    // Advance live NEF1 CPU VFX instances in their respective clock domain (60Hz discrete substeps).
-    if (!b.activeCpuVfx.IsEmpty()) {
-        constexpr double kCpuVfxFixedStepSec = 1.0 / 60.0;
-        constexpr uint32_t kMaxCpuVfxSubstepsPerFrame = 4u;
-        constexpr double kMaxCpuVfxRemainderSec =
-            kCpuVfxFixedStepSec * static_cast<double>(kMaxCpuVfxSubstepsPerFrame);
-
-        uint32_t worldSubsteps = 0u;
-        if (!worldPaused && ft.visualDt > 0.0f) {
-            b.vfxStepRemainderSec += static_cast<double>(ft.visualDt);
-            if (b.vfxStepRemainderSec > kMaxCpuVfxRemainderSec) {
-                b.vfxStepRemainderSec = kMaxCpuVfxRemainderSec;
-            }
-            while (b.vfxStepRemainderSec >= kCpuVfxFixedStepSec && worldSubsteps < kMaxCpuVfxSubstepsPerFrame) {
-                b.vfxStepRemainderSec -= kCpuVfxFixedStepSec;
-                ++worldSubsteps;
-            }
-        }
-        uint32_t uiSubsteps = 0u;
-        if (!hostBlocked && ft.uiUnscaledDt > 0.0f) {
-            b.uiVfxStepRemainderSec += static_cast<double>(ft.uiUnscaledDt);
-            if (b.uiVfxStepRemainderSec > kMaxCpuVfxRemainderSec) {
-                b.uiVfxStepRemainderSec = kMaxCpuVfxRemainderSec;
-            }
-            while (b.uiVfxStepRemainderSec >= kCpuVfxFixedStepSec && uiSubsteps < kMaxCpuVfxSubstepsPerFrame) {
-                b.uiVfxStepRemainderSec -= kCpuVfxFixedStepSec;
-                ++uiSubsteps;
-            }
-        }
-        for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
-            auto& slot = b.activeCpuVfx.Data()[i];
-            if (!slot.active || !slot.instance.IsInitialized()) {
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    if (b.spineActors && b.presentationScene && !hostBlocked) {
+        const auto step = b.spineActors->Advance(*b.presentationScene, obs.presentationUpdateSeq,
+                                                worldPaused ? 0.0f : ft.visualDt);
+        b.lastSpineAdvance = step.IsErr() ? step.GetError() : Error{};
+    }
+#endif
+    // Local NEF1 time belongs to each play. Reuse the normalized domain deltas
+    // above. Paused domains and redraws cannot consume even whole pending steps.
+    if (!b.liveVfxSlots.IsEmpty()) {
+        for (auto& slot : b.liveVfxSlots.AsSpan()) {
+            if (!slot.active) continue;
+            const auto dtNs = slot.worldScaled ? twClock.visualDtNs : twClock.uiUnscaledDtNs;
+            if (dtNs <= 0) continue;
+            uint32_t steps = 0;
+            uint64_t nextPending = 0;
+            if (!slot.clock.Plan(static_cast<uint64_t>(dtNs), steps, nextPending)) {
+                ++b.rejectedVfxAdvances;
+                b.lastVfxAdvanceError = ErrorCode::OutOfCapacity;
+                if (slot.clock.stepHz != 0u) DrainAcceptedVfxBacklog(b, slot);
                 continue;
             }
-            const uint32_t steps = slot.worldScaled ? worldSubsteps : uiSubsteps;
-            if (steps > 0u) {
-                (void)slot.instance.AdvanceSteps(steps, {});
+            bool inputFull = false;
+            const auto advanced = AdvanceLiveVfxSlot(b, slot, steps, static_cast<uint64_t>(dtNs) * slot.clock.stepHz,
+                                                     inputFull);
+            if (!advanced) {
+                ++b.rejectedVfxAdvances;
+                b.lastVfxAdvanceError = advanced.Code();
+                if (inputFull) DrainAcceptedVfxBacklog(b, slot);
+                continue;
             }
+            b.acceptedVfxLocalSteps += steps;
+            slot.clock.pending = nextPending;
         }
-        internal::ReclaimInactiveCpuVfxSlots(b);
+        internal::ReclaimInactiveVfxSlots(b);
     }
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
@@ -645,14 +1110,225 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
 #endif
 }
 
+// Count and texture identity alone do not distinguish two logical steps of a moving effect.
+static void HashLiveVfxView(HashBuilder& hash, const LivePresentationBundle& b) noexcept {
+    for (const auto& slot : b.liveVfxSlots.AsSpan()) {
+        if (!slot.active) continue;
+        hash.U64(slot.worldKey);
+        hash.U64(slot.instanceId);
+        hash.U32(slot.playGeneration);
+        hash.U64(slot.assetGuid);
+        hash.U8(slot.gpu.Active() ? 1u : 0u);
+        hash.U64(slot.gpu.Active() ? slot.gpu.CurrentStep() : slot.instance.CurrentStep());
+        if (slot.gpu.Active()) hash.U64(slot.gpu.PreparedTexture().value);
+    }
+}
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+#include "presentation/spine/runtime_spine_layers.inl"
+#endif
+
+static Result<void> ExtractLiveVfxView(Runtime2DAppImpl& app, render::Graphics2D& graphics,
+                                       uint16_t viewportId, uint32_t targetGeneration) noexcept {
+    auto& renderer = app.renderer;
+    auto& b = *app.livePresentation.bundle;
+    const bool primary = viewportId == kPrimaryViewportId;
+    uint32_t totalQuads = 0u;
+    uint64_t order = 50000u;
+    vfx::VfxViewportClipRect clip{};
+    clip.enabled = false;
+    const uint64_t devGen = renderer.DeviceGeneration();
+    for (size_t i = 0u; i < b.liveVfxSlots.Size(); ++i) {
+        auto& slot = b.liveVfxSlots.Data()[i];
+        if (!slot.active) continue;
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+        if (b.Inserted({}, slot.instanceId, slot.playGeneration)) continue;
+#endif
+        if (slot.worldKey != (app.activeWorldKey ? app.activeWorldKey : 1u)) {
+            return MakeRuntimeError(ErrorCode::StaleLease, "VFX instance belongs to a different world");
+        }
+        if (slot.gpu.Active()) {
+            if (app.deviceLost) return MakeRuntimeError(ErrorCode::DeviceLost, "GPU VFX view unavailable");
+            const auto draw = primary
+                ? slot.gpu.Draw(graphics, app.liveVfxBackend, order++)
+                : slot.gpu.DrawPrepared(graphics, order++, renderer, slot.worldKey, slot.instanceId,
+                                        slot.playGeneration);
+            if (draw.IsErr()) return draw;
+            if (primary) ++b.lastExtractedGpuImages;
+            continue;
+        }
+        if (!slot.instance.IsInitialized() || slot.instance.WorldKey() != slot.worldKey ||
+            slot.instance.InstanceId() != slot.instanceId || slot.instance.PlayGeneration() != slot.playGeneration) {
+            return MakeRuntimeError(ErrorCode::StaleLease, "CPU VFX instance not ready for this view");
+        }
+        b.cpuVfxExtractScratch.Clear();
+        Result<void> ex = slot.instance.ExtractReadOnly(viewportId, targetGeneration, devGen, clip, app.deviceLost,
+                                                        b.cpuVfxExtractScratch);
+        if (ex.IsErr()) {
+            return ex;
+        }
+        const Span<const vfx::VfxQuadInstanceCpu> quads = b.cpuVfxExtractScratch.quads.AsSpan();
+        for (const auto& view : b.cpuVfxExtractScratch.views.AsSpan()) {
+            if (view.kind == vfx::VfxOutputViewKind::Empty) continue;
+            if (view.kind == vfx::VfxOutputViewKind::CpuTrail) {
+                auto draw = b.trailMesh.Draw(graphics, renderer, b.cpuVfxExtractScratch, view, order++);
+                if (draw.IsErr()) return draw;
+                if (primary) {
+                    ++b.lastExtractedTrails;
+                    app.lastVfxRenderStats.trailPointsTraversed += view.elementCount;
+                }
+                continue;
+            }
+            if (view.kind != vfx::VfxOutputViewKind::CpuQuad || view.firstElement > quads.Size() ||
+                view.elementCount > quads.Size() - view.firstElement) {
+                return MakeRuntimeError(ErrorCode::InvalidState, "invalid CPU particle view", view.key.outputRow);
+            }
+            for (size_t q = 0u; q < view.elementCount; ++q) {
+                const vfx::VfxQuadInstanceCpu& qi = quads[view.firstElement + q];
+                const Rect2 dstRect(Vec2(qi.worldPos.x - qi.size.x * 0.5f, qi.worldPos.y - qi.size.y * 0.5f),
+                                    Vec2(qi.size.x, qi.size.y));
+                render::DrawSubmitOptions opts{};
+                opts.pipeline = renderer.QuadAlphaPipeline();
+                opts.sampler = renderer.NearestSampler();
+                opts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
+                opts.sortingLayer = 2;
+                opts.zIndex = static_cast<int16_t>(qi.localOrder);
+                opts.explicitStableOrder = order++;
+                opts.entityStableId = slot.instanceId;
+                Result<void> dr = graphics.DrawImage(renderer.ParticleTexture(),
+                                                     Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)), dstRect,
+                                                     qi.rotationRad, 0.35f, qi.straightRgba, opts);
+                if (dr.IsErr()) {
+                    return dr;
+                }
+                ++totalQuads;
+            }
+        }
+    }
+    if (primary) b.lastExtractedVfxQuads += totalQuads;
+    return Result<void>::Success();
+}
+
+// Hash the actual unculled sprite payload once for all world cameras. Segment
+// padding and inactive slot storage are deliberately excluded.
+static uint64_t HashLiveSpritePlan(const ::nova::presentation::sprites::SpriteFramePlan& plan) noexcept {
+    HashBuilder hash;
+    hash.U64(plan.segments.Size());
+    for (const auto& segment : plan.segments.AsSpan()) {
+        hash.U64(segment.pipeline.value);
+        hash.U64(segment.sampler.value);
+        hash.U32(segment.materialBindingId);
+        hash.U32(segment.groupId);
+        hash.U8(segment.blendMode);
+        hash.I32(segment.sortingLayer);
+        hash.I32(segment.orderInLayer);
+        hash.U64(segment.firstDrawSeq);
+        hash.U8(static_cast<uint8_t>(segment.kind));
+        hash.U8(static_cast<uint8_t>(segment.indexFormat));
+        hash.U32(segment.firstElement);
+        hash.U32(segment.elementCount);
+        hash.U32(segment.firstVertex);
+        hash.U32(segment.vertexCount);
+        hash.U32(segment.textureSlotCount);
+        for (uint32_t slot = 0; slot < segment.textureSlotCount; ++slot) {
+            hash.U64(segment.textureSlots[slot].value);
+        }
+    }
+    // Instance2D and Vertex2D are packed GPU layouts without padding.
+    const auto stream = [&](const auto& data) {
+        hash.U64(data.Size());
+        if (!data.IsEmpty()) hash.U64(Hash64(data.Data(), data.Size() * sizeof(*data.Data())));
+    };
+    stream(plan.instances);
+    stream(plan.meshVertices);
+    stream(plan.meshIndices16);
+    stream(plan.meshIndices32);
+    return hash.Finish();
+}
+
 Result<void> Runtime2DAppImpl::ExtractLivePresentationWorld(const camera::Camera2DSnapshot& /*visualCamera*/) noexcept {
     if (!livePresentation.bundle) {
         return Result<void>::Success();
     }
     auto& b = *livePresentation.bundle;
     b.lastExtractedSpriteSegments = 0u;
+    b.lastExtractedSpriteItems = 0u;
     b.lastExtractedVfxQuads = 0u;
+    b.lastExtractedTrails = 0u;
+    b.lastExtractedGpuImages = 0u;
+    Span<const ::nova::presentation::sprites::SpriteDrawRequest> ordinary = b.activeSpriteDraws.AsSpan();
 
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    b.lastSpineWorldDraws = 0u;
+    b.spineWorldHash = 0u;
+    if (b.spineActors && b.presentationScene) {
+        if (!b.lastSpineAdvance.IsOk()) return b.lastSpineAdvance;
+        b.PruneInsertions();
+        b.ordinarySprites.Clear();
+        if (!b.insertions.IsEmpty()) {
+            // Borrow the ordinary prefix, including empty and unfiltered batches.
+            // Only materialize a copy when a later draw crosses an inserted slot.
+            size_t prefix = 0u;
+            for (size_t i = 0u; i < ordinary.Size(); ++i) {
+                if (b.Inserted(b.boundSpritePoses[i].target)) continue;
+                if (i == prefix) {
+                    ++prefix;
+                    continue;
+                }
+                if (b.ordinarySprites.IsEmpty()) {
+                    if (!b.ordinarySprites.Reserve(ordinary.Size() - 1u))
+                        return MakeRuntimeError(ErrorCode::OutOfMemory, "cannot filter inserted sprites");
+                    for (const auto& draw : ordinary.First(prefix)) {
+                        if (!b.ordinarySprites.TryPushBack(draw))
+                            return MakeRuntimeError(ErrorCode::OutOfMemory, "cannot stage ordinary sprite");
+                    }
+                }
+                if (!b.ordinarySprites.TryPushBack(ordinary[i]))
+                    return MakeRuntimeError(ErrorCode::OutOfMemory, "cannot stage ordinary sprite");
+            }
+            ordinary = b.ordinarySprites.IsEmpty() ? ordinary.First(prefix) : b.ordinarySprites.AsSpan();
+        }
+        b.spineActors->SetInterleave(this, &InsertAtSpineSlot);
+        // Only the primary pass can dispatch. A hidden actor can still be mirrored by a UI slot.
+        for (auto& fx : b.liveVfxSlots.AsSpan()) {
+            if (!fx.active || !fx.gpu.Active() || !b.Inserted({}, fx.instanceId, fx.playGeneration)) continue;
+            if (deviceLost) return MakeRuntimeError(ErrorCode::DeviceLost, "inserted GPU image unavailable");
+            const auto ready = fx.gpu.PrepareImage(liveVfxBackend);
+            if (!ready) return ready;
+        }
+        const auto priorTrailPoints = lastVfxRenderStats.trailPointsTraversed;
+        const size_t beforeSpine = graphics.Items().Size();
+        const auto drawn = b.spineActors->DrawWorld(*b.presentationScene, graphics,
+            internal::MakeSpineDrawState(renderer), renderer.DeviceGeneration());
+        if (drawn.IsErr()) {
+            // DrawWorld rolls the graphics stream back to its entry watermark.
+            // Do not report inserted items that never survived that rollback.
+            b.lastExtractedVfxQuads = 0u;
+            b.lastExtractedTrails = 0u;
+            b.lastExtractedGpuImages = 0u;
+            lastVfxRenderStats.trailPointsTraversed = priorTrailPoints;
+            return drawn;
+        }
+        b.lastSpineWorldDraws = static_cast<uint32_t>(graphics.Items().Size() - beforeSpine);
+        if (b.lastSpineWorldDraws) {
+            HashBuilder hash;
+            for (auto i = beforeSpine; i < graphics.Items().Size(); ++i) {
+                const auto& item = graphics.Items()[i];
+                const auto& mesh = graphics.MeshPayloads()[item.payloadIndex];
+                hash.U32(item.groupOrder);
+                hash.U32(item.partOrder);
+                hash.U64(item.sourceTexture.value);
+                hash.U64(item.batchKey.pipeline.value);
+                hash.U64(item.batchKey.sampler.value);
+                hash.U32(mesh.vertexCount);
+                hash.U32(mesh.indexCount);
+                hash.U64(Hash64(graphics.MeshVertices().Data() + mesh.firstVertex, mesh.vertexCount * sizeof(render::Vertex2D)));
+                hash.U64(Hash64(graphics.MeshIndices16().Data() + mesh.firstIndex, mesh.indexCount * sizeof(uint16_t)));
+            }
+            b.spineWorldHash = hash.Finish();
+        }
+    }
+#endif
     // 1. Extract P14 SpriteExtractor plan onto WorldCanvas when live sprite draws exist.
     if (!b.activeSpriteDraws.IsEmpty()) {
         nova::presentation::sprites::ViewportExtractionDesc vp{};
@@ -665,63 +1341,23 @@ Result<void> Runtime2DAppImpl::ExtractLivePresentationWorld(const camera::Camera
         vp.enableCulling = false;
 
         const nova::presentation::sprites::SpriteBatchSubmitResult exRes =
-            nova::presentation::sprites::SpriteExtractor::ExtractViewport(
-                b.spriteCache, vp, {}, b.activeSpriteDraws.AsSpan(), {}, allocator, b.spritePlanScratch);
-        if (exRes.error.IsOk()) {
-            b.lastExtractedSpriteSegments = b.spritePlanScratch.stats.segmentCount;
-            if (!b.spritePlanScratch.segments.IsEmpty()) {
-                Result<void> sub =
-                    nova::presentation::sprites::SpriteExtractor::SubmitPlanToGraphics2D(b.spritePlanScratch, graphics);
-                if (sub.IsErr()) {
-                    return sub;
-                }
+            b.spriteExtractionScratch.ExtractViewport(
+                b.spriteCache, vp, {}, ordinary, {}, allocator, b.spritePlanScratch);
+        if (!exRes.IsOk()) {
+            return Result<void>::Failure(exRes.error);
+        }
+        b.lastExtractedSpriteSegments = b.spritePlanScratch.stats.segmentCount;
+        b.lastExtractedSpriteItems = static_cast<uint32_t>(b.spritePlanScratch.orderedRecords.Size());
+        if (!b.spritePlanScratch.segments.IsEmpty()) {
+            Result<void> sub =
+                nova::presentation::sprites::SpriteExtractor::SubmitPlanToGraphics2D(b.spritePlanScratch, graphics);
+            if (sub.IsErr()) {
+                return sub;
             }
         }
     }
 
-    // 2. Read-only extraction of active P12 NEF1 VfxCpuEffectInstance quads onto WorldCanvas.
-    if (!b.activeCpuVfx.IsEmpty()) {
-        uint32_t totalQuads = 0u;
-        vfx::VfxViewportClipRect clip{};
-        clip.enabled = false;
-        const uint64_t devGen = renderer.DeviceGeneration();
-        for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
-            const auto& slot = b.activeCpuVfx.Data()[i];
-            if (!slot.active || !slot.instance.IsInitialized()) {
-                continue;
-            }
-            b.cpuVfxExtractScratch.Clear();
-            Result<void> ex = slot.instance.ExtractReadOnly(kPrimaryViewportId, 1u, devGen, clip, deviceLost,
-                                                            b.cpuVfxExtractScratch);
-            if (ex.IsErr()) {
-                return ex;
-            }
-            const Span<const vfx::VfxQuadInstanceCpu> quads = b.cpuVfxExtractScratch.quads.AsSpan();
-            for (size_t q = 0u; q < quads.Size(); ++q) {
-                const vfx::VfxQuadInstanceCpu& qi = quads[q];
-                const Rect2 dstRect(Vec2(qi.worldPos.x - qi.size.x * 0.5f, qi.worldPos.y - qi.size.y * 0.5f),
-                                    Vec2(qi.size.x, qi.size.y));
-                render::DrawSubmitOptions opts{};
-                opts.pipeline = renderer.QuadAlphaPipeline();
-                opts.sampler = renderer.NearestSampler();
-                opts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
-                opts.sortingLayer = 2;
-                opts.zIndex = static_cast<int16_t>(qi.localOrder);
-                opts.explicitStableOrder = UINT64_C(50000) + static_cast<uint64_t>(totalQuads);
-                opts.entityStableId = slot.instanceId;
-                Result<void> dr = graphics.DrawImage(renderer.ParticleTexture(),
-                                                     Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)), dstRect,
-                                                     qi.rotationRad, 0.35f, qi.straightRgba, opts);
-                if (dr.IsErr()) {
-                    return dr;
-                }
-                ++totalQuads;
-            }
-        }
-        b.lastExtractedVfxQuads = totalQuads;
-    }
-
-    return Result<void>::Success();
+    return ExtractLiveVfxView(*this, graphics, kPrimaryViewportId, 1u);
 }
 
 void Runtime2DAppImpl::RecordLivePresentationFrameTelemetry(uint64_t extractDurationNs) noexcept {
@@ -848,17 +1484,14 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
             continue;
         }
         const uint32_t visIdx = entityOrd++;
-        const MetaComponent* mc = sw->GetMeta(h);
-        if (mc != nullptr && !mc->active) {
+        render::ExtractedSprite2D extractedSprite{};
+        if (!render::SceneExtractor2D::ReadSprite(*sw, h, extractedSprite)) {
             continue;
         }
         if (visIdx < visualVisibilityCount && !visualVisibility.Data()[visIdx].visible) {
             continue;
         }
-        const Sprite2DComponent* sp = sw->GetSprite2D(h);
-        if (sp != nullptr && !sp->visible) {
-            continue;
-        }
+        const Sprite2DComponent* sp = extractedSprite.hasSprite ? &extractedSprite.sprite : nullptr;
         if (visIdx >= frozenVisibilityActors.Size()) {
             continue;
         }
@@ -890,7 +1523,7 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                                                                   : render::FilterMode2D::Nearest;
         opts.materialBindingId = materialSlotId;
         opts.sortingLayer = sp != nullptr ? sp->sortingLayer : 0;
-        opts.zIndex = sp != nullptr ? sp->zIndex : static_cast<int16_t>(mc != nullptr ? mc->kind : 0u);
+        opts.zIndex = sp != nullptr ? sp->zIndex : static_cast<int16_t>(extractedSprite.kind);
         opts.explicitStableOrder = 100u + static_cast<uint64_t>(visIdx);
         opts.entityStableId = h.raw;
         opts.isOpaque = (blend == SpriteBlendMode2D::Opaque);
@@ -900,25 +1533,18 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
         } else {
             rhi::TextureHandle tex = renderer.SpriteAtlasTexture();
             if (sp != nullptr && sp->textureAssetId != 0u) {
-                const rhi::TextureHandle projTex = renderer.ResolveProjectTexture(sp->textureAssetId);
+                const rhi::TextureHandle projTex = ResolveSpriteTexture(sp->textureAssetId);
                 if (!projTex.IsValid()) {
                     return Result<void>::Failure(
                         MakeRuntimeError(ErrorCode::NotFound, "project texture unavailable during extraction", visIdx));
                 }
                 tex = projTex;
             }
-            Rect2 uvRect(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f));
-            if (sp != nullptr) {
-                if (sp->useExplicitUv) {
-                    uvRect = Rect2(Vec2(sp->u0, sp->v0), Vec2(sp->u1 - sp->u0, sp->v1 - sp->v0));
-                } else if (sp->textureAssetId == 0u) {
-                    const uint32_t tile = sp->atlasTileIndex & 3u;
-                    const float u0 = (tile & 1u) ? 0.5f : 0.0f;
-                    const float v0 = (tile & 2u) ? 0.5f : 0.0f;
-                    uvRect = Rect2(Vec2(u0, v0), Vec2(0.5f, 0.5f));
-                }
+            const auto uv = ResolveSpriteUv(sp);
+            if (uv.IsErr()) {
+                return uv.GetError();
             }
-            step = graphics.DrawImage(tex, uvRect, dstRect, drawRot, zDepth, colorRgba, opts);
+            step = graphics.DrawImage(tex, uv.Value(), dstRect, drawRot, zDepth, colorRgba, opts);
         }
         if (step.IsOk()) {
             ++extractedSprites;
@@ -972,6 +1598,31 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
             Rect2(Vec2(0.0f, 0.0f), Vec2(static_cast<float>(width), static_cast<float>(height)));
     }
 
+    // A second camera reads the same simulation, including effects culled by
+    // the primary camera. Keep its projection and output counters independent.
+    const auto offscreenVfxBase = vfxCtx;
+    HashBuilder worldVfxSignature;
+    bool hasWorldVfx = false;
+    if (vfxHandle.IsValid() && vfxSystem.IsAlive(vfxHandle)) {
+        for (const auto& binding : vfxOutputSet.ActiveBindings()) {
+            if (binding.config.canvasTarget != vfx::CanvasTarget::WorldCanvas) continue;
+            const auto* particles = vfxSystem.TryGetParticleBuffer(vfxHandle, binding.emitterIndex);
+            const auto* trail = vfxSystem.TryGetRibbonTrail(vfxHandle, binding.emitterIndex);
+            if ((binding.config.type == vfx::OutputType::CanvasQuad && particles && particles->aliveCount > 0u) ||
+                (binding.config.type == vfx::OutputType::CanvasTrail && trail && trail->points.Size() >= 2u)) {
+                hasWorldVfx = true;
+                worldVfxSignature.U32(binding.emitterIndex);
+                worldVfxSignature.U32(binding.outputIndex);
+                worldVfxSignature.U8(static_cast<uint8_t>(binding.config.type));
+                worldVfxSignature.U64(binding.config.texture.value);
+                worldVfxSignature.U64(binding.config.sampler.value);
+                worldVfxSignature.U64(binding.config.pipeline.value);
+                worldVfxSignature.U32(binding.config.materialBindingId);
+            }
+        }
+    }
+
+    const uint64_t worldVfxHash = worldVfxSignature.Finish();
     vfx::RenderExtractionContext rex{};
     rex.viewportId = kPrimaryViewportId;
     rex.worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
@@ -988,7 +1639,7 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
     lastVfxRenderStats.emitterCount =
         lastVfxRenderStats.isMultiEmitterEffect
             ? static_cast<uint32_t>(loadedVfxEffect.Compiled().Emitters().Size())
-            : 1u;
+            : (vfxHandle.IsValid() ? 1u : 0u);
     lastVfxRenderStats.bindingCount = static_cast<uint32_t>(vfxOutputSet.ActiveBindings().Size());
     lastVfxRenderStats.outputsEvaluated = vfxCtx.outputsEvaluated;
     lastVfxRenderStats.outputsCulled = vfxCtx.outputsCulled;
@@ -1018,6 +1669,9 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
         if (coord != nullptr) {
             auto& b = *livePresentation.bundle;
             coord->candidateCount = 0u;
+            bool polledOffscreen = false;
+            bool hashedLiveSprites = false;
+            uint64_t liveSpriteHash = 0u;
             const uint64_t surfRev = screenAdapter.MetricsRevision() > 0u ? screenAdapter.MetricsRevision() : 1u;
             const uint32_t curDevGen = renderer.DeviceGeneration();
 
@@ -1033,6 +1687,17 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
 
                 // Compute per-target world hash (filtered by kindMask) so moving camera A or entities outside
                 // target B's mask never triggers spurious renders on target B.
+                // Target slots start at one. Keep the primary viewport (1) distinct
+                // across sprite, effect and UI input projections.
+                if (rec.handle.slot == 0u || rec.handle.slot >= UINT16_MAX) {
+                    step = MakeRuntimeError(ErrorCode::OutOfCapacity, "invalid target viewport", rec.handle.slot);
+                    break;
+                }
+                const auto targetViewportId = static_cast<uint16_t>(rec.handle.slot + 1u);
+                rhi::Rect2D clampedVp{};
+                bool emptyVp = false;
+                ComputeClampedViewport(camSt->config, rec.width, rec.height, clampedVp, emptyVp);
+
                 HashBuilder worldHb;
                 worldHb.U32(camSt->config.kindMask);
                 worldHb.U8(camSt->config.renderLivePresentation ? 1u : 0u);
@@ -1045,20 +1710,17 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                         continue;
                     }
                     const uint32_t visIdx = entOrd++;
-                    const MetaComponent* mc = sw->GetMeta(h);
-                    if (mc != nullptr && !mc->active) {
+                    render::ExtractedSprite2D extractedSprite{};
+                    if (!render::SceneExtractor2D::ReadSprite(*sw, h, extractedSprite)) {
                         continue;
                     }
                     if (camSt->config.kindMask != 0u) {
-                        const uint32_t kindBit = 1u << ((mc != nullptr ? mc->kind : 0u) & 31u);
+                        const uint32_t kindBit = 1u << ((extractedSprite.kind) & 31u);
                         if ((camSt->config.kindMask & kindBit) == 0u) {
                             continue;
                         }
                     }
-                    const Sprite2DComponent* sp = sw->GetSprite2D(h);
-                    if (sp != nullptr && !sp->visible) {
-                        continue;
-                    }
+                    const Sprite2DComponent* sp = extractedSprite.hasSprite ? &extractedSprite.sprite : nullptr;
                     if (visIdx >= frozenVisibilityActors.Size()) {
                         continue;
                     }
@@ -1074,11 +1736,58 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                     worldHb.F32(vis.height);
                     worldHb.U32(sp != nullptr ? sp->colorRgba : 0xFFFFFFFFu);
                     worldHb.U64(sp != nullptr ? sp->textureAssetId : 0u);
+                    worldHb.U32(extractedSprite.kind);
+                    worldHb.U8(sp != nullptr ? 1u : 0u);
+                    if (!emptyVp && (!sp || sp->shape != SpriteShape2D::SdfRect)) {
+                        const auto texture = sp && sp->textureAssetId != 0u
+                            ? ResolveSpriteTexture(sp->textureAssetId) : renderer.SpriteAtlasTexture();
+                        worldHb.U64(texture.value);
+                    }
+                    if (sp != nullptr) {
+                        worldHb.U32(sp->materialSlotId);
+                        if (!emptyVp && sp->materialSlotId != 0u) {
+                            const auto mapped = ResolveSpriteMaterialPipeline(
+                                this, renderer, sp->blend, sp->materialSlotId, false);
+                            worldHb.U64(mapped.IsOk() ? mapped.Value().value : 0u);
+                        }
+                        worldHb.U32(sp->atlasTileIndex);
+                        worldHb.U8(sp->useExplicitUv ? 1u : 0u);
+                        worldHb.F32(sp->u0);
+                        worldHb.F32(sp->v0);
+                        worldHb.F32(sp->u1);
+                        worldHb.F32(sp->v1);
+                        worldHb.F32(sp->cornerRadius);
+                        worldHb.F32(sp->zOrder);
+                        worldHb.I32(sp->sortingLayer);
+                        worldHb.I32(sp->zIndex);
+                        worldHb.U8(static_cast<uint8_t>(sp->shape));
+                        worldHb.U8(static_cast<uint8_t>(sp->blend));
+                        worldHb.U8(static_cast<uint8_t>(sp->sampler));
+                    }
                 }
-                if (camSt->config.renderLivePresentation) {
-                    worldHb.U32(static_cast<uint32_t>(b.activeSpriteDraws.Size()));
-                    worldHb.U32(b.lastExtractedVfxQuads);
-                    worldHb.U64(b.tweenStepsExecuted);
+                if (!emptyVp && camSt->config.renderLivePresentation) {
+                    if (!b.activeSpriteDraws.IsEmpty() && !hashedLiveSprites) {
+                        liveSpriteHash = HashLiveSpritePlan(b.spritePlanScratch);
+                        hashedLiveSprites = true;
+                    }
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+                    worldHb.U64(b.spineWorldHash);
+#endif
+                    worldHb.U64(liveSpriteHash);
+                    HashLiveVfxView(worldHb, b);
+                    worldHb.U64(rex.worldKey);
+                    worldHb.U8(hasWorldVfx ? 1u : 0u);
+                    if (hasWorldVfx) {
+                        worldHb.U64(worldVfxHash);
+                        worldHb.U64(meta.vfxStepCount);
+                        worldHb.U64(vfxOutputSet.ActiveDeviceGeneration());
+                        worldHb.U32(vfxHandle.generation);
+                        worldHb.U8(vfxPositionOverrideActive ? 1u : 0u);
+                        if (vfxPositionOverrideActive) {
+                            worldHb.F32(vfxPositionOverride.x);
+                            worldHb.F32(vfxPositionOverride.y);
+                        }
+                    }
                 }
                 const uint64_t curWorldHash = worldHb.Finish();
 
@@ -1096,19 +1805,30 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                     }
                 }
 
-                rhi::Rect2D clampedVp{};
-                bool emptyVp = false;
-                ComputeClampedViewport(camSt->config, rec.width, rec.height, clampedVp, emptyVp);
-
+                camera::CameraView2D targetView{};
                 Mat3 worldToTargetPx = Mat3::Identity();
                 Transform2D targetPxToWorld = Transform2D::Identity();
-                BuildOffscreenCameraTransforms(camSt->config, clampedVp, rec.width, rec.height, worldToTargetPx,
-                                               targetPxToWorld);
+                if (!emptyVp) {
+                    const auto vp = BuildOffscreenCameraTransforms(camSt->config, clampedVp);
+                    if (vp.IsErr()) {
+                        step = Result<void>::Failure(vp.GetError());
+                        break;
+                    }
+                    targetView.projection = vp.Value();
+                    worldToTargetPx = targetView.projection.worldToScreen;
+                    const auto& inv = vp.Value().screenToWorld.m;
+                    targetPxToWorld = Transform2D(inv[0][0], inv[0][1], inv[0][2], inv[1][0], inv[1][1], inv[1][2]);
+                }
 
                 camSt->candidateGraphics.BeginFrame();
                 renderer.ConfigureGraphics(camSt->candidateGraphics);
+                camSt->candidateGraphics.SetActiveCanvas(kWorldCanvasId, render::kWorldCanvasDefaultOrder, 0u,
+                                                          targetViewportId);
                 uint32_t extractedDraws = 0u;
                 HashBuilder sceneHb;
+                // Reuse the camera-filtered draw inputs. Equal geometry and color can
+                // still differ in order, UVs, material or live sprite content.
+                sceneHb.U64(curWorldHash);
                 sceneHb.U32(rec.handle.slot);
                 sceneHb.U32(rec.width);
                 sceneHb.U32(rec.height);
@@ -1136,20 +1856,17 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                             continue;
                         }
                         const uint32_t visIdx = ord2++;
-                        const MetaComponent* mc = sw->GetMeta(h);
-                        if (mc != nullptr && !mc->active) {
+                        render::ExtractedSprite2D extractedSprite{};
+                        if (!render::SceneExtractor2D::ReadSprite(*sw, h, extractedSprite)) {
                             continue;
                         }
                         if (camSt->config.kindMask != 0u) {
-                            const uint32_t kindBit = 1u << ((mc != nullptr ? mc->kind : 0u) & 31u);
+                            const uint32_t kindBit = 1u << ((extractedSprite.kind) & 31u);
                             if ((camSt->config.kindMask & kindBit) == 0u) {
                                 continue;
                             }
                         }
-                        const Sprite2DComponent* sp = sw->GetSprite2D(h);
-                        if (sp != nullptr && !sp->visible) {
-                            continue;
-                        }
+                        const Sprite2DComponent* sp = extractedSprite.hasSprite ? &extractedSprite.sprite : nullptr;
                         if (visIdx >= frozenVisibilityActors.Size()) {
                             continue;
                         }
@@ -1184,7 +1901,7 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                                                                                   : render::FilterMode2D::Nearest;
                         opts.materialBindingId = materialSlotId;
                         opts.sortingLayer = sp != nullptr ? sp->sortingLayer : 0;
-                        opts.zIndex = sp != nullptr ? sp->zIndex : static_cast<int16_t>(mc != nullptr ? mc->kind : 0u);
+                        opts.zIndex = sp != nullptr ? sp->zIndex : static_cast<int16_t>(extractedSprite.kind);
                         opts.explicitStableOrder = 100u + static_cast<uint64_t>(visIdx);
                         opts.entityStableId = h.raw;
                         opts.isOpaque = (blend == SpriteBlendMode2D::Opaque);
@@ -1195,7 +1912,7 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                         } else {
                             rhi::TextureHandle tex = renderer.SpriteAtlasTexture();
                             if (sp != nullptr && sp->textureAssetId != 0u) {
-                                const rhi::TextureHandle projTex = renderer.ResolveProjectTexture(sp->textureAssetId);
+                                const rhi::TextureHandle projTex = ResolveSpriteTexture(sp->textureAssetId);
                                 if (!projTex.IsValid()) {
                                     step = Result<void>::Failure(MakeRuntimeError(
                                         ErrorCode::NotFound, "project texture unavailable for offscreen target",
@@ -1204,19 +1921,13 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                                 }
                                 tex = projTex;
                             }
-                            Rect2 uvRect(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f));
-                            if (sp != nullptr) {
-                                if (sp->useExplicitUv) {
-                                    uvRect = Rect2(Vec2(sp->u0, sp->v0), Vec2(sp->u1 - sp->u0, sp->v1 - sp->v0));
-                                } else if (sp->textureAssetId == 0u) {
-                                    const uint32_t tile = sp->atlasTileIndex & 3u;
-                                    const float u0 = (tile & 1u) ? 0.5f : 0.0f;
-                                    const float v0 = (tile & 2u) ? 0.5f : 0.0f;
-                                    uvRect = Rect2(Vec2(u0, v0), Vec2(0.5f, 0.5f));
-                                }
+                            const auto uv = ResolveSpriteUv(sp);
+                            if (uv.IsErr()) {
+                                step = Result<void>::Failure(uv.GetError());
+                                break;
                             }
-                            step = camSt->candidateGraphics.DrawImage(tex, uvRect, dstRect, drawRot, zDepth, colorRgba,
-                                                                      opts);
+                            step = camSt->candidateGraphics.DrawImage(tex, uv.Value(), dstRect, drawRot, zDepth,
+                                                                      colorRgba, opts);
                         }
                         if (step.IsOk()) {
                             ++extractedDraws;
@@ -1233,26 +1944,73 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                         }
                     }
 
+                    if (step.IsOk() && camSt->config.renderLivePresentation && hasWorldVfx) {
+                        auto view = offscreenVfxBase;
+                        view.graphics = &camSt->candidateGraphics;
+                        view.composer = nullptr;
+                        view.worldOutputsOnly = true;
+                        view.worldCameraView = &targetView;
+                        view.hasExplicitViewportRect = true;
+                        view.explicitViewportRect = Rect2(
+                            Vec2(static_cast<float>(clampedVp.x), static_cast<float>(clampedVp.y)),
+                            Vec2(static_cast<float>(clampedVp.width), static_cast<float>(clampedVp.height)));
+                        auto targetExtract = rex;
+                        targetExtract.viewportId = targetViewportId;
+                        targetExtract.userData = &view;
+                        const auto start = camSt->candidateGraphics.Items().Size();
+                        step = vfxSystem.Extract(targetExtract);
+                        if (step.IsOk()) {
+                            extractedDraws += static_cast<uint32_t>(camSt->candidateGraphics.Items().Size() - start);
+                            sceneHb.U64(worldVfxHash);
+                            sceneHb.U64(meta.vfxStepCount);
+                            sceneHb.U64(vfxOutputSet.ActiveDeviceGeneration());
+                            sceneHb.U32(view.quadInstancesSubmitted);
+                            sceneHb.U32(view.trailVerticesSubmitted);
+                        }
+                    }
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+                    if (step.IsOk() && camSt->config.renderLivePresentation && b.spineActors && b.presentationScene) {
+                        const auto before = camSt->candidateGraphics.Items().Size();
+                        step = b.spineActors->DrawWorld(*b.presentationScene, camSt->candidateGraphics,
+                            internal::MakeSpineDrawState(renderer), rec.handle.generation, targetViewportId);
+                        if (step) {
+                            extractedDraws += static_cast<uint32_t>(camSt->candidateGraphics.Items().Size() - before);
+                            sceneHb.U64(b.spineWorldHash);
+                        }
+                    }
+#endif
                     if (step.IsOk() && camSt->config.renderLivePresentation && !b.activeSpriteDraws.IsEmpty()) {
                         nova::presentation::sprites::ViewportExtractionDesc vp{};
-                        vp.viewportId = static_cast<uint16_t>(rec.handle.slot);
+                        vp.viewportId = targetViewportId;
                         vp.targetId = rec.handle.slot;
                         vp.targetGeneration = rec.handle.generation;
                         vp.deviceEpoch = curDevGen;
-                        vp.canvasId = 0u;
+                        vp.canvasId = kWorldCanvasId;
                         vp.canvasOrder = render::kWorldCanvasDefaultOrder;
                         vp.enableCulling = false;
-                        const nova::presentation::sprites::SpriteBatchSubmitResult exRes =
-                            nova::presentation::sprites::SpriteExtractor::ExtractViewport(
-                                b.spriteCache, vp, {}, b.activeSpriteDraws.AsSpan(), {}, allocator,
-                                b.spritePlanScratch);
-                        if (exRes.error.IsOk() && !b.spritePlanScratch.segments.IsEmpty()) {
+                        // Both views use identical unculled world geometry, sort and budgets.
+                        // SubmitPlanToGraphics2D reads the canvas and viewport from plan.viewport.
+                        // Restore it before inspecting the result, also on a failed reservation.
+                        if (!b.spritePlanScratch.segments.IsEmpty()) {
+                            const auto savedViewport = b.spritePlanScratch.viewport;
+                            b.spritePlanScratch.viewport = vp;
                             step = nova::presentation::sprites::SpriteExtractor::SubmitPlanToGraphics2D(
                                 b.spritePlanScratch, camSt->candidateGraphics);
+                            b.spritePlanScratch.viewport = savedViewport;
                             if (step.IsOk()) {
                                 extractedDraws += b.spritePlanScratch.stats.segmentCount;
                                 sceneHb.U32(b.spritePlanScratch.stats.segmentCount);
                             }
+                        }
+                    }
+                    if (step.IsOk() && camSt->config.renderLivePresentation && !b.liveVfxSlots.IsEmpty()) {
+                        const auto before = camSt->candidateGraphics.Items().Size();
+                        step = ExtractLiveVfxView(*this, camSt->candidateGraphics,
+                                                  targetViewportId, rec.handle.generation);
+                        if (step.IsOk()) {
+                            extractedDraws += static_cast<uint32_t>(camSt->candidateGraphics.Items().Size() - before);
+                            HashLiveVfxView(sceneHb, b);
                         }
                     }
                     if (step.IsOk()) {
@@ -1278,13 +2036,30 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                 cand.extractedSceneHash = sceneHb.Finish();
                 cand.metricsRevision = surfRev;
                 cand.extractedDrawCount = extractedDraws;
+                if (!polledOffscreen) {
+                    PollOffscreenBackings(*coord, b, *device);
+                    polledOffscreen = true;
+                }
+                step = ReserveOffscreenBacking(*coord, cand, activeWorldKey != 0u ? activeWorldKey : 1u, b, *device);
+                if (step.IsErr()) {
+                    camSt->status.lastError = step.GetError();
+                    camSt->status.lastError.position = rec.handle.slot;
+                    ++camSt->status.failureCount;
+                    step = Result<void>::Failure(camSt->status.lastError);
+                    break;
+                }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-                cand.candidateCameraToken.viewportId = rec.handle.slot;
+                cand.candidateCameraToken.viewportId = targetViewportId;
                 cand.candidateCameraToken.metricsRevision = surfRev;
                 cand.candidateCameraToken.cameraGeneration = camSt->cameraGeneration;
                 cand.candidateCameraToken.presentationToken = 0u;
                 cand.candidateCameraToken.targetPixelToWorld = targetPxToWorld;
                 cand.candidateCameraToken.valid = !emptyVp;
+                cand.candidateCameraToken.hasPixelViewport = true;
+                cand.candidateCameraToken.pixelViewport = {
+                    static_cast<float>(clampedVp.x), static_cast<float>(clampedVp.y),
+                    static_cast<float>(clampedVp.x) + static_cast<float>(clampedVp.width),
+                    static_cast<float>(clampedVp.y) + static_cast<float>(clampedVp.height)};
                 if (const ui_presentation::RegisteredTargetDesc* prevDesc = b.uiBridge.FindTarget(rec.handle.slot);
                     prevDesc != nullptr) {
                     cand.hadPrevTargetState = true;
@@ -1296,9 +2071,9 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                 }
                 // Stage candidate CameraInverseToken so uiBridge.RenderSlotInPlace captures it into m_candidateHits.
                 // DiscardExtractedCandidateFrame() restores prevCameraToken if any later stage fails!
-                (void)b.uiBridge.UpdateTargetContent(rec.handle.slot, rec.contentVersion, b.uiBridge.DeviceEpoch(),
-                                                     rec.gpuTexture, cand.candidateCameraToken.valid,
-                                                     cand.candidateCameraToken);
+                step = b.uiBridge.UpdateTargetContent(rec.handle.slot, cand.contentVersion, b.uiBridge.DeviceEpoch(),
+                                                       cand.backing->texture, cand.candidateCameraToken.valid,
+                                                       cand.candidateCameraToken);
 #endif
             }
             if (step.IsErr()) {
@@ -1308,12 +2083,87 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
         }
     }
 
+    {
+        // Preflight all dynamic targets before UI extraction can upload an atlas or generated
+        // texture. The frozen data is independent of the main-frame batcher. No prefix is
+        // submitted until both the logical graph and concrete device commands are validated.
+        OffscreenCoordinator* coord = FindCoordinatorByImpl(this);
+        const bool hasCandidates = coord != nullptr && coord->candidateCount > 0u;
+        const uint64_t tOffscreenStartNs = SampleMonotonicNs();
+        if (hasCandidates) {
+            renderer.DiscardPreparedOffscreenTargets();
+            if (!livePresentation.bundle) {
+                DiscardExtractedCandidateFrame();
+                return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "offscreen bundle expired", 70u));
+            }
+            auto& b = *livePresentation.bundle;
+            if (!coord->offscreenBatcher.IsInitialized()) {
+                Result<void> bInit = coord->offscreenBatcher.Initialize(renderAllocator, 256u, 512u, 1024u);
+                if (bInit.IsErr()) {
+                    DiscardExtractedCandidateFrame();
+                    lastFrameResult.code = RuntimeFrameResultCode::Failed;
+                    lastFrameResult.firstError = bInit.GetError();
+                    return bInit;
+                }
+            }
+
+            for (uint32_t ci = 0u; ci < coord->candidateCount; ++ci) {
+                OffscreenCandidateWork& cand = coord->candidates[ci];
+                OffscreenTargetCameraState* camSt = FindCameraStateBySlot(*coord, cand.targetSlot);
+                if (cand.recordIndex >= b.offscreenTargets.Size() || !cand.poolWriteBegun || cand.backing == nullptr ||
+                    !cand.backing->texture.IsValid() || camSt == nullptr) {
+                    DiscardExtractedCandidateFrame();
+                    return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "offscreen candidate expired",
+                                                                  cand.targetSlot));
+                }
+                auto& rec = b.offscreenTargets[cand.recordIndex];
+                Result<void> prepared = Result<void>::Success();
+                if (!rec.active || !rec.handle.IsValid() || rec.handle.slot != cand.targetSlot ||
+                    rec.gpuTexture == cand.backing->texture || camSt->cameraGeneration != cand.cameraGeneration) {
+                    prepared = Result<void>::Failure(
+                        MakeRuntimeError(ErrorCode::StaleLease, "offscreen camera or binding changed", cand.targetSlot));
+                }
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+                if (prepared.IsOk() && camSt->failNextUploadForTest) {
+                    camSt->failNextUploadForTest = false;
+                    prepared = Result<void>::Failure(MakeRuntimeError(
+                        ErrorCode::IOError, "injected offscreen target upload failure", rec.handle.slot));
+                }
+#endif
+                if (prepared.IsOk()) {
+                    prepared = renderer.PrepareOffscreenTarget(
+                        cand.backing->texture, rec.width, rec.height, cand.worldToTargetPixel, cand.clampedViewport,
+                        cand.clearColor, camSt->candidateGraphics, coord->offscreenBatcher, nullptr, cand.emptyViewport);
+                }
+                if (prepared.IsErr()) {
+                    Error err = prepared.GetError();
+                    err.position = cand.targetSlot;
+                    camSt->status.targetSlot = cand.targetSlot;
+                    camSt->status.lastError = err;
+                    ++camSt->status.failureCount;
+                    const uint64_t end = SampleMonotonicNs();
+                    renderer.RecordOffscreenFrameStats(0u, 0u, 0u, end >= tOffscreenStartNs ? end - tOffscreenStartNs : 0u);
+                    DiscardExtractedCandidateFrame();
+                    lastFrameResult.code = RuntimeFrameResultCode::Failed;
+                    lastFrameResult.firstError = err;
+                    return Result<void>::Failure(err);
+                }
+            }
+        }
+
+        const uint64_t tPrepareEnd = SampleMonotonicNs();
+        if (hasCandidates) {
+            coord->prepareNs = tPrepareEnd >= tOffscreenStartNs ? tPrepareEnd - tOffscreenStartNs : 0u;
+        }
+    }
+
     // 5. Unified single-context UI submission into primary `graphics` on kScreenCanvasId.
     uint32_t extractedUiDraws = 0u;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     extractedUiFrameBegun = false;
     extractedUiPresentationPrepared = false;
     extractedUiNovaViewCallbacks = 0u;
+    extractedUiLayout = {};
     extractedUiGraphicsCpuBefore = graphics.CpuCopyBytes();
     if (uiEnabled && uiSystem.IsInitialized() && uiWindowStack.IsInitialized() &&
         uiWindowStack.GetStackDepth() > 0u) {
@@ -1332,6 +2182,7 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
             // to StageRenderImpl after GPU submission succeeds (TD-030).
             if (livePresentation.bundle) {
                 auto& b = *livePresentation.bundle;
+                RefreshUiImages(b, uiWindowStack, renderer);
                 FixedArray<ui_presentation::WindowDocumentBinding, ui_presentation::kMaxDocuments> bindings{};
                 uint32_t bindingCount = 0u;
                 for (size_t di = 0u; di < b.uiMountedDocActive.Size(); ++di) {
@@ -1355,6 +2206,13 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
                             Span<const ui_presentation::WindowDocumentBinding>(bindings.Data(), bindingCount),
                             &graphics, dpr > 0.0f ? dpr : 1.0f);
                         step = uiWindowStack.Render(&graphics);
+                        // RmlUi invokes OnRender through a void callback. Check the bridge
+                        // before flushing uploads or submitting any part of this frame.
+                        const auto& error = b.uiBridge.FirstError();
+                        if (error.latched && (step.IsOk() || detail::IsGlyphFencePending(step.GetError()))) {
+                            step = MakeRuntimeError(error.code, "UI presentation slot rejected during extraction",
+                                                    error.slotIndex);
+                        }
                         extractedUiNovaViewCallbacks =
                             ui_presentation::GetLastNovaViewRenderTrace().onRenderCallbacks;
                     }
@@ -1366,6 +2224,12 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
             }
 
             if (step.IsOk()) {
+                const StringView top = uiWindowStack.GetTopWindowId();
+                ui::UiWindowInfo info{};
+                if (!top.IsEmpty() && uiWindowStack.GetWindowInfo(top, info).IsOk() && info.visible) {
+                    extractedUiLayout.layoutRevision = uiSystem.GetContextStats(uiWindowStack.GetContext()).layoutVersion;
+                    extractedUiLayout.documentVersion = info.documentVersion;
+                }
                 extractedUiDraws = static_cast<uint32_t>(graphics.Items().Size() - itemsBeforeUi);
                 rhi::SubmissionToken uploadTok{};
                 Result<uint32_t> flushed = uiSystem.FlushAtlasUploads(&uploadTok);
@@ -1415,6 +2279,10 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
     info.stageCosts.timingAvailable = true;
 
     lastExtractedSnapshot = info;
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    devExtractedHash = worldStateHash;
+    devExtractedRaw = devCommittedRaw;
+#endif
     lastRenderStageCostStats = info.stageCosts;
     RecordLivePresentationFrameTelemetry(info.stageCosts.extractDurationNs);
     extractedTargetOverride = targetOverride;
@@ -1461,144 +2329,124 @@ Result<void> Runtime2DAppImpl::StageRenderImpl() noexcept {
     renderer.SetModalBackdropActive(false);
 #endif
 
-    // TD-030: Execute pending dynamic camera-driven offscreen target render passes BEFORE main RenderFrame
-    // so <nova-view> quads sample fresh camera-driven GPU textures with ZERO WaitIdle().
+    // Include the final UI draw stream in the logical graph before the device preflight.
     OffscreenCoordinator* coord = FindCoordinatorByImpl(this);
-    uint32_t offscreenTargetsRendered = 0u;
-    uint32_t offscreenPassCount = 0u;
-    uint32_t offscreenSubmitCount = 0u;
-    const uint64_t tOffscreenStartNs = SampleMonotonicNs();
-    if (coord != nullptr && coord->candidateCount > 0u && livePresentation.bundle) {
-        auto& b = *livePresentation.bundle;
-        const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
-        if (!coord->offscreenBatcher.IsInitialized()) {
-            Result<void> bInit = coord->offscreenBatcher.Initialize(renderAllocator, 256u, 512u, 1024u);
-            if (bInit.IsErr()) {
-                DiscardExtractedCandidateFrame();
-                lastFrameResult.code = RuntimeFrameResultCode::Failed;
-                lastFrameResult.firstError = bInit.GetError();
-                return bInit;
-            }
+    const bool hasCandidates = coord != nullptr && coord->candidateCount > 0u;
+    if (hasCandidates) {
+        if (!livePresentation.bundle) {
+            DiscardExtractedCandidateFrame();
+            return MakeRuntimeError(ErrorCode::StaleLease, "offscreen bundle expired", 70u);
         }
-
-        for (uint32_t ci = 0u; ci < coord->candidateCount; ++ci) {
-            OffscreenCandidateWork& cand = coord->candidates[ci];
-            if (cand.recordIndex >= b.offscreenTargets.Size()) {
-                continue;
-            }
-            auto& rec = b.offscreenTargets[cand.recordIndex];
-            OffscreenTargetCameraState* camSt = FindCameraStateBySlot(*coord, cand.targetSlot);
-            if (!rec.active || !rec.handle.IsValid() || !rec.gpuTexture.IsValid() || camSt == nullptr) {
-                continue;
-            }
-
-            const uint64_t attempt = b.nextPresentationFrameId++;
-            Result<nova::presentation::targets::TargetCommandReceipt> beg =
-                b.renderTexturePool.BeginCandidateWrite(worldKey, rec.handle, attempt, nullptr, &b.targetFences);
-            if (beg.IsErr()) {
-                Error err = beg.GetError();
-                err.position = rec.handle.slot;
-                camSt->status.targetSlot = rec.handle.slot;
-                camSt->status.lastError = err;
-                ++camSt->status.failureCount;
-                const uint64_t tFailEndNs = SampleMonotonicNs();
-                renderer.RecordOffscreenFrameStats(offscreenTargetsRendered, offscreenPassCount, offscreenSubmitCount,
-                                                   tFailEndNs >= tOffscreenStartNs ? (tFailEndNs - tOffscreenStartNs)
-                                                                                   : 0u);
-                DiscardExtractedCandidateFrame();
-                lastFrameResult.code = RuntimeFrameResultCode::Failed;
-                lastFrameResult.firstError = err;
-                return Result<void>::Failure(err);
-            }
-            cand.attempt = attempt;
-            cand.poolWriteBegun = true;
-
-            Result<rhi::SubmissionToken> sub = Result<rhi::SubmissionToken>::Success(rhi::SubmissionToken{});
-#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
-            if (camSt->failNextUploadForTest) {
-                camSt->failNextUploadForTest = false;
-                sub = Result<rhi::SubmissionToken>::Failure(MakeRuntimeError(
-                    ErrorCode::IOError, "injected offscreen target upload failure", rec.handle.slot));
-            } else
-#endif
-            {
-                uint32_t targetDraws = 0u;
-                sub = renderer.RenderOffscreenTarget(rec.gpuTexture, rec.width, rec.height, cand.worldToTargetPixel,
-                                                     cand.clampedViewport, cand.clearColor, camSt->candidateGraphics,
-                                                     coord->offscreenBatcher, &targetDraws, cand.emptyViewport);
-            }
-
-            if (sub.IsErr()) {
-                Error err = sub.GetError();
-                err.position = rec.handle.slot;
-                camSt->status.targetSlot = rec.handle.slot;
-                camSt->status.lastError = err;
-                ++camSt->status.failureCount;
-                const uint64_t tFailEndNs = SampleMonotonicNs();
-                renderer.RecordOffscreenFrameStats(offscreenTargetsRendered, offscreenPassCount, offscreenSubmitCount,
-                                                   tFailEndNs >= tOffscreenStartNs ? (tFailEndNs - tOffscreenStartNs)
-                                                                                   : 0u);
-                DiscardExtractedCandidateFrame();
-                lastFrameResult.code = RuntimeFrameResultCode::Failed;
-                lastFrameResult.firstError = err;
-                return Result<void>::Failure(err);
-            }
-            cand.submittedToken = sub.Value();
-            ++offscreenTargetsRendered;
-            ++offscreenPassCount;
-            ++offscreenSubmitCount;
+        const auto plan = ValidateOffscreenGraph(*coord, activeWorldKey != 0u ? activeWorldKey : 1u,
+                                                 *livePresentation.bundle, graphics, !extractedTargetOverride.IsValid());
+        if (plan.IsErr()) {
+            DiscardExtractedCandidateFrame();
+            lastFrameResult.code = RuntimeFrameResultCode::Failed;
+            lastFrameResult.firstError = plan.GetError();
+            return plan.GetError();
         }
     }
-    const uint64_t tOffscreenEndNs = SampleMonotonicNs();
-    renderer.RecordOffscreenFrameStats(offscreenTargetsRendered, offscreenPassCount, offscreenSubmitCount,
-                                       tOffscreenEndNs >= tOffscreenStartNs ? (tOffscreenEndNs - tOffscreenStartNs)
-                                                                            : 0u);
+    struct Prefix {
+        OffscreenCoordinator* coord;
+        uint32_t submitted = 0u;
+        uint64_t elapsed = 0u;
+    } prefix{coord};
+    auto submitPrefix = +[](void* user) noexcept -> Result<void> {
+        auto& pending = *static_cast<Prefix*>(user);
+        auto& c = *pending.coord;
+        const uint64_t start = c.impl->SampleMonotonicNs();
+        Result<void> result = Result<void>::Success();
+        for (uint32_t i = 0u; i < c.candidateCount; ++i) {
+            auto& cand = c.candidates[i];
+            const auto sub = c.impl->renderer.SubmitPreparedOffscreenTarget(cand.backing->texture);
+            if (sub.IsErr()) {
+                Error err = sub.GetError();
+                err.position = cand.targetSlot;
+                if (auto* cam = FindCameraStateBySlot(c, cand.targetSlot); cam != nullptr) {
+                    cam->status.targetSlot = cand.targetSlot;
+                    cam->status.lastError = err;
+                    ++cam->status.failureCount;
+                }
+                result = Result<void>::Failure(err);
+                break;
+            }
+            cand.submittedToken = sub.Value();
+            cand.backing->lastUse = sub.Value();
+            ++pending.submitted;
+        }
+        const uint64_t end = c.impl->SampleMonotonicNs();
+        pending.elapsed = end >= start ? end - start : 0u;
+        return result;
+    };
 
-    const rhi::ColorF clearColor{0.05f, 0.08f, 0.14f, 1.0f};
-    Result<void> step = renderer.RenderFrame(graphics, batcher, clearColor, &lastRenderStats, extractedTargetOverride);
+    Result<void> step = renderer.RenderFrame(graphics, batcher, Renderer2D::kMainClearColor, &lastRenderStats,
+                                             extractedTargetOverride, hasCandidates ? submitPrefix : nullptr, &prefix);
+    const uint64_t prepareNs = hasCandidates ? coord->prepareNs : 0u;
+    renderer.RecordOffscreenFrameStats(prefix.submitted, prefix.submitted, prefix.submitted, prepareNs + prefix.elapsed);
+    if (hasCandidates && step.IsOk() && prefix.submitted != coord->candidateCount) {
+        step = Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "missing offscreen graph prefix", 70u));
+    }
+
+    // On a partially accepted frame the latest reader may be a successful main segment. If
+    // no main submission reached the queue, the candidate's own write remains the frontier.
+    const rhi::SubmissionToken mainToken = renderer.LastSubmissionToken();
+    if (mainToken.IsValid() && livePresentation.bundle) {
+        auto& b = *livePresentation.bundle;
+        const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
+        const targets::SubmissionFenceToken readFence{b.renderTexturePool.CurrentDeviceEpoch(), 0u, mainToken.value};
+        for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
+            auto& rec = b.offscreenTargets[i];
+            if (!rec.active || !rec.handle.IsValid()) {
+                continue;
+            }
+            bool usesCandidate = false;
+            if (hasCandidates) {
+                for (uint32_t j = 0u; j < coord->candidateCount; ++j) {
+                    auto& cand = coord->candidates[j];
+                    if (cand.recordIndex == i && cand.submittedToken.IsValid()) {
+                        cand.backing->lastUse = mainToken;
+                        usesCandidate = true;
+                        break;
+                    }
+                }
+            }
+            if (!usesCandidate && rec.gpuTexture.IsValid()) {
+                rec.gpuLastUse = mainToken;
+                const auto recorded = b.renderTexturePool.RecordPublishedUse(worldKey, rec.handle, readFence);
+                if (recorded.IsErr() && step.IsOk()) {
+                    step = recorded.GetError();
+                }
+            }
+        }
+    }
     const RenderGraphTelemetry tel = renderer.LastRenderGraphTelemetry();
     lastExtractedSnapshot.stageCosts.renderGraphCompileNs = tel.renderGraphCompileNs;
     lastExtractedSnapshot.stageCosts.encodeDurationNs = tel.encodeDurationNs;
     lastExtractedSnapshot.stageCosts.presentDurationNs = tel.presentDurationNs;
     lastRenderStageCostStats = lastExtractedSnapshot.stageCosts;
 
+    if (step.IsOk() && hasCandidates) {
+        step = PublishOffscreenCandidates(*coord, activeWorldKey != 0u ? activeWorldKey : 1u,
+                                          *livePresentation.bundle);
+    }
     if (step.IsOk()) {
         ++presentFrameId;
+        submittedUiLayout = extractedUiLayout;
         lastFrameResult.code = RuntimeFrameResultCode::Presented;
         lastFrameResult.firstError = Error{};
         if (coord != nullptr && coord->candidateCount > 0u && livePresentation.bundle) {
             auto& b = *livePresentation.bundle;
-            const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
-            const uint32_t poolEpoch = b.renderTexturePool.CurrentDeviceEpoch();
             const uint32_t curDevGen = renderer.DeviceGeneration();
             for (uint32_t ci = 0u; ci < coord->candidateCount; ++ci) {
                 OffscreenCandidateWork& cand = coord->candidates[ci];
-                if (cand.recordIndex >= b.offscreenTargets.Size()) {
-                    continue;
-                }
                 auto& rec = b.offscreenTargets[cand.recordIndex];
                 OffscreenTargetCameraState* camSt = FindCameraStateBySlot(*coord, cand.targetSlot);
-                if (cand.poolWriteBegun && rec.active && rec.handle.IsValid()) {
-                    nova::presentation::targets::SubmissionFenceToken poolTok{};
-                    poolTok.deviceEpoch = poolEpoch;
-                    poolTok.queueId = 0u;
-                    poolTok.value = cand.attempt;
-                    Result<nova::presentation::targets::TargetCommandReceipt> pub =
-                        b.renderTexturePool.PublishCandidate(worldKey, rec.handle, cand.attempt, poolTok, true,
-                                                             &b.targetFences);
-                    if (pub.IsOk()) {
-                        rec.contentVersion = pub.Value().contentVersion;
-                    }
-                    b.targetFences.MarkQueueCompleted(poolEpoch, 0u, cand.attempt);
-                    cand.poolWriteBegun = false;
-                }
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-                if (rec.active && rec.handle.IsValid()) {
-                    (void)b.uiBridge.UpdateTargetContent(rec.handle.slot, rec.contentVersion, b.uiBridge.DeviceEpoch(),
-                                                         rec.gpuTexture, cand.candidateCameraToken.valid,
-                                                         cand.candidateCameraToken);
-                }
-#endif
+                const OffscreenBacking old{cand.previousAllocation, rec.gpuTexture, rec.gpuLastUse};
+                rec.gpuTexture = cand.backing->texture;
+                rec.gpuLastUse = cand.backing->lastUse;
+                rec.contentVersion = cand.contentVersion;
+                *cand.backing = old;
+                cand.poolWriteBegun = false;
                 if (camSt != nullptr) {
                     camSt->dirty = false;
                     camSt->renderedDeviceGeneration = curDevGen;
@@ -1719,10 +2567,18 @@ Result<void> Runtime2DAppImpl::StageRenderImpl() noexcept {
     }
     if (extractedUiPresentationPrepared && livePresentation.bundle) {
         if (step.IsOk()) {
-            Result<uint64_t> pub = livePresentation.bundle->uiBridge.FinalizeAndPublishFrame(presentFrameId);
-            livePresentation.bundle->uiNovaViewRenderCallbacks += extractedUiNovaViewCallbacks;
-            livePresentation.bundle->uiSlotDrawsLastFrame =
-                pub.IsOk() ? static_cast<uint32_t>(livePresentation.bundle->uiBridge.LastFrameDraws().Size()) : 0u;
+            Result<uint64_t> pub = livePresentation.bundle->uiBridge.FinalizeAndPublishFrame(mainToken.value);
+            PublishUiImages(*livePresentation.bundle, pub.IsOk());
+            if (pub.IsErr()) {
+                step = pub.GetError();
+                lastFrameResult.code = RuntimeFrameResultCode::Failed;
+                lastFrameResult.firstError = pub.GetError();
+                lastFrameResult.firstErrorStage = static_cast<uint8_t>(Stage::Render);
+            } else {
+                livePresentation.bundle->uiNovaViewRenderCallbacks += extractedUiNovaViewCallbacks;
+                livePresentation.bundle->uiSlotDrawsLastFrame =
+                    static_cast<uint32_t>(livePresentation.bundle->uiBridge.LastFrameDraws().Size());
+            }
         } else {
             livePresentation.bundle->uiBridge.DiscardPreparedFrame();
         }
@@ -1736,17 +2592,53 @@ Result<void> Runtime2DAppImpl::StageRenderImpl() noexcept {
     extractedUiFrameBegun = false;
     extractedFrameReady = false;
     extractedTargetOverride = rhi::TextureViewHandle{};
+    // Both kernel-driven rendering and explicit redraws leave their borrows here.
+    // The normal path performs no memory snapshots, allocations, or LRU scans.
+    if (assetTrim.pendingBytes && domainsReady) {
+        memSession.CopySnapshot(memSnapScratch);
+        const uint64_t before = memSnapScratch.domains[domRender].activeBytes;
+        const bool trustedBefore = memSnapScratch.DomainTrusted(domRender);
+        if (renderer.TrimAssetCache(assetTrim)) {
+            memSession.CopySnapshot(memSnapScratch);
+            const uint64_t after = memSnapScratch.domains[domRender].activeBytes;
+            assetTrim.renderMeasurementValid = trustedBefore && memSnapScratch.DomainTrusted(domRender) && before >= after;
+            assetTrim.releasedRenderBytes = assetTrim.renderMeasurementValid ? before - after : 0u;
+            const auto requested = assetTrim.requestedBytes;
+            assetTrim.shortfallBytes = requested != UINT64_MAX && requested > assetTrim.releasedRenderBytes
+                ? requested - assetTrim.releasedRenderBytes : 0u;
+        }
+    }
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    // A submitted prefix or a failed UI publication cannot certify the extracted frame.
+    if (step.IsOk() && lastFrameResult.code == RuntimeFrameResultCode::Presented) {
+        devPresentedExtract = lastExtractedSnapshot.extractSeq;
+    }
+#endif
     return step;
 }
 
 Result<void> Runtime2DAppImpl::ExtractAndRender(rhi::TextureViewHandle targetOverride) noexcept {
+    // Explicit redraws do not run the kernel entry that normally resets this report.
+    lastFrameResult = RuntimeFrameResult{};
+    lastFrameResult.frameId = presentFrameId;
+    lastFrameResult.sessionId = runtimeSessionId;
+    lastFrameResult.worldKey = activeWorldKey;
+    lastFrameResult.simTick = meta.simTick;
+    lastFrameResult.surfaceVersion = screenAdapter.MetricsRevision();
+    lastFrameResult.deviceGeneration = renderer.DeviceGeneration();
     Result<void> step = StageExtractImpl(targetOverride);
     if (step.IsErr()) {
-        lastFrameResult.code = RuntimeFrameResultCode::Failed;
+        lastFrameResult.code = detail::IsGlyphFencePending(step.GetError())
+                                   ? RuntimeFrameResultCode::FrameSlotBusy : RuntimeFrameResultCode::Failed;
         lastFrameResult.firstError = step.GetError();
+        lastFrameResult.firstErrorStage = static_cast<uint8_t>(Stage::Extract);
         return step;
     }
-    return StageRenderImpl();
+    const auto result = StageRenderImpl();
+    if (result.IsErr()) {
+        lastFrameResult.firstErrorStage = static_cast<uint8_t>(Stage::Render);
+    }
+    return result;
 }
 
 void Runtime2DAppImpl::StageExtract(float) noexcept {
@@ -1755,13 +2647,16 @@ void Runtime2DAppImpl::StageExtract(float) noexcept {
     }
     Result<void> r = StageExtractImpl(overrideColorView);
     if (r.IsErr()) {
-        hasRenderError = true;
-        lastStepError = r.GetError();
-        CopyUtf8(lastFatalError, sizeof(lastFatalError), lastStepError.message);
-        LogEvent(diag::LogLevel::Error, StringView("Runtime2D.Extract"), StringView("rt.extract_error"),
-                 StringView(lastFatalError), lastStepError.code);
+        const Error error = r.GetError();
+        if (!detail::IsGlyphFencePending(error)) {
+            hasRenderError = true;
+            lastStepError = error;
+            CopyUtf8(lastFatalError, sizeof(lastFatalError), error.message);
+            LogEvent(diag::LogLevel::Error, StringView("Runtime2D.Extract"), StringView("rt.extract_error"),
+                     StringView(lastFatalError), error.code);
+        }
         if (kernel) {
-            kernel->AbortFrame(lastStepError);
+            kernel->AbortFrame(error);
         }
     }
 }
@@ -1796,7 +2691,7 @@ void Runtime2DApp::SetOverrideColorView(rhi::TextureViewHandle view) noexcept {
 }
 
 Result<void> Runtime2DApp::RenderFrame(rhi::TextureViewHandle overrideColorView) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 33u));
     }
     if (m_impl->livePresentation.bundle) {
@@ -1809,12 +2704,12 @@ Result<void> Runtime2DApp::RenderFrame(rhi::TextureViewHandle overrideColorView)
 }
 
 RuntimeFrameResultCode Runtime2DApp::RenderFrameWithResult(rhi::TextureViewHandle overrideColorView) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return RuntimeFrameResultCode::Failed;
     }
     const Result<void> result = RenderFrame(overrideColorView);
     if (result.IsErr()) {
-        m_impl->lastFrameResult.code = detail::IsFrameSlotBackpressure(result.GetError())
+        m_impl->lastFrameResult.code = detail::IsPresentationBackpressure(result.GetError())
                                            ? RuntimeFrameResultCode::FrameSlotBusy : RuntimeFrameResultCode::Failed;
         m_impl->lastFrameResult.firstError = result.GetError();
     }
@@ -1832,10 +2727,16 @@ rhi::SubmissionToken Runtime2DApp::LastSubmissionToken() const noexcept {
     const auto& frame = m_impl->lastFrameResult;
     const auto token = m_impl->lastRenderStats.submissionToken;
     if (frame.code != RuntimeFrameResultCode::Presented || frame.surfaceVersion != SurfaceVersion() ||
+        frame.sessionId != m_impl->runtimeSessionId || frame.worldKey != m_impl->activeWorldKey ||
+        frame.frameId != m_impl->presentFrameId ||
         frame.deviceGeneration != m_impl->renderer.DeviceGeneration() || token.epoch != m_impl->device->GetEpoch()) {
         return {};
     }
     return token;
+}
+
+Runtime2DApp::SubmittedUiLayout Runtime2DApp::LastSubmittedUiLayout() const noexcept {
+    return LastSubmissionToken().IsValid() ? m_impl->submittedUiLayout : SubmittedUiLayout{};
 }
 
 RuntimeClockState Runtime2DApp::CurrentClockState() const noexcept {
@@ -1858,63 +2759,94 @@ Result<void> Runtime2DApp::UpdateSurface(uint32_t width, uint32_t height, float 
     if (!IsInitialized() || width == 0u || height == 0u || !isfinite(dpr) || dpr <= 0.0f) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UpdateSurface", 34u));
     }
-    const uint32_t prevWidth = m_impl->width;
-    const uint32_t prevHeight = m_impl->height;
-    const float prevDpr = m_impl->dpr;
-    const camera::SafeAreaInsets prevSafeArea = m_impl->safeAreaInsets;
-    const camera::SafeAreaPolicy prevPolicy = m_impl->safeAreaPolicy;
-    const camera::ScaleMode prevScaleMode = m_impl->scaleMode;
-    const bool dimsChanged = (width != prevWidth || height != prevHeight);
-
-    Result<void> r = Result<void>::Success();
-    if (dimsChanged) {
-        r = m_impl->renderer.Resize(width, height);
-        if (r.IsErr()) {
-            return r;
-        }
+    if (m_impl->stepActive || m_impl->stepCameraStepped || m_impl->updatingSurface || m_impl->mountingPackage ||
+        (m_impl->input.IsInitialized() && m_impl->input.StepPhase() != input::StepPhase::Idle)) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "surface update requires a frame boundary", 34u);
     }
 
+    // Borrow the fixed-step scratch storage only between steps. A complete
+    // Camera2DSystem is too large for a local on the 64 KiB Web stack.
+    struct SurfaceScope {
+        explicit SurfaceScope(Runtime2DAppImpl& owner) noexcept : app(owner) { app.updatingSurface = true; }
+        ~SurfaceScope() { app.updatingSurface = false; }
+        Runtime2DAppImpl& app;
+    } scope(*m_impl);
+    camera::SurfaceMetrics metrics{};
+    metrics.logicalWidth = width;
+    metrics.logicalHeight = height;
+    metrics.rawDpr = dpr;
+    metrics.safeArea = safeArea;
+
+    camera::ScreenAdapter candidate = m_impl->screenAdapter;
+    m_impl->stepCameraBackup = m_impl->camera;
+    Result<void> r = PrepareRuntimeSurface(candidate, m_impl->stepCameraBackup, metrics, policy, scaleMode,
+                                           m_impl->maxDpr, false);
+    if (r.IsErr()) {
+        return r;
+    }
+
+    struct SurfaceCommit {
+        Runtime2DAppImpl& app;
+        const camera::ScreenAdapter& next;
+
+        static Result<void> Finish(void* context) noexcept {
+            auto& tx = *static_cast<SurfaceCommit*>(context);
+            auto& app = tx.app;
+            // Resolve already queued hits against the old RmlUi tree. A
+            // pending input retry was rejected at the frame boundary above.
+            Result<void> ready = app.input.IsInitialized() ? app.input.PumpOnly() : Result<void>::Success();
+            if (ready.IsErr()) {
+                return ready;
+            }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+            if (app.uiEnabled) {
+                ready = app.ApplyUiViewport(tx.next);
+                if (ready.IsErr()) {
+                    return ready;
+                }
+                ready = app.uiSystem.UpdateViewportLayout(app.uiCtx);
+            }
+#endif
+            // Cancel the old captures only once layout has succeeded. A
+            // rejection must not recreate the old render target.
+            if (ready.IsOk() && app.input.IsInitialized()) {
+                ready = app.input.SetSurface(tx.next);
+            }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+            if (ready.IsErr() && app.uiEnabled) {
+                Result<void> restore = app.ApplyUiViewport(app.screenAdapter);
+                if (restore.IsOk()) {
+                    restore = app.uiSystem.UpdateViewportLayout(app.uiCtx);
+                }
+                if (restore.IsErr()) {
+                    app.EnterWorldQuarantine(ready.GetError(), restore.GetError());
+                }
+            }
+#endif
+            return ready;
+        }
+    } commit{*m_impl, candidate};
+
+    const bool dimsChanged = width != m_impl->width || height != m_impl->height;
+    r = dimsChanged ? m_impl->renderer.ResizeWithCommit(width, height, SurfaceCommit::Finish, &commit)
+                    : SurfaceCommit::Finish(&commit);
+    if (r.IsErr()) {
+        return r;
+    }
+    m_impl->screenAdapter = candidate;
+    m_impl->camera = m_impl->stepCameraBackup;
     m_impl->width = width;
     m_impl->height = height;
     m_impl->dpr = dpr;
     m_impl->safeAreaInsets = safeArea;
     m_impl->safeAreaPolicy = policy;
     m_impl->scaleMode = scaleMode;
-    r = m_impl->ConfigureScreenAdapter();
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (r.IsOk() && m_impl->uiEnabled && m_impl->uiSystem.IsInitialized() && m_impl->uiCtx.IsValid()) {
-        r = m_impl->uiSystem.ResizeContext(m_impl->uiCtx, static_cast<int32_t>(width), static_cast<int32_t>(height),
-                                           m_impl->dpr);
-        if (r.IsOk()) {
-            r = m_impl->uiSystem.UpdateContext(m_impl->uiCtx, 0.0);
-        }
-    }
-#endif
-    if (r.IsErr()) {
-        m_impl->width = prevWidth;
-        m_impl->height = prevHeight;
-        m_impl->dpr = prevDpr;
-        m_impl->safeAreaInsets = prevSafeArea;
-        m_impl->safeAreaPolicy = prevPolicy;
-        m_impl->scaleMode = prevScaleMode;
-        if (dimsChanged) {
-            (void)m_impl->renderer.Resize(prevWidth, prevHeight);
-        }
-        (void)m_impl->ConfigureScreenAdapter();
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-        if (m_impl->uiEnabled && m_impl->uiSystem.IsInitialized() && m_impl->uiCtx.IsValid()) {
-            (void)m_impl->uiSystem.ResizeContext(m_impl->uiCtx, static_cast<int32_t>(prevWidth),
-                                                 static_cast<int32_t>(prevHeight), prevDpr);
-            (void)m_impl->uiSystem.UpdateContext(m_impl->uiCtx, 0.0);
-        }
-#endif
-        return r;
-    }
 
     if (m_impl->hostServices) {
         (void)m_impl->hostServices->lifecycle.OnSurfaceChanged(nullptr);
     }
     m_impl->CancelHudPress();
+    m_impl->primaryOrigins = {};
     if (m_impl->input.IsInitialized()) {
         (void)m_impl->input.CancelAllCaptures(false);
     }
@@ -1953,6 +2885,9 @@ Result<Vec2> Runtime2DApp::ScreenToWorld(Vec2 hostLogicalPos, camera::CameraSamp
     Result<camera::SnapshotToken> tok = m_impl->camera.GetSnapshotToken(kPrimaryViewportId);
     if (tok.IsErr()) {
         return tok.GetError();
+    }
+    if (tok.Value().metricsRevision != SurfaceVersion()) {
+        return MakeRuntimeError(ErrorCode::VersionMismatch, "camera and surface revisions differ", 34u);
     }
     return m_impl->camera.ScreenToWorld2D(tok.Value(), hostLogicalPos, sample);
 }
@@ -1998,6 +2933,12 @@ Result<bool> Runtime2DApp::ConsumePendingReadback(Span<uint8_t> outRgba) noexcep
 void Runtime2DApp::SetRenderGraphFaultModeForTest(RenderGraphFaultMode mode) noexcept {
     if (IsInitialized()) {
         m_impl->renderer.SetRenderGraphFaultMode(mode);
+    }
+}
+
+void Runtime2DApp::SetOffscreenPublishOrdinalFaultForTest(uint32_t ordinal) noexcept {
+    if (auto* coord = FindCoordinatorByImpl(m_impl); coord != nullptr) {
+        coord->failPublishOrdinalForTest = ordinal;
     }
 }
 
@@ -2108,12 +3049,30 @@ Result<void> SetRuntimeOffscreenTargetCamera(Runtime2DApp& app, uint32_t targetS
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::NotFound, "offscreen target slot not found", targetSlot));
     }
+    const auto& rec = b.offscreenTargets[static_cast<size_t>(recIdx)];
+    if (camera.hasViewportRect &&
+        (!isfinite(camera.viewportRect.position.x) || !isfinite(camera.viewportRect.position.y) ||
+         !isfinite(camera.viewportRect.size.x) || !isfinite(camera.viewportRect.size.y) ||
+         !isfinite(camera.viewportRect.End().x) || !isfinite(camera.viewportRect.End().y))) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite offscreen viewport", targetSlot);
+    }
+    rhi::Rect2D viewport{};
+    bool empty = false;
+    ComputeClampedViewport(camera, rec.width, rec.height, viewport, empty);
+    if (!empty) {
+        const auto projection = BuildOffscreenCameraTransforms(camera, viewport);
+        if (projection.IsErr()) {
+            return projection.GetError();
+        }
+    }
     OffscreenTargetCameraState* camSt = FindOrCreateCameraState(*coord, targetSlot);
     if (camSt == nullptr) {
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::OutOfCapacity, "offscreen camera slot table full", targetSlot));
     }
-    const auto& rec = b.offscreenTargets[static_cast<size_t>(recIdx)];
+    if (camSt->cameraGeneration == UINT64_MAX) {
+        return MakeRuntimeError(ErrorCode::Overflow, "offscreen camera generation exhausted", targetSlot);
+    }
     camSt->configured = true;
     camSt->targetSlot = targetSlot;
     camSt->config = camera;
@@ -2198,7 +3157,26 @@ Result<OffscreenTargetRenderStatus> QueryRuntimeOffscreenTargetStatus(const Runt
 
 OffscreenRecoveryReport QueryRuntimeOffscreenRecoveryReport(const Runtime2DApp& app) noexcept {
     const OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());
-    return coord != nullptr ? coord->lastRecoveryReport : OffscreenRecoveryReport{};
+    auto report = coord != nullptr ? coord->lastRecoveryReport : OffscreenRecoveryReport{};
+    // A later UI or VFX rebind can still roll back the whole group after the
+    // renderer has rebuilt every offscreen target. Only attached targets count.
+    if (app.IsDeviceLost()) {
+        report.allRecovered = false;
+        report.recoveredTargetCount = 0u;
+        if (report.firstError.IsOk()) {
+            report.firstError = MakeRuntimeError(ErrorCode::DeviceLost, "offscreen targets detached", 0u);
+        }
+        if (coord != nullptr && coord->impl != nullptr && coord->impl->livePresentation.bundle) {
+            const auto& targets = coord->impl->livePresentation.bundle->offscreenTargets;
+            report.totalActiveTargets = 0u;
+            for (size_t i = 0u; i < targets.Size(); ++i) {
+                if (targets[i].active && targets[i].handle.IsValid()) {
+                    ++report.totalActiveTargets;
+                }
+            }
+        }
+    }
+    return report;
 }
 
 Result<OffscreenSlotHitInfo> HitTestRuntimeNovaViewLogical(const Runtime2DApp& app, Vec2 logicalPoint) noexcept {
@@ -2257,6 +3235,9 @@ Result<OffscreenSlotHitInfo> ClickRuntimeNovaViewLogical(Runtime2DApp& app, Vec2
     if (!impl.livePresentation.bundle) {
         return Result<OffscreenSlotHitInfo>::Failure(
             MakeRuntimeError(ErrorCode::InvalidState, "presentation runtime uninitialized", 140u));
+    }
+    if (!app.IsFocused() || !app.CanAcceptUiInput() || app.IsDeviceLost()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "offscreen input suspended", 140u);
     }
     auto& b = *impl.livePresentation.bundle;
     const uint64_t surfRev = impl.screenAdapter.MetricsRevision() > 0u ? impl.screenAdapter.MetricsRevision() : 1u;

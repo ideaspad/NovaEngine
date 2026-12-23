@@ -291,7 +291,14 @@ public:
                                                              const Transform2D& hostToTarget,
                                                              uint32_t currentHostGeneration) noexcept;
 
+    // Explicit command query. Does not replace or expose a frame snapshot.
+    [[nodiscard]] Result<Transform2D> EvaluateInitialAttachment(SpineInstanceHandle handle, uint32_t bindingId,
+                                                               const Transform2D& hostToTarget,
+                                                               uint32_t currentHostGeneration) noexcept;
+
     // --- Slot interleaving bindings (spine.md §5.2) ---
+    [[nodiscard]] bool HasSlotKey(SpineInstanceHandle handle, uint32_t slotKey) const noexcept;
+    [[nodiscard]] bool HasSlotInterleave(SpineInstanceHandle handle, uint32_t slotKey) const noexcept;
     [[nodiscard]] Result<void> BindSlotInterleave(SpineInstanceHandle handle,
                                                   const SpineSlotInterleaveBinding& binding) noexcept;
     [[nodiscard]] Result<void> UnbindSlotInterleave(SpineInstanceHandle handle, uint32_t bindingId) noexcept;
@@ -355,16 +362,21 @@ private:
         uint32_t refCount = 0u;
     };
 
-    struct AssetSlot {
-        bool occupied = false;
+    // Frozen at instance creation. No pointers into the reloadable slot or its retired table.
+    struct AssetBinding {
         uint64_t assetGuid = 0u;
         uint32_t assetVersion = 0u;
         nova::spine::SpineAssetHandle privateHandle{};
-        nova::spine::SpineAssetDesc desc{};
         nova::spine::SpineCoordinateMapping coordMapping{};
         FixedArray<uint64_t, kMaxPagesPerSkeleton> pageTextureGuids{};
         FixedArray<rhi::TextureHandle, kMaxPagesPerSkeleton> pageTextureHandles{};
         uint32_t pageCount = 0u;
+    };
+
+    struct AssetSlot {
+        bool occupied = false;
+        AssetBinding current{};
+        nova::spine::SpineAssetDesc desc{};
         uint32_t activeInstanceRefCount = 0u;
         uint32_t currentHandleRefCount = 0u;
         FixedArray<RetiredPrivateAsset, kMaxRetiredPrivateHandles> retiredHandles{};
@@ -402,10 +414,7 @@ private:
         SpineClockDomain clockDomain = SpineClockDomain::WorldPresentation;
         uint32_t hostGeneration = 1u;
 
-        uint64_t assetGuid = 0u;
-        uint32_t assetVersion = 0u;
-        uint32_t leasedPageCount = 0u;
-        nova::spine::SpineAssetHandle boundPrivateAssetHandle{};
+        AssetBinding boundAsset{};
         nova::spine::SpineInstanceHandle privateInstance{};
 
         bool paused = false;
@@ -444,6 +453,11 @@ private:
     [[nodiscard]] const AssetSlot* FindAsset(uint64_t assetGuid) const noexcept;
     [[nodiscard]] InstanceSlot* ResolveInstance(SpineInstanceHandle handle) noexcept;
     [[nodiscard]] const InstanceSlot* ResolveInstance(SpineInstanceHandle handle) const noexcept;
+    [[nodiscard]] Result<Transform2D> ResolveAttachment(SpineInstanceHandle handle, uint32_t bindingId,
+                                                       const Transform2D& hostToTarget,
+                                                       uint32_t currentHostGeneration, bool allowInitial) noexcept;
+    [[nodiscard]] Result<void> CacheInitialBones(InstanceSlot& slot) noexcept;
+    [[nodiscard]] nova::spine::SpineEvaluationBuffers ScratchBuffers(uint32_t eventCapacity) noexcept;
     [[nodiscard]] Result<void> FlushDeferredCommandsForInstance(InstanceSlot& slot) noexcept;
     [[nodiscard]] Result<void> AppendBackendEvents(const InstanceSlot& inst,
                                                    Span<const nova::spine::SpineTrackEvent> rawEvents,
@@ -452,7 +466,6 @@ private:
                             FixedArray<nova::spine::SpineSlotBoundaryRule, kMaxInterleaveBindings>& outRules,
                             uint32_t& outCount) const noexcept;
     [[nodiscard]] Result<void> ConvertBackendOutputToSnapshot(
-        const AssetSlot& asset,
         const InstanceSlot& inst,
         uint64_t advanceSeq,
         uint64_t nextPoseVersion,

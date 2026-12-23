@@ -363,18 +363,29 @@ VSOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float2 c = kCorner[vid % 6u];
     float px = rect.x + c.x * rect.z;
     float py = rect.y + c.y * rect.w;
+    // ExpA CPU supplies evaluated center, angle and fade in the existing 48-byte payload.
+    if (modeFlags == 2u) {
+        float s = sin(uvr.x);
+        float cs = cos(uvr.x);
+        float2 local = (c - 0.5) * rect.z;
+        float2 rot = float2(local.x * cs - local.y * s, local.x * s + local.y * cs);
+        float2 world = clamp(rect.xy + rot, float2(0.0, 0.0), float2(1.0 / invTargetW, 1.0 / invTargetH));
+        px = world.x;
+        py = world.y;
+    }
     float ndcX = (px * invTargetW) * 2.0 - 1.0;
     float ndcY = 1.0 - (py * invTargetH) * 2.0;
     uint rgba = w2.x;
     VSOut o;
     o.pos = float4(ndcX, ndcY, 0.0, 1.0);
-    o.uv = lerp(uvr.xy, uvr.zw, c);
+    o.uv = modeFlags == 2u ? c : lerp(uvr.xy, uvr.zw, c);
     o.col = float4(
         float(rgba & 255u) / 255.0,
         float((rgba >> 8u) & 255u) / 255.0,
         float((rgba >> 16u) & 255u) / 255.0,
         float((rgba >> 24u) & 255u) / 255.0
     );
+    if (modeFlags == 2u) o.col.a *= (0.35 + 0.65 * uvr.y);
     o.flags = w2.y;
     return o;
 }
@@ -415,9 +426,9 @@ VSOut main(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float life = max(0.001, lrot.x);
     float u = frac(age / life);
     float t = u * life;
-    float2 pos = p0v0.xy + p0v0.zw * t + 0.5 * a0st.xy * (t * t);
+    precise float2 pos = p0v0.xy + p0v0.zw * t + 0.5 * a0st.xy * (t * t);
     float side = a0st.z;
-    float angle = lrot.y + lrot.z * t;
+    precise float angle = lrot.y + lrot.z * t;
     float s = sin(angle);
     float cs = cos(angle);
     float2 c = kCorner[vid % 6u];
@@ -804,14 +815,18 @@ public:
 
         m_cmdList->SetGraphicsRootSignature(m_rootSig);
         m_cmdList->SetGraphicsRootConstantBufferView(0u, m_cbvUpload->GetGPUVirtualAddress());
-        m_cmdList->SetGraphicsRootShaderResourceView(1u, dstBuf->GetGPUVirtualAddress());
         m_cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
         const uint32_t passes = (repeatDrawPasses == 0u) ? 1u : repeatDrawPasses;
         for (uint32_t p = 0u; p < passes; ++p) {
             for (uint32_t c = 0u; c < chunkCount; ++c) {
                 if (chunks[c].instanceCount > 0u) {
-                    m_cmdList->DrawInstanced(6u, chunks[c].instanceCount, 0u, chunks[c].startInstance);
+                    // The VS loads a raw SRV by zero-based SV_InstanceID. Supply
+                    // the first record through the root SRV byte offset.
+                    const uint64_t stride = isAnalytic ? sizeof(Birth64B) : sizeof(Instance48B);
+                    const uint64_t offset = stride * chunks[c].startInstance;
+                    m_cmdList->SetGraphicsRootShaderResourceView(1u, dstBuf->GetGPUVirtualAddress() + offset);
+                    m_cmdList->DrawInstanced(6u, chunks[c].instanceCount, 0u, 0u);
                 }
             }
         }
@@ -879,6 +894,58 @@ public:
         }
         return true;
     }
+
+    // Only called outside the measured interval, after ExecuteFrame's fence.
+    bool CopyRgba(uint8_t* packed) noexcept {
+        const D3D12_RESOURCE_DESC desc = m_renderTarget->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        uint64_t bytes = 0u;
+        m_device->GetCopyableFootprints(&desc, 0u, 1u, 0u, &footprint, nullptr, nullptr, &bytes);
+        ID3D12Resource* rb = nullptr;
+        char msg[256]{};
+        if (!CreateBufferResource(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                                  &rb, msg, sizeof(msg))) return false;
+        const bool copied = [&]() noexcept {
+            if (FAILED(m_allocator->Reset()) || FAILED(m_cmdList->Reset(m_allocator, nullptr))) return false;
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = m_renderTarget;
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            m_cmdList->ResourceBarrier(1u, &barrier);
+            D3D12_TEXTURE_COPY_LOCATION src{};
+            src.pResource = m_renderTarget;
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = rb;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint = footprint;
+            m_cmdList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            m_cmdList->ResourceBarrier(1u, &barrier);
+            if (FAILED(m_cmdList->Close())) return false;
+            ID3D12CommandList* lists[] = {m_cmdList};
+            m_queue->ExecuteCommandLists(1u, lists);
+            if (FAILED(m_queue->Signal(m_fence, ++m_fenceValue)) ||
+                FAILED(m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent)) ||
+                WaitForSingleObject(m_fenceEvent, INFINITE) != WAIT_OBJECT_0 ||
+                FAILED(m_device->GetDeviceRemovedReason())) return false;
+            void* data = nullptr;
+            const D3D12_RANGE range{0u, static_cast<size_t>(bytes)};
+            if (FAILED(rb->Map(0u, &range, &data))) return false;
+            const uint8_t* row = static_cast<const uint8_t*>(data) + footprint.Offset;
+            for (uint32_t y = 0u; y < targetHeight; ++y) {
+                memcpy(packed + y * targetWidth * 4u, row + y * footprint.Footprint.RowPitch, targetWidth * 4u);
+            }
+            const D3D12_RANGE empty{};
+            rb->Unmap(0u, &empty);
+            return true;
+        }();
+        rb->Release();
+        return copied;
+    }
+
 
 private:
     bool CreateBufferResource(D3D12_HEAP_TYPE heapType, uint64_t byteSize, D3D12_RESOURCE_STATES initState,
@@ -1143,13 +1210,44 @@ struct RoundScratch {
     }
 };
 
+// Keep one checked reference outside the timed rounds. Pair order follows the workload table.
+struct WorkloadProbe {
+    uint8_t* reference = nullptr;
+    size_t size = 0u;
+    WorkloadProbe() = default;
+    WorkloadProbe(const WorkloadProbe&) = delete;
+    WorkloadProbe& operator=(const WorkloadProbe&) = delete;
+    ~WorkloadProbe() { free(reference); }
+
+    bool Compare(const void* data, size_t bytes, bool first, bool last) noexcept {
+        if (first) {
+            if (reference) return false;
+            reference = static_cast<uint8_t*>(malloc(bytes));
+            if (!reference) return false;
+            memcpy(reference, data, bytes);
+            size = bytes;
+            return true;
+        }
+        if (!reference || size != bytes || memcmp(reference, data, bytes) != 0) return false;
+        if (last) {
+            free(reference);
+            reference = nullptr;
+            size = 0u;
+        }
+        return true;
+    }
+};
+
 // Executes one round (warmup + timed sampling) of a workload and appends raw samples to CSV.
 bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const BenchConfig& cfg, uint32_t roundIndex,
                       double invQpcFreqMs, uint64_t& ioFrameCounter, FILE* csvFile, WorkloadResult& ioResult,
                       RoundScratch& scratch, double* aggCpuPrep, uint32_t& aggCpuPrepN, double* aggCpuWait,
                       uint32_t& aggCpuWaitN, double* aggGpuExec, uint32_t& aggGpuExecN, uint32_t& aggGpuUnavailN,
-                      UnavailableReason& aggGpuUnavailReason, double* aggFrameTotal, uint32_t& aggFrameTotalN) noexcept {
-    SeedDeterministicParticles(cfg.targetSize, cfg.targetSize, spec.quadSidePx);
+                      UnavailableReason& aggGpuUnavailReason, double* aggFrameTotal, uint32_t& aggFrameTotalN,
+                      WorkloadProbe* probe = nullptr) noexcept {
+    // ExpC fixes the centers at the largest size so smaller quads only change coverage.
+    SeedDeterministicParticles(cfg.targetSize, cfg.targetSize,
+                               spec.kind == WorkloadKind::ExpCFillRate ? 32.0f : spec.quadSidePx);
 
     // Pre-upload full analytic birth table once before warmup so 0-replace frames only upload 256B CBV!
     if (spec.kind == WorkloadKind::ExpAAnalytic) {
@@ -1211,8 +1309,48 @@ bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const Be
         D3D12BenchContext::PipelineKind pipeKind = D3D12BenchContext::PipelineKind::CpuInstanced;
         const void* uploadPtr = g_instances;
 
-        if (spec.kind == WorkloadKind::ExpACpu || spec.kind == WorkloadKind::ExpBGroupSplit ||
-            spec.kind == WorkloadKind::ExpCFillRate) {
+        // Matched ExpA births. Each replacement mirrors the spawn and its horizontal velocity.
+        const uint32_t rep = spec.replacementsPerFrame;
+        const uint32_t startSlot = (f * rep) % kMaxParticles;
+        if (rep > kMaxParticles - startSlot) return false;
+        for (uint32_t r = 0u; r < rep; ++r) {
+            Birth64B& b = g_births[startSlot + r];
+            b.x0 = static_cast<float>(cfg.targetSize) - b.x0;
+            b.vx = -b.vx;
+            b.birthTime = simTime;
+            ++b.birthSeq;
+        }
+
+        if (spec.kind == WorkloadKind::ExpACpu) {
+            for (uint32_t i = 0u; i < kMaxParticles; ++i) {
+                const Birth64B& b = g_births[i];
+                const float age = fmaxf(0.0f, simTime - b.birthTime);
+                const float cycles = age / b.lifetime;
+                const float u = cycles - floorf(cycles);
+                const float t = u * b.lifetime;
+                Instance48B& inst = g_instances[i];
+                inst.x = b.x0 + b.vx * t + 0.5f * b.ax * (t * t);
+                inst.y = b.y0 + b.vy * t + 0.5f * b.ay * (t * t);
+                inst.w = inst.h = b.sizePx;
+                inst.u0 = b.angle0 + b.angVel * t;
+                inst.v0 = 1.0f - fabsf(2.0f * u - 1.0f);
+                inst.u1 = inst.v1 = 0.0f;
+                inst.colorRgba = b.colorRgba;
+                inst.flags = b.emitterId & 1u;
+                inst.layer = b.emitterId;
+                inst.pad = 0u;
+                ++slotsScanned;
+                // Same nominal coverage estimate as the analytic case.
+                (void)overdraw.AccumulateQuad(1u, Rect2{Vec2{g_soa.posX[i], g_soa.posY[i]},
+                                                        Vec2{spec.quadSidePx, spec.quadSidePx}});
+            }
+            chunks[0] = {0u, kMaxParticles};
+            chunkCount = 1u;
+            uploadBytes = static_cast<uint64_t>(kMaxParticles) * sizeof(Instance48B);
+            breaks.RecordBatchBreak(0u, 0u, PresentationBreakReason::FirstBatch, 0u);
+            breaks.SetDrawCounts(1u, 1u);
+            breaks.SetGeometryTotals(kMaxParticles, kMaxParticles * 4u, kMaxParticles * 6u, uploadBytes, uploadBytes);
+        } else if (spec.kind == WorkloadKind::ExpBGroupSplit || spec.kind == WorkloadKind::ExpCFillRate) {
             pipeKind = spec.useSimplePs ? D3D12BenchContext::PipelineKind::SimplePs
                                         : D3D12BenchContext::PipelineKind::CpuInstanced;
             const uint32_t groups = (spec.groupCount > 0u) ? spec.groupCount : 1u;
@@ -1248,8 +1386,9 @@ bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const Be
                         g_soa.posX[idx] = nx;
                         g_soa.posY[idx] = ny;
                     }
-                    const float px = g_soa.posX[idx];
-                    const float py = g_soa.posY[idx];
+                    const bool fixedCenter = spec.kind == WorkloadKind::ExpCFillRate;
+                    const float px = fixedCenter ? g_births[idx].x0 - spec.quadSidePx * 0.5f : g_soa.posX[idx];
+                    const float py = fixedCenter ? g_births[idx].y0 - spec.quadSidePx * 0.5f : g_soa.posY[idx];
                     const float sw = spec.quadSidePx;
                     const float sh = spec.quadSidePx;
                     (void)overdraw.AccumulateQuad(1u, Rect2{Vec2{px, py}, Vec2{sw, sh}});
@@ -1264,8 +1403,9 @@ bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const Be
                     inst.u1 = 1.0f;
                     inst.v1 = 1.0f;
                     inst.colorRgba = g_soa.color[idx];
-                    inst.flags = (g & 1u);
-                    inst.layer = g;
+                    // Keep the 64x128 reference pattern independent of draw boundaries.
+                    inst.layer = spec.kind == WorkloadKind::ExpBGroupSplit ? idx / 128u : g;
+                    inst.flags = inst.layer & 1u;
                     inst.pad = 0u;
                 }
                 if (chunkCount < 256u) {
@@ -1279,15 +1419,7 @@ bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const Be
         } else if (spec.kind == WorkloadKind::ExpAAnalytic) {
             pipeKind = D3D12BenchContext::PipelineKind::Analytic;
             breaks.RecordBatchBreak(0u, 0u, PresentationBreakReason::FirstBatch, 0u);
-            const uint32_t rep = spec.replacementsPerFrame;
-            const uint32_t startSlot = (rep > 0u) ? ((f * rep) % kMaxParticles) : 0u;
-            const uint32_t contiguousCount = (startSlot + rep <= kMaxParticles) ? rep : (kMaxParticles - startSlot);
-            for (uint32_t r = 0u; r < contiguousCount; ++r) {
-                const uint32_t idx = startSlot + r;
-                g_births[idx].birthTime = simTime;
-                g_births[idx].birthSeq = f * kMaxParticles + r;
-                ++slotsScanned;
-            }
+            slotsScanned = rep;
             // Accumulate conservative analytic coverage estimate over active 8,192 quads.
             for (uint32_t i = 0u; i < kMaxParticles; ++i) {
                 (void)overdraw.AccumulateQuad(1u, Rect2{Vec2{g_soa.posX[i], g_soa.posY[i]},
@@ -1295,7 +1427,7 @@ bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const Be
             }
             uploadPtr = &g_births[startSlot];
             dstByteOffset = static_cast<uint64_t>(startSlot) * sizeof(Birth64B);
-            const uint64_t birthCopyBytes = static_cast<uint64_t>(contiguousCount) * sizeof(Birth64B);
+            const uint64_t birthCopyBytes = static_cast<uint64_t>(rep) * sizeof(Birth64B);
             const Result<uint64_t> estAna = EstimateAnalyticUploadBytes(rep, sizeof(FrameParamsCbv));
             uploadBytes = birthCopyBytes; // Actual GPU buffer copy (CBV 256B always uploaded separately).
             chunks[0] = {0u, kMaxParticles};
@@ -1385,7 +1517,8 @@ bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const Be
         cbv.simTimeSec = simTime;
         cbv.fillPasses = 1.0f;
         cbv.shaderWorkIters = spec.shaderWorkIters;
-        cbv.modeFlags = (spec.kind == WorkloadKind::ExpAAnalytic) ? 1u : 0u;
+        cbv.modeFlags = spec.kind == WorkloadKind::ExpAAnalytic ? 1u :
+                        (spec.kind == WorkloadKind::ExpACpu ? 2u : 0u);
 
         double encodeMs = 0.0;
         double waitMs = 0.0;
@@ -1393,6 +1526,56 @@ bool RunWorkloadRound(D3D12BenchContext& gpu, const WorkloadSpec& spec, const Be
         if (!gpu.ExecuteFrame(++ioFrameCounter, pipeKind, cbv, uploadPtr, uploadBytes, dstByteOffset, chunks,
                               chunkCount, 1u, invQpcFreqMs, encodeMs, waitMs, gpuMs)) {
             return false;
+        }
+
+        if (probe != nullptr) {
+            if (spec.kind == WorkloadKind::ExpACpu || spec.kind == WorkloadKind::ExpAAnalytic) {
+                // Compare the same simulation step immediately after the selected warmup.
+                if (f < cfg.warmupFrames) continue;
+                const size_t bytes = static_cast<size_t>(cfg.targetSize) * cfg.targetSize * 4u;
+                uint8_t* pixels = static_cast<uint8_t*>(malloc(bytes));
+                if (!pixels) return false;
+                const bool match = gpu.CopyRgba(pixels) && memcmp(pixels, pixels + 4u, bytes - 4u) != 0 &&
+                        probe->Compare(pixels, bytes, spec.kind == WorkloadKind::ExpACpu,
+                                       spec.kind == WorkloadKind::ExpAAnalytic);
+                free(pixels);
+                fprintf(stderr, "simulation comparison %s step=%u replacements=%u %s\n", spec.id, f, rep,
+                        match ? "PASS" : "FAIL");
+                return match;
+            }
+            if (spec.kind == WorkloadKind::ExpCFillRate) {
+                // Compare centers and material inputs for all four size/PS variants.
+                const size_t bytes = sizeof(Instance48B) * kMaxParticles;
+                for (uint32_t i = 0u; i < kMaxParticles; ++i) {
+                    Instance48B& inst = g_instances[i];
+                    inst.x += inst.w * 0.5f;
+                    inst.y += inst.h * 0.5f;
+                    inst.w = inst.h = 0.0f;
+                }
+                if (!probe->Compare(g_instances, bytes, spec.quadSidePx == 8.0f, spec.useSimplePs)) return false;
+                fprintf(stderr, "coverage inputs %s PASS\n", spec.id);
+                return true;
+            }
+            // Repeat this frame using one direct draw from the same uploaded buffer.
+            const uint32_t count = static_cast<uint32_t>(uploadBytes / sizeof(Instance48B));
+            const D3D12BenchContext::DrawChunk single{0u, count};
+            const size_t bytes = static_cast<size_t>(cfg.targetSize) * cfg.targetSize * 4u;
+            uint8_t* pixels = static_cast<uint8_t*>(malloc(bytes * 2u));
+            if (!pixels) return false;
+            const bool copied = gpu.CopyRgba(pixels) &&
+                    gpu.ExecuteFrame(++ioFrameCounter, pipeKind, cbv, nullptr, 0u, 0u, &single, 1u, 1u,
+                                     invQpcFreqMs, encodeMs, waitMs, gpuMs) &&
+                    gpu.CopyRgba(pixels + bytes);
+            bool match = copied && memcmp(pixels, pixels + bytes, bytes) == 0 &&
+                         memcmp(pixels, pixels + 4u, bytes - 4u) != 0;
+            if (match && spec.kind == WorkloadKind::ExpBGroupSplit) {
+                // Pair the two single-draw references to catch group-dependent material or seed changes.
+                match = probe->Compare(pixels + bytes, bytes, spec.groupCount == 64u, spec.groupCount == 8u);
+            }
+            free(pixels);
+            fprintf(stderr, "split comparison %s draws=%u count=%u %s\n", spec.id, chunkCount, count,
+                    match ? "PASS" : "FAIL");
+            return match;
         }
 
         const double cpuPrepareMs = prepCpuOnlyMs + encodeMs;
@@ -2203,6 +2386,23 @@ int main(int argc, char** argv) {
     }
 
     uint64_t frameCounter = 0u;
+    WorkloadProbe probe;
+    // Verify paired workloads before sampling. Probe frames never enter recorded samples.
+    for (uint32_t i = 0u; i < kWorkloadCount; ++i) {
+        if (!RunWorkloadRound(gpu, specs[i], cfg, 0u, invQpcFreqMs, frameCounter, nullptr, results[i], scratch,
+                              aggCpuPrep[i], aggCpuPrepN[i], aggCpuWait[i], aggCpuWaitN[i], aggGpuExec[i],
+                              aggGpuExecN[i], aggGpuUnavailN[i], aggGpuUnavailReason[i], aggFrameTotal[i],
+                              aggFrameTotalN[i], &probe)) {
+            fprintf(stderr, "ERROR: Workload verification failed for %s\n", specs[i].id);
+            if (csvFile) fclose(csvFile);
+            return 1;
+        }
+    }
+    if (probe.reference != nullptr) {
+        if (csvFile) fclose(csvFile);
+        fprintf(stderr, "ERROR: Missing paired workload reference\n");
+        return 1;
+    }
     // Execute rounds in alternating forward/reverse order to neutralize thermal/frequency drift across pairs!
     for (uint32_t r = 0u; r < cfg.rounds; ++r) {
         const bool reverseOrder = ((r & 1u) == 1u);

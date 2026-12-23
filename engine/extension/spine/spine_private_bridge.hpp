@@ -73,9 +73,13 @@ public:
     [[nodiscard]] Result<void> ApplyAttachmentOverride(SpineInstanceHandle instance,
                                                        const SpineAttachmentOverride& ov) noexcept;
 
+    // A binding must identify exactly one bone, independently of the first published pose.
+    [[nodiscard]] bool HasBoneKey(SpineInstanceHandle instance, uint32_t boneKey) const noexcept;
+
     // Dynamic slot order, visibility, and clipping configuration (spine.md §5).
     [[nodiscard]] Result<void> SetSlotDrawOrder(SpineInstanceHandle instance,
                                                 Span<const uint32_t> slotKeys) noexcept;
+    [[nodiscard]] bool HasSlotKey(SpineInstanceHandle instance, uint32_t slotKey) const noexcept;
     [[nodiscard]] Result<void> SetSlotVisible(SpineInstanceHandle instance, uint32_t slotKey,
                                               bool visible) noexcept;
     [[nodiscard]] Result<void> SetClipState(SpineInstanceHandle instance, bool enabled, uint32_t contourVertices,

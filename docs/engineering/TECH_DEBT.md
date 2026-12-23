@@ -1,5 +1,14 @@
 # 工程欠项与风险
 
+## 2026-12-20 复核范围
+
+[本批复核](../../reports/maturity-audit.md)覆盖下表中 TD-011、TD-014 至 TD-030 相关调用点。保留既有复现、版本与结论，旧行号用于追溯原版本。当前实现按符号定位。
+
+- TD-014、TD-015、TD-030 在[图提交](../../engine/runtime_2d/runtime_app_render.cpp)及[公共设备层](../../engine/rendering/rhi/device/device_base.cpp)验证多目标和部分提交，继续补非桌面 GPU 的失败恢复。
+- TD-016、TD-017、TD-026、TD-027 在[窗口候选](../../engine/runtime_2d/runtime_ui_transaction.cpp)、[输入](../../engine/runtime_2d/runtime_app_input.cpp)和[表现分派](../../engine/runtime_2d/runtime_presentation_commands.cpp)验证按键边沿、模态捕获、回执可见性、批内引用与跨步代次。
+- TD-019、TD-024、TD-025、TD-028 在[挂载](../../engine/runtime_2d/runtime_app_ui_assets.cpp)、[纹理提交](../../engine/runtime_2d/runtime_project_textures.cpp)和[粒子输出](../../engine/runtime_2d/runtime_vfx_transaction.cpp)串联满容量、候选上传失败和旧实例续播。联合提交仍需跟踪峰值显存。
+- TD-003、TD-010、TD-012、TD-013、TD-018 的验收按原始设备、游戏来源、首次可玩、压力恢复与独立使用者分别记录，不合并不同构建测量。
+
 2026-12-18 补充[正式游戏运行链复核](#正式游戏运行链复核)，并于同日完成冻结快照 **`S3`/`S4`**（`S3`: `c0e70eb9cfa79d6c...`，`S4`: `38d982ba670ece6ec9176dca1cafb75d0d92df24f55d4eaa049aa68418f37992`，`zero_drift=true`）独立复核回填，详见 [P25 独立审计报告](../../tests/presentation/P25_audit_report.md)。**2026-12-19 同步至统一主线 `HEAD b0e0fe6`（`b0e0fe6e81f70320c05b07ffc0b3d0df8f015628`，承接 `70e1620 -> 7b0d803 -> 892476e -> b0e0fe6` 共 33 个提交；引擎/壳/工具代码与 `892476e` 完全一致，`b0e0fe6` 仅修正 `tests/diagnostics/verify.py` 7 头文件计数）**：合入 N03-M01..M08 Windows 主机契约、RFC-0017 Android Vulkan 三档选路与换链退役、N02 D3D12 恢复/Compute PSO 缓存、Wave 2（TD-019/020/025/030）正式宿主装配、3 项真机 Android P0 修复（`0ed9492`/`607d453`/`892476e`）及实机交付批次 + 完整 `46/46` 终审归档（`review-b0e0fe6`），外部与 Mac/多 GPU/签名阻塞项保持诚实开放（见 [Mac / 真机 / 签名交接规范](../../reports/handoff-mac-device-signing.md)）。从[派工顺序](WORK.md#正式游戏运行链派工)领取原工作包，按[复测用例](TESTING.md#正式游戏运行链复测)交证。沿用[本地工程验证范围](../adr/0023-drop-remote-ci-repro.md)。历史修复见[修复记录](../../reports/2d-repair.md)。关闭时补实际日期、同条件复测和复核人。
 
 | 编号 | 类型与影响 | 责任角色 | 关闭条件 |

@@ -388,10 +388,18 @@ const vec2 kCorner[6] = vec2[6](
 void main() {
   vec2 c = kCorner[gl_VertexID % 6];
   vec2 px = aRect.xy + c * aRect.zw;
+  // The evaluated ExpA instance uses the otherwise unused UV slots for angle and fade.
+  bool evaluated = aUv.w < 0.0;
+  if (evaluated) {
+    float s = sin(aUv.x), cs = cos(aUv.x);
+    vec2 local = (c - 0.5) * aRect.z;
+    vec2 rot = vec2(local.x * cs - local.y * s, local.x * s + local.y * cs);
+    px = clamp(aRect.xy + rot, vec2(0.0), vec2(1.0 / uFrame.x, 1.0 / uFrame.y));
+  }
   vec2 ndc = vec2(px.x * uFrame.x * 2.0 - 1.0, 1.0 - px.y * uFrame.y * 2.0);
   gl_Position = vec4(ndc, 0.0, 1.0);
-  vUv = mix(aUv.xy, aUv.zw, c);
-  vCol = vec4(aColorFlags.xyz, 0.63);
+  vUv = evaluated ? c : mix(aUv.xy, aUv.zw, c);
+  vCol = vec4(aColorFlags.xyz, evaluated ? 0.63 * (0.35 + 0.65 * aUv.y) : 0.63);
   vFlash = aColorFlags.w;
 }`;
 
@@ -414,9 +422,14 @@ void main() {
   float life = max(0.001, aLifeRot.x);
   float u = fract(age / life);
   float t = u * life;
-  vec2 pos = aP0V0.xy + aP0V0.zw * t + 0.5 * aAccSizeBirth.xy * (t * t);
+  // Quantize independent displacement terms before addition. This keeps
+  // CPU and WebGL output deterministic on devices that fuse multiply-add.
+  const float grid = 1048576.0;
+  vec2 linear = trunc(aP0V0.zw * t * grid) / grid;
+  vec2 gravity = trunc(0.5 * aAccSizeBirth.xy * (t * t) * grid) / grid;
+  vec2 pos = aP0V0.xy + linear + gravity;
   float side = aAccSizeBirth.z;
-  float ang = aLifeRot.y + aLifeRot.z * t;
+  float ang = aLifeRot.y + trunc(aLifeRot.z * t * grid) / grid;
   float s = sin(ang), cs = cos(ang);
   vec2 c = kCorner[gl_VertexID % 6];
   vec2 local = (c - 0.5) * side;
@@ -505,14 +518,23 @@ void main() {
     gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
     gl.bufferData(gl.ARRAY_BUFFER, instData.byteLength, gl.DYNAMIC_DRAW);
 
-    const vaoCpu = gl.createVertexArray();
-    gl.bindVertexArray(vaoCpu);
-    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-    for (let loc = 0; loc < 3; ++loc) {
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 48, loc * 16);
-      gl.vertexAttribDivisor(loc, 1);
+    // WebGL2 drawArraysInstanced has no base instance. Cache the three
+    // attribute offsets for every split before timing any frame.
+    const cpuVaos = new Map();
+    function cacheCpuRange(first) {
+      if (cpuVaos.has(first)) return;
+      const vao = gl.createVertexArray();
+      if (!vao) throw new Error("Could not create CPU instance VAO");
+      gl.bindVertexArray(vao);
+      for (let loc = 0; loc < 3; ++loc) {
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 48, first * 48 + loc * 16);
+        gl.vertexAttribDivisor(loc, 1);
+      }
+      cpuVaos.set(first, vao);
     }
+    cacheCpuRange(0);
+    const vaoCpu = cpuVaos.get(0);
 
     // 64 bytes per birth (16 floats)
     const birthData = new Float32Array(MAX_PARTICLES * 16);
@@ -541,6 +563,9 @@ void main() {
     const colR = new Float32Array(MAX_PARTICLES);
     const colG = new Float32Array(MAX_PARTICLES);
     const colB = new Float32Array(MAX_PARTICLES);
+
+    // Same 20 fractional bits as the WebGL vertex calculation.
+    function term(x) { return Math.trunc(Math.fround(x) * 1048576) / 1048576; }
 
     function seedParticles(sidePx) {
       const rng = makeRng(0x56313201);
@@ -618,14 +643,23 @@ void main() {
       _aggTotal: [],
     }));
 
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    for (const spec of specs) {
+      if (spec.kind !== "expB" && spec.kind !== "actors") continue;
+      for (let g = 0; g < spec.groups; ++g) cacheCpuRange(g * spec.perGroup);
+    }
+    gl.bindVertexArray(vaoCpu);
+
     const csvRows = [];
 
     function yieldEventLoop() {
       return new Promise((resolve) => setTimeout(resolve, 1));
     }
 
-    async function runOneWorkloadRound(spec, resObj, roundIdx, maskTimer, warmupFrames, sampleFrames) {
-      seedParticles(spec.side);
+    let firstExpB = null, firstExpA = null, coverageInputs = null;
+    async function runOneWorkloadRound(spec, resObj, roundIdx, maskTimer, warmupFrames, sampleFrames, probe = false) {
+      // Match the largest ExpC quad's birth centers at all four settings.
+      seedParticles(spec.kind === "expC" ? 32 : spec.side);
       const useTimer = (!maskTimer) && (timerExt !== null);
       if (spec.kind === "expA_ana") {
         gl.bindBuffer(gl.ARRAY_BUFFER, birthBuf);
@@ -690,7 +724,42 @@ void main() {
         let clippedArea = 0;
         let outCount = 0;
 
-        if (spec.kind === "expA_cpu" || spec.kind === "expB" || spec.kind === "expC") {
+        // Both ExpA paths advance the same birth records, including horizontal reflection.
+        const rep = spec.rep;
+        const startSlot = (f * rep) % MAX_PARTICLES;
+        if (rep > MAX_PARTICLES - startSlot) throw new Error("Non-contiguous replacement range");
+        for (let r = 0; r < rep; ++r) {
+          const b = (startSlot + r) * 16;
+          birthData[b] = cfg.targetSize - birthData[b];
+          birthData[b+2] = -birthData[b+2];
+          birthData[b+7] = simTime;
+        }
+        if (spec.kind === "expA_cpu") {
+          const fp = Math.fround;
+          for (let i = 0; i < MAX_PARTICLES; ++i) {
+            const b = i * 16, o = i * 12;
+            const life = birthData[b+8];
+            const age = Math.max(0, fp(fp(simTime) - birthData[b+7]));
+            const cycles = fp(age / life);
+            const u = fp(cycles - Math.floor(cycles));
+            const t = fp(u * life), t2 = fp(t * t);
+            instData[o] = fp(birthData[b] + term(birthData[b+2] * t)) + term(0.5 * birthData[b+4] * t2);
+            instData[o+1] = fp(birthData[b+1] + term(birthData[b+3] * t)) + term(0.5 * birthData[b+5] * t2);
+            instData[o+2] = instData[o+3] = birthData[b+6];
+            instData[o+4] = birthData[b+9] + term(birthData[b+10] * t);
+            instData[o+5] = 1 - Math.abs(fp(2 * u - 1));
+            instData[o+6] = 0;
+            instData[o+7] = -1;
+            instData[o+8] = birthData[b+12];
+            instData[o+9] = birthData[b+13];
+            instData[o+10] = birthData[b+14];
+            instData[o+11] = birthData[b+15];
+          }
+          outCount = MAX_PARTICLES;
+          clippedArea = MAX_PARTICLES * spec.side * spec.side;
+          uploadBytes = outCount * 48;
+          draws = 1;
+        } else if (spec.kind === "expB" || spec.kind === "expC") {
           for (let g = 0; g < spec.groups; ++g) {
             if (g > 0) ++breaks;
             const base = g * spec.perGroup;
@@ -703,24 +772,21 @@ void main() {
                 if (ny < 0 || ny > bound) { velY[i] = -velY[i]; ny = Math.max(0, Math.min(bound, ny)); }
                 posX[i] = nx; posY[i] = ny;
               }
-              const px = posX[i], py = posY[i];
+              const px = spec.kind === "expC" ? birthData[16*i] - spec.side * 0.5 : posX[i];
+              const py = spec.kind === "expC" ? birthData[16*i+1] - spec.side * 0.5 : posY[i];
               clippedArea += spec.side * spec.side;
               const o = outCount * 12;
               instData[o+0] = px; instData[o+1] = py; instData[o+2] = spec.side; instData[o+3] = spec.side;
               instData[o+4] = 0; instData[o+5] = 0; instData[o+6] = 1; instData[o+7] = 1;
-              instData[o+8] = colR[i]; instData[o+9] = colG[i]; instData[o+10] = colB[i]; instData[o+11] = (g & 1);
+              instData[o+8] = colR[i]; instData[o+9] = colG[i]; instData[o+10] = colB[i];
+              // Keep the 64x128 reference pattern independent of draw boundaries.
+              instData[o+11] = spec.kind === "expB" ? ((i >>> 7) & 1) : (g & 1);
               ++outCount;
             }
           }
           uploadBytes = outCount * 48;
           draws = spec.groups;
         } else if (spec.kind === "expA_ana") {
-          const rep = spec.rep;
-          const startSlot = rep > 0 ? ((f * rep) % MAX_PARTICLES) : 0;
-          const count = Math.min(rep, MAX_PARTICLES - startSlot);
-          for (let r = 0; r < count; ++r) {
-            birthData[(startSlot + r) * 16 + 7] = simTime;
-          }
           clippedArea = MAX_PARTICLES * spec.side * spec.side;
           uploadBytes = rep * 64 + 256;
           draws = 1;
@@ -776,8 +842,7 @@ void main() {
 
         if (spec.kind === "expA_ana") {
           if (spec.rep > 0) {
-            const startSlot = (f * spec.rep) % MAX_PARTICLES;
-            const count = Math.min(spec.rep, MAX_PARTICLES - startSlot);
+            const count = rep;
             gl.bindBuffer(gl.ARRAY_BUFFER, birthBuf);
             gl.bufferSubData(gl.ARRAY_BUFFER, startSlot * 64, birthData.subarray(startSlot * 16, (startSlot + count) * 16));
           }
@@ -796,6 +861,7 @@ void main() {
           gl.bindVertexArray(vaoCpu);
           if (spec.kind === "expB") {
             for (let g = 0; g < spec.groups; ++g) {
+              gl.bindVertexArray(cpuVaos.get(g * spec.perGroup));
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, spec.perGroup);
             }
           } else if (spec.kind === "actors") {
@@ -803,6 +869,7 @@ void main() {
             let rem = outCount;
             while (rem > 0) {
               const cnt = Math.min(rem, perDraw);
+              gl.bindVertexArray(cpuVaos.get(outCount - rem));
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, cnt);
               rem -= cnt;
             }
@@ -817,6 +884,61 @@ void main() {
         const cpuEnd = performance.now();
         gl.flush();
         const waitEnd = performance.now();
+
+        if (probe) {
+          if (spec.kind === "expA_cpu" || spec.kind === "expA_ana") {
+            if (f < warmupFrames) continue;
+            const pixels = new Uint8Array(cfg.targetSize * cfg.targetSize * 4);
+            gl.readPixels(0, 0, cfg.targetSize, cfg.targetSize, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+            if (gl.getError() !== gl.NO_ERROR || !pixels.some((v, i) => v !== pixels[i % 4]))
+              throw new Error(spec.id + " invalid simulation readback");
+            if (spec.kind === "expA_cpu") firstExpA = pixels;
+            else {
+              for (let i = 0; i < pixels.length; ++i)
+                if (firstExpA[i] !== pixels[i]) throw new Error(spec.id + " mismatch at byte " + i);
+              firstExpA = null;
+            }
+            return {id: spec.id, draws, instances: outCount, step: f, replacements: rep};
+          }
+          if (spec.kind === "expC") {
+            for (let o = 0; o < instData.length; o += 12) {
+              instData[o] += instData[o+2] * 0.5;
+              instData[o+1] += instData[o+3] * 0.5;
+              instData[o+2] = instData[o+3] = 0;
+            }
+            if (!coverageInputs) coverageInputs = instData.slice();
+            for (let i = 0; i < instData.length; ++i)
+              if (instData[i] !== coverageInputs[i]) throw new Error(spec.id + " changed coverage input at " + i);
+            if (spec.simple) coverageInputs = null;
+            return {id: spec.id, draws, instances: outCount, side: spec.side};
+          }
+          // The same uploaded stream in one draw is an independent reference
+          // for the split ranges. This runs outside all timed rounds.
+          const actual = new Uint8Array(cfg.targetSize * cfg.targetSize * 4);
+          const reference = new Uint8Array(actual.length);
+          gl.readPixels(0, 0, cfg.targetSize, cfg.targetSize, gl.RGBA, gl.UNSIGNED_BYTE, actual);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.bindVertexArray(vaoCpu);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, outCount);
+          gl.readPixels(0, 0, cfg.targetSize, cfg.targetSize, gl.RGBA, gl.UNSIGNED_BYTE, reference);
+          let different = 0, varied = false;
+          for (let i = 0; i < actual.length; ++i) {
+            if (actual[i] !== reference[i]) ++different;
+            if (actual[i] !== actual[i % 4]) varied = true;
+          }
+          if (!varied || different || gl.getError() !== gl.NO_ERROR)
+            throw new Error(spec.id + " split draw mismatch bytes=" + different);
+          if (spec.kind === "expB") {
+            if (firstExpB === null) {
+              firstExpB = reference;
+            } else {
+              for (let i = 0; i < reference.length; ++i)
+                if (firstExpB[i] !== reference[i]) throw new Error("ExpB reference mismatch at byte " + i);
+              firstExpB = null;
+            }
+          }
+          return {id: spec.id, draws, instances: outCount, differentBytes: different};
+        }
 
         if (isSample) {
           const rec = {
@@ -907,6 +1029,15 @@ void main() {
       };
     }
 
+    const splitDrawProbes = [], pairedInputs = [];
+    for (const spec of specs) {
+      if (spec.kind === "expB" || spec.kind === "actors")
+        splitDrawProbes.push(await runOneWorkloadRound(spec, null, 0, true, 1, 0, true));
+      else pairedInputs.push(await runOneWorkloadRound(spec, null, 0, true, cfg.warmupFrames, 1, true));
+    }
+
+    if (firstExpA || firstExpB || coverageInputs) throw new Error("Missing paired workload reference");
+
     // Alternating forward/reverse paired rounds!
     for (let r = 0; r < cfg.rounds; ++r) {
       const rev = (r & 1) === 1;
@@ -955,6 +1086,7 @@ void main() {
       timerQueryExtensionAvailable: timerExt !== null,
       glErrorAfterRun: glErr,
       config: cfg,
+      splitDrawProbes, pairedInputs,
       maskedTimerNegativeProbe: maskedProbe,
       workloads: finalized,
       csvRows

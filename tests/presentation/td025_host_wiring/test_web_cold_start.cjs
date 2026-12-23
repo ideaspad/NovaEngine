@@ -120,7 +120,23 @@ function makeFakeDomAndGl() {
   };
 }
 
-function makeRecordingWasmModule({ failMount = false, failMaterial = false } = {}) {
+const startupBindings = [
+  'novaMountInitialPackage', 'novaProjectLocales', 'novaLocaleFallbacks',
+  'novaProjectTextures', 'novaProjectUiFiles',
+];
+
+function assertStartupReleased(rec, expectedMountResults) {
+  assert.equal(rec.stats.initCalled, 1);
+  assert.deepEqual(rec.stats.mountResults, expectedMountResults);
+  for (const key of startupBindings) {
+    assert.equal(Object.hasOwn(rec.mod, key), false, 'startup binding retained: ' + key);
+  }
+  assert.equal(rec.stats.liveAllocs.size, 0, 'startup temporary buffers must be released');
+}
+
+function makeRecordingWasmModule(expectedManifest, {
+  failMount = false, failMaterial = false, skipMount = false, duplicateMount = false,
+} = {}) {
   let heapU8 = new Uint8Array(4 * 1024 * 1024);
   let bump = 1024;
   const liveAllocs = new Set();
@@ -132,7 +148,15 @@ function makeRecordingWasmModule({ failMount = false, failMaterial = false } = {
   let contextLostCount = 0;
   let contextRestoredCount = 0;
   let initCalled = 0;
+  let abiChecked = false;
   let shutdownCalled = 0;
+  let hostShutdownCalled = 0;
+  let mounting = false;
+  const mountResults = [];
+  function shutdownInternal() {
+    assert.equal(mounting, false, 'cleanup must run after the startup callback unwinds');
+    ++shutdownCalled;
+  }
   const clicks = [];
   const configured = [];
   const mounted = [];
@@ -175,16 +199,43 @@ function makeRecordingWasmModule({ failMount = false, failMaterial = false } = {
     _free: p => {
       assert.ok(liveAllocs.delete(p), 'double or invalid free ptr=' + p);
     },
+    _nova_r2d_verify_runtime_abi: (game, build, schema) => {
+      assert.equal(initCalled, 0);
+      assert.equal(abiChecked, false);
+      assert.deepEqual([readStr(game), readStr(build), readStr(schema)],
+        [expectedManifest.gameId, expectedManifest.buildId, expectedManifest.apiSchemaSha256]);
+      abiChecked = true;
+      return 1;
+    },
     _nova_r2d_init: (...args) => {
+      assert.ok(abiChecked, 'runtime identity must be verified before initialization');
       assert.equal(args.length, 27);
       ++initCalled;
+      const mount = mod.novaMountInitialPackage;
+      assert.equal(typeof mount, 'function');
+      for (const key of startupBindings.slice(1)) assert.ok(Array.isArray(mod[key]), key);
+      if (skipMount) return 1; // Simulate obsolete glue which never calls the hook.
+      // Mirror NovaJsMountInitialPackage and nova_r2d_init in runtime2d_main.cpp.
+      mounting = true;
+      try {
+        mountResults.push(mount());
+        if (duplicateMount) mountResults.push(mount());
+      } finally {
+        mounting = false;
+      }
+      if (mountResults.at(-1) !== 1) {
+        shutdownInternal();
+        return 0;
+      }
       return 1;
     },
     _nova_r2d_configure_presentation: (spine, compute, reqMode, empty) => {
+      assert.ok(mounting, 'profile configured outside startup callback');
       configured.push({ spine: Boolean(spine), compute: Boolean(compute), reqMode, empty: Boolean(empty) });
       return 1;
     },
     _nova_r2d_mount_presentation_catalog: (catPtr, catLen, payPtr, payLen, empty, spine, apiPtr, shaderPtr) => {
+      assert.ok(mounting, 'catalog mounted outside startup callback');
       if (failMount) {
         lastError = 'injected_catalog_mount_failure';
         return 0;
@@ -204,6 +255,7 @@ function makeRecordingWasmModule({ failMount = false, failMaterial = false } = {
       return 1;
     },
     _nova_r2d_register_project_material: (slotId, blend, isMesh, matPtr, passPtr, vsPtr, fsPtr, mPtr, vtxPtr, checkVtx) => {
+      assert.ok(mounting, 'material registered outside startup callback');
       if (failMaterial) {
         lastError = 'injected_material_register_failure';
         return 0;
@@ -223,7 +275,8 @@ function makeRecordingWasmModule({ failMount = false, failMaterial = false } = {
       return 1;
     },
     _nova_r2d_shutdown: () => {
-      ++shutdownCalled;
+      ++hostShutdownCalled;
+      shutdownInternal();
       return allocStr(JSON.stringify({ deviceClean: true, liveResources: 0, pendingDeferred: 0 }));
     },
     _nova_r2d_last_error: () => allocStr(lastError),
@@ -279,7 +332,8 @@ function makeRecordingWasmModule({ failMount = false, failMaterial = false } = {
     setRenderImpl: fn => { renderImpl = fn; },
     setLastError: s => { lastError = s; },
     stats: {
-      liveAllocs, configured, mounted, materials, clicks,
+      liveAllocs, configured, mounted, materials, clicks, mountResults,
+      get hostShutdownCalled() { return hostShutdownCalled; },
       get initCalled() { return initCalled; },
       get shutdownCalled() { return shutdownCalled; },
       get simTick() { return simTick; },
@@ -345,7 +399,7 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
     // 1. NORMAL: Populated NPAC catalog + 2 custom materials + profile switches cold start
     // ------------------------------------------------------------------------
     const dom1 = makeFakeDomAndGl();
-    const rec1 = makeRecordingWasmModule();
+    const rec1 = makeRecordingWasmModule(popManifestBase);
     let reloadCount = 0;
     globalThis.document = dom1.doc;
     globalThis.window = dom1.win;
@@ -363,6 +417,8 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
     const tBoot1 = performance.now();
     bootLatenciesMs.push(tBoot1 - tBoot0);
     assert.equal(boot1.ok, true, JSON.stringify(boot1));
+    assertStartupReleased(rec1, [1]);
+    assert.equal(rec1.stats.shutdownCalled, 0);
     assert.equal(rec1.stats.liveAllocs.size, 0, 'zero WASM temp heap leaks after cold start');
     assert.equal(rec1.stats.configured.length, 1);
     assert.equal(rec1.stats.configured[0].compute, false);
@@ -426,12 +482,15 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
     dom1.emitCanvas('pointerup', ptr);
     assert.deepEqual(rec1.stats.clicks, [1, 0]);
     api1.shutdown();
+    assert.equal(rec1.stats.shutdownCalled, 1);
+    assert.equal(rec1.stats.hostShutdownCalled, 1);
+    assert.equal(rec1.stats.mounted.length, 1, 'graphics recovery must not remount the catalog');
 
     // ------------------------------------------------------------------------
     // 3. BOUNDARY: Explicit empty catalog (32B NPAC, 0B payload) + Multi-tab isolation
     // ------------------------------------------------------------------------
     const dom2 = makeFakeDomAndGl();
-    const rec2 = makeRecordingWasmModule();
+    const rec2 = makeRecordingWasmModule(empManifestBase);
     globalThis.document = dom2.doc;
     globalThis.window = dom2.win;
     globalThis.requestAnimationFrame = dom2.requestAnimationFrame;
@@ -445,6 +504,8 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
     const boot2 = await emp.host.bootWebHost('https://td025.invalid/');
     bootLatenciesMs.push(performance.now() - tEmp0);
     assert.equal(boot2.ok, true, JSON.stringify(boot2));
+    assertStartupReleased(rec2, [1]);
+    assert.equal(rec2.stats.shutdownCalled, 0);
     assert.equal(rec2.stats.mounted.length, 1);
     assert.equal(rec2.stats.mounted[0].empty, true);
     assert.equal(rec2.stats.mounted[0].catLen, 32);
@@ -452,6 +513,8 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
     assert.equal(rec2.stats.materials.length, 0);
     assert.equal(rec2.stats.liveAllocs.size, 0);
     globalThis.__novaRuntime2D.shutdown();
+    assert.equal(rec2.stats.shutdownCalled, 1);
+    assert.equal(rec2.stats.hostShutdownCalled, 1);
 
     // Multi-tab isolation: 2 live tabs sharing storage must not collide or attribute live sibling as crash.
     const sharedMemLeases = new Map();
@@ -496,7 +559,7 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
       const m = structuredClone(popManifestBase);
       if (mutateManifest) mutateManifest(m);
       const domF = makeFakeDomAndGl();
-      const recF = makeRecordingWasmModule(wasmOpts);
+      const recF = makeRecordingWasmModule(popManifestBase, wasmOpts);
       globalThis.document = domF.doc;
       globalThis.window = domF.win;
       globalThis.requestAnimationFrame = domF.requestAnimationFrame;
@@ -511,9 +574,19 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
       assert.equal(res.ok, false, `expected failure ${expectedReason}, got ok`);
       assert.equal(res.reason, expectedReason, `expected ${expectedReason}, got ${JSON.stringify(res)}`);
       assert.equal(recF.stats.liveAllocs.size, 0, `WASM temp leak on failure ${expectedReason}`);
-      if (recF.stats.initCalled > 0) {
+      if (Object.keys(wasmOpts).length) {
+        assertStartupReleased(recF, wasmOpts.skipMount ? [] : wasmOpts.duplicateMount ? [1, 0] : [0]);
         assert.equal(recF.stats.shutdownCalled, 1, `rollback must shutdown WASM on ${expectedReason}`);
+        assert.equal(recF.stats.hostShutdownCalled, wasmOpts.skipMount ? 1 : 0,
+          'JS must roll back successful init only, failed init already owns cleanup');
+        assert.equal(recF.stats.configured.length, wasmOpts.skipMount ? 0 : 1);
+        assert.equal(recF.stats.mounted.length, wasmOpts.skipMount || wasmOpts.failMount ? 0 : 1);
+        assert.equal(recF.stats.materials.length, wasmOpts.duplicateMount ? m.projectShaderMaterials.length : 0);
+      } else {
+        assert.equal(recF.stats.initCalled, 0, 'invalid package must be rejected before init');
+        assert.equal(recF.stats.shutdownCalled, 0);
       }
+      return res;
     }
 
     await expectBootFail('invalid_manifest', null, { corruptManifestText: '{corrupt json' });
@@ -523,14 +596,28 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
     await expectBootFail('presentation_catalog_mismatch', m => { m.presentationCatalog.recordCount += 1; });
     await expectBootFail('presentation_profile_mismatch', m => { delete m.presentationProfile; });
     await expectBootFail('project_materials_mismatch', m => { m.projectShaderMaterials[0].materialId = 'mat.tampered'; });
-    await expectBootFail('presentation_catalog_mount_failed', null, {}, { failMount: true });
-    await expectBootFail('project_material_register_failed', null, {}, { failMaterial: true });
+    const missing = await expectBootFail('presentation_config_failed', null, {}, { skipMount: true });
+    assert.equal(missing.detail, 'missing synchronous startup package hook');
+    const duplicate = await expectBootFail('presentation_config_failed', null, {}, { duplicateMount: true });
+    assert.equal(duplicate.detail, 'duplicate startup package mount');
+    const mountFail = await expectBootFail('presentation_catalog_mount_failed', null, {}, { failMount: true });
+    assert.match(mountFail.detail, /injected_catalog_mount_failure/);
+    const materialFail = await expectBootFail('project_material_register_failed', null, {}, { failMaterial: true });
+    assert.match(materialFail.detail, /injected_material_register_failure/);
 
     // Direct helper negative checks for Compute on WebGL2, Spine spoof, summarySha256 tamper, material layout mismatch.
+    function readMatchingProfile(profile) {
+      const fields = { presentationProfile: profile, presentationFeatures: popManifestBase.presentationFeatures };
+      return pop.host.readPresentationProfile({ ...popManifestBase, ...fields }, fields, null);
+    }
+    await assert.rejects(
+      () => pop.host.readPresentationProfile(popManifestBase, { presentationProfile: popManifestBase.presentationProfile }, null),
+      err => err?.reason === 'presentation_features_mismatch'
+    );
     const badProf = structuredClone(popManifestBase.presentationProfile);
     badProf.summarySha256 = 'a'.repeat(64);
     await assert.rejects(
-      () => pop.host.readPresentationProfile({ ...popManifestBase, presentationProfile: badProf }, { presentationProfile: badProf }, null),
+      () => readMatchingProfile(badProf),
       err => err?.reason === 'presentation_profile_digest_mismatch'
     );
     const badCompCore = structuredClone(popManifestBase.presentationProfile);
@@ -539,7 +626,7 @@ function attachSyntheticExecArtifacts(manifest, wasmModule, markerBytes, markerS
     badCompCore.compute.enabled = true;
     badCompCore.summarySha256 = sha256Hex(Buffer.from(pop.host.canonicalJsonString(badCompCore), 'utf8'));
     await assert.rejects(
-      () => pop.host.readPresentationProfile({ ...popManifestBase, presentationProfile: badCompCore }, { presentationProfile: badCompCore }, null),
+      () => readMatchingProfile(badCompCore),
       err => err?.reason === 'compute_unsupported_backend'
     );
     const badMat = structuredClone(popManifestBase.projectShaderMaterials);

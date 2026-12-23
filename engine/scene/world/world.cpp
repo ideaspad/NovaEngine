@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include <atomic>
 #include <string.h>
 
 namespace nova {
@@ -404,6 +405,206 @@ bool SceneWorld::AnyPoolBorrowed() const noexcept {
 }
 bool SceneWorld::CanReplace() const {
     return !m_committing && !m_stepping && !AnyPoolBorrowed();
+}
+Result<void> SceneWorld::CaptureStep(scene::StepCheckpoint& checkpoint,
+                                     Array<scene::StepEntityState>& rows) const noexcept {
+    if (!CanRetire() || !Pending().IsEmpty() || m_tree.m_anyDirty || onDestroy || !m_entities.Capacity()) {
+        return scene::Fail(ErrorCode::InvalidState, "scene checkpoint boundary");
+    }
+    const uint32_t high = m_entities.HighWaterMark();
+    if (rows.Capacity() < high) {
+        return scene::Fail(ErrorCode::OutOfCapacity, "scene checkpoint");
+    }
+    if (m_stepCapture == UINT64_MAX) {
+        return scene::Fail(ErrorCode::Overflow, "scene checkpoint sequence exhausted");
+    }
+    // A reconstructed world can share its address, key and scratch with a
+    // retired one. Lease disjoint capture ranges across world lifetimes.
+    // Only the first capture and each range boundary touch a shared atomic.
+    constexpr uint64_t range = UINT64_C(1) << 20;
+    uint64_t nextCapture = m_stepCapture + 1u;
+    if (!m_stepCapture || !(nextCapture & (range - 1u))) {
+        static std::atomic<uint64_t> lastBase{0};
+        auto base = lastBase.load(std::memory_order_relaxed);
+        do {
+            if (base > UINT64_MAX - range) {
+                return scene::Fail(ErrorCode::Overflow, "scene checkpoint ranges exhausted");
+            }
+            nextCapture = base + range;
+        } while (!lastBase.compare_exchange_weak(base, nextCapture, std::memory_order_relaxed));
+    }
+    // Keep constructed scratch between steps. Only touched slots and live
+    // component rows are copied, not spare capacity or derived world matrices.
+    while (rows.Size() < high) {
+        if (!rows.TryPushBack(scene::StepEntityState{})) {
+            return scene::Fail(ErrorCode::OutOfCapacity, "scene checkpoint");
+        }
+    }
+    auto* data = rows.Data();
+    auto indexOf = [](EntityHandle h) -> uint16_t {
+        return h.IsValid() ? static_cast<uint16_t>(h.Index()) : UINT16_MAX;
+    };
+    for (uint32_t i = 0; i < high; ++i) {
+        auto& row = data[i];
+        const auto& slot = m_entities.AtSlot(i);
+        row.generation = slot.generation;
+        row.tag = slot.tag;
+        row.retired = slot.retired;
+        if (!slot.tag) {
+            continue;
+        }
+        const auto& node = m_tree.m_nodes.Data()[i];
+        row.id = m_ids.Data()[i];
+        row.local = node.local;
+        row.depth = node.depth;
+        row.parent = indexOf(node.parent);
+        row.firstChild = indexOf(node.firstChild);
+        row.prevSibling = indexOf(node.prevSibling);
+        row.nextSibling = indexOf(node.nextSibling);
+    }
+    using Row = scene::StepEntityState;
+    auto capture = [data](const auto& pool, auto slot, auto store) {
+        const auto count = static_cast<uint32_t>(pool.Size());
+        for (uint32_t i = 0; i < count; ++i) {
+            data[i].*slot = static_cast<uint16_t>(pool.m_handles.Data()[i].Index());
+            store(data[i], pool.m_data.Data()[i]);
+        }
+        return count;
+    };
+    checkpoint.attributes = capture(m_attributes, &Row::attributeSlot, [](Row& row, const Attributes& v) {
+        row.score = v.score;
+        row.target = v.target;
+    });
+    checkpoint.metas = capture(m_meta, &Row::metaSlot, [](Row& row, const auto& v) { row.meta = v; });
+    checkpoint.previous = capture(m_prevTransforms, &Row::prevSlot, [](Row& row, const auto& v) { row.prev = v; });
+    checkpoint.sprites = capture(m_sprites, &Row::spriteSlot, [](Row& row, const auto& v) { row.sprite = v; });
+    checkpoint.props = capture(m_props, &Row::propsSlot, [](Row& row, const auto& v) { row.props = v; });
+    if (high) {
+        data[0].sourceWorld = this;
+    }
+    checkpoint.owner = this;
+    checkpoint.rows = data;
+    checkpoint.key = Key();
+    m_stepCapture = nextCapture;
+    checkpoint.capture = nextCapture;
+    m_stepRestorable = true;
+    checkpoint.nextCommand = m_queue.m_next;
+    checkpoint.high = high;
+    return {};
+}
+
+Result<void> SceneWorld::RestoreStep(scene::StepCheckpoint& checkpoint,
+                                     const Array<scene::StepEntityState>& rows) noexcept {
+    if (!m_stepRestorable || checkpoint.capture != m_stepCapture || checkpoint.owner != this ||
+        checkpoint.key != Key() || checkpoint.rows != rows.Data() || checkpoint.high > rows.Size() ||
+        (checkpoint.high && rows.Data()[0].sourceWorld != this) || !CanRetire() || onDestroy) {
+        return scene::Fail(ErrorCode::InvalidState, "scene checkpoint mismatch");
+    }
+    // Consume once on the world before the first write. Clearing only the
+    // caller's copy would leave aliases able to undo later successful steps.
+    m_stepRestorable = false;
+    checkpoint.owner = nullptr;
+    m_queue.ClearPending();
+    m_queue.m_next = checkpoint.nextCommand;
+    const auto* data = rows.Data();
+    const uint32_t high = checkpoint.high;
+    auto& registry = m_entities;
+    const uint32_t candidateHigh = registry.m_high;
+    registry.m_alive = 0;
+    registry.m_retired = 0;
+    registry.m_high = high;
+    registry.InitAvailableBits(registry.Capacity());
+    for (uint32_t i = 0; i < m_uuidBuckets.Size(); ++i) {
+        m_uuidBuckets.Data()[i] = kInvalidSlot;
+        m_targetBuckets.Data()[i] = kInvalidSlot;
+    }
+    for (uint32_t i = 0; i < candidateHigh; ++i) {
+        auto& slot = registry.AtSlot(i);
+        slot = {};
+        m_targetLinks.Data()[i] = {};
+        m_ids.Data()[i] = {};
+        m_tree.m_nodes.Data()[i] = {};
+        if (i >= high) {
+            continue;
+        }
+        const auto& row = data[i];
+        slot.generation = row.generation;
+        slot.tag = row.tag;
+        slot.retired = row.retired;
+        if (!slot.tag && !slot.retired) {
+            continue;
+        }
+        const uint32_t word = i / 64u;
+        uint64_t& leaf = registry.LeafWord(word);
+        leaf &= ~(UINT64_C(1) << (i % 64u));
+        if (!leaf) {
+            uint64_t& summary = registry.m_availSummary[word / 64u];
+            summary &= ~(UINT64_C(1) << (word % 64u));
+            if (!summary) {
+                registry.m_availRoot &= ~(UINT64_C(1) << (word / 64u));
+            }
+        }
+        if (slot.retired) {
+            ++registry.m_retired;
+            continue;
+        }
+        ++registry.m_alive;
+        m_ids.Data()[i] = row.id;
+        InsertUuid(row.id, i);
+    }
+    m_tree.m_dirtyRoots.Clear();
+    m_tree.m_dirtyRootsFull = true;
+    m_tree.m_anyDirty = true;
+    for (uint32_t i = 0; i < high; ++i) {
+        const auto& row = data[i];
+        if (!row.tag) {
+            continue;
+        }
+        auto& node = m_tree.m_nodes.Data()[i];
+        node.self = registry.At(i);
+        node.parent = registry.At(row.parent);
+        node.firstChild = registry.At(row.firstChild);
+        node.prevSibling = registry.At(row.prevSibling);
+        node.nextSibling = registry.At(row.nextSibling);
+        node.depth = row.depth;
+        node.local = row.local;
+        node.dirty = true;
+    }
+    using Row = scene::StepEntityState;
+    auto restore = [&](auto& pool, uint32_t count, auto slot, auto value) {
+        // Scene-owned pools have no external unbind hooks. Clear sparse
+        // entries for all candidate rows before replaying the saved ordering.
+        for (size_t i = 0; i < pool.Size(); ++i) {
+            pool.m_sparse.Data()[pool.m_handles.Data()[i].Index()] = pool.kInvalidRow;
+        }
+        pool.m_handles.Clear();
+        pool.m_data.Clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto h = registry.At(data[i].*slot);
+            if (!pool.Add(h, value(data[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!restore(m_attributes, checkpoint.attributes, &Row::attributeSlot,
+                 [](const Row& row) { return Attributes{row.score, row.target}; }) ||
+        !restore(m_meta, checkpoint.metas, &Row::metaSlot, [](const Row& row) -> const auto& { return row.meta; }) ||
+        !restore(m_prevTransforms, checkpoint.previous, &Row::prevSlot,
+                 [](const Row& row) -> const auto& { return row.prev; }) ||
+        !restore(m_sprites, checkpoint.sprites, &Row::spriteSlot,
+                 [](const Row& row) -> const auto& { return row.sprite; }) ||
+        !restore(m_props, checkpoint.props, &Row::propsSlot, [](const Row& row) -> const auto& { return row.props; })) {
+        return scene::Fail(ErrorCode::InvalidState, "scene checkpoint restore");
+    }
+    for (uint32_t i = 0; i < checkpoint.attributes; ++i) {
+        LinkTarget(data[i].attributeSlot, data[i].target);
+    }
+    Result<unsigned> refreshed = Refresh();
+    if (!refreshed) {
+        return refreshed.GetError();
+    }
+    return {};
 }
 void SceneWorld::RetireEntityComponents(EntityHandle h) noexcept {
     if (m_meta.Has(h)) {

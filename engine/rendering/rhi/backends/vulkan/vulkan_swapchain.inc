@@ -621,7 +621,15 @@ Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired,
         return Fail("FIFO presentation unavailable", ErrorCode::UnsupportedPlatform);
     }
     ci.presentMode = !useVsync && mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+#if defined(__ANDROID__)
+    // VK_KHR_android_surface allows imageExtent to differ from currentExtent.
+    // During rotation the producer can still report the old buffer geometry
+    // after the SurfaceHolder has delivered a new size. Honor the holder's
+    // size within the advertised range instead of discarding the healthy device.
+    c.extent = {size.width, size.height};
+#else
     c.extent = caps.currentExtent.width == UINT32_MAX ? VkExtent2D{size.width, size.height} : caps.currentExtent;
+#endif
     if (!size.width || !size.height || c.extent.width != size.width || c.extent.height != size.height ||
         size.width < caps.minImageExtent.width || size.height < caps.minImageExtent.height ||
         size.width > caps.maxImageExtent.width || size.height > caps.maxImageExtent.height) {
@@ -760,6 +768,28 @@ Result<void> VulkanDevice::DestroySwapchain(SwapchainHandle h) {
     return r;
 }
 Result<void> VulkanDevice::ReconfigureSwapchain(SwapchainHandle h, u32 width, u32 height) {
+    return ReconfigureReady(h, width, height, true);
+}
+Result<bool> VulkanDevice::TryReconfigureSwapchain(SwapchainHandle h, u32 width, u32 height) {
+    Poll();
+    const auto operational = EnsureOperational();
+    if (operational.IsErr()) return Result<bool>::Failure(operational.GetError());
+    Impl& p = *m_impl;
+    if (h != p.swapchain || !h) return Fail<bool>("stale swapchain", ErrorCode::InvalidHandle);
+    if (p.surfaceLost) return Fail<bool>("surface lost", ErrorCode::SurfaceLost);
+    if (m_completedValue < m_lastSubmittedValue) return Result<bool>::Success(false);
+    // MakeChain normally waits on the oldest retired chain at capacity.
+    // Instead leave the previous extent published and let the next Poll reap it.
+    if (p.UsesPresentFences() && !p.retire.CanBeginCreateChain()) {
+        return Result<bool>::Success(false);
+    }
+    // All rendering commands completed. ReplaceChain keeps any outstanding
+    // presentation references alive until their own completion proof arrives.
+    const auto resized = ReconfigureReady(h, width, height, false);
+    if (resized.IsErr()) return Result<bool>::Failure(resized.GetError());
+    return Result<bool>::Success(true);
+}
+Result<void> VulkanDevice::ReconfigureReady(SwapchainHandle h, u32 width, u32 height, bool wait) {
     auto r = EnsureOperational();
     if (r.IsErr()) {
         return r;
@@ -778,9 +808,11 @@ Result<void> VulkanDevice::ReconfigureSwapchain(SwapchainHandle h, u32 width, u3
         p.retire.paused = true;
         return Ok();
     }
-    r = WaitIdle();
-    if (r.IsErr()) {
-        return r;
+    if (wait) {
+        r = WaitIdle();
+        if (r.IsErr()) {
+            return r;
+        }
     }
     const u32 desired = p.desiredImages ? p.desiredImages : p.chain.count;
     Chain next{};
@@ -815,6 +847,38 @@ Result<void> VulkanDevice::ReconfigureSwapchain(SwapchainHandle h, u32 width, u3
     return Ok();
 }
 Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle h) {
+    return AcquireWithTimeout(h, kTimeout);
+}
+Result<bool> VulkanDevice::TryAcquireNextImage(SwapchainHandle h, SwapchainImage& image) {
+    Poll();
+    const auto operational = EnsureOperational();
+    if (operational.IsErr()) return Result<bool>::Failure(operational.GetError());
+    Impl& p = *m_impl;
+    if (h != p.swapchain || !h) return Fail<bool>("stale swapchain", ErrorCode::InvalidHandle);
+    if (!image.valid) {
+        // Present uses a second command slot. Neither may still be in flight
+        // when the UI callback enters the runtime.
+        for (const Frame& frame : p.frames) {
+            if (frame.submitted > m_completedValue) return Result<bool>::Success(false);
+        }
+        const auto acquired = AcquireWithTimeout(h, 0u);
+        if (acquired.IsErr()) return Result<bool>::Failure(acquired.GetError());
+        image = acquired.Value();
+        if (!image.valid) return Result<bool>::Success(false);
+    }
+    const u32 i = image.imageIndex;
+    if (h != p.swapchain || !p.current.valid || i >= p.chain.count || i != p.current.imageIndex ||
+        image.epoch != m_epoch || image.texture != p.current.texture || image.view != p.current.view) {
+        return Fail<bool>("stale held swapchain image", ErrorCode::InvalidHandle);
+    }
+    if (p.UsesPresentFences() && p.chain.pending[i]) {
+        const VkResult status = vkGetFenceStatus(p.device, p.chain.presented[i]);
+        if (status == VK_NOT_READY) return Result<bool>::Success(false);
+        if (status != VK_SUCCESS) return Result<bool>::Failure(p.Status(status, "poll present fence").GetError());
+    }
+    return Result<bool>::Success(true);
+}
+Result<SwapchainImage> VulkanDevice::AcquireWithTimeout(SwapchainHandle h, u64 timeoutNs) {
     auto r = EnsureOperational();
     if (r.IsErr()) {
         return Result<SwapchainImage>::Failure(r.GetError());
@@ -835,9 +899,11 @@ Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle h) {
         return Fail<SwapchainImage>("acquire paused or obsolete");
     }
     Frame& f = p.frames[p.slot];
-    r = p.Wait(f.submitted);
-    if (r.IsErr()) {
-        return Result<SwapchainImage>::Failure(r.GetError());
+    if (timeoutNs != 0u) {
+        r = p.Wait(f.submitted);
+        if (r.IsErr()) {
+            return Result<SwapchainImage>::Failure(r.GetError());
+        }
     }
     r = p.ReapRetired(false);
     if (r.IsErr()) {
@@ -846,8 +912,11 @@ Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle h) {
     u32 i = 0;
     VkResult acquired = p.failAcquire
                             ? VK_ERROR_OUT_OF_DATE_KHR
-                            : vkAcquireNextImageKHR(p.device, p.chain.handle, kTimeout, f.acquired, VK_NULL_HANDLE, &i);
+                            : vkAcquireNextImageKHR(p.device, p.chain.handle, timeoutNs, f.acquired, VK_NULL_HANDLE, &i);
     p.failAcquire = false;
+    if (timeoutNs == 0u && (acquired == VK_NOT_READY || acquired == VK_TIMEOUT)) {
+        return Result<SwapchainImage>::Success(SwapchainImage{});
+    }
     // Android can report suboptimal continuously during compositor rotation.
     // Continue until a SurfaceView change or OUT_OF_DATE invalidates the chain.
 #if defined(__ANDROID__)

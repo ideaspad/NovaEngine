@@ -364,7 +364,129 @@ struct Fixture {
           timeStorage(MakeUnique<Timeline>(heap.Context(), w.Allocator())), time(*timeStorage),
           x(w.Spawn(a).Value()), y(w.Spawn(b).Value()), z(w.Spawn(c).Value()), t(w.Spawn(d).Value()) {}
 };
+bool ReconstructedStepOwner(HeapAllocator& heap) {
+    constexpr uint32_t capacity = 16;
+    alignas(SceneWorld) static unsigned char storage[sizeof(SceneWorld)];
+    Array<scene::StepEntityState> oldRows(heap.Context()), freshRows(heap.Context());
+    CHECK(oldRows.Reserve(capacity) && freshRows.Reserve(capacity));
+    for (uint32_t mode = 0; mode != 4; ++mode) {
+        scene::StepCheckpoint old, fresh;
+        auto* world = new (storage) SceneWorld(PackWorld(1, 1), heap.Context(), capacity);
+        CHECK(world->Initialize() && world->Spawn(a) && world->Refresh());
+        CHECK(world->CaptureStep(old, oldRows));
+        auto stale = old;
+        if (mode & 1u) {
+            CHECK(world->RestoreStep(old, oldRows));
+        }
+        world->~SceneWorld();
+
+        world = new (storage) SceneWorld(PackWorld(1, 1), heap.Context(), capacity);
+        CHECK(world->Initialize());
+        const auto entity = world->Spawn(b);
+        CHECK(entity && world->Refresh());
+        auto& rows = (mode & 2u) ? oldRows : freshRows;
+        CHECK(world->CaptureStep(fresh, rows));
+        CHECK(world->Spawn(c) && world->Refresh());
+        CHECK(world->RestoreStep(stale, oldRows).Code() == ErrorCode::InvalidState);
+        CHECK(world->Entities().AliveCount() == 2 && world->Id(entity.Value()) == b);
+        CHECK(world->RestoreStep(fresh, rows));
+        CHECK(world->Entities().AliveCount() == 1 && world->Id(entity.Value()) == b);
+        world->~SceneWorld();
+    }
+    return true;
+}
+bool StepIdentityRecovery(HeapAllocator& heap) {
+    Fixture f(heap);
+    Fixture other(heap);
+    auto& w = f.w;
+    CHECK(w.Reserve2DComponents());
+    CHECK(w.SetParent(f.y, f.x) && w.SetParent(f.z, f.x));
+    CHECK(w.SetSprite2D(f.z, {}) && w.SetSprite2D(f.x, {}) && w.SetSprite2D(f.y, {}));
+    CHECK(w.SetLocal(f.y, {2, 0, 5, 0, 3, 0}));
+    CHECK(w.Destroy({f.k, f.t}) && w.Commit() && w.Refresh());
+    scene::StepCheckpoint checkpoint;
+    Array<scene::StepEntityState> rows(heap.Context());
+    CHECK(w.CaptureStep(checkpoint, rows).Code() == ErrorCode::OutOfCapacity);
+    CHECK(rows.Reserve(w.Entities().Capacity()));
+    CHECK(w.CaptureStep(checkpoint, rows));
+    auto alias = checkpoint;
+    const auto active = heap.ActiveBytes();
+    CHECK(w.Destroy({f.k, f.x}) && w.Commit());
+    CHECK(w.Entities().AliveCount() == 0);
+    for (uint32_t i = 0; i < 68; ++i) {
+        CHECK(w.Spawn({42, i + 1u}));
+    }
+    CHECK(w.Destroy({f.k, w.Entities().At(3)}));
+    CHECK(!other.w.RestoreStep(checkpoint, rows));
+    CHECK(w.RestoreStep(checkpoint, rows));
+    CHECK(!w.RestoreStep(checkpoint, rows));
+    CHECK(w.Entities().HighWaterMark() == 4 && w.Entities().AliveCount() == 3 && w.Pending().IsEmpty());
+    CHECK(w.Resolve(a) == f.x && w.Resolve(b) == f.y && w.Resolve(c) == f.z && !w.Resolve(d).IsValid());
+    CHECK(w.Tree().Get(f.x)->firstChild == f.z && w.Tree().Get(f.y)->prevSibling == f.z);
+    CHECK(w.Tree().Get(f.z)->nextSibling == f.y && w.Tree().Get(f.y)->parent == f.x);
+    CHECK(w.Tree().Get(f.y)->worldMatrix.ApproxEquals({2, 0, 5, 0, 3, 0}));
+    {
+        auto view = w.Sprite2DPool().Borrow();
+        CHECK(view.Entities().Size() == 3 && view.Entities()[0] == f.z &&
+              view.Entities()[1] == f.x && view.Entities()[2] == f.y);
+        CHECK(!w.CaptureStep(checkpoint, rows));
+    }
+    CHECK(w.Spawn(d).Value() == EntityHandle::Pack(3, f.t.Generation() + 1u));
+    CHECK(w.Spawn({42, 1}).Value() == EntityHandle::Pack(4, 1));
+    CHECK(w.Refresh() && !w.RestoreStep(alias, rows));
+    CHECK(w.Resolve(d).IsValid() && w.Entities().AliveCount() == 5u);
+    CHECK(w.Refresh() && w.CaptureStep(checkpoint, rows));
+    auto superseded = checkpoint;
+    CHECK(w.Destroy({f.k, f.x}) && w.Commit() && w.Refresh());
+    CHECK(!w.Entities().IsAlive(f.x) && w.Entities().AliveCount() == 2);
+    // Full leaf and partially occupied next leaf. A rollback must retain the
+    // old free-list generation even if a candidate reused the vacancy.
+    while (w.Entities().AliveCount() < 70u) {
+        CHECK(w.Spawn({88, w.Entities().AliveCount() + 1u}));
+    }
+    const EntityHandle hole = w.Entities().At(66);
+    CHECK(w.Destroy({f.k, hole}) && w.Commit() && w.Refresh());
+    CHECK(w.CaptureStep(checkpoint, rows));
+    const auto candidate = w.Spawn({99, 1});
+    CHECK(candidate && candidate.Value().Index() == 66u);
+    CHECK(!w.RestoreStep(superseded, rows));
+    CHECK(w.Entities().IsAlive(candidate.Value()) && w.Entities().AliveCount() == 70u);
+    CHECK(w.Destroy({f.k, candidate.Value()}) && w.Commit());
+    CHECK(w.RestoreStep(checkpoint, rows));
+    const auto target = w.Entities().At(12);
+    const auto next = w.Spawn({99, 2}, {-17, w.Id(target)});
+    CHECK(next && next.Value() == candidate.Value());
+    CHECK(w.Entities().AvailableCount() + 70u == w.Entities().Capacity());
+    // A foreign capture into the same storage also supersedes the data,
+    // even when the two worlds have the same key in distinct managers.
+    CHECK(w.Refresh() && w.CaptureStep(checkpoint, rows));
+    scene::StepCheckpoint foreign;
+    CHECK(other.w.Refresh() && other.w.CaptureStep(foreign, rows));
+    CHECK(!w.RestoreStep(checkpoint, rows) && w.Entities().IsAlive(next.Value()));
+    CHECK(other.w.RestoreStep(foreign, rows));
+    // Failed boundary checks leave the current checkpoint usable. Each new
+    // attempt may then independently fail and roll back with no allocations.
+    const auto allocations = heap.TotalAllocationCount();
+    for (uint32_t i = 0; i < 4; ++i) {
+        CHECK(w.CaptureStep(checkpoint, rows));
+        auto copy = checkpoint;
+        CHECK(w.Destroy({f.k, target}) && w.Commit() && w.Refresh());
+        CHECK(w.Data(next.Value()) && !w.Data(next.Value())->target.Valid());
+        {
+            auto view = w.Sprite2DPool().Borrow();
+            CHECK(!w.CaptureStep(checkpoint, rows) && !w.RestoreStep(copy, rows));
+        }
+        CHECK(w.RestoreStep(copy, rows) && !w.RestoreStep(checkpoint, rows));
+        CHECK(w.Resolve({99, 2}) == next.Value() && w.Entities().AliveCount() == 70u);
+        CHECK(w.Data(next.Value())->score == -17 && w.Data(next.Value())->target == w.Id(target));
+    }
+    CHECK(heap.TotalAllocationCount() == allocations);
+    CHECK(heap.ActiveBytes() == active);
+    return true;
+}
 bool Attach(HeapAllocator& heap) {
+    CHECK(StepIdentityRecovery(heap));
+    CHECK(ReconstructedStepOwner(heap));
     Fixture f(heap);
     auto& w = f.w;
     const auto& tree = w.Tree();
@@ -531,6 +653,16 @@ bool Events(HeapAllocator& heap) {
     }
     q.Publish();
     CHECK(q.Read().IsEmpty());
+    CHECK(!q.Push({{1, 9, 1, 1, 1}, 0}));
+    constexpr uint32_t phases[] = {0, 1, 2, 3, 4, 5, 7, 8};
+    for (int i = 7; i >= 0; --i) {
+        CHECK(q.Push({{1, phases[i], 1, 1, 1}, i}));
+    }
+    q.Publish();
+    CHECK(q.Read().Size() == 8u);
+    for (unsigned i = 0; i < 8u; ++i) {
+        CHECK(q.Read()[i].key.phase == phases[i]);
+    }
     Fixture f(heap);
     auto& time = f.time;
     time.onStage = {[](void* p, SceneStage stage) {
@@ -785,6 +917,23 @@ double ElapsedMs(clock_t start, clock_t end) {
 }
 
 bool LongSessionInputs(HeapAllocator& heap) {
+    // A First hook may append a future tick at a dynamic-capacity boundary.
+    // The commands consumed now must come from the reallocated input log.
+    {
+        Fixture f(heap);
+        for (uint32_t tick = 1; tick <= 256; ++tick) {
+            CHECK(f.time.Submit({tick, 0u, tick, 1}));
+        }
+        f.time.onStage = {[](void* raw, SceneStage stage) {
+                              auto& time = *static_cast<Timeline*>(raw);
+                              if (stage == SceneStage::First && time.State().tick == 1u) {
+                                  (void)time.Submit({257u, 0u, 257u, 7});
+                              }
+                          },
+                          &f.time};
+        CHECK(f.time.StepFixedTicks(f.w, 257u));
+        CHECK(f.time.State().consumed == 257u && f.time.State().total == 263);
+    }
     // 1. Allocator-less InputLog retains zero-alloc 128-command bound with clean OutOfCapacity (no silent truncation).
     {
         InputLog inlineLog;

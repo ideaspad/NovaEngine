@@ -1,5 +1,8 @@
 #include "runtime_app_internal.hpp"
 
+#include "presentation/sprites/sprite_types.hpp"
+#include "png_decoder_2d.hpp"
+
 namespace nova::runtime2d {
 
 using namespace internal;
@@ -7,6 +10,145 @@ using namespace internal;
 namespace {
 
 std::atomic<uint64_t> gNextRuntimeSessionId{1u};
+
+// Each initialization owns a distinct version seed, even when host session IDs repeat.
+// Runtime worlds start at the same key and advance key generation and version together.
+// Equal keys imply equal increments. Reserve the full generation range to avoid wrap.
+[[nodiscard]] uint64_t NextWorldVersionSeed() noexcept {
+    static std::atomic<uint64_t> last{0u};
+    uint64_t value = last.load(std::memory_order_relaxed);
+    while (value < UINT64_MAX - kMaxWorldGeneration) {
+        if (last.compare_exchange_weak(value, value + 1u, std::memory_order_relaxed)) {
+            return value + 1u;
+        }
+    }
+    return 0u;
+}
+
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && NOVA_RUNTIME2D_HAS_AI_PROBE && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+[[nodiscard]] uint64_t NextDevObservationId() noexcept {
+    // Multiple runtime instances may deliberately use the same external session ID.
+    // Never recycle the ticket nonce when a probe or its owning runtime is re-opened.
+    static std::atomic<uint64_t> last{0u};
+    uint64_t value = last.load(std::memory_order_relaxed);
+    while (value != UINT64_MAX) {
+        if (last.compare_exchange_weak(value, value + 1u, std::memory_order_relaxed)) {
+            return value + 1u;
+        }
+    }
+    return 0u;
+}
+#endif
+
+[[nodiscard]] Result<void> RegisterInitialProjectTextures(Runtime2DAppImpl& app,
+                                                          Span<const InitialProjectTexturePng> images) noexcept {
+    constexpr size_t kMaxImages = 64u;
+    constexpr size_t kMaxBytes = 32u * 1024u * 1024u;
+    constexpr uint32_t kMaxDimension = 4096u;
+    if (images.Size() > kMaxImages || (!images.IsEmpty() && images.Data() == nullptr)) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid initial project texture list");
+    }
+    app.projectAtlases = Array<internal::ProjectAtlasPage>(app.renderAllocator);
+    app.vfxProjectTextures = Array<internal::VfxProjectTextureAlias>(app.renderAllocator);
+    for (size_t i = 0u; i < images.Size(); ++i) {
+        const auto& image = images[i];
+        const uint32_t position = static_cast<uint32_t>(i + 1u);
+        if (image.assetId == 0u || image.width == 0u || image.width > kMaxDimension ||
+            image.height == 0u || image.height > kMaxDimension ||
+            image.png.Data() == nullptr || image.png.IsEmpty() || image.png.Size() > kMaxBytes) {
+            return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid initial project texture", position);
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (images[j].assetId == image.assetId) {
+                return MakeRuntimeError(ErrorCode::InvalidArgument, "duplicate initial project texture ID", position);
+            }
+        }
+        // A PNG path may be longer than the VFX format allows. It remains
+        // usable by numeric sprite ID. Never truncate it into a different key.
+        if (!image.assetPath.IsEmpty() && image.assetPath.Size() < vfx::kMaxVfxKeyBytes) {
+            internal::VfxProjectTextureAlias alias{};
+            alias.assetId = image.assetId;
+            const auto n = image.assetPath.Size();
+            const auto* path = image.assetPath.Data();
+            if (!path || n < 4u || path[n - 4u] != '.' ||
+                (path[n - 3u] != 'p' && path[n - 3u] != 'P') ||
+                (path[n - 2u] != 'n' && path[n - 2u] != 'N') ||
+                (path[n - 1u] != 'g' && path[n - 1u] != 'G') || !alias.key.TrySet(image.assetPath)) {
+                return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid initial project PNG path", position);
+            }
+            // TryPushBack never grows a Foundation array. Reserve on the first named image.
+            if (!app.vfxProjectTextures.Reserve(images.Size()) || !app.vfxProjectTextures.TryPushBack(alias)) {
+                return MakeRuntimeError(ErrorCode::OutOfMemory, "initial project texture keys", position);
+            }
+        }
+        if (!image.tiles.IsEmpty()) {
+            if (image.tiles.Data() == nullptr || image.tiles.Size() > ::nova::presentation::sprites::kMaxAtlasTiles) {
+                return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid initial project tile table", position);
+            }
+            internal::ProjectAtlasPage page{};
+            page.assetId = image.assetId;
+            page.width = image.width;
+            page.height = image.height;
+            page.tiles = Array<ProjectAtlasTile>(app.renderAllocator);
+            if (!page.tiles.Reserve(image.tiles.Size())) {
+                return MakeRuntimeError(ErrorCode::OutOfMemory, "initial project tiles", position);
+            }
+            for (size_t j = 0u; j < image.tiles.Size(); ++j) {
+                const auto& tile = image.tiles[j];
+                if ((j != 0u && image.tiles[j - 1u].index >= tile.index) || tile.x >= image.width ||
+                    tile.y >= image.height || tile.width == 0u || tile.height == 0u ||
+                    tile.width > image.width - tile.x || tile.height > image.height - tile.y) {
+                    return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid initial project tile", position);
+                }
+                if (!page.tiles.TryPushBack(tile)) {
+                    return MakeRuntimeError(ErrorCode::OutOfMemory, "initial project tile copy", position);
+                }
+            }
+            if (!app.projectAtlases.Reserve(images.Size()) || !app.projectAtlases.TryPushBack(std::move(page))) {
+                return MakeRuntimeError(ErrorCode::OutOfMemory, "initial project atlas", position);
+            }
+        }
+    }
+    // All table metadata is validated and owned before the first upload.
+    for (size_t i = 0u; i < images.Size(); ++i) {
+        const auto& image = images[i];
+        const uint32_t position = static_cast<uint32_t>(i + 1u);
+        auto decoded = nova::runtime2d::detail::DecodePngRGBA8(app.renderAllocator, image.png);
+        if (decoded.IsErr()) {
+            return MakeRuntimeError(decoded.Code(), "initial project PNG decode failed", position);
+        }
+        if (decoded.Value().width != image.width || decoded.Value().height != image.height) {
+            return MakeRuntimeError(ErrorCode::InvalidArgument, "initial project PNG size mismatch", position);
+        }
+        const auto uploaded = app.renderer.RegisterProjectTextureRGBA8(
+            image.assetId, image.width, image.height, decoded.Value().rgba.AsSpan(), image.premultiplied);
+        if (uploaded.IsErr()) {
+            return MakeRuntimeError(uploaded.Code(), "initial project texture upload failed", position);
+        }
+    }
+    return Result<void>::Success();
+}
+
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+static uint64_t ReadProfileClock(Runtime2DAppImpl& app) noexcept {
+    return app.monotonicClockNs ? app.monotonicClockNs(app.monotonicClockContext) : 0u;
+}
+#endif
+
+template <void (Runtime2DAppImpl::*run)(float) noexcept>
+void RunStage(void* context, float dt) {
+    auto& app = *static_cast<Runtime2DAppImpl*>(context);
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    const uint64_t start = ReadProfileClock(app);
+#endif
+    (app.*run)(dt);
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    using StageId = diag::FrameProfiler::Stage;
+    constexpr StageId stage = run == &Runtime2DAppImpl::FixedSimulate ? StageId::Simulate :
+                              run == &Runtime2DAppImpl::StageExtract ? StageId::Extract : StageId::Render;
+    app.frameProfiler.RecordStage(stage, start, ReadProfileClock(app));
+#endif
+}
 
 class Runtime2DPlugin final : public IPlugin {
 public:
@@ -40,7 +182,7 @@ public:
         if (r.IsOk()) {
             r = ctx.RegisterFixedSystem(
                 FixedPhase::Simulate, StringView("Runtime2D.Simulate"),
-                {[](void* p, float dt) { static_cast<Runtime2DAppImpl*>(p)->FixedSimulate(dt); }, m_owner});
+                {&RunStage<&Runtime2DAppImpl::FixedSimulate>, m_owner});
         }
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
@@ -55,12 +197,12 @@ public:
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
                 Stage::Extract, StringView("Runtime2D.Extract"),
-                {[](void* p, float dt) { static_cast<Runtime2DAppImpl*>(p)->StageExtract(dt); }, m_owner});
+                {&RunStage<&Runtime2DAppImpl::StageExtract>, m_owner});
         }
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
                 Stage::Render, StringView("Runtime2D.Render"),
-                {[](void* p, float dt) { static_cast<Runtime2DAppImpl*>(p)->StageRender(dt); }, m_owner});
+                {&RunStage<&Runtime2DAppImpl::StageRender>, m_owner});
         }
         if (r.IsOk()) {
             r = ctx.RegisterStageSystem(
@@ -76,7 +218,8 @@ public:
                 {[](void* p, uint64_t committedTick, Stage failedStage, Error firstError) {
                     static_cast<Runtime2DAppImpl*>(p)->OnFixedStepRollback(committedTick, failedStage, firstError);
                 },
-                 m_owner});
+                 m_owner},
+                {[](void* p, uint64_t) { return static_cast<Runtime2DAppImpl*>(p)->SealFixedStep(); }, m_owner});
         }
         return r;
     }
@@ -231,26 +374,35 @@ Result<void> RegisterRcssForRmlLinks(ui::UiSystem& uiSystem, StringView rml, Str
     return step;
 }
 
-bool HasAnyModelField(const ui::UiWindowStack& stack, StringView modelName, StringView fieldName) noexcept {
-    int32_t iVal = 0;
-    if (stack.GetModelInt32(modelName, fieldName, iVal).IsOk()) {
-        return true;
+Result<void> ValidateProjectUiFile(StringView path, StringView contentUtf8) noexcept {
+    // UiFixedText<128> and script window commands must preserve the exact same path.
+    if (path.IsEmpty() || path.Size() >= 128u || path.ContainsEmbeddedNul() || !path.CheckUtf8().IsValid() ||
+        contentUtf8.IsEmpty() || contentUtf8.ContainsEmbeddedNul() || !contentUtf8.CheckUtf8().IsValid()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI path or content", 44u));
     }
-    float fVal = 0.0f;
-    if (stack.GetModelFloat32(modelName, fieldName, fVal).IsOk()) {
-        return true;
+    size_t start = 0u;
+    for (size_t i = 0u; i <= path.Size(); ++i) {
+        if (i < path.Size() && path[i] != '/') {
+            if (path[i] == '\\' || path[i] == ':' || static_cast<uint8_t>(path[i]) < 32u) {
+                return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI path byte", 44u));
+            }
+            continue;
+        }
+        const StringView segment(path.Data() + start, i - start);
+        if (segment.IsEmpty() || segment == "." || segment == "..") {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI path segment", 44u));
+        }
+        start = i + 1u;
     }
-    bool bVal = false;
-    if (stack.GetModelBool(modelName, fieldName, bVal).IsOk()) {
-        return true;
+    const bool rml = path.EndsWith(".rml");
+    if (!rml && !path.EndsWith(".rcss")) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "unknown UI file extension", 44u));
     }
-    ui::UiFixedText<256> tVal{};
-    return stack.GetModelText(modelName, fieldName, tVal).IsOk();
+    return {};
 }
 
-// Generically pre-bind data-model="<name>", {{ <ident> }}, and data-event-*="<action>(...)"
-// declared in rmlOverrideUtf8 when no custom configureHud callback is provided.
-// Zero hardcoded business field names; supports any project HUD (e.g. web_host, G16).
+// A declaration renders as empty until the first explicit write sets its type.
+// Leave that choice open even if on_reset did not write the field.
 Result<void> AutoBindInlineRmlDeclarations(ui::UiWindowStack& stack, StringView rml) noexcept {
     if (rml.IsEmpty()) {
         return Result<void>::Success();
@@ -310,9 +462,7 @@ Result<void> AutoBindInlineRmlDeclarations(ui::UiWindowStack& stack, StringView 
             }
             if (allIdent) {
                 const StringView field(rml.Data() + s, e - s);
-                if (!HasAnyModelField(stack, modelName, field)) {
-                    step = stack.SetModelText(modelName, field, StringView(""));
-                }
+                step = stack.DeclareTemplateField(modelName, field);
             }
         }
         pos = close + 2u;
@@ -369,7 +519,126 @@ Result<void> AutoBindInlineRmlDeclarations(ui::UiWindowStack& stack, StringView 
     }
     return step;
 }
+
+// ResetWorld preloads hidden RML documents before committing model writes.
+// Reserve the template names first so RmlUi can parse expressions immediately.
+Result<void> BindInitialProjectUiFiles(Runtime2DAppImpl& app, Span<const InitialProjectUiFile> files) noexcept {
+    if (!files.IsEmpty() && !files.Data()) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "null initial UI file table");
+    }
+    for (size_t i = 0u; i < files.Size(); ++i) {
+        const auto& file = files[i];
+        const uint32_t position = static_cast<uint32_t>(i + 1u);
+        auto result = ValidateProjectUiFile(file.path, file.contentUtf8);
+        if (result.IsOk()) {
+            for (size_t j = 0u; j < i; ++j) {
+                if (file.path == files[j].path) {
+                    return MakeRuntimeError(ErrorCode::DuplicateKey, "duplicate initial UI file path", position);
+                }
+            }
+            result = app.uiSystem.SetMemoryFile(file.path, file.contentUtf8);
+        }
+        if (result.IsOk() && file.path.EndsWith(".rml")) {
+            result = AutoBindInlineRmlDeclarations(app.uiWindowStack, file.contentUtf8);
+        }
+        if (result.IsErr()) {
+            Error error = result.GetError();
+            error.position = position;
+            return error;
+        }
+    }
+    return {};
+}
 #endif
+
+[[nodiscard]] Result<void> ConfigureScriptLevels(Runtime2DAppImpl& app, Span<const RuntimeLevelAsset> table) noexcept {
+    if (table.IsEmpty()) return {};
+    if (table.Size() > 256u) return MakeRuntimeError(ErrorCode::OutOfCapacity, "script level table exceeds 256 entries", 0u);
+    if (!table.Data()) return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid script level table", 0u);
+    auto state = MakeUnique<ScriptLevelReads>(app.allocator, app.allocator);
+    if (!state || !state->assets.Reserve(table.Size())) {
+        return MakeRuntimeError(ErrorCode::OutOfMemory, "script level table allocation failed", 0u);
+    }
+    for (size_t i = 0; i < table.Size(); ++i) {
+        const auto& src = table[i];
+        ScriptLevelReads::Entry entry{};
+        const uint32_t at = static_cast<uint32_t>(i + 1u);
+        for (size_t j = 0; j < 32u; ++j) entry.digest.bytes[j] = src.sha256[j];
+        if (!src.levelId || src.sceneName.IsEmpty() || src.sceneName.Size() >= sizeof(entry.scene) ||
+            !src.sceneName.CheckUtf8().IsValid() || src.sceneName.ContainsEmbeddedNul() ||
+            src.path.Size() >= sizeof(entry.path) || !src.path.StartsWith("res://") || !src.path.EndsWith(".json") ||
+            !src.bytes || src.bytes > 4u * 1024u * 1024u || entry.digest.IsZero()) {
+            return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid script level asset", at);
+        }
+        const auto path = pal::Normalize(src.path, app.allocator);
+        if (!path) return path.GetError();
+        if (path.Value().name.View() != src.path) {
+            return MakeRuntimeError(ErrorCode::InvalidArgument, "noncanonical script level path", at);
+        }
+        for (const auto& prior : state->assets) {
+            if (src.levelId == prior.id || src.path == prior.path) {
+                return MakeRuntimeError(ErrorCode::DuplicateKey, "duplicate script level asset", at);
+            }
+        }
+        CopyUtf8(entry.scene, sizeof(entry.scene), src.sceneName);
+        CopyUtf8(entry.path, sizeof(entry.path), src.path);
+        entry.id = src.levelId;
+        entry.size = src.bytes;
+        if (!state->assets.TryPushBack(entry)) return MakeRuntimeError(ErrorCode::OutOfMemory, "script level copy", at);
+    }
+    app.scriptLevels = std::move(state);
+    return {};
+}
+
+void ReceiveScriptLevel(void* context, RuntimeAsyncReadTicket ticket, ErrorCode error,
+                        Span<const uint8_t> bytes) noexcept {
+    auto& state = *static_cast<ScriptLevelReads*>(context);
+    if (!state.Current(ticket)) return;
+    if (error != ErrorCode::Ok) {
+        state.Finish(error);
+    } else if (!state.selected || bytes.Size() != state.selected->size ||
+               !(presentation::ComputeSha256(bytes) == state.selected->digest)) {
+        state.Finish(ErrorCode::IncompatibleContent);
+    } else {
+        // Never retain borrowed bytes or replace a world inside the PAL callback.
+        state.status.phase = ScriptLevelReadPhase::Ready;
+    }
+}
+
+void ReleaseScriptRead(Runtime2DAppImpl& app, ScriptLevelReads& state) noexcept {
+    if (!state.retire.IsValid()) return;
+    const auto old = state.retire;
+    state.retire = {};
+    (void)app.hostServices->asyncQueue.Cancel({old.session, old.world, old.request, old.version});
+    const auto hooks = app.hostServices->producerHooks;
+    if (hooks.onCancel) hooks.onCancel(hooks.context, old);
+}
+
+// Called between frames. The outgoing step has committed before any producer is notified.
+void DriveScriptLevels(Runtime2DApp& app, Runtime2DAppImpl& impl, bool beforeFrame) noexcept {
+    auto& state = *impl.scriptLevels;
+    if (state.dispatching) return;
+    state.dispatching = true;
+    ReleaseScriptRead(impl, state);
+    if (state.status.phase == ScriptLevelReadPhase::Queued) {
+        if (!impl.hostServices->producerHooks.onSubmit) {
+            state.Finish(ErrorCode::UnsupportedPlatform);
+        } else {
+            const auto result = app.SubmitAsyncRead(state.selected->path, state.selected->size, &state, ReceiveScriptLevel);
+            if (!result) {
+                state.Finish(result.Code());
+            }
+        }
+    }
+    if (beforeFrame && state.status.phase == ScriptLevelReadPhase::Ready) {
+        state.applying = true;
+        const auto switched = impl.LoadLevelTransactional(state.selected->id, state.selected->scene);
+        state.applying = false;
+        state.Finish(switched.Code());
+        if (switched && state.resume) app.SetPaused(false);
+    }
+    state.dispatching = false;
+}
 
 } // namespace
 
@@ -454,8 +723,7 @@ uint64_t Runtime2DAppImpl::SampleMonotonicNs() const noexcept {
     if (monotonicClockNs != nullptr) {
         return monotonicClockNs(monotonicClockContext);
     }
-    fallbackClockNs += UINT64_C(100000);
-    return fallbackClockNs;
+    return fallbackClockNs.fetch_add(UINT64_C(100000), std::memory_order_relaxed) + UINT64_C(100000);
 }
 
 void Runtime2DAppImpl::LogEvent(diag::LogLevel level, StringView category, StringView locKey, StringView msg,
@@ -467,6 +735,9 @@ void Runtime2DAppImpl::LogEvent(diag::LogLevel level, StringView category, Strin
 void Runtime2DAppImpl::DiscardRolledBackInputCandidate() noexcept {
     if (input.IsInitialized() && input.StepPhase() == input::StepPhase::RollbackPendingRetry) {
         (void)input.DiscardCandidate();
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+        devCandidateRaw = 0u;
+#endif
     }
 }
 
@@ -486,14 +757,25 @@ void Runtime2DAppImpl::EnterWorldQuarantine(Error primaryErr, Error recErr) noex
     cap.frameId = presentFrameId;
     cap.simTick = meta.simTick;
     cap.worldKey = activeWorldKey;
-    cap.memoryHighWaterBytes = memSnapScratch.global.peakActiveBytes;
+    cap.memoryTrusted = memSnapScratch.trust.GlobalTrusted();
+    cap.memoryHighWaterBytes = memSnapScratch.ReportGlobal().peakActiveBytes;
     cap.diagnosticsSelfBytes = sizeof(logger) + sizeof(failureCapture) + sizeof(crashMarker);
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    cap.diagnosticsSelfBytes += sizeof(frameProfiler);
+#endif
     cap.buildId = StringView(buildIdStorage);
     cap.rawMessage = StringView(lastFatalError);
     (void)failureCapture.CaptureSignalSafe(cap);
     diag::CrashMarkerStateMachine::MarkConfirmedCrash(crashMarker, cap.errorCode, meta.simTick);
     LogEvent(diag::LogLevel::Fatal, StringView("Runtime2D.Recovery"), StringView("rt.world_quarantined"),
              StringView(lastFatalError), recErr.code);
+}
+
+void Runtime2DAppImpl::ClearTransientError() noexcept {
+    hasStepError = false;
+    hasRenderError = false;
+    lastStepError = Error{};
+    lastFatalError[0] = '\0';
 }
 
 void Runtime2DAppImpl::ClearWorldQuarantine() noexcept {
@@ -544,12 +826,14 @@ void Runtime2DAppImpl::OnHostReleaseKeysStatic(void* userData) noexcept {
 }
 
 void Runtime2DAppImpl::HandleHostReleaseKeys() noexcept {
+    primaryOrigins = {};
     CancelHudPress();
     if (input.IsInitialized()) {
         DiscardRolledBackInputCandidate();
-        lastReleaseKeysResult = input.OnFocusLost(pendingSuspendHostUs);
+        lastReleaseKeysResult = input.OnHostSuspend(pendingSuspendHostUs, false);
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    for (auto& bits : uiConsumedKeys) bits = 0u;
     if (uiWindowStack.IsInitialized()) {
         uiWindowStack.OnWindowFocusLost();
         if (hostServices && hostServices->lifecycle.ManualPaused() && !legacyHudFixtureEnabled) {
@@ -575,6 +859,7 @@ void Runtime2DAppImpl::DisableDevObservationImpl() noexcept {
     devProbePresentation.Reset();
     devProbeActive = false;
     devProbeBundleDigest = 0u;
+    devProbeLastFrameId = 0u;
 #endif
 }
 
@@ -584,14 +869,73 @@ void Runtime2DAppImpl::SyncDevObservationWorldReset(uint64_t seed) noexcept {
         return;
     }
     const probe::Session info = devProbe->Info();
-    const probe::Request req{info.sessionId, info.worldEpoch, devProbeNextReqId++};
-    (void)devProbe->ResetWithSeed(req, seed != 0u ? seed : UINT64_C(1));
+    const probe::Request req{info.sessionId, info.worldEpoch, NextDevObservationId()};
+    devProbeLastFrameId = 0u;
+    if (!req.requestId || devProbe->ResetWithSeed(req, seed != 0u ? seed : UINT64_C(1)).IsErr()) {
+        // Once the world commits, never leave a pending capture attached to the old world.
+        DisableDevObservationImpl();
+    }
 #else
     (void)seed;
 #endif
 }
 
 #if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+probe::WorldSnapshotView Runtime2DAppImpl::DevProbePresentationAdapter::QueryWorld() {
+    probe::WorldSnapshotView snapshot{};
+    observedEntities.Clear();
+    if (!app) {
+        return snapshot;
+    }
+    snapshot.tick = app->meta.simTick;
+    snapshot.worldKey = app->activeWorldKey;
+    snapshot.stateHash = app->worldStateHash;
+    snapshot.revision = app->presentFrameId + 1u;
+    snapshot.inputAvailable = false;
+    // No action acceptance/consumption counters. Expose only the committed raw sequence.
+    snapshot.inputLastSequence = app->devCommittedRaw;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    const auto& latest = app->frameProfiler.Latest();
+    const auto cpu = app->frameProfiler.Metrics().QueryMetric(diag::FrameProfiler::CpuTickMs);
+    if (latest.presentedFrame && latest.presentedFrame == app->presentFrameId &&
+        latest.worldKey == snapshot.worldKey && latest.simTick == snapshot.tick && cpu.IsAvailable()) {
+        snapshot.stats.cpuFrameMs = Optional<double>(cpu.value);
+    }
+#endif
+    const SceneWorld* world = app->ActiveSceneWorld();
+    if (!world) {
+        return snapshot;
+    }
+    const auto& entities = world->Entities();
+    snapshot.stats.aliveEntities = static_cast<uint32_t>(entities.AliveCount());
+    if (!observedEntities.Reserve(snapshot.stats.aliveEntities)) {
+        snapshot.entitiesComplete = false;
+        return snapshot;
+    }
+    for (uint32_t i = 0; i < entities.Capacity(); ++i) {
+        const auto handle = entities.At(i);
+        if (!handle.IsValid() || !entities.IsAlive(handle)) {
+            continue;
+        }
+        probe::ObservedEntity e{};
+        e.handle = handle.raw;
+        if (const auto* observedMeta = world->GetMeta(handle)) {
+            e.name = observedMeta->name.View();
+            e.tag = observedMeta->tag.View();
+        }
+        if (const auto* node = world->Tree().Get(handle)) {
+            e.posX = node->worldMatrix.m02;
+            e.posY = node->worldMatrix.m12;
+        }
+        if (!observedEntities.TryPushBack(e)) {
+            snapshot.entitiesComplete = false;
+            break;
+        }
+    }
+    snapshot.entities = Span<const probe::ObservedEntity>(observedEntities.Data(), observedEntities.Size());
+    return snapshot;
+}
+
 probe::Layout Runtime2DAppImpl::DevProbePresentationAdapter::Query(probe::ViewState) {
     probe::Layout l{};
     if (app == nullptr) {
@@ -600,7 +944,7 @@ probe::Layout Runtime2DAppImpl::DevProbePresentationAdapter::Query(probe::ViewSt
     l.width = app->width;
     l.height = app->height;
     l.metricsRevision = app->screenAdapter.MetricsRevision();
-    l.layoutRevision = app->presentFrameId + 1u;
+    l.layoutRevision = 0u;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     // Keep the DOM snapshot alive while Probe copies the borrowed strings.
     auto& stack = app->uiWindowStack;
@@ -615,7 +959,7 @@ probe::Layout Runtime2DAppImpl::DevProbePresentationAdapter::Query(probe::ViewSt
                 (void)elems.TryPushBack(probe::Element{node.id.View(), node.tag.View(), node.text.View(),
                                                        r.x, r.y, r.width, r.height, node.visible, node.clickable});
             }
-            l.layoutRevision = dom.layoutVersion != 0u ? dom.layoutVersion : l.layoutRevision;
+            l.layoutRevision = dom.layoutVersion;
             l.elements = Span<const probe::Element>(elems.Data(), elems.Size());
         }
     }
@@ -681,7 +1025,8 @@ Result<void> Runtime2DAppImpl::DevProbeGpuCaptureAdapter::SubmitGpuCapture(const
     pendingValid = true;
     activePendingTaskId = req.taskId;
     activePendingDeviceEpoch = DeviceEpoch();
-    lastSubmittedFrameId = nextFrameId++;
+    // Freeze the successful runtime presentation, not the count of capture requests.
+    lastSubmittedFrameId = app->presentFrameId;
     return Result<void>::Success();
 }
 
@@ -858,6 +1203,17 @@ Result<ResolvedDriverBinding> ResolveDriverSelection(const ProjectConfig& config
 Runtime2DApp::~Runtime2DApp() { Shutdown(); }
 
 Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
+    return InitializeWithPackage(config, nullptr, nullptr);
+}
+
+Result<void> Runtime2DApp::InitializeWithPackage(const ProjectConfig& config, PackageMount mount,
+                                                 void* context) noexcept {
+    if (!jobs::JobSystem::CanWait()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "stage=init: worker startup requires a waitable owner", 1u);
+    }
+    if (m_impl && m_impl->mountingPackage) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "stage=package: recursive initialization", 1u);
+    }
     Shutdown();
     if (m_impl != nullptr || m_retainedImplStorage != nullptr) {
         return Result<void>::Failure(MakeRuntimeError(
@@ -891,6 +1247,11 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
         return resolvedDriver.GetError();
     }
 
+    const uint64_t worldVersion = NextWorldVersionSeed();
+    if (worldVersion == 0u) {
+        return MakeRuntimeError(ErrorCode::Overflow, "runtime ticket versions exhausted", 2u);
+    }
+
     void* mem = config.allocator.AllocateRaw(sizeof(Runtime2DAppImpl), alignof(Runtime2DAppImpl));
     if (mem == nullptr) {
         return Result<void>::Failure(
@@ -907,6 +1268,7 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
         return Result<void>::Failure(err);
     }
 
+    m_impl->worldDataVersion = worldVersion;
     m_impl->explicitSessionIdentity = hasExplicitIdentity;
     if (hasExplicitIdentity) {
         m_impl->runtimeSessionId = config.sessionId;
@@ -921,6 +1283,7 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
     m_impl->scriptHost = config.scriptHost;
     m_impl->driverBinding = resolvedDriver.Value();
     m_impl->simulationMode = m_impl->driverBinding.effectiveMode;
+    m_impl->enableCompatibilityEmitter = config.enableCompatibilityEmitter;
     m_impl->postUpdatePluginContext = config.postUpdatePluginContext;
     m_impl->postUpdatePluginHook = config.postUpdatePluginHook;
     m_impl->visibilityJobHookContext = config.visibilityJobHookContext;
@@ -1050,6 +1413,9 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
         rcfg.builtinNvsh = config.builtinNvsh;
         step = m_impl->renderer.Initialize(rcfg);
     }
+    if (step.IsOk()) {
+        step = RegisterInitialProjectTextures(*m_impl, config.initialProjectTextures);
+    }
     if (step.IsOk() && !config.externalSpritePngPath.IsEmpty()) {
         char pathBuf[512]{};
         CopyUtf8(pathBuf, sizeof(pathBuf), config.externalSpritePngPath);
@@ -1079,14 +1445,45 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
     if (step.IsOk()) {
         InputSystemConfig icfg{};
         icfg.allocator = m_impl->allocator;
-        icfg.scope = input::InputScope{1u, 1u, 0u};
+        icfg.scope = input::InputScope{m_impl->runtimeSessionId, m_impl->activeWorldKey, 0u};
         icfg.mappingPolicy = ToInputMappingPolicy(config.inputMappingPolicy);
         icfg.customActions = config.customActions;
         icfg.customBindings = config.customBindings;
         icfg.routeHooks.context = m_impl;
         icfg.routeHooks.hitTest = &Runtime2DAppImpl::RouteHitTestCallback;
         icfg.routeHooks.pointer = &Runtime2DAppImpl::RoutePointerCallback;
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+        icfg.routeHooks.record = [](void* context, const input::RawEvent& raw) noexcept {
+            auto& app = *static_cast<Runtime2DAppImpl*>(context);
+            using Kind = input::EventKind;
+            const Kind kind = raw.event.kind;
+            // PumpOnly also runs while the host or game is suspended. Such samples
+            // must not become the next gameplay step's raw watermark on resume.
+            const bool suspended = app.hostServices && (app.hostServices->lifecycle.ManualPaused() ||
+                                                        app.hostServices->lifecycle.HostBlocked());
+            if (suspended || kind == Kind::FocusLost || kind == Kind::Resync) {
+                app.devPumpedRaw = 0u;
+            } else if (kind != Kind::Connect && kind != Kind::Disconnect) {
+                app.devPumpedRaw = raw.sequence;
+            }
+        };
+#endif
         step = m_impl->input.Initialize(icfg);
+        if (step && config.modalInputGroup != 0u) {
+            // Reserve modal bindings even on a headless host. A group only scopes
+            // conflicts in ActionMap and would otherwise also run during gameplay.
+            input::InputContext reserved{};
+            reserved.priority = 800;
+            reserved.mode = input::ContextBlockMode::ConsumeMatched;
+            reserved.contextGroup = config.modalInputGroup;
+            auto token = m_impl->input.PushContext(reserved);
+            if (!token) {
+                step = token.GetError();
+            } else {
+                m_impl->modalInputGroup = config.modalInputGroup;
+                m_impl->reservedModalActions = std::move(token.Value());
+            }
+        }
     }
     if (step.IsOk()) {
         step = m_impl->ConfigureScreenAdapter();
@@ -1156,7 +1553,17 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
 
     // Build once after every project locale and fallback edge has been registered.
     if (step.IsOk()) {
-        step = m_impl->loc->BuildFallbackGraph();
+        const auto edges = config.localeFallbacks;
+        if (!edges.IsEmpty() && edges.Data() == nullptr) {
+            step = MakeRuntimeError(ErrorCode::InvalidArgument, "null locale fallback edges", 32u);
+        }
+        for (size_t i = 0; step.IsOk() && i < edges.Size(); ++i) {
+            const auto& edge = edges.Data()[i];
+            step = m_impl->loc->AddFallbackEdge(edge.from, edge.to);
+        }
+        if (step.IsOk()) {
+            step = edges.IsEmpty() ? m_impl->loc->BuildProjectFallbackGraph() : m_impl->loc->BuildFallbackGraph();
+        }
     }
 
     // 5. VFX2D System
@@ -1245,6 +1652,7 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
                 step = wsCtx.GetError();
             } else {
                 m_impl->uiCtx = wsCtx.Value();
+                step = m_impl->ApplyUiViewport(m_impl->screenAdapter);
             }
         }
         if (step.IsOk()) {
@@ -1269,6 +1677,9 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
             } else {
                 step = m_impl->uiWindowStack.Initialize(wcfg);
             }
+        }
+        if (step.IsOk()) {
+            step = BindInitialProjectUiFiles(*m_impl, config.initialProjectUiFiles);
         }
         if (step.IsOk() && config.configureHud != nullptr) {
             step = config.configureHud(m_impl->uiWindowStack);
@@ -1304,6 +1715,9 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
         }
     }
 #endif
+    if (step.IsOk() && !m_impl->uiEnabled && !config.initialProjectUiFiles.IsEmpty()) {
+        step = MakeRuntimeError(ErrorCode::UnsupportedPlatform, "initial project UI files require UI");
+    }
     if (step.IsOk() && !m_impl->uiEnabled) {
         step = m_impl->loc->AttachCheckedConsumer(kHudLocaleConsumerOwner, &m_impl->textOnlyLocaleConsumer);
         if (step.IsOk()) {
@@ -1397,18 +1811,52 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
         step = m_impl->kernel->Initialize();
     }
 
+    if (step.IsOk() && mount != nullptr) {
+        // Keep the call on this stack so the host need not persist its boot
+        // buffers across a partially initialized public session.
+        m_impl->mountingPackage = true;
+        step = mount(context, *this);
+        m_impl->mountingPackage = false;
+        if (step.IsOk() && m_impl->cancelPackageMount) {
+            step = MakeRuntimeError(ErrorCode::InvalidState, "stage=package: startup cancelled", 1u);
+        }
+    }
+
+    if (step && !config.scriptLevelAssets.IsEmpty()) step = ConfigureScriptLevels(*m_impl, config.scriptLevelAssets);
+
     // 9. Initial game level & world state
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    const bool deferInlineHud = m_impl->uiEnabled && config.configureHud == nullptr && !config.rmlOverrideUtf8.IsEmpty();
+#endif
     if (step.IsOk()) {
         CopyUtf8(m_impl->meta.gameId, sizeof(m_impl->meta.gameId), config.gameId);
         m_impl->meta.rngState = config.initialRngSeed;
         m_impl->meta.rngInc = 1u;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        m_impl->inlineHudPending = deferInlineHud;
+#endif
         step = LoadLevel(config.initialLevelId, config.initialSceneName);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        m_impl->inlineHudPending = false;
+#endif
     }
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    // During initialization, visual setup is also required for a usable host.
+    if (step && m_impl->livePresentation.bundle && !m_impl->livePresentation.bundle->lastSpineAdvance.IsOk()) {
+        step = m_impl->livePresentation.bundle->lastSpineAdvance;
+    }
+#endif
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    // RenderFrame can precede the first fixed step. Resolve the committed
+    // model values now without advancing any UI clocks.
+    if (step.IsOk() && m_impl->uiEnabled && !config.initialProjectUiFiles.IsEmpty() &&
+        m_impl->uiWindowStack.GetStackDepth() != 0u) {
+        step = m_impl->uiWindowStack.Update(0.0);
+    }
     // For inline RML HUDs without a custom configureHud hook, bind declarations & push HUD
     // AFTER LoadLevel/on_reset so script stage_ui_bind_{i32,f32,bool,text} types win first.
-    if (step.IsOk() && m_impl->uiEnabled && config.configureHud == nullptr && !config.rmlOverrideUtf8.IsEmpty()) {
+    if (step.IsOk() && deferInlineHud) {
         step = AutoBindInlineRmlDeclarations(m_impl->uiWindowStack, config.rmlOverrideUtf8);
         if (step.IsOk()) {
             ui::UiWindowDesc hudDesc{};
@@ -1441,29 +1889,11 @@ Result<void> Runtime2DApp::RegisterProjectUiFile(StringView path, StringView con
     if (!IsInitialized() || !m_impl->uiEnabled || CommittedStepCount() != 0u) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI registration outside boot", 43u));
     }
-    // UiFixedText<128> and script window commands must preserve the exact same path.
-    if (path.IsEmpty() || path.Size() >= 128u || path.ContainsEmbeddedNul() || !path.CheckUtf8().IsValid() ||
-        contentUtf8.IsEmpty() || contentUtf8.ContainsEmbeddedNul() || !contentUtf8.CheckUtf8().IsValid()) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI path or content", 44u));
-    }
-    size_t start = 0u;
-    for (size_t i = 0u; i <= path.Size(); ++i) {
-        if (i < path.Size() && path[i] != '/') {
-            if (path[i] == '\\' || path[i] == ':' || static_cast<uint8_t>(path[i]) < 32u) {
-                return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI path byte", 44u));
-            }
-            continue;
-        }
-        const StringView segment(path.Data() + start, i - start);
-        if (segment.IsEmpty() || segment == "." || segment == "..") {
-            return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI path segment", 44u));
-        }
-        start = i + 1u;
+    auto validated = ValidateProjectUiFile(path, contentUtf8);
+    if (validated.IsErr()) {
+        return validated;
     }
     const bool rml = path.EndsWith(".rml");
-    if (!rml && !path.EndsWith(".rcss")) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "unknown UI file extension", 44u));
-    }
     Result<void> step = m_impl->uiSystem.SetMemoryFile(path, contentUtf8);
     if (step.IsOk() && rml) {
         // on_reset has already registered typed fields. Only add missing bindings.
@@ -1478,23 +1908,46 @@ Result<void> Runtime2DApp::RegisterProjectUiFile(StringView path, StringView con
 }
 
 void Runtime2DApp::Shutdown() noexcept {
+    if (m_impl && m_impl->scriptLevels && m_impl->scriptLevels->dispatching) return;
+    if (m_impl && m_impl->updatingSurface) {
+        // Surface callbacks borrow the renderer and context until publication
+        // or rollback. The owner retries shutdown after returning to the host.
+        return;
+    }
+    if (m_impl && m_impl->mountingPackage) {
+        // Defer disposal until the host releases any borrowed references.
+        m_impl->cancelPackageMount = true;
+        return;
+    }
     if (m_impl != nullptr) {
         if (!m_impl->subsystemsShutDown) {
+            // A callback can request shutdown while its frame still borrows the
+            // kernel, staged input and host services. Drain before tearing them
+            // down. The owner retries Shutdown after the frame has returned.
+            if (m_impl->kernel) {
+                m_impl->kernel->Shutdown();
+                if (!m_impl->kernel->Stopped()) {
+                    return;
+                }
+            }
             m_impl->DisableDevObservationImpl();
             m_impl->renderer.CancelPendingReadback();
             if (m_impl->hostServices) {
                 m_impl->hostServices->onReleaseKeys = nullptr;
                 m_impl->hostServices->onReleaseKeysCtx = nullptr;
+                if (m_impl->scriptLevels) {
+                    m_impl->scriptLevels->dispatching = true;
+                    m_impl->scriptLevels->Invalidate();
+                    ReleaseScriptRead(*m_impl, *m_impl->scriptLevels);
+                }
                 m_impl->hostServices->producerHooks = RuntimeAsyncReadProducerHooks{};
                 m_impl->hostServices->asyncQueue.BeginShutdown();
             }
             m_impl->CancelHudPress();
+            m_impl->primaryOrigins = {};
             m_impl->ClearBufferedUiActions();
 
-            if (m_impl->kernel) {
-                m_impl->kernel->Shutdown();
-                m_impl->kernel.Reset();
-            }
+            m_impl->kernel.Reset();
             m_impl->activeSim = nullptr;
             m_impl->scriptHost = nullptr;
             m_impl->postUpdatePluginContext = nullptr;
@@ -1502,8 +1955,8 @@ void Runtime2DApp::Shutdown() noexcept {
             m_impl->visibilityJobHookContext = nullptr;
             m_impl->visibilityJobHook = nullptr;
 
-            if (m_impl->stagedTransition.vfxHandle.IsValid()) {
-                m_impl->CancelCandidateVfx(m_impl->stagedTransition.vfxHandle);
+            if (m_impl->stagedTransition.pendingVfxGeneration != 0u) {
+                m_impl->CancelCandidateVfx(m_impl->stagedTransition.pendingVfxGeneration);
             }
             m_impl->stagedTransition.Reset();
 
@@ -1565,6 +2018,8 @@ void Runtime2DApp::Shutdown() noexcept {
             m_impl->hasLoadedVfxEffect = false;
             m_impl->loadedVfxEffect = vfx::LoadedEffectAsset{};
             m_impl->vfxOutputSet.Reset();
+            m_impl->projectAtlases.Reset();
+            m_impl->vfxProjectTextures.Reset();
             m_impl->vfxSystem.Shutdown();
             m_impl->vfxQuadOut.Reset();
             m_impl->vfxTrailOut.Reset();
@@ -1585,7 +2040,7 @@ void Runtime2DApp::Shutdown() noexcept {
                 m_impl->device->CollectGarbage();
             }
 
-            m_impl->modalUiContextToken.Reset();
+            m_impl->reservedModalActions.Reset();
             m_impl->pauseContextToken.Reset();
             m_impl->input.Shutdown();
             m_impl->registeredLocales.Reset();
@@ -1604,17 +2059,17 @@ void Runtime2DApp::Shutdown() noexcept {
             m_impl->extractIndicesScratch.Reset();
             m_impl->visibleBindingsScratch.Reset();
 
-            m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D"), StringView("rt.shutdown"),
-                             StringView("Runtime2DApp clean shutdown"));
-            diag::CrashMarkerStateMachine::EndSessionCleanly(m_impl->crashMarker, m_impl->meta.simTick);
-
             m_impl->hostServices.Reset();
             m_impl->subsystemsShutDown = true;
         }
 
-        if (!m_impl->memSession.DrainRetained()) {
+        if (!m_impl->memSession.DrainRetained(m_impl->SampleMonotonicNs()) ||
+            !m_impl->memSession.BeginFinalTeardown(m_finalReleases)) {
             return;
         }
+        m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D"), StringView("rt.shutdown"),
+                         StringView("Runtime2DApp subsystems shut down"));
+        diag::CrashMarkerStateMachine::EndSessionCleanly(m_impl->crashMarker, m_impl->meta.simTick);
 
         if (m_impl->implBodyAccounted && m_impl->implObjectBytes > 0u) {
             const bool deregOk =
@@ -1629,7 +2084,8 @@ void Runtime2DApp::Shutdown() noexcept {
         void* rawImpl = m_impl;
         m_impl->~Runtime2DAppImpl();
         m_impl = nullptr;
-        if (!m_allocator.DeallocateRaw(rawImpl, sizeof(Runtime2DAppImpl), alignof(Runtime2DAppImpl))) {
+        if (!m_finalReleases.DrainDetached(m_allocator) ||
+            !m_allocator.DeallocateRaw(rawImpl, sizeof(Runtime2DAppImpl), alignof(Runtime2DAppImpl))) {
             m_retainedImplStorage = rawImpl;
             m_retainedImplBytes = sizeof(Runtime2DAppImpl);
             m_retainedImplAlign = alignof(Runtime2DAppImpl);
@@ -1640,7 +2096,8 @@ void Runtime2DApp::Shutdown() noexcept {
     }
 
     if (m_retainedImplStorage != nullptr) {
-        if (m_allocator.DeallocateRaw(m_retainedImplStorage, m_retainedImplBytes, m_retainedImplAlign)) {
+        if (m_finalReleases.DrainDetached(m_allocator) &&
+            m_allocator.DeallocateRaw(m_retainedImplStorage, m_retainedImplBytes, m_retainedImplAlign)) {
             m_retainedImplStorage = nullptr;
             m_retainedImplBytes = 0u;
             m_retainedImplAlign = 0u;
@@ -1656,8 +2113,13 @@ bool Runtime2DApp::IsInitialized() const noexcept {
     return m_impl != nullptr && !m_impl->subsystemsShutDown && m_impl->kernel && m_impl->kernel->Published();
 }
 
+bool Runtime2DApp::CanDriveWorld() const noexcept {
+    return IsInitialized() && !m_impl->mountingPackage && !m_impl->updatingSurface &&
+           (!m_impl->scriptLevels || !m_impl->scriptLevels->dispatching);
+}
+
 Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 20u));
     }
     if (m_impl->worldQuarantined) {
@@ -1675,15 +2137,19 @@ Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
         return Result<void>::Failure(m_impl->lastFrameResult.firstError);
     }
     if (m_impl->deviceLost || m_impl->device == nullptr || m_impl->device->IsLost() || m_impl->renderer.IsDeviceLost()) {
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        m_impl->frameProfiler.OnDeviceLost();
+#endif
         m_impl->lastFrameResult.code = RuntimeFrameResultCode::Failed;
         m_impl->lastFrameResult.firstError =
             MakeRuntimeError(ErrorCode::DeviceLost, "device lost; call RebindDevice before advancing frame", 20u);
         return Result<void>::Failure(m_impl->lastFrameResult.firstError);
     }
-    m_impl->hasStepError = false;
-    m_impl->hasRenderError = false;
-    m_impl->lastStepError = Error{};
-    m_impl->lastFatalError[0] = '\0';
+    if (m_impl->scriptLevels) {
+        DriveScriptLevels(*this, *m_impl, true);
+        if (m_impl->worldQuarantined) return m_impl->lastStepError;
+    }
+    m_impl->ClearTransientError();
     m_impl->lastFrameResult = RuntimeFrameResult{};
     m_impl->lastFrameResult.code = RuntimeFrameResultCode::NoOutput;
     m_impl->lastFrameResult.sessionId = m_impl->runtimeSessionId;
@@ -1691,13 +2157,21 @@ Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
     m_impl->lastFrameResult.surfaceVersion = m_impl->screenAdapter.MetricsRevision();
     m_impl->lastFrameResult.deviceGeneration = m_impl->renderer.DeviceGeneration();
 
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    const uint64_t beforePresent = m_impl->presentFrameId;
+    m_impl->frameProfiler.Begin(realDeltaSeconds, ReadProfileClock(*m_impl));
+#endif
     Result<void> r = m_impl->kernel->Tick(realDeltaSeconds);
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    const uint64_t tickEndNs = ReadProfileClock(*m_impl);
+#endif
     m_impl->SyncLastFrameReportFromKernel();
     if (m_impl->pendingPauseRequest) {
         const bool pv = m_impl->pendingPauseValue;
         m_impl->pendingPauseRequest = false;
         SetPaused(pv);
     }
+    if (m_impl->scriptLevels) DriveScriptLevels(*this, *m_impl, false);
     m_impl->lastFrameResult.committedSteps = m_impl->lastFrameReport.committedSteps;
     m_impl->lastFrameResult.frameId = m_impl->presentFrameId;
     m_impl->lastFrameResult.simTick = m_impl->meta.simTick;
@@ -1705,6 +2179,11 @@ Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
     m_impl->lastFrameResult.surfaceVersion = m_impl->screenAdapter.MetricsRevision();
     m_impl->lastFrameResult.deviceGeneration = m_impl->renderer.DeviceGeneration();
     m_impl->lastFrameResult.directToDefaultFramebuffer = m_impl->renderer.LastFrameUsedDirectTarget();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    m_impl->frameProfiler.End(tickEndNs, {0u, m_impl->presentFrameId != beforePresent ? m_impl->presentFrameId : 0u,
+                                         m_impl->activeWorldKey, m_impl->meta.simTick, m_impl->renderer.DeviceGeneration()},
+                              m_impl->lastFrameReport.committedSteps);
+#endif
 
     if (r.IsOk() && (m_impl->hasStepError || m_impl->hasRenderError)) {
         m_impl->lastFrameResult.code = RuntimeFrameResultCode::Failed;
@@ -1713,7 +2192,7 @@ Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
         return Result<void>::Failure(m_impl->lastStepError);
     }
     if (r.IsErr()) {
-        if (detail::IsFrameSlotBackpressure(r.GetError())) {
+        if (detail::IsPresentationBackpressure(r.GetError())) {
             m_impl->lastFrameResult.code = RuntimeFrameResultCode::FrameSlotBusy;
         } else {
             m_impl->lastFrameResult.code = RuntimeFrameResultCode::Failed;
@@ -1725,12 +2204,12 @@ Result<void> Runtime2DApp::AdvanceFrame(double realDeltaSeconds) noexcept {
 }
 
 RuntimeFrameResultCode Runtime2DApp::AdvanceFrameWithResult(double realDeltaSeconds) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return RuntimeFrameResultCode::Failed;
     }
     const Result<void> result = AdvanceFrame(realDeltaSeconds);
     if (result.IsErr()) {
-        m_impl->lastFrameResult.code = detail::IsFrameSlotBackpressure(result.GetError())
+        m_impl->lastFrameResult.code = detail::IsPresentationBackpressure(result.GetError())
                                            ? RuntimeFrameResultCode::FrameSlotBusy : RuntimeFrameResultCode::Failed;
         m_impl->lastFrameResult.firstError = result.GetError();
     }
@@ -1738,7 +2217,7 @@ RuntimeFrameResultCode Runtime2DApp::AdvanceFrameWithResult(double realDeltaSeco
 }
 
 Result<void> Runtime2DApp::AdvanceToMonotonicTime(double nowSeconds) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 21u));
     }
     m_impl->hostServices->nowSeconds = nowSeconds;
@@ -1747,7 +2226,7 @@ Result<void> Runtime2DApp::AdvanceToMonotonicTime(double nowSeconds) noexcept {
 }
 
 Result<void> Runtime2DApp::StepFixedTicks(uint32_t count) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 22u));
     }
     if (m_impl->worldQuarantined) {
@@ -1766,12 +2245,14 @@ Result<void> Runtime2DApp::StepFixedTicks(uint32_t count) noexcept {
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::DeviceLost, "device lost; call RebindDevice before stepping", 22u));
     }
-    m_impl->hasStepError = false;
-    m_impl->hasRenderError = false;
-    m_impl->lastStepError = Error{};
-    m_impl->lastFatalError[0] = '\0';
+    if (m_impl->scriptLevels) {
+        DriveScriptLevels(*this, *m_impl, true);
+        if (m_impl->worldQuarantined) return m_impl->lastStepError;
+    }
+    m_impl->ClearTransientError();
     m_impl->presentingExplicitTick = true;
     Result<void> r = m_impl->kernel->StepFixedTicks(count);
+    if (m_impl->scriptLevels) DriveScriptLevels(*this, *m_impl, false);
     m_impl->presentingExplicitTick = false;
     m_impl->SyncLastFrameReportFromKernel();
     if (m_impl->pendingPauseRequest) {
@@ -1786,7 +2267,7 @@ Result<void> Runtime2DApp::StepFixedTicks(uint32_t count) noexcept {
 }
 
 void Runtime2DApp::SetPaused(bool paused) noexcept {
-    if (m_impl != nullptr && m_impl->hostServices) {
+    if (m_impl != nullptr && !m_impl->mountingPackage && m_impl->hostServices) {
         const pal::LifecycleTransition tr = m_impl->hostServices->SetManualPaused(paused);
         if (m_impl->input.IsInitialized()) {
             if (paused) {
@@ -1824,17 +2305,24 @@ bool Runtime2DApp::IsManualPaused() const noexcept {
 bool Runtime2DApp::IsHostBlocked() const noexcept {
     return m_impl != nullptr && m_impl->hostServices && m_impl->hostServices->lifecycle.HostBlocked();
 }
+bool Runtime2DApp::CanDeferInputRelease(bool entering, const Result<void>& notification) const noexcept {
+    return entering && notification.Code() == ErrorCode::OutOfCapacity && IsHostBlocked() &&
+           m_impl->hostServices->lifecycle.InputReleasePending() &&
+           m_impl->lastReleaseKeysResult.Code() == ErrorCode::OutOfCapacity;
+}
 bool Runtime2DApp::CanAcceptUiInput() const noexcept {
-    return m_impl != nullptr && m_impl->hostServices && m_impl->hostServices->lifecycle.CanAcceptUiInput() &&
+    return m_impl != nullptr && !m_impl->mountingPackage && m_impl->hostServices &&
+           m_impl->hostServices->lifecycle.CanAcceptUiInput() &&
            !IsDeviceLost();
 }
 bool Runtime2DApp::CanAcceptGameplayInput() const noexcept {
-    return m_impl != nullptr && m_impl->hostServices && m_impl->hostServices->lifecycle.CanAcceptGameplayInput() &&
+    return m_impl != nullptr && !m_impl->mountingPackage && m_impl->hostServices &&
+           m_impl->hostServices->lifecycle.CanAcceptGameplayInput() &&
            !IsDeviceLost();
 }
 
 Result<void> Runtime2DApp::SetSuspendReason(HostSuspendReason reason, bool active, uint64_t hostUs) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 23u));
     }
     const pal::SuspendReason palReason = ToPalSuspendReason(reason);
@@ -1843,13 +2331,18 @@ Result<void> Runtime2DApp::SetSuspendReason(HostSuspendReason reason, bool activ
     }
     m_impl->pendingSuspendHostUs = hostUs;
     m_impl->lastReleaseKeysResult = Result<void>::Success();
-    const pal::LifecycleTransition tr = m_impl->hostServices->SetSuspendReason(palReason, active);
+    const pal::LifecycleTransition tr = m_impl->hostServices->SetSuspendReason(
+        palReason, active, &m_impl->lastReleaseKeysResult);
     Result<void> r = m_impl->lastReleaseKeysResult;
+    if (r.IsErr()) {
+        m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Lifecycle"), StringView("rt.release_pending"),
+                         StringView("input release pending until next lifecycle notification"), r.Code());
+    }
     if (tr.reasonChanged) {
         (void)m_impl->RefreshLocalizedHudStrings();
         if (tr.becameHostBlocked) {
             m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Lifecycle"), StringView("rt.host_suspend"),
-                             StringView("host suspended; released latched inputs"));
+                             StringView("host suspended"));
         } else if (tr.becameHostUnblocked) {
             m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Lifecycle"), StringView("rt.host_resume"),
                              StringView("host resumed"));
@@ -1877,17 +2370,17 @@ uint64_t Runtime2DApp::InputReleaseTransitionCount() const noexcept {
 }
 
 Result<void> Runtime2DApp::OnFocusLost(uint64_t hostUs) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 23u));
     }
     Result<void> r = SetSuspendReason(HostSuspendReason::Blur, true, hostUs);
     m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Lifecycle"), StringView("rt.focus_lost"),
-                     StringView("window focus lost; synthesized key releases"));
+                     StringView("window focus lost"));
     return r;
 }
 
 Result<void> Runtime2DApp::OnFocusGained(uint64_t hostUs) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 24u));
     }
     Result<void> r = SetSuspendReason(HostSuspendReason::Blur, false, hostUs);
@@ -1901,15 +2394,20 @@ bool Runtime2DApp::IsFocused() const noexcept {
 }
 
 void Runtime2DApp::OnDeviceLost() noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return;
     }
     m_impl->deviceLost = true;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    m_impl->frameProfiler.OnDeviceLost();
+#endif
     m_impl->pendingDeviceRecoveryGen = 0u;
     m_impl->overrideColorView = rhi::TextureViewHandle{};
     m_impl->pendingSuspendHostUs = 0u;
     if (m_impl->hostServices) {
-        (void)m_impl->hostServices->SetSuspendReason(pal::SuspendReason::DeviceLost, true);
+        m_impl->lastReleaseKeysResult = Result<void>::Success();
+        (void)m_impl->hostServices->SetSuspendReason(
+            pal::SuspendReason::DeviceLost, true, &m_impl->lastReleaseKeysResult);
     }
     if (m_impl->input.IsInitialized()) {
         m_impl->DiscardRolledBackInputCandidate();
@@ -1935,7 +2433,7 @@ void Runtime2DApp::OnDeviceLost() noexcept {
 }
 
 Result<void> Runtime2DApp::RebindDevice(rhi::IDevice* newDevice, IReadbackProvider* readbackProvider) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 61u));
     }
     if (newDevice == nullptr) {
@@ -1949,6 +2447,15 @@ Result<void> Runtime2DApp::RebindDevice(rhi::IDevice* newDevice, IReadbackProvid
     const Result<void> valid = m_impl->renderer.ValidateReplacementDevice(newDevice);
     if (valid.IsErr()) {
         return valid;
+    }
+    if (m_impl->hostServices && m_impl->hostServices->lifecycle.InputReleasePending() &&
+        m_impl->hostServices->lifecycle.HasReason(pal::SuspendReason::DeviceLost)) {
+        m_impl->lastReleaseKeysResult = Result<void>::Success();
+        (void)m_impl->hostServices->SetSuspendReason(
+            pal::SuspendReason::DeviceLost, true, &m_impl->lastReleaseKeysResult);
+        if (m_impl->lastReleaseKeysResult.IsErr()) {
+            return m_impl->lastReleaseKeysResult;
+        }
     }
     const uint64_t recoveryGen =
         m_impl->hostServices ? m_impl->hostServices->lifecycle.BeginDeviceRecovery() : 0u;
@@ -1981,6 +2488,12 @@ Result<void> Runtime2DApp::RebindDevice(rhi::IDevice* newDevice, IReadbackProvid
     }
 
     m_impl->device = newDevice;
+    if (m_impl->livePresentation.bundle && m_impl->livePresentation.bundle->lastReboundHadError) {
+        const auto error = m_impl->livePresentation.bundle->lastReboundError;
+        failRecovery();
+        OnDeviceLost();
+        return error;
+    }
     m_impl->overrideColorView = rhi::TextureViewHandle{};
     m_impl->renderer.ConfigureGraphics(m_impl->graphics);
 
@@ -1999,24 +2512,29 @@ Result<void> Runtime2DApp::RebindDevice(rhi::IDevice* newDevice, IReadbackProvid
 #endif
 
     m_impl->vfxSystem.SetDeviceCaps(newDevice->GetCaps());
-    if (!m_impl->vfxHandle.IsValid() || !m_impl->vfxSystem.IsAlive(m_impl->vfxHandle)) {
-        const Vec2 vfxAnchor = m_impl->ResolveVfxAnchorForMeta(m_impl->meta);
-        vfx::EffectInstanceHandle nextVfx{};
-        r = m_impl->SpawnCandidateVfx(m_impl->activeWorldKey, vfxAnchor.x, vfxAnchor.y, nextVfx);
-        if (r.IsErr()) {
-            failRecovery();
-            OnDeviceLost();
-            return r;
-        }
-        m_impl->CommitCandidateVfx(m_impl->activeWorldKey, nextVfx, m_impl->meta.vfxStepCount);
+    const bool needSpawn = !m_impl->vfxHandle.IsValid() || !m_impl->vfxSystem.IsAlive(m_impl->vfxHandle);
+    uint32_t nextVfx = 0u;
+    if (needSpawn) {
+        const Vec2 anchor = m_impl->ResolveVfxAnchorForMeta(m_impl->meta);
+        r = m_impl->SpawnCandidateVfx(m_impl->activeWorldKey, anchor.x, anchor.y, nextVfx);
     }
-    r = m_impl->StageAndCommitVfxOutputSet(++m_impl->vfxOutputGeneration, true);
+    VfxOutputResourceSet outputs;
+    if (r.IsOk()) {
+        r = m_impl->PrepareVfxOutputSet(outputs, needSpawn ? nextVfx : m_impl->vfxHandle.generation,
+                                        m_impl->hasLoadedVfxEffect ? &m_impl->loadedVfxEffect : nullptr,
+                                        m_impl->hasLoadedVfxEmitter ? &m_impl->loadedVfxEmitter : nullptr);
+    }
     if (r.IsErr()) {
+        m_impl->CancelCandidateVfx(nextVfx);
         failRecovery();
         OnDeviceLost();
         return r;
     }
-    m_impl->RefreshLoadedVfxOutputHandles();
+    if (needSpawn) {
+        m_impl->CommitCandidateVfx(m_impl->activeWorldKey, nextVfx, m_impl->meta.vfxStepCount, std::move(outputs));
+    } else {
+        m_impl->CommitVfxOutputSet(std::move(outputs));
+    }
 
     m_impl->deviceLost = false;
     if (recoveryGen != 0u && m_impl->hostServices) {
@@ -2047,7 +2565,7 @@ uint64_t Runtime2DApp::ActiveWorldKey() const noexcept {
 }
 
 Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps& ops) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 90u));
     }
     if (m_impl->worldQuarantined) {
@@ -2067,17 +2585,14 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         (m_impl->activeWorldKey * UINT64_C(0x9E3779B97F4A7C15)) ^ (m_impl->meta.simTick << 16u) ^
         m_impl->worldDataVersion;
 
-    ScriptFieldKV prevScriptFields[kMaxScriptFields]{};
-    uint32_t prevScriptFieldCount = 0u;
-    bool hasScriptBackup = false;
-    if (ops.syncScriptFieldsAfterPublish && m_impl->scriptHost != nullptr &&
-        m_impl->scriptHost->CurrentVersion() > 0u) {
-        Result<void> exp = m_impl->scriptHost->ExportState(
-            Span<ScriptFieldKV>(prevScriptFields, kMaxScriptFields), prevScriptFieldCount);
-        if (exp.IsErr()) {
-            return exp;
-        }
-        hasScriptBackup = true;
+    // Preflight the old state before any stop/drain side effects.
+    const uint32_t previousVersion = ops.syncScriptFieldsAfterPublish && m_impl->scriptHost
+        ? m_impl->scriptHost->CurrentVersion() : 0u;
+    if (previousVersion != 0u) {
+        ScriptFieldKV prevScriptFields[kMaxScriptFields]{};
+        uint32_t prevCount = 0u;
+        auto exp = ExportCheckedScriptFields(*m_impl->scriptHost, prevScriptFields, prevCount);
+        if (exp.IsErr()) return exp;
     }
 
     if (ops.prepare != nullptr) {
@@ -2138,39 +2653,39 @@ Result<void> Runtime2DApp::ExecuteStepBoundaryReload(const StepBoundaryReloadOps
         return pub;
     }
 
+    // Publishing installs a new program. Restoring the old fields cannot
+    // undo it, and retired host resources must be cleaned exactly once.
+    auto cleanupPublished = [&]() noexcept -> Result<void> {
+        if (!ops.cleanup) return {};
+        const auto result = ops.cleanup(ops.context);
+        if (result.IsErr()) {
+            m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Reload"),
+                             StringView("rt.reload_cleanup_deferred"), result.GetError().message, result.Code());
+        }
+        return result;
+    };
     if (ops.syncScriptFieldsAfterPublish && m_impl->scriptHost != nullptr &&
-        m_impl->scriptHost->CurrentVersion() > 0u) {
+        (previousVersion != 0u || m_impl->scriptHost->CurrentVersion() != 0u)) {
+        const uint32_t nextVersion = m_impl->scriptHost->CurrentVersion();
         ScriptFieldKV nextFields[kMaxScriptFields]{};
         uint32_t nextCount = 0u;
-        Result<void> postExp =
-            m_impl->scriptHost->ExportState(Span<ScriptFieldKV>(nextFields, kMaxScriptFields), nextCount);
-        if (postExp.IsErr()) {
-            if (hasScriptBackup) {
-                Result<void> restore = m_impl->scriptHost->ImportState(
-                    Span<const ScriptFieldKV>(prevScriptFields, prevScriptFieldCount));
-                if (restore.IsErr()) {
-                    m_impl->EnterWorldQuarantine(postExp.GetError(), restore.GetError());
-                }
-            }
-            return postExp;
+        auto sync = ExportCheckedScriptFields(*m_impl->scriptHost, nextFields, nextCount);
+        if (sync.IsOk() && (!nextVersion || nextVersion != m_impl->scriptHost->CurrentVersion())) {
+            sync = MakeRuntimeError(ErrorCode::VersionMismatch, "script version changed during export", 94u);
         }
-        m_impl->meta.scriptVersion = m_impl->scriptHost->CurrentVersion();
+        if (sync.IsErr()) {
+            m_impl->EnterWorldQuarantine(sync.GetError(), sync.GetError());
+            (void)cleanupPublished();
+            return sync;
+        }
+        m_impl->meta.scriptVersion = nextVersion;
         m_impl->meta.scriptFieldCount = nextCount;
-        for (uint32_t i = 0u; i < nextCount && i < kMaxScriptFields; ++i) {
+        for (uint32_t i = 0u; i < nextCount; ++i) {
             m_impl->meta.scriptFields[i] = nextFields[i];
         }
     }
     (void)m_impl->RecomputeCanonicalHash();
-
-    if (ops.cleanup != nullptr) {
-        Result<void> cl = ops.cleanup(ops.context);
-        if (cl.IsErr()) {
-            m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Reload"),
-                             StringView("rt.reload_cleanup_deferred"), cl.GetError().message, cl.GetError().code);
-            return cl;
-        }
-    }
-    return Result<void>::Success();
+    return cleanupPublished();
 }
 
 // ============================================================================
@@ -2195,7 +2710,7 @@ bool Runtime2DApp::CopyMemorySnapshot(TrackedMemorySnapshot& out) const noexcept
 
 bool Runtime2DApp::DrainRetainedMemory() noexcept {
     if (m_impl != nullptr) {
-        const bool drained = m_impl->memSession.DrainRetained();
+        const bool drained = m_impl->memSession.DrainRetained(m_impl->SampleMonotonicNs());
         if (drained && m_impl->subsystemsShutDown) {
             Shutdown();
             return m_impl == nullptr && m_retainedImplStorage == nullptr;
@@ -2277,10 +2792,7 @@ StringView Runtime2DApp::LastError() const noexcept {
 }
 void Runtime2DApp::ClearLastError() noexcept {
     if (m_impl != nullptr) {
-        m_impl->hasStepError = false;
-        m_impl->hasRenderError = false;
-        m_impl->lastStepError = Error{};
-        m_impl->lastFatalError[0] = '\0';
+        m_impl->ClearTransientError();
     }
 }
 
@@ -2294,11 +2806,15 @@ WorldSnapshotData Runtime2DApp::ExportWorldSnapshot() const noexcept {
         (void)m_impl->ExportSceneWorldToSnapshot(*sw, m_impl->meta, snap, false);
     }
     if (m_impl->scriptHost != nullptr && m_impl->scriptHost->CurrentVersion() > 0u) {
+        // Legacy callers have no error channel. Preserve the last complete
+        // snapshot on a rejected or partially written host export.
+        ScriptFieldKV fields[kMaxScriptFields]{};
         uint32_t sfCount = 0u;
-        if (m_impl->scriptHost->ExportState(Span<ScriptFieldKV>(snap.scriptFields, kMaxScriptFields), sfCount).IsOk()) {
+        if (ExportCheckedScriptFields(*m_impl->scriptHost, fields, sfCount).IsOk()) {
+            for (uint32_t i = 0u; i < sfCount; ++i) snap.scriptFields[i] = fields[i];
             snap.scriptFieldCount = sfCount;
+            snap.scriptVersion = m_impl->scriptHost->CurrentVersion();
         }
-        snap.scriptVersion = m_impl->scriptHost->CurrentVersion();
     }
     return snap;
 }
@@ -2329,7 +2845,7 @@ Result<WorldSnapshotData> Runtime2DApp::TryExportWorldSnapshot() const noexcept 
     if (m_impl->scriptHost != nullptr && m_impl->scriptHost->CurrentVersion() > 0u) {
         uint32_t sfCount = 0u;
         Result<void> exp =
-            m_impl->scriptHost->ExportState(Span<ScriptFieldKV>(heapSnap->scriptFields, kMaxScriptFields), sfCount);
+            ExportCheckedScriptFields(*m_impl->scriptHost, heapSnap->scriptFields, sfCount);
         if (exp.IsErr()) {
             return exp.GetError();
         }
@@ -2386,11 +2902,15 @@ RuntimeSnapshot Runtime2DApp::Snapshot() const noexcept {
     s.cameraZoom = m_impl->meta.cameraZoom;
 
     if (m_impl->vfxHandle.IsValid()) {
-        if (const vfx::ParticleBufferSoA* pb = m_impl->vfxSystem.TryGetParticleBuffer(m_impl->vfxHandle)) {
-            s.vfxAliveParticles = pb->aliveCount;
-        }
-        if (const vfx::RibbonTrailBuffer* rt = m_impl->vfxSystem.TryGetRibbonTrail(m_impl->vfxHandle)) {
-            s.vfxTrailPoints = static_cast<uint32_t>(rt->points.Size());
+        const uint32_t count = m_impl->hasLoadedVfxEffect
+            ? static_cast<uint32_t>(m_impl->loadedVfxEffect.Compiled().Emitters().Size()) : 1u;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (const auto* particles = m_impl->vfxSystem.TryGetParticleBuffer(m_impl->vfxHandle, i)) {
+                s.vfxAliveParticles += particles->aliveCount;
+            }
+            if (const auto* trail = m_impl->vfxSystem.TryGetRibbonTrail(m_impl->vfxHandle, i)) {
+                s.vfxTrailPoints += static_cast<uint32_t>(trail->points.Size());
+            }
         }
     }
     s.vfxStepCount = m_impl->meta.vfxStepCount;
@@ -2403,7 +2923,10 @@ RuntimeSnapshot Runtime2DApp::Snapshot() const noexcept {
         if (m_impl->activeRasterizer != nullptr) {
             s.uiRasterizerBackend = static_cast<uint32_t>(m_impl->activeRasterizer->BackendKind());
         }
-        s.uiDrawCommands = m_impl->lastRenderStats.meshDraws;
+        // Count only draws added by the UI pass. World meshes include Spine and VFX.
+        if (LastSubmissionToken().IsValid()) {
+            s.uiDrawCommands = m_impl->lastExtractedSnapshot.extractedUiDrawCount;
+        }
     }
 #endif
 
@@ -2431,11 +2954,13 @@ RuntimeSnapshot Runtime2DApp::Snapshot() const noexcept {
     {
         m_impl->memSession.CopySnapshot(m_impl->memSnapScratch);
         const TrackedMemorySnapshot& ms = m_impl->memSnapScratch;
-        const MemoryGlobalStats& gmem = ms.global;
-        const MemoryDomainStats& rtStats = ms.domains[m_impl->domRuntime];
-        const MemoryDomainStats& renStats = ms.domains[m_impl->domRender];
-        const MemoryDomainStats& uiStats = ms.domains[m_impl->domUi];
-        const MemoryDomainStats& jobStats = ms.domains[m_impl->domJobs];
+        const MemoryGlobalStats& gmem = ms.ReportGlobal();
+        s.memory.globalTrusted = ms.trust.GlobalTrusted();
+        s.memory.invalidDomains = ms.trust.invalidDomains;
+        const MemoryDomainStats& rtStats = ms.ReportDomain(m_impl->domRuntime);
+        const MemoryDomainStats& renStats = ms.ReportDomain(m_impl->domRender);
+        const MemoryDomainStats& uiStats = ms.ReportDomain(m_impl->domUi);
+        const MemoryDomainStats& jobStats = ms.ReportDomain(m_impl->domJobs);
 
         s.memory.globalActiveBytes = gmem.activeBytes;
         s.memory.globalPeakActiveBytes = gmem.peakActiveBytes;
@@ -2579,8 +3104,23 @@ uint32_t Runtime2DApp::PendingUiActionCount() const noexcept {
 // Formal AsyncVFS Producer Entry (RFC-0012 WP-11 / @g15-web-host Contract)
 // ============================================================================
 
+ScriptLevelReadStatus Runtime2DApp::ScriptLevelRead() const noexcept {
+    return IsInitialized() && m_impl->scriptLevels ? m_impl->scriptLevels->status : ScriptLevelReadStatus{};
+}
+
 void Runtime2DApp::SetAsyncReadProducerHooks(RuntimeAsyncReadProducerHooks hooks) noexcept {
     if (m_impl != nullptr && m_impl->hostServices) {
+        if (m_impl->scriptLevels) {
+            auto& state = *m_impl->scriptLevels;
+            const auto old = m_impl->hostServices->producerHooks;
+            if (state.dispatching) return;
+            if (old.context != hooks.context || old.onSubmit != hooks.onSubmit || old.onCancel != hooks.onCancel) {
+                state.dispatching = true;
+                if (state.status.phase == ScriptLevelReadPhase::Reading) state.Invalidate();
+                ReleaseScriptRead(*m_impl, state);
+                state.dispatching = false;
+            }
+        }
         m_impl->hostServices->producerHooks = hooks;
     }
 }
@@ -2610,11 +3150,23 @@ Result<RuntimeAsyncReadTicket> Runtime2DApp::SubmitAsyncRead(
     }
     const pal::Ticket& t = tr.Value();
     const RuntimeAsyncReadTicket rt{t.session, t.world, t.request, t.version};
+    // A producer may complete and pump synchronously inside onSubmit.
+    if (callbackFn == ReceiveScriptLevel && m_impl->scriptLevels && callbackCtx == m_impl->scriptLevels.Get()) {
+        auto& state = *m_impl->scriptLevels;
+        state.status.ticket = rt;
+        state.status.phase = ScriptLevelReadPhase::Reading;
+    }
     if (m_impl->hostServices->producerHooks.onSubmit != nullptr) {
         Result<void> submitRes = m_impl->hostServices->producerHooks.onSubmit(
             m_impl->hostServices->producerHooks.context, rt, path, declaredBytes);
         if (submitRes.IsErr()) {
-            (void)m_impl->hostServices->asyncQueue.Cancel(t);
+            // Dispatch failed. No producer will return this reservation. Also handles
+            // a synchronous completion already queued or delivered from onSubmit.
+            auto& queue = m_impl->hostServices->asyncQueue;
+            if (!queue.CancelRequest(t, true)) {
+                // Reentrant cancellation may already have retired this exact ticket.
+                (void)queue.ReleaseRetiredProducer(t);
+            }
             return submitRes.GetError();
         }
     }
@@ -2674,6 +3226,9 @@ bool Runtime2DApp::CancelAsyncRead(RuntimeAsyncReadTicket ticket) noexcept {
     }
     const bool canceled = m_impl->hostServices->asyncQueue.Cancel(
         pal::Ticket{ticket.session, ticket.world, ticket.request, ticket.version});
+    if (canceled && m_impl->scriptLevels && m_impl->scriptLevels->Current(ticket)) {
+        m_impl->scriptLevels->Finish(ErrorCode::Canceled);
+    }
     if (canceled && m_impl->hostServices->producerHooks.onCancel != nullptr) {
         m_impl->hostServices->producerHooks.onCancel(m_impl->hostServices->producerHooks.context, ticket);
     }
@@ -2753,6 +3308,79 @@ ActiveModulesReport Runtime2DApp::QueryActiveModules() const noexcept {
 // Dev Observation (AI Probe — strictly compiled out when NOVA_SHIPPING=1)
 // ============================================================================
 
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && NOVA_RUNTIME2D_HAS_AI_PROBE && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+static uint64_t ObservationPresentation(Runtime2DAppImpl* app, bool hasCurrentSubmission) noexcept {
+    const auto& extract = app->lastExtractedSnapshot;
+    if (!hasCurrentSubmission || !extract.valid || extract.extractSeq != app->devPresentedExtract ||
+        extract.worldKey != app->activeWorldKey || extract.simTick != app->meta.simTick ||
+        app->devExtractedHash != app->worldStateHash || app->devExtractedRaw != app->devCommittedRaw) {
+        return 0u;
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+    // A paused world can replace its top document without changing the simulation.
+    if (app->uiEnabled && app->uiWindowStack.IsInitialized()) {
+        const auto& stack = app->uiWindowStack;
+        const auto top = stack.GetTopWindowId();
+        const auto submitted = app->submittedUiLayout;
+        ui::UiWindowInfo current{};
+        if ((top.IsEmpty() && submitted.documentVersion != 0u) ||
+            (!top.IsEmpty() &&
+             (!stack.GetWindowInfo(top, current) || !current.visible ||
+              current.documentVersion != submitted.documentVersion ||
+              app->uiSystem.GetContextStats(stack.GetContext()).layoutVersion != submitted.layoutRevision))) {
+            return 0u;
+        }
+    }
+#endif
+    return app->presentFrameId;
+}
+#endif
+
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+diag::FrameProfiler* Runtime2DApp::DevFrameProfiler() noexcept {
+    return IsInitialized() ? &m_impl->frameProfiler : nullptr;
+}
+
+bool Runtime2DApp::QueryPresentedRawInputSequence(uint64_t& out) const noexcept {
+    out = 0u;
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && NOVA_RUNTIME2D_HAS_AI_PROBE && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    if (IsInitialized() && ObservationPresentation(m_impl, LastSubmissionToken().IsValid())) {
+        out = m_impl->devExtractedRaw;
+        return true;
+    }
+#endif
+    return false;
+}
+
+Result<String> Runtime2DApp::InspectDevSceneJson() noexcept {
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && NOVA_RUNTIME2D_HAS_AI_PROBE
+    if (!IsInitialized() || !m_impl->devProbeActive || !m_impl->devProbe) {
+        return Result<String>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "dev observation not enabled", 113u));
+    }
+    const probe::Session info = m_impl->devProbe->Info();
+    const uint64_t reqId = NextDevObservationId();
+    if (!reqId) {
+        return MakeRuntimeError(ErrorCode::Overflow, "observation request IDs exhausted", 113u);
+    }
+    const auto observed = m_impl->devProbe->InspectPresentedSceneJson(
+        {info.sessionId, info.worldEpoch, reqId},
+        ObservationPresentation(m_impl, LastSubmissionToken().IsValid()));
+    if (observed.IsErr()) {
+        return observed.GetError();
+    }
+    // The caller can keep the observation beyond Shutdown. The probe's tracked
+    // allocator, like the rest of the runtime domains, dies with m_impl.
+    String detached(m_allocator);
+    if (!detached.TryAssign(observed.Value().View())) {
+        return Result<String>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "dev snapshot copy", 113u));
+    }
+    return Result<String>::Success(std::move(detached));
+#else
+    return Result<String>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "dev probe unavailable", 113u));
+#endif
+}
+#endif
+
 Result<void> Runtime2DApp::EnableDevObservation(uint64_t bundleDigest) noexcept {
 #if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
     if (!IsInitialized()) {
@@ -2781,15 +3409,18 @@ Result<void> Runtime2DApp::EnableDevObservation(uint64_t bundleDigest) noexcept 
     pcfg.bundleDigest = bundleDigest;
     pcfg.profile = probe::BuildProfile::Development;
     pcfg.protocolVersion = 1u;
-    pcfg.permissions = probe::kAll;
+    pcfg.permissions = probe::Inspect | probe::Dom | probe::Capture | probe::Reset;
     pcfg.local = true;
     pcfg.dom = m_impl->devProbePresentation.Get();
+    pcfg.worldSource = m_impl->devProbePresentation.Get();
     pcfg.gpuCapture = m_impl->devProbeGpuCapture.Get();
     pcfg.buildId = StringView(m_impl->buildIdStorage);
     pcfg.diagnostics =
-        probe::DiagnosticsSources{&m_impl->logger, &m_impl->failureCapture, &m_impl->crashMarker, nullptr, nullptr};
-    pcfg.clockNs = &Runtime2DAppImpl::SampleClockStatic;
-    pcfg.clockUser = m_impl;
+        probe::DiagnosticsSources{&m_impl->logger, &m_impl->failureCapture, &m_impl->crashMarker, nullptr,
+                                  &m_impl->frameProfiler.Metrics(), &m_impl->frameProfiler};
+    // The synthetic ordering clock used by logs is not a performance clock.
+    pcfg.clockNs = m_impl->monotonicClockNs;
+    pcfg.clockUser = m_impl->monotonicClockContext;
 
     const uint64_t seed = m_impl->meta.rngState != 0u ? m_impl->meta.rngState : UINT64_C(1);
     Result<probe::Session> openRes = m_impl->devProbe->Open(m_impl->allocator, pcfg, seed);
@@ -2799,7 +3430,6 @@ Result<void> Runtime2DApp::EnableDevObservation(uint64_t bundleDigest) noexcept 
     }
     m_impl->devProbeActive = true;
     m_impl->devProbeBundleDigest = bundleDigest;
-    m_impl->devProbeNextReqId = 1u;
     return Result<void>::Success();
 #else
     (void)bundleDigest;
@@ -2820,10 +3450,20 @@ Result<DevObservationTicket> Runtime2DApp::BeginDevGpuObservation(uint32_t maxWi
         return Result<DevObservationTicket>::Failure(
             MakeRuntimeError(ErrorCode::InvalidState, "dev observation not enabled", 109u));
     }
+    const bool gpu = m_impl->devProbeGpuCapture->Source() != probe::CaptureSource::SoftwareOffscreen;
+    const uint64_t frameId = gpu ? ObservationPresentation(m_impl, LastSubmissionToken().IsValid()) : 0u;
+    if (gpu && !IsDeviceLost() && !frameId) {
+        return Result<DevObservationTicket>::Failure(
+            MakeRuntimeError(ErrorCode::StaleLease, "no matching presented frame for observation", 109u));
+    }
     const probe::Session info = m_impl->devProbe->Info();
-    const uint64_t reqId = m_impl->devProbeNextReqId++;
+    const uint64_t reqId = NextDevObservationId();
+    if (!reqId) {
+        return MakeRuntimeError(ErrorCode::Overflow, "observation request IDs exhausted", 109u);
+    }
     const probe::Request req{info.sessionId, info.worldEpoch, reqId};
-    Result<uint64_t> capRes = m_impl->devProbe->CaptureFrameGpu(req, maxWidth);
+    Result<uint64_t> capRes = frameId ? m_impl->devProbe->CapturePresentedFrameGpu(req, maxWidth, frameId)
+                                      : m_impl->devProbe->CaptureFrameGpu(req, maxWidth);
     if (capRes.IsErr()) {
         return capRes.GetError();
     }
@@ -2852,10 +3492,14 @@ Result<DevObservationFrameSummary> Runtime2DApp::CompleteDevGpuObservation(DevOb
             MakeRuntimeError(ErrorCode::InvalidState, "dev observation not enabled", 110u));
     }
     if (!ticket.IsValid() || ticket.sessionId != m_impl->runtimeSessionId ||
-        ticket.worldKey != m_impl->activeWorldKey) {
+        ticket.worldKey != m_impl->activeWorldKey || !m_impl->devProbeGpuCapture ||
+        ticket.requestId != m_impl->devProbeGpuCapture->activePendingTaskId ||
+        ticket.worldEpoch != m_impl->devProbe->Info().worldEpoch ||
+        ticket.submittedFrameId != m_impl->devProbeGpuCapture->LastSubmittedFrameId() ||
+        ticket.deviceEpoch != m_impl->devProbeGpuCapture->activePendingDeviceEpoch) {
         ++m_impl->devProbeStaleRejected;
         return Result<DevObservationFrameSummary>::Failure(
-            MakeRuntimeError(ErrorCode::StaleLease, "stale session or worldKey for dev observation ticket", 111u));
+            MakeRuntimeError(ErrorCode::StaleLease, "stale identity for dev observation ticket", 111u));
     }
     const probe::Request req{ticket.sessionId, ticket.worldEpoch, ticket.requestId};
     Result<probe::Frame> frRes = m_impl->devProbe->CompleteGpuFrame(req);
@@ -2868,15 +3512,15 @@ Result<DevObservationFrameSummary> Runtime2DApp::CompleteDevGpuObservation(DevOb
     out.valid = true;
     out.taskId = f.taskId;
     out.frameId = f.frameId;
-    out.simTick = m_impl->meta.simTick;
+    out.simTick = f.tick;
     out.deviceEpoch = f.deviceEpoch;
     out.sessionId = f.sessionId;
     out.worldEpoch = f.worldEpoch;
-    out.worldKey = m_impl->activeWorldKey;
+    out.worldKey = f.worldKey;
     out.domVersion = f.domVersion;
     out.metricsRevision = f.metricsRevision;
     out.stateHash = f.stateHash;
-    out.runtimeWorldStateHash = m_impl->worldStateHash;
+    out.runtimeWorldStateHash = f.stateHash;
     out.frozenElementCount = f.frozenDom.valid ? static_cast<uint32_t>(f.frozenDom.elements.Size()) : 0u;
     out.pngBytes = static_cast<uint32_t>(f.png.Size());
     out.sourceWidth = f.metrics.sourceWidth;
@@ -2899,8 +3543,15 @@ Result<void> Runtime2DApp::ResetDevObservation(uint64_t seed) noexcept {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "dev observation not enabled", 112u));
     }
     const probe::Session info = m_impl->devProbe->Info();
-    const probe::Request req{info.sessionId, info.worldEpoch, m_impl->devProbeNextReqId++};
-    return m_impl->devProbe->ResetWithSeed(req, seed != 0u ? seed : UINT64_C(1));
+    const probe::Request req{info.sessionId, info.worldEpoch, NextDevObservationId()};
+    if (!req.requestId) {
+        return MakeRuntimeError(ErrorCode::Overflow, "observation request IDs exhausted", 112u);
+    }
+    auto result = m_impl->devProbe->ResetWithSeed(req, seed != 0u ? seed : UINT64_C(1));
+    if (result.IsOk()) {
+        m_impl->devProbeLastFrameId = 0u;
+    }
+    return result;
 #else
     (void)seed;
     return Result<void>::Failure(

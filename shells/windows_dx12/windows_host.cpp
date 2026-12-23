@@ -2,15 +2,22 @@
 
 #include "internal/win32_glyph.hpp"
 #include "key_codes.hpp"
+#include "internal/host_frame_wait.hpp"
 #include "runtime_app.hpp"
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+#include "windows_frame_timing.hpp"
+#endif
 #include "windows_device.hpp"
 #include "windows_manifest_wiring.hpp"
+#include "windows_startup.hpp"
+#include "windows_vfx.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
 #include <imm.h>
+#include "windows_ime.hpp"
 
 #include <stdio.h>
 
@@ -23,13 +30,16 @@ using runtime2d::RuntimeFrameResultCode;
 
 struct Clock {
     LARGE_INTEGER frequency{};
-    uint64_t Now() const noexcept {
+    uint64_t NowNs() const noexcept {
         LARGE_INTEGER value{};
-        QueryPerformanceCounter(&value);
+        if (!QueryPerformanceCounter(&value) || value.QuadPart < 0) {
+            return 0u;
+        }
         const auto q = static_cast<uint64_t>(value.QuadPart);
         const auto f = static_cast<uint64_t>(frequency.QuadPart);
-        return (q / f) * 1000000u + ((q % f) * 1000000u) / f;
+        return (q / f) * 1000000000u + ((q % f) * 1000000000u) / f;
     }
+    uint64_t Now() const noexcept { return NowNs() / 1000u; }
 };
 
 [[nodiscard]] uint32_t KeyCode(WPARAM key, LPARAM flags) noexcept {
@@ -62,22 +72,34 @@ struct Clock {
 
 struct Host {
     Clock clock{};
+    runtime2d::WindowsVfxBackend vfxBackend;
+    bool vfxBound = false;
     Runtime2DApp app;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    FrameTiming frameTiming{};
+#endif
     WindowsColdStartState coldStart{};
     ui::Win32GlyphRasterizer glyphs;
     wchar_t composition[1024]{};
     char utf8[3072]{};
     wchar_t highSurrogate = 0;
+    uint64_t surrogateOwner = 0;
+    ImeSession ime{};
+    ImeCaret lastCaret{};
+    bool caretSet = false;
     bool quit = false;
     bool dirty = true;
     bool hidden = false;
     bool redraw = true;
-    bool inputError = false;
+    bool hostError = false;
     bool focused = false;
     bool retry = false;
+    runtime2d::detail::HostFrameWait frameWait{};
     bool capturing = false;
     uint64_t previousUs = 0;
 #if defined(NOVA_WIN32_HOST_TRACE)
+    bool sampleTrace = false;
+    uint64_t nextTraceUs = 0;
     uint32_t observedKey = 0;
     uint32_t buttonDowns = 0;
     uint32_t buttonUps = 0;
@@ -88,40 +110,114 @@ struct Host {
     uint32_t height = 0;
     unsigned dpi = 0;
 #endif
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+    bool removeDevice = false;
+    bool warnOnClose = false;
+    rhi::SubmissionToken retiredToken{};
+#endif
 
-    [[nodiscard]] bool AcceptsInput() const noexcept {
-        return app.IsInitialized() && focused && !dirty && !redraw && !hidden && !app.IsHostBlocked();
+    [[nodiscard]] Result<void> BindVfx(Graphics& graphics) noexcept {
+        const auto bound = app.SetPresentationVfxBackend(vfxBackend.Bind(*graphics.Device()));
+        if (!bound) {
+            vfxBackend.Shutdown();
+            return bound;
+        }
+        vfxBound = true;
+        return {};
+    }
+
+    void UnbindVfx() noexcept {
+        if (vfxBound) {
+            // InitializeWithPackage already shut the app down on any startup
+            // failure. Still retire the host's own backend before the device.
+            if (app.IsInitialized()) {
+                const auto unbound = app.SetPresentationVfxBackend({});
+                if (!unbound) {
+                    Report("unbind_vfx", unbound.GetError());
+                    hostError = true;
+                }
+            }
+            vfxBound = false;
+            vfxBackend.Shutdown();
+        }
+    }
+
+    [[nodiscard]] bool AcceptsInput(UINT message) const noexcept {
+        // A resize invalidates hit testing, not the preceding key-down. Do not
+        // drop the release while waiting for the new surface's first present.
+        const bool release = message == WM_KEYUP || message == WM_SYSKEYUP ||
+                             message == WM_LBUTTONUP || message == WM_RBUTTONUP ||
+                             message == WM_MBUTTONUP || message == WM_XBUTTONUP;
+        return app.IsInitialized() && focused && !hidden &&
+               (release || (!dirty && !redraw && !app.IsHostBlocked()));
     }
 
     void Observe(Result<void> result) noexcept {
         if (!result && result.GetError().code != ErrorCode::DeviceLost) {
             Report("input", result.GetError());
-            inputError = true;
+            hostError = true;
         }
     }
 
-    void Text(const wchar_t* text, int units, DWORD kind) noexcept {
-        if (!app.WantsTextInput()) {
-            return;
-        }
-        if (!units) {
+    void CancelIme(HWND window) noexcept {
+        // ImmNotifyIME can send composition messages synchronously.
+        ime.Cancel();
+        caretSet = false;
+        if (app.WantsTextInput())
             Observe(app.ImeCancelComposition());
+        if (const HIMC context = ImmGetContext(window)) {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(window, context);
+        }
+    }
+
+    void UpdateIme(HWND window) noexcept {
+        if (!ime.owner)
+            return;
+        if (ime.owner != app.TextInputGeneration()) {
+            CancelIme(window);
             return;
         }
+        if (dirty || hidden)
+            return;
+        float x{}, y{}, lineHeight{};
+        RECT client{};
+        ImeCaret caret{};
+        // Both the RmlUi context and this per-monitor-aware client use pixels.
+        if (!app.QueryTextCaret(x, y, lineHeight) || !GetClientRect(window, &client) ||
+            !caret.Set(x, y, lineHeight, client.right, client.bottom)) {
+            caretSet = false;
+            return;
+        }
+        if (caretSet && caret.left == lastCaret.left && caret.top == lastCaret.top && caret.bottom == lastCaret.bottom)
+            return;
+        if (const HIMC context = ImmGetContext(window)) {
+            caretSet = PositionIme(context, caret);
+            ImmReleaseContext(window, context);
+            lastCaret = caret;
+        }
+    }
+
+    [[nodiscard]] bool Text(const wchar_t* text, int units, DWORD kind) noexcept {
+        if (!units || !app.WantsTextInput())
+            return false;
         const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, units, utf8, sizeof(utf8),
                                               nullptr, nullptr);
-        if (!bytes) {
-            Observe(app.ImeCancelComposition());
-            return;
-        }
         const StringView value(utf8, static_cast<size_t>(bytes));
-        if (kind == GCS_COMPSTR) {
-            Observe(app.ImeSetComposition(value));
-        } else if (kind == GCS_RESULTSTR) {
-            Observe(app.ImeCommitComposition(value));
-        } else {
+        if (!bytes || value.ContainsEmbeddedNul())
+            return false;
+        if (!kind) {
             Observe(app.FeedTextInput(value));
+            return true;
         }
+        auto result = kind == GCS_COMPSTR ? app.ImeSetComposition(value) : app.ImeCommitComposition(value);
+        switch (ime.Resolve(result.Code())) {
+            case ImeSession::Action::Continue: return true;
+            case ImeSession::Action::Retry:
+            case ImeSession::Action::Cancel: return false;
+            case ImeSession::Action::Report: Observe(result); return false;
+        }
+        return false;
     }
 
     void Ime(HWND window, LPARAM flags) noexcept {
@@ -132,31 +228,41 @@ struct Host {
         const DWORD kinds[]{GCS_RESULTSTR, GCS_COMPSTR};
         for (const DWORD kind : kinds) {
             if (flags & kind) {
+                if (!ime.Accept(app.TextInputGeneration()))
+                    break;
                 const LONG bytes = ImmGetCompositionStringW(context, kind, nullptr, 0);
                 if (bytes < 0 || bytes > static_cast<LONG>(sizeof(composition)) || (bytes & 1) ||
                     (bytes && ImmGetCompositionStringW(context, kind, composition, sizeof(composition)) != bytes)) {
-                    Observe(app.ImeCancelComposition());
                     break;
                 }
-                Text(composition, bytes / 2, kind);
+                if (!bytes) {
+                    if (kind == GCS_COMPSTR)
+                        Observe(app.ImeCancelComposition());
+                    continue;
+                }
+                if (!Text(composition, bytes / 2, kind))
+                    break;
             }
         }
         ImmReleaseContext(window, context);
+        if (ime.canceled)
+            CancelIme(window);
     }
 
     void Character(wchar_t ch) noexcept {
         if (ch >= 0xd800u && ch <= 0xdbffu) {
             highSurrogate = ch;
+            surrogateOwner = app.TextInputGeneration();
             return;
         }
         const wchar_t pair[]{highSurrogate, ch};
         highSurrogate = 0;
         if (ch >= 0xdc00u && ch <= 0xdfffu) {
-            if (pair[0]) {
-                Text(pair, 2, 0);
+            if (pair[0] && surrogateOwner && surrogateOwner == app.TextInputGeneration()) {
+                (void)Text(pair, 2, 0);
             }
         } else if (ch >= 32 && ch != 127) {
-            Text(&ch, 1, 0);
+            (void)Text(&ch, 1, 0);
         }
     }
 
@@ -165,6 +271,7 @@ struct Host {
             return;
         }
         focused = active;
+        frameWait.Reset();
 #if defined(NOVA_WIN32_HOST_TRACE)
         if (!active) {
             ++focusLosses;
@@ -176,7 +283,19 @@ struct Host {
             if (!active && app.WantsTextInput()) {
                 Observe(app.ImeCancelComposition());
             }
-            Observe(active ? app.OnFocusGained(clock.Now()) : app.OnFocusLost(clock.Now()));
+            const auto changed = active ? app.OnFocusGained(clock.Now()) : app.OnFocusLost(clock.Now());
+            if (!changed && !app.CanDeferInputRelease(!active, changed)) {
+                Observe(changed);
+            }
+        }
+    }
+
+    void DropCapture(HWND window) noexcept {
+        // ReleaseCapture may dispatch WM_CAPTURECHANGED synchronously.
+        const bool ours = capturing && GetCapture() == window;
+        capturing = false;
+        if (ours) {
+            ReleaseCapture();
         }
     }
 
@@ -218,13 +337,16 @@ struct Host {
             SetCapture(window);
             capturing = GetCapture() == window;
         }
-        Observe(app.FeedPointerButton(input::ControlCode(button), down, x, y, 1u, now));
+        if (!down && (dirty || redraw || app.IsHostBlocked())) {
+            Observe(app.FeedPointerCancel(1u, x, y, now, false, input::ControlCode(button)));
+        } else {
+            Observe(app.FeedPointerButton(input::ControlCode(button), down, x, y, 1u, now));
+        }
 #if defined(NOVA_WIN32_HOST_TRACE)
         down ? ++buttonDowns : ++buttonUps;
 #endif
         if (!down && capturing && !(keys & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) {
-            capturing = false;
-            ReleaseCapture();
+            DropCapture(window);
         }
     }
 };
@@ -249,7 +371,50 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
                 return 0;
             }
             case WM_SETFOCUS: host->Focus(true); break;
-            case WM_KILLFOCUS: host->Focus(false); break;
+            case WM_KILLFOCUS:
+                host->DropCapture(window);
+                if (host->ime.owner)
+                    host->CancelIme(window);
+                host->Focus(false);
+                break;
+            case WM_IME_STARTCOMPOSITION:
+                if (host->app.IsInitialized() && host->focused) {
+                    host->ime.Start(host->app.TextInputGeneration());
+                    host->caretSet = false;
+                    host->UpdateIme(window);
+                }
+                break;
+            case WM_IME_COMPOSITION:
+                if (!host->ime.canceled && host->app.IsInitialized() && host->focused)
+                    host->Ime(window, l);
+                return 0;
+            case WM_IME_ENDCOMPOSITION:
+                if (host->ime.owner && host->app.WantsTextInput())
+                    host->Observe(host->app.ImeCancelComposition());
+                host->ime.Cancel();
+                break;
+#if defined(NOVA_WIN32_HOST_TRACE)
+            case WM_APP + 0x101: {
+                // Synchronously deliver a real resize and release in the same
+                // message turn. Two separately posted messages would race Draw.
+                RECT rect{};
+                if (!w || w > 255 || !host->AcceptsInput(WM_KEYDOWN) ||
+                    !GetWindowRect(window, &rect) ||
+                    !SetWindowPos(window, nullptr, 0, 0, rect.right - rect.left == 960 ? 1024 : 960, 640,
+                                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) || !host->dirty) {
+                    host->hostError = true;
+                    return 0;
+                }
+                SendMessageW(window, WM_KEYUP, w, 0xc0000001u);
+                return 0;
+            }
+#endif
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+            case WM_APP + 0x102:
+                host->removeDevice = true;
+                host->warnOnClose = w != 0;
+                return 0;
+#endif
             case WM_CAPTURECHANGED:
                 if (host->capturing && host->app.IsInitialized() && !host->app.IsDeviceLost()) {
                     host->Observe(host->app.FeedPointerCancel(1, 0, 0, host->clock.Now()));
@@ -258,7 +423,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
                 break;
             default: break;
         }
-        if (host->AcceptsInput()) {
+        if (host->AcceptsInput(message)) {
             switch (message) {
                 case WM_KEYDOWN:
                 case WM_KEYUP:
@@ -276,17 +441,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM w, LPARAM l) {
                     break;
                 }
                 case WM_CHAR: host->Character(static_cast<wchar_t>(w)); return 0;
-                case WM_IME_COMPOSITION:
-                    if (host->app.WantsTextInput()) {
-                        host->Ime(window, l);
-                        return 0;
-                    }
-                    break;
-                case WM_IME_ENDCOMPOSITION:
-                    if (host->app.WantsTextInput()) {
-                        host->Observe(host->app.ImeCancelComposition());
-                    }
-                    break;
                 case WM_LBUTTONDOWN:
                 case WM_LBUTTONUP:
                 case WM_RBUTTONDOWN:
@@ -317,14 +471,19 @@ void Report(const char* stage, const Error& error) noexcept {
 [[nodiscard]] bool RecoverDevice(Host& host, Graphics& graphics) noexcept {
     host.redraw = true;
     host.retry = false;
+    host.UnbindVfx();
     host.app.OnDeviceLost();
     const auto& log = graphics.Diagnostics();
-    fprintf(stderr, "windows/D3D12 device lost adapter=%s reason=%lx breadcrumbs=%u\n", log.adapter,
-            static_cast<unsigned long>(log.removedReason), log.dredBreadcrumbs);
+    if (!host.frameWait.Expired()) {
+        fprintf(stderr, "windows/D3D12 device lost adapter=%s reason=%lx breadcrumbs=%u\n", log.adapter,
+                static_cast<unsigned long>(log.removedReason), log.dredBreadcrumbs);
+    }
+    host.frameWait.Reset();
     graphics.Close();
     const auto opened = graphics.Open();
     if (!opened) {
         Report("reopen", opened.GetError());
+        graphics.Close();
         return false;
     }
     const auto rebound = host.app.RebindDevice(graphics.Device());
@@ -334,9 +493,17 @@ void Report(const char* stage, const Error& error) noexcept {
         graphics.Close();
         return false;
     }
+    const auto bound = host.BindVfx(graphics);
+    if (!bound) {
+        Report("bind_vfx", bound.GetError());
+        host.app.OnDeviceLost();
+        graphics.Close();
+        return false;
+    }
     const auto reboundPres = RebindWindowsColdStartPresentation(host.app, host.coldStart, graphics.Device());
     if (!reboundPres) {
         Report("rebind_presentation", reboundPres.GetError());
+        host.UnbindVfx();
         host.app.OnDeviceLost();
         graphics.Close();
         return false;
@@ -365,6 +532,10 @@ void Report(const char* stage, const Error& error) noexcept {
         ++host.busy;
 #endif
         host.retry = true;
+        if (host.frameWait.ObserveBusy(host.clock.NowNs())) {
+            fprintf(stderr, "windows/D3D12 frame wait timeout stage=render count=%u elapsedNs=%llu\n",
+                    host.frameWait.Count(), static_cast<unsigned long long>(host.frameWait.ElapsedNs()));
+        }
         return Result<void>::Success();
     }
     if (code == RuntimeFrameResultCode::Failed) {
@@ -381,8 +552,28 @@ void Report(const char* stage, const Error& error) noexcept {
     }
     const auto presented = graphics.Present(host.app.LastSubmissionToken());
     if (presented) {
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+        if (host.retiredToken.IsValid()) {
+            uint64_t begin{}, end{}, frequency{};
+            if (graphics.Device()->PollTimestamps(host.retiredToken, begin, end, frequency) !=
+                rhi::D3D12Device::TimestampStatus::Expired) {
+                return Error{ErrorCode::InvalidState, "Win32", "retired GPU timestamp survived device replacement"};
+            }
+            host.retiredToken = {};
+        }
+#endif
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        host.frameTiming.Record(host.app, *graphics.Device(), replay);
+#endif
+        host.frameWait.Reset();
+        host.redraw = false;
+        host.retry = false;
 #if defined(NOVA_WIN32_HOST_TRACE)
+        if (host.sampleTrace && now < host.nextTraceUs)
+            return presented;
+        host.nextTraceUs = now + 500000u;
         const auto frame = host.app.Snapshot();
+        const auto visibility = host.app.LastFixedStepVisibilityStats();
         const auto token = host.app.LastSubmissionToken();
         const auto& stats = graphics.Diagnostics();
         const auto* input = host.app.Input();
@@ -398,7 +589,15 @@ void Report(const char* stage, const Error& error) noexcept {
                "\"busy\":%u,\"glyphs\":%llu,\"font\":%u,\"windows\":%u,\"uiDraws\":%u,"
                "\"x\":%.6f,\"y\":%.6f,\"fatal\":%d,\"errors\":%u,"
                "\"presCatalogMounted\":%d,\"presRecords\":%u,\"presMaterials\":%u,"
-               "\"presSpine\":%d,\"presCompute\":%d}\n",
+               "\"presSpine\":%d,\"presCompute\":%d,\"manifestLoaded\":%d,\"rebindCount\":%u,"
+               "\"spineWorldDraws\":%u,\"spinePoseEvaluations\":%llu,"
+               "\"sampled\":%d,\"hostUs\":%llu,\"level\":%u,\"world\":%llu,\"paused\":%d,"
+               "\"actors\":%u,\"visible\":%u,\"boundsHash\":%llu,"
+               "\"uiNovaViewRenderCallbacks\":%u,\"uiSlotDrawsLastFrame\":%u,\"uiMountedDocuments\":%u,"
+               "\"computeRoutedEffects\":%u,\"extractedComputeVfxImages\":%u,"
+               "\"activeTweenRoots\":%u,\"tweenStepsExecuted\":%llu,"
+               "\"presentationSceneNodeCount\":%u,\"activeReceipts\":%u,\"committedPresentationOps\":%llu,"
+               "\"rolledBackPresentationBatches\":%llu,\"worldVisualAdvances\":%llu}\n",
                stats.presents, token.value, token.epoch, frame.lastRenderStats.drawCalls, frame.simTick,
                committed.simTick, replay, host.app.SurfaceVersion(), host.width, host.height, host.dpi, host.observedKey,
                input && input->IsKeyCurrentlyHeld(host.observedKey), host.buttonDowns, host.buttonUps, host.wheelEvents,
@@ -406,11 +605,18 @@ void Report(const char* stage, const Error& error) noexcept {
                frame.uiDrawCommands, static_cast<double>(frame.primaryActorX), static_cast<double>(frame.primaryActorY),
                frame.hasFatalError, stats.errors,
                presTel.catalogMounted ? 1 : 0, presTel.catalogRecordCount, presTel.materialActiveCount,
-               host.coldStart.spineEnabled ? 1 : 0, host.coldStart.computeEnabled ? 1 : 0);
+               host.coldStart.spineEnabled ? 1 : 0, host.coldStart.computeEnabled ? 1 : 0,
+               host.coldStart.manifestLoaded ? 1 : 0, host.coldStart.rebindCount,
+               presTel.spineWorldDraws, presTel.spinePoseEvaluations, host.sampleTrace, now,
+               frame.levelId, host.app.ActiveWorldKey(), frame.paused, frame.activeActorCount,
+               visibility.visibleCount, visibility.visibilityHash,
+               presTel.uiNovaViewRenderCallbacks, presTel.uiSlotDrawsLastFrame, presTel.uiMountedDocuments,
+               presTel.computeRoutedEffects, presTel.extractedComputeVfxImages,
+               presTel.activeTweenRoots, presTel.tweenStepsExecuted, presTel.presentationSceneNodeCount,
+               presTel.activeReceipts, presTel.committedPresentationOps, presTel.rolledBackPresentationBatches,
+               presTel.worldVisualAdvances);
         fflush(stdout);
 #endif
-        host.redraw = false;
-        host.retry = false;
     }
     return presented;
 }
@@ -423,10 +629,14 @@ void Report(const char* stage, const Error& error) noexcept {
     const bool hidden = !IsWindowVisible(window) || IsIconic(window) || rect.right <= 0 || rect.bottom <= 0;
     if (host.hidden != hidden) {
         const auto changed = host.app.SetSuspendReason(runtime2d::HostSuspendReason::Hidden, hidden, host.clock.Now());
-        if (!changed) {
+        if (!changed && !host.app.CanDeferInputRelease(hidden, changed)) {
             return changed;
         }
+        if (hidden) {
+            host.DropCapture(window);
+        }
         host.hidden = hidden;
+        host.frameWait.Reset();
 #if defined(NOVA_WIN32_HOST_TRACE)
         printf("NOVA_HIDDEN %d\n", hidden);
         fflush(stdout);
@@ -447,6 +657,7 @@ void Report(const char* stage, const Error& error) noexcept {
         if (!resized) {
             return resized;
         }
+        host.frameWait.SetExtent(width, height);
         const auto updated = host.app.UpdateSurface(width, height, dpr, {});
         if (!updated) {
             return updated;
@@ -471,10 +682,44 @@ int Pump(HWND window, Host& host, Graphics& graphics) noexcept {
         if (host.quit) {
             break;
         }
-        if (host.inputError) {
+        if (host.hostError) {
             return 21;
         }
-        if (!graphics.Device() || graphics.Device()->IsLost() || host.app.IsDeviceLost()) {
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+        if (host.removeDevice && graphics.Device() && !host.retry && !host.redraw && !host.dirty) {
+            host.removeDevice = false;
+            host.retiredToken = host.app.LastSubmissionToken();
+            if (!host.retiredToken.IsValid()) {
+                return 27;
+            }
+            ShowWindow(window, SW_HIDE);
+            const auto removed = graphics.Device()->RemoveLocalTestDevice(host.warnOnClose);
+            if (!removed) {
+                Report("remove test device", removed.GetError());
+                return 25;
+            }
+            const ULONGLONG start = GetTickCount64();
+            do {
+                graphics.Device()->Poll();
+                if (graphics.Device()->IsLost()) {
+                    break;
+                }
+                Sleep(1);
+            } while (GetTickCount64() - start < 2000);
+            if (!graphics.Device()->IsLost()) {
+                return 26;
+            }
+            uint64_t begin{}, end{}, frequency{};
+            if (graphics.Device()->PollTimestamps(host.retiredToken, begin, end, frequency) !=
+                rhi::D3D12Device::TimestampStatus::Lost) {
+                return 28;
+            }
+            ShowWindow(window, SW_SHOW);
+        }
+#endif
+        // A stalled frame requests a host-initiated rebuild without declaring API device loss.
+        if (!graphics.Device() || graphics.Device()->IsLost() || host.app.IsDeviceLost() ||
+            host.frameWait.Expired()) {
             if (IsIconic(window) || !IsWindowVisible(window)) {
                 MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 continue;
@@ -494,10 +739,13 @@ int Pump(HWND window, Host& host, Graphics& graphics) noexcept {
                 continue;
             }
             result = Draw(host, graphics);
+            if (result)
+                host.UpdateIme(window);
         }
         if (!result) {
             const auto& error = result.GetError();
             if (graphics.Device()->IsLost() || error.code == ErrorCode::DeviceLost) {
+                host.UnbindVfx();
                 host.app.OnDeviceLost();
                 continue;
             }
@@ -513,7 +761,7 @@ int Pump(HWND window, Host& host, Graphics& graphics) noexcept {
             recoveryAttempts = 0;
         }
     }
-    return graphics.Diagnostics().errors ? 24 : 0;
+    return 0;
 }
 
 int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& package, AllocatorContext allocator) noexcept {
@@ -539,23 +787,19 @@ int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& packag
     config->colorFormat = rhi::Format::RGBA8Unorm;
     config->createOffscreenTarget = false;
     config->sessionId = host.clock.Now() | 1u;
+    config->monotonicClockNs = [](void* context) noexcept {
+        return static_cast<Clock*>(context)->NowNs();
+    };
+    config->monotonicClockContext = &host.clock;
     if (!package.prepare(*config)) {
         Report("prepare", package.error());
         return 14;
     }
-    const auto init = host.app.Initialize(*config);
-    if (!init) {
-        Report("initialize", init.GetError());
-        return 15;
-    }
-    if (!package.ready(host.app)) {
-        Report("ready", package.error());
-        return 16;
-    }
-    const auto wired = LoadAndWireWindowsPackagePresentation(host.app, package.packageDir, host.coldStart, allocator);
-    if (!wired) {
-        Report("presentation", wired.GetError());
-        return 17;
+    const auto startup = InitializeWindowsPackage(host.app, *config, package, host.coldStart,
+        [&](Runtime2DApp&) noexcept { return host.BindVfx(graphics); });
+    if (startup.exitCode) {
+        Report(startup.stage, startup.error);
+        return startup.exitCode;
     }
     ShowWindow(window, SW_SHOW);
     host.Focus(GetFocus() == window);
@@ -576,9 +820,14 @@ int RunWindowsGame(const GamePackage& package, bool validation) noexcept {
     }
     HeapAllocator allocator;
     auto host = MakeUnique<Host>(allocator.Context());
-    if (!host || !QueryPerformanceFrequency(&host->clock.frequency) || host->clock.frequency.QuadPart <= 0) {
+    if (!host || !QueryPerformanceFrequency(&host->clock.frequency) || host->clock.frequency.QuadPart <= 0 ||
+        static_cast<uint64_t>(host->clock.frequency.QuadPart) > UINT64_MAX / 1000000000u) {
         return 3;
     }
+#if defined(NOVA_WIN32_HOST_TRACE) && !defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+    wchar_t sample[2]{};
+    host->sampleTrace = GetEnvironmentVariableW(L"NOVA_WINDOWS_SOAK_TRACE", sample, 2) == 1u && sample[0] == L'1';
+#endif
     WNDCLASSW type{};
     type.lpfnWndProc = WindowProc;
     type.hInstance = GetModuleHandleW(nullptr);
@@ -597,8 +846,16 @@ int RunWindowsGame(const GamePackage& package, bool validation) noexcept {
             {
                 Graphics graphics(window, allocator.Context(), profile, validation);
                 status = Start(window, *host, graphics, package, allocator.Context());
+                host->UnbindVfx();
+                if (!status && host->hostError) {
+                    status = 21;
+                }
                 host->app.Shutdown();
                 package.shutdown();
+                graphics.Close();
+                if (!status && !graphics.ClosedCleanly()) {
+                    status = 24;
+                }
             }
             DestroyWindow(window);
         }

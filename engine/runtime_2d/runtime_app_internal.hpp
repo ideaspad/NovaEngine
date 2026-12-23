@@ -1,16 +1,19 @@
 #pragma once
 
-// Private internal header shared ONLY across the 5 internal translation units of
-// nova_runtime_2d (RFC-0012 Pillar 6 / WP-11):
-//   - runtime_app.cpp           (Lifecycle, driver selection, kernel plugins, AsyncVFS, DevObservation, queries)
-//   - runtime_app_sim.cpp       (SceneWorld truth source, IScriptWorldContext, unified transitions, ADR-0018 commit, ParallelForRange visibility)
-//   - runtime_app_render.cpp    (4 clock domains StageUpdate, SceneWorld StageExtract/StageRender, RenderFrameWithResult, surface/readback)
-//   - runtime_app_input.cpp     (W3C keys+modifiers, wheel, pointer/touch routing, modal barrier)
-//   - runtime_app_ui_assets.cpp (Unified single-context UiWindowStack, locale registration, external view invalidation, textures/VFX/warmup)
+// Private Runtime2D protocol shared only by implementation units.
+// runtime_app.cpp owns lifecycle and kernel registration. runtime_app_sim.cpp owns fixed-step order,
+// world replacement and rollback. runtime_app_render.cpp and runtime_app_input.cpp own device frames
+// and input. runtime_app_ui_assets.cpp owns project resources and window services.
+// runtime_script_world.cpp stages host requests. runtime_ui_transaction.cpp prepares UI tokens.
+// runtime_vfx_transaction.cpp stages output and instance identity. runtime_presentation_commands.cpp
+// translates a sealed visual batch into typed operations and receipts.
 //
 // Strictly zero-STL (ADR-0012), never included by any public header.
 
 #include "runtime_app.hpp"
+#include "scene_extract/scene_extract.hpp"
+#include "presentation/vfx/live_vfx_playback.hpp"
+#include "presentation/vfx/live_vfx_trail.hpp"
 #include "script_world_api.hpp"
 
 #include <atomic>
@@ -28,13 +31,19 @@
 #include "kernel.hpp"
 #include "localization.hpp"
 #include "math/pcg32.hpp"
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+#include "presentation/spine/runtime_spine.hpp"
+#include "presentation/spine/runtime_spine_host.hpp"
+#endif
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
 #include "presentation/presentation_scene.hpp"
+#include "presentation/property/live_properties.hpp"
 #include "presentation_catalog.hpp"
 #include "presentation_time.hpp"
 #include "quality_controller.hpp"
 #include "sprite_binding_cache.hpp"
 #include "sprite_extractor.hpp"
+#include "sprite_extraction_scratch.hpp"
 #include "targets.hpp"
 #include "tween.hpp"
 #include "vfx.hpp"
@@ -71,6 +80,32 @@ inline constexpr uint32_t kMaxBufferedUiActions = kScriptMaxUiEventsPerStep;
 
 [[nodiscard]] inline Error MakeRuntimeError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("Runtime2D.App"), StringView(message), position};
+}
+
+// Only checked counts may be turned back into spans for rollback or publication.
+// Stage into the caller's private storage so the hot path does not allocate.
+[[nodiscard]] inline Result<void> ExportCheckedScriptFields(const IScriptHost2D& host,
+                                                             ScriptFieldKV (&fields)[kMaxScriptFields],
+                                                             uint32_t& count) noexcept {
+    const uint32_t version = host.CurrentVersion();
+    uint32_t written = 0u;
+    auto exported = host.ExportState(Span<ScriptFieldKV>(fields, kMaxScriptFields), written);
+    if (exported.IsErr()) return exported;
+    if (written > kMaxScriptFields) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "script host exceeded export capacity", 94u);
+    }
+    if (host.CurrentVersion() != version) {
+        return MakeRuntimeError(ErrorCode::VersionMismatch, "script version changed during export", 94u);
+    }
+    for (uint32_t i = 0u; i < written; ++i) {
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (fields[i].fieldId == fields[j].fieldId) {
+                return MakeRuntimeError(ErrorCode::DuplicateKey, "duplicate exported script field", i + 1u);
+            }
+        }
+    }
+    count = written;
+    return {};
 }
 
 [[nodiscard]] inline pal::SuspendReason ToPalSuspendReason(HostSuspendReason reason) noexcept {
@@ -143,37 +178,43 @@ inline void CopyUtf8(char* dst, size_t cap, StringView src) noexcept {
     return outView.CheckUtf8().IsValid();
 }
 
-[[nodiscard]] inline rhi::TextureHandle ResolveRuntimeVfxTexture(void* userData, StringView key) noexcept {
-    const auto* renderer = static_cast<const Renderer2D*>(userData);
-    if (renderer == nullptr) {
-        return rhi::TextureHandle{};
+// A project atlas is owned by the application, independent of the device and
+// texture handle. Pages without tiles need no table or allocation.
+struct ProjectAtlasPage {
+    uint64_t assetId = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    Array<ProjectAtlasTile> tiles;
+
+    [[nodiscard]] const ProjectAtlasTile* Find(uint32_t index) const noexcept {
+        size_t lo = 0u;
+        size_t hi = tiles.Size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2u;
+            if (tiles[mid].index < index) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo < tiles.Size() && tiles[lo].index == index ? &tiles[lo] : nullptr;
     }
-    if (key == StringView("trail") || key == StringView("tex/trail")) {
-        return renderer->TrailTexture();
-    }
-    if (key == StringView("white") || key == StringView("tex/white")) {
-        return renderer->WhiteTexture();
-    }
-    if (key == StringView("sprite") || key == StringView("tex/sprite")) {
-        return renderer->SpriteAtlasTexture();
-    }
-    return renderer->ParticleTexture();
+};
+
+struct VfxProjectTextureAlias {
+    uint64_t assetId = 0u;
+    vfx::VfxKey key{};
+};
+
+[[nodiscard]] inline rhi::SamplerHandle ResolveRuntimeVfxSampler(const Renderer2D& renderer, StringView key) noexcept {
+    if (!vfx::IsCanvasSamplerKey(key)) return {};
+    return key == StringView("linear") ? renderer.LinearSampler() : renderer.NearestSampler();
 }
 
-[[nodiscard]] inline rhi::SamplerHandle ResolveRuntimeVfxSampler(void* userData, StringView) noexcept {
-    const auto* renderer = static_cast<const Renderer2D*>(userData);
-    return renderer != nullptr ? renderer->NearestSampler() : rhi::SamplerHandle{};
-}
-
-[[nodiscard]] inline rhi::RenderPipelineHandle ResolveRuntimeVfxPipeline(void* userData, StringView key) noexcept {
-    const auto* renderer = static_cast<const Renderer2D*>(userData);
-    if (renderer == nullptr) {
-        return rhi::RenderPipelineHandle{};
-    }
-    if (key == StringView("mesh") || key == StringView("trail")) {
-        return renderer->MeshAlphaPipeline();
-    }
-    return renderer->QuadAlphaPipeline();
+[[nodiscard]] inline rhi::RenderPipelineHandle ResolveRuntimeVfxPipeline(const Renderer2D& renderer, StringView key,
+                                                                       vfx::OutputType type) noexcept {
+    if (!vfx::IsCanvasPipelineKey(key, type)) return {};
+    return type == vfx::OutputType::CanvasTrail ? renderer.MeshAlphaPipeline() : renderer.QuadAlphaPipeline();
 }
 
 [[nodiscard]] vfx::EmitterDesc MakeDefaultTrailEmitter(rhi::TextureHandle trailTex,
@@ -199,7 +240,7 @@ public:
             return nullptr;
         }
         const uint64_t monotonicNs = m_clockFn != nullptr ? m_clockFn(m_clockCtx) : 0u;
-        return m_session->Allocate(m_domain, sizeBytes, alignment, monotonicNs);
+        return m_session->AllocateOwned(m_domain, sizeBytes, alignment, monotonicNs);
     }
 
     bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
@@ -207,9 +248,9 @@ public:
             return false;
         }
         const uint64_t monotonicNs = m_clockFn != nullptr ? m_clockFn(m_clockCtx) : 0u;
-        const TrackedRelease result = m_session->Release(m_domain, ptr, sizeBytes, alignment, monotonicNs);
-        // C02-01 contract: ReleasedUnaccounted MUST return true so callers never double-free.
-        return result != TrackedRelease::Rejected;
+        // The object has already been destroyed. The session retains rejected
+        // raw blocks for retry without invoking the object's destructor again.
+        return m_session->ReleaseOwned(m_domain, ptr, sizeBytes, alignment, monotonicNs);
     }
 
     uint64_t InstanceId() const noexcept override { return m_instanceId; }
@@ -272,20 +313,7 @@ struct WorldMetaState {
 };
 
 // Backup record for one SceneWorld entity so step rollback restores SceneWorld without copying WorldSnapshotData.
-struct SceneEntityBackup {
-    EntityUUID uuid{};
-    EntityUUID parentUuid{};
-    Transform2D local = Transform2D::Identity();
-    Attributes attrs{};
-    bool hasMeta = false;
-    MetaComponent meta{};
-    bool hasPrev = false;
-    PrevTransform2DComponent prev{};
-    bool hasSprite = false;
-    Sprite2DComponent sprite{};
-    bool hasProps = false;
-    EntityPropsComponent props{};
-};
+using SceneEntityBackup = nova::scene::StepEntityState;
 
 // Pure data/script-driven 2D simulation (SimulationMode::ScriptDriven).
 // DefaultSandboxSimulation has been completely removed per RFC-0012 WP-11.
@@ -385,8 +413,9 @@ public:
     }
 
     pal::LifecycleTransition SetManualPaused(bool p) noexcept { return lifecycle.SetManualPaused(p); }
-    pal::LifecycleTransition SetSuspendReason(pal::SuspendReason reason, bool active) noexcept {
-        return lifecycle.SetReason(reason, active, this);
+    pal::LifecycleTransition SetSuspendReason(pal::SuspendReason reason, bool active,
+                                              const Result<void>* releaseResult = nullptr) noexcept {
+        return lifecycle.SetReason(reason, active, this, releaseResult);
     }
 
     pal::LifecycleCoordinator lifecycle;
@@ -521,9 +550,14 @@ public:
     void Bind(Runtime2DAppImpl* owner, SceneWorld* targetScene, WorldMetaState* targetMeta,
               ScriptCallPhase phase, bool pausedUi = false) noexcept;
     void Unbind() noexcept;
+    [[nodiscard]] bool IsBound() const noexcept {
+        return m_bound;
+    }
+    void CommitPresentationAcks(Runtime2DAppImpl& owner) noexcept;
 
     [[nodiscard]] Span<const StagedSceneOp> StagedSceneOps() const noexcept { return m_sceneOps.AsSpan(); }
     [[nodiscard]] Span<const StagedUiOp> StagedUiOps() const noexcept { return m_uiOps.AsSpan(); }
+    [[nodiscard]] Result<void> ResolveVfxEventAttachments() noexcept;
     [[nodiscard]] Span<const ScriptVfxEventRequest> StagedVfxEvents() const noexcept { return m_vfxEvents.AsSpan(); }
     [[nodiscard]] Span<const ScriptPresentationCmd> StagedPresentationCommands() const noexcept {
         return m_presentationCmds.AsSpan();
@@ -640,6 +674,7 @@ private:
     SceneWorld* m_scene = nullptr;
     WorldMetaState* m_meta = nullptr;
     ScriptCallPhase m_phase = ScriptCallPhase::FixedStep;
+    uint64_t m_pendingReceiptAcks = 0u;
     bool m_bound = false;
     bool m_pausedUi = false;
     ScriptErrorLatch m_latch{};
@@ -666,12 +701,16 @@ struct CandidateWorldTransition {
     WorldKey nextWorldKey = 0u;
     WorldMetaState meta{};
     Unique<SceneWorld> scene;
+    Unique<scene::PresentationScene> nextPresentation;
+    Unique<tween::TweenEngine> nextTweens;
     camera::Camera2DSystem cameraCopy{};
-    vfx::EffectInstanceHandle vfxHandle{};
+    uint32_t pendingVfxGeneration = 0u;
+    VfxOutputResourceSet nextVfxOutputs;
     uint64_t restoredVfxSteps = 0u;
     bool localeChanged = false;
     char prevLocale[32]{};
     bool scriptMutated = false;
+    bool hasPresentationCommands = false;
     bool hasScriptBackup = false;
     ScriptFieldKV prevScriptFields[kMaxScriptFields]{};
     uint32_t prevScriptFieldCount = 0u;
@@ -681,97 +720,22 @@ struct CandidateWorldTransition {
         active = false;
         nextWorldKey = 0u;
         scene.Reset();
-        vfxHandle = vfx::EffectInstanceHandle{};
+        nextTweens.Reset();
+        nextPresentation.Reset();
+        pendingVfxGeneration = 0u;
+        nextVfxOutputs.Reset();
         restoredVfxSteps = 0u;
         localeChanged = false;
         prevLocale[0] = '\0';
         scriptMutated = false;
+        hasPresentationCommands = false;
         hasScriptBackup = false;
         prevScriptFieldCount = 0u;
         uiTx.Release();
     }
 };
 
-struct LiveTweenPropertySlot {
-    bool occupied = false;
-    tween::PropertyBindingKey binding{};
-    tween::PropertyValue value{};
-};
-
-class LiveTweenPropertyBridge final : public tween::IPropertyBridge {
-public:
-    static constexpr size_t kMaxSlots = 64u;
-
-    void Reset() noexcept {
-        for (size_t i = 0u; i < kMaxSlots; ++i) {
-            m_slots[i] = LiveTweenPropertySlot{};
-        }
-    }
-
-    [[nodiscard]] ErrorCode EnsureSlot(const tween::PropertyBindingKey& binding,
-                                       const tween::PropertyValue& initialValue) noexcept {
-        for (size_t i = 0u; i < kMaxSlots; ++i) {
-            if (m_slots[i].occupied && m_slots[i].binding.target == binding.target &&
-                m_slots[i].binding.fieldId == binding.fieldId) {
-                return ErrorCode::Ok;
-            }
-        }
-        for (size_t i = 0u; i < kMaxSlots; ++i) {
-            if (!m_slots[i].occupied) {
-                m_slots[i].occupied = true;
-                m_slots[i].binding = binding;
-                m_slots[i].value = initialValue;
-                return ErrorCode::Ok;
-            }
-        }
-        return ErrorCode::OutOfCapacity;
-    }
-
-    [[nodiscard]] ErrorCode ValidateTarget(const tween::PropertyBindingKey& binding) const noexcept override {
-        for (size_t i = 0u; i < kMaxSlots; ++i) {
-            if (m_slots[i].occupied && m_slots[i].binding.target == binding.target &&
-                m_slots[i].binding.fieldId == binding.fieldId) {
-                return ErrorCode::Ok;
-            }
-        }
-        return ErrorCode::StaleLease;
-    }
-
-    [[nodiscard]] ErrorCode ReadAbsolute(const tween::PropertyBindingKey& binding,
-                                         tween::PropertyValue& outValue) const noexcept override {
-        for (size_t i = 0u; i < kMaxSlots; ++i) {
-            if (m_slots[i].occupied && m_slots[i].binding.target == binding.target &&
-                m_slots[i].binding.fieldId == binding.fieldId) {
-                outValue = m_slots[i].value;
-                return ErrorCode::Ok;
-            }
-        }
-        return ErrorCode::NotFound;
-    }
-
-    [[nodiscard]] ErrorCode ApplyWrites(Span<const tween::PropertyWriteItem> writes) noexcept override {
-        for (size_t w = 0u; w < writes.Size(); ++w) {
-            bool found = false;
-            for (size_t i = 0u; i < kMaxSlots; ++i) {
-                if (m_slots[i].occupied && m_slots[i].binding.target == writes[w].binding.target &&
-                    m_slots[i].binding.fieldId == writes[w].binding.fieldId) {
-                    m_slots[i].value = writes[w].value;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                return ErrorCode::StaleLease;
-            }
-        }
-        return ErrorCode::Ok;
-    }
-
-private:
-    FixedArray<LiveTweenPropertySlot, kMaxSlots> m_slots{};
-};
-
-struct LiveCpuVfxSlot {
+struct LiveVfxSlot {
     bool active = false;
     uint64_t worldKey = 0u;
     uint64_t assetGuid = 0u;
@@ -780,14 +744,26 @@ struct LiveCpuVfxSlot {
     uint32_t playGeneration = 1u;
     uint64_t instanceId = 0u;
     bool worldScaled = true;
+    // Copy the resolved identity. Script-local references expire at batch end.
+    EntityRef anchorEntity{};
+    EntityUUID anchorUuid{};
+    uint64_t anchorSocket = 0u;
+    Vec2 anchorOffset{};
+    Vec2 sampledAnchor{};
+    Unique<vfx::VfxAnchorPath> anchorPath;
+    bool gpuLocal = false;
+    // In ns * Hz. A delayed world-space GPU burst freezes at its birth instant.
+    uint64_t gpuBirthRemaining = 0u;
     vfx::VfxCpuEffectInstance instance;
+    LiveGpuBurst gpu;
+    LiveVfxClock clock;
 
-    LiveCpuVfxSlot() noexcept = default;
-    ~LiveCpuVfxSlot() = default;
-    LiveCpuVfxSlot(const LiveCpuVfxSlot&) = delete;
-    LiveCpuVfxSlot& operator=(const LiveCpuVfxSlot&) = delete;
-    LiveCpuVfxSlot(LiveCpuVfxSlot&&) noexcept = default;
-    LiveCpuVfxSlot& operator=(LiveCpuVfxSlot&&) noexcept = default;
+    LiveVfxSlot() noexcept = default;
+    ~LiveVfxSlot() = default;
+    LiveVfxSlot(const LiveVfxSlot&) = delete;
+    LiveVfxSlot& operator=(const LiveVfxSlot&) = delete;
+    LiveVfxSlot(LiveVfxSlot&&) noexcept = default;
+    LiveVfxSlot& operator=(LiveVfxSlot&&) noexcept = default;
 };
 
 struct LiveOffscreenTargetRecord {
@@ -796,6 +772,7 @@ struct LiveOffscreenTargetRecord {
     uint32_t width = 0u;
     uint32_t height = 0u;
     rhi::TextureHandle gpuTexture{};
+    rhi::SubmissionToken gpuLastUse{};
     uint64_t contentVersion = 0u;
 };
 
@@ -805,30 +782,26 @@ struct LiveTweenRecord {
     uint64_t createdBatchTick = 0u;
     uint32_t localRef = 0u;
     uint64_t instanceId = 0u;
-    tween::RequestTicket ticket{};
+    tween::PropertyBindingKey binding{};
     tween::TweenHandle handle{};
 };
 
-struct LiveMaterialParamOverride {
-    bool active = false;
-    uint64_t worldKey = 0u;
-    uint64_t targetRef = 0u;
-    uint64_t materialKey = 0u;
-    uint64_t fieldId = 0u;
-    uint32_t valueType = 0u;
-    float f0 = 0.0f;
-    float f1 = 0.0f;
-    float f2 = 0.0f;
-    float f3 = 0.0f;
-};
-
 struct LiveUiSlotBindingRecord {
-    bool active = false;
-    uint64_t worldKey = 0u;
-    uint64_t docOrWindowKey = 0u;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    struct DrawIdentity {
+        uint32_t documentGeneration = 0u;
+        uint32_t bindingGeneration = 0u;
+    };
+    DrawIdentity prepared{};
+    DrawIdentity published{};
+    uint64_t windowKey = 0u;
     uint64_t slotKey = 0u;
-    uint64_t sourceAssetOrTarget = 0u;
-    uint32_t kind = 0u; // 1 = image, 2 = visual
+    uint64_t textureGuid = 0u;
+    uint64_t sourceInstanceId = 0u;
+    ui::UiWindowHandle window{};
+    float width = 0.0f;
+    float height = 0.0f;
+#endif
 };
 
 // Private state holding validated ShaderPackageManifest + NVSH bundles + ShaderLibrary + PipelineCache
@@ -836,11 +809,20 @@ struct LiveUiSlotBindingRecord {
 struct ProjectMaterialRuntimeState;
 void DestroyProjectMaterialRuntimeState(ProjectMaterialRuntimeState*& state, bool releaseGpuResources) noexcept;
 
+// Renderer textures and sprite bindings are prepared on the owner thread as one unit.
+// Explicit project updates take ownership of a catalog ID. A catalog may never silently
+// displace a project-owned texture or remove one that an active sprite still uses.
+struct CatalogTextureEntry {
+    uint64_t guid = 0u;
+    uint32_t variant = 0u;
+    uint64_t contentVersion = 0u;
+};
+
 struct LivePresentationBundle {
+    static constexpr uint32_t kMaxPresentationEntities = 256u;
     static constexpr size_t kMaxOffscreenTargets = 16u;
     static constexpr size_t kMaxReceiptEntries = 64u;
-    static constexpr size_t kMaxTrackedTweens = 64u;
-    static constexpr size_t kMaxMaterialParamOverrides = 64u;
+    static constexpr size_t kMaxTrackedTweens = LiveTweenPropertyBridge::kMaxTracked;
     static constexpr size_t kMaxUiSlotBindings = 64u;
 
     AllocatorContext allocator{};
@@ -849,23 +831,82 @@ struct LivePresentationBundle {
     presentation::MaterialPipelineRegistry materialRegistry{};
     ::nova::presentation::time::WorldClockController clockController{};
     scene::ComponentRegistry sceneComponentRegistry;
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    Unique<RuntimeSpine> spineActors;
+    // Survive array compaction and sprite rebinding. Script-local IDs expire at the batch boundary.
+    struct Insertion {
+        EntityRef host{};
+        EntityUUID hostUuid{};
+        uint32_t slot = 0u;
+        EntityRef sprite{};
+        uint64_t effect = 0u;
+        uint32_t generation = 0u;
+    };
+    Array<Insertion> insertions{allocator};
+    Array<::nova::presentation::sprites::SpriteDrawRequest> ordinarySprites{allocator};
+    uint64_t spineWorldHash = 0u;
+
+    [[nodiscard]] bool Inserted(EntityRef sprite, uint64_t effect = 0u, uint32_t generation = 0u) const noexcept {
+        for (const auto& entry : insertions.AsSpan()) {
+            if (entry.effect == effect && entry.generation == generation && entry.sprite == sprite) return true;
+        }
+        return false;
+    }
+
+    void PruneInsertions() noexcept {
+        size_t kept = 0u;
+        for (const auto& entry : insertions.AsSpan()) {
+            const auto* node = presentationScene->GetNode(entry.host);
+            if (!node || node->uuid != entry.hostUuid) continue;
+            bool live = false;
+            if (!entry.effect) {
+                live = presentationScene->IsAlive(entry.sprite);
+            } else {
+                for (const auto& fx : liveVfxSlots.AsSpan()) {
+                    if (fx.active && fx.instanceId == entry.effect && fx.playGeneration == entry.generation &&
+                        fx.anchorEntity == entry.host && fx.anchorUuid == entry.hostUuid) {
+                        live = true;
+                        break;
+                    }
+                }
+            }
+            if (live) insertions[kept++] = entry;
+        }
+        while (insertions.Size() > kept) insertions.PopBack();
+    }
+    Error lastSpineAdvance{};
+    uint32_t lastSpineWorldDraws = 0u;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+    RuntimeSpinePreview spinePreview;
+#endif
+#endif
     Unique<scene::PresentationScene> presentationScene;
-    tween::TweenEngine tweenEngine{};
+    Unique<tween::TweenEngine> tweenEngine;
     LiveTweenPropertyBridge tweenPropertyBridge{};
+    Array<BatchEntityBinding> batchEntities;
 
     Array<Shared<vfx::Nef1Plan>> decodedNef1Plans;
     Array<uint64_t> decodedNef1Guids;
     uint64_t nef1CatalogVersion = 0u;
-    Array<LiveCpuVfxSlot> activeCpuVfx;
+    Array<LiveVfxSlot> liveVfxSlots;
     vfx::VfxCpuExtractionOutput cpuVfxExtractScratch;
+    LiveTrailMesh trailMesh;
+    uint32_t lastExtractedTrails = 0u;
+    uint32_t lastExtractedGpuImages = 0u;
+    uint32_t computeRouted = 0u;
+    uint32_t forceGpuRejected = 0u;
+    PresentationEffectMode effectMode = PresentationEffectMode::Auto;
 
     ::nova::presentation::targets::FenceCompletionState targetFences{1u};
     ::nova::presentation::targets::RenderTexturePool renderTexturePool{};
     FixedArray<LiveOffscreenTargetRecord, kMaxOffscreenTargets> offscreenTargets{};
 
+    Array<CatalogTextureEntry> catalogTextures;
     ::nova::presentation::sprites::SpriteBindingCache spriteCache{};
     Array<::nova::presentation::sprites::SpriteDrawRequest> activeSpriteDraws;
+    Array<BoundSpritePose> boundSpritePoses;
     ::nova::presentation::sprites::SpriteFramePlan spritePlanScratch{};
+    ::nova::presentation::sprites::SpriteExtractionScratch spriteExtractionScratch{};
 
     ::nova::presentation::quality::QualityTierController qualityController{};
 
@@ -882,12 +923,13 @@ struct LivePresentationBundle {
     FixedArray<nova::presentation::contract::CommandReceipt, kMaxReceiptEntries> receipts{};
     FixedArray<bool, kMaxReceiptEntries> receiptActive{};
     FixedArray<LiveTweenRecord, kMaxTrackedTweens> activeTweens{};
-    FixedArray<LiveMaterialParamOverride, kMaxMaterialParamOverrides> materialParamOverrides{};
     FixedArray<LiveUiSlotBindingRecord, kMaxUiSlotBindings> uiSlotBindings{};
     uint64_t nextRequestId = 1u;
-    uint64_t nextVfxInstanceId = 1u;
+    bool hasResetPresentationBatch = false;
+    // The script bridges expose slot + play generation without the object kind.
+    // Entity, Spine and socket IDs use the first kMaxPresentationEntities slots.
+    uint64_t nextPlaybackId = kMaxPresentationEntities + 1u;
     uint32_t nextVfxPlayGeneration = 1u;
-    uint64_t nextTweenInstanceId = 1u;
     uint64_t receiptOverflowRejected = 0u;
     bool lastReboundHadError = false;
     Error lastReboundError{};
@@ -906,13 +948,17 @@ struct LivePresentationBundle {
     uint64_t tweenStepsExecuted = 0u;
     uint32_t lastExtractedVfxQuads = 0u;
     uint32_t lastExtractedSpriteSegments = 0u;
+    uint32_t lastExtractedSpriteItems = 0u;
     uint32_t uiNovaViewRenderCallbacks = 0u;
     uint32_t uiSlotDrawsLastFrame = 0u;
     uint32_t uiStaleTicketsRejected = 0u;
     uint32_t qualityEvaluatedWindows = 0u;
     uint32_t qualityGpuUnavailableWindows = 0u;
-    double vfxStepRemainderSec = 0.0;
-    double uiVfxStepRemainderSec = 0.0;
+    uint64_t acceptedVfxLocalSteps = 0u;
+    uint64_t rejectedVfxAdvances = 0u;
+    ErrorCode lastVfxAdvanceError = ErrorCode::Ok;
+    // Subset of acceptedVfxLocalSteps drained from existing debt after rejecting a new sample.
+    uint64_t backlogOnlyVfxLocalSteps = 0u;
 
     // TD-025 + TD-019: Auto-mounted capability profile, catalog epoch, and managed project material pipelines.
     presentation::PresentationProfileConfig activeProfileConfig{};
@@ -924,15 +970,76 @@ struct LivePresentationBundle {
     uint32_t rejectedCatalogMountCount = 0u;
     uint32_t rejectedMaterialMountCount = 0u;
 
+    // An unpublished fresh image has no coordinator cache slot. Keep its identity
+    // across world changes while the device owns its asynchronous retirement.
+    rhi::TextureHandle unpublishedOffscreenTexture{};
+
+
+    [[nodiscard]] const BatchEntityBinding* FindBatchEntity(uint32_t localRef) const noexcept {
+        if (!presentationScene || localRef == 0u || localRef > batchEntities.Size()) return nullptr;
+        const auto& entry = batchEntities.Data()[localRef - 1u];
+        const auto* node = presentationScene->GetNode(entry.entity);
+        return node && node->uuid == entry.uuid ? &entry : nullptr;
+    }
+
+    void RefreshBoundSprites() noexcept {
+        if (!presentationScene) return;
+        size_t kept = 0u;
+        for (size_t i = 0u; i < boundSpritePoses.Size(); ++i) {
+            const auto& pose = boundSpritePoses.Data()[i];
+            auto& draw = activeSpriteDraws.Data()[i];
+            const Transform2D previous = draw.worldTransform;
+            if (!ResolveSpritePose(*presentationScene, pose, draw)) {
+                if (!presentationScene->IsAlive(pose.target)) continue;
+            } else {
+                const auto& next = draw.worldTransform;
+                if (next.m00 != previous.m00 || next.m01 != previous.m01 || next.m02 != previous.m02 ||
+                    next.m10 != previous.m10 || next.m11 != previous.m11 || next.m12 != previous.m12) {
+                    // A finite tween sample can still overflow the cropped corners or extent.
+                    // Hold only this transform. Visibility, tint and other bindings advance normally.
+                    const auto resolved = spriteCache.ResolveImageRef(draw.image);
+                    Rect2 bounds{};
+                    if (!resolved.IsReady() || !::nova::presentation::sprites::ComputeSpriteWorldBounds(
+                            resolved.source, next, draw.style, bounds)) {
+                        draw.worldTransform = previous;
+                    }
+                }
+            }
+            if (i != kept) {
+                boundSpritePoses.Data()[kept] = pose;
+                activeSpriteDraws.Data()[kept] = draw;
+            }
+            ++kept;
+        }
+        while (boundSpritePoses.Size() > kept) {
+            boundSpritePoses.PopBack();
+            activeSpriteDraws.PopBack();
+        }
+    }
+
+    // Vendor pages share storage with project textures but have separate lifetimes.
+    [[nodiscard]] bool IsPrivateTexture(uint64_t id) const noexcept {
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+        return spineActors && spineActors->OwnsPageTexture(id);
+#else
+        (void)id;
+        return false;
+#endif
+    }
+
     explicit LivePresentationBundle(AllocatorContext alloc) noexcept
         : allocator(alloc),
           sceneComponentRegistry(alloc),
+          batchEntities(alloc),
           decodedNef1Plans(alloc),
           decodedNef1Guids(alloc),
-          activeCpuVfx(alloc),
+          liveVfxSlots(alloc),
           cpuVfxExtractScratch{Array<vfx::VfxOutputExtractionView>(alloc), Array<vfx::VfxQuadInstanceCpu>(alloc),
                                Array<vfx::VfxTrailPointCpu>(alloc), 1u, 0u},
+          trailMesh(alloc),
+          catalogTextures(alloc),
           activeSpriteDraws(alloc),
+          boundSpritePoses(alloc),
           spritePlanScratch{::nova::presentation::sprites::ViewportExtractionDesc{},
                             Array<::nova::presentation::sprites::SpriteDrawSegment>(alloc),
                             Array<::nova::presentation::sprites::SpriteOrderedDrawRecord>(alloc),
@@ -943,23 +1050,57 @@ struct LivePresentationBundle {
           stagedAssemblyCmds(alloc) {}
 };
 
-// Order-preserving compaction for inactive/finished CPU VFX slots so deterministic
+class ProjectTextureTransaction {
+public:
+    ProjectTextureTransaction(Renderer2D& renderer, LivePresentationBundle& bundle, const SceneWorld* scene) noexcept
+        : m_renderer(renderer), m_bundle(bundle), m_scene(scene), m_catalog(bundle.allocator) {}
+    ~ProjectTextureTransaction();
+    ProjectTextureTransaction(const ProjectTextureTransaction&) = delete;
+    ProjectTextureTransaction& operator=(const ProjectTextureTransaction&) = delete;
+
+    [[nodiscard]] Result<void> PrepareCatalog(const asset::PresentationCatalog& catalog,
+                                               Span<const uint8_t> payload) noexcept;
+    [[nodiscard]] Result<void> PrepareOverride(uint64_t id, uint32_t width, uint32_t height,
+                                               Span<const uint8_t> pixels, bool premultiplied) noexcept;
+    [[nodiscard]] Result<void> PrepareRemoval(uint64_t id) noexcept;
+    void Commit() noexcept;
+
+private:
+    [[nodiscard]] Result<void> Begin() noexcept;
+    [[nodiscard]] Result<void> Stage(uint64_t guid, uint32_t variant, uint64_t contentVersion,
+                                      uint32_t width, uint32_t height, Span<const uint8_t> pixels,
+                                      bool premultiplied) noexcept;
+    [[nodiscard]] Result<void> RemoveBinding(uint64_t guid) noexcept;
+
+    Renderer2D& m_renderer;
+    LivePresentationBundle& m_bundle;
+    const SceneWorld* m_scene;
+    Array<CatalogTextureEntry> m_catalog;
+    uint64_t m_explicitId = 0u;
+    bool m_active = false;
+};
+
+[[nodiscard]] Result<void> RefreshProjectTextureBindings(Renderer2D& renderer, LivePresentationBundle& bundle) noexcept;
+
+[[nodiscard]] Result<Vec2> SampleLiveVfxAnchor(LivePresentationBundle& b, const LiveVfxSlot& slot) noexcept;
+
+// Order-preserving compaction for inactive/finished VFX slots so deterministic
 // draw ordering is preserved and Shared<Nef1Plan> leases drop immediately on exit (TD-024/TD-028).
-inline void ReclaimInactiveCpuVfxSlots(LivePresentationBundle& b) noexcept {
+inline void ReclaimInactiveVfxSlots(LivePresentationBundle& b) noexcept {
     size_t write = 0u;
-    for (size_t read = 0u; read < b.activeCpuVfx.Size(); ++read) {
-        auto& slot = b.activeCpuVfx.Data()[read];
-        if (!slot.active || slot.instance.IsFinished()) {
+    for (size_t read = 0u; read < b.liveVfxSlots.Size(); ++read) {
+        auto& slot = b.liveVfxSlots.Data()[read];
+        if (!slot.active || (slot.gpu.Active() ? slot.gpu.Finished() : slot.instance.IsFinished())) {
             slot.active = false;
             continue;
         }
         if (write != read) {
-            b.activeCpuVfx.Data()[write] = std::move(slot);
+            b.liveVfxSlots.Data()[write] = std::move(slot);
         }
         ++write;
     }
-    while (b.activeCpuVfx.Size() > write) {
-        b.activeCpuVfx.PopBack();
+    while (b.liveVfxSlots.Size() > write) {
+        b.liveVfxSlots.PopBack();
     }
 }
 
@@ -973,6 +1114,106 @@ struct LivePresentationRuntime {
     LivePresentationRuntime& operator=(const LivePresentationRuntime&) = delete;
 };
 
+// Optional per-project table. No requests or table storage for synchronous callers.
+struct ScriptLevelReads {
+    explicit ScriptLevelReads(AllocatorContext allocator) noexcept : assets(allocator) {
+        status.phase = ScriptLevelReadPhase::Idle;
+    }
+    struct Entry {
+        uint32_t id = 0u;
+        char scene[48]{};
+        char path[256]{};
+        uint32_t size = 0u;
+        presentation::LayoutDigest32 digest{};
+    };
+    struct Intent {
+        uint32_t id = 0u;
+        char scene[48]{};
+        bool resume = false;
+    };
+    Array<Entry> assets;
+    Intent staged{};
+    const Entry* selected = nullptr;
+    ScriptLevelReadStatus status{};
+    RuntimeAsyncReadTicket retire{};
+    bool resume = false;
+    bool dispatching = false;
+    bool applying = false;
+    bool held = false;
+    char lastScene[48]{};
+
+    [[nodiscard]] bool Pending() const noexcept {
+        return status.phase == ScriptLevelReadPhase::Queued || status.phase == ScriptLevelReadPhase::Reading ||
+               status.phase == ScriptLevelReadPhase::Ready;
+    }
+    [[nodiscard]] bool Current(RuntimeAsyncReadTicket t) const noexcept {
+        const auto& last = status.ticket;
+        return status.phase == ScriptLevelReadPhase::Reading && last.session == t.session &&
+               last.world == t.world && last.request == t.request && last.version == t.version;
+    }
+    void Finish(ErrorCode error) noexcept {
+        status.error = error;
+        status.phase = error == ErrorCode::Ok ? ScriptLevelReadPhase::Applied :
+                       error == ErrorCode::Canceled ? ScriptLevelReadPhase::Canceled : ScriptLevelReadPhase::Failed;
+    }
+    void Invalidate() noexcept {
+        staged = {};
+        held = false;
+        if (!applying && Pending()) {
+            if (status.phase == ScriptLevelReadPhase::Reading) retire = status.ticket;
+            Finish(ErrorCode::Canceled);
+        }
+    }
+    void Stage(uint32_t level, StringView scene, bool fromPaused) noexcept {
+        staged.id = level;
+        CopyUtf8(staged.scene, sizeof(staged.scene), scene);
+        staged.resume = fromPaused;
+    }
+    // No I/O, allocation or producer callback in the commit path.
+    void Publish() noexcept {
+        if (!staged.id) {
+            held = false;
+            return;
+        }
+        const Intent next = staged;
+        staged = {};
+        const bool same = status.target == next.id && StringView(lastScene) == next.scene;
+        const bool repeat = same && held && !next.resume;
+        held = true;
+        if (Pending() && same) {
+            resume |= next.resume;
+            return;
+        }
+        // A held gameplay trigger may ask every tick. Re-arm on a committed
+        // step without this request, or on an explicit paused-menu action.
+        if (repeat && (status.phase == ScriptLevelReadPhase::Failed ||
+                       status.phase == ScriptLevelReadPhase::Canceled)) return;
+        if (Pending()) {
+            Invalidate();
+            held = true;
+            ++status.superseded;
+        }
+        ++status.sequence;
+        status.ticket = {};
+        status.target = next.id;
+        CopyUtf8(lastScene, sizeof(lastScene), next.scene);
+        selected = nullptr;
+        for (const Entry& entry : assets) {
+            if (entry.id == next.id && StringView(entry.scene) == next.scene) {
+                selected = &entry;
+                break;
+            }
+        }
+        if (!selected) {
+            Finish(ErrorCode::NotFound);
+            return;
+        }
+        resume = next.resume;
+        status.phase = ScriptLevelReadPhase::Queued;
+        status.error = ErrorCode::Ok;
+    }
+};
+
 } // namespace nova::runtime2d::internal
 
 namespace nova::runtime2d {
@@ -983,7 +1224,7 @@ struct Runtime2DAppImpl {
     AllocatorContext parentAllocator{};
     void* monotonicClockContext = nullptr;
     uint64_t (*monotonicClockNs)(void* ctx) noexcept = nullptr;
-    mutable uint64_t fallbackClockNs = 0u;
+    mutable std::atomic<uint64_t> fallbackClockNs{0u};
 
     MemoryAccounting memLedger{};
     TrackedMemorySession memSession;
@@ -997,6 +1238,9 @@ struct Runtime2DAppImpl {
     bool implBodyDeregisterFault = false;
     size_t implObjectBytes = 0u;
     bool subsystemsShutDown = false;
+    bool mountingPackage = false;
+    bool updatingSurface = false;
+    bool cancelPackageMount = false;
     mutable TrackedMemorySnapshot memSnapScratch{};
 
     internal::TrackedDomainAllocator runtimeDomainAlloc;
@@ -1013,12 +1257,16 @@ struct Runtime2DAppImpl {
     diag::StructuredLogger logger{};
     diag::FailureCaptureBuffer failureCapture{};
     diag::CrashMarkerRecord crashMarker{};
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    diag::FrameProfiler frameProfiler{};
+#endif
     uint64_t runtimeSessionId = 1u;
     char buildIdStorage[64]{};
     bool explicitSessionIdentity = false;
     uint64_t presentFrameId = 0u;
 
     // Platform host services & Kernel
+    Unique<internal::ScriptLevelReads> scriptLevels;
     Unique<internal::RuntimeHostServices> hostServices;
     pal::FrameClock frameClock{};
     Unique<EngineApp> kernel;
@@ -1035,6 +1283,7 @@ struct Runtime2DAppImpl {
 
     SimulationMode simulationMode = SimulationMode::ScriptDriven;
     ResolvedDriverBinding driverBinding{};
+    bool enableCompatibilityEmitter = false;
     internal::ScriptDrivenSimulation scriptDrivenSim;
     IGameSimulation* activeSim = nullptr;
     IScriptHost2D* scriptHost = nullptr;
@@ -1096,19 +1345,28 @@ struct Runtime2DAppImpl {
     Array<jobs::Fact> jobScratchFacts;
     Array<scene::EntitySpec> syncSpecsScratch;
     Array<internal::SceneEntityBackup> stepEntityBackup;
+    nova::scene::StepCheckpoint stepCheckpoint{};
     Array<render::SceneSpriteBinding> extractBindingsScratch;
     Array<uint32_t> extractIndicesScratch;
     Array<render::SceneSpriteBinding> visibleBindingsScratch;
 
     InputSystem2D input;
     input::ContextToken pauseContextToken{};
-    input::ContextToken modalUiContextToken{};
     uint64_t modalBarrierChangeCount = 0u;
     uint64_t uiRouteSeq = 0u;
     bool hudPressActive = false;
     bool hudPressClickEligible = false;
     uint64_t hudPressPointerId = 0u;
     bool hudPressIsTouch = false;
+    // Generic Web primary and typed touch may share a number even before
+    // routing starts. Include one candidate beyond the router's capture limit
+    // so the router owns its normal overflow and resynchronisation boundary.
+    struct PrimaryOrigin {
+        uint64_t pointer = 0u;
+        input::DeviceId device{};
+    };
+    FixedArray<PrimaryOrigin, input::kMaxCaptures + 1u> primaryOrigins{};
+    uint64_t primaryOriginResyncs = 0u;
     Vec2 hudPressStartDesign{};
     uint64_t hudPressSurfaceVersion = 0u;
     uint64_t hudPressLocaleGen = 0u;
@@ -1123,6 +1381,8 @@ struct Runtime2DAppImpl {
     Unique<i18n::LocalizationServer> loc;
     Array<internal::RegisteredLocaleTable> registeredLocales;
 
+    Array<internal::ProjectAtlasPage> projectAtlases;
+    Array<internal::VfxProjectTextureAlias> vfxProjectTextures;
     vfx::VfxSystem vfxSystem{};
     CanvasQuadOutput2D vfxQuadOut;
     CanvasTrailOutput2D vfxTrailOut;
@@ -1139,11 +1399,14 @@ struct Runtime2DAppImpl {
     VfxRenderStats lastVfxRenderStats{};
 
     Renderer2D renderer;
+    AssetTrimReport assetTrim{};
     render::CanvasComposer composer;
     render::Graphics2D graphics;
     render::Batcher2D batcher;
     RenderFrameStats lastRenderStats{};
     RuntimeFrameResult lastFrameResult{};
+    Runtime2DApp::SubmittedUiLayout extractedUiLayout{};
+    Runtime2DApp::SubmittedUiLayout submittedUiLayout{};
     RuntimeClockState lastClockState{};
     bool presentingExplicitTick = false;
     ExtractedFrameSnapshotInfo lastExtractedSnapshot{};
@@ -1188,6 +1451,8 @@ struct Runtime2DAppImpl {
     bool stepSceneSynced = false;
     bool stepCameraStepped = false;
     bool stepVfxPrepared = false;
+    vfx::FixedStepBurst stepBursts[internal::kMaxStagedVfxEvents]{};
+    uint32_t stepBurstCount = 0u;
     bool stepLocaleChanged = false;
     bool stepWasRestart = false;
     bool stepActive = false;
@@ -1242,6 +1507,7 @@ struct Runtime2DAppImpl {
     bool textOnlyLocaleAttached = false;
 
     bool uiEnabled = false;
+    bool inlineHudPending = false;
     bool legacyHudFixtureEnabled = false;
     PrepareHudLocaleFn prepareHudLocale = nullptr;
     void* hudUserData = nullptr;
@@ -1257,6 +1523,7 @@ struct Runtime2DAppImpl {
     Unique<ui::DesktopGlyphRasterizer> ownedDesktopRasterizer;
 #endif
     ui::UiContextHandle uiCtx{};
+    [[nodiscard]] Result<void> ApplyUiViewport(const camera::ScreenAdapter& adapter) noexcept;
     Array<char> hudRmlBuffer;
     Array<char> hudCandidateRmlOverride;
     bool hudLastFieldFaultForTest = false;
@@ -1285,14 +1552,17 @@ struct Runtime2DAppImpl {
 #endif
 
 #if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
-    struct DevProbePresentationAdapter final : public probe::Presentation {
+    struct DevProbePresentationAdapter final : public probe::Presentation, public probe::WorldStateSource {
         Runtime2DAppImpl* app = nullptr;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
         ui::UiDomSnapshot dom{};
 #endif
         Array<probe::Element> elems;
-        explicit DevProbePresentationAdapter(Runtime2DAppImpl* owner) noexcept : app(owner), elems(owner->allocator) {}
+        Array<probe::ObservedEntity> observedEntities;
+        explicit DevProbePresentationAdapter(Runtime2DAppImpl* owner) noexcept
+            : app(owner), elems(owner->allocator), observedEntities(owner->allocator) {}
         probe::Layout Query(probe::ViewState) override;
+        probe::WorldSnapshotView QueryWorld() override;
     };
 
     struct DevProbeGpuCaptureAdapter final : public probe::GpuCaptureSource {
@@ -1300,7 +1570,6 @@ struct Runtime2DAppImpl {
         AllocatorContext allocator{};
         DevObservationFaultMode faultMode = DevObservationFaultMode::None;
         probe::GpuCaptureRequest pendingReq{};
-        uint64_t nextFrameId = 1u;
         uint64_t lastSubmittedFrameId = 0u;
         uint64_t activePendingDeviceEpoch = 0u;
         uint64_t activePendingTaskId = 0u;
@@ -1325,9 +1594,16 @@ struct Runtime2DAppImpl {
     Unique<probe::LocalProbe> devProbe;
     bool devProbeActive = false;
     uint64_t devProbeBundleDigest = 0u;
-    uint64_t devProbeNextReqId = 1u;
     uint64_t devProbeStaleRejected = 0u;
     uint64_t devProbeLastFrameId = 0u;
+    // Router records run during Pump, including PumpOnly. Only successful fixed steps publish.
+    // Neither this watermark nor capture pairing belongs to authoritative state or replay.
+    uint64_t devPumpedRaw = 0u;
+    uint64_t devCandidateRaw = 0u;
+    uint64_t devCommittedRaw = 0u;
+    uint64_t devExtractedHash = 0u;
+    uint64_t devExtractedRaw = 0u;
+    uint64_t devPresentedExtract = 0u;
 #endif
 
     // Error / canonical hash
@@ -1339,6 +1615,7 @@ struct Runtime2DAppImpl {
 
     // P23 Closeout Stream 1: lazily-allocated live presentation runtime (0 startup allocations for legacy callers).
     internal::LivePresentationRuntime livePresentation;
+    LiveVfxBackend liveVfxBackend{};
     presentation::PresentationProfileConfig configuredPresentationProfile{true, false, false, false, {}, {}, {}};
     bool presentationProfileConfigured = false;
     PresentationValidationCallbacks configuredPresentationValidation{};
@@ -1374,6 +1651,7 @@ struct Runtime2DAppImpl {
     void DiscardRolledBackInputCandidate() noexcept;
     void EnterWorldQuarantine(Error primaryErr, Error recErr) noexcept;
     void ClearWorldQuarantine() noexcept;
+    void ClearTransientError() noexcept;
     void SyncLastFrameReportFromKernel() noexcept;
     void DisableDevObservationImpl() noexcept;
     void SyncDevObservationWorldReset(uint64_t seed) noexcept;
@@ -1416,24 +1694,31 @@ struct Runtime2DAppImpl {
         internal::CandidateWorldTransition& outTrans, const internal::WorldMetaState& candidateMeta,
         const WorldSnapshotData* snapshotActors, bool runScriptReset, bool resetVfxToZero,
         uint64_t restoredVfxSteps, bool switchLocaleNow, bool deferCommit) noexcept;
-    void CommitCandidateWorldTransitionNoFail(internal::CandidateWorldTransition& trans, bool clearHeldInput) noexcept;
+    void CommitCandidateWorldTransitionNoFail(internal::CandidateWorldTransition& trans) noexcept;
     void AbortCandidateWorldTransition(internal::CandidateWorldTransition& trans, Error primaryErr) noexcept;
 
     [[nodiscard]] Result<void> LoadLevelTransactional(uint32_t levelId, StringView sceneName) noexcept;
     [[nodiscard]] Result<void> PrepareStagedRestartInStep(uint32_t levelId, StringView sceneName) noexcept;
-    [[nodiscard]] Result<void> ApplyWorldSnapshotTransactional(const WorldSnapshotData& candidate,
-                                                               bool clearHeldInput) noexcept;
+    [[nodiscard]] Result<void> ApplyWorldSnapshotTransactional(const WorldSnapshotData& candidate) noexcept;
 
     [[nodiscard]] Vec2 ResolveVfxAnchorForMeta(const internal::WorldMetaState& m) const noexcept;
     [[nodiscard]] Result<void> StepCameraForCurrentDriver(internal::WorldMetaState& targetMeta, float dt) noexcept;
     [[nodiscard]] Result<void> SpawnCandidateVfx(uint64_t targetWorldKey, float px, float py,
-                                                 vfx::EffectInstanceHandle& outHandle,
+                                                 uint32_t& outGeneration,
                                                  const vfx::CompiledEmitter* overrideEmitter = nullptr) noexcept;
-    void CommitCandidateVfx(uint64_t committedWorldKey, vfx::EffectInstanceHandle nextHandle,
-                            uint64_t restoredSteps) noexcept;
-    void CancelCandidateVfx(vfx::EffectInstanceHandle& candidateHandle) noexcept;
-    void RefreshLoadedVfxOutputHandles() noexcept;
-    [[nodiscard]] Result<void> StageAndCommitVfxOutputSet(uint64_t nextGen, bool honorFaultInjection) noexcept;
+    void CommitCandidateVfx(uint64_t committedWorldKey, uint32_t pendingGeneration,
+                            uint64_t restoredSteps, VfxOutputResourceSet&& prepared) noexcept;
+    void CancelCandidateVfx(uint32_t& pendingGeneration) noexcept;
+    [[nodiscard]] rhi::TextureHandle ResolveVfxTexture(StringView key) const noexcept;
+    [[nodiscard]] bool VfxUsesProjectTexture(uint64_t id) const noexcept;
+    void ForgetVfxProjectTexture(uint64_t id) noexcept;
+    void RefreshVfxProjectTexture(uint64_t id) noexcept;
+    void RefreshVfxSpriteAtlas() noexcept;
+    [[nodiscard]] Result<void> PrepareVfxOutputSet(VfxOutputResourceSet& candidate,
+                                                   uint32_t instGen,
+                                                   const vfx::LoadedEffectAsset* effect,
+                                                   const vfx::LoadedEmitterAsset* emitter) noexcept;
+    void CommitVfxOutputSet(VfxOutputResourceSet&& prepared) noexcept;
     [[nodiscard]] uint64_t RecomputeCanonicalHash() noexcept;
     void AbortStepInStage(Error error, StringView category, StringView locKey,
                           StringView diagOverride = StringView()) noexcept;
@@ -1443,6 +1728,8 @@ struct Runtime2DAppImpl {
     void RestoreStagedUiActionsOnRollback() noexcept;
 
     // Kernel stage & commit/rollback callbacks
+    [[nodiscard]] Result<void> SealFixedStep() noexcept;
+    [[nodiscard]] Result<void> SealWorldTransition(internal::CandidateWorldTransition& trans) noexcept;
     void OnFixedStepCommit(uint64_t committedTick) noexcept;
     void OnFixedStepRollback(uint64_t committedTick, Stage failedStage, Error firstError) noexcept;
     void StageFirst(float dt) noexcept;
@@ -1460,14 +1747,32 @@ struct Runtime2DAppImpl {
     [[nodiscard]] rhi::PipelineLayoutHandle RendererMeshPipelineLayout() const noexcept {
         return renderer.m_meshPipeLayout;
     }
+    [[nodiscard]] const internal::ProjectAtlasPage* FindProjectAtlas(uint64_t id) const noexcept;
+    [[nodiscard]] Result<Rect2> ResolveSpriteUv(const Sprite2DComponent* sprite) const noexcept;
+    [[nodiscard]] rhi::TextureHandle ResolveSpriteTexture(uint64_t id) const noexcept {
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+        if (livePresentation.bundle && livePresentation.bundle->IsPrivateTexture(id)) return {};
+#endif
+        return renderer.ResolveProjectTexture(id);
+    }
     void RegisterPresentationHost() noexcept;
     void UnregisterPresentationHost() noexcept;
     [[nodiscard]] Result<internal::LivePresentationBundle*> EnsureLivePresentationReady() noexcept;
+    [[nodiscard]] Result<void> PreparePresentationWorld(
+        WorldKey key, scene::ComponentRegistry& registry, Unique<scene::PresentationScene>& sceneOut,
+        Unique<tween::TweenEngine>& tweensOut) noexcept;
+    [[nodiscard]] Result<rhi::TextureHandle> ReserveInitialOffscreenBacking(
+        rhi::IDevice& targetDevice, WorldKey world, nova::presentation::targets::LogicalTargetHandle handle,
+        uint64_t attempt) noexcept;
+    void CommitInitialOffscreenBacking(rhi::TextureHandle reused) noexcept;
+    [[nodiscard]] Result<void> PrepareOffscreenRetirement() noexcept;
+    void CommitPresentationWorldNoFail(internal::CandidateWorldTransition& trans) noexcept;
+    void RetireOffscreenWorldNoFail(WorldKey world) noexcept;
     void ShutdownLivePresentation(bool releaseGpuTextures) noexcept;
     void OnLivePresentationDeviceLost(uint32_t oldGeneration) noexcept;
     void OnLivePresentationDeviceRebound(uint32_t newGeneration, rhi::IDevice* activeDevice = nullptr) noexcept;
     [[nodiscard]] Result<void> PreflightStagedPresentationCommands(
-        const internal::ScriptWorldContextAdapter& ctx) noexcept;
+        const internal::ScriptWorldContextAdapter& ctx, WorldKey destination = 0u) noexcept;
     void CommitStagedPresentationCommands(uint64_t committedTick) noexcept;
     void RollbackStagedPresentationCommands() noexcept;
     void AdvanceLivePresentationFrame(const FrameTimeView& ft, bool worldPaused, bool hostBlocked) noexcept;
@@ -1486,6 +1791,8 @@ struct Runtime2DAppImpl {
     void StageLast(float dt) noexcept;
 
     // Input & UI routing (runtime_app_input.cpp & runtime_app_ui_assets.cpp)
+    input::ContextGroupId modalInputGroup = 0u;
+    input::ContextToken reservedModalActions{};
     void CancelHudPress() noexcept;
     void DrainPausedHudActions() noexcept;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
@@ -1511,6 +1818,10 @@ struct Runtime2DAppImpl {
     [[nodiscard]] Result<ui::UiWindowPrepareTicket> BeginWorldWindow(const ui::UiWindowDesc& desc,
                                                                      bool preload) noexcept;
     void OnWindowWorldChanged() noexcept;
+
+    // Match InputSystem2D's tracked keyboard range. UI can consume a Down
+    // before the router sees it, even if that document is later destroyed.
+    uint64_t uiConsumedKeys[8]{};
 #endif
 };
 

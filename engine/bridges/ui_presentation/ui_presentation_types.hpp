@@ -17,6 +17,10 @@
 #include "text/string_view.hpp"
 #include "ui_dom.hpp"
 
+namespace nova::render {
+class Graphics2D;
+}
+
 namespace nova::ui_presentation {
 
 inline constexpr uint32_t kMaxSlotsPerDocument = 16u;
@@ -171,6 +175,10 @@ struct CameraInverseToken {
     uint64_t presentationToken = 0u;
     Transform2D targetPixelToWorld = Transform2D::Identity();
     bool valid = false;
+    // Optional camera coverage in physical target pixels, after clamping.
+    // Slot hits outside this half-open box still belong to UI, never to the world.
+    bool hasPixelViewport = false;
+    RectF pixelViewport{};
 };
 
 // Baseline color-patch / matrix primitive (works without Spine per specs/presentation-work.md).
@@ -230,8 +238,20 @@ public:
         uint64_t worldKey, uint64_t sourceInstanceId, uint32_t poseSequence,
         Span<SpineSlotDrawSpan> outSpans) const noexcept = 0;
 
+    // Diagnostic adapters can record spans without a Graphics2D target.
+    // A live target requires an actual mesh consumer.
+    [[nodiscard]] virtual Result<void> SubmitDirect(uint64_t, uint64_t, uint32_t, const Transform2D&,
+                                                    float, render::Graphics2D&) noexcept {
+        return Error{ErrorCode::UnsupportedPlatform, StringView("UI.Spine"), StringView("no direct mesh consumer"), 0u};
+    }
+
     // Notification when an owned UI Spine instance should stop/retire or a borrowed one unsubscribes.
     virtual void ReleaseSubscription(uint64_t worldKey, uint64_t sourceInstanceId, SlotOwnership ownership) noexcept = 0;
+
+    // True only for a live actor in this world waiting for its first evaluated pose.
+    // Missing, retired and stale actors must still reach the normal extraction checks.
+    // This private virtual extends the bridge ABI. Rebuild all adapters and consumers together.
+    [[nodiscard]] virtual bool AwaitingFirstPose(uint64_t, uint64_t) const noexcept { return false; }
 };
 
 // Describes one slot in a document's binding table.

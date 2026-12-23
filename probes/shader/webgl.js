@@ -5,6 +5,12 @@ function check(test, what) {
     if (!test) throw Error(what);
 }
 
+function matchesRenderer(profile, renderer, version) {
+    if (profile === "rtx2070") return /RTX 2070/.test(renderer);
+    return profile === "rtx3060ti" && /^WebGL 2\.0\b/.test(version) &&
+        renderer === "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Ti (0x000024C9) Direct3D11 vs_5_0 ps_5_0, D3D11)";
+}
+
 function run(input) {
     const canvas = document.createElement("canvas");
     canvas.width = 65;
@@ -16,7 +22,8 @@ function run(input) {
     result.version = gl.getParameter(gl.VERSION);
     result.dpr = devicePixelRatio;
     result.units = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS);
-    check(/RTX 2070/.test(result.renderer) && result.units >= 2, "hardware renderer or units");
+    check(matchesRenderer(input.deviceProfile, result.renderer, result.version) && result.units >= 2,
+          "hardware renderer or units");
     const buffer = (target, data) => {
         const handle = gl.createBuffer();
         gl.bindBuffer(target, handle);

@@ -297,7 +297,7 @@ bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
     // No silent truncation or partial command replay when the static snapshot is full.
     for (uint32_t i = 0; i < 3u; ++i) {
         world.ResetStepTelemetry();
-        world.actionCount = i == 0u ? 33u : 2u;
+        world.actionCount = i == 0u ? 65u : 2u;
         world.pointerCount = i == 1u ? 17u : 1u;
         world.uiEventCount = i == 2u ? 33u : 1u;
         CHECK(host.StepWorld(world).Code() == ErrorCode::OutOfCapacity);

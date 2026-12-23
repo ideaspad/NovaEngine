@@ -19,6 +19,12 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path("C:/AA/.temp/NovaEngine/memory_domains")
 
 OWN_SOURCES = (
@@ -226,7 +232,7 @@ def main() -> int:
 
     # Inspect Release link map
     map_text = rel_map.read_text(encoding="utf-8", errors="replace")
-    bad_map = FORBIDDEN_LINK_RE.search(map_text)
+    bad_map = FORBIDDEN_LINK_RE.search(wasm_link_names(map_text))
     require(bad_map is None, f"wasm_release link map contains forbidden dependency: {bad_map.group(0) if bad_map else ''}")
 
     _, rel_out = run_cmd(out, "wasm_release_run", ["node", str(rel_js)], env)
@@ -317,8 +323,12 @@ def main() -> int:
     ship_dir.mkdir(parents=True, exist_ok=True)
     ship_ok = ship_dir / "ship_ok.cpp"
     ship_ok.write_text(
+        '#include "accounting/host_owned_allocator.hpp"\n'
         '#include "foundation.hpp"\n'
         'void CheckTracked(nova::MemoryAccounting& a, nova::AllocatorContext c) {\n'
+        '    nova::HostOwnedAllocator<4> host(c);\n'
+        '    (void)host.Context();\n'
+        '    (void)host.Close();\n'
         '    nova::TrackedMemorySession s(a, c);\n'
         '    nova::TrackedMemorySnapshot snap{};\n'
         '    s.CopySnapshot(snap);\n'

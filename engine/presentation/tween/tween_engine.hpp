@@ -47,6 +47,8 @@ public:
     // Safe to call re-entrantly during notification dispatch (lands in back queue for next turn).
     [[nodiscard]] Result<RequestTicket> Submit(const TweenPlan& plan, const SubmitOptions& options) noexcept;
     [[nodiscard]] ResolveResult Resolve(RequestTicket ticket) const noexcept;
+    // Resolve commands at a fixed-step commit boundary without consuming visual time.
+    [[nodiscard]] Result<void> CommitPending(IPropertyBridge& bridge) noexcept;
 
     // Queued control operations (checked by session, worldKey, slot, generation, and playGeneration).
     [[nodiscard]] Result<void> Pause(TweenHandle handle) noexcept;
@@ -164,13 +166,11 @@ private:
     struct LiveTrack {
         PropertyBindingKey binding{};
         PropertyValue capturedBase{};
-        PropertyValue lastEvaluated{};
         uint32_t rootSlot = kInvalidIndex;
         uint32_t rootGeneration = 0;
         uint32_t segmentOffset = 0;
         uint32_t segmentCount = 0;
         uint32_t segmentCursor = 0;
-        bool hasEvaluated = false;
         bool inUse = false;
     };
 
@@ -211,6 +211,7 @@ private:
         uint32_t rootGeneration = 0;
         uint64_t createOrder = 0;
         PropertyValue currentOffset{};
+        PropertyValue candidateOffset{};
         bool active = false;
     };
 

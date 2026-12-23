@@ -334,9 +334,11 @@ struct WebShell::Impl {
         const uint64_t devGen = lifecycle.DeviceGeneration();
         const uint64_t surfGen = lifecycle.SurfaceGeneration();
         if (!RenderCurrentFrame()) {
+            lifecycle.InvalidateFirstFrameAttempt();
             return false;
         }
         if (device->IsContextLost() || lifecycle.HostBlocked()) {
+            lifecycle.InvalidateFirstFrameAttempt();
             return false;
         }
         (void)lifecycle.ConfirmFirstFrame(attemptId, devGen, surfGen);

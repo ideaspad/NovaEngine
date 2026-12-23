@@ -421,6 +421,9 @@ struct RuntimeMemoryReport {
     // Exact byte footprint of Renderer2D-created RHI textures and GPU buffers (tracked separately from CPU heap).
     uint64_t gpuResourceBytes = 0u;
     bool includesUnmanagedThirdParty = false;
+    // Untrusted counters show the last trusted sample. Do not use for admission.
+    bool globalTrusted = false;
+    uint32_t invalidDomains = 0u;
 };
 
 struct RuntimeSnapshot {
@@ -444,6 +447,7 @@ struct RuntimeSnapshot {
     float cameraY = 0.0f;
     float cameraZoom = 1.0f;
 
+    // Sum over every emitter of the active project effect, independent of culling.
     uint32_t vfxAliveParticles = 0u;
     uint32_t vfxTrailPoints = 0u;
     uint64_t vfxStepCount = 0u;
@@ -495,9 +499,52 @@ using PrepareHudLocaleFn = Result<void> (*)(void* context, ui::UiSystem& uiSyste
                                             const i18n::LocaleSnapshot& candidate, StringView rmlOverride,
                                             bool faultLast, uint32_t& writes) noexcept;
 
+struct ProjectLocaleFallback {
+    StringView from{};
+    StringView to{};
+};
+
 struct InitialLocaleCsv {
     StringView tag{};
     StringView csv{};
+};
+
+// Texel bounds within one project PNG. Indices are unique and strictly ascending.
+// Native generated data and the Web host both supply the same five uint32_t fields.
+struct ProjectAtlasTile {
+    uint32_t index = 0u;
+    uint32_t x = 0u;
+    uint32_t y = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+static_assert(sizeof(ProjectAtlasTile) == 5u * sizeof(uint32_t));
+
+struct InitialProjectTexturePng {
+    uint64_t assetId = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    bool premultiplied = false;
+    Span<const uint8_t> png{};
+    // Optional original atlas path. Borrowed through Initialize, like the PNG.
+    StringView assetPath{};
+    // Optional, borrowed until Initialize returns. Empty selects the full image.
+    Span<const ProjectAtlasTile> tiles{};
+};
+
+struct InitialProjectUiFile {
+    StringView path{};
+    StringView contentUtf8{};
+};
+
+// One build-verified level identity and its exact exported JSON bytes.
+// The builder checks the document's ID and scene and emits the digest of that same file.
+struct RuntimeLevelAsset {
+    uint32_t levelId = 0u;
+    StringView sceneName{};
+    StringView path{}; // canonical res:// path, including the .json extension
+    uint32_t bytes = 0u;
+    uint8_t sha256[32]{};
 };
 
 struct ProjectConfig {
@@ -611,6 +658,26 @@ struct ProjectConfig {
     // Borrowed until Initialize returns. Rebuild callers with this extended
     // config. Each locale must be unique across these tables and the overrides.
     Span<const InitialLocaleCsv> initialLocaleTables{};
+    // Explicit graph replaces the default zh-Hant -> zh-Hans -> en-US chain.
+    // All nodes must be registered tables. Edges are borrowed during initialization.
+    Span<const ProjectLocaleFallback> localeFallbacks{};
+    // Opt in to the legacy sample effect anchored to the camera center.
+    // Declared project effects and presentation assets take precedence.
+    bool enableCompatibilityEmitter = false;
+    // Up to 64 unique project images, available to the very first script ResetWorld.
+    // This list and its PNG bytes are borrowed only until Initialize returns.
+    // A per-image error reports its one-based index in Error::position.
+    Span<const InitialProjectTexturePng> initialProjectTextures{};
+    // Unique project-relative .rml and .rcss files. Borrowed until Initialize
+    // returns. A per-file registration failure reports the one-based file index.
+    Span<const InitialProjectUiFile> initialProjectUiFiles{};
+    // Nonzero selects the keyboard action group reserved for unconsumed modal input.
+    // Zero retains the legacy all-actions modal barrier. Rebuild callers after this extension.
+    uint32_t modalInputGroup = 0u;
+    // Borrowed until Initialize returns. Up to 256 unique IDs and paths. Empty
+    // retains synchronous switching. The host must attach an AsyncVFS producer
+    // for mapped script switches. Rebuild consumers after this ABI extension.
+    Span<const RuntimeLevelAsset> scriptLevelAssets{};
 };
 
 // Pure Foundation summary of EngineApp::LastFrameReport() + Runtime2D joint-commit & quarantine state (C22-02 / C04-01).
@@ -658,6 +725,8 @@ struct RuntimeWorldTicket {
 // Order enforced by Runtime2DApp::ExecuteStepBoundaryReload:
 //   Prepare (isolated candidate) -> Stop (halt old dispatch) -> Drain (non-blocking; job system + leases)
 //   -> Baseline verification -> Optional Validate -> Zero-alloc Publish -> Post-commit Cleanup (never replays Publish).
+// After publish succeeds, cleanup runs once even if script export fails. Such a failure
+// quarantines the world until explicit recovery and takes precedence over cleanup errors.
 struct StepBoundaryReloadOps {
     void* context = nullptr;
     Result<void> (*prepare)(void* ctx, uint64_t baseline) noexcept = nullptr;
@@ -790,6 +859,21 @@ struct StagedSpriteUploadTicket {
     }
 };
 
+// Last completed CPU trim pass, plus the outstanding request. Payload bytes
+// and allocator deltas overlap and must never be added to one another.
+struct AssetTrimReport {
+    uint64_t pendingBytes = 0;
+    uint64_t passes = 0;
+    uint64_t requestedBytes = 0;
+    uint64_t evictedPayloadBytes = 0;
+    uint64_t droppedUploadScratchBytes = 0;
+    uint64_t releasedRenderBytes = 0;
+    uint64_t shortfallBytes = 0;
+    uint64_t retiredLeaseBytes = 0;
+    uint32_t scannedSlots = 0;
+    bool renderMeasurementValid = false;
+};
+
 struct AssetTextureStateInfo {
     SpriteAssetSourceKind sourceKind = SpriteAssetSourceKind::Procedural;
     uint64_t publishedVersion = 0u;
@@ -865,6 +949,19 @@ struct RuntimeAsyncReadTicket {
     [[nodiscard]] constexpr bool IsValid() const noexcept {
         return session != 0u && world != 0u && request != 0u;
     }
+};
+
+enum class ScriptLevelReadPhase : uint8_t {
+    Disabled, Idle, Queued, Reading, Ready, Applied, Failed, Canceled
+};
+
+struct ScriptLevelReadStatus {
+    ScriptLevelReadPhase phase = ScriptLevelReadPhase::Disabled;
+    ErrorCode error = ErrorCode::Ok;
+    uint32_t target = 0u;
+    uint64_t sequence = 0u;
+    uint64_t superseded = 0u;
+    RuntimeAsyncReadTicket ticket{};
 };
 
 struct RuntimeAsyncReadMetrics {
@@ -999,6 +1096,9 @@ struct RuntimeFrameResult {
     bool directToDefaultFramebuffer = false;
 };
 
+// onSubmit must return success once a producer is in flight. An error means no future
+// completion: queued results are revoked, callbacks already pumped cannot be undone.
+// onCancel revokes delivery only. The producer must still report completion when stopped.
 struct RuntimeAsyncReadProducerHooks {
     void* context = nullptr;
     Result<void> (*onSubmit)(void* ctx, RuntimeAsyncReadTicket ticket, StringView path,

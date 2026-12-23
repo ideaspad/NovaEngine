@@ -871,6 +871,19 @@ class P09PresentationCookAndEffectHookTests(unittest.TestCase):
         live_tool = EffectCompilerTool.for_p12_cli(cli_path, command_prefix=cmd_prefix)
 
         self._populate_7entry_effect_project(self.src)
+        # The same host executable can emit synthetic reflection for the
+        # golden test. Never publish that variant from a production cache hit.
+        test_tool = EffectCompilerTool.for_p12_cli(cli_path, command_prefix=cmd_prefix, use_test_reflection=True)
+        self.assertFalse(live_tool.use_test_reflection)
+        self.assertEqual(test_tool.build_digest, live_tool.build_digest)
+        golden = cook_presentation(
+            self.src, self.out, self.cache, "web_webgl2",
+            roots=["ab00000000000001"], effect_tool=test_tool, work_root=self.work,
+        )
+        self.assertEqual(len(golden.rebuilt), 7)
+        eff_rec = golden.decoded.records[0]
+        self.assertEqual(eff_rec.payload_bytes, 1092)
+        self.assertEqual(eff_rec.sha256.hex(), "af7eac9417e902e748ad3b3b8d5224ee0b3254bd9f140ec7f0cc11e1aae9cadb")
         rep1 = cook_presentation(
             self.src, self.out, self.cache, "web_webgl2",
             roots=["ab00000000000001"],
@@ -878,10 +891,9 @@ class P09PresentationCookAndEffectHookTests(unittest.TestCase):
             work_root=self.work,
         )
         self.assertEqual(len(rep1.catalog_path.read_bytes()), 620)
-        self.assertEqual(len(rep1.rebuilt), 7)
-        eff_rec = rep1.decoded.records[0]
-        self.assertEqual(eff_rec.payload_bytes, 1092)
-        self.assertEqual(eff_rec.sha256.hex(), "af7eac9417e902e748ad3b3b8d5224ee0b3254bd9f140ec7f0cc11e1aae9cadb")
+        self.assertEqual(set(rep1.rebuilt), {"ab00000000000001"})
+        self.assertNotEqual(rep1.payload_sha256, golden.payload_sha256)
+        self.assertNotEqual(rep1.decoded.records[0].sha256, eff_rec.sha256)
 
         # Warm rebuild: 7/7 cache hits + live native readback passes.
         rep2 = cook_presentation(
@@ -892,6 +904,13 @@ class P09PresentationCookAndEffectHookTests(unittest.TestCase):
         )
         self.assertEqual(len(rep2.hits), 7)
         self.assertEqual(rep2.catalog_sha256, rep1.catalog_sha256)
+
+        golden_again = cook_presentation(
+            self.src, self.out, self.cache, "web_webgl2",
+            roots=["ab00000000000001"], effect_tool=test_tool, work_root=self.work,
+        )
+        self.assertEqual(len(golden_again.hits), 7)
+        self.assertEqual(golden_again.payload_sha256, golden.payload_sha256)
 
         # Mutate last texture (0204): invalidates texture + effect, recomputes ONLY rows 0 & 6 closures.
         (self.src / "tex_trail.png").write_bytes(_solid_png(4, 4, (20, 240, 180, 255)))

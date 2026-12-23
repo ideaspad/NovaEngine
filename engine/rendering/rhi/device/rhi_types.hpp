@@ -40,6 +40,19 @@ inline constexpr u32 kDefaultMaxSampledTexturesPerStage = 8;
 inline constexpr u32 kDefaultUploadRingBytes = 4u * 1024u * 1024u;
 inline constexpr u32 kCommandRecordAlignment = 64u;
 
+// Driver text is owned by the current device. Missing fields disable disk hits.
+struct ShaderCacheIdentity {
+    u32 vendorId = 0u;
+    u32 deviceId = 0u;
+    StringView driverVersion{};
+
+    [[nodiscard]] bool IsAvailable() const noexcept {
+        return vendorId != 0u && deviceId != 0u && !driverVersion.IsEmpty() &&
+               driverVersion != StringView("0") && driverVersion != StringView("0.0.0") &&
+               driverVersion != StringView("0.0.0.0");
+    }
+};
+
 enum class BackendType : u8 {
     Auto = 0,
     Null = 1,

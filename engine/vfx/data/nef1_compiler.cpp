@@ -2161,6 +2161,28 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
                 const Nef1TargetVariantSpec& spec = req.targetVariants.Data()[i];
                 if ((spec.materialGuid == 0u || spec.materialGuid == matGuid) && spec.outputKind == outKind &&
                     spec.pathBit == pathBit) {
+                    // Built-in burst kernels have no curve, history, scheduled
+                    // emission or event buffers. Do not advertise a partial
+                    // variant when any node would need a different kernel.
+                    if (spec.layoutId == kNef1BurstLayoutV1 &&
+                        (pathBit != Nef1Path_Compute || outKind != static_cast<uint8_t>(Nef1OutputKind::Quad) ||
+                         nCount != 1u || oCount != 1u || bCount != 1u || kCount != 0u || hCount != 0u ||
+                         eCount != 0u || bursts[0].firstTimeNs != 0u || bursts[0].count == 0u ||
+                         bursts[0].count > nodes[0].maxParticles || bursts[0].count > 4096u ||
+                         spec.variantDigest != Nef1BurstLayoutDigest())) {
+                        continue;
+                    }
+                    if (spec.layoutId == kNef1TimedLayoutV1) {
+                        const bool trail = outKind == static_cast<uint8_t>(Nef1OutputKind::Trail);
+                        Nef1TimedWindow window{};
+                        if (pathBit != Nef1Path_Compute || nCount != 1u || oCount != 1u || bCount != 1u ||
+                            kCount != 0u || eCount != 0u || hCount != (trail ? 1u : 0u) ||
+                            spec.variantDigest != Nef1TimedLayoutDigest() ||
+                            !ResolveTimedWindow(nodes[0], bursts[0], trail ? &histories[0] : nullptr,
+                                                doc.stepHz, window)) {
+                            continue;
+                        }
+                    }
                     outV.outputRow = static_cast<uint16_t>(oRow);
                     outV.pathBit = pathBit;
                     outV.reserved = 0u;

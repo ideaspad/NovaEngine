@@ -406,7 +406,9 @@ Result<void> InputLog::RecordBatch(Span<const ExternalCommand> commands) {
 Result<void> EventQueue::Push(SceneEvent event) {
     const unsigned write = 1 - m_read;
     unsigned& size = m_size[write];
-    if (!event.key.tick || event.key.phase > 5) {
+    if (!event.key.tick || (event.key.phase > static_cast<uint32_t>(SceneEventPhase::Hierarchy) &&
+                            event.key.phase != static_cast<uint32_t>(SceneEventPhase::ExtensionUpdate) &&
+                            event.key.phase != static_cast<uint32_t>(SceneEventPhase::PostUpdate))) {
         return scene::Fail(ErrorCode::InvalidArgument, "event phase");
     }
     if (size == m_pages[write].Size()) {
@@ -490,11 +492,6 @@ Result<void> Timeline::Single(SceneWorld& world) {
         Guard step(m_inStep);
         Guard worldStep(world.m_inStep);
         world.m_stepQueueFailed = false;
-        const Span<const ExternalCommand> log = m_log.Commands();
-        unsigned end = before;
-        while (end < log.Size() && log[end].targetTick == m_state.tick) {
-            ++end;
-        }
         Invoke(SceneStage::First);
         const auto facts = m_events.Read();
         if (facts.Size() > UINT32_MAX - m_state.delivered) {
@@ -506,7 +503,9 @@ Result<void> Timeline::Single(SceneWorld& world) {
             }
             ++m_state.delivered;
         }
-        for (unsigned i = before; i < end; ++i) {
+        // Hooks above can submit future inputs and reallocate the log.
+        const Span<const ExternalCommand> log = m_log.Commands();
+        for (unsigned i = before; i < log.Size() && log[i].targetTick == m_state.tick; ++i) {
             const ExternalCommand& cmd = log[i];
             if (!CheckedAdd(m_state.total, cmd.amount, m_state.total)) {
                 return scene::Fail(ErrorCode::Overflow, "input.total", i);

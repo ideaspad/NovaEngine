@@ -12,6 +12,7 @@
 namespace nova::android_game {
 
 bool Report(const Error& error) noexcept;
+[[nodiscard]] bool OutOfDate(const Error& error) noexcept;
 
 class GameDevice final : public rhi::ISurface {
 public:
@@ -28,11 +29,17 @@ public:
     [[nodiscard]] OpenResult Open(AllocatorContext allocator, rhi::GraphicsProfile profile,
                                   ANativeWindow* acquired, uint32_t width, uint32_t height,
                                   uint64_t runId = 0) noexcept;
+    // borrowed is valid only for this call. Rebuild if an acquire cannot be
+    // abandoned, the window changed or the device is no longer operational.
+    enum class ResizeResult { Ready, Pending, Rebuild };
+    [[nodiscard]] ResizeResult TryResize(ANativeWindow* borrowed, uint32_t width, uint32_t height) noexcept;
+    [[nodiscard]] Result<bool> TryAcquire() noexcept;
     void Close() noexcept;
 
 #if defined(NOVA_ANDROID_VULKAN)
     rhi::VulkanDiagnostics diagnostics{};
     Unique<rhi::VulkanDevice> device{};
+    uint32_t reportedEffectGeneration = 0;
 #else
     Unique<rhi::gles3::Gles3Device> device{};
 #endif
@@ -44,6 +51,10 @@ public:
 private:
     ANativeWindow* window = nullptr;
     rhi::Extent2D extent{};
+#if !defined(NOVA_ANDROID_VULKAN)
+    uint32_t resizeWaitFrames = 0;
+    Error resizeError{};
+#endif
 };
 
 } // namespace nova::android_game

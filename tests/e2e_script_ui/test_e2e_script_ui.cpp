@@ -7,6 +7,7 @@
 #include "localization.hpp"
 #include "renderer2d.hpp"
 #include "ui.hpp"
+#include "../font_runs/synthetic_run_host.hpp"
 
 namespace {
 
@@ -380,8 +381,10 @@ void RunMainLifecycleE2E(const DasFixtureSet& scripts) noexcept {
         MixU64(refStats.schemaHash);
         MixU64(refStats.schemaBytes);
 
+        nova::ui::test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig uiCfg{};
+        uiCfg.rasterizer = &runHost;
         uiCfg.allocator = alloc;
         uiCfg.device = device.Get();
         uiCfg.graphics2D = &g2d;
@@ -832,8 +835,10 @@ void RunEnduranceStressE2E(const DasFixtureSet& scripts) noexcept {
         ReloadDiagSnapshot diag{};
         CHECK("E2E-06", host.Initialize(alloc, scripts.v1.PathView(), scripts.v1.SourceView(), diag).IsOk());
 
+        nova::ui::test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig uiCfg{};
+        uiCfg.rasterizer = &runHost;
         uiCfg.allocator = alloc;
         uiCfg.device = device.Get();
         uiCfg.graphics2D = &g2d;
@@ -917,6 +922,25 @@ void RunEnduranceStressE2E(const DasFixtureSet& scripts) noexcept {
         finalVersion = snap.hudVersion;
         i18n.DetachConsumer(99u);
         CHECK("E2E-06", ui.CloseDocument(ctx, doc).IsOk());
+        CHECK("E2E-06", runHost.runs > 0u && ui.GetAtlas()->Stats().hostRasterizeFailureCount == 0u);
+
+        // A scalar-only host must reject a new shaped line. No stale hit or
+        // draw command may escape into the next frame.
+        ui.SetRasterizer(&runHost.scalar);
+        const auto failedBefore = ui.GetAtlas()->Stats().hostRasterizeFailureCount;
+        const char* unsupported =
+            "<rml><head><style>body{font-family:NovaCJK;font-size:20px;}</style></head>"
+            "<body data-model='hud'><button data-event-click='ui_click(1)'>سعر 456</button></body></rml>";
+        const auto blocked = ui.LoadDocumentFromMemory(ctx, unsupported, "unsupported_run.rml");
+        CHECK("E2E-06", blocked.IsOk());
+        ui.BeginFrame();
+        g2d.BeginFrame();
+        CHECK("E2E-06", ui.UpdateContext(ctx).IsOk());
+        CHECK("E2E-06", ui.GetAtlas()->Stats().hostRasterizeFailureCount > failedBefore);
+        CHECK("E2E-06", ui.RenderContext(ctx, &g2d).IsErr());
+        CHECK("E2E-06", !ui.IsInputEnabled(ctx) && g2d.Items().IsEmpty());
+        CHECK("E2E-06", ui.ProcessPointerClick(ctx, 5, 5).IsErr() && ui.PendingActionEvents(ctx).IsEmpty());
+        if (blocked.IsOk()) CHECK("E2E-06", ui.CloseDocument(ctx, blocked.Value()).IsOk());
         rhi::SubmissionToken finalTok{};
         finalTok.value = 1000u;
         (void)ui.CollectDeferredDeletions(finalTok);

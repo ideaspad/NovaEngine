@@ -21,6 +21,12 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUTPUT = Path(r"C:\AA\.temp\NovaEngine\core-2d-stress_multiworld")
 DEFAULT_TOOLCHAIN_ROOT = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
 
@@ -420,7 +426,7 @@ def build_config(out: Path, name: str, *, sanitizer: str = "") -> Path:
         if not ln.lstrip().upper().startswith("LOAD ")
     ]
     map_filtered = "\n".join(map_lines)
-    hit = FORBIDDEN_IMPORTS.search(map_filtered)
+    hit = FORBIDDEN_IMPORTS.search(wasm_link_names(map_filtered))
     if hit:
         snippet = map_filtered[max(0, hit.start() - 80) : hit.end() + 80]
         raise RuntimeError(f"Forbidden link dependency in {map_path}: {snippet}")

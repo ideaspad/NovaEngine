@@ -4,7 +4,9 @@ Upstream sample: [Godot 4.5.1-stable](https://github.com/godotengine/godot/relea
 commit `f62fdbde15035c5576dad93e586201f4d41ef0cb`.
 `sources.json` is byte-identical to `probes/foundation/sources.json` and locks the upstream
 paths and SHA-256 digests. `LICENSE-Godot.txt` matches the upstream `LICENSE.txt` digest
-recorded there.
+recorded there using the canonical LF Git blob. On Windows a complete CRLF
+checkout is accepted only if both local copies match byte for byte and reversing
+the line-ending conversion restores the pinned SHA-256.
 
 ## Source-to-local mapping
 
@@ -28,15 +30,40 @@ Every file under `engine/foundation/` includes only:
 - the language/numeric/synchronization support headers permitted by ADR-0012:
   `<stddef.h>`, `<stdint.h>`, `<limits>`, `<type_traits>`, `<utility>`,
   `<initializer_list>`, `<atomic>`, `<new>`, `<string.h>`, `<stdlib.h>`,
-  `<math.h>`, `<stdio.h>`.
+  `<math.h>`, `<stdio.h>`. On MSVC x64 only `text/string_name.hpp` includes
+  `<intrin.h>` for the processor pause instruction during lock contention.
 
 No upstream Godot header, `Object`, `ClassDB`, `SceneTree`, `Engine`, `OS` singleton,
 rendering server, or platform shell is referenced. `cmake/check_foundation_links.py`
 fails if a Foundation source includes anything outside this closure, references
 Godot object/global-state identifiers, or links a window/GPU/UI/audio library.
 `engine/foundation/tests/test_migration.cpp` exercises the differential cases and
-two-instance isolation (allocator, intern table, random stream) to confirm that no
-hidden global singleton couples instances.
+two-instance isolation of allocator, interned content and random stream state.
+StringName lookups share a non-owning registry for stale-address detection.
+Native builds select one of 32 cache-line-aligned lock stripes by table address.
+This costs 2 KiB of static storage on the tested Windows x64 build. A collision
+shares a lock, never an identity. Single-threaded Web retains one list and lock.
+Only the table owner mutates or iterates the table. After synchronized publication,
+readers may resolve a name concurrently with append-only growth. Hash returns a
+copy. View borrows bytes, so readers finish using those bytes before the owner
+clears, releases or destroys the table.
+
+For BUILD-02/03 use a separate build tree for each target, configure with
+`-DNOVA_VERIFY_FOUNDATION_LINKS=ON`, then build `nova_verify_foundation_links`.
+Mobile exports normally suppress test targets. This opt-in target builds a
+standalone executable without including it in the game. Use a VS x64 developer
+shell for MSVC and dumpbin, the arm64 NDK toolchain for Android, an iPhoneOS
+device SDK on macOS for arm64 Mach-O, and Emscripten for Web. A binary import
+check does not verify execution on the device. Synthetic rejection tests live in
+[test_foundation_links.py](../../../scripts/test_foundation_links.py).
+
+For TEXT-03/04 build the optional MSVC `nova_foundation_intern_probe` target
+in Release with Foundation tests enabled. Run the resulting executable from
+the build tree. It verifies concurrent growth, stale hashes and cleanup, then
+emits seven measured batches after one warm-up for 1, 8 and 64 tables with
+1 or 4 readers. Each reader performs 100,000 pairs of Hash and View with
+content checks. Wall time divided by total pairs measures aggregate throughput.
+Evaluate query latency and game frame time separately.
 
 ## Differential cases (MIG-04)
 

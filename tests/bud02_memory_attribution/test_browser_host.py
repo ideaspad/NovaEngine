@@ -25,6 +25,24 @@ class BrowserHostTests(unittest.TestCase):
         self.assertTrue(MATCH(CURRENT, browser(159, "3060 Ti", "0x000024C9")))
         self.assertNotEqual(HOST(**OLD), HOST(**CURRENT))
 
+    def test_registered_chrome_159_patch_retains_exact_process_identity(self):
+        new = CURRENT | {"chrome": "159.0.8154.110"}
+        result = browser(159, "3060 Ti", "0x000024C9")
+        self.assertEqual(HOST(**new), HOST(**CURRENT))
+        self.assertTrue(MATCH(new, result))
+        ua = result["agent"]
+        old_full = result | {"agent": ua.replace("159.0.0.0", CURRENT["chrome"])}
+        new_full = result | {"agent": ua.replace("159.0.0.0", new["chrome"])}
+        self.assertTrue(MATCH(CURRENT, old_full))
+        self.assertTrue(MATCH(new, new_full))
+        self.assertFalse(MATCH(new, old_full))
+        self.assertFalse(MATCH(CURRENT, new_full))
+        for version in ("159.0.0.0", "159.0.8154.111", "159.0.8154.110a"):
+            with self.subTest(chrome=version), self.assertRaises(RuntimeError):
+                HOST(version, new["gpu"])
+        with self.assertRaises(RuntimeError):
+            HOST(new["chrome"], OLD["gpu"])
+
     def test_unregistered_binaries_and_swapped_devices(self):
         for version in ("", "158.", "157.0.0.0", "159.0.8154.58", "159.0.8154.59a", "160.0.0.0"):
             with self.subTest(chrome=version), self.assertRaises(RuntimeError):

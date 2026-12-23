@@ -591,7 +591,9 @@ def check_schema_compatibility(baseline_raw, candidate_raw):
                 )
             base_flags = set(bp["flags"])
             cur_flags = set(cp["flags"])
-            for required_flag in ("Save", "Observe", "Export", "Writable"):
+            # Same first-issue order as ClassDB::CheckCompatibilityDetailed.
+            for required_flag in ("Save", "Observe", "Export", "Writable",
+                                  "Readable", "Animatable", "Replicated"):
                 if required_flag in base_flags and required_flag not in cur_flags:
                     errors.append(
                         f"field '{base_type['name']}.{bp['name']}' (stableFieldId={fid}) lost {required_flag} flag"

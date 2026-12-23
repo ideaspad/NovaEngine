@@ -1,5 +1,7 @@
 #include "metal_device.hpp"
 #include "metal_contract.hpp"
+#include "metal_compute_draw.hpp"
+#include "commands/command_encoder.hpp"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -211,6 +213,11 @@ struct MetalDevice::Impl {
 
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> compute = nil;
+    id<MTLRenderPipelineState> computeDraw = nil;
+    id<MTLBuffer> quadIndices = nil;
+    CommandEncoder computeEncoder;
+    CommandBuffer computeStream;
     CAMetalLayer* layer = nil;
     ISurface* surface = nullptr;
     MetalDiagnostics* diagnostics = nullptr;
@@ -328,11 +335,18 @@ Result<void> MetalDevice::Open(void* nativeLayer, ISurface& surface, MetalDiagno
         m_allocator.DeallocateRaw(m_impl, sizeof(Impl), alignof(Impl));
         m_impl = nullptr;
         m_caps = metal::UnopenedMetalCaps();
-        const u32 nextEpoch = AllocateNextDeviceEpoch();
-        if (nextEpoch == 0u || !ResetResourceTablesForNewEpoch(nextEpoch)) {
-            return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "Metal device epoch reset"));
-        }
+        m_epochRestore.Begin(AllocateNextDeviceEpoch());
     }
+    const ErrorCode restore = m_epochRestore.Resume([this](u32 epoch) noexcept {
+        return ResetResourceTablesForNewEpoch(epoch);
+    });
+    if (restore != ErrorCode::Ok) {
+        m_lostReason = restore;
+        return Result<void>::Failure(MakeError(restore, restore == ErrorCode::OutOfCapacity
+                                                           ? "Metal device epoch exhausted"
+                                                           : "Metal resource table rebuild"));
+    }
+    if (IsLost()) m_lostReason = ErrorCode::DeviceLost;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     const metal::DeviceProbe probe = ProbeMetalDevice(device);
     const u32 nextGeneration = NextMetalGeneration();
@@ -385,7 +399,7 @@ template <class H, class Build> Result<H> MetalDevice::Materialize(ResourceKind 
         Array<Native>& table = m_impl->tables[static_cast<usize>(kind)];
         Native* object = metal::EnsureSlot(table, handle.Index());
         if (!object) {
-            (void)DestroyResource(kind, handle.value);
+            DiscardUnpublished(handle);
             return Result<H>::Failure(MakeError(ErrorCode::OutOfMemory, "Metal object table"));
         }
         if (object->raw == handle.value) {
@@ -398,7 +412,7 @@ template <class H, class Build> Result<H> MetalDevice::Materialize(ResourceKind 
             }
         }
     }
-    (void)DestroyResource(kind, handle.value);
+    DiscardUnpublished(handle);
     return Result<H>::Failure(
         MakeError(ErrorCode::IncompatibleContent, "Metal resource materialization", static_cast<u32>(kind)));
 }
@@ -554,7 +568,10 @@ Result<ShaderModuleHandle> MetalDevice::CreateShaderModule(const ShaderModuleDes
     u8 digest[32]{};
     if (desc.payloadDigest.Size() != sizeof(digest) || !desc.payloadDigest.Data() || desc.source.Size() < 4 ||
         desc.source.Size() > 64 * 1024 * 1024 || memcmp(desc.source.Data(), "MTLB", 4) != 0 ||
-        !metal::ValidMapping(desc.stage, desc.metalBindings, GetLimits()) ||
+        (desc.stage == ShaderStage::Compute
+             ? metal::ValidateComputeMapping(desc.stage, desc.metalBindings, metal::MakeApple3ComputeLimits()) !=
+                   metal::ComputeContractError::Ok
+             : !metal::ValidMapping(desc.stage, desc.metalBindings, GetLimits())) ||
         !CC_SHA256(desc.source.Data(), static_cast<CC_LONG>(desc.source.Size()), digest) ||
         memcmp(digest, desc.payloadDigest.Data(), sizeof(digest)) != 0) {
         return Result<ShaderModuleHandle>::Failure(
@@ -592,9 +609,9 @@ Result<ShaderModuleHandle> MetalDevice::CreateShaderModule(const ShaderModuleDes
                                                                       length:desc.entryPoint.Size()
                                                                     encoding:NSUTF8StringEncoding];
                            object.function = entry ? [object.library newFunctionWithName:entry] : nil;
-                           if (!object.function || object.function.functionType != (desc.stage == ShaderStage::Vertex
-                                                                                        ? MTLFunctionTypeVertex
-                                                                                        : MTLFunctionTypeFragment)) {
+                           const MTLFunctionType type = desc.stage == ShaderStage::Compute ? MTLFunctionTypeKernel :
+                               desc.stage == ShaderStage::Vertex ? MTLFunctionTypeVertex : MTLFunctionTypeFragment;
+                           if (!object.function || object.function.functionType != type) {
                                return false;
                            }
                            object.mapping = Array<MetalBindingRemap>(m_allocator);
@@ -799,13 +816,14 @@ Result<void> MetalDevice::WriteBuffer(BufferHandle handle, u64 offset, Span<cons
     if (!staging || !m_impl->uploads.Reserve(m_impl->uploads.Size() + 1)) {
         return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "Metal staging buffer"));
     }
-    const Result<void> valid = ValidateAndTrackDirectBufferWrite(handle, offset, data.Size());
+    const Result<void> valid = ValidateDirectBufferWrite(handle, offset, data.Size());
     if (valid.IsErr()) {
         return valid;
     }
     if (!m_impl->uploads.TryPushBack(Upload{staging, object->buffer, offset})) {
         return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "Metal staging entry"));
     }
+    CommitDirectBufferWrite(handle, offset, data.Size());
     return Result<void>::Success();
 }
 
@@ -1169,6 +1187,8 @@ bool MetalDevice::Impl::Encode(const MetalDevice& owner, const CommandBuffer& co
     }
     return !state.active && reader.IsAtEnd();
 }
+
+#include "metal_compute_draw.inc"
 
 Result<void> MetalDevice::OnBackendPreflightFrame(const FramePreflightRequest& request) const noexcept {
     if (!m_impl || m_impl->count >= kFlightCount || request.segments.Size() >= kFlightCount - m_impl->count) {

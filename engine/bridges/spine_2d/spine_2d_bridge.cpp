@@ -7,6 +7,19 @@ namespace nova::spine_2d {
 
 namespace {
 
+void CopyEventText(const nova::spine::SpineTrackEvent& src, SpineEventRecord& dst) noexcept {
+    static_assert(kMaxEventTextBytes == nova::spine::kMaxSpineEventTextBytes);
+    dst.eventNameTruncated = src.eventNameTruncated || src.eventNameLen >= kMaxEventTextBytes;
+    dst.eventName.Assign(StringView(src.eventNameBytes, dst.eventNameTruncated ? 0u : src.eventNameLen));
+    dst.stringValueTruncated = src.stringValueTruncated || src.stringLen >= kMaxEventTextBytes;
+    uint32_t length = src.stringLen;
+    if (length >= kMaxEventTextBytes) {
+        length = kMaxEventTextBytes - 1u;
+        while (length && (static_cast<uint8_t>(src.stringBytes[length]) & 0xc0u) == 0x80u) --length;
+    }
+    dst.stringValue.Assign(StringView(src.stringBytes, length));
+}
+
 [[nodiscard]] SpineRuntimeMode ConvertRuntimeMode(nova::spine::SpineRuntimeBackendKind kind) noexcept {
     switch (kind) {
         case nova::spine::SpineRuntimeBackendKind::Disabled: return SpineRuntimeMode::Disabled;
@@ -201,11 +214,11 @@ void SpineBridge2D::Shutdown() noexcept {
                     }
                 }
                 asset.retiredHandleCount = 0u;
-                if (asset.privateHandle.IsValid()) {
-                    m_privateRuntime->ReleaseAsset(asset.privateHandle);
+                if (asset.current.privateHandle.IsValid()) {
+                    m_privateRuntime->ReleaseAsset(asset.current.privateHandle);
                 }
                 asset.occupied = false;
-                asset.privateHandle = {};
+                asset.current.privateHandle = {};
                 asset.activeInstanceRefCount = 0u;
                 asset.currentHandleRefCount = 0u;
             }
@@ -231,7 +244,7 @@ SpineBridge2D::AssetSlot* SpineBridge2D::FindAsset(uint64_t assetGuid) noexcept 
         return nullptr;
     }
     for (size_t i = 0u; i < m_assets.Size(); ++i) {
-        if (m_assets[i].occupied && m_assets[i].assetGuid == assetGuid) {
+        if (m_assets[i].occupied && m_assets[i].current.assetGuid == assetGuid) {
             return &m_assets[i];
         }
     }
@@ -243,7 +256,7 @@ const SpineBridge2D::AssetSlot* SpineBridge2D::FindAsset(uint64_t assetGuid) con
         return nullptr;
     }
     for (size_t i = 0u; i < m_assets.Size(); ++i) {
-        if (m_assets[i].occupied && m_assets[i].assetGuid == assetGuid) {
+        if (m_assets[i].occupied && m_assets[i].current.assetGuid == assetGuid) {
             return &m_assets[i];
         }
     }
@@ -365,17 +378,17 @@ Result<void> SpineBridge2D::LoadAsset(const SpineAssetLoadRequest& request) noex
 
     *freeSlot = AssetSlot{};
     freeSlot->occupied = true;
-    freeSlot->assetGuid = request.assetGuid;
-    freeSlot->assetVersion = request.assetVersion;
-    freeSlot->privateHandle = handleRes.Value();
+    freeSlot->current.assetGuid = request.assetGuid;
+    freeSlot->current.assetVersion = request.assetVersion;
+    freeSlot->current.privateHandle = handleRes.Value();
     freeSlot->desc = desc;
-    freeSlot->coordMapping = nova::spine::SpineCoordinateMapping{request.unitsToPixels, request.flipYToDown};
-    freeSlot->pageCount = parsed.pageCount;
+    freeSlot->current.coordMapping = nova::spine::SpineCoordinateMapping{request.unitsToPixels, request.flipYToDown};
+    freeSlot->current.pageCount = parsed.pageCount;
     for (uint32_t p = 0u; p < parsed.pageCount; ++p) {
         nova::spine::Spn1PageEntry entry{};
         (void)nova::spine::ReadSpn1PageEntry(parsed, p, entry);
-        freeSlot->pageTextureGuids[p] = entry.textureGuid;
-        freeSlot->pageTextureHandles[p] = request.pageTextures[p];
+        freeSlot->current.pageTextureGuids[p] = entry.textureGuid;
+        freeSlot->current.pageTextureHandles[p] = request.pageTextures[p];
     }
     ++m_diagnostics.activeAssetLeaseCount;
     m_diagnostics.activePageLeaseCount += parsed.pageCount;
@@ -391,7 +404,7 @@ Result<void> SpineBridge2D::ReloadAsset(const SpineAssetLoadRequest& request) no
         return Result<void>::Failure(
             MakeSpineError(ErrorCode::NotFound, StringView("cannot reload unloaded Spine asset"), 2));
     }
-    if (request.assetVersion == 0u || request.assetVersion == existing->assetVersion) {
+    if (request.assetVersion == 0u || request.assetVersion == existing->current.assetVersion) {
         return Result<void>::Failure(
             MakeSpineError(ErrorCode::InvalidArgument, StringView("reload requires a new non-zero assetVersion"), 3));
     }
@@ -457,21 +470,21 @@ Result<void> SpineBridge2D::ReloadAsset(const SpineAssetLoadRequest& request) no
         return Result<void>::Failure(candidateHandleRes.GetError());
     }
 
-    const nova::spine::SpineAssetHandle oldPrivateHandle = existing->privateHandle;
-    const uint32_t oldPageCount = existing->pageCount;
+    const nova::spine::SpineAssetHandle oldPrivateHandle = existing->current.privateHandle;
+    const uint32_t oldPageCount = existing->current.pageCount;
     const uint32_t oldCurrentHandleRefCount = existing->currentHandleRefCount;
 
-    existing->assetVersion = request.assetVersion;
-    existing->privateHandle = candidateHandleRes.Value();
+    existing->current.assetVersion = request.assetVersion;
+    existing->current.privateHandle = candidateHandleRes.Value();
     existing->desc = candidateDesc;
-    existing->coordMapping = nova::spine::SpineCoordinateMapping{request.unitsToPixels, request.flipYToDown};
-    existing->pageCount = parsed.pageCount;
+    existing->current.coordMapping = nova::spine::SpineCoordinateMapping{request.unitsToPixels, request.flipYToDown};
+    existing->current.pageCount = parsed.pageCount;
     existing->currentHandleRefCount = 0u;
     for (uint32_t p = 0u; p < parsed.pageCount; ++p) {
         nova::spine::Spn1PageEntry entry{};
         (void)nova::spine::ReadSpn1PageEntry(parsed, p, entry);
-        existing->pageTextureGuids[p] = entry.textureGuid;
-        existing->pageTextureHandles[p] = request.pageTextures[p];
+        existing->current.pageTextureGuids[p] = entry.textureGuid;
+        existing->current.pageTextureHandles[p] = request.pageTextures[p];
     }
 
     m_diagnostics.activePageLeaseCount = m_diagnostics.activePageLeaseCount - oldPageCount + parsed.pageCount;
@@ -503,9 +516,9 @@ Result<void> SpineBridge2D::UnloadAsset(uint64_t assetGuid) noexcept {
         }
     }
     slot->retiredHandleCount = 0u;
-    m_privateRuntime->ReleaseAsset(slot->privateHandle);
+    m_privateRuntime->ReleaseAsset(slot->current.privateHandle);
     m_diagnostics.activeAssetLeaseCount -= 1u;
-    m_diagnostics.activePageLeaseCount -= slot->pageCount;
+    m_diagnostics.activePageLeaseCount -= slot->current.pageCount;
     *slot = AssetSlot{};
     return Result<void>::Success();
 }
@@ -514,15 +527,15 @@ bool SpineBridge2D::HasAsset(uint64_t assetGuid) const noexcept { return FindAss
 
 uint32_t SpineBridge2D::QueryAssetVersion(uint64_t assetGuid) const noexcept {
     const AssetSlot* slot = FindAsset(assetGuid);
-    return slot != nullptr ? slot->assetVersion : 0u;
+    return slot != nullptr ? slot->current.assetVersion : 0u;
 }
 
 rhi::TextureHandle SpineBridge2D::QueryAssetPageTexture(uint64_t assetGuid, uint32_t pageIndex) const noexcept {
     const AssetSlot* slot = FindAsset(assetGuid);
-    if (slot == nullptr || pageIndex >= slot->pageCount) {
+    if (slot == nullptr || pageIndex >= slot->current.pageCount) {
         return rhi::TextureHandle{};
     }
-    return slot->pageTextureHandles[pageIndex];
+    return slot->current.pageTextureHandles[pageIndex];
 }
 
 Result<SpineInstanceHandle> SpineBridge2D::CreateInstance(const SpineInstanceCreateDesc& desc) noexcept {
@@ -553,7 +566,7 @@ Result<SpineInstanceHandle> SpineBridge2D::CreateInstance(const SpineInstanceCre
     }
 
     const Result<nova::spine::SpineInstanceHandle> privRes =
-        m_privateRuntime->CreateInstance(asset->privateHandle, static_cast<uint32_t>(desc.creationOrder));
+        m_privateRuntime->CreateInstance(asset->current.privateHandle, static_cast<uint32_t>(desc.creationOrder));
     if (privRes.IsErr()) {
         return Result<SpineInstanceHandle>::Failure(privRes.GetError());
     }
@@ -571,10 +584,7 @@ Result<SpineInstanceHandle> SpineBridge2D::CreateInstance(const SpineInstanceCre
     slot.creationOrder = desc.creationOrder;
     slot.clockDomain = desc.clockDomain;
     slot.hostGeneration = desc.hostGeneration;
-    slot.assetGuid = asset->assetGuid;
-    slot.assetVersion = asset->assetVersion;
-    slot.leasedPageCount = asset->pageCount;
-    slot.boundPrivateAssetHandle = asset->privateHandle;
+    slot.boundAsset = asset->current;
     slot.privateInstance = privRes.Value();
 
     slot.paused = false;
@@ -596,7 +606,7 @@ Result<SpineInstanceHandle> SpineBridge2D::CreateInstance(const SpineInstanceCre
     ++asset->activeInstanceRefCount;
     ++asset->currentHandleRefCount;
     ++m_diagnostics.activeAssetLeaseCount;
-    m_diagnostics.activePageLeaseCount += slot.leasedPageCount;
+    m_diagnostics.activePageLeaseCount += slot.boundAsset.pageCount;
 
     return Result<SpineInstanceHandle>::Success(
         SpineInstanceHandle{slot.session, slot.worldKey, freeIdx, slot.generation});
@@ -621,22 +631,22 @@ Result<void> SpineBridge2D::DestroyInstance(SpineInstanceHandle handle) noexcept
         m_privateRuntime->DestroyInstance(slot->privateInstance);
     }
 
-    AssetSlot* asset = FindAsset(slot->assetGuid);
+    AssetSlot* asset = FindAsset(slot->boundAsset.assetGuid);
     if (asset != nullptr && asset->activeInstanceRefCount > 0u) {
         --asset->activeInstanceRefCount;
         if (m_diagnostics.activeAssetLeaseCount > 0u) {
             --m_diagnostics.activeAssetLeaseCount;
         }
-        if (m_diagnostics.activePageLeaseCount >= slot->leasedPageCount) {
-            m_diagnostics.activePageLeaseCount -= slot->leasedPageCount;
+        if (m_diagnostics.activePageLeaseCount >= slot->boundAsset.pageCount) {
+            m_diagnostics.activePageLeaseCount -= slot->boundAsset.pageCount;
         }
-        if (slot->boundPrivateAssetHandle == asset->privateHandle) {
+        if (slot->boundAsset.privateHandle == asset->current.privateHandle) {
             if (asset->currentHandleRefCount > 0u) {
                 --asset->currentHandleRefCount;
             }
-        } else if (slot->boundPrivateAssetHandle.IsValid()) {
+        } else if (slot->boundAsset.privateHandle.IsValid()) {
             for (uint32_t r = 0u; r < asset->retiredHandleCount; ++r) {
-                if (asset->retiredHandles[r].handle == slot->boundPrivateAssetHandle) {
+                if (asset->retiredHandles[r].handle == slot->boundAsset.privateHandle) {
                     if (asset->retiredHandles[r].refCount > 0u) {
                         --asset->retiredHandles[r].refCount;
                     }
@@ -656,8 +666,7 @@ Result<void> SpineBridge2D::DestroyInstance(SpineInstanceHandle handle) noexcept
 
     slot->alive = false;
     slot->generation = (slot->generation == UINT32_MAX) ? 1u : (slot->generation + 1u);
-    slot->leasedPageCount = 0u;
-    slot->boundPrivateAssetHandle = {};
+    slot->boundAsset = {};
     slot->privateInstance = {};
     slot->paused = false;
     slot->timeScale = 1.0f;
@@ -718,9 +727,7 @@ Result<void> SpineBridge2D::AppendBackendEvents(const InstanceSlot& inst,
         dst.sourceOrder = src.sourceOrder;
         dst.intValue = src.intValue;
         dst.floatValue = src.floatValue;
-        const uint32_t copyLen = src.stringLen < (kMaxEventTextBytes - 1u) ? src.stringLen : (kMaxEventTextBytes - 1u);
-        dst.stringValue.Assign(StringView(src.stringBytes, copyLen));
-        dst.eventName.Assign(StringView(src.stringBytes, copyLen));
+        CopyEventText(src, dst);
         (void)dstEvents.TryPushBack(dst);
     }
     return Result<void>::Success();
@@ -772,6 +779,7 @@ Result<uint64_t> SpineBridge2D::SetAnimation(SpineInstanceHandle handle,
     cmd.mixDurationSeconds = mixDurationOverride;
 
     uint32_t immCount = 0u;
+    if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
     const Result<uint64_t> res = m_privateRuntime->SubmitTrackCommand(
         slot->privateInstance, cmd,
         Span<nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), m_config.maxEventBufferPerEval), immCount);
@@ -834,6 +842,7 @@ Result<uint64_t> SpineBridge2D::AddAnimation(SpineInstanceHandle handle,
     cmd.mixDurationSeconds = mixDurationOverride;
 
     uint32_t immCount = 0u;
+    if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
     const Result<uint64_t> res = m_privateRuntime->SubmitTrackCommand(
         slot->privateInstance, cmd,
         Span<nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), m_config.maxEventBufferPerEval), immCount);
@@ -885,6 +894,7 @@ Result<uint64_t> SpineBridge2D::SetEmptyAnimation(SpineInstanceHandle handle,
     cmd.mixDurationSeconds = mixDuration;
 
     uint32_t immCount = 0u;
+    if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
     const Result<uint64_t> res = m_privateRuntime->SubmitTrackCommand(
         slot->privateInstance, cmd,
         Span<nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), m_config.maxEventBufferPerEval), immCount);
@@ -919,6 +929,7 @@ Result<void> SpineBridge2D::ClearTrack(SpineInstanceHandle handle, uint32_t trac
         return Result<void>::Success();
     }
     uint32_t immCount = 0u;
+    if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
     const Result<void> res = m_privateRuntime->ClearTrack(
         slot->privateInstance, trackIndex,
         Span<nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), m_config.maxEventBufferPerEval), immCount);
@@ -946,6 +957,7 @@ Result<void> SpineBridge2D::ClearTracks(SpineInstanceHandle handle) noexcept {
     }
     for (uint32_t t = 0u; t < kMaxTracksPerInstance; ++t) {
         uint32_t immCount = 0u;
+        if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
         const Result<void> res = m_privateRuntime->ClearTrack(
             slot->privateInstance, t,
             Span<nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), m_config.maxEventBufferPerEval), immCount);
@@ -970,6 +982,7 @@ Result<void> SpineBridge2D::FullReset(SpineInstanceHandle handle) noexcept {
         return Result<void>::Failure(
             MakeSpineError(ErrorCode::InvalidState, StringView("cannot FullReset re-entrantly inside callback"), 2));
     }
+    if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
     const Result<void> res = m_privateRuntime->ResetInstance(slot->privateInstance);
     if (res.IsErr()) {
         return res;
@@ -1052,6 +1065,7 @@ Result<void> SpineBridge2D::ApplyOutfit(SpineInstanceHandle handle,
         prevSkinEntries[i] = nova::spine::SpineSkinLayerEntry{slot->activeSkins[i]};
     }
 
+    if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
     const Result<void> skinRes = m_privateRuntime->SetSkinCombination(
         slot->privateInstance, Span<const nova::spine::SpineSkinLayerEntry>(skinEntries.Data(), skinKeys.Size()));
     if (skinRes.IsErr()) {
@@ -1220,15 +1234,24 @@ Result<void> SpineBridge2D::BindBoneAttachment(SpineInstanceHandle handle,
     if (slot == nullptr) {
         return Result<void>::Failure(MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
     }
-    if (binding.bindingId == 0u || binding.boneKey == 0u || !IsTransformFinite(binding.localOffset)) {
+    if (binding.bindingId == 0u || binding.boneKey == 0u || !IsTransformFinite(binding.localOffset) ||
+        binding.hostLostPolicy > SpineHostLostPolicy::FreezeLastConfirmed || binding.inheritMask > kSpineInheritAll) {
         return Result<void>::Failure(
             MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid bone attachment binding"), 2));
+    }
+    if (binding.hostGeneration != slot->hostGeneration) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::StaleLease, StringView("stale bone attachment host"), binding.hostGeneration));
     }
     for (uint32_t i = 0u; i < slot->boneAttachmentCount; ++i) {
         if (slot->boneAttachments[i].bindingId == binding.bindingId) {
             return Result<void>::Failure(MakeSpineError(
                 ErrorCode::DuplicateKey, StringView("duplicate bone attachment bindingId"), binding.bindingId));
         }
+    }
+    if (!m_privateRuntime || !m_privateRuntime->HasBoneKey(slot->privateInstance, binding.boneKey)) {
+        return Result<void>::Failure(MakeSpineError(
+            ErrorCode::NotFound, StringView("missing or ambiguous Spine attachment bone"), binding.boneKey));
     }
     if (slot->boneAttachmentCount >= kMaxBoneAttachments) {
         return Result<void>::Failure(
@@ -1292,13 +1315,74 @@ Result<Transform2D> SpineBridge2D::EvaluateBoneAttachment(SpineInstanceHandle ha
                                                           uint32_t bindingId,
                                                           const Transform2D& hostToTarget,
                                                           uint32_t currentHostGeneration) noexcept {
+    return ResolveAttachment(handle, bindingId, hostToTarget, currentHostGeneration, false);
+}
+
+Result<Transform2D> SpineBridge2D::EvaluateInitialAttachment(SpineInstanceHandle handle, uint32_t bindingId,
+                                                          const Transform2D& hostToTarget,
+                                                          uint32_t currentHostGeneration) noexcept {
+    return ResolveAttachment(handle, bindingId, hostToTarget, currentHostGeneration, true);
+}
+
+nova::spine::SpineEvaluationBuffers SpineBridge2D::ScratchBuffers(uint32_t effectiveEventCap) noexcept {
+    nova::spine::SpineEvaluationBuffers buffers{};
+    buffers.vertices = Span<nova::spine::SpineVertex20B>(m_scratchVertices.Data(), m_config.maxVerticesPerPose);
+    buffers.darkColors = Span<nova::spine::SpineDarkColor4B>(m_scratchDarkColors.Data(), m_config.maxVerticesPerPose);
+    buffers.indices = Span<uint16_t>(m_scratchIndices.Data(), m_config.maxIndicesPerPose);
+    buffers.segments = Span<nova::spine::SpineMeshSegment>(m_scratchSegments.Data(), m_config.maxSegmentsPerPose);
+    buffers.bonePoses = Span<nova::spine::SpineBonePose>(m_scratchBones.Data(), m_config.maxBonesPerPose);
+    buffers.events = Span<nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), effectiveEventCap);
+    return buffers;
+}
+
+Result<void> SpineBridge2D::CacheInitialBones(InstanceSlot& slot) noexcept {
+    if (m_dispatchingCallbacks || slot.isolatedAfterError || slot.asyncInFlight)
+        return MakeSpineError(ErrorCode::InvalidState, StringView("cannot sample command attachment"), 1);
+    // Reuse the unpublished bone array only. No pose version, next tick or mesh is published.
+    // A first visual Advance replaces this scratch state regardless of the sequence it receives.
+    auto& bones = slot.publishedSnapshot.bonePoses;
+    if (!bones.IsEmpty())
+        return Result<void>::Success();
+    if (!bones.Reserve(m_config.maxBonesPerPose))
+        return MakeSpineError(ErrorCode::OutOfMemory, StringView("initial bone cache"), 2);
+    auto buffers = ScratchBuffers(m_config.maxEventBufferPerEval);
+    const auto sample =
+        m_privateRuntime->StepAndEvaluate(slot.privateInstance, 0.0f, slot.boundAsset.coordMapping, {}, buffers);
+    if (sample.IsErr())
+        return sample.GetError();
+    const uint32_t count = sample.Value().bonePoseCount;
+    const auto events = sample.Value().eventCount;
+    if (count > buffers.bonePoses.Size() || events > buffers.events.Size()) {
+        slot.isolatedAfterError = true;
+        return MakeSpineError(ErrorCode::BufferTooSmall, StringView("initial attachment output overflow"), count);
+    }
+    // AnimationState::apply may visit time-zero keys even with update(0). Keep those
+    // events after SetAnimation's Start and before the first positive step's notifications.
+    // Only the normal visual Advance dispatches the queue.
+    const auto queued = AppendBackendEvents(slot, {buffers.events.Data(), events}, slot.pendingEvents);
+    if (queued.IsErr()) {
+        slot.isolatedAfterError = true;
+        return queued;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& b = buffers.bonePoses[i];
+        (void)bones.TryPushBack(SpineBonePose{b.boneKey, b.skeletonAffine, b.active});
+    }
+    ++m_diagnostics.totalPoseEvaluations;
+    m_diagnostics.totalBonesEvaluated += count;
+    return Result<void>::Success();
+}
+
+Result<Transform2D> SpineBridge2D::ResolveAttachment(SpineInstanceHandle handle, uint32_t bindingId,
+                                                    const Transform2D& hostToTarget,
+                                                    uint32_t currentHostGeneration, bool allowInitial) noexcept {
     InstanceSlot* slot = ResolveInstance(handle);
     if (slot == nullptr) {
         return Result<Transform2D>::Failure(
             MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
     }
-    const AssetSlot* asset = FindAsset(slot->assetGuid);
-    if (asset == nullptr) {
+    const AssetBinding& asset = slot->boundAsset;
+    if (!asset.privateHandle.IsValid()) {
         return Result<Transform2D>::Failure(MakeSpineError(ErrorCode::MissingDependency, StringView("asset missing"), 2));
     }
 
@@ -1315,7 +1399,7 @@ Result<Transform2D> SpineBridge2D::EvaluateBoneAttachment(SpineInstanceHandle ha
     }
 
     const SpineAttachmentBinding& binding = slot->boneAttachments[found];
-    if (currentHostGeneration != binding.hostGeneration) {
+    if (currentHostGeneration != binding.hostGeneration || slot->hostGeneration != binding.hostGeneration) {
         if (binding.hostLostPolicy == SpineHostLostPolicy::FreezeLastConfirmed &&
             slot->hasConfirmedAttachmentMatrix[found]) {
             return Result<Transform2D>::Success(slot->lastConfirmedAttachmentMatrices[found]);
@@ -1325,8 +1409,11 @@ Result<Transform2D> SpineBridge2D::EvaluateBoneAttachment(SpineInstanceHandle ha
     }
 
     if (!slot->hasPublishedSnapshot) {
-        return Result<Transform2D>::Failure(
-            MakeSpineError(ErrorCode::InvalidState, StringView("instance has no published pose snapshot"), bindingId));
+        if (!allowInitial)
+            return MakeSpineError(ErrorCode::InvalidState, StringView("instance has no published pose snapshot"), bindingId);
+        const auto primed = CacheInitialBones(*slot);
+        if (primed.IsErr())
+            return primed.GetError();
     }
 
     const SpineBonePose* foundBone = nullptr;
@@ -1341,7 +1428,7 @@ Result<Transform2D> SpineBridge2D::EvaluateBoneAttachment(SpineInstanceHandle ha
             MakeSpineError(ErrorCode::NotFound, StringView("boneKey not found in published pose"), binding.boneKey));
     }
 
-    const Transform2D spineToNova = asset->coordMapping.ToTransform2D();
+    const Transform2D spineToNova = asset.coordMapping.ToTransform2D();
     const Result<Transform2D> res = ComputeBoneAttachmentMatrix(
         hostToTarget, spineToNova, foundBone->skeletonTransform, binding.localOffset, binding.inheritMask);
     if (res.IsOk()) {
@@ -1349,6 +1436,22 @@ Result<Transform2D> SpineBridge2D::EvaluateBoneAttachment(SpineInstanceHandle ha
         slot->hasConfirmedAttachmentMatrix[found] = true;
     }
     return res;
+}
+
+bool SpineBridge2D::HasSlotKey(SpineInstanceHandle handle, uint32_t slotKey) const noexcept {
+    const auto* slot = ResolveInstance(handle);
+    return slot && m_privateRuntime && m_privateRuntime->HasSlotKey(slot->privateInstance, slotKey);
+}
+
+bool SpineBridge2D::HasSlotInterleave(SpineInstanceHandle handle, uint32_t slotKey) const noexcept {
+    const auto* slot = ResolveInstance(handle);
+    if (slot) {
+        for (uint32_t i = 0u; i < slot->interleaveBindingCount; ++i) {
+            if (slot->interleaveBindings[i].slotKey == slotKey)
+                return true;
+        }
+    }
+    return false;
 }
 
 Result<void> SpineBridge2D::BindSlotInterleave(SpineInstanceHandle handle,
@@ -1360,6 +1463,10 @@ Result<void> SpineBridge2D::BindSlotInterleave(SpineInstanceHandle handle,
     if (binding.bindingId == 0u || binding.slotKey == 0u) {
         return Result<void>::Failure(
             MakeSpineError(ErrorCode::InvalidArgument, StringView("bindingId and slotKey must be non-zero"), 2));
+    }
+    if (!HasSlotKey(handle, binding.slotKey)) {
+        return Result<void>::Failure(MakeSpineError(
+            ErrorCode::NotFound, StringView("missing or ambiguous Spine interleave slot"), binding.slotKey));
     }
     if (binding.inheritSkeletonClip) {
         return Result<void>::Failure(MakeSpineError(
@@ -1533,7 +1640,6 @@ Result<void> SpineBridge2D::FlushDeferredCommandsForInstance(InstanceSlot& slot)
 }
 
 Result<void> SpineBridge2D::ConvertBackendOutputToSnapshot(
-    const AssetSlot& asset,
     const InstanceSlot& inst,
     uint64_t advanceSeq,
     uint64_t nextPoseVersion,
@@ -1563,6 +1669,7 @@ Result<void> SpineBridge2D::ConvertBackendOutputToSnapshot(
     outSnapshot.advanceSeq = advanceSeq;
     outSnapshot.poseVersion = nextPoseVersion;
     outSnapshot.skinVersion = inst.skinVersion;
+    const AssetBinding& asset = inst.boundAsset;
     outSnapshot.assetVersion = asset.assetVersion;
     outSnapshot.assetGuid = asset.assetGuid;
     outSnapshot.instance = SpineInstanceHandle{inst.session, inst.worldKey,
@@ -1694,8 +1801,8 @@ Result<void> SpineBridge2D::AdvanceInstance(SpineInstanceHandle handle,
         return Result<void>::Success();
     }
 
-    const AssetSlot* asset = FindAsset(slot->assetGuid);
-    if (asset == nullptr) {
+    const AssetBinding& asset = slot->boundAsset;
+    if (!asset.privateHandle.IsValid()) {
         return Result<void>::Failure(MakeSpineError(ErrorCode::MissingDependency, StringView("Spine asset missing"), 6));
     }
 
@@ -1715,16 +1822,10 @@ Result<void> SpineBridge2D::AdvanceInstance(SpineInstanceHandle handle,
             ? eventCapacityOverride
             : m_config.maxEventBufferPerEval;
 
-    nova::spine::SpineEvaluationBuffers buffers{};
-    buffers.vertices = Span<nova::spine::SpineVertex20B>(m_scratchVertices.Data(), m_config.maxVerticesPerPose);
-    buffers.darkColors = Span<nova::spine::SpineDarkColor4B>(m_scratchDarkColors.Data(), m_config.maxVerticesPerPose);
-    buffers.indices = Span<uint16_t>(m_scratchIndices.Data(), m_config.maxIndicesPerPose);
-    buffers.segments = Span<nova::spine::SpineMeshSegment>(m_scratchSegments.Data(), m_config.maxSegmentsPerPose);
-    buffers.bonePoses = Span<nova::spine::SpineBonePose>(m_scratchBones.Data(), m_config.maxBonesPerPose);
-    buffers.events = Span<nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), effectiveEventCap);
+    auto buffers = ScratchBuffers(effectiveEventCap);
 
     const Result<nova::spine::SpineEvaluationOutput> evalRes = m_privateRuntime->StepAndEvaluate(
-        slot->privateInstance, effectiveDelta, asset->coordMapping,
+        slot->privateInstance, effectiveDelta, asset.coordMapping,
         Span<const nova::spine::SpineSlotBoundaryRule>(rules.Data(), ruleCount), buffers);
     if (evalRes.IsErr()) {
         // Keep last published snapshot intact on any error (clip overflow, BufferTooSmall, etc.)!
@@ -1736,13 +1837,12 @@ Result<void> SpineBridge2D::AdvanceInstance(SpineInstanceHandle handle,
     SpineFrameSnapshot candidateSnapshot(m_allocator);
     const uint64_t nextPoseVersion = slot->poseVersion + 1u;
     const Result<void> convRes = ConvertBackendOutputToSnapshot(
-        *asset, *slot, advanceSeq, nextPoseVersion, out,
+        *slot, advanceSeq, nextPoseVersion, out,
         Span<const nova::spine::SpineVertex20B>(m_scratchVertices.Data(), out.vertexCount),
         Span<const nova::spine::SpineDarkColor4B>(m_scratchDarkColors.Data(), out.darkColorCount),
         Span<const uint16_t>(m_scratchIndices.Data(), out.indexCount),
         Span<const nova::spine::SpineMeshSegment>(m_scratchSegments.Data(), out.segmentCount),
-        Span<const nova::spine::SpineBonePose>(m_scratchBones.Data(), out.bonePoseCount),
-        candidateSnapshot);
+        Span<const nova::spine::SpineBonePose>(m_scratchBones.Data(), out.bonePoseCount), candidateSnapshot);
     if (convRes.IsErr()) {
         slot->isolatedAfterError = true;
         return convRes;
@@ -1880,8 +1980,8 @@ Result<SpineAsyncEvalJob> SpineBridge2D::PrepareAsyncEvalJob(SpineInstanceHandle
             MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid advanceSeq or deltaSeconds"), 5));
     }
 
-    const AssetSlot* asset = FindAsset(slot->assetGuid);
-    if (asset == nullptr) {
+    const AssetBinding& asset = slot->boundAsset;
+    if (!asset.privateHandle.IsValid()) {
         return Result<SpineAsyncEvalJob>::Failure(
             MakeSpineError(ErrorCode::MissingDependency, StringView("Spine asset missing"), 6));
     }
@@ -1913,15 +2013,15 @@ Result<SpineAsyncEvalJob> SpineBridge2D::PrepareAsyncEvalJob(SpineInstanceHandle
     job.session = slot->session;
     job.worldKey = slot->worldKey;
     job.instance = handle;
-    job.assetVersion = asset->assetVersion;
-    job.assetGuid = asset->assetGuid;
+    job.assetVersion = asset.assetVersion;
+    job.assetGuid = asset.assetGuid;
     job.advanceSeq = advanceSeq;
     job.requestSeq = requestSeq;
     job.skinVersion = slot->skinVersion;
     job.privateInstance = slot->privateInstance;
     job.workingDomain = domainRes.Value();
     job.workingAttachmentAddressTag = addrTag;
-    job.coordinateMapping = asset->coordMapping;
+    job.coordinateMapping = asset.coordMapping;
     BuildBoundaryRules(*slot, job.boundaryRules, job.boundaryRuleCount);
     job.maxVertices = m_config.maxVerticesPerPose;
     job.maxIndices = m_config.maxIndicesPerPose;
@@ -2094,9 +2194,7 @@ Result<void> SpineBridge2D::ExecuteAsyncEvalJob(const SpineAsyncEvalJob& job,
         dst.sourceOrder = src.sourceOrder;
         dst.intValue = src.intValue;
         dst.floatValue = src.floatValue;
-        const uint32_t copyLen = src.stringLen < (kMaxEventTextBytes - 1u) ? src.stringLen : (kMaxEventTextBytes - 1u);
-        dst.stringValue.Assign(StringView(src.stringBytes, copyLen));
-        dst.eventName.Assign(StringView(src.stringBytes, copyLen));
+        CopyEventText(src, dst);
         (void)outResult.events.TryPushBack(dst);
     }
 
@@ -2130,8 +2228,8 @@ Result<bool> SpineBridge2D::CommitAsyncEvalResult(SpineAsyncEvalResult&& result)
     slot->asyncInFlight = false;
     slot->inFlightRequestSeq = 0u;
 
-    const AssetSlot* asset = FindAsset(slot->assetGuid);
-    if (asset == nullptr || asset->assetVersion != result.assetVersion) {
+    const AssetBinding& asset = slot->boundAsset;
+    if (asset.assetGuid != result.assetGuid || asset.assetVersion != result.assetVersion) {
         ++m_diagnostics.staleAsyncResultsDropped;
         return Result<bool>::Success(false);
     }
@@ -2168,13 +2266,13 @@ Result<bool> SpineBridge2D::CommitAsyncEvalResult(SpineAsyncEvalResult&& result)
                 ErrorCode::UnsupportedPlatform, StringView("async commit segment requests unsupported Screen blend"),
                 static_cast<uint32_t>(i)));
         }
-        if (seg.pageIndex >= asset->pageCount) {
+        if (seg.pageIndex >= asset.pageCount) {
             return Result<bool>::Failure(
                 MakeSpineError(ErrorCode::MissingDependency, StringView("async segment page out of range"),
                                static_cast<uint32_t>(i)));
         }
-        seg.pageTextureGuid = asset->pageTextureGuids[seg.pageIndex];
-        seg.pageTextureHandle = asset->pageTextureHandles[seg.pageIndex];
+        seg.pageTextureGuid = asset.pageTextureGuids[seg.pageIndex];
+        seg.pageTextureHandle = asset.pageTextureHandles[seg.pageIndex];
     }
     for (size_t i = 0u; i < result.orderedEntries.Size(); ++i) {
         SpineOrderedEntry& entry = result.orderedEntries[i];

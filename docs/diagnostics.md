@@ -67,11 +67,23 @@
 
 ## 6. 领域 23 的正式游戏验收
 
-**现状**　[DIAG-01 至 DIAG-06](../tests/diagnostics/evidence.md)覆盖 10K 线开销与模拟延迟读回。[SUST-04](../tests/sust04_crash_diag/evidence.md) 的 WASM 重启试验使用 Node 文件系统。当前 [Runtime2D](../engine/runtime_2d/runtime_app.cpp) 用 `state.simTick * 16` 限流、用内核 tick 填帧号。`BeginSession` 传入固定会话 1 和 `gameId`。首错缓冲仅重置，标记只保存在内存。[交付总表](engineering/PRODUCTION_READINESS.md) 维持 L2，正式 Web 重载、硬件 GPU 读回和发行成本均待验。
+**现状**　[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 在正式启动时验证构建与会话身份，按单调时钟限流，单列呈现帧、模拟步和世界。世界回滚失败时先锁存现场再写日志。首错中的 `memoryTrusted=false` 表示当前全局记账不可采信，保留的历史高水位不能当作当前峰值。Web 宿主管理跨重启记录。既有 [DIAG-01 至 DIAG-06](../tests/diagnostics/evidence.md) 覆盖 10K 线开销与模拟延迟读回，[SUST-04](../tests/sust04_crash_diag/evidence.md) 的 WASM 重启试验使用 Node 文件系统。各平台实际验证程度以[交付总表](engineering/PRODUCTION_READINESS.md)为准。
+
+### C23 的开发档帧记录
+
+[运行时接口](../engine/runtime_2d/runtime_app.hpp)与[帧采样器](../engine/diagnostics/telemetry.hpp)仅在 `NOVA_DIAG_ENABLE_HEAVY_TRACE` 开启时提供相应开发能力。按 [RFC-0019](rfc/0019-runtime-transactions.md) 重建引擎、调用方与工具。每个实例在运行线程使用自己的采样器，`DevFrameProfiler()` 返回的借用指针仅在当前初始化到关闭之间有效。运行时关闭后仍需保留的观察结果用 `InspectDevSceneJson()` 复制到宿主提供的分配器，调用方须保证分配器的寿命。
+
+- `AdvanceFrame` 进入内核后按尝试序号记录传入的帧间隔、内核耗时、固定模拟、提取、渲染调用和提交步数。同帧多次模拟合计耗时。跳过的阶段、无有效单调时钟和倒退时钟报告缺测。呈现帧号仅在实际产生新输出时有效，直接调用 `RenderFrame` 或 `StepFixedTicks` 不会产生完整内核帧记录。
+- 同一引擎映像内，独立采样器与各运行时实例共享单调递增的 64 位尝试号。宿主保存完整的原始帧身份。并行实例可能导致尝试号不连续，不能按差值推算呈现次数或采样数量。尝试号耗尽时停止记录新帧，保留最后记录及已提交的读回，并拒绝新查询。跨引擎映像或卸载模块之前，宿主须排空或取消待回调的查询。
+- 每次尝试最多成功登记 64 个不同的 GPU 查询号，同时在途上限为 64。查询号仍在途或本次尝试已用过时，重复登记返回 `AlreadyExists`，跨队列也一样。超出任一容量返回 `OutOfCapacity`，拒绝不会占用查询槽。原查询结束后才可在后续尝试中复用其编号，设备丢失会取消在途查询。
+- 运行线程在有硬件查询的成功呈现后记录 `Latest()` 返回的身份，并用 `SubmitGpuPass` 登记查询号、固定 Pass 名与队列号。异步结果到达后以原身份调用 `CompleteGpuPass`。设备丢失时清理在途查询，换代后的同号查询拒绝旧读回。未接入的后端显示 `UnsupportedBackend`。调用方不得以 CPU 耗时、截图等待时间或没有帧号的硬件计数替代。
+- [Windows 开发壳](../shells/windows_dx12/windows_frame_timing.hpp) 以最后提交的令牌登记 `D3D12.Direct`。在后续呈现时检查[原命令槽的围栏](../engine/rendering/rhi/backends/d3d12/d3d12_timestamps.inc)，槽已复用则标记 `Dropped`。时间范围为该命令列表内的 `Record`，不计前置上传、额外命令列表、重绘和显示等待。独立[硬件用例](../tests/rhi_d3d12/test_d3d12.cpp)检查回读、过期、丢设备和换代。
+- 开启 `EnableDevObservation` 后，Probe 从实际世界读取实体与时钟。检查 `entitiesComplete` 后再使用实体列表。`diagnostics.metrics.cpuFrame` 标明最近的内核帧，`gpuSubmission` 标明最新完成的 GPU Pass 所属原帧，两者可能分属不同世界。单个 `gpu.pass_ms` 不可用作整帧 GPU 时间。
+- [运行时集成用例](../tests/diagnostics/test_frame_probe.cpp)使用 NullDevice、可控时钟与合成延迟查询，覆盖真实运行时到 Probe 的数据传递。硬件计时、设备长稳、正式 Web 重启与发行成本需要按下列条件另验。
 
 ### 23 实施决定
 
-沿用 [SUST-04](../specs/009-industrial/work.md) 和 DIAG-01 至 DIAG-06。以下为待接入的顺序和复核条件。涉及 Web 壳与运行时边界的字段需同步生成、编译和验收，先记录接口兼容影响，避免单侧更改调用约定。
+沿用 [SUST-04](../specs/009-industrial/work.md) 和 DIAG-01 至 DIAG-06。以下为接入顺序和复核条件。涉及 Web 壳与运行时边界的字段需同步生成、编译和验收，先记录接口兼容影响，避免单侧更改调用约定。
 
 1. **从清单传递构建身份。** [导出器](../tools/project_builder/nova_builder/pipeline.py) 已生成 `build-manifest.json`。[Web 宿主](../templates/web/runtime2d_host.js.tmpl) 在 `bootWebHost` 核对模板、清单、bootstrap 与实际 WASM 等必需文件摘要，通过后将清单的 `buildId` 经 [nova_r2d_init](../templates/web/runtime2d_main.cpp.tmpl) 和 [ProjectConfig](../engine/runtime_2d/runtime2d_types.hpp) 传到 `Runtime2DApp::Initialize`。初始化时复制到会话自有存储，禁止保留临时 JS 传入的指针。缺失、含 NUL、超过 63 字节或与模板不一致时在开始游戏前报错，不截断或回退到游戏名。离线按清单 SHA-256、WASM SHA-256 与构建号匹配符号，避免同名游戏或相同构建号混淆。
 2. **每次启动只开一次会话。** 宿主为正式实例分配非零、与同源存量记录不冲突的 64 位会话号，跨 JS/WASM 用两个 32 位值无损传递。以游戏、原制品摘要和会话号为键，隔离并行标签页。先确认旧会话已结束或失去持有者，不能把仍活动的页面计为中断。每次新启动重置日志和首错，调用一次 `BeginSession`。切关、重开一局、暂停恢复、热更和 WebGL 上下文重建沿用当前会话。构建探针不得写正式记录。诊断元数据不得改变玩法指纹或回放结果。

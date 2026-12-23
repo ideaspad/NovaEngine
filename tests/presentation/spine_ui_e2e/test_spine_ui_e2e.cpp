@@ -321,12 +321,14 @@ public:
         uint32_t evalCalls = 0u;
         uint32_t releaseCalls = 0u;
         uint32_t lastExtractedSpanCount = 0u;
+        uint32_t lastDirectMeshCount = 0u;
         uint32_t lastDarkTintCount = 0u;
         uint32_t lastClippedSegmentCount = 0u;
         ColorPremulF lastObservedDarkColor{};
     };
 
-    explicit LiveSpine42SlotAdapter(SpineBridge2D* bridge) noexcept : m_bridge(bridge) {}
+    LiveSpine42SlotAdapter(SpineBridge2D* bridge, AllocatorContext allocator) noexcept
+        : m_bridge(bridge), m_allocator(allocator) {}
 
     bool BindActor(uint64_t worldKey, uint64_t sourceInstanceId, SpineInstanceHandle handle,
                    bool preEvaluated = false) noexcept {
@@ -450,6 +452,59 @@ public:
         return Result<uint32_t>::Success(written);
     }
 
+    // The legacy span observations above remain independent of the actual triangles submitted
+    // to Graphics2D. This fixture uses synthetic page handles and checks commands, not GPU pixels.
+    Result<void> SubmitDirect(uint64_t worldKey, uint64_t sourceInstanceId, uint32_t poseSequence,
+                              const Transform2D& sourceToPhysical, float opacity,
+                              render::Graphics2D& graphics) noexcept override {
+        ActorEntry* actor = FindMut(worldKey, sourceInstanceId);
+        if (!actor || !m_bridge)
+            return Error{ErrorCode::NotFound, StringView("e2e_spine_adapter"), StringView("actor not found"), 0u};
+        actor->lastDirectMeshCount = 0u;
+        SpineViewportExtractParams params{};
+        params.hostToTarget = sourceToPhysical;
+        params.parentOpacity = opacity;
+        SpineViewportDrawList draw(m_allocator);
+        const auto extract = m_bridge->ExtractForViewport(actor->spineHandle, params, draw);
+        if (extract.IsErr())
+            return extract.GetError();
+        if (poseSequence != 0u && poseSequence != draw.sourcePoseVersion)
+            return Error{ErrorCode::StaleLease, StringView("e2e_spine_adapter"), StringView("stale pose"), 0u};
+
+        const size_t itemCount = graphics.Items().Size();
+        const auto before = graphics.CaptureWatermark();
+        for (const auto& chunk : draw.meshChunks.AsSpan()) {
+            if (!chunk.vertexCount || !chunk.indexCount)
+                continue;
+            auto* indices = draw.indices.Data() + chunk.firstIndex;
+            for (uint32_t i = 0u; i < chunk.indexCount; ++i) {
+                const uint32_t idx = indices[i];
+                if (idx < chunk.firstVertex || idx - chunk.firstVertex >= chunk.vertexCount) {
+                    graphics.RollbackToWatermark(before);
+                    return Error{ErrorCode::InvalidArgument, StringView("e2e_spine_adapter"),
+                                 StringView("index outside chunk"), i};
+                }
+                indices[i] = static_cast<uint16_t>(idx - chunk.firstVertex);
+            }
+            render::Mesh2DData mesh{};
+            mesh.vertices = {draw.vertices.Data() + chunk.firstVertex, chunk.vertexCount};
+            mesh.indices16 = {indices, chunk.indexCount};
+            mesh.indexFormat = rhi::IndexFormat::Uint16;
+            mesh.texture = chunk.textureHandle;
+            mesh.transform = Mat3::Identity();
+            mesh.blendMode = static_cast<uint8_t>(chunk.blendMode == SpineBlendMode::Additive
+                                                      ? render::BlendMode2D::Additive
+                                                      : render::BlendMode2D::PremultipliedAlpha);
+            const auto submitted = graphics.DrawMesh(mesh);
+            if (submitted.IsErr()) {
+                graphics.RollbackToWatermark(before);
+                return submitted.GetError();
+            }
+        }
+        actor->lastDirectMeshCount = static_cast<uint32_t>(graphics.Items().Size() - itemCount);
+        return {};
+    }
+
     void ReleaseSubscription(uint64_t worldKey, uint64_t sourceInstanceId,
                              SlotOwnership ownership) noexcept override {
         ActorEntry* e = FindMut(worldKey, sourceInstanceId);
@@ -485,6 +540,7 @@ private:
     }
 
     SpineBridge2D* m_bridge = nullptr;
+    AllocatorContext m_allocator{};
     FixedArray<ActorEntry, kMaxActors> m_actors{};
 };
 
@@ -790,7 +846,7 @@ void TestE2E01_OfficialSpine42SequenceDarkTintClippingMultiWindow() noexcept {
     scfg.initialWorldKey = kWorldKey;
     CHECK(kUnit, stack.Initialize(scfg).IsOk());
 
-    LiveSpine42SlotAdapter adapter(&spineBridge);
+    LiveSpine42SlotAdapter adapter(&spineBridge, alloc);
     CHECK(kUnit, adapter.BindActor(kWorldKey, 1001u, heroA, true));
     CHECK(kUnit, adapter.BindActor(kWorldKey, 1002u, heroB, true));
 
@@ -862,6 +918,7 @@ void TestE2E01_OfficialSpine42SequenceDarkTintClippingMultiWindow() noexcept {
     const LiveSpine42SlotAdapter::ActorEntry* actB = adapter.GetActor(kWorldKey, 1002u);
     CHECK(kUnit, actA != nullptr && actA->lastDarkTintCount >= 3u && actA->lastClippedSegmentCount >= 2u);
     CHECK(kUnit, actB != nullptr && actB->lastDarkTintCount >= 3u && actB->lastClippedSegmentCount >= 2u);
+    CHECK(kUnit, actA && actA->lastDirectMeshCount > 0u && actB && actB->lastDirectMeshCount > 0u);
     CHECK(kUnit, ApproxEq(actA->lastObservedDarkColor.r, 51.0f / 255.0f, 1e-3f) &&
                      ApproxEq(actA->lastObservedDarkColor.g, 26.0f / 255.0f, 1e-3f) &&
                      ApproxEq(actA->lastObservedDarkColor.b, 0.0f, 1e-3f));
@@ -952,7 +1009,7 @@ void TestE2E02_CjkScrollboxGroupAlphaWorldPausedZeroGlow() noexcept {
     uDesc.clockDomain = SpineClockDomain::UiUnscaled;
     const SpineInstanceHandle uiHero = spineBridge.CreateInstance(uDesc).Value();
 
-    LiveSpine42SlotAdapter adapter(&spineBridge);
+    LiveSpine42SlotAdapter adapter(&spineBridge, alloc);
     CHECK(kUnit, adapter.BindActor(kWorldKey, 2001u, worldHero));
     CHECK(kUnit, adapter.BindActor(kWorldKey, 2002u, uiHero));
 
@@ -1245,7 +1302,7 @@ void TestE2E03_FailuresStaleTicketsFirstClickAndDeviceRecovery() noexcept {
     instDesc.clockDomain = SpineClockDomain::UiUnscaled;
     const SpineInstanceHandle uiHero1 = spineBridge.CreateInstance(instDesc).Value();
 
-    LiveSpine42SlotAdapter adapter(&spineBridge);
+    LiveSpine42SlotAdapter adapter(&spineBridge, alloc);
     CHECK(kUnit, adapter.BindActor(kWorldKey, 3001u, worldHero));
     CHECK(kUnit, adapter.BindActor(kWorldKey, 3002u, uiHero1));
 
@@ -1577,7 +1634,7 @@ void TestE2E04_Td022InFrameCollisionAnd220CycleSpineUiStress() noexcept {
     const SpineInstanceHandle hudHero = spineBridge.CreateInstance(hudSpineDesc).Value();
     CHECK(kUnit, spineBridge.SetAnimation(hudHero, 0u, kAnimSequenceCycle, true).IsOk());
 
-    LiveSpine42SlotAdapter adapter(&spineBridge);
+    LiveSpine42SlotAdapter adapter(&spineBridge, alloc);
     CHECK(kUnit, adapter.BindActor(kWorldKey, 4001u, hudHero));
 
     rhi::DeviceDesc ddesc{};

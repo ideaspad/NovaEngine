@@ -15,8 +15,17 @@ import re
 import stat
 import sys
 
-from nova_builder.manifest import validate_manifest
-from nova_builder.pipeline import PipelineError, _resolve_api_schema_and_gate
+# Resolve the CLI helpers from the same checkout even in Python safe-path mode.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from nova_builder.baker_bridge import _NPAC_HEADER, _NPAC_RECORD
+from nova_builder.enhanced_profile import EnhancedProfileError, resolve_presentation_profile
+from nova_builder.manifest import canonical_json_bytes, validate_manifest
+from nova_builder.pipeline import (
+    PipelineError, _compute_template_fingerprint, _project_build_id, _resolve_api_schema_and_gate,
+    _resolve_web_simulation_mode,
+)
 
 
 TARGETS = {
@@ -117,7 +126,128 @@ def identity(label, manifest, bootstrap, project, source, api):
     return {name: value for name, value in expected.items() if name != entry}
 
 
-def check_assets(manifest, bootstrap, project, expected, artifacts):
+def verify_build_id(manifest, project, source, templates):
+    """A valid old package may reference every source file but a different project catalog."""
+    target = manifest["target"]
+    template_digest = _compute_template_fingerprint(templates, target)
+    require(template_digest, f"missing templates for {target}")
+    shader_sources = {}
+    for item in project.get("shaderPasses") or []:
+        for role in ("vertex", "fragment"):
+            stage = item.get(role)
+            if isinstance(stage, list) and len(stage) == 3 and stage[1] in source:
+                shader_sources[stage[1]] = source[stage[1]]
+    identity_fields = ("toolchainLockSha256", "toolchainTarget")
+    expected = _project_build_id(
+        project_cfg=project, project_name=project["projectName"], game_id=project["gameId"],
+        target=target, profile=manifest["profile"], policy=manifest["capabilityTable"],
+        toolchain_identity={key: manifest[key] for key in identity_fields if key in manifest},
+        compile_native=manifest["delivery"]["compiled"], native_inputs="nativePackageSha256" in manifest,
+        template_digest=template_digest, shader_source_fingerprints=shader_sources,
+        runtime_mode=project["runtimeMode"],
+        web_script_profile=manifest["delivery"].get("webScriptProfile", "interpreter"),
+        schema_hash=hashlib.sha256(canonical_json_bytes(project.get("schema", {"assetSchema": 1}))).hexdigest(),
+        api_schema_sha256=manifest["apiSchemaSha256"], feature_hash=manifest["featureHash"],
+        source_fingerprints={key: source[key] for key in project["requiredProjectFiles"]},
+        async_levels=project.get("runtime2d", {}).get("asyncLevelLoading", False),
+        web_simulation_mode=_resolve_web_simulation_mode(project),
+    )
+    require(manifest["buildId"] == expected, "project, template or build inputs mismatch")
+
+
+def common_presentation(root, manifest, bootstrap, project, expected, artifacts, engine):
+    """Validate signed platform fields before comparing the target-independent values."""
+    profile = bootstrap.get("presentationProfile")
+    catalog = bootstrap.get("presentationCatalog")
+    common = {}
+    for field in ("presentationProfile", "presentationCatalog"):
+        require(manifest.get(field) == bootstrap.get(field), f"mismatched {field}")
+    if profile is not None or project.get("presentationProfile") is not None:
+        try:
+            resolved = resolve_presentation_profile(
+                project, target=manifest["target"], profile_name=manifest["profile"],
+                gpu_backend=manifest["capabilityTable"]["gpuBackend"], enabled_modules=manifest["enabledModules"],
+                third_party_licenses=manifest["thirdPartyLicenses"], engine_root=engine)
+        except EnhancedProfileError as error:
+            raise ValueError(f"invalid presentation profile: {error}") from error
+        require(isinstance(profile, dict) and fingerprint(profile) == fingerprint(resolved),
+                "presentation profile mismatch")
+        platform = {"target", "profile", "gpuBackend", "summarySha256"}
+        common["presentationProfile"] = {k: v for k, v in profile.items() if k not in platform}
+
+    source = project.get("presentationCatalog")
+    if catalog is None:
+        require(not source or source.get("enabled") is False, "missing presentation catalog")
+        return common, set()
+    require(isinstance(source, dict) and source.get("enabled", True) is True, "unexpected catalog")
+    backend = manifest["capabilityTable"]["gpuBackend"]
+    require(catalog["profile"] == manifest["target"] + "_" + backend.lower(), "catalog profile mismatch")
+    for field in ("manifest", "catalog", "payload"):
+        require(artifacts[catalog[field + "Path"]] == catalog[field + "Sha256"], "catalog artifact mismatch")
+    info = read(root / catalog["manifestPath"])
+    require(info["profile"] == catalog["profile"] and info["buildId"] == catalog["buildId"],
+            "catalog identity mismatch")
+    # The signed sidecar repeats the backend profile. Compare all other contents of that file.
+    common["presentationCatalog"] = {k: v for k, v in catalog.items() if k != "profile"}
+    common["presentationCatalog"]["manifestSha256"] = fingerprint({k: v for k, v in info.items() if k != "profile"})
+    only = spine_sources(root, catalog, info, source, expected, manifest["cookedBundle"]["assets"], artifacts)
+    return common, only
+
+
+def spine_sources(root, catalog, info, source, expected, cooked, artifacts):
+    """Only a verified Spine binary may be present as cooked data without a loose delivery asset."""
+    assets = source.get("assets", [])
+    require(len({x["path"] for x in assets}) == len(assets), "duplicate presentation path")
+    require(all(x["path"] in expected for x in assets), "unknown presentation path")
+    guids = [x["guid"].lower() for x in assets if x.get("guid")]
+    require(len(set(guids)) == len(guids), "duplicate presentation GUID")
+    declared = {x["guid"].lower(): x for x in assets if x["kind"] == "Spine"}
+    rows = info["records"]
+    require(len(declared) == sum(x["kind"] == 8 for x in rows), "Spine count mismatch")
+    if not declared:
+        return set()
+    require(catalog["spineEnabled"] is True and source.get("allowSpine", True) is True, "Spine disabled")
+    binary = (root / catalog["catalogPath"]).read_bytes()
+    payload = (root / catalog["payloadPath"]).read_bytes()
+    # verify_signature already ran the baker bridge's NPAC structural and digest checks.
+    count = _NPAC_HEADER.unpack_from(binary)[4]
+    require(count == len(rows), "NPAC record count mismatch")
+    records = [_NPAC_RECORD.unpack_from(binary, _NPAC_HEADER.size + i * _NPAC_RECORD.size) for i in range(count)]
+    edges = _NPAC_HEADER.size + count * _NPAC_RECORD.size
+    only = set()
+    for row, record in zip(rows, records, strict=True):
+        guid, variant, kind, body, version, start, size, first, n, _, checksum = record
+        key = f"{guid:016x}"
+        require((key, variant, kind, body, version, start, size, checksum.hex()) ==
+                (row["guid"], row["variant"], row["kind"], row["bodyVersion"], row["contentVersion"],
+                 row["payloadOffset"], row["payloadBytes"], row["sha256"]), "NPAC record mismatch")
+        if kind != 8:
+            continue
+        require(key in declared, "Spine GUID mismatch")
+        asset = declared[key]
+        path = asset["path"]
+        require(path.lower().endswith(".spn1") and path not in only, "invalid Spine source")
+        refs = []
+        for i in range(first, first + n):
+            index = int.from_bytes(binary[edges + i * 4:edges + i * 4 + 4], "little")
+            child = records[index]
+            refs.append({"guid": f"{child[0]:016x}", "variant": child[1]})
+        require(refs == row["dependencies"] and sorted(x["guid"] for x in refs)
+                == sorted(value.lower() for value in asset.get("dependencies", [])), "Spine dependency mismatch")
+        raw = [x for x in cooked if x["sourcePath"] == path]
+        require(len(raw) == 1 and raw[0]["type"] == "Blob" and raw[0]["format"] == "RAW"
+                and raw[0]["sha256"] == artifacts[raw[0]["cookedPath"]] == expected[path], "Spine cooked mismatch")
+        blob = (root / raw[0]["cookedPath"]).read_bytes()
+        span = payload[start:start + size]
+        require(blob.startswith(b"SPN1") and raw[0]["size"] == len(blob)
+                and hashlib.sha256(blob).hexdigest() == expected[path]
+                and span == b"NBL1" + blob and hashlib.sha256(span).digest() == checksum,
+                "Spine payload mismatch")
+        only.add(path)
+    return only
+
+
+def check_assets(manifest, bootstrap, project, expected, artifacts, catalog_only=()):
     names = {"zh-Hans": "localeZhHans", "zh-Hant": "localeZhHant", "en-US": "localeEnUs"}
     locales = {names.get(code, "locale:" + code): path for code, path in project["locales"].items()}
     assets = bootstrap["deliveryAssets"]
@@ -128,7 +258,7 @@ def check_assets(manifest, bootstrap, project, expected, artifacts):
         require(source in expected and expected[source] == asset["sha256"] == artifacts[asset["path"]],
                 f"delivery mismatch: {role}")
         covered.add(source)
-    require(covered == expected.keys(), "missing asset")
+    require(covered.isdisjoint(catalog_only) and covered.union(catalog_only) == expected.keys(), "missing asset")
     cooked = manifest["cookedBundle"]
     profile = manifest["target"] + "_" + manifest["capabilityTable"]["gpuBackend"].lower()
     require(cooked["profile"] == profile and all(cooked[k] == v for k, v in bootstrap["cookedBundle"].items()),
@@ -173,7 +303,7 @@ def generated(root, label, manifest, artifacts):
             "native descriptor mismatch")
 
 
-def audit(label, root, key, stage, project, source, api, **versions):
+def audit(label, root, key, stage, project, source, api, engine, templates=None, **versions):
     actual = files(root)
     manifest = read(root / "build-manifest.json")
     artifacts = {row["path"]: row["sha256"] for row in manifest["artifacts"]}
@@ -186,7 +316,9 @@ def audit(label, root, key, stage, project, source, api, **versions):
     key_hash = verify_signature(root, key, **versions)
     bootstrap = read(root / "content/bootstrap.pak")
     expected = identity(label, manifest, bootstrap, project, source, api)
-    cooked = check_assets(manifest, bootstrap, project, expected, artifacts)
+    common, only = common_presentation(root, manifest, bootstrap, project, expected, artifacts, engine)
+    cooked = check_assets(manifest, bootstrap, project, expected, artifacts, only)
+    verify_build_id(manifest, project, source, templates or engine / "templates")
     parts = subpackages(root, manifest, project, artifacts)
     shader = manifest["prewarmManifest"]
     require(shader == bootstrap["prewarmManifest"] and shader["backendType"] == label
@@ -197,6 +329,7 @@ def audit(label, root, key, stage, project, source, api, **versions):
     # Keep the historical content digest independent of target-specific IDs and paths.
     omit = {"buildId", "profile", "prewarmManifest", "cookedBundle"}
     content = {k: v for k, v in bootstrap.items() if k not in omit}
+    content.update(common)
     content.update(subpackages=parts, normalizedCookedAssets=cooked)
     require(files(root) == actual, f"package changed during review: {label}")
     return {
@@ -226,6 +359,7 @@ def summarize(targets):
 
 
 def compare(args):
+    templates = (getattr(args, "templates", None) or args.engine / "templates").resolve()
     engine = freeze(args.engine, args.engine_inventory)
     source = freeze(args.source, args.inventory)
     project = read(args.source / "nova.project.json")
@@ -245,7 +379,7 @@ def compare(args):
         elif label == "WebGL2":
             key = args.web_key or key
         stage = Path(stages.get(label, root.with_name(root.name + "-gen")))
-        targets[label] = audit(label, root, key, stage, project, source, api, **versions)
+        targets[label] = audit(label, root, key, stage, project, source, api, args.engine, templates, **versions)
     require(engine == freeze(args.engine, args.engine_inventory)
             and source == freeze(args.source, args.inventory), "inputs changed during review")
     return {**summarize(targets), "gameId": project["gameId"], "engineTreeSha256": fingerprint(engine),
@@ -260,6 +394,7 @@ def main(argv=None):
     for label in TARGETS:
         parser.add_argument("--" + ("web" if label == "WebGL2" else label.lower()), dest=label, type=Path)
     parser.add_argument("--generated", action="append", default=[], metavar="BACKEND=DIRECTORY")
+    parser.add_argument("--templates", type=Path, help="Template root used by export (default: ENGINE/templates)")
     parser.add_argument("--web-key", type=Path)
     parser.add_argument("--metal-key", type=Path)
     parser.add_argument("--min-ios", type=lambda value: int(value, 0))

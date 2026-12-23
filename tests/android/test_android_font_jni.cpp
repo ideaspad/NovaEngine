@@ -59,6 +59,8 @@ struct FakeJniState {
     char lastFamilyBytes[512]{};
     jsize lastFamilyLen = 0;
     jint lastCodepoint = 0;
+    jint lastSpacing = 0;
+    jint lastRtl = 0;
     double lastSize = 0.0;
     void* lastBufferAddr = nullptr;
 
@@ -104,8 +106,14 @@ struct FakeJniState {
         return result;
     }
 
-    static jmethodID JNICALL FakeGetStaticMethodID(JNIEnv* e, jclass, const char* name, const char*) {
+    static jmethodID JNICALL FakeGetStaticMethodID(JNIEnv* e, jclass, const char* name, const char* signature) {
         auto* s = From(e);
+        if (!s->failGetStaticMethodID && name && signature) {
+            if (strcmp(name, "glyphRun") == 0 && strcmp(signature, "([B[BZFIILjava/nio/ByteBuffer;[F)I") == 0)
+                return reinterpret_cast<jmethodID>(static_cast<uintptr_t>(0xCA01u));
+            if (strcmp(name, "spacedGlyphRun") == 0 && strcmp(signature, "([B[BZFIIILjava/nio/ByteBuffer;[F)I") == 0)
+                return reinterpret_cast<jmethodID>(static_cast<uintptr_t>(0xCA02u));
+        }
         if (s->failGetStaticMethodID || !name || strcmp(name, "glyph") != 0) {
             s->pendingException = true;
             return nullptr;
@@ -174,14 +182,21 @@ struct FakeJniState {
         return reinterpret_cast<jobject>(s->nextHandle);
     }
 
-    static jint JNICALL FakeCallStaticIntMethodV(JNIEnv* e, jclass, jmethodID, va_list args) {
+    static jint JNICALL FakeCallStaticIntMethodV(JNIEnv* e, jclass, jmethodID method, va_list args) {
         auto* s = From(e);
         ++s->callStaticIntMethodCalls;
         (void)va_arg(args, jbyteArray);
-        s->lastCodepoint = va_arg(args, jint);
+        const auto id = reinterpret_cast<uintptr_t>(method);
+        if (id == 0xCAFEu) {
+            s->lastCodepoint = va_arg(args, jint);
+        } else {
+            (void)va_arg(args, jbyteArray);
+            s->lastRtl = va_arg(args, jint);
+        }
         s->lastSize = va_arg(args, double);
         (void)va_arg(args, jint);
         (void)va_arg(args, jint);
+        s->lastSpacing = id == 0xCA02u ? va_arg(args, jint) : 0;
         jobject buf = va_arg(args, jobject);
         (void)va_arg(args, jfloatArray);
         if (!buf) {
@@ -484,9 +499,56 @@ void TestWhitespaceDoesNotLeakStaleMetrics() {
     EXPECT(jni.activeGlobalRefs == 0, "all global refs freed after whitespace regression test");
 }
 
+void TestRunSpacing() {
+    FakeJniState jni;
+    AndroidFont font;
+    EXPECT(font.Bind(&jni.env, FakeActivityClass()), "font bound");
+    ui::GlyphRasterizeRequest request{};
+    request.family = "sans-serif";
+    request.pixelSize = 18;
+    request.scale = 1.5f;
+    request.codepoint = 65;
+    request.letterSpacingPx = 3;
+    ui::RasterizedGlyphInfo info;
+    EXPECT(!font.RasterizeGlyph(request, {}, info) && info.hostFailed && !jni.callStaticIntMethodCalls,
+           "reject nonzero spacing on scalar before JNI");
+    request.runUtf8 = "ABC";
+    request.runRtl = true;
+    request.letterSpacingPx = -4097;
+    EXPECT(!font.RasterizeGlyph(request, {}, info) && info.hostFailed && !jni.callStaticIntMethodCalls,
+           "reject oversized run spacing before JNI");
+    request.letterSpacingPx = -2;
+    jni.metricsToReturn[5] = -2;
+    EXPECT(font.RasterizeGlyph(request, {}, info) && info.found && info.appliedLetterSpacingPx == -2 &&
+           jni.lastSpacing == -2 && jni.lastRtl == 1 && jni.lastSize == 27.0,
+           "signed physical spacing remains unscaled across RTL call");
+    jni.metricsToReturn[5] = 0;
+    EXPECT(!font.RasterizeGlyph(request, {}, info) && info.hostFailed && !info.found && !info.appliedLetterSpacingPx,
+           "host ignoring requested spacing fails");
+    request.letterSpacingPx = 3;
+    jni.metricsToReturn[5] = 3;
+    jni.metricsToReturn[0] = 0;
+    EXPECT(!font.RasterizeGlyph(request, {}, info) && info.hostFailed && !info.appliedLetterSpacingPx,
+           "collapsed run rejected");
+    jni.metricsToReturn[0] = 16;
+    jni.nextGlyphReturn = -2;
+    EXPECT(!font.RasterizeGlyph(request, {}, info) && info.hostFailed && info.bitmapWidth == 8 &&
+           info.bitmapHeight == 16 && info.appliedLetterSpacingPx == 0, "scratch retry retains dimensions");
+    jni.nextGlyphReturn = 1;
+    EXPECT(font.RasterizeGlyph(request, {}, info) && info.appliedLetterSpacingPx == 3 &&
+           jni.lastSpacing == 3 && !info.hostFailed, "retry succeeds");
+    jni.failGetStaticMethodID = true;
+    EXPECT(!font.RasterizeGlyph(request, {}, info) && info.hostFailed && !jni.pendingException &&
+           jni.localFrameDepth == 0, "missing newer template fails cleanly");
+    jni.failGetStaticMethodID = false;
+    request.letterSpacingPx = 0;
+    EXPECT(font.RasterizeGlyph(request, {}, info) && !info.appliedLetterSpacingPx && !jni.lastSpacing,
+           "zero spacing keeps previous run path");
+}
 } // namespace
 
 int main() {
+    TestRunSpacing();
     TestNormalAndZeroSteadyStateAllocations();
     TestBoundaryFamilyLengthsAndRebind();
     TestFailureAndRecovery();

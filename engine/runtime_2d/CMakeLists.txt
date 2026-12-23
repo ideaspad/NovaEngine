@@ -10,9 +10,9 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     project(NovaRuntime2D LANGUAGES C CXX)
     get_filename_component(NOVA_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
     set(_nova_r2d_standalone ON)
-    set(NOVA_STRICT_WARNINGS ON CACHE BOOL "" FORCE)
-    foreach(component FOUNDATION CAMERA_2D INPUT RHI RENDER_CORE RENDERER_2D ASSET COOK_READER VFX UI KERNEL SCENE PLATFORM LOCALIZATION DIAGNOSTICS REFLECTION RELOAD EXTENSION)
-        set(NOVA_BUILD_${component}_TESTS OFF CACHE BOOL "" FORCE)
+    set(NOVA_STRICT_WARNINGS ON)
+    foreach(component FOUNDATION CAMERA_2D INPUT RHI RENDER_CORE RENDERER_2D ASSET COOK_READER VFX UI KERNEL SCENE PLATFORM LOCALIZATION DIAGNOSTICS REFLECTION RELOAD)
+        set(NOVA_BUILD_${component}_TESTS OFF)
     endforeach()
 
     set(_nova_r2d_saved_src "${CMAKE_SOURCE_DIR}")
@@ -33,14 +33,17 @@ option(NOVA_BUILD_RUNTIME_2D_SHIPPING_PROBE "Build Shipping profile isolation pr
 option(NOVA_BUILD_RUNTIME_2D_GPU_VERIFY "Build hardware GPU verification driver (WebGL2 on Emscripten)" OFF)
 
 if(NOVA_SHIPPING OR NOVA_DIAG_PROFILE_MODE STREQUAL "SHIPPING")
-    set(NOVA_SHIPPING ON CACHE BOOL "Build Shipping profile (strips AI Probe and debug symbols)" FORCE)
-    set(NOVA_DIAG_PROFILE_MODE "SHIPPING" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
-    set(NOVA_RUNTIME_2D_ENABLE_AI_PROBE OFF CACHE BOOL "Inject C24-01 AI Probe development observation inside nova_runtime_2d (Dev only)" FORCE)
+    set(NOVA_SHIPPING ON)
+    set(NOVA_DIAG_PROFILE_MODE "SHIPPING")
+    set(NOVA_RUNTIME_2D_ENABLE_AI_PROBE OFF)
 endif()
 
-set(NOVA_BUILD_COOK_READER_TESTS OFF CACHE BOOL "" FORCE)
-set(NOVA_BUILD_AI_PROBE_TESTS OFF CACHE BOOL "" FORCE)
-set(NOVA_BUILD_SCRIPT_CAPACITY_TESTS OFF CACHE BOOL "" FORCE)
+# Suppress tests only for dependencies added in this directory. Cache entries
+# also belong to the parent and its next configure pass (CMP0077).
+set(NOVA_BUILD_COOK_READER_TESTS OFF)
+set(NOVA_BUILD_AI_PROBE_TESTS OFF)
+set(NOVA_BUILD_SCRIPT_CAPACITY_TESTS OFF)
+set(NOVA_BUILD_EXTENSION_TESTS OFF)
 
 # Ensure required engine targets exist (zero external sample or test coupling).
 set(_nova_r2d_engine_subdirs
@@ -90,9 +93,6 @@ foreach(_entry ${_nova_r2d_presentation_subdirs})
 endforeach()
 
 if(NOVA_RUNTIME_2D_ENABLE_AI_PROBE AND NOT NOVA_SHIPPING)
-    set(NOVA_BUILD_EXTENSION_TESTS OFF CACHE BOOL "" FORCE)
-    set(NOVA_BUILD_SCRIPT_CAPACITY_TESTS OFF CACHE BOOL "" FORCE)
-    set(NOVA_BUILD_AI_PROBE_TESTS OFF CACHE BOOL "" FORCE)
     foreach(_probe_entry "extension:nova_extension" "scripting:nova_scripting" "ai_probe:nova_ai_probe")
         string(REPLACE ":" ";" _parts "${_probe_entry}")
         list(GET _parts 0 _sub)
@@ -112,7 +112,7 @@ if(NOVA_RUNTIME_2D_ENABLE_UI)
         if(NOT RMLUI_SOURCE_DIR OR NOT EXISTS "${RMLUI_SOURCE_DIR}/CMakeLists.txt")
             message(FATAL_ERROR "NOVA_RUNTIME_2D_ENABLE_UI=ON requires RMLUI_SOURCE_DIR (got '${RMLUI_SOURCE_DIR}')")
         endif()
-        set(NOVA_BUILD_UI_TESTS OFF CACHE BOOL "" FORCE)
+        set(NOVA_BUILD_UI_TESTS OFF)
         add_subdirectory("${NOVA_REPO_ROOT}/engine/ui" "${CMAKE_CURRENT_BINARY_DIR}/engine/ui" EXCLUDE_FROM_ALL)
     endif()
     if(NOT TARGET nova_ui_presentation)
@@ -143,6 +143,15 @@ else()
 endif()
 
 # Core zero-STL, zero-examples 2D runtime static library (5 internal TUs per RFC-0012 WP-11 + P23 presentation assembly).
+if(NOVA_ENABLE_SPINE)
+    if(NOT TARGET nova_spine_gate)
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/extension/spine" "${CMAKE_BINARY_DIR}/_p/spn" EXCLUDE_FROM_ALL)
+    endif()
+    if(NOT TARGET nova_spine_2d_bridge)
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/bridges/spine_2d" "${CMAKE_BINARY_DIR}/_p/spn2" EXCLUDE_FROM_ALL)
+    endif()
+endif()
+
 add_library(nova_runtime_2d STATIC
     "${CMAKE_CURRENT_LIST_DIR}/vfx_canvas_output.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/input_system_2d.cpp"
@@ -150,12 +159,22 @@ add_library(nova_runtime_2d STATIC
     "${CMAKE_CURRENT_LIST_DIR}/renderer_2d.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app_sim.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_script_world.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_presentation_commands.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_ui_transaction.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_vfx_transaction.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_project_textures.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/presentation/property/live_properties.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app_render.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app_input.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app_ui_assets.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/presentation/assembly/material_pipeline_registry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/presentation/assembly/presentation_assembly.cpp"
 )
+if(NOVA_ENABLE_SPINE)
+    target_sources(nova_runtime_2d PRIVATE "${CMAKE_CURRENT_LIST_DIR}/presentation/spine/runtime_spine.cpp")
+    target_link_libraries(nova_runtime_2d PRIVATE nova_spine_2d_bridge)
+endif()
 target_include_directories(nova_runtime_2d
     PUBLIC
         "${CMAKE_CURRENT_LIST_DIR}"
@@ -176,6 +195,7 @@ target_link_libraries(nova_runtime_2d
         nova_platform_core
         nova_kernel
         nova_scene
+        nova_scene_extract_2d
         nova_localization
         nova_render_core
         nova_shader_runtime
@@ -307,12 +327,38 @@ if(NOVA_RUNTIME_2D_ENABLE_DASCRIPT)
         DAS_ENABLE_EXCEPTIONS=1
         DAS_ENABLE_SMART_PTR_TRACKING=0
         DAS_SMART_PTR_DEBUG=0
-        DAS_FUSION=1
     )
+    if(MINGW)
+        # Imported .a files do not propagate the build interface from
+        # probes/script/dascript_targets.cmake. Keep this private to the bridge.
+        target_compile_definitions(nova_runtime_2d_script_das PRIVATE
+            DAS_FUSION=2 DAS_NO_ASSERTIONS=1 DAS_ENABLE_DYN_INCLUDES=1
+            SIZE_OF_VOID_P=${CMAKE_SIZEOF_VOID_P} DAS_INSTALL_BINDIR="." DAS_INSTALL_DATADIR="."
+            _CRT_SECURE_NO_WARNINGS=1 _USE_MATH_DEFINES=1)
+        target_compile_options(nova_runtime_2d_script_das PRIVATE
+            -include "${NOVA_REPO_ROOT}/probes/script/mingw_aligned_alloc.hpp")
+        if(NOVA_DAS_ARCHIVE_DIR)
+            target_link_libraries(nova_runtime_2d_script_das PRIVATE dbghelp ws2_32 mswsock advapi32 rpcrt4)
+        endif()
+    else()
+        target_compile_definitions(nova_runtime_2d_script_das PRIVATE DAS_FUSION=1)
+    endif()
     if(EMSCRIPTEN)
         target_compile_definitions(nova_runtime_2d_script_das PRIVATE DAS_NO_ASSERT=1)
         target_compile_options(nova_runtime_2d_script_das PRIVATE -fwasm-exceptions -msimd128 -mnontrapping-fptoint)
         target_link_options(nova_runtime_2d_script_das INTERFACE -fwasm-exceptions -sINITIAL_MEMORY=33554432)
+    endif()
+    if(NOT NOVA_SHIPPING AND (EMSCRIPTEN OR NOT CMAKE_CROSSCOMPILING))
+        # Explicit local build only. This executable never enters a game package.
+        add_executable(nova_check_script EXCLUDE_FROM_ALL tools/check_script.cpp)
+        target_link_libraries(nova_check_script PRIVATE nova_runtime_2d_script_das)
+        nova_apply_own_target_options(nova_check_script)
+        set_target_properties(nova_check_script PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        if(EMSCRIPTEN)
+            target_link_options(nova_check_script PRIVATE -sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0
+                -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152)
+            set_target_properties(nova_check_script PROPERTIES SUFFIX ".js")
+        endif()
     endif()
 endif()
 
@@ -330,7 +376,6 @@ if(NOVA_BUILD_RUNTIME_2D_TESTS)
     endif()
 
     if(NOT TARGET nova_extension)
-        set(NOVA_BUILD_EXTENSION_TESTS OFF CACHE BOOL "" FORCE)
         add_subdirectory("${NOVA_REPO_ROOT}/engine/extension" "${CMAKE_CURRENT_BINARY_DIR}/engine/extension" EXCLUDE_FROM_ALL)
     endif()
 
@@ -355,7 +400,88 @@ if(NOVA_BUILD_RUNTIME_2D_TESTS)
         target_compile_options(nova_runtime_2d_tests PRIVATE -ffp-contract=off)
     endif()
     set_target_properties(nova_runtime_2d_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-    target_link_options(nova_runtime_2d_tests PRIVATE -O2 "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_runtime_2d_tests.map")
+    if(NOT MSVC)
+        target_link_options(nova_runtime_2d_tests PRIVATE -O2 "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_runtime_2d_tests.map")
+    endif()
+    function(nova_add_runtime_test target test_source)
+        add_executable(${target} "${test_source}")
+        target_link_libraries(${target} PRIVATE nova_runtime_2d ${ARGN})
+        target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        nova_apply_own_target_options(${target})
+        set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(${target} PRIVATE -ffp-contract=off)
+        endif()
+        if(EMSCRIPTEN)
+            target_link_options(${target} PRIVATE
+                -O2 -sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1
+                -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152)
+            set_target_properties(${target} PROPERTIES SUFFIX ".js")
+        endif()
+    endfunction()
+    if(NOVA_RUNTIME_2D_ENABLE_UI AND NOT NOVA_SHIPPING)
+        nova_add_runtime_test(nova_runtime_2d_input_transaction tests/test_input_transaction.cpp nova_ui nova_localization)
+        nova_add_runtime_test(nova_runtime_presentation_world_tests tests/test_presentation_world.cpp nova_ui nova_localization)
+        target_compile_definitions(nova_runtime_2d_input_transaction PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+    endif()
+    if(NOVA_RUNTIME_2D_ENABLE_AI_PROBE AND NOT NOVA_SHIPPING)
+        nova_add_runtime_test(nova_frame_probe_tests "${NOVA_REPO_ROOT}/tests/diagnostics/test_frame_probe.cpp")
+    endif()
+    if(NOT NOVA_SHIPPING)
+        nova_add_runtime_test(nova_runtime_property_app_tests tests/test_presentation_properties.cpp)
+        nova_add_runtime_test(nova_initial_project_texture_tests tests/test_initial_project_textures.cpp)
+        nova_add_runtime_test(nova_material_transaction_tests tests/test_material_transaction.cpp)
+        if(EMSCRIPTEN)
+            # Optional real pso_prewarm.json + NVSH arguments, as in the shader package test.
+            target_link_options(nova_material_transaction_tests PRIVATE -sNODERAWFS=1)
+        endif()
+        nova_add_runtime_test(nova_catalog_texture_transaction_tests tests/test_catalog_texture_transaction.cpp)
+        nova_add_runtime_test(nova_offscreen_retire_tests "${NOVA_REPO_ROOT}/tests/renderer_transactions/test_offscreen_retire.cpp")
+        if(NOVA_RUNTIME_2D_ENABLE_UI)
+            target_link_libraries(nova_initial_project_texture_tests PRIVATE nova_ui nova_localization)
+            target_compile_definitions(nova_initial_project_texture_tests PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+        endif()
+        option(NOVA_BUILD_LIVE_PROPERTY_D3D12 "Test script-driven sprite movement against D3D12 readback" OFF)
+        if(NOVA_BUILD_LIVE_PROPERTY_D3D12)
+            if(NOT TARGET nova_rhi_d3d12)
+                add_subdirectory("${NOVA_REPO_ROOT}/engine/rendering/rhi/backends/d3d12" d3d12)
+            endif()
+            set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/renderer_2d.cpp"
+                APPEND PROPERTY COMPILE_DEFINITIONS NOVA_BACKEND_D3D12=1)
+            nova_add_runtime_test(nova_vfx_texture_d3d12
+                "${NOVA_REPO_ROOT}/tests/presentation/integration/test_vfx_texture_d3d12.cpp"
+                nova_rhi_d3d12 user32)
+            target_include_directories(nova_vfx_texture_d3d12 PRIVATE "${CMAKE_CURRENT_LIST_DIR}/tests")
+            nova_add_runtime_test(nova_runtime_property_d3d12 tests/test_presentation_properties.cpp nova_rhi_d3d12 user32)
+            target_sources(nova_runtime_property_d3d12 PRIVATE
+                "${NOVA_REPO_ROOT}/tests/presentation/integration/property_d3d12_host.cpp")
+            target_include_directories(nova_runtime_property_d3d12 PRIVATE
+                "${NOVA_REPO_ROOT}/tests/presentation/integration")
+            target_compile_definitions(nova_runtime_property_d3d12 PRIVATE NOVA_LIVE_PROPERTY_D3D12=1)
+        endif()
+    endif()
+    nova_add_runtime_test(nova_live_property_tests tests/test_tween_property.cpp
+        nova_scene nova_presentation_tween nova_presentation_sprites)
+    nova_add_runtime_test(nova_material_override_tests tests/test_material_override.cpp
+        nova_scene nova_presentation_tween nova_presentation_sprites)
+    if(NOVA_ENABLE_SPINE)
+        nova_add_runtime_test(nova_runtime_spine_tests
+            "${NOVA_REPO_ROOT}/tests/presentation/integration/test_runtime_spine.cpp"
+            nova_spine_2d_bridge nova_asset nova_scene)
+        if(NOVA_RUNTIME_2D_ENABLE_UI)
+            target_compile_definitions(nova_runtime_spine_tests PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+            target_link_libraries(nova_runtime_spine_tests PRIVATE nova_ui_presentation nova_input)
+            nova_add_runtime_test(nova_runtime_spine_app_tests
+                "${NOVA_REPO_ROOT}/tests/presentation/integration/test_runtime_spine_app.cpp"
+                nova_scene nova_asset nova_spine_2d_bridge)
+        endif()
+    elseif(NOVA_RUNTIME_2D_ENABLE_UI)
+        nova_add_runtime_test(nova_runtime_spine_disabled_app_tests
+            "${NOVA_REPO_ROOT}/tests/presentation/integration/test_runtime_spine_app.cpp"
+            nova_scene nova_asset)
+        target_include_directories(nova_runtime_spine_disabled_app_tests PRIVATE
+            "${NOVA_REPO_ROOT}/engine/extension/spine")
+    endif()
     if(EMSCRIPTEN)
         target_link_options(nova_runtime_2d_tests PRIVATE
             -sENVIRONMENT=node

@@ -376,6 +376,9 @@ ErrorCode GpuTimestampCorrelator::CompleteReadback(const GpuReadbackResult& resu
     } else if (result.deviceLost) {
         outSample.durationMs = MetricValue::Unavailable(UnavailableReason::DeviceLost, 0);
         ++m_unavailableSamples;
+    } else if (result.dropped) {
+        outSample.durationMs = MetricValue::Unavailable(UnavailableReason::Dropped, 0);
+        ++m_unavailableSamples;
     } else if (result.disjoint) {
         outSample.durationMs = MetricValue::Unavailable(UnavailableReason::GpuDisjoint, 0);
         ++m_unavailableSamples;
@@ -633,5 +636,209 @@ size_t DiagnosticsServer::CaptureSnapshot(MetricSnapshotEntry* outEntries, size_
     }
     return written;
 }
+
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+namespace {
+
+// One opaque ID per attempt in this linked engine, including standalone profilers.
+// Shared timestamps, explicit session IDs and recycled object addresses are not unique.
+[[nodiscard]] uint64_t NextFrameAttempt() noexcept {
+    static std::atomic<uint64_t> last{0u};
+    uint64_t value = last.load(std::memory_order_relaxed);
+    while (value != UINT64_MAX) {
+        if (last.compare_exchange_weak(value, value + 1u, std::memory_order_relaxed)) {
+            return value + 1u;
+        }
+    }
+    return 0u;
+}
+
+} // namespace
+
+FrameProfiler::FrameProfiler() noexcept {
+    static constexpr const char* labels[] = {
+        "frame.interval_ms", "cpu.tick_ms", "cpu.simulate_ms", "cpu.extract_ms", "cpu.render_ms",
+        "frame.committed_steps", "frame.presented", "gpu.pass_ms"
+    };
+    static_assert(sizeof(labels) / sizeof(labels[0]) == GpuPassMs);
+    for (uint32_t id = IntervalMs; id <= GpuPassMs; ++id) {
+        const MetricUnit unit = id == Presented || id == CommittedSteps ? MetricUnit::Count : MetricUnit::Milliseconds;
+        if (m_metrics.RegisterMetric({id, MetricKind::Gauge, unit, StringView(labels[id - 1]), 1}) != ErrorCode::Ok) {
+            ++m_writeFailures;
+        }
+    }
+    ClearGpu(UnavailableReason::UnsupportedBackend);
+}
+
+void FrameProfiler::Publish(uint32_t id, MetricValue value) noexcept {
+    const ErrorCode status = value.IsAvailable() ? m_metrics.Gauge(id, value.value)
+                                                  : m_metrics.MarkUnavailable(id, value.reason);
+    if (status != ErrorCode::Ok) {
+        ++m_writeFailures;
+    }
+}
+
+void FrameProfiler::Begin(double intervalSeconds, uint64_t startNs) noexcept {
+    m_attempt = NextFrameAttempt();
+    m_recording = m_attempt != 0u;
+    if (!m_recording) {
+        // Preserve the last successful identity and any outstanding readbacks.
+        if (m_writeFailures != UINT64_MAX) {
+            ++m_writeFailures;
+        }
+        return;
+    }
+    m_startNs = startNs;
+    const double intervalMs = intervalSeconds * 1000.0;
+    m_interval = isfinite(intervalMs) && intervalMs >= 0.0 ? MetricValue::Available(intervalMs)
+                                                          : MetricValue::Unavailable(UnavailableReason::NoSamples);
+    if (m_interval.IsAvailable()) {
+        m_cpu.RecordFrameIntervalMs(m_attempt, intervalMs);
+    }
+    for (auto& stage : m_stages) {
+        stage = {};
+    }
+}
+
+void FrameProfiler::RecordStage(Stage stage, uint64_t startNs, uint64_t endNs) noexcept {
+    const size_t index = static_cast<size_t>(stage);
+    if (!m_recording || index >= kStages) {
+        return;
+    }
+    StageTotal& total = m_stages[index];
+    if (startNs == 0 || endNs < startNs || endNs - startNs > UINT64_MAX - total.durationNs) {
+        total.invalid = true;
+        return;
+    }
+    static constexpr const char* scopes[kStages] = {"FixedSimulate", "Extract", "Render"};
+    // The runtime is single-writer. Never charge a synthetic fallback clock to a stage.
+    const auto token = m_cpu.BeginScope(StringView(scopes[index]), m_attempt, 1u, startNs);
+    if (!token.active || m_cpu.EndScope(token, 1u, endNs) != ErrorCode::Ok) {
+        ++m_writeFailures;
+        total.invalid = true;
+        return;
+    }
+    total.sampled = true;
+    total.durationNs += endNs - startNs;
+}
+
+void FrameProfiler::End(uint64_t endNs, FrameIdentity identity, uint32_t steps) noexcept {
+    if (!m_recording) {
+        return;
+    }
+    m_recording = false;
+    if (identity.deviceGeneration != m_latest.deviceGeneration) {
+        OnDeviceLost();
+        m_deviceLost = false;
+        ClearGpu(UnavailableReason::UnsupportedBackend);
+    }
+    if (identity.presentedFrame != 0) {
+        m_lastPresent = identity.presentedFrame;
+    }
+    identity.attempt = m_attempt;
+    m_latest = identity;
+    m_issuedCount = 0;
+    const auto missing = MetricValue::Unavailable(UnavailableReason::NoSamples);
+    Publish(IntervalMs, m_interval);
+    Publish(CpuTickMs, m_startNs != 0 && endNs >= m_startNs
+                               ? MetricValue::Available(static_cast<double>(endNs - m_startNs) / 1000000.0) : missing);
+    for (uint32_t i = 0; i < kStages; ++i) {
+        const StageTotal& stage = m_stages[i];
+        Publish(SimulateMs + i, stage.sampled && !stage.invalid
+                                    ? MetricValue::Available(static_cast<double>(stage.durationNs) / 1000000.0) : missing);
+    }
+    Publish(CommittedSteps, MetricValue::Available(steps));
+    Publish(Presented, MetricValue::Available(identity.presentedFrame != 0 ? 1.0 : 0.0));
+}
+
+void FrameProfiler::ClearGpu(UnavailableReason reason) noexcept {
+    m_gpuSubmission = {};
+    m_lastPass = {};
+    m_lastPass.durationMs = MetricValue::Unavailable(reason);
+    Publish(GpuPassMs, m_lastPass.durationMs);
+}
+
+void FrameProfiler::OnDeviceLost() noexcept {
+    m_gpu.OnDeviceLost(m_lastPresent);
+    for (auto& slot : m_pending) {
+        slot = {};
+    }
+    m_issuedCount = 0;
+    m_deviceLost = true;
+    ClearGpu(UnavailableReason::DeviceLost);
+}
+
+ErrorCode FrameProfiler::SubmitGpuPass(uint32_t queryId, StringView pass, uint32_t queue) noexcept {
+    if (m_attempt == 0u && m_writeFailures != 0u) {
+        return ErrorCode::Overflow;
+    }
+    if (m_deviceLost || m_recording || m_latest.presentedFrame == 0) {
+        return ErrorCode::InvalidState;
+    }
+    if (!pass.Data() || pass.IsEmpty() || pass.Size() >= sizeof(m_lastPass.passName) ||
+        queue >= GpuTimestampCorrelator::kMaxQueues || memchr(pass.Data(), 0, pass.Size())) {
+        return ErrorCode::InvalidArgument;
+    }
+    PendingPass* available = nullptr;
+    for (uint32_t i = 0; i < GpuTimestampCorrelator::kMaxPendingQueries; ++i) {
+        auto& slot = m_pending[i];
+        if ((i < m_issuedCount && slot.issuedQueryId == queryId) ||
+            (slot.frame.attempt != 0 && slot.queryId == queryId)) {
+            return ErrorCode::AlreadyExists;
+        }
+        if (!available && slot.frame.attempt == 0) {
+            available = &slot;
+        }
+    }
+    if (!available || m_issuedCount == GpuTimestampCorrelator::kMaxPendingQueries) {
+        ++m_gpu.m_droppedSubmissions;
+        ClearGpu(UnavailableReason::Dropped);
+        return ErrorCode::OutOfCapacity;
+    }
+    const ErrorCode status = m_gpu.SubmitPass(m_latest.presentedFrame, queryId, pass, queue);
+    if (status != ErrorCode::Ok) {
+        if (status == ErrorCode::OutOfCapacity) {
+            ClearGpu(UnavailableReason::Dropped);
+        }
+        return status;
+    }
+    available->frame = m_latest;
+    available->queryId = queryId;
+    m_pending[m_issuedCount++].issuedQueryId = queryId;
+    if (m_gpuSubmission.attempt == 0) {
+        ClearGpu(UnavailableReason::NoSamples);
+    }
+    return ErrorCode::Ok;
+}
+
+ErrorCode FrameProfiler::CompleteGpuPass(const FrameIdentity& submission, GpuReadbackResult readback) noexcept {
+    if (m_deviceLost || submission.deviceGeneration != m_latest.deviceGeneration) {
+        return ErrorCode::StaleLease;
+    }
+    for (auto& slot : m_pending) {
+        if (slot.frame.attempt == 0 || slot.queryId != readback.queryId) {
+            continue;
+        }
+        const FrameIdentity& frame = slot.frame;
+        if (frame.attempt != submission.attempt || frame.worldKey != submission.worldKey ||
+            frame.presentedFrame != submission.presentedFrame || frame.simTick != submission.simTick) {
+            return ErrorCode::StaleLease;
+        }
+        readback.readbackFrameId = m_lastPresent;
+        GpuPassSample completed{};
+        const ErrorCode result = m_gpu.CompleteReadback(readback, completed);
+        if (result != ErrorCode::Ok) {
+            return result;
+        }
+        m_gpuSubmission = frame;
+        m_lastPass = completed;
+        slot.frame = {};
+        slot.queryId = 0;
+        Publish(GpuPassMs, completed.durationMs);
+        return ErrorCode::Ok;
+    }
+    return ErrorCode::NotFound;
+}
+#endif
 
 } // namespace nova::diag

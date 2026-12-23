@@ -25,6 +25,12 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 OWNED_CPP_FILES = [
     "engine/runtime_2d/renderer_2d.cpp",
     "engine/runtime_2d/runtime_app_sim.cpp",
+    "engine/runtime_2d/runtime_script_world.cpp",
+    "engine/runtime_2d/runtime_presentation_commands.cpp",
+    "engine/runtime_2d/runtime_ui_transaction.cpp",
+    "engine/runtime_2d/runtime_vfx_transaction.cpp",
+    "engine/runtime_2d/runtime_project_textures.cpp",
+    "engine/runtime_2d/runtime_transform.hpp",
     "engine/runtime_2d/runtime_app_internal.hpp",
     "engine/runtime_2d/tests/test_runtime_2d.cpp",
 ]

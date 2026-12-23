@@ -33,6 +33,12 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 MODULE = ROOT / "engine/packaging"
 BUILDER = ROOT / "tools/project_builder"
 CLI = BUILDER / "nova_build.py"
@@ -491,7 +497,7 @@ def main() -> None:
         )
 
         lmap = (bdir / "harden_export_runner.map").read_text(encoding="utf-8", errors="replace")
-        require(not FORBIDDEN_LINK_RE.search(lmap), f"forbidden dependency in {label} link map")
+        require(not FORBIDDEN_LINK_RE.search(wasm_link_names(lmap)), f"forbidden dependency in {label} link map")
 
         exe = bdir / "harden_export_runner.js"
         if not sanitizer:

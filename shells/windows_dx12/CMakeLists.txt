@@ -20,12 +20,26 @@ if(TARGET nova_ui)
         target_link_libraries(nova_win32_glyph_tests PRIVATE nova_windows_dx12_shell nova_ui)
         nova_apply_own_target_options(nova_win32_glyph_tests)
         add_test(NAME win32_glyph COMMAND nova_win32_glyph_tests)
+        add_executable(nova_win32_ime_tests tests/test_windows_ime.cpp)
+        target_link_libraries(nova_win32_ime_tests PRIVATE nova_foundation imm32 user32)
+        nova_apply_own_target_options(nova_win32_ime_tests)
+        add_test(NAME win32_ime COMMAND nova_win32_ime_tests)
     endif()
 endif()
 
 if(TARGET nova_runtime_2d AND TARGET nova_ui)
-    target_sources(nova_windows_dx12_shell PRIVATE windows_host.cpp windows_manifest_wiring.cpp)
+    include("${CMAKE_CURRENT_LIST_DIR}/vfx/live_shaders.cmake")
+    target_sources(nova_windows_dx12_shell PRIVATE windows_host.cpp windows_manifest_wiring.cpp windows_vfx.cpp
+        windows_frame_timing.hpp)
+    nova_add_live_vfx_shaders(nova_windows_dx12_shell)
     target_link_libraries(nova_windows_dx12_shell PRIVATE nova_runtime_2d nova_input imm32)
+    if(BUILD_TESTING AND NOT NOVA_SHIPPING)
+        add_executable(nova_win32_startup_tests tests/test_windows_startup.cpp)
+        target_link_libraries(nova_win32_startup_tests PRIVATE nova_windows_dx12_shell nova_runtime_2d nova_rhi)
+        nova_apply_own_target_options(nova_win32_startup_tests)
+        add_test(NAME win32_startup COMMAND nova_win32_startup_tests)
+        set_tests_properties(win32_startup PROPERTIES ENVIRONMENT "NOVA_WINDOWS_PACKAGE_DIR=")
+    endif()
 endif()
 if(TARGET nova_native_package)
     if(NOT TARGET nova_runtime_2d OR NOT TARGET nova_ui)
@@ -43,4 +57,34 @@ if(TARGET nova_native_package)
     target_link_libraries(nova_windows_dx12_probe PRIVATE nova_windows_dx12_shell nova_native_package
                           nova_runtime_2d nova_ui nova_input nova_rhi_d3d12 imm32)
     nova_apply_own_target_options(nova_windows_dx12_probe)
+endif()
+
+# An independent development build consumes the generated package through the
+# normal metadata/hash checks. Never mix shipping RHI objects and debug types.
+set(NOVA_WINDOWS_VALIDATION_PACKAGE_DIR "" CACHE PATH "Generated package input for the isolated D3D12 validation host")
+if(NOVA_WINDOWS_VALIDATION_PACKAGE_DIR)
+    if(NOVA_SHIPPING OR NOVA_NATIVE_PACKAGE_DIR OR NOT TARGET nova_ui OR NOT TARGET nova_runtime_2d
+       OR NOT NOVA_RUNTIME_2D_ENABLE_UI OR NOT TARGET nova_das_nano)
+        message(FATAL_ERROR "Windows validation requires a separate development build with Runtime2D, UI and Nano")
+    endif()
+    set(NOVA_NATIVE_PACKAGE_DIR "${NOVA_WINDOWS_VALIDATION_PACKAGE_DIR}")
+    add_subdirectory(../../templates/native validation_package EXCLUDE_FROM_ALL)
+    set(_backend "${CMAKE_CURRENT_LIST_DIR}/../../engine/rendering/rhi/backends/d3d12")
+    add_executable(nova_windows_dx12_validation EXCLUDE_FROM_ALL
+        tests/probe_main.cpp windows_host.cpp windows_device.cpp windows_manifest_wiring.cpp windows_vfx.cpp
+        windows_frame_timing.hpp
+        ../../engine/ui/win32_glyph.cpp "${_backend}/d3d12_device.cpp")
+    target_compile_definitions(nova_windows_dx12_validation PRIVATE
+        NOVA_WIN32_HOST_TRACE=1 NOVA_D3D12_LOCAL_RECOVERY_TEST=1)
+    target_include_directories(nova_windows_dx12_validation PRIVATE "${_backend}")
+    nova_add_live_vfx_shaders(nova_windows_dx12_validation)
+    target_link_libraries(nova_windows_dx12_validation PRIVATE nova_native_package nova_runtime_2d
+        nova_ui nova_input nova_rhi d3d12 dxgi user32 imm32 dwrite)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        foreach(part IN ITEMS commands compute core pipeline surface timestamps)
+            set_property(SOURCE "${_backend}/d3d12_device.cpp" APPEND PROPERTY OBJECT_DEPENDS
+                "${_backend}/d3d12_${part}.inc")
+        endforeach()
+    endif()
+    nova_apply_own_target_options(nova_windows_dx12_validation)
 endif()

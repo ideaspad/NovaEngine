@@ -2,8 +2,8 @@
 """Reproducible dual-target verification for TASK-003-03 Wave 1 (CAM-01..CAM-05).
 
 Builds and runs nova_camera_2d_tests and nova_camera_2d_purity_probe on Windows
-x64 (MinGW GCC) and Emscripten wasm32 (Node), validates standalone header
-compilation on both g++ and em++, dependency closure, native DLL import purity
+x64 (MinGW GCC or MSVC) and Emscripten wasm32 (Node), validates standalone header
+compilation on both the native compiler and em++, dependency closure, native DLL import purity
 (KERNEL32.dll + msvcrt.dll only), link-map purity, normalized dual-target
 output parity, scripts/check_docs.py, and scripts unit tests.
 
@@ -24,6 +24,15 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
+sys.path.insert(0, str(REPO_ROOT / "cmake"))
+from native_compiler import CXX, MSVC, msvc_archive_refs, msvc_imports, syntax_probe
+
 CAMERA2D_ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/TASK-003-03/camera2d-20261215")
 
@@ -32,11 +41,19 @@ project(NovaEngineTask00303Camera2DVerify LANGUAGES CXX)
 set(NOVA_REPO_ROOT "{repo_root}")
 set(NOVA_BUILD_FOUNDATION_TESTS OFF)
 set(NOVA_STRICT_WARNINGS ON)
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+endif()
 set(_saved_source_dir "${{CMAKE_SOURCE_DIR}}")
 set(CMAKE_SOURCE_DIR "${{NOVA_REPO_ROOT}}")
 include("${{NOVA_REPO_ROOT}}/cmake/NovaFoundation.cmake")
 set(CMAKE_SOURCE_DIR "${{_saved_source_dir}}")
 add_subdirectory("${{NOVA_REPO_ROOT}}/engine/camera/2d" "${{CMAKE_BINARY_DIR}}/camera2d_build")
+if(MSVC)
+    foreach(target nova_camera_2d_tests nova_camera_2d_purity_probe)
+        target_link_options(${{target}} PRIVATE "/MAP:${{CMAKE_BINARY_DIR}}/${{target}}.map")
+    endforeach()
+endif()
 """
 
 FORBIDDEN_LIB_PATTERN = re.compile(
@@ -165,6 +182,8 @@ def cleanup_output(output: Path):
 
 
 def extract_imports(binary_path: Path):
+    if MSVC:
+        return msvc_imports(binary_path)
     objdump = shutil.which("objdump")
     if not objdump:
         return None, "objdump unavailable"
@@ -187,6 +206,8 @@ def extract_imports(binary_path: Path):
 
 def map_archive_refs(map_path: Path) -> list[str]:
     text = map_path.read_text(encoding="utf-8", errors="replace")
+    if MSVC:
+        return msvc_archive_refs(text)
     return sorted(set(re.findall(r"([A-Za-z0-9_+\-.]+\.a)\([^)]*\)", text)))
 
 
@@ -197,7 +218,7 @@ def source_include_scan() -> list[str]:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), 1):
-            if re.match(r"\s*#\s*include\b", line) and FORBIDDEN_INCLUDE_PATTERN.search(line):
+            if re.match(r"\s*#\s*include\b", line) and FORBIDDEN_INCLUDE_PATTERN.search(line.replace("\\", "/")):
                 problems.append(f"{path.relative_to(REPO_ROOT).as_posix()}:{number}: {line.strip()}")
     return problems
 
@@ -212,13 +233,13 @@ def main(argv=None) -> int:
 
     python = sys.executable
     cmake = shutil.which("cmake")
-    gxx = shutil.which("g++")
+    gxx = shutil.which(CXX)
     emcmake = shutil.which("emcmake")
     emxx = shutil.which("em++")
     node = shutil.which("node")
     for label, value in (
         ("cmake", cmake),
-        ("g++", gxx),
+        (CXX, gxx),
         ("emcmake", emcmake),
         ("em++", emxx),
         ("node", node),
@@ -233,11 +254,11 @@ def main(argv=None) -> int:
     wasm_dir = output / "wasm"
     targets = ["nova_camera_2d_tests", "nova_camera_2d_purity_probe"]
 
-    # ---- Native MinGW x64 + Ninja -----------------------------------------
+    # ---- Native x64 + Ninja -----------------------------------------
     runner.run(
         "native_configure",
         [cmake, "-S", wrapper_dir, "-B", native_dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-         "-DCMAKE_CXX_COMPILER=g++"],
+         f"-DCMAKE_CXX_COMPILER={CXX}"],
     )
     runner.run("native_build", [cmake, "--build", native_dir, "--target", *targets])
     native_out = output / "native_camera2d_tests.txt"
@@ -287,7 +308,8 @@ def main(argv=None) -> int:
             archive_refs = map_archive_refs(map_path)
             purity["native"][f"{binary}_archive_refs"] = archive_refs
             offending = [ref for ref in archive_refs if FORBIDDEN_LIB_PATTERN.search(ref)]
-            runner.require(not offending, f"{binary} native link map archive members pure ({len(archive_refs)} refs)")
+            runner.require(not offending and (not MSVC or bool(archive_refs)),
+                           f"{binary} native link map archive members pure ({len(archive_refs)} refs)")
         else:
             runner.log_failure(f"missing native link map: {map_path}")
 
@@ -295,26 +317,29 @@ def main(argv=None) -> int:
         wasm_map = wasm_dir / f"{binary}.map"
         wasm_text_map = wasm_map.read_text(encoding="utf-8", errors="replace") if wasm_map.is_file() else ""
         js_text = wasm_js.read_text(encoding="utf-8", errors="replace") if wasm_js.is_file() else ""
-        wasm_offending = [m.group(0) for m in FORBIDDEN_LIB_PATTERN.finditer(wasm_text_map + "\n" + js_text)]
+        wasm_offending = [m.group(0) for m in FORBIDDEN_LIB_PATTERN.finditer(wasm_link_names(wasm_text_map) + "\n" + js_text)]
         purity["wasm"][binary] = {
             "map_bytes": len(wasm_text_map),
             "js_bytes": len(js_text),
             "forbidden_matches": sorted(set(wasm_offending)),
         }
-        runner.require(not wasm_offending, f"{binary} wasm map/js contain no forbidden libs")
+        runner.require(bool(wasm_text_map.strip()) and bool(js_text.strip()) and not wasm_offending,
+                       f"{binary} wasm map/js are present and contain no forbidden libs")
 
     include_problems = source_include_scan()
     runner.require(not include_problems, "source include closure forbids GPU/window/UI/scene/PAL/kernel dependencies")
     for problem in include_problems:
         runner.log_failure(f"include closure: {problem}")
 
-    # ---- Standalone header compilation on BOTH g++ AND em++ ---------------
+    # ---- Standalone header compilation on native and em++ ---------------
     probes_dir = output / "header_probes"
     probes_dir.mkdir(parents=True, exist_ok=True)
     foundation_root = REPO_ROOT / "engine" / "foundation"
     public_headers = sorted(
-        p.relative_to(CAMERA2D_ROOT).as_posix() for p in CAMERA2D_ROOT.rglob("*.hpp") if "tests" not in p.parts
+        p.relative_to(CAMERA2D_ROOT).as_posix() for p in CAMERA2D_ROOT.rglob("*.hpp")
+        if "tests" not in p.relative_to(CAMERA2D_ROOT).parts
     )
+    runner.require(bool(public_headers), "camera2d public headers found")
     gxx_header_failures = []
     emxx_header_failures = []
     for index, header in enumerate(public_headers):
@@ -322,8 +347,7 @@ def main(argv=None) -> int:
         probe.write_text(f'#include "{header}"\nint main() {{ return 0; }}\n', encoding="utf-8")
         c_gxx = runner.run(
             f"standalone_gxx_{index:02d}_{Path(header).stem}",
-            [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti",
-             "-I", foundation_root, "-I", CAMERA2D_ROOT, "-fsyntax-only", probe],
+            syntax_probe(gxx, probe, foundation_root, CAMERA2D_ROOT),
         )
         if c_gxx is None or c_gxx.returncode != 0:
             gxx_header_failures.append(header)
@@ -335,7 +359,7 @@ def main(argv=None) -> int:
         if c_emxx is None or c_emxx.returncode != 0:
             emxx_header_failures.append(header)
 
-    runner.require(not gxx_header_failures, f"standalone header compile g++: {len(public_headers)} headers")
+    runner.require(not gxx_header_failures, f"standalone header compile {CXX}: {len(public_headers)} headers")
     runner.require(not emxx_header_failures, f"standalone header compile em++: {len(public_headers)} headers")
 
     # ---- Repository docs / ADR-0012 STL / scripts unit tests --------------

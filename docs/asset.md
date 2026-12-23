@@ -24,7 +24,7 @@
   Local Game Bundle (manifest.json + 资产文件)
         │  4. PAL::IAsyncVFS (res:// 异步读取)
         ▼
-  ResourceManager (AssetHandle64 -> 立即返回 Placeholder -> 安全提交点异步水合 -> RHI 延迟释放)
+  AssetManager + Hydration (纹理占位 -> 安全提交点替换 -> RHI 延迟释放)
 ```
 
 ---
@@ -35,71 +35,18 @@
 
 ### 2.1 强类型代际句柄与资产表
 
-```cpp
-namespace nova::asset {
+[AssetManager](../engine/asset/asset_manager.hpp) 使用清单中的 `AssetKey` 和 `Content`。调用方先根据资源域、GUID、类型和变体解析条目。运行时句柄不写入场景文件。
 
-using AssetGUID = uint64_t; // 跨平台持久化唯一资产 ID（绝不把运行时 Handle 写入场景文件！）
+| 动作 | 实际调用 | 处理方式 |
+|---|---|---|
+| 请求 | `manager.Load<Texture>(key, content)` | 检查 `Result<Request<Texture>>` 后取出 `handle`、`subscription` 和 `started`。已配置读取回调时由管理器发起，未配置时仅在 `started` 为真时派发一次。 |
+| 完成 | `manager.Complete(ticket, bytes)` 或 `manager.Fail(ticket, error)` | 使用订阅的原票据。完成候选在所有者线程的安全提交点调用 `Publish(ticket)`。取消单个订阅调用 `Cancel(subscription)`。 |
+| 查看 | `manager.Inspect(handle)` | 检查返回值，再读取状态和已发布版本。`AssetHandle<T>::IsValid()` 要求代次非零且索引不是 `UINT32_MAX`。通过这一检查后仍要核对管理器中的代次。 |
+| 读取 | `manager.Acquire(handle)` | 成功返回 `ReadLease`。在租约有效期间使用 `Bytes()`，通过 `Ticket()` 确认版本。不能将字节视图留到租约结束后。 |
 
-template <typename T>
-struct AssetHandle {
-    uint32_t index      = UINT32_MAX;
-    uint32_t generation = 0;
-    constexpr bool IsValid() const noexcept { return index != UINT32_MAX; }
-    constexpr bool operator==(const AssetHandle&) const noexcept = default;
-};
+### 2.2 纹理占位与提交
 
-enum class AssetState : uint8_t {
-    Unloaded = 0,
-    Loading,     // 正在通过 IAsyncVFS 异步读取或解码，底层指向 Placeholder 占位资产
-    Loaded,      // 正式资源已在安全提交点完成替换
-    Failed       // 读取/解码失败，持续保留 Placeholder 并上报错误诊断
-};
-
-struct AssetRecord {
-    AssetGUID   guid        = 0;
-    uint32_t    typeId      = 0;
-    uint32_t    generation  = 1;
-    uint32_t    refCount    = 0;   // AssetLease / 常驻引用持有
-    uint64_t    requestSeq  = 0;   // 同槽重载也要递增
-    uint64_t    payloadVersion = 0; // 驱动材质、图集与绑定缓存失效
-    AssetState  state       = AssetState::Unloaded;
-    String virtualPath; // 如 "res://textures/player.png"
-    void*       runtimePayload = nullptr; // 指向 Texture / Shader / ScriptAsset / UIDocument 等
-};
-
-class ResourceManager {
-public:
-    // 已注册资源立即返回弱 Handle，路径未知或类型不符返回无效 Handle 并报告错误
-    template <typename T>
-    AssetHandle<T> LoadAsync(StringView virtualPath);
-
-    template <typename T>
-    AssetHandle<T> LoadByGuidAsync(AssetGUID guid);
-
-    // 仅在帧边界安全提交点（Stage::First 之前）将异步解码完成的资产原子替换至正式对象
-    void FlushCompletedHydrations();
-
-    template <typename T>
-    const T* Resolve(AssetHandle<T> handle) const noexcept; // 仅可替代资源返回 Placeholder，失效句柄返回空
-
-    template <typename T>
-    AssetState GetState(AssetHandle<T> handle) const noexcept;
-
-    template <typename T>
-    Result<AssetLease<T>> Acquire(AssetHandle<T> handle); // RAII 强持有，析构时减计数
-
-    // 热重载：开发期检测到本地文件 mtime/hash 变化时触发重新异步水合
-    Result<void> ReloadAsset(AssetGUID guid);
-    void         ReleaseUnused(); // 引用计数归零且不在常驻白名单时转交安全销毁（GPU 资源走 DeferredDeletionQueue）
-};
-
-} // namespace nova::asset
-```
-
-### 2.2 异步水合（Async Hydration）三条铁律
-1. **立即可用**：调用 `LoadAsync<Texture>("res://textures/enemy.png")` 当帧立即返回一个可渲染的 `AssetHandle<Texture>`（指向内置 1×1 / 棋盘格占位纹理），实体立刻可参与渲染与玩法更新。
-2. **原子无扰替换**：解码完成后在安全提交点只替换 `AssetRecord::runtimePayload` 背后的 GPU `TextureHandle`，**实体 `EntityHandle`、逻辑尺寸、拾取范围、脚本引用与 `RmlUi` 节点完全保持不变**。
-3. **失败可见**。可选纹理首次加载失败保留占位并报告失败。已有有效版本的热重载失败保留旧版 Loaded，单独报告最近一次错误。场景、脚本、输入配置和玩法判定数据无占位语义，校验通过才允许启动。
+[Hydration](../engine/asset/hydration.hpp) 负责单项可视纹理。先用 `Rebuild(device)` 建立设备资源，调用 `RequestTexture(key, content)` 申请纹理。首次等待期间通过 `Visual()` 或 `VisualView()` 取占位图。在可上传时检查 `Upload()` 的结果，按原票据调用 `Finish(ticket)`，后续绘制才使用已提交的版本。设备丢失后须重建。场景、脚本、输入配置和玩法判定数据不使用占位图，校验通过才允许启动。
 
 ### 2.3 并发、引用与取消
 
@@ -168,7 +115,9 @@ public:
 
 ### 已有证据与缺口
 
-[COOK-03、06](../tools/asset_baker/evidence.md) 在 Windows 与 Node/WASM 读取同一批 1,108 个产物。[CHECK-02](../tests/check02_asset_evict/evidence.md) 记录并发暂存零超调，[CHECK-03](../tests/check03_bundle_peak/evidence.md) 用 NullDevice 验证双包峰值和 54 处分配失败恢复。[二维烘焙联测](../tests/e2e_asset_bake/evidence.md) 待复跑。[工程导出器](../tools/project_builder/nova_builder/pipeline.py) 仅检查 PNG 签名与最小长度，截断到 24 字节仍可过此检查，[运行时解码器](../engine/runtime_2d/png_decoder_2d.cpp) 会拒绝该文件。
+[COOK-03、06](../tools/asset_baker/evidence.md) 在 Windows 与 Node/WASM 读取同一批 1,108 个产物。[CHECK-02](../tests/check02_asset_evict/evidence.md) 记录并发暂存零超调，[CHECK-03](../tests/check03_bundle_peak/evidence.md) 用 NullDevice 验证双包峰值和 54 处分配失败恢复。[二维烘焙联测](../tests/e2e_asset_bake/evidence.md) 待复跑。[工程导出器](../tools/project_builder/nova_builder/pipeline.py)校验 PNG 的数据块、CRC、压缩流和扫描线。[回归用例](../tools/project_builder/test_runtime2d_builder.py)要求截断至 24 字节、缺失 IEND、错误 CRC 和损坏的压缩流均不能覆盖有效导出。
+
+项目 PNG 切片表按完整纹理 ID 复制，初始化后可释放输入。[主视口和离屏视口](../engine/runtime_2d/runtime_project_textures.cpp)共用同一查询规则。显式 UV 优先。已声明表时找不到索引会撤销本次脚本步。同尺寸替换和设备重建保留表，带表改尺寸会拒绝。卸载成功后新注册的同 ID 纹理不继承旧表。项目 PNG 和烘焙图集分别验证。
 
 ### 12 实施决定
 

@@ -19,7 +19,7 @@ __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long* lpFrequ
 #include "renderer2d.hpp"
 #include "rhi.hpp"
 #include "tests/test_harness.hpp"
-#include "world/world.hpp"
+#include "scene_extract.hpp"
 
 namespace nova::render::test {
 
@@ -338,19 +338,38 @@ void TestDraw01FrozenExtractAndDestroySafety(TestContext& ctx) {
         bindings[2].visual.visible = false;
 
         FrozenScene2DSnapshot snapshot;
-        NOVA_CHECK(ctx, snapshot.ExtractFromScene(*world, Span<const SceneSpriteBinding>(bindings, 3u), alloc.Context())
-                            .IsOk());
+        NOVA_CHECK(ctx, SceneExtractor2D::ExtractFromScene(snapshot, *world, {bindings, 3u}, alloc.Context()).IsOk());
         NOVA_CHECK(ctx, snapshot.Count() == 2u);
-        NOVA_CHECK(ctx, snapshot.Records()[0].entityId == (EntityUUID{1u, 100u}));
-        NOVA_CHECK(ctx, snapshot.Records()[1].entityId == (EntityUUID{1u, 200u}));
+        NOVA_CHECK(ctx, snapshot.Records()[0].entityId == (SpriteIdentity2D{1u, 100u}));
+        NOVA_CHECK(ctx, snapshot.Records()[1].entityId == (SpriteIdentity2D{1u, 200u}));
         NOVA_CHECK(ctx, snapshot.Records()[0].entityStableId != snapshot.Records()[1].entityStableId);
         NOVA_CHECK(ctx, snapshot.Records()[1].worldTransform.Apply(Vec2(0.0f, 0.0f))
                             .ApproxEquals(Vec2(125.0f, 40.0f), 1e-4f));
 
+        // Failed replacement must preserve the committed snapshot. Runtime reads
+        // return a value copy that cannot change after a live sprite is edited.
+        NOVA_CHECK(ctx, SceneExtractor2D::ExtractFromScene(snapshot, *world, {bindings, 3u}, {}).IsErr());
+        NOVA_CHECK(ctx, snapshot.Count() == 2u && snapshot.Records()[0].entityId == (SpriteIdentity2D{1u, 100u}));
+        Sprite2DComponent source{};
+        source.atlasTileIndex = 2u;
+        source.colorRgba = 0x55667788u;
+        NOVA_CHECK(ctx, world->SetSprite2D(parentRes.Value(), source).IsOk());
+        ExtractedSprite2D extracted{};
+        NOVA_CHECK(ctx, SceneExtractor2D::ReadSprite(*world, parentRes.Value(), extracted));
+        NOVA_CHECK(ctx, extracted.hasSprite && extracted.sprite.atlasTileIndex == 2u);
+        source.visible = false;
+        source.colorRgba = 0x11223344u;
+        NOVA_CHECK(ctx, world->SetSprite2D(parentRes.Value(), source).IsOk());
+        NOVA_CHECK(ctx, !SceneExtractor2D::ReadSprite(*world, parentRes.Value(), extracted));
+        NOVA_CHECK(ctx, extracted.sprite.colorRgba == 0x55667788u);
+        source.visible = true;
+        NOVA_CHECK(ctx, world->SetSprite2D(parentRes.Value(), source).IsOk());
+        NOVA_CHECK(ctx, SceneExtractor2D::ReadSprite(*world, parentRes.Value(), extracted));
+        NOVA_CHECK(ctx, extracted.sprite.colorRgba == source.colorRgba);
+
         // Repeat extraction produces identical stable IDs.
         FrozenScene2DSnapshot snapshot2;
-        NOVA_CHECK(ctx, snapshot2.ExtractFromScene(*world, Span<const SceneSpriteBinding>(bindings, 3u), alloc.Context())
-                            .IsOk());
+        NOVA_CHECK(ctx, SceneExtractor2D::ExtractFromScene(snapshot2, *world, {bindings, 3u}, alloc.Context()).IsOk());
         NOVA_CHECK(ctx, snapshot.Records()[0].entityStableId == snapshot2.Records()[0].entityStableId);
         NOVA_CHECK(ctx, snapshot.Records()[1].entityStableId == snapshot2.Records()[1].entityStableId);
 
@@ -360,12 +379,12 @@ void TestDraw01FrozenExtractAndDestroySafety(TestContext& ctx) {
         for (SceneSpriteBinding& binding : bindings) {
             binding.stableOrder = 0u;
         }
-        NOVA_CHECK(ctx, snapshot2.ExtractFromScene(*world, {bindings, 3u}, alloc.Context()).IsOk());
+        NOVA_CHECK(ctx, SceneExtractor2D::ExtractFromScene(snapshot2, *world, {bindings, 3u}, alloc.Context()).IsOk());
         NOVA_CHECK(ctx, snapshot2.Count() == 3u);
         const uint64_t movedOrder = snapshot2.Records()[2].stableOrder;
         const uint64_t keptOrder = snapshot2.Records()[1].stableOrder;
         bindings[0] = bindings[2];
-        NOVA_CHECK(ctx, snapshot2.ExtractFromScene(*world, {bindings, 2u}, alloc.Context()).IsOk());
+        NOVA_CHECK(ctx, SceneExtractor2D::ExtractFromScene(snapshot2, *world, {bindings, 2u}, alloc.Context()).IsOk());
         NOVA_CHECK(ctx, snapshot2.Count() == 2u && snapshot2.Records()[0].stableOrder == movedOrder &&
                             snapshot2.Records()[1].stableOrder == keptOrder && movedOrder != keptOrder);
 
@@ -708,7 +727,7 @@ void TestDraw06VisibilityCulling(TestContext& ctx) {
         }
 
         FrozenScene2DSnapshot frozen;
-        NOVA_CHECK(ctx, frozen.ExtractFromScene(*world, Span<const SceneSpriteBinding>(bindings, 5u), alloc.Context())
+        NOVA_CHECK(ctx, SceneExtractor2D::ExtractFromScene(frozen, *world, {bindings, 5u}, alloc.Context())
                             .IsOk());
 
         Graphics2D g;
@@ -720,7 +739,7 @@ void TestDraw06VisibilityCulling(TestContext& ctx) {
         // Fully outside scene emits ZERO draw items and ZERO batches!
         SceneSpriteBinding outsideOnly[2] = {bindings[3], bindings[4]};
         FrozenScene2DSnapshot frozenOut;
-        NOVA_CHECK(ctx, frozenOut.ExtractFromScene(*world, Span<const SceneSpriteBinding>(outsideOnly, 2u), alloc.Context())
+        NOVA_CHECK(ctx, SceneExtractor2D::ExtractFromScene(frozenOut, *world, {outsideOnly, 2u}, alloc.Context())
                             .IsOk());
         g.BeginFrame();
         auto emittedOut = g.EmitFrozenSnapshot(frozenOut, &view);
@@ -801,7 +820,7 @@ void TestCan02AnchorProjectionAndDisappear(TestContext& ctx) {
 
         const camera::SnapshotToken tok1 = camSys.GetSnapshotToken(1u).Value();
         WorldAnchorProjection2D proj1;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
+        NOVA_CHECK(ctx, SceneExtractor2D::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
                                                             camera::CameraSample::FixedTick, proj1)
                             .IsOk());
         // World anchor = (100, -80); screen center = (640, 360) -> screen anchor = (740, 280).
@@ -820,14 +839,14 @@ void TestCan02AnchorProjectionAndDisappear(TestContext& ctx) {
         NOVA_CHECK(ctx, world->SetLocal(hero, Transform2D::Translation(Vec2(200.0f, 10.0f))).IsOk());
         NOVA_CHECK(ctx, world->Refresh().IsOk());
         WorldAnchorProjection2D proj2;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
+        NOVA_CHECK(ctx, SceneExtractor2D::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
                                                             camera::CameraSample::FixedTick, proj2)
                             .IsOk());
         NOVA_CHECK(ctx, proj2.visible && proj2.screenAnchor.ApproxEquals(Vec2(840.0f, 340.0f), 1e-3f));
 
         // Hidden entity -> marked hidden and omitted (0 items emitted).
         WorldAnchorProjection2D projHidden;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), false, camSys, tok1,
+        NOVA_CHECK(ctx, SceneExtractor2D::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), false, camSys, tok1,
                                                             camera::CameraSample::FixedTick, projHidden)
                             .IsOk());
         NOVA_CHECK(ctx, !projHidden.visible);
@@ -841,7 +860,7 @@ void TestCan02AnchorProjectionAndDisappear(TestContext& ctx) {
         NOVA_CHECK(ctx, world->Destroy(EntityRef{wk, hero}).IsOk());
         NOVA_CHECK(ctx, world->Commit().IsOk());
         WorldAnchorProjection2D projDead;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
+        NOVA_CHECK(ctx, SceneExtractor2D::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
                                                             camera::CameraSample::FixedTick, projDead)
                             .IsOk());
         NOVA_CHECK(ctx, !projDead.visible);
@@ -1803,6 +1822,7 @@ int main() {
 
     RunCaseIsolated(context, "C10-01 frames cache, fences and rebind", TestBatchFrames);
     RunCaseIsolated(context, "C10-01 graph recording and tail split", TestBatchGraph);
+    RunCaseIsolated(context, "C10-01 offscreen prefix preflight and retry", TestOffscreenPrefix);
     RunCaseIsolated(context, "G09-01 GPU camera UBO and subframe interpolation",
                     TestG0901CameraUboAndSubframeInterpolation);
     RunCaseIsolated(context, "G09-02 five real blend pipelines and nearest/linear sampling",

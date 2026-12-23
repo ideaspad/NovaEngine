@@ -1900,6 +1900,35 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileTrackersAndBarriers(con
     rhi::detail::PodVec<CompiledPassInfo>& passes = m_scratchPasses;
     const rhi::detail::PodVec<FrozenUseEntry>& uses = m_scratchUses;
 
+    // Offscreen writes are speculative tracker scopes. Do not mark the committed
+    // texture as initialized until the complete sequence has passed validation.
+    for (const rhi::TextureHandle color : context.prefixColors) {
+        outFailedKind = rhi::ResourceKind::Texture;
+        outFailedHandle = color.value;
+        const auto desc = context.device->GetTextureDesc(color);
+        if (!desc) {
+            return desc.GetError();
+        }
+        if (!tracker.HasResource(rhi::ResourceKind::Texture, color.value)) {
+            const auto registered = tracker.RegisterTexture(color.value, desc.Value());
+            if (!registered) {
+                return registered.GetError();
+            }
+        }
+        auto recorded = tracker.BeginScope(++m_scopeCounter);
+        if (recorded) {
+            recorded = tracker.RecordUse(PassUsage::ColorAttachmentClear(color.value, rhi::StoreOp::Store).use);
+        }
+        if (recorded) {
+            recorded = tracker.EndScope();
+        }
+        if (!recorded) {
+            return recorded;
+        }
+    }
+    outFailedKind = rhi::ResourceKind::Buffer;
+    outFailedHandle = 0;
+
     size_t appliedUploadCursor = 0;
     auto applyLiveUploadsUpTo = [&](u32 segmentIndex, u32 passOrdinal, IRenderPass* pass) noexcept -> Result<void> {
         while (appliedUploadCursor < m_scratchUploads.Size()) {
@@ -3066,6 +3095,10 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::RecordPassRange(RenderContext&
 }
 
 Result<void> RenderPipeline::Render(RenderContext& context) noexcept {
+    if (!context.prefixSegments.IsEmpty() || !context.prefixColors.IsEmpty() ||
+        !context.prefixUploads.IsEmpty() || context.submitPrefix != nullptr) {
+        return NOVA_RP_ERR(ErrorCode::InvalidArgument, "a prefix requires segmented frame preflight", 0);
+    }
     if (!m_initialized) {
         return NOVA_RP_ERR(ErrorCode::InvalidState, "pipeline not initialized", 0);
     }
@@ -3187,6 +3220,40 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
     if (context.device->IsLost()) {
         return NOVA_RP_ERR(ErrorCode::DeviceLost, "device is lost", 0);
     }
+    const size_t prefixCount = context.prefixSegments.Size();
+    if (prefixCount != context.prefixColors.Size() ||
+        ((prefixCount != 0u) != (context.submitPrefix != nullptr)) ||
+        segments.Size() > UINT32_MAX || prefixCount > UINT32_MAX - segments.Size() ||
+        context.plannedUploads.Size() > UINT32_MAX ||
+        context.prefixUploads.Size() > UINT32_MAX - context.plannedUploads.Size()) {
+        return NOVA_RP_ERR(ErrorCode::InvalidArgument, "invalid frame prefix", 0);
+    }
+    for (const rhi::PlannedUploadDesc& up : context.prefixUploads) {
+        if (up.segmentIndex >= prefixCount) {
+            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "upload outside frame prefix", up.segmentIndex);
+        }
+    }
+    for (size_t i = 0; i < prefixCount; ++i) {
+        for (size_t prior = 0; prior < i; ++prior) {
+            if (context.prefixColors[prior] == context.prefixColors[i]) {
+                return NOVA_RP_ERR(ErrorCode::InvalidArgument, "duplicate prefix target", static_cast<u32>(i + 1u));
+            }
+        }
+        const auto& seg = context.prefixSegments[i];
+        bool writesColor = false;
+        if (seg.commandBuffer != nullptr) {
+            for (const auto& usage : seg.commandBuffer->UsageSummary()) {
+                if (usage.kind == rhi::ResourceKind::Texture && usage.handle == context.prefixColors[i].value &&
+                    usage.writes) {
+                    writesColor = true;
+                    break;
+                }
+            }
+        }
+        if (!writesColor) {
+            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "prefix missing attachment write", seg.logicalPassId);
+        }
+    }
     for (size_t s = 0; s < segments.Size(); ++s) {
         const FrameSegmentSpec& seg = segments[s];
         if (seg.encoder == nullptr || seg.outCommandBuffer == nullptr || seg.passCount == 0u) {
@@ -3270,7 +3337,15 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
 
     auto replayPrefixIntoTracker = [&](u32 confirmedUploadLimit, u32 succeededSegmentCount) noexcept {
         tracker.AbortSubmission();
-        const bool anyPrefix = (confirmedUploadLimit > 0u) || (succeededSegmentCount > 0u);
+        // This path is reached only after all prefix commands succeeded. Replay
+        // their color writes before any confirmed main uploads and reads.
+        for (const rhi::TextureHandle color : context.prefixColors) {
+            if (tracker.BeginScope(++m_scopeCounter).IsOk()) {
+                (void)tracker.RecordUse(PassUsage::ColorAttachmentClear(color.value, rhi::StoreOp::Store).use);
+                (void)tracker.EndScope();
+            }
+        }
+        const bool anyPrefix = prefixCount != 0u || (confirmedUploadLimit > 0u) || (succeededSegmentCount > 0u);
         if (!anyPrefix) {
             return;
         }
@@ -3328,15 +3403,29 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
     const rhi::DevicePreflightHandle effectivePreflight =
             context.preflightHandle.IsValid() ? context.preflightHandle : context.device->GetPreflightHandle();
     rhi::u64 preflightReservationId = 0u;
+    if (prefixCount != 0u && !effectivePreflight.IsValid()) {
+        tracker.AbortSubmission();
+        abortAllSegmentEncoders();
+        m_lastExecutedSlots.Clear();
+        ++m_abortedCount;
+        return NOVA_RP_ERR(ErrorCode::InvalidState, "frame prefix requires whole-frame preflight", 0);
+    }
     if (effectivePreflight.IsValid()) {
         m_scratchPreflightSegments.Clear();
         m_scratchPreflightUploads.Clear();
-        if (!m_scratchPreflightSegments.Reserve(segments.Size())) {
+        if (!m_scratchPreflightSegments.Reserve(prefixCount + segments.Size()) ||
+            !m_scratchPreflightUploads.Reserve(context.prefixUploads.Size() + m_cachedUploads.Size())) {
             tracker.AbortSubmission();
             abortAllSegmentEncoders();
             m_lastExecutedSlots.Clear();
             ++m_abortedCount;
             return NOVA_RP_ERR(ErrorCode::OutOfMemory, "preflight segment list allocation failed", 0);
+        }
+        for (const auto& seg : context.prefixSegments) {
+            (void)m_scratchPreflightSegments.TryPushBack(seg);
+        }
+        for (const auto& upload : context.prefixUploads) {
+            (void)m_scratchPreflightUploads.TryPushBack(upload);
         }
         for (size_t s = 0; s < segments.Size(); ++s) {
             rhi::PlannedSegmentDesc segDesc{};
@@ -3345,20 +3434,13 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
             (void)m_scratchPreflightSegments.TryPushBack(segDesc);
         }
         if (context.autoFlushPlannedUploads && !context.plannedUploads.IsEmpty()) {
-            if (!m_scratchPreflightUploads.Reserve(m_cachedUploads.Size())) {
-                tracker.AbortSubmission();
-                abortAllSegmentEncoders();
-                m_lastExecutedSlots.Clear();
-                ++m_abortedCount;
-                return NOVA_RP_ERR(ErrorCode::OutOfMemory, "preflight upload list allocation failed", 0);
-            }
             for (size_t i = 0; i < m_cachedUploads.Size() && i < context.plannedUploads.Size(); ++i) {
                 const FrozenUploadEntry& fu = *m_cachedUploads.TryGet(i);
                 if (!fu.live) {
                     continue;
                 }
                 rhi::PlannedUploadDesc upDesc{};
-                upDesc.segmentIndex = fu.segmentIndex;
+                upDesc.segmentIndex = static_cast<u32>(prefixCount) + fu.segmentIndex;
                 upDesc.uploadIndex = static_cast<rhi::u32>(i);
                 upDesc.commandByteOffset = rhi::kInvalidIndex32;
                 upDesc.kind = rhi::ResourceKind::Buffer;
@@ -3414,6 +3496,18 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
             preflightReservationId = 0u;
         }
     };
+
+    if (context.submitPrefix != nullptr) {
+        const Result<void> submitted = context.submitPrefix(context.prefixContext);
+        if (!submitted) {
+            tracker.AbortSubmission();
+            abortAllSegmentEncoders();
+            m_lastExecutedSlots.Clear();
+            ++m_abortedCount;
+            releasePreflight();
+            return submitted;
+        }
+    }
 
     // Phase 3: Submit segments in order. Only after all passes compiled & recorded cleanly do we flush writes & submit.
     rhi::SubmissionToken lastValidToken{};

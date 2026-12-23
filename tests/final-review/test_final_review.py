@@ -160,6 +160,16 @@ class AuditTests(unittest.TestCase):
         self.assertFalse(verify.inventory_complete(audit))
 
 
+    def test_inventory_requires_the_wasm_link_map_reader_and_its_regression(self):
+        is_file = Path.is_file
+        for entry in ("scripts/wasm_link_map.py", "scripts/test_shader_runtime_map.py"):
+            missing = verify.ROOT / entry
+            with self.subTest(entry=entry), mock.patch.object(
+                    Path, "is_file", lambda path: path != missing and is_file(path)):
+                audit = verify.ci_inventory(verify.ROOT, "release")
+                self.assertFalse(audit["ok"])
+                self.assertIn("missing " + entry, audit["errors"])
+
     def test_local_inventory_rejects_missing_or_reduced_contracts(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertFalse(verify.ci_inventory(Path(tmp), "release")["ok"])
@@ -482,17 +492,19 @@ class AuditTests(unittest.TestCase):
                     verify.ctest_metrics(verify.ROOT, folder, name)
 
     def test_compiled_web_host_needs_lifecycle_input_and_shutdown(self):
-        trace = "PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok"
+        trace = "PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok ime=ok"
         self.assertIn("delivery", verify.web_delivery(trace))
         for bad in ("", "PASS WEB_HOST", trace.replace("input=ok", "input=failed"),
-                    trace.removesuffix(" shutdown=ok"), trace + " incomplete"):
+                    trace.replace(" shutdown=ok", ""), trace.removesuffix(" ime=ok"),
+                    trace.replace("ime=ok", "ime=failed"), trace + " incomplete",
+                    trace + "\n" + trace, trace + "\n" + trace.replace("ime=ok", "ime=failed")):
             with self.assertRaises(ValueError):
                 verify.web_delivery(bad)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "run").mkdir()
             (root / "run.log").write_text(trace + "\n", encoding="utf-8")
-            full_trace = dict(lifecycle="ok", input="ok", surface="ok", identity="ok", shutdown="ok")
+            full_trace = dict(lifecycle="ok", input="ok", ime="ok", surface="ok", identity="ok", shutdown="ok")
             report = dict(passed=True, checks=[dict(
                 profile="release-2d-web-static", buildId="nova-1234",
                 compiled=True, browserExecuted=True, physicalDeviceExecuted=False,
@@ -501,9 +513,18 @@ class AuditTests(unittest.TestCase):
             path = root / "run/verification.json"
             verify.save(path, report)
             self.assertEqual(verify.suite_metrics("web_host", root)["checks"][0]["trace"], full_trace)
+            for field, value in (("compiled", False), ("browserExecuted", False),
+                                 ("physicalDeviceExecuted", True), ("buildId", "")):
+                bad_report = copy.deepcopy(report)
+                bad_report["checks"][0][field] = value
+                verify.save(path, bad_report)
+                with self.assertRaises(ValueError):
+                    verify.suite_metrics("web_host", root)
             for bad_trace in (
                 dict(lifecycle="ok", input="ok", shutdown="ok"),
                 dict(full_trace, surface="fail"),
+                dict(full_trace, ime="failed"),
+                {k: v for k, v in full_trace.items() if k != "ime"},
                 dict(full_trace, identity="fail"),
                 {k: v for k, v in full_trace.items() if k != "surface"},
                 {k: v for k, v in full_trace.items() if k != "identity"},
@@ -642,9 +663,9 @@ class AuditTests(unittest.TestCase):
             # runtime_2d: require both WASM and WebGL2, reject skipped browser checks
             rt = root / "runtime_2d"
             (rt / "run").mkdir(parents=True)
-            (rt / "run.log").write_text("ALL CHECKS PASSED. Report written\n", encoding="utf-8")
             fixture = runpy.run_path(str(verify.ROOT / "ci/test_verify_clean_build.py"))
             rt_data = fixture["_valid_runtime2d_report"]()
+            (rt / "run.log").write_text(fixture["_valid_runtime2d_log"](rt_data), encoding="utf-8")
             verify.save(rt / "run/verify_report.json", rt_data)
             self.assertEqual(verify.suite_metrics("runtime_2d", rt)["shaders"], "PASS")
             for change in (dict(wasmWebGL2Gpu=dict(status="SKIPPED")), dict(wasmTests=dict(status="PASS", suites=0))):
@@ -655,6 +676,31 @@ class AuditTests(unittest.TestCase):
             verify.save(rt / "run/verify_report.json", rt_data)
             with self.assertRaises(ValueError):
                 verify.suite_metrics("runtime_2d", rt)
+
+    def test_runtime2d_missing_required_child_in_both_report_and_log(self):
+        fixture = runpy.run_path(str(verify.ROOT / "ci/test_verify_clean_build.py"))
+        data = fixture["_valid_runtime2d_report"]()
+        children = data["wasmTests"]["childPrograms"]
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp)
+            (rt / "run").mkdir()
+
+            def read_metrics():
+                verify.save(rt / "run/verify_report.json", data)
+                (rt / "run.log").write_text(fixture["_valid_runtime2d_log"](data), encoding="utf-8")
+                return verify.suite_metrics("runtime_2d", rt)
+
+            self.assertEqual(read_metrics()["shaders"], "PASS")
+            # The report and trace agree with each other, but omit a required child.
+            required = fixture["_CASES"]["CASES"]
+            self.assertIn("nova_offscreen_retire_tests", required)
+            self.assertIn("nova_catalog_texture_transaction_tests", required)
+            complete = list(children)
+            for omitted in required:
+                with self.subTest(omitted=omitted):
+                    children[:] = [row for row in complete if row["name"] != omitted]
+                    with self.assertRaisesRegex(ValueError, "runtime_2d verification failed"):
+                        read_metrics()
 
     def test_outside_batch_classification_zero_uncategorized(self):
         # Every static classification entry must exist on disk and never overlap SUITES.
@@ -682,6 +728,35 @@ class AuditTests(unittest.TestCase):
         inv_bad = verify.suite_inventory(synthetic, verify.SUITES, [], tier="all")
         self.assertEqual(inv_bad["uncategorized"], 1)
         self.assertEqual(inv_bad["uncategorized_scripts"], ["tests/unknown_unregistered/verify.py"])
+
+    def test_inventory_discovers_new_siblings_without_inheriting_classification(self):
+        known = {
+            "tests/harden_kernel/verify_fixed_step.py": "legacy_or_manual_probe",
+            "tests/reload_dascript/verify_web_reload.py": "device_or_external_blocked",
+            "tests/presentation/integration/verify_property_frames.py": "legacy_or_manual_probe",
+        }
+        frozen = dict.fromkeys([*verify.SUITES.values(), *known], "a" * 64)
+        for ignored in ("tests/final-review/verify.py", "tests/harden_kernel/test_step.py"):
+            frozen[ignored] = "b" * 64
+        unknown = [
+            "tests/harden_kernel/verify_fixed_step_v2.py",
+            "tests/reload_dascript/new_target/verify.py",
+            "tests/reload_dascript/verify_web_reload_extra.py",
+            "tests/presentation/integration/verify_property_frames_extra.py",
+        ]
+        for tier in verify.TIER_CHOICES:
+            with self.subTest(tier=tier):
+                active = verify.resolve_active_suites(verify.ROOT, tier=tier)
+                audit = dict(ci=dict(ok=True), standalone_suites=[])
+                before = verify.suite_inventory(frozen, active, [], tier=tier)
+                self.assertEqual(before["discovered"], len(verify.SUITES) + len(known))
+                self.assertEqual({row["script"]: row["outside_category"] for row in before["rows"]
+                                  if row["script"] in known and row["state"] == "outside_batch"}, known)
+                self.assertTrue(verify.inventory_complete(dict(audit, suite_inventory=before)))
+                after = verify.suite_inventory(frozen | dict.fromkeys(unknown, "c" * 64), active, [], tier=tier)
+                self.assertEqual(after["uncategorized_scripts"], sorted(unknown))
+                self.assertEqual(after["uncategorized"], len(unknown))
+                self.assertFalse(verify.inventory_complete(dict(audit, suite_inventory=after)))
 
     def test_inventory_checks_sources_without_substituting_for_a_run(self):
         audit = {
@@ -889,6 +964,28 @@ class AuditTests(unittest.TestCase):
             eng_md = (out_eng / "inventory.md").read_text(encoding="utf-8")
             self.assertIn("product_release_gate=BLOCKED", eng_md)
             self.assertIn("## Dual-Gate Verdict", eng_md)
+            self.assertIn("Runtime2D historical minimum of 28 in-process suites", eng_md)
+            self.assertNotIn("Runtime2D executed", eng_md)
+            fixture = runpy.run_path(str(verify.ROOT / "ci/test_verify_clean_build.py"))
+            runtime = dict(name="runtime_2d", status="pass", commands=[], metrics=fixture["_valid_runtime2d_report"]())
+            batch = dict(eng_json, scope="engineering", results=[runtime])
+            cases = fixture["_CASES"]
+            suites = len(cases["REQUIRED_SUITES"])
+            children = len(cases["CASES"])
+            wasm = runtime["metrics"]["wasmTests"]
+            self.assertEqual(wasm["inProcessCases"], list(cases["REQUIRED_SUITES"]))
+            self.assertEqual([row["name"] for row in wasm["childPrograms"]], list(cases["CASES"]))
+            self.assertIn(f"Runtime2D executed {suites} in-process suites and {children} separate child programs",
+                          verify.markdown(batch))
+            wasm["inProcessCases"].append("TestFutureExtension")
+            wasm["suites"] += 1
+            self.assertIn(f"Runtime2D executed {suites + 1} in-process suites and {children} separate child programs",
+                          verify.markdown(batch))
+            wasm["childPrograms"].append(dict(wasm["childPrograms"][-1], name="future_program"))
+            self.assertIn(f"Runtime2D executed {suites + 1} in-process suites and {children + 1} separate child programs",
+                          verify.markdown(batch))
+            runtime["status"] = "fail"
+            self.assertNotIn("Runtime2D executed", verify.markdown(batch))
 
 
 class ArchiveTests(unittest.TestCase):
@@ -912,7 +1009,7 @@ class ArchiveTests(unittest.TestCase):
             batch["vendor_lock"] = verify.freeze_vendor_lock(out, vendor / "artifacts.json", env)
         verify.save(out / "plan.json", batch)
         logs = dict(docs="OK 1 documents", shader_runtime="ALL PASS:", entity_handle_compat="RESULT: PASS",
-                    web_host="PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok")
+                    web_host="PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok ime=ok")
         rows = []
         for name in names:
             if name == "wasm_budget_2d":
@@ -1038,7 +1135,7 @@ class ArchiveTests(unittest.TestCase):
     def suite_data(self, run, name):
         run.mkdir()
         if name == "web_host":
-            trace = dict.fromkeys(("lifecycle", "input", "surface", "identity", "shutdown"), "ok")
+            trace = dict.fromkeys(("lifecycle", "input", "ime", "surface", "identity", "shutdown"), "ok")
             check = dict(buildId="test", compiled=True, browserExecuted=True, physicalDeviceExecuted=False, trace=trace)
             verify.save(run / "verification.json", dict(passed=True, checks=[check]))
         elif name == "entity_handle_compat":
@@ -1352,7 +1449,7 @@ class ArchiveTests(unittest.TestCase):
                 return src, frozen, revision
 
             logs = dict(docs="OK 1 documents", shader_runtime="ALL PASS:", entity_handle_compat="RESULT: PASS",
-                        web_host="PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok")
+                        web_host="PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok ime=ok")
 
             def fake_execute(name, src, out, rev, batch_id, env, em, suites=None):
                 folder = out / name

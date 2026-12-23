@@ -21,6 +21,12 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/core-2d-stress_wasm_oom/run")
 DEFAULT_MIRROR = Path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain")
 
@@ -307,7 +313,7 @@ def build_and_audit(
 
     # Audit link map for zero forbidden OS/GPU/script/vendor dependencies.
     map_text = (bdir / "nova_stress_wasm_oom.map").read_text(encoding="utf-8", errors="replace")
-    bad_link = FORBIDDEN_LINK.search(map_text)
+    bad_link = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     require(bad_link is None, f"{cfg_name}: forbidden link dependency {bad_link.group(0) if bad_link else ''}")
 
     # Audit direct link list contains all target subsystems.

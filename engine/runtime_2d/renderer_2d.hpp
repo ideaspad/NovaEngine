@@ -17,12 +17,20 @@ namespace nova::runtime2d {
 
 namespace detail {
 
-// Only slot acquisition can defer presentation. Other capacity errors (including
-// BatchFrames2D view or binding exhaustion) must still reach the error path.
+// Only these two specific GPU waits defer presentation. A full batch, missing
+// binding or an oversized glyph is a regular capacity error.
 inline constexpr char kFrameSlotBackpressureSource[] = "Renderer2D.BatchFrames2D.BeginFrame";
 
 [[nodiscard]] inline bool IsFrameSlotBackpressure(const Error& error) noexcept {
     return error.code == ErrorCode::OutOfCapacity && error.sourceTag == StringView(kFrameSlotBackpressureSource);
+}
+
+[[nodiscard]] inline bool IsGlyphFencePending(const Error& error) noexcept {
+    return error.code == ErrorCode::OutOfCapacity && error.sourceTag == StringView("UI.GlyphAtlas.InFlight");
+}
+
+[[nodiscard]] inline bool IsPresentationBackpressure(const Error& error) noexcept {
+    return IsFrameSlotBackpressure(error) || IsGlyphFencePending(error);
 }
 
 } // namespace detail
@@ -131,6 +139,7 @@ struct Renderer2DImpl;
 // - Public header strictly hides Vulkan, WebGL2, shader blobs, RmlUi, and STL (ADR-0012).
 class Renderer2D {
 public:
+    static constexpr rhi::ColorF kMainClearColor{0.05f, 0.08f, 0.14f, 1.0f};
     static constexpr uint32_t kFrameSlots = 3u;
 
     Renderer2D() noexcept = default;
@@ -150,6 +159,9 @@ public:
     // Cross-frame external texture view cache invalidation & GPU-fence-safe retirement (G13 / RFC-0012):
     // - Regular frames keep external views cached across frames (0 per-frame destroy/recreate, 0 slot gen burn).
     // - Call InvalidateExternalTextureView / InvalidateAllExternalTextureViews on UI close / font / locale change.
+    [[nodiscard]] Result<void> MarkExternalColorTarget(rhi::TextureHandle texture) noexcept;
+    // The live effect consumes the complete sampled target at its requested square extent.
+    [[nodiscard]] Result<void> MarkLiveVfxColorTarget(rhi::TextureHandle texture, uint32_t sampledSide) noexcept;
     void InvalidateExternalTextureView(rhi::TextureHandle texture) noexcept;
     void InvalidateAllExternalTextureViews() noexcept;
     void ReclaimRetiredExternalViews() noexcept;
@@ -164,9 +176,9 @@ public:
 
     // Consumes deterministic JobSystem per-actor visibility/AABB results before scene extraction & submission.
     void ApplyJobVisibilityResults(Span<const ActorVisibilityResult> results, uint64_t visibilityHash) noexcept;
-    [[nodiscard]] uint32_t FilterVisibleBindings(Span<const render::SceneSpriteBinding> candidates,
+    [[nodiscard]] uint32_t FilterVisibleBindings(Span<const render::FrozenSpriteRecord> candidates,
                                                  Span<const uint32_t> candidateActorIndices,
-                                                 Span<render::SceneSpriteBinding> outVisible) noexcept;
+                                                 Span<render::FrozenSpriteRecord> outVisible) noexcept;
     [[nodiscard]] uint32_t LastJobVisibleSprites() const noexcept { return m_jobVisibleSprites; }
     [[nodiscard]] uint32_t LastJobCulledSprites() const noexcept { return m_jobCulledSprites; }
     [[nodiscard]] uint64_t LastVisibilityHash() const noexcept { return m_visibilityHash; }
@@ -175,7 +187,12 @@ public:
     // with completeFinalSubmission=false (0 WaitIdle calls, 0 implicit readback).
     [[nodiscard]] Result<void> RenderFrame(const render::Graphics2D& graphics, render::Batcher2D& batcher,
                                            rhi::ColorF clearColor, RenderFrameStats* outStats = nullptr,
-                                           rhi::TextureViewHandle overrideColorView = {}) noexcept;
+                                           rhi::TextureViewHandle overrideColorView = {},
+                                           Result<void> (*beforeUpload)(void*) noexcept = nullptr,
+                                           void* prepareCtx = nullptr) noexcept;
+
+    // Includes a successfully submitted prefix of a failed main frame, if any.
+    [[nodiscard]] rhi::SubmissionToken LastSubmissionToken() const noexcept;
 
     // On-demand readback API (strictly opt-in; never invoked on normal present frames).
     void RequestReadback() noexcept { m_readbackPending = true; }
@@ -206,11 +223,18 @@ public:
     [[nodiscard]] FramePathTelemetry LastFramePathTelemetry() const noexcept;
 
     // TD-030: Dynamic offscreen render target execution (0 WaitIdle, clamped viewport, real RHI pass).
-    [[nodiscard]] Result<rhi::SubmissionToken> RenderOffscreenTarget(
+    // Record and freeze data for whole-frame validation. Only the beforeUpload callback
+    // may submit a prepared target. Discard releases all unsubmitted candidates.
+    [[nodiscard]] Result<void> PrepareOffscreenTarget(
         rhi::TextureHandle targetTex, uint32_t targetWidth, uint32_t targetHeight,
         const Mat3& worldToTargetPixel, rhi::Rect2D clampedViewport, rhi::ColorF clearColor,
         const render::Graphics2D& graphics, render::Batcher2D& batcher,
         uint32_t* outDrawCalls = nullptr, bool skipDrawsOnEmptyViewport = false) noexcept;
+    [[nodiscard]] Result<rhi::SubmissionToken> SubmitPreparedOffscreenTarget(rhi::TextureHandle targetTex) noexcept;
+    void DiscardPreparedOffscreenTargets() noexcept;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    void FailNextOffscreenBindingForTest() const noexcept;
+#endif
     [[nodiscard]] Result<void> ReadbackTextureRGBA8(rhi::TextureHandle texture, uint32_t width, uint32_t height,
                                                     Span<uint8_t> outRgba) noexcept;
 
@@ -226,6 +250,18 @@ public:
                                                       Span<const CookedArtifactBlob> blobs) noexcept;
 
     // Multi-texture project asset registry (RFC-0012 §5.1: >= 4 independent textures/atlases with AtlasView UV).
+    // Owner thread between frames. Mark obsolete IDs before adding new IDs at capacity.
+    // The returned candidate handles are private until Commit. Any failed Prepare
+    // poisons this batch and Rollback (or Commit) then drops all its candidates.
+    [[nodiscard]] Result<void> BeginProjectTextureBatch() noexcept;
+    [[nodiscard]] Result<rhi::TextureHandle> PrepareProjectTextureRGBA8(
+        uint64_t assetId, uint32_t width, uint32_t height, Span<const uint8_t> rgbaPixels,
+        bool premultiplied = false) noexcept;
+    [[nodiscard]] Result<void> PrepareProjectTextureRemoval(uint64_t assetId) noexcept;
+    void CommitProjectTextureBatch() noexcept;
+    void RollbackProjectTextureBatch() noexcept;
+    [[nodiscard]] bool ProjectTextureAt(uint32_t index, uint64_t& assetId, uint32_t& width, uint32_t& height,
+                                        rhi::TextureHandle& texture) const noexcept;
     [[nodiscard]] Result<void> RegisterProjectTextureRGBA8(uint64_t assetId, uint32_t width, uint32_t height,
                                                            Span<const uint8_t> rgbaPixels,
                                                            bool premultiplied = false) noexcept;
@@ -288,7 +324,14 @@ public:
 
 private:
     friend struct Runtime2DAppImpl;
+    [[nodiscard]] Result<void> MarkColorTargetImpl(rhi::TextureHandle texture, uint32_t sampledSide) noexcept;
     friend class Runtime2DApp;
+    // Reserve the new target before the last fallible host operation. On
+    // rejection, only the unpublished candidate is eligible for retirement.
+    using ResizeCommit = Result<void> (*)(void*) noexcept;
+    [[nodiscard]] Result<void> ResizeWithCommit(uint32_t width, uint32_t height, ResizeCommit commit,
+                                                 void* context) noexcept;
+    [[nodiscard]] bool TrimAssetCache(AssetTrimReport& report) noexcept;
     [[nodiscard]] Result<void> ValidateReplacementDevice(const rhi::IDevice* newDevice) const noexcept;
     void BindWorldProjection(uint16_t canvas, const Mat3& toScreen) noexcept;
     void SetScreenCanvasId(uint16_t screenCanvasId) noexcept;
@@ -350,7 +393,7 @@ private:
     bool m_externalSpriteLoaded = false;
     uint32_t m_spriteAtlasWidth = 0u;
     uint32_t m_spriteAtlasHeight = 0u;
-    Array<uint8_t> m_cachedExternalSpriteRgba;
+    Array<uint8_t> m_spriteUploadScratch;
 
     rhi::TextureHandle m_colorTex{};
     rhi::TextureViewHandle m_colorView{};

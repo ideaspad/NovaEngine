@@ -174,6 +174,10 @@ struct SpineEventRecord {
     float floatValue = 0.0f;
     SpineBoundedText eventName{};
     SpineBoundedText stringValue{};
+    // Empty and unflagged is a genuine empty field. An oversized name is
+    // suppressed, while a truncated value retains a complete UTF-8 prefix.
+    bool eventNameTruncated = false;
+    bool stringValueTruncated = false;
 };
 
 // Extended 4-byte Unorm8x4 dark-tint vertex stream (spine.md §6.1).

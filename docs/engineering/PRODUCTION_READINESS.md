@@ -27,14 +27,24 @@
 
 每次晋级按[十五项检查](DEFINITION_OF_DONE.md)归档。功能完整性、集成、正确性、恢复、性能、内存、线程、跨平台、维护与交付分别记录通过、失败、未测、阻塞或有复核依据的 N/A。每一项附领域、目标、修订、依赖锁、制品哈希、场景和输入、预期与实测、原始记录、作者、复核人、日期。模块接口、目标设备、预算或依赖改变时重开受影响行，保留原判据和证据。用例失败后降至仍有证据的等级，不以平均分抵消阻塞。
 
+## 2026-12-21 的复验范围
+
+本机实现复核涉及 Windows、现有 Adreno 设备、桌面与移动浏览器。[新增判据](TESTING.md#会话重建纹理转交与表现帧复测)要求同版重编与实际消费者复测。工程和模板输入、打包文件、运行中的制品、画面与退出记录分开核对。Apple 和其他 GPU、第二款独立游戏、作者盲测、签名及批准仍按正式验收材料判定。
+
+## 2026-12-20 的证据边界
+
+[本批复核](../../reports/maturity-audit.md)按 25 个领域给出已接入路径、实测、反例和剩余验证。它是下表的补充，保留各行的正式级别和既有证据。独立复核按 15 项检查逐行执行，专项支持的范围以制品、宿主和硬件为限。C24 独立试用仍阻塞，P23/P24 继续验证，P25 未通过。不能以本地命令通过代替产品授权。
+
+历史条目记载过两款 Web 工程。本批按已知目录核对未取得 `star_dodger` 和 `potion_workshop` 可重建的完整输入。已有 Starfall 的多种脚本、Spine、VFX 和各端导出均有共同来源。按 [GAME-01 与 GAME-02](PRODUCTION_VALIDATION.md)分别核实作者独立性、不同玩法及同代制品。本批不沿用原有关于第二款工程的验收推断。
+
 ## 25 个领域的初判
 
-2026-12-17 依据 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)，鸿蒙不纳入当前支持范围）与 [ADR-0026](../adr/0026-native-graphics.md)（`Accepted`），正式游戏交付与开发验证目标确立为 **Windows（Native Win32 / Direct3D 12）、Android（GLES3 + Vulkan）、iOS（Metal）、Web（WASM + WebGL2）四平台**；领域编号仍保留 25 个现行领域（01–16、18–26，17 号自研动画已按 [ADR-0020](../adr/0020-core-scope.md) 移出并空置）。历史 2026-12-16 执行的 ADR-0021 Wave 1–5 清理记录（当时曾删除旧 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、Win32 Vulkan Surface、`tests/asan_native/` 及 MinGW CTest 腿）保留作现状追溯：当前代码侧已完备验证 Web（WASM + WebGL2）与 Android NDK 基础壳，Windows 原生 DX12 后端/运行壳/导出/测试腿（`engine/rendering/rhi/backends/d3d12/`、`shells/windows_dx12/`）待 N02 落地，Android 正式 APK/AAB 编译导出待 N01 打通，iOS 运行壳/Metal 图形后端/导出及真机验证待 N03 落地；任一平台均不得替代其余平台放行。
+2026-12-17 依据 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)，鸿蒙不纳入当前支持范围）与 [ADR-0026](../adr/0026-native-graphics.md)（`Accepted`），正式游戏交付与开发验证目标确立为 **Windows（Native Win32 / Direct3D 12）、Android（GLES3 + Vulkan）、iOS（Metal）、Web（WASM + WebGL2）四平台**；领域编号仍保留 25 个现行领域（01–16、18–26，17 号自研动画已按 [ADR-0020](../adr/0020-core-scope.md) 移出并空置）。历史 2026-12-16 执行的 ADR-0021 Wave 1–5 清理记录（当时曾删除旧 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、Win32 Vulkan Surface、`tests/asan_native/` 及 MinGW CTest 腿）供历史追溯。此后 N02 已有 Windows D3D12 后端、宿主、导出与实测，N01 已有 Android 两后端导出与真机记录，N03 已有 iOS 运行壳和 Metal 可移植契约验证。Apple 端仍需目标工具链和真机。各端独立验收。
 
-**当前验收范围**
+**2026-12-19 及更早批次的历史验收记录**
 - **2026-12-19 统一主线 `HEAD b0e0fe6`（`b0e0fe6e81f70320c05b07ffc0b3d0df8f015628`，承接 `70e1620 -> 7b0d803 -> 892476e -> b0e0fe6` 共 33 个提交；引擎/壳/工具代码与 `892476e` 完全一致，`b0e0fe6` 仅修正 `tests/diagnostics/verify.py` 7 头文件断言）多端工程与可得真机交付批次**：
   - 合入 Wave 2 正式运行链装配（TD-019/020/025/030）、N03-M01..M08 Windows 主机契约（仅主机契约，不代 Mac 实机）、RFC-0017 Android Vulkan 三档选路与换链退役、N02 D3D12 恢复/原生 MSVC ASan/Compute PSO 缓存（`2f5dfd5`，RTX 3060 Ti 提速 `21.8×–540.2×`）、Clang 19 `offsetof` 修复（`e5fdef3`）及 3 项真机 Android P0 闭环修复（`0ed9492`/`607d453`/`892476e` + `f1f2635`）。
-  - 同源外部游戏 `Starfall Survivor`（`batch-892476e`）完成四端封装并过 `n04_evidence.py --packages-only`（`WebGL2`/`GLES3`/`Vulkan`/`D3D12` 4/4 Ed25519 验签通过、`contentSha256=1112f9fd...`、`Metal` 标 `notSupplied`；Tier A `wasm br=356,916 B <= 357,852 B`，`ci/perf_baseline.json` 未改）；完成 RTX 3060 Ti V12 真足时 `3×(>=30s+>=120s)` D3D12 & Chrome 159 WebGL2 配对实测、Desktop Chrome 159 `30.50m` 长稳、Windows D3D12 40/40 冷启 + `DEVICE_REMOVED` GBV/DRED 零错 + `30.14m` 长稳（DXGI Local VRAM 零增，诚实披露 `19m21s` 连续前景/`~10.3m` 失焦暂停）与 Domain 03 原生 MSVC `0/1/2/4/8` 真多线程验证（`5.061×`/`4.581×` 提速）；完成**双 Android 真机同包对照**（同一 `892476e` `android/Vulkan` `game.apk`/`universal.apk` 在 `4be26c9c` Adreno 640 Vulkan `1.1.128` 实跑 `policy=classic` + `30.52m` 长稳 0 错，在 `4875af18` Xiaomi 15 Pro Adreno 830 Android 17 Vulkan `1.3.284` 实跑 **`policy=enhanced`** + 20/20 冷启 + 与 GLES3 逐像素一致 + 120 FPS `11.0m` 局部长稳因 USB 断开中断；`4be26c9c` GLES3 `30.53m` 长稳消除 R32 Java 堆漂移；双机 Chrome 151/158 `TD-018` + `4875af18` Chrome 158 `30.50m` 长稳）；**`C:/AA/.temp/NovaEngine/review-b0e0fe6` 终审归档 46/46 PASS**（`batch_id=9f6b5395...`，`30/30` WASM CTest，`android` `4be26c9c` 实机通过，`uncategorized=0`，`post_run_clean=True`，`--verify-archive` exit `0` 验毕 `249` 文件，独立 `14/14` 性能门禁 PASS `evict4096_p50_us=278.80 us`，保留首跑 `review-892476e` `45/46` 记录）。
+  - 同源外部游戏 `Starfall Survivor`（`batch-892476e`）完成三个平台的四个后端包验证，Android 分为两包，未含 iOS Metal。通过 `n04_evidence.py --packages-only`（`WebGL2`/`GLES3`/`Vulkan`/`D3D12` 4/4 Ed25519 验签通过、`contentSha256=1112f9fd...`、`Metal` 标 `notSupplied`；Tier A `wasm br=356,916 B <= 357,852 B`，`ci/perf_baseline.json` 未改）；完成 RTX 3060 Ti V12 真足时 `3×(>=30s+>=120s)` D3D12 & Chrome 159 WebGL2 配对实测、Desktop Chrome 159 `30.50m` 长稳、Windows D3D12 40/40 冷启 + `DEVICE_REMOVED` GBV/DRED 零错 + `30.14m` 长稳（DXGI Local VRAM 零增，诚实披露 `19m21s` 连续前景/`~10.3m` 失焦暂停）与 Domain 03 原生 MSVC `0/1/2/4/8` 真多线程验证（`5.061×`/`4.581×` 提速）；完成**双 Android 真机同包对照**（同一 `892476e` `android/Vulkan` `game.apk`/`universal.apk` 在 `4be26c9c` Adreno 640 Vulkan `1.1.128` 实跑 `policy=classic` + `30.52m` 长稳 0 错，在 `4875af18` Xiaomi 15 Pro Adreno 830 Android 17 Vulkan `1.3.284` 实跑 **`policy=enhanced`** + 20/20 冷启 + 与 GLES3 逐像素一致 + 120 FPS `11.0m` 局部长稳因 USB 断开中断；`4be26c9c` GLES3 `30.53m` 长稳消除 R32 Java 堆漂移；双机 Chrome 151/158 `TD-018` + `4875af18` Chrome 158 `30.50m` 长稳）；**`C:/AA/.temp/NovaEngine/review-b0e0fe6` 终审归档 46/46 PASS**（`batch_id=9f6b5395...`，`30/30` WASM CTest，`android` `4be26c9c` 实机通过，`uncategorized=0`，`post_run_clean=True`，`--verify-archive` exit `0` 验毕 `249` 文件，独立 `14/14` 性能门禁 PASS `evict4096_p50_us=278.80 us`，保留首跑 `review-892476e` `45/46` 记录）。
   - **严格维持分级与发布门禁**：现行 25 领域继续保持 **`L3 25 项（0 个 L4/L5）`**，`24 AI-Probe` 维持 **`阻塞`**，**`product_release_gate = BLOCKED`**（严禁由本地工程通过或部分真机结果自行晋级 L4 或批准发布；剩余外部阻塞为 Mac/Xcode 27/iOS Metal & Safari、ARM Mali/Immortalis 非 Adreno 多 GPU 与 Vulkan 1.2/1.3-partial、正式发布签名与已批工具链锁、第 2 款独立外部游戏及人工 `BLIND-03`/`PILOT-01..04`，详见 [handoff-mac-device-signing.md](../../reports/handoff-mac-device-signing.md)）。
 - **2026-12-17 纯核心引擎工业化加固（`TASK-009-08`～`11` / `C01-01`～`C26-02` 30/30 子项）已完成同版工程矩阵复核（`verifier` `#888`）**：同版 46 项发布工程矩阵 **46/46 PASS**（`41/41` 清单 `uncategorized=0`、`30/30` 根默认 64 KiB 栈 WASM CTest、176/176 Python 单测、518 份自有 C++/H 0 STL 违规），并同步闭环外部独立审计（`audit-core-1217-471f`）全部 7 项发现（`P0-01/02`、`P1-01..05`）。该批次因 2026-12-15 的 5 份仓外历史 M0/M1 归档缺失，终审进程返回 1。现行终审将这些历史核验结果逐项标为 `historical_only`，保留原始失败记录。当前批次仍须完整回读。
 - 按 [ADR-0019](../adr/0019-production-gates.md) 和 [ADR-0023](../adr/0023-drop-remote-ci-repro.md) 分开判定本地工程回归和产品放行。桌面与物理移动浏览器冷启、长稳预算、独立作者盲测与独立发布审批仍缺证。
@@ -48,7 +58,7 @@
 
 复核时将上表标准应用到[正式二维渲染](../../engine/runtime_2d/renderer_2d.cpp)、[Runtime2D 装配与恢复](../../engine/runtime_2d/runtime_app.cpp)和[脚本桥](../../engine/runtime_2d/script_bridge_das.cpp)。表中证据列的专项报告只证明对应测试路径。复验应从导出游戏触发同一能力，不能由测试夹具另写的适配器代为完成。
 
-下表前 25 行为现行领域。等级、接入及原批次记录供追溯，依赖已退役输入的结论均待复核，不能当作当前覆盖。第 17 行仅作历史记录，不计入现行统计。
+下表前 25 行为现行领域。等级、接入及原批次记录供追溯，依赖已退役输入的结论均待复核，不能当作当前覆盖。表末编号 17 的自研动画仅作历史记录，不计入现行统计。
 
 | 领域号 | 领域 | 等级 | 接入 | 生产 | 验收主项 | 下一步与通过条件 | 实现、回归与证据 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -56,7 +66,7 @@
 | 02 | Memory | L3 | 正式接入 | 待验 | BUD-02 | [C02-01](../../specs/009-industrial/work.md) · 移动浏览器空壳基线与整局驻留峰值，分列进程、WASM 堆和 GPU 可得数据（BUD-02 已独立复核，待父包结项） | [MEM STAT](../../specs/002-m1/work.md) · [CHECK-03](../../specs/006-m5/work.md) · [SUST-02](../../specs/009-industrial/work.md) · [证据](../../tests/bud02_memory_attribution/evidence.md) |
 | 03 | Jobs | L3 | 正式接入 | 待验 | WIRE-02 | [C03-01](../../specs/009-industrial/work.md) · 30 分钟真机长稳与热降频下调度尾延迟(SUST-02) | [JOB](../../specs/002-m1/work.md) · [CHECK-04](../../specs/006-m5/work.md) · [证据](../../tests/check04_job_gameplay/evidence.md) |
 | 04 | Kernel | L3 | 正式接入 | 待验 | FIX-03 | [C04-01](../../specs/009-industrial/work.md) · 复核固定步时间边界、失败步回滚与 30 分钟移动真机长稳（SUST-02） | [KERN TICK](../../specs/002-m1/work.md) · [FIX-05](../../specs/009-industrial/work.md) · [验证入口](../../engine/runtime_2d/verify.py) |
-| 05 | PAL | L3 | 正式接入 | 待验 | FIX-06 | [C05-01](../../specs/009-industrial/work.md) · Android Native 真机(4be26c9c)壳已复核；按 [ADR-0024](../adr/0024-four-platform-delivery.md) 补齐移动浏览器前后台/恢复、重建 Windows 运行壳、打通 Android 正式导出并落地 iOS 运行壳与真机验证 | [PAL HEAD](../../specs/002-m1/work.md) · [WEB](../../specs/004-m3/work.md) · [Android真机](../../tests/android/evidence.md) |
+| 05 | PAL | L3 | 正式接入 | 待验 | FIX-06 | [C05-01](../../specs/009-industrial/work.md) · Android Native 真机(4be26c9c)壳已复核；按 [ADR-0024](../adr/0024-four-platform-delivery.md) 复核本版 Windows 运行壳、Android 导出和设备恢复，补齐移动浏览器前后台切换和 iOS 真机记录 | [PAL HEAD](../../specs/002-m1/work.md) · [WEB](../../specs/004-m3/work.md) · [Android真机](../../tests/android/evidence.md) |
 | 06 | Scene | L3 | 正式接入 | 待验 | FIX-01 | [C06-01](../../specs/009-industrial/work.md) · 30 分钟连续切关长稳与真机内存斜率(SUST-02) | [WORLD POOL TREE SNAP](../../specs/002-m1/work.md) · [验证入口](../../engine/runtime_2d/verify.py) |
 | 07 | RHI | L3 | 正式接入 | 待验 | WIRE-04 | [C07-01](../../specs/009-industrial/work.md) · 已接入 Runtime2D 与双仓外游戏 WebGL2（含设备重建 `diffRecover=0`、实时 `drawingBuffer` 与 Redmi K20 Pro Adreno 640 12/12 通过）；待 Google Chrome Android 与 30 分钟真机长稳评 L4 | [DEV GPU GL CONF](../../specs/003-m2/work.md) · [FIX-04](../../specs/009-industrial/work.md) |
 | 08 | Shader | L3 | 正式接入 | 待验 | WIRE-05 | [C08-01](../../specs/009-industrial/work.md) · C22-04 已接入 `ShaderLibrary` + 4 内置管线与 `WarmupPipelineIndex`（`pipeHits=104`）；待多设备冷帧与 30 分钟长稳评 L4 | [SL BIND](../../specs/003-m2/work.md) · [BUD-01](../../specs/009-industrial/work.md) · [证据](../../tests/wire05_shader_prewarm/evidence.md) |
@@ -76,10 +86,10 @@
 | 23 | Diagnostics | L3 | 正式接入 | 待验 | SUST-04 | [C23-01](../../specs/009-industrial/work.md) · C22-03/05、P1-05 与 §5.5 已接入 `buildId`/`sessionId`、Shipping 0 调试符号、多标签与 bfcache 归因保护；待真机崩溃长稳评 L4 | [DIAG](../../specs/005-m4/work.md) · [证据](../../tests/sust04_crash_diag/evidence.md) |
 | 24 | AI-Probe | L3 | 正式接入 | 阻塞 | PILOT-03 | [C24-01](../../specs/009-industrial/work.md) · C22-05 已正式接入 Development Runtime2D 且 Shipping 0 符号；仍缺真实独立作者盲测分母（BLIND-03/PILOT-03），保持阻塞 | [PROBE BLIND](../../specs/005-m4/work.md) · [证据](../../tests/probe08_gpu/evidence.md) |
 | 25 | Packaging | L3 | 正式接入 | 待验 | C25-01 | 复核本地原子导出、目录重叠拒绝、两次更名间中断恢复、同制品运行和整包回退（双仓外游戏实测通过） | [PKG EXPORT-10 REL](../../specs/005-m4/work.md) · [C25-01](../../specs/009-industrial/work.md) · [发布恢复测试](../../scripts/test_publish_recovery.py) |
-| 26 | Testing与CI | L3 | 正式接入 | 待验 | C26-02 | [C26-01 至 02](../../specs/009-industrial/work.md) · 已建立本地隔离构建、WASM CTest 30/30、Runtime2D 28 套件、14/14 性能门禁、46 项终审与 `--verify-archive` 归档回读；待真机持续长稳评 L4 | [FUZZ](../../specs/002-m1/work.md) · [QA](../../specs/005-m4/work.md) · [REG AUD](../../specs/006-m5/work.md) · [终审证据](../../tests/final-review/evidence.md) |
+| 26 | Testing与CI | L3 | 正式接入 | 待验 | C26-02 | [C26-01 至 02](../../specs/009-industrial/work.md) · 历史批次覆盖本地隔离构建、WASM CTest 30/30、Runtime2D 28 套件、14/14 性能门禁、46 项终审与 `--verify-archive` 归档回读；待真机持续长稳评 L4 | [FUZZ](../../specs/002-m1/work.md) · [QA](../../specs/005-m4/work.md) · [REG AUD](../../specs/006-m5/work.md) · [终审证据](../../tests/final-review/evidence.md) |
 | 17 | Animation（历史封存） | L2 | 部分接入 | 待验 | DATA-05 | 已按 ADR-0020 彻底移出源码、构建图与模板；原动画标记已迁至固定步事件 | [退场归档](../../specs/retired-0020.md) |
 
-## 本轮引擎核心缺陷修复与复测条件
+## 历史专项的七项修复及复测条件
 
 | # | 严重度 | 关联领域 / 验收项 | 缺陷现象与源码定位 | 修复与独立复核状态 |
 | --- | :---: | --- | --- | --- |
@@ -127,7 +137,7 @@
 
 ## 使用判定
 
-当前评估统计只取 25 个现行领域，**L3 共 25 项（0 个 L0/L1/L2，0 个 L4/L5）**，正式接入 25 项（专项验证 0 项、部分接入 0 项），**待验 24 项、阻塞 1 项**（`24 AI-Probe` 仍缺独立作者盲测，保持阻塞）。看板与正文使用同一分母。
+当前评估统计只取 25 个现行领域，**L3 共 25 项（0 个 L0/L1/L2，0 个 L4/L5）**，正式接入 25 项（专项验证 0 项、部分接入 0 项），**待验 24 项、阻塞 1 项**（`24 AI-Probe` 仍缺独立作者盲测，保持阻塞）。本表只统计现行 25 个领域。工作包进度按各自的任务数统计。
 
 原[自动看板](WORK.md)仍按 M0–M5 和 IA–IE、IG 输出两组任务计数，仅供查排期、依赖、负责人和原始记录。跨组共用的证据只评一次，两组百分比不相加、不取平均。任务 Done 只说明该任务的约定成果已交回。领域升级须有正式证据和独立复核，产品批准另由授权负责人针对具体制品作出。
 

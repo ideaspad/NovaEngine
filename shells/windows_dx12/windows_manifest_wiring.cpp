@@ -955,17 +955,18 @@ struct ParsedProfileSwitches {
     if (out.computeEnabled && !out.enhancedTier) {
         return false;
     }
-    if (out.computeLiveVerified && (!out.computeEnabled || out.computeMode == EffectExecutionMode::CpuOnly)) {
+    // Hardware and vendor parity are independently reviewed after export.
+    if (out.computeLiveVerified) {
         return false;
     }
     if (!out.computeEnabled && out.computeMode == EffectExecutionMode::ForceGpu && out.computeRequiresStateful &&
         !out.hasAnalyticFallback) {
         return false;
     }
-    if (out.spineRequired && !out.spineEnabled) {
+    if ((out.spineRequired || out.spineOfficialVendorAdmitted) && !out.spineEnabled) {
         return false;
     }
-    if (out.spineClaimOfficialV15 && !out.spineOfficialVendorAdmitted) {
+    if (out.spineClaimOfficialV15) {
         return false;
     }
     out.present = true;
@@ -1360,7 +1361,8 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
                 MakeWiringError(ErrorCode::IncompatibleContent, "invalid or mismatched presentationFeatures", 28u));
         }
         if (prof.present) {
-            if (prof.spineEnabled != mSpine || prof.computeEnabled != mComp) {
+            if (prof.spineEnabled != mSpine || prof.computeEnabled != mComp ||
+                prof.spineOfficialVendorAdmitted != mOfficial) {
                 return Result<void>::Failure(
                     MakeWiringError(ErrorCode::IncompatibleContent, "presentationFeatures disagrees with presentationProfile", 28u));
             }
@@ -1372,6 +1374,11 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
         }
     }
 
+    if ((prof.spineRequired || prof.spineOfficialVendorAdmitted) &&
+        (!prof.spineEnabled || !catMeta.present || catMeta.explicitEmpty || !catMeta.spineEnabled)) {
+        return Result<void>::Failure(
+            MakeWiringError(ErrorCode::IncompatibleContent, "official Spine requires an enabled nonempty catalog", 28u));
+    }
     // 3. Parse & cross-check projectShaderMaterials (TD-019).
     StringView mMatSlice{}, bMatSlice{};
     const FieldLookupStatus mMatSt = FindObjectField(manifestJson, StringView("projectShaderMaterials"), mMatSlice);
@@ -1457,6 +1464,9 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
         PresentationMountOptions mountOpts{};
         mountOpts.explicitEmptyCatalog = catMeta.explicitEmpty;
         mountOpts.enableSpine = prof.spineEnabled;
+        mountOpts.requireOfficialSpineVendor = prof.spineRequired || prof.spineOfficialVendorAdmitted;
+        mountOpts.enableCompute = prof.computeEnabled;
+        mountOpts.defaultEffectExecutionMode = prof.computeMode;
         mountOpts.apiSchemaSha256 = apiSchemaSha;
         mountOpts.shaderPackageSha256 = prewarmSha;
         Result<void> mRes = MountRuntimePresentationCatalog(app, catBytes.AsSpan(), payBytes.AsSpan(), mountOpts);

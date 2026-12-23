@@ -90,11 +90,13 @@ def load_msvc_env() -> dict[str, str]:
     for line in proc.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            merged[k] = v
+            # Normalize PATH/Path in the vcvars output on Windows.
+            if k:
+                merged[k.upper()] = v
     return merged
 
 
-def run_profile(output_root: Path, profile_mode: str, env: dict[str, str]) -> dict[str, object]:
+def run_profile(output_root: Path, profile_mode: str, env: dict[str, str], compiler: str) -> dict[str, object]:
     build_dir = output_root / f"build_{profile_mode.lower()}"
     build_dir.mkdir(parents=True, exist_ok=True)
 
@@ -108,6 +110,7 @@ def run_profile(output_root: Path, profile_mode: str, env: dict[str, str]) -> di
         "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
         f"-DNOVA_DIAG_PROFILE_MODE={profile_mode}",
+        f"-DCMAKE_CXX_COMPILER={Path(compiler).as_posix()}",
     ]
     cfg = subprocess.run(cmake_cmd, env=env, capture_output=True, text=True, check=False)
     if cfg.returncode != 0:
@@ -125,6 +128,7 @@ def run_profile(output_root: Path, profile_mode: str, env: dict[str, str]) -> di
 
     return {
         "profile": profile_mode,
+        "compiler": compiler,
         "buildDir": str(build_dir),
         "executable": str(exe),
         "exitCode": run.returncode,
@@ -142,6 +146,8 @@ def main() -> int:
     args = parser.parse_args()
 
     out_dir = Path(args.output).resolve()
+    if out_dir.is_relative_to(REPO_ROOT):
+        parser.error("--output must be outside the repository")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     stl_violations = check_adr0012_zero_stl()
@@ -151,12 +157,15 @@ def main() -> int:
         return 1
 
     env = load_msvc_env()
-    if not shutil.which("cl", path=env.get("PATH", "")) and not shutil.which("clang++", path=env.get("PATH", "")):
+    # Select the compiler we actually preflighted. CMake's Ninja generator
+    # can otherwise pick a cross compiler from a co-installed WASM SDK.
+    compiler = shutil.which("cl", path=env.get("PATH", "")) or shutil.which("clang++", path=env.get("PATH", ""))
+    if not compiler:
         print("ERROR: No C++ compiler found (cl / clang++).", file=sys.stderr)
         return 1
 
-    dev_result = run_profile(out_dir, "DEVELOPMENT", env)
-    ship_result = run_profile(out_dir, "SHIPPING", env)
+    dev_result = run_profile(out_dir, "DEVELOPMENT", env, compiler)
+    ship_result = run_profile(out_dir, "SHIPPING", env, compiler)
 
     report = {
         "suite": "P22_presentation_quality",

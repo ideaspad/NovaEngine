@@ -17,6 +17,8 @@ namespace detail {
 struct ResourceSlotHeader {
     bool alive = false;
     bool quarantined = false;
+    // An accepted transfer owns the live slot until normal destruction succeeds.
+    bool retiring = false;
     u32 generation = 0;
     u32 nextFree = kInvalidIndex32;
     u64 backendId = 0;
@@ -47,6 +49,7 @@ public:
                                           const ResourceTableOps* ops) noexcept;
     [[nodiscard]] Result<u64> Add(void* record, u64 backendObjectId) noexcept;
     [[nodiscard]] const ResourceSlotHeader* ResolveConst(u64 handleRaw, ErrorCode& outError) const noexcept;
+    [[nodiscard]] const ResourceSlotHeader* ResolveDependency(u64 handleRaw, ErrorCode& outError) const noexcept;
     [[nodiscard]] bool Remove(u64 handleRaw, ErrorCode& outError, u64& outBackendId) noexcept;
     [[nodiscard]] bool GetBackendId(u64 handleRaw, u64& outBackendId, ErrorCode& outError) const noexcept;
 
@@ -149,6 +152,14 @@ public:
     }
 
 private:
+    friend class DeviceBase;
+    // Existing references keep a live dependency until the owning group,
+    // layout or pipeline leaves the table. Never use this for new bindings.
+    [[nodiscard]] const Record* FindDependency(HandleType handle, ErrorCode& code) const noexcept {
+        const Slot* slot = static_cast<const Slot*>(m_raw.ResolveDependency(handle.value, code));
+        return slot ? &slot->record : nullptr;
+    }
+
     static void RelocateSlot(void* dst, void* src) noexcept {
         Slot* s = static_cast<Slot*>(src);
         ::new (dst) Slot(std::move(*s));
@@ -158,8 +169,7 @@ private:
     static void DestroySlot(void* slot) noexcept { static_cast<Slot*>(slot)->~Slot(); }
 
     static void ConstructNewSlot(void* slot, void* record) noexcept {
-        ::new (slot) detail::ResourceSlotHeader();
-        ::new (&static_cast<Slot*>(slot)->record) Record(std::move(*static_cast<Record*>(record)));
+        ::new (slot) Slot{{}, std::move(*static_cast<Record*>(record))};
     }
 
     static void AssignOrResetRecord(void* slot, void* recordOrNull) noexcept {

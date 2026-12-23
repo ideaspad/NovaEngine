@@ -361,18 +361,26 @@ void Leases(HeapAllocator& heap) {
         auto t = request.subscription.ticket;
         NOVA_CHECK(manager.Complete(t, Bytes(kB)));
         NOVA_CHECK(NOVA_GET(manager.Acquire(h)).Bytes()[4] == 17);
+        NOVA_CHECK(manager.InspectMemory().retiredLeaseBytes == 0);
         NOVA_CHECK(manager.Publish(t));
+        const auto swapped = manager.InspectMemory();
+        NOVA_CHECK(swapped.retiredLeaseBytes == sizeof(kA) && swapped.leasedPinnedBytes == sizeof(kA) &&
+                   swapped.evictableBytes == sizeof(kB) && swapped.pinnedSlots == 0);
 
         // Decoupled ReadLease payload refcount:
         // Active v2 ReadLease pins v2 against eviction, while old v1 ReadLease does NOT pin v2!
         survivor = NOVA_GET(manager.Acquire(h));
+        const auto pinned = manager.InspectMemory();
+        NOVA_CHECK(pinned.leasedPinnedBytes == sizeof(kA) + sizeof(kB) && pinned.pinnedSlots == 1);
         NOVA_CHECK(manager.Reclaim(UINT64_MAX) == 0);
         NOVA_CHECK(survivor.Ticket().version == 2 && survivor.Bytes()[4] == 18 && first.Bytes()[4] == 17);
         auto before = heap.ActiveBytes();
         first = {};
         NOVA_CHECK(before == heap.ActiveBytes() && second.Bytes()[4] == 17);
+        NOVA_CHECK(manager.InspectMemory().retiredLeaseBytes == sizeof(kA));
         second = {};
         NOVA_CHECK(heap.ActiveBytes() < before);
+        NOVA_CHECK(manager.InspectMemory().retiredLeaseBytes == 0);
 
         // Verify old v1 lease NEVER pins a newly published v2 slot when v2 itself has zero readers!
         const AssetKey decKey{44, AssetType::Blob};
@@ -385,6 +393,21 @@ void Leases(HeapAllocator& heap) {
         NOVA_CHECK(manager.Reclaim(UINT64_MAX) == sizeof(kB));
         NOVA_CHECK(!manager.Acquire(r1.handle));
         NOVA_CHECK(oldReaderSurvivesEvict.Ticket().version == 1 && oldReaderSurvivesEvict.Bytes()[4] == 17);
+        const auto evicted = manager.InspectMemory();
+        NOVA_CHECK(evicted.retiredLeaseBytes == sizeof(kA) && evicted.leasedPinnedBytes == sizeof(kA) + sizeof(kB) &&
+                   evicted.activeSlots == 1 && evicted.pinnedSlots == 1 && evicted.evictableBytes == 0);
+        // Reuse the slot while another version is retired. Neither charge pins a current slot.
+        auto recycled = Loaded(manager, 47);
+        NOVA_CHECK(recycled.index == r1.handle.index && recycled.generation != r1.handle.generation);
+        auto extra = NOVA_GET(manager.Acquire(recycled));
+        auto r3 = NOVA_GET(manager.Load<Blob>({47, AssetType::Blob}, Spec(2, Bytes(kB))));
+        Publish(manager, r3.subscription.ticket, Bytes(kB));
+        NOVA_CHECK(manager.InspectMemory().retiredLeaseBytes == 2 * sizeof(kA));
+        NOVA_CHECK(manager.Reclaim(UINT64_MAX) == sizeof(kB));
+        extra = {};
+        NOVA_CHECK(manager.InspectMemory().retiredLeaseBytes == sizeof(kA));
+        AssetManager other(heap.Context(), {9, 20, 21});
+        NOVA_CHECK(other.InspectMemory().retiredLeaseBytes == 0);
     }
     NOVA_CHECK(survivor.Bytes()[4] == 18);
     NOVA_CHECK(oldReaderSurvivesEvict.Bytes()[4] == 17);
@@ -1186,6 +1209,13 @@ struct FaultAllocator final : IAllocator {
 };
 void PageRecovery(AllocatorContext a) {
     FaultAllocator fault(a);
+    fault.failAfter = 1; // Table exists but the independent retired-byte counter cannot be created.
+    {
+        AssetManager incomplete(MakeAllocatorContext(fault), kDomain);
+        NOVA_CHECK(!incomplete.IsValid());
+        NOVA_CHECK(incomplete.Load<Blob>(kBlob, Data()).Code() == ErrorCode::OutOfMemory);
+    }
+    fault.failAfter = UINT32_MAX;
     AssetManager assets(MakeAllocatorContext(fault), kDomain);
     const auto first = Loaded(assets, 1);
     for (uint32_t i = 2; i <= 64; ++i) {
@@ -1251,6 +1281,9 @@ struct BudgetAllocator final : IAllocator {
     std::atomic<uint64_t> activeBytes{0};
     std::atomic<uint64_t> peakBytes{0};
     std::atomic<bool> gateArmed{false};
+    std::atomic<bool> pauseFree{false};
+    std::atomic<unsigned> denyStagingFrees{0};
+    std::atomic<bool> timeout{false};
     std::atomic<bool> gateHit{false};
     std::atomic<bool> gateRelease{false};
     void ResetPeak() noexcept {
@@ -1274,6 +1307,23 @@ struct BudgetAllocator final : IAllocator {
         return ptr;
     }
     bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        if (bytes == 4097u && denyStagingFrees.load() != 0u) {
+            --denyStagingFrees;
+            return false;
+        }
+#if !defined(__EMSCRIPTEN__)
+        if (pauseFree.exchange(false)) {
+            gateHit.store(true);
+            // Bound the wait even if a regression holds the registry lock during release.
+            for (unsigned i = 0; !gateRelease.load(); ++i) {
+                if (i == 4000000u) {
+                    timeout.store(true);
+                    break;
+                }
+                std::this_thread::yield();
+            }
+        }
+#endif
         if (!backing.DeallocateRaw(ptr, bytes, alignment)) {
             return false;
         }
@@ -1284,7 +1334,114 @@ struct BudgetAllocator final : IAllocator {
         return id;
     }
 };
+#if !defined(__EMSCRIPTEN__)
+void PendingReleaseRace(AllocatorContext a, bool supersede) {
+    BudgetAllocator alloc(a);
+    Limits limits{};
+    limits.pendingBytes = 4096;
+    uint8_t data[4096] = {'N', 'B', 'L', '1', 17};
+    {
+        AssetManager mgr(MakeAllocatorContext(alloc), kDomain, {}, limits);
+        const AssetKey other{43, AssetType::Blob};
+        const auto spec = Spec(1, Bytes(data));
+        auto first = NOVA_GET(mgr.Load<Blob>(kBlob, spec));
+        auto second = NOVA_GET(mgr.Load<Blob>(other, spec));
+        const auto baseline = alloc.activeBytes.load();
+        NOVA_CHECK(mgr.Complete(first.subscription.ticket, Bytes(data)));
+        const auto before = alloc.allocCalls.load();
+        alloc.pauseFree.store(true);
+        std::atomic<bool> done{false};
+        bool changed = false;
+        Request<Blob> replacement;
+        std::thread worker([&]() {
+            if (supersede) {
+                auto newer = mgr.Load<Blob>(kBlob, Data(2));
+                changed = newer && newer.Value().started;
+                if (changed) {
+                    replacement = newer.Value();
+                }
+            } else {
+                changed = mgr.Cancel(first.subscription).IsOk();
+            }
+            done.store(true);
+        });
+        while (!alloc.gateHit.load() && !done.load()) {
+            std::this_thread::yield();
+        }
+        const auto pending = mgr.InspectMemory().pendingStagingBytes;
+        const auto rejected = mgr.Complete(second.subscription.ticket, Bytes(data));
+        const auto after = alloc.allocCalls.load();
+        alloc.gateRelease.store(true);
+        worker.join();
+        NOVA_CHECK(alloc.gateHit.load() && !alloc.timeout.load() && changed);
+        NOVA_CHECK(pending == sizeof(data) && rejected.Code() == ErrorCode::OutOfCapacity && before == after);
+        NOVA_CHECK(mgr.PendingBytes() == 0 && alloc.activeBytes.load() == baseline);
+        NOVA_CHECK(mgr.Publish(first.subscription.ticket).Code() == ErrorCode::StaleLease);
+        auto retry = NOVA_GET(mgr.Load<Blob>(other, spec));
+        Publish(mgr, retry.subscription.ticket, Bytes(data));
+        NOVA_CHECK(NOVA_GET(mgr.Acquire(retry.handle)).Bytes().Size() == sizeof(data));
+        if (supersede) {
+            Publish(mgr, replacement.subscription.ticket, Bytes(kA));
+            NOVA_CHECK(NOVA_GET(mgr.Acquire(replacement.handle)).Ticket().version == 2);
+        }
+    }
+    NOVA_CHECK(alloc.activeBytes.load() == 0);
+    printf("ASSET_PENDING_RELEASE supersede=%u rejected=1 retry=1 leaks=0\n", unsigned(supersede));
+}
+#endif
+void PendingReturnDenied(AllocatorContext a) {
+    BudgetAllocator alloc(a);
+    Limits limits{};
+    limits.pendingBytes = 8192;
+    uint8_t data[4096] = {'N', 'B', 'L', '1', 17};
+    const auto spec = Spec(1, Bytes(data));
+    {
+        AssetManager mgr(MakeAllocatorContext(alloc), kDomain, {}, limits);
+        const AssetKey other{43, AssetType::Blob};
+        auto first = NOVA_GET(mgr.Load<Blob>(kBlob, spec));
+        auto second = NOVA_GET(mgr.Load<Blob>(other, spec));
+        const auto baseline = alloc.activeBytes.load();
+        const auto calls = alloc.allocCalls.load();
+        NOVA_CHECK(mgr.Complete(first.subscription.ticket, Bytes(data)));
+        NOVA_CHECK(mgr.Complete(second.subscription.ticket, Bytes(data)));
+        const auto held = alloc.activeBytes.load();
+        const auto before = alloc.allocCalls.load();
+        NOVA_CHECK(before == calls + 4u);
+        alloc.denyStagingFrees.store(3u);
+        NOVA_CHECK(mgr.Cancel(first.subscription));
+        auto newer = NOVA_GET(mgr.Load<Blob>(other, Data(2)));
+        NOVA_CHECK(mgr.PendingBytes() == sizeof(data) * 2u);
+        NOVA_CHECK(mgr.InspectMemory().pendingStagingBytes == sizeof(data) * 2u);
+        NOVA_CHECK(mgr.Cancel(first.subscription).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(mgr.Publish(second.subscription.ticket).Code() == ErrorCode::StaleLease);
+        NOVA_CHECK(mgr.Complete(newer.subscription.ticket, Bytes(kA)).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(alloc.activeBytes.load() == held && alloc.allocCalls.load() == before);
+        NOVA_CHECK(mgr.RetryPendingReleases().Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(mgr.PendingBytes() == sizeof(data) && alloc.activeBytes.load() < held);
+        NOVA_CHECK(mgr.RetryPendingReleases() && mgr.RetryPendingReleases());
+        NOVA_CHECK(mgr.PendingBytes() == 0u && alloc.activeBytes.load() == baseline);
+        NOVA_CHECK(alloc.allocCalls.load() == before);
+        auto retry = NOVA_GET(mgr.Load<Blob>(other, Data(2)));
+        Publish(mgr, retry.subscription.ticket, Bytes(kA));
+        NOVA_CHECK(NOVA_GET(mgr.Acquire(retry.handle)).Ticket().version == 2u);
+
+        auto last = NOVA_GET(mgr.Load<Blob>(kBlob, spec));
+        NOVA_CHECK(mgr.Complete(last.subscription.ticket, Bytes(data)));
+        alloc.denyStagingFrees.store(1u);
+        NOVA_CHECK(mgr.Cancel(last.subscription));
+        NOVA_CHECK(mgr.PendingBytes() == sizeof(data));
+        // The allocator has recovered. Teardown must drain the remaining node.
+    }
+    NOVA_CHECK(alloc.activeBytes.load() == 0u);
+    printf("ASSET_PENDING_DENIED retained=8192 partial=4096 retry=1 teardown=1 leaks=0\n");
+}
+
 void BudgetReservation(AllocatorContext a) {
+    PendingReturnDenied(a);
+#if !defined(__EMSCRIPTEN__)
+    PendingReleaseRace(a, false);
+    PendingReleaseRace(a, true);
+#endif
     BudgetAllocator alloc(a);
     Limits limits{};
     limits.pendingBytes = 10; // Fits exactly 2 copies of kA (5 bytes each).

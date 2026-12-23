@@ -17,13 +17,32 @@ import zipfile
 
 ENGINE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ENGINE / "tools/project_builder"))
-from build_native import verify_inputs
+from build_native import official_spine_required, unique, verify_inputs
+from nova_builder.toolchain_lock import SPINE_COMMIT, SPINE_CPP_SHA256, SPINE_LICENSE_SHA256
 
 LIB = "libnova_android_shell.so"
 JAVA = "java/com/novaengine/game/GameActivity.java"
 FILES = ("AndroidManifest.xml", "build.gradle", "settings.gradle", "gradle.properties", JAVA)
 STORE_PASS = "NOVA_ANDROID_STORE_PASSWORD"
 KEY_PASS = "NOVA_ANDROID_KEY_PASSWORD"
+JNI_PREFIX = "Java_com_novaengine_game_GameActivity_"
+# The native symbols are not overloaded. Check Java return and argument types
+# as well, since the short exported names carry no signature information.
+JNI_METHODS = {
+    "boot": "boolean long String String",
+    "updateInsets": "int long int int float int int int int",
+    "attachSurface": "int long Surface int int float int int int int",
+    "detach": "void long",
+    "shutdown": "void long",
+    "lifecycle": "boolean long boolean boolean",
+    "frame": "int long long",
+    "touch": "boolean long int int float float long",
+    "key": "boolean long int boolean boolean int long",
+    "back": "boolean long",
+    "textGeneration": "long long",
+    "textCaret": "boolean long long float[]",
+    "editOperation": "int long long int byte[]",
+}
 
 
 def require(condition, reason):
@@ -48,9 +67,22 @@ def checked(root: Path, name: str, expected: str) -> bytes:
 
 
 def validate_activity(source: bytes):
-    require(re.search(rb"\bnative\s+int\s+attachSurface\s*\(", source) and
-            not re.search(rb"\bnative\s+\w+\s+attach\s*\(", source),
-            "expected tri-state GameActivity.attachSurface JNI contract")
+    declarations = re.findall(r"\bstatic\s+native\s+(\w+)\s+(\w+)\s*\(([^)]*)\)\s*;",
+                              source.decode("utf-8"))
+    methods = {}
+    for result, name, params in declarations:
+        arguments = [arg.split() for arg in params.split(",")]
+        require(name not in methods and all(len(arg) == 2 for arg in arguments),
+                f"invalid GameActivity JNI declaration {name}")
+        methods[name] = " ".join([result, *(arg[0] for arg in arguments)])
+    require(methods == JNI_METHODS, "GameActivity JNI declarations differ from native shell contract")
+
+
+def validate_jni_exports(symbols: str):
+    exported = set(re.findall(r"\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+" + JNI_PREFIX + r"(\w+)\s*$",
+                              symbols, re.M))
+    require(exported == set(JNI_METHODS), "unexpected exported GameActivity JNI methods: "
+            + ", ".join(sorted(exported ^ set(JNI_METHODS))))
 
 
 def inputs(export: Path, package: Path, backend: str, trusted_key: str):
@@ -87,10 +119,10 @@ def validate_elf(data: bytes, backend: str, dynamic: str, prewarm: bytes, nvsh: 
     expected = {"libvulkan.so"} if backend == "Vulkan" else {"libGLESv3.so", "libEGL.so"}
     drivers = needed & {"libvulkan.so", "libGLESv3.so", "libGLESv2.so", "libEGL.so"}
     require(drivers == expected and "libc++_shared.so" not in needed, "wrong native dependencies")
-    require(b"Java_com_novaengine_game_GameActivity_attach\0" not in data, "legacy game JNI entry attach")
-    for entry in ("boot", "attachSurface", "detach", "shutdown", "lifecycle", "frame",
-                  "touch", "key", "back", "editing", "text"):
-        require(b"Java_com_novaengine_game_GameActivity_" + entry.encode() + b"\0" in data,
+    for legacy in ("attach", "editing", "text"):
+        require((JNI_PREFIX + legacy).encode() + b"\0" not in data, f"legacy game JNI entry {legacy}")
+    for entry in JNI_METHODS:
+        require((JNI_PREFIX + entry).encode() + b"\0" in data,
                 f"missing game JNI entry {entry}")
     require(nvsh in data and prewarm in data, "linked game shader bytes do not match this export")
     return sorted(needed)
@@ -179,10 +211,37 @@ def command_output(cmd, project, env, log):
     return proc.stdout
 
 
+def verify_native_receipt(path, meta, backend, manifest_sha, binary_sha):
+    locked = "toolchainLockSha256" in meta
+    official = official_spine_required(meta)
+    if path is None:
+        require(not locked and not official, "locked or official Spine packages require --native-build native_build.json")
+        return None
+    report_bytes = path.read_bytes()
+    report = json.loads(report_bytes, object_pairs_hook=unique)
+    require(report.get("target") == "android" and report.get("backend") == backend
+            and report.get("binarySha256") == binary_sha and report.get("manifestSha256") == manifest_sha
+            and all(report.get(k) == meta[k] for k in ("buildId", "nativePackageSha256")),
+            "native compilation receipt does not match this Android package")
+    require(report.get("nativeInputsVerified") is locked
+            and all(report.get(k) == meta.get(k) for k in ("toolchainLockSha256", "toolchainTarget")),
+            "native compilation receipt differs from the signed toolchain lock")
+    if official:
+        require(report.get("requireOfficialSpineVendor") is True
+                and report.get("spineVendorCommit") == SPINE_COMMIT
+                and report.get("spineCppSha256") == SPINE_CPP_SHA256
+                and report.get("spineLicenseSha256") == SPINE_LICENSE_SHA256,
+                "native compilation receipt differs from P03 official Spine admission")
+    return digest(report_bytes)
+
+
 def run(args):
     output = args.output.resolve()
     require(not output.is_relative_to(ENGINE) and not output.exists(), "use a fresh output directory outside engine")
     meta, sources, prewarm, nvsh = inputs(args.export, args.native_package, args.backend, args.trusted_public_key)
+    manifest_sha = digest((args.export / "build-manifest.json").read_bytes())
+    input_sha = digest(args.shell.read_bytes())
+    native_report_sha = verify_native_receipt(args.native_build, meta, args.backend, manifest_sha, input_sha)
     project = output / "project"
     project.mkdir(parents=True)
     passwords = {key: os.environ[key] for key in (STORE_PASS, KEY_PASS)}
@@ -207,10 +266,12 @@ def run(args):
     shell = project / "jniLibs/arm64-v8a" / LIB
     shell.parent.mkdir(parents=True)
     command(llvm / "llvm-strip", "--strip-unneeded", "-o", shell, args.shell.resolve(strict=True))
+    require(digest(args.shell.read_bytes()) == input_sha, "native shell changed during strip")
     binary = shell.read_bytes()
     require(b"Native package SHA256=" + meta["nativePackageSha256"].encode() in binary,
             "linked package identity differs from signed manifest")
     needed = validate_elf(binary, args.backend, command(llvm / "llvm-readelf", "-d", shell), prewarm, nvsh)
+    validate_jni_exports(command(llvm / "llvm-readelf", "--dyn-syms", "--wide", shell))
     sha = digest(binary)
     gradle = Path(clean_env["GRADLE_HOME"]) / "bin" / ("gradle.bat" if os.name == "nt" else "gradle")
     command(gradle, "--offline", "--no-daemon", "--max-workers", "2", "--console", "plain",
@@ -259,6 +320,8 @@ def run(args):
                 "launchable-activity: name='com.novaengine.game.GameActivity'" in badging, "unexpected APK manifest")
     result = {
         "backend": args.backend, "buildId": meta["buildId"], "profile": meta["profile"],
+        "manifestSha256": manifest_sha, "binarySha256": input_sha,
+        "nativeBuildSha256": native_report_sha, "toolchainLockSha256": meta.get("toolchainLockSha256"),
         "nativePackageSha256": meta["nativePackageSha256"], "releaseApproved": False,
         "applicationId": app, "signerSha256": fingerprint, "needed": needed, "shellSha256": sha,
         "prewarmSha256": digest(prewarm), "nvshSha256": digest(nvsh), "deviceTested": False,
@@ -274,6 +337,7 @@ if __name__ == "__main__":
     parser.add_argument("--backend", choices=["Vulkan", "GLES3"], required=True)
     parser.add_argument("--alias", required=True)
     parser.add_argument("--trusted-public-key", required=True, help="Ed25519 export verification key, hex")
+    parser.add_argument("--native-build", type=Path, help="native_build.json required for locked or official Spine exports")
     for flag in ("export", "native-package", "shell", "output", "keystore"):
         parser.add_argument("--" + flag, type=Path, required=True)
     try:

@@ -1200,6 +1200,18 @@ int32_t EnterImage(const NovaExtensionInitInfo* info, ImageTrace& trace) {
 int32_t EnterFirst(const NovaExtensionInitInfo* info) { return EnterImage(info, first); }
 int32_t EnterSecond(const NovaExtensionInitInfo* info) { return EnterImage(info, second); }
 
+constexpr char kPreparePrefix[] = "prepare status -2147483648 after 0 creates: ";
+constexpr size_t kDetailRoom = NOVA_EXT_DIAGNOSTIC_CAPACITY - sizeof(kPreparePrefix);
+
+int32_t EnterLongReport(const NovaExtensionInitInfo* info) {
+    first.token = static_cast<NovaExtensionToken*>(info->library_token);
+    first.host = first.token->host;
+    char detail[NOVA_EXT_DIAGNOSTIC_CAPACITY];
+    memset(detail, 'x', sizeof(detail));
+    memcpy(detail + kDetailRoom - 1u, "\xe8\xaf\x8a", 3u);
+    return nova_report_error_v1(first.token, detail, sizeof(detail), INT32_MIN);
+}
+
 int32_t CheckInitTail(const NovaExtensionInitInfo* info) {
     return info->struct_size == sizeof(*info) ? NOVA_EXT_OK : NOVA_EXT_ERR_INVALID_STATE;
 }
@@ -1336,6 +1348,16 @@ NOVA_EXT_NOINLINE void C21Replacement(TestContext& context) {
     NovaExtensionImage tooManyImage{EnterFirst, identity, &first, ReleaseImage};
     NOVA_EXT_CHECK(context, NovaExtension_Prepare(&slot, &identity, &tooManyImage, &oneState, 1025u, 7u) ==
                                     NOVA_EXT_ERR_OUT_OF_CAPACITY && tooManyImage.library == &first);
+    NOVA_EXT_CHECK(context, NovaExtension_Prepare(&slot, &identity, &tooManyImage, &oneState, UINT32_MAX, 7u) ==
+                                    NOVA_EXT_ERR_OUT_OF_CAPACITY && tooManyImage.library == &first);
+
+    NovaExtensionImage longReport{EnterLongReport, identity, &first, ReleaseImage};
+    NOVA_EXT_CHECK(context, NovaExtension_Prepare(&slot, &identity, &longReport, nullptr, 0u, 7u) == INT32_MIN);
+    NOVA_EXT_CHECK(context, first.releases == 1u && first.clean && !slot.candidate && !slot.retired);
+    char expected[NOVA_EXT_DIAGNOSTIC_CAPACITY]{};
+    memcpy(expected, kPreparePrefix, sizeof(kPreparePrefix) - 1u);
+    memset(expected + sizeof(kPreparePrefix) - 1u, 'x', kDetailRoom - 1u);
+    NOVA_EXT_CHECK(context, memcmp(slot.diagnostic, expected, sizeof(expected) - 1u) == 0);
 }
 
 } // namespace

@@ -121,6 +121,113 @@ inline uint64_t RunSuite10() noexcept {
         sCfg.callbacks = MakeBridgeCallbacks(cbLog);
         CHECK(kSuite, stack.Initialize(sCfg).IsOk());
 
+        // Keyboard actions belong to the real RML focus. A consumed overlay
+        // shortcut has no gameplay edge, and the modal must not bubble into
+        // that overlay, including late Up from a closed or blurred document.
+        {
+            CHECK(kSuite, stack.BindModelAction("keys", "on_down", 101u).IsOk());
+            CHECK(kSuite, stack.BindModelAction("keys", "on_up", 102u).IsOk());
+            UiWindowDesc keyWindow{};
+            keyWindow.windowId = "key_overlay";
+            keyWindow.mode = UiWindowMode::Overlay;
+            keyWindow.isInlineRml = true;
+            keyWindow.defaultFocusElementId = "listener";
+            keyWindow.rmlContent = "<rml><head><title>Keys</title></head><body data-model='keys'>"
+                "<button id='listener' style='display:block;width:100px;height:28px;' "
+                "data-event-keydown='on_down(ev.shift_key)' data-event-keyup='on_up(ev.ctrl_key)'>Key</button>"
+                "</body></rml>";
+            const auto emptyLayout = ui.GetContextStats(ctx);
+            CHECK(kSuite, emptyLayout.layoutCount == 0u && emptyLayout.layoutVersion == 0u);
+            const auto abandoned = stack.BeginPushWindow(keyWindow, true);
+            CHECK(kSuite, abandoned.IsOk());
+            if (abandoned) CHECK(kSuite, stack.CancelPreparingWindow(abandoned.Value()).IsOk());
+            CHECK(kSuite, ui.GetContextStats(ctx).layoutVersion == 0u);
+            const auto prepared = stack.BeginPushWindow(keyWindow, true);
+            CHECK(kSuite, prepared.IsOk() && ui.GetContextStats(ctx).layoutCount == 0u);
+            if (prepared) CHECK(kSuite, stack.CompletePushWindow(prepared.Value(), nullptr).IsOk());
+            const auto firstLayout = ui.GetContextStats(ctx);
+            CHECK(kSuite, firstLayout.layoutCount > 0u && firstLayout.layoutVersion == firstLayout.layoutCount);
+            CHECK(kSuite, stack.Update(0.0).IsOk());
+            const auto settled = ui.GetContextStats(ctx);
+            CHECK(kSuite, stack.Update(0.0).IsOk());
+            CHECK(kSuite, ui.GetContextStats(ctx).layoutVersion == settled.layoutVersion);
+            constexpr uint32_t shift = static_cast<uint32_t>(UiKeyModifier::Shift);
+            constexpr uint32_t ctrl = static_cast<uint32_t>(UiKeyModifier::Ctrl);
+            constexpr uint32_t escape = 27u;
+            FixedArray<UiActionEvent, 4> events{};
+            stack.BeginStep(1u);
+            const auto shortcut = stack.ProcessKeyEventWithModifiers(escape, true, shift, 10u);
+            CHECK(kSuite, shortcut && shortcut.Value().consumedByUi && !shortcut.Value().gameplayKeyEdge);
+            CHECK(kSuite, shortcut && !shortcut.Value().blockedByModal);
+            CHECK(kSuite, stack.ProcessKeyEventWithModifiers(escape, false, ctrl, 11u).IsOk());
+            CHECK(kSuite, stack.DrainActionEvents(events.AsSpan()) == 2u);
+            CHECK(kSuite, events[0].windowId.Equals("key_overlay") && events[0].actionId == 101u);
+            CHECK(kSuite, events[1].windowId.Equals("key_overlay") && events[1].actionId == 102u);
+            CHECK(kSuite, events[0].arg.type == UiActionArgType::Int64 && events[0].arg.intValue == 1);
+            CHECK(kSuite, events[1].arg.type == UiActionArgType::Int64 && events[1].arg.intValue == 1);
+            keyWindow.windowId = "key_modal";
+            keyWindow.mode = UiWindowMode::Modal;
+            CHECK(kSuite, stack.PushWindow(keyWindow).IsOk());
+            CHECK(kSuite, stack.Update(0.0).IsOk());
+            CHECK(kSuite, ui.GetContextStats(ctx).layoutVersion > settled.layoutVersion);
+            stack.BeginStep(2u);
+            const auto modalKey = stack.ProcessKeyEventWithModifiers(escape, true, ctrl, 12u);
+            CHECK(kSuite, modalKey && modalKey.Value().blockedByModal && !modalKey.Value().gameplayKeyEdge);
+            CHECK(kSuite, stack.DrainActionEvents(events.AsSpan()) == 1u);
+            CHECK(kSuite, events[0].windowId.Equals("key_modal") && events[0].arg.intValue == 0);
+            CHECK(kSuite, events[0].sourceElementId.Equals("listener"));
+            stack.BeginStep(3u);
+            CHECK(kSuite, stack.ProcessKeyEvent(escape, true, 13u).IsOk());
+            CHECK(kSuite, stack.PendingActionEvents().IsEmpty());
+            stack.OnWindowFocusLost();
+            CHECK(kSuite, stack.ProcessKeyEvent(escape, false, 14u).IsOk());
+            CHECK(kSuite, stack.PendingActionEvents().IsEmpty());
+            CHECK(kSuite, stack.ProcessKeyEvent(escape, true, 15u).IsOk());
+            CHECK(kSuite, stack.DrainActionEvents(events.AsSpan()) == 1u);
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            stack.BeginStep(4u);
+            CHECK(kSuite, stack.ProcessKeyEventWithModifiers(escape, true, shift, 16u, true).IsOk());
+            CHECK(kSuite, stack.ProcessKeyEvent(escape, false, 17u).IsOk());
+            CHECK(kSuite, stack.PendingActionEvents().IsEmpty());
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            keyWindow.windowId = "physical_keys";
+            keyWindow.rmlContent = "<rml><head><title>Keys</title></head><body data-model='keys'>"
+                "<button id='listener' data-event-keydown='on_down(ev.key_identifier)'>Key</button></body></rml>";
+            CHECK(kSuite, stack.PushWindow(keyWindow).IsOk());
+            CHECK(kSuite, stack.Update(0.0).IsOk());
+            const auto identifier = [&](uint32_t code, uint64_t tick) {
+                stack.BeginStep(tick);
+                CHECK(kSuite, stack.ProcessKeyEvent(code, true, tick * 2u).IsOk());
+                CHECK(kSuite, stack.ProcessKeyEvent(code, false, tick * 2u + 1u).IsOk());
+                CHECK(kSuite, stack.DrainActionEvents(events.AsSpan()) == 1u);
+                CHECK(kSuite, events[0].arg.type == UiActionArgType::Int64);
+                return events[0].arg.intValue;
+            };
+            // Platform input uses physical key identifiers, not lower-case
+            // text. 97 is Numpad1 and 112 is F1, never A and P respectively.
+            const auto numpadOne = identifier(97u, 11u);
+            const auto f1 = identifier(112u, 12u);
+            CHECK(kSuite, numpadOne != identifier('A', 13u));
+            CHECK(kSuite, f1 != identifier('P', 14u));
+            // ev.key_identifier exposes RML identifiers to scripts. Preserve
+            // the observable values across host or middleware updates.
+            CHECK(kSuite, numpadOne == 52 && f1 == 107);
+            CHECK(kSuite, identifier(escape, 15u) == 81);
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            const auto closedLayout = ui.GetContextStats(ctx);
+            keyWindow.windowId = "key_overlay";
+            const auto reopened = stack.BeginPushWindow(keyWindow, true);
+            CHECK(kSuite, reopened.IsOk() && ui.GetContextStats(ctx).layoutVersion == closedLayout.layoutVersion);
+            if (reopened) CHECK(kSuite, stack.CompletePushWindow(reopened.Value(), nullptr).IsOk());
+            const auto reopenedLayout = ui.GetContextStats(ctx);
+            CHECK(kSuite, reopenedLayout.layoutVersion > closedLayout.layoutVersion);
+            CHECK(kSuite, reopenedLayout.layoutVersion == reopenedLayout.layoutCount);
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            stack.Shutdown();
+            CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+            cbLog = {};
+        }
+
         // Push HUD -> Inventory -> ItemDetail synchronously (walks same Idle->Preparing->Active machine).
         CHECK(kSuite, stack.PushWindow(MakeHudDesc()).IsOk());
         CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
@@ -437,12 +544,38 @@ inline uint64_t RunSuite11() noexcept {
         CHECK(kSuite, ptr2Up.IsOk() && ptr2Up.Value().secondPointerBlocked && !ptr2Up.Value().triggeredClick);
         CHECK(kSuite, stack.IsPointerCaptureActive() && stack.GetCapturedPointerId() == 1u);
 
+        // Anonymous, device and generation identities must never alias. An
+        // unrelated cancel, move or release cannot disturb a live press.
+        const UiPointerId unrelated[] = {{UINT64_C(0x100000001)}, {1u, 2u, 1u}};
+        for (const UiPointerId other : unrelated) {
+            CHECK(kSuite, stack.ProcessPointerCancel(other, 9u).IsOk());
+            CHECK(kSuite, stack.ProcessPointerMove(other, 1150, 650, 9u).IsOk());
+            CHECK(kSuite, stack.ProcessPointerUp(other, confRect.CenterX(), confRect.CenterY(), 9u)
+                              .Value().secondPointerBlocked);
+            CHECK(kSuite, stack.IsPointerCaptureClickEligible());
+        }
+
         // Now release Pointer 1 on #btn_confirm -> delivers action 104 EXACTLY ONCE!
         const Result<UiInputRouteResult> ptr1Up =
             stack.ProcessPointerUp(1u, UiPointerButton::Primary, confRect.CenterX(), confRect.CenterY(), 10u);
         CHECK(kSuite, ptr1Up.IsOk() && ptr1Up.Value().triggeredClick &&
                           ptr1Up.Value().hitElementId.Equals(StringView("btn_confirm")));
         FixedArray<UiActionEvent, 8> drained{};
+        CHECK(kSuite, ui.DrainActionEvents(ctx, Span<UiActionEvent>(drained.Data(), drained.Size())) == 1u);
+        CHECK(kSuite, drained[0].actionId == 104u);
+
+        CHECK(kSuite, ui.BeginStep(ctx, 6u).IsOk());
+        const UiPointerId owner{UINT64_C(0x100000001), 2u, 4u};
+        CHECK(kSuite, stack.ProcessPointerDown(owner, confRect.CenterX(), confRect.CenterY(), 101u).Value().captureStarted);
+        CHECK(kSuite, stack.GetCapturedPointerId() == owner);
+        CHECK(kSuite, !stack.ProcessPointerCancel({owner.number, 2u, 3u}, 102u).Value().captureCanceled);
+        CHECK(kSuite, !stack.ProcessPointerCancel({owner.number, 1u, 4u}, 103u).Value().captureCanceled);
+        CHECK(kSuite, !stack.ProcessPointerCancel({1u, 2u, 4u}, 104u).Value().captureCanceled);
+        CHECK(kSuite, stack.ProcessPointerCancel(owner, 105u).Value().captureCanceled);
+        CHECK(kSuite, !stack.ProcessPointerUp(owner, confRect.CenterX(), confRect.CenterY(), 106u).Value().triggeredClick);
+        CHECK(kSuite, ui.PendingActionEvents(ctx).IsEmpty());
+        CHECK(kSuite, stack.ProcessPointerDown(owner, confRect.CenterX(), confRect.CenterY(), 107u).Value().captureStarted);
+        CHECK(kSuite, stack.ProcessPointerUp(owner, confRect.CenterX(), confRect.CenterY(), 108u).Value().triggeredClick);
         CHECK(kSuite, ui.DrainActionEvents(ctx, Span<UiActionEvent>(drained.Data(), drained.Size())) == 1u);
         CHECK(kSuite, drained[0].actionId == 104u);
 
@@ -720,6 +853,8 @@ public:
           m_rollbackLog(rollbackLog),
           m_rollbackCount(rollbackCount) {}
 
+    bool missingLabel = false;
+    bool optionalLabel = false;
     void SetHideConfirmButton(bool hide) noexcept { m_hideConfirmButton = hide; }
     void SetOccludeConfirmButton(bool occlude) noexcept { m_occludeConfirmButton = occlude; }
     void SetRollbackOrderId(uint32_t id) noexcept { m_id = id; }
@@ -778,7 +913,9 @@ protected:
                 return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("C16Test"), StringView("OOM"), 4});
             }
         }
-        if (!m_bufConfirm.TryAppend(StringView(" data-event-click=\"confirm_ok(104)\">OK</button>"))) {
+        if (!m_bufConfirm.TryAppend(StringView(" data-event-click=\"confirm_ok(104)\">")) ||
+            !m_bufConfirm.TryAppend(StringView(missingLabel ? "<span>~</span>" : "OK")) ||
+            !m_bufConfirm.TryAppend(StringView(optionalLabel ? "</button><span>~</span>" : "</button>"))) {
             return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("C16Test"), StringView("OOM"), 5});
         }
         if (m_occludeConfirmButton) {
@@ -952,6 +1089,8 @@ inline uint64_t RunSuite12() noexcept {
         RegisterBaseVirtualFiles(kSuite, ui);
 
         const UiContextHandle ctx = ui.CreateContext(StringView("ws12_ctx"), 1280, 720, 1.0f).Value();
+        CHECK(kSuite, ui.SetContextViewport(ctx, 1280, 720, 1.0f, UiRectI{16, 24, 1220, 670}).IsOk());
+        CHECK(kSuite, ui.UpdateViewportLayout(ctx).IsOk());
         RegisterGameDataModel(kSuite, ui, ctx);
         CHECK(kSuite, ui.SetDispatchContext(ctx, 1u, 1u, 100u).IsOk());
 
@@ -993,6 +1132,29 @@ inline uint64_t RunSuite12() noexcept {
         CHECK(kSuite, stack.PushWindow(MakeDetailDesc()).IsOk());
         CHECK(kSuite, stack.PushWindow(MakeConfirmDesc()).IsOk());
         CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+
+        // A failed label measurement in a hidden menu must leave the live
+        // stack unchanged, including when the same slot is prepared again.
+        CanvasGlyphRasterizer interrupted;
+        interrupted.SetCodepointHostFailure(0x58F0u, true);
+        UiWindowDesc pendingMenu{};
+        pendingMenu.windowId = StringView("retry_menu");
+        pendingMenu.mode = UiWindowMode::Modal;
+        pendingMenu.isInlineRml = true;
+        pendingMenu.rmlContent = StringView(
+            "<rml><head><style>body{font-family:NovaCJK;font-size:29px;}"
+            "button{display:inline-block;}</style></head><body><button id='go'>声</button></body></rml>");
+        ui.SetRasterizer(&interrupted);
+        const auto menuBefore = ui.GetAtlas()->Stats().hostRasterizeFailureCount;
+        const auto rejectedMenu = stack.BeginPushWindow(pendingMenu, true);
+        CHECK(kSuite, rejectedMenu.IsErr());
+        CHECK(kSuite, ui.GetAtlas()->Stats().hostRasterizeFailureCount > menuBefore);
+        CHECK(kSuite, stack.GetStackDepth() == 4u && stack.GetTopWindowId() == StringView("confirm_dialog"));
+        ui.SetRasterizer(nullptr);
+        const auto retriedMenu = stack.PushWindow(pendingMenu);
+        CHECK(kSuite, retriedMenu.IsOk() && stack.GetTopWindowId() == pendingMenu.windowId);
+        CHECK(kSuite, stack.PopWindow().IsOk());
+        CHECK(kSuite, stack.GetStackDepth() == 4u && stack.GetTopWindowId() == StringView("confirm_dialog"));
 
         FixedArray<uint32_t, 16> rbOrder{};
         uint32_t rbCount = 0u;
@@ -1053,11 +1215,36 @@ inline uint64_t RunSuite12() noexcept {
         CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 4u);
         c3Consumer.rejectAtValidate = false;
 
+#if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
+        // A required label may be missing while the button itself still has a hit rectangle.
+        const auto previous = stack.GetWindowElementRect("confirm_dialog", "btn_confirm").Value();
+        auto* desktop = ui.GetDesktopRasterizer();
+        CHECK(kSuite, desktop != nullptr);
+        desktop->SetCodepointBlocked('~', true);
+        (void)ui.GetAtlas()->InvalidateCodepoint('~');
+        c16Inner.missingLabel = true;
+        const auto failedText = locServer.SetActiveLocale("zh-CN");
+        CHECK(kSuite, failedText.Code() == ErrorCode::IncompatibleContent);
+        CHECK(kSuite, locServer.Generation() == 1 && c16Consumer.AppliedGeneration() == 1);
+        CHECK(kSuite, stack.GetActiveLocaleTag() == StringView("en-US") && !stack.HasPendingLocaleRefresh());
+        CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+        CHECK(kSuite, ui.GetImeState(ctx).composing && ui.GetImeState(ctx).preeditText.Equals("ni"));
+        const auto preserved = stack.GetWindowElementRect("confirm_dialog", "btn_confirm").Value();
+        CHECK(kSuite, previous.x == preserved.x && previous.y == preserved.y &&
+                      previous.width == preserved.width && previous.height == preserved.height);
+        c16Inner.missingLabel = false;
+        c16Inner.optionalLabel = true; // Still blocked, now outside the required target.
+#endif
+
         // 4. Retry zh-CN succeeds across all 3 consumers: cancels old press, preserves focus, scroll & IME!
         const UiRectI confRect =
             stack.GetWindowElementRect(StringView("confirm_dialog"), StringView("btn_confirm")).Value();
         CHECK(kSuite, stack.ProcessPointerDown(0u, confRect.CenterX(), confRect.CenterY(), 1u).Value().captureStarted);
         CHECK(kSuite, locServer.SetActiveLocale(StringView("zh-CN")).IsOk());
+#if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
+        desktop->SetCodepointBlocked('~', false);
+        c16Inner.optionalLabel = false;
+#endif
         CHECK(kSuite, locServer.Generation() == 2u && c15Consumer.AppliedGeneration() == 2u &&
                           c16Consumer.AppliedGeneration() == 2u && c3Consumer.AppliedGeneration() == 2u);
         CHECK(kSuite, stack.GetActiveLocaleTag() == StringView("zh-CN"));
@@ -1079,6 +1266,15 @@ inline uint64_t RunSuite12() noexcept {
         // Next valid click on new Chinese #btn_confirm delivers action 104 EXACTLY ONCE!
         const UiRectI zhConfRect =
             stack.GetWindowElementRect(StringView("confirm_dialog"), StringView("btn_confirm")).Value();
+        // A same-size safe viewport may move independently of the canvas.
+        // Moving after replacement must preserve the live document's origin.
+        CHECK(kSuite, ui.SetContextViewport(ctx, 1280, 720, 1.0f, UiRectI{23, 35, 1220, 670}).IsOk());
+        CHECK(kSuite, ui.UpdateViewportLayout(ctx).IsOk());
+        const auto moved = stack.GetWindowElementRect("confirm_dialog", "btn_confirm").Value();
+        CHECK(kSuite, moved.x == zhConfRect.x + 7 && moved.y == zhConfRect.y + 11);
+        CHECK(kSuite, stack.IsWindowElementHitTarget("confirm_dialog", "btn_confirm"));
+        CHECK(kSuite, ui.SetContextViewport(ctx, 1280, 720, 1.0f, UiRectI{16, 24, 1220, 670}).IsOk());
+        CHECK(kSuite, ui.UpdateViewportLayout(ctx).IsOk());
         const Result<UiInputRouteResult> zhClick =
             stack.ProcessPointerClick(zhConfRect.CenterX(), zhConfRect.CenterY(), 3u);
         CHECK(kSuite, zhClick.IsOk() && zhClick.Value().triggeredClick);

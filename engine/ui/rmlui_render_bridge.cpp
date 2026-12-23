@@ -37,6 +37,18 @@ namespace {
     return false;
 }
 
+// All bridge uploads retry a full queue once after a non-blocking poll.
+// Only the full texture path below can escalate a second capacity error to WaitIdle.
+[[nodiscard]] NOVA_UI_NOINLINE ErrorCode WriteBufferWithPoll(rhi::IDevice& device, rhi::BufferHandle buffer,
+                                                            uint64_t offset, Span<const uint8_t> bytes) noexcept {
+    const ErrorCode first = device.WriteBuffer(buffer, offset, bytes).Code();
+    if (first != ErrorCode::OutOfCapacity) {
+        return first;
+    }
+    device.Poll();
+    return device.WriteBuffer(buffer, offset, bytes).Code();
+}
+
 } // namespace
 
 Result<void> NovaRmlRenderInterface::Initialize(AllocatorContext allocator, rhi::IDevice* device,
@@ -102,26 +114,7 @@ void NovaRmlRenderInterface::Shutdown() noexcept {
         (void)m_device->WaitIdle();
     }
     (void)m_deferredQueue.DestroyAll(&NovaRmlRenderInterface::DeferredDestroyCallback, this);
-    if (m_device != nullptr && !m_device->IsLost()) {
-        if (m_textureStagingBuffer.IsValid()) {
-            (void)m_device->DestroyBuffer(m_textureStagingBuffer);
-        }
-        for (uint32_t i = 0; i < kMaxCompiledGeometries; ++i) {
-            DestroyGeometryGpuBuffersNow(m_geometries[i]);
-        }
-        for (uint32_t i = 0; i < kMaxBridgeTextures; ++i) {
-            if (!m_textures[i].externalOwned && m_textures[i].rhiTexture.IsValid()) {
-                (void)m_device->DestroyTexture(m_textures[i].rhiTexture);
-            }
-            m_textures[i].rhiTexture = rhi::TextureHandle{};
-        }
-    }
-    m_textureStagingBuffer = rhi::BufferHandle{};
-    m_textureStagingCapacity = 0u;
-    m_stagingWritePos = 0u;
-    m_stagingReadPos = 0u;
-    m_stagingSpanHead = 0u;
-    m_stagingSpanCount = 0u;
+    ReleaseDeviceResources(m_device != nullptr && !m_device->IsLost());
     m_dirtyRectScratch.Reset();
     for (uint32_t i = 0; i < kMaxCompiledGeometries; ++i) {
         m_geometries[i].cpuVertices.Reset();
@@ -403,26 +396,7 @@ Result<void> NovaRmlRenderInterface::RebindDevice(rhi::IDevice* newDevice) noexc
     // cannot drain, leave GPU reclamation to its teardown. Retain queue
     // storage so detaching never needs a fresh allocation.
     (void)m_deferredQueue.DestroyAll(releaseOld ? &NovaRmlRenderInterface::DeferredDestroyCallback : nullptr, this);
-    if (releaseOld) {
-        if (m_textureStagingBuffer.IsValid()) {
-            (void)m_device->DestroyBuffer(m_textureStagingBuffer);
-        }
-        for (uint32_t i = 0; i < kMaxCompiledGeometries; ++i) {
-            DestroyGeometryGpuBuffersNow(m_geometries[i]);
-        }
-        for (uint32_t i = 0; i < kMaxBridgeTextures; ++i) {
-            if (!m_textures[i].externalOwned && m_textures[i].rhiTexture.IsValid()) {
-                (void)m_device->DestroyTexture(m_textures[i].rhiTexture);
-            }
-            m_textures[i].rhiTexture = rhi::TextureHandle{};
-        }
-    }
-    m_textureStagingBuffer = rhi::BufferHandle{};
-    m_textureStagingCapacity = 0u;
-    m_stagingWritePos = 0u;
-    m_stagingReadPos = 0u;
-    m_stagingSpanHead = 0u;
-    m_stagingSpanCount = 0u;
+    ReleaseDeviceResources(releaseOld);
     m_unqueuedResources = 0u;
     m_device = newDevice;
     m_deviceEpoch = newDevice != nullptr ? newDevice->GetEpoch() : 0u;
@@ -482,7 +456,7 @@ Result<void> NovaRmlRenderInterface::RebindDevice(rhi::IDevice* newDevice) noexc
                     tslot.lastUsedToken = uploadToken;
                 } else {
                     if (!uploadToken.IsValid() || m_device->IsComplete(uploadToken) || m_device->WaitIdle().IsOk()) {
-                        (void)m_device->DestroyTexture(created.Value());
+                        (void)m_device->RetireTexture(created.Value());
                     }
                 }
             }
@@ -664,14 +638,8 @@ bool NovaRmlRenderInterface::StageDirtyRectSubImage(TextureSlot& slot, rhi::Comm
         }
         uploadSrc = m_dirtyRectScratch.Data();
     }
-    Result<void> writeRes =
-        m_device->WriteBuffer(m_textureStagingBuffer, stagingOffset, Span<const uint8_t>(uploadSrc, stripBytes));
-    if (writeRes.IsErr() && writeRes.Code() == ErrorCode::OutOfCapacity) {
-        m_device->Poll();
-        writeRes =
-            m_device->WriteBuffer(m_textureStagingBuffer, stagingOffset, Span<const uint8_t>(uploadSrc, stripBytes));
-    }
-    if (writeRes.IsErr()) {
+    if (WriteBufferWithPoll(*m_device, m_textureStagingBuffer, stagingOffset,
+                            Span<const uint8_t>(uploadSrc, stripBytes)) != ErrorCode::Ok) {
         return false;
     }
     rhi::BufferTextureCopy copy;
@@ -775,7 +743,7 @@ Rml::CompiledGeometryHandle NovaRmlRenderInterface::CompileGeometry(Rml::Span<co
 
     // On a CPU miss, try other idle slots before growing three retained arrays.
     // Keep the original slot as fallback and bound lookahead to the reuse window.
-    // TD-022: For large/oversize misses landing on a virgin slot (e.g. after a
+    // TD-022: For nontrivial misses landing on a virgin slot (e.g. after a
     // heavy window closes and leaves hundreds of virgin slots in [0, m_cpuReuseEnd)),
     // also search fitting idle slots once >=2 cached copies exist, preserving 2-way
     // ABA cache hits while preventing unbounded duplicate oversize allocations.
@@ -787,7 +755,11 @@ Rml::CompiledGeometryHandle NovaRmlRenderInterface::CompileGeometry(Rml::Span<co
         const GeometrySlot& first = m_geometries[freeSlot];
         const bool firstIsVirgin = (first.cpuVertices.Capacity() == 0u);
         const bool isLargeMesh = (vCount >= 128u || iCount >= 192u);
-        if (!fits(first) && (!firstIsVirgin || (isLargeMesh && m_stats.releasedGeometries > 0u))) {
+        // Even a short text run can retain several KiB across the three arrays.
+        // Keep tiny quads on the cheap path. Only large meshes scan beyond 256 slots.
+        const bool searchUnused = isLargeMesh ||
+            vCount * sizeof(render::Vertex2D) + iCount * (sizeof(uint32_t) + sizeof(uint16_t)) >= 1024u;
+        if (!fits(first) && (!firstIsVirgin || (searchUnused && m_stats.releasedGeometries > 0u))) {
             const uint32_t scanLimit = isLargeMesh ? m_cpuReuseEnd : (m_cpuReuseEnd < 256u ? m_cpuReuseEnd : 256u);
             const size_t maxVirginCap =
                 (vCount <= SIZE_MAX / 4u) ? (static_cast<size_t>(vCount) * 4u + 64u) : SIZE_MAX;
@@ -1441,7 +1413,13 @@ void NovaRmlRenderInterface::Retire(rhi::ResourceKind kind, uint64_t& raw, rhi::
     }
     if (m_device != nullptr && !m_device->IsLost() && m_device->GetEpoch() == m_deviceEpoch) {
         if (!lastUse.IsValid() || m_device->IsComplete(lastUse)) {
-            (void)m_device->DestroyResource(kind, raw);
+            if (kind == rhi::ResourceKind::Texture) {
+                if (!m_device->RetireTexture(rhi::TextureHandle(raw))) {
+                    return;
+                }
+            } else {
+                (void)m_device->DestroyResource(kind, raw);
+            }
         } else if (m_deferredQueue.Enqueue(++m_nextDeferredId, kind, raw, raw, lastUse).IsErr()) {
             return;
         }
@@ -1478,7 +1456,7 @@ void NovaRmlRenderInterface::DeferredDestroyCallback(void* ctx, const rhi::Delet
     if (record.kind == rhi::ResourceKind::Buffer) {
         (void)self->m_device->DestroyBuffer(rhi::BufferHandle(record.handleRaw));
     } else if (record.kind == rhi::ResourceKind::Texture) {
-        (void)self->m_device->DestroyTexture(rhi::TextureHandle(record.handleRaw));
+        (void)self->m_device->RetireTexture(rhi::TextureHandle(record.handleRaw));
     }
 }
 
@@ -1499,17 +1477,9 @@ bool NovaRmlRenderInterface::UploadGeometryGpuBuffers(GeometrySlot& slot) noexce
     if (vbRes.IsErr()) {
         return false;
     }
-    Result<void> vbWrite = m_device->WriteBuffer(
-        vbRes.Value(), 0u,
-        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(slot.cpuVertices.Data()), static_cast<size_t>(vbBytes)));
-    if (vbWrite.IsErr() && vbWrite.Code() == ErrorCode::OutOfCapacity) {
-        m_device->Poll();
-        vbWrite = m_device->WriteBuffer(
-            vbRes.Value(), 0u,
-            Span<const uint8_t>(reinterpret_cast<const uint8_t*>(slot.cpuVertices.Data()),
-                                static_cast<size_t>(vbBytes)));
-    }
-    if (vbWrite.IsErr()) {
+    const Span<const uint8_t> vbData(reinterpret_cast<const uint8_t*>(slot.cpuVertices.Data()),
+                                     static_cast<size_t>(vbBytes));
+    if (WriteBufferWithPoll(*m_device, vbRes.Value(), 0u, vbData) != ErrorCode::Ok) {
         (void)m_device->DestroyBuffer(vbRes.Value());
         return false;
     }
@@ -1526,17 +1496,9 @@ bool NovaRmlRenderInterface::UploadGeometryGpuBuffers(GeometrySlot& slot) noexce
         (void)m_device->DestroyBuffer(vbRes.Value());
         return false;
     }
-    Result<void> ibWrite = m_device->WriteBuffer(
-        ibRes.Value(), 0u,
-        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(slot.cpuIndices.Data()), static_cast<size_t>(ibBytes)));
-    if (ibWrite.IsErr() && ibWrite.Code() == ErrorCode::OutOfCapacity) {
-        m_device->Poll();
-        ibWrite = m_device->WriteBuffer(
-            ibRes.Value(), 0u,
-            Span<const uint8_t>(reinterpret_cast<const uint8_t*>(slot.cpuIndices.Data()),
-                                static_cast<size_t>(ibBytes)));
-    }
-    if (ibWrite.IsErr()) {
+    const Span<const uint8_t> ibData(reinterpret_cast<const uint8_t*>(slot.cpuIndices.Data()),
+                                     static_cast<size_t>(ibBytes));
+    if (WriteBufferWithPoll(*m_device, ibRes.Value(), 0u, ibData) != ErrorCode::Ok) {
         (void)m_device->DestroyBuffer(vbRes.Value());
         (void)m_device->DestroyBuffer(ibRes.Value());
         return false;
@@ -1713,18 +1675,14 @@ bool NovaRmlRenderInterface::UploadTexturePixels(rhi::TextureHandle texture, uin
             return false;
         }
 
-        Result<void> writeRes = m_device->WriteBuffer(m_textureStagingBuffer, stagingOffset, chunkSpan);
-        if (writeRes.IsErr() && writeRes.Code() == ErrorCode::OutOfCapacity) {
-            m_device->Poll();
-            writeRes = m_device->WriteBuffer(m_textureStagingBuffer, stagingOffset, chunkSpan);
-            if (writeRes.IsErr() && writeRes.Code() == ErrorCode::OutOfCapacity) {
-                ++m_stats.regularWaitIdleCount;
-                if (m_device->WaitIdle().IsOk()) {
-                    writeRes = m_device->WriteBuffer(m_textureStagingBuffer, stagingOffset, chunkSpan);
-                }
+        ErrorCode writeCode = WriteBufferWithPoll(*m_device, m_textureStagingBuffer, stagingOffset, chunkSpan);
+        if (writeCode == ErrorCode::OutOfCapacity) {
+            ++m_stats.regularWaitIdleCount;
+            if (m_device->WaitIdle().IsOk()) {
+                writeCode = m_device->WriteBuffer(m_textureStagingBuffer, stagingOffset, chunkSpan).Code();
             }
         }
-        if (writeRes.IsErr()) {
+        if (writeCode != ErrorCode::Ok) {
             return false;
         }
 
@@ -1772,18 +1730,38 @@ bool NovaRmlRenderInterface::UploadTexturePixels(rhi::TextureHandle texture, uin
     return true;
 }
 
-void NovaRmlRenderInterface::DestroyGeometryGpuBuffersNow(GeometrySlot& slot) noexcept {
-    if (m_device != nullptr && !m_device->IsLost() && slot.deviceEpoch == m_deviceEpoch) {
-        if (slot.vertexBuffer.IsValid()) {
-            (void)m_device->DestroyBuffer(slot.vertexBuffer);
+void NovaRmlRenderInterface::ReleaseDeviceResources(bool releaseOld) noexcept {
+    if (releaseOld) {
+        if (m_textureStagingBuffer.IsValid()) {
+            (void)m_device->DestroyBuffer(m_textureStagingBuffer);
         }
-        if (slot.indexBuffer.IsValid()) {
-            (void)m_device->DestroyBuffer(slot.indexBuffer);
+        for (uint32_t i = 0; i < kMaxCompiledGeometries; ++i) {
+            GeometrySlot& slot = m_geometries[i];
+            if (m_device != nullptr && !m_device->IsLost() && slot.deviceEpoch == m_deviceEpoch) {
+                if (slot.vertexBuffer.IsValid()) {
+                    (void)m_device->DestroyBuffer(slot.vertexBuffer);
+                }
+                if (slot.indexBuffer.IsValid()) {
+                    (void)m_device->DestroyBuffer(slot.indexBuffer);
+                }
+            }
+            slot.vertexBuffer = rhi::BufferHandle{};
+            slot.indexBuffer = rhi::BufferHandle{};
+            slot.deviceEpoch = 0u;
+        }
+        for (uint32_t i = 0; i < kMaxBridgeTextures; ++i) {
+            if (!m_textures[i].externalOwned && m_textures[i].rhiTexture.IsValid()) {
+                (void)m_device->RetireTexture(m_textures[i].rhiTexture);
+            }
+            m_textures[i].rhiTexture = rhi::TextureHandle{};
         }
     }
-    slot.vertexBuffer = rhi::BufferHandle{};
-    slot.indexBuffer = rhi::BufferHandle{};
-    slot.deviceEpoch = 0u;
+    m_textureStagingBuffer = rhi::BufferHandle{};
+    m_textureStagingCapacity = 0u;
+    m_stagingWritePos = 0u;
+    m_stagingReadPos = 0u;
+    m_stagingSpanHead = 0u;
+    m_stagingSpanCount = 0u;
 }
 
 } // namespace nova::ui::detail

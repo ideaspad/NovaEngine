@@ -186,8 +186,7 @@ def main(argv=None) -> int:
     def compile_one(idx_rel):
         idx, rel = idx_rel
         obj = all_objs[idx]
-        if obj.is_file() and obj.stat().st_mtime >= (REPO_ROOT / rel).stat().st_mtime and rel in dep_sources:
-            return
+        # A .cpp timestamp alone cannot validate the included headers or toolchain.
         run_step(f"compile_{idx:02d}_{Path(rel).stem}", [emxx, *compile_flags, *inc_flags, "-c", REPO_ROOT / rel, "-o", obj])
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -224,13 +223,25 @@ def main(argv=None) -> int:
     # Compile & run existing Renderer2D test suite & purity probe reusing compiled objects.
     if not args.skip_existing_r2d:
         base_objs = all_objs[:-1]  # dep_sources + r2d_sources (excluding test_p11_renderer2d.cpp.o)
+        # Match nova_scene_extract_2d in the regular build. The bridge is a
+        # private test dependency, not part of Renderer2D or its purity probe.
+        bridge_dir = REPO_ROOT / "engine/runtime_2d/scene_extract"
+        bridge_obj = obj_dir / "scene_extract.cpp.o"
+        run_step("compile_scene_extract", [emxx, *compile_flags, *inc_flags, "-c",
+                                           bridge_dir / "scene_extract.cpp", "-o", bridge_obj])
         r2d_test_srcs = [
-            ("nova_renderer_2d_tests", "engine/rendering/renderer_2d/tests/test_renderer2d.cpp", ["-sSTACK_SIZE=131072"]),
-            ("nova_renderer_2d_purity_probe", "engine/rendering/renderer_2d/tests/purity_probe.cpp", []),
+            ("nova_renderer_2d_tests", "engine/rendering/renderer_2d/tests/test_renderer2d.cpp",
+             [f"-I{bridge_dir}"], ["-sSTACK_SIZE=131072", bridge_obj]),
+            ("nova_renderer_2d_purity_probe", "engine/rendering/renderer_2d/tests/purity_probe.cpp", [], []),
         ]
-        for target_name, rel_src, extra_link in r2d_test_srcs:
+        for target_name, rel_src, extra_inc, extra_link in r2d_test_srcs:
             t_obj = obj_dir / f"{target_name}.cpp.o"
-            run_step(f"compile_{target_name}", [emxx, *compile_flags, *inc_flags, "-c", REPO_ROOT / rel_src, "-o", t_obj])
+            run_step(f"compile_{target_name}", [emxx, *compile_flags, *inc_flags, *extra_inc,
+                                                "-c", REPO_ROOT / rel_src, "-o", t_obj])
+            objects = [t_obj, bridge_obj] if extra_inc else [t_obj]
+            symbols = run_step(f"nm_{target_name}", [nm, "-C", *objects])
+            if STL_CONTAINER_SYMBOL_PATTERN.search(symbols.stdout):
+                raise RuntimeError(f"Forbidden STL container symbol detected in {target_name} or its bridge")
             t_js = bin_dir / f"{target_name}.js"
             run_step(
                 f"link_{target_name}",

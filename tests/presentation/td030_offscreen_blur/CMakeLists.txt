@@ -40,6 +40,20 @@ if(EMSCRIPTEN)
     )
 endif()
 
+option(NOVA_BUILD_TD030_D3D12 "Build the TD-030 hardware rollback and retry probe" OFF)
+if(NOVA_BUILD_TD030_D3D12)
+    if(NOT TARGET nova_rhi_d3d12)
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/rendering/rhi/backends/d3d12"
+                         "${CMAKE_BINARY_DIR}/_rhi_d3d12" EXCLUDE_FROM_ALL)
+    endif()
+    set_property(SOURCE "${NOVA_REPO_ROOT}/engine/runtime_2d/renderer_2d.cpp"
+                 TARGET_DIRECTORY nova_runtime_2d APPEND PROPERTY COMPILE_DEFINITIONS NOVA_BACKEND_D3D12=1)
+    add_executable(nova_td030_d3d12_tests "${CMAKE_CURRENT_LIST_DIR}/test_td030_d3d12.cpp")
+    target_link_libraries(nova_td030_d3d12_tests PRIVATE nova_runtime_2d nova_rhi_d3d12)
+    target_compile_definitions(nova_td030_d3d12_tests PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+    nova_apply_own_target_options(nova_td030_d3d12_tests)
+endif()
+
 option(NOVA_BUILD_TD030_WEBGL2 "Build WebGL2 real-GPU pixel test for TD-030 & TD-020" OFF)
 if(NOVA_BUILD_TD030_WEBGL2)
     if(NOT EMSCRIPTEN)

@@ -226,7 +226,8 @@ Result<void> PluginContext::RegisterFixedSystem(FixedPhase phase, StringView nam
     return Register(Stage::FixedUpdate, phase, name, std::move(cb), order);
 }
 Result<void> PluginContext::RegisterFixedStepCommit(Callback<void(uint64_t)> onCommit,
-                                                    Callback<void(uint64_t, Stage, Error)> onRollback) {
+                                                    Callback<void(uint64_t, Stage, Error)> onRollback,
+                                                    Callback<Result<void>(uint64_t)> onSeal) {
     if (m_app.m_state.load(std::memory_order_acquire) != EngineApp::State::Building || m_app.m_cancel) {
         return Fail(ErrorCode::InvalidState, "fixed step commit");
     }
@@ -244,7 +245,7 @@ Result<void> PluginContext::RegisterFixedStepCommit(Callback<void(uint64_t)> onC
     if (!status) {
         return status;
     }
-    m_app.m_stepCommit = {std::move(onCommit), std::move(onRollback)};
+    m_app.m_stepCommit = {std::move(onCommit), std::move(onRollback), std::move(onSeal)};
     return {};
 }
 Result<void> PluginContext::Register(Stage stage, FixedPhase phase, StringView name, Callback<void(float)> cb,
@@ -456,6 +457,9 @@ void EngineApp::Shutdown() {
         return;
     }
     if (state == State::Live) {
+        if (m_frame) {
+            AbortFrame(Fail(ErrorCode::Canceled, "shutdown"));
+        }
         m_state.store(State::Draining, std::memory_order_release);
         m_gate.fetch_or(kClosed, std::memory_order_acq_rel);
         m_jobs.Close();
@@ -499,7 +503,7 @@ void EngineApp::Emit(StringName id, Span<const uint8_t> payload) {
         return;
     }
     if (m_runtime) {
-        for (unsigned i = 0; i < m_subscribed && Published(); ++i) {
+        for (unsigned i = 0; i < m_subscribed && Published() && m_frameError.IsOk(); ++i) {
             if (m_runtime->events[i].eventId == id) {
                 m_runtime->events[i].callback.Invoke(payload);
             }
@@ -562,6 +566,10 @@ void EngineApp::Invoke(Stage stage, float dt) {
     const Span<StageSystemEntry*> entries = m_stageRanges[static_cast<unsigned>(stage)];
     for (size_t i = 0; i < entries.Size() && Published() && m_frameError.IsOk(); ++i) {
         entries[i]->callback.Invoke(dt);
+        if (!m_frameError.IsOk() || !Published()) {
+            m_failedSystem = entries[i];
+            break;
+        }
     }
 }
 Result<void> EngineApp::Tick(double dt) {
@@ -581,10 +589,13 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     m_frameError = {};
     m_currentStage = Stage::First;
     m_failedStage = Stage::First;
+    m_failedSystem = nullptr;
     m_inCommitBoundary = false;
 
     m_host.lifecycle->PumpControl();
-    m_host.io->Pump();
+    if (Published() && m_frameError.IsOk()) {
+        m_host.io->Pump();
+    }
 
     const double step = m_config.fixedDeltaSeconds;
     const bool realtime = dt >= 0;
@@ -596,8 +607,8 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     report.endAccumulatorTicks = m_accumulatorTicks;
     report.realtime = realtime;
 
-    if (!Published()) {
-        const Error shutErr = Fail(ErrorCode::Canceled, "shutdown");
+    if (!Published() || !m_frameError.IsOk()) {
+        const Error shutErr = m_frameError.IsOk() ? Fail(ErrorCode::Canceled, "shutdown") : m_frameError;
         report.hasError = true;
         report.failedStage = Stage::First;
         report.failedAttemptTick = m_tick;
@@ -712,6 +723,17 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
             m_currentStage = Stage::PostUpdate;
             Invoke(Stage::PostUpdate, static_cast<float>(step));
         }
+        if (m_frameError.IsOk() && Published() && m_stepCommit.onSeal) {
+            // The owner can still reject this step. Clock, input and the
+            // published prefix are unchanged until it accepts the candidate.
+            m_inCommitBoundary = true;
+            const Result<void> sealed = m_stepCommit.onSeal.Invoke(attemptTick);
+            m_inCommitBoundary = false;
+            if (!sealed) {
+                report.sealRejected = true;
+                AbortFrame(sealed.GetError());
+            }
+        }
         if (!m_frameError.IsOk() || !Published()) {
             m_tick = prevTick;
             const Error stepErr = !m_frameError.IsOk() ? m_frameError : Fail(ErrorCode::Canceled, "shutdown");
@@ -724,10 +746,10 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
                 m_inCommitBoundary = true;
                 m_stepCommit.onRollback.Invoke(prevTick, failStage, stepErr);
                 m_inCommitBoundary = false;
-                if (m_deferredShutdown) {
-                    m_deferredShutdown = false;
-                    Shutdown();
-                }
+            }
+            if (m_deferredShutdown) {
+                m_deferredShutdown = false;
+                Shutdown();
             }
             break;
         }
@@ -785,6 +807,11 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
             report.failedAttemptTick = m_tick;
             report.firstError = Fail(ErrorCode::Canceled, "shutdown");
         }
+    }
+    if (m_failedSystem) {
+        report.failedRegistration = m_failedSystem->registrationId;
+        report.failedPhase = m_failedSystem->phase;
+        m_failedSystem = nullptr;
     }
     m_lastFrame = report;
 

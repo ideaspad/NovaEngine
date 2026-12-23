@@ -1,9 +1,111 @@
 #define NOVA_UI_INTERNAL_BRIDGE 1
 #include "rmlui_bridge_private.h"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace nova::ui::detail {
 
 namespace {
+
+// Keep the inexpensive scalar path for ordinary Latin and CJK runs. For
+// combining sequences, emoji, joining scripts and bidirectional text, give
+// the *entire* string supplied by RmlUi to the platform layout engine.
+// This is a dispatch decision, not a Unicode segmentation or bidi algorithm.
+struct RunPlan {
+    size_t start = 0;
+    size_t end = 0;
+    bool whole = false;
+    bool rtl = false;
+};
+
+#if defined(_WIN32)
+// Use the native bidirectional class for the first strong BMP character.
+// NLS assigns direction to individual surrogate halves, so stop before a
+// supplementary character or an unclassified control. Leave those paragraphs
+// to the existing fallback, without claiming Unicode paragraph conformance.
+[[nodiscard]] bool BmpBaseRtl(const uint8_t* bytes, size_t pos, size_t end, bool fallback) noexcept {
+    constexpr int capacity = 32;
+    while (pos < end) {
+        wchar_t text[capacity];
+        WORD classes[capacity];
+        int count = 0;
+        while (pos < end && count < capacity) {
+            const auto decoded = DecodeUtf8(bytes, end, pos);
+            if (decoded.error != Utf8Error::Ok || decoded.codePoint > 0xffffu) break;
+            text[count++] = static_cast<wchar_t>(decoded.codePoint);
+            pos += decoded.byteLength;
+        }
+        if (!count || !GetStringTypeW(CT_CTYPE2, text, count, classes)) return fallback;
+        for (int i = 0; i < count; ++i) {
+            if (classes[i] == C2_LEFTTORIGHT) return false;
+            if (classes[i] == C2_RIGHTTOLEFT) return true;
+            if (classes[i] == C2_NOTAPPLICABLE || classes[i] == C2_BLOCKSEPARATOR) return fallback;
+        }
+    }
+    return false;
+}
+#endif
+
+[[nodiscard]] RunPlan PlanRun(const uint8_t* bytes, size_t len, size_t start,
+                               Rml::Style::Direction direction) noexcept {
+    // RmlUi owns line breaking. Preserve the legacy summed-advance metric
+    // without forcing the text on both sides of a break down the scalar path.
+    RunPlan plan{};
+    plan.start = start;
+    plan.end = start;
+    while (plan.end < len && bytes[plan.end] != 10 && bytes[plan.end] != 13) ++plan.end;
+    if (plan.end == start) {
+        ++plan.end;
+        return plan;
+    }
+    plan.rtl = direction == Rml::Style::Direction::Rtl;
+    plan.whole = plan.rtl;
+    bool needDirection = direction == Rml::Style::Direction::Auto;
+    for (size_t pos = start; pos < plan.end;) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, plan.end, pos);
+        if (dec.error != Utf8Error::Ok) {
+            // Never fragment a malformed combining sequence into independently
+            // cacheable scalars. ResolveRun counts a single failed fragment.
+            plan.whole = true;
+            return plan;
+        }
+        const auto cp = dec.codePoint;
+        pos += dec.byteLength;
+        const bool rtl = (cp >= 0x590 && cp <= 0x8ff) || (cp >= 0xfb1d && cp <= 0xfdff) ||
+                         (cp >= 0xfe70 && cp <= 0xfeff) || (cp >= 0x10800 && cp <= 0x10fff) ||
+                         (cp >= 0x1e800 && cp <= 0x1eeff) || cp == 0x200f;
+        if (needDirection && (rtl || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+                              (cp >= 0x370 && cp <= 0x52f) || (cp >= 0x900 && cp <= 0xdff) ||
+                              IsCjkCodepoint(cp) || cp == 0x200e)) {
+            plan.rtl = rtl;
+            needDirection = false;
+        }
+        // Only fast-path ranges that do not include combining marks or
+        // joining controls. Let the host handle unfamiliar scripts, enclosing
+        // marks and new Unicode blocks without a brittle list of exceptions.
+        const bool scalar = cp < 0x300 || (cp >= 0x2010 && cp <= 0x2027) ||
+                            (cp >= 0x3000 && cp <= 0x3029) ||
+                            (cp >= 0x3041 && cp <= 0x3098) || (cp >= 0x309b && cp <= 0x30ff) ||
+                            (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) ||
+                            (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+                            (cp >= 0xff01 && cp <= 0xff5e) || cp == 0x200b;
+        if (!scalar) plan.whole = true;
+    }
+#if defined(_WIN32)
+    if (plan.rtl && direction == Rml::Style::Direction::Auto) {
+        plan.rtl = BmpBaseRtl(bytes, start, plan.end, plan.rtl);
+    }
+#endif
+    return plan;
+}
 
 [[nodiscard]] bool HasFontExtension(StringView path) noexcept {
     if (path.Size() < 4u) {
@@ -77,6 +179,7 @@ void NovaRmlFontEngine::Configure(AllocatorContext allocator, DynamicGlyphAtlas*
     m_generateStringCalls = 0u;
     m_activeScale = 1.0f;
     m_fontKeyVersion = 1u;
+    m_webFontChanged = false;
     m_lastWebFontGen = GetWebFontLoadGeneration();
     (void)FindOrCreateFaceIndex(StringView("NovaCJK"), 20, 400, 0u);
 }
@@ -196,11 +299,13 @@ int NovaRmlFontEngine::GetStringWidth(Rml::FontFaceHandle handle, Rml::StringVie
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(text.begin());
     const size_t len = text.size();
+    RunPlan plan{};
     size_t offset = 0u;
     int64_t totalWidth = 0;
     bool evictedAny = false;
 
     while (offset < len) {
+        if (offset == plan.end) plan = PlanRun(bytes, len, offset, textShapingContext.text_direction);
         const Utf8Decoded dec = DecodeUtf8(bytes, len, offset);
         uint32_t cp = 0xFFFDu;
         if (dec.error == Utf8Error::Ok) {
@@ -215,11 +320,16 @@ int NovaRmlFontEngine::GetStringWidth(Rml::FontFaceHandle handle, Rml::StringVie
         }
         const GlyphKey key = MakeGlyphKey(face, familyHash, cp, pixelSize);
         bool pageEvicted = false;
-        const AtlasGlyphEntry entry = m_atlas->ResolveGlyph(key, family, *m_rasterizer, &pageEvicted);
+        // Layout retains only the advance. No UV from this lookup escapes to a mesh.
+        const AtlasGlyphEntry entry = plan.whole
+            ? m_atlas->ResolveRunImpl(key, family, *m_rasterizer, StringView(text.begin() + plan.start, plan.end - plan.start),
+                                  plan.rtl, &pageEvicted, letterSpacingPx, true, false)
+            : m_atlas->ResolveImpl(key, family, *m_rasterizer, &pageEvicted, {}, false, 0, false, false);
+        if (plan.whole) offset = plan.end;
         if (pageEvicted) {
             evictedAny = true;
         }
-        totalWidth += static_cast<int64_t>(entry.advancePx) + static_cast<int64_t>(letterSpacingPx);
+        totalWidth += static_cast<int64_t>(entry.advancePx) + (plan.whole ? 0 : letterSpacingPx);
     }
 
     if (evictedAny) {
@@ -237,7 +347,9 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
                                       const Rml::TextShapingContext& textShapingContext,
                                       Rml::TexturedMeshList& meshList) {
     ++m_generateStringCalls;
-    meshList.clear();
+    // RmlUi releases the previous layout into empty buffers, then appends
+    // every line of this text node into the same list. Keep all prior ink.
+    while (!meshList.empty() && meshList.back().mesh.vertices.empty()) meshList.pop_back();
     if (m_atlas == nullptr || m_rasterizer == nullptr) {
         return 0;
     }
@@ -255,18 +367,17 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
     const float invW = aStats.pageWidth > 0u ? (1.0f / static_cast<float>(aStats.pageWidth)) : 1.0f;
     const float invH = aStats.pageHeight > 0u ? (1.0f / static_cast<float>(aStats.pageHeight)) : 1.0f;
 
-    FixedArray<int32_t, kMaxAtlasPagesHardLimit> pageMeshIdx{};
-    for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
-        pageMeshIdx[p] = -1;
-    }
+    uint32_t lastPage = UINT32_MAX;
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(text.begin());
     const size_t len = text.size();
+    RunPlan plan{};
     size_t offset = 0u;
     int64_t penX = 0;
     bool evictedAny = false;
 
     while (offset < len) {
+        if (offset == plan.end) plan = PlanRun(bytes, len, offset, textShapingContext.text_direction);
         const Utf8Decoded dec = DecodeUtf8(bytes, len, offset);
         uint32_t cp = 0xFFFDu;
         if (dec.error == Utf8Error::Ok) {
@@ -281,56 +392,82 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
 
         const GlyphKey key = MakeGlyphKey(face, familyHash, cp, pixelSize);
         bool pageEvicted = false;
-        const AtlasGlyphEntry glyph = m_atlas->ResolveGlyph(key, family, *m_rasterizer, &pageEvicted);
+        const uint64_t missingBefore = aStats.missingCodepointCount;
+        const AtlasGlyphEntry glyph = plan.whole
+            ? m_atlas->ResolveRunImpl(key, family, *m_rasterizer, StringView(text.begin() + plan.start, plan.end - plan.start),
+                                  plan.rtl, &pageEvicted, letterSpacingPx, true)
+            : m_atlas->ResolveGlyph(key, family, *m_rasterizer, &pageEvicted);
+        if (plan.whole) offset = plan.end;
         if (pageEvicted) {
             evictedAny = true;
         }
 
+        // Missing coverage can use the usual visible marker. A host or
+        // capacity failure must not cache a marker as a successful line.
+        if (plan.whole && glyph.isPlaceholder && aStats.missingCodepointCount == missingBefore) {
+            if (evictedAny) OnAtlasPageEvicted();
+            BumpAllFaceVersions();
+            if (m_render != nullptr) m_render->RejectDraw();
+            return 0;
+        }
         if (glyph.bitmapWidth > 0 && glyph.bitmapHeight > 0 && glyph.pageIndex < kMaxAtlasPagesHardLimit) {
             const uint32_t p = glyph.pageIndex;
-            if (pageMeshIdx[p] < 0) {
-                pageMeshIdx[p] = static_cast<int32_t>(meshList.size());
-                meshList.resize(meshList.size() + 1u);
+            if (p != lastPage) {
+                // Merge adjacent lines only when they sample the same page.
+                // Regrouping non-adjacent pages would reorder overlapping ink.
+                if (evictedAny) {
+                    OnAtlasPageEvicted();
+                    evictedAny = false;
+                }
+                const auto texture = EnsurePageTexture(renderManager, p);
+                if (!texture) {
+                    BumpAllFaceVersions();
+                    if (m_render != nullptr) m_render->RejectDraw();
+                    return 0;
+                }
+                if (meshList.empty() || !(meshList.back().texture == texture)) {
+                    meshList.resize(meshList.size() + 1u);
+                    meshList.back().texture = texture;
+                }
+                lastPage = p;
             }
-            Rml::Mesh& mesh = meshList[static_cast<size_t>(pageMeshIdx[p])].mesh;
+            Rml::Mesh& mesh = meshList.back().mesh;
+            const uint32_t width = static_cast<uint32_t>(glyph.bitmapWidth);
+            const uint32_t strip = m_atlas->RunStripWidth(width);
+            const uint32_t atlasX = glyph.atlasX + (strip < width ? 1u : 0u);
+            uint32_t atlasY = glyph.atlasY;
+            for (uint32_t offsetX = 0; offsetX < width; offsetX += strip) {
+                const uint32_t band = width - offsetX < strip ? width - offsetX : strip;
+                const float x0 = originX + static_cast<float>(penX + static_cast<int64_t>(glyph.bearingX) + offsetX);
+                const float y0 = baselineY - static_cast<float>(glyph.bearingY);
+                const float x1 = x0 + static_cast<float>(band);
+                const float y1 = y0 + static_cast<float>(glyph.bitmapHeight);
 
-            const float x0 = originX + static_cast<float>(penX + static_cast<int64_t>(glyph.bearingX));
-            const float y0 = baselineY - static_cast<float>(glyph.bearingY);
-            const float x1 = x0 + static_cast<float>(glyph.bitmapWidth);
-            const float y1 = y0 + static_cast<float>(glyph.bitmapHeight);
+                const float u0 = static_cast<float>(atlasX) * invW;
+                const float v0 = static_cast<float>(atlasY) * invH;
+                const float u1 = static_cast<float>(atlasX + static_cast<uint32_t>(band)) * invW;
+                const float v1 = static_cast<float>(atlasY + static_cast<uint32_t>(glyph.bitmapHeight)) * invH;
 
-            const float u0 = static_cast<float>(glyph.atlasX) * invW;
-            const float v0 = static_cast<float>(glyph.atlasY) * invH;
-            const float u1 = static_cast<float>(glyph.atlasX + static_cast<uint32_t>(glyph.bitmapWidth)) * invW;
-            const float v1 = static_cast<float>(glyph.atlasY + static_cast<uint32_t>(glyph.bitmapHeight)) * invH;
+                const int baseVertex = static_cast<int>(mesh.vertices.size());
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y0), colour, Rml::Vector2f(u0, v0)});
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y0), colour, Rml::Vector2f(u1, v0)});
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y1), colour, Rml::Vector2f(u1, v1)});
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y1), colour, Rml::Vector2f(u0, v1)});
 
-            const int baseVertex = static_cast<int>(mesh.vertices.size());
-            mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y0), colour, Rml::Vector2f(u0, v0)});
-            mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y0), colour, Rml::Vector2f(u1, v0)});
-            mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y1), colour, Rml::Vector2f(u1, v1)});
-            mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y1), colour, Rml::Vector2f(u0, v1)});
-
-            mesh.indices.push_back(baseVertex + 0);
-            mesh.indices.push_back(baseVertex + 1);
-            mesh.indices.push_back(baseVertex + 2);
-            mesh.indices.push_back(baseVertex + 0);
-            mesh.indices.push_back(baseVertex + 2);
-            mesh.indices.push_back(baseVertex + 3);
+                mesh.indices.push_back(baseVertex + 0);
+                mesh.indices.push_back(baseVertex + 1);
+                mesh.indices.push_back(baseVertex + 2);
+                mesh.indices.push_back(baseVertex + 0);
+                mesh.indices.push_back(baseVertex + 2);
+                mesh.indices.push_back(baseVertex + 3);
+                atlasY += static_cast<uint32_t>(glyph.bitmapHeight) + aStats.paddingPx;
+            }
         }
 
-        penX += static_cast<int64_t>(glyph.advancePx) + static_cast<int64_t>(letterSpacingPx);
+        penX += static_cast<int64_t>(glyph.advancePx) + (plan.whole ? 0 : letterSpacingPx);
     }
 
-    // Notify page eviction BEFORE EnsurePageTexture updates m_pageUploadedGen so GlyphPageEvicted fires cleanly.
-    if (evictedAny) {
-        OnAtlasPageEvicted();
-    }
-
-    for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
-        if (pageMeshIdx[p] >= 0) {
-            meshList[static_cast<size_t>(pageMeshIdx[p])].texture = EnsurePageTexture(renderManager, p);
-        }
-    }
+    if (evictedAny) OnAtlasPageEvicted();
 
     if (penX <= 0) {
         return 0;
@@ -353,11 +490,17 @@ void NovaRmlFontEngine::ReleaseFontResources() {
     }
 }
 
-void NovaRmlFontEngine::CheckPageVersions() noexcept {
+bool NovaRmlFontEngine::TakeWebFontChange() noexcept {
     const uint32_t curWebFontGen = GetWebFontLoadGeneration();
     if (curWebFontGen != m_lastWebFontGen) {
         HandleWebFontRegistered();
     }
+    const bool changed = m_webFontChanged;
+    m_webFontChanged = false;
+    return changed;
+}
+
+void NovaRmlFontEngine::CheckPageVersions() noexcept {
     for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
         if (m_pageTextures[p] && m_atlas != nullptr && m_atlas->PageGeneration(p) != m_pageUploadedGen[p]) {
             OnAtlasPageEvicted();
@@ -433,12 +576,18 @@ Result<UiTextMetrics> NovaRmlFontEngine::MeasureDetailed(StringView utf8, int32_
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
     const size_t len = utf8.Size();
+    RunPlan plan{};
     size_t offset = 0u;
     int64_t widthAccum = 0;
+    bool measuredRun = false;
     bool evictedAny = false;
     const uint32_t familyHash = HashStringView32(StringView("NovaCJK"));
 
     while (offset < len) {
+        if (offset == plan.end) {
+            plan = PlanRun(bytes, len, offset, Rml::Style::Direction::Auto);
+            measuredRun = false;
+        }
         const Utf8Decoded dec = DecodeUtf8(bytes, len, offset);
         uint32_t cp = 0xFFFDu;
         if (dec.error == Utf8Error::Ok) {
@@ -458,6 +607,8 @@ Result<UiTextMetrics> NovaRmlFontEngine::MeasureDetailed(StringView utf8, int32_
             ++out.asciiCount;
         }
 
+        if (measuredRun) continue;
+        measuredRun = plan.whole;
         GlyphKey key;
         key.fontFamilyHash = familyHash;
         key.codepoint = cp;
@@ -468,7 +619,10 @@ Result<UiTextMetrics> NovaRmlFontEngine::MeasureDetailed(StringView utf8, int32_
         key.fontVersion = m_fontKeyVersion;
 
         bool pageEvicted = false;
-        const AtlasGlyphEntry entry = m_atlas->ResolveGlyph(key, StringView("NovaCJK"), *m_rasterizer, &pageEvicted);
+        const AtlasGlyphEntry entry = plan.whole
+            ? m_atlas->ResolveRunImpl(key, StringView("NovaCJK"), *m_rasterizer,
+                                  StringView(utf8.Data() + plan.start, plan.end - plan.start), plan.rtl, &pageEvicted, 0, true)
+            : m_atlas->ResolveGlyph(key, StringView("NovaCJK"), *m_rasterizer, &pageEvicted);
         if (pageEvicted) {
             evictedAny = true;
         }
@@ -504,6 +658,7 @@ int32_t NovaRmlFontEngine::PrimaryFontVersion(int32_t pixelSize) const noexcept 
 
 void NovaRmlFontEngine::HandleWebFontRegistered() noexcept {
     m_lastWebFontGen = GetWebFontLoadGeneration();
+    m_webFontChanged = true;
     SetRasterizer(m_rasterizer);
 }
 

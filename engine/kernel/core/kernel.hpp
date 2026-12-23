@@ -138,8 +138,14 @@ public:
     // are finalized. Must be allocation-free and infallible.
     // onRollback(committedTick, failedStage, firstError) runs if a fixed step fails or is
     // interrupted by Shutdown, after CurrentTick() is restored to committedTick.
+    // Optional onSeal(attemptTick) runs after all PostUpdate observers, before
+    // consuming time. It must return a refusal before publishing an irreversible
+    // change. Once accepted, no other callback intervenes before confirmation.
+    // Like onCommit it defers shutdown. Return an Error directly instead of
+    // calling AbortFrame from this boundary.
     [[nodiscard]] Result<void> RegisterFixedStepCommit(Callback<void(uint64_t)> onCommit,
-                                                       Callback<void(uint64_t, Stage, Error)> onRollback = {});
+                                                       Callback<void(uint64_t, Stage, Error)> onRollback = {},
+                                                       Callback<Result<void>(uint64_t)> onSeal = {});
     [[nodiscard]] Result<void> SubscribeControlEvent(StringName eventId, Callback<void(Span<const uint8_t>)> cb);
     void CancelStartup();
 
@@ -229,6 +235,11 @@ struct FrameReport {
     Stage failedStage = Stage::First;
     uint64_t failedAttemptTick = 0;
     Error firstError{};
+    // Registration is zero for control pumps and the final seal. The phase is
+    // meaningful only for a failing Stage::FixedUpdate callback.
+    uint64_t failedRegistration = 0;
+    FixedPhase failedPhase = FixedPhase::Decision;
+    bool sealRejected = false;
 };
 
 // Owner-thread control plane. A token can cross threads only while the host retains this app.
@@ -307,6 +318,7 @@ private:
     struct FixedStepCommitEntry {
         Callback<void(uint64_t)> onCommit;
         Callback<void(uint64_t, Stage, Error)> onRollback;
+        Callback<Result<void>(uint64_t)> onSeal;
     };
     // Heap-allocated via host-injected m_host.memory during Initialize() and freed in Unwind()
     // so sizeof(EngineApp) stays compact (< 4 KiB) and safe on 64 KiB WASM stacks.
@@ -350,6 +362,7 @@ private:
     std::atomic<State> m_state{State::Idle};
     Stage m_currentStage = Stage::First;
     Stage m_failedStage = Stage::First;
+    const StageSystemEntry* m_failedSystem = nullptr;
     bool m_cancel = false;
     bool m_frame = false;
     bool m_inCommitBoundary = false;

@@ -22,6 +22,12 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\unit-harden-20")
 MODULE = ROOT / "engine" / "ai_probe"
 
@@ -470,7 +476,7 @@ def build_and_audit(out: Path, env: dict[str, str], name: str, *, sanitizer: str
     # Audit link maps & WASM imports (on non-sanitizer Release builds).
     for target in targets:
         map_text = (build_dir / f"{target}.map").read_text(encoding="utf-8", errors="replace")
-        bad_link = FORBIDDEN_LINK_RE.search(map_text)
+        bad_link = FORBIDDEN_LINK_RE.search(wasm_link_names(map_text))
         require(bad_link is None, f"Forbidden library in {name}/{target}.map: {bad_link.group(0) if bad_link else ''}")
         if target == "harden_ai_probe_shipping":
             require("libnova_ai_probe.a" not in map_text, f"Shipping binary linked libnova_ai_probe.a in {name}")

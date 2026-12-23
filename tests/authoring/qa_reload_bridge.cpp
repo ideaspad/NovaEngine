@@ -172,6 +172,10 @@ bool RegisterSchemas(ClassDB& dbV1, ClassDB& dbV2) noexcept {
     p2.size = 32u;
     p2.alignment = 8u;
     p2.properties = Array<PropertyInfo>(dbV2.Allocator());
+    p2.tombstoneFieldIds = Array<uint64_t>(dbV2.Allocator());
+    if (!p2.tombstoneFieldIds.Reserve(1) || !p2.tombstoneFieldIds.TryPushBack(kFieldLegacy)) {
+        return false;
+    }
     // Declare combo BEFORE score to verify stableFieldId matching rather than field order.
     if (!AddProp(dbV2, p2, kFieldCombo, "combo", VariantType::Int64, Variant::FromInt64(1), saveOnly) ||
         !AddProp(dbV2, p2, kFieldScore, "score", VariantType::Int64, Variant::FromInt64(0), saveObs) ||

@@ -149,6 +149,18 @@ struct Sha256Digest {
 
 [[nodiscard]] Sha256Digest ComputeSha256(Span<const uint8_t> data) noexcept;
 [[nodiscard]] Sha256Digest ComputeSha256(StringView text) noexcept;
+
+// Layout identity shared by the cooker and built-in platform burst adapters.
+// It describes the dispatch ABI. Shader package digests remain separate.
+inline constexpr uint32_t kNef1BurstLayoutV1 = 0x42525301u;
+[[nodiscard]] inline Sha256Digest Nef1BurstLayoutDigest() noexcept {
+    return ComputeSha256(StringView("NEF1/Burst/1:velocity.xy,limit,omega,size.xy,age,side,count:rgba8-pma"));
+}
+inline constexpr uint32_t kNef1TimedLayoutV1 = 0x54494d01u;
+[[nodiscard]] inline Sha256Digest Nef1TimedLayoutDigest() noexcept {
+    return ComputeSha256(StringView("NEF1/Timed/1:first,life,step,hz,velocity.xy,limit,omega,size.xy,side,"
+                                    "capacity,expiry,spacing,width,keepTail:head,count,step,0:xy,width,birth:rgba8-pma"));
+}
 void FormatSha256Hex(const Sha256Digest& digest, char outHex[65]) noexcept;
 [[nodiscard]] bool ParseSha256Hex(StringView hex, Sha256Digest& outDigest) noexcept;
 
@@ -311,6 +323,33 @@ struct Nef1HistoryRow {
     float spacing = 1.0f;
     float width = 2.0f;
 };
+
+// Both producer and consumer check the bounded reconstruction window. No
+// frame delta, rounded seconds, or unvalidated variant metadata enters it.
+struct Nef1TimedWindow {
+    uint32_t first = 0u;
+    uint32_t historyLife = 0u;
+};
+
+[[nodiscard]] inline bool ResolveTimedWindow(const Nef1NodeRow& node, const Nef1BurstRow& burst,
+                                              const Nef1HistoryRow* history, uint16_t hz,
+                                              Nef1TimedWindow& out) noexcept {
+    uint64_t first = 0u, life = 0u, historyLife = 0u;
+    uint32_t rem = 0u;
+    constexpr uint64_t kMaxReplay = 4096u;
+    if (burst.count != 1u || (!history && burst.firstTimeNs == 0u) ||
+        !CheckedTimeNsToDueStep(burst.firstTimeNs, hz, first, rem) || first >= kMaxReplay ||
+        !CheckedLifetimeNsToSteps(node.lifetimeNs, hz, life) || life > kMaxReplay - first) return false;
+    if (history) {
+        if (history->capacity < 2u || history->capacity > 256u ||
+            !CheckedLifetimeNsToSteps(history->lifetimeNs, hz, historyLife) || historyLife > kMaxReplay ||
+            ((history->flags & Nef1HistoryFlag_KeepTail) && historyLife - 1u > kMaxReplay - first - life)) {
+            return false;
+        }
+    }
+    out = {static_cast<uint32_t>(first), static_cast<uint32_t>(historyLife)};
+    return true;
+}
 
 struct Nef1DepRow {
     uint64_t guid = 0u;

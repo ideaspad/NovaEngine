@@ -677,6 +677,33 @@ struct CountingAllocator {
     return 0;
 }
 
+// Reopening after a failed allocation must finish the *same* unpublished
+// epoch before a new session can be admitted. A native-layer failure after
+// that point must not allocate the tables a second time.
+[[nodiscard]] int TestEpochRestore() {
+    EpochRestore restore;
+    u32 attempts = 0u;
+    u32 lastEpoch = 0u;
+    auto reset = [&](u32 epoch) noexcept {
+        lastEpoch = epoch;
+        return ++attempts > 2u;
+    };
+    if (restore.Resume(reset) != ErrorCode::Ok || attempts != 0u) return 120;
+    restore.Begin(41u);
+    for (u32 i = 1u; i <= 2u; ++i) {
+        if (restore.Resume(reset) != ErrorCode::OutOfMemory || attempts != i || lastEpoch != 41u) return 121;
+    }
+    if (restore.Resume(reset) != ErrorCode::Ok || lastEpoch != 41u || attempts != 3u) return 122;
+    if (restore.Resume(reset) != ErrorCode::Ok || attempts != 3u) return 123;
+    restore.Begin(42u);
+    if (restore.Resume(reset) != ErrorCode::Ok || lastEpoch != 42u || attempts != 4u) return 124;
+    restore.Begin(0u);
+    for (u32 i = 0u; i < 3u; ++i) {
+        if (restore.Resume(reset) != ErrorCode::OutOfCapacity || attempts != 4u) return 125;
+    }
+    return 0;
+}
+
 // Dimension 4: Recovery - device loss, failed rebuild, successful rebuild/renegotiation, stale callback/cache/token rejection.
 [[nodiscard]] int TestRecoveryRebuildAndRenegotiation() {
     DeviceSession session{};
@@ -842,6 +869,10 @@ int main() {
         return rc;
     }
     rc = TestFailureRejections();
+    if (rc != 0) {
+        return rc;
+    }
+    rc = TestEpochRestore();
     if (rc != 0) {
         return rc;
     }

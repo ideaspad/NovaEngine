@@ -29,6 +29,15 @@ struct EffectInstanceHandle {
     }
 };
 
+struct FixedStepBurst {
+    EffectInstanceHandle target{};
+    Vec2 position{};
+    Vec2 direction{};
+    uint32_t count = 0u;
+    uint32_t tintRgba = 0xFFFFFFFFu;
+    float scale = 1.0f;
+};
+
 // One control point along a 2D ribbon trail.
 struct RibbonTrailPoint {
     Vec3 position{};
@@ -225,6 +234,15 @@ public:
     [[nodiscard]] Result<EffectInstanceHandle> SpawnEmitter(const CompiledEmitter& emitter, uint64_t worldKey,
                                                             Vec3 worldPosition = Vec3{}, float worldRotation = 0.0f,
                                                             Vec2 worldScale = Vec2(1.0f, 1.0f)) noexcept;
+    // No handle escapes before publication. The generation is for building matching output bindings.
+    [[nodiscard]] Result<uint32_t> PrepareSpawnEmitter(const CompiledEmitter& emitter, uint64_t worldKey,
+                                                       Vec3 worldPosition) noexcept;
+    [[nodiscard]] Result<uint32_t> PrepareSpawnEffect(const CompiledEffectAsset& asset, uint64_t worldKey,
+                                                      Vec3 worldPosition) noexcept;
+    [[nodiscard]] bool HasPreparedSpawn() const noexcept { return m_spawnCandidate.occupied; }
+    [[nodiscard]] EffectInstanceHandle CommitPreparedSpawn() noexcept;
+    void DiscardPreparedSpawn() noexcept;
+
     // Transactional in-place replacement (e.g. quality-tier rebuild). Builds full candidate before swap;
     // on any failure old instance remains intact. On success old handle becomes stale.
     [[nodiscard]] Result<EffectInstanceHandle> ReplaceEffect(EffectInstanceHandle handle,
@@ -290,6 +308,8 @@ public:
                                                     Vec2 worldScale = Vec2(1.0f, 1.0f)) noexcept;
     [[nodiscard]] Result<void> StageEffectEmitting(EffectInstanceHandle handle, bool emitting) noexcept;
     [[nodiscard]] Result<void> PrepareFixedStep(uint64_t targetTick, float fixedDt) noexcept;
+    [[nodiscard]] Result<void> PrepareFixedStepWithBursts(uint64_t targetTick, float fixedDt,
+                                                          Span<const FixedStepBurst> bursts) noexcept;
     // Infallible, zero-allocation O(1) publish for non-failing onCommit. Returns false if no step is prepared.
     bool CommitPreparedStep() noexcept;
     // Discards staged step & transforms cleanly on rollback without mutating active snapshot.
@@ -346,7 +366,12 @@ private:
         DeathSubTemplate& operator=(DeathSubTemplate&&) noexcept = default;
     };
 
+    struct BurstStyle {
+        uint32_t tint = 0xFFFFFFFFu;
+        float scale = 1.0f;
+    };
     struct EmitterRuntime {
+        Array<BurstStyle> burstStyles;
         CompiledEmitter compiled{};
         ResolvedSimBackend backend = ResolvedSimBackend::Cpu;
         ParticleBufferSoA buffer;
@@ -410,7 +435,8 @@ private:
                                                                  float worldRotation, Vec2 worldScale,
                                                                  uint8_t cascadeDepth = 0u, bool autoRetire = false,
                                                                  uint64_t seedSalt = 0u,
-                                                                 uint64_t logicalKey = 0u) noexcept;
+                                                                 uint64_t logicalKey = 0u,
+                                                                 bool deferPublication = false) noexcept;
     [[nodiscard]] Result<EffectInstanceHandle> ReplaceCompiledSpan(EffectInstanceHandle handle,
                                                                    Span<const CompiledEmitter> emitters) noexcept;
     [[nodiscard]] Result<void> ValidateStepPreconditions(uint32_t remainingSteps, float dt) const noexcept;
@@ -423,6 +449,7 @@ private:
     void StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime, float dt,
                         VfxStepCostStats& stepStats) noexcept;
     void SpawnAndInitParticle(const EffectInstanceSlot& slot, EmitterRuntime& runtime) noexcept;
+    [[nodiscard]] Result<void> ApplyFixedStepBurst(const FixedStepBurst& burst) noexcept;
     void StepRibbonTrail(const EffectInstanceSlot& slot, EmitterRuntime& runtime, float dt,
                          VfxStepCostStats& stepStats) noexcept;
     void UpdateEmitterCachedBounds(EmitterRuntime& runtime) const noexcept;
@@ -434,6 +461,9 @@ private:
     AllocatorContext m_allocator{};
     rhi::DeviceCaps m_deviceCaps{};
     SimCapabilityReport m_lastCapabilityReport{};
+    EffectInstanceSlot m_spawnCandidate;
+    SimCapabilityReport m_spawnCapability{};
+    uint32_t m_spawnIndex = 0u;
     bool m_initialized = false;
     bool m_emissionSuspended = false;
     bool m_deferCascadeConsumption = false;

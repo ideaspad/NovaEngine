@@ -489,11 +489,35 @@ void DecodeRmlVariantArg(const Rml::Variant& v, UiActionArg& outArg) noexcept {
     }
 }
 
+Rml::Element* NextWindowNode(Rml::Element* root, Rml::Element* node) noexcept {
+    if (node->GetNumChildren(false) != 0) return node->GetChild(0);
+    while (node != root && node->GetNextSibling() == nullptr) node = node->GetParentNode();
+    return node == root ? nullptr : node->GetNextSibling();
+}
+
+// Only visible text of explicitly required hit targets is mandatory.
+// Measure via RmlUi's computed face, direction and scale. Empty/icon-only
+// targets and elements without a configured text face do not request glyphs.
+[[nodiscard]] bool RequiredLabelAvailable(Rml::Element* root, const DynamicGlyphAtlas& atlas) noexcept {
+    const uint64_t before = atlas.Stats().placeholderFallbackCount;
+    for (Rml::Element* node = root; node != nullptr; node = NextWindowNode(root, node)) {
+        if (auto* text = rmlui_dynamic_cast<Rml::ElementText*>(node)) {
+            if (!text->GetText().empty() && text->GetFontFaceHandle() &&
+                UiWindowStackBridge::IsElementVisibleChain(text)) {
+                (void)Rml::ElementUtilities::GetStringWidth(text, text->GetText());
+                if (atlas.Stats().placeholderFallbackCount != before) return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Verifies an element in a live or isolated candidate document with full IsHitTarget semantics:
 // visible ancestor chain, opacity > 0, pointer-events != none, non-empty border rect,
 // unclipped center inside viewport & ancestor overflow clips, and actual GetElementAtPoint hit.
 [[nodiscard]] bool VerifyElementHitTargetInDoc(Rml::Context* rmlCtx, Rml::ElementDocument* doc, Rml::Element* el,
-                                               int32_t vpW, int32_t vpH) noexcept {
+                                               int32_t vpW, int32_t vpH, const DynamicGlyphAtlas* atlas = nullptr,
+                                               bool* missingLabel = nullptr) noexcept {
     if (rmlCtx == nullptr || doc == nullptr || el == nullptr) {
         return false;
     }
@@ -519,6 +543,7 @@ void DecodeRmlVariantArg(const Rml::Variant& v, UiActionArg& outArg) noexcept {
         }
     }
 
+    if (ok && atlas && missingLabel) *missingLabel = !RequiredLabelAvailable(el, *atlas);
     if (!wasDocVisible) {
         doc->SetProperty(Rml::PropertyId::Visibility, Rml::Property(Rml::Style::Visibility::Hidden));
         doc->UpdateDocument();
@@ -536,7 +561,7 @@ struct ScrollRecord {
 struct BackgroundPointerRecord {
     bool active = false;
     bool canceled = false;
-    uint32_t pointerId = 0u;
+    UiPointerId pointerId = 0u;
     uint64_t downInteractionGen = 0u;
     uint64_t downSurfaceVersion = 0u;
     uint64_t downWorldKey = 0u;
@@ -622,6 +647,7 @@ struct StagedRefreshSlot {
 struct DynamicField {
     UiFixedText<64> name{};
     UiFieldType kind = UiFieldType::Int32;
+    bool declaredOnly = false;
     int32_t intValue = 0;
     float floatValue = 0.0f;
     bool boolValue = false;
@@ -715,13 +741,24 @@ struct UiWindowStackImpl {
     UiFixedText<64> focusedElementId{};
     bool focusedOnRoot = false;
 
+    // The host key identifiers translated to RmlUi fit in one byte. Only the
+    // focus that received Down may receive Up or an explicit auto-repeat.
+    enum class KeyPress : uint8_t { Idle, Passed, Consumed, Canceled };
+    FixedArray<KeyPress, 256u> keyPresses{};
+
+    void CancelFocusedKeys() noexcept {
+        for (auto& key : keyPresses) {
+            if (key != KeyPress::Idle) key = KeyPress::Canceled;
+        }
+    }
+
     // Single-active-pointer primary press capture state.
     bool captureActive = false;
     bool captureCanceled = false;
     bool captureIsBackdrop = false;
     bool captureClickEligible = false;
-    uint32_t capturedPointerId = 0u;
-    uint32_t canceledPointerId = 0u;
+    UiPointerId capturedPointerId = 0u;
+    UiPointerId canceledPointerId = 0u;
     uint32_t capturedSlotIndex = 0u;
     uint32_t capturedWindowGen = 0u;
     uint32_t capturedDocGen = 0u;
@@ -1104,7 +1141,7 @@ struct UiWindowStackImpl {
         }
     }
 
-    void RecordBackgroundPointerDown(uint32_t pointerId) noexcept {
+    void RecordBackgroundPointerDown(UiPointerId pointerId) noexcept {
         uint32_t freeIdx = kMaxTrackedPointers;
         for (uint32_t i = 0; i < kMaxTrackedPointers; ++i) {
             if (bgPointers[i].active && bgPointers[i].pointerId == pointerId) {
@@ -1128,7 +1165,7 @@ struct UiWindowStackImpl {
         }
     }
 
-    [[nodiscard]] bool ConsumeBackgroundPointerUp(uint32_t pointerId, bool& outWasCanceled) noexcept {
+    [[nodiscard]] bool ConsumeBackgroundPointerUp(UiPointerId pointerId, bool& outWasCanceled) noexcept {
         outWasCanceled = false;
         for (uint32_t i = 0; i < kMaxTrackedPointers; ++i) {
             if (bgPointers[i].active && bgPointers[i].pointerId == pointerId) {
@@ -1172,6 +1209,11 @@ struct UiWindowStackImpl {
         return Result<Rml::SharedPtr<Rml::StyleSheetContainer>>::Success(std::move(sheet));
     }
 
+    [[nodiscard]] uint64_t FontFailures() const noexcept {
+        const auto& counters = ui->GetAtlas()->Stats();
+        return counters.hostRasterizeFailureCount + counters.atlasFullCount;
+    }
+
     [[nodiscard]] Result<Rml::ElementDocument*> LoadCandidateDocument(Rml::Context* rmlCtx, StringView rmlPath,
                                                                       StringView rmlContent, bool isInlineRml) noexcept {
         StringView rmlView = rmlContent;
@@ -1206,6 +1248,7 @@ struct UiWindowStackImpl {
 
         Rml::Factory::ClearStyleSheetCache();
         const uint64_t errBefore = UiWindowStackBridge::GetSystemErrorCount(*ui);
+        const uint64_t failuresBefore = FontFailures();
         Rml::ElementDocument* doc = rmlCtx->LoadDocumentFromMemory(MakeRmlString(rmlView), MakeRmlString(sourceUrl));
         if (doc == nullptr || UiWindowStackBridge::GetSystemErrorCount(*ui) > errBefore) {
             if (doc != nullptr) {
@@ -1218,6 +1261,11 @@ struct UiWindowStackImpl {
         // Keep candidate strictly hidden until Preparing -> Active or locale commit.
         doc->SetProperty(Rml::PropertyId::Visibility, Rml::Property(Rml::Style::Visibility::Hidden));
         doc->UpdateDocument();
+        if (FontFailures() != failuresBefore) {
+            CloseDocumentSafe(rmlCtx, doc, false);
+            return Result<Rml::ElementDocument*>::Failure(
+                MakeStackError(ErrorCode::InvalidState, "candidate font measurement failed"));
+        }
         ++stats.documentRebuildCount;
         return Result<Rml::ElementDocument*>::Success(doc);
     }
@@ -1313,7 +1361,7 @@ struct UiWindowStackImpl {
         const bool wasActive = captureActive;
         const uint64_t prevTargetId = capturedTargetId;
         if (wasActive) {
-            const uint32_t prevPtrId = capturedPointerId;
+            const UiPointerId prevPtrId = capturedPointerId;
             captureActive = false;
             captureIsBackdrop = false;
             captureClickEligible = false;
@@ -1379,6 +1427,7 @@ struct UiWindowStackImpl {
             FormatZIndex(100 + static_cast<int32_t>(i) * 10, zBuf);
             ws->document->SetProperty("z-index", Rml::String(zBuf));
             if (shouldShow) {
+                UiWindowStackBridge::PublishDocumentLayouts(*ui, context, ws->document);
                 const bool rmlModal =
                     (barrierIdx >= 0 && static_cast<int32_t>(i) == barrierIdx && i + 1u == count);
                 ws->document->Show(rmlModal ? Rml::ModalFlag::Modal : Rml::ModalFlag::None, Rml::FocusFlag::None);
@@ -1394,6 +1443,7 @@ struct UiWindowStackImpl {
             return;
         }
         if (count == 0u) {
+            keyPresses = {};
             focusedWindowId.Clear();
             focusedElementId.Clear();
             focusedOnRoot = false;
@@ -1414,9 +1464,23 @@ struct UiWindowStackImpl {
                                               barrierIdx >= 0, backdropId, liveFocus, markDirty, true);
     }
 
+    // A visual overlay may explicitly opt out of both pointer and keyboard
+    // input. Its descendants must agree. A single active control, a modal
+    // barrier or an exclusive document keeps the usual activation rules.
+    [[nodiscard]] static bool IsPassiveOverlay(UiWindowMode mode, Rml::ElementDocument* doc) noexcept {
+        if (mode != UiWindowMode::Overlay || !doc) return false;
+        for (Rml::Element* el = doc; el; el = NextWindowNode(doc, el)) {
+            const auto& style = el->GetComputedValues();
+            if (style.focus() != Rml::Style::Focus::None ||
+                style.pointer_events() != Rml::Style::PointerEvents::None) return false;
+        }
+        return true;
+    }
+
     [[nodiscard]] FocusResolution ResolveFocusTarget(WindowSlot& ws, bool preferSaved) noexcept {
         FocusResolution res{};
-        if (ws.document == nullptr || !ws.visible || ws.state != UiWindowState::Active) {
+        if (ws.document == nullptr || !ws.visible || ws.state != UiWindowState::Active ||
+            IsPassiveOverlay(ws.mode, ws.document)) {
             return res;
         }
         if (preferSaved) {
@@ -1458,6 +1522,7 @@ struct UiWindowStackImpl {
             return;
         }
         Rml::Element* prevFocus = rmlCtx->GetFocusElement();
+        if (prevFocus != target || !focusedWindowId.Equals(ws.windowId.View())) CancelFocusedKeys();
         if (prevFocus != nullptr) {
             Rml::ElementDocument* prevDoc = prevFocus->GetOwnerDocument();
             if (prevDoc != nullptr && prevDoc != ws.document && prevDoc->IsModal()) {
@@ -1709,7 +1774,7 @@ struct UiWindowStackImpl {
     [[nodiscard]] Result<void> ValidateCandidateHitTargets(Rml::Context* rmlCtx, Rml::ElementDocument* doc,
                                                            const FixedArray<UiFixedText<64>, kMaxRequiredHitTargets>& reqIds,
                                                            uint32_t reqCount, StringView defaultFocusId,
-                                                           bool verifyDefaultFocus) noexcept {
+                                                           bool verifyDefaultFocus, bool verifyLabels = false) noexcept {
         int32_t vpW = 0;
         int32_t vpH = 0;
         float dpr = 1.0f;
@@ -1722,10 +1787,16 @@ struct UiWindowStackImpl {
                 continue;
             }
             Rml::Element* el = FindElementByIdSafe(doc, id);
-            if (el == nullptr || !VerifyElementHitTargetInDoc(rmlCtx, doc, el, vpW, vpH)) {
+            bool missingLabel = false;
+            if (el == nullptr || !VerifyElementHitTargetInDoc(rmlCtx, doc, el, vpW, vpH,
+                                                              verifyLabels ? ui->GetAtlas() : nullptr, &missingLabel)) {
                 ++stats.hiddenCandidateHitRejections;
                 return Result<void>::Failure(MakeStackError(
                     ErrorCode::IncompatibleContent, "candidate required interactive element failed IsHitTarget", 10));
+            }
+            if (missingLabel) {
+                return Result<void>::Failure(MakeStackError(
+                    ErrorCode::IncompatibleContent, "required locale label glyph unavailable", k));
             }
         }
 
@@ -1847,6 +1918,7 @@ struct UiWindowStackImpl {
             }
             doc = docRes.Value();
         }
+        const uint64_t failuresBefore = FontFailures();
         if (sheet) {
             doc->SetStyleSheetContainer(sheet);
             doc->UpdateDocument();
@@ -1868,21 +1940,29 @@ struct UiWindowStackImpl {
             }
         }
 
+        if (FontFailures() != failuresBefore) {
+            CloseDocumentSafe(rmlCtx, doc, false);
+            ClearWindowSlotToIdle(slotIdx, rmlCtx);
+            UpdateResourcePeaks();
+            return Result<UiWindowHandle>::Failure(
+                MakeStackError(ErrorCode::InvalidState, "window font measurement failed"));
+        }
+
         // Invalidate any pending locale refresh before mutating the live stack!
         InvalidatePendingLocaleRefresh(rmlCtx);
 
         const bool insertAtBase = ws->isHudLayer && (count > 0u);
 
-        // Save previous top window's focus & scroll when publishing a new topmost layer.
-        if (!insertAtBase && count > 0u) {
-            WindowSlot* prevTop = slotPtrs[order[count - 1u]];
+        // A passive document can sit above the actual keyboard owner.
+        const bool preemptsInput = !insertAtBase && !IsPassiveOverlay(ws->mode, doc);
+        if (preemptsInput && count > 0u) {
+            const auto focused = FindOrderIndexById(focusedWindowId.View());
+            WindowSlot* prevTop = slotPtrs[order[focused >= 0 ? static_cast<uint32_t>(focused) : count - 1u]];
             if (prevTop != nullptr && prevTop->state == UiWindowState::Active) {
                 SaveCurrentWindowFocus(rmlCtx, *prevTop);
             }
         }
 
-        // Cancel active pointer capture preempted by stack activation (skip if inserting hidden HUD beneath Exclusive).
-        const bool preemptsInput = !insertAtBase;
         if (preemptsInput) {
             CancelActivePointerCapture(true, true);
         }
@@ -1925,7 +2005,7 @@ struct UiWindowStackImpl {
         }
 
         SyncVisibilityAndZOrder();
-        if (!insertAtBase) {
+        if (preemptsInput) {
             const FocusResolution focusRes = ResolveFocusTarget(*ws, false);
             if (focusRes.element != nullptr) {
                 ApplyFocusToWindow(rmlCtx, *ws, focusRes.element, focusRes.kind, false);
@@ -1961,8 +2041,10 @@ struct UiWindowStackImpl {
         if (wasCaptureOnSlot || ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive) {
             CancelActivePointerCapture(true, true);
         } else {
-            ++interactionGeneration;
-            MarkBackgroundPointersCanceled();
+            if (!IsPassiveOverlay(ws.mode, ws.document)) {
+                ++interactionGeneration;
+                MarkBackgroundPointersCanceled();
+            }
             if (callbacks.onCancelTarget != nullptr && ws.targetId != 0u) {
                 callbacks.onCancelTarget(callbacks.userData, ws.targetId);
             }
@@ -1985,6 +2067,7 @@ struct UiWindowStackImpl {
         const uint32_t slotIdx = order[orderIdx];
         WindowSlot& ws = *slotPtrs[slotIdx];
         const bool wasTop = (orderIdx + 1u == count);
+        const bool passive = IsPassiveOverlay(ws.mode, ws.document);
         const bool wasBarrier = (ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive);
         const bool closedHadFocus = focusedWindowId.Equals(ws.windowId.View());
         const uint32_t closedGen = ws.generation;
@@ -1993,7 +2076,7 @@ struct UiWindowStackImpl {
 
         if (captureActive && capturedSlotIndex == slotIdx) {
             CancelActivePointerCapture(true, true);
-        } else {
+        } else if (!passive) {
             ++interactionGeneration;
             MarkBackgroundPointersCanceled();
         }
@@ -2018,7 +2101,7 @@ struct UiWindowStackImpl {
         }
 
         SyncVisibilityAndZOrder();
-        if (wasTop || closedHadFocus) {
+        if ((wasTop && !passive) || closedHadFocus) {
             RestoreFocusToTopVisible(rmlCtx, true);
         } else if (count > 0u) {
             // Middle-layer close: repair focus restoration chain ONLY; NEVER steal topmost focus!
@@ -2453,10 +2536,12 @@ Result<void> UiWindowStack::SetModelInt32(StringView modelName, StringView field
     DynamicModel* model = mRes.Value();
     DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
     if (field != nullptr) {
-        if (field->kind != UiFieldType::Int32) {
+        if (!field->declaredOnly && field->kind != UiFieldType::Int32) {
             return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
         }
-        if (field->intValue != value) {
+        if (field->declaredOnly || field->intValue != value) {
+            field->kind = UiFieldType::Int32;
+            field->declaredOnly = false;
             field->intValue = value;
             model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
             ++m_impl->stats.dynamicModelDirtyNotifications;
@@ -2514,10 +2599,12 @@ Result<void> UiWindowStack::SetModelFloat32(StringView modelName, StringView fie
     DynamicModel* model = mRes.Value();
     DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
     if (field != nullptr) {
-        if (field->kind != UiFieldType::Float32) {
+        if (!field->declaredOnly && field->kind != UiFieldType::Float32) {
             return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
         }
-        if (field->floatValue != value) {
+        if (field->declaredOnly || field->floatValue != value) {
+            field->kind = UiFieldType::Float32;
+            field->declaredOnly = false;
             field->floatValue = value;
             model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
             ++m_impl->stats.dynamicModelDirtyNotifications;
@@ -2579,10 +2666,12 @@ Result<void> UiWindowStack::SetModelBool(StringView modelName, StringView fieldN
     DynamicModel* model = mRes.Value();
     DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
     if (field != nullptr) {
-        if (field->kind != UiFieldType::Bool) {
+        if (!field->declaredOnly && field->kind != UiFieldType::Bool) {
             return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
         }
-        if (field->boolValue != value) {
+        if (field->declaredOnly || field->boolValue != value) {
+            field->kind = UiFieldType::Bool;
+            field->declaredOnly = false;
             field->boolValue = value;
             model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
             ++m_impl->stats.dynamicModelDirtyNotifications;
@@ -2621,7 +2710,16 @@ Result<void> UiWindowStack::SetModelBool(StringView modelName, StringView fieldN
     return Result<void>::Success();
 }
 
+Result<void> UiWindowStack::DeclareTemplateField(StringView modelName, StringView fieldName) noexcept {
+    return BindTextOrDeclare(modelName, fieldName, {}, true);
+}
+
 Result<void> UiWindowStack::SetModelText(StringView modelName, StringView fieldName, StringView utf8Text) noexcept {
+    return BindTextOrDeclare(modelName, fieldName, utf8Text, false);
+}
+
+Result<void> UiWindowStack::BindTextOrDeclare(StringView modelName, StringView fieldName, StringView utf8Text,
+                                               bool declaration) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
     }
@@ -2642,13 +2740,15 @@ Result<void> UiWindowStack::SetModelText(StringView modelName, StringView fieldN
     DynamicModel* model = mRes.Value();
     DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
     if (field != nullptr) {
+        if (declaration) return {};
         if (field->kind != UiFieldType::Text) {
             return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
         }
-        if (field->textValue.View() != utf8Text) {
+        if (field->declaredOnly || field->textValue.View() != utf8Text) {
             if (!field->textValue.TryAssign(utf8Text)) {
                 return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model text OOM", 5));
             }
+            field->declaredOnly = false;
             model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
             ++m_impl->stats.dynamicModelDirtyNotifications;
             m_impl->SyncUiSystemContext(rmlCtx, true);
@@ -2668,6 +2768,7 @@ Result<void> UiWindowStack::SetModelText(StringView modelName, StringView fieldN
     DynamicField* f = ::new (mem) DynamicField(m_impl->allocator);
     f->name.Assign(fieldName);
     f->kind = UiFieldType::Text;
+    f->declaredOnly = declaration;
     if (!f->textValue.TryAssign(utf8Text)) {
         f->~DynamicField();
         m_impl->allocator.DeallocateRaw(f, sizeof(DynamicField), alignof(DynamicField));
@@ -2675,8 +2776,26 @@ Result<void> UiWindowStack::SetModelText(StringView modelName, StringView fieldN
     }
     const bool bound = model->constructor.BindFunc(
         MakeRmlString(fieldName),
-        [f](Rml::Variant& out) { out = MakeRmlString(f->textValue.View()); },
+        [f](Rml::Variant& out) {
+            switch (f->kind) {
+                case UiFieldType::Int32: out = f->intValue; break;
+                case UiFieldType::Float32: out = f->floatValue; break;
+                case UiFieldType::Bool: out = f->boolValue; break;
+                case UiFieldType::Text: out = MakeRmlString(f->textValue.View()); break;
+            }
+        },
         [f](const Rml::Variant& in) {
+            if (f->declaredOnly) return;
+            switch (f->kind) {
+                case UiFieldType::Int32: f->intValue = in.Get<int32_t>(); return;
+                case UiFieldType::Float32: {
+                    const float value = in.Get<float>();
+                    if (isfinite(value)) f->floatValue = value;
+                    return;
+                }
+                case UiFieldType::Bool: f->boolValue = in.Get<bool>(); return;
+                case UiFieldType::Text: break;
+            }
             const Rml::String s = in.Get<Rml::String>();
             const StringView sv(s.c_str(), s.size());
             if (IsValidUtf8NoNul(sv)) {
@@ -2707,7 +2826,7 @@ Result<void> UiWindowStack::GetModelInt32(StringView modelName, StringView field
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
     }
     const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
-    if (f == nullptr) {
+    if (f == nullptr || f->declaredOnly) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
     }
     if (f->kind != UiFieldType::Int32) {
@@ -2728,7 +2847,7 @@ Result<void> UiWindowStack::GetModelFloat32(StringView modelName, StringView fie
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
     }
     const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
-    if (f == nullptr) {
+    if (f == nullptr || f->declaredOnly) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
     }
     if (f->kind != UiFieldType::Float32) {
@@ -2748,7 +2867,7 @@ Result<void> UiWindowStack::GetModelBool(StringView modelName, StringView fieldN
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
     }
     const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
-    if (f == nullptr) {
+    if (f == nullptr || f->declaredOnly) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
     }
     if (f->kind != UiFieldType::Bool) {
@@ -2769,7 +2888,7 @@ Result<void> UiWindowStack::GetModelText(StringView modelName, StringView fieldN
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
     }
     const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
-    if (f == nullptr) {
+    if (f == nullptr || f->declaredOnly) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
     }
     if (f->kind != UiFieldType::Text) {
@@ -2991,8 +3110,13 @@ Result<void> UiWindowStack::ValidateWindowCandidate(const UiWindowDesc& desc) no
     Rml::ElementDocument* tmpDoc = dRes.Value();
     if (tmpDoc != nullptr) {
         if (preSheet) {
+            const uint64_t failuresBefore = m_impl->FontFailures();
             tmpDoc->SetStyleSheetContainer(preSheet);
             tmpDoc->UpdateDocument();
+            if (m_impl->FontFailures() != failuresBefore) {
+                m_impl->CloseDocumentSafe(rmlCtx, tmpDoc, false);
+                return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "preflight font measurement failed"));
+            }
         }
         m_impl->CloseDocumentSafe(rmlCtx, tmpDoc, false);
     }
@@ -3110,8 +3234,15 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
         }
         preDoc = dRes.Value();
         if (preSheet) {
+            const uint64_t failuresBefore = m_impl->FontFailures();
             preDoc->SetStyleSheetContainer(preSheet);
             preDoc->UpdateDocument();
+            if (m_impl->FontFailures() != failuresBefore) {
+                m_impl->CloseDocumentSafe(rmlCtx, preDoc, false);
+                m_impl->ClearWindowSlotToIdle(freeSlot, rmlCtx);
+                return Result<UiWindowPrepareTicket>::Failure(
+                    MakeStackError(ErrorCode::InvalidState, "preload font measurement failed"));
+            }
         }
     }
 
@@ -3695,7 +3826,7 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerMove(int32_t x, int32_t 
     return ProcessPointerMove(0u, x, y, sequence);
 }
 
-Result<UiInputRouteResult> UiWindowStack::ProcessPointerMove(uint32_t pointerId, int32_t x, int32_t y,
+Result<UiInputRouteResult> UiWindowStack::ProcessPointerMove(UiPointerId pointerId, int32_t x, int32_t y,
                                                              uint64_t sequence) noexcept {
     if (!IsInitialized()) {
         return Result<UiInputRouteResult>::Failure(
@@ -3777,12 +3908,12 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerMove(uint32_t pointerId,
     return Result<UiInputRouteResult>::Success(res);
 }
 
-Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(uint32_t pointerId, int32_t x, int32_t y,
+Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(UiPointerId pointerId, int32_t x, int32_t y,
                                                              uint64_t sequence) noexcept {
     return ProcessPointerDown(pointerId, UiPointerButton::Primary, x, y, sequence);
 }
 
-Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(uint32_t pointerId, UiPointerButton button, int32_t x,
+Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(UiPointerId pointerId, UiPointerButton button, int32_t x,
                                                              int32_t y, uint64_t sequence) noexcept {
     if (!IsInitialized()) {
         return Result<UiInputRouteResult>::Failure(
@@ -3938,12 +4069,12 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(uint32_t pointerId,
     return Result<UiInputRouteResult>::Success(res);
 }
 
-Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(uint32_t pointerId, int32_t x, int32_t y,
+Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(UiPointerId pointerId, int32_t x, int32_t y,
                                                            uint64_t sequence) noexcept {
     return ProcessPointerUp(pointerId, UiPointerButton::Primary, x, y, sequence);
 }
 
-Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(uint32_t pointerId, UiPointerButton button, int32_t x,
+Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(UiPointerId pointerId, UiPointerButton button, int32_t x,
                                                            int32_t y, uint64_t sequence) noexcept {
     if (!IsInitialized()) {
         return Result<UiInputRouteResult>::Failure(
@@ -4114,7 +4245,7 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(uint32_t pointerId, U
     return Result<UiInputRouteResult>::Success(res);
 }
 
-Result<UiInputRouteResult> UiWindowStack::ProcessPointerCancel(uint32_t pointerId, uint64_t sequence) noexcept {
+Result<UiInputRouteResult> UiWindowStack::ProcessPointerCancel(UiPointerId pointerId, uint64_t sequence) noexcept {
     if (!IsInitialized()) {
         return Result<UiInputRouteResult>::Failure(
             MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
@@ -4170,8 +4301,11 @@ void UiWindowStack::OnWindowFocusLost() noexcept {
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     // docs/ui.md §5.2: blur during pending locale preparation invalidates candidate FIRST!
     m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    // A platform blur may never produce the original key releases.
+    m_impl->keyPresses = {};
     m_impl->CancelActivePointerCapture(true, true, true);
     if (rmlCtx != nullptr) {
+        UiWindowStackBridge::InterruptHostTextInput(*m_impl->ui, m_impl->context);
         UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(*m_impl->ui, m_impl->context);
     }
 }
@@ -4200,6 +4334,7 @@ void UiWindowStack::OnWorldChanged(uint64_t newWorldKey) noexcept {
         m_impl->worldKey = newWorldKey;
     }
     m_impl->dispatchWorldKey = m_impl->worldKey;
+    m_impl->CancelFocusedKeys();
     m_impl->stats.actionEventsDropped += static_cast<uint64_t>(m_impl->actionQueue.Size());
     m_impl->actionQueue.Clear();
     m_impl->stepDedup.Clear();
@@ -4232,8 +4367,8 @@ void UiWindowStack::OnWorldChanged(uint64_t newWorldKey) noexcept {
 
 bool UiWindowStack::IsPointerCaptureActive() const noexcept { return IsInitialized() && m_impl->captureActive; }
 
-uint32_t UiWindowStack::GetCapturedPointerId() const noexcept {
-    return (IsInitialized() && m_impl->captureActive) ? m_impl->capturedPointerId : 0u;
+UiPointerId UiWindowStack::GetCapturedPointerId() const noexcept {
+    return (IsInitialized() && m_impl->captureActive) ? m_impl->capturedPointerId : UiPointerId{};
 }
 
 bool UiWindowStack::IsPointerCaptureClickEligible() const noexcept {
@@ -4261,6 +4396,11 @@ uint64_t UiWindowStack::HitTestTargetId(int32_t x, int32_t y) const noexcept {
 }
 
 Result<UiKeyRouteResult> UiWindowStack::ProcessKeyEvent(uint32_t keyCode, bool pressed, uint64_t sequence) noexcept {
+    return ProcessKeyEventWithModifiers(keyCode, pressed, 0u, sequence);
+}
+
+Result<UiKeyRouteResult> UiWindowStack::ProcessKeyEventWithModifiers(
+    uint32_t keyCode, bool pressed, uint32_t modifiers, uint64_t sequence, bool repeat) noexcept {
     if (!IsInitialized()) {
         return Result<UiKeyRouteResult>::Failure(
             MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
@@ -4276,9 +4416,46 @@ Result<UiKeyRouteResult> UiWindowStack::ProcessKeyEvent(uint32_t keyCode, bool p
     const int32_t barrierIdx = m_impl->cachedModalBarrierIndex;
     const bool modalBarrier = barrierIdx >= 0;
 
-    res.gameplayKeyEdge =
-        UiWindowStackBridge::ProcessKeyCapture(*m_impl->ui, m_impl->context, keyCode, pressed, modalBarrier);
     res.focusedElementId = m_impl->focusedElementId;
+    Rml::Element* focus = rmlCtx->GetFocusElement();
+    const int32_t focusedIndex = focus ? m_impl->FindOrderIndexByDocument(focus->GetOwnerDocument()) : -1;
+    const auto* target = focusedIndex >= 0 && focusedIndex >= barrierIdx
+        ? m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusedIndex)]] : nullptr;
+    const bool eligible = target && target->state == UiWindowState::Active && target->visible &&
+                          target->acceptingActions && m_impl->focusedWindowId.Equals(target->windowId.View());
+    if (eligible) res.targetWindowId = target->windowId;
+
+    using KeyPress = UiWindowStackImpl::KeyPress;
+    if (auto* key = m_impl->keyPresses.TryGet(keyCode)) {
+        const bool held = *key == KeyPress::Passed || *key == KeyPress::Consumed;
+        const bool initial = pressed && !repeat && *key == KeyPress::Idle;
+        const bool deliver = initial || (held && (!pressed || repeat));
+        res.consumedByUi = *key == KeyPress::Consumed || *key == KeyPress::Canceled ||
+                           (pressed && repeat && !held);
+        if (eligible && deliver) {
+            const auto& stats = m_impl->stats;
+            const uint64_t actions = stats.actionEventsDispatched + stats.actionEventsDropped;
+            const bool editing = m_impl->ui->WantsTextInput(m_impl->context);
+            const bool stopped = UiWindowStackBridge::DispatchFocusedKey(
+                *m_impl->ui, m_impl->context, keyCode, pressed, modifiers);
+            // An RML callback can enqueue an action without stopping bubbling.
+            // Such a shortcut must not also become a gameplay edge.
+            res.consumedByUi |= stopped || editing ||
+                actions != stats.actionEventsDispatched + stats.actionEventsDropped;
+            if (pressed) *key = (res.consumedByUi || modalBarrier) ? KeyPress::Consumed : KeyPress::Passed;
+            if (auto* next = rmlCtx->GetFocusElement(); next != focus) {
+                m_impl->CancelFocusedKeys();
+                if (next && next->GetOwnerDocument() == target->document) {
+                    AssignElementId(next, m_impl->focusedElementId);
+                    m_impl->focusedOnRoot = next == target->document;
+                    m_impl->SyncUiSystemContext(rmlCtx, true);
+                }
+            }
+        }
+        if (!pressed) *key = KeyPress::Idle;
+    }
+    res.gameplayKeyEdge = UiWindowStackBridge::ProcessKeyCapture(
+        *m_impl->ui, m_impl->context, keyCode, pressed, modalBarrier || res.consumedByUi);
 
     // Resolve topmost active target window (preferring focused window if active, else topmost active).
     auto pickTopActiveWindowId = [this]() noexcept -> UiFixedText<64> {
@@ -4294,16 +4471,17 @@ Result<UiKeyRouteResult> UiWindowStack::ProcessKeyEvent(uint32_t keyCode, bool p
         return UiFixedText<64>{};
     };
 
+    res.consumedByControl = res.consumedByUi;
     if (modalBarrier) {
         res.consumedByUi = true;
         res.blockedByModal = true;
         res.gameplayKeyEdge = false;
-        res.targetWindowId = pickTopActiveWindowId();
+        if (!eligible) res.targetWindowId = pickTopActiveWindowId();
         ++m_impl->stats.modalBlockedKeys;
         return Result<UiKeyRouteResult>::Success(res);
     }
 
-    if (m_impl->count > 0u) {
+    if (!eligible && m_impl->count > 0u) {
         res.targetWindowId = m_impl->focusedWindowId.IsEmpty() ? pickTopActiveWindowId() : m_impl->focusedWindowId;
     }
     return Result<UiKeyRouteResult>::Success(res);
@@ -4585,7 +4763,7 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
                 (st.requiredHitCount > 0u || request.verifyCriticalHitTargets)) {
                 Result<void> hitValid = m_impl->ValidateCandidateHitTargets(
                     rmlCtx, st.candidateDoc, st.requiredHitIds, st.requiredHitCount, ws.defaultFocusElementId.View(),
-                    request.verifyCriticalHitTargets);
+                    request.verifyCriticalHitTargets, true);
                 if (hitValid.IsErr()) {
                     m_impl->CleanupStagedRefresh(rmlCtx, true);
                     ++m_impl->stats.localeRefreshFailures;
@@ -4674,7 +4852,7 @@ Result<void> UiWindowStack::ValidateBeforeCommitLocaleRefresh(uint64_t expectedL
             if (willBeVisible && (st.requiredHitCount > 0u || m_impl->stagedVerifyHitTargets)) {
                 Result<void> hitRes = m_impl->ValidateCandidateHitTargets(
                     rmlCtx, st.candidateDoc, st.requiredHitIds, st.requiredHitCount, ws->defaultFocusElementId.View(),
-                    m_impl->stagedVerifyHitTargets);
+                    m_impl->stagedVerifyHitTargets, true);
                 if (hitRes.IsErr()) {
                     m_impl->stagedValidated = false;
                     return hitRes;
@@ -5246,6 +5424,88 @@ Result<UiRectI> UiWindowStack::GetWindowElementRect(StringView windowId, StringV
         return Result<UiRectI>::Success(UiRectI{});
     }
     return Result<UiRectI>::Success(UiWindowStackBridge::ReadElementBorderRect(el));
+}
+
+namespace {
+uint64_t ParseViewKey(const Rml::String& text) noexcept {
+    if (text.empty() || text[0] == '0') return 0u;
+    uint64_t value = 0u;
+    for (const char c : text) {
+        if (c < '0' || c > '9') return 0u;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10u) return 0u;
+        value = value * 10u + digit;
+    }
+    return value;
+}
+} // namespace
+
+bool UiWindowStack::HasUniqueWindowView(StringView windowId, StringView viewKey) const noexcept {
+    if (!IsInitialized() || !m_impl->ResolveLiveRmlContextConst() || viewKey.IsEmpty()) return false;
+    const int32_t index = m_impl->FindOrderIndexById(windowId);
+    if (index < 0) return false;
+    const auto& window = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(index)]];
+    if (!window.document || window.state != UiWindowState::Active) return false;
+    bool found = false;
+    Rml::Element* node = window.document;
+    while (node != nullptr) {
+        if (node->GetTagName() == "nova-view") {
+            const Rml::String key = node->GetAttribute<Rml::String>("view-key", "");
+            if (StringView(key.c_str(), key.size()) == viewKey) {
+                if (found) return false;
+                found = true;
+            }
+        }
+        node = NextWindowNode(window.document, node);
+    }
+    return found;
+}
+
+Result<UiDeclaredView> UiWindowStack::ResolveDeclaredView(uint64_t windowKey, uint64_t slotKey) const noexcept {
+    if (!IsInitialized() || !m_impl->ResolveLiveRmlContextConst()) {
+        return MakeStackError(ErrorCode::InvalidState, "window stack unavailable", 1);
+    }
+    if (!windowKey || !slotKey) return MakeStackError(ErrorCode::InvalidArgument, "zero view key", 2);
+    UiDeclaredView output{};
+    uint64_t declaredSlot = 0u;
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        const uint32_t index = m_impl->order[i];
+        const auto& window = *m_impl->slotPtrs[index];
+        if (!window.document || window.state != UiWindowState::Active) continue;
+        uint32_t declarations = 0u;
+        bool matched = false;
+        for (Rml::Element* el = window.document; el; el = NextWindowNode(window.document, el)) {
+            if (el->GetTagName() != "nova-view" ||
+                (!el->HasAttribute("data-nova-window") && !el->HasAttribute("data-nova-slot"))) continue;
+            ++declarations;
+            const uint64_t key = ParseViewKey(el->GetAttribute<Rml::String>("data-nova-window", ""));
+            const uint64_t slot = ParseViewKey(el->GetAttribute<Rml::String>("data-nova-slot", ""));
+            if (!key || !slot) return MakeStackError(ErrorCode::InvalidArgument, "invalid view declaration", 3);
+            if (key != windowKey) continue;
+            if (output.window.IsValid()) return MakeStackError(ErrorCode::DuplicateKey, "ambiguous view window", 4);
+            const auto view = el->GetAttribute<Rml::String>("view-key", "");
+            const StringView name(view.c_str(), view.size());
+            if (name.IsEmpty() || name.Size() >= sizeof(output.viewKey.data) ||
+                name.ContainsEmbeddedNul() || !name.CheckUtf8().IsValid()) {
+                return MakeStackError(ErrorCode::InvalidArgument, "invalid view-key", 5);
+            }
+            if (el->GetAttribute<Rml::String>("input-mode", "none") != "none" ||
+                el->GetComputedValues().pointer_events() != Rml::Style::PointerEvents::None) {
+                return MakeStackError(ErrorCode::IncompatibleContent, "preview must ignore input", 6);
+            }
+            matched = true;
+            declaredSlot = slot;
+            output.window = {index + 1u, window.generation, m_impl->stackGeneration};
+            output.windowId = window.windowId;
+            output.viewKey.Assign(name);
+            output.layoutRevision = m_impl->surfaceVersion ? m_impl->surfaceVersion : 1u;
+        }
+        if (matched && (declarations != 1u || !HasUniqueWindowView(output.windowId.View(), output.viewKey.View()))) {
+            return MakeStackError(ErrorCode::DuplicateKey, "ambiguous slot declaration", 7);
+        }
+    }
+    if (declaredSlot != slotKey) return MakeStackError(ErrorCode::NotFound, "window or slot not declared", 8);
+    return Result<UiDeclaredView>::Success(output);
 }
 
 bool UiWindowStack::IsWindowElementHitTarget(StringView windowId, StringView elementId) const noexcept {

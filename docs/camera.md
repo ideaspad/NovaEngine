@@ -7,7 +7,7 @@
 
 ## 1. 多分辨率屏幕适配、Safe Area 与坐标映射验算
 
-先确认宿主页是否已经为安全区留边，再按同一版尺寸计算视口、布局与输入逆变换。背景和交互区可采用不同策略，不能重复扣减边距。[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 当前选择 SafeAreaPolicy::Ignore，独立投影计算通过不能证明旋转后控件仍可命中。
+先确认宿主页是否已经为安全区留边，再按同一版尺寸计算视口、布局与输入逆变换。背景和交互区可采用不同策略，不能重复扣减边距。[Runtime2D 配置](../engine/runtime_2d/runtime2d_types.hpp)和 [UpdateSurface](../engine/runtime_2d/runtime_app.hpp) 的默认策略均为 `WorldFullBleed_UIInset`。调用方可显式指定策略。旋转后还要验证控件的实际位置和命中。
 
 ### 1.1 视口缩放策略（`ScaleMode`）
 
@@ -29,9 +29,9 @@
    - `Ignore`：离屏纹理或特殊全屏场景。
    - **严禁在画布与 UI 两层重复减去 Safe Area inset！**
 3. **平台安全区与临时遮挡分离**：
-   - Web 从页面安全边距计算画布实际被遮挡的部分。Android 开发壳从窗口边距与缺口数据换算到宿主逻辑坐标，二者分开验收。
+   - Web 将页面安全边距与画布实际覆盖的区域对照，只提交仍需避让的部分。Android 开发壳从窗口边距与缺口数据换算到宿主逻辑坐标，二者分开验收。
    - 宿主将 **IME 软键盘遮挡**和**折叠屏非矩形遮挡**按来源转换为 `camera::SurfaceMetrics.occlusions` 中的临时矩形，单独计算可用区域。
-   - **RmlUi 对接**：仅在 `WorldFullBleed_UIInset` 下把安全矩形与实际内容视口求交，将交集相对内容四边的差除以缩放系数后设置根容器 padding。`InsetAll` 在布局前已限缩视口，`Ignore` 不限缩，两者的额外安全 padding 均为 0；若锁定版本的 RCSS 变量通过实测，可将同一数据暴露为 `--safe-area-top/bottom/left/right` 样式变量，尺寸变更批量触发一次布局。
+   - **RmlUi 对接要求**：仅在 `WorldFullBleed_UIInset` 下把安全矩形与实际内容视口求交，将交集相对内容四边的差除以缩放系数后设置根容器 padding。`InsetAll` 在布局前已限缩视口，`Ignore` 不限缩，两者的额外安全 padding 均为 0；若锁定版本的 RCSS 变量通过实测，可将同一数据暴露为 `--safe-area-top/bottom/left/right` 样式变量，尺寸变更批量触发一次布局。
 4. **Metrics 事务边界**：窗口缩放、旋转、DPR 与 Safe Area 变化打包为单次 `metricsRevision` 事务在帧边界提交；`0 × 0` 最小化状态不除零、不重建纹理并暂停映射与 Acquire。
 
 ### 1.3 坐标映射规则与数值验算例
@@ -73,13 +73,17 @@
 
 ### 11 实施决定
 
-**现状。** [交付表](engineering/PRODUCTION_READINESS.md)列为 L2，WIRE-06 仍需在正式游戏复验。[CAM-01 至 CAM-05](../engine/camera/2d/evidence.md) 与[相机专项](../tests/harden_camera2d/evidence.md)提供模块记录。[旧专项已退役](adr/0022-showcase-regression.md)，历史横竖屏结果不能证明现行导出包可用。
+**现状。** [交付表](engineering/PRODUCTION_READINESS.md)列为 L3。WIRE-06 仍需在正式游戏逐端复验。[CAM-01 至 CAM-05](../engine/camera/2d/evidence.md) 与[相机专项](../tests/harden_camera2d/evidence.md)提供模块记录。[旧专项已退役](adr/0022-showcase-regression.md)，历史横竖屏结果不能证明现行导出包可用。
 
 | 路径 | 当前实现 | 本次实施决定 |
 | --- | --- | --- |
-| [Web 宿主](../templates/web/runtime2d_host.js.tmpl)与[导出桥](../templates/web/runtime2d_main.cpp.tmpl) | 指针按 Canvas 像素换算。resize 先改 Canvas，桥仅传宽、高、DPR。宿主已在窗口变化时取消按压 | 由宿主采样完整表面数据，桥一次传值。先准备候选，再改画布并发布。旧 resize 入口保留，禁止旧入口静默清零已知安全区 |
-| [Runtime2D](../engine/runtime_2d/runtime_app.cpp) | ConfigureScreenAdapter 把当前尺寸当设计尺寸，使用 Ignore，依次更新独立适配器、相机和输入 | 初始化时固定工程设计尺寸，窗口变化只改 Surface。正式 Web 默认 WorldFullBleed_UIInset，背景铺满，HUD 只避让一次。共用一个已提交的布局版本 |
+| [Web 宿主](../templates/web/runtime2d_host.js.tmpl)与[导出桥](../templates/web/runtime2d_main.cpp.tmpl) | 指针使用画布显示框换算。同步时向桥传入宽、高、DPR 和四边安全边距。桥接受后才取消旧手势并改写画布尺寸。拒绝时保留原绘图缓冲和观察值 | 先准备候选，再改画布并发布。旧 resize 入口保留，禁止旧入口静默清零已知安全区 |
+| [Runtime2D](../engine/runtime_2d/runtime_app_render.cpp) | 当前宿主尺寸参与设计坐标计算。表面与相机先在候选中验证。RmlUi 对安全矩形内侧整像素排版，命中使用宿主坐标。失败不能重新提交旧表面来回退 | 初始化时固定工程设计尺寸，窗口变化只改 Surface。正式 Web 默认 WorldFullBleed_UIInset，背景铺满，HUD 只避让一次。共用一个已提交的布局版本 |
 | [相机发布](../engine/camera/2d/camera2d_system.cpp)与[可见性计算](../engine/rendering/renderer_2d/graphics2d.cpp) | 每视口已有双缓冲矩阵和旋转视野测试。Runtime2D 用 visibilityReadyForFrame 标记结果，固定步结果可能延用至视觉帧 | 以快照、样本和场景版本验证可见性结果。实际显示、视觉剔除、锚点和屏幕拾取使用同一视觉快照 |
+
+**Web 自动换算的适用范围。** [标准模板](../templates/web/runtime2d_index.html.tmpl)使用铺满页面的画布，画布自身没有边框和内边距。宿主从 `env(safe-area-inset-*)` 读取四个 CSS 像素值。父容器已留出的对应边距先抵扣，剩余量最小为零。左右乘以画布缓冲宽度与显示框宽度之比，上下乘以相应的高度比，使用取整和每轴 8192 上限生效后的尺寸。显式 `updateSurface(w, h, dpr, safeArea)` 的四边已经是缓冲像素，直接使用。页面滚动造成的裁切和软键盘占用不额外计入永久安全边距。
+
+初始化、显式改尺寸与观察器通知都优先读取同一份 CSS 布局尺寸，保留分数像素。仅取整方式发生变化时保留手动尺寸、边距与捕获。即使显示框小于一个 CSS 像素，只要宽高为正，安全区和输入仍按该实际尺寸换算。轴对齐的正向缩放使用与指针相同的显示框。仅改变画布位置或 CSS 缩放时，尺寸监听可能不触发。定制页面应在布局稳定后用当前缓冲尺寸和 DPR 调用 `updateSurface(w, h, dpr)` 重新采样。需要自动抵扣时把留白放在父容器。画布自身带边框、内边距、旋转、镜像或倾斜时，不能仅凭显示框还原内容坐标，不在该换算的覆盖范围内。
 
 **按下列顺序实施，沿用 CAM-01 至 CAM-05、WIRE-06 与 FIX-04。**
 
@@ -92,5 +96,6 @@
 **反例和验收。** 在[相机单测](../engine/camera/2d/tests/test_camera2d.cpp)覆盖有限极值导致 Cover 偏移溢出、旧令牌和奇数宽分屏。在[渲染器单测](../engine/rendering/renderer_2d/tests/test_renderer2d.cpp)覆盖旋转 45° 后包围盒重叠但视野分离。按 [GAME-02](../specs/006-m5/work.md) 用调用方工程导出同一 Web 包，在桌面和移动浏览器各跑以下步骤。
 
 - 固定 400×800，顶部安全边距从 30 改到 60，核对 §1.3 的 0 与 28。再让页面预留同等边距，验证没有二次扣减。保持指针按下切换安全区、旋转并切语言，在新旧位置分别松开均零触发，新中心重新点击恰好一次。
+- Web 画布在 390 × 844 的页面中，左、上、右、下的安全边距分别为 15、30、9、12 个 CSS 像素。DPR 为 2 且画布铺满页面时，对应缓冲边距为 30、60、18、24。父容器预留这四条边后，画布为 366 × 802，额外边距应全部为零。再验证同尺寸移动、轴对齐缩放与横向封顶，分别核对两轴的指针位置和剩余边距。
 - 注入超限渲染目标和 UI 重排失败，核对版本不变、旧帧可见、旧位置新点击一次有效。随后先重试原尺寸再增加一个逻辑像素，两次均能绘制。固定步之后加入视觉震动，贴边物体与关闭剔除的参考帧像素一致。
 - 按[工业化验收方案](engineering/PRODUCTION_READINESS.md)记录制品哈希、浏览器与设备、表面版本、相机令牌、UI 命中框、输入序列、呈现帧及 §4 的误差和耗时。缺移动浏览器真机记录时保持待验。

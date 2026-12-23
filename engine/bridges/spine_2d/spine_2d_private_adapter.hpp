@@ -102,6 +102,12 @@ public:
         Span<const nova::spine::SpineSlotBoundaryRule> slotBoundaries,
         nova::spine::SpineEvaluationBuffers& outBuffers) noexcept = 0;
     virtual void AbortWorkingDomainEvaluation(nova::spine::SpineWorkingDomainHandle domain) noexcept = 0;
+    [[nodiscard]] virtual bool HasSlotKey(nova::spine::SpineInstanceHandle, uint32_t) const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool HasBoneKey(nova::spine::SpineInstanceHandle, uint32_t) const noexcept {
+        return false;
+    }
 };
 
 } // namespace nova::spine_2d

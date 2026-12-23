@@ -2157,8 +2157,12 @@ PAL_NOINLINE ReasonMergeSuiteResult RunReasonMergeSuite(TrackedAllocator& alloc)
         // - Wrong frameId, stale gen, surface change, or active suspend reason MUST keep input blocked.
         host.Lifecycle().BeginAwaitingFirstFrame(101u);
         PAL_CHECK(s, host.Lifecycle().IsAwaitingFirstFrame() && host.Lifecycle().PendingFirstFrameId() == 101u &&
+                         host.Paused() && host.Lifecycle().CanAcquireSurface() &&
                          !host.Lifecycle().CanAcceptGameplayInput() && !host.Lifecycle().CanAcceptUiInput(),
                   "Awaiting first frame blocks both gameplay and UI input");
+        const uint64_t frozenTick = app->CurrentTick();
+        PAL_CHECK(s, app->StepFixedTicks(2).IsOk() && app->CurrentTick() == frozenTick,
+                  "Kernel fixed steps remain frozen until a verified redraw");
         const uint64_t revBeforeConfirm = host.Revision();
         const uint64_t devGenNow = host.Lifecycle().DeviceGeneration();
         const uint64_t surfGenNow = host.Lifecycle().SurfaceGeneration();
@@ -2180,14 +2184,26 @@ PAL_NOINLINE ReasonMergeSuiteResult RunReasonMergeSuite(TrackedAllocator& alloc)
         PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(101u, devGenNow, rotGen2).becameRunning &&
                          host.Lifecycle().IsAwaitingFirstFrame(),
                   "Stale pre-resize frameId cannot unlock first-frame gate");
-        // Register new attempt 102 while Blur is active -> blocked until Blur clears!
+        // Blur revokes the existing attempt even if focus returns on the same surface.
         host.Lifecycle().BeginAwaitingFirstFrame(102u);
         (void)host.SetSuspendReason(pal::SuspendReason::Blur, true);
         PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(102u, devGenNow, rotGen2).becameRunning &&
                          host.Lifecycle().IsAwaitingFirstFrame(),
                   "HostBlocked prevents confirming first frame");
-        (void)host.SetSuspendReason(pal::SuspendReason::Blur, false);
-        const pal::LifecycleTransition firstDone = host.Lifecycle().ConfirmFirstFrame(102u, devGenNow, rotGen2);
+        const auto beforeRedraw = host.SetSuspendReason(pal::SuspendReason::Blur, false);
+        PAL_CHECK(s, beforeRedraw.becameHostUnblocked && !beforeRedraw.becameRunning,
+                  "Focus restoration alone does not signal gameplay resume");
+        host.Lifecycle().BeginAwaitingFirstFrame(102u);
+        PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(102u, devGenNow, rotGen2).becameRunning &&
+                         !host.Lifecycle().CanStepSimulation() && !host.Lifecycle().CanAcceptUiInput(),
+                  "A late pre-blur acknowledgement cannot reopen interaction");
+        host.Lifecycle().BeginAwaitingFirstFrame(103u);
+        host.Lifecycle().InvalidateFirstFrameAttempt();
+        host.Lifecycle().BeginAwaitingFirstFrame(104u);
+        PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(103u, devGenNow, rotGen2).becameRunning &&
+                         host.Lifecycle().PendingFirstFrameId() == 104u,
+                  "Late acknowledgement of a failed redraw cannot steal its retry");
+        const pal::LifecycleTransition firstDone = host.Lifecycle().ConfirmFirstFrame(104u, devGenNow, rotGen2);
         PAL_CHECK(s, firstDone.becameRunning && firstDone.effectivePauseChanged &&
                          !host.Lifecycle().IsAwaitingFirstFrame() &&
                          host.Lifecycle().CanAcceptGameplayInput() && host.Lifecycle().CanAcceptUiInput() &&
@@ -2195,8 +2211,8 @@ PAL_NOINLINE ReasonMergeSuiteResult RunReasonMergeSuite(TrackedAllocator& alloc)
                   "Matching first-frame confirmation unlocks input and bumps clock revision");
         // ConfirmFirstFrame under manual pause unlocks UI input without claiming effectivePauseChanged/becameRunning.
         (void)host.Lifecycle().SetManualPaused(true);
-        host.Lifecycle().BeginAwaitingFirstFrame(103u);
-        const pal::LifecycleTransition manualFirstDone = host.Lifecycle().ConfirmFirstFrame(103u, devGenNow, rotGen2);
+        host.Lifecycle().BeginAwaitingFirstFrame(105u);
+        const pal::LifecycleTransition manualFirstDone = host.Lifecycle().ConfirmFirstFrame(105u, devGenNow, rotGen2);
         PAL_CHECK(s, !manualFirstDone.effectivePauseChanged && !manualFirstDone.becameRunning &&
                          !host.Lifecycle().IsAwaitingFirstFrame() && host.Lifecycle().CanAcceptUiInput() &&
                          !host.Lifecycle().CanAcceptGameplayInput() && host.Paused(),

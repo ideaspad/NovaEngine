@@ -26,6 +26,7 @@ struct Metrics {
     uint64_t sleeps = 0;
     uint64_t wakes = 0;
     uint64_t emptyWakes = 0;
+    // Only the first min(returned, kMaxNodes) completed nodes are recorded.
     unsigned completion[kMaxNodes]{};
 };
 struct Chunk {
@@ -42,10 +43,15 @@ public:
     using Release = void (*)(void*, unsigned);
     JobSystem();
     ~JobSystem();
+    // Thread-local barrier policy only. Async submissions may still be valid.
+    [[nodiscard]] static bool CanWait() noexcept;
     void Close();
     [[nodiscard]] bool Stop();
     JobSystem(const JobSystem&) = delete;
     JobSystem& operator=(const JobSystem&) = delete;
+    // Start requires CanWait(), including when requested is zero.
+    // Worker count is best effort. On a thread launch failure, join the partial
+    // pool and run inline until Stop/Start. Workers() reports the actual count.
     [[nodiscard]] Result<void> Start(AllocatorContext allocator, unsigned requested);
     [[nodiscard]] Result<void> Submit(const Plan& plan, Identity ticket, Work work, void* context,
                                       Release release = nullptr);
@@ -89,6 +95,8 @@ private:
     bool m_closed = false;
     bool m_cancel = false;
     bool m_failed = false;
+    [[nodiscard]] Result<void> SubmitPlan(const Plan& plan, Identity ticket, Work work, void* context,
+                                         Release release, bool continueRange);
     void Enqueue(unsigned node, unsigned owner);
     unsigned Claim(unsigned worker);
     void Execute(unsigned node);
@@ -100,6 +108,7 @@ private:
 // Empty ranges (count == 0) return Ok after state/argument validation.
 // Inline mode (jobs.Workers() == 0) executes chunks directly without Fact staging/sorting or queue overhead.
 // Multi-worker mode (jobs.Workers() > 0) dispatches waves of up to kMaxNodes chunks via Submit + Wait.
+// Last() counts actual claims/returns across all waves, including a failed final wave.
 // Non-zero error.position returned by work is preserved; zero position defaults to global chunk index.
 [[nodiscard]] Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, RangeWork work,
                                             void* context, unsigned grain = 256);

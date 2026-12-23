@@ -13,6 +13,7 @@
 #include "renderer2d.hpp"
 #include "ui.hpp"
 #include "unicode_corpus.hpp"
+#include "../font_runs/synthetic_run_host.hpp"
 
 namespace {
 
@@ -335,8 +336,10 @@ uint64_t Suite1PipelineEndToEndMultiScript() noexcept {
         polyglotRasterizer.SetHostCallback(&PolyglotCanvasCallback, &canvasHost);
 
         // Setup UiSystem (real RmlUi 6.1 + DynamicGlyphAtlas + NullDevice + Graphics2D)
+        test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig uiCfg{};
+        uiCfg.rasterizer = &runHost;
         uiCfg.allocator = alloc;
         uiCfg.device = rhi.device.Get();
         uiCfg.graphics2D = &rhi.g2d;
@@ -491,6 +494,8 @@ uint64_t Suite1PipelineEndToEndMultiScript() noexcept {
         fp = FoldU64(fp, uiSt.missingCodepointCount);
         fp = FoldU64(fp, GetReflectionHostDigest(reflHost));
 
+        CHECK(kSuite, runHost.runs > 0u && ui.GetAtlas()->Stats().hostRasterizeFailureCount == 0u);
+        CHECK(kSuite, ui.GetAtlas()->Stats().atlasFullCount == 0u);
         CHECK(kSuite, ui.CloseDocument(ctx, doc).IsOk());
         CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
         ui.Shutdown();
@@ -807,8 +812,10 @@ uint64_t Suite5UiRmlUiLocaleSwitchImeStress() noexcept {
         RhiFixture rhi{};
         CHECK(kSuite, rhi.Init(alloc));
 
+        test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig uiCfg{};
+        uiCfg.rasterizer = &runHost;
         uiCfg.allocator = alloc;
         uiCfg.device = rhi.device.Get();
         uiCfg.graphics2D = &rhi.g2d;
@@ -899,6 +906,8 @@ uint64_t Suite5UiRmlUiLocaleSwitchImeStress() noexcept {
         Result<UiTextMetrics> srcMetrics = ui.MeasureText(srcLabel, 20, 1.0f);
         Result<UiTextMetrics> pseudoMetrics = ui.MeasureText(pseudoRes.Value().View(), 20, 1.0f);
         CHECK(kSuite, srcMetrics.IsOk() && pseudoMetrics.IsOk());
+        CHECK(kSuite, !srcMetrics.Value().missingCount && !pseudoMetrics.Value().missingCount);
+        CHECK(kSuite, !pseudoMetrics.Value().utf8Errors && pseudoMetrics.Value().codepointCount == pseudoRep.outputCodePoints);
         CHECK(kSuite, pseudoMetrics.Value().widthPx > srcMetrics.Value().widthPx);
 
         const LayoutBound btnBound[1] = {{0.0f, 0.0f, static_cast<float>(srcMetrics.Value().widthPx + 4), 40.0f}};
@@ -963,6 +972,8 @@ uint64_t Suite5UiRmlUiLocaleSwitchImeStress() noexcept {
         server.DetachConsumer(1u);
         CHECK(kSuite, ui.CloseDocument(ctx, doc).IsOk());
         CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        CHECK(kSuite, runHost.runs > 0u && ui.GetAtlas()->Stats().hostRasterizeFailureCount == 0u);
+        CHECK(kSuite, ui.GetAtlas()->Stats().atlasFullCount == 0u);
         ui.Shutdown();
         // Graphics2D cleans up via RAII destructor.
     }
@@ -1026,8 +1037,10 @@ uint64_t Suite6CorruptionFailureRecoveryClosedLoop() noexcept {
         // 3. UI & GlyphAtlas malformed UTF-8 + transient host rasterizer failure + malformed RML recovery
         RhiFixture rhi{};
         CHECK(kSuite, rhi.Init(alloc));
+        test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig uiCfg{};
+        uiCfg.rasterizer = &runHost;
         uiCfg.allocator = alloc;
         uiCfg.device = rhi.device.Get();
         uiCfg.graphics2D = &rhi.g2d;
@@ -1040,8 +1053,12 @@ uint64_t Suite6CorruptionFailureRecoveryClosedLoop() noexcept {
         const char badMixed[] = "\xE4\xB8\xAD\xFF\xFE\xC2\xE6\x96\x87"; // 中 + invalid bytes + 文
         Result<UiTextMetrics> badM = ui.MeasureText(StringView(badMixed, sizeof(badMixed) - 1u), 20, 1.0f);
         CHECK(kSuite, badM.IsOk());
-        CHECK(kSuite, badM.Value().utf8Errors >= 3u);
+        CHECK(kSuite, badM.Value().utf8Errors == 3u && badM.Value().missingCount == 1u);
         CHECK(kSuite, badM.Value().cjkCount == 2u);
+        // Reject the malformed fragment before the host. Its one placeholder
+        // is independent of the transient scalar failure below.
+        const auto rejected = ui.GetAtlas()->Stats().hostRasterizeFailureCount;
+        CHECK(kSuite, runHost.runs == 0u && rejected == 1u && ui.GetAtlas()->Stats().missingCodepointCount == 0u);
 
         // Transient CanvasGlyphRasterizer host failure does NOT poison cache -> recovers on next call
         PolyglotCanvasHost failHost{};
@@ -1057,11 +1074,12 @@ uint64_t Suite6CorruptionFailureRecoveryClosedLoop() noexcept {
         rocketKey.scaleMilli = 1000u;
         const AtlasGlyphEntry failedEntry = uiAtlas->ResolveGlyph(rocketKey, "Emoji", flakeyRast);
         CHECK(kSuite, failedEntry.isPlaceholder);
-        CHECK(kSuite, uiAtlas->Stats().hostRasterizeFailureCount == 1u);
+        CHECK(kSuite, uiAtlas->Stats().hostRasterizeFailureCount == rejected + 1u);
         failHost.blockedCodepoint = 0u; // host recovers!
         const AtlasGlyphEntry recoveredEntry = uiAtlas->ResolveGlyph(rocketKey, "Emoji", flakeyRast);
         CHECK(kSuite, !recoveredEntry.isPlaceholder);
         CHECK(kSuite, recoveredEntry.advancePx > 0);
+        CHECK(kSuite, uiAtlas->Stats().hostRasterizeFailureCount == rejected + 1u);
         CHECK(kSuite, uiAtlas->Stats().placeholderFallbackCount ==
                           uiAtlas->Stats().missingCodepointCount + uiAtlas->Stats().hostRasterizeFailureCount +
                               uiAtlas->Stats().atlasFullCount);
@@ -1080,6 +1098,24 @@ uint64_t Suite6CorruptionFailureRecoveryClosedLoop() noexcept {
         CHECK(kSuite, ui.UpdateContext(ctx, 0.016).IsOk());
         Result<UiElementHandle> elRes = ui.FindElementById(ctx, docRes.Value(), "banner_dom");
         CHECK(kSuite, elRes.IsOk());
+        // A scalar-only host must reject a new Arabic run without publishing
+        // a frame. Retry the same document on a run-capable test host.
+        ui.SetRasterizer(&runHost.scalar);
+        CHECK(kSuite, ui.SetElementText(elRes.Value(), StringView(kSampleArBidi, sizeof(kSampleArBidi) - 1u)).IsOk());
+        rhi.g2d.BeginFrame();
+        CHECK(kSuite, ui.UpdateContext(ctx, 0.016).IsOk());
+        CHECK(kSuite, ui.RenderContext(ctx).IsErr());
+        CHECK(kSuite, !ui.IsInputEnabled(ctx) && rhi.g2d.Items().IsEmpty());
+        const auto unsupported = uiAtlas->Stats().hostRasterizeFailureCount;
+        CHECK(kSuite, unsupported > rejected + 1u);
+        const auto attempts = runHost.runs;
+        ui.SetRasterizer(&runHost);
+        ui.BeginFrame();
+        CHECK(kSuite, ui.UpdateContext(ctx, 0.016).IsOk());
+        CHECK(kSuite, ui.RenderContext(ctx).IsOk());
+        CHECK(kSuite, ui.IsInputEnabled(ctx) && !rhi.g2d.Items().IsEmpty());
+        CHECK(kSuite, runHost.runs > attempts && uiAtlas->Stats().hostRasterizeFailureCount == unsupported);
+
         CHECK(kSuite, ui.SetElementText(elRes.Value(), StringView(kSampleKoHangul, sizeof(kSampleKoHangul) - 1u)).IsOk());
         CHECK(kSuite, ui.UpdateContext(ctx, 0.016).IsOk());
 
@@ -1168,8 +1204,10 @@ uint64_t Suite7EnduranceDeterministicSeededStress() noexcept {
         CanvasGlyphRasterizer canvasRast(GlyphRasterizerBackend::WebCanvasAdapter, 1.0f);
         canvasRast.SetHostCallback(&PolyglotCanvasCallback, &host);
 
+        test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig uiCfg{};
+        uiCfg.rasterizer = &runHost;
         uiCfg.allocator = alloc;
         uiCfg.device = rhi.device.Get();
         uiCfg.graphics2D = &rhi.g2d;
@@ -1297,6 +1335,8 @@ uint64_t Suite7EnduranceDeterministicSeededStress() noexcept {
         fp = FoldU64(fp, ast.pagesEvicted);
         fp = FoldU64(fp, GetReflectionHostDigest(reflHost));
 
+        CHECK(kSuite, runHost.runs > 0u && ui.GetAtlas()->Stats().hostRasterizeFailureCount == 0u);
+        CHECK(kSuite, ui.GetAtlas()->Stats().atlasFullCount == 0u);
         CHECK(kSuite, ui.CloseDocument(ctx, doc).IsOk());
         CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
         ui.Shutdown();

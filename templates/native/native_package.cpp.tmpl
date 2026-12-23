@@ -1,5 +1,4 @@
 #include "native_package.hpp"
-#include "png_decoder_2d.hpp"
 #include "runtime_app.hpp"
 #include "runtime2d_nano_aot_host.hpp"
 
@@ -7,7 +6,6 @@ namespace nova::native {
 namespace {
 using namespace nova::runtime2d;
 web_r2d::NanoAotScriptHost2D host;
-AllocatorContext memory{};
 enum class Phase { Empty, Prepared, Loading, Ready };
 Phase phase = Phase::Empty;
 Error lastError{};
@@ -24,18 +22,6 @@ bool Check(Result<void> result) noexcept {
         return false;
     }
     return true;
-}
-
-[[maybe_unused]] Result<void> RegisterImage(Runtime2DApp& app, uint64_t id, uint32_t width, uint32_t height,
-                                    bool premultiplied, Span<const uint8_t> bytes) noexcept {
-    auto decoded = runtime2d::detail::DecodePngRGBA8(memory, bytes);
-    if (!decoded) {
-        return decoded.GetError();
-    }
-    if (decoded.Value().width != width || decoded.Value().height != height) {
-        return Error{ErrorCode::InvalidArgument, "NativePackage", "decoded atlas dimensions differ"};
-    }
-    return app.RegisterProjectTextureRGBA8(id, width, height, decoded.Value().rgba.AsSpan(), premultiplied);
 }
 
 bool BindSchema() noexcept {
@@ -93,7 +79,6 @@ bool Prepare(runtime2d::ProjectConfig& config) noexcept {
         host.Shutdown();
         return false;
     }
-    memory = config.allocator;
     config.runtimeMode = runtime2d::RuntimeMode::Runtime2D;
     config.driverPolicy = runtime2d::DriverSelectionPolicy::ExplicitRequired;
     config.simulationMode = runtime2d::SimulationMode::ScriptDriven;
@@ -121,7 +106,6 @@ bool Ready(runtime2d::Runtime2DApp& app) noexcept {
 
 void Shutdown() noexcept {
     host.Shutdown();
-    memory = {};
     phase = Phase::Empty;
 }
 } // namespace nova::native

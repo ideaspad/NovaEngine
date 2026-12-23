@@ -74,7 +74,11 @@ public:
     [[nodiscard]] uint64_t BoundTypeGuid() const noexcept override;
 
     // Two-phase transactional hot reload on an isolated candidate context.
-    // Active program, context, and fields stay untouched until CommitPreparedReload().
+    // The old program stays active until commit. While either candidate is
+    // pending, cancel or commit before Initialize, LoadSource or BindFieldSchema.
+    // PrepareReloadWithSchema snapshots the fields and also blocks ImportState,
+    // Step, Reset, StepWorld and ResetWorld with InvalidState. ExportState is
+    // still available. Shutdown always discards the candidate and active host.
     [[nodiscard]] Result<void> PrepareReload(StringView moduleName, StringView dasSource) noexcept;
     [[nodiscard]] Result<void> PrepareReloadWithSchema(StringView moduleName, StringView dasSource,
                                                        const ScriptFieldSchemaDesc& candidateSchema) noexcept;

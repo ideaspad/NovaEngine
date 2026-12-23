@@ -1,19 +1,64 @@
 #include "game_device.hpp"
 #include "android_font.hpp"
 #include "native_package.hpp"
+#include "internal/host_frame_wait.hpp"
 #include "runtime_app.hpp"
+#if defined(NOVA_ANDROID_VULKAN)
+#include "presentation/vfx/live_vfx_backend.hpp"
+#endif
 #include <android/input.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
+#include <time.h>
 
 namespace nova::android_game {
 namespace {
 
 using Code = runtime2d::RuntimeFrameResultCode;
 
+uint64_t MonotonicNs(void*) noexcept {
+    timespec time{};
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) return 0;
+    return static_cast<uint64_t>(time.tv_sec) * 1000000000ull + static_cast<uint64_t>(time.tv_nsec);
+}
+
 bool Check(const Result<void>& result) noexcept {
     return result.IsOk() || Report(result.GetError());
 }
+
+#if defined(NOVA_ANDROID_VULKAN)
+rhi::VulkanVfxDesc Describe(const runtime2d::LiveVfxDispatch& input) noexcept {
+    return {input.instanceId, input.worldKey, input.assetGuid, input.step, input.deviceGeneration,
+            input.playGeneration, input.particleCount, input.lifetimeSteps, input.stepHz, input.textureSide,
+            input.velocityX, input.velocityY, input.sizeX, input.sizeY, input.angularVelocity, input.speedLimit,
+            input.firstStep, input.historyCapacity, input.historyLifetimeSteps, input.historySpacing,
+            input.historyWidth, input.keepTail};
+}
+
+Result<void> PrepareEffect(void* context, const runtime2d::LiveVfxDispatch& input) noexcept {
+    auto& graphics = *static_cast<GameDevice*>(context);
+    return graphics.device->PrepareLiveVfx(Describe(input));
+}
+
+Result<runtime2d::LiveVfxImage> DrawEffect(void* context, const runtime2d::LiveVfxDispatch& input) noexcept {
+    auto& graphics = *static_cast<GameDevice*>(context);
+    const auto texture = graphics.device->DispatchLiveVfx(Describe(input));
+    if (texture.IsErr()) return texture.GetError();
+    if (graphics.reportedEffectGeneration != graphics.deviceGeneration) {
+        graphics.reportedEffectGeneration = graphics.deviceGeneration;
+        __android_log_print(ANDROID_LOG_INFO, "NovaGame",
+                            "vfx_dispatch_draw generation=%u particles=%u side=%u step=%llu first=%u history=%u",
+                            graphics.deviceGeneration, input.particleCount, input.textureSide,
+                            static_cast<unsigned long long>(input.step), input.firstStep, input.historyCapacity);
+    }
+    return runtime2d::LiveVfxImage{texture.Value(), 1u, 1u, input.instanceId, input.step,
+                                   input.deviceGeneration, input.playGeneration};
+}
+
+void RetireEffect(void* context, uint64_t id, uint32_t generation) noexcept {
+    static_cast<GameDevice*>(context)->device->RetireLiveVfx(id, generation);
+}
+#endif
 
 struct Session {
     jlong id = 0;
@@ -25,25 +70,54 @@ struct Session {
     runtime2d::Runtime2DApp app;
     bool interactive = false;
     bool retryRender = false;
+    runtime2d::detail::HostFrameWait frameWait{};
+    bool refreshSurface = false;
 
     void Detach() noexcept {
         interactive = false;
-        retryRender = false;
+        // A pending render already consumed its simulation and input, even across rebind.
+        frameWait.Reset();
         previous = 0;
         if (!graphics.device) return;
         if (!graphics.device->IsLost()) Check(graphics.device->WaitIdle());
-        if (app.IsInitialized()) app.OnDeviceLost();
+        if (app.IsInitialized()) {
+#if defined(NOVA_ANDROID_VULKAN)
+            Check(app.SetPresentationVfxBackend({}));
+#endif
+            app.OnDeviceLost();
+        }
         graphics.Close();
     }
 
     ~Session() {
         if (graphics.device && !graphics.device->IsLost()) Check(graphics.device->WaitIdle());
+#if defined(NOVA_ANDROID_VULKAN)
+        if (app.IsInitialized() && graphics.device) Check(app.SetPresentationVfxBackend({}));
+#endif
         app.Shutdown();
         native::Shutdown();
     }
 
+    Result<void> BindEffects() noexcept {
+#if defined(NOVA_ANDROID_VULKAN)
+        return app.SetPresentationVfxBackend({&graphics, PrepareEffect, DrawEffect, RetireEffect, true});
+#else
+        return {};
+#endif
+    }
+
+    static Result<void> MountPackage(void* context, runtime2d::Runtime2DApp& runtime) noexcept {
+        auto& self = *static_cast<Session*>(context);
+        const auto effects = self.BindEffects();
+        if (effects.IsErr()) return effects.GetError();
+        if (native::Ready(runtime)) return {};
+        const auto error = native::PackageError();
+        if (!error.IsOk()) return error;
+        return Error{ErrorCode::InvalidState, "NovaGame", "native::Ready rejected package"};
+    }
+
     bool Start(AllocatorContext allocator, uint32_t w, uint32_t h, float density) noexcept {
-        if (app.IsInitialized()) return Check(app.RebindDevice(graphics.device.Get()));
+        if (app.IsInitialized()) return Check(app.RebindDevice(graphics.device.Get())) && Check(BindEffects());
         runtime2d::ProjectConfig config{};
         config.allocator = allocator;
         config.device = graphics.device.Get();
@@ -52,19 +126,20 @@ struct Session {
         config.height = h;
         config.dpr = density;
         config.sessionId = static_cast<uint64_t>(id);
+        config.monotonicClockNs = MonotonicNs;
         config.colorFormat = graphics.PreferredFormat();
         config.createOffscreenTarget = false;
         if (!native::Prepare(config) || config.buildId != StringView(build)) {
             const auto error = native::PackageError();
             if (!error.IsOk()) Report(error);
             __android_log_write(ANDROID_LOG_ERROR, "NovaGame", "package rejected or build ID mismatch");
+            native::Shutdown();
             return false;
         }
-        if (!Check(app.Initialize(config))) return false;
-        if (!native::Ready(app)) {
-            const auto error = native::PackageError();
-            if (!error.IsOk()) Report(error);
-            __android_log_write(ANDROID_LOG_ERROR, "NovaGame", "native::Ready rejected initialized package");
+        // Publish resources before the initial LoadLevel/on_reset. The runtime
+        // rolls back first, while the package and GPU callbacks are still live.
+        if (!Check(app.InitializeWithPackage(config, MountPackage, this))) {
+            native::Shutdown();
             return false;
         }
         __android_log_write(ANDROID_LOG_INFO, "NovaGame", "Runtime2D initialized");
@@ -72,17 +147,19 @@ struct Session {
     }
 
     Code Frame(jlong now) noexcept {
+        refreshSurface = false;
         auto& device = *graphics.device;
-        device.Poll();
-        if (device.IsLost()) return Code::Failed;
-        if (!graphics.image.valid) {
-            auto acquired = device.AcquireNextImage(graphics.chain);
-            if (acquired.IsErr()) {
-                Report(acquired.GetError());
-                return Code::Failed;
+        const auto ready = graphics.TryAcquire();
+        if (ready.IsErr()) {
+            if (OutOfDate(ready.GetError())) {
+                interactive = false;
+                refreshSurface = true;
+                return Code::NoOutput;
             }
-            graphics.image = acquired.Value();
+            Report(ready.GetError());
+            return Code::Failed;
         }
+        if (!ready.Value()) return Busy("acquire");
         // Keep a single acquire outstanding on Busy. Never step the simulation twice for one frame.
         const double dt = previous > 0 && now >= previous ? static_cast<double>(now - previous) * 1e-9 : 0.0;
         app.SetOverrideColorView(graphics.image.view);
@@ -90,18 +167,45 @@ struct Session {
                                         : app.AdvanceFrameWithResult(dt);
         if (!retryRender) previous = now;
         retryRender = result == Code::FrameSlotBusy;
+        if (retryRender) return Busy("render");
         if (result == Code::Failed) {
             const auto frame = app.LastFrameResult();
             __android_log_print(ANDROID_LOG_ERROR, "NovaGame", "frame failed at stage %u", frame.firstErrorStage);
             if (!frame.firstError.IsOk()) Report(frame.firstError);
         }
         if (result != Code::Presented) return result;
-        if (!Check(device.Present(graphics.chain, graphics.image, app.LastSubmissionToken()))) return Code::Failed;
+        const auto shown = device.Present(graphics.chain, graphics.image, app.LastSubmissionToken());
+        if (shown.IsErr() && !OutOfDate(shown.GetError())) {
+            Report(shown.GetError());
+            return Code::Failed;
+        }
+        frameWait.Reset();
         graphics.image = {};
         app.SetOverrideColorView({});
+        if (shown.IsErr()) {
+            // OUT_OF_DATE consumes this acquire, but the device remains valid.
+            interactive = false;
+            refreshSurface = true;
+            return Code::NoOutput;
+        }
         if (!interactive) __android_log_print(ANDROID_LOG_INFO, "NovaGame", "Presented %s", build);
         interactive = true;
         return result;
+    }
+
+    Code Busy(const char* stage) noexcept {
+        if (!frameWait.ObserveBusy(MonotonicNs(nullptr))) return Code::FrameSlotBusy;
+        __android_log_print(ANDROID_LOG_ERROR, "NovaGame", "frame wait timeout stage=%s count=%u elapsedNs=%llu",
+                            stage, frameWait.Count(), static_cast<unsigned long long>(frameWait.ElapsedNs()));
+        return Code::Failed;
+    }
+
+    int PendingResize() noexcept {
+        // attachLatest consumes this callback without calling frame(). Release the
+        // attachment before returning RETRY_SURFACE, as Java then clears attached.
+        if (Busy("resize") == Code::FrameSlotBusy) return 4;
+        Detach();
+        return 2;
     }
 };
 
@@ -145,16 +249,30 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_boot
     return true;
 }
 
-// Private Java contract: 0 fatal, 1 attached, 2 transient surface change.
+// Private Java contract: 0 fatal, 1 attached, 2 transient surface change,
+// 4 old submissions still pending (keep the existing attachment and poll next frame).
 extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSurface(
     JNIEnv* env, jclass, jlong id, jobject surface, jint w, jint h, jfloat density,
     jint top, jint bottom, jint left, jint right) {
     if (!Live(id) || !surface || w <= 0 || h <= 0 || !(density > 0)) return 0;
-    current->Detach();
     const auto insets = camera::SafeAreaInsets{static_cast<float>(top), static_cast<float>(bottom),
                                                static_cast<float>(left), static_cast<float>(right)};
-    const auto result = current->graphics.Open(heap.Context(), current->profile,
-                                               ANativeWindow_fromSurface(env, surface), w, h,
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    const auto resized = current->refreshSurface && current->graphics.image.valid
+        ? GameDevice::ResizeResult::Rebuild
+        : current->graphics.TryResize(window, w, h);
+    if (resized != GameDevice::ResizeResult::Rebuild) {
+        ANativeWindow_release(window);
+        current->interactive = false;
+        current->previous = 0;
+        if (resized == GameDevice::ResizeResult::Pending) return current->PendingResize();
+        current->frameWait.SetExtent(w, h);
+        if (Check(current->app.UpdateSurface(w, h, density, insets))) return 1;
+        current->Detach();
+        return 0;
+    }
+    current->Detach();
+    const auto result = current->graphics.Open(heap.Context(), current->profile, window, w, h,
                                                static_cast<uint64_t>(id));
     if (result == GameDevice::OpenResult::RetrySurface) return 2;
     if (result != GameDevice::OpenResult::Ready) {
@@ -162,6 +280,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSu
         return 0;
     }
     __android_log_print(ANDROID_LOG_INFO, "NovaGame", "swapchain %dx%d density %.2f", w, h, density);
+    current->frameWait.SetExtent(w, h);
     if (!current->Start(heap.Context(), w, h, density)) {
         current->Detach();
         return 0;
@@ -171,6 +290,24 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSu
         return 0;
     }
     return 1;
+}
+
+// Same live surface, new safe area. Avoid a swapchain reconfiguration,
+// a new Presented marker and a gap in touch delivery.
+extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_updateInsets(
+    JNIEnv*, jclass, jlong id, jint w, jint h, jfloat density,
+    jint top, jint bottom, jint left, jint right) {
+    if (!Live(id) || !current->graphics.device || w <= 0 || h <= 0 || !(density > 0)) return 0;
+    const auto size = current->graphics.Extent();
+    if (size.width != static_cast<uint32_t>(w) || size.height != static_cast<uint32_t>(h)) return 0;
+    const auto insets = camera::SafeAreaInsets{static_cast<float>(top), static_cast<float>(bottom),
+                                               static_cast<float>(left), static_cast<float>(right)};
+    const auto updated = current->app.UpdateSurface(size.width, size.height, density, insets);
+    if (updated.IsOk()) return 1;
+    const auto code = updated.GetError().code;
+    if (code == ErrorCode::OutOfCapacity || code == ErrorCode::InvalidState) return 4;
+    Report(updated.GetError());
+    return 0;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_novaengine_game_GameActivity_detach(JNIEnv*, jclass, jlong id) {
@@ -184,14 +321,26 @@ extern "C" JNIEXPORT void JNICALL Java_com_novaengine_game_GameActivity_shutdown
 extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_lifecycle(
     JNIEnv*, jclass, jlong id, jboolean paused, jboolean focused) {
     if (!Live(id)) return false;
-    if (paused || !focused) current->previous = 0;
+    if (paused || !focused) {
+        current->frameWait.Reset();
+        current->previous = 0;
+    }
     auto& app = current->app;
-    if (!Check(app.SetSuspendReason(runtime2d::HostSuspendReason::HostSuspend, paused))) return false;
-    return app.IsFocused() == static_cast<bool>(focused) || Check(focused ? app.OnFocusGained() : app.OnFocusLost());
+    using Reason = runtime2d::HostSuspendReason;
+    const auto apply = [&app](Reason reason, bool entering) {
+        const auto changed = app.SetSuspendReason(reason, entering);
+        return app.CanDeferInputRelease(entering, changed) || Check(changed);
+    };
+    // Focus and pause are independent. Add a new blocker before clearing the old
+    // one so switching from paused to blurred cannot briefly resume the world.
+    if (!focused) return apply(Reason::Blur, true) && apply(Reason::HostSuspend, paused);
+    return apply(Reason::HostSuspend, paused) && apply(Reason::Blur, false);
 }
 
 extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_frame(JNIEnv*, jclass, jlong id, jlong now) {
-    return Live(id) && current->graphics.device ? static_cast<jint>(current->Frame(now)) : 0;
+    if (!Live(id) || !current->graphics.device) return 0;
+    const auto result = current->Frame(now);
+    return current->refreshSurface ? 4 : static_cast<jint>(result);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_touch(
@@ -222,29 +371,56 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_back
     return handled.IsOk() && handled.Value();
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_editing(JNIEnv*, jclass, jlong id) {
-    return Active(id) && current->app.WantsTextInput();
+extern "C" JNIEXPORT jlong JNICALL Java_com_novaengine_game_GameActivity_textGeneration(JNIEnv*, jclass, jlong id) {
+    return Active(id) ? static_cast<jlong>(current->app.TextInputGeneration()) : 0;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_text(
-    JNIEnv* env, jclass, jlong id, jint operation, jbyteArray bytes) {
-    if (!Live(id)) return false;
+extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_textCaret(
+    JNIEnv* env, jclass, jlong id, jlong generation, jfloatArray bounds) {
+    if (!Active(id) || !generation || !bounds || env->GetArrayLength(bounds) < 3) return false;
     auto& app = current->app;
-    if (operation == 0) return Check(app.ImeCancelComposition());
-    if (!Active(id) || !bytes || !app.WantsTextInput()) return false;
+    jfloat rect[3]{};
+    if (app.TextInputGeneration() != static_cast<uint64_t>(generation) ||
+        !app.QueryTextCaret(rect[0], rect[1], rect[2])) return false;
+    env->SetFloatArrayRegion(bounds, 0, 3, rect);
+    return !env->ExceptionCheck();
+}
+
+// Private JNI contract. Only Retry keeps the connection and its accepted preedit.
+enum EditResult : jint { Retry = 0, Accepted = 1, Stale = 2 };
+
+static jint EditStatus(const Result<void>& result) noexcept {
+    if (result.IsOk()) return Accepted;
+    const auto& error = result.GetError();
+    switch (error.code) {
+        case ErrorCode::InvalidArgument:
+        case ErrorCode::OutOfCapacity: return Retry;
+        case ErrorCode::InvalidState:
+        case ErrorCode::StaleLease: return Stale;
+        default: Report(error); return Stale;
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_editOperation(
+    JNIEnv* env, jclass, jlong id, jlong generation, jint operation, jbyteArray bytes) {
+    if (!Live(id) || !generation) return Stale;
+    auto& app = current->app;
+    if (app.TextInputGeneration() != static_cast<uint64_t>(generation)) return Stale;
+    if (operation == 0) return EditStatus(app.ImeCancelComposition());
+    if (!Active(id) || operation < 1 || operation > 3 || !bytes) return Stale;
     const auto size = env->GetArrayLength(bytes);
-    if (size < 0) return false;
+    if (size <= 0) return Retry;
     auto data = env->GetByteArrayElements(bytes, nullptr);
     if (!data) {
         if (env->ExceptionCheck()) env->ExceptionClear();
-        return false;
+        return Retry;
     }
     StringView value(reinterpret_cast<const char*>(data), static_cast<size_t>(size));
-    const bool accepted = operation == 1 ? Check(app.ImeSetComposition(value)) :
-                          operation == 2 ? Check(app.ImeCommitComposition(value)) :
-                          operation == 3 && Check(app.FeedTextInput(value));
+    const auto status = operation == 1 ? EditStatus(app.ImeSetComposition(value)) :
+                        operation == 2 ? EditStatus(app.ImeCommitComposition(value)) :
+                                         EditStatus(app.FeedTextInput(value));
     env->ReleaseByteArrayElements(bytes, data, JNI_ABORT);
-    return accepted;
+    return status;
 }
 
 } // namespace nova::android_game

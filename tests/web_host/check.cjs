@@ -151,6 +151,13 @@ function makeFakeDomAndGl() {
 function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false } = {}) {
   let heapBuf = new ArrayBuffer(1024 * 1024);
   let heapU8 = new Uint8Array(heapBuf);
+  function growHeap() {
+    // Replace the heap view as WebAssembly.Memory.grow does.
+    const next = new Uint8Array(heapBuf.byteLength * 2);
+    next.set(heapU8);
+    heapBuf = next.buffer;
+    heapU8 = next;
+  }
   let bump = 1024;
   let lastError = '';
   let snapshotCalls = 0;
@@ -211,6 +218,12 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
       return p;
     },
     _free: () => {},
+    _nova_r2d_verify_runtime_abi: (game, build, schema) => {
+      assert.equal(readStr(game), config.gameId);
+      assert.equal(readStr(build), config.buildId);
+      assert.equal(readStr(schema), config.apiSchemaSha256);
+      return 1;
+    },
     _nova_r2d_init: () => 1,
     _nova_r2d_shutdown: () => allocStr(JSON.stringify({ deviceClean: true, liveResources: 0, pendingDeferred: 0 })),
     _nova_r2d_last_error: () => allocStr(lastError),
@@ -257,14 +270,7 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
       return 1;
     },
     _nova_r2d_async_vfs_begin_write: (sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, len) => {
-      if (growHeapOnBeginWrite) {
-        // Simulate WASM memory.grow detaching old HEAPU8 ArrayBuffer!
-        const nextBuf = new ArrayBuffer(heapBuf.byteLength * 2);
-        const nextU8 = new Uint8Array(nextBuf);
-        nextU8.set(heapU8);
-        heapBuf = nextBuf;
-        heapU8 = nextU8;
-      }
+      if (growHeapOnBeginWrite) growHeap();
       const ptr = len > 0 ? mod._malloc(len) : 0;
       const tok = nextTok++;
       asyncStaging.set(tok, {
@@ -310,7 +316,7 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
     },
   };
   return {
-    mod,
+    mod, growHeap,
     stats: {
       get snapshotCalls() { return snapshotCalls; },
       resetSnapshotCalls() { snapshotCalls = 0; },
@@ -323,7 +329,102 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
   };
 }
 
+async function checkProjectAtlasTiles(options) {
+  // Exercise the shipped parser with a digest-checked manifest, without extra exports.
+  const source = fs.readFileSync(path.join(out, 'nova_web_host.js'), 'utf8');
+  const png = Uint8Array.of(137, 80, 78, 71);
+  let body;
+  const read = new Function('fetch', source + '\nreturn readProjectAtlas;')(async () => new Response(body));
+  function entry(name, data) {
+    return { path: 'content/' + name, bundleId: 'bootstrap', sizeBytes: data.length,
+      sha256: createHash('sha256').update(data).digest('hex') };
+  }
+  const image = entry('sprite.png', png);
+  function parse(...tables) {
+    const textures = tables.map((tiles, i) =>
+      ({ textureAssetId: 100 + i, width: 8, height: 4, path: 'sprite.png', tiles }));
+    body = Buffer.from(JSON.stringify({ schemaVersion: 1, textures }).replace('"overflow"', '1e999'));
+    const json = entry('atlas.json', body);
+    return read(options.base, { artifacts: [json, image] }, {
+      runtime2d: { atlasManifestJson: 'atlas.json' },
+      deliveryAssets: { 'json:atlas.json': json, 'png:sprite.png': image },
+    });
+  }
+  const rect = { index: 0, x: 4, y: 1, w: 4, h: 3 };
+  const uv = { ...rect, u0: 0.500001, v0: 0.25, u1: 1, v1: 1 };
+  const sparse = { index: 0xffffffff, x: 0, y: 0, w: 1, h: 2 };
+  const full = Array.from({ length: 4096 }, (_, i) => ({ ...rect, index: 4095 - i }));
+  for (const tiles of [
+    null, {}, [null], [rect, sparse, rect], [...full, sparse],
+    ...[{ index: -1 }, { index: 2 ** 32 }, { index: 1.5 }, { index: true }, { index: '0' },
+      { x: -1 }, { y: -1 }, { x: false }, { w: 3.5 }, { w: 0 }, { h: 0 }, { h: -1 },
+      { x: 5 }, { y: 2 }, { w: 2 ** 32 }, { u0: 0.5 }, { ...uv, v0: undefined },
+      { ...uv, u0: 0.5000011 }, { ...uv, u1: 1.0000001 }, { ...uv, u1: true },
+      { ...uv, v0: 'overflow' }, { ...uv, v1: '1' }].map(change => [{ ...rect, ...change }]),
+  ]) {
+    await assert.rejects(parse([sparse], tiles), { reason: 'invalid_project_atlas_tile' });
+  }
+  const projectAtlas = await parse(undefined, [], [sparse, uv], full);
+  const previous = globalThis.createNovaRuntime2D;
+  try {
+    for (const fault of ['oom', 'range', 'init']) {
+      const { mod, growHeap } = makeMockWasmModule();
+      globalThis.createNovaRuntime2D = async () => mod;
+      const allocations = new Set(), malloc = mod._malloc;
+      let tileCopies = 0, initCalls = 0;
+      mod._malloc = n => {
+        if (n === 4096 * 20) {
+          ++tileCopies;
+          if (fault === 'oom') return 0;
+          growHeap();
+        }
+        const ptr = n === 4096 * 20 && fault === 'range' ? mod.HEAPU8.length - 1 : malloc(n);
+        allocations.add(ptr);
+        return ptr;
+      };
+      mod._free = ptr => assert.ok(allocations.delete(ptr), 'unexpected or repeated free');
+      mod._nova_r2d_init = () => {
+        ++initCalls;
+        const rows = mod.novaProjectTextures;
+        assert.deepEqual(rows.map(row => row.length), [9, 9, 12, 12]);
+        assert.equal(new Set(rows.map(row => row[5])).size, 1, 'shared PNG was copied again');
+        const words = i => {
+          const [slot, ptr, count] = rows[i].slice(9);
+          assert.equal(slot, 0);
+          assert.ok(allocations.has(ptr));
+          const data = new DataView(mod.HEAPU8.buffer, ptr, count * 20);
+          return Array.from({ length: 5 * count }, (_, j) => data.getUint32(4 * j, true));
+        };
+        assert.deepEqual(words(2), [0, 4, 1, 4, 3, 0xffffffff, 0, 0, 1, 2]);
+        assert.deepEqual(words(3), full.slice().reverse().flatMap(t => [t.index, 4, 1, 4, 3]));
+        return 0; // Failed Initialize must also release the complete borrowed table.
+      };
+      const result = await host.startRuntime2D({ ...options, projectAtlas,
+        spritePngArt: image, spritePngBytes: png });
+      assert.equal(result.reason, fault === 'init' ? 'game_init_failed' : 'wasm_oom');
+      assert.equal(tileCopies, 1);
+      assert.equal(initCalls, fault === 'init' ? 1 : 0);
+      assert.equal(mod.novaProjectTextures, undefined);
+      assert.equal(allocations.size, 0);
+    }
+  } finally {
+    globalThis.createNovaRuntime2D = previous;
+  }
+}
+
 async function checkHostPurificationAndAsyncVfs() {
+  const inputMapHash = 'a'.repeat(64);
+  const mapPath = 'assets/input/bindings.json';
+  const runtime2d = { actionMapJson: mapPath, actionMapSha256: inputMapHash };
+  const sources = { [mapPath]: inputMapHash };
+  assert.equal(host.matchesProjectInputMap('', { runtime2d: {} }), true);
+  assert.equal(host.matchesProjectInputMap(inputMapHash, { runtime2d, sources }), true);
+  assert.equal(host.matchesProjectInputMap('', { runtime2d, sources }), false);
+  assert.equal(host.matchesProjectInputMap(inputMapHash, { runtime2d: {}, sources }), false);
+  assert.equal(host.matchesProjectInputMap(inputMapHash, { runtime2d }), false);
+  assert.equal(host.matchesProjectInputMap(inputMapHash, { runtime2d, sources: { [mapPath]: 'b'.repeat(64) } }), false);
+  assert.equal(host.matchesProjectInputMap(inputMapHash, { runtime2d: { ...runtime2d, actionMapSha256: 'c'.repeat(64) }, sources }), false);
+  assert.equal(host.matchesProjectInputMap(inputMapHash, { runtime2d: { ...runtime2d, actionMapJson: '../bad' }, sources: { '../bad': inputMapHash } }), false);
   // 1. W3C keymap, modifiers, mouse button codes, and zero KeyP hijack.
   assert.equal(host.KEY_MAP.KeyA, 65);
   assert.equal(host.KEY_MAP.KeyP, 80);
@@ -341,6 +442,8 @@ async function checkHostPurificationAndAsyncVfs() {
   assert.equal(host.resolvePointerButtonCode({ button: 1 }), 258);
   assert.equal(host.resolvePointerButtonCode({ button: 3 }), 259);
   assert.equal(host.resolvePointerButtonCode({ button: 4 }), 260);
+  assert.equal(host.resolvePointerButtonCode({ button: -1 }), 0);
+  assert.equal(host.resolvePointerButtonCode({}), 0);
   assert.equal(host.resolveKeyModifiers({ shiftKey: true, ctrlKey: true, altKey: false, metaKey: true }), 0x01 | 0x02 | 0x08);
   assert.equal(host.normalizeResVfsPath('res://assets/ui/hud.rml'), 'assets/ui/hud.rml');
   assert.equal(host.normalizeResVfsPath('res://../escape'), null);
@@ -353,18 +456,30 @@ async function checkHostPurificationAndAsyncVfs() {
   //    - KeyP forwarded as gameplay key (not hijacking pause), blur/keyup anti-sticky, multi-touch + wheel
   //    - PAL §4.1.1 AsyncVFS fetch + SHA-256 + memory.grow safe staging + 404/tamper/world-switch drop
   const dom = makeFakeDomAndGl();
-  // First render returns 2 (backpressure), second returns 1 (presented); later restore returns 2 then 1.
-  const mock = makeMockWasmModule({ renderScript: [2, 1, 2, 1], growHeapOnBeginWrite: true });
+  // Busy and no output must both defer readiness. Later restore returns 2 then 1.
+  const mock = makeMockWasmModule({ renderScript: [2, 3, 1, 2, 1], growHeapOnBeginWrite: true });
   const prev = {
+    ResizeObserver: globalThis.ResizeObserver,
     document: globalThis.document,
     window: globalThis.window,
     requestAnimationFrame: globalThis.requestAnimationFrame,
     cancelAnimationFrame: globalThis.cancelAnimationFrame,
     createNovaRuntime2D: globalThis.createNovaRuntime2D,
   };
+  let onResize;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { onResize = callback; }
+    observe() {}
+    disconnect() {}
+  };
   globalThis.document = dom.doc;
   globalThis.window = dom.win;
-  globalThis.requestAnimationFrame = dom.requestAnimationFrame;
+  let scheduled;
+  const firstRaf = new Promise(resolve => { scheduled = resolve; });
+  globalThis.requestAnimationFrame = cb => {
+    scheduled();
+    return dom.requestAnimationFrame(cb);
+  };
   globalThis.cancelAnimationFrame = dom.cancelAnimationFrame;
   globalThis.createNovaRuntime2D = async () => {
     dom.canvasEl.getContext('webgl2');
@@ -382,12 +497,39 @@ async function checkHostPurificationAndAsyncVfs() {
     { path: 'subpackages/sector_slow.bin', bundleId: 'sector', sizeBytes: validPayload.length, sha256: validSha },
   );
 
+  const levelConfig = JSON.parse(pack).runtime2d;
+  const scriptLevel = levelConfig.scriptLevelAssets?.at(-1);
+  const levelFetches = [], levelFiles = new Map();
+  let levelFault;
+  if (scriptLevel) {
+    assert.equal(config.scriptLevelAssetsSha256, levelConfig.scriptLevelAssetsSha256);
+    for (const item of testManifest.artifacts) {
+      if (item.path === scriptLevel.path || item.path.startsWith('subpackages/') && item.path.endsWith('.pak')) {
+        levelFiles.set(item.path, fs.readFileSync(path.join(out, item.path)));
+      }
+    }
+  }
   let releaseSlowFetch;
   const slowFetchStarted = new Promise(resolve => { releaseSlowFetch = resolve; });
   let resolveSlowBody;
   const mockFetch = async (url, init) => {
     const href = String(url);
     assert.equal(init.redirect, 'error');
+    const key = url.pathname.slice(1);
+    if (levelFiles.has(key)) {
+      levelFetches.push(key);
+      const data = Buffer.from(levelFiles.get(key));
+      if (levelFault?.path === key) {
+        if (levelFault.hang) {
+          levelFault.started(init.signal);
+          await levelFault.hang;
+        }
+        if (levelFault.missing) return new Response(null, { status: 404 });
+        if (levelFault.corrupt) data[0] ^= 1;
+        if (levelFault.overflow) return new Response(Buffer.concat([data, Buffer.of(1)]));
+      }
+      return new Response(data);
+    }
     if (href.endsWith('sector_ok.bin')) {
       return { ok: true, status: 200, arrayBuffer: async () => validPayload.buffer.slice(validPayload.byteOffset, validPayload.byteOffset + validPayload.byteLength) };
     }
@@ -412,10 +554,25 @@ async function checkHostPurificationAndAsyncVfs() {
   };
 
   try {
-    const bootRes = await host.startRuntime2D({
+    if (scriptLevel) {
+      const reject = async (manifest, config) => {
+        const result = await host.startRuntime2D({ manifest, bundle: { runtime2d: config } });
+        assert.equal(result.reason, 'script_level_assets_mismatch');
+      };
+      const changed = structuredClone(levelConfig);
+      changed.scriptLevelAssets.at(-1).levelId += 1;
+      await reject(testManifest, changed);
+      await reject(testManifest, {});
+      const cyclic = structuredClone(testManifest);
+      cyclic.subpackages[scriptLevel.subpackage].dependencies.push(scriptLevel.subpackage);
+      await reject(cyclic, levelConfig);
+      assert.equal(levelFetches.length, 0);
+    }
+    const options = {
       base: 'http://127.0.0.1:8080/',
       manifest: testManifest,
-      bundle: { runtime2d: { width: 640, height: 384 } },
+      bundle: { runtime2d: { width: 640, height: 384, scriptLevelAssets: levelConfig.scriptLevelAssets,
+        scriptLevelAssetsSha256: levelConfig.scriptLevelAssetsSha256 } },
       wasmBytes: new Uint8Array([0, 97, 115, 109]),
       scriptUtf8: '',
       rmlUtf8: '<rml/>',
@@ -427,19 +584,30 @@ async function checkHostPurificationAndAsyncVfs() {
       vfxJsonUtf8: '',
       signal: new AbortController().signal,
       fetchImpl: mockFetch,
-    });
-    assert.equal(bootRes.ok, true);
-    const api = globalThis.__novaRuntime2D;
+    };
+    await checkProjectAtlasTiles(options);
+    const boot = host.startRuntime2D(options);
+    assert.equal(await Promise.race([firstRaf.then(() => true), boot.then(() => false)]), true);
     assert.equal(typeof dom.fakeGl.__novaFboTracker, 'undefined', 'JS FBO monkey-patch must be absent');
 
     // Initial render returned 2 (backpressure), so awaitingFirstFrame must STILL block input!
-    assert.equal(api.snapshot().awaitingFirstFrame, true);
+    assert.equal(globalThis.__novaRuntime2D, undefined);
     dom.emitWin('keydown', { code: 'KeyA', key: 'a', preventDefault() {} });
     assert.equal(mock.stats.keyEvents.length, 0, 'input must stay blocked while awaiting first frame');
 
     // rAF tick while awaitingFirstFrame calls _nova_r2d_render() (NEVER advance_frame) and unlocks input!
     const advBefore = mock.stats.advanceCalls;
+    dom.flushRaf(8);
+    assert.equal(globalThis.__novaRuntime2D, undefined);
+    dom.emitWin('keydown', { code: 'KeyA', key: 'a', preventDefault() {} });
+    assert.equal(mock.stats.keyEvents.length, 0);
     dom.flushRaf(16);
+    const bootRes = await boot;
+    assert.equal(bootRes.ok, true);
+    assert.equal(bootRes.reason, 'playing');
+    assert.equal(bootRes.snapshot.frameResultCode, 1);
+    assert.equal(bootRes.snapshot.awaitingFirstFrame, false);
+    const api = globalThis.__novaRuntime2D;
     assert.equal(mock.stats.advanceCalls, advBefore, 'must NOT call advance_frame while awaiting first frame');
     assert.equal(api.snapshot().awaitingFirstFrame, false);
 
@@ -454,6 +622,16 @@ async function checkHostPurificationAndAsyncVfs() {
     assert.equal(dom.getStatusWrites(), 0, 'zero DOM writes in rAF');
     assert.equal(dom.getGlErrorCalls(), glErrBefore, 'zero glGetError in rAF');
 
+    // Physical Shift keys must reach the WASM action router independently of the modifier bits.
+    for (const [code, key, value, mask] of [
+      ['ShiftLeft', 'Shift', 160, 1], ['ShiftRight', 'Shift', 161, 1],
+      ['Minus', '-', 189, 0], ['Equal', '=', 187, 0],
+    ]) {
+      dom.emitWin('keydown', { code, key, shiftKey: Boolean(mask), preventDefault() {} });
+      assert.deepEqual(mock.stats.keyEvents.at(-1), { code: value, down: true, repeat: false, mods: mask });
+      dom.emitWin('keyup', { code, key, preventDefault() {} });
+      assert.deepEqual(mock.stats.keyEvents.at(-1), { code: value, down: false, repeat: false, mods: 0 });
+    }
     // KeyP must NOT toggle manual pause; it must forward KeyP (80) to WASM!
     dom.emitWin('keydown', { code: 'KeyP', key: 'p', shiftKey: true, preventDefault() {} });
     assert.equal(api.snapshot().paused, false, 'KeyP must not hijack pause');
@@ -477,6 +655,38 @@ async function checkHostPurificationAndAsyncVfs() {
     assert.equal(mock.stats.cancelEvents.length, 1);
     assert.equal(mock.stats.cancelEvents[0].pid, 10);
     assert.equal(mock.stats.cancelEvents[0].isTouch, true);
+    const chord = [];
+    mock.mod._nova_r2d_feed_pointer_button = (key, down, x, y, id) => {
+      chord.push([key, down, id]);
+      return 1;
+    };
+    function mouse(type, button, buttons, pointerId = 15) {
+      dom.emitCanvas(type, { pointerId, pointerType: 'mouse', clientX: 138, clientY: 152, button, buttons });
+    }
+    mouse('pointermove', -1, 3); // No capture started on this canvas.
+    mouse('pointerdown', undefined, undefined);
+    mouse('pointerdown', 0, 1);
+    mouse('pointermove', 2, 3, 16);
+    mouse('pointermove', -1, undefined);
+    mouse('pointermove', 2, 3);
+    mouse('pointermove', -1, 3);
+    mouse('pointermove', 0, 2);
+    mouse('pointerup', 2, 0);
+    assert.deepEqual(chord, [[256, 1, 15], [257, 1, 15], [256, 0, 15], [257, 0, 15]]);
+    for (const end of ['pointercancel', 'lostpointercapture', 'blur', 'pointerup']) {
+      chord.length = 0;
+      const before = mock.stats.cancelEvents.length;
+      mouse('pointerdown', 2, 2);
+      mouse('pointermove', -1, 3); // First move after a lost chord transition.
+      if (end === 'blur') {
+        dom.emitWin('blur', {});
+        dom.emitWin('focus', {});
+      } else mouse(end, 0, 0);
+      mouse('pointerup', 0, 0);
+      assert.deepEqual(chord, [[257, 1, 15], [256, 1, 15]], end);
+      assert.equal(mock.stats.cancelEvents.length, before + 1, end);
+      assert.equal(mock.stats.cancelEvents.at(-1).pid, 15);
+    }
     dom.emitCanvas('wheel', { deltaX: 1, deltaY: -2, clientX: 50, clientY: 60, preventDefault() {} });
     assert.equal(mock.stats.wheelEvents.length, 1);
 
@@ -516,8 +726,74 @@ async function checkHostPurificationAndAsyncVfs() {
     dom.emitWin('keydown', { code: 'KeyW', key: 'w', preventDefault() {} });
     assert.equal(mock.stats.keyEvents.length, keyCountBeforeLost + 1, 'input unlocked after post-restore redraw');
 
-    // A failed resize must leave the old canvas intact, block input and retry the identical observation.
+    // Dimension setters erase the frame. Checking only the final size misses
+    // a tentative write followed by a rollback to the original dimensions.
     const originalSurface = mock.mod._nova_r2d_update_surface;
+    {
+      const c = dom.canvasEl;
+      const writes = [];
+      const held = { pointerId: 28, pointerType: 'touch', button: 0, clientX: 45, clientY: 80 };
+      for (const k of ['width', 'height']) {
+        let value = c[k];
+        Object.defineProperty(c, k, { configurable: true, get: () => value,
+          set(v) { writes.push([k, v]); value = v; } });
+      }
+      const cancels = mock.stats.cancelEvents.length;
+      const touches = mock.stats.touchEvents.length;
+      const timeline = [];
+      let accept = false;
+      mock.mod._nova_r2d_update_surface = (...args) => {
+        timeline.push([c.width, c.height, mock.stats.cancelEvents.length - cancels]);
+        return accept ? originalSurface(...args) : 0;
+      };
+      dom.emitCanvas('pointerdown', held);
+      assert.throws(() => api.updateSurface(704, 400, 1), /update_surface_failed/);
+      assert.deepEqual(writes, [], 'rejected manual surface preserves the drawing buffer');
+      assert.equal(mock.stats.cancelEvents.length, cancels);
+      assert.equal(api.snapshot().awaitingFirstFrame, false);
+      dom.emitCanvas('pointerup', held);
+      assert.equal(mock.stats.touchEvents.length, touches + 2, 'manual rejection preserves active capture');
+      dom.emitCanvas('pointerdown', held);
+      c.clientHeight = 400;
+      dom.emitWin('resize', {});
+      assert.deepEqual(writes, [], 'rejected responsive surface preserves the drawing buffer');
+      assert.equal(mock.stats.cancelEvents.length, cancels);
+      assert.equal(api.snapshot().awaitingFirstFrame, true);
+      dom.emitCanvas('pointerup', held);
+      assert.equal(mock.stats.cancelEvents.length, cancels + 1, 'blocked release retires old capture');
+      assert.equal(mock.stats.touchEvents.length, touches + 3);
+      c.clientHeight = 384;
+      dom.emitWin('resize', {});
+      dom.flushRaf(51);
+      assert.equal(api.snapshot().awaitingFirstFrame, false);
+      assert.deepEqual(writes, []);
+      dom.emitCanvas('pointerdown', held);
+      accept = true;
+      api.updateSurface(704, 400, 1);
+      assert.deepEqual(timeline, [[700, 384, 0], [700, 384, 0], [700, 384, 1]]);
+      assert.deepEqual(writes, [['width', 704], ['height', 400]]);
+      assert.equal(mock.stats.cancelEvents.length, cancels + 2);
+      dom.emitCanvas('pointerup', held);
+      dom.flushRaf(52);
+      assert.equal(mock.stats.touchEvents.length, touches + 4, 'old release ignored');
+      dom.emitCanvas('pointerdown', held);
+      c.clientHeight = 385;
+      dom.emitWin('resize', {});
+      assert.deepEqual(timeline.at(-1), [704, 400, 2]);
+      assert.equal(mock.stats.cancelEvents.length, cancels + 3);
+      assert.deepEqual(writes.slice(-2), [['width', 700], ['height', 385]]);
+      dom.emitCanvas('pointerup', held);
+      c.clientHeight = 384;
+      dom.emitWin('resize', {});
+      dom.flushRaf(53);
+      assert.equal(mock.stats.touchEvents.length, touches + 5);
+      for (const k of ['width', 'height']) {
+        Object.defineProperty(c, k, { configurable: true, writable: true, value: c[k] });
+      }
+      mock.mod._nova_r2d_update_surface = originalSurface;
+    }
+
+    // A failed resize must leave the old canvas intact, block input and retry the identical observation.
     mock.mod._nova_r2d_update_surface = () => 0;
     dom.canvasEl.clientHeight = 420;
     dom.emitWin('resize', {});
@@ -529,6 +805,109 @@ async function checkHostPurificationAndAsyncVfs() {
     assert.equal(dom.canvasEl.height, 420);
     assert.equal(mock.stats.advanceCalls, advancesBeforeRetry);
     assert.equal(api.snapshot().awaitingFirstFrame, false);
+
+    // CSS safe insets must hit the same backing pixels as the touch boundary.
+    const oldRect = dom.canvasEl.getBoundingClientRect;
+    const oldStyle = globalThis.getComputedStyle;
+    const oldDpr = globalThis.devicePixelRatio;
+    let surface;
+    try {
+      const insets = { top: 30, bottom: 12.25, left: 15, right: 8.5 };
+      globalThis.getComputedStyle = () => ({
+        getPropertyValue: prop => insets[prop.slice('--nova-safe-area-'.length)] + 'px',
+      });
+      mock.mod._nova_r2d_update_surface = (...args) => { surface = args; return originalSurface(...args); };
+      dom.canvasEl.getBoundingClientRect = () => ({
+        left: 4, top: 8, width: dom.canvasEl.clientWidth, height: dom.canvasEl.clientHeight,
+      });
+      for (const [cw, ch, dpr] of [[390, 844, 2], [5000, 1000, 2], [391, 845, 1.25], [390, 5000, 2]]) {
+        globalThis.devicePixelRatio = dpr;
+        dom.canvasEl.clientWidth = cw;
+        dom.canvasEl.clientHeight = ch;
+        dom.emitWin('resize', {});
+        dom.flushRaf(80);
+        const w = Math.min(8192, Math.round(cw * dpr)), h = Math.min(8192, Math.round(ch * dpr));
+        assert.deepEqual(surface, [w, h, dpr, 30 * (h / ch), 12.25 * (h / ch), 15 * (w / cw), 8.5 * (w / cw)]);
+        const pointer = { pointerId: 25, pointerType: 'touch', clientX: 19, clientY: 38, button: 0 };
+        dom.emitCanvas('pointerdown', pointer);
+        const boundary = mock.stats.touchEvents.at(-1);
+        assert.deepEqual([boundary.x, boundary.y], [surface[5], surface[3]]);
+        dom.emitCanvas('pointerup', pointer);
+      }
+      api.updateSurface(780, 1000, 2, insets);
+      assert.deepEqual(surface, [780, 1000, 2, 30, 12.25, 15, 8.5]);
+      api.resize(780, 1000, 2);
+      assert.deepEqual(surface, [780, 1000, 2, 30 * 0.2, 12.25 * 0.2, 30, 17]);
+      // A borderless canvas can already sit inside its parent's safe padding.
+      // Keep explicit backing pixels stable across duplicate resize notifications.
+      const previousRoot = document.documentElement;
+      try {
+        document.documentElement = {clientWidth: 400, clientHeight: 800};
+        globalThis.devicePixelRatio = 2;
+        Object.assign(insets, {top: 60, bottom: 30, left: 20, right: 40});
+        const box = {left: 20, top: 60, width: 340, height: 710};
+        dom.canvasEl.getBoundingClientRect = () => box;
+        dom.canvasEl.clientWidth = 340;
+        dom.canvasEl.clientHeight = 710;
+        dom.emitWin('resize', {});
+        assert.deepEqual(surface, [680, 1420, 2, 0, 0, 0, 0]);
+        box.left = 10;
+        box.top = 40;
+        dom.emitWin('resize', {});
+        assert.deepEqual(surface, [680, 1420, 2, 40, 0, 20, 0]);
+        Object.assign(box, {left: 10, top: 40, width: 360, height: 740});
+        api.resize(540, 925, 1.25);
+        assert.deepEqual(surface, [540, 925, 1.25, 25, 12.5, 15, 15]);
+        dom.emitWin('resize', {});
+        assert.deepEqual(surface, [540, 925, 1.25, 25, 12.5, 15, 15]);
+        api.updateSurface(540, 925, 1.25, insets);
+        assert.deepEqual(surface, [540, 925, 1.25, 60, 30, 20, 40]);
+        // A fractional layout with a positive CSS transform must not overwrite an
+        // explicit surface or cancel pointers on duplicate observer notifications.
+        Object.assign(box, {left: 5, top: 30, width: 385.375, height: 760.25});
+        dom.canvasEl.clientWidth = 308;
+        dom.canvasEl.clientHeight = 1014;
+        const style = globalThis.getComputedStyle;
+        const layout = {width: '308.3px', height: '1013.6667px'};
+        globalThis.getComputedStyle = el => el === dom.canvasEl ? layout : style(el);
+        api.updateSurface(1000, 1300, 1.25, insets);
+        const explicit = surface;
+        onResize([{contentRect: {width: 308.3, height: 1013.6667}}]);
+        dom.emitWin('resize', {});
+        assert.equal(surface, explicit);
+        assert.deepEqual(surface, [1000, 1300, 1.25, 60, 30, 20, 40]);
+        layout.width = '309.3px';
+        dom.canvasEl.clientWidth = 309;
+        box.width += 1.25;
+        onResize([{contentRect: {width: 309.3, height: 1013.6667}}]);
+        assert.deepEqual(surface.slice(0, 3), [619, 2027, 2]);
+        const changed = surface;
+        dom.emitWin('resize', {});
+        assert.equal(surface, changed);
+        box.left = 19.75;
+        box.width = 0.5;
+        api.resize(800, 1600, 2);
+        assert.equal(surface[5], 400);
+        dom.flushRaf(88);
+        const middle = {pointerId: 25, pointerType: 'touch', clientX: 20, clientY: 60, button: 0};
+        dom.emitCanvas('pointerdown', middle);
+        assert.equal(mock.stats.touchEvents.at(-1).x, 400);
+        dom.emitCanvas('pointerup', middle);
+        globalThis.getComputedStyle = style;
+      } finally {
+        if (previousRoot === undefined) delete document.documentElement;
+        else document.documentElement = previousRoot;
+      }
+    } finally {
+      dom.canvasEl.getBoundingClientRect = oldRect;
+      dom.canvasEl.clientWidth = 700;
+      dom.canvasEl.clientHeight = 420;
+      globalThis.getComputedStyle = oldStyle;
+      globalThis.devicePixelRatio = oldDpr;
+      mock.mod._nova_r2d_update_surface = originalSurface;
+      dom.emitWin('resize', {});
+      dom.flushRaf(96);
+    }
 
     // AsyncVFS PAL §4.1.1 Producer tests:
     // World changes cancel every unresolved digest, so wait for the three independent outcomes first.
@@ -570,6 +949,128 @@ async function checkHostPurificationAndAsyncVfs() {
     await tooLarge;
     assert.equal(mock.stats.asyncFails.at(-1).err, host.ASYNC_VFS_ERR.OUT_OF_CAPACITY);
     assert.equal(mock.stats.asyncCommits.length, 1);
+
+    // Script requests have no JS loadLevelAsync promise. The PAL ticket alone
+    // owns the entire index chain and the final verified document.
+    if (scriptLevel) {
+      const rel = scriptLevel.path;
+      const owner = testManifest.subpackages[scriptLevel.subpackage];
+      const expectedPaths = [...owner.dependencies.filter(n => n !== 'bootstrap')
+        .map(n => testManifest.subpackages[n].root), owner.root, rel];
+      const dispatched = mock.stats.asyncCommits.length;
+      const run = async (id, substitute, failure) => {
+        levelFetches.length = 0;
+        levelFault = substitute;
+        const completion = mock.stats.waitForCompletion(id);
+        assert.equal(mock.mod.novaOnAsyncReadSubmit(0, 1, 0, 3, 0, id, 0, 1,
+          'res://' + rel, 0, levelFiles.get(rel).length), true);
+        await completion;
+        const prefix = substitute ? expectedPaths.slice(0, expectedPaths.indexOf(substitute.path) + 1) : expectedPaths;
+        assert.deepEqual(levelFetches, prefix);
+        if (failure) {
+          assert.equal(mock.stats.asyncCommits.length, dispatched);
+          assert.equal(mock.stats.asyncFails.at(-1).err, failure);
+          assert.equal(mock.stats.asyncFails.at(-1).ticket[5], id);
+        } else {
+          assert.equal(mock.stats.asyncCommits.length, dispatched + 1);
+          assert.deepEqual(mock.stats.asyncCommits.at(-1).bytes, levelFiles.get(rel));
+          assert.equal(mock.stats.asyncCommits.at(-1).ticket[5], id);
+        }
+      };
+      let id = 64;
+      for (const path of expectedPaths) {
+        await run(++id, { path, missing: true }, host.ASYNC_VFS_ERR.IO_ERROR);
+        await run(++id, { path, corrupt: true }, host.ASYNC_VFS_ERR.INCOMPATIBLE_CONTENT);
+        await run(++id, { path, overflow: true }, host.ASYNC_VFS_ERR.OUT_OF_CAPACITY);
+      }
+      // Make the clock deterministic. The fake fetch intentionally ignores
+      // abort, so its late success must never reach linear memory.
+      const originalTimer = globalThis.setTimeout, originalClear = globalThis.clearTimeout;
+      const deadlines = new Map();
+      globalThis.setTimeout = (fn, ms, ...args) => {
+        if (ms !== 15000) return originalTimer(fn, ms, ...args);
+        const token = {};
+        deadlines.set(token, fn);
+        return token;
+      };
+      globalThis.clearTimeout = token => {
+        if (!deadlines.delete(token)) originalClear(token);
+      };
+      const hang = async (path, world, explicit = false) => {
+        const fault = levelFault = { path };
+        const started = new Promise(resolve => { fault.started = resolve; });
+        fault.hang = new Promise(resolve => { fault.release = resolve; });
+        const ticket = [0, 1, 0, world, 0, ++id, 0, 1];
+        const submit = () => mock.mod.novaOnAsyncReadSubmit(...ticket, 'res://' + rel, 0, levelFiles.get(rel).length);
+        if (explicit) {
+          mock.mod._nova_r2d_submit_level_read = submit;
+          fault.response = api.loadLevelAsync({ path: 'res://' + rel });
+        } else assert.equal(submit(), true);
+        fault.signal = await started;
+        fault.ticket = ticket;
+        return fault;
+      };
+      try {
+        const late = [];
+        const beforeTimeout = mock.stats.asyncFails.length;
+        for (const path of expectedPaths) {
+          const fault = await hang(path, 3);
+          assert.equal(deadlines.size, 1, 'single script read deadline');
+          const completion = mock.stats.waitForCompletion(id);
+          deadlines.values().next().value();
+          await completion;
+          assert.equal(fault.signal.aborted, true);
+          assert.equal(deadlines.size, 0);
+          assert.equal(mock.stats.asyncFails.at(-1).err, host.ASYNC_VFS_ERR.IO_ERROR);
+          assert.deepEqual(mock.stats.asyncFails.at(-1).ticket, fault.ticket);
+          late.push(fault);
+        }
+        const canceled = await hang(rel, 3);
+        mock.mod.novaOnAsyncReadCancel(...canceled.ticket);
+        assert.equal(canceled.signal.aborted, true);
+        const previous = await hang(owner.root, 3);
+        api.restart();
+        assert.equal(previous.signal.aborted, true);
+        const manual = await hang(rel, 4, true);
+        assert.equal(deadlines.size, 0, 'explicit loadLevelAsync has its own contract');
+        mock.mod.novaOnAsyncReadCancel(...manual.ticket);
+        assert.equal((await manual.response).staleDropped, true);
+        const newest = await hang(rel, 4);
+        const fetchCount = levelFetches.length;
+        const retired = [canceled, previous, manual];
+        // These producers ignore AbortSignal. Reporting cancellation before
+        // their transport settles would release the PAL reservation too early.
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(mock.stats.asyncFails.length, beforeTimeout + expectedPaths.length);
+        for (const fault of retired) {
+          mock.mod.novaOnAsyncReadCancel(...fault.ticket);
+          assert.equal(mock.mod.novaOnAsyncReadSubmit(...fault.ticket, 'res://' + rel, 0, levelFiles.get(rel).length),
+            false, 'a canceled ticket remains reserved until the producer exits');
+        }
+        for (const fault of [...late, ...retired]) fault.release();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(levelFetches.length, fetchCount, 'late index must not submit the body');
+        assert.equal(mock.stats.asyncCommits.length, dispatched);
+        assert.equal(mock.stats.asyncFails.length, beforeTimeout + expectedPaths.length + retired.length);
+        for (const fault of retired) {
+          const matches = mock.stats.asyncFails.filter(x => x.ticket?.[5] === fault.ticket[5]);
+          assert.equal(matches.length, 1);
+          assert.deepEqual(matches[0].ticket, fault.ticket);
+          assert.equal(matches[0].err, host.ASYNC_VFS_ERR.CANCELED);
+        }
+        assert.equal(deadlines.size, 1);
+        assert.equal(newest.signal.aborted, false);
+        newest.release();
+        await mock.stats.waitForCompletion(id);
+        assert.equal(deadlines.size, 0);
+        assert.deepEqual(mock.stats.asyncCommits.at(-1).ticket, newest.ticket);
+        assert.deepEqual(mock.stats.asyncCommits.at(-1).bytes, levelFiles.get(rel));
+      } finally {
+        globalThis.setTimeout = originalTimer;
+        globalThis.clearTimeout = originalClear;
+        delete mock.mod._nova_r2d_submit_level_read;
+      }
+    }
 
     // TD-018: a spontaneous browser restore only fires once. No test API drives retry.
     const lose = () => {
@@ -741,6 +1242,280 @@ async function checkHostPurificationAndAsyncVfs() {
     assert.equal(mock.stats.advanceCalls, before);
     mock.mod._nova_r2d_render = originalRender;
 
+    // A lost context can be reported after a failed advance. Resume only
+    // the faulted loop, and only after redrawing the committed frame.
+    const advance = mock.mod._nova_r2d_advance_frame;
+    const afterRecovery = [];
+    const logError = console.error;
+    const errors = [];
+    const cancels = mock.stats.cancelEvents.length;
+    dom.emitCanvas('pointerdown', { pointerType: 'touch', pointerId: 37, button: 0,
+      clientX: 60, clientY: 50, preventDefault() {} });
+    const originalLastError = mock.mod._nova_r2d_last_error;
+    const frameFailure = 'frame (code=4, stage=7, position=13)';
+    const errorPtr = mock.mod._malloc(128);
+    mock.mod.stringToUTF8(frameFailure, errorPtr, 128);
+    mock.mod._nova_r2d_last_error = () => errorPtr;
+    mock.mod._nova_r2d_advance_frame = () => 0;
+    console.error = (...args) => errors.push(args);
+    try {
+      dom.flushRaf(880);
+      assert.equal(mock.stats.cancelEvents.length, cancels + 1);
+      assert.equal(mock.stats.cancelEvents.at(-1).pid, 37);
+      assert.equal(dom.statusEl.dataset.reason, 'frame_failed');
+      assert.equal(api.contextRecoveryState().lastRecoveryError, 'advance_failed:' + frameFailure);
+      mock.mod._nova_r2d_last_error = originalLastError;
+      mock.mod._free(errorPtr);
+      dom.statusEl.button.onclick();
+      assert.equal(api.contextRecoveryState().loopFaulted, false);
+      mock.mod._nova_r2d_advance_frame = () => { dom.setGlLost(true); return 0; };
+      dom.flushRaf(900);
+    } finally { console.error = logError; }
+    assert.equal(errors.length, 2);
+    assert.equal(api.contextRecoveryState().loopFaulted, true);
+    mock.mod._nova_r2d_advance_frame = dt => { afterRecovery.push(dt); return 1; };
+    mock.mod._nova_r2d_context_restored = originalRestore;
+    const codes = [2, 1];
+    mock.mod._nova_r2d_render = () => codes.shift() ?? 1;
+    lose();
+    restore();
+    dom.flushRaf(920);
+    assert.deepEqual(afterRecovery, []);
+    assert.equal(api.contextRecoveryState().loopFaulted, false);
+    dom.flushRaf(936);
+    dom.flushRaf(952);
+    assert.deepEqual(afterRecovery, [0, 0.016]);
+    api.stopLoop();
+    lose();
+    restore();
+    dom.flushRaf(968);
+    assert.deepEqual(afterRecovery, [0, 0.016], 'explicit stop survives device recovery');
+    mock.mod._nova_r2d_advance_frame = advance;
+    api.startLoop();
+
+    // A busy result may follow committed simulation work. Redraw its latest state
+    // on subsequent rAFs without closing the input gate or replaying the advance.
+    {
+      const advance = mock.mod._nova_r2d_advance_frame;
+      const beforeBusy = api.snapshot().gpuBackpressureFrames;
+      const calls = [], draws = [2, 3, 1];
+      const held = mock.stats.keyEvents.length;
+      const glErrors = dom.getGlErrorCalls();
+      mock.mod._nova_r2d_advance_frame = dt => { calls.push(dt); return calls.length === 1 ? 2 : 1; };
+      mock.mod._nova_r2d_render = () => draws.shift() ?? 1;
+      mock.stats.resetSnapshotCalls();
+      dom.resetStatusWrites();
+      dom.flushRaf(980);
+      dom.emitWin('keydown', { code: 'KeyA', key: 'a', preventDefault() {} });
+      dom.flushRaf(996);
+      dom.emitWin('keyup', { code: 'KeyA', key: 'a', preventDefault() {} });
+      dom.flushRaf(1012);
+      dom.flushRaf(1028);
+      assert.deepEqual(calls, [0], 'busy advance may already have committed the tick');
+      assert.equal(draws.length, 0);
+      assert.deepEqual(mock.stats.keyEvents.slice(held).map(e => e.down), [true, false]);
+      assert.equal(mock.stats.snapshotCalls, 0);
+      assert.equal(dom.getStatusWrites(), 0);
+      assert.equal(dom.getGlErrorCalls(), glErrors);
+      assert.equal(api.snapshot().gpuBackpressureFrames, beforeBusy + 2);
+      assert.equal(api.snapshot().awaitingFirstFrame, false);
+      dom.flushRaf(1044);
+      assert.deepEqual(calls, [0, 0.064], 'only the kernel limits elapsed wall time');
+      mock.mod._nova_r2d_render = originalRender;
+      mock.mod._nova_r2d_advance_frame = advance;
+    }
+
+    // Running and manually driven presentation share the last committed world.
+    {
+      let submitted = 0;
+      const deltas = [];
+      mock.mod._nova_r2d_advance_frame = dt => { deltas.push(dt); return 2; };
+      mock.mod._nova_r2d_render = () => { ++submitted; return 1; };
+      dom.flushRaf(1060);
+      api.setPaused(true);
+      dom.flushRaf(1076);
+      assert.deepEqual([submitted, deltas.length], [1, 1], 'pause permits redraw only');
+      api.setPaused(false);
+      dom.flushRaf(1092);
+      assert.equal(api.render().frameResultCode, 1);
+      dom.flushRaf(1108);
+      assert.deepEqual([submitted, deltas.length], [2, 3], 'explicit draw consumed the retry');
+      api.updateSurface(640, 384, 1);
+      dom.flushRaf(1124);
+      dom.flushRaf(1140);
+      assert.deepEqual([submitted, deltas.length], [3, 4], 'surface redraw consumed the retry');
+      assert.equal(deltas.at(-1), 0);
+      lose();
+      restore();
+      dom.flushRaf(1156);
+      assert.deepEqual([submitted, deltas.length], [4, 5], 'new device supersedes busy frame');
+      assert.equal(deltas.at(-1), 0);
+      api.stopLoop();
+      mock.mod._nova_r2d_advance_frame = dt => { deltas.push(dt); return 1; };
+      assert.equal(api.advanceFrame(0.125).frameResultCode, 1);
+      assert.equal(deltas.at(-1), 0.125);
+      api.startLoop();
+      dom.flushRaf(1172);
+      assert.deepEqual([submitted, deltas.length], [4, 7], 'explicit advance supersedes busy frame');
+      mock.mod._nova_r2d_advance_frame = () => 2;
+      dom.flushRaf(1188);
+      mock.mod._nova_r2d_render = () => 0;
+      console.error = (...args) => errors.push(args);
+      try { dom.flushRaf(1204); } finally { console.error = logError; }
+      assert.equal(api.contextRecoveryState().loopFaulted, true);
+      assert.match(api.contextRecoveryState().lastRecoveryError, /^render_failed:/);
+      mock.mod._nova_r2d_render = originalRender;
+      mock.mod._nova_r2d_advance_frame = advance;
+      dom.statusEl.button.onclick();
+      assert.equal(api.contextRecoveryState().loopFaulted, false);
+    }
+
+    // A deadline alone would fault a throttled tab. Frames alone would
+    // reject short GPU stalls. Count only a contiguous foreground wait.
+    {
+      const draws = [];
+      let result = 2;
+      mock.mod._nova_r2d_advance_frame = () => 2;
+      mock.mod._nova_r2d_render = () => { draws.push(result); return result; };
+      const start = api.snapshot().gpuBackpressureFrames;
+      mock.stats.resetSnapshotCalls();
+      dom.resetStatusWrites();
+      const glBeforeWait = dom.getGlErrorCalls();
+      for (let t = 1300; t < 1500; t += 10) dom.flushRaf(t);
+      assert.equal(draws.length, 19);
+      assert.equal(mock.stats.snapshotCalls, 0);
+      assert.equal(dom.getStatusWrites(), 0);
+      assert.equal(dom.getGlErrorCalls(), glBeforeWait);
+      dom.emitWin('blur', {});
+      dom.flushRaf(6500);
+      dom.emitWin('focus', {});
+      dom.flushRaf(6600);
+      dom.flushRaf(12000);
+      assert.equal(api.contextRecoveryState().loopFaulted, false, 'few throttled callbacks');
+      result = 1;
+      dom.flushRaf(12010);
+      assert.equal(api.snapshot().gpuBackpressureFrames, start + 22);
+      dom.flushRaf(12020);
+      result = 2;
+      for (let i = 1; i <= 6; ++i) dom.flushRaf(12020 + i * 10);
+      api.resize(640, 384);
+      dom.flushRaf(18000);
+      assert.equal(api.contextRecoveryState().loopFaulted, false, 'new surface');
+      for (let i = 1; i <= 6; ++i) dom.flushRaf(18000 + i * 10);
+      lose();
+      restore();
+      dom.flushRaf(24100);
+      assert.equal(api.contextRecoveryState().firstFrameRedrawFailed, false, 'new device');
+      result = 1;
+      dom.flushRaf(24110);
+      dom.flushRaf(24200);
+      result = 2;
+      for (let i = 1; i <= 6; ++i) dom.flushRaf(24200 + i * 500);
+      assert.equal(api.contextRecoveryState().loopFaulted, false);
+      console.error = (...args) => errors.push(args);
+      try { dom.flushRaf(29200); } finally { console.error = logError; }
+      assert.equal(api.contextRecoveryState().lastRecoveryError, 'frame_backpressure_timeout');
+      assert.equal(dom.statusEl.dataset.reason, 'frame_failed');
+      const cutoff = draws.length;
+      dom.flushRaf(35000);
+      assert.equal(draws.length, cutoff, 'fault stops automatic redrawing');
+      result = 1;
+      dom.statusEl.button.onclick();
+      assert.equal(api.contextRecoveryState().loopFaulted, false);
+      dom.flushRaf(36000);
+      const beforeNoOutput = api.snapshot().gpuBackpressureFrames;
+      result = 3;
+      console.error = (...args) => errors.push(args);
+      try {
+        for (let i = 1; i <= 7; ++i) dom.flushRaf(36000 + i * 1000);
+      } finally { console.error = logError; }
+      assert.equal(api.snapshot().gpuBackpressureFrames, beforeNoOutput);
+      assert.equal(api.contextRecoveryState().lastRecoveryError, 'frame_no_output_timeout');
+      mock.mod._nova_r2d_render = originalRender;
+      mock.mod._nova_r2d_advance_frame = advance;
+      dom.statusEl.button.onclick();
+      assert.equal(api.contextRecoveryState().loopFaulted, false);
+    }
+
+    // A continuously rejected automatic layout cannot leave the old frame
+    // silently swallowing input for an unbounded number of visible callbacks.
+    {
+      const surface = mock.mod._nova_r2d_update_surface;
+      const width = dom.canvasEl.width;
+      const height = dom.canvasEl.height;
+      const before = mock.stats.advanceCalls;
+      const original = dom.canvasEl.clientHeight;
+      let calls = 0;
+      mock.mod._nova_r2d_update_surface = () => { ++calls; return 0; };
+      dom.canvasEl.clientHeight = original + 11;
+      dom.emitWin('resize', {});
+      dom.flushRaf(50000);
+      dom.flushRaf(58000);
+      assert.equal(api.contextRecoveryState().lastRecoveryError, '', 'throttled callbacks alone are insufficient');
+      dom.emitWin('blur', {});
+      dom.flushRaf(60000);
+      dom.emitWin('focus', {});
+      for (let i=0; i<10; ++i) dom.flushRaf(65000+i*10);
+      assert.equal(api.contextRecoveryState().lastRecoveryError, '', 'background must reset the wait');
+      dom.flushRaf(70000);
+      assert.equal(api.contextRecoveryState().lastRecoveryError, 'surface_update_timeout');
+      assert.equal(api.contextRecoveryState().retryAvailable, true);
+      assert.equal(api.feedKey(65, true), false);
+      assert.equal(dom.canvasEl.width, width);
+      assert.equal(dom.canvasEl.height, height);
+      assert.equal(mock.stats.advanceCalls, before);
+      const atTimeout = calls;
+      for (let i=1; i<30; ++i) dom.flushRaf(70000+i*10);
+      assert.equal(calls, atTimeout, 'pending failure must not re-enter WASM every frame');
+      api.retryContextRecovery();
+      assert.equal(calls, atTimeout+1, 'one explicit retry');
+      assert.equal(api.contextRecoveryState().retryAvailable, true, 'still actionable after a rejected retry');
+      assert.equal(api.snapshot().awaitingFirstFrame, true, 'failure cannot unlock input');
+      mock.mod._nova_r2d_update_surface = surface;
+      dom.canvasEl.clientHeight = original;
+      dom.emitWin('resize', {});
+      dom.flushRaf(70500);
+      assert.equal(api.snapshot().awaitingFirstFrame, false, 'withdrawn invalid layout resumes without a click');
+      assert.equal(api.contextRecoveryState().lastRecoveryError, '');
+      assert.equal(api.contextRecoveryState().retryAvailable, false);
+      assert.equal(mock.stats.advanceCalls, before, 'only a confirmed redraw may open input');
+      // The physical surface can become valid again without another observer notification.
+      const stall = (start, size) => {
+        mock.mod._nova_r2d_update_surface = () => { ++calls; return 0; };
+        dom.canvasEl.clientHeight = size;
+        dom.emitWin('resize', {});
+        for (let i=0;i<7;++i) dom.flushRaf(start+i*50);
+        assert.equal(api.contextRecoveryState().retryAvailable, false);
+        dom.flushRaf(start+5000);
+        assert.equal(api.contextRecoveryState().retryAvailable, true);
+        assert.equal(api.contextRecoveryState().lastRecoveryError, 'surface_update_timeout');
+        assert.equal(api.contextRecoveryState().consecutiveRecoveryFailures, 0);
+        mock.mod._nova_r2d_update_surface = surface;
+      };
+      stall(80000, original+18);
+      dom.flushRaf(85999);
+      assert.equal(api.snapshot().awaitingFirstFrame, true);
+      dom.flushRaf(86000);
+      assert.equal(api.snapshot().awaitingFirstFrame, false);
+      assert.equal(api.contextRecoveryState().retryAvailable, false);
+      assert.equal(mock.stats.advanceCalls, before);
+      stall(90000, original+19);
+      api.updateSurface(777, 393, 1.2);
+      dom.flushRaf(95010);
+      assert.equal(dom.canvasEl.width, 777);
+      assert.equal(api.contextRecoveryState().retryAvailable, false);
+      assert.equal(api.snapshot().awaitingFirstFrame, false);
+      assert.equal(mock.stats.advanceCalls, before);
+      stall(100000, original+20);
+      assert.equal(api.retryContextRecovery().ok, true);
+      assert.equal(api.contextRecoveryState().retryAvailable, false);
+      assert.equal(api.snapshot().awaitingFirstFrame, false);
+      assert.equal(mock.stats.advanceCalls, before);
+      dom.canvasEl.clientHeight = original;
+      dom.emitWin('resize', {});
+      dom.flushRaf(106000);
+    }
+
     // TD-018: shutdown cancels pending controls and rejects host retryContextRecovery.
     mock.mod._nova_r2d_context_restored = () => { ++attempts; return 0; };
     lose();
@@ -756,6 +1531,8 @@ async function checkHostPurificationAndAsyncVfs() {
 
   } finally {
     globalThis.__novaRuntime2D?.shutdown();
+    if (prev.ResizeObserver === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prev.ResizeObserver;
     globalThis.document = prev.document;
     globalThis.window = prev.window;
     globalThis.requestAnimationFrame = prev.requestAnimationFrame;
@@ -826,6 +1603,7 @@ async function check() {
       'template package must not ship fake wasm stub');
   }
   await expectFailure('runtime_unavailable');
+  require('./ime.cjs')(host);
   await checkHostPurificationAndAsyncVfs();
   console.log(config.profile, 'Web package integrity, host purification, and AsyncVFS checks passed');
 }

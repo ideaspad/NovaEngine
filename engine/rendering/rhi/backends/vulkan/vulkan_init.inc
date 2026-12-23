@@ -263,6 +263,7 @@ Result<void> VulkanDevice::Impl::Init(void* window, bool validation) {
     const char* required[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME};
     Array<VkQueueFamilyProperties> families(owner.m_allocator);
     Array<VkSurfaceFormatKHR> formats(owner.m_allocator);
+    const Feature initialFeatures = owner.m_caps.features;
     for (u32 i = 0; i < startup.adapterCount; ++i) {
         const VkPhysicalDevice candidate = devices[i];
         VkPhysicalDeviceProperties info{};
@@ -425,6 +426,18 @@ Result<void> VulkanDevice::Impl::Init(void* window, bool validation) {
             family = adapter.family;
             log.atom = info.limits.nonCoherentAtomSize;
             memcpy(log.adapter, info.deviceName, sizeof(log.adapter));
+            // The burst pipeline uses this same graphics queue, one SSBO
+            // visible to compute and vertex, and 64 threads per workgroup.
+            // Never infer support from API version or another queue family.
+            const auto& limits = info.limits;
+            owner.m_caps.features = initialFeatures; // A higher-ranked candidate can replace an earlier GPU.
+            if (family < families.Size() && (families.Data()[family].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+                limits.maxComputeWorkGroupInvocations >= 64 && limits.maxComputeWorkGroupSize[0] >= 64 &&
+                limits.maxComputeWorkGroupCount[0] >= 64 && limits.maxStorageBufferRange >= 4096u * 32u &&
+                limits.maxPerStageDescriptorStorageBuffers && limits.maxDescriptorSetStorageBuffers &&
+                limits.maxPushConstantsSize >= 60) {
+                owner.m_caps.features = owner.m_caps.features | Feature::Compute | Feature::StorageBuffer;
+            }
             owner.m_caps.limits.maxTextureDimension2D = info.limits.maxImageDimension2D;
             owner.m_caps.limits.maxVertexBuffers = info.limits.maxVertexInputBindings > 8u ? 8u : info.limits.maxVertexInputBindings;
             owner.m_caps.limits.maxVertexAttributes = info.limits.maxVertexInputAttributes;

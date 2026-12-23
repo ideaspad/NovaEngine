@@ -2,6 +2,7 @@
 
 #include "device/device_base.hpp"
 #include "vulkan_requirements.hpp"
+#include "vulkan_vfx.hpp"
 
 namespace nova::rhi {
 
@@ -37,6 +38,9 @@ public:
     // One window per device. Failure leaves the device unusable. Construct anew to recover.
     [[nodiscard]] Result<void> Open(void* window, ISurface& surface, VulkanDiagnostics& diagnostics,
                                     bool validation = true, u32 descriptorCapacity = 64);
+    [[nodiscard]] ShaderCacheIdentity GetShaderCacheIdentity() const noexcept override {
+        return IsLost() ? ShaderCacheIdentity{} : m_shaderIdentity;
+    }
     [[nodiscard]] Result<BufferHandle> CreateBuffer(const BufferDesc& desc) override;
     [[nodiscard]] Result<TextureHandle> CreateTexture(const TextureDesc& desc) override;
     [[nodiscard]] Result<SamplerHandle> CreateSampler(const SamplerDesc& desc) override;
@@ -51,6 +55,18 @@ public:
     [[nodiscard]] Result<void> DestroyTextureView(TextureViewHandle view) override;
     [[nodiscard]] Result<void> WriteBuffer(BufferHandle buffer, u64 offset, Span<const u8> data) override;
     [[nodiscard]] Result<SwapchainImage> AcquireNextImage(SwapchainHandle swapchain) override;
+    // Android event loop only. False means poll again on the next callback.
+    // Keep image unchanged between retries, including a held image waiting for its present fence.
+    [[nodiscard]] Result<bool> TryAcquireNextImage(SwapchainHandle swapchain, SwapchainImage& image);
+    [[nodiscard]] Result<bool> TryReconfigureSwapchain(SwapchainHandle swapchain, u32 width, u32 height);
+    // A successful prepare leases a same-device output through RetireLiveVfx.
+    [[nodiscard]] Result<void> PrepareLiveVfx(const VulkanVfxDesc& desc) noexcept;
+    [[nodiscard]] Result<TextureHandle> DispatchLiveVfx(const VulkanVfxDesc& desc) noexcept;
+    void RetireLiveVfx(u64 instanceId, u32 playGeneration) noexcept;
+#if defined(NOVA_LIVE_VFX_PROBE)
+    [[nodiscard]] Result<void> ReadLiveVfxHistory(const VulkanVfxDesc&, VulkanTrailPage&) noexcept;
+    void RejectNextHistorySubmit() noexcept;
+#endif
     [[nodiscard]] Result<void> Present(SwapchainHandle swapchain, const SwapchainImage& image,
                                        SubmissionToken token) override;
     [[nodiscard]] Result<void> ReconfigureSwapchain(SwapchainHandle swapchain, u32 width, u32 height) override;
@@ -65,7 +81,11 @@ private:
     friend struct VulkanProbe;
     struct Impl;
     bool m_frontEndReady = false;
+    char m_driverVersion[11]{};
+    ShaderCacheIdentity m_shaderIdentity{};
     Impl* m_impl = nullptr;
+    [[nodiscard]] Result<SwapchainImage> AcquireWithTimeout(SwapchainHandle swapchain, u64 timeoutNs);
+    [[nodiscard]] Result<void> ReconfigureReady(SwapchainHandle swapchain, u32 width, u32 height, bool wait);
     void OnDeviceLostMarked(ErrorCode reason) noexcept override;
     void OnBackendDestroy(ResourceKind kind, u64 raw, u64 id) noexcept override;
     template <class HandleType, class Build>

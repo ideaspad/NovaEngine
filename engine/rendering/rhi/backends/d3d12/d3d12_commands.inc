@@ -83,6 +83,10 @@ Result<void> D3D12Device::OnBackendPreflightFrame(const FramePreflightRequest& r
     }
     return Ok();
 }
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+#include "d3d12_timestamps.inc"
+#endif
+
 Result<SubmissionToken> D3D12Device::Submit(const CommandBuffer& commands) {
     Poll();
     SubmissionToken token{};
@@ -146,17 +150,39 @@ Result<SubmissionToken> D3D12Device::Submit(const CommandBuffer& commands) {
         f.cursor += Align(n.modified, 512);
     }
     bool output = false;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    if (!p.timestampAttempted) {
+        p.timestampAttempted = true;
+        (void)EnsureTimestamps(p.dev, p.queue, p.timestampHeap, p.timestampReadback, p.timestampFrequency);
+    }
+    const u32 timestampSlot = static_cast<u32>(&f - p.frames);
+    if (p.timestampHeap) {
+        f.list->EndQuery(p.timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2u * timestampSlot);
+    }
+#endif
     r = p.Record(f, commands, output);
     if (r.IsErr()) {
         (void)f.list->Close();
         return Result<SubmissionToken>::Failure(r.GetError());
     }
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    if (p.timestampHeap) {
+        f.list->EndQuery(p.timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2u * timestampSlot + 1u);
+        f.list->ResolveQueryData(p.timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP, 2u * timestampSlot, 2u,
+                                 p.timestampReadback, timestampSlot * kTimestampPairBytes);
+    }
+#endif
     r = p.Send(f, token.value);
     if (r.IsErr()) {
         if (IsLost())
             MarkPartialExecutionFailure(commands, commands.CommandCount());
         return Result<SubmissionToken>::Failure(r.GetError());
     }
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    if (p.timestampHeap) {
+        f.timedToken = token;
+    }
+#endif
     for (auto& n : p.objects) {
         if (!n.resource)
             continue;
@@ -245,6 +271,10 @@ Result<void> D3D12Device::Impl::Send(Frame& f, u64 token) {
         return Status(hr, "queue signal");
     }
     f.fence = serial;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    // Other direct work (readback, Compute) also recycles these slots.
+    f.timedToken = {};
+#endif
     if (token)
         signals[&f - frames] = {serial, token};
     return Ok();
@@ -399,7 +429,7 @@ Result<void> D3D12Device::Impl::Record(Frame& f, const CommandBuffer& commands, 
                     handles[i] = rtv.Cpu(static_cast<u32>(n - objects));
                     Transition(f, *n, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if (c.loadOp == LoadOp::Clear)
-                        cmd->ClearRenderTargetView(handles[i], &c.clearValue.r, 0, nullptr);
+                        f.ClearTarget(*n, handles[i], &c.clearValue.r);
                 }
                 if (a->hasDepth) {
                     auto& d = a->depthAttachment;

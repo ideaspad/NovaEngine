@@ -598,6 +598,9 @@ def validate_runtime2d_report(
             or header_iso.get("compiler") != "em++"):
         errors.append(f"headerIsolation failed: {header_iso}")
     wasm = section("wasmTests")
+    cases = runpy.run_path(str(REPO_ROOT / "ci/runtime2d_cases.py"))
+    errors.extend(cases["check_cases"](wasm.get("childPrograms"), log_text))
+    errors.extend(cases["check_suites"](wasm.get("inProcessCases"), wasm.get("suites"), log_text))
     tail = wasm.get("outputTail")
     if (wasm.get("status") != "PASS" or type(wasm.get("suites")) is not int
             or wasm.get("suites") < RUNTIME2D_SUITES

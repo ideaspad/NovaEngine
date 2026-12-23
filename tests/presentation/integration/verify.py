@@ -33,6 +33,9 @@ from nova_builder.manifest import validate_manifest
 from nova_builder.pipeline import PipelineError, run_export_pipeline
 from nova_builder import prewarm_v2 as prewarm
 
+# Only the isolated vendor implementation may include official Spine headers.
+SPINE_VENDOR_INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"][ \t]*spine[/\\]', re.I | re.M)
+
 STL_FORBIDDEN_RE = re.compile(
     r"(?:#\s*include\s*<\s*(?:vector|string|string_view|map|unordered_map|set|unordered_set|"
     r"list|deque|queue|stack|memory|functional|algorithm|iterator|iostream|sstream|fstream|"
@@ -146,13 +149,30 @@ def check_zero_stl() -> dict[str, Any]:
         REPO_ROOT / "engine/runtime_2d/runtime_app_internal.hpp",
         REPO_ROOT / "engine/runtime_2d/runtime_app_ui_assets.cpp",
         REPO_ROOT / "engine/runtime_2d/runtime_app_sim.cpp",
+        REPO_ROOT / "engine/runtime_2d/runtime_script_world.cpp",
+        REPO_ROOT / "engine/runtime_2d/runtime_presentation_commands.cpp",
+        REPO_ROOT / "engine/runtime_2d/runtime_ui_transaction.cpp",
+        REPO_ROOT / "engine/runtime_2d/runtime_vfx_transaction.cpp",
+        REPO_ROOT / "engine/runtime_2d/runtime_project_textures.cpp",
+        REPO_ROOT / "engine/runtime_2d/runtime_transform.hpp",
         REPO_ROOT / "engine/runtime_2d/runtime_app_render.cpp",
+        REPO_ROOT / "engine/runtime_2d/presentation/spine/runtime_spine.hpp",
+        REPO_ROOT / "engine/runtime_2d/presentation/spine/runtime_spine.cpp",
+        REPO_ROOT / "engine/runtime_2d/presentation/spine/runtime_spine_host.hpp",
+        REPO_ROOT / "engine/runtime_2d/presentation/spine/runtime_spine_layers.inl",
+        REPO_ROOT / "engine/bridges/spine_2d/spine_2d_p03_adapter.hpp",
+        REPO_ROOT / "engine/bridges/spine_2d/spine_2d_private_adapter.hpp",
+        REPO_ROOT / "engine/extension/spine/spine_private_bridge.hpp",
+        REPO_ROOT / "tests/presentation/integration/runtime_spine_fixture.hpp",
+        REPO_ROOT / "tests/presentation/integration/test_runtime_spine.cpp",
+        REPO_ROOT / "tests/presentation/integration/test_runtime_spine_app.cpp",
     ]
     violations: list[dict[str, Any]] = []
     for path in targets:
         text = path.read_text(encoding="utf-8")
-        for m in STL_FORBIDDEN_RE.finditer(text):
-            violations.append({"file": path.relative_to(REPO_ROOT).as_posix(), "match": m.group(0)})
+        for forbidden in (STL_FORBIDDEN_RE, SPINE_VENDOR_INCLUDE_RE):
+            for m in forbidden.finditer(text):
+                violations.append({"file": path.relative_to(REPO_ROOT).as_posix(), "match": m.group(0)})
     return {"status": "PASS" if not violations else "FAIL", "checkedFiles": len(targets), "violations": violations}
 
 
@@ -272,28 +292,40 @@ def run_v00_exports(out_dir: Path) -> dict[str, Any]:
     assert pres_cat.get("catalogBytes") == 32
     assert pres_cat.get("catalogSha256") == "a59dd15094e5085e1ab7aefb492ddc9f8c18be2b76d53a441b002f980e2dcfd7", pres_cat
 
-    # 2. Single-node & 4-node (ab00000000000001) projects from P00 frozen fixtures.
+    # 2. P00 schema-2 sources are legal JSON dependencies. The Effect cooker exercises
+    # their compiled catalog paths separately. Neither is a schema-1 startup emitter.
+    def check_effect_dependency(project: Path, dest: Path, rel: str) -> None:
+        result = run_export_pipeline(project_dir=project, target="web", profile="release-2d-web-source",
+                                     out_dir=dest, templates_root=templates_root)
+        assert result["ok"] and validate_manifest(dest / "build-manifest.json")["ok"]
+        boot = json.loads((dest / "content/bootstrap.pak").read_text(encoding="utf-8"))
+        assets = boot["deliveryAssets"]
+        assert "vfxJson" not in assets
+        source = (project / rel).read_bytes()
+        assert assets[f"json:{rel}"] == {"path": f"content/{rel}", "sizeBytes": len(source),
+                                       "sha256": hashlib.sha256(source).hexdigest()}
+        assert (dest / "content" / rel).read_bytes() == source
+        before = _snapshot_tree(dest)
+        cfg = project / "nova.project.json"
+        original = cfg.read_bytes()
+        try:
+            cfg.write_text(json.dumps({**json.loads(original), "vfxJson": rel}), encoding="utf-8", newline="\n")
+            run_export_pipeline(project_dir=project, target="web", profile="release-2d-web-source",
+                                out_dir=dest, templates_root=templates_root)
+            raise AssertionError(f"Expected schema 2 in vfxJson to fail: {rel}")
+        except PipelineError as exc:
+            assert exc.code == "invalid_runtime2d_assets" and "schema 1 emitter" in str(exc), str(exc)
+        finally:
+            cfg.write_bytes(original)
+        assert _snapshot_tree(dest) == before, "Misplaced effect changed the prior package"
+
     single_json = (contracts_dir / "effect_single_node_v2.json").read_text(encoding="utf-8")
     four_json = (contracts_dir / "effect_four_node_v2.json").read_text(encoding="utf-8")
-    proj_single = _make_base_project(
-        work / "proj_single",
-        overrides={"vfxJson": "data/effect_single.json"},
-        extra_files={"data/effect_single.json": single_json},
-    )
-    out_single = work / "out_single"
-    rs = run_export_pipeline(project_dir=proj_single, target="web", profile="release-2d-web-source",
-                             out_dir=out_single, templates_root=templates_root)
-    assert rs["ok"] and validate_manifest(out_single / "build-manifest.json")["ok"]
-
-    proj_four = _make_base_project(
-        work / "proj_four",
-        overrides={"vfxJson": "data/effect_four.json"},
-        extra_files={"data/effect_four.json": four_json},
-    )
+    proj_single = _make_base_project(work / "proj_single", extra_files={"data/effect_single.json": single_json})
+    proj_four = _make_base_project(work / "proj_four", extra_files={"data/effect_four.json": four_json})
     out_four = work / "out_four"
-    rf = run_export_pipeline(project_dir=proj_four, target="web", profile="release-2d-web-source",
-                             out_dir=out_four, templates_root=templates_root)
-    assert rf["ok"] and validate_manifest(out_four / "build-manifest.json")["ok"]
+    check_effect_dependency(proj_single, work / "out_single", "data/effect_single.json")
+    check_effect_dependency(proj_four, out_four, "data/effect_four.json")
 
     # 3. Bad dependency (missing last dependency) -> rejected fail-closed; restore & rebuild succeeds!
     (proj_four / "data/effect_four.json").unlink()
@@ -332,6 +364,7 @@ def run_v00_exports(out_dir: Path) -> dict[str, Any]:
         "emptyDeterministicMatch": True,
         "singleNodeOk": True,
         "fourNodeOk": True,
+        "misplacedSchema2Rejected": 2,
         "badDepRejectedCode": bad_dep_code,
         "badDepRecoveryOk": True,
         "retiredAnimRejectedCode": ret_code,
@@ -474,7 +507,8 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
         "if errorlevel 1 exit /b 3",
     ])
     build_bat.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
-    bproc = subprocess.run(["cmd.exe", "/d", "/c", str(build_bat)], capture_output=True, text=True, check=False)
+    bproc = subprocess.run(["cmd.exe", "/d", "/c", str(build_bat)], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", check=False)
     if bproc.returncode != 0:
         return {
             "status": "FAIL",
@@ -508,6 +542,12 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
 
     contracts_dir = REPO_ROOT / "tests/presentation/contracts/fixtures"
     four_json = (contracts_dir / "effect_four_node_v2.json").read_text(encoding="utf-8")
+    # TD-029 keeps the original 120 Hz fixture. A second, longer 60 Hz
+    # play is still live at 1 s, and can run beside it in the same catalog.
+    slow = json.loads(four_json)
+    slow["assetGuid"] = "ab00000000000002"
+    slow["stepHz"] = 60
+    slow["emitters"][0]["lifetime"] = 1.5
     mat_add = json.dumps({
         "schema": 1, "asset": "ab00000000000101", "materialId": "vfx.add",
         "passId": "add.quad", "blend": "Additive", "fields": [],
@@ -524,6 +564,7 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
         "assets/mat_add.mat.json": mat_add,
         "assets/mat_pma.mat.json": mat_pma,
         "assets/slash.effect.json": four_json,
+        "assets/slash_60.effect.json": json.dumps(slow, separators=(",", ":")),
     }
     for rel, raw in files_to_stage.items():
         dst = src_npac / rel
@@ -541,6 +582,7 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
         {"path": "assets/mat_add.mat.json", "kind": "Material", "guid": "ab00000000000101"},
         {"path": "assets/mat_pma.mat.json", "kind": "Material", "guid": "ab00000000000102"},
         {"path": "assets/slash.effect.json", "kind": "Effect", "guid": "ab00000000000001"},
+        {"path": "assets/slash_60.effect.json", "kind": "Effect", "guid": "ab00000000000002"},
     ]
     reg_file = work / "register_batch.json"
     reg_file.write_text(json.dumps(reg_specs, sort_keys=True, separators=(",", ":")), encoding="utf-8")
@@ -571,12 +613,42 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
     if not cat_path.is_file() or not pay_path.is_file():
         return {"status": "FAIL", "step": "locate_npac", "catalogExists": cat_path.is_file(), "payloadExists": pay_path.is_file()}
 
+    mixed = work / "mixed"
+    mixed.mkdir()
+    mixed_args = list(r_cook.args)
+    mixed_args[mixed_args.index("--output") + 1] = str(mixed)
+    mixed_args.extend(["--root", slow["assetGuid"]])
+    mixed_cook = subprocess.run(mixed_args, cwd=str(work), env=env, capture_output=True, text=True, check=False)
+    if mixed_cook.returncode:
+        return {"status": "FAIL", "step": "baker_cook_mixed", "output": (mixed_cook.stdout + mixed_cook.stderr)[-4000:]}
+
+    # This extra pair belongs only to this entry point. Keep the original and mixed
+    # fixtures unchanged so other callers can continue running with 0, 2 or 4 arguments.
+    debt_source = work / "debt_source"
+    shutil.copytree(src_npac, debt_source)
+    long_effect = json.loads(four_json)
+    long_effect["emitters"][0]["lifetime"] = 30.0
+    (debt_source / "assets/slash.effect.json").write_text(
+        json.dumps(long_effect, separators=(",", ":")), encoding="utf-8", newline="\n"
+    )
+    debt = work / "debt"
+    debt.mkdir()
+    debt_args = list(r_cook.args)
+    debt_args[debt_args.index("cook-presentation") + 1] = str(debt_source)
+    debt_args[debt_args.index("--output") + 1] = str(debt)
+    debt_args[debt_args.index("--cache") + 1] = str(work / "debt_cache")
+    debt_cook = subprocess.run(debt_args, cwd=str(work), env=env, capture_output=True, text=True, check=False)
+    if debt_cook.returncode:
+        return {"status": "FAIL", "step": "baker_cook_debt", "output": (debt_cook.stdout + debt_cook.stderr)[-4000:]}
+
     # 3. Execute live Runtime2DApp + RmlUi <nova-view> + cooked 4-node NEF1 E2E binary!
     eproc = subprocess.run(
-        [str(e2e_exe), str(cat_path), str(pay_path)],
+        [str(e2e_exe), str(cat_path), str(pay_path), str(mixed / "catalog.npac"), str(mixed / "payloads.nbl"),
+         str(debt / "catalog.npac"), str(debt / "payloads.nbl")],
         cwd=str(work), capture_output=True, text=True, check=False,
     )
-    if eproc.returncode != 0 or "PASS nova_p23_live_runtime_e2e" not in eproc.stdout:
+    if (eproc.returncode != 0 or "PASS nova_p23_live_runtime_e2e" not in eproc.stdout
+            or eproc.stdout.count("P23 exact frame=1024 ") != 1):
         return {
             "status": "FAIL",
             "step": "live_e2e_run",

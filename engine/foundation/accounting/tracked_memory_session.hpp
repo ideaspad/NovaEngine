@@ -8,7 +8,7 @@ namespace nova {
 // No per-block metadata. Forward the original pointer, size and alignment.
 // Only Released and ReleasedUnaccounted consume a caller's ownership.
 enum class TrackedRelease : uint8_t { Rejected, Released, ReleasedUnaccounted };
-enum class MemoryFault : uint8_t { None, RegistrationRejected, RollbackRejected, DebitRejected };
+enum class MemoryFault : uint8_t { None, RegistrationRejected, RollbackRejected, DebitRejected, OwnerReleaseRejected };
 
 struct MemoryFaultEvent {
     MemoryFault kind = MemoryFault::None;
@@ -49,6 +49,70 @@ struct TrackedMemorySnapshot {
         return id < domainCount && id < MemoryAccounting::kMaxDomains &&
                (trust.invalidDomains & (UINT32_C(1) << id)) == 0;
     }
+
+    // These values remain useful for diagnostics after a fault. Consumers must
+    // propagate trust, since a frozen value is not a live budget observation.
+    [[nodiscard]] const MemoryGlobalStats& ReportGlobal() const noexcept {
+        return trust.GlobalTrusted() ? global : trust.lastTrustedGlobal;
+    }
+    [[nodiscard]] const MemoryDomainStats& ReportDomain(MemoryDomainId id) const noexcept {
+        // As with domains[], the caller supplies an existing domain.
+        return DomainTrusted(id) ? domains[id] : trust.lastTrustedDomains[id];
+    }
+};
+
+// This queue only holds raw storage. Objects have already been destroyed.
+// Rejected blocks themselves hold the links, including during OOM. No header,
+// fallback allocation or finite retry table is needed on the owner path.
+class TrackedOwnerBacklog {
+public:
+    TrackedOwnerBacklog() noexcept = default;
+    TrackedOwnerBacklog(const TrackedOwnerBacklog&) = delete;
+    TrackedOwnerBacklog& operator=(const TrackedOwnerBacklog&) = delete;
+
+    [[nodiscard]] bool Empty() const noexcept { return m_head == nullptr; }
+
+    // Only for destruction-time rejects after the ledger has gone away.
+    [[nodiscard]] bool DrainDetached(AllocatorContext parent) noexcept {
+        if (m_draining) {
+            return false;
+        }
+        m_draining = true;
+        while (m_head != nullptr) {
+            Link link{};
+            memcpy(&link, m_head, sizeof(link));
+            if (!parent.DeallocateRaw(m_head, Reserved(link.bytes), link.alignment)) {
+                m_draining = false;
+                return false;
+            }
+            m_head = link.next;
+        }
+        m_draining = false;
+        return true;
+    }
+
+private:
+    friend class TrackedMemorySession;
+    struct Link {
+        void* next;
+        size_t bytes;
+        size_t alignment;
+        MemoryDomainId domain;
+    };
+
+    static constexpr size_t Reserved(size_t bytes) noexcept {
+        return bytes < sizeof(Link) ? sizeof(Link) : bytes;
+    }
+
+    void Push(void* ptr, size_t bytes, size_t alignment, MemoryDomainId domain) noexcept {
+        const Link link{m_head, bytes, alignment, domain};
+        // An owner may have requested only byte alignment.
+        memcpy(ptr, &link, sizeof(link));
+        m_head = ptr;
+    }
+
+    void* m_head = nullptr;
+    bool m_draining = false;
 };
 
 // Bind exactly once per ledger after domain creation. The ledger and parent
@@ -66,9 +130,55 @@ public:
 
     [[nodiscard]] void* Allocate(MemoryDomainId domain, size_t bytes, size_t alignment,
                                  uint64_t monotonicNs) noexcept {
+        return AllocateImpl(domain, bytes, bytes, alignment, monotonicNs);
+    }
+
+    // Paired with ReleaseOwned only. A valid release irreversibly transfers
+    // ownership from the caller, even when the parent must be retried later.
+    [[nodiscard]] void* AllocateOwned(MemoryDomainId domain, size_t bytes, size_t alignment,
+                                      uint64_t monotonicNs) noexcept {
+        return AllocateImpl(domain, bytes, TrackedOwnerBacklog::Reserved(bytes), alignment, monotonicNs);
+    }
+
+    [[nodiscard]] bool ReleaseOwned(MemoryDomainId domain, void* ptr, size_t bytes, size_t alignment,
+                                    uint64_t monotonicNs) noexcept {
+        if (ptr == nullptr || !m_ledger.IsValidDomain(domain) || !IsValidAlignment(alignment) || !m_parent.IsValid()) {
+            return false;
+        }
+        const size_t reserved = TrackedOwnerBacklog::Reserved(bytes);
+        const bool released = m_parent.DeallocateRaw(ptr, reserved, alignment);
+        MemoryAccounting::Guard guard(m_ledger);
+        if (released) {
+            if (!m_ledger.FreeLocked(domain, bytes, reserved)) {
+                InvalidateLocked(MemoryFault::DebitRejected, domain, bytes, alignment, monotonicNs);
+            }
+        } else {
+            RecordFaultLocked(MemoryFault::OwnerReleaseRejected, domain, bytes, alignment, monotonicNs);
+            m_ownerBacklog->Push(ptr, bytes, alignment, domain);
+            ++m_ownedCount;
+        }
+        return true;
+    }
+
+    // After a successful drain and worker join, immediately before destroying
+    // subsystem members. Their destructors can still return storage. The outer
+    // owner keeps the queue alive past the ledger's lifetime.
+    [[nodiscard]] bool BeginFinalTeardown(TrackedOwnerBacklog& outer) noexcept {
+        MemoryAccounting::Guard guard(m_ledger);
+        if (m_inFlight != 0 || m_draining || m_ownedCount != 0 || m_retainedCount != 0 || !outer.Empty()) {
+            return false;
+        }
+        m_stopped = true;
+        m_ownerBacklog = &outer;
+        return true;
+    }
+
+private:
+    [[nodiscard]] void* AllocateImpl(MemoryDomainId domain, size_t bytes, size_t reserved, size_t alignment,
+                                     uint64_t monotonicNs) noexcept {
         {
             MemoryAccounting::Guard guard(m_ledger);
-            if (!m_parent.IsValid() || !m_ledger.IsValidDomain(domain) || m_stopped) {
+            if (!m_parent.IsValid() || !m_ledger.IsValidDomain(domain) || m_stopped || m_ownedCount != 0) {
                 return nullptr;
             }
             // Reserve room for every possible failed undo, including reentry.
@@ -80,7 +190,7 @@ public:
             }
             ++m_inFlight;
         }
-        void* ptr = m_parent.AllocateRaw(bytes, alignment);
+        void* ptr = m_parent.AllocateRaw(reserved, alignment);
         {
             MemoryAccounting::Guard guard(m_ledger);
             if (ptr == nullptr) {
@@ -88,24 +198,25 @@ public:
                 (void)m_ledger.FailureLocked(domain, bytes, alignment);
                 return nullptr;
             }
-            if (!m_stopped && m_ledger.AllocateLocked(domain, bytes, bytes)) {
+            if (!m_stopped && m_ledger.AllocateLocked(domain, bytes, reserved)) {
                 --m_inFlight;
                 return ptr;
             }
             RecordFaultLocked(MemoryFault::RegistrationRejected, domain, bytes, alignment, monotonicNs);
         }
 
-        const bool undone = m_parent.DeallocateRaw(ptr, bytes, alignment);
+        const bool undone = m_parent.DeallocateRaw(ptr, reserved, alignment);
         MemoryAccounting::Guard guard(m_ledger);
         --m_inFlight;
         if (!undone) {
             m_stopped = true;
-            m_retained[m_retainedCount++] = {ptr, bytes, alignment, domain};
+            m_retained[m_retainedCount++] = {ptr, reserved, alignment, domain};
             InvalidateLocked(MemoryFault::RollbackRejected, domain, bytes, alignment, monotonicNs);
         }
         return nullptr;
     }
 
+public:
     // A rejected parent release leaves both the caller's block and ledger
     // intact. Never retry either success result, even when accounting failed.
     [[nodiscard]] TrackedRelease Release(MemoryDomainId domain, void* ptr, size_t bytes,
@@ -124,27 +235,47 @@ public:
 
     // Owner only, at shutdown after all workers and parent calls have drained.
     // A successful retry never clears the stop latch or rehabilitates samples.
-    [[nodiscard]] bool DrainRetained() noexcept {
+    [[nodiscard]] bool DrainRetained(uint64_t monotonicNs = 0) noexcept {
         for (;;) {
             Block block{};
+            TrackedOwnerBacklog::Link link{};
+            bool owned = false;
             {
                 MemoryAccounting::Guard guard(m_ledger);
                 if (m_inFlight != 0 || m_draining) {
                     return false;
                 }
-                if (m_retainedCount == 0) {
+                if (m_retainedCount == 0 && m_ownedCount == 0) {
                     return true;
                 }
                 m_draining = true;
-                block = m_retained[m_retainedCount - 1];
+                if (m_ownedCount != 0) {
+                    owned = true;
+                    void* ptr = m_ownerBacklog->m_head;
+                    memcpy(&link, ptr, sizeof(link));
+                    m_ownerBacklog->m_head = link.next;
+                    block = {ptr, TrackedOwnerBacklog::Reserved(link.bytes), link.alignment, link.domain};
+                } else {
+                    block = m_retained[m_retainedCount - 1];
+                }
             }
             const bool released = m_parent.DeallocateRaw(block.ptr, block.bytes, block.alignment);
             MemoryAccounting::Guard guard(m_ledger);
             m_draining = false;
             if (!released) {
+                if (owned) {
+                    m_ownerBacklog->Push(block.ptr, link.bytes, link.alignment, link.domain);
+                }
                 return false;
             }
-            m_retained[--m_retainedCount] = {};
+            if (owned) {
+                --m_ownedCount;
+                if (!m_ledger.FreeLocked(link.domain, link.bytes, block.bytes)) {
+                    InvalidateLocked(MemoryFault::DebitRejected, link.domain, link.bytes, link.alignment, monotonicNs);
+                }
+            } else {
+                m_retained[--m_retainedCount] = {};
+            }
         }
     }
 
@@ -158,8 +289,8 @@ public:
         }
         out.trust = m_trust;
         out.inFlight = m_inFlight;
-        out.retained = m_retainedCount;
-        out.stopped = m_stopped;
+        out.retained = m_retainedCount + m_ownedCount;
+        out.stopped = m_stopped || m_ownedCount != 0;
     }
 
 private:
@@ -202,6 +333,9 @@ private:
     uint64_t m_faultSequence = 0;
     Block m_retained[kMaxInFlight]{};
     size_t m_retainedCount = 0;
+    TrackedOwnerBacklog m_localBacklog;
+    TrackedOwnerBacklog* m_ownerBacklog = &m_localBacklog;
+    size_t m_ownedCount = 0;
     size_t m_inFlight = 0;
     bool m_stopped = false;
     bool m_draining = false;

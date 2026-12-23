@@ -14,11 +14,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "nova-runtime-fuzz"
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
@@ -128,7 +135,7 @@ def exe_cmd(build_dir: Path, name: str) -> list:
 def check_link_map(build_dir: Path, name: str):
     map_path = build_dir / f"{name}.map"
     text = map_path.read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(text))
     if hit:
         snippet = text[max(0, hit.start() - 80) : hit.end() + 80]
         raise RuntimeError(f"Forbidden dependency in {map_path}: {snippet}")

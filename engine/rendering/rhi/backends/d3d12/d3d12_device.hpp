@@ -33,6 +33,7 @@ struct D3D12Diagnostics {
     u32 memoryBlocks = 0;
     long removedReason = 0;
     bool validation = false;
+    bool liveAuditComplete = false;
     u64 fenceWaits = 0;
     u32 dredBreadcrumbs = 0;
     u64 faultAddress = 0;
@@ -107,6 +108,7 @@ struct D3D12IndirectDrawDesc {
     bool useDirectDrawInstead = false;
     u32 directIndexCount = 0;
     u32 directInstanceCount = 0;
+    bool transparentClear = false;
 };
 
 // Single graphics queue. The borrowed window, surface and diagnostics outlive this object.
@@ -119,6 +121,7 @@ public:
     explicit D3D12Device(AllocatorContext allocator) noexcept;
     ~D3D12Device() override;
     [[nodiscard]] Result<void> Open(D3D12Surface& surface, D3D12Diagnostics& diagnostics, bool validation = false);
+    [[nodiscard]] ShaderCacheIdentity GetShaderCacheIdentity() const noexcept override;
     [[nodiscard]] FormatCapabilities GetFormatCapabilities(Format format) const noexcept override;
     [[nodiscard]] Result<BufferHandle> CreateBuffer(const BufferDesc& desc) override;
     [[nodiscard]] Result<TextureHandle> CreateTexture(const TextureDesc& desc) override;
@@ -142,8 +145,13 @@ public:
     [[nodiscard]] Result<void> ExecuteComputePasses(Span<const D3D12ComputePassDesc> passes);
     [[nodiscard]] Result<void> ReadbackBuffer(BufferHandle source, u64 offset, Span<u8> outBytes);
     [[nodiscard]] Result<void> ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectDrawDesc& desc);
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    enum class TimestampStatus : u8 { Unsupported, Pending, Ready, Expired, Lost };
+    [[nodiscard]] TimestampStatus PollTimestamps(SubmissionToken token, u64& begin, u64& end,
+                                                 u64& frequency) const noexcept;
+#endif
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
-    [[nodiscard]] Result<void> RemoveLocalTestDevice();
+    [[nodiscard]] Result<void> RemoveLocalTestDevice(bool injectShutdownWarning = false);
     [[nodiscard]] Result<void> InjectLocalTestDeviceReset();
     static bool SelfTestDredParser(D3D12Diagnostics& out) noexcept;
 #endif

@@ -93,6 +93,7 @@ bool Run(AllocatorContext alloc) noexcept {
     CHECK(host.ImportState(Span<const ScriptFieldKV>(seventeen, 17u)).Code() == ErrorCode::OutOfCapacity);
     const ScriptFieldKV dupes[3] = {{1u, 11}, {2u, 22}, {1u, 33}};
     CHECK(host.ImportState(Span<const ScriptFieldKV>(dupes, 3u)).Code() == ErrorCode::AlreadyExists);
+    CHECK(strstr(host.LastDiagnostic().Data(), "duplicate script fieldId") != nullptr);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 16u && FindField(exported, count, 1u, val) && val == 902);
 
@@ -105,6 +106,8 @@ bool Run(AllocatorContext alloc) noexcept {
     CHECK(strstr(host.LastDiagnostic().Data(), "nano_rec02_reset_boom") != nullptr);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 16u && FindField(exported, count, 1u, val) && val == 902);
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(exported, count)).IsOk());
+    CHECK(strstr(host.LastDiagnostic().Data(), "nano_rec02_reset_boom") != nullptr);
 
     // 8. Dynamic reload rejected with UnsupportedPlatform; static program continues cleanly on next step!
     CHECK(host.TryReload(StringView("other.das"), StringView("options gen2")).Code() == ErrorCode::UnsupportedPlatform);
@@ -115,6 +118,7 @@ bool Run(AllocatorContext alloc) noexcept {
     CHECK(out.scoreDelta == 3);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 16u && FindField(exported, count, 1u, val) && val == 912);
+    CHECK(strcmp(host.LastDiagnostic().Data(), "ok") == 0);
 
     // 9. Valid Reset succeeds.
     CHECK(host.Reset().IsOk());

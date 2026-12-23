@@ -836,6 +836,129 @@ void TestV13GraphPreflightAndFeedbackLoopRejection(TestContext& ctx) {
     }
 }
 
+// ---- V13-05: Candidate batch publication and retry -------------------------
+
+void TestV13BatchPublicationAtomicity(TestContext& ctx) {
+    auto pool = MakeUnique<RenderTexturePool>(ctx.heap.Context());
+    RenderTexturePoolConfig cfg{};
+    cfg.initialDeviceEpoch = 7u;
+    FenceCompletionState fences(7u);
+    P13_CHECK(ctx, static_cast<bool>(pool));
+    if (!pool) return;
+    const auto init = pool->Initialize(cfg, {});
+    P13_CHECK(ctx, init.IsOk());
+    if (init.IsErr()) return;
+    constexpr uint64_t world = 77u;
+    P13_CHECK(ctx, pool->PublishCandidateBatch(world, {}, &fences).IsOk());
+    RenderTextureDesc desc{};
+    desc.width = 64u;
+    desc.height = 32u;
+    desc.stableResourceKey = 110u;
+    desc.usage = TargetUsageFlags::ColorAttachment | TargetUsageFlags::Sampled | TargetUsageFlags::CopySrc;
+    const auto createdA = pool->CreateTarget(world, desc);
+    auto history = desc;
+    history.stableResourceKey = 111u;
+    history.retention = TargetRetentionPolicy::HistoryDoubleBuffered;
+    const auto createdB = pool->CreateTarget(world, history);
+    const auto unused = pool->CreateTarget(world, desc);
+    P13_CHECK(ctx, createdA.IsOk() && createdB.IsOk() && unused.IsOk());
+    if (createdA.IsErr() || createdB.IsErr() || unused.IsErr()) return;
+    const auto a = createdA.Value().handle;
+    const auto b = createdB.Value().handle;
+    P13_CHECK(ctx, pool->BeginCandidateWrite(world, a, 10u, nullptr, &fences).IsOk());
+    P13_CHECK(ctx, pool->BeginCandidateWrite(world, b, 11u, nullptr, &fences).IsOk());
+    const auto oldA = pool->PublishCandidate(world, a, 10u, {7u, 0u, 1u}, true, &fences);
+    const auto oldB = pool->PublishCandidate(world, b, 11u, {7u, 0u, 2u}, true, &fences);
+    P13_CHECK(ctx, oldA.IsOk() && oldB.IsOk());
+    if (oldA.IsErr() || oldB.IsErr()) return;
+
+    // A resize would cancel this readback. B's history swap must also be invisible on rejection.
+    const auto ticket = pool->RequestReadback(world, a, 1u, 1u, {0u, 0u, 4u, 4u}, 12u, 12u, false);
+    P13_CHECK(ctx, ticket.IsOk());
+    if (ticket.IsErr()) return;
+    P13_CHECK(ctx, pool->MarkReadbackRecorded(ticket.Value()).IsOk());
+    P13_CHECK(ctx, pool->MarkReadbackSubmitted(ticket.Value(), {7u, 0u, 3u}).IsOk());
+    desc.width = 128u;
+    const auto nextA = pool->BeginCandidateWrite(world, a, 13u, &desc, &fences);
+    const auto nextB = pool->BeginCandidateWrite(world, b, 14u, nullptr, &fences);
+    P13_CHECK(ctx, nextA.IsOk() && nextB.IsOk());
+    if (nextA.IsErr() || nextB.IsErr()) return;
+    const TargetPublishRequest first{a, 13u, {7u, 0u, 4u}, nextA.Value().physicalAllocId, nextA.Value().contentVersion};
+    const TargetPublishRequest last{b, 14u, {7u, 0u, 5u}, nextB.Value().physicalAllocId, nextB.Value().contentVersion};
+    auto reject = [&](TargetPublishRequest tail, ErrorCode expected, const FenceCompletionState& progress) {
+        const TargetPublishRequest batch[]{first, tail};
+        P13_CHECK(ctx, pool->PublishCandidateBatch(world, {batch, 2u}, &progress).Code() == expected);
+        const auto publishedA = pool->QueryPublishedVersion(world, a);
+        const auto publishedB = pool->QueryPublishedVersion(world, b);
+        const auto front = pool->QueryHistoryFrontVersion(world, b);
+        P13_CHECK(ctx, publishedA.IsOk() && publishedA.Value().physicalAllocId == oldA.Value().physicalAllocId &&
+                       publishedA.Value().width == 64u && publishedA.Value().contentVersion == 1u);
+        P13_CHECK(ctx, publishedB.IsOk() && publishedB.Value().physicalAllocId == oldB.Value().physicalAllocId &&
+                       front.IsOk() && front.Value().physicalAllocId == oldB.Value().physicalAllocId);
+        P13_CHECK(ctx, pool->GetReadbackState(ticket.Value()) == ReadbackTicketState::Submitted);
+        P13_CHECK(ctx, pool->GetPhysicalSlotState(first.physicalAllocId) == PhysicalSlotState::ActiveCandidate);
+        P13_CHECK(ctx, pool->GetPhysicalSlotState(last.physicalAllocId) == PhysicalSlotState::ActiveCandidate);
+    };
+    reject(first, ErrorCode::InvalidArgument, fences);
+    auto bad = last;
+    bad.handle = unused.Value().handle;
+    reject(bad, ErrorCode::InvalidState, fences);
+    bad = last;
+    ++bad.handle.generation;
+    reject(bad, ErrorCode::InvalidHandle, fences);
+    bad = last;
+    ++bad.handle.worldKey;
+    reject(bad, ErrorCode::CrossContext, fences);
+    bad = last;
+    ++bad.frameAttempt;
+    reject(bad, ErrorCode::StaleLease, fences);
+    bad = last;
+    bad.physicalAllocId = first.physicalAllocId;
+    reject(bad, ErrorCode::StaleLease, fences);
+    bad = last;
+    ++bad.contentVersion;
+    reject(bad, ErrorCode::StaleLease, fences);
+    bad = last;
+    bad.submitToken.value = 0u;
+    reject(bad, ErrorCode::StaleLease, fences);
+    bad = last;
+    ++bad.submitToken.deviceEpoch;
+    reject(bad, ErrorCode::StaleLease, fences);
+    reject(last, ErrorCode::StaleLease, FenceCompletionState(8u));
+    for (uint32_t q = 1u; q < RenderTexturePool::kMaxQueuesPerSlot; ++q) {
+        P13_CHECK(ctx, pool->RecordPublishedUse(world, b, {7u, q, 1u}).IsOk());
+    }
+    bad = last;
+    bad.submitToken.queueId = 99u;
+    reject(bad, ErrorCode::OutOfCapacity, fences);
+
+    // Retry the exact pending candidates without another BeginCandidateWrite or allocation.
+    const TargetPublishRequest batch[]{first, last};
+    P13_CHECK(ctx, pool->PublishCandidateBatch(world, {batch, 2u}, &fences).IsOk());
+    const auto resized = pool->QueryPublishedVersion(world, a);
+    const auto front = pool->QueryHistoryFrontVersion(world, b);
+    P13_CHECK(ctx, resized.IsOk() && resized.Value().physicalAllocId == first.physicalAllocId &&
+                   resized.Value().width == 128u && resized.Value().contentVersion == 2u);
+    P13_CHECK(ctx, front.IsOk() && front.Value().physicalAllocId == last.physicalAllocId &&
+                   front.Value().contentVersion == 2u);
+    P13_CHECK(ctx, pool->GetReadbackState(ticket.Value()) == ReadbackTicketState::Canceled);
+    P13_CHECK(ctx, pool->QueryCandidateVersion(world, a).IsErr() && pool->QueryCandidateVersion(world, b).IsErr());
+    P13_CHECK(ctx, pool->PublishCandidateBatch(world, {batch, 2u}, &fences).Code() == ErrorCode::InvalidState);
+
+    // The successful history swap sampled the old front through token 5.
+    // Completing its original writes and every earlier reader is insufficient.
+    fences.MarkQueueCompleted(7u, 0u, 4u);
+    for (uint32_t q = 1u; q < RenderTexturePool::kMaxQueuesPerSlot; ++q) {
+        fences.MarkQueueCompleted(7u, q, 1u);
+    }
+    pool->PollCompletions(fences);
+    P13_CHECK(ctx, pool->IsPhysicalSlotReusable(oldA.Value().physicalAllocId));
+    P13_CHECK(ctx, !pool->IsPhysicalSlotReusable(oldB.Value().physicalAllocId));
+    fences.MarkQueueCompleted(7u, 0u, 5u);
+    pool->PollCompletions(fences);
+    P13_CHECK(ctx, pool->IsPhysicalSlotReusable(oldB.Value().physicalAllocId));
+}
+
 // ---- V13-03: Logical pool F40-F43 resize/cancel/destroy + history swap ------
 
 void TestV13LogicalPoolF40ToF43AndHistoryDoubleBuffer(TestContext& ctx) {
@@ -1138,6 +1261,7 @@ int main() {
     RunCase(ctx, "V13_02_GraphPreflightAndFeedbackLoopRejection", TestV13GraphPreflightAndFeedbackLoopRejection);
     RunCase(ctx, "V13_03_LogicalPoolF40ToF43AndHistoryDoubleBuffer", TestV13LogicalPoolF40ToF43AndHistoryDoubleBuffer);
     RunCase(ctx, "V13_04_FenceGatedReuseDePaddingOooAndDeviceLost", TestV13FenceGatedReuseDePaddingOooAndDeviceLost);
+    RunCase(ctx, "V13_05_BatchPublicationAtomicity", TestV13BatchPublicationAtomicity);
 
     std::printf("NOVA_P13_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
                 static_cast<unsigned long long>(ctx.cases), static_cast<unsigned long long>(ctx.checks),

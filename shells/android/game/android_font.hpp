@@ -8,6 +8,7 @@ namespace nova::android_game {
 // Called only on the Activity's Looper, including destruction of the class reference.
 class AndroidFont final : public ui::IGlyphRasterizer {
 public:
+    [[nodiscard]] bool SupportsTextRuns() const noexcept override { return true; }
     ~AndroidFont() override;
     [[nodiscard]] bool Bind(JNIEnv* thread, jclass activity) noexcept;
     void Unbind() noexcept;
@@ -22,7 +23,8 @@ private:
     static constexpr size_t kCachedFamilyCapacity = 128;
     [[nodiscard]] jbyteArray AcquireFamilyArray(StringView family) const noexcept;
     [[nodiscard]] jint Query(StringView family, int32_t cp, float size, uint16_t weight, uint8_t style,
-                             Span<uint8_t> pixels, float (&metrics)[6]) const noexcept;
+                             Span<uint8_t> pixels, float (&metrics)[6], StringView run = {}, bool rtl = false,
+                             int32_t letterSpacingPx = 0) const noexcept;
     JNIEnv* env = nullptr;
     jclass owner = nullptr;
     jmethodID glyph = nullptr;

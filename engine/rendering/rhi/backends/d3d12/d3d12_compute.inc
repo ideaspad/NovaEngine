@@ -795,6 +795,20 @@ Result<void> D3D12Device::ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectD
         return Fail("D3D12 single ExecuteIndirect command signature unavailable", ErrorCode::UnsupportedPlatform);
     if (desc.targetWidth == 0u || desc.targetHeight == 0u)
         return Fail("invalid render target dimensions", ErrorCode::InvalidArgument);
+    const auto texture = GetTextureViewTexture(desc.colorTarget);
+    if (!texture)
+        return Result<void>::Failure(texture.GetError());
+    ErrorCode targetError{};
+    auto* target = m_textures.Find(texture.Value(), targetError);
+    if (!target)
+        return Fail("invalid draw texture", targetError);
+    if (!HasUsage(target->desc.usage, TextureUsage::ColorAttachment) ||
+        desc.targetWidth != target->desc.extent.width || desc.targetHeight != target->desc.extent.height)
+        return Fail("draw requires a matching color attachment", ErrorCode::InvalidArgument);
+    // Reserve before touching the GPU. A completed full-target clear can now
+    // publish its coverage without allocating on the commit path.
+    if (!target->writtenRegions.Reserve(1u))
+        return Fail("draw texture validity unavailable", ErrorCode::OutOfMemory);
     if (desc.graphicsBindings.Size() > kRootSlots || desc.graphicsBindings.Size() > kResources)
         return Fail("graphics binding count exceeds descriptor/root capacity", ErrorCode::OutOfCapacity);
 
@@ -880,9 +894,9 @@ Result<void> D3D12Device::ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectD
 
     const auto rtSlot = static_cast<u32>(rtNative - p.objects);
     const auto rtvHandle = p.rtv.Cpu(rtSlot);
-    const float clearColor[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    const float clearColor[4]{0.0f, 0.0f, 0.0f, desc.transparentClear ? 0.0f : 1.0f};
+    f.ClearTarget(*rtNative, rtvHandle, clearColor);
     f.list->OMSetRenderTargets(1u, &rtvHandle, FALSE, nullptr);
-    f.list->ClearRenderTargetView(rtvHandle, clearColor, 0u, nullptr);
 
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(desc.targetWidth), static_cast<float>(desc.targetHeight),
                             0.0f, 1.0f};
@@ -937,5 +951,10 @@ Result<void> D3D12Device::ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectD
             obj.modified = 0u;
         obj.state = obj.kind == ResourceKind::Buffer ? D3D12_RESOURCE_STATE_COMMON : obj.candidate;
     }
+    // This backend supports one mip and one array layer. ClearRenderTargetView
+    // covered the whole attachment and the queue fence above has completed.
+    target->contentsInvalidated = false;
+    RecordCommittedTextureWrite(texture.Value(), 0u, 0u, TextureAspect::Color, {},
+                                {desc.targetWidth, desc.targetHeight, 1u});
     return Ok();
 }

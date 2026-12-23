@@ -4,6 +4,13 @@
 
 [执行计划](presentation-plan.md) · [RFC-0016](../docs/rfc/0016-presentation.md) · [验收矩阵](../docs/engineering/PRESENTATION_ACCEPTANCE.md) · [协作规程](../docs/engineering/COLLABORATION.md) · [P25 独立审计报告](../tests/presentation/P25_audit_report.md)
 
+## 交接 · 2026-12-20（H20-1220）
+
+[实际验证](../reports/maturity-audit.md) · [负责人与写入边界](maturity-work.md) · [变更契约](../docs/rfc/0019-runtime-transactions.md)。本批按项目负责人授权接管所需交叠范围。基线 `d7763f4`。P23、P24 继续 Active，P25 保持 Blocked，先前版本的集成与验收数据分别保留。
+
+- P23 的脚本命令在正式运行时消费。补间按真实场景和播放代次写入。资源目录、材质注册、项目纹理和精灵缓存联合准备。已核对固定步回执、丢设备后的第一张图、关闭后重开、满表替换和失败重试。窗口预览的声明必须唯一，绑定在固定步提交，角色姿态由下一次视觉步产生。
+- P24 的增强档按具体资产、能力、着色器包和运行库选择。保留拒绝与自动回退的区别。Windows 静态 AOT、浏览器 UI、Android 双后端及增强专项逐件记录。多设备覆盖、Apple 正式包、独立项目、签名与产品复核仍按原矩阵执行。
+
 ## 交接 · 2026-12-18
 
 - 文档集成 `pres-lead-1218`，基准 `7a737b2cc6a06e6b2f9a20aa33ccbf18d2ce3c23`，开始时工作区无差异。PRES-DOC 交付 ADR、RFC、专题契约、计划和验收设计。代码未开工，未增加依赖，未跑 Player 或设备。文档复核、源码任务和产品放行分别判定，产品保持 BLOCKED。

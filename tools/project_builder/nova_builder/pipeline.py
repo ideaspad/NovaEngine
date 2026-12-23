@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from contextlib import ExitStack, suppress
 import datetime
 import io
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import Any
 import zlib
 
@@ -22,13 +24,18 @@ try:
 except ModuleNotFoundError:
     _brotli_mod = None
 
+from .action_map import check_input_templates, compile_project_map, project_input_code
+from .atlas_tiles import parse_atlas_tiles
 from .baker_bridge import (
     BakerBridgeError,
     cook_presentation_catalog_with_nova_baker,
     cook_project_bundle_with_nova_baker,
+    resolve_effect_compiler,
 )
 from .crypto import ed25519_public_key, ed25519_sign, sha256_hex
 from .enhanced_profile import EnhancedProfileError, resolve_presentation_profile
+from .spine_admission import admitted_checkout, official_spine_required, require_web_spine_catalog
+from .locale_graph import FIXED_LOCALES, locale_assets, resolve_locale_graph
 from .manifest import canonical_json_bytes, compute_separate_digests, validate_manifest
 from .path_safety import PathTraversalError, safe_join, validate_identifier
 from .prewarm import (
@@ -1179,6 +1186,48 @@ def _save_build_cache(cache_dir: Path, cache_data: dict[str, Any]) -> None:
     os.replace(tmp_path, final_path)
 
 
+def _project_build_id(
+    *, project_cfg: dict[str, Any], project_name: str, game_id: str, target: str, profile: str,
+    policy: dict[str, Any], toolchain_identity: dict[str, Any], compile_native: bool,
+    native_inputs: bool, template_digest: str, shader_source_fingerprints: dict[str, str],
+    runtime_mode: str | None, web_script_profile: str, schema_hash: str, api_schema_sha256: str,
+    feature_hash: str, source_fingerprints: dict[str, str], async_levels: bool,
+    web_simulation_mode: str | None,
+) -> str:
+    """Keep signed build identity and offline checks on the same canonical inputs."""
+    build_id_seed = canonical_json_bytes({
+        "projectName": project_name,
+        **({"gameId": game_id} if runtime_mode == "runtime-2d" else {}),
+        "target": target,
+        "profile": profile,
+        "backendType": policy["gpuBackend"],
+        "abis": policy["abis"],
+        **toolchain_identity,
+        "compileNative": bool(compile_native),
+        **({"nativeBuildInputs": True} if native_inputs else {}),
+        "templateDigest": template_digest,
+        **({"shaderPasses": project_cfg["shaderPasses"]} if project_cfg.get("shaderPasses") else {}),
+        **({"shaderSources": shader_source_fingerprints} if shader_source_fingerprints else {}),
+        **({"presentationCatalog": project_cfg["presentationCatalog"]} if project_cfg.get("presentationCatalog") is not None else {}),
+        **({"presentationProfile": project_cfg["presentationProfile"]} if project_cfg.get("presentationProfile") is not None else {}),
+        **({"featureSwitches": project_cfg["featureSwitches"]} if project_cfg.get("featureSwitches") is not None else {}),
+        **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
+        **({"webScriptProfile": web_script_profile} if web_script_profile != "interpreter" else {}),
+        "schemaHash": schema_hash,
+        "apiSchemaSha256": api_schema_sha256,
+        "featureHash": feature_hash,
+        "sources": source_fingerprints,
+        **({"entryScript": project_cfg["entryScript"]}
+           if runtime_mode == "runtime-2d" and "entryScript" in project_cfg else {}),
+        **({"levelSubpackages": project_cfg.get("subpackages", [])} if async_levels else {}),
+        **({"runtime2d": project_cfg.get("runtime2d", {})} if runtime_mode == "runtime-2d" else {}),
+        **({"simulationMode": web_simulation_mode} if runtime_mode == "runtime-2d" and web_simulation_mode is not None else {}),
+        **({"vfxJson": project_cfg.get("vfxJson")} if runtime_mode == "runtime-2d" and project_cfg.get("vfxJson") is not None else {}),
+        "policyVersion": policy["policyVersion"],
+    })
+    return "nova-" + sha256_hex(build_id_seed)[:16]
+
+
 def _compute_template_fingerprint(templates_root: Path, target: str) -> str:
     """Hash all files in templates/<target>/ so template edits produce a distinct buildId (docs/packaging.md §3)."""
     tdir = templates_root / target
@@ -1370,42 +1419,59 @@ def _compute_web_brotli_budget(
     }
 
 
+def _locale_csv_sizes(payload: bytes, path: str) -> dict[bytes, int]:
+    """Check the same basic table limits for source scripts and frozen programs."""
+    text_sizes = {}
+    try:
+        if not payload or len(payload) > 16 * 1024 * 1024 or b"\0" in payload:
+            raise ValueError("CSV must be nonempty, NUL-free and at most 16 MiB")
+        # StringTable accepts blank lines, headerless records and a key,text header.
+        rows = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=None), strict=True)
+        first = True
+        for row in rows:
+            if not row:
+                continue
+            if not 2 <= len(row) <= 4:
+                raise ValueError(f"invalid text record on line {rows.line_num}")
+            header = first and row[:2] == ["key", "text"]
+            first = False
+            if header:
+                continue
+            key = row[0].encode("utf-8")
+            if not re.fullmatch(rb"[A-Za-z0-9._:\-\x80-\xff]{1,96}", key):
+                raise ValueError(f"invalid key on line {rows.line_num}")
+            if key in text_sizes:
+                raise ValueError(f"duplicate key on line {rows.line_num}")
+            size = len(row[1].encode("utf-8"))
+            if size > 1024:
+                raise ValueError(f"text exceeds 1024 bytes on line {rows.line_num}")
+            if len(row) == 4 and len(row[3].encode("utf-8")) > 256:
+                raise ValueError(f"note exceeds 256 bytes on line {rows.line_num}")
+            text_sizes[key] = size
+            if len(text_sizes) > 4096:
+                raise ValueError("CSV exceeds 4096 entries")
+        if first:
+            raise ValueError("CSV contains no records or header")
+    except (csv.Error, ValueError) as exc:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Locale '{path}': {exc}") from exc
+    return text_sizes
+
+
 def _frozen_locale_template_vars(package: Path, assets: dict[str, dict[str, Any]]) -> dict[str, str]:
     """Generate the Nano AOT key union from the same cooked CSVs consumed by the Web host."""
     text_sizes: dict[bytes, int] = {}
-    for asset_key in ("localeZhHans", "localeEnUs", "localeZhHant"):
-        entry = assets.get(asset_key)
-        if entry is None:
-            continue
+    for asset_key, _ in locale_assets(assets):
+        entry = assets[asset_key]
         path = entry["path"]
         payload = safe_join(package, path, label="locale CSV").read_bytes()
         if sha256_hex(payload) != entry["sha256"]:
             raise PipelineError("04_cook_assets", "source_changed", f"Locale changed during export: {path}")
-        try:
-            # StringTable skips blank records and accepts both headerless files and key,text headers.
-            rows = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=None), strict=True)
-            first = True
-            for row in rows:
-                if not row:
-                    continue
-                header = first and row[:2] == ["key", "text"]
-                first = False
-                if header:
-                    continue
-                key = row[0].encode("utf-8")
-                if not re.fullmatch(rb"[A-Za-z0-9._:\-\x80-\xff]{1,96}", key):
-                    raise ValueError(f"invalid key on line {rows.line_num}")
-                if not 2 <= len(row) <= 4 or "\x00" in row[1]:
-                    raise ValueError(f"invalid text record on line {rows.line_num}")
-                size = len(row[1].encode("utf-8"))
-                if size > 1024:
-                    raise ValueError(f"text exceeds 1024 bytes on line {rows.line_num}")
-                # Missing translations may fall back to the key itself.
-                text_sizes[key] = max(text_sizes.get(key, len(key)), size)
-                if len(text_sizes) > 256:
-                    raise ValueError("Nano AOT locale table exceeds 256 unique keys")
-        except (csv.Error, ValueError) as exc:
-            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Locale '{path}': {exc}") from exc
+        for key, size in _locale_csv_sizes(payload, path).items():
+            # Missing translations may fall back to the key itself.
+            text_sizes[key] = max(text_sizes.get(key, len(key)), size)
+            if len(text_sizes) > 256:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                                    "Nano AOT locale table exceeds 256 unique keys")
     # Each key and its longest translation are separate NUL-terminated UTF-8 strings.
     size_bytes = sum(len(key) + size + 2 for key, size in text_sizes.items())
     return {
@@ -1458,6 +1524,246 @@ def _validate_atlas_manifest(name: str, atlas: Any, png_sizes: dict[str, tuple[i
             raise invalid(f"textures[{index}] expects dimensions in 1..4096 matching '{path}' {png_sizes[path]}")
         if not isinstance(texture.get("premultiplied", False), bool):
             raise invalid(f"textures[{index}].premultiplied must be boolean")
+        try:
+            parse_atlas_tiles(texture)
+        except ValueError as exc:
+            raise invalid(f"textures[{index}].{exc}") from exc
+
+
+def _validate_emitter_textures(name: str, emitter: dict[str, Any], atlas: dict[str, Any] | None) -> None:
+    """Only accept builtins or an unambiguous original path in the validated project atlas."""
+    builtins = {"particle", "white", "trail", "sprite", "tex/particle", "tex/white", "tex/trail", "tex/sprite"}
+    paths = [t["path"] for t in atlas["textures"]] if atlas is not None else []
+    outputs = emitter.get("outputs")
+    entries = [("textureKey", emitter.get("textureKey", ""))]
+    if isinstance(outputs, list):
+        entries.extend((f"outputs[{i}].textureKey", o["textureKey"])
+                       for i, o in enumerate(outputs) if isinstance(o, dict) and "textureKey" in o)
+    for field, key in entries:
+        if not isinstance(key, str) or "\0" in key or len(key.encode("utf-8", "surrogatepass")) > 63:
+            reason = "must be a string of at most 63 UTF-8 bytes without NUL"
+        elif not key or key in builtins:
+            continue
+        elif paths.count(key) == 1:
+            continue
+        else:
+            reason = ("matches multiple atlas IDs" if key in paths else "is not a builtin or registered atlas PNG")
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"vfxJson '{name}': {field} {reason}")
+
+
+def _validate_vfx_emitter(name: str, data: bytes, tool: Path | None, env: dict[str, str]) -> None:
+    """Run the High-tier runtime loader on the same frozen bytes delivered to the host."""
+    try:
+        cli = resolve_effect_compiler(tool, env)
+    except BakerBridgeError as exc:
+        raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
+    if cli is None:
+        raise PipelineError("04_cook_assets", "missing_effect_compiler_tool",
+                            f"vfxJson '{name}' requires nova_vfx_cook_cli via --effect-compiler or NOVA_VFX_COOK_CLI")
+    try:
+        # A fixed ASCII basename also works with the Windows host CLI's narrow fopen.
+        with tempfile.TemporaryDirectory(prefix="nova-emitter-") as tmp:
+            work = Path(tmp)
+            (work / "emitter.json").write_bytes(data)
+            rc, output = _run_tool_argv([str(cli), "validate-emitter", "emitter.json"], cwd=work, env=env, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PipelineError("04_cook_assets", "vfx_emitter_tool_failed",
+                            f"vfxJson '{name}' validation tool failed: {exc}") from exc
+    if rc == 1:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"vfxJson '{name}': {output.strip()[:512]}")
+    try:
+        receipt = json.loads(output) if rc == 0 else None
+    except ValueError:
+        receipt = None
+    if (not isinstance(receipt, dict) or receipt.get("ok") is not True
+            or receipt.get("kind") != "vfx-emitter" or receipt.get("sourceSha256") != sha256_hex(data)):
+        raise PipelineError("04_cook_assets", "vfx_emitter_tool_failed",
+                            f"vfxJson '{name}' requires matching nova_vfx_cook_cli validate-emitter (rc={rc})")
+
+
+def _script_level_table(
+    project_dir: Path, project_cfg: dict[str, Any], runtime: dict[str, Any],
+    package: Path, assets: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Bind the application level manifest to already cooked web definitions."""
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(f"asyncLevelLoading: {message}")
+
+    def parse(raw: bytes) -> dict[str, Any]:
+        obj = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_json_constant,
+                         object_pairs_hook=_reject_duplicate_json_keys)
+        require(isinstance(obj, dict), "expected a JSON object")
+        return obj
+
+    def definition(rel: str) -> dict[str, Any]:
+        require(_web_project_path(rel) and rel.endswith(".json"), f"invalid JSON path {rel!r}")
+        item = assets.get(f"json:{rel}")
+        require(item and item["path"] == f"content/{rel}", f"{rel} missing from requiredProjectFiles")
+        require(0 < item["sizeBytes"] <= 4 * 1024 * 1024, f"invalid size for {rel}")
+        data = safe_join(package, item["path"], label="level definition").read_bytes()
+        require(len(data) == item["sizeBytes"] and sha256_hex(data) == item["sha256"], f"changed {rel}")
+        result = parse(data)
+        require(type(result.get("schemaVersion")) is int and result["schemaVersion"] == 1, f"bad schema for {rel}")
+        return result
+
+    require(runtime.get("simulationMode") == "script-driven", "script-driven mode required")
+    source = project_cfg["runtime2d"]
+    manifest = definition(source.get("levelManifestJson"))
+    levels = manifest.get("levels")
+    require(isinstance(levels, list) and 1 <= len(levels) <= 256, "expected 1..256 levels")
+    owners = {}
+    for part in project_cfg.get("subpackages", []):
+        name = validate_identifier(part["name"], label="level subpackage")
+        require(re.fullmatch(r"[A-Za-z0-9_-]+", name), f"invalid web subpackage {name}")
+        files = part.get("assets", [])
+        require(isinstance(files, list), f"invalid assets in {name}")
+        for path in files:
+            require(_web_project_path(path), f"invalid asset path in {name}")
+            owners.setdefault(path.casefold(), []).append((name, path))
+    seen_ids, seen_paths = set(), set()
+    result = []
+    for row in levels:
+        require(isinstance(row, dict) and row.get("expectFailure") is None, "expected positive level declarations")
+        level, scene = row.get("levelId"), row.get("sceneName")
+        require(type(level) is int and 0 < level <= 0xffffffff and level not in seen_ids, "invalid or duplicate levelId")
+        require(isinstance(scene, str) and scene.strip() and "\x00" not in scene and len(scene.encode()) < 48,
+                f"invalid sceneName for level {level}")
+        rel = row.get("definitionPath")
+        spec = definition(rel)
+        require(rel.casefold() not in seen_paths and len(f"res://content/{rel}".encode()) < 256,
+                f"duplicate or long path for level {level}")
+        require(type(spec.get("levelId")) is int and (spec["levelId"], spec.get("sceneName")) == (level, scene),
+                f"definition identity mismatch for level {level}")
+        owner = row.get("subpackage")
+        require(isinstance(owner, str) and owners.get(rel.casefold(), []) == ([] if owner == "bootstrap" else [(owner, rel)]),
+                f"subpackage mismatch for {rel}")
+        if level == runtime["initialLevelId"]:
+            require(owner == "bootstrap" and source.get("initialSceneName", "stage_01") == scene,
+                    "initial level must match bootstrap and initialSceneName")
+        else:
+            require(owner != "bootstrap", f"noninitial level {level} requires a subpackage")
+        # The optional authoring envelope is covered by the digest in the source manifest.
+        # Its bytes are distinct from both the shipped index and the definition JSON.
+        if any(k in row for k in ("bundlePath", "bundleSizeBytes", "expectedSha256")):
+            package_path = row.get("bundlePath")
+            require(_web_project_path(package_path, ".pak") and type(row.get("bundleSizeBytes")) is int,
+                    f"invalid source bundle declaration for level {level}")
+            expected = [] if owner == "bootstrap" else [(owner, package_path)]
+            require(owners.get(package_path.casefold(), []) == expected, f"source bundle owner for level {level}")
+            origin = safe_join(project_dir, package_path, label="level source bundle")
+            require(origin.is_file(), f"missing source bundle for level {level}")
+            require(origin.stat().st_size == row["bundleSizeBytes"], f"source bundle size for level {level}")
+            raw = origin.read_bytes()
+            require(len(raw) == row["bundleSizeBytes"] and sha256_hex(raw) == row.get("expectedSha256"),
+                    f"source bundle digest for level {level}")
+            wrapper = parse(raw)
+            require(wrapper.get("bundleFormat") == "nova-g16-level-v1" and type(wrapper.get("levelId")) is int
+                    and (wrapper["levelId"], wrapper.get("sceneName"), wrapper.get("subpackage")) == (level, scene, owner)
+                    and canonical_json_bytes(wrapper.get("definition")) == canonical_json_bytes(spec),
+                    f"source bundle identity or definition mismatch for level {level}")
+        seen_ids.add(level)
+        seen_paths.add(rel.casefold())
+        result.append(dict(levelId=level, sceneName=scene, path=f"content/{rel}", subpackage=owner))
+    require(runtime["initialLevelId"] in seen_ids, "missing initial level")
+    return result
+
+
+def _script_level_code(
+    package: Path, runtime: dict[str, Any], assets: dict[str, dict[str, Any]], templates_root: Path, *, enabled: bool,
+) -> str:
+    """Keep disabled exports empty and reject stale host/engine templates on explicit opt-in."""
+    rows = runtime.get("scriptLevelAssets")
+    if not enabled:
+        if "scriptLevelAssets" in runtime or "scriptLevelAssetsSha256" in runtime:
+            raise ValueError("unexpected script level table")
+        return ""
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("missing or empty script level table")
+    for name, marker in (("runtime2d_main.cpp.tmpl", "{{APPLY_SCRIPT_LEVEL_ASSETS}}"),
+                         ("runtime2d_host.js.tmpl", "{{SCRIPT_LEVEL_ASSETS_SHA256}}")):
+        template = safe_join(templates_root, f"web/{name}", label="web level template")
+        if template.read_text(encoding="utf-8").count(marker) != 1:
+            raise ValueError(f"{name} requires exactly one {marker}")
+    if sha256_hex(canonical_json_bytes(rows)) != runtime.get("scriptLevelAssetsSha256"):
+        raise ValueError("script level table mismatch")
+
+    def literal(value: str) -> str:
+        data = value.encode('utf-8')
+        text = ''.join(f'\\x{byte:02x}' for byte in data)
+        return f'{{"{text}", {len(data)}u}}'
+
+    cpp = ["static constexpr nova::runtime2d::RuntimeLevelAsset projectLevels[] = {"]
+    for row in rows:
+        path = row["path"]
+        item = assets["json:" + path.removeprefix("content/")]
+        raw = safe_join(package, path, label="level asset").read_bytes()
+        if item["path"] != path or len(raw) != item["sizeBytes"] or sha256_hex(raw) != item["sha256"]:
+            raise ValueError(f"level changed while generating: {path}")
+        digest = ", ".join(f"0x{x:02x}" for x in bytes.fromhex(item["sha256"]))
+        cpp.append(f"    {{{row['levelId']}u, {literal(row['sceneName'])}, {literal('res://' + path)}, "
+                   f"{len(raw)}u, {{{digest}}}}},")
+    cpp.extend(["};", f"cfg.scriptLevelAssets = {{projectLevels, {len(rows)}u}};"])
+    return "\n    ".join(cpp)
+
+
+def _validated_project_files(project_dir: Path, project_cfg: dict[str, Any]) -> dict[str, Path]:
+    raw_req_deps = project_cfg.get("requiredProjectFiles", [])
+    if not isinstance(raw_req_deps, list):
+        raise PipelineError("01_validate_config", "invalid_project_config", "'requiredProjectFiles' must be an array")
+    required_deps: list[str] = []
+    seen_req_deps: set[str] = set()
+    for dep in raw_req_deps:
+        if not isinstance(dep, str) or not dep.strip():
+            raise PipelineError("01_validate_config", "invalid_project_config", "requiredProjectFiles entries must be non-empty strings")
+        if dep in seen_req_deps:
+            raise PipelineError("01_validate_config", "invalid_project_config", f"Duplicate requiredProjectFiles entry '{dep}'")
+        seen_req_deps.add(dep)
+        required_deps.append(dep)
+    missing_deps: list[str] = []
+    validated_dep_paths: dict[str, Path] = {}
+    for dep in required_deps:
+        try:
+            dep_path = safe_join(project_dir, dep, label="requiredProjectFiles entry")
+        except PathTraversalError as exc:
+            raise PipelineError("01_validate_config", "path_traversal_rejected", str(exc), {"path": dep}) from exc
+        validated_dep_paths[dep] = dep_path
+        if not dep_path.is_file():
+            missing_deps.append(dep)
+    if missing_deps:
+        raise PipelineError(
+            "01_validate_config",
+            "missing_project_dependency",
+            f"Missing required project dependencies: {', '.join(missing_deps)}",
+            {"missingDependencies": missing_deps},
+        )
+    return validated_dep_paths
+
+
+def _resolve_runtime2d_entry(
+    project_cfg: dict[str, Any], deps: dict[str, Path], *, stage: str = "04_cook_assets"
+) -> str:
+    """Select the same explicit entry for development checks and both delivery profiles."""
+    r2d_raw = project_cfg.get("runtime2d", {})
+    has_top_entry = "entryScript" in project_cfg and project_cfg.get("entryScript") is not None
+    has_r2d_entry = "entryScript" in r2d_raw and r2d_raw.get("entryScript") is not None
+    if has_top_entry and has_r2d_entry and project_cfg.get("entryScript") != r2d_raw.get("entryScript"):
+        raise PipelineError(
+            stage,
+            "conflicting_entry_script",
+            f"Conflicting entryScript values: root={project_cfg.get('entryScript')!r} vs runtime2d={r2d_raw.get('entryScript')!r}",
+            {"fields": ["entryScript", "runtime2d.entryScript"]},
+        )
+    script_rel = project_cfg.get("entryScript") if has_top_entry else r2d_raw.get("entryScript")
+    if not isinstance(script_rel, str) or not script_rel.strip() or script_rel not in deps:
+        raise PipelineError(
+            stage,
+            "missing_or_empty_script",
+            "runtime-2d script-driven delivery requires an explicit non-empty 'entryScript' listed in requiredProjectFiles "
+            "(automatic fallback to lexicographically first .das file is disabled)",
+            {"field": "entryScript"},
+        )
+    return script_rel
 
 
 def _cook_runtime2d_assets(
@@ -1468,6 +1774,8 @@ def _cook_runtime2d_assets(
     *,
     dynamic_script_allowed: bool,
     web_script_profile: str = "interpreter",
+    effect_compiler_path: Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], str, bytes | None]:
     """Cook generic runtime-2d project content with strict PKG-05 non-empty validation (zero sample fallback)."""
     if not deps:
@@ -1505,6 +1813,20 @@ def _cook_runtime2d_assets(
             "runtime2d.atlasManifestJson must reference a JSON file listed in requiredProjectFiles",
         )
     atlas = None
+    map_rel = r2d_raw.get("actionMapJson")
+    if "actionMapSha256" in r2d_raw or "actionMapJson" in project_cfg:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                            "Use runtime2d.actionMapJson. Its digest is generated by the builder")
+    if "actionMapJson" in r2d_raw and (not _web_project_path(map_rel, ".json") or map_rel not in deps):
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                            "runtime2d.actionMapJson must reference a JSON file in requiredProjectFiles")
+    graph_rel = r2d_raw.get("localeFallbackGraphJson")
+    if "localeFallbackGraphJson" in r2d_raw and (
+        not _web_project_path(graph_rel, ".json") or graph_rel not in deps
+    ):
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                            "runtime2d.localeFallbackGraphJson must reference a JSON file in requiredProjectFiles")
+    locale_graph = None
 
     # Validate any declared JSON data/level files in requiredProjectFiles (reject empty/corrupt JSON).
     for dep_name in sorted(deps):
@@ -1515,11 +1837,15 @@ def _cook_runtime2d_assets(
             try:
                 parsed = json.loads(
                     raw_json, parse_constant=_reject_json_constant,
-                    object_pairs_hook=_reject_duplicate_json_keys if dep_name == atlas_rel else None,
+                    object_pairs_hook=_reject_duplicate_json_keys if dep_name in (atlas_rel, graph_rel, map_rel) else None,
                 )
                 if dep_name == atlas_rel:
                     atlas = parsed
-            except ValueError as exc:
+                if dep_name == graph_rel:
+                    locale_graph = parsed
+                if dep_name == map_rel:
+                    compile_project_map(parsed, "cfg")
+            except (ValueError, RecursionError) as exc:
                 raise PipelineError(
                     "04_cook_assets", "invalid_runtime2d_assets", f"Malformed JSON asset '{dep_name}': {exc}"
                 ) from exc
@@ -1562,24 +1888,7 @@ def _cook_runtime2d_assets(
     sim_mode = _resolve_web_simulation_mode(project_cfg)
 
     # Validate explicit entryScript strictly (zero lexicographic .das fallback, must live in requiredProjectFiles & export on_step).
-    has_top_entry = "entryScript" in project_cfg and project_cfg.get("entryScript") is not None
-    has_r2d_entry = "entryScript" in r2d_raw and r2d_raw.get("entryScript") is not None
-    if has_top_entry and has_r2d_entry and project_cfg.get("entryScript") != r2d_raw.get("entryScript"):
-        raise PipelineError(
-            "04_cook_assets",
-            "conflicting_entry_script",
-            f"Conflicting entryScript values: root={project_cfg.get('entryScript')!r} vs runtime2d={r2d_raw.get('entryScript')!r}",
-            {"fields": ["entryScript", "runtime2d.entryScript"]},
-        )
-    script_rel = project_cfg.get("entryScript") if has_top_entry else r2d_raw.get("entryScript")
-    if not isinstance(script_rel, str) or not script_rel.strip() or script_rel not in deps:
-        raise PipelineError(
-            "04_cook_assets",
-            "missing_or_empty_script",
-            "runtime-2d script-driven delivery requires an explicit non-empty 'entryScript' listed in requiredProjectFiles "
-            "(automatic fallback to lexicographically first .das file is disabled)",
-            {"field": "entryScript"},
-        )
+    script_rel = _resolve_runtime2d_entry(project_cfg, deps)
     script_bytes = read_dep_bytes(script_rel)
     script_text = decode_non_empty_utf8(
         script_rel, script_bytes, err_code="missing_or_empty_script", label="daScript entry"
@@ -1619,61 +1928,29 @@ def _cook_runtime2d_assets(
     loc_cfg = project_cfg.get("locales", {})
     if not isinstance(loc_cfg, dict):
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "'locales' must be a JSON object")
-    locale_specs = (
-        ("localeZhHans", "zh-Hans", "content/locales/zh-Hans.csv", "zh-hans.csv"),
-        ("localeEnUs", "en-US", "content/locales/en-US.csv", "en-us.csv"),
-        ("localeZhHant", "zh-Hant", "content/locales/zh-Hant.csv", "zh-hant.csv"),
-    )
+    locale_files = dict(loc_cfg)
+    fixed_keys = {tag: key for key, tag in FIXED_LOCALES.items()}
+    # Keep the legacy fixed-name lookup, but do not silently select among ambiguous files.
+    for tag in fixed_keys:
+        if tag not in locale_files:
+            matches = [path for path in deps if path.rsplit("/", 1)[-1].lower() == tag.lower() + ".csv"]
+            if len(matches) > 1:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                                    f"Duplicate locale {tag!r}: declare one file in locales")
+            if matches:
+                locale_files[tag] = matches[0]
+    try:
+        locale_meta = resolve_locale_graph(r2d_raw, locale_files, locale_graph)
+    except ValueError as exc:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", str(exc)) from exc
     locale_payloads: list[tuple[str, str, bytes]] = []
-    handled_locale_tags: set[str] = set()
-    for asset_key, tag, out_rel, suffix in locale_specs:
-        loc_rel = loc_cfg.get(tag) or next((n for n in sorted(deps) if n.lower().endswith(suffix)), None)
-        if loc_rel is not None:
-            if loc_rel not in deps:
-                raise PipelineError(
-                    "04_cook_assets",
-                    "invalid_runtime2d_assets",
-                    f"Locale '{tag}' file '{loc_rel}' must be listed in requiredProjectFiles",
-                )
-            loc_bytes = read_dep_bytes(loc_rel)
-            loc_text = decode_non_empty_utf8(
-                loc_rel, loc_bytes, err_code="invalid_runtime2d_assets", label=f"Locale CSV ({tag})"
-            )
-            if "," not in loc_text:
-                raise PipelineError(
-                    "04_cook_assets",
-                    "invalid_runtime2d_assets",
-                    f"Locale CSV '{loc_rel}' must contain comma-separated header and entries",
-                )
-            locale_payloads.append((asset_key, out_rel, loc_bytes))
-            handled_locale_tags.add(tag)
-
-    for tag in sorted(loc_cfg):
-        if tag in handled_locale_tags:
-            continue
-        try:
-            safe_tag = validate_identifier(str(tag), label="locale tag")
-        except PathTraversalError as exc:
-            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", str(exc)) from exc
-        loc_rel = loc_cfg[tag]
+    for tag, loc_rel in sorted(locale_files.items()):
         if not isinstance(loc_rel, str) or loc_rel not in deps:
-            raise PipelineError(
-                "04_cook_assets",
-                "invalid_runtime2d_assets",
-                f"Locale '{safe_tag}' file '{loc_rel}' must be listed in requiredProjectFiles",
-            )
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                                f"Locale '{tag}' file '{loc_rel}' must be listed in requiredProjectFiles")
         loc_bytes = read_dep_bytes(loc_rel)
-        loc_text = decode_non_empty_utf8(
-            loc_rel, loc_bytes, err_code="invalid_runtime2d_assets", label=f"Locale CSV ({safe_tag})"
-        )
-        if "," not in loc_text:
-            raise PipelineError(
-                "04_cook_assets",
-                "invalid_runtime2d_assets",
-                f"Locale CSV '{loc_rel}' must contain comma-separated header and entries",
-            )
-        locale_payloads.append((f"locale:{safe_tag}", f"content/locales/{safe_tag}.csv", loc_bytes))
-        handled_locale_tags.add(safe_tag)
+        _locale_csv_sizes(loc_bytes, loc_rel)
+        locale_payloads.append((fixed_keys.get(tag, f"locale:{tag}"), f"content/locales/{tag}.csv", loc_bytes))
 
     # Optional external sprite PNG (primary sprite sheet + any extra .png assets in requiredProjectFiles).
     # C12-01: Full PNG chunk/CRC-32/IHDR/IEND/zlib/unfilter validation (rejects 24B truncated & missing-IEND PNGs).
@@ -1697,10 +1974,13 @@ def _cook_runtime2d_assets(
             png_sizes[dep_name] = _validate_png_bytes(png_bytes, dep_name)
             extra_png_payloads.append((f"png:{dep_name}", f"content/{dep_name}", png_bytes))
 
+    if atlas_rel is not None:
+        _validate_atlas_manifest(atlas_rel, atlas, png_sizes)
+
     # Optional data-driven VFX emitter JSON (animation clip JSON retired under ADR-0020).
-    vfx_rel = project_cfg.get("vfxJson") or r2d_raw.get("vfxJson")
     vfx_bytes: bytes | None = None
-    if vfx_rel is not None:
+    if "vfxJson" in project_cfg or "vfxJson" in r2d_raw:
+        vfx_rel = project_cfg.get("vfxJson", r2d_raw.get("vfxJson"))
         if not isinstance(vfx_rel, str) or vfx_rel not in deps:
             raise PipelineError(
                 "04_cook_assets",
@@ -1708,6 +1988,9 @@ def _cook_runtime2d_assets(
                 f"vfxJson '{vfx_rel}' must be listed in requiredProjectFiles",
             )
         vfx_bytes = read_dep_bytes(vfx_rel)
+        if len(vfx_bytes) > 256 * 1024:  # vfx::kMaxVfxJsonBytes, before the host tool reads its input.
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                                f"vfxJson '{vfx_rel}' exceeds the 256 KiB emitter limit")
         vfx_text = decode_non_empty_utf8(
             vfx_rel, vfx_bytes, err_code="invalid_runtime2d_assets", label="VFX emitter JSON"
         )
@@ -1717,6 +2000,11 @@ def _cook_runtime2d_assets(
             raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Malformed vfxJson '{vfx_rel}': {exc}") from exc
         if not isinstance(vfx_obj, dict) or not vfx_obj:
             raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"vfxJson '{vfx_rel}' must be a non-empty JSON object")
+        if vfx_obj.get("schema") == 2:
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
+                                f"vfxJson '{vfx_rel}' expects a schema 1 emitter, register schema 2 as an Effect in presentationCatalog")
+        _validate_emitter_textures(vfx_rel, vfx_obj, atlas)
+        _validate_vfx_emitter(vfx_rel, vfx_bytes, effect_compiler_path, env if env is not None else dict(os.environ))
 
     extra_data_payloads: list[tuple[str, str, bytes]] = []
     extra_ui_bytes = 0
@@ -1758,7 +2046,6 @@ def _cook_runtime2d_assets(
     width = r2d_raw.get("width", 640)
     height = r2d_raw.get("height", 384)
     initial_scene = str(r2d_raw.get("initialSceneName", "stage_01"))
-    initial_locale = str(r2d_raw.get("initialLocale", "zh-Hans"))
     if type(initial_level) is not int or not 1 <= initial_level <= 1000000:
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.initialLevelId must be int in 1..1000000")
     if type(width) is not int or not 64 <= width <= 4096:
@@ -1767,15 +2054,10 @@ def _cook_runtime2d_assets(
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.height must be int in 64..4096")
     if not initial_scene.strip() or len(initial_scene) > 47:
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.initialSceneName must be 1..47 chars")
-    allowed_initial_locales = {"zh-Hans", "en-US", "zh-Hant", "en", "zh", "de", "fr", "es", "ja", "ko", "pt"} | handled_locale_tags
-    if initial_locale not in allowed_initial_locales:
-        raise PipelineError(
-            "04_cook_assets", "invalid_runtime2d_assets", f"Unsupported runtime2d.initialLocale '{initial_locale}'"
-        )
     r2d_meta: dict[str, Any] = {
         "initialLevelId": initial_level,
         "initialSceneName": initial_scene,
-        "initialLocale": initial_locale,
+        **locale_meta,
         "width": width,
         "height": height,
         "scriptBackend": script_backend,
@@ -1783,8 +2065,9 @@ def _cook_runtime2d_assets(
         "entryScript": script_rel,
     }
     if atlas_rel is not None:
-        _validate_atlas_manifest(atlas_rel, atlas, png_sizes)
         r2d_meta["atlasManifestJson"] = atlas_rel
+    if map_rel is not None:
+        r2d_meta.update(actionMapJson=map_rel, actionMapSha256=hashes[map_rel])
     if web_script_profile == "nano-aot" and script_bytes is not None and script_rel is not None:
         r2d_meta["webScriptProfile"] = "nano-aot"
         r2d_meta["aotScriptSource"] = {
@@ -1926,15 +2209,21 @@ def _classify_artifact_role(rel_path: str) -> str:
 NATIVE_TARGETS = ("android", "windows", "ios")
 
 
+def _native_spine_lock_required(target: str, native_dir: Path | None, presentation: dict | None) -> bool:
+    return (native_dir is not None and target in NATIVE_TARGETS
+            and (presentation or {}).get("spine", {}).get("officialVendorAdmitted") is True)
+
+
 def resolve_release_lock(
     lock: Path, pin: str, inventory_path: Path, *,
     target: str, profile: str, backend: str, abi: str,
     execution_env: dict[str, str] | None = None, runtime: bool = False,
     web_script_profile: str = "interpreter",
+    official_spine: bool = False,
 ) -> tuple[dict[str, Any], dict[str, int], dict[str, str]]:
     """Re-measure the approved installation before export or independent package validation."""
     from .toolchain_lock import (
-        ToolchainLockError, load_inventory, verified_build_environment, verify_toolchain_lock,
+        ToolchainLockError, load_inventory, locked_spine_checkout, verified_build_environment, verify_toolchain_lock,
     )
     try:
         inventory = load_inventory(inventory_path)
@@ -1942,6 +2231,8 @@ def resolve_release_lock(
             lock, pin, inventory, target=target, backend_type=backend, profile=profile,
             abi=abi, configuration="Release",
         )
+        if official_spine:
+            locked_spine_checkout(inventory)
         versions: dict[str, int] = {}
         environment: dict[str, str] = {}
         if execution_env is not None:
@@ -2016,6 +2307,107 @@ def _restore_interrupted_publish(out_dir: Path, backup_dir: Path) -> None:
         os.replace(backup_dir, out_dir)
 
 
+def install_staged_directory(package: Path, out: Path, backup: Path) -> None:
+    """Install on one volume. The single writer owns all three disjoint paths.
+
+    The caller reserves an empty backup path and manages its lifetime after success.
+    Keep the previous tree at its backup path if the restore itself is blocked.
+    """
+    if os.path.lexists(backup):
+        raise FileExistsError(backup)
+    had_output = out.is_dir()
+    try:
+        if had_output:
+            os.replace(out, backup)
+        os.replace(package, out)
+    except BaseException:
+        if had_output:
+            _restore_interrupted_publish(out, backup)
+        raise
+
+
+def _verify_native_copy(candidate: Path, expected: str) -> None:
+    index = candidate / "native_package.json"
+    data = index.read_bytes()
+    if index.is_symlink() or sha256_hex(data) != expected:
+        raise PipelineError("09_smoke_report", "native_package_changed", "Native input metadata changed during copy")
+    files = json.loads(data)["files"]
+    if not files or {p.name for p in candidate.iterdir()} != set(files) | {index.name}:
+        raise PipelineError("09_smoke_report", "native_package_changed", "Incomplete native input file set")
+    for name, digest in files.items():
+        path = candidate / name
+        if path.is_symlink() or not path.is_file() or sha256_hex(path.read_bytes()) != digest:
+            raise PipelineError("09_smoke_report", "native_package_changed", f"Native input changed during copy: {name}")
+
+
+def _discard_candidate(candidate: Path, identity: os.stat_result) -> None:
+    # The sibling "previous" may be the only copy of the old logs after a blocked restore.
+    with suppress(OSError):
+        if os.path.samestat(identity, candidate.stat(follow_symlinks=False)):
+            shutil.rmtree(candidate, ignore_errors=True)
+    with suppress(OSError):
+        candidate.parent.rmdir()  # Only succeeds if no recovery files remain.
+
+
+def _move_auxiliary(source: Path, destination: Path, undo: ExitStack) -> None:
+    identity = source.stat(follow_symlinks=False)
+
+    def restore() -> None:
+        try:
+            if (not os.path.samestat(identity, destination.stat(follow_symlinks=False))
+                    or source.exists() or source.is_symlink()):
+                raise FileExistsError("Auxiliary destination changed during install")
+            os.rename(destination, source)
+        except OSError as exc:
+            raise PipelineError("09_smoke_report", "auxiliary_restore_failed",
+                                f"Could not restore {source} from {destination}: {exc}") from exc
+
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    os.rename(source, destination)
+    undo.callback(restore)
+
+
+def _publish_outputs(package: Path, out: Path, backup: Path, stages: Path, logs: Path | None,
+                     generated: Path | None, native: Path | None, manifest: dict[str, Any]) -> None:
+    # Single writer. Auxiliary directories may be on a different volume from the package.
+    with ExitStack() as scratch, ExitStack() as undo:
+        def prepare(source: Path, destination: Path) -> Path:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            candidate = Path(tempfile.mkdtemp(prefix=".nova_aux_", dir=destination.parent)) / "candidate"
+            candidate.mkdir()
+            scratch.callback(_discard_candidate, candidate, candidate.stat(follow_symlinks=False))
+            shutil.copytree(source, candidate, dirs_exist_ok=True)
+            return candidate
+
+        if generated is not None and native is not None:
+            try:
+                candidate = prepare(generated, native)
+                _verify_native_copy(candidate, manifest["nativePackageSha256"])
+                _move_auxiliary(candidate, native, undo)
+            except OSError as exc:
+                raise PipelineError("09_smoke_report", "native_package_copy_failed", str(exc)) from exc
+        previous = None
+        if logs is not None:
+            new_logs = prepare(stages, logs)
+            if logs.exists():
+                if (not logs.is_dir() or logs.is_symlink()
+                        or any(item.is_symlink() or not (stages / item.relative_to(logs)).exists()
+                               or item.is_file() != (stages / item.relative_to(logs)).is_file()
+                               for item in logs.rglob("*"))):
+                    raise PipelineError("09_smoke_report", "stage_logs_invalid",
+                                        f"Cannot replace unrelated files in stage log directory: {logs}")
+                previous = new_logs.parent / "previous"
+                _move_auxiliary(logs, previous, undo)
+            _move_auxiliary(new_logs, logs, undo)
+        if out.is_dir() and backup.exists():
+            shutil.rmtree(backup)
+        install_staged_directory(package, out, backup)
+        undo.pop_all()
+        if previous is not None:
+            shutil.rmtree(previous, ignore_errors=True)
+
+
 def run_export_pipeline(
     *,
     project_dir: Path,
@@ -2031,6 +2423,7 @@ def run_export_pipeline(
     overlay_dir: Path | None = None,
     signing_key_path: Path | None = None,
     compile_native: bool = False,
+    spine_vendor_dir: Path | None = None,
     runtime_mode: str | None = None,
     web_script_profile: str | None = None,
     fail_at_stage: str | None = None,
@@ -2056,7 +2449,7 @@ def run_export_pipeline(
             f"Profile {profile} is not valid for {target}", {"target": target, "profile": profile},
         )
     if native_package_dir is not None:
-        if target not in NATIVE_TARGETS or native_package_dir.exists() or native_package_dir.is_symlink():
+        if target not in NATIVE_TARGETS or native_package_dir.is_symlink():
             raise PipelineError(
                 "01_validate_config", "invalid_native_package_dir",
                 "Native generation requires an unused directory and a native target", {"target": target},
@@ -2083,15 +2476,19 @@ def run_export_pipeline(
             f"No --compile-native implementation for {target}. Omit this flag for a template-only export.",
             {"target": target, "supportedTargets": ["web"]},
         )
+    if spine_vendor_dir is not None and not compile_native:
+        raise PipelineError("01_validate_config", "invalid_spine_vendor",
+                            "--spine-vendor-dir requires --target web --compile-native")
     toolchain_identity: dict[str, Any] = {}
     metal_versions: dict[str, int] = {}
     env = _default_toolchain_env() if target == "web" else dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
 
-    def check_execution_lock():
+    def check_execution_lock(*, official_spine=False):
         return resolve_release_lock(
             toolchain_lock, toolchain_sha256, toolchain_inventory, target=target, profile=profile,
             backend=policy["gpuBackend"], abi=policy["abis"][0], execution_env=env,
             runtime=compile_native or native_package_dir is not None, web_script_profile=web_script_profile,
+            official_spine=official_spine,
         )
     if any(value is not None for value in (toolchain_lock, toolchain_sha256, toolchain_inventory)):
         if not (toolchain_lock and toolchain_sha256 and toolchain_inventory) or len(policy["abis"]) != 1:
@@ -2183,6 +2580,14 @@ def run_export_pipeline(
         runtime_mode = runtime_mode or project_cfg.get("runtimeMode")
     script_mode = "nano-aot" if runtime_mode and target in NATIVE_TARGETS else web_script_profile
     _restore_interrupted_publish(out_dir, backup_dir)
+    # A hard exit between package renames can leave the new native inputs
+    # installed. Recover the previous package first, but never reuse those inputs.
+    if native_package_dir is not None and native_package_dir.exists():
+        raise PipelineError(
+            "01_validate_config", "invalid_native_package_dir",
+            "Native inputs already exist. Preserve them for inspection and retry with an unused --native-package-dir",
+            {"target": target},
+        )
     templates_root = resolved_templates_root
     out_dir.parent.mkdir(parents=True, exist_ok=True)
 
@@ -2247,38 +2652,18 @@ def run_export_pipeline(
             ):
                 raise PipelineError(
                     "01_validate_config", "invalid_project_config",
-                    "Compiled Web Runtime2D requires gameId to match [A-Za-z0-9_-]{1,47}",
+                    "Compiled Runtime2D and native build inputs require gameId to match [A-Za-z0-9_-]{1,47}",
                     {"field": "gameId", "target": target},
                 )
-        raw_req_deps = project_cfg.get("requiredProjectFiles", [])
-        if not isinstance(raw_req_deps, list):
-            raise PipelineError("01_validate_config", "invalid_project_config", "'requiredProjectFiles' must be an array")
-        required_deps: list[str] = []
-        seen_req_deps: set[str] = set()
-        for dep in raw_req_deps:
-            if not isinstance(dep, str) or not dep.strip():
-                raise PipelineError("01_validate_config", "invalid_project_config", "requiredProjectFiles entries must be non-empty strings")
-            if dep in seen_req_deps:
-                raise PipelineError("01_validate_config", "invalid_project_config", f"Duplicate requiredProjectFiles entry '{dep}'")
-            seen_req_deps.add(dep)
-            required_deps.append(dep)
-        missing_deps: list[str] = []
-        validated_dep_paths: dict[str, Path] = {}
-        for dep in required_deps:
-            try:
-                dep_path = safe_join(project_dir, dep, label="requiredProjectFiles entry")
-            except PathTraversalError as exc:
-                raise PipelineError("01_validate_config", "path_traversal_rejected", str(exc), {"path": dep}) from exc
-            validated_dep_paths[dep] = dep_path
-            if not dep_path.is_file():
-                missing_deps.append(dep)
-        if missing_deps:
-            raise PipelineError(
-                "01_validate_config",
-                "missing_project_dependency",
-                f"Missing required project dependencies: {', '.join(missing_deps)}",
-                {"missingDependencies": missing_deps},
-            )
+        raw_runtime = project_cfg.get("runtime2d", {})
+        async_levels = raw_runtime.get("asyncLevelLoading", False) if isinstance(raw_runtime, dict) else False
+        level_fields = ("asyncLevelLoading", "scriptLevelAssets", "scriptLevelAssetsSha256")
+        if (type(async_levels) is not bool or any(key in project_cfg for key in level_fields)
+                or (isinstance(raw_runtime, dict) and any(key in raw_runtime for key in level_fields[1:]))
+                or (async_levels and (target != "web" or runtime_mode != "runtime-2d"))):
+            raise PipelineError("01_validate_config", "invalid_project_config",
+                                "runtime2d.asyncLevelLoading must be a boolean for Web Runtime2D; level metadata is generated")
+        validated_dep_paths = _validated_project_files(project_dir, project_cfg)
         _record_stage(
             "01_validate_config",
             {"projectName": project_name, "target": target, "profile": profile, "policyVersion": policy["policyVersion"]},
@@ -2312,7 +2697,7 @@ def run_export_pipeline(
 
         # ---- Stage 3: Freeze source/content IDs & Schema hashes ----
         source_fingerprints: dict[str, str] = {}
-        for rel in sorted(required_deps):
+        for rel in sorted(validated_dep_paths):
             dep_path = validated_dep_paths[rel]
             source_fingerprints[rel] = sha256_hex(dep_path.read_bytes())
         schema_hash = sha256_hex(canonical_json_bytes(project_cfg.get("schema", {"assetSchema": 1})))
@@ -2358,34 +2743,16 @@ def run_export_pipeline(
                                 shader_source_fingerprints[rel] = sha256_hex(sp.read_bytes())
                         except PathTraversalError:
                             pass
-        build_id_seed = canonical_json_bytes({
-            "projectName": project_name,
-            **({"gameId": game_id} if runtime_mode == "runtime-2d" else {}),
-            "target": target,
-            "profile": profile,
-            "backendType": policy["gpuBackend"],
-            "abis": policy["abis"],
-            **toolchain_identity,
-            "compileNative": bool(compile_native),
-            **({"nativeBuildInputs": True} if native_package_dir is not None else {}),
-            "templateDigest": template_digest,
-            **({"shaderPasses": project_cfg["shaderPasses"]} if project_cfg.get("shaderPasses") else {}),
-            **({"shaderSources": shader_source_fingerprints} if shader_source_fingerprints else {}),
-            **({"presentationCatalog": project_cfg["presentationCatalog"]} if project_cfg.get("presentationCatalog") is not None else {}),
-            **({"presentationProfile": project_cfg["presentationProfile"]} if project_cfg.get("presentationProfile") is not None else {}),
-            **({"featureSwitches": project_cfg["featureSwitches"]} if project_cfg.get("featureSwitches") is not None else {}),
-            **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
-            **({"webScriptProfile": web_script_profile} if web_script_profile != "interpreter" else {}),
-            "schemaHash": schema_hash,
-            "apiSchemaSha256": api_schema_sha256,
-            "featureHash": feature_hash,
-            "sources": source_fingerprints,
-            **({"runtime2d": project_cfg.get("runtime2d", {})} if runtime_mode == "runtime-2d" else {}),
-            **({"simulationMode": web_simulation_mode} if runtime_mode == "runtime-2d" and web_simulation_mode is not None else {}),
-            **({"vfxJson": project_cfg.get("vfxJson")} if runtime_mode == "runtime-2d" and project_cfg.get("vfxJson") is not None else {}),
-            "policyVersion": policy["policyVersion"],
-        })
-        build_id = "nova-" + sha256_hex(build_id_seed)[:16]
+        build_id = _project_build_id(
+            project_cfg=project_cfg, project_name=project_name, game_id=game_id, target=target,
+            profile=profile, policy=policy, toolchain_identity=toolchain_identity,
+            compile_native=compile_native, native_inputs=native_package_dir is not None,
+            template_digest=template_digest, shader_source_fingerprints=shader_source_fingerprints,
+            runtime_mode=runtime_mode, web_script_profile=web_script_profile, schema_hash=schema_hash,
+            api_schema_sha256=api_schema_sha256, feature_hash=feature_hash,
+            source_fingerprints=source_fingerprints, async_levels=async_levels,
+            web_simulation_mode=web_simulation_mode,
+        )
         _record_stage(
             "03_freeze_ids",
             {
@@ -2408,6 +2775,7 @@ def run_export_pipeline(
         _validate_subpackage_closure(project_cfg)
 
         gpu_backend = resolved["capabilityTable"]["gpuBackend"]
+        third_party_licenses = _build_third_party_licenses(project_cfg, resolved["enabledModules"])
         presentation_profile_meta: dict[str, Any] | None = None
         if project_cfg.get("presentationProfile") is not None:
             try:
@@ -2417,11 +2785,22 @@ def run_export_pipeline(
                     profile_name=profile,
                     gpu_backend=gpu_backend,
                     enabled_modules=resolved["enabledModules"],
-                    third_party_licenses=_build_third_party_licenses(project_cfg, resolved["enabledModules"]),
+                    third_party_licenses=third_party_licenses,
                     engine_root=Path(__file__).resolve().parents[3],
                 )
             except EnhancedProfileError as exc:
                 raise PipelineError("02_resolve_profile", exc.code, exc.message, exc.details) from exc
+        web_vendor = None
+        if web_game:
+            spine = (presentation_profile_meta or {}).get("spine", {})
+            required = bool(spine.get("required") or spine.get("officialVendorAdmitted"))
+            if required and (spine.get("officialVendorAdmitted") is not True or signing_seed is None):
+                raise PipelineError("02_resolve_profile", "invalid_spine_vendor",
+                                    "Required Web Spine needs signed official Spine 4.2 admission")
+            try:
+                web_vendor = admitted_checkout(spine_vendor_dir, required=required, inventory=toolchain_inventory)
+            except (OSError, ValueError) as exc:
+                raise PipelineError("02_resolve_profile", "invalid_spine_vendor", str(exc)) from exc
         prewarm_v2_rel: str | None = None
         prewarm_v2_sha = ""
         prewarm_summary: dict[str, Any] | None = None
@@ -2535,7 +2914,16 @@ def run_export_pipeline(
                 content_dir,
                 dynamic_script_allowed=bool(resolved["capabilityTable"]["dynamicScriptAllowed"]),
                 web_script_profile=script_mode,
+                effect_compiler_path=effect_compiler_path,
+                env=env,
             )
+            if async_levels:
+                try:
+                    rows = _script_level_table(project_dir, project_cfg, runtime2d_meta, package_stage, runtime2d_assets)
+                except (ValueError, OSError, RecursionError) as exc:
+                    raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", str(exc)) from exc
+                runtime2d_meta["scriptLevelAssets"] = rows
+                runtime2d_meta["scriptLevelAssetsSha256"] = sha256_hex(canonical_json_bytes(rows))
             bootstrap["runtimeMode"] = "runtime-2d"
             bootstrap["gameId"] = game_id
             bootstrap["runtime2d"] = runtime2d_meta
@@ -2656,6 +3044,19 @@ def run_export_pipeline(
                     else False
                 ),
             }
+        if web_game:
+            try:
+                required = official_spine_required({
+                    "presentationProfile": presentation_profile_meta or {},
+                    "presentationFeatures": presentation_features_meta or {},
+                    "thirdPartyLicenses": third_party_licenses,
+                })
+                if required != (web_vendor is not None):
+                    raise ValueError("Web Spine profile changed while cooking")
+                if required:
+                    require_web_spine_catalog(presentation_catalog_meta)
+            except ValueError as exc:
+                raise PipelineError("04_cook_assets", "invalid_spine_vendor", str(exc)) from exc
         if presentation_catalog_meta is not None:
             bootstrap["presentationCatalog"] = presentation_catalog_meta
         if presentation_profile_meta is not None:
@@ -2769,7 +3170,12 @@ def run_export_pipeline(
             "PRESENTATION_PAYLOAD_SHA256": presentation_catalog_meta["payloadSha256"] if presentation_catalog_meta else "",
             "PRESENTATION_EXPLICIT_EMPTY": "1" if (presentation_catalog_meta and presentation_catalog_meta.get("explicitEmpty")) else "0",
             "PRESENTATION_SPINE_ENABLED": "1" if (presentation_features_meta and presentation_features_meta.get("spineEnabled")) else "0",
+            "PRESENTATION_SPINE_REQUIRED": "1" if (presentation_profile_meta or {}).get("spine", {}).get("required") else "0",
+            "PRESENTATION_SPINE_OFFICIAL": "1" if (presentation_features_meta or {}).get("officialSpineVendorAdmitted") else "0",
             "PRESENTATION_COMPUTE_ENABLED": "1" if (presentation_features_meta and presentation_features_meta.get("computeEnabled")) else "0",
+            "PRESENTATION_ACTIVE": "1" if presentation_features_meta else "0",
+            "PRESENTATION_EFFECT_MODE": (presentation_features_meta or {}).get("computeRequestedMode", "Auto"),
+            "PRESENTATION_PROJECT_MATERIALS": "1" if project_shader_materials else "0",
         }
         if runtime_mode == "runtime-2d":
             def _opt_asset(k: str) -> tuple[str, str, str]:
@@ -2784,9 +3190,22 @@ def run_export_pipeline(
             ht_p, ht_h, _ = _opt_asset("localeZhHant")
             spr_p, spr_h, _ = _opt_asset("spritePng")
             vfx_p, vfx_h, _ = _opt_asset("vfxJson")
+            try:
+                level_code = _script_level_code(
+                    package_stage, runtime2d_meta, runtime2d_assets, templates_root, enabled=async_levels,
+                )
+                input_code = project_input_code(package_stage, runtime2d_assets, runtime2d_meta, "cfg")
+                if input_code and (target == "web" or native_package_dir is not None):
+                    check_input_templates(templates_root, target)
+            except (OSError, ValueError) as exc:
+                raise PipelineError("05_plan_generate", "invalid_runtime2d_assets", str(exc)) from exc
             sim_mode = str(runtime2d_meta["simulationMode"])
             sim_mode_enum = "SimulationMode::ScriptDriven"
             template_vars.update({
+                "APPLY_SCRIPT_LEVEL_ASSETS": level_code,
+                "SCRIPT_LEVEL_ASSETS_SHA256": runtime2d_meta.get("scriptLevelAssetsSha256", ""),
+                "APPLY_PROJECT_INPUT_MAP": input_code,
+                "PROJECT_INPUT_MAP_SHA256": runtime2d_meta.get("actionMapSha256", ""),
                 "VIEWPORT_WIDTH": str(runtime2d_meta["width"]),
                 "VIEWPORT_HEIGHT": str(runtime2d_meta["height"]),
                 "SIMULATION_MODE": sim_mode,
@@ -2903,6 +3322,7 @@ def run_export_pipeline(
                     enable_dascript=enable_das,
                     web_script_profile=web_script_profile,
                     aot_script_bytes=runtime2d_aot_script_bytes,
+                    spine_vendor_dir=web_vendor,
                 )
                 compiled_wasm_path = package_stage / wasm_name
                 if not compiled_wasm_path.is_file():
@@ -2912,7 +3332,7 @@ def run_export_pipeline(
                     raise RuntimeError(f"Compiled WASM binary '{wasm_name}' failed magic/size integrity check ({len(compiled_wasm_head)} B)")
                 if not injected_link_symbols and web_compile_meta.get("linkMapEvidence"):
                     link_map_evidence = str(web_compile_meta["linkMapEvidence"])
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
                 err_code = "web_aot_compile_failed" if "daScript Nano AOT" in str(exc) else "web_compile_failed"
                 raise PipelineError("06_compile_link", err_code, str(exc)) from exc
         else:
@@ -2961,7 +3381,6 @@ def run_export_pipeline(
             })
 
         digests = compute_separate_digests(artifact_list)
-        third_party_licenses = _build_third_party_licenses(project_cfg, resolved["enabledModules"])
         font_licenses = list(project_cfg.get("fontLicenses", [
             {"name": "DejaVuSans-Subset", "license": "Bitstream-Vera", "subsettingPermitted": True},
         ]))
@@ -3043,6 +3462,8 @@ def run_export_pipeline(
             manifest["jsGlueBrotliBytes"] = web_budget["jsGlueBrotliBytes"]
             manifest["assetsBrotliBytes"] = web_budget["assetsBrotliBytes"]
             manifest["firstLoadTotalBrotliBytes"] = web_budget["firstLoadTotalBrotliBytes"]
+            if web_compile_meta.get("spineVendor"):
+                manifest["webSpineVendor"] = web_compile_meta["spineVendor"]
             if web_compile_meta.get("linkerMapAudit"):
                 manifest["webLinkMapAudit"] = web_compile_meta["linkerMapAudit"]
             if web_compile_meta.get("aotCodegen"):
@@ -3137,37 +3558,24 @@ def run_export_pipeline(
         _record_stage("09_smoke_report", {"smokeStatus": manifest["smokeResult"]["status"]}, smoke_logs)
         # Fail before copying or publishing outputs if the source, installed
         # bytes or the selected tool paths drifted while the build was running.
-        if toolchain_identity and check_execution_lock() != (toolchain_identity, metal_versions, env):
+        if web_vendor is not None:
+            try:
+                if admitted_checkout(spine_vendor_dir, required=True, inventory=toolchain_inventory) != web_vendor:
+                    raise ValueError("Spine checkout changed during Web export")
+            except (OSError, ValueError) as exc:
+                raise PipelineError("09_smoke_report", "invalid_spine_vendor", str(exc)) from exc
+        official_spine = web_vendor is not None or _native_spine_lock_required(
+            target, native_package_dir, presentation_profile_meta,
+        )
+        if toolchain_identity and check_execution_lock(official_spine=official_spine) != (toolchain_identity, metal_versions, env):
             raise PipelineError("09_smoke_report", "invalid_toolchain_lock", "Execution inputs changed during export")
 
-        # Keep .build_stages OUT of the distributable release package; export separately only if requested.
-        if resolved_stage_logs_dir is not None:
-            if resolved_stage_logs_dir.exists():
-                shutil.rmtree(resolved_stage_logs_dir)
-            resolved_stage_logs_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(stages_dir, resolved_stage_logs_dir)
-
-        # Single writer per output. Each rename is atomic, the pair is not.
-        # Verify disk space before swap; remove a stale backup only while the committed release is visible.
+        if _compute_template_fingerprint(templates_root, target) != template_digest:
+            raise PipelineError("09_smoke_report", "source_changed", "Template inputs changed during export")
         staged_bytes = sum(p.stat().st_size for p in package_stage.rglob("*") if p.is_file())
         _check_publish_disk_space(out_dir.parent, staged_bytes)
-        # Copy into a fresh destination only. No candidate can be reused as an installed release.
-        if generated_dir is not None and native_package_dir is not None:
-            try:
-                shutil.copytree(generated_dir, native_package_dir)
-                if sha256_hex((native_package_dir / "native_package.json").read_bytes()) != manifest["nativePackageSha256"]:
-                    raise PipelineError("09_smoke_report", "native_package_changed", "Native input metadata changed during copy")
-            except OSError as exc:
-                raise PipelineError("09_smoke_report", "native_package_copy_failed", str(exc)) from exc
-        try:
-            if out_dir.is_dir():
-                if backup_dir.exists():
-                    shutil.rmtree(backup_dir)
-                os.replace(out_dir, backup_dir)
-            os.replace(package_stage, out_dir)
-        except BaseException:
-            _restore_interrupted_publish(out_dir, backup_dir)
-            raise
+        _publish_outputs(package_stage, out_dir, backup_dir, stages_dir, resolved_stage_logs_dir,
+                         generated_dir, native_package_dir, manifest)
         # The install is committed. A busy backup can be cleaned next time.
         shutil.rmtree(backup_dir, ignore_errors=True)
         shutil.rmtree(staging_parent, ignore_errors=True)
@@ -3190,6 +3598,7 @@ def run_export_pipeline(
             "smokeResult": manifest["smokeResult"],
             **({"webBudget": web_budget} if web_budget is not None else {}),
         }
-    except Exception:
-        # Leave out_dir completely untouched on ANY failure; preserve redacted failure logs in staging_parent!
+    except BaseException:
+        # Preserve redacted stage evidence without exposing an uncommitted signed manifest.
+        (package_stage / "build-manifest.json").unlink(missing_ok=True)
         raise

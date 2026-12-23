@@ -268,6 +268,10 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "legacy_or_manual_probe",
         "On-demand UI model/binding and layout hardening suite (opt-in via --extra-suite)",
     ),
+    "tests/harden_kernel/verify_fixed_step.py": (
+        "legacy_or_manual_probe",
+        "Standalone C04 WASM fixed-step matrix, run separately from the baseline kernel verifier",
+    ),
     "tests/industrial_budget/verify.py": (
         "legacy_or_manual_probe",
         "Offline industrial budget diagnostics suite (TASK-009-04-prep; never changes performance gate, opt-in via --extra-suite)",
@@ -287,6 +291,10 @@ OUTSIDE_BATCH_CLASSIFICATION = {
     "tests/scene_stress/verify.py": (
         "legacy_or_manual_probe",
         "On-demand multi-world 50K scene stress suite (opt-in via --extra-suite)",
+    ),
+    "tests/reload_dascript/verify_web_reload.py": (
+        "device_or_external_blocked",
+        "Requires an exported Web interpreter game, script source, field ID and Chrome for live reload",
     ),
     "tests/reload_dascript/verify_world_bridge.py": (
         "legacy_or_manual_probe",
@@ -404,6 +412,10 @@ OUTSIDE_BATCH_CLASSIFICATION = {
     "tests/presentation/integration/verify.py": (
         "legacy_or_manual_probe",
         "Standalone P23 presentation assembly, TD-019 project shaderPasses, V00, and V17 integration verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/integration/verify_property_frames.py": (
+        "legacy_or_manual_probe",
+        "Offline property-frame comparison requires both raw D3D12 --dump-rgba runs with their original logs",
     ),
     "tests/presentation/td022_ui_memory/verify.py": (
         "legacy_or_manual_probe",
@@ -895,8 +907,9 @@ def unittest_metrics(log):
 
 
 def web_delivery(log):
-    marker = "PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok"
-    require(marker in log.splitlines(), "missing compiled Chrome lifecycle, input or shutdown trace")
+    marker = "PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok ime=ok"
+    records = [line for line in log.splitlines() if line.startswith("PASS WEB_HOST ")]
+    require(records == [marker], "expected one compiled Chrome lifecycle, input, shutdown and IME trace")
     return dict(delivery="compiled Chrome Runtime2D host", trace=log)
 
 
@@ -958,7 +971,7 @@ def check_compat_targets(data):
             "missing or inconsistent compatibility checks")
 
 
-def suite_metrics(name, folder, track=Path):
+def suite_metrics(name, folder, track=Path, *, extra_script=None):
     def read_report(path):
         return read(track(path))
 
@@ -983,7 +996,7 @@ def suite_metrics(name, folder, track=Path):
                 and checks[0].get("compiled") is True and checks[0].get("browserExecuted") is True
                 and checks[0].get("physicalDeviceExecuted") is False
                 and checks[0].get("trace") == dict(
-                    lifecycle="ok", input="ok", surface="ok", identity="ok", shutdown="ok"),
+                    lifecycle="ok", input="ok", ime="ok", surface="ok", identity="ok", shutdown="ok"),
                 "incomplete compiled browser evidence")
         return dict(**web_delivery(log), checks=checks)
     if name == "docs":
@@ -1105,11 +1118,8 @@ def suite_metrics(name, folder, track=Path):
         from industrial_metrics import industrial_metrics
         return industrial_metrics(name, run_dir, log, track)
     if name not in SUITES:
-        data = read_report(folder / "summary.json")
-        require(data.get("result") == "PASS" and not data.get("failures")
-                and data.get("failed") == 0 and data.get("passed", 0) > 0,
-                "additional suite needs explicit structured pass evidence")
-        return data
+        from extra_metrics import extra_metrics
+        return extra_metrics(extra_script, folder, track)
     verified = name in ("rhi", "reload", "bundle")
     data = read_report(folder / ("verification_summary.json" if verified else "summary.json"))
     if verified:
@@ -1246,7 +1256,15 @@ def verify_evidence(folder, row, evidence_files=None):
             if name in ("wasm_budget_2d", "check02_asset_evict"):
                 if digest(track(folder / "run/summary.json")) != row["summary_sha256"]:
                     return False
-            metrics = suite_metrics(name, folder, track)
+            if name not in GATES and name not in SUITES:
+                script = row["extra_script"]
+                argv = row["commands"][0]["argv"]
+                require(Path(argv[-3]).as_posix().endswith("/" + script)
+                        and argv[-2] == "--output" and Path(argv[-1]).name == name,
+                        "extra verifier identity mismatch")
+                metrics = suite_metrics(name, folder, track, extra_script=script)
+            else:
+                metrics = suite_metrics(name, folder, track)
             if name == "wasm_budget_2d":
                 check_budget_lock(folder.parent, row["commands"][0], metrics)
         return metrics == row["metrics"]
@@ -1262,7 +1280,10 @@ def execute(name, src, out, revision, batch_id, base, em, suites=None):
     row = dict(name=name, revision=revision, batch_id=batch_id, commands=[], status="fail")
     print("START", name, flush=True)
     try:
-        if name in WASM_SUITES:
+        if name in active and name not in SUITES:
+            row["extra_script"] = active[name]
+        if name in WASM_SUITES or row.get("extra_script") in {
+                "tests/vfx_stress/verify.py", "tests/stress_hot_reload/verify.py", "tests/stress_multiworld/verify.py"}:
             cache = out / "cache" / name
             seed_cache = Path(env["NOVA_EM_CACHE_SEED"]) if env.get("NOVA_EM_CACHE_SEED") else (em / "cache")
             if seed_cache.is_dir():
@@ -1292,7 +1313,10 @@ def execute(name, src, out, revision, batch_id, base, em, suites=None):
             result = command(folder, step, argv, src if name in GATES else folder, env)
             row["commands"].append(result)
             require(result["exit_code"] == 0, f"{step} exit={result['exit_code']}, see {result['log']}")
-        row["metrics"] = build_inventory(folder, name) if name in PROFILES else suite_metrics(name, folder)
+        if "extra_script" in row:
+            row["metrics"] = suite_metrics(name, folder, extra_script=row["extra_script"])
+        else:
+            row["metrics"] = build_inventory(folder, name) if name in PROFILES else suite_metrics(name, folder)
         if name in PROFILES:
             row["metrics"]["ctest"] = ctest_metrics(src, folder, name)
         if name in ("wasm_budget_2d", "check02_asset_evict"):
@@ -1496,6 +1520,7 @@ def ci_inventory(src, tier):
     """Validate the local contracts, including unselected tiers, without running suites."""
     required = ["ci/check_ctest.py", "ci/verify_clean_build.py", "ci/perf_regression_gate.py",
                 "ci/perf_baseline.json", "scripts/check_docs.py", "scripts/test_publish_recovery.py",
+                "scripts/wasm_link_map.py", "scripts/test_shader_runtime_map.py",
                 "ci/test_check_ctest.py", "ci/test_verify_clean_build.py", "ci/test_perf_regression_gate.py",
                 "tests/final-review/test_final_review.py", *SUITES.values()]
     errors = [f"missing {name}" for name in required if not (src / name).is_file()]
@@ -1811,6 +1836,12 @@ def markdown(report):
     for r in report["results"]:
         codes = [c["exit_code"] for c in r["commands"]]
         lines.append(f"| {r['name']} | {codes} | {r['status']} | {r['name']}/audit.json |")
+    runtime = next((r for r in report["results"] if r["name"] == "runtime_2d" and r["status"] == "pass"), None)
+    if runtime and report.get("scope") != "inventory_only":
+        wasm = runtime["metrics"]["wasmTests"]
+        lines += ["", f"Runtime2D executed {len(wasm['inProcessCases'])} in-process suites and "
+                      f"{len(wasm['childPrograms'])} separate child programs. "
+                      "See runtime_2d/run.log for the named cases."]
     if "evidence_files" in report:
         lines += ["", "## Archive readback", "",
                   f"Keep budget_audit.json and all {len(report['evidence_files'])} relative paths in "
@@ -1827,7 +1858,8 @@ def markdown(report):
         lines += ["", "## Local checks (inventory only)", "",
                   f"Selected {len(ci['selected'])} checks. CTest {len(ci['ctest'])}. "
                   f"Performance metrics {sum(map(len, ci['performance'].values()))}. "
-                  f"Runtime2D {ci['runtime2d_suites']} groups plus Chrome. Window profiles {ci['window_profiles']}.",
+                  f"Runtime2D historical minimum of {ci['runtime2d_suites']} in-process suites. "
+                  f"Chrome verification is required separately. Window profiles {ci['window_profiles']}.",
                   f"Missing mandatory suites {scope['missing_required']}. Configuration errors {ci['errors']}."]
     lines += ["", "## Verifier inventory", "", scope["scope"],
               f"Tier `{scope.get('tier', 'all')}`. Selected {scope['selected']} of {scope['discovered']}. "
@@ -2060,7 +2092,9 @@ def verify_archive_readback(directory):
         require(re.fullmatch(r"[a-z][a-z0-9_-]*", name)
                 and name not in {*SUITES, *active, *GATES, *PROFILES, "s", "cache"}, "invalid extra suite")
         entry, = (r["script"] for r in audit["suite_inventory"]["rows"] if r["name"] == name)
-        require(entry in frozen and entry not in SUITES.values(), "invalid extra verifier")
+        require(entry in frozen and entry not in active.values()
+                and [r.get("extra_script") for r in results if r["name"] == name] == [entry],
+                "invalid extra verifier")
         active[name] = entry
     expected = [*GATES, *active, *PROFILES]
     require(plan["tier_plan"] == report["tier_plan"] == tier_plan(tier, active), "archive tier plan mismatch")
@@ -2080,6 +2114,8 @@ def verify_archive_readback(directory):
                          f"unchecked={unchecked}, unlisted={sorted(files.keys() - recorded.keys())}")
     # Validate all recorded evidence_files entries are strictly local relative paths with valid digests.
     protected_archive_paths(out, report)
+    # An engineering archive cannot be promoted by editing its own ledger.
+    require(audit.get("status") == "unreviewed", "unexpected engineering archive approval")
     # Old engineering-only archives may lack the dual-gate summary. If a
     # decision is recorded, every representation must agree with the ledger.
     fields = ("gate_mode", "product_release_gate", "exit_code")
@@ -2122,14 +2158,35 @@ def main():
                         help="After a passing engineering run, safely remove unreferenced scratch files while preserving every path in evidence_files")
     parser.add_argument("--extra-suite", action="append", default=[],
                         help="Register an additional verified suite as name=relative/verify.py")
+    review = parser.add_mutually_exclusive_group()
+    review.add_argument("--review-evidence", type=Path, help="Collect independent Web observations after engineering readback")
+    review.add_argument("--review-archive", type=Path, help="Recompute a detached Web observation archive")
+    parser.add_argument("--review-output", type=Path, help="New directory for detached observations")
+    parser.add_argument("--web-artifact", type=Path, help="Actual frozen Web package, required for both review modes")
     args = parser.parse_args()
+    packet = args.review_evidence or args.review_archive
+    if ((packet and (not args.verify_archive or not args.web_artifact))
+            or bool(args.review_output) != bool(args.review_evidence) or (args.web_artifact and not packet)):
+        parser.error("review requires --verify-archive, --web-artifact and either --review-evidence with "
+                     "--review-output, or --review-archive")
     if args.verify_archive is not None:
         if (args.inventory_only or args.include_reserved or args.extra_suite or args.vendor_lock
                 or args.prune_unreferenced or args.gate_mode != "engineering"):
             parser.error("--verify-archive is a standalone engineering readback")
         try:
+            if packet:
+                summary_path = args.verify_archive / "budget_audit.json"
+                before = digest(summary_path)
             summary = verify_archive_readback(args.verify_archive)
             require(args.tier in (None, summary["tier"]), "requested tier differs from archive")
+            if packet:
+                from review_evidence import collect
+                controls = {(None, metric) for metric in PRODUCT_REQUIREMENTS}
+                controls.update((h["host"], h["metric"]) for h in hardware_gaps())
+                result = collect(args.verify_archive, summary, controls, args.web_artifact, packet, args.review_output)
+                require(before == result["budget_audit_sha256"] == digest(summary_path), "changed engineering batch")
+                print("Web observations checked:", len(result["observations"]),
+                      "independent approval pending; product_release_gate=BLOCKED; N04 not evaluated")
         except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, ET.ParseError) as error:
             print("Archive readback FAIL:", error, file=sys.stderr)
             return EXIT_ENGINEERING_FAIL

@@ -1207,6 +1207,7 @@ void FailureCaptureBuffer::Reset() noexcept {
     m_simTick = 0;
     m_worldKey = 0;
     m_memoryHighWaterBytes = 0;
+    m_memoryTrusted = false;
     m_diagnosticsSelfBytes = 0;
     m_redactionStats = RedactionStats{};
     memset(m_buildId, 0, sizeof(m_buildId));
@@ -1229,6 +1230,7 @@ bool FailureCaptureBuffer::CaptureSignalSafe(const FailureCaptureInput& input) n
     m_simTick = input.simTick;
     m_worldKey = input.worldKey;
     m_memoryHighWaterBytes = input.memoryHighWaterBytes;
+    m_memoryTrusted = input.memoryTrusted;
     m_diagnosticsSelfBytes = input.diagnosticsSelfBytes;
     m_redactionStats = RedactionStats{};
 
@@ -1251,6 +1253,7 @@ bool FailureCaptureBuffer::CaptureSignalSafe(const FailureCaptureInput& input) n
     w.PutU64(m_worldKey);
     w.PutCStr("\nmem_high_water=");
     w.PutU64(m_memoryHighWaterBytes);
+    w.PutCStr(m_memoryTrusted ? "\nmem_trusted=1" : "\nmem_trusted=0");
     w.PutCStr("\ndiag_self_bytes=");
     w.PutU64(m_diagnosticsSelfBytes);
     w.PutCStr("\nmessage=");

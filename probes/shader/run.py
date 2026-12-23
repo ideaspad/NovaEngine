@@ -142,12 +142,31 @@ def compare(path, cases, expected, web, baseline):
     return frames
 
 
-def render(path, programs, browser, baseline):
+def profile_flags(profile, devices):
+    if profile == "rtx2070":
+        return []
+    require(profile == "rtx3060ti", "unknown device profile")
+    matches = []
+    for device in devices:
+        api = device.get("apiVersion", "")
+        if (device.get("vendorID", "").lower() == "0x10de" and
+                device.get("deviceID", "").lower() == "0x24c9" and
+                device.get("deviceName") == "NVIDIA GeForce RTX 3060 Ti" and
+                device.get("deviceType") == "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU" and
+                re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", api) and
+                tuple(map(int, api.split("."))) >= (1, 3, 0)):
+            matches.append(device)
+    require(len(matches) == 1, "expected one discrete RTX 3060 Ti 10de:24c9 with Vulkan 1.3+")
+    return ["-DNOVA_SHADER_RTX3060_TI=1"]
+
+
+def render(path, programs, browser, baseline, profile):
     cases, vertices, expected = write_inputs(path)
     dump(path/"cases.json", cases)
     out, _ = execute(path, path.parent/"vk.exe")
     require("unexpected=0 injected=0" in out and f"frames={len(cases)}" in out, out)
-    data = dict(cases=cases, programs=programs, vertices=vertices, layout=LAYOUT, vertexStride=STRIDE,
+    data = dict(deviceProfile=profile, cases=cases, programs=programs, vertices=vertices, layout=LAYOUT,
+                vertexStride=STRIDE,
                 blocks=UBOS, textures=[[w,h,n,list(p)] for w,h,n,p in TEXTURES])
     page = path/"draw.html"
     page.write_text("<!doctype html><body><script>const INPUT="+json.dumps(data)+";\n"
@@ -167,7 +186,9 @@ def render(path, programs, browser, baseline):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    root = parser.parse_args().output.resolve()
+    parser.add_argument("--device-profile", choices=("rtx2070", "rtx3060ti"), default="rtx2070")
+    args = parser.parse_args()
+    root = args.output.resolve()
     repo = HERE.parents[2]
     require(not root.is_relative_to(repo) and not repo.is_relative_to(root), "use external output")
     root.mkdir(parents=True, exist_ok=True)
@@ -181,6 +202,7 @@ def main():
             "--skip-browser-webgl2", "--no-off-path-scan")
     info = json.loads((audit/"toolchain_audit.json").read_bytes())
     require(info["status"] == "PASS" and info["ready_for_sh02_to_sh05"] and not info["missing_required"], "SH-01")
+    flags = profile_flags(args.device_profile, info["vulkan"]["devices"])
     browser = info["browser_webgl2"]["browsers"]["chrome"]["path"]
     sources = {str(p.relative_to(HERE)): sha(p) for p in [*HERE.glob("*.py"), *SHADERS.iterdir(),
                HERE/"vulkan.cpp", HERE/"webgl.js"] if p.is_file()}
@@ -188,10 +210,10 @@ def main():
              ("slangc", "spirv-cross", "spirv-val", "glslangValidator", "g++")}
     tools["crossDLL"] = sha(sdk/"Bin/spirv-cross-c-shared.dll")
     dump(root/"inputs.json", dict(sources=sources, tools=tools, macros={"drift.vert": ["LAYOUT_DRIFT=1"]},
-                                  reuseArtifacts=False))
+                                  deviceProfile=args.device_profile, vulkanFlags=flags, reuseArtifacts=False))
     execute(root, "g++", "--version")
     execute(root, "g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions",
-            "-O2", "-MD", "-MF", "vk.d", "-I"+str(sdk/"Include"), HERE/"vulkan.cpp",
+            *flags, "-O2", "-MD", "-MF", "vk.d", "-I"+str(sdk/"Include"), HERE/"vulkan.cpp",
             sdk/"Lib/vulkan-1.lib", "-Wl,-Map=vk.map", "-o", "vk.exe")
     execute(root, "objdump", "-p", "vk.exe")
     execute(root, "nm", "-C", "vk.exe")
@@ -202,7 +224,7 @@ def main():
         path = root/variant
         path.mkdir()
         programs = [translate(path, name, variant=="slang", sdk) for name in DOMAINS]
-        baseline = render(path, programs, browser, baseline)
+        baseline = render(path, programs, browser, baseline, args.device_profile)
     dump(root/"manifest.json", {str(p.relative_to(root)): sha(p) for p in
          [*root.glob("*"), *root.glob("*/*")] if p.is_file()})
     print("PASS", root)

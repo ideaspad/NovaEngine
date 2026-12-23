@@ -244,6 +244,9 @@ public:
     [[nodiscard]] Result<void> AddLocaleNode(StringView tag) noexcept;
     [[nodiscard]] Result<void> AddFallbackEdge(StringView fromTag, StringView toTag) noexcept;
     [[nodiscard]] Result<void> BuildFallbackGraph() noexcept;
+    // Runtime2D's default policy is opt-in, independent of table registration order.
+    // Call after registering all nodes instead of declaring custom edges.
+    [[nodiscard]] Result<void> BuildProjectFallbackGraph() noexcept;
     [[nodiscard]] const LocaleFallbackGraph& FallbackGraph() const noexcept { return m_graph; }
 
     // LANG-01: parse and commit a string table for a locale. Parse/duplicate
@@ -258,7 +261,7 @@ public:
     [[nodiscard]] Result<void> SetActiveLocales(StringView uiTag, StringView voiceTag, StringView regionTag,
                                                 const LocaleChangeOptions& options = {}) noexcept;
     [[nodiscard]] const LocaleId& ActiveLocale() const noexcept;
-    [[nodiscard]] Shared<LocaleSnapshot> Snapshot() const noexcept { return m_current; }
+    [[nodiscard]] Shared<const LocaleSnapshot> Snapshot() const noexcept { return m_current; }
     [[nodiscard]] uint64_t Generation() const noexcept;
     [[nodiscard]] uint64_t LayoutRevision() const noexcept { return m_layoutRevision; }
     [[nodiscard]] uint64_t InteractionGeneration() const noexcept { return m_interactionGeneration; }
@@ -338,7 +341,7 @@ private:
     [[nodiscard]] bool ChainHasTable(const Array<String>& chain) const noexcept;
     [[nodiscard]] Result<void> FillSnapshot(LocaleSnapshot& snapshot, StringView uiTag, StringView voiceTag,
                                             StringView regionTag) noexcept;
-    [[nodiscard]] Result<void> PublishSnapshot(Shared<LocaleSnapshot> candidate, uint64_t seq) noexcept;
+    [[nodiscard]] Result<void> PublishSnapshot(Shared<const LocaleSnapshot> candidate, uint64_t seq) noexcept;
     void RecordMissingKey(StringView key) const noexcept;
     [[nodiscard]] Result<void> ApplyFallbackLocale(StringView fallbackLocaleTag, LocaleRestoreReport& report) noexcept;
 
@@ -348,7 +351,7 @@ private:
     FixedArray<ConsumerSlot, kMaxConsumers> m_consumers{};
     FixedArray<SubscriptionSlot, kMaxSubscriptions> m_subscriptions{};
     LocalePointerGate m_pointerGate;
-    Shared<LocaleSnapshot> m_current;
+    Shared<const LocaleSnapshot> m_current;
     uint32_t m_tableCount = 0;
     uint32_t m_consumerCount = 0;
     uint32_t m_subscriptionGeneration = 0;

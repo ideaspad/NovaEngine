@@ -1,4 +1,5 @@
 #include "sprite_geometry.hpp"
+#include "sprite_geometry_scratch.hpp"
 
 #include <cmath>
 
@@ -44,12 +45,7 @@ namespace {
     return Vec2(px * invPageW, py * invPageH);
 }
 
-struct AxisSpanPair {
-    float srcMin = 0.0f;
-    float srcMax = 0.0f;
-    float dstMin = 0.0f;
-    float dstMax = 0.0f;
-};
+using AxisSpanPair = SpriteGeometryScratch::AxisSpanPair;
 
 // Computes up to 3 clipped 9-slice axis segments along a single axis (sprite.md §4.3).
 uint32_t BuildNineSliceAxisSegments(float srcTotal, float borderStart, float borderEnd, float ppu, float targetTotal,
@@ -321,7 +317,7 @@ void EmitTiledAxisSpans(float srcTotal, float borderStart, float borderEnd, floa
 }
 
 [[nodiscard]] Result<void> BuildChunkedMesh(Span<const render::Vertex2D> rawVerts, Span<const uint32_t> rawIndices,
-                                            const SpriteGeometryBudget& budget, AllocatorContext allocator,
+                                            const SpriteGeometryBudget& budget, SpriteGeometryScratch& scratch,
                                             SpriteGeometryOutput& out) noexcept {
     if (rawIndices.IsEmpty() || (rawIndices.Size() % 3u) != 0u) {
         return Result<void>::Failure(MakeGeomError(ErrorCode::InvalidArgument, "mesh indices must be non-empty triangles", 0u));
@@ -352,8 +348,10 @@ void EmitTiledAxisSpans(float srcTotal, float borderStart, float borderEnd, floa
     }
 
     // Triangle-boundary splitting with local vertex remapping (sprite.md §5).
-    Array<uint32_t> remap(allocator);
-    Array<uint32_t> remapEpoch(allocator);
+    auto& remap = scratch.remap;
+    remap.Clear();
+    auto& remapEpoch = scratch.remapEpoch;
+    remapEpoch.Clear();
     if (!remap.Reserve(rawVerts.Size()) || !remapEpoch.Reserve(rawVerts.Size())) {
         return Result<void>::Failure(MakeGeomError(ErrorCode::OutOfMemory, "mesh remap table alloc failed", 0u));
     }
@@ -490,7 +488,10 @@ void EmitTiledAxisSpans(float srcTotal, float borderStart, float borderEnd, floa
     return Result<void>::Success();
 }
 
-void ExpandBoundsWithPoint(Vec2 p, bool& hasPoint, Vec2& minPt, Vec2& maxPt) noexcept {
+[[nodiscard]] bool ExpandBoundsWithPoint(Vec2 p, bool& hasPoint, Vec2& minPt, Vec2& maxPt) noexcept {
+    if (!p.IsFinite()) {
+        return false;
+    }
     if (!hasPoint) {
         minPt = p;
         maxPt = p;
@@ -501,6 +502,19 @@ void ExpandBoundsWithPoint(Vec2 p, bool& hasPoint, Vec2& minPt, Vec2& maxPt) noe
         if (p.x > maxPt.x) maxPt.x = p.x;
         if (p.y > maxPt.y) maxPt.y = p.y;
     }
+    return true;
+}
+
+// Finite endpoints can still produce an unrepresentable extent. Publish only a
+// complete rectangle, including any outline expansion used by culling.
+[[nodiscard]] Result<void> StoreWorldBounds(Vec2 minPt, Vec2 maxPt, float pad, Rect2& out) noexcept {
+    const Vec2 padding(pad, pad);
+    const Rect2 candidate = Rect2::FromMinMax(minPt - padding, maxPt + padding);
+    if (!candidate.IsFinite()) {
+        return Result<void>::Failure(MakeGeomError(ErrorCode::Overflow, "sprite world bounds overflow"));
+    }
+    out = candidate;
+    return Result<void>::Success();
 }
 
 [[nodiscard]] double Cross2D(Vec2 a, Vec2 b, Vec2 c) noexcept {
@@ -605,21 +619,25 @@ Result<void> ComputeSpriteWorldBounds(const ResolvedSpriteSource& src, const Tra
     for (uint32_t i = 0u; i < 4u; ++i) {
         const MappedSourceVertex mv = EvaluateSourcePoint(src, targetSize, pivot, style.flipX, style.flipY, q[i]);
         const Vec2 wp = worldTransform.Apply(mv.localPos) + snapOffset;
-        ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt);
+        if (!ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt)) {
+            return Result<void>::Failure(MakeGeomError(ErrorCode::Overflow, "sprite world vertex overflow"));
+        }
     }
 
-    const float pad = style.maxOutlineExpansion;
-    minPt.x -= pad;
-    minPt.y -= pad;
-    maxPt.x += pad;
-    maxPt.y += pad;
-    outBounds = Rect2::FromMinMax(minPt, maxPt);
-    return Result<void>::Success();
+    return StoreWorldBounds(minPt, maxPt, style.maxOutlineExpansion, outBounds);
 }
 
 Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transform2D& worldTransform,
                                    const SpriteStyle& style, const SpriteGeometryBudget& budget,
                                    AllocatorContext allocator, SpriteGeometryOutput& out) noexcept {
+    SpriteGeometryScratch scratch(allocator);
+    return ExtractSpriteGeometryStaged(src, worldTransform, style, budget, allocator, out, scratch, false);
+}
+
+Result<void> ExtractSpriteGeometryStaged(
+    const ResolvedSpriteSource& src, const Transform2D& worldTransform, const SpriteStyle& style,
+    const SpriteGeometryBudget& budget, AllocatorContext allocator, SpriteGeometryOutput& out,
+    SpriteGeometryScratch& scratch, bool reuseOutput) noexcept {
     out.Clear();
     if (!allocator.IsValid()) {
         return Result<void>::Failure(MakeGeomError(ErrorCode::InvalidArgument, "invalid allocator", 0u));
@@ -686,9 +704,11 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
     const float effectiveDet = worldTransform.Determinant() * flipDet;
     const bool reverseWinding = (effectiveDet < 0.0f);
 
-    out.vertices = Array<render::Vertex2D>(allocator);
-    out.indices = Array<uint32_t>(allocator);
-    out.chunks = Array<SpriteMeshChunk>(allocator);
+    if (!reuseOutput || !out.vertices.GetAllocator().IsValid()) {
+        out.vertices = Array<render::Vertex2D>(allocator);
+        out.indices = Array<uint32_t>(allocator);
+        out.chunks = Array<SpriteMeshChunk>(allocator);
+    }
 
     // -------------------------------------------------------------------------
     // Mode 1: Simple Quad (48B Instance2D when orthogonal & non-rotated UV, else 20B indexed quad)
@@ -709,27 +729,33 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
         for (uint32_t i = 0u; i < 4u; ++i) {
             mv[i] = EvaluateSourcePoint(src, targetSize, pivot, style.flipX, style.flipY, q[i]);
             worldPos[i] = worldTransform.Apply(mv[i].localPos) + snapOffset;
-            ExpandBoundsWithPoint(worldPos[i], hasPt, minPt, maxPt);
+            if (!ExpandBoundsWithPoint(worldPos[i], hasPt, minPt, maxPt)) {
+                return Result<void>::Failure(MakeGeomError(ErrorCode::Overflow, "sprite world vertex overflow"));
+            }
         }
-        minPt.x -= style.maxOutlineExpansion;
-        minPt.y -= style.maxOutlineExpansion;
-        maxPt.x += style.maxOutlineExpansion;
-        maxPt.y += style.maxOutlineExpansion;
-        out.worldBounds = Rect2::FromMinMax(minPt, maxPt);
+        const auto bounds = StoreWorldBounds(minPt, maxPt, style.maxOutlineExpansion, out.worldBounds);
+        if (!bounds) {
+            return bounds;
+        }
 
         const Mat3 mat = Mat3::FromTransform2D(worldTransform);
         const render::DecomposedAffine2D decomp = render::DecomposeAffine2D(mat);
 
         // 48B instanced path requires orthogonal basis AND non-rotated atlas UV (sprite.md §5).
-        if (!src.rotated90CW && !decomp.sheared) {
+        if (!src.rotated90CW && !decomp.sheared && decomp.scale.IsFinite() && IsFiniteFloat(decomp.rotation)) {
             // Compute local cropped center and transform by FULL affine matrix (preserves pivot rotation!).
-            const Vec2 localCenter = (mv[0].localPos + mv[2].localPos) * 0.5f;
+            const Vec2 localCenter = mv[0].localPos * 0.5f + mv[2].localPos * 0.5f;
             const Vec2 worldCenter = worldTransform.Apply(localCenter) + snapOffset;
 
             const float cropFracW = static_cast<float>(src.cropW) / static_cast<float>(src.sourceWidth);
             const float cropFracH = static_cast<float>(src.cropH) / static_cast<float>(src.sourceHeight);
             const float sx = AbsFloat(targetSize.x * cropFracW * decomp.scale.x);
             const float sy = AbsFloat(targetSize.y * cropFracH * decomp.scale.y);
+
+            if (!worldCenter.IsFinite() || !IsFiniteFloat(sx) || !IsFiniteFloat(sy)) {
+                out.Clear();
+                return Result<void>::Failure(MakeGeomError(ErrorCode::Overflow, "sprite instance overflow"));
+            }
 
             // Express mirror purely via UV endpoint swap (never double-flip size & UV, sprite.md §5).
             const bool mirrorX = style.flipX;
@@ -786,7 +812,7 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
         }
 
         const Result<void> chunkRes = BuildChunkedMesh(Span<const render::Vertex2D>(quadVerts, 4u),
-                                                       Span<const uint32_t>(quadIdx, 6u), budget, allocator, out);
+                                                       Span<const uint32_t>(quadIdx, 6u), budget, scratch, out);
         if (chunkRes.IsErr()) {
             return chunkRes;
         }
@@ -803,8 +829,10 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
                 MakeGeomError(ErrorCode::MissingDependency, "TightMesh mode requires valid contour vertices & indices", 11u));
         }
 
-        Array<render::Vertex2D> rawVerts(allocator);
-        Array<uint32_t> rawIdx(allocator);
+        auto& rawVerts = scratch.rawVertices;
+        rawVerts.Clear();
+        auto& rawIdx = scratch.rawIndices;
+        rawIdx.Clear();
         if (!rawVerts.Reserve(src.contourVertices.Size()) || !rawIdx.Reserve(src.contourIndices.Size())) {
             return Result<void>::Failure(MakeGeomError(ErrorCode::OutOfMemory, "tight mesh temp alloc failed", 0u));
         }
@@ -816,7 +844,9 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
             const MappedSourceVertex mv =
                 EvaluateSourcePoint(src, targetSize, pivot, style.flipX, style.flipY, src.contourVertices[i]);
             const Vec2 wp = worldTransform.Apply(mv.localPos) + snapOffset;
-            ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt);
+            if (!ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt)) {
+                return Result<void>::Failure(MakeGeomError(ErrorCode::Overflow, "sprite world vertex overflow"));
+            }
             render::Vertex2D v{};
             v.x = NormalizeZeroFloat(wp.x);
             v.y = NormalizeZeroFloat(wp.y);
@@ -845,13 +875,12 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
             }
         }
 
-        minPt.x -= style.maxOutlineExpansion;
-        minPt.y -= style.maxOutlineExpansion;
-        maxPt.x += style.maxOutlineExpansion;
-        maxPt.y += style.maxOutlineExpansion;
-        out.worldBounds = Rect2::FromMinMax(minPt, maxPt);
+        const auto bounds = StoreWorldBounds(minPt, maxPt, style.maxOutlineExpansion, out.worldBounds);
+        if (!bounds) {
+            return bounds;
+        }
 
-        const Result<void> chunkRes = BuildChunkedMesh(rawVerts.AsSpan(), rawIdx.AsSpan(), budget, allocator, out);
+        const Result<void> chunkRes = BuildChunkedMesh(rawVerts.AsSpan(), rawIdx.AsSpan(), budget, scratch, out);
         if (chunkRes.IsErr()) {
             return chunkRes;
         }
@@ -893,8 +922,10 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
                 MakeGeomError(ErrorCode::OutOfCapacity, "9-slice exceeds remaining frame vertex/index budget", 12u));
         }
 
-        Array<render::Vertex2D> rawVerts(allocator);
-        Array<uint32_t> rawIdx(allocator);
+        auto& rawVerts = scratch.rawVertices;
+        rawVerts.Clear();
+        auto& rawIdx = scratch.rawIndices;
+        rawIdx.Clear();
         if (!rawVerts.Reserve(vertCount) || !rawIdx.Reserve(idxCount)) {
             return Result<void>::Failure(MakeGeomError(ErrorCode::OutOfMemory, "9-slice temp alloc failed", 0u));
         }
@@ -926,7 +957,9 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
                     const Vec2 local((dstCorners[c].x - pivot.x * targetSize.x) * flipSignX,
                                      (dstCorners[c].y - pivot.y * targetSize.y) * flipSignY);
                     const Vec2 wp = worldTransform.Apply(local) + snapOffset;
-                    ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt);
+                    if (!ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt)) {
+                        return Result<void>::Failure(MakeGeomError(ErrorCode::Overflow, "sprite world vertex overflow"));
+                    }
                     const Vec2 uv = EvaluateSourceUV(src, srcCorners[c]);
                     render::Vertex2D v{};
                     v.x = NormalizeZeroFloat(wp.x);
@@ -954,14 +987,13 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
             }
         }
 
-        minPt.x -= style.maxOutlineExpansion;
-        minPt.y -= style.maxOutlineExpansion;
-        maxPt.x += style.maxOutlineExpansion;
-        maxPt.y += style.maxOutlineExpansion;
-        out.worldBounds = Rect2::FromMinMax(minPt, maxPt);
+        const auto bounds = StoreWorldBounds(minPt, maxPt, style.maxOutlineExpansion, out.worldBounds);
+        if (!bounds) {
+            return bounds;
+        }
         out.tileCellCount = cellCount;
 
-        const Result<void> chunkRes = BuildChunkedMesh(rawVerts.AsSpan(), rawIdx.AsSpan(), budget, allocator, out);
+        const Result<void> chunkRes = BuildChunkedMesh(rawVerts.AsSpan(), rawIdx.AsSpan(), budget, scratch, out);
         if (chunkRes.IsErr()) {
             return chunkRes;
         }
@@ -1012,8 +1044,10 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
                           static_cast<uint32_t>(totalCells > UINT32_MAX ? UINT32_MAX : totalCells)));
     }
 
-    Array<AxisSpanPair> xSpans(allocator);
-    Array<AxisSpanPair> ySpans(allocator);
+    auto& xSpans = scratch.horizontal;
+    xSpans.Clear();
+    auto& ySpans = scratch.vertical;
+    ySpans.Clear();
     if (!xSpans.Reserve(countXRes.Value()) || !ySpans.Reserve(countYRes.Value())) {
         return Result<void>::Failure(MakeGeomError(ErrorCode::OutOfMemory, "tiled axis span alloc failed", 0u));
     }
@@ -1031,8 +1065,10 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
         return Result<void>::Success();
     }
 
-    Array<render::Vertex2D> rawVerts(allocator);
-    Array<uint32_t> rawIdx(allocator);
+    auto& rawVerts = scratch.rawVertices;
+    rawVerts.Clear();
+    auto& rawIdx = scratch.rawIndices;
+    rawIdx.Clear();
     if (!rawVerts.Reserve(static_cast<size_t>(actualCells * 4u)) ||
         !rawIdx.Reserve(static_cast<size_t>(actualCells * 6u))) {
         return Result<void>::Failure(MakeGeomError(ErrorCode::OutOfMemory, "tiled mesh temp alloc failed", 0u));
@@ -1066,7 +1102,9 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
                 const Vec2 local((dstCorners[c].x - pivot.x * targetSize.x) * flipSignX,
                                  (dstCorners[c].y - pivot.y * targetSize.y) * flipSignY);
                 const Vec2 wp = worldTransform.Apply(local) + snapOffset;
-                ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt);
+                if (!ExpandBoundsWithPoint(wp, hasPt, minPt, maxPt)) {
+                    return Result<void>::Failure(MakeGeomError(ErrorCode::Overflow, "sprite world vertex overflow"));
+                }
                 const Vec2 uv = EvaluateSourceUV(src, srcCorners[c]);
                 render::Vertex2D v{};
                 v.x = NormalizeZeroFloat(wp.x);
@@ -1094,14 +1132,13 @@ Result<void> ExtractSpriteGeometry(const ResolvedSpriteSource& src, const Transf
         }
     }
 
-    minPt.x -= style.maxOutlineExpansion;
-    minPt.y -= style.maxOutlineExpansion;
-    maxPt.x += style.maxOutlineExpansion;
-    maxPt.y += style.maxOutlineExpansion;
-    out.worldBounds = Rect2::FromMinMax(minPt, maxPt);
+    const auto bounds = StoreWorldBounds(minPt, maxPt, style.maxOutlineExpansion, out.worldBounds);
+    if (!bounds) {
+        return bounds;
+    }
     out.tileCellCount = static_cast<uint32_t>(actualCells);
 
-    const Result<void> chunkRes = BuildChunkedMesh(rawVerts.AsSpan(), rawIdx.AsSpan(), budget, allocator, out);
+    const Result<void> chunkRes = BuildChunkedMesh(rawVerts.AsSpan(), rawIdx.AsSpan(), budget, scratch, out);
     if (chunkRes.IsErr()) {
         return chunkRes;
     }

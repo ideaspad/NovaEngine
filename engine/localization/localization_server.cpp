@@ -593,6 +593,27 @@ Result<void> LocalizationServer::AddLocaleNode(StringView tag) noexcept {
 Result<void> LocalizationServer::AddFallbackEdge(StringView fromTag, StringView toTag) noexcept {
     return m_graph.AddFallback(fromTag, toTag);
 }
+Result<void> LocalizationServer::BuildProjectFallbackGraph() noexcept {
+    // The project's conventional fallback chain is zh-Hant -> zh-Hans -> en-US.
+    // Never invent an edge to an arbitrary locale just because it was loaded first.
+    StringView simplified;
+    StringView english;
+    for (uint32_t i = 0; i < m_graph.NodeCount(); ++i) {
+        const StringView tag = m_graph.TagAt(i);
+        if (tag == StringView("zh-Hans")) simplified = tag;
+        if (tag == StringView("en-US")) english = tag;
+    }
+    for (uint32_t i = 0; i < m_graph.NodeCount(); ++i) {
+        const StringView from = m_graph.TagAt(i);
+        const StringView to = from == StringView("zh-Hant") && !simplified.IsEmpty() ? simplified : english;
+        if (!to.IsEmpty() && from != to) {
+            auto edge = AddFallbackEdge(from, to);
+            if (edge.IsErr() && edge.Code() != ErrorCode::AlreadyExists) return edge;
+        }
+    }
+    return BuildFallbackGraph();
+}
+
 Result<void> LocalizationServer::BuildFallbackGraph() noexcept {
     return m_graph.Build();
 }
@@ -757,9 +778,9 @@ LocaleCosts LocalizationServer::Costs() const noexcept {
     return State() ? State()->costs : LocaleCosts{};
 }
 
-Result<void> LocalizationServer::PublishSnapshot(Shared<LocaleSnapshot> candidate, uint64_t seq) noexcept {
+Result<void> LocalizationServer::PublishSnapshot(Shared<const LocaleSnapshot> candidate, uint64_t seq) noexcept {
     LocaleState& state = *State();
-    Shared<LocaleSnapshot> previous = m_current;
+    Shared<const LocaleSnapshot> previous = m_current;
     const LocaleSnapshot& oldRef = previous ? *previous : *candidate;
     m_switching = true;
     m_pointerGate.m_dispatchBlocked = 1;
@@ -876,15 +897,16 @@ Result<void> LocalizationServer::CompleteLocales(uint64_t seq, StringView ui, St
     if (m_interactionGeneration == UINT64_MAX || m_layoutRevision == UINT64_MAX) {
         return ServerError(ErrorCode::Overflow, "locale revision overflow");
     }
-    auto candidate = MakeShared<LocaleSnapshot>(m_allocator, m_allocator);
-    if (!candidate) {
-        return ServerError(ErrorCode::OutOfMemory, "snapshot allocation");
-    }
-    auto filled = FillSnapshot(*candidate, ui, voice, region);
+    LocaleSnapshot staging(m_allocator);
+    auto filled = FillSnapshot(staging, ui, voice, region);
     if (!filled) {
         state->failure.primary = filled.GetError();
         AppendCString(state->failure.locale, sizeof(state->failure.locale), ui);
         return filled;
+    }
+    auto candidate = MakeShared<const LocaleSnapshot>(m_allocator, std::move(staging));
+    if (!candidate) {
+        return ServerError(ErrorCode::OutOfMemory, "snapshot allocation");
     }
     return PublishSnapshot(std::move(candidate), seq);
 }

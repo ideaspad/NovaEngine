@@ -117,8 +117,8 @@ uint32_t g_syncWebFontGen = 0u;
 
 EM_JS(int, NovaWebCanvasIsAvailableJs, (), {
 try{var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;
-if(!st){var D="'Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Hiragino Sans GB','Heiti SC',sans-serif";
-st={canvas:null,ctx:null,decoder:typeof TextDecoder!=="undefined"?new TextDecoder("utf-8"):null,
+if(!st){var D="'Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Hiragino Sans GB','Heiti SC','Malgun Gothic','Noto Sans KR','Yu Gothic UI','Segoe UI Emoji',sans-serif";
+st={canvas:null,ctx:null,decoder:typeof TextDecoder!=="undefined"?new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}):null,
 familyCssCache:Object.create(null),fontLoadGen:0,registeredFonts:Object.create(null),
 dec:function(p,n){if(!p||n<=0)return "";var s=typeof SharedArrayBuffer!=="undefined"&&HEAPU8.buffer instanceof SharedArrayBuffer;
 var v=s?new Uint8Array(HEAPU8.buffer,p,n).slice():HEAPU8.subarray(p,p+n);if(st.decoder)return st.decoder.decode(v);
@@ -164,7 +164,8 @@ return st.reg(familyPtr,familyLen,"url('"+u+"')",weight,style);}catch(e){return 
 EM_JS(int, NovaWebCanvasMeasureFaceMetricsJs,
       (const char* familyPtr, int familyLen, int scaledPx, int weight, int style, float* outMetrics), {
 try{var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st||!st.ctx)return 0;
-var cx=st.ctx;cx.font=st.fnt(familyPtr,familyLen,scaledPx,weight,style);cx.textBaseline="alphabetic";cx.textAlign="left";
+var cx=st.ctx;if("letterSpacing" in cx)cx.letterSpacing="0px";
+cx.font=st.fnt(familyPtr,familyLen,scaledPx,weight,style);cx.textBaseline="alphabetic";cx.textAlign="left";
 var s=cx.measureText("\u4e2dHg"),a=s.fontBoundingBoxAscent>0?s.fontBoundingBoxAscent:(s.actualBoundingBoxAscent>0?s.actualBoundingBoxAscent:scaledPx*0.8);
 var d=s.fontBoundingBoxDescent>0?s.fontBoundingBoxDescent:(s.actualBoundingBoxDescent>0?s.actualBoundingBoxDescent:scaledPx*0.2);
 var xs=cx.measureText("x"),xh=xs.actualBoundingBoxAscent>0?xs.actualBoundingBoxAscent:scaledPx*0.55;
@@ -174,7 +175,7 @@ var b=outMetrics>>2;HEAPF32[b]=a;HEAPF32[b+1]=d;HEAPF32[b+2]=Math.max(a+d,scaled
 
 EM_JS(int, NovaWebCanvasRasterizeGlyphJs,
       (const char* familyPtr, int familyLen, uint32_t codepoint, int scaledPx, int weight, int style,
-       uint8_t* outPixels, int outCapacity, int32_t* outMetrics), {
+       uint8_t* outPixels, int outCapacity, int32_t* outMetrics, const char* runPtr, int runLen, int rtl, int spacingPx), {
 try{if(codepoint===0||codepoint>0x10FFFF||(codepoint>=0xD800&&codepoint<=0xDFFF))return 0;
 var mb=outMetrics>>2;
 if(codepoint===10||codepoint===13||codepoint===0x200B||codepoint===0x200C||codepoint===0x200D||codepoint===0xFEFF){
@@ -182,20 +183,59 @@ HEAP32[mb]=0;HEAP32[mb+1]=0;HEAP32[mb+2]=0;HEAP32[mb+3]=0;HEAP32[mb+4]=0;return 
 var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st||!st.ctx)return -1;
 var cx=st.ctx,fs=st.fnt(familyPtr,familyLen,scaledPx,weight,style);
 cx.font=fs;cx.textBaseline="alphabetic";cx.textAlign="left";cx.fillStyle="#ffffff";
-var ch=String.fromCodePoint(codepoint),m=cx.measureText(ch),adv=Math.max(1,Math.round(m.width||0));
+if(runLen&&(!st.decoder||!("direction" in cx)))return -1;
+function applySpacing(){
+if(!("letterSpacing" in cx))return !spacingPx;
+if(spacingPx||cx.letterSpacing!=="0px")cx.letterSpacing=spacingPx+"px";
+return cx.letterSpacing===spacingPx+"px";}
+if(!applySpacing())return -1;
+cx.direction=rtl?"rtl":"ltr";
+var ch=runLen?st.dec(runPtr,runLen):String.fromCodePoint(codepoint),m=cx.measureText(ch),adv=Math.max(1,Math.round(m.width||0));
 if(codepoint===32||codepoint===0x3000||codepoint===160||codepoint===9){
 HEAP32[mb]=adv;HEAP32[mb+1]=0;HEAP32[mb+2]=0;HEAP32[mb+3]=0;HEAP32[mb+4]=0;return 2;}
+if(runLen){
+var blank=true;
+for(var j=0;j<ch.length;++j){var u=ch.charCodeAt(j);
+if(u!==9&&u!==32&&u!==160&&u!==0x3000&&u!==0xfeff&&!(u>=0x2000&&u<=0x200f)&&
+!(u>=0x202a&&u<=0x202f)&&!(u>=0x2066&&u<=0x2069)){blank=false;break;}}
+if(blank){HEAP32[mb]=Math.round(m.width||0);return 2;}
+if(spacingPx&&!(Math.round(m.width)>0))return -1;}
 var pad=Math.max(6,Math.ceil(scaledPx*0.35)),dx=Math.ceil(Math.max(m.actualBoundingBoxLeft||0,0))+pad;
 var dy=Math.ceil(Math.max(m.actualBoundingBoxAscent||0,m.fontBoundingBoxAscent||0,scaledPx))+pad;
 var rw=Math.min(1024,Math.max(8,dx+Math.ceil(Math.max(m.actualBoundingBoxRight||0,m.width||0,scaledPx))+pad));
 var rh=Math.min(1024,Math.max(8,dy+Math.ceil(Math.max(m.actualBoundingBoxDescent||0,m.fontBoundingBoxDescent||0,Math.ceil(scaledPx*0.4)))+pad));
+if(runLen){
+rw=dx+Math.ceil(Math.max(m.actualBoundingBoxRight||0,m.width||0,scaledPx))+pad;
+rh=dy+Math.ceil(Math.max(m.actualBoundingBoxDescent||0,scaledPx))+pad;
+if(rw>4608||rh>4608)return -1;}
 if(st.canvas.width<rw||st.canvas.height<rh){st.canvas.width=Math.max(st.canvas.width,rw);st.canvas.height=Math.max(st.canvas.height,rh);
-cx.font=fs;cx.textBaseline="alphabetic";cx.textAlign="left";cx.fillStyle="#ffffff";}
-cx.clearRect(0,0,rw,rh);cx.fillText(ch,dx,dy);var im=cx.getImageData(0,0,rw,rh).data;
+cx.font=fs;cx.textBaseline="alphabetic";cx.textAlign="left";cx.fillStyle="#ffffff";if(!applySpacing())return -1;}
+cx.direction=rtl?"rtl":"ltr";cx.clearRect(0,0,rw,rh);cx.fillText(ch,dx,dy);var im=cx.getImageData(0,0,rw,rh).data;
 var x0=rw,y0=rh,x1=-1,y1=-1;
 for(var py=0;py<rh;++py){var ro=py*rw*4;for(var px=0;px<rw;++px){if(im[ro+px*4+3]!==0){if(px<x0)x0=px;if(px>x1)x1=px;if(py<y0)y0=py;if(py>y1)y1=py;}}}
 if(x1<x0||y1<y0)return 0;
+// Canvas exposes neither font fallback IDs nor glyph indices. On a cache miss,
+// check suspected tofu against the complete shaped run, replacing just one
+// suspect with the unassigned U+0378. Never publish the probe as visible ink.
+if(runLen||codepoint>127){
+var mark=String.fromCodePoint(0x378),box=cx.measureText(mark);
+for(var at=0;at<ch.length;){
+var c=ch.codePointAt(at),start=at;at+=c>65535?2:1;
+if(c<128)continue;
+if((c&65535)>=65534||(c>=0xfdd0&&c<=0xfdef))return 0;
+var cm=cx.measureText(String.fromCodePoint(c));
+if(cm.width!==box.width||cm.actualBoundingBoxRight!==box.actualBoundingBoxRight||
+cm.actualBoundingBoxAscent!==box.actualBoundingBoxAscent)continue;
+var replaced=ch.slice(0,start)+mark+ch.slice(at);
+if(cx.measureText(replaced).width!==m.width)continue;
+cx.clearRect(0,0,rw,rh);cx.fillText(replaced,dx,dy);
+var probe=cx.getImageData(0,0,rw,rh).data,same=true;
+for(var i=3;i<im.length;i+=4)if(im[i]!==probe[i]){same=false;break;}
+if(same)return 0;
+}
+}
 var bw=x1-x0+1,bh=y1-y0+1;
+if(spacingPx&&(bw>4094||bh>4094))return -1;
 HEAP32[mb]=adv;HEAP32[mb+1]=bw;HEAP32[mb+2]=bh;HEAP32[mb+3]=x0-dx;HEAP32[mb+4]=dy-y0;
 if(bw*bh>outCapacity)return -2;
 for(var r=0;r<bh;++r){var sr=(y0+r)*rw+x0,dr=outPixels+r*bw;for(var c=0;c<bw;++c)HEAPU8[dr+c]=im[(sr+c)*4+3];}
@@ -277,15 +317,21 @@ bool WebCanvasHostRasterizeCallback(void* userData, const GlyphRasterizeRequest&
     outInfo.actualScale = effectiveScale;
     outInfo.actualFontId = ComputeWebFontId(request.family, request.weight);
 
-    if (request.codepoint == 0u || request.codepoint > 0x10FFFFu ||
-        (request.codepoint >= 0xD800u && request.codepoint <= 0xDFFFu)) {
+    const uint32_t cp = request.runUtf8.IsEmpty() ? request.codepoint : 0xFFFCu;
+    if (!request.IsValidRunSpacing() || request.runUtf8.Size() > 4096u || (!request.runUtf8.IsEmpty() &&
+        (!request.runUtf8.Data() || !ValidateUtf8(request.runUtf8.Data(), request.runUtf8.Size()).IsValid()))) {
+        outInfo.hostFailed = true;
+        return false;
+    }
+    if (cp == 0u || cp > 0x10FFFFu ||
+        (cp >= 0xD800u && cp <= 0xDFFFu)) {
         outInfo.found = false;
         outInfo.hostFailed = false;
         return false;
     }
 
     // Handle zero-width control/whitespace codepoints directly without any EM_JS call.
-    if (IsZeroWidthWhitespace(request.codepoint)) {
+    if (IsZeroWidthWhitespace(cp)) {
         outInfo.advancePx = 0;
         outInfo.bitmapWidth = 0;
         outInfo.bitmapHeight = 0;
@@ -308,8 +354,10 @@ bool WebCanvasHostRasterizeCallback(void* userData, const GlyphRasterizeRequest&
                             ? INT32_MAX
                             : static_cast<int32_t>(outR8Pixels.Size());
     const int status = NovaWebCanvasRasterizeGlyphJs(
-        request.family.Data(), static_cast<int>(request.family.Size()), request.codepoint, scaledPx,
-        static_cast<int>(request.weight), static_cast<int>(request.style), outR8Pixels.Data(), cap, metrics);
+        request.family.Data(), static_cast<int>(request.family.Size()), cp, scaledPx,
+        static_cast<int>(request.weight), static_cast<int>(request.style), outR8Pixels.Data(), cap, metrics,
+        request.runUtf8.Data(), static_cast<int>(request.runUtf8.Size()), request.runRtl ? 1 : 0, request.letterSpacingPx);
+    if (status == 1 || status == 2) outInfo.appliedLetterSpacingPx = request.letterSpacingPx;
     if (status == 2) {
         outInfo.advancePx = metrics[0] >= 0 ? metrics[0] : 0;
         outInfo.bitmapWidth = 0;

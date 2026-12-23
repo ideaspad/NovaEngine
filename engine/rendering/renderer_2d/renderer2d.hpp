@@ -1,7 +1,7 @@
 #pragma once
 
 // NovaEngine 2D Renderer umbrella header (DRAW-01..06, CAN-01..04, BATCH-01..09).
-// Links ONLY nova_foundation, nova_scene, nova_camera_2d, nova_rhi, and nova_render_core.
+// Links ONLY nova_foundation, nova_camera_2d, nova_rhi, and nova_render_core.
 
 #include "batcher2d.hpp"
 #include "batch_frames2d.hpp"

@@ -189,9 +189,16 @@ Result<ViewProj2D> BuildViewProj2D(const ScreenLayout& layout, const Camera2DSta
             .Compose(Transform2D::Scaling(Vec2(layout.scaleFactor, layout.scaleFactor)));
     const Transform2D worldToScreen2D = canvasToScreen2D.Compose(worldToCanvas2D);
 
-    // Design Canvas [0, CW] x [0, CH] -> NDC [-1, 1] x [1, -1] (+Y up clip space).
-    const Transform2D canvasToNdc2D(2.0f / layout.logicalCanvasSize.x, 0.0f, -1.0f, 0.0f,
-                                    -2.0f / layout.logicalCanvasSize.y, 1.0f);
+    // Cover crops the design canvas. Its visible span, not the entire design size,
+    // maps to the GPU viewport. Both rectangles are centered on canvasCenter.
+    const Vec2 visibleSize = layout.scaleMode == ScaleMode::Cover
+                                 ? layout.effectiveRect.size / layout.scaleFactor
+                                 : layout.logicalCanvasSize;
+    if (!IsFiniteVec2(visibleSize) || visibleSize.x <= 0.0f || visibleSize.y <= 0.0f) {
+        return MakeError(ErrorCode::SingularMatrix, "invalid visible camera span");
+    }
+    const Transform2D canvasToNdc2D(2.0f / visibleSize.x, 0.0f, -layout.logicalCanvasSize.x / visibleSize.x,
+                                    0.0f, -2.0f / visibleSize.y, layout.logicalCanvasSize.y / visibleSize.y);
     const Transform2D worldToNdc2D = canvasToNdc2D.Compose(worldToCanvas2D);
 
     ViewProj2D out{};
@@ -225,6 +232,21 @@ Result<ViewProj2D> BuildViewProj2D(const ScreenLayout& layout, const Camera2DSta
 
     out.valid = true;
     return Result<ViewProj2D>::Success(out);
+}
+
+Result<ViewProj2D> BuildTargetViewProj2D(const PixelRect& viewport, const Camera2DState& state) noexcept {
+    if (viewport.x < 0 || viewport.y < 0 || viewport.width == 0 || viewport.height == 0 ||
+        viewport.width > static_cast<uint32_t>(INT32_MAX - viewport.x) ||
+        viewport.height > static_cast<uint32_t>(INT32_MAX - viewport.y)) {
+        return MakeError(ErrorCode::InvalidArgument, "invalid target camera viewport");
+    }
+    ScreenLayout layout{};
+    layout.active = true;
+    layout.scaleFactor = 1.0f;
+    layout.logicalCanvasSize = Vec2(static_cast<float>(viewport.width), static_cast<float>(viewport.height));
+    layout.viewportOffset = Vec2(static_cast<float>(viewport.x), static_cast<float>(viewport.y));
+    layout.effectiveRect = Rect2(layout.viewportOffset, layout.logicalCanvasSize);
+    return BuildViewProj2D(layout, state, state.pixelSnap);
 }
 
 Result<Vec2> TransformScreenToWorld(const ViewProj2D& viewProj, const ScreenLayout& layout, Vec2 screenLogicalPos,

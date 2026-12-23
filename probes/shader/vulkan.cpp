@@ -25,6 +25,25 @@ struct Block {
 };
 static_assert(sizeof(Block) == 96 && offsetof(Block, tint) == 64);
 
+#if defined(NOVA_SHADER_RTX3060_TI)
+constexpr const char* kDeviceRequirement = "discrete RTX 3060 Ti 10de:24c9 with Vulkan 1.3";
+#else
+constexpr const char* kDeviceRequirement = "RTX 2070 with Vulkan 1.3";
+#endif
+
+bool MatchesDevice(const VkPhysicalDeviceProperties& props, uint32_t requiredVersion) {
+    if (props.apiVersion < requiredVersion) {
+        return false;
+    }
+#if defined(NOVA_SHADER_RTX3060_TI)
+    return VK_API_VERSION_VARIANT(props.apiVersion) == 0u && props.vendorID == 0x10deu && props.deviceID == 0x24c9u &&
+           props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+           strcmp(props.deviceName, "NVIDIA GeForce RTX 3060 Ti") == 0;
+#else
+    return strstr(props.deviceName, "RTX 2070") != nullptr;
+#endif
+}
+
 void Require(bool valid, const char* message) {
     if (!valid) {
         fprintf(stderr, "FAIL %s\n", message);
@@ -136,7 +155,7 @@ struct Run {
         for (uint32_t i = 0; i < count; ++i) {
             VkPhysicalDeviceProperties props{};
             vkGetPhysicalDeviceProperties(devices[i], &props);
-            if (props.apiVersion >= app.apiVersion && strstr(props.deviceName, "RTX 2070")) {
+            if (MatchesDevice(props, app.apiVersion)) {
                 gpu = devices[i];
                 const VkDeviceSize align = props.limits.minUniformBufferOffsetAlignment;
                 Require(align > 0 && align <= 4096, "ubo alignment");
@@ -146,7 +165,7 @@ struct Run {
                 break;
             }
         }
-        Require(gpu != nullptr, "RTX 2070 with Vulkan 1.3");
+        Require(gpu != nullptr, kDeviceRequirement);
         VkQueueFamilyProperties families[32]{};
         count = 32;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families);

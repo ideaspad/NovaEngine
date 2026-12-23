@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
@@ -18,7 +19,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/project_builder"))
 from nova_builder.manifest import validate_manifest
 from nova_builder.path_safety import safe_join
-from nova_builder.toolchain_lock import load_inventory, verify_toolchain_lock
+from nova_builder.spine_admission import check_spine_cache, official_spine_required, spine_vendor_identity
+from nova_builder.toolchain_lock import (load_inventory, locked_spine_checkout, verified_build_environment,
+                                         verify_toolchain_lock)
 
 
 TARGET = dict(target="ios", backend_type="Metal", profile="release-2d-mobile", abi="arm64", configuration="Release")
@@ -173,6 +176,8 @@ def check_template_info_plist(info, *, expected_build_id, expected_profile=TARGE
     require(info.get("NovaGpuBackend") == "Metal", "Info.plist NovaGpuBackend must be Metal")
     require(info.get("NovaProfile") == expected_profile, "Info.plist NovaProfile mismatch")
     require(info.get("NovaJitPolicy") == "strictly_forbidden_aot_only", "Info.plist NovaJitPolicy mismatch")
+    require(info.get("UIApplicationSupportsIndirectInputEvents") is True,
+            "Missing UIApplicationSupportsIndirectInputEvents=true")
     require(info.get("LSRequiresIPhoneOS") is True, "Info.plist missing LSRequiresIPhoneOS=true")
     require(info.get("MinimumOSVersion") == "$(IPHONEOS_DEPLOYMENT_TARGET)",
             "Info.plist MinimumOSVersion must expand $(IPHONEOS_DEPLOYMENT_TARGET)")
@@ -348,7 +353,39 @@ def export_options(cfg):
                 provisioningProfiles={cfg["bundleId"]: cfg["profileUUID"]})
 
 
-def project_args(args, cfg, inventory, build):
+def compute_options(manifest):
+    """Compile only an explicit enhanced package. Selection still requires a live GPU at boot."""
+    profile = manifest.get("presentationProfile")
+    if profile is None:
+        return None
+    compute = profile["compute"]
+    mode = compute["requestedMode"]
+    require(mode in ("Auto", "CpuOnly", "ForceGpu") and type(compute["enabled"]) is bool,
+            "Invalid iOS compute mode")
+    if not compute["enabled"] or mode == "CpuOnly":
+        require(mode != "ForceGpu" or not compute.get("requiresStatefulGroups"),
+                "ForceGpu requires enabled Metal compute for stateful groups")
+        return None
+    require(profile["target"] == "ios" and profile["gpuBackend"] == "Metal"
+            and profile["profileTier"] == "enhanced"
+            and compute["drawMode"] in ("DirectInstanced", "IndirectIndexed"), "Invalid iOS compute profile")
+    return {"indirect": compute["drawMode"] == "IndirectIndexed", "required": mode == "ForceGpu"}
+
+
+def spine_checkout(manifest, inventory):
+    return locked_spine_checkout(inventory) if official_spine_required(manifest) else None
+
+
+def recheck_spine(manifest, inventory, build, vendor):
+    require(spine_checkout(manifest, inventory) == vendor, "Spine checkout changed during export")
+    # The exact switch and checkout checks also apply to the Xcode CMake cache.
+    try:
+        check_spine_cache(build, vendor, target="iOS")
+    except (ValueError, OSError) as exc:
+        raise ValueError("Configured iOS Spine switch or checkout differs from the signed package") from exc
+
+
+def project_args(args, cfg, inventory, build, *, vendor=None):
     minimum = version(inventory["minimumOS"])
     require(minimum >= IOS_MIN_VERSION_PACKED,
             f"ADR-0031 requires iOS/iPadOS 15.0 or later (13/14 rejected), got {inventory['minimumOS']!r}")
@@ -381,6 +418,8 @@ def project_args(args, cfg, inventory, build):
         NOVA_IOS_TEAM_ID=cfg["teamId"], NOVA_IOS_PROFILE_UUID=cfg["profileUUID"],
         NOVA_IOS_CERTIFICATE_SHA1=cfg["certificateSHA1"], NOVA_IOS_VERSION=cfg["version"],
         NOVA_IOS_BUILD_NUMBER=cfg["buildNumber"])
+    options["NOVA_ENABLE_SPINE:BOOL"] = "ON" if vendor else "OFF"
+    options["NOVA_SPINE_VENDOR_DIR:PATH"] = vendor.as_posix() if vendor else ""
     if xcode_ver is not None:
         options["NOVA_XCODE_VERSION"] = xcode_ver
     return [inventory["tools"]["cmake"]["path"], "-S", ROOT, "-B", build, "-G", "Xcode",
@@ -474,6 +513,8 @@ def verify_app_bundle_contents(
             and info.get("CFBundleSupportedPlatforms") == ["iPhoneOS"]
             and info.get("LSRequiresIPhoneOS") is True,
             "Signed app identity or platform mismatch")
+    require(info.get("UIApplicationSupportsIndirectInputEvents") is True,
+            "Missing UIApplicationSupportsIndirectInputEvents=true")
     actual_min = version(info.get("MinimumOSVersion", ""))
     require(actual_min >= IOS_MIN_VERSION_PACKED and actual_min == minimum,
             f"App Info.plist MinimumOSVersion mismatch: expected 0x{minimum:08x}, got {info.get('MinimumOSVersion')!r}")
@@ -577,7 +618,13 @@ def archive(args):
     check_locations(args, inventory)
     minimum = policy["minimum"]
     msl = policy["msl"]
+    manifest_path = args.package / "build-manifest.json"
+    manifest_pin = digest(manifest_path)
     build_id = validate_inputs(args.package, args.native, identity, args.trusted_key, minimum, msl)
+    manifest = load_inventory(manifest_path)
+    compute = compute_options(manifest)
+    vendor = spine_checkout(manifest, inventory)
+    require(digest(manifest_path) == manifest_pin, "Presentation inputs changed during validation")
     require("cmake" in inventory["tools"], "Add cmake to the approved inventory")
     check_live_xcode_tools(inventory)
     xcode = inventory["tools"]["xcodebuild"]["path"]
@@ -585,24 +632,43 @@ def archive(args):
     out = args.out
     for source in (ROOT, args.package, args.native, args.dascript, args.rmlui):
         require(source.is_dir() and not out.is_relative_to(source), f"Invalid input or overlapping output {source}")
+    if vendor:
+        require(not out.is_relative_to(vendor), "Output overlaps the locked Spine checkout")
     out.mkdir(parents=True, exist_ok=False)
     build = out / "xcode"
     path = out / "NovaGame.xcarchive"
     options = out / "ExportOptions.plist"
     options.write_bytes(plistlib.dumps(export_options(cfg)))
 
-    def run(stage, cmd):
+    def run(stage, cmd, *, env=None):
         with (out / f"{stage}.log").open("xb") as log:
-            subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT)
+            subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, env=env)
+
+    program = out / "metal-compute"
+    command = project_args(args, cfg, inventory, build, vendor=vendor)
+    if compute:
+        env = verified_build_environment(inventory, os.environ.copy(), runtime=True, web_script_profile="nano-aot")
+        env.update(NOVA_IOS_MIN_VERSION=inventory["minimumOS"], NOVA_MSL_VERSION=inventory["platform"]["msl"],
+                   TMPDIR=str(out))
+        run("metal-compute", [sys.executable, "-B", ROOT / "shells/ios/compile_live_vfx.py",
+                              "--output", program], env=env)
+        header_pin = digest(program / "ios_burst.inc")
+        command.extend([f"-DNOVA_IOS_BURST_DIR={program}",
+                        f"-DNOVA_IOS_BURST_REQUIRED={int(compute['required'])}",
+                        f"-DNOVA_IOS_BURST_INDIRECT={int(compute['indirect'])}"])
 
     def recheck():
         current = verify_toolchain_lock(args.lock, args.sha256, inventory, **TARGET)
         check_locations(args, inventory)
+        recheck_spine(manifest, inventory, build, vendor)
+        require(digest(manifest_path) == manifest_pin, "Presentation manifest changed during export")
+        if compute:
+            require(digest(program / "ios_burst.inc") == header_pin, "Metal compute inputs changed during export")
         require(current == identity and
                 validate_inputs(args.package, args.native, current, args.trusted_key, minimum, msl) == build_id,
                 "Archive inputs changed during export")
 
-    run("configure", project_args(args, cfg, inventory, build))
+    run("configure", command)
     recheck()
     run("archive", [xcode, "-project", build / "NovaEngine.xcodeproj", "-scheme", "NovaGame",
                     "-destination", "generic/platform=iOS", "-configuration", "Release",
@@ -614,6 +680,11 @@ def archive(args):
         xcodeVersion=policy["xcodeVersion"], xcodeBuild=policy["xcodeBuild"],
         sdkBuild=policy["sdkBuild"], **identity,
     )
+    if vendor is not None:
+        record["spine"] = spine_vendor_identity()
+    if compute:
+        record["compute"] = {**compute, "bundleSha256": digest(program / "ios_burst.nvsh"),
+                             "headerSha256": header_pin, "receiptSha256": digest(program / "receipt.json")}
     app_check_kwargs = dict(
         expected_xcode_tuple=policy["xcodeVersionTuple"],
         expected_xcode_build=policy["xcodeBuild"],

@@ -48,7 +48,7 @@ def interrupt_export(root, destination):
 
 class PublishRecovery(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="nova-publish-"))).resolve()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="p"))).resolve()
         self.out = self.root / "web"
         self.backup = self.root / ".nova_prev_web"
         write_project(self.root / "game")
@@ -83,6 +83,139 @@ class PublishRecovery(unittest.TestCase):
         self.assertFalse(self.backup.exists())
         self.assertFalse((self.out / "previous.txt").exists())
         self.assertTrue((self.out / "build-manifest.json").is_file())
+
+    def test_occupied_native_retry_restores_old_package_without_reusing_inputs(self):
+        # State after a hard exit between old-package backup and new-package install.
+        self.out.rename(self.backup)
+        generated = self.root / "new-native"
+        generated.mkdir()
+        (generated / "marker").write_bytes(b"retain this directory")
+        for _ in range(2):
+            with self.assertRaises(pipeline.PipelineError) as failure:
+                pipeline.run_export_pipeline(
+                    project_dir=self.root / "game", out_dir=self.out, target="android",
+                    backend="GLES3", profile="release-2d-mobile", templates_root=ROOT / "templates",
+                    native_package_dir=generated, fail_at_stage="01_validate_config",
+                )
+            self.assertEqual(failure.exception.code, "invalid_native_package_dir")
+            self.assertEqual(snapshot(self.out), self.previous)
+            self.assertFalse(self.backup.exists())
+            self.assertEqual((generated / "marker").read_bytes(), b"retain this directory")
+
+    def test_unpublished_manifest_unavailable_after_stage_rejection(self):
+        for step in ("07_assemble_sign", "09_smoke_report"):
+            with self.subTest(step=step), self.assertRaises(pipeline.PipelineError) as failure:
+                export(self.root, fail_at_stage=step)
+            self.assertEqual(failure.exception.code, "injected_mid_stage_failure")
+            stage = self.root / ".nova_staging_web"
+            self.assertTrue((stage / "stages" / step / "stage.log").is_file())
+            self.assertFalse((stage / "package/build-manifest.json").exists())
+            self.assertEqual(snapshot(self.out), self.previous)
+
+    def test_changed_templates_cannot_publish(self):
+        real = pipeline._compute_template_fingerprint
+        with patch.object(pipeline, "_compute_template_fingerprint",
+                          side_effect=[real(ROOT / "templates", "web"), "changed"]):
+            with self.assertRaises(pipeline.PipelineError) as failure:
+                export(self.root)
+        self.assertEqual(failure.exception.code, "source_changed")
+        self.assertEqual(snapshot(self.out), self.previous)
+
+    def test_failed_publish_restores_logs_and_releases_new_native_path(self):
+        generated = self.root / "generated"
+        candidate = self.root / "new-native"
+        stages, logs = self.root / "stages", self.root / "logs"
+        for path in (generated, stages, logs):
+            path.mkdir()
+        (stages / "stage.log").write_bytes(b"new")
+        (logs / "stage.log").write_bytes(b"old")
+        (generated / "native_package.cpp").write_bytes(b"payload")
+        index = json.dumps({"files": snapshot(generated)}).encode()
+        (generated / "native_package.json").write_bytes(index)
+        manifest = {"nativePackageSha256": sha256(index).hexdigest()}
+        package = self.root / "staged-game"
+        package.mkdir()
+        (package / "game").write_bytes(b"new game")
+
+        def publish():
+            pipeline._publish_outputs(package, self.out, self.backup, stages, logs, generated, candidate, manifest)
+
+        rename = os.replace
+        def blocked(src, dst):
+            if src == package:
+                raise PermissionError("install blocked")
+            rename(src, dst)
+
+        candidate.mkdir()
+        (candidate / "unrelated").write_bytes(b"unrelated")
+        with self.assertRaisesRegex(pipeline.PipelineError, "native_package_copy_failed"):
+            publish()
+        self.assertEqual((candidate / "unrelated").read_bytes(), b"unrelated")
+        candidate.rename(self.root / "other-candidate")
+        (logs / "notes").write_bytes(b"unrelated")
+        with self.assertRaisesRegex(pipeline.PipelineError, "stage_logs_invalid"):
+            publish()
+        self.assertEqual((logs / "notes").read_bytes(), b"unrelated")
+        self.assertFalse(candidate.exists())
+        (logs / "notes").rename(self.root / "notes")
+        (generated / "native_package.cpp").write_bytes(b"bad")
+        with self.assertRaises(pipeline.PipelineError) as failure:
+            publish()
+        self.assertEqual(failure.exception.code, "native_package_changed")
+        self.assertFalse(candidate.exists())
+        self.assertEqual(snapshot(self.out), self.previous)
+        (generated / "native_package.cpp").write_bytes(b"payload")
+        with patch.object(os, "replace", blocked), self.assertRaisesRegex(PermissionError, "install blocked"):
+            publish()
+        self.assertFalse(candidate.exists())
+        self.assertEqual(snapshot(self.out), self.previous)
+        self.assertEqual((logs / "stage.log").read_bytes(), b"old")
+        publish()
+        self.assertEqual(snapshot(candidate), snapshot(generated))
+        self.assertEqual((logs / "stage.log").read_bytes(), b"new")
+        self.assertEqual((self.out / "game").read_bytes(), b"new game")
+
+    def test_blocked_rollback_preserves_previous_logs_for_recovery(self):
+        package, stages, logs = (self.root / name for name in ("incoming", "stages", "logs"))
+        for folder in (package, stages, logs):
+            folder.mkdir()
+        (stages / "stage.log").write_bytes(b"new")
+        (logs / "stage.log").write_bytes(b"old")
+        original = snapshot(logs)
+        rename, replace = os.rename, os.replace
+
+        def fail_install(src, dst):
+            if src == package:
+                raise PermissionError("install blocked")
+            replace(src, dst)
+
+        def fail_restore(src, dst):
+            if src.name == "previous" and dst == logs:
+                raise PermissionError("logs busy")
+            rename(src, dst)
+
+        with (patch.object(os, "replace", fail_install), patch.object(os, "rename", fail_restore),
+              self.assertRaises(pipeline.PipelineError) as caught):
+            pipeline._publish_outputs(package, self.out, self.backup, stages, logs, None, None, {})
+        self.assertEqual(caught.exception.code, "auxiliary_restore_failed")
+        self.assertEqual(snapshot(self.out), self.previous)
+        self.assertFalse(logs.exists())
+        saved, = self.root.glob(".nova_aux_*/previous")
+        self.assertIn(str(saved), caught.exception.message)
+        self.assertEqual(snapshot(saved), original)
+        saved.rename(logs)
+        self.assertEqual(snapshot(logs), original)
+
+        # A later occupant of the same temporary name does not belong to this export.
+        scratch = self.root / "private"
+        candidate = scratch / "candidate"
+        candidate.mkdir(parents=True)
+        owned = candidate.stat()
+        candidate.rename(scratch / "moved")
+        candidate.mkdir()
+        (candidate / "notes").write_bytes(b"keep")
+        pipeline._discard_candidate(candidate, owned)
+        self.assertEqual((candidate / "notes").read_bytes(), b"keep")
 
     def test_recover_before_staging_and_retry_failed_recovery(self):
         self.out.rename(self.backup)
@@ -259,6 +392,25 @@ class PublishRecovery(unittest.TestCase):
         self.assertTrue(export(self.root)["ok"])
         self.assertFalse(self.backup.exists())
         self.assertTrue((self.out / "build-manifest.json").is_file())
+
+
+def load_tests(loader, tests, pattern):
+    if __package__:
+        from .script_case_workers import independent_cases
+    else:
+        from script_case_workers import independent_cases
+    # Estimate the expensive exports (including the abrupt child). Early
+    # validation rejections do not normally reach shader packaging.
+    costs = None
+    if os.environ.get("NOVA_SCRIPT_TEST_OVERLAP") == "1":
+        costs = {
+            "test_interrupted_swap_then_failed_install_preserves_last_release": 5,
+            "test_interrupted_cleanup_never_reverts_committed_release": 4,
+            "test_c25_invalid_inputs_and_low_disk_space_preserve_previous_release": 3,
+            "test_unpublished_manifest_unavailable_after_stage_rejection": 3,
+            "test_logs_cannot_replace_the_validated_package_or_overlap_staging": 2,
+        }
+    return independent_cases(tests, loader=loader, pattern=pattern, costs=costs)
 
 
 if __name__ == "__main__":

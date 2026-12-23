@@ -13,11 +13,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-harden-containers"
 DOTNET_EMSDK_BASE = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
 DOTNET_EMSDK_CACHE = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
@@ -459,7 +466,7 @@ def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
     ):
         map_path = build_dir / f"{target_name}.map"
         map_text = map_path.read_text(encoding="utf-8", errors="replace")
-        hit = forbidden_re.search(map_text)
+        hit = forbidden_re.search(wasm_link_names(map_text))
         if hit:
             snippet = map_text[max(0, hit.start() - 80) : hit.end() + 80]
             raise RuntimeError(f"Forbidden link dependency in {map_path}: {snippet}")

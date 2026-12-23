@@ -49,6 +49,12 @@ public:
     }
 
 #if NOVA_ENABLE_SPINE
+    [[nodiscard]] bool HasBoneKey(nova::spine::SpineInstanceHandle handle, uint32_t key) const noexcept override {
+        return m_bridge && m_bridge->HasBoneKey(handle, key);
+    }
+    [[nodiscard]] bool HasSlotKey(nova::spine::SpineInstanceHandle handle, uint32_t key) const noexcept override {
+        return m_bridge && m_bridge->HasSlotKey(handle, key);
+    }
     [[nodiscard]] Result<nova::spine::SpineAssetHandle> LoadAssetFromSpn1(
         uint64_t assetGuid,
         uint64_t contentVersion,

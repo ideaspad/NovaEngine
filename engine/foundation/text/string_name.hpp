@@ -4,6 +4,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <atomic>
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -36,6 +39,8 @@ public:
     [[nodiscard]] constexpr uint64_t TableInstanceId() const noexcept { return m_tableInstanceId; }
     [[nodiscard]] constexpr uint32_t TableGeneration() const noexcept { return m_tableGeneration; }
 
+    // Hash copies its result. View borrows the bytes, which survive append-only
+    // growth. The owner must finish all view use before Clear/Release/destruction.
     [[nodiscard]] StringView View() const noexcept;
     [[nodiscard]] uint64_t Hash() const noexcept;
 
@@ -61,7 +66,8 @@ private:
 // Instance-owned intern table (TEXT-03, TEXT-04). Hash collisions are always
 // resolved by byte comparison; entries and buckets are owned by the instance
 // and freed on destruction. An injectable hash function lets callers force
-// collisions in tests.
+// collisions in tests. Table operations have one owner. Published names may
+// resolve concurrently with TryIntern. Publish names with external synchronization.
 class StringInternTable {
 public:
     using HashFn = uint64_t (*)(void* context, const char* data, size_t size, uint64_t seed) noexcept;
@@ -266,8 +272,8 @@ private:
 
     void RegisterLiveTable() noexcept;
     void UnregisterLiveTable() noexcept;
-    static void LockLiveRegistry() noexcept;
-    static void UnlockLiveRegistry() noexcept;
+    void LockLiveRegistry() noexcept;
+    void UnlockLiveRegistry() noexcept;
 
     struct Entry {
         char* bytes = nullptr;
@@ -363,9 +369,20 @@ class LiveInternTableRegistry {
 public:
     constexpr LiveInternTableRegistry() noexcept = default;
 
-    [[nodiscard]] static LiveInternTableRegistry& Instance() noexcept {
+    [[nodiscard]] static LiveInternTableRegistry& For(const StringInternTable* table) noexcept {
+#if defined(__wasm__) && !defined(__EMSCRIPTEN_PTHREADS__)
+        // Single-threaded Web has no lock contention. Preserve its size budget.
+        (void)table;
         static LiveInternTableRegistry registry;
         return registry;
+#else
+        // The address is available even for stale names. Never read identity
+        // from the target before locking and confirming membership. Clear may
+        // rotate the instance ID, so it must not change the selected lock.
+        static LiveInternTableRegistry stripes[32];
+        const uintptr_t address = reinterpret_cast<uintptr_t>(table);
+        return stripes[((address >> 4u) ^ (address >> 11u)) & 31u];
+#endif
     }
 
     void Register(StringInternTable* table) noexcept {
@@ -462,7 +479,9 @@ public:
 
 private:
     static void CpuPause() noexcept {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if defined(_MSC_VER) && defined(_M_X64)
+        _mm_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
         __builtin_ia32_pause();
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__aarch64__) || defined(__arm__))
         __asm__ __volatile__("yield" ::: "memory");
@@ -472,6 +491,9 @@ private:
 #endif
     }
 
+#if !defined(__wasm__) || defined(__EMSCRIPTEN_PTHREADS__)
+    alignas(64)
+#endif
     std::atomic<bool> m_locked{false};
     StringInternTable* m_head = nullptr;
 };
@@ -479,28 +501,28 @@ private:
 } // namespace detail
 
 inline void StringInternTable::RegisterLiveTable() noexcept {
-    detail::LiveInternTableRegistry::Instance().Register(this);
+    detail::LiveInternTableRegistry::For(this).Register(this);
 }
 
 inline void StringInternTable::UnregisterLiveTable() noexcept {
-    detail::LiveInternTableRegistry::Instance().Unregister(this);
+    detail::LiveInternTableRegistry::For(this).Unregister(this);
 }
 
 inline void StringInternTable::LockLiveRegistry() noexcept {
-    detail::LiveInternTableRegistry::Instance().Lock();
+    detail::LiveInternTableRegistry::For(this).Lock();
 }
 
 inline void StringInternTable::UnlockLiveRegistry() noexcept {
-    detail::LiveInternTableRegistry::Instance().Unlock();
+    detail::LiveInternTableRegistry::For(this).Unlock();
 }
 
 inline StringView StringName::View() const noexcept {
-    return detail::LiveInternTableRegistry::Instance().LookupEntryView(m_table, m_tableInstanceId,
+    return detail::LiveInternTableRegistry::For(m_table).LookupEntryView(m_table, m_tableInstanceId,
                                                                        m_tableGeneration, m_indexPlusOne);
 }
 
 inline uint64_t StringName::Hash() const noexcept {
-    return detail::LiveInternTableRegistry::Instance().LookupEntryHash(m_table, m_tableInstanceId,
+    return detail::LiveInternTableRegistry::For(m_table).LookupEntryHash(m_table, m_tableInstanceId,
                                                                        m_tableGeneration, m_indexPlusOne);
 }
 

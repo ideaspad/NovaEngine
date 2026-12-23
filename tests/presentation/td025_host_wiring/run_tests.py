@@ -7,7 +7,7 @@ Runs strictly out-of-tree (--out, default F:/NovaChecks/swarm-70e1620/p23-host-t
    test_td018_recovery, test_verify_windows, tests/web_host/verify.py metadata+check.cjs).
 3. Web Host Cold-Start Wiring (Interpreter + NanoAOT) with real project_builder exports:
    - Normal (populated NPAC v1 catalog + 2 Slang-compiled project materials + presentationProfile)
-   - Boundary (explicit empty 32B NPAC / 0B payload, TD-017 32 inbound actions parity, multi-tab isolation)
+   - Boundary (explicit empty 32B NPAC / 0B payload, TD-017 32 inbound UI events and 64 mapped actions, multi-tab isolation)
    - Failure (corrupt manifest, missing/tampered catalog, digest/profile/material mismatches, WASM rollback,
               first WebGL rebuild failure -> accessible #nova-retry / #nova-reload)
    - Recovery (retry succeeds, committed ticks preserved, first click after full frame works)
@@ -369,24 +369,31 @@ def check_zero_stl_and_docs() -> dict[str, Any]:
         for m in STL_FORBIDDEN_RE.finditer(text):
             line = text.count("\n", 0, m.start()) + 1
             violations.append({"file": f"{rel}:{line}", "issue": m.group(0).strip()})
-    # Also verify TD-017 32-action parity in NanoAOT templates.
+    # TD-017 UI events and the full input action map have independent capacities.
     nano_das = (REPO_ROOT / "templates/web/runtime2d_nano_aot_module.das").read_text(encoding="utf-8")
     nano_cpp = (REPO_ROOT / "templates/web/runtime2d_nano_aot_host.cpp.tmpl").read_text(encoding="utf-8")
+    action_header = (REPO_ROOT / "engine/input/action_map.hpp").read_text(encoding="utf-8")
+    actions_ok = (
+        "kMaxActions = 64;" in action_header
+        and "actions : WorldActionState[64]" in nano_das
+        and "declaredActions > FixedArrayLen(wctx.actions)" in nano_cpp
+        and "sizeof(wctx.actions) / sizeof(wctx.actions[0]) == 64u" in nano_cpp
+    )
     td017_ok = (
-        "actions : WorldActionState[32]" in nano_das
-        and "uiEvents : WorldUiActionEvent[32]" in nano_das
-        and "declaredActions > 32u" in nano_cpp
-        and "sizeof(wctx.actions) / sizeof(wctx.actions[0]) == 32u" in nano_cpp
+        "uiEvents : WorldUiActionEvent[32]" in nano_das
+        and "evCount > WorldInputStringScratch::kMaxUiEvents" in nano_cpp
+        and "sizeof(wctx.uiEvents) == kScriptMaxUiEventsPerStep * sizeof(wctx.uiEvents[0])" in nano_cpp
     )
     docs_proc = subprocess.run(
         [sys.executable, "-B", "scripts/check_docs.py"],
         cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     return {
-        "ok": (len(violations) == 0 and td017_ok and docs_proc.returncode == 0),
+        "ok": (len(violations) == 0 and actions_ok and td017_ok and docs_proc.returncode == 0),
         "checkedCppFiles": len(OWNED_CPP_FILES),
         "stlViolations": violations,
         "td017Nano32ActionsParity": td017_ok,
+        "nano64MappedActionsParity": actions_ok,
         "checkDocsRc": docs_proc.returncode,
         "checkDocsOut": docs_proc.stdout.strip(),
     }

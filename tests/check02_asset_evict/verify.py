@@ -25,6 +25,12 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-check02-asset-evict"
 DEFAULT_TOOLCHAIN = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
 
@@ -371,7 +377,7 @@ def build_config(out: Path, name: str, sanitizer: str, tools: dict, env: dict) -
 
     # Verify link map has zero forbidden dependencies.
     map_text = (bdir / "check02_asset_evict.map").read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
 
     imports = []

@@ -3,6 +3,8 @@
 #import <QuartzCore/QuartzCore.h>
 
 #include "native_package.hpp"
+#include "arena_tick.hpp"
+#include "spacing_probe.hpp"
 #include "tests/arena_simulation.hpp"
 #include "content.inc"
 
@@ -14,7 +16,8 @@ Error PackageError() noexcept { return {}; }
 
 namespace {
 ui::UiWindowStack* hud = nullptr;
-NSTimer* timer;
+ArenaClock cadence{};
+bool replay = false;
 } // namespace
 
 bool Prepare(runtime2d::ProjectConfig& config) noexcept {
@@ -90,27 +93,32 @@ bool Ready(runtime2d::Runtime2DApp& app) noexcept {
     if (!app.IsInitialized()) {
         return false;
     }
-    const bool replay = [NSProcessInfo.processInfo.arguments containsObject:@"-NovaQAReplay"];
-    __block unsigned interval = 0;
-    timer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer*) {
-        if (!app.IsInitialized() || !app.CanAcceptUiInput() || !hud) {
-            return;
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"-NovaQATextSpacing"]) {
+        const unsigned failed = ios_host::test::CheckSpacing();
+        if (failed) {
+            NSLog(@"Nova iOS CoreText spacing FAIL build=%s case=%u", kDeviceBuild, failed);
+            return false;
         }
-        const auto snapshot = app.Snapshot();
-        if (hud->SetModelText("hud", "level_text", snapshot.hudLevelUtf8).IsErr() ||
-            hud->SetModelText("hud", "score_text", snapshot.hudScoreUtf8).IsErr()) {
-            NSLog(@"Nova QA HUD update failed");
-        }
-        if (replay && ++interval % 5 == 0) {
-            Exercise(app, interval / 5);
-        }
-    }];
+        NSLog(@"Nova iOS CoreText spacing PASS build=%s cases=13", kDeviceBuild);
+    }
+    cadence = {};
+    replay = [NSProcessInfo.processInfo.arguments containsObject:@"-NovaQAReplay"];
     return true;
 }
 
+void TickArena(runtime2d::Runtime2DApp& app, double timestamp) noexcept {
+    if (!hud || !app.IsInitialized() || !app.CanAcceptUiInput() || !cadence.Due(timestamp)) return;
+    const auto snapshot = app.Snapshot();
+    if (hud->SetModelText("hud", "level_text", snapshot.hudLevelUtf8).IsErr() ||
+        hud->SetModelText("hud", "score_text", snapshot.hudScoreUtf8).IsErr()) {
+        NSLog(@"Nova QA HUD update failed");
+    }
+    if (replay && cadence.interval % 5 == 0) Exercise(app, cadence.interval / 5);
+}
+
 void Shutdown() noexcept {
-    [timer invalidate];
-    timer = nil;
+    cadence = {};
+    replay = false;
     hud = nullptr;
 }
 } // namespace nova::native

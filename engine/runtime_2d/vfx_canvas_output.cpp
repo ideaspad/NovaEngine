@@ -30,13 +30,12 @@ namespace {
 
 [[nodiscard]] render::DrawGroupMode ResolveDrawGroupMode(const vfx::OutputConfig& cfg) noexcept {
     using Mode = render::DrawGroupMode;
-    switch (cfg.drawOrderMode) {
+    switch (vfx::CanvasDrawOrder(cfg)) {
         case vfx::DrawOrderMode::NormalPainterOrder: return Mode::NormalPainterOrder;
         case vfx::DrawOrderMode::TransparentDepthBackToFront: return Mode::TransparentDepthBackToFront;
         case vfx::DrawOrderMode::ExplicitDepthOpaqueFrontToBack: return Mode::ExplicitDepthOpaqueFrontToBack;
         case vfx::DrawOrderMode::LocalYSort: return Mode::LocalYSort;
-        case vfx::DrawOrderMode::Auto:
-            return cfg.sortBackToFront ? Mode::TransparentDepthBackToFront : Mode::NormalPainterOrder;
+        case vfx::DrawOrderMode::Auto: break;
     }
     return Mode::NormalPainterOrder;
 }
@@ -483,6 +482,7 @@ Result<void> VfxOutputResourceSet::StageRebuild(uint64_t nextDeviceGeneration,
         entry.emitterIndex = sp.emitterIndex;
         entry.outputIndex = sp.outputIndex;
         entry.config = sp.baseConfig;
+        entry.textureKey = sp.resourceKeys.textureKey;
         entry.config.texture = tex.Value();
         entry.config.sampler = samp.Value();
         entry.config.pipeline = pipe.Value();
@@ -522,6 +522,13 @@ Result<void> VfxOutputResourceSet::CommitRebuildAtFrameBoundary(vfx::VfxSystem* 
         vfxSystem->SetEmissionSuspended(false);
     }
     return Result<void>::Success();
+}
+
+void VfxOutputResourceSet::RebindTexture(StringView key, rhi::TextureHandle texture) noexcept {
+    if (m_state != VfxDeviceOutputState::Ready || key.IsEmpty() || !texture.IsValid()) return;
+    for (auto& entry : m_activeBindings.AsSpan()) {
+        if (entry.textureKey.View() == key) entry.config.texture = texture;
+    }
 }
 
 const vfx::OutputConfig* VfxOutputResourceSet::FindBinding(uint32_t instanceGeneration, uint32_t emitterIndex,
@@ -586,6 +593,9 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     }
 
     const vfx::OutputConfig& outCfg = *inst.outputConfig;
+    if (domainCtx.worldOutputsOnly && outCfg.canvasTarget != vfx::CanvasTarget::WorldCanvas) {
+        return Result<void>::Success();
+    }
     if (!vfx::IsValidBlendMode(outCfg.blendMode)) {
         return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid quad blend mode", 16u));
     }
@@ -744,6 +754,9 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const vfx::ParticleBufferSoA&, cons
     }
 
     const vfx::OutputConfig& outCfg = *inst.outputConfig;
+    if (domainCtx.worldOutputsOnly && outCfg.canvasTarget != vfx::CanvasTarget::WorldCanvas) {
+        return Result<void>::Success();
+    }
     if (!vfx::IsValidBlendMode(outCfg.blendMode)) {
         return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid trail blend mode", 28u));
     }

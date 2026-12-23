@@ -101,7 +101,7 @@ def load_emsdk_env(em_cache: Path) -> dict[str, str]:
             if "=" in line:
                 k, v = line.split("=", 1)
                 if k:
-                    out_env[k] = v
+                    out_env["PATH" if k.upper() == "PATH" else k] = v
 
     libc_marker = em_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a"
     if not libc_marker.is_file():

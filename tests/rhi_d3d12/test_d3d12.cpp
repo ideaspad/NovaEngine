@@ -47,9 +47,51 @@ bool LoadShader(D3D12Device& device, const char* path, ShaderStage stage, Shader
     return true;
 }
 
+// Public layout validation accepts arrays, but D3D12 rejects them when building
+// the root signature. Rollback must work even if a submitted frame fills the
+// deferred queue and no published resource can be destroyed yet.
+bool CheckCreationRollback(D3D12Device& device, test::TestAllocator& alloc, BindGroupLayoutHandle& parent) {
+    const BindingLayoutEntry entry{0, BindingType::UniformBuffer, ShaderStage::Vertex, 2};
+    auto created = device.CreateBindGroupLayout({"array", 0, {&entry, 1}});
+    CHECK(created.IsOk());
+    parent = created.Value();
+    const size_t capacity = device.GetDeferredDeletionQueue().Capacity();
+    const size_t pending = device.PendingDeferredCount();
+    CHECK(pending > 0 && pending < capacity);
+    for (size_t n = pending; n < capacity; ++n) {
+        auto filler = device.CreateBindGroupLayout({"filler", 0, {&entry, 1}});
+        CHECK(filler.IsOk() && device.DestroyBindGroupLayout(filler.Value()).IsOk());
+    }
+    CHECK(device.PendingDeferredCount() == capacity);
+    CHECK(device.DestroyBindGroupLayout(parent).Code() == ErrorCode::OutOfCapacity);
+    const size_t live = device.LivePipelineLayoutCount();
+    const size_t buffers = device.LiveBufferCount();
+    for (u32 attempt = 0; attempt < 3; ++attempt) {
+        auto failed = device.CreatePipelineLayout({"array", {&parent, 1}});
+        CHECK(failed.IsErr() && failed.Code() == ErrorCode::InvalidState);
+        CHECK(failed.GetError().message == "unsupported descriptor array or root budget");
+        CHECK(device.LivePipelineLayoutCount() == live);
+        CHECK(device.PendingDeferredCount() == capacity);
+
+        // The uploads just retired left free public slots. Fail the next CPU
+        // shadow allocation after D3D12 has acquired a native object slot.
+        alloc.FailOnAttempt(alloc.Attempts() + 1);
+        auto buffer =
+            device.CreateBuffer({"shadow", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU, 256});
+        alloc.AllowAll();
+        CHECK(buffer.IsErr() && buffer.Code() == ErrorCode::OutOfMemory);
+        CHECK(buffer.GetError().message == "buffer storage unavailable");
+        CHECK(device.LiveBufferCount() == buffers);
+        CHECK(device.PendingDeferredCount() == capacity);
+    }
+    printf("layout rollback 3/3 buffer rollback 3/3 full deferred queue=%zu layouts=%zu buffers=%zu\n", capacity,
+           live, buffers);
+    return true;
+}
+
 // G06 mesh DXIL. A 2x2 image exercises unaligned source rows, TEXCOORD1 uint4,
 // two register spaces, indexed vertices, sampling, scissoring and top-left readback.
-bool Mesh(D3D12Device& device, AllocatorContext allocator, const char* vsPath, const char* psPath) {
+bool Mesh(D3D12Device& device, test::TestAllocator& alloc, const char* vsPath, const char* psPath) {
     TextureDesc texture{};
     texture.format = Format::RGBA8Unorm;
     texture.extent = {2, 2, 1};
@@ -117,7 +159,7 @@ bool Mesh(D3D12Device& device, AllocatorContext allocator, const char* vsPath, c
     auto g1 = device.CreateBindGroup({"cb", l1.Value(), {cb, 1}});
     CHECK(g0.IsOk() && g1.IsOk());
     CommandEncoder encoder;
-    CHECK(encoder.Initialize(device, allocator).IsOk());
+    CHECK(encoder.Initialize(device, alloc.Context()).IsOk());
     BufferTextureCopy copy{};
     copy.buffer = t;
     copy.texture = src.Value();
@@ -141,9 +183,17 @@ bool Mesh(D3D12Device& device, AllocatorContext allocator, const char* vsPath, c
     auto submit = device.Submit(commands.Value());
     CHECK(submit.IsOk());
     CHECK(device.DestroyBuffer(v).IsOk() && device.DestroyBuffer(i).IsOk() && device.DestroyBuffer(t).IsOk());
+    BindGroupLayoutHandle arrayLayout{};
+    CHECK(CheckCreationRollback(device, alloc, arrayLayout));
     u8 pixels[16 * 16 * 4]{};
     CHECK(device.Readback(dst.Value(), {pixels, sizeof(pixels)}).IsOk());
     CHECK(device.IsComplete(submit.Value()));
+    CHECK(device.PendingDeferredCount() == 0 && device.DestroyBindGroupLayout(arrayLayout).IsOk());
+    auto retry = device.CreatePipelineLayout({"retry", {layouts, 2}});
+    CHECK(retry.IsOk() && device.DestroyPipelineLayout(retry.Value()).IsOk());
+    auto retryBuffer =
+        device.CreateBuffer({"retry", BufferUsage::Vertex | BufferUsage::CopyDst, MemoryType::CPUToGPU, 256});
+    CHECK(retryBuffer.IsOk() && device.DestroyBuffer(retryBuffer.Value()).IsOk());
     for (u32 y = 0; y < 16; ++y) {
         for (u32 x = 0; x < 16; ++x) {
             const u8* value = pixels + (y * 16 + x) * 4;
@@ -745,6 +795,12 @@ struct Generation {
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
 bool VerifyLostStateContract(D3D12Device& device, const Generation& previous, const CommandBuffer& commands) {
     CHECK(device.IsLost());
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    u64 startTicks = 1, endTicks = 1, frequencyHz = 1;
+    CHECK(device.PollTimestamps(previous.token, startTicks, endTicks, frequencyHz) ==
+          D3D12Device::TimestampStatus::Lost);
+    CHECK(!startTicks && !endTicks && !frequencyHz);
+#endif
     CHECK(!device.IsComplete(previous.token));
     const auto submit = device.Submit(commands);
     CHECK(submit.IsErr() && submit.GetError().code == ErrorCode::DeviceLost);
@@ -841,10 +897,11 @@ enum class RecoveryMode : u8 {
     DeviceReset,
 };
 
-bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext allocator, bool validation,
+bool Exercise(HWND window, D3D12Diagnostics& diagnostics, test::TestAllocator& alloc, bool validation,
               const char* vsPath, const char* psPath, const char* csPath, Generation* retired = nullptr,
               RecoveryMode mode = RecoveryMode::None) {
     (void)mode;
+    const AllocatorContext allocator = alloc.Context();
     D3D12Surface surface(window);
     D3D12Device device(allocator);
     const auto open = device.Open(surface, diagnostics, validation);
@@ -869,6 +926,12 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
     const auto h = chain.Value();
     if (retired && retired->token.IsValid()) {
         CHECK(device.GetEpoch() && device.GetEpoch() != retired->token.epoch);
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+        u64 startTicks = 1, endTicks = 1, frequencyHz = 1;
+        CHECK(device.PollTimestamps(retired->token, startTicks, endTicks, frequencyHz) ==
+              D3D12Device::TimestampStatus::Expired);
+        CHECK(!startTicks && !endTicks && !frequencyHz);
+#endif
         CHECK(!device.IsComplete(retired->token));
         CHECK(device.GetTextureDesc(retired->texture).IsErr());
         CHECK(device.AcquireNextImage(retired->chain).IsErr());
@@ -881,14 +944,34 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
     CHECK(ExerciseInvalidInputsAndOob(device, diagnostics, vsPath, psPath, csPath));
 
     TextureHandle old{};
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    SubmissionToken firstTimingToken{};
+#endif
     for (u32 i = 0; i < 20; ++i) {
         if (i == 8) {
             auto pending = device.AcquireNextImage(h);
             CHECK(pending.IsOk());
             old = pending.Value().texture;
             CHECK(SetWindowPos(window, nullptr, 0, 0, 48, 32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+            // Deliberately do not poll the preceding frame. The resize must
+            // drain the full retirement queue before rebuilding DXGI images.
+            const auto last = device.LastSubmittedToken();
+            CHECK(last.IsValid() && !device.IsComplete(last));
+            const size_t capacity = device.GetDeferredDeletionQueue().Capacity();
+            const BindingLayoutEntry entry{0, BindingType::UniformBuffer, ShaderStage::Vertex};
+            auto held = device.CreateBindGroupLayout({"resize canary", 0, {&entry, 1}});
+            CHECK(held.IsOk() && capacity > 0);
+            for (size_t n = device.PendingDeferredCount(); n < capacity; ++n) {
+                auto filler = device.CreateBindGroupLayout({"resize filler", 0, {&entry, 1}});
+                CHECK(filler.IsOk() && device.DestroyBindGroupLayout(filler.Value()).IsOk());
+            }
+            CHECK(device.PendingDeferredCount() == capacity);
+            CHECK(device.DestroyBindGroupLayout(held.Value()).Code() == ErrorCode::OutOfCapacity);
             CHECK(device.ReconfigureSwapchain(h, 48, 32).IsOk());
             CHECK(device.GetTextureDesc(old).IsErr());
+            CHECK(device.IsComplete(last) && device.PendingDeferredCount() == 0);
+            CHECK(device.DestroyBindGroupLayout(held.Value()).IsOk());
+            printf("resize drained %zu deferred entries before replacing acquired image\n", capacity);
         }
         auto image = device.AcquireNextImage(h);
         CHECK(image.IsOk() && device.AcquireNextImage(h).IsErr());
@@ -909,6 +992,21 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
         if (i == 0 || i == 8) {
             static u8 pixels[64 * 64 * 4]{};
             CHECK(device.Readback(image.Value().texture, Span<u8>(pixels, sizeof(pixels))).IsOk());
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+            // The existing readback completed this queue. Polling timestamps adds no wait.
+            u64 startTicks = 0, endTicks = 0, frequencyHz = 0;
+            CHECK(device.PollTimestamps(submit.Value(), startTicks, endTicks, frequencyHz) ==
+                  D3D12Device::TimestampStatus::Ready);
+            CHECK(frequencyHz > 0 && endTicks >= startTicks);
+            printf("C23 timestamp direct ticks=%llu frequency=%llu\n", endTicks - startTicks, frequencyHz);
+            if (i == 0) {
+                firstTimingToken = submit.Value();
+            } else {
+                CHECK(device.PollTimestamps(firstTimingToken, startTicks, endTicks, frequencyHz) ==
+                      D3D12Device::TimestampStatus::Expired);
+                CHECK(!startTicks && !endTicks && !frequencyHz);
+            }
+#endif
             printf("frame=%u clear RGBA=%u,%u,%u,%u\n", i, pixels[0], pixels[1], pixels[2], pixels[3]);
             // At 0.5 the two closest UNORM8 values are equidistant. Also verify
             // an exact 128/255 input after resize, with no tolerance.
@@ -920,7 +1018,7 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
         if (i == 19 && retired && mode != RecoveryMode::None) {
             if (vsPath && psPath)
-                CHECK(Mesh(device, allocator, vsPath, psPath));
+                CHECK(Mesh(device, alloc, vsPath, psPath));
             if (csPath)
                 CHECK(ComputeCheck(device, diagnostics, csPath));
             auto canaryBuf = device.CreateBuffer(
@@ -964,7 +1062,7 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
     }
     CHECK(device.DestroySwapchain(h).IsOk());
     if (vsPath && psPath)
-        CHECK(Mesh(device, allocator, vsPath, psPath));
+        CHECK(Mesh(device, alloc, vsPath, psPath));
     if (csPath) {
         CHECK(ComputeCheck(device, diagnostics, csPath));
         CHECK(ComputeCacheBoundaryEvictionCheck(device, diagnostics, csPath));
@@ -1082,7 +1180,7 @@ bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator
     // Phase 1: DXGI_ERROR_DEVICE_REMOVED (real ID3D12Device5::RemoveDevice) + live DRED API readback + full rebuild.
     Generation retiredRemoved{};
     D3D12Diagnostics removedDiag{};
-    CHECK(Exercise(window, removedDiag, alloc.Context(), validation, vsPath, psPath, csPath, &retiredRemoved,
+    CHECK(Exercise(window, removedDiag, alloc, validation, vsPath, psPath, csPath, &retiredRemoved,
                    RecoveryMode::DeviceRemoved));
     CHECK(retiredRemoved.token.IsValid() && FAILED(removedDiag.removedReason) && removedDiag.presents == 20u);
     CHECK(!removedDiag.errors && !removedDiag.warnings && !removedDiag.liveLeaks && !removedDiag.allocations &&
@@ -1107,7 +1205,7 @@ bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator
     CHECK(SetWindowPos(window, nullptr, 0, 0, 64, 64, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
     Generation retiredReset = retiredRemoved;
     D3D12Diagnostics resetDiag{};
-    CHECK(Exercise(window, resetDiag, alloc.Context(), validation, vsPath, psPath, csPath, &retiredReset,
+    CHECK(Exercise(window, resetDiag, alloc, validation, vsPath, psPath, csPath, &retiredReset,
                    RecoveryMode::DeviceReset));
     CHECK(retiredReset.token.IsValid() && resetDiag.removedReason == DXGI_ERROR_DEVICE_RESET &&
           resetDiag.presents == 20u);
@@ -1127,7 +1225,7 @@ bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator
 
     // Phase 3: Full rebuild after DXGI_ERROR_DEVICE_RESET -> 21 presents + boundary + mesh 256/256 + compute 64/64!
     CHECK(SetWindowPos(window, nullptr, 0, 0, 64, 64, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
-    CHECK(Exercise(window, log, alloc.Context(), validation, vsPath, psPath, csPath, &retiredReset,
+    CHECK(Exercise(window, log, alloc, validation, vsPath, psPath, csPath, &retiredReset,
                    RecoveryMode::None));
     CHECK(!log.removedReason && strcmp(removedDiag.adapter, log.adapter) == 0);
     CHECK(!log.errors && !log.warnings && !log.liveLeaks && !log.suppressedMessages);
@@ -1186,7 +1284,7 @@ int main(int argc, char** argv) {
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
     bool ok = Recovery(window, log, alloc, validation, vsPath, psPath, csPath);
 #else
-    bool ok = Exercise(window, log, alloc.Context(), validation, vsPath, psPath, csPath);
+    bool ok = Exercise(window, log, alloc, validation, vsPath, psPath, csPath);
 #endif
     if (ok && runPerf) {
         PerfMetrics offPerf{}, onPerf{};

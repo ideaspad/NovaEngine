@@ -1576,6 +1576,77 @@ void TestC11SurfaceTransaction(TestContext& ctx) {
     }
 }
 
+void TestC11VisiblePixelsAndPicking(TestContext& ctx) {
+    auto sys = MakeUnique<Camera2DSystem>(ctx.heap.Context());
+    NOVA_CHECK(ctx, sys);
+    if (!sys) return;
+    ScreenAdapterConfig cfg{};
+    cfg.scaleMode = ScaleMode::Cover;
+    cfg.designWidth = 100.0f;
+    cfg.designHeight = 100.0f;
+    cfg.renderScale = 0.75f;
+    NOVA_CHECK(ctx, sys->RegisterViewport(3, cfg).IsOk());
+    Camera2DState state{};
+    state.position = Vec2(100.0f, 70.0f);
+    state.rotation = 1.57079632679f;
+    state.zoom = 2.0f;
+    SurfaceMetrics m{};
+    m.rawDpr = 3.0f;
+    SnapshotToken previous{};
+    constexpr auto sample = CameraSample::InterpolatedVisual;
+    for (int i = 0; i < 2; ++i) {
+        m.logicalWidth = i == 0 ? 400 : 200;
+        m.logicalHeight = i == 0 ? 200 : 400;
+        NOVA_CHECK(ctx, sys->CommitSurfaceMetrics(3, m).IsOk());
+        NOVA_CHECK(ctx, sys->SwitchCamera(3, state).IsOk());
+        const auto snapshot = sys->GetSnapshot(3).Value();
+        const auto token = snapshot.Token();
+        const Vec2 center(0.5f * m.logicalWidth, 0.5f * m.logicalHeight);
+        // Hand reference. Quarter turn sends (4, 7) to (7, -4), zoom 2, Cover scale 4.
+        const Vec2 world(104.0f, 77.0f);
+        const Vec2 expected = center + Vec2(56.0f, -32.0f);
+        const auto projected = sys->WorldToScreen2D(token, world, sample);
+        NOVA_CHECK(ctx, projected.IsOk() && projected.Value().insideViewport &&
+                            projected.Value().screenLogicalPos.ApproxEquals(expected, 1e-3f));
+        const auto picked = sys->ScreenToWorld2D(token, expected, sample);
+        NOVA_CHECK(ctx, picked.IsOk() && picked.Value().ApproxEquals(world, 1e-3f));
+        const Vec2 clip = snapshot.visualViewProj.worldToNdc.ApplyPoint(world);
+        const Vec2 pixels((clip.x + 1.0f) * m.logicalWidth, (1.0f - clip.y) * m.logicalHeight);
+        NOVA_CHECK(ctx, pixels.ApproxEquals(expected * 2.0f, 1e-3f));
+        NOVA_CHECK(ctx, snapshot.layout.HostToFramebuffer(expected).Value().ApproxEquals(pixels, 1e-3f));
+        NOVA_CHECK(ctx, !snapshot.layout.ContainsHostPoint(Vec2(static_cast<float>(m.logicalWidth), center.y)));
+        if (i != 0) {
+            NOVA_CHECK(ctx, sys->ScreenToWorld2D(previous, expected, sample).Code() == ErrorCode::VersionMismatch);
+        }
+        previous = token;
+    }
+
+    // Independently classify the pixels of a rotated rectangle. A 90 degree rotation
+    // with 2x zoom maps the world rectangle [99,101] x [68,72] to [9,17] x [8,12].
+    const PixelRect target{5, 4, 16, 12};
+    const auto view = BuildTargetViewProj2D(target, state);
+    NOVA_CHECK(ctx, view.IsOk());
+    if (view.IsErr()) return;
+    unsigned covered = 0;
+    for (int y = 4; y < 16; ++y) {
+        for (int x = 5; x < 21; ++x) {
+            const Vec2 pixel(x + 0.5f, y + 0.5f);
+            const Vec2 world = view.Value().screenToWorld.ApplyPoint(pixel);
+            const bool hit = world.x >= 99 && world.x < 101 && world.y >= 68 && world.y < 72;
+            NOVA_CHECK(ctx, hit == (x >= 9 && x < 17 && y >= 8 && y < 12));
+            if (hit) ++covered;
+        }
+    }
+    NOVA_CHECK(ctx, covered == 32u);
+    NOVA_CHECK(ctx, view.Value().worldToScreen.ApplyPoint(Vec2(101, 72)).ApproxEquals(Vec2(17, 8), 1e-3f));
+    NOVA_CHECK(ctx, BuildTargetViewProj2D({0, 0, 0, 16}, state).Code() == ErrorCode::InvalidArgument);
+    state.zoom = 1e-8f;
+    NOVA_CHECK(ctx, BuildTargetViewProj2D(target, state).Code() == ErrorCode::SingularMatrix);
+    state.zoom = 0.00005f;
+    NOVA_CHECK(ctx, BuildTargetViewProj2D(target, state).Value().worldToScreen.ApplyPoint(Vec2(100, 20070))
+                        .ApproxEquals(Vec2(14, 10), 1e-3f));
+}
+
 void TestC11RevisionAndLease(TestContext& ctx) {
     ScreenAdapter adapter;
     SurfaceMetrics m{};
@@ -1632,6 +1703,7 @@ void TestC11RevisionAndLease(TestContext& ctx) {
 int main() {
     TestContext ctx;
     RunCase(ctx, "C11 Surface transaction and first pick", TestC11SurfaceTransaction);
+    RunCase(ctx, "C11 Cover, rotation and independent target pixel reference", TestC11VisiblePixelsAndPicking);
     RunCase(ctx, "C11 Revision, shared edges and slot reuse", TestC11RevisionAndLease);
     RunCase(ctx, "CAM-01 DocsNumericalExampleAndDprCap", TestCam01DocsNumericalExampleAndDprCap);
     RunCase(ctx, "CAM-01 AllScaleModesRenderScaleAndSplitScreen", TestCam01AllScaleModesRenderScaleAndSplitScreen);

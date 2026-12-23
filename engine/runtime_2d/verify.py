@@ -13,7 +13,8 @@ Verifies:
      zero Vulkan/GL, zero Windows.h)
   4. Emscripten wasm32 (isolated EM_CACHE + RmlUi 6.1 + daScript 0.6.6 + WebGL2):
      - nova_runtime_2d_purity_probe.js
-     - nova_runtime_2d_tests.js in Node.js (28/28 test suites, 0 failures, 0 leaks, linker map audit)
+     - Required child programs from ci/runtime2d_cases.py (independent of the in-process suites)
+    - nova_runtime_2d_tests.js in Node.js (named test suites, 0 failures, 0 leaks, linker map audit)
   5. Headless Chrome WebGL2 GPU verification:
      - nova_runtime_2d_webgl2_verify.js in Headless Chrome WebGL2 (real WebGL2 pixel readback,
        external PNG load/replace/fallback pixel diff, 0 per-frame WaitIdle, 0 GL errors, 0 leaks, linker map audit)
@@ -29,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -230,12 +232,14 @@ def run_static_audits() -> dict:
     checked_files = []
     check_docs_mod = load_check_docs_module()
 
+    cpp_suffixes = {".hpp", ".h", ".inc", ".inl", ".cpp", ".c"}
+    audited_suffixes = cpp_suffixes | {".cmake", ".txt", ".slang", ".rml", ".rcss"}
     for p in sorted(HERE.rglob("*")):
         if not p.is_file():
             continue
         if p.name == "verify.py":
             continue
-        if p.suffix.lower() not in {".hpp", ".h", ".inc", ".cpp", ".c", ".cmake", ".txt", ".slang", ".rml", ".rcss"}:
+        if p.suffix.lower() not in audited_suffixes:
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
         rel = str(p.relative_to(REPO_ROOT)).replace("\\", "/")
@@ -249,7 +253,7 @@ def run_static_audits() -> dict:
         if WIN32_REF_RE.search(text):
             win32_hits.append(rel)
         # ADR-0012: script_bridge_das.cpp is the ONLY isolated private bridge TU allowed to include daScript.
-        if p.suffix.lower() in {".hpp", ".h", ".inc", ".cpp"} and p.name != "script_bridge_das.cpp":
+        if p.suffix.lower() in cpp_suffixes and p.name != "script_bridge_das.cpp":
             if STL_FORBIDDEN_RE.search(text):
                 stl_hits.append(rel)
             if check_docs_mod is not None:
@@ -565,7 +569,8 @@ def main() -> int:
     print("[3/6] Checking public header isolation (-H trace via em++)...")
     report["headerIsolation"] = run_header_isolation_check(wasm_env, out_dir)
 
-    print("[4/6] Building & running Emscripten wasm32 (Dev 28/28 tests + Shipping symbol isolation + WebGL2)...")
+    print("[4/6] Building & running Emscripten wasm32 (named development suites + Shipping symbol isolation + WebGL2)...")
+    cases = runpy.run_path(str(REPO_ROOT / "ci/runtime2d_cases.py"))
     wasm_build = out_dir / "build_wasm"
     emcmake = find_em_tool("emcmake", wasm_env)
 
@@ -581,6 +586,7 @@ def main() -> int:
             "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DNOVA_SHIPPING=OFF",
+            "-DNOVA_ENABLE_SPINE=OFF",
             "-DNOVA_DIAG_PROFILE_MODE=DEVELOPMENT",
             "-DNOVA_RUNTIME_2D_ENABLE_UI=ON",
             "-DNOVA_RUNTIME_2D_ENABLE_DASCRIPT=ON",
@@ -601,6 +607,7 @@ def main() -> int:
             "nova_runtime_2d_tests",
             "nova_runtime_2d_view_lifetime",
             "nova_runtime_2d_webgl2_verify",
+            *cases["CASES"],
         ],
         env=wasm_env,
         label="build_wasm",
@@ -609,6 +616,11 @@ def main() -> int:
     node_bin = find_node(wasm_env)
     run_cmd([node_bin, str(wasm_build / "nova_runtime_2d_purity_probe.js")], env=wasm_env, label="wasm_purity")
     wasm_tests_out = run_wasm_suite(node_bin, wasm_build / "bin/nova_runtime_2d_tests.js", wasm_env)
+    completed = cases["suite_names"](wasm_tests_out)
+    suite_errors = cases["check_suites"](completed, len(completed), wasm_tests_out)
+    require(not suite_errors, f"incomplete Runtime2D execution: {suite_errors}")
+    for line in cases["suite_evidence"](wasm_tests_out):
+        print(line)
     subtests = (
         "touch_pointercancel_hud", "web_pointer_button_touch_cancel", "HudMissingRequiredLocaleKey",
         "hierarchy_world_visibility", "sprite_submit_retry", "snapshot_visibility_rollback", "window_restart", "hud_retry_before_restart",
@@ -616,6 +628,7 @@ def main() -> int:
     )
     evidence = [line.strip() for line in wasm_tests_out.splitlines() if line.strip().startswith("PASS ")]
     evidence.append(run_view_lifetime(node_bin, wasm_build, wasm_env))
+    children = cases["run_cases"](wasm_build, node_bin, wasm_env, run_checked_cmd)
     for name in subtests:
         matches = [line for line in evidence if line.startswith(f"PASS {name}")]
         require(len(matches) == 1, f"missing or duplicate WASM subtest: {name}")
@@ -634,8 +647,10 @@ def main() -> int:
 
     report["wasmTests"] = {
         "status": "PASS",
-        "suites": 28,
+        "suites": len(completed),
+        "inProcessCases": completed,
         "subtestEvidence": evidence,
+        "childPrograms": children,
         "mapAudit": audit_link_map(wasm_build / "nova_runtime_2d_tests.map"),
         "outputTail": wasm_tests_out.rstrip("\r\n").splitlines()[-4:],
     }

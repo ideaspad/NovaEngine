@@ -48,7 +48,8 @@ SANITIZER_EXPECT = {
 }
 
 FORBIDDEN_LINK = re.compile(
-    r"\b(?:user32|gdi32|vulkan-1|opengl32|webgl|rmlui|d3d(?:9|11|12)|dxgi|"
+    r"\b(?:user32|gdi32|vulkan-1|opengl32|webgl|rmlui|"
+    r"(?:lib)?d3d(?:9|11|12)(?:CreateDevice(?:AndSwapChain|Ex)?)?|dxgi|"
     r"winmm|xaudio|dsound|wasapi|webaudio|openal|miniaudio|mmdevapi|glfw|sdl2|"
     r"dascript|luajit|quickjs|box2d|jolt|bulletphysics|physx|rapier|"
     r"slang-compiler|spirv-cross|nova_(?:physics|script|ui|packaging))\b",
@@ -83,6 +84,21 @@ SURFACE_ENUM = {"direct": 0, "fbo": 1}
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise RuntimeError(msg)
+
+
+def check_shader_link_map(name: str, map_text: str) -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        from wasm_link_map import wasm_link_names
+    finally:
+        sys.path.pop(0)
+    names = wasm_link_names(map_text)
+    hit = FORBIDDEN_LINK.search(names)
+    if hit:
+        line = map_text.count("\n", 0, hit.start()) + 1
+        raise RuntimeError(f"{name}: forbidden dependency in link map: {hit.group(0)} at line {line}")
+    for expected_lib in ("libnova_shader_runtime.a", "libnova_rhi.a", "libnova_foundation.a"):
+        require(expected_lib in names, f"{name}: link map missing required engine archive {expected_lib}")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -1050,10 +1066,7 @@ def build_config_direct_empp(out: Path, name: str, sanitizer: str, env: dict[str
 
     invoke(log_dir, "run_purity_probe", "node", bdir / "shader_runtime_purity_probe.js", env=env)
     map_text = (bdir / "shader_runtime_tests.map").read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
-    require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
-    for expected_lib in ("libnova_shader_runtime.a", "libnova_rhi.a", "libnova_foundation.a"):
-        require(expected_lib in map_text, f"{name}: link map missing required engine archive {expected_lib}")
+    check_shader_link_map(name, map_text)
 
     checked_tus = len(s_objs) + len(t_objs) + len(p_objs)
     print(f"[BUILD] {name} (direct-em++): OK ({checked_tus} shader/test TUs, purity probe, maps, archives, llvm-nm verified)", flush=True)
@@ -1104,10 +1117,7 @@ def build_config(out: Path, name: str, sanitizer: str, env: dict[str, str]) -> d
     invoke(log_dir, "run_purity_probe", "node", bdir / "shader_runtime_purity_probe.js", env=env)
 
     map_text = (bdir / "shader_runtime_tests.map").read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
-    require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
-    for expected_lib in ("libnova_shader_runtime.a", "libnova_rhi.a", "libnova_foundation.a"):
-        require(expected_lib in map_text, f"{name}: link map missing required engine archive {expected_lib}")
+    check_shader_link_map(name, map_text)
 
     for lib_rel in ("libnova_foundation.a", "rhi/libnova_rhi.a", "shader/libnova_shader_runtime.a"):
         lib_path = bdir / lib_rel

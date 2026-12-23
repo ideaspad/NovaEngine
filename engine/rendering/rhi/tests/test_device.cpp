@@ -434,6 +434,150 @@ void Dev06ReleaseOwner(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+enum class ChainBlocker { OneSlot, MissingLastSlot, ExactFit, ExternalView, BoundView };
+
+void ExerciseSwapchainRetirement(TestContext& context, AllocatorContext allocator, bool destroy, ChainBlocker blocker) {
+    NullSurface surface(Extent2D{80, 60}, Format::RGBA8Unorm);
+    auto made = MakeDevice(allocator);
+    NOVA_CHECK(context, made.IsOk());
+    if (!made) return;
+    auto& device = *made.Value();
+    SwapchainDesc desc{};
+    desc.surface = &surface;
+    desc.imageCount = 2;
+    desc.format = Format::RGBA8Unorm;
+    const auto created = device.CreateSwapchain(desc);
+    NOVA_CHECK(context, created.IsOk());
+    if (!created) return;
+    const SwapchainHandle swap = created.Value();
+    const auto retire = [&]() {
+        return destroy ? device.DestroySwapchain(swap) : device.ReconfigureSwapchain(swap, 90, 70);
+    };
+    CommandEncoder encoder;
+    CommandEncoderDescriptor encoderDesc{};
+    encoderDesc.arenaCapacityBytes = 1024;
+    const auto initialized = encoder.Initialize(device, allocator, encoderDesc);
+    NOVA_CHECK(context, initialized.IsOk());
+    if (!initialized) return;
+    auto commands = encoder.Finish();
+    NOVA_CHECK(context, commands.IsOk());
+    if (!commands) return;
+    const auto first = device.Submit(commands.Value());
+    NOVA_CHECK(context, first.IsOk());
+    if (!first) return;
+    SwapchainImage images[2]{};
+    for (auto& image : images) {
+        const auto next = device.AcquireNextImage(swap);
+        NOVA_CHECK(context, next.IsOk());
+        if (!next) return;
+        image = next.Value();
+        NOVA_CHECK(context, device.RetireOffscreenTexture(image.texture, image.view).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, device.RetireTexture(image.texture, image.view).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, device.Present(swap, image, first.Value()).IsOk());
+    }
+
+    TextureViewHandle extra{};
+    BindGroupLayoutHandle layout{};
+    BindGroupHandle group{};
+    const size_t needed = destroy ? 5u : 4u;
+    const bool referenced = blocker == ChainBlocker::ExternalView || blocker == ChainBlocker::BoundView;
+    if (blocker == ChainBlocker::ExternalView) {
+        const auto view = device.CreateTextureView(images[1].texture, {});
+        NOVA_CHECK(context, view.IsOk());
+        if (!view) return;
+        extra = view.Value();
+    } else if (blocker == ChainBlocker::BoundView) {
+        BindingLayoutEntry binding{};
+        binding.type = BindingType::SampledTexture;
+        binding.visibility = ShaderStage::Fragment;
+        BindGroupLayoutDesc layoutDesc{};
+        layoutDesc.entries = {&binding, 1};
+        const auto createdLayout = device.CreateBindGroupLayout(layoutDesc);
+        NOVA_CHECK(context, createdLayout.IsOk());
+        if (!createdLayout) return;
+        layout = createdLayout.Value();
+        BindGroupEntry entry{};
+        entry.resource = BindGroupResource::FromTextureView(images[1].view);
+        BindGroupDesc bind{};
+        bind.layout = layout;
+        bind.entries = {&entry, 1};
+        const auto createdGroup = device.CreateBindGroup(bind);
+        NOVA_CHECK(context, createdGroup.IsOk());
+        if (!createdGroup) return;
+        group = createdGroup.Value();
+    } else {
+        const size_t leave = blocker == ChainBlocker::OneSlot ? 1u :
+                             blocker == ChainBlocker::ExactFit ? needed : needed - 1u;
+        const size_t capacity = device.GetDeferredDeletionQueue().Capacity();
+        NOVA_CHECK(context, capacity >= needed);
+        if (capacity < needed) return;
+        BufferDesc buffer{};
+        buffer.usage = BufferUsage::CopyDst;
+        buffer.size = 32;
+        for (size_t i = 0; i < capacity - leave; ++i) {
+            const auto item = device.CreateBuffer(buffer);
+            if (!item || !device.DestroyBuffer(item.Value())) {
+                NOVA_CHECK(context, false);
+                return;
+            }
+        }
+        NOVA_CHECK(context, device.PendingDeferredCount() == capacity - leave);
+    }
+    const auto second = device.Submit(commands.Value());
+    NOVA_CHECK(context, second.IsOk());
+    if (!second) return;
+    NOVA_CHECK(context, !device.IsComplete(first.Value()) && second.Value().value > first.Value().value);
+    const size_t before = device.PendingDeferredCount();
+    const auto result = retire();
+    if (blocker == ChainBlocker::ExactFit) {
+        NOVA_CHECK(context, result.IsOk());
+        NOVA_CHECK(context, device.PendingDeferredCount() == before + needed);
+        device.CompleteSubmissionsUpTo(first.Value().value);
+    } else {
+        NOVA_CHECK(context, result.Code() == (referenced ? ErrorCode::InvalidState : ErrorCode::OutOfCapacity));
+        NOVA_CHECK(context, device.PendingDeferredCount() == before);
+        NOVA_CHECK(context, device.LiveSwapchainCount() == 1 && device.LiveTextureCount() == 2 &&
+                            device.LiveTextureViewCount() == (extra.IsValid() ? 3u : 2u));
+        for (const auto& image : images) {
+            NOVA_CHECK(context, device.GetTextureDesc(image.texture).IsOk());
+            NOVA_CHECK(context, device.GetTextureViewDesc(image.view).IsOk());
+        }
+        device.CompleteSubmissionsUpTo(first.Value().value);
+        if (extra.IsValid()) NOVA_CHECK(context, device.DestroyTextureView(extra).IsOk());
+        if (group.IsValid()) {
+            NOVA_CHECK(context, device.DestroyBindGroup(group).IsOk());
+            NOVA_CHECK(context, device.DestroyBindGroupLayout(layout).IsOk());
+        }
+        const size_t pending = device.PendingDeferredCount();
+        NOVA_CHECK(context, retire().IsOk());
+        NOVA_CHECK(context, device.PendingDeferredCount() == pending + needed);
+    }
+    NOVA_CHECK(context, !device.IsComplete(second.Value()) && device.PendingDeferredCount() >= needed);
+    for (const auto& image : images) {
+        NOVA_CHECK(context, device.GetTextureDesc(image.texture).IsErr());
+        NOVA_CHECK(context, device.GetTextureViewDesc(image.view).IsErr());
+    }
+    device.CompleteAllSubmissions();
+    NOVA_CHECK(context, device.PendingDeferredCount() == 0);
+    if (!destroy) {
+        NOVA_CHECK(context, device.LiveTextureCount() == 2 && device.LiveTextureViewCount() == 2);
+        NOVA_CHECK(context, device.DestroySwapchain(swap).IsOk());
+    }
+    NOVA_CHECK(context, device.LiveSwapchainCount() == 0 && device.LiveTextureCount() == 0 &&
+                        device.LiveTextureViewCount() == 0);
+}
+
+void SwapchainRetirementAtomicity(TestContext& context) {
+    TestAllocator allocator;
+    constexpr ChainBlocker blockers[] = {ChainBlocker::OneSlot, ChainBlocker::MissingLastSlot,
+                                         ChainBlocker::ExactFit, ChainBlocker::ExternalView, ChainBlocker::BoundView};
+    for (auto blocker : blockers) {
+        ExerciseSwapchainRetirement(context, allocator.Context(), false, blocker);
+        ExerciseSwapchainRetirement(context, allocator.Context(), true, blocker);
+        NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+    }
+}
+
 void SurfaceLifecycleAndLoss(TestContext& context) {
     TestAllocator allocator;
     {
@@ -686,6 +830,28 @@ void BackendIndexLayoutAndLifecycle(TestContext& context) {
         NOVA_CHECK(context, alignedTable.TakeRetired(77u, alignedOut) &&
                                    alignedOut.lo == 0x1122334455667788ull &&
                                    alignedOut.hi == 0x99AABBCCDDEEFF00ull);
+
+        const auto emptySlot = [](const AlignedTable::LiveSlot& slot) {
+            return !slot.occupied && slot.generation == 0u && slot.handleRaw == 0u && slot.backendId == 0u &&
+                   slot.object.lo == 0u && slot.object.hi == 0u;
+        };
+        const TextureHandle firstAligned = MakeHandle<TextureTag>(3u, 1u, 1u);
+        const TextureHandle reusedAligned = MakeHandle<TextureTag>(3u, 1u, 2u);
+        NOVA_CHECK(context, alignedTable.Insert(firstAligned, 78u, OverAlignedPayload{11u, 12u}).IsOk());
+        NOVA_CHECK(context, alignedTable.Insert(t0, 79u, OverAlignedPayload{13u, 14u}).IsOk());
+        NOVA_CHECK(context, alignedTable.DetachToRetired(firstAligned, 78u).IsOk());
+        NOVA_CHECK(context, alignedTable.LiveSlots().Size() == 2u && emptySlot(alignedTable.LiveSlots()[1]));
+        NOVA_CHECK(context, alignedTable.Insert(reusedAligned, 80u, OverAlignedPayload{15u, 16u}).IsOk());
+        NOVA_CHECK(context, !alignedTable.TakeImmediate(firstAligned, 78u, alignedOut));
+        NOVA_CHECK(context, !alignedTable.TakeImmediate(reusedAligned, 79u, alignedOut));
+        NOVA_CHECK(context, alignedTable.TakeImmediate(reusedAligned, 80u, alignedOut) &&
+                                    alignedOut.lo == 15u && alignedOut.hi == 16u);
+        NOVA_CHECK(context, alignedTable.LiveSlots().Size() == 2u && emptySlot(alignedTable.LiveSlots()[1]));
+        NOVA_CHECK(context, alignedTable.TakeRetired(78u, alignedOut) && alignedOut.lo == 11u && alignedOut.hi == 12u);
+        NOVA_CHECK(context, !alignedTable.TakeRetired(78u, alignedOut));
+        NOVA_CHECK(context, alignedTable.TakeImmediate(t0, 79u, alignedOut) &&
+                                    alignedOut.lo == 13u && alignedOut.hi == 14u);
+        NOVA_CHECK(context, alignedTable.LiveCount() == 0u && alignedTable.RetiredCount() == 0u);
     }
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
 }
@@ -701,6 +867,7 @@ void RunDeviceTests(TestContext& context) {
             Dev05GenerationalHandlesAndRebuild);
     RunCase(context, "DEV-06 release owner binding and wrong-thread handoff", Dev06ReleaseOwner);
     RunCase(context, "N00-G02 graphics profiles and device factory", DeviceFactoryProfiles);
+    RunCase(context, "NULL-11 atomic swapchain retirement", SwapchainRetirementAtomicity);
     RunCase(context, "SURFACE-01 swapchain lifecycle, resize, SurfaceLost and DeviceLost",
             SurfaceLifecycleAndLoss);
     RunCase(context, "DEV-07 BackendObjectTable standard-layout, boundary and epoch recovery",

@@ -15,11 +15,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path("C:/AA/.temp/NovaEngine/unit-harden-5")
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
@@ -481,7 +488,7 @@ def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
     # Verify link map has zero forbidden dependencies
     map_path = build_dir / "harden_kernel.map"
     map_text = map_path.read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     if hit:
         snippet = map_text[max(0, hit.start() - 80) : hit.end() + 80]
         raise RuntimeError(f"[{name}] forbidden link dependency in {map_path}: {snippet}")

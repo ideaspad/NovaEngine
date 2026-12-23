@@ -36,6 +36,67 @@ class AuthoringVerificationTests(unittest.TestCase):
             verify.prepare_output(self.out)
         self.assertEqual(evidence.read_bytes(), b"keep")
 
+    def publication(self):
+        directory = self.out / "bin" / "wasm"
+        directory.mkdir(parents=True)
+        runner = directory / "nova_qa_runner.js"
+        purity = directory / "nova_qa_purity_probe.js"
+        for path in (runner, purity):
+            path.write_bytes(b"// loader")
+            path.with_suffix(".wasm").write_bytes(b"\0asm\1\0\0\0")
+        link_map = directory / "nova_qa_runner.map"
+        link_map.write_bytes(b"libnova_game.a(test.o)")
+        info = {"runnerPath": str(runner), "purityPath": str(purity),
+                "linkMapAudit": verify.audit_link_map(link_map)}
+        cli = {"ok": True, "publishedDir": str(self.out), "runners": {"wasm": info}}
+        manifest = self.out / "qa-build-manifest.json"
+        manifest.write_text(json.dumps(cli), encoding="utf-8")
+        self.assertEqual(verify.published_wasm_runner(self.out, cli), runner)
+        return cli, manifest, info
+
+    def test_cli_and_manifest_must_agree_on_published_paths(self):
+        cli, manifest, info = self.publication()
+        for fields, key in ((info, "runnerPath"), (info, "purityPath"), (info["linkMapAudit"], "mapPath")):
+            with self.subTest(key=key):
+                expected = Path(fields[key])
+                other = self.base / expected.name
+                other.write_bytes(expected.read_bytes())
+                fields[key] = str(other)
+                with self.assertRaisesRegex(ValueError, "differs from CLI"):
+                    verify.published_wasm_runner(self.out, cli)
+                manifest.write_text(json.dumps(cli), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Expected published path"):
+                    verify.published_wasm_runner(self.out, cli)
+                fields[key] = str(expected)
+                manifest.write_text(json.dumps(cli), encoding="utf-8")
+
+    def test_published_files_must_exist_and_map_must_still_pass(self):
+        cli, manifest, info = self.publication()
+        directory = self.out / "bin" / "wasm"
+        for path in [manifest, *directory.iterdir()]:
+            with self.subTest(name=path.name):
+                payload = path.read_bytes()
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    verify.published_wasm_runner(self.out, cli)
+                path.write_bytes(payload)
+        for path in directory.glob("*.wasm"):
+            with self.subTest(name=path.name):
+                payload = path.read_bytes()
+                path.write_bytes(b"invalid")
+                with self.assertRaisesRegex(ValueError, "Invalid WASM header"):
+                    verify.published_wasm_runner(self.out, cli)
+                path.write_bytes(payload)
+        link_map = Path(info["linkMapAudit"]["mapPath"])
+        link_map.write_bytes(b"libnova_other.a(test.o)")
+        with self.assertRaisesRegex(ValueError, "Published link map"):
+            verify.published_wasm_runner(self.out, cli)
+        link_map.write_bytes(b"libnova_rhi.a(test.o)")
+        info["linkMapAudit"] = verify.audit_link_map(link_map)
+        manifest.write_text(json.dumps(cli), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Published link map"):
+            verify.published_wasm_runner(self.out, cli)
+
     def test_only_requested_export_failure_counts(self):
         def accepted(stage, code):
             stderr = json.dumps({

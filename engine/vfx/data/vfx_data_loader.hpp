@@ -74,7 +74,26 @@ struct VfxLoadOptions {
     // Optional upper cap applied after tier resolution (0 = use kMaxParticlesHardCap).
     uint32_t maxParticleBudgetCap = 0u;
     VfxResourceResolver resolver{};
+    // Opt in to the player's schema-1 canvas contract. Custom loaders keep their own bindings.
+    bool builtinCanvas = false;
 };
+
+// Schema 1 can describe a custom renderer. The player and its host tool
+// opt into the same built-in bindings and draw-order defaults.
+[[nodiscard]] inline DrawOrderMode CanvasDrawOrder(const OutputConfig& output) noexcept {
+    if (output.drawOrderMode != DrawOrderMode::Auto) return output.drawOrderMode;
+    return output.sortBackToFront ? DrawOrderMode::TransparentDepthBackToFront : DrawOrderMode::NormalPainterOrder;
+}
+
+[[nodiscard]] inline bool IsCanvasSamplerKey(StringView key) noexcept {
+    return key.IsEmpty() || key == StringView("nearest") || key == StringView("linear");
+}
+
+[[nodiscard]] inline bool IsCanvasPipelineKey(StringView key, OutputType type) noexcept {
+    if (type == OutputType::CanvasQuad) return key.IsEmpty() || key == StringView("quad");
+    return type == OutputType::CanvasTrail &&
+           (key.IsEmpty() || key == StringView("mesh") || key == StringView("trail"));
+}
 
 struct VfxOutputResourceKeys {
     VfxKey materialKey{};

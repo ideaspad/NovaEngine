@@ -1320,11 +1320,9 @@ void TweenEngine::ExecuteSubmitCommand(const PendingSubmitPayload& payload, cons
         LiveTrack& dstTrack = m_tracks[trkOffset + t];
         dstTrack.binding = srcTrack.binding;
         dstTrack.capturedBase = captured;
-        dstTrack.lastEvaluated = captured;
         dstTrack.segmentOffset = segOffset + srcTrack.segmentOffset;
         dstTrack.segmentCount = srcTrack.segmentCount;
         dstTrack.segmentCursor = 0;
-        dstTrack.hasEvaluated = false;
         dstTrack.inUse = true;
     }
 
@@ -1551,6 +1549,17 @@ void TweenEngine::ExecuteControlCommand(const QueuedCommand& cmd, const StepCloc
     }
 }
 
+Result<void> TweenEngine::CommitPending(IPropertyBridge& bridge) noexcept {
+    if (!m_initialized || m_inDispatch) {
+        return MakeTweenError(ErrorCode::InvalidState, StringView("invalid tween command boundary"));
+    }
+    StepClock clock{};
+    clock.sessionId = m_config.sessionId;
+    clock.worldKey = m_config.worldKey;
+    CommitQueuedCommands(clock, bridge);
+    return {};
+}
+
 void TweenEngine::CommitQueuedCommands(const StepClock& clock, IPropertyBridge& bridge) noexcept {
     CommandQueueBuffer& q = m_commandQueues[m_frontQueueIndex];
     for (size_t i = 0; i < q.commands.Size(); ++i) {
@@ -1668,7 +1677,8 @@ PropertyValue TweenEngine::EvaluateSegmentValue(const LiveSegment& seg, const Pr
             } else {
                 const double a = static_cast<double>(startVal.c[ch]);
                 const double b = static_cast<double>(endVal.c[ch]);
-                out.c[ch] = static_cast<float>(a + (b - a) * factor);
+                // Subtraction can lose b even in double when the endpoints have very different scales.
+                out.c[ch] = factor == 1.0 ? endVal.c[ch] : static_cast<float>(a + (b - a) * factor);
             }
         }
     }
@@ -2200,7 +2210,11 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
         (void)m_candidates.TryPushBack(cand);
     }
 
-    // Phase 3: Atomic publish — all preflights passed! Evaluate tracks, emit events, update phases.
+    // Phase 3: Stage values only. Keep phases and additive offsets observable
+    // at their committed values until the consumer accepts every write.
+    if (m_activeAdditiveCount != 0u) {
+        for (auto& entry : m_additives.AsSpan()) entry.candidateOffset = entry.currentOffset;
+    }
     m_stagedWrites.Clear();
     m_stagedNotifications.Clear();
     for (uint32_t n = 0; n < static_cast<uint32_t>(totalNotificationsNeeded); ++n) {
@@ -2225,17 +2239,6 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
                                cand.willComplete, cand.eventOffset, cand.eventCount);
         }
 
-        // Commit phase state on root.
-        root.totalCursorNs = cand.nextCursorNs;
-        root.speedRemainder = cand.nextSpeedRemainder;
-        root.state = cand.nextState;
-        if (cand.willActivate) {
-            root.activated = true;
-        }
-        root.justResetThisStep = false;
-        root.completeRequested = false;
-        root.lastUpdateSequence = clock.updateSequence;
-
         if (cand.didAdvance) {
             ++evaluatedCount;
             uint32_t lapIdx = 0;
@@ -2243,15 +2246,13 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
             bool revOdd = false;
             bool swapYoyo = false;
             bool incremental = false;
-            MapTotalCursorToLapAndLocal(root.totalCursorNs, root.singleDurationNs, root.repeatCount, root.loopMode,
+            MapTotalCursorToLapAndLocal(cand.nextCursorNs, root.singleDurationNs, root.repeatCount, root.loopMode,
                                         lapIdx, localNs, revOdd, swapYoyo, incremental);
 
             for (uint32_t t = 0; t < root.trackCount; ++t) {
                 LiveTrack& trk = m_tracks[root.trackOffset + t];
                 const PropertyValue val =
                     EvaluateTrackAt(root, trk, lapIdx, localNs, revOdd, swapYoyo, incremental);
-                trk.lastEvaluated = val;
-                trk.hasEvaluated = true;
 
                 if (root.conflictPolicy == ConflictPolicy::Additive) {
                     // Update additive contribution entry for this root/track.
@@ -2259,13 +2260,18 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
                         if (m_additives[a].rootSlot == root.slot && m_additives[a].rootGeneration == root.generation &&
                             SamePropertyAddress(m_additives[a].binding, trk.binding) &&
                             m_additives[a].binding.channelMask == trk.binding.channelMask) {
-                            m_additives[a].currentOffset = val;
+                            m_additives[a].candidateOffset = val;
                             break;
                         }
                     }
                     // Compute base + ordered sum of all active additive contributions in createOrder.
                     PropertyValue base{};
-                    if (bridge.ReadAbsolute(trk.binding, base) == ErrorCode::Ok) {
+                    const ErrorCode readRc = bridge.ReadAbsolute(trk.binding, base);
+                    if (readRc != ErrorCode::Ok) {
+                        report.error = MakeTweenError(readRc, StringView("additive base read failed"));
+                        return report;
+                    }
+                    {
                         PropertyValue combined = base;
                         // Accumulate in ascending createOrder (stable, independent of swap-remove compaction).
                         uint64_t lastOrder = 0;
@@ -2286,7 +2292,7 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
                             const AdditiveEntry& ae = m_additives[minIdx];
                             for (uint8_t ch = 0; ch < 4; ++ch) {
                                 if (((ae.binding.channelMask >> ch) & 1u) != 0u) {
-                                    combined.c[ch] += ae.currentOffset.c[ch];
+                                    combined.c[ch] += ae.candidateOffset.c[ch];
                                 }
                             }
                         }
@@ -2323,7 +2329,7 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
                             const AdditiveEntry& ae = m_additives[minIdx];
                             for (uint8_t ch = 0; ch < 4; ++ch) {
                                 if (((ae.binding.channelMask >> ch) & 1u) != 0u) {
-                                    finalVal.c[ch] += ae.currentOffset.c[ch];
+                                    finalVal.c[ch] += ae.candidateOffset.c[ch];
                                 }
                             }
                         }
@@ -2341,11 +2347,7 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
             }
         }
 
-        if (cand.willComplete) {
-            ++m_totalCompleted;
-        }
         if (cand.willRetire) {
-            root.pendingRetire = true;
             (void)m_retireList.TryPushBack(TweenHandle{m_config.sessionId, m_config.worldKey, root.slot,
                                                        root.generation, root.playGeneration, 0});
         }
@@ -2360,6 +2362,25 @@ StepReport TweenEngine::Step(const StepClock& clock, IPropertyBridge& bridge, IN
         }
     }
 
+    // The bridge accepted the whole batch. Phase, offsets, notifications and
+    // completion accounting must be committed together, including retry at the
+    // same updateSequence after a transient bridge rejection.
+    if (m_activeAdditiveCount != 0u) {
+        for (auto& entry : m_additives.AsSpan()) entry.currentOffset = entry.candidateOffset;
+    }
+    for (const auto& cand : m_candidates.AsSpan()) {
+        if (cand.willRetire && !cand.didAdvance) continue;
+        RootRow& root = m_roots[cand.denseIndex];
+        root.totalCursorNs = cand.nextCursorNs;
+        root.speedRemainder = cand.nextSpeedRemainder;
+        root.state = cand.nextState;
+        if (cand.willActivate) root.activated = true;
+        root.justResetThisStep = false;
+        root.completeRequested = false;
+        root.lastUpdateSequence = clock.updateSequence;
+        if (cand.willComplete) ++m_totalCompleted;
+        if (cand.willRetire) root.pendingRetire = true;
+    }
     m_lastConsumedUpdateSequence = clock.updateSequence;
     m_hasConsumedAnySequence = true;
 

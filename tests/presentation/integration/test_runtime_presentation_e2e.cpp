@@ -29,6 +29,7 @@
 
 #include "backends/null/null_device.hpp"
 #include "memory/allocator.hpp"
+#include "sequence/fixed_array.hpp"
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
 #include "runtime_app.hpp"
 #include "script_world_api.hpp"
@@ -52,6 +53,7 @@ void CheckImpl(bool cond, const char* expr, int line) noexcept {
 #define P23_E2E_CHECK(expr) CheckImpl(static_cast<bool>(expr), #expr, __LINE__)
 
 constexpr uint64_t kFourNodeEffectGuid = UINT64_C(0xAB00000000000001);
+constexpr uint64_t kSixtyHzEffectGuid = UINT64_C(0xAB00000000000002);
 constexpr uint64_t kProjectSpriteTexGuid = UINT64_C(0xAA00000000000001);
 
 bool ReadWholeFile(const char* path, AllocatorContext alloc, Array<uint8_t>& out) noexcept {
@@ -134,17 +136,14 @@ Array<uint8_t> BuildEmptyNpac32(AllocatorContext alloc) noexcept {
 bool BuildFallbackNrg1Npac(AllocatorContext alloc, uint64_t texGuid, Array<uint8_t>& outCat,
                            Array<uint8_t>& outPayload) noexcept {
     outPayload = Array<uint8_t>(alloc);
-    // NRG1 header (16B): magic "NRG1", version=1, reserved=0, width=2, height=2, format=1(RGBA8), flags=0, reserved=0 + 16B pixels.
+    if (!outPayload.Reserve(8u + 2u * 2u * 4u)) return false;
+    // NRG1 is raw magic, uint16 width, uint16 height, then tightly packed RGBA8.
     (void)outPayload.TryPushBack('N');
     (void)outPayload.TryPushBack('R');
     (void)outPayload.TryPushBack('G');
     (void)outPayload.TryPushBack('1');
-    WriteLe16(outPayload, 1u);
-    WriteLe16(outPayload, 0u);
     WriteLe16(outPayload, 2u);
     WriteLe16(outPayload, 2u);
-    WriteLe16(outPayload, 1u);
-    WriteLe16(outPayload, 0u);
     for (uint32_t i = 0u; i < 4u; ++i) {
         (void)outPayload.TryPushBack(64u);
         (void)outPayload.TryPushBack(180u);
@@ -154,6 +153,7 @@ bool BuildFallbackNrg1Npac(AllocatorContext alloc, uint64_t texGuid, Array<uint8
     const LayoutDigest32 sha = ComputeSha256(outPayload.AsSpan());
 
     outCat = Array<uint8_t>(alloc);
+    if (!outCat.Reserve(32u + 80u + 4u)) return false;
     WriteLe32(outCat, kNpacMagic);
     WriteLe16(outCat, kNpacMajorV1);
     WriteLe16(outCat, kNpacMinorV1);
@@ -161,7 +161,7 @@ bool BuildFallbackNrg1Npac(AllocatorContext alloc, uint64_t texGuid, Array<uint8
     WriteLe32(outCat, 1u); // recordCount
     WriteLe32(outCat, 0u); // edgeCount
     WriteLe32(outCat, 1u); // rootCount
-    WriteLe64(outCat, static_cast<uint64_t>(outPayload.Size()));
+    WriteLe64(outCat, 0u); // Two reserved uint32 fields.
     // 80B record
     WriteLe64(outCat, texGuid);
     WriteLe32(outCat, 0u); // variant
@@ -178,7 +178,7 @@ bool BuildFallbackNrg1Npac(AllocatorContext alloc, uint64_t texGuid, Array<uint8
     }
     // Root index 0
     WriteLe32(outCat, 0u);
-    return outCat.Size() == 32u + 80u + 4u;
+    return outPayload.Size() == 24u && outCat.Size() == 32u + 80u + 4u;
 }
 
 // Live IScriptHost2D driving P21 Group-6 presentation commands on real Runtime2DApp steps.
@@ -862,20 +862,18 @@ void RunTd028VfxIdentityAndReclamationTest(Span<const uint8_t> popCat, Span<cons
 
     // Stop emission on B by B's instanceId & playGeneration -> A remains active & emitting.
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(1001u))); // localRef 1 for ValidatePresentationCommand
     ScriptPresentationCmd stopB{};
     stopB.opcode = ScriptUnifiedOpCode::PresEffectStopEmission;
-    stopB.targetLocalRef = 1u;
     stopB.keyA = instIdB;
     stopB.u32A = playGenB;
     stopB.flags = 1u;
+    // Published handles are independent of this batch's local objects.
     P23_E2E_CHECK(host.PushCmd(stopB));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
 
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushQuery(4u));
+    P23_E2E_CHECK(host.PushQuery(3u));
     P23_E2E_CHECK(host.PushAck(3u));
-    P23_E2E_CHECK(host.PushAck(4u));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
     P23_E2E_CHECK(host.queryFound[0]);
     P23_E2E_CHECK(host.queryResults[0].status == ReceiptStatus::Published);
@@ -892,19 +890,16 @@ void RunTd028VfxIdentityAndReclamationTest(Span<const uint8_t> popCat, Span<cons
 
     // Release B -> B is reclaimed immediately while A is STILL active and emitting!
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(1002u)));
     ScriptPresentationCmd releaseB{};
     releaseB.opcode = ScriptUnifiedOpCode::PresEffectRelease;
-    releaseB.targetLocalRef = 1u;
     releaseB.keyA = instIdB;
     releaseB.u32A = playGenB;
     P23_E2E_CHECK(host.PushCmd(releaseB));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
 
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushQuery(6u));
-    P23_E2E_CHECK(host.PushAck(5u));
-    P23_E2E_CHECK(host.PushAck(6u));
+    P23_E2E_CHECK(host.PushQuery(4u));
+    P23_E2E_CHECK(host.PushAck(4u));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
     P23_E2E_CHECK(host.queryFound[0]);
     P23_E2E_CHECK(host.queryResults[0].status == ReceiptStatus::Published);
@@ -922,22 +917,19 @@ void RunTd028VfxIdentityAndReclamationTest(Span<const uint8_t> popCat, Span<cons
 
     // Replay stale stop on released B (NotFound) and stale release on live A with wrong playGeneration (StaleLease).
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(1003u))); // receipt #7
-    P23_E2E_CHECK(host.PushCmd(stopB));                // receipt #8 -> NotFound
+    P23_E2E_CHECK(host.PushCmd(stopB));                // receipt #5 -> NotFound
     ScriptPresentationCmd wrongGenA{};
     wrongGenA.opcode = ScriptUnifiedOpCode::PresEffectRelease;
-    wrongGenA.targetLocalRef = 1u;
     wrongGenA.keyA = instIdA;
     wrongGenA.u32A = playGenB; // wrong playGeneration for live A!
-    P23_E2E_CHECK(host.PushCmd(wrongGenA));            // receipt #9 -> StaleLease
+    P23_E2E_CHECK(host.PushCmd(wrongGenA));            // receipt #6 -> StaleLease
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
 
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushQuery(8u));
-    P23_E2E_CHECK(host.PushQuery(9u));
-    P23_E2E_CHECK(host.PushAck(7u));
-    P23_E2E_CHECK(host.PushAck(8u));
-    P23_E2E_CHECK(host.PushAck(9u));
+    P23_E2E_CHECK(host.PushQuery(5u));
+    P23_E2E_CHECK(host.PushQuery(6u));
+    P23_E2E_CHECK(host.PushAck(5u));
+    P23_E2E_CHECK(host.PushAck(6u));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
     P23_E2E_CHECK(host.queryFound[0] && host.queryFound[1]);
     P23_E2E_CHECK(host.queryResults[0].status == ReceiptStatus::Failed);
@@ -958,26 +950,23 @@ void RunTd028VfxIdentityAndReclamationTest(Span<const uint8_t> popCat, Span<cons
 
     // Release A cleanly.
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(1004u))); // receipt #10
     ScriptPresentationCmd releaseA{};
     releaseA.opcode = ScriptUnifiedOpCode::PresEffectRelease;
-    releaseA.targetLocalRef = 1u;
     releaseA.keyA = instIdA;
     releaseA.u32A = playGenA;
-    P23_E2E_CHECK(host.PushCmd(releaseA));             // receipt #11
+    P23_E2E_CHECK(host.PushCmd(releaseA));             // receipt #7
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
 
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushQuery(11u));
-    P23_E2E_CHECK(host.PushAck(10u));
-    P23_E2E_CHECK(host.PushAck(11u));
+    P23_E2E_CHECK(host.PushQuery(7u));
+    P23_E2E_CHECK(host.PushAck(7u));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
     P23_E2E_CHECK(host.queryFound[0] && host.queryResults[0].status == ReceiptStatus::Published);
     tel = QueryRuntimePresentationTelemetry(app);
     P23_E2E_CHECK(tel.activeCpuVfxEffects == 0u);
 
     // 45 play & release cycles -> verify activeCpuVfx slots are reclaimed and never grow unboundedly.
-    uint64_t nextReqId = 12u;
+    uint64_t nextReqId = 8u;
     for (uint32_t cycle = 0u; cycle < 45u; ++cycle) {
         const uint64_t playReqId = nextReqId++;
         host.ResetQueues();
@@ -1001,13 +990,10 @@ void RunTd028VfxIdentityAndReclamationTest(Span<const uint8_t> popCat, Span<cons
         const uint32_t cPlayGen = host.queryResults[0].resultHandle.playGeneration;
         P23_E2E_CHECK(cInstId > 0u && cPlayGen > 0u);
 
-        const uint64_t prefReqId = nextReqId++;
         const uint64_t relReqId = nextReqId++;
         host.ResetQueues();
-        P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(2000u + static_cast<uint64_t>(cycle))));
         ScriptPresentationCmd relC{};
         relC.opcode = ScriptUnifiedOpCode::PresEffectRelease;
-        relC.targetLocalRef = 1u;
         relC.keyA = cInstId;
         relC.u32A = cPlayGen;
         P23_E2E_CHECK(host.PushCmd(relC));
@@ -1015,7 +1001,6 @@ void RunTd028VfxIdentityAndReclamationTest(Span<const uint8_t> popCat, Span<cons
 
         host.ResetQueues();
         P23_E2E_CHECK(host.PushQuery(relReqId));
-        P23_E2E_CHECK(host.PushAck(prefReqId));
         P23_E2E_CHECK(host.PushAck(relReqId));
         P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
         P23_E2E_CHECK(host.queryFound[0] && host.queryResults[0].status == ReceiptStatus::Published);
@@ -1052,7 +1037,7 @@ struct UiVfxTimingSample {
 };
 
 UiVfxTimingSample RunSingleUiVfxTimingRun(Span<const uint8_t> popCat, Span<const uint8_t> popPayload,
-                                          uint32_t fps, bool pauseWorld, bool checkRedraw) noexcept {
+                                          uint32_t fps, bool pauseWorld, bool checkRedraw, uint64_t guid) noexcept {
     using namespace nova::presentation::contract;
     UiVfxTimingSample sample{};
 
@@ -1082,7 +1067,7 @@ UiVfxTimingSample RunSingleUiVfxTimingRun(Span<const uint8_t> popCat, Span<const
 
     // Spawn UI-clock (ClockDomain::UiUnscaled) NEF1 effect.
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushCmd(MakeEffectPlayCmd(kFourNodeEffectGuid, ClockDomain::UiUnscaled, 320.0f, 192.0f)));
+    P23_E2E_CHECK(host.PushCmd(MakeEffectPlayCmd(guid, ClockDomain::UiUnscaled, 320.0f, 192.0f)));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
     host.ResetQueues();
 
@@ -1097,6 +1082,7 @@ UiVfxTimingSample RunSingleUiVfxTimingRun(Span<const uint8_t> popCat, Span<const
         P23_E2E_CHECK(app.AdvanceFrame(dt).IsOk());
         if (f + 1u == halfFrames) {
             const RuntimePresentationTelemetry midTel = QueryRuntimePresentationTelemetry(app);
+            P23_E2E_CHECK(midTel.acceptedVfxLocalSteps == (guid == kFourNodeEffectGuid ? 60u : 30u));
             sample.midEffects = midTel.activeCpuVfxEffects;
             sample.midParticles = midTel.activeCpuVfxParticles;
             sample.midQuads = midTel.extractedCpuVfxQuads;
@@ -1109,6 +1095,11 @@ UiVfxTimingSample RunSingleUiVfxTimingRun(Span<const uint8_t> popCat, Span<const
     sample.endQuads = endTel.extractedCpuVfxQuads;
     sample.worldAdvances = endTel.worldVisualAdvances;
     sample.uiAdvances = endTel.uiUnscaledAdvances;
+    P23_E2E_CHECK(endTel.rejectedVfxAdvances == 0u && endTel.pendingVfxLocalSteps == 0u);
+    printf("TD-029 hz=%u fps=%u pause=%d 0.5s=%u/%u/%u 1.0s=%u/%u/%u steps=%llu\n",
+           guid == kFourNodeEffectGuid ? 120u : 60u, fps, pauseWorld ? 1 : 0,
+           sample.midEffects, sample.midParticles, sample.midQuads, sample.endEffects, sample.endParticles,
+           sample.endQuads, static_cast<unsigned long long>(endTel.acceptedVfxLocalSteps));
 
     if (checkRedraw) {
         (void)device->WaitIdle();
@@ -1117,6 +1108,7 @@ UiVfxTimingSample RunSingleUiVfxTimingRun(Span<const uint8_t> popCat, Span<const
         P23_E2E_CHECK(app.RenderFrame().IsOk());
         const RuntimePresentationTelemetry afterRedraw = QueryRuntimePresentationTelemetry(app);
         sample.redrawStable = (afterRedraw.redrawSkippedAdvances == endTel.redrawSkippedAdvances + 2u) &&
+                              (afterRedraw.acceptedVfxLocalSteps == endTel.acceptedVfxLocalSteps) &&
                               (afterRedraw.uiUnscaledAdvances == endTel.uiUnscaledAdvances) &&
                               (afterRedraw.activeCpuVfxEffects == endTel.activeCpuVfxEffects) &&
                               (afterRedraw.activeCpuVfxParticles == endTel.activeCpuVfxParticles) &&
@@ -1133,19 +1125,25 @@ UiVfxTimingSample RunSingleUiVfxTimingRun(Span<const uint8_t> popCat, Span<const
 }
 
 void RunTd029UiParticleTimingTest(Span<const uint8_t> popCat, Span<const uint8_t> popPayload,
-                                  bool hasFourNode) noexcept {
+                                  bool hasFourNode, uint64_t guid = kFourNodeEffectGuid) noexcept {
     if (!hasFourNode) {
         return;
     }
 
-    const UiVfxTimingSample s30 = RunSingleUiVfxTimingRun(popCat, popPayload, 30u, false, false);
-    const UiVfxTimingSample s60 = RunSingleUiVfxTimingRun(popCat, popPayload, 60u, false, true);
-    const UiVfxTimingSample s120 = RunSingleUiVfxTimingRun(popCat, popPayload, 120u, false, false);
-    const UiVfxTimingSample s60Paused = RunSingleUiVfxTimingRun(popCat, popPayload, 60u, true, false);
+    const UiVfxTimingSample s30 = RunSingleUiVfxTimingRun(popCat, popPayload, 30u, false, false, guid);
+    const UiVfxTimingSample s60 = RunSingleUiVfxTimingRun(popCat, popPayload, 60u, false, true, guid);
+    const UiVfxTimingSample s120 = RunSingleUiVfxTimingRun(popCat, popPayload, 120u, false, false, guid);
+    const UiVfxTimingSample s60Paused = RunSingleUiVfxTimingRun(popCat, popPayload, 60u, true, false, guid);
 
     // All three refresh rates must produce identical UI particle state at both 0.5s and 1.0s.
     P23_E2E_CHECK(s60.midEffects == 1u && s60.midParticles > 0u && s60.midQuads > 0u);
-    P23_E2E_CHECK(s60.endEffects == 1u && s60.endParticles > 0u && s60.endQuads > 0u);
+    // The original 120 Hz fixture drains before 1 s. The 60 Hz fixture has
+    // a 1.5 s halo and keeps the live-at-1s regression coverage.
+    if (guid == kFourNodeEffectGuid) {
+        P23_E2E_CHECK(s60.endEffects == 0u && s60.endParticles == 0u && s60.endQuads == 0u);
+    } else {
+        P23_E2E_CHECK(s60.endEffects == 1u && s60.endParticles > 0u && s60.endQuads > 0u);
+    }
 
     P23_E2E_CHECK(s30.midEffects == s60.midEffects && s120.midEffects == s60.midEffects);
     P23_E2E_CHECK(s30.midParticles == s60.midParticles && s120.midParticles == s60.midParticles);
@@ -1163,6 +1161,407 @@ void RunTd029UiParticleTimingTest(Span<const uint8_t> popCat, Span<const uint8_t
 
     // 0-dt redraw MUST NOT advance UI-clock effect.
     P23_E2E_CHECK(s60.redrawStable);
+}
+
+enum class AnchorCase { Moving, FirstFrameDebt, Overload, DenseRefusal, LongDebt };
+
+void RunAttachedVfxTest(Span<const uint8_t> cat, Span<const uint8_t> payload, AnchorCase mode) noexcept {
+    using namespace nova::presentation::contract;
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto created = NullDevice::Create(alloc, desc);
+    P23_E2E_CHECK(created.IsOk());
+    if (!created) return;
+    Unique<NullDevice> device = std::move(created.Value());
+    FlexPresentationScriptHost host{};
+    Runtime2DApp app{};
+    P23_E2E_CHECK(InitTestRuntimeApp(alloc, device.Get(), &host, app, "p23_anchor", false).IsOk());
+    if (!app.IsInitialized()) return;
+    PresentationMountOptions opts{};
+    opts.explicitEmptyCatalog = false;
+    P23_E2E_CHECK(MountRuntimePresentationCatalog(app, cat, payload, opts).IsOk());
+    auto spawn = MakePrefabCmd(201u);
+    spawn.f2 = 2.0f;
+    spawn.f3 = 4.0f;
+    P23_E2E_CHECK(host.PushCmd(spawn));
+    ScriptPresentationCmd move{};
+    move.opcode = ScriptUnifiedOpCode::PresTweenSequence;
+    move.targetLocalRef = 1u;
+    move.keyA = 10u;
+    move.keyB = 1u;
+    move.u32A = static_cast<uint32_t>(ClockDomain::VisualFrame);
+    move.f0 = 64.0f;
+    move.f1 = 184.0f;
+    move.f2 = mode == AnchorCase::LongDebt ? 30.0f : 1.0f;
+    P23_E2E_CHECK(host.PushCmd(move));
+    auto play = MakeEffectPlayCmd(kFourNodeEffectGuid, ClockDomain::VisualFrame, 3.0f, 2.0f);
+    play.targetLocalRef = 1u;
+    P23_E2E_CHECK(host.PushCmd(play));
+    auto bad = play;
+    bad.targetLocalRef = 3u; // A play, not an entity.
+    P23_E2E_CHECK(host.PushCmd(bad));
+    bad.targetLocalRef = 0u;
+    bad.keyA = 77u; // No host for this bone.
+    P23_E2E_CHECK(host.PushCmd(bad));
+    bad = play;
+    bad.u32B = 2u; // A single count cannot replace four schedules.
+    P23_E2E_CHECK(host.PushCmd(bad));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    host.ResetQueues();
+    for (uint32_t id = 1u; id <= 6u; ++id) {
+        P23_E2E_CHECK(host.PushQuery(id) && host.PushAck(id));
+    }
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    for (uint32_t i = 0; i < 6u; ++i) {
+        const auto& receipt = host.queryResults[i];
+        P23_E2E_CHECK(host.queryFound[i] && receipt.IsConsistent());
+        P23_E2E_CHECK(receipt.status == (i < 3u ? ReceiptStatus::Published : ReceiptStatus::Failed));
+        if (i >= 3u) P23_E2E_CHECK(!receipt.resultHandle.IsValid() && receipt.errorCode != ContractError::Ok);
+    }
+    const auto handle = host.queryResults[2].resultHandle;
+    P23_E2E_CHECK(!QueryRuntimeVfxAnchor(app, host.queryResults[0].resultHandle));
+    auto stale = handle;
+    ++stale.playGeneration;
+    P23_E2E_CHECK(!QueryRuntimeVfxAnchor(app, stale));
+    stale = handle;
+    ++stale.world.raw;
+    P23_E2E_CHECK(!QueryRuntimeVfxAnchor(app, stale));
+    stale = handle;
+    ++stale.session;
+    P23_E2E_CHECK(!QueryRuntimeVfxAnchor(app, stale));
+    host.ResetQueues();
+    const auto checkAnchor = [&](float expectedX, uint64_t expectedRejections = 0u) noexcept {
+        const auto a = QueryRuntimeVfxAnchor(app, handle);
+        const auto tel = QueryRuntimePresentationTelemetry(app);
+        printf("P23 attachment x=%.3f y=%.3f steps=%llu pending=%llu rejected=%llu\n",
+               a ? a.Value().x : -1.0f, a ? a.Value().y : -1.0f,
+               static_cast<unsigned long long>(tel.acceptedVfxLocalSteps),
+               static_cast<unsigned long long>(tel.pendingVfxLocalSteps),
+               static_cast<unsigned long long>(tel.rejectedVfxAdvances));
+        P23_E2E_CHECK(a && a.Value().x > expectedX - 0.01f && a.Value().x < expectedX + 0.01f);
+        P23_E2E_CHECK(a && a.Value().y == 72.0f);
+        P23_E2E_CHECK(tel.activeCpuVfxEffects == 1u && tel.rejectedVfxAdvances == expectedRejections);
+    };
+    if (mode == AnchorCase::LongDebt) {
+        // Drive an attached long-lived effect past the 128 exact-segment limit.
+        // Reconstruct the account from admitted deltas, never crediting rejected input.
+        uint64_t rejected = 0u;
+        uint64_t pending = 0u;
+        uint64_t successful = 0u;
+        // A separate, unbounded-for-this-test record of every admitted sample.
+        // The tween follows wall time. The particle clock excludes rejected deltas.
+        struct Snapshot { uint64_t atStep; double x; };
+        FixedArray<Snapshot, 1025u> history{};
+        history[0] = {0u, 70.0};
+        size_t last = 0u;
+        size_t left = 0u;
+        uint64_t visualTime = 0u;
+        bool recovered = false;
+        for (unsigned i = 1u; i <= 1024u; ++i) {
+            const bool fast = i > 201u;
+            const uint64_t interval = fast ? 2u : 12u;
+            if (i != 1u) visualTime += interval;
+            (void)device->WaitIdle();
+            P23_E2E_CHECK(app.AdvanceFrame(fast ? 1.0 / 60.0 : 0.1).IsOk());
+            const auto tel = QueryRuntimePresentationTelemetry(app);
+            const bool blocked = tel.rejectedVfxAdvances != rejected;
+            if (blocked) {
+                ++rejected;
+                P23_E2E_CHECK(tel.lastVfxAdvanceError == ErrorCode::OutOfCapacity);
+            } else {
+                pending += interval;
+                // 120 px over 30 s at 120 Hz. One frame may bridge rejected samples.
+                const double x = 70.0 + static_cast<double>(visualTime > 3600u ? 3600u : visualTime) / 30.0;
+                history[last + 1u] = {history[last].atStep + interval, x};
+                ++last;
+            }
+            const auto steps = pending > 4u ? 4u : pending;
+            successful += steps;
+            pending -= steps;
+            if ((blocked && !recovered) || i == 97u || i == 201u || i == 1024u) {
+                printf("P23 exact frame=%u steps=%llu pending=%llu rejected=%llu backlogOnly=%llu\n",
+                       i, static_cast<unsigned long long>(tel.acceptedVfxLocalSteps),
+                       static_cast<unsigned long long>(tel.pendingVfxLocalSteps),
+                       static_cast<unsigned long long>(tel.rejectedVfxAdvances),
+                       static_cast<unsigned long long>(tel.backlogOnlyVfxLocalSteps));
+            }
+            P23_E2E_CHECK(tel.rejectedVfxAdvances == rejected);
+            P23_E2E_CHECK(tel.acceptedVfxLocalSteps == successful);
+            P23_E2E_CHECK(tel.backlogOnlyVfxLocalSteps == 4u * rejected);
+            P23_E2E_CHECK(tel.pendingVfxLocalSteps == pending);
+            P23_E2E_CHECK(tel.activeCpuVfxEffects == 1u);
+            if (i == 97u) P23_E2E_CHECK(rejected == 0u);
+            if (i == 201u) P23_E2E_CHECK(rejected > 0u);
+            const auto anchor = QueryRuntimeVfxAnchor(app, handle);
+            P23_E2E_CHECK(anchor.IsOk() && anchor.Value().y == 72.0f);
+            while (left < last && history[left + 1u].atStep <= successful) ++left;
+            double predicted = history[left].x;
+            if (left != last) {
+                const Snapshot& right = history[left + 1u];
+                const double t = static_cast<double>(successful - history[left].atStep) /
+                                 static_cast<double>(right.atStep - history[left].atStep);
+                predicted += (right.x - predicted) * t;
+            }
+            // Production rounds each visual delta to nanoseconds. Even over all
+            // 1024 deltas the resulting position difference is under 0.01 px.
+            P23_E2E_CHECK(anchor && anchor.Value().x > predicted - 0.01 && anchor.Value().x < predicted + 0.01);
+            if (blocked && !recovered) {
+                const float expected = 70.0f + 4.0f * (static_cast<float>(successful) / 120.0f - 0.1f);
+                checkAnchor(expected, rejected);
+                (void)device->WaitIdle();
+                P23_E2E_CHECK(app.RenderFrame().IsOk());
+                const auto before = QueryRuntimePresentationTelemetry(app);
+                P23_E2E_CHECK(before.acceptedVfxLocalSteps == successful && before.pendingVfxLocalSteps == pending);
+                (void)device->WaitIdle();
+                auto next = NullDevice::Create(alloc, desc);
+                P23_E2E_CHECK(next.IsOk());
+                if (!next) return;
+                app.OnDeviceLost();
+                device = std::move(next.Value());
+                P23_E2E_CHECK(app.RebindDevice(device.Get()).IsOk());
+                P23_E2E_CHECK(app.AdvanceFrame(0.1).IsOk());
+                const auto after = QueryRuntimePresentationTelemetry(app);
+                P23_E2E_CHECK(after.acceptedVfxLocalSteps == successful && after.pendingVfxLocalSteps == pending);
+                P23_E2E_CHECK(after.backlogOnlyVfxLocalSteps == rejected * 4u);
+                checkAnchor(expected, rejected);
+                recovered = true;
+            }
+        }
+        P23_E2E_CHECK(recovered && rejected > 0u && pending == 0u);
+        (void)device->WaitIdle();
+        app.Shutdown();
+        device.Reset();
+        P23_E2E_CHECK(!app.HasRetainedMemory() && heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+        return;
+    }
+
+    if (mode == AnchorCase::Overload || mode == AnchorCase::DenseRefusal) {
+        // Both cases remain below one 120 Hz step. Preserve the original 64/80
+        // regression and explicitly fill the 128-segment queue in the second case.
+        const bool dense = mode == AnchorCase::DenseRefusal;
+        const double dt = dense ? 0.00005 : 0.0001;
+        const uint64_t rejected = dense ? 1u : 0u;
+        const auto tick = [&](double seconds) noexcept {
+            (void)device->WaitIdle();
+            P23_E2E_CHECK(app.AdvanceFrame(seconds).IsOk());
+        };
+        for (unsigned i = 0u; i < (dense ? 128u : 64u); ++i) tick(dt);
+        const auto full = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(full.acceptedVfxLocalSteps == 0u && full.rejectedVfxAdvances == 0u);
+        P23_E2E_CHECK(full.backlogOnlyVfxLocalSteps == 0u);
+        for (unsigned i = 0u; i < (dense ? 1u : 16u); ++i) tick(dt);
+        const auto observed = QueryRuntimePresentationTelemetry(app);
+        printf("P23 anchor overload steps=%llu rejected=%llu\n", static_cast<unsigned long long>(observed.acceptedVfxLocalSteps),
+               static_cast<unsigned long long>(observed.rejectedVfxAdvances));
+        P23_E2E_CHECK(observed.acceptedVfxLocalSteps == 0u && observed.rejectedVfxAdvances == rejected);
+        P23_E2E_CHECK(observed.backlogOnlyVfxLocalSteps == 0u);
+        (void)device->WaitIdle();
+        if (dense) {
+            P23_E2E_CHECK(observed.lastVfxAdvanceError == ErrorCode::OutOfCapacity);
+            P23_E2E_CHECK(app.RenderFrame().IsOk());
+            checkAnchor(70.0f, rejected);
+            (void)device->WaitIdle();
+        }
+        auto next = NullDevice::Create(alloc, desc);
+        P23_E2E_CHECK(next.IsOk());
+        if (!next) return;
+        app.OnDeviceLost();
+        device = std::move(next.Value());
+        P23_E2E_CHECK(app.RebindDevice(device.Get()).IsOk());
+        tick(0.001); // first frame resets the baseline
+        const auto resumed = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(resumed.acceptedVfxLocalSteps == 0u && resumed.rejectedVfxAdvances == rejected);
+        P23_E2E_CHECK(resumed.backlogOnlyVfxLocalSteps == 0u);
+        // An input crossing the next step resumes the exact path. The first
+        // tween update publishes its initial phase. In the dense case the host
+        // also moved one extra tick while the VFX clock rejected that input.
+        tick(dense ? 0.002 : 0.001);
+        const float initialPhaseOffset = dense ? 0.0f : 120.0f * 0.0001f;
+        checkAnchor(71.0f - initialPhaseOffset, rejected);
+        const auto advanced = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(advanced.acceptedVfxLocalSteps == 1u && advanced.pendingVfxLocalSteps == 0u);
+        P23_E2E_CHECK(advanced.backlogOnlyVfxLocalSteps == 0u);
+        tick(1.0 / 120.0);
+        checkAnchor(72.0f - initialPhaseOffset, rejected);
+        (void)device->WaitIdle();
+        app.Shutdown();
+        device.Reset();
+        P23_E2E_CHECK(!app.HasRetainedMemory() && heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+        return;
+    }
+    const auto verify = [&](float x, uint64_t steps, uint64_t pending) noexcept {
+        checkAnchor(x);
+        const auto counters = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(counters.acceptedVfxLocalSteps == steps && counters.pendingVfxLocalSteps == pending);
+        P23_E2E_CHECK(counters.backlogOnlyVfxLocalSteps == 0u);
+        (void)device->WaitIdle();
+    };
+    verify(70, 0u, 0u);
+    // The first visual update publishes the initial tween phase even when
+    // the particle clock is already accumulating time (P05, tween section 4).
+    const bool moving = mode == AnchorCase::Moving;
+    if (moving) {
+        P23_E2E_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        verify(70, 2u, 0u);
+    }
+    P23_E2E_CHECK(app.AdvanceFrame(0.1).IsOk()); // 12 due, four accepted.
+    verify(moving ? 74.0f : 70.0f, moving ? 6u : 4u, 8u);
+    P23_E2E_CHECK(app.RenderFrame().IsOk());
+    verify(moving ? 74.0f : 70.0f, moving ? 6u : 4u, 8u);
+    P23_E2E_CHECK(app.AdvanceFrame(1.0 / 120.0).IsOk());
+    verify(moving ? 78.0f : 70.0f, moving ? 10u : 8u, 5u);
+    if (!moving) {
+        P23_E2E_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        verify(70, 12u, 3u);
+        P23_E2E_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        verify(74, 16u, 1u);
+    }
+    P23_E2E_CHECK(app.Restart().IsOk());
+    P23_E2E_CHECK(!QueryRuntimeVfxAnchor(app, handle));
+    app.Shutdown();
+    device.Reset();
+    P23_E2E_CHECK(!app.HasRetainedMemory() && heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+}
+
+// The live CPU particle pools survive device replacement. Exercise a stop before
+// the first delayed burst and a second recovery beyond the old 64-sample log.
+void RunTd024RetainedCpuVfxTest(Span<const uint8_t> cat, Span<const uint8_t> payload) noexcept {
+    using namespace nova::presentation::contract;
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto created = NullDevice::Create(alloc, desc);
+    P23_E2E_CHECK(created.IsOk());
+    if (!created) return;
+    Unique<NullDevice> device = std::move(created.Value());
+    FlexPresentationScriptHost host{};
+    Runtime2DApp app{};
+    P23_E2E_CHECK(InitTestRuntimeApp(alloc, device.Get(), &host, app, "p23_keep", false).IsOk());
+    if (!app.IsInitialized()) return;
+    PresentationMountOptions opts{};
+    opts.explicitEmptyCatalog = false;
+    P23_E2E_CHECK(MountRuntimePresentationCatalog(app, cat, payload, opts).IsOk());
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakeEffectPlayCmd(kFourNodeEffectGuid, ClockDomain::VisualFrame, 80, 100)));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushQuery(1u) && host.PushAck(1u));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    P23_E2E_CHECK(host.queryFound[0] && host.queryResults[0].status == ReceiptStatus::Published);
+    const auto handle = host.queryResults[0].resultHandle;
+    host.ResetQueues();
+    const auto advance = [&](unsigned n) noexcept {
+        (void)device->WaitIdle();
+        P23_E2E_CHECK(app.AdvanceFrame(static_cast<double>(n) / 120.0).IsOk());
+    };
+    advance(1u);
+    ScriptPresentationCmd stop{};
+    stop.opcode = ScriptUnifiedOpCode::PresEffectStopEmission;
+    stop.keyA = handle.slot;
+    stop.u32A = handle.playGeneration;
+    stop.flags = 1u;
+    P23_E2E_CHECK(host.PushCmd(stop));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushQuery(2u) && host.PushAck(2u));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    P23_E2E_CHECK(host.queryFound[0] && host.queryResults[0].status == ReceiptStatus::Published);
+    host.ResetQueues();
+    const auto recover = [&](uint64_t step) noexcept -> bool {
+        (void)device->WaitIdle();
+        const auto before = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(before.acceptedVfxLocalSteps == step && before.activeCpuVfxEffects == 1u);
+        auto next = NullDevice::Create(alloc, desc);
+        P23_E2E_CHECK(next.IsOk());
+        if (!next) return false;
+        app.OnDeviceLost();
+        P23_E2E_CHECK(app.IsDeviceLost());
+        device = std::move(next.Value());
+        P23_E2E_CHECK(app.RebindDevice(nullptr).Code() == ErrorCode::InvalidArgument);
+        app.ClearLastError();
+        const auto result = app.RebindDevice(device.Get());
+        printf("TD-024 CPU retained step=%llu particles=%llu rebind=%u\n", static_cast<unsigned long long>(step),
+               static_cast<unsigned long long>(before.activeCpuVfxParticles), static_cast<unsigned>(result.Code()));
+        P23_E2E_CHECK(result.IsOk() && !app.IsDeviceLost());
+        if (!result) return false;
+        P23_E2E_CHECK(app.RenderFrame().IsOk());
+        advance(1u); // C05-01 first real-time frame resets the baseline.
+        const auto after = QueryRuntimePresentationTelemetry(app);
+        P23_E2E_CHECK(after.acceptedVfxLocalSteps == step && after.activeCpuVfxEffects == 1u);
+        P23_E2E_CHECK(after.activeCpuVfxParticles == before.activeCpuVfxParticles);
+        P23_E2E_CHECK(after.extractedCpuVfxQuads == before.extractedCpuVfxQuads);
+        P23_E2E_CHECK(after.extractedCpuVfxTrails == before.extractedCpuVfxTrails);
+        return true;
+    };
+    if (!recover(1u)) return;
+    advance(1u);
+    const auto stopped = QueryRuntimePresentationTelemetry(app);
+    printf("TD-024 after stop step=%llu particles=%llu\n", static_cast<unsigned long long>(stopped.acceptedVfxLocalSteps),
+           static_cast<unsigned long long>(stopped.activeCpuVfxParticles));
+    P23_E2E_CHECK(stopped.acceptedVfxLocalSteps == 2u && stopped.activeCpuVfxParticles == 2u);
+    for (unsigned i = 0u; i < 16u; ++i) advance(4u);
+    if (!recover(66u)) return;
+    advance(1u);
+    const auto resumed = QueryRuntimePresentationTelemetry(app);
+    P23_E2E_CHECK(resumed.acceptedVfxLocalSteps == 67u && resumed.activeCpuVfxParticles == 1u);
+    (void)device->WaitIdle();
+    app.Shutdown();
+}
+
+
+void RunTd029MixedStepTest(Span<const uint8_t> cat, Span<const uint8_t> payload) noexcept {
+    using namespace nova::presentation::contract;
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto created = NullDevice::Create(alloc, desc);
+    P23_E2E_CHECK(created.IsOk());
+    if (created.IsErr()) return;
+    Unique<NullDevice> device = std::move(created.Value());
+    FlexPresentationScriptHost host{};
+    Runtime2DApp app{};
+    P23_E2E_CHECK(InitTestRuntimeApp(alloc, device.Get(), &host, app, "p23_mixed", false).IsOk());
+    if (!app.IsInitialized()) return;
+    PresentationMountOptions opts{};
+    opts.explicitEmptyCatalog = false;
+    P23_E2E_CHECK(MountRuntimePresentationCatalog(app, cat, payload, opts).IsOk());
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakeEffectPlayCmd(kFourNodeEffectGuid, ClockDomain::VisualFrame, 80, 100)));
+    P23_E2E_CHECK(host.PushCmd(MakeEffectPlayCmd(kSixtyHzEffectGuid, ClockDomain::VisualFrame, 160, 100)));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    host.ResetQueues();
+    const auto frame = [&](double dt, uint64_t accepted, uint64_t pending) noexcept {
+        (void)device->WaitIdle();
+        P23_E2E_CHECK((dt == 0 ? app.RenderFrame() : app.AdvanceFrame(dt)).IsOk());
+        const auto tel = QueryRuntimePresentationTelemetry(app);
+        printf("TD-029 mixed dt=%.6f steps=%llu pending=%llu\n", dt,
+               static_cast<unsigned long long>(tel.acceptedVfxLocalSteps),
+               static_cast<unsigned long long>(tel.pendingVfxLocalSteps));
+        P23_E2E_CHECK(tel.activeCpuVfxEffects == 2u && tel.rejectedVfxAdvances == 0u);
+        P23_E2E_CHECK(tel.acceptedVfxLocalSteps == accepted && tel.pendingVfxLocalSteps == pending);
+    };
+    frame(1.0 / 120.0, 1, 0);
+    frame(1.0 / 120.0, 3, 0);
+    frame(0.1, 11, 10); // 12 + 6 due. Each play consumes 4 and carries the rest.
+    frame(0.0, 11, 10);
+    app.SetPaused(true);
+    frame(1.0 / 60.0, 11, 10);
+    app.SetPaused(false);
+    frame(1.0 / 60.0, 11, 10); // Kernel resets its visual baseline on the first resumed frame.
+    frame(1.0 / 60.0, 18, 6);
+    frame(1.0 / 60.0, 23, 4);
+    frame(1.0 / 60.0, 28, 2);
+    frame(1.0 / 60.0, 33, 0);
+    app.Shutdown();
+    device.Reset();
+    P23_E2E_CHECK(!app.HasRetainedMemory() && heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
 }
 
 // ----------------------------------------------------------------------------
@@ -1186,7 +1585,7 @@ void RunTd026FailClosedDispatchTest() noexcept {
 
     FlexPresentationScriptHost host{};
     Runtime2DApp app{};
-    P23_E2E_CHECK(InitTestRuntimeApp(alloc, device.Get(), &host, app, "p23_td026", false).IsOk());
+    P23_E2E_CHECK(InitTestRuntimeApp(alloc, device.Get(), &host, app, "p23_td026", true).IsOk());
     if (!app.IsInitialized()) {
         return;
     }
@@ -1196,9 +1595,38 @@ void RunTd026FailClosedDispatchTest() noexcept {
     emptyOpts.explicitEmptyCatalog = true;
     P23_E2E_CHECK(MountRuntimePresentationCatalog(app, emptyNpac.AsSpan(), {}, emptyOpts).IsOk());
 
+    uint8_t texPixels[4u * 4u * 4u]{};
+    for (auto& channel : texPixels) channel = 255u;
+    P23_E2E_CHECK(app.RegisterProjectTextureRGBA8(kProjectSpriteTexGuid, 4u, 4u,
+                                                  Span<const uint8_t>(texPixels, sizeof(texPixels)), false)
+                      .IsOk());
+
+    UiSlotMountDesc imageSlot{};
+    imageSlot.viewKey = StringView("preview");
+    imageSlot.sourceInstanceId = UINT64_C(0x100000002);
+    imageSlot.ownedByDocument = true;
+    const StringView windowId("char_win");
+    constexpr uint64_t slotKey = UINT64_C(0x100000258);
+    P23_E2E_CHECK(MountRuntimeUiImageSlot(app, 1u, windowId, slotKey, imageSlot).Code() == ErrorCode::NotFound);
+    P23_E2E_CHECK(app.PushUiWindow(windowId, StringView(kCharWinPreviewRml), UiLayerMode::Overlay).IsOk());
+    imageSlot.viewKey = StringView("missing");
+    P23_E2E_CHECK(MountRuntimeUiImageSlot(app, 1u, windowId, slotKey, imageSlot).Code() == ErrorCode::NotFound);
+    imageSlot.viewKey = StringView("preview");
+    const auto mounted = MountRuntimeUiImageSlot(app, 1u, windowId, slotKey, imageSlot);
+    P23_E2E_CHECK(mounted.IsOk());
+    if (mounted.IsErr()) return;
+    const auto lease = mounted.Value();
+
     // Step 1: spawn prefab + submit TweenSequence + real MaterialSetParam/ClearParam + UiBindImage/Unbind.
     host.ResetQueues();
     P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(501u))); // receipt #1, localRef 1
+
+    ScriptPresentationCmd sprite{};
+    sprite.opcode = ScriptUnifiedOpCode::PresSpriteBind;
+    sprite.targetLocalRef = 1u;
+    sprite.keyA = 7u;
+    sprite.assetGuid = kProjectSpriteTexGuid;
+    P23_E2E_CHECK(host.PushCmd(sprite)); // receipt #2
 
     ScriptPresentationCmd matSet{};
     matSet.opcode = ScriptUnifiedOpCode::PresMaterialSetParam;
@@ -1211,7 +1639,7 @@ void RunTd026FailClosedDispatchTest() noexcept {
     matSet.f1 = 0.5f;
     matSet.f2 = 0.25f;
     matSet.f3 = 1.0f;
-    P23_E2E_CHECK(host.PushCmd(matSet)); // receipt #2
+    P23_E2E_CHECK(host.PushCmd(matSet)); // receipt #3
 
     ScriptPresentationCmd matClear{};
     matClear.opcode = ScriptUnifiedOpCode::PresMaterialClearParam;
@@ -1219,7 +1647,7 @@ void RunTd026FailClosedDispatchTest() noexcept {
     matClear.u32A = 7u;
     matClear.keyA = 7u;
     matClear.keyB = 1001u;
-    P23_E2E_CHECK(host.PushCmd(matClear)); // receipt #3
+    P23_E2E_CHECK(host.PushCmd(matClear)); // receipt #4
 
     ScriptPresentationCmd twSeq{};
     twSeq.opcode = ScriptUnifiedOpCode::PresTweenSequence;
@@ -1230,23 +1658,47 @@ void RunTd026FailClosedDispatchTest() noexcept {
     twSeq.f0 = 0.0f;
     twSeq.f1 = 100.0f;
     twSeq.f2 = 1.0f;
-    P23_E2E_CHECK(host.PushCmd(twSeq)); // receipt #4, localRef 2
+    P23_E2E_CHECK(host.PushCmd(twSeq)); // receipt #5, localRef 2
 
     ScriptPresentationCmd uiBind{};
     uiBind.opcode = ScriptUnifiedOpCode::PresUiBindImage;
-    uiBind.keyA = 500u;
-    uiBind.keyB = 600u;
+    uiBind.keyA = lease.windowLeaseId;
+    uiBind.keyB = lease.slotKey;
     uiBind.targetLocalRef = 1u;
-    uiBind.u32B = 1u;
+    uiBind.u32B = lease.bindingGeneration;
     uiBind.assetGuid = kProjectSpriteTexGuid;
-    P23_E2E_CHECK(host.PushCmd(uiBind)); // receipt #5
+    // Addressing is exclusive. Declarative requests resolve after the window transaction,
+    // explicit requests require the actual document and binding generation.
+    {
+        ScriptPresentationCmd address = uiBind;
+        P23_E2E_CHECK(!ValidatePresentationCommand(address, 1u, 1u).HasError());
+        address.flags = 1u;
+        address.u32B = 0u;
+        P23_E2E_CHECK(ValidatePresentationCommand(address, 1u, 1u).HasError());
+        address.opcode = ScriptUnifiedOpCode::PresUiBindVisual;
+        P23_E2E_CHECK(!ValidatePresentationCommand(address, 1u, 1u).HasError());
+        P23_E2E_CHECK(ValidatePresentationCommand(address, 1u, 0u).HasError());
+        address.u32B = 1u;
+        P23_E2E_CHECK(ValidatePresentationCommand(address, 1u, 1u).HasError());
+        address.flags = 2u;
+        P23_E2E_CHECK(ValidatePresentationCommand(address, 1u, 1u).HasError());
+        address.opcode = ScriptUnifiedOpCode::PresUiUnbind;
+        address.flags = 1u;
+        address.u32B = 0u;
+        address.targetLocalRef = 0u;
+        P23_E2E_CHECK(!ValidatePresentationCommand(address, 1u, 0u).HasError());
+        address.flags = 0u;
+        P23_E2E_CHECK(ValidatePresentationCommand(address, 1u, 0u).HasError());
+    }
+
+    P23_E2E_CHECK(host.PushCmd(uiBind)); // receipt #6
 
     ScriptPresentationCmd uiUnbind{};
     uiUnbind.opcode = ScriptUnifiedOpCode::PresUiUnbind;
-    uiUnbind.keyA = 500u;
-    uiUnbind.keyB = 600u;
-    uiUnbind.u32B = 1u;
-    P23_E2E_CHECK(host.PushCmd(uiUnbind)); // receipt #6
+    uiUnbind.keyA = lease.windowLeaseId;
+    uiUnbind.keyB = lease.slotKey;
+    uiUnbind.u32B = lease.bindingGeneration;
+    P23_E2E_CHECK(host.PushCmd(uiUnbind)); // receipt #7
 
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
 
@@ -1255,47 +1707,47 @@ void RunTd026FailClosedDispatchTest() noexcept {
     (void)device->WaitIdle();
     P23_E2E_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
 
-    // Step 2: verify receipts #1..#6 are Published/Ok, capture tween instanceId, and exercise
+    // Step 2: verify receipts #1..#7 are Published/Ok, capture tween instanceId, and exercise
     //         PresTweenControl (pause/seek/stop) + unsupported ops (PresMaskPush, PresSpinePlayTrack)
     //         + missing clear/unbind lookups.
     host.ResetQueues();
-    for (uint64_t r = 1u; r <= 6u; ++r) {
+    for (uint64_t r = 1u; r <= 7u; ++r) {
         P23_E2E_CHECK(host.PushQuery(r));
         P23_E2E_CHECK(host.PushAck(r));
     }
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
-    for (uint32_t i = 0u; i < 6u; ++i) {
+    for (uint32_t i = 0u; i < 7u; ++i) {
         P23_E2E_CHECK(host.queryFound[i]);
         P23_E2E_CHECK(host.queryResults[i].status == ReceiptStatus::Published);
         P23_E2E_CHECK(host.queryResults[i].errorCode == ContractError::Ok);
         P23_E2E_CHECK(host.queryResults[i].IsConsistent());
     }
-    P23_E2E_CHECK(host.queryResults[3].resultHandle.IsValid());
-    const uint64_t tweenInstId = static_cast<uint64_t>(host.queryResults[3].resultHandle.slot);
-    const uint32_t tweenPlayGen = host.queryResults[3].resultHandle.playGeneration;
+    P23_E2E_CHECK(host.queryResults[4].resultHandle.IsValid());
+    const uint64_t tweenInstId = static_cast<uint64_t>(host.queryResults[4].resultHandle.slot);
+    const uint32_t tweenPlayGen = host.queryResults[4].resultHandle.playGeneration;
     P23_E2E_CHECK(tweenInstId > 0u && tweenPlayGen > 0u);
 
     host.ResetQueues();
-    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(502u))); // receipt #7, localRef 1
+    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(502u))); // receipt #8, localRef 1
 
     ScriptPresentationCmd twPause{};
     twPause.opcode = ScriptUnifiedOpCode::PresTweenControl;
-    twPause.targetLocalRef = 1u;
+    twPause.targetLocalRef = 0u; // Address the published tween slot, not a batch-local entity.
     twPause.keyA = tweenInstId;
     twPause.u32A = tweenPlayGen;
     twPause.u32B = 0u; // SCRIPT_TWEEN_PAUSE
     twPause.f3 = 0.0f;
-    P23_E2E_CHECK(host.PushCmd(twPause)); // receipt #8
+    P23_E2E_CHECK(host.PushCmd(twPause)); // receipt #9
 
     ScriptPresentationCmd twSeek = twPause;
     twSeek.u32B = 1u; // SCRIPT_TWEEN_SEEK
     twSeek.f3 = 0.25f;
-    P23_E2E_CHECK(host.PushCmd(twSeek)); // receipt #9
+    P23_E2E_CHECK(host.PushCmd(twSeek)); // receipt #10
 
     ScriptPresentationCmd twStop = twPause;
     twStop.u32B = 2u; // SCRIPT_TWEEN_STOP
     twStop.f3 = 0.0f;
-    P23_E2E_CHECK(host.PushCmd(twStop)); // receipt #10
+    P23_E2E_CHECK(host.PushCmd(twStop)); // receipt #11
 
     // Unsupported presentation ops MUST fail closed with Failed + UnsupportedPlatform (NEVER Published/Ok).
     ScriptPresentationCmd maskPush{};
@@ -1303,7 +1755,7 @@ void RunTd026FailClosedDispatchTest() noexcept {
     maskPush.u32A = 1u;
     maskPush.targetLocalRef = 1u;
     maskPush.f2 = 0.0f;
-    P23_E2E_CHECK(host.PushCmd(maskPush)); // receipt #11
+    P23_E2E_CHECK(host.PushCmd(maskPush)); // receipt #12
 
     ScriptPresentationCmd spinePlay{};
     spinePlay.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
@@ -1312,28 +1764,28 @@ void RunTd026FailClosedDispatchTest() noexcept {
     spinePlay.keyB = 100u;
     spinePlay.f2 = 0.1f;
     spinePlay.flags = 1u;
-    P23_E2E_CHECK(host.PushCmd(spinePlay)); // receipt #12
+    P23_E2E_CHECK(host.PushCmd(spinePlay)); // receipt #13
 
     // Negative checks: clearing already-cleared material param & unbinding already-unbound UI slot -> Failed/NotFound.
-    P23_E2E_CHECK(host.PushCmd(matClear)); // receipt #13
-    P23_E2E_CHECK(host.PushCmd(uiUnbind)); // receipt #14
+    P23_E2E_CHECK(host.PushCmd(matClear)); // receipt #14
+    P23_E2E_CHECK(host.PushCmd(uiUnbind)); // receipt #15
 
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
 
     host.ResetQueues();
-    for (uint64_t r = 7u; r <= 14u; ++r) {
+    for (uint64_t r = 8u; r <= 15u; ++r) {
         P23_E2E_CHECK(host.PushQuery(r));
         P23_E2E_CHECK(host.PushAck(r));
     }
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
-    // Receipts #7..#10: Prefab + Tween Pause/Seek/Stop -> Published/Ok.
+    // Receipts #8..#11: Prefab + Tween Pause/Seek/Stop -> Published/Ok.
     for (uint32_t i = 0u; i < 4u; ++i) {
         P23_E2E_CHECK(host.queryFound[i]);
         P23_E2E_CHECK(host.queryResults[i].status == ReceiptStatus::Published);
         P23_E2E_CHECK(host.queryResults[i].errorCode == ContractError::Ok);
         P23_E2E_CHECK(host.queryResults[i].IsConsistent());
     }
-    // Receipts #11..#12: PresMaskPush & PresSpinePlayTrack -> Failed/UnsupportedPlatform!
+    // Receipts #12..#13: PresMaskPush & PresSpinePlayTrack -> Failed/UnsupportedPlatform!
     for (uint32_t i = 4u; i < 6u; ++i) {
         P23_E2E_CHECK(host.queryFound[i]);
         P23_E2E_CHECK(host.queryResults[i].status == ReceiptStatus::Failed);
@@ -1341,7 +1793,7 @@ void RunTd026FailClosedDispatchTest() noexcept {
         P23_E2E_CHECK(!host.queryResults[i].resultHandle.IsValid());
         P23_E2E_CHECK(host.queryResults[i].IsConsistent());
     }
-    // Receipts #13..#14: duplicate MaterialClearParam & UiUnbind -> Failed/NotFound!
+    // Receipts #14..#15: duplicate MaterialClearParam & UiUnbind -> Failed/NotFound!
     for (uint32_t i = 6u; i < 8u; ++i) {
         P23_E2E_CHECK(host.queryFound[i]);
         P23_E2E_CHECK(host.queryResults[i].status == ReceiptStatus::Failed);
@@ -1349,6 +1801,146 @@ void RunTd026FailClosedDispatchTest() noexcept {
         P23_E2E_CHECK(!host.queryResults[i].resultHandle.IsValid());
         P23_E2E_CHECK(host.queryResults[i].IsConsistent());
     }
+
+    // Same local reference and component key in a later batch, different entity.
+    // Retry a rejected out-of-range value, then rebind without losing the tint.
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(503u)));
+    P23_E2E_CHECK(host.PushCmd(sprite));
+    matSet.keyA = 0u; // The script bridge supplies only u32A for the slot.
+    ScriptPresentationCmd invalidTint = matSet;
+    invalidTint.f3 = 2.0f;
+    P23_E2E_CHECK(host.PushCmd(invalidTint));
+    P23_E2E_CHECK(host.PushCmd(matSet));
+    P23_E2E_CHECK(host.PushCmd(sprite));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    host.ResetQueues();
+    for (uint64_t r = 16u; r <= 20u; ++r) {
+        P23_E2E_CHECK(host.PushQuery(r));
+        P23_E2E_CHECK(host.PushAck(r));
+    }
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        P23_E2E_CHECK(host.queryFound[i]);
+        P23_E2E_CHECK(host.queryResults[i].IsConsistent());
+        P23_E2E_CHECK(host.queryResults[i].status == (i == 2u ? ReceiptStatus::Failed : ReceiptStatus::Published));
+        P23_E2E_CHECK(host.queryResults[i].errorCode == (i == 2u ? ContractError::InvalidArgument : ContractError::Ok));
+    }
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    nova::runtime2d::PresentationSpriteSnapshot snapshot{};
+    P23_E2E_CHECK(app.InspectPresentationSprite(1u, 501u, 7u, snapshot));
+    P23_E2E_CHECK(snapshot.colorRgba == UINT32_C(0xffffffff));
+    P23_E2E_CHECK(app.InspectPresentationSprite(1u, 503u, 7u, snapshot));
+    P23_E2E_CHECK(snapshot.colorRgba == UINT32_C(0xff4080ff));
+#endif
+
+    // The script bridge only supplies a batch-local entity. Force a real
+    // render between bind and unbind, then inspect the sampled texture.
+    uiBind.assetGuid = 0u;
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(504u))); // #21
+    P23_E2E_CHECK(host.PushCmd(sprite));             // #22
+    P23_E2E_CHECK(host.PushCmd(uiBind));             // #23
+    ScriptPresentationCmd missing = uiBind;
+    missing.keyA = 500u;
+    missing.keyB = 600u;
+    P23_E2E_CHECK(host.PushCmd(missing));            // #24, unmounted
+    ScriptPresentationCmd stale = uiUnbind;
+    ++stale.u32B;
+    P23_E2E_CHECK(host.PushCmd(stale));              // #25, wrong table generation
+    ScriptPresentationCmd wrongSlot = uiUnbind;
+    wrongSlot.keyB = static_cast<uint32_t>(lease.slotKey);
+    P23_E2E_CHECK(host.PushCmd(wrongSlot));          // #26, matching low bits only
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    host.ResetQueues();
+    (void)device->WaitIdle();
+    P23_E2E_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+    P23_E2E_CHECK(RuntimeUiImageWasDrawn(app, lease, kProjectSpriteTexGuid));
+    P23_E2E_CHECK(QueryRuntimePresentationTelemetry(app).uiSlotDrawsLastFrame == 1u);
+
+    host.ResetQueues();
+    for (uint64_t r = 21u; r <= 26u; ++r) {
+        P23_E2E_CHECK(host.PushQuery(r));
+        P23_E2E_CHECK(host.PushAck(r));
+    }
+    P23_E2E_CHECK(host.PushCmd(uiUnbind));            // #27
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        P23_E2E_CHECK(host.queryFound[i] && host.queryResults[i].IsConsistent());
+        P23_E2E_CHECK(host.queryResults[i].status == (i < 3u ? ReceiptStatus::Published : ReceiptStatus::Failed));
+        const auto error = i < 3u ? ContractError::Ok : (i == 4u ? ContractError::StaleLease : ContractError::NotFound);
+        P23_E2E_CHECK(host.queryResults[i].errorCode == error);
+    }
+    host.ResetQueues();
+    (void)device->WaitIdle();
+    P23_E2E_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+    P23_E2E_CHECK(!RuntimeUiImageWasDrawn(app, lease, kProjectSpriteTexGuid));
+    P23_E2E_CHECK(QueryRuntimePresentationTelemetry(app).uiSlotDrawsLastFrame == 0u);
+    P23_E2E_CHECK(CloseRuntimeUiPresentationDocument(app, 1u).IsOk());
+    const auto remounted = MountRuntimeUiImageSlot(app, 1u, windowId, slotKey, imageSlot);
+    P23_E2E_CHECK(remounted.IsOk() && remounted.Value().windowLeaseId != lease.windowLeaseId);
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(uiUnbind));            // #28, old document lease
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    host.ResetQueues();
+    for (uint64_t r = 27u; r <= 28u; ++r) {
+        P23_E2E_CHECK(host.PushQuery(r));
+        P23_E2E_CHECK(host.PushAck(r));
+    }
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    P23_E2E_CHECK(host.queryFound[0] && host.queryResults[0].status == ReceiptStatus::Published);
+    P23_E2E_CHECK(host.queryFound[1] && host.queryResults[1].status == ReceiptStatus::Failed);
+    P23_E2E_CHECK(host.queryResults[1].errorCode == ContractError::StaleLease);
+    P23_E2E_CHECK(CloseRuntimeUiPresentationDocument(app, 1u).IsOk());
+
+    // A new document using the same view, source, and physical texture
+    // cannot report a draw from the previous document before its first frame.
+    const auto oldImage = MountRuntimeUiImageSlot(app, 1u, windowId, slotKey, imageSlot);
+    P23_E2E_CHECK(oldImage.IsOk());
+    if (!oldImage) return;
+    uiBind.keyA = oldImage.Value().windowLeaseId;
+    uiBind.u32B = oldImage.Value().bindingGeneration;
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(505u)));
+    P23_E2E_CHECK(host.PushCmd(sprite));
+    P23_E2E_CHECK(host.PushCmd(uiBind));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    P23_E2E_CHECK(RuntimeUiImageWasDrawn(app, oldImage.Value(), kProjectSpriteTexGuid));
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    // Even a successful rebind of the same texture in the same document
+    // cannot inherit the previous frame if extraction fails before publish.
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(507u)));
+    P23_E2E_CHECK(host.PushCmd(sprite));
+    P23_E2E_CHECK(host.PushCmd(uiBind));
+    const uint64_t priorFrame = app.PresentFrameId();
+    app.SetExtractFaultForTest(true);
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsErr());
+    P23_E2E_CHECK(app.PresentFrameId() == priorFrame);
+    P23_E2E_CHECK(!RuntimeUiImageWasDrawn(app, oldImage.Value(), kProjectSpriteTexGuid));
+    host.ResetQueues();
+    app.ClearLastError();
+    (void)device->WaitIdle();
+    P23_E2E_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+    P23_E2E_CHECK(RuntimeUiImageWasDrawn(app, oldImage.Value(), kProjectSpriteTexGuid));
+#endif
+    P23_E2E_CHECK(CloseRuntimeUiPresentationDocument(app, 1u).IsOk());
+    const auto replacement = MountRuntimeUiImageSlot(app, 1u, windowId, slotKey, imageSlot);
+    P23_E2E_CHECK(replacement.IsOk());
+    if (!replacement) return;
+    P23_E2E_CHECK(replacement.Value().windowLeaseId != oldImage.Value().windowLeaseId);
+    P23_E2E_CHECK(!RuntimeUiImageWasDrawn(app, replacement.Value(), kProjectSpriteTexGuid));
+    P23_E2E_CHECK(!RuntimeUiImageWasDrawn(app, oldImage.Value(), kProjectSpriteTexGuid));
+    uiBind.keyA = replacement.Value().windowLeaseId;
+    uiBind.u32B = replacement.Value().bindingGeneration;
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(506u)));
+    P23_E2E_CHECK(host.PushCmd(sprite));
+    P23_E2E_CHECK(host.PushCmd(uiBind));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    P23_E2E_CHECK(RuntimeUiImageWasDrawn(app, replacement.Value(), kProjectSpriteTexGuid));
+    P23_E2E_CHECK(!RuntimeUiImageWasDrawn(app, oldImage.Value(), kProjectSpriteTexGuid));
+    P23_E2E_CHECK(CloseRuntimeUiPresentationDocument(app, 1u).IsOk());
 
     app.Shutdown();
     P23_E2E_CHECK(!app.IsInitialized());
@@ -1432,10 +2024,19 @@ void RunTd027ReceiptSaturationTest() noexcept {
     ScriptPresentationCmd cmd65{};
     cmd65.opcode = ScriptUnifiedOpCode::PresQualityRequestTier;
     cmd65.u32C = 1u;
+    const auto full = QueryRuntimePresentationTelemetry(app);
     P23_E2E_CHECK(host.PushCmd(cmd65));
     P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
     tel = QueryRuntimePresentationTelemetry(app);
     P23_E2E_CHECK(tel.activeReceipts == 64u);
+    P23_E2E_CHECK(tel.receiptOverflowRejected == full.receiptOverflowRejected + 1u);
+    P23_E2E_CHECK(tel.qualityCurrentTier == full.qualityCurrentTier);
+    host.ResetQueues();
+    P23_E2E_CHECK(host.PushCmd(MakePrefabCmd(5001u)));
+    P23_E2E_CHECK(StepFixedIdle(app, *device).IsOk());
+    tel = QueryRuntimePresentationTelemetry(app);
+    P23_E2E_CHECK(tel.presentationSceneNodeCount == full.presentationSceneNodeCount);
+    P23_E2E_CHECK(tel.receiptOverflowRejected == full.receiptOverflowRejected + 2u);
 
     host.ResetQueues();
     P23_E2E_CHECK(host.PushQuery(1u));
@@ -1603,6 +2204,42 @@ void RunTd030MultiWindowAndDeferredHitTest() noexcept {
     P23_E2E_CHECK(tel.uiSlotDrawsLastFrame == 2u);
     P23_E2E_CHECK(app.PresentFrameId() == frameIdBeforeFault + 1u);
 
+    // A void RmlUi OnRender callback cannot return an error to the outer stack. Exercise
+    // a real slot-draw overflow after valid slot draws, including the two existing windows.
+    constexpr char kStart[] = "<rml><head><title>Budget</title></head><body>";
+    constexpr char kView[] =
+        "<nova-view view-key=\"preview\" input-mode=\"box\" "
+        "style=\"display:block;position:absolute;width:32px;height:32px;pointer-events:auto;\"/>";
+    constexpr char kEnd[] = "</body></rml>";
+    constexpr size_t kCopies = 129u;
+    char many[sizeof(kStart) - 1u + (sizeof(kView) - 1u) * kCopies + sizeof(kEnd)]{};
+    memcpy(many, kStart, sizeof(kStart) - 1u);
+    size_t at = sizeof(kStart) - 1u;
+    for (size_t i = 0u; i < kCopies; ++i) {
+        memcpy(many + at, kView, sizeof(kView) - 1u);
+        at += sizeof(kView) - 1u;
+    }
+    memcpy(many + at, kEnd, sizeof(kEnd));
+    P23_E2E_CHECK(MountRuntimeUiPresentationDocumentForWindow(
+        app, 3u, "budget_win", Span<const UiSlotMountDesc>(&charSlot, 1u)).IsOk());
+    P23_E2E_CHECK(app.PushUiWindow("budget_win", StringView(many), UiLayerMode::Overlay).IsOk());
+    (void)device2->WaitIdle();
+    const uint64_t beforeSlotFailure = device2->LastSubmittedToken().value;
+    const auto overflow = app.RenderFrame();
+    P23_E2E_CHECK(overflow.Code() == ErrorCode::OutOfCapacity);
+    P23_E2E_CHECK(app.LastFrameResult().code == RuntimeFrameResultCode::Failed);
+    P23_E2E_CHECK(!app.LastSubmissionToken().IsValid());
+    P23_E2E_CHECK(device2->LastSubmittedToken().value == beforeSlotFailure);
+    P23_E2E_CHECK(app.PresentFrameId() == frameIdBeforeFault + 1u);
+    P23_E2E_CHECK(QueryRuntimePresentationTelemetry(app).uiNovaViewRenderCallbacks == cbBeforeFault + 2u);
+    app.ClearLastError();
+    P23_E2E_CHECK(app.PopUiWindow().IsOk());
+    P23_E2E_CHECK(CloseRuntimeUiPresentationDocument(app, 3u, 0u).IsOk());
+    (void)device2->WaitIdle();
+    P23_E2E_CHECK(app.RenderFrame().IsOk());
+    P23_E2E_CHECK(app.PresentFrameId() == frameIdBeforeFault + 2u);
+    P23_E2E_CHECK(QueryRuntimePresentationTelemetry(app).uiSlotDrawsLastFrame == 2u);
+
     // Close both documents and complete GPU retire fence -> leases return to 0.
     P23_E2E_CHECK(CloseRuntimeUiPresentationDocument(app, 1u, 10u).IsOk());
     P23_E2E_CHECK(CloseRuntimeUiPresentationDocument(app, 2u, 10u).IsOk());
@@ -1623,6 +2260,10 @@ void RunTd030MultiWindowAndDeferredHitTest() noexcept {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc != 1 && argc != 3 && argc != 5 && argc != 7) {
+        puts("Expected zero to three catalog/payload pairs.");
+        return 2;
+    }
     HeapAllocator heapAlloc;
     AllocatorContext alloc = heapAlloc.Context();
 
@@ -1686,10 +2327,15 @@ int main(int argc, char** argv) {
     Array<uint8_t> popCat(alloc);
     Array<uint8_t> popPayload(alloc);
     bool loadedExternalFourNode = false;
-    if (argc >= 3 && ReadWholeFile(argv[1], alloc, popCat) && ReadWholeFile(argv[2], alloc, popPayload)) {
-        loadedExternalFourNode = true;
-    } else {
+    if (argc == 1) {
         P23_E2E_CHECK(BuildFallbackNrg1Npac(alloc, kProjectSpriteTexGuid, popCat, popPayload));
+    } else {
+        loadedExternalFourNode = ReadWholeFile(argv[1], alloc, popCat) && ReadWholeFile(argv[2], alloc, popPayload);
+        if (!loadedExternalFourNode) {
+            puts("FAIL supplied catalog or payload missing");
+            app.Shutdown();
+            return 1;
+        }
     }
 
     PresentationMountOptions popOpts{};
@@ -2017,7 +2663,28 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     RunTd024VfxPlanLeaseTest(popCat.AsSpan(), popPayload.AsSpan(), scriptHost.hasFourNodeEffect);
     RunTd028VfxIdentityAndReclamationTest(popCat.AsSpan(), popPayload.AsSpan(), scriptHost.hasFourNodeEffect);
+    if (scriptHost.hasFourNodeEffect) {
+        RunAttachedVfxTest(popCat.AsSpan(), popPayload.AsSpan(), AnchorCase::Moving);
+        RunAttachedVfxTest(popCat.AsSpan(), popPayload.AsSpan(), AnchorCase::FirstFrameDebt);
+        RunAttachedVfxTest(popCat.AsSpan(), popPayload.AsSpan(), AnchorCase::Overload);
+        RunAttachedVfxTest(popCat.AsSpan(), popPayload.AsSpan(), AnchorCase::DenseRefusal);
+    }
+    if (scriptHost.hasFourNodeEffect) RunTd024RetainedCpuVfxTest(popCat.AsSpan(), popPayload.AsSpan());
     RunTd029UiParticleTimingTest(popCat.AsSpan(), popPayload.AsSpan(), scriptHost.hasFourNodeEffect);
+    if (argc >= 5) {
+        Array<uint8_t> mixedCat(alloc);
+        Array<uint8_t> mixedPayload(alloc);
+        P23_E2E_CHECK(ReadWholeFile(argv[3], alloc, mixedCat) && ReadWholeFile(argv[4], alloc, mixedPayload));
+        RunTd029UiParticleTimingTest(mixedCat.AsSpan(), mixedPayload.AsSpan(), true, kSixtyHzEffectGuid);
+        RunTd029MixedStepTest(mixedCat.AsSpan(), mixedPayload.AsSpan());
+    }
+    if (argc == 7) {
+        Array<uint8_t> debtCat(alloc);
+        Array<uint8_t> debtPayload(alloc);
+        const bool loaded = ReadWholeFile(argv[5], alloc, debtCat) && ReadWholeFile(argv[6], alloc, debtPayload);
+        P23_E2E_CHECK(loaded);
+        if (loaded) RunAttachedVfxTest(debtCat.AsSpan(), debtPayload.AsSpan(), AnchorCase::LongDebt);
+    }
     RunTd026FailClosedDispatchTest();
     RunTd027ReceiptSaturationTest();
     RunTd030MultiWindowAndDeferredHitTest();
@@ -2029,10 +2696,10 @@ int main(int argc, char** argv) {
     P23_E2E_CHECK(heapAlloc.ActiveBytes() == 0u);
 
     if (g_failures == 0) {
-        printf("PASS nova_p23_live_runtime_e2e (4node=%d nef1=%u vfxQuads=%u spriteSegs=%u novaViewCb=%u qWin=%u/%u leaks=%zu)\n",
+        printf("PASS nova_p23_live_runtime_e2e (4node=%d nef1=%u vfxQuads=%u spriteSegs=%u novaViewCb=%u qWin=%u/%u leaks=%llu)\n",
                scriptHost.hasFourNodeEffect ? 1 : 0, tel.decodedNef1Count, tel.extractedCpuVfxQuads,
                tel.extractedSpriteSegments, tel.uiNovaViewRenderCallbacks, tel.qualityGpuUnavailableWindows,
-               tel.qualityEvaluatedWindows, heapAlloc.ActiveBytes());
+               tel.qualityEvaluatedWindows, static_cast<unsigned long long>(heapAlloc.ActiveBytes()));
         return 0;
     }
     printf("FAIL nova_p23_live_runtime_e2e (%d failures)\n", g_failures);

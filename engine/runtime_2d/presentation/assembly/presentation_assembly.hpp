@@ -331,6 +331,10 @@ struct ComputeDrawConsumptionEvidence {
                                                         uint32_t viewportId = 0u,
                                                         uint32_t deviceGeneration = 0u) noexcept;
 
+[[nodiscard]] Result<EffectResolvedPlan> ResolveEffectPlan(const PresentationProfileConfig& profile,
+                                                              EffectExecutionMode mode, bool hasDependencyGroup,
+                                                              bool hasAnalyticPlan) noexcept;
+
 // P23 formal presentation assembly coordinator (common subset: explicit empty catalog, NPAC v1 validation,
 // TD-019 per-material pipeline registry, V17 batch/fact-commit separation, and ForceGpu rejection while Compute off).
 class PresentationAssemblySession {
@@ -393,6 +397,14 @@ public:
     // Presentation-side idempotent consumption of committed facts (repaints / retries never duplicate facts).
     [[nodiscard]] uint32_t ConsumePendingPresentationFacts(bool displayPoolFull = false) noexcept;
 
+    // Call only after atomic world replacement. Tick ordering and unpublished facts
+    // belong to one world. Mounted resources, counters and session digest survive.
+    void ResetWorldTimeline() noexcept {
+        m_pendingFacts.Clear();
+        m_lastCommittedTick = 0u;
+        m_lastConsumedTick = 0u;
+    }
+
     [[nodiscard]] uint64_t HeadlessLogicFingerprint() const noexcept { return m_logicFingerprint; }
     [[nodiscard]] uint64_t CommittedStepCount() const noexcept { return m_committedSteps; }
     [[nodiscard]] uint64_t LastCommittedTick() const noexcept { return m_lastCommittedTick; }
@@ -404,6 +416,11 @@ public:
     [[nodiscard]] const MaterialPipelineRegistry& Materials() const noexcept { return m_materials; }
 
 private:
+    friend struct StagedCatalogCandidate;
+    // Owner-thread commit. The isolated session has already mounted one complete candidate
+    // with the same allocator. Keep this session's material registry and fact timeline.
+    void PublishPreparedCatalog(PresentationAssemblySession&& prepared) noexcept;
+
     AllocatorContext m_allocator{};
     PresentationProfileConfig m_config{};
     MaterialPipelineRegistry m_materials{};

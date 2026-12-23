@@ -298,6 +298,20 @@ bool Run(AllocatorContext allocator) {
         const InstanceHandle h = instRes.Value();
         auto c1 = typedSession.Call(h, kDaScriptClick, 2, &diag);
         CHECK(c1.IsOk() && c1.Value() == 20 && Has(typedSession, h, kScore, 20));
+        const auto* oldTyped = typedSession.ActiveSchema(kTypedProg);
+        CHECK(oldTyped && oldTyped->Find(kScore) &&
+              HasFlag(oldTyped->Find(kScore)->flags, PropertyFlags::Readable));
+
+        // Each declared field matches, but V1 omits the frozen V2 combo.
+        // Preflight must reject this subset before pending state exists.
+        const DaScriptSource incomplete[] = {
+            {kTypedProg, kTypedGuid, "res://typed_incomplete.das", kTypedV1, &dbV2Ok}};
+        DaScriptReloadFactory missingField(allocator, typedSession, {incomplete, 1});
+        CHECK(typedSession.PreparePrograms({&kTypedProg, 1}, missingField.Factory(), &diag).Code() ==
+              ErrorCode::IncompatibleContent);
+        CHECK(diag.phase == ReloadPhase::Prepare && diag.fieldId == kComboId &&
+              typedSession.ActiveSchema(kTypedProg) == oldTyped && typedSession.PreparedProgramCount() == 0 &&
+              Has(typedSession, h, kScore, 20));
 
         // 1) Reject i32->u32 exactTypeGuid mismatch (same VariantType::Int64) during Migration.
         const DaScriptSource srcBadExact[] = {{kTypedProg, kTypedGuid, "res://typed_u32.das", kTypedBadExact, &dbBadExact}};

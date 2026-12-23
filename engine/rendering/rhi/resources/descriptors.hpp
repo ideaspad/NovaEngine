@@ -34,6 +34,10 @@ struct TextureDesc {
     u32 arrayLayers = 1;
     u32 sampleCount = 1;
     TextureUsage usage = TextureUsage::Sampled;
+    // Optional native allocation hint. Does not clear content, change pass semantics,
+    // or participate in logical view compatibility.
+    bool hasOptimizedClearColor = false;
+    ColorF optimizedClearColor{};
 };
 
 struct NormalizedTextureDesc {

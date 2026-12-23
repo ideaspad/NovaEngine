@@ -11,6 +11,13 @@ inline constexpr uint32_t kMaxBindings = 256;
 enum class ActionValueType : uint8_t { Button, Axis1D, Axis2D, Pointer };
 enum class AggregateMode : uint8_t { MaxMagnitude, SumClamp, LastChanged };
 enum class Deadzone : uint8_t { Radial, Axial };
+// Logical pointer channels. Raw pointer codes are supplied by the host independently.
+// Hover supplies a position, held means a game-surface button is pressed. Wheel Y
+// contributes to Axis1D for one step. Touch slots are ordered by active pointer ID.
+inline constexpr uint32_t kMouseHoverAndButtons = ControlCode(PhysicalKey::MouseHover);
+inline constexpr uint32_t kMouseWheelY = ControlCode(PhysicalKey::MouseWheel);
+inline constexpr uint32_t kTouchSlotBase = ControlCode(PhysicalKey::TouchPrimary);
+inline constexpr uint32_t kTouchSlotCount = 10u;
 struct ActionDef {
     ActionId actionId = 0;
     ActionValueType type = ActionValueType::Button;
@@ -40,6 +47,16 @@ struct InputBinding {
     Calibration calibration{};
     uint8_t requiredModifiers = kModNone;
 };
+[[nodiscard]] constexpr bool IsTouchSlot(const InputBinding& b) noexcept {
+    return b.device == DeviceKind::Touch && b.primaryCode >= kTouchSlotBase &&
+           b.primaryCode < kTouchSlotBase + kTouchSlotCount;
+}
+[[nodiscard]] constexpr bool IsMouseHover(const InputBinding& b) noexcept {
+    return b.device == DeviceKind::Mouse && b.primaryCode == kMouseHoverAndButtons;
+}
+[[nodiscard]] constexpr bool IsMouseWheelY(const InputBinding& b) noexcept {
+    return b.device == DeviceKind::Mouse && b.primaryCode == kMouseWheelY;
+}
 struct BindingOverride {
     BindingId stableBindingId = 0;
     uint32_t code = 0;

@@ -120,7 +120,7 @@ def main() -> int:
     steps: list[dict[str, object]] = []
 
     # Step 1 & 2: Standalone header compilation checks (CPP_STYLE.md §2.2).
-    for header_name in ("metal_compute_contract.hpp", "metal_enhancement_policy.hpp"):
+    for header_name in ("metal_compute_contract.hpp", "metal_compute_draw.hpp", "metal_enhancement_policy.hpp"):
         stub_cpp = out_dir / f"standalone_{header_name.replace('.hpp', '')}.cpp"
         stub_obj = out_dir / f"standalone_{header_name.replace('.hpp', '')}.obj"
         stub_cpp.write_text(f'#include "{header_name}"\nint StandaloneHeaderOk_{header_name.replace(".hpp", "")}() noexcept {{ return 0; }}\n', encoding="utf-8")

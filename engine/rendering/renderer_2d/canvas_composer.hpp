@@ -12,7 +12,6 @@
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
 #include "sequence/fixed_array.hpp"
-#include "world/world.hpp"
 
 namespace nova::render {
 
@@ -46,7 +45,7 @@ struct CanvasEntry2D {
 
 // Game-agnostic world-to-screen coordinate projection for any caller-drawn overlay anchor.
 struct WorldAnchorProjection2D {
-    EntityUUID targetEntity{};
+    SpriteIdentity2D targetEntity{};
     Vec2 worldAnchor{};
     Vec2 screenAnchor{};
     Vec2 designAnchor{};
@@ -137,15 +136,6 @@ public:
 
     // Returns registered canvas IDs sorted by (canvasOrder, creationOrder).
     [[nodiscard]] Result<uint32_t> CollectOrderedCanvasIds(Span<uint16_t> outIds) const noexcept;
-
-    // CAN-02: Generic world entity anchor projection through Camera2DSystem::WorldToScreen2D.
-    // Destroyed / hidden entities are cleanly marked hidden (visible = false). Caller draws any marker.
-    [[nodiscard]] static Result<void> ProjectEntityAnchor(const SceneWorld& world, EntityHandle target,
-                                                          Vec2 worldOffset, bool entityVisible,
-                                                          const camera::Camera2DSystem& cameraSystem,
-                                                          const camera::SnapshotToken& token,
-                                                          camera::CameraSample sample,
-                                                          WorldAnchorProjection2D& out) noexcept;
 
     // CAN-03: Offscreen RenderTarget lifecycle, rebuild guard, and resolution/DPR-aware compositing.
     [[nodiscard]] Result<uint64_t> CreateOffscreenTarget(rhi::IDevice& device, uint16_t slotId,

@@ -18,6 +18,12 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 RENDERER2D_ROOT = Path(__file__).resolve().parent
 DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/TASK-009-08/renderer2d")
 
@@ -25,7 +31,7 @@ REQUIRED_CASES = {
     f"{prefix}-{i:02d}"
     for prefix, count in (("DRAW", 6), ("CAN", 4), ("BATCH", 9), ("G09", 6))
     for i in range(1, count + 1)
-} | {"C10-01 frames", "C10-01 graph"}
+} | {"C10-01 frames", "C10-01 graph", "C10-01 offscreen"}
 
 FORBIDDEN_LIB_PATTERN = re.compile(
     r"(?:^|[^A-Za-z0-9_])(lib)?(user32|gdi32|shell32|ole32|oleaut32|comdlg32|winspool|vulkan|opengl32|glu32|"
@@ -192,7 +198,12 @@ def source_include_scan() -> list[str]:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), 1):
-            if re.match(r"\s*#\s*include\b", line) and FORBIDDEN_INCLUDE_PATTERN.search(line):
+            if not re.match(r"\s*#\s*include\b", line):
+                continue
+            direct_scene = "tests" not in path.parts and re.search(
+                r'["</](?:world|hierarchy|scene|scene_extract)/|["<]scene_extract\.hpp', line.replace("\\", "/")
+            )
+            if direct_scene or FORBIDDEN_INCLUDE_PATTERN.search(line):
                 problems.append(f"{path.relative_to(REPO_ROOT).as_posix()}:{number}: {line.strip()}")
     return problems
 
@@ -252,6 +263,7 @@ def main(argv=None) -> int:
                 "engine/kernel/core",
                 "engine/kernel/jobs",
                 "engine/scene",
+                "engine/runtime_2d/scene_extract",
                 "engine/camera/2d",
                 "engine/rendering/rhi",
                 "engine/rendering",
@@ -263,6 +275,7 @@ def main(argv=None) -> int:
         ]
         dep_sources = [
             "engine/foundation/nova_foundation.cpp",
+            "engine/runtime_2d/scene_extract/scene_extract.cpp",
             "engine/scene/world/entity.cpp",
             "engine/scene/world/world.cpp",
             "engine/scene/world/world_sync.cpp",
@@ -369,7 +382,7 @@ def main(argv=None) -> int:
         wasm_map = wasm_dir / f"{binary}.map"
         wasm_text_map = wasm_map.read_text(encoding="utf-8", errors="replace") if wasm_map.is_file() else ""
         js_text = wasm_js.read_text(encoding="utf-8", errors="replace") if wasm_js.is_file() else ""
-        wasm_offending = [m.group(0) for m in FORBIDDEN_LIB_PATTERN.finditer(wasm_text_map + "\n" + js_text)]
+        wasm_offending = [m.group(0) for m in FORBIDDEN_LIB_PATTERN.finditer(wasm_link_names(wasm_text_map) + "\n" + js_text)]
         purity["wasm"][binary] = {
             "map_bytes": len(wasm_text_map),
             "js_bytes": len(js_text),
@@ -391,7 +404,6 @@ def main(argv=None) -> int:
         REPO_ROOT / "engine" / "platform" / "core",
         REPO_ROOT / "engine" / "kernel" / "core",
         REPO_ROOT / "engine" / "kernel" / "jobs",
-        REPO_ROOT / "engine" / "scene",
         REPO_ROOT / "engine" / "camera" / "2d",
         REPO_ROOT / "engine" / "rendering" / "rhi",
         REPO_ROOT / "engine" / "rendering",

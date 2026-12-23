@@ -22,6 +22,12 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 BAKER = ROOT / "tools/asset_baker/baker.py"
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-asset-stress"
 
@@ -245,7 +251,7 @@ def build_config(out: Path, name: str, sanitizer: str, env: dict) -> dict:
     # Verify link maps and static library symbols.
     for target in ("asset_stress_runtime", "asset_stress_cook_reader"):
         map_text = (bdir / f"{target}.map").read_text(encoding="utf-8", errors="replace")
-        hit = FORBIDDEN_LINK.search(map_text)
+        hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
         require(hit is None, f"{name} {target}.map forbidden dependency: {hit.group(0) if hit else ''}")
 
     for lib_rel in ("asset/libnova_asset.a", "asset_cook/libnova_cook_reader.a"):

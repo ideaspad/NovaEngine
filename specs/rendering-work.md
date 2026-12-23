@@ -12,6 +12,8 @@
 
 ## 2. 当前登记
 
+2026-12-20 的共享文件与设备接管见 §4 的 H20-1220。仅在本批所需的重叠范围内交接，原成果继续保留。
+
 2026-12-17 16:31 +08 接力组已停止源码写入，交回复核。原批次的锁记录按历史状态保留，不能据此认定原持有人已经退出或仍在写入。接续差异见 §4 的 B-1217-R。
 
 此表是 RFC-0012 的 WP、G、N **人工登记入口**。`board.py`、`work_plan.py` 只处理旧阶段的任务与子项，不读取下列锁与依赖。不要为新派工重开 C 组、覆盖历史结果或改 45 / 461 分母。G00、G01 已完成文档，出处见[交接](../docs/HANDOFF.md)。下表保留原批次负责人，接续状态及交回范围见 §4。
@@ -206,3 +208,9 @@
 
 - **本批只读诊断、验证与合规池（零仓内源码写权）**：`r2-gate-1..8`（Gate A 根因、链接图归因、基线审计与专项实测）、`r2-suite-1..8`（全仓分片回归）、`r2-ops-1..4/7/8`（ADR-0012/Shipping 符号、依赖图/头闭合、安全与 64 KiB 栈、验收矩阵跟踪、文档/卫生守护、N00/N02 只读预备）、`r2-ops-5/6`（仅写仓外 `$env:TEMP\nova-g16-acceptance-game`）、`verify-wp01`/`verify-g02-g03`/`verify-g08-g10`/`verify-g11-wp09`/`verify-runtime`/`env-gate`/`e2e-chrome-runner`/`wave-merge-helper`。
 - **P0 Gate A 清障与停写交接（2026-12-17 19:50 +08，`#732` Option A）**：原 3 项 Gate A 阻断项（Chrome 连续第 4 帧 3-slot 阻塞、关停 `1 live resource` 泄漏、Tier A Brotli 超 `+10%` 相对基线）已全部根因修复，**0 改动 `ci/perf_baseline.json`**。**官方单快照 Gate A 100% PASS（`#712`）**：根目录 `C:\Users\admin\AppData\Local\Temp\nova-r2-gate-a-abba6179`，单快照 `0903bd85eb3231d11f1a9f62820b18c7a62e2fe707f8f825e5cc6d256538c65f`（`1,432` 文件，`post_run_clean=True`、`post_run_drift=[]`），`CTest 30/30`、Python 单测 `222/222`（`scripts 83`、`project_builder 50`、`final-review 55` `uncategorized=0`、`ci 34`）、`perf_regression_gate --self-test 14/14`、Chrome RTX 3060 Ti `wasm_budget_2d` Tier A `wasm_br=357,284 B <= 357,852 B` / `first_br=372,710 B <= 385,869 B`、Tier B `874,322 B` / `934,882 B`（`totalHits=0`、`shutdownAllClean=True`）、`check02_asset_evict` `679,495` 项 0 超调/0 泄漏、**`perf_regression_gate --require-all-suites 14/14 PASS`**。Wave 1–3 + G15（`WP-01..WP-13`、`G02..G15`、`E01..E08`）及全 8/8 套件分片（55 套件）均已 `VERIFIED PASS`；Pass-4 合规全绿（`#724` STL/Shipping `612` 文件 `0` 违规 + Gate A `.map`/24 制品 `0` 泄漏、`#725` 28 模块 `168/168` 公共头 `-Werror`、`#685` `0` 个 `>4,096 B` 栈帧、`#577` MSVC 19.44 `/W4 /WX` `107/107` Dev + `102/102` Ship、`#723`/`#733` `RENDERING_ACCEPTANCE.md` 签收总表）。**全部 `B-1217-R2` 源码写锁已释放（`Done`/`Released`），未触碰外部 `codex/lead` 预约**；**`G16` 按用户 Option A 暂停在 `Ready`**：仓外 `%TEMP%\nova-g16-acceptance-game` 已产出 3/3 签名包（`#726`），实机 Chrome 暴露并已修复点号 `gameId` 为 `nova_g16_starfall_survivor`（`#729`–`#731`），下轮单步续跑重导出 + C01–C11 Chrome E2E + `tests/final-review/verify.py --tier release --gate-mode engineering`（命令见[当前交接](../docs/HANDOFF.md)）。历史 45/461 分母、历史 `evidence.md`、`product_release_gate = BLOCKED` 与 N00–N04 锁保持不变。
+
+### 批次 `H20-1220` · 运行时集成与分端复测
+
+项目负责人于 2026-12-20 明确同意接管本批所需的重叠路径及设备，要求保留原有成果。集成负责人 `high20-lead` 核对基线 `d7763f495ea87434845003927f070480297e0ec8` 及本机登记后，按用户授权接续原 `integrator` 保留的 `specs/rendering-work.md`、`docs/HANDOFF.md`、`CHANGELOG.md`、`docs/engineering/PRODUCTION_READINESS.md`。2026-12-17 的占用行保留作历史查阅，协作脚本仍按原表列出保守锁。新交接以本段与本机 `C22-1220-runtime` 为准，不再平行领取上述四条路径。
+
+[本批矩阵](maturity-work.md)登记 20 位子任务负责人和集成负责人。具体路径以本机任务记录为准，R32 后续重叠区分单转移。GPU-01 由集成组排期，Redmi 调度自 `N04-1220-device` 开始，设备和编译窗口均串行交回。现有 P23、P24 持续验证，P25 受缺少平台及独立产品证据阻塞。G16、N01 至 N04、WP-14 按实测版本、后端和制品分别计入[本批核查](../reports/maturity-audit.md)，既有工程分母和产品结论保持不变。

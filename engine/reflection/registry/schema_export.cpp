@@ -916,6 +916,24 @@ Result<void> ClassDB::CheckCompatibilityDetailed(const ClassDB& baseline,
                             baseType->typeGuid, baseProp->stableFieldId, static_cast<uint32_t>(pStep),
                             baseType->name.View(), baseProp->name.View(), "writable property lost Writable flag");
             }
+            if (HasFlag(baseProp->flags, PropertyFlags::Readable) &&
+                !HasFlag(curProp->flags, PropertyFlags::Readable)) {
+                return fail(CompatibilityIssue::Kind::PropertyReadableFlagLost, ErrorCode::IncompatibleContent,
+                            baseType->typeGuid, baseProp->stableFieldId, static_cast<uint32_t>(pStep),
+                            baseType->name.View(), baseProp->name.View(), "readable property lost Readable flag");
+            }
+            if (HasFlag(baseProp->flags, PropertyFlags::Animatable) &&
+                !HasFlag(curProp->flags, PropertyFlags::Animatable)) {
+                return fail(CompatibilityIssue::Kind::PropertyAnimatableFlagLost, ErrorCode::IncompatibleContent,
+                            baseType->typeGuid, baseProp->stableFieldId, static_cast<uint32_t>(pStep),
+                            baseType->name.View(), baseProp->name.View(), "animated property lost Animatable flag");
+            }
+            if (HasFlag(baseProp->flags, PropertyFlags::Replicated) &&
+                !HasFlag(curProp->flags, PropertyFlags::Replicated)) {
+                return fail(CompatibilityIssue::Kind::PropertyReplicatedFlagLost, ErrorCode::IncompatibleContent,
+                            baseType->typeGuid, baseProp->stableFieldId, static_cast<uint32_t>(pStep),
+                            baseType->name.View(), baseProp->name.View(), "replicated property lost Replicated flag");
+            }
         }
 
         // Tombstones: every baseline tombstoned stableFieldId must stay tombstoned and never be reused.

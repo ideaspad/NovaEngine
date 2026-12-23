@@ -15,11 +15,29 @@ set_target_properties(nova_ios_shell PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDA
 target_link_libraries(nova_ios_shell PRIVATE nova_runtime_2d nova_rhi_metal nova_ui
     "-framework UIKit" "-framework Foundation" "-framework CoreGraphics" "-framework CoreText"
     "-framework QuartzCore" "-framework Metal")
+if(NOVA_IOS_BURST_DIR)
+    if(NOT EXISTS "${NOVA_IOS_BURST_DIR}/ios_burst.inc"
+       OR NOT "${NOVA_IOS_BURST_REQUIRED}" MATCHES "^[01]$"
+       OR NOT "${NOVA_IOS_BURST_INDIRECT}" MATCHES "^[01]$")
+        message(FATAL_ERROR "Missing baked iPhoneOS compute bundle or profile flags")
+    endif()
+    target_include_directories(nova_ios_shell PRIVATE "${NOVA_IOS_BURST_DIR}")
+    target_compile_definitions(nova_ios_shell PRIVATE NOVA_IOS_BURST=1
+        NOVA_IOS_BURST_REQUIRED=${NOVA_IOS_BURST_REQUIRED}
+        NOVA_IOS_BURST_INDIRECT=${NOVA_IOS_BURST_INDIRECT})
+    target_link_libraries(nova_ios_shell PRIVATE nova_shader_runtime)
+    if(NOVA_IOS_DEVICE_ARENA AND NOT NOVA_NATIVE_PACKAGE_DIR)
+        target_compile_definitions(nova_ios_shell PRIVATE NOVA_IOS_BURST_QA=1)
+    endif()
+endif()
 if(NOT TARGET nova_native_package)
     return()
 endif()
 target_link_libraries(nova_ios_shell PRIVATE nova_native_package)
 target_compile_definitions(nova_ios_shell PRIVATE NOVA_NATIVE_PACKAGE=1)
+if(NOVA_IOS_DEVICE_ARENA AND NOT NOVA_NATIVE_PACKAGE_DIR)
+    target_compile_definitions(nova_ios_shell PRIVATE NOVA_IOS_ARENA_TICK=1)
+endif()
 if(NOT NOVA_IOS_TEMPLATE_DIR)
     return()
 endif()

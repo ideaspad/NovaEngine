@@ -7,6 +7,7 @@ class FailureCaptureBuffer;
 struct CrashMarkerRecord;
 struct PlatformExitEvidence;
 class DiagnosticsServer;
+class FrameProfiler;
 } // namespace nova::diag
 
 namespace nova::probe {
@@ -126,6 +127,7 @@ struct DiagnosticsSources {
     const diag::CrashMarkerRecord* crashMarker = nullptr;
     const diag::PlatformExitEvidence* exitEvidence = nullptr;
     const diag::DiagnosticsServer* metricsServer = nullptr;
+    const diag::FrameProfiler* frameProfiler = nullptr;
 };
 enum class CaptureSource : uint8_t {
     None = 0,
@@ -351,6 +353,8 @@ struct WorldSnapshotView {
     StringView lastHitElementId{};
     RuntimeStatsSnapshot stats{};
     Span<const ObservedEntity> entities{};
+    bool entitiesComplete = true;
+    bool inputAvailable = true;
 };
 
 // Generic runtime/world inspection provider (non-Shipping only).
@@ -376,6 +380,11 @@ public:
     Result<void> InjectInput(Request, Span<const Injection>) override;
     Result<uint64_t> CaptureFramePng(Request, unsigned = 720) override;
     Result<uint64_t> CaptureFrameGpu(Request, unsigned = 720) override;
+    // The runtime owner supplies the identity of an existing committed presentation.
+    // A second request can read that frame again. It must not allocate a new frame ID.
+    Result<uint64_t> CapturePresentedFrameGpu(Request, unsigned maxWidth, uint64_t presentedFrameId);
+    // Zero means no current presentation. Inspection itself must not advance the frame.
+    Result<String> InspectPresentedSceneJson(Request, uint64_t presentedFrameId);
     Result<Frame> CompleteFrame(Request ticket);
     Result<Frame> CompleteGpuFrame(Request ticket);
     Result<ReloadReport> HotReload(Request, uint64_t baseline, Span<const FileUpdate>) override;
@@ -388,7 +397,8 @@ private:
     struct State;
     Result<void> Rebuild(uint64_t);
     Error Check(Request, Capability);
-    Result<uint64_t> SubmitGpuLocked(Request, unsigned);
+    Result<String> InspectSceneImpl(Request, const uint64_t* presentedFrameId);
+    Result<uint64_t> SubmitGpuLocked(Request, unsigned, uint64_t presentedFrameId = 0);
     Result<Frame> CompleteGpuLocked(Request);
     uint64_t NowNs() const noexcept;
     Unique<State> m_state;
@@ -396,7 +406,8 @@ private:
     Config m_config{};
     char m_buildId[kMaxBuildIdLength + 1]{};
     uint64_t m_last = 0;
-    uint64_t m_lastGpuEpoch = 0;
+    // Remains monotonic across Close/Open of this instance. Read Info() after opening.
+    uint64_t m_lastWorldEpoch = 0;
     uint64_t m_lastGpuFrameId = 0;
     uint64_t m_lastSwEpoch = 0;
     uint64_t m_lastSwFrameId = 0;

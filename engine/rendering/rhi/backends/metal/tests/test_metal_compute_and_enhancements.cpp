@@ -1,4 +1,5 @@
 #include "../metal_compute_contract.hpp"
+#include "../metal_compute_draw.hpp"
 #include "../metal_enhancement_policy.hpp"
 
 #include <stddef.h>
@@ -84,6 +85,69 @@ void Check(bool condition, const char* label, int line) noexcept {
 
 [[nodiscard]] BufferHandle MakeTestBuffer(u32 epoch, u32 slot, u32 gen = 1u) noexcept {
     return MakeHandle<BufferTag>(epoch, slot, gen);
+}
+
+void TestLiveComputeDraw() {
+    auto probe = MakeAppleFamilyReferenceProbe(AppleGpuFamily::Apple3, 15u, 0u);
+    const auto baseline = NegotiateCapabilities(probe);
+    const auto direct = ComputeDrawCaps(probe, false);
+    const auto indirect = ComputeDrawCaps(probe, true);
+    EXPECT(!baseline.effectiveCompute && !baseline.effectiveStorageBuffer);
+    EXPECT(direct.effectiveCompute && !direct.effectiveDrawIndexedIndirect);
+    EXPECT(indirect.effectiveDrawIndexedIndirect && !indirect.effectiveCaps.limits.supportsAsyncReadback);
+    EXPECT(!HasFeature(indirect.effectiveCaps.features, Feature::MultiDrawIndirect));
+    u32 parameters[kParameterBytes / 4] = {65, 0, 60, 60};
+    ComputeDraw draw{};
+    draw.instances = MakeTestBuffer(3, 0);
+    draw.arguments = MakeTestBuffer(3, 1);
+    draw.color = MakeHandle<TextureViewTag>(3, 2, 1);
+    draw.count = 65;
+    draw.constants = {reinterpret_cast<const u8*>(parameters), sizeof(parameters)};
+    NormalizedBufferDesc instances{}, args{};
+    instances.usage = BufferUsage::Storage;
+    instances.size = kInstanceStride * draw.count;
+    args.usage = BufferUsage::Storage | BufferUsage::Indirect;
+    args.size = kIndirectBytes;
+    u32 groups = 99;
+    auto run = [&](const CapabilityState& caps, u32 epoch = 3, u32 threads = 64) {
+        return CheckDraw(caps, epoch, draw, instances, args, threads, 0, groups);
+    };
+    EXPECT(run(baseline) == ComputeContractError::MissingComputeFeature && !groups);
+    EXPECT(run(direct) == ComputeContractError::Ok && groups == 2u);
+    draw.indirect = true;
+    EXPECT(run(direct) == ComputeContractError::SingleIndirectNotSupported && !groups);
+    EXPECT(run(indirect) == ComputeContractError::Ok && groups == 2u);
+    parameters[11] = 1;
+    EXPECT(run(indirect) == ComputeContractError::BufferRangeOutOfBounds && !groups);
+    parameters[12] = 66;
+    parameters[13] = 10;
+    EXPECT(run(indirect) == ComputeContractError::Ok && groups == 1u);
+    parameters[12] = 257;
+    EXPECT(run(indirect) == ComputeContractError::BufferRangeOutOfBounds && !groups);
+    parameters[12] = 66;
+    parameters[11] = 4036;
+    parameters[16] = 1;
+    EXPECT(run(indirect) == ComputeContractError::BufferRangeOutOfBounds && !groups);
+    parameters[16] = 0;
+    EXPECT(run(indirect) == ComputeContractError::Ok && groups == 1u);
+    parameters[1] = UINT32_MAX;
+    EXPECT(run(indirect) == ComputeContractError::BufferRangeOutOfBounds && !groups);
+    parameters[1] = parameters[11] = parameters[12] = parameters[13] = 0;
+    --args.size;
+    EXPECT(run(indirect) == ComputeContractError::BufferRangeOutOfBounds && !groups);
+    ++args.size;
+    --instances.size;
+    EXPECT(run(indirect) == ComputeContractError::BufferRangeOutOfBounds && !groups);
+    ++instances.size;
+    ++parameters[0];
+    EXPECT(run(indirect) == ComputeContractError::BufferRangeOutOfBounds && !groups);
+    --parameters[0];
+    EXPECT(run(indirect, 3, 63) == ComputeContractError::ThreadgroupInvocationsExceeded && !groups);
+    EXPECT(run(indirect, 4) != ComputeContractError::Ok && !groups);
+    draw.arguments = MakeTestBuffer(2, 1);
+    EXPECT(run(indirect) == ComputeContractError::StaleDeviceEpoch && !groups);
+    draw.arguments = MakeTestBuffer(3, 1);
+    EXPECT(run(indirect) == ComputeContractError::Ok && groups == 2u);
 }
 
 [[nodiscard]] MetalComputePipelineDesc MakeValidComputePipeline(u32 epoch,
@@ -1044,6 +1108,7 @@ int main() {
     printf("MAC-HANDOFF-REQUIRED: Real MSL/metallib compilation & iOS GPU execution\n");
     printf("========================================================================\n");
 
+    TestLiveComputeDraw();
     TestDimension1Normal();
     TestDimension2Boundary();
     TestDimension3Failure();

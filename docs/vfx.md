@@ -30,19 +30,22 @@
 
 ## 5. 领域 18 交付验收
 
-**现状**　[FX-01 至 FX-05](../tests/vfx2d/evidence.md) 覆盖模块和 NullDevice。[十万粒子压力测试](../tests/vfx_stress/evidence.md)仅计 CPU 更新，Node 单步峰值 118.842 ms 尚未归因。[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 已提取精灵与拖尾，[单发射器入口](../engine/runtime_2d/runtime_app_ui_assets.cpp) `LoadVfxEmitterJson` 固定选 High。同文件的 `LoadVfxEffectJson` 已接受多发射器与质量参数，Web 和原生导出仍调用单发射器入口。[WIRE-04 复核](HANDOFF.md)覆盖桌面 Web 恢复首帧。正式工程多发射器、移动浏览器降级与长稳仍待验。
+**交付入口**　[加载接口](../engine/runtime_2d/runtime_app_ui_assets.cpp)提供两种兼容 JSON 装载方式。`LoadVfxEmitterJson` 选 High 档，`LoadVfxEffectJson` 接受多发射器和明确的质量参数。[项目导出](packaging.md)中的 `vfxJson` 限于 schema 1 的单发射器。正式目录使用 schema 2 的 Effect 和 NEF1 烘焙计划，按实际目标能力选取执行路径。两种输入的边界、迁移和失败语义见 [RFC-0019](rfc/0019-runtime-transactions.md)。
+
+**实测范围**　[FX-01 至 FX-05](../tests/vfx2d/evidence.md)覆盖模块和 NullDevice。[十万粒子压力测试](../tests/vfx_stress/evidence.md)仅计 CPU 更新，Node 单步峰值 118.842 ms 尚未归因。[多相机用例](../tests/presentation/runtime_vfx/test_live_vfx.cpp)核对同一逻辑步的 GPU 图像、CPU 四边形及拖尾复用，包含发布失败后的重试。[项目纹理用例](../tests/presentation/integration/test_vfx_texture_d3d12.cpp)核对换图、设备重建和画面。分端设备、复杂计划、性能和长稳仍按下列条件分别核验。
 
 ### 18 实施决定
 
-沿用 [DATA-06、WIRE-04 与 SUST-02](../specs/009-industrial/work.md)。模拟归 VFX，关卡、项目档位与设备切换由 Runtime2D 协调，视口与画布输出落在 [VFX 画布适配器](../engine/runtime_2d/vfx_canvas_output.cpp)。下表记录实施起点，改造后按 §1–4 重新验收。
+沿用 [DATA-06、WIRE-04 与 SUST-02](../specs/009-industrial/work.md)。模拟归 VFX，关卡、项目档位与设备切换由 Runtime2D 协调，视口与画布输出落在 [VFX 画布适配器](../engine/runtime_2d/vfx_canvas_output.cpp)。下表记录执行边界，验收依据为 §1–4 和各目标的实际表现。
 
 | 已实现的边界 | 容量、时序及失败行为 |
 | --- | --- |
 | [数据加载](../engine/vfx/data/vfx_data_loader.cpp) | JSON 上限 256 KiB，单发射器最多 1,000,000 粒子。多发射器资产最多 16 个发射器，每个最多 8 条爆发配置、每条曲线 8 键、4 个输出。先校验原始配置，再套质量档、容量上限并重编译。Runtime2D 先建候选再替换，坏数据或实例池已满时保留旧效果。格式上限不代表设备预算。 |
 | [实例池与更新](../engine/vfx/vfx_system.cpp) | Runtime2D 配置 16 个实例槽。换池候选失败保留活动状态，代次耗尽拒绝复用。现行发射器独立 PCG32，死亡用末项填洞，更新采用先速度后位置的积分。只初始化剩余容量可接纳的数量，超额汇总为 droppedSpawns。已暂存和消费死亡事件，有队列和深度限制。 |
 | [固定步](../engine/runtime_2d/runtime_app_sim.cpp) | 现行 StageEffectTransform、PrepareFixedStep 可让步失败，已有提交与撤销路径。目标将显示模拟移出权威提交，保留确定性命令检查和失败步撤销。 |
-| [提取](../engine/runtime_2d/vfx_canvas_output.cpp) | [Runtime2D](../engine/runtime_2d/runtime_app_render.cpp) 已启用视口粗剔除。Quad、Trail 具备 CPU 输出。现行 Auto 实际使用 CPU，ForceGpu 返回不支持，不能用枚举或空录制成功作为 GPU 证据。 |
-| 导出 | [Web 模板](../templates/web/runtime2d_main.cpp.tmpl)和[原生生成器](../tools/project_builder/nova_builder/native_runtime.py)仍接单节点入口。随生产端一起切换唯一目录和编译计划，删除隐式默认与分叉入口。 |
+| [兼容画布](../engine/runtime_2d/vfx_canvas_output.cpp) | [运行时](../engine/runtime_2d/runtime_app_render.cpp)对各离屏相机独立投影和粗剔除，只提交启用实时表现的世界输出。屏幕输出保留在主视口。兼容发射器的 Quad 和 Trail 经 CPU 提取，Auto 使用可执行的 CPU 计划，无法执行的 ForceGpu 在装载前拒绝。 |
+| [目录特效](../engine/runtime_2d/presentation/vfx/live_vfx_playback.hpp) | 按世界、实例、播放代次、设备代次和逻辑步核对已经准备好的设备图像，其他相机只读复用。CPU 和 GPU 各自记录实际模拟步和资源交还，不能以枚举值、空录制、后端编译或桌面结果证明其他设备已执行。 |
+| [工具预检](../engine/vfx/CMakeLists.txt) | [Web](../templates/web/runtime2d_main.cpp.tmpl)和[原生导出](../tools/project_builder/nova_builder/native_runtime.py)使用同版主机工具检查单发射器实际字节。启用内置画布时，显式采样器限定为 `nearest` 或 `linear`，Quad 的管线可用 `quad`，Trail 可用 `mesh` 或 `trail`。纹理键解析到内置图或项目图集中唯一的原始 PNG 路径，同号换图不重启发射器。显式排序组保持原值，默认组按画序规则分配。 |
 
 **成本核算**　当前更新按槽、发射器、活粒子、拖尾点、实际遍历的爆发配置与事件数计费，初始化项为 min(请求数, 可用数)。满池不能按请求粒子数估算循环。每视口另计可见数据、排序、提交和覆盖像素。简单条带 T ≥ 2 时有 2T 个顶点与 6(T−1) 个索引，断带按连续段求和。新增 GPU 路径需单列驻留、访存、提交和画面成本。
 
@@ -52,3 +55,9 @@
 2. 多实例同时耗尽粒子池与拖尾缓冲，核对生成、存活、丢弃与回收数。暂停恢复后世界拖尾连续，切关或重开后无残影且旧句柄失效。步进失败须报告且不累加成功步数。
 3. 双视口交叠透明粒子与 UI 裁剪区，核对合批前后画序及边界像素。预先固定各档预算，分列剔除数、批次、上传字节、峰值内存及模拟、提取、绘制和整帧 P95 与最大值，保留超预算帧。
 4. 以 0、1、4 步交替运行，叠加零间隔多轮爆发、同一步大量死亡、深度超限和单视口完全离屏。对照未剔除组的存活数、随机状态和下一次入屏像素。按[性能预算](engineering/PERFORMANCE_BUDGET.md)在移动浏览器连续运行至少 30 分钟，循环切关、换档、前后台和设备恢复，保留资源斜率、温升、丢帧和失败样本。
+
+## 目录特效图像的归还
+
+运行时从宿主借用 `LiveVfxImage` 的纹理视图。消费者按世界、实例、播放代次与设备代次读取，不能自行销毁或重复归还底层纹理。重置时先失效外部视图，再通过对应宿主的释放入口归还。已转交的资源由设备等待最后一次使用及相关绑定结束后回收。被拒绝且尚未转交的资源仍由原所有者保留。调用方提前销毁借用句柄会破坏后续换代。
+
+主视口准备一次，插入骨架的 GPU 图像与其他视口及 UI 镜像共享该步结果。零步重绘不能重复模拟。CPU 回退、Null 设备的引用和失败重试、真机设备执行分别留证。测试顺序参见 [Spine 插层](architecture/presentation/spine.md)及 [RHI 实现](../engine/rendering/rhi/device/device_base.cpp)。

@@ -389,9 +389,14 @@ def verify_backend_records(lines: list[str], label: str, expected_bundle_sha: st
             f"{label}: bundle_mount mismatch: {mounts} expected_sha={expected_bundle_sha}")
 
     warmups = parse_kv_lines(lines, "warmup")
-    require(len(warmups) == 1 and warmups[0].get("compatible") == 1 and warmups[0].get("resetRequired") == 0
+    # This WebGL2 device cannot attest to a vendor/device/driver tuple. The
+    # offline fixture's matching config must not authorize a disk cache hit.
+    require(lines.count("manifest_replay hits=8 resetRequired=0") == 1,
+            f"{label}: same-session cache replay failed")
+    require(len(warmups) == 1 and warmups[0].get("identityAvailable") == 0
+            and warmups[0].get("compatible") == 0 and warmups[0].get("resetRequired") == 1
             and warmups[0].get("succeeded") == 8 and warmups[0].get("failed") == 0
-            and warmups[0].get("fallback") == 0 and warmups[0].get("invalidations") == 0,
+            and warmups[0].get("fallback") == 0 and warmups[0].get("invalidations") == 1,
             f"{label}: warmup report mismatch: {warmups}")
 
     frame_rows = parse_kv_lines(lines, "first_frame")
@@ -430,7 +435,7 @@ def verify_backend_records(lines: list[str], label: str, expected_bundle_sha: st
     invalidations = {r["case"]: r for r in parse_kv_lines(lines, "neg_cache_invalidate")}
     require(set(invalidations.keys()) == {"stale_driver", "stale_build"},
             f"{label}: missing stale cache invalidation records: {invalidations}")
-    for case_name, exp_inv in (("stale_driver", 1), ("stale_build", 2)):
+    for case_name, exp_inv in (("stale_driver", 2), ("stale_build", 3)):
         rec = invalidations[case_name]
         require(rec["compatible"] == 0 and rec["resetRequired"] == 1 and rec["destroyedOldModules"] == 8
                 and rec["rebuiltModules"] == 8 and rec["distinctModules"] == 10

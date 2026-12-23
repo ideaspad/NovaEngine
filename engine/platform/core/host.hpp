@@ -104,11 +104,17 @@ struct LifecycleTransition {
 
 class LifecycleCoordinator {
 public:
-    [[nodiscard]] LifecycleTransition SetReason(SuspendReason reason, bool active, IInputBridge* input = nullptr);
+    // Fallible bridges write releaseResult during ReleaseKeys. The pointer is
+    // borrowed for this call only. A failed cancellation keeps the host blocked
+    // until a later notification retries it with the same bridge contract.
+    [[nodiscard]] LifecycleTransition SetReason(SuspendReason reason, bool active, IInputBridge* input = nullptr,
+                                                const Result<void>* releaseResult = nullptr);
     [[nodiscard]] LifecycleTransition SetManualPaused(bool paused);
     [[nodiscard]] uint64_t BeginDeviceRecovery() noexcept;
     [[nodiscard]] bool FailDeviceRecovery(uint64_t candidateGeneration) noexcept;
     [[nodiscard]] LifecycleTransition CompleteDeviceRecovery(uint64_t candidateGeneration, bool redrawVerified = true);
+    // Zero arms the gate without a candidate. Nonzero IDs are strictly
+    // increasing over this coordinator's lifetime, including failed attempts.
     void BeginAwaitingFirstFrame(uint64_t attemptFrameId = 0) noexcept;
     void InvalidateFirstFrameAttempt() noexcept;
     [[nodiscard]] LifecycleTransition ConfirmFirstFrame(uint64_t attemptFrameId, uint64_t deviceGeneration,
@@ -126,13 +132,18 @@ public:
         return m_reasons;
     }
     [[nodiscard]] bool HostBlocked() const noexcept {
-        return m_reasons != 0u;
+        return m_reasons != 0u || m_inputReleasePending;
+    }
+    [[nodiscard]] bool InputReleasePending() const noexcept {
+        return m_inputReleasePending;
     }
     [[nodiscard]] bool ManualPaused() const noexcept {
         return m_manualPaused;
     }
     [[nodiscard]] bool Paused() const noexcept {
-        return HostBlocked() || m_manualPaused;
+        // A pending redraw can acquire a surface, but the kernel must not
+        // advance or admit new interaction before it is confirmed.
+        return HostBlocked() || m_manualPaused || m_awaitingFirstFrame;
     }
     [[nodiscard]] bool SurfaceAvailable() const noexcept {
         return !HasReason(SuspendReason::SurfaceLost) && !HasReason(SuspendReason::DeviceLost);
@@ -141,7 +152,7 @@ public:
         return SurfaceAvailable();
     }
     [[nodiscard]] bool CanAcceptGameplayInput() const noexcept {
-        return !Paused() && SurfaceAvailable() && !m_awaitingFirstFrame;
+        return !Paused();
     }
     [[nodiscard]] bool CanAcceptUiInput() const noexcept {
         return !HostBlocked() && !m_awaitingFirstFrame;
@@ -180,9 +191,11 @@ public:
 private:
     uint32_t m_reasons = 0u;
     bool m_manualPaused = false;
+    bool m_inputReleasePending = false;
     bool m_deviceRecoveryInProgress = false;
     bool m_awaitingFirstFrame = false;
     uint64_t m_pendingFirstFrameId = 0;
+    uint64_t m_lastFirstFrameAttempt = 0;
     uint64_t m_revision = 0;
     uint64_t m_deviceGeneration = 0;
     uint64_t m_surfaceGeneration = 0;

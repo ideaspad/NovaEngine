@@ -91,7 +91,8 @@ def prepare(out: Path, *, min_ios: str = "15.0", msl: str = "2.4"):
     shaders = assets / "shaders"
     inputs = [shaders / "builtin_shader_passes.json", *sorted(shaders.glob("*.slang")),
               assets / "ui/default_hud.rml", Path(__file__).with_name("arena.rcss"),
-              Path(__file__).with_name("arena.mm")]
+              Path(__file__).with_name("arena.mm"), Path(__file__).with_name("arena_tick.hpp"),
+              ROOT / "shells/ios/ios_host.mm", ROOT / "shells/ios/package_mount.hpp"]
     build = "nova-" + hashlib.sha256(b"".join(p.read_bytes() for p in inputs)).hexdigest()[:16]
     out.mkdir(parents=True)
     env = dict(os.environ, NOVA_IOS_MIN_VERSION=baseline["minIOS"], NOVA_MSL_VERSION=baseline["msl"])

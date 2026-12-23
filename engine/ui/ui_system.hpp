@@ -193,6 +193,15 @@ public:
     [[nodiscard]] Result<void> ResizeContext(UiContextHandle context, int32_t width, int32_t height,
                                              float dpr = 1.0f) noexcept;
 
+    // Layout and hit test within a drawable subrectangle. Coordinates, DOM
+    // measurements, clipping and draw commands remain in full-target pixels.
+    [[nodiscard]] Result<void> SetContextViewport(UiContextHandle context, int32_t width, int32_t height,
+                                                  float dpr, UiRectI viewport) noexcept;
+
+    // Run a zero-time layout pass for a surface transaction. A failed font
+    // measurement rejects publication rather than waiting for the draw pass.
+    [[nodiscard]] Result<void> UpdateViewportLayout(UiContextHandle context) noexcept;
+
     // Document & stylesheet lifecycle (UI-01, UI-02, FONT-06).
     [[nodiscard]] Result<UiDocumentHandle> LoadDocumentFromFile(UiContextHandle context,
                                                                 StringView virtualPath) noexcept;
@@ -314,6 +323,8 @@ public:
 
     [[nodiscard]] Result<void> FocusElement(UiElementHandle element) noexcept;
     [[nodiscard]] bool WantsTextInput(UiContextHandle context) const noexcept;
+    // Opaque per-activation identity. Zero while the editable focus is unavailable.
+    [[nodiscard]] uint64_t TextInputGeneration(UiContextHandle context) const noexcept;
     // The system keyboard's caret in absolute UI coordinates while editing.
     [[nodiscard]] bool QueryTextCaret(UiContextHandle context, float& x, float& y, float& height) const noexcept;
     [[nodiscard]] Result<void> ImeSetComposition(UiContextHandle context, StringView preeditUtf8) noexcept;

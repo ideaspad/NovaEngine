@@ -57,6 +57,55 @@ struct Attributes {
     int32_t score = 0;
     EntityUUID target{};
 };
+namespace scene {
+// Owner-thread scratch for a single speculative fixed step. The first columns are
+// indexed by registry slot. Each component column instead follows its own dense
+// order. Never persist this representation or expose candidate handles to callers.
+class StepEntityState {
+    friend class nova::SceneWorld;
+    EntityUUID id{};
+    Transform2D local{};
+    uint32_t generation = 1;
+    uint8_t tag = 0;
+    bool retired = false;
+    uint16_t parent = UINT16_MAX;
+    uint16_t firstChild = UINT16_MAX;
+    uint16_t prevSibling = UINT16_MAX;
+    uint16_t nextSibling = UINT16_MAX;
+    uint16_t depth = 0;
+    uint16_t attributeSlot = 0;
+    uint16_t metaSlot = 0;
+    uint16_t prevSlot = 0;
+    uint16_t spriteSlot = 0;
+    uint16_t propsSlot = 0;
+    // Splitting Attributes lets score occupy the padding before the aligned
+    // owner and target, keeping the row compact on both pointer widths.
+    int32_t score = 0;
+    // Only row zero carries the scratch owner's identity. A different world
+    // can reuse the same allocated array without changing its data address.
+    const SceneWorld* sourceWorld = nullptr;
+    EntityUUID target{};
+    MetaComponent meta{};
+    PrevTransform2DComponent prev{};
+    Sprite2DComponent sprite{};
+    EntityPropsComponent props{};
+};
+static_assert(kWorldEntityCapacityLimit < UINT16_MAX);
+class StepCheckpoint {
+    friend class nova::SceneWorld;
+    const SceneWorld* owner = nullptr;
+    const StepEntityState* rows = nullptr;
+    WorldKey key = 0;
+    uint64_t capture = 0;
+    uint64_t nextCommand = 0;
+    uint32_t high = 0;
+    uint32_t attributes = 0;
+    uint32_t metas = 0;
+    uint32_t previous = 0;
+    uint32_t sprites = 0;
+    uint32_t props = 0;
+};
+} // namespace scene
 struct SnapshotRow {
     EntityUUID id{};
     EntityUUID parent{};
@@ -174,6 +223,15 @@ public:
     [[nodiscard]] Result<void> SetEntityProps(EntityHandle h, const EntityPropsComponent& value);
     [[nodiscard]] Result<void> RemoveEntityProps(EntityHandle h);
     [[nodiscard]] Result<void> CapturePrevTransforms();
+    // Requires a refreshed, published world with no pending commands, borrows
+    // or eager destruction observers. Storage is reserved once at assembly.
+    // Keep the scratch untouched through restore. Each successful capture
+    // supersedes this world's previous checkpoint. All copies share one use.
+    // Rejected capture/restore preconditions do not consume a valid checkpoint.
+    [[nodiscard]] Result<void> CaptureStep(scene::StepCheckpoint& checkpoint,
+                                           Array<scene::StepEntityState>& rows) const noexcept;
+    [[nodiscard]] Result<void> RestoreStep(scene::StepCheckpoint& checkpoint,
+                                           const Array<scene::StepEntityState>& rows) noexcept;
 
     EntityUUID Id(EntityHandle h) const {
         return m_entities.IsAlive(h) ? m_ids.Data()[h.Index()] : EntityUUID{};
@@ -238,6 +296,9 @@ private:
     Hierarchy m_tree;
     Hierarchy m_candidate;
     DeferredQueue m_queue;
+    // Owner-thread bookkeeping only, outside the simulation state we restore.
+    mutable uint64_t m_stepCapture = 0;
+    mutable bool m_stepRestorable = false;
     bool m_committing = false;
     bool m_dispatchingDestroy = false;
     bool m_stepping = false;

@@ -301,6 +301,55 @@ class Build:
         for directory in (stage, gen):
             directory.mkdir(exist_ok=True)
         source = WORLD_FIXTURE.read_bytes()
+        # Keep the shared P0 game intact. Both VMs consume the exact same extended source.
+        guards = {
+            b"on_reset": b"""
+    if (pres_receipt_id_at(world, 0u) != 0ul) {
+        panic("reset leaked a live receipt")
+    }
+""",
+            b"on_step": b"""
+    if (world_sim_tick(world) == 1ul) {
+        let first = pres_receipt_id_at(world, 0u)
+        let middle = pres_receipt_id_at(world, 1u)
+        let last = pres_receipt_id_at(world, 2u)
+        if (first != 9ul || middle != 70ul || last != 4294967305ul ||
+            pres_receipt_id_at(world, 3u) != 0ul || pres_receipt_id_at(world, 64u) != 0ul ||
+            pres_receipt_id_at(world, 0xffffffffu) != 0ul) {
+            panic("invalid active receipt index")
+        }
+        if (pres_receipt_status(world, first) != SCRIPT_RECEIPT_PUBLISHED ||
+            pres_receipt_error(world, first) != 0u ||
+            pres_receipt_status(world, middle) != SCRIPT_RECEIPT_FAILED ||
+            pres_receipt_error(world, middle) != 1u) {
+            panic("mixed receipt results")
+        }
+        if (!pres_receipt_ack(world, middle)) {
+            panic("middle receipt ack")
+        }
+        if (pres_receipt_id_at(world, 1u) != last || pres_receipt_id_at(world, 2u) != 0ul ||
+            pres_receipt_status(world, middle) != SCRIPT_RECEIPT_NONE) {
+            panic("receipt hole")
+        }
+        if (!pres_receipt_ack(world, pres_receipt_id_at(world, 0u))) {
+            panic("first receipt ack")
+        }
+        if (pres_receipt_id_at(world, 0u) != last) {
+            panic("skipped receipt")
+        }
+        if (!pres_receipt_ack(world, pres_receipt_id_at(world, 0u))) {
+            panic("last receipt ack")
+        }
+    }
+    if (pres_receipt_id_at(world, 0u) != 0ul) {
+        panic("stale receipt after drain")
+    }
+""",
+        }
+        for entry, guard in guards.items():
+            anchor = b"def " + entry + b"(var world : Runtime2DWorldCtx) {"
+            check(source.count(anchor) == 1, f"missing unique world entry {entry!r}")
+            source = source.replace(anchor, anchor + guard, 1)
         script = stage / "nova_project_rules.das"
         script.write_bytes(source)
         module = TEMPLATES / "runtime2d_nano_aot_module.das"
@@ -351,6 +400,7 @@ class Build:
                      "r2d_bridge.o", *link, *self.archives, "-sINITIAL_MEMORY=33554432", "-o", exe)
         trace = self.run(label + "_run", "node", exe)
         check(trace == self.run(label + "_repeat", "node", exe), f"{mode} world replay diverged")
+        check("PASS WORLD receipts reset sparse mixed compacted empty" in trace, f"{mode} missing receipt checks")
         check("PASS WORLD reload_rejected_continue=1 active=0 bytes=0" in trace, f"{mode} replay incomplete")
         ticks = [line for line in trace.splitlines() if line.startswith("WORLD tick=")]
         check(len(ticks) == 2, f"{mode} missing tick trace")

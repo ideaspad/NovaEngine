@@ -1,6 +1,7 @@
 """N04 input checks without a device, SDK or private game project."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -122,6 +123,148 @@ class EvidenceTests(unittest.TestCase):
             "second": dict(root=path.name, sha256=sha, dependencies=["bootstrap"])}}
         with self.assertRaisesRegex(ValueError, "subpackage mismatch"):
             n04.subpackages(self.root, manifest, project, {path.name: sha})
+
+    def spine_fixture(self):
+        raw = b"SPN1sample"
+        payload = b"NBL1" + raw
+        guid = "0000000000000023"
+        sha = hashlib.sha256(raw).hexdigest()
+        sig = hashlib.sha256(payload).digest()
+        binary = n04._NPAC_HEADER.pack(b"NPAC", 1, 0, 0, 1, 0, 1, 0, 0)
+        binary += n04._NPAC_RECORD.pack(35, 0, 8, 1, 1, 0, len(payload), 0, 0, 0, sig) + bytes(4)
+        for name, data in (("catalog", binary), ("payload", payload), ("raw", raw)):
+            (self.root / name).write_bytes(data)
+        source = dict(assets=[dict(guid=guid, kind="Spine", path="hero.spn1")])
+        catalog = dict(spineEnabled=True, catalogPath="catalog", payloadPath="payload")
+        record = dict(guid=guid, kind=8, variant=0, bodyVersion=1, contentVersion=1, dependencies=[],
+                      payloadOffset=0, payloadBytes=len(payload), sha256=sig.hex())
+        cooked = dict(sourcePath="hero.spn1", cookedPath="raw", sha256=sha, size=len(raw), type="Blob", format="RAW")
+        return dict(root=self.root, source=source, catalog=catalog, info=dict(records=[record]),
+                    expected={"hero.spn1": sha}, cooked=[cooked], artifacts={"raw": sha})
+
+    def test_spine_requires_both_cooked_and_npac_source(self):
+        data = self.spine_fixture()
+        self.assertEqual(n04.spine_sources(**data), {"hero.spn1"})
+        for name in ("payload", "raw"):
+            data = self.spine_fixture()
+            file = self.root / name
+            file.write_bytes(file.read_bytes()[:-1] + b"X")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Spine payload"):
+                n04.spine_sources(**data)
+        for field, value in (("guid", "0000000000000033"), ("path", "other.spn1"), ("kind", "Effect"),
+                             ("dependencies", ["0000000000000001"])):
+            data = self.spine_fixture()
+            data["source"]["assets"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                n04.spine_sources(**data)
+
+    def test_spine_records_cannot_be_missing_duplicated_or_redirected(self):
+        for group in ("assets", "records", "cooked"):
+            for n in (0, 2):
+                data = self.spine_fixture()
+                seq = {"assets": data["source"]["assets"], "records": data["info"]["records"],
+                       "cooked": data["cooked"]}[group]
+                seq *= n
+                with self.subTest(group=group, n=n), self.assertRaises(ValueError):
+                    n04.spine_sources(**data)
+        data = self.spine_fixture()
+        data["info"]["records"][0]["payloadOffset"] = 1
+        with self.assertRaisesRegex(ValueError, "NPAC record mismatch"):
+            n04.spine_sources(**data)
+        with self.assertRaisesRegex(ValueError, "missing asset"):
+            n04.check_assets({}, {"deliveryAssets": {}}, {"locales": {}},
+                             {"missing.json": "x", **data["expected"]}, {}, {"hero.spn1"})
+
+    def test_catalog_profile_identity_and_effect_content(self):
+        def compare(backend, content, override=None):
+            profile = "android_" + backend.lower()
+            sidecar = dict(profile=override or profile, buildId="id", records=[dict(kind=6, sha256=content)])
+            path = self.root / "manifest"
+            path.write_text(json.dumps(sidecar), encoding="utf8")
+            catalog = dict(profile=profile, buildId="id", manifestPath="manifest", manifestSha256=n04.digest(path),
+                           catalogPath="catalog", catalogSha256="a", payloadPath="payload", payloadSha256="b")
+            manifest = dict(target="android", capabilityTable=dict(gpuBackend=backend), presentationCatalog=catalog,
+                            cookedBundle=dict(assets=[]))
+            common, only = n04.common_presentation(
+                self.root, manifest, {"presentationCatalog": catalog}, {"presentationCatalog": {"enabled": True}},
+                {}, {"manifest": n04.digest(path), "catalog": "a", "payload": "b"}, self.root)
+            self.assertFalse(only)
+            self.targets[backend]["contentSha256"] = n04.fingerprint(common)
+            return self.targets[backend]
+
+        a = compare("GLES3", "first")
+        b = compare("Vulkan", "first")
+        self.assertEqual(a["contentSha256"], b["contentSha256"])
+        with self.assertRaisesRegex(ValueError, "catalog identity"):
+            compare("Vulkan", "first", "android_gles3")
+        b = compare("Vulkan", "second")
+        with self.assertRaisesRegex(ValueError, "cross-target mismatch: contentSha256"):
+            n04.summarize({"GLES3": a, "Vulkan": b})
+
+    def test_presentation_profile_recomputed_from_project(self):
+        project = {"presentationProfile": {"profileTier": "common-subset"}}
+        manifest = dict(target="android", profile="release-2d-mobile", capabilityTable=dict(gpuBackend="Vulkan"),
+                        enabledModules=[], thirdPartyLicenses=[])
+        profile = n04.resolve_presentation_profile(project, target="android", profile_name=manifest["profile"],
+                                                   gpu_backend="Vulkan", enabled_modules=[], third_party_licenses=[],
+                                                   engine_root=self.root)
+        manifest["presentationProfile"] = profile
+        bootstrap = dict(presentationProfile=profile)
+        n04.common_presentation(self.root, manifest, bootstrap, project, {}, {}, self.root)
+        profile["profileTier"] = "enhanced"
+        with self.assertRaisesRegex(ValueError, "presentation profile mismatch"):
+            n04.common_presentation(self.root, manifest, bootstrap, project, {}, {}, self.root)
+
+    def test_project_catalog_and_template_must_reproduce_signed_build_id(self):
+        # Preserve the original producer's canonical seed, independent of the helper.
+        from copy import deepcopy
+
+        root = self.root / "external templates"
+        (root / "android").mkdir(parents=True)
+        template = root / "android" / "loader"
+        template.write_bytes(b"original")
+        assets = [
+            {"path": "page0.png", "kind": "Texture", "guid": "0000000000000021"},
+            {"path": "page1.png", "kind": "Texture", "guid": "0000000000000022"},
+            {"path": "effect.json", "kind": "Effect", "guid": "0000000000000033"},
+        ]
+        catalog = {"assets": assets, "roots": [assets[2]["guid"]]}
+        source = {item["path"]: hashlib.sha256(item["path"].encode()).hexdigest() for item in assets}
+        project = {"projectName": "G", "gameId": "game", "runtimeMode": "runtime-2d", "runtime2d": {},
+                   "simulationMode": "script-driven", "requiredProjectFiles": list(source),
+                   "presentationCatalog": catalog}
+        manifest = {"target": "android", "profile": "release-2d-mobile", "delivery": {"compiled": False},
+                    "capabilityTable": {"gpuBackend": "GLES3", "abis": ["arm64-v8a"], "policyVersion": "v1"},
+                    "featureHash": "f", "apiSchemaSha256": "a", "nativePackageSha256": "n"}
+        seed = {"projectName": "G", "gameId": "game", "target": "android", "profile": "release-2d-mobile",
+                "backendType": "GLES3", "abis": ["arm64-v8a"], "compileNative": False,
+                "nativeBuildInputs": True, "templateDigest": n04._compute_template_fingerprint(root, "android"),
+                "presentationCatalog": catalog, "runtimeMode": "runtime-2d", "apiSchemaSha256": "a",
+                "schemaHash": hashlib.sha256(n04.canonical_json_bytes({"assetSchema": 1})).hexdigest(),
+                "featureHash": "f", "sources": source, "runtime2d": {}, "simulationMode": "script-driven",
+                "policyVersion": "v1"}
+        manifest["buildId"] = "nova-" + hashlib.sha256(n04.canonical_json_bytes(seed)).hexdigest()[:16]
+        n04.verify_build_id(manifest, project, source, root)
+        for mutation in ("roots", "row", "paths", "guid"):
+            changed = deepcopy(catalog)
+            rows = changed["assets"]
+            if mutation == "roots":
+                changed["roots"] = []
+            if mutation == "row":
+                rows.pop()
+                changed["roots"] = []
+            if mutation == "paths":
+                rows[0]["path"], rows[1]["path"] = rows[1]["path"], rows[0]["path"]
+            if mutation == "guid":
+                rows[2]["guid"] = changed["roots"][0] = "0000000000000044"
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, "build inputs mismatch"):
+                n04.verify_build_id(manifest, {**project, "presentationCatalog": changed}, source, root)
+        template.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "build inputs mismatch"):
+            n04.verify_build_id(manifest, project, source, root)
+        with self.assertRaisesRegex(ValueError, "missing templates"):
+            n04.verify_build_id(manifest, project, source, self.root / "absent")
+
 
     def test_swapped_locale(self):
         delivery = {"localeEnUs": dict(path="wrong", sha256="other")}

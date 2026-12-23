@@ -14,6 +14,7 @@
 #include "sequence/fixed_array.hpp"
 #include "sequence/span.hpp"
 #include "text/string_view.hpp"
+#include "text/string.hpp"
 
 namespace nova::ui {
 
@@ -94,6 +95,16 @@ struct GlyphRasterizeRequest {
     uint16_t weight = 400;
     float scale = 1.0f;
     uint8_t style = 0;
+    // Borrowed for this call only. When present the host must shape, reorder
+    // and fall back using the complete UTF-8 run, never individual scalars.
+    StringView runUtf8{};
+    bool runRtl = false;
+    // Signed backing pixels on a complete run. Zero preserves native defaults.
+    int32_t letterSpacingPx = 0;
+    [[nodiscard]] bool IsValidRunSpacing() const noexcept {
+        // Reject values wider than the maximum atlas page before host conversion.
+        return !letterSpacingPx || (!runUtf8.IsEmpty() && letterSpacingPx >= -4096 && letterSpacingPx <= 4096);
+    }
 };
 
 struct RasterizedGlyphInfo {
@@ -107,12 +118,15 @@ struct RasterizedGlyphInfo {
     bool found = false;
     bool hostFailed = false;
     bool isWhitespace = false;
+    // A non-zero request must be acknowledged after successful host layout.
+    int32_t appliedLetterSpacingPx = 0;
 };
 
 // Host-pluggable glyph rasterizer interface (FONT-02 / FONT-03).
 class IGlyphRasterizer {
 public:
     virtual ~IGlyphRasterizer() = default;
+    [[nodiscard]] virtual bool SupportsTextRuns() const noexcept { return false; }
 
     [[nodiscard]] virtual GlyphRasterizerBackend BackendKind() const noexcept = 0;
     [[nodiscard]] virtual FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
@@ -231,6 +245,7 @@ private:
 // Supply via UiSystemConfig::rasterizer before initialization. The owner must outlive UiSystem.
 class WebCanvasGlyphRasterizer final : public IGlyphRasterizer {
 public:
+    [[nodiscard]] bool SupportsTextRuns() const noexcept override { return IsHostAvailable(); }
     static constexpr size_t kFaceMetricsCacheCapacity = 32u;
 
     explicit WebCanvasGlyphRasterizer(float canvasScale = 1.0f) noexcept;
@@ -382,6 +397,11 @@ public:
     [[nodiscard]] AtlasGlyphEntry ResolveGlyph(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
                                                bool* outPageEvicted = nullptr) noexcept;
 
+    // Cache and retire a shaped run using the same page fences as ordinary glyphs.
+    [[nodiscard]] AtlasGlyphEntry ResolveRun(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
+                                            StringView text, bool rtl, bool* outPageEvicted = nullptr,
+                                            int32_t letterSpacingPx = 0) noexcept;
+
     // Invalidates cached entries matching a codepoint (e.g., when recovering from missing/host failure).
     // Returns number of entries removed.
     [[nodiscard]] uint32_t InvalidateCodepoint(uint32_t codepoint) noexcept;
@@ -415,6 +435,13 @@ public:
 private:
     friend class detail::NovaRmlFontEngine;
     void ForgetKeysOnFontVersionWrap() noexcept;
+
+    // Only the font bridge can draw multiple adjacent quads for one run.
+    // Public lookups always require a single contiguous bitmap.
+    [[nodiscard]] AtlasGlyphEntry ResolveRunImpl(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
+                                                 StringView text, bool rtl, bool* outPageEvicted,
+                                                 int32_t letterSpacingPx, bool allowStrips, bool pinForDraw = true) noexcept;
+    [[nodiscard]] uint32_t RunStripWidth(uint32_t width) const noexcept;
 
     struct Shelf {
         uint32_t y = 0;
@@ -462,8 +489,8 @@ private:
     [[nodiscard]] bool TryPackInPage(Page& page, uint32_t width, uint32_t height, uint32_t& outX,
                                      uint32_t& outY) noexcept;
     void BlitGlyphToPage(Page& page, uint32_t dstX, uint32_t dstY, uint32_t width, uint32_t height,
-                         Span<const uint8_t> srcR8) noexcept;
-    [[nodiscard]] int32_t FindEvictablePage(uint32_t width, uint32_t height) const noexcept;
+                         Span<const uint8_t> srcR8, uint32_t sourceWidth) noexcept;
+    [[nodiscard]] int32_t FindEvictablePage(uint32_t width, uint32_t height, bool& inFlight) const noexcept;
     void EvictPage(uint32_t pageIndex) noexcept;
 
     AllocatorContext m_allocator{};
@@ -471,9 +498,24 @@ private:
     rhi::IDevice* m_device = nullptr;
     uint32_t m_deviceEpoch = 0;
     bool m_initialized = false;
+    bool m_polledForEviction = false;
     uint64_t m_currentFrame = 1;
 
     FixedArray<Page, kMaxAtlasPagesHardLimit> m_pages{};
+    struct RunIdentity {
+        explicit RunIdentity(AllocatorContext context) noexcept : text(context) {}
+        String text;
+        int32_t letterSpacingPx = 0;
+        uint16_t id = 0;
+        bool rtl = false;
+    };
+    static constexpr uint16_t kMaxRunIdentities = 128;
+    Array<RunIdentity> m_runs;
+    uint16_t m_runCursor = 0;
+    uint16_t m_spareRun = kMaxRunIdentities;
+    [[nodiscard]] AtlasGlyphEntry ResolveImpl(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
+                                             bool* outPageEvicted, StringView run, bool rtl,
+                                             int32_t letterSpacingPx = 0, bool allowStrips = false, bool pinForDraw = true) noexcept;
     FlatHashMap<GlyphKey, AtlasGlyphEntry> m_glyphMap;
     Array<GlyphKey> m_liveKeys;
     Array<uint8_t> m_scratchPixels;

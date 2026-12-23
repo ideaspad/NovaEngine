@@ -892,6 +892,123 @@ void Null05SegmentedSubmitPreflightAndPrefix(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void Null07FrameRecovery(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) return;
+        NullDevice& device = *created.Value();
+        NullPipelineFixture fixture;
+        NOVA_CHECK(context, CreateFixture(device, fixture));
+        if (!fixture.view.IsValid()) return;
+        auto record = [&](LoadOp op) -> Result<CommandBuffer> {
+            RenderPassColorAttachment attachment;
+            attachment.view = fixture.view;
+            attachment.loadOp = op;
+            attachment.storeOp = StoreOp::Store;
+            RenderPassDesc pass;
+            pass.colorAttachments = Span<const RenderPassColorAttachment>(&attachment, 1);
+            CommandEncoder encoder = std::move(MakeEncoder(device, allocator.Context()).Value());
+            NOVA_CHECK(context, encoder.BeginRenderPass(pass).IsOk());
+            NOVA_CHECK(context, encoder.EndRenderPass().IsOk());
+            return encoder.Finish();
+        };
+        auto failed = record(LoadOp::Clear);
+        auto clear = record(LoadOp::Clear);
+        auto load = record(LoadOp::Load);
+        NOVA_CHECK(context, failed.IsOk() && clear.IsOk() && load.IsOk());
+        if (failed.IsErr() || clear.IsErr() || load.IsErr()) return;
+        device.SimulateNextSubmitPartialFailure(1u);
+        NOVA_CHECK(context, device.Submit(failed.Value()).IsErr());
+        NOVA_CHECK(context, device.IsResourceContentsInvalidated(ResourceKind::Texture, fixture.texture.value));
+
+        // A rejected suffix must never restore the texture in committed state.
+        const PlannedSegmentDesc rejected[] = {{&clear.Value(), 0}, {&failed.Value(), 1}};
+        const PlannedSegmentDesc reversed[] = {{&load.Value(), 0}, {&clear.Value(), 1}};
+        const PlannedSegmentDesc ordered[] = {{&clear.Value(), 0}, {&load.Value(), 1}};
+        SubmissionToken tokens[2]{};
+        auto submit = [&](const PlannedSegmentDesc* segments) {
+            return SubmitCommandSegments(device, Span<const PlannedSegmentDesc>(segments, 2),
+                                         Span<SubmissionToken>(tokens, 2));
+        };
+        const auto badSuffix = submit(rejected);
+        NOVA_CHECK(context, !badSuffix.ok && badSuffix.failedSegmentIndex == 1u &&
+                                   badSuffix.publishedSegmentCount == 0u);
+        const auto earlyLoad = submit(reversed);
+        NOVA_CHECK(context, !earlyLoad.ok && earlyLoad.failedSegmentIndex == 0u &&
+                                   earlyLoad.error.code == ErrorCode::InvalidState &&
+                                   earlyLoad.publishedSegmentCount == 0u);
+        NOVA_CHECK(context, device.IsResourceContentsInvalidated(ResourceKind::Texture, fixture.texture.value) &&
+                                   device.LastSubmittedToken().value == 0u);
+        const auto retry = submit(ordered);
+        NOVA_CHECK(context, retry.ok && retry.publishedSegmentCount == 2u &&
+                                   tokens[0].value == 1u && tokens[1].value == 2u);
+        NOVA_CHECK(context, !device.IsResourceContentsInvalidated(ResourceKind::Texture, fixture.texture.value) &&
+                                   device.IsTextureSubresourceWritten(fixture.texture, 0u, 0u));
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Null08PlannedRecovery(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) return;
+        NullDevice& device = *created.Value();
+        BufferDesc desc;
+        desc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+        desc.size = 64;
+        const auto src = device.CreateBuffer(desc);
+        const auto dst = device.CreateBuffer(desc);
+        NOVA_CHECK(context, src.IsOk() && dst.IsOk());
+        if (src.IsErr() || dst.IsErr()) return;
+        auto copy = [&](BufferHandle from, BufferHandle to) {
+            CommandEncoder encoder = std::move(MakeEncoder(device, allocator.Context()).Value());
+            NOVA_CHECK(context, encoder.CopyBufferToBuffer(from, 0, to, 0, desc.size).IsOk());
+            return encoder.Finish();
+        };
+        auto failed = copy(dst.Value(), src.Value());
+        auto read = copy(src.Value(), dst.Value());
+        auto readAgain = copy(src.Value(), dst.Value());
+        NOVA_CHECK(context, failed.IsOk() && read.IsOk() && readAgain.IsOk());
+        if (failed.IsErr() || read.IsErr() || readAgain.IsErr()) return;
+        device.SimulateNextSubmitPartialFailure(1u);
+        NOVA_CHECK(context, device.Submit(failed.Value()).IsErr());
+        NOVA_CHECK(context, device.IsResourceContentsInvalidated(ResourceKind::Buffer, src.Value().value));
+
+        PlannedUploadDesc upload;
+        upload.handleRaw = src.Value().value;
+        upload.byteSize = desc.size;
+        upload.segmentIndex = 1u;
+        const PlannedSegmentDesc segments[] = {{&read.Value(), 0}, {&readAgain.Value(), 1}};
+        FramePreflightRequest request;
+        request.expectedEpoch = device.GetEpoch();
+        request.segments = Span<const PlannedSegmentDesc>(segments, 2);
+        request.uploads = Span<const PlannedUploadDesc>(&upload, 1);
+        const auto late = device.PreflightFrame(request);
+        NOVA_CHECK(context, late.IsOk() && !late.Value().ok && late.Value().firstError.segmentIndex == 0u);
+        upload.segmentIndex = 0u;
+        upload.byteSize = 32u;
+        const auto partial = device.PreflightFrame(request);
+        NOVA_CHECK(context, partial.IsOk() && !partial.Value().ok && partial.Value().firstError.segmentIndex == 0u);
+        upload.byteSize = desc.size;
+        const auto ready = device.PreflightFrame(request);
+        NOVA_CHECK(context, ready.IsOk() && ready.Value().ok);
+        if (ready.IsErr() || !ready.Value().ok) return;
+        NOVA_CHECK(context, device.IsResourceContentsInvalidated(ResourceKind::Buffer, src.Value().value) &&
+                                   device.LastSubmittedToken().value == 0u);
+        u8 data[64]{};
+        NOVA_CHECK(context, device.WriteBuffer(src.Value(), 0, Span<const u8>(data, sizeof(data))).IsOk());
+        NOVA_CHECK(context, device.Submit(read.Value()).IsOk());
+        NOVA_CHECK(context, device.Submit(readAgain.Value()).IsOk());
+        device.ReleasePreflightReservation(ready.Value().reservationId);
+        NOVA_CHECK(context, device.IsBufferRangeWritten(dst.Value(), 0, sizeof(data)));
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 void Null06CopyValidityNoLaundering(TestContext& context) {
     TestAllocator allocator;
     {
@@ -1056,6 +1173,559 @@ void Null06CopyValidityNoLaundering(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+// Stop at the first invalid setup result before accessing its Value().
+#define REQUIRE_RETIRE(expr) do { \
+    const bool passed = static_cast<bool>(expr); \
+    context.Check(passed, #expr, __FILE__, __LINE__); \
+    if (!passed) return false; \
+} while (false)
+
+bool SubmitRetirementCopy(TestContext& context, DeviceBase& d, AllocatorContext a, BufferHandle src, BufferHandle dst, SubmissionToken& token) {
+    CommandEncoder e;
+    CommandEncoderDescriptor desc{};
+    desc.arenaCapacityBytes = 8192u;
+    REQUIRE_RETIRE(e.Initialize(d, a, desc));
+    REQUIRE_RETIRE(e.CopyBufferToBuffer(src, 0, dst, 0, 16));
+    auto command = e.Finish();
+    REQUIRE_RETIRE(command);
+    auto submitted = d.Submit(command.Value());
+    REQUIRE_RETIRE(submitted);
+    token = submitted.Value();
+    return true;
+}
+
+bool ExerciseTextureRetirement(TestContext& context, AllocatorContext a, bool lose, bool offscreen) {
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4096u;
+    auto dev = NullDevice::Create(a, desc);
+    REQUIRE_RETIRE(dev);
+    auto& d = *dev.Value();
+    TextureDesc td{};
+    td.extent = {4u, 4u, 1u};
+    td.format = Format::RGBA8Unorm;
+    td.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
+    if (offscreen) td.usage = td.usage | TextureUsage::ColorAttachment;
+    auto tex = d.CreateTexture(td);
+    REQUIRE_RETIRE(tex);
+    const auto t = tex.Value();
+    const auto retire = [&](TextureViewHandle view) {
+        return offscreen ? d.RetireOffscreenTexture(t, view) : d.RetireTexture(t, view);
+    };
+    if (!offscreen) {
+        REQUIRE_RETIRE(d.RetireOffscreenTexture(t).Code() == ErrorCode::InvalidArgument);
+    }
+    auto attachment = td;
+    attachment.usage = TextureUsage::Sampled | TextureUsage::ColorAttachment;
+    const auto borrowed = d.CreateTexture(attachment);
+    REQUIRE_RETIRE(borrowed);
+    REQUIRE_RETIRE(d.RetireTexture(borrowed.Value()).Code() == ErrorCode::InvalidArgument);
+    const auto wrongView = d.CreateTextureView(borrowed.Value(), {});
+    REQUIRE_RETIRE(wrongView);
+    REQUIRE_RETIRE(retire(wrongView.Value()).Code() == ErrorCode::InvalidArgument);
+    REQUIRE_RETIRE(d.DestroyTextureView(wrongView.Value()));
+    REQUIRE_RETIRE(d.DestroyTexture(borrowed.Value()));
+    const auto destroyed = d.Stats().resourcesDestroyed;
+    auto own = d.CreateTextureView(t, {});
+    auto external = d.CreateTextureView(t, {});
+    REQUIRE_RETIRE(own && external);
+    REQUIRE_RETIRE(d.DestroyTexture(t).Code() == ErrorCode::InvalidState);
+    BufferDesc bd{};
+    bd.size = 32u;
+    bd.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+    BufferHandle fill[256]{};
+    for (auto& item : fill) {
+        const auto result = d.CreateBuffer(bd);
+        REQUIRE_RETIRE(result);
+        item = result.Value();
+    }
+    const auto src = d.CreateBuffer(bd);
+    const auto dst = d.CreateBuffer(bd);
+    REQUIRE_RETIRE(src && dst);
+    SubmissionToken first{}, second{};
+    REQUIRE_RETIRE(SubmitRetirementCopy(context, d, a, src.Value(), dst.Value(), first));
+    for (auto item : fill) REQUIRE_RETIRE(d.DestroyBuffer(item));
+    REQUIRE_RETIRE(d.PendingDeferredCount() == 256u);
+    REQUIRE_RETIRE(SubmitRetirementCopy(context, d, a, src.Value(), dst.Value(), second));
+    REQUIRE_RETIRE(first.value < second.value && !d.IsComplete(first));
+    // The queue is full. Transferred objects still have records, but a previously
+    // encoded command cannot publish new work or mark their contents written.
+    CommandEncoder encoder;
+    REQUIRE_RETIRE(encoder.Initialize(d, a, {}));
+    if (offscreen) {
+        RenderPassColorAttachment color{};
+        color.view = own.Value();
+        color.loadOp = LoadOp::Clear;
+        color.storeOp = StoreOp::Store;
+        RenderPassDesc pass{};
+        pass.colorAttachments = {&color, 1u};
+        REQUIRE_RETIRE(encoder.BeginRenderPass(pass) && encoder.EndRenderPass());
+    } else {
+        BufferTextureCopy copy{};
+        copy.buffer = src.Value();
+        copy.texture = t;
+        copy.bytesPerRow = 16;
+        copy.rowsPerImage = 2;
+        copy.extent = {4u, 2u, 1u};
+        REQUIRE_RETIRE(encoder.CopyBufferToTexture(copy));
+    }
+    const auto command = encoder.Finish();
+    REQUIRE_RETIRE(command);
+    PlannedSegmentDesc segment{&command.Value(), 7u};
+    FramePreflightRequest request{};
+    request.expectedEpoch = d.GetEpoch();
+    request.segments = {&segment, 1u};
+    const auto valid = d.PreflightFrame(request);
+    REQUIRE_RETIRE(valid && valid.Value().ok);
+    d.ReleasePreflightReservation(valid.Value().reservationId);
+    REQUIRE_RETIRE(retire(own.Value()));
+    const auto stale = d.PreflightFrame(request);
+    REQUIRE_RETIRE(stale && !stale.Value().ok && stale.Value().firstError.code == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.Submit(command.Value()).Code() == ErrorCode::InvalidState);
+    PlannedUploadDesc upload{};
+    upload.kind = ResourceKind::Texture;
+    upload.handleRaw = t.value;
+    upload.uploadIndex = 7u;
+    upload.bytesPerRow = 16;
+    upload.rowsPerImage = 2;
+    upload.extent = {4u, 2u, 1u};
+    request.uploads = {&upload, 1u};
+    const auto late = d.PreflightFrame(request);
+    REQUIRE_RETIRE(late && !late.Value().ok && late.Value().firstError.code == ErrorCode::InvalidState &&
+                   late.Value().firstError.uploadIndex == 7u && late.Value().firstError.resourceHandle == t.value);
+    REQUIRE_RETIRE(d.LastSubmittedToken().value == second.value &&
+                   !d.IsTextureRegionWritten(t, 0, 0, TextureAspect::Color, {}, upload.extent));
+    auto s = d.TextureRetirements();
+    REQUIRE_RETIRE(s.pendingTextures == 1u && s.pendingViews == 1u && s.queueFullRetries > 0u);
+    REQUIRE_RETIRE(retire(own.Value()).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.DestroyTextureView(own.Value()).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.DestroyTexture(t).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.CreateTextureView(t, {}).Code() == ErrorCode::InvalidState);
+    d.CollectGarbage();
+    REQUIRE_RETIRE(d.PendingDeferredCount() == 256u && d.Stats().resourcesDestroyed - destroyed == 0u);
+    if (lose) {
+        d.SimulateDeviceLost();
+        REQUIRE_RETIRE(d.IsLost());
+        s = d.TextureRetirements();
+        REQUIRE_RETIRE(s.pendingTextures == 0u && s.pendingViews == 0u);
+        REQUIRE_RETIRE(s.abandonedTextures == 1u && s.abandonedViews == 1u);
+        REQUIRE_RETIRE(s.reclaimedTextures == 0u && s.reclaimedViews == 0u);
+        auto next = NullDevice::Create(a, desc);
+        REQUIRE_RETIRE(next && next.Value()->GetEpoch() != d.GetEpoch());
+        REQUIRE_RETIRE(next.Value()->GetTextureDesc(t).Code() == ErrorCode::CrossContext);
+        REQUIRE_RETIRE(next.Value()->TextureRetirements().pendingTextures == 0u);
+        return true;
+    }
+    d.CompleteSubmissionsUpTo(first.value);
+    d.CollectGarbage();
+    s = d.TextureRetirements();
+    REQUIRE_RETIRE(s.pendingViews == 0u && s.pendingTextures == 1u);
+    REQUIRE_RETIRE(s.reclaimedViews == 1u && !d.IsComplete(second));
+    REQUIRE_RETIRE(d.Stats().resourcesDestroyed - destroyed == 256u);
+    REQUIRE_RETIRE(d.GetTextureViewTexture(external.Value()));
+    REQUIRE_RETIRE(d.DestroyTextureView(external.Value()));
+    d.CollectGarbage();
+    REQUIRE_RETIRE(d.Stats().resourcesDestroyed - destroyed == 256u);
+    REQUIRE_RETIRE(d.PendingDeferredCount() == 3u);
+    d.CompleteSubmissionsUpTo(second.value);
+    d.CollectGarbage();
+    s = d.TextureRetirements();
+    REQUIRE_RETIRE(s.pendingTextures == 0u && s.reclaimedTextures == 1u && s.reclaimedViews == 1u);
+    REQUIRE_RETIRE(s.abandonedTextures == 0u && s.abandonedViews == 0u);
+    REQUIRE_RETIRE(d.PendingDeferredCount() == 0u && d.Stats().resourcesDestroyed - destroyed == 259u);
+    REQUIRE_RETIRE(d.GetTextureDesc(t).IsErr());
+    REQUIRE_RETIRE(d.DestroyBuffer(src.Value()) && d.DestroyBuffer(dst.Value()));
+    REQUIRE_RETIRE(d.WaitIdle());
+    REQUIRE_RETIRE(d.Stats().liveResources == 0u);
+    return true;
+}
+
+#if NOVA_RHI_ENABLE_SWAPCHAIN
+// Simulate an allocation failure after part of the image set is materialized.
+// No image has been published, so no callback may wait for unrelated GPU work.
+class SwapchainAllocationDevice final : public DeviceBase {
+public:
+    SwapchainAllocationDevice(AllocatorContext allocator, const DeviceDesc& desc) noexcept
+        : DeviceBase(allocator, NullDevice::NullCaps(), desc) {}
+
+    [[nodiscard]] Result<TextureHandle> CreateTexture(const TextureDesc& desc) override {
+        if (failTexture != 0u && --failTexture == 0u) {
+            return Result<TextureHandle>::Failure(MakeError(ErrorCode::OutOfMemory, "swapchain test texture"));
+        }
+        return DeviceBase::CreateTexture(desc);
+    }
+
+    [[nodiscard]] Result<TextureViewHandle> CreateTextureView(TextureHandle texture,
+                                                            const TextureViewDesc& desc) override {
+        if (failView != 0u && --failView == 0u) {
+            return Result<TextureViewHandle>::Failure(MakeError(ErrorCode::OutOfMemory, "swapchain test view"));
+        }
+        return DeviceBase::CreateTextureView(texture, desc);
+    }
+
+    void OnBackendDestroy(ResourceKind kind, u64, u64) noexcept override {
+        if (kind == ResourceKind::Texture) ++texturesDestroyed;
+        if (kind == ResourceKind::TextureView) ++viewsDestroyed;
+    }
+
+    u32 failTexture = 0u;
+    u32 failView = 0u;
+    u32 texturesDestroyed = 0u;
+    u32 viewsDestroyed = 0u;
+};
+
+bool ExerciseSwapchainRollback(TestContext& context, AllocatorContext allocator, u32 fillCount) {
+    DeviceDesc deviceDesc{};
+    deviceDesc.backend = BackendType::Null;
+    deviceDesc.uploadRingBytes = 4096u;
+    NullSurface surface(Extent2D{80u, 60u}, Format::RGBA8Unorm);
+    SwapchainAllocationDevice device(allocator, deviceDesc);
+    REQUIRE_RETIRE(device.IsInitialized());
+    SwapchainDesc desc{};
+    desc.surface = &surface;
+    desc.imageCount = 3u;
+    desc.format = Format::RGBA8Unorm;
+
+    BufferDesc bufferDesc{};
+    bufferDesc.size = 32u;
+    bufferDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+    const auto src = device.CreateBuffer(bufferDesc);
+    const auto dst = device.CreateBuffer(bufferDesc);
+    REQUIRE_RETIRE(src && dst);
+    SubmissionToken token{};
+    REQUIRE_RETIRE(SubmitRetirementCopy(context, device, allocator, src.Value(), dst.Value(), token));
+    for (u32 i = 0; i < fillCount; ++i) {
+        const auto buffer = device.CreateBuffer(bufferDesc);
+        REQUIRE_RETIRE(buffer && device.DestroyBuffer(buffer.Value()));
+    }
+    REQUIRE_RETIRE(device.PendingDeferredCount() == fillCount);
+
+    for (u32 pass = 1u; pass <= 3u; ++pass) {
+        device.failTexture = 2u;
+        REQUIRE_RETIRE(device.CreateSwapchain(desc).Code() == ErrorCode::OutOfMemory);
+        REQUIRE_RETIRE(device.LiveTextureCount() == 0u && device.LiveTextureViewCount() == 0u);
+        device.failView = 3u;
+        REQUIRE_RETIRE(device.CreateSwapchain(desc).Code() == ErrorCode::OutOfMemory);
+        REQUIRE_RETIRE(device.LiveTextureCount() == 0u && device.LiveTextureViewCount() == 0u);
+        REQUIRE_RETIRE(device.LiveSwapchainCount() == 0u && device.PendingDeferredCount() == fillCount);
+        REQUIRE_RETIRE(device.texturesDestroyed == pass * 4u && device.viewsDestroyed == pass * 3u);
+        REQUIRE_RETIRE(!device.IsComplete(token));
+    }
+
+    const auto chain = device.CreateSwapchain(desc);
+    REQUIRE_RETIRE(chain && device.LiveTextureCount() == 3u && device.LiveTextureViewCount() == 3u);
+    REQUIRE_RETIRE(device.WaitIdle() && device.IsComplete(token) && device.PendingDeferredCount() == 0u);
+    REQUIRE_RETIRE(device.DestroySwapchain(chain.Value()));
+    REQUIRE_RETIRE(device.DestroyBuffer(src.Value()) && device.DestroyBuffer(dst.Value()));
+    REQUIRE_RETIRE(device.WaitIdle());
+    REQUIRE_RETIRE(device.LiveSwapchainCount() == 0u && device.LiveBufferCount() == 0u);
+    REQUIRE_RETIRE(device.LiveTextureCount() == 0u && device.LiveTextureViewCount() == 0u);
+    REQUIRE_RETIRE(device.texturesDestroyed == 15u && device.viewsDestroyed == 12u);
+    return true;
+}
+
+void Null10SwapchainRollback(TestContext& context) {
+    TestAllocator allocator;
+    NOVA_CHECK(context, ExerciseSwapchainRollback(context, allocator.Context(), 255u));
+    NOVA_CHECK(context, ExerciseSwapchainRollback(context, allocator.Context(), 256u));
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
+}
+#endif
+
+// Preserve the original Destroy* rejection contract. Only a successful transfer
+// permits a host to forget its handles, even when a new submission is in flight.
+bool ExerciseOwnedRetirement(TestContext& context, AllocatorContext a, bool lose) {
+    auto dev = MakeDevice(a);
+    REQUIRE_RETIRE(dev);
+    auto& d = *dev.Value();
+    BufferDesc bd{};
+    bd.size = 32u;
+    bd.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+    BufferHandle fill[256]{};
+    for (auto& item : fill) {
+        const auto created = d.CreateBuffer(bd);
+        REQUIRE_RETIRE(created);
+        item = created.Value();
+    }
+    const auto src = d.CreateBuffer(bd);
+    const auto dst = d.CreateBuffer(bd);
+    const auto owned = d.CreateBuffer(bd);
+    REQUIRE_RETIRE(src && dst && owned);
+    const auto vs = d.CreateShaderModule(ShaderDesc(ShaderStage::Vertex));
+    const auto fs = d.CreateShaderModule(ShaderDesc(ShaderStage::Fragment));
+    const auto group = d.CreateBindGroupLayout({});
+    REQUIRE_RETIRE(vs && fs && group);
+    PipelineLayoutDesc layoutDesc{};
+    layoutDesc.layouts = {&group.Value(), 1u};
+    const auto layout = d.CreatePipelineLayout(layoutDesc);
+    REQUIRE_RETIRE(layout);
+    RenderPipelineDesc pipelineDesc{};
+    pipelineDesc.layout = layout.Value();
+    pipelineDesc.vertexShader = vs.Value();
+    pipelineDesc.fragmentShader = fs.Value();
+    ColorTargetState color{};
+    color.format = Format::RGBA8Unorm;
+    pipelineDesc.colorTargets = {&color, 1u};
+    const auto pipeline = d.CreateRenderPipeline(pipelineDesc);
+    REQUIRE_RETIRE(pipeline);
+
+    SubmissionToken first{}, second{};
+    REQUIRE_RETIRE(SubmitRetirementCopy(context, d, a, src.Value(), dst.Value(), first));
+    for (auto item : fill) REQUIRE_RETIRE(d.DestroyBuffer(item));
+    REQUIRE_RETIRE(SubmitRetirementCopy(context, d, a, src.Value(), dst.Value(), second));
+    REQUIRE_RETIRE(d.DestroyBuffer(owned.Value()).Code() == ErrorCode::OutOfCapacity);
+    REQUIRE_RETIRE(d.GetBufferDesc(owned.Value()));
+    REQUIRE_RETIRE(d.DestroyPipelineLayout(layout.Value()).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.DestroyShaderModule(vs.Value()).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.DestroyBindGroupLayout(group.Value()).Code() == ErrorCode::InvalidState);
+    BindGroupDesc gd{};
+    gd.layout = group.Value();
+    const auto activeGroup = d.CreateBindGroup(gd);
+    REQUIRE_RETIRE(activeGroup);
+    REQUIRE_RETIRE(d.RetireBindGroupLayout(group.Value()));
+    REQUIRE_RETIRE(d.GetBindGroupGroup(activeGroup.Value()) && d.GetRenderPipelineInfo(pipeline.Value()));
+    REQUIRE_RETIRE(!d.CreateBindGroup(gd) && !d.CreatePipelineLayout(layoutDesc));
+    REQUIRE_RETIRE(d.CreateRenderPipeline(pipelineDesc).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.RetirePipelineLayout(layout.Value()));
+    REQUIRE_RETIRE(d.RetireShaderModule(fs.Value()));
+    REQUIRE_RETIRE(d.GetRenderPipelineInfo(pipeline.Value()) && d.GetPipelineLayoutGroup(layout.Value(), 0u));
+    REQUIRE_RETIRE(d.RetireBuffer(owned.Value()));
+    REQUIRE_RETIRE(d.RetireBuffer(owned.Value()).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.DestroyBuffer(owned.Value()).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.RetireRenderPipeline(pipeline.Value()));
+    REQUIRE_RETIRE(d.RetireShaderModule(vs.Value()));
+    REQUIRE_RETIRE(!d.CreateRenderPipeline(pipelineDesc) && !d.CreatePipelineLayout(layoutDesc));
+    // A new request may reuse one of the 256 detached slots, never the
+    // transferred buffer's live slot. Repeated polls cannot advance a token.
+    const auto fresh = d.CreateBuffer(bd);
+    REQUIRE_RETIRE(fresh && fresh.Value().Index() != owned.Value().Index());
+    d.Poll();
+    d.Poll();
+    REQUIRE_RETIRE(d.PendingDeferredCount() == 256u && d.Stats().resourcesDestroyed == 0u);
+    REQUIRE_RETIRE(d.LiveBufferCount() == 4u && d.LiveRenderPipelineCount() == 1u &&
+                   d.LivePipelineLayoutCount() == 1u && d.LiveBindGroupLayoutCount() == 1u &&
+                   d.LiveShaderCount() == 2u);
+    if (lose) {
+        d.SimulateDeviceLost();
+        REQUIRE_RETIRE(!d.RetireBuffer(fresh.Value()));
+        auto next = MakeDevice(a);
+        REQUIRE_RETIRE(next && next.Value()->RetireBuffer(owned.Value()).Code() == ErrorCode::CrossContext);
+        return true;
+    }
+    d.CompleteSubmissionsUpTo(first.value);
+    REQUIRE_RETIRE(!d.IsComplete(second) && d.GetBufferDesc(fresh.Value()));
+    REQUIRE_RETIRE(d.PendingDeferredCount() == 5u && d.Stats().resourcesDestroyed == 256u);
+    REQUIRE_RETIRE(d.GetBindGroupGroup(activeGroup.Value()) && d.LiveBindGroupLayoutCount() == 1u);
+    REQUIRE_RETIRE(d.DestroyBindGroup(activeGroup.Value()));
+    d.Poll();
+    REQUIRE_RETIRE(d.PendingDeferredCount() == 7u);
+    REQUIRE_RETIRE(d.LiveBufferCount() == 3u && !d.LiveRenderPipelineCount() &&
+                   !d.LivePipelineLayoutCount() && !d.LiveBindGroupLayoutCount() && !d.LiveShaderCount());
+    d.CompleteAllSubmissions();
+    d.Poll();
+    REQUIRE_RETIRE(!d.PendingDeferredCount() && d.Stats().resourcesDestroyed == 263u);
+    REQUIRE_RETIRE(d.DestroyBuffer(src.Value()) && d.DestroyBuffer(dst.Value()) && d.DestroyBuffer(fresh.Value()));
+    REQUIRE_RETIRE(d.Stats().resourcesDestroyed == 266u && !d.Stats().liveResources && !d.LiveBufferCount());
+    return true;
+}
+
+bool ExerciseBoundRetirement(TestContext& context, AllocatorContext a, bool invalidate) {
+    auto dev = MakeDevice(a);
+    REQUIRE_RETIRE(dev);
+    auto& d = *dev.Value();
+    BufferDesc bd{};
+    bd.size = 256u;
+    bd.usage = BufferUsage::CopyDst | BufferUsage::CopySrc | BufferUsage::Uniform;
+    const auto buffer = d.CreateBuffer(bd);
+    const auto src = d.CreateBuffer(bd);
+    REQUIRE_RETIRE(buffer && src);
+    BindingLayoutEntry uniform{};
+    uniform.type = BindingType::UniformBuffer;
+    uniform.visibility = ShaderStage::Vertex;
+    BindGroupLayoutDesc gd{};
+    gd.entries = {&uniform, 1u};
+    const auto groupLayout = d.CreateBindGroupLayout(gd);
+    REQUIRE_RETIRE(groupLayout);
+    BindGroupEntry entry{};
+    entry.resource = BindGroupResource::FromBuffer(buffer.Value(), 0u, UINT64_MAX);
+    BindGroupDesc groupDesc{};
+    groupDesc.layout = groupLayout.Value();
+    groupDesc.entries = {&entry, 1u};
+    const auto group = d.CreateBindGroup(groupDesc);
+    REQUIRE_RETIRE(group);
+    PipelineLayoutDesc layoutDesc{};
+    layoutDesc.layouts = {&groupLayout.Value(), 1u};
+    const auto layout = d.CreatePipelineLayout(layoutDesc);
+    const auto vs = d.CreateShaderModule(ShaderDesc(ShaderStage::Vertex));
+    const auto fs = d.CreateShaderModule(ShaderDesc(ShaderStage::Fragment));
+    REQUIRE_RETIRE(layout && vs && fs);
+    RenderPipelineDesc pd{};
+    pd.layout = layout.Value();
+    pd.vertexShader = vs.Value();
+    pd.fragmentShader = fs.Value();
+    ColorTargetState color{};
+    color.format = Format::RGBA8Unorm;
+    pd.colorTargets = {&color, 1u};
+    const auto pipeline = d.CreateRenderPipeline(pd);
+    REQUIRE_RETIRE(pipeline);
+    if (invalidate) {
+        auto copy = MakeEncoder(d, a);
+        REQUIRE_RETIRE(copy && copy.Value().CopyBufferToBuffer(src.Value(), 0u, buffer.Value(), 0u, 16u));
+        auto cmd = copy.Value().Finish();
+        REQUIRE_RETIRE(cmd);
+        d.SimulateNextSubmitPartialFailure(1u);
+        REQUIRE_RETIRE(!d.Submit(cmd.Value()));
+        REQUIRE_RETIRE(d.IsResourceContentsInvalidated(ResourceKind::Buffer, buffer.Value().value));
+    }
+    REQUIRE_RETIRE(d.DestroyBuffer(buffer.Value()).Code() == ErrorCode::InvalidState);
+    REQUIRE_RETIRE(d.RetireBuffer(buffer.Value()));
+    REQUIRE_RETIRE(d.CreateBindGroup(groupDesc).Code() == ErrorCode::InvalidState);
+    const u8 bytes[4]{};
+    REQUIRE_RETIRE(!d.WriteBuffer(buffer.Value(), 0u, {bytes, sizeof(bytes)}));
+    REQUIRE_RETIRE(d.RetireBindGroupLayout(groupLayout.Value()));
+    REQUIRE_RETIRE(!d.CreateRenderPipeline(pd));
+    REQUIRE_RETIRE(d.RetirePipelineLayout(layout.Value()));
+    REQUIRE_RETIRE(d.RetireShaderModule(vs.Value()) && d.RetireShaderModule(fs.Value()));
+    d.Poll();
+    REQUIRE_RETIRE(d.GetBufferDesc(buffer.Value()) && d.GetBindGroupEntries(group.Value()));
+    const auto texture = d.CreateTexture(ColorTextureDesc(32u, 32u, Format::RGBA8Unorm));
+    REQUIRE_RETIRE(texture);
+    const auto view = d.CreateTextureView(texture.Value(), {});
+    REQUIRE_RETIRE(view);
+    RenderPassColorAttachment attachment{};
+    attachment.view = view.Value();
+    attachment.loadOp = LoadOp::Clear;
+    attachment.storeOp = StoreOp::Store;
+    RenderPassDesc pass{};
+    pass.colorAttachments = {&attachment, 1u};
+    auto draw = MakeEncoder(d, a);
+    REQUIRE_RETIRE(draw && draw.Value().BeginRenderPass(pass));
+    REQUIRE_RETIRE(draw.Value().SetPipeline(pipeline.Value()) && draw.Value().SetBindGroup(0u, group.Value()));
+    REQUIRE_RETIRE(draw.Value().Draw(3u) && draw.Value().EndRenderPass());
+    auto commands = draw.Value().Finish();
+    REQUIRE_RETIRE(commands);
+    const auto submitted = d.Submit(commands.Value());
+    REQUIRE_RETIRE(invalidate ? submitted.Code() == ErrorCode::InvalidState : submitted.IsOk());
+    REQUIRE_RETIRE(d.IsResourceContentsInvalidated(ResourceKind::Buffer, buffer.Value().value) == invalidate);
+    d.CompleteAllSubmissions();
+    REQUIRE_RETIRE(d.DestroyRenderPipeline(pipeline.Value()));
+    d.Poll();
+    REQUIRE_RETIRE(d.LiveBindGroupLayoutCount() == 1u && d.LiveBufferCount() == 2u);
+    REQUIRE_RETIRE(d.DestroyBindGroup(group.Value()));
+    d.Poll();
+    REQUIRE_RETIRE(d.DestroyTextureView(view.Value()) && d.DestroyTexture(texture.Value()));
+    REQUIRE_RETIRE(d.DestroyBuffer(src.Value()));
+    REQUIRE_RETIRE(!d.LiveBufferCount() && !d.LiveBindGroupLayoutCount() && !d.Stats().liveResources);
+    return true;
+}
+
+// Reach the counter boundary without allocating billions of bind entries.
+// Also model backend rollback after the front-end accepted a provisional group.
+class ReferenceTestDevice final : public DeviceBase {
+public:
+    explicit ReferenceTestDevice(AllocatorContext a) noexcept : DeviceBase(a, NullDevice::NullCaps(), {}) {}
+    void Inject(u32 count) noexcept { m_buffers.Slots()[0].record.bindingReferences = count; }
+    u32 References() const noexcept { return m_buffers.Slots()[0].record.bindingReferences; }
+    void Rollback(BindGroupHandle h) noexcept { DiscardUnpublished(h); }
+    bool LoseEpoch() noexcept {
+        MarkDeviceLost(ErrorCode::DeviceLost);
+        if (!ResetResourceTablesForNewEpoch(AllocateNextDeviceEpoch())) return false;
+        m_lost = false;
+        m_lostReason = ErrorCode::Ok;
+        return true;
+    }
+};
+
+bool ExerciseReferenceCounts(TestContext& context, AllocatorContext a) {
+    ReferenceTestDevice d(a);
+    REQUIRE_RETIRE(d.IsInitialized());
+    BufferDesc bd{};
+    bd.size = 256u;
+    bd.usage = BufferUsage::Uniform;
+    const auto buffer = d.CreateBuffer(bd);
+    REQUIRE_RETIRE(buffer);
+    BindingLayoutEntry layoutEntries[2]{};
+    BindGroupEntry entries[2]{};
+    for (u32 i = 0; i < 2; ++i) {
+        layoutEntries[i].binding = i;
+        layoutEntries[i].type = BindingType::UniformBuffer;
+        layoutEntries[i].visibility = ShaderStage::Vertex;
+        entries[i].binding = i;
+        entries[i].resource = BindGroupResource::FromBuffer(buffer.Value(), 0u, UINT64_MAX);
+    }
+    BindGroupLayoutDesc gd{};
+    gd.entries = {layoutEntries, 2u};
+    const auto layout = d.CreateBindGroupLayout(gd);
+    REQUIRE_RETIRE(layout);
+    BindGroupDesc desc{};
+    desc.layout = layout.Value();
+    desc.entries = {entries, 2u};
+    entries[1].resource = BindGroupResource::FromBuffer(buffer.Value(), 0u, 512u);
+    REQUIRE_RETIRE(!d.CreateBindGroup(desc) && !d.References());
+    entries[1].resource = entries[0].resource;
+    d.Inject(0x7ffffffeu);
+    REQUIRE_RETIRE(d.CreateBindGroup(desc).Code() == ErrorCode::OutOfCapacity);
+    REQUIRE_RETIRE(d.References() == 0x7ffffffeu && !d.LiveBindGroupCount());
+    d.Inject(0x7ffffffdu);
+    const auto last = d.CreateBindGroup(desc);
+    REQUIRE_RETIRE(last && d.References() == 0x7fffffffu);
+    REQUIRE_RETIRE(!d.CreateBindGroup(desc) && d.References() == 0x7fffffffu);
+    d.Rollback(last.Value());
+    REQUIRE_RETIRE(d.References() == 0x7ffffffdu && !d.LiveBindGroupCount());
+    d.Inject(0u);
+    const auto first = d.CreateBindGroup(desc);
+    const auto second = d.CreateBindGroup(desc);
+    REQUIRE_RETIRE(first && second && d.References() == 4u);
+    REQUIRE_RETIRE(!d.DestroyBindGroup(last.Value()) && d.References() == 4u);
+    REQUIRE_RETIRE(d.RetireBuffer(buffer.Value()) && !d.CreateBindGroup(desc));
+    REQUIRE_RETIRE(d.DestroyBindGroup(first.Value()) && d.References() == 2u);
+    d.Poll();
+    REQUIRE_RETIRE(d.GetBufferDesc(buffer.Value()));
+    REQUIRE_RETIRE(d.DestroyBindGroup(second.Value()) && !d.References());
+    d.Poll();
+    REQUIRE_RETIRE(!d.LiveBufferCount() && !d.LiveBindGroupCount());
+
+    const auto reused = d.CreateBuffer(bd);
+    REQUIRE_RETIRE(reused && !d.References());
+    entries[0].resource = entries[1].resource = BindGroupResource::FromBuffer(reused.Value(), 0u, UINT64_MAX);
+    const auto old = d.CreateBindGroup(desc);
+    REQUIRE_RETIRE(old && d.RetireBuffer(reused.Value()) && d.LoseEpoch());
+    REQUIRE_RETIRE(!d.LiveBindGroupCount() && !d.LiveBufferCount());
+    const auto fresh = d.CreateBuffer(bd);
+    const auto freshLayout = d.CreateBindGroupLayout(gd);
+    REQUIRE_RETIRE(fresh && freshLayout && !d.References());
+    entries[0].resource = entries[1].resource = BindGroupResource::FromBuffer(fresh.Value(), 0u, UINT64_MAX);
+    desc.layout = freshLayout.Value();
+    const auto provisional = d.CreateBindGroup(desc);
+    REQUIRE_RETIRE(provisional && d.References() == 2u);
+    d.Rollback(old.Value());
+    REQUIRE_RETIRE(d.References() == 2u && !d.DestroyBuffer(fresh.Value()));
+    d.Rollback(provisional.Value());
+    REQUIRE_RETIRE(!d.References() && d.DestroyBuffer(fresh.Value()) && d.DestroyBindGroupLayout(freshLayout.Value()));
+    return true;
+}
+
+#undef REQUIRE_RETIRE
+
+void Null09TextureRetirement(TestContext& context) {
+    TestAllocator allocator;
+    NOVA_CHECK(context, ExerciseTextureRetirement(context, MakeAllocatorContext(allocator), false, false));
+    NOVA_CHECK(context, ExerciseTextureRetirement(context, MakeAllocatorContext(allocator), true, false));
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
+}
+
+void Null12OffscreenRetirement(TestContext& context) {
+    TestAllocator allocator;
+    NOVA_CHECK(context, ExerciseReferenceCounts(context, MakeAllocatorContext(allocator)));
+    NOVA_CHECK(context, ExerciseBoundRetirement(context, MakeAllocatorContext(allocator), false));
+    NOVA_CHECK(context, ExerciseBoundRetirement(context, MakeAllocatorContext(allocator), true));
+    NOVA_CHECK(context, ExerciseOwnedRetirement(context, MakeAllocatorContext(allocator), false));
+    NOVA_CHECK(context, ExerciseOwnedRetirement(context, MakeAllocatorContext(allocator), true));
+    NOVA_CHECK(context, ExerciseTextureRetirement(context, MakeAllocatorContext(allocator), false, true));
+    NOVA_CHECK(context, ExerciseTextureRetirement(context, MakeAllocatorContext(allocator), true, true));
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
+}
+
 } // namespace
 
 void RunNullTests(TestContext& context) {
@@ -1071,6 +1741,14 @@ void RunNullTests(TestContext& context) {
             Null05SegmentedSubmitPreflightAndPrefix);
     RunCase(context, "NULL-06 TD-015 buffer and texture copy validity propagation without laundering",
             Null06CopyValidityNoLaundering);
+    RunCase(context, "NULL-07 partial failure, reverse order rejection and cross-segment recovery",
+            Null07FrameRecovery);
+    RunCase(context, "NULL-08 planned host restore only at the declaring segment", Null08PlannedRecovery);
+    RunCase(context, "NULL-09 texture retirement, queue pressure, token order and loss", Null09TextureRetirement);
+#if NOVA_RHI_ENABLE_SWAPCHAIN
+    RunCase(context, "NULL-10 unpublished swapchain rollback under queue pressure", Null10SwapchainRollback);
+#endif
+    RunCase(context, "NULL-12 offscreen ownership, queue pressure, token order and loss", Null12OffscreenRetirement);
 }
 
 } // namespace nova::rhi::test

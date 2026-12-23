@@ -71,8 +71,12 @@ ui::FontFaceMetrics CoreText::QueryFaceMetrics(StringView family, uint16_t pixel
 bool CoreText::RasterizeGlyph(const ui::GlyphRasterizeRequest& request, Span<uint8_t> pixels,
                               ui::RasterizedGlyphInfo& info) noexcept {
     info = {};
+    if (!request.IsValidRunSpacing()) {
+        info.hostFailed = true;
+        return false;
+    }
     const uint32_t cp = request.codepoint;
-    if (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) {
+    if (request.runUtf8.IsEmpty() && (cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu))) {
         return false;
     }
     UIFont* base = Face(request.family, request.pixelSize, request.weight, request.scale, request.style != 0);
@@ -81,6 +85,90 @@ bool CoreText::RasterizeGlyph(const ui::GlyphRasterizeRequest& request, Span<uin
         return false;
     }
     info.actualScale = request.scale;
+    if (!request.runUtf8.IsEmpty()) {
+        @autoreleasepool {
+            const bool spaced = request.letterSpacingPx != 0;
+            // Keep failures observable until the entire line has been accepted.
+            info.hostFailed = spaced;
+            if (!request.runUtf8.Data() || (spaced && request.runUtf8.Size() > 4096u)) return false;
+            NSString* text = [[NSString alloc] initWithBytes:request.runUtf8.Data() length:request.runUtf8.Size()
+                                                   encoding:NSUTF8StringEncoding];
+            if (!text.length) return false;
+            NSMutableParagraphStyle* style = [[NSMutableParagraphStyle alloc] init];
+            style.baseWritingDirection = request.runRtl ? NSWritingDirectionRightToLeft : NSWritingDirectionLeftToRight;
+            NSDictionary* attributes = @{NSFontAttributeName:base, NSParagraphStyleAttributeName:style,
+                                         NSForegroundColorAttributeName:UIColor.whiteColor};
+            if (spaced) {
+                // The bitmap uses backing pixels. The caller has already applied the scale.
+                NSMutableDictionary* adjusted = [attributes mutableCopy];
+                if (!adjusted) return false;
+                adjusted[NSKernAttributeName] = @(request.letterSpacingPx);
+                attributes = adjusted;
+            }
+            NSAttributedString* input = [[NSAttributedString alloc] initWithString:text attributes:attributes];
+            if (!input) return false;
+            CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)input);
+            if (!line) {
+                info.hostFailed = true;
+                return false;
+            }
+            const CGRect bounds = CGRectIntegral(CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds));
+            const double advance = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+            if (!isfinite(advance) || advance < INT32_MIN || advance > INT32_MAX) {
+                CFRelease(line);
+                info.hostFailed = true;
+                return false;
+            }
+            info.advancePx = static_cast<int32_t>(lround(advance));
+            info.actualFontId = FontId((__bridge CTFontRef)base);
+            if (spaced && [text rangeOfCharacterFromSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet.invertedSet].location == NSNotFound) {
+                CFRelease(line);
+                if (info.advancePx < 0) return false;
+                info.isWhitespace = true;
+                info.found = true;
+                info.hostFailed = false;
+                info.appliedLetterSpacingPx = request.letterSpacingPx;
+                return true;
+            }
+            if (CGRectIsEmpty(bounds) || (spaced && info.advancePx <= 0)) {
+                CFRelease(line);
+                return false;
+            }
+            const CGFloat left = CGRectGetMinX(bounds);
+            const CGFloat top = CGRectGetMaxY(bounds);
+            if (!isfinite(bounds.size.width) || !isfinite(bounds.size.height) ||
+                !isfinite(left) || !isfinite(top) ||
+                bounds.size.width > INT32_MAX || bounds.size.height > INT32_MAX ||
+                left < INT32_MIN || left > INT32_MAX || top < INT32_MIN || top > INT32_MAX) {
+                CFRelease(line);
+                info.hostFailed = true;
+                return false;
+            }
+            info.bitmapWidth = static_cast<int32_t>(bounds.size.width);
+            info.bitmapHeight = static_cast<int32_t>(bounds.size.height);
+            info.bearingX = static_cast<int32_t>(CGRectGetMinX(bounds));
+            info.bearingY = static_cast<int32_t>(CGRectGetMaxY(bounds));
+            const size_t width = static_cast<size_t>(info.bitmapWidth);
+            const size_t height = static_cast<size_t>(info.bitmapHeight);
+            CGContextRef bitmap = nullptr;
+            if (width && height <= pixels.Size() / width && pixels.Data()) {
+                memset(pixels.Data(), 0, width * height);
+                bitmap = CGBitmapContextCreate(pixels.Data(), width, height, 8, width, nullptr, kCGImageAlphaOnly);
+            }
+            if (bitmap) {
+                CGContextSetShouldSmoothFonts(bitmap, false);
+                CGContextSetTextPosition(bitmap, -CGRectGetMinX(bounds), -CGRectGetMinY(bounds));
+                CTLineDraw(line, bitmap);
+                CGContextRelease(bitmap);
+                info.found = true;
+                info.appliedLetterSpacingPx = request.letterSpacingPx;
+            }
+            CFRelease(line);
+            info.hostFailed = !info.found;
+            return info.found;
+        }
+    }
     if (ui::IsZeroWidthWhitespace(cp)) {
         info.isWhitespace = true;
         info.found = true;

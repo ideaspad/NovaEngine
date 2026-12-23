@@ -222,6 +222,7 @@ enum class ScriptSamplerMode : uint8_t {
 struct ScriptSpriteVisualDesc {
     // 0 selects the built-in default sprite/white texture; non-zero must be a declared project texture/atlas ID.
     uint64_t textureAssetId = 0u;
+    // Selects a declared tile when the project PNG has a tile table. Explicit UVs override it.
     uint32_t atlasTileIndex = 0u;
     float u0 = 0.0f;
     float v0 = 0.0f;
@@ -252,6 +253,10 @@ struct ScriptCameraRequest {
 
 struct ScriptVfxEventRequest {
     // 0 targets the active default emitter if configured; non-zero must be a declared project VFX asset ID.
+    // Fixed step only. x/y are a local point when a UUID is supplied, otherwise a world point.
+    // The attachment is sampled once, after candidate scene refresh. A non-zero ID requires an
+    // immediate NEF1 burst with matching count and default direction, scale and tint. Its receipt
+    // carries the instance handle without consuming a script-local reference.
     uint64_t effectAssetId = 0u;
     ScriptEntityUuid attachEntityUuid{};
     float x = 0.0f;
@@ -854,7 +859,13 @@ inline constexpr size_t kScriptPresentationCmdWireBytes = 104u;
             }
             break;
         case ScriptUnifiedOpCode::PresTweenControl:
-            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            // A control targets either this batch's typed local or a previously
+            // published slot. A mixed identity must not silently pick a winner.
+            if (cmd.keyA != 0u) {
+                if (cmd.keyA >= UINT32_MAX || cmd.targetLocalRef != 0u) return badArg(1u);
+            } else if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) {
+                return badArg(1u);
+            }
             if (cmd.u32A == 0u || cmd.u32B > 3u || !ValidateNonNegativeFinite(cmd.f3)) return badArg(2u);
             break;
         case ScriptUnifiedOpCode::PresGeometrySetPoints:
@@ -937,18 +948,27 @@ inline constexpr size_t kScriptPresentationCmdWireBytes = 104u;
             break;
         case ScriptUnifiedOpCode::PresUiBindImage:
         case ScriptUnifiedOpCode::PresUiBindVisual:
-            if (cmd.keyA == 0u || cmd.keyB == 0u || !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) ||
-                cmd.u32B == 0u) {
+        case ScriptUnifiedOpCode::PresUiUnbind: {
+            // Explicit leases must match an already mounted binding. A declared visual
+            // is resolved in the committed window table after same-step window pushes.
+            const bool unbind = cmd.opcode == ScriptUnifiedOpCode::PresUiUnbind;
+            const bool declared = cmd.flags == 1u && cmd.opcode != ScriptUnifiedOpCode::PresUiBindImage;
+            if (!cmd.keyA || !cmd.keyB || (declared ? cmd.u32B != 0u : (cmd.flags != 0u || !cmd.u32B)) ||
+                (!unbind && !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false))) {
                 return badArg(1u);
             }
             break;
-        case ScriptUnifiedOpCode::PresUiUnbind:
-            if (cmd.keyA == 0u || cmd.keyB == 0u || cmd.u32B == 0u) return badArg(1u);
-            break;
+        }
         case ScriptUnifiedOpCode::PresEffectDetach:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) || cmd.u32A == 0u) {
+                return badArg(1u);
+            }
+            break;
         case ScriptUnifiedOpCode::PresEffectStopEmission:
         case ScriptUnifiedOpCode::PresEffectRelease:
-            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) || cmd.u32A == 0u) {
+            if (cmd.u32A == 0u ||
+                (cmd.keyA != 0u ? cmd.keyA >= UINT32_MAX || cmd.targetLocalRef != 0u
+                                : !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false))) {
                 return badArg(1u);
             }
             break;

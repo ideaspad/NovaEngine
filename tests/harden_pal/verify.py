@@ -12,11 +12,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_harden_pal"
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
@@ -192,6 +199,19 @@ def build_config_direct_emxx(out: Path, build_dir: Path, env: dict, name: str, s
         "-o",
         (build_dir / "pal_harden_runner.js").as_posix(),
     )
+    if not sanitizer:
+        # Keep the real capture/resize regression out of the PAL purity binary.
+        camera = ROOT / "engine/camera/2d"
+        inputs = ROOT / "engine/input"
+        sources = (camera / "screen_adapter.cpp", camera / "camera2d_controller.cpp",
+                   camera / "camera2d_system.cpp", camera / "camera2d_director.cpp",
+                   camera / "parallax2d.cpp", inputs / "key_codes.cpp", inputs / "raw_events.cpp",
+                   inputs / "action_map.cpp", inputs / "input_router.cpp", HERE / "test_resume.cpp")
+        invoke(build_dir, env, "em++", *common_cxx, "-ffp-contract=off", *inc_flags,
+               f"-I{camera.as_posix()}", f"-I{inputs.as_posix()}", *sources,
+               build_dir / "nova_foundation.o", pal_dir / "host.o",
+               *(flag for flag in link_flags if not flag.startswith("-Wl,-Map=")),
+               "-o", build_dir / "pal_resume_test.js")
     return build_dir
 
 
@@ -349,9 +369,18 @@ def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
             cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
 
         invoke(build_dir, env, *cmake_cmd)
-        invoke(build_dir, env, "cmake", "--build", build_dir, "--target", "pal_harden_runner", "--parallel", "6")
+        targets = ["pal_harden_runner"]
+        if not sanitizer:
+            targets.append("pal_resume_test")
+        invoke(build_dir, env, "cmake", "--build", build_dir, "--target", *targets, "--parallel", "6")
     else:
         build_config_direct_emxx(out, build_dir, env, name, sanitizer)
+
+    if not sanitizer:
+        run, _ = invoke(build_dir, env, "node", build_dir / "pal_resume_test.js")
+        require("PAL_RESUME_PASS failed_cancellations=4 cancellations=1 stale_clicks=0 first_clicks=1"
+                in run.stdout, "PAL + input cancellation/first-interaction test failed")
+        (build_dir / "pal_resume.log").write_text(run.stdout, encoding="utf-8")
 
     # Verify compile flags on our own source files
     expected_flags = [
@@ -377,7 +406,7 @@ def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
     # Verify link map has zero forbidden dependencies
     map_path = build_dir / "pal_harden_runner.map"
     map_text = map_path.read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     if hit:
         snippet = map_text[max(0, hit.start() - 80) : hit.end() + 80]
         raise RuntimeError(f"Forbidden link dependency in {map_path}: {snippet}")

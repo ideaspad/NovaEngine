@@ -75,6 +75,11 @@ endif()
 if(NOVA_BUILD_UI AND NOT NOVA_BUILD_RENDERING)
     message(FATAL_ERROR "NOVA_BUILD_UI=ON requires NOVA_BUILD_RENDERING=ON")
 endif()
+# Select the effective profile before adding dependencies and registering tests.
+# A diagnostic override must not persist after the caller switches profiles.
+if(NOVA_BUILD_RUNTIME_2D AND NOVA_DIAG_PROFILE_MODE STREQUAL "SHIPPING")
+    set(NOVA_SHIPPING ON)
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/NovaFoundation.cmake)
 
 # Scene and script consumers also exist without the headless executable.

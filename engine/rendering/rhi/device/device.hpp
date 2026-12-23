@@ -19,6 +19,18 @@ namespace nova::rhi {
 
 class CommandBuffer;
 
+// Device-owner-thread transfers only. "Reclaimed" includes resources handed
+// to the ordinary token-gated deletion queue, not necessarily GPU completion.
+struct TextureRetirementStats {
+    u64 pendingTextures = 0;
+    u64 pendingViews = 0;
+    u64 reclaimedTextures = 0;
+    u64 reclaimedViews = 0;
+    u64 queueFullRetries = 0;
+    u64 abandonedTextures = 0;
+    u64 abandonedViews = 0;
+};
+
 struct DeviceCaps {
     BackendType backend = BackendType::Null;
     DeviceTier tier = DeviceTier::Tier1;
@@ -72,6 +84,7 @@ public:
     virtual ~IDevice() = default;
 
     [[nodiscard]] virtual BackendType GetBackendType() const noexcept = 0;
+    [[nodiscard]] virtual ShaderCacheIdentity GetShaderCacheIdentity() const noexcept { return {}; }
     [[nodiscard]] virtual DeviceTier GetTier() const noexcept = 0;
     [[nodiscard]] virtual Feature GetFeatures() const noexcept = 0;
     [[nodiscard]] virtual const Limits& GetLimits() const noexcept = 0;
@@ -159,6 +172,21 @@ public:
                                                       Extent3D /*extent*/) const noexcept {
         return false;
     }
+
+    // Transfer a sampled non-attachment texture and its optional owned view together. The device
+    // releases the view first, then the parent after outstanding external views
+    // are returned. No new views or bind groups may be made after transfer.
+    // Both retirement paths reject new submissions and planned uploads, even
+    // for commands encoded before transfer. Existing GPU work completes normally.
+    // External views can still be inspected and returned by their owners.
+    // A failed call leaves both objects owned by the caller.
+    [[nodiscard]] virtual Result<void> RetireTexture(TextureHandle texture, TextureViewHandle ownedView = {}) = 0;
+    [[nodiscard]] virtual TextureRetirementStats TextureRetirements() const noexcept = 0;
+
+    // Transfer an owned sampled color attachment and optionally its owned view.
+    // Presentable images and borrowed swapchain resources are never eligible.
+    [[nodiscard]] virtual Result<void> RetireOffscreenTexture(TextureHandle texture,
+                                                               TextureViewHandle ownedView = {}) = 0;
 };
 
 } // namespace nova::rhi

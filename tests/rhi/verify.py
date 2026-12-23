@@ -580,7 +580,7 @@ def find_kv(entries: list[dict], **criteria) -> dict | None:
 
 def cleanup_output(output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    for name in ("wasm", "logs", "cmake_wrapper", "artifacts", "chrome-profile", "negative"):
+    for name in ("wasm", "logs", "cmake_wrapper", "artifacts", "chrome-profile", "observed", "negative"):
         target = output / name
         if target.exists():
             shutil.rmtree(target)
@@ -620,6 +620,51 @@ def decode_webgl2_artifacts(result: dict, out_dir: Path, logs_dir: Path) -> tupl
         write_rgba(out_dir / f"webgl2_{name}.rgba", data)
         write_ppm(out_dir / f"webgl2_{name}.ppm", data)
     return ok, errors
+
+
+def run_webgl2_browser(chrome: str, serve_dir: Path, output: Path, observe_loss: bool) -> dict:
+    """Run each loss path in a fresh browser context and retain separate evidence."""
+    logs_dir = output / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    server = ResultServer(serve_dir)
+    server.start()
+    try:
+        page = "harness.html?observeLoss=1" if observe_loss else ""
+        chrome_cmd = [
+            chrome,
+            "--headless=new",
+            "--enable-webgl",
+            "--ignore-gpu-blocklist",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            f"--user-data-dir={output / 'chrome-profile'}",
+            f"http://127.0.0.1:{server.port}/{page}",
+        ]
+        with (logs_dir / "chrome_stdout.log").open("wb") as out_file, \
+                (logs_dir / "chrome_stderr.log").open("wb") as err_file:
+            proc = subprocess.Popen(chrome_cmd, stdout=out_file, stderr=err_file)
+            try:
+                server.event.wait(180)
+            finally:
+                if proc.poll() is None:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20)
+                    else:
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=10)
+    finally:
+        server.stop()
+        (logs_dir / "http_requests.log").write_text("\n".join(server.requests) + "\n", encoding="utf-8")
+    result = server.result or {}
+    (output / "webgl2_result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8", newline="\n")
+    text = "\n".join(result.get("logs", []))
+    (output / "webgl2_output.txt").write_text(text + "\n", encoding="utf-8", newline="\n")
+    return result
 
 
 def validation_gate(errors: int, warnings: int) -> bool:
@@ -826,6 +871,7 @@ def main(argv=None) -> int:
 
     webgl2_text = ""
     webgl2_result = {}
+    submit_result = {}
     webgl2_artifacts_dir = artifacts / "webgl2"
     webgl2_artifacts_dir.mkdir(parents=True, exist_ok=True)
     serve_dir = wasm_dir / "bin"
@@ -833,41 +879,36 @@ def main(argv=None) -> int:
     webgl2_wasm = serve_dir / "rhi_conformance_webgl2.wasm"
     if webgl2_js.is_file() and webgl2_wasm.is_file():
         (serve_dir / "harness.html").write_text(HARNESS_HTML, encoding="utf-8", newline="\n")
-        server = ResultServer(serve_dir)
-        server.start()
-        profile_dir = output / "chrome-profile"
-        chrome_cmd = [
-            chrome,
-            "--headless=new",
-            "--enable-webgl",
-            "--ignore-gpu-blocklist",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-networking",
-            f"--user-data-dir={profile_dir}",
-            f"http://127.0.0.1:{server.port}/",
-        ]
-        chrome_stdout = logs_dir / "chrome_stdout.log"
-        chrome_stderr = logs_dir / "chrome_stderr.log"
-        with chrome_stdout.open("wb") as out_file, chrome_stderr.open("wb") as err_file:
-            proc = subprocess.Popen(chrome_cmd, stdout=out_file, stderr=err_file)
-            server.event.wait(180)
-            if proc.poll() is None:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20)
-                else:
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        server.stop()
-        (logs_dir / "http_requests.log").write_text("\n".join(server.requests) + "\n", encoding="utf-8")
-        webgl2_result = server.result or {}
-        (output / "webgl2_result.json").write_text(json.dumps(webgl2_result, indent=2) + "\n", encoding="utf-8",
-                                                   newline="\n")
+        webgl2_result = run_webgl2_browser(chrome, serve_dir, output, observe_loss=False)
+        submit_result = run_webgl2_browser(chrome, serve_dir, output / "observed", observe_loss=True)
         webgl2_text = "\n".join(webgl2_result.get("logs", []))
-        (output / "webgl2_output.txt").write_text(webgl2_text + "\n", encoding="utf-8", newline="\n")
+        for mode, result in (("hook", webgl2_result), ("submit", submit_result)):
+            text = "\n".join(result.get("logs", []))
+            record(f"C07_LOSS_MODE source={mode}" in result.get("logs", []),
+                   f"CONF-05 {mode} completed requested context loss path")
+            queue = parse_kv_lines(text, "C07_QUEUE")
+            record(len(queue) == 1 and queue[0].get("pending") == "256" and queue[0].get("complete") == "0"
+                   and queue[0].get("liveBefore") not in (None, "0")
+                   and queue[0]["liveBefore"] == queue[0].get("liveAfter"),
+                   f"C07 {mode} shader failure leaves live count and in-flight queue unchanged")
+            before = find_kv(parse_kv_lines(text, "CONF05_PRELOSS"), backend="webgl2") or {}
+            lost = find_kv(parse_kv_lines(text, "CONF05_LOSS"), backend="webgl2") or {}
+            restored = find_kv(parse_kv_lines(text, "CONF05_RECOVERY"), backend="webgl2") or {}
+            record(lost.get("status") == "PASS" and lost.get("oldHandlesRejected") == "1" and
+                   lost.get("lost") == "1" and restored.get("status") == "PASS" and
+                   restored.get("oldEpochHandlesRejected") == "1" and
+                   before.get("epoch") not in (None, "0") and lost.get("epoch") not in (None, "0") and
+                   restored.get("oldEpoch") == before["epoch"] and restored.get("newEpoch") == lost["epoch"] and
+                   before["epoch"] != lost["epoch"],
+                   f"CONF-05 {mode} rejects old handles and advances epoch")
+        record(not submit_result.get("error") and submit_result.get("phase1") == 0 and
+               submit_result.get("phase2") == 0 and submit_result.get("lostEvent") and
+               submit_result.get("restoredEvent") and (submit_result.get("glInfo") or {}).get("isContextLost") is False,
+               "CONF-05 submit-before-event run completes both phases and restores context")
+        for scene in ARTIFACT_NAMES:
+            first = webgl2_result.get("artifacts", {}).get(scene)
+            second = submit_result.get("artifacts", {}).get(scene)
+            record(bool(first) and first == second, f"CONF-05 {scene} bytes match on both loss paths")
         record(not webgl2_result.get("error"), "webgl2 browser reported no JS error")
         if webgl2_result.get("error"):
             fail(f"webgl2 browser error: {webgl2_result.get('error')}")
@@ -1276,6 +1317,7 @@ def main(argv=None) -> int:
             "recovery": [{k: v for k, v in e.items() if k != "_line"} for e in recovery_entries],
         },
         "webgl2Info": webgl2_result.get("glInfo"),
+        "submitLossInfo": submit_result.get("glInfo"),
         "diffReport": (artifacts / "diff_report.json").as_posix() if (artifacts / "diff_report.json").is_file() else None,
         "check_docs_exit": code_docs,
         "check_docs_note": notes[-1] if notes else "",

@@ -445,7 +445,7 @@ void AssetManager::ReleaseReaderSet(uint32_t& readerSetIndex) {
 }
 
 Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content content) {
-    Shared<ReadLease::Payload> retiredCandidate;
+    PendingRelease retiredCandidate{*this};
     Result<Start> out = Bad(ErrorCode::InternalError, "uninitialized");
     {
         Guard guard(m_lock);
@@ -545,15 +545,79 @@ Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content conten
         *freeReader = ++m_reader;
         out = Start{{slot.request, *freeReader}, start};
     }
-    // Destroy any superseded staged candidate strictly outside m_lock.
-    retiredCandidate = {};
     return out;
 }
 
-void AssetManager::Stop(Slot& s, ErrorCode error, Shared<ReadLease::Payload>& retiredCandidate) {
+bool ReadLease::Payload::CopyBytes(Span<const uint8_t> source) noexcept {
+    // The validated u32-sized candidate never grows. Retain the trailing
+    // zero and own its exact allocation so rejection can be retried.
+    size_t capacity = 0;
+    if (data || !CheckAddSize(source.Size(), 1u, capacity)) return false;
+    data = static_cast<uint8_t*>(allocator.AllocateRaw(capacity, 1u));
+    if (!data) return false;
+    size = static_cast<uint32_t>(source.Size());
+    memcpy(data, source.Data(), size);
+    data[size] = 0;
+    return true;
+}
+
+bool ReadLease::Payload::TryReleaseBytes() noexcept {
+    if (data && !allocator.DeallocateRaw(data, static_cast<size_t>(size) + 1u, 1u)) return false;
+    data = nullptr;
+    return true;
+}
+
+ReadLease::Payload::~Payload() {
+    if (data) (void)TryReleaseBytes();
+}
+
+AssetManager::Table::~Table() {
+    // The allocator may have recovered since the last cancellation. Drop
+    // detached nodes iteratively even when a whole batch was rejected.
+    while (pendingReturns) {
+        auto item = std::move(pendingReturns);
+        pendingReturns = std::move(item->nextRetired);
+    }
+}
+
+AssetManager::PendingRelease::~PendingRelease() {
+    if (payload) owner.ReleaseCandidate(std::move(payload));
+}
+
+bool AssetManager::ReleaseCandidate(Shared<ReadLease::Payload> payload) {
+    const uint32_t size = payload->size;
+    if (!payload->TryReleaseBytes()) {
+        Guard guard(m_lock);
+        payload->nextRetired = std::move(m_storage->pendingReturns);
+        m_storage->pendingReturns = std::move(payload);
+        return false;
+    }
+    payload = {};
+    Guard guard(m_lock);
+    m_pending -= size;
+    return true;
+}
+
+Result<void> AssetManager::RetryPendingReleases() {
+    Shared<ReadLease::Payload> batch;
+    {
+        Guard guard(m_lock);
+        if (!m_storage) return Bad(ErrorCode::InvalidState, "registry unavailable");
+        batch = std::move(m_storage->pendingReturns);
+    }
+    bool rejected = false;
+    while (batch) {
+        auto item = std::move(batch);
+        batch = std::move(item->nextRetired);
+        if (!ReleaseCandidate(std::move(item))) rejected = true;
+    }
+    if (rejected) return Bad(ErrorCode::InvalidState, "staging release rejected");
+    return {};
+}
+
+void AssetManager::Stop(Slot& s, ErrorCode error, PendingRelease& retiredCandidate) {
     if (s.candidate) {
-        retiredCandidate = std::move(s.candidate);
-        m_pending -= s.expected.size;
+        retiredCandidate.payload = std::move(s.candidate);
     }
     ReleaseReaderSet(s.readerSet);
     s.loading = false;
@@ -570,7 +634,7 @@ AssetManager::Slot* AssetManager::Pending(LoadTicket t) {
 }
 
 Result<void> AssetManager::Cancel(Subscription sub) {
-    Shared<ReadLease::Payload> retiredCandidate;
+    PendingRelease retiredCandidate{*this};
     Result<void> res{};
     {
         Guard guard(m_lock);
@@ -596,12 +660,11 @@ Result<void> AssetManager::Cancel(Subscription sub) {
             Stop(*s, ErrorCode::Canceled, retiredCandidate);
         }
     }
-    retiredCandidate = {};
     return res;
 }
 
 Result<void> AssetManager::Fail(LoadTicket t, ErrorCode error) {
-    Shared<ReadLease::Payload> retiredCandidate;
+    PendingRelease retiredCandidate{*this};
     {
         Guard guard(m_lock);
         Slot* s = Pending(t);
@@ -613,13 +676,12 @@ Result<void> AssetManager::Fail(LoadTicket t, ErrorCode error) {
         }
         Stop(*s, error, retiredCandidate);
     }
-    retiredCandidate = {};
     return {};
 }
 
 Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
     Content expected{};
-    Shared<ReadLease::Payload> retiredCandidate;
+    PendingRelease retiredCandidate{*this};
     {
         Guard guard(m_lock);
         Slot* s = Pending(t);
@@ -648,7 +710,7 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
         code = ErrorCode::IncompatibleContent;
     } else {
         candidate = MakeShared<ReadLease::Payload>(m_allocator, m_allocator, t);
-        if (!candidate || !candidate->bytes.TryAssign({reinterpret_cast<const char*>(bytes.Data()), bytes.Size()})) {
+        if (!candidate || !candidate->CopyBytes(bytes)) {
             candidate = {};
             code = ErrorCode::OutOfMemory;
         }
@@ -672,19 +734,13 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
             return {};
         }
     }
-    // Drop the staged payload before releasing reserved budget so no concurrent
-    // Complete() can allocate into the reclaimed budget before deallocation finishes.
-    candidate = {};
-    {
-        Guard guard(m_lock);
-        m_pending -= expected.size;
-    }
+    retiredCandidate.payload = std::move(candidate);
     return Bad(ErrorCode::StaleLease, "completion superseded");
 }
 
 Result<void> AssetManager::Publish(LoadTicket t) {
     Shared<ReadLease::Payload> retiredLive;
-    Shared<ReadLease::Payload> retiredCandidate;
+    PendingRelease retiredCandidate{*this};
     {
         Guard guard(m_lock);
         Slot* s = Pending(t);
@@ -692,6 +748,13 @@ Result<void> AssetManager::Publish(LoadTicket t) {
             return Bad(ErrorCode::StaleLease, "no matching candidate");
         }
         retiredLive = std::move(s->live);
+        if (retiredLive && retiredLive.UseCount() > 1) {
+            // One charge per immutable version, regardless of the number of leases.
+            auto& charge = retiredLive->retired;
+            charge.size = s->published.size;
+            charge.counter = m_storage->retiredBytes;
+            charge.counter->fetch_add(charge.size, std::memory_order_relaxed);
+        }
         s->live = std::move(s->candidate);
         m_pending -= s->expected.size;
         s->published = s->expected;
@@ -700,7 +763,6 @@ Result<void> AssetManager::Publish(LoadTicket t) {
     }
     // Destroy replaced live payload strictly outside m_lock.
     retiredLive = {};
-    retiredCandidate = {};
     return {};
 }
 
@@ -832,6 +894,8 @@ AssetManager::MemoryBreakdown AssetManager::InspectMemory() {
     }
     Table& table = *m_storage;
     report.pendingStagingBytes = m_pending;
+    report.retiredLeaseBytes = table.retiredBytes->load(std::memory_order_relaxed);
+    report.leasedPinnedBytes = report.retiredLeaseBytes;
     report.pageTableBytes = sizeof(Table) + table.readerPool.Capacity() * sizeof(ReaderSet);
     constexpr uint32_t kPageCount = kCapacity / kPageSize;
     for (uint32_t p = 0; p < kPageCount; ++p) {

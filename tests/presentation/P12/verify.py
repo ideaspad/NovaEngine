@@ -98,6 +98,53 @@ def check_standalone_headers(out: Path, env: dict):
     return [h.name for h in headers]
 
 
+def verify_emitter_cli(node, cli_js, out, env, fixtures):
+    """Use the exact schema-1 loader that runs at startup. Schema-2 goes through NEF1."""
+    emitter = {
+        "schema": 1, "name": "spark", "emitterId": 73, "maxParticles": 128,
+        "lifetimeMin": 0.45, "lifetimeMax": 0.8,
+        "initialSizeMin": [4, 4], "initialSizeMax": [9, 9],
+        "outputs": [{"type": "canvas_quad", "canvasTarget": "world", "textureKey": "particle"}],
+    }
+
+    def encode(**changes):
+        return (json.dumps({**emitter, **changes}, separators=(",", ":")) + "\n").encode()
+
+    source = out / "emitter.json"
+    cmd = [node, str(cli_js), "validate-emitter", str(source)]
+    valid = encode()
+    linear = encode(outputs=[dict(type="canvas_quad", samplerKey="linear", pipelineKey="quad")])
+    for data in (valid, linear, valid.ljust(256 * 1024, b" ")):
+        source.write_bytes(data)
+        result = json.loads(run_cmd(cmd, env))
+        require(result == {"ok": True, "kind": "vfx-emitter", "sourceSha256": hashlib.sha256(data).hexdigest()},
+                f"Unexpected emitter validation: {result}")
+    rejected = {
+        "scalarInsteadOfVector": encode(initialSizeMin=4),
+        "forcedGpu": encode(simMode="force_gpu"),
+        "badSampler": encode(outputs=[dict(type="canvas_quad", samplerKey="linear_mistyped")]),
+        "badPipeline": encode(outputs=[dict(type="canvas_quad", pipelineKey="quad2")]),
+        "wrongPipeline": encode(outputs=[dict(type="canvas_quad", pipelineKey="trail")]),
+        "groupConflict": encode(outputs=[dict(type="canvas_quad", groupOrder=0),
+                                         dict(type="canvas_quad", groupOrder=0, sortBackToFront=False)]),
+        "badLifetime": encode(lifetimeMin=-1),
+        "duplicate": b'{"schema":1,' + valid[1:],
+        "singleNode": (fixtures / "effect_single_node_v2.json").read_bytes(),
+        "fourNode": (fixtures / "effect_four_node_v2.json").read_bytes(),
+        "oversize": valid.ljust(256 * 1024 + 1, b" "),
+    }
+    for name, data in rejected.items():
+        source.write_bytes(data)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        expected = 3 if name == "oversize" else 1
+        reason = "failed to read input file" if name == "oversize" else "VFX emitter rejected"
+        require(proc.returncode == expected and not proc.stdout.strip() and reason in proc.stderr,
+                f"{name} should fail closed, got {proc.returncode}: {proc.stdout} {proc.stderr}")
+    source.write_bytes(valid)
+    print(f"[P12.b] validate-emitter PASS (exact source hash, 256 KiB boundary, {len(rejected)} rejections)")
+    return {"valid": 3, "rejected": sorted(rejected)}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True, help="Out-of-tree build & evidence directory")
@@ -151,20 +198,24 @@ def main():
 
     # End-to-end CLI smoke test against frozen P00 4-node fixture!
     fixture = ROOT / "tests/presentation/contracts/fixtures/effect_four_node_v2.json"
-    if fixture.is_file():
-        cli_js = build_dir / "vfx/nova_vfx_cook_cli.js"
-        blob_out = out / "four_node_cli.nbl1"
-        scan_json = json.loads(run_cmd([node, str(cli_js), "scan", str(fixture), "ab00000000000001"], env))
-        require(scan_json["ok"] and scan_json["emitters"] == 4, f"CLI scan unexpected: {scan_json}")
-        comp_json = json.loads(run_cmd([node, str(cli_js), "compile", str(fixture), str(blob_out), "--test-reflection"], env))
-        require(comp_json["ok"] and comp_json["blobBytes"] == 1092 and comp_json["bodyBytes"] == 1088, f"CLI compile unexpected: {comp_json}")
-        expected_sha = "af7eac9417e902e748ad3b3b8d5224ee0b3254bd9f140ec7f0cc11e1aae9cadb"
-        actual_sha = hashlib.sha256(blob_out.read_bytes()).hexdigest()
-        require(actual_sha == expected_sha and comp_json["envelopeSha256"] == expected_sha,
-                f"CLI SHA-256 mismatch: {actual_sha}")
-        rb_json = json.loads(run_cmd([node, str(cli_js), "readback", str(blob_out), expected_sha], env))
-        require(rb_json["ok"] and rb_json["groups"] == 3 and rb_json["nodes"] == 4, f"CLI readback unexpected: {rb_json}")
-        print(f"[P12.b] Host CLI scan/compile/readback PASS against P00 fixture (1092B sha256={actual_sha})")
+    require(fixture.is_file(), f"P00 fixture missing: {fixture}")
+    cli_js = build_dir / "vfx/nova_vfx_cook_cli.js"
+    emitter_results = verify_emitter_cli(node, cli_js, out, env, fixture.parent)
+    single = fixture.parent / "effect_single_node_v2.json"
+    single_scan = json.loads(run_cmd([node, str(cli_js), "scan", str(single), "ab00000000000002"], env))
+    require(single_scan["ok"] and single_scan["emitters"] == 1, f"Single-node scan unexpected: {single_scan}")
+    blob_out = out / "four_node_cli.nbl1"
+    scan_json = json.loads(run_cmd([node, str(cli_js), "scan", str(fixture), "ab00000000000001"], env))
+    require(scan_json["ok"] and scan_json["emitters"] == 4, f"CLI scan unexpected: {scan_json}")
+    comp_json = json.loads(run_cmd([node, str(cli_js), "compile", str(fixture), str(blob_out), "--test-reflection"], env))
+    require(comp_json["ok"] and comp_json["blobBytes"] == 1092 and comp_json["bodyBytes"] == 1088, f"CLI compile unexpected: {comp_json}")
+    expected_sha = "af7eac9417e902e748ad3b3b8d5224ee0b3254bd9f140ec7f0cc11e1aae9cadb"
+    actual_sha = hashlib.sha256(blob_out.read_bytes()).hexdigest()
+    require(actual_sha == expected_sha and comp_json["envelopeSha256"] == expected_sha,
+            f"CLI SHA-256 mismatch: {actual_sha}")
+    rb_json = json.loads(run_cmd([node, str(cli_js), "readback", str(blob_out), expected_sha], env))
+    require(rb_json["ok"] and rb_json["groups"] == 3 and rb_json["nodes"] == 4, f"CLI readback unexpected: {rb_json}")
+    print(f"[P12.b] Host CLI scan/compile/readback PASS against P00 fixture (1092B sha256={actual_sha})")
 
     # Summary JSON
     summary = {
@@ -174,6 +225,7 @@ def main():
         "links": {"plan": links_plan, "cpu": links_cpu, "host_cook": links_cook},
         "purityProbe": purity_out.strip(),
         "p12Tests": tests_out.strip(),
+        "emitterCli": emitter_results,
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"[P12] ALL CHECKS PASSED -> {out / 'summary.json'}")

@@ -25,6 +25,12 @@ LOG_LOCK = threading.Lock()
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_harden_rhi_null"
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
@@ -474,7 +480,7 @@ def check_binary_purity(out: Path, env: dict[str, str], build_dir: Path, name: s
     map_path = build_dir / "harden_rhi_null.map"
     require(map_path.is_file(), f"Missing link map: {map_path}")
     map_text = map_path.read_text(encoding="utf-8", errors="replace")
-    forbidden_hits = sorted(set(m.group(0) for m in FORBIDDEN_LINK.finditer(map_text)))
+    forbidden_hits = sorted(set(m.group(0) for m in FORBIDDEN_LINK.finditer(wasm_link_names(map_text))))
     require(not forbidden_hits, f"Forbidden link references in {name}.map: {forbidden_hits}")
     info["map_bytes"] = len(map_text)
     info["forbidden_map_hits"] = forbidden_hits

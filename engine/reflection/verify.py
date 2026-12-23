@@ -2,7 +2,7 @@
 """Reproducible dual-target verification for TASK-002-03 Wave 1.
 
 Builds and runs reflection, C99 extension mock and binding-generator checks on
-both Windows x64 (MinGW GCC/Ninja) and Emscripten wasm32 (Node), with all build
+both Windows x64 (MinGW GCC or MSVC/Ninja) and Emscripten wasm32 (Node), with all build
 directories and artifacts kept under the isolated out-of-repo build root:
   C:/AA/.temp/NovaEngine/TASK-002-03/reflection-20261215
 """
@@ -20,6 +20,9 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "cmake"))
+from native_compiler import CXX, MSVC
+
 DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/TASK-002-03/reflection-20261215")
 
 WRAPPER_CMAKE = """cmake_minimum_required(VERSION 3.22)
@@ -121,6 +124,32 @@ def normalize_lines(text):
     return text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
 
 
+def extension_parity(native_text, wasm_text):
+    # Emscripten alone prints one timing sample immediately before C21-01.
+    native = normalize_lines(native_text)
+    wasm = normalize_lines(wasm_text)
+    cost = [i for i, line in enumerate(wasm) if line.startswith("C21_COST")]
+    if len(cost) != 1 or any(line.startswith("C21_COST") for line in native):
+        return False, None
+    i = cost[0]
+    if i + 1 >= len(wasm) or not wasm[i + 1].startswith("PASS C21-01 isolated generations,"):
+        return False, None
+    measurement = wasm.pop(i)
+    if not re.fullmatch(
+        r"C21_COST host=[1-9][0-9]* token=[1-9][0-9]* slot=[1-9][0-9]* lease=[1-9][0-9]* "
+        r"stack=[1-9][0-9]* drain_one_ms=[0-9]+\.[0-9]{6} publish_ms=[0-9]+\.[0-9]{6}",
+        measurement,
+    ):
+        return False, None
+    # Check the two pointer-width-specific ABI layouts before comparing.
+    for lines, sizes in ((native, "32 table_required=112"), (wasm, "20 table_required=64")):
+        expected = "EXT_ABI_VALUES abi_major=1 abi_minor=0 init_required=" + sizes
+        if len(lines) < 2 or lines[1] != expected:
+            return False, measurement
+        del lines[1]
+    return native == wasm, measurement
+
+
 def parse_summary(text, prefix):
     match = re.search(
         rf"{re.escape(prefix)} summary cases=(\d+) checks=(\d+) failures=(\d+) failed_cases=(\d+)", text
@@ -164,16 +193,20 @@ def main(argv=None):
     python = sys.executable
     cmake = shutil.which("cmake")
     ninja = shutil.which("ninja")
-    gxx = shutil.which("g++")
-    gcc = shutil.which("gcc")
+    gxx = shutil.which(CXX)
+    # MSVC has no strict C99 mode. Use the SDK's Clang for the ISO probes.
+    strict_c = "clang" if MSVC else "gcc"
+    strict_cpp = "clang++" if MSVC else "g++"
+    gcc = shutil.which(strict_c)
     emcmake = shutil.which("emcmake")
     emcc = shutil.which("emcc")
     node = shutil.which("node")
     for label, value in (
         ("cmake", cmake),
         ("ninja", ninja),
-        ("g++", gxx),
-        ("gcc", gcc),
+        (CXX, gxx),
+        (strict_c, gcc),
+        (strict_cpp, shutil.which(strict_cpp)),
         ("emcmake", emcmake),
         ("emcc", emcc),
         ("node", node),
@@ -187,7 +220,7 @@ def main(argv=None):
     native_dir = output / "native"
     wasm_dir = output / "wasm"
 
-    # ---- Native MinGW x64 + Ninja -----------------------------------------
+    # ---- Native x64 + Ninja -----------------------------------------
     runner.run(
         "native_configure",
         [
@@ -199,8 +232,8 @@ def main(argv=None):
             "-G",
             "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_CXX_COMPILER=g++",
-            "-DCMAKE_C_COMPILER=gcc",
+            f"-DCMAKE_CXX_COMPILER={CXX}",
+            "-DCMAKE_C_COMPILER=cl" if MSVC else "-DCMAKE_C_COMPILER=gcc",
         ],
     )
     runner.run(
@@ -271,12 +304,8 @@ def main(argv=None):
         normalize_lines(native_reflection_text) == normalize_lines(wasm_reflection_text),
         "reflection dual-target output identical after CRLF/LF normalization",
     )
-    native_extension_lines = [line for line in normalize_lines(native_extension_text) if not line.startswith("EXT_ABI_VALUES")]
-    wasm_extension_lines = [line for line in normalize_lines(wasm_extension_text) if not line.startswith("EXT_ABI_VALUES")]
-    runner.require(
-        native_extension_lines == wasm_extension_lines,
-        "extension dual-target output identical excluding pointer-width ABI layout line",
-    )
+    parity, wasm_cost = extension_parity(native_extension_text, wasm_extension_text)
+    runner.require(parity, "extension output parity with validated ABI layouts and C21 WASM measurement")
     native_layout = next((line for line in normalize_lines(native_reflection_text) if line.startswith("VARIANT_LAYOUT")), "")
     wasm_layout = next((line for line in normalize_lines(wasm_reflection_text) if line.startswith("VARIANT_LAYOUT")), "")
     runner.require(
@@ -305,7 +334,7 @@ def main(argv=None):
     )
     extension_dir = REPO_ROOT / "engine" / "extension"
     c99_sources = [extension_dir / "nova_extension.c", extension_dir / "mock_c99_lang.c", probe]
-    for compiler_label, compiler_path in (("gcc", gcc), ("emcc", emcc)):
+    for compiler_label, compiler_path in ((strict_c, gcc), ("emcc", emcc)):
         for source in c99_sources:
             output_object = c99_dir / f"{compiler_label}_{source.stem}.o"
             runner.run(
@@ -471,9 +500,9 @@ def main(argv=None):
             "--out-dir",
             bindings_dir,
             "--c-compilers",
-            "gcc,emcc",
+            f"{strict_c},emcc",
             "--cpp-compilers",
-            "g++,em++",
+            f"{strict_cpp},em++",
             "--work-dir",
             generated_dir / "verify_generated_work",
         ],
@@ -484,8 +513,8 @@ def main(argv=None):
     python_tmp = output / "python_tmp"
     python_tmp.mkdir(parents=True, exist_ok=True)
     binding_env["NOVA_BINDING_TMP"] = str(python_tmp)
-    binding_env["NOVA_BINDING_C_COMPILERS"] = "gcc,emcc"
-    binding_env["NOVA_BINDING_CPP_COMPILERS"] = "g++,em++"
+    binding_env["NOVA_BINDING_C_COMPILERS"] = f"{strict_c},emcc"
+    binding_env["NOVA_BINDING_CPP_COMPILERS"] = f"{strict_cpp},em++"
     binding_tests = runner.run(
         "binding_generator_tests",
         [
@@ -530,6 +559,7 @@ def main(argv=None):
         "wasm_reflection": wasm_reflection_summary,
         "native_extension": native_extension_summary,
         "wasm_extension": wasm_extension_summary,
+        "wasm_c21_cost": wasm_cost,
         "variant_layout_native": native_layout,
         "variant_layout_wasm": wasm_layout,
         "binding_generator_tests": binding_test_count,

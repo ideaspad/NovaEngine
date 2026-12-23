@@ -318,6 +318,15 @@ struct RenderContext {
     bool hostBlitActive = false;
     rhi::Extent2D defaultFramebufferExtent{0, 0};
     rhi::u32 surfaceGeneration = 0;
+    // Already encoded candidate attachments. Their commands and uploads participate
+    // in the same device preflight as the main segments. Only the callback submits
+    // them, after preflight and before the first main upload. Views must stay live
+    // until ExecuteSegmentedFrame returns.
+    Span<const rhi::PlannedSegmentDesc> prefixSegments{};
+    Span<const rhi::PlannedUploadDesc> prefixUploads{};
+    Span<const rhi::TextureHandle> prefixColors{};
+    Result<void> (*submitPrefix)(void*) noexcept = nullptr;
+    void* prefixContext = nullptr;
 };
 
 class IRenderPass {

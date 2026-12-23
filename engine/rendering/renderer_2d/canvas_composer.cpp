@@ -343,39 +343,6 @@ Result<uint32_t> CanvasComposer::CollectOrderedCanvasIds(Span<uint16_t> outIds) 
     return Result<uint32_t>::Success(n);
 }
 
-Result<void> CanvasComposer::ProjectEntityAnchor(const SceneWorld& world, EntityHandle target, Vec2 worldOffset,
-                                                 bool entityVisible, const camera::Camera2DSystem& cameraSystem,
-                                                 const camera::SnapshotToken& token, camera::CameraSample sample,
-                                                 WorldAnchorProjection2D& out) noexcept {
-    out = WorldAnchorProjection2D{};
-    if (!IsFiniteFloat2D(worldOffset.x) || !IsFiniteFloat2D(worldOffset.y)) {
-        return Result<void>::Failure(MakeCanvasError(ErrorCode::InvalidArgument, "anchor offset is non-finite", 1));
-    }
-    if (!entityVisible || !target.IsValid() || !world.Entities().IsAlive(target) || world.Entities().Pending(target)) {
-        out.visible = false;
-        out.insideViewport = false;
-        return Result<void>::Success();
-    }
-    const HierarchyComponent* node = world.Tree().Get(target);
-    if (node == nullptr) {
-        out.visible = false;
-        out.insideViewport = false;
-        return Result<void>::Success();
-    }
-    const Vec2 worldAnchor = node->worldMatrix.Apply(worldOffset);
-    const Result<camera::ProjectedPoint2D> projected = cameraSystem.WorldToScreen2D(token, worldAnchor, sample);
-    if (projected.IsErr()) {
-        return Result<void>::Failure(projected.GetError());
-    }
-    out.targetEntity = world.Id(target);
-    out.worldAnchor = worldAnchor;
-    out.screenAnchor = projected.Value().screenLogicalPos;
-    out.designAnchor = projected.Value().designCanvasPos;
-    out.insideViewport = projected.Value().insideViewport;
-    out.visible = projected.Value().insideViewport;
-    return Result<void>::Success();
-}
-
 Result<uint64_t> CanvasComposer::CreateOffscreenTarget(rhi::IDevice& device, uint16_t slotId, rhi::Extent2D extent,
                                                        float dpr, rhi::Format colorFormat, bool hasDepth) noexcept {
     if (slotId == 0u || extent.width == 0u || extent.height == 0u || !IsFiniteFloat2D(dpr) || !(dpr > 0.0f)) {

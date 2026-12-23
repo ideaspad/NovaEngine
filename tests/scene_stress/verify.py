@@ -22,6 +22,12 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/scene_stress/run")
 
 ALLOWED_SYSTEM_HEADERS = {
@@ -474,7 +480,7 @@ def build_and_run_target(out: Path, name: str, *, sanitizer: str = "") -> dict:
     if not sanitizer:
         if not linkmap.is_file():
             raise RuntimeError(f"Missing link map: {linkmap}")
-        inspect_no_forbidden_imports(linkmap.read_text(encoding="utf-8", errors="replace"), f"{name}.map")
+        inspect_no_forbidden_imports(wasm_link_names(linkmap.read_text(encoding="utf-8", errors="replace")), f"{name}.map")
 
     wasm_blob = base.with_suffix(".wasm")
     if not sanitizer:

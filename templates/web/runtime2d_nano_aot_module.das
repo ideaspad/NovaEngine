@@ -424,7 +424,7 @@ struct Runtime2DWorldCtx {
 
     keyBits : uint64[8] // Covers W3C physical keycodes 0..511
 
-    actions : WorldActionState[32]
+    actions : WorldActionState[64]
     actionCount : uint
 
     pointers : WorldPointerState[16]
@@ -682,7 +682,7 @@ def public world_viewport_height(world : Runtime2DWorldCtx) : uint { return worl
 def public world_dpr(world : Runtime2DWorldCtx) : float { return world.dpr }
 
 def private find_action_slot(world : Runtime2DWorldCtx; actionId : uint64) : int {
-    let n = world.actionCount < 32u ? int(world.actionCount) : 32
+    let n = world.actionCount < 64u ? int(world.actionCount) : 64
     for (i in range(n)) {
         if (world.actions[i].actionId == actionId) {
             return i
@@ -1842,6 +1842,22 @@ def public first_error_code(world : Runtime2DWorldCtx) : uint {
     return world.firstErrorCode
 }
 
+// Acknowledgment clears a snapshot slot. Index only the remaining active IDs.
+def public pres_receipt_id_at(world : Runtime2DWorldCtx; index : uint) : uint64 {
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    var active = 0u
+    for (i in range(n)) {
+        let id = world.receiptIds[i]
+        if (id != 0ul) {
+            if (active == index) {
+                return id
+            }
+            active = active + 1u
+        }
+    }
+    return 0ul
+}
+
 def public pres_receipt_status(world : Runtime2DWorldCtx; requestId : uint64) : int {
     if (requestId == 0ul) {
         return 0
@@ -2332,20 +2348,39 @@ def public pres_tween_sequence(var world : Runtime2DWorldCtx; targetLocalRef : u
     return append_pres_cmd(world, c, true)
 }
 
-def public pres_tween_control(var world : Runtime2DWorldCtx; tweenLocalRef : uint; playGen : uint;
-                              action : uint; seekSec : float) : bool {
+def private valid_control_target(world : Runtime2DWorldCtx; localRef : uint; handle : uint64) : bool {
+    return handle == 0ul ? valid_local_ref(world, localRef, false) : (localRef == 0u && handle < 4294967295ul)
+}
+
+def private submit_tween_control(var world : Runtime2DWorldCtx; tweenLocalRef : uint; tweenHandle : uint64;
+                                  playGen : uint; action : uint; seekSec : float) : bool {
     if (world.errorLatched != 0) { return false }
-    if (!valid_local_ref(world, tweenLocalRef, false) || playGen == 0u || action > 3u || !is_nonneg_finite(seekSec)) {
-        latch_first_error(world, 1u, 5u, world.opCount + 1u, 39u, 1ul, 0u, 0u, "invalid tween control")
+    if (!valid_control_target(world, tweenLocalRef, tweenHandle)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 39u, 1ul, 0u, 0u, "invalid tween target")
+        return false
+    }
+    if (playGen == 0u || action > 3u || !is_nonneg_finite(seekSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 39u, 2ul, 0u, 0u, "invalid tween control")
         return false
     }
     var c : WorldPresentationCmd
     c.opcode = 39u
     c.targetLocalRef = tweenLocalRef
+    c.keyA = tweenHandle
     c.u32A = playGen
     c.u32B = action
     c.f3 = seekSec
     return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_tween_control(var world : Runtime2DWorldCtx; tweenLocalRef : uint; playGen : uint;
+                              action : uint; seekSec : float) : bool {
+    return submit_tween_control(world, tweenLocalRef, 0ul, playGen, action, seekSec)
+}
+
+def public pres_tween_control_handle(var world : Runtime2DWorldCtx; tweenHandle : uint64; playGen : uint;
+                                     action : uint; seekSec : float) : bool {
+    return submit_tween_control(world, 0u, tweenHandle, playGen, action, seekSec)
 }
 
 def public pres_geometry_set_points(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64;
@@ -2625,6 +2660,36 @@ def public pres_ui_unbind(var world : Runtime2DWorldCtx; winLeaseId : uint64; sl
     return append_pres_cmd(world, c, false) != 0u
 }
 
+def public pres_ui_bind_declared_visual(var world : Runtime2DWorldCtx; windowKey : uint64; slotKey : uint64;
+                                         visualLocalRef : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (windowKey == 0ul || slotKey == 0ul || !valid_local_ref(world, visualLocalRef, false)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 57u, 1ul, 0u, 0u, "invalid declared visual")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 57u
+    c.flags = 1u
+    c.keyA = windowKey
+    c.keyB = slotKey
+    c.targetLocalRef = visualLocalRef
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_ui_unbind_declared(var world : Runtime2DWorldCtx; windowKey : uint64; slotKey : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (windowKey == 0ul || slotKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 58u, 1ul, 0u, 0u, "invalid declared unbind")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 58u
+    c.flags = 1u
+    c.keyA = windowKey
+    c.keyB = slotKey
+    return append_pres_cmd(world, c, false) != 0u
+}
+
 // Family 5: Stop & Recycle (59..64)
 def public pres_effect_detach(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint; keepWorld : bool) : bool {
     if (world.errorLatched != 0) { return false }
@@ -2640,31 +2705,37 @@ def public pres_effect_detach(var world : Runtime2DWorldCtx; instLocalRef : uint
     return append_pres_cmd(world, c, false) != 0u
 }
 
-def public pres_effect_stop_emission(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint; keepTail : bool) : bool {
+def private submit_effect_control(var world : Runtime2DWorldCtx; opcode : uint; instLocalRef : uint;
+                                  instHandle : uint64; playGen : uint; keepTail : bool) : bool {
     if (world.errorLatched != 0) { return false }
-    if (!valid_local_ref(world, instLocalRef, false) || playGen == 0u) {
-        latch_first_error(world, 1u, 5u, world.opCount + 1u, 60u, 1ul, 0u, 0u, "invalid effect stop emission")
+    if (!valid_control_target(world, instLocalRef, instHandle) || playGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, opcode, 1ul, 0u, 0u, "invalid effect control")
         return false
     }
     var c : WorldPresentationCmd
-    c.opcode = 60u
+    c.opcode = opcode
     c.targetLocalRef = instLocalRef
+    c.keyA = instHandle
     c.u32A = playGen
     c.flags = keepTail ? 1u : 0u
     return append_pres_cmd(world, c, false) != 0u
 }
 
+def public pres_effect_stop_emission(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint; keepTail : bool) : bool {
+    return submit_effect_control(world, 60u, instLocalRef, 0ul, playGen, keepTail)
+}
+
+def public pres_effect_stop_emission_handle(var world : Runtime2DWorldCtx; instHandle : uint64; playGen : uint;
+                                            keepTail : bool) : bool {
+    return submit_effect_control(world, 60u, 0u, instHandle, playGen, keepTail)
+}
+
 def public pres_effect_release(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint) : bool {
-    if (world.errorLatched != 0) { return false }
-    if (!valid_local_ref(world, instLocalRef, false) || playGen == 0u) {
-        latch_first_error(world, 1u, 5u, world.opCount + 1u, 61u, 1ul, 0u, 0u, "invalid effect release")
-        return false
-    }
-    var c : WorldPresentationCmd
-    c.opcode = 61u
-    c.targetLocalRef = instLocalRef
-    c.u32A = playGen
-    return append_pres_cmd(world, c, false) != 0u
+    return submit_effect_control(world, 61u, instLocalRef, 0ul, playGen, false)
+}
+
+def public pres_effect_release_handle(var world : Runtime2DWorldCtx; instHandle : uint64; playGen : uint) : bool {
+    return submit_effect_control(world, 61u, 0u, instHandle, playGen, false)
 }
 
 def public pres_geometry_stop_sampling(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64; keepTail : bool) : bool {

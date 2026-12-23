@@ -997,8 +997,22 @@ void ResolveOutputKeys(OutputConfig& cfg, const VfxOutputResourceKeys& keys, con
     }
 }
 
+// Leave user-assigned group numbers (including zero) intact. At the
+// same layer and Z index a group can contain exactly one ordering mode.
+uint32_t DefaultCanvasGroup(const OutputConfig& output) noexcept {
+    if (output.canvasTarget == CanvasTarget::ScreenCanvas) return 0u;
+    switch (CanvasDrawOrder(output)) {
+        case DrawOrderMode::TransparentDepthBackToFront: return 1u;
+        case DrawOrderMode::ExplicitDepthOpaqueFrontToBack: return 2u;
+        case DrawOrderMode::LocalYSort: return 3u;
+        case DrawOrderMode::Auto:
+        case DrawOrderMode::NormalPainterOrder: return 0u;
+    }
+    return 0u;
+}
+
 bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKeys& outKeys,
-                       const VfxResourceResolver& resolver) noexcept {
+                       const VfxLoadOptions& options) noexcept {
     if (!r.BeginObject()) return false;
     OutputConfig o{};
     VfxOutputResourceKeys rk{};
@@ -1117,7 +1131,16 @@ bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKey
     if (!(seen & kSortB2F) && IsOpaqueBlendMode(rk.blendMode)) {
         o.sortBackToFront = false;
     }
-    ResolveOutputKeys(o, rk, resolver);
+    if (options.builtinCanvas) {
+        if (!IsCanvasSamplerKey(rk.samplerKey.View())) {
+            return r.Fail(ErrorCode::InvalidHandle, "unknown canvas samplerKey");
+        }
+        if (!IsCanvasPipelineKey(rk.pipelineKey.View(), o.type)) {
+            return r.Fail(ErrorCode::InvalidHandle, "pipelineKey does not match canvas output type");
+        }
+        if (!(seen & kGroup)) o.groupOrder = DefaultCanvasGroup(o);
+    }
+    ResolveOutputKeys(o, rk, options.resolver);
     outCfg = o;
     outKeys = rk;
     return true;
@@ -1568,7 +1591,7 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
                             return r.Fail(ErrorCode::OutOfCapacity, "outputCount exceeds kMaxOutputsPerEmitter");
                         }
                         if (!ParseOutputObject(r, desc.outputs[desc.outputCount], outputKeys[outputKeyCount],
-                                               options.resolver)) {
+                                               options)) {
                             return false;
                         }
                         ++desc.outputCount;
@@ -1707,6 +1730,7 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
         if (quadOut.isOpaque) {
             quadOut.sortBackToFront = false;
         }
+        if (options.builtinCanvas) quadOut.groupOrder = DefaultCanvasGroup(quadOut);
         ResolveOutputKeys(quadOut, shorthandKeys, options.resolver);
         desc.outputs[desc.outputCount++] = quadOut;
         outputKeys[outputKeyCount++] = shorthandKeys;
@@ -1732,6 +1756,24 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
 
     const uint32_t authoredMaxParticles = desc.simulation.maxParticles;
     ApplyQualityTier(desc, tiers, options);
+
+    if (options.builtinCanvas) {
+        if (!EvaluateSimCapability({}, desc.simulation.simMode).supported) {
+            return r.Fail(ErrorCode::UnsupportedPlatform, "simMode requires an unavailable canvas simulator");
+        }
+        for (uint32_t i = 0u; i < desc.outputCount; ++i) {
+            const auto& a = desc.outputs[i];
+            if (a.canvasTarget != CanvasTarget::WorldCanvas) continue;
+            for (uint32_t j = 0u; j < i; ++j) {
+                const auto& b = desc.outputs[j];
+                if (a.canvasTarget == b.canvasTarget && a.sortingLayer == b.sortingLayer &&
+                    a.zIndex == b.zIndex && a.groupOrder == b.groupOrder &&
+                    CanvasDrawOrder(a) != CanvasDrawOrder(b)) {
+                    return r.Fail(ErrorCode::InvalidArgument, "conflicting canvas draw order in output group");
+                }
+            }
+        }
+    }
 
     {
         const Result<CompiledEmitter> compiled = CompileEmitter(desc);

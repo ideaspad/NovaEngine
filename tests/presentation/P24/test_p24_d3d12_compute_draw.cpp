@@ -606,6 +606,36 @@ u64 RunNormalComputeToDraw(D3D12Device& device, DrawPipelineBundle& draw, const 
     const u64 indirectHash = Hash64(pixIndirect.Data(), kRgbaBytes, 0u);
     P24_HW_CHECK(directHash == indirectHash && directHash != 0u);
 
+    // The live shell composites a sampled transparent RT. A rejected draw
+    // must not publish a write. A successful retry must prove actual coverage.
+    TextureDesc overlayDesc{};
+    overlayDesc.format = Format::RGBA8Unorm;
+    overlayDesc.extent = {64u, 64u, 1u};
+    overlayDesc.mipLevels = 1u;
+    overlayDesc.usage = TextureUsage::Sampled | TextureUsage::CopySrc;
+    overlayDesc.hasOptimizedClearColor = true;
+    overlayDesc.optimizedClearColor = {0.0f, 0.0f, 0.0f, 0.0f};
+    P24_HW_CHECK(device.CreateTexture(overlayDesc).IsErr());
+    overlayDesc.usage = overlayDesc.usage | TextureUsage::ColorAttachment;
+    auto overlay = device.CreateTexture(overlayDesc);
+    P24_HW_CHECK(overlay.IsOk());
+    auto overlayView = device.CreateTextureView(overlay.Value(), {});
+    P24_HW_CHECK(overlayView.IsOk());
+    D3D12IndirectDrawDesc overlayDraw = drawDirect;
+    overlayDraw.colorTarget = overlayView.Value();
+    overlayDraw.transparentClear = true;
+    overlayDraw.targetWidth = 63u;
+    P24_HW_CHECK(device.ExecuteSingleIndirectOrDirectDraw(overlayDraw).IsErr());
+    P24_HW_CHECK(!device.IsTextureSubresourceWritten(overlay.Value(), 0u, 0u, TextureAspect::Color));
+    overlayDraw.targetWidth = 64u;
+    P24_HW_CHECK(device.ExecuteSingleIndirectOrDirectDraw(overlayDraw).IsOk());
+    P24_HW_CHECK(device.IsTextureSubresourceWritten(overlay.Value(), 0u, 0u, TextureAspect::Color));
+    P24_HW_CHECK(device.Readback(overlay.Value(), Span<u8>(pixDirect.Data(), kRgbaBytes)).IsOk());
+    P24_HW_CHECK(ReadPixelAt(pixDirect, 40u, 8u, r, g, b, a) && r == 0u && g == 0u && b == 0u && a == 0u);
+    P24_HW_CHECK(ReadPixelAt(pixDirect, 8u, 8u, r, g, b, a) && r == 240u && g == 20u && b == 10u && a == 255u);
+    P24_HW_CHECK(device.DestroyTextureView(overlayView.Value()).IsOk());
+    P24_HW_CHECK(device.DestroyTexture(overlay.Value()).IsOk());
+
     if (runMotionCheck) {
         evOut.normalDirectHash = directHash;
         evOut.normalIndirectHash = indirectHash;
@@ -1243,11 +1273,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    auto checkIdentity = [](const D3D12Device& device, const D3D12Diagnostics& diag) {
+        const auto id = device.GetShaderCacheIdentity();
+        if (!id.IsAvailable()) {
+            P24_HW_CHECK(!id.vendorId && !id.deviceId && id.driverVersion.IsEmpty());
+            printf("P24_CACHE_IDENTITY unavailable\n");
+            return;
+        }
+        P24_HW_CHECK(id.vendorId == diag.vendorId && id.deviceId == diag.deviceId);
+        P24_HW_CHECK(id.driverVersion.Data() == device.GetShaderCacheIdentity().driverVersion.Data());
+        printf("P24_CACHE_IDENTITY vendor=%04x device=%04x driver=%.*s\n", id.vendorId, id.deviceId,
+               static_cast<int>(id.driverVersion.Size()), id.driverVersion.Data());
+    };
     // Generation 1: Normal Compute->Draw, 65-item/wg64, 0-particle drain, Failure/Tamper, Real Perf.
     {
         D3D12Surface surface(hwnd);
         D3D12Diagnostics diag{};
         D3D12Device device(heap.Context());
+        P24_HW_CHECK(!device.GetShaderCacheIdentity().IsAvailable());
         const Result<void> openRes = device.Open(surface, diag, requireValidation);
         if (openRes.IsErr()) {
             printf("[P24-D3D12 FAIL] D3D12Device::Open(gen1, validation=%d) err=%s hr=0x%08x\n",
@@ -1256,6 +1299,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         strncpy_s(ev.adapter, sizeof(ev.adapter), diag.adapter, _TRUNCATE);
+        checkIdentity(device, diag);
         ev.validationActive = diag.validation;
         printf("P24_D3D12_ADAPTER name=\"%s\" validation=%d compute=%d indirect=%d\n", diag.adapter,
                diag.validation ? 1 : 0, diag.computeReady ? 1 : 0, diag.indirectReady ? 1 : 0);
@@ -1279,6 +1323,7 @@ int main(int argc, char** argv) {
         D3D12Diagnostics diag2{};
         D3D12Device device2(heap.Context());
         P24_HW_CHECK(device2.Open(surface, diag2, requireValidation).IsOk());
+        checkIdentity(device2, diag2);
         DrawPipelineBundle draw2{};
         P24_HW_CHECK(CreateDrawBundle(device2, shaders, draw2));
         if (gFailures == 0) {

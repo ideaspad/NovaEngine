@@ -188,6 +188,30 @@ struct SpineTrackEvent {
     float floatValue = 0.0f;
     uint32_t stringLen = 0u;
     char stringBytes[kMaxSpineEventTextBytes]{};
+    // Append only. Never use the payload string as the event's identifier.
+    uint32_t eventNameLen = 0u;
+    char eventNameBytes[kMaxSpineEventTextBytes]{};
+    bool eventNameTruncated = false;
+    bool stringValueTruncated = false;
+
+    // Both limits count UTF-8 bytes, with one byte reserved for the terminator.
+    // An oversized name is suppressed, never dispatched as another name's prefix.
+    // A genuine empty field has length zero and its truncation flag remains clear.
+    void AssignText(StringView name, StringView value) noexcept {
+        eventNameTruncated = name.Size() >= sizeof(eventNameBytes);
+        eventNameLen = eventNameTruncated ? 0u : static_cast<uint32_t>(name.Size());
+        if (eventNameLen != 0u) memcpy(eventNameBytes, name.Data(), eventNameLen);
+        eventNameBytes[eventNameLen] = '\0';
+
+        stringValueTruncated = value.Size() >= sizeof(stringBytes);
+        size_t length = stringValueTruncated ? sizeof(stringBytes) - 1u : value.Size();
+        if (stringValueTruncated) {
+            while (length && (static_cast<uint8_t>(value.Data()[length]) & 0xc0u) == 0x80u) --length;
+        }
+        stringLen = static_cast<uint32_t>(length);
+        if (stringLen != 0u) memcpy(stringBytes, value.Data(), stringLen);
+        stringBytes[stringLen] = '\0';
+    }
 };
 
 // Coordinate conversion C from Spine skeleton space to Nova local space (spine.md §4).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible dual-target verification for TASK-003-01 Wave 1.
 
-Builds and runs RHI and render-core tests on Windows x64 (MinGW GCC) and
+Builds and runs RHI and render-core tests on Windows x64 (MinGW GCC or MSVC) and
 Emscripten wasm32 (Node), validates standalone header compilation, dependency
 closure, link/import purity, normalized dual-target output and doc/STL checks.
 All build artifacts live under:
@@ -21,6 +21,15 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
+sys.path.insert(0, str(REPO_ROOT / "cmake"))
+from native_compiler import CXX, MSVC, msvc_archive_refs, msvc_imports, syntax_probe
+
 DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/TASK-003-01/rhi-core-20261215")
 
 WRAPPER_CMAKE = """cmake_minimum_required(VERSION 3.22)
@@ -28,12 +37,20 @@ project(NovaEngineTask00301Verify LANGUAGES CXX)
 set(NOVA_REPO_ROOT "{repo_root}")
 set(NOVA_BUILD_FOUNDATION_TESTS OFF)
 set(NOVA_STRICT_WARNINGS ON)
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+endif()
 set(_saved_source_dir "${{CMAKE_SOURCE_DIR}}")
 set(CMAKE_SOURCE_DIR "${{NOVA_REPO_ROOT}}")
 include("${{NOVA_REPO_ROOT}}/cmake/NovaFoundation.cmake")
 set(CMAKE_SOURCE_DIR "${{_saved_source_dir}}")
 add_subdirectory("${{NOVA_REPO_ROOT}}/engine/rendering/rhi" "${{CMAKE_BINARY_DIR}}/rhi_build")
 add_subdirectory("${{NOVA_REPO_ROOT}}/engine/rendering/core" "${{CMAKE_BINARY_DIR}}/core_build")
+if(MSVC)
+    foreach(target nova_rhi_purity_probe nova_render_core_purity_probe)
+        target_link_options(${{target}} PRIVATE "/MAP:${{CMAKE_BINARY_DIR}}/${{target}}.map")
+    endforeach()
+endif()
 """
 
 FORBIDDEN_LIB_PATTERN = re.compile(
@@ -212,6 +229,8 @@ def cleanup_output(output):
 
 
 def extract_imports(probe_path):
+    if MSVC:
+        return msvc_imports(probe_path)
     objdump = shutil.which("objdump")
     if not objdump:
         return None, "objdump unavailable"
@@ -234,6 +253,8 @@ def extract_imports(probe_path):
 
 def map_archive_refs(map_path):
     text = map_path.read_text(encoding="utf-8", errors="replace")
+    if MSVC:
+        return msvc_archive_refs(text)
     return sorted(set(re.findall(r"([A-Za-z0-9_+\-.]+\.a)\([^)]*\)", text)))
 
 
@@ -250,14 +271,29 @@ def private_backend_kind(path):
     return None
 
 
+# D3D12 is a private split translation unit. Only these two files can
+# include the named SDK headers or private implementation fragments.
+D3D12_INCLUDES = {
+    "d3d12_device.cpp": {
+        "<d3d12.h>", "<dxgi1_6.h>", "<windows.h>", '"d3d12_device.hpp"',
+        '"d3d12_commands.inc"', '"d3d12_compute.inc"', '"d3d12_core.inc"',
+        '"d3d12_pipeline.inc"', '"d3d12_surface.inc"',
+    },
+    "d3d12_commands.inc": {'"d3d12_timestamps.inc"'},
+}
+
+
 def source_include_scan():
     problems = []
     roots = [REPO_ROOT / "engine" / "rendering" / "rhi", REPO_ROOT / "engine" / "rendering" / "core"]
+    d3d12 = roots[0] / "backends" / "d3d12"
     for root in roots:
         for path in sorted(root.rglob("*")):
-            if path.suffix.lower() not in {".hpp", ".h", ".cpp", ".c"}:
+            private_d3d = path.parent == d3d12
+            if (path.suffix.lower() not in {".hpp", ".h", ".cpp", ".c"}
+                    and not (private_d3d and path.suffix.lower() == ".inc")):
                 continue
-            if "tests" in path.parts:
+            if "tests" in path.relative_to(root).parts:
                 continue
             rel_posix = path.relative_to(REPO_ROOT).as_posix()
             backend_kind = private_backend_kind(path)
@@ -274,10 +310,13 @@ def source_include_scan():
                     ):
                         problems.append(f"{rel_posix}:{number}: forbidden STL header: {line.strip()}")
                         continue
-                    if FORBIDDEN_INCLUDE_PATTERN.search(line):
+                    if FORBIDDEN_INCLUDE_PATTERN.search(line.replace("\\", "/")):
+                        specifier = line[inc.start(1):inc.end()]
+                        if private_d3d and specifier in D3D12_INCLUDES.get(path.name, ()):
+                            continue
                         if allowed_sdk is None or not allowed_sdk.fullmatch(target):
                             problems.append(f"{rel_posix}:{number}: {line.strip()}")
-                elif re.match(r"\s*#\s*include\b", line) and FORBIDDEN_INCLUDE_PATTERN.search(line):
+                elif re.match(r"\s*#\s*include\b", line) and FORBIDDEN_INCLUDE_PATTERN.search(line.replace("\\", "/")):
                     problems.append(f"{rel_posix}:{number}: {line.strip()}")
             for token in CPP_CODE_TOKEN.finditer(text):
                 ns = token.group("ns")
@@ -312,13 +351,13 @@ def main(argv=None):
 
     python = sys.executable
     cmake = shutil.which("cmake")
-    gxx = shutil.which("g++")
+    gxx = shutil.which(CXX)
     emcmake = shutil.which("emcmake")
     emxx = shutil.which("em++")
     node = shutil.which("node")
     for label, value in (
         ("cmake", cmake),
-        ("g++", gxx),
+        (CXX, gxx),
         ("emcmake", emcmake),
         ("em++", emxx),
         ("node", node),
@@ -338,11 +377,11 @@ def main(argv=None):
         "nova_render_core_purity_probe",
     ]
 
-    # ---- Native MinGW x64 + Ninja -----------------------------------------
+    # ---- Native x64 + Ninja -----------------------------------------
     runner.run(
         "native_configure",
         [cmake, "-S", wrapper_dir, "-B", native_dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-         "-DCMAKE_CXX_COMPILER=g++"],
+         f"-DCMAKE_CXX_COMPILER={CXX}"],
     )
     runner.run("native_build", [cmake, "--build", native_dir, "--target", *targets])
     native_rhi_out = output / "native_rhi_tests.txt"
@@ -387,6 +426,10 @@ def main(argv=None):
             summary is not None and summary["failures"] == 0 and summary["cases"] > 0,
             f"{label}: {summary}",
         )
+    for target, output_text in (("native", native_rhi_text), ("wasm", wasm_rhi_text)):
+        for case in ("NULL-09", "NULL-10", "NULL-11", "NULL-12"):
+            counts = re.findall(rf"^PASS {case} [^\r\n]+ \(([1-9]\d*) checks\)\r?$", output_text, re.MULTILINE)
+            runner.require(len(counts) == 1, f"{target}: one passing {case} with nonzero checks")
     runner.require(native_rhi_summary == wasm_rhi_summary,
                    f"RHI dual-target counts equal: {native_rhi_summary}")
     runner.require(native_core_summary == wasm_core_summary,
@@ -402,7 +445,8 @@ def main(argv=None):
         native_probe = native_dir / "bin" / f"{probe}.exe"
         imports, error = extract_imports(native_probe)
         if imports is None:
-            runner.notes.append(f"{probe}: import extraction unavailable: {error}")
+            report = runner.log_failure if MSVC else runner.notes.append
+            report(f"{probe}: import extraction unavailable: {error}")
         else:
             purity["native"][probe] = imports
             for dll in imports:
@@ -418,17 +462,18 @@ def main(argv=None):
             archive_refs = map_archive_refs(map_path)
             purity["native"][f"{probe}_archive_refs"] = archive_refs
             offending = [ref for ref in archive_refs if FORBIDDEN_LIB_PATTERN.search(ref)]
-            runner.require(not offending, f"{probe} native link map archive members pure ({len(archive_refs)} refs)")
+            runner.require(not offending and (not MSVC or bool(archive_refs)),
+                           f"{probe} native link map archive members pure ({len(archive_refs)} refs)")
         else:
             runner.log_failure(f"missing native link map: {map_path}")
         wasm_js = wasm_dir / "bin" / f"{probe}.js"
         wasm_map = wasm_dir / f"{probe}.map"
         wasm_text = wasm_map.read_text(encoding="utf-8", errors="replace") if wasm_map.is_file() else ""
         js_text = wasm_js.read_text(encoding="utf-8", errors="replace") if wasm_js.is_file() else ""
-        wasm_offending = [m.group(0) for m in FORBIDDEN_LIB_PATTERN.finditer(wasm_text + "\n" + js_text)]
+        wasm_offending = [m.group(0) for m in FORBIDDEN_LIB_PATTERN.finditer(wasm_link_names(wasm_text) + "\n" + js_text)]
         purity["wasm"][probe] = {"map_bytes": len(wasm_text), "js_bytes": len(js_text),
                                  "forbidden_matches": sorted(set(wasm_offending))}
-        runner.require(not wasm_offending, f"{probe} wasm map/imports contain no forbidden libs")
+        runner.require(bool(wasm_text.strip()) and bool(js_text.strip()) and not wasm_offending, f"{probe} wasm map/imports contain no forbidden libs")
     include_problems = source_include_scan()
     runner.require(not include_problems, "source include closure forbids SDK/Scene/Platform dependencies")
     if include_problems:
@@ -442,11 +487,11 @@ def main(argv=None):
     core_root = REPO_ROOT / "engine" / "rendering" / "core"
     foundation_root = REPO_ROOT / "engine" / "foundation"
     rhi_headers = sorted(
-        p.relative_to(rhi_root).as_posix() for p in rhi_root.rglob("*.hpp") if "tests" not in p.parts
+        p.relative_to(rhi_root).as_posix() for p in rhi_root.rglob("*.hpp") if "tests" not in p.relative_to(rhi_root).parts
     )
     core_headers = sorted(
         p.relative_to(REPO_ROOT / "engine" / "rendering").as_posix()
-        for p in core_root.rglob("*.hpp") if "tests" not in p.parts
+        for p in core_root.rglob("*.hpp") if "tests" not in p.relative_to(core_root).parts
     )
     header_failures = []
     standalone_dir = probes_dir / "standalone"
@@ -456,14 +501,12 @@ def main(argv=None):
         probe.write_text(f'#include "{header}"\nint main() {{ return 0; }}\n', encoding="utf-8")
         completed = runner.run(
             f"header_{index:02d}_{Path(header).stem}",
-            [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti",
-             "-I", foundation_root, "-I", rhi_root, "-I", REPO_ROOT / "engine" / "rendering",
-             "-fsyntax-only", probe],
+            syntax_probe(gxx, probe, foundation_root, rhi_root, REPO_ROOT / "engine" / "rendering"),
         )
         if completed is None or completed.returncode != 0:
             header_failures.append(header)
     runner.require(not header_failures,
-                   f"standalone header compile g++: {len(rhi_headers)} RHI + {len(core_headers)} core headers")
+                   f"standalone header compile {CXX}: {len(rhi_headers)} RHI + {len(core_headers)} core headers")
     combined = probes_dir / "combined.cpp"
     combined_lines = ["#include \"rhi.hpp\""] + [f'#include "{h}"' for h in core_headers] + ["int main() { return 0; }"]
     combined.write_text("\n".join(combined_lines) + "\n", encoding="utf-8")
@@ -479,16 +522,13 @@ def main(argv=None):
     rhi_only.write_text("#include \"rhi.hpp\"\nint main() { return 0; }\n", encoding="utf-8")
     runner.run(
         "rhi_dependency_closure",
-        [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti",
-         "-I", foundation_root, "-I", rhi_root, "-fsyntax-only", rhi_only],
+        syntax_probe(gxx, rhi_only, foundation_root, rhi_root),
     )
     core_only = probes_dir / "core_only.cpp"
     core_only.write_text("#include \"core/core.hpp\"\nint main() { return 0; }\n", encoding="utf-8")
     runner.run(
         "core_dependency_closure",
-        [gxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti",
-         "-I", foundation_root, "-I", rhi_root, "-I", REPO_ROOT / "engine" / "rendering",
-         "-fsyntax-only", core_only],
+        syntax_probe(gxx, core_only, foundation_root, rhi_root, REPO_ROOT / "engine" / "rendering"),
     )
     # Negative control: injecting a private SDK include into a public RHI header must fail.
     injected_root = probes_dir / "injected"
@@ -504,12 +544,11 @@ def main(argv=None):
     )
     negative = runner.run(
         "negative_private_sdk_include",
-        [gxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti",
-         "-I", foundation_root, "-I", rhi_root, "-fsyntax-only", injected_probe],
-        expected=1,
+        syntax_probe(gxx, injected_probe, foundation_root, rhi_root, optimize=False),
+        expected=2 if MSVC else 1,
     )
     runner.require(
-        negative is not None and negative.returncode != 0 and "vulkan" in negative.stderr.lower(),
+        negative is not None and negative.returncode != 0 and "vulkan" in (negative.stdout + negative.stderr).lower(),
         "negative control: injected private SDK include is rejected with diagnostic",
     )
 

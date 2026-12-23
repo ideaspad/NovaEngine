@@ -49,6 +49,18 @@ enum class UiWindowCloseReason : uint8_t {
     TimedOut = 2,
 };
 
+// A pointer number is unique only inside a connected device generation. The
+// one-argument form reserves the anonymous device for direct UI injection.
+struct UiPointerId {
+    uint64_t number;
+    uint32_t deviceIndex;
+    uint32_t deviceGeneration;
+
+    constexpr UiPointerId(uint64_t id = 0u, uint32_t index = UINT32_MAX, uint32_t generation = 0u) noexcept
+        : number(id), deviceIndex(index), deviceGeneration(generation) {}
+    constexpr bool operator==(const UiPointerId&) const = default;
+};
+
 enum class UiPointerButton : uint8_t {
     Primary = 0,
     Secondary = 1,
@@ -175,6 +187,13 @@ struct UiWindowDesc {
     bool isHudLayer = false;
 };
 
+struct UiDeclaredView {
+    UiWindowHandle window{};
+    UiFixedText<64> windowId{};
+    UiFixedText<64> viewKey{};
+    uint64_t layoutRevision = 0u;
+};
+
 struct UiWindowInfo {
     UiFixedText<64> windowId{};
     UiWindowHandle handle{};
@@ -222,6 +241,8 @@ struct UiKeyRouteResult {
     bool gameplayKeyEdge = false;
     UiFixedText<64> targetWindowId{};
     UiFixedText<64> focusedElementId{};
+    // Excludes an otherwise unhandled key intercepted only by the modal barrier.
+    bool consumedByControl = false;
 };
 
 struct UiBackActionResult {
@@ -357,6 +378,9 @@ public:
     [[nodiscard]] Result<void> SetModelInt32(StringView modelName, StringView fieldName, int32_t value) noexcept;
     [[nodiscard]] Result<void> SetModelFloat32(StringView modelName, StringView fieldName, float value) noexcept;
     [[nodiscard]] Result<void> SetModelBool(StringView modelName, StringView fieldName, bool value) noexcept;
+    // Make a template name resolvable before preloading RML. This does not
+    // overwrite a value or commit a type. The first SetModel* defines it.
+    [[nodiscard]] Result<void> DeclareTemplateField(StringView modelName, StringView fieldName) noexcept;
     [[nodiscard]] Result<void> SetModelText(StringView modelName, StringView fieldName, StringView utf8Text) noexcept;
     [[nodiscard]] Result<void> GetModelInt32(StringView modelName, StringView fieldName,
                                              int32_t& outValue) const noexcept;
@@ -412,17 +436,17 @@ public:
 
     // Input routing, modal anti-penetration, button/capture discipline & release/blur/surface/world cancellation.
     [[nodiscard]] Result<UiInputRouteResult> ProcessPointerMove(int32_t x, int32_t y, uint64_t sequence = 0u) noexcept;
-    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerMove(uint32_t pointerId, int32_t x, int32_t y,
+    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerMove(UiPointerId pointerId, int32_t x, int32_t y,
                                                                 uint64_t sequence = 0u) noexcept;
-    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerDown(uint32_t pointerId, int32_t x, int32_t y,
+    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerDown(UiPointerId pointerId, int32_t x, int32_t y,
                                                                 uint64_t sequence = 0u) noexcept;
-    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerDown(uint32_t pointerId, UiPointerButton button,
+    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerDown(UiPointerId pointerId, UiPointerButton button,
                                                                 int32_t x, int32_t y, uint64_t sequence = 0u) noexcept;
-    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerUp(uint32_t pointerId, int32_t x, int32_t y,
+    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerUp(UiPointerId pointerId, int32_t x, int32_t y,
                                                               uint64_t sequence = 0u) noexcept;
-    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerUp(uint32_t pointerId, UiPointerButton button,
+    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerUp(UiPointerId pointerId, UiPointerButton button,
                                                               int32_t x, int32_t y, uint64_t sequence = 0u) noexcept;
-    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerCancel(uint32_t pointerId, uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<UiInputRouteResult> ProcessPointerCancel(UiPointerId pointerId, uint64_t sequence = 0u) noexcept;
     [[nodiscard]] Result<UiInputRouteResult> ProcessPointerClick(int32_t x, int32_t y,
                                                                  uint64_t sequence = 0u) noexcept;
     void CancelPointerCapture() noexcept;
@@ -430,7 +454,7 @@ public:
     void OnSurfaceChanged(uint64_t newSurfaceVersion) noexcept;
     void OnWorldChanged(uint64_t newWorldKey) noexcept;
     [[nodiscard]] bool IsPointerCaptureActive() const noexcept;
-    [[nodiscard]] uint32_t GetCapturedPointerId() const noexcept;
+    [[nodiscard]] UiPointerId GetCapturedPointerId() const noexcept;
     [[nodiscard]] bool IsPointerCaptureClickEligible() const noexcept;
     [[nodiscard]] StringView GetCapturedWindowId() const noexcept;
     [[nodiscard]] StringView GetCapturedElementId() const noexcept;
@@ -438,6 +462,8 @@ public:
 
     [[nodiscard]] Result<UiKeyRouteResult> ProcessKeyEvent(uint32_t keyCode, bool pressed,
                                                            uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<UiKeyRouteResult> ProcessKeyEventWithModifiers(
+        uint32_t keyCode, bool pressed, uint32_t modifiers, uint64_t sequence = 0u, bool repeat = false) noexcept;
     [[nodiscard]] Result<UiBackActionResult> ProcessBackAction(uint64_t sequence = 0u) noexcept;
 
     // Atomic two-phase checked hot locale & stylesheet refresh (C13-01 / C15-01 contract):
@@ -470,6 +496,10 @@ public:
     [[nodiscard]] Result<void> SetWindowElementVisible(StringView windowId, StringView elementId,
                                                        bool visible) noexcept;
     [[nodiscard]] Result<UiRectI> GetWindowElementRect(StringView windowId, StringView elementId) const noexcept;
+    // Checks the actual RmlUi document once at script slot mount, including
+    // duplicate keys. No third-party DOM pointers escape the stack.
+    [[nodiscard]] bool HasUniqueWindowView(StringView windowId, StringView viewKey) const noexcept;
+    [[nodiscard]] Result<UiDeclaredView> ResolveDeclaredView(uint64_t windowKey, uint64_t slotKey) const noexcept;
     [[nodiscard]] bool IsWindowElementHitTarget(StringView windowId, StringView elementId) const noexcept;
     [[nodiscard]] Result<void> SetWindowElementScroll(StringView windowId, StringView elementId,
                                                       float scrollLeft, float scrollTop) noexcept;
@@ -498,6 +528,8 @@ public:
     [[nodiscard]] UiWindowStackStats GetStats() const noexcept;
 
 private:
+    [[nodiscard]] Result<void> BindTextOrDeclare(StringView modelName, StringView fieldName,
+                                                 StringView utf8Text, bool declaration) noexcept;
     UiWindowStackImpl* m_impl = nullptr;
 };
 

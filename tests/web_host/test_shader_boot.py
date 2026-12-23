@@ -66,7 +66,7 @@ for (const p of markers) base.artifacts.push({
 });
 const canvas = {};
 globalThis.document = {getElementById: () => canvas};
-let calls = 0, oom = false;
+let calls = 0, oom = false, abi = 'ok', checks = 0;
 const live = new Set();
 globalThis.createNovaRuntime2D = async () => {
   let top = 8;
@@ -75,11 +75,19 @@ globalThis.createNovaRuntime2D = async () => {
     lengthBytesUTF8: s => Buffer.byteLength(s),
     stringToUTF8(s, ptr) { this.HEAPU8.set(Buffer.from(s), ptr); },
     _malloc(n) {
+      if (abi === 'oom' && live.size === 2) return 0;
       if (oom && n === nvsh.length) return 0;
       if (n === json.length || n === nvsh.length) this.HEAPU8 = this.HEAPU8.slice();
       const p = top; top += n; live.add(p); return p;
     },
     _free(p) { assert.ok(live.delete(p)); },
+    _nova_r2d_verify_runtime_abi(...args) {
+      ++checks;
+      const read = ptr => Buffer.from(this.HEAPU8.subarray(ptr, this.HEAPU8.indexOf(0, ptr))).toString();
+      assert.deepEqual(args.map(read), [base.gameId, base.buildId, base.apiSchemaSha256]);
+      if (abi === 'throw') throw Error('verification failed');
+      return abi === 'reject' ? -4 : 1;
+    },
     _nova_r2d_init(...args) {
       assert.equal(args.length, 27);
       const [mp, ml, bp, bl] = args.slice(-4);
@@ -91,12 +99,13 @@ globalThis.createNovaRuntime2D = async () => {
     _nova_r2d_last_error() { return 0; },
     UTF8ToString() { return 'recorded'; }
   };
+  if (abi === 'missing') delete mod._nova_r2d_verify_runtime_abi;
   return mod;
 };
 async function check(expected, change = () => {}, missing, corrupt) {
   const m = structuredClone(base);
   change(m);
-  const before = calls;
+  const before = calls, original = canvas.getContext;
   globalThis.fetch = async url => {
     const rel = url.pathname.slice(1);
     if (rel === missing) return new Response(null, {status: 404});
@@ -110,9 +119,18 @@ async function check(expected, change = () => {}, missing, corrupt) {
   assert.equal(result.reason, expected, JSON.stringify(result));
   assert.equal(calls - before, expected === 'game_init_failed' ? 1 : 0);
   assert.equal(live.size, 0);
+  assert.equal(canvas.getContext, original);
+  if (abi === 'reject') assert.equal(result.detail, 'recorded');
+  if (abi === 'throw') assert.equal(result.detail, 'verification failed');
 }
 (async () => {
+  for (abi of ['missing', 'oom', 'reject', 'throw']) {
+    await check(abi === 'oom' ? 'wasm_oom' : 'runtime_abi_mismatch');
+  }
+  assert.equal(checks, 2);
+  abi = 'ok';
   await check('game_init_failed');
+  assert.equal(checks, 3);
   for (const file of [path, bundle]) {
     await check('artifact_unavailable', undefined, file);
     await check('hash_mismatch', undefined, undefined, file);

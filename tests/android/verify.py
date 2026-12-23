@@ -13,8 +13,8 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "shells/android"))
-from build_apk import (AAPT, ABIS, ASSET_TAG, Build, D8, HOST, JAVA, JDK, LIB, LLVM, NDK,
-                       ROOT, SDK, SIGNER, SOURCE, TOOLS, digest)
+from build_apk import (AAPT, ABIS, ACTIVITY, ASSET_TAG, Build, D8, HOST, JAVA, JDK, LIB, LLVM, NDK,
+                       ROOT, SDK, SIGNER, SOURCE, TOOLS, digest, isolated_application_id)
 
 EM = HOST / "emsdk/install/emscripten"
 if not (EM / "em++.py").is_file():
@@ -25,7 +25,6 @@ FORBIDDEN = (r"(?:vector|array|deque|(?:forward_)?list|(?:unordered_)?(?:multi)?
              r"unique_ptr|shared_ptr|weak_ptr|function|optional|variant|bitset|allocator|any|expected)")
 STL = re.compile(r"\bstd::(?:__\w+::)*" + FORBIDDEN + r"\b")
 ADB = SDK / "platform-tools/adb.exe"
-PACKAGE = "com.novaengine.android"
 HOLD_SWIPE_DURATION_MS = 8000
 HOLD_DOWN_WAIT_TIMEOUT_S = 10.0
 HOLD_COMMUNICATE_TIMEOUT_S = 20.0
@@ -60,16 +59,22 @@ def sources():
     return files
 
 
-def audit_code(b, folder):
-    name = folder.name
+def probe_archives(folder):
+    # RFC-0019 keeps Scene extraction in Runtime2D. This drawing probe consumes neither.
     archives = sorted(folder.rglob("libnova_*.a"))
     required_archives = {f"libnova_{module}.a" for module in (
         "android_core", "camera_2d", "foundation", "jobs", "kernel",
-        "platform_core", "render_core", "renderer_2d", "rhi", "rhi_gles3", "scene",
+        "platform_core", "render_core", "renderer_2d", "rhi", "rhi_gles3",
     )}
     archive_names = {p.name for p in archives}
     check(archive_names == required_archives and len(archives) == len(required_archives),
-          f"unexpected archive set for {name}: {sorted(archive_names ^ required_archives)}")
+          f"unexpected archive set for {folder.name}: {sorted(archive_names ^ required_archives)}")
+    return archives
+
+
+def audit_code(b, folder):
+    name = folder.name
+    archives = probe_archives(folder)
     nm = EM.parent / "bin/llvm-nm.exe" if name == "host" else LLVM / "llvm-nm.exe"
     symbols = b.run(name + "-archives", nm, "-C", *archives)
     for marker in (
@@ -177,13 +182,19 @@ def audit_abi(b, apk, label):
     return info
 
 
-def audit_apk(b):
-    badging = b.run("badging", AAPT, "dump", "badging", b.apk)
+def audit_badging(badging, application_id):
     badging = badging.replace("uses-gl-es: ", "uses-gl-es:")
-    for marker in (f"package: name='{PACKAGE}'", "minSdkVersion:'29'", "targetSdkVersion:'35'",
-                   f"launchable-activity: name='{PACKAGE}.NovaActivity'", "uses-gl-es:'0x30000'"):
+    check(re.findall(r"^package: name='([^']+)'", badging, re.M) == [application_id],
+          "unexpected APK application ID")
+    for marker in ("minSdkVersion:'29'", "targetSdkVersion:'35'",
+                   f"launchable-activity: name='{ACTIVITY}'", "uses-gl-es:'0x30000'"):
         check(marker in badging, f"missing {marker}")
     check("android.permission.INTERNET" not in badging, "offline APK requested Internet permission")
+
+
+def audit_apk(b):
+    original = digest(b.apk)
+    audit_badging(b.run("badging", AAPT, "dump", "badging", b.apk), b.application_id)
     info = audit_abi(b, b.apk, "extracted")
     declarations = set(re.findall(r"native \w+(?:\[\])? (native\w+)\(", JAVA.read_text()))
     expected = {"nativeAssets", "nativeCreate", "nativeStart", "nativeResume", "nativePause", "nativeStop",
@@ -262,7 +273,9 @@ def audit_apk(b):
         check(reason.startswith("armeabi-v7a requires") and "ELF64" in reason, reason)
     else:
         raise ValueError("ABI verifier accepted AArch64 in armeabi-v7a")
-    return dict(**digest(b.apk), assets=assets, jni=sorted(declarations), elf=info, rejected=reason,
+    check(digest(b.apk) == original, "APK changed during audit")
+    return dict(**original, application_id=b.application_id, activity=ACTIVITY,
+                assets=assets, jni=sorted(declarations), elf=info, rejected=reason,
                 signature=(b.out / "logs/signature.txt").read_text(encoding="utf-8", errors="replace").splitlines()[:7])
 
 
@@ -431,7 +444,49 @@ def select_target_devices(ready):
     return [requested], requested
 
 
-def deploy(b):
+def require_absent(b, device, label, package):
+    # Also reject retained package data. An empty or malformed response is not evidence of absence.
+    response = b.run(label, *device, "shell",
+                     f"pm list packages -u {package} && echo NOVA_QUERY_OK")
+    check(response.strip() == "NOVA_QUERY_OK", f"package exists or query failed: {package}")
+
+
+def installed_probe_path(b, device, label, package, expected_sha):
+    isolated_application_id(package)
+    location = b.run(label + "-path", *device, "shell", "pm", "path", package).strip()
+    # A fresh probe has exactly one APK. Never operate on a redirected or split install.
+    match = re.fullmatch(r"package:(/data/app/(?:~~[A-Za-z0-9_=+-]+/)?" + re.escape(package)
+                         + r"-[A-Za-z0-9_=+-]+/base\.apk)", location)
+    check(match, "unrecognized probe install path, refusing cleanup")
+    path = match[1]
+    measured = b.run(label + "-digest", *device, "shell", "sha256sum", path).split()
+    check(measured == [expected_sha, path], "installed probe digest mismatch, refusing cleanup")
+    return path
+
+
+def install_fresh_probe(b, device, index, audited):
+    package = isolated_application_id(b.application_id)
+    check(audited and audited.get("application_id") == package and audited.get("activity") == ACTIVITY,
+          "unaudited Android probe identity")
+    require_absent(b, device, f"package-check-{index}", package)
+    check(digest(b.apk)["sha256"] == audited["sha256"], "APK changed after audit")
+    # -R disables replacement even if another install races the preceding package query.
+    installed = b.run(f"install-{index}", *device, "install", "-R", b.apk)
+    check(installed.strip().splitlines()[-1:] == ["Success"], installed)
+    path = installed_probe_path(b, device, f"installed-{index}", package, audited["sha256"])
+    return package, path
+
+
+def remove_own_probe(b, device, index, package, installed_path, audited):
+    check(package == b.application_id == audited["application_id"], "probe package changed")
+    path = installed_probe_path(b, device, f"cleanup-{index}", package, audited["sha256"])
+    check(path == installed_path, "probe was reinstalled, refusing cleanup")
+    result = b.run(f"remove-probe-{index}", *device, "uninstall", package)
+    check(result.strip() == "Success", result)
+    require_absent(b, device, f"removed-{index}", package)
+
+
+def deploy(b, audited=None):
     listing = b.run("adb-devices", ADB, "devices", "-l")
     check("List of devices attached" in listing, listing)
     rows = [r.split() for r in listing.split("List of devices attached", 1)[1].splitlines() if r.strip()]
@@ -466,34 +521,24 @@ def deploy(b):
             if "=" in line:
                 k, v = line.split("=", 1)
                 props[k.strip()] = v.strip()
-        if "Awake" not in props.get("wakefulness", ""):
-            b.run(f"wakeup-{i}", *device, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
-            time.sleep(0.6)
+        package, installed_path = install_fresh_probe(b, device, i, audited)
+        report["application_id"] = package
+        component = package + "/" + ACTIVITY
         orig_accel = props.get("orig_accel", "")
         orig_user = props.get("orig_user", "")
 
-        try:
-            b.run(f"uninstall-{i}", *device, "uninstall", PACKAGE)
-        except RuntimeError as exc:
-            error = str(exc).lower()
-            if not any(token in error for token in (
-                "delete_failed_internal_error",
-                "unknown package",
-                "not installed",
-            )):
-                raise
-        installed = b.run(f"install-{i}", *device, "install", "-r", b.apk)
-        check("Success" in installed, installed)
-
         rotation_modified = False
         try:
+            if "Awake" not in props.get("wakefulness", ""):
+                b.run(f"wakeup-{i}", *device, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
+                time.sleep(0.6)
             start = b.run(f"device-time-{i}", *device, "shell", "date", "+%s").strip()
             check(start.isdecimal(), start)
             launch = b.run(f"launch-{i}", *device, "shell", "am", "start", "-W", "-S",
                            "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
-                           "-n", PACKAGE + "/.NovaActivity")
+                           "-n", component)
             check("Status: ok" in launch, launch)
-            pid = b.run(f"pid-{i}", *device, "shell", "pidof", "-s", PACKAGE).strip()
+            pid = b.run(f"pid-{i}", *device, "shell", "pidof", "-s", package).strip()
             check(pid.isdecimal(), pid)
 
             # 1. Cold start: first frame & GLES3 surface ready
@@ -587,9 +632,9 @@ def deploy(b):
             time.sleep(0.5)
             resume_launch = b.run(f"fg-resume-{i}", *device, "shell", "am", "start", "-W",
                                   "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
-                                  "-n", PACKAGE + "/.NovaActivity")
+                                  "-n", component)
             check("Status: ok" in resume_launch, resume_launch)
-            pid_after_resume = b.run(f"pid-resume-{i}", *device, "shell", "pidof", "-s", PACKAGE).strip()
+            pid_after_resume = b.run(f"pid-resume-{i}", *device, "shell", "pidof", "-s", package).strip()
             check(pid_after_resume == pid, f"process restarted across home/resume: {pid} -> {pid_after_resume}")
 
             resume_lines, resumed = wait_for_log(
@@ -678,7 +723,7 @@ def deploy(b):
                   restored_surface)
 
             # 5. Process memory snapshot (dumpsys meminfo) & clean exit (0 leaks)
-            mem_raw = b.run(f"meminfo-{i}", *device, "shell", "dumpsys", "meminfo", PACKAGE)
+            mem_raw = b.run(f"meminfo-{i}", *device, "shell", "dumpsys", "meminfo", package)
             mem_metrics = parse_meminfo(mem_raw)
             check(mem_metrics["total_pss_kb"] is not None and mem_metrics["total_pss_kb"] > 0,
                   f"unreadable dumpsys meminfo TOTAL PSS:\n{mem_raw[:800]}")
@@ -770,13 +815,17 @@ def deploy(b):
                 "markers": final_lines,
             })
         finally:
-            if rotation_modified:
-                if orig_user.isdecimal():
-                    b.run(f"rot-restore-user-{i}", *device, "shell", "settings", "put", "system",
-                          "user_rotation", orig_user)
-                if orig_accel.isdecimal():
-                    b.run(f"rot-restore-accel-{i}", *device, "shell", "settings", "put", "system",
-                          "accelerometer_rotation", orig_accel)
+            try:
+                if rotation_modified:
+                    if orig_user.isdecimal():
+                        b.run(f"rot-restore-user-{i}", *device, "shell", "settings", "put", "system",
+                              "user_rotation", orig_user)
+                    if orig_accel.isdecimal():
+                        b.run(f"rot-restore-accel-{i}", *device, "shell", "settings", "put", "system",
+                              "accelerometer_rotation", orig_accel)
+            finally:
+                remove_own_probe(b, device, i, package, installed_path, audited)
+                report.setdefault("removed_probes", []).append(serial)
     if targets:
         report["runtime"] = "device_lifecycle_and_memory_verified"
     return report
@@ -785,6 +834,8 @@ def deploy(b):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--application-id", default=os.environ.get("NOVA_ANDROID_PROBE_ID"),
+                        help="Fresh com.novaengine.probe.<name>, defaults to a new ID per invocation")
     parser.add_argument("--host-only", action="store_true", help="Run host replay and cold restart without APK/ADB")
     parser.add_argument("--no-device", action="store_true",
                         help="Audit packaged APK without ADB or device changes (also NOVA_ANDROID_NO_DEVICE=1)")
@@ -793,7 +844,7 @@ def main():
     if no_device not in ("", "0", "1"):
         parser.error("NOVA_ANDROID_NO_DEVICE must be 0 or 1")
     validate_output_dir(args.output)
-    b = Build(args.output)
+    b = Build(args.output, application_id=isolated_application_id(args.application_id))
     result = {"platform": platform.platform(), "python": platform.python_version(), "cpp_sources": sources()}
     report = b.out / "verification.json"
     try:
@@ -809,7 +860,7 @@ def main():
             result["devices"] = {"status": "not_run", "runtime": "unverified",
                                  "reason": "--no-device" if args.no_device else "NOVA_ANDROID_NO_DEVICE=1"}
         else:
-            result["devices"] = deploy(b)
+            result["devices"] = deploy(b, result["apk"])
         result["versions"] = {}
         for key, args in {
             "cmake": [b.cmake, "--version"], "ninja": [HOST / "ninja.exe", "--version"],

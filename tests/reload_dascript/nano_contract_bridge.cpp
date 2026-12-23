@@ -243,7 +243,8 @@ Result<void> NanoContractHost2D::ImportState(Span<const ScriptFieldKV> fields) n
         m_impl->fields[i] = candidate[i];
     }
     m_impl->fieldCount = n;
-    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    // Like ExportState, a successful state transfer may be a rollback. Preserve the
+    // script diagnostic until the next invocation, reset or reload reports its own result.
     return Result<void>::Success();
 }
 

@@ -181,6 +181,7 @@ function makeHarness() {
     UTF8ToString: readStr,
     _malloc: n => { const p = bump; bump = (bump + Math.max(1, n) + 7) & ~7; return p; },
     _free: () => {},
+    _nova_r2d_verify_runtime_abi: () => 1,
     _nova_r2d_init: () => 1,
     _nova_r2d_shutdown: () => allocStr(JSON.stringify({ deviceClean: true, liveResources: 0, pendingDeferred: 0 })),
     _nova_r2d_last_error: () => allocStr(lastError),

@@ -137,7 +137,8 @@ Result<float> PlatformHostServices::MeasureGlyph(uint32_t codepoint) const {
     return rasterizer->MeasureGlyph(codepoint);
 }
 
-LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool active, IInputBridge* input) {
+LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool active, IInputBridge* input,
+                                                    const Result<void>* releaseResult) {
     LifecycleTransition tr{};
     tr.revision = m_revision;
     tr.deviceGeneration = m_deviceGeneration;
@@ -151,6 +152,13 @@ LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool a
     const bool wasHostBlocked = HostBlocked();
     const bool wasPaused = Paused();
     const bool wasSurfaceAvailable = SurfaceAvailable();
+    if (m_inputReleasePending && input && releaseResult) {
+        // Retry before clearing the final reason. Missing a retry must not turn
+        // a duplicate resume event into a successful first interaction.
+        input->ReleaseKeys();
+        m_inputReleasePending = releaseResult->IsErr();
+        tr.shouldReleaseInput = true;
+    }
 
     if (reason == SuspendReason::DeviceLost && active) {
         if (hadReason) {
@@ -168,9 +176,7 @@ LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool a
         m_pendingFirstFrameId = 0;
         ++m_deviceGeneration;
         tr.reasonChanged = true;
-    } else if (hadReason == active) {
-        return tr;
-    } else {
+    } else if (hadReason != active) {
         if (active) {
             m_reasons |= bit;
             if (reason == SuspendReason::SurfaceLost) {
@@ -184,6 +190,8 @@ LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool a
             }
         }
         tr.reasonChanged = true;
+    } else if (!tr.shouldReleaseInput) {
+        return tr;
     }
 
     const bool isHostBlocked = HostBlocked();
@@ -194,16 +202,20 @@ LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool a
     tr.becameHostUnblocked = (wasHostBlocked && !isHostBlocked);
     tr.effectivePauseChanged = (wasPaused != isPaused);
     tr.becameRunning = (wasPaused && !isPaused);
-    tr.shouldReleaseInput = tr.becameHostBlocked;
+    tr.shouldReleaseInput = tr.becameHostBlocked || tr.shouldReleaseInput;
     tr.shouldStopAcquire = (wasSurfaceAvailable && !isSurfaceAvailable);
 
     if (tr.effectivePauseChanged) {
         ++m_revision;
     }
     if (tr.becameHostBlocked) {
+        // A redraw prepared before blur/occlusion cannot authorize fresh
+        // input, even if the same surface comes back before completion.
+        InvalidateFirstFrameAttempt();
         ++m_hostSuspendTransitions;
         if (input != nullptr) {
             input->ReleaseKeys();
+            m_inputReleasePending = releaseResult && releaseResult->IsErr();
             ++m_inputReleaseTransitions;
         }
     } else if (tr.becameHostUnblocked) {
@@ -267,8 +279,17 @@ LifecycleTransition LifecycleCoordinator::CompleteDeviceRecovery(uint64_t candid
 }
 
 void LifecycleCoordinator::BeginAwaitingFirstFrame(uint64_t attemptFrameId) noexcept {
+    if (attemptFrameId != 0 && attemptFrameId <= m_lastFirstFrameAttempt) {
+        return;
+    }
+    if (!Paused()) {
+        ++m_revision;
+    }
     m_awaitingFirstFrame = true;
     m_pendingFirstFrameId = attemptFrameId;
+    if (attemptFrameId != 0) {
+        m_lastFirstFrameAttempt = attemptFrameId;
+    }
 }
 
 void LifecycleCoordinator::InvalidateFirstFrameAttempt() noexcept {
@@ -297,7 +318,7 @@ LifecycleTransition LifecycleCoordinator::ConfirmFirstFrame(uint64_t attemptFram
 uint64_t LifecycleCoordinator::OnSurfaceChanged(IInputBridge* input) {
     ++m_surfaceGeneration;
     m_pendingFirstFrameId = 0;
-    if (input != nullptr) {
+    if (input != nullptr && !HostBlocked()) {
         input->ReleaseKeys();
         ++m_inputReleaseTransitions;
     }

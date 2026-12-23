@@ -2154,12 +2154,21 @@ uint64_t TestSingleSlotFrozenDomAndCost(AllocatorContext alloc) {
         Config cfgNew = cfg;
         cfgNew.sessionId = 92;
         CHECK(h.probe.Open(alloc, cfgNew, 42).IsOk());
-        const Request newTk{92, 1, 1};
+        const auto reopened = h.probe.Info();
+        CHECK(reopened.sessionId == 92u && reopened.worldEpoch > staleCloseTk.worldEpoch);
+        // Opening a new session does not reset worldEpoch. Reject the old epoch
+        // without consuming the first request ID or touching the capture provider.
+        const Request staleEpoch{92, 1, 1};
+        const unsigned submitsBefore = gpuSrc.submitCalls;
+        CHECK(h.probe.CaptureFrameGpu(staleEpoch, 720).Code() == ErrorCode::InvalidHandle);
+        CHECK(gpuSrc.submitCalls == submitsBefore && h.probe.Stats().inFlightCaptures == 0u);
+        const Request newTk{92, reopened.worldEpoch, 1};
         CHECK(h.probe.CaptureFrameGpu(newTk, 720).IsOk());
         CHECK(h.probe.CompleteGpuFrame(staleCloseTk).Code() == ErrorCode::InvalidHandle);
+        CHECK(h.probe.CompleteGpuFrame(staleEpoch).Code() == ErrorCode::InvalidHandle);
         CHECK(h.probe.Stats().inFlightCaptures == 1u);
         auto newFr = h.probe.CompleteGpuFrame(newTk);
-        CHECK(newFr.IsOk() && newFr.Value().sessionId == 92u);
+        CHECK(newFr.IsOk() && newFr.Value().sessionId == 92u && newFr.Value().worldEpoch == reopened.worldEpoch);
         d.U64(h.probe.Stats().completedCaptures);
     }
 

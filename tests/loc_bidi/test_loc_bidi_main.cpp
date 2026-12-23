@@ -1186,7 +1186,7 @@ void Case03MissingKeyDevVsShipping(AllocatorContext allocator, DigestRecorder& d
 
     // Explicit snapshot lookup on a pinned ja-JP snapshot while active is ar-SA.
     LOC_OK(server.SetActiveLocale("ja-JP"));
-    Shared<LocaleSnapshot> jaSnap = server.Snapshot();
+    Shared<const LocaleSnapshot> jaSnap = server.Snapshot();
     LOC_OK(server.SetActiveLocale("ar-SA"));
     auto explicitShipMiss = LOC_GET(server.Format("ja.missing.only", {}, jaSnap.Get()));
     LOC_TEXT(explicitShipMiss.View(), "[MISSING]");
@@ -1577,8 +1577,8 @@ void Case04HotSwitch100RoundsStress(AllocatorContext allocator, DigestRecorder& 
     // Initial activation (generation 1 -> en-US).
     LOC_OK(server.SetActiveLocale("en-US"));
     LOC_CHECK(server.Generation() == 1);
-    Shared<LocaleSnapshot> pinnedInitial = server.Snapshot();
-    Shared<LocaleSnapshot> rollingPinned = server.Snapshot();
+    Shared<const LocaleSnapshot> pinnedInitial = server.Snapshot();
+    Shared<const LocaleSnapshot> rollingPinned = server.Snapshot();
 
     // 100 consecutive hot-switch rounds across all 8 locales with active subscriptions,
     // pointer capture invalidation, periodic rollback injection, dynamic subscribe churn,
@@ -1662,7 +1662,7 @@ void Case04HotSwitch100RoundsStress(AllocatorContext allocator, DigestRecorder& 
 
         // Verify post-switch state: old unpinned snapshot from previous round is now destroyed;
         // every consumer, subscriber, and binding MUST hold valid, non-dangling owned data!
-        const Shared<LocaleSnapshot> snap = server.Snapshot();
+        const Shared<const LocaleSnapshot> snap = server.Snapshot();
         LOC_CHECK(static_cast<bool>(snap));
         LOC_CHECK(snap->generation == expectedSuccessSwitches);
         LOC_TEXT(snap->uiLocale.Tag(), StringView(uiTag));

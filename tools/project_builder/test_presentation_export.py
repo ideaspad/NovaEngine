@@ -222,6 +222,35 @@ def _make_dual_custom_shader_passes() -> tuple[str, list[dict]]:
     return custom_slang, passes
 
 
+class ReproducibleCookTests(unittest.TestCase):
+    def test_cache_warmth_does_not_change_package_identity(self):
+        cold = {"cookedBundle": {
+            "assetCount": 2, "assets": [{"sha256": "a"}, {"sha256": "b"}],
+            "cacheHitCount": 0, "rebuiltCount": 2,
+        }}
+        warm = copy.deepcopy(cold)
+        warm["cookedBundle"].update(cacheHitCount=1, rebuiltCount=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            base, new = Path(tmp) / "cold.json", Path(tmp) / "warm.json"
+            base.write_text(json.dumps(cold), encoding="utf-8")
+            new.write_text(json.dumps(warm), encoding="utf-8")
+            result = diff_builds(base, new)
+            self.assertTrue(result["identical"])
+            self.assertIn("cookedBundle.cacheHitCount", result["excludedVolatileKeys"])
+            self.assertFalse(diff_builds(base, new, normalized=False)["identical"])
+        self.assertEqual(normalize_manifest_for_repro(warm), cold)
+        self.assertEqual(warm["cookedBundle"]["cacheHitCount"], 1)
+        for change in ({"cacheHitCount": -1, "rebuiltCount": 3}, {"cacheHitCount": True},
+                       {"rebuiltCount": 2}, {"assetCount": 3, "rebuiltCount": 2},
+                       {"assets": [{"sha256": "a"}, {"sha256": "c"}]}):
+            with self.subTest(change=change):
+                invalid = copy.deepcopy(warm)
+                invalid["cookedBundle"].update(change)
+                self.assertNotEqual(normalize_manifest_for_repro(invalid), cold)
+        del warm["cookedBundle"]["cacheHitCount"]
+        self.assertNotEqual(normalize_manifest_for_repro(warm), cold)
+
+
 class PresentationExportTests(unittest.TestCase):
     """5-dimension verification for TD-019 (project shaderPasses) & TD-025 (NPAC catalog + feature flags)."""
 
@@ -324,29 +353,28 @@ class PresentationExportTests(unittest.TestCase):
             self.assertNotEqual(m200["buildId"], m1["buildId"])
 
     def test_normal_single_node_and_four_node_nef1_export(self) -> None:
-        """Normal: export 1-node & 4-node NEF1 effects (both vfxJson & real P12 NPAC when NOVA_VFX_COOK_CLI is set)."""
+        """Schema 2 must use the Effect catalog, even for a single node."""
         single_json = (CONTRACTS_DIR / "effect_single_node_v2.json").read_text(encoding="utf-8")
         four_json = (CONTRACTS_DIR / "effect_four_node_v2.json").read_text(encoding="utf-8")
         cook_cli = _discover_vfx_cook_cli()
 
         with tempfile.TemporaryDirectory(prefix="nova-pres-nef1-") as tmp:
             t = Path(tmp)
-            # 1-node vfxJson export
-            proj_1n = _make_project(
-                t / "proj_1n",
-                overrides={
-                    "vfxJson": "data/effect_single.json",
-                    "presentationCatalog": {"enabled": False, "explicitEmpty": True},
-                },
-                extra_files={"data/effect_single.json": single_json},
-            )
-            out_1n = t / "out_1n"
-            r_1n = run_export_pipeline(
-                project_dir=proj_1n, target="web", profile="release-2d-web-source",
-                out_dir=out_1n, templates_root=TEMPLATES_ROOT,
-            )
-            self.assertTrue(r_1n["ok"])
-            self.assertTrue(validate_manifest(out_1n / "build-manifest.json")["ok"])
+            for label, source in (("single", single_json), ("four", four_json)):
+                rel = f"data/effect_{label}.json"
+                misplaced = _make_project(
+                    t / f"misplaced_{label}",
+                    overrides={"vfxJson": rel, "presentationCatalog": {"enabled": False, "explicitEmpty": True}},
+                    extra_files={rel: source},
+                )
+                with self.assertRaisesRegex(PipelineError, "schema 2.*presentationCatalog") as err:
+                    run_export_pipeline(
+                        project_dir=misplaced, target="web", profile="release-2d-web-source",
+                        out_dir=t / f"bad_{label}", templates_root=TEMPLATES_ROOT,
+                        effect_compiler_path=t / "nonexistent-cli",
+                    )
+                self.assertEqual(err.exception.stage, "04_cook_assets")
+                self.assertEqual(err.exception.code, "invalid_runtime2d_assets")
 
             # 4-node NEF1 full NPAC catalog (7 records, 6 edges, 1 root, 620B NPAC) when P12 CLI is available
             mat_add = json.dumps({
@@ -386,6 +414,25 @@ class PresentationExportTests(unittest.TestCase):
                 extra_files=extra_4n,
             )
             if cook_cli is not None:
+                single_assets = [pres_cfg_4n["assets"][0], pres_cfg_4n["assets"][4],
+                                 {"path": "assets/single.effect.json", "kind": "Effect", "guid": "ab00000000000002"}]
+                proj_1n = _make_project(
+                    t / "proj_1n",
+                    overrides={"presentationCatalog": {"enabled": True, "explicitEmpty": False,
+                                                       "assets": single_assets, "roots": ["ab00000000000002"]}},
+                    extra_files={"assets/tex_halo.png": extra_4n["assets/tex_halo.png"],
+                                 "assets/mat_add.mat.json": mat_add, "assets/single.effect.json": single_json},
+                )
+                out_1n = t / "out_1n"
+                r_1n = run_export_pipeline(
+                    project_dir=proj_1n, target="web", profile="release-2d-web-source",
+                    out_dir=out_1n, templates_root=TEMPLATES_ROOT, effect_compiler_path=cook_cli,
+                )
+                self.assertTrue(r_1n["ok"])
+                self.assertTrue(validate_manifest(out_1n / "build-manifest.json")["ok"])
+                m1 = json.loads((out_1n / "build-manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(m1["presentationCatalog"]["recordCount"], 3)
+                self.assertEqual(m1["presentationCatalog"]["roots"][0]["guid"], "ab00000000000002")
                 out_4n_a, out_4n_b = t / "out_4n_a", t / "out_4n_b"
                 t_4n0 = time.perf_counter()
                 run_export_pipeline(
@@ -399,7 +446,8 @@ class PresentationExportTests(unittest.TestCase):
                 )
                 v4 = validate_manifest(out_4n_a / "build-manifest.json")
                 self.assertTrue(v4["ok"], v4["errors"])
-                self.assertTrue(diff_builds(out_4n_a / "build-manifest.json", out_4n_b / "build-manifest.json")["identical"])
+                diff = diff_builds(out_4n_a / "build-manifest.json", out_4n_b / "build-manifest.json")
+                self.assertTrue(diff["identical"], diff)
                 m4 = json.loads((out_4n_a / "build-manifest.json").read_text(encoding="utf-8"))
                 self.assertEqual(m4["presentationCatalog"]["recordCount"], 7)
                 self.assertEqual(m4["presentationCatalog"]["rootCount"], 1)

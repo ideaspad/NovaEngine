@@ -2,6 +2,7 @@
 
 Subcommands:
   nova_build.py export     --project <dir> --target <target> --profile <profile> --out <dir>
+  nova_build.py check-script --project <dir> --runner <nova_check_script.js or native executable>
   nova_build.py validate   --manifest <path>
   nova_build.py diff-build --base <manifest1> --new <manifest2>
   nova_build.py checklist  --manifests <m1> [m2 ...] --out <path>
@@ -17,7 +18,8 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-if str(HERE) not in sys.path:
+# With Python's safe-path mode, another checkout can precede HERE on PYTHONPATH.
+if not sys.path or sys.path[0] != str(HERE):
     sys.path.insert(0, str(HERE))
 
 from nova_builder.manifest import diff_builds, generate_release_checklist, validate_manifest
@@ -53,6 +55,8 @@ def main(argv: list[str] | None = None) -> int:
         "--compile-native", action="store_true",
         help="Compile and smoke-test the project's Runtime2D WebGL2 WASM package.",
     )
+    p_exp.add_argument("--spine-vendor-dir", type=Path,
+                       help="Admitted Spine 4.2 checkout root for an official compiled Web package")
     p_exp.add_argument(
         "--runtime-mode", metavar="runtime-2d",
         help="Web defaults to runtime-2d. Native targets support static Runtime2D template preparation.",
@@ -68,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="Optional baseline api_schema.json for C19-01 backwards-compatibility gate.")
     p_exp.add_argument("--cache-dir", type=Path, default=None,
                        help="Optional isolated build cache directory (fail-closed on corrupt cache).")
+    p_exp.add_argument("--effect-compiler", type=Path,
+                       help="Host nova_vfx_cook_cli for vfxJson preflight and Effect cooking (overrides NOVA_VFX_COOK_CLI).")
 
     p_val = sub.add_parser("validate", help="Validate build-manifest.json integrity & compliance gates")
     p_val.add_argument("--manifest", type=Path, required=True)
@@ -86,8 +92,20 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--manifests", type=Path, nargs="+", required=True)
     p_chk.add_argument("--out", type=Path, required=True)
 
+    check = sub.add_parser("check-script", help="Compile and bind the configured Runtime2D entry without exporting a game")
+    check.add_argument("--project", type=Path, required=True, help="Directory containing nova.project.json")
+    check.add_argument("--runner", type=Path, required=True, help="Trusted local nova_check_script binary or Node.js build")
+
     args = parser.parse_args(argv)
     try:
+        if args.command == "check-script":
+            from nova_builder.check_script import check_project_script
+
+            result = check_project_script(args.project, args.runner)
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+            if result["ok"]:
+                return 0
+            return 1 if result["code"] == "script_compile_failed" else 2
         if args.command == "export":
             res = run_export_pipeline(
                 project_dir=args.project,
@@ -103,12 +121,14 @@ def main(argv: list[str] | None = None) -> int:
                 overlay_dir=args.overlay,
                 signing_key_path=args.signing_key,
                 compile_native=args.compile_native,
+                spine_vendor_dir=args.spine_vendor_dir,
                 runtime_mode=args.runtime_mode,
                 web_script_profile=args.web_script_profile,
                 fail_at_stage=args.fail_at_stage,
                 stage_logs_dir=args.stage_logs_dir,
                 baseline_api_schema_path=args.baseline_api_schema,
                 cache_dir=args.cache_dir,
+                effect_compiler_path=args.effect_compiler,
             )
             print(json.dumps(res, indent=2, sort_keys=True))
             return 0
@@ -126,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
                 _, versions, _ = resolve_release_lock(
                     *inputs, target=key.get("target"), backend=key.get("backendType"),
                     profile=key.get("profile"), abi=key.get("abi"),
+                    official_spine="webSpineVendor" in manifest,
                 )
             res = validate_manifest(args.manifest, strict_licenses=args.strict_licenses, **versions)
             if any(item is not None for item in inputs) and raw != args.manifest.read_bytes():

@@ -62,9 +62,7 @@ Result<PipelineLayoutHandle> D3D12Device::CreatePipelineLayout(const PipelineLay
     auto* n = m_impl->Find(ResourceKind::PipelineLayout, h.Value().value, true);
     auto r = n ? m_impl->BuildLayout(*n, d) : Fail("root signature budget");
     if (r.IsErr()) {
-        if (n)
-            m_impl->Release(*n);
-        (void)DestroyPipelineLayout(h.Value());
+        DiscardUnpublished(h.Value());
         return Result<PipelineLayoutHandle>::Failure(r.GetError());
     }
     return h;
@@ -131,9 +129,7 @@ Result<RenderPipelineHandle> D3D12Device::CreateRenderPipeline(const RenderPipel
     auto* n = m_impl->Find(ResourceKind::RenderPipeline, h.Value().value, true);
     auto r = n ? m_impl->BuildPipeline(*n, *GetRenderPipelineInfo(h.Value()).Value()) : Fail("PSO budget");
     if (r.IsErr()) {
-        if (n)
-            m_impl->Release(*n);
-        (void)DestroyRenderPipeline(h.Value());
+        DiscardUnpublished(h.Value());
         return Result<RenderPipelineHandle>::Failure(r.GetError());
     }
     return h;

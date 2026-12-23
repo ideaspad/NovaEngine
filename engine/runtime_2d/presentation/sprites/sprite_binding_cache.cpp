@@ -39,6 +39,8 @@ Result<void> SpriteBindingCache::Initialize(AllocatorContext allocator, uint64_t
     m_failedCandidatesRolledBack = 0u;
 
     m_standalone = Array<StandaloneRecord>(allocator);
+    m_stagedStandalone = Array<StandaloneRecord>(allocator);
+    m_stagingStandalone = false;
     m_committedAtlases = Array<CommittedAtlasRecord>(allocator);
     m_candidates = Array<CandidateAtlasRecord>(allocator);
     m_coalescedPages = Array<CoalescedPageRequest>(allocator);
@@ -49,6 +51,7 @@ Result<void> SpriteBindingCache::Initialize(AllocatorContext allocator, uint64_t
 }
 
 void SpriteBindingCache::Reset() noexcept {
+    RollbackStandaloneBatch();
     m_standalone.Clear();
     m_committedAtlases.Clear();
     m_candidates.Clear();
@@ -64,9 +67,14 @@ void SpriteBindingCache::Reset() noexcept {
 }
 
 Result<void> SpriteBindingCache::RegisterStandaloneTexture(const StandaloneTextureDesc& desc) noexcept {
-    if (!m_initialized) {
-        return Result<void>::Failure(MakeBindError(ErrorCode::InvalidState, "binding cache not initialized", 0u));
+    if (!m_initialized || m_stagingStandalone) {
+        return Result<void>::Failure(MakeBindError(ErrorCode::InvalidState, "direct standalone registration unavailable"));
     }
+    return SetStandalone(m_standalone, desc);
+}
+
+Result<void> SpriteBindingCache::SetStandalone(Array<StandaloneRecord>& rows,
+                                                const StandaloneTextureDesc& desc) noexcept {
     if (desc.textureGuid == 0u || desc.width == 0u || desc.height == 0u || !desc.texture.IsValid()) {
         return Result<void>::Failure(MakeBindError(ErrorCode::InvalidArgument, "invalid standalone texture desc", 0u));
     }
@@ -81,36 +89,89 @@ Result<void> SpriteBindingCache::RegisterStandaloneTexture(const StandaloneTextu
         return Result<void>::Failure(
             MakeBindError(ErrorCode::DuplicateKey, "standalone texture GUID collides with registered sub-sprite", 2u));
     }
-
-    StandaloneRecord* existing = FindStandaloneMut(desc.textureGuid, desc.variant);
-    ++m_pageVisualEpoch;
-    if (existing != nullptr) {
-        existing->desc = desc;
-        existing->visualEpoch = m_pageVisualEpoch;
-        return Result<void>::Success();
+    for (size_t i = 0u; i < m_committedAtlases.Size(); ++i) {
+        const auto& atlas = m_committedAtlases[i].atlas;
+        if (atlas.atlasGuid == desc.textureGuid && atlas.variant == desc.variant) {
+            return Result<void>::Failure(MakeBindError(ErrorCode::DuplicateKey, "standalone GUID is an atlas page"));
+        }
     }
 
-    if (!EnsureArrayRoom(m_standalone, 1u)) {
+    const size_t index = StandaloneIndex(rows, desc.textureGuid, desc.variant);
+    if (index == rows.Size() && (!EnsureArrayRoom(rows) || !rows.TryPushBack(StandaloneRecord{}))) {
         return Result<void>::Failure(MakeBindError(ErrorCode::OutOfMemory, "standalone table allocation failed", 0u));
     }
-    StandaloneRecord rec{};
-    rec.desc = desc;
-    rec.visualEpoch = m_pageVisualEpoch;
-    (void)m_standalone.TryPushBack(rec);
+    // Zero marks a modified row. Reserve its real epoch only at publication,
+    // since unrelated atlas commits can still advance the shared visual clock.
+    rows[index] = StandaloneRecord{desc, m_stagingStandalone ? 0u : ++m_pageVisualEpoch};
     return Result<void>::Success();
 }
 
 bool SpriteBindingCache::UnregisterStandaloneTexture(uint64_t textureGuid, uint32_t variant) noexcept {
+    return !m_stagingStandalone && RemoveStandalone(m_standalone, textureGuid, variant);
+}
+
+bool SpriteBindingCache::RemoveStandalone(Array<StandaloneRecord>& rows, uint64_t guid, uint32_t variant) noexcept {
+    const size_t index = StandaloneIndex(rows, guid, variant);
+    if (index == rows.Size()) return false;
+    if (index + 1u < rows.Size()) rows[index] = rows[rows.Size() - 1u];
+    rows.PopBack();
+    return true;
+}
+
+Result<void> SpriteBindingCache::BeginStandaloneBatch() noexcept {
+    if (!m_initialized || m_stagingStandalone) {
+        return Result<void>::Failure(MakeBindError(ErrorCode::InvalidState, "cannot begin standalone batch"));
+    }
     for (size_t i = 0u; i < m_standalone.Size(); ++i) {
-        if (m_standalone[i].desc.textureGuid == textureGuid && m_standalone[i].desc.variant == variant) {
-            if (i + 1u < m_standalone.Size()) {
-                m_standalone[i] = m_standalone[m_standalone.Size() - 1u];
-            }
-            m_standalone.PopBack();
-            return true;
+        const auto& row = m_standalone[i];
+        if (row.desc.deviceEpoch != m_deviceEpoch || !row.desc.texture.IsValid()) continue;
+        if ((m_stagedStandalone.IsEmpty() && !m_stagedStandalone.Reserve(m_standalone.Size())) ||
+            !m_stagedStandalone.TryPushBack(row)) {
+            RollbackStandaloneBatch();
+            return Result<void>::Failure(MakeBindError(ErrorCode::OutOfMemory, "standalone snapshot allocation failed"));
         }
     }
-    return false;
+    m_stagingStandalone = true;
+    return Result<void>::Success();
+}
+
+Result<void> SpriteBindingCache::PrepareStandaloneTexture(const StandaloneTextureDesc& desc) noexcept {
+    if (!m_stagingStandalone) {
+        return Result<void>::Failure(MakeBindError(ErrorCode::InvalidState, "no standalone batch"));
+    }
+    auto result = SetStandalone(m_stagedStandalone, desc);
+    if (result.IsErr()) RollbackStandaloneBatch();
+    return result;
+}
+
+Result<void> SpriteBindingCache::PrepareStandaloneRemoval(uint64_t textureGuid, uint32_t variant) noexcept {
+    if (!m_stagingStandalone) {
+        return Result<void>::Failure(MakeBindError(ErrorCode::InvalidState, "no standalone batch"));
+    }
+    if (textureGuid == 0u) {
+        RollbackStandaloneBatch();
+        return Result<void>::Failure(MakeBindError(ErrorCode::InvalidArgument, "invalid standalone GUID"));
+    }
+    RemoveStandalone(m_stagedStandalone, textureGuid, variant);
+    return Result<void>::Success();
+}
+
+void SpriteBindingCache::CommitStandaloneBatch() noexcept {
+    if (!m_stagingStandalone) return;
+    for (size_t i = 0u; i < m_stagedStandalone.Size(); ++i) {
+        auto& row = m_stagedStandalone[i];
+        if (row.visualEpoch == 0u) row.visualEpoch = ++m_pageVisualEpoch;
+    }
+    auto previous = std::move(m_standalone);
+    m_standalone = std::move(m_stagedStandalone);
+    m_stagedStandalone = std::move(previous);
+    m_stagedStandalone.Clear();
+    m_stagingStandalone = false;
+}
+
+void SpriteBindingCache::RollbackStandaloneBatch() noexcept {
+    m_stagedStandalone.Reset();
+    m_stagingStandalone = false;
 }
 
 Result<uint64_t> SpriteBindingCache::CommitAtlasDirect(BoundSpriteAtlas&& atlas, uint64_t contentVersion,
@@ -135,9 +196,12 @@ Result<uint64_t> SpriteBindingCache::CommitAtlasDirect(BoundSpriteAtlas&& atlas,
     }
 
     // Check cross-block duplicate (spriteGuid, variant) conflicts with OTHER atlases (sprite.md §2.2).
+    if (ConflictsWithStandalone(atlas.atlasGuid, atlas.variant)) {
+        return Result<uint64_t>::Failure(MakeBindError(ErrorCode::DuplicateKey, "atlas GUID is a standalone texture"));
+    }
     for (size_t e = 0u; e < atlas.entries.Size(); ++e) {
         const uint64_t sGuid = atlas.entries[e].logical.spriteGuid;
-        if (FindStandalone(sGuid, atlas.variant) != nullptr) {
+        if (ConflictsWithStandalone(sGuid, atlas.variant)) {
             return Result<uint64_t>::Failure(
                 MakeBindError(ErrorCode::DuplicateKey, "sub-sprite GUID collides with standalone texture",
                               static_cast<uint32_t>(e)));
@@ -339,9 +403,12 @@ Result<uint64_t> SpriteBindingCache::CommitCandidateSwap(uint64_t candidateId) n
     }
 
     // Preflight standalone GUID collisions, multi-atlas overlap, & capacity BEFORE mutating epochs or moving atlas.
+    if (ConflictsWithStandalone(cand->atlas.atlasGuid, cand->atlas.variant)) {
+        return Result<uint64_t>::Failure(MakeBindError(ErrorCode::DuplicateKey, "atlas GUID is a standalone texture"));
+    }
     for (size_t e = 0u; e < cand->atlas.entries.Size(); ++e) {
         const uint64_t sGuid = cand->atlas.entries[e].logical.spriteGuid;
-        if (FindStandalone(sGuid, cand->atlas.variant) != nullptr) {
+        if (ConflictsWithStandalone(sGuid, cand->atlas.variant)) {
             return Result<uint64_t>::Failure(
                 MakeBindError(ErrorCode::DuplicateKey,
                               "candidate sub-sprite GUID collides with registered standalone texture",
@@ -576,6 +643,7 @@ Result<void> SpriteBindingCache::CompleteSpriteRequest(const SpriteTicket& ticke
 }
 
 void SpriteBindingCache::NotifyDeviceLost(uint64_t newDeviceEpoch) noexcept {
+    RollbackStandaloneBatch();
     if (newDeviceEpoch <= m_deviceEpoch) {
         ++m_deviceEpoch;
     } else {
@@ -925,21 +993,20 @@ SpriteAtlasSwapStats SpriteBindingCache::Stats() const noexcept {
 
 const SpriteBindingCache::StandaloneRecord* SpriteBindingCache::FindStandalone(uint64_t guid,
                                                                                uint32_t variant) const noexcept {
-    for (size_t i = 0u; i < m_standalone.Size(); ++i) {
-        if (m_standalone[i].desc.textureGuid == guid && m_standalone[i].desc.variant == variant) {
-            return &m_standalone[i];
-        }
-    }
-    return nullptr;
+    const size_t index = StandaloneIndex(m_standalone, guid, variant);
+    return index == m_standalone.Size() ? nullptr : &m_standalone[index];
 }
 
-SpriteBindingCache::StandaloneRecord* SpriteBindingCache::FindStandaloneMut(uint64_t guid, uint32_t variant) noexcept {
-    for (size_t i = 0u; i < m_standalone.Size(); ++i) {
-        if (m_standalone[i].desc.textureGuid == guid && m_standalone[i].desc.variant == variant) {
-            return &m_standalone[i];
-        }
+size_t SpriteBindingCache::StandaloneIndex(const Array<StandaloneRecord>& rows, uint64_t guid, uint32_t variant) noexcept {
+    for (size_t i = 0u; i < rows.Size(); ++i) {
+        if (rows[i].desc.textureGuid == guid && rows[i].desc.variant == variant) return i;
     }
-    return nullptr;
+    return rows.Size();
+}
+
+bool SpriteBindingCache::ConflictsWithStandalone(uint64_t guid, uint32_t variant) const noexcept {
+    return FindStandalone(guid, variant) != nullptr ||
+           (m_stagingStandalone && StandaloneIndex(m_stagedStandalone, guid, variant) != m_stagedStandalone.Size());
 }
 
 const SpriteBindingCache::CommittedAtlasRecord* SpriteBindingCache::FindCommittedBySprite(

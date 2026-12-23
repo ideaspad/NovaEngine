@@ -697,6 +697,34 @@ void TestLang03(AllocatorContext allocator) {
     NOVA_CHECK(server.MissingKeyCount() == missingBefore + 2 && server.DistinctMissingKeyCount() == 1);
     server.SetDevelopmentMode(false);
     NOVA_TEXT(server.Format("no.such.key", {}).Value().View(), "[MISSING]");
+    // Register in reverse order. A missing traditional translation first uses
+    // simplified Chinese, and only then the project's English fallback.
+    auto project = MakeUnique<LocalizationServer>(allocator, allocator);
+    NOVA_CHECK(project);
+    NOVA_OK(project->AddLocaleNode("zh-Hant"));
+    NOVA_OK(project->AddLocaleNode("en-US"));
+    NOVA_OK(project->AddLocaleNode("zh-Hans"));
+    NOVA_OK(project->LoadStringTable("en-US", "label,EN\nonly,only EN\n", StringTableFormat::Csv));
+    NOVA_OK(project->LoadStringTable("zh-Hans", "label,简体\n", StringTableFormat::Csv));
+    NOVA_OK(project->LoadStringTable("zh-Hant", "other,繁體\n", StringTableFormat::Csv));
+    NOVA_OK(project->BuildProjectFallbackGraph());
+    NOVA_OK(project->SetActiveLocale("zh-Hant"));
+    NOVA_TEXT(project->Get("label"), "简体");
+    NOVA_TEXT(project->Get("only"), "only EN");
+    NOVA_CHECK(project->SetActiveLocale("fr-FR").IsErr());
+    NOVA_TEXT(project->Get("label"), "简体");
+    NOVA_OK(project->SetActiveLocale("en-US"));
+    NOVA_TEXT(project->Get("label"), "EN");
+    auto noEnglish = MakeUnique<LocalizationServer>(allocator, allocator);
+    NOVA_CHECK(noEnglish);
+    NOVA_OK(noEnglish->AddLocaleNode("ja-JP"));
+    NOVA_OK(noEnglish->AddLocaleNode("zh-Hans"));
+    NOVA_OK(noEnglish->LoadStringTable("zh-Hans", "label,CN\n", StringTableFormat::Csv));
+    NOVA_OK(noEnglish->LoadStringTable("ja-JP", "only,JP\n", StringTableFormat::Csv));
+    NOVA_OK(noEnglish->BuildProjectFallbackGraph());
+    NOVA_OK(noEnglish->SetActiveLocale("zh-Hans"));
+    NOVA_CHECK(noEnglish->Snapshot()->uiFallbackCount == 1);
+    NOVA_CHECK(noEnglish->Get("only").IsEmpty());
     Pass("LANG-03");
 }
 
@@ -813,7 +841,7 @@ void TestLoc01(AllocatorContext allocator) {
 
     // Three independent locales in one snapshot (ui / voice / region).
     NOVA_OK(server.SetActiveLocales("zh-Hans", "en-US", "ar-SA"));
-    const Shared<LocaleSnapshot> snapshot = server.Snapshot();
+    const Shared<const LocaleSnapshot> snapshot = server.Snapshot();
     NOVA_CHECK(snapshot->generation == 4);
     NOVA_CHECK(snapshot->uiLocale.Tag() == StringView("zh-Hans"));
     NOVA_CHECK(snapshot->voiceLocale.Tag() == StringView("en-US"));

@@ -218,9 +218,9 @@ void InputSystem2D::TrackRaw(const input::RawEvent& raw) noexcept {
         if (e.kind == input::EventKind::FocusLost) {
             ++m_focusLostCount;
         }
-    } else if (e.device == m_keyboardDevice && !e.repeat && e.code < kMaxTrackedKeys) {
+    } else if (!m_modalKeyBarrier && e.device == m_keyboardDevice && !e.repeat && e.code < kMaxTrackedKeys) {
         const uint64_t bit = UINT64_C(1) << (e.code & 63u);
-        if (e.kind == input::EventKind::Down) {
+        if (e.kind == input::EventKind::Down && !m_router.KeyDown(e.device, e.code)) {
             m_heldKeysBitmap[e.code >> 6u] |= bit;
         } else if (e.kind == input::EventKind::Up || e.kind == input::EventKind::Cancel) {
             m_heldKeysBitmap[e.code >> 6u] &= ~bit;
@@ -261,6 +261,14 @@ void InputSystem2D::TrackPointer(const input::PointerEvent& event) noexcept {
     m_pointerDown = m_activeTouchCount > 0u || m_primaryMouseDown || m_secondaryMouseDown || m_middleMouseDown;
 }
 
+void InputSystem2D::EnterWorld(uint64_t world) noexcept {
+    if (!m_initialized || !world || m_router.MemoryReport().scope.world == world) {
+        return;
+    }
+    m_router.EnterWorld(world);
+    ClearTrackedPhysicalState();
+    m_lastPointerLogical = m_rawPointerLogical = {};
+}
 void InputSystem2D::ClearStepEdges() noexcept {
     m_primaryPressed = false;
     m_secondaryPressed = false;
@@ -324,7 +332,15 @@ bool InputSystem2D::IsKeyCurrentlyHeld(uint32_t keyCode) const noexcept {
     return ((m_heldKeysBitmap[keyCode >> 6u] >> (keyCode & 63u)) & UINT64_C(1)) != 0u;
 }
 
+void InputSystem2D::SetModalKeyBarrier(bool active) noexcept {
+    m_modalKeyBarrier = active;
+    for (auto& bits : m_heldKeysBitmap) {
+        bits = 0u;
+    }
+}
+
 void InputSystem2D::Shutdown() noexcept {
+    m_modalKeyBarrier = false;
     m_router.Shutdown();
     m_consumer = {};
     m_actionMap.Clear();
@@ -392,7 +408,8 @@ Result<void> InputSystem2D::FeedKeyWithModifiers(uint32_t keyCode, bool down, bo
     ev.device = m_keyboardDevice;
     ev.kind = down ? input::EventKind::Down : input::EventKind::Up;
     ev.code = keyCode;
-    ev.repeat = repeat;
+    // Only Down can be a repeat. Some hosts retain a repeat count on release.
+    ev.repeat = down && repeat;
     ev.modifiers = static_cast<uint8_t>(modifiers & 0xFFu);
     Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
     if (res.IsErr()) {

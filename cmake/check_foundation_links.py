@@ -38,11 +38,13 @@ tuple typeindex unordered_map unordered_set valarray variant vector
 """.split())
 
 # Window / GPU / UI / audio libraries and integration layers that must never be
-# pulled into the pure Foundation target (ADR-0021: wasm32 + Android Native).
+# pulled into the pure Foundation target (ADR-0024).
 FORBIDDEN_LIBRARY_TOKENS = [
     "opengl", "vulkan", "libsdl", "sdl2", "sdl3", "glfw", "egl", "glesv2",
     "glesv3", "aaudio", "opensles", "openal", "freetype", "harfbuzz",
     "rmlui", "dascript", "jnigraphics", "android_native_app_glue",
+    "d3d11", "d3d12", "dxgi", "user32", "gdi32", "xaudio2", "opengl32",
+    "metal", "metalkit", "quartzcore", "uikit", "avfoundation", "audiotoolbox",
 ]
 
 FORBIDDEN_WASM_TOKENS = [
@@ -136,6 +138,16 @@ def sha256_file(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def license_matches_checkout(data, expected):
+    # Git can convert an all-LF text blob to CRLF on Windows. Require the
+    # complete inverse transform, rejecting mixed endings and other changes.
+    if hashlib.sha256(data).hexdigest() == expected:
+        return True
+    canonical = data.replace(b"\r\n", b"\n")
+    return (canonical.replace(b"\n", b"\r\n") == data
+            and hashlib.sha256(canonical).hexdigest() == expected)
+
+
 def check_ledger(root, errors, notes):
     upstream = root / "engine/foundation/upstream"
     probe = root / "probes/foundation"
@@ -152,9 +164,12 @@ def check_ledger(root, errors, notes):
         errors.append("upstream commit is not pinned to f62fdbde15035c5576dad93e586201f4d41ef0cb")
     license_path = upstream / "LICENSE-Godot.txt"
     expected_license = godot["sha256"]["LICENSE.txt"]
-    if sha256_file(license_path) != expected_license:
+    license_bytes = license_path.read_bytes()
+    if not license_matches_checkout(license_bytes, expected_license):
         errors.append("LICENSE-Godot.txt SHA-256 differs from upstream LICENSE.txt digest")
-    if license_path.read_bytes() != (probe / "LICENSE-Godot.txt").read_bytes():
+    elif sha256_file(license_path) != expected_license:
+        notes.append(f"license: CRLF checkout, verified LF blob sha256={expected_license}")
+    if license_bytes != (probe / "LICENSE-Godot.txt").read_bytes():
         errors.append("LICENSE-Godot.txt differs from probes/foundation copy")
     notes.append(
         f"ledger: Godot {godot.get('ref')} {godot.get('commit')} with "
@@ -180,7 +195,8 @@ def check_sources(root, errors, notes):
             line = raw.count("\n", 0, match.start()) + 1
             include_count += 1
             if delimiter == "<":
-                if target not in ALLOWED_SYSTEM_HEADERS:
+                pause_intrinsic = rel == "engine/foundation/text/string_name.hpp" and target == "intrin.h"
+                if target not in ALLOWED_SYSTEM_HEADERS and not pause_intrinsic:
                     errors.append(f"{rel}:{line}: include <{target}> is outside the ADR-0012 support set")
                 if target.split("/")[-1].lower() in FORBIDDEN_HEADERS:
                     errors.append(f"{rel}:{line}: forbidden STL header <{target}>")
@@ -239,22 +255,33 @@ def parse_depfile(path):
     return [token.replace("\\ ", " ") for token in tokens]
 
 
-def check_standalone_headers(root, platform, compiler, work_dir, errors, notes):
+def check_standalone_headers(root, platform, compiler, work_dir, errors, notes, flags=()):
     foundation = root / "engine/foundation"
     headers = sorted(
         p for p in foundation.rglob("*.hpp")
-        if "tests" not in p.parts and "upstream" not in p.parts
+        if "tests" not in p.relative_to(foundation).parts
+        and "upstream" not in p.relative_to(foundation).parts
     )
     resolved = shutil.which(compiler) or compiler
     work_dir.mkdir(parents=True, exist_ok=True)
     probe = work_dir / "header_probe.cpp"
-    depfile = work_dir / "header_probe.d"
+    msvc = platform == "windows"
+    depfile = work_dir / ("header_probe.json" if msvc else "header_probe.d")
+    if not headers:
+        errors.append("no public Foundation headers found")
     failures = 0
     transitive_violations = 0
     for header in headers:
         rel = header.relative_to(foundation).as_posix()
         probe.write_text(f'#include "{rel}"\n', encoding="ascii")
+        depfile.unlink(missing_ok=True)
         args = [
+            "/nologo", "/std:c++20", "/permissive-", "/utf-8", "/W4", "/WX",
+            "/EHs-c-", "/GR-", "/Zc:__cplusplus", "/I", str(foundation), "/c",
+            "/Fo" + str(work_dir / "header_probe.obj"), "/sourceDependencies",
+            str(depfile), str(probe),
+        ] if msvc else [
+            *flags,
             "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fno-exceptions",
             "-fno-rtti", "-I", str(foundation), "-fsyntax-only", "-MMD",
             "-MF", str(depfile), str(probe),
@@ -262,16 +289,27 @@ def check_standalone_headers(root, platform, compiler, work_dir, errors, notes):
         result = run_compiler(resolved, args)
         if result.returncode != 0:
             failures += 1
-            errors.append(f"standalone header failed ({platform}): {rel}\n{result.stderr.strip()}")
+            errors.append(f"standalone header failed ({platform}): {rel}\n{result.stdout}\n{result.stderr}")
             continue
-        if depfile.is_file():
-            # -MMD reports project headers only; toolchain libc++ internals such
-            # as <iosfwd>/<ratio> pulled in by <atomic> are not own usage.
-            for dep in parse_depfile(depfile):
-                base = dep.replace("\\", "/").split("/")[-1].lower()
-                if base in FORBIDDEN_HEADERS:
-                    transitive_violations += 1
-                    errors.append(f"{rel}: project dependency uses forbidden header {dep}")
+        if not depfile.is_file():
+            errors.append(f"{rel}: compiler did not emit dependencies")
+            continue
+        # MSVC reports toolchain internals as well as project headers. -MMD
+        # already excludes system headers for the Clang family.
+        if msvc:
+            deps = json.loads(depfile.read_text(encoding="utf-8-sig"))["Data"]["Includes"]
+            deps = [dep for dep in deps if Path(dep).resolve().is_relative_to(root)]
+        else:
+            deps = parse_depfile(depfile)
+        if header.resolve() not in {Path(dep).resolve() for dep in deps}:
+            errors.append(f"{rel}: probe did not compile the requested header")
+        for dep in deps:
+            if Path(dep).resolve() == probe.resolve():
+                continue
+            base = dep.replace("\\", "/").split("/")[-1].lower()
+            if base in FORBIDDEN_HEADERS or not Path(dep).resolve().is_relative_to(foundation):
+                transitive_violations += 1
+                errors.append(f"{rel}: forbidden project dependency {dep}")
         depfile.unlink(missing_ok=True)
     probe.unlink(missing_ok=True)
     notes.append(
@@ -398,6 +436,69 @@ def parse_wasm_imports(data):
     return imports
 
 
+def windows_dependencies(binary):
+    """The supported Windows toolchain provides dumpbin alongside cl.exe."""
+    data = binary.read_bytes()
+    offset = struct.unpack_from("<I", data, 60)[0]
+    if data[:2] != b"MZ" or data[offset:offset + 6] != b"PE\0\0\x64\x86":
+        raise ValueError("expected PE x64")
+    result = run_compiler("dumpbin", ["/nologo", "/dependents", str(binary)])
+    if result.returncode or "warning" in result.stdout.lower():
+        raise ValueError(f"dumpbin failed: {result.stdout} {result.stderr}")
+    # Both ordinary and delay-load dependencies occur on indented lines.
+    return [line.strip() for line in result.stdout.splitlines()
+            if line[:1].isspace() and line.strip().lower().endswith(".dll")]
+
+
+def ios_dependencies(data):
+    """Inspect arm64 device executable load commands, including weak/re-export loads."""
+    magic, cpu, _, kind, count, size, _, _ = struct.unpack_from("<8I", data)
+    if magic != 0xFEEDFACF or cpu != 0x0100000C or kind != 2:
+        raise ValueError("expected arm64 Mach-O executable")
+    position = 32
+    end = position + size
+    if end > len(data):
+        raise ValueError("truncated Mach-O commands")
+    ios = False
+    libraries = []
+    for _ in range(count):
+        command, length = struct.unpack_from("<II", data, position)
+        if length < 8 or length % 8 or position + length > end:
+            raise ValueError("invalid load command size")
+        if command == 0x32:  # LC_BUILD_VERSION, PLATFORM_IOS (not iOS simulator)
+            if length < 24 or struct.unpack_from("<I", data, position + 8)[0] != 2:
+                raise ValueError("expected iOS device platform")
+            ios = True
+        elif command in (0xC, 0x80000018, 0x8000001F, 0x20, 0x80000023):
+            name_offset = struct.unpack_from("<I", data, position + 8)[0]
+            if not 24 <= name_offset < length:
+                raise ValueError("invalid load command name offset")
+            library = read_cstr(data[position:position + length], name_offset)
+            if not library:
+                raise ValueError("empty or unterminated library name")
+            libraries.append(library)
+        position += length
+    if not ios or position != end:
+        raise ValueError("missing iOS build version or incomplete load commands")
+    return libraries
+
+
+def check_native_dependencies(platform, libraries, errors):
+    if not libraries:
+        errors.append(f"{platform}: no runtime dependencies found")
+    for library in libraries:
+        if platform == "windows":
+            # Only the OS base and the MSVC / Universal C runtime are needed.
+            allowed = re.fullmatch(
+                r"(?:kernel32|ntdll|msvcrt|ucrtbase[d]?|api-ms-win-crt-[a-z0-9-]+|"
+                r"(?:vcruntime|msvcp|concrt)\d+(?:_[a-z0-9]+)?d?)\.dll", library.lower())
+        else:
+            allowed = library in ("/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib",
+                                  "/usr/lib/libc++abi.dylib")
+        if not allowed:
+            errors.append(f"{platform}: unexpected library {library}")
+
+
 def check_link_and_binary(args, errors, notes):
     platform = args.platform
     if args.map_path is not None:
@@ -415,17 +516,27 @@ def check_link_and_binary(args, errors, notes):
             filtered = "\n".join(filtered_lines)
             lower = filtered.lower()
             for token in FORBIDDEN_LIBRARY_TOKENS:
-                patterns = [f"lib{token}.a", f"lib{token}.so", f"-l{token}"]
+                patterns = [f"lib{token}.a", f"lib{token}.so", f"-l{token}",
+                            f"{token}.lib", f"{token}.framework/", f"lib{token}.dylib"]
                 for pattern in patterns:
                     if pattern in lower:
                         errors.append(f"link map references forbidden library {pattern}")
-            for element in ("engine/kernel/", "engine/platform/", "probes/"):
+            # MSVC abbreviates a static library member to Library:Member.obj.
+            # A statically linked dependency can be absent from the PE imports.
+            if platform == "windows":
+                for member in re.finditer(r"(?:^|\s)([\w.-]+):\S+\.obj\b", lower):
+                    archive = member.group(1)
+                    if archive.startswith(("nova_kernel", "nova_platform", "nova_scene")) or any(
+                            token in archive for token in FORBIDDEN_LIBRARY_TOKENS):
+                        errors.append(f"link map includes forbidden archive {archive}")
+            for element in ("engine/kernel/", "engine/platform/", "engine/scene/", "shells/", "probes/"):
                 if element in filtered.replace("\\", "/").lower():
                     errors.append(f"link map includes object from {element}")
-            if "FoundationVersionTag" not in map_text:
+            # A stringified assertion mentioning the function is not a symbol.
+            if not re.search(r"_ZN4nova20FoundationVersionTagEv|\?FoundationVersionTag@nova@@|"
+                             r"nova::FoundationVersionTag\(\)", filtered):
                 errors.append("link map does not show FoundationVersionTag from nova_foundation")
-            notes.append(
-                f"link map: {args.map_path.name} checked ({len(map_text)} bytes), no forbidden library members")
+            notes.append(f"link map: {args.map_path.name} checked ({len(map_text)} bytes)")
 
     if args.binary is None:
         errors.append("--binary is required")
@@ -438,12 +549,24 @@ def check_link_and_binary(args, errors, notes):
     if not binary.is_file():
         errors.append(f"binary not found: {binary}")
         return
-    if platform == "android":
+    notes.append(f"binary: {binary.name} sha256={sha256_file(binary)}")
+    if platform in ("windows", "ios"):
+        try:
+            libraries = (windows_dependencies(binary) if platform == "windows"
+                         else ios_dependencies(binary.read_bytes()))
+        except (ValueError, struct.error, OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{platform} inspection failed: {exc}")
+            return
+        check_native_dependencies(platform, libraries, errors)
+        notes.append(f"{platform} libraries: {libraries}")
+    elif platform == "android":
         try:
             needed, machine, elf_class = parse_elf_needed(binary.read_bytes())
         except (ValueError, struct.error) as exc:
             errors.append(f"ELF parse failed: {exc}")
             return
+        if machine != 0xB7 or elf_class != 2 or not needed:
+            errors.append("expected dynamically linked Android arm64 ELF")
         lower_needed = [lib.lower() for lib in needed]
         for lib in lower_needed:
             for token in FORBIDDEN_ANDROID_LIBS:
@@ -490,35 +613,44 @@ def check_link_and_binary(args, errors, notes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--platform", required=True,
-                        help="Target platform: wasm or android (native retired under ADR-0021)")
+    parser.add_argument("--platform", required=True, choices=("wasm", "android", "windows", "ios"))
     parser.add_argument("--compiler", default=None)
-    parser.add_argument("--map", dest="map_path", type=Path, default=None)
+    parser.add_argument("--target")
+    parser.add_argument("--sysroot")
+    parser.add_argument("--ios-min")
+    parser.add_argument("--map", dest="map_path", type=Path, required=True)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--skip-headers", action="store_true")
     parser.add_argument("--godot", type=Path, default=None, help="Optional pinned Godot source root")
     args = parser.parse_args()
-    if args.platform == "native":
-        print(
-            "ERROR ADR-0021: Native Windows / MinGW foundation link inspection is retired; "
-            "use --platform wasm or --platform android",
-            file=sys.stderr,
-        )
-        return 2
-    if args.platform not in ("wasm", "android"):
-        parser.error(f"invalid --platform {args.platform!r} (choose from 'wasm', 'android')")
     root = args.root.resolve()
     errors = []
     notes = []
     if args.compiler is None:
-        args.compiler = "em++" if args.platform == "wasm" else "clang++"
+        args.compiler = {"wasm": "em++", "windows": "cl"}.get(args.platform, "clang++")
     check_ledger(root, errors, notes)
     check_sources(root, errors, notes)
     run_checker_self_test(errors, notes)
     if not args.skip_headers:
-        work_dir = args.work_dir if args.work_dir is not None else root / ".foundation_verify_tmp"
-        check_standalone_headers(root, args.platform, args.compiler, work_dir.resolve(), errors, notes)
+        flags = []
+        if args.platform == "android":
+            if not args.target or not args.target.startswith("aarch64-") or not args.sysroot:
+                parser.error("Android header checks require --target=aarch64-... and --sysroot")
+            flags = ["--target=" + args.target, "--sysroot=" + args.sysroot]
+        elif args.platform == "ios":
+            sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
+                                          text=True).strip()
+            flags = ["-isysroot", sdk, "-arch", "arm64"]
+            if args.ios_min:
+                flags.append("-miphoneos-version-min=" + args.ios_min)
+        if args.work_dir:
+            args.work_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.work_dir) as temporary:
+            check_standalone_headers(root, args.platform, args.compiler, Path(temporary).resolve(),
+                                     errors, notes, flags)
+    else:
+        notes.append("standalone headers skipped, link-only diagnostic")
     check_link_and_binary(args, errors, notes)
     if args.godot is not None:
         sources = json.loads((root / "engine/foundation/upstream/sources.json").read_text(encoding="utf8"))

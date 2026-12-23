@@ -49,9 +49,20 @@ private:
     }
 
     [[nodiscard]] static uint64_t NowNs() noexcept {
+#if defined(_WIN32)
+        LARGE_INTEGER ticks{}, frequency{};
+        if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0 || !QueryPerformanceCounter(&ticks)) {
+            CHECK("C15-COST", false);
+            return 0u;
+        }
+        const uint64_t value = static_cast<uint64_t>(ticks.QuadPart);
+        const uint64_t hz = static_cast<uint64_t>(frequency.QuadPart);
+        return (value / hz) * 1000000000u + (value % hz) * 1000000000u / hz;
+#else
         timespec ts{};
         CHECK("C15-COST", clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
         return static_cast<uint64_t>(ts.tv_sec) * 1000000000u + static_cast<uint64_t>(ts.tv_nsec);
+#endif
     }
 
     [[nodiscard]] static UiFixedText<8> CellName(uint32_t index) noexcept {

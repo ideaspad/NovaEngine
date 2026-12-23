@@ -528,42 +528,93 @@ void PresentationScene::InsertChildOrdered(Array<PresentationNode>& nodes, uint3
     }
 }
 
-void PresentationScene::RefreshCommittedTree() noexcept {
-    const uint32_t cap = m_entityCapacity;
-    for (uint32_t i = 0; i < cap; ++i) {
-        if (!m_nodes.Data()[i].self.IsValid() || m_nodes.Data()[i].parent.IsValid()) {
-            continue;
-        }
-        // Iterative DFS from each root.
-        uint32_t stack[kMaxPresentationHierarchyDepth + 4u];
-        uint32_t sp = 0u;
-        stack[sp++] = i;
-        while (sp > 0u) {
-            const uint32_t cur = stack[--sp];
-            PresentationNode& n = m_nodes.Data()[cur];
+namespace {
+
+template <typename T>
+auto VisualChannel(T& n, VisualScalar field) noexcept -> decltype(&n.local.m02) {
+    switch (field) {
+        case VisualScalar::LocalX: return &n.local.m02;
+        case VisualScalar::LocalY: return &n.local.m12;
+        case VisualScalar::Opacity: return &n.localTint.a;
+        case VisualScalar::Red: return &n.localTint.r;
+        case VisualScalar::Green: return &n.localTint.g;
+        case VisualScalar::Blue: return &n.localTint.b;
+        case VisualScalar::Basis00: return &n.local.m00;
+        case VisualScalar::Basis01: return &n.local.m01;
+        case VisualScalar::Basis10: return &n.local.m10;
+        case VisualScalar::Basis11: return &n.local.m11;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+ErrorCode PresentationScene::ReadVisualScalar(EntityRef target, VisualScalar field, float& out) const noexcept {
+    const auto* node = GetNode(target);
+    if (!node) return ErrorCode::StaleLease;
+    const float* channel = VisualChannel(*node, field);
+    if (!channel) return ErrorCode::InvalidArgument;
+    out = *channel;
+    return ErrorCode::Ok;
+}
+
+ErrorCode PresentationScene::ApplyVisualScalars(Span<VisualScalarWrite> writes) noexcept {
+    if (writes.IsEmpty()) return ErrorCode::Ok;
+    if (!m_initialized || m_commitVersion == UINT64_MAX) return ErrorCode::InvalidState;
+    for (const auto& w : writes) {
+        const auto* node = GetNode(w.target);
+        if (!node) return ErrorCode::StaleLease;
+        if (!isfinite(w.value) || !VisualChannel(*node, w.field)) return ErrorCode::InvalidArgument;
+    }
+    // No callbacks or allocation while the candidate is visible to this single writer.
+    // Use caller-owned scratch as an undo log. Reverse order also handles repeated fields.
+    const auto exchange = [this](VisualScalarWrite& w) noexcept {
+        auto& node = m_nodes.Data()[w.target.local.Index()];
+        float* dst = VisualChannel(node, w.field);
+        const float previous = *dst;
+        *dst = w.value;
+        w.value = previous;
+    };
+    for (auto& w : writes) exchange(w);
+    if (!RefreshCommittedTree()) {
+        for (size_t i = writes.Size(); i > 0u; --i) exchange(writes.Data()[i - 1u]);
+        (void)RefreshCommittedTree();
+        return ErrorCode::InvalidArgument;
+    }
+    ++m_commitVersion;
+    m_lastNotifications.Clear();
+    return ErrorCode::Ok;
+}
+
+bool PresentationScene::RefreshCommittedTree() noexcept {
+    for (uint32_t i = 0; i < m_entityCapacity; ++i) {
+        const auto& root = m_nodes.Data()[i];
+        if (!root.self.IsValid() || root.parent.IsValid()) continue;
+        // Topology was validated by CommitBatch. Follow its sibling links and backtrack
+        // through parents so the number of siblings is independent of the depth limit.
+        EntityHandle cursor = root.self;
+        while (cursor.IsValid()) {
+            PresentationNode& n = m_nodes.Data()[cursor.Index()];
             if (n.parent.IsValid()) {
                 const PresentationNode& p = m_nodes.Data()[n.parent.Index()];
-                n.depth = static_cast<uint16_t>(p.depth + 1u);
                 n.worldMatrix = p.worldMatrix.Compose(n.local);
-                n.activeInHierarchy = p.activeInHierarchy && n.activeSelf;
-                n.effectiveVisible = n.activeInHierarchy && p.effectiveVisible && n.visibleSelf;
                 n.inheritedTint = p.inheritedTint.Multiply(n.localTint);
+                if (!IsFiniteTransform(n.worldMatrix) || !n.inheritedTint.IsFinite()) return false;
             } else {
-                n.depth = 0u;
                 n.worldMatrix = n.local;
-                n.activeInHierarchy = n.activeSelf;
-                n.effectiveVisible = n.activeInHierarchy && n.visibleSelf;
                 n.inheritedTint = n.localTint;
             }
-            n.dirty = false;
-            // Push children in reverse so firstChild is popped first.
-            for (EntityHandle c = n.lastChild; c.IsValid(); c = m_nodes.Data()[c.Index()].prevSibling) {
-                if (sp < kMaxPresentationHierarchyDepth + 4u) {
-                    stack[sp++] = c.Index();
-                }
+            if (n.firstChild.IsValid()) {
+                cursor = n.firstChild;
+                continue;
             }
+            while (cursor.IsValid() && !m_nodes.Data()[cursor.Index()].nextSibling.IsValid()) {
+                cursor = m_nodes.Data()[cursor.Index()].parent;
+            }
+            if (cursor.IsValid()) cursor = m_nodes.Data()[cursor.Index()].nextSibling;
         }
     }
+    return true;
 }
 
 Result<void> PresentationScene::CommitBatch(Span<const SceneCommand> commands, BatchCommitReceipt* outReceipt,

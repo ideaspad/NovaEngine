@@ -19,6 +19,28 @@ if str(CI_DIR) not in sys.path:
 import verify_clean_build as vcb  # noqa: E402
 
 
+_CASES = runpy.run_path(str(CI_DIR / "runtime2d_cases.py"))
+
+
+def _child_programs() -> list[dict]:
+    return [
+        {"name": name, "exit": 0, "summary": marker,
+         "jsSha256": f"{2 * i + 1:064x}", "wasmSha256": f"{2 * i + 2:064x}"}
+        for i, (name, marker) in enumerate(_CASES["CASES"].items())
+    ]
+
+
+def _valid_runtime2d_log(report: dict) -> str:
+    rows = report["wasmTests"]["childPrograms"]
+    evidence = "".join(_CASES["log_line"](row) + "\n" for row in rows)
+    suites = ["RUNTIME2D_PROFILE dascript=ON ui=ON"]
+    for name in report["wasmTests"]["inProcessCases"]:
+        if name == "TestP002TransactionalScriptAndLevels":
+            suites.append("RUNTIME2D_ROLLBACK panic=boom_p0_02_audit level=1 score=15 recoveredScore=20")
+        suites.append(_CASES["SUITE_PREFIX"] + name)
+    return "\n".join(suites) + "\n" + evidence + "ALL CHECKS PASSED. Report written\n"
+
+
 def _valid_runtime2d_report() -> dict:
     core_modules = {
         "uiSystem": True,
@@ -38,7 +60,8 @@ def _valid_runtime2d_report() -> dict:
                          "win32Refs": 0, "animRefs": 0},
         "shaders": "PASS",
         "headerIsolation": {"status": "PASS", "compiler": "em++", "leakedHeaders": 0},
-        "wasmTests": {"status": "PASS", "suites": 28,
+        "wasmTests": {"status": "PASS", "suites": len(_CASES["REQUIRED_SUITES"]),
+                      "inProcessCases": list(_CASES["REQUIRED_SUITES"]), "childPrograms": _child_programs(),
                       "mapAudit": {"map": "nova_runtime_2d_tests.map", "animRefs": 0, "saveRefs": 0},
                       "outputTail": ["PASS: engine/runtime_2d test suite (0 failures)"]},
         "shippingIsolation": {
@@ -140,9 +163,110 @@ class VerifyCleanBuildTests(unittest.TestCase):
         cmd_skip = vcb.build_runtime2d_command(src, out, skip_chrome=True)
         self.assertIn("--skip-chrome", cmd_skip)
 
+    def test_runtime2d_in_process_suites_require_real_execution(self) -> None:
+        good = _valid_runtime2d_report()
+        log = _valid_runtime2d_log(good)
+        self.assertTrue(vcb.validate_runtime2d_report(good, log)[0])
+        first = _CASES["SUITE_PREFIX"] + good["wasmTests"]["inProcessCases"][0] + "\n"
+        for invalid in (log.replace(first, ""), log + first, log.replace(first, first.upper())):
+            self.assertFalse(vcb.validate_runtime2d_report(good, invalid)[0])
+        for change in (lambda names: names.reverse(), lambda names: names.pop(),
+                       lambda names: names.append(names[0]), lambda names: names.append(""),
+                       lambda names: names.__setitem__(-1, "TestUnknown")):
+            report = copy.deepcopy(good)
+            wasm = report["wasmTests"]
+            change(wasm["inProcessCases"])
+            wasm["suites"] = len(wasm["inProcessCases"])
+            self.assertFalse(vcb.validate_runtime2d_report(report, _valid_runtime2d_log(report))[0])
+        # The pre-HUD runner still clears the historical minimum. Removing
+        # the case from both the report and its log must be rejected.
+        stale = copy.deepcopy(good)
+        entries = stale["wasmTests"]["inProcessCases"]
+        self.assertIn("TestC11SafeHudReflow", entries)
+        entries.remove("TestC11SafeHudReflow")
+        stale["wasmTests"]["suites"] = len(entries)
+        self.assertFalse(vcb.validate_runtime2d_report(stale, _valid_runtime2d_log(stale))[0])
+        for invalid in (None, 36, [], [{}], ["\nPASS"]):
+            report = copy.deepcopy(good)
+            report["wasmTests"]["inProcessCases"] = invalid
+            self.assertFalse(vcb.validate_runtime2d_report(report, log)[0])
+        for wrong_count in (28, 32, True, len(_CASES["REQUIRED_SUITES"]) + 1):
+            report = copy.deepcopy(good)
+            report["wasmTests"]["suites"] = wrong_count
+            self.assertFalse(vcb.validate_runtime2d_report(report, log)[0])
+
+    def test_runtime2d_requires_real_script_rollback_and_full_profile(self) -> None:
+        report = _valid_runtime2d_report()
+        log = _valid_runtime2d_log(report)
+        profile = _CASES["REQUIRED_PROFILE"] + "\n"
+        rollback = _CASES["REQUIRED_ROLLBACK"] + "\n"
+        names = report["wasmTests"]["inProcessCases"]
+        self.assertEqual(_CASES["suite_names"](log), names)
+        self.assertEqual(_CASES["check_suites"](names, len(names), log), [])
+        for invalid in (
+            log.replace(profile, ""), log + profile, log.replace("dascript=ON", "dascript=OFF"),
+            log.replace("ui=ON", "ui=OFF"), log.replace(rollback, ""), log + rollback,
+            log.replace(rollback, "") + rollback, log.replace("recoveredScore=20", "recoveredScore=15"),
+            log + "RUNTIME2D_SKIP TestPausedScriptUi requires=dascript,ui\n",
+            log + "RUNTIME2D_FAIL TestExternalPngLoadingAndFallback failures=1\n",
+        ):
+            with self.subTest(change=next((line for line in invalid.splitlines() if line not in log), "missing/duplicate")):
+                self.assertEqual(_CASES["suite_names"](invalid), names)
+                self.assertFalse(vcb.validate_runtime2d_report(report, invalid)[0])
+
+    def test_runtime2d_child_programs_require_matching_logs_and_artifacts(self) -> None:
+        good = _valid_runtime2d_report()
+        rows = good["wasmTests"]["childPrograms"]
+        log = _valid_runtime2d_log(good)
+        self.assertEqual(11, len(rows))
+        self.assertIn("nova_offscreen_retire_tests", {r["name"] for r in rows})
+        for invalid_log in ("ALL CHECKS PASSED.\n", log + log, log.split("\n", 1)[1],
+                            log.replace(rows[0]["jsSha256"], "c" * 64)):
+            self.assertFalse(vcb.validate_runtime2d_report(good, invalid_log)[0])
+        for change in (
+            lambda r: r.pop(),
+            lambda r: r.reverse(),
+            lambda r: r.append(r[0]),
+            lambda r: r[0].update(exit=False),
+            lambda r: r[0].update(exit=1),
+            lambda r: r[0].update(name=r[1]["name"]),
+            lambda r: r[0].update(summary="PASS"),
+            lambda r: r[0].update(summary="FAIL"),
+            lambda r: r[0].update(jsSha256="bad"),
+            lambda r: r[0].update(wasmSha256=r[1]["wasmSha256"]),
+            lambda r: r[0].pop("wasmSha256"),
+        ):
+            bad = copy.deepcopy(good)
+            change(bad["wasmTests"]["childPrograms"])
+            # An internally matching log and report cannot excuse a bad result.
+            self.assertFalse(vcb.validate_runtime2d_report(bad, _valid_runtime2d_log(bad))[0])
+
+    def test_runtime2d_runner_rejects_false_success_or_changed_binary(self) -> None:
+        first, marker = next(iter(_CASES["CASES"].items()))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            js = root / "bin" / (first + ".js")
+            wasm = js.with_suffix(".wasm")
+            js.write_bytes(b"mock script")
+            wasm.write_bytes(b"\0asm\x01\0\0\0")
+            for stdout, stderr in ((marker + "\n" + marker, ""), ("", marker),
+                                   ("FAIL case\n" + marker, ""), (marker, "FAILED check"),
+                                   (marker + "\nunfinished", "")):
+                completed = subprocess.CompletedProcess([], 0, stdout, stderr)
+                with self.assertRaisesRegex(ValueError, "invalid execution evidence"):
+                    _CASES["run_cases"](root, "node", {}, mock.Mock(return_value=completed))
+
+            def replace_after_run(*args, **kwargs):
+                wasm.write_bytes(b"\0asm\x01\0\0\0changed")
+                return subprocess.CompletedProcess([], 0, marker, "")
+
+            with self.assertRaisesRegex(ValueError, "changed during execution"):
+                _CASES["run_cases"](root, "node", {}, replace_after_run)
+
     def test_validate_runtime2d_report_enforces_wasm_and_webgl2_gates(self) -> None:
         good = _valid_runtime2d_report()
-        log_ok = "ALL CHECKS PASSED. Report written\n"
+        log_ok = _valid_runtime2d_log(good)
         ok, errs = vcb.validate_runtime2d_report(good, log_ok)
         self.assertTrue(ok, errs)
         self.assertEqual(errs, [])
@@ -163,6 +287,7 @@ class VerifyCleanBuildTests(unittest.TestCase):
             ("old_suites_11", lambda d: d["wasmTests"].update(suites=11)),
             ("missing_link_map", lambda d: d["wasmTests"].pop("mapAudit")),
             ("missing_execution", lambda d: d["wasmTests"].update(outputTail=[])),
+            ("missing_children", lambda d: d["wasmTests"].pop("childPrograms")),
             ("missing_shipping_isolation", lambda d: d.pop("shippingIsolation")),
             ("shipping_status_fail", lambda d: d["shippingIsolation"].update(status="FAIL")),
             ("shipping_bad_nm_tool", lambda d: d["shippingIsolation"].update(nmTool="objdump")),
@@ -212,9 +337,10 @@ class VerifyCleanBuildTests(unittest.TestCase):
         self.assertTrue(ok_skip, errs_skip)
 
     def test_validate_runtime2d_report_rfc0012_shipping_and_suite_growth(self) -> None:
-        log_ok = "ALL CHECKS PASSED. Report written\n"
         expanded = _valid_runtime2d_report()
-        expanded["wasmTests"]["suites"] = 32
+        expanded["wasmTests"]["inProcessCases"].append("TestFutureExtension")
+        expanded["wasmTests"]["suites"] += 1
+        log_ok = _valid_runtime2d_log(expanded)
         expanded["shippingIsolation"]["scannedArchives"] = [
             "libnova_runtime_2d.a",
             "libnova_diagnostics.a",
@@ -303,7 +429,7 @@ class VerifyCleanBuildTests(unittest.TestCase):
                 "a = p.parse_args()\n"
                 "a.out.mkdir(parents=True, exist_ok=True)\n"
                 f"(a.out / 'verify_report.json').write_text({json.dumps(json.dumps(good_report))}, encoding='utf-8')\n"
-                "print('ALL CHECKS PASSED. Report written')\n",
+                f"print({_valid_runtime2d_log(good_report)!r})\n",
                 encoding="utf-8",
             )
             rt2d_out = root / "rt2d_ok"
@@ -333,7 +459,7 @@ class VerifyCleanBuildTests(unittest.TestCase):
                 "a = p.parse_args()\n"
                 "a.out.mkdir(parents=True, exist_ok=True)\n"
                 f"(a.out / 'verify_report.json').write_text({json.dumps(json.dumps(bad_report))}, encoding='utf-8')\n"
-                "print('ALL CHECKS PASSED. Report written')\n",
+                f"print({_valid_runtime2d_log(good_report)!r})\n",
                 encoding="utf-8",
             )
             step_bad, summary_bad = vcb.run_runtime2d_integration(
@@ -352,7 +478,7 @@ class VerifyCleanBuildTests(unittest.TestCase):
             script.write_text(
                 "import sys\nfrom pathlib import Path\n"
                 f"(Path(sys.argv[2]) / 'verify_report.json').write_text({json.dumps(good_report)!r}, encoding='utf-8')\n"
-                "print('ALL CHECKS PASSED. Report written')\n",
+                f"print({_valid_runtime2d_log(good_report)!r})\n",
                 encoding="utf-8",
             )
             for skip, status in ((False, "fail"), (True, "diagnostic")):

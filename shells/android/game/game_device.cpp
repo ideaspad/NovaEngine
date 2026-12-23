@@ -17,7 +17,9 @@ void LogVulkanStartup(const rhi::VulkanDiagnostics& diagnostics, bool ready) noe
     const auto* selected = startup.selected < startup.examined && startup.selected < startup.kMaxAdapters
         ? &startup.adapters[startup.selected] : nullptr;
     // Loader and device versions are independent. A 1.3 device can still negotiate the classic path.
-    const char* path = selected && startup.enabledVersion ? (startup.enhanced ? "enhanced" : "classic") : "none";
+    // This describes the ready device. Swapchain readiness is reported separately.
+    const char* path =
+        ready && selected && startup.enabledVersion ? rhi::vulkan::PathName(startup.finalPolicy) : "none";
     __android_log_print(priority, "NovaGame",
         "Vulkan stage=%u loader=%x instanceMissing=%x instance=%x selected=%u deviceAPI=%x enabled=%x path=%s "
         "driver=%x vendor=%x device=%x gpu=%.*s",
@@ -44,14 +46,18 @@ bool Report(const Error& error) noexcept {
     return false;
 }
 
+bool OutOfDate(const Error& error) noexcept {
+#if defined(NOVA_ANDROID_VULKAN)
+    return error.code == ErrorCode::InvalidState && error.position == static_cast<uint32_t>(VK_ERROR_OUT_OF_DATE_KHR);
+#else
+    (void)error;
+    return false;
+#endif
+}
+
 static GameDevice::OpenResult OpenFailure(const Error& error) noexcept {
     Report(error);
-    if (error.code == ErrorCode::SurfaceLost) return GameDevice::OpenResult::RetrySurface;
-#if defined(NOVA_ANDROID_VULKAN)
-    // Vulkan Status preserves VkResult in position. Other InvalidState errors are fatal.
-    if (error.code == ErrorCode::InvalidState && error.position == static_cast<uint32_t>(VK_ERROR_OUT_OF_DATE_KHR))
-        return GameDevice::OpenResult::RetrySurface;
-#endif
+    if (error.code == ErrorCode::SurfaceLost || OutOfDate(error)) return GameDevice::OpenResult::RetrySurface;
     return GameDevice::OpenResult::Failed;
 }
 
@@ -152,6 +158,76 @@ GameDevice::OpenResult GameDevice::Open(AllocatorContext allocator, rhi::Graphic
     return OpenResult::Ready;
 }
 
+GameDevice::ResizeResult GameDevice::TryResize(ANativeWindow* borrowed, uint32_t width, uint32_t height) noexcept {
+    if (!borrowed || window != borrowed || !device || device->IsLost() || !chain ||
+        width == 0 || height == 0) {
+        return ResizeResult::Rebuild;
+    }
+    // A duplicate notification must not abandon a busy acquire. A real resize still
+    // requires a new device because the current image cannot be released separately.
+    if (image.valid) {
+        return extent.width == width && extent.height == height ? ResizeResult::Ready : ResizeResult::Rebuild;
+    }
+#if defined(NOVA_ANDROID_VULKAN)
+    const auto resized = device->TryReconfigureSwapchain(chain, width, height);
+    if (resized.IsOk() && !resized.Value()) return ResizeResult::Pending;
+#else
+    // Poll with zero timeout. Once retirement stalls, do not touch EGL or
+    // allocate another image until the old submission has actually retired.
+    device->Poll();
+    if (device->IsLost()) {
+        if (resizeWaitFrames != 0) Report(resizeError);
+        return ResizeResult::Rebuild;
+    }
+    if (resizeWaitFrames != 0) {
+        if (device->CompletedSubmissionValue() < device->LastSubmittedToken().value) {
+            if (--resizeWaitFrames != 0) return ResizeResult::Pending;
+            Report(resizeError);
+            return ResizeResult::Rebuild;
+        }
+        resizeWaitFrames = 0;
+        resizeError = {};
+    }
+    const auto surface = device->ResizeSurface(width, height);
+    if (surface.IsErr()) {
+        Report(surface.GetError());
+        return ResizeResult::Rebuild;
+    }
+    const auto resized = device->ReconfigureSwapchain(chain, width, height);
+    if (resized.IsErr() && resized.GetError().code == ErrorCode::OutOfCapacity && !device->IsLost() &&
+        device->CompletedSubmissionValue() < device->LastSubmittedToken().value) {
+        // Bound this wait in foreground callbacks. DeviceBase errors have
+        // static text, so a timeout can report the original failure.
+        resizeError = resized.GetError();
+        resizeWaitFrames = 60;
+        return ResizeResult::Pending;
+    }
+#endif
+    if (resized.IsErr()) {
+        Report(resized.GetError());
+        return ResizeResult::Rebuild;
+    }
+    extent = {width, height};
+    __android_log_print(ANDROID_LOG_INFO, "NovaGame", "surface_resize generation=%u size=%ux%u",
+                        deviceGeneration, width, height);
+    return ResizeResult::Ready;
+}
+
+Result<bool> GameDevice::TryAcquire() noexcept {
+#if defined(NOVA_ANDROID_VULKAN)
+    return device->TryAcquireNextImage(chain, image);
+#else
+    device->Poll();
+    if (device->IsLost()) return Error{ErrorCode::DeviceLost, "NovaGame", "device lost"};
+    if (!image.valid) {
+        const auto acquired = device->AcquireNextImage(chain);
+        if (acquired.IsErr()) return acquired.GetError();
+        image = acquired.Value();
+    }
+    return true;
+#endif
+}
+
 void GameDevice::Close() noexcept {
     // DeviceBase cannot release a still-acquired image separately. A full
     // teardown abandons that acquire with its device (e.g. rotation on Busy).
@@ -165,6 +241,10 @@ void GameDevice::Close() noexcept {
     if (window) ANativeWindow_release(window);
     window = nullptr;
     extent = {};
+#if !defined(NOVA_ANDROID_VULKAN)
+    resizeWaitFrames = 0;
+    resizeError = {};
+#endif
 }
 
 } // namespace nova::android_game

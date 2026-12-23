@@ -6,7 +6,7 @@
 
 [正式游戏运行链复测](#正式游戏运行链复测)保留 TD-014 至 TD-023。[表现系统复审用例](#表现系统复审用例)补充 TD-024 至 TD-030 和重开的反例。按[派工说明](WORK.md#正式游戏运行链派工)并入原套件，保留原有断言和分母。
 
-按 [ADR-0020](../adr/0020-core-scope.md)、[ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）和 [ADR-0022 退役记录](../adr/0022-showcase-regression.md)，**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（当前不支持鸿蒙），本仓保持纯核心引擎定位，不恢复仓内自带游戏和退役专项。当前代码侧已落地 Emscripten WASM `30/30` CTest、Chrome WebGL2 与 Android NDK 基础套件；Windows 原生测试/运行壳（历史清理后待重建）、Android 正式导出与 iOS 原生/真机测试腿均须按 ADR-0024 补建，产品验证在调用方提供正式输入后按目标平台分别开展。
+按 [ADR-0020](../adr/0020-core-scope.md)、[ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）和 [ADR-0022 退役记录](../adr/0022-showcase-regression.md)，**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（当前不支持鸿蒙），本仓保持纯核心引擎定位，不恢复仓内自带游戏和退役专项。当前源码含 Windows D3D12、Android GLES3 与 Vulkan、iOS Metal 和 WebGL2 宿主。构建入口见[分端交付](../adr/0024-four-platform-delivery.md)。Windows 上的生成、静态检查和可移植测试不能替代 Xcode、Metal 或 Safari 的实际运行。产品验证按目标平台分别保存制品和实机证据。
 
 ## 当前可运行的检查
 
@@ -16,6 +16,12 @@
 python -B scripts/check_docs.py
 python -B -m unittest discover -s scripts -p "test_*.py"
 ```
+
+脚本检查默认串行。临时设置环境变量 `NOVA_SCRIPT_TEST_WORKERS` 为 2 至 6 时，[登记测试](../../scripts/test_agent_claims.py)与[发布恢复测试](../../scripts/test_publish_recovery.py)各自按用例启动隔离的 Python 子进程，其他模块沿用原顺序。命令、断言和各入口时限保持不变。[分组执行器](../../scripts/script_case_workers.py)逐一核对用例身份、开始、结束、成功和退出码，丢失报告、跳过或退出异常都不能记为通过。登记测试按预计的 CLI 调用数分配独立用例，保持每组发现顺序。权重仅影响分组，不得改变用例或命令数量。仅对独立用例开放分组。需要共享跨用例状态的夹具应保持串行。详细诊断可取消该变量后重跑。
+
+在脚本全目录发现命令使用显式 `test_*.py` 模式且已启用分组时，可额外设置 `NOVA_SCRIPT_TEST_OVERLAP=1` 使两类独立进程组重叠。每类最多仍为设定组数，两组合计峰值至多为该数的两倍。两类外的模块在父进程中按发现顺序运行。未开启、单组、调试或首次失败即停止时保持原路径。复核时记录两个变量和实际负载。
+
+检查分组与命令行工具时运行 `python -B -m unittest discover -s tools/qa_cli -p "test_*.py"`。覆盖真实子进程失去结果、断言失败、清理失败、临时目录隔离和安全搜索路径。
 
 增加工作包或模块章节时按[功能组登记](../../specs/coverage.md)补齐 work.md。检查器同时核对两级依赖、反向阶段、漏项、资源冲突及证据。
 
@@ -50,11 +56,17 @@ python -B -m unittest discover -s scripts -p "test_*.py"
 | Nightly | 35 | 40 | 追加 31 项。GPU、运行时、消毒、故障恢复和长稳分开留证 |
 | Release 或 all | 41 | 46 | 再加 `android`、`rhi_gles3`、`vulkan_android`、`device`、`final_device`、`c41_swap` |
 
-根工程六组全开的 **30 项 CTest**、Runtime2D 的 **28 个 WASM 套件及独立 Chrome WebGL2 检查**、性能门禁的 **2 组 14 项指标**各有自己的分母。其结果不增加终审计划项数。清单模式只证明选择和分类结果。已移出套件不计入执行数、通过数或跳过数。新增检查须先明确必选层级或批外归因，并复核本表和清单反例。
+根工程六组全开的 **30 项 CTest**、Runtime2D 的 **37 个进程内测试入口、11 个独立 WASM 程序及 Chrome WebGL2 检查**、性能门禁的 **2 组 14 项指标**各有自己的分母。其结果不增加终审计划项数。清单模式只证明选择和分类结果。已移出套件不计入执行数、通过数或跳过数。新增检查须先明确必选层级或批外归因，并复核本表和清单反例。
+
+**Runtime2D 的独立回归。** [开发构建验证](../../engine/runtime_2d/verify.py)在主进程之外按[必跑清单](../../ci/runtime2d_cases.py)再分进程执行 11 个 Node/WASM 程序。覆盖输入回滚、正式帧指标、禁用 Spine、补间和真实属性、初始化预载、世界替换、材质覆盖与注册、目录纹理事务和[离屏绑定组满载回收](../../tests/renderer_transactions/test_offscreen_retire.cpp)。材质注册子进程默认只检查注册表，真实材质包联测另传清单和 NVSH。含官方 Spine 的版本需按供应商要求另建。以上均归入原有 `runtime_2d` 项。
+
+本次运行以开发档实际结束的测试函数为准，逐项输出 `RUNTIME2D_SUITE` 和入口名。正式清单要求脚本桥和 UI 都开启，核验 RUNTIME2D_PROFILE、真实回滚的关卡和分数以及恢复后的分数。无脚本的切关有独立名称，依赖缺失显示 RUNTIME2D_SKIP，孤立成功标记不能代替实际调用。正式配置为 37 个进程内入口，含 `TestC11SafeHudReflow` 的安全区拒绝、捕获、重排和跨比例输入。关闭 UI 时少三个包含真实界面的入口。CI 原有的 28 是历史下限。新报告的 `wasmTests.inProcessCases`、`suites` 和完整日志须一致，重复、换序、遗漏必跑项或只有总数均不通过。
+
+逐项比较执行前后的 JS 和 WASM 摘要、退出码、标准输出终行及失败记录。日志的每个 `RUNTIME2D_CASE` 行都应与 `wasmTests.childPrograms` 的顺序和内容一致。少跑、重复、二进制漂移、终行不符或任一失败均由[干净构建复查](../../ci/verify_clean_build.py)或执行器拒绝。旧批次按原版校验器查阅，新版放行须从当前源码重跑。
 
 **身份与裁决。** 先冻结源树、依赖锁、工具版本、编译参数、输入及种子。`inputs.json` 区分原始文件与路径重定位后的哈希，`plan.json` 固定本批 `revision` 和预期名称。清单快照的摘要不能替代实跑修订。每个结果必须唯一对应计划项，保留命令、退出码、耗时、原始日志摘要和实际断言。验证结束回查源树。跨端复核还需同一制品清单和逐文件 SHA-256、脚本档、输入轨迹、宿主与设备版本。相同 BuildId 或文件名不足以认定制品一致。
 
-- 执行前登记各项超时上限及依据，由执行器监控进程树。当前聚合器 `command()` 记录秒数，尚无统一超时。超时、异常退出、必选项跳过、零断言、报告缺失或源树漂移均不能通过工程门。未启动的后续项保留在分母内。环境缺失单列阻塞。复测使用新目录，保留首败及恢复后的首次合法操作。
+- 执行前登记各项超时上限及依据，由执行器监控进程树。当前聚合器 `command()` 默认对单个进程设置 1,800 秒超时，完整子进程树的回收仍需核查。超时、异常退出、必选项跳过、零断言、报告缺失或源树漂移均不能通过工程门。未启动的后续项保留在分母内。环境缺失单列阻塞。复测使用新目录，保留首败及恢复后的首次合法操作。
 - 反例须包含 30 项中重复一项并漏掉另一项、Chrome 报 `SKIPPED` 但进程返回 0、把上一批的性能文件混入本批。逐项核对名称、原始报告和来源。两个桌面浏览器结果或 Android 开发壳记录不能补齐移动浏览器证据。核心工程可以单独交接，缺少产品证据时保持产品阻塞。
 - **执行成本。** 先做清单和快速单测，再构建并测量。当前终审并行组最多两个工作线程，Release 另有 23 项串行套件。GPU、浏览器、真机及共享性能环境按独占资源排期。按同档上次实测预估各组完成时间和串行耗时，首次执行标未知。回填排队时间、实际墙钟耗时、峰值内存、缓存与归档占用。相互重叠的任务不能直接相加估算墙钟时间。成本超限时拆批定位，晋级仍须完整同批复测。
 
@@ -235,6 +247,13 @@ G16、N00–N04 沿用[四端矩阵 §3、§4](RENDERING_ACCEPTANCE.md)。同一
 
 以下用例针对 `fc1ccd4` 复审。先用当前源码核对能否复现，保留首次差异、可排除风险的对照或阻塞原因。每组独立注入故障，避免前一个错误覆盖后一个。TD-019、020、025 及 TD-030 的实绘步骤见[正式项目消费与复核](PRESENTATION_ACCEPTANCE.md#正式项目消费与复核)。
 
+#### 启动和提交回执
+
+- [目录事务](../../engine/runtime_2d/tests/test_catalog_texture_transaction.cpp)从启动回调挂载，首次脚本重置可使用资源。另用未挂载、回调拒绝、初始化中请求关停、失败后同对象重试检查清理。以两个真实项目材质和两张纹理调用[材质用例](../../engine/runtime_2d/tests/test_material_transaction.cpp)时，将预热清单和 WebGL2 的 NVSH 文件按顺序作为两个参数传给测试程序。先篡改清单摘要、遗漏清单和重复命名，再拒绝第二张纹理上传。检查旧材质、旧图、槽、版本、设备资源数量，重放同一批输入并绘制。
+- [角色首绘](../../tests/presentation/integration/test_runtime_spine_app.cpp)核对首次重置已创建的 Spine 角色。无模拟步时重复绘制，世界角色网格不能混入 UI 计数。仅固定步新建且还没有视觉采样的预览槽不画也不产生命中。失效实例仍须拒绝。开启官方运行库的探针独立构建。
+- [界面回归](../../engine/runtime_2d/tests/test_initial_project_textures.cpp)在重开前先改写可见字段，重开后零步重绘，验证当帧已显示初始值。同时核对布局次数、文档版本和主提交令牌。具有 129 个真实嵌入视图的反例应在主图提交前报告容量错误。移除超限窗口后可以继续。
+- [多视口回归](../../tests/presentation/td030_offscreen_blur/test_td030_offscreen_blur.cpp)在第二个目标的上传、主图分段、整批发布处分别注错。最后一种故障发生在硬件提交后，应验证上次内容、命中与已公布帧号保持，再检查旧资源的实际完成令牌。D3D12 小图单独读回，不把设备实际接受的工作记作零。
+
 #### TD-024、028、029 · 在播换包、实例与时钟
 
 1. **计划租约。** 同一 GUID 烘焙两份可区分的计划 A、B。播放 A 后先挂载损坏的 B，验证仍可续播和新播 A。再成功切到 B，旧实例继续使用 A，新实例使用 B。分别通过显式空目录和零记录目录清空，检查新请求明确失败，无旧资产误命中。在播实例按原计划推进、抽取、退出，最后读者离开后存储才释放。用原生内存检测和版本、租约、释放次数互证。入口见[目录装载](../../engine/runtime_2d/runtime_app_ui_assets.cpp)和[CPU 特效实例](../../engine/vfx/vfx_cpu_runtime.cpp)。
@@ -275,7 +294,7 @@ python -B tests/web_host/verify.py --compiled --chrome "$env:NOVA_CHROME" --outp
 
 ### 终审注册表、批次和返回码
 
-[终审器源码](../../tests/final-review/verify.py)按 `--tier` 选择累计范围，按 `--gate-mode` 决定返回条件。每次从 `tier_plan` 和 `ledger.suite_inventory` 核对本批计划、已执行数及未入批原因。当前 Release 清单有核心 8、平台 8、专项 6、工业化专项 19，共 41 个注册套件。另有 52 个批次外入口，按 `covered_by_parent_suite=16`、`device_or_external_blocked=5`、`legacy_or_manual_probe=31`、`uncategorized=0` 分类。追加套件时重新计算。历史[终审记录](../../tests/final-review/evidence.md)只代表对应修订。
+[终审器源码](../../tests/final-review/verify.py)按 `--tier` 选择累计范围，按 `--gate-mode` 决定返回条件。每次从 `tier_plan` 和 `ledger.suite_inventory` 核对本批计划、已执行数及未入批原因。当前 Release 清单有核心 8、平台 8、专项 6、工业化专项 19，共 41 个注册套件。本轮清单另有 78 个批次外入口，按 `covered_by_parent_suite=17`、`device_or_external_blocked=12`、`legacy_or_manual_probe=49`、`uncategorized=0` 分类。追加套件时重新计算。历史[终审记录](../../tests/final-review/evidence.md)只代表对应修订。
 
 Release 的 Android 专项要求 `ANDROID_NDK_HOME` 指向 NDK 根目录，`NOVA_VMA_INCLUDE` 指向含 `vk_mem_alloc.h` 的锁定 VMA 目录。两档各编译 API 29 的 arm64-v8a 和 armeabi-v7a 探针。Vulkan 的 PAL 静态库必须委托给同一设备实例，最终动态库再核对交换链、呈现和按需加载入口。第二种 ABI 只用于兼容性测试，原生游戏仍交付 arm64-v8a。
 
@@ -330,6 +349,8 @@ if ($LASTEXITCODE) { throw "Archive verification failed" }
 
 允许类型特征、初始化列表、移动/转发和线程原语。检查器按禁用项匹配，未命中不等于正式批准。文本检查无法推断别名、宏展开、实际传递头或二进制归属。按[第三方接入规则](../third-party.md)补查编译参数、依赖文件、导出表及混合链接图。[基础库隔离实验](../../probes/foundation/evidence.md)分别验证自有公共头、容量及队列用例和私有 RmlUi 头。
 
+基础隔离实验可在启用 Emscripten 的 x64 MSVC 开发环境执行 `python -B probes/foundation/verify.py --output <新仓外目录> --native-compiler cl --godot <固定上游目录> --rml-include <固定版本的Include目录>`。默认优先选择 g++。保留上游 SHA-256，纯 CRLF 文本在字节摘要不符时仅尝试还原为 LF，并同时输出两个摘要。混合换行、其他内容差异和缺少依赖证据均失败。自有头与私有桥分别生成依赖，原生与 Web 各保留两档链接图。缺少上游或 RmlUi 时必须保留对应跳过状态。
+
 历史 M0 的纯自有空壳使用本机 MinGW GCC 15.1.0 和 Emscripten 3.1.41，编译加 `-nostdinc++`，链接加 `-nostdlib++`。驱动检查两端链接图及 Windows 导入，发现标准库归档、动态库或已知符号时失败。仅在此空壳实验使用这一整图拒绝规则。Foundation 的类型特征与原子操作需要正常的标准库头搜索。混合目标单列允许的第三方来源和增量，预编译库核对构建来源、调用约定和导入符号。
 
 以下 PowerShell 反例只验证空壳的额外隔离选项，在 GameEngine 执行。编译应因缺少禁用头退出非零，依赖清单命令应退出 0，只有 C 兼容头与编译器基础头。
@@ -370,4 +391,26 @@ clang-tidy probes/common/shell.cpp --warnings-as-errors=* -- --target=wasm32-unk
 | 真机与性能 | [NFR](../architecture/NFR.md) 与[验证标准 §4](../roadmap.md) 的逐目标样本 | 后台、低内存、冷启最慢次、启动失败、热降频和宿主终止 |
 | 发布与恢复 | 发行包内容、来源与回退 | 包损坏、资源替换失败、配额不足，回退后再次启动和输入 |
 
-每次运行预登记 [证据](../templates/EVIDENCE.md)。未执行记未测，环境缺失记阻塞，结果偏离记失败，必要证据齐全且断言满足才记通过。多种结果分行记录。本地创作流程可从 [nova_qa](../../tools/qa_cli/nova_qa.py) 和[独立验证驱动](../../tests/authoring/verify.py)进入，按[专项记录](../../tests/authoring/evidence.md)区分夹具、真实运行时与未覆盖条件。
+每次运行预登记 [证据](../templates/EVIDENCE.md)。未执行记未测，环境缺失记阻塞，结果偏离记失败，必要证据齐全且断言满足才记通过。多种结果分行记录。修改工程入口脚本时，用[工程脚本检查](../packaging.md)加载项目配置指定的实际文件。固定 QA 夹具流程可从 [nova_qa](../../tools/qa_cli/nova_qa.py) 和[独立验证驱动](../../tests/authoring/verify.py)进入，按[专项记录](../../tests/authoring/evidence.md)区分夹具、真实运行时与未覆盖条件。
+
+## 会话重建、纹理转交与表现帧复测
+
+- 用 [Scene](../../engine/scene/tests/scene_tests.cpp)、[Runtime2D 输入事务](../../engine/runtime_2d/tests/test_input_transaction.cpp)、[帧采样](../../tests/diagnostics/test_frame_probe.cpp) 与 [GPU 读回](../../tests/diagnostics/test_diagnostics.cpp)分别复现同址重建、复用会话号、并行实例和同帧重用编号。拒绝旧请求后核对原状态及当前请求只生效一次。按在途数和本次用过的编号分别测满。零时长与缺测各自验证。
+- [Null 图形后端](../../engine/rendering/rhi/tests/test_null.cpp)先预检，再于回收队列满时转交图像。重复预检、上传声明与提交均不得写入或发号。另查旧视图归还、设备丢失和有效命令。
+- [Web 宿主](../../tests/web_host/verify.py)使用 `--compiled --chrome <Chrome 路径> --output <仓外新目录>`。检查生命周期、输入、输入法、表面、身份与关闭。另用 `--async-levels` 验证脚本关卡表与读取。真实项目单列脚本两档的网络故障、恢复和切关。核对模拟步、内核时钟和世界代次。
+- Windows 开启 `NOVA_BUILD_LIVE_PROPERTY_D3D12`。分别在两个空目录运行 `nova_runtime_property_d3d12.exe <pso_prewarm.json> <shaders.nvsh> <buildId> --dump-rgba`，第二次追加 `--with-project-emitter`。分别以 UTF-8 保存标准输出为 `run.log` 并检查退出码。每档 263 张 640×384 RGBA 占 258,539,520 字节。用 `python -B tests/presentation/integration/verify_property_frames.py <默认目录> <发射器目录>` 复算画面、368 个时刻的时钟、粒子活动与暂停重画。发射器在视口外，可见特效另查 [VFX 实际绘制](../../tests/presentation/runtime_vfx/test_live_vfx.cpp)。
+
+## 项目 PNG 图集复测
+
+- 运行 `python -B -m unittest discover -s tools/project_builder -p "test_native_runtime.py"`，再对 `test_runtime2d_builder.py` 运行 `-k project_atlas -k full_png_decode`。用 [Web 宿主](../../tests/web_host/verify.py) 复测静态与解释模板、输入释放及异常分支。原生开启 Runtime2D 测试，执行 `ctest --test-dir <构建目录> --no-tests=error --output-on-failure -R nova_initial_project_texture_tests`，核对 4096 项、未知索引、回调重入、换图和重建设备。
+- 按 [C08 测试](../../tests/project_shader_recovery/README.md#项目图集读回)运行 `--atlas-null`、`--atlas`。前者检查提交和版本，后者需要实际 D3D12，逐帧核对主视口和离屏图的颜色。用未改动项目重导时还须按实际纹理、索引、采样器和显式 UV 分开核对图片及绘制数据。
+
+## 骨骼挂点、热重载与 iOS 归档
+
+1. 分别从 [P03](../../tests/presentation/P03/CMakeLists.txt) 和 [P16](../../tests/presentation/P16/CMakeLists.txt) 建立独立构建目录，设置 `-DNOVA_ENABLE_SPINE=ON`，不指定厂商目录。执行 `p03_spine_tests` 和 `nova_p16_spine_tests`，同时运行两个公共头检查。参考实现覆盖 32 次拒绝、满表重试、失效代次、冻结与停发、单页到双页换代，以及异步结果的资源身份检查。
+2. 启用获批的官方实现，在含 UI、Runtime2D 与表现集成用例的构建中执行 `ctest --test-dir <构建目录> --no-tests=error -V -R runtime_spine`。先查真实骨架的歧义键，再看版号 1、2、1 对应三个比例和三组页纹理的读回。另行执行 `nova_runtime_spine_app_tests <catalog.npac> <payloads.nbl>`，传入含武器和特效的项目。第 14 个请求使用不存在的骨骼，必须拒绝且不返回句柄，先前插层和单个特效保持有效。此处为 NullDevice 应用回归，硬件另查。
+3. 用 `python -B -m unittest discover -s shells/ios -p test_export_ios.py` 复核两种配置、切换缓存和源码变动。对 `tools/project_builder` 同样运行 `test_toolchain_lock.py` 和 `test_web_spine.py`。按 [N03 归档指南](../../shells/ios/README.md#官方骨架扩展)在受控 Mac 另验实装和签发。
+
+## Web 编辑操作回归
+
+用 [Web 输入法用例](../../tests/web_host/ime.cjs) 对实际导出的宿主执行单发、成对和不可取消的编辑事件，并保留换窗、失焦、依赖不可用和错误代次的反例。用 [UI 原生用例](../../tests/ui/test_ui.cpp) 的 FONT-06 验证 `A`、回车、数字键盘回车和输入法提交 `B` 最终仅含两个换行。输入法组合期间和快捷键不要再插入换行。浏览器在单行和多行控件中各核对选区、光标、物理键、软键盘编辑事件、关闭与同名重开。手工输入法、自动化键盘事件和合成 DOM 事件分开记录。

@@ -227,7 +227,7 @@ private:
 
 // One player and world per router. All calls are serialized on the owner
 // thread. Screen layout is copied. Hooks are synchronous and non-reentrant.
-// Published frames are borrowed until the next successful Step. Copy to
+// Frames are borrowed until successful Step, EnterWorld or Shutdown. Copy to
 // allocator-backed storage for replay. No allocations after initialization.
 class InputRouter {
 public:
@@ -241,6 +241,11 @@ public:
     void Shutdown();
     [[nodiscard]] Result<void> SetRouteHooks(RouteHooks hooks);
     [[nodiscard]] Result<void> SetActionMap(const ActionMap& mapping);
+    // Owner only. Call after a successful world replacement. Drops old input and
+    // candidates but retains devices, context tokens, binding overrides and tick.
+    void EnterWorld(uint64_t world) noexcept;
+    // Raw observers see the previous physical state during the record callback.
+    [[nodiscard]] bool KeyDown(DeviceId keyboard, uint32_t code) const noexcept;
     [[nodiscard]] Result<void> SetSurface(const camera::ScreenAdapter& adapter);
     [[nodiscard]] Result<DeviceId> Connect(DeviceKind kind, uint64_t hostUs);
     [[nodiscard]] Result<uint32_t> PadSlot(DeviceId device) const;
@@ -273,6 +278,10 @@ public:
     [[nodiscard]] Result<void> DiscardCandidate();
     // Convenience atomic step (BeginStep + CommitStep).
     [[nodiscard]] Result<const ActionFrame*> Step(uint64_t simTick);
+    // A modal barrier owns no ordinary context slot. A nonzero group receives
+    // otherwise unhandled input below manual pause. During a fixed step this
+    // takes effect only after publication or discard, never between retries.
+    void SetModalBarrier(bool active, ContextGroupId group = kGlobalContextGroup) noexcept;
     [[nodiscard]] Result<ContextToken> PushContext(InputContext context);
     void PopContext(ContextToken& token);
     [[nodiscard]] bool ConsumeBuffered(ActionId action);

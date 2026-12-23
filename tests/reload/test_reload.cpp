@@ -91,6 +91,10 @@ bool RegisterSchemaV2(ClassDB& db, TypeGUID typeGuid = 1001, const char* name = 
     const PropertyFlags saveOnly = PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Save;
     // New field combo is declared BEFORE score to prove migration matches by
     // stableFieldId instead of field index or byte offset.
+    info.tombstoneFieldIds = Array<uint64_t>(db.Allocator());
+    if (!info.tombstoneFieldIds.Reserve(1) || !info.tombstoneFieldIds.TryPushBack(kLegacyField)) {
+        return false;
+    }
     if (!info.name.IsValid() ||
         !AddProperty(db, info, kComboField, "combo", VariantType::Int64, Variant::FromInt64(1), saveOnly) ||
         !AddProperty(db, info, kScoreField, "score", VariantType::Int64, Variant::FromInt64(0), saveObserve) ||
@@ -488,8 +492,8 @@ bool TestReload01(TestContext& ctx, AllocatorContext allocator) {
     CHECK(RegisterSchemaV1(db));
     StateSchema schemaV1(allocator);
     CHECK(BuildSchema(allocator, db, 1001, schemaV1));
-    ReloadSession session(allocator);
     RuleCounters counters{};
+    ReloadSession session(allocator);
     CHECK(RegisterInitialProgram(session, allocator, 100, schemaV1, 10, true, &counters, ctx));
     auto handleResult = session.CreateInstance(100, &diagnostic);
     CHECK(handleResult.IsOk());
@@ -563,6 +567,47 @@ bool TestReload02(TestContext& ctx, AllocatorContext allocator) {
     CHECK(output.InitializeDefaults(schemaV1, &diagnostic).IsOk());
     CHECK(output.Set(kScoreField, Variant::FromInt64(999), &diagnostic).IsOk());
     MigrationStats stats{};
+    // C19: both the active and candidate bridges must describe the same
+    // required fields. A subset, an invented tombstone and a lost capability
+    // must not reach activation. The frozen table survives every attempt.
+    CHECK(ValidateStateSchemaAgainstClassDB(dbV2, schemaV2, &diagnostic).Code() == ErrorCode::InvalidState);
+    CHECK(dbV2.Freeze().IsOk());
+    CHECK(ValidateStateSchemaAgainstClassDB(dbV2, schemaV2, &diagnostic).IsOk());
+    StateSchema candidate(allocator);
+    CHECK(BuildSchema(allocator, dbV2, 1001, candidate));
+    candidate.fields.Data()[0].flags = PropertyFlags::None;
+    candidate.fields.Data()[2].defaultValue = Variant::FromInt64(98);
+    CHECK(BindStateSchemaToClassDB(dbV2, candidate, &diagnostic).Code() == ErrorCode::IncompatibleContent);
+    CHECK(diagnostic.fieldId == kSignalField && candidate.fields.Data()[0].flags == PropertyFlags::None);
+    candidate.fields.Data()[2].defaultValue = Variant::FromInt64(0);
+    CHECK(BindStateSchemaToClassDB(dbV2, candidate, &diagnostic).IsOk());
+    CHECK(candidate.fields.Data()[0].flags == schemaV2.fields.Data()[0].flags);
+    candidate.fields.PopBack();
+    CHECK(ValidateStateSchemaAgainstClassDB(dbV2, candidate, &diagnostic).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(diagnostic.fieldId == kSignalField && diagnostic.phase == ReloadPhase::Prepare);
+    CHECK(BuildSchema(allocator, dbV2, 1001, candidate));
+    CHECK(candidate.tombstoneFieldIds.Reserve(2) && candidate.tombstoneFieldIds.TryPushBack(999));
+    CHECK(ValidateStateSchemaAgainstClassDB(dbV2, candidate, &diagnostic).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(diagnostic.fieldId == 999);
+    CHECK(BuildSchema(allocator, dbV2, 1001, candidate));
+    candidate.fields.Data()[1].flags = PropertyFlags::Save | PropertyFlags::Observe | PropertyFlags::Writable;
+    CHECK(ValidateStateSchemaAgainstClassDB(dbV2, candidate, &diagnostic).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(diagnostic.fieldId == kScoreField);
+    stats.preservedFields = 42;
+    CHECK(MigrateState(allocator, schemaV1, candidate, source, output, stats, &diagnostic).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(diagnostic.phase == ReloadPhase::Migration && diagnostic.fieldId == kScoreField);
+    CHECK(BuildSchema(allocator, dbV2, 1001, candidate));
+    candidate.tombstoneFieldIds.Clear();
+    CHECK(MigrateState(allocator, schemaV1, candidate, source, output, stats, &diagnostic).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(diagnostic.fieldId == kLegacyField && diagnostic.phase == ReloadPhase::Migration);
+    CHECK(stats.preservedFields == 42 && FieldInt(&output, kScoreField, 999) &&
+          FieldInt(&source, kLegacyField, 7));
+    CHECK(ValidateStateSchemaAgainstClassDB(dbV2, schemaV2, &diagnostic).IsOk());
     auto migrated = MigrateState(allocator, schemaV1, schemaV2, source, output, stats, &diagnostic);
     CHECK(migrated.IsOk());
     CHECK(stats.preservedFields == 2);
@@ -581,6 +626,38 @@ bool TestReload02(TestContext& ctx, AllocatorContext allocator) {
     CHECK(FieldInt(&source, kScoreField, 10));
     CHECK(FieldInt(&source, kLegacyField, 7));
     CHECK(source.FieldCount() == 3);
+
+    // No live instances: a rejected candidate may neither revive an ID nor
+    // erase a tombstone. A valid next revision must still commit and run.
+    {
+        RuleCounters original{}, rejected{}, recovered{};
+        ReloadSession session(allocator);
+        CHECK(RegisterInitialProgram(session, allocator, 100, schemaV2, 10, true, &original, ctx));
+        FactoryState factoryState{};
+        factoryState.allocator = allocator;
+        const ProgramId batch[] = {100};
+        const ProgramFactory factory = MakeFactory(factoryState);
+        CHECK(factoryState.Set(100, &candidate, 20, false, false, true, &rejected));
+        CHECK(session.PreparePrograms({batch, 1}, factory, &diagnostic).Code() ==
+              ErrorCode::IncompatibleContent);
+        CHECK(diagnostic.program == 100 && diagnostic.phase == ReloadPhase::Migration &&
+              diagnostic.fieldId == kLegacyField && session.PreparedProgramCount() == 0);
+        CHECK(factoryState.Set(100, &schemaV1, 20, false, false, true, &rejected));
+        CHECK(session.PreparePrograms({batch, 1}, factory, &diagnostic).Code() ==
+              ErrorCode::IncompatibleContent);
+        CHECK(diagnostic.fieldId == kLegacyField && session.ProgramVersion(100) == 1 &&
+              session.ActiveSchema(100)->IsTombstone(kLegacyField));
+        CHECK(factoryState.Set(100, &schemaV2, 20, false, false, true, &recovered));
+        CHECK(session.PreparePrograms({batch, 1}, factory, &diagnostic).IsOk());
+        CHECK(session.CommitPrepared(1, &diagnostic).IsOk());
+        CHECK(session.ProgramVersion(100) == 2 && session.ActiveSchema(100)->IsTombstone(kLegacyField));
+        const auto fresh = session.CreateInstance(100, &diagnostic);
+        CHECK(fresh.IsOk());
+        if (fresh) {
+            CHECK(session.Call(fresh.Value(), kClickSignature, 0, &diagnostic).IsOk());
+            CHECK(FieldInt(session.InstanceState(fresh.Value()), kScoreField, 20));
+        }
+    }
 
     // Negative: incompatible field type change (Int64 score -> String).
     StateInstance untouched(allocator);
@@ -663,10 +740,13 @@ bool TestReload03(TestContext& ctx, AllocatorContext allocator) {
                           Span<const StringView>(symC, 1), Span<const StringView>(symB, 1), &diagnostic)
               .IsOk());
 
-    ReloadSession session(allocator);
     RuleCounters old100{};
     RuleCounters old200{};
     RuleCounters old300{};
+    RuleCounters badBind100{}, badBind200{}, badBind300{};
+    RuleCounters mig100{}, mig200{}, mig300{};
+    RuleCounters v2_100{}, v2_200{}, v2_300{};
+    ReloadSession session(allocator);
     CHECK(RegisterInitialProgram(session, allocator, 100, schemaV1, 10, true, &old100, ctx));
     CHECK(RegisterInitialProgram(session, allocator, 200, schemaV1, 10, true, &old200, ctx));
     CHECK(RegisterInitialProgram(session, allocator, 300, schemaV1, 10, true, &old300, ctx));
@@ -690,9 +770,6 @@ bool TestReload03(TestContext& ctx, AllocatorContext allocator) {
     CHECK(FieldInt(session.InstanceState(h200), kScoreField, 10));
     CHECK(FieldInt(session.InstanceState(h300), kScoreField, 10));
 
-    RuleCounters badBind100{};
-    RuleCounters badBind200{};
-    RuleCounters badBind300{};
     FactoryState factoryState{};
     factoryState.allocator = allocator;
     factoryState.Set(100, &schemaV2, 20, false, false, true, &badBind100);
@@ -724,9 +801,6 @@ bool TestReload03(TestContext& ctx, AllocatorContext allocator) {
     CHECK(old100.clickCalls == 1 && old200.clickCalls == 1 && old300.clickCalls == 1);
 
     // Negative: last program fails migration; whole batch rolls back atomically.
-    RuleCounters mig100{};
-    RuleCounters mig200{};
-    RuleCounters mig300{};
     CHECK(factoryState.Set(100, &schemaV2, 20, false, false, true, &mig100));
     CHECK(factoryState.Set(200, &schemaV2, 20, false, false, true, &mig200));
     CHECK(factoryState.Set(300, &schemaBad, 20, false, false, true, &mig300));
@@ -748,9 +822,6 @@ bool TestReload03(TestContext& ctx, AllocatorContext allocator) {
     CHECK(mig100.destroyed == 1 && mig200.destroyed == 1 && mig300.destroyed == 1);
 
     // Valid batch succeeds only after drain and tick-boundary checks.
-    RuleCounters v2_100{};
-    RuleCounters v2_200{};
-    RuleCounters v2_300{};
     CHECK(factoryState.Set(100, &schemaV2, 20, false, false, true, &v2_100));
     CHECK(factoryState.Set(200, &schemaV2, 20, false, false, true, &v2_200));
     CHECK(factoryState.Set(300, &schemaV2, 20, false, false, true, &v2_300));
@@ -830,8 +901,8 @@ bool TestHot01(TestContext& ctx, AllocatorContext allocator) {
     ReloadDiagnostic diagnostic{};
     // ---- success branch: +10 -> score=10 -> reload +20 + combo -> score=30
     {
+        RuleCounters oldCounters{}, newCounters{};
         ReloadSession session(allocator);
-        RuleCounters oldCounters{};
         CHECK(RegisterInitialProgram(session, allocator, 100, schemaV1, 10, true, &oldCounters, ctx));
         auto handleResult = session.CreateInstance(100, &diagnostic);
         CHECK(handleResult.IsOk());
@@ -849,7 +920,6 @@ bool TestHot01(TestContext& ctx, AllocatorContext allocator) {
         CHECK(FieldInt(session.InstanceState(handle), kScoreField, 10));
         CHECK(oldCounters.clickCalls == 1 && oldCounters.invokeCalls == 1);
 
-        RuleCounters newCounters{};
         FactoryState factoryState{};
         factoryState.allocator = allocator;
         CHECK(factoryState.Set(100, &schemaV2, 20, false, false, true, &newCounters));
@@ -885,9 +955,10 @@ bool TestHot01(TestContext& ctx, AllocatorContext allocator) {
     // ---- failure branch (independent from score=10): last binding fails,
     // batch rolls back, old rule adds ONLY +10 once -> score=20.
     {
-        ReloadSession session(allocator);
         RuleCounters oldA{};
         RuleCounters oldB{};
+        RuleCounters candidateA{}, candidateB{};
+        ReloadSession session(allocator);
         CHECK(RegisterInitialProgram(session, allocator, 100, schemaV1, 10, true, &oldA, ctx));
         CHECK(RegisterInitialProgram(session, allocator, 200, schemaV1, 10, true, &oldB, ctx));
         auto handleAResult = session.CreateInstance(100, &diagnostic);
@@ -906,8 +977,6 @@ bool TestHot01(TestContext& ctx, AllocatorContext allocator) {
         CHECK(session.EndTick(&diagnostic).IsOk());
         CHECK(FieldInt(session.InstanceState(handleA), kScoreField, 10));
 
-        RuleCounters candidateA{};
-        RuleCounters candidateB{};
         FactoryState factoryState{};
         factoryState.allocator = allocator;
         CHECK(factoryState.Set(100, &schemaV2, 20, false, false, true, &candidateA));
@@ -963,8 +1032,8 @@ bool TestHot02(TestContext& ctx, AllocatorContext allocator) {
 
     // ---- successful reload drains old callbacks and routes events to new program
     {
+        RuleCounters oldCounters{}, newCounters{}, signatureBad{};
         ReloadSession session(allocator);
-        RuleCounters oldCounters{};
         CHECK(RegisterInitialProgram(session, allocator, 100, schemaV1, 10, true, &oldCounters, ctx));
         auto handleResult = session.CreateInstance(100, &diagnostic);
         CHECK(handleResult.IsOk());
@@ -993,7 +1062,6 @@ bool TestHot02(TestContext& ctx, AllocatorContext allocator) {
         CHECK(FieldInt(session.InstanceState(handle), kSignalField, 8));
         CHECK(oldCounters.signalCalls == 2 && oldCounters.invokeCalls == 2);
 
-        RuleCounters newCounters{};
         FactoryState factoryState{};
         factoryState.allocator = allocator;
         CHECK(factoryState.Set(100, &schemaV2, 20, false, false, true, &newCounters));
@@ -1030,7 +1098,6 @@ bool TestHot02(TestContext& ctx, AllocatorContext allocator) {
         printf("HOT-02 reload drained=2 ghost_calls=0 new_calls=2 state=13 version=2\n");
 
         // Negative: candidate missing callback method rolls back whole batch.
-        RuleCounters signatureBad{};
         CHECK(factoryState.Set(100, &schemaV2, 20, false, false, false, &signatureBad));
         ReloadDiagnostic callbackDiag{};
         auto missingMethod = session.PreparePrograms(Span<const ProgramId>(batch, 1), factory, &callbackDiag);
@@ -1052,8 +1119,8 @@ bool TestHot02(TestContext& ctx, AllocatorContext allocator) {
 
     // ---- cancel prepared candidate: live old program and callbacks keep working
     {
+        RuleCounters oldCounters{}, candidateCounters{};
         ReloadSession session(allocator);
-        RuleCounters oldCounters{};
         CHECK(RegisterInitialProgram(session, allocator, 100, schemaV1, 10, true, &oldCounters, ctx));
         auto handleResult = session.CreateInstance(100, &diagnostic);
         CHECK(handleResult.IsOk());
@@ -1072,7 +1139,6 @@ bool TestHot02(TestContext& ctx, AllocatorContext allocator) {
         CHECK(FieldInt(session.InstanceState(handle), kSignalField, 5));
         CHECK(oldCounters.signalCalls == 1);
 
-        RuleCounters candidateCounters{};
         FactoryState factoryState{};
         factoryState.allocator = allocator;
         CHECK(factoryState.Set(100, &schemaV2, 30, false, false, true, &candidateCounters));

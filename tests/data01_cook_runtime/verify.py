@@ -23,6 +23,12 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 BAKER = ROOT / "tools" / "asset_baker" / "baker.py"
 PIXIS = ROOT / "tests" / "fixtures" / "pixijs"
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-data01-cook-runtime"
@@ -687,7 +693,7 @@ def audit_build(bdir: Path, log_dir: Path, name: str, sanitizer: str, env: dict[
     require(not missing, f"{name}: missing compile flags {missing}")
 
     map_text = (bdir / "data01_cook_runtime.map").read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
 
     for expected_lib in ("libnova_asset.a", "libnova_cook_reader.a", "libnova_rhi.a", "libnova_scene.a"):

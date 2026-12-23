@@ -25,6 +25,25 @@ public:
                     const BridgeLimits& limits = BridgeLimits{}) noexcept;
     void Reset() noexcept;
 
+    // Runtime2D owns a single active world. After closing all its documents,
+    // discard borrowed sources and undelivered tickets too. Preserve device
+    // readiness, generations, ticket IDs and GPU leases awaiting a real fence.
+    void RetireClosedWorld(uint64_t worldKey) noexcept {
+        for (size_t i = 0u; i < kMaxRegisteredSources; ++i) {
+            if (m_sources[i].occupied && m_sources[i].desc.worldKey == worldKey) m_sources[i] = {};
+        }
+        for (size_t i = 0u; i < kMaxAsyncTickets; ++i) {
+            if (m_tickets[i].active && m_tickets[i].ticket.worldKey == worldKey) {
+                m_tickets[i] = {};
+                --m_leases.activeTicketLeases;
+            }
+        }
+        m_worldScaledClock = m_worldUnscaledClock = 0.0;
+        m_framePrepared = false;
+        m_frameDrawCount = m_candidateHitCount = m_publishedHitCount = m_pointerEventCount = 0u;
+        m_publishedPresentationToken = 0u;
+    }
+
     // Optional hook for @p16-spine-bridge (zero Spine headers in P20).
     void RegisterSpineAdapter(ISpineSlotSourceAdapter* adapter) noexcept { m_spineAdapter = adapter; }
     [[nodiscard]] ISpineSlotSourceAdapter* SpineAdapter() const noexcept { return m_spineAdapter; }

@@ -527,7 +527,8 @@ NOVA_TEST_NOINLINE void Gen02Part4C19Guards(TestContext& context, TestAllocator&
     constexpr TypeGUID kExactU32 = UINT64_C(0xE1000002);
 
     auto buildC19 = [](ClassDB& db, bool reverseOrder, TypeGUID scoreExactGuid, bool keepTombstone,
-                       bool reuseTombstone, bool dropObserve, bool dropWritable) {
+                       bool reuseTombstone, bool dropObserve, bool dropWritable,
+                       PropertyFlags omit = PropertyFlags::None) {
         TypeInfo t;
         t.typeGuid = 5001;
         t.name = Name(db, "HudState");
@@ -542,6 +543,9 @@ NOVA_TEST_NOINLINE void Gen02Part4C19Guards(TestContext& context, TestAllocator&
         PropertyFlags flags = PropertyFlags::Readable | PropertyFlags::Save | PropertyFlags::Export;
         if (!dropObserve) flags = flags | PropertyFlags::Observe;
         if (!dropWritable) flags = flags | PropertyFlags::Writable;
+        if (!dropWritable) flags = flags | PropertyFlags::Animatable;
+        flags = flags | PropertyFlags::Replicated;
+        flags = static_cast<PropertyFlags>(static_cast<uint32_t>(flags) & ~static_cast<uint32_t>(omit));
 
         PropertyInfo pScore = SchemaProperty(db, 7, "score", VariantType::Int64, flags, Variant::FromInt64(0));
         pScore.exactTypeGuid = scoreExactGuid;
@@ -637,6 +641,28 @@ NOVA_TEST_NOINLINE void Gen02Part4C19Guards(TestContext& context, TestAllocator&
         NOVA_CHECK(context, lostWrt.CheckCompatibilityDetailed(baseA, issueWrt).IsErr() &&
                                 issueWrt.kind == CompatibilityIssue::Kind::PropertyWritableFlagLost &&
                                 issueWrt.stableFieldId == 7);
+    }
+
+    // A field's stable ID and exact type cannot compensate for a lost consumer capability.
+    const struct {
+        PropertyFlags flag;
+        CompatibilityIssue::Kind expected;
+    } losses[] = {
+        {PropertyFlags::Readable, CompatibilityIssue::Kind::PropertyReadableFlagLost},
+        {PropertyFlags::Animatable, CompatibilityIssue::Kind::PropertyAnimatableFlagLost},
+        {PropertyFlags::Replicated, CompatibilityIssue::Kind::PropertyReplicatedFlagLost},
+    };
+    for (const auto& loss : losses) {
+        ClassDB candidate(allocator.Context());
+        NOVA_CHECK(context, buildC19(candidate, true, kExactI32, true, false, false, false, loss.flag));
+        CompatibilityIssue issue{};
+        NOVA_CHECK(context, candidate.CheckCompatibilityDetailed(baseA, issue).Code() ==
+                                ErrorCode::IncompatibleContent &&
+                                issue.kind == loss.expected && issue.ownerGuid == 5001 &&
+                                issue.stableFieldId == 7 && issue.detailPosition == 0);
+        NOVA_CHECK(context, baseB.CheckCompatibilityDetailed(baseA, issue).IsOk() &&
+                                issue.kind == CompatibilityIssue::Kind::None && issue.stableFieldId == 0);
+        NOVA_CHECK(context, baseA.CheckCompatibilityWith(candidate).IsOk());
     }
 
     // 5e. Baseline frozen table remains readable and valid after all rejections.

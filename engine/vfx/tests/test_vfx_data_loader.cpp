@@ -555,7 +555,54 @@ void CheckPoolReplacement(TestState& t, AllocatorContext alloc, const CompiledEm
     VFX_DATA_CHECK(t, !sys.IsAlive(first.Value()) && !sys.IsAlive(second.Value()) && !sys.IsAlive(reused.Value()));
 }
 
+void CheckBuiltinCanvas(TestState& t) noexcept {
+    VfxLoadOptions options{};
+    options.builtinCanvas = true;
+    constexpr auto layers = R"({
+        "name":"groups", "maxParticles":8, "lifetimeMin":0.5, "lifetimeMax":1.0,
+        "outputs":[
+            {"type":"canvas_quad", "samplerKey":"linear", "pipelineKey":"quad"},
+            {"type":"canvas_quad", "drawOrderMode":"painter"},
+            {"type":"canvas_quad", "drawOrderMode":"y_sort"},
+            {"type":"canvas_quad", "canvasTarget":"screen"}
+        ]
+    })";
+    const auto builtin = LoadEmitterFromJson(layers, options);
+    const auto generic = LoadEmitterFromJson(layers);
+    VFX_DATA_CHECK(t, builtin.IsOk() && generic.IsOk());
+    if (builtin && generic) {
+        const auto& output = builtin.Value().compiled.desc.outputs;
+        VFX_DATA_CHECK(t, output[0].groupOrder == 1u && output[1].groupOrder == 0u &&
+                          output[2].groupOrder == 3u && output[3].groupOrder == 0u);
+        VFX_DATA_CHECK(t, generic.Value().compiled.desc.outputs[0].groupOrder == 0u);
+        VFX_DATA_CHECK(t, builtin.Value().dataHash != generic.Value().dataHash);
+    }
+    const auto fixed = LoadEmitterFromJson(R"({
+        "name":"explicit", "maxParticles":8, "lifetimeMin":0.5, "lifetimeMax":1.0,
+        "outputs":[{"type":"canvas_quad","groupOrder":0}, {"type":"canvas_quad","groupOrder":42}]
+    })", options);
+    VFX_DATA_CHECK(t, fixed && fixed.Value().compiled.desc.outputs[0].groupOrder == 0u &&
+                      fixed.Value().compiled.desc.outputs[1].groupOrder == 42u);
+    const auto shorthand = LoadEmitterFromJson(R"({
+        "name":"short", "maxParticles":8, "lifetimeMin":0.5, "lifetimeMax":1.0, "textureKey":"particle"
+    })", options);
+    VFX_DATA_CHECK(t, shorthand && shorthand.Value().compiled.desc.outputs[0].groupOrder == 1u);
+    constexpr auto custom = R"({
+        "name":"custom", "maxParticles":8, "lifetimeMin":0.5, "lifetimeMax":1.0,
+        "outputs":[{"type":"canvas_quad","pipelineKey":"project-specific"}]
+    })";
+    VFX_DATA_CHECK(t, LoadEmitterFromJson(custom).IsOk());
+    VFX_DATA_CHECK(t, LoadEmitterFromJson(custom, options).Code() == ErrorCode::InvalidHandle);
+    const auto conflict = LoadEmitterFromJson(R"({
+        "name":"mixed", "maxParticles":8, "lifetimeMin":0.5, "lifetimeMax":1.0,
+        "outputs":[{"type":"canvas_quad","groupOrder":0},
+                   {"type":"canvas_quad","groupOrder":0,"sortBackToFront":false}]
+    })", options);
+    VFX_DATA_CHECK(t, conflict.Code() == ErrorCode::InvalidArgument);
+}
+
 void TestGroup4_ValidationAndNonPollution(TestState& t, AllocatorContext alloc) noexcept {
+    CheckBuiltinCanvas(t);
     const Result<LoadedEmitterAsset> baseEm = LoadEmitterFromJson(StringView(kFullEmitterJson));
     VFX_DATA_CHECK(t, baseEm.IsOk());
     if (baseEm.IsErr()) return;

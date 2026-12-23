@@ -1,7 +1,9 @@
+#include "accounting/host_owned_allocator.hpp"
 #include "accounting/tracked_memory_session.hpp"
 #include "memory/ownership.hpp"
 #include "memory/paged_pool.hpp"
 #include "test_harness.hpp"
+#include "text/string.hpp"
 
 namespace nova::memtest {
 namespace {
@@ -160,6 +162,9 @@ void ReleasedUnaccounted(TestContext& context) noexcept {
                          trust.firstInvalid.domain == f.leaf && trust.lastTrustedGlobal.activeBytes == 95 &&
                          trust.lastTrustedDomains[f.root].activeBytes == 95 &&
                          trust.lastTrustedDomains[f.leaf].activeBytes == 63 && !f.sample.stopped);
+    NOVA_MCHECK(context, f.sample.ReportGlobal().activeBytes == 95 &&
+                         f.sample.ReportDomain(f.leaf).activeBytes == 63 &&
+                         f.sample.ReportDomain(f.sibling).activeBytes == 0);
     NOVA_MCHECK(context, trust.invalidSince[f.root].monotonicNs == 333 &&
                          trust.invalidSince[f.leaf].monotonicNs == 333 &&
                          trust.invalidSince[f.sibling].monotonicNs == 444 &&
@@ -191,7 +196,193 @@ struct SanConstSlot {
     SanConstSlot(int inId, int inPayload) noexcept : id(inId), payload(inPayload) {}
 };
 
+struct OwnedAdapter final : IAllocator {
+    Fixture& f;
+    explicit OwnedAdapter(Fixture& fixture) noexcept : f(fixture) {}
+    void* Allocate(size_t bytes, size_t alignment) noexcept override {
+        return f.session.AllocateOwned(f.leaf, bytes, alignment, 10);
+    }
+    bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        return f.session.ReleaseOwned(f.leaf, ptr, bytes, alignment, 20);
+    }
+    uint64_t InstanceId() const noexcept override { return f.parent.heap.InstanceId(); }
+};
+
+struct HostParent final : IAllocator {
+    HeapAllocator heap;
+    bool refuseAllocation = false;
+    bool refuseReturn = false;
+    unsigned calls = 0;
+    unsigned returns = 0;
+
+    uint64_t InstanceId() const noexcept override { return heap.InstanceId(); }
+    void* Allocate(size_t bytes, size_t alignment) noexcept override {
+        ++calls;
+        return refuseAllocation ? nullptr : heap.Allocate(bytes, alignment);
+    }
+    bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        ++returns;
+        return !refuseReturn && heap.Deallocate(ptr, bytes, alignment);
+    }
+};
+
+// A rejecting host owns the adapter for longer than every exported result.
+// A failed Close never destroys the adapter or the parent.
+void HostOwnerLifecycle(TestContext& context) noexcept {
+    HostParent parent;
+    // Keep the ledger and its snapshot off the default 64 KiB WASM stack.
+    // The outer host storage must itself have guaranteed deallocation.
+    HeapAllocator storage;
+    auto instance = MakeUnique<HostOwnedAllocator<4>>(storage.Context(), MakeAllocatorContext(parent));
+    auto sample = MakeUnique<TrackedMemorySnapshot>(storage.Context());
+    NOVA_MCHECK(context, instance && sample);
+    if (!instance || !sample) {
+        return;
+    }
+    auto& host = *instance;
+    auto& snapshot = *sample;
+    const AllocatorContext alloc = host.Context();
+    uint64_t held = 0;
+    {
+        auto unique = MakeUnique<SanUniqueNode>(alloc, 1);
+        auto shared = MakeShared<SanSharedNode>(alloc, 2);
+        Array<uint8_t> data(alloc);
+        String observation(alloc);
+        NOVA_MCHECK(context, unique && shared && data.Reserve(3) &&
+                             observation.TryAssign("visible after shutdown"));
+        NOVA_MCHECK(context, parent.calls == 4 && parent.heap.ActiveCount() == 4);
+        // Array growth needs both the old and the new block at once.
+        NOVA_MCHECK(context, data.TryPushBack(42) && !data.Reserve(4096) &&
+                             data.Size() == 1 && data.Data()[0] == 42 && parent.calls == 4);
+        host.CopySnapshot(snapshot);
+        held = snapshot.global.activeBytes;
+        NOVA_MCHECK(context, held == parent.heap.ActiveBytes() && snapshot.global.failureCount == 1 &&
+                             snapshot.retained == 0 && !snapshot.stopped);
+        parent.refuseReturn = true;
+    }
+    host.CopySnapshot(snapshot);
+    NOVA_MCHECK(context, SanUniqueNode::live == 0 && SanSharedNode::live == 0 && parent.returns == 4 &&
+                         parent.heap.ActiveCount() == 4 && snapshot.retained == 4 && snapshot.stopped &&
+                         snapshot.global.activeBytes == held && snapshot.trust.GlobalTrusted() &&
+                         snapshot.trust.firstFault.kind == MemoryFault::OwnerReleaseRejected);
+    NOVA_MCHECK(context, !alloc.AllocateRaw(1, 1) && parent.calls == 4);
+    NOVA_MCHECK(context, !host.DrainRetained() && parent.returns == 5);
+    host.CopySnapshot(snapshot);
+    NOVA_MCHECK(context, snapshot.retained == 4 && snapshot.global.activeBytes == held);
+    parent.refuseReturn = false;
+    NOVA_MCHECK(context, host.DrainRetained() && host.DrainRetained() && parent.returns == 9);
+    host.CopySnapshot(snapshot);
+    NOVA_MCHECK(context, !snapshot.stopped && snapshot.retained == 0 && snapshot.global.activeBytes == 0 &&
+                         parent.heap.ActiveCount() == 0 && parent.heap.TotalDeallocationCount() == 4 &&
+                         SanUniqueNode::live == 0 && SanSharedNode::live == 0);
+
+    auto final = MakeShared<SanSharedNode>(alloc, 3);
+    auto reader = final;
+    final = {};
+    NOVA_MCHECK(context, reader && reader->id == 3 && !host.Close() && SanSharedNode::live == 1);
+    NOVA_MCHECK(context, !host.Context().IsValid() && !alloc.AllocateRaw(1, 1));
+    parent.refuseReturn = true;
+    reader = {};
+    NOVA_MCHECK(context, SanSharedNode::live == 0 && !host.Close() && parent.heap.ActiveCount() == 1);
+    host.CopySnapshot(snapshot);
+    NOVA_MCHECK(context, snapshot.stopped && snapshot.retained == 1 && snapshot.global.activeBytes > 0);
+    parent.refuseReturn = false;
+    NOVA_MCHECK(context, host.Close() && host.Close() && parent.heap.ActiveCount() == 0 &&
+                         parent.heap.TotalDeallocationCount() == 5 && parent.heap.InvalidDeallocationCount() == 0);
+    sample.Reset();
+    instance.Reset();
+    NOVA_MCHECK(context, storage.ActiveCount() == 0 && storage.InvalidDeallocationCount() == 0);
+    printf("HOST-OWNER transferred=4 held=%llu repeated_drain=1 live_close_blocked=1 exit=0\n",
+           static_cast<unsigned long long>(held));
+}
+
+void HostOwnerWrongReturn(TestContext& context) noexcept {
+    HostParent parent;
+    HeapAllocator storage;
+    auto a = MakeUnique<HostOwnedAllocator<1>>(storage.Context(), MakeAllocatorContext(parent));
+    auto b = MakeUnique<HostOwnedAllocator<1>>(storage.Context(), MakeAllocatorContext(parent));
+    NOVA_MCHECK(context, a && b);
+    if (!a || !b) {
+        return;
+    }
+    auto& host = *a;
+    auto& other = *b;
+    const AllocatorContext alloc = host.Context();
+    NOVA_MCHECK(context, alloc.IsValid() && alloc.instanceId != other.InstanceId());
+    parent.refuseAllocation = true;
+    NOVA_MCHECK(context, alloc.AllocateRaw(5, 8) == nullptr);
+    parent.refuseAllocation = false;
+    void* first = alloc.AllocateRaw(5, 8);
+    NOVA_MCHECK(context, first && !alloc.AllocateRaw(4, 4) && parent.calls == 2);
+    NOVA_MCHECK(context, !other.Context().DeallocateRaw(first, 5, 8) &&
+                         !alloc.DeallocateRaw(&parent, 5, 8) && !alloc.DeallocateRaw(&host, 5, 8) &&
+                         !alloc.DeallocateRaw(first, 6, 8) && !alloc.DeallocateRaw(first, 5, 4) &&
+                         !alloc.DeallocateRaw(nullptr, 5, 8) && parent.returns == 0);
+    parent.refuseReturn = true;
+    NOVA_MCHECK(context, alloc.DeallocateRaw(first, 5, 8) && !alloc.DeallocateRaw(first, 5, 8) &&
+                         parent.returns == 1 && parent.heap.ActiveCount() == 1);
+    parent.refuseReturn = false;
+    NOVA_MCHECK(context, host.DrainRetained() && parent.heap.ActiveCount() == 0);
+    void* next = alloc.AllocateRaw(0, 1);
+    NOVA_MCHECK(context, next && alloc.DeallocateRaw(next, 0, 1) && parent.returns == 3 &&
+                         host.Close() && other.Close() && parent.heap.TotalDeallocationCount() == 2);
+}
+
+void RejectedOwnerReleases(TestContext& context) noexcept {
+    Fixture f;
+    OwnedAdapter owner(f);
+    const AllocatorContext alloc = MakeAllocatorContext(owner);
+    TrackedOwnerBacklog detached;
+    constexpr size_t kChildren = TrackedMemorySession::kMaxInFlight + 7;
+    void* blocks[kChildren]{};
+    auto unique = MakeUnique<SanUniqueNode>(alloc, 1);
+    auto shared = MakeShared<SanSharedNode>(alloc, 2);
+    NOVA_MCHECK(context, unique && shared);
+    for (size_t i = 0; i < kChildren; ++i) {
+        blocks[i] = alloc.AllocateRaw(i, 1);
+        NOVA_MCHECK(context, blocks[i] != nullptr);
+    }
+    const auto before = f.ledger.Global();
+    NOVA_MCHECK(context, before.activeBytes == f.parent.heap.ActiveBytes() &&
+                         before.activeBytes > before.requestedBytes);
+    f.parent.rejectRelease = true;
+    unique.Reset();
+    shared = {};
+    for (size_t i = 0; i < kChildren; ++i) {
+        NOVA_MCHECK(context, alloc.DeallocateRaw(blocks[i], i, 1));
+    }
+    f.session.CopySnapshot(f.sample);
+    NOVA_MCHECK(context, SanUniqueNode::live == 0 && SanSharedNode::live == 0 &&
+                         f.sample.retained == kChildren + 2 && f.sample.stopped &&
+                         f.sample.global.activeBytes == before.activeBytes &&
+                         f.sample.trust.firstFault.kind == MemoryFault::OwnerReleaseRejected &&
+                         f.sample.trust.GlobalTrusted() && alloc.AllocateRaw(1, 1) == nullptr);
+    NOVA_MCHECK(context, !f.session.BeginFinalTeardown(detached) && !f.session.DrainRetained(30));
+    f.parent.rejectRelease = false;
+    NOVA_MCHECK(context, f.session.DrainRetained(40) && f.session.DrainRetained(41));
+    f.session.CopySnapshot(f.sample);
+    NOVA_MCHECK(context, !f.sample.stopped && f.sample.retained == 0 && f.sample.global.activeBytes == 0 &&
+                         f.sample.global.requestedBytes == 0 && f.parent.heap.ActiveCount() == 0 &&
+                         f.parent.heap.TotalDeallocationCount() == kChildren + 2 &&
+                         f.parent.heap.InvalidDeallocationCount() == 0);
+
+    // Simulate a member destructor returning a block after the last live drain.
+    unique = MakeUnique<SanUniqueNode>(alloc, 3);
+    NOVA_MCHECK(context, unique && f.session.BeginFinalTeardown(detached));
+    f.parent.rejectRelease = true;
+    unique.Reset();
+    NOVA_MCHECK(context, SanUniqueNode::live == 0 && !detached.Empty() &&
+                         !detached.DrainDetached(f.parent.Context()) && f.parent.heap.ActiveCount() == 1);
+    f.parent.rejectRelease = false;
+    NOVA_MCHECK(context, detached.DrainDetached(f.parent.Context()) && detached.Empty() &&
+                         detached.DrainDetached(f.parent.Context()) && f.parent.heap.ActiveCount() == 0 &&
+                         f.parent.heap.TotalDeallocationCount() == kChildren + 3);
+}
+
 void OwnershipSelfNestedAndLaunderSan(TestContext& context) noexcept {
+    RejectedOwnerReleases(context);
+    HostOwnerLifecycle(context);
+    HostOwnerWrongReturn(context);
     static_assert(sizeof(Unique<SanUniqueNode>) == 4 * sizeof(void*));
     static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>));
 

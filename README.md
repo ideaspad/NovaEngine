@@ -2,7 +2,9 @@
 
 **未发布期**　按 [ADR-0030](docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](docs/vfx.md) · [粒子实施拆解](specs/vfx-plan.md) · [专项验收](docs/engineering/VFX_ACCEPTANCE.md)。
 
-**R32 · 2026-12-18**　[当前交接](reports/r32-status.md) · [任务台账](specs/r32-work.md) · [25 领域 L4 复核](reports/r32-domains.md)。基线 `7a737b2` 加 R32 改动。工程回归 46/46，性能 14/14，G16 桌面双档各 11 项通过。N04 已核四份同源包输入，待 Mac 同版验收及独立复核。25 个领域保持 L3，发布仍为 BLOCKED。
+**2026-12-20 运行链整改**　[实施与交接](specs/maturity-work.md) · [提交与恢复](docs/rfc/0019-runtime-transactions.md) · [设备缓存身份](specs/c08-cache-identity.md) · [25 个领域复核](reports/maturity-audit.md)。本批基于 `d7763f4`。RHI、脚本桥与运行时结构已变更，宿主、工具、脚本制品与测试需同版重建。
+
+**R32 · 2026-12-18**　[历史交接](reports/r32-status.md) · [任务台账](specs/r32-work.md) · [25 领域 L4 复核](reports/r32-domains.md)。基线 `7a737b2` 加 R32 改动。工程回归 46/46，性能 14/14，G16 桌面双档各 11 项通过。N04 已核四份同源包输入，待 Mac 同版验收及独立复核。25 个领域保持 L3，发布仍为 BLOCKED。
 
 ## 当前研发重点 · 纯核心引擎
 

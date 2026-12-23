@@ -6,9 +6,7 @@
 #include <dxgi1_6.h>
 #include <windows.h>
 
-#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 #include <stdio.h>
-#endif
 
 #include "sync/resource_state.hpp"
 
@@ -105,6 +103,7 @@ struct Native {
     u64 bytes = 0;
     u64 logicalBytes = 0;
     u8 slotState = 0; // 0 = empty, 1 = occupied, 2 = tombstone
+    DXGI_FORMAT dynamicClearFormat = DXGI_FORMAT_UNKNOWN;
     bool backbuffer = false;
     bool gpuWritten = false;
     bool candidateWrite = false;
@@ -115,12 +114,35 @@ struct Native {
 struct Frame {
     ID3D12CommandAllocator* allocator = nullptr;
     ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12GraphicsCommandList4* passList = nullptr;
     Descriptors views{}, samplers{};
     ID3D12Resource* staging = nullptr;
     u8* mapped = nullptr;
     u64 capacity = 0;
     u64 cursor = 0;
     u64 fence = 0;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    SubmissionToken timedToken{};
+#endif
+
+    void ClearTarget(const Native& target, D3D12_CPU_DESCRIPTOR_HANDLE handle, const float* rgba) const {
+        if (!passList || target.dynamicClearFormat == DXGI_FORMAT_UNKNOWN) {
+            list->ClearRenderTargetView(handle, rgba, 0, nullptr);
+            return;
+        }
+        // The same offscreen texture can be cleared to different colors on
+        // successive submissions. Supply the color at pass entry instead of
+        // baking one into the resource. Preserve it for the following draw.
+        D3D12_RENDER_PASS_RENDER_TARGET_DESC attachment{};
+        attachment.cpuDescriptor = handle;
+        attachment.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+        auto& clear = attachment.BeginningAccess.Clear.ClearValue;
+        clear.Format = target.dynamicClearFormat;
+        memcpy(clear.Color, rgba, sizeof(clear.Color));
+        attachment.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+        passList->BeginRenderPass(1, &attachment, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+        passList->EndRenderPass();
+    }
 };
 D3D12_RESOURCE_DESC BufferResource(u64 size) {
     D3D12_RESOURCE_DESC desc{};
@@ -266,8 +288,17 @@ struct D3D12Device::Impl {
     D3D12Diagnostics& log;
     IDXGIFactory6* factory = nullptr;
     ID3D12Device* dev = nullptr;
+    u32 cacheVendorId = 0;
+    u32 cacheDeviceId = 0;
+    char cacheDriverVersion[24]{}; // four decimal uint16 fields and three separators
     ID3D12CommandQueue* queue = nullptr;
     ID3D12Fence* fence = nullptr;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    ID3D12QueryHeap* timestampHeap = nullptr;
+    ID3D12Resource* timestampReadback = nullptr;
+    u64 timestampFrequency = 0;
+    bool timestampAttempted = false;
+#endif
     HANDLE event = nullptr;
     IDXGISwapChain4* chain = nullptr;
     ID3D12InfoQueue* info = nullptr;
@@ -333,7 +364,8 @@ struct D3D12Device::Impl {
     void Audit();
     void AuditLiveObjects() noexcept;
     Result<void> Wait(u64 value);
-    Result<void> Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3D12_HEAP_FLAGS flags);
+    Result<void> Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3D12_HEAP_FLAGS flags,
+                          const TextureDesc* texture = nullptr);
     Result<void> Begin(Frame& frame, u64 bytes);
     Result<void> CheckStream(const CommandBuffer& commands);
     Result<void> Send(Frame& frame, u64 token);

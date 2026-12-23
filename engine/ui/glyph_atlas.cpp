@@ -356,7 +356,7 @@ bool CanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request,
     const float effectiveScale = ClampScale(request.scale > 0.0f ? request.scale : m_canvasScale);
     outInfo.actualScale = effectiveScale;
 
-    if (m_forceEmptyBitmap) {
+    if (!request.IsValidRunSpacing() || m_forceEmptyBitmap) {
         outInfo.found = false;
         outInfo.hostFailed = true;
         return false;
@@ -369,7 +369,7 @@ bool CanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request,
         }
     }
 
-    if (IsZeroWidthWhitespace(request.codepoint)) {
+    if (request.runUtf8.IsEmpty() && IsZeroWidthWhitespace(request.codepoint)) {
         outInfo.found = true;
         outInfo.hostFailed = false;
         outInfo.isWhitespace = true;
@@ -391,7 +391,9 @@ bool CanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request,
             outInfo.found = false;
             return false;
         }
-        if (!outInfo.isWhitespace && (outInfo.bitmapWidth <= 0 || outInfo.bitmapHeight <= 0)) {
+        if (outInfo.appliedLetterSpacingPx != request.letterSpacingPx ||
+            (!outInfo.isWhitespace && (outInfo.bitmapWidth <= 0 || outInfo.bitmapHeight <= 0 ||
+                                       (request.letterSpacingPx && outInfo.advancePx <= 0)))) {
             outInfo.found = false;
             outInfo.hostFailed = true;
             return false;
@@ -465,9 +467,13 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
     }
     m_device = device;
     m_deviceEpoch = device != nullptr ? device->GetEpoch() : 0u;
+    m_polledForEviction = false;
     m_currentFrame = 1u;
 
     m_glyphMap = FlatHashMap<GlyphKey, AtlasGlyphEntry>(allocator);
+    m_runs = Array<RunIdentity>(allocator);
+    m_runCursor = 0;
+    m_spareRun = kMaxRunIdentities;
     m_liveKeys = Array<GlyphKey>(allocator);
     m_scratchPixels = Array<uint8_t>(allocator);
     m_lastFlushedRects = Array<AtlasDirtyRect>(allocator);
@@ -592,6 +598,7 @@ void DynamicGlyphAtlas::Shutdown() noexcept {
         m_pages[i].pixelsR8.Reset();
     }
     m_glyphMap.Release();
+    m_runs.Reset();
     m_liveKeys.Reset();
     m_scratchPixels.Reset();
     m_lastFlushedRects.Reset();
@@ -684,6 +691,7 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
 }
 
 void DynamicGlyphAtlas::BeginFrame(uint64_t frameIndex) noexcept {
+    m_polledForEviction = false;
     m_currentFrame = frameIndex > m_currentFrame ? frameIndex : (m_currentFrame + 1u);
     ReclaimRetiredStagingBuffers();
     for (uint32_t i = 0; i < m_config.maxPages; ++i) {
@@ -791,6 +799,98 @@ AtlasGlyphEntry DynamicGlyphAtlas::MakePlaceholderEntry(const GlyphKey& key, uin
 
 AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
                                                 bool* outPageEvicted) noexcept {
+    // Values outside Unicode belong exclusively to the internal run table.
+    if (key.codepoint > 0x10FFFFu) {
+        if (outPageEvicted) *outPageEvicted = false;
+        ++m_stats.missingCodepointCount;
+        ++m_stats.placeholderFallbackCount;
+        return MakePlaceholderEntry(key, key.pixelSize, static_cast<float>(key.scaleMilli) / 1000.0f);
+    }
+    return ResolveImpl(key, family, rasterizer, outPageEvicted, {}, false);
+}
+
+AtlasGlyphEntry DynamicGlyphAtlas::ResolveRun(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
+                                              StringView text, bool rtl, bool* outPageEvicted, int32_t letterSpacingPx) noexcept {
+    return ResolveRunImpl(key, family, rasterizer, text, rtl, outPageEvicted, letterSpacingPx, false);
+}
+
+uint32_t DynamicGlyphAtlas::RunStripWidth(uint32_t width) const noexcept {
+    const uint32_t usable = m_config.pageWidth - 2u * m_config.paddingPx;
+    if (width <= usable) return width;
+    // Keep one neighboring texel on each side of every interior cut for
+    // linear filtering. The validated minimum usable width is 14 pixels.
+    const uint32_t strips = 1u + (width - 1u) / (usable - 2u);
+    return 1u + (width - 1u) / strips;
+}
+
+AtlasGlyphEntry DynamicGlyphAtlas::ResolveRunImpl(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
+                                                  StringView text, bool rtl, bool* outPageEvicted,
+                                                  int32_t letterSpacingPx, bool allowStrips, bool pinForDraw) noexcept {
+    // The bounded run dictionary is allocated only for complex text. Compare full
+    // bytes, not just a digest. Removing an identity cannot reclaim its page.
+    constexpr uint32_t runBase = 0x110000u;
+    if (outPageEvicted) *outPageEvicted = false;
+    auto fail = [&]() noexcept {
+        ++m_stats.hostRasterizeFailureCount;
+        ++m_stats.placeholderFallbackCount;
+        if (m_initialized && pinForDraw) m_pages[0].pinnedInFrame = true;
+        return MakePlaceholderEntry(key, key.pixelSize, static_cast<float>(key.scaleMilli) / 1000.0f);
+    };
+    GlyphRasterizeRequest bounds{};
+    bounds.runUtf8 = text;
+    bounds.letterSpacingPx = letterSpacingPx;
+    if (!bounds.IsValidRunSpacing()) return fail();
+    if (!m_initialized || text.IsEmpty() || !text.Data() || text.Size() > 4096u ||
+        !rasterizer.SupportsTextRuns() || !ValidateUtf8(text.Data(), text.Size()).IsValid()) return fail();
+    for (size_t i = 0; i < m_runs.Size(); ++i) {
+        const auto& entry = m_runs.Data()[i];
+        if (entry.rtl == rtl && entry.letterSpacingPx == letterSpacingPx && entry.text.View() == text) {
+            key.codepoint = runBase + entry.id;
+            return ResolveImpl(key, family, rasterizer, outPageEvicted, text, rtl, letterSpacingPx, allowStrips, pinForDraw);
+        }
+    }
+
+    // Prepare storage and render under a spare internal ID before displacing
+    // a cached run. A failed candidate (including a missing glyph) must not
+    // make the old layout lose its cache identity or consume a FIFO slot.
+    RunIdentity candidate(m_allocator);
+    if (!m_runs.Reserve(kMaxRunIdentities)) return fail();
+    const bool full = m_runs.Size() == kMaxRunIdentities;
+    // The borrowed input is valid until this synchronous call returns. For
+    // equal or shorter runs defer the copy until the old identity can retire.
+    // On growth prepare a separate allocation before touching the atlas.
+    const bool reuse = full && m_runs.Data()[m_runCursor].text.Capacity() >= text.Size();
+    if (!reuse && !candidate.text.TryAssign(text)) return fail();
+    candidate.rtl = rtl;
+    candidate.letterSpacingPx = letterSpacingPx;
+    candidate.id = full ? m_spareRun : static_cast<uint16_t>(m_runs.Size());
+    key.codepoint = runBase + candidate.id;
+    const auto result = ResolveImpl(key, family, rasterizer, outPageEvicted, text, rtl, letterSpacingPx, allowStrips, pinForDraw);
+    if (result.isPlaceholder) return result;
+    if (full) {
+        RunIdentity& victim = m_runs.Data()[m_runCursor];
+        if (reuse) {
+            // The capacity check above guarantees no growth. Do not publish
+            // the spare ID if a future String implementation rejects the copy.
+            if (!victim.text.TryAssign(text)) {
+                (void)InvalidateCodepoint(key.codepoint);
+                return fail();
+            }
+            candidate.text = std::move(victim.text);
+        }
+        m_spareRun = victim.id;
+        (void)InvalidateCodepoint(runBase + victim.id);
+        victim = std::move(candidate);
+        m_runCursor = static_cast<uint16_t>((m_runCursor + 1u) % kMaxRunIdentities);
+    } else {
+        (void)m_runs.TryPushBack(std::move(candidate)); // reserved before rasterization
+    }
+    return result;
+}
+
+AtlasGlyphEntry DynamicGlyphAtlas::ResolveImpl(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
+                                               bool* outPageEvicted, StringView run, bool rtl,
+                                               int32_t letterSpacingPx, bool allowStrips, bool pinForDraw) noexcept {
     if (outPageEvicted != nullptr) {
         *outPageEvicted = false;
     }
@@ -798,14 +898,21 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
         return MakePlaceholderEntry(key, key.pixelSize, static_cast<float>(key.scaleMilli) / 1000.0f);
     }
 
+    const uint32_t usableWidth = m_config.pageWidth - m_config.paddingPx * 2u;
     if (AtlasGlyphEntry* existing = m_glyphMap.Find(key); existing != nullptr) {
+        if (!allowStrips && !existing->isWhitespace && existing->bitmapWidth > static_cast<int32_t>(usableWidth)) {
+            ++m_stats.atlasFullCount;
+            ++m_stats.placeholderFallbackCount;
+            if (pinForDraw) m_pages[0].pinnedInFrame = true;
+            return MakePlaceholderEntry(key, key.pixelSize, static_cast<float>(key.scaleMilli) / 1000.0f);
+        }
         if (existing->isWhitespace) {
             // Whitespace survives page reuse but never pins a texture.
             existing->pageGeneration = m_pages[0].pageGeneration;
         } else if (existing->pageIndex < m_config.maxPages) {
             Page& page = m_pages[existing->pageIndex];
             page.lastUsedFrame = m_currentFrame;
-            page.pinnedInFrame = true;
+            if (pinForDraw) page.pinnedInFrame = true;
             existing->uploadComplete = IsUploadComplete(page);
             if (!existing->uploadComplete) {
                 ++m_stats.uploadPendingCount;
@@ -818,14 +925,17 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
     GlyphRasterizeRequest req;
     req.family = family;
     req.fontFamilyHash = key.fontFamilyHash;
-    req.codepoint = key.codepoint;
+    req.codepoint = run.IsEmpty() ? key.codepoint : 0xFFFCu;
+    req.runUtf8 = run;
+    req.runRtl = rtl;
+    req.letterSpacingPx = letterSpacingPx;
     req.pixelSize = key.pixelSize;
     req.weight = key.weight;
     req.scale = scale;
     req.style = key.style;
 
     // Dynamically grow m_scratchPixels so large HiDPI glyphs (e.g. 64px @ dpr=2.0 -> 128px+) never fail.
-    const uint32_t usableWidth = m_config.pageWidth - m_config.paddingPx * 2u;
+
     const uint32_t usableHeight = m_config.pageHeight - m_config.paddingPx * 2u;
     const size_t maxUsableBytes = static_cast<size_t>(usableWidth) * static_cast<size_t>(usableHeight);
     {
@@ -843,7 +953,7 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
     RasterizedGlyphInfo info{};
     bool rasterOk = rasterizer.RasterizeGlyph(req, m_scratchPixels.AsSpan(), info);
     if (!rasterOk && info.hostFailed && info.bitmapWidth > 0 && info.bitmapHeight > 0 &&
-        static_cast<uint32_t>(info.bitmapWidth) <= usableWidth &&
+        (allowStrips || static_cast<uint32_t>(info.bitmapWidth) <= usableWidth) &&
         static_cast<uint32_t>(info.bitmapHeight) <= usableHeight) {
         const uint64_t requiredBytes64 =
             static_cast<uint64_t>(info.bitmapWidth) * static_cast<uint64_t>(info.bitmapHeight);
@@ -852,6 +962,11 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
             info = RasterizedGlyphInfo{};
             rasterOk = rasterizer.RasterizeGlyph(req, m_scratchPixels.AsSpan(), info);
         }
+    }
+    // Unsupported or ignored spacing cannot publish a false cache hit.
+    if (rasterOk && (info.appliedLetterSpacingPx != letterSpacingPx ||
+                     (letterSpacingPx && !info.isWhitespace && info.advancePx <= 0))) {
+        info.hostFailed = true;
     }
     const bool invalidBitmap = !info.isWhitespace &&
         (info.bitmapWidth <= 0 || info.bitmapHeight <= 0 ||
@@ -864,7 +979,7 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
         }
         ++m_stats.placeholderFallbackCount;
         m_pages[0].lastUsedFrame = m_currentFrame;
-        m_pages[0].pinnedInFrame = true;
+        if (pinForDraw) m_pages[0].pinnedInFrame = true;
         return MakePlaceholderEntry(key, key.pixelSize, scale);
     }
 
@@ -902,7 +1017,7 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
         !m_glyphMap.Reserve(m_liveKeys.Size() + 1u)) {
         ++m_stats.atlasFullCount;
         ++m_stats.placeholderFallbackCount;
-        m_pages[0].pinnedInFrame = true;
+        if (pinForDraw) m_pages[0].pinnedInFrame = true;
         return MakePlaceholderEntry(key, key.pixelSize, scale);
     }
 
@@ -933,15 +1048,21 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
         return entry;
     }
 
-    const uint32_t w = static_cast<uint32_t>(info.bitmapWidth);
-    const uint32_t h = static_cast<uint32_t>(info.bitmapHeight);
-    if (w > usableWidth || h > usableHeight) {
+    const uint32_t sourceWidth = static_cast<uint32_t>(info.bitmapWidth);
+    const uint32_t sourceHeight = static_cast<uint32_t>(info.bitmapHeight);
+    const uint32_t strip = allowStrips ? RunStripWidth(sourceWidth) : sourceWidth;
+    const uint32_t count = 1u + (sourceWidth - 1u) / strip;
+    const uint32_t w = count == 1u ? sourceWidth : strip + 2u;
+    const uint64_t packedHeight = static_cast<uint64_t>(sourceHeight) * count +
+                                  static_cast<uint64_t>(m_config.paddingPx) * (count - 1u);
+    if (w > usableWidth || packedHeight > usableHeight) {
         // Even an empty page cannot hold this glyph. Do not evict a good page.
         ++m_stats.atlasFullCount;
         ++m_stats.placeholderFallbackCount;
-        m_pages[0].pinnedInFrame = true;
+        if (pinForDraw) m_pages[0].pinnedInFrame = true;
         return MakePlaceholderEntry(key, key.pixelSize, scale);
     }
+    const uint32_t h = static_cast<uint32_t>(packedHeight);
     uint32_t targetPage = UINT32_MAX;
     uint32_t packedX = 0u;
     uint32_t packedY = 0u;
@@ -977,7 +1098,19 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
 
     // 3. Evict an idle, non-in-flight LRU page if all pages are active and full.
     if (targetPage == UINT32_MAX) {
-        const int32_t evictIdx = FindEvictablePage(w, h);
+        bool blockedByInFlight = false;
+        int32_t evictIdx = FindEvictablePage(w, h, blockedByInFlight);
+        // A layout pass can precede the renderer's normal fence poll. Collect
+        // completed work once per atlas frame, never wait or assume completion.
+        if (evictIdx < 0 && blockedByInFlight && !m_polledForEviction) {
+            m_polledForEviction = true;
+            m_device->Poll();
+            if (!m_device->IsLost() && m_device->GetEpoch() == m_deviceEpoch) {
+                evictIdx = FindEvictablePage(w, h, blockedByInFlight);
+            } else {
+                blockedByInFlight = false;
+            }
+        }
         if (evictIdx >= 0) {
             const uint32_t p = static_cast<uint32_t>(evictIdx);
             EvictPage(p);
@@ -989,14 +1122,10 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
             }
         } else {
             // Check whether eviction was blocked specifically by an in-flight GPU submission.
-            bool blockedByInFlight = false;
             bool blockedByReader = false;
             for (uint32_t p = 0; p < m_config.maxPages; ++p) {
                 if (m_pages[p].pendingReaders != 0u) {
                     blockedByReader = true;
-                }
-                if (m_pages[p].active && IsPageInFlight(p)) {
-                    blockedByInFlight = true;
                 }
             }
             if (blockedByReader) {
@@ -1012,15 +1141,15 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
         ++m_stats.atlasFullCount;
         ++m_stats.placeholderFallbackCount;
         m_pages[0].lastUsedFrame = m_currentFrame;
-        m_pages[0].pinnedInFrame = true;
+        if (pinForDraw) m_pages[0].pinnedInFrame = true;
         return MakePlaceholderEntry(key, key.pixelSize, scale);
     }
 
     Page& page = m_pages[targetPage];
-    const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
-    BlitGlyphToPage(page, packedX, packedY, w, h, Span<const uint8_t>(m_scratchPixels.Data(), pixelCount));
+    const size_t pixelCount = static_cast<size_t>(sourceWidth) * sourceHeight;
+    BlitGlyphToPage(page, packedX, packedY, w, h, Span<const uint8_t>(m_scratchPixels.Data(), pixelCount), sourceWidth);
     page.lastUsedFrame = m_currentFrame;
-    page.pinnedInFrame = true;
+    if (pinForDraw) page.pinnedInFrame = true;
     ++page.glyphCount;
 
     entry.pageIndex = targetPage;
@@ -1413,7 +1542,7 @@ void DynamicGlyphAtlas::WritePlaceholderIntoPage0() noexcept {
     FillDeterministicGlyphR8(0xFFFDu, static_cast<int32_t>(m_placeholderW), static_cast<int32_t>(m_placeholderH), true,
                              Span<uint8_t>(tofu, sizeof(tofu)));
     BlitGlyphToPage(m_pages[0], m_placeholderX, m_placeholderY, m_placeholderW, m_placeholderH,
-                    Span<const uint8_t>(tofu, sizeof(tofu)));
+                    Span<const uint8_t>(tofu, sizeof(tofu)), m_placeholderW);
 }
 
 bool DynamicGlyphAtlas::TryPackInPage(Page& page, uint32_t width, uint32_t height, uint32_t& outX,
@@ -1549,16 +1678,26 @@ void DynamicGlyphAtlas::RecordRgbaDirtyRect(Page& page, uint32_t minX, uint32_t 
 }
 
 void DynamicGlyphAtlas::BlitGlyphToPage(Page& page, uint32_t dstX, uint32_t dstY, uint32_t width, uint32_t height,
-                                        Span<const uint8_t> srcR8) noexcept {
+                                        Span<const uint8_t> srcR8, uint32_t sourceWidth) noexcept {
     if (dstX >= m_config.pageWidth || dstY >= m_config.pageHeight || width > m_config.pageWidth - dstX ||
         height > m_config.pageHeight - dstY) {
         return;
     }
-    for (uint32_t row = 0; row < height; ++row) {
-        const size_t dstOff =
-            static_cast<size_t>(dstY + row) * static_cast<size_t>(m_config.pageWidth) + static_cast<size_t>(dstX);
-        const size_t srcOff = static_cast<size_t>(row) * static_cast<size_t>(width);
-        memcpy(page.pixelsR8.Data() + dstOff, srcR8.Data() + srcOff, width);
+    // Fold finished host pixels, never the source text. Each strip shares
+    // one page, generation, dirty rectangle, cache key and retirement fence.
+    const uint32_t strip = RunStripWidth(sourceWidth);
+    const uint32_t rows = static_cast<uint32_t>(srcR8.Size() / sourceWidth);
+    const uint32_t inset = strip < sourceWidth ? 1u : 0u;
+    uint32_t y = dstY;
+    for (uint32_t x = 0; x < sourceWidth; x += strip) {
+        const uint32_t left = x > 0 ? 1u : 0u;
+        const uint32_t span = sourceWidth - x > strip ? strip + 1u : sourceWidth - x;
+        for (uint32_t row = 0; row < rows; ++row) {
+            const size_t dstOff = static_cast<size_t>(y + row) * m_config.pageWidth + dstX + inset - left;
+            const size_t srcOff = static_cast<size_t>(row) * sourceWidth + x - left;
+            memcpy(page.pixelsR8.Data() + dstOff, srcR8.Data() + srcOff, span + left);
+        }
+        y += rows + m_config.paddingPx;
     }
 
     const uint32_t pad = m_config.paddingPx;
@@ -1593,12 +1732,13 @@ void DynamicGlyphAtlas::BlitGlyphToPage(Page& page, uint32_t dstX, uint32_t dstY
     }
 }
 
-int32_t DynamicGlyphAtlas::FindEvictablePage(uint32_t width, uint32_t height) const noexcept {
+int32_t DynamicGlyphAtlas::FindEvictablePage(uint32_t width, uint32_t height, bool& inFlight) const noexcept {
+    inFlight = false;
     int32_t bestIdx = -1;
     uint64_t oldestFrame = UINT64_MAX;
     for (uint32_t p = 0; p < m_config.maxPages; ++p) {
         const Page& page = m_pages[p];
-        if (!page.active || page.pinnedInFrame || page.pendingReaders != 0u || IsPageInFlight(p)) {
+        if (!page.active || page.pinnedInFrame || page.pendingReaders != 0u) {
             continue;
         }
         const uint64_t pad3 = static_cast<uint64_t>(m_config.paddingPx) * 3u;
@@ -1610,7 +1750,16 @@ int32_t DynamicGlyphAtlas::FindEvictablePage(uint32_t width, uint32_t height) co
         if (p == 0u && !fitsBelowPlaceholder && !fitsBesidePlaceholder) {
             continue;
         }
-        if (bestIdx < 0 || page.lastUsedFrame < oldestFrame) {
+        // A fence matters only if this page could otherwise fit the glyph.
+        if (IsPageInFlight(p)) {
+            inFlight = true;
+            continue;
+        }
+        // If every candidate was measured during this pass, avoid
+        // repeatedly recycling slot zero while other pages keep stale rows.
+        if (bestIdx < 0 || page.lastUsedFrame < oldestFrame ||
+            (page.lastUsedFrame == oldestFrame &&
+             page.pageGeneration < m_pages[static_cast<uint32_t>(bestIdx)].pageGeneration)) {
             oldestFrame = page.lastUsedFrame;
             bestIdx = static_cast<int32_t>(p);
         }

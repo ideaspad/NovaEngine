@@ -812,6 +812,21 @@ inline Result<void> RunSingleColdTrial(DeviceT& dev, AllocatorContext alloc, con
     return step;
 }
 
+// The config deliberately repeats the packaged GPU fields. This tests that a
+// physical backend cannot use these untrusted values in place of its own ID.
+inline bool CheckInitialWarmup(const rhi::IDevice& dev, const shader::WarmupManifest& manifest,
+                               const shader::WarmupReport& report) noexcept {
+    const auto cfg = MakeRuntimeConfig(dev.GetBackendType());
+    const auto actual = shader::DeviceDiskCacheIdentity(dev, cfg.targetBackend, cfg.diskCacheIdentity.buildId,
+                                                        cfg.diskCacheIdentity.engineCacheVersion);
+    const bool available = dev.GetShaderCacheIdentity().IsAvailable();
+    const bool compatible = manifest.Header().MatchesRuntime(actual);
+    return manifest.Header().MatchesRuntime(cfg.diskCacheIdentity) && (!compatible || available) &&
+           report.diskCacheCompatible == compatible && report.diskCacheResetRequired == !compatible &&
+           report.totalEntries == kVariantCount && report.succeeded == kVariantCount &&
+           report.cacheHits == 0u && report.failed == 0u && report.fallbackUsed == 0u;
+}
+
 // Helper: run one clean warm first frame (prewarmed via WarmupFromManifest before frame 1).
 template <class DeviceT, class ReadbackFn>
 inline Result<void> RunSingleWarmTrial(DeviceT& dev, AllocatorContext alloc, const SharedGpuState& gpu,
@@ -840,8 +855,7 @@ inline Result<void> RunSingleWarmTrial(DeviceT& dev, AllocatorContext alloc, con
         const double modulesReady = nowUs();
         if (wres.IsErr()) {
             step = wres.GetError();
-        } else if (!wr.diskCacheCompatible || wr.diskCacheResetRequired || wr.succeeded != kVariantCount ||
-                   wr.failed != 0u || wr.fallbackUsed != 0u) {
+        } else if (!CheckInitialWarmup(dev, validManifest, wr)) {
             step = Error{ErrorCode::InvalidState, StringView("Wire05"), StringView("warm manifest report mismatch"), 2u};
         }
         for (uint32_t i = 0u; i < kPipelineCount && step.IsOk(); ++i) {
@@ -985,15 +999,8 @@ inline Result<void> RunWarmAndNegativePhases(DeviceT& dev, AllocatorContext allo
             const double modulesReady = nowUs();
             if (wres.IsErr()) {
                 step = wres.GetError();
-            } else if (!wr.diskCacheCompatible || wr.diskCacheResetRequired || wr.succeeded != kVariantCount ||
-                       wr.failed != 0u || wr.fallbackUsed != 0u) {
+            } else if (!CheckInitialWarmup(dev, validManifest, wr)) {
                 step = Error{ErrorCode::InvalidState, StringView("Wire05"), StringView("warm manifest report mismatch"), 2u};
-            } else {
-                printf("warmup phase=warm compatible=%d resetRequired=%d total=%u succeeded=%u failed=%u cacheHits=%u "
-                       "fallback=%u invalidations=%llu\n",
-                       wr.diskCacheCompatible ? 1 : 0, wr.diskCacheResetRequired ? 1 : 0, wr.totalEntries, wr.succeeded,
-                       wr.failed, wr.cacheHits, wr.fallbackUsed,
-                       static_cast<unsigned long long>(library.Stats().diskCacheInvalidations));
             }
 
             for (uint32_t i = 0u; i < kPipelineCount && step.IsOk(); ++i) {
@@ -1021,6 +1028,11 @@ inline Result<void> RunWarmAndNegativePhases(DeviceT& dev, AllocatorContext allo
             }
             const double tPre1 = nowUs();
             warmTiming.prewarmUs = tPre1 - manifestStart;
+            printf("warmup phase=warm identityAvailable=%d compatible=%d resetRequired=%d total=%u succeeded=%u "
+                   "failed=%u cacheHits=%u fallback=%u invalidations=%llu\n",
+                   dev.GetShaderCacheIdentity().IsAvailable() ? 1 : 0, wr.diskCacheCompatible ? 1 : 0,
+                   wr.diskCacheResetRequired ? 1 : 0, wr.totalEntries, wr.succeeded, wr.failed, wr.cacheHits,
+                   wr.fallbackUsed, static_cast<unsigned long long>(library.Stats().diskCacheInvalidations));
             printf("preparation manifestUs=%.3f modulesUs=%.3f pipelinesUs=%.3f\n",
                    tPre0 - manifestStart, modulesReady - tPre0, tPre1 - modulesReady);
         }
@@ -1081,6 +1093,20 @@ inline Result<void> RunWarmAndNegativePhases(DeviceT& dev, AllocatorContext allo
             }
         }
 
+        const uint64_t initialResets = library.Stats().diskCacheInvalidations;
+        if (step.IsOk()) {
+            shader::WarmupReport replay{};
+            if (library.WarmupFromManifest(validManifest, shader::WarmupTier::Optional, &replay).IsErr() ||
+                replay.diskCacheCompatible != (initialResets == 0u) || replay.diskCacheResetRequired ||
+                replay.succeeded != kVariantCount || replay.cacheHits != kVariantCount ||
+                replay.failed != 0u || replay.fallbackUsed != 0u ||
+                library.Stats().diskCacheInvalidations != initialResets) {
+                step = Error{ErrorCode::InvalidState, StringView("Wire05"), StringView("warm replay mismatch"), 4u};
+            } else {
+                printf("manifest_replay hits=%u resetRequired=0\n", replay.cacheHits);
+            }
+        }
+
         // Counter-example A1 (driverVersion mismatch) & A2 (buildId mismatch):
         // Must mark diskCacheCompatible=0, diskCacheResetRequired=1, invalidate & destroy old modules,
         // rebuild real pipelines with fresh handles, and render pixel-identical output.
@@ -1091,8 +1117,8 @@ inline Result<void> RunWarmAndNegativePhases(DeviceT& dev, AllocatorContext allo
             uint64_t expectedInvalidations;
         };
         const StaleCase staleCases[2] = {
-            {"stale_driver", PackedStaleDriverManifestJson(), 2u, 1u},
-            {"stale_build",  PackedStaleBuildManifestJson(),  3u, 2u},
+            {"stale_driver", PackedStaleDriverManifestJson(), 2u, initialResets + 1u},
+            {"stale_build",  PackedStaleBuildManifestJson(),  3u, initialResets + 2u},
         };
 
         uint64_t prevModuleHandles[kPipelineCount * 2u]{};
@@ -1303,9 +1329,7 @@ inline Result<void> RunWarmAndNegativePhases(DeviceT& dev, AllocatorContext allo
                 library.WarmupFromManifest(validManifest, shader::WarmupTier::Optional, &retryReport);
             if (retryRes.IsErr()) {
                 step = retryRes.GetError();
-            } else if (!retryReport.diskCacheCompatible || retryReport.diskCacheResetRequired ||
-                       retryReport.succeeded != kVariantCount || retryReport.failed != 0u ||
-                       retryReport.fallbackUsed != 0u) {
+            } else if (!CheckInitialWarmup(dev, validManifest, retryReport)) {
                 step = Error{ErrorCode::InvalidState, StringView("Wire05"),
                              StringView("same-session retry warmup did not cleanly succeed"), 13u};
             } else {

@@ -9,7 +9,9 @@ Optional Phase 2 live-artifact verification arguments:
     --common-repro-manifest <path>    Second clean build common-subset manifest for V00 determinism check
     --enhanced-repro-manifest <path>  Second clean build enhanced manifest for V00 determinism check
     --shipping-map <path>             Audit a real Shipping linker map / nm dump
-    --v01-evidence <path>             Validate a real V01 Compute capture evidence JSON (anti-spoofing)
+    --v01-evidence <path>             Validate the V01 record (a standalone record cannot attest to a game)
+    --v01-archive <path> --v01-reviewed-sha256 <digest> --v01-game-manifest <path>
+                                      Bind the V01 record to an independently reviewed game capture
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ from tests.presentation.P24.enhanced_routing import (
     validate_enhanced_manifest,
     validate_v01_compute_evidence,
 )
+from tools.project_builder.nova_builder.hardware_evidence import verify_hardware_archive
 
 
 def _is_out_of_tree(path: Path, repo_root: Path) -> bool:
@@ -44,6 +47,18 @@ def _is_out_of_tree(path: Path, repo_root: Path) -> bool:
 
 def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _review_capture(args):
+    archive, pin, manifest = args.v01_archive, args.v01_reviewed_sha256, args.v01_game_manifest
+    if not any((archive, pin, manifest)):
+        return None
+    if not all((archive, pin, manifest, args.v01_evidence)):
+        return {"ok": False, "error": "Incomplete V01 game evidence inputs"}
+    try:
+        return verify_hardware_archive(archive, pin, args.v01_evidence, manifest, validate_v01_compute_evidence)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, IndexError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def run_verification(args: argparse.Namespace) -> dict[str, Any]:
@@ -101,16 +116,18 @@ def run_verification(args: argparse.Namespace) -> dict[str, Any]:
         live_ok = live_ok and ship_res["ok"]
 
     # 4. Optional live V01 Compute capture evidence validation
-    live_compute_hardware_verified = False
+    verified_capture = _review_capture(args)
+    if verified_capture is not None:
+        live_checks["v01GameCapture"] = verified_capture
+        live_ok = live_ok and verified_capture["ok"]
     if args.v01_evidence:
         ev = _load_json(args.v01_evidence)
         v01_res = validate_v01_compute_evidence(ev)
         live_checks["v01ComputeEvidence"] = v01_res
         live_ok = live_ok and v01_res["ok"]
-        if v01_res["ok"] and ev.get("selectedPath") in ("ComputeDirect", "ComputeIndirect"):
-            live_compute_hardware_verified = True
 
     overall_ok = unit_ok and live_ok
+    live_compute_hardware_verified = bool(overall_ok and verified_capture and verified_capture["ok"])
     report = {
         "package": "P24",
         "status": "PASS" if overall_ok else "FAIL",
@@ -125,13 +142,14 @@ def run_verification(args: argparse.Namespace) -> dict[str, Any]:
         },
         "liveArtifactChecks": live_checks,
         "liveComputeHardwareVerified": live_compute_hardware_verified,
+        "releaseAccepted": False,
         "note": (
             "P24 verification FAILED; see unitTests and liveArtifactChecks for exact failures."
             if not overall_ok
             else (
-                "Live Compute hardware execution verified from supplied V01 capture."
+                "Reviewed V01 frame matches the supplied native game and N04 archive."
                 if live_compute_hardware_verified
-                else "Contract/routing/manifest/stripping verifier passed; real GPU Compute execution remains UNVERIFIED until hardware capture is supplied."
+                else "Contract checks passed. A reviewed, artifact-bound game capture is still required."
             )
         ),
     }
@@ -154,6 +172,9 @@ def main() -> int:
     parser.add_argument("--spine-enabled", action="store_true")
     parser.add_argument("--compute-enabled", action="store_true")
     parser.add_argument("--v01-evidence", type=Path, default=None)
+    parser.add_argument("--v01-archive", type=Path)
+    parser.add_argument("--v01-reviewed-sha256")
+    parser.add_argument("--v01-game-manifest", type=Path)
     args = parser.parse_args()
 
     report = run_verification(args)

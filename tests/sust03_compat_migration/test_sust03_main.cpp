@@ -1372,6 +1372,10 @@ bool BuildStateSchemaVariant(AllocatorContext alloc, StateSchema& out, bool v2, 
         }
     } else if (v2) {
         /* Place new field combo BEFORE renamed total_score to prove matching uses stableFieldId only */
+        info.tombstoneFieldIds = Array<uint64_t>(alloc);
+        if (!info.tombstoneFieldIds.Reserve(1) || !info.tombstoneFieldIds.TryPushBack(kSustLegacyField)) {
+            return false;
+        }
         if (!AddPropHelper(db, info, kSustComboField, "combo", VariantType::Int64, Variant::FromInt64(1), saveObs) ||
             !AddPropHelper(db, info, kSustScoreField, "total_score", VariantType::Int64, Variant::FromInt64(0),
                            saveObs) ||

@@ -1,5 +1,6 @@
 #include "resources/descriptors.hpp"
 
+#include <cmath>
 #include <string.h>
 #include <utility>
 
@@ -231,6 +232,17 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
     }
     if (desc.sampleCount > 1 && mipLevels > 1) {
         return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "multisampled texture must have one mip level", 24));
+    }
+    if (desc.hasOptimizedClearColor) {
+        const ColorF& color = desc.optimizedClearColor;
+        if (!HasUsage(desc.usage, TextureUsage::ColorAttachment) ||
+            HasUsage(desc.usage, TextureUsage::DepthStencilAttachment) ||
+            !IsColorFormat(desc.format) || !caps.renderAttachment ||
+            !std::isfinite(color.r) || !std::isfinite(color.g) ||
+            !std::isfinite(color.b) || !std::isfinite(color.a)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(
+                ErrorCode::InvalidArgument, "RHI.TextureDesc", "invalid optimized clear color or usage", 25));
+        }
     }
     NormalizedTextureDesc normalized;
     normalized.dimension = desc.dimension;

@@ -18,6 +18,10 @@
 #include "sequence/span.hpp"
 #include "text/string_view.hpp"
 
+namespace nova::presentation::contract {
+struct PresentationHandle;
+}
+
 namespace nova::runtime2d::presentation {
 
 struct PresentationMountOptions {
@@ -41,7 +45,23 @@ struct UiSlotMountDesc {
     bool interactive = true;            // true => accepts pointer hit-testing
     float sourceWidth = 128.0f;
     float sourceHeight = 128.0f;
+    bool spineActor = false; // Borrow a world pose, sourceInstanceId is the full EntityHandle::raw.
 };
+
+// Script image slots own a dedicated document and source. Open a window
+// containing one matching <nova-view> before mounting, then pass this lease
+// to pres_ui_bind_image / pres_ui_unbind. Close the document before remount.
+struct UiScriptImageLease {
+    uint64_t windowLeaseId = 0u;
+    uint64_t slotKey = 0u;
+    uint32_t bindingGeneration = 0u;
+};
+
+[[nodiscard]] Result<UiScriptImageLease> MountRuntimeUiImageSlot(
+    Runtime2DApp& app, uint32_t documentSlot, StringView windowId, uint64_t slotKey,
+    const UiSlotMountDesc& slot) noexcept;
+[[nodiscard]] bool RuntimeUiImageWasDrawn(const Runtime2DApp& app, UiScriptImageLease lease,
+                                           uint64_t textureGuid) noexcept;
 
 struct UiSlotAsyncTicketHandle {
     uint64_t sessionId = 0u;
@@ -78,6 +98,7 @@ struct RuntimePresentationTelemetry {
     uint64_t rolledBackPresentationBatches = 0u;
     uint64_t logicFingerprint = 0u;
     uint32_t activeReceipts = 0u;
+    uint64_t receiptOverflowRejected = 0u;
 
     // Live common-subset runtime pools (P04/P10/P12/P13/P14/P20/P22/TD-019)
     uint32_t presentationSceneNodeCount = 0u;
@@ -88,6 +109,7 @@ struct RuntimePresentationTelemetry {
     uint32_t extractedCpuVfxQuads = 0u;
     uint32_t activeSpriteDraws = 0u;
     uint32_t extractedSpriteSegments = 0u;
+    uint32_t extractedSpriteItems = 0u;
     uint32_t activeLogicalRenderTextures = 0u;
     uint32_t renderTextureDeviceEpoch = 0u;
 
@@ -114,6 +136,16 @@ struct RuntimePresentationTelemetry {
     uint8_t defaultEffectExecutionMode = 0u;
     uint32_t computeRoutedEffects = 0u;
     uint32_t computeRejectedForceGpuCount = 0u;
+    uint32_t extractedCpuVfxTrails = 0u;
+    uint32_t extractedComputeVfxImages = 0u;
+    uint64_t acceptedVfxLocalSteps = 0u;
+    uint64_t pendingVfxLocalSteps = 0u;
+    uint64_t rejectedVfxAdvances = 0u;
+    uint32_t spineWorldDraws = 0u;
+    uint64_t spinePoseEvaluations = 0u;
+    ErrorCode lastVfxAdvanceError = ErrorCode::Ok;
+    // Subset of acceptedVfxLocalSteps drained from existing debt after rejecting a new sample.
+    uint64_t backlogOnlyVfxLocalSteps = 0u;
 };
 
 // Explicitly initializes the lazy live presentation bundle on a Runtime2DApp instance.
@@ -160,6 +192,10 @@ void NotifyRuntimePresentationGpuFenceCompleted(Runtime2DApp& app, uint64_t comp
 // Synchronizes presentation pools on explicit device-lost / RebindDevice recovery.
 void NotifyRuntimePresentationDeviceLost(Runtime2DApp& app) noexcept;
 [[nodiscard]] Result<void> RecoverRuntimePresentationAfterRebind(Runtime2DApp& app) noexcept;
+
+// Returns the last committed emitter anchor. Never samples another pose or advances an effect.
+[[nodiscard]] Result<Vec2> QueryRuntimeVfxAnchor(
+    const Runtime2DApp& app, const ::nova::presentation::contract::PresentationHandle& handle) noexcept;
 
 // Queries live presentation runtime counters and diagnostics.
 [[nodiscard]] RuntimePresentationTelemetry QueryRuntimePresentationTelemetry(const Runtime2DApp& app) noexcept;

@@ -5,6 +5,13 @@
   "buildIdentity": "nova-m4-authoring-fixture-v1",
   "simulationMode": "script-driven",
   "entryScript": "scripts/runtime.das",
+  "locales": {
+    "en-US": "locales/en-US.csv",
+    "zh-Hans": "locales/zh-CN.csv"
+  },
+  "runtime2d": {
+    "initialLocale": "en-US"
+  },
   "requiredProjectFiles": [
     "scripts/runtime.das",
     "scripts/game.das",

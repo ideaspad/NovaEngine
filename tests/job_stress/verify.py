@@ -21,6 +21,12 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_job_stress"
 
 ALLOWED_ANGLE_HEADERS = {
@@ -255,7 +261,8 @@ def build_target(out: Path, env: dict, name: str, sanitizer: str = "", use_cmake
         if sanitizer:
             cfg_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
         run_cmd(out, env, f"{name}_configure", *cfg_cmd)
-        run_cmd(out, env, f"{name}_build", "cmake", "--build", bdir, "--target", "nova_job_stress", "-j", "4")
+        run_cmd(out, env, f"{name}_build", "cmake", "--build", bdir, "--target", "nova_job_stress",
+                "-j", env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "4")
 
         # Verify direct links: nova_job_stress -> nova_jobs -> nova_foundation.
         links = [ln.strip() for ln in (bdir / "links.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -316,7 +323,7 @@ def build_target(out: Path, env: dict, name: str, sanitizer: str = "", use_cmake
 
     # Verify link map has zero forbidden engine/platform/GUI dependencies.
     map_text = (bdir / "nova_job_stress.map").read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     require(
         hit is None,
         f"[{name}] forbidden dependency in link map: "

@@ -1,14 +1,26 @@
 #include "ios_host.hpp"
 
 #include <math.h>
+#include <time.h>
 #include <utility>
 
 #include "core_text.hpp"
+#include "hardware_input.hpp"
 #include "device/device_factory.hpp"
 #include "metal_device.hpp"
 #include "runtime_app.hpp"
+#include "resize_retry.hpp"
+#include "text_input.hpp"
+#ifdef NOVA_IOS_BURST
+#include "live_vfx.hpp"
+#include "live_vfx_program.hpp"
+#endif
 #ifdef NOVA_NATIVE_PACKAGE
 #include "native_package.hpp"
+#include "package_mount.hpp"
+#endif
+#ifdef NOVA_IOS_ARENA_TICK
+#include "device/arena_tick.hpp"
 #endif
 
 #import <Metal/Metal.h>
@@ -17,6 +29,53 @@
 
 namespace nova::ios_host {
 namespace {
+
+#ifdef NOVA_IOS_BURST
+#include "ios_burst.inc"
+
+#ifdef NOVA_IOS_BURST_QA
+// Test caller only. Exercise the same callback, PSOs, submission and readback
+// used by the package. No synchronous capture occurs in a shipping game.
+[[nodiscard]] bool CheckBurst(rhi::MetalDevice& device, AllocatorContext allocator, bool indirect) {
+    BurstBackend<rhi::MetalDevice> provider;
+    const auto hooks = provider.Bind(device, allocator, indirect);
+    runtime2d::LiveVfxDispatch req{1, 1, 1, 30, 1, 1, 65, 60, 60, 16, 0, 16, 8, 6, 0, 8};
+    if (!hooks.prepare(hooks.context, req)) return false;
+    const auto verify = [&](uint32_t left, uint32_t right, uint32_t top, uint32_t bottom) {
+        uint8_t pixels[16 * 16 * 4]{};
+        const auto image = hooks.dispatchDraw(hooks.context, req);
+        if (!image || !device.Readback(image.Value().texture, {pixels, sizeof(pixels)})) return false;
+        for (uint32_t y = 0; y < 16; ++y) {
+            for (uint32_t x = 0; x < 16; ++x) {
+                const bool covered = x >= left && x < right && y >= top && y < bottom;
+                for (uint32_t ch = 0; ch < 4; ++ch) {
+                    if (pixels[4 * (y * 16 + x) + ch] != (covered ? 255 : 0)) return false;
+                }
+            }
+        }
+        return true;
+    };
+    // Clamp speed to 8px/s, advance by half a second. Center is (8,12).
+    const bool moving = verify(4, 12, 9, 15);
+    req.step = req.lifetimeSteps;
+    const bool drained = moving && verify(0, 0, 0, 0);
+    hooks.retire(hooks.context, req.instanceId, req.playGeneration);
+    if (!drained || !hooks.supportsTimedTrail) return false;
+    // At one pixel per step, every second point is accepted. The fourth
+    // insertion wraps the 3-slot ring. Death at step 10 preserves the tail.
+    req = {1, 1, 1, 1, 1, 2, 1, 8, 60, 16, 60, 0, 1, 1, 0, 0, 2, 3, 8, 2, 2, true};
+    if (!hooks.prepare(hooks.context, req)) return false;
+    const auto strip = [&](uint32_t step, uint32_t left, uint32_t right) {
+        req.step = step;
+        return verify(left, right, 7, 9);
+    };
+    const bool history = strip(1, 0, 0) && strip(8, 10, 14) && strip(10, 10, 14) &&
+                         strip(12, 12, 14) && strip(14, 0, 0) && strip(6, 8, 12);
+    hooks.retire(hooks.context, req.instanceId, req.playGeneration);
+    return provider.Reset() && history && device.WaitIdle().IsOk();
+}
+#endif
+#endif
 
 LifecycleHook lifecycle = nullptr;
 
@@ -98,7 +157,10 @@ public:
         m_lastTime = 0;
         surface.active = !value && surface.metrics.width && surface.metrics.height;
         if (app.IsInitialized()) {
-            if (app.SetSuspendReason(runtime2d::HostSuspendReason::HostSuspend, value, Now()).IsErr()) {
+            const auto result = app.SetSuspendReason(runtime2d::HostSuspendReason::HostSuspend, value, Now());
+            // PAL retries a failed release on the next lifecycle notification.
+            // Keep the host blocked until resume. A failed resume remains fatal.
+            if (result.IsErr() && !app.CanDeferInputRelease(value, result)) {
                 m_failed = true;
             }
             if (value) {
@@ -171,7 +233,8 @@ public:
         if (changed || !m_device || m_resetSurface) {
             m_waitingForDisplay = false;
             m_visibleFrame = false;
-            const bool rotated = surface.metrics.orientation != next.orientation;
+            const Metrics previous = surface.metrics;
+            const bool rotated = previous.orientation != next.orientation;
             surface.metrics = next;
             m_layer = layer;
             layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -190,8 +253,18 @@ public:
                 m_image = {};
                 const auto result = m_device->ReconfigureSwapchain(m_chain, next.width, next.height);
                 if (result.IsErr()) {
+                    // DropImage already invalidated the drawable. Do not acquire, deliver input or
+                    // advance simulation until Poll/Collect has freed enough retirement slots.
+                    if (m_resizeRetry.WaitForDrain(*m_device.Get(), m_imageCount, result.Code(), time)) {
+                        surface.metrics = previous;
+                        m_resetSurface = true;
+                        m_redraw = true;
+                        m_lastTime = 0;
+                        return true;
+                    }
                     return Handle(result.GetError());
                 }
+                m_resizeRetry.Reset();
             }
             // Runtime2D currently uses one width for both its viewport and input. Express all
             // coordinates in drawable pixels and apply the UIKit point scale exactly once.
@@ -281,11 +354,17 @@ private:
     CAMetalLayer* __strong m_layer = nil;
     rhi::MetalDiagnostics m_diagnostics{};
     Unique<rhi::MetalDevice> m_device;
+#ifdef NOVA_IOS_BURST
+    BurstBackend<rhi::MetalDevice> m_bursts;
+    bool m_burstReady = false;
+#endif
     rhi::SwapchainHandle m_chain{};
     rhi::SwapchainImage m_image{};
     double m_lastTime = 0;
     uint64_t m_lostTick = 0;
     uint32_t m_attempts = 0;
+    uint32_t m_imageCount = 0;
+    ResizeRetry m_resizeRetry;
     bool m_resetSurface = false;
     bool m_redraw = false;
     bool m_recovering = false;
@@ -322,14 +401,38 @@ private:
 
     void CloseDevice() {
         if (m_device) {
+#ifdef NOVA_IOS_BURST
+            if (m_burstReady && app.IsInitialized()) {
+                const auto cleared = app.SetPresentationVfxBackend({});
+                if (!cleared) m_failed = true;
+            }
+            const bool detached = m_bursts.Reset();
+            m_burstReady = false;
+#endif
             if (m_chain.IsValid()) {
                 (void)m_device->DestroySwapchain(m_chain);
             }
             m_device.Reset();
+#ifdef NOVA_IOS_BURST
+            if (!detached) m_bursts.OnDeviceDestroyed();
+#endif
         }
+        m_resizeRetry.Reset();
+        m_imageCount = 0;
         m_chain = {};
         m_image = {};
         m_layer = nil;
+    }
+
+    Result<void> BindPresentation() noexcept {
+#ifdef NOVA_IOS_BURST
+        if (m_burstReady) {
+            const auto hooks = m_bursts.Bind(*m_device.Get(), m_heap.Context(), NOVA_IOS_BURST_INDIRECT != 0);
+            if (!hooks.IsBound()) return Error{ErrorCode::InvalidState, "iOS.Burst", "previous device still bound"};
+            return app.SetPresentationVfxBackend(hooks);
+        }
+#endif
+        return {};
     }
 
     bool Open() {
@@ -366,6 +469,27 @@ private:
             return false;
         }
         m_device = std::move(created.Value());
+#ifdef NOVA_IOS_BURST
+        const auto configured = ConfigureBurst(*m_device.Get(), allocator, {kBurstBundle, sizeof(kBurstBundle)},
+                                               kBurstMinimum, kBurstMsl, NOVA_IOS_BURST_INDIRECT != 0);
+        if (!configured) {
+            const auto code = configured.GetError().code;
+            NSLog(@"Nova iOS Metal burst unavailable code=%u", static_cast<unsigned>(code));
+            if (NOVA_IOS_BURST_REQUIRED || code != ErrorCode::UnsupportedPlatform) return false;
+        }
+        m_burstReady = configured.IsOk();
+#ifdef NOVA_IOS_BURST_QA
+        if ([NSProcessInfo.processInfo.arguments containsObject:@"-NovaQABurst"]) {
+            if (!m_burstReady || !CheckBurst(*m_device.Get(), allocator, false) ||
+                !CheckBurst(*m_device.Get(), allocator, true) || m_diagnostics.computeDispatches != 16 ||
+                m_diagnostics.directDraws != 8 || m_diagnostics.indirectDraws != 8) {
+                NSLog(@"Nova iOS burst pixel check failed");
+                return false;
+            }
+            NSLog(@"Nova iOS burst pixel PASS build=%@ items=65 timed=6 dispatch=16 direct=8 indirect=8", build);
+        }
+#endif
+#endif
         rhi::SwapchainDesc chain{};
         chain.surface = &surface;
         chain.width = surface.metrics.width;
@@ -376,8 +500,9 @@ private:
             return false;
         }
         m_chain = swapchain.Value();
+        m_imageCount = chain.imageCount;
         if (m_recovering) {
-            return app.RebindDevice(m_device.Get()).IsOk();
+            return app.RebindDevice(m_device.Get()).IsOk() && BindPresentation().IsOk();
         }
         auto config = MakeUnique<runtime2d::ProjectConfig>(allocator);
         if (!config) {
@@ -392,11 +517,25 @@ private:
         config->colorFormat = chain.format;
         config->createOffscreenTarget = false;
         config->sessionId = Now();
+        config->monotonicClockNs = [](void*) noexcept -> uint64_t {
+            timespec sample{};
+            if (clock_gettime(CLOCK_MONOTONIC, &sample) != 0) return 0;
+            return static_cast<uint64_t>(sample.tv_sec) * 1000000000ULL + static_cast<uint64_t>(sample.tv_nsec);
+        };
+        auto bind = [this]() noexcept { return BindPresentation(); };
+        using Mount = InitialMount<runtime2d::Runtime2DApp, decltype(bind)>;
+        Mount mount{app, bind, native::Ready, native::PackageError};
         m_prepared = true;
-        if (native::Prepare(*config) && app.Initialize(*config).IsOk() && native::Ready(app)) {
+        const auto started = native::Prepare(*config)
+            ? app.InitializeWithPackage(*config, Mount::Apply, &mount)
+            : Result<void>::Failure(mount.Failure("native package preparation failed"));
+        if (started) {
             Notify(Lifecycle::Boot);
             return true;
         }
+        const auto error = started.GetError();
+        NSLog(@"Nova iOS initialization rejected code=%u position=%u", static_cast<unsigned>(error.code),
+              error.position);
         Stop();
 #else
         NSLog(@"Nova iOS shell requires a static native package");
@@ -417,14 +556,29 @@ private:
 }
 @end
 
-@interface NovaTextInput : UITextField
+@interface NovaTextInput : UITextField <UITextFieldDelegate>
 @property(nonatomic, assign) nova::ios_host::Session* session;
-- (void)cancelComposition;
+- (void)bindGeneration:(uint64_t)generation;
+- (BOOL)matchesGeneration:(uint64_t)generation;
+- (void)detachEditor;
 @end
 
 @implementation NovaTextInput {
-    BOOL _composing;
+    nova::ios_host::TextInputLease _lease;
     BOOL _resetting;
+}
+
+- (void)bindGeneration:(uint64_t)generation {
+    _lease.generation = generation;
+    self.delegate = self;
+}
+
+- (BOOL)matchesGeneration:(uint64_t)generation {
+    return _lease.Matches(generation);
+}
+
+- (BOOL)currentTarget {
+    return _session && _session->CanInput() && _lease.Matches(_session->app.TextInputGeneration());
 }
 
 // RmlUi draws the actual control. UIKit only supplies the keyboard and
@@ -446,9 +600,10 @@ private:
 }
 
 - (void)deleteBackward {
-    if (self.hasText || self.markedTextRange) {
+    if (![self currentTarget]) return;
+    if (self.hasText || self.markedTextRange || _lease.correcting) {
         [super deleteBackward];
-    } else if (_session && _session->CanInput()) {
+    } else {
         constexpr uint32_t key = static_cast<uint32_t>(nova::input::PhysicalKey::Backspace);
         if (_session->app.FeedKey(key, true).IsOk()) {
             (void)_session->app.FeedKey(key, false);
@@ -456,48 +611,95 @@ private:
     }
 }
 
-- (void)changed {
-    if (_resetting) {
-        return;
+- (void)resetNative {
+    _resetting = YES;
+    self.text = @"";
+    if (self.inputAccessoryView) {
+        self.inputAccessoryView = nil;
+        [self reloadInputViews];
     }
-    if (!_session || !_session->CanInput() || !_session->app.WantsTextInput()) {
-        [self cancelComposition];
+    _resetting = NO;
+}
+
+- (void)detachEditor {
+    auto* session = _session;
+    _session = nullptr;
+    self.delegate = nil;
+    if (session && session->app.IsInitialized()) _lease.Cancel(session->app);
+    _lease = {};
+    [self resetNative];
+}
+
+- (void)discardPending {
+    // Reopen a new native field next frame. A late UIKit completion for the
+    // canceled draft can arrive even when the same game control keeps focus.
+    [self detachEditor];
+}
+
+// RmlUi owns the actual text control. Do not expose rejected characters (the
+// target may be a password) or retry each frame against a full destination.
+- (void)offerCorrection {
+    if (self.inputAccessoryView) return;
+    UIToolbar* bar = [UIToolbar new];
+    [bar sizeToFit];
+    bar.items = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
+                                                     target:self action:@selector(discardPending)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+                                                     target:nil action:nil],
+        [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"exclamationmark.triangle"]
+                                         style:UIBarButtonItemStylePlain target:nil action:nil],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace
+                                                     target:nil action:nil],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                     target:self action:@selector(retryPending)]
+    ];
+    _resetting = YES;
+    self.inputAccessoryView = bar;
+    [self reloadInputViews];
+    _resetting = NO;
+}
+
+- (void)submitRetry:(BOOL)retry {
+    using nova::ios_host::NativeEdit;
+    if (_resetting || !_session) return;
+    if (![self currentTarget]) {
+        [self detachEditor];
         return;
     }
     NSString* text = self.text ?: @"";
-    const nova::StringView utf8(text.UTF8String, [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
-    if (self.markedTextRange) {
-        const auto sent = _session->app.ImeSetComposition(utf8);
-        if (sent.IsErr()) {
-            NSLog(@"Nova iOS preedit rejected %u", static_cast<unsigned>(sent.GetError().code));
-            [self cancelComposition];
-            return;
-        }
-        _composing = YES;
+    const char* bytes = text.UTF8String;
+    if (!bytes && text.length) {
+        _lease.correcting = true;
+        if (self.markedTextRange) _lease.composing = true;
+        [self offerCorrection];
         return;
     }
-    if (text.length) {
-        const auto sent = _composing ? _session->app.ImeCommitComposition(utf8) : _session->app.FeedTextInput(utf8);
-        if (sent.IsErr()) {
-            NSLog(@"Nova iOS text input rejected %u", static_cast<unsigned>(sent.GetError().code));
-            [self cancelComposition];
-            return;
-        }
-    } else if (_composing) {
-        (void)_session->app.ImeCancelComposition();
+    const nova::StringView utf8(bytes, [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+    const auto result = _lease.Apply(_session->app, utf8, self.markedTextRange != nil, retry);
+    switch (result.action) {
+        case NativeEdit::Accepted: [self resetNative]; break;
+        case NativeEdit::Marked: break;
+        case NativeEdit::Correct: [self offerCorrection]; break;
+        case NativeEdit::Retire: [self detachEditor]; break;
     }
-    _composing = NO;
-    self.text = @"";
+    if (result.code != nova::ErrorCode::Ok) {
+        NSLog(@"Nova iOS text input rejected %u", static_cast<unsigned>(result.code));
+    }
 }
 
-- (void)cancelComposition {
-    _resetting = YES;
-    if (_composing && _session && _session->app.IsInitialized()) {
-        (void)_session->app.ImeCancelComposition();
-    }
-    _composing = NO;
-    self.text = @"";
-    _resetting = NO;
+- (void)changed {
+    [self submitRetry:NO];
+}
+
+- (void)retryPending {
+    if (_lease.correcting) [self submitRetry:YES];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField*)textField {
+    (void)textField;
+    [self retryPending];
+    return NO;
 }
 @end
 
@@ -510,17 +712,145 @@ private:
     nova::ios_host::Session _session;
     CADisplayLink* _link;
     NovaTextInput* _editor;
-    __weak UITouch* _touches[10];
+    __weak UITouch* _touches[nova::ios_host::HardwareInput::kTouchSlots];
+    __weak UITouch* _mouse;
+    nova::ios_host::HardwareInput _hardware;
+    bool _scrolling;
 }
 
 - (void)loadView {
     self.view = [[NovaMetalView alloc] initWithFrame:CGRectZero];
     self.view.multipleTouchEnabled = YES;
+    UIHoverGestureRecognizer* hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
+    hover.cancelsTouchesInView = NO;
+    [self.view addGestureRecognizer:hover];
+    UIPanGestureRecognizer* wheel = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scrollWheel:)];
+    wheel.allowedTouchTypes = @[];
+    wheel.allowedScrollTypesMask = UIScrollTypeMaskAll;
+    wheel.cancelsTouchesInView = NO;
+    [self.view addGestureRecognizer:wheel];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidResignKey:)
+                                               name:UIWindowDidResignKeyNotification object:nil];
+}
+
+- (BOOL)canBecomeFirstResponder {
+    return YES;
+}
+
+- (void)windowDidResignKey:(NSNotification*)note {
+    if (note.object == self.view.window) [self cancelTouches];
+}
+
+// Leave unknown presses and all native text editing in UIKit's responder chain.
+- (NSSet<UIPress*>*)routeKeys:(NSSet<UIPress*>*)presses phase:(nova::ios_host::HardwareInput::Phase)phase {
+    if (!_session.CanInput() || !self.view.window.isKeyWindow || _editor || _session.app.TextInputGeneration()) {
+        return presses;
+    }
+    NSMutableSet<UIPress*>* fallback = nil;
+    for (UIPress* press in presses) {
+        UIKey* key = press.key;
+        const UIKeyModifierFlags flags = key.modifierFlags;
+        uint32_t mods = nova::input::kModNone;
+        if (flags & UIKeyModifierShift) mods |= nova::input::kModShift;
+        if (flags & UIKeyModifierControl) mods |= nova::input::kModCtrl;
+        if (flags & UIKeyModifierAlternate) mods |= nova::input::kModAlt;
+        if (flags & UIKeyModifierCommand) mods |= nova::input::kModMeta;
+        if (flags & UIKeyModifierAlphaShift) mods |= nova::input::kModCapsLock;
+        if (!key || !_hardware.Key(_session.app, static_cast<uint32_t>(key.keyCode), phase, mods,
+                                    nova::ios_host::Now())) {
+            if (!fallback) fallback = [NSMutableSet set];
+            [fallback addObject:press];
+        }
+    }
+    return fallback;
+}
+
+- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+    NSSet<UIPress*>* rest = [self routeKeys:presses phase:nova::ios_host::HardwareInput::Phase::Begin];
+    if (rest.count) [super pressesBegan:rest withEvent:event];
+}
+
+- (void)pressesChanged:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+    NSSet<UIPress*>* rest = [self routeKeys:presses phase:nova::ios_host::HardwareInput::Phase::Change];
+    if (rest.count) [super pressesChanged:rest withEvent:event];
+}
+
+- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+    NSSet<UIPress*>* rest = [self routeKeys:presses phase:nova::ios_host::HardwareInput::Phase::End];
+    if (rest.count) [super pressesEnded:rest withEvent:event];
+}
+
+- (void)pressesCancelled:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
+    NSSet<UIPress*>* rest = [self routeKeys:presses phase:nova::ios_host::HardwareInput::Phase::End];
+    if (rest.count) [super pressesCancelled:rest withEvent:event];
+}
+
+- (void)hover:(UIHoverGestureRecognizer*)gesture {
+    if (!_session.CanInput() || !self.view.window.isKeyWindow || _mouse ||
+        (gesture.state != UIGestureRecognizerStateBegan && gesture.state != UIGestureRecognizerStateChanged)) {
+        return;
+    }
+    const CGPoint p = [gesture locationInView:self.view];
+    const CGFloat scale = _session.surface.metrics.scale;
+    (void)_session.app.FeedPointerMove(static_cast<float>(p.x * scale), static_cast<float>(p.y * scale),
+                                       1u, nova::ios_host::Now());
+}
+
+- (void)scrollWheel:(UIPanGestureRecognizer*)gesture {
+    const CGPoint delta = [gesture translationInView:self.view];
+    [gesture setTranslation:CGPointZero inView:self.view];
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        _scrolling = _session.CanInput() && self.view.window.isKeyWindow;
+    }
+    const bool deliver = _scrolling && _session.CanInput() && self.view.window.isKeyWindow;
+    if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled ||
+        gesture.state == UIGestureRecognizerStateFailed) _scrolling = false;
+    if (!deliver || gesture.state == UIGestureRecognizerStateCancelled ||
+        gesture.state == UIGestureRecognizerStateFailed || (!delta.x && !delta.y)) return;
+    const CGPoint p = [gesture locationInView:self.view];
+    const CGFloat scale = _session.surface.metrics.scale;
+    // Pan translates content. FeedWheel takes the change in scroll offset.
+    (void)_session.app.FeedWheel(static_cast<float>(-delta.x), static_cast<float>(-delta.y),
+                                 static_cast<float>(p.x * scale), static_cast<float>(p.y * scale),
+                                 nova::ios_host::Now());
+}
+
+- (void)sendMouse:(UITouch*)touch event:(UIEvent*)event kind:(nova::input::EventKind)kind {
+    using Kind = nova::input::EventKind;
+    if (!self.view.window.isKeyWindow) return;
+    const CGPoint point = [touch locationInView:self.view];
+    const CGFloat scale = _session.surface.metrics.scale;
+    const float x = static_cast<float>(point.x * scale);
+    const float y = static_cast<float>(point.y * scale);
+    const uint64_t now = nova::ios_host::Now();
+    if (kind == Kind::Down) {
+        if (_hardware.BeginMouse(_session.app, static_cast<uint32_t>(event.buttonMask), x, y, now)) {
+            _mouse = touch;
+        }
+    } else if (_mouse == touch) {
+        if (kind == Kind::TouchMove) {
+            (void)_session.app.FeedPointerMove(x, y, 1u, now);
+        } else {
+            _mouse = nil;
+            _hardware.EndMouse(_session.app, kind == Kind::Cancel, x, y, now);
+        }
+    }
+}
+
+- (void)removeEditor {
+    [_editor detachEditor];
+    [_editor resignFirstResponder];
+    [_editor removeFromSuperview];
+    _editor = nil;
+}
+
+- (void)openEditor:(uint64_t)generation {
     _editor = [[NovaTextInput alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
     _editor.textColor = UIColor.clearColor;
     _editor.tintColor = UIColor.clearColor;
     _editor.backgroundColor = UIColor.clearColor;
     _editor.session = &_session;
+    [_editor bindGeneration:generation];
     _editor.autocorrectionType = UITextAutocorrectionTypeNo;
     [_editor addTarget:_editor action:@selector(changed) forControlEvents:UIControlEventEditingChanged];
     [self.view addSubview:_editor];
@@ -535,10 +865,17 @@ private:
 }
 
 - (void)cancelTouches {
-    for (uint32_t i = 0; i < 10; ++i) {
-        if (_touches[i] && _session.app.IsInitialized() && !_session.app.IsDeviceLost()) {
-            (void)_session.app.FeedTouch(nova::input::EventKind::Cancel, 0, 0, i + 1u, nova::ios_host::Now());
-        }
+    _scrolling = false;
+    _mouse = nil;
+    if (_session.app.IsInitialized() && !_session.app.IsDeviceLost()) {
+        const uint64_t now = nova::ios_host::Now();
+        _hardware.ReleaseKeys(_session.app, now);
+        _hardware.EndMouse(_session.app, true, 0, 0, now);
+    } else {
+        _hardware = {};
+    }
+    for (uint32_t i = 0; i < nova::ios_host::HardwareInput::kTouchSlots; ++i) {
+        _hardware.Touch(_session.app, i, nova::input::EventKind::Cancel, 0, 0, nova::ios_host::Now());
         _touches[i] = nil;
     }
 }
@@ -553,6 +890,7 @@ private:
 
 - (void)frame:(CADisplayLink*)link {
     @autoreleasepool {
+        if (_session.CanInput()) _hardware.Retry(_session.app, nova::ios_host::Now());
         if (!_session.Frame(self.view, link.timestamp)) {
             NSLog(@"Nova stopped after an unrecoverable iOS frame or package error");
             [self stop];
@@ -561,22 +899,28 @@ private:
         if (!_session.CanInput()) {
             [self cancelTouches];
         }
-        const bool wantsInput = _session.CanInput() && _session.app.WantsTextInput();
-        if (wantsInput) {
-            float x, y, height;
-            if (_session.app.QueryTextCaret(x, y, height) && isfinite(x) && isfinite(y) && isfinite(height)) {
-                const CGFloat scale = _session.surface.metrics.scale;
-                const CGRect caret = CGRectMake(x / scale, y / scale, 1, height / scale);
-                if (!CGRectEqualToRect(_editor.frame, caret)) {
-                    _editor.frame = caret;
-                }
+#ifdef NOVA_IOS_ARENA_TICK
+        if (_session.CanInput()) nova::native::TickArena(_session.app, link.timestamp);
+#endif
+        const uint64_t generation = _session.CanInput() ? _session.app.TextInputGeneration() : 0;
+        if (_editor && ![_editor matchesGeneration:generation]) [self removeEditor];
+        if (generation) {
+            if (!_editor) {
+                _hardware.ReleaseKeys(_session.app, nova::ios_host::Now());
+                [self openEditor:generation];
             }
-        }
-        if (wantsInput && !_editor.isFirstResponder) {
-            [_editor becomeFirstResponder];
-        } else if (!wantsInput && _editor.isFirstResponder) {
-            [_editor cancelComposition];
-            [_editor resignFirstResponder];
+            float x = 0, y = 0, height = 0;
+            const bool available = _session.app.QueryTextCaret(x, y, height);
+            const CGSize bounds = self.view.bounds.size;
+            const auto anchor = nova::ios_host::NativeCaret(available, x, y, height, _session.surface.metrics.scale,
+                                                            bounds.width, bounds.height);
+            const CGRect caret = CGRectMake(anchor.x, anchor.y, 1, anchor.height);
+            if (!CGRectEqualToRect(_editor.frame, caret)) {
+                _editor.frame = caret;
+            }
+            if (!_editor.isFirstResponder) [_editor becomeFirstResponder];
+        } else if (_session.CanInput() && !self.isFirstResponder && self.view.window.isKeyWindow) {
+            [self becomeFirstResponder];
         }
     }
 }
@@ -584,20 +928,20 @@ private:
 - (void)stop {
     [_link invalidate];
     _link = nil;
-    [_editor cancelComposition];
-    _editor.session = nullptr;
-    [_editor resignFirstResponder];
+    [self removeEditor];
+    [self cancelTouches];
     _session.Stop();
 }
 
 - (void)suspend:(BOOL)pause {
     _link.paused = pause;
     if (pause) {
-        [_editor cancelComposition];
-        [_editor resignFirstResponder];
+        [self removeEditor];
         [self cancelTouches];
     }
     _session.Suspend(pause);
+    // The PAL release barrier now owns any deferred work.
+    if (pause) _hardware = {};
 }
 
 - (void)didReceiveMemoryWarning {
@@ -606,41 +950,41 @@ private:
     nova::ios_host::Notify(nova::ios_host::Lifecycle::LowMemory);
 }
 
-- (void)sendTouches:(NSSet<UITouch*>*)touches kind:(nova::input::EventKind)kind {
+- (void)sendTouches:(NSSet<UITouch*>*)touches event:(UIEvent*)event kind:(nova::input::EventKind)kind {
     using Kind = nova::input::EventKind;
     if (!_session.CanInput()) {
         return;
     }
     for (UITouch* touch in touches) {
-        for (uint32_t i = 0; i < 10; ++i) {
-            if (kind == Kind::Down ? _touches[i] != nil : _touches[i] != touch) {
+        if (touch.type == UITouchTypeIndirectPointer) {
+            [self sendMouse:touch event:event kind:kind];
+            continue;
+        }
+        for (uint32_t i = 0; i < nova::ios_host::HardwareInput::kTouchSlots; ++i) {
+            if (kind == Kind::Down ? !_hardware.TouchAvailable(i) : _touches[i] != touch) {
                 continue;
             }
             const CGPoint point = [touch locationInView:self.view];
             const CGFloat scale = _session.surface.metrics.scale;
-            const auto sent = _session.app.FeedTouch(kind, static_cast<float>(point.x * scale),
-                static_cast<float>(point.y * scale), i + 1u, static_cast<uint64_t>(touch.timestamp * 1000000.0));
-            _touches[i] = sent.IsOk() && (kind == Kind::Down || kind == Kind::TouchMove) ? touch : nil;
+            const bool keep = _hardware.Touch(_session.app, i, kind, static_cast<float>(point.x * scale),
+                static_cast<float>(point.y * scale), static_cast<uint64_t>(touch.timestamp * 1000000.0));
+            _touches[i] = keep ? touch : nil;
             break;
         }
     }
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
-    [self sendTouches:touches kind:nova::input::EventKind::Down];
+    [self sendTouches:touches event:event kind:nova::input::EventKind::Down];
 }
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
-    [self sendTouches:touches kind:nova::input::EventKind::TouchMove];
+    [self sendTouches:touches event:event kind:nova::input::EventKind::TouchMove];
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
-    [self sendTouches:touches kind:nova::input::EventKind::Up];
+    [self sendTouches:touches event:event kind:nova::input::EventKind::Up];
 }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)event;
-    [self sendTouches:touches kind:nova::input::EventKind::Cancel];
+    [self sendTouches:touches event:event kind:nova::input::EventKind::Cancel];
 }
 @end
 

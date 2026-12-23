@@ -5,6 +5,14 @@
 namespace nova::reload {
 namespace {
 
+constexpr PropertyFlags kBindingCapabilities = PropertyFlags::Save | PropertyFlags::Observe |
+    PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Export |
+    PropertyFlags::Animatable | PropertyFlags::Replicated;
+
+bool LosesCapability(PropertyFlags source, PropertyFlags target) noexcept {
+    return (source & kBindingCapabilities & target) != (source & kBindingCapabilities);
+}
+
 void FailDiag(ReloadDiagnostic* diagnostic, ErrorCode code, ReloadPhase phase, const char* message,
               uint64_t fieldId = 0) noexcept {
     if (diagnostic != nullptr) {
@@ -223,6 +231,10 @@ Result<StateSchema> BuildStateSchemaFromType(AllocatorContext allocator, const C
 
 Result<void> ValidateStateSchemaAgainstClassDB(const ClassDB& db, const StateSchema& schema,
                                                ReloadDiagnostic* diagnostic) noexcept {
+    if (!db.IsFrozen()) {
+        return Result<void>::Failure(
+            FailResult(diagnostic, ErrorCode::InvalidState, ReloadPhase::Prepare, "ClassDB is not frozen"));
+    }
     auto valid = ValidateStateSchema(schema, diagnostic);
     if (!valid) {
         return valid;
@@ -243,6 +255,29 @@ Result<void> ValidateStateSchemaAgainstClassDB(const ClassDB& db, const StateSch
             return Result<void>::Failure(
                 FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Prepare,
                            "candidate state schema dropped ClassDB tombstoneFieldId", tombId));
+        }
+    }
+    // A candidate cannot silently stop exporting an old field or mark a
+    // currently active ID as retired in only one consumer.
+    uint64_t missing = 0;
+    for (size_t i = 0; i < info->properties.Size(); ++i) {
+        const PropertyInfo& prop = *info->properties.TryGet(i);
+        if ((HasFlag(prop.flags, PropertyFlags::Save) || HasFlag(prop.flags, PropertyFlags::Observe)) &&
+            schema.Find(prop.stableFieldId) == nullptr && (missing == 0 || prop.stableFieldId < missing)) {
+            missing = prop.stableFieldId;
+        }
+    }
+    if (missing != 0) {
+        return Result<void>::Failure(
+            FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Prepare,
+                       "candidate missing required ClassDB field", missing));
+    }
+    for (size_t i = 0; i < schema.tombstoneFieldIds.Size(); ++i) {
+        const uint64_t id = schema.tombstoneFieldIds.Data()[i];
+        if (!db.IsTombstoneFieldId(info->typeId, id)) {
+            return Result<void>::Failure(
+                FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Prepare,
+                           "candidate tombstone absent from ClassDB", id));
         }
     }
     for (size_t i = 0; i < schema.fields.Size(); ++i) {
@@ -268,18 +303,49 @@ Result<void> ValidateStateSchemaAgainstClassDB(const ClassDB& db, const StateSch
                                                         prop->variantType, field.variantType,
                                                         prop->exactTypeGuid, field.exactTypeGuid));
         }
-        if (field.flags != PropertyFlags::None) {
-            if (HasFlag(prop->flags, PropertyFlags::Save) && !HasFlag(field.flags, PropertyFlags::Save)) {
+        // These are the two primitive types declared by the script layout
+        // writer. In particular an added field must start with the same value
+        // on both sides of the bridge.
+        if (field.variantType == VariantType::Bool) {
+            bool actual = false, expected = false;
+            if (!field.defaultValue.TryGetBool(actual) || !prop->defaultValue.TryGetBool(expected) ||
+                actual != expected) {
                 return Result<void>::Failure(
                     FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Prepare,
-                               "candidate field lost Save flag", field.stableFieldId));
+                               "boolean default differs from ClassDB", field.stableFieldId));
             }
-            if (HasFlag(prop->flags, PropertyFlags::Observe) && !HasFlag(field.flags, PropertyFlags::Observe)) {
+        } else if (field.variantType == VariantType::Int64) {
+            int64_t actual = 0, expected = 0;
+            if (!field.defaultValue.TryGetInt64(actual) || !prop->defaultValue.TryGetInt64(expected) ||
+                actual != expected) {
                 return Result<void>::Failure(
                     FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Prepare,
-                               "candidate field lost Observe flag", field.stableFieldId));
+                               "integer default differs from ClassDB", field.stableFieldId));
             }
         }
+        // A script describe() without permission metadata borrows the frozen
+        // contract. An explicit declaration must match that same revision.
+        if (field.flags != PropertyFlags::None && field.flags != prop->flags) {
+            return Result<void>::Failure(
+                FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Prepare,
+                           "candidate field flags differ from ClassDB", field.stableFieldId));
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> BindStateSchemaToClassDB(const ClassDB& db, StateSchema& candidate,
+                                      ReloadDiagnostic* diagnostic) noexcept {
+    const auto valid = ValidateStateSchemaAgainstClassDB(db, candidate, diagnostic);
+    if (!valid) {
+        return valid;
+    }
+    // The table is frozen and every lookup was verified above. Carry the
+    // capabilities forward even after the caller releases its ClassDB.
+    const TypeID typeId = db.FindByGuid(candidate.typeGuid)->typeId;
+    for (size_t i = 0; i < candidate.fields.Size(); ++i) {
+        auto& field = candidate.fields.Data()[i];
+        field.flags = db.FindProperty(typeId, field.stableFieldId)->flags;
     }
     return Result<void>::Success();
 }
@@ -436,10 +502,8 @@ void StateInstance::Clear() noexcept {
     m_fields.Clear();
 }
 
-Result<void> MigrateState(AllocatorContext allocator, const StateSchema& sourceSchema,
-                          const StateSchema& targetSchema, const StateInstance& source, StateInstance& output,
-                          MigrationStats& stats, ReloadDiagnostic* diagnostic) noexcept {
-    stats = MigrationStats{};
+Result<void> ValidateStateEvolution(const StateSchema& sourceSchema, const StateSchema& targetSchema,
+                                    ReloadDiagnostic* diagnostic) noexcept {
     auto sourceSchemaValid = ValidateStateSchema(sourceSchema, diagnostic);
     if (!sourceSchemaValid) {
         if (diagnostic != nullptr) {
@@ -472,6 +536,49 @@ Result<void> MigrateState(AllocatorContext allocator, const StateSchema& sourceS
                            "candidate schema dropped tombstoneFieldId", tombId));
         }
     }
+    // Report the lowest affected stable ID, independent of registration order.
+    // Unbound scripts with only local, untyped slots have no reflection contract.
+    const StateField* changed = nullptr;
+    const StateField* replacement = nullptr;
+    for (size_t i = 0; i < sourceSchema.fields.Size(); ++i) {
+        const StateField& old = sourceSchema.fields.Data()[i];
+        const StateField* next = targetSchema.Find(old.stableFieldId);
+        const bool published = old.flags != PropertyFlags::None || old.exactTypeGuid != kInvalidTypeGuid ||
+                               sourceSchema.TombstoneCount() != 0 || targetSchema.TombstoneCount() != 0;
+        const bool incompatible = next != nullptr
+            ? old.variantType != next->variantType || old.exactTypeGuid != next->exactTypeGuid ||
+                  LosesCapability(old.flags, next->flags)
+            : published && !targetSchema.IsTombstone(old.stableFieldId);
+        if (incompatible && (changed == nullptr || old.stableFieldId < changed->stableFieldId)) {
+            changed = &old;
+            replacement = next;
+        }
+    }
+    if (changed == nullptr) {
+        return Result<void>::Success();
+    }
+    if (replacement == nullptr) {
+        return Result<void>::Failure(
+            FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Migration,
+                       "removed field missing tombstoneFieldId", changed->stableFieldId));
+    }
+    if (changed->variantType != replacement->variantType || changed->exactTypeGuid != replacement->exactTypeGuid) {
+        return Result<void>::Failure(FailTypeChange(diagnostic, changed->stableFieldId,
+                                                   changed->variantType, replacement->variantType,
+                                                   changed->exactTypeGuid, replacement->exactTypeGuid));
+    }
+    return Result<void>::Failure(
+        FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Migration,
+                   "field lost binding capability", changed->stableFieldId));
+}
+
+Result<void> MigrateState(AllocatorContext allocator, const StateSchema& sourceSchema,
+                          const StateSchema& targetSchema, const StateInstance& source, StateInstance& output,
+                          MigrationStats& stats, ReloadDiagnostic* diagnostic) noexcept {
+    auto evolution = ValidateStateEvolution(sourceSchema, targetSchema, diagnostic);
+    if (!evolution) {
+        return evolution;
+    }
     auto sourceValid = ValidateStateInstance(sourceSchema, source, diagnostic);
     if (!sourceValid) {
         if (diagnostic != nullptr) {
@@ -494,25 +601,6 @@ Result<void> MigrateState(AllocatorContext allocator, const StateSchema& sourceS
         const StateField& targetField = targetSchema.fields.Data()[i];
         const StateField* oldField = sourceSchema.Find(targetField.stableFieldId);
         if (oldField != nullptr) {
-            if (oldField->variantType != targetField.variantType || oldField->exactTypeGuid != targetField.exactTypeGuid) {
-                return Result<void>::Failure(FailTypeChange(diagnostic, targetField.stableFieldId,
-                                                            oldField->variantType, targetField.variantType,
-                                                            oldField->exactTypeGuid, targetField.exactTypeGuid));
-            }
-            if (oldField->flags != PropertyFlags::None && targetField.flags != PropertyFlags::None) {
-                if (HasFlag(oldField->flags, PropertyFlags::Save) &&
-                    !HasFlag(targetField.flags, PropertyFlags::Save)) {
-                    return Result<void>::Failure(
-                        FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Migration,
-                                   "field lost Save contract flag", targetField.stableFieldId));
-                }
-                if (HasFlag(oldField->flags, PropertyFlags::Observe) &&
-                    !HasFlag(targetField.flags, PropertyFlags::Observe)) {
-                    return Result<void>::Failure(
-                        FailResult(diagnostic, ErrorCode::IncompatibleContent, ReloadPhase::Migration,
-                                   "field lost Observe contract flag", targetField.stableFieldId));
-                }
-            }
             const Variant* oldValue = source.Find(targetField.stableFieldId);
             if (oldValue == nullptr || oldValue->Type() != targetField.variantType) {
                 return Result<void>::Failure(

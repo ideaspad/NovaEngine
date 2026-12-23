@@ -16,11 +16,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path("C:/AA/.temp/NovaEngine/m5_check04")
 DEFAULT_TOOLCHAIN = Path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain")
 
@@ -239,7 +246,7 @@ def build_target(out: Path, env: dict[str, str], name: str) -> Path:
         require(req_flag in flags, f"[{name}] missing compile flag {req_flag}")
 
     map_text = (bdir / "nova_check04_job_gameplay.map").read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     require(
         hit is None,
         f"[{name}] forbidden dependency in link map: "

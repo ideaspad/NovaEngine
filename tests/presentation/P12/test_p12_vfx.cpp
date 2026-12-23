@@ -918,11 +918,191 @@ void TestPlanSelectionExtractionDrainAndRecovery(TestCtx& t) noexcept {
                      heap.CrossContextDeallocationCount() == 0u);
 }
 
+void TestAttachedAnchorTimeline(TestCtx& t) noexcept {
+    ++t.groups;
+    constexpr auto unit = VfxAnchorPath::kStep;
+    VfxAnchorPath backlog(Vec2{});
+    P12_CHECK(t, backlog.Append(8u * unit, {80, 16}).IsOk());
+    P12_CHECK(t, backlog.Sample(2u * unit).x == 20 && backlog.Sample(2u * unit).y == 4);
+    backlog.Consume(4u * unit);
+    P12_CHECK(t, backlog.Pending() == 4u * unit && backlog.Sample(0u).x == 40);
+    P12_CHECK(t, backlog.Append(2u * unit, {80, 80}).IsOk());
+    P12_CHECK(t, backlog.Sample(3u * unit).x == 70 && backlog.Sample(5u * unit).y == 48);
+    backlog.Consume(6u * unit);
+    P12_CHECK(t, backlog.Pending() == 0u && backlog.Sample(0u).y == 80);
+
+    VfxAnchorPath full(Vec2{});
+    for (uint32_t i = 1u; i <= VfxAnchorPath::kMaxSegments; ++i) {
+        P12_CHECK(t, full.Append(unit, {static_cast<float>(i), 0}).IsOk());
+    }
+    P12_CHECK(t, full.Append(1u, {0, 8}).Code() == ErrorCode::OutOfCapacity);
+    P12_CHECK(t, full.Pending() == unit * VfxAnchorPath::kMaxSegments && full.End().y == 0);
+    P12_CHECK(t, full.Append(unit, {0, 8}, unit).IsOk());
+    full.Consume(unit);
+    P12_CHECK(t, full.Sample(0).x == 1 && full.End().y == 8);
+    // The original 64-segment queue stalled at frame 97. Preserve all points
+    // through that case and force the corresponding 128-segment boundary.
+    VfxAnchorPath saturated(Vec2{});
+    for (uint32_t i = 1u; i <= 192u; ++i) {
+        const float y = (i & 1u) ? 1.0f : 0.0f;
+        P12_CHECK(t, saturated.Append(12u * unit, {static_cast<float>(12u * i), y}, 4u * unit).IsOk());
+        saturated.Consume(4u * unit);
+        P12_CHECK(t, saturated.Sample(0u).x == static_cast<float>(4u * i));
+        P12_CHECK(t, saturated.Pending() == i * 8u * unit);
+        if (i == 97u) P12_CHECK(t, saturated.Sample(764u * unit).y == 0 && saturated.End().y == 1);
+    }
+    const auto saved = saturated.Pending();
+    P12_CHECK(t, saved == 1536u * unit && saturated.End().x == 2304);
+    P12_CHECK(t, saturated.Append(UINT64_MAX - saved + 1u, {0, 2}).Code() == ErrorCode::OutOfCapacity);
+    P12_CHECK(t, saturated.Append(unit, {2, 2}, saved + unit + 1u).Code() == ErrorCode::InvalidArgument);
+    P12_CHECK(t, saturated.Pending() == saved && saturated.End().x == 2304);
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const auto before = saturated.Pending();
+        P12_CHECK(t, saturated.Append(12u * unit, {1128, 36}, 4u * unit).Code() == ErrorCode::OutOfCapacity);
+        P12_CHECK(t, saturated.Pending() == before && saturated.End().x == 2304 && saturated.End().y == 0);
+        // Separate backlog-only transaction. Neither rejected endpoint may leak in.
+        saturated.Consume(4u * unit);
+        P12_CHECK(t, saturated.Sample(0u).x == static_cast<float>(772u + i * 4u));
+    }
+    P12_CHECK(t, saturated.Append(2u * unit, {1130, 36}, 4u * unit).IsOk());
+    saturated.Consume(4u * unit);
+    P12_CHECK(t, saturated.Sample(0u).x == 780 && saturated.Sample(0u).y == 1);
+    P12_CHECK(t, saturated.Sample(saturated.Pending() - 14u * unit).y == 1);
+    P12_CHECK(t, saturated.Sample(saturated.Pending() - 2u * unit).y == 0);
+    saturated.Consume(saturated.Pending());
+    P12_CHECK(t, saturated.Pending() == 0u && saturated.Sample(0u).y == 36);
+    VfxAnchorPath dense(Vec2{});
+    for (uint32_t i = 1u; i <= 128u; ++i) {
+        P12_CHECK(t, dense.Append(unit / 256u, {0, static_cast<float>(i)}).IsOk());
+    }
+    P12_CHECK(t, dense.Append(unit / 256u, {2, 255}).Code() == ErrorCode::OutOfCapacity);
+    P12_CHECK(t, dense.Pending() == unit / 2u && dense.End().y == 128);
+    P12_CHECK(t, dense.Append(unit / 2u, {0, 256}, unit).IsOk());
+    P12_CHECK(t, dense.Sample(3u * unit / 4u).y == 192);
+    dense.Consume(unit);
+    P12_CHECK(t, dense.Pending() == 0u && dense.Sample(0u).y == 256);
+
+
+    VfxAnchorPath huge(Vec2{});
+    P12_CHECK(t, huge.Append(UINT64_MAX, {1, 1}).IsOk());
+    P12_CHECK(t, huge.Append(1u, {1, 2}).Code() == ErrorCode::OutOfCapacity);
+    P12_CHECK(t, huge.Pending() == UINT64_MAX && huge.End().y == 1);
+
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    {
+        static constexpr char source[] = R"JSON({
+          "schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":120,"seed":1,
+          "mode":"auto","recovery":"continuous","emitters":[{"emitterId":10,"space":"world",
+          "maxParticles":4,"bursts":[{"time":0.0125,"count":1}],"lifetime":0.5,"size":[12,4],
+          "outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]
+        })JSON";
+        Nef1CompileRequest req{};
+        req.useDefaultTestReflection = true;
+        req.verifyRoundTrip = true;
+        auto cooked = CompileEffectSourceToNef1(StringView(source, sizeof(source) - 1u), req, alloc);
+        P12_CHECK(t, cooked.IsOk());
+        if (!cooked) return;
+        VfxCpuEffectInstance cpu;
+        P12_CHECK(t, cpu.Initialize(alloc, cooked.Value().VerifiedPlan(), 1u, 2u, 1u, Nef1SimMode::CpuOnly,
+                                    {}, {}, 0u).IsOk());
+        VfxAnchorPath path(Vec2{});
+        P12_CHECK(t, path.Append(unit / 2u, {20, 0}).IsOk());
+        P12_CHECK(t, cpu.AdvanceAlongPath(1u, path).IsErr() && cpu.CurrentStep() == 0u);
+        P12_CHECK(t, path.Append(unit, {60, 10}).IsOk());
+        P12_CHECK(t, cpu.AdvanceAlongPath(1u, path).IsOk());
+        path.Consume(unit);
+        P12_CHECK(t, cpu.CurrentAnchor().x == 40 && cpu.CurrentAnchor().y == 5);
+        P12_CHECK(t, cpu.NodeParticles(0).IsEmpty());
+        P12_CHECK(t, path.Append(unit / 2u, {0, 0}).IsOk());
+        P12_CHECK(t, cpu.AdvanceAlongPath(1u, path).IsOk());
+        // Endpoints alone predict (20, 2.5). The real birth is on the turn.
+        P12_CHECK(t, cpu.NodeParticles(0).Size() == 1u);
+        if (!cpu.NodeParticles(0).IsEmpty()) {
+            const auto point = cpu.NodeParticles(0)[0].pos;
+            P12_CHECK(t, point.x == 60 && point.y == 10);
+        }
+        P12_CHECK(t, cpu.CurrentAnchor().x == 0 && cpu.CurrentAnchor().y == 0);
+        P12_CHECK(t, cpu.AdvanceAlongPath(1u, path).IsErr() && cpu.CurrentStep() == 2u);
+    }
+    P12_CHECK(t, heap.ActiveCount() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
+void TestPlayOptions(TestCtx& t) noexcept {
+    ++t.groups;
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    {
+        static constexpr char source[] = R"JSON({
+          "schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":120,"seed":1,
+          "mode":"auto","recovery":"continuous","emitters":[{"emitterId":10,"space":"local",
+          "maxParticles":4,"bursts":[{"time":0.025,"count":1}],"lifetime":0.5,"size":[12,4],
+          "velocity":[240,0],"speedLimit":120,"angularVelocity":1,
+          "outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}]
+        })JSON";
+        Nef1CompileRequest req{};
+        req.useDefaultTestReflection = true;
+        req.verifyRoundTrip = true;
+        auto cooked = CompileEffectSourceToNef1(StringView(source, sizeof(source) - 1u), req, alloc);
+        P12_CHECK(t, cooked.IsOk());
+        if (!cooked) return;
+        const auto& plan = cooked.Value().VerifiedPlan();
+        VfxCpuEffectInstance a, b;
+        auto start = [&](VfxPlayOptions options) noexcept {
+            return a.Initialize(alloc, plan, 1u, 1u, 1u, Nef1SimMode::CpuOnly, {}, {}, 64u, options);
+        };
+        P12_CHECK(t, start({2.0f, 4u}).IsOk());
+        P12_CHECK(t, b.Initialize(alloc, plan, 1u, 2u, 1u, Nef1SimMode::CpuOnly, {}).IsOk());
+        P12_CHECK(t, a.AdvanceSteps(2u, {}).IsOk() && a.NodeParticles(0).IsEmpty());
+        P12_CHECK(t, a.AdvanceSteps(2u, {}).IsOk() && b.AdvanceSteps(4u, {}).IsOk());
+        P12_CHECK(t, a.NodeParticles(0).Size() == 4u && b.NodeParticles(0).Size() == 1u);
+        if (a.NodeParticles(0).IsEmpty() || b.NodeParticles(0).IsEmpty()) return;
+        P12_CHECK(t, a.NodeParticles(0)[0].size.x == 24 && a.NodeParticles(0)[0].size.y == 8);
+        P12_CHECK(t, a.NodeParticles(0)[0].vel.x == 240 && a.NodeParticles(0)[0].pos.x == 2);
+        P12_CHECK(t, a.NodeParticles(0)[0].angularVelocity == 1 && b.NodeParticles(0)[0].size.x == 12);
+        P12_CHECK(t, b.NodeParticles(0)[0].vel.x == 120 && b.NodeParticles(0)[0].pos.x == 1);
+        P12_CHECK(t, plan.Bursts()[0].count == 1u && plan.Nodes()[0].speedLimit == 120);
+        const auto fingerprint = a.ComputeStateFingerprint();
+        P12_CHECK(t, start({1.0f, 5u}).Code() == ErrorCode::OutOfCapacity);
+        P12_CHECK(t, start({0.0f, 0u}).Code() == ErrorCode::InvalidArgument);
+        P12_CHECK(t, start({NAN, 0u}).Code() == ErrorCode::InvalidArgument);
+        P12_CHECK(t, start({INFINITY, 0u}).Code() == ErrorCode::InvalidArgument);
+        P12_CHECK(t, start({1.0e38f, 0u}).Code() == ErrorCode::InvalidArgument);
+        P12_CHECK(t, a.ComputeStateFingerprint() == fingerprint);
+        P12_CHECK(t, a.RecoverFromDeviceLost({}, 2u).IsOk());
+        P12_CHECK(t, a.ComputeStateFingerprint() == fingerprint && a.NodeParticles(0).Size() == 4u);
+
+        auto multi = CompileEffectSourceToNef1(StringView(kFourNodeEffectJson, strlen(kFourNodeEffectJson)), req, alloc);
+        P12_CHECK(t, multi.IsOk());
+        if (!multi) return;
+        const auto& group = multi.Value().VerifiedPlan();
+        VfxCpuEffectInstance c;
+        P12_CHECK(t, c.Initialize(alloc, group, 1u, 3u, 1u, Nef1SimMode::CpuOnly, {}, {}, 64u,
+                                  {1.0f, 1u}).Code() == ErrorCode::UnsupportedPlatform);
+        P12_CHECK(t, c.Initialize(alloc, group, 1u, 3u, 1u, Nef1SimMode::CpuOnly, {}, {}, 64u, {0.5f, 0u}).IsOk());
+        P12_CHECK(t, c.AdvanceSteps(4u, {}).IsOk());
+        P12_CHECK(t, c.NodeTrailPoints(3u).Size() == 5u);
+        if (c.NodeTrailPoints(3u).Size() == 5u) {
+            P12_CHECK(t, c.NodeTrailPoints(3u)[4].width == 1 && c.NodeTrailPoints(3u)[4].worldPos.x == 2);
+        }
+        P12_CHECK(t, c.AdvanceSteps(28u, {}).IsOk());
+        P12_CHECK(t, c.NodeParticles(2).Size() == 2u);
+        if (!c.NodeParticles(2).IsEmpty()) {
+            const auto& child = c.NodeParticles(2)[0];
+            P12_CHECK(t, child.size.x == 1.5f && child.vel.x == 3 && child.vel.y == -3);
+        }
+    }
+    P12_CHECK(t, heap.ActiveCount() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
+
 } // namespace
 
 int main() {
     TestCtx t{};
     TestNef1CompileAndValidation(t);
+    TestPlayOptions(t);
+    TestAttachedAnchorTimeline(t);
     TestFourNodeExactTrajectory(t);
     TestRateDistanceAndCaps(t);
     TestPlanSelectionExtractionDrainAndRecovery(t);

@@ -92,6 +92,7 @@ struct Surface final : Presentation, Readback {
 // Protocol test double only. These bytes are never used as hardware evidence.
 struct MockGpu final : GpuCaptureSource {
     uint64_t epoch = 5, frame = 40;
+    bool repeatPresented = false;
     GpuCaptureRequest pending{};
     uint8_t pixel[4]{0, 0, 0, 255};
     CaptureSource Source() const noexcept override {
@@ -111,7 +112,9 @@ struct MockGpu final : GpuCaptureSource {
             return Error{ErrorCode::InvalidState};
         }
         pending = req;
-        ++frame;
+        if (!repeatPresented) {
+            ++frame;
+        }
         return {};
     }
     Result<Pixels> PollGpuCapture(uint64_t taskId) override {
@@ -231,6 +234,7 @@ bool Suite(AllocatorContext allocator, script::IScriptLanguage* language) {
             uint64_t tick = 12;
             uint64_t hash = 0x123456789abcdef0ull;
             uint64_t seqNum = 9;
+            uint64_t key = 0x0000000000020005ull;
             GenericWorld() {
                 entity.handle = 0x000000010000002aull;
                 entity.name = "Tower";
@@ -247,7 +251,7 @@ bool Suite(AllocatorContext allocator, script::IScriptLanguage* language) {
             WorldSnapshotView QueryWorld() override {
                 WorldSnapshotView view{};
                 view.tick = tick;
-                view.worldKey = 0x0000000000020005ull;
+                view.worldKey = key;
                 view.stateHash = hash;
                 view.revision = 4;
                 view.inputAccepted = 3;
@@ -267,6 +271,15 @@ bool Suite(AllocatorContext allocator, script::IScriptLanguage* language) {
         Config gcfg{95, 88};
         gcfg.gpuCapture = &gpu;
         gcfg.worldSource = &customWorld;
+        struct Timing {
+            uint64_t samples[4] = {0, 0, 0, 0};
+            unsigned index = 0;
+        } timing;
+        gcfg.clockUser = &timing;
+        gcfg.clockNs = [](void* raw) noexcept -> uint64_t {
+            auto& clock = *static_cast<Timing*>(raw);
+            return clock.samples[clock.index++ % 4u];
+        };
         CHECK(genericProbe.Open(allocator, gcfg, 7));
         auto snap = genericProbe.InspectSceneJson({95, 1, 1});
         CHECK(snap && strstr(snap.Value().TryCStr(), "\"name\":\"Tower\"") &&
@@ -284,6 +297,67 @@ bool Suite(AllocatorContext allocator, script::IScriptLanguage* language) {
         CHECK(capFrame && capFrame.Value().tick == customWorld.tick &&
               capFrame.Value().inputSeq == customWorld.seqNum &&
               capFrame.Value().stateHash == customWorld.hash);
+        CHECK(!capFrame.Value().metrics.timingsAvailable);
+        gpu.repeatPresented = true;
+        const Request zero{95, 1, 3};
+        CHECK(genericProbe.CapturePresentedFrameGpu(zero, 32, 0).Code() == ErrorCode::InvalidState);
+        const Request mismatch{95, 1, 4};
+        CHECK(genericProbe.CapturePresentedFrameGpu(mismatch, 32, 42).Code() == ErrorCode::VersionMismatch);
+        CHECK(!gpu.pending.taskId);
+        timing = {{100, 120, 140, 160}, 0};
+        const Request again{95, 1, 5};
+        CHECK(genericProbe.CapturePresentedFrameGpu(again, 32, 41));
+        CHECK(genericProbe.CompleteGpuFrame(capReq).Code() == ErrorCode::InvalidHandle);
+        CHECK(!genericProbe.CaptureFrameGpu({95, 1, 6}));
+        const auto same = genericProbe.CompleteGpuFrame(again);
+        CHECK(same && same.Value().frameId == capFrame.Value().frameId &&
+              same.Value().taskId != capFrame.Value().taskId && same.Value().metrics.timingsAvailable &&
+              same.Value().metrics.submitDurationNs == 20 && same.Value().metrics.waitDurationNs == 20 &&
+              same.Value().metrics.encodeDurationNs == 20);
+        CHECK(genericProbe.CaptureFrameGpu({95, 1, 7}).Code() == ErrorCode::InvalidState);
+        CHECK(!gpu.pending.taskId);
+        timing = {{130, 120, 140, 160}, 0};
+        const Request reversed{95, 1, 8};
+        CHECK(genericProbe.CapturePresentedFrameGpu(reversed, 32, 41));
+        const auto untimed = genericProbe.CompleteGpuFrame(reversed);
+        CHECK(untimed && !untimed.Value().metrics.timingsAvailable);
+        ++customWorld.key;
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, 1, 9}, 32, 41).Code() == ErrorCode::CrossContext);
+        --customWorld.key;
+        ++customWorld.hash;
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, 1, 10}, 32, 41).Code() == ErrorCode::VersionMismatch);
+        --customWorld.hash;
+        ++customWorld.seqNum;
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, 1, 11}, 32, 41).Code() == ErrorCode::VersionMismatch);
+        --customWorld.seqNum;
+        ++customWorld.tick;
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, 1, 12}, 32, 41).Code() == ErrorCode::VersionMismatch);
+        --customWorld.tick;
+        CHECK(!gpu.pending.taskId);
+        const Request valid{95, 1, 13};
+        CHECK(genericProbe.CapturePresentedFrameGpu(valid, 32, 41));
+        CHECK(genericProbe.CompleteGpuFrame({96, 1, 13}).Code() == ErrorCode::InvalidHandle);
+        CHECK(genericProbe.CompleteGpuFrame(valid));
+        CHECK(genericProbe.ResetWithSeed({95, 1, 14}, 7));
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, 2, 15}, 32, 41).Code() == ErrorCode::CrossContext);
+        ++gpu.frame;
+        const Request retiredCapture{95, 2, 16};
+        CHECK(genericProbe.CapturePresentedFrameGpu(retiredCapture, 32, 42));
+        CHECK(genericProbe.Close() && !gpu.pending.taskId);
+        CHECK(genericProbe.CompleteGpuFrame(retiredCapture).Code() == ErrorCode::InvalidHandle);
+        CHECK(genericProbe.Open(allocator, gcfg, 7));
+        const Request fresh{95, genericProbe.Info().worldEpoch, retiredCapture.requestId};
+        CHECK(fresh.worldEpoch > retiredCapture.worldEpoch);
+        CHECK(genericProbe.CapturePresentedFrameGpu(fresh, 32, 42));
+        CHECK(genericProbe.CompleteGpuFrame(retiredCapture).Code() == ErrorCode::InvalidHandle);
+        CHECK(genericProbe.CompleteGpuFrame(fresh));
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, fresh.worldEpoch, UINT64_MAX}, 32, 42));
+        CHECK(genericProbe.CompleteGpuFrame({95, fresh.worldEpoch, UINT64_MAX}));
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, fresh.worldEpoch, 0}, 32, 42).Code() ==
+              ErrorCode::DuplicateKey);
+        CHECK(genericProbe.CapturePresentedFrameGpu({95, fresh.worldEpoch, 1}, 32, 42).Code() ==
+              ErrorCode::DuplicateKey);
+
     }
     puts("PASS PROBE-04");
     CHECK(p.ResetWithSeed(h.Next(), 100));

@@ -1,6 +1,6 @@
 // NovaEngine Web Runtime-2D Generic Delivery Host Loader
 // Verifies manifest + bootstrap.pak + shaders + script/UI/locale + glue JS + WASM digests before boot.
-// Drives EngineApp Kernel fixed-step via requestAnimationFrame (zero rAF glGetError/JSON/DOM writes),
+// Drives EngineApp Kernel fixed-step via requestAnimationFrame (no GL polling or JSON, DOM only on state changes),
 // routes full W3C keyboard/mouse/wheel/multi-touch to InputSystem, lets Renderer2D own presentation
 // (direct FBO 0 when safe or managed target — zero JS FBO monkey-patch or double-blit),
 // wires fetch + SHA-256 IAsyncVFS producer with generation checks, and supports on-demand readback.
@@ -39,6 +39,11 @@ const NOVA_WEB_HOST_CONFIG = Object.freeze({
   spritePngSha256: '{{SPRITE_PNG_SHA256}}',
   simulationMode: '{{SIMULATION_MODE}}',
   apiSchemaSha256: '{{API_SCHEMA_SHA256}}',
+  actionMapSha256: '{{PROJECT_INPUT_MAP_SHA256}}',
+  scriptLevelAssetsSha256: '{{SCRIPT_LEVEL_ASSETS_SHA256}}',
+  spineEnabled: '{{PRESENTATION_SPINE_ENABLED}}' === '1',
+  spineRequired: '{{PRESENTATION_SPINE_REQUIRED}}' === '1',
+  officialSpineVendorAdmitted: '{{PRESENTATION_SPINE_OFFICIAL}}' === '1',
   aotProgramId: '{{AOT_PROGRAM_ID}}',
   aotProgramHash: '{{AOT_PROGRAM_HASH}}',
   vfxJsonPath: '{{VFX_JSON_PATH}}',
@@ -225,7 +230,7 @@ function resolvePointerButtonCode(ev) {
   if (ev.button === 2) return 257; // MouseRight
   if (ev.button === 3) return 259; // MouseBack
   if (ev.button === 4) return 260; // MouseForward
-  return 257;
+  return 0;
 }
 
 function resolveKeyModifiers(ev) {
@@ -739,7 +744,7 @@ function createSessionCrashStore({
     return `${gameId}|${artifactDigest}|${sidStr}`;
   }
 
-  function openDb() {
+  function openDb(signal) {
     if (!idb) return Promise.resolve(null);
     if (dbPromise) return dbPromise;
     dbPromise = new Promise(resolve => {
@@ -750,12 +755,22 @@ function createSessionCrashStore({
           if (!db.objectStoreNames.contains('markers')) db.createObjectStore('markers', { keyPath: 'key' });
           if (!db.objectStoreNames.contains('dedup')) db.createObjectStore('dedup', { keyPath: 'key' });
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => {
+        let abandoned = false;
+        const unavailable = () => {
+          abandoned = true;
+          signal?.removeEventListener('abort', unavailable);
           storageAvailable = false;
           unavailableReason = 'storage_unavailable';
           resolve(null);
         };
+        req.onsuccess = () => {
+          signal?.removeEventListener('abort', unavailable);
+          if (abandoned) req.result.close();
+          else resolve(req.result);
+        };
+        req.onblocked = req.onerror = unavailable;
+        if (signal?.aborted) unavailable();
+        else signal?.addEventListener('abort', unavailable, { once: true });
       } catch {
         storageAvailable = false;
         unavailableReason = 'storage_unavailable';
@@ -763,14 +778,6 @@ function createSessionCrashStore({
       }
     });
     return dbPromise;
-  }
-
-  function idbGetAll(store) {
-    return new Promise((resolve, reject) => {
-      const req = store.getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => reject(req.error);
-    });
   }
 
   function idbGet(store, key) {
@@ -781,7 +788,7 @@ function createSessionCrashStore({
     });
   }
 
-  async function reconcileAndBeginSession(newSessionIdStr, { activeSiblingSessions, sessionRegistry = activeSessionRegistry } = {}) {
+  async function reconcileAndBeginSession(newSessionIdStr, { activeSiblingSessions, sessionRegistry = activeSessionRegistry, signal } = {}) {
     const siblings = new Set();
     if (activeSiblingSessions && typeof activeSiblingSessions[Symbol.iterator] === 'function') {
       for (const sid of activeSiblingSessions) {
@@ -816,7 +823,8 @@ function createSessionCrashStore({
     };
     activeRec.checksum = computeCrashMarkerChecksum(activeRec);
 
-    const db = await openDb();
+    const db = await openDb(signal);
+    if (signal?.aborted) throw failure('load_timeout');
     pageSession = { db, activeRec, confirmed: false };
     // A suspended sibling may have resumed between our probe and the marker transaction.
     function refreshSiblings() {
@@ -863,11 +871,21 @@ function createSessionCrashStore({
     try {
       await new Promise((resolve, reject) => {
         const tx = db.transaction(['markers', 'dedup'], 'readwrite');
+        // Do all reads/writes in live IDB callbacks. A report is provisional
+        // until oncomplete, including errors observed after the final put.
+        const abort = () => {
+          try { tx.abort(); } catch { /* A terminal event is already queued. */ }
+        };
+        const cleanup = () => signal?.removeEventListener('abort', abort);
+        tx.oncomplete = () => { cleanup(); resolve(); };
+        tx.onabort = () => { cleanup(); reject(tx.error || new Error('tx_aborted')); };
+        signal?.addEventListener('abort', abort, { once: true });
         const mStore = tx.objectStore('markers');
         const dStore = tx.objectStore('dedup');
-        idbGetAll(mStore).then(async rows => {
+        const read = mStore.getAll();
+        read.onsuccess = () => {
           refreshSiblings();
-          for (const rec of rows) {
+          for (const rec of read.result || []) {
             if (rec?.gameId !== gameId || siblings.has(rec?.sessionId)) continue;
             const insp = inspectCrashMarkerRecord(rec);
             if (!insp.ok) {
@@ -876,11 +894,13 @@ function createSessionCrashStore({
               continue;
             }
             const dedupKey = `${rec.gameId}|${rec.artifactDigest}|${rec.sessionId}`;
-            const seen = await idbGet(dStore, dedupKey);
             if (rec.confirmedCrash || (rec.active && !rec.cleanShutdown)) {
-              if (seen) {
-                ++duplicateSuppressed;
-              } else {
+              const seen = dStore.get(dedupKey);
+              seen.onsuccess = () => {
+                if (seen.result) {
+                  ++duplicateSuppressed;
+                  return;
+                }
                 dStore.put({ key: dedupKey, attributedAtBuildId: buildId });
                 attributed.push({
                   kind: rec.confirmedCrash ? 'confirmed_crash' : 'unclean_exit',
@@ -890,15 +910,12 @@ function createSessionCrashStore({
                   crossVersion: rec.buildId !== buildId || rec.artifactDigest !== artifactDigest,
                   firstError: rec.firstError,
                 });
-              }
+              };
             }
             mStore.delete(rec.key);
           }
           mStore.put(activeRec);
-        }).catch(reject);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-        tx.onabort = () => reject(tx.error || new Error('tx_aborted'));
+        };
       });
       return {
         crossRestartAttributionAvailable: true,
@@ -915,9 +932,9 @@ function createSessionCrashStore({
       return {
         crossRestartAttributionAvailable: false,
         unavailableReason,
-        attributed,
-        corruptedCount,
-        duplicateSuppressed,
+        attributed: [],
+        corruptedCount: 0,
+        duplicateSuppressed: 0,
       };
     }
   }
@@ -926,7 +943,7 @@ function createSessionCrashStore({
     const key = makeKey(sessionIdStr);
     if (pageSession?.activeRec.key === key) pageSession.confirmed = true;
     const redacted = redactJsErrorSummary(code, rawMessage);
-    const db = await openDb();
+    const db = pageSession?.activeRec.key === key ? pageSession.db : await openDb();
     if (!db) {
       const rec = memMarkers.get(key);
       if (rec && inspectCrashMarkerRecord(rec).ok) {
@@ -987,7 +1004,7 @@ function createSessionCrashStore({
 
   async function endSessionCleanly(sessionIdStr) {
     const key = makeKey(sessionIdStr);
-    const db = await openDb();
+    const db = pageSession?.activeRec.key === key ? pageSession.db : await openDb();
     if (!db) {
       const rec = memMarkers.get(key);
       if (rec && inspectCrashMarkerRecord(rec).ok && !rec.confirmedCrash) {
@@ -1234,7 +1251,7 @@ async function readShaderPackage(base, manifest, bundle, signal) {
   return { json, nvsh: await checkedBytes(base, entry, signal) };
 }
 
-function allocShaderBytes(mod, bytes) {
+function allocAssetBytes(mod, bytes) {
   if (!bytes) return { ptr: 0, len: 0 };
   const len = bytes.byteLength;
   const ptr = mod._malloc(len) >>> 0;
@@ -1282,6 +1299,168 @@ function allocUtf8(mod, text) {
   return { ptr, len };
 }
 
+function dispatchWebKey(mod, code, down, repeat = false, hostUs, modifiers = 0) {
+  const ts = splitHostTimestampUs(hostUs);
+  if (typeof mod._nova_r2d_feed_key_mod === 'function') {
+    return Boolean(mod._nova_r2d_feed_key_mod(code, down ? 1 : 0, repeat ? 1 : 0, modifiers >>> 0, ts.hi, ts.lo));
+  }
+  return Boolean(mod._nova_r2d_feed_key(code, down ? 1 : 0, repeat ? 1 : 0, ts.hi, ts.lo));
+}
+
+function editingKey(type) {
+  switch (type) {
+    case 'deleteContentBackward': return KEY_MAP.Backspace;
+    case 'deleteContentForward': return KEY_MAP.Delete;
+    case 'insertLineBreak':
+    case 'insertParagraph': return KEY_MAP.Enter;
+    default: return 0;
+  }
+}
+
+// One DOM editing connection per native focus generation. Retired nodes cannot
+// deliver a late compositionend, beforeinput or cancel to a new control.
+function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
+  if (typeof mod._nova_r2d_text_state !== 'function' || typeof mod._nova_r2d_text_edit !== 'function') return null;
+  const INSERT = 0, PREEDIT = 1, COMMIT = 2, CANCEL = 3;
+  let active = null;
+
+  function release() {
+    const old = active;
+    if (!old) return;
+    active = null;
+    old.events.abort();
+    old.node.remove();
+  }
+  signal.addEventListener('abort', release, { once: true });
+
+  function connect(hi, lo) {
+    const node = document.createElement('textarea');
+    node.setAttribute('aria-label', 'Text input');
+    node.autocomplete = 'off';
+    node.spellcheck = false;
+    node.tabIndex = -1;
+    node.style.cssText = 'position:fixed;opacity:0;pointer-events:none;width:1px;padding:0;border:0;font-size:16px;resize:none;overflow:hidden';
+    const events = new AbortController();
+    const options = { signal: events.signal };
+    const editor = { node, events, hi, lo, composing: false, retry: false };
+    active = editor;
+    document.body.appendChild(node);
+    function edit(op, text = '') {
+      if (active !== editor || blocked()) return 0;
+      if (typeof text !== 'string' || /[\u0000\uD800-\uDFFF]/u.test(text)) return -1;
+      let bytes;
+      try {
+        if (text) bytes = allocUtf8(mod, text);
+        // WASM revalidates both words against the current editable on every call,
+        // including cancel, even when the window changed between two frames.
+        return mod._nova_r2d_text_edit(hi, lo, op, bytes?.ptr || 0, bytes?.len || 0);
+      } catch (err) {
+        if (err?.reason === 'wasm_oom' || err?.reason === 'size_limit_exceeded') return -1;
+        throw err;
+      } finally {
+        if (bytes) mod._free(bytes.ptr);
+      }
+    }
+    node.addEventListener('compositionstart', () => {
+      editor.retry = false;
+      editor.composing = edit(PREEDIT) === 1;
+    }, options);
+    node.addEventListener('compositionupdate', ev => {
+      if (editor.composing && edit(PREEDIT, ev.data) === 0) editor.composing = false;
+    }, options);
+    node.addEventListener('compositionend', ev => {
+      if (!editor.composing && !editor.retry) return;
+      const result = ev.data ? edit(COMMIT, ev.data) : edit(CANCEL);
+      // A rejected candidate leaves the same generation available for correction.
+      editor.retry = result < 0;
+      editor.composing = false;
+      node.value = '';
+    }, options);
+    node.addEventListener('blur', () => {
+      if (editor.composing || editor.retry) edit(CANCEL);
+      editor.retry = false;
+      editor.composing = false;
+      node.value = '';
+    }, options);
+    // A soft keyboard may send only beforeinput, only input, or both.
+    // The hidden textarea is empty, so even a non-cancelable deletion may
+    // have no resulting input. Pair the events within this task only.
+    let pairedKey = 0;
+    let pairTimer;
+    function forgetKey() {
+      if (pairTimer !== undefined) clearTimeout(pairTimer);
+      pairTimer = undefined;
+      pairedKey = 0;
+    }
+    events.signal.addEventListener('abort', forgetKey, { once: true });
+    node.addEventListener('blur', forgetKey, options);
+    function command(ev, key) {
+      const duplicate = ev.type === 'input' && pairedKey === key;
+      forgetKey();
+      if (ev.type === 'beforeinput') {
+        if (ev.cancelable) ev.preventDefault();
+        pairedKey = key;
+        pairTimer = setTimeout(forgetKey, 0);
+      } else {
+        node.value = '';
+      }
+      if (duplicate || active !== editor || document.activeElement !== node ||
+          blocked() || editor.retry || heldKeys?.has(key) ||
+          (key === KEY_MAP.Enter && heldKeys?.has(KEY_MAP.NumpadEnter))) return;
+      // Focus can change in WASM between sync() and the next DOM event.
+      const ptr = mod._nova_r2d_text_state() >>> 0;
+      if (!ptr) return;
+      const state = new DataView(mod.HEAPU8.buffer, ptr, 8);
+      if (state.getUint32(0, true) !== lo || state.getUint32(4, true) !== hi) return;
+      if (dispatchWebKey(mod, key, true)) dispatchWebKey(mod, key, false);
+    }
+    function ordinaryInput(ev) {
+      if (editor.composing || ev.isComposing || /composition/i.test(ev.inputType)) return;
+      const key = editingKey(ev.inputType);
+      if (key) return command(ev, key);
+      forgetKey();
+      if (ev.type === 'beforeinput' && !ev.cancelable) return;
+      if (ev.inputType === 'insertText' || ev.inputType === 'insertFromPaste' ||
+          ev.inputType === 'insertReplacementText') {
+        const text = ev.data ?? ev.dataTransfer?.getData('text/plain') ?? node.value;
+        if (text) {
+          ev.preventDefault();
+          if (editor.retry) editor.retry = edit(COMMIT, text) < 0;
+          else edit(INSERT, text);
+        }
+      }
+      if (ev.type === 'input') node.value = '';
+    }
+    node.addEventListener('beforeinput', ordinaryInput, options);
+    node.addEventListener('input', ordinaryInput, options);
+    return editor;
+  }
+
+  function sync() {
+    if (signal.aborted || blocked()) return;
+    const ptr = mod._nova_r2d_text_state() >>> 0;
+    if (!ptr) return release();
+    const state = new DataView(mod.HEAPU8.buffer, ptr, 20);
+    const lo = state.getUint32(0, true), hi = state.getUint32(4, true);
+    const x = state.getFloat32(8, true), y = state.getFloat32(12, true), h = state.getFloat32(16, true);
+    if (active && (active.hi !== hi || active.lo !== lo)) release();
+    const fresh = !active;
+    const editor = active || connect(hi, lo);
+    const box = canvas.getBoundingClientRect();
+    const left = box.left + x * box.width / canvas.width;
+    const top = box.top + y * box.height / canvas.height;
+    const height = Math.max(1, h * box.height / canvas.height);
+    if (editor.left !== left || editor.top !== top || editor.height !== height) {
+      editor.left = left;
+      editor.top = top;
+      editor.height = height;
+      Object.assign(editor.node.style, { left: left + 'px', top: top + 'px', height: height + 'px' });
+    }
+    if (fresh || document.activeElement === canvas) editor.node.focus({ preventScroll: true });
+  }
+  return { sync, release, owns: target => Boolean(active && active.node === target) };
+}
+
 function resolveKeyCode(ev) {
   if (ev?.code && KEY_MAP[ev.code]) return KEY_MAP[ev.code];
   const k = String(ev?.key || '');
@@ -1313,6 +1492,137 @@ function resolveKeyCode(ev) {
   return 0;
 }
 
+// Each script level is bound to a signed level document. Subpackage files
+// contain an index of project paths, not bytes that can initialize a level.
+async function scriptLevelPlans(expected, bundle, manifest, artifacts) {
+  const levels = bundle?.runtime2d?.scriptLevelAssets;
+  const digest = bundle?.runtime2d?.scriptLevelAssetsSha256;
+  const plans = new Map();
+  if (!expected && levels === undefined && digest === undefined) return plans;
+  const requireLevel = ok => { if (!ok) throw failure('script_level_assets_mismatch'); };
+  requireLevel(Array.isArray(levels) && levels.length && levels.length <= 256 && HEX64_RE.test(expected) &&
+    digest === expected && digest === await sha256HexBytes(new TextEncoder().encode(canonicalJsonString(levels))));
+  for (const { path, subpackage } of levels) {
+    requireLevel(typeof path === 'string' && path.startsWith('content/') && path.endsWith('.json') &&
+      normalizeResVfsPath('res://' + path) === path && artifacts.has(path) && !plans.has(path));
+    const active = new Set(), done = new Set(), indexes = [];
+    function visit(name) {
+      if (name === 'bootstrap' || done.has(name)) return;
+      requireLevel(typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) &&
+        !name.includes('..') && !active.has(name));
+      const pack = manifest.subpackages?.[name];
+      requireLevel(pack?.root === 'subpackages/' + name + '/' + name + '.pak' && Array.isArray(pack.dependencies));
+      const entry = artifacts.get(pack.root);
+      requireLevel(entry?.bundleId === name && entry.sha256 === pack.sha256 && entry.sizeBytes === pack.sizeBytes);
+      active.add(name);
+      for (const dependency of pack.dependencies) visit(dependency);
+      active.delete(name);
+      done.add(name);
+      indexes.push({ entry, member: name === subpackage ? path.slice('content/'.length) : null });
+    }
+    visit(subpackage);
+    plans.set(path, indexes);
+  }
+  return plans;
+}
+
+async function readVfsArtifact(fetchImpl, base, entry, signal, stale) {
+  const resp = await fetchImpl(new URL(entry.path, base), {
+    mode: 'same-origin', redirect: 'error', cache: 'no-store', signal,
+  });
+  if (stale()) return { error: ASYNC_VFS_ERR.CANCELED };
+  if (!resp.ok) return { error: ASYNC_VFS_ERR.IO_ERROR };
+  let bytes;
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    bytes = new Uint8Array(entry.sizeBytes);
+    let total = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (stale()) return { error: ASYNC_VFS_ERR.CANCELED };
+      if (done) break;
+      if (value.length > bytes.length - total) {
+        await reader.cancel();
+        return { error: ASYNC_VFS_ERR.OUT_OF_CAPACITY };
+      }
+      bytes.set(value, total);
+      total += value.length;
+    }
+    if (total !== bytes.length) return { error: ASYNC_VFS_ERR.INCOMPATIBLE_CONTENT };
+  } else {
+    bytes = new Uint8Array(await resp.arrayBuffer());
+    if (bytes.length > entry.sizeBytes) return { error: ASYNC_VFS_ERR.OUT_OF_CAPACITY };
+  }
+  if (stale()) return { error: ASYNC_VFS_ERR.CANCELED };
+  if (bytes.length !== entry.sizeBytes || await sha256HexBytes(bytes) !== entry.sha256) {
+    return { error: ASYNC_VFS_ERR.INCOMPATIBLE_CONTENT };
+  }
+  return stale() ? { error: ASYNC_VFS_ERR.CANCELED } : { bytes };
+}
+
+// Only runtime-initiated script level reads have a single wall-time budget.
+// A transport, stream or crypto operation can outlive its AbortSignal. The
+// losing promise has no access to the WASM staging/commit path.
+async function readScriptLevel(controller, read) {
+  const { signal } = controller;
+  const limitMs = 15000;
+  const deadline = performance.now() + limitMs;
+  let timer, cancel, expired = false;
+  const timeout = { error: ASYNC_VFS_ERR.IO_ERROR };
+  const stopped = new Promise(resolve => {
+    cancel = () => resolve(expired ? timeout : { error: ASYNC_VFS_ERR.CANCELED });
+    signal.addEventListener('abort', cancel, { once: true });
+    timer = setTimeout(() => { expired = true; controller.abort(); }, limitMs);
+  });
+  const elapsed = () => expired || performance.now() >= deadline;
+  try {
+    const work = read(elapsed);
+    const result = await Promise.race([stopped, work]);
+    if (!expired && signal.aborted) {
+      // Cancellation requests are not producer completions. A transport
+      // ignoring AbortSignal may still own payload bytes and a PAL reservation.
+      clearTimeout(timer);
+      await work;
+      return { error: ASYNC_VFS_ERR.CANCELED };
+    }
+    if (!elapsed()) return result;
+    expired = true;
+    controller.abort();
+    return timeout;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+async function readVfsLevelIndexes(indexes, buildId, fetchImpl, base, signal, stale) {
+  for (const { entry, member } of indexes) {
+    if (entry.sizeBytes > 64 * 1024 * 1024) return ASYNC_VFS_ERR.OUT_OF_CAPACITY;
+    const { bytes, error } = await readVfsArtifact(fetchImpl, base, entry, signal, stale);
+    if (error || stale()) return stale() ? ASYNC_VFS_ERR.CANCELED : error;
+    let index;
+    try {
+      index = decodeJson(bytes, 'invalid_level_index');
+    } catch {
+      return ASYNC_VFS_ERR.INCOMPATIBLE_CONTENT;
+    }
+    if (index?.buildId !== buildId || index.bundleId !== entry.bundleId || !Array.isArray(index.assets) ||
+        (member !== null && !index.assets.includes(member))) return ASYNC_VFS_ERR.INCOMPATIBLE_CONTENT;
+  }
+  return ASYNC_VFS_ERR.OK;
+}
+
+// The compiled input table cannot change during a script-only reload.
+function matchesProjectInputMap(expected, bundle) {
+  const path = bundle?.runtime2d?.actionMapJson;
+  const declared = bundle?.runtime2d?.actionMapSha256;
+  if (expected === '') return path === undefined && declared === undefined;
+  return typeof expected === 'string' && HEX64_RE.test(expected) && declared === expected &&
+    typeof path === 'string' && path.length > 0 && normalizeResVfsPath('res://' + path) === path &&
+    bundle.sources != null && Object.prototype.hasOwnProperty.call(bundle.sources, path) &&
+    bundle.sources[path] === expected;
+}
+
 function normalizeResVfsPath(rawPath) {
   if (typeof rawPath !== 'string' || !rawPath.startsWith('res://')) return null;
   const rel = rawPath.slice(6);
@@ -1325,6 +1635,44 @@ function normalizeResVfsPath(rawPath) {
     out.push(seg);
   }
   return out.length > 0 ? out.join('/') : null;
+}
+
+// ProjectAtlasTile is borrowed during initialization as five little-endian uint32s.
+const PROJECT_TILE_BYTES = 20;
+function projectTileBytes({ tiles, width, height, path }) {
+  if (tiles === undefined) return null;
+  const invalid = () => failure('invalid_project_atlas_tile', path);
+  if (!Array.isArray(tiles) || tiles.length > 4096) throw invalid();
+  if (!tiles.length) return null;
+  const uv = ['u0', 'v0', 'u1', 'v1'];
+  for (const t of tiles) {
+    if (!Number.isInteger(t?.index) || t.index < 0 || t.index > 0xffffffff ||
+        !Number.isInteger(t.x) || t.x < 0 || !Number.isInteger(t.y) || t.y < 0 ||
+        !Number.isInteger(t.w) || t.w <= 0 || t.w > width - t.x ||
+        !Number.isInteger(t.h) || t.h <= 0 || t.h > height - t.y) throw invalid();
+    if (uv.some(key => key in t)) {
+      const expected = [t.x / width, t.y / height, (t.x + t.w) / width, (t.y + t.h) / height];
+      for (let i = 0; i < uv.length; ++i) {
+        const value = t[uv[i]];
+        if (!Number.isFinite(value) || value < 0 || value > 1 ||
+            value < expected[i] - 1e-6 || value > expected[i] + 1e-6) throw invalid();
+      }
+    }
+  }
+  // Sort the newly decoded manifest without allocating by sparse index.
+  tiles.sort((a, b) => a.index - b.index);
+  const bytes = new Uint8Array(tiles.length * PROJECT_TILE_BYTES);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < tiles.length; ++i) {
+    const t = tiles[i], offset = i * PROJECT_TILE_BYTES;
+    if (i && t.index === tiles[i - 1].index) throw invalid();
+    view.setUint32(offset, t.index, true);
+    view.setUint32(offset + 4, t.x, true);
+    view.setUint32(offset + 8, t.y, true);
+    view.setUint32(offset + 12, t.w, true);
+    view.setUint32(offset + 16, t.h, true);
+  }
+  return bytes;
 }
 
 // Resolve only the declared project atlas and its texture records. The directory
@@ -1361,8 +1709,45 @@ async function readProjectAtlas(base, manifest, bundle, signal) {
     seen.add(id);
     const entry = resolve('png', tex.path);
     if (entry.sizeBytes > 32 * 1024 * 1024) throw failure('size_limit_exceeded', tex.path);
-    return { id, width: tex.width, height: tex.height, premultiplied: tex.premultiplied === true, entry };
+    return { id, width: tex.width, height: tex.height, premultiplied: tex.premultiplied === true,
+             assetPath: tex.path, entry, tileBytes: projectTileBytes(tex) };
   });
+}
+
+// The three historical locale overrides keep their init arguments. Additional
+// tables follow the same bootstrap-pinned locale:<tag> contract as native.
+function projectLocaleEntries(manifest, bundle, overrideCount) {
+  const result = [];
+  for (const [key, spec] of Object.entries(bundle.deliveryAssets || {})) {
+    if (!key.startsWith('locale:')) continue;
+    const tag = key.slice(7);
+    if (tag.length >= 32 || !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(tag) ||
+        spec?.path !== 'content/locales/' + tag + '.csv') throw failure('invalid_locale_path', key);
+    const entry = artifact(manifest, spec.path, 'bootstrap');
+    if (entry.sha256 !== spec.sha256 || entry.sizeBytes !== spec.sizeBytes) {
+      throw failure('asset_manifest_mismatch', key);
+    }
+    // Runtime2DApp::Initialize and LocalizationServer::kMaxTables.
+    if (entry.sizeBytes > 16 * 1024 * 1024 || overrideCount + result.length >= 16) {
+      throw failure('size_limit_exceeded', key);
+    }
+    result.push({ tag, entry });
+  }
+  return result;
+}
+
+// Preserve the signed edge order. Cycle, endpoint and depth validation is
+// authoritative in LocalizationServer, shared with the native bootstrap.
+function projectLocaleFallbacks(meta) {
+  if (meta.localeFallbacks === undefined) return [];
+  const edges = meta.localeFallbacks;
+  const validTag = tag => typeof tag === 'string' && tag.length < 32 &&
+    /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(tag);
+  if (!Array.isArray(edges) || edges.length > 16 * 8 ||
+      edges.some(edge => !validTag(edge?.from) || !validTag(edge?.to))) {
+    throw failure('invalid_locale_fallbacks');
+  }
+  return edges;
 }
 
 // Only project-relative, bootstrap-pinned UI documents can enter the RmlUi virtual file table.
@@ -1467,6 +1852,38 @@ async function readPresentationCatalog(base, manifest, bundle, signal) {
   };
 }
 
+// The bootstrap is pinned by the host. Compare its mirrored feature/profile
+// declarations with the same immutable switches used to generate the WASM.
+function checkSpineSelection(spine, features, catalog) {
+  const cfg = NOVA_WEB_HOST_CONFIG;
+  const enabled = spine?.enabled ?? features?.spineEnabled ?? catalog?.spineEnabled ?? false;
+  const required = spine?.required ?? false;
+  const official = spine?.officialVendorAdmitted ?? false;
+  const mode = !enabled ? 'Disabled' : (official ? 'OfficialSpineCpp42' : 'MockPrivateBridge');
+  if (spine && (Array.isArray(spine) || typeof spine.enabled !== 'boolean' ||
+      typeof spine.required !== 'boolean' || typeof spine.officialVendorAdmitted !== 'boolean')) {
+    throw failure('invalid_presentation_profile', 'invalid Spine switch');
+  }
+  if (spine && spine.claimOfficialVendorV15Pass !== false) throw failure('spine_vendor_spoof');
+  if (features && (features.spineEnabled !== enabled ||
+      features.officialSpineVendorAdmitted !== official ||
+      (features.spineRuntimeMode !== mode && !(mode === 'Disabled' && features.spineRuntimeMode === 'disabled')))) {
+    throw failure('presentation_features_mismatch', 'spine_mode_mismatch');
+  }
+  if (spine && (spine.runtimeMode !== mode || (enabled && (typeof spine.runtimeVersion !== 'string' ||
+      !/^4\.2\.\d+$/.test(spine.runtimeVersion))))) {
+    throw failure('presentation_profile_mismatch', 'spine_mode_mismatch');
+  }
+  if (enabled !== cfg.spineEnabled || required !== cfg.spineRequired ||
+      official !== cfg.officialSpineVendorAdmitted) {
+    throw failure('presentation_features_mismatch', 'compiled_spine_selection');
+  }
+  if ((required || official) && (!enabled || !official || !features || !catalog?.spineEnabled ||
+      catalog.explicitEmpty !== false || !(catalog.meta?.recordCount > 0))) {
+    throw failure('spine_unavailable', 'official Spine requires admission and a nonempty catalog');
+  }
+}
+
 // TD-025: Resolve & verify build-manifest Spine/Compute presentation profile / features switches at cold start.
 async function readPresentationProfile(manifest, bundle, presentationCatalog) {
   const mProf = manifest?.presentationProfile;
@@ -1502,6 +1919,7 @@ async function readPresentationProfile(manifest, bundle, presentationCatalog) {
   }
 
   if (mProf === undefined && bProf === undefined) {
+    checkSpineSelection(null, mFeat, presentationCatalog);
     if (parsedFeat) {
       if (presentationCatalog && presentationCatalog.spineEnabled && !parsedFeat.spineEnabled) {
         throw failure('presentation_features_mismatch', 'spine_switch_mismatch');
@@ -1577,9 +1995,7 @@ async function readPresentationProfile(manifest, bundle, presentationCatalog) {
   }
   const spineEnabled = spine.enabled === true;
   if (spine.required === true && !spineEnabled) throw failure('spine_unavailable');
-  if (spine.claimOfficialVendorV15Pass === true && spine.officialVendorAdmitted !== true) {
-    throw failure('spine_vendor_spoof');
-  }
+  checkSpineSelection(spine, mFeat, presentationCatalog);
   if (presentationCatalog && presentationCatalog.spineEnabled && !spineEnabled) {
     throw failure('presentation_profile_mismatch', 'spine_switch_mismatch');
   }
@@ -1789,6 +2205,9 @@ async function bootWebHost(base) {
     if (config.apiSchemaSha256 && bundle.apiSchemaSha256 !== config.apiSchemaSha256) {
       return failure('api_schema_mismatch');
     }
+    if (!matchesProjectInputMap(config.actionMapSha256, bundle)) {
+      return failure('action_map_mismatch');
+    }
     if (config.webScriptProfile === 'nano-aot' && config.aotProgramId) {
       const bspm = bundle.staticProgramManifest;
       if (!bspm || bspm.programId !== config.aotProgramId ||
@@ -1804,6 +2223,8 @@ async function bootWebHost(base) {
     const presentationProfile = await readPresentationProfile(manifest, bundle, presentationCatalog);
     const projectShaderMaterials = readProjectShaderMaterials(manifest, bundle, shaderPackage);
     const projectAtlas = await readProjectAtlas(base, manifest, bundle, controller.signal);
+    const projectLocales = projectLocaleEntries(manifest, bundle,
+      [zhHansArt, enUsArt, zhHantArt].filter(Boolean).length);
     const scriptUtf8 = scriptArt
       ? decodeUtf8(await checkedBytes(base, scriptArt, controller.signal), 'invalid_script_utf8')
       : '';
@@ -1860,10 +2281,12 @@ async function bootWebHost(base) {
       rmlUtf8,
       rcssUtf8,
       projectUiFiles,
+      projectLocales,
       zhHansUtf8,
       enUsUtf8,
       zhHantUtf8,
       spritePngBytes,
+      spritePngArt,
       projectAtlas,
       vfxJsonUtf8,
       signal: controller.signal,
@@ -1878,6 +2301,31 @@ async function bootWebHost(base) {
 }
 
 let activeController = null;
+
+// Manifest agreement verifies package metadata. Ask the instantiated module
+// for its compiled identity before acquiring a session or touching project assets.
+function verifyCompiledRuntime(mod) {
+  if (typeof mod?._nova_r2d_verify_runtime_abi !== 'function') {
+    return failure('runtime_abi_mismatch', 'missing _nova_r2d_verify_runtime_abi export');
+  }
+  const { gameId, buildId, apiSchemaSha256 } = NOVA_WEB_HOST_CONFIG;
+  const args = [];
+  try {
+    for (const value of [gameId, buildId, apiSchemaSha256]) {
+      args.push(allocUtf8(mod, value).ptr);
+    }
+    const code = mod._nova_r2d_verify_runtime_abi(...args);
+    if (code !== 1) {
+      const detail = mod.UTF8ToString(mod._nova_r2d_last_error());
+      return failure('runtime_abi_mismatch', detail || 'runtime ABI rejected: ' + code);
+    }
+    return null;
+  } catch (error) {
+    return error?.ok === false ? error : failure('runtime_abi_mismatch', error?.message || 'runtime ABI check threw');
+  } finally {
+    for (const ptr of args) mod._free(ptr);
+  }
+}
 
 async function startRuntime2D(options) {
   // Resources acquired before publication still belong to this boot attempt.
@@ -1906,13 +2354,27 @@ async function startRuntime2D(options) {
 async function prepareRuntime2D({
   base, manifest, bundle, wasmBytes, shaderPackage,
   presentationCatalog = null, presentationProfile = null, projectShaderMaterials = [],
-  projectAtlas = [], projectUiFiles = [],
+  projectAtlas = [], projectUiFiles = [], projectLocales = [], spritePngArt = null,
   scriptUtf8, rmlUtf8, rcssUtf8, zhHansUtf8, enUsUtf8, zhHantUtf8, spritePngBytes, vfxJsonBytes, vfxJsonUtf8, signal,
   activeSessionRegistry: injectedSessionRegistry,
   crashStore: injectedCrashStore,
   fetchImpl,
 }, rollback) {
   void vfxJsonBytes;
+  // Manifest-backed res:// artifact lookup + fetch + SHA-256 IAsyncVFS Producer (PAL §4.1.1).
+  const manifestArtifactMap = new Map();
+  if (Array.isArray(manifest?.artifacts)) {
+    for (const entry of manifest.artifacts) {
+      if (entry && typeof entry.path === 'string' && entry.path.length > 0 &&
+          Number.isSafeInteger(entry.sizeBytes) && entry.sizeBytes > 0 &&
+          typeof entry.sha256 === 'string' && HEX64_RE.test(entry.sha256)) {
+        manifestArtifactMap.set(entry.path, { ...entry });
+      }
+    }
+  }
+  const levelPlans = await scriptLevelPlans(NOVA_WEB_HOST_CONFIG.scriptLevelAssetsSha256,
+    bundle, manifest, manifestArtifactMap);
+
   const hostFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
   if (typeof document === 'undefined') return failure('canvas_unavailable');
   const glCanvas = document.getElementById('nova-canvas');
@@ -1939,6 +2401,7 @@ async function prepareRuntime2D({
   let loseContextExt = null;
   let contextLost = false;
   let awaitingFirstFrame = true;
+  let bootFrameReady = null;
   let pendingLostResolvers = [];
   let pendingRestoredResolvers = [];
   const origGetContext = glCanvas.getContext;
@@ -1954,14 +2417,30 @@ async function prepareRuntime2D({
   const mod = await globalThis.createNovaRuntime2D({ wasmBinary: wasmBytes });
   if (signal.aborted) return failure('load_timeout');
 
+  const abiError = verifyCompiledRuntime(mod);
+  if (abiError) return abiError;
+  if (signal.aborted) return failure('load_timeout');
+
   const r2dMeta = bundle?.runtime2d || {};
+  const localeEdges = projectLocaleFallbacks(r2dMeta);
   function browserDpr(fallback) {
     const ratio = globalThis.devicePixelRatio;
     return Number.isFinite(ratio) && ratio > 0 ? Math.min(4.0, Math.max(0.5, ratio)) : fallback;
   }
+  // ResizeObserver reports fractions, but clientWidth rounds. Use the same
+  // untransformed layout for startup, explicit commits and duplicate notifications.
+  function readCanvasLayout(observedW, observedH) {
+    const style = globalThis.getComputedStyle?.(glCanvas);
+    function size(value, client, observed) {
+      const px = typeof value === 'string' && value.endsWith('px') ? parseFloat(value) : NaN;
+      if (Number.isFinite(px) && px > 0) return px;
+      return Number.isFinite(client) && client > 0 ? client : (Number.isFinite(observed) ? observed : 0);
+    }
+    return [size(style?.width, glCanvas.clientWidth, observedW),
+            size(style?.height, glCanvas.clientHeight, observedH)];
+  }
   const rawDpr = browserDpr(1.0);
-  const cssClientW = Number.isFinite(glCanvas.clientWidth) ? glCanvas.clientWidth : 0;
-  const cssClientH = Number.isFinite(glCanvas.clientHeight) ? glCanvas.clientHeight : 0;
+  const [cssClientW, cssClientH] = readCanvasLayout();
   const useResponsiveInit = typeof globalThis.ResizeObserver === 'function' && cssClientW >= 64 && cssClientH >= 64;
   const width = useResponsiveInit
     ? Math.min(8192, Math.max(64, Math.round(cssClientW * rawDpr)))
@@ -1994,6 +2473,7 @@ async function prepareRuntime2D({
   const attributionReport = await crashStore.reconcileAndBeginSession(sessionParts.decimal, {
     activeSiblingSessions,
     sessionRegistry,
+    signal,
   });
   // Persist the failure only after releasing local resources and the heartbeat.
   rollback.unshift(error => crashStore.recordConfirmedError(sessionParts.decimal, 'boot_failed',
@@ -2002,17 +2482,6 @@ async function prepareRuntime2D({
 
   const asyncRequests = createAsyncRequestTracker();
 
-  // Manifest-backed res:// artifact lookup + fetch + SHA-256 IAsyncVFS Producer (PAL §4.1.1).
-  const manifestArtifactMap = new Map();
-  if (Array.isArray(manifest?.artifacts)) {
-    for (const entry of manifest.artifacts) {
-      if (entry && typeof entry.path === 'string' && entry.path.length > 0 &&
-          Number.isSafeInteger(entry.sizeBytes) && entry.sizeBytes > 0 &&
-          typeof entry.sha256 === 'string' && HEX64_RE.test(entry.sha256)) {
-        manifestArtifactMap.set(entry.path, entry);
-      }
-    }
-  }
   const inFlightAsyncVfs = new Map();
   const levelReads = new Map();
   let submittingLevel = null;
@@ -2046,13 +2515,15 @@ async function prepareRuntime2D({
     currentLevel = null;
     for (const key of levelReads.keys()) finishLevelRead(key, { ok: false, staleDropped: true });
     for (const rec of inFlightAsyncVfs.values()) {
+      rec.canceled = true;
       try {
         rec.controller.abort();
       } catch {
         // Ignore already-aborted controller errors.
       }
     }
-    inFlightAsyncVfs.clear();
+    // Keep the full identity reserved until producer settlement on world change.
+    if (asyncRequests.closed) inFlightAsyncVfs.clear();
   }
 
   function reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, errCode) {
@@ -2072,7 +2543,9 @@ async function prepareRuntime2D({
     const startSessionGen = asyncRequests.sessionGen;
     const startWorldGen = asyncRequests.worldGen;
     const controller = new AbortController();
-    inFlightAsyncVfs.set(key, { controller, startSessionGen, startWorldGen });
+    const producer = { controller, startSessionGen, startWorldGen, canceled: false };
+    inFlightAsyncVfs.set(key, producer);
+    const explicitLevel = submittingLevel !== null;
     if (submittingLevel) {
       submittingLevel.key = key;
       levelReads.set(key, submittingLevel);
@@ -2109,65 +2582,24 @@ async function prepareRuntime2D({
           reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.OUT_OF_CAPACITY);
           return;
         }
-        const sizeLimit = entry.sizeBytes;
-        const resp = await hostFetch(new URL(entry.path, base), {
-          mode: 'same-origin',
-          redirect: 'error',
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        if (isStale()) {
-          reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.CANCELED);
-          return;
-        }
-        if (!resp.ok) {
-          reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.IO_ERROR);
-          return;
-        }
-        let bytes;
-        if (resp.body && typeof resp.body.getReader === 'function') {
-          const reader = resp.body.getReader();
-          const chunks = [];
-          let total = 0;
-          for (;;) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            total += value.length;
-            if (total > sizeLimit) {
-              await reader.cancel();
-              reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.OUT_OF_CAPACITY);
-              return;
-            }
-            chunks.push(value);
+        const indexes = levelPlans.get(relPath);
+        const timed = indexes && !explicitLevel;
+        async function fetchAll(elapsed) {
+          const stop = elapsed ? () => isStale() || elapsed() : isStale;
+          if (indexes?.length) {
+            const error = await readVfsLevelIndexes(indexes, NOVA_WEB_HOST_CONFIG.buildId,
+              hostFetch, base, controller.signal, stop);
+            if (error || stop()) return { error: stop() ? ASYNC_VFS_ERR.CANCELED : error };
           }
-          bytes = new Uint8Array(total);
-          let off = 0;
-          for (const chunk of chunks) {
-            bytes.set(chunk, off);
-            off += chunk.length;
-          }
-        } else {
-          bytes = new Uint8Array(await resp.arrayBuffer());
-          if (bytes.length > sizeLimit) {
-            reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.OUT_OF_CAPACITY);
-            return;
-          }
+          return readVfsArtifact(hostFetch, base, entry, controller.signal, stop);
         }
-        if (isStale()) {
-          reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.CANCELED);
-          return;
-        }
-        if (bytes.length !== entry.sizeBytes) {
-          reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.INCOMPATIBLE_CONTENT);
-          return;
-        }
-        const digest = await sha256HexBytes(bytes);
-        if (isStale()) {
-          reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.CANCELED);
-          return;
-        }
-        if (digest !== entry.sha256) {
-          reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo, ASYNC_VFS_ERR.INCOMPATIBLE_CONTENT);
+        const { bytes, error } = await (timed ? readScriptLevel(controller, fetchAll) : fetchAll());
+        if (inFlightAsyncVfs.get(key) !== producer) return;
+        if (error || isStale()) {
+          // Owner cancellation wins over a simultaneous failed transport.
+          // A script deadline alone remains IO_ERROR, not owner cancellation.
+          reportAsyncVfsFailure(sHi, sLo, wHi, wLo, rHi, rLo, vHi, vLo,
+            producer.canceled ? ASYNC_VFS_ERR.CANCELED : (error || ASYNC_VFS_ERR.CANCELED));
           return;
         }
         // PAL §4.1.1: Allocate staging in WASM first (may grow linear memory), then re-fetch HEAPU8.
@@ -2208,8 +2640,10 @@ async function prepareRuntime2D({
       } finally {
         // commit / abort / fail pump live PAL tickets synchronously. A script
         // may have retired the world without going through the JS restart API.
-        finishLevelRead(key, { ok: false, staleDropped: true });
-        if (inFlightAsyncVfs.get(key)?.controller === controller) inFlightAsyncVfs.delete(key);
+        if (inFlightAsyncVfs.get(key)?.controller === controller) {
+          finishLevelRead(key, { ok: false, staleDropped: true });
+          inFlightAsyncVfs.delete(key);
+        }
       }
     })();
     return true;
@@ -2221,7 +2655,7 @@ async function prepareRuntime2D({
     finishLevelRead(key, { ok: false, staleDropped: true });
     const rec = inFlightAsyncVfs.get(key);
     if (rec) {
-      inFlightAsyncVfs.delete(key);
+      rec.canceled = true;
       try {
         rec.controller.abort();
       } catch {
@@ -2229,6 +2663,110 @@ async function prepareRuntime2D({
       }
     }
   };
+
+  // RFC-0019: verified bytes are mounted synchronously before the first
+  // on_reset. Never publish a runnable host while this transaction is open.
+  const coldStartPresentation = {
+    profileConfigured: false,
+    catalogMounted: false,
+    explicitEmptyCatalog: Boolean(presentationCatalog?.explicitEmpty),
+    catalogRecordCount: presentationCatalog?.meta?.recordCount || 0,
+    registeredMaterials: 0,
+    spineEnabled: Boolean(presentationProfile?.spineEnabled || presentationCatalog?.spineEnabled),
+    computeEnabled: Boolean(presentationProfile?.computeEnabled || presentationCatalog?.computeEnabled),
+    computeRequestedMode: presentationProfile?.computeRequestedMode || 'Auto',
+  };
+  const needsPresentationConfig = Boolean(presentationProfile?.present || presentationCatalog);
+  const needsMount = needsPresentationConfig || Boolean(projectShaderMaterials?.length);
+  let mountFailure = null;
+  let mounted = false;
+  let mountOpen = false;
+  let mountReason = 'presentation_config_failed';
+  function applyInitialPackage() {
+    if (needsPresentationConfig) {
+      if (typeof mod._nova_r2d_configure_presentation !== 'function') {
+        return failure('presentation_config_failed', 'missing _nova_r2d_configure_presentation export');
+      }
+      const cfgOk = mod._nova_r2d_configure_presentation(
+        coldStartPresentation.spineEnabled ? 1 : 0,
+        coldStartPresentation.computeEnabled ? 1 : 0,
+        (presentationProfile?.computeRequestedModeCode ?? 0) | 0,
+        coldStartPresentation.explicitEmptyCatalog ? 1 : 0
+      );
+      if (!cfgOk) {
+        return failure('presentation_config_failed', mod.UTF8ToString(mod._nova_r2d_last_error()));
+      }
+      coldStartPresentation.profileConfigured = true;
+    }
+    if (presentationCatalog) {
+      mountReason = 'presentation_catalog_mount_failed';
+      if (typeof mod._nova_r2d_mount_presentation_catalog !== 'function') {
+        return failure('presentation_catalog_mount_failed', 'missing _nova_r2d_mount_presentation_catalog export');
+      }
+      const catAllocs = {};
+      let mountOk = 0;
+      try {
+        catAllocs.cat = presentationCatalog.catalogBytes?.byteLength
+          ? allocAssetBytes(mod, presentationCatalog.catalogBytes) : { ptr: 0, len: 0 };
+        catAllocs.pay = presentationCatalog.payloadBytes?.byteLength
+          ? allocAssetBytes(mod, presentationCatalog.payloadBytes) : { ptr: 0, len: 0 };
+        catAllocs.apiSha = allocUtf8(mod, manifest?.apiSchemaSha256 || '');
+        catAllocs.shaderSha = allocUtf8(mod, manifest?.prewarmManifest?.sha256 || '');
+        catAllocs.opSha = allocUtf8(mod, '');
+        mountOk = mod._nova_r2d_mount_presentation_catalog(
+          catAllocs.cat.ptr, catAllocs.cat.len,
+          catAllocs.pay.ptr, catAllocs.pay.len,
+          presentationCatalog.explicitEmpty ? 1 : 0,
+          coldStartPresentation.spineEnabled ? 1 : 0,
+          catAllocs.apiSha.ptr, catAllocs.shaderSha.ptr, catAllocs.opSha.ptr
+        );
+      } finally {
+        for (const a of Object.values(catAllocs)) {
+          if (a && a.ptr) mod._free(a.ptr);
+        }
+      }
+      if (!mountOk) {
+        return failure('presentation_catalog_mount_failed', mod.UTF8ToString(mod._nova_r2d_last_error()));
+      }
+      coldStartPresentation.catalogMounted = true;
+    }
+    if (Array.isArray(projectShaderMaterials) && projectShaderMaterials.length > 0) {
+      mountReason = 'project_material_register_failed';
+      if (typeof mod._nova_r2d_register_project_material !== 'function') {
+        return failure('project_material_register_failed', 'missing _nova_r2d_register_project_material export');
+      }
+      for (const mat of projectShaderMaterials) {
+        const mAllocs = {};
+        let regOk = 0;
+        try {
+          mAllocs.matId = allocUtf8(mod, mat.materialId);
+          mAllocs.passId = allocUtf8(mod, mat.passId);
+          mAllocs.vsSha = allocUtf8(mod, mat.vsLayoutSha256);
+          mAllocs.fsSha = allocUtf8(mod, mat.fsLayoutSha256);
+          mAllocs.matSha = allocUtf8(mod, mat.materialLayoutSha256);
+          mAllocs.vtxSha = allocUtf8(mod, mat.vertexLayoutSha256 || '');
+          regOk = mod._nova_r2d_register_project_material(
+            mat.materialSlotId >>> 0,
+            mat.blendModeCode | 0,
+            mat.isMesh ? 1 : 0,
+            mAllocs.matId.ptr, mAllocs.passId.ptr,
+            mAllocs.vsSha.ptr, mAllocs.fsSha.ptr, mAllocs.matSha.ptr, mAllocs.vtxSha.ptr,
+            mat.checkVertexLayout ? 1 : 0
+          );
+        } finally {
+          for (const a of Object.values(mAllocs)) {
+            if (a && a.ptr) mod._free(a.ptr);
+          }
+        }
+        if (!regOk) {
+          return failure('project_material_register_failed',
+            mat.materialId + ': ' + mod.UTF8ToString(mod._nova_r2d_last_error()));
+        }
+        ++coldStartPresentation.registeredMaterials;
+      }
+    }
+    return null;
+  }
 
   const allocs = {};
   let initOk = 0;
@@ -2252,15 +2790,83 @@ async function prepareRuntime2D({
     allocs.enUs = enUsUtf8 ? allocUtf8(mod, enUsUtf8) : { ptr: 0, len: 0 };
     allocs.zhHant = zhHantUtf8 ? allocUtf8(mod, zhHantUtf8) : { ptr: 0, len: 0 };
     allocs.buildId = allocUtf8(mod, NOVA_WEB_HOST_CONFIG.buildId);
-    allocs.prewarm = allocShaderBytes(mod, shaderPackage?.json);
-    allocs.nvsh = allocShaderBytes(mod, shaderPackage?.nvsh);
+    allocs.prewarm = allocAssetBytes(mod, shaderPackage?.json);
+    allocs.nvsh = allocAssetBytes(mod, shaderPackage?.nvsh);
     const uiTable = [];
     for (const file of projectUiFiles) {
       const path = allocs['uiPath' + uiTable.length] = allocUtf8(mod, file.path);
       const source = allocs['uiSource' + uiTable.length] = allocUtf8(mod, file.source);
       uiTable.push([path.ptr, path.len, source.ptr, source.len]);
     }
+    const localeTable = [];
+    const names = new Map();
+    function internLocale(tag) {
+      if (!names.has(tag)) {
+        const name = allocs['localeName' + names.size] = allocUtf8(mod, tag);
+        names.set(tag, name);
+      }
+      return names.get(tag);
+    }
+    for (const { tag, entry } of projectLocales) {
+      const csv = decodeUtf8(await checkedBytes(base, entry, signal), 'invalid_locale_utf8');
+      if (signal.aborted) return failure('load_timeout');
+      if (!csv || csv.includes('\0')) return failure('invalid_locale_utf8', tag);
+      const name = internLocale(tag);
+      const data = allocs['localeCsv' + localeTable.length] = allocUtf8(mod, csv);
+      localeTable.push([name.ptr, name.len, data.ptr, data.len]);
+    }
+    // ResetWorld can bind project assets during Initialize. Keep only one
+    // compressed copy per verified path in WASM until that synchronous call.
+    const textureTable = [];
+    const pngs = new Map();
+    for (const { id, width: tw, height: th, premultiplied, assetPath, entry, tileBytes } of projectAtlas) {
+      let png = pngs.get(entry.path);
+      if (!png) {
+        const bytes = entry === spritePngArt && spritePngBytes
+          ? spritePngBytes : await checkedBytes(base, entry, signal);
+        if (signal.aborted) return failure('load_timeout');
+        png = allocs['png' + pngs.size] = allocAssetBytes(mod, bytes);
+        pngs.set(entry.path, png);
+      }
+      // The engine resolves VFX using the original project path. entry.path
+      // includes the delivery prefix, so it cannot identify a logical resource.
+      const name = allocs['pngPath' + textureTable.length] = allocUtf8(mod, assetPath);
+      const row = [Math.floor(id / 0x100000000), id >>> 0, tw, th,
+                   premultiplied ? 1 : 0, png.ptr, png.len, name.ptr, name.len];
+      if (tileBytes) {
+        const tiles = allocs['tiles' + textureTable.length] = allocAssetBytes(mod, tileBytes);
+        // Field 9 remains the total texture count query. Keep whole-image rows unchanged.
+        row.push(0, tiles.ptr, tiles.len / PROJECT_TILE_BYTES);
+      }
+      textureTable.push(row);
+    }
+    mod.novaLocaleFallbacks = localeEdges.map(edge => {
+      const from = internLocale(edge.from), to = internLocale(edge.to);
+      return [from.ptr, from.len, to.ptr, to.len];
+    });
+    mod.novaProjectLocales = localeTable;
+    mod.novaProjectTextures = textureTable;
     mod.novaProjectUiFiles = uiTable;
+    if (needsMount) {
+      mountOpen = true;
+      mod.novaMountInitialPackage = () => {
+        if (!mountOpen) {
+          mountFailure ||= failure('presentation_config_failed', 'duplicate startup package mount');
+          return 0;
+        }
+        mountOpen = false;
+        try {
+          const error = applyInitialPackage();
+          mountFailure ||= error;
+          mounted = !mountFailure;
+          return mounted ? 1 : 0;
+        } catch (err) {
+          mountFailure = err?.ok === false ? err :
+            failure(mountReason, err?.message || 'startup package mount threw');
+          return 0;
+        }
+      };
+    }
     initOk = mod._nova_r2d_init(
       allocs.sel.ptr, allocs.game.ptr, allocs.scene.ptr, allocs.loc.ptr,
       levelId, width, height, dpr,
@@ -2274,108 +2880,24 @@ async function prepareRuntime2D({
       allocs.prewarm.ptr, allocs.prewarm.len, allocs.nvsh.ptr, allocs.nvsh.len
     );
   } finally {
+    mountOpen = false;
+    delete mod.novaMountInitialPackage;
+    delete mod.novaLocaleFallbacks;
+    delete mod.novaProjectLocales;
+    delete mod.novaProjectTextures;
     delete mod.novaProjectUiFiles;
     for (const a of Object.values(allocs)) {
       if (a && a.ptr) mod._free(a.ptr);
     }
   }
+  if (mountFailure) return mountFailure;
   if (!initOk) {
     const detail = mod.UTF8ToString(mod._nova_r2d_last_error());
     return failure('game_init_failed', detail);
   }
 
-  // TD-025 formal cold-start wiring: automatically apply build-manifest Spine/Compute profile switches,
-  // mount the verified NPAC presentation catalog, and register project material pipelines before first frame.
-  const coldStartPresentation = {
-    profileConfigured: false,
-    catalogMounted: false,
-    explicitEmptyCatalog: Boolean(presentationCatalog?.explicitEmpty),
-    catalogRecordCount: presentationCatalog?.meta?.recordCount || 0,
-    registeredMaterials: 0,
-    spineEnabled: Boolean(presentationProfile?.spineEnabled || presentationCatalog?.spineEnabled),
-    computeEnabled: Boolean(presentationProfile?.computeEnabled || presentationCatalog?.computeEnabled),
-    computeRequestedMode: presentationProfile?.computeRequestedMode || 'Auto',
-  };
-  const needsPresentationConfig = Boolean(presentationProfile?.present || presentationCatalog);
-  if (needsPresentationConfig) {
-    if (typeof mod._nova_r2d_configure_presentation !== 'function') {
-      return failure('presentation_config_failed', 'missing _nova_r2d_configure_presentation export');
-    }
-    const cfgOk = mod._nova_r2d_configure_presentation(
-      coldStartPresentation.spineEnabled ? 1 : 0,
-      coldStartPresentation.computeEnabled ? 1 : 0,
-      (presentationProfile?.computeRequestedModeCode ?? 0) | 0,
-      coldStartPresentation.explicitEmptyCatalog ? 1 : 0
-    );
-    if (!cfgOk) {
-      return failure('presentation_config_failed', mod.UTF8ToString(mod._nova_r2d_last_error()));
-    }
-    coldStartPresentation.profileConfigured = true;
-  }
-  if (presentationCatalog) {
-    if (typeof mod._nova_r2d_mount_presentation_catalog !== 'function') {
-      return failure('presentation_catalog_mount_failed', 'missing _nova_r2d_mount_presentation_catalog export');
-    }
-    const catAllocs = {};
-    let mountOk = 0;
-    try {
-      catAllocs.cat = presentationCatalog.catalogBytes?.byteLength
-        ? allocShaderBytes(mod, presentationCatalog.catalogBytes) : { ptr: 0, len: 0 };
-      catAllocs.pay = presentationCatalog.payloadBytes?.byteLength
-        ? allocShaderBytes(mod, presentationCatalog.payloadBytes) : { ptr: 0, len: 0 };
-      catAllocs.apiSha = allocUtf8(mod, manifest?.apiSchemaSha256 || '');
-      catAllocs.shaderSha = allocUtf8(mod, manifest?.prewarmManifest?.sha256 || '');
-      catAllocs.opSha = allocUtf8(mod, '');
-      mountOk = mod._nova_r2d_mount_presentation_catalog(
-        catAllocs.cat.ptr, catAllocs.cat.len,
-        catAllocs.pay.ptr, catAllocs.pay.len,
-        presentationCatalog.explicitEmpty ? 1 : 0,
-        coldStartPresentation.spineEnabled ? 1 : 0,
-        catAllocs.apiSha.ptr, catAllocs.shaderSha.ptr, catAllocs.opSha.ptr
-      );
-    } finally {
-      for (const a of Object.values(catAllocs)) {
-        if (a && a.ptr) mod._free(a.ptr);
-      }
-    }
-    if (!mountOk) {
-      return failure('presentation_catalog_mount_failed', mod.UTF8ToString(mod._nova_r2d_last_error()));
-    }
-    coldStartPresentation.catalogMounted = true;
-  }
-  if (Array.isArray(projectShaderMaterials) && projectShaderMaterials.length > 0) {
-    if (typeof mod._nova_r2d_register_project_material !== 'function') {
-      return failure('project_material_register_failed', 'missing _nova_r2d_register_project_material export');
-    }
-    for (const mat of projectShaderMaterials) {
-      const mAllocs = {};
-      let regOk = 0;
-      try {
-        mAllocs.matId = allocUtf8(mod, mat.materialId);
-        mAllocs.passId = allocUtf8(mod, mat.passId);
-        mAllocs.vsSha = allocUtf8(mod, mat.vsLayoutSha256);
-        mAllocs.fsSha = allocUtf8(mod, mat.fsLayoutSha256);
-        mAllocs.matSha = allocUtf8(mod, mat.materialLayoutSha256);
-        mAllocs.vtxSha = allocUtf8(mod, mat.vertexLayoutSha256 || '');
-        regOk = mod._nova_r2d_register_project_material(
-          mat.materialSlotId >>> 0,
-          mat.blendModeCode | 0,
-          mat.isMesh ? 1 : 0,
-          mAllocs.matId.ptr, mAllocs.passId.ptr,
-          mAllocs.vsSha.ptr, mAllocs.fsSha.ptr, mAllocs.matSha.ptr, mAllocs.vtxSha.ptr,
-          mat.checkVertexLayout ? 1 : 0
-        );
-      } finally {
-        for (const a of Object.values(mAllocs)) {
-          if (a && a.ptr) mod._free(a.ptr);
-        }
-      }
-      if (!regOk) {
-        return failure('project_material_register_failed',
-          mat.materialId + ': ' + mod.UTF8ToString(mod._nova_r2d_last_error()));
-      }
-      ++coldStartPresentation.registeredMaterials;
-    }
+  if (needsMount && !mounted) {
+    return failure('presentation_config_failed', 'missing synchronous startup package hook');
   }
 
   const statusEl = document.getElementById('nova-status');
@@ -2384,12 +2906,14 @@ async function prepareRuntime2D({
   let retryKey = '';
   let deviceRebuildPending = false;
   let firstFrameRedrawFailed = false;
+  let nextSurfaceRetryMs = 0;
   let recoveryAttemptCount = 0;
   let consecutiveRecoveryFailures = 0;
   let lastRecoveryError = '';
   const PERSISTENT_RECOVERY_FAILURE_THRESHOLD = 2;
 
   function resetRecoveryCounters() {
+    nextSurfaceRetryMs = 0;
     recoveryAttemptCount = 0;
     consecutiveRecoveryFailures = 0;
     lastRecoveryError = '';
@@ -2415,6 +2939,7 @@ async function prepareRuntime2D({
     delete statusEl.dataset.recoveryAttempts;
     delete statusEl.dataset.recoveryFailures;
     delete statusEl.dataset.recoveryPersistent;
+    delete statusEl.dataset.surfaceRejected;
     statusEl.dataset.reason = reason;
     if (typeof message === 'string') {
       statusEl.textContent = message;
@@ -2428,7 +2953,7 @@ async function prepareRuntime2D({
   }
 
   let gpuBackpressureFrames = 0;
-  let projectTextureCount = 0;
+  const projectTextureCount = projectAtlas.length;
   function getSnapshot() {
     const snap = JSON.parse(mod.UTF8ToString(mod._nova_r2d_snapshot_json()));
     snap.gpuBackpressureFrames = gpuBackpressureFrames;
@@ -2445,13 +2970,15 @@ async function prepareRuntime2D({
     return typeof mod._nova_r2d_surface_version === 'function' ? (mod._nova_r2d_surface_version() >>> 0) : 0;
   }
 
-  function finishFrame(result, operation, { fetchSnapshot = true } = {}) {
+  function finishFrame(result, operation, { fetchSnapshot = true, onPresented } = {}) {
     // G13 -> G15 Frame Result Protocol (0=fail, 1=presented, 2=busy, 3=no valid output).
-    // ZERO JS FBO blit, ZERO rAF JSON serialization, ZERO rAF DOM writes, ZERO glGetError().
+    // No JS FBO blit, rAF JSON serialization or glGetError. Only an active
+    // editor needs caret positioning, and unchanged positions do not write DOM.
     if (result === 2) ++gpuBackpressureFrames;
     else if (result !== 1 && result !== 3) {
       throw new Error(operation + '_failed:' + mod.UTF8ToString(mod._nova_r2d_last_error()));
     }
+    if (result === 1) onPresented?.();
     if (!fetchSnapshot) return null;
     // This outcome belongs to this call only. A later snapshot has no such result.
     const snapshot = getSnapshot();
@@ -2468,16 +2995,25 @@ async function prepareRuntime2D({
     const devGenBefore = currentDeviceGen();
     const surfVerBefore = currentSurfaceVer();
     const code = mod._nova_r2d_render();
+    if (code === 2) redrawPending = true;
     if (code !== 1) return code;
     if (contextLost || backgroundMask !== 0 || document.hidden ||
         (capturedGl && capturedGl.isContextLost()) ||
         currentDeviceGen() !== devGenBefore || currentSurfaceVer() !== surfVerBefore) return 3;
+    redrawPending = false;
+    waitFrames = 0;
     if (awaitingFirstFrame) {
       awaitingFirstFrame = false;
       lastRafMs = null;
       resetRecoveryCounters();
       setStatusBanner('playing', '', false);
+      bootFrameReady?.();
+      if (loopFaulted) {
+        loopFaulted = false;
+        startLoop();
+      }
     }
+    textInput?.sync();
     return 1;
   }
 
@@ -2490,14 +3026,23 @@ async function prepareRuntime2D({
     return loopRunning ? getSnapshot() : renderFrame();
   }
 
+  // Busy can follow a committed tick. Keep routing input to
+  // the next simulation step while retrying the latest committed world.
+  let redrawPending = false;
+  function notePresentation(code) {
+    if (code === 2) redrawPending = true;
+    else if (code === 1) { redrawPending = false; waitFrames = 0; }
+    return code;
+  }
+
   function advanceFrame(dtSeconds) {
     if (awaitingFirstFrame) return renderFrame();
-    return finishFrame(mod._nova_r2d_advance_frame(Number(dtSeconds)), 'advance', { fetchSnapshot: true });
+    return finishFrame(notePresentation(mod._nova_r2d_advance_frame(Number(dtSeconds))), 'advance', { onPresented: textInput?.sync });
   }
 
   function stepFixed(count = 1) {
     if (awaitingFirstFrame) return renderFrame();
-    return finishFrame(mod._nova_r2d_step_fixed(count | 0), 'step', { fetchSnapshot: true });
+    return finishFrame(notePresentation(mod._nova_r2d_step_fixed(count | 0)), 'step', { onPresented: textInput?.sync });
   }
 
   // Explicit on-demand screenshot readback (ONLY allocates/synchronizes/reads when requested!).
@@ -2537,11 +3082,7 @@ async function prepareRuntime2D({
       if (contextLost || (capturedGl && capturedGl.isContextLost())) return false;
       if (inputBlocked() && !wasHeld) return false;
     }
-    const ts = splitHostTimestampUs(hostUs);
-    if (typeof mod._nova_r2d_feed_key_mod === 'function') {
-      return Boolean(mod._nova_r2d_feed_key_mod(k, down ? 1 : 0, repeat ? 1 : 0, modifiers >>> 0, ts.hi, ts.lo));
-    }
-    return Boolean(mod._nova_r2d_feed_key(k, down ? 1 : 0, repeat ? 1 : 0, ts.hi, ts.lo));
+    return dispatchWebKey(mod, k, down, repeat, hostUs, modifiers);
   }
 
   function feedPointerMove(x, y, pointerId = 1, hostUs) {
@@ -2743,7 +3284,7 @@ async function prepareRuntime2D({
     return { ok: true, error: '' };
   }
 
-  function applySpritePngBytes(pngInput, projectTexture = null) {
+  function applySpritePngBytes(pngInput) {
     const bytes = pngInput instanceof Uint8Array ? pngInput : new Uint8Array(pngInput || []);
     if (bytes.length > MAX_URL_SPRITE_BYTES) {
       throw failure('size_limit_exceeded');
@@ -2761,16 +3302,6 @@ async function prepareRuntime2D({
     }
     let ok = 0;
     try {
-      if (projectTexture) {
-        const { id, width, height, premultiplied } = projectTexture;
-        ok = mod._nova_r2d_register_project_png(
-          Math.floor(id / 0x100000000), id >>> 0, ptr, bytes.length, width, height, premultiplied ? 1 : 0
-        );
-        if (!ok) throw failure('project_texture_load_failed',
-          projectTexture.entry.path + ': ' + mod.UTF8ToString(mod._nova_r2d_last_error()));
-        ++projectTextureCount;
-        return;
-      }
       ok = mod._nova_r2d_load_sprite_png(ptr, bytes.length);
     } finally {
       if (ptr) mod._free(ptr);
@@ -2944,12 +3475,6 @@ async function prepareRuntime2D({
     return { ok: Boolean(ok), lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
   }
 
-  // Stream one PNG at a time. Do not expose a partially registered runtime.
-  for (const texture of projectAtlas) {
-    const bytes = await checkedBytes(base, texture.entry, signal);
-    if (signal.aborted) return failure('load_timeout');
-    applySpritePngBytes(bytes, texture);
-  }
   if (spritePngBytes && spritePngBytes.length > 0) {
     const initPngRes = loadSpritePngBytes(spritePngBytes);
     if (!initPngRes.ok) {
@@ -2988,12 +3513,43 @@ async function prepareRuntime2D({
   // ZERO glGetError(), ZERO JSON serialization, ZERO DOM writes, ZERO JS FBO blits per frame.
   let rafId = 0;
   let loopRunning = false;
+  // Only a failed automatic loop may resume on recovery. An explicit stop
+  // (e.g. deterministic capture) always wins, even while the device is lost.
+  let loopFaulted = false;
   let lastRafMs = null;
+
+  // The rAF stamp is a monotonic wall clock. A throttled callback or a
+  // burst of fast retries alone cannot establish a persistent stall.
+  let waitStartMs = 0;
+  let waitFrames = 0;
+  let waitDevice = 0;
+  let waitSurface = 0;
+  let waitingForSurface = false;
+  function redrawTimeout(code, nowMs) {
+    if (bootFrameReady || backgroundMask || contextLost) {
+      waitFrames = 0;
+      return '';
+    }
+    const device = currentDeviceGen();
+    const surface = currentSurfaceVer();
+    if (!waitFrames || waitDevice !== device || waitSurface !== surface ||
+        waitingForSurface !== surfaceSyncPending || nowMs < waitStartMs) {
+      waitingForSurface = surfaceSyncPending;
+      waitDevice = device;
+      waitSurface = surface;
+      waitStartMs = nowMs;
+      waitFrames = 0;
+    }
+    if (++waitFrames < 8 || nowMs - waitStartMs < 5000) return '';
+    waitFrames = 0;
+    return code === 2 ? 'frame_backpressure_timeout' : 'frame_no_output_timeout';
+  }
 
   function rafTick(nowMs) {
     if (!loopRunning) return;
-    if (backgroundMask !== 0 || document.hidden || contextLost) {
+    if (backgroundMask !== 0 || document.hidden || contextLost || capturedGl?.isContextLost()) {
       lastRafMs = null;
+      waitFrames = 0;
       rafId = requestAnimationFrame(rafTick);
       return;
     }
@@ -3007,41 +3563,84 @@ async function prepareRuntime2D({
     if (awaitingFirstFrame) {
       // Recovery/startup first-frame gate: redraw committed state via RenderFrame (NEVER AdvanceFrame)
       // until result === 1 on unchanged (deviceGeneration, surfaceVersion) before releasing input.
+      // Keep an invalid automatic layout gated. Continue accepting resize
+      // events and explicit retries; poll at most once a second in their absence.
+      if (firstFrameRedrawFailed && nextSurfaceRetryMs && nowMs >= nextSurfaceRetryMs) {
+        nextSurfaceRetryMs = nowMs + 1000;
+        syncResponsiveSurface();
+      }
       if (!firstFrameRedrawFailed) {
         const redrawCode = redrawCommittedFrame();
         if (redrawCode === 2) ++gpuBackpressureFrames;
-        else if (redrawCode === 0) {
+        if (redrawCode === 2 || redrawCode === 3) {
+          const timeout = redrawTimeout(redrawCode, nowMs);
+          if (timeout && surfaceSyncPending) {
+            // The device and drawing buffer are still valid. Do not record a
+            // device loss or clear a capture merely because the new layout failed.
+            offerSurfaceRetry(nowMs);
+          } else if (timeout) handleFirstFrameRedrawFailure(timeout);
+        } else if (redrawCode === 0) {
           handleFirstFrameRedrawFailure(mod.UTF8ToString(mod._nova_r2d_last_error()) || 'first_frame_render_failed');
         }
       }
       rafId = requestAnimationFrame(rafTick);
       return;
     }
-    let dt = 0.0;
-    if (lastRafMs !== null && nowMs >= lastRafMs) {
-      // Kernel owns catch-up limits and records the full discarded wall time.
-      dt = (nowMs - lastRafMs) / 1000.0;
-    }
-    lastRafMs = nowMs;
     try {
-      finishFrame(mod._nova_r2d_advance_frame(Number(dt)), 'advance', { fetchSnapshot: false });
+      let code;
+      if (redrawPending) {
+        // Do not consume wall time, queue another step, or replay the last delta.
+        code = redrawCommittedFrame();
+        finishFrame(code, 'render', { fetchSnapshot: false });
+      } else {
+        // Kernel owns catch-up limits and records the full discarded wall time.
+        const dt = lastRafMs !== null && nowMs >= lastRafMs ? (nowMs - lastRafMs) / 1000.0 : 0.0;
+        lastRafMs = nowMs;
+        code = notePresentation(mod._nova_r2d_advance_frame(dt));
+        finishFrame(code, 'advance', { fetchSnapshot: false, onPresented: textInput?.sync });
+      }
+      // Normal advances can intentionally produce no output (e.g. a paused
+      // simulation). Only a pending redraw must make observable progress.
+      if (redrawPending) {
+        const timeout = redrawTimeout(code, nowMs);
+        if (timeout) throw new Error(timeout);
+      }
     } catch (err) {
       loopRunning = false;
+      loopFaulted = true;
+      lastRafMs = null;
+      awaitingFirstFrame = true;
       console.error('[NovaRuntime2D] rAF error:', err);
+      // A loss event can be queued behind the failing frame. It owns device
+      // recovery. Other hard failures require an explicit retry, never a
+      // replay of a possibly committed simulation step.
+      if (!contextLost && !capturedGl?.isContextLost()) {
+        firstFrameRedrawFailed = true;
+        lastRecoveryError = String(err?.message || 'advance_failed');
+        setStatusBanner('frame_failed', 'Frame failed. Redraw the last committed frame or reload.', true);
+        if (capturedGl) offerDeviceRetry({ mode: 'redraw', allowReload: true });
+        // A pointer-up while the gate is closed cannot reach the simulation.
+        // Release capture so the recovery controls are usable immediately.
+        cancelAllPointers();
+      }
       return;
     }
     rafId = requestAnimationFrame(rafTick);
   }
 
   function startLoop() {
-    if (loopRunning) return;
+    if (loopRunning || listeners.signal.aborted) return;
+    // Explicitly restarting a stopped capture is also a redraw request.
+    if (awaitingFirstFrame && !contextLost) firstFrameRedrawFailed = false;
     loopRunning = true;
     lastRafMs = null;
     rafId = requestAnimationFrame(rafTick);
   }
 
   function stopLoop() {
+    loopFaulted = false;
     loopRunning = false;
+    waitFrames = 0;
     lastRafMs = null;
     if (rafId) {
       cancelAnimationFrame(rafId);
@@ -3054,11 +3653,12 @@ async function prepareRuntime2D({
   rollback.push(() => listeners.abort());
   rollback.push(stopLoop);
   const lopts = { signal: listeners.signal };
+  const textInput = createWebTextInput(mod, glCanvas, inputBlocked, listeners.signal, pressedKeys);
 
   function toCanvasCoords(ev) {
     const box = glCanvas.getBoundingClientRect();
-    const x = (ev.clientX - box.left) * (glCanvas.width / Math.max(1, box.width));
-    const y = (ev.clientY - box.top) * (glCanvas.height / Math.max(1, box.height));
+    const x = (ev.clientX - box.left) * (glCanvas.width / (box.width > 0 ? box.width : 1));
+    const y = (ev.clientY - box.top) * (glCanvas.height / (box.height > 0 ? box.height : 1));
     return { x, y };
   }
 
@@ -3071,18 +3671,37 @@ async function prepareRuntime2D({
     return pt.x >= 0 && pt.y >= 0 && pt.x < glCanvas.width && pt.y < glCanvas.height;
   }
 
-  function readSafeAreaInsets() {
-    const cs = globalThis.getComputedStyle ? globalThis.getComputedStyle(document.documentElement) : null;
-    function parsePx(prop) {
-      if (!cs) return 0;
-      const v = parseFloat(cs.getPropertyValue(prop));
-      return Number.isFinite(v) && v >= 0 ? v : 0;
+  function readSafeAreaInsets(w, h, cssW = glCanvas.clientWidth, cssH = glCanvas.clientHeight) {
+    const root = globalThis.document?.documentElement;
+    const cs = globalThis.getComputedStyle ? globalThis.getComputedStyle(root) : null;
+    function px(prop) {
+      const value = cs ? parseFloat(cs.getPropertyValue(prop)) : 0;
+      return Number.isFinite(value) && value > 0 ? value : 0;
+    }
+    const top = px('--nova-safe-area-top'), bottom = px('--nova-safe-area-bottom');
+    const left = px('--nova-safe-area-left'), right = px('--nova-safe-area-right');
+    if (!(top || bottom || left || right)) return { top: 0, bottom: 0, left: 0, right: 0 };
+
+    // Match toCanvasCoords on a borderless canvas, including positive axis-aligned CSS scale.
+    // Use the layout viewport first. Keyboard and scroll clipping are not permanent insets.
+    const box = glCanvas.getBoundingClientRect?.();
+    const x = Number.isFinite(box?.left) ? box.left : 0;
+    const y = Number.isFinite(box?.top) ? box.top : 0;
+    const bw = Number.isFinite(box?.width) && box.width > 0 ? box.width : cssW;
+    const bh = Number.isFinite(box?.height) && box.height > 0 ? box.height : cssH;
+    const vw = root?.clientWidth || globalThis.innerWidth || globalThis.visualViewport?.width;
+    const vh = root?.clientHeight || globalThis.innerHeight || globalThis.visualViewport?.height;
+    if ((vw > 0 && (x >= vw || x + bw <= 0)) || (vh > 0 && (y >= vh || y + bh <= 0)))
+      return { top: 0, bottom: 0, left: 0, right: 0 };
+    function edge(inset, gap, size, pixels) {
+      const remaining = Math.max(0, inset - Math.max(0, gap));
+      return size > 0 ? Math.min(size, remaining) * (pixels / size) : remaining;
     }
     return {
-      top: parsePx('--nova-safe-area-top'),
-      bottom: parsePx('--nova-safe-area-bottom'),
-      left: parsePx('--nova-safe-area-left'),
-      right: parsePx('--nova-safe-area-right'),
+      top: edge(top, vh > 0 ? y : 0, bh, h),
+      bottom: edge(bottom, vh > 0 ? vh - y - bh : 0, bh, h),
+      left: edge(left, vw > 0 ? x : 0, bw, w),
+      right: edge(right, vw > 0 ? vw - x - bw : 0, bw, w),
     };
   }
 
@@ -3129,29 +3748,30 @@ async function prepareRuntime2D({
   }
 
   function updateSurface(nextWidth, nextHeight, nextDpr, safeArea) {
-    cancelAllPointers();
     const w = Math.min(8192, Math.max(64, Math.floor(Number.isFinite(nextWidth) ? nextWidth : glCanvas.width)));
     const h = Math.min(8192, Math.max(64, Math.floor(Number.isFinite(nextHeight) ? nextHeight : glCanvas.height)));
     const resolvedDpr = Number.isFinite(nextDpr) && nextDpr > 0 ? Math.min(8.0, Number(nextDpr)) : currentDpr;
-    const sa = safeArea && typeof safeArea === 'object' ? safeArea : readSafeAreaInsets();
+    // Explicit API insets are already in framebuffer pixels.
+    const sa = safeArea && typeof safeArea === 'object' ? safeArea : readSafeAreaInsets(w, h);
     const top = Number.isFinite(sa.top) && sa.top >= 0 ? Number(sa.top) : 0;
     const bottom = Number.isFinite(sa.bottom) && sa.bottom >= 0 ? Number(sa.bottom) : 0;
     const left = Number.isFinite(sa.left) && sa.left >= 0 ? Number(sa.left) : 0;
     const right = Number.isFinite(sa.right) && sa.right >= 0 ? Number(sa.right) : 0;
-    const prevW = glCanvas.width;
-    const prevH = glCanvas.height;
-    if (glCanvas.width !== (w | 0)) glCanvas.width = w | 0;
-    if (glCanvas.height !== (h | 0)) glCanvas.height = h | 0;
     if (!mod._nova_r2d_update_surface(w | 0, h | 0, resolvedDpr, top, bottom, left, right)) {
-      if (glCanvas.width !== prevW) glCanvas.width = prevW;
-      if (glCanvas.height !== prevH) glCanvas.height = prevH;
       throw new Error('update_surface_failed:' + mod.UTF8ToString(mod._nova_r2d_last_error()));
     }
+    // A canvas dimension assignment discards the drawing buffer, even if
+    // later rolled back. Publish only after WASM accepts the candidate.
+    cancelAllPointers();
+    if (glCanvas.width !== w) glCanvas.width = w;
+    if (glCanvas.height !== h) glCanvas.height = h;
     currentDpr = resolvedDpr;
     // An explicit surface can use a different render scale. Remember the real
     // screen scale separately so polling does not undo that choice on every rAF.
-    lastObservedDpr = browserDpr(lastObservedDpr);
-    surfaceSyncPending = false;
+    // Record the accompanying CSS observation only after the explicit commit.
+    // An unchanged resize event must not replace the chosen backing size or insets.
+    syncResponsiveSurface(undefined, undefined, true);
+    finishSurfaceSync();
     awaitingFirstFrame = true;
     lastRafMs = null;
     return presentWhenStopped();
@@ -3163,48 +3783,64 @@ async function prepareRuntime2D({
   let lastObservedSafeKey = '0,0,0,0';
   let surfaceSyncPending = useResponsiveInit;
 
-  function syncResponsiveSurface(overrideCssW, overrideCssH) {
+  function offerSurfaceRetry(nowMs) {
+    firstFrameRedrawFailed = true;
+    nextSurfaceRetryMs = nowMs + 1000;
+    lastRecoveryError = 'surface_update_timeout';
+    setStatusBanner('frame_failed', 'Display size unavailable. Resize the window or retry.', true, {
+      surfaceRejected: true,
+    });
+    offerDeviceRetry({ mode: 'redraw' });
+  }
+
+  function finishSurfaceSync() {
+    surfaceSyncPending = false;
+    if (!nextSurfaceRetryMs) return;
+    nextSurfaceRetryMs = 0;
+    firstFrameRedrawFailed = false;
+    // Keep input closed until the unchanged device/surface redraw succeeds.
+  }
+
+  function syncResponsiveSurface(overrideCssW, overrideCssH, observeOnly = false) {
     if (listeners.signal.aborted) return false;
     if (contextLost || (capturedGl && capturedGl.isContextLost())) {
       surfaceSyncPending = true;
       return false;
     }
-    const cssW = Number.isFinite(overrideCssW) && overrideCssW > 0
-      ? overrideCssW
-      : (Number.isFinite(glCanvas.clientWidth) ? glCanvas.clientWidth : 0);
-    const cssH = Number.isFinite(overrideCssH) && overrideCssH > 0
-      ? overrideCssH
-      : (Number.isFinite(glCanvas.clientHeight) ? glCanvas.clientHeight : 0);
+    const [cssW, cssH] = readCanvasLayout(overrideCssW, overrideCssH);
     const nextDpr = browserDpr(lastObservedDpr);
-    const sa = readSafeAreaInsets();
+    const w = Math.min(8192, cssW >= 64 ? Math.max(64, Math.round(cssW * nextDpr)) : Math.max(64, glCanvas.width | 0));
+    const h = Math.min(8192, cssH >= 64 ? Math.max(64, Math.round(cssH * nextDpr)) : Math.max(64, glCanvas.height | 0));
+    const sa = readSafeAreaInsets(w, h, cssW, cssH);
     const safeKey = `${sa.top},${sa.bottom},${sa.left},${sa.right}`;
+    if (observeOnly) {
+      lastObservedCssW = cssW;
+      lastObservedCssH = cssH;
+      lastObservedDpr = nextDpr;
+      lastObservedSafeKey = safeKey;
+      return true;
+    }
     if (cssW === lastObservedCssW && cssH === lastObservedCssH &&
         Math.abs(nextDpr - lastObservedDpr) < 1e-4 && safeKey === lastObservedSafeKey) {
-      surfaceSyncPending = false;
+      finishSurfaceSync();
       return true;
     }
     awaitingFirstFrame = true;
     lastRafMs = null;
-    cancelAllPointers();
-    const w = Math.min(8192, cssW >= 64 ? Math.max(64, Math.round(cssW * nextDpr)) : Math.max(64, glCanvas.width | 0));
-    const h = Math.min(8192, cssH >= 64 ? Math.max(64, Math.round(cssH * nextDpr)) : Math.max(64, glCanvas.height | 0));
-    const prevW = glCanvas.width;
-    const prevH = glCanvas.height;
-    if (glCanvas.width !== (w | 0)) glCanvas.width = w | 0;
-    if (glCanvas.height !== (h | 0)) glCanvas.height = h | 0;
     if (!mod._nova_r2d_update_surface(w | 0, h | 0, nextDpr, sa.top, sa.bottom, sa.left, sa.right)) {
-      if (glCanvas.width !== prevW) glCanvas.width = prevW;
-      if (glCanvas.height !== prevH) glCanvas.height = prevH;
       // Leave the previous observation uncommitted so the same size can retry.
       surfaceSyncPending = true;
       return false;
     }
+    cancelAllPointers();
+    if (glCanvas.width !== w) glCanvas.width = w;
+    if (glCanvas.height !== h) glCanvas.height = h;
     currentDpr = nextDpr;
     lastObservedCssW = cssW;
     lastObservedCssH = cssH;
     lastObservedDpr = nextDpr;
     lastObservedSafeKey = safeKey;
-    surfaceSyncPending = false;
+    finishSurfaceSync();
     return true;
   }
 
@@ -3281,6 +3917,7 @@ async function prepareRuntime2D({
     const pointerId = ev.pointerId || 1;
     const isTouch = ev.pointerType === 'touch';
     const tracked = activePointers.get(pointerId);
+    if (tracked && tracked.isTouch !== isTouch) return;
     if (tracked) {
       tracked.x = pt.x;
       tracked.y = pt.y;
@@ -3289,6 +3926,28 @@ async function prepareRuntime2D({
       if (!tracked) return;
       feedTouch(TOUCH_EVENT_KIND.MOVE, pt.x, pt.y, pointerId);
       return;
+    }
+    // Pointer Events sends only the first down and the final up. Intermediate
+    // chord changes are moves. A later full mask also repairs a missed move.
+    if (tracked && ev.pointerType === 'mouse' && Number.isInteger(ev.buttons)) {
+      if (ev.buttons === 0 && ev.isTrusted) {
+        handlePointerCancel(ev);
+        return;
+      }
+      if (ev.buttons > 0 && ev.buttons <= 31) {
+        // DOM buttons bits map to MouseLeft, Right, Middle, Back, Forward.
+        for (let bit = 0; bit < 5; bit++) {
+          const code = 256 + bit;
+          const down = (ev.buttons & (1 << bit)) !== 0;
+          if (tracked.buttons.has(code) === down) continue;
+          if (down) tracked.buttons.add(code);
+          else tracked.buttons.delete(code);
+          const change = splitHostTimestampUs();
+          mod._nova_r2d_feed_pointer_button(
+            code, down ? 1 : 0, pt.x, pt.y, pointerId >>> 0, change.hi, change.lo
+          );
+        }
+      }
     }
     const ts = splitHostTimestampUs();
     mod._nova_r2d_feed_pointer_move(pt.x, pt.y, pointerId >>> 0, ts.hi, ts.lo);
@@ -3302,6 +3961,7 @@ async function prepareRuntime2D({
     const isTouch = ev.pointerType === 'touch';
     const buttonCode = resolvePointerButtonCode(ev);
     let tracked = activePointers.get(pointerId);
+    if ((!isTouch && !buttonCode) || (tracked && tracked.isTouch !== isTouch)) return;
     if (!tracked) {
       tracked = {
         rawPointerId: ev.pointerId,
@@ -3333,16 +3993,21 @@ async function prepareRuntime2D({
     const isTouch = ev.pointerType === 'touch';
     const buttonCode = resolvePointerButtonCode(ev);
     const tracked = activePointers.get(pointerId);
-    if (tracked) {
-      tracked.buttons.delete(isTouch ? TOUCH_PRIMARY_CODE : buttonCode);
-      if (isTouch || tracked.buttons.size === 0) {
-        activePointers.delete(pointerId);
-        if (glCanvas.hasPointerCapture?.(ev.pointerId)) glCanvas.releasePointerCapture(ev.pointerId);
-      }
-    } else if (glCanvas.hasPointerCapture?.(ev.pointerId)) {
-      glCanvas.releasePointerCapture(ev.pointerId);
+    if (!tracked || tracked.isTouch !== isTouch) return;
+    // A final up with stale extra buttons means we missed an intermediate
+    // release. Cancel the ambiguous gesture instead of synthesizing clicks.
+    if (!isTouch && (tracked.buttons.size !== 1 || !tracked.buttons.has(buttonCode))) {
+      handlePointerCancel(ev);
+      return;
     }
-    if (inputBlocked()) return;
+    // A rejected responsive change may be withdrawn before the retry. If a
+    // held pointer ends behind that gate, retire it without generating a click.
+    if (inputBlocked()) {
+      handlePointerCancel(ev);
+      return;
+    }
+    activePointers.delete(pointerId);
+    if (glCanvas.hasPointerCapture?.(ev.pointerId)) glCanvas.releasePointerCapture(ev.pointerId);
     const pt = toCanvasCoords(ev);
     if (isTouch) {
       feedTouch(TOUCH_EVENT_KIND.UP, pt.x, pt.y, pointerId);
@@ -3367,8 +4032,16 @@ async function prepareRuntime2D({
       return;
     }
     if (inputBlocked() || ev.isComposing || ev.keyCode === 229) return;
+    // Printable text comes from beforeinput/input, never a second gameplay key.
+    if (textInput?.owns(ev.target) && ev.key?.length === 1) return;
     const code = resolveKeyCode(ev);
     if (!code) return;
+    // A physical editing key is already routed below. Suppress the browser's
+    // corresponding editing intent so it cannot delete or submit a second time.
+    if (textInput?.owns(ev.target) && (code === KEY_MAP.Backspace || code === KEY_MAP.Delete ||
+        code === KEY_MAP.Enter || code === KEY_MAP.NumpadEnter)) {
+      ev.preventDefault();
+    }
     if (code === KEY_MAP.Space || code === KEY_MAP.ArrowUp || code === KEY_MAP.ArrowDown ||
         code === KEY_MAP.ArrowLeft || code === KEY_MAP.ArrowRight || code === KEY_MAP.Tab) {
       ev.preventDefault();
@@ -3383,6 +4056,7 @@ async function prepareRuntime2D({
     }
     const code = resolveKeyCode(ev);
     if (!code) return;
+    if (textInput?.owns(ev.target) && !pressedKeys.has(code)) return;
     feedKey(code, false, false, undefined, resolveKeyModifiers(ev));
   }, lopts);
 
@@ -3397,6 +4071,7 @@ async function prepareRuntime2D({
       lastRafMs = null;
       if (!wasBlocked) {
         retryKey = '';
+        textInput?.release();
         pressedKeys.clear();
         cancelAllPointers(hostUs);
       }
@@ -3404,6 +4079,7 @@ async function prepareRuntime2D({
     const ts = splitHostTimestampUs(hostUs);
     const ok = Boolean(mod._nova_r2d_set_suspend_reason(bit, active ? 1 : 0, ts.hi, ts.lo));
     if (wasBlocked !== isBlocked) {
+      waitFrames = 0;
       onNovaLifecycle(isBlocked ? 'background' : 'foreground');
     }
     return ok;
@@ -3525,10 +4201,12 @@ async function prepareRuntime2D({
     if (listeners.signal.aborted || (contextLost && !deviceRebuildPending)) return;
     retryKey = '';
     pressedKeys.clear();
+    textInput?.release();
     cancelAllPointers();
     deviceRebuildPending = false;
     resetRecoveryCounters();
     contextLost = true;
+    waitFrames = 0;
     awaitingFirstFrame = true;
     lastRafMs = null;
     mod._nova_r2d_context_lost();
@@ -3583,6 +4261,7 @@ async function prepareRuntime2D({
         errDetail = mod.UTF8ToString(mod._nova_r2d_last_error()) || 'first_frame_render_failed';
         handleFirstFrameRedrawFailure(errDetail);
       }
+      if (loopFaulted && (renderCode === 2 || renderCode === 3)) startLoop();
       snap = getSnapshot();
       onNovaLifecycle('context_restored');
     } else {
@@ -3699,6 +4378,10 @@ async function prepareRuntime2D({
       errDetail = mod.UTF8ToString(mod._nova_r2d_last_error()) || 'first_frame_render_failed';
       handleFirstFrameRedrawFailure(errDetail);
     }
+    if (renderCode === 3 && surfaceSyncPending && nextSurfaceRetryMs) {
+      offerSurfaceRetry(performance.now());
+      errDetail = lastRecoveryError;
+    } else if (loopFaulted && (renderCode === 2 || renderCode === 3)) startLoop();
     return {
       ok: firstFrameDrawn && !errDetail,
       firstFrameDrawn,
@@ -3818,6 +4501,7 @@ async function prepareRuntime2D({
       rejectedLostSubmits: Number(gl.rejectedLostSubmits || 0),
       hasLoseContextExtension: Boolean(loseContextExt || ensureLoseContextExtension()),
       deviceRebuildPending: Boolean(deviceRebuildPending),
+      loopFaulted,
       firstFrameRedrawFailed: Boolean(firstFrameRedrawFailed),
       awaitingFirstFrame: Boolean(awaitingFirstFrame),
       recoveryAttemptCount,
@@ -3830,8 +4514,31 @@ async function prepareRuntime2D({
 
   // Render initial frame on GPU (0 WaitIdle, 0 readback) and start rAF loop.
   if (signal.aborted) return failure('load_timeout');
-  const initialSnapshot = renderFrame();
+  let initialSnapshot = renderFrame();
   startLoop();
+  // Do not publish the API or resolve __novaRuntime2DReady on busy/no output.
+  // Keep rAF and the recovery listeners live during this wait. Only the
+  // same-generation committed redraw opens the input gate. Abort runs normal
+  // startup rollback, including canceling the queued frame.
+  while (awaitingFirstFrame) {
+    let abort;
+    try {
+      await new Promise((resolve, reject) => {
+        bootFrameReady = resolve;
+        abort = () => reject(failure('load_timeout'));
+        if (signal.aborted) abort();
+        else signal.addEventListener('abort', abort, { once: true });
+      });
+    } finally {
+      signal.removeEventListener('abort', abort);
+      bootFrameReady = null;
+    }
+    if (signal.aborted) return failure('load_timeout');
+    if (!awaitingFirstFrame) {
+      initialSnapshot = getSnapshot();
+      initialSnapshot.frameResultCode = 1;
+    }
+  }
 
   const api = {
     ok: true,
@@ -3903,7 +4610,7 @@ async function prepareRuntime2D({
     },
     updateSurface,
     resize(w, h, nextDpr = 1.0) {
-      return updateSurface(w, h, nextDpr, readSafeAreaInsets());
+      return updateSurface(w, h, nextDpr);
     },
     shutdown() {
       asyncRequests.closeSession();
@@ -3946,12 +4653,16 @@ if (typeof module !== 'undefined' && module.exports) {
     resolveKeyModifiers,
     resolvePointerButtonCode,
     normalizeResVfsPath,
+    matchesProjectInputMap,
     splitHostTimestampUs,
     isValidBuildId,
     generateSessionId64,
     splitSessionId64,
     redactJsErrorSummary,
     inspectCrashMarkerRecord,
+    createWebTextInput,
+    projectLocaleEntries,
+    projectLocaleFallbacks,
     createAsyncRequestTracker,
     createActiveSessionRegistry,
     createSessionCrashStore,

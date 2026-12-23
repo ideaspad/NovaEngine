@@ -21,6 +21,8 @@
 
 ## 工程决策
 
+- [ADR-0032 运行时的提交、恢复与表现目标](0032-runtime-transactions.md) 提议中。
+
 - [ADR-0031 iOS Metal 构建与部署基线](0031-ios-metal-baseline.md) 已接受。Xcode 27 起，最低 iOS / iPadOS 15.0。对应 [N03 开发交接](../../specs/metal-plan.md)。
 
 - [ADR-0030 首次正式发布前允许破坏式迭代](0030-pre-release-iteration.md) 局部修订 ADR-0017、0026 的跨版本义务。

@@ -19,7 +19,9 @@ FIXTURE_DIR = REPO_ROOT / "tests" / "authoring" / "fixture_project"
 if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
-from qa_core.pipeline import QaBuildError, _check_export_identity, _resolve_export, run_headless_build
+from qa_core.pipeline import (
+    QaBuildError, _check_export_identity, _install_qa, _qa_output_identity, _resolve_export, run_headless_build,
+)
 from nova_qa import main as qa_main
 from qa_core.runner import audit_link_map, audit_native_pe_imports, audit_wasm_imports, validate_png_bytes
 from qa_core.session import (
@@ -189,6 +191,231 @@ class TestQaCli(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "in_repo_output")
 
+    def _qa_tree(self, path: Path, content: str) -> None:
+        path.mkdir(parents=True)
+        (path / "qa-build-manifest.json").write_text(json.dumps({
+            "ok": True, "runners": {"wasm": {}}, "publishedDir": str(self.tmp / "out")
+        }), encoding="utf-8")
+        (path / "proof").write_text(content, encoding="utf-8")
+
+    def test_install_restores_previous_and_same_candidate_can_retry(self) -> None:
+        out, candidate = self.tmp / "out", self.tmp / "work" / "new"
+        self._qa_tree(out, "old")
+        self._qa_tree(candidate, "new")
+        identity = _qa_output_identity(out)
+        replace = os.replace
+
+        def locked(source: Path, target: Path) -> None:
+            if source == candidate:
+                raise PermissionError("in use")
+            replace(source, target)
+
+        with mock.patch.object(os, "replace", side_effect=locked), self.assertRaises(QaBuildError) as ctx:
+            _install_qa(candidate, out, identity)
+        self.assertEqual(ctx.exception.code, "install_failed")
+        self.assertEqual((out / "proof").read_text(), "old")
+        self.assertEqual((candidate / "proof").read_text(), "new")
+        self.assertFalse((candidate.parent / "previous").exists())
+        _install_qa(candidate, out, identity)
+        self.assertEqual((out / "proof").read_text(), "new")
+        self.assertEqual(list(candidate.parent.iterdir()), [])
+
+    def test_qa_interrupt_after_either_rename_preserves_live_directory(self) -> None:
+        out, candidate = self.tmp / "out", self.tmp / "work" / "new"
+        self._qa_tree(out, "previous")
+        self._qa_tree(candidate, "replacement")
+        original = _qa_output_identity(out)
+        backup = candidate.parent / "previous"
+        replace = os.replace
+
+        def interrupt_after_backup(source: Path, target: Path) -> None:
+            replace(source, target)
+            if target == backup:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(os, "replace", side_effect=interrupt_after_backup), self.assertRaises(KeyboardInterrupt):
+            _install_qa(candidate, out, original)
+        self.assertTrue((out / "proof").is_file())
+        self.assertEqual((out / "proof").read_text(), "previous")
+        self.assertEqual((candidate / "proof").read_text(), "replacement")
+        self.assertFalse(backup.exists())
+
+        def interrupt_after_install(source: Path, target: Path) -> None:
+            replace(source, target)
+            if source == candidate:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(os, "replace", side_effect=interrupt_after_install), self.assertRaises(KeyboardInterrupt):
+            _install_qa(candidate, out, original)
+        self.assertEqual((out / "proof").read_text(), "replacement")
+        self.assertFalse(candidate.exists())
+        self.assertEqual((backup / "proof").read_text(), "previous")
+
+    def test_qa_prior_publication_can_upgrade_in_place_but_not_as_a_copy(self) -> None:
+        out, candidate = self.tmp / "out", self.tmp / "work" / "new"
+        self._qa_tree(out, "previous")
+        self._qa_tree(candidate, "replacement")
+        copied = self.tmp / "manual-copy"
+        shutil.copytree(out, copied)
+        with self.assertRaises(QaBuildError) as ctx:
+            _qa_output_identity(copied)
+        self.assertEqual(ctx.exception.code, "unrelated_output")
+        _install_qa(candidate, out, _qa_output_identity(out))
+        self.assertEqual((out / "proof").read_text(), "replacement")
+        self.assertEqual((copied / "proof").read_text(), "previous")
+        self.assertFalse((candidate.parent / "previous").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows publication paths")
+    def test_qa_publication_checks_the_final_windows_path_before_either_rename(self) -> None:
+        def extended(path: Path) -> Path:
+            raw = str(path.absolute())
+            if raw.startswith("\\\\?\\"):
+                return path
+            if raw.startswith("\\\\"):
+                return Path("\\\\?\\UNC\\" + raw[2:])
+            return Path("\\\\?\\" + raw)
+
+        def units(path: Path) -> int:
+            return len(str(path).encode("utf-16-le")) // 2
+
+        for use_prefix in (False, True):
+            with self.subTest(extended=use_prefix):
+                base = self.tmp / ("extended" if use_prefix else "plain")
+                base.mkdir()
+                root = extended(base) if use_prefix else base
+                out = root / ("out" + "\U0001f680" * 24)
+                candidate = root / "work" / "new"
+                self._qa_tree(out, "previous")
+                self._qa_tree(candidate, "new")
+                for tree in (out, candidate):
+                    manifest = tree / "qa-build-manifest.json"
+                    data = json.loads(manifest.read_text(encoding="utf-8"))
+                    data["publishedDir"] = str(out)
+                    manifest.write_text(json.dumps(data), encoding="utf-8")
+                relative = Path("exported_package") / ("x" * (262 - units(out / "exported_package") - 1))
+                final = out / relative
+                self.assertEqual(units(final), 262)
+                self.assertLess(len(str(final)), 260)
+                (candidate / relative).parent.mkdir()
+                (candidate / relative).write_bytes(b"asset")
+
+                # Establish the host's actual read capability independently.
+                control = root / ("c" * (262 - units(root) - 1))
+                extended(control).write_bytes(b"control")
+                try:
+                    try:
+                        supported = control.read_bytes() == b"control"
+                    except OSError:
+                        supported = False
+                finally:
+                    extended(control).unlink()
+                if use_prefix:
+                    self.assertTrue(supported)
+                previous = _qa_output_identity(out)
+                if supported:
+                    _install_qa(candidate, out, previous)
+                    try:
+                        self.assertEqual(final.read_bytes(), b"asset")
+                        self.assertEqual((out / "proof").read_text(), "new")
+                    finally:
+                        extended(final).unlink()
+                else:
+                    with mock.patch.object(os, "replace") as move, self.assertRaises(QaBuildError) as ctx:
+                        _install_qa(candidate, out, previous)
+                    move.assert_not_called()
+                    self.assertEqual(ctx.exception.code, "output_path_unusable")
+                    self.assertEqual(ctx.exception.details["utf16Units"], 262)
+                    self.assertEqual((out / "proof").read_text(), "previous")
+                    self.assertEqual((candidate / relative).read_bytes(), b"asset")
+                self.assertFalse((candidate.parent / "previous").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended and ordinary path aliases")
+    def test_qa_mixed_windows_path_forms_preserve_overlap_checks(self) -> None:
+        base = self.tmp.resolve()
+        ordinary = str(base)
+        if ordinary.startswith("\\\\?\\UNC\\"):
+            base = Path("\\\\" + ordinary[8:])
+        elif ordinary.startswith("\\\\?\\"):
+            base = Path(ordinary[4:])
+        raw = str(base)
+        extended = Path("\\\\?\\UNC\\" + raw[2:] if raw.startswith("\\\\") else "\\\\?\\" + raw)
+        source, repo = base / "data" / "game", base / "repo"
+        source.mkdir(parents=True)
+        repo.mkdir()
+        with mock.patch("qa_core.pipeline.REPO_ROOT", repo), mock.patch("qa_core.pipeline._resolve_export") as resolve:
+            resolve.side_effect = AssertionError("Overlap reached export resolution")
+            for project, out, reason in (
+                (source, extended / "data" / "game" / "out", "project_overlap"),
+                (extended / "data" / "game", source / "new" / "out", "project_overlap"),
+                (source, extended / "data", "project_overlap"),
+                (source, extended / "repo" / "out", "in_repo_output"),
+                (source, extended, "in_repo_output"),
+            ):
+                with self.subTest(project=project, out=out):
+                    with self.assertRaises(QaBuildError) as ctx:
+                        run_headless_build(project_dir=project, out_dir=out, targets=("wasm",))
+                    self.assertEqual(ctx.exception.code, reason)
+            resolve.assert_not_called()
+
+    def test_blocked_restore_reports_and_preserves_previous(self) -> None:
+        out, candidate = self.tmp / "out", self.tmp / "work" / "new"
+        self._qa_tree(out, "only previous copy")
+        self._qa_tree(candidate, "candidate")
+        replace = os.replace
+
+        def locked(source: Path, target: Path) -> None:
+            if target == out:
+                raise PermissionError("busy")
+            replace(source, target)
+
+        with mock.patch.object(os, "replace", side_effect=locked), self.assertRaises(QaBuildError) as ctx:
+            _install_qa(candidate, out, _qa_output_identity(out))
+        self.assertEqual(ctx.exception.code, "restore_failed")
+        recovery = Path(ctx.exception.details["previous"])
+        self.assertEqual(recovery, candidate.parent / "previous")
+        self.assertEqual((recovery / "proof").read_text(), "only previous copy")
+        self.assertFalse(out.exists())
+
+    def test_foreign_or_replaced_output_is_not_removed(self) -> None:
+        out, candidate = self.tmp / "out", self.tmp / "work" / "new"
+        self._qa_tree(candidate, "candidate")
+        out.mkdir()
+        (out / "user.txt").write_text("keep")
+        with self.assertRaises(QaBuildError) as ctx:
+            run_headless_build(project_dir=FIXTURE_DIR, out_dir=out, targets=("wasm",))
+        self.assertEqual(ctx.exception.code, "unrelated_output")
+        self.assertEqual((out / "user.txt").read_text(), "keep")
+        out.rename(self.tmp / "unrelated")
+        self._qa_tree(out, "first")
+        identity = _qa_output_identity(out)
+        out.rename(self.tmp / "first")
+        self._qa_tree(out, "second")
+        for original in (None, identity):
+            with self.assertRaises(QaBuildError) as ctx:
+                _install_qa(candidate, out, original)
+            self.assertEqual(ctx.exception.code, "output_changed")
+        self.assertEqual((out / "proof").read_text(), "second")
+        self.assertEqual((candidate / "proof").read_text(), "candidate")
+
+    def test_qa_private_staging_preserves_old_name_and_output(self) -> None:
+        # A nested export used to repeat the destination name in two staging paths.
+        out = self.tmp / ("out" + "x" * 50)
+        old_staging = self.tmp / f".{out.name}.staging"
+        old_staging.mkdir()
+        (old_staging / "marker").write_bytes(b"previous attempt")
+        out.mkdir()
+        original = set(self.tmp.iterdir())
+        with self.assertRaises(QaBuildError) as ctx:
+            run_headless_build(project_dir=FIXTURE_DIR, out_dir=out, targets=("wasm",),
+                               fail_export_stage="05_plan_generate")
+        self.assertEqual(ctx.exception.code, "project_export_failed")
+        diagnostic = json.loads(ctx.exception.details["stderr"])
+        self.assertEqual(diagnostic["code"], "injected_mid_stage_failure")
+        self.assertEqual(diagnostic["stage"], "05_plan_generate")
+        self.assertEqual((old_staging / "marker").read_bytes(), b"previous attempt")
+        self.assertEqual(list(out.iterdir()), [])
+        self.assertEqual(set(self.tmp.iterdir()), original)
+
     def test_negative_cook_failure_blocks_publication(self) -> None:
         out_dir = self.tmp / "neg_cook_pub"
         with self.assertRaises(QaBuildError) as ctx:
@@ -320,6 +547,74 @@ class TestQaCli(unittest.TestCase):
                 else:
                     self.assertNotIn("--web-script-profile", export_cmd)
                 self.assertFalse((self.tmp / "pub").exists())
+
+    def test_build_runner_errors_precede_export_and_preserve_prior_qa(self) -> None:
+        out = self.tmp / "out"
+        self._qa_tree(out, "keep")
+        for targets, expected in (
+            ((), "empty_targets"),
+            (("wasm", "wasm"), "duplicate_target"),
+            (("wasm", "other"), "unsupported_target"),
+            (("other", "native", "native"), "retired_target_adr0021"),
+        ):
+            with self.subTest(targets=targets), mock.patch("qa_core.pipeline.run_argv") as runner:
+                with self.assertRaises(QaBuildError) as ctx:
+                    run_headless_build(project_dir=self.tmp / "missing", out_dir=out, targets=targets)
+                self.assertEqual((ctx.exception.step, ctx.exception.code), ("00_preflight", expected))
+                with mock.patch("nova_qa._emit") as emit:
+                    rc = qa_main(["build", "--project", str(FIXTURE_DIR), "--out", str(out),
+                                  "--targets", ",".join(targets) or " , "])
+                self.assertEqual(rc, 2)
+                self.assertEqual(emit.call_args.args[0]["code"], expected)
+                runner.assert_not_called()
+                self.assertEqual((out / "proof").read_text(), "keep")
+                self.assertEqual(list(self.tmp.iterdir()), [out])
+
+    def test_default_build_records_only_published_runner_paths(self) -> None:
+        out = self.tmp / "out"
+        self._qa_tree(out, "previous")
+        caps, _ = _resolve_export(FIXTURE_DIR, "web", "release-2d-web-static", None, None)
+        identity = {"target": caps["target"], "profile": caps["profile"], "buildId": "a" * 64}
+
+        def invoke(argv, **kwargs):
+            if "cook" in argv:
+                return 0, json.dumps({"tree": "b" * 64}), ""
+            if "export" in argv:
+                dest = Path(argv[argv.index("--out") + 1])
+                dest.mkdir()
+                (dest / "build-manifest.json").write_text(
+                    json.dumps({**identity, "capabilityTable": caps}), encoding="utf-8")
+                return 0, json.dumps({**identity, "ok": True, "backend": caps["gpuBackend"]}), ""
+            if "validate" in argv:
+                return 0, '{"ok": true}', ""
+            if "--build" in argv:
+                build = Path(argv[argv.index("--build") + 1])
+                (build / "bin").mkdir(parents=True)
+                (build / "nova_qa_runner.map").write_text("libnova_test.a(test.o)", encoding="utf-8")
+                for name in ("nova_qa_runner", "nova_qa_purity_probe"):
+                    for ext in (".js", ".wasm"):
+                        (build / "bin" / (name + ext)).write_bytes(b"artifact")
+                return 0, "", ""
+            if argv[0] == "node":
+                return 0, "NOVA_QA_PURITY ok leaks=0", ""
+            self.assertIn("-G", argv)
+            return 0, "", ""
+
+        with mock.patch("qa_core.pipeline.run_argv", side_effect=invoke), \
+                mock.patch("qa_core.pipeline.verify_cooked_bundle_dir"), \
+                mock.patch("qa_core.pipeline.audit_wasm_imports", return_value={"ok": True}):
+            result = run_headless_build(project_dir=FIXTURE_DIR, out_dir=out)
+        self.assertEqual(result, json.loads((out / "qa-build-manifest.json").read_text(encoding="utf-8")))
+        self.assertEqual(set(result["runners"]), {"wasm"})
+        record = result["runners"]["wasm"]
+        for path, name in ((record["runnerPath"], "nova_qa_runner.js"),
+                           (record["purityPath"], "nova_qa_purity_probe.js"),
+                           (record["linkMapAudit"]["mapPath"], "nova_qa_runner.map")):
+            self.assertEqual(Path(path), out.resolve() / "bin" / "wasm" / name)
+            self.assertTrue(Path(path).read_bytes())
+        self.assertTrue((out / "exported_package" / "build-manifest.json").is_file())
+        self.assertFalse((out / "proof").exists())
+        self.assertEqual(list(self.tmp.iterdir()), [out])
 
     def test_qa_export_mismatches_fail_before_cooking(self) -> None:
         out = self.tmp / "pub"
@@ -596,6 +891,25 @@ class TestQaCli(unittest.TestCase):
                 },
             ],
         }
+
+    def test_probe08_gpu_capture_malformed_fields(self) -> None:
+        from qa_core.session import verify_gpu_capture_session
+
+        def check(mutate, expected):
+            payload = self._make_gpu_payload()
+            mutate(payload, payload["captures"][0])
+            rc, summary = verify_gpu_capture_session(payload)
+            self.assertEqual(rc, 2, summary)
+            self.assertEqual(summary["code"], expected, summary)
+
+        for value in [float("nan"), float("inf"), -float("inf"), 10**500, False]:
+            check(lambda _, r: r["domHitBox"]["rect"].__setitem__(0, value), "VersionMismatch")
+        check(lambda _, r: r.pop("submittedFrameId"), "VersionMismatch")
+        for key, value in [("simTick", True), ("worldEpoch", 1.0), ("deviceEpoch", 8),
+                           ("frameId", 88), ("stateHash", "different")]:
+            check(lambda _, r: r["sceneSnapshot"].update({key: value}), "VersionMismatch")
+        check(lambda p, _: p.update(ok="false"), "InvalidState")
+        check(lambda p, _: p.update(leaks=False), "InvalidState")
 
     def test_probe08_gpu_capture_verification_positive_and_four_negatives(self) -> None:
         for src, adapter in (

@@ -97,6 +97,12 @@ public:
     NullDevice(AllocatorContext allocator, const DeviceDesc& desc) noexcept;
     ~NullDevice() override = default;
 
+    // The test owns the backing string until replacement or device destruction.
+    void SetShaderCacheIdentityForTest(ShaderCacheIdentity id) noexcept { m_testShaderIdentity = id; }
+    [[nodiscard]] ShaderCacheIdentity GetShaderCacheIdentity() const noexcept override {
+        return m_testShaderIdentity;
+    }
+
     [[nodiscard]] static DeviceCaps NullCaps() noexcept;
     [[nodiscard]] static Result<Unique<NullDevice>> Create(AllocatorContext allocator, const DeviceDesc& desc,
                                                            String* outDiagnostic = nullptr) noexcept;
@@ -122,6 +128,7 @@ public:
     [[nodiscard]] u32 AuditCount() const noexcept { return m_auditCount; }
 
 private:
+    ShaderCacheIdentity m_testShaderIdentity{};
     void OnBackendCreate(ResourceKind kind, u64 handleRaw, u64 backendId) noexcept override;
     void OnBackendDestroy(ResourceKind kind, u64 handleRaw, u64 backendId) noexcept override;
     void OnSubmissionPublished(SubmissionToken token, const CommandBuffer& commandBuffer) noexcept override;

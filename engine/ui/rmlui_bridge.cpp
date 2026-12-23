@@ -491,11 +491,10 @@ Rml::ElementDocument* FindTopLiveDocument(Rml::Context* rmlCtx, const Rml::Eleme
 
 Rml::Input::KeyIdentifier TranslateKeyCodeToRml(uint32_t keyCode) noexcept {
     using K = Rml::Input::KeyIdentifier;
+    // The host sends physical key identifiers. Lower-case text reaches
+    // ProcessTextInput separately. Its ASCII range overlaps Numpad1..F11.
     if (keyCode >= 'A' && keyCode <= 'Z') {
         return static_cast<K>(K::KI_A + (keyCode - 'A'));
-    }
-    if (keyCode >= 'a' && keyCode <= 'z') {
-        return static_cast<K>(K::KI_A + (keyCode - 'a'));
     }
     if (keyCode >= '0' && keyCode <= '9') {
         return static_cast<K>(K::KI_0 + (keyCode - '0'));
@@ -841,6 +840,7 @@ void UiSystemImpl::InvalidateDocumentElementHandles(ContextSlot& ctx) noexcept {
     }
     ctx.elementIndex.Clear();
     ctx.hiddenElementRects.Clear();
+    ctx.imeInterrupted |= ctx.ime.composing;
     ctx.focusedElement = nullptr;
     ctx.focusedElementOwner = nullptr;
     ctx.ime = UiImeState{};
@@ -870,6 +870,7 @@ void UiSystemImpl::PruneStaleElementHandles(ContextSlot& ctx, const Rml::Element
         const Rml::ElementDocument* focusOwner = ctx.focusedElementOwner;
         if (focusOwner == nullptr || (closedDoc != nullptr && focusOwner == closedDoc) ||
             !IsDocumentAliveInContext(ctx.rmlContext, focusOwner)) {
+            ctx.imeInterrupted |= ctx.ime.composing;
             ctx.focusedElement = nullptr;
             ctx.focusedElementOwner = nullptr;
             ctx.ime = UiImeState{};
@@ -1138,7 +1139,6 @@ void UiSystem::Shutdown() noexcept {
     m_impl = nullptr;
 
     if (impl->initialized) {
-        NovaTrackedDocument::SetActiveLayoutCounter(nullptr, nullptr);
         for (uint32_t i = 0; i < kMaxContexts; ++i) {
             ContextSlot& ctx = impl->contexts[i];
             if (ctx.alive) {
@@ -1238,6 +1238,15 @@ void UiSystem::NotifyExternalTextureInvalidation(rhi::TextureHandle texture,
     }
 }
 
+void detail::ContextKeyboard::OnActivate(Rml::TextInputContext* active) {
+    // All RmlUi calls run on the UI thread. Keep this counter across context
+    // and UiSystem teardown so a queued host callback cannot alias a new edit.
+    static uint64_t next = 1u;
+    input = active;
+    generation = next;
+    if (next != 0u) ++next;
+}
+
 Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, int32_t height, float dpr) noexcept {
     if (!IsInitialized()) {
         return Result<UiContextHandle>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
@@ -1260,13 +1269,19 @@ Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, 
         return Result<UiContextHandle>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "max UI contexts reached", 4));
     }
 
-    Rml::Context* rmlCtx = Rml::CreateContext(Rml::String(name.Data(), name.Size()), Rml::Vector2i(width, height));
+    ContextSlot& ctx = m_impl->contexts[freeSlot];
+    ctx.keyboard.system = &m_impl->systemInterface;
+    ctx.keyboard.OnDeactivate(ctx.keyboard.input);
+    Rml::Context* rmlCtx = Rml::CreateContext(Rml::String(name.Data(), name.Size()), Rml::Vector2i(width, height),
+                                               nullptr, &ctx.keyboard);
     if (rmlCtx == nullptr) {
         return Result<UiContextHandle>::Failure(MakeUiError(ErrorCode::InternalError, "Rml::CreateContext failed", 5));
     }
     rmlCtx->SetDensityIndependentPixelRatio(dpr);
+    for (const char* event : {"focus", "keydown", "textinput", "mousedown", "dblclick", "drag"}) {
+        rmlCtx->AddEventListener(event, &ctx.keyboard, true);
+    }
 
-    ContextSlot& ctx = m_impl->contexts[freeSlot];
     const uint32_t gen = ctx.generation;
     ctx.subscription = {};
     ctx.pendingFields = nullptr;
@@ -1277,6 +1292,7 @@ Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, 
     ctx.height = height;
     ctx.dpr = dpr;
     ctx.pendingResize = false;
+    ctx.viewport = UiRectI{0, 0, width, height};
     ctx.rmlContext = rmlCtx;
     ctx.activeDocument = nullptr;
     ctx.primaryDocument = nullptr;
@@ -1284,8 +1300,12 @@ Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, 
     ctx.documentGeneration = 1u;
     ctx.initialLayoutDone = false;
     ctx.inputEnabled = false;
+    ctx.retryFontLayout = false;
+    ctx.fontWaitingOnGpu = false;
+    ctx.fontRedraw = ContextSlot::FontRedraw::Idle;
     ctx.localeBlocked = false;
     ctx.lastUpdateTime = 0.0;
+    ctx.imeInterrupted = false;
     ctx.dirty = false;
     ctx.worldKey = 1u;
     ctx.targetTick = 0u;
@@ -1356,6 +1376,11 @@ bool UiSystem::IsContextAlive(UiContextHandle context) const noexcept {
 }
 
 Result<void> UiSystem::ResizeContext(UiContextHandle context, int32_t width, int32_t height, float dpr) noexcept {
+    return SetContextViewport(context, width, height, dpr, UiRectI{0, 0, width, height});
+}
+
+Result<void> UiSystem::SetContextViewport(UiContextHandle context, int32_t width, int32_t height, float dpr,
+                                          UiRectI viewport) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
     }
@@ -1367,15 +1392,61 @@ Result<void> UiSystem::ResizeContext(UiContextHandle context, int32_t width, int
     if (width <= 0 || height <= 0 || !std::isfinite(dpr) || !(dpr > 0.0f)) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid resize dimensions or DPR", 3));
     }
-    if (ctx->width == width && ctx->height == height && ctx->dpr == dpr) {
+    if (viewport.x < 0 || viewport.y < 0 || viewport.IsEmpty() ||
+        viewport.x > width - viewport.width || viewport.y > height - viewport.height) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "UI viewport outside target", 4));
+    }
+    const UiRectI& prev = ctx->viewport;
+    if (ctx->width == width && ctx->height == height && ctx->dpr == dpr &&
+        viewport.x == prev.x && viewport.y == prev.y && viewport.width == prev.width && viewport.height == prev.height) {
         return Result<void>::Success();
     }
     ctx->width = width;
     ctx->height = height;
     ctx->dpr = dpr;
+    ctx->viewport = viewport;
     ctx->pendingResize = true;
     ctx->dirty = true;
     return Result<void>::Success();
+}
+
+// Resolve live documents when invalidating. A window can close or be
+// replaced between the original failure and the next retry.
+static void InvalidateDocumentLayouts(Rml::Context* context) noexcept {
+    for (int i = 0; i < context->GetNumDocuments(); ++i) {
+        if (auto* doc = rmlui_dynamic_cast<NovaTrackedDocument*>(context->GetDocument(i)))
+            doc->InvalidateLayout();
+    }
+}
+
+// Context::Render uses its dimensions to clip draw regions, so keep those
+// dimensions in target space. Each top-level document uses its parent's
+// content box as its containing block.
+static void ApplyPendingViewport(ContextSlot& ctx) noexcept {
+    if (!ctx.pendingResize) return;
+    auto* context = ctx.rmlContext;
+    context->SetDimensions(Rml::Vector2i(ctx.width, ctx.height));
+    context->SetDensityIndependentPixelRatio(ctx.dpr);
+    auto* root = context->GetRootElement();
+    const auto& view = ctx.viewport;
+    root->SetBox(Rml::Box(Rml::Vector2f(static_cast<float>(view.width), static_cast<float>(view.height))));
+    root->SetOffset(Rml::Vector2f(static_cast<float>(view.x), static_cast<float>(view.y)), nullptr);
+    InvalidateDocumentLayouts(context);
+    ctx.pendingResize = false;
+    ctx.dirty = true;
+}
+
+// ElementDocument::UpdatePosition positions top-level documents without
+// an offset parent. Attach the root once whenever RmlUi resets that link.
+static void AttachViewportOrigins(ContextSlot& ctx) noexcept {
+    if (ctx.viewport.x == 0 && ctx.viewport.y == 0) return;
+    auto* context = ctx.rmlContext;
+    auto* root = context->GetRootElement();
+    for (int i = 0; i < context->GetNumDocuments(); ++i) {
+        auto* doc = context->GetDocument(i);
+        if (doc && doc->GetParentNode() == root && doc->GetOffsetParent() == nullptr)
+            doc->SetOffset(doc->GetRelativeOffset(Rml::BoxArea::Border), root);
+    }
 }
 
 Result<UiDocumentHandle> UiSystem::LoadDocumentFromFile(UiContextHandle context, StringView virtualPath) noexcept {
@@ -1396,6 +1467,102 @@ Result<UiDocumentHandle> UiSystem::LoadDocumentFromFile(UiContextHandle context,
     return LoadDocumentFromMemory(context, rmlContent->View(), virtualPath);
 }
 
+namespace {
+
+// Only transient measurement failures make a previously calculated box unsafe.
+// A missing codepoint legitimately uses the atlas fallback and can stay cached.
+uint64_t FontFailures(const DynamicGlyphAtlas& atlas) noexcept {
+    const auto& stats = atlas.Stats();
+    return stats.hostRasterizeFailureCount + stats.atlasFullCount;
+}
+
+// Only defer when every failure in this pass is a glyph that could be
+// placed in an otherwise eligible page after its GPU fence completes.
+bool OnlyGlyphFences(const DynamicGlyphAtlas& atlas, uint64_t failures, uint64_t blocked) noexcept {
+    return FontFailures(atlas) - failures == atlas.Stats().inFlightEvictionBlockedCount - blocked;
+}
+
+Error PendingGlyphFence() noexcept {
+    return Error{ErrorCode::OutOfCapacity, StringView("UI.GlyphAtlas.InFlight"), {}, 0u};
+}
+
+void RejectFontLayout(ContextSlot& ctx, bool waitingOnGpu = false) noexcept {
+    ctx.fontWaitingOnGpu = waitingOnGpu;
+    ctx.retryFontLayout = true;
+    ctx.dirty = true;
+    ctx.initialLayoutDone = false;
+    ctx.inputEnabled = false;
+}
+
+// A changed font invalidates both cached advances and already laid-out boxes.
+// Preserve any rejected pass until its normal retry is allowed.
+void SyncWebFontLayout(UiSystemImpl& impl) noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (!impl.fontEngine.TakeWebFontChange()) return;
+    for (size_t i = 0; i < impl.contexts.Size(); ++i) {
+        auto& ctx = impl.contexts[i];
+        // Removing the top window detaches activeDocument before the stack
+        // flushes the remaining documents and publishes the next target.
+        if (!ctx.alive || !ctx.rmlContext || !ctx.initialLayoutDone || ctx.retryFontLayout ||
+            !ctx.rmlContext->GetNumDocuments()) continue;
+        RejectFontLayout(ctx);
+        ctx.fontRedraw = ContextSlot::FontRedraw::Ready;
+    }
+#else
+    (void)impl;
+#endif
+}
+
+void PrepareFontRetry(ContextSlot& ctx) noexcept {
+    if (!ctx.retryFontLayout) return;
+    InvalidateDocumentLayouts(ctx.rmlContext);
+    ctx.retryFontLayout = false;
+    ctx.fontWaitingOnGpu = false;
+    ctx.fontRedraw = ContextSlot::FontRedraw::Idle;
+}
+
+// Both entry points must invalidate the same documents and detect the same
+// failed measures. Stack publication owns its own input gate and counts only
+// successful layout passes. A scheduled update also records its UI time.
+enum class LayoutPass { Scheduled, StackFlush };
+
+void RunLayoutPass(UiSystemImpl& impl, ContextSlot& ctx, LayoutPass pass, double now) noexcept {
+    const bool scheduled = pass == LayoutPass::Scheduled;
+    const uint64_t layoutVerBefore = ctx.stats.layoutVersion;
+    const bool wasInitialLayoutDone = ctx.initialLayoutDone;
+    PrepareFontRetry(ctx);
+    const auto failures = FontFailures(impl.atlas);
+    const auto blocked = impl.atlas.Stats().inFlightEvictionBlockedCount;
+    if (scheduled) ctx.lastUpdateTime = now;
+    ctx.rmlContext->Update();
+    AttachViewportOrigins(ctx);
+
+    if ((ctx.activeDocument != nullptr && !IsDocumentAliveInContext(ctx.rmlContext, ctx.activeDocument)) ||
+        (ctx.primaryDocument != nullptr && !IsDocumentAliveInContext(ctx.rmlContext, ctx.primaryDocument)) ||
+        (ctx.focusedElement != nullptr && !IsDocumentAliveInContext(ctx.rmlContext, ctx.focusedElementOwner))) {
+        impl.PruneStaleElementHandles(ctx);
+    }
+
+    if (scheduled) ++ctx.stats.updatePassCount;
+    if (FontFailures(impl.atlas) != failures) {
+        RejectFontLayout(ctx, OnlyGlyphFences(impl.atlas, failures, blocked));
+        return;
+    }
+    if (((scheduled && !wasInitialLayoutDone) || ctx.stats.layoutVersion != layoutVerBefore) && ctx.activeDocument != nullptr) {
+        impl.RefreshHiddenElementRectCache(ctx);
+    }
+    if (!scheduled) ++ctx.stats.updatePassCount;
+    ctx.dirty = false;
+    if (scheduled && ctx.activeDocument != nullptr && !ctx.initialLayoutDone) {
+        ctx.initialLayoutDone = true;
+        ctx.inputEnabled = true;
+    }
+    ctx.stats.fontVersionBumps = impl.fontEngine.VersionBumpCount();
+    ctx.stats.generateStringCalls = impl.fontEngine.GenerateStringCallCount();
+}
+
+} // namespace
+
 Result<UiDocumentHandle> UiSystem::LoadDocumentFromMemory(UiContextHandle context, StringView rmlUtf8,
                                                           StringView sourceName) noexcept {
     if (!IsInitialized()) {
@@ -1409,6 +1576,7 @@ Result<UiDocumentHandle> UiSystem::LoadDocumentFromMemory(UiContextHandle contex
         return Result<UiDocumentHandle>::Failure(MakeUiError(ErrorCode::InvalidArgument, "empty RML content", 3));
     }
 
+    SyncWebFontLayout(*m_impl);
     const Result<void> cssValid = m_impl->ValidateRmlStylesheets(rmlUtf8, *ctx, sourceName);
     if (cssValid.IsErr()) {
         return Result<UiDocumentHandle>::Failure(cssValid.GetError());
@@ -1418,6 +1586,7 @@ Result<UiDocumentHandle> UiSystem::LoadDocumentFromMemory(UiContextHandle contex
     const uint64_t errBefore = m_impl->systemInterface.ErrorCount();
     const Rml::String srcUrl = sourceName.IsEmpty() ? Rml::String("memory.rml")
                                                     : Rml::String(sourceName.Data(), sourceName.Size());
+    const auto failures = FontFailures(m_impl->atlas);
     Rml::ElementDocument* candidate =
         ctx->rmlContext->LoadDocumentFromMemory(Rml::String(rmlUtf8.Data(), rmlUtf8.Size()), srcUrl);
     if (candidate == nullptr || m_impl->systemInterface.ErrorCount() > errBefore) {
@@ -1447,7 +1616,10 @@ Result<UiDocumentHandle> UiSystem::LoadDocumentFromMemory(UiContextHandle contex
     ctx->primaryDocument = candidate;
     ctx->primaryDocumentGeneration = ctx->documentGeneration;
     ctx->activeDocument = candidate;
+    UiWindowStackBridge::PublishDocumentLayouts(*this, context, candidate);
     ctx->activeDocument->Show();
+    AttachViewportOrigins(*ctx);
+    if (FontFailures(m_impl->atlas) != failures) RejectFontLayout(*ctx);
     ctx->initialLayoutDone = false;
     ctx->inputEnabled = false;
     ctx->dirty = true;
@@ -1550,6 +1722,9 @@ Result<void> UiSystem::CloseDocument(UiContextHandle context, UiDocumentHandle d
         }
     } else {
         ctx->activeDocument = nullptr;
+        ctx->retryFontLayout = false;
+        ctx->fontWaitingOnGpu = false;
+        ctx->fontRedraw = ContextSlot::FontRedraw::Idle;
         ctx->initialLayoutDone = false;
         ctx->inputEnabled = false;
         ctx->modalActive = false;
@@ -1588,6 +1763,13 @@ void UiSystem::BeginFrame() noexcept {
         return;
     }
     m_impl->atlas.BeginFrame(++m_impl->frameCounter);
+    // Mark only rejected draws from an older frame. A measurement error
+    // discovered in UpdateContext before this BeginFrame must still fail.
+    for (size_t i = 0; i < m_impl->contexts.Size(); ++i) {
+        auto& ctx = m_impl->contexts[i];
+        if (ctx.fontRedraw == ContextSlot::FontRedraw::Rejected)
+            ctx.fontRedraw = ContextSlot::FontRedraw::Ready;
+    }
     m_impl->updatedContextMask = 0u;
     m_impl->frameSubmitted = false;
 }
@@ -1608,12 +1790,8 @@ Result<void> UiSystem::UpdateContext(UiContextHandle context, double advanceSeco
         m_impl->systemInterface.AdvanceSeconds(advanceSeconds);
     }
 
-    if (ctx->pendingResize) {
-        ctx->rmlContext->SetDimensions(Rml::Vector2i(ctx->width, ctx->height));
-        ctx->rmlContext->SetDensityIndependentPixelRatio(ctx->dpr);
-        ctx->pendingResize = false;
-        ctx->dirty = true;
-    }
+    SyncWebFontLayout(*m_impl);
+    ApplyPendingViewport(*ctx);
 
     FinishFields(*ctx, true);
     const double now = m_impl->systemInterface.GetElapsedTime();
@@ -1628,33 +1806,17 @@ Result<void> UiSystem::UpdateContext(UiContextHandle context, double advanceSeco
         m_impl->frameSubmitted = false;
     }
     m_impl->updatedContextMask |= ctxBit;
-    const uint64_t layoutVerBefore = ctx->stats.layoutVersion;
-    const bool wasInitialLayoutDone = ctx->initialLayoutDone;
-    NovaTrackedDocument::SetActiveLayoutCounter(&ctx->stats.layoutCount, &ctx->stats.layoutVersion);
-    ctx->lastUpdateTime = now;
-    ctx->rmlContext->Update();
-    NovaTrackedDocument::SetActiveLayoutCounter(nullptr, nullptr);
+    RunLayoutPass(*m_impl, *ctx, LayoutPass::Scheduled, now);
+    return Result<void>::Success();
+}
 
-    if ((ctx->activeDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->activeDocument)) ||
-        (ctx->primaryDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->primaryDocument)) ||
-        (ctx->focusedElement != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->focusedElementOwner))) {
-        m_impl->PruneStaleElementHandles(*ctx);
+Result<void> UiSystem::UpdateViewportLayout(UiContextHandle context) noexcept {
+    auto status = UpdateContext(context, 0.0);
+    if (status.IsErr()) return status;
+    const auto* ctx = m_impl->ResolveContextConst(context);
+    if (!ctx || ctx->pendingResize || ctx->retryFontLayout) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UI viewport layout rejected", 3));
     }
-
-    ++ctx->stats.updatePassCount;
-    if (ctx->activeDocument != nullptr && ctx->stats.layoutVersion == layoutVerBefore && !ctx->initialLayoutDone) {
-        ++ctx->stats.layoutVersion;
-    }
-    if ((!wasInitialLayoutDone || ctx->stats.layoutVersion != layoutVerBefore) && ctx->activeDocument != nullptr) {
-        m_impl->RefreshHiddenElementRectCache(*ctx);
-    }
-    ctx->dirty = false;
-    if (ctx->activeDocument != nullptr && !ctx->initialLayoutDone) {
-        ctx->initialLayoutDone = true;
-        ctx->inputEnabled = true;
-    }
-    ctx->stats.fontVersionBumps = m_impl->fontEngine.VersionBumpCount();
-    ctx->stats.generateStringCalls = m_impl->fontEngine.GenerateStringCallCount();
     return Result<void>::Success();
 }
 
@@ -1667,14 +1829,49 @@ Result<void> UiSystem::RenderContext(UiContextHandle context, render::Graphics2D
         ++m_impl->globalLateEventsIgnored;
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "context closed or invalid", 2));
     }
+    SyncWebFontLayout(*m_impl);
     m_impl->fontEngine.CheckPageVersions();
+    const auto failures = FontFailures(m_impl->atlas);
+    const auto blocked = m_impl->atlas.Stats().inFlightEvictionBlockedCount;
+    const bool redraw = ctx->retryFontLayout;
+    if (redraw) {
+        if (ctx->fontRedraw == ContextSlot::FontRedraw::Ready) {
+            // Explicit redraws do not run the simulation or window update.
+            // Reformat live documents at the same UI time without consuming
+            // pending model fields, advancing the hover chain or applying input.
+            PrepareFontRetry(*ctx);
+            for (int i = 0; i < ctx->rmlContext->GetNumDocuments(); ++i) {
+                if (auto* doc = ctx->rmlContext->GetDocument(i)) doc->UpdateDocument();
+            }
+            if (FontFailures(m_impl->atlas) != failures) {
+                RejectFontLayout(*ctx, OnlyGlyphFences(m_impl->atlas, failures, blocked));
+            }
+        }
+        if (ctx->retryFontLayout) {
+            ctx->fontRedraw = ContextSlot::FontRedraw::Rejected;
+            if (ctx->fontWaitingOnGpu) return PendingGlyphFence();
+            return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "font layout pending retry"));
+        }
+    }
     m_impl->renderInterface.BeginContextRender(overrideGraphics2D, ctx->dpr);
+    AttachViewportOrigins(*ctx);
     ctx->rmlContext->Render();
     // Flush any dirty rects added during Render()'s GenerateString calls in-place before draw submission.
     (void)m_impl->fontEngine.SyncDirtyPageTextures();
     m_impl->renderInterface.EndContextRender();
-    if (m_impl->renderInterface.RenderFailed()) {
+    if (FontFailures(m_impl->atlas) != failures) {
+        RejectFontLayout(*ctx, !m_impl->renderInterface.RenderFailed() &&
+                                   OnlyGlyphFences(m_impl->atlas, failures, blocked));
+        ctx->fontRedraw = ContextSlot::FontRedraw::Rejected;
+        if (ctx->fontWaitingOnGpu) return PendingGlyphFence();
+    }
+    if (ctx->retryFontLayout || m_impl->renderInterface.RenderFailed()) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UI draw rejected"));
+    }
+    if (redraw && ctx->activeDocument != nullptr) {
+        m_impl->RefreshHiddenElementRectCache(*ctx);
+        ctx->initialLayoutDone = true;
+        ctx->inputEnabled = true;
     }
     ctx->stats.fontVersionBumps = m_impl->fontEngine.VersionBumpCount();
     ctx->stats.generateStringCalls = m_impl->fontEngine.GenerateStringCallCount();
@@ -1781,6 +1978,7 @@ Result<UiTextMetrics> UiSystem::MeasureText(StringView utf8, int32_t pixelSize, 
     if (!IsInitialized()) {
         return Result<UiTextMetrics>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
     }
+    SyncWebFontLayout(*m_impl);
     return m_impl->fontEngine.MeasureDetailed(utf8, pixelSize, scale);
 }
 
@@ -1889,7 +2087,9 @@ Result<void> UiSystem::SetElementVisible(UiElementHandle element, bool visible) 
         // Remove inline override first and recompute computed properties so stylesheet display (e.g. display:flex) is preserved!
         el->RemoveProperty(Rml::PropertyId::Display);
         if (Rml::ElementDocument* doc = el->GetOwnerDocument(); doc != nullptr) {
+            const auto failures = FontFailures(m_impl->atlas);
             doc->UpdateDocument();
+            if (FontFailures(m_impl->atlas) != failures) RejectFontLayout(*ctx);
         }
         if (el->GetDisplay() == Rml::Style::Display::None) {
             el->SetProperty("display", "block");
@@ -2289,19 +2489,37 @@ Result<bool> UiSystem::ProcessKeyEventWithModifiers(UiContextHandle context, uin
         ctx->nextSourceSequence = sequence;
     }
 
-    // Forward full keyboard event into RmlUi so focused controls / shortcuts receive keydown/keyup.
+    (void)UiWindowStackBridge::DispatchFocusedKey(*this, context, keyCode, pressed, modifiers);
+    const bool newGameplayEdge = ctx->keyCapture.OnKeyEvent(keyCode, pressed, ctx->modalActive);
+    return Result<bool>::Success(newGameplayEdge);
+}
+
+bool UiWindowStackBridge::DispatchFocusedKey(UiSystem& ui, UiContextHandle context, uint32_t keyCode,
+                                             bool pressed, uint32_t modifiers) noexcept {
+    auto* ctx = ui.IsInitialized() ? ui.m_impl->ResolveContext(context) : nullptr;
+    if (!ctx || !ctx->rmlContext || ctx->localeBlocked || !ctx->inputEnabled) return false;
     const Rml::Input::KeyIdentifier rmlKey = TranslateKeyCodeToRml(keyCode);
     if (rmlKey != Rml::Input::KI_UNKNOWN) {
         const int rmlMods = TranslateModifiersToRml(modifiers);
+        const bool enter = rmlKey == Rml::Input::KI_RETURN || rmlKey == Rml::Input::KI_NUMPADENTER;
+        const int shortcuts = Rml::Input::KM_CTRL | Rml::Input::KM_ALT | Rml::Input::KM_META;
+        const uint64_t target =
+            pressed && enter && !(rmlMods & shortcuts) && !ctx->ime.composing ? ui.TextInputGeneration(context) : 0u;
+
         const bool notConsumed =
             pressed ? ctx->rmlContext->ProcessKeyDown(rmlKey, rmlMods) : ctx->rmlContext->ProcessKeyUp(rmlKey, rmlMods);
         if (!notConsumed) {
+            // RmlUi 6.1 handles single-line submit in KeyDown, but a textarea
+            // requires a separate LF. A key handler may have replaced the editor.
+            if (target != 0u && ui.TextInputGeneration(context) == target && !ctx->ime.composing &&
+                ctx->rmlContext->GetFocusElement()->GetTagName() == "textarea") {
+                (void)ui.ProcessTextInput(context, StringView("\n"));
+            }
             ctx->dirty = true;
+            return true;
         }
     }
-
-    const bool newGameplayEdge = ctx->keyCapture.OnKeyEvent(keyCode, pressed, ctx->modalActive);
-    return Result<bool>::Success(newGameplayEdge);
+    return false;
 }
 
 Result<bool> UiSystem::ProcessTextInput(UiContextHandle context, StringView utf8Text, uint64_t sequence) noexcept {
@@ -2346,6 +2564,21 @@ bool UiSystem::ConsumeGameplayKeyEdge(UiContextHandle context, uint32_t keyCode)
     return ctx->keyCapture.ConsumePendingEdge(keyCode);
 }
 
+namespace {
+void InterruptImeOnFocusChange(ContextSlot& ctx, Rml::Element* next) noexcept {
+    if (!ctx.ime.composing || ctx.focusedElement == next) {
+        return;
+    }
+    if (ctx.focusedElement != nullptr && IsDocumentAliveInContext(ctx.rmlContext, ctx.focusedElementOwner)) {
+        ctx.focusedElement->SetAttribute("data-ime-preedit", "");
+    }
+    ctx.ime.composing = false;
+    ctx.ime.preeditText.Clear();
+    ctx.imeInterrupted = true;
+    ctx.dirty = true;
+}
+} // namespace
+
 Result<void> UiSystem::FocusElement(UiElementHandle element) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
@@ -2356,6 +2589,7 @@ Result<void> UiSystem::FocusElement(UiElementHandle element) noexcept {
         return Result<void>::Failure(MakeUiError(ErrorCode::StaleLease, "element handle is stale or invalid", 2));
     }
     el->Focus();
+    InterruptImeOnFocusChange(*ctx, el);
     ctx->focusedElement = el;
     ctx->focusedElementOwner = el->GetOwnerDocument();
     const Rml::String& id = el->GetId();
@@ -2389,6 +2623,7 @@ Rml::Element* EditableFocus(const ContextSlot* ctx) noexcept {
 }
 
 void SyncEditableFocus(ContextSlot& ctx, Rml::Element& element) noexcept {
+    InterruptImeOnFocusChange(ctx, &element);
     ctx.focusedElement = &element;
     ctx.focusedElementOwner = element.GetOwnerDocument();
     const Rml::String& id = element.GetId();
@@ -2396,14 +2631,35 @@ void SyncEditableFocus(ContextSlot& ctx, Rml::Element& element) noexcept {
     ExtractElementPlainText(&element, ctx.ime.committedValue);
     ctx.ime.caretPos = static_cast<int32_t>(ctx.ime.committedValue.length);
 }
+
+// Some authored documents explicitly focus a text-bearing div. Never let a
+// form control rejected by EditableFocus fall back to direct value writes.
+bool CanUseImeTextElement(const ContextSlot& ctx) noexcept {
+    Rml::Element* el = ctx.focusedElement;
+    return el != nullptr && ctx.inputEnabled && !ctx.localeBlocked &&
+           ctx.focusedElementOwner == ctx.activeDocument && IsElementVisibleChain(el) &&
+           el->GetTagName() != "input" && el->GetTagName() != "textarea" &&
+           !el->HasAttribute("disabled") && !el->HasAttribute("readonly");
+}
 } // namespace
 
 bool UiSystem::WantsTextInput(UiContextHandle context) const noexcept {
-    return IsInitialized() && EditableFocus(m_impl->ResolveContextConst(context)) != nullptr;
+    return TextInputGeneration(context) != 0u;
+}
+
+uint64_t UiSystem::TextInputGeneration(UiContextHandle context) const noexcept {
+    const auto* ctx = IsInitialized() ? m_impl->ResolveContextConst(context) : nullptr;
+    return EditableFocus(ctx) ? ctx->keyboard.generation : 0u;
 }
 
 bool UiSystem::QueryTextCaret(UiContextHandle context, float& x, float& y, float& height) const noexcept {
-    return WantsTextInput(context) && m_impl->systemInterface.QueryTextCaret(x, y, height);
+    if (!WantsTextInput(context)) return false;
+    const auto& caret = m_impl->ResolveContextConst(context)->keyboard.caret;
+    if (!(caret.lineHeight > 0.0f)) return false;
+    x = caret.position.x;
+    y = caret.position.y;
+    height = caret.lineHeight;
+    return true;
 }
 
 Result<void> UiSystem::ImeSetComposition(UiContextHandle context, StringView preeditUtf8) noexcept {
@@ -2414,15 +2670,18 @@ Result<void> UiSystem::ImeSetComposition(UiContextHandle context, StringView pre
     if (ctx == nullptr || ctx->activeDocument == nullptr) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "context or document closed", 2));
     }
-    if (Rml::Element* editable = EditableFocus(ctx)) {
-        SyncEditableFocus(*ctx, *editable);
-    }
-    if (ctx->focusedElement == nullptr) {
-        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused element for IME", 3));
-    }
     if (preeditUtf8.Size() >= sizeof(ctx->ime.preeditText.data)) {
         return MakeUiError(ErrorCode::OutOfCapacity, "IME preedit too long", 4);
     }
+    if (preeditUtf8.ContainsEmbeddedNul() || !preeditUtf8.CheckUtf8().IsValid()) {
+        return MakeUiError(ErrorCode::InvalidArgument, "invalid IME preedit", 5);
+    }
+    if (Rml::Element* editable = EditableFocus(ctx)) {
+        SyncEditableFocus(*ctx, *editable);
+    } else if (!CanUseImeTextElement(*ctx)) {
+        return MakeUiError(ErrorCode::InvalidState, "no focused element for IME", 3);
+    }
+    ctx->imeInterrupted = false;
     ctx->ime.composing = !preeditUtf8.IsEmpty();
     ctx->ime.preeditText.Assign(preeditUtf8);
     ctx->focusedElement->SetAttribute("data-ime-preedit", ToRmlStringSafe(preeditUtf8));
@@ -2438,12 +2697,17 @@ Result<void> UiSystem::ImeCommitComposition(UiContextHandle context, StringView 
     if (ctx == nullptr || ctx->activeDocument == nullptr) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "context or document closed", 2));
     }
+    if (commitUtf8.IsEmpty() || commitUtf8.ContainsEmbeddedNul() || !commitUtf8.CheckUtf8().IsValid()) {
+        return MakeUiError(ErrorCode::InvalidArgument, "invalid IME commit", 5);
+    }
     Rml::Element* editable = EditableFocus(ctx);
     if (editable != nullptr) {
         SyncEditableFocus(*ctx, *editable);
+    } else if (!CanUseImeTextElement(*ctx)) {
+        return MakeUiError(ErrorCode::InvalidState, "no focused element for IME", 3);
     }
-    if (ctx->focusedElement == nullptr) {
-        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused element for IME", 3));
+    if (ctx->imeInterrupted) {
+        return MakeUiError(ErrorCode::StaleLease, "IME target changed during composition", 6);
     }
     if (commitUtf8.Size() >= sizeof(ctx->ime.committedValue.data) - ctx->ime.committedValue.length) {
         return MakeUiError(ErrorCode::OutOfCapacity, "IME commit too long", 4);
@@ -2486,6 +2750,7 @@ Result<void> UiSystem::ImeCancelComposition(UiContextHandle context) noexcept {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "context or document closed", 2));
     }
     const bool wasComposing = ctx->ime.composing || !ctx->ime.preeditText.IsEmpty();
+    ctx->imeInterrupted = false;
     ctx->ime.composing = false;
     ctx->ime.preeditText.Clear();
     if (ctx->focusedElement != nullptr) {
@@ -2682,6 +2947,7 @@ void UiWindowStackBridge::SyncContextState(UiSystem& ui, UiContextHandle context
             }
         }
     }
+    InterruptImeOnFocusChange(*ctx, effectiveFocus);
     ctx->focusedElement = effectiveFocus;
     ctx->focusedElementOwner = effectiveFocusOwner;
     if (effectiveFocus != nullptr) {
@@ -2695,7 +2961,7 @@ void UiWindowStackBridge::SyncContextState(UiSystem& ui, UiContextHandle context
     if (effectiveTop == nullptr) {
         ctx->initialLayoutDone = false;
         ctx->inputEnabled = false;
-    } else if (enableInput) {
+    } else if (enableInput && !ctx->retryFontLayout) {
         ctx->initialLayoutDone = true;
         ctx->inputEnabled = true;
     }
@@ -2717,6 +2983,15 @@ void UiWindowStackBridge::NotifyDocumentClosing(UiSystem& ui, UiContextHandle co
         return;
     }
     ui.m_impl->PruneStaleElementHandles(*ctx, doc);
+}
+
+void UiWindowStackBridge::InterruptHostTextInput(UiSystem& ui, UiContextHandle context) noexcept {
+    auto* ctx = ui.IsInitialized() ? ui.m_impl->ResolveContext(context) : nullptr;
+    if (!ctx) return;
+    InterruptImeOnFocusChange(*ctx, nullptr);
+    // Platform blur leaves DOM focus intact. Resume on the same control with
+    // a fresh token so callbacks from the previous connection stay invalid.
+    if (ctx->keyboard.input) ctx->keyboard.OnActivate(ctx->keyboard.input);
 }
 
 void UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(UiSystem& ui, UiContextHandle context) noexcept {
@@ -2765,6 +3040,13 @@ bool UiWindowStackBridge::GetContextViewport(const UiSystem& ui, UiContextHandle
     return true;
 }
 
+void UiWindowStackBridge::PublishDocumentLayouts(UiSystem& ui, UiContextHandle context,
+                                                 Rml::ElementDocument* document) noexcept {
+    auto* ctx = ui.IsInitialized() ? ui.m_impl->ResolveContext(context) : nullptr;
+    if (!ctx || !document || document->GetContext() != ctx->rmlContext) return;
+    if (auto* tracked = rmlui_dynamic_cast<NovaTrackedDocument*>(document)) tracked->PublishLayouts(ctx->stats);
+}
+
 void UiWindowStackBridge::FlushContextUpdate(UiSystem& ui, UiContextHandle context) noexcept {
     if (!ui.IsInitialized()) {
         return;
@@ -2773,23 +3055,9 @@ void UiWindowStackBridge::FlushContextUpdate(UiSystem& ui, UiContextHandle conte
     if (ctx == nullptr || ctx->rmlContext == nullptr) {
         return;
     }
+    SyncWebFontLayout(*ui.m_impl);
     FinishFields(*ctx, true);
-    const uint64_t layoutVerBefore = ctx->stats.layoutVersion;
-    NovaTrackedDocument::SetActiveLayoutCounter(&ctx->stats.layoutCount, &ctx->stats.layoutVersion);
-    ctx->rmlContext->Update();
-    NovaTrackedDocument::SetActiveLayoutCounter(nullptr, nullptr);
-    if ((ctx->activeDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->activeDocument)) ||
-        (ctx->primaryDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->primaryDocument)) ||
-        (ctx->focusedElement != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->focusedElementOwner))) {
-        ui.m_impl->PruneStaleElementHandles(*ctx);
-    }
-    if (ctx->stats.layoutVersion != layoutVerBefore && ctx->activeDocument != nullptr) {
-        ui.m_impl->RefreshHiddenElementRectCache(*ctx);
-    }
-    ++ctx->stats.updatePassCount;
-    ctx->dirty = false;
-    ctx->stats.fontVersionBumps = ui.m_impl->fontEngine.VersionBumpCount();
-    ctx->stats.generateStringCalls = ui.m_impl->fontEngine.GenerateStringCallCount();
+    RunLayoutPass(*ui.m_impl, *ctx, LayoutPass::StackFlush, 0.0);
 }
 
 UiElementHandle UiWindowStackBridge::RegisterElementHandle(UiSystem& ui, UiContextHandle context,

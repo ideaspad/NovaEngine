@@ -2463,11 +2463,16 @@ rhi::VertexFormat ToRhiVertexFormat(PackageVertexFormat fmt) noexcept {
 
 bool DiskCacheHeaderV2::MatchesRuntime(const DiskCacheIdentity& runtime,
                                        StringView expectedBackendName) const noexcept {
+    const StringView runtimeBackend(rhi::BackendTypeName(runtime.backendType));
+    if (expectedBackendName != runtimeBackend &&
+        !(expectedBackendName == StringView("GLES3") && runtime.backendType == rhi::BackendType::WebGL2)) {
+        return false;
+    }
     if (!hasGpuVendorId || !hasDeviceId || !hasDriverVersion) {
         return false;
     }
-    return gpuVendorId != 0u && deviceId != 0u && engineCacheVersion != 0u &&
-           !driverVersion.View().IsEmpty() && driverVersion.View() != StringView("0.0.0") &&
+    const rhi::ShaderCacheIdentity identity{gpuVendorId, deviceId, driverVersion.View()};
+    return identity.IsAvailable() && engineCacheVersion != 0u &&
            !buildId.View().IsEmpty() && backendType.View() == expectedBackendName &&
            gpuVendorId == runtime.gpuVendorId && deviceId == runtime.deviceId &&
            engineCacheVersion == runtime.engineCacheVersion &&

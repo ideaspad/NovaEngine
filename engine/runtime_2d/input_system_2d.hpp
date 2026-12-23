@@ -108,6 +108,9 @@ public:
     // Pumps pending raw events through InputRouter without advancing simulation tick (used during pause/modal).
     [[nodiscard]] Result<void> PumpOnly() noexcept;
     void ClearPointerDown() noexcept;
+    // is_key_held must not bypass a modal barrier, even for keys that map
+    // both to a gameplay action and to a modal shortcut.
+    void SetModalKeyBarrier(bool active) noexcept;
 
     // Transactional fixed-step candidate API (target C22-03 contract, exact caller simTick, zero swallowed errors).
     [[nodiscard]] Result<void> StageUiCommand(const input::UiCommandRecord& command) noexcept;
@@ -115,6 +118,7 @@ public:
     [[nodiscard]] Result<const input::ActionFrame*> CommitStep(uint64_t simTick) noexcept;
     [[nodiscard]] Result<void> RollbackStep(uint64_t simTick) noexcept;
     [[nodiscard]] Result<void> DiscardCandidate() noexcept;
+    void EnterWorld(uint64_t world) noexcept;
 
     // Legacy transition convenience step for pre-C22-03 callers (strictly propagates Pump/Step errors).
     [[nodiscard]] Result<const input::ActionFrame*> PumpAndStep(uint64_t simTick) noexcept;
@@ -191,6 +195,7 @@ private:
 
     bool m_initialized = false;
     InputMappingPolicy m_mappingPolicy = InputMappingPolicy::LegacyDefaultFallback;
+    bool m_modalKeyBarrier = false;
     input::ActionMap m_actionMap;
     input::InputRouter m_router;
     input::RouteHooks m_consumer{};

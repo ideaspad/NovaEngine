@@ -348,7 +348,10 @@ def main() -> int:
     # 7. Exact 1:1 parity comparison between REAL Interpreter and REAL NanoAOT!
     interp_parity = extract_parity_map(interp_out, "INTERP")
     nano_parity = extract_parity_map(nano_out, "NANO")
-    require(len(interp_parity) == 18, f"unexpected interpreter parity keys: {sorted(interp_parity)}")
+    require(len(interp_parity) == 21, f"unexpected interpreter parity keys: {sorted(interp_parity)}")
+    require("DECLARED_VISUAL" in interp_parity, "missing declared visual checks")
+    require("TWEEN_HANDLE" in interp_parity, "missing receipt-based Tween control checks")
+    require("EFFECT_HANDLE" in interp_parity, "missing receipt-based effect control checks")
     require("TD027_RECEIPTS" in interp_parity, f"missing TD027_RECEIPTS parity key: {sorted(interp_parity)}")
     require(
         interp_parity == nano_parity,

@@ -7,8 +7,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DIRS = ("engine/scene",)
 INCLUDES = ("engine/foundation", *DIRS)
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions"
@@ -74,7 +81,7 @@ def build(out, wasm):
     name = "nova_scene_tests"
     base = dest/"scene"/name
     linkmap = base.with_suffix(".map").read_text(encoding="utf-8", errors="replace")
-    inspect(linkmap)
+    inspect(wasm_link_names(linkmap) if wasm else linkmap)
     if wasm:
         blob = base.with_suffix(".wasm")
         imports, _ = run(out, "node", "-e", IMPORTS, blob)

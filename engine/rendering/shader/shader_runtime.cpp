@@ -36,6 +36,12 @@ namespace {
 } // namespace
 
 DiskCacheIdentity ShaderLibrary::CurrentDiskCacheIdentity() const noexcept {
+    // The same device object can acquire a new epoch and driver identity.
+    // Only NullDevice supports an explicitly synthetic identity from the config.
+    if (m_device && m_device->GetBackendType() != rhi::BackendType::Null) {
+        return DeviceDiskCacheIdentity(*m_device, m_targetBackend, m_buildId.View(), m_engineCacheVersion);
+    }
+
     DiskCacheIdentity id{};
     id.gpuVendorId = m_gpuVendorId;
     id.deviceId = m_deviceId;
@@ -82,7 +88,11 @@ Result<void> ShaderLibrary::Initialize(AllocatorContext allocator,
     String driverVer(allocator);
     String buildId(allocator);
     String fallbackKey(allocator);
-    if (!driverVer.TryAssign(config.diskCacheIdentity.driverVersion) ||
+    const DiskCacheIdentity runtime = deviceBackend == rhi::BackendType::Null
+        ? config.diskCacheIdentity
+        : DeviceDiskCacheIdentity(device, config.targetBackend, config.diskCacheIdentity.buildId,
+                                  config.diskCacheIdentity.engineCacheVersion);
+    if (!driverVer.TryAssign(runtime.driverVersion) ||
         !buildId.TryAssign(config.diskCacheIdentity.buildId) ||
         !fallbackKey.TryAssign(config.fallbackVariantKey)) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "config string allocation failed", 5));
@@ -100,8 +110,8 @@ Result<void> ShaderLibrary::Initialize(AllocatorContext allocator,
     m_metalMslVersion = config.metalMslVersion;
     m_missingPolicy = config.missingPolicy;
     m_verifyPayloadDigestOnLoad = config.verifyPayloadDigestOnLoad;
-    m_gpuVendorId = config.diskCacheIdentity.gpuVendorId;
-    m_deviceId = config.diskCacheIdentity.deviceId;
+    m_gpuVendorId = runtime.gpuVendorId;
+    m_deviceId = runtime.deviceId;
     m_engineCacheVersion = config.diskCacheIdentity.engineCacheVersion;
     m_driverVersion = std::move(driverVer);
     m_buildId = std::move(buildId);

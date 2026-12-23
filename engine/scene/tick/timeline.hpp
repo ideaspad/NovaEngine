@@ -108,6 +108,18 @@ private:
 };
 
 // Standalone deterministic ordering key for SceneEvent (decoupled from nova_kernel jobs::Fact).
+// Ordered simulation facts, independent of display-stage and plugin IDs.
+// Code 6 stays retired with the built-in animation stage (ADR-0020).
+enum class SceneEventPhase : uint32_t {
+    First = 0,
+    Decision = 1,
+    PrepareCommands = 2,
+    Motion = 3,
+    StructuralCommit = 4,
+    Hierarchy = 5,
+    ExtensionUpdate = 7,
+    PostUpdate = 8
+};
 struct SceneEventKey {
     uint64_t tick = 0;
     uint32_t phase = 0;

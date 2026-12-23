@@ -437,4 +437,97 @@ def on_step(var world : Runtime2DWorldCtx) {
         stage_ui_bind_i32(world, "td027", "post_ack_ok", postAckOk)
         return
     }
+
+    // A previously published Tween is controlled without creating a local ref.
+    // Repeating this after ack must reject the missing receipt.
+    if (tick == 26ul || tick == 27ul) {
+        let handle = pres_receipt_handle(world, 201ul)
+        let gen = pres_receipt_play_gen(world, 201ul)
+        if (pres_tween_control_handle(world, handle, gen, uint(SCRIPT_TWEEN_SEEK), 0.5f)) {
+            pres_receipt_ack(world, 201ul)
+        }
+        return
+    }
+    if (tick == 28ul) {
+        pres_tween_control_handle(world, 4294967297ul, 7u, 1u, 0.0f)
+        return
+    }
+    if (tick == 29ul) {
+        pres_tween_control_handle(world, 42ul, 0u, 1u, 0.0f)
+        return
+    }
+    if (tick == 30ul) {
+        pres_tween_control_handle(world, 42ul, 7u, 4u, 0.0f)
+        return
+    }
+    if (tick == 31ul) {
+        pres_tween_control_handle(world, 42ul, 7u, 1u, -1.0f)
+        return
+    }
+    if (tick == 32ul) {
+        pres_tween_control_handle(world, 4294967295ul, 7u, 1u, 0.0f)
+        return
+    }
+    if (tick == 33ul || tick == 34ul || tick == 35ul) {
+        let handle = pres_receipt_handle(world, 202ul)
+        let gen = pres_receipt_play_gen(world, 202ul)
+        if (tick == 33ul) {
+            pres_effect_stop_emission_handle(world, handle, gen, true)
+            return
+        }
+        if (pres_effect_release_handle(world, handle, gen)) {
+            pres_receipt_ack(world, 202ul)
+        }
+        return
+    }
+    if (tick == 36ul) {
+        pres_effect_stop_emission_handle(world, 4294967295ul, 9u, true)
+        return
+    }
+    if (tick == 37ul) {
+        pres_effect_release_handle(world, 4294967297ul, 9u)
+        return
+    }
+    if (tick == 38ul) {
+        pres_effect_stop_emission_handle(world, 27ul, 0u, true)
+        return
+    }
+    if (tick == 39ul) {
+        pres_effect_release_handle(world, 27ul, 0u)
+        return
+    }
+    // Use the same two high-precision keys before and after the host resolves
+    // the window. NotFound (2) and DuplicateKey (23) are separate receipts.
+    if (tick == 40ul || tick == 41ul || tick == 42ul) {
+        if (tick != 40ul) {
+            let id = 300ul + tick - 40ul
+            let expected = tick == 41ul ? 2u : 23u
+            if (pres_receipt_error(world, id) != expected || !pres_receipt_ack(world, id)) {
+                return
+            }
+        }
+        let visual = pres_prefab_instantiate(world, 0x0020000000000001ul, 10ul, 1ul, 0u, 100ul, 64.0f, 32.0f, 1.0f, 1.0f)
+        pres_ui_bind_declared_visual(world, 0x0020000000000001ul, 0x0020000000000003ul, visual)
+        return
+    }
+    if (tick == 43ul) {
+        pres_ui_unbind_declared(world, 0x0020000000000001ul, 0x0020000000000003ul)
+        return
+    }
+    if (tick == 44ul) {
+        pres_ui_bind_declared_visual(world, 10ul, 11ul, 1u)
+        return
+    }
+    if (tick == 45ul) {
+        pres_ui_unbind_declared(world, 0ul, 11ul)
+        return
+    }
+    if (tick == 46ul) {
+        pres_ui_unbind_declared(world, 10ul, 0ul)
+        return
+    }
+    if (tick == 47ul) {
+        pres_ui_unbind(world, 10ul, 11ul, 0u)
+        return
+    }
 }

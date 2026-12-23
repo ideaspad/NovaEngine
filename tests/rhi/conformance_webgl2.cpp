@@ -6,6 +6,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#endif
 
 namespace {
 
@@ -656,6 +659,7 @@ int nova_conformance_phase1() {
     desc.alpha = false;
     desc.antialias = false;
     desc.preserveDrawingBuffer = true;
+    desc.enableValidation = true;
     {
         String diagnostic(allocator);
         Result<Unique<WebGL2Device>> created = WebGL2Device::Create(allocator, desc, &diagnostic);
@@ -678,6 +682,40 @@ int nova_conformance_phase1() {
            info.shadingLanguageVersion, static_cast<unsigned>(info.drawingBufferWidth),
            static_cast<unsigned>(info.drawingBufferHeight));
     g_oldEpoch = device->GetEpoch();
+#if defined(__EMSCRIPTEN__)
+    {
+        BufferDesc bufferDesc;
+        bufferDesc.usage = BufferUsage::CopyDst | BufferUsage::CopySrc;
+        bufferDesc.size = 16;
+        auto target = device->CreateBuffer(bufferDesc);
+        Check(target.IsOk(), "C07 upload fault fixture");
+        if (target.IsOk()) {
+            const u8 bytes[16]{};
+            Check(device->WriteBuffer(target.Value(), 0, Span<const u8>(bytes, 4)).IsOk(),
+                  "C07 successful prefix upload");
+            // Deliver one real GL_INVALID_VALUE without sending a valid upload to the GPU.
+            EM_ASM({
+                const gl = document.querySelector('#nova-webgl2-fixture').getContext('webgl2');
+                const upload = gl.bufferSubData;
+                gl.bufferSubData = function(target, offset, source) {
+                    gl.bufferSubData = upload;
+                    upload.call(gl, target, -1, source);
+                };
+            });
+            const auto failed = device->WriteBuffer(target.Value(), 0, Span<const u8>(bytes, sizeof(bytes)));
+            Check(failed.IsErr() && failed.Code() == ErrorCode::InternalError && device->PollGlError() == 0x0501u,
+                  "C07 GL upload failure returned");
+            Check(device->IsBufferRangeWritten(target.Value(), 0, 4) &&
+                          !device->IsBufferRangeWritten(target.Value(), 4, 12),
+                  "C07 failed upload preserves only committed prefix");
+            Check(device->WriteBuffer(target.Value(), 0, Span<const u8>(bytes, sizeof(bytes))).IsOk() &&
+                          device->IsBufferRangeWritten(target.Value(), 0, sizeof(bytes)) &&
+                          device->PollGlError() == 0u,
+                  "C07 retry publishes full range");
+            Check(device->DestroyBuffer(target.Value()).IsOk(), "C07 upload fault cleanup");
+        }
+    }
+#endif
     WebGL2SceneAssets assets;
     bool assetsOk = assets.Create(*device);
     Check(assetsOk, "webgl2 scene assets");
@@ -909,7 +947,37 @@ int nova_conformance_phase1() {
                               !device->IsComplete(fTok.Value()) && device->PendingDeferredCount() >= 1u &&
                               device->GetUploadRing().UsedBytes() == uploadUsedInFlight,
                       "C07 webgl2 fence timeout retains in-flight sync/deferred and leaves the CPU ring empty");
+                // Older GPU work already owns the entire retirement queue. A shader
+                // rejected by the GL compiler has never belonged to a submission.
+                const auto liveBefore = device->LiveShaderCount();
+                const auto pendingBefore = device->PendingDeferredCount();
+                BufferDesc filler{};
+                filler.usage = BufferUsage::CopyDst;
+                filler.size = 16u;
+                for (size_t n = pendingBefore; n < 256u; ++n) {
+                    const auto h = device->CreateBuffer(filler);
+                    Check(h.IsOk() && device->DestroyBuffer(h.Value()).IsOk(), "C07 fill deferred queue");
+                }
+                Check(device->PendingDeferredCount() == 256u, "C07 deferred queue saturated");
+                ShaderModuleDesc bad{};
+                bad.stage = ShaderStage::Vertex;
+                bad.entryPoint = StringView("main");
+                bad.source = StringView("#version 300 es\nvoid main() { not_a_glsl_identifier = 1; }");
+                const auto rejected = device->CreateShaderModule(bad);
+                printf("C07_QUEUE code=%u pending=%u liveBefore=%u liveAfter=%u complete=%u\n",
+                       static_cast<unsigned>(rejected.Code()), static_cast<unsigned>(device->PendingDeferredCount()),
+                       static_cast<unsigned>(liveBefore), static_cast<unsigned>(device->LiveShaderCount()),
+                       static_cast<unsigned>(device->IsComplete(fTok.Value())));
+                Check(rejected.IsErr() && rejected.Code() == ErrorCode::CompileFailed &&
+                              device->LiveShaderCount() == liveBefore && device->PendingDeferredCount() == 256u &&
+                              !device->IsComplete(fTok.Value()),
+                      "C07 unpublished shader reclaimed without retiring older work");
                 Check(device->WaitIdle().IsOk(), "C07 webgl2 WaitIdle retires timed-out fence");
+                ShaderModuleHandle retryShader{};
+                Check(device->LiveShaderCount() == liveBefore, "C07 no orphan shader after deferred drain");
+                Check(CreateWebGLShaper(*device, kSolidVS, ShaderStage::Vertex, retryShader) &&
+                              device->DestroyShaderModule(retryShader).IsOk() && device->LiveShaderCount() == liveBefore,
+                      "C07 compile and release after failed candidate");
                 Check(device->IsComplete(fTok.Value()) && device->PendingDeferredCount() == 0u &&
                               device->GetUploadRing().UsedBytes() == 0u &&
                               device->GetSyncStats().inFlightBatches == 0u,
@@ -940,11 +1008,31 @@ int nova_conformance_phase1() {
                static_cast<unsigned>(g_oldEpoch), static_cast<unsigned>(g_sceneA[0]),
                static_cast<unsigned>(g_sceneA[1]), static_cast<unsigned>(g_sceneA[2]),
                static_cast<unsigned>(g_sceneA[3]));
-        Result<void> lost = device->TriggerContextLossForTest();
-        Check(lost.IsOk(), "webgl2 TriggerContextLossForTest");
-        if (lost.IsErr()) {
-            PrintError("TriggerContextLossForTest", lost.GetError());
+        // Use independent contexts for the explicit test hook and for a loss
+        // observed by Submit before the queued browser event can run.
+        const bool lossOnSubmit = EM_ASM_INT({
+            return new URLSearchParams(window.location.search).get('observeLoss') === '1' ? 1 : 0;
+        }) != 0;
+        if (lossOnSubmit) {
+            const bool triggered = EM_ASM_INT({
+                const gl = document.getElementById('nova-webgl2-fixture').getContext('webgl2');
+                const ext = gl && gl.getExtension('WEBGL_lose_context');
+                if (!ext || window.__lostSeen) return 0;
+                window.__novaLoseExt = ext;
+                ext.loseContext();
+                return gl.isContextLost() && !window.__lostSeen ? 1 : 0;
+            }) != 0;
+            Check(triggered, "webgl2 real loss before event dispatch");
+            const auto lossSubmit = device->Submit(g_oldCommand);
+            Check(lossSubmit.Code() == ErrorCode::DeviceLost, "webgl2 Submit discovers real context loss");
+        } else {
+            Result<void> lost = device->TriggerContextLossForTest();
+            Check(lost.IsOk(), "webgl2 TriggerContextLossForTest");
+            if (lost.IsErr()) {
+                PrintError("TriggerContextLossForTest", lost.GetError());
+            }
         }
+        printf("C07_LOSS_MODE source=%s\n", lossOnSubmit ? "submit" : "hook");
         const bool lostNow = device->IsContextLost() && device->IsLost() &&
                              device->LostReason() == ErrorCode::DeviceLost;
         const bool oldRejected =

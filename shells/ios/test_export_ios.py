@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import export_ios as ios
 sys.path.insert(0, str(Path(__file__).resolve().parent / "device"))
 import prepare as ios_prepare
+import check_burst
 from nova_builder.templates_engine import render_template_dir
 
 
@@ -51,6 +52,71 @@ def build_synthetic_macho(
 
 
 class ArchiveContract(unittest.TestCase):
+    def test_device_burst_log(self):
+        valid = ("Nova iOS burst pixel PASS build=qa items=65 timed=6 dispatch=16 direct=8 indirect=8\n"
+                 "Nova iOS frame visible")
+        for broken in (valid.replace("qa", "wrong"), valid.splitlines()[0], valid.replace("65", "64"),
+                       valid.replace("timed=6 ", ""), valid.replace("dispatch=16", "dispatch=4"),
+                       valid + "\nNova iOS burst pixel check failed"):
+            with self.assertRaises(ValueError):
+                check_burst.check_log(broken, "qa")
+        check_burst.check_log(valid, "qa")
+
+    def test_device_burst_single_capture(self):
+        # Both draw paths are accounted for by the same aggregate line.
+        pixel = "Nova iOS burst pixel PASS build=qa items=65 timed=6 dispatch=16 direct=8 indirect=8"
+        spacing = "Nova iOS CoreText spacing PASS build=qa cases=13"
+        frame = "Nova iOS frame visible 1280x720 tick=1 attempt=1 submit=1.0 gpu=1.1 display=1.2"
+        stamp = "2026-12-20 10:00:01.123456+0800 NovaGame[111:222] "
+        lines = [pixel, spacing, frame]
+        check_burst.check_log("\r\n".join(stamp + line + "  " for line in lines), "qa", True)
+        check_burst.check_log("\n".join([pixel, frame, frame]), "qa")
+        for bad in (pixel + "0", pixel + " extra", pixel.replace("direct=8 ", "direct=80 "),
+                    pixel.replace("qa", "other"), pixel.replace("timed=6", "timed=60"),
+                    pixel.replace("items=65", "items=650"), pixel.replace("dispatch=16", "dispatch=160"),
+                    "Other" + pixel, pixel + " " + pixel, ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_burst.check_log("\n".join([bad, spacing, frame]), "qa", True)
+        for rows in ([pixel, pixel, spacing, frame], [*lines, stamp + pixel],
+                     [pixel + "0", *lines], [*lines, pixel.replace("qa", "old")],
+                     [*lines, "Nova iOS burst pixel FAIL"], [*lines, *lines],
+                     [frame, pixel, spacing], [pixel, frame, spacing], [pixel, spacing],
+                     [pixel, spacing, "Nova iOS frame visibleX"], [pixel, spacing + " " + spacing, frame],
+                     [*lines, "GPU Fault"], [*lines, "Command buffer execution aborted"]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                check_burst.check_log("\n".join(rows), "qa", True)
+
+    def test_device_spacing_log(self):
+        valid = ("Nova iOS burst pixel PASS build=qa items=65 timed=6 dispatch=16 direct=8 indirect=8\n"
+                 "Nova iOS CoreText spacing PASS build=qa cases=13\nNova iOS frame visible")
+        check_burst.check_log(valid, "qa", True)
+        stamp = valid.splitlines()[1]
+        for broken in (valid.replace(stamp, ""), valid.replace("qa cases", "other cases"),
+                       valid.replace("cases=13", "cases=130"), valid + "\n" + stamp,
+                       valid + "\nNova iOS CoreText spacing FAIL build=qa case=1",
+                       valid.replace("frame visible", "frame error")):
+            with self.subTest(log=broken), self.assertRaises(ValueError):
+                check_burst.check_log(broken, "qa", True)
+
+    def test_compute_profile_activation(self):
+        compute = dict(enabled=True, requestedMode="Auto", drawMode="DirectInstanced")
+        profile = dict(target="ios", gpuBackend="Metal", profileTier="enhanced", compute=compute)
+        manifest = dict(presentationProfile=profile)
+        self.assertIsNone(ios.compute_options({}))
+        self.assertEqual(ios.compute_options(manifest), dict(required=False, indirect=False))
+        compute.update(requestedMode="ForceGpu", drawMode="IndirectIndexed")
+        self.assertEqual(ios.compute_options(manifest), dict(required=True, indirect=True))
+        for inputs in (dict(drawMode="MultiIndirect"), dict(requestedMode="force"),
+                       dict(enabled=False, requiresStatefulGroups=True), dict(enabled=1)):
+            with patch.dict(compute, inputs), self.assertRaises(ValueError):
+                ios.compute_options(manifest)
+        for inputs in (dict(gpuBackend="GLES3"), dict(target="android"), dict(profileTier="common-subset")):
+            with patch.dict(profile, inputs), self.assertRaises(ValueError):
+                ios.compute_options(manifest)
+        with patch.dict(compute, dict(requestedMode="CpuOnly")):
+            self.assertIsNone(ios.compute_options(manifest))
+        self.assertEqual(ios.compute_options(manifest), dict(required=True, indirect=True))
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -154,6 +220,72 @@ class ArchiveContract(unittest.TestCase):
         for value in ("dev", "0.1", "65536.1", "14.256", "14.1.256", "13.0.1.1", "13.00"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 ios.version(value)
+
+    def test_spine_checkout_and_cache(self):
+        from nova_builder import toolchain_lock as locks
+
+        cfg = SimpleNamespace(package=self.package, native=self.native, dascript=self.root, rmlui=self.root)
+        inventory = self.valid_inventory()
+        build = self.root / "build"
+        build.mkdir()
+        cache = build / "CMakeCache.txt"
+        off = "NOVA_ENABLE_SPINE:BOOL=OFF\nNOVA_SPINE_VENDOR_DIR:PATH=\n"
+        command = ios.project_args(cfg, self.cfg, inventory, build)
+        self.assertIn("-DNOVA_ENABLE_SPINE:BOOL=OFF", command)
+        self.assertIn("-DNOVA_SPINE_VENDOR_DIR:PATH=", command)
+        self.assertIsNone(ios.spine_checkout({}, inventory))
+        cache.write_text(off, encoding="utf-8")
+        ios.recheck_spine({}, inventory, build, None)
+        cache.write_text(off.rstrip() + self.root.as_posix(), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "iOS Spine"):
+            ios.recheck_spine({}, inventory, build, None)
+
+        mode = "OfficialSpineCpp42"
+        manifest = dict(
+            presentationProfile=dict(spine=dict(required=True, enabled=True, officialVendorAdmitted=True,
+                                                runtimeVersion="4.2.43", runtimeMode=mode)),
+            presentationFeatures=dict(spineEnabled=True, officialSpineVendorAdmitted=True, spineRuntimeMode=mode),
+            thirdPartyLicenses=[dict(name="spine-cpp", license="fixture")])
+        inventory["dependencies"] = {}
+        with self.assertRaisesRegex(ValueError, "Missing spine-cpp"):
+            ios.spine_checkout(manifest, inventory)
+        with patch.dict(manifest, thirdPartyLicenses=[]), self.assertRaisesRegex(ValueError, "license"):
+            ios.spine_checkout(manifest, inventory)
+        with patch.dict(manifest["presentationFeatures"], spineEnabled=False), self.assertRaises(ValueError):
+            ios.spine_checkout(manifest, inventory)
+        vendor = self.root.resolve() / "vendor checkout"
+        cpp = vendor / "spine-cpp/spine-cpp"
+        cpp.mkdir(parents=True)
+        source = cpp / "fixture.cpp"
+        source.write_bytes(b"fixture")
+        license_file = vendor / "LICENSE"
+        license_file.write_bytes(b"fixture license")
+        dep = dict(path=str(cpp), version=locks.SPINE_COMMIT)
+        inventory["dependencies"]["spine-cpp"] = dep
+        with patch.dict(dep, version="unapproved"), self.assertRaisesRegex(ValueError, "commit"):
+            ios.spine_checkout(manifest, inventory)
+        with self.assertRaisesRegex(ValueError, "LICENSE"):
+            ios.spine_checkout(manifest, inventory)
+        # Synthetic positive fixture. The production path always compares both pinned digests.
+        with patch.object(locks, "SPINE_LICENSE_SHA256", ios.digest(license_file)), patch.object(
+                locks, "SPINE_CPP_SHA256", locks.source_tree_sha256(cpp, dependency="spine-cpp")):
+            self.assertEqual(ios.spine_checkout(manifest, inventory), vendor)
+            self.assertEqual(ios.spine_vendor_identity(), dict(
+                spineVendorCommit=locks.SPINE_COMMIT, spineCppSha256=locks.SPINE_CPP_SHA256,
+                spineLicenseSha256=locks.SPINE_LICENSE_SHA256))
+            command = ios.project_args(cfg, self.cfg, inventory, build, vendor=vendor)
+            self.assertIn("-DNOVA_ENABLE_SPINE:BOOL=ON", command)
+            self.assertIn("-DNOVA_SPINE_VENDOR_DIR:PATH=" + vendor.as_posix(), command)
+            on = "NOVA_ENABLE_SPINE:BOOL=ON\nNOVA_SPINE_VENDOR_DIR:PATH=" + vendor.as_posix() + "\n"
+            for malformed in ("", off, on + on, on.replace(vendor.as_posix(), self.root.as_posix())):
+                cache.write_text(malformed, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "iOS Spine"):
+                    ios.recheck_spine(manifest, inventory, build, vendor)
+            cache.write_text(on, encoding="utf-8")
+            ios.recheck_spine(manifest, inventory, build, vendor)
+            source.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "source differs"):
+                ios.recheck_spine(manifest, inventory, build, vendor)
 
     def test_project_args(self):
         cfg = SimpleNamespace(package=self.package, native=self.native, dascript=self.root, rmlui=self.root)
@@ -394,7 +526,7 @@ class ArchiveContract(unittest.TestCase):
             "LSRequiresIPhoneOS", "MinimumOSVersion", "NovaMinIOSBaseline", "NovaMinXcodeBaseline",
             "CFBundleIdentifier", "CFBundleExecutable", "UIRequiredDeviceCapabilities",
             "UISupportedInterfaceOrientations", "UISupportedInterfaceOrientations~ipad",
-            "UILaunchScreen", "UIApplicationSceneManifest",
+            "UILaunchScreen", "UIApplicationSceneManifest", "UIApplicationSupportsIndirectInputEvents",
         ):
             with self.subTest(missing_key=key):
                 mutated = dict(base)
@@ -408,6 +540,7 @@ class ArchiveContract(unittest.TestCase):
             ("baseline_xcode_26", {"NovaMinXcodeBaseline": "26.4"}),
             ("missing_metal_cap", {"UIRequiredDeviceCapabilities": ["arm64"]}),
             ("missing_ipad_landscape", {"UISupportedInterfaceOrientations~ipad": ["UIInterfaceOrientationPortrait"]}),
+            ("no_indirect_input", {"UIApplicationSupportsIndirectInputEvents": False}),
             ("ls_requires_false", {"LSRequiresIPhoneOS": False}),
         ):
             with self.subTest(tampered=label):
@@ -430,6 +563,7 @@ class ArchiveContract(unittest.TestCase):
                 CFBundleExecutable="NovaGame",
                 CFBundleSupportedPlatforms=["iPhoneOS"],
                 LSRequiresIPhoneOS=True,
+                UIApplicationSupportsIndirectInputEvents=True,
                 MinimumOSVersion="15.0",
                 NovaBuildId=self.build_id,
                 NovaGpuBackend="Metal",
@@ -480,6 +614,8 @@ class ArchiveContract(unittest.TestCase):
 
         # Failure cases inside IPA / Mach-O
         bad_ipa_cases = [
+            ("indirect_input_off", dict(info=make_built_info(UIApplicationSupportsIndirectInputEvents=False)),
+             "UIApplicationSupportsIndirectInputEvents"),
             ("plist_ios_14", dict(info=make_built_info(MinimumOSVersion="14.0")), "MinimumOSVersion"),
             ("plist_xcode_26", dict(info=make_built_info(DTXcode="2640")), "DTXcode"),
             ("plist_xcode_build_mismatch", dict(info=make_built_info(DTXcodeBuild="27A999")), "DTXcodeBuild"),

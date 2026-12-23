@@ -150,6 +150,8 @@ void TestTransactions(AllocatorContext allocator) {
     trace = {};
     NOVA_OK(server.SetActiveLocale("zh-Hant-HK"));
     auto pinned = server.Snapshot();
+    static_assert(std::is_same_v<decltype(pinned.Get()), const LocaleSnapshot*>);
+    static_assert(!std::is_assignable_v<decltype((pinned->uiFallbackCount)), uint32_t>);
     NOVA_CHECK(server.LoadStringTable("zh-Hant-HK", "kept,A\nkept,B\n", StringTableFormat::Csv).Code()
                == ErrorCode::DuplicateKey);
     NOVA_TEXT(server.LastFailure().key, "kept");

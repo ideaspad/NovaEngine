@@ -581,6 +581,16 @@ public:
         }
         return res;
     }
+    [[nodiscard]] Result<void> RetireTexture(rhi::TextureHandle texture, rhi::TextureViewHandle view) override {
+        return TrackRetirement(texture, m_inner.RetireTexture(texture, view));
+    }
+    [[nodiscard]] Result<void> RetireOffscreenTexture(rhi::TextureHandle texture,
+                                                       rhi::TextureViewHandle view) override {
+        return TrackRetirement(texture, m_inner.RetireOffscreenTexture(texture, view));
+    }
+    [[nodiscard]] rhi::TextureRetirementStats TextureRetirements() const noexcept override {
+        return m_inner.TextureRetirements();
+    }
     [[nodiscard]] Result<void> DestroyTexture(rhi::TextureHandle handle) override {
         const Result<void> res = m_inner.DestroyTexture(handle);
         if (res.IsOk()) {
@@ -699,6 +709,7 @@ private:
     struct TrackedEntry {
         bool occupied = false;
         bool pendingDestroy = false;
+        bool awaitingTransfer = false;
         rhi::ResourceKind kind = rhi::ResourceKind::Buffer;
         uint64_t handleRaw = 0;
         uint64_t bytes = 0;
@@ -748,6 +759,19 @@ private:
         (void)m_tagRegistry.RecordAlloc(diag::MemoryTag::RHI_GPU_Est, bytes);
     }
 
+    [[nodiscard]] Result<void> TrackRetirement(rhi::TextureHandle texture, Result<void> result) noexcept {
+        if (result.IsOk()) {
+            for (auto& entry : m_entries) {
+                if (entry.occupied && entry.kind == rhi::ResourceKind::Texture && entry.handleRaw == texture.value) {
+                    entry.awaitingTransfer = true;
+                    break;
+                }
+            }
+            ReconcileDeferredDestructions();
+        }
+        return result;
+    }
+
     void MarkPendingOrFree(rhi::ResourceKind kind, uint64_t handleRaw) noexcept {
         const uint64_t retireVal = m_inner.LastSubmittedToken().value;
         const uint64_t completedVal = m_inner.CompletedSubmissionValue();
@@ -787,6 +811,10 @@ private:
         const uint64_t completedVal = m_inner.CompletedSubmissionValue();
         for (size_t i = 0; i < kMaxTracked; ++i) {
             TrackedEntry& e = m_entries[i];
+            if (e.occupied && e.awaitingTransfer && m_inner.GetTextureDesc(rhi::TextureHandle(e.handleRaw)).IsErr()) {
+                e.awaitingTransfer = false;
+                MarkPendingOrFree(e.kind, e.handleRaw);
+            }
             if (e.occupied && e.pendingDestroy && (allDrained || e.retireValue <= completedVal)) {
                 FinalizeEntry(e, true);
             }

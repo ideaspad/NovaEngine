@@ -14,6 +14,12 @@
 #define NOVA_JOB_STRESS_MT 0
 #endif
 
+#if NOVA_JOB_STRESS_MT && defined(NOVA_JOB_TEST_HOOKS)
+namespace nova::jobs::testing {
+void FailLaunchAt(unsigned index);
+}
+#endif
+
 namespace {
 
 using namespace nova;
@@ -902,8 +908,10 @@ struct RawFaultContext {
             const bool badCancel = ctx.jobs->CancelAndDrain().Code() == ErrorCode::InvalidState;
             const bool badSubmit = ctx.jobs->Submit(dummy, kBaseTicket, Work, ptr).Code() == ErrorCode::InvalidState;
             const bool badStop = !ctx.jobs->Stop();
+            JobSystem nested;
+            const bool badStart = nested.Start({}, 1u).Code() == ErrorCode::InvalidState;
             ctx.reentrancyTested.store(true, std::memory_order_release);
-            if (!(badWait && badCancel && badSubmit && badStop)) {
+            if (JobSystem::CanWait() || !(badWait && badCancel && badSubmit && badStop && badStart)) {
                 ctx.reentrancyRejected = false;
                 return Error{ErrorCode::InternalError, "JobStress", "reentrancy guard failed"};
             }
@@ -1063,6 +1071,12 @@ struct CancelGateContext {
         const unsigned reqWorkers = threadConfigs[ti];
         HeapAllocator heap;
         JobSystem jobs;
+        {
+            NoWaitScope guard;
+            NOVA_CHECK(jobs.Start(heap.Context(), reqWorkers).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(heap.TotalAllocationCount() == 0u && jobs.Workers() == 0u);
+            NOVA_CHECK(jobs.Stop());
+        }
         NOVA_CHECK(jobs.Start(heap.Context(), reqWorkers).IsOk());
         const unsigned workers = jobs.Workers();
         NOVA_CHECK(workers == ExpectedWorkers(reqWorkers));
@@ -1126,9 +1140,19 @@ struct CancelGateContext {
             // Recovery check: same JobSystem and Batch immediately succeed on clean run.
             fctx.failNode = kMaxNodes;
             ticket.request += 1u;
-            NOVA_CHECK(
-                batch.ParallelFor(jobs, ticket, input.AsSpan(), 16u, MiddleFailBatchCtx::Transform, &fctx, 256u)
-                    .IsOk());
+            // Caller-owned storage survives a rejected barrier. Submission is
+            // still legal here and the owner can finish outside the guard.
+            {
+                NoWaitScope guard;
+                NOVA_CHECK(!JobSystem::CanWait());
+                NOVA_CHECK(
+                    batch.ParallelFor(jobs, ticket, input.AsSpan(), 16u, MiddleFailBatchCtx::Transform, &fctx, 256u)
+                        .IsOk());
+                NOVA_CHECK(batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan()).Code() == ErrorCode::InvalidState);
+                NOVA_CHECK(jobs.Busy() && !jobs.Stop());
+                NOVA_CHECK(outVal.Data()[0] == kSentinelValue && outFact.Data()[0] == kSentinelFact);
+            }
+            NOVA_CHECK(JobSystem::CanWait());
             NOVA_CHECK(batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan()).IsOk());
             for (uint32_t i = 0; i < kN; ++i) {
                 NOVA_CHECK(outVal.Data()[i] == refVal.Data()[i] && outFact.Data()[i] == refFact.Data()[i]);
@@ -3001,6 +3025,7 @@ struct WaveConsumer {
         };
         const Case cases[] = {
             {1u, 64u}, {64u, 64u}, {64u, 7u}, {513u, 256u}, {513u, 64u}, {4096u, 64u}, {4096u, 256u},
+            {32u, 1u}, {33u, 1u}, {64u, 1u}, {65u, 1u},
         };
         AtomicU32Array hits(heap.Context());
         Array<uint32_t> out(heap.Context());
@@ -3030,10 +3055,19 @@ struct WaveConsumer {
 
             const unsigned expectedChunks = (c.count - 1u) / c.grain + 1u;
             NOVA_CHECK(rctx.calls.load(std::memory_order_acquire) == expectedChunks);
-            if (jobs.Workers() == 0u) {
-                NOVA_CHECK(jobs.Last().claimed == expectedChunks && jobs.Last().returned == expectedChunks);
-            } else {
-                NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned && jobs.Last().claimed >= 1u);
+            const Metrics metrics = jobs.Last();
+            NOVA_CHECK(metrics.claimed == expectedChunks && metrics.returned == expectedChunks);
+            NOVA_CHECK(jobs.Progress().returned == expectedChunks);
+            NOVA_CHECK(metrics.stolen <= expectedChunks);
+            const unsigned prefix = expectedChunks < kMaxNodes ? expectedChunks : kMaxNodes;
+            bool seen[kMaxNodes]{};
+            for (unsigned i = 0; i < prefix; ++i) {
+                const unsigned chunk = metrics.completion[i];
+                NOVA_CHECK(chunk < prefix && !seen[chunk]);
+                seen[chunk] = true;
+            }
+            if (jobs.Workers()) {
+                NOVA_CHECK(metrics.peakReady == prefix);
             }
             for (unsigned i = 0u; i < c.count; ++i) {
                 NOVA_CHECK(hits.Data()[i].load(std::memory_order_acquire) == 1u);
@@ -3070,8 +3104,11 @@ struct WaveConsumer {
             rctx.failCode = ErrorCode::IOError;
             rctx.failPosition = 0u;
             ticket.request += 1u;
+            rctx.calls.store(0u);
             Result<void> rWaveDefault = ParallelForRange(jobs, ticket, 4096u, RangeCtx::Work, &rctx, 64u);
             NOVA_CHECK(rWaveDefault.Code() == ErrorCode::IOError && rWaveDefault.GetError().position == 35u);
+            NOVA_CHECK(jobs.Last().claimed == rctx.calls.load() && jobs.Last().returned == rctx.calls.load());
+            NOVA_CHECK(jobs.Last().returned > kMaxNodes && jobs.Last().returned <= 64u);
 
             // Multi-wave global chunk 35: explicit non-zero position -> preserved verbatim (NOT shifted by 32!).
             rctx.failChunk = 35u;
@@ -3449,7 +3486,7 @@ struct WaveConsumer {
     // pool lock, and closing the current claim must prevent the next one.
     {
         HeapAllocator heap;
-        for (unsigned mode = 0; mode < 2; ++mode) {
+        for (unsigned mode = 0; mode < 3; ++mode) {
             JobSystem jobs;
             NOVA_CHECK(jobs.Start(heap.Context(), 0).IsOk());
             std::thread closer([&jobs]() {
@@ -3475,14 +3512,21 @@ struct WaveConsumer {
                     res = jobs.Wait(kBaseTicket);
                 }
             } else {
+                struct ClosingRange {
+                    JobSystem& pool;
+                    bool fail;
+                } ctx{jobs, mode == 2};
                 auto range = [](void* raw, Chunk) -> Result<void> {
-                    auto& pool = *static_cast<JobSystem*>(raw);
-                    while (!pool.CancellationRequested()) {
+                    auto& closing = *static_cast<ClosingRange*>(raw);
+                    while (!closing.pool.CancellationRequested()) {
                         YieldThread();
+                    }
+                    if (closing.fail) {
+                        return Error{ErrorCode::InternalError, "WP02", "callback failed after Close"};
                     }
                     return {};
                 };
-                res = ParallelForRange(jobs, kBaseTicket, 2, range, &jobs, 1);
+                res = ParallelForRange(jobs, kBaseTicket, 2, range, &ctx, 1);
             }
             closer.join();
             NOVA_CHECK(res.Code() == ErrorCode::Canceled);
@@ -3553,7 +3597,45 @@ struct WaveConsumer {
     return true;
 }
 
+#if NOVA_JOB_STRESS_MT && defined(NOVA_JOB_TEST_HOOKS)
+[[nodiscard]] bool TestPartialStartup() {
+    HeapAllocator heap;
+    JobSystem jobs;
+    constexpr unsigned requested = 4u;
+    const unsigned expected = ExpectedWorkers(requested);
+    if (!expected) {
+        printf("C03_STARTUP_SKIPPED insufficient_hardware\n");
+        return true;
+    }
+    auto count = [](void* raw, Chunk chunk) -> Result<void> {
+        static_cast<std::atomic<unsigned>*>(raw)->fetch_add(chunk.count, std::memory_order_relaxed);
+        return {};
+    };
+    for (unsigned failAt = 0; failAt < expected; ++failAt) {
+        for (unsigned round = 0; round < 16u; ++round) {
+            for (unsigned retry = 0; retry < 2u; ++retry) {
+                testing::FailLaunchAt(retry ? expected : failAt);
+                NOVA_CHECK(jobs.Start(heap.Context(), requested).IsOk());
+                NOVA_CHECK(jobs.Workers() == (retry ? expected : 0u));
+                NOVA_CHECK(!jobs.Busy() && !jobs.CancellationRequested() && jobs.Last().claimed == 0u);
+                std::atomic<unsigned> done{0};
+                NOVA_CHECK(ParallelForRange(jobs, kBaseTicket, 65u, count, &done, 1u).IsOk());
+                NOVA_CHECK(done.load() == 65u && jobs.Last().claimed == 65u && jobs.Last().returned == 65u);
+                NOVA_CHECK(jobs.Stop() && jobs.Stop());
+                NOVA_CHECK(CheckHeapClean(heap));
+            }
+        }
+    }
+    testing::FailLaunchAt(UINT32_MAX);
+    printf("C03_STARTUP_PASS fail_slots=%u rounds=16 fallback=inline retry_workers=%u\n", expected, expected);
+    return true;
+}
+#endif
+
 [[nodiscard]] bool RunSuite5Wp02Regressions() {
+#if NOVA_JOB_STRESS_MT && defined(NOVA_JOB_TEST_HOOKS)
+    NOVA_CHECK(TestPartialStartup());
+#endif
     NOVA_CHECK(TestWp02ParallelForRange(0u));
     NOVA_CHECK(TestWp02WaitErrorPosition(0u));
 #if NOVA_JOB_STRESS_MT

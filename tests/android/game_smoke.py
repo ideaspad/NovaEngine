@@ -47,14 +47,17 @@ def check_launch(report, logs, expect_old_vulkan_loader=False):
         require("Vulkan stage=" not in logs, "unexpected Vulkan startup in GLES3 game")
         return
     ready = re.search(r"Vulkan stage=8 loader=([0-9a-f]+) instanceMissing=0 instance=([0-9a-f]+) "
-                      r"selected=(\d+) deviceAPI=([0-9a-f]+) enabled=([0-9a-f]+) path=(classic|enhanced)\b", before)
+                      r"selected=(\d+) deviceAPI=([0-9a-f]+) enabled=([0-9a-f]+) path=(classic|modern|enhanced)(?=\s|$)", before)
     require(report["backend"] == "Vulkan" and ready, "missing Vulkan startup before first frame")
     require(logs.count("Vulkan stage=") == 1, "unexpected Vulkan device recreation")
     loader, instance, device, enabled = (int(ready[i], 16) for i in (1, 2, 4, 5))
     require(int(ready[3]) < 16 and max(loader, device) < (1 << 29)
             and VULKAN_1_1 <= enabled <= min(instance, device)
-            and instance <= loader, "invalid Vulkan version negotiation")
-    require(ready[6] == "classic" or enabled >= VULKAN_1_3, "enhanced Vulkan requires 1.3")
+            and instance in (VULKAN_1_1, VULKAN_1_3) and instance <= loader,
+            "invalid Vulkan version negotiation")
+    # Startup::Record enables 1.1 for classic and 1.3 for both modern paths.
+    expected_version = VULKAN_1_1 if ready[6] == "classic" else VULKAN_1_3
+    require(enabled == expected_version, "Vulkan path disagrees with enabled version")
 
 
 def review_log(report, logs, path, expect_old_vulkan_loader=False):
@@ -62,7 +65,74 @@ def review_log(report, logs, path, expect_old_vulkan_loader=False):
     return check_launch(report, logs, expect_old_vulkan_loader)
 
 
-def run(args):
+def check_resize(report, logs, landscape):
+    """Require a healthy in-place resize followed by a real present on that generation."""
+    require(logs.count("Native package SHA256=") == 1 and
+            len(re.findall(r"\bswapchain \d+x\d+", logs)) == 1, "resize restarted game or graphics device")
+    require(not re.search(r"\b[EFA]\s+NovaGame\s*:|\bframe failed\b|\bRHI\.\w+ \[\d+]", logs),
+            "game reported an error during resize")
+    transitions = list(re.finditer(r"surface_resize generation=(\d+) size=(\d+)x(\d+)", logs))
+    require(transitions and all(i[1] == "1" for i in transitions), "missing resize or changed device generation")
+    last = transitions[-1]
+    w, h = int(last[2]), int(last[3])
+    require(w != h and (w > h) == landscape, "unexpected orientation")
+    require("Presented " + report["buildId"] in logs[last.end():], "resize never presented")
+    return {"generation": int(last[1]), "width": w, "height": h}
+
+
+def check_vfx_dispatch(report, logs, *, generation=1, history=None):
+    require(report["backend"] == "Vulkan", "VFX dispatch check requires Vulkan")
+    samples = re.findall(r"vfx_dispatch_draw generation=(\d+) particles=(\d+) side=(\d+) step=(\d+)\b"
+                         r"(?: first=(\d+) history=(\d+)\b)?", logs)
+    require(len(samples) == 1, "expected one first VFX dispatch per device")
+    actual, particles, side, step = map(int, samples[0][:4])
+    require(actual == generation and particles > 0 and side > 0, "invalid VFX dispatch")
+    result = {"generation": generation, "particles": particles, "textureSide": side, "step": step}
+    if samples[0][4]:
+        result.update(firstStep=int(samples[0][4]), historyCapacity=int(samples[0][5]))
+    if history is not None:
+        require(history > 0 and history == result.get("historyCapacity"), "unexpected VFX history")
+    return result
+
+
+def check_recovery(report, logs):
+    generations = re.findall(r"Startup run=(\d+) gen=(\d+) backend=\w+ .*outcome=ready", logs)
+    require(len(generations) == 2 and generations[0][0] == generations[1][0] and
+            [i[1] for i in generations] == ["1", "2"], "expected same-session recovery from gen 1 to 2")
+    require(logs.count("Native package SHA256=") == 1 and logs.count("Runtime2D initialized") == 1,
+            "unexpected game restart")
+    require(not re.search(r"\b[EFA]\s+NovaGame\s*:|\bframe failed\b|\bRHI\.\w+ \[\d+]", logs),
+            "game error during recovery")
+    require("Presented " + report["buildId"] in logs.rsplit("Startup run=", 1)[-1],
+            "replacement device never presented")
+
+
+def rotate_and_restore(adb, observe):
+    """Exercise both orientations on a dedicated phone. Always restore the user's rotation settings."""
+    def read(key):
+        return adb("shell", "settings", "get", "system", key)
+
+    def write(key, value):
+        adb("shell", "settings", "put", "system", key, value)
+
+    auto = read("accelerometer_rotation")
+    rotation = read("user_rotation")
+    require(auto in ("0", "1") and rotation in ("0", "1", "2", "3"), "unknown rotation state")
+    try:
+        write("accelerometer_rotation", "0")
+        for angle in ("1", "0"):
+            write("user_rotation", angle)
+            observe(angle)
+    finally:
+        try:
+            write("user_rotation", rotation)
+        finally:
+            write("accelerometer_rotation", auto)
+        require(read("user_rotation") == rotation and read("accelerometer_rotation") == auto,
+                "could not restore device rotation settings")
+
+
+def run(args, *, measure=None):
     root = args.apk.resolve(strict=True).parent
     report = json.loads((root / "audit.json").read_bytes())
     app = report["applicationId"]
@@ -110,18 +180,46 @@ def run(args):
                                stdout=subprocess.PIPE, timeout=12).stdout
     require(b"-R: disallow replacement" in help_text, "missing no-replace support")
     unlocked()
+    def idle():
+        if not getattr(args, "idle_launcher", False):
+            return
+        launcher = adb("shell", "cmd", "package", "resolve-activity", "--brief", "-a",
+                       "android.intent.action.MAIN", "-c", "android.intent.category.HOME").splitlines()[-1]
+        package = launcher.partition("/")[0]
+        require("/" in launcher and re.fullmatch(r"[a-zA-Z0-9_.]+", package), "unknown launcher")
+        windows = adb("shell", "dumpsys", "window")
+        focus = [line for line in windows.splitlines() if "mCurrentFocus=" in line]
+        require(len(focus) == 1 and package + "/" in focus[0], "phone not on launcher")
+
+    idle()
     require(not adb("shell", "pm", "list", "packages", "-u", app), "application already present")
+    proc = stream = None
     installed = adb("install", "-R", "--user", "current", str(args.apk.resolve()), timeout=90)
     require("Success" in installed.splitlines(), "install refused")
     try:
         require(installed_sha() == sha, "installed APK differs from audit")
         unlocked()
+        idle()
         start = adb("shell", "date", "+%m-%d_%H:%M:%S.000").replace("_", " ")
+        if measure is not None:
+            # A 30-minute run can wrap Android's log ring. Keep only the
+            # game tag on the host and reject an interrupted stream.
+            stream = (out / "live.log").open("wb")
+            proc = subprocess.Popen([str(args.adb), "-s", args.serial, "logcat", "-v", "threadtime",
+                                     "-T", start, "NovaGame:V", "*:S"], stdout=stream,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = adb("shell", "am", "start", "-W", "-n", app + "/com.novaengine.game.GameActivity", timeout=40)
         (out / "launch.txt").write_text(result, encoding="utf-8")
         time.sleep(4)
         logcat = ("logcat", "-d", "-v", "threadtime", "-T", start, "NovaGame:V", "*:S")
-        logs = adb(*logcat)
+
+        def read_logs():
+            if proc is None:
+                return adb(*logcat)
+            require(proc.poll() is None, "live log stream stopped")
+            return (out / "live.log").read_text(encoding="utf8", errors="replace")
+
+        logs = read_logs()
         rejected_loader = review_log(report, logs, out / "game.log", args.expect_old_vulkan_loader)
         if args.expect_old_vulkan_loader:
             print("Rejected unsupported Vulkan loader", rejected_loader, args.apk.name)
@@ -139,11 +237,70 @@ def run(args):
                 capture(f"tap-{index}.png")
         # Recheck the full interval, including captures and all taps. Keep a
         # second log even for a launch with no scripted interaction.
-        review_log(report, adb(*logcat), out / ("interaction.log" if args.tap else "final.log"))
+        final_logs = read_logs()
+        review_log(report, final_logs, out / ("interaction.log" if args.tap else "final.log"))
+        history = getattr(args, "require_vfx_history", None)
+        if args.require_vfx or history is not None:
+            evidence = check_vfx_dispatch(report, final_logs, history=history)
+            (out / "vfx-dispatch.json").write_text(json.dumps(evidence), encoding="utf-8")
+        if measure is not None:
+            foreground()
+            measure(adb, report, out)
+            foreground()
+            review_log(report, read_logs(), out / "after-measure.log")
+            if args.capture:
+                capture("after-measure.png")
+        if args.rotate:
+            sizes = re.findall(r"swapchain (\d+)x(\d+)", logs)
+            require(sizes and int(sizes[0][0]) < int(sizes[0][1]), "rotation check requires a portrait phone")
+            foreground()
+            results = []
+
+            def observe(angle):
+                time.sleep(3)
+                foreground()
+                interval = read_logs()
+                (out / f"rotation-{angle}.log").write_text(interval, encoding="utf-8")
+                results.append(check_resize(report, interval, angle == "1"))
+                if args.capture:
+                    capture(f"rotation-{angle}.png")
+
+            rotate_and_restore(adb, observe)
+            (out / "rotation.json").write_text(json.dumps(results), encoding="utf-8")
+        if args.resume:
+            foreground()
+            pid = adb("shell", "pidof", app)
+            require(pid.isdecimal(), "unknown game PID")
+            adb("shell", "input", "keyevent", "KEYCODE_HOME")
+            time.sleep(2)
+            unlocked()
+            idle()
+            resumed = adb("shell", "am", "start", "-W", "--activity-single-top", "-n",
+                          app + "/com.novaengine.game.GameActivity", timeout=40)
+            (out / "resume.txt").write_text(resumed, encoding="utf-8")
+            time.sleep(3)
+            foreground()
+            require(adb("shell", "pidof", app) == pid, "game process changed on resume")
+            interval = read_logs()
+            (out / "resume.log").write_text(interval, encoding="utf-8")
+            check_recovery(report, interval)
+            if history is not None:
+                evidence = check_vfx_dispatch(report, interval.rsplit("Startup run=", 1)[-1],
+                                              generation=2, history=history)
+                (out / "vfx-resumed.json").write_text(json.dumps(evidence), encoding="utf-8")
+            if args.capture:
+                capture("resumed.png")
         print("Presented", report["buildId"], args.apk.name)
     finally:
-        require(installed_sha() == sha, "app changed, skipping removal")
-        require("Success" in adb("uninstall", app), "diagnostic package cleanup failed")
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+        finally:
+            if stream is not None:
+                stream.close()
+            require(installed_sha() == sha, "app changed, skipping removal")
+            require("Success" in adb("uninstall", app), "diagnostic package cleanup failed")
 
 
 if __name__ == "__main__":
@@ -153,6 +310,16 @@ if __name__ == "__main__":
     parser.add_argument("--adb", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--capture", action="store_true")
+    parser.add_argument("--require-vfx", action="store_true",
+                        help="Require a successful game-driven Vulkan VFX dispatch and draw before rotation")
+    parser.add_argument("--require-vfx-history", type=int,
+                        help="Require this nonzero Vulkan trail capacity, including after --resume")
+    parser.add_argument("--idle-launcher", action="store_true",
+                        help="Require the launcher before installation, start and resume")
+    parser.add_argument("--rotate", action="store_true",
+                        help="Temporarily rotate an authorized portrait phone and verify same-device presentation")
+    parser.add_argument("--resume", action="store_true",
+                        help="Exercise HOME and verify a replacement device presents in the same game session")
     parser.add_argument("--tap", action="append", nargs=2, type=int, default=[], metavar=("X", "Y"))
     parser.add_argument("--expect-old-vulkan-loader", action="store_true",
                         help="expect startup rejection on a Vulkan loader below 1.1")

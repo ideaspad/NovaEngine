@@ -1291,6 +1291,14 @@ uint32_t FirstErrorCodeFn(const ScriptWorldBridgeCtx& ctx) {
     }
     return ctx.world != nullptr ? static_cast<uint32_t>(ctx.world->FirstErrorRecord().code) : 0u;
 }
+uint64_t PresReceiptIdAtFn(const ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    // Keep the same bounded active window as Nano's receiptIds[64] snapshot.
+    if (ctx.world == nullptr || index >= 64u) {
+        return 0u;
+    }
+    IScriptWorldContext::PresentationReceiptSummary summary{};
+    return ctx.world->ReadActivePresentationReceiptAt(index, summary) ? summary.requestId : 0u;
+}
 int32_t PresReceiptStatusFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
     if (ctx.world == nullptr || requestId == 0u) {
         return 0;
@@ -1599,15 +1607,24 @@ uint32_t PresTweenSequenceFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef,
     bool ok = false;
     return SubmitPresCmd(ctx, c, ok);
 }
-bool PresTweenControlFn(ScriptWorldBridgeCtx& ctx, uint32_t tweenLocalRef, uint32_t playGen,
-                        uint32_t action, float seekSec) {
+bool SubmitTweenControl(ScriptWorldBridgeCtx& ctx, uint32_t tweenLocalRef, uint64_t tweenHandle,
+                        uint32_t playGen, uint32_t action, float seekSec) {
     ScriptPresentationCmd c{};
     c.opcode = ScriptUnifiedOpCode::PresTweenControl;
     c.targetLocalRef = tweenLocalRef;
+    c.keyA = tweenHandle;
     c.u32A = playGen;
     c.u32B = action;
     c.f3 = seekSec;
     return SubmitPresBool(ctx, c);
+}
+bool PresTweenControlFn(ScriptWorldBridgeCtx& ctx, uint32_t tweenLocalRef, uint32_t playGen,
+                        uint32_t action, float seekSec) {
+    return SubmitTweenControl(ctx, tweenLocalRef, 0u, playGen, action, seekSec);
+}
+bool PresTweenControlHandleFn(ScriptWorldBridgeCtx& ctx, uint64_t tweenHandle, uint32_t playGen,
+                              uint32_t action, float seekSec) {
+    return SubmitTweenControl(ctx, 0u, tweenHandle, playGen, action, seekSec);
 }
 bool PresGeometrySetPointsFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey,
                              uint32_t pointCount, float width) {
@@ -1775,6 +1792,24 @@ bool PresUiUnbindFn(ScriptWorldBridgeCtx& ctx, uint64_t winLeaseId, uint64_t slo
     c.u32B = bindGen;
     return SubmitPresBool(ctx, c);
 }
+bool PresUiBindDeclaredVisualFn(ScriptWorldBridgeCtx& ctx, uint64_t windowKey, uint64_t slotKey,
+                                uint32_t visualLocalRef) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresUiBindVisual;
+    c.flags = 1u;
+    c.keyA = windowKey;
+    c.keyB = slotKey;
+    c.targetLocalRef = visualLocalRef;
+    return SubmitPresBool(ctx, c);
+}
+bool PresUiUnbindDeclaredFn(ScriptWorldBridgeCtx& ctx, uint64_t windowKey, uint64_t slotKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresUiUnbind;
+    c.flags = 1u;
+    c.keyA = windowKey;
+    c.keyB = slotKey;
+    return SubmitPresBool(ctx, c);
+}
 
 // Family 5: Stop & Recycle (59..64)
 bool PresEffectDetachFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen, bool keepWorld) {
@@ -1785,20 +1820,27 @@ bool PresEffectDetachFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32
     c.flags = keepWorld ? 1u : 0u;
     return SubmitPresBool(ctx, c);
 }
-bool PresEffectStopEmissionFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen, bool keepTail) {
+bool SubmitEffectControl(ScriptWorldBridgeCtx& ctx, ScriptUnifiedOpCode opcode, uint32_t instLocalRef,
+                         uint64_t instHandle, uint32_t playGen, bool keepTail) {
     ScriptPresentationCmd c{};
-    c.opcode = ScriptUnifiedOpCode::PresEffectStopEmission;
+    c.opcode = opcode;
     c.targetLocalRef = instLocalRef;
+    c.keyA = instHandle;
     c.u32A = playGen;
     c.flags = keepTail ? 1u : 0u;
     return SubmitPresBool(ctx, c);
 }
+bool PresEffectStopEmissionFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen, bool keepTail) {
+    return SubmitEffectControl(ctx, ScriptUnifiedOpCode::PresEffectStopEmission, instLocalRef, 0u, playGen, keepTail);
+}
+bool PresEffectStopEmissionHandleFn(ScriptWorldBridgeCtx& ctx, uint64_t instHandle, uint32_t playGen, bool keepTail) {
+    return SubmitEffectControl(ctx, ScriptUnifiedOpCode::PresEffectStopEmission, 0u, instHandle, playGen, keepTail);
+}
 bool PresEffectReleaseFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen) {
-    ScriptPresentationCmd c{};
-    c.opcode = ScriptUnifiedOpCode::PresEffectRelease;
-    c.targetLocalRef = instLocalRef;
-    c.u32A = playGen;
-    return SubmitPresBool(ctx, c);
+    return SubmitEffectControl(ctx, ScriptUnifiedOpCode::PresEffectRelease, instLocalRef, 0u, playGen, false);
+}
+bool PresEffectReleaseHandleFn(ScriptWorldBridgeCtx& ctx, uint64_t instHandle, uint32_t playGen) {
+    return SubmitEffectControl(ctx, ScriptUnifiedOpCode::PresEffectRelease, 0u, instHandle, playGen, false);
 }
 bool PresGeometryStopSamplingFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey, bool keepTail) {
     ScriptPresentationCmd c{};
@@ -2004,6 +2046,7 @@ public:
         das::addExtern<DAS_BIND_FUN(PresentationProtocolDigestFn)>(*this, lib, "presentation_protocol_digest", rd, "PresentationProtocolDigestFn");
         das::addExtern<DAS_BIND_FUN(FirstErrorOpIndexFn)>(*this, lib, "first_error_op_index", rd, "FirstErrorOpIndexFn");
         das::addExtern<DAS_BIND_FUN(FirstErrorCodeFn)>(*this, lib, "first_error_code", rd, "FirstErrorCodeFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptIdAtFn)>(*this, lib, "pres_receipt_id_at", rd, "PresReceiptIdAtFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptStatusFn)>(*this, lib, "pres_receipt_status", rd, "PresReceiptStatusFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptErrorFn)>(*this, lib, "pres_receipt_error", rd, "PresReceiptErrorFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptHandleFn)>(*this, lib, "pres_receipt_handle", rd, "PresReceiptHandleFn");
@@ -2036,6 +2079,8 @@ public:
         das::addExtern<DAS_BIND_FUN(PresMaterialClearParamFn)>(*this, lib, "pres_material_clear_param", mod, "PresMaterialClearParamFn");
         das::addExtern<DAS_BIND_FUN(PresTweenSequenceFn)>(*this, lib, "pres_tween_sequence", mod, "PresTweenSequenceFn");
         das::addExtern<DAS_BIND_FUN(PresTweenControlFn)>(*this, lib, "pres_tween_control", mod, "PresTweenControlFn");
+        das::addExtern<DAS_BIND_FUN(PresTweenControlHandleFn)>(*this, lib, "pres_tween_control_handle", mod,
+                                                               "PresTweenControlHandleFn");
         das::addExtern<DAS_BIND_FUN(PresGeometrySetPointsFn)>(*this, lib, "pres_geometry_set_points", mod, "PresGeometrySetPointsFn");
         das::addExtern<DAS_BIND_FUN(PresGeometryAttachEndpointsFn)>(*this, lib, "pres_geometry_attach_endpoints", mod, "PresGeometryAttachEndpointsFn");
         das::addExtern<DAS_BIND_FUN(PresDrawBeginFn)>(*this, lib, "pres_draw_begin", mod, "PresDrawBeginFn");
@@ -2056,10 +2101,18 @@ public:
         das::addExtern<DAS_BIND_FUN(PresUiBindImageFn)>(*this, lib, "pres_ui_bind_image", mod, "PresUiBindImageFn");
         das::addExtern<DAS_BIND_FUN(PresUiBindVisualFn)>(*this, lib, "pres_ui_bind_visual", mod, "PresUiBindVisualFn");
         das::addExtern<DAS_BIND_FUN(PresUiUnbindFn)>(*this, lib, "pres_ui_unbind", mod, "PresUiUnbindFn");
+        das::addExtern<DAS_BIND_FUN(PresUiBindDeclaredVisualFn)>(*this, lib, "pres_ui_bind_declared_visual", mod,
+                                                                 "PresUiBindDeclaredVisualFn");
+        das::addExtern<DAS_BIND_FUN(PresUiUnbindDeclaredFn)>(*this, lib, "pres_ui_unbind_declared", mod,
+                                                            "PresUiUnbindDeclaredFn");
 
         das::addExtern<DAS_BIND_FUN(PresEffectDetachFn)>(*this, lib, "pres_effect_detach", mod, "PresEffectDetachFn");
         das::addExtern<DAS_BIND_FUN(PresEffectStopEmissionFn)>(*this, lib, "pres_effect_stop_emission", mod, "PresEffectStopEmissionFn");
         das::addExtern<DAS_BIND_FUN(PresEffectReleaseFn)>(*this, lib, "pres_effect_release", mod, "PresEffectReleaseFn");
+        das::addExtern<DAS_BIND_FUN(PresEffectStopEmissionHandleFn)>(*this, lib, "pres_effect_stop_emission_handle",
+                                                                     mod, "PresEffectStopEmissionHandleFn");
+        das::addExtern<DAS_BIND_FUN(PresEffectReleaseHandleFn)>(*this, lib, "pres_effect_release_handle", mod,
+                                                               "PresEffectReleaseHandleFn");
         das::addExtern<DAS_BIND_FUN(PresGeometryStopSamplingFn)>(*this, lib, "pres_geometry_stop_sampling", mod, "PresGeometryStopSamplingFn");
         das::addExtern<DAS_BIND_FUN(PresTargetReleaseFn)>(*this, lib, "pres_target_release", mod, "PresTargetReleaseFn");
         das::addExtern<DAS_BIND_FUN(PresScopeRetireFn)>(*this, lib, "pres_scope_retire", mod, "PresScopeRetireFn");
@@ -2173,7 +2226,12 @@ struct InvocationCleanup {
         if (IsSchemaTombstone(targetSchema, kv.fieldId)) {
             continue;
         }
-        if (FindSchemaField(targetSchema, kv.fieldId) != nullptr) {
+        if (const ScriptFieldDesc* target = FindSchemaField(targetSchema, kv.fieldId)) {
+            if ((target->flags & ScriptFieldWritable) == 0u) {
+                CopyBoundedUtf8(diag, diagCap, "cannot retain script state in a read-only field");
+                return Result<void>::Failure(
+                    MakeScriptError(ErrorCode::IncompatibleContent, "script field became read-only", i));
+            }
             if (staged.count >= kMaxScriptFields) {
                 CopyBoundedUtf8(diag, diagCap, "script field capacity exceeded during migration");
                 return Result<void>::Failure(
@@ -2185,6 +2243,11 @@ struct InvocationCleanup {
     // Initialize newly added fields from declared defaults without truncating.
     for (uint32_t i = 0u; i < targetSchema.fieldCount; ++i) {
         const ScriptFieldDesc& desc = targetSchema.fields[i];
+        // Read-only defaults are resolved by GetField. They must never enter
+        // the mutable snapshot or a subsequent rollback would reject it.
+        if ((desc.flags & ScriptFieldWritable) == 0u) {
+            continue;
+        }
         bool exists = false;
         for (uint32_t j = 0u; j < staged.count; ++j) {
             if (staged.entries[j].fieldId == desc.stableFieldId) {
@@ -2321,11 +2384,23 @@ struct DasScriptHostImpl {
             das::TextWriter log;
             candidate->program = das::compileDaScript(vpath, access, log, candidate->group, MakeRuntimePolicies());
             if (!candidate->program || candidate->program->failed()) {
-                delete candidate;
                 ++bindingFailures;
-                const auto logStr = log.str();
-                CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
-                                logStr.empty() ? "daScript compile failed" : logStr.c_str());
+                if (candidate->program && !candidate->program->errors.empty()) {
+                    // The compiler log may be empty. The first structured error is
+                    // owned by the candidate, so copy it before discarding the program.
+                    const auto& error = candidate->program->errors[0];
+                    const int n = snprintf(lastDiag, sizeof(lastDiag), "%s:%u:%u: ", vpath,
+                                           static_cast<unsigned int>(error.at.line),
+                                           static_cast<unsigned int>(error.at.column));
+                    const size_t offset = n > 0 && static_cast<size_t>(n) < sizeof(lastDiag)
+                                              ? static_cast<size_t>(n) : 0u;
+                    CopyBoundedUtf8(lastDiag + offset, sizeof(lastDiag) - offset, error.what.c_str());
+                } else {
+                    const auto logStr = log.str();
+                    CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
+                                    logStr.empty() ? "daScript compile failed" : logStr.c_str());
+                }
+                delete candidate;
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::InvalidArgument, "daScript compile failed", 3u));
             }
@@ -2428,6 +2503,17 @@ struct DasScriptHostImpl {
         }
     }
 
+    // A schema migration captures the old fields during prepare. Do not
+    // acknowledge later writes that the allocation-free swap would discard.
+    [[nodiscard]] bool FieldsFrozen() const noexcept {
+        return prepared != nullptr && prepared->hasStagedFields;
+    }
+
+    [[nodiscard]] Result<void> PendingReloadFailure() noexcept {
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "commit or cancel the prepared reload first");
+        return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "prepared reload pending", 35u));
+    }
+
     Result<void> CommitPrepared() noexcept {
         if (prepared == nullptr) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "no prepared reload candidate");
@@ -2454,6 +2540,9 @@ struct DasScriptHostImpl {
         if (active == nullptr || active->context == nullptr || !active->isWorldContext) {
             return Result<void>::Failure(
                 MakeScriptError(ErrorCode::InvalidState, "no active Runtime2DWorldCtx program", 40u));
+        }
+        if (FieldsFrozen()) {
+            return PendingReloadFailure();
         }
         const StringView worldDigest = world.PresentationProtocolDigest();
         if (!worldDigest.IsEmpty() && worldDigest != StringView(kScriptPresentationProtocolDigestSha256)) {
@@ -2515,6 +2604,9 @@ DasScriptHost2D::~DasScriptHost2D() {
 }
 
 Result<void> DasScriptHost2D::Initialize(AllocatorContext allocator) noexcept {
+    if (HasPreparedReload()) {
+        return m_impl->PendingReloadFailure();
+    }
     Shutdown();
     if (!allocator.IsValid()) {
         return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidArgument, "invalid allocator", 1u));
@@ -2597,7 +2689,9 @@ Result<void> DasScriptHost2D::BindFieldSchema(const ScriptFieldSchemaDesc& candi
     const uint32_t curCount = m_impl->fields.count <= kMaxScriptFields ? m_impl->fields.count : kMaxScriptFields;
     for (uint32_t i = 0u; i < curCount; ++i) {
         const uint64_t fid = m_impl->fields.entries[i].fieldId;
-        if (IsSchemaTombstone(candidateSchema, fid) || FindSchemaField(candidateSchema, fid) == nullptr) {
+        const ScriptFieldDesc* field = FindSchemaField(candidateSchema, fid);
+        if (IsSchemaTombstone(candidateSchema, fid) || field == nullptr ||
+            (field->flags & ScriptFieldWritable) == 0u) {
             ++m_impl->bindingFailures;
             return m_impl->FieldSchemaFailure(fid);
         }
@@ -2629,13 +2723,14 @@ Result<void> DasScriptHost2D::LoadSource(StringView moduleName, StringView dasSo
     if (m_impl == nullptr) {
         return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "DasScriptHost2D not initialized", 1u));
     }
+    if (HasPreparedReload()) {
+        return m_impl->PendingReloadFailure();
+    }
     auto built = m_impl->BuildCandidate(moduleName, dasSource, false, nullptr);
     if (built.IsErr()) {
         return built.GetError();
     }
     // Atomic replacement only after isolated candidate succeeded.
-    delete m_impl->prepared;
-    m_impl->prepared = nullptr;
     DasProgramCandidate* oldActive = m_impl->active;
     m_impl->active = built.Value();
     ++m_impl->programGeneration;
@@ -2760,6 +2855,9 @@ Result<void> DasScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutpu
         return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "no active legacy daScript program", 10u));
     }
 
+    if (m_impl->FieldsFrozen()) {
+        return m_impl->PendingReloadFailure();
+    }
     // Commit fields and output together only after script execution, schema, and capacity checks pass.
     ScriptFields candidateFields = m_impl->fields;
     candidateFields.overflow = false;
@@ -2837,6 +2935,9 @@ Result<void> DasScriptHost2D::ImportState(Span<const ScriptFieldKV> fields) noex
     if (m_impl == nullptr) {
         return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "DasScriptHost2D not initialized", 14u));
     }
+    if (m_impl->FieldsFrozen()) {
+        return m_impl->PendingReloadFailure();
+    }
     if (fields.Size() > kMaxScriptFields) {
         return m_impl->FieldCapacityFailure();
     }
@@ -2856,8 +2957,9 @@ Result<void> DasScriptHost2D::ImportState(Span<const ScriptFieldKV> fields) noex
             }
         }
         if (m_impl->hasSchema) {
-            if (IsSchemaTombstone(m_impl->schema, kv.fieldId) ||
-                FindSchemaField(m_impl->schema, kv.fieldId) == nullptr) {
+            const ScriptFieldDesc* field = FindSchemaField(m_impl->schema, kv.fieldId);
+            if (IsSchemaTombstone(m_impl->schema, kv.fieldId) || field == nullptr ||
+                (field->flags & ScriptFieldWritable) == 0u) {
                 return m_impl->FieldSchemaFailure(kv.fieldId);
             }
         }
@@ -2865,13 +2967,17 @@ Result<void> DasScriptHost2D::ImportState(Span<const ScriptFieldKV> fields) noex
     }
     candidate.count = n;
     m_impl->fields = candidate;
-    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    // Like ExportState, a successful state transfer may be a rollback. Preserve the
+    // script diagnostic until the next invocation, reset or reload reports its own result.
     return Result<void>::Success();
 }
 
 Result<void> DasScriptHost2D::Reset() noexcept {
     if (m_impl == nullptr) {
         return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "DasScriptHost2D not initialized", 15u));
+    }
+    if (m_impl->FieldsFrozen()) {
+        return m_impl->PendingReloadFailure();
     }
     if (m_impl->active != nullptr && m_impl->active->isWorldContext) {
         m_impl->fields = ScriptFields{};

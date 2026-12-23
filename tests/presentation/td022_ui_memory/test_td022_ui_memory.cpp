@@ -396,6 +396,8 @@ void TestTd022LiveUiDynamicAndCloseReopen() noexcept {
         // With TD-022 virgin-aware large-mesh reuse, total growth stays bounded (< 256 KiB vs ~1.13 MiB pre-fix).
         CHECK("TD022-LIVE", finalBytes <= startBytes + 262144u);
         CHECK("TD022-LIVE", curve[8] <= curve[1] + 131072u);
+        // Reclaiming tiny background quads too eagerly would evict the static HUD.
+        CHECK("TD022-LIVE", sAfter.geometryCacheHits - sBefore.geometryCacheHits >= 160u);
         printf("TD022_LIVE scenario=close_then_alternating_dyn frames=180 compiled=%u hits=%llu startBytes=%zu "
                "finalBytes=%zu peakBytes=%zu growthBytes=%zd activeSlots=%u p50Ns=%llu p95Ns=%llu p99Ns=%llu "
                "maxNs=%llu\n",
@@ -562,12 +564,14 @@ public:
             }
         } else if (m_policy == ReusePolicy::ReuseOnVirginAware) {
             // Exact mirror of the TD-022 audited fix in rmlui_render_bridge.cpp:
-            // reuse idle fitting slots for large/oversize meshes once >=2 cached copies exist
+            // reuse fitting idle slots for nontrivial meshes once >=2 cached copies exist
             // (preserving 2-way ABA cache hits while preventing unbounded virgin-slot growth).
             const SimSlot& first = m_slots[freeSlot];
             const bool firstIsVirgin = (first.vCap == 0u);
             const bool isLargeMesh = (vCount >= 128u || iCount >= 192u);
-            if (!fits(first) && (!firstIsVirgin || (isLargeMesh && m_releasedWithCap > 0u))) {
+            const bool searchUnused = isLargeMesh ||
+                vCount * kVertexBytes + iCount * (kIdx32Bytes + kIdx16Bytes) >= 1024u;
+            if (!fits(first) && (!firstIsVirgin || (searchUnused && m_releasedWithCap > 0u))) {
                 const uint32_t scanLimit =
                     isLargeMesh ? m_cpuReuseEnd : (m_cpuReuseEnd < kLookaheadLimit ? m_cpuReuseEnd : kLookaheadLimit);
                 const size_t maxVirginCap =

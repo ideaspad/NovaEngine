@@ -13,6 +13,7 @@
 
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/RenderManager.h>
+#include <RmlUi/Core/TextInputHandler.h>
 
 #include <cmath>
 #include <new>
@@ -94,47 +95,54 @@ public:
     explicit NovaTrackedDocument(const Rml::String& tag) : Rml::ElementDocument(tag) {}
     ~NovaTrackedDocument() override = default;
 
-    static void SetActiveLayoutCounter(uint64_t* layoutCountPtr, uint64_t* layoutVersionPtr) noexcept {
-        s_layoutCount = layoutCountPtr;
-        s_layoutVersion = layoutVersionPtr;
+    // Element forwards to its owner document, including for the document itself.
+    void InvalidateLayout() noexcept { Rml::Element::DirtyLayout(); }
+
+    // RmlUi can lay out a document while loading it or applying its style,
+    // before its first Context::Update. Publish only accepted documents.
+    // Context slots have fixed addresses and unload their documents before reuse.
+    void PublishLayouts(UiContextStats& owner) noexcept {
+        if (m_owner) return;
+        m_owner = &owner;
+        owner.layoutCount += m_pendingLayouts;
+        owner.layoutVersion += m_pendingLayouts;
+        m_pendingLayouts = 0u;
     }
 
 protected:
     void OnLayout() override {
-        if (s_layoutCount != nullptr) {
-            ++(*s_layoutCount);
-        }
-        if (s_layoutVersion != nullptr) {
-            ++(*s_layoutVersion);
+        if (m_owner) {
+            ++m_owner->layoutCount;
+            ++m_owner->layoutVersion;
+        } else {
+            ++m_pendingLayouts;
         }
         Rml::ElementDocument::OnLayout();
     }
 
 private:
-    static inline uint64_t* s_layoutCount = nullptr;
-    static inline uint64_t* s_layoutVersion = nullptr;
+    UiContextStats* m_owner = nullptr;
+    uint64_t m_pendingLayouts = 0u;
+};
+
+struct KeyboardCaret {
+    Rml::Vector2f position{};
+    float lineHeight = 0.0f;
 };
 
 class NovaRmlSystemInterface final : public Rml::SystemInterface {
 public:
     double GetElapsedTime() override { return m_elapsedSeconds; }
 
+    void RouteKeyboard(KeyboardCaret* caret) noexcept { m_destination = caret; }
+
     void ActivateKeyboard(Rml::Vector2f position, float lineHeight) override {
-        m_caret = position;
-        m_lineHeight = lineHeight;
+        if (m_destination != nullptr) *m_destination = KeyboardCaret{position, lineHeight};
     }
 
-    void DeactivateKeyboard() override { m_lineHeight = 0; }
-
-    [[nodiscard]] bool QueryTextCaret(float& x, float& y, float& height) const noexcept {
-        if (m_lineHeight <= 0) {
-            return false;
-        }
-        x = m_caret.x;
-        y = m_caret.y;
-        height = m_lineHeight;
-        return true;
-    }
+    // Deactivation has no source parameter. The context's TextInputHandler
+    // clears only its own caret, even when another context has just typed.
+    void DeactivateKeyboard() override {}
 
     bool LogMessage(Rml::Log::Type type, const Rml::String& /*message*/) override {
         if (type == Rml::Log::LT_ERROR || type == Rml::Log::LT_ASSERT) {
@@ -152,7 +160,7 @@ public:
     }
 
     void Reset() noexcept {
-        DeactivateKeyboard();
+        m_destination = nullptr;
         m_elapsedSeconds = 0.0;
         m_errorCount = 0u;
         m_warningCount = 0u;
@@ -162,8 +170,7 @@ public:
     [[nodiscard]] uint64_t WarningCount() const noexcept { return m_warningCount; }
 
 private:
-    Rml::Vector2f m_caret{};
-    float m_lineHeight = 0;
+    KeyboardCaret* m_destination = nullptr;
     double m_elapsedSeconds = 0.0;
     uint64_t m_errorCount = 0u;
     uint64_t m_warningCount = 0u;
@@ -362,7 +369,7 @@ private:
                                                                        uint64_t alignedBytes) noexcept;
     [[nodiscard]] NOVA_UI_NOINLINE Rml::TextureHandle BindExternalTexture(uint32_t width, uint32_t height,
                                                                           rhi::TextureHandle externalTex) noexcept;
-    NOVA_UI_NOINLINE void DestroyGeometryGpuBuffersNow(GeometrySlot& slot) noexcept;
+    NOVA_UI_NOINLINE void ReleaseDeviceResources(bool releaseOld) noexcept;
 
     AllocatorContext m_allocator{};
     rhi::IDevice* m_device = nullptr;
@@ -446,6 +453,7 @@ public:
     int GetVersion(Rml::FontFaceHandle handle) override;
     void ReleaseFontResources() override;
 
+    [[nodiscard]] bool TakeWebFontChange() noexcept;
     void CheckPageVersions() noexcept;
     // Uploads pending dirty glyph rects in-place onto existing stable RGBA8 page textures (0 full rebuilds).
     [[nodiscard]] uint32_t SyncDirtyPageTextures() noexcept;
@@ -489,6 +497,7 @@ private:
     float m_activeScale = 1.0f;
     uint32_t m_lastWebFontGen = 0u;
     uint8_t m_fontKeyVersion = 1u;
+    bool m_webFontChanged = false;
     FixedArray<FaceEntry, kMaxFontFaces> m_faces{};
     FixedArray<Rml::CallbackTexture, kMaxAtlasPagesHardLimit> m_pageTextures{};
     FixedArray<Rml::TextureHandle, kMaxAtlasPagesHardLimit> m_pageBridgeHandles{};
@@ -554,6 +563,26 @@ struct DedupKey {
     UiFixedText<64> sourceElementId{};
 };
 
+// RmlUi dispatches the caret through its process-wide SystemInterface just
+// before TextInputHandler::OnActivate. Capture the triggering event first.
+struct ContextKeyboard final : Rml::TextInputHandler, Rml::EventListener {
+    NovaRmlSystemInterface* system = nullptr;
+    Rml::TextInputContext* input = nullptr;
+    uint64_t generation = 0u;
+    KeyboardCaret caret{};
+
+    void ProcessEvent(Rml::Event&) override { system->RouteKeyboard(&caret); }
+    void OnActivate(Rml::TextInputContext* active) override;
+    void OnDeactivate(Rml::TextInputContext* active) override {
+        if (active == input) {
+            input = nullptr;
+            generation = 0u;
+            caret = {};
+        }
+    }
+    void OnDestroy(Rml::TextInputContext* active) override { OnDeactivate(active); }
+};
+
 struct ContextSlot {
     bool alive = false;
     uint32_t generation = 1u;
@@ -562,6 +591,7 @@ struct ContextSlot {
     int32_t height = 0;
     float dpr = 1.0f;
     bool pendingResize = false;
+    UiRectI viewport{};
 
     Rml::Context* rmlContext = nullptr;
     Rml::ElementDocument* activeDocument = nullptr;
@@ -571,8 +601,16 @@ struct ContextSlot {
     bool initialLayoutDone = false;
     bool inputEnabled = false;
     bool localeBlocked = false;
+    // Ignore a delayed commit from the old control until the IME starts a
+    // new composition or explicitly cancels the interrupted one.
+    bool imeInterrupted = false;
+    ContextKeyboard keyboard{};
     double lastUpdateTime = 0.0;
     bool dirty = false;
+    bool retryFontLayout = false;
+    bool fontWaitingOnGpu = false;
+    enum class FontRedraw : uint8_t { Idle, Rejected, Ready };
+    FontRedraw fontRedraw = FontRedraw::Idle;
 
     uint64_t worldKey = 1u;
     uint64_t targetTick = 0u;

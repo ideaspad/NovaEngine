@@ -82,6 +82,7 @@ bool Exercise(AllocatorContext allocator, char** args) {
     config.shaderManifestV2 = json.AsSpan();
     Renderer2D renderer;
     CHECK(renderer.Initialize(config).IsErr());
+    CHECK(first.created == 0u && renderer.DeviceGeneration() == 0u);
     config.builtinNvsh = bundle.AsSpan();
     if (StringView(args[6]) == StringView("reject")) {
         auto result = renderer.Initialize(config);
@@ -92,10 +93,12 @@ bool Exercise(AllocatorContext allocator, char** args) {
     CHECK(StringView(args[6]) == StringView("accept"));
     config.buildId = StringView("invalid-build");
     CHECK(renderer.Initialize(config).IsErr());
+    CHECK(first.created == 0u && renderer.DeviceGeneration() == 0u);
     config.buildId = StringView(args[3]);
     bundle.Data()[0] ^= 1u;
     CHECK(renderer.Initialize(config).IsErr());
     bundle.Data()[0] ^= 1u;
+    CHECK(first.created == 0u && renderer.DeviceGeneration() == 0u);
     CHECK(first.created == first.destroyed);
     auto initialized = renderer.Initialize(config);
     if (initialized.IsErr()) {
@@ -104,6 +107,7 @@ bool Exercise(AllocatorContext allocator, char** args) {
         return false;
     }
     CHECK(first.pipelines == 10u && renderer.LastShaderWarmupStats().pipelineIndexEntries == 10u);
+    CHECK(renderer.LastShaderWarmupStats().deviceEpoch == first.GetEpoch());
     json.Reset();
     bundle.Reset();
     const uint32_t before = first.destroyed;
@@ -112,6 +116,7 @@ bool Exercise(AllocatorContext allocator, char** args) {
     CHECK(renderer.RebindDevice(&next, nullptr).IsOk());
     CHECK(first.created == first.destroyed && renderer.DeviceGeneration() == 2u);
     CHECK(next.pipelines == 10u && renderer.LastShaderWarmupStats().deviceEpoch == next.GetEpoch());
+    CHECK(renderer.LastShaderWarmupStats().pipelineIndexEntries == 10u);
     renderer.Shutdown();
     CHECK(next.created == next.destroyed);
     return true;

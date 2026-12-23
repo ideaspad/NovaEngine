@@ -360,13 +360,18 @@ struct Json {
                 Id(ds.failureCapture->SimTick());
                 Add(",\"worldKey\":");
                 Id(ds.failureCapture->WorldKey(), true);
+                Add(",\"memoryHighWaterBytes\":");
+                Id(ds.failureCapture->MemoryHighWaterBytes());
+                Add(",\"memoryTrusted\":");
+                Add(ds.failureCapture->MemoryTrusted() ? "true" : "false");
                 Add(",\"buildId\":");
                 OptionalText(ds.failureCapture->BuildId());
                 Add(",\"message\":");
                 Text(ds.failureCapture->RedactedMessage());
             } else {
                 Add(",\"firstErrorCode\":null,\"signalCode\":null,\"frameId\":null,\"simTick\":null,"
-                    "\"worldKey\":null,\"buildId\":null,\"message\":null");
+                    "\"worldKey\":null,\"memoryHighWaterBytes\":null,\"memoryTrusted\":null,"
+                    "\"buildId\":null,\"message\":null");
             }
             Add("}");
         } else {
@@ -440,7 +445,57 @@ struct Json {
                 Id(e.value.sampleCount);
                 Add("}");
             }
-            Add("]}");
+            Add("]");
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+            if (ds.frameProfiler && &ds.frameProfiler->Metrics() == ds.metricsServer) {
+                const auto& profiler = *ds.frameProfiler;
+                auto frameJson = [this](const diag::FrameIdentity& frame) {
+                    if (frame.attempt == 0) {
+                        Add("null");
+                        return;
+                    }
+                    Add("{\"attempt\":");
+                    Id(frame.attempt);
+                    Add(",\"presentedFrame\":");
+                    Id(frame.presentedFrame, true);
+                    Add(",\"worldKey\":");
+                    Id(frame.worldKey, true);
+                    Add(",\"simTick\":");
+                    Id(frame.simTick);
+                    Add(",\"deviceGeneration\":");
+                    Id(frame.deviceGeneration);
+                    Add("}");
+                };
+                Add(",\"cpuFrame\":");
+                frameJson(profiler.Latest());
+                Add(",\"gpuSubmission\":");
+                frameJson(profiler.GpuSubmission());
+                Add(",\"gpuPass\":");
+                if (profiler.GpuSubmission().attempt != 0) {
+                    const auto& pass = profiler.LatestGpuPass();
+                    Add("{\"name\":");
+                    Text(pass.passName);
+                    Add(",\"queue\":");
+                    Number(static_cast<int>(pass.queueIndex));
+                    Add(",\"queryId\":");
+                    Id(pass.queryId);
+                    Add(",\"readbackFrame\":");
+                    Id(pass.readbackFrameId);
+                    Add("}");
+                } else {
+                    Add("null");
+                }
+                Add(",\"pendingGpuQueries\":");
+                Id(profiler.Gpu().PendingCount());
+                Add(",\"droppedGpuQueries\":");
+                Id(profiler.Gpu().DroppedSubmissionCount());
+                Add(",\"droppedCpuEvents\":");
+                Id(profiler.Cpu().EventRing().DroppedCount());
+                Add(",\"writeFailures\":");
+                Id(profiler.WriteFailures());
+            }
+#endif
+            Add("}");
         } else {
             Add("null");
         }
@@ -458,6 +513,15 @@ void ResetPatch(detail::Patch& p) noexcept {
 }
 } // namespace
 struct LocalProbe::State {
+    struct Submission {
+        uint64_t deviceEpoch = 0, frameId = 0;
+        uint64_t sessionId = 0, worldEpoch = 0, worldKey = 0;
+        uint64_t tick = 0, inputSeq = 0, domVersion = 0, metricsRevision = 0, stateHash = 0;
+        CaptureSource source = CaptureSource::None;
+    };
+    Submission submitted{};
+    uint64_t completedGpuEpoch = 0;
+
     Session info;
     WorldManager worlds;
     SceneWorld* world = nullptr;
@@ -483,6 +547,7 @@ struct LocalProbe::State {
     uint64_t captureSubmittedFrameId = 0, captureSubmitEndNs = 0, captureSubmitDurationNs = 0;
     CaptureSource captureSource = CaptureSource::None;
     bool captureIsGpu = false;
+    bool capturePresented = false;
     FrozenLayout captureFrozenDom{};
     unsigned width = 0, polls = 0;
     detail::Patch patch{}, active{}, scratchPatch{};
@@ -513,6 +578,7 @@ struct LocalProbe::State {
     void ClearCapture() noexcept {
         capture = 0;
         captureIsGpu = false;
+        capturePresented = false;
         captureSubmittedFrameId = 0;
         captureStateHash = 0;
         captureSubmitEndNs = 0;
@@ -806,7 +872,6 @@ Result<Session> LocalProbe::Open(AllocatorContext alloc, Config cfg, uint64_t se
         m_config.buildId = StringView{};
     }
     m_last = 0;
-    m_lastGpuEpoch = 0;
     m_lastGpuFrameId = 0;
     m_lastSwEpoch = 0;
     m_lastSwFrameId = 0;
@@ -835,14 +900,16 @@ Result<void> LocalProbe::Close() {
     memset(m_buildId, 0, sizeof(m_buildId));
     m_config = Config{0, 0};
     m_last = 0;
-    m_lastGpuEpoch = 0;
     m_lastGpuFrameId = 0;
     m_lastSwEpoch = 0;
     m_lastSwFrameId = 0;
     return {};
 }
 Result<void> LocalProbe::Rebuild(uint64_t seed) {
-    auto next = MakeUnique<State>(m_alloc, m_alloc, m_config, Info().worldEpoch + 1, seed);
+    if (m_lastWorldEpoch == UINT64_MAX) {
+        return Fail(ErrorCode::Overflow, "probe world epoch exhausted");
+    }
+    auto next = MakeUnique<State>(m_alloc, m_alloc, m_config, m_lastWorldEpoch + 1u, seed);
     if (!next) {
         return Fail(ErrorCode::OutOfMemory, "session");
     }
@@ -853,6 +920,11 @@ Result<void> LocalProbe::Rebuild(uint64_t seed) {
     if (m_state && m_state->capture) {
         ++m_canceledCaptures;
     }
+    if (m_state) {
+        next->submitted = m_state->submitted;
+        next->completedGpuEpoch = m_state->completedGpuEpoch;
+    }
+    ++m_lastWorldEpoch;
     m_state = std::move(next);
     return {};
 }
@@ -992,6 +1064,12 @@ StepReport LocalProbe::StepHeadless(Request r, unsigned ticks, Optional<double> 
     return report;
 }
 Result<String> LocalProbe::InspectSceneJson(Request r) {
+    return InspectSceneImpl(r, nullptr);
+}
+Result<String> LocalProbe::InspectPresentedSceneJson(Request r, uint64_t presentedFrameId) {
+    return InspectSceneImpl(r, &presentedFrameId);
+}
+Result<String> LocalProbe::InspectSceneImpl(Request r, const uint64_t* presentedFrameId) {
     auto err = Check(r, Inspect);
     if (!err.IsOk()) {
         return err;
@@ -1076,16 +1154,42 @@ Result<String> LocalProbe::InspectSceneJson(Request r) {
     j.Id(s.seed);
     j.Add(",\"stateHash\":");
     j.Id(snapshot.stateHash, true);
-    j.Add(",\"input\":{\"accepted\":");
-    j.Id(snapshot.inputAccepted);
-    j.Add(",\"consumed\":");
-    j.Id(snapshot.inputConsumed);
-    j.Add(",\"lastSequence\":");
-    j.Id(snapshot.inputLastSequence);
-    j.Add(",\"lastHit\":");
-    j.OptionalText(snapshot.lastHitElementId);
-    j.Add("},\"stats\":");
+    if (snapshot.inputAvailable) {
+        j.Add(",\"input\":{\"accepted\":");
+        j.Id(snapshot.inputAccepted);
+        j.Add(",\"consumed\":");
+        j.Id(snapshot.inputConsumed);
+        j.Add(",\"lastSequence\":");
+        j.Id(snapshot.inputLastSequence);
+        j.Add(",\"lastHit\":");
+        j.OptionalText(snapshot.lastHitElementId);
+        j.Add("}");
+    } else {
+        j.Add(",\"input\":null");
+        if (snapshot.inputLastSequence != 0u) {
+            // A raw watermark does not imply that the gameplay or UI action was applied.
+            j.Add(",\"committedRawSequence\":");
+            j.Id(snapshot.inputLastSequence);
+        }
+    }
+    j.Add(",\"stats\":");
+    if (presentedFrameId) {
+        // CPU attribution belongs to the measured submission, even across same-tick redraws.
+        bool matches = false;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        if (*presentedFrameId && m_config.diagnostics.frameProfiler) {
+            const auto& frame = m_config.diagnostics.frameProfiler->Latest();
+            matches = frame.presentedFrame == *presentedFrameId && frame.worldKey == snapshot.worldKey &&
+                      frame.simTick == snapshot.tick;
+        }
+#endif
+        if (!matches) {
+            snapshot.stats.cpuFrameMs = {};
+        }
+    }
     j.StatsJson(snapshot.stats);
+    j.Add(",\"entitiesComplete\":");
+    j.Add(snapshot.entitiesComplete ? "true" : "false");
     j.Add(",\"entities\":[");
     if (snapshot.entities.Data() != nullptr) {
         for (size_t i = 0; i < snapshot.entities.Size(); ++i) {
@@ -1126,8 +1230,18 @@ Result<String> LocalProbe::InspectSceneJson(Request r) {
     }
     const auto& ds = m_config.diagnostics;
     if (ds.logger || ds.failureCapture || ds.crashMarker || ds.metricsServer) {
-        const uint64_t diagFrameId = m_lastGpuFrameId ? m_lastGpuFrameId : m_lastSwFrameId;
+        uint64_t diagFrameId = m_lastGpuFrameId ? m_lastGpuFrameId : m_lastSwFrameId;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+        if (ds.frameProfiler) {
+            const auto& frame = ds.frameProfiler->Latest();
+            diagFrameId = frame.worldKey == snapshot.worldKey && frame.simTick == snapshot.tick
+                              ? frame.presentedFrame : 0u;
+        }
+#endif
         j.Add(",\"diagnostics\":");
+        if (presentedFrameId) {
+            diagFrameId = *presentedFrameId;
+        }
         j.DiagnosticsJson(s.info.sessionId, m_buildId[0] ? StringView(m_buildId) : StringView{}, snapshot.worldKey,
                           diagFrameId, snapshot.tick, ds, s.scratchLogRecord,
                           Span<diag::MetricSnapshotEntry>(s.scratchMetrics, diag::DiagnosticsServer::kMaxMetrics));
@@ -1138,7 +1252,7 @@ Result<String> LocalProbe::InspectSceneJson(Request r) {
     }
     return std::move(j.out);
 }
-Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
+Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth, uint64_t presentedFrameId) {
     auto& s = *m_state;
     if (!maxWidth || maxWidth > kMaxCaptureDimension) {
         return Fail(ErrorCode::InvalidArgument, "capture width");
@@ -1167,6 +1281,9 @@ Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
     uint64_t inputSeq = s.lastSequence;
     if (s.worldSource != nullptr) {
         const WorldSnapshotView wv = s.worldSource->QueryWorld();
+        if (presentedFrameId && !wv.worldKey) {
+            return Fail(ErrorCode::CrossContext, "presented frame has no world identity");
+        }
         worldKey = wv.worldKey ? wv.worldKey : s.info.worldKey;
         currentTick = wv.tick;
         stateHash = wv.stateHash;
@@ -1189,6 +1306,23 @@ Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
         if (!CopyFrozenLayout(m_alloc, l, candidateDom)) {
             ++m_failedCaptures;
             return Fail(ErrorCode::OutOfMemory, "frozen DOM snapshot");
+        }
+    }
+    // Re-reading a presentation cannot relabel the same pixels as another simulation or UI.
+    // Keep the identity from submission, including when the first readback later fails.
+    const auto& prior = s.submitted;
+    if (presentedFrameId && epoch == prior.deviceEpoch) {
+        if (presentedFrameId < prior.frameId) {
+            return Fail(ErrorCode::VersionMismatch, "older GPU presentation");
+        }
+        if (presentedFrameId == prior.frameId) {
+            if (r.sessionId != prior.sessionId || r.worldEpoch != prior.worldEpoch || worldKey != prior.worldKey) {
+                return Fail(ErrorCode::CrossContext, "GPU presentation owner changed");
+            }
+            if (currentTick != prior.tick || inputSeq != prior.inputSeq || domVersion != prior.domVersion ||
+                metricsRev != prior.metricsRevision || stateHash != prior.stateHash || src != prior.source) {
+                return Fail(ErrorCode::VersionMismatch, "GPU presentation state changed");
+            }
         }
     }
     const uint64_t beforeFrame = s.gpuCapture->LastSubmittedFrameId();
@@ -1218,10 +1352,16 @@ Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
     const uint64_t afterFrame = s.gpuCapture->LastSubmittedFrameId();
     // A recreated device can restart its frame counter. Track the last completed
     // GPU frame epoch on LocalProbe so even world resets cannot reuse same-epoch frames.
-    if (!afterFrame || afterFrame <= beforeFrame ||
-        (epoch == m_lastGpuEpoch && afterFrame <= m_lastGpuFrameId)) {
+    const bool presented = presentedFrameId != 0u;
+    const bool stale = presented
+        ? afterFrame != presentedFrameId || (epoch == s.completedGpuEpoch && afterFrame < m_lastGpuFrameId)
+        : afterFrame <= beforeFrame || (epoch == s.completedGpuEpoch && afterFrame <= m_lastGpuFrameId);
+    if (!afterFrame || stale) {
         s.gpuCapture->CancelGpuCapture(r.requestId);
         ++m_failedCaptures;
+        if (presented) {
+            return Fail(ErrorCode::VersionMismatch, "GPU capture does not match the presented frame");
+        }
         return Fail(ErrorCode::InvalidState, "GPU capture did not advance submitted frameId");
     }
     s.deviceEpoch = epoch;
@@ -1234,16 +1374,30 @@ Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
     s.captureDomVersion = domVersion;
     s.captureMetricsRev = metricsRev;
     s.captureStateHash = stateHash;
+    s.submitted = State::Submission{epoch, afterFrame, r.sessionId, r.worldEpoch, worldKey, currentTick,
+                                    inputSeq, domVersion, metricsRev, stateHash, src};
     s.captureSubmittedFrameId = afterFrame;
-    s.captureSubmitEndNs = t1;
-    s.captureSubmitDurationNs = (m_config.clockNs && t1 >= t0) ? (t1 - t0) : 0u;
+    s.captureSubmitEndNs = t0 && t1 >= t0 ? t1 : 0u;
+    s.captureSubmitDurationNs = s.captureSubmitEndNs ? t1 - t0 : 0u;
     s.captureSource = src;
     s.captureIsGpu = true;
+    s.capturePresented = presented;
     s.captureFrozenDom = std::move(candidateDom);
     s.width = maxWidth;
     s.polls = 0;
     s.capture = r.requestId;
     return s.capture;
+}
+Result<uint64_t> LocalProbe::CapturePresentedFrameGpu(Request r, unsigned maxWidth, uint64_t presentedFrameId) {
+    auto err = Check(r, Capture);
+    if (!err.IsOk()) {
+        return err;
+    }
+    Guard lock(m_busy);
+    if (!presentedFrameId || !m_state->worldSource) {
+        return Fail(ErrorCode::InvalidState, "presented GPU capture requires a current runtime world and frame");
+    }
+    return SubmitGpuLocked(r, maxWidth, presentedFrameId);
 }
 Result<uint64_t> LocalProbe::CaptureFrameGpu(Request r, unsigned maxWidth) {
     auto err = Check(r, Capture);
@@ -1326,8 +1480,8 @@ Result<uint64_t> LocalProbe::CaptureFramePng(Request r, unsigned maxWidth) {
     s.captureMetricsRev = metricsRev;
     s.captureStateHash = stateHash;
     s.captureSubmittedFrameId = 0;
-    s.captureSubmitEndNs = t1;
-    s.captureSubmitDurationNs = (m_config.clockNs && t1 >= t0) ? (t1 - t0) : 0u;
+    s.captureSubmitEndNs = t0 && t1 >= t0 ? t1 : 0u;
+    s.captureSubmitDurationNs = s.captureSubmitEndNs ? t1 - t0 : 0u;
     s.captureSource = CaptureSource::SoftwareOffscreen;
     s.captureIsGpu = false;
     s.captureFrozenDom = std::move(candidateDom);
@@ -1362,6 +1516,7 @@ Result<Frame> LocalProbe::CompleteGpuLocked(Request r) {
     const uint64_t submitDurationNs = s.captureSubmitDurationNs;
     const uint64_t stateHash = s.captureStateHash;
     const uint64_t expectedFrameId = s.captureSubmittedFrameId;
+    const bool presented = s.capturePresented;
     const CaptureSource expectedSource = s.captureSource;
     FrozenLayout frozenDom = std::move(s.captureFrozenDom);
     s.ClearCapture();
@@ -1383,7 +1538,8 @@ Result<Frame> LocalProbe::CompleteGpuLocked(Request r) {
         return Fail(ErrorCode::CrossContext, "cross-session or cross-epoch GPU frame rejected");
     }
     if (!p.frameId || p.frameId != expectedFrameId ||
-        (p.deviceEpoch == m_lastGpuEpoch && p.frameId <= m_lastGpuFrameId)) {
+        (p.deviceEpoch == s.completedGpuEpoch &&
+         (presented ? p.frameId < m_lastGpuFrameId : p.frameId <= m_lastGpuFrameId))) {
         ++m_failedCaptures;
         return Fail(ErrorCode::VersionMismatch, "GPU submitted frameId mismatch");
     }
@@ -1414,13 +1570,15 @@ Result<Frame> LocalProbe::CompleteGpuLocked(Request r) {
     metrics.deviceStagingBytes = stagingBytes;
     metrics.peakObservationBytes = peakBytes;
     metrics.pollCount = pollsTaken;
-    metrics.timingsAvailable = (m_config.clockNs != nullptr);
-    metrics.submitDurationNs = submitDurationNs;
-    metrics.waitDurationNs = (metrics.timingsAvailable && tReady >= submitEndNs) ? (tReady - submitEndNs) : 0u;
-    metrics.encodeDurationNs = (metrics.timingsAvailable && tEncoded >= tReady) ? (tEncoded - tReady) : 0u;
+    metrics.timingsAvailable = submitEndNs != 0 && tReady >= submitEndNs && tEncoded >= tReady;
+    if (metrics.timingsAvailable) {
+        metrics.submitDurationNs = submitDurationNs;
+        metrics.waitDurationNs = tReady - submitEndNs;
+        metrics.encodeDurationNs = tEncoded - tReady;
+    }
 
     m_lastGpuFrameId = p.frameId;
-    m_lastGpuEpoch = p.deviceEpoch;
+    s.completedGpuEpoch = p.deviceEpoch;
     ++m_completedCaptures;
     if (peakBytes > m_peakObservationBytes) {
         m_peakObservationBytes = peakBytes;
@@ -1528,10 +1686,12 @@ Result<Frame> LocalProbe::CompleteFrame(Request r) {
     metrics.deviceStagingBytes = stagingBytes;
     metrics.peakObservationBytes = peakBytes;
     metrics.pollCount = pollsTaken;
-    metrics.timingsAvailable = (m_config.clockNs != nullptr);
-    metrics.submitDurationNs = submitDurationNs;
-    metrics.waitDurationNs = (metrics.timingsAvailable && tReady >= submitEndNs) ? (tReady - submitEndNs) : 0u;
-    metrics.encodeDurationNs = (metrics.timingsAvailable && tEncoded >= tReady) ? (tEncoded - tReady) : 0u;
+    metrics.timingsAvailable = submitEndNs != 0 && tReady >= submitEndNs && tEncoded >= tReady;
+    if (metrics.timingsAvailable) {
+        metrics.submitDurationNs = submitDurationNs;
+        metrics.waitDurationNs = tReady - submitEndNs;
+        metrics.encodeDurationNs = tEncoded - tReady;
+    }
 
     m_lastSwFrameId = p.frameId;
     m_lastSwEpoch = p.deviceEpoch;

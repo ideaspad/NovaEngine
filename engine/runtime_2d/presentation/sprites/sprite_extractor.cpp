@@ -1,4 +1,6 @@
 #include "sprite_extractor.hpp"
+#include "sprite_extraction_scratch.hpp"
+#include "sprite_geometry_scratch.hpp"
 
 #include <cmath>
 
@@ -314,18 +316,21 @@ void SortSourceOrderKeys(SourceOrderKey* data, SourceOrderKey* scratch, size_t c
     }
 }
 
-[[nodiscard]] Result<void> CheckDuplicateSourceKeys(Span<const SourceOrderKey> keys,
-                                                    AllocatorContext allocator) noexcept {
+[[nodiscard]] Result<void> CheckDuplicateSourceKeys(Array<SourceOrderKey>& keys,
+                                                    Array<SourceOrderKey>& scratch, bool reuse) noexcept {
     if (keys.Size() <= 1u) {
         return Result<void>::Success();
     }
-    Array<SourceOrderKey> sorted(allocator);
-    Array<SourceOrderKey> scratch(allocator);
+    // Source keys are no longer needed in request order at this point.
+    Array<SourceOrderKey> copy(keys.GetAllocator());
+    auto& sorted = reuse ? keys : copy;
     if (!sorted.Reserve(keys.Size()) || !scratch.Reserve(keys.Size())) {
         return Result<void>::Failure(MakeExtractError(ErrorCode::OutOfMemory, "source key check alloc failed", 0u));
     }
     for (size_t i = 0u; i < keys.Size(); ++i) {
-        (void)sorted.TryPushBack(keys[i]);
+        if (!reuse) {
+            (void)sorted.TryPushBack(keys[i]);
+        }
         (void)scratch.TryPushBack(SourceOrderKey{});
     }
     SortSourceOrderKeys(sorted.Data(), scratch.Data(), sorted.Size());
@@ -341,11 +346,95 @@ void SortSourceOrderKeys(SourceOrderKey* data, SourceOrderKey* scratch, size_t c
 
 } // namespace
 
-SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
+namespace {
+
+bool SameAllocator(AllocatorContext a, AllocatorContext b) noexcept {
+    return a.instanceId == b.instanceId && a.state == b.state && a.allocate == b.allocate &&
+           a.deallocate == b.deallocate;
+}
+
+void BindPlan(SpriteFramePlan& plan, AllocatorContext allocator) noexcept {
+    plan.segments = Array<SpriteDrawSegment>(allocator);
+    plan.orderedRecords = Array<SpriteOrderedDrawRecord>(allocator);
+    plan.instances = Array<render::Instance2D>(allocator);
+    plan.meshVertices = Array<render::Vertex2D>(allocator);
+    plan.meshIndices16 = Array<uint16_t>(allocator);
+    plan.meshIndices32 = Array<uint32_t>(allocator);
+}
+
+bool CanRecycle(const SpriteFramePlan& plan, AllocatorContext allocator) noexcept {
+    return SameAllocator(plan.segments.GetAllocator(), allocator) &&
+           SameAllocator(plan.orderedRecords.GetAllocator(), allocator) &&
+           SameAllocator(plan.instances.GetAllocator(), allocator) &&
+           SameAllocator(plan.meshVertices.GetAllocator(), allocator) &&
+           SameAllocator(plan.meshIndices16.GetAllocator(), allocator) &&
+           SameAllocator(plan.meshIndices32.GetAllocator(), allocator);
+}
+
+} // namespace
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // SpriteGeometryOutput contains an aligned Instance2D.
+#endif
+struct SpriteExtractionStorage {
+    explicit SpriteExtractionStorage(AllocatorContext alloc) noexcept
+        : groups(alloc), rawParentIdx(alloc), sourceKeys(alloc), keyMerge(alloc), leaves(alloc),
+          instances(alloc), vertices(alloc), indices(alloc), bounds(alloc), children(alloc),
+          childMerge(alloc), order(alloc), geometry(alloc) {
+        BindPlan(candidate, alloc);
+    }
+
+    void Clear() noexcept {
+        groups.Clear();
+        rawParentIdx.Clear();
+        sourceKeys.Clear();
+        keyMerge.Clear();
+        leaves.Clear();
+        instances.Clear();
+        vertices.Clear();
+        indices.Clear();
+        bounds.Clear();
+        children.Clear();
+        childMerge.Clear();
+        order.Clear();
+        candidate.Clear();
+    }
+
+    Array<InternalGroupNode> groups;
+    Array<uint32_t> rawParentIdx;
+    Array<SourceOrderKey> sourceKeys;
+    Array<SourceOrderKey> keyMerge;
+    Array<InternalLeaf> leaves;
+    Array<render::Instance2D> instances;
+    Array<render::Vertex2D> vertices;
+    Array<uint32_t> indices;
+    Array<Rect2> bounds;
+    Array<ChildEntry> children;
+    Array<ChildEntry> childMerge;
+    Array<uint32_t> order;
+    SpriteGeometryScratch geometry;
+    SpriteGeometryOutput geometryOutput{};
+    SpriteFramePlan candidate{};
+};
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+SpriteExtractionScratch::SpriteExtractionScratch() noexcept = default;
+SpriteExtractionScratch::~SpriteExtractionScratch() = default;
+SpriteExtractionScratch::SpriteExtractionScratch(SpriteExtractionScratch&&) noexcept = default;
+SpriteExtractionScratch& SpriteExtractionScratch::operator=(SpriteExtractionScratch&&) noexcept = default;
+void SpriteExtractionScratch::Reset() noexcept {
+    m_storage.Reset();
+}
+
+
+static SpriteBatchSubmitResult ExtractViewportImpl(
     const SpriteBindingCache& bindings, const ViewportExtractionDesc& viewport,
     Span<const SortingGroupDesc> sortingGroups, Span<const SpriteDrawRequest> singleRequests,
     Span<const SpriteInstancedBatchRequest> instancedBatches, AllocatorContext allocator,
-    SpriteFramePlan& outPlan) noexcept {
+    SpriteFramePlan& outPlan, SpriteExtractionStorage* local, Unique<SpriteExtractionStorage>* persistent) noexcept {
     if (!allocator.IsValid()) {
         return MakeBatchFailure(ErrorCode::InvalidArgument, "invalid allocator");
     }
@@ -360,12 +449,23 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
         return MakeBatchFailure(rootAxisRes.GetError().code, "invalid root sort axis");
     }
 
+    const bool reuse = persistent != nullptr;
+    if (reuse && (!*persistent || !SameAllocator((*persistent)->groups.GetAllocator(), allocator))) {
+        auto next = MakeUnique<SpriteExtractionStorage>(allocator, allocator);
+        if (!next) {
+            return MakeBatchFailure(ErrorCode::OutOfMemory, "sprite extraction scratch allocation failed");
+        }
+        *persistent = std::move(next);
+    }
+    SpriteExtractionStorage& work = reuse ? **persistent : *local;
+    work.Clear();
+
     // -------------------------------------------------------------------------
     // Phase 1: Validate SortingGroup tree, detect cycles, resolve disabled promotion & sortAtRoot
     // -------------------------------------------------------------------------
     const size_t groupCount = 1u + sortingGroups.Size();
-    Array<InternalGroupNode> groups(allocator);
-    Array<uint32_t> rawParentIdx(allocator);
+    auto& groups = work.groups;
+    auto& rawParentIdx = work.rawParentIdx;
     if (!groups.Reserve(groupCount) || !rawParentIdx.Reserve(groupCount)) {
         return MakeBatchFailure(ErrorCode::OutOfMemory, "group table allocation failed");
     }
@@ -380,7 +480,7 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
     (void)groups.TryPushBack(rootNode);
     (void)rawParentIdx.TryPushBack(0u);
 
-    Array<SourceOrderKey> allSourceKeys(allocator);
+    auto& allSourceKeys = work.sourceKeys;
     if (!allSourceKeys.Reserve(sortingGroups.Size() + singleRequests.Size() + instancedBatches.Size())) {
         return MakeBatchFailure(ErrorCode::OutOfMemory, "source key tracking alloc failed");
     }
@@ -514,10 +614,10 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
     // -------------------------------------------------------------------------
     // Phase 2: Validate & extract all single requests and instanced batches into staged buffers
     // -------------------------------------------------------------------------
-    Array<InternalLeaf> leaves(allocator);
-    Array<render::Instance2D> stagedInstances(allocator);
-    Array<render::Vertex2D> stagedVertices(allocator);
-    Array<uint32_t> stagedIndices(allocator);
+    auto& leaves = work.leaves;
+    auto& stagedInstances = work.instances;
+    auto& stagedVertices = work.vertices;
+    auto& stagedIndices = work.indices;
     SpriteExtractionStats stats{};
 
     if (!leaves.Reserve(singleRequests.Size() + instancedBatches.Size())) {
@@ -560,9 +660,10 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
         geomBudget.remainingFrameVertices = remainingVerts;
         geomBudget.remainingFrameIndices = remainingIndices;
 
-        SpriteGeometryOutput geomOut{};
+        auto& geomOut = work.geometryOutput;
         const Result<void> geomRes =
-            ExtractSpriteGeometry(resolved.source, req.worldTransform, req.style, geomBudget, allocator, geomOut);
+            ExtractSpriteGeometryStaged(resolved.source, req.worldTransform, req.style, geomBudget, allocator,
+                                        geomOut, work.geometry, reuse);
         if (geomRes.IsErr()) {
             return MakeBatchFailure(geomRes.GetError().code, "sprite geometry extraction failed",
                                     static_cast<uint32_t>(i));
@@ -748,7 +849,8 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
         }
 
         // Compute per-instance bounds & whole-batch AABB first.
-        Array<Rect2> instBounds(allocator);
+        auto& instBounds = work.bounds;
+        instBounds.Clear();
         if (!instBounds.Reserve(batch.instances.Size())) {
             return MakeBatchFailure(ErrorCode::OutOfMemory, "instanced bounds alloc failed");
         }
@@ -843,9 +945,10 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
                 geomBudget.remainingFrameVertices = remainingVerts;
                 geomBudget.remainingFrameIndices = remainingIndices;
 
-                SpriteGeometryOutput geomOut{};
-                const Result<void> geomRes = ExtractSpriteGeometry(resolved.source, batch.instances[idx].worldTransform,
-                                                                   instStyle, geomBudget, allocator, geomOut);
+                auto& geomOut = work.geometryOutput;
+                const Result<void> geomRes =
+                    ExtractSpriteGeometryStaged(resolved.source, batch.instances[idx].worldTransform, instStyle,
+                                                geomBudget, allocator, geomOut, work.geometry, reuse);
                 if (geomRes.IsErr()) {
                     return MakeBatchFailure(geomRes.GetError().code, "instanced batch element extraction failed",
                                             static_cast<uint32_t>(idx));
@@ -992,7 +1095,7 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
     }
 
     // Reject duplicate full SourceOrderKeys across all active groups and emitted leaves (order-mask.md §2).
-    const Result<void> dupCheck = CheckDuplicateSourceKeys(allSourceKeys.AsSpan(), allocator);
+    const Result<void> dupCheck = CheckDuplicateSourceKeys(allSourceKeys, work.keyMerge, reuse);
     if (dupCheck.IsErr()) {
         return MakeBatchFailure(dupCheck.GetError().code, "duplicate SourceOrderKey in viewport domain",
                                 dupCheck.GetError().position);
@@ -1021,8 +1124,8 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
         prefix += groups[g].childCount;
     }
 
-    Array<ChildEntry> children(allocator);
-    Array<ChildEntry> mergeScratch(allocator);
+    auto& children = work.children;
+    auto& mergeScratch = work.childMerge;
     if (totalChildren > 0u) {
         if (!children.Reserve(totalChildren) || !mergeScratch.Reserve(totalChildren)) {
             return MakeBatchFailure(ErrorCode::OutOfMemory, "CSR child buffer alloc failed");
@@ -1067,7 +1170,7 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
     }
 
     // Iterative DFS flattening from virtual root 0 (explicit bounded stack, order-mask.md §3).
-    Array<uint32_t> orderedLeafIndices(allocator);
+    auto& orderedLeafIndices = work.order;
     if (leaves.Size() > 0u && !orderedLeafIndices.Reserve(leaves.Size())) {
         return MakeBatchFailure(ErrorCode::OutOfMemory, "ordered leaf index alloc failed");
     }
@@ -1102,16 +1205,16 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
     // -------------------------------------------------------------------------
     // Phase 4: Build contiguous sorted SpriteDrawSegments & pack final buffers atomically
     // -------------------------------------------------------------------------
-    SpriteFramePlan candidate{};
+    auto& candidate = work.candidate;
     candidate.viewport = viewport;
-    candidate.segments = Array<SpriteDrawSegment>(allocator);
-    candidate.orderedRecords = Array<SpriteOrderedDrawRecord>(allocator);
-    candidate.instances = Array<render::Instance2D>(allocator);
-    candidate.meshVertices = Array<render::Vertex2D>(allocator);
-    candidate.meshIndices16 = Array<uint16_t>(allocator);
-    candidate.meshIndices32 = Array<uint32_t>(allocator);
 
     if (orderedLeafIndices.Size() > 0u) {
+        // One leaf opens at most one segment. Avoid retaining two 16-segment
+        // allocations for small worlds when both plans are kept between frames.
+        if (reuse && candidate.segments.Capacity() == 0u && orderedLeafIndices.Size() < 16u &&
+            !candidate.segments.Reserve(orderedLeafIndices.Size())) {
+            return MakeBatchFailure(ErrorCode::OutOfMemory, "candidate segment alloc failed");
+        }
         if (!candidate.orderedRecords.Reserve(orderedLeafIndices.Size())) {
             return MakeBatchFailure(ErrorCode::OutOfMemory, "candidate orderedRecords alloc failed");
         }
@@ -1285,11 +1388,41 @@ SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
     candidate.stats = stats;
 
     // Atomic publish: swap candidate into outPlan only after full validation & construction succeed.
-    outPlan = std::move(candidate);
+    // Only recycle storage belonging to the same allocator. An externally
+    // supplied plan may have been created by another world or test domain.
+    if (reuse && CanRecycle(outPlan, allocator)) {
+        SpriteFramePlan old = std::move(outPlan);
+        outPlan = std::move(candidate);
+        candidate = std::move(old);
+    } else {
+        outPlan = std::move(candidate);
+        if (reuse) {
+            BindPlan(candidate, allocator);
+        }
+    }
 
     SpriteBatchSubmitResult ok{};
     ok.acceptedCount = stats.visibleItems;
     return ok;
+}
+
+SpriteBatchSubmitResult SpriteExtractor::ExtractViewport(
+    const SpriteBindingCache& bindings, const ViewportExtractionDesc& viewport,
+    Span<const SortingGroupDesc> sortingGroups, Span<const SpriteDrawRequest> singleRequests,
+    Span<const SpriteInstancedBatchRequest> instancedBatches, AllocatorContext allocator,
+    SpriteFramePlan& outPlan) noexcept {
+    SpriteExtractionStorage local(allocator);
+    return ExtractViewportImpl(bindings, viewport, sortingGroups, singleRequests, instancedBatches, allocator,
+                               outPlan, &local, nullptr);
+}
+
+SpriteBatchSubmitResult SpriteExtractionScratch::ExtractViewport(
+    const SpriteBindingCache& bindings, const ViewportExtractionDesc& viewport,
+    Span<const SortingGroupDesc> sortingGroups, Span<const SpriteDrawRequest> singleRequests,
+    Span<const SpriteInstancedBatchRequest> instancedBatches, AllocatorContext allocator,
+    SpriteFramePlan& outPlan) noexcept {
+    return ExtractViewportImpl(bindings, viewport, sortingGroups, singleRequests, instancedBatches, allocator,
+                               outPlan, nullptr, &m_storage);
 }
 
 Result<void> SpriteExtractor::SubmitPlanToGraphics2D(const SpriteFramePlan& plan,

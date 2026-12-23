@@ -160,6 +160,8 @@ struct FailureCaptureInput {
     uint64_t diagnosticsSelfBytes = 0;
     StringView buildId{};
     StringView rawMessage{};
+    // False means no current, validated global sample. The peak may be historical.
+    bool memoryTrusted = false;
 };
 
 // Pre-allocated fixed-size signal-safe failure capture buffer (DIAG-05).
@@ -197,6 +199,7 @@ public:
     [[nodiscard]] uint64_t MemoryHighWaterBytes() const noexcept {
         return HasCapturedFailure() ? m_memoryHighWaterBytes : 0u;
     }
+    [[nodiscard]] bool MemoryTrusted() const noexcept { return HasCapturedFailure() && m_memoryTrusted; }
     [[nodiscard]] uint64_t DiagnosticsSelfBytes() const noexcept {
         return HasCapturedFailure() ? m_diagnosticsSelfBytes : 0u;
     }
@@ -226,6 +229,7 @@ private:
     uint64_t m_simTick = 0;
     uint64_t m_worldKey = 0;
     uint64_t m_memoryHighWaterBytes = 0;
+    bool m_memoryTrusted = false;
     uint64_t m_diagnosticsSelfBytes = 0;
     RedactionStats m_redactionStats{};
     char m_buildId[kBuildIdCapacity]{};

@@ -6,13 +6,13 @@
 
 构建需要 JDK 17、Gradle 8.7、AGP 8.5.2、NDK 28.2.13676358、Build Tools 34.0.0、bundletool 1.17.2、CMake 和 Ninja。设置 JAVA_HOME、GRADLE_HOME、ANDROID_HOME、ANDROID_NDK_HOME。NOVA_ANDROID_MAVEN_REPO 指向预置依赖仓库，NOVA_ANDROID_VERIFICATION 指向经过独立审核的 Gradle verification-metadata.xml，NOVA_ANDROID_BUNDLETOOL 指向可执行 JAR。宿主提供可信 Ed25519 公钥和单独的 Android 签名密钥。签名工具从 NOVA_ANDROID_STORE_PASSWORD、NOVA_ANDROID_KEY_PASSWORD 读取密码，Gradle 不继承这两个变量。使用隔离的临时目录、Gradle 缓存和仓外新输出目录。
 
-下例中的变量由构建环境提供。GLES3 可以省略 VMA 参数。
+下例中的变量由构建环境提供。GLES3 可以省略 VMA 参数。打包阶段使用前一步生成的 native_build.json 复核原生制品。启用工具链锁或使用官方 Spine 时必须通过 --native-build 传入该回执。
 
 ~~~powershell
 python -B -m unittest discover -s tests/android -p "test_*.py"
 python -B tools/project_builder/build_native.py --package $export --native-package-dir $generated --trusted-public-key $publicHex --output $build --dascript $env:DASCRIPT_DIR --rmlui $env:RMLUI_SOURCE_DIR --ndk $env:ANDROID_NDK_HOME --vma $env:NOVA_VMA_INCLUDE
 $native = Get-Content "$build/native_build.json" -Raw | ConvertFrom-Json
-python -B shells/android/package_game.py --export $export --native-package $generated --trusted-public-key $publicHex --backend $native.backend --shell "$build/$($native.binary)" --keystore $store --alias $keyAlias --output $packages
+python -B shells/android/package_game.py --export $export --native-package $generated --trusted-public-key $publicHex --backend $native.backend --shell "$build/$($native.binary)" --native-build "$build/native_build.json" --keystore $store --alias $keyAlias --output $packages
 ~~~
 
 检查 audit.json 和 commands.log。直接 APK、AAB、由 AAB 生成的 universal.apk 都须含相同的原生库，APK 证书须与签名密钥匹配。开发签名仅用于本地诊断。发布授权和设备验收单独记录。

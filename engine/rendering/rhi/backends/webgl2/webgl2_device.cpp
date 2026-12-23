@@ -944,8 +944,8 @@ bool InitializeGlRuntime(WebGL2Device& device, Impl& impl) noexcept {
     ResetStateCache(impl, false);
     glGenVertexArrays(1, &impl.scratchVao);
     glGenFramebuffers(1, &impl.tempFbo);
-    if (impl.scratchVao == 0) {
-        NOVA_GL_SET_DIAG(impl, "WebGL2 vertex array object creation failed");
+    if (impl.scratchVao == 0 || impl.tempFbo == 0) {
+        NOVA_GL_SET_DIAG(impl, "WebGL2 scratch vertex array or framebuffer creation failed");
         return false;
     }
     glBindVertexArray(impl.scratchVao);
@@ -1690,6 +1690,24 @@ WebGL2Device::~WebGL2Device() {
     }
 }
 
+// Submit, Poll, direct uploads and the explicit test event must all abandon
+// the same generation. No native GL names from a lost context may be deleted
+// in a replacement context. No operation can run until recovery succeeds.
+void WebGL2Device::OnDeviceLostMarked(ErrorCode) noexcept {
+    if (!m_impl) return;
+    m_impl->contextLost = true;
+    m_contextInfo.contextLost = true;
+    if (m_impl->runtimeReady) {
+        ClearGlMapsWithoutDelete(*m_impl);
+    }
+    const u32 nextEpoch = AllocateNextDeviceEpoch();
+    if (!nextEpoch) {
+        m_lostReason = ErrorCode::OutOfCapacity;
+    } else if (!ResetResourceTablesForNewEpoch(nextEpoch)) {
+        m_lostReason = ErrorCode::OutOfMemory;
+    }
+}
+
 bool WebGL2Device::IsPlatformSupported() noexcept { return true; }
 
 Result<Unique<WebGL2Device>> WebGL2Device::Create(AllocatorContext allocator, const WebGL2DeviceDesc& desc,
@@ -1990,7 +2008,7 @@ Result<WebGL2DefaultFramebuffer> WebGL2Device::AcquireDefaultFramebuffer() noexc
     u64 colorBackendId = 0;
     ErrorCode idCode = ErrorCode::Ok;
     if (!m_textures.GetBackendId(colorTex, colorBackendId, idCode)) {
-        (void)DeviceBase::DestroyTexture(colorTex);
+        DiscardUnpublished(colorTex);
         return Result<WebGL2DefaultFramebuffer>::Failure(
                 NOVA_GL_ERROR(idCode, "default framebuffer color backendId missing", 0));
     }
@@ -2010,7 +2028,7 @@ Result<WebGL2DefaultFramebuffer> WebGL2Device::AcquireDefaultFramebuffer() noexc
     colorEntry.isDefaultFramebuffer = true;
     colorEntry.storedTopRowFirst = false;
     if (impl.textures.Insert(colorTex, colorBackendId, static_cast<GlTextureEntry&&>(colorEntry)).IsErr()) {
-        (void)DeviceBase::DestroyTexture(colorTex);
+        DiscardUnpublished(colorTex);
         return Result<WebGL2DefaultFramebuffer>::Failure(
                 NOVA_GL_ERROR(ErrorCode::OutOfMemory, "default framebuffer color backend index insert failed", 0));
     }
@@ -2020,7 +2038,7 @@ Result<WebGL2DefaultFramebuffer> WebGL2Device::AcquireDefaultFramebuffer() noexc
     colorViewDesc.range.aspect = TextureAspect::Color;
     Result<TextureViewHandle> colorViewRes = DeviceBase::CreateTextureView(colorTex, colorViewDesc);
     if (colorViewRes.IsErr()) {
-        (void)DeviceBase::DestroyTexture(colorTex);
+        DiscardUnpublished(colorTex);
         return Result<WebGL2DefaultFramebuffer>::Failure(colorViewRes.GetError());
     }
 
@@ -2044,16 +2062,16 @@ Result<WebGL2DefaultFramebuffer> WebGL2Device::AcquireDefaultFramebuffer() noexc
         depthDesc.usage = TextureUsage::DepthStencilAttachment;
         Result<TextureHandle> depthTexRes = DeviceBase::CreateTexture(depthDesc);
         if (depthTexRes.IsErr()) {
-            (void)DeviceBase::DestroyTextureView(fb.colorView);
-            (void)DeviceBase::DestroyTexture(fb.colorTexture);
+            DiscardUnpublished(fb.colorView);
+            DiscardUnpublished(fb.colorTexture);
             return Result<WebGL2DefaultFramebuffer>::Failure(depthTexRes.GetError());
         }
         const TextureHandle depthTex = depthTexRes.Value();
         u64 depthBackendId = 0;
         if (!m_textures.GetBackendId(depthTex, depthBackendId, idCode)) {
-            (void)DeviceBase::DestroyTexture(depthTex);
-            (void)DeviceBase::DestroyTextureView(fb.colorView);
-            (void)DeviceBase::DestroyTexture(fb.colorTexture);
+            DiscardUnpublished(depthTex);
+            DiscardUnpublished(fb.colorView);
+            DiscardUnpublished(fb.colorTexture);
             return Result<WebGL2DefaultFramebuffer>::Failure(
                     NOVA_GL_ERROR(idCode, "default framebuffer depth backendId missing", 0));
         }
@@ -2074,9 +2092,9 @@ Result<WebGL2DefaultFramebuffer> WebGL2Device::AcquireDefaultFramebuffer() noexc
         depthEntry.isDefaultFramebuffer = true;
         depthEntry.storedTopRowFirst = false;
         if (impl.textures.Insert(depthTex, depthBackendId, static_cast<GlTextureEntry&&>(depthEntry)).IsErr()) {
-            (void)DeviceBase::DestroyTexture(depthTex);
-            (void)DeviceBase::DestroyTextureView(fb.colorView);
-            (void)DeviceBase::DestroyTexture(fb.colorTexture);
+            DiscardUnpublished(depthTex);
+            DiscardUnpublished(fb.colorView);
+            DiscardUnpublished(fb.colorTexture);
             return Result<WebGL2DefaultFramebuffer>::Failure(
                     NOVA_GL_ERROR(ErrorCode::OutOfMemory, "default framebuffer depth backend index insert failed", 0));
         }
@@ -2086,9 +2104,9 @@ Result<WebGL2DefaultFramebuffer> WebGL2Device::AcquireDefaultFramebuffer() noexc
         depthViewDesc.range.aspect = impl.defaultHasStencil ? TextureAspect::All : TextureAspect::Depth;
         Result<TextureViewHandle> depthViewRes = DeviceBase::CreateTextureView(depthTex, depthViewDesc);
         if (depthViewRes.IsErr()) {
-            (void)DeviceBase::DestroyTexture(depthTex);
-            (void)DeviceBase::DestroyTextureView(fb.colorView);
-            (void)DeviceBase::DestroyTexture(fb.colorTexture);
+            DiscardUnpublished(depthTex);
+            DiscardUnpublished(fb.colorView);
+            DiscardUnpublished(fb.colorTexture);
             return Result<WebGL2DefaultFramebuffer>::Failure(depthViewRes.GetError());
         }
         fb.depthTexture = depthTex;
@@ -2196,19 +2214,19 @@ Result<BufferHandle> WebGL2Device::CreateBuffer(const BufferDesc& desc) {
     const BufferRecord* record = m_buffers.Find(handle, code);
     u64 backendId = 0;
     if (record == nullptr || !m_buffers.GetBackendId(handle, backendId, code)) {
-        (void)DeviceBase::DestroyBuffer(handle);
+        DiscardUnpublished(handle);
         return Result<BufferHandle>::Failure(
                 NOVA_GL_ERROR(code, "buffer record unavailable after creation", 0));
     }
     if (record->desc.size > 0x7FFFFFFFull) {
-        (void)DeviceBase::DestroyBuffer(handle);
+        DiscardUnpublished(handle);
         return Result<BufferHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::OutOfCapacity, "buffer size exceeds WebGL2 32-bit GLsizeiptr range", 0));
     }
     GLuint buffer = 0;
     glGenBuffers(1, &buffer);
     if (buffer == 0) {
-        (void)DeviceBase::DestroyBuffer(handle);
+        DiscardUnpublished(handle);
         return Result<BufferHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::InternalError, "glGenBuffers failed", 0));
     }
@@ -2233,7 +2251,7 @@ Result<BufferHandle> WebGL2Device::CreateBuffer(const BufferDesc& desc) {
     const u32 error = DrainGlError();
     if (error != 0) {
         glDeleteBuffers(1, &buffer);
-        (void)DeviceBase::DestroyBuffer(handle);
+        DiscardUnpublished(handle);
         NOVA_GL_SET_DIAG_ERR(*m_impl, "WebGL2 buffer allocation failed", error);
         return Result<BufferHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
     }
@@ -2245,7 +2263,7 @@ Result<BufferHandle> WebGL2Device::CreateBuffer(const BufferDesc& desc) {
     entry.isIndexBuffer = isIndex;
     if (m_impl->buffers.Insert(handle, backendId, static_cast<GlBufferEntry&&>(entry)).IsErr()) {
         glDeleteBuffers(1, &buffer);
-        (void)DeviceBase::DestroyBuffer(handle);
+        DiscardUnpublished(handle);
         return Result<BufferHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::OutOfMemory, "buffer tracking allocation failed", 0));
     }
@@ -2283,7 +2301,7 @@ Result<TextureHandle> WebGL2Device::CreateTexture(const TextureDesc& desc) {
     const TextureRecord* record = m_textures.Find(handle, code);
     u64 backendId = 0;
     if (record == nullptr || !m_textures.GetBackendId(handle, backendId, code)) {
-        (void)DeviceBase::DestroyTexture(handle);
+        DiscardUnpublished(handle);
         return Result<TextureHandle>::Failure(
                 NOVA_GL_ERROR(code, "texture record unavailable after creation", 0));
     }
@@ -2295,7 +2313,7 @@ Result<TextureHandle> WebGL2Device::CreateTexture(const TextureDesc& desc) {
     GLuint texture = 0;
     glGenTextures(1, &texture);
     if (texture == 0) {
-        (void)DeviceBase::DestroyTexture(handle);
+        DiscardUnpublished(handle);
         return Result<TextureHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::InternalError, "glGenTextures failed", 0));
     }
@@ -2314,7 +2332,7 @@ Result<TextureHandle> WebGL2Device::CreateTexture(const TextureDesc& desc) {
         Extent3D mipExtent;
         if (ComputeMipExtent(normalized, level, mipExtent).IsErr()) {
             glDeleteTextures(1, &texture);
-            (void)DeviceBase::DestroyTexture(handle);
+            DiscardUnpublished(handle);
             return Result<TextureHandle>::Failure(
                     NOVA_GL_ERROR(ErrorCode::InvalidArgument, "invalid mip extent", 0));
         }
@@ -2332,7 +2350,7 @@ Result<TextureHandle> WebGL2Device::CreateTexture(const TextureDesc& desc) {
         const u32 error = DrainGlError();
         if (error != 0) {
             glDeleteTextures(1, &texture);
-            (void)DeviceBase::DestroyTexture(handle);
+            DiscardUnpublished(handle);
             NOVA_GL_SET_DIAG_ERR(*m_impl, "WebGL2 texture allocation failed", error);
             return Result<TextureHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
         }
@@ -2361,7 +2379,7 @@ Result<TextureHandle> WebGL2Device::CreateTexture(const TextureDesc& desc) {
     entry.storedTopRowFirst = true;
     if (m_impl->textures.Insert(handle, backendId, static_cast<GlTextureEntry&&>(entry)).IsErr()) {
         glDeleteTextures(1, &texture);
-        (void)DeviceBase::DestroyTexture(handle);
+        DiscardUnpublished(handle);
         return Result<TextureHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::OutOfMemory, "texture tracking allocation failed", 0));
     }
@@ -2389,13 +2407,14 @@ Result<SamplerHandle> WebGL2Device::CreateSampler(const SamplerDesc& desc) {
     const SamplerRecord* record = m_samplers.Find(handle, code);
     u64 backendId = 0;
     if (record == nullptr || !m_samplers.GetBackendId(handle, backendId, code)) {
+        DiscardUnpublished(handle);
         return Result<SamplerHandle>::Failure(
                 NOVA_GL_ERROR(code, "sampler record unavailable after creation", 0));
     }
     GLuint sampler = 0;
     glGenSamplers(1, &sampler);
     if (sampler == 0) {
-        (void)DeviceBase::DestroySampler(handle);
+        DiscardUnpublished(handle);
         return Result<SamplerHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::InternalError, "glGenSamplers failed", 0));
     }
@@ -2414,7 +2433,7 @@ Result<SamplerHandle> WebGL2Device::CreateSampler(const SamplerDesc& desc) {
     const u32 error = DrainGlError();
     if (error != 0) {
         glDeleteSamplers(1, &sampler);
-        (void)DeviceBase::DestroySampler(handle);
+        DiscardUnpublished(handle);
         NOVA_GL_SET_DIAG_ERR(*m_impl, "WebGL2 sampler creation failed", error);
         return Result<SamplerHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InternalError, 0));
     }
@@ -2424,7 +2443,7 @@ Result<SamplerHandle> WebGL2Device::CreateSampler(const SamplerDesc& desc) {
     entry.glSampler = static_cast<u32>(sampler);
     if (m_impl->samplers.Insert(handle, backendId, static_cast<GlSamplerEntry&&>(entry)).IsErr()) {
         glDeleteSamplers(1, &sampler);
-        (void)DeviceBase::DestroySampler(handle);
+        DiscardUnpublished(handle);
         return Result<SamplerHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::OutOfMemory, "sampler tracking allocation failed", 0));
     }
@@ -2453,7 +2472,7 @@ Result<ShaderModuleHandle> WebGL2Device::CreateShaderModule(const ShaderModuleDe
     const ShaderRecord* record = m_shaders.Find(handle, code);
     u64 backendId = 0;
     if (record == nullptr || !m_shaders.GetBackendId(handle, backendId, code)) {
-        (void)DeviceBase::DestroyShaderModule(handle);
+        DiscardUnpublished(handle);
         return Result<ShaderModuleHandle>::Failure(
                 NOVA_GL_ERROR(code, "shader record unavailable after creation", 0));
     }
@@ -2466,7 +2485,7 @@ Result<ShaderModuleHandle> WebGL2Device::CreateShaderModule(const ShaderModuleDe
                                                       ? ""
                                                       : m_impl->lastDiagnostic.View().Data());
 #endif
-        (void)DeviceBase::DestroyShaderModule(handle);
+        DiscardUnpublished(handle);
         return Result<ShaderModuleHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::CompileFailed, position));
     }
     GlShaderEntry entry;
@@ -2476,7 +2495,7 @@ Result<ShaderModuleHandle> WebGL2Device::CreateShaderModule(const ShaderModuleDe
     entry.stage = desc.stage;
     if (m_impl->shaders.Insert(handle, backendId, static_cast<GlShaderEntry&&>(entry)).IsErr()) {
         glDeleteShader(static_cast<GLuint>(glShader));
-        (void)DeviceBase::DestroyShaderModule(handle);
+        DiscardUnpublished(handle);
         return Result<ShaderModuleHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::OutOfMemory, "shader tracking allocation failed", 0));
     }
@@ -2500,7 +2519,7 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
     GlShaderEntry* vs = m_impl->shaders.Find(desc.vertexShader);
     GlShaderEntry* fs = m_impl->shaders.Find(desc.fragmentShader);
     if (vs == nullptr || fs == nullptr) {
-        (void)DeviceBase::DestroyRenderPipeline(handle);
+        DiscardUnpublished(handle);
         return Result<RenderPipelineHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::InvalidState, "shader module was not compiled", 0));
     }
@@ -2513,7 +2532,7 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
     u64 backendId = 0;
     if (vsRecord == nullptr || fsRecord == nullptr || pipelineRecord == nullptr || layoutRecord == nullptr ||
         !m_pipelines.GetBackendId(handle, backendId, code)) {
-        (void)DeviceBase::DestroyRenderPipeline(handle);
+        DiscardUnpublished(handle);
         return Result<RenderPipelineHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::InvalidHandle, "pipeline records missing", 0));
     }
@@ -2551,7 +2570,7 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
             if (glProgram != 0u) {
                 DeleteGlProgramSafe(*m_impl, glProgram);
             }
-            (void)DeviceBase::DestroyRenderPipeline(handle);
+            DiscardUnpublished(handle);
             if (msg != nullptr) {
                 NOVA_GL_SET_DIAG(*m_impl, msg);
             }
@@ -2769,7 +2788,7 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
     }
     if (m_impl->pipelines.Insert(handle, backendId, static_cast<GlPipelineEntry&&>(entry)).IsErr()) {
         ReleaseProgramRef(*m_impl, programId);
-        (void)DeviceBase::DestroyRenderPipeline(handle);
+        DiscardUnpublished(handle);
         return Result<RenderPipelineHandle>::Failure(
                 NOVA_GL_ERROR(ErrorCode::OutOfMemory, "pipeline tracking allocation failed", 0));
     }
@@ -2783,12 +2802,15 @@ Result<SwapchainHandle> WebGL2Device::CreateSwapchain(const SwapchainDesc& desc)
 }
 
 Result<void> WebGL2Device::WriteBuffer(BufferHandle buffer, u64 offset, Span<const u8> data) {
+    if (IsLost()) {
+        return Result<void>::Failure(NOVA_GL_ERROR(LostReason(), "WebGL2 device is lost", 0));
+    }
     if (m_impl == nullptr || !m_impl->runtimeReady) {
         return Result<void>::Failure(
                 NOVA_GL_ERROR(ErrorCode::InvalidState, "WebGL2 runtime is not initialized", 0));
     }
-    // Skip DeviceBase::WriteBuffer's CPU UploadRing copy; validate and track directly.
-    Result<void> baseResult = ValidateAndTrackDirectBufferWrite(buffer, offset, data.Size());
+    // Reserve bookkeeping before touching GL. Only a successful upload publishes the range.
+    Result<void> baseResult = ValidateDirectBufferWrite(buffer, offset, data.Size());
     if (baseResult.IsErr()) {
         return baseResult;
     }
@@ -2836,6 +2858,12 @@ Result<void> WebGL2Device::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
             return Result<void>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InternalError, 0));
         }
     }
+    // A lost context can silently ignore bufferSubData with validation disabled.
+    if (IsContextLost()) {
+        MarkDeviceLost(ErrorCode::DeviceLost);
+        return Result<void>::Failure(NOVA_GL_ERROR(ErrorCode::DeviceLost, "context lost during upload", 0));
+    }
+    CommitDirectBufferWrite(buffer, offset, data.Size());
     return Result<void>::Success();
 }
 
@@ -3102,22 +3130,10 @@ Result<void> WebGL2Device::TriggerContextLossForTest() noexcept {
         NOVA_GL_SET_DIAG(*m_impl, "WEBGL_lose_context loseContext() did not lose the context");
         return Result<void>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InternalError, 0));
     }
-    m_impl->contextLost = true;
-    m_contextInfo.contextLost = true;
-    ClearGlMapsWithoutDelete(*m_impl);
-
-    const u32 newEpoch = AllocateNextDeviceEpoch();
-    if (newEpoch == 0u) {
-        MarkDeviceLost(ErrorCode::OutOfCapacity);
-        return Result<void>::Failure(
-                NOVA_GL_ERROR(ErrorCode::OutOfCapacity, "device epoch counter exhausted", 0));
-    }
-    if (!ResetResourceTablesForNewEpoch(newEpoch)) {
-        MarkDeviceLost(ErrorCode::OutOfMemory);
-        return Result<void>::Failure(
-                NOVA_GL_ERROR(ErrorCode::OutOfMemory, "failed to reset device tables for new context epoch", 0));
-    }
     MarkDeviceLost(ErrorCode::DeviceLost);
+    if (LostReason() != ErrorCode::DeviceLost) {
+        return Result<void>::Failure(NOVA_GL_ERROR(LostReason(), "invalidated context tables unavailable", 0));
+    }
     return Result<void>::Success();
 }
 
@@ -3135,6 +3151,15 @@ Result<void> WebGL2Device::FinishContextRestoreForTest() noexcept {
         return Result<void>::Failure(
                 NOVA_GL_ERROR(ErrorCode::DeviceLost, "could not make restored WebGL2 context current", 0));
     }
+    if (LostReason() == ErrorCode::OutOfCapacity) {
+        return Result<void>::Failure(NOVA_GL_ERROR(ErrorCode::OutOfCapacity, "device epoch exhausted", 0));
+    }
+    if (LostReason() == ErrorCode::OutOfMemory) {
+        if (!ResetResourceTablesForNewEpoch(GetEpoch())) {
+            return Result<void>::Failure(NOVA_GL_ERROR(ErrorCode::OutOfMemory, "device table rebuild failed", 0));
+        }
+        m_lostReason = ErrorCode::DeviceLost;
+    }
     if (m_impl->failNextRestore) {
         m_impl->failNextRestore = false;
         NOVA_GL_SET_DIAG(*m_impl, "injected WebGL2 restore failure; device remains lost and retryable");
@@ -3145,6 +3170,10 @@ Result<void> WebGL2Device::FinishContextRestoreForTest() noexcept {
     // Never reattach the previous context generation's sync slots on restore.
     (void)AccessSync(*m_impl, SyncOp::ForgetContext);
     if (!InitializeGlRuntime(*this, *m_impl)) {
+        // A failed retry may have allocated scratch objects in the new context.
+        if (m_impl->scratchVao != 0u) glDeleteVertexArrays(1, &m_impl->scratchVao);
+        if (m_impl->tempFbo != 0u) glDeleteFramebuffers(1, &m_impl->tempFbo);
+        ClearGlMapsWithoutDelete(*m_impl);
         return Result<void>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InternalError, 0));
     }
     const u32 generation = m_contextInfo.contextGeneration;
@@ -3269,7 +3298,7 @@ FormatCapabilities WebGL2Device::GetFormatCapabilities(Format format) const noex
 void WebGL2Device::OnBackendRetire(ResourceKind, u64, u64, SubmissionToken) noexcept {}
 void WebGL2Device::OnBackendDestroy(ResourceKind, u64, u64) noexcept {}
 Result<void> WebGL2Device::OnBackendPreflightFrame(const FramePreflightRequest&) const noexcept {
-    return Result<void>::Failure(NOVA_GL_ERROR(ErrorCode::UnsupportedPlatform, "WebGL2Device requires Emscripten/WebGL2", 0));
+    return NativeUnavailable();
 }
 
 #endif

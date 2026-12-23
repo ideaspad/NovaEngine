@@ -2,7 +2,9 @@
 
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,20 @@ from nova_builder.profiles import PLATFORM_POLICIES, FEATURE_PROFILES
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_explicit_builder_checkout_precedes_other_pythonpath_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp) / "nova_builder"
+            other.mkdir()
+            # An older SDK on PYTHONPATH lacks the current builder modules.
+            (other / "__init__.py").write_text("", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join((tmp, str(HERE))))
+            for cli in ("nova_build.py", "build_native.py", "n04_evidence.py", "../asset_baker/baker.py"):
+                with self.subTest(cli=cli):
+                    proc = subprocess.run([sys.executable, "-B", "-P", str(HERE / cli), "--help"],
+                                          cwd=tmp, env=env, capture_output=True, timeout=90)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn(b"--help", proc.stdout)
+
     def test_retired_modes_rejected_by_cli_and_project_without_replacing_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

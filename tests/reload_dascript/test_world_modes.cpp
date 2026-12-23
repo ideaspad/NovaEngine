@@ -44,8 +44,22 @@ bool ExerciseWorld(AllocatorContext alloc) {
     world.stepInfo.worldKey = 17u;
     world.stepInfo.fixedDt = 1.0f / 60.0f;
     world.stepInfo.levelId = 1u;
+    world.activeReceipts[0] = {9u, 7, 0u};
+    world.activeReceipts[1] = {70u, 4, 1u};
+    world.activeReceipts[2] = {4294967305ull, 7, 0u};
+    world.activeCount = 3u;
     world.stepInfo.phase = ScriptCallPhase::ResetCandidate;
+#if !NOVA_TEST_NANO
+    REQUIRE(host.PrepareReloadWithSchema(StringView("world.das"), source, schema).IsOk());
+    REQUIRE(host.ResetWorld(world).Code() == ErrorCode::InvalidState);
+    REQUIRE(world.spawnCount == 0u && world.spriteCount == 0u && !world.latch.hasError);
+    REQUIRE(host.Reset().Code() == ErrorCode::InvalidState);
+    REQUIRE(host.HasPreparedReload() && host.CurrentVersion() == 1u);
+    host.CancelPreparedReload();
+    REQUIRE(host.ImportState(Span<const ScriptFieldKV>()).IsOk());
+#endif
     REQUIRE(host.ResetWorld(world).IsOk());
+    REQUIRE(world.ackCount == 0u && world.activeCount == 3u);
     REQUIRE(!world.latch.hasError && world.spawnCount == 2u && world.spriteCount == 2u);
     REQUIRE(world.ReadFieldBool(world.typeGuid, 3u, false).Value());
 
@@ -71,7 +85,19 @@ bool ExerciseWorld(AllocatorContext alloc) {
         }
         world.ResetStepTelemetry();
         world.stepInfo.simTick = tick;
+#if !NOVA_TEST_NANO
+        if (tick == 1u) {
+            REQUIRE(host.PrepareReloadWithSchema(StringView("world.das"), source, schema).IsOk());
+            REQUIRE(host.StepWorld(world).Code() == ErrorCode::InvalidState);
+            REQUIRE(!world.latch.hasError && world.rngSteps == 0u && world.transformCount == 0u);
+            REQUIRE(world.propsCount == 0u && world.cameraCount == 0u && world.vfxCount == 0u);
+            REQUIRE(host.CurrentVersion() == version && host.PreparedVersion() == version + 1u);
+            host.CancelPreparedReload();
+        }
+#endif
         REQUIRE(host.StepWorld(world).IsOk());
+        REQUIRE(world.ackCount == 3u && world.activeCount == 0u);
+        REQUIRE(world.ackedIds[0] == 70u && world.ackedIds[1] == 9u && world.ackedIds[2] == 4294967305ull);
         REQUIRE(!world.latch.hasError && world.rngSteps == 1u && world.transformCount == 1u);
         REQUIRE(world.propsCount == 1u && world.cameraCount == 1u && world.vfxCount == 1u);
         REQUIRE(world.lastUiBindI32 == static_cast<int32_t>(tick * 10u));
@@ -81,6 +107,7 @@ bool ExerciseWorld(AllocatorContext alloc) {
         printf("WORLD tick=%u score=%d x=%08x rng=%llu\n", tick, world.lastUiBindI32, xBits,
                static_cast<unsigned long long>(world.rng.State()));
     }
+    printf("PASS WORLD receipts reset sparse mixed compacted empty\n");
     // TD-017: exercise the last valid reader index in each real VM. Only the final
     // event scores, so neither an empty tail nor replay of a previous slot can pass.
     static_assert(kScriptMaxUiEventsPerStep == 32u);
@@ -107,6 +134,58 @@ bool ExerciseWorld(AllocatorContext alloc) {
         REQUIRE(world.ReadFieldI64(world.typeGuid, 1u, -1).Value() == expected);
         printf("WORLD ui_events=%u score=%d\n", count, expected);
     }
+
+    // The action map is a complete snapshot, independent of the UI event queue.
+    // Put the only movement action at the tail to exercise the real script lookup.
+    const uint32_t actionCounts[] = {32u, 33u, 64u, 1u};
+    for (uint32_t count : actionCounts) {
+        ++world.stepInfo.simTick;
+        world.ResetStepTelemetry();
+        world.actionCount = count;
+        for (uint32_t i = 0u; i < count; ++i) {
+            world.actions[i] = ScriptActionState{i + 2u};
+        }
+        world.actions[count - 1u] = ScriptActionState{1u, 0.75f, -0.375f};
+#if NOVA_TEST_NANO
+        if (count == 64u) {
+            // An oversized custom world must be rejected before running any script.
+            const uint64_t previousRng = world.rng.State();
+            world.actionCount = 65u;
+            REQUIRE(host.StepWorld(world).Code() == ErrorCode::OutOfCapacity);
+            REQUIRE(world.latch.hasError && world.rng.State() == previousRng && world.rngSteps == 0u);
+            REQUIRE(world.transformCount == 0u && world.uiBindI32Count == 0u);
+            printf("WORLD actions=65 rejected_before_script=1\n");
+            world.ResetStepTelemetry();
+            world.actionCount = count;
+        }
+#endif
+        REQUIRE(host.StepWorld(world).IsOk());
+        REQUIRE(!world.latch.hasError && world.rngSteps == 1u && world.transformCount == 1u);
+        REQUIRE(world.lastTransform.x > 1.99f && world.lastTransform.x < 2.01f);
+        REQUIRE(world.lastTransform.y > -1.01f && world.lastTransform.y < -0.99f);
+        REQUIRE(world.lastUiBindI32 == expected);
+        printf("WORLD actions=%u tail_move=1 score=%d\n", count, expected);
+    }
+
+    // Run the identical restore sequence through both production hosts. A
+    // rejected final entry must not overwrite an earlier mutable field.
+    schema.fields[3] = ScriptFieldDesc{4u, 1u, 42, ScriptFieldReadable | ScriptFieldObserve};
+    schema.fieldCount = 4u;
+    REQUIRE(host.BindFieldSchema(schema).IsOk());
+    const ScriptFieldKV good[] = {{1u, 37}};
+    const ScriptFieldKV rejected[] = {{1u, 99}, {4u, 42}};
+    REQUIRE(host.ImportState(Span<const ScriptFieldKV>(good, 1u)).IsOk());
+    REQUIRE(host.ImportState(Span<const ScriptFieldKV>(rejected, 2u)).Code() == ErrorCode::IncompatibleContent);
+    ScriptFieldSchemaDesc narrowed = schema;
+    narrowed.fields[0].flags &= ~ScriptFieldWritable;
+    REQUIRE(host.BindFieldSchema(narrowed).Code() == ErrorCode::IncompatibleContent);
+    ScriptFieldKV exported[kMaxScriptFields]{};
+    uint32_t count = 0u;
+    REQUIRE(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
+    REQUIRE(count == 1u && exported[0].fieldId == 1u && exported[0].value == 37);
+    REQUIRE(host.ImportState(Span<const ScriptFieldKV>(rejected, 1u)).IsOk());
+    REQUIRE(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
+    REQUIRE(count == 1u && exported[0].fieldId == 1u && exported[0].value == 99);
     return true;
 }
 } // namespace

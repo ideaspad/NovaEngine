@@ -271,6 +271,18 @@ class Runtime2DBuilderTests(unittest.TestCase):
         self.assertIn("nova_r2d_context_restored", cpp_txt)
         self.assertIn("gApp.OnDeviceLost()", cpp_txt)
         self.assertIn("gApp.RebindDevice(", cpp_txt)
+        # The retry path must release all borrowed state before a local owner is destroyed.
+        lost, restored = cpp_txt.split("int nova_r2d_context_lost()", 1)[1].split("int nova_r2d_context_restored()", 1)
+        restored = restored.split("EMSCRIPTEN_KEEPALIVE", 1)[0]
+        self.assertLess(lost.index("gApp.OnDeviceLost()"), lost.index("gDevice.Reset()"))
+        self.assertLess(lost.index("gApp.SetReadbackProvider(nullptr)"), lost.index("gReadbackProvider.Reset()"))
+        self.assertLess(restored.index("if (!gContextLost)"), restored.index("WebGL2Device::Create("))
+        self.assertLess(restored.index("nextDevice->AcquireDefaultFramebuffer()"), restored.index("gApp.RebindDevice("))
+        rejected = restored.split("if (rebindRes.IsErr())", 1)[1].split("return 0;", 1)[0]
+        self.assertIn("gApp.SetReadbackProvider(nullptr)", rejected)
+        materials = restored.split("if (!RebindRegisteredHostMaterials(", 1)[1].split("return 0;", 1)[0]
+        self.assertIn("gApp.OnDeviceLost()", materials)
+        self.assertIn("gApp.SetReadbackProvider(nullptr)", materials)
         js_txt = (REPO_ROOT / "templates/web/runtime2d_host.js.tmpl").read_text(encoding="utf-8")
         for token in (
             "webglcontextlost",
@@ -579,7 +591,7 @@ class Runtime2DBuilderTests(unittest.TestCase):
             assets = {}
 
             def add(name, text):
-                path = root / (name + ".csv")
+                path = root / (name.replace(":", "-") + ".csv")
                 data = text.encode("utf-8")
                 path.write_bytes(data)
                 assets[name] = {"path": path.name, "sha256": sha256_hex(data)}
@@ -590,10 +602,15 @@ class Runtime2DBuilderTests(unittest.TestCase):
             add("localeZhHans", '\ufeff\nkey,text,args,note\r\nz,"a,\r\nb",,\r\n\u754c,x,,\r\n')
             add("localeEnUs", "a,alpha\nz,zed\n")
             add("localeZhHant", "key,text\nb,beta\n")
-            add("locale:fr", "ignored,texte\n")
+            add("locale:fr", "c,texte\na,bonjour\n")
             table = _frozen_locale_template_vars(root, assets)
-            self.assertEqual(table["FROZEN_LOCALE_KEYS_INIT"], r'"\x61","\x62","\x7A","\xE7\x95\x8C",')
-            self.assertEqual(table["FROZEN_LOCALE_BUFFER_BYTES"], "30")
+            self.assertEqual(table["FROZEN_LOCALE_KEYS_INIT"], r'"\x61","\x62","\x63","\x7A","\xE7\x95\x8C",')
+            self.assertEqual(table["FROZEN_LOCALE_BUFFER_BYTES"], "40")
+            (root / "locale-fr.csv").write_bytes(b"tampered,changed")
+            with self.assertRaises(PipelineError) as error:
+                _frozen_locale_template_vars(root, assets)
+            self.assertEqual(error.exception.code, "source_changed")
+            del assets["locale:fr"]
             (root / "localeEnUs.csv").write_bytes(b"tampered,changed")
             with self.assertRaises(PipelineError) as error:
                 _frozen_locale_template_vars(root, assets)
@@ -605,6 +622,175 @@ class Runtime2DBuilderTests(unittest.TestCase):
             add("localeEnUs", "key256,overflow\n")
             with self.assertRaisesRegex(PipelineError, "256"):
                 _frozen_locale_template_vars(root, assets)
+
+    def test_web_script_levels_sparse_bindings_and_transaction(self):
+        from nova_builder.manifest import canonical_json_bytes
+        from nova_builder.pipeline import _script_level_code
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("nova_builder.pipeline._probe_compiler_version", return_value="mocked"),
+              patch("nova_builder.pipeline._default_toolchain_env", return_value={})):
+            root = Path(tmp)
+            project = _make_runtime2d_project(root / "game")
+            out = root / "out"
+            config = project / "nova.project.json"
+            cfg = json.loads(config.read_bytes())
+            meta = cfg["runtime2d"]
+            level_map = "data/stages.json"
+            intro = "data/intro.json"
+            game = "data/play.json"
+            rows = [
+                dict(levelId=1, sceneName="nebula_01", definitionPath=intro, subpackage="bootstrap"),
+                dict(levelId=725, sceneName="星域", definitionPath=game, subpackage="deep"),
+            ]
+            cfg["requiredProjectFiles"].extend([intro, game])
+            cfg["subpackages"] = [dict(name="deep", assets=[game])]
+            meta["levelManifestJson"] = level_map
+            for row in rows:
+                (project / row["definitionPath"]).write_bytes(canonical_json_bytes(dict(
+                    schemaVersion=1, levelId=row["levelId"], sceneName=row["sceneName"])))
+
+            def export(table, profile="interpreter"):
+                (project / level_map).write_bytes(canonical_json_bytes(dict(schemaVersion=1, levels=table)))
+                config.write_bytes(canonical_json_bytes(cfg))
+                run_export_pipeline(
+                    project_dir=project, target="web", out_dir=out, templates_root=REPO_ROOT / "templates",
+                    profile="release-2d-web-source" if profile == "interpreter" else "release-2d-web-static",
+                    web_script_profile=profile,
+                )
+                return json.loads((out / "content/bootstrap.pak").read_bytes())
+
+            for value in (None, False):
+                if value is False:
+                    meta["asyncLevelLoading"] = value
+                self.assertNotIn("scriptLevelAssets", export([])["runtime2d"])
+            meta["asyncLevelLoading"] = True
+            for profile in ("interpreter", "nano-aot"):
+                boot = export(rows, profile)
+                runtime = boot["runtime2d"]
+                actual = runtime["scriptLevelAssets"]
+                self.assertEqual(actual, [dict(levelId=r["levelId"], sceneName=r["sceneName"],
+                                               path="content/" + r["definitionPath"], subpackage=r["subpackage"])
+                                          for r in rows])
+                digest = sha256_hex(canonical_json_bytes(actual))
+                self.assertEqual(runtime["scriptLevelAssetsSha256"], digest)
+                self.assertIn(digest, (out / "nova_web_host.js").read_text(encoding="utf-8"))
+                assets = boot["deliveryAssets"]
+                code = _script_level_code(out, runtime, assets, REPO_ROOT / "templates", enabled=True)
+                self.assertIn("725u", code)
+                self.assertIn("cfg.scriptLevelAssets = {projectLevels, 2u};", code)
+                self.assertIn(", ".join(f"0x{x:02x}" for x in bytes.fromhex(sha256_hex((project / game).read_bytes()))), code)
+                index = json.loads((out / "subpackages/deep/deep.pak").read_bytes())
+                self.assertEqual(index, {"assets": [game], "bundleId": "deep", "buildId": boot["buildId"]})
+                for missing in ({}, {"scriptLevelAssets": []}, {"scriptLevelAssets": None},
+                                {**runtime, "scriptLevelAssetsSha256": "0" * 64}):
+                    with self.assertRaises(ValueError):
+                        _script_level_code(out, missing, assets, REPO_ROOT / "templates", enabled=True)
+                with self.assertRaises(ValueError):
+                    _script_level_code(out, runtime, assets, REPO_ROOT / "templates", enabled=False)
+
+            # The optional authoring envelope and the shipped JSON have distinct digests.
+            source_pak = "data/deep.pak"
+            cfg["subpackages"][0]["assets"].append(source_pak)
+            spec = json.loads((project / game).read_bytes())
+            wrapper = dict(bundleFormat="nova-g16-level-v1", levelId=725, sceneName="星域",
+                           definition=spec, subpackage="deep")
+            payload = canonical_json_bytes(wrapper)
+            (project / source_pak).write_bytes(payload)
+            rows[1].update(bundlePath=source_pak, bundleSizeBytes=len(payload), expectedSha256=sha256_hex(payload))
+            export(rows)
+            old = _snapshot_tree(out)
+            (project / source_pak).write_bytes(payload + b" ")
+            with self.assertRaisesRegex(PipelineError, "bundle size"):
+                export(rows)
+            self.assertEqual(_snapshot_tree(out), old)
+            (project / source_pak).write_bytes(payload)
+            for table in ([], [rows[1]], [*rows, rows[0]], [rows[0], dict(rows[1], levelId=False)],
+                          [rows[0], dict(rows[1], levelId=2)], [rows[0], dict(rows[1], sceneName="other")],
+                          [rows[0], dict(rows[1], definitionPath="../play.json")],
+                          [rows[0], dict(rows[1], subpackage="absent")],
+                          [rows[0], dict(rows[1], expectedSha256="0" * 64)],
+                          [rows[0], dict(rows[1], expectFailure="NotFound404")]):
+                with self.subTest(table=table), self.assertRaises(PipelineError):
+                    export(table)
+                self.assertEqual(_snapshot_tree(out), old)
+            for value in (1, "true", None):
+                meta["asyncLevelLoading"] = value
+                with self.assertRaises(PipelineError):
+                    export(rows)
+                self.assertEqual(_snapshot_tree(out), old)
+
+
+    def test_locale_bootstrap_single_seven_and_invalid_replacement(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("nova_builder.pipeline._probe_compiler_version", return_value="mocked"),
+              patch("nova_builder.pipeline._default_toolchain_env", return_value={})):
+            root = Path(tmp)
+            project = _make_runtime2d_project(root / "game", include_locales=False)
+            config = project / "nova.project.json"
+            cfg = json.loads(config.read_bytes())
+            meta = cfg["runtime2d"]
+            cfg["locales"] = {}
+            graph = "data/locale_graph.json"
+            out = root / "dist"
+
+            def add(tag):
+                path = "data/" + tag + ".csv"
+                cfg["locales"][tag] = path
+                cfg["requiredProjectFiles"].append(path)
+                (project / path).write_text("key,text\ngreeting," + tag + "\n", encoding="utf-8", newline="\n")
+
+            def export(edges=None, profile="interpreter"):
+                config.write_text(json.dumps(cfg), encoding="utf-8")
+                if edges is not None:
+                    (project / graph).write_text(json.dumps({
+                        "schemaVersion": 1, "defaultLocale": "de-DE",
+                        "locales": cfg["locales"], "fallbackEdges": edges,
+                    }), encoding="utf-8")
+                run_export_pipeline(
+                    project_dir=project, target="web", out_dir=out, templates_root=REPO_ROOT / "templates",
+                    profile="release-2d-web-source" if profile == "interpreter" else "release-2d-web-static",
+                    web_script_profile=profile,
+                )
+                boot = json.loads((out / "content/bootstrap.pak").read_bytes())
+                for tag, path in cfg["locales"].items():
+                    key = {"en-US": "localeEnUs", "zh-Hans": "localeZhHans",
+                           "zh-Hant": "localeZhHant"}.get(tag, "locale:" + tag)
+                    record = boot["deliveryAssets"][key]
+                    self.assertEqual(record["path"], "content/locales/" + tag + ".csv")
+                    self.assertEqual(record["sha256"], sha256_hex((project / path).read_bytes()))
+                return boot["runtime2d"]
+
+            add("de-DE")
+            meta["initialLocale"] = "de-DE"
+            single = export()
+            self.assertEqual(single["initialLocale"], "de-DE")
+            self.assertFalse(single.get("localeFallbacks"))
+            for tag in ("zh-Hans", "en-US", "zh-Hant", "ja-JP", "fr-FR", "ko-KR"):
+                add(tag)
+            meta["localeFallbackGraphJson"] = graph
+            cfg["requiredProjectFiles"].append(graph)
+            edges = [{"from": tag, "to": "en-US"} for tag in cfg["locales"] if tag != "en-US"]
+            del meta["initialLocale"]
+            self.assertEqual(export(edges)["initialLocale"], "de-DE")
+            meta["initialLocale"] = "ja-JP"
+            for profile in ("interpreter", "nano-aot"):
+                with self.subTest(profile=profile):
+                    seven = export(edges, profile)
+                    self.assertEqual(seven["localeFallbacks"], edges)
+                    self.assertEqual(seven["initialLocale"], "ja-JP")
+            previous = (out / "build-manifest.json").read_bytes()
+            for bad in (edges + [edges[0]], edges + [{"from": "en-US", "to": "de-DE"}],
+                        [{"from": "en-US", "to": "it-IT"}]):
+                with self.subTest(bad=bad), self.assertRaises(PipelineError) as error:
+                    export(bad)
+                self.assertEqual(error.exception.code, "invalid_runtime2d_assets")
+                self.assertEqual((out / "build-manifest.json").read_bytes(), previous)
+            meta["initialLocale"] = "es"
+            with self.assertRaises(PipelineError) as error:
+                export(edges)
+            self.assertEqual(error.exception.code, "invalid_runtime2d_assets")
+            self.assertEqual((out / "build-manifest.json").read_bytes(), previous)
 
     def test_project_atlas_bootstrap_refs_and_rejected_replacements(self):
         with (tempfile.TemporaryDirectory() as tmp,
@@ -656,6 +842,23 @@ class Runtime2DBuilderTests(unittest.TestCase):
 
             out = root / "interpreter"
             previous = (out / "build-manifest.json").read_bytes()
+            tile = dict(index=0, x=0, y=0, w=1, h=1, u0=0, v0=0, u1=1, v1=1)
+            sparse = [dict(tile, index=4294967295), tile]
+            tiled = root / "tiled"
+            document = {**valid, "textures": [dict(texture, tiles=sparse)]}
+            self.assertTrue(export(tiled, atlas, document)["ok"])
+            self.assertEqual(json.loads((tiled / "content" / atlas).read_bytes()), document)
+            self._verify_project_asset_readers(tiled)
+            for tiles in (None, {}, [tile, tile], [dict(tile, index=True)], [dict(tile, index=1 << 32)],
+                          [dict(tile, x=-1)], [dict(tile, y=0.0)], [dict(tile, w=0)], [dict(tile, h=2)],
+                          [dict(tile, u0=0.000002)], [dict(tile, v1=1.0000001)],
+                          [{k: v for k, v in tile.items() if k != "u1"}]):
+                with self.subTest(tiles=tiles):
+                    with self.assertRaises(PipelineError) as exc:
+                        export(out, atlas, {**valid, "textures": [dict(texture, tiles=tiles)]})
+                    self.assertEqual(exc.exception.code, "invalid_runtime2d_assets")
+                    self.assertIn("textures[0].tiles", str(exc.exception))
+                    self.assertEqual((out / "build-manifest.json").read_bytes(), previous)
             for field, doc in (
                 (None, valid), ("data/undeclared.json", valid), (png, valid),
                 (atlas, {**valid, "schemaVersion": True}),
@@ -712,6 +915,15 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
   const [texture] = await atlas();
   assert.equal(texture.id, 42);
   assert.equal(texture.entry.path, "content/data/icon.png");
+  const tiles = JSON.parse(fs.readFileSync("content/data/sprites.json")).textures[0].tiles;
+  if (tiles) {
+    assert.equal(texture.tileBytes.length, 40);
+    const view = new DataView(texture.tileBytes.buffer, texture.tileBytes.byteOffset, texture.tileBytes.byteLength);
+    assert.deepEqual(Array.from({length: 10}, (_, i) => view.getUint32(4 * i, true)),
+                     [0, 0, 0, 1, 1, 4294967295, 0, 0, 1, 1]);
+  } else {
+    assert.equal(texture.tileBytes, null);
+  }
   await readers.checkedBytes(base, texture.entry);
   assert.deepEqual(await ui(manifest, {}), []);
   assert.deepEqual(await atlas(manifest, {}), []);
@@ -969,7 +1181,8 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
             root = Path(tmp)
             proj = _make_runtime2d_project(root / "modal_effects")
             (proj / "data/vfx_spark.json").write_text(
-                json.dumps({"schema": 1, "name": "modal_spark", "emitterId": 501, "maxParticles": 16}),
+                json.dumps({"schema": 1, "name": "modal_spark", "emitterId": 501, "maxParticles": 16,
+                            "lifetimeMin": 0.25, "lifetimeMax": 0.5}),
                 encoding="utf-8",
                 newline="\n",
             )
@@ -994,6 +1207,8 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
             ])
             cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8", newline="\n")
 
+            receipt = json.dumps({"ok": True, "kind": "vfx-emitter",
+                                  "sourceSha256": sha256_hex((proj / "data/vfx_spark.json").read_bytes())})
             for profile, wsp in (
                 ("release-2d-web-source", "interpreter"),
                 ("release-2d-web-static", "nano-aot"),
@@ -1001,9 +1216,11 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
                 with self.subTest(profile=profile, web_script_profile=wsp):
                     out_dir = root / f"dist_web_{wsp}"
                     with (patch("nova_builder.pipeline._probe_compiler_version", return_value="mocked"),
-                          patch("nova_builder.pipeline._default_toolchain_env", return_value={})):
+                          patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                          patch("nova_builder.pipeline._run_tool_argv", return_value=(0, receipt))):
                         res = run_export_pipeline(
                             project_dir=proj,
+                            effect_compiler_path=Path(__file__),
                             target="web",
                             profile=profile,
                             out_dir=out_dir,
@@ -1241,6 +1458,16 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
                     self.assertEqual(ctx.exception.code, "invalid_runtime2d_assets")
                     self.assertEqual(_snapshot_tree(out_dir), baseline)
 
+    def test_web_spine_selection(self):
+        main = (REPO_ROOT / "templates/web/runtime2d_main.cpp.tmpl").read_text(encoding="utf-8")
+        for flag in ("ENABLED", "REQUIRED", "OFFICIAL"):
+            self.assertIn("{{PRESENTATION_SPINE_" + flag + "}}", main)
+        self.assertIn("opts.requireOfficialSpineVendor = kRequireOfficialSpine;", main)
+        self.assertIn("kRequireOfficialSpine && !gPresProfile.catalogMounted", main)
+        check = REPO_ROOT / "tests/web_host/spine.cjs"
+        result = subprocess.run(["node", str(check)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_c23_c20_c22_web_template_contracts_and_node_host_guards(self):
         # 1. CMake SHIPPING profile mapping BEFORE add_subdirectory(engine/runtime_2d) & C22-03 export cutover
         cmake_txt = (REPO_ROOT / "templates/web/runtime2d_CMakeLists.txt.tmpl").read_text(encoding="utf-8")
@@ -1255,6 +1482,7 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
         for exp in (
             "_nova_r2d_feed_pointer_cancel", "_nova_r2d_set_suspend_reason", "_nova_r2d_update_surface",
             "_nova_r2d_register_project_png", "_nova_r2d_submit_level_read",
+            "_nova_r2d_text_state", "_nova_r2d_text_edit",
         ):
             self.assertIn(exp, cmake_txt)
 
@@ -1274,6 +1502,10 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
         # 3. Main C++ template C22-01 + C22-03 + C23-01 + C20-01 wiring & zero retired click_button
         main_cpp = (REPO_ROOT / "templates/web/runtime2d_main.cpp.tmpl").read_text(encoding="utf-8")
         self.assertNotIn("nova_r2d_click_button", main_cpp)
+        input_slot = "{{APPLY_PROJECT_INPUT_MAP}}"
+        self.assertEqual(main_cpp.count(input_slot), 1)
+        self.assertLess(main_cpp.index("ProjectConfig cfg{}"), main_cpp.index(input_slot))
+        self.assertLess(main_cpp.index(input_slot), main_cpp.index("gApp.InitializeWithPackage(cfg,"))
         for token in (
             "DriverSelectionPolicy::ExplicitRequired",
             "SimulationMode::ScriptDriven",
@@ -1281,6 +1513,13 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
             "cfg.buildId = StringView(gBuildId)",
             "cfg.sessionId = gSessionId",
             "cfg.requireExplicitSessionIdentity = true",
+            "gApp.InitializeWithPackage(cfg, mount, nullptr)",
+            "NovaJsMountInitialPackage()",
+            "gApp.LastSubmissionToken()",
+            "gApp.LastSubmittedUiLayout()",
+            "stamp.layoutRevision, stamp.documentVersion",
+            r'\"uiLayoutRevision\":\"%" PRIu64',
+            r'\"uiDocumentVersion\":\"%" PRIu64',
             "FeedKeyHiLo",
             "FeedPointerMoveHiLo",
             "FeedPointerButtonHiLo",
@@ -1291,6 +1530,8 @@ const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
             "ValidateSessionIdentity",
             "PrepareReload",
             "CommitPreparedReload",
+            "gApp.ExecuteStepBoundaryReload(ops)",
+            "ops.abort =",
             "gNanoAotHost.TryReload",
         ):
             self.assertIn(token, main_cpp)
@@ -1401,8 +1642,24 @@ assert.ok(Buffer.byteLength(red.summary, 'utf8') <= 511);
   assert.equal(r0.crossRestartAttributionAvailable, false);
   assert.equal(r0.unavailableReason, 'storage_unavailable');
 
+  // A late open after cancellation must not keep a connection or emit a report.
+  const request = {};
+  const blocked = host.createSessionCrashStore({
+    gameId: manifest.gameId, buildId: 'nova-v1', artifactDigest: 'art_v1',
+    indexedDBImpl: { open: () => request },
+  });
+  const ctrl = new AbortController();
+  const opening = blocked.reconcileAndBeginSession('1002', { signal: ctrl.signal });
+  ctrl.abort();
+  await assert.rejects(opening, error => error.reason === 'load_timeout');
+  let closed = false;
+  request.result = { close: () => { closed = true; } };
+  request.onsuccess();
+  assert.equal(closed, true);
+
   // Minimal in-memory IndexedDB mock supporting transaction(['markers','dedup'],'readwrite')
   const tables = { markers: new Map(), dedup: new Map() };
+  let abortReconciliation = false;
   function makeMockIdb() {
     return {
       open() {
@@ -1412,22 +1669,32 @@ assert.ok(Buffer.byteLength(red.summary, 'utf8') <= 511);
             objectStoreNames: { contains: () => true },
             transaction(names) {
               const tx = {};
+              // IndexedDB publishes all writes together only on completion.
+              const staged = structuredClone(tables);
               const makeStore = name => ({
                 getAll() {
                   const r = {};
-                  queueMicrotask(() => { r.result = Array.from(tables[name].values()); r.onsuccess?.(); });
+                  queueMicrotask(() => { r.result = Array.from(staged[name].values()); r.onsuccess?.(); });
                   return r;
                 },
                 get(key) {
                   const r = {};
-                  queueMicrotask(() => { r.result = tables[name].get(key) || null; r.onsuccess?.(); });
+                  queueMicrotask(() => { r.result = staged[name].get(key) || null; r.onsuccess?.(); });
                   return r;
                 },
-                put(val) { tables[name].set(val.key, structuredClone(val)); },
-                delete(key) { tables[name].delete(key); },
+                put(val) { staged[name].set(val.key, structuredClone(val)); },
+                delete(key) { staged[name].delete(key); },
               });
               tx.objectStore = name => makeStore(name);
-              setTimeout(() => tx.oncomplete?.(), 0);
+              setTimeout(() => {
+                if (abortReconciliation && names.includes('dedup')) {
+                  assert.ok(staged.dedup.size > tables.dedup.size);
+                  tx.onabort();
+                  return;
+                }
+                for (const name of names) tables[name] = staged[name];
+                tx.oncomplete();
+              }, 0);
               return tx;
             },
           };
@@ -1449,6 +1716,23 @@ assert.ok(Buffer.byteLength(red.summary, 'utf8') <= 511);
   // Inject a corrupted marker & a live sibling tab marker
   tables.markers.set('corrupt_key', { key: 'corrupt_key', v: 1, gameId: manifest.gameId, buildId: 'nova-v1', artifactDigest: 'art_v1', sessionId: '999', active: true, confirmedCrash: false, cleanShutdown: true, checksum: 'deadbeef' });
   const sSibling = host.createSessionCrashStore({ gameId: manifest.gameId, buildId: 'nova-v2', artifactDigest: 'art_v2', indexedDBImpl: idb });
+  const sharedMemoryStore = { markers: new Map(), dedup: new Set() };
+  const interrupted = host.createSessionCrashStore({
+    gameId: manifest.gameId, buildId: 'nova-v2', artifactDigest: 'art_v2', indexedDBImpl: idb, sharedMemoryStore,
+  });
+  abortReconciliation = true;
+  const failed = await interrupted.reconcileAndBeginSession('201');
+  assert.equal(failed.crossRestartAttributionAvailable, false);
+  assert.equal(failed.unavailableReason, 'storage_transaction_failed');
+  assert.deepEqual(failed.attributed, []);
+  assert.equal(failed.corruptedCount, 0);
+  assert.equal(failed.duplicateSuppressed, 0);
+  assert.equal(tables.dedup.size, 0);
+  assert.equal(tables.markers.size, 2);
+  await interrupted.recordConfirmedError('201', 'js_uncaught_error', 'first error');
+  await interrupted.endSessionCleanly('201');
+  assert.equal([...sharedMemoryStore.markers.values()][0].confirmedCrash, true);
+  abortReconciliation = false;
   // Cross-version restart attributes s1 crash ONCE, segregates corrupt marker, and ignores sibling
   const boot2 = await sSibling.reconcileAndBeginSession('202', { activeSiblingSessions: new Set(['303']) });
   assert.equal(boot2.attributed.length, 1);
@@ -1565,6 +1849,7 @@ function makeFakeHostEnv() {
     },
     _malloc(n) { return alloc(n); },
     _free() {},
+    _nova_r2d_verify_runtime_abi() { return 1; },
     _nova_r2d_init() { return 1; },
     _nova_r2d_render() { return 1; },
     _nova_r2d_snapshot_json() { return snapStrPtr; },
@@ -1673,21 +1958,120 @@ function makeFakeHostEnv() {
     const bytes = Buffer.from('asset');
     const entry = { path: 'content/stage.json', sizeBytes: bytes.length,
       sha256: require('node:crypto').createHash('sha256').update(bytes).digest('hex') };
+    const de = { ...entry, path: 'content/locales/de-DE.csv', bundleId: 'bootstrap' };
+    const tables = (record = de, count = 3, override = record) =>
+      host.projectLocaleEntries({ artifacts: [record] },
+        { deliveryAssets: { localeZhHans: {}, 'locale:de-DE': override } }, count);
+    assert.deepEqual(tables(), [{ tag: 'de-DE', entry: de }]);
+    assert.throws(() => tables({ ...de, path: 'content/locales/fr-FR.csv' }),
+                  e => e.reason === 'invalid_locale_path');
+    assert.throws(() => tables({ ...de, bundleId: 'optional' }), e => e.reason === 'invalid_artifact_record');
+    assert.throws(() => tables(de, 3, { ...de, sha256: '0'.repeat(64) }),
+                  e => e.reason === 'asset_manifest_mismatch');
+    assert.throws(() => tables(de, 3, { ...de, sizeBytes: 4 }), e => e.reason === 'asset_manifest_mismatch');
+    assert.throws(() => tables({ ...de, sizeBytes: 16 * 1024 * 1024 + 1 }), e => e.reason === 'size_limit_exceeded');
+    assert.equal(tables(de, 15).length, 1);
+    assert.throws(() => tables(de, 16), e => e.reason === 'size_limit_exceeded');
+    assert.deepEqual(host.projectLocaleFallbacks({}), []);
+    const localeFallbacks = [{ from: 'de-DE', to: 'en-US' }, { from: 'de-DE', to: 'zh-Hans' }];
+    assert.deepEqual(host.projectLocaleFallbacks({ localeFallbacks }), localeFallbacks);
+    for (const invalid of [null, {}, [{}], [{ from: '../x', to: 'en-US' }], Array(129).fill(localeFallbacks[0])]) {
+      assert.throws(() => host.projectLocaleFallbacks({ localeFallbacks: invalid }),
+                    e => e.reason === 'invalid_locale_fallbacks');
+    }
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => new Response(bytes);
-    for (const scenario of ['ui_oom', 'sprite', 'vfx', 'digest_abort', 'render']) {
+    // A synchronous callback is the only publication path for startup resources.
+    // Defensive probes deliberately retain the callback beyond Initialize.
+    for (const [mode, reason, expected] of [
+      ['config', 'presentation_config_failed', ['config']],
+      ['catalog', 'presentation_catalog_mount_failed', ['config', 'catalog']],
+      ['throw', 'presentation_catalog_mount_failed', ['config', 'catalog']],
+      ['oom', 'wasm_oom', ['config']],
+      ['material', 'project_material_register_failed', ['config', 'catalog', 'material']],
+      ['missing', 'presentation_config_failed', []],
+      ['twice', 'presentation_config_failed', ['config', 'catalog', 'material']],
+      ['ok', 'render_failed', ['config', 'catalog', 'material', 'reset', 'render']],
+    ]) {
+      const { mod } = makeFakeHostEnv();
+      const calls = [], live = new Set();
+      const originalMalloc = mod._malloc;
+      let hook, shutdowns = 0;
+      mod._malloc = n => {
+        if (mode === 'oom' && calls.length && n === 8) return 0;
+        const ptr = originalMalloc(n);
+        live.add(ptr);
+        return ptr;
+      };
+      mod._free = ptr => { assert.ok(live.delete(ptr)); };
+      mod._nova_r2d_shutdown = () => { ++shutdowns; return 0; };
+      mod._nova_r2d_configure_presentation = () => {
+        calls.push('config');
+        return Number(mode !== 'config');
+      };
+      mod._nova_r2d_mount_presentation_catalog = (ptr, n, pay, size) => {
+        calls.push('catalog');
+        assert.ok(live.has(ptr) && live.has(pay) && n === 5 && size === 8);
+        if (mode === 'throw') throw Error('catalog threw');
+        return Number(mode !== 'catalog');
+      };
+      mod._nova_r2d_register_project_material = (slot, blend, mesh, id) => {
+        calls.push('material');
+        assert.equal(slot, 9);
+        assert.equal(mod.UTF8ToString(id), 'fx');
+        return Number(mode !== 'material');
+      };
+      mod._nova_r2d_init = () => {
+        hook = mod.novaMountInitialPackage;
+        if (mode === 'missing') return 1;
+        const ready = hook();
+        if (mode === 'twice') return hook();
+        if (ready) calls.push('reset');
+        return ready;
+      };
+      mod._nova_r2d_render = () => {
+        assert.equal(mod.novaMountInitialPackage, undefined);
+        calls.push('render');
+        return 0;
+      };
+      const result = await host.startRuntime2D({ ...options,
+        presentationCatalog: { catalogBytes: bytes, payloadBytes: new Uint8Array(8) },
+        projectShaderMaterials: [{ materialSlotId: 9, materialId: 'fx', passId: 'main' }],
+      }).catch(error => {
+        if (mode !== 'ok' || !error.message.startsWith('render_failed:')) throw error;
+        return { reason: 'render_failed' };
+      });
+      assert.equal(result.reason, reason, mode);
+      if (mode === 'throw') assert.equal(result.detail, 'catalog threw');
+      assert.equal(mod.novaMountInitialPackage, undefined);
+      assert.equal(hook(), 0);
+      assert.deepEqual(calls, expected);
+      assert.equal(live.size, 0);
+      assert.equal(shutdowns, Number(['ok', 'missing'].includes(mode)));
+      assert.equal(sharedLeases.size, 0);
+      assert.equal(globalThis.__novaRuntime2D, undefined);
+    }
+    for (const scenario of ['ui_oom', 'sprite', 'vfx', 'digest_abort', 'png_oom', 'png_path_oom', 'png_init',
+                            'png_render', 'png_tiles', 'render', 'busy_abort', 'locale_oom', 'locale_init']) {
       const { mod } = makeFakeHostEnv();
       const canvas = document.getElementById('nova-canvas');
       const getContext = canvas.getContext;
       const pending = new Set();
+      const borrowedPathPtrs = [];
       let releases = 0, shutdowns = 0, registrations = 0, listenerSignal;
       const ctrl = new AbortController();
       const args = { ...options, signal: ctrl.signal,
         projectUiFiles: [{path: 'ui/test.rml', source: '<rml/>'}],
         crashStore: { ...crashStore, async recordConfirmedError() { ++releases; } } };
       const originalMalloc = mod._malloc;
+      let pngRequests = 0, initCalls = 0;
+      globalThis.fetch = async () => { ++pngRequests; return new Response(bytes); };
       mod._malloc = n => {
         if (scenario === 'ui_oom' && n === Buffer.byteLength('ui/test.rml') + 1) return 0;
+        if (scenario === 'png_oom' && pngRequests === 2) return 0;
+        if (scenario === 'png_path_oom' && pngRequests === 2 && n === Buffer.byteLength('图/other.png') + 1) return 0;
+        if (scenario === 'locale_oom' && pngRequests === 1 && mod.localeTagAllocated) return 0;
+        if (scenario === 'locale_oom' && pngRequests === 1) mod.localeTagAllocated = true;
         const ptr = originalMalloc(n); pending.add(ptr); return ptr;
       };
       mod._free = ptr => { assert.ok(pending.delete(ptr)); };
@@ -1702,20 +2086,102 @@ function makeFakeHostEnv() {
         mod._nova_r2d_load_vfx_json = () => 0;
       } else if (scenario === 'render') {
         mod._nova_r2d_render = () => 0;
+      } else if (scenario === 'busy_abort') {
+        mod._nova_r2d_render = () => { queueMicrotask(() => ctrl.abort()); return 2; };
       } else if (scenario === 'digest_abort') {
-        args.projectAtlas = [{ id: 1, width: 1, height: 1, entry }];
+        args.projectAtlas = [{ id: 1, width: 1, height: 1, assetPath: 'atlas.png', entry }];
         const realDigest = crypto.subtle.digest.bind(crypto.subtle);
         crypto.subtle.digest = async (...a) => { ctrl.abort(); return realDigest(...a); };
+      } else if (scenario.startsWith('locale_')) {
+        args.projectLocales = tables();
+        args.bundle = { ...bundle, runtime2d: { ...bundle.runtime2d, localeFallbacks } };
+        mod._nova_r2d_init = () => {
+          ++initCalls;
+          assert.equal(mod.novaProjectLocales.length, 1);
+          const [tag, tagLen, csv, csvLen] = mod.novaProjectLocales[0];
+          assert.ok(pending.has(tag) && pending.has(csv));
+          assert.equal(Buffer.from(mod.HEAPU8.subarray(tag, tag + tagLen)).toString(), 'de-DE');
+          assert.deepEqual(Buffer.from(mod.HEAPU8.subarray(csv, csv + csvLen)), bytes);
+          const edges = mod.novaLocaleFallbacks;
+          assert.equal(edges.length, 2);
+          for (let i = 0; i < edges.length; ++i) {
+            const [from, fromLen, to, toLen] = edges[i];
+            assert.deepEqual([from, fromLen], [tag, tagLen]);
+            assert.ok(pending.has(to));
+            assert.equal(Buffer.from(mod.HEAPU8.subarray(to, to + toLen)).toString(), localeFallbacks[i].to);
+          }
+          return 0;
+        };
+      } else if (scenario.startsWith('png_')) {
+        args.projectAtlas = [
+          { id: 0x100000002, width: 7, height: 9, premultiplied: true, assetPath: 'atlas.png', entry },
+          { id: 2, width: 7, height: 9, assetPath: 'atlas.png', entry },
+          { id: 3, width: 7, height: 9, assetPath: '图/other.png', entry: { ...entry, path: 'content/图/other.png' } },
+        ];
+        if (scenario === 'png_tiles') {
+          const data = new Uint8Array(20);
+          [4294967295, 2, 3, 5, 6].forEach((v, i) => new DataView(data.buffer).setUint32(4 * i, v, true));
+          args.projectAtlas[1].tileBytes = data;
+        }
+        mod._nova_r2d_init = () => {
+          ++initCalls;
+          const rows = mod.novaProjectTextures;
+          assert.equal(rows.length, 3);
+          assert.deepEqual(rows[0].slice(0, 5), [1, 2, 7, 9, 1]);
+          assert.deepEqual(rows[1].slice(0, 5), [0, 2, 7, 9, 0]);
+          assert.equal(rows[0][5], rows[1][5]);
+          assert.notEqual(rows[0][5], rows[2][5]);
+          for (const [i, row] of rows.entries()) {
+            if (scenario === 'png_tiles' && i === 1) {
+              assert.equal(row.length, 12);
+              assert.equal(row[9], 0);
+              assert.ok(pending.has(row[10]));
+              assert.equal(row[11], 1);
+              assert.deepEqual(mod.HEAPU8.slice(row[10], row[10] + 20), args.projectAtlas[i].tileBytes);
+            } else {
+              assert.equal(row.length, 9);
+            }
+            assert.ok(pending.has(row[5]));
+            assert.equal(row[6], bytes.length);
+            assert.deepEqual(Buffer.from(mod.HEAPU8.subarray(row[5], row[5] + row[6])), bytes);
+            const path = Buffer.from(args.projectAtlas[i].assetPath);
+            assert.ok(pending.has(row[7]));
+            assert.equal(row[8], path.length);
+            assert.deepEqual(Buffer.from(mod.HEAPU8.subarray(row[7], row[7] + row[8])), path);
+            borrowedPathPtrs.push(row[7]);
+          }
+          return scenario === 'png_init' ? 0 : 1;
+        };
+        mod._nova_r2d_render = () => { assert.equal(mod.novaProjectTextures, undefined); return 0; };
       }
       const result = await host.startRuntime2D(args).catch(err => ({reason: err.message}));
       if (scenario === 'digest_abort') delete crypto.subtle.digest;
       assert.match(result.reason, new RegExp(({ ui_oom: 'wasm_oom', sprite: 'sprite_png_load_failed',
-        vfx: 'vfx_json_load_failed', digest_abort: 'load_timeout', render: 'render_failed' })[scenario]));
+        png_oom: 'wasm_oom', png_path_oom: 'wasm_oom', png_init: 'game_init_failed', png_render: 'render_failed',
+        png_tiles: 'render_failed',
+        locale_oom: 'wasm_oom', locale_init: 'game_init_failed',
+        vfx: 'vfx_json_load_failed', digest_abort: 'load_timeout', render: 'render_failed',
+        busy_abort: 'load_timeout' })[scenario]));
       assert.equal(releases, 1);
       assert.equal(pending.size, 0);
       assert.equal(sharedLeases.size, 0);
       assert.equal(canvas.getContext, getContext);
-      assert.equal(shutdowns, scenario === 'ui_oom' ? 0 : 1);
+      assert.equal(shutdowns, ['ui_oom', 'digest_abort', 'png_oom', 'png_path_oom', 'png_init',
+                              'locale_oom', 'locale_init'].includes(scenario) ? 0 : 1);
+      assert.equal(mod.novaProjectLocales, undefined);
+      assert.equal(mod.novaLocaleFallbacks, undefined);
+      if (scenario.startsWith('locale_')) {
+        assert.equal(pngRequests, 1);
+        assert.equal(initCalls, scenario === 'locale_oom' ? 0 : 1);
+      }
+      assert.equal(mod.novaProjectTextures, undefined);
+      assert.equal(mod.novaProjectUiFiles, undefined);
+      if (scenario.startsWith('png_')) {
+        assert.equal(pngRequests, 2);
+        assert.equal(initCalls, scenario.endsWith('_oom') ? 0 : 1);
+        assert.equal(borrowedPathPtrs.length, initCalls * 3);
+        for (const ptr of borrowedPathPtrs) assert.equal(pending.has(ptr), false);
+      }
       assert.equal(registrations, 0);
       assert.equal(pendingFrames.size, 0);
       assert.equal(globalThis.__novaRuntime2D, undefined);
@@ -1818,9 +2284,10 @@ function makeFakeHostEnv() {
 
   if (process.argv[2] === 'backpressure') {
     const deltas = [];
-    const results = [2, 2, 1, 0];
+    const results = [2, 1, 1, 0];
+    const redrawResults = [1, 2, 1, 1]; // resize, still busy, submitted, post-fault recovery
     let renders = 0;
-    env.mod._nova_r2d_render = () => { ++renders; return 1; };
+    env.mod._nova_r2d_render = () => { ++renders; return redrawResults.shift(); };
     env.mod._nova_r2d_set_locale = env.mod._nova_r2d_update_surface = () => 1;
     env.mod._nova_r2d_advance_frame = dt => { deltas.push(dt); return results.shift(); };
     function tick(now) {
@@ -1844,21 +2311,46 @@ function makeFakeHostEnv() {
     api.restart();
     assert.equal(renders, 0);
     tick(100);
+    assert.equal(api.snapshot().gpuBackpressureFrames, 1);
+    assert.deepEqual(deltas, [0]);
     tick(116);
     assert.equal(api.snapshot().gpuBackpressureFrames, 2);
+    assert.equal(renders, 1);
     tick(135);
-    assert.deepEqual(deltas, [0, 0.016, 0.019]);
+    assert.equal(renders, 2);
+    assert.deepEqual(deltas, [0], 'redraw must not advance a possibly committed tick');
+    tick(151);
+    tick(170);
+    assert.deepEqual(deltas, [0, 0.051, 0.019], 'the next advance receives wall time since the last advance once');
     assert.equal(api.snapshot().gpuBackpressureFrames, 2);
-    assert.equal(renders, 0);
+    assert.equal(renders, 2);
+    renders = 0;
     // A hard failure must stop the loop even with identical diagnostic text.
+    const originalRead = env.mod.UTF8ToString;
     env.mod.UTF8ToString = () => 'all frame slots in flight';
     const errors = [];
     const logError = console.error;
     console.error = (...args) => errors.push(args.join(' '));
-    tick(151);
+    tick(186);
+    env.mod.UTF8ToString = originalRead;
     console.error = logError;
     assert.equal(pendingFrames.size, 0);
     assert.match(errors[0], /advance_failed:all frame slots in flight/);
+    assert.equal(api.snapshot().awaitingFirstFrame, true);
+    assert.equal(api.contextRecoveryState().loopFaulted, true);
+    results.push(1, 1);
+    api.startLoop();
+    api.startLoop();
+    tick(500);
+    assert.equal(renders, 1, 'first redraw uses committed state');
+    assert.deepEqual(redrawResults, []);
+    assert.equal(deltas.length, 4, 'failed advance is not replayed');
+    tick(516);
+    tick(532);
+    assert.deepEqual(deltas.slice(-2), [0, 0.016]);
+    assert.equal(api.contextRecoveryState().loopFaulted, false);
+    api.stopLoop();
+    assert.equal(pendingFrames.size, 0);
     console.log('NODE_HOST_BACKPRESSURE_OK');
     return;
   }
@@ -2232,6 +2724,7 @@ function makeMockIdb() {
       UTF8ToString(ptr) { return strings.get(ptr) || ''; },
       _malloc() { return 64; },
       _free() {},
+      _nova_r2d_verify_runtime_abi() { return 1; },
       _nova_r2d_init() { return 1; },
       _nova_r2d_render() { return 1; },
       _nova_r2d_snapshot_json() { return 16; },
@@ -2453,6 +2946,11 @@ function makeMockIdb() {
                         "API_SCHEMA_SHA256": res["apiSchemaSha256"],
                         "AOT_PROGRAM_ID": "com.indie.starfield:scripts/rules.das",
                         "AOT_PROGRAM_HASH": "a" * 64,
+                        "APPLY_SCRIPT_LEVEL_ASSETS": "",
+                        "APPLY_PROJECT_INPUT_MAP": "",
+                        "PRESENTATION_SPINE_ENABLED": "0",
+                        "PRESENTATION_SPINE_REQUIRED": "0",
+                        "PRESENTATION_SPINE_OFFICIAL": "0",
                         **_frozen_locale_template_vars(out_dir, boot["deliveryAssets"]),
                         **build_frozen_field_schema_template_vars(sfs),
                     }
@@ -2547,6 +3045,7 @@ def on_step(var ctx: Runtime2DStepCtx) {
 #include <malloc.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "memory/allocator.hpp"
 #include "runtime2d_nano_aot_host.hpp"
@@ -2620,6 +3119,20 @@ int main() {
             printf("FAIL step_tombstone\n"); return 8;
         }
         in.secondaryPressed = false;
+        char failure[256]{};
+        const StringView diagnostic = host.LastDiagnostic();
+        if (diagnostic.IsEmpty() || diagnostic.Size() >= sizeof(failure) || strcmp(diagnostic.Data(), "ok") == 0) {
+            printf("FAIL missing step diagnostic\n"); return 31;
+        }
+        memcpy(failure, diagnostic.Data(), diagnostic.Size());
+        if (host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsErr() ||
+            count != 1u || !FindField(exported, count, 1ULL, val) || val != 15LL) {
+            printf("FAIL state changed before rollback\n"); return 34;
+        }
+        if (host.ImportState(Span<const ScriptFieldKV>(exported, count)).IsErr() ||
+            strcmp(host.LastDiagnostic().Data(), failure) != 0) {
+            printf("FAIL lost step diagnostic on rollback\n"); return 32;
+        }
 
         // 5. Read-only write in Step rejected, state preserved
         in.simTick = 3u;
@@ -2643,6 +3156,9 @@ int main() {
         const ScriptFieldKV badOld[1] = {{55ULL, 1LL}};
         if (host.ImportState(Span<const ScriptFieldKV>(badTomb, 1u)).Code() != ErrorCode::IncompatibleContent) {
             printf("FAIL import_tomb\n"); return 11;
+        }
+        if (strstr(host.LastDiagnostic().Data(), "tombstoned script fieldId rejected in ImportState") == nullptr) {
+            printf("FAIL missing import diagnostic\n"); return 33;
         }
         if (host.ImportState(Span<const ScriptFieldKV>(badRo, 1u)).Code() != ErrorCode::IncompatibleContent) {
             printf("FAIL import_ro\n"); return 12;
@@ -2863,6 +3379,11 @@ int main() {
                     "AOT_PROGRAM_HASH": prog_hash,
                     "FROZEN_LOCALE_KEYS_INIT": "",
                     "FROZEN_LOCALE_BUFFER_BYTES": "1",
+                    "APPLY_SCRIPT_LEVEL_ASSETS": "",
+                    "APPLY_PROJECT_INPUT_MAP": "",
+                    "PRESENTATION_SPINE_ENABLED": "0",
+                    "PRESENTATION_SPINE_REQUIRED": "0",
+                    "PRESENTATION_SPINE_OFFICIAL": "0",
                     **build_frozen_field_schema_template_vars({"hasSchema": False}),
                 },
                 web_script_profile="nano-aot",

@@ -79,6 +79,8 @@ struct TrialMarker {
     uint32_t consecutiveFailures = 0;
     uint32_t maxConsecutiveFailures = 2;
     bool healthConfirmed = false;
+    // Zero means unknown. Equal content digests can span multiple commits.
+    uint64_t expectedCommitGen = 0;
 };
 
 struct UpdateTransactionReport {
@@ -162,6 +164,13 @@ public:
     [[nodiscard]] static bool IsRecordChecksumValid(const PairedRecord& record) noexcept;
 
 private:
+    friend class PairedUpdateCoordinator;
+    [[nodiscard]] bool ReadVoucherSlots(PairedRecord& latest, PairedRecord& previous,
+                                        uint32_t& latestSlot) const noexcept;
+    [[nodiscard]] const PairedRecord& SelectedVoucher() const noexcept {
+        return m_voucherSlots[m_activeIndexSlot];
+    }
+
     PairedRecord m_voucherSlots[2]{};
     uint32_t m_activeIndexSlot = 0;
     SavePartitionState m_partitions[kMaxSavePartitions]{};
@@ -200,6 +209,8 @@ public:
     [[nodiscard]] UpdateTransactionReport RecoverOnBoot() noexcept;
 
 private:
+    [[nodiscard]] UpdateTransactionReport Recover(bool recordFailure) noexcept;
+
     FaultInjectablePairedStore& m_store;
     ReleaseKeyRing& m_keyRing;
 };

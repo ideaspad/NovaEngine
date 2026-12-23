@@ -5,7 +5,39 @@ namespace {
 
 using namespace internal;
 
+// A browser may first report touch on pointercancel. Keep that compatibility
+// path separate from HUD hit-testing and from the delayed fixed-step pump.
+using PrimaryOrigin = Runtime2DAppImpl::PrimaryOrigin;
+
+[[nodiscard]] PrimaryOrigin* FindPrimaryOrigin(Runtime2DAppImpl& app, uint64_t pointer, bool reserve = false) noexcept {
+    const auto metrics = app.input.Metrics();
+    const auto resets = metrics.captureOverflowResyncs + metrics.edgeOverflowResyncs;
+    if (resets != app.primaryOriginResyncs) {
+        app.primaryOrigins = {};
+        app.primaryOriginResyncs = resets;
+    }
+    PrimaryOrigin* vacant = nullptr;
+    for (auto& origin : app.primaryOrigins) {
+        if (origin.device == input::DeviceId{}) {
+            if (reserve && vacant == nullptr) vacant = &origin;
+        } else if (origin.pointer == pointer) {
+            return &origin;
+        }
+    }
+    return vacant;
+}
+
+void ReleasePrimaryOrigin(Runtime2DAppImpl& app, uint64_t pointer, input::DeviceId device) noexcept {
+    if (auto* origin = FindPrimaryOrigin(app, pointer); origin && origin->device == device) {
+        *origin = {};
+    }
+}
+
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+[[nodiscard]] ui::UiPointerId UiPointer(input::DeviceId device, uint64_t pointer) noexcept {
+    return {pointer, device.index, device.generation};
+}
+
 [[nodiscard]] ui::UiPointerButton ToUiPointerButton(uint32_t buttonCode) noexcept {
     if (buttonCode == MouseLeft) {
         return ui::UiPointerButton::Primary;
@@ -27,10 +59,19 @@ using namespace internal;
     if (!starting && !ending) {
         return {};
     }
-    app.DiscardRolledBackInputCandidate();
     auto result = touch ? app.input.FeedTouch(kind, x, y, pointer, hostUs, code)
                         : app.input.FeedPointerButton(code, starting, x, y, pointer, hostUs);
-    if (result) {
+    if (result && app.input.StepPhase() == input::StepPhase::RollbackPendingRetry) {
+        // The router cannot pump late events into a frozen candidate. Remember
+        // the pair until both edges can be routed together on the next tick.
+        if (starting) {
+            app.hudPressActive = true;
+            app.hudPressPointerId = pointer;
+            app.hudPressIsTouch = touch;
+        } else {
+            app.CancelHudPress();
+        }
+    } else if (result) {
         result = app.input.PumpOnly();
     }
     if (!result && starting) {
@@ -49,6 +90,13 @@ bool Runtime2DApp::WantsTextInput() const noexcept {
 #else
     return false;
 #endif
+}
+
+uint64_t Runtime2DApp::TextInputGeneration() const noexcept {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (WantsTextInput()) return m_impl->uiSystem.TextInputGeneration(m_impl->uiCtx);
+#endif
+    return 0u;
 }
 
 bool Runtime2DApp::QueryTextCaret(float& x, float& y, float& height) const noexcept {
@@ -186,20 +234,13 @@ void Runtime2DAppImpl::OnModalBarrierChanged(bool modalActive, int32_t /*barrier
     if (modalActive) {
         DiscardRolledBackInputCandidate();
         CancelHudPress();
-        if (!modalUiContextToken.Active()) {
-            input::InputContext ctx{};
-            ctx.priority = 900;
-            ctx.mode = input::ContextBlockMode::BlockLower;
-            Result<input::ContextToken> tok = input.PushContext(ctx);
-            if (tok.IsOk()) {
-                modalUiContextToken = std::move(tok.Value());
-            }
-        }
-        input.ClearPointerDown();
-        (void)input.PumpOnly();
-    } else if (modalUiContextToken.Active()) {
-        input.PopContext(modalUiContextToken);
     }
+    // Drain under the previous routing policy. A script can commit a window
+    // while BeginStep still owns a frozen candidate, so never pump that step.
+    if (input.StepPhase() == input::StepPhase::Idle) (void)input.PumpOnly();
+    input.SetModalKeyBarrier(modalActive);
+    input.Router().SetModalBarrier(modalActive, modalInputGroup);
+    if (modalActive) input.ClearPointerDown();
 }
 
 void Runtime2DAppImpl::OnWindowStackCancelTarget(void* userData, uint64_t targetId) noexcept {
@@ -212,6 +253,7 @@ void Runtime2DAppImpl::OnWindowStackCancelTarget(void* userData, uint64_t target
 void Runtime2DAppImpl::OnWindowStackCancelAllCaptures(void* userData, bool uiOnly) noexcept {
     auto* self = static_cast<Runtime2DAppImpl*>(userData);
     if (self != nullptr && self->input.IsInitialized()) {
+        if (!uiOnly) self->primaryOrigins = {};
         (void)self->input.CancelAllCaptures(uiOnly);
     }
 }
@@ -230,9 +272,15 @@ uint64_t Runtime2DAppImpl::RouteHitTestCallback(void* userData, Vec2 designPos) 
         return 0u;
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    // InputRouter has already removed the viewport offset and scale.
-    const int32_t ix = static_cast<int32_t>(floorf(designPos.x));
-    const int32_t iy = static_cast<int32_t>(floorf(designPos.y));
+    // Router hooks receive design coordinates. RmlUi owns a viewport in
+    // full-target pixels, just like the direct pointer and touch paths.
+    const auto host = self->screenAdapter.DesignToHost(designPos);
+    if (!host || host.Value().x < 0.0f || host.Value().y < 0.0f ||
+        host.Value().x >= static_cast<float>(self->width) || host.Value().y >= static_cast<float>(self->height)) {
+        return 0u;
+    }
+    const int32_t ix = static_cast<int32_t>(floorf(host.Value().x));
+    const int32_t iy = static_cast<int32_t>(floorf(host.Value().y));
     if (self->uiEnabled && self->uiWindowStack.IsInitialized() && self->uiWindowStack.GetStackDepth() > 0u) {
         return self->uiWindowStack.HitTestTargetId(ix, iy);
     }
@@ -275,6 +323,12 @@ Result<void> Runtime2DApp::FeedKeyWithModifiers(uint32_t keyCode, bool down, boo
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::DeviceLost, "device lost; key input rejected until RebindDevice", 25u));
     }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    auto& consumed = m_impl->uiConsumedKeys;
+    const uint64_t bit = UINT64_C(1) << (keyCode & 63u);
+    auto* word = keyCode < sizeof(consumed) * 8u ? &consumed[keyCode >> 6u] : nullptr;
+    if (word && !down) *word &= ~bit;
+#endif
     if (IsHostBlocked()) {
         if (!down) {
             m_impl->DiscardRolledBackInputCandidate();
@@ -286,24 +340,39 @@ Result<void> Runtime2DApp::FeedKeyWithModifiers(uint32_t keyCode, bool down, boo
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiKeyRouteResult> uiKey =
-            m_impl->uiWindowStack.ProcessKeyEvent(keyCode, down, ++m_impl->uiRouteSeq);
+            m_impl->uiWindowStack.ProcessKeyEventWithModifiers(keyCode, down, modifiers, ++m_impl->uiRouteSeq, repeat);
         if (!uiKey) {
             return uiKey.GetError();
         }
-        if (uiKey.Value().blockedByModal || uiKey.Value().consumedByUi) {
+        const bool modalDelivery = uiKey.Value().blockedByModal && !uiKey.Value().consumedByControl &&
+                                   m_impl->modalInputGroup != 0u;
+        if (!modalDelivery && (uiKey.Value().blockedByModal || uiKey.Value().consumedByUi)) {
             if (down) {
+                if (word && !repeat) *word |= bit;
                 return Result<void>::Success();
             }
             // UI focus may change between the down and the up.
-            m_impl->DiscardRolledBackInputCandidate();
             auto release = m_impl->input.FeedKeyWithModifiers(keyCode, false, repeat, modifiers, hostUs);
-            return release ? m_impl->input.PumpOnly() : release;
+            return release && m_impl->input.StepPhase() == input::StepPhase::Idle
+                       ? m_impl->input.PumpOnly() : release;
+        }
+    }
+    // A window can be gone before Up. Neither duplicate Down nor another
+    // key's host snapshot may restore a key consumed by the old UI.
+    if (word && down && (*word & bit)) return Result<void>::Success();
+    constexpr uint32_t first = input::ControlCode(input::PhysicalKey::ShiftLeft);
+    constexpr uint32_t last = input::ControlCode(input::PhysicalKey::MetaRight);
+    if (modifiers != 0u) {
+        for (uint32_t code = first; code <= last; ++code) {
+            if (consumed[code >> 6u] & (UINT64_C(1) << (code & 63u))) {
+                modifiers &= ~uint32_t(input::ModifierBitForCode(code));
+            }
         }
     }
 #endif
-    m_impl->DiscardRolledBackInputCandidate();
     Result<void> r = m_impl->input.FeedKeyWithModifiers(keyCode, down, repeat, modifiers, hostUs);
-    return r && IsPaused() ? m_impl->input.PumpOnly() : r;
+    return r && IsPaused() && m_impl->input.StepPhase() == input::StepPhase::Idle
+               ? m_impl->input.PumpOnly() : r;
 }
 
 Result<void> Runtime2DApp::FeedKeyWithModifiersHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t modifiers,
@@ -331,7 +400,6 @@ Result<void> Runtime2DApp::FeedWheel(float deltaX, float deltaY, float logicalX,
     if (IsPaused()) {
         return Result<void>::Success();
     }
-    m_impl->DiscardRolledBackInputCandidate();
     return m_impl->input.FeedWheel(deltaX, deltaY, logicalX, logicalY, hostUs);
 }
 
@@ -353,12 +421,12 @@ Result<void> Runtime2DApp::FeedPointerMove(float logicalX, float logicalY, uint6
         return Result<void>::Success();
     }
     const camera::HostToDesignResult mapped = m_impl->screenAdapter.HostToDesign(Vec2(logicalX, logicalY));
-    const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(mapped.designPos.x)) : -1;
-    const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(mapped.designPos.y)) : -1;
+    const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
+    const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiInputRouteResult> route = m_impl->uiWindowStack.ProcessPointerMove(
-            static_cast<uint32_t>(pointerId), ix, iy, ++m_impl->uiRouteSeq);
+            UiPointer(m_impl->input.MouseDevice(), pointerId), ix, iy, ++m_impl->uiRouteSeq);
         if (!route) {
             return route.GetError();
         }
@@ -373,7 +441,6 @@ Result<void> Runtime2DApp::FeedPointerMove(float logicalX, float logicalY, uint6
     if (IsPaused()) {
         return Result<void>::Success();
     }
-    m_impl->DiscardRolledBackInputCandidate();
     return m_impl->input.FeedPointerMove(logicalX, logicalY, pointerId, hostUs);
 }
 
@@ -394,16 +461,22 @@ Result<void> Runtime2DApp::FeedPointerButton(uint32_t buttonCode, bool down, flo
     if (IsHostBlocked()) {
         return Result<void>::Success();
     }
+    const auto finish = [&](Result<void> result) {
+        if (result && buttonCode == MouseLeft) {
+            ReleasePrimaryOrigin(*m_impl, pointerId, m_impl->input.MouseDevice());
+        }
+        return result;
+    };
     const camera::HostToDesignResult mapped = m_impl->screenAdapter.HostToDesign(Vec2(logicalX, logicalY));
-    const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(mapped.designPos.x)) : -1;
-    const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(mapped.designPos.y)) : -1;
+    const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
+    const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         const ui::UiPointerButton uiBtn = ToUiPointerButton(buttonCode);
         Result<ui::UiInputRouteResult> route =
-            down ? m_impl->uiWindowStack.ProcessPointerDown(static_cast<uint32_t>(pointerId), uiBtn, ix, iy,
+            down ? m_impl->uiWindowStack.ProcessPointerDown(UiPointer(m_impl->input.MouseDevice(), pointerId), uiBtn, ix, iy,
                                                             ++m_impl->uiRouteSeq)
-                 : m_impl->uiWindowStack.ProcessPointerUp(static_cast<uint32_t>(pointerId), uiBtn, ix, iy,
+                 : m_impl->uiWindowStack.ProcessPointerUp(UiPointer(m_impl->input.MouseDevice(), pointerId), uiBtn, ix, iy,
                                                           ++m_impl->uiRouteSeq);
         if (route.IsErr()) {
             return route.GetError();
@@ -419,8 +492,8 @@ Result<void> Runtime2DApp::FeedPointerButton(uint32_t buttonCode, bool down, flo
             m_impl->DrainPausedHudActions();
         }
         if (route.Value().blockedByModal || route.Value().consumed) {
-            return RouteUiCapture(*m_impl, route.Value(), down ? input::EventKind::Down : input::EventKind::Up,
-                                  false, buttonCode, logicalX, logicalY, pointerId, hostUs);
+            return finish(RouteUiCapture(*m_impl, route.Value(), down ? input::EventKind::Down : input::EventKind::Up,
+                                         false, buttonCode, logicalX, logicalY, pointerId, hostUs));
         }
     }
 #else
@@ -429,15 +502,26 @@ Result<void> Runtime2DApp::FeedPointerButton(uint32_t buttonCode, bool down, flo
 #endif
     if (IsPaused()) {
         m_impl->input.ClearPointerDown();
-        return Result<void>::Success();
+        return finish(Result<void>::Success());
     }
-    m_impl->DiscardRolledBackInputCandidate();
-    return m_impl->input.FeedPointerButton(buttonCode, down, logicalX, logicalY, pointerId, hostUs);
+    return finish(m_impl->input.FeedPointerButton(buttonCode, down, logicalX, logicalY, pointerId, hostUs));
 }
 
 Result<void> Runtime2DApp::FeedPointerButtonHiLo(uint32_t buttonCode, bool down, float logicalX, float logicalY,
                                                  uint64_t pointerId, uint32_t hostUsHi, uint32_t hostUsLo) noexcept {
-    return FeedPointerButton(buttonCode, down, logicalX, logicalY, pointerId, CombineHostUsHiLo(hostUsHi, hostUsLo));
+    PrimaryOrigin* origin = nullptr;
+    if (down && buttonCode == MouseLeft && IsInitialized() && !IsDeviceLost() && !IsHostBlocked()) {
+        origin = FindPrimaryOrigin(*m_impl, pointerId, true);
+        if (!origin) return MakeRuntimeError(ErrorCode::OutOfCapacity, "primary pointer sources full");
+    }
+    const auto result =
+        FeedPointerButton(buttonCode, down, logicalX, logicalY, pointerId, CombineHostUsHiLo(hostUsHi, hostUsLo));
+    // A typed touch owns its number, irrespective of Down ordering. Its
+    // termination must never promote a coexisting mouse press to an alias.
+    if (result && origin && origin->device != m_impl->input.TouchDevice()) {
+        *origin = {pointerId, m_impl->input.MouseDevice()};
+    }
+    return result;
 }
 
 Result<void> Runtime2DApp::FeedTouch(input::EventKind kind, float logicalX, float logicalY, uint64_t pointerId,
@@ -455,21 +539,34 @@ Result<void> Runtime2DApp::FeedTouch(input::EventKind kind, float logicalX, floa
     if (IsHostBlocked()) {
         return Result<void>::Success();
     }
+    PrimaryOrigin* origin = nullptr;
+    if (kind == input::EventKind::Down) {
+        origin = FindPrimaryOrigin(*m_impl, pointerId, true);
+        if (!origin) return MakeRuntimeError(ErrorCode::OutOfCapacity, "primary pointer sources full");
+    }
+    const auto finish = [&](Result<void> result) {
+        if (result && origin) {
+            *origin = {pointerId, m_impl->input.TouchDevice()};
+        } else if (result && kind == input::EventKind::Up) {
+            ReleasePrimaryOrigin(*m_impl, pointerId, m_impl->input.TouchDevice());
+        }
+        return result;
+    };
     const camera::HostToDesignResult mapped = m_impl->screenAdapter.HostToDesign(Vec2(logicalX, logicalY));
-    const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(mapped.designPos.x)) : -1;
-    const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(mapped.designPos.y)) : -1;
+    const int32_t ix = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalX)) : -1;
+    const int32_t iy = mapped.IsInside() ? static_cast<int32_t>(floorf(logicalY)) : -1;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
         Result<ui::UiInputRouteResult> route = Result<ui::UiInputRouteResult>::Success(ui::UiInputRouteResult{});
         if (kind == input::EventKind::Down) {
-            route = m_impl->uiWindowStack.ProcessPointerDown(static_cast<uint32_t>(pointerId),
+            route = m_impl->uiWindowStack.ProcessPointerDown(UiPointer(m_impl->input.TouchDevice(), pointerId),
                                                              ui::UiPointerButton::Primary, ix, iy,
                                                              ++m_impl->uiRouteSeq);
         } else if (kind == input::EventKind::TouchMove) {
-            route = m_impl->uiWindowStack.ProcessPointerMove(static_cast<uint32_t>(pointerId), ix, iy,
+            route = m_impl->uiWindowStack.ProcessPointerMove(UiPointer(m_impl->input.TouchDevice(), pointerId), ix, iy,
                                                              ++m_impl->uiRouteSeq);
         } else if (kind == input::EventKind::Up) {
-            route = m_impl->uiWindowStack.ProcessPointerUp(static_cast<uint32_t>(pointerId),
+            route = m_impl->uiWindowStack.ProcessPointerUp(UiPointer(m_impl->input.TouchDevice(), pointerId),
                                                            ui::UiPointerButton::Primary, ix, iy,
                                                            ++m_impl->uiRouteSeq);
         }
@@ -487,7 +584,7 @@ Result<void> Runtime2DApp::FeedTouch(input::EventKind kind, float logicalX, floa
             m_impl->DrainPausedHudActions();
         }
         if (route.Value().blockedByModal || route.Value().consumed) {
-            return RouteUiCapture(*m_impl, route.Value(), kind, true, code, logicalX, logicalY, pointerId, hostUs);
+            return finish(RouteUiCapture(*m_impl, route.Value(), kind, true, code, logicalX, logicalY, pointerId, hostUs));
         }
     }
 #else
@@ -496,10 +593,9 @@ Result<void> Runtime2DApp::FeedTouch(input::EventKind kind, float logicalX, floa
 #endif
     if (IsPaused()) {
         m_impl->input.ClearPointerDown();
-        return Result<void>::Success();
+        return finish(Result<void>::Success());
     }
-    m_impl->DiscardRolledBackInputCandidate();
-    return m_impl->input.FeedTouch(kind, logicalX, logicalY, pointerId, hostUs, code);
+    return finish(m_impl->input.FeedTouch(kind, logicalX, logicalY, pointerId, hostUs, code));
 }
 
 Result<void> Runtime2DApp::FeedTouchHiLo(input::EventKind kind, float logicalX, float logicalY, uint64_t pointerId,
@@ -516,26 +612,35 @@ Result<void> Runtime2DApp::FeedPointerCancel(uint64_t pointerId, float logicalX,
         return Result<void>::Failure(
             MakeRuntimeError(ErrorCode::DeviceLost, "device lost; pointer cancel rejected until RebindDevice", 27u));
     }
-    if (m_impl->hudPressActive && (pointerId == 0u || m_impl->hudPressPointerId == pointerId)) {
-        if (pointerId == m_impl->hudPressPointerId) {
-            isTouch = m_impl->hudPressIsTouch;
-        }
+    const bool primary = isTouch || code == 0u || code == MouseLeft;
+    if (primary && m_impl->hudPressActive && m_impl->hudPressPointerId == pointerId &&
+        m_impl->hudPressIsTouch == isTouch) {
         m_impl->CancelHudPress();
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
-        auto cancel = m_impl->uiWindowStack.ProcessPointerCancel(static_cast<uint32_t>(pointerId), ++m_impl->uiRouteSeq);
+    if (primary && m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
+        const auto device = isTouch ? m_impl->input.TouchDevice() : m_impl->input.MouseDevice();
+        auto cancel = m_impl->uiWindowStack.ProcessPointerCancel(UiPointer(device, pointerId), ++m_impl->uiRouteSeq);
         if (!cancel) {
             return cancel.GetError();
         }
     }
 #endif
-    m_impl->DiscardRolledBackInputCandidate();
-    return m_impl->input.FeedPointerCancel(pointerId, logicalX, logicalY, hostUs, isTouch, code);
+    // A single device/pointer cancellation is an ordered input event.
+    // Only lifecycle barriers may revoke an unrelated frozen tick.
+    auto result = m_impl->input.FeedPointerCancel(pointerId, logicalX, logicalY, hostUs, isTouch, code);
+    if (result && primary) {
+        ReleasePrimaryOrigin(*m_impl, pointerId, isTouch ? m_impl->input.TouchDevice() : m_impl->input.MouseDevice());
+    }
+    return result;
 }
 
 Result<void> Runtime2DApp::FeedPointerCancelHiLo(uint64_t pointerId, float logicalX, float logicalY, uint32_t hostUsHi,
                                                  uint32_t hostUsLo, bool isTouch, uint32_t code) noexcept {
+    if (isTouch && code == 0u && IsInitialized()) {
+        const auto* origin = FindPrimaryOrigin(*m_impl, pointerId);
+        if (origin && origin->device == m_impl->input.MouseDevice()) isTouch = false;
+    }
     return FeedPointerCancel(pointerId, logicalX, logicalY, CombineHostUsHiLo(hostUsHi, hostUsLo), isTouch, code);
 }
 
@@ -555,15 +660,13 @@ Result<bool> Runtime2DApp::ClickPointer(int32_t x, int32_t y, uint64_t sequence,
     if (!mapped.IsInside()) {
         return Result<bool>::Success(false);
     }
-    const int32_t dx = static_cast<int32_t>(floorf(mapped.designPos.x));
-    const int32_t dy = static_cast<int32_t>(floorf(mapped.designPos.y));
     const uint64_t clickSeq = sequence != 0u ? sequence : ++m_impl->uiRouteSeq;
     if (clickSeq > m_impl->uiRouteSeq) {
         m_impl->uiRouteSeq = clickSeq;
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (m_impl->uiWindowStack.IsInitialized() && m_impl->uiWindowStack.GetStackDepth() > 0u) {
-        Result<ui::UiInputRouteResult> route = m_impl->uiWindowStack.ProcessPointerClick(dx, dy, clickSeq);
+        Result<ui::UiInputRouteResult> route = m_impl->uiWindowStack.ProcessPointerClick(x, y, clickSeq);
         if (route.IsErr()) {
             return route.GetError();
         }
@@ -581,12 +684,8 @@ Result<bool> Runtime2DApp::ClickPointer(int32_t x, int32_t y, uint64_t sequence,
             return Result<bool>::Success(route.Value().triggeredClick || route.Value().consumed);
         }
     }
-#else
-    (void)dx;
-    (void)dy;
 #endif
     if (!IsPaused()) {
-        m_impl->DiscardRolledBackInputCandidate();
         const auto press = m_impl->input.FeedPointerButton(MouseLeft, true, float(x), float(y), 1u, hostUs);
         if (!press) {
             return press.GetError();

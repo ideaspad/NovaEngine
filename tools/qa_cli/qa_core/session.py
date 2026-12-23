@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import math
 import json
 from pathlib import Path
 import tempfile
@@ -268,7 +269,7 @@ def validate_gpu_capture_record(
 
     # Strict frameId / inputSeq / simTick / domVersion / DOM hit-box correlation.
     frame_id = record.get("gpuFrameId") if "gpuFrameId" in record else record.get("frameId")
-    submitted_frame_id = record.get("submittedFrameId", frame_id)
+    submitted_frame_id = record.get("submittedFrameId")
     sim_tick = record.get("simTick") if "simTick" in record else record.get("tick")
     input_seq = record.get("inputSeq")
     dom_version = record.get("domVersion")
@@ -305,12 +306,18 @@ def validate_gpu_capture_record(
             "error": "missing_scene_snapshot_correlation",
         }
     if (
-        snap.get("sessionId") != session_id
+        any(type(snap.get(k)) is not int for k in ("sessionId", "worldEpoch", "inputSeq", "domVersion"))
+        or type(snap.get("simTick", snap.get("tick"))) is not int
+        or snap.get("sessionId") != session_id
         or snap.get("worldEpoch") != world_epoch
         or snap.get("simTick", snap.get("tick")) != sim_tick
         or snap.get("inputSeq") != input_seq
         or snap.get("domVersion") != dom_version
-        or ("stateHash" in record and "stateHash" in snap and snap.get("stateHash") != record.get("stateHash"))
+        or ("stateHash" in record) != ("stateHash" in snap)
+        or ("stateHash" in record and (not record["stateHash"] or snap["stateHash"] != record["stateHash"]))
+        or any(k in snap and (type(snap[k]) is not int or snap[k] != frame_id)
+               for k in ("frameId", "gpuFrameId", "submittedFrameId"))
+        or ("deviceEpoch" in snap and (type(snap["deviceEpoch"]) is not int or snap["deviceEpoch"] != device_epoch))
     ):
         return False, {
             "ok": False,
@@ -337,7 +344,8 @@ def validate_gpu_capture_record(
     if (
         not isinstance(rect, list)
         or len(rect) != 4
-        or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in rect)
+        or not all(type(v) is int or (type(v) is float and math.isfinite(v)) for v in rect)
+        or not all(0 <= v <= max(png_info["width"], png_info["height"]) for v in rect)
         or rect[2] <= 0
         or rect[3] <= 0
         or rect[0] < 0
@@ -394,7 +402,7 @@ def verify_gpu_capture_session(
     if out_path is not None:
         out_path.mkdir(parents=True, exist_ok=True)
 
-    if not payload.get("ok") or payload.get("leaks") != 0:
+    if payload.get("ok") is not True or type(payload.get("leaks")) is not int or payload["leaks"] != 0:
         return 2, {
             "ok": False,
             "code": "InvalidState",

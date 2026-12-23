@@ -20,6 +20,25 @@
 
 namespace nova::shader {
 
+// The strings belong to the device and the caller. ShaderLibrary copies them
+// during Initialize. A backend with no trustworthy ID must miss on disk.
+[[nodiscard]] inline DiskCacheIdentity DeviceDiskCacheIdentity(const rhi::IDevice& device,
+                                                               rhi::BackendType target, StringView buildId,
+                                                               uint32_t cacheVersion = 1u) noexcept {
+    DiskCacheIdentity id{};
+    id.backendType = target;
+    id.engineCacheVersion = cacheVersion;
+    id.buildId = buildId;
+    const auto actual = device.GetShaderCacheIdentity();
+    if (actual.IsAvailable() &&
+        (device.GetBackendType() == target || device.GetBackendType() == rhi::BackendType::Null)) {
+        id.gpuVendorId = actual.vendorId;
+        id.deviceId = actual.deviceId;
+        id.driverVersion = actual.driverVersion;
+    }
+    return id;
+}
+
 enum class MissingVariantPolicy : uint8_t {
     // Development / strict mode: fail immediately with ErrorCode::NotFound.
     StrictFail = 0,

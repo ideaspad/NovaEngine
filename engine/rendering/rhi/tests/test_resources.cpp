@@ -1,3 +1,4 @@
+#include <cmath>
 #include <utility>
 
 #include "test_harness.hpp"
@@ -190,6 +191,31 @@ void Gpu02UploadRangeValidation(TestContext& context) {
 
 void Gpu03TextureDescAndMipChain(TestContext& context) {
     Limits limits;
+    {
+        TextureDesc color = ColorTextureDesc(16u, 8u, Format::RGBA8Unorm);
+        color.usage = TextureUsage::ColorAttachment;
+        NormalizedTextureDesc baseline{};
+        NOVA_CHECK(context, !color.hasOptimizedClearColor && NormalizeTextureDesc(color, limits, baseline).IsOk());
+        color.hasOptimizedClearColor = true;
+        color.optimizedClearColor = ColorF{0.5f, 0.25f, 0.0f, 0.75f};
+        NormalizedTextureDesc hinted{};
+        NOVA_CHECK(context, NormalizeTextureDesc(color, limits, hinted).IsOk());
+        NOVA_CHECK(context, hinted.usage == baseline.usage && hinted.format == baseline.format &&
+                                   hinted.mipLevels == baseline.mipLevels && hinted.extent.width == baseline.extent.width);
+        color.optimizedClearColor.g = NAN;
+        NOVA_CHECK(context, NormalizeTextureDesc(color, limits, hinted).Code() == ErrorCode::InvalidArgument);
+        color.optimizedClearColor.g = 0.0f;
+        color.optimizedClearColor.a = INFINITY;
+        NOVA_CHECK(context, NormalizeTextureDesc(color, limits, hinted).Code() == ErrorCode::InvalidArgument);
+        color.optimizedClearColor.a = 1.0f;
+        color.usage = TextureUsage::Sampled;
+        NOVA_CHECK(context, NormalizeTextureDesc(color, limits, hinted).Code() == ErrorCode::InvalidArgument);
+        color.format = Format::D16Unorm;
+        color.usage = TextureUsage::DepthStencilAttachment;
+        NOVA_CHECK(context, NormalizeTextureDesc(color, limits, hinted).IsErr());
+        color.hasOptimizedClearColor = false;
+        NOVA_CHECK(context, NormalizeTextureDesc(color, limits, hinted).IsOk());
+    }
     TextureDesc desc;
     desc.dimension = TextureDimension::Dim2D;
     desc.format = Format::RGBA8Unorm;

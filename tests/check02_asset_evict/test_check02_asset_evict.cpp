@@ -1235,15 +1235,25 @@ void RunScenario2Evict4096() {
         C02_CHECK(mgr.PendingBytes() == 0u);
         // While leases are still held, only 4096 - 1024 = 3072 slots are reclaimable!
         C02_CHECK(mgr.Reclaim(UINT64_MAX) == uint64_t(kCap - kTotalLeases) * kBlobBytes);
+        const auto both = mgr.InspectMemory();
+        C02_CHECK(both.retiredLeaseBytes == uint64_t(kLeaseOldV1OnV2) * kBlobBytes);
+        C02_CHECK(both.leasedPinnedBytes == both.retiredLeaseBytes + uint64_t(kTotalLeases) * kBlobBytes);
+        C02_CHECK(both.pinnedSlots == kTotalLeases);
         // Drop all 1,024 ReadLeases -> final 1,024 slots reclaim cleanly!
         for (uint32_t i = 0; i < kTotalLeases; ++i) {
             activeLeases.Data()[i] = {};
         }
         C02_CHECK(mgr.Reclaim(UINT64_MAX) == uint64_t(kTotalLeases) * kBlobBytes);
+        const auto retired = mgr.InspectMemory();
+        C02_CHECK(retired.activeSlots == 0 && retired.retiredLeaseBytes == both.retiredLeaseBytes &&
+                  retired.leasedPinnedBytes == retired.retiredLeaseBytes);
         for (uint32_t i = 0; i < kLeaseOldV1OnV2; ++i) {
             C02_CHECK(mgr.Inspect(leaseHandles.Data()[i + kLeaseV1]).Code() == ErrorCode::InvalidHandle);
             C02_CHECK(BytesEqual(oldLeases.Data()[i].Bytes(), sharedBlob.AsSpan()));
+            oldLeases.Data()[i] = {};
         }
+        const auto drained = mgr.InspectMemory();
+        C02_CHECK(drained.leasedPinnedBytes == 0 && drained.retiredLeaseBytes == 0);
         C02_CHECK(mgr.Reclaim(UINT64_MAX) == 0u);
     }
 

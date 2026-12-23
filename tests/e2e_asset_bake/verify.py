@@ -32,6 +32,12 @@ import zlib
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
+
 SHADER_COMPILE = ROOT / "tools/shader_compiler/compile.py"
 ASSET_BAKER = ROOT / "tools/asset_baker/baker.py"
 PROJECT_BUILDER = ROOT / "tools/project_builder/nova_build.py"
@@ -1207,7 +1213,7 @@ def build_cpp_config(out: Path, name: str, sanitizer: str, env: dict[str, str]) 
 
     # Link map audit
     map_text = (bdir / "e2e_asset_bake_runtime.map").read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
 
     llvm_nm = shutil.which("llvm-nm", path=env.get("PATH"))

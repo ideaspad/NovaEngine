@@ -8,8 +8,13 @@
 #include "camera2d_system.hpp"
 #include "diagnostics.hpp"
 #include "input_system_2d.hpp"
+#include "presentation/vfx/live_vfx_backend.hpp"
 #include "renderer_2d.hpp"
 #include "runtime2d_types.hpp"
+
+namespace nova::diag {
+class FrameProfiler;
+}
 
 namespace nova::runtime2d {
 
@@ -117,6 +122,8 @@ struct PresentationAutoMountRequest {
 
     // Validation hooks (e.g. P03 Spine validator when enableSpine == true).
     PresentationValidationCallbacks validation{};
+    PresentationEffectMode defaultEffectMode = PresentationEffectMode::Auto;
+    bool requireOfficialSpineVendor = false;
 };
 
 struct PresentationAutoMountReport {
@@ -146,6 +153,34 @@ struct Runtime2DAppImpl;
 [[nodiscard]] ResolvedDriverBinding InspectDriverSelection(const ProjectConfig& config) noexcept;
 [[nodiscard]] Result<ResolvedDriverBinding> ResolveDriverSelection(const ProjectConfig& config) noexcept;
 
+
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+// Snapshot of the resolved sprite binding. Handles are observations, never owned by the caller.
+struct ProjectTextureSnapshot {
+    rhi::TextureHandle texture{};
+    uint64_t contentVersion = 0u;
+    uint64_t deviceEpoch = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    bool premultiplied = false;
+};
+
+// Read-only copy of the presentation draw request. No engine-owned pointers escape.
+struct PresentationSpriteSnapshot {
+    uint64_t world = 0u;
+    uint64_t entityHandle = 0u;
+    uint64_t commitVersion = 0u;
+    uint64_t textureGuid = 0u;
+    Transform2D worldTransform{};
+    uint32_t colorRgba = 0u;
+    bool visible = false;
+    bool flipX = false;
+    bool flipY = false;
+    // The visible draw is still using a prior transform while the scene has advanced.
+    bool holdingPreviousTransform = false;
+};
+#endif
+
 // General-purpose 2D game runtime core (P0-2 / P0-3 / P0-4), completely decoupled from sample games.
 // Integrates:
 //   - nova::EngineApp fixed-step main loop (catchup clamp, pause/resume, focus-lost, configurable JobSystem workers)
@@ -162,6 +197,13 @@ public:
     Runtime2DApp& operator=(const Runtime2DApp&) = delete;
 
     [[nodiscard]] Result<void> Initialize(const ProjectConfig& config) noexcept;
+    // Called synchronously, once, after device/kernel publication and before
+    // the initial script reset. Only register resources and bind backends here.
+    // The context is borrowed for the call. Failure unwinds the whole startup.
+    // A null hook preserves the ordinary Initialize sequence.
+    using PackageMount = Result<void> (*)(void* context, Runtime2DApp& app) noexcept;
+    [[nodiscard]] Result<void> InitializeWithPackage(const ProjectConfig& config, PackageMount mount,
+                                                     void* context) noexcept;
     void Shutdown() noexcept;
     [[nodiscard]] bool IsInitialized() const noexcept;
 
@@ -173,8 +215,15 @@ public:
     [[nodiscard]] RuntimeFrameResultCode AdvanceFrameWithResult(double realDeltaSeconds) noexcept;
     [[nodiscard]] RuntimeFrameResultCode RenderFrameWithResult(rhi::TextureViewHandle overrideColorView = {}) noexcept;
     [[nodiscard]] RuntimeFrameResult LastFrameResult() const noexcept;
-    // Valid only for a completed frame on the current device and surface.
+    // Valid only for a completed frame on the current world, device and surface.
     [[nodiscard]] rhi::SubmissionToken LastSubmissionToken() const noexcept;
+    struct SubmittedUiLayout {
+        uint64_t layoutRevision = 0u;
+        uint64_t documentVersion = 0u;
+    };
+    // Revisions are latched during extraction for the main submission. Zero
+    // means no UI on the frame or no completed frame in the current world.
+    [[nodiscard]] SubmittedUiLayout LastSubmittedUiLayout() const noexcept;
     // Four clock domains (RFC-0012 Pillar 1 / WP-02 / WP-11): fixedDt, visualDt, uiUnscaledDt, interpolationAlpha.
     [[nodiscard]] RuntimeClockState CurrentClockState() const noexcept;
     [[nodiscard]] float InterpolationAlpha() const noexcept;
@@ -184,6 +233,9 @@ public:
     [[nodiscard]] bool IsPaused() const noexcept;
     [[nodiscard]] bool IsManualPaused() const noexcept;
     [[nodiscard]] bool IsHostBlocked() const noexcept;
+    // Only for the immediately preceding suspend notification. A deferred release
+    // keeps input blocked until the next lifecycle notification retries it.
+    [[nodiscard]] bool CanDeferInputRelease(bool entering, const Result<void>& notification) const noexcept;
     [[nodiscard]] bool CanAcceptUiInput() const noexcept;
     [[nodiscard]] bool CanAcceptGameplayInput() const noexcept;
     [[nodiscard]] Result<void> SetSuspendReason(HostSuspendReason reason, bool active,
@@ -206,6 +258,9 @@ public:
     // Unified raw input ingestion (routed through InputSystem2D -> nova::input::InputRouter, C14-01).
     // Platform text is UTF-8. Deliver a commit once, separately from physical key events.
     [[nodiscard]] bool WantsTextInput() const noexcept;
+    // Opaque lifetime of the current editable focus. Zero means unavailable.
+    // Native input sessions must discard updates addressed to an older value.
+    [[nodiscard]] uint64_t TextInputGeneration() const noexcept;
     [[nodiscard]] bool QueryTextCaret(float& x, float& y, float& height) const noexcept;
     [[nodiscard]] Result<void> FeedTextInput(StringView utf8) noexcept;
     [[nodiscard]] Result<void> ImeSetComposition(StringView preeditUtf8) noexcept;
@@ -290,6 +345,8 @@ public:
     [[nodiscard]] Result<void> LoadExternalSpriteTextureFromPngBytes(Span<const uint8_t> pngBytes) noexcept;
     [[nodiscard]] Result<void> LoadExternalSpriteTextureRGBA8(uint32_t width, uint32_t height,
                                                               Span<const uint8_t> rgbaPixels) noexcept;
+    // An explicit override transfers this GUID to the project. Unregister it before mounting a catalog
+    // that uses the same GUID. Retire users first, including hidden scene sprites and UI image slots.
     [[nodiscard]] Result<void> RegisterProjectTextureRGBA8(uint64_t assetId, uint32_t width, uint32_t height,
                                                            Span<const uint8_t> rgbaPixels,
                                                            bool premultiplied = false) noexcept;
@@ -304,6 +361,9 @@ public:
     void AcquireSpriteReaderLease() noexcept;
     void ReleaseSpriteReaderLease() noexcept;
     void ReclaimRetiredTextures() noexcept;
+    // Owner thread. Coalesce host pressure notifications until a safe frame tail.
+    void RequestAssetTrim(uint64_t targetBytes) noexcept;
+    [[nodiscard]] AssetTrimReport AssetTrimStatus() const noexcept;
     [[nodiscard]] AssetTextureStateInfo AssetTextureState() const noexcept;
 
     // C08-01 shader warmup manifest & built-in/project pipeline telemetry.
@@ -330,6 +390,7 @@ public:
     [[nodiscard]] PresentationAutoMountReport QueryPresentationAutoMountReport() const noexcept;
 
     // Data-driven VFX emitter & multi-emitter effect JSON loading (C18-01 transactional; bad JSON preserves active).
+    [[nodiscard]] Result<void> SetPresentationVfxBackend(const LiveVfxBackend& backend) noexcept;
     [[nodiscard]] Result<void> LoadVfxEmitterJson(StringView emitterJsonUtf8) noexcept;
     [[nodiscard]] Result<void> LoadVfxEffectJson(StringView effectJsonUtf8, uint32_t qualityTier = 0u) noexcept;
     [[nodiscard]] uint64_t ActiveVfxEmitterHash() const noexcept;
@@ -356,6 +417,8 @@ public:
 
     // JobSystem worker thread status, visibility results & explicit deterministic worker dispatch pass.
     [[nodiscard]] uint32_t WorkerThreadCount() const noexcept;
+    // Nonempty synchronous passes reject a worker, a NoWaitScope or a busy pool
+    // before borrowing scratch data. Retry from the owner once it can wait.
     [[nodiscard]] Result<uint64_t> RunWorkerJobPass(uint32_t itemCount = 32u) noexcept;
     [[nodiscard]] Result<uint64_t> RunWorkerJobPassWithGrain(uint32_t itemCount, uint32_t grain) noexcept;
     void SetVisibilityJobGrain(uint32_t grain) noexcept;
@@ -375,9 +438,15 @@ public:
     [[nodiscard]] uint32_t ActiveDeviceGeneration() const noexcept;
 
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    // Borrowed from the current primary effect until its bindings or device change.
+    [[nodiscard]] rhi::TextureHandle InspectVfxOutputTexture(uint32_t emitterIndex, uint32_t outputIndex) const noexcept;
+    [[nodiscard]] bool InspectProjectTexture(uint64_t guid, uint32_t variant, ProjectTextureSnapshot& out) const noexcept;
+    [[nodiscard]] bool InspectPresentationSprite(uint64_t uuidHigh, uint64_t uuidLow, uint64_t componentKey,
+                                                 PresentationSpriteSnapshot& out) const noexcept;
     // C22-04 deterministic fault injection hooks for RenderGraph / StageExtract / VFX device rebuild counterexamples.
     void SetRenderGraphFaultModeForTest(RenderGraphFaultMode mode) noexcept;
     void SetExtractFaultForTest(bool failNextExtract) noexcept;
+    void SetOffscreenPublishOrdinalFaultForTest(uint32_t ordinal) noexcept;
     void SetVfxRebuildFaultForTest(bool failNextRebuild) noexcept;
 #endif
 
@@ -387,6 +456,7 @@ public:
     [[nodiscard]] uint32_t PendingUiActionCount() const noexcept;
 
     // C22-05 / G13 -> G15: Owner-thread PAL AsyncReadQueue integration (retires on world switch & Shutdown).
+    [[nodiscard]] ScriptLevelReadStatus ScriptLevelRead() const noexcept;
     void SetAsyncReadProducerHooks(RuntimeAsyncReadProducerHooks hooks) noexcept;
     [[nodiscard]] Result<RuntimeAsyncReadTicket> SubmitAsyncRead(
         StringView path, uint64_t declaredBytes, void* callbackCtx,
@@ -411,6 +481,14 @@ public:
     // Enable/Begin/Complete/Reset return ErrorCode::UnsupportedPlatform.
     [[nodiscard]] ActiveModulesReport QueryActiveModules() const noexcept;
     [[nodiscard]] Result<void> EnableDevObservation(uint64_t bundleDigest = UINT64_C(0xC2205D01)) noexcept;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    // Borrowed until shutdown. Submit delayed samples on the runtime owner thread.
+    [[nodiscard]] diag::FrameProfiler* DevFrameProfiler() noexcept;
+    [[nodiscard]] Result<String> InspectDevSceneJson() noexcept;
+    // True only for an exact match to the current presentation. Zero is a valid initial
+    // watermark. This reports committed raw input, not a count of handled UI actions.
+    [[nodiscard]] bool QueryPresentedRawInputSequence(uint64_t& out) const noexcept;
+#endif
     void DisableDevObservation() noexcept;
     [[nodiscard]] Result<DevObservationTicket> BeginDevGpuObservation(uint32_t maxWidth = 640u) noexcept;
     [[nodiscard]] Result<DevObservationFrameSummary> CompleteDevGpuObservation(DevObservationTicket ticket) noexcept;
@@ -465,6 +543,7 @@ public:
     [[nodiscard]] const MemoryAccounting* MemoryLedger() const noexcept;
 
 private:
+    [[nodiscard]] bool CanDriveWorld() const noexcept;
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     // Exercise asynchronous stack delivery without exposing UI implementation headers.
     friend Result<uint64_t> BeginWindowForTest(Runtime2DApp&, StringView, StringView) noexcept;
@@ -475,6 +554,7 @@ private:
     AllocatorContext m_allocator{};
     Runtime2DAppImpl* m_impl = nullptr;
     // Outer-owner retention if parent DeallocateRaw rejects freeing Runtime2DAppImpl after destruction (C02-01).
+    TrackedOwnerBacklog m_finalReleases;
     void* m_retainedImplStorage = nullptr;
     size_t m_retainedImplBytes = 0u;
     size_t m_retainedImplAlign = 0u;

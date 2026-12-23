@@ -33,7 +33,12 @@ class ToolchainLockError(ValueError):
 
 _KEY = ("target", "backendType", "profile", "abi", "configuration")
 _ROOT = Path(__file__).resolve().parents[3]
-_SOURCE_DEPENDENCIES = {"dascript", "rmlui"}
+_SOURCE_DEPENDENCIES = {"dascript", "rmlui", "spine-cpp"}
+# P03 private/spine_vendor_42_admission.hpp. Hash the unmodified Git archive
+# of <commit>:spine-cpp/spine-cpp using the same source algorithm as the lock.
+SPINE_COMMIT = "0cc0803ea7003a51a1939b87262c8bedb4986494"
+SPINE_CPP_SHA256 = "d106449054bcc5763fa4281e024f53fa0d6274535f6ede52c5480626ad7341ba"
+SPINE_LICENSE_SHA256 = "4f3df0da5f25a2375b88dec49bc1c6ba47c01f2dab338881499b6c6b0344b00d"
 _FIELDS = {*_KEY, "schemaVersion", "sourceSha256", "languageStandard", "runtime",
            "targetTriple", "minimumOS", "sdk", "options", "tools", "dependencies",
            "patches", "platform"}
@@ -195,6 +200,31 @@ def source_tree_sha256(root: Path, *, dependency: str | None = None) -> str:
         return api["combined_tree_sha256"]({name: row[0] for name, row in files.items()})
     except OSError as exc:
         raise ToolchainLockError(f"sourceSha256: cannot measure {root}: {exc}") from exc
+
+
+def verify_spine_checkout(root: Path) -> Path:
+    """Verify P03 inputs even for an unlocked developer build, without requiring Git."""
+    root = root.resolve(strict=True)
+    cpp = root / "spine-cpp/spine-cpp"
+    license_file = root / "LICENSE"
+    if (cpp.resolve(strict=True) != cpp or license_file.resolve(strict=True) != license_file
+            or any(path.is_symlink() or path.resolve(strict=True) != path for path in cpp.rglob("*"))):
+        raise ToolchainLockError("Unexpected redirect in Spine checkout")
+    if sha256(license_file.read_bytes()).hexdigest() != SPINE_LICENSE_SHA256:
+        raise ToolchainLockError("Official Spine LICENSE differs from P03 admission")
+    if source_tree_sha256(cpp, dependency="spine-cpp") != SPINE_CPP_SHA256:
+        raise ToolchainLockError("Official Spine source differs from admitted commit " + SPINE_COMMIT)
+    return root
+
+
+def locked_spine_checkout(inventory: dict) -> Path:
+    dep = inventory["dependencies"].get("spine-cpp")
+    if not dep or dep["version"] != SPINE_COMMIT:
+        raise ToolchainLockError("Missing spine-cpp dependency at the admitted commit")
+    cpp = Path(dep["path"])
+    if cpp.parts[-2:] != ("spine-cpp", "spine-cpp"):
+        raise ToolchainLockError("Spine dependency must point to checkout/spine-cpp/spine-cpp")
+    return verify_spine_checkout(cpp.parent.parent)
 
 
 def _files(entries, field, *, installed):

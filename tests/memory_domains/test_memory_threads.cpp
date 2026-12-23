@@ -131,6 +131,90 @@ struct LockContentionState {
     std::atomic<bool> failed{false};
 };
 
+struct RejectParent final : nova::IAllocator {
+    nova::HeapAllocator heap;
+    std::atomic<unsigned> entered{0};
+    std::atomic<bool> reject{true};
+    std::atomic<bool> overlap{true};
+    void* Allocate(size_t size, size_t alignment) noexcept override { return heap.Allocate(size, alignment); }
+    uint64_t InstanceId() const noexcept override { return heap.InstanceId(); }
+    bool Deallocate(void* p, size_t size, size_t alignment) noexcept override {
+        if (!reject.load()) {
+            return heap.Deallocate(p, size, alignment);
+        }
+        if (++entered == 1u) {
+            const double deadline = emscripten_get_now() + 5000;
+            while (entered.load() < 2u && emscripten_get_now() < deadline) {
+            }
+            if (entered.load() < 2u) {
+                overlap.store(false);
+            }
+        }
+        return false;
+    }
+};
+
+struct OwnerBatch {
+    nova::TrackedMemorySession& session;
+    nova::MemoryDomainId domain;
+    void* blocks[64]{};
+    bool ok = true;
+};
+
+void* ReleaseOwners(void* arg) noexcept {
+    auto& batch = *static_cast<OwnerBatch*>(arg);
+    for (size_t i = 0; i < 64; ++i) {
+        batch.ok &= batch.session.ReleaseOwned(batch.domain, batch.blocks[i], i, 1, i + 1);
+    }
+    return nullptr;
+}
+
+bool CheckConcurrentOwnerRetries() noexcept {
+    nova::MemoryAccounting ledger;
+    const auto root = ledger.CreateDomain("root");
+    RejectParent parent;
+    const auto left = ledger.CreateDomain("left", root);
+    const auto right = ledger.CreateDomain("right", root);
+    nova::TrackedMemorySession session(ledger, nova::MakeAllocatorContext(parent));
+    OwnerBatch batch[] = {{session, left}, {session, right}};
+    for (auto& b : batch) {
+        for (size_t i = 0; i < 64; ++i) {
+            b.blocks[i] = session.AllocateOwned(b.domain, i, 1, 0);
+            if (b.blocks[i] == nullptr) {
+                return false;
+            }
+        }
+    }
+    const auto reserved = parent.heap.ActiveBytes();
+    pthread_t threads[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (pthread_create(&threads[i], nullptr, ReleaseOwners, &batch[i]) != 0) {
+            if (i != 0) {
+                pthread_join(threads[0], nullptr);
+            }
+            return false;
+        }
+    }
+    nova::TrackedMemorySnapshot snapshot{};
+    session.CopySnapshot(snapshot);
+    bool ok = snapshot.stopped == (snapshot.retained != 0) && snapshot.global.activeBytes == reserved;
+    for (pthread_t t : threads) {
+        ok &= pthread_join(t, nullptr) == 0;
+    }
+    session.CopySnapshot(snapshot);
+    ok &= parent.overlap.load() && batch[0].ok && batch[1].ok && snapshot.retained == 128 &&
+          snapshot.global.requestedBytes == 4032 && snapshot.global.activeBytes == reserved &&
+          snapshot.domains[root].releaseCount == 0 && !session.DrainRetained(500);
+    printf("OWNER-RETRY blocks=128 requested=4032 reserved=%llu\n", static_cast<unsigned long long>(reserved));
+    parent.reject.store(false);
+    ok &= session.DrainRetained(501) && session.DrainRetained(502);
+    session.CopySnapshot(snapshot);
+    return ok && snapshot.global.reservedBytes == 0 && snapshot.retained == 0 && !snapshot.stopped &&
+           snapshot.domains[left].releaseCount == 64 && snapshot.domains[right].releaseCount == 64 &&
+           parent.heap.ActiveCount() == 0 && parent.heap.InvalidDeallocationCount() == 0 &&
+           parent.heap.TotalDeallocationCount() == 128 && snapshot.trust.GlobalTrusted();
+}
+
 void* ContendLedgerLockWorker(void* arg) noexcept {
     auto& s = *static_cast<LockContentionState*>(arg);
     s.started.fetch_add(1u, std::memory_order_acq_rel);
@@ -231,6 +315,7 @@ int main() {
              allocator.TotalAllocations() == 2 * kIterations && allocator.TotalDeallocations() == 2 * kIterations &&
              allocator.PeakReservedBytes() == 128;
     valid &= CheckConcurrentInvalidation();
+    valid &= CheckConcurrentOwnerRetries();
     valid &= CheckContendedAccountingLock();
     printf("THREADS %s workers=2 blocks=%u concurrent_debits=2 lock_ops=%u copies=%u\n", valid ? "PASS" : "FAIL",
            2 * kIterations, 2u * 8192u, copies);

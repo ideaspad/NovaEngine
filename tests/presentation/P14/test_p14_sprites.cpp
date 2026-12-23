@@ -5,6 +5,7 @@
 
 #include "sprite_binding_cache.hpp"
 #include "sprite_extractor.hpp"
+#include "sprite_extraction_scratch.hpp"
 #include "sprite_geometry.hpp"
 #include "sprite_map_format.hpp"
 
@@ -40,6 +41,11 @@ public:
     CountingHeapAllocator() noexcept : m_instanceId(NextAllocatorInstanceId()) {}
 
     void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        ++m_calls;
+        if (m_failNext) {
+            m_failNext = false;
+            return nullptr;
+        }
         const size_t safeBytes = sizeBytes == 0u ? 1u : sizeBytes;
         const size_t safeAlign = alignment < sizeof(void*) ? sizeof(void*) : alignment;
         void* ptr = nullptr;
@@ -53,6 +59,9 @@ public:
         if (ptr != nullptr) {
             ++m_liveAllocs;
             m_liveBytes += sizeBytes;
+            if (m_liveBytes > m_peakBytes) {
+                m_peakBytes = m_liveBytes;
+            }
         }
         return ptr;
     }
@@ -83,14 +92,20 @@ public:
     }
 
     size_t LiveAllocs() const noexcept { return m_liveAllocs; }
+    size_t PeakBytes() const noexcept { return m_peakBytes; }
     size_t LiveBytes() const noexcept { return m_liveBytes; }
     size_t InvalidFrees() const noexcept { return m_invalidFrees; }
+    size_t Calls() const noexcept { return m_calls; }
+    void FailNext() noexcept { m_failNext = true; }
 
 private:
     uint64_t m_instanceId = 0u;
     size_t m_liveAllocs = 0u;
     size_t m_liveBytes = 0u;
+    size_t m_peakBytes = 0u;
     size_t m_invalidFrees = 0u;
+    size_t m_calls = 0u;
+    bool m_failNext = false;
 };
 
 [[nodiscard]] rhi::TextureHandle MakeTexHandle(uint32_t id, uint32_t epoch = 1u) noexcept {
@@ -145,8 +160,132 @@ Result<BoundSpriteAtlas> BuildTestBoundAtlas(uint64_t atlasGuid, uint32_t varian
 }
 
 // =============================================================================
-// Test 1: Whole-Texture & TextureRegion Compatibility + Strict Tag Validation
+// Standalone transactions, allocation failure, rollback and device replacement.
 // =============================================================================
+void TestStandaloneBatch(CountingHeapAllocator& heap) noexcept {
+    SpriteBindingCache cache;
+    StandaloneTextureDesc original{};
+    original.textureGuid = 41u;
+    original.width = 16u;
+    original.height = 32u;
+    original.texture = MakeTexHandle(41u);
+    auto replacement = original;
+    replacement.width = 64u;
+    replacement.contentVersion = 2u;
+    replacement.texture = MakeTexHandle(42u);
+    replacement.premultiplied = true;
+    auto variant = original;
+    variant.variant = 1u;
+    variant.texture = MakeTexHandle(43u);
+    auto removed = original;
+    removed.textureGuid = 44u;
+    removed.texture = MakeTexHandle(44u);
+    auto added = original;
+    added.textureGuid = 45u;
+    added.texture = MakeTexHandle(45u);
+    const auto ref = SpriteImageRef::MakeTexture(original.textureGuid);
+    const auto otherRef = SpriteImageRef::MakeTexture(variant.textureGuid, variant.variant);
+    const auto oldRef = SpriteImageRef::MakeTexture(removed.textureGuid);
+    const auto newRef = SpriteImageRef::MakeTexture(added.textureGuid);
+
+    CHECK(cache.BeginStandaloneBatch().Code() == ErrorCode::InvalidState);
+    CHECK(cache.Initialize(heap.Context()).IsOk());
+    CHECK(cache.PrepareStandaloneTexture(original).Code() == ErrorCode::InvalidState);
+    CHECK(cache.PrepareStandaloneRemoval(41u).Code() == ErrorCode::InvalidState);
+    CHECK(cache.RegisterStandaloneTexture(original).IsOk());
+    CHECK(cache.RegisterStandaloneTexture(variant).IsOk());
+    CHECK(cache.RegisterStandaloneTexture(removed).IsOk());
+    const auto firstEpoch = cache.ResolveImageRef(ref).source.pageVisualEpoch;
+    const auto otherEpoch = cache.ResolveImageRef(otherRef).source.pageVisualEpoch;
+    const auto visual = cache.CurrentPageVisualEpoch();
+    const auto baseline = heap.LiveBytes();
+    const auto checkOld = [&]() {
+        const auto live = cache.ResolveImageRef(ref);
+        CHECK(live.IsReady() && live.source.texture == original.texture);
+        CHECK(live.source.sourceWidth == 16u && !live.source.premultiplied);
+        CHECK(live.source.assetVersion == 1u && live.source.pageVisualEpoch == firstEpoch);
+        CHECK(cache.ResolveImageRef(oldRef).source.texture == removed.texture);
+        CHECK(cache.ResolveImageRef(newRef).error.code == ErrorCode::NotFound);
+        CHECK(cache.CurrentPageVisualEpoch() == visual);
+    };
+
+    heap.FailNext();
+    CHECK(cache.BeginStandaloneBatch().Code() == ErrorCode::OutOfMemory);
+    checkOld();
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.BeginStandaloneBatch().Code() == ErrorCode::InvalidState);
+    CHECK(cache.PrepareStandaloneTexture(replacement).IsOk());
+    CHECK(cache.RegisterStandaloneTexture(replacement).Code() == ErrorCode::InvalidState);
+    CHECK(!cache.UnregisterStandaloneTexture(original.textureGuid));
+    heap.FailNext();
+    CHECK(cache.PrepareStandaloneTexture(added).Code() == ErrorCode::OutOfMemory);
+    cache.CommitStandaloneBatch();
+    checkOld();
+    CHECK(heap.LiveBytes() == baseline);
+
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.PrepareStandaloneRemoval(removed.textureGuid).IsOk());
+    auto invalid = replacement;
+    invalid.deviceEpoch = 2u;
+    CHECK(cache.PrepareStandaloneTexture(invalid).Code() == ErrorCode::DeviceLost);
+    cache.CommitStandaloneBatch();
+    checkOld();
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.PrepareStandaloneTexture(replacement).IsOk());
+    CHECK(cache.PrepareStandaloneRemoval(0u).Code() == ErrorCode::InvalidArgument);
+    checkOld();
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.PrepareStandaloneTexture(replacement).IsOk());
+    cache.RollbackStandaloneBatch();
+    cache.RollbackStandaloneBatch();
+    checkOld();
+
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.PrepareStandaloneTexture(replacement).IsOk());
+    CHECK(cache.PrepareStandaloneRemoval(removed.textureGuid).IsOk());
+    CHECK(cache.PrepareStandaloneRemoval(removed.textureGuid).IsOk());
+    CHECK(cache.PrepareStandaloneTexture(added).IsOk());
+    checkOld();
+    const size_t calls = heap.Calls();
+    cache.CommitStandaloneBatch();
+    cache.CommitStandaloneBatch();
+    const auto changed = cache.ResolveImageRef(ref);
+    CHECK(changed.IsReady() && changed.source.texture == replacement.texture);
+    CHECK(changed.source.sourceWidth == 64u && changed.source.assetVersion == 2u && changed.source.premultiplied);
+    CHECK(changed.source.pageVisualEpoch > visual);
+    const auto region = cache.ResolveImageRef(SpriteImageRef::MakeTextureRegion(41u, 0.0f, 0.0f, 0.5f, 1.0f));
+    CHECK(region.IsReady() && region.source.texture == replacement.texture && region.source.sourceWidth == 32u);
+    CHECK(cache.ResolveImageRef(otherRef).source.texture == variant.texture);
+    CHECK(cache.ResolveImageRef(otherRef).source.pageVisualEpoch == otherEpoch);
+    CHECK(cache.ResolveImageRef(oldRef).error.code == ErrorCode::NotFound);
+    CHECK(cache.ResolveImageRef(newRef).source.texture == added.texture);
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.PrepareStandaloneTexture(original).IsOk());
+    CHECK(heap.Calls() == calls);
+    cache.NotifyDeviceLost(2u);
+    cache.CommitStandaloneBatch();
+    CHECK(cache.ResolveImageRef(ref).error.code == ErrorCode::DeviceLost);
+    CHECK(cache.PrepareStandaloneTexture(replacement).Code() == ErrorCode::InvalidState);
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    replacement.deviceEpoch = 2u;
+    replacement.texture = MakeTexHandle(88u, 2u);
+    CHECK(cache.PrepareStandaloneTexture(replacement).IsOk());
+    cache.CommitStandaloneBatch();
+    CHECK(cache.ResolveImageRef(ref).source.texture == replacement.texture);
+    CHECK(cache.ResolveImageRef(otherRef).error.code == ErrorCode::NotFound);
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.PrepareStandaloneTexture(replacement).IsOk());
+    cache.Reset();
+    cache.CommitStandaloneBatch();
+    CHECK(cache.ResolveImageRef(ref).error.code == ErrorCode::NotFound);
+    CHECK(cache.BeginStandaloneBatch().IsOk());
+    CHECK(cache.PrepareStandaloneTexture(replacement).IsOk());
+    CHECK(cache.Initialize(heap.Context(), 3u).IsOk());
+    cache.CommitStandaloneBatch();
+    CHECK(cache.ResolveImageRef(ref).error.code == ErrorCode::NotFound);
+}
+
+// Test 1: Whole-Texture & TextureRegion Compatibility + Strict Tag Validation
 void TestWholeTextureCompatibility(AllocatorContext alloc) noexcept {
     SpriteBindingCache cache;
     CHECK(cache.Initialize(alloc, 1u).IsOk());
@@ -181,6 +320,28 @@ void TestWholeTextureCompatibility(AllocatorContext alloc) noexcept {
     CHECK(ApproxEq(geom.instance.sx, 128.0f) && ApproxEq(geom.instance.sy, 64.0f));
     CHECK(ApproxEq(geom.instance.u0, 0.0f) && ApproxEq(geom.instance.v0, 0.0f));
     CHECK(ApproxEq(geom.instance.u1, 1.0f) && ApproxEq(geom.instance.v1, 1.0f));
+
+    // Finite inputs do not guarantee finite vertices or a representable width.
+    Rect2 previous(Vec2(2.0f, 3.0f), Vec2(8.0f, 9.0f));
+    Transform2D huge = Transform2D::Identity();
+    huge.m00 = 1.0e38f;
+    CHECK(ComputeSpriteWorldBounds(wholeOut.source, huge, style, previous).Code() == ErrorCode::Overflow);
+    CHECK(ApproxEqVec(previous.position, Vec2(2.0f, 3.0f)) && ApproxEqVec(previous.size, Vec2(8.0f, 9.0f)));
+    CHECK(ExtractSpriteGeometry(wholeOut.source, huge, style, budget, alloc, geom).Code() == ErrorCode::Overflow);
+    CHECK(geom.path == SpriteGeometryPath::None && geom.worldBounds.IsEmpty());
+    huge.m00 = 3.0e36f; // endpoints +/- 1.92e38, width 3.84e38
+    CHECK(ComputeSpriteWorldBounds(wholeOut.source, huge, style, previous).Code() == ErrorCode::Overflow);
+    CHECK(ExtractSpriteGeometry(wholeOut.source, huge, style, budget, alloc, geom).Code() == ErrorCode::Overflow);
+    SpriteStyle outline = style;
+    outline.maxOutlineExpansion = 2.0e38f;
+    CHECK(ComputeSpriteWorldBounds(wholeOut.source, Transform2D::Identity(), outline, previous).Code() ==
+          ErrorCode::Overflow);
+    CHECK(ExtractSpriteGeometry(wholeOut.source, Transform2D::Identity(), outline, budget, alloc, geom).Code() ==
+          ErrorCode::Overflow);
+    CHECK(ComputeSpriteWorldBounds(wholeOut.source, Transform2D::Identity(), style, previous).IsOk());
+    CHECK(ApproxEqVec(previous.size, Vec2(128.0f, 64.0f)));
+    CHECK(ExtractSpriteGeometry(wholeOut.source, Transform2D::Identity(), style, budget, alloc, geom).IsOk());
+    CHECK(geom.path == SpriteGeometryPath::InstancedQuad48B && geom.worldBounds.IsFinite());
 
     // 1b. TextureRegion: UV (0.25, 0.5)-(0.75, 1.0) -> natural size (64, 32), flipX swaps u0/u1
     const SpriteImageRef regionRef = SpriteImageRef::MakeTextureRegion(tex.textureGuid, 0.25f, 0.5f, 0.75f, 1.0f);
@@ -840,6 +1001,99 @@ void TestTightContourNineSliceAndTiled(AllocatorContext alloc) noexcept {
 // =============================================================================
 // Test 6: V06 Sorting Groups, Axial Tie-Break, Slot Interleaving, sortAtRoot & Dual-Viewport
 // =============================================================================
+void TestViewportReuse(const SpriteBindingCache& cache, const SpriteDrawRequest* seven) noexcept {
+    CountingHeapAllocator legacy;
+    CountingHeapAllocator first;
+    CountingHeapAllocator second;
+    const Span<const SpriteDrawRequest> input(seven, 7u);
+    ViewportExtractionDesc vp{};
+    {
+        SpriteFramePlan reference{};
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            CHECK(SpriteExtractor::ExtractViewport(cache, vp, {}, input, {}, legacy.Context(), reference).IsOk());
+        }
+        std::printf("P14 direct seven frames=16 calls=%zu live=%zu peak=%zu\n", legacy.Calls(), legacy.LiveBytes(),
+                    legacy.PeakBytes());
+        SpriteExtractionScratch scratch;
+        SpriteFramePlan plan{};
+        auto extract = [&](CountingHeapAllocator& heap, Span<const SpriteDrawRequest> draws) {
+            return scratch.ExtractViewport(cache, vp, {}, draws, {}, heap.Context(), plan);
+        };
+        first.FailNext();
+        CHECK(!extract(first, input).IsOk());
+        CHECK(first.LiveBytes() == 0u && plan.segments.IsEmpty());
+        const size_t before = first.Calls();
+        CHECK(extract(first, input).IsOk());
+        const size_t cold = first.Calls() - before;
+        const size_t coldBytes = first.LiveBytes();
+        const auto* published = plan.instances.Data();
+        vp.viewportId = 2u;
+        first.FailNext(); // Late failure allocating the other plan's output arrays.
+        CHECK(!extract(first, input).IsOk());
+        CHECK(plan.viewport.viewportId == 1u && plan.instances.Data() == published && plan.instances.Size() == 7u);
+        CHECK(extract(first, input).IsOk());
+        const size_t warm = first.Calls();
+        const size_t retained = first.LiveBytes();
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            vp.viewportId = static_cast<uint16_t>(i + 3u);
+            CHECK(extract(first, input).IsOk());
+            CHECK(plan.viewport.viewportId == vp.viewportId && plan.stats.totalInstances == 7u);
+            CHECK(plan.segments.Size() == reference.segments.Size() && plan.orderedRecords.Size() == 7u);
+            CHECK(plan.instances.Size() == 7u && reference.instances.Size() == 7u &&
+                  std::memcmp(plan.instances.Data(), reference.instances.Data(), 7u * sizeof(render::Instance2D)) == 0);
+        }
+        CHECK(first.Calls() == warm && first.LiveBytes() == retained);
+        std::printf("P14 scratch seven cold=%zu coldLive=%zu second=%zu steady128=%zu live=%zu peak=%zu\n", cold,
+                    coldBytes, warm - before - cold - 1u, first.Calls() - warm, retained, first.PeakBytes());
+
+        SpriteDrawRequest more[8]{};
+        for (uint32_t i = 0u; i < 7u; ++i) {
+            more[i] = seven[i];
+        }
+        more[7] = seven[0];
+        more[7].sourceOrder = SourceOrderKey{999u, 0u, 0u};
+        const Span<const SpriteDrawRequest> larger(more, 8u);
+        published = plan.instances.Data();
+        first.FailNext();
+        CHECK(!extract(first, larger).IsOk());
+        CHECK(plan.instances.Data() == published && plan.stats.totalInstances == 7u);
+        CHECK(extract(first, larger).IsOk() && plan.instances.Size() == 8u);
+        published = plan.instances.Data();
+        more[7].sourceOrder = seven[0].sourceOrder;
+        CHECK(!extract(first, larger).IsOk());
+        CHECK(plan.instances.Data() == published && plan.stats.totalInstances == 8u);
+        vp.maxTotalInstances = 6u;
+        CHECK(!extract(first, input).IsOk());
+        CHECK(plan.instances.Data() == published && plan.stats.totalInstances == 8u);
+        vp.maxTotalInstances = 8u;
+        second.FailNext();
+        CHECK(!extract(second, input).IsOk());
+        CHECK(plan.instances.Data() == published && plan.instances.Size() == 8u);
+        CHECK(extract(second, input).IsOk());
+        CHECK(first.LiveAllocs() == 0u && first.LiveBytes() == 0u);
+        const size_t both = second.LiveBytes();
+        scratch.Reset();
+        CHECK(second.LiveBytes() < both && plan.instances.Size() == 7u);
+        CHECK(extract(second, {}).IsOk() && plan.instances.IsEmpty() && plan.segments.IsEmpty());
+        CHECK(extract(second, input).IsOk() && plan.stats.totalInstances == 7u);
+
+        // The default suite also traverses the mesh path, without optional cooked fixtures.
+        more[0].worldTransform.m01 = 0.25f;
+        const Span<const SpriteDrawRequest> shear(more, 1u);
+        CHECK(extract(second, shear).IsOk());
+        CHECK(extract(second, shear).IsOk());
+        const size_t meshWarm = second.Calls();
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            CHECK(extract(second, shear).IsOk());
+            CHECK(plan.meshVertices.Size() == 4u && plan.meshIndices16.Size() == 6u && plan.instances.IsEmpty());
+        }
+        CHECK(meshWarm == second.Calls());
+        CHECK(extract(second, input).IsOk() && plan.meshVertices.IsEmpty() && plan.meshIndices16.IsEmpty());
+    }
+    CHECK(legacy.LiveBytes() == 0u && first.LiveBytes() == 0u && second.LiveBytes() == 0u);
+    CHECK(legacy.InvalidFrees() == 0u && first.InvalidFrees() == 0u && second.InvalidFrees() == 0u);
+}
+
 void TestV06SortingGroupsAndDualViewport(AllocatorContext alloc) noexcept {
     SpriteBindingCache cache;
     CHECK(cache.Initialize(alloc, 1u).IsOk());
@@ -1036,6 +1290,8 @@ void TestV06SortingGroupsAndDualViewport(AllocatorContext alloc) noexcept {
         seven[i].style.sampler = MakeSamplerHandle(1u);
         seven[i].sourceOrder = SourceOrderKey{100u + i, 0u, 0u};
     }
+
+    TestViewportReuse(cache, seven);
 
     // K = 1 (all visible)
     {
@@ -1341,6 +1597,20 @@ void TestVerifierAuditRegressions(AllocatorContext alloc) noexcept {
         const Result<uint64_t> candCol = cache.BeginAtlasSwapCandidate(std::move(atlasCol.Value()), 2u, {}, 1u);
         CHECK(candCol.IsOk());
         CHECK(cache.NotifyCandidatePageUploaded(candCol.Value(), 0u, MakeTexHandle(813u), 801u, 1u).IsOk());
+        const auto beforeBatch = cache.Stats();
+        auto conflict = st;
+        conflict.textureGuid = row1.row.spriteGuid;
+        CHECK(cache.BeginStandaloneBatch().IsOk());
+        CHECK(cache.PrepareStandaloneRemoval(st.textureGuid).IsOk());
+        CHECK(cache.PrepareStandaloneTexture(conflict).Code() == ErrorCode::DuplicateKey);
+        cache.CommitStandaloneBatch();
+        CHECK(cache.ResolveImageRef(SpriteImageRef::MakeTexture(st.textureGuid)).source.texture == st.texture);
+        const auto afterBatch = cache.Stats();
+        CHECK(afterBatch.activePageLeaseCount == beforeBatch.activePageLeaseCount);
+        CHECK(afterBatch.pendingCandidateCount == beforeBatch.pendingCandidateCount);
+        CHECK(afterBatch.currentPageVisualEpoch == beforeBatch.currentPageVisualEpoch);
+        CHECK(afterBatch.failedCandidatesRolledBack == beforeBatch.failedCandidatesRolledBack);
+        CHECK(afterBatch.currentMapEpoch == beforeBatch.currentMapEpoch);
         const Result<uint64_t> colCommit = cache.CommitCandidateSwap(candCol.Value());
         CHECK(colCommit.IsErr() && colCommit.GetError().code == ErrorCode::DuplicateKey);
         CHECK(cache.CurrentMapEpoch() == epochBefore);
@@ -1367,6 +1637,28 @@ void TestVerifierAuditRegressions(AllocatorContext alloc) noexcept {
         const SpriteResolveOutcome r2 = cache.ResolveImageRef(SpriteImageRef::MakeSprite(row2.row.spriteGuid));
         CHECK(r1.IsReady() && r1.source.texture == h1[0]);
         CHECK(r2.IsReady() && r2.source.texture == h2[0]);
+
+        // An overlapping atlas cannot take a prepared standalone key, but the
+        // same uploaded candidate can still commit after rollback.
+        CHECK(cache.UnregisterStandaloneTexture(st.textureGuid));
+        CHECK(cache.BeginStandaloneBatch().IsOk());
+        CHECK(cache.PrepareStandaloneTexture(st).IsOk());
+        CHECK(cache.CommitCandidateSwap(candCol.Value()).Code() == ErrorCode::DuplicateKey);
+        CHECK(cache.CurrentMapEpoch() == epochBefore);
+        cache.RollbackStandaloneBatch();
+        CHECK(cache.BeginStandaloneBatch().IsOk());
+        auto independent = st;
+        independent.textureGuid = UINT64_C(0x00810000000000ab);
+        CHECK(cache.PrepareStandaloneTexture(independent).IsOk());
+        CHECK(cache.CommitCandidateSwap(candCol.Value()).IsOk());
+        const auto atlasEpoch = cache.CurrentPageVisualEpoch();
+        cache.CommitStandaloneBatch();
+        const auto committed = cache.ResolveImageRef(SpriteImageRef::MakeTexture(independent.textureGuid));
+        CHECK(committed.IsReady() && committed.source.pageVisualEpoch > atlasEpoch);
+        CHECK(cache.ResolveImageRef(SpriteImageRef::MakeSprite(st.textureGuid)).source.texture == MakeTexHandle(813u));
+        independent.textureGuid = UINT64_C(0x8903);
+        CHECK(cache.BeginStandaloneBatch().IsOk());
+        CHECK(cache.PrepareStandaloneTexture(independent).Code() == ErrorCode::DuplicateKey);
     }
 }
 
@@ -1474,6 +1766,44 @@ void TestP09BinaryInterop(const char* nsm1Path, const char* nat2Path, AllocatorC
         CHECK(ExtractSpriteGeometry(lOut.source, Transform2D::Identity(), st, budget, alloc, geom).IsOk());
         CHECK(geom.path == SpriteGeometryPath::IndexedMesh20B);
         CHECK(geom.vertices.Size() == 6u && geom.indices.Size() == 12u);
+
+        // Reuse the cooked, non-convex contour, including remapping and chunk boundaries.
+        CountingHeapAllocator heap;
+        {
+            SpriteExtractionScratch scratch;
+            SpriteFramePlan plan{};
+            ViewportExtractionDesc vp{};
+            SpriteDrawRequest request{};
+            request.image = SpriteImageRef::MakeSprite(UINT64_C(0x0050000000000006));
+            request.style = st;
+            request.style.pipeline = MakePipeHandle(1u);
+            request.style.sampler = MakeSamplerHandle(1u);
+            request.sourceOrder = SourceOrderKey{1u, 0u, 0u};
+            auto extract = [&]() {
+                return scratch.ExtractViewport(cache, vp, {}, Span<const SpriteDrawRequest>(&request, 1u), {},
+                                               heap.Context(), plan);
+            };
+            CHECK(extract().IsOk());
+            CHECK(plan.meshVertices.Size() == 6u && plan.meshIndices16.Size() == 12u);
+            vp.maxVerticesPerSegment = 3u;
+            vp.maxIndicesPerSegment = 3u;
+            CHECK(extract().IsOk());
+            CHECK(extract().IsOk());
+            const size_t warm = heap.Calls();
+            const size_t held = heap.LiveBytes();
+            const float start = plan.meshVertices.IsEmpty() ? 0.0f : plan.meshVertices[0].x;
+            for (uint32_t i = 1u; i <= 64u; ++i) {
+                request.worldTransform = Transform2D::Translation(Vec2(static_cast<float>(i), 0.0f));
+                CHECK(extract().IsOk());
+                CHECK(plan.stats.totalVertices == 12u && plan.meshIndices16.Size() == 12u);
+                CHECK(plan.segments.Size() == 4u && !plan.meshVertices.IsEmpty() &&
+                      ApproxEq(plan.meshVertices[0].x, start + static_cast<float>(i)));
+            }
+            CHECK(warm == heap.Calls() && held == heap.LiveBytes());
+            std::printf("P14 baked contour warm=%zu steady64=%zu live=%zu peak=%zu\n", warm, heap.Calls() - warm,
+                        held, heap.PeakBytes());
+        }
+        CHECK(heap.LiveBytes() == 0u && heap.LiveAllocs() == 0u && heap.InvalidFrees() == 0u);
     }
 }
 
@@ -1484,6 +1814,7 @@ int main(int argc, char** argv) {
     {
         const AllocatorContext alloc = heap.Context();
         TestWholeTextureCompatibility(alloc);
+        TestStandaloneBatch(heap);
         TestNat2AndNsm1Format(alloc);
         TestV05ExactMathAndRepack(alloc);
         TestLateBindingAndCrossPageFallback(alloc);

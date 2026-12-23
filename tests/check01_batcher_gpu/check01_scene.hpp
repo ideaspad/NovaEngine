@@ -112,6 +112,15 @@ public:
     }
     Result<void> DestroyBuffer(rhi::BufferHandle handle) override { return m_target.DestroyBuffer(handle); }
     Result<void> DestroyTexture(rhi::TextureHandle handle) override { return m_target.DestroyTexture(handle); }
+    Result<void> RetireTexture(rhi::TextureHandle texture, rhi::TextureViewHandle view) override {
+        return m_target.RetireTexture(texture, view);
+    }
+    Result<void> RetireOffscreenTexture(rhi::TextureHandle texture, rhi::TextureViewHandle view) override {
+        return m_target.RetireOffscreenTexture(texture, view);
+    }
+    rhi::TextureRetirementStats TextureRetirements() const noexcept override {
+        return m_target.TextureRetirements();
+    }
     Result<void> DestroyTextureView(rhi::TextureViewHandle handle) override {
         return m_target.DestroyTextureView(handle);
     }

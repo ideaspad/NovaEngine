@@ -118,6 +118,15 @@ public:
     [[nodiscard]] Result<void> RegisterStandaloneTexture(const StandaloneTextureDesc& desc) noexcept;
     bool UnregisterStandaloneTexture(uint64_t textureGuid, uint32_t variant = 0u) noexcept;
 
+    // Owner thread only. Stage borrowed handles independently of atlas candidates.
+    // Readers keep seeing the old table until the allocation-free commit. A failed
+    // prepare aborts the batch. Removing an absent binding is a successful no-op.
+    [[nodiscard]] Result<void> BeginStandaloneBatch() noexcept;
+    [[nodiscard]] Result<void> PrepareStandaloneTexture(const StandaloneTextureDesc& desc) noexcept;
+    [[nodiscard]] Result<void> PrepareStandaloneRemoval(uint64_t textureGuid, uint32_t variant = 0u) noexcept;
+    void CommitStandaloneBatch() noexcept;
+    void RollbackStandaloneBatch() noexcept;
+
     // Commits a fully ready atlas directly (initial bind or synchronous setup).
     // pageTextures must have size == atlas.pageCount (or empty if all rows are transparent).
     [[nodiscard]] Result<uint64_t> CommitAtlasDirect(BoundSpriteAtlas&& atlas, uint64_t contentVersion,
@@ -258,7 +267,12 @@ private:
     };
 
     [[nodiscard]] const StandaloneRecord* FindStandalone(uint64_t guid, uint32_t variant) const noexcept;
-    [[nodiscard]] StandaloneRecord* FindStandaloneMut(uint64_t guid, uint32_t variant) noexcept;
+    [[nodiscard]] static size_t StandaloneIndex(const Array<StandaloneRecord>& rows, uint64_t guid,
+                                                uint32_t variant) noexcept;
+    [[nodiscard]] bool ConflictsWithStandalone(uint64_t guid, uint32_t variant) const noexcept;
+    [[nodiscard]] Result<void> SetStandalone(Array<StandaloneRecord>& rows,
+                                             const StandaloneTextureDesc& desc) noexcept;
+    static bool RemoveStandalone(Array<StandaloneRecord>& rows, uint64_t guid, uint32_t variant) noexcept;
     [[nodiscard]] const CommittedAtlasRecord* FindCommittedBySprite(uint64_t spriteGuid, uint32_t variant,
                                                                     const BoundSpriteEntry** outEntry) const noexcept;
     [[nodiscard]] const CandidateAtlasRecord* FindCandidateById(uint64_t candidateId) const noexcept;
@@ -272,6 +286,7 @@ private:
 
     AllocatorContext m_allocator{};
     bool m_initialized = false;
+    bool m_stagingStandalone = false;
     uint64_t m_deviceEpoch = 1u;
     uint64_t m_mapEpoch = 0u;
     uint64_t m_pageVisualEpoch = 0u;
@@ -281,6 +296,7 @@ private:
     uint32_t m_failedCandidatesRolledBack = 0u;
 
     Array<StandaloneRecord> m_standalone;
+    Array<StandaloneRecord> m_stagedStandalone;
     Array<CommittedAtlasRecord> m_committedAtlases;
     Array<CandidateAtlasRecord> m_candidates;
     Array<CoalescedPageRequest> m_coalescedPages;

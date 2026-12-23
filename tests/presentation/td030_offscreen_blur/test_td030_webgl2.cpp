@@ -158,8 +158,11 @@ class WebGL2Readback final : public IReadbackProvider {
 public:
     explicit WebGL2Readback(WebGL2Device& dev) noexcept : m_dev(dev) {}
     Result<void> ReadTextureRGBA8(TextureHandle texture, uint32_t, uint32_t, Span<uint8_t> outRgba) noexcept override {
+        lastRead = texture;
         return m_dev.ReadTextureRGBA8TopLeft(texture, 0u, outRgba);
     }
+
+    TextureHandle lastRead{};
 
 private:
     WebGL2Device& m_dev;
@@ -218,6 +221,87 @@ size_t CountMagentaBannerPx(const uint8_t* img, uint32_t w, uint32_t h) noexcept
     return hits;
 }
 
+// Exercise a borrowed image and both backpressure paths on the real WebGL2
+// device. Run outside the measured burst. Only fence polling is delayed.
+bool CheckAttachmentRetry(Runtime2DApp& app, WebGL2Device& dev, WebGL2Readback& rb, uint32_t target,
+                          const char*& stage, uint32_t& checks) noexcept {
+    stage = "borrow_previous";
+    if (!ReadbackRuntimeOffscreenTargetRGBA8(app, target, {gOddBuf, kOddBytes})) return false;
+    const auto previous = rb.lastRead;
+    const auto borrowed = dev.CreateTextureView(previous, {});
+    if (!borrowed) return false;
+    OffscreenCameraConfig camera{};
+    camera.kindMask = 1u << 31u;
+    camera.clearColor = ColorF{1, 0, 0, 1};
+    if (!SetRuntimeOffscreenTargetCamera(app, target, camera) || !app.RenderFrame() ||
+        !ReadbackRuntimeOffscreenTargetRGBA8(app, target, {gOddBuf, kOddBytes})) return false;
+    const auto current = rb.lastRead;
+    if (current == previous || CountNonColorPx(gOddBuf, kOddBytes, 255u, 0u, 0u) != 0u) return false;
+    ++checks;
+
+    stage = "deletion_queue_full";
+    if (!app.RenderFrame()) return false;
+    dev.SimulateNextFenceTimeoutsForTest(64u);
+    const auto token = dev.LastSubmittedToken();
+    if (dev.IsComplete(token)) return false;
+    for (size_t i = dev.PendingDeferredCount(); i < 256u; ++i) {
+        const auto view = dev.CreateTextureView(current, {});
+        if (!view || !dev.DestroyTextureView(view.Value())) return false;
+    }
+    if (dev.PendingDeferredCount() != 256u || dev.IsComplete(token)) return false;
+    ++checks;
+
+    // Exhaust view records to fail the initial attachment clear before submit.
+    // Unlike a failed native fence, this leaves the GL device operational.
+    stage = "init_view_exhaustion";
+    TextureViewHandle holds[DeviceBase::kDefaultResourceTableBudget]{};
+    size_t count = 0u;
+    while (count < DeviceBase::kDefaultResourceTableBudget) {
+        const auto view = dev.CreateTextureView(current, {});
+        if (!view) {
+            if (view.Code() != ErrorCode::OutOfCapacity) return false;
+            break;
+        }
+        holds[count++] = view.Value();
+    }
+    if (!count || dev.LiveTextureViewCount() != DeviceBase::kDefaultResourceTableBudget) return false;
+    const auto version = QueryRuntimeOffscreenTargetStatus(app, target);
+    const auto frame = app.PresentFrameId();
+    const auto textures = dev.LiveTextureCount();
+    const auto pending = dev.TextureRetirements().pendingTextures;
+    const auto reject = [&]() {
+        const auto denied = CreateRuntimeOffscreenTarget(app, kOddW, kOddH);
+        return denied.Code() == ErrorCode::OutOfCapacity && dev.LastSubmittedToken().value == token.value &&
+               dev.LiveTextureCount() == textures && app.PresentFrameId() == frame &&
+               dev.TextureRetirements().pendingTextures == pending + 1u && dev.GetTextureDesc(previous).IsOk();
+    };
+    if (!version || !reject() || dev.DestroyTextureView(borrowed.Value()).Code() != ErrorCode::OutOfCapacity ||
+        dev.IsComplete(token)) return false;
+    ++checks;
+    stage = "pinned_creation_retry";
+    if (!dev.WaitIdle()) return false;
+    while (count) {
+        if (!dev.DestroyTextureView(holds[--count])) return false;
+    }
+    if (!reject() || !dev.DestroyTextureView(borrowed.Value())) return false;
+    dev.Poll();
+    dev.CollectGarbage();
+    if (dev.TextureRetirements().pendingTextures != pending || dev.GetTextureDesc(previous).IsOk()) return false;
+    ++checks;
+
+    stage = "same_size_reinitialized";
+    const auto added = CreateRuntimeOffscreenTarget(app, kOddW, kOddH);
+    if (!added || !ReadbackRuntimeOffscreenTargetRGBA8(app, added.Value(), {gWorldCap, kOddBytes}) ||
+        rb.lastRead == current || rb.lastRead == previous || dev.LiveTextureCount() != textures ||
+        CountNonColorPx(gWorldCap, kOddBytes, 26u, 56u, 92u) != 0u) return false;
+    const auto after = QueryRuntimeOffscreenTargetStatus(app, target);
+    if (!after || after.Value().contentVersion != version.Value().contentVersion ||
+        !ReadbackRuntimeOffscreenTargetRGBA8(app, target, {gWorldCap, kOddBytes}) || rb.lastRead != current ||
+        CountDiffPx(gOddBuf, gWorldCap, kOddBytes) != 0u || app.PresentFrameId() != frame) return false;
+    ++checks;
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -246,6 +330,7 @@ const char* nova_td030_webgl2_run() {
     uint32_t closedPhysPasses = 0u;
     uint32_t steadyWaitIdle = 0u;
     uint32_t glErr = 0u;
+    uint32_t retryChecks = 0u;
     double perfAvgMs = 0.0;
     uint32_t errCode = 0u;
     uint32_t errPos = 0u;
@@ -353,6 +438,23 @@ const char* nova_td030_webgl2_run() {
                  ReadbackRuntimeOffscreenTargetRGBA8(app, rtB, Span<uint8_t>(gRtB1, kRtBytes)).IsOk() &&
                  ReadbackRuntimeOffscreenTargetRGBA8(app, rtOdd, Span<uint8_t>(gOddBuf, kOddBytes)).IsOk();
 
+            if (ok) {
+                stage = "offscreen_preserve_published_pixels";
+                const auto priorA = QueryRuntimeOffscreenTargetStatus(app, rtA);
+                const uint64_t presented = app.PresentFrameId();
+                OffscreenCameraConfig rejected = camA;
+                rejected.clearColor = ColorF{1.0f, 0.0f, 0.0f, 1.0f};
+                rejected.position = Vec2(900.0f, 900.0f);
+                app.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::FailSecondSegmentPreSubmit);
+                ok = SetRuntimeOffscreenTargetCamera(app, rtA, rejected).IsOk() && app.RenderFrame().IsErr();
+                app.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::None);
+                app.ClearLastError();
+                const auto after = QueryRuntimeOffscreenTargetStatus(app, rtA);
+                ok = ok && app.PresentFrameId() == presented && priorA.IsOk() && after.IsOk() &&
+                     priorA.Value().contentVersion == after.Value().contentVersion &&
+                     ReadbackRuntimeOffscreenTargetRGBA8(app, rtA, Span<uint8_t>(gRtA2, kRtBytes)).IsOk() &&
+                     CountDiffPx(gRtA1, gRtA2, kRtBytes) == 0u;
+            }
             if (ok) {
                 stage = "offscreen_move_camA";
                 oddNonClear = CountNonColorPx(gOddBuf, kOddBytes, 20u, 10u, 26u);
@@ -515,6 +617,7 @@ const char* nova_td030_webgl2_run() {
             }
         }
 
+        if (ok) ok = CheckAttachmentRetry(app, *dev, rb, rtOdd, stage, retryChecks);
         glErr = dev->PollGlError();
         if (glErr != 0u) {
             ok = false;
@@ -531,10 +634,10 @@ const char* nova_td030_webgl2_run() {
     snprintf(gReport, sizeof(gReport),
              "%s stage=%s err=%u@%u(%s) diffRtA=%zu diffRtB=%zu oddNonClear=%zu sharpEdge=%" PRIu64 " blurEdge=%" PRIu64
              " diffSharpBlur=%zu diffAfterClose=%zu blurPhys=%u closedPhys=%u worldMagenta=%zu fullMagenta=%zu"
-             " diffWorldFull=%zu diffMainFull=%zu steadyWaitIdle=%u glErr=%u avgMs=%.3f leaks=%zu",
+             " diffWorldFull=%zu diffMainFull=%zu steadyWaitIdle=%u glErr=%u avgMs=%.3f leaks=%zu attachmentRetry=%u",
              ok ? "PASS" : "FAIL", stage, errCode, errPos, errMsg, diffRtA, diffRtB, oddNonClear, sharpEdge, blurEdge,
              diffSharpBlur, diffAfterClose, blurPhysPasses, closedPhysPasses, worldCapMagenta, fullCapMagenta,
-             diffWorldVsFull, diffMainVsFull, steadyWaitIdle, glErr, perfAvgMs, leakBytes);
+             diffWorldVsFull, diffMainVsFull, steadyWaitIdle, glErr, perfAvgMs, leakBytes, retryChecks);
     return gReport;
 }
 

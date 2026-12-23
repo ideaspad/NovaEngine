@@ -240,7 +240,7 @@ public:
             return valid;
         }
         if (frozenClassDb != nullptr) {
-            return ValidateStateSchemaAgainstClassDB(*frozenClassDb, m_schema, &diagnostic);
+            return BindStateSchemaToClassDB(*frozenClassDb, m_schema, &diagnostic);
         }
         return {};
     }

@@ -8,6 +8,7 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <android/native_window.h>
 #endif
+#include <math.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -396,6 +397,31 @@ struct Chain {
     VkExtent2D extent{};
     Format format{};
 };
+struct LiveVfxTarget {
+    VulkanVfxDesc desc{};
+    VkFramebuffer framebuffer{};
+    bool retiring = false;
+    bool queued = false;
+    VkDescriptorPool pool{};
+    VkDescriptorSet set{};
+    VkBuffer history{};
+    VmaAllocation memory{};
+    u32 page = 0;
+    u32 lastStep = UINT32_MAX;
+};
+struct LiveVfxShared {
+    VkDescriptorSetLayout binding{};
+    VkPipelineLayout layout{};
+    VkDescriptorPool pool{};
+    VkDescriptorSet set{};
+    VkRenderPass pass{};
+    VkPipeline simulate{};
+    VkPipeline draw{};
+    VkPipeline historySimulate{};
+    VkPipeline historyDraw{};
+    VkBuffer transforms{};
+    VmaAllocation memory{};
+};
 struct Object {
     ResourceKind kind{};
     u64 raw = 0;
@@ -403,6 +429,7 @@ struct Object {
     VkBuffer buffer{};
     VkImage image{};
     VkImageView view{};
+    LiveVfxTarget* burst = nullptr;
     VkShaderModule shader{};
     VkSampler sampler{};
     VkDescriptorSetLayout layout{};
@@ -512,7 +539,19 @@ struct VulkanDevice::Impl {
     bool failAllocation = false;
     bool omitDependency = false;
     BufferSyncTracker bufferSync{};
+    LiveVfxShared vfx{};
+#if defined(NOVA_LIVE_VFX_PROBE)
+    bool rejectHistory = false;
+#endif
+    bool retryVfxRetire = false;
     Object objects[512]{};
+
+    Result<void> InitVfx();
+    Result<void> PrepareHistory(LiveVfxTarget&);
+    Result<void> CreateVfxStorage(VkDeviceSize, VkBuffer&, VmaAllocation&, VkDescriptorPool&, VkDescriptorSet&);
+    void DropVfx();
+    void ReapVfx();
+    Object* FindVfx(u64 instance, u32 generation);
 
     [[nodiscard]] SwapchainSyncMode SyncMode() const noexcept {
         if (!enhanced) {
@@ -575,6 +614,15 @@ struct VulkanDevice::Impl {
         log.memoryBlocks = stats.total.statistics.blockCount;
     }
     void Release(Object& o) {
+        if (o.burst) {
+            vkDestroyDescriptorPool(device, o.burst->pool, nullptr);
+            if (o.burst->history) {
+                vmaDestroyBuffer(allocator, o.burst->history, o.burst->memory);
+            }
+            vkDestroyFramebuffer(device, o.burst->framebuffer, nullptr);
+            o.burst->~LiveVfxTarget();
+            owner.m_allocator.DeallocateRaw(o.burst, sizeof(LiveVfxTarget), alignof(LiveVfxTarget));
+        }
         if (o.pipeline) {
             bool shared = false;
             for (auto& other : objects) {
@@ -798,6 +846,7 @@ VulkanDevice::~VulkanDevice() {
                 }
             }
         }
+        p.DropVfx();
         p.Drop(p.chain);
         p.DropRetired();
         for (auto& frame : p.frames) {
@@ -841,6 +890,20 @@ Result<void> VulkanDevice::Open(void* window, ISurface& surface, VulkanDiagnosti
     m_initialized = result.IsOk();
     if (m_initialized) {
         m_impl->retire.BeginDeviceGeneration(m_epoch, m_impl->SyncMode());
+        // Preserve the chosen adapter's opaque Vulkan driver version verbatim.
+        // The diagnostics object is caller-owned and may be reused on recovery.
+        const auto& startup = diagnostics.startup;
+        if (startup.selected < startup.examined && startup.selected < vulkan::Startup::kMaxAdapters) {
+            const auto& adapter = startup.adapters[startup.selected];
+            if (adapter.vendorId && adapter.deviceId && adapter.driverVersion) {
+                const int length = snprintf(m_driverVersion, sizeof(m_driverVersion), "%u",
+                                            static_cast<unsigned>(adapter.driverVersion));
+                if (length > 0 && static_cast<size_t>(length) < sizeof(m_driverVersion)) {
+                    m_shaderIdentity = {adapter.vendorId, adapter.deviceId,
+                                        StringView(m_driverVersion, static_cast<size_t>(length))};
+                }
+            }
+        }
     }
     return result;
 }
@@ -866,11 +929,13 @@ template <class H, class Build> Result<H> VulkanDevice::Materialize(ResourceKind
                 return result;
             }
             m_impl->Release(o);
-            (void)DestroyResource(kind, raw);
+            // MarkDeviceLost synchronously clears Vulkan's handle tables.
+            // Otherwise the new slot never escaped or reached the GPU queue.
+            if (!IsLost()) DiscardUnpublished(result.Value());
             return Result<H>::Failure(created.GetError());
         }
     }
-    (void)DestroyResource(kind, raw);
+    DiscardUnpublished(result.Value());
     return Fail<H>("native object capacity", ErrorCode::OutOfCapacity);
 }
 void VulkanDevice::OnBackendDestroy(ResourceKind kind, u64 raw, u64) noexcept {
@@ -1115,6 +1180,10 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
             }
         }
     }
+    r = ValidateDirectBufferWrite(buffer, offset, bytes.Size());
+    if (r.IsErr()) {
+        return r;
+    }
     memcpy(static_cast<u8*>(a.pMappedData) + offset, bytes.Data(), bytes.Size());
     VkMemoryPropertyFlags flags{};
     vmaGetAllocationMemoryProperties(p.allocator, o->allocation, &flags);
@@ -1129,9 +1198,7 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
     if (r.IsOk()) {
         // Track committed direct host write in DeviceBase ONLY after the flush
         // succeeds so failed writes never pollute writtenRanges (TD-015).
-        r = ValidateAndTrackDirectBufferWrite(buffer, offset, bytes.Size());
-    }
-    if (r.IsOk()) {
+        CommitDirectBufferWrite(buffer, offset, bytes.Size());
         const bool keepGpuState = p.bufferSync.HasActiveInFlight(buffer.value, o->overflowSubmit, m_completedValue) ||
                                   AnyAccess(o->state.access & AllWriteAccess());
         if (keepGpuState) {
@@ -1711,6 +1778,8 @@ Result<SubmissionToken> VulkanDevice::Submit(const CommandBuffer& commands) {
     p.TrackSubmittedBuffers(commands, candidate.value);
     return Result<SubmissionToken>::Success(PublishSubmission(commands, candidate));
 }
+#include "vulkan_vfx.inc"
+
 void VulkanDevice::Poll() noexcept {
     if (!m_initialized || IsLost() || !m_impl) {
         return;
@@ -1748,6 +1817,7 @@ void VulkanDevice::Poll() noexcept {
         }
         (void)m_impl->ReapRetired(false);
         CollectGarbage();
+        m_impl->ReapVfx();
         return;
     }
     u64 value = 0;
@@ -1756,6 +1826,7 @@ void VulkanDevice::Poll() noexcept {
         m_impl->PruneBufferSync();
         (void)m_impl->ReapRetired(false);
         CollectGarbage();
+        m_impl->ReapVfx();
     }
 }
 Result<void> VulkanDevice::WaitIdle() {

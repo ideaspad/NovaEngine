@@ -8,6 +8,10 @@ import runpy
 import shutil
 from typing import Any
 
+from .spine_admission import (
+    WEB_SPINE_LIBRARIES, admitted_checkout, check_web_spine_cache, web_spine_receipt,
+)
+
 
 FORBIDDEN_WEB_MAP_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\bFT_Init_FreeType\b|\bFT_New_Face\b|\bFT_Load_Glyph\b", "FreeType symbol"),
@@ -55,6 +59,7 @@ def audit_web_runtime2d_linker_map(
     enable_dascript: bool = True,
     web_script_profile: str = "interpreter",
     forbid_legacy_probe: bool = True,
+    official_spine: bool = False,
 ) -> dict[str, Any]:
     """Audit Web runtime-2d linker map for forbidden dependencies and zero compiler frontend in nano-aot."""
     if not map_path.is_file():
@@ -78,6 +83,14 @@ def audit_web_runtime2d_linker_map(
         "libnova_runtime_2d.a", "libnova_rhi_webgl2.a", "libnova_ui.a",
         "libnova_kernel.a", "libnova_input.a", "libnova_localization.a",
     ]
+    # lld identifies an extracted archive member as path/lib.a(member.o):(...).
+    # A bare archive name can also occur in a directory or a discarded option.
+    for library in WEB_SPINE_LIBRARIES:
+        member = re.search(r"(?:^|[\\/\s])" + re.escape(library) + r"\([^()\r\n]+\.o\):", map_text)
+        if official_spine and not member:
+            raise RuntimeError(f"Web Spine linker map missing extracted member: {library}")
+        if not official_spine and library in map_text:
+            raise RuntimeError(f"Unexpected Web Spine library while disabled: {library}")
     compiler_hits: dict[str, int] = {}
     if web_script_profile == "nano-aot":
         for bad_lib in FORBIDDEN_NANO_AOT_LIBRARIES:
@@ -227,8 +240,15 @@ def compile_runtime2d_game(
     enable_dascript: bool = True,
     web_script_profile: str = "interpreter",
     aot_script_bytes: bytes | None = None,
+    spine_vendor_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Compile the generic engine/runtime_2d WebGL2 + RmlUi (+ interpreter or Nano AOT daScript) WASM shell."""
+    official = template_vars.get("PRESENTATION_SPINE_OFFICIAL") == "1"
+    if ((template_vars.get("PRESENTATION_SPINE_REQUIRED") == "1" and not official)
+            or (official and template_vars.get("PRESENTATION_SPINE_ENABLED") != "1")):
+        raise ValueError("Web Spine declaration contradicts official admission")
+    vendor = admitted_checkout(spine_vendor_dir, required=official)
+
     def tool(name: str) -> str:
         exe = shutil.which(name, path=env["PATH"])
         if not exe:
@@ -276,6 +296,8 @@ def compile_runtime2d_game(
         f"-DNOVA_ENGINE_ROOT={repo_root.as_posix()}",
         f"-DNOVA_BUILD_PROFILE={build_profile}",
         f"-DNOVA_WEB_SCRIPT_PROFILE={web_script_profile}",
+        f"-DNOVA_ENABLE_SPINE:BOOL={'ON' if vendor else 'OFF'}",
+        f"-DNOVA_SPINE_VENDOR_DIR:PATH={vendor.as_posix() if vendor else ''}",
         f"-DNOVA_RUNTIME_2D_ENABLE_DASCRIPT={'ON' if (enable_dascript and web_script_profile == 'interpreter') else 'OFF'}",
         f"-DRMLUI_SOURCE_DIR={dep_paths['rmlui'].as_posix()}",
     ]
@@ -304,12 +326,16 @@ def compile_runtime2d_game(
         logs.append(text)
         if rc:
             raise RuntimeError(text[-4000:])
+        check_web_spine_cache(build, vendor)
+        if vendor and admitted_checkout(spine_vendor_dir, required=True) != vendor:
+            raise ValueError("Spine checkout changed during Web build")
 
     map_audit = audit_web_runtime2d_linker_map(
         build / "nova_web_runtime2d.map",
         is_release=is_release,
         enable_dascript=enable_dascript,
         web_script_profile=web_script_profile,
+        official_spine=official,
     )
 
     glue = build / "nova_web_runtime2d.js"
@@ -344,6 +370,8 @@ def compile_runtime2d_game(
         "wasmBytes": len(wasm_bytes),
         "glueBytes": len(glue_bytes),
     }
+    if vendor:
+        meta["spineVendor"] = web_spine_receipt(wasm_sha)
     if aot_info is not None:
         meta["aotCodegen"] = {
             "generatedHBytes": aot_info["generatedHBytes"],
@@ -394,6 +422,8 @@ require('./nova_web_runtime2d.js')({ wasmBinary: wasmBytes }).then(m => {
     '_nova_r2d_last_error',
     '_nova_r2d_register_project_png',
     '_nova_r2d_submit_level_read',
+    '_nova_r2d_text_state',
+    '_nova_r2d_text_edit',
   ];
   for (const sym of requiredExports) {
     if (typeof m[sym] !== 'function') {

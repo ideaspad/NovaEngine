@@ -127,6 +127,12 @@ public:
                                           size_t maxSlots = kDefaultMaterialPipelineSlots) noexcept;
     void Reset() noexcept;
 
+    // Stage an independent index including manual and stale entries. Entries
+    // only reference pipelines, their lifetime belongs to the runtime or caller.
+    [[nodiscard]] Result<void> StageFrom(const MaterialPipelineRegistry& active) noexcept;
+    // Requires successful staging. Keep the active registry's address stable.
+    void CommitStaged(MaterialPipelineRegistry&& staged) noexcept;
+
     [[nodiscard]] Result<void> RegisterOrUpdate(
         const MaterialPipelineDesc& desc, const ExpectedMaterialLayout* expectedLayout = nullptr) noexcept;
     [[nodiscard]] Result<void> Unregister(uint32_t materialSlotId) noexcept;
@@ -171,6 +177,10 @@ struct AppLifecycleCallbacks {
 
 [[nodiscard]] Result<void> BindAppMaterialRegistry(const void* appKey,
                                                    MaterialPipelineRegistry* registry) noexcept;
+// Reserve both keys before publishing either. Existing lifecycle callbacks
+// remain installed. As with the other binding calls, use on the runtime thread.
+[[nodiscard]] Result<void> BindAppMaterialRegistryPair(const void* appKey, const void* rendererKey,
+                                                       MaterialPipelineRegistry& registry) noexcept;
 [[nodiscard]] Result<void> SetAppLifecycleCallbacks(const void* appKey,
                                                     const AppLifecycleCallbacks& callbacks) noexcept;
 void UnbindAppMaterialRegistry(const void* appKey) noexcept;

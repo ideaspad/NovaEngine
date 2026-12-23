@@ -4,9 +4,9 @@
 
 ## 1. 数据流与拦截优先级架构
 
-**现状**　[输入模块](../engine/input/input_router.cpp) 已有事件队列、坐标逆变换、命中回调、捕获、上下文、动作快照和两种回放。[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 初始化仍用固定作用域，未装配命中回调。窗口栈处理部分指针事件，`ClickPointer` 在窗口栈未消费时先为指针 1 合成鼠标按下和释放，再询问普通 HUD。一次 HUD 点击可能同时留下玩法边沿。[输入适配器](../engine/runtime_2d/input_system_2d.cpp) 只连接键鼠，默认填入移动、跳跃等映射，独立推进路由步号。`PumpAndStep` 的错误在运行时调用处被忽略，不能据此保证失败步重试一致。
+[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 在初始化时装配路由命中和指针回调。[输入适配器](../engine/runtime_2d/input_system_2d.cpp) 连接键盘、鼠标和触摸设备，按需连接手柄。[窗口和 HUD](../engine/runtime_2d/runtime_app_input.cpp) 先检查控件和模态屏障。程序化点击只在窗口未拦截且游戏未暂停时才向输入层合成一对按放事件。固定步候选和失败重试见[事务测试](../engine/runtime_2d/tests/test_input_transaction.cpp)。
 
-[Web 宿主](../templates/web/runtime2d_host.js.tmpl) 已将主键点击延至释放，仍用单个 `press`、8 CSS 像素阈值和 `hudTarget` 识别三个固定按钮，直接解释 P 键。[Web 桥](../templates/web/runtime2d_main.cpp.tmpl) 的 `hostUsLo` 只传微秒低 32 位，约 71 分 35 秒回绕，适配器会把较小时间钳到上次采样值。[Android 开发壳](../shells/android/java/com/novaengine/android/NovaActivity.java) 跟踪单个主触点。上述路径尚不能证明多指、长会话及任意调用方布局可用。
+[Web 宿主](../templates/web/runtime2d_host.js.tmpl) 保留物理键、指针身份和取消事件，将微秒拆成两个 32 位字。[Web 桥](../templates/web/runtime2d_main.cpp.tmpl) 还原时间并校验宿主与运行库身份。低字进位、真实长会话及各设备输入须分别验收。初始路由记录实际会话与世界身份。切换成功后重新发布作用域，销毁旧捕获和待投递输入。失败的切换保留旧输入。
 
 ### 14 实施决定
 
@@ -30,7 +30,13 @@
 | `HostEvent`、`RawEvent`、`RouteStamp` | 平台只交付值，主线程独占队列和路由状态。异线程回调经有界交接后才入队。记录目标步、版本、设备代次、来源、序号和相对微秒。跨线程不借用浏览器事件或 UI 对象。 |
 | `ActionDef`、`InputBinding` | 调用方定义稳定 ActionId、stableBindingId 和规范化控制码。加载成功复制定义，显示名称和 OS 键码不作动作身份。值类型沿用 Button、Axis1D、Axis2D、Pointer。 |
 | `InputContext`、`ContextToken` | 上下文归持有令牌的系统或窗口。令牌只移动，析构或显式弹栈释放，重复释放无副作用。 |
-| `ActionFrame` | 当前 `Step` 返回只读借用，有效至下一次成功发布或路由器销毁。跨步回放、恢复及异步诊断各自复制所需值，禁止保留借用指针。 |
+| `ActionFrame` | 当前 `Step` 返回只读借用，有效至下一次成功发布、切换世界或路由器销毁。跨步回放、恢复及异步诊断各自复制所需值，禁止保留借用指针。 |
+
+### 2.1 声明项目动作
+
+调用方在项目的 `runtime2d.actionMapJson` 指定资源。[项目构建器](../tools/project_builder/nova_builder/action_map.py) 根据动作类型、控件和上下文生成静态表，显式配置使用 `ExplicitRequired`。控制码、上下文、动作或绑定不合法时中止导出。更改表后须重建宿主和原生库或 WASM，旧包的脚本热换不会更新映射。触点按设备槽读取，鼠标滚轮用纵向轴，详见 [RFC-0019](rfc/0019-runtime-transactions.md)。
+
+直接装配时提供动作与绑定两张表。`ExplicitNoBindings` 只接受两张空表，保留通用路由。兼容策略 `LegacyDefaultFallback` 仅在两表都为空时填充默认键位。只给一张表始终拒绝。
 
 ## 3. 原始队列、处理器、交互状态机与防误触机制
 
@@ -47,6 +53,7 @@
 
 ### 3.3 上下文栈、Pointer Capture 与 Release Latch
 
+- 项目中的 `ui_modal` 分组由 `ProjectConfig.modalInputGroup` 标识，零表示未声明。普通状态在优先级 800 屏蔽这一组。独立模态屏障不占用普通上下文槽，只放行同组且控件未消费的键。未声明分组时全部拦截。优先级不低于 901 的适用过滤仍然生效，包括优先级 1000 的手动暂停。顶层模态变更时先撤销旧组的按住状态。固定步中发生的切换在提交或丢弃后生效，重试仍使用冻结的候选。输入焦点已消费的键不能再触发模态动作或普通玩法。
 - UI 文本焦点、模态屏障与显式系统白名单优先。动作上下文按优先级降序，同级后压入者先处理。沿用 PassThrough、ConsumeMatched、BlockLower。模态默认阻断下层，关闭时仍按住的键和非中性轴须先释放或归中，之后重新激活。
 - Down 时按设备代次与指针号锁定目标，并核对按钮。平台捕获保证继续接收事件，逻辑归属由路由器保持。滑出后仍送原目标，按钮越界即撤销点击资格，拖动可继续。匹配 Up 仅在同一有效对象内且未被其他手势占用时触发点击。次键释放不能完成主键捕获。
 - 系统取消、提前丢失捕获、失焦、进入后台、设备丢失、目标销毁、模态抢占或布局代次切换时，每个受影响捕获只发一次 Cancel，清理组合和缓冲并停止相关触觉反馈。后续重复取消、释放或同深度替换窗口均不得补发点击。
@@ -63,7 +70,7 @@
 
 [模块已有证据](../engine/input/evidence.md)覆盖分指捕获、手柄槽、组合轴和改键。下面定义交互判据，完整手势组合及宿主设备能力仍待验证。
 
-- Press、Release 按序处理。Chord 只组合相同玩家、作用域与有效上下文中的控件，最后一个必要按键按下才触发，按声明决定是否消费成员动作。Hold、Repeat、MultiTap 的起点、间隔和超时使用所属时钟，取消清空计数，OS 重复不推动计数。
+- Press、Release 按序处理。Chord 只组合相同玩家、作用域与有效上下文中的控件，最后一个必要按键按下才触发，按声明决定是否消费成员动作。Hold、Repeat、MultiTap 的起点、间隔和超时使用所属时钟，取消清空计数，OS 重复不推动计数。宿主只可将重复按下标为 repeat。释放必须到达路由，即使原始事件带有重复次数。Android 将 ACTION_MULTIPLE 留给系统处理，禁止把它当作按键释放。左右修饰键、主键区和小键盘按不同物理键上报。
 - 单指先保留 Tap 候选。以目标坐标系的起点和声明阈值判断 Drag、LongPress，任一胜出即撤销互斥候选。第二指加入同一互斥组后取消单击，用两点距离和方向判断 Pinch、Rotate，初距为零时等待有效样本。多指中途退出不回退成点击。独立区域可并发，虚拟摇杆由 UI 处理锚点和死区，输出标准 Axis2D。
 - 手柄重连使用新代次，触觉通道按宿主能力检查强度、时长与取消。缺能力显式返回不支持，触控或键鼠替代由调用方选择。运行期改键须等原设备释放，取消、超时、断连、冲突均保留旧表。冲突解决和必需返回动作由调用方确认。只更新运行期副本，遵循 [ADR-0016](adr/0016-drop-save.md)。
 
@@ -82,3 +89,9 @@
 | 键鼠、双指、组合键及手柄断连交错，按 30、60、120 Hz 分轮回放 | 固定相同目标步，对比玩家、动作边沿、量化值、UI 命令及世界状态，报告首个分歧。拒绝重号、串世界及同轮双重注入。 |
 
 按 [ADR-0024](adr/0024-four-platform-delivery.md)，Windows、Android、iOS 与 Web（桌面和移动浏览器以同一 Web 制品摘要分测）均为正式游戏交付与开发验证目标，须按各平台分别实测键鼠/手柄、真机软键盘、中文组合输入及多指触屏取消。依据 [ADR-0022](adr/0022-showcase-regression.md)，使用现有模块夹具和构建器合成输入检查引擎。没有调用方制品或原生宿主尚未重建/落地时保留正式集成与整局指标缺口。
+
+### Web 编辑键与文本焦点
+
+当前输入框接收 `deleteContentBackward`、`deleteContentForward`、`insertLineBreak` 和 `insertParagraph`。隐藏编辑节点随焦点代次更换。先核对两段代次及当前焦点，再按一次按下和释放投递。同一次浏览器编辑的 `beforeinput` 与 `input` 只生效一次。实体键盘已持有该键时不再合成按键。
+
+单行输入框由控件处理提交。多行输入框收到主回车或数字键盘回车后，只有消费事件的编辑器仍在前台且代次相同才补一个换行符。组合输入及 Ctrl、Alt、Meta 快捷键不补换行。见[迁移与重建](rfc/0019-runtime-transactions.md#web-输入框删除与换行)。

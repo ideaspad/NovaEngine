@@ -10,6 +10,16 @@
 #include "renderer2d.hpp"
 #include "ui.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 using namespace nova;
@@ -303,6 +313,85 @@ void TestGEOM01() noexcept {
 }
 
 // ---- GEOM-02: Scissor replace semantics, SetTransform + reset, HiDPI DPR, zero clip leak to world ----
+void TestContextViewport() noexcept {
+    constexpr const char* unit = "GEOM-02-viewport";
+    TestRhiFixture fx;
+    CHECK(unit, fx.Init());
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK(unit, ui.Initialize(cfg).IsOk());
+    const auto ctx = ui.CreateContext("viewport", 800, 480, 1.0f).Value();
+    const UiRectI safe{20, 60, 740, 390};
+    CHECK(unit, ui.SetContextViewport(ctx, 800, 480, 1.0f, safe).IsOk());
+    CHECK(unit, ui.UpdateViewportLayout(ctx).IsOk());
+    CHECK(unit, ui.CreateDataModel(ctx, "menu").IsOk());
+    CHECK(unit, ui.BindActionCallback(ctx, "menu", "select_btn", 101u).IsOk());
+    const char* menu =
+        "<rml><head><style>body{font-family:NovaCJK;font-size:14px;width:100%;height:100%;}"
+        "#pick{position:absolute;left:10px;top:10px;width:72px;height:28px;background-color:#445566;}"
+        "#clip{display:block;position:absolute;bottom:4px;right:4px;width:50px;height:34px;overflow:hidden;}"
+        "#content{display:block;width:120px;height:100px;background-color:#ffaa88;}"
+        "</style></head><body data-model='menu'>"
+        "<button id='pick' data-event-click='select_btn(1)'>按键</button>"
+        "<div id='clip'><div id='content'>Clipped Content 1234567890</div></div></body></rml>";
+    const auto doc = ui.LoadDocumentFromMemory(ctx, menu, "viewport.rml").Value();
+    const auto button = ui.FindElementById(ctx, doc, "pick").Value();
+    const auto clip = ui.FindElementById(ctx, doc, "clip").Value();
+    const auto layout = [&](int32_t x, int32_t y, int32_t right, int32_t bottom) {
+        CHECK(unit, ui.UpdateViewportLayout(ctx).IsOk());
+        const auto actual = ui.GetElementRect(button).Value();
+        const auto farEdge = ui.GetElementRect(clip).Value();
+        CHECK(unit, actual.x == x && actual.y == y);
+        CHECK(unit, farEdge.x + farEdge.width == right && farEdge.y + farEdge.height == bottom);
+        UiDomSnapshot snapshot{};
+        CHECK(unit, ui.CaptureDomSnapshot(ctx, doc, fx.allocator, snapshot).IsOk());
+        const auto* node = snapshot.FindById("pick");
+        CHECK(unit, snapshot.viewportWidth == 800 && snapshot.viewportHeight == 480);
+        CHECK(unit, node && node->hitRect.x == x && node->hitRect.y == y && node->clickable);
+        fx.g2d.BeginFrame();
+        CHECK(unit, ui.RenderContext(ctx).IsOk());
+        bool drawn = false;
+        bool clipped = false;
+        const auto draws = ui.LastFrameDraws();
+        for (size_t i = 0; i < draws.Size(); ++i) {
+            const auto& draw = draws[i];
+            if (draw.translationX == static_cast<float>(x) && draw.translationY == static_cast<float>(y))
+                drawn = true;
+            if (draw.scissorEnabled && draw.scissorRect.x == right - 50 && draw.scissorRect.y == bottom - 34 &&
+                draw.scissorRect.width == 50u && draw.scissorRect.height == 34u)
+                clipped = true;
+        }
+        CHECK(unit, drawn);
+        CHECK(unit, clipped);
+        CHECK(unit, fx.g2d.ClipStackDepth() == 0u);
+        ui.NotifyFrameSubmitted({});
+    };
+    layout(30, 70, 756, 446);
+    const auto settled = ui.GetContextStats(ctx).layoutVersion;
+    CHECK(unit, ui.SetContextViewport(ctx, 800, 480, 1.0f, safe).IsOk());
+    CHECK(unit, ui.UpdateViewportLayout(ctx).IsOk());
+    CHECK(unit, ui.GetContextStats(ctx).layoutVersion == settled);
+    CHECK(unit, ui.SetDispatchContext(ctx, 777u, 12u, 9001u).IsOk());
+    CHECK(unit, ui.BeginStep(ctx, 12u).IsOk());
+    CHECK(unit, ui.ProcessPointerClick(ctx, 15, 17, 11u).IsOk());
+    CHECK(unit, ui.PendingActionEvents(ctx).IsEmpty());
+    CHECK(unit, ui.ProcessPointerClick(ctx, 35, 75, 12u).Value());
+    CHECK(unit, ui.PendingActionEvents(ctx).Size() == 1u);
+    CHECK(unit, ui.SetContextViewport(ctx, 800, 480, 1.0f, UiRectI{80, 10, 740, 390}).IsErr());
+    CHECK(unit, ui.SetContextViewport(ctx, 800, 480, 1.0f, UiRectI{0, 0, 0, 1}).IsErr());
+    layout(30, 70, 756, 446);
+    CHECK(unit, ui.SetContextViewport(ctx, 800, 480, 1.0f, UiRectI{40, 40, 740, 390}).IsOk());
+    layout(50, 50, 776, 426);
+    CHECK(unit, ui.ResizeContext(ctx, 800, 480, 1.0f).IsOk());
+    layout(10, 10, 796, 476);
+    CHECK(unit, ui.SetContextViewport(ctx, 800, 480, 2.0f, safe).IsOk());
+    layout(30, 70, 756, 446);
+    ui.Shutdown();
+}
+
 void TestGEOM02() noexcept {
     const int failBefore = g_failures;
     TestRhiFixture fx;
@@ -813,6 +902,7 @@ void TestFONT06() noexcept {
     const UiElementHandle field = ui.FindElementById(ctx, doc, StringView("name_field")).Value();
     CHECK("FONT-06", ui.FocusElement(field).IsOk());
     CHECK("FONT-06", !ui.WantsTextInput(ctx)); // A focused div is not a native text field.
+    CHECK("FONT-06", ui.TextInputGeneration(ctx) == 0u);
 
     // Begin IME composition: preedit MUST stay strictly separate from committed value!
     CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("wanjia")).IsOk());
@@ -842,11 +932,15 @@ void TestFONT06() noexcept {
     CHECK("FONT-06", afterDarkTheme.committedValue.Equals(StringView("\xE7\x8E\xA9\xE5\xAE\xB6\xE4\xB8\x80")));
     CHECK("FONT-06", afterDarkTheme.focusedElementId.Equals(StringView("name_field")));
 
-    const auto editDoc = ui.LoadDocumentFromMemory(ctx, StringView(
-        "<rml><head><link type=\"text/rcss\" href=\"light.rcss\"/></head>"
-        "<body><input type=\"text\" id=\"editable\" style=\"width: 200px; height: 30px;\"/>"
-        "<input type=\"text\" readonly=\"readonly\" id=\"locked\"/>"
-        "<input type=\"checkbox\" id=\"toggle\"/></body></rml>"), StringView("edit.rml"));
+    const auto editDoc = ui.LoadDocumentFromMemory(
+        ctx,
+        StringView("<rml><head><link type=\"text/rcss\" href=\"light.rcss\"/></head>"
+                   "<body><input type=\"text\" id=\"editable\" style=\"width: 200px; height: 30px;\"/>"
+                   "<input type=\"text\" id=\"second\"/>"
+                   "<input type=\"text\" readonly=\"readonly\" id=\"locked\"/>"
+                   "<textarea id=\"notes\" style=\"width: 240px; height: 100px;\"></textarea>"
+                   "<input type=\"checkbox\" id=\"toggle\"/></body></rml>"),
+        StringView("edit.rml"));
     CHECK("FONT-06", editDoc.IsOk());
     CHECK("FONT-06", ui.UpdateContext(ctx).IsOk());
     float caretX = 0, caretY = 0, lineHeight = 0;
@@ -857,6 +951,8 @@ void TestFONT06() noexcept {
         CHECK("FONT-06", ui.QueryTextCaret(ctx, caretX, caretY, lineHeight) == ui.WantsTextInput(ctx));
     }
     CHECK("FONT-06", lineHeight > 0);
+    const uint64_t firstGeneration = ui.TextInputGeneration(ctx);
+    CHECK("FONT-06", firstGeneration != 0u);
     CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("ni")).IsOk());
     char tooLong[256];
     memset(tooLong, 'a', sizeof(tooLong));
@@ -872,8 +968,106 @@ void TestFONT06() noexcept {
     CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("\xE4\xBD\xA0")).IsOk());
     CHECK("FONT-06", ui.GetImeState(ctx).committedValue.Equals(StringView("A\xE4\xBD\xA0")));
 
+    // A malformed update must leave the pending composition retryable.
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("hao")).IsOk());
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("x\0y", 3u)).Code() == ErrorCode::InvalidArgument);
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("\xE4\xBD", 2u)).Code() == ErrorCode::InvalidArgument);
+    CHECK("FONT-06", ui.GetImeState(ctx).preeditText.Equals(StringView("hao")));
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("\xE5\xA5\xBD")).IsOk());
+    CHECK("FONT-06", ui.GetImeState(ctx).committedValue.Equals(StringView("A\xE4\xBD\xA0\xE5\xA5\xBD")));
+
+    // Composition belongs to the original control. Neither a late commit nor
+    // its retry may insert into the newly focused control.
+    const auto second = ui.FindElementById(ctx, editDoc.Value(), StringView("second"));
+    const auto locked = ui.FindElementById(ctx, editDoc.Value(), StringView("locked"));
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("old")).IsOk());
+    CHECK("FONT-06", ui.TextInputGeneration(ctx) == firstGeneration);
+    CHECK("FONT-06", second.IsOk() && ui.FocusElement(second.Value()).IsOk());
+    const uint64_t secondGeneration = ui.TextInputGeneration(ctx);
+    CHECK("FONT-06", secondGeneration != 0u && secondGeneration != firstGeneration);
+    CHECK("FONT-06", !ui.GetImeState(ctx).composing);
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("X")).IsErr());
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("X")).IsErr());
+    CHECK("FONT-06", ui.GetImeState(ctx).committedValue.IsEmpty());
+    CHECK("FONT-06", ui.ProcessTextInput(ctx, StringView("B")).IsOk());
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("new")).IsOk());
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("Y")).IsOk());
+    CHECK("FONT-06", ui.GetImeState(ctx).committedValue.Equals(StringView("BY")));
+    CHECK("FONT-06", ui.TextInputGeneration(ctx) == secondGeneration);
+    CHECK("FONT-06", locked.IsOk() && ui.FocusElement(locked.Value()).IsOk());
+    CHECK("FONT-06", ui.TextInputGeneration(ctx) == 0u);
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("blocked")).IsErr());
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("Z")).IsErr());
+    CHECK("FONT-06", ui.GetImeState(ctx).committedValue.IsEmpty());
+
+    // Returning to A creates another session. A second context with the same
+    // element ID must neither take over A's caret nor invalidate it on close.
+    const auto first = ui.FindElementById(ctx, editDoc.Value(), StringView("editable"));
+    CHECK("FONT-06", first.IsOk() && ui.FocusElement(first.Value()).IsOk());
+    const uint64_t returnedGeneration = ui.TextInputGeneration(ctx);
+    CHECK("FONT-06", returnedGeneration != 0u && returnedGeneration != firstGeneration &&
+                     returnedGeneration != secondGeneration);
+    CHECK("FONT-06", ui.QueryTextCaret(ctx, caretX, caretY, lineHeight));
+    uint64_t previousOther = 0u;
+    for (int reopen = 0; reopen < 2; ++reopen) {
+        const auto other = ui.CreateContext(StringView("other_ime"), 800, 600, 1.0f);
+        CHECK("FONT-06", other.IsOk());
+        if (other.IsErr()) break;
+        const auto otherCtx = other.Value();
+        const auto otherDoc = ui.LoadDocumentFromMemory(otherCtx, StringView(
+            "<rml><head><link type=\"text/rcss\" href=\"light.rcss\"/></head><body>"
+            "<input id=\"editable\" type=\"text\" style=\"position:absolute; left:400px; width:200px;\"/>"
+            "</body></rml>"), StringView("other_ime.rml"));
+        CHECK("FONT-06", otherDoc.IsOk() && ui.UpdateContext(otherCtx).IsOk());
+        if (otherDoc.IsErr()) break;
+        const auto otherField = ui.FindElementById(otherCtx, otherDoc.Value(), StringView("editable"));
+        CHECK("FONT-06", otherField.IsOk() && ui.FocusElement(otherField.Value()).IsOk());
+        const uint64_t otherGen = ui.TextInputGeneration(otherCtx);
+        CHECK("FONT-06", otherGen != 0u && otherGen != returnedGeneration && otherGen != previousOther);
+        previousOther = otherGen;
+        float x = 0, y = 0, h = 0;
+        CHECK("FONT-06", ui.QueryTextCaret(otherCtx, x, y, h) && x >= 400.0f);
+        CHECK("FONT-06", ui.QueryTextCaret(ctx, x, y, h) && x == caretX && y == caretY && h == lineHeight);
+        CHECK("FONT-06", ui.ProcessTextInput(ctx, StringView("C")).IsOk());
+        CHECK("FONT-06", ui.QueryTextCaret(ctx, x, y, h) && x > caretX && x < 400.0f);
+        caretX = x;
+        CHECK("FONT-06", ui.QueryTextCaret(otherCtx, x, y, h) && x >= 400.0f);
+        CHECK("FONT-06", ui.DestroyContext(otherCtx).IsOk());
+        CHECK("FONT-06", ui.TextInputGeneration(otherCtx) == 0u && !ui.QueryTextCaret(otherCtx, x, y, h));
+        CHECK("FONT-06", ui.TextInputGeneration(ctx) == returnedGeneration);
+        CHECK("FONT-06", ui.QueryTextCaret(ctx, x, y, h) && x == caretX);
+    }
+
+    // A single-line Enter submits without adding a newline. The same
+    // keys in a textarea must insert one LF on Down, never on Up.
+    const float singleX = caretX;
+    const float singleY = caretY;
+    CHECK("FONT-06", ui.ProcessKeyEvent(ctx, 13u, true).IsOk());
+    CHECK("FONT-06", ui.ProcessKeyEvent(ctx, 13u, false).IsOk());
+    CHECK("FONT-06", ui.QueryTextCaret(ctx, caretX, caretY, lineHeight) && caretX == singleX && caretY == singleY);
+    const auto notes = ui.FindElementById(ctx, editDoc.Value(), StringView("notes"));
+    CHECK("FONT-06", notes.IsOk() && ui.FocusElement(notes.Value()).IsOk());
+    CHECK("FONT-06", ui.ProcessTextInput(ctx, StringView("A")).IsOk());
+    CHECK("FONT-06", ui.QueryTextCaret(ctx, caretX, caretY, lineHeight));
+    const float initialY = caretY;
+    for (const uint32_t key : {13u, 136u}) {
+        CHECK("FONT-06", ui.ProcessKeyEvent(ctx, key, true).IsOk());
+        CHECK("FONT-06", ui.ProcessKeyEvent(ctx, key, false).IsOk());
+    }
+    CHECK("FONT-06", ui.QueryTextCaret(ctx, caretX, caretY, lineHeight) && caretY > initialY);
+    for (auto mod : {UiKeyModifier::Ctrl, UiKeyModifier::Alt, UiKeyModifier::Meta}) {
+        CHECK("FONT-06", ui.ProcessKeyEventWithModifiers(ctx, 13u, true, static_cast<uint32_t>(mod)).IsOk());
+        CHECK("FONT-06", ui.ProcessKeyEvent(ctx, 13u, false).IsOk());
+    }
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("ni")).IsOk());
+    CHECK("FONT-06", ui.ProcessKeyEvent(ctx, 13u, true).IsOk());
+    CHECK("FONT-06", ui.ProcessKeyEvent(ctx, 13u, false).IsOk());
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("B")).IsOk());
+    CHECK("FONT-06", ui.GetImeState(ctx).committedValue.Equals(StringView("A\n\nB")));
+
     ui.Shutdown();
     CHECK("FONT-06", !ui.WantsTextInput(ctx));
+    CHECK("FONT-06", ui.TextInputGeneration(ctx) == 0u);
     CHECK("FONT-06", !ui.QueryTextCaret(ctx, caretX, caretY, lineHeight));
     if (g_failures == failBefore) {
         ++g_passedUnits;
@@ -1515,6 +1709,295 @@ void TestG11Core() noexcept {
     }
 }
 
+// Exercise a complete shaped run. Transient host rejection must never turn
+// the temporary placeholder width into a persistent menu hit target.
+class RetryMenuRasterizer final : public IGlyphRasterizer {
+public:
+    DesktopGlyphRasterizer fallback;
+    bool reject = true;
+    uint32_t calls = 0;
+
+    bool SupportsTextRuns() const noexcept override { return true; }
+    GlyphRasterizerBackend BackendKind() const noexcept override { return fallback.BackendKind(); }
+    FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t size, uint16_t weight, float scale) const noexcept override {
+        return fallback.QueryFaceMetrics(family, size, weight, scale);
+    }
+    bool RasterizeGlyph(const GlyphRasterizeRequest& req, Span<uint8_t> pixels, RasterizedGlyphInfo& info) noexcept override {
+        if (req.runUtf8.IsEmpty()) return fallback.RasterizeGlyph(req, pixels, info);
+        ++calls;
+        info = {};
+        info.found = true;
+        if (reject || pixels.Size() < 200u * 12u) {
+            info.hostFailed = true;
+            return false;
+        }
+        info.advancePx = info.bitmapWidth = 200;
+        info.bitmapHeight = info.bearingY = 12;
+        memset(pixels.Data(), 255, 200u * 12u);
+        return true;
+    }
+};
+
+void TestMeasuredLabelEviction() noexcept {
+    const char* unit = "C15-LABEL-EVICTION";
+    TestRhiFixture fx;
+    CHECK(unit, fx.Init());
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    cfg.atlasConfig.pageWidth = 96u;
+    cfg.atlasConfig.pageHeight = 96u;
+    cfg.atlasConfig.maxPages = 1u;
+    CHECK(unit, ui.Initialize(cfg).IsOk());
+    const auto ctx = ui.CreateContext("labels", 640, 384).Value();
+    const char* rml = "<rml><head><style>body{font-family:NovaCJK;font-size:16px;}</style></head>"
+                      "<body><div id='label'>文</div></body></rml>";
+    const auto doc = ui.LoadDocumentFromMemory(ctx, rml, "labels.rml").Value();
+    const auto label = ui.FindElementById(ctx, doc, "label").Value();
+    // The first character is always cached. Width queries must not lock
+    // its page against replacement when the next labels need fresh ink.
+    const char* rows[] = {"文春夏秋冬东南西北", "文江河湖海风雨雷电", "文山林草木花鸟鱼虫",
+                          "文日月星辰天地玄黄", "文柴米油盐酱醋茶水", "文金银铜铁石玉沙土"};
+    auto* atlas = ui.GetAtlas();
+    rhi::TextureHandle firstPage{};
+    rhi::TextureViewHandle reader{};
+    bool returned = false;
+    for (unsigned lap = 0; lap < 2u; ++lap) {
+        for (const char* row : rows) {
+            ui.BeginFrame();
+            fx.g2d.BeginFrame();
+            CHECK(unit, ui.SetElementText(label, row).IsOk());
+            CHECK(unit, ui.UpdateContext(ctx).IsOk());
+            CHECK(unit, !atlas->GetPageInfo(0u).pinnedInFrame);
+            CHECK(unit, ui.RenderContext(ctx).IsOk());
+            CHECK(unit, !fx.g2d.Items().IsEmpty());
+            const auto sampled = atlas->GetPageInfo(0u);
+            CHECK(unit, sampled.pinnedInFrame && sampled.pendingReaders > 0u);
+            CHECK(unit, ui.FlushAtlasUploads().IsOk());
+            ui.NotifyFrameSubmitted({});
+            fx.device->CompleteAllSubmissions();
+            // Keep the renderer's view across page replacement. The old RGBA
+            // texture must outlive the borrower, then drain before device teardown.
+            for (const auto& draw : ui.LastFrameDraws()) {
+                if (!draw.rhiTexture.IsValid() || returned) {
+                    continue;
+                }
+                if (!firstPage.IsValid()) {
+                    firstPage = draw.rhiTexture;
+                    const auto view = fx.device->CreateTextureView(firstPage, {});
+                    CHECK(unit, view.IsOk());
+                    if (view.IsOk()) {
+                        reader = view.Value();
+                    }
+                } else if (reader.IsValid() && draw.rhiTexture != firstPage) {
+                    CHECK(unit, fx.device->GetTextureDesc(firstPage).IsOk());
+                    CHECK(unit, fx.device->TextureRetirements().pendingTextures == 1u);
+                    CHECK(unit, fx.device->DestroyTextureView(reader).IsOk());
+                    fx.device->Poll();
+                    CHECK(unit, fx.device->GetTextureDesc(firstPage).IsErr());
+                    CHECK(unit, fx.device->TextureRetirements().pendingTextures == 0u);
+                    CHECK(unit, fx.device->GetTextureDesc(draw.rhiTexture).IsOk());
+                    returned = true;
+                }
+            }
+            CHECK(unit, firstPage.IsValid());
+            CHECK(unit, atlas->Stats().pagesEvicted == 0u || returned);
+            CHECK(unit, atlas->GetPageInfo(0u).pendingReaders == 0u);
+        }
+    }
+    CHECK(unit, atlas->Stats().pagesEvicted >= 2u && atlas->Stats().atlasFullCount == 0u);
+    CHECK(unit, ui.IsInputEnabled(ctx) && ui.IsHitTarget(label));
+
+    // Keep the last sampled page in flight. A future label that needs the
+    // page cannot replace its texels until that particular submission ends.
+    bool blocked = false;
+    for (const char* row : rows) {
+        ui.BeginFrame();
+        fx.g2d.BeginFrame();
+        const auto page = atlas->GetPageInfo(0u);
+        CHECK(unit, ui.SetElementText(label, row).IsOk());
+        CHECK(unit, ui.UpdateContext(ctx).IsOk());
+        const auto draw = ui.RenderContext(ctx);
+        if (draw.IsOk()) {
+            CHECK(unit, ui.FlushAtlasUploads().IsOk());
+            rhi::CommandEncoder encoder;
+            CHECK(unit, encoder.Initialize(*fx.device, fx.allocator).IsOk());
+            const auto token = fx.device->Submit(encoder.Finish().Value()).Value();
+            ui.NotifyFrameSubmitted(token);
+            fx.device->CompleteSubmissionsUpTo(token.value - 1u);
+            CHECK(unit, atlas->GetPageInfo(0u).lastSubmittedToken == token);
+            continue;
+        }
+        blocked = true;
+        CHECK(unit, draw.Code() == ErrorCode::OutOfCapacity &&
+                        draw.GetError().sourceTag == StringView("UI.GlyphAtlas.InFlight"));
+        CHECK(unit, !ui.IsInputEnabled(ctx) && !ui.IsHitTarget(label));
+        CHECK(unit, fx.g2d.Items().IsEmpty() && ui.PendingActionEvents(ctx).IsEmpty());
+        ui.NotifyFrameSubmitted({});
+        ui.BeginFrame();
+        fx.g2d.BeginFrame();
+        const auto pending = ui.RenderContext(ctx);
+        CHECK(unit, pending.IsErr() && pending.GetError().sourceTag == StringView("UI.GlyphAtlas.InFlight"));
+        CHECK(unit, !fx.device->IsComplete(page.lastSubmittedToken));
+        CHECK(unit, atlas->PageGeneration(0u) == page.pageGeneration && atlas->GetPageInfo(0u).pendingReaders == 0u);
+        CHECK(unit, fx.g2d.Items().IsEmpty() && !ui.IsInputEnabled(ctx));
+        ui.NotifyFrameSubmitted({});
+        fx.device->CompleteAllSubmissions();
+        ui.BeginFrame();
+        fx.g2d.BeginFrame();
+        CHECK(unit, ui.RenderContext(ctx).IsOk());
+        CHECK(unit, !fx.g2d.Items().IsEmpty() && ui.IsInputEnabled(ctx) && ui.IsHitTarget(label));
+        CHECK(unit, atlas->PageGeneration(0u) != page.pageGeneration);
+        ui.NotifyFrameSubmitted({});
+        fx.device->CompleteAllSubmissions();
+        break;
+    }
+    CHECK(unit, blocked);
+
+    // This line alone exceeds the page. No pending GPU work can make it fit.
+    ui.BeginFrame();
+    fx.g2d.BeginFrame();
+    CHECK(unit, ui.SetElementText(label, "春夏秋冬东南西北江河湖海风雨雷电山林草木花鸟鱼虫日月星辰天地玄黄"
+                                       "柴米油盐酱醋茶水金银铜铁石玉沙土脉冲穹顶量子裂隙炽焰轨炮霜华矩阵").IsOk());
+    CHECK(unit, ui.UpdateContext(ctx).IsOk());
+    const auto overfull = ui.RenderContext(ctx);
+    CHECK(unit, overfull.IsErr() && overfull.Code() == ErrorCode::InvalidState);
+    CHECK(unit, !ui.IsInputEnabled(ctx));
+    ui.NotifyFrameSubmitted({});
+    fx.device->CompleteAllSubmissions();
+    ui.Shutdown();
+}
+
+void TestViewportLayoutRetry() noexcept {
+    const char* unit = "GEOM-02-viewport-retry";
+    TestRhiFixture fx;
+    CHECK(unit, fx.Init());
+    RetryMenuRasterizer host;
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    cfg.rasterizer = &host;
+    CHECK(unit, ui.Initialize(cfg).IsOk());
+    const auto ctx = ui.CreateContext("viewport_retry", 640, 384).Value();
+    const char* rml = "<rml><head><style>body{font-family:NovaCJK;font-size:24px;width:100%;height:100%;}"
+                      "button{display:inline-block;white-space:nowrap;height:36px;}"
+                      "</style></head><body><button id='resume'>سعر123Aسعر123A</button></body></rml>";
+    const auto doc = ui.LoadDocumentFromMemory(ctx, rml, "retry.rml").Value();
+    const auto button = ui.FindElementById(ctx, doc, "resume").Value();
+    const UiRectI safe{12, 30, 600, 330};
+    for (int i = 0; i < 2; ++i) {
+        CHECK(unit, ui.SetContextViewport(ctx, 640, 384, 1.0f, safe).IsOk());
+        CHECK(unit, ui.UpdateViewportLayout(ctx).IsErr());
+        CHECK(unit, !ui.IsInputEnabled(ctx) && !ui.IsHitTarget(button));
+    }
+    host.reject = false;
+    CHECK(unit, ui.ResizeContext(ctx, 640, 384, 1.0f).IsOk());
+    CHECK(unit, ui.UpdateViewportLayout(ctx).IsOk());
+    CHECK(unit, ui.IsHitTarget(button));
+    const auto restored = ui.GetElementRect(button).Value();
+    CHECK(unit, restored.width == 200);
+    CHECK(unit, ui.SetContextViewport(ctx, 640, 384, 1.0f, safe).IsOk());
+    CHECK(unit, ui.UpdateViewportLayout(ctx).IsOk());
+    const auto inset = ui.GetElementRect(button).Value();
+    CHECK(unit, inset.x == restored.x + 12 && inset.y == restored.y + 30 && inset.width == restored.width);
+    CHECK(unit, ui.IsInputEnabled(ctx) && ui.IsHitTarget(button));
+    ui.Shutdown();
+}
+
+void TestMenuLayoutRetry(bool redrawOnly = false) noexcept {
+    const char* unit = "C15-MENU-RETRY";
+    TestRhiFixture fx;
+    CHECK(unit, fx.Init());
+    RetryMenuRasterizer host;
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    cfg.rasterizer = &host;
+    CHECK(unit, ui.Initialize(cfg).IsOk());
+    const auto ctx = ui.CreateContext("menu", 640, 384).Value();
+    CHECK(unit, ui.CreateDataModel(ctx, "menu").IsOk());
+    CHECK(unit, ui.BindActionCallback(ctx, "menu", "resume", 101u).IsOk());
+    const char* menu =
+        "<rml><head><style>body{font-family:NovaCJK;font-size:24px;width:100%;height:100%;}"
+        "button{display:inline-block;white-space:nowrap;height:36px;transform:translate(100px,24px);}"
+        "</style></head><body data-model='menu'><button id='resume' data-event-click='resume(1)'>"
+        "سعر123Aسعر123A</button></body></rml>";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto doc = ui.LoadDocumentFromMemory(ctx, menu, "menu.rml").Value();
+        const auto button = ui.FindElementById(ctx, doc, "resume").Value();
+        for (int frame = 0; frame < 2; ++frame) {
+            ui.BeginFrame();
+            fx.g2d.BeginFrame();
+            CHECK(unit, ui.UpdateContext(ctx).IsOk());
+            // Even if the host recovers before drawing, this pass measured
+            // an invalid width. The next layout must run before publication.
+            host.reject = false;
+            CHECK(unit, ui.RenderContext(ctx).IsErr());
+            CHECK(unit, fx.g2d.Items().IsEmpty());
+            CHECK(unit, !ui.IsInputEnabled(ctx) && !ui.IsHitTarget(button));
+            CHECK(unit, ui.ProcessPointerClick(ctx, 105, 40).IsErr());
+            CHECK(unit, ui.PendingActionEvents(ctx).IsEmpty());
+            host.reject = true;
+            ui.NotifyFrameSubmitted({});
+        }
+        CHECK(unit, host.calls > 0);
+        if (attempt == 1) {
+            host.reject = false;
+            ui.BeginFrame();
+            fx.g2d.BeginFrame();
+            if (redrawOnly) {
+                // Simulate a host stuck in a redraw-only loop. A failed redraw
+                // must not publish or permit a second attempt in the same frame.
+                const auto updates = ui.GetContextStats(ctx).updatePassCount;
+                const auto beforeRetry = host.calls;
+                host.reject = true;
+                CHECK(unit, ui.RenderContext(ctx).IsErr());
+                CHECK(unit, host.calls > beforeRetry);
+                const auto failedCalls = host.calls;
+                host.reject = false;
+                CHECK(unit, ui.RenderContext(ctx).IsErr());
+                CHECK(unit, host.calls == failedCalls && !ui.IsInputEnabled(ctx));
+                CHECK(unit, fx.g2d.Items().IsEmpty() && ui.PendingActionEvents(ctx).IsEmpty());
+                ui.NotifyFrameSubmitted({});
+                ui.BeginFrame();
+                fx.g2d.BeginFrame();
+                CHECK(unit, ui.RenderContext(ctx).IsOk());
+                CHECK(unit, host.calls > failedCalls && !fx.g2d.Items().IsEmpty());
+                CHECK(unit, ui.GetContextStats(ctx).updatePassCount == updates);
+                CHECK(unit, ui.PendingActionEvents(ctx).IsEmpty());
+            } else {
+                CHECK(unit, ui.UpdateContext(ctx).IsOk());
+                CHECK(unit, ui.RenderContext(ctx).IsOk());
+            }
+            CHECK(unit, ui.GetElementRect(button).Value().width == 200);
+            CHECK(unit, ui.IsInputEnabled(ctx));
+            const auto version = ui.GetContextStats(ctx).layoutVersion;
+            const auto hotCalls = host.calls;
+            ui.NotifyFrameSubmitted({});
+            for (int frame = 0; frame < 3; ++frame) {
+                ui.BeginFrame();
+                fx.g2d.BeginFrame();
+                CHECK(unit, ui.UpdateContext(ctx).IsOk());
+                CHECK(unit, ui.RenderContext(ctx).IsOk());
+                CHECK(unit, ui.GetContextStats(ctx).layoutVersion == version && host.calls == hotCalls);
+                ui.NotifyFrameSubmitted({});
+            }
+            CHECK(unit, ui.BeginStep(ctx, 3u).IsOk());
+            CHECK(unit, ui.ProcessPointerClick(ctx, 285, 40).Value());
+            CHECK(unit, ui.PendingActionEvents(ctx).Size() == 1u);
+        }
+        CHECK(unit, ui.CloseDocument(ctx, doc).IsOk());
+        CHECK(unit, ui.GetElementRect(button).IsErr());
+    }
+    ui.Shutdown();
+}
+
 void TestG11HudReuse() noexcept {
     const int initialFailures = g_failures;
     TestRhiFixture fx;
@@ -1617,31 +2100,41 @@ void TestG11HudReuse() noexcept {
 }
 
 int main() {
-    TestG11Core();
-    TestG11HudReuse();
-    TestC15Atlas();
-    TestC15Locale();
+    // Keep each fixture on an independent call frame under the default wasm32
+    // stack. A single inlined caller otherwise competes with nested RML parsing.
+    constexpr void (*cases[])() noexcept = {
+        TestG11Core,
+        TestMeasuredLabelEviction,
+        []() noexcept { TestMenuLayoutRetry(); },
+        []() noexcept { TestMenuLayoutRetry(true); },
+        TestG11HudReuse,
+        TestC15Atlas,
+        TestC15Locale,
 #if defined(NOVA_UI_VERIFY_LOCALE)
-    TestC15Server();
+        TestC15Server,
 #endif
-    TestC15Cost();
-    TestUI01();
-    TestUI02();
-    TestUI03();
-    TestGEOM01();
-    TestGEOM02();
-    TestGEOM03();
-    TestFONT01();
-    TestFONT02();
-    TestFONT03();
-    TestFONT04();
-    TestFONT05();
-    TestFONT06();
-    TestMODEL01();
-    TestMODEL02();
-    TestMODEL03();
-    TestMODEL04();
-    TestHUD01_And_HUD02();
+        TestC15Cost,
+        TestUI01,
+        TestUI02,
+        TestUI03,
+        TestGEOM01,
+        TestGEOM02,
+        TestContextViewport,
+        TestViewportLayoutRetry,
+        TestGEOM03,
+        TestFONT01,
+        TestFONT02,
+        TestFONT03,
+        TestFONT04,
+        TestFONT05,
+        TestFONT06,
+        TestMODEL01,
+        TestMODEL02,
+        TestMODEL03,
+        TestMODEL04,
+        TestHUD01_And_HUD02,
+    };
+    for (auto runCase : cases) runCase();
 
     printf("NOVA_UI_TESTS passed_units=%d/18 failures=%d\n", g_passedUnits, g_failures);
     return (g_failures == 0 && g_passedUnits == 18) ? 0 : 1;

@@ -76,15 +76,35 @@ class AndroidLaunch(unittest.TestCase):
 
     def ready(self, version="401000", path="classic"):
         instance = "403000" if int(version, 16) >= 0x00403000 else "401000"
-        enabled = instance if path == "enhanced" else "401000"
+        enabled = instance if path in ("modern", "enhanced") else "401000"
         return (f"Vulkan stage=8 loader={version} instanceMissing=0 instance={instance} selected=0 "
                 f"deviceAPI={version} enabled={enabled} path={path} driver=100 vendor=1 device=1 gpu=test\n")
 
     def test_exact_11_floor_and_enhanced_path(self):
         for version, path in (("401000", "classic"), ("402000", "classic"),
-                              ("403000", "classic"), ("403000", "enhanced")):
+                              ("403000", "classic"), ("403000", "modern"), ("403000", "enhanced")):
             with self.subTest(version=version, path=path):
                 game_smoke.check_launch(self.report, self.identity + self.ready(version, path) + self.presented)
+
+    def test_path_requires_matching_enabled_version(self):
+        for bad in (self.ready("401000", "modern"), self.ready("402000", "modern"),
+                    self.ready("403000", "classic").replace("enabled=401000", "enabled=403000"),
+                    self.ready("403000", "modern").replace("enabled=403000", "enabled=401000"),
+                    self.ready("403000", "enhanced").replace("enabled=403000", "enabled=401000"),
+                    self.ready("403000", "unknown"), self.ready("403000", "classic-other")):
+            with self.subTest(log=bad), self.assertRaises(RuntimeError):
+                game_smoke.check_launch(self.report, self.identity + bad + self.presented)
+
+    def test_instance_must_be_one_of_the_negotiated_versions(self):
+        # The platform can cap a newer loader. Patch numbers belong to the loader or device.
+        ready = self.ready("403007", "classic")
+        for valid in ("401000", "403000"):
+            log = ready.replace("instance=403000", "instance=" + valid)
+            game_smoke.check_launch(self.report, self.identity + log + self.presented)
+        for impossible in ("401001", "402000", "403007"):
+            with self.subTest(instance=impossible), self.assertRaisesRegex(RuntimeError, "version negotiation"):
+                bad = ready.replace("instance=403000", "instance=" + impossible)
+                game_smoke.check_launch(self.report, self.identity + bad + self.presented)
 
     def test_pre_11_rejection_only(self):
         logs = (self.identity + "Vulkan stage=0 loader=400fff instanceMissing=20000 instance=0 "

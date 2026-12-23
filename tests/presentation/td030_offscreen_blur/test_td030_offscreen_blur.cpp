@@ -41,8 +41,11 @@
 #include <string.h>
 
 #include "backends/null/null_device.hpp"
+#include "commands/command_encoder.hpp"
 #include "memory/allocator.hpp"
+#include "memory/ownership.hpp"
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
+#include "presentation/targets/render_texture_pool.hpp"
 #include "renderer_2d.hpp"
 #include "runtime_app.hpp"
 #include "script_world_api.hpp"
@@ -148,7 +151,7 @@ public:
                 return r;
             }
             ScriptSpriteVisualDesc v{};
-            v.shape = ScriptShapeKind::SdfRect;
+            v.shape = useAtlas && kind == 1u ? ScriptShapeKind::Sprite : ScriptShapeKind::SdfRect;
             v.colorRgba = rgba;
             v.blend = blend;
             return world.StageSpriteVisualByUuid(e.uuid, v);
@@ -163,7 +166,45 @@ public:
         return r;
     }
 
-    Result<void> StepWorld(IScriptWorldContext&) noexcept override { return Result<void>::Success(); }
+    bool useAtlas = false;
+    bool bindLive = false;
+    bool controlVisual = false;
+    Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+        if (controlVisual) {
+            const auto reorder = world.IsKeyHeld(KeyS);
+            const auto hide = world.IsKeyHeld(KeyD);
+            if (!reorder) return reorder.GetError();
+            if (!hide) return hide.GetError();
+            ScriptSpriteVisualDesc visual{};
+            visual.shape = ScriptShapeKind::Sprite;
+            visual.colorRgba = 0xFF3030FFu;
+            visual.blend = ScriptBlendMode::Opaque;
+            visual.sortLayer = reorder.Value() ? 5 : 0;
+            visual.visible = !hide.Value();
+            return world.StageSpriteVisualByUuid({1u, 1u}, visual);
+        }
+        if (!bindLive) return {};
+        bindLive = false;
+        ScriptPresentationCmd spawn{};
+        spawn.opcode = ScriptUnifiedOpCode::PresPrefabInstantiate;
+        spawn.assetGuid = 900u;
+        spawn.uuidHigh = 1u;
+        spawn.uuidLow = 77u;
+        spawn.f0 = spawn.f1 = 96.0f;
+        spawn.f2 = spawn.f3 = 1.0f;
+        auto created = world.StagePresentationCommand(spawn);
+        if (created.IsErr()) return created.GetError();
+        ScriptPresentationCmd sprite{};
+        sprite.opcode = ScriptUnifiedOpCode::PresSpriteBind;
+        sprite.targetLocalRef = 1u;
+        sprite.keyA = 23u;
+        sprite.assetGuid = 1004u;
+        sprite.flags = 1u;
+        sprite.f2 = sprite.f3 = 1.0f;
+        auto bound = world.StagePresentationCommand(sprite);
+        if (bound.IsErr()) return bound.GetError();
+        return {};
+    }
 };
 
 uint64_t g_testClockNs = 1000000u;
@@ -199,7 +240,275 @@ bool NearF(float a, float b, float eps = 1.5f) noexcept { return fabsf(a - b) <=
 //                      Failure (Target #2 Upload Fault & Rebuild Alloc Fault),
 //                      Recovery (Rebind Retry + First Click + Zero Leaks)
 // ----------------------------------------------------------------------------
+void TestOffscreenReaderFence() noexcept {
+    namespace rt = nova::presentation::targets;
+    HeapAllocator heap;
+    auto pool = MakeUnique<rt::RenderTexturePool>(heap.Context());
+    TD030_CHECK(pool);
+    if (!pool) {
+        return;
+    }
+    rt::RenderTexturePoolConfig config{};
+    config.maxLogicalTargets = 1u;
+    config.maxPhysicalSlots = 2u;
+    config.initialDeviceEpoch = 7u;
+    rt::FenceCompletionState fences(7u);
+    TD030_CHECK(pool->Initialize(config, {}).IsOk());
+    rt::RenderTextureDesc desc{};
+    desc.width = 128u;
+    desc.height = 128u;
+    desc.stableResourceKey = 1u;
+    desc.usage = rt::TargetUsageFlags::ColorAttachment | rt::TargetUsageFlags::Sampled;
+    constexpr uint64_t world = 123u;
+    const auto target = pool->CreateTarget(world, desc, 1u);
+    TD030_CHECK(target.IsOk());
+    if (!target) {
+        return;
+    }
+    const auto handle = target.Value().handle;
+    const auto first = pool->BeginCandidateWrite(world, handle, 2u, nullptr, &fences);
+    TD030_CHECK(first.IsOk());
+    TD030_CHECK(pool->PublishCandidate(world, handle, 2u, {7u, 0u, 50u}, true, &fences).IsOk());
+    TD030_CHECK(pool->RecordPublishedUse(world, handle, {6u, 0u, 100u}).Code() == ErrorCode::StaleLease);
+    TD030_CHECK(pool->RecordPublishedUse(world, handle, {7u, 0u, 54u}).IsOk());
+    const auto next = pool->BeginCandidateWrite(world, handle, 3u, nullptr, &fences);
+    TD030_CHECK(first.IsOk() && next.IsOk() && first.Value().physicalAllocId != next.Value().physicalAllocId);
+    TD030_CHECK(pool->PublishCandidate(world, handle, 2u, {}, false, &fences).Code() == ErrorCode::StaleLease);
+    TD030_CHECK(pool->PublishCandidate(world, handle, 3u, {7u, 0u, 55u}, true, &fences).IsOk());
+    fences.MarkQueueCompleted(7u, 0u, 53u);
+    TD030_CHECK(pool->BeginCandidateWrite(world, handle, 4u, nullptr, &fences).Code() == ErrorCode::OutOfCapacity);
+    fences.MarkQueueCompleted(7u, 0u, 54u);
+    const auto retry = pool->BeginCandidateWrite(world, handle, 5u, nullptr, &fences);
+    TD030_CHECK(first.IsOk() && retry.IsOk() && retry.Value().physicalAllocId == first.Value().physicalAllocId);
+    TD030_CHECK(pool->PublishCandidate(world, handle, 5u, {7u, 0u, 57u}, false, &fences).IsOk());
+    TD030_CHECK(pool->BeginCandidateWrite(world, handle, 6u, nullptr, &fences).Code() == ErrorCode::OutOfCapacity);
+    fences.MarkQueueCompleted(7u, 0u, 57u);
+    TD030_CHECK(pool->BeginCandidateWrite(world, handle, 7u, nullptr, &fences).IsOk());
+    TD030_CHECK(pool->PublishCandidate(world, handle, 7u, {}, false, &fences).IsOk());
+}
+
+void LoadCameraBurst(Runtime2DApp& app, NullDevice& device, bool screen) noexcept {
+    // Identical bursts. Only the world output belongs to an offscreen camera.
+    char json[1024]{};
+    const int size = snprintf(json, sizeof(json), R"JSON({
+        "schema":1,"name":"cameraBurst","emitterId":305,"maxParticles":32,
+        "localSpace":false,"simMode":"cpu_only","dimensionMode":2,"seed":42,"streamId":3,
+        "attributes":["position","velocity","color","age","lifetime","size","rotation","sub_uv"],
+        "spawnRate":0.0,"bursts":[{"time":0.0,"count":6,"cycles":1,"interval":0.1}],
+        "lifetimeMin":0.06,"lifetimeMax":0.06,"initShape":{"kind":"circle","radius":4.0},
+        "velocityMin":[-12.0,-12.0,0.0],"velocityMax":[12.0,12.0,0.0],
+        "initialSizeMin":[6.0,6.0],"initialSizeMax":[10.0,10.0],
+        "initialColor":"#FFE066FF","defaultZDepth":0.3,
+        "outputs":[{"type":"canvas_quad","canvasTarget":"%s","textureKey":"sprite","blendMode":"alpha"}]
+    })JSON", screen ? "screen" : "world");
+    TD030_CHECK(size > 0 && static_cast<size_t>(size) < sizeof(json));
+    device.CompleteAllSubmissions();
+    TD030_CHECK(app.LoadVfxEmitterJson(StringView(json)).IsOk());
+    TD030_CHECK(app.SetActiveVfxPositionForTest(160.0f, 130.0f).IsOk());
+}
+
+void CheckCameraEffects(Runtime2DApp& app, NullDevice& device, uint32_t rtA, uint32_t rtB, bool screen) noexcept {
+    LoadCameraBurst(app, device, screen);
+    OffscreenCameraConfig cam{};
+    cam.position = Vec2(160.0f, 130.0f);
+    cam.kindMask = 1u << 31u;
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtA, cam).IsOk());
+    const auto center = cam;
+    cam.hasViewportRect = true;
+    cam.viewportRect = Rect2(Vec2(1024.0f, 1024.0f), Vec2(4.0f, 4.0f));
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtB, cam).IsOk());
+    bool sawParticles = false;
+    bool cleared = false;
+    uint32_t previousDraws = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        device.CompleteAllSubmissions();
+        TD030_CHECK(app.StepFixedTicks(1u).IsOk());
+        const auto primary = app.LastVfxRenderStats();
+        const auto state = app.Snapshot();
+        const auto a = QueryRuntimeOffscreenTargetStatus(app, rtA);
+        const auto b = QueryRuntimeOffscreenTargetStatus(app, rtB);
+        TD030_CHECK(a.IsOk() && b.IsOk());
+        if (a.IsErr() || b.IsErr()) return;
+        const uint32_t expected = screen ? 0u : state.vfxAliveParticles;
+        TD030_CHECK(primary.particlesTraversed == state.vfxAliveParticles);
+        TD030_CHECK(a.Value().extractedDrawCount == expected && b.Value().extractedDrawCount == 0u);
+        const auto targets = QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered;
+        TD030_CHECK(targets == (i == 0u ? 2u : (expected || previousDraws ? 1u : 0u)));
+        sawParticles |= state.vfxAliveParticles != 0u;
+        cleared |= previousDraws != 0u && expected == 0u && targets == 1u;
+        previousDraws = expected;
+        if (i == 0u) {
+            // Same simulation step, new consumed texture. The empty camera never redraws.
+            constexpr uint8_t png[] = {
+                0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au, 0x00u, 0x00u, 0x00u, 0x0Du, 0x49u, 0x48u, 0x44u,
+                0x52u, 0x00u, 0x00u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u, 0x08u, 0x08u, 0x06u, 0x00u, 0x00u, 0x00u, 0xC4u,
+                0x0Fu, 0xBEu, 0x8Bu, 0x00u, 0x00u, 0x00u, 0x1Eu, 0x49u, 0x44u, 0x41u, 0x54u, 0x78u, 0xDAu, 0x63u, 0xE1u,
+                0x12u, 0x61u, 0xF8u, 0x2Fu, 0xCFu, 0x20u, 0xC8u, 0x80u, 0x0Bu, 0xB3u, 0x30u, 0xC8u, 0x0Au, 0x32u, 0x30u,
+                0x30u, 0xE0u, 0xC6u, 0xC3u, 0x43u, 0x01u, 0x00u, 0x8Bu, 0x8Eu, 0x07u, 0x11u, 0xBDu, 0x19u, 0x73u, 0xD4u,
+                0x00u, 0x00u, 0x00u, 0x00u, 0x49u, 0x45u, 0x4Eu, 0x44u, 0xAEu, 0x42u, 0x60u, 0x82u};
+            const auto before = app.InspectVfxOutputTexture(0u, 0u);
+            device.CompleteAllSubmissions();
+            TD030_CHECK(app.LoadExternalSpriteTextureFromPngBytes(Span<const uint8_t>(png, sizeof(png))).IsOk());
+            const auto after = app.InspectVfxOutputTexture(0u, 0u);
+            TD030_CHECK(before.IsValid() && after.IsValid() && before != after);
+            TD030_CHECK(app.RenderFrame().IsOk());
+            TD030_CHECK(app.Snapshot().vfxStepCount == state.vfxStepCount);
+            const auto nextA = QueryRuntimeOffscreenTargetStatus(app, rtA);
+            const auto nextB = QueryRuntimeOffscreenTargetStatus(app, rtB);
+            TD030_CHECK(nextA.IsOk() && nextB.IsOk());
+            if (nextA.IsErr() || nextB.IsErr()) return;
+            TD030_CHECK(nextA.Value().contentVersion == a.Value().contentVersion + (screen ? 0u : 1u));
+            TD030_CHECK(nextB.Value().contentVersion == b.Value().contentVersion);
+            TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == (screen ? 0u : 1u));
+            if (!screen) {
+                // Neither the primary view nor the empty target controls A's culling.
+                auto away = center;
+                away.position = Vec2(4096.0f, 4096.0f);
+                TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtA, away).IsOk());
+                device.CompleteAllSubmissions();
+                TD030_CHECK(app.RenderFrame().IsOk());
+                const auto hidden = QueryRuntimeOffscreenTargetStatus(app, rtA);
+                TD030_CHECK(hidden.IsOk() && hidden.Value().extractedDrawCount == 0u);
+                TD030_CHECK(app.LastVfxRenderStats().particlesTraversed == primary.particlesTraversed);
+                TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtA, center).IsOk());
+                device.CompleteAllSubmissions();
+                TD030_CHECK(app.RenderFrame().IsOk());
+                const auto shown = QueryRuntimeOffscreenTargetStatus(app, rtA);
+                TD030_CHECK(shown.IsOk() && shown.Value().extractedDrawCount == expected);
+                TD030_CHECK(app.Snapshot().vfxStepCount == state.vfxStepCount);
+            }
+        }
+        device.CompleteAllSubmissions();
+        TD030_CHECK(app.RenderFrame().IsOk());
+        TD030_CHECK(app.Snapshot().vfxStepCount == state.vfxStepCount);
+        TD030_CHECK(app.LastVfxRenderStats().particlesTraversed == primary.particlesTraversed);
+        TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 0u);
+    }
+    TD030_CHECK(sawParticles && (screen || cleared));
+}
+
+
+void TestCameraResourceChanges() noexcept {
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto device = NullDevice::Create(alloc, desc);
+    TD030_CHECK(device.IsOk());
+    if (device.IsErr()) return;
+    SceneSpawnerScriptHost host;
+    host.useAtlas = true;
+    Runtime2DApp app;
+    TD030_CHECK(InitApp(alloc, device.Value().Get(), &host, app, "td030_camera_content"));
+    if (!app.IsInitialized()) return;
+    auto a = CreateRuntimeOffscreenTarget(app, 128u, 128u);
+    auto b = CreateRuntimeOffscreenTarget(app, 128u, 128u);
+    TD030_CHECK(a.IsOk() && b.IsOk());
+    if (a.IsErr() || b.IsErr()) return;
+    OffscreenCameraConfig camera{};
+    camera.position = Vec2(100.0f, 100.0f);
+    camera.kindMask = 1u << 1u;
+    camera.renderLivePresentation = true;
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, a.Value(), camera));
+    camera.kindMask = 1u << 2u;
+    camera.renderLivePresentation = false;
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, b.Value(), camera));
+    const auto frame = [&](uint32_t expectedA) {
+        device.Value()->CompleteAllSubmissions();
+        TD030_CHECK(app.RenderFrame());
+        const auto sa = QueryRuntimeOffscreenTargetStatus(app, a.Value());
+        const auto sb = QueryRuntimeOffscreenTargetStatus(app, b.Value());
+        TD030_CHECK(sa.IsOk() && sa.Value().renderCount == expectedA);
+        TD030_CHECK(sb.IsOk() && sb.Value().renderCount == 1u);
+        device.Value()->CompleteAllSubmissions();
+    };
+    frame(1u);
+    frame(1u);
+    uint8_t pixels[4u * 4u * 4u]{};
+    pixels[3] = 255u;
+    TD030_CHECK(app.LoadExternalSpriteTextureRGBA8(4u, 4u, {pixels, sizeof(pixels)}));
+    frame(2u);
+    TD030_CHECK(app.LoadExternalSpriteTextureRGBA8(4u, 4u, {pixels, 4u}).IsErr());
+    frame(2u);
+    TD030_CHECK(app.RegisterProjectTextureRGBA8(1004u, 4u, 4u, {pixels, sizeof(pixels)}));
+    frame(2u);
+    host.bindLive = true;
+    TD030_CHECK(app.StepFixedTicks(1u));
+    frame(3u);
+    TD030_CHECK(QueryRuntimePresentationTelemetry(app).activeSpriteDraws == 1u);
+    pixels[0] = 255u;
+    TD030_CHECK(app.RegisterProjectTextureRGBA8(1004u, 4u, 4u, {pixels, sizeof(pixels)}));
+    frame(4u);
+    frame(4u);
+    TD030_CHECK(app.RegisterProjectTextureRGBA8(1005u, 4u, 4u, {pixels, sizeof(pixels)}));
+    frame(4u);
+
+    // Same GUID, dimensions and live component count. Reject a failed upload
+    // without dirtying either camera, then publish once for the camera using it.
+    pixels[1] = 255u;
+    device.Value()->SimulateNextSubmitFailure();
+    TD030_CHECK(app.RegisterProjectTextureRGBA8(1004u, 4u, 4u, {pixels, sizeof(pixels)}).IsErr());
+    frame(4u);
+    TD030_CHECK(app.RegisterProjectTextureRGBA8(1004u, 4u, 4u, {pixels, sizeof(pixels)}));
+    frame(5u);
+    frame(5u);
+
+    // Camera A sees kind 1 and live sprites. B only sees kind 2. Changing
+    // order alone must change A's published scene hash, even at equal draw count.
+    host.controlVisual = true;
+    const auto original = QueryRuntimeOffscreenTargetStatus(app, a.Value());
+    const auto other = QueryRuntimeOffscreenTargetStatus(app, b.Value());
+    TD030_CHECK(app.FeedKey(KeyS, true) && app.StepFixedTicks(1u));
+    frame(6u);
+    const auto changed = QueryRuntimeOffscreenTargetStatus(app, a.Value());
+    TD030_CHECK(original && changed && changed.Value().extractedDrawCount == original.Value().extractedDrawCount &&
+                changed.Value().extractedSceneHash != original.Value().extractedSceneHash);
+    TD030_CHECK(app.FeedKey(KeyD, true) && app.StepFixedTicks(1u));
+    frame(7u);
+    const auto hidden = QueryRuntimeOffscreenTargetStatus(app, a.Value());
+    TD030_CHECK(changed && hidden && hidden.Value().extractedDrawCount + 1u == changed.Value().extractedDrawCount &&
+                hidden.Value().extractedSceneHash != changed.Value().extractedSceneHash);
+    TD030_CHECK(app.FeedKey(KeyD, false) && app.FeedKey(KeyS, false) && app.StepFixedTicks(1u));
+    frame(8u);
+    const auto restored = QueryRuntimeOffscreenTargetStatus(app, a.Value());
+    const auto untouched = QueryRuntimeOffscreenTargetStatus(app, b.Value());
+    TD030_CHECK(original && restored && restored.Value().extractedSceneHash == original.Value().extractedSceneHash);
+    TD030_CHECK(other && untouched && other.Value().contentVersion == untouched.Value().contentVersion &&
+                other.Value().extractedSceneHash == untouched.Value().extractedSceneHash);
+
+    // Warm both physical backings and move both cameras throughout the sample.
+    camera.kindMask = 1u << 1u;
+    camera.renderLivePresentation = true;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const auto calls = heap.TotalAllocationCount();
+        const auto stats = device.Value()->Stats();
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            camera.position.x = 80.0f + static_cast<float>(i);
+            TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, a.Value(), camera));
+            camera.position.x += 16.0f;
+            TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, b.Value(), camera));
+            TD030_CHECK(app.RenderFrame());
+            TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 2u);
+            device.Value()->CompleteAllSubmissions();
+        }
+        if (pass != 0u) {
+            TD030_CHECK(heap.TotalAllocationCount() == calls);
+            TD030_CHECK(device.Value()->Stats().shadersCreated == stats.shadersCreated);
+            TD030_CHECK(device.Value()->Stats().renderPipelinesCreated == stats.renderPipelinesCreated);
+        }
+    }
+    app.Shutdown();
+    device.Value()->CompleteAllSubmissions();
+    device.Value()->Poll();
+    TD030_CHECK(device.Value()->Stats().liveResources == 0u);
+    device.Value().Reset();
+    TD030_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+}
+
 void RunNormalFailureRecoverySuite() noexcept {
+    TestCameraResourceChanges();
+    TestOffscreenReaderFence();
     HeapAllocator heapAlloc;
     AllocatorContext alloc = heapAlloc.Context();
 
@@ -272,6 +581,13 @@ void RunNormalFailureRecoverySuite() noexcept {
     // Initial render: both targets render with 0 WaitIdle on steady frame.
     const uint32_t waitIdleBefore = app.Renderer()->WaitIdleCallCount();
     device1->CompleteAllSubmissions();
+    // Fail after UBO allocation. A retry on the same ring slot must rebuild its missing bind group.
+    const NullStats beforeBinding = device1->Stats();
+    app.Renderer()->FailNextOffscreenBindingForTest();
+    TD030_CHECK(app.RenderFrame().Code() == ErrorCode::OutOfMemory);
+    TD030_CHECK(device1->Stats().submissionsSucceeded == beforeBinding.submissionsSucceeded);
+    TD030_CHECK(device1->Stats().uploadBytes == beforeBinding.uploadBytes);
+    app.ClearLastError();
     TD030_CHECK(app.RenderFrame().IsOk());
     TD030_CHECK(app.Renderer()->WaitIdleCallCount() == waitIdleBefore);
 
@@ -299,7 +615,20 @@ void RunNormalFailureRecoverySuite() noexcept {
     TD030_CHECK(hitB1.Value().hasWorldPoint && NearF(hitB1.Value().worldPoint.x, 420.0f) &&
                 NearF(hitB1.Value().worldPoint.y, 220.0f));
 
+    // C11. Failed matrix validation must not consume a generation or replace the published hit.
+    OffscreenCameraConfig singular = camA;
+    singular.zoom = 1e-8f;
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtA, singular).Code() == ErrorCode::SingularMatrix);
+    const auto retained = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    TD030_CHECK(retained.IsOk() && retained.Value().hasWorldPoint &&
+                retained.Value().presentationToken == hitA1.Value().presentationToken &&
+                NearF(retained.Value().worldPoint.x, 100.0f));
+    TD030_CHECK(app.OnFocusLost(1000u).IsOk());
+    TD030_CHECK(ClickRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f), 7u).Code() == ErrorCode::InvalidState);
+    TD030_CHECK(app.OnFocusGained(2000u).IsOk());
+
     // ---- Move ONLY camA -> rtA updates, rtB MUST stay 100% isolated (zero bleed)! ----
+    camA.rotationRad = 1.57079632679f;
     camA.position = Vec2(164.0f, 132.0f);
     TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtA, camA).IsOk());
     device1->CompleteAllSubmissions();
@@ -309,6 +638,9 @@ void RunNormalFailureRecoverySuite() noexcept {
     TD030_CHECK(fpt.offscreenTargetsRendered == 1u);
     TD030_CHECK(fpt.offscreenPassCount == 1u);
 
+    const auto firstRotated = ClickRuntimeNovaViewLogical(app, Vec2(96.0f, 80.0f), 7u);
+    TD030_CHECK(firstRotated.IsOk() && firstRotated.Value().hasWorldPoint &&
+                NearF(firstRotated.Value().worldPoint.x, 164.0f) && NearF(firstRotated.Value().worldPoint.y, 148.0f));
     Result<OffscreenTargetRenderStatus> stA2 = QueryRuntimeOffscreenTargetStatus(app, rtA);
     Result<OffscreenTargetRenderStatus> stB2 = QueryRuntimeOffscreenTargetStatus(app, rtB);
     TD030_CHECK(stA2.IsOk() && stB2.IsOk());
@@ -420,11 +752,17 @@ void RunNormalFailureRecoverySuite() noexcept {
     SetRuntimeOffscreenUploadFaultForTest(app, rtB, true);
 
     device1->CompleteAllSubmissions();
+    const NullStats beforeRejected = device1->Stats();
+    const auto priorA = QueryRuntimeOffscreenTargetStatus(app, rtA);
+    const auto priorB = QueryRuntimeOffscreenTargetStatus(app, rtB);
+    TD030_CHECK(priorA.IsOk() && priorB.IsOk());
     Result<void> failedUploadFrame = app.RenderFrame();
     TD030_CHECK(failedUploadFrame.IsErr());
     TD030_CHECK(failedUploadFrame.Code() == ErrorCode::IOError);
     TD030_CHECK(failedUploadFrame.GetError().position == rtB);
     TD030_CHECK(app.PresentFrameId() == committedPresentId);
+    TD030_CHECK(device1->Stats().submissionsSucceeded == beforeRejected.submissionsSucceeded);
+    TD030_CHECK(device1->Stats().uploadBytes == beforeRejected.uploadBytes);
 
     Result<OffscreenTargetRenderStatus> stBFail = QueryRuntimeOffscreenTargetStatus(app, rtB);
     TD030_CHECK(stBFail.IsOk() && stBFail.Value().failureCount == 1u && stBFail.Value().lastError.code == ErrorCode::IOError);
@@ -439,9 +777,92 @@ void RunNormalFailureRecoverySuite() noexcept {
     TD030_CHECK(postFailHitB.Value().presentationToken == committedHitB.Value().presentationToken);
     TD030_CHECK(NearF(postFailHitB.Value().worldPoint.x, 420.0f) && NearF(postFailHitB.Value().worldPoint.y, 220.0f));
 
+    // Both offscreen passes were prepared. A main graph rejection must still precede any
+    // device write. After a real prefix submit, preserve the old published version on failure.
+    app.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::InjectFeedbackLoopDecl);
+    TD030_CHECK(app.RenderFrame().IsErr());
+    TD030_CHECK(device1->Stats().submissionsSucceeded == beforeRejected.submissionsSucceeded);
+    TD030_CHECK(device1->Stats().uploadBytes == beforeRejected.uploadBytes);
+    TD030_CHECK(app.PresentFrameId() == committedPresentId);
+    app.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::FailSecondSegmentPreSubmit);
+    TD030_CHECK(app.RenderFrame().IsErr());
+    TD030_CHECK(device1->Stats().submissionsSucceeded > beforeRejected.submissionsSucceeded);
+    TD030_CHECK(app.PresentFrameId() == committedPresentId);
+    const auto retainedA = QueryRuntimeOffscreenTargetStatus(app, rtA);
+    const auto retainedB = QueryRuntimeOffscreenTargetStatus(app, rtB);
+    TD030_CHECK(retainedA.IsOk() && retainedA.Value().contentVersion == priorA.Value().contentVersion);
+    TD030_CHECK(retainedB.IsOk() && retainedB.Value().contentVersion == priorB.Value().contentVersion);
+    app.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::None);
+    app.ClearLastError();
+    // Reject the last logical publication after both device submissions. Earlier
+    // outputs, hit snapshots and presentation counters must stay together.
+    const uint64_t beforePublishFault = device1->Stats().submissionsSucceeded;
+    app.SetOffscreenPublishOrdinalFaultForTest(1u);
+    TD030_CHECK(app.RenderFrame().Code() == ErrorCode::StaleLease);
+    TD030_CHECK(device1->Stats().submissionsSucceeded >= beforePublishFault + 2u);
+    TD030_CHECK(app.PresentFrameId() == committedPresentId);
+    TD030_CHECK(app.LastFrameResult().code == RuntimeFrameResultCode::Failed);
+    TD030_CHECK(!app.LastSubmissionToken().IsValid());
+    const auto heldA = QueryRuntimeOffscreenTargetStatus(app, rtA);
+    const auto heldB = QueryRuntimeOffscreenTargetStatus(app, rtB);
+    TD030_CHECK(heldA.IsOk() && heldA.Value().contentVersion == priorA.Value().contentVersion);
+    TD030_CHECK(heldB.IsOk() && heldB.Value().contentVersion == priorB.Value().contentVersion);
+    const auto heldHitA = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    const auto heldHitB = HitTestRuntimeNovaViewLogical(app, Vec2(384.0f, 80.0f));
+    TD030_CHECK(heldHitA.IsOk() && heldHitA.Value().hit &&
+                heldHitA.Value().presentationToken == committedHitA.Value().presentationToken);
+    TD030_CHECK(heldHitB.IsOk() && heldHitB.Value().hit &&
+                heldHitB.Value().presentationToken == committedHitB.Value().presentationToken);
+    app.ClearLastError();
+    const uint64_t allocatedBeforeRetry = device1->Stats().texturesCreated;
+    TD030_CHECK(app.RenderFrame().IsOk());
+    TD030_CHECK(app.PresentFrameId() == committedPresentId + 1u);
+    TD030_CHECK(device1->Stats().texturesCreated >= allocatedBeforeRetry + 2u);
+    const auto resumedA = QueryRuntimeOffscreenTargetStatus(app, rtA);
+    TD030_CHECK(resumedA.IsOk() && resumedA.Value().contentVersion > priorA.Value().contentVersion);
+    device1->CompleteAllSubmissions();
+
+    // A valid live emitter must survive failure after both preview textures
+    // have already been recreated. Compare an unchanged redraw against a
+    // single-camera change, with the same script tick and particle state.
+    constexpr char emitter[] = R"JSON({
+        "schema":1,"name":"preview","emitterId":303,"maxParticles":32,
+        "localSpace":false,"simMode":"cpu_only","dimensionMode":2,"seed":42,"streamId":3,
+        "attributes":["position","velocity","color","age","lifetime","size","rotation","sub_uv"],
+        "spawnRate":90.0,"bursts":[{"time":0.0,"count":6,"cycles":1,"interval":0.1}],
+        "lifetimeMin":0.2,"lifetimeMax":0.4,"initShape":{"kind":"circle","radius":4.0},
+        "velocityMin":[-12.0,-12.0,0.0],"velocityMax":[12.0,12.0,0.0],
+        "initialSizeMin":[6.0,6.0],"initialSizeMax":[10.0,10.0],
+        "initialColor":"#FFE066FF","defaultZDepth":0.3,
+        "outputs":[{"type":"canvas_quad","canvasTarget":"world","textureKey":"particle","blendMode":"alpha"}]
+    })JSON";
+    TD030_CHECK(app.LoadVfxEmitterJson(StringView(emitter)).IsOk());
+    TD030_CHECK(app.StepFixedTicks(4u).IsOk());
+    TD030_CHECK(app.RenderFrame().IsOk());
+    const auto particles = app.LastVfxRenderStats();
+    const auto liveHash = app.ComputeWorldStateHash();
+    TD030_CHECK(particles.outputsEvaluated == 1u && particles.particlesTraversed != 0u);
+    device1->CompleteAllSubmissions();
+    TD030_CHECK(app.RenderFrame().IsOk());
+    TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 0u);
+    device1->CompleteAllSubmissions();
+    camB.position.x += 32.0f;
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtB, camB).IsOk());
+    TD030_CHECK(app.RenderFrame().IsOk());
+    TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 1u);
+    TD030_CHECK(app.LastVfxRenderStats().particlesTraversed == particles.particlesTraversed);
+    TD030_CHECK(app.ComputeWorldStateHash() == liveHash);
+    device1->CompleteAllSubmissions();
+    const auto liveFrame = app.PresentFrameId();
+
     // ---- Dimension 3B: Failure — OnDeviceLost + Target #2 rebuild allocation failure ----
     // MUST NEVER report full-group recovery success when target #2 fails, and MUST leak 0 GPU handles on device2!
     app.OnDeviceLost();
+    // The host dropped its renderer while the Null device still accepts cleanup.
+    device1->Poll();
+    device1->CollectGarbage();
+    TD030_CHECK(device1->TextureRetirements().pendingTextures == 0u);
+    TD030_CHECK(device1->Stats().liveResources == 0u);
     TD030_CHECK(app.IsDeviceLost());
 
     Result<Unique<NullDevice>> dev2Res = NullDevice::Create(alloc, devDesc);
@@ -470,6 +891,36 @@ void RunNormalFailureRecoverySuite() noexcept {
     const NullStats dev2StatsAfterFail = device2->Stats();
     TD030_CHECK(dev2StatsAfterFail.liveResources == 0u);
 
+    TD030_CHECK(recRep.recoveredTargetCount == 0u);
+    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+        SetRuntimeOffscreenRebuildOrdinalFaultForTest(app, 1u, true);
+        const auto failed = app.RebindDevice(device2.Get());
+        TD030_CHECK(failed.Code() == ErrorCode::OutOfMemory && app.IsDeviceLost());
+        const auto report = QueryRuntimeOffscreenRecoveryReport(app);
+        TD030_CHECK(!report.allRecovered && report.recoveredTargetCount == 0u);
+        TD030_CHECK(report.firstFailedTargetSlot == rtB && report.firstFailedTargetOrdinal == 1u);
+        device2->CompleteAllSubmissions();
+        device2->Poll();
+        device2->CollectGarbage();
+        TD030_CHECK(device2->TextureRetirements().pendingTextures == 0u);
+        TD030_CHECK(device2->Stats().liveResources == 0u);
+    }
+    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+        app.SetVfxRebuildFaultForTest(true);
+        TD030_CHECK(app.RebindDevice(device2.Get()).Code() == ErrorCode::InternalError);
+        TD030_CHECK(app.IsDeviceLost() && app.RenderFrame().Code() == ErrorCode::DeviceLost);
+        TD030_CHECK(app.PresentFrameId() == liveFrame && app.ComputeWorldStateHash() == liveHash);
+        recRep = QueryRuntimeOffscreenRecoveryReport(app);
+        TD030_CHECK(!recRep.allRecovered && recRep.recoveredTargetCount == 0u);
+        TD030_CHECK(recRep.totalActiveTargets == 2u && recRep.firstError.code == ErrorCode::DeviceLost);
+        const auto lostHit = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+        TD030_CHECK(lostHit.IsErr() || !lostHit.Value().hit);
+        device2->CompleteAllSubmissions();
+        device2->Poll();
+        device2->CollectGarbage();
+        TD030_CHECK(device2->Stats().liveResources == 0u);
+    }
+
     // ---- Dimension 4: Recovery — Retry RebindDevice succeeds, first click hits target window cleanly! ----
     Result<void> okRebind = app.RebindDevice(device2.Get());
     TD030_CHECK(okRebind.IsOk());
@@ -488,6 +939,12 @@ void RunNormalFailureRecoverySuite() noexcept {
     TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtB, camB).IsOk());
     TD030_CHECK(app.RenderFrame().IsOk());
 
+    const auto restored = app.LastVfxRenderStats();
+    TD030_CHECK(restored.outputState == VfxOutputState::Ready && restored.bindingCount == particles.bindingCount);
+    TD030_CHECK(restored.activeDeviceGeneration == particles.activeDeviceGeneration + 1u);
+    TD030_CHECK(restored.particlesTraversed == particles.particlesTraversed);
+    TD030_CHECK(app.ComputeWorldStateHash() == liveHash);
+
     // FIRST click after recovery MUST hit target window cleanly with exact unprojected worldPoint!
     Result<OffscreenSlotHitInfo> firstClickA = ClickRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f), 1u);
     TD030_CHECK(firstClickA.IsOk() && firstClickA.Value().hit);
@@ -501,6 +958,28 @@ void RunNormalFailureRecoverySuite() noexcept {
     TD030_CHECK(firstClickB.Value().hasWorldPoint && NearF(firstClickB.Value().worldPoint.x, 510.0f) &&
                 NearF(firstClickB.Value().worldPoint.y, 260.0f));
 
+    CheckCameraEffects(app, *device2, rtA, rtB, false);
+    CheckCameraEffects(app, *device2, rtA, rtB, true);
+    LoadCameraBurst(app, *device2, false);
+    TD030_CHECK(app.StepFixedTicks(1u).IsOk());
+    TD030_CHECK(app.Snapshot().vfxAliveParticles > 0u);
+    const auto world = app.ActiveWorldKey();
+    const auto snapshot = app.TryExportWorldSnapshot();
+    TD030_CHECK(snapshot.IsOk() && app.ApplyWorldSnapshot(snapshot.Value()).IsOk());
+    TD030_CHECK(app.ActiveWorldKey() != world);
+    TD030_CHECK(app.Snapshot().vfxAliveParticles == 0u);
+    TD030_CHECK(QueryRuntimeOffscreenTargetStatus(app, rtA).IsErr());
+    TD030_CHECK(QueryRuntimeOffscreenTargetStatus(app, rtB).IsErr());
+    const auto next = CreateRuntimeOffscreenTarget(app, 128u, 128u);
+    TD030_CHECK(next.IsOk());
+    if (next.IsOk()) {
+        OffscreenCameraConfig empty{};
+        empty.kindMask = 1u << 31u;
+        TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, next.Value(), empty).IsOk());
+        TD030_CHECK(app.RenderFrame().IsOk());
+        const auto result = QueryRuntimeOffscreenTargetStatus(app, next.Value());
+        TD030_CHECK(result.IsOk() && result.Value().extractedDrawCount == 0u);
+    }
     capBuf.Reset();
     app.Shutdown();
     TD030_CHECK(!app.IsInitialized());
@@ -515,10 +994,398 @@ void RunNormalFailureRecoverySuite() noexcept {
     TD030_CHECK(heapAlloc.ActiveBytes() == 0u);
 }
 
+[[nodiscard]] SubmissionToken SaturateDeletionQueue(NullDevice& device, AllocatorContext alloc,
+                                                    uint32_t occupied = 256u) noexcept {
+    BufferDesc bd{};
+    bd.size = 32u;
+    bd.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+    BufferHandle buffers[256]{};
+    if (occupied < 2u || occupied > 256u) return {};
+    for (uint32_t i = 0u; i < occupied; ++i) {
+        const auto made = device.CreateBuffer(bd);
+        TD030_CHECK(made.IsOk());
+        if (!made) return {};
+        buffers[i] = made.Value();
+    }
+    CommandEncoder encoder;
+    CommandEncoderDescriptor encoderDesc{};
+    encoderDesc.arenaCapacityBytes = 8192u;
+    TD030_CHECK(encoder.Initialize(device, alloc, encoderDesc).IsOk());
+    TD030_CHECK(encoder.CopyBufferToBuffer(buffers[0], 0u, buffers[1], 0u, 16u).IsOk());
+    auto commands = encoder.Finish();
+    TD030_CHECK(commands.IsOk());
+    if (!commands) return {};
+    const auto token = device.Submit(commands.Value());
+    TD030_CHECK(token.IsOk());
+    if (!token) return {};
+    for (uint32_t i = 0u; i < occupied; ++i) TD030_CHECK(device.DestroyBuffer(buffers[i]).IsOk());
+    TD030_CHECK(device.PendingDeferredCount() == occupied);
+    return token.Value();
+}
+
 // ----------------------------------------------------------------------------
 // Dimension 2: Boundary (257x129 Odd Non-Aligned RT, 0-size / Clamped Viewport,
 //                        Max 16 Offscreen Targets Capacity, Resize Stale Capture)
 // ----------------------------------------------------------------------------
+// Leave unrelated work on the queue after an initialized, unused target.
+// The target's own fence is complete, so a world switch must not wait for it.
+void RunAttachmentRetirementSuite() noexcept {
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto result = NullDevice::Create(alloc, desc);
+    TD030_CHECK(result.IsOk());
+    if (!result) return;
+    auto device = std::move(result.Value());
+    SceneSpawnerScriptHost script{};
+    Runtime2DApp app{};
+    TD030_CHECK(InitApp(alloc, device.Get(), &script, app, "td030_retire").IsOk());
+    if (!app.IsInitialized()) return;
+    const auto slot = CreateRuntimeOffscreenTarget(app, 64u, 64u);
+    const auto snapshot = app.TryExportWorldSnapshot();
+    TD030_CHECK(slot.IsOk() && snapshot.IsOk());
+    if (!slot || !snapshot) return;
+    device->CompleteAllSubmissions();
+    device->Poll();
+    device->CollectGarbage();
+    const auto before = device->TextureRetirements();
+    {
+        const auto token = SaturateDeletionQueue(*device, alloc);
+        if (!token.IsValid()) return;
+        const auto oldWorld = app.ActiveWorldKey();
+        TD030_CHECK(app.ApplyWorldSnapshot(snapshot.Value()).IsOk());
+        TD030_CHECK(app.ActiveWorldKey() != oldWorld && !device->IsComplete(token));
+        TD030_CHECK(QueryRuntimeOffscreenTargetStatus(app, slot.Value()).IsErr());
+        const auto pending = device->TextureRetirements();
+        TD030_CHECK(pending.pendingTextures == before.pendingTextures + 1u);
+        TD030_CHECK(pending.queueFullRetries > before.queueFullRetries);
+    }
+    device->CompleteAllSubmissions();
+    device->Poll();
+    device->CollectGarbage();
+    const auto drained = device->TextureRetirements();
+    TD030_CHECK(drained.pendingTextures == 0u && drained.pendingViews == 0u);
+    TD030_CHECK(drained.reclaimedTextures == before.reclaimedTextures + 1u);
+    TD030_CHECK(CreateRuntimeOffscreenTarget(app, 64u, 64u).IsOk());
+    app.Shutdown();
+    device->CollectGarbage();
+    TD030_CHECK(device->TextureRetirements().pendingTextures == 0u);
+    TD030_CHECK(device->Stats().liveResources == 0u);
+}
+
+enum class FreshClearExit { Retry, SwitchWorld, Shutdown, LoseDevice, Camera };
+
+void RunFreshClearRetry(uint32_t occupied, FreshClearExit exit) noexcept {
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto result = NullDevice::Create(alloc, desc);
+    TD030_CHECK(result.IsOk());
+    if (!result) return;
+    auto device = std::move(result.Value());
+    Unique<NullDevice> replacement{};
+    SceneSpawnerScriptHost script{};
+    Runtime2DApp app{};
+    TD030_CHECK(InitApp(alloc, device.Get(), &script, app, "td030_fresh_clear").IsOk());
+    if (!app.IsInitialized()) return;
+    const uint32_t height = exit == FreshClearExit::Camera ? 2048u : 4096u;
+    if (exit == FreshClearExit::Camera) {
+        const auto first = CreateRuntimeOffscreenTarget(app, 4096u, height);
+        TD030_CHECK(first && SetRuntimeOffscreenTargetCamera(app, first.Value(), OffscreenCameraConfig{}));
+    }
+    device->CompleteAllSubmissions();
+    device->Poll();
+    const auto token = SaturateDeletionQueue(*device, alloc, occupied);
+    if (!token.IsValid()) return;
+    const auto before = device->Stats();
+    // The fresh RGBA8 parent fills the remaining budget. No cached
+    // backing exists to track its lifetime if the initial clear fails.
+    device->SimulateNextSubmitFailure(ErrorCode::IOError);
+    TD030_CHECK(CreateRuntimeOffscreenTarget(app, 4096u, height).Code() == ErrorCode::IOError);
+    TD030_CHECK(device->Stats().texturesCreated == before.texturesCreated + 1u);
+    const auto failed = device->TextureRetirements();
+    TD030_CHECK(failed.pendingTextures == (occupied >= 255u ? 1u : 0u));
+    TD030_CHECK(failed.pendingViews == (occupied == 256u ? 1u : 0u));
+    TD030_CHECK(!device->IsComplete(token));
+    if (exit == FreshClearExit::SwitchWorld) {
+        const auto snapshot = app.TryExportWorldSnapshot();
+        TD030_CHECK(snapshot && app.ApplyWorldSnapshot(snapshot.Value()));
+    }
+    if (occupied >= 255u) {
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            const auto retry = CreateRuntimeOffscreenTarget(app, 4096u, height);
+            TD030_CHECK(retry.Code() == ErrorCode::OutOfCapacity);
+            TD030_CHECK(device->Stats().texturesCreated == before.texturesCreated + 1u);
+            TD030_CHECK(device->Stats().submissionsSucceeded == before.submissionsSucceeded);
+            TD030_CHECK(!device->IsComplete(token));
+        }
+    }
+    if (exit == FreshClearExit::Camera) {
+        const auto frame = app.PresentFrameId();
+        TD030_CHECK(app.RenderFrame().Code() == ErrorCode::OutOfCapacity);
+        TD030_CHECK(app.PresentFrameId() == frame && !device->IsComplete(token));
+        TD030_CHECK(device->Stats().texturesCreated == before.texturesCreated + 1u);
+        TD030_CHECK(device->Stats().submissionsSucceeded == before.submissionsSucceeded);
+        device->CompleteSubmissionsUpTo(token.value);
+        TD030_CHECK(app.RenderFrame().IsOk());
+        TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 1u);
+    } else if (exit == FreshClearExit::LoseDevice) {
+        device->SimulateDeviceLost();
+        app.OnDeviceLost();
+        TD030_CHECK(device->TextureRetirements().pendingTextures == 0u);
+        auto next = NullDevice::Create(alloc, desc);
+        TD030_CHECK(next.IsOk());
+        if (!next) return;
+        replacement = std::move(next.Value());
+        TD030_CHECK(replacement->GetEpoch() != token.epoch);
+        TD030_CHECK(app.RebindDevice(replacement.Get()).IsOk());
+        TD030_CHECK(CreateRuntimeOffscreenTarget(app, 4096u, height).IsOk());
+    } else if (exit != FreshClearExit::Shutdown) {
+        if (occupied >= 255u) device->CompleteSubmissionsUpTo(token.value);
+        TD030_CHECK(CreateRuntimeOffscreenTarget(app, 4096u, height).IsOk());
+        TD030_CHECK(device->Stats().texturesCreated == before.texturesCreated + 2u);
+        TD030_CHECK(device->TextureRetirements().pendingTextures == 0u);
+        TD030_CHECK(device->TextureRetirements().pendingViews == 0u);
+    }
+    app.Shutdown();
+    if (replacement) {
+        replacement->CollectGarbage();
+        TD030_CHECK(replacement->Stats().liveResources == 0u);
+    } else {
+        device->CompleteAllSubmissions();
+        device->Poll();
+        TD030_CHECK(device->TextureRetirements().pendingTextures == 0u);
+        TD030_CHECK(device->TextureRetirements().pendingViews == 0u);
+        TD030_CHECK(device->Stats().liveResources == 0u);
+    }
+}
+
+// Sixteen RGBA8 images plus sixteen isolated frame candidates occupy
+// 67,094,528 bytes at 724x724 and 67,280,000 bytes at 725x725.
+// These figures describe the pool's 64 MiB accounting, before backend padding.
+void RunBudgetEdge(uint32_t size, bool fits) noexcept {
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto result = NullDevice::Create(alloc, desc);
+    TD030_CHECK(result.IsOk());
+    if (!result) return;
+    auto device = std::move(result.Value());
+    SceneSpawnerScriptHost script{};
+    Runtime2DApp app{};
+    TD030_CHECK(InitApp(alloc, device.Get(), &script, app, "td030_bytes").IsOk());
+    if (!app.IsInitialized()) return;
+    uint32_t slots[16]{};
+    OffscreenCameraConfig camera{};
+    camera.position = Vec2(100.0f, 100.0f);
+    for (auto& id : slots) {
+        const auto slot = CreateRuntimeOffscreenTarget(app, size, size);
+        TD030_CHECK(slot.IsOk());
+        if (!slot) return;
+        id = slot.Value();
+        TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, id, camera).IsOk());
+    }
+    device->CompleteAllSubmissions();
+    const auto submitted = device->Stats().submissionsSucceeded;
+    const auto oldFrame = app.PresentFrameId();
+    const auto rc = app.RenderFrame();
+    if (fits) {
+        TD030_CHECK(rc.IsOk() && QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 16u);
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            device->CompleteAllSubmissions();
+            camera.position.x += 1.0f;
+            for (const auto id : slots) {
+                TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, id, camera).IsOk());
+            }
+            TD030_CHECK(app.RenderFrame().IsOk());
+            TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 16u);
+        }
+    } else {
+        TD030_CHECK(rc.Code() == ErrorCode::OutOfCapacity);
+        TD030_CHECK(app.PresentFrameId() == oldFrame && device->Stats().submissionsSucceeded == submitted);
+        TD030_CHECK(ClearRuntimeOffscreenTargetCamera(app, slots[15]).IsOk());
+        TD030_CHECK(app.RenderFrame().IsOk());
+        TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 15u);
+    }
+    app.Shutdown();
+    device->CompleteAllSubmissions();
+    device->Poll();
+    device->CollectGarbage();
+    TD030_CHECK(device->Stats().liveResources == 0u);
+}
+
+enum class FailedClearRetry { None, Larger, SameSize, Saturated };
+
+void RunInitialBudget(bool full, bool backend, FailedClearRetry retry = FailedClearRetry::None) noexcept {
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto result = NullDevice::Create(alloc, desc);
+    TD030_CHECK(result.IsOk());
+    if (!result) return;
+    auto device = std::move(result.Value());
+    SceneSpawnerScriptHost script{};
+    Runtime2DApp app{};
+    TD030_CHECK(InitApp(alloc, device.Get(), &script, app, "td030_initial_budget").IsOk());
+    if (!app.IsInitialized()) return;
+    const uint32_t side = full ? 4096u : 2048u;
+    const auto a = CreateRuntimeOffscreenTarget(app, side, side);
+    TD030_CHECK(a.IsOk());
+    if (!a) return;
+    const auto reject = [&](uint32_t width, uint32_t height, ErrorCode reason) {
+        const auto before = device->Stats();
+        const auto previous = QueryRuntimeOffscreenTargetStatus(app, a.Value());
+        const auto frame = app.PresentFrameId();
+        const auto denied = CreateRuntimeOffscreenTarget(app, width, height);
+        const auto current = QueryRuntimeOffscreenTargetStatus(app, a.Value());
+        const auto after = device->Stats();
+        printf("ADMISSION %ux%u code=%u allocations=%llu submits=%llu\n", width, height,
+               static_cast<unsigned>(denied.Code()),
+               static_cast<unsigned long long>(after.texturesCreated - before.texturesCreated),
+               static_cast<unsigned long long>(after.submissionsSucceeded - before.submissionsSucceeded));
+        TD030_CHECK(denied.Code() == reason);
+        TD030_CHECK(before.texturesCreated == after.texturesCreated);
+        TD030_CHECK(before.submissionsSucceeded == after.submissionsSucceeded);
+        TD030_CHECK(previous && current && previous.Value().contentVersion == current.Value().contentVersion);
+        TD030_CHECK(frame == app.PresentFrameId());
+    };
+    reject(4097u, 1u, ErrorCode::InvalidArgument);
+    reject(4096u, 4096u, ErrorCode::OutOfCapacity);
+    if (backend) {
+        // A failed physical creation must preserve the backend error and cancel
+        // the candidate. The caller can retry on the same live device.
+        TextureDesc td{};
+        td.extent = {1u, 1u, 1u};
+        td.format = Format::RGBA8Unorm;
+        td.usage = TextureUsage::Sampled;
+        TextureHandle reserved[DeviceBase::kDefaultResourceTableBudget]{};
+        size_t used = 0u;
+        while (used < DeviceBase::kDefaultResourceTableBudget) {
+            const auto image = device->CreateTexture(td);
+            if (!image) {
+                TD030_CHECK(image.Code() == ErrorCode::OutOfCapacity);
+                break;
+            }
+            reserved[used++] = image.Value();
+        }
+        reject(8u, 8u, ErrorCode::OutOfCapacity);
+        while (used) TD030_CHECK(device->DestroyTexture(reserved[--used]).IsOk());
+        TD030_CHECK(CreateRuntimeOffscreenTarget(app, 8u, 8u).IsOk());
+    } else if (!full) {
+        OffscreenCameraConfig camera{};
+        camera.position = Vec2(100.0f, 100.0f);
+        TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, a.Value(), camera).IsOk());
+        TD030_CHECK(app.RenderFrame().IsOk());
+        device->CompleteAllSubmissions();
+        // A's original 16 MiB image is idle. Its allocation identity and texture
+        // must transfer together, without allocating another copy for B.
+        const auto count = device->Stats().texturesCreated;
+        const auto b = CreateRuntimeOffscreenTarget(app, side, side);
+        TD030_CHECK(b.IsOk() && device->Stats().texturesCreated == count);
+        if (!b) return;
+        TextureViewHandle borrowed{};
+        TextureHandle borrowedParent{};
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            camera.position.x += 1.0f;
+            TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, b.Value(), camera).IsOk());
+            const auto prior = device->AuditCount();
+            TD030_CHECK(app.RenderFrame().IsOk());
+            if (i == 0u) {
+                for (size_t j = prior; j < device->AuditLog().Size(); ++j) {
+                    const auto& event = device->AuditLog()[j];
+                    if (event.op != NullAuditOp::ResourceCreated || event.kind != ResourceKind::Texture) continue;
+                    const TextureHandle image(event.handle);
+                    const auto imageDesc = device->GetTextureDesc(image);
+                    if (!imageDesc || imageDesc.Value().extent.width != side) continue;
+                    const auto view = device->CreateTextureView(image, {});
+                    TD030_CHECK(view.IsOk());
+                    if (view) {
+                        borrowed = view.Value();
+                        borrowedParent = image;
+                    }
+                    break;
+                }
+                TD030_CHECK(borrowed.IsValid());
+            }
+        }
+        // Two published targets and B's in-flight previous frame leave less than
+        // 32 MiB available. An unrelated creation must not force completion.
+        const auto latest = app.Renderer()->LastSubmissionToken();
+        TD030_CHECK(latest.IsValid() && !device->IsComplete(latest));
+        reject(4096u, 2048u, ErrorCode::OutOfCapacity);
+        TD030_CHECK(!device->IsComplete(latest));
+        device->CompleteAllSubmissions();
+        SubmissionToken pressure{};
+        if (retry == FailedClearRetry::Saturated) {
+            pressure = SaturateDeletionQueue(*device, alloc);
+            if (!pressure.IsValid()) return;
+        }
+        const auto oldPending = device->TextureRetirements().pendingTextures;
+        if (retry != FailedClearRetry::None) {
+            // Reuse the idle 16 MiB image, then fail its initial clear. Even
+            // after the pool cancels the candidate an external view pins it.
+            const auto oldCount = device->Stats().texturesCreated;
+            device->SimulateNextSubmitFailure(ErrorCode::IOError);
+            TD030_CHECK(CreateRuntimeOffscreenTarget(app, side, side).Code() == ErrorCode::IOError);
+            TD030_CHECK(device->Stats().texturesCreated == oldCount);
+            TD030_CHECK(device->TextureRetirements().pendingTextures == oldPending + 1u);
+            TD030_CHECK(device->GetTextureDesc(borrowedParent).IsOk());
+            if (retry == FailedClearRetry::SameSize) reject(side, side, ErrorCode::OutOfCapacity);
+            TD030_CHECK(device->GetTextureDesc(borrowedParent).IsOk());
+        }
+        // Even a completed frame can be pinned by an independent view. A
+        // rejected eviction must not create a new image or retire twice.
+        reject(4096u, 2048u, ErrorCode::OutOfCapacity);
+        reject(4096u, 2048u, ErrorCode::OutOfCapacity);
+        TD030_CHECK(device->TextureRetirements().pendingTextures == oldPending + 1u);
+        if (retry == FailedClearRetry::Saturated) {
+            TD030_CHECK(device->TextureRetirements().pendingViews == 1u);
+            TD030_CHECK(device->DestroyTextureView(borrowed).Code() == ErrorCode::OutOfCapacity);
+            TD030_CHECK(!device->IsComplete(pressure));
+            device->CompleteSubmissionsUpTo(pressure.value);
+            device->Poll();
+            // A failed attachment invalidation must be retried even without rendering a new frame.
+            reject(side, side, ErrorCode::OutOfCapacity);
+        }
+        TD030_CHECK(device->DestroyTextureView(borrowed).IsOk());
+        device->Poll();
+        device->CollectGarbage();
+        TD030_CHECK(device->TextureRetirements().pendingTextures == oldPending);
+        TD030_CHECK(device->GetTextureDesc(borrowedParent).IsErr());
+        if (retry == FailedClearRetry::SameSize || retry == FailedClearRetry::Saturated) {
+            // The failed transfer cannot become a cache hit when the allocator
+            // issues the same size again. A new parent must be created once.
+            const auto oldCount = device->Stats().texturesCreated;
+            TD030_CHECK(CreateRuntimeOffscreenTarget(app, side, side).IsOk());
+            TD030_CHECK(device->Stats().texturesCreated == oldCount + 1u);
+            TD030_CHECK(device->GetTextureDesc(borrowedParent).IsErr());
+        } else {
+            const auto published = QueryRuntimeOffscreenTargetStatus(app, b.Value());
+            // Reclaim idle storage, then fail the new clear. Existing owners stay live.
+            device->SimulateNextSubmitFailure(ErrorCode::IOError);
+            TD030_CHECK(CreateRuntimeOffscreenTarget(app, 4096u, 2048u).Code() == ErrorCode::IOError);
+            const auto still = QueryRuntimeOffscreenTargetStatus(app, b.Value());
+            TD030_CHECK(still && published && still.Value().contentVersion == published.Value().contentVersion);
+            TD030_CHECK(CreateRuntimeOffscreenTarget(app, 4096u, 2048u).IsOk());
+        }
+        TD030_CHECK(app.RenderFrame().IsOk());
+        TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 0u);
+    }
+    app.Shutdown();
+    device->CompleteAllSubmissions();
+    device->Poll();
+    device->CollectGarbage();
+    TD030_CHECK(device->Stats().liveResources == 0u);
+}
+
 void RunBoundarySuite() noexcept {
     HeapAllocator heapAlloc;
     AllocatorContext alloc = heapAlloc.Context();
@@ -569,6 +1436,11 @@ void RunBoundarySuite() noexcept {
     TD030_CHECK(stOdd.IsOk() && stOdd.Value().width == 257u && stOdd.Value().height == 129u);
     TD030_CHECK(!stOdd.Value().clampedEmptyViewport);
     TD030_CHECK(stOdd.Value().extractedDrawCount >= 1u);
+    const auto viewportCenter = HitTestRuntimeNovaViewLogical(app, Vec2(82.0f, 61.0f));
+    TD030_CHECK(viewportCenter.IsOk() && viewportCenter.Value().hit && viewportCenter.Value().hasWorldPoint &&
+                NearF(viewportCenter.Value().worldPoint.x, 100.0f) && NearF(viewportCenter.Value().worldPoint.y, 100.0f));
+    const auto outside = HitTestRuntimeNovaViewLogical(app, Vec2(160.0f, 61.0f));
+    TD030_CHECK(outside.IsOk() && outside.Value().hit && !outside.Value().hasWorldPoint);
 
     Array<uint8_t> oddRgba(alloc);
     TD030_CHECK(AllocZeroBytes(oddRgba, 257u * 129u * 4u));
@@ -593,9 +1465,21 @@ void RunBoundarySuite() noexcept {
     for (uint32_t i = 1u; i < 16u; ++i) {
         Result<uint32_t> extra = CreateRuntimeOffscreenTarget(app, 32u, 32u);
         TD030_CHECK(extra.IsOk());
+        if (extra) {
+            OffscreenCameraConfig active{};
+            active.position = Vec2(100.0f, 100.0f);
+            TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, extra.Value(), active).IsOk());
+        }
     }
     Result<uint32_t> overCap = CreateRuntimeOffscreenTarget(app, 32u, 32u);
     TD030_CHECK(overCap.IsErr() && overCap.Code() == ErrorCode::OutOfCapacity);
+
+    // All sixteen published images must fit alongside their new candidates.
+    oddCam.hasViewportRect = false;
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtOdd, oddCam).IsOk());
+    device->CompleteAllSubmissions();
+    TD030_CHECK(app.RenderFrame().IsOk());
+    TD030_CHECK(QueryRuntimeFramePathTelemetry(app).offscreenTargetsRendered == 16u);
 
     // 4. Resize invalidates old-size Path C captures -> Readback returns StaleLease!
     TD030_CHECK(RequestRuntimeWorldCapture(app).IsOk());
@@ -616,6 +1500,11 @@ void RunBoundarySuite() noexcept {
     staleBuf.Reset();
     oddRgba.Reset();
     app.Shutdown();
+    device->CompleteAllSubmissions();
+    device->Poll();
+    device->CollectGarbage();
+    TD030_CHECK(device->TextureRetirements().pendingTextures == 0u);
+    TD030_CHECK(device->Stats().liveResources == 0u);
     device.Reset();
     TD030_CHECK(heapAlloc.ActiveCount() == 0u);
     TD030_CHECK(heapAlloc.ActiveBytes() == 0u);
@@ -713,6 +1602,11 @@ void RunPerfSuite() noexcept {
            blurPeakBytes, totalOffscreenNs / kPerfFrames, totalEncodeNs / kPerfFrames, totalPresentNs / kPerfFrames);
 
     app.Shutdown();
+    device->CompleteAllSubmissions();
+    device->Poll();
+    device->CollectGarbage();
+    TD030_CHECK(device->TextureRetirements().pendingTextures == 0u);
+    TD030_CHECK(device->Stats().liveResources == 0u);
     device.Reset();
     TD030_CHECK(heapAlloc.ActiveCount() == 0u);
     TD030_CHECK(heapAlloc.ActiveBytes() == 0u);
@@ -722,6 +1616,21 @@ void RunPerfSuite() noexcept {
 
 int main() {
     RunNormalFailureRecoverySuite();
+    RunAttachmentRetirementSuite();
+    RunFreshClearRetry(256u, FreshClearExit::Retry);
+    RunFreshClearRetry(255u, FreshClearExit::SwitchWorld);
+    RunFreshClearRetry(256u, FreshClearExit::LoseDevice);
+    RunFreshClearRetry(256u, FreshClearExit::Shutdown);
+    RunFreshClearRetry(254u, FreshClearExit::Retry);
+    RunFreshClearRetry(256u, FreshClearExit::Camera);
+    RunBudgetEdge(724u, true);
+    RunBudgetEdge(725u, false);
+    RunInitialBudget(true, false);
+    RunInitialBudget(false, false);
+    RunInitialBudget(false, true);
+    RunInitialBudget(false, false, FailedClearRetry::Larger);
+    RunInitialBudget(false, false, FailedClearRetry::SameSize);
+    RunInitialBudget(false, false, FailedClearRetry::Saturated);
     RunBoundarySuite();
     RunPerfSuite();
 

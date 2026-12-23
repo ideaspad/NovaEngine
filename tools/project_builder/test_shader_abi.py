@@ -41,6 +41,7 @@ module.exports = async () => ({
   },
   _nova_r2d_last_error: () => error, UTF8ToString: s => s,
   _nova_r2d_register_project_png() {}, _nova_r2d_submit_level_read() {},
+  _nova_r2d_text_state() {}, _nova_r2d_text_edit() {},
   _nova_r2d_advance_frame() {}, _nova_r2d_render() {}, _nova_r2d_shutdown() {},
   lengthBytesUTF8: s => s.length, _malloc: () => 8, _free() {}, stringToUTF8() {}
 });

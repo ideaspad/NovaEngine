@@ -595,8 +595,8 @@ bool ParseBackendTypeName(StringView text, rhi::BackendType& outBackend) noexcep
 }
 
 bool DiskCacheHeader::MatchesRuntime(const DiskCacheIdentity& runtime) const noexcept {
-    return gpuVendorId != 0 && deviceId != 0 && engineCacheVersion != 0 &&
-           !driverVersion.View().IsEmpty() && driverVersion.View() != StringView("0.0.0") &&
+    const rhi::ShaderCacheIdentity identity{gpuVendorId, deviceId, driverVersion.View()};
+    return identity.IsAvailable() && engineCacheVersion != 0 &&
            !buildId.View().IsEmpty() && IsSupportedShaderBackend(backendType) &&
            gpuVendorId == runtime.gpuVendorId && deviceId == runtime.deviceId &&
            backendType == runtime.backendType && engineCacheVersion == runtime.engineCacheVersion &&

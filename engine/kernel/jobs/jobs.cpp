@@ -5,6 +5,18 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <pthread.h>
+#endif
 #define NOVA_NATIVE_WORKERS 1
 #else
 #define NOVA_NATIVE_WORKERS 0
@@ -36,18 +48,80 @@ struct Deque {
     }
 };
 } // namespace
+#if NOVA_NATIVE_WORKERS && defined(NOVA_JOB_TEST_HOOKS)
+namespace testing {
+// Scoped to the submitting thread in the standalone stress binary only.
+thread_local unsigned failLaunchIndex = kMaxWorkers;
+void FailLaunchAt(unsigned index) {
+    failLaunchIndex = index;
+}
+} // namespace testing
+#endif
 struct JobSystem::Pool {
     Deque queues[kMaxWorkers];
 #if NOVA_NATIVE_WORKERS
     std::mutex lock;
     std::condition_variable wake;
     std::condition_variable drained;
-    std::thread threads[kMaxWorkers];
+    // Use a fallible launch primitive. std::thread construction cannot report
+    // a resource-limit failure to an exception-disabled target.
+    struct Thread {
+        JobSystem* owner = nullptr;
+        unsigned index = 0;
+#if defined(_WIN32)
+        HANDLE handle = nullptr;
+        static unsigned __stdcall Run(void* raw) {
+#else
+        pthread_t handle{};
+        static void* Run(void* raw) {
+#endif
+            auto& self = *static_cast<Thread*>(raw);
+            self.owner->Worker(self.index);
+            return 0;
+        }
+        bool Launch(JobSystem& jobs, unsigned slot) {
+            owner = &jobs;
+            index = slot;
+#if defined(NOVA_JOB_TEST_HOOKS)
+            if (testing::failLaunchIndex == slot) {
+                return false;
+            }
+#endif
+#if defined(_WIN32)
+            handle = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, Run, this, 0, nullptr));
+            return handle != nullptr;
+#else
+            return pthread_create(&handle, nullptr, Run, this) == 0;
+#endif
+        }
+        void Join() {
+#if defined(_WIN32)
+            if (WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0 || !CloseHandle(handle)) {
+                abort(); // The pool cannot release storage while a worker may still borrow it.
+            }
+#else
+            if (pthread_join(handle, nullptr) != 0) {
+                abort();
+            }
+#endif
+        }
+    };
+    Thread threads[kMaxWorkers];
     bool stop = false;
     unsigned sleeping = 0;
     uint64_t sleeps = 0;
     uint64_t wakes = 0;
     uint64_t emptyWakes = 0;
+    void StopThreads(unsigned started) {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            stop = true;
+        }
+        wake.notify_all();
+        for (unsigned i = 0; i < started; ++i) {
+            threads[i].Join();
+        }
+    }
 #endif
 };
 
@@ -57,6 +131,9 @@ NoWaitScope::NoWaitScope() {
 }
 NoWaitScope::~NoWaitScope() {
     --noWaitDepth;
+}
+bool JobSystem::CanWait() noexcept {
+    return !runningPool && !noWaitDepth;
 }
 Metrics JobSystem::Progress() const {
     if (!m_started) {
@@ -80,11 +157,15 @@ Result<void> JobSystem::Start(AllocatorContext allocator, unsigned requested) {
     if (m_started) {
         return Fail(ErrorCode::InvalidState, "already started");
     }
+    if (!CanWait()) {
+        return Fail(ErrorCode::InvalidState, "worker startup requires a waitable owner");
+    }
     m_pool = MakeUnique<Pool>(allocator);
     if (!m_pool) {
         return Fail(ErrorCode::OutOfMemory, "pool");
     }
     m_current = {};
+    m_last = {};
     m_ready = 0;
     m_running = 0;
     m_remaining = 0;
@@ -101,7 +182,13 @@ Result<void> JobSystem::Start(AllocatorContext allocator, unsigned requested) {
         m_workers = kMaxWorkers;
     }
     for (unsigned i = 0; i < m_workers; ++i) {
-        m_pool->threads[i] = std::thread(&JobSystem::Worker, this, i);
+        if (!m_pool->threads[i].Launch(*this, i)) {
+            // No submission is possible until Start returns. Joining before
+            // publishing the fallback leaves no workers on the inline queue.
+            m_pool->StopThreads(i);
+            m_workers = 0;
+            break;
+        }
     }
 #else
     (void)requested;
@@ -146,20 +233,13 @@ bool JobSystem::Stop() {
     if (!m_started) {
         return true;
     }
-    if (runningPool || noWaitDepth) {
+    if (!JobSystem::CanWait()) {
         return false;
     }
     Close();
     (void)CancelAndDrain();
 #if NOVA_NATIVE_WORKERS
-    {
-        std::lock_guard<std::mutex> guard(m_pool->lock);
-        m_pool->stop = true;
-    }
-    m_pool->wake.notify_all();
-    for (unsigned i = 0; i < m_workers; ++i) {
-        m_pool->threads[i].join();
-    }
+    m_pool->StopThreads(m_workers);
 #endif
     m_pool.Reset();
     m_started = false;
@@ -174,6 +254,10 @@ void JobSystem::Enqueue(unsigned node, unsigned owner) {
     }
 }
 Result<void> JobSystem::Submit(const Plan& plan, Identity ticket, Work work, void* context, Release release) {
+    return SubmitPlan(plan, ticket, work, context, release, false);
+}
+Result<void> JobSystem::SubmitPlan(const Plan& plan, Identity ticket, Work work, void* context, Release release,
+                                   bool continueRange) {
     if (runningPool || !m_started || m_active) {
         return Fail(ErrorCode::InvalidState, "busy or not started");
     }
@@ -197,7 +281,9 @@ Result<void> JobSystem::Submit(const Plan& plan, Identity ticket, Work work, voi
         m_failed = false;
         m_abortRequested.store(false, std::memory_order_release);
         m_active = true;
-        m_current = {};
+        if (!continueRange) {
+            m_current = {};
+        }
         m_errors.Fill({});
         m_remaining = plan.count;
         for (unsigned i = 0; i < plan.count; ++i) {
@@ -268,7 +354,12 @@ void JobSystem::Execute(unsigned node) {
 }
 unsigned JobSystem::Complete(unsigned node, unsigned worker) {
     --m_running;
-    m_current.completion[m_current.returned++] = node;
+    // A subsequent range wave starts only after kMaxNodes returns. Preserve
+    // the prefix and keep counting without overrunning its fixed capacity.
+    if (m_current.returned < kMaxNodes) {
+        m_current.completion[m_current.returned] = node;
+    }
+    ++m_current.returned;
     if (m_failed || m_cancel) {
         if (!m_running) {
             m_remaining = 0;
@@ -359,7 +450,7 @@ Result<bool> JobSystem::Pump(unsigned budget) {
     return m_remaining == 0;
 }
 Result<void> JobSystem::Wait(Identity expected) {
-    if (runningPool || noWaitDepth || !m_active) {
+    if (!JobSystem::CanWait() || !m_active) {
         return Fail(ErrorCode::InvalidState, "worker or idle barrier");
     }
     if (!m_workers) {
@@ -398,7 +489,7 @@ Result<void> JobSystem::Wait(Identity expected) {
     return {};
 }
 Result<void> JobSystem::CancelAndDrain() {
-    if (runningPool || noWaitDepth) {
+    if (!JobSystem::CanWait()) {
         return Fail(ErrorCode::InvalidState, "worker cancellation");
     }
     if (!m_active) {
@@ -441,7 +532,7 @@ struct RangeWaveState {
 
 Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, RangeWork work, void* context,
                               unsigned grain) {
-    if (runningPool || noWaitDepth || !jobs.m_started || jobs.m_active) {
+    if (!JobSystem::CanWait() || !jobs.m_started || jobs.m_active) {
         return Fail(ErrorCode::InvalidState, "busy or not started");
     }
 #if NOVA_NATIVE_WORKERS
@@ -484,6 +575,12 @@ Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, 
                 jobs.m_current.completion[jobs.m_current.returned] = chunkIndex;
             }
             ++jobs.m_current.returned;
+            // Match Wait(): Close revokes the ticket even if the claimed
+            // callback reports a failure as it returns from cancellation.
+            if (jobs.m_cancel) {
+                status = Fail(ErrorCode::Canceled, "revoked ticket");
+                break;
+            }
             if (!chunkRes) {
                 jobs.m_failed = true;
                 jobs.m_abortRequested.store(true, std::memory_order_release);
@@ -492,10 +589,6 @@ Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, 
                     error.position = chunkIndex;
                 }
                 status = error;
-                break;
-            }
-            if (jobs.m_cancel) {
-                status = Fail(ErrorCode::Canceled, "revoked ticket");
                 break;
             }
             start += len;
@@ -528,7 +621,7 @@ Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, 
         }
         plan.count = waveNodes;
         wave.firstChunk = chunkBase;
-        Result<void> submitted = jobs.Submit(plan, ticket, RangeWaveState::Run, &wave);
+        Result<void> submitted = jobs.SubmitPlan(plan, ticket, RangeWaveState::Run, &wave, nullptr, chunkBase != 0);
         if (!submitted) {
             return submitted;
         }

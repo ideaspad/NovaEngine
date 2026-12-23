@@ -4,7 +4,7 @@
 
 ## 1. 依赖与执行
 
-**现状与收敛（[RFC-0012](rfc/0012-p0-lean-playable-web-core.md)）**　[任务图](../engine/kernel/jobs/graph.hpp) 每图最多 32 个节点，[作业池](../engine/kernel/jobs/jobs.cpp) 一次接收一张图且队列共用一把池锁（锁内移除冗余原子递减，锁外唤醒并修复 `CancellationRequested()` 锁争抢与漏报失败、`Wait()` 保留原始 `error.position`）。[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 在 Emscripten 下设置零工作线程、默认整段一块。Web 单线程主路径新增零排序轻量 `ParallelForRange`，纯视锥裁剪等无消费者读取 `Fact` 的派生计算不再构造并堆排丢弃的 `Fact` 数组。按 [ADR-0024](adr/0024-four-platform-delivery.md)，Windows、Android、iOS 原生多核目标均保留原生池与确定性对照（当前已实测原生池以 Android NDK 专项为主，Windows/iOS 随原生路径重建与落地补齐）。
+**现状与收敛（[RFC-0012](rfc/0012-p0-lean-playable-web-core.md)）**　[任务图](../engine/kernel/jobs/graph.hpp) 每图最多 32 个节点，[作业池](../engine/kernel/jobs/jobs.cpp) 一次接收一张图，队列共用一把池锁。`CancellationRequested()` 无锁读取，`Wait()` 保留原始 `error.position`。[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 在 Emscripten 下设置零工作线程，逐块内联执行。视锥裁剪等不需要事实排序的派生计算使用 `ParallelForRange`，省去 `Fact` 数组与排序。按 [ADR-0024](adr/0024-four-platform-delivery.md)，Windows、Android、iOS 原生多核目标均保留原生池与确定性对照，各平台独立验收。
 
 ### 03 实施决定
 
@@ -16,9 +16,11 @@
 | [任务数据](../engine/kernel/jobs/jobs.hpp) | 保留定长 `Plan`，每节点一个 32 位前置掩码，另列拓扑序、剩余依赖数、错误和完成顺序。队列只存节点下标。输入按源序冻结在连续数组，`Chunk` 记录起点与长度，各块独占候选输出区间。上下文引用的列在排空前只读，跨写入点必须先复制或持有不可变快照。 |
 | Web 内联与原生默认 | Web 固定零工作线程。原生壳（Windows/Android/iOS）支持显式配置单线程对照与多线程池。内联模式在队列 0 先进先出，`Pump` 的预算单位是节点，`Wait` 排完当前图。只允许非权威工作跨帧保留游标。固定步在首次读取结果前整批提交，禁止在半个 tick 公开中间状态，遵守[时钟与暂停](scene.md)。 |
 | 原生多核（Windows/Android/iOS） | 启用原生池并按目标平台记录实际工作线程数（当前已有 Android NDK 专项，Windows 与 iOS 随 [ADR-0024](adr/0024-four-platform-delivery.md) 落地补测）。上限为请求数、8、可用硬件线程数减一中的最小值，硬件线程数未知或小于 2 时退回内联。每个工作线程使用 32 槽定长双端队列。根节点入队列 0，后继入解锁它的工作线程队列。本地从尾部取，空闲者轮询其他队列从头部窃取。保留一把池锁保护领取、就绪数、在途数和撤销状态，在锁外调用任务和释放回调。 |
-| 唤醒与同步 | 工作线程在同一把池锁下循环检查停机或可领取条件。按本次新增就绪数与休眠线程数的较小值逐个唤醒，停机广播。完成者在写完候选结果和释放回调结束后，以 acquire/release 递减后继依赖，仅最后一个生产者入队后继。剩余数归零以 release 发布并通知等待者，所有者以 acquire 复查。禁止在工作线程、持锁区或 `NoWaitScope` 内等待。 |
+| 唤醒与同步 | 工作线程在同一把池锁下循环检查停机或可领取条件。提交时按新增就绪数与休眠线程数的较小值逐个唤醒，完成时为当前线程保留一项就绪工作，停机广播。写完候选结果并结束释放回调后，在池锁内递减后继依赖，仅最后一个生产者入队后继。剩余数归零后通知等待者，所有者在同一把锁下复查。禁止在工作线程、持锁区或 `NoWaitScope` 内等待业务屏障。 |
 
-**粒度和成本**　输入量为 N，块长为 G，块数为 ⌈N/G⌉。空输入由消费者直接发布空结果。普通批处理沿用默认 256 项一块。正式可见性在[当前 64 个角色上限](../engine/runtime_2d/runtime2d_types.hpp)内整段一块，复用持久批次的已预留容量。仅在 Android 多核专项对照其他块长，固定输入和配置，不按完成时刻动态切块。超过 32 块的独立变换用 `ParallelForWaves`，整批预留，逐波排空，最后一次发布。不可拆的依赖图超限直接拒绝。
+**粒度和成本**　输入量为 N，块长为 G，块数为 ⌈N/G⌉。空输入由消费者直接发布空结果。普通批处理沿用默认 256 项一块。[正式可见性](../engine/runtime_2d/runtime_app_sim.cpp)按冻结的存活实体数执行 `ParallelForRange`，默认每块 64 项，按配置固定分块。零工作线程逐块内联，原生多线程每波最多 32 块。需要事实排序的独立变换用 `ParallelForWaves`，整批预留，逐波排空，最后一次发布。不可拆的依赖图超限直接拒绝。
+
+**C03-1220 计量与恢复**　原生池任一工作线程创建失败时，通知已启动线程退出，全部回收后降级为零线程，`Workers()` 报告实际并发度。所有者可在 `Stop` 后重新 `Start`。池存储分配失败仍返回错误。平台线程句柄只在私有实现出现。普通图和 `Batch` 仍按图计量。`ParallelForRange` 的 `Last()` 汇总本次所有波实际领取、归还、窃取和队列峰值，失败也保留已执行数。`completion` 只含前 32 次完成，读取上限为 `min(returned, kMaxNodes)`。睡眠与唤醒沿用池生命周期累计值。修正前双线程执行 65 个块时只报告末波 1 个，修正后快照计数按 65 个消费。公共布局与调用方式保持不变，按 [RFC-0019](rfc/0019-runtime-transactions.md) 重建库与消费方，复测 32、33、64、65 块及部分线程启动失败后的重试。
 
 每波 V 个节点、W 个工作线程。保留前置掩码和完成时线性扫描，调度扫描合计 O(V²)，单次查找可领取任务 O(max(1,W))。图编译另有显式依赖按名称查找成本，E 个引用最多比较 O(EV) 次名称。全批冻结和复制 O(N)，事实原地堆排 O(N log N)，暂存 O(N)，分波只限制队列容量。先测量准备、抢锁、空唤醒、等待、归并和实际消费，再决定是否有依据改变布局。
 
@@ -47,7 +49,7 @@
 
 ## 4. 正式游戏验收（领域 03 · CHECK-04）
 
-**现状**　[调度专项](../tests/check04_job_gameplay/evidence.md)记录独立模拟的 60 步跨端一致性与取消排空结果。[Runtime2D](../engine/runtime_2d/runtime_app.cpp) 的 `StagePostUpdate` 已调用 `ExecuteActorVisibilityJobPass`，将可见性结果传给渲染器。应分别核实表现剔除和权威玩法是否消费真实任务结果。仅对照派发计数或独立校验和不能完成 [CHECK-04](../specs/006-m5/work.md)。
+**现状**　[调度专项](../tests/check04_job_gameplay/evidence.md)记录独立模拟的 60 步跨端一致性与取消排空结果。[Runtime2D](../engine/runtime_2d/runtime_app_sim.cpp) 在固定步调用 `ExecuteVisibilityPass`，计算候选可见性并核销世界票据。应分别核实表现剔除和权威玩法是否消费真实任务结果。仅对照派发计数或独立校验和不能完成 [CHECK-04](../specs/006-m5/work.md)。
 
 **实施顺序与验收**　按[工业级验收方案](engineering/PRODUCTION_READINESS.md)逐步交接，前一步反例保留在后续回归中。
 

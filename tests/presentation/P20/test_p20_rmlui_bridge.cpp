@@ -813,12 +813,44 @@ void TestP20_06_HitTestingCoordinatesAndCapture() noexcept {
     // Open right boundary x=168 (logical) => REJECT!
     CHECK(kUnit, !bridge.HitTestLogical(Vec2(168.0f, 156.0f), 2.0f, 11u).hit);
 
+    // Another viewport may publish the same generation and metrics.
+    CameraInverseToken otherViewport = rtDesc.cameraToken;
+    otherViewport.viewportId = 3u;
+    CHECK(kUnit, bridge.UpdateTargetContent(1u, 1u, 1u, rtTex, true, otherViewport).IsOk());
+    const SlotHitResult staleViewport = bridge.HitTestHostPhysical(Vec2(144.0f, 312.0f), 2.0f, 11u);
+    CHECK(kUnit, !staleViewport.hit && !staleViewport.hasWorldPoint &&
+                     staleViewport.rejectReason == ErrorCode::StaleLease);
+    CHECK(kUnit, bridge.UpdateTargetContent(1u, 1u, 1u, rtTex, true, rtDesc.cameraToken).IsOk());
+    const SlotHitResult sameViewport = bridge.HitTestHostPhysical(Vec2(144.0f, 312.0f), 2.0f, 11u);
+    CHECK(kUnit, sameViewport.hit && sameViewport.hasWorldPoint);
+
     // Expire camera token generation -> MUST reject with StaleLease!
     CameraInverseToken newCam = rtDesc.cameraToken;
     newCam.cameraGeneration = 8u;
     CHECK(kUnit, bridge.UpdateTargetContent(1u, 2u, 1u, rtTex, true, newCam).IsOk());
     const SlotHitResult h2Expired = bridge.HitTestHostPhysical(Vec2(144.0f, 312.0f), 2.0f, 11u);
     CHECK(kUnit, !h2Expired.hit && h2Expired.rejectReason == ErrorCode::StaleLease);
+
+    // C11: flip local Y and rotate a quarter turn. Target (128,384) now lies
+    // at host physical (312,144). The UI box remains interactive outside the camera.
+    newCam.hasPixelViewport = true;
+    newCam.pixelViewport = RectF{128.0f, 384.0f, 256.0f, 448.0f};
+    newCam.targetPixelToWorld = Transform2D(0, -1, 400, 1, 0, -100);
+    CHECK(kUnit, bridge.UpdateTargetContent(1u, 3u, 1u, rtTex, true, newCam).IsOk());
+    g2.ancestorTransform = Transform2D(0, 1, 0, 1, 0, 0);
+    CHECK(kUnit, bridge.PrepareFrame(11u).IsOk());
+    CHECK(kUnit, bridge.RenderSlotInPlace(doc2.Value(), g2).IsOk());
+    CHECK(kUnit, bridge.FinalizeAndPublishFrame().IsOk());
+    const auto corner = bridge.HitTestHostPhysical(Vec2(312, 144), 2.0f, 11u);
+    CHECK(kUnit, corner.hit && corner.hasWorldPoint && ApproxEq(corner.worldPoint.x, 16.0f) &&
+                     ApproxEq(corner.worldPoint.y, 28.0f));
+    const auto outsideLeft = bridge.HitTestHostPhysical(Vec2(312, 143), 2.0f, 11u);
+    const auto outsideRight = bridge.HitTestHostPhysical(Vec2(312, 208), 2.0f, 11u);
+    const auto outsideBottom = bridge.HitTestHostPhysical(Vec2(344, 144), 2.0f, 11u);
+    CHECK(kUnit, outsideLeft.hit && !outsideLeft.hasWorldPoint);
+    CHECK(kUnit, outsideRight.hit && !outsideRight.hasWorldPoint);
+    CHECK(kUnit, outsideBottom.hit && !outsideBottom.hasWorldPoint);
+    CHECK(kUnit, !bridge.HitTestHostPhysical(Vec2(312, 144), 2.0f, 10u).hit);
 
     // InputMode::Shape contour hit test (triangle inside 100x100) + singular matrix skip.
     SlotBindingDesc shapeSlot = ex1Slot;

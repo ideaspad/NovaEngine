@@ -1,4 +1,5 @@
 #include "nef1_compiler.hpp"
+#include "vfx_data_loader.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,12 +79,13 @@ void PrintDiagJson(const Nef1Diagnostic& d) noexcept {
 } // namespace
 
 // Host-only CLI entry point for P09 Asset Baker (effect-cook.md §1):
+//   nova_vfx_cook_cli validate-emitter <schema-1.json>
 //   nova_vfx_cook_cli scan     <source.json> [expectedGuidHex16]
-//   nova_vfx_cook_cli compile  <source.json> <output.nbl1> [--tier 0..3] [--variant N] [--test-reflection]
+//   nova_vfx_cook_cli compile  <source.json> <output.nbl1> [--tier 0..3] [--variant N] [--test-reflection|--live-burst|--live-timed]
 //   nova_vfx_cook_cli readback <input.nbl1>  [expectedSha256Hex]
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: nova_vfx_cook_cli <scan|compile|readback> <input> [args...]\n");
+        fprintf(stderr, "Usage: nova_vfx_cook_cli <scan|compile|readback|validate-emitter> <input> [args...]\n");
         return 2;
     }
 
@@ -95,6 +97,26 @@ int main(int argc, char** argv) {
     if (!ReadWholeFile(argv[2], alloc, inputBytes)) {
         fprintf(stderr, "{\"ok\":false,\"message\":\"failed to read input file\"}\n");
         return 3;
+    }
+
+    if (op == StringView("validate-emitter")) {
+        if (argc != 3) return 2;
+        const StringView src(reinterpret_cast<const char*>(inputBytes.Data()), inputBytes.Size());
+        VfxLoadOptions opts{};
+        opts.tier = VfxQualityTier::High;
+        opts.builtinCanvas = true;
+        const auto result = LoadEmitterFromJson(src, opts);
+        if (result.IsErr()) {
+            const Error& e = result.GetError();
+            fprintf(stderr, "VFX emitter rejected (code=%u, position=%u): %.*s\n",
+                    static_cast<unsigned>(e.code), static_cast<unsigned>(e.position),
+                    static_cast<int>(e.message.Size()), e.message.Data());
+            return 1;
+        }
+        char sha[65]{};
+        FormatSha256Hex(ComputeSha256(src), sha);
+        printf("{\"ok\":true,\"kind\":\"vfx-emitter\",\"sourceSha256\":\"%s\"}\n", sha);
+        return 0;
     }
 
     Nef1Diagnostic diag{};
@@ -135,7 +157,11 @@ int main(int argc, char** argv) {
             return 2;
         }
         Nef1CompileRequest req{};
-        req.useDefaultTestReflection = true;
+        Nef1TargetVariantSpec liveVariants[5]{};
+        bool liveBurst = false;
+        bool liveTimed = false;
+        bool testReflection = false;
+        req.useDefaultTestReflection = false;
         req.verifyRoundTrip = true;
         for (int i = 4; i < argc; ++i) {
             const StringView arg(argv[i], strlen(argv[i]));
@@ -144,8 +170,31 @@ int main(int argc, char** argv) {
             } else if (arg == StringView("--variant") && i + 1 < argc) {
                 req.variant = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
             } else if (arg == StringView("--test-reflection")) {
-                req.useDefaultTestReflection = true;
+                testReflection = true;
+            } else if (arg == StringView("--live-burst")) {
+                liveBurst = true;
+            } else if (arg == StringView("--live-timed")) {
+                liveTimed = true;
+            } else {
+                fprintf(stderr, "invalid compile option\n");
+                return 2;
             }
+        }
+        if (testReflection) {
+            if (liveBurst || liveTimed) {
+                fprintf(stderr, "test reflection cannot be combined with a production burst layout\n");
+                return 2;
+            }
+            req.useDefaultTestReflection = true;
+        } else {
+            constexpr uint8_t quad = static_cast<uint8_t>(Nef1OutputKind::Quad);
+            constexpr uint8_t trail = static_cast<uint8_t>(Nef1OutputKind::Trail);
+            liveVariants[0] = {0u, quad, Nef1Path_Cpu, 1u, ComputeSha256(StringView("NEF1/CpuQuad/1")), false};
+            liveVariants[1] = {0u, trail, Nef1Path_Cpu, 3u, ComputeSha256(StringView("NEF1/CpuTrail/1")), false};
+            liveVariants[2] = {0u, quad, Nef1Path_Compute, kNef1BurstLayoutV1, Nef1BurstLayoutDigest(), false};
+            liveVariants[3] = {0u, quad, Nef1Path_Compute, kNef1TimedLayoutV1, Nef1TimedLayoutDigest(), false};
+            liveVariants[4] = {0u, trail, Nef1Path_Compute, kNef1TimedLayoutV1, Nef1TimedLayoutDigest(), false};
+            req.targetVariants = {liveVariants, liveTimed ? 5u : (liveBurst ? 3u : 2u)};
         }
         StringView src(reinterpret_cast<const char*>(inputBytes.Data()), inputBytes.Size());
         Result<Nef1CompileResult> r = CompileEffectSourceToNef1(src, req, alloc, &diag);

@@ -7,8 +7,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DIRS = ("engine/platform/core", "engine/kernel/jobs", "engine/kernel/core", "shells/headless")
 INCLUDES = ("engine/foundation", *DIRS)
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions"
@@ -59,6 +66,20 @@ def inspect(text):
     match = FORBIDDEN.search(text)
     if match:
         raise RuntimeError(text[max(0, match.start()-80):match.end()+80])
+
+
+def inspect_link_map(text, out):
+    # Redact only the known absolute prefix. Keep all library names, member
+    # names, symbols, and subdirectories within each root visible to inspect().
+    roots = [out, ROOT]
+    if os.environ.get("EM_CACHE"):
+        roots.append(Path(os.environ["EM_CACHE"]))
+    for root in sorted(roots, key=lambda value: len(str(value)), reverse=True):
+        if root.is_absolute() and root != Path(root.anchor) and root.is_dir():
+            prefix = re.escape(root.as_posix().rstrip("/")).replace("/", r"[\\/]")
+            text = re.sub(r"(?<!\S)" + prefix + r"(?=[\\/])", "<root>", text,
+                          flags=re.I if os.name == "nt" else 0)
+    inspect(text)
 
 
 def build_direct_wasm(out, dest):
@@ -113,7 +134,7 @@ def build(out, wasm, use_direct=False):
     for name in ("nova_headless", "nova_headless_tests"):
         base = dest/"headless"/name
         linkmap = base.with_suffix(".map").read_text(encoding="utf-8", errors="replace")
-        inspect(linkmap)
+        inspect_link_map(wasm_link_names(linkmap) if wasm else linkmap, out)
         if wasm:
             blob = base.with_suffix(".wasm")
             imports, _ = run(out, "node", "-e", IMPORTS, blob)

@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
+import tempfile
+from contextlib import suppress
 from typing import Any
 
 from .runner import (
     audit_link_map,
-    audit_native_pe_imports,
     audit_wasm_imports,
     build_toolchain_env,
     run_argv,
@@ -26,6 +28,7 @@ EM_TOOLCHAIN = Path("F:/emsdk/upstream/emscripten/cmake/Modules/Platform/Emscrip
 if str(BUILDER_CLI.parent) not in sys.path:
     sys.path.insert(0, str(BUILDER_CLI.parent))
 from nova_builder.baker_bridge import BakerBridgeError, verify_cooked_bundle_dir
+from nova_builder.pipeline import install_staged_directory
 from nova_builder.profiles import ResolveError, resolve_feature_profile
 
 
@@ -77,11 +80,122 @@ def _check_export_identity(manifest: dict[str, Any], report: dict[str, Any], cap
         )
 
 
+def _qa_paths_overlap(out: Path, source: Path) -> bool:
+    if out.is_relative_to(source) or source.is_relative_to(out):
+        return True
+    if os.name != "nt":
+        return False
+
+    # Windows extended and ordinary names may have different Path anchors
+    # for the same directory. Compare existing ancestors without changing
+    # which path convention the caller supplied for actual I/O.
+    def contains(root: Path, path: Path) -> bool:
+        try:
+            identity = root.lstat()
+        except FileNotFoundError:
+            return False
+        for parent in (path, *path.parents):
+            try:
+                if os.path.samestat(identity, parent.lstat()):
+                    return True
+            except FileNotFoundError:
+                continue
+        return False
+
+    return contains(source, out) or contains(out, source)
+
+
+def _qa_output_identity(out: Path) -> os.stat_result | None:
+    """Allow creation, an empty directory, or an earlier QA publication at this path."""
+    try:
+        info = out.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise QaBuildError("00_preflight", "invalid_output", f"Expected an ordinary directory: {out}")
+    if any(out.iterdir()):
+        manifest = out / "qa-build-manifest.json"
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if (manifest.is_symlink() or not isinstance(data, dict) or data.get("ok") is not True
+                or not isinstance(data.get("runners"), dict) or not isinstance(data.get("publishedDir"), str)
+                or Path(data["publishedDir"]) != out):
+            raise QaBuildError("00_preflight", "unrelated_output", f"Not a previous QA publication: {out}")
+    return info
+
+
+def _check_published_paths(staging: Path, out: Path) -> None:
+    """A short staging path does not guarantee a readable Windows publication."""
+    if os.name != "nt":
+        return
+
+    def units(path: Path) -> int:
+        return len(str(path).encode("utf-16-le", errors="surrogatepass")) // 2
+
+    def fail_walk(exc: OSError) -> None:
+        raise exc
+
+    # Include the wildcard used by directory enumeration. os.walk must not
+    # silently skip an unreadable subtree of the candidate.
+    longest, public = 0, out
+    try:
+        for directory, _, files in os.walk(staging, onerror=fail_walk):
+            parent = out / Path(directory).relative_to(staging)
+            for name in ("*", *files):
+                path = parent / name
+                length = units(path)
+                if length > longest:
+                    longest, public = length, path
+    except OSError as exc:
+        raise QaBuildError("08_publish", "candidate_unreadable", str(exc)) from exc
+    if longest < 260:
+        return
+
+    # Measure the actual interpreter and path convention, not registry
+    # settings. Keep the trial private and below the component name limit.
+    try:
+        with tempfile.TemporaryDirectory(prefix=".p", dir=staging.parent) as directory:
+            parent = Path(directory)
+            remaining = longest - units(parent) - 1
+            while remaining > 240:
+                parent = parent / ("p" * 120)
+                parent.mkdir()
+                remaining -= 121
+            probe = parent / ("p" * max(1, remaining))
+            probe.write_bytes(b"1")
+            if probe.read_bytes() != b"1":
+                raise OSError("Path probe readback failed")
+    except OSError as exc:
+        raise QaBuildError("08_publish", "output_path_unusable",
+                           f"Cannot use a Windows publication path of {longest} UTF-16 units: {public}",
+                           {"path": str(public), "utf16Units": longest, "error": str(exc)}) from exc
+
+
+def _install_qa(staging: Path, out: Path, original: os.stat_result | None) -> None:
+    _check_published_paths(staging, out)
+    current = _qa_output_identity(out)
+    if ((original is None) != (current is None)
+            or (original is not None and current is not None and not os.path.samestat(original, current))):
+        raise QaBuildError("08_publish", "output_changed", f"Output changed during the build: {out}")
+    backup = staging.parent / "previous"
+    try:
+        install_staged_directory(staging, out, backup)
+    except OSError as exc:
+        if backup.is_dir():
+            raise QaBuildError("08_publish", "restore_failed", f"Previous QA output retained at {backup}",
+                               {"previous": str(backup), "output": str(out), "error": str(exc)}) from exc
+        raise QaBuildError("08_publish", "install_failed", str(exc)) from exc
+    if original is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def run_headless_build(
     *,
     project_dir: Path,
     out_dir: Path,
-    targets: tuple[str, ...] = ("native", "wasm"),
+    targets: tuple[str, ...] = ("wasm",),
     export_target: str = "web",
     export_profile: str = "release-2d-web-static",
     backend: str | None = None,
@@ -89,25 +203,41 @@ def run_headless_build(
     fail_cook: bool = False,
     fail_export_stage: str | None = None,
 ) -> dict[str, Any]:
-    """Run clean local QA-01 build pipeline with staging and atomic publication.
+    """Run clean local QA-01 build pipeline with a private candidate and rollback on install failure.
 
     If ANY step (asset cook, project export/validate, headless runner build, or link/import audit)
     fails, QaBuildError is raised and out_dir is NOT published.
     """
-    project = project_dir.resolve()
-    out = out_dir.resolve()
-    if out.is_relative_to(REPO_ROOT):
-        raise QaBuildError("00_preflight", "in_repo_output", "output directory must be outside repository")
-    caps, cook_profile = _resolve_export(project, export_target, export_profile, backend, cook_profile)
+    # Validate the runner list independently of the package's graphics target.
+    if "native" in targets:
+        raise QaBuildError("00_preflight", "retired_target_adr0021",
+                           "Legacy native runner retired under ADR-0021. Use --targets wasm.",
+                           {"targets": list(targets)})
+    if not targets:
+        raise QaBuildError("00_preflight", "empty_targets", "At least one headless runner is required")
+    for abi in targets:
+        if abi != "wasm":
+            raise QaBuildError("00_preflight", "unsupported_target", f"Unsupported runner target: {abi}")
+    if len(set(targets)) != len(targets):
+        raise QaBuildError("00_preflight", "duplicate_target", "Runner targets must be unique",
+                           {"targets": list(targets)})
 
-    staging = out.parent / f".{out.name}.staging"
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True, exist_ok=True)
+    project = project_dir.resolve()
+    # Resolve the parent only. Never follow an output link and replace its target.
+    requested = Path(os.path.abspath(out_dir))
+    out = requested.parent.resolve() / requested.name
+    if _qa_paths_overlap(out, REPO_ROOT):
+        raise QaBuildError("00_preflight", "in_repo_output", "output directory must be outside repository")
+    if _qa_paths_overlap(out, project):
+        raise QaBuildError("00_preflight", "project_overlap", "output and project directories must be disjoint")
+    caps, cook_profile = _resolve_export(project, export_target, export_profile, backend, cook_profile)
+    original = _qa_output_identity(out)
+
+    # Keep nested baker paths short on Windows. Only this invocation owns work.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".q", dir=out.parent))
+    staging = work / "new"
     logs_dir = staging / "logs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    env = build_toolchain_env(staging / "tmp")
-    (staging / "tmp").mkdir(parents=True, exist_ok=True)
 
     def logged(
         step: str,
@@ -133,6 +263,9 @@ def run_headless_build(
         return rc, stdout, stderr
 
     try:
+        logs_dir.mkdir(parents=True)
+        env = build_toolchain_env(staging / "tmp")
+        (staging / "tmp").mkdir(exist_ok=True)
         # Step 1: Cook assets via tools/asset_baker/baker.py.
         assets_src = project / "assets_src"
         if not assets_src.is_dir():
@@ -161,7 +294,7 @@ def run_headless_build(
             raise QaBuildError("01_asset_cook", exc.code, exc.message, exc.details) from exc
 
         # Step 2: Export & validate package via tools/project_builder/nova_build.py.
-        export_dir = staging / "exported_package"
+        export_dir = staging / "e"
         exp_argv = [
             sys.executable, "-B", str(BUILDER_CLI), "export",
             "--project", str(project),
@@ -203,29 +336,25 @@ def run_headless_build(
             raise QaBuildError("03_project_validate", "manifest_validate_failed", "Missing validation success")
         _check_export_identity(json.loads(manifest_path.read_text(encoding="utf-8")), export_report, caps)
 
+        export_dir.rename(staging / "exported_package")
+
         # Step 3: Build headless nova_qa_runner & nova_qa_purity_probe for requested targets + link/import audit.
         runner_results: dict[str, Any] = {}
         for abi in targets:
-            if abi not in ("native", "wasm"):
-                raise QaBuildError("04_runner_build", "unsupported_target", f"unsupported runner target: {abi}")
-            is_wasm = abi == "wasm"
             bdir = staging / f"runner_{abi}"
             cfg_argv = ["cmake", "-G", "Ninja", "-S", str(AUTHORING_CMAKE_DIR), "-B", str(bdir),
                         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
-            if is_wasm:
-                tc_root_raw = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
-                tc_em_cmake = (
-                    Path(tc_root_raw) / "emsdk" / "install" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake"
-                    if tc_root_raw else None
-                )
-                if tc_em_cmake is not None and tc_em_cmake.is_file():
-                    cfg_argv.append(f"-DCMAKE_TOOLCHAIN_FILE={tc_em_cmake.as_posix()}")
-                elif EM_TOOLCHAIN.is_file():
-                    cfg_argv.append(f"-DCMAKE_TOOLCHAIN_FILE={EM_TOOLCHAIN.as_posix()}")
-                else:
-                    cfg_argv = ["emcmake", *cfg_argv]
+            tc_root_raw = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+            tc_em_cmake = (
+                Path(tc_root_raw) / "emsdk" / "install" / "emscripten" / "cmake" / "Modules" / "Platform" / "Emscripten.cmake"
+                if tc_root_raw else None
+            )
+            if tc_em_cmake is not None and tc_em_cmake.is_file():
+                cfg_argv.append(f"-DCMAKE_TOOLCHAIN_FILE={tc_em_cmake.as_posix()}")
+            elif EM_TOOLCHAIN.is_file():
+                cfg_argv.append(f"-DCMAKE_TOOLCHAIN_FILE={EM_TOOLCHAIN.as_posix()}")
             else:
-                cfg_argv.extend(["-DCMAKE_CXX_COMPILER=g++", "-DCMAKE_C_COMPILER=gcc"])
+                cfg_argv = ["emcmake", *cfg_argv]
 
             rc, out_txt, err_txt = logged(f"04_cmake_cfg_{abi}", cfg_argv, staging)
             if rc != 0:
@@ -242,9 +371,8 @@ def run_headless_build(
                 raise QaBuildError(f"05_cmake_build_{abi}", "cmake_build_failed",
                                    f"cmake build failed for {abi}", {"stderr": (err_txt + out_txt)[-1500:]})
 
-            ext = ".js" if is_wasm else ".exe"
-            runner_bin = bdir / "bin" / f"nova_qa_runner{ext}"
-            purity_bin = bdir / "bin" / f"nova_qa_purity_probe{ext}"
+            runner_bin = bdir / "bin" / "nova_qa_runner.js"
+            purity_bin = bdir / "bin" / "nova_qa_purity_probe.js"
             map_audit = audit_link_map(bdir / "nova_qa_runner.map")
             if not map_audit["ok"]:
                 raise QaBuildError(
@@ -254,26 +382,15 @@ def run_headless_build(
                     map_audit,
                 )
 
-            if not is_wasm:
-                imp_audit = audit_native_pe_imports(runner_bin, cwd=staging, env=env)
-                if not imp_audit["ok"]:
-                    raise QaBuildError(
-                        "06_pe_import_audit",
-                        "unexpected_pe_imports",
-                        f"native nova_qa_runner imports must be KERNEL32.dll + msvcrt.dll only, got {imp_audit['dlls']}",
-                        imp_audit,
-                    )
-                purity_rc, purity_out, purity_err = logged("07_purity_native", [str(purity_bin)], staging)
-            else:
-                imp_audit = audit_wasm_imports(bdir / "bin" / "nova_qa_runner.wasm", cwd=staging, env=env)
-                if not imp_audit["ok"]:
-                    raise QaBuildError(
-                        "06_wasm_import_audit",
-                        "unexpected_wasm_imports",
-                        f"wasm nova_qa_runner imports violated allowlist: {imp_audit}",
-                        imp_audit,
-                    )
-                purity_rc, purity_out, purity_err = logged("07_purity_wasm", ["node", str(purity_bin)], staging)
+            imp_audit = audit_wasm_imports(bdir / "bin" / "nova_qa_runner.wasm", cwd=staging, env=env)
+            if not imp_audit["ok"]:
+                raise QaBuildError(
+                    "06_wasm_import_audit",
+                    "unexpected_wasm_imports",
+                    f"wasm nova_qa_runner imports violated allowlist: {imp_audit}",
+                    imp_audit,
+                )
+            purity_rc, purity_out, purity_err = logged("07_purity_wasm", ["node", str(purity_bin)], staging)
 
             if purity_rc != 0 or "NOVA_QA_PURITY ok leaks=0" not in purity_out:
                 raise QaBuildError(
@@ -289,14 +406,16 @@ def run_headless_build(
             shutil.copy2(runner_bin, pub_bin_dir / runner_bin.name)
             shutil.copy2(purity_bin, pub_bin_dir / purity_bin.name)
             shutil.copy2(bdir / "nova_qa_runner.map", pub_bin_dir / "nova_qa_runner.map")
-            if is_wasm:
-                shutil.copy2(bdir / "bin" / "nova_qa_runner.wasm", pub_bin_dir / "nova_qa_runner.wasm")
-                shutil.copy2(bdir / "bin" / "nova_qa_purity_probe.wasm", pub_bin_dir / "nova_qa_purity_probe.wasm")
+            shutil.copy2(bdir / "bin" / "nova_qa_runner.wasm", pub_bin_dir / "nova_qa_runner.wasm")
+            shutil.copy2(bdir / "bin" / "nova_qa_purity_probe.wasm", pub_bin_dir / "nova_qa_purity_probe.wasm")
 
+            # Only the parent has been resolved. A previous publication may
+            # contain aliases that will disappear when we install the candidate.
+            published_bin = out / "bin" / abi
             runner_results[abi] = {
-                "runnerPath": str((out / "bin" / abi / runner_bin.name).resolve()),
-                "purityPath": str((out / "bin" / abi / purity_bin.name).resolve()),
-                "linkMapAudit": map_audit,
+                "runnerPath": str(published_bin / runner_bin.name),
+                "purityPath": str(published_bin / purity_bin.name),
+                "linkMapAudit": {**map_audit, "mapPath": str(published_bin / "nova_qa_runner.map")},
                 "importAudit": imp_audit,
                 "purityOutput": purity_out.strip(),
             }
@@ -324,14 +443,11 @@ def run_headless_build(
             json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
         )
 
-        # Atomic publication: remove prior out_dir only after staging succeeded completely.
-        if out.exists():
-            shutil.rmtree(out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        staging.rename(out)
+        _install_qa(staging, out, original)
         return summary
-    except BaseException:
-        # Never publish a partial build on failure; leave staging cleaned up and out_dir untouched.
-        if staging.exists():
+    finally:
+        # Never recursively discard work. It can hold the only previous copy.
+        if staging.is_dir():
             shutil.rmtree(staging, ignore_errors=True)
-        raise
+        with suppress(OSError):
+            work.rmdir()

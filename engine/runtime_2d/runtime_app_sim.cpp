@@ -1,32 +1,11 @@
 #include "runtime_app_internal.hpp"
+#include "runtime_transform.hpp"
 
 namespace nova::runtime2d {
 
 using namespace internal;
 
 namespace {
-
-[[nodiscard]] Transform2D ComposeTransform2D(Vec2 pos, float rotRad, Vec2 scale) noexcept {
-    const float c = cosf(rotRad);
-    const float s = sinf(rotRad);
-    Transform2D tr{};
-    tr.m00 = c * scale.x;
-    tr.m01 = -s * scale.y;
-    tr.m10 = s * scale.x;
-    tr.m11 = c * scale.y;
-    tr.m02 = pos.x;
-    tr.m12 = pos.y;
-    return tr;
-}
-
-void DecomposeTransform(const Transform2D& tr, Vec2& outPos, float& outRot, Vec2& outScale) noexcept {
-    outPos = Vec2(tr.m02, tr.m12);
-    const float sx = sqrtf(tr.m00 * tr.m00 + tr.m10 * tr.m10);
-    const float sy = sqrtf(tr.m01 * tr.m01 + tr.m11 * tr.m11);
-    const float det = tr.m00 * tr.m11 - tr.m01 * tr.m10;
-    outScale = Vec2(sx > 1e-6f ? sx : 1.0f, sy > 1e-6f ? (det < 0.0f ? -sy : sy) : 1.0f);
-    outRot = sx > 1e-6f ? atan2f(tr.m10, tr.m00) : 0.0f;
-}
 
 [[nodiscard]] float LerpAngleRad(float a, float b, float t) noexcept {
     if (!isfinite(a) || !isfinite(b) || !isfinite(t)) {
@@ -59,1185 +38,7 @@ void DecomposeTransform(const Transform2D& tr, Vec2& outPos, float& outRot, Vec2
         Vec2(oldScale.x + (scale.x - oldScale.x) * alpha, oldScale.y + (scale.y - oldScale.y) * alpha));
 }
 
-[[nodiscard]] bool IsFiniteTransform(const ScriptTransform2D& t) noexcept {
-    return isfinite(t.x) && isfinite(t.y) && isfinite(t.rotation) && isfinite(t.scaleX) &&
-           isfinite(t.scaleY);
-}
-
-[[nodiscard]] ScriptFieldKV* FindScriptField(WorldMetaState& m, uint64_t fieldId) noexcept {
-    for (uint32_t i = 0u; i < m.scriptFieldCount && i < kMaxScriptFields; ++i) {
-        if (m.scriptFields[i].fieldId == fieldId) {
-            return &m.scriptFields[i];
-        }
-    }
-    return nullptr;
-}
-
-[[nodiscard]] const ScriptFieldKV* FindScriptFieldConst(const WorldMetaState& m, uint64_t fieldId) noexcept {
-    for (uint32_t i = 0u; i < m.scriptFieldCount && i < kMaxScriptFields; ++i) {
-        if (m.scriptFields[i].fieldId == fieldId) {
-            return &m.scriptFields[i];
-        }
-    }
-    return nullptr;
-}
-
-[[nodiscard]] bool UpsertScriptField(WorldMetaState& m, uint64_t fieldId, int64_t rawBits) noexcept {
-    if (ScriptFieldKV* existing = FindScriptField(m, fieldId)) {
-        existing->value = rawBits;
-        return true;
-    }
-    if (m.scriptFieldCount >= kMaxScriptFields) {
-        return false;
-    }
-    m.scriptFields[m.scriptFieldCount++] = ScriptFieldKV{fieldId, rawBits};
-    return true;
-}
-
 } // namespace
-
-namespace internal {
-
-vfx::EmitterDesc MakeDefaultTrailEmitter(rhi::TextureHandle trailTex, rhi::TextureHandle particleTex) noexcept {
-    vfx::EmitterDesc d{};
-    d.emitterId = 901u;
-    d.simulation.maxParticles = 32u;
-    d.simulation.localSpace = false;
-    d.simulation.simMode = vfx::SimMode::CpuOnly;
-    d.simulation.dimensionMode = 2u;
-    d.simulation.seed = UINT64_C(0x55AA2468ACE01357);
-    d.simulation.streamId = 17u;
-    d.attributeMask = vfx::Attr_Position | vfx::Attr_Velocity | vfx::Attr_Color | vfx::Attr_Age | vfx::Attr_Lifetime |
-                      vfx::Attr_Size | vfx::Attr_Rotation | vfx::Attr_SubUV;
-    d.spawnRate = 96.0f;
-    d.bursts[0] = vfx::BurstEntry{0.0f, 4u, 1u, 0.1f};
-    d.burstCount = 1u;
-    d.lifetimeMin = 0.25f;
-    d.lifetimeMax = 0.45f;
-    d.initShape.kind = vfx::InitShapeKind::Circle;
-    d.initShape.radius = 6.0f;
-    d.velocityMin = vfx::Vec3(-24.0f, -24.0f, 0.0f);
-    d.velocityMax = vfx::Vec3(24.0f, 24.0f, 0.0f);
-    d.radialSpeedMin = 4.0f;
-    d.radialSpeedMax = 16.0f;
-    d.initialSizeMin = Vec2(8.0f, 8.0f);
-    d.initialSizeMax = Vec2(14.0f, 14.0f);
-    d.initialColorRGBA = render::PackRGBA8(255u, 212u, 72u, 255u);
-    d.defaultZDepth = 0.35f;
-    d.gravity = vfx::Vec3(0.0f, 12.0f, 0.0f);
-    d.drag = 0.12f;
-    d.sizeOverLife.keys[0] = vfx::SizeKey{0.0f, Vec2(10.0f, 10.0f)};
-    d.sizeOverLife.keys[1] = vfx::SizeKey{1.0f, Vec2(6.0f, 6.0f)};
-    d.sizeOverLife.keyCount = 2u;
-    d.colorOverLife.keys[0] = vfx::ColorKey{0.0f, render::PackRGBA8(255u, 236u, 96u, 255u)};
-    d.colorOverLife.keys[1] = vfx::ColorKey{1.0f, render::PackRGBA8(64u, 180u, 255u, 200u)};
-    d.colorOverLife.keyCount = 2u;
-    d.subUv.columns = 2u;
-    d.subUv.rows = 2u;
-    d.subUv.frameCount = 4u;
-    d.subUv.loop = true;
-
-    d.ribbon.enabled = true;
-    d.ribbon.maxPoints = 16u;
-    d.ribbon.pointLifetime = 0.50f;
-    d.ribbon.minVertexDistance = 2.0f;
-    d.ribbon.widthStart = 14.0f;
-    d.ribbon.widthEnd = 5.0f;
-    d.ribbon.colorStartRGBA = render::PackRGBA8(72u, 228u, 255u, 255u);
-    d.ribbon.colorEndRGBA = render::PackRGBA8(40u, 112u, 255u, 200u);
-    d.ribbon.zDepth = 0.42f;
-
-    d.outputs[0] = vfx::OutputConfig{};
-    d.outputs[0].type = vfx::OutputType::CanvasTrail;
-    d.outputs[0].canvasTarget = vfx::CanvasTarget::WorldCanvas;
-    d.outputs[0].texture = trailTex;
-    d.outputs[0].sortingLayer = 1;
-    d.outputs[0].zIndex = 0;
-    d.outputs[0].zDepth = 0.42f;
-
-    d.outputs[1] = vfx::OutputConfig{};
-    d.outputs[1].type = vfx::OutputType::CanvasQuad;
-    d.outputs[1].canvasTarget = vfx::CanvasTarget::WorldCanvas;
-    d.outputs[1].texture = particleTex;
-    d.outputs[1].sortingLayer = 1;
-    d.outputs[1].zIndex = 1;
-    d.outputs[1].zDepth = 0.35f;
-
-    d.outputCount = 2u;
-    return d;
-}
-
-// ============================================================================
-// ScriptWorldContextAdapter (5 Core Primitive Groups — RFC-0012 Pillar 6)
-// ============================================================================
-
-void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* targetScene, WorldMetaState* targetMeta,
-                                     ScriptCallPhase phase, bool pausedUi) noexcept {
-    m_pausedUi = pausedUi;
-    m_owner = owner;
-    m_scene = targetScene;
-    m_meta = targetMeta;
-    m_phase = phase;
-    m_bound = (owner != nullptr && targetScene != nullptr && targetMeta != nullptr);
-    m_latch = ScriptErrorLatch{};
-    m_sceneOps.Clear();
-    m_uiOps.Clear();
-    m_vfxEvents.Clear();
-    m_presentationCmds.Clear();
-    m_presentationBudget.Reset();
-    m_uiActionRecords.Clear();
-    m_cameraReq = ScriptCameraRequest{};
-    m_hasCameraReq = false;
-    m_hasLevelSwitch = false;
-    m_reqLevelId = 0u;
-    m_reqSceneName[0] = '\0';
-    m_hasRestart = false;
-    m_hasPauseReq = false;
-    m_reqPaused = false;
-    RebuildEntityCache();
-
-    if (m_owner != nullptr && phase == ScriptCallPhase::FixedStep) {
-        const StagedScriptUiActionRecord* srcRecords =
-            pausedUi ? owner->scriptUiRecords : owner->stagedStepUiRecords;
-        for (uint32_t i = 0; i < owner->stagedStepUiActionCount; ++i) {
-            if (!m_uiActionRecords.TryPushBack(srcRecords[i])) {
-                (void)Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "cannot copy frozen UI actions", 3u));
-                return;
-            }
-        }
-    }
-}
-
-void ScriptWorldContextAdapter::Unbind() noexcept {
-    m_bound = false;
-    m_owner = nullptr;
-    m_scene = nullptr;
-    m_meta = nullptr;
-    m_entityCache.Clear();
-}
-
-void ScriptWorldContextAdapter::RebuildEntityCache() noexcept {
-    m_entityCache.Clear();
-    if (m_scene == nullptr) {
-        return;
-    }
-    const auto& pool = m_scene->Entities();
-    const uint32_t cap = pool.Capacity();
-    for (uint32_t slot = 0u; slot < cap; ++slot) {
-        const EntityHandle h = pool.At(slot);
-        if (h.IsValid() && pool.IsAlive(h)) {
-            if (!m_entityCache.TryPushBack(h)) {
-                m_entityCache.Clear();
-                (void)Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "entity cache allocation failed", 6u));
-                return;
-            }
-        }
-    }
-}
-
-Error ScriptWorldContextAdapter::Latch(Error err) noexcept {
-    if (!m_latch.hasError) {
-        m_latch.hasError = true;
-        m_latch.firstError = err;
-        m_latch.opIndex = err.position;
-    }
-    return err;
-}
-
-bool ScriptWorldContextAdapter::EnsureBound(Error& outErr) noexcept {
-    if (m_bound && m_owner != nullptr && m_scene != nullptr && m_meta != nullptr) {
-        return true;
-    }
-    outErr = Latch(MakeRuntimeError(ErrorCode::InvalidState, "IScriptWorldContext used outside active step", 1u));
-    return false;
-}
-
-Result<ScriptEntityUuid> ScriptWorldContextAdapter::ResolveRefToUuid(ScriptEntityRef ref) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!ref.IsValid()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidHandle, "invalid ScriptEntityRef", 2u));
-    }
-    if (ref.worldKey != m_scene->Key()) {
-        return Latch(MakeRuntimeError(ErrorCode::StaleLease, "ScriptEntityRef worldKey mismatch", 2u));
-    }
-    EntityHandle h{};
-    h.raw = ref.handleRaw;
-    if (!m_scene->Entities().IsAlive(h)) {
-        return Latch(MakeRuntimeError(ErrorCode::StaleLease, "ScriptEntityRef stale or dead entity", 2u));
-    }
-    const EntityUUID uuid = m_scene->Id(h);
-    if (!uuid.Valid()) {
-        return Latch(MakeRuntimeError(ErrorCode::NotFound, "entity UUID missing", 2u));
-    }
-    return Result<ScriptEntityUuid>::Success(ScriptEntityUuid{uuid.high, uuid.low});
-}
-
-ScriptStepInfo ScriptWorldContextAdapter::StepInfo() const noexcept {
-    ScriptStepInfo md{};
-    if (!m_bound || m_owner == nullptr || m_scene == nullptr || m_meta == nullptr) {
-        return md;
-    }
-    md.worldKey = m_scene->Key();
-    md.simTick = m_meta->simTick;
-    md.fixedDt = static_cast<float>(m_owner->fixedDt);
-    md.levelId = m_meta->levelId;
-    md.scriptVersion = m_meta->scriptVersion;
-    md.phase = m_phase;
-    md.viewportWidth = m_owner->width;
-    md.viewportHeight = m_owner->height;
-    md.dpr = m_owner->dpr;
-    md.paused = m_owner->hostServices && m_owner->hostServices->Paused();
-    return md;
-}
-
-Result<ScriptActionState> ScriptWorldContextAdapter::ReadAction(uint64_t actionId) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    const input::ActionFrame* frame = m_owner->input.CurrentFrame();
-    if (frame == nullptr) {
-        ScriptActionState empty{};
-        empty.actionId = actionId;
-        return Result<ScriptActionState>::Success(empty);
-    }
-    const input::ActionSnapshot* val = frame->Find(actionId);
-    if (val == nullptr) {
-        return Latch(MakeRuntimeError(ErrorCode::NotFound, "undeclared actionId", 3u));
-    }
-    ScriptActionState out{};
-    out.actionId = actionId;
-    const Vec2 value = val->Value();
-    out.x = value.x;
-    out.y = value.y;
-    out.held = val->held;
-    out.justPressed = val->justPressed;
-    out.justReleased = val->justReleased;
-    out.buffered = val->buffered;
-    return Result<ScriptActionState>::Success(out);
-}
-
-uint32_t ScriptWorldContextAdapter::DeclaredActionCount() const noexcept {
-    if (!m_bound || m_owner == nullptr) {
-        return 0u;
-    }
-    const input::ActionFrame* frame = m_owner->input.CurrentFrame();
-    return frame != nullptr ? static_cast<uint32_t>(frame->Actions().Size()) : 0u;
-}
-
-Result<ScriptActionState> ScriptWorldContextAdapter::ReadActionAt(uint32_t index) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    const input::ActionFrame* frame = m_owner->input.CurrentFrame();
-    if (frame == nullptr || index >= frame->Actions().Size()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "action index out of range", 3u));
-    }
-    return ReadAction(frame->Actions()[index].action);
-}
-
-Result<bool> ScriptWorldContextAdapter::IsKeyHeld(uint32_t keyCode) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    return Result<bool>::Success(m_owner->input.IsKeyCurrentlyHeld(keyCode));
-}
-
-uint32_t ScriptWorldContextAdapter::ActivePointerCount() const noexcept {
-    if (!m_bound || m_owner == nullptr) {
-        return 0u;
-    }
-    const uint32_t touches = m_owner->input.ActiveTouchCount();
-    return 1u + touches; // index 0 = primary mouse pointer, 1..N = active touches
-}
-
-Result<ScriptPointerState> ScriptWorldContextAdapter::ReadPointer(uint32_t index) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    const uint32_t count = ActivePointerCount();
-    if (index >= count) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "pointer index out of range", 4u));
-    }
-    ScriptPointerState ps{};
-    if (index == 0u) {
-        ps.pointerId = 1u;
-        ps.logicalX = m_owner->input.LastPointerLogical().x;
-        ps.logicalY = m_owner->input.LastPointerLogical().y;
-        ps.wheelDeltaX = m_owner->input.StepWheelDelta().x;
-        ps.wheelDeltaY = m_owner->input.StepWheelDelta().y;
-        ps.primaryJustPressed = m_owner->input.PrimaryMouseJustPressed();
-        ps.secondaryJustPressed = m_owner->input.SecondaryMouseJustPressed();
-        ps.primaryDown = m_owner->input.PrimaryMouseDown();
-        ps.secondaryDown = m_owner->input.SecondaryMouseDown();
-        ps.middleDown = m_owner->input.MiddleMouseDown();
-        ps.hovered = m_owner->input.MouseHovered();
-        ps.isTouch = false;
-        ps.active = ps.hovered || ps.primaryDown || ps.secondaryDown || ps.middleDown;
-    } else {
-        const auto tp = m_owner->input.GetActiveTouch(index - 1u);
-        ps.pointerId = tp.pointerId;
-        ps.logicalX = tp.logicalPos.x;
-        ps.logicalY = tp.logicalPos.y;
-        ps.primaryJustPressed = tp.justPressed;
-        ps.primaryDown = tp.active;
-        ps.isTouch = true;
-        ps.active = tp.active;
-    }
-    Result<camera::SnapshotToken> tok = m_owner->camera.GetSnapshotToken(kPrimaryViewportId);
-    if (tok.IsOk()) {
-        Result<Vec2> wp =
-            m_owner->camera.ScreenToWorld2D(tok.Value(), Vec2(ps.logicalX, ps.logicalY), camera::CameraSample::FixedTick);
-        if (wp.IsOk()) {
-            ps.worldX = wp.Value().x;
-            ps.worldY = wp.Value().y;
-        }
-    }
-    return Result<ScriptPointerState>::Success(ps);
-}
-
-uint32_t ScriptWorldContextAdapter::UiActionEventCount() const noexcept {
-    return static_cast<uint32_t>(m_uiActionRecords.Size());
-}
-
-Result<ScriptUiActionEvent> ScriptWorldContextAdapter::ReadUiActionEvent(uint32_t index) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (index >= m_uiActionRecords.Size()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "UI action event index out of range", 5u));
-    }
-    const StagedScriptUiActionRecord& r = m_uiActionRecords.Data()[index];
-    ScriptUiActionEvent out{};
-    CopyUtf8(out.windowId, sizeof(out.windowId), StringView(r.windowId));
-    CopyUtf8(out.actionName, sizeof(out.actionName), StringView(r.actionName));
-    CopyUtf8(out.sourceId, sizeof(out.sourceId), StringView(r.sourceElementId));
-    CopyUtf8(out.argUtf8, sizeof(out.argUtf8), StringView(r.arg));
-    out.sequence = r.sequence;
-    out.actionId = r.actionId;
-    return Result<ScriptUiActionEvent>::Success(out);
-}
-
-Result<uint32_t> ScriptWorldContextAdapter::NextRandomU32() noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (m_pausedUi) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidState, "paused UI cannot change simulation state", 23u));
-    }
-    Pcg32 rng{};
-    rng.Restore(Pcg32State{m_meta->rngState, m_meta->rngInc});
-    const uint32_t v = rng.NextU32();
-    m_meta->rngState = rng.State();
-    m_meta->rngInc = rng.Snapshot().inc;
-    return Result<uint32_t>::Success(v);
-}
-
-Result<float> ScriptWorldContextAdapter::NextRandomFloat01() noexcept {
-    Result<uint32_t> r = NextRandomU32();
-    if (r.IsErr()) {
-        return r.GetError();
-    }
-    const float f = static_cast<float>(r.Value() >> 8u) * (1.0f / 16777216.0f);
-    return Result<float>::Success(f);
-}
-
-uint64_t ScriptWorldContextAdapter::CurrentRngState() const noexcept {
-    return (m_bound && m_meta != nullptr) ? m_meta->rngState : 0u;
-}
-
-uint64_t ScriptWorldContextAdapter::CurrentRngIncrement() const noexcept {
-    return (m_bound && m_meta != nullptr) ? m_meta->rngInc : 1u;
-}
-
-uint32_t ScriptWorldContextAdapter::EntityCount() const noexcept {
-    return static_cast<uint32_t>(m_entityCache.Size());
-}
-
-uint32_t ScriptWorldContextAdapter::EntityCapacity() const noexcept {
-    return (m_bound && m_scene != nullptr) ? m_scene->Entities().Capacity() : 0u;
-}
-
-Result<ScriptEntityRef> ScriptWorldContextAdapter::FindEntityByUuid(ScriptEntityUuid uuid) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!uuid.IsValid()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "zero UUID in FindEntityByUuid", 6u));
-    }
-    const EntityHandle h = m_scene->Resolve(EntityUUID{uuid.high, uuid.low});
-    if (!h.IsValid() || !m_scene->Entities().IsAlive(h)) {
-        // Normal lookup miss: DO NOT latch ErrorLatch() per RFC-0012 / #177 contract!
-        return Result<ScriptEntityRef>::Failure(MakeRuntimeError(ErrorCode::NotFound, "entity UUID not found", 6u));
-    }
-    ScriptEntityRef ref{};
-    ref.worldKey = m_scene->Key();
-    ref.handleRaw = h.raw;
-    return Result<ScriptEntityRef>::Success(ref);
-}
-
-Result<ScriptEntitySnapshot> ScriptWorldContextAdapter::ReadEntity(ScriptEntityRef ref) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!ref.IsValid() || ref.worldKey != m_scene->Key()) {
-        return Latch(MakeRuntimeError(ErrorCode::StaleLease, "stale or invalid ScriptEntityRef", 7u));
-    }
-    EntityHandle h{};
-    h.raw = ref.handleRaw;
-    if (!m_scene->Entities().IsAlive(h)) {
-        return Latch(MakeRuntimeError(ErrorCode::StaleLease, "entity no longer alive", 7u));
-    }
-    ScriptEntitySnapshot snap{};
-    snap.ref = ref;
-    const EntityUUID eu = m_scene->Id(h);
-    snap.uuid = ScriptEntityUuid{eu.high, eu.low};
-    snap.alive = true;
-
-    if (const auto* node = m_scene->Tree().Get(h)) {
-        if (node->parent.IsValid() && m_scene->Entities().IsAlive(node->parent)) {
-            const EntityUUID pu = m_scene->Id(node->parent);
-            snap.parentUuid = ScriptEntityUuid{pu.high, pu.low};
-        }
-        auto transform = [](const Transform2D& matrix) noexcept {
-            Vec2 pos{}, scale{};
-            float angle = 0.0f;
-            DecomposeTransform(matrix, pos, angle, scale);
-            return ScriptTransform2D{pos.x, pos.y, angle, scale.x, scale.y};
-        };
-        snap.local = transform(node->local);
-        snap.world = transform(node->worldMatrix);
-    }
-    if (const MetaComponent* mc = m_scene->GetMeta(h)) {
-        snap.kind = mc->kind;
-        snap.flags = mc->flags;
-    }
-    if (const EntityPropsComponent* pr = m_scene->GetEntityProps(h)) {
-        snap.vx = pr->velocity.x;
-        snap.vy = pr->velocity.y;
-        snap.width = pr->width;
-        snap.height = pr->height;
-        snap.hp = pr->hp;
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            snap.custom[i] = pr->custom[i];
-        }
-    }
-    return Result<ScriptEntitySnapshot>::Success(snap);
-}
-
-Result<ScriptEntitySnapshot> ScriptWorldContextAdapter::ReadEntityAt(uint32_t index) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (index >= m_entityCache.Size()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "entity index out of range", 7u));
-    }
-    const EntityHandle h = m_entityCache.Data()[index];
-    ScriptEntityRef ref{m_scene->Key(), h.raw};
-    return ReadEntity(ref);
-}
-
-Result<void> ScriptWorldContextAdapter::QueueSpawnEntity(const ScriptSpawnEntityDesc& desc) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!desc.uuid.IsValid() || !IsFiniteTransform(desc.local) || !isfinite(desc.width) || !isfinite(desc.height) ||
-        desc.width < 0.0f || desc.height < 0.0f) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid ScriptSpawnEntityDesc", 8u));
-    }
-    if (m_sceneOps.Size() >= kMaxStagedSceneOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged scene op queue full", 8u));
-    }
-    StagedSceneOp op{};
-    op.kind = StagedSceneOpKind::Spawn;
-    op.uuid = desc.uuid;
-    op.parentUuid = desc.parentUuid;
-    op.spawn = desc;
-    if (!m_sceneOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged spawn OOM", 8u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::QueueDestroyEntity(ScriptEntityRef ref) noexcept {
-    Result<ScriptEntityUuid> u = ResolveRefToUuid(ref);
-    if (u.IsErr()) {
-        return u.GetError();
-    }
-    return QueueDestroyEntityByUuid(u.Value());
-}
-
-Result<void> ScriptWorldContextAdapter::QueueDestroyEntityByUuid(ScriptEntityUuid uuid) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!uuid.IsValid()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "zero UUID in QueueDestroyEntityByUuid", 9u));
-    }
-    if (m_sceneOps.Size() >= kMaxStagedSceneOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged scene op queue full", 9u));
-    }
-    StagedSceneOp op{};
-    op.kind = StagedSceneOpKind::Destroy;
-    op.uuid = uuid;
-    if (!m_sceneOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged destroy OOM", 9u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::QueueSetParent(ScriptEntityRef child, ScriptEntityRef parent) noexcept {
-    Result<ScriptEntityUuid> cu = ResolveRefToUuid(child);
-    if (cu.IsErr()) {
-        return cu.GetError();
-    }
-    ScriptEntityUuid pu{};
-    if (parent.IsValid()) {
-        Result<ScriptEntityUuid> pur = ResolveRefToUuid(parent);
-        if (pur.IsErr()) {
-            return pur.GetError();
-        }
-        pu = pur.Value();
-    }
-    return QueueSetParentByUuid(cu.Value(), pu);
-}
-
-Result<void> ScriptWorldContextAdapter::QueueSetParentByUuid(ScriptEntityUuid childUuid,
-                                                             ScriptEntityUuid parentUuid) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!childUuid.IsValid() || childUuid == parentUuid) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid parent/child UUID", 10u));
-    }
-    if (m_sceneOps.Size() >= kMaxStagedSceneOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged scene op queue full", 10u));
-    }
-    StagedSceneOp op{};
-    op.kind = StagedSceneOpKind::SetParent;
-    op.uuid = childUuid;
-    op.parentUuid = parentUuid;
-    if (!m_sceneOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged reparent OOM", 10u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::QueueSetLocalTransform(ScriptEntityRef ref, ScriptTransform2D local) noexcept {
-    Result<ScriptEntityUuid> u = ResolveRefToUuid(ref);
-    if (u.IsErr()) {
-        return u.GetError();
-    }
-    return QueueSetLocalTransformByUuid(u.Value(), local);
-}
-
-Result<void> ScriptWorldContextAdapter::QueueSetLocalTransformByUuid(ScriptEntityUuid uuid,
-                                                                     ScriptTransform2D local) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!uuid.IsValid() || !IsFiniteTransform(local)) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid transform", 11u));
-    }
-    if (m_sceneOps.Size() >= kMaxStagedSceneOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged scene op queue full", 11u));
-    }
-    StagedSceneOp op{};
-    op.kind = StagedSceneOpKind::SetLocalTransform;
-    op.uuid = uuid;
-    op.transform = local;
-    if (!m_sceneOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged transform OOM", 11u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::QueueSetEntityProps(ScriptEntityRef ref,
-                                                            const ScriptEntityPropsPatch& props) noexcept {
-    Result<ScriptEntityUuid> u = ResolveRefToUuid(ref);
-    if (u.IsErr()) {
-        return u.GetError();
-    }
-    return QueueSetEntityPropsByUuid(u.Value(), props);
-}
-
-Result<void> ScriptWorldContextAdapter::QueueSetEntityPropsByUuid(ScriptEntityUuid uuid,
-                                                                  const ScriptEntityPropsPatch& props) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!uuid.IsValid() || !isfinite(props.vx) || !isfinite(props.vy) || !isfinite(props.width) ||
-        !isfinite(props.height) || props.width < 0.0f || props.height < 0.0f) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid entity props", 12u));
-    }
-    if (m_sceneOps.Size() >= kMaxStagedSceneOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged scene op queue full", 12u));
-    }
-    StagedSceneOp op{};
-    op.kind = StagedSceneOpKind::SetProps;
-    op.uuid = uuid;
-    op.props = props;
-    if (!m_sceneOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged props OOM", 12u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageSpriteVisual(ScriptEntityRef ref,
-                                                          const ScriptSpriteVisualDesc& visual) noexcept {
-    Result<ScriptEntityUuid> u = ResolveRefToUuid(ref);
-    if (u.IsErr()) {
-        return u.GetError();
-    }
-    return StageSpriteVisualByUuid(u.Value(), visual);
-}
-
-Result<void> ScriptWorldContextAdapter::StageSpriteVisualByUuid(ScriptEntityUuid uuid,
-                                                                const ScriptSpriteVisualDesc& visual) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!uuid.IsValid() || !isfinite(visual.cornerRadius) || visual.cornerRadius < 0.0f || !isfinite(visual.zOrder) ||
-        visual.sortLayer < INT16_MIN || visual.sortLayer > INT16_MAX || visual.shape > ScriptShapeKind::SdfRect ||
-        visual.sampler > ScriptSamplerMode::Nearest || visual.blend > ScriptBlendMode::Multiply ||
-        !isfinite(visual.u0) || !isfinite(visual.v0) || !isfinite(visual.u1) || !isfinite(visual.v1)) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid sprite visual", 13u));
-    }
-    if (visual.textureAssetId != 0u && !m_owner->renderer.ResolveProjectTexture(visual.textureAssetId).IsValid()) {
-        return Latch(MakeRuntimeError(ErrorCode::NotFound, "unregistered sprite texture", 13u));
-    }
-    if (m_sceneOps.Size() >= kMaxStagedSceneOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged scene op queue full", 13u));
-    }
-    StagedSceneOp op{};
-    op.kind = StagedSceneOpKind::SetSprite;
-    op.uuid = uuid;
-    op.sprite = visual;
-    if (!m_sceneOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged sprite OOM", 13u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageCameraRequest(const ScriptCameraRequest& request) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if ((request.setPosition && (!isfinite(request.x) || !isfinite(request.y))) ||
-        (request.setZoom && (!isfinite(request.zoom) || request.zoom <= 0.0f)) ||
-        (request.setRotation && !isfinite(request.rotation))) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid camera request", 14u));
-    }
-    if (!m_hasCameraReq) {
-        m_cameraReq = request;
-        m_hasCameraReq = true;
-    } else {
-        if (request.setPosition) {
-            m_cameraReq.x = request.x;
-            m_cameraReq.y = request.y;
-            m_cameraReq.setPosition = true;
-        }
-        if (request.setZoom) {
-            m_cameraReq.zoom = request.zoom;
-            m_cameraReq.setZoom = true;
-        }
-        if (request.setRotation) {
-            m_cameraReq.rotation = request.rotation;
-            m_cameraReq.setRotation = true;
-        }
-        m_cameraReq.snapImmediate = m_cameraReq.snapImmediate || request.snapImmediate;
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageVfxEvent(const ScriptVfxEventRequest& request) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (!isfinite(request.x) || !isfinite(request.y) || !isfinite(request.dirX) ||
-        !isfinite(request.dirY) || !isfinite(request.scale) || request.scale <= 0.0f) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid VFX event request", 15u));
-    }
-    if (m_vfxEvents.Size() >= kMaxStagedVfxEvents) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged VFX event queue full", 15u));
-    }
-    if (!m_vfxEvents.TryPushBack(request)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged VFX event OOM", 15u));
-    }
-    return Result<void>::Success();
-}
-
-uint64_t ScriptWorldContextAdapter::ScriptTypeGuid() const noexcept {
-    return m_bound && m_owner && m_owner->scriptHost ? m_owner->scriptHost->BoundTypeGuid() : 0u;
-}
-Result<int64_t> ScriptWorldContextAdapter::ReadFieldI64(uint64_t typeGuid, uint64_t fieldId,
-                                                        int64_t fallbackValue) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (typeGuid == 0u || typeGuid != ScriptTypeGuid() || fieldId == 0u) {
-        return Latch(MakeRuntimeError(ErrorCode::IncompatibleContent, "invalid typeGuid or fieldId", 16u));
-    }
-    if (const ScriptFieldKV* kv = FindScriptFieldConst(*m_meta, fieldId)) {
-        return Result<int64_t>::Success(kv->value);
-    }
-    return Result<int64_t>::Success(fallbackValue);
-}
-
-Result<double> ScriptWorldContextAdapter::ReadFieldF64(uint64_t typeGuid, uint64_t fieldId,
-                                                       double fallbackValue) noexcept {
-    Result<int64_t> raw = ReadFieldI64(typeGuid, fieldId, 0);
-    if (raw.IsErr()) {
-        return raw.GetError();
-    }
-    if (FindScriptFieldConst(*m_meta, fieldId) == nullptr) {
-        return Result<double>::Success(fallbackValue);
-    }
-    double d = 0.0;
-    memcpy(&d, &raw.Value(), sizeof(d));
-    return Result<double>::Success(d);
-}
-
-Result<bool> ScriptWorldContextAdapter::ReadFieldBool(uint64_t typeGuid, uint64_t fieldId,
-                                                      bool fallbackValue) noexcept {
-    Result<int64_t> raw = ReadFieldI64(typeGuid, fieldId, fallbackValue ? 1 : 0);
-    if (raw.IsErr()) {
-        return raw.GetError();
-    }
-    return Result<bool>::Success(raw.Value() != 0);
-}
-
-Result<void> ScriptWorldContextAdapter::WriteFieldI64(uint64_t typeGuid, uint64_t fieldId, int64_t value) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (typeGuid == 0u || typeGuid != ScriptTypeGuid() || fieldId == 0u) {
-        return Latch(MakeRuntimeError(ErrorCode::IncompatibleContent, "invalid typeGuid or fieldId", 17u));
-    }
-    if (m_pausedUi) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidState, "paused UI cannot change simulation state", 23u));
-    }
-    if (!UpsertScriptField(*m_meta, fieldId, value)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "script field capacity exceeded", 17u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::WriteFieldF64(uint64_t typeGuid, uint64_t fieldId, double value) noexcept {
-    if (!isfinite(value)) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite f64 field value", 17u));
-    }
-    int64_t raw = 0;
-    memcpy(&raw, &value, sizeof(raw));
-    return WriteFieldI64(typeGuid, fieldId, raw);
-}
-
-Result<void> ScriptWorldContextAdapter::WriteFieldBool(uint64_t typeGuid, uint64_t fieldId, bool value) noexcept {
-    return WriteFieldI64(typeGuid, fieldId, value ? 1 : 0);
-}
-
-Result<void> ScriptWorldContextAdapter::StageUiBindInt32(StringView modelName, StringView fieldName,
-                                                         int32_t value) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (modelName.IsEmpty() || fieldName.IsEmpty()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "empty UI model or field name", 18u));
-    }
-    if (m_uiOps.Size() >= kMaxStagedUiOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged UI op queue full", 18u));
-    }
-    StagedUiOp op{};
-    op.kind = StagedUiOpKind::BindInt32;
-    CopyUtf8(op.modelOrWinId, sizeof(op.modelOrWinId), modelName);
-    CopyUtf8(op.fieldOrRml, sizeof(op.fieldOrRml), fieldName);
-    op.i32Val = value;
-    if (!m_uiOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI bind OOM", 18u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageUiBindFloat32(StringView modelName, StringView fieldName,
-                                                           float value) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (modelName.IsEmpty() || fieldName.IsEmpty() || !isfinite(value)) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI float bind", 18u));
-    }
-    if (m_uiOps.Size() >= kMaxStagedUiOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged UI op queue full", 18u));
-    }
-    StagedUiOp op{};
-    op.kind = StagedUiOpKind::BindFloat32;
-    CopyUtf8(op.modelOrWinId, sizeof(op.modelOrWinId), modelName);
-    CopyUtf8(op.fieldOrRml, sizeof(op.fieldOrRml), fieldName);
-    op.f32Val = value;
-    if (!m_uiOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI bind OOM", 18u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageUiBindBool(StringView modelName, StringView fieldName,
-                                                        bool value) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (modelName.IsEmpty() || fieldName.IsEmpty()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "empty UI model or field name", 18u));
-    }
-    if (m_uiOps.Size() >= kMaxStagedUiOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged UI op queue full", 18u));
-    }
-    StagedUiOp op{};
-    op.kind = StagedUiOpKind::BindBool;
-    CopyUtf8(op.modelOrWinId, sizeof(op.modelOrWinId), modelName);
-    CopyUtf8(op.fieldOrRml, sizeof(op.fieldOrRml), fieldName);
-    op.boolVal = value;
-    if (!m_uiOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI bind OOM", 18u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageUiBindText(StringView modelName, StringView fieldName,
-                                                        StringView utf8Text) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (modelName.IsEmpty() || fieldName.IsEmpty() || !utf8Text.CheckUtf8().IsValid()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidEncoding, "invalid UI text bind", 18u));
-    }
-    if (m_uiOps.Size() >= kMaxStagedUiOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged UI op queue full", 18u));
-    }
-    StagedUiOp op{};
-    op.kind = StagedUiOpKind::BindText;
-    CopyUtf8(op.modelOrWinId, sizeof(op.modelOrWinId), modelName);
-    CopyUtf8(op.fieldOrRml, sizeof(op.fieldOrRml), fieldName);
-    CopyUtf8(op.textOrStyle, sizeof(op.textOrStyle), utf8Text);
-    if (!m_uiOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI bind OOM", 18u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageUiWindowCommand(const ScriptUiWindowCommand& request) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (m_uiOps.Size() >= kMaxStagedUiOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged UI op queue full", 19u));
-    }
-    StagedUiOp op{};
-    switch (request.kind) {
-        case ScriptUiWindowCommandKind::Push: op.kind = StagedUiOpKind::PushWindow; break;
-        case ScriptUiWindowCommandKind::Pop: op.kind = StagedUiOpKind::PopWindow; break;
-        case ScriptUiWindowCommandKind::Close: op.kind = StagedUiOpKind::CloseWindow; break;
-        case ScriptUiWindowCommandKind::PopTo: op.kind = StagedUiOpKind::PopToWindow; break;
-        default: return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI command", 19u));
-    }
-    if ((op.kind != StagedUiOpKind::PopWindow && request.windowId.IsEmpty()) ||
-        (op.kind == StagedUiOpKind::PushWindow && request.rmlAssetOrContent.IsEmpty()) ||
-        request.windowId.Size() >= sizeof(op.modelOrWinId) || request.rmlAssetOrContent.Size() >= sizeof(op.fieldOrRml) ||
-        request.styleAssetOrContent.Size() >= sizeof(op.textOrStyle) ||
-        request.defaultFocusElementId.Size() >= sizeof(op.focusId) ||
-        request.backdropElementId.Size() >= sizeof(op.backdropId)) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI window arguments", 19u));
-    }
-    op.layerMode = request.layerMode;
-    op.handleBack = request.handleBackAction;
-    op.closeOnBackdrop = request.closeOnBackdropClick;
-    op.inlineRml = request.isInlineRml;
-    op.inlineStyle = request.isInlineStyle;
-    CopyUtf8(op.modelOrWinId, sizeof(op.modelOrWinId), request.windowId);
-    CopyUtf8(op.fieldOrRml, sizeof(op.fieldOrRml), request.rmlAssetOrContent);
-    CopyUtf8(op.textOrStyle, sizeof(op.textOrStyle), request.styleAssetOrContent);
-    CopyUtf8(op.focusId, sizeof(op.focusId), request.defaultFocusElementId);
-    CopyUtf8(op.backdropId, sizeof(op.backdropId), request.backdropElementId);
-    if (!m_uiOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI operation OOM", 19u));
-    }
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::StageLocaleSwitch(StringView localeTag) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (localeTag.IsEmpty() || localeTag.Size() >= 32u) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid localeTag", 20u));
-    }
-    if (m_uiOps.Size() >= kMaxStagedUiOps) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged UI op queue full", 20u));
-    }
-    StagedUiOp op{};
-    op.kind = StagedUiOpKind::LocaleSwitch;
-    CopyUtf8(op.modelOrWinId, sizeof(op.modelOrWinId), localeTag);
-    if (!m_uiOps.TryPushBack(op)) {
-        return Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "staged locale switch OOM", 20u));
-    }
-    return Result<void>::Success();
-}
-
-StringView ScriptWorldContextAdapter::ActiveLocaleTag() const noexcept {
-    return (m_bound && m_meta != nullptr) ? StringView(m_meta->activeLocale) : StringView();
-}
-
-StringView ScriptWorldContextAdapter::ResolveLocalizedText(StringView localeKey) const noexcept {
-    if (!m_bound || !m_owner || !m_owner->loc || localeKey.IsEmpty()) {
-        return {};
-    }
-    return m_owner->loc->Get(i18n::LocKey{localeKey});
-}
-
-Result<void> ScriptWorldContextAdapter::RequestLevelSwitch(uint32_t levelId, StringView sceneName) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (levelId == 0u || sceneName.IsEmpty() || sceneName.Size() >= sizeof(m_reqSceneName)) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid RequestLevelSwitch args", 22u));
-    }
-    if (m_phase == ScriptCallPhase::ResetCandidate || HasPendingLifecycleRequest()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidState, "conflicting lifecycle request", 22u));
-    }
-    m_hasLevelSwitch = true;
-    m_reqLevelId = levelId;
-    CopyUtf8(m_reqSceneName, sizeof(m_reqSceneName), sceneName);
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::RequestRestart() noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (m_phase == ScriptCallPhase::ResetCandidate || HasPendingLifecycleRequest()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidState, "conflicting lifecycle request", 22u));
-    }
-    m_hasRestart = true;
-    return Result<void>::Success();
-}
-
-Result<void> ScriptWorldContextAdapter::RequestSetPaused(bool paused) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return err;
-    }
-    if (m_phase == ScriptCallPhase::ResetCandidate || HasPendingLifecycleRequest()) {
-        return Latch(MakeRuntimeError(ErrorCode::InvalidState, "conflicting lifecycle request", 22u));
-    }
-    m_hasPauseReq = true;
-    m_reqPaused = paused;
-    return Result<void>::Success();
-}
-
-bool ScriptWorldContextAdapter::HasPendingLifecycleRequest() const noexcept {
-    return m_hasLevelSwitch || m_hasRestart || m_hasPauseReq;
-}
-
-Result<uint32_t> ScriptWorldContextAdapter::StagePresentationCommand(const ScriptPresentationCmd& cmd) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return Result<uint32_t>::Failure(err);
-    }
-    using namespace nova::presentation::contract;
-    const uint32_t nextOrdinal = m_presentationBudget.totalOps + 1u;
-    const FirstError valErr = ValidatePresentationCommand(cmd, nextOrdinal, m_presentationBudget.createdLocalRefs);
-    if (valErr.HasError()) {
-        m_presentationBudget.LatchExternalError(valErr);
-        const Error rtErr = MakeRuntimeError(ContractErrorToErrorCode(valErr.code),
-                                             "presentation command semantic validation failed", valErr.opIndex);
-        (void)Latch(rtErr);
-        return Result<uint32_t>::Failure(rtErr);
-    }
-    uint32_t createdLocalRef = 0u;
-    if (!m_presentationBudget.TryAcceptOp(cmd.opcode, kScriptPresentationCmdWireBytes, ErrorStage::FixedStepPreflight,
-                                          &createdLocalRef)) {
-        const FirstError fe = m_presentationBudget.errorLatch.First();
-        const Error rtErr = MakeRuntimeError(ContractErrorToErrorCode(fe.code),
-                                             "presentation command budget exceeded", fe.opIndex);
-        (void)Latch(rtErr);
-        return Result<uint32_t>::Failure(rtErr);
-    }
-    if (m_presentationCmds.Size() >= m_presentationCmds.Capacity()) {
-        const size_t nextCap = m_presentationCmds.Capacity() == 0u ? 64u : m_presentationCmds.Capacity() * 2u;
-        if (!m_presentationCmds.Reserve(nextCap)) {
-            const FirstError oomFe =
-                FirstError::Make(ContractError::OutOfMemory, ErrorStage::FixedStepPreflight, nextOrdinal);
-            m_presentationBudget.LatchExternalError(oomFe);
-            const Error rtErr = MakeRuntimeError(ErrorCode::OutOfMemory, "presentation command queue OOM", nextOrdinal);
-            (void)Latch(rtErr);
-            return Result<uint32_t>::Failure(rtErr);
-        }
-    }
-    if (!m_presentationCmds.TryPushBack(cmd)) {
-        const FirstError oomFe = FirstError::Make(ContractError::OutOfMemory, ErrorStage::FixedStepPreflight,
-                                                  nextOrdinal);
-        m_presentationBudget.LatchExternalError(oomFe);
-        const Error rtErr = MakeRuntimeError(ErrorCode::OutOfMemory, "presentation command queue OOM", nextOrdinal);
-        (void)Latch(rtErr);
-        return Result<uint32_t>::Failure(rtErr);
-    }
-    return Result<uint32_t>::Success(createdLocalRef);
-}
-
-uint32_t ScriptWorldContextAdapter::ActivePresentationReceiptCount() const noexcept {
-    if (m_owner == nullptr || !m_owner->livePresentation.bundle) {
-        return 0u;
-    }
-    const auto& b = *m_owner->livePresentation.bundle;
-    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
-    uint32_t count = 0u;
-    for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
-        if (b.receiptActive[i] && b.receipts[i].session == m_owner->runtimeSessionId &&
-            b.receipts[i].world.raw == expectedWorld) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-bool ScriptWorldContextAdapter::ReadActivePresentationReceiptAt(uint32_t index,
-                                                                PresentationReceiptSummary& out) const noexcept {
-    out = PresentationReceiptSummary{};
-    if (m_owner == nullptr || !m_owner->livePresentation.bundle) {
-        return false;
-    }
-    const auto& b = *m_owner->livePresentation.bundle;
-    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
-    uint32_t matchingSlots[LivePresentationBundle::kMaxReceiptEntries]{};
-    uint32_t count = 0u;
-    for (size_t i = 0u; i < b.receiptActive.Size() && count < LivePresentationBundle::kMaxReceiptEntries; ++i) {
-        if (b.receiptActive[i] && b.receipts[i].session == m_owner->runtimeSessionId &&
-            b.receipts[i].world.raw == expectedWorld) {
-            matchingSlots[count++] = static_cast<uint32_t>(i);
-        }
-    }
-    if (index >= count) {
-        return false;
-    }
-    // Sort matching indices by requestId ascending on stack (zero heap allocs, zero STL).
-    for (uint32_t i = 1u; i < count; ++i) {
-        const uint32_t slotIdx = matchingSlots[i];
-        const uint64_t keyReq = b.receipts[slotIdx].requestId;
-        uint32_t j = i;
-        while (j > 0u && b.receipts[matchingSlots[j - 1u]].requestId > keyReq) {
-            matchingSlots[j] = matchingSlots[j - 1u];
-            --j;
-        }
-        matchingSlots[j] = slotIdx;
-    }
-    const auto& rcpt = b.receipts[matchingSlots[index]];
-    out.requestId = rcpt.requestId;
-    out.status = static_cast<int32_t>(rcpt.status);
-    out.errorCode = static_cast<uint32_t>(rcpt.errorCode);
-    out.resultHandle = rcpt.resultHandle.IsValid() ? static_cast<uint64_t>(rcpt.resultHandle.slot) : 0u;
-    out.playGeneration = rcpt.resultHandle.IsValid() ? rcpt.resultHandle.playGeneration : 0u;
-    out.opOrdinal = rcpt.opOrdinal;
-    return true;
-}
-
-Result<nova::presentation::contract::CommandReceipt> ScriptWorldContextAdapter::QueryPresentationReceipt(
-    uint64_t requestId) const noexcept {
-    if (m_owner == nullptr || !m_owner->livePresentation.bundle || requestId == 0u) {
-        return Result<nova::presentation::contract::CommandReceipt>::Failure(
-            MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 51u));
-    }
-    const auto& b = *m_owner->livePresentation.bundle;
-    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
-    for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
-        if (b.receiptActive[i] && b.receipts[i].requestId == requestId &&
-            b.receipts[i].session == m_owner->runtimeSessionId &&
-            b.receipts[i].world.raw == expectedWorld) {
-            return Result<nova::presentation::contract::CommandReceipt>::Success(b.receipts[i]);
-        }
-    }
-    return Result<nova::presentation::contract::CommandReceipt>::Failure(
-        MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 51u));
-}
-
-Result<void> ScriptWorldContextAdapter::AcknowledgePresentationReceipt(uint64_t requestId) noexcept {
-    Error err{};
-    if (!EnsureBound(err)) {
-        return Result<void>::Failure(err);
-    }
-    if (m_owner == nullptr || !m_owner->livePresentation.bundle || requestId == 0u) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 52u));
-    }
-    auto& b = *m_owner->livePresentation.bundle;
-    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
-    for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
-        if (b.receiptActive[i] && b.receipts[i].requestId == requestId &&
-            b.receipts[i].session == m_owner->runtimeSessionId &&
-            b.receipts[i].world.raw == expectedWorld) {
-            b.receiptActive[i] = false;
-            b.receipts[i] = nova::presentation::contract::CommandReceipt{};
-            return Result<void>::Success();
-        }
-    }
-    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 52u));
-}
-
-nova::presentation::contract::FirstError ScriptWorldContextAdapter::FirstErrorRecord() const noexcept {
-    if (m_presentationBudget.errorLatch.HasError()) {
-        return m_presentationBudget.errorLatch.First();
-    }
-    if (m_latch.hasError) {
-        return nova::presentation::contract::FirstError::Make(
-            ErrorCodeToContractError(m_latch.firstError.code),
-            nova::presentation::contract::ErrorStage::FixedStepPreflight, m_latch.opIndex);
-    }
-    return nova::presentation::contract::FirstError{};
-}
-
-void ScriptWorldContextAdapter::LatchFirstError(const nova::presentation::contract::FirstError& err) noexcept {
-    if (err.HasError()) {
-        m_presentationBudget.LatchExternalError(err);
-        (void)Latch(MakeRuntimeError(ContractErrorToErrorCode(err.code), "presentation command rejected", err.opIndex));
-    }
-}
-
-uint64_t ScriptWorldContextAdapter::ActiveProgramGeneration() const noexcept {
-    return m_meta != nullptr ? static_cast<uint64_t>(m_meta->scriptVersion) : 0u;
-}
-
-Result<void> ScriptWorldContextAdapter::ValidateTicketGeneration(
-    const nova::presentation::contract::AsyncTicket& ticket) const noexcept {
-    return IScriptWorldContext::ValidateTicketGeneration(ticket);
-}
-
-} // namespace internal
 
 // ============================================================================
 // Deterministic Job Pass & Merged ParallelForRange Visibility Pass
@@ -1246,6 +47,11 @@ Result<void> ScriptWorldContextAdapter::ValidateTicketGeneration(
 Result<uint64_t> Runtime2DAppImpl::ExecuteDeterministicJobBatch(uint32_t itemCount, uint32_t grain) noexcept {
     if (!kernel || !workerPassBatch || itemCount == 0u) {
         return Result<uint64_t>::Success(0u);
+    }
+    // This synchronous adapter lends a stack context to Batch. A rejected
+    // Finish would leave the context borrowed after this function returns.
+    if (!jobs::JobSystem::CanWait() || kernel->Jobs().Busy()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "job batch cannot wait", 10u);
     }
     const uint32_t clamped = itemCount <= 256u ? itemCount : 256u;
     const uint32_t effGrain = grain > 0u ? grain : 1u;
@@ -1321,6 +127,10 @@ Result<uint64_t> Runtime2DAppImpl::ExecuteVisibilityPass(const SceneWorld& scene
                                                          bool invokeTestHook,
                                                          Array<ActorVisibilityResult>& outResults, uint32_t& outCount,
                                                          uint64_t& outHash, VisibilityPassStats& outStats) noexcept {
+    // Protect outstanding frozen inputs and reject before reserving a world ticket.
+    if (!jobs::JobSystem::CanWait() || (kernel && kernel->Jobs().Busy())) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "visibility pass cannot wait", 11u);
+    }
     const auto& pool = scene.Entities();
     const uint32_t cap = pool.Capacity();
     frozenVisibilityActors.Clear();
@@ -1787,106 +597,11 @@ Result<void> Runtime2DAppImpl::ExportSceneWorldToSnapshot(const SceneWorld& worl
 }
 
 Result<void> Runtime2DAppImpl::CaptureStepEntityBackup(const SceneWorld& world) noexcept {
-    stepEntityBackup.Clear();
-    const auto& pool = world.Entities();
-    const uint32_t cap = pool.Capacity();
-    for (uint32_t slot = 0u; slot < cap; ++slot) {
-        const EntityHandle h = pool.At(slot);
-        if (!h.IsValid() || !pool.IsAlive(h)) {
-            continue;
-        }
-        SceneEntityBackup bk{};
-        bk.uuid = world.Id(h);
-        if (const auto* node = world.Tree().Get(h)) {
-            bk.local = node->local;
-            if (node->parent.IsValid() && pool.IsAlive(node->parent)) {
-                bk.parentUuid = world.Id(node->parent);
-            }
-        }
-        if (const Attributes* attr = world.Data(h)) {
-            bk.attrs = *attr;
-        }
-        if (const MetaComponent* mc = world.GetMeta(h)) {
-            bk.hasMeta = true;
-            bk.meta = *mc;
-        }
-        if (const PrevTransform2DComponent* pv = world.GetPrevTransform2D(h)) {
-            bk.hasPrev = true;
-            bk.prev = *pv;
-        }
-        if (const Sprite2DComponent* sp = world.GetSprite2D(h)) {
-            bk.hasSprite = true;
-            bk.sprite = *sp;
-        }
-        if (const EntityPropsComponent* pr = world.GetEntityProps(h)) {
-            bk.hasProps = true;
-            bk.props = *pr;
-        }
-        if (!stepEntityBackup.TryPushBack(bk)) {
-            return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "step entity backup OOM", 57u));
-        }
-    }
-    return Result<void>::Success();
+    return world.CaptureStep(stepCheckpoint, stepEntityBackup);
 }
 
 Result<void> Runtime2DAppImpl::RestoreStepEntityBackup(SceneWorld& world) noexcept {
-    if (!syncPlanner) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "SyncPlanner uninitialized", 84u));
-    }
-    if (!world.Pending().IsEmpty()) {
-        const Result<void> discarded = world.DiscardPending();
-        if (discarded.IsErr()) {
-            return discarded;
-        }
-    }
-    syncSpecsScratch.Clear();
-    for (size_t i = 0u; i < stepEntityBackup.Size(); ++i) {
-        const SceneEntityBackup& bk = stepEntityBackup.Data()[i];
-        scene::EntitySpec spec{};
-        spec.id = bk.uuid;
-        spec.parent = bk.parentUuid;
-        spec.local = bk.local;
-        spec.data = bk.attrs;
-        if (!syncSpecsScratch.TryPushBack(spec)) {
-            return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "rollback specs OOM", 84u));
-        }
-    }
-    Result<scene::SyncStats> synced = syncPlanner->Sync(world, syncSpecsScratch.AsSpan(), DefaultSyncOptions());
-    if (synced.IsErr()) {
-        return synced.GetError();
-    }
-    for (size_t i = 0u; i < stepEntityBackup.Size(); ++i) {
-        const SceneEntityBackup& bk = stepEntityBackup.Data()[i];
-        const EntityHandle h = world.Resolve(bk.uuid);
-        if (!h.IsValid()) {
-            continue;
-        }
-        if (bk.hasMeta) {
-            (void)world.SetMeta(h, bk.meta);
-        } else {
-            (void)world.RemoveMeta(h);
-        }
-        if (bk.hasPrev) {
-            (void)world.SetPrevTransform2D(h, bk.prev);
-        } else {
-            (void)world.RemovePrevTransform2D(h);
-        }
-        if (bk.hasSprite) {
-            (void)world.SetSprite2D(h, bk.sprite);
-        } else {
-            (void)world.RemoveSprite2D(h);
-        }
-        if (bk.hasProps) {
-            (void)world.SetEntityProps(h, bk.props);
-        } else {
-            (void)world.RemoveEntityProps(h);
-        }
-    }
-    Result<unsigned> ref = world.Refresh();
-    if (ref.IsErr()) {
-        return ref.GetError();
-    }
-    return Result<void>::Success();
+    return world.RestoreStep(stepCheckpoint, stepEntityBackup);
 }
 
 Result<void> Runtime2DAppImpl::ApplyStagedScriptOpsToScene(SceneWorld& world, WorldMetaState& targetMeta,
@@ -2086,439 +801,9 @@ Result<void> Runtime2DAppImpl::ApplyStagedScriptOpsToScene(SceneWorld& world, Wo
     return Result<void>::Success();
 }
 
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-namespace {
-ui::UiWindowDesc BuildWindowDescFromStagedOp(const StagedUiOp& op) noexcept {
-    ui::UiWindowDesc desc{};
-    desc.windowId = StringView(op.modelOrWinId);
-    desc.mode = static_cast<ui::UiWindowMode>(static_cast<uint8_t>(op.layerMode));
-    if (op.inlineRml) {
-        desc.rmlContent = StringView(op.fieldOrRml);
-    } else {
-        desc.rmlPath = StringView(op.fieldOrRml);
-    }
-    desc.isInlineRml = op.inlineRml;
-    if (op.textOrStyle[0] != '\0') {
-        desc.stylePathOrContent = StringView(op.textOrStyle);
-        desc.applyInitialStyle = true;
-        desc.isInlineStyle = op.inlineStyle;
-    }
-    desc.defaultFocusElementId = StringView(op.focusId);
-    desc.backdropElementId = StringView(op.backdropId);
-    desc.handleBackAction = op.handleBack;
-    desc.closeOnBackdropClick = op.closeOnBackdrop;
-    return desc;
-}
-} // namespace
-#endif
-
-void Runtime2DAppImpl::CancelStagedUiTransaction(StagedUiTransaction& tx) noexcept {
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (uiEnabled && uiWindowStack.IsInitialized()) {
-        for (size_t i = tx.entries.Size(); i > 0u; --i) {
-            PreparedUiOpEntry& entry = tx.entries.Data()[i - 1u];
-            if (entry.hasPreparedTicket) {
-                (void)uiWindowStack.CancelPreparingWindow(entry.prepareTicket);
-                entry.hasPreparedTicket = false;
-                entry.prepareTicket = ui::UiWindowPrepareTicket{};
-            }
-        }
-    }
-#endif
-    tx.ClearState();
-}
-
-Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContextAdapter& ctx,
-                                                        WorldMetaState& targetMeta,
-                                                        StagedUiTransaction& outTx) noexcept {
-    CancelStagedUiTransaction(outTx);
-    const Span<const StagedUiOp> ops = ctx.StagedUiOps();
-    if (ops.IsEmpty()) {
-        return Result<void>::Success();
-    }
-    if (!outTx.entries.GetAllocator().IsValid()) {
-        outTx.entries = Array<PreparedUiOpEntry>(allocator);
-    }
-    if (outTx.entries.Capacity() < ops.Size() && !outTx.entries.Reserve(ops.Size())) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI transaction OOM", 19u));
-    }
-
-    auto failPrepare = [&](Error err) noexcept -> Result<void> {
-        CancelStagedUiTransaction(outTx);
-        return Result<void>::Failure(err);
-    };
-
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    struct VirtualWinEntry {
-        char id[64]{};
-        uint32_t preparedEntryIdx = UINT32_MAX;
-    };
-    FixedArray<VirtualWinEntry, ui::UiWindowStack::kMaxWindowStackDepth> vstack{};
-    uint32_t vcount = 0u;
-    if (uiEnabled && uiWindowStack.IsInitialized()) {
-        const uint32_t depth = uiWindowStack.GetStackDepth();
-        for (uint32_t i = 0u; i < depth && vcount < ui::UiWindowStack::kMaxWindowStackDepth; ++i) {
-            CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), uiWindowStack.GetWindowIdAt(i));
-            vstack[vcount].preparedEntryIdx = UINT32_MAX;
-            ++vcount;
-        }
-    }
-
-    auto findVirtualWin = [&](StringView id) noexcept -> int32_t {
-        for (uint32_t i = 0u; i < vcount; ++i) {
-            if (StringView(vstack[i].id) == id) {
-                return static_cast<int32_t>(i);
-            }
-        }
-        return -1;
-    };
-
-    struct VirtualFieldEntry {
-        char model[64]{};
-        char field[64]{};
-        StagedUiOpKind kind = StagedUiOpKind::BindInt32;
-    };
-    Array<VirtualFieldEntry> vfields(allocator);
-    if (!vfields.Reserve(ops.Size())) {
-        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI field validation OOM", 18u));
-    }
-#endif
-
-    for (size_t i = 0u; i < ops.Size(); ++i) {
-        const StagedUiOp& op = ops[i];
-        if (op.kind == StagedUiOpKind::LocaleSwitch) {
-            if (loc) {
-                const StringView tag(op.modelOrWinId);
-                if (tag.IsEmpty() || tag.Size() >= 32u) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid locale tag", 20u));
-                }
-                if (!registeredLocales.IsEmpty()) {
-                    bool found = false;
-                    for (size_t li = 0u; li < registeredLocales.Size(); ++li) {
-                        if (StringView(registeredLocales.Data()[li].localeTag) == tag) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "unregistered locale tag", 20u));
-                    }
-                }
-                PreparedUiOpEntry entry{};
-                entry.op = op;
-                if (!outTx.entries.TryPushBack(entry)) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 20u));
-                }
-                CopyUtf8(targetMeta.activeLocale, sizeof(targetMeta.activeLocale), tag);
-            }
-            continue;
-        }
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-        if (!uiEnabled || !uiWindowStack.IsInitialized()) {
-            continue;
-        }
-        switch (op.kind) {
-            case StagedUiOpKind::BindInt32:
-            case StagedUiOpKind::BindFloat32:
-            case StagedUiOpKind::BindBool:
-            case StagedUiOpKind::BindText: {
-                const StringView modelName(op.modelOrWinId);
-                const StringView fieldName(op.fieldOrRml);
-                if (modelName.IsEmpty() || modelName.Size() >= 64u || fieldName.IsEmpty() || fieldName.Size() >= 64u) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI model or field name", 18u));
-                }
-                if (op.kind == StagedUiOpKind::BindFloat32 && !isfinite(op.f32Val)) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite UI float bind", 18u));
-                }
-                if (op.kind == StagedUiOpKind::BindText && !StringView(op.textOrStyle).CheckUtf8().IsValid()) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidEncoding, "invalid UI text UTF-8", 18u));
-                }
-                for (size_t fi = 0u; fi < vfields.Size(); ++fi) {
-                    const VirtualFieldEntry& vf = vfields.Data()[fi];
-                    if (StringView(vf.model) == modelName && StringView(vf.field) == fieldName) {
-                        if (vf.kind != op.kind) {
-                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "staged UI field type mismatch", 18u));
-                        }
-                        break;
-                    }
-                }
-                Result<void> typeCheck = Result<void>::Success();
-                if (op.kind == StagedUiOpKind::BindInt32) {
-                    int32_t tmp = 0;
-                    typeCheck = uiWindowStack.GetModelInt32(modelName, fieldName, tmp);
-                } else if (op.kind == StagedUiOpKind::BindFloat32) {
-                    float tmp = 0.0f;
-                    typeCheck = uiWindowStack.GetModelFloat32(modelName, fieldName, tmp);
-                } else if (op.kind == StagedUiOpKind::BindBool) {
-                    bool tmp = false;
-                    typeCheck = uiWindowStack.GetModelBool(modelName, fieldName, tmp);
-                } else {
-                    ui::UiFixedText<256> tmp{};
-                    typeCheck = uiWindowStack.GetModelText(modelName, fieldName, tmp);
-                }
-                if (typeCheck.IsErr() && typeCheck.Code() != ErrorCode::NotFound) {
-                    return failPrepare(typeCheck.GetError());
-                }
-                VirtualFieldEntry vf{};
-                CopyUtf8(vf.model, sizeof(vf.model), modelName);
-                CopyUtf8(vf.field, sizeof(vf.field), fieldName);
-                vf.kind = op.kind;
-                (void)vfields.TryPushBack(vf);
-                PreparedUiOpEntry entry{};
-                entry.op = op;
-                if (!outTx.entries.TryPushBack(entry)) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
-                }
-                break;
-            }
-            case StagedUiOpKind::PushWindow: {
-                const StringView winId(op.modelOrWinId);
-                if (winId.IsEmpty() || winId.Size() >= 64u) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid windowId", 19u));
-                }
-                if (findVirtualWin(winId) >= 0) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::AlreadyExists, "duplicate windowId in step transaction", 19u));
-                }
-                if (vcount >= ui::UiWindowStack::kMaxWindowStackDepth) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity, "window stack full", 19u));
-                }
-                const ui::UiWindowDesc desc = BuildWindowDescFromStagedOp(op);
-                PreparedUiOpEntry entry{};
-                entry.op = op;
-                const uint32_t entryIdx = static_cast<uint32_t>(outTx.entries.Size());
-                const bool sameStepReopen = uiWindowStack.IsWindowAlive(winId);
-                Result<ui::UiWindowPrepareTicket> pr =
-                    uiWindowStack.BeginPushWindow(desc, true, /*allowActiveSameId=*/sameStepReopen);
-                if (pr.IsOk()) {
-                    entry.hasPreparedTicket = true;
-                    entry.prepareTicket = pr.Value();
-                } else if (sameStepReopen && pr.Code() == ErrorCode::OutOfCapacity) {
-                    // All 32 physical slots are live until the earlier same-step close runs at commit;
-                    // still validate the candidate RML/CSS/document payload so invalid payloads fail in prepare.
-                    Result<void> vr = uiWindowStack.ValidateWindowCandidate(desc);
-                    if (vr.IsErr()) {
-                        return failPrepare(vr.GetError());
-                    }
-                } else {
-                    return failPrepare(pr.GetError());
-                }
-                if (!outTx.entries.TryPushBack(entry)) {
-                    if (entry.hasPreparedTicket) {
-                        (void)uiWindowStack.CancelPreparingWindow(entry.prepareTicket);
-                    }
-                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
-                }
-                CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), winId);
-                vstack[vcount].preparedEntryIdx = entryIdx;
-                ++vcount;
-                break;
-            }
-            case StagedUiOpKind::PopWindow: {
-                if (vcount == 0u) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "window stack is empty", 19u));
-                }
-                --vcount;
-                if (vstack[vcount].preparedEntryIdx != UINT32_MAX) {
-                    PreparedUiOpEntry& pe = outTx.entries.Data()[vstack[vcount].preparedEntryIdx];
-                    if (pe.hasPreparedTicket) {
-                        (void)uiWindowStack.CancelPreparingWindow(pe.prepareTicket);
-                        pe.hasPreparedTicket = false;
-                        pe.prepareTicket = ui::UiWindowPrepareTicket{};
-                    }
-                    pe.skipOnCommit = true;
-                } else {
-                    PreparedUiOpEntry entry{};
-                    entry.op = op;
-                    if (!outTx.entries.TryPushBack(entry)) {
-                        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
-                    }
-                }
-                break;
-            }
-            case StagedUiOpKind::CloseWindow: {
-                const StringView winId(op.modelOrWinId);
-                const int32_t idx = findVirtualWin(winId);
-                if (idx < 0) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "windowId not found", 19u));
-                }
-                const uint32_t uIdx = static_cast<uint32_t>(idx);
-                const uint32_t prepIdx = vstack[uIdx].preparedEntryIdx;
-                for (uint32_t k = uIdx; k + 1u < vcount; ++k) {
-                    vstack[k] = vstack[k + 1u];
-                }
-                --vcount;
-                if (prepIdx != UINT32_MAX) {
-                    PreparedUiOpEntry& pe = outTx.entries.Data()[prepIdx];
-                    if (pe.hasPreparedTicket) {
-                        (void)uiWindowStack.CancelPreparingWindow(pe.prepareTicket);
-                        pe.hasPreparedTicket = false;
-                        pe.prepareTicket = ui::UiWindowPrepareTicket{};
-                    }
-                    pe.skipOnCommit = true;
-                } else {
-                    PreparedUiOpEntry entry{};
-                    entry.op = op;
-                    if (!outTx.entries.TryPushBack(entry)) {
-                        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
-                    }
-                }
-                break;
-            }
-            case StagedUiOpKind::PopToWindow: {
-                const StringView winId(op.modelOrWinId);
-                const int32_t idx = findVirtualWin(winId);
-                if (idx < 0) {
-                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "PopTo target windowId not found", 19u));
-                }
-                const uint32_t targetU = static_cast<uint32_t>(idx);
-                bool hasLiveToPop = false;
-                for (uint32_t k = vcount; k > targetU + 1u; --k) {
-                    const uint32_t popIdx = k - 1u;
-                    if (vstack[popIdx].preparedEntryIdx != UINT32_MAX) {
-                        PreparedUiOpEntry& pe = outTx.entries.Data()[vstack[popIdx].preparedEntryIdx];
-                        if (pe.hasPreparedTicket) {
-                            (void)uiWindowStack.CancelPreparingWindow(pe.prepareTicket);
-                            pe.hasPreparedTicket = false;
-                            pe.prepareTicket = ui::UiWindowPrepareTicket{};
-                        }
-                        pe.skipOnCommit = true;
-                    } else {
-                        hasLiveToPop = true;
-                    }
-                }
-                vcount = targetU + 1u;
-                if (hasLiveToPop) {
-                    PreparedUiOpEntry entry{};
-                    entry.op = op;
-                    if (!outTx.entries.TryPushBack(entry)) {
-                        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
-                    }
-                }
-                break;
-            }
-            case StagedUiOpKind::LocaleSwitch:
-                break;
-        }
-#endif
-    }
-
-    outTx.active = !outTx.entries.IsEmpty();
-    return Result<void>::Success();
-}
-
-Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx,
-                                                         WorldMetaState& targetMeta) noexcept {
-    if (!tx.active) {
-        tx.ClearState();
-        return Result<void>::Success();
-    }
-    Result<void> result = Result<void>::Success();
-    for (size_t i = 0u; i < tx.entries.Size() && result.IsOk(); ++i) {
-        PreparedUiOpEntry& entry = tx.entries.Data()[i];
-        if (entry.skipOnCommit) {
-            continue;
-        }
-        const StagedUiOp& op = entry.op;
-        if (op.kind == StagedUiOpKind::LocaleSwitch) {
-            if (loc) {
-                result = SwitchLocaleTransactional(StringView(op.modelOrWinId));
-                if (result.IsOk()) {
-                    CopyUtf8(targetMeta.activeLocale, sizeof(targetMeta.activeLocale), StringView(op.modelOrWinId));
-                    stepLocaleChanged = true;
-                }
-            }
-            continue;
-        }
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-        if (!uiEnabled || !uiWindowStack.IsInitialized()) {
-            continue;
-        }
-        switch (op.kind) {
-            case StagedUiOpKind::BindInt32:
-                result = uiWindowStack.SetModelInt32(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.i32Val);
-                break;
-            case StagedUiOpKind::BindFloat32:
-                result = uiWindowStack.SetModelFloat32(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.f32Val);
-                break;
-            case StagedUiOpKind::BindBool:
-                result = uiWindowStack.SetModelBool(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.boolVal);
-                break;
-            case StagedUiOpKind::BindText:
-                result = uiWindowStack.SetModelText(StringView(op.modelOrWinId), StringView(op.fieldOrRml),
-                                                    StringView(op.textOrStyle));
-                break;
-            case StagedUiOpKind::PushWindow: {
-                if (entry.hasPreparedTicket) {
-                    const ui::UiWindowPrepareTicket ticket = entry.prepareTicket;
-                    entry.hasPreparedTicket = false;
-                    entry.prepareTicket = ui::UiWindowPrepareTicket{};
-                    Result<ui::UiWindowHandle> cr = uiWindowStack.CompletePushWindow(ticket, nullptr);
-                    if (cr.IsErr()) {
-                        result = cr.GetError();
-                    }
-                } else {
-                    const ui::UiWindowDesc desc = BuildWindowDescFromStagedOp(op);
-                    Result<ui::UiWindowHandle> pr = uiWindowStack.PushWindow(desc);
-                    if (pr.IsErr()) {
-                        result = pr.GetError();
-                    }
-                }
-                break;
-            }
-            case StagedUiOpKind::PopWindow:
-                result = uiWindowStack.PopWindow();
-                if (result.IsOk()) {
-                    renderer.InvalidateAllExternalTextureViews();
-                }
-                break;
-            case StagedUiOpKind::CloseWindow:
-                result = uiWindowStack.CloseWindow(StringView(op.modelOrWinId));
-                if (result.IsOk()) {
-                    renderer.InvalidateAllExternalTextureViews();
-                }
-                break;
-            case StagedUiOpKind::PopToWindow: {
-                const auto popped = uiWindowStack.PopTo(StringView(op.modelOrWinId));
-                if (popped.IsErr()) {
-                    result = popped.GetError();
-                } else {
-                    renderer.InvalidateAllExternalTextureViews();
-                }
-                break;
-            }
-            case StagedUiOpKind::LocaleSwitch:
-                break;
-        }
-#endif
-    }
-    if (result.IsErr()) {
-        CancelStagedUiTransaction(tx);
-        return result;
-    }
-    tx.ClearState();
-    return Result<void>::Success();
-}
-
-Result<void> Runtime2DAppImpl::ApplyStagedScriptUiOps(const ScriptWorldContextAdapter& ctx,
-                                                      WorldMetaState& targetMeta) noexcept {
-    StagedUiTransaction localTx(allocator);
-    Result<void> prep = PrepareStagedScriptUiOps(ctx, targetMeta, localTx);
-    if (prep.IsErr()) {
-        return prep;
-    }
-    return CommitStagedUiTransaction(localTx, targetMeta);
-}
-
 // ============================================================================
-// Camera, VFX & Canonical Hash Helpers
+// Camera and canonical state
 // ============================================================================
-
-Vec2 Runtime2DAppImpl::ResolveVfxAnchorForMeta(const WorldMetaState& m) const noexcept {
-    if (vfxPositionOverrideActive) {
-        return vfxPositionOverride;
-    }
-    return Vec2(m.cameraX, m.cameraY);
-}
 
 Result<void> Runtime2DAppImpl::StepCameraForCurrentDriver(WorldMetaState& targetMeta, float dt) noexcept {
     (void)dt;
@@ -2527,259 +812,6 @@ Result<void> Runtime2DAppImpl::StepCameraForCurrentDriver(WorldMetaState& target
     nextCam.zoom = targetMeta.cameraZoom > 0.0f ? targetMeta.cameraZoom : 1.0f;
     nextCam.rotation = targetMeta.cameraRotation;
     return camera.StepFixedTick(kPrimaryViewportId, nextCam);
-}
-
-Result<void> Runtime2DAppImpl::SpawnCandidateVfx(uint64_t targetWorldKey, float px, float py,
-                                                 vfx::EffectInstanceHandle& outHandle,
-                                                 const vfx::CompiledEmitter* overrideEmitter) noexcept {
-    outHandle = vfx::EffectInstanceHandle{};
-    const uint64_t worldKey = targetWorldKey != 0u ? targetWorldKey : 1u;
-    if (overrideEmitter != nullptr) {
-        Result<vfx::EffectInstanceHandle> spawned =
-            vfxSystem.SpawnEmitter(*overrideEmitter, worldKey, vfx::Vec3(px, py, 0.0f));
-        if (spawned.IsErr()) {
-            return spawned.GetError();
-        }
-        outHandle = spawned.Value();
-        return Result<void>::Success();
-    }
-    if (hasLoadedVfxEffect && loadedVfxEffect.IsValid()) {
-        Result<vfx::EffectInstanceHandle> spawned =
-            vfxSystem.SpawnEffect(loadedVfxEffect.Compiled(), worldKey, vfx::Vec3(px, py, 0.0f));
-        if (spawned.IsErr()) {
-            return spawned.GetError();
-        }
-        outHandle = spawned.Value();
-        return Result<void>::Success();
-    }
-    if (hasLoadedVfxEmitter && loadedVfxEmitter.IsValid()) {
-        Result<vfx::EffectInstanceHandle> spawned =
-            vfxSystem.SpawnEmitter(loadedVfxEmitter.compiled, worldKey, vfx::Vec3(px, py, 0.0f));
-        if (spawned.IsErr()) {
-            return spawned.GetError();
-        }
-        outHandle = spawned.Value();
-        return Result<void>::Success();
-    }
-    const vfx::EmitterDesc em = MakeDefaultTrailEmitter(renderer.TrailTexture(), renderer.ParticleTexture());
-    const vfx::EffectAssetDesc assetDesc{UINT64_C(0x5202), Span<const vfx::EmitterDesc>(&em, 1u)};
-    Result<vfx::CompiledEffectAsset> compiled = vfx::CompileEffectAsset(assetDesc, allocator);
-    if (compiled.IsErr()) {
-        return compiled.GetError();
-    }
-    Result<vfx::EffectInstanceHandle> spawned =
-        vfxSystem.SpawnEffect(compiled.Value(), worldKey, vfx::Vec3(px, py, 0.0f));
-    if (spawned.IsErr()) {
-        return spawned.GetError();
-    }
-    outHandle = spawned.Value();
-    return Result<void>::Success();
-}
-
-void Runtime2DAppImpl::CommitCandidateVfx(uint64_t committedWorldKey, vfx::EffectInstanceHandle nextHandle,
-                                          uint64_t restoredSteps) noexcept {
-    const uint64_t worldKey = committedWorldKey != 0u ? committedWorldKey : 1u;
-    if (worldKey != vfxSystem.ActiveWorldKey()) {
-        vfxSystem.SetActiveWorld(worldKey, true);
-    } else if (vfxHandle != nextHandle && vfxSystem.IsAlive(vfxHandle)) {
-        // Same-world reloads keep unrelated effects, but retire the previous active instance.
-        (void)vfxSystem.DestroyEffect(vfxHandle);
-    }
-    vfxQuadOut.Reset();
-    vfxTrailOut.Reset();
-    vfxHandle = nextHandle;
-    meta.vfxStepCount = restoredSteps;
-    (void)StageAndCommitVfxOutputSet(++vfxOutputGeneration, false);
-}
-
-void Runtime2DAppImpl::CancelCandidateVfx(vfx::EffectInstanceHandle& candidateHandle) noexcept {
-    if (candidateHandle.IsValid()) {
-        (void)vfxSystem.DestroyEffect(candidateHandle);
-        candidateHandle = vfx::EffectInstanceHandle{};
-    }
-}
-
-void Runtime2DAppImpl::RefreshLoadedVfxOutputHandles() noexcept {
-    if (hasLoadedVfxEmitter && loadedVfxEmitter.IsValid()) {
-        vfx::EmitterDesc& d = loadedVfxEmitter.compiled.desc;
-        for (uint32_t i = 0u; i < d.outputCount && i < vfx::kMaxOutputsPerEmitter; ++i) {
-            if (d.outputs[i].type == vfx::OutputType::CanvasTrail) {
-                d.outputs[i].texture = renderer.TrailTexture();
-                d.outputs[i].pipeline = renderer.MeshAlphaPipeline();
-            } else {
-                d.outputs[i].texture = renderer.ParticleTexture();
-                d.outputs[i].pipeline = renderer.QuadAlphaPipeline();
-            }
-            d.outputs[i].sampler = renderer.NearestSampler();
-        }
-    }
-}
-
-Result<void> Runtime2DAppImpl::StageAndCommitVfxOutputSet(uint64_t nextGen, bool honorFaultInjection) noexcept {
-    if (!renderer.IsInitialized() || renderer.IsDeviceLost()) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::DeviceLost, "renderer unavailable for VFX rebuild", 64u));
-    }
-    VfxOutputFallbackKeys fb{};
-    (void)fb.textureKey.TrySet(StringView("particle"));
-    (void)fb.samplerKey.TrySet(StringView("nearest"));
-    (void)fb.instancedPipelineKey.TrySet(StringView("quad"));
-    (void)fb.meshPipelineKey.TrySet(StringView("mesh"));
-
-    Array<VfxOutputBindingSpec> specs(allocator);
-    const uint32_t instGen = vfxHandle.IsValid() ? vfxHandle.generation : 0u;
-    if (instGen != 0u) {
-        size_t reserveCount = 4u;
-        if (hasLoadedVfxEffect && loadedVfxEffect.IsValid()) {
-            reserveCount = loadedVfxEffect.Compiled().Emitters().Size() * vfx::kMaxOutputsPerEmitter;
-        } else if (hasLoadedVfxEmitter && loadedVfxEmitter.IsValid()) {
-            reserveCount = loadedVfxEmitter.compiled.desc.outputCount;
-        }
-        if (reserveCount < 4u) {
-            reserveCount = 4u;
-        }
-        if (!specs.Reserve(reserveCount)) {
-            return Result<void>::Failure(
-                MakeRuntimeError(ErrorCode::OutOfMemory, "VFX output spec reserve failed", 65u));
-        }
-        if (hasLoadedVfxEffect && loadedVfxEffect.IsValid()) {
-            const Span<const vfx::CompiledEmitter> emitters = loadedVfxEffect.Compiled().Emitters();
-            const Span<const vfx::LoadedEmitterOutputKeys> keyTable = loadedVfxEffect.EmitterOutputKeys();
-            for (uint32_t e = 0u; e < static_cast<uint32_t>(emitters.Size()); ++e) {
-                const vfx::EmitterDesc& ed = emitters[e].desc;
-                for (uint32_t o = 0u; o < ed.outputCount && o < vfx::kMaxOutputsPerEmitter; ++o) {
-                    VfxOutputBindingSpec sp{};
-                    sp.instanceGeneration = instGen;
-                    sp.emitterIndex = e;
-                    sp.outputIndex = o;
-                    sp.baseConfig = ed.outputs[o];
-                    if (e < static_cast<uint32_t>(keyTable.Size()) && o < keyTable[e].outputCount) {
-                        sp.resourceKeys = keyTable[e].outputs[o];
-                    } else {
-                        (void)sp.resourceKeys.textureKey.TrySet(
-                            ed.outputs[o].type == vfx::OutputType::CanvasTrail ? StringView("trail")
-                                                                               : StringView("particle"));
-                        (void)sp.resourceKeys.pipelineKey.TrySet(
-                            ed.outputs[o].type == vfx::OutputType::CanvasTrail ? StringView("mesh")
-                                                                               : StringView("quad"));
-                    }
-                    if (!specs.TryPushBack(sp)) {
-                        return Result<void>::Failure(
-                            MakeRuntimeError(ErrorCode::OutOfMemory, "VFX output spec push failed", 65u));
-                    }
-                }
-            }
-        } else if (hasLoadedVfxEmitter && loadedVfxEmitter.IsValid()) {
-            const vfx::EmitterDesc& ed = loadedVfxEmitter.compiled.desc;
-            for (uint32_t o = 0u; o < ed.outputCount && o < vfx::kMaxOutputsPerEmitter; ++o) {
-                VfxOutputBindingSpec sp{};
-                sp.instanceGeneration = instGen;
-                sp.emitterIndex = 0u;
-                sp.outputIndex = o;
-                sp.baseConfig = ed.outputs[o];
-                if (o < loadedVfxEmitter.outputKeyCount) {
-                    sp.resourceKeys = loadedVfxEmitter.outputKeys[o];
-                } else {
-                    (void)sp.resourceKeys.textureKey.TrySet(
-                        ed.outputs[o].type == vfx::OutputType::CanvasTrail ? StringView("trail")
-                                                                           : StringView("particle"));
-                    (void)sp.resourceKeys.pipelineKey.TrySet(
-                        ed.outputs[o].type == vfx::OutputType::CanvasTrail ? StringView("mesh")
-                                                                           : StringView("quad"));
-                }
-                if (!specs.TryPushBack(sp)) {
-                    return Result<void>::Failure(
-                        MakeRuntimeError(ErrorCode::OutOfMemory, "VFX output spec push failed", 65u));
-                }
-            }
-        } else {
-            // Default built-in 2-output trail + quad emitter.
-            for (uint32_t o = 0u; o < 2u; ++o) {
-                VfxOutputBindingSpec sp{};
-                sp.instanceGeneration = instGen;
-                sp.emitterIndex = 0u;
-                sp.outputIndex = o;
-                sp.baseConfig.type = (o == 0u) ? vfx::OutputType::CanvasTrail : vfx::OutputType::CanvasQuad;
-                (void)sp.resourceKeys.textureKey.TrySet(o == 0u ? StringView("trail") : StringView("particle"));
-                (void)sp.resourceKeys.pipelineKey.TrySet(o == 0u ? StringView("mesh") : StringView("quad"));
-                if (!specs.TryPushBack(sp)) {
-                    return Result<void>::Failure(
-                        MakeRuntimeError(ErrorCode::OutOfMemory, "VFX default spec push failed", 65u));
-                }
-            }
-        }
-    }
-
-    struct ResolverCtx {
-        const Renderer2D* renderer = nullptr;
-        bool failOnPipeline = false;
-        uint32_t pipelineCalls = 0u;
-        uint32_t totalExpectedPipelines = 0u;
-    } rctx{&renderer, honorFaultInjection && failNextVfxRebuildForTest, 0u,
-           2u + static_cast<uint32_t>(specs.Size())};
-
-    VfxOutputDeviceResolver resolver{};
-    resolver.userData = &rctx;
-    resolver.resolveTexture = [](void* ud, StringView key, vfx::OutputType type) noexcept -> Result<rhi::TextureHandle> {
-        const auto* rc = static_cast<const ResolverCtx*>(ud);
-        rhi::TextureHandle h =
-            !key.IsEmpty() ? ResolveRuntimeVfxTexture(const_cast<Renderer2D*>(rc->renderer), key)
-                           : (type == vfx::OutputType::CanvasTrail ? rc->renderer->TrailTexture()
-                                                                   : rc->renderer->ParticleTexture());
-        if (!h.IsValid()) {
-            return Result<rhi::TextureHandle>::Failure(
-                MakeRuntimeError(ErrorCode::InvalidHandle, "VFX texture resolve failed", 66u));
-        }
-        return Result<rhi::TextureHandle>::Success(h);
-    };
-    resolver.resolveSampler = [](void* ud, StringView key, vfx::OutputType) noexcept -> Result<rhi::SamplerHandle> {
-        const auto* rc = static_cast<const ResolverCtx*>(ud);
-        const rhi::SamplerHandle h = ResolveRuntimeVfxSampler(const_cast<Renderer2D*>(rc->renderer), key);
-        if (!h.IsValid()) {
-            return Result<rhi::SamplerHandle>::Failure(
-                MakeRuntimeError(ErrorCode::InvalidHandle, "VFX sampler resolve failed", 67u));
-        }
-        return Result<rhi::SamplerHandle>::Success(h);
-    };
-    resolver.resolvePipeline = [](void* ud, StringView key,
-                                  vfx::OutputType type) noexcept -> Result<rhi::RenderPipelineHandle> {
-        auto* rc = static_cast<ResolverCtx*>(ud);
-        ++rc->pipelineCalls;
-        if (rc->failOnPipeline && rc->pipelineCalls >= rc->totalExpectedPipelines) {
-            return Result<rhi::RenderPipelineHandle>::Failure(
-                MakeRuntimeError(ErrorCode::InternalError, "injected VFX final pipeline rebuild failure", 68u));
-        }
-        rhi::RenderPipelineHandle h{};
-        if (!key.IsEmpty()) {
-            h = ResolveRuntimeVfxPipeline(const_cast<Renderer2D*>(rc->renderer), key);
-        } else {
-            h = (type == vfx::OutputType::CanvasTrail) ? rc->renderer->MeshAlphaPipeline()
-                                                       : rc->renderer->QuadAlphaPipeline();
-        }
-        if (!h.IsValid()) {
-            return Result<rhi::RenderPipelineHandle>::Failure(
-                MakeRuntimeError(ErrorCode::InvalidHandle, "VFX pipeline resolve failed", 68u));
-        }
-        return Result<rhi::RenderPipelineHandle>::Success(h);
-    };
-
-    Result<void> st = vfxOutputSet.StageRebuild(nextGen, fb, specs.AsSpan(), resolver);
-    if (honorFaultInjection && failNextVfxRebuildForTest) {
-        failNextVfxRebuildForTest = false;
-    }
-    if (st.IsErr()) {
-        lastVfxRenderStats.outputState = static_cast<VfxOutputState>(static_cast<uint8_t>(vfxOutputSet.State()));
-        return st;
-    }
-    Result<void> cm = vfxOutputSet.CommitRebuildAtFrameBoundary(&vfxSystem);
-    lastVfxRenderStats.outputState = static_cast<VfxOutputState>(static_cast<uint8_t>(vfxOutputSet.State()));
-    lastVfxRenderStats.activeDeviceGeneration = vfxOutputSet.ActiveDeviceGeneration();
-    lastVfxRenderStats.bindingCount = static_cast<uint32_t>(vfxOutputSet.ActiveBindings().Size());
-    lastVfxRenderStats.isMultiEmitterEffect = hasLoadedVfxEffect && loadedVfxEffect.IsValid();
-    lastVfxRenderStats.emitterCount =
-        lastVfxRenderStats.isMultiEmitterEffect
-            ? static_cast<uint32_t>(loadedVfxEffect.Compiled().Emitters().Size())
-            : 1u;
-    return cm;
 }
 
 uint64_t Runtime2DAppImpl::RecomputeCanonicalHash() noexcept {
@@ -2838,28 +870,31 @@ uint64_t Runtime2DAppImpl::RecomputeCanonicalHash() noexcept {
             h.U64(eu.high);
             h.U64(eu.low);
             EntityUUID pu{};
-            Vec2 pos{};
-            float rot = 0.0f;
-            Vec2 scale{1.0f, 1.0f};
+            Transform2D local = Transform2D::Identity();
             if (const auto* node = sw->Tree().Get(eh)) {
                 if (node->parent.IsValid() && pool.IsAlive(node->parent)) {
                     pu = sw->Id(node->parent);
                 }
-                DecomposeTransform(node->local, pos, rot, scale);
+                local = node->local;
             }
             h.U64(pu.high);
             h.U64(pu.low);
             h.U32(mc != nullptr ? mc->kind : 0u);
             h.U32(mc != nullptr ? mc->flags : 0u);
-            h.F32(pos.x);
-            h.F32(pos.y);
+            // Preserve the full affine basis, including zero scale, reflection
+            // and shear. Decomposition can map distinct matrices to one TRS.
+            h.F32(local.m00);
+            h.F32(local.m01);
+            h.F32(local.m02);
+            h.F32(local.m10);
+            h.F32(local.m11);
+            h.F32(local.m12);
             const EntityPropsComponent* pr = sw->GetEntityProps(eh);
             const Sprite2DComponent* sp = sw->GetSprite2D(eh);
             h.F32(pr != nullptr ? pr->velocity.x : 0.0f);
             h.F32(pr != nullptr ? pr->velocity.y : 0.0f);
             h.F32(sp != nullptr ? sp->size.x : (pr != nullptr ? pr->width : 24.0f));
             h.F32(sp != nullptr ? sp->size.y : (pr != nullptr ? pr->height : 24.0f));
-            h.F32(rot);
             h.I32(pr != nullptr ? pr->hp : 100);
             h.U32(sp != nullptr ? sp->colorRgba : 0xFFFFFFFFu);
             h.U32(sp != nullptr ? sp->atlasTileIndex : 0u);
@@ -2942,18 +977,18 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
     if (!worldManager || !syncPlanner || activeWorldKey == 0u) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "WorldManager uninitialized", 30u));
     }
-    if (outTrans.vfxHandle.IsValid()) {
-        CancelCandidateVfx(outTrans.vfxHandle);
+    if (outTrans.pendingVfxGeneration != 0u) {
+        CancelCandidateVfx(outTrans.pendingVfxGeneration);
     }
     outTrans.Reset();
     outTrans.meta = candidateMetaIn;
     outTrans.restoredVfxSteps = restoredVfxSteps;
-    CopyUtf8(outTrans.prevLocale, sizeof(outTrans.prevLocale), StringView(meta.activeLocale));
+    CopyUtf8(outTrans.prevLocale, sizeof(outTrans.prevLocale),
+             loc ? loc->ActiveLocale().Tag() : StringView(meta.activeLocale));
 
     // Capture restorable script backup before touching scriptHost.
     if (!worldQuarantined && scriptHost != nullptr && scriptHost->CurrentVersion() > 0u) {
-        Result<void> exp = scriptHost->ExportState(
-            Span<ScriptFieldKV>(outTrans.prevScriptFields, kMaxScriptFields), outTrans.prevScriptFieldCount);
+        Result<void> exp = ExportCheckedScriptFields(*scriptHost, outTrans.prevScriptFields, outTrans.prevScriptFieldCount);
         if (exp.IsErr()) {
             return exp;
         }
@@ -3002,6 +1037,10 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
             if (r.IsOk()) {
                 r = PrepareStagedScriptUiOps(*scriptWorldCtx, outTrans.meta, outTrans.uiTx);
             }
+            if (r.IsOk() && !scriptWorldCtx->StagedPresentationCommands().IsEmpty()) {
+                r = PreflightStagedPresentationCommands(*scriptWorldCtx, nextSceneKey);
+                outTrans.hasPresentationCommands = r.IsOk();
+            }
             scriptWorldCtx->Unbind();
         } else {
             r = scriptHost->Reset();
@@ -3020,8 +1059,7 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
             r = scriptHost->ImportState(
                 Span<const ScriptFieldKV>(outTrans.meta.scriptFields, outTrans.meta.scriptFieldCount));
         } else {
-            r = scriptHost->ExportState(
-                Span<ScriptFieldKV>(outTrans.meta.scriptFields, kMaxScriptFields), outTrans.meta.scriptFieldCount);
+            r = ExportCheckedScriptFields(*scriptHost, outTrans.meta.scriptFields, outTrans.meta.scriptFieldCount);
         }
         if (r.IsErr()) {
             const StringView errMsg =
@@ -3045,7 +1083,9 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
         }
     }
 
-    if (switchLocaleNow && loc && outTrans.meta.activeLocale[0] != '\0' &&
+    // A failed undo may leave the localization service on the candidate language.
+    // Every explicit recovery path must resynchronize it before lifting quarantine.
+    if ((switchLocaleNow || worldQuarantined) && loc && outTrans.meta.activeLocale[0] != '\0' &&
         StringView(outTrans.meta.activeLocale) != StringView(outTrans.prevLocale)) {
         r = SwitchLocaleTransactional(StringView(outTrans.meta.activeLocale));
         if (r.IsErr()) {
@@ -3085,7 +1125,12 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
     }
 
     const Vec2 vfxAnchor = ResolveVfxAnchorForMeta(outTrans.meta);
-    r = SpawnCandidateVfx(nextSceneKey, vfxAnchor.x, vfxAnchor.y, outTrans.vfxHandle);
+    r = SpawnCandidateVfx(nextSceneKey, vfxAnchor.x, vfxAnchor.y, outTrans.pendingVfxGeneration);
+    if (r.IsOk()) {
+        r = PrepareVfxOutputSet(outTrans.nextVfxOutputs, outTrans.pendingVfxGeneration,
+                                hasLoadedVfxEffect ? &loadedVfxEffect : nullptr,
+                                hasLoadedVfxEmitter ? &loadedVfxEmitter : nullptr);
+    }
     if (r.IsErr()) {
         candidateVisibilityValid = false;
         AbortCandidateWorldTransition(outTrans, r.GetError());
@@ -3097,38 +1142,76 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
     return Result<void>::Success();
 }
 
-void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransition& trans,
-                                                            bool clearHeldInput) noexcept {
-    if (!trans.active || !worldManager || !trans.scene) {
-        return;
+// The last fallible operation is Replace. Once it accepts the candidate,
+// the caller must immediately publish metadata, effects and ownership.
+Result<void> Runtime2DAppImpl::SealWorldTransition(CandidateWorldTransition& trans) noexcept {
+    if (!trans.active || !worldManager || !trans.scene || !trans.scene->CanReplace()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "world transition not ready", 84u);
     }
-    Result<WorldKey> replaced = worldManager->Replace(activeWorldKey, trans.scene);
-    if (replaced.IsErr()) {
-        AbortCandidateWorldTransition(trans, replaced.GetError());
-        EnterWorldQuarantine(replaced.GetError(), replaced.GetError());
-        return;
+    const auto next = worldManager->NextReplacementKey(activeWorldKey);
+    if (!next) {
+        return next.GetError();
+    }
+    if (trans.scene->Key() != next.Value()) {
+        return MakeRuntimeError(ErrorCode::StaleLease, "world transition key", 84u);
+    }
+    // ResetWorld may have initialized the bundle lazily. Finish its fallible
+    // allocations before committing UI or changing the WorldManager key.
+    if (livePresentation.bundle) {
+        auto prepared = PreparePresentationWorld(next.Value(), livePresentation.bundle->sceneComponentRegistry,
+                                                 trans.nextPresentation, trans.nextTweens);
+        if (!prepared) return prepared;
+        prepared = PrepareOffscreenRetirement();
+        if (!prepared) return prepared;
+    }
+    const bool appliesUi = trans.uiTx.active;
+    if (appliesUi) {
+        auto result = CommitStagedUiTransaction(trans.uiTx, trans.meta);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        // Hosts can redraw a reset world before the next Update. Resolve the
+        // committed fields and focus styles while the transition can still fail.
+        if (result && uiEnabled && uiWindowStack.IsInitialized() && uiWindowStack.GetStackDepth() != 0u) {
+            result = uiWindowStack.Update(0.0);
+        }
+#endif
+        if (!result) {
+            // A prefix of the UI commands may be visible. Do not advertise
+            // a clean rollback even if the previous scene is still intact.
+            EnterWorldQuarantine(result.GetError(), result.GetError());
+            return result;
+        }
+    }
+    const auto replaced = worldManager->Replace(activeWorldKey, trans.scene);
+    if (!replaced) {
+        if (appliesUi) {
+            EnterWorldQuarantine(replaced.GetError(), replaced.GetError());
+        }
+        return replaced.GetError();
     }
     activeWorldKey = replaced.Value();
     ++worldDataVersion;
+    return {};
+}
 
-    CommitCandidateVfx(activeWorldKey, trans.vfxHandle, trans.restoredVfxSteps);
-    trans.vfxHandle = vfx::EffectInstanceHandle{};
+void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransition& trans) noexcept {
+    CommitCandidateVfx(activeWorldKey, trans.pendingVfxGeneration, trans.restoredVfxSteps, std::move(trans.nextVfxOutputs));
+    trans.pendingVfxGeneration = 0u;
     camera = trans.cameraCopy;
     meta = trans.meta;
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    devPumpedRaw = devCandidateRaw = devCommittedRaw = 0u;
+    devPresentedExtract = 0u;
+#endif
     ClearWorldQuarantine();
+    ClearTransientError();
     DiscardRolledBackInputCandidate();
+    input.EnterWorld(activeWorldKey);
     CancelHudPress();
+    primaryOrigins = {};
     ClearBufferedUiActions();
     if (hostServices) {
+        if (scriptLevels) scriptLevels->Invalidate();
         hostServices->asyncQueue.SetOwner(runtimeSessionId, activeWorldKey, worldDataVersion, true);
-    }
-    if (trans.uiTx.active) {
-        Result<void> uiCommit = CommitStagedUiTransaction(trans.uiTx, meta);
-        if (uiCommit.IsErr()) {
-            EnterWorldQuarantine(uiCommit.GetError(), uiCommit.GetError());
-            trans.Reset();
-            return;
-        }
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     OnWindowWorldChanged();
@@ -3137,8 +1220,11 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
         uiWindowStack.BeginStep(meta.simTick + 1u);
     }
 #endif
-    if (clearHeldInput && input.IsInitialized() && input.AnyActionHeld()) {
-        (void)input.OnFocusLost();
+    CommitPresentationWorldNoFail(trans);
+    if (livePresentation.bundle) {
+        auto& b = *livePresentation.bundle;
+        b.hasResetPresentationBatch = !b.stagedStepCmds.IsEmpty();
+        if (b.hasResetPresentationBatch) CommitStagedPresentationCommands(meta.simTick);
     }
     uiRefreshPendingAfterCommit = true;
     visibilityReadyForFrame = false;
@@ -3152,8 +1238,14 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
 
 void Runtime2DAppImpl::AbortCandidateWorldTransition(CandidateWorldTransition& trans, Error primaryErr) noexcept {
     candidateVisibilityValid = false;
-    if (trans.vfxHandle.IsValid()) {
-        CancelCandidateVfx(trans.vfxHandle);
+    if (trans.pendingVfxGeneration != 0u) {
+        CancelCandidateVfx(trans.pendingVfxGeneration);
+    }
+    if (trans.hasPresentationCommands && livePresentation.bundle) {
+        auto& b = *livePresentation.bundle;
+        b.stagedStepCmds.Clear();
+        b.stagedAssemblyCmds.Clear();
+        b.batchEntities.Clear();
     }
     if (trans.scriptMutated && scriptHost != nullptr) {
         if (trans.hasScriptBackup) {
@@ -3171,18 +1263,25 @@ void Runtime2DAppImpl::AbortCandidateWorldTransition(CandidateWorldTransition& t
         CancelStagedUiTransaction(trans.uiTx);
     }
     if (trans.localeChanged && loc && trans.prevLocale[0] != '\0') {
-        (void)SwitchLocaleTransactional(StringView(trans.prevLocale));
+        const auto undo = SwitchLocaleTransactional(StringView(trans.prevLocale));
+        if (undo.IsErr() && !worldQuarantined) {
+            EnterWorldQuarantine(primaryErr, undo.GetError());
+        }
     }
     trans.Reset();
 }
 
 Result<void> Runtime2DAppImpl::LoadLevelTransactional(uint32_t levelId, StringView sceneName) noexcept {
+    // Preserve the empty-name fallback. Never let a truncated prefix reach OnReset.
+    if (sceneName.Size() >= sizeof(meta.sceneName) || sceneName.ContainsEmbeddedNul() ||
+        !sceneName.CheckUtf8().IsValid()) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid level scene name", 30u);
+    }
     // Export must succeed before invoking a caller's OnReset hook, whose side effects
     // cannot be rolled back. A quarantined host may only recover through a clean reset.
     if (!worldQuarantined && scriptHost != nullptr && scriptHost->CurrentVersion() > 0u) {
         uint32_t count = 0u;
-        const Result<void> backup = scriptHost->ExportState(
-            Span<ScriptFieldKV>(stagedTransition.prevScriptFields, kMaxScriptFields), count);
+        const Result<void> backup = ExportCheckedScriptFields(*scriptHost, stagedTransition.prevScriptFields, count);
         if (backup.IsErr()) {
             lastStepError = backup.GetError();
             CopyUtf8(lastFatalError, sizeof(lastFatalError), lastStepError.message);
@@ -3249,7 +1348,33 @@ Result<void> Runtime2DAppImpl::LoadLevelTransactional(uint32_t levelId, StringVi
         CopyUtf8(lastFatalError, sizeof(lastFatalError), lastStepError.message);
         return prep;
     }
-    CommitCandidateWorldTransitionNoFail(stagedTransition, false);
+    Result<void> sealed = SealWorldTransition(stagedTransition);
+    if (!sealed) {
+        AbortCandidateWorldTransition(stagedTransition, sealed.GetError());
+        return sealed;
+    }
+    CommitCandidateWorldTransitionNoFail(stagedTransition);
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    // An external load can be presented before the first real-time tick. Sample
+    // the new world's reset actors once, leaving fixed-only steps and redraws
+    // read-only. The authoritative transition has already committed. A visual
+    // error blocks extraction until the next update, never a second world reset.
+    if (livePresentation.bundle) {
+        auto& b = *livePresentation.bundle;
+        if (b.spineActors && b.spineActors->HasActors()) {
+            const auto initial = b.clockController.BeginRealtimeFrameUnits(0);
+            if (!initial) {
+                b.lastSpineAdvance = initial.GetError();
+            } else if (!b.presentationScene) {
+                b.lastSpineAdvance = MakeRuntimeError(ErrorCode::InvalidState, "initial pose has no scene", 1u);
+            } else {
+                const auto obs = b.clockController.FinishFixedBatchAndEnterUpdate(true);
+                const auto pose = b.spineActors->Advance(*b.presentationScene, obs.presentationUpdateSeq, 0.0f);
+                b.lastSpineAdvance = pose.IsErr() ? pose.GetError() : Error{};
+            }
+        }
+    }
+#endif
     return Result<void>::Success();
 }
 
@@ -3314,8 +1439,7 @@ Result<void> Runtime2DAppImpl::PrepareStagedRestartInStep(uint32_t levelId, Stri
     return Result<void>::Success();
 }
 
-Result<void> Runtime2DAppImpl::ApplyWorldSnapshotTransactional(const WorldSnapshotData& candidate,
-                                                               bool clearHeldInput) noexcept {
+Result<void> Runtime2DAppImpl::ApplyWorldSnapshotTransactional(const WorldSnapshotData& candidate) noexcept {
     Result<void> valid = ValidateWorldSnapshot(candidate);
     if (valid.IsErr()) {
         LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Snapshot"), StringView("rt.snapshot_invalid"),
@@ -3350,13 +1474,38 @@ Result<void> Runtime2DAppImpl::ApplyWorldSnapshotTransactional(const WorldSnapsh
     if (prep.IsErr()) {
         return prep;
     }
-    CommitCandidateWorldTransitionNoFail(stagedTransition, clearHeldInput);
+    Result<void> sealed = SealWorldTransition(stagedTransition);
+    if (!sealed) {
+        AbortCandidateWorldTransition(stagedTransition, sealed.GetError());
+        return sealed;
+    }
+    CommitCandidateWorldTransitionNoFail(stagedTransition);
     return Result<void>::Success();
 }
 
 // ============================================================================
 // Kernel Fixed-Step Stages & ADR-0018 Lightweight Infallible Atomic Commit
 // ============================================================================
+
+Result<void> Runtime2DAppImpl::SealFixedStep() noexcept {
+    if (!stepActive || !stepInputBegun || input.StepPhase() != input::StepPhase::CandidateOpen) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "fixed step candidate missing", 84u);
+    }
+    if (stepVfxPrepared && !vfxSystem.HasPreparedStep()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "VFX candidate missing", 84u);
+    }
+    if (stepWasRestart) {
+        return SealWorldTransition(stagedTransition);
+    }
+    if (scriptWorldCtx && scriptWorldCtx->PreparedUiTx().active) {
+        auto result = CommitStagedUiTransaction(scriptWorldCtx->PreparedUiTx(), candidateMeta);
+        if (!result) {
+            EnterWorldQuarantine(result.GetError(), result.GetError());
+            return result;
+        }
+    }
+    return {};
+}
 
 void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
     if (!stepActive) {
@@ -3366,11 +1515,12 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
     stepUiActionsStaged = false;
 
     if (stepWasRestart) {
-        CommitCandidateWorldTransitionNoFail(stagedTransition, false);
+        // Finish the outgoing tick before the new scope invalidates its candidate.
         if (stepInputBegun) {
             (void)input.CommitStep(stepInputTick);
             stepInputBegun = false;
         }
+        CommitCandidateWorldTransitionNoFail(stagedTransition);
         ++committedStepCount;
         stepActive = false;
         stepWasRestart = false;
@@ -3384,33 +1534,6 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
         return;
     }
 
-    if (scriptWorldCtx && scriptWorldCtx->PreparedUiTx().active) {
-        Result<void> uiCommit = CommitStagedUiTransaction(scriptWorldCtx->PreparedUiTx(), candidateMeta);
-        if (uiCommit.IsErr()) {
-            EnterWorldQuarantine(uiCommit.GetError(), uiCommit.GetError());
-            RollbackStagedPresentationCommands();
-            if (stepVfxPrepared) {
-                vfxSystem.DiscardPreparedStep();
-                stepVfxPrepared = false;
-            }
-            if (stepInputBegun) {
-                (void)input.RollbackStep(stepInputTick);
-                stepInputBegun = false;
-            }
-            candidateVisibilityValid = false;
-            candidateMeta = meta;
-            candidateScriptOut = ScriptTickOutput{};
-            stepActive = false;
-            stepHasScriptBackup = false;
-            stepScriptMutated = false;
-            stepSceneSynced = false;
-            stepCameraStepped = false;
-            stepLocaleChanged = false;
-            stepWasRestart = false;
-            return;
-        }
-    }
-
     // ADR-0018 strictly infallible zero-alloc O(1) VFX commit (prepared in FixedSimulate!).
     if (stepVfxPrepared) {
         if (vfxSystem.CommitPreparedStep()) {
@@ -3420,19 +1543,21 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
     }
 
     if (stepInputBegun) {
-        (void)input.CommitStep(stepInputTick);
+        [[maybe_unused]] const auto committed = input.CommitStep(stepInputTick);
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+        if (committed.IsOk() && devCandidateRaw != 0u) {
+            devCommittedRaw = devCandidateRaw;
+        }
+        devCandidateRaw = 0u;
+#endif
         stepInputBegun = false;
     }
 
+    if (scriptLevels) scriptLevels->Publish();
     meta = candidateMeta;
     lastScriptOut = candidateScriptOut;
+    if (scriptWorldCtx) scriptWorldCtx->CommitPresentationAcks(*this);
     CommitStagedPresentationCommands(meta.simTick);
-
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (uiEnabled && uiWindowStack.IsInitialized()) {
-        uiWindowStack.BeginStep(meta.simTick + 1u);
-    }
-#endif
 
     PublishCandidateVisibilityForActiveWorld();
     (void)RecomputeCanonicalHash();
@@ -3450,6 +1575,7 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
 
 void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*failedStage*/,
                                            Error firstError) noexcept {
+    if (scriptLevels) scriptLevels->staged = {};
     ++rolledBackStepCount;
     pendingPauseRequest = false;
     if (!hasStepError) {
@@ -3468,7 +1594,7 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
     }
     RollbackStagedPresentationCommands();
 
-    if (stagedTransition.active || stagedTransition.vfxHandle.IsValid() || stagedTransition.scene) {
+    if (stagedTransition.active || stagedTransition.pendingVfxGeneration != 0u || stagedTransition.scene) {
         AbortCandidateWorldTransition(stagedTransition, lastStepError);
     }
 
@@ -3633,6 +1759,12 @@ Result<void> Runtime2DAppImpl::DispatchPausedScriptUi() noexcept {
         char sceneName[48]{};
         CopyUtf8(sceneName, sizeof(sceneName), ctx.HasRestartRequest() ? StringView(meta.sceneName)
                                                                      : ctx.RequestedSceneName());
+        if (scriptLevels && ctx.HasLevelSwitchRequest()) {
+            scriptLevels->Stage(level, StringView(sceneName), true);
+            ctx.Unbind();
+            scriptLevels->Publish();
+            return {};
+        }
         ctx.Unbind();
         result = LoadLevelTransactional(level, StringView(sceneName));
         if (result) {
@@ -3647,6 +1779,7 @@ Result<void> Runtime2DAppImpl::DispatchPausedScriptUi() noexcept {
         stepLocaleChanged = false;
         (void)RecomputeCanonicalHash();
     }
+    if (result) ctx.CommitPresentationAcks(*this);
     if (result && ctx.HasPauseRequest()) {
         pendingPauseRequest = true;
         pendingPauseValue = ctx.RequestedPaused();
@@ -3668,6 +1801,7 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
         return;
     }
 
+    if (scriptLevels) scriptLevels->staged = {};
     stepActive = true;
     stepHasScriptBackup = false;
     stepScriptMutated = false;
@@ -3675,6 +1809,7 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
     stepSceneSynced = false;
     stepCameraStepped = false;
     stepVfxPrepared = false;
+    stepBurstCount = 0u;
     stepLocaleChanged = false;
     stepWasRestart = false;
     candidateVisibilityValid = false;
@@ -3692,7 +1827,7 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
     if (scriptHost != nullptr && scriptHost->CurrentVersion() > 0u) {
         stepScriptBackupCount = 0u;
         Result<void> exp =
-            scriptHost->ExportState(Span<ScriptFieldKV>(stepScriptBackup, kMaxScriptFields), stepScriptBackupCount);
+            ExportCheckedScriptFields(*scriptHost, stepScriptBackup, stepScriptBackupCount);
         if (exp.IsErr()) {
             AbortStepInStage(exp.GetError(), StringView("Runtime2D.Script"),
                              StringView("rt.script_backup_export_error"));
@@ -3720,8 +1855,23 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
         stepSceneSynced = true;
     }
 
+    [[maybe_unused]] const bool retryingInput = input.StepPhase() == input::StepPhase::RollbackPendingRetry;
+    stepInputTick = input.Router().Tick() + 1u;
+    Result<const input::ActionFrame*> begun = input.BeginStep(stepInputTick);
+#if defined(NOVA_RUNTIME2D_HAS_AI_PROBE) && (NOVA_RUNTIME2D_HAS_AI_PROBE == 1) && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    if (!retryingInput) {
+        devCandidateRaw = begun.IsOk() ? devPumpedRaw : 0u;
+        devPumpedRaw = 0u;
+    }
+#endif
+    if (begun.IsErr()) {
+        AbortStepInStage(begun.GetError(), StringView("Runtime2D.Input"), StringView("rt.input_step_error"));
+        return;
+    }
+    stepInputBegun = true;
+
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (pendingUiActionCount == 0u && uiEnabled && uiWindowStack.IsInitialized()) {
+    if (!retryingInput && pendingUiActionCount == 0u && uiEnabled && uiWindowStack.IsInitialized()) {
         const size_t count = uiWindowStack.DrainActionEvents(
             Span<ui::UiActionEvent>(uiActionScratch, kMaxBufferedUiActions));
         for (size_t i = 0u; i < count; ++i) {
@@ -3754,13 +1904,12 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
     pendingUiActionCount = 0u;
     stepUiActionsStaged = true;
 
-    stepInputTick = input.Router().Tick() + 1u;
-    Result<const input::ActionFrame*> begun = input.BeginStep(stepInputTick);
-    if (begun.IsErr()) {
-        AbortStepInStage(begun.GetError(), StringView("Runtime2D.Input"), StringView("rt.input_step_error"));
-        return;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    // Late actions belong to the next tick. Retries must not reset its deduplication window.
+    if (!retryingInput && uiEnabled && uiWindowStack.IsInitialized()) {
+        uiWindowStack.BeginStep(candidateMeta.simTick + 1u);
     }
-    stepInputBegun = true;
+#endif
     currentStepInput = input.BuildSimulationInput(candidateMeta.simTick, dt, pendingUiAction);
     if (currentStepInput.jumpBuffered) {
         (void)input.ConsumeBuffered(kActionJump);
@@ -3823,7 +1972,10 @@ void Runtime2DAppImpl::FixedDecision(float) noexcept {
             return;
         }
 
-        if (scriptWorldCtx->HasLevelSwitchRequest()) {
+        if (scriptWorldCtx->HasLevelSwitchRequest() && scriptLevels) {
+            // Continue the original world. A rejected step must not enqueue an external read.
+            scriptLevels->Stage(scriptWorldCtx->RequestedLevelId(), scriptWorldCtx->RequestedSceneName(), false);
+        } else if (scriptWorldCtx->HasLevelSwitchRequest()) {
             const uint32_t nextLvl = scriptWorldCtx->RequestedLevelId();
             char nextScene[48]{};
             CopyUtf8(nextScene, sizeof(nextScene), scriptWorldCtx->RequestedSceneName());
@@ -3856,6 +2008,12 @@ void Runtime2DAppImpl::FixedDecision(float) noexcept {
             return;
         }
         stepSceneSynced = true;
+        const auto attachments = scriptWorldCtx->ResolveVfxEventAttachments();
+        if (attachments.IsErr()) {
+            scriptWorldCtx->Unbind();
+            AbortStepInStage(attachments.GetError(), StringView("Runtime2D.Vfx"), StringView("rt.vfx_attach_error"));
+            return;
+        }
         Result<void> applyUi =
             PrepareStagedScriptUiOps(*scriptWorldCtx, candidateMeta, scriptWorldCtx->PreparedUiTx());
         Result<void> applyPres = Result<void>::Success();
@@ -3888,6 +2046,8 @@ void Runtime2DAppImpl::FixedDecision(float) noexcept {
         sin.uiActionClicked = currentStepInput.uiActionTriggered;
         sin.levelId = candidateMeta.levelId;
 
+        // A host can partially update its fields before reporting a rejected step.
+        stepScriptMutated = true;
         Result<void> scriptRes = scriptHost->Step(sin, candidateScriptOut);
         if (scriptRes.IsErr()) {
             candidateScriptOut = ScriptTickOutput{};
@@ -3895,11 +2055,10 @@ void Runtime2DAppImpl::FixedDecision(float) noexcept {
                              scriptHost->LastDiagnostic());
             return;
         }
-        stepScriptMutated = true;
         candidateMeta.scriptVersion = candidateScriptOut.scriptVersion;
         uint32_t sfCount = 0u;
         Result<void> expRes =
-            scriptHost->ExportState(Span<ScriptFieldKV>(candidateMeta.scriptFields, kMaxScriptFields), sfCount);
+            ExportCheckedScriptFields(*scriptHost, candidateMeta.scriptFields, sfCount);
         if (expRes.IsErr()) {
             AbortStepInStage(expRes.GetError(), StringView("Runtime2D.Script"),
                              StringView("rt.script_post_export_error"), scriptHost->LastDiagnostic());
@@ -4018,683 +2177,13 @@ void Runtime2DAppImpl::FixedSimulate(float dt) noexcept {
             return;
         }
     }
-    Result<void> prepVfx = vfxSystem.PrepareFixedStep(candidateMeta.simTick, dt);
+    Result<void> prepVfx = vfxSystem.PrepareFixedStepWithBursts(
+        candidateMeta.simTick, dt, Span<const vfx::FixedStepBurst>(stepBursts, stepBurstCount));
     if (prepVfx.IsErr()) {
         AbortStepInStage(prepVfx.GetError(), StringView("Runtime2D.Vfx"), StringView("rt.vfx_step_error"));
         return;
     }
     stepVfxPrepared = true;
-}
-
-Result<void> Runtime2DAppImpl::PreflightStagedPresentationCommands(
-    const internal::ScriptWorldContextAdapter& ctx) noexcept {
-    const Span<const ScriptPresentationCmd> cmds = ctx.StagedPresentationCommands();
-    if (cmds.IsEmpty()) {
-        return Result<void>::Success();
-    }
-    Result<internal::LivePresentationBundle*> ready = EnsureLivePresentationReady();
-    if (ready.IsErr()) {
-        return ready.GetError();
-    }
-    auto& b = *ready.Value();
-    b.stagedStepCmds.Clear();
-    b.stagedAssemblyCmds.Clear();
-    if (!b.stagedStepCmds.Reserve(cmds.Size()) || !b.stagedAssemblyCmds.Reserve(cmds.Size())) {
-        return Result<void>::Failure(
-            MakeRuntimeError(ErrorCode::OutOfMemory, "staged presentation buffer reserve failed", 130u));
-    }
-
-    const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
-    const bool hasNonEmptyCatalog =
-        b.assemblySession.ActiveMountEpoch() > 0u && !b.assemblySession.IsExplicitEmptyCatalog();
-
-    for (size_t i = 0u; i < cmds.Size(); ++i) {
-        const ScriptPresentationCmd& cmd = cmds[i];
-        const uint32_t op1 = static_cast<uint32_t>(i + 1u);
-
-        if (cmd.opcode == ScriptUnifiedOpCode::PresEffectPlay && hasNonEmptyCatalog) {
-            bool foundNef1 = false;
-            for (size_t p = 0u; p < b.decodedNef1Guids.Size(); ++p) {
-                if (b.decodedNef1Guids.Data()[p] == cmd.assetGuid) {
-                    foundNef1 = true;
-                    break;
-                }
-            }
-            if (!foundNef1) {
-                b.stagedStepCmds.Clear();
-                b.stagedAssemblyCmds.Clear();
-                return Result<void>::Failure(
-                    MakeRuntimeError(ErrorCode::NotFound, "PresEffectPlay assetGuid not in active NPAC catalog", op1));
-            }
-        }
-
-        presentation::StagedPresentationCommand ac{};
-        const ScriptOpBudgetDomain dom = GetUnifiedOpBudgetDomain(cmd.opcode);
-        if (dom == ScriptOpBudgetDomain::Scene) {
-            ac.kind = presentation::StagedCommandKind::Scene;
-        } else if (dom == ScriptOpBudgetDomain::Ui) {
-            ac.kind = presentation::StagedCommandKind::Ui;
-        } else if (dom == ScriptOpBudgetDomain::Vfx) {
-            ac.kind = presentation::StagedCommandKind::Vfx;
-        } else {
-            ac.kind = presentation::StagedCommandKind::Camera;
-        }
-        ac.targetWorldKey = worldKey;
-        ac.localSlot = cmd.targetLocalRef != 0u ? cmd.targetLocalRef : op1;
-        ac.assetGuid = presentation::AssetGuid64{cmd.assetGuid};
-        ac.assetVariant = 0u;
-        ac.requiresDeclaredAsset = (cmd.opcode == ScriptUnifiedOpCode::PresEffectPlay && hasNonEmptyCatalog);
-        ac.payloadHash32 = static_cast<uint32_t>(Hash64(&cmd, sizeof(cmd), static_cast<uint64_t>(op1)));
-
-        if (!b.stagedStepCmds.TryPushBack(cmd) || !b.stagedAssemblyCmds.TryPushBack(ac)) {
-            b.stagedStepCmds.Clear();
-            b.stagedAssemblyCmds.Clear();
-            return Result<void>::Failure(
-                MakeRuntimeError(ErrorCode::OutOfMemory, "staged presentation push OOM", op1));
-        }
-    }
-    return Result<void>::Success();
-}
-
-void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) noexcept {
-    if (!livePresentation.bundle) {
-        return;
-    }
-    auto& b = *livePresentation.bundle;
-    (void)b.clockController.CommitFixedStep();
-    if (b.stagedStepCmds.IsEmpty()) {
-        return;
-    }
-
-    namespace pc = nova::presentation::contract;
-
-    const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
-    const uint64_t effectiveTick = committedTick > 0u ? committedTick : 1u;
-
-    auto mapNonOkContractError = [](ErrorCode code) noexcept -> pc::ContractError {
-        const pc::ContractError ce = ErrorCodeToContractError(code);
-        return (ce != pc::ContractError::Ok) ? ce : pc::ContractError::InternalError;
-    };
-
-    // Protected receipt recording: always store into the FIRST free slot; NEVER overwrite an active
-    // unacknowledged receipt (TD-027 / P1-03).
-    auto recordReceipt = [&](const pc::CommandReceipt& rcpt) noexcept {
-        for (size_t s = 0u; s < b.receiptActive.Size(); ++s) {
-            if (!b.receiptActive[s]) {
-                b.receipts[s] = rcpt;
-                b.receiptActive[s] = true;
-                return;
-            }
-        }
-        ++b.receiptOverflowRejected;
-    };
-
-    Result<presentation::BatchCommitReceipt> batchRes = b.assemblySession.CommitFixedStepBatch(
-        runtimeSessionId, worldKey, effectiveTick, b.stagedAssemblyCmds.AsSpan(), false);
-    if (batchRes.IsErr()) {
-        const pc::ContractError batchErr = mapNonOkContractError(batchRes.Code());
-        for (size_t i = 0u; i < b.stagedStepCmds.Size(); ++i) {
-            pc::CommandReceipt rcpt{};
-            rcpt.requestId = b.nextRequestId++;
-            rcpt.session = runtimeSessionId;
-            rcpt.world.raw = worldKey;
-            rcpt.programVersion = meta.scriptVersion;
-            rcpt.opOrdinal = static_cast<uint32_t>(i + 1u);
-            rcpt.status = pc::ReceiptStatus::Failed;
-            rcpt.domain = pc::RequestDomain::FixedStep;
-            rcpt.errorCode = batchErr;
-            recordReceipt(rcpt);
-        }
-        b.stagedStepCmds.Clear();
-        b.stagedAssemblyCmds.Clear();
-        return;
-    }
-
-    ++b.committedBatches;
-    b.committedOps += static_cast<uint64_t>(b.stagedStepCmds.Size());
-    (void)b.assemblySession.ConsumePendingPresentationFacts(false);
-
-    vfx::VfxInjectedCapabilities vfxCaps{};
-    if (device != nullptr) {
-        vfxCaps.deviceCaps = device->GetCaps();
-    }
-
-    uint32_t batchCreatedRef = 0u;
-
-    for (size_t i = 0u; i < b.stagedStepCmds.Size(); ++i) {
-        const ScriptPresentationCmd& cmd = b.stagedStepCmds.Data()[i];
-        const uint32_t op1 = static_cast<uint32_t>(i + 1u);
-        if (UnifiedOpCreatesLocalRef(cmd.opcode)) {
-            ++batchCreatedRef;
-        }
-
-        // Fail-closed receipt default (TD-026 / P1-02): only real verified execution sets Published/Ok.
-        pc::CommandReceipt rcpt{};
-        rcpt.requestId = b.nextRequestId++;
-        rcpt.session = runtimeSessionId;
-        rcpt.world.raw = worldKey;
-        rcpt.programVersion = meta.scriptVersion;
-        rcpt.opOrdinal = op1;
-        rcpt.status = pc::ReceiptStatus::Failed;
-        rcpt.domain = pc::RequestDomain::FixedStep;
-        rcpt.errorCode = pc::ContractError::UnsupportedPlatform;
-
-        switch (cmd.opcode) {
-            case ScriptUnifiedOpCode::PresPrefabInstantiate: {
-                if (!b.presentationScene) {
-                    rcpt.errorCode = pc::ContractError::InvalidState;
-                    break;
-                }
-                EntityUUID uuid{cmd.uuidHigh, cmd.uuidLow};
-                Transform2D tr = ComposeTransform2D(Vec2(cmd.f0, cmd.f1), 0.0f, Vec2(cmd.f2, cmd.f3));
-                scene::SceneCommand sc = scene::SceneCommand::MakeSpawn(allocator, uuid, op1, tr, op1, true, true);
-                scene::BatchCommitReceipt sceneRcpt(allocator);
-                Result<void> sr = b.presentationScene->CommitBatch(Span<const scene::SceneCommand>(&sc, 1u), &sceneRcpt);
-                if (sr.IsOk()) {
-                    const EntityRef ent = sceneRcpt.FindEntity(op1);
-                    const uint32_t entSlot = ent.local.IsValid() ? (ent.local.Index() + 1u) : batchCreatedRef;
-                    const uint32_t entGen =
-                        (ent.local.IsValid() && ent.local.Generation() != 0u) ? ent.local.Generation() : 1u;
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                    rcpt.resultHandle = pc::PresentationHandle{runtimeSessionId, pc::WorldKey{worldKey}, entSlot,
-                                                               entGen, 1u, pc::ObjectKind::Entity, 0u};
-                } else {
-                    rcpt.errorCode = mapNonOkContractError(sr.Code());
-                }
-                break;
-            }
-            case ScriptUnifiedOpCode::PresTweenSequence: {
-                // Reclaim finished/failed tracked tween slots before checking capacity.
-                size_t freeTweenIdx = b.activeTweens.Size();
-                for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
-                    auto& rec = b.activeTweens[ti];
-                    if (rec.active) {
-                        if (rec.handle.IsValid()) {
-                            if (!b.tweenEngine.IsAlive(rec.handle)) {
-                                rec = internal::LiveTweenRecord{};
-                            }
-                        } else {
-                            const tween::ResolveResult rr = b.tweenEngine.Resolve(rec.ticket);
-                            if (rr.status == tween::ResolveStatus::Succeeded && rr.handle.IsValid()) {
-                                rec.handle = rr.handle;
-                                if (!b.tweenEngine.IsAlive(rec.handle)) {
-                                    rec = internal::LiveTweenRecord{};
-                                }
-                            } else if (rr.status == tween::ResolveStatus::Failed ||
-                                       rr.status == tween::ResolveStatus::NotFound) {
-                                rec = internal::LiveTweenRecord{};
-                            }
-                        }
-                    }
-                    if (!rec.active && freeTweenIdx == b.activeTweens.Size()) {
-                        freeTweenIdx = ti;
-                    }
-                }
-                if (freeTweenIdx >= b.activeTweens.Size()) {
-                    rcpt.errorCode = pc::ContractError::OutOfCapacity;
-                    break;
-                }
-
-                tween::PropertyBindingKey key{};
-                key.target.entityHandleRaw = cmd.targetLocalRef != 0u ? static_cast<uint64_t>(cmd.targetLocalRef) : 1u;
-                key.target.componentStableKey = cmd.keyA != 0u ? cmd.keyA : 1u;
-                key.target.leaseGeneration = 1u;
-                key.fieldId = static_cast<uint32_t>(cmd.keyB & UINT64_C(0xFFFFFFFF));
-                key.layoutGeneration = 1u;
-                key.channelMask = 0x1u;
-                key.valueType = tween::PropertyValueType::Scalar;
-
-                const ErrorCode slotErr = b.tweenPropertyBridge.EnsureSlot(key, tween::PropertyValue::Scalar(cmd.f0));
-                if (slotErr != ErrorCode::Ok) {
-                    rcpt.errorCode = mapNonOkContractError(slotErr);
-                    break;
-                }
-                const tween::TimeDomain dom =
-                    (cmd.u32A == static_cast<uint32_t>(pc::ClockDomain::UiUnscaled))
-                        ? tween::TimeDomain::UiUnscaled
-                        : tween::TimeDomain::WorldVisual;
-                tween::TweenPlanBuilder builder(allocator, dom, tween::LoopMode::Once, 1u);
-                tween::TimeNs durNs = tween::MillisecondsToNs(250);
-                if (cmd.f2 > 0.0f) {
-                    if (!tween::CheckedSecondsToNs(static_cast<double>(cmd.f2), durNs)) {
-                        rcpt.errorCode = pc::ContractError::InvalidArgument;
-                        break;
-                    }
-                }
-                const tween::TweenSegmentSpec seg = tween::TweenSegmentSpec::FromTo(
-                    key, tween::PropertyValue::Scalar(cmd.f0), tween::PropertyValue::Scalar(cmd.f1), durNs,
-                    tween::EaseType::Linear, 0);
-                Result<void> appRes = builder.Append(seg);
-                if (appRes.IsErr()) {
-                    rcpt.errorCode = mapNonOkContractError(appRes.Code());
-                    break;
-                }
-                tween::TweenPlan plan(allocator);
-                tween::PlanLimits pl{};
-                Result<void> sealRes = builder.Seal(pl, plan);
-                if (sealRes.IsErr()) {
-                    rcpt.errorCode = mapNonOkContractError(sealRes.Code());
-                    break;
-                }
-                tween::SubmitOptions opts{};
-                opts.conflictPolicy = tween::ConflictPolicy::Replace;
-                opts.scopeId = b.nextTweenScopeId++;
-                opts.ownerTarget = key.target;
-                Result<tween::RequestTicket> submitRes = b.tweenEngine.Submit(plan, opts);
-                if (submitRes.IsErr()) {
-                    rcpt.errorCode = mapNonOkContractError(submitRes.Code());
-                    break;
-                }
-                const uint64_t instId = b.nextTweenInstanceId++;
-                internal::LiveTweenRecord& rec = b.activeTweens[freeTweenIdx];
-                rec = internal::LiveTweenRecord{};
-                rec.active = true;
-                rec.worldKey = worldKey;
-                rec.createdBatchTick = effectiveTick;
-                rec.localRef = batchCreatedRef;
-                rec.instanceId = instId;
-                rec.ticket = submitRes.Value();
-                rcpt.status = pc::ReceiptStatus::Published;
-                rcpt.errorCode = pc::ContractError::Ok;
-                rcpt.resultHandle = pc::PresentationHandle{runtimeSessionId, pc::WorldKey{worldKey},
-                                                           static_cast<uint32_t>(instId), 1u, 1u,
-                                                           pc::ObjectKind::TweenInstance, 0u};
-                break;
-            }
-            case ScriptUnifiedOpCode::PresTweenControl: {
-                // Aligned with script_world_api.hpp & script_bridge_das.cpp:
-                // cmd.u32A = playGen, cmd.u32B = action (0=Pause, 1=Seek, 2=Stop, 3=Complete), cmd.f3 = seekSec.
-                internal::LiveTweenRecord* foundRec = nullptr;
-                if (cmd.keyA != 0u) {
-                    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
-                        auto& rec = b.activeTweens[ti];
-                        if (rec.active && rec.worldKey == worldKey && rec.instanceId == cmd.keyA) {
-                            foundRec = &rec;
-                            break;
-                        }
-                    }
-                } else {
-                    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
-                        auto& rec = b.activeTweens[ti];
-                        if (rec.active && rec.worldKey == worldKey && rec.createdBatchTick == effectiveTick &&
-                            rec.localRef == cmd.targetLocalRef) {
-                            foundRec = &rec;
-                            break;
-                        }
-                    }
-                    if (foundRec == nullptr && cmd.targetLocalRef != 0u) {
-                        const uint64_t targetId = static_cast<uint64_t>(cmd.targetLocalRef);
-                        for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
-                            auto& rec = b.activeTweens[ti];
-                            if (rec.active && rec.worldKey == worldKey && rec.instanceId == targetId) {
-                                foundRec = &rec;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (foundRec == nullptr) {
-                    rcpt.errorCode = pc::ContractError::NotFound;
-                    break;
-                }
-                if (!foundRec->handle.IsValid()) {
-                    const tween::ResolveResult rr = b.tweenEngine.Resolve(foundRec->ticket);
-                    if (rr.status == tween::ResolveStatus::Succeeded && rr.handle.IsValid()) {
-                        foundRec->handle = rr.handle;
-                    } else if (rr.status == tween::ResolveStatus::Failed) {
-                        foundRec->active = false;
-                        rcpt.errorCode = mapNonOkContractError(rr.error.code);
-                        break;
-                    } else if (rr.status == tween::ResolveStatus::NotFound) {
-                        foundRec->active = false;
-                        rcpt.errorCode = pc::ContractError::NotFound;
-                        break;
-                    } else {
-                        rcpt.errorCode = pc::ContractError::InvalidState;
-                        break;
-                    }
-                }
-                if (cmd.u32A != 0u && cmd.u32A != foundRec->handle.playGeneration) {
-                    rcpt.errorCode = pc::ContractError::StaleLease;
-                    break;
-                }
-                Result<void> ctrlRes = Result<void>::Failure(
-                    MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tween control action", op1));
-                switch (cmd.u32B) {
-                    case 0u: // SCRIPT_TWEEN_PAUSE
-                        ctrlRes = b.tweenEngine.Pause(foundRec->handle);
-                        break;
-                    case 1u: { // SCRIPT_TWEEN_SEEK
-                        tween::TimeNs seekNs = 0;
-                        if (!tween::CheckedSecondsToNs(static_cast<double>(cmd.f3), seekNs)) {
-                            ctrlRes = Result<void>::Failure(
-                                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tween seek time", op1));
-                        } else {
-                            ctrlRes = b.tweenEngine.Seek(foundRec->handle, seekNs);
-                        }
-                        break;
-                    }
-                    case 2u: // SCRIPT_TWEEN_STOP
-                        ctrlRes = b.tweenEngine.Stop(foundRec->handle);
-                        if (ctrlRes.IsOk()) {
-                            foundRec->active = false;
-                        }
-                        break;
-                    case 3u: // SCRIPT_TWEEN_COMPLETE
-                        ctrlRes = b.tweenEngine.Complete(foundRec->handle);
-                        if (ctrlRes.IsOk()) {
-                            foundRec->active = false;
-                        }
-                        break;
-                    default:
-                        break;
-                }
-                if (ctrlRes.IsOk()) {
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                } else {
-                    rcpt.errorCode = mapNonOkContractError(ctrlRes.Code());
-                }
-                break;
-            }
-            case ScriptUnifiedOpCode::PresMaterialSetParam: {
-                if (cmd.keyA == 0u && cmd.keyB == 0u) {
-                    rcpt.errorCode = pc::ContractError::InvalidArgument;
-                    break;
-                }
-                const uint64_t targetRef = static_cast<uint64_t>(cmd.targetLocalRef);
-                const uint64_t matKey = (cmd.keyA != 0u) ? cmd.keyA : static_cast<uint64_t>(cmd.u32A);
-                const uint64_t fieldId = cmd.keyB;
-                size_t matchIdx = b.materialParamOverrides.Size();
-                size_t freeIdx = b.materialParamOverrides.Size();
-                for (size_t mi = 0u; mi < b.materialParamOverrides.Size(); ++mi) {
-                    const auto& ov = b.materialParamOverrides[mi];
-                    if (ov.active && ov.worldKey == worldKey && ov.targetRef == targetRef &&
-                        ov.materialKey == matKey && ov.fieldId == fieldId) {
-                        matchIdx = mi;
-                        break;
-                    }
-                    if (!ov.active && freeIdx == b.materialParamOverrides.Size()) {
-                        freeIdx = mi;
-                    }
-                }
-                const size_t dstIdx = (matchIdx < b.materialParamOverrides.Size()) ? matchIdx : freeIdx;
-                if (dstIdx >= b.materialParamOverrides.Size()) {
-                    rcpt.errorCode = pc::ContractError::OutOfCapacity;
-                    break;
-                }
-                auto& dst = b.materialParamOverrides[dstIdx];
-                dst.active = true;
-                dst.worldKey = worldKey;
-                dst.targetRef = targetRef;
-                dst.materialKey = matKey;
-                dst.fieldId = fieldId;
-                dst.valueType = cmd.u32B;
-                dst.f0 = cmd.f0;
-                dst.f1 = cmd.f1;
-                dst.f2 = cmd.f2;
-                dst.f3 = cmd.f3;
-                rcpt.status = pc::ReceiptStatus::Published;
-                rcpt.errorCode = pc::ContractError::Ok;
-                break;
-            }
-            case ScriptUnifiedOpCode::PresMaterialClearParam: {
-                if (cmd.keyA == 0u && cmd.keyB == 0u) {
-                    rcpt.errorCode = pc::ContractError::InvalidArgument;
-                    break;
-                }
-                const uint64_t targetRef = static_cast<uint64_t>(cmd.targetLocalRef);
-                const uint64_t matKey = (cmd.keyA != 0u) ? cmd.keyA : static_cast<uint64_t>(cmd.u32A);
-                const uint64_t fieldId = cmd.keyB;
-                bool cleared = false;
-                for (size_t mi = 0u; mi < b.materialParamOverrides.Size(); ++mi) {
-                    auto& ov = b.materialParamOverrides[mi];
-                    if (ov.active && ov.worldKey == worldKey && ov.targetRef == targetRef &&
-                        ov.materialKey == matKey && ov.fieldId == fieldId) {
-                        ov = internal::LiveMaterialParamOverride{};
-                        cleared = true;
-                        break;
-                    }
-                }
-                if (cleared) {
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                } else {
-                    rcpt.errorCode = pc::ContractError::NotFound;
-                }
-                break;
-            }
-            case ScriptUnifiedOpCode::PresUiBindImage:
-            case ScriptUnifiedOpCode::PresUiBindVisual: {
-                if (cmd.keyA == 0u || cmd.keyB == 0u || (cmd.assetGuid == 0u && cmd.targetLocalRef == 0u)) {
-                    rcpt.errorCode = pc::ContractError::InvalidArgument;
-                    break;
-                }
-                const uint64_t srcKey = (cmd.assetGuid != 0u) ? cmd.assetGuid : static_cast<uint64_t>(cmd.targetLocalRef);
-                const uint32_t bindKind = (cmd.opcode == ScriptUnifiedOpCode::PresUiBindImage) ? 1u : 2u;
-                size_t matchIdx = b.uiSlotBindings.Size();
-                size_t freeIdx = b.uiSlotBindings.Size();
-                for (size_t ui = 0u; ui < b.uiSlotBindings.Size(); ++ui) {
-                    const auto& rec = b.uiSlotBindings[ui];
-                    if (rec.active && rec.worldKey == worldKey && rec.docOrWindowKey == cmd.keyA &&
-                        rec.slotKey == cmd.keyB) {
-                        matchIdx = ui;
-                        break;
-                    }
-                    if (!rec.active && freeIdx == b.uiSlotBindings.Size()) {
-                        freeIdx = ui;
-                    }
-                }
-                const size_t dstIdx = (matchIdx < b.uiSlotBindings.Size()) ? matchIdx : freeIdx;
-                if (dstIdx >= b.uiSlotBindings.Size()) {
-                    rcpt.errorCode = pc::ContractError::OutOfCapacity;
-                    break;
-                }
-                auto& dst = b.uiSlotBindings[dstIdx];
-                dst.active = true;
-                dst.worldKey = worldKey;
-                dst.docOrWindowKey = cmd.keyA;
-                dst.slotKey = cmd.keyB;
-                dst.sourceAssetOrTarget = srcKey;
-                dst.kind = bindKind;
-                rcpt.status = pc::ReceiptStatus::Published;
-                rcpt.errorCode = pc::ContractError::Ok;
-                break;
-            }
-            case ScriptUnifiedOpCode::PresUiUnbind: {
-                if (cmd.keyA == 0u || cmd.keyB == 0u) {
-                    rcpt.errorCode = pc::ContractError::InvalidArgument;
-                    break;
-                }
-                bool unbound = false;
-                for (size_t ui = 0u; ui < b.uiSlotBindings.Size(); ++ui) {
-                    auto& rec = b.uiSlotBindings[ui];
-                    if (rec.active && rec.worldKey == worldKey && rec.docOrWindowKey == cmd.keyA &&
-                        rec.slotKey == cmd.keyB) {
-                        rec = internal::LiveUiSlotBindingRecord{};
-                        unbound = true;
-                        break;
-                    }
-                }
-                if (unbound) {
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                } else {
-                    rcpt.errorCode = pc::ContractError::NotFound;
-                }
-                break;
-            }
-            case ScriptUnifiedOpCode::PresSpriteBind: {
-                if (cmd.assetGuid == 0u) {
-                    rcpt.errorCode = pc::ContractError::InvalidArgument;
-                    break;
-                }
-                nova::presentation::sprites::SpriteDrawRequest req{};
-                req.image = nova::presentation::sprites::SpriteImageRef::MakeTexture(cmd.assetGuid, 0u);
-                req.worldTransform = ComposeTransform2D(
-                    Vec2(cmd.f0, cmd.f1), 0.0f,
-                    Vec2(cmd.f2 != 0.0f ? cmd.f2 : 1.0f, cmd.f3 != 0.0f ? cmd.f3 : 1.0f));
-                req.style.colorRgba = 0xFFFFFFFFu;
-                req.style.sortingLayer = static_cast<int16_t>(cmd.i32A);
-                req.style.orderInLayer = static_cast<int16_t>(op1);
-                req.style.pipeline = renderer.QuadAlphaPipeline();
-                req.style.sampler = renderer.NearestSampler();
-                req.sourceOrder.creationOrder = cmd.keyA != 0u ? cmd.keyA : op1;
-                req.sourceOrder.componentOrder = op1;
-                bool ok = true;
-                if (b.activeSpriteDraws.Size() >= b.activeSpriteDraws.Capacity()) {
-                    const size_t nc = b.activeSpriteDraws.Capacity() == 0u ? 64u : b.activeSpriteDraws.Capacity() * 2u;
-                    ok = b.activeSpriteDraws.Reserve(nc);
-                }
-                if (ok) {
-                    ok = b.activeSpriteDraws.TryPushBack(req);
-                }
-                if (ok) {
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                } else {
-                    rcpt.errorCode = pc::ContractError::OutOfMemory;
-                }
-                break;
-            }
-            case ScriptUnifiedOpCode::PresEffectPlay: {
-                Shared<vfx::Nef1Plan> foundPlan{};
-                for (size_t p = 0u; p < b.decodedNef1Guids.Size() && p < b.decodedNef1Plans.Size(); ++p) {
-                    if (b.decodedNef1Guids.Data()[p] == cmd.assetGuid) {
-                        foundPlan = b.decodedNef1Plans.Data()[p];
-                        break;
-                    }
-                }
-                if (!foundPlan.IsValid()) {
-                    rcpt.errorCode = pc::ContractError::NotFound;
-                    break;
-                }
-                internal::ReclaimInactiveCpuVfxSlots(b);
-                internal::LiveCpuVfxSlot slot{};
-                slot.active = true;
-                slot.worldKey = worldKey;
-                slot.assetGuid = cmd.assetGuid;
-                slot.createdBatchTick = effectiveTick;
-                slot.localRef = batchCreatedRef;
-                slot.instanceId = b.nextVfxInstanceId++;
-                slot.playGeneration = b.nextVfxPlayGeneration++;
-                if (b.nextVfxPlayGeneration == 0u) {
-                    b.nextVfxPlayGeneration = 1u;
-                }
-                slot.worldScaled = (cmd.u32A != static_cast<uint32_t>(pc::ClockDomain::UiUnscaled));
-                const uint64_t instId = slot.instanceId;
-                const uint32_t playGen = slot.playGeneration;
-                Result<void> initRes = slot.instance.Initialize(
-                    allocator, foundPlan, worldKey, instId, playGen, vfx::Nef1SimMode::Auto, vfxCaps,
-                    Vec2(cmd.f0, cmd.f1), 64u);
-                if (initRes.IsErr()) {
-                    rcpt.errorCode = mapNonOkContractError(initRes.Code());
-                    break;
-                }
-                bool pushed = true;
-                if (b.activeCpuVfx.Size() >= b.activeCpuVfx.Capacity()) {
-                    const size_t nc = b.activeCpuVfx.Capacity() == 0u ? 32u : b.activeCpuVfx.Capacity() * 2u;
-                    pushed = b.activeCpuVfx.Reserve(nc);
-                }
-                if (pushed) {
-                    pushed = b.activeCpuVfx.TryPushBack(std::move(slot));
-                }
-                if (pushed) {
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                    rcpt.leaseVersion = b.nef1CatalogVersion;
-                    rcpt.resultHandle = pc::PresentationHandle{runtimeSessionId, pc::WorldKey{worldKey},
-                                                               static_cast<uint32_t>(instId), 1u, playGen,
-                                                               pc::ObjectKind::EffectInstance, 0u};
-                } else {
-                    rcpt.errorCode = pc::ContractError::OutOfMemory;
-                }
-                break;
-            }
-            case ScriptUnifiedOpCode::PresEffectStopEmission:
-            case ScriptUnifiedOpCode::PresEffectRelease: {
-                if (cmd.targetLocalRef == 0u && cmd.keyA == 0u) {
-                    rcpt.errorCode = pc::ContractError::InvalidArgument;
-                    break;
-                }
-                bool matched = false;
-                bool sawStaleGen = false;
-                for (size_t v = 0u; v < b.activeCpuVfx.Size(); ++v) {
-                    auto& slot = b.activeCpuVfx.Data()[v];
-                    if (!slot.active || slot.worldKey != worldKey) {
-                        continue;
-                    }
-                    bool isMatch = false;
-                    if (cmd.u32A == 0u) {
-                        isMatch = (slot.createdBatchTick == effectiveTick && slot.localRef == cmd.targetLocalRef);
-                    } else {
-                        const uint64_t targetInst =
-                            (cmd.keyA != 0u) ? cmd.keyA : static_cast<uint64_t>(cmd.targetLocalRef);
-                        if (slot.instanceId == targetInst) {
-                            if (slot.playGeneration == cmd.u32A) {
-                                isMatch = true;
-                            } else {
-                                sawStaleGen = true;
-                            }
-                        }
-                    }
-                    if (isMatch) {
-                        if (cmd.opcode == ScriptUnifiedOpCode::PresEffectStopEmission) {
-                            slot.instance.StopEmission();
-                        } else {
-                            slot.instance.Cancel();
-                            slot.active = false;
-                        }
-                        matched = true;
-                        break;
-                    }
-                }
-                if (matched) {
-                    if (cmd.opcode == ScriptUnifiedOpCode::PresEffectRelease) {
-                        internal::ReclaimInactiveCpuVfxSlots(b);
-                    }
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                } else {
-                    rcpt.errorCode = sawStaleGen ? pc::ContractError::StaleLease : pc::ContractError::NotFound;
-                }
-                break;
-            }
-            case ScriptUnifiedOpCode::PresQualityRequestTier: {
-                if (cmd.u32C < static_cast<uint32_t>(nova::presentation::quality::QualityTier::Count)) {
-                    b.qualityController.ResetState(static_cast<nova::presentation::quality::QualityTier>(cmd.u32C),
-                                                   renderer.DeviceGeneration(), 1u);
-                    rcpt.status = pc::ReceiptStatus::Published;
-                    rcpt.errorCode = pc::ContractError::Ok;
-                } else {
-                    rcpt.errorCode = pc::ContractError::InvalidArgument;
-                }
-                break;
-            }
-            default:
-                // Fail-closed: unimplemented opcodes keep Failed / UnsupportedPlatform.
-                break;
-        }
-
-        recordReceipt(rcpt);
-    }
-
-    b.stagedStepCmds.Clear();
-    b.stagedAssemblyCmds.Clear();
-}
-
-void Runtime2DAppImpl::RollbackStagedPresentationCommands() noexcept {
-    if (!livePresentation.bundle) {
-        return;
-    }
-    auto& b = *livePresentation.bundle;
-    b.clockController.RollbackFixedStep();
-    if (!b.stagedStepCmds.IsEmpty()) {
-        ++b.rolledBackBatches;
-        b.stagedStepCmds.Clear();
-        b.stagedAssemblyCmds.Clear();
-    }
 }
 
 void Runtime2DAppImpl::StagePostUpdate(float) noexcept {
@@ -4720,14 +2209,14 @@ void Runtime2DAppImpl::StagePostUpdate(float) noexcept {
 }
 
 Result<void> Runtime2DApp::LoadLevel(uint32_t levelId, StringView sceneName) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 30u));
     }
     return m_impl->LoadLevelTransactional(levelId, sceneName);
 }
 
 Result<void> Runtime2DApp::Restart() noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 31u));
     }
     char sceneBuf[48]{};
@@ -4736,10 +2225,10 @@ Result<void> Runtime2DApp::Restart() noexcept {
 }
 
 Result<void> Runtime2DApp::ApplyWorldSnapshot(const WorldSnapshotData& snapshot) noexcept {
-    if (!IsInitialized()) {
+    if (!CanDriveWorld()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 38u));
     }
-    return m_impl->ApplyWorldSnapshotTransactional(snapshot, true);
+    return m_impl->ApplyWorldSnapshotTransactional(snapshot);
 }
 
 uint64_t Runtime2DApp::ComputeWorldStateHash() const noexcept {

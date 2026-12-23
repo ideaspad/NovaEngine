@@ -11,6 +11,7 @@ from typing import Any
 from .baker_bridge import BakerBridgeError, verify_cooked_bundle_dir, verify_presentation_catalog_dir
 from .crypto import ed25519_verify, sha256_hex
 from .enhanced_profile import validate_presentation_profile_manifest
+from .spine_admission import check_web_spine_receipt
 from .path_safety import PathTraversalError, safe_join
 from .prewarm_v2 import ShaderPackageError, extract_project_material_bindings, validate_pso_prewarm_v2
 from .profiles import (
@@ -63,11 +64,26 @@ def canonical_json_bytes(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
 
+def _has_valid_cook_counts(bundle: Any) -> bool:
+    if not isinstance(bundle, dict) or not isinstance(bundle.get("assets"), list):
+        return False
+    count, hits, rebuilt = (bundle.get(key) for key in ("assetCount", "cacheHitCount", "rebuiltCount"))
+    return (
+        all(type(value) is int and value >= 0 for value in (count, hits, rebuilt))
+        and hits + rebuilt == count == len(bundle["assets"])
+    )
+
+
 def normalize_manifest_for_repro(manifest: dict[str, Any]) -> dict[str, Any]:
     """Strip explicitly explainable volatile fields for offline reproducibility comparison (PKG-04)."""
     cleaned = copy.deepcopy(manifest)
     for key in VOLATILE_NORMALIZE_KEYS:
         cleaned.pop(key, None)
+    bundle = cleaned.get("cookedBundle")
+    if _has_valid_cook_counts(bundle):
+        # PKG-04: compare as a cold cook. Keep missing or inconsistent counters observable.
+        bundle["cacheHitCount"] = 0
+        bundle["rebuiltCount"] = bundle["assetCount"]
     if "signing" in cleaned and isinstance(cleaned["signing"], dict):
         cleaned["signing"] = {
             k: v for k, v in cleaned["signing"].items() if k not in ("signatureHex", "signedAtUtc")
@@ -681,6 +697,10 @@ def validate_manifest(
         manifest, bootstrap_for_pres, root_dir, artifact_by_path, target, gpu_backend, errors
     )
     _validate_presentation_features_manifest(manifest, bootstrap_for_pres, gpu_backend, errors)
+    try:
+        check_web_spine_receipt(manifest, artifact_by_path)
+    except ValueError as exc:
+        errors.append(f"WEB_SPINE_ERROR: {exc}")
 
     # 7e. CookedBundle verification (WP-10 / nova_baker multi-asset bundle integrity)
     cooked_meta = manifest.get("cookedBundle")
@@ -818,10 +838,13 @@ def diff_builds(base_path: Path, new_path: Path, *, normalized: bool = True) -> 
             if base.get(key) != new.get(key):
                 diffs.append({"field": key, "base": base.get(key), "new": new.get(key)})
 
+    excluded = set(VOLATILE_NORMALIZE_KEYS) if normalized else set()
+    if normalized and all(_has_valid_cook_counts(m.get("cookedBundle")) for m in (base_raw, new_raw)):
+        excluded.update(("cookedBundle.cacheHitCount", "cookedBundle.rebuiltCount"))
     return {
         "identical": base_hash == new_hash and len(diffs) == 0,
         "normalized": normalized,
-        "excludedVolatileKeys": sorted(VOLATILE_NORMALIZE_KEYS) if normalized else [],
+        "excludedVolatileKeys": sorted(excluded),
         "baseNormalizedSha256": base_hash,
         "newNormalizedSha256": new_hash,
         "differenceCount": len(diffs),

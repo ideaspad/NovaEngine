@@ -195,6 +195,18 @@ const RenderTexturePool::PhysicalSlot* RenderTexturePool::FindPhysicalById(Physi
     return nullptr;
 }
 
+bool RenderTexturePool::CanRecordQueue(const PhysicalSlot& slot, uint32_t queueId) noexcept {
+    if (slot.retireTokenCount < kMaxQueuesPerSlot) {
+        return true;
+    }
+    for (uint32_t i = 0u; i < slot.retireTokenCount; ++i) {
+        if (slot.retireTokens[i].queueId == queueId) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void RenderTexturePool::RecordRetireToken(PhysicalSlot& slot, SubmissionFenceToken token) noexcept {
     if (!token.IsValid() || token.deviceEpoch != slot.deviceEpoch) {
         return;
@@ -600,6 +612,10 @@ Result<TargetCommandReceipt> RenderTexturePool::PublishCandidate(uint64_t worldK
         return Result<TargetCommandReceipt>::Failure(
             MakeError(ErrorCode::InvalidState, "no pending candidate write to publish"));
     }
+    if (logical.candidateFrameAttempt != frameAttempt) {
+        return Result<TargetCommandReceipt>::Failure(
+            MakeError(ErrorCode::StaleLease, "candidate belongs to another frame attempt"));
+    }
 
     PhysicalSlot* candPhys = FindPhysicalById(logical.candidate.physicalAllocId);
     if (candPhys == nullptr) {
@@ -629,7 +645,83 @@ Result<TargetCommandReceipt> RenderTexturePool::PublishCandidate(uint64_t worldK
         return Result<TargetCommandReceipt>::Success(receipt);
     }
 
-    // Success path: atomically publish candidate!
+    return Result<TargetCommandReceipt>::Success(CommitValidatedCandidate(logical, *candPhys, submitToken, fences));
+}
+
+Result<void> RenderTexturePool::PublishCandidateBatch(uint64_t worldKey, Span<const TargetPublishRequest> requests,
+                                                       const FenceCompletionState* fences) noexcept {
+    if (!m_initialized) {
+        return MakeError(ErrorCode::InvalidState, "RenderTexturePool not initialized");
+    }
+    if (worldKey == 0u || (!requests.IsEmpty() && requests.Data() == nullptr)) {
+        return MakeError(ErrorCode::InvalidArgument, "invalid target publication batch");
+    }
+    if (requests.Size() > m_config.maxLogicalTargets) {
+        return MakeError(ErrorCode::OutOfCapacity, "target publication batch exceeds logical capacity");
+    }
+    if (fences != nullptr && fences->CurrentDeviceEpoch() != m_deviceEpoch) {
+        return MakeError(ErrorCode::StaleLease, "publication fence tracker belongs to another device");
+    }
+
+    // All reservations already exist. Keep their addresses on the stack and do
+    // not retire, cancel readbacks or modify any version until the last check.
+    struct Pending {
+        LogicalSlot* logical = nullptr;
+        PhysicalSlot* physical = nullptr;
+    };
+    FixedArray<Pending, kMaxLogicalSlots> pending{};
+    for (size_t i = 0u; i < requests.Size(); ++i) {
+        const auto& req = requests[i];
+        const auto resolved = ResolveLogicalMutable(worldKey, req.handle);
+        if (resolved.IsErr()) {
+            return resolved.GetError();
+        }
+        auto& logical = *resolved.Value();
+        const auto& candidate = logical.candidate;
+        if (!logical.hasCandidate || !candidate.valid) {
+            return MakeError(ErrorCode::InvalidState, "no pending candidate write to publish");
+        }
+        if (logical.candidateFrameAttempt != req.frameAttempt || candidate.physicalAllocId != req.physicalAllocId ||
+            candidate.contentVersion != req.contentVersion || candidate.deviceEpoch != m_deviceEpoch ||
+            !req.submitToken.IsValid() || req.submitToken.deviceEpoch != m_deviceEpoch) {
+            return MakeError(ErrorCode::StaleLease, "target publication candidate or submission expired");
+        }
+        auto* physical = FindPhysicalById(req.physicalAllocId);
+        if (physical == nullptr || physical->state != PhysicalSlotState::ActiveCandidate ||
+            physical->deviceEpoch != m_deviceEpoch) {
+            return MakeError(ErrorCode::InvalidState, "target publication requires a live candidate");
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (pending[j].logical == &logical || pending[j].physical == physical) {
+                return MakeError(ErrorCode::InvalidArgument, "duplicate target publication");
+            }
+        }
+        if (!CanRecordQueue(*physical, req.submitToken.queueId)) {
+            return MakeError(ErrorCode::OutOfCapacity, "candidate queue limit");
+        }
+        if (logical.candidateDesc.retention == TargetRetentionPolicy::HistoryDoubleBuffered) {
+            const auto* front = FindPhysicalById(logical.historyFront.physicalAllocId);
+            if (front == nullptr || front->state != PhysicalSlotState::ActivePublished ||
+                front->deviceEpoch != m_deviceEpoch) {
+                return MakeError(ErrorCode::InvalidState, "history front is not published");
+            }
+            if (!CanRecordQueue(*front, req.submitToken.queueId)) {
+                return MakeError(ErrorCode::OutOfCapacity, "history reader queue limit");
+            }
+        }
+        pending[i] = Pending{&logical, physical};
+    }
+    for (size_t i = 0u; i < requests.Size(); ++i) {
+        CommitValidatedCandidate(*pending[i].logical, *pending[i].physical, requests[i].submitToken, fences);
+    }
+    return Result<void>::Success();
+}
+
+TargetCommandReceipt RenderTexturePool::CommitValidatedCandidate(LogicalSlot& logical, PhysicalSlot& physical,
+                                                                 SubmissionFenceToken submitToken,
+                                                                 const FenceCompletionState* fences) noexcept {
+    const auto handle = logical.candidate.handle;
+    const auto worldKey = logical.worldKey;
     const bool bindingChanged = (logical.candidate.bindingSeq != logical.bindingSeq);
     const uint64_t oldBindingSeq = logical.bindingSeq;
     const PhysicalAllocationId oldPublishedAlloc = logical.published.physicalAllocId;
@@ -665,9 +757,9 @@ Result<TargetCommandReceipt> RenderTexturePool::PublishCandidate(uint64_t worldK
         }
     }
 
-    candPhys->state = PhysicalSlotState::ActivePublished;
-    RecordRetireToken(*candPhys, submitToken);
-    candPhys->lastUsedOrder = m_lruCounter++;
+    physical.state = PhysicalSlotState::ActivePublished;
+    RecordRetireToken(physical, submitToken);
+    physical.lastUsedOrder = m_lruCounter++;
 
     logical.publishedDesc = logical.candidateDesc;
     logical.descRevision = logical.candidate.descRevision;
@@ -688,7 +780,7 @@ Result<TargetCommandReceipt> RenderTexturePool::PublishCandidate(uint64_t worldK
     receipt.contentVersion = logical.published.contentVersion;
     receipt.physicalAllocId = logical.published.physicalAllocId;
     receipt.readable = true;
-    return Result<TargetCommandReceipt>::Success(receipt);
+    return receipt;
 }
 
 Result<void> RenderTexturePool::DestroyTarget(uint64_t worldKey, LogicalTargetHandle handle,
@@ -1460,6 +1552,24 @@ bool RenderTexturePool::IsPhysicalSlotReusable(PhysicalAllocationId allocId) con
     const PhysicalSlot* p = FindPhysicalById(allocId);
     return p != nullptr && p->state == PhysicalSlotState::IdleReusable && p->activeLeaseCount == 0u &&
            p->deviceEpoch == m_deviceEpoch;
+}
+
+Result<void> RenderTexturePool::RecordPublishedUse(uint64_t worldKey, LogicalTargetHandle handle,
+                                                    SubmissionFenceToken useToken) noexcept {
+    const Result<TargetVersionIdentity> version = QueryPublishedVersion(worldKey, handle);
+    if (version.IsErr()) {
+        return version.GetError();
+    }
+    PhysicalSlot* slot = FindPhysicalById(version.Value().physicalAllocId);
+    if (slot == nullptr || slot->state != PhysicalSlotState::ActivePublished ||
+        useToken.deviceEpoch != m_deviceEpoch || useToken.value == 0u) {
+        return Result<void>::Failure(MakeError(ErrorCode::StaleLease, "published target or reader fence expired"));
+    }
+    if (!CanRecordQueue(*slot, useToken.queueId)) {
+        return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "target reader queue limit"));
+    }
+    RecordRetireToken(*slot, useToken);
+    return Result<void>::Success();
 }
 
 PhysicalSlotState RenderTexturePool::GetPhysicalSlotState(PhysicalAllocationId allocId) const noexcept {

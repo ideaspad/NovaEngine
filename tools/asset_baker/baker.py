@@ -5,6 +5,10 @@ import os
 from pathlib import Path
 import sys
 
+# Resolve the CLI helpers from the same checkout even in Python safe-path mode.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from nova_baker.cook import cook, cook_presentation
 from nova_baker.effect_hook import EffectCompilerTool
 from nova_baker.registry import (MAX_METADATA_BYTES, CookError, KINDS, TARGETS, document, move,
@@ -47,6 +51,8 @@ def main():
     pres.add_argument("--effect-compiler-protocol", choices=("p12_cli", "manifest"), default="p12_cli")
     pres.add_argument("--reflection-json", type=Path, default=None)
     pres.add_argument("--allow-spine", action="store_true")
+    pres.add_argument("--disable-effect-compute", action="store_true",
+                      help="omit Compute variants when compiling for a project that disables Compute")
     pres.add_argument("--allow-empty", action="store_true")
     pres.add_argument("--clean", action="store_true")
     args = parser.parse_args()
@@ -72,6 +78,7 @@ def main():
                     effect_tool = EffectCompilerTool.for_p12_cli(
                         args.effect_compiler,
                         build_digest=args.effect_compiler_digest,
+                        use_test_reflection=False,
                     )
                 else:
                     effect_tool = EffectCompilerTool(
@@ -90,6 +97,8 @@ def main():
                 roots=args.root,
                 effect_tool=effect_tool,
                 shader_reflection=refl,
+                target_capabilities=({"profile": args.profile, "computeEnabled": False}
+                                     if args.disable_effect_compute else None),
                 allow_spine=args.allow_spine,
                 allow_empty=args.allow_empty,
                 clean=args.clean,

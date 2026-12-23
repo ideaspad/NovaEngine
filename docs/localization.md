@@ -139,7 +139,7 @@ SetActiveLocaleAsync(target, seq++)
 
 1. **有序字体回退链**：
    - `LocalePack` 声明有序字体回退：`项目指定字体 -> 当前 Script 字体 -> 通用符号/Emoji -> Missing Glyph`（如 `["GameMain", "CJK_Fallback", "Latin_Fallback", "Symbol"]`）；
-   - **Web** 默认使用宿主 Canvas 2D，桌面与移动浏览器分别记录系统字体覆盖和缺字；**Windows、Android、iOS** 原生目标按 [ADR-0024](adr/0024-four-platform-delivery.md) 独立验证各自平台字体后端与缺字回退（Windows/iOS 字体桥待按 ADR-0024 重建/落地）。
+   - **Web** 默认使用宿主 Canvas 2D，桌面与移动浏览器分别记录系统字体覆盖和缺字；**Windows、Android、iOS** 原生目标按 [ADR-0024](adr/0024-four-platform-delivery.md) 独立验证各自平台字体后端与缺字回退。各宿主已接入的接口与未测项见 §6.1。
    - 语言切换后若字形图集页接近饱和，按 [ui.md](./ui.md) 策略按页代次回收闲置字形，保留常用 UI 字形并受内存预算约束。
 2. **Grapheme Cluster 选字与复杂脚本红线**：
    - 必须按 **Unicode Grapheme Cluster / Shaping Run** 选择回退字体，**严禁逐 UTF-8 字节或拆开组合变音符号（combining marks）分别选字**；
@@ -149,6 +149,29 @@ SetActiveLocaleAsync(target, seq++)
    - 依据 `LocaleId::isRtl` 驱动逻辑方向（`start / end` 替代写死 `left / right`）；
    - 仅对控件镜像白名单（返回箭头、进度条方向等）做水平翻转，播放/快进等语义图标不镜像；混合阿拉伯文中的数字与拉丁片段须正确使用 BiDi isolate。
 4. **字体许可门禁**：字体子集化（subsetting）与打包嵌入权限须纳入 [packaging.md](./packaging.md) 构建门禁审计。
+
+### 6.1 当前接口与证据边界
+
+[本地化服务](../engine/localization/localization_server.hpp)只依赖 Foundation。`IComplexTextHost` 提供能力声明和后端名，`ComplexTextCapabilities::certified` 保持为假。[ShapeText](../engine/localization/localization_server.cpp) 接收可由调用者修改的元数据，缺少可调用的布局对象。分配器无效时返回 `InvalidState`，其他情况返回 `UnsupportedPlatform`。[拒绝用例](../tests/loc_bidi/test_loc_bidi_main.cpp)覆盖伪造的完整能力声明。该接口不能向脚本或编辑器提供可复用的段落布局。
+
+实际显示走 [RmlUi 字体桥](../engine/ui/rmlui_font_bridge.cpp) 和 [动态图集](../engine/ui/glyph_atlas.cpp)。普通拉丁文和常用 CJK 可复用单字缓存。组合、连写、方向控制和其他需整形的文本按 RmlUi 传入的片段处理，换行处重新选择方向。显式方向由 RmlUi 提供，自动方向采用启发式判断。图集保留度量和覆盖率，正式接口尚未返回整段的逻辑索引、视觉顺序及光标映射。运行段最多 4096 个 UTF-8 字节，Windows 同时限制为 1024 个 UTF-16 单元。单段墨迹必须适合一页，超界或无空间时保留旧缓存并记录占位。
+
+| 宿主 | 已接入的显示路径 | 本轮证据和局限 |
+| --- | --- | --- |
+| Windows | [DirectWrite](../engine/ui/win32_glyph.cpp) 设置布局阅读方向，按整段度量与绘制，检查缺字字形编号 0 | [独立探针](../tests/font_runs/dwrite_layout.cpp) 用真实 [clusterMap](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ns-dwrite-dwrite_glyph_run_description)、双向层级和[点击结果](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextlayout-hittestpoint) 核对组合字符、代理对、拉丁文与希伯来文或阿拉伯文及数字混排。分别指定左右阅读方向，检查簇首尾、选区和缓冲区不足后的重试。仅覆盖所测单行，正式桥未导出这些映射。 |
+| Web | [Canvas 2D](../engine/ui/web_canvas_glyph.cpp) 对同一字体、方向和片段调用度量与绘制 | 桌面 Chrome 软件 Canvas 已测。所测 Chrome 159 默认配置的 TextMetrics 未暴露 `getIndexFromOffset`、`getTextClusters` 或 `getSelectionRects`。遇到疑似缺字符号时，将该字符换成未分配码位并比较整段度量和覆盖率。该判定可能误报或漏报，不能给出实际字体文件与字形编号。移动浏览器和段落光标映射待测。 |
+| Android | [StaticLayout](../templates/android/GameActivity.java.tmpl) 设置方向并整段绘制，经 [JNI](../shells/android/game/android_font.cpp) 传回度量与像素 | [Layout](https://developer.android.com/reference/android/text/Layout) 可查询段落方向和位置，当前桥未回传这些数据。目标设备的混排、选区、缺字及输入法联动待测。 |
+| iOS | [Core Text](../shells/ios/core_text.mm) 通过段落样式设置基础方向，使用 CTLine 度量与绘制 | 可从 [CTRun](https://developer.apple.com/documentation/coretext/ctrungetstringindices%28_%3A_%3A_%3A%29) 读取字形关联的字符串索引，当前桥未回传。Apple 编译和真机排版待验证。 |
+
+[C13 字体测试](../tests/font_runs/CMakeLists.txt)在 Windows 运行 `font_runs`。设置 `NOVA_FONT_RUNS_UI=ON` 并提供锁定的 RmlUi 源码后，[UI 测试](../tests/font_runs/ui_host.cpp)覆盖 Windows 和 Web 的首帧、损坏 UTF-8、未分配码位、非字符、旧布局重用和修正后重试。Web 用 [browser.py](../tests/font_runs/browser.py) 的 `--ui` 参数加载构建出的 `font_runs_ui.js`。另用 `--capabilities` 记录浏览器 TextMetrics 方法的实际返回或缺失，字素分段结果不替代字形映射。此测试使用真实字体后端和 NullDevice，交付画面仍需通过 §8.2 核对。窗口栈对显式必需命中目标的可见文字检查占位，独立的装饰文字允许降级，见 [WSTACK-12](../tests/ui_window_stack/c16_suites.hpp)。
+
+### 6.2 复杂文字上线条件
+
+复杂文字和 RTL 的语言认证仍为 **未认证**。发布前按语言、宿主和字体版本分别核对以下项目。
+
+1. 记录实际使用的 HarfBuzz、BiDi 实现、Unicode 数据和字体来源，完成许可与大小检查。新增核心依赖先走 RFC 和 ADR，维持 [UI 字体桥](./ui.md) 的无 FreeType 约束和本地化模块依赖方向。
+2. 在相同版本的 Unicode 数据上核对 [UAX #9](https://www.unicode.org/reports/tr9/) 的 `BidiTest.txt`、`BidiCharacterTest.txt` 与 [UAX #29](https://www.unicode.org/reports/tr29/) 的 `GraphemeBreakTest.txt`。逐例保留差异和跳过项。排版簇、扩展字素簇和 UTF-16 单元有不同边界，需显式关联原始 UTF-8 字节区间、字体与视觉位置。
+3. 在目标制品上复核段落换行、方向隔离、数字、地区异体字、必需字形回退、光标命中、选择与输入法。字体变化或页面换代后丢弃旧映射。缺字、超界或上传失败时保留原视图，重试通过后再提交新语言、命中区与焦点。
 
 ---
 

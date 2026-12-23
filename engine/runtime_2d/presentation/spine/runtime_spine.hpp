@@ -1,0 +1,163 @@
+#pragma once
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+
+#include "presentation/presentation_scene.hpp"
+#include "presentation_catalog.hpp"
+#include "spine_2d.hpp"
+
+namespace nova::runtime2d::internal {
+
+// A catalog owns a disjoint set of renderer registrations. Failed candidates
+// unregister only their pages. Resolve handles again on each device generation.
+struct SpinePageStore {
+    void* context = nullptr;
+    Result<void> (*upload)(void*, uint64_t, uint32_t, uint32_t, Span<const uint8_t>) noexcept = nullptr;
+    rhi::TextureHandle (*resolve)(const void*, uint64_t) noexcept = nullptr;
+    void (*release)(void*, uint64_t) noexcept = nullptr;
+};
+
+struct SpineDrawState {
+    rhi::RenderPipelineHandle premultiplied{};
+    rhi::RenderPipelineHandle multiply{};
+    rhi::SamplerHandle linear{};
+    rhi::SamplerHandle nearest{};
+};
+
+enum class SpineAction : uint8_t { Play, Skin, Socket, Split };
+
+struct SpineActionRequest {
+    SpineAction action{};
+    EntityRef entity{};
+    EntityUUID uuid{};
+    uint64_t assetGuid = 0u;
+    uint64_t key = 0u;
+    uint32_t track = 0u;
+    int32_t splitOrder = 0;
+    float mixSeconds = 0.0f;
+    bool loop = false;
+};
+
+class RuntimeSpine final {
+public:
+    explicit RuntimeSpine(AllocatorContext allocator) noexcept;
+    ~RuntimeSpine() noexcept;
+    RuntimeSpine(const RuntimeSpine&) = delete;
+    RuntimeSpine& operator=(const RuntimeSpine&) = delete;
+
+    [[nodiscard]] static bool OfficialAvailable() noexcept;
+    [[nodiscard]] static Result<void> Validate(void*, uint16_t version, Span<const uint8_t> body) noexcept;
+    [[nodiscard]] Result<void> Mount(const asset::PresentationCatalog& catalog, asset::Bytes payload,
+                                     SpinePageStore store, uint64_t session, uint64_t epoch) noexcept;
+    [[nodiscard]] Result<uint32_t> Execute(const scene::PresentationScene& scene,
+                                           const SpineActionRequest& req) noexcept;
+    [[nodiscard]] Result<void> Advance(const scene::PresentationScene& scene, uint64_t sequence,
+                                       float visualDeltaSeconds) noexcept;
+    [[nodiscard]] Result<Transform2D> Socket(const scene::PresentationScene& scene, EntityRef entity,
+                                             uint32_t binding) noexcept;
+    // Sample the command-time bone without consuming a visual tick or publishing to UI.
+    [[nodiscard]] Result<Transform2D> SocketAtCommand(const scene::PresentationScene& scene, EntityRef entity,
+                                                      uint64_t socketKey) noexcept;
+    // A window can bind the actor in the same command batch as Play, before
+    // the first visual Update publishes a pose. Drawing still needs Snapshot.
+    [[nodiscard]] bool HasActor(EntityRef entity) const noexcept { return Find(entity) != nullptr; }
+    [[nodiscard]] bool HasActors() const noexcept { return !m_actors.IsEmpty(); }
+    [[nodiscard]] bool HasLiveActor(const scene::PresentationScene& scene, EntityRef entity) const noexcept {
+        return FindLive(scene, entity) != nullptr;
+    }
+    [[nodiscard]] bool AwaitingFirstPose(const scene::PresentationScene& scene, EntityRef entity) const noexcept {
+        const auto* actor = FindLive(scene, entity);
+        return actor && !actor->sampleAttempted;
+    }
+    [[nodiscard]] const spine_2d::SpineFrameSnapshot* LiveSnapshot(const scene::PresentationScene& scene,
+                                                                  EntityRef entity) const noexcept {
+        const auto* actor = FindLive(scene, entity);
+        return actor ? m_bridge.TryGetPublishedSnapshot(actor->handle) : nullptr;
+    }
+    // The UI supplies the source extent. Anchor the borrowed character at
+    // its first non-empty pose, independent of window lifetime and viewport.
+    [[nodiscard]] const Vec2* PreviewOrigin(const scene::PresentationScene& scene, EntityRef entity) const noexcept {
+        const auto* actor = FindLive(scene, entity);
+        return actor && actor->hasPreviewOrigin ? &actor->previewOrigin : nullptr;
+    }
+    [[nodiscard]] const spine_2d::SpineFrameSnapshot* Snapshot(EntityRef entity) const noexcept;
+    // Private uploads share the renderer's device recovery list with project textures.
+    [[nodiscard]] bool OwnsPageTexture(uint64_t id) const noexcept;
+    // Drop live actors without unregistering the catalog's pages or asset plans.
+    void ClearActors() noexcept {
+        for (const auto& actor : m_actors.AsSpan()) {
+            (void)m_bridge.DestroyInstance(actor.handle);
+        }
+        m_actors.Clear();
+    }
+    [[nodiscard]] uint64_t PoseEvaluations() const noexcept {
+        return m_bridge.QueryDiagnostics().totalPoseEvaluations;
+    }
+    using InterleaveDraw = Result<uint32_t> (*)(void*, EntityRef, uint32_t, render::Graphics2D&,
+                                                const spine_2d::SpineViewportExtractParams&, uint32_t) noexcept;
+    void SetInterleave(void* context, InterleaveDraw draw) noexcept {
+        m_interleaveContext = context;
+        m_interleaveDraw = draw;
+    }
+    [[nodiscard]] bool HasSplit(const scene::PresentationScene& scene, EntityRef entity,
+                                 uint64_t slotKey) const noexcept {
+        const auto* actor = FindLive(scene, entity);
+        return actor && slotKey != 0u && slotKey <= UINT32_MAX &&
+               m_bridge.HasSlotInterleave(actor->handle, static_cast<uint32_t>(slotKey));
+    }
+    [[nodiscard]] Result<void> DrawWorld(const scene::PresentationScene& scene, render::Graphics2D& graphics,
+                                         const SpineDrawState& state, uint32_t deviceGeneration,
+                                         uint16_t viewportId = 1u) noexcept;
+    [[nodiscard]] Result<uint32_t> Draw(EntityRef entity, render::Graphics2D& graphics, const SpineDrawState& state,
+                                        const spine_2d::SpineViewportExtractParams& params) noexcept;
+
+private:
+    struct Actor {
+        EntityRef entity{};
+        EntityUUID uuid{};
+        uint64_t assetGuid = 0u;
+        spine_2d::SpineInstanceHandle handle{};
+        // A failed first sample must never become a silent pending preview.
+        bool sampleAttempted = false;
+        bool hasPreviewOrigin = false;
+        Vec2 previewOrigin{};
+    };
+    struct Page {
+        uint64_t guid = 0u;
+        uint64_t textureId = 0u;
+        uint64_t darkTextureId = 0u;
+        uint32_t recordIndex = 0u;
+        spine::Spn1FilterMode filter{};
+        spine::Spn1ColorEncoding encoding{};
+    };
+
+    [[nodiscard]] Result<void> LoadAsset(const asset::PresentationCatalog& catalog, asset::Bytes payload,
+                                         uint32_t index, uint64_t epoch) noexcept;
+    [[nodiscard]] Result<rhi::TextureHandle> LoadPage(const asset::PresentationCatalog& catalog, asset::Bytes payload,
+                                                      uint32_t recordIndex, const spine::Spn1PageEntry& entry,
+                                                      uint64_t epoch, bool twoColor) noexcept;
+    [[nodiscard]] const Actor* Find(EntityRef entity) const noexcept;
+    [[nodiscard]] const Actor* FindLive(const scene::PresentationScene& scene, EntityRef entity) const noexcept {
+        const auto* node = scene.GetNode(entity);
+        const auto* actor = node ? Find(entity) : nullptr;
+        return actor && actor->uuid == node->uuid ? actor : nullptr;
+    }
+    [[nodiscard]] const Page* FindPage(uint64_t guid) const noexcept;
+
+    AllocatorContext m_allocator;
+    SpinePageStore m_store{};
+    Array<Page> m_pages;
+    Array<Actor> m_actors;
+    spine::SpinePrivateBridge m_runtime;
+    spine_2d::P03SpinePrivateAdapter m_adapter;
+    spine_2d::SpineBridge2D m_bridge;
+    spine_2d::SpineViewportDrawList m_draw;
+    uint64_t m_creationOrder = 0u;
+    bool m_mounted = false;
+    void* m_interleaveContext = nullptr;
+    InterleaveDraw m_interleaveDraw = nullptr;
+};
+
+} // namespace nova::runtime2d::internal
+
+#endif

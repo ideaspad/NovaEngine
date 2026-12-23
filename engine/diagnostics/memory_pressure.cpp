@@ -1,6 +1,7 @@
 #include "memory_pressure.hpp"
 
 #include <limits>
+#include <new>
 #include <string.h>
 #include <type_traits>
 
@@ -341,12 +342,9 @@ ErrorCode MemoryPressureController::EvaluateAndReclaim(MemoryTagRegistry& regist
     }
 
     m_inReclaim = true;
-    static_assert(std::is_trivially_copyable_v<ReclaimPassSummary>);
-    memset(&outSummary, 0, sizeof(outSummary));
-    outSummary.beforeSnapshot.allBalanced = true;
-    outSummary.beforeSnapshot.global.diagnosticsWithinBudget = true;
-    outSummary.afterSnapshot.allBalanced = true;
-    outSummary.afterSnapshot.global.diagnosticsWithinBudget = true;
+    // Reset a large caller-owned aggregate in place, preserving default flag values.
+    static_assert(std::is_trivially_destructible_v<ReclaimPassSummary>);
+    ::new (static_cast<void*>(&outSummary)) ReclaimPassSummary{};
     outSummary.beforeSnapshot = registry.CaptureSnapshot();
     outSummary.cpuLiveBeforeBytes = outSummary.beforeSnapshot.global.cpuLiveBytes;
     outSummary.cpuPendingFenceBeforeBytes = outSummary.beforeSnapshot.global.cpuPendingFenceBytes;

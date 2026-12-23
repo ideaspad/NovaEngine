@@ -234,6 +234,46 @@ struct VfxViewportClipRect {
     Vec2 maxPoint{0.0f, 0.0f};
 };
 
+// Parameters belong to one play, never the shared plan or its content digest.
+// A zero count preserves the complete authored schedule.
+struct VfxPlayOptions {
+    float scale = 1.0f;
+    uint32_t burstCount = 0u;
+
+    [[nodiscard]] Result<void> Validate(const Nef1Plan& plan, Vec2 origin) const noexcept;
+    [[nodiscard]] uint32_t Count(uint32_t authored) const noexcept {
+        return burstCount ? burstCount : authored;
+    }
+};
+
+// Time is measured in ns * plan.stepHz. One local step is exactly 10^9 units.
+// Only attached plays own this bounded queue. Keep the unclipped start of a
+// partially consumed segment to avoid rounding the same vertex every frame.
+class VfxAnchorPath {
+public:
+    static constexpr uint64_t kStep = UINT64_C(1000000000);
+    static constexpr uint32_t kMaxSegments = 128u;
+
+    explicit VfxAnchorPath(Vec2 start) noexcept : m_start(start) {}
+    [[nodiscard]] uint64_t Pending() const noexcept { return m_pending; }
+    [[nodiscard]] Vec2 End() const noexcept { return m_count ? m_points[m_count - 1u].end : m_start; }
+    [[nodiscard]] Result<void> Append(uint64_t duration, Vec2 end, uint64_t consuming = 0u) noexcept;
+    [[nodiscard]] Vec2 Sample(uint64_t offset) const noexcept;
+    void Consume(uint64_t duration) noexcept;
+
+private:
+    struct Segment {
+        uint64_t duration = 0u;
+        Vec2 end{};
+    };
+    Vec2 m_start{};
+    uint64_t m_pending = 0u;
+    uint64_t m_consumed = 0u;
+    uint32_t m_count = 0u;
+    // One extra staging slot is usable only when the oldest segment retires in the same update.
+    FixedArray<Segment, kMaxSegments + 1u> m_points{};
+};
+
 // One deterministic CPU reference instance executing a validated Nef1Plan.
 class VfxCpuEffectInstance {
 public:
@@ -250,6 +290,10 @@ public:
                                           uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
                                           const VfxInjectedCapabilities& caps, Vec2 initialAnchor = Vec2(0.0f, 0.0f),
                                           uint32_t recoveryLogCapacity = 256u) noexcept;
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, const Nef1Plan& plan, uint64_t worldKey,
+                                          uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                          const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
+                                          uint32_t recoveryLogCapacity, VfxPlayOptions options) noexcept;
 
     // Versioned/leased overload (TD-024 / P0-01): pins a Shared<Nef1Plan> lease inside the instance so
     // catalog replacement or explicit-empty clear cannot dangle m_plan while the effect is still playing.
@@ -257,6 +301,10 @@ public:
                                           uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
                                           const VfxInjectedCapabilities& caps, Vec2 initialAnchor = Vec2(0.0f, 0.0f),
                                           uint32_t recoveryLogCapacity = 256u) noexcept;
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, Shared<Nef1Plan> plan, uint64_t worldKey,
+                                          uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                          const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
+                                          uint32_t recoveryLogCapacity, VfxPlayOptions options) noexcept;
 
     // Advances `substeps` discrete local steps (0, 1, 4, ...).
     // `stepAnchors` must have length `substeps` giving anchor at end of each step (step+1..step+substeps),
@@ -267,6 +315,10 @@ public:
     [[nodiscard]] Result<void> AdvanceSteps(uint32_t substeps, Span<const Vec2> stepAnchors,
                                             uint32_t shardCount = 1u, bool suppressNotifications = false,
                                             bool injectFailLastGroup = false) noexcept;
+
+    // The caller commits consumption only after a successful update. Endpoint-only
+    // replay logs cannot reproduce the bends inside one substep.
+    [[nodiscard]] Result<void> AdvanceAlongPath(uint32_t substeps, const VfxAnchorPath& path) noexcept;
 
     // Prewarms `steps` using the exact same deterministic step loop while suppressing notifications.
     [[nodiscard]] Result<void> Prewarm(uint32_t steps, Span<const Vec2> stepAnchors,
@@ -288,6 +340,24 @@ public:
     // Recovers using the instance's own pinned plan (safe across catalog replace/clear).
     [[nodiscard]] Result<void> RecoverFromDeviceLost(const VfxInjectedCapabilities& caps,
                                                      uint64_t newDeviceEpoch) noexcept;
+
+    // Live CPU plays keep all simulation pools, anchors, stop state and drain latches
+    // across detach. Standalone instances still recover by replaying their input log.
+    [[nodiscard]] Result<void> RebindLiveCpuDevice(const VfxInjectedCapabilities& caps,
+                                                  uint64_t newDeviceEpoch) noexcept {
+        if (!m_initialized || !m_ownedPlan.IsValid() || m_plan != m_ownedPlan.Get() ||
+            m_requestedMode != Nef1SimMode::CpuOnly || m_recoveryLog.Capacity() != 0u ||
+            newDeviceEpoch < m_deviceEpoch) {
+            return Error{ErrorCode::InvalidState, "VFX.Recovery", "invalid retained CPU play or device epoch"};
+        }
+        const auto selected = SelectExecutionPlan(*m_plan, m_requestedMode, caps);
+        if (!selected.supported) {
+            return Error{selected.errorCode, "VFX.Recovery", "live CPU plan unavailable", selected.firstFailedGroupRow};
+        }
+        m_selection = selected;
+        m_deviceEpoch = newDeviceEpoch;
+        return {};
+    }
 
     // Stops root emission while allowing existing particles, child cascades, and keepTail trails to drain.
     void StopEmission() noexcept { m_emitting = false; }
@@ -330,6 +400,7 @@ public:
 
 private:
     struct NodeState {
+        VfxPlayOptions play{};
         Array<VfxCpuParticle> particles;
         Array<VfxCpuParticle> writeScratch;
         Array<VfxTrailPointCpu> trail;
@@ -365,7 +436,8 @@ private:
     [[nodiscard]] Result<void> CloneNodeStates(const Array<NodeState>& src, Array<NodeState>& dst) noexcept;
     void ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor) noexcept;
     void ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevAnchor, Vec2 nextAnchor, uint32_t shardCount,
-                              bool suppressNotifications) noexcept;
+                              bool suppressNotifications, const VfxAnchorPath* path = nullptr,
+                              uint64_t pathOffset = 0u) noexcept;
     [[nodiscard]] bool IsGroupDrained(const Nef1Plan& plan, uint32_t groupRow) const noexcept;
 
     AllocatorContext m_allocator{};

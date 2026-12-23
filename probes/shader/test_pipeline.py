@@ -2,10 +2,24 @@ import unittest
 
 from fixtures import BLACK, DOMAINS, GREEN, RED, STRIDE, UBOS, W, fixtures
 from reflection import check_fields, resources
-from run import diff
+from run import diff, profile_flags
 
 
 class PipelineTests(unittest.TestCase):
+    def test_device_profiles_do_not_fall_back(self):
+        device = dict(deviceName="NVIDIA GeForce RTX 3060 Ti", vendorID="0x10de", deviceID="0x24c9",
+                      deviceType="PHYSICAL_DEVICE_TYPE_DISCRETE_GPU", apiVersion="1.3.280")
+        self.assertEqual(profile_flags("rtx2070", [device]), [])
+        self.assertEqual(profile_flags("rtx3060ti", [device]), ["-DNOVA_SHADER_RTX3060_TI=1"])
+        with self.assertRaisesRegex(ValueError, "unknown device"):
+            profile_flags("auto", [device])
+        for devices in ([], [device, device], [dict(device, deviceName="NVIDIA GeForce RTX 2070")],
+                        [dict(device, vendorID="0x1234")], [dict(device, deviceID="0x1f02")],
+                        [dict(device, deviceType="PHYSICAL_DEVICE_TYPE_CPU")],
+                        [dict(device, apiVersion="1.2.999")], [dict(device, apiVersion="1.3")]):
+            with self.subTest(devices=devices), self.assertRaisesRegex(ValueError, "expected one discrete"):
+                profile_flags("rtx3060ti", devices)
+
     def test_duplicate_across_stages(self):
         block = {"ubos": [{"set": 0, "binding": 1, "name": "Frame"}]}
         image = {"separate_images": [{"set": 0, "binding": 1, "name": "atlas"}]}

@@ -88,7 +88,9 @@ jbyteArray AndroidFont::AcquireFamilyArray(StringView family) const noexcept {
 }
 
 jint AndroidFont::Query(StringView family, int32_t cp, float size, uint16_t weight, uint8_t style,
-                        Span<uint8_t> pixels, float (&metrics)[6]) const noexcept {
+                        Span<uint8_t> pixels, float (&metrics)[6], StringView run, bool rtl,
+                        int32_t letterSpacingPx) const noexcept {
+    if (run.Size() > 16384u) return -1;
     if (!(size > 0 && size <= 1024) || family.Size() > 4096 || !env || !owner || !glyph || !metricsArray) return -1;
     if (env->PushLocalFrame(4) != JNI_OK) {
         env->ExceptionClear();
@@ -104,9 +106,31 @@ jint AndroidFont::Query(StringView family, int32_t cp, float size, uint16_t weig
                                  ? env->NewDirectByteBuffer(pixels.Data(), static_cast<jlong>(pixels.Size()))
                                  : nullptr;
             if (!env->ExceptionCheck()) {
-                result = env->CallStaticIntMethod(owner, glyph, name, cp, static_cast<double>(size),
-                                                  static_cast<int>(weight), static_cast<int>(style), buffer,
-                                                  metricsArray);
+                if (run.IsEmpty()) {
+                    result = env->CallStaticIntMethod(owner, glyph, name, cp, static_cast<double>(size),
+                                                      static_cast<int>(weight), static_cast<int>(style), buffer,
+                                                      metricsArray);
+                } else {
+                    const jmethodID method = letterSpacingPx == 0
+                        ? env->GetStaticMethodID(owner, "glyphRun", "([B[BZFIILjava/nio/ByteBuffer;[F)I")
+                        : env->GetStaticMethodID(owner, "spacedGlyphRun", "([B[BZFIIILjava/nio/ByteBuffer;[F)I");
+                    if (method && !env->ExceptionCheck()) {
+                        const auto length = static_cast<jsize>(run.Size());
+                        jbyteArray text = env->NewByteArray(length);
+                        if (text && !env->ExceptionCheck()) {
+                            env->SetByteArrayRegion(text, 0, length, reinterpret_cast<const jbyte*>(run.Data()));
+                            if (!env->ExceptionCheck() && letterSpacingPx != 0) {
+                                result = env->CallStaticIntMethod(owner, method, name, text, rtl ? JNI_TRUE : JNI_FALSE,
+                                    static_cast<double>(size), static_cast<int>(weight), static_cast<int>(style),
+                                    static_cast<jint>(letterSpacingPx), buffer, metricsArray);
+                            } else if (!env->ExceptionCheck()) {
+                                result = env->CallStaticIntMethod(owner, method, name, text, rtl ? JNI_TRUE : JNI_FALSE,
+                                    static_cast<double>(size), static_cast<int>(weight), static_cast<int>(style),
+                                    buffer, metricsArray);
+                            }
+                        }
+                    }
+                }
                 if (!env->ExceptionCheck()) env->GetFloatArrayRegion(metricsArray, 0, 6, metrics);
             }
         }
@@ -129,11 +153,23 @@ ui::FontFaceMetrics AndroidFont::QueryFaceMetrics(StringView family, uint16_t si
 bool AndroidFont::RasterizeGlyph(const ui::GlyphRasterizeRequest& request, Span<uint8_t> pixels,
                                  ui::RasterizedGlyphInfo& info) noexcept {
     info = {};
-    const auto cp = request.codepoint;
+    if (!request.IsValidRunSpacing()) {
+        info.hostFailed = true;
+        return false;
+    }
+    const auto cp = request.runUtf8.IsEmpty() ? request.codepoint : 0xFFFCu;
     if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
     float values[6]{};
     const auto status = ui::IsZeroWidthWhitespace(cp) ? 2 : Query(request.family, static_cast<int32_t>(cp),
-        request.pixelSize * request.scale, request.weight, request.style, pixels, values);
+        request.pixelSize * request.scale, request.weight, request.style, pixels, values, request.runUtf8,
+        request.runRtl, request.letterSpacingPx);
+    if (request.letterSpacingPx != 0 && status > 0) {
+        if (values[5] != static_cast<float>(request.letterSpacingPx) || (status != 2 && !(values[0] > 0.0f))) {
+            info.hostFailed = true;
+            return false;
+        }
+        info.appliedLetterSpacingPx = request.letterSpacingPx;
+    }
     // Return dimensions even on insufficient scratch space. The atlas grows and retries once.
     info.advancePx = static_cast<int32_t>(values[0]);
     info.isWhitespace = status == 2;

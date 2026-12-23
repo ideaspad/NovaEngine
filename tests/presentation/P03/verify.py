@@ -82,7 +82,7 @@ def load_msvc_env():
     for line in proc.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            env[k] = v
+            env["PATH" if k.upper() == "PATH" else k] = v
     return env
 
 

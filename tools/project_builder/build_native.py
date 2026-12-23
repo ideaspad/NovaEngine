@@ -4,12 +4,25 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
+# Keep the CLI's template, Python helpers and engine inputs in the same checkout.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from nova_builder.spine_admission import admitted_checkout, official_spine_required
 from nova_builder.manifest import validate_manifest
+from nova_builder.path_safety import safe_join
+from nova_builder.prewarm_v2 import read_builtin_passes
+from nova_builder.toolchain_lock import (
+    SPINE_COMMIT, SPINE_CPP_SHA256, SPINE_LICENSE_SHA256, load_inventory, locked_spine_checkout,
+    verify_toolchain_lock,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,7 +63,14 @@ def verify_generated(gen, manifest):
     if len(libraries) != 1:
         raise ValueError("Expected one builtin NVSH")
     warm = manifest["prewarmManifest"]
-    if (warm.get("totalVariants"), warm.get("programCount"), warm.get("pipelineCount")) != (4, 2, 10):
+    # validate_manifest has already matched each count and project material to
+    # the actual NVSH/prewarm data. Keep the exact baseline for builtin-only games.
+    counts = tuple(warm.get(k) for k in ("totalVariants", "programCount", "pipelineCount"))
+    baseline = (4, 2, 10)
+    if manifest.get("projectShaderMaterials"):
+        if any(type(n) is not int or n < minimum for n, minimum in zip(counts, baseline)) or counts == baseline:
+            raise ValueError("Runtime2D requires builtin and project shader coverage")
+    elif counts != baseline:
         raise ValueError("Runtime2D requires four stages, two programs and ten pipelines")
     expected = dict(target=target, backend=backend, buildId=manifest["buildId"],
                     program=manifest["staticProgramManifest"]["programHash"],
@@ -71,6 +91,11 @@ def verify_generated(gen, manifest):
     return expected
 
 
+def verify_spine_vendor(args, identity):
+    return admitted_checkout(getattr(args, "spine_vendor_dir", None),
+                             required=bool(identity.get("requireOfficialSpineVendor")))
+
+
 def verify_inputs(package, gen, public_key):
     path = package / "build-manifest.json"
     before = digest(path)
@@ -81,9 +106,125 @@ def verify_inputs(package, gen, public_key):
         raise ValueError(f"Trusted signed manifest required: {result['errors']}")
     manifest = json.loads(path.read_bytes(), object_pairs_hook=unique)
     identity = verify_generated(gen, manifest)
+    identity["requireOfficialSpineVendor"] = official_spine_required(manifest)
+    if manifest.get("projectShaderMaterials"):
+        # More pipelines are legal only alongside the complete Runtime2D set.
+        shaders = safe_join(package, manifest["prewarmManifest"]["path"], label="native prewarm")
+        raw = shaders.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != identity["prewarm"]:
+            raise ValueError("Native prewarm changed during verification")
+        verify_builtin_coverage(json.loads(raw, object_pairs_hook=unique))
     if before != digest(path):
         raise ValueError("Manifest changed during verification")
+    if "toolchainLockSha256" in manifest:
+        identity.update(toolchainLockSha256=manifest["toolchainLockSha256"],
+                        toolchainTarget=manifest["toolchainTarget"])
     return dict(identity, manifestSha256=before, nativePackageSha256=manifest["nativePackageSha256"])
+
+
+def verify_builtin_coverage(prewarm):
+    expected = {row["materialId"]: row for row in read_builtin_passes()}
+    for source, material, pass_id, scene, tier, slots, _ in prewarm["uses"]:
+        if source == "builtin":
+            row = expected.pop(material, None)
+            if (not row or pass_id != row["passId"] or [tier, scene] not in row["usage"]
+                    or slots not in row["slotCounts"]):
+                raise ValueError(f"Unexpected Runtime2D builtin: {material}")
+    if expected:
+        raise ValueError(f"Missing Runtime2D builtins: {sorted(expected)}")
+
+
+def native_lock(args, identity):
+    """Bind compilation to the approved export inventory. Unlocked exports stay separate."""
+    supplied = (args.toolchain_lock, args.toolchain_sha256, args.toolchain_inventory)
+    if "toolchainLockSha256" not in identity:
+        if any(arg is not None for arg in supplied):
+            raise ValueError("Cannot attach a lock after an unlocked export. Re-export with the lock.")
+        return None
+    if not all(supplied) or args.toolchain_sha256 != identity["toolchainLockSha256"]:
+        raise ValueError("Locked export requires its original toolchain lock, approval digest and inventory")
+    inv = load_inventory(args.toolchain_inventory)
+    key = identity["toolchainTarget"]
+    verified = verify_toolchain_lock(
+        args.toolchain_lock, args.toolchain_sha256, inv, target=identity["target"],
+        backend_type=identity["backend"], profile=key["profile"], abi=key["abi"],
+        configuration="Release", source_root=ROOT)
+    if verified["toolchainTarget"] != key:
+        raise ValueError("Native target differs from signed toolchain target")
+
+    def location(group, name):
+        if name not in group:
+            raise ValueError(f"Missing native compilation input in lock: {name}")
+        return Path(group[name]["path"]).resolve(strict=True)
+
+    def match(group, name, supplied_path):
+        if location(group, name) != supplied_path.resolve():
+            raise ValueError(f"Native {name} path differs from verified inventory")
+
+    tools, deps = inv["tools"], inv["dependencies"]
+    match(deps, "dascript", args.dascript)
+    match(deps, "rmlui", args.rmlui)
+    if identity.get("requireOfficialSpineVendor"):
+        if locked_spine_checkout(inv) != args.spine_vendor_dir.resolve(strict=True):
+            raise ValueError("Native spine-cpp path differs from verified inventory")
+    android = identity["target"] == "android"
+    if android:
+        if not args.ndk or location(inv["sdk"]["components"], "ndk").parent != args.ndk.resolve(strict=True):
+            raise ValueError("Native NDK differs from verified inventory")
+        match(inv["sdk"]["components"], "android.toolchain.cmake",
+              args.ndk / "build/cmake/android.toolchain.cmake")
+        if identity["backend"] == "Vulkan":
+            if not args.vma:
+                raise ValueError("Vulkan requires --vma")
+            match(deps, "vma", args.vma / "vk_mem_alloc.h")
+    else:
+        # cl/link consume the developer prompt's search paths. Checking a copy
+        # in the inventory alone cannot establish which SDK will be used.
+        if os.environ.get("WindowsSDKVersion", "").rstrip("\\/") != inv["sdk"]["build"]:
+            raise ValueError("WindowsSDKVersion differs from verified inventory")
+        for variable, names in (("INCLUDE", ("d3d12.h", "dxgi1_6.h")), ("LIB", ("d3d12.lib", "dxgi.lib"))):
+            roots = [Path(part.strip('"')) for part in os.environ.get(variable, "").split(os.pathsep) if part]
+            for name in names:
+                selected = next((base / name for base in roots if (base / name).is_file()), None)
+                if selected is None:
+                    raise ValueError(f"Missing {name} from {variable} search path")
+                match(inv["sdk"]["components"], name, selected)
+    for key in ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "CL", "_CL_", "LINK", "_LINK_",
+                "CMAKE_TOOLCHAIN_FILE", "CMAKE_PROJECT_INCLUDE", "CMAKE_PROJECT_INCLUDE_BEFORE",
+                "CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER"):
+        if os.environ.get(key):
+            raise ValueError(f"{key}: untracked native toolchain override")
+
+    paths = {
+        "CMAKE_MAKE_PROGRAM": location(tools, "ninja"),
+        "CMAKE_C_COMPILER": location(tools, "clang" if android else "cl"),
+        "CMAKE_CXX_COMPILER": location(tools, "clangxx" if android else "cl"),
+        "CMAKE_LINKER": location(tools, "ld.lld" if android else "link"),
+    }
+    if android and any(not path.is_relative_to(args.ndk.resolve()) for k, path in paths.items()
+                       if k != "CMAKE_MAKE_PROGRAM"):
+        raise ValueError("Android compiler and linker must come from the selected NDK")
+    # Retain clang++ spelling even where the driver is a symlink to clang.
+    if android:
+        paths["CMAKE_CXX_COMPILER"] = Path(tools["clangxx"]["path"])
+    join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+    flags = inv["options"]
+    code = join(flags["compile"] + flags["optimization"] + flags["debug"])
+    link = join(flags["link"])
+    return dict(cmake=location(tools, "cmake"), paths=paths, sourceSha256=inv["sourceSha256"],
+                flags={"CMAKE_CXX_FLAGS": code, "CMAKE_EXE_LINKER_FLAGS": link,
+                       "CMAKE_SHARED_LINKER_FLAGS": link})
+
+
+def verify_configured_tools(out, lock):
+    cache = (out / "CMakeCache.txt").read_text(encoding="utf-8")
+    entries = unique(re.findall(r"^([A-Z_]+):[A-Z]+=(.*)$", cache, re.M))
+    for key, path in lock["paths"].items():
+        if key not in entries or Path(entries[key]).resolve(strict=True) != path.resolve(strict=True):
+            raise ValueError(f"Configured {key} differs from native lock")
+    for key, flags in lock["flags"].items():
+        if entries.get(key) != flags:
+            raise ValueError(f"Configured {key} differs from native lock")
 
 
 def verify_binary(path, target):
@@ -108,12 +249,17 @@ def build(args):
         if out.is_relative_to(directory) or directory.is_relative_to(out):
             raise ValueError("Choose a separate out-of-tree build directory")
     identity = verify_inputs(package, gen, args.trusted_public_key)
+    vendor = verify_spine_vendor(args, identity)
+    lock = native_lock(args, identity)
     target, backend = identity["target"], identity["backend"]
     unit, filename = PLATFORMS[target, backend]
     opts = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", f"-DNOVA_TARGET={target}", f"-DNOVA_BACKEND={backend}",
             f"-DNOVA_NATIVE_PACKAGE_DIR={gen.as_posix()}", f"-DDASCRIPT_DIR={args.dascript.resolve(strict=True).as_posix()}",
             f"-DRMLUI_SOURCE_DIR={args.rmlui.resolve(strict=True).as_posix()}"]
+    opts.append("-DNOVA_ENABLE_SPINE:BOOL=" + ("ON" if vendor else "OFF"))
+    if vendor:
+        opts.append(f"-DNOVA_SPINE_VENDOR_DIR:PATH={vendor.as_posix()}")
     if target == "android":
         if not args.ndk or (backend == "Vulkan" and not args.vma):
             raise ValueError("Android requires --ndk, Vulkan additionally requires --vma")
@@ -124,15 +270,29 @@ def build(args):
             opts.append(f"-DNOVA_VMA_INCLUDE={args.vma.resolve(strict=True).as_posix()}")
     if args.jobs < 1:
         raise ValueError("--jobs must be positive")
+    cmake = "cmake"
+    if lock:
+        cmake = str(lock["cmake"])
+        opts.extend(f"-D{k}:FILEPATH={path.as_posix()}" for k, path in lock["paths"].items())
+        opts.extend(f"-D{k}:STRING={value}" for k, value in lock["flags"].items())
     if args.check_only:
         print(json.dumps(identity, sort_keys=True))
         return
     out.mkdir()
-    commands = [["cmake", "-S", str(ROOT), "-B", str(out), *opts],
-                ["cmake", "--build", str(out), "--target", unit, "--parallel", str(args.jobs)]]
+    commands = [[cmake, "-S", str(ROOT), "-B", str(out), *opts],
+                [cmake, "--build", str(out), "--target", unit, "--parallel", str(args.jobs)]]
     with (out / "build.log").open("xb") as log:
         for command in commands:
             subprocess.run(command, cwd=out, stdout=log, stderr=subprocess.STDOUT, check=True)
+            if vendor:
+                verify_configured_tools(out, {"paths": {"NOVA_SPINE_VENDOR_DIR": vendor},
+                                              "flags": {"NOVA_ENABLE_SPINE": "ON"}})
+                if verify_spine_vendor(args, identity) != vendor:
+                    raise ValueError("Spine checkout changed during build")
+            if lock:
+                verify_configured_tools(out, lock)
+                if native_lock(args, identity) != lock:
+                    raise ValueError("Native compilation inputs changed during build")
     binaries = list(out.rglob(filename))
     if len(binaries) != 1:
         raise ValueError(f"Expected exactly one {filename}")
@@ -142,7 +302,13 @@ def build(args):
         raise ValueError("Input changed during build")
     report = dict(identity, binary=binary.relative_to(out).as_posix(), binarySha256=digest(binary),
                   binaryBytes=binary.stat().st_size, commands=commands, releaseApproved=False,
-                  status="developer_candidate")
+                  status="developer_candidate", nativeInputsVerified=bool(lock))
+    if lock:
+        report.update(sourceSha256=lock["sourceSha256"], cmakeCacheSha256=digest(out / "CMakeCache.txt"),
+                      compileCommandsSha256=digest(out / "compile_commands.json"))
+    if vendor:
+        report.update(spineVendorCommit=SPINE_COMMIT, spineCppSha256=SPINE_CPP_SHA256,
+                      spineLicenseSha256=SPINE_LICENSE_SHA256)
     (out / "native_build.json").write_text(json.dumps(report, indent=2), "utf-8")
     print(out / "native_build.json")
 
@@ -152,8 +318,12 @@ def main():
     for name in ("package", "native-package-dir", "output", "dascript", "rmlui"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--trusted-public-key", required=True)
+    parser.add_argument("--toolchain-lock", type=Path)
+    parser.add_argument("--toolchain-inventory", type=Path)
+    parser.add_argument("--toolchain-sha256")
     parser.add_argument("--ndk", type=Path)
     parser.add_argument("--vma", type=Path)
+    parser.add_argument("--spine-vendor-dir", type=Path, help="Admitted official spine-runtimes 4.2 checkout root")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--check-only", action="store_true")
     try:

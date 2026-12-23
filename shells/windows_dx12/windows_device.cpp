@@ -6,10 +6,11 @@
 namespace nova::windows {
 
 Result<void> Graphics::Open() noexcept {
-    if (m_device || m_surface.State() != rhi::SurfaceState::Active) {
+    if (m_pendingClose || m_device || m_surface.State() != rhi::SurfaceState::Active) {
         return Error{ErrorCode::InvalidState, "Win32", "expected an active window without a device"};
     }
     m_diagnostics = {};
+    m_pendingClose = true;
     rhi::DeviceDesc request{};
     request.backend = rhi::BackendType::D3D12;
     // Runtime2D binds independent Texture2D resources, not a texture array.
@@ -49,13 +50,37 @@ Result<void> Graphics::Open() noexcept {
 }
 
 void Graphics::Close() noexcept {
+    if (!m_pendingClose) {
+        return;
+    }
+    m_pendingClose = false;
+    const auto epoch = m_device ? m_device->GetEpoch() : 0u;
     m_image = {};
+    bool retired = true;
     if (m_device && !m_device->IsLost()) {
-        (void)m_device->WaitIdle();
-        (void)m_device->DestroySwapchain(m_chain);
+        retired = m_device->DestroySwapchain(m_chain).IsOk();
     }
     m_chain = {};
     m_device.Reset();
+    // AuditLiveObjects runs inside the backend destructor. Preserve the verdict
+    // when the next Open replaces the per-device diagnostics.
+    const auto& log = m_diagnostics;
+    const bool clean = retired && !log.errors && !log.warnings && !log.liveLeaks &&
+                       !log.allocations && !log.memoryBlocks && !log.suppressedMessages &&
+                       !log.computePsoCacheEntries && !log.computeRootSigCacheEntries &&
+                       (!m_validation || (epoch && log.validation && log.liveAuditComplete));
+    m_clean = m_clean && clean;
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+    printf("NOVA_AUDIT {\"epoch\":%u,\"validation\":%d,\"complete\":%d,\"clean\":%d,"
+           "\"errors\":%u,\"warnings\":%u,\"leaks\":%u,\"blocks\":%u,\"allocations\":%u,"
+           "\"suppressed\":%u,\"presents\":%u,\"reason\":%ld,\"dred\":%d,"
+           "\"breadcrumbHr\":%ld,\"pageFaultHr\":%ld}\n",
+           static_cast<unsigned>(epoch), log.validation, log.liveAuditComplete, clean, log.errors,
+           log.warnings, log.liveLeaks, log.memoryBlocks, log.allocations, log.suppressedMessages,
+           log.presents, log.removedReason, log.dredCaptured,
+           log.dredAutoBreadcrumbsHr, log.dredPageFaultHr);
+    fflush(stdout);
+#endif
 }
 
 Result<void> Graphics::Resize(uint32_t width, uint32_t height) noexcept {

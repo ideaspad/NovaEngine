@@ -16,6 +16,11 @@ Result<void> D3D12Device::Open(D3D12Surface& surface, D3D12Diagnostics& diagnost
     m_initialized = r.IsOk();
     return r;
 }
+ShaderCacheIdentity D3D12Device::GetShaderCacheIdentity() const noexcept {
+    if (!m_impl || !m_initialized || IsLost() || !m_impl->cacheVendorId || !m_impl->cacheDeviceId)
+        return {};
+    return {m_impl->cacheVendorId, m_impl->cacheDeviceId, StringView(m_impl->cacheDriverVersion)};
+}
 D3D12Device::~D3D12Device() {
     if (!m_impl) {
         DestroyComputeCache();
@@ -27,6 +32,7 @@ D3D12Device::~D3D12Device() {
     EnqueueAllDeferredForTeardown();
     DestroyComputeCache();
     for (auto& f : p.frames) {
+        Drop(f.passList);
         Drop(f.list);
         Drop(f.allocator);
         Drop(f.views.heap);
@@ -47,6 +53,10 @@ D3D12Device::~D3D12Device() {
     Drop(p.dsv.heap);
     Drop(p.rtv.heap);
     Drop(p.queue);
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    Drop(p.timestampReadback);
+    Drop(p.timestampHeap);
+#endif
     Drop(p.fence);
     if (p.event)
         CloseHandle(p.event);
@@ -201,6 +211,8 @@ void D3D12Device::Impl::Audit() {
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     if (!info)
         return;
+    if (info->GetNumMessagesDiscardedByMessageCountLimit() != 0u)
+        ++log.errors;
     alignas(D3D12_MESSAGE) u8 stackMem[8192]{};
     const u64 count = info->GetNumStoredMessages();
     for (u64 i = 0; i < count; ++i) {
@@ -247,42 +259,65 @@ void D3D12Device::Impl::AuditLiveObjects() noexcept {
     if (!log.validation || !dev || !info)
         return;
     ID3D12DebugDevice* debugDev = nullptr;
-    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&debugDev))))
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&debugDev)))) {
+        ++log.errors;
         return;
-    info->ClearStoredMessages();
-    (void)debugDev->ReportLiveDeviceObjects(D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL);
+    }
+    // Drain any messages emitted while obtaining the debug interface as well.
+    Audit();
+    const HRESULT reported = debugDev->ReportLiveDeviceObjects(D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL);
     Drop(debugDev);
+    if (FAILED(reported) || info->GetNumMessagesDiscardedByMessageCountLimit() != 0u) {
+        ++log.errors;
+        return;
+    }
+    bool complete = true;
+    bool sawDevice = false;
     alignas(D3D12_MESSAGE) u8 stackMem[8192]{};
     const u64 count = info->GetNumStoredMessages();
     for (u64 i = 0; i < count; ++i) {
         SIZE_T bytes = 0;
-        if (FAILED(info->GetMessage(i, nullptr, &bytes)) || bytes == 0u)
+        if (FAILED(info->GetMessage(i, nullptr, &bytes)) || bytes == 0u) {
+            complete = false;
             continue;
+        }
         u8* dynamicMem = nullptr;
         D3D12_MESSAGE* msg = nullptr;
         if (bytes <= sizeof(stackMem)) {
             msg = reinterpret_cast<D3D12_MESSAGE*>(stackMem);
         } else {
             dynamicMem = static_cast<u8*>(owner.m_allocator.AllocateRaw(bytes, alignof(D3D12_MESSAGE)));
-            if (!dynamicMem)
+            if (!dynamicMem) {
+                complete = false;
                 continue;
+            }
             msg = reinterpret_cast<D3D12_MESSAGE*>(dynamicMem);
         }
         if (SUCCEEDED(info->GetMessage(i, msg, &bytes))) {
             // The device itself still holds refs (dev + info) while ReportLiveDeviceObjects runs;
             // any other live D3D12 child object indicates a real COM resource leak.
-            if (msg->ID != D3D12_MESSAGE_ID_LIVE_DEVICE &&
-                msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) {
+            if (msg->ID == D3D12_MESSAGE_ID_LIVE_DEVICE) {
+                sawDevice = true;
+            } else if (msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING ||
+                       msg->ID == D3D12_MESSAGE_ID_LIVE_SWAPCHAIN ||
+                       (msg->ID >= D3D12_MESSAGE_ID_LIVE_COMMANDQUEUE &&
+                        msg->ID <= D3D12_MESSAGE_ID_LIVE_COMMANDSIGNATURE) ||
+                       msg->ID == D3D12_MESSAGE_ID_LIVE_PIPELINELIBRARY) {
                 ++log.liveLeaks;
                 ++log.errors;
                 OutputDebugStringA(msg->pDescription);
                 fprintf(stderr, "D3D12_LIVE_LEAK[id=%d]: %s\n", static_cast<int>(msg->ID),
                         msg->pDescription);
             }
+        } else {
+            complete = false;
         }
         if (dynamicMem)
             owner.m_allocator.DeallocateRaw(dynamicMem, bytes, alignof(D3D12_MESSAGE));
     }
+    log.liveAuditComplete = complete && sawDevice;
+    if (!log.liveAuditComplete)
+        ++log.errors;
     info->ClearStoredMessages();
 #endif
 }
@@ -349,7 +384,6 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
             Drop(adapter);
             continue;
         }
-        Drop(adapter);
         D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
         D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_0};
         if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts)))) {
@@ -364,9 +398,26 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
                 owner.GetFormatCapabilities(Format::RGBA8Unorm).renderAttachment &&
                 owner.GetFormatCapabilities(Format::BGRA8Unorm).renderAttachment &&
                 owner.GetFormatCapabilities(Format::D32Float).renderAttachment &&
-                owner.GetFormatCapabilities(Format::D24UnormS8Uint).renderAttachment)
+                owner.GetFormatCapabilities(Format::D24UnormS8Uint).renderAttachment) {
+                // The selected adapter's UMD package version is stable across
+                // boots. Never fabricate a version from an adapter name or LUID.
+                LARGE_INTEGER version{};
+                if (desc.VendorId && desc.DeviceId &&
+                    adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version) == S_OK && version.QuadPart) {
+                    const u64 bits = static_cast<u64>(version.QuadPart);
+                    const int length = snprintf(cacheDriverVersion, sizeof(cacheDriverVersion), "%u.%u.%u.%u",
+                                                static_cast<u32>(bits >> 48u), static_cast<u32>(bits >> 32u) & 0xffffu,
+                                                static_cast<u32>(bits >> 16u) & 0xffffu, static_cast<u32>(bits) & 0xffffu);
+                    if (length > 0 && static_cast<size_t>(length) < sizeof(cacheDriverVersion)) {
+                        cacheVendorId = desc.VendorId;
+                        cacheDeviceId = desc.DeviceId;
+                    }
+                }
+                Drop(adapter);
                 break;
+            }
         }
+        Drop(adapter);
         Drop(dev);
     }
     if (!dev)
@@ -396,11 +447,21 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
     event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event)
         return Fail("fence event");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
+    // Tier 0 implements render passes in the D3D12 runtime. This clear
+    // needs no driver acceleration, UAV writes or simultaneous access.
+    const bool canClearWithPass =
+            SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))) &&
+            (options5.RenderPassesTier == D3D12_RENDER_PASS_TIER_0 ||
+             options5.RenderPassesTier == D3D12_RENDER_PASS_TIER_1 ||
+             options5.RenderPassesTier == D3D12_RENDER_PASS_TIER_2);
     for (u32 fi = 0; fi < kFrames; ++fi) {
         auto& f = frames[fi];
         hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocator));
         if (SUCCEEDED(hr))
             hr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, f.allocator, nullptr, IID_PPV_ARGS(&f.list));
+        if (SUCCEEDED(hr) && canClearWithPass)
+            (void)f.list->QueryInterface(IID_PPV_ARGS(&f.passList));
         if (SUCCEEDED(hr))
             hr = f.list->Close();
         if (SUCCEEDED(hr))
@@ -458,7 +519,7 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
 #if defined(NOVA_SHIPPING) && NOVA_SHIPPING
 #error This probe is restricted to the standalone D3D12 recovery test.
 #endif
-Result<void> D3D12Device::RemoveLocalTestDevice() {
+Result<void> D3D12Device::RemoveLocalTestDevice(bool injectShutdownWarning) {
     auto ready = EnsureOperational();
     if (ready.IsErr())
         return ready;
@@ -475,6 +536,12 @@ Result<void> D3D12Device::RemoveLocalTestDevice() {
     const HRESULT hr = p.dev->QueryInterface(IID_PPV_ARGS(&local));
     if (FAILED(hr))
         return Fail("ID3D12Device5 unavailable", ErrorCode::UnsupportedPlatform, static_cast<u32>(hr));
+    if (injectShutdownWarning &&
+        (!p.info || FAILED(p.info->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_WARNING,
+                                                        "N02 retired generation warning")))) {
+        Drop(local);
+        return Fail("expected validation info queue for shutdown negative control");
+    }
     // Let the ordinary Poll path observe fence completion. Never mark loss on the test's behalf.
     local->RemoveDevice();
     Drop(local);
@@ -611,7 +678,8 @@ void D3D12Device::OnBackendDestroy(ResourceKind kind, u64 raw, u64) noexcept {
     if (auto* n = m_impl->Find(kind, raw))
         m_impl->Release(*n);
 }
-Result<void> D3D12Device::Impl::Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3D12_HEAP_FLAGS flags) {
+Result<void> D3D12Device::Impl::Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3D12_HEAP_FLAGS flags,
+                                         const TextureDesc* texture) {
     const auto size = dev->GetResourceAllocationInfo(0, 1, &desc);
     if (size.SizeInBytes == UINT64_MAX || size.Alignment != kGranule)
         return Fail("unsupported allocation");
@@ -657,12 +725,13 @@ Result<void> D3D12Device::Impl::Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3
     D3D12_CLEAR_VALUE clearVal{};
     const D3D12_CLEAR_VALUE* pClear = nullptr;
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+        if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && texture && texture->hasOptimizedClearColor) {
             clearVal.Format = desc.Format;
-            clearVal.Color[0] = 0.0f;
-            clearVal.Color[1] = 0.0f;
-            clearVal.Color[2] = 0.0f;
-            clearVal.Color[3] = 1.0f;
+            const auto& color = texture->optimizedClearColor;
+            clearVal.Color[0] = color.r;
+            clearVal.Color[1] = color.g;
+            clearVal.Color[2] = color.b;
+            clearVal.Color[3] = color.a;
             pClear = &clearVal;
         } else if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
             clearVal.Format = desc.Format;
@@ -697,13 +766,11 @@ Result<BufferHandle> D3D12Device::CreateBuffer(const BufferDesc& d) {
             auto r = m_impl->Allocate(*n, bufDesc, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
             if (r.IsOk())
                 return h;
-            m_impl->Release(*n);
-            (void)DestroyBuffer(h.Value());
+            DiscardUnpublished(h.Value());
             return Result<BufferHandle>::Failure(r.GetError());
         }
-        m_impl->Release(*n);
     }
-    (void)DestroyBuffer(h.Value());
+    DiscardUnpublished(h.Value());
     return Fail<BufferHandle>("buffer storage unavailable", ErrorCode::OutOfMemory);
 }
 Result<void> D3D12Device::WriteBuffer(BufferHandle h, u64 offset, Span<const u8> bytes) {
@@ -747,7 +814,7 @@ Result<TextureHandle> D3D12Device::CreateTexture(const TextureDesc& d) {
         return h;
     auto* n = m_impl->Find(ResourceKind::Texture, h.Value().value, true);
     if (!n) {
-        (void)DestroyTexture(h.Value());
+        DiscardUnpublished(h.Value());
         return Fail<TextureHandle>("texture budget", ErrorCode::OutOfCapacity);
     }
     auto& p = *m_impl;
@@ -763,17 +830,20 @@ Result<TextureHandle> D3D12Device::CreateTexture(const TextureDesc& d) {
         desc.DepthOrArraySize = desc.MipLevels = 1;
         desc.Format = NativeFormat(d.format);
         desc.SampleDesc.Count = 1;
-        if (HasUsage(d.usage, TextureUsage::ColorAttachment))
+        if (HasUsage(d.usage, TextureUsage::ColorAttachment)) {
             desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if (!d.hasOptimizedClearColor)
+                n->dynamicClearFormat = desc.Format;
+        }
         if (HasUsage(d.usage, TextureUsage::DepthStencilAttachment))
             desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         r = p.Allocate(*n, desc,
                        desc.Flags ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
-                                  : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES);
+                                  : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                       &d);
     }
     if (r.IsErr()) {
-        p.Release(*n);
-        (void)DestroyTexture(h.Value());
+        DiscardUnpublished(h.Value());
         return Result<TextureHandle>::Failure(r.GetError());
     }
     const auto slot = static_cast<u32>(n - p.objects);

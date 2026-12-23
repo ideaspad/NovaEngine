@@ -118,6 +118,7 @@ public:
     }
 
 private:
+    friend class SceneWorld;
     // Top 2 bits of m_sparse[idx] encode O(1) deferred-edit presence state while borrowed.
     // Lower 30 bits store the dense row index (or kInvalidRow), easily exceeding kWorldEntityCapacityLimit.
     static constexpr uint32_t kRowMask = 0x3FFFFFFFu;

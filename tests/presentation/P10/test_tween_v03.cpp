@@ -396,6 +396,24 @@ void TestV03TimeDomains() {
     CHECK(sink.CountTag(kUiComplete) == 1);
     CHECK(engine.Stats().liveRoots == 0);
 
+    // Even a double subtraction can erase a small but representable endpoint.
+    TweenPlan scaled(alloc.Context());
+    TweenPlanBuilder linear(alloc.Context(), TimeDomain::WorldVisual, LoopMode::Once, 1);
+    CHECK(linear.Append(TweenSegmentSpec::FromTo(worldProp, PropertyValue::Scalar(0x1p100f),
+                                                  PropertyValue::Scalar(1.0f), MillisecondsToNs(20),
+                                                  EaseType::Linear)).IsOk());
+    CHECK(linear.Seal(limits, scaled).IsOk());
+    CHECK(engine.Submit(scaled, {}).IsOk());
+    clk.updateSequence = 5;
+    clk.visualDtNs = 0;
+    CHECK(engine.Step(clk, bridge, &sink).error.IsOk());
+    CHECK(bridge.FindSlot(100, 1, 1)->composedValue.c[0] == 0x1p100f);
+    clk.updateSequence = 6;
+    clk.visualDtNs = MillisecondsToNs(20);
+    CHECK(engine.Step(clk, bridge, &sink).error.IsOk());
+    CHECK(bridge.FindSlot(100, 1, 1)->composedValue.c[0] == 1.0f);
+    CHECK(engine.Stats().liveRoots == 0);
+
     // Verify P05 WorldTimeObservation integer time-unit alignment (1,440,000,000 units/s -> exact ns).
     StepClock p05Clk{};
     CHECK(StepClock::FromP05Observation(1, 1, 99, 40 * INT64_C(1440000), 60 * INT64_C(1440000), true, false, false,

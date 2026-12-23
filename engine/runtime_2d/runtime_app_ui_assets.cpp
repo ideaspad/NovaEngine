@@ -1,4 +1,5 @@
 #include "runtime_app_internal.hpp"
+#include "presentation/ui_slot/live_ui_slot.hpp"
 
 #include "core/pipeline_cache.hpp"
 #include "shader/shader_package.hpp"
@@ -154,16 +155,6 @@ Result<void> Runtime2DAppImpl::RegisterLocaleCsvInternal(StringView localeTag, S
         if (addNode.IsErr() && addNode.Code() != ErrorCode::AlreadyExists &&
             addNode.Code() != ErrorCode::DuplicateKey) {
             return addNode;
-        }
-        // Automatically attach fallback edge to the first registered locale (typically en-US) when distinct.
-        if (!registeredLocales.IsEmpty()) {
-            const StringView rootLoc(registeredLocales.Data()[0].localeTag);
-            if (rootLoc != localeTag) {
-                auto edge = loc->AddFallbackEdge(localeTag, rootLoc);
-                if (edge.IsErr() && edge.Code() != ErrorCode::AlreadyExists && edge.Code() != ErrorCode::DuplicateKey) {
-                    return edge;
-                }
-            }
         }
     }
     if (!csvUtf8.IsEmpty()) {
@@ -355,11 +346,14 @@ Result<void> Runtime2DApp::LoadExternalSpriteTexture(const char* pngPath) noexce
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 37u));
     }
     Result<void> r = m_impl->renderer.LoadExternalSpriteTexture(pngPath);
+    if (r.Code() == ErrorCode::OutOfMemory) {
+        RequestAssetTrim(UINT64_MAX);
+    }
     if (r.IsErr()) {
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Texture"), StringView("rt.tex_load_failed"),
                          r.GetError().message, r.GetError().code);
     } else {
-        m_impl->RefreshLoadedVfxOutputHandles();
+        m_impl->RefreshVfxSpriteAtlas();
         m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Texture"), StringView("rt.tex_loaded"),
                          pngPath != nullptr ? StringView(pngPath) : StringView(""));
     }
@@ -371,11 +365,14 @@ Result<void> Runtime2DApp::LoadExternalSpriteTextureFromPngBytes(Span<const uint
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 38u));
     }
     Result<void> r = m_impl->renderer.LoadExternalSpriteTextureFromPngBytes(pngBytes);
+    if (r.Code() == ErrorCode::OutOfMemory) {
+        RequestAssetTrim(UINT64_MAX);
+    }
     if (r.IsErr()) {
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Texture"), StringView("rt.tex_load_failed"),
                          r.GetError().message, r.GetError().code);
     } else {
-        m_impl->RefreshLoadedVfxOutputHandles();
+        m_impl->RefreshVfxSpriteAtlas();
         m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Texture"), StringView("rt.tex_loaded"),
                          StringView("memory_png"));
     }
@@ -388,49 +385,18 @@ Result<void> Runtime2DApp::LoadExternalSpriteTextureRGBA8(uint32_t width, uint32
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
     }
     Result<void> r = m_impl->renderer.LoadExternalSpriteTextureRGBA8(width, height, rgbaPixels);
+    if (r.Code() == ErrorCode::OutOfMemory) {
+        RequestAssetTrim(rgbaPixels.Size());
+    }
     if (r.IsErr()) {
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Texture"), StringView("rt.tex_load_failed"),
                          r.GetError().message, r.GetError().code);
     } else {
-        m_impl->RefreshLoadedVfxOutputHandles();
+        m_impl->RefreshVfxSpriteAtlas();
         m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Texture"), StringView("rt.tex_loaded"),
                          StringView("rgba8"));
     }
     return r;
-}
-
-Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_t width, uint32_t height,
-                                                       Span<const uint8_t> rgbaPixels, bool premultiplied) noexcept {
-    if (!IsInitialized()) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
-    }
-    Result<void> r = m_impl->renderer.RegisterProjectTextureRGBA8(assetId, width, height, rgbaPixels, premultiplied);
-    if (r.IsOk() && m_impl->livePresentation.bundle) {
-        const rhi::TextureHandle h = m_impl->renderer.ResolveProjectTexture(assetId);
-        if (h.IsValid()) {
-            nova::presentation::sprites::StandaloneTextureDesc desc{};
-            desc.textureGuid = assetId;
-            desc.variant = 0u;
-            desc.width = width;
-            desc.height = height;
-            desc.texture = h;
-            desc.contentVersion = 1u;
-            desc.deviceEpoch = m_impl->livePresentation.bundle->spriteCache.CurrentDeviceEpoch();
-            desc.premultiplied = premultiplied;
-            (void)m_impl->livePresentation.bundle->spriteCache.RegisterStandaloneTexture(desc);
-        }
-    }
-    return r;
-}
-
-Result<void> Runtime2DApp::UnregisterProjectTexture(uint64_t assetId) noexcept {
-    if (!IsInitialized()) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
-    }
-    if (m_impl->livePresentation.bundle) {
-        (void)m_impl->livePresentation.bundle->spriteCache.UnregisterStandaloneTexture(assetId, 0u);
-    }
-    return m_impl->renderer.UnregisterProjectTexture(assetId);
 }
 
 void Runtime2DApp::InvalidateExternalTextureViews() noexcept {
@@ -449,11 +415,14 @@ Result<void> Runtime2DApp::LoadCookedSpriteBundle(StringView manifestJson, uint6
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
     }
     Result<void> r = m_impl->renderer.LoadCookedSpriteBundle(manifestJson, rootGuid, blobs);
+    if (r.Code() == ErrorCode::OutOfMemory) {
+        RequestAssetTrim(UINT64_MAX);
+    }
     if (r.IsErr()) {
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Asset"), StringView("rt.cooked_load_failed"),
                          r.GetError().message, r.GetError().code);
     } else {
-        m_impl->RefreshLoadedVfxOutputHandles();
+        m_impl->RefreshVfxSpriteAtlas();
         m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Asset"), StringView("rt.cooked_loaded"),
                          StringView("cooked_bundle"));
     }
@@ -466,7 +435,11 @@ Result<StagedSpriteUploadTicket> Runtime2DApp::StageExternalSpriteUploadRGBA8(
         return Result<StagedSpriteUploadTicket>::Failure(
             MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
     }
-    return m_impl->renderer.StageExternalSpriteUploadRGBA8(width, height, rgbaPixels);
+    auto result = m_impl->renderer.StageExternalSpriteUploadRGBA8(width, height, rgbaPixels);
+    if (result.Code() == ErrorCode::OutOfMemory) {
+        RequestAssetTrim(rgbaPixels.Size());
+    }
+    return result;
 }
 
 Result<void> Runtime2DApp::FinishStagedSpriteUpload(StagedSpriteUploadTicket ticket) noexcept {
@@ -474,8 +447,11 @@ Result<void> Runtime2DApp::FinishStagedSpriteUpload(StagedSpriteUploadTicket tic
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
     }
     Result<void> r = m_impl->renderer.FinishStagedSpriteUpload(ticket);
+    if (r.Code() == ErrorCode::OutOfMemory) {
+        RequestAssetTrim(UINT64_MAX);
+    }
     if (r.IsOk()) {
-        m_impl->RefreshLoadedVfxOutputHandles();
+        m_impl->RefreshVfxSpriteAtlas();
     }
     return r;
 }
@@ -490,6 +466,16 @@ void Runtime2DApp::ReleaseSpriteReaderLease() noexcept {
     if (IsInitialized()) {
         m_impl->renderer.ReleaseSpriteReaderLease();
     }
+}
+
+void Runtime2DApp::RequestAssetTrim(uint64_t targetBytes) noexcept {
+    if (IsInitialized() && targetBytes > m_impl->assetTrim.pendingBytes) {
+        m_impl->assetTrim.pendingBytes = targetBytes;
+    }
+}
+
+AssetTrimReport Runtime2DApp::AssetTrimStatus() const noexcept {
+    return IsInitialized() ? m_impl->assetTrim : AssetTrimReport{};
 }
 
 void Runtime2DApp::ReclaimRetiredTextures() noexcept {
@@ -508,17 +494,17 @@ Result<void> Runtime2DApp::LoadShaderWarmupManifest(StringView manifestJson, Spa
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 40u));
     }
+    if (m_impl->livePresentation.bundle) {
+        auto bound = presentation::BindAppMaterialRegistryPair(
+            m_impl, &m_impl->renderer, m_impl->livePresentation.bundle->materialRegistry);
+        if (!bound) return bound;
+    }
     Result<void> r = m_impl->renderer.LoadShaderWarmupManifest(manifestJson, requiredVariantKeys, projectBundleBytes,
                                                                rejectStaleDiskCache);
     if (r.IsErr()) {
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Shader"), StringView("rt.warmup_rejected"),
                          r.GetError().message, r.GetError().code);
     } else {
-        if (m_impl->livePresentation.bundle && m_impl->livePresentation.bundle->materialRegistry.IsInitialized()) {
-            (void)presentation::BindAppMaterialRegistry(m_impl, &m_impl->livePresentation.bundle->materialRegistry);
-            (void)presentation::BindAppMaterialRegistry(&m_impl->renderer,
-                                                        &m_impl->livePresentation.bundle->materialRegistry);
-        }
         m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Shader"), StringView("rt.warmup_loaded"),
                          StringView("warmup_manifest"));
     }
@@ -535,10 +521,8 @@ Result<void> Runtime2DApp::LoadVfxEmitterJson(StringView emitterJsonUtf8) noexce
     }
     vfx::VfxLoadOptions opts{};
     opts.tier = vfx::VfxQualityTier::High;
-    opts.resolver.userData = &m_impl->renderer;
-    opts.resolver.resolveTexture = &ResolveRuntimeVfxTexture;
-    opts.resolver.resolveSampler = &ResolveRuntimeVfxSampler;
-    opts.resolver.resolvePipeline = &ResolveRuntimeVfxPipeline;
+    opts.builtinCanvas = true;
+    // Compile logical resource keys. Only the prepared output set owns device handles.
 
     Result<vfx::LoadedEmitterAsset> parsed = vfx::LoadEmitterFromJson(emitterJsonUtf8, opts);
     if (parsed.IsErr()) {
@@ -546,37 +530,25 @@ Result<void> Runtime2DApp::LoadVfxEmitterJson(StringView emitterJsonUtf8) noexce
                          parsed.GetError().message, parsed.GetError().code);
         return parsed.GetError();
     }
-    if (m_impl->vfxHandle.IsValid() && m_impl->vfxSystem.IsAlive(m_impl->vfxHandle)) {
-        Result<vfx::EffectInstanceHandle> rep =
-            m_impl->vfxSystem.ReplaceEmitter(m_impl->vfxHandle, parsed.Value().compiled);
-        if (rep.IsErr()) {
-            m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Vfx"), StringView("rt.vfx_replace_failed"),
-                             rep.GetError().message, rep.GetError().code);
-            return rep.GetError();
-        }
-        m_impl->loadedVfxEmitter = parsed.Value();
-        m_impl->hasLoadedVfxEmitter = true;
-        m_impl->hasLoadedVfxEffect = false;
-        m_impl->loadedVfxEffect = vfx::LoadedEffectAsset{};
-        m_impl->vfxHandle = rep.Value();
-        m_impl->vfxQuadOut.Reset();
-        m_impl->vfxTrailOut.Reset();
-        m_impl->meta.vfxStepCount = 0u;
-        (void)m_impl->StageAndCommitVfxOutputSet(++m_impl->vfxOutputGeneration, false);
-    } else {
-        const Vec2 vfxAnchor = m_impl->ResolveVfxAnchorForMeta(m_impl->meta);
-        vfx::EffectInstanceHandle candidateVfx{};
-        Result<void> r = m_impl->SpawnCandidateVfx(m_impl->activeWorldKey, vfxAnchor.x, vfxAnchor.y, candidateVfx,
-                                                   &parsed.Value().compiled);
-        if (r.IsErr()) {
-            return r;
-        }
-        m_impl->loadedVfxEmitter = parsed.Value();
-        m_impl->hasLoadedVfxEmitter = true;
-        m_impl->hasLoadedVfxEffect = false;
-        m_impl->loadedVfxEffect = vfx::LoadedEffectAsset{};
-        m_impl->CommitCandidateVfx(m_impl->activeWorldKey, candidateVfx, 0u);
+    const Vec2 vfxAnchor = m_impl->ResolveVfxAnchorForMeta(m_impl->meta);
+    uint32_t candidateVfx = 0u;
+    auto prepared = m_impl->SpawnCandidateVfx(m_impl->activeWorldKey, vfxAnchor.x, vfxAnchor.y, candidateVfx,
+                                               &parsed.Value().compiled);
+    if (prepared.IsErr()) return prepared;
+    VfxOutputResourceSet outputs;
+    prepared = m_impl->PrepareVfxOutputSet(outputs, candidateVfx, nullptr, &parsed.Value());
+    if (prepared.IsErr()) {
+        m_impl->CancelCandidateVfx(candidateVfx);
+        m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Vfx"), StringView("rt.vfx_replace_failed"),
+                         prepared.GetError().message, prepared.Code());
+        return prepared;
     }
+
+    m_impl->loadedVfxEmitter = parsed.Value();
+    m_impl->hasLoadedVfxEmitter = true;
+    m_impl->hasLoadedVfxEffect = false;
+    m_impl->loadedVfxEffect = vfx::LoadedEffectAsset{};
+    m_impl->CommitCandidateVfx(m_impl->activeWorldKey, candidateVfx, 0u, std::move(outputs));
     (void)m_impl->RecomputeCanonicalHash();
     m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Vfx"), StringView("rt.vfx_json_loaded"),
                      m_impl->loadedVfxEmitter.name.View());
@@ -592,10 +564,8 @@ Result<void> Runtime2DApp::LoadVfxEffectJson(StringView effectJsonUtf8, uint32_t
     }
     vfx::VfxLoadOptions opts{};
     opts.tier = static_cast<vfx::VfxQualityTier>(qualityTier);
-    opts.resolver.userData = &m_impl->renderer;
-    opts.resolver.resolveTexture = &ResolveRuntimeVfxTexture;
-    opts.resolver.resolveSampler = &ResolveRuntimeVfxSampler;
-    opts.resolver.resolvePipeline = &ResolveRuntimeVfxPipeline;
+    opts.builtinCanvas = true;
+    // Compile logical resource keys. Only the prepared output set owns device handles.
 
     Result<vfx::LoadedEffectAsset> parsed = vfx::LoadEffectFromJson(effectJsonUtf8, m_impl->allocator, opts);
     if (parsed.IsErr()) {
@@ -606,19 +576,26 @@ Result<void> Runtime2DApp::LoadVfxEffectJson(StringView effectJsonUtf8, uint32_t
 
     const Vec2 vfxAnchor = m_impl->ResolveVfxAnchorForMeta(m_impl->meta);
     const uint64_t worldKey = m_impl->activeWorldKey != 0u ? m_impl->activeWorldKey : 1u;
-    Result<vfx::EffectInstanceHandle> spawned =
-        m_impl->vfxSystem.SpawnEffect(parsed.Value().Compiled(), worldKey, vfx::Vec3(vfxAnchor.x, vfxAnchor.y, 0.0f));
+    Result<uint32_t> spawned =
+        m_impl->vfxSystem.PrepareSpawnEffect(parsed.Value().Compiled(), worldKey, vfx::Vec3(vfxAnchor.x, vfxAnchor.y, 0.0f));
     if (spawned.IsErr()) {
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Vfx"), StringView("rt.vfx_effect_spawn_failed"),
                          spawned.GetError().message, spawned.GetError().code);
         return spawned.GetError();
     }
 
+    VfxOutputResourceSet outputs;
+    auto candidateVfx = spawned.Value();
+    auto prepared = m_impl->PrepareVfxOutputSet(outputs, candidateVfx, &parsed.Value(), nullptr);
+    if (prepared.IsErr()) {
+        m_impl->CancelCandidateVfx(candidateVfx);
+        return prepared;
+    }
     m_impl->loadedVfxEffect = std::move(parsed.Value());
     m_impl->hasLoadedVfxEffect = true;
     m_impl->hasLoadedVfxEmitter = false;
     m_impl->loadedVfxEmitter = vfx::LoadedEmitterAsset{};
-    m_impl->CommitCandidateVfx(worldKey, spawned.Value(), 0u);
+    m_impl->CommitCandidateVfx(worldKey, candidateVfx, 0u, std::move(outputs));
     (void)m_impl->RecomputeCanonicalHash();
     m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Vfx"), StringView("rt.vfx_effect_json_loaded"),
                      m_impl->loadedVfxEffect.Name());
@@ -895,10 +872,13 @@ void OnRendererShutdownStatic(void* userData) noexcept {
     }
 }
 
-[[nodiscard]] rhi::TextureHandle CreateOffscreenBackingTexture(rhi::IDevice* device, AllocatorContext allocator,
-                                                               uint32_t width, uint32_t height) noexcept {
+[[nodiscard]] Result<rhi::TextureHandle> CreateOffscreenBackingTexture(rhi::IDevice* device, AllocatorContext allocator,
+                                                               uint32_t width, uint32_t height,
+                                                               rhi::SubmissionToken& initialClear, rhi::TextureHandle reuse,
+                                                               rhi::TextureHandle& unpublished) noexcept {
+    initialClear = {};
     if (device == nullptr || device->IsLost() || width == 0u || height == 0u) {
-        return rhi::TextureHandle{};
+        return MakeRuntimeError(ErrorCode::DeviceLost, "offscreen device unavailable", 118u);
     }
     rhi::TextureDesc td{};
     td.label = StringView("nova.presentation.offscreen");
@@ -909,11 +889,14 @@ void OnRendererShutdownStatic(void* userData) noexcept {
     td.arrayLayers = 1u;
     td.sampleCount = 1u;
     td.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc;
-    const Result<rhi::TextureHandle> created = device->CreateTexture(td);
+    const auto created = reuse.IsValid() ? Result<rhi::TextureHandle>::Success(reuse) : device->CreateTexture(td);
     if (created.IsErr()) {
-        return rhi::TextureHandle{};
+        return created.GetError();
     }
     const rhi::TextureHandle tex = created.Value();
+    // The coordinator already tracks reused parents. A fresh one must
+    // survive every early exit until either publication or RHI reclamation.
+    if (!reuse.IsValid()) unpublished = tex;
 
     // Perform an initial clear render pass so RHI ground-truth subresource validity (TD-015)
     // is established before any <nova-view> Sample pass reads this RenderTexture.
@@ -921,8 +904,8 @@ void OnRendererShutdownStatic(void* userData) noexcept {
     tvd.label = StringView("nova.presentation.offscreen.init_view");
     Result<rhi::TextureViewHandle> viewRes = device->CreateTextureView(tex, tvd);
     if (viewRes.IsErr()) {
-        (void)device->DestroyTexture(tex);
-        return rhi::TextureHandle{};
+        (void)device->RetireOffscreenTexture(tex);
+        return viewRes.GetError();
     }
     rhi::RenderPassColorAttachment colorAtt{};
     colorAtt.view = viewRes.Value();
@@ -950,16 +933,19 @@ void OnRendererShutdownStatic(void* userData) noexcept {
             if (sub.IsErr()) {
                 passStep = sub.GetError();
             } else {
+                initialClear = sub.Value();
                 passStep = device->WaitIdle();
             }
         }
     } else {
         enc.Abort();
     }
-    (void)device->DestroyTextureView(viewRes.Value());
+    // This temporary attachment view belongs exclusively to the initial clear.
+    // Transfer it with its parent if even the view deletion cannot be queued.
+    if (passStep.IsOk()) passStep = device->DestroyTextureView(viewRes.Value());
     if (passStep.IsErr()) {
-        (void)device->DestroyTexture(tex);
-        return rhi::TextureHandle{};
+        (void)device->RetireOffscreenTexture(tex, viewRes.Value());
+        return passStep.GetError();
     }
     return tex;
 }
@@ -1290,15 +1276,6 @@ struct ValidationHookAdapterState {
     return hooks;
 }
 
-[[nodiscard]] bool SameProfileConfig(const presentation::PresentationProfileConfig& a,
-                                     const presentation::PresentationProfileConfig& b) noexcept {
-    return a.explicitEmptyCatalog == b.explicitEmptyCatalog && a.enableSpine == b.enableSpine &&
-           a.enableCompute == b.enableCompute && a.shippingProfile == b.shippingProfile &&
-           a.expectedApiSchemaSha256 == b.expectedApiSchemaSha256 &&
-           a.expectedShaderPackageSha256 == b.expectedShaderPackageSha256 &&
-           a.expectedOpTableSha256 == b.expectedOpTableSha256;
-}
-
 } // namespace
 
 namespace internal {
@@ -1397,7 +1374,7 @@ LivePresentationRuntime::~LivePresentationRuntime() noexcept {
             bundle->novaViewRegistered = false;
         }
 #endif
-        bundle->tweenEngine.Shutdown();
+        bundle->tweenEngine.Reset();
         bundle->assemblySession.Shutdown();
         bundle->catalogMount.Reset();
         bundle.Reset();
@@ -1429,12 +1406,8 @@ namespace {
     libCfg.graphicsProfile = st.manifest.Profile().graphicsProfile;
     libCfg.missingPolicy = shader::MissingVariantPolicy::StrictFail;
     libCfg.verifyPayloadDigestOnLoad = true;
-    libCfg.diskCacheIdentity.gpuVendorId = 0x4E56u;
-    libCfg.diskCacheIdentity.deviceId = 0x2204u;
-    libCfg.diskCacheIdentity.driverVersion = StringView("1.0.0");
-    libCfg.diskCacheIdentity.backendType = pkgBackend;
-    libCfg.diskCacheIdentity.engineCacheVersion = 1u;
-    libCfg.diskCacheIdentity.buildId = StringView(impl.buildIdStorage);
+    libCfg.diskCacheIdentity =
+        shader::DeviceDiskCacheIdentity(*targetDevice, pkgBackend, StringView(impl.buildIdStorage));
 
     Result<void> step = st.shaderLibrary.Initialize(st.allocator, *targetDevice, libCfg);
     if (step.IsErr()) {
@@ -1554,7 +1527,17 @@ namespace {
     return Result<void>::Success();
 }
 
+bool IsProjectMaterialSlot(const internal::LivePresentationBundle& b, uint32_t id) noexcept {
+    if (b.projectMaterialState) {
+        for (const auto& slot : b.projectMaterialState->managedSlots.AsSpan()) {
+            if (slot.materialSlotId == id) return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] Result<internal::ProjectMaterialRuntimeState*> StageCandidateProjectMaterials(
+    const internal::LivePresentationBundle& activeBundle, presentation::MaterialPipelineRegistry& registry,
     Runtime2DAppImpl& impl, Span<const uint8_t> shaderManifestV2Bytes, Span<const uint8_t> singleShaderBundleBytes,
     Span<const PresentationNamedShaderBundle> shaderBundles, Span<const ProjectMaterialMountSpec> explicitMaterials,
     bool autoDiscoverAll, StringView activeSceneId) noexcept {
@@ -1568,6 +1551,9 @@ namespace {
             MakeRuntimeError(ErrorCode::InvalidArgument, "invalid shaderManifestV2 bytes", 140u));
     }
 
+    if (!singleShaderBundleBytes.IsEmpty() && !shaderBundles.IsEmpty()) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "ambiguous project shader bundle inputs", 141u);
+    }
     void* raw = impl.renderAllocator.AllocateRaw(sizeof(internal::ProjectMaterialRuntimeState),
                                                  alignof(internal::ProjectMaterialRuntimeState));
     if (raw == nullptr) {
@@ -1598,6 +1584,11 @@ namespace {
                 nb.bytes.Size() > shader::kMaxBundleBytes) {
                 return failCandidate(
                     MakeRuntimeError(ErrorCode::InvalidArgument, "invalid named NVSH shader bundle", 141u));
+            }
+            for (const auto& prior : candidate->retainedBundles.AsSpan()) {
+                if (prior.path.View() == nb.bundlePath) {
+                    return failCandidate(MakeRuntimeError(ErrorCode::DuplicateKey, "duplicate NVSH bundle path", 141u));
+                }
             }
             internal::RetainedShaderBundle rec(impl.renderAllocator);
             if (!rec.path.TryAssign(nb.bundlePath) || !rec.bytes.Reserve(nb.bytes.Size())) {
@@ -1924,57 +1915,60 @@ namespace {
         }
     }
 
+    // Candidate GPU pipelines exist. All fallible index changes must finish
+    // before the catalog or any old pipeline is published or retired.
+    auto copied = registry.StageFrom(activeBundle.materialRegistry);
+    if (!copied) return failCandidate(copied.GetError());
+    if (activeBundle.projectMaterialState) {
+        for (const auto& old : activeBundle.projectMaterialState->managedSlots.AsSpan()) {
+            auto removed = registry.Unregister(old.materialSlotId);
+            if (!removed) return failCandidate(removed.GetError());
+        }
+    }
+    const uint32_t devGen = impl.renderer.DeviceGeneration();
+    const uint32_t devEpoch = impl.device != nullptr ? static_cast<uint32_t>(impl.device->GetEpoch()) : 0u;
+    for (size_t i = 0u; i < candidate->managedSlots.Size(); ++i) {
+        const internal::ManagedProjectMaterialSlot& s = candidate->managedSlots.Data()[i];
+        presentation::MaterialPipelineDesc desc{};
+        desc.materialSlotId = s.materialSlotId;
+        desc.deviceGeneration = devGen;
+        desc.deviceEpoch = devEpoch;
+        desc.pipeline = s.pipeline;
+        desc.blendMode = s.blendMode;
+        desc.isMesh = s.isMesh;
+        desc.vsLayoutSha256 = s.vsLayoutSha256;
+        desc.fsLayoutSha256 = s.fsLayoutSha256;
+        desc.materialLayoutSha256 = s.materialLayoutSha256;
+        desc.vertexLayoutSha256 = s.vertexLayoutSha256;
+        desc.materialId = s.MaterialId();
+        desc.passId = s.PassId();
+        desc.constantBytes = s.Constants();
+
+        presentation::ExpectedMaterialLayout expected{};
+        expected.vsLayoutSha256 = s.vsLayoutSha256;
+        expected.fsLayoutSha256 = s.fsLayoutSha256;
+        expected.materialLayoutSha256 = s.materialLayoutSha256;
+        expected.vertexLayoutSha256 = s.vertexLayoutSha256;
+        expected.checkVertexLayout = s.checkVertexLayout;
+        if (registry.Find(desc.materialSlotId)) {
+            return failCandidate(MakeRuntimeError(
+                ErrorCode::DuplicateKey, "slot owned by manual material", desc.materialSlotId));
+        }
+        auto inserted = registry.RegisterOrUpdate(desc, &expected);
+        if (!inserted) return failCandidate(inserted.GetError());
+    }
     return Result<internal::ProjectMaterialRuntimeState*>::Success(candidate);
 }
 
 void CommitCandidateProjectMaterials(Runtime2DAppImpl& impl, internal::LivePresentationBundle& b,
-                                     internal::ProjectMaterialRuntimeState*& candidate) noexcept {
-    // Unregister previously auto-managed slots before registering the new candidate set.
-    if (b.projectMaterialState != nullptr) {
-        for (size_t i = 0u; i < b.projectMaterialState->managedSlots.Size(); ++i) {
-            (void)b.materialRegistry.Unregister(b.projectMaterialState->managedSlots.Data()[i].materialSlotId);
-        }
-        internal::DestroyProjectMaterialRuntimeState(
-            b.projectMaterialState, impl.device != nullptr && !impl.device->IsLost());
-    }
-
-    const uint32_t devGen = impl.renderer.DeviceGeneration();
-    const uint32_t devEpoch = impl.device != nullptr ? static_cast<uint32_t>(impl.device->GetEpoch()) : 0u;
-    if (candidate != nullptr) {
-        for (size_t i = 0u; i < candidate->managedSlots.Size(); ++i) {
-            const internal::ManagedProjectMaterialSlot& s = candidate->managedSlots.Data()[i];
-            presentation::MaterialPipelineDesc desc{};
-            desc.materialSlotId = s.materialSlotId;
-            desc.deviceGeneration = devGen;
-            desc.deviceEpoch = devEpoch;
-            desc.pipeline = s.pipeline;
-            desc.blendMode = s.blendMode;
-            desc.isMesh = s.isMesh;
-            desc.vsLayoutSha256 = s.vsLayoutSha256;
-            desc.fsLayoutSha256 = s.fsLayoutSha256;
-            desc.materialLayoutSha256 = s.materialLayoutSha256;
-            desc.vertexLayoutSha256 = s.vertexLayoutSha256;
-            desc.materialId = s.MaterialId();
-            desc.passId = s.PassId();
-            desc.constantBytes = s.Constants();
-
-            presentation::ExpectedMaterialLayout expected{};
-            expected.vsLayoutSha256 = s.vsLayoutSha256;
-            expected.fsLayoutSha256 = s.fsLayoutSha256;
-            expected.materialLayoutSha256 = s.materialLayoutSha256;
-            expected.vertexLayoutSha256 = s.vertexLayoutSha256;
-            expected.checkVertexLayout = s.checkVertexLayout;
-            (void)b.materialRegistry.RegisterOrUpdate(desc, &expected);
-        }
-        b.autoManagedMaterialCount = static_cast<uint32_t>(candidate->managedSlots.Size());
-        b.projectMaterialState = candidate;
-        candidate = nullptr;
-    } else {
-        b.autoManagedMaterialCount = 0u;
-    }
-
-    (void)presentation::BindAppMaterialRegistry(&impl, &b.materialRegistry);
-    (void)presentation::BindAppMaterialRegistry(&impl.renderer, &b.materialRegistry);
+                                     internal::ProjectMaterialRuntimeState*& candidate,
+                                     presentation::MaterialPipelineRegistry&& registry) noexcept {
+    auto* retired = b.projectMaterialState;
+    b.materialRegistry.CommitStaged(std::move(registry));
+    b.autoManagedMaterialCount = static_cast<uint32_t>(candidate->managedSlots.Size());
+    b.projectMaterialState = candidate;
+    candidate = nullptr;
+    internal::DestroyProjectMaterialRuntimeState(retired, impl.device != nullptr && !impl.device->IsLost());
 }
 
 } // namespace
@@ -2006,7 +2000,9 @@ void Runtime2DAppImpl::RegisterPresentationHost() noexcept {
     cbs.onDeviceLost = &OnRendererDeviceLostStatic;
     cbs.onDeviceRebound = &OnRendererDeviceReboundStatic;
     cbs.onShutdown = &OnRendererShutdownStatic;
-    (void)presentation::SetAppLifecycleCallbacks(key, cbs);
+    if (livePresentation.hostRegistered && !presentation::SetAppLifecycleCallbacks(key, cbs)) {
+        UnregisterPresentationHost();
+    }
 }
 
 void Runtime2DAppImpl::UnregisterPresentationHost() noexcept {
@@ -2014,9 +2010,96 @@ void Runtime2DAppImpl::UnregisterPresentationHost() noexcept {
     livePresentation.hostRegistered = false;
 }
 
+Result<void> Runtime2DAppImpl::PreparePresentationWorld(
+    WorldKey worldKey, scene::ComponentRegistry& registry, Unique<scene::PresentationScene>& sceneOut,
+    Unique<tween::TweenEngine>& tweensOut) noexcept {
+    constexpr uint32_t limit = internal::LivePresentationBundle::kMaxPresentationEntities;
+    const uint32_t presSceneCap = sceneEntityCapacity > 0u && sceneEntityCapacity <= limit ? sceneEntityCapacity : limit;
+    sceneOut = MakeUnique<scene::PresentationScene>(
+        allocator, worldKey, presSceneCap, registry, allocator);
+    if (!sceneOut) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "failed to allocate PresentationScene", 103u));
+    }
+    Result<void> r = sceneOut->Initialize(256u);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+
+    tween::TweenEngineConfig twCfg{};
+    twCfg.sessionId = runtimeSessionId;
+    twCfg.worldKey = worldKey;
+    twCfg.maxRoots = 128u;
+    twCfg.maxSegments = 512u;
+    twCfg.maxBindings = 512u;
+    twCfg.maxEventsPerPlan = 64u;
+    twCfg.maxNotificationsPerStep = 256u;
+    twCfg.maxWritesPerStep = 512u;
+    twCfg.maxCommandsPerQueue = 256u;
+    twCfg.maxRequestReceipts = 512u;
+    twCfg.maxCustomCurves = 16u;
+    twCfg.maxSubsequenceDepth = 8u;
+    twCfg.maxInvalidatedTargets = 256u;
+    tweensOut = MakeUnique<tween::TweenEngine>(allocator);
+    if (!tweensOut) {
+        return MakeRuntimeError(ErrorCode::OutOfMemory, "failed to allocate TweenEngine", 103u);
+    }
+    return tweensOut->Initialize(twCfg, allocator);
+}
+
+void Runtime2DAppImpl::CommitPresentationWorldNoFail(CandidateWorldTransition& trans) noexcept {
+    if (!trans.nextPresentation) return;
+    auto& b = *livePresentation.bundle;
+    const auto oldWorld = b.presentationScene->World();
+    // OnWindowWorldChanged already closed the outgoing documents. Keep session
+    // registries, device identity, quality settings and all next-ID counters.
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+    b.uiBridge.RetireClosedWorld(oldWorld);
+#endif
+    RetireOffscreenWorldNoFail(oldWorld);
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    if (b.spineActors) b.spineActors->ClearActors();
+    b.insertions.Clear();
+    b.ordinarySprites.Clear();
+    b.spineWorldHash = 0u;
+    b.lastSpineWorldDraws = 0u;
+    b.lastSpineAdvance = {};
+#endif
+    b.liveVfxSlots.Clear();
+    b.cpuVfxExtractScratch.views.Clear();
+    b.cpuVfxExtractScratch.quads.Clear();
+    b.cpuVfxExtractScratch.trailPoints.Clear();
+    b.lastExtractedTrails = b.lastExtractedGpuImages = b.lastExtractedVfxQuads = 0u;
+    b.activeSpriteDraws.Clear();
+    b.boundSpritePoses.Clear();
+    b.spritePlanScratch.Clear();
+    b.spriteExtractionScratch.Reset();
+    b.lastExtractedSpriteSegments = b.lastExtractedSpriteItems = b.uiSlotDrawsLastFrame = 0u;
+    for (size_t i = 0u; i < b.receipts.Size(); ++i) {
+        b.receipts[i] = {};
+        b.receiptActive[i] = false;
+    }
+    for (size_t i = 0u; i < b.activeTweens.Size(); ++i) b.activeTweens[i] = {};
+    for (size_t i = 0u; i < b.uiSlotBindings.Size(); ++i) b.uiSlotBindings[i] = {};
+    // Preflight may already have staged the incoming ResetWorld commands and
+    // sized their local-reference table. Preserve those slots, never old bindings.
+    for (auto& entry : b.batchEntities.AsSpan()) entry = {};
+    b.assemblySession.ResetWorldTimeline();
+    b.clockController.ResetForNewWorld(runtimeSessionId, activeWorldKey, 0u);
+    b.tweenPropertyBridge.Reset();
+    b.tweenEngine = std::move(trans.nextTweens);
+    b.presentationScene = std::move(trans.nextPresentation);
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+}
+
 Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentationReady() noexcept {
     RegisterPresentationHost();
+    if (!livePresentation.hostRegistered) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "presentation host table full", 101u);
+    }
     if (livePresentation.bundle) {
+        auto bound = presentation::BindAppMaterialRegistryPair(this, &renderer, livePresentation.bundle->materialRegistry);
+        if (!bound) return bound.GetError();
         return Result<internal::LivePresentationBundle*>::Success(livePresentation.bundle.Get());
     }
 
@@ -2067,42 +2150,18 @@ Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentati
         return r.GetError();
     }
 
-    const uint32_t presSceneCap = (sceneEntityCapacity > 0u && sceneEntityCapacity <= 256u) ? sceneEntityCapacity : 256u;
-    created->presentationScene = MakeUnique<scene::PresentationScene>(
-        allocator, worldKey, presSceneCap, created->sceneComponentRegistry, allocator);
-    if (!created->presentationScene) {
-        return Result<internal::LivePresentationBundle*>::Failure(
-            MakeRuntimeError(ErrorCode::OutOfMemory, "failed to allocate PresentationScene", 103u));
-    }
-    r = created->presentationScene->Initialize(256u);
-    if (r.IsErr()) {
-        return r.GetError();
-    }
-
-    tween::TweenEngineConfig twCfg{};
-    twCfg.sessionId = runtimeSessionId;
-    twCfg.worldKey = worldKey;
-    twCfg.maxRoots = 128u;
-    twCfg.maxSegments = 512u;
-    twCfg.maxBindings = 512u;
-    twCfg.maxEventsPerPlan = 64u;
-    twCfg.maxNotificationsPerStep = 256u;
-    twCfg.maxWritesPerStep = 512u;
-    twCfg.maxCommandsPerQueue = 256u;
-    twCfg.maxRequestReceipts = 512u;
-    twCfg.maxCustomCurves = 16u;
-    twCfg.maxSubsequenceDepth = 8u;
-    twCfg.maxInvalidatedTargets = 256u;
-    r = created->tweenEngine.Initialize(twCfg, allocator);
-    if (r.IsErr()) {
-        return r.GetError();
-    }
+    r = PreparePresentationWorld(worldKey, created->sceneComponentRegistry, created->presentationScene,
+                                 created->tweenEngine);
+    if (r.IsErr()) return r.GetError();
 
     r = created->spriteCache.Initialize(allocator, devGen);
     if (r.IsErr()) {
         return r.GetError();
     }
-    if (!created->activeSpriteDraws.Reserve(64u) || !created->activeCpuVfx.Reserve(32u) ||
+    r = internal::RefreshProjectTextureBindings(renderer, *created);
+    if (r.IsErr()) return r.GetError();
+    if (!created->activeSpriteDraws.Reserve(64u) || !created->boundSpritePoses.Reserve(64u) ||
+        !created->liveVfxSlots.Reserve(32u) ||
         !created->cpuVfxExtractScratch.views.Reserve(32u) ||
         !created->cpuVfxExtractScratch.quads.Reserve(512u) ||
         !created->cpuVfxExtractScratch.trailPoints.Reserve(512u)) {
@@ -2111,8 +2170,12 @@ Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentati
     }
 
     nova::presentation::targets::RenderTexturePoolConfig rtCfg{};
-    rtCfg.maxLogicalTargets = 16u;
-    rtCfg.maxPhysicalSlots = 16u;
+    // Atomic publication can keep every previous image alive while all cameras
+    // produce candidates. The independent resident byte limit still applies.
+    constexpr auto targetCapacity = internal::LivePresentationBundle::kMaxOffscreenTargets;
+    static_assert(targetCapacity * 2u <= nova::presentation::targets::RenderTexturePool::kMaxPhysicalSlots);
+    rtCfg.maxLogicalTargets = static_cast<uint32_t>(targetCapacity);
+    rtCfg.maxPhysicalSlots = rtCfg.maxLogicalTargets * 2u;
     rtCfg.initialDeviceEpoch = devGen;
     nova::presentation::targets::TargetDeviceCapabilities rtCaps{};
     if (device != nullptr) {
@@ -2150,12 +2213,9 @@ Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentati
 #endif
 
     created->lastObservedDeviceGeneration = devGen;
+    r = presentation::BindAppMaterialRegistryPair(this, &renderer, created->materialRegistry);
+    if (!r) return r.GetError();
     livePresentation.bundle = std::move(created);
-
-    // Bind per-material registry to BOTH app impl and renderer so extraction & device loss stay synchronized.
-    (void)presentation::BindAppMaterialRegistry(this, &livePresentation.bundle->materialRegistry);
-    (void)presentation::BindAppMaterialRegistry(&renderer, &livePresentation.bundle->materialRegistry);
-
     return Result<internal::LivePresentationBundle*>::Success(livePresentation.bundle.Get());
 }
 
@@ -2167,7 +2227,7 @@ void Runtime2DAppImpl::ShutdownLivePresentation(bool releaseGpuTextures) noexcep
         if (releaseGpuTextures && device != nullptr && !device->IsLost()) {
             for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
                 if (b.offscreenTargets[i].gpuTexture.IsValid()) {
-                    (void)device->DestroyTexture(b.offscreenTargets[i].gpuTexture);
+                    (void)device->RetireOffscreenTexture(b.offscreenTargets[i].gpuTexture);
                     b.offscreenTargets[i].gpuTexture = rhi::TextureHandle{};
                 }
             }
@@ -2187,15 +2247,19 @@ void Runtime2DAppImpl::ShutdownLivePresentation(bool releaseGpuTextures) noexcep
         internal::DestroyProjectMaterialRuntimeState(
             b.projectMaterialState, releaseGpuTextures && device != nullptr && !device->IsLost());
         b.autoManagedMaterialCount = 0u;
-        b.activeCpuVfx.Reset();
+        b.liveVfxSlots.Reset();
         b.decodedNef1Plans.Reset();
         b.decodedNef1Guids.Reset();
         b.activeSpriteDraws.Reset();
+        b.boundSpritePoses.Reset();
         b.spritePlanScratch.Clear();
         b.stagedStepCmds.Reset();
         b.stagedAssemblyCmds.Reset();
         b.spriteCache.Reset();
-        b.tweenEngine.Shutdown();
+        b.tweenEngine.Reset();
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    b.spineActors.Reset();
+#endif
         b.presentationScene.Reset();
         b.assemblySession.Shutdown();
         b.catalogMount.Reset();
@@ -2210,6 +2274,7 @@ void Runtime2DAppImpl::OnLivePresentationDeviceLost(uint32_t oldGeneration) noex
         return;
     }
     auto& b = *livePresentation.bundle;
+    for (auto& slot : b.liveVfxSlots.AsSpan()) slot.gpu.Detach();
     b.materialRegistry.InvalidateDeviceGeneration(oldGeneration);
     if (b.projectMaterialState != nullptr) {
         b.projectMaterialState->DestroyGpuResources(device != nullptr && !device->IsLost());
@@ -2218,7 +2283,7 @@ void Runtime2DAppImpl::OnLivePresentationDeviceLost(uint32_t oldGeneration) noex
     for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
         if (b.offscreenTargets[i].gpuTexture.IsValid()) {
             if (device != nullptr && !device->IsLost()) {
-                (void)device->DestroyTexture(b.offscreenTargets[i].gpuTexture);
+                (void)device->RetireOffscreenTexture(b.offscreenTargets[i].gpuTexture);
             }
             b.offscreenTargets[i].gpuTexture = rhi::TextureHandle{};
         }
@@ -2260,7 +2325,7 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
     };
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    (void)b.uiBridge.RebuildDevice(false);
+    if (auto rebuilt = b.uiBridge.RebuildDevice(false); rebuilt.IsErr()) recordReboundError(rebuilt.GetError());
 #endif
 
     // Recreate backing RHI textures for any active logical offscreen targets on the recovered device.
@@ -2271,43 +2336,48 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
         }
         if (rec.gpuTexture.IsValid()) {
             if (targetDevice != nullptr && !targetDevice->IsLost()) {
-                (void)targetDevice->DestroyTexture(rec.gpuTexture);
+                (void)targetDevice->RetireOffscreenTexture(rec.gpuTexture);
             }
             rec.gpuTexture = rhi::TextureHandle{};
         }
-        rec.gpuTexture = CreateOffscreenBackingTexture(targetDevice, allocator, rec.width, rec.height);
-        if (!rec.gpuTexture.IsValid()) {
-            recordReboundError(
-                MakeRuntimeError(ErrorCode::DeviceLost, "failed to recreate backing RHI offscreen texture", 124u));
+        if (!targetDevice || targetDevice->IsLost()) {
+            recordReboundError(MakeRuntimeError(ErrorCode::DeviceLost, "offscreen device unavailable", 124u));
             continue;
         }
         const uint64_t attempt = b.nextPresentationFrameId++;
-        Result<nova::presentation::targets::TargetCommandReceipt> beg =
-            b.renderTexturePool.BeginCandidateWrite(worldKey, rec.handle, attempt, nullptr, &b.targetFences);
-        if (beg.IsErr()) {
-            if (targetDevice != nullptr && !targetDevice->IsLost()) {
-                (void)targetDevice->DestroyTexture(rec.gpuTexture);
-            }
-            rec.gpuTexture = rhi::TextureHandle{};
-            recordReboundError(beg.GetError());
+        const auto reserved = ReserveInitialOffscreenBacking(*targetDevice, worldKey, rec.handle, attempt);
+        if (!reserved) {
+            recordReboundError(reserved.GetError());
             continue;
         }
+        const auto texture = CreateOffscreenBackingTexture(targetDevice, allocator, rec.width, rec.height,
+                                                          rec.gpuLastUse, reserved.Value(), b.unpublishedOffscreenTexture);
+        if (!texture) {
+            const nova::presentation::targets::SubmissionFenceToken failed{poolEpoch, 0u, rec.gpuLastUse.value};
+            (void)b.renderTexturePool.PublishCandidate(worldKey, rec.handle, attempt, failed, false, &b.targetFences);
+            recordReboundError(texture.GetError());
+            continue;
+        }
+        rec.gpuTexture = texture.Value();
         nova::presentation::targets::SubmissionFenceToken tok{};
         tok.deviceEpoch = poolEpoch;
         tok.queueId = 0u;
-        tok.value = attempt;
+        tok.value = rec.gpuLastUse.value;
         Result<nova::presentation::targets::TargetCommandReceipt> pub =
             b.renderTexturePool.PublishCandidate(worldKey, rec.handle, attempt, tok, true, &b.targetFences);
         if (pub.IsErr()) {
+            (void)b.renderTexturePool.PublishCandidate(worldKey, rec.handle, attempt, tok, false, &b.targetFences);
             if (targetDevice != nullptr && !targetDevice->IsLost()) {
-                (void)targetDevice->DestroyTexture(rec.gpuTexture);
+                (void)targetDevice->RetireOffscreenTexture(rec.gpuTexture);
             }
             rec.gpuTexture = rhi::TextureHandle{};
             recordReboundError(pub.GetError());
             continue;
         }
+        b.unpublishedOffscreenTexture = {};
+        CommitInitialOffscreenBacking(reserved.Value());
         rec.contentVersion = pub.Value().contentVersion;
-        b.targetFences.MarkQueueCompleted(poolEpoch, 0u, attempt);
+        b.targetFences.MarkQueueCompleted(poolEpoch, 0u, tok.value);
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
         Result<void> upd = b.uiBridge.UpdateTargetContent(rec.handle.slot, rec.contentVersion,
                                                           b.uiBridge.DeviceEpoch(), rec.gpuTexture);
@@ -2317,48 +2387,28 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
 #endif
     }
 
-    // Recover standalone sprite textures AND device-bound pipeline/sampler handles onto the new device epoch.
-    const uint64_t newSpriteEpoch = b.spriteCache.CurrentDeviceEpoch();
-    for (size_t i = 0u; i < b.activeSpriteDraws.Size(); ++i) {
-        auto& req = b.activeSpriteDraws.Data()[i];
-        req.style.pipeline = renderer.QuadAlphaPipeline();
-        req.style.sampler = renderer.NearestSampler();
-        if (req.image.tag == ::nova::presentation::sprites::SpriteImageTag::Texture && req.image.guid != 0u) {
-            const rhi::TextureHandle rebuiltTex = renderer.ResolveProjectTexture(req.image.guid);
-            if (rebuiltTex.IsValid()) {
-                uint32_t tw = 4u;
-                uint32_t th = 4u;
-                if (targetDevice != nullptr) {
-                    const Result<rhi::NormalizedTextureDesc> td = targetDevice->GetTextureDesc(rebuiltTex);
-                    if (td.IsOk()) {
-                        tw = td.Value().extent.width;
-                        th = td.Value().extent.height;
-                    }
-                }
-                ::nova::presentation::sprites::StandaloneTextureDesc sdesc{};
-                sdesc.textureGuid = req.image.guid;
-                sdesc.variant = req.image.variant;
-                sdesc.width = tw;
-                sdesc.height = th;
-                sdesc.texture = rebuiltTex;
-                sdesc.contentVersion = 1u;
-                sdesc.deviceEpoch = newSpriteEpoch;
-                (void)b.spriteCache.RegisterStandaloneTexture(sdesc);
-            }
-        }
+    // Rebuild the complete binding table, including images that were not visible when the device was lost.
+    auto refresh = internal::RefreshProjectTextureBindings(renderer, b);
+    if (refresh.IsErr()) recordReboundError(refresh.GetError());
+    for (auto& request : b.activeSpriteDraws.AsSpan()) {
+        request.style.pipeline = renderer.QuadAlphaPipeline();
+        request.style.sampler = renderer.NearestSampler();
     }
 
-    // Recover active CPU VFX instances on the new device epoch using each instance's pinned Shared<Nef1Plan> lease.
+    // Live CPU simulation survived detach. Refresh device-dependent selection without replaying emission.
     vfx::VfxInjectedCapabilities vfxCaps{};
     if (targetDevice != nullptr) {
         vfxCaps.deviceCaps = targetDevice->GetCaps();
     }
-    for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
-        auto& slot = b.activeCpuVfx.Data()[i];
+    for (size_t i = 0u; i < b.liveVfxSlots.Size(); ++i) {
+        auto& slot = b.liveVfxSlots.Data()[i];
         if (!slot.active) {
             continue;
         }
-        (void)slot.instance.RecoverFromDeviceLost(vfxCaps, effectiveGen);
+        if (!slot.gpu.Active()) {
+            auto restored = slot.instance.RebindLiveCpuDevice(vfxCaps, effectiveGen);
+            if (restored.IsErr()) recordReboundError(restored.GetError());
+        }
     }
 
     // TD-019 + TD-025: Automatically rebuild and rebind managed custom project material pipelines
@@ -2391,24 +2441,47 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
     b.qualityController.OnDeviceGenerationChanged(effectiveGen);
 }
 
-namespace {
+namespace presentation {
 
-struct StagedCatalogCandidate {
-    bool isEmptyFastPath = false;
-    bool isEmpty32BPath = false;
-    bool hasPreparedMount = false;
-    bool needProfileReinit = false;
-    presentation::PresentationProfileConfig desiredProfile{};
-    presentation::LayoutDigest32 apiSchemaSha256{};
-    presentation::LayoutDigest32 shaderPackageSha256{};
-    presentation::LayoutDigest32 opTableSha256{};
+// The asset mount is owned by LivePresentationBundle. Every failed return,
+// including failures in material or texture preparation, unwinds this lease.
+struct StagedCatalogCandidate final {
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    Unique<internal::RuntimeSpine> spineActors;
+#endif
+    asset::PresentationCatalogMount* pending = nullptr;
+    PresentationAssemblySession assembly;
+    PresentationProfileConfig desiredProfile{};
     asset::PresentationCatalog parsedCatalog{};
     Array<Shared<vfx::Nef1Plan>> nef1Plans;
     Array<uint64_t> nef1Guids;
     uint32_t spriteMapCount = 0u;
 
     explicit StagedCatalogCandidate(AllocatorContext alloc) noexcept : nef1Plans(alloc), nef1Guids(alloc) {}
+    StagedCatalogCandidate(const StagedCatalogCandidate&) = delete;
+    StagedCatalogCandidate& operator=(const StagedCatalogCandidate&) = delete;
+    ~StagedCatalogCandidate() {
+        if (pending) pending->RollbackCandidate();
+    }
+
+    void PublishAssembly(PresentationAssemblySession& target) noexcept {
+        target.PublishPreparedCatalog(std::move(assembly));
+    }
 };
+
+} // namespace presentation
+
+namespace {
+
+using presentation::StagedCatalogCandidate;
+
+[[nodiscard]] bool OfficialSpineAvailable() noexcept {
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    return internal::RuntimeSpine::OfficialAvailable();
+#else
+    return false;
+#endif
+}
 
 [[nodiscard]] Result<void> StageCatalogCandidate(Runtime2DAppImpl& impl, internal::LivePresentationBundle& b,
                                                  Span<const uint8_t> catalogBytes, Span<const uint8_t> payloadBytes,
@@ -2418,11 +2491,11 @@ struct StagedCatalogCandidate {
                                                  const presentation::LayoutDigest32& opTableSha256,
                                                  const PresentationValidationCallbacks& validation,
                                                  StagedCatalogCandidate& out) noexcept {
+    if (!b.catalogMount || !b.assemblySession.IsInitialized() || b.monotonicCatalogMountEpoch == UINT64_MAX ||
+        b.nef1CatalogVersion == UINT64_MAX || b.assemblySession.ActiveMountEpoch() == UINT64_MAX) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "catalog session unavailable or exhausted", 111u);
+    }
     out.desiredProfile = desiredProfile;
-    out.apiSchemaSha256 = apiSchemaSha256;
-    out.shaderPackageSha256 = shaderPackageSha256;
-    out.opTableSha256 = opTableSha256;
-    out.needProfileReinit = !SameProfileConfig(b.activeProfileConfig, desiredProfile);
 
     // Pre-verify expected profile digests before touching catalogMount.
     if (!desiredProfile.expectedApiSchemaSha256.IsZero() && apiSchemaSha256 != desiredProfile.expectedApiSchemaSha256) {
@@ -2439,14 +2512,17 @@ struct StagedCatalogCandidate {
             MakeRuntimeError(ErrorCode::VersionMismatch, "opTableSha256 mismatch before catalog mount", 111u));
     }
 
+    // Prepare the final assembly once. Publication must never allocate, re-parse or reset the world timeline.
+    auto initialized = out.assembly.Initialize(impl.allocator, desiredProfile);
+    if (initialized.IsErr()) return initialized;
+
     // Case A: explicit empty catalog without bytes.
     if (desiredProfile.explicitEmptyCatalog && catalogBytes.IsEmpty()) {
         if (!payloadBytes.IsEmpty()) {
             return Result<void>::Failure(
                 MakeRuntimeError(ErrorCode::InvalidArgument, "explicit empty catalog cannot carry payload bytes", 112u));
         }
-        out.isEmptyFastPath = true;
-        return Result<void>::Success();
+        return out.assembly.MountExplicitEmptyCatalog();
     }
 
     // Parse & collect roots for asset::PresentationCatalogMount atomic transaction.
@@ -2468,25 +2544,13 @@ struct StagedCatalogCandidate {
                 ErrorCode::IncompatibleContent, "empty NPAC requires exact 32B header and empty payload", 112u));
         }
         out.parsedCatalog = std::move(parsed.Value());
-        out.isEmpty32BPath = true;
-        return Result<void>::Success();
+        return out.assembly.MountCandidateCatalog(catalogBytes, payloadBytes, apiSchemaSha256,
+                                                  shaderPackageSha256, opTableSha256);
     }
 
-    // Pre-validate full NPAC catalog rules (including Spine/Compute profile switches & digests)
-    // inside an isolated temporary PresentationAssemblySession so active session state is NEVER mutated on failure.
-    {
-        presentation::PresentationAssemblySession probeSession{};
-        Result<void> pInit = probeSession.Initialize(impl.allocator, desiredProfile);
-        if (pInit.IsErr()) {
-            return pInit;
-        }
-        Result<void> pMount = probeSession.MountCandidateCatalog(catalogBytes, payloadBytes, apiSchemaSha256,
-                                                                 shaderPackageSha256, opTableSha256);
-        probeSession.Shutdown();
-        if (pMount.IsErr()) {
-            return pMount;
-        }
-    }
+    auto mountedAssembly = out.assembly.MountCandidateCatalog(catalogBytes, payloadBytes, apiSchemaSha256,
+                                                               shaderPackageSha256, opTableSha256);
+    if (mountedAssembly.IsErr()) return mountedAssembly;
 
     Array<asset::PresentationCatalog::RootRequest> roots(impl.allocator);
     const Span<const uint32_t> rootIndices = parsed.Value().Roots();
@@ -2508,6 +2572,12 @@ struct StagedCatalogCandidate {
     ValidationHookAdapterState adapter{};
     adapter.callbacks = validation;
     adapter.enableSpine = desiredProfile.enableSpine;
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    const bool useOfficialSpine = adapter.enableSpine && internal::RuntimeSpine::OfficialAvailable();
+    if (useOfficialSpine && adapter.callbacks.validateSpine == nullptr) {
+        adapter.callbacks.validateSpine = &internal::RuntimeSpine::Validate;
+    }
+#endif
     const asset::CatalogValidationHooks hooks = BuildCatalogValidationHooks(adapter);
     Result<void> prep = b.catalogMount->PrepareCandidate(catalogBytes, payloadBytes, roots.AsSpan(), hooks,
                                                          asset::AssetManager::kCapacity, asset::Limits{}, catLimits,
@@ -2515,12 +2585,29 @@ struct StagedCatalogCandidate {
     if (prep.IsErr()) {
         return prep;
     }
-    out.hasPreparedMount = true;
+    out.pending = b.catalogMount.Get();
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    // A caller validator may veto an asset. It cannot admit a vendor or bypass runtime loading.
+    if (useOfficialSpine) {
+        for (const auto& rec : records) {
+            if (rec.kind != asset::CatalogKind::Spine) continue;
+            out.spineActors = MakeUnique<internal::RuntimeSpine>(impl.allocator, impl.allocator);
+            if (!out.spineActors) {
+                return MakeRuntimeError(ErrorCode::OutOfMemory, "Spine catalog allocation failed");
+            }
+            const auto mounted = out.spineActors->Mount(parsed.Value(), payloadBytes,
+                internal::MakeSpinePageStore(impl.renderer), impl.runtimeSessionId, b.monotonicCatalogMountEpoch + 1u);
+            if (mounted.IsErr()) {
+                return mounted.GetError();
+            }
+            break;
+        }
+    }
+#endif
 
     // Decode candidate NEF1 effects BEFORE committing so any corrupt NEF1 rolls back cleanly.
     if (!records.IsEmpty() && (!out.nef1Plans.Reserve(records.Size()) || !out.nef1Guids.Reserve(records.Size()))) {
-        b.catalogMount->RollbackCandidate();
-        out.hasPreparedMount = false;
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store reserve OOM", 114u));
     }
     uint32_t candSpriteMaps = 0u;
@@ -2533,28 +2620,20 @@ struct StagedCatalogCandidate {
         if (rec.kind == asset::CatalogKind::Effect) {
             Result<asset::Bytes> wire = parsed.Value().SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
             if (wire.IsErr()) {
-                b.catalogMount->RollbackCandidate();
-                out.hasPreparedMount = false;
                 return wire.GetError();
             }
             vfx::Nef1Diagnostic nefDiag{};
             Result<vfx::Nef1Plan> plan =
                 vfx::ValidateAndReadNef1Envelope(wire.Value(), impl.allocator, nullptr, &nefDiag);
             if (plan.IsErr()) {
-                b.catalogMount->RollbackCandidate();
-                out.hasPreparedMount = false;
                 return plan.GetError();
             }
             Shared<vfx::Nef1Plan> sharedPlan = MakeShared<vfx::Nef1Plan>(impl.allocator, std::move(plan.Value()));
             if (!sharedPlan) {
-                b.catalogMount->RollbackCandidate();
-                out.hasPreparedMount = false;
                 return Result<void>::Failure(
                     MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 shared plan allocation OOM", 114u));
             }
             if (!out.nef1Plans.TryPushBack(std::move(sharedPlan)) || !out.nef1Guids.TryPushBack(rec.guid)) {
-                b.catalogMount->RollbackCandidate();
-                out.hasPreparedMount = false;
                 return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store OOM", 114u));
             }
         }
@@ -2566,107 +2645,40 @@ struct StagedCatalogCandidate {
 }
 
 [[nodiscard]] Result<void> CommitStagedCatalogCandidate(Runtime2DAppImpl& impl, internal::LivePresentationBundle& b,
-                                                        Span<const uint8_t> catalogBytes,
                                                         Span<const uint8_t> payloadBytes,
                                                         StagedCatalogCandidate& staged) noexcept {
-    if (staged.needProfileReinit) {
-        b.assemblySession.Shutdown();
-        Result<void> reinit = b.assemblySession.Initialize(impl.allocator, staged.desiredProfile);
-        if (reinit.IsErr()) {
-            if (staged.hasPreparedMount && b.catalogMount) {
-                b.catalogMount->RollbackCandidate();
-                staged.hasPreparedMount = false;
-            }
-            return reinit;
-        }
-        b.activeProfileConfig = staged.desiredProfile;
+    if (!staged.assembly.IsInitialized() || staged.assembly.ActiveMountEpoch() != 1u ||
+        (staged.pending ? staged.pending != b.catalogMount.Get() : !staged.assembly.IsExplicitEmptyCatalog())) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "catalog candidate is not ready", 115u);
+    }
+    internal::ProjectTextureTransaction textures(impl.renderer, b, impl.ActiveSceneWorld());
+    auto ready = textures.PrepareCatalog(staged.parsedCatalog, payloadBytes);
+    if (ready.IsErr()) return ready;
+    if (staged.pending) {
+        auto committed = staged.pending->CommitCandidate();
+        if (committed.IsErr()) return committed;
+        staged.pending = nullptr;
+    } else {
+        b.catalogMount->Reset();
     }
 
-    if (staged.isEmptyFastPath) {
-        Result<void> emptyRes = b.assemblySession.MountExplicitEmptyCatalog();
-        if (emptyRes.IsErr()) {
-            return emptyRes;
-        }
-        if (b.catalogMount) {
-            b.catalogMount->Reset();
-        }
-        b.decodedNef1Plans.Clear();
-        b.decodedNef1Guids.Clear();
-        b.decodedSpriteMapCount = 0u;
-        ++b.nef1CatalogVersion;
-        ++b.monotonicCatalogMountEpoch;
-        return Result<void>::Success();
-    }
-
-    if (staged.isEmpty32BPath) {
-        Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
-            catalogBytes, payloadBytes, staged.apiSchemaSha256, staged.shaderPackageSha256, staged.opTableSha256);
-        if (asmRes.IsErr()) {
-            return asmRes;
-        }
-        if (b.catalogMount) {
-            b.catalogMount->Reset();
-        }
-        b.decodedNef1Plans.Clear();
-        b.decodedNef1Guids.Clear();
-        b.decodedSpriteMapCount = 0u;
-        ++b.nef1CatalogVersion;
-        ++b.monotonicCatalogMountEpoch;
-        return Result<void>::Success();
-    }
-
-    Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
-        catalogBytes, payloadBytes, staged.apiSchemaSha256, staged.shaderPackageSha256, staged.opTableSha256);
-    if (asmRes.IsErr()) {
-        if (staged.hasPreparedMount && b.catalogMount) {
-            b.catalogMount->RollbackCandidate();
-            staged.hasPreparedMount = false;
-        }
-        return asmRes;
-    }
-
-    Result<void> commitRes = b.catalogMount->CommitCandidate();
-    staged.hasPreparedMount = false;
-    if (commitRes.IsErr()) {
-        return commitRes;
-    }
-
+    // All fallible operations are complete. Publish to each subsystem on the owner thread.
+    textures.Commit();
+    staged.PublishAssembly(b.assemblySession);
+    b.activeProfileConfig = staged.desiredProfile;
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    b.spineActors = std::move(staged.spineActors);
+    b.lastSpineAdvance = Error{};
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+    b.spinePreview.Attach(b.spineActors.Get(), &impl.renderer, b.presentationScene);
+    b.uiBridge.RegisterSpineAdapter(b.spineActors ? &b.spinePreview : nullptr);
+#endif
+#endif
     b.decodedNef1Plans = std::move(staged.nef1Plans);
     b.decodedNef1Guids = std::move(staged.nef1Guids);
     b.decodedSpriteMapCount = staged.spriteMapCount;
     ++b.nef1CatalogVersion;
     ++b.monotonicCatalogMountEpoch;
-
-    // Register standalone NRG1 textures into Renderer2D + SpriteBindingCache if present.
-    const Span<const asset::CatalogRecord> records = staged.parsedCatalog.Records();
-    asset::CatalogDiagnostic diag{};
-    for (size_t i = 0u; i < records.Size(); ++i) {
-        const asset::CatalogRecord& rec = records[i];
-        if (rec.kind != asset::CatalogKind::TextureNrg1) {
-            continue;
-        }
-        Result<asset::Bytes> wire = staged.parsedCatalog.SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
-        if (wire.IsErr()) {
-            continue;
-        }
-        Result<asset::Nrg1TextureView> nrg = asset::Nrg1TextureView::Parse(wire.Value(), 4096u, &diag);
-        if (nrg.IsOk()) {
-            (void)impl.renderer.RegisterProjectTextureRGBA8(rec.guid, nrg.Value().Width(), nrg.Value().Height(),
-                                                            nrg.Value().Pixels(), false);
-            const rhi::TextureHandle h = impl.renderer.ResolveProjectTexture(rec.guid);
-            if (h.IsValid()) {
-                nova::presentation::sprites::StandaloneTextureDesc sdesc{};
-                sdesc.textureGuid = rec.guid;
-                sdesc.variant = rec.variant;
-                sdesc.width = nrg.Value().Width();
-                sdesc.height = nrg.Value().Height();
-                sdesc.texture = h;
-                sdesc.contentVersion = rec.contentVersion;
-                sdesc.deviceEpoch = b.spriteCache.CurrentDeviceEpoch();
-                (void)b.spriteCache.RegisterStandaloneTexture(sdesc);
-            }
-        }
-    }
 
     return Result<void>::Success();
 }
@@ -2697,13 +2709,8 @@ Result<void> Runtime2DApp::ConfigurePresentationCapabilities(
             return Result<void>::Failure(MakeRuntimeError(
                 ErrorCode::InvalidState, "cannot disable Spine while SPN1 assets remain mounted in active catalog", 150u));
         }
-        if (b.assemblySession.ActiveMountEpoch() == 0u && b.assemblySession.CommittedStepCount() == 0u) {
-            b.assemblySession.Shutdown();
-            Result<void> reinit = b.assemblySession.Initialize(m_impl->allocator, nextProfile);
-            if (reinit.IsErr()) {
-                return reinit;
-            }
-        }
+        auto configured = b.assemblySession.ConfigureRuntimeProfile(nextProfile);
+        if (configured.IsErr()) return configured;
         b.activeProfileConfig = nextProfile;
         b.validationCallbacks = validation;
     }
@@ -2728,8 +2735,9 @@ Result<void> Runtime2DApp::RegisterProjectMaterialsFromPackage(
     }
     auto& b = *ready.Value();
 
+    presentation::MaterialPipelineRegistry stagedRegistry;
     Result<internal::ProjectMaterialRuntimeState*> staged = StageCandidateProjectMaterials(
-        *m_impl, shaderManifestV2Bytes, singleShaderBundleBytes, shaderBundles, explicitMaterials, autoDiscoverAll,
+        b, stagedRegistry, *m_impl, shaderManifestV2Bytes, singleShaderBundleBytes, shaderBundles, explicitMaterials, autoDiscoverAll,
         activeSceneId);
     if (staged.IsErr()) {
         ++b.rejectedMaterialMountCount;
@@ -2739,9 +2747,23 @@ Result<void> Runtime2DApp::RegisterProjectMaterialsFromPackage(
     }
 
     internal::ProjectMaterialRuntimeState* candidate = staged.Value();
-    CommitCandidateProjectMaterials(*m_impl, b, candidate);
+    CommitCandidateProjectMaterials(*m_impl, b, candidate, std::move(stagedRegistry));
     m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Material"), StringView("rt.material_pkg_mounted"),
                      StringView("project materials registered"));
+    return Result<void>::Success();
+}
+
+Result<void> Runtime2DApp::SetPresentationVfxBackend(const LiveVfxBackend& backend) noexcept {
+    if (m_impl == nullptr || (!backend.IsEmpty() && !IsInitialized())) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "runtime unavailable for GPU binding", 154u);
+    }
+    if (!backend.IsEmpty() && !backend.IsBound()) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "incomplete VFX backend", 154u);
+    }
+    if (m_impl->livePresentation.bundle) {
+        for (auto& slot : m_impl->livePresentation.bundle->liveVfxSlots.AsSpan()) slot.gpu.Detach();
+    }
+    m_impl->liveVfxBackend = backend;
     return Result<void>::Success();
 }
 
@@ -2749,11 +2771,17 @@ Result<void> Runtime2DApp::AutoMountPresentationPackage(const PresentationAutoMo
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 152u));
     }
-    if (!request.mountCatalog && request.shaderManifestV2Bytes.IsEmpty() && !request.projectMaterials.IsEmpty()) {
-        return Result<void>::Failure(MakeRuntimeError(
-            ErrorCode::InvalidArgument, "projectMaterials specified without shaderManifestV2Bytes", 152u));
+    if (request.requireOfficialSpineVendor) {
+        if (!request.enableSpine || !OfficialSpineAvailable()) {
+            return MakeRuntimeError(ErrorCode::UnsupportedPlatform, "official Spine vendor unavailable", 152u);
+        }
+        if (!request.mountCatalog || request.catalogBytes.IsEmpty() || request.explicitEmptyCatalog) {
+            return MakeRuntimeError(ErrorCode::MissingDependency, "official Spine requires a catalog", 152u);
+        }
     }
-
+    if (request.defaultEffectMode > PresentationEffectMode::ForceGpu) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid particle policy", 152u);
+    }
     presentation::LayoutDigest32 apiSha{};
     presentation::LayoutDigest32 shaderPkgSha{};
     presentation::LayoutDigest32 opTableSha{};
@@ -2783,23 +2811,9 @@ Result<void> Runtime2DApp::AutoMountPresentationPackage(const PresentationAutoMo
     desiredProfile.expectedShaderPackageSha256 = shaderPkgSha;
     desiredProfile.expectedOpTableSha256 = opTableSha;
 
-    // Store initial capability config before lazy bundle allocation so EnsureLivePresentationReady uses it.
-    const bool prevProfileConfigured = m_impl->presentationProfileConfigured;
-    const presentation::PresentationProfileConfig prevProfile = m_impl->configuredPresentationProfile;
-    const PresentationValidationCallbacks prevValidation = m_impl->configuredPresentationValidation;
-    if (!m_impl->livePresentation.bundle) {
-        m_impl->configuredPresentationProfile = desiredProfile;
-        m_impl->presentationProfileConfigured = true;
-        m_impl->configuredPresentationValidation = request.validation;
-    }
-
-    Result<internal::LivePresentationBundle*> ready = m_impl->EnsureLivePresentationReady();
-    if (ready.IsErr()) {
-        m_impl->configuredPresentationProfile = prevProfile;
-        m_impl->presentationProfileConfigured = prevProfileConfigured;
-        m_impl->configuredPresentationValidation = prevValidation;
-        return ready.GetError();
-    }
+    // A failed first attempt may allocate the lazy bundle but must never install its candidate profile.
+    auto ready = m_impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) return ready.GetError();
     auto& b = *ready.Value();
 
     if (!request.mountCatalog && !request.enableSpine && b.assemblySession.HasResidentExtensionPools()) {
@@ -2815,11 +2829,6 @@ Result<void> Runtime2DApp::AutoMountPresentationPackage(const PresentationAutoMo
                                                       request.validation, stagedCat);
         if (catStage.IsErr()) {
             ++b.rejectedCatalogMountCount;
-            if (!prevProfileConfigured) {
-                m_impl->configuredPresentationProfile = prevProfile;
-                m_impl->presentationProfileConfigured = false;
-                m_impl->configuredPresentationValidation = prevValidation;
-            }
             m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Presentation"),
                              StringView("rt.catalog_mount_rejected"), catStage.GetError().message,
                              catStage.GetError().code);
@@ -2828,17 +2837,25 @@ Result<void> Runtime2DApp::AutoMountPresentationPackage(const PresentationAutoMo
     }
 
     // Phase 1b: Stage candidate project material shader pipelines (without mutating active material set).
+    presentation::MaterialPipelineRegistry stagedRegistry;
     internal::ProjectMaterialRuntimeState* stagedMaterials = nullptr;
     const bool hasShaderPkgInputs = !request.shaderManifestV2Bytes.IsEmpty();
+    if (!hasShaderPkgInputs && (!request.projectMaterials.IsEmpty() ||
+                                !request.singleShaderBundleBytes.IsEmpty() || !request.shaderBundles.IsEmpty())) {
+        ++b.rejectedMaterialMountCount;
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "project material inputs require a shader manifest", 152u);
+    }
+    if (hasShaderPkgInputs && hasShaderPkg && request.shaderManifestV2Bytes.Data() &&
+        request.shaderManifestV2Bytes.Size() <= shader::kMaxShaderPackageBytes &&
+        presentation::ComputeSha256(request.shaderManifestV2Bytes) != shaderPkgSha) {
+        ++b.rejectedMaterialMountCount;
+        return MakeRuntimeError(ErrorCode::VersionMismatch, "project shader manifest digest mismatch", 152u);
+    }
     if (hasShaderPkgInputs) {
         Result<internal::ProjectMaterialRuntimeState*> matStage = StageCandidateProjectMaterials(
-            *m_impl, request.shaderManifestV2Bytes, request.singleShaderBundleBytes, request.shaderBundles,
+            b, stagedRegistry, *m_impl, request.shaderManifestV2Bytes, request.singleShaderBundleBytes, request.shaderBundles,
             request.projectMaterials, request.autoDiscoverProjectMaterials, request.activeSceneId);
         if (matStage.IsErr()) {
-            if (stagedCat.hasPreparedMount && b.catalogMount) {
-                b.catalogMount->RollbackCandidate();
-                stagedCat.hasPreparedMount = false;
-            }
             ++b.rejectedMaterialMountCount;
             m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Material"),
                              StringView("rt.material_auto_mount_rejected"), matStage.GetError().message,
@@ -2851,29 +2868,28 @@ Result<void> Runtime2DApp::AutoMountPresentationPackage(const PresentationAutoMo
     // Phase 2: Atomic commit (both catalog and materials passed full preflight).
     if (request.mountCatalog) {
         Result<void> catCommit =
-            CommitStagedCatalogCandidate(*m_impl, b, request.catalogBytes, request.payloadBytes, stagedCat);
+            CommitStagedCatalogCandidate(*m_impl, b, request.payloadBytes, stagedCat);
         if (catCommit.IsErr()) {
             internal::DestroyProjectMaterialRuntimeState(
                 stagedMaterials, m_impl->device != nullptr && !m_impl->device->IsLost());
             ++b.rejectedCatalogMountCount;
             return catCommit;
         }
-    } else if (b.assemblySession.ActiveMountEpoch() == 0u && b.assemblySession.CommittedStepCount() == 0u &&
-               !SameProfileConfig(b.activeProfileConfig, desiredProfile)) {
-        b.assemblySession.Shutdown();
-        Result<void> reinit = b.assemblySession.Initialize(m_impl->allocator, desiredProfile);
-        if (reinit.IsErr()) {
+    } else {
+        auto configured = b.assemblySession.ConfigureRuntimeProfile(desiredProfile);
+        if (configured.IsErr()) {
             internal::DestroyProjectMaterialRuntimeState(
                 stagedMaterials, m_impl->device != nullptr && !m_impl->device->IsLost());
-            return reinit;
+            return configured;
         }
     }
 
     if (hasShaderPkgInputs) {
-        CommitCandidateProjectMaterials(*m_impl, b, stagedMaterials);
+        CommitCandidateProjectMaterials(*m_impl, b, stagedMaterials, std::move(stagedRegistry));
     }
 
     b.activeProfileConfig = desiredProfile;
+    b.effectMode = request.defaultEffectMode;
     b.validationCallbacks = request.validation;
     m_impl->configuredPresentationProfile = desiredProfile;
     m_impl->presentationProfileConfigured = true;
@@ -2895,46 +2911,9 @@ Result<PresentationEffectPlan> Runtime2DApp::SelectPresentationEffectPlan(Presen
         m_impl->livePresentation.bundle ? m_impl->livePresentation.bundle->activeProfileConfig
                                         : m_impl->configuredPresentationProfile;
     const auto mappedMode = static_cast<presentation::EffectExecutionMode>(static_cast<uint8_t>(mode));
-
-    if (m_impl->livePresentation.bundle &&
-        SameProfileConfig(m_impl->livePresentation.bundle->activeProfileConfig, m_impl->configuredPresentationProfile)) {
-        // Delegate to PresentationAssemblySession when initialized with the active profile.
-        Result<presentation::EffectResolvedPlan> res =
-            m_impl->livePresentation.bundle->assemblySession.SelectEffectExecutionPlan(mappedMode, hasDependencyGroup,
-                                                                                       hasAnalyticPlan);
-        if (res.IsErr()) {
-            return res.GetError();
-        }
-        return Result<PresentationEffectPlan>::Success(
-            static_cast<PresentationEffectPlan>(static_cast<uint8_t>(res.Value())));
-    }
-
-    // Mirror PresentationAssemblySession::SelectEffectExecutionPlan against configured profile capabilities.
-    if (mode == PresentationEffectMode::CpuOnly) {
-        return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::CpuReference);
-    }
-    if (mode == PresentationEffectMode::ForceGpu) {
-        if (hasDependencyGroup) {
-            if (!prof.enableCompute) {
-                return Result<PresentationEffectPlan>::Failure(MakeRuntimeError(
-                    ErrorCode::UnsupportedPlatform, "ForceGpu rejected for dependency group while Compute is disabled",
-                    153u));
-            }
-            return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::ComputeGpu);
-        }
-        if (hasAnalyticPlan) {
-            return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::AnalyticGpu);
-        }
-        return Result<PresentationEffectPlan>::Failure(MakeRuntimeError(
-            ErrorCode::UnsupportedPlatform, "ForceGpu rejected: no verified GPU plan available", 153u));
-    }
-    if (!hasDependencyGroup && hasAnalyticPlan) {
-        return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::AnalyticGpu);
-    }
-    if (hasDependencyGroup && prof.enableCompute) {
-        return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::ComputeGpu);
-    }
-    return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::CpuReference);
+    auto result = presentation::ResolveEffectPlan(prof, mappedMode, hasDependencyGroup, hasAnalyticPlan);
+    if (result.IsErr()) return result.GetError();
+    return static_cast<PresentationEffectPlan>(static_cast<uint8_t>(result.Value()));
 }
 
 PresentationAutoMountReport Runtime2DApp::QueryPresentationAutoMountReport() const noexcept {
@@ -2957,6 +2936,9 @@ PresentationAutoMountReport Runtime2DApp::QueryPresentationAutoMountReport() con
     out.spineEnabled = b.activeProfileConfig.enableSpine;
     out.computeEnabled = b.activeProfileConfig.enableCompute;
     out.hasSpineValidator = b.validationCallbacks.validateSpine != nullptr;
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    out.hasSpineValidator = out.hasSpineValidator || static_cast<bool>(b.spineActors);
+#endif
     out.catalogMountEpoch =
         b.monotonicCatalogMountEpoch > 0u ? b.monotonicCatalogMountEpoch : b.assemblySession.ActiveMountEpoch();
     out.catalogRecordCount = static_cast<uint32_t>(b.assemblySession.ActiveRecords().Size());
@@ -2998,6 +2980,18 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
     PresentationProfileConfig desiredProfile = b.activeProfileConfig;
     desiredProfile.explicitEmptyCatalog = options.explicitEmptyCatalog || desiredProfile.explicitEmptyCatalog;
     desiredProfile.enableSpine = options.enableSpine || desiredProfile.enableSpine;
+    if (options.requireOfficialSpineVendor && (!desiredProfile.enableSpine || !OfficialSpineAvailable())) {
+        ++b.rejectedCatalogMountCount;
+        return MakeRuntimeError(ErrorCode::UnsupportedPlatform, "official Spine vendor unavailable", 111u);
+    }
+    if (options.requireOfficialSpineVendor && (catalogBytes.IsEmpty() || options.explicitEmptyCatalog)) {
+        ++b.rejectedCatalogMountCount;
+        return MakeRuntimeError(ErrorCode::MissingDependency, "official Spine requires a catalog", 111u);
+    }
+    desiredProfile.enableCompute = options.enableCompute;
+    if (options.defaultEffectExecutionMode > EffectExecutionMode::ForceGpu) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid particle policy", 111u);
+    }
 #if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
     desiredProfile.shippingProfile = true;
 #endif
@@ -3010,12 +3004,14 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
         ++b.rejectedCatalogMountCount;
         return stageRes;
     }
-    Result<void> commitRes = CommitStagedCatalogCandidate(*impl, b, catalogBytes, payloadBytes, staged);
+    Result<void> commitRes = CommitStagedCatalogCandidate(*impl, b, payloadBytes, staged);
     if (commitRes.IsErr()) {
         ++b.rejectedCatalogMountCount;
         return commitRes;
     }
-    b.activeProfileConfig = desiredProfile;
+    impl->configuredPresentationProfile = desiredProfile;
+    impl->presentationProfileConfigured = true;
+    b.effectMode = static_cast<PresentationEffectMode>(options.defaultEffectExecutionMode);
     return Result<void>::Success();
 }
 
@@ -3036,6 +3032,9 @@ Result<void> RegisterRuntimeMaterialPipeline(Runtime2DApp& app, const MaterialPi
     if (effective.deviceEpoch == 0u && impl->device != nullptr) {
         effective.deviceEpoch = static_cast<uint32_t>(impl->device->GetEpoch());
     }
+    if (IsProjectMaterialSlot(*ready.Value(), effective.materialSlotId)) {
+        return MakeRuntimeError(ErrorCode::DuplicateKey, "slot owned by project material", effective.materialSlotId);
+    }
     return ready.Value()->materialRegistry.RegisterOrUpdate(effective, expected);
 }
 
@@ -3053,6 +3052,9 @@ Result<void> RebindRuntimeMaterialPipeline(Runtime2DApp& app, uint32_t materialS
     const uint32_t gen = newGeneration != 0u ? newGeneration : impl->renderer.DeviceGeneration();
     const uint32_t ep = (newEpoch != 0u || impl->device == nullptr) ? newEpoch
                                                                     : static_cast<uint32_t>(impl->device->GetEpoch());
+    if (IsProjectMaterialSlot(*ready.Value(), materialSlotId)) {
+        return MakeRuntimeError(ErrorCode::DuplicateKey, "slot owned by project material", materialSlotId);
+    }
     return ready.Value()->materialRegistry.RebindMaterial(materialSlotId, gen, ep, newPipeline, {}, {}, expected);
 }
 
@@ -3101,41 +3103,47 @@ Result<uint32_t> CreateRuntimeOffscreenTarget(Runtime2DApp& app, uint32_t width,
         return created.GetError();
     }
     const nova::presentation::targets::LogicalTargetHandle handle = created.Value().handle;
-    const rhi::TextureHandle gpuTex = CreateOffscreenBackingTexture(impl->device, impl->allocator, width, height);
-    if (!gpuTex.IsValid()) {
-        (void)b.renderTexturePool.DestroyTarget(worldKey, handle);
-        return Result<uint32_t>::Failure(
-            MakeRuntimeError(ErrorCode::DeviceLost, "failed to create backing RHI offscreen texture", 118u));
-    }
-
     const uint64_t attempt = b.nextPresentationFrameId++;
     const uint32_t poolEpoch = b.renderTexturePool.CurrentDeviceEpoch();
-    Result<nova::presentation::targets::TargetCommandReceipt> beg =
-        b.renderTexturePool.BeginCandidateWrite(worldKey, handle, attempt, nullptr, &b.targetFences);
-    if (beg.IsErr()) {
-        (void)impl->device->DestroyTexture(gpuTex);
+    if (!impl->device || impl->device->IsLost()) {
         (void)b.renderTexturePool.DestroyTarget(worldKey, handle);
-        return beg.GetError();
+        return MakeRuntimeError(ErrorCode::DeviceLost, "offscreen device unavailable", 118u);
     }
+    const auto reserved = impl->ReserveInitialOffscreenBacking(*impl->device, worldKey, handle, attempt);
+    if (!reserved) {
+        (void)b.renderTexturePool.DestroyTarget(worldKey, handle);
+        return reserved.GetError();
+    }
+    rhi::SubmissionToken initialClear{};
+    const auto texture = CreateOffscreenBackingTexture(impl->device, impl->allocator, width, height, initialClear,
+                                                      reserved.Value(), b.unpublishedOffscreenTexture);
+    if (!texture) {
+        (void)b.renderTexturePool.DestroyTarget(worldKey, handle, {poolEpoch, 0u, initialClear.value});
+        return texture.GetError();
+    }
+    const auto gpuTex = texture.Value();
     nova::presentation::targets::SubmissionFenceToken tok{};
     tok.deviceEpoch = poolEpoch;
     tok.queueId = 0u;
-    tok.value = attempt;
+    tok.value = initialClear.value;
     Result<nova::presentation::targets::TargetCommandReceipt> pub =
         b.renderTexturePool.PublishCandidate(worldKey, handle, attempt, tok, true, &b.targetFences);
     if (pub.IsErr()) {
-        (void)impl->device->DestroyTexture(gpuTex);
-        (void)b.renderTexturePool.DestroyTarget(worldKey, handle);
+        (void)impl->device->RetireOffscreenTexture(gpuTex);
+        (void)b.renderTexturePool.DestroyTarget(worldKey, handle, tok);
         return pub.GetError();
     }
-    b.targetFences.MarkQueueCompleted(poolEpoch, 0u, attempt);
+    b.targetFences.MarkQueueCompleted(poolEpoch, 0u, tok.value);
 
+    b.unpublishedOffscreenTexture = {};
+    impl->CommitInitialOffscreenBacking(reserved.Value());
     auto& rec = b.offscreenTargets[freeIdx];
     rec.active = true;
     rec.handle = handle;
     rec.width = width;
     rec.height = height;
     rec.gpuTexture = gpuTex;
+    rec.gpuLastUse = initialClear;
     rec.contentVersion = pub.Value().contentVersion;
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
@@ -3155,6 +3163,48 @@ Result<uint32_t> CreateRuntimeOffscreenTarget(Runtime2DApp& app, uint32_t width,
 #endif
 
     return Result<uint32_t>::Success(handle.slot);
+}
+
+Result<UiScriptImageLease> MountRuntimeUiImageSlot(
+    Runtime2DApp& app, uint32_t documentSlot, StringView windowId, uint64_t slotKey,
+    const UiSlotMountDesc& slot) noexcept {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (!impl || !impl->uiEnabled) return MakeRuntimeError(ErrorCode::InvalidState, "UI not initialized");
+    auto ready = impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) return ready.GetError();
+    return MountUiImage(*impl, *ready.Value(), documentSlot, windowId, slotKey, slot);
+#else
+    (void)app; (void)documentSlot; (void)windowId; (void)slotKey; (void)slot;
+    return MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time");
+#endif
+}
+
+bool RuntimeUiImageWasDrawn(const Runtime2DApp& app, UiScriptImageLease lease, uint64_t textureGuid) noexcept {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    const auto* impl = LookupLivePresentationImpl(app);
+    if (!impl || !impl->livePresentation.bundle || textureGuid == 0u) return false;
+    const auto& b = *impl->livePresentation.bundle;
+    const uint32_t doc = static_cast<uint32_t>(lease.windowLeaseId);
+    if (doc == 0u || doc > b.uiMountedDocs.Size() || !b.uiMountedDocActive[doc - 1u]) return false;
+    const auto& id = b.uiMountedDocs[doc - 1u];
+    const auto& image = b.uiSlotBindings[doc - 1u];
+    if (lease.windowLeaseId != ImageWindowLease(id) || lease.bindingGeneration != id.bindingGeneration ||
+        lease.slotKey == 0u || lease.slotKey != image.slotKey || !IsImageWindowLive(impl->uiWindowStack, image)) return false;
+    if (image.published.documentGeneration != id.documentGeneration ||
+        image.published.bindingGeneration != id.bindingGeneration || image.textureGuid != textureGuid) return false;
+    const auto texture = impl->ResolveSpriteTexture(textureGuid);
+    if (!texture.IsValid() || !b.uiSlotDrawsLastFrame) return false;
+    const auto draws = b.uiBridge.LastFrameDraws();
+    for (size_t i = 0u; i < draws.Size(); ++i) {
+        const auto& draw = draws.Data()[i];
+        if (draw.documentSlot == doc && draw.slotIndex == 0u && draw.sampledTexture == texture &&
+            draw.deviceEpoch == b.uiBridge.DeviceEpoch()) return true;
+    }
+#else
+    (void)app; (void)lease; (void)textureGuid;
+#endif
+    return false;
 }
 
 Result<uint32_t> MountRuntimeUiPresentationDocumentForWindow(Runtime2DApp& app, uint32_t documentSlot,
@@ -3182,6 +3232,20 @@ Result<uint32_t> MountRuntimeUiPresentationDocumentForWindow(Runtime2DApp& app, 
     }
 
     const uint64_t worldKey = impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u;
+    for (size_t i = 0u; i < b.uiMountedDocs.Size(); ++i) {
+        const auto& image = b.uiSlotBindings[i];
+        if (image.slotKey == 0u) continue;
+        if (i + 1u == documentSlot || b.uiMountedDocWindowIds[i].Equals(windowId)) {
+            return MakeRuntimeError(ErrorCode::AlreadyExists, "close the script image document before remounting");
+        }
+        for (size_t j = 0u; j < slots.Size(); ++j) {
+            const auto& slot = slots[j];
+            const uint64_t source = slot.sourceInstanceId != 0u ? slot.sourceInstanceId : j + 1u;
+            if (!slot.targetSlot && !slot.spineActor && source == image.sourceInstanceId) {
+                return MakeRuntimeError(ErrorCode::AlreadyExists, "script image source is private to another window");
+            }
+        }
+    }
     FixedArray<ui_presentation::SlotBindingDesc, ui_presentation::kMaxSlotsPerDocument> bindings{};
     for (size_t i = 0u; i < slots.Size(); ++i) {
         const UiSlotMountDesc& s = slots[i];
@@ -3196,7 +3260,19 @@ Result<uint32_t> MountRuntimeUiPresentationDocumentForWindow(Runtime2DApp& app, 
         dst.sourceWorldKey = worldKey;
         dst.sourceExtent = Vec2(s.sourceWidth > 0.0f ? s.sourceWidth : 128.0f,
                                 s.sourceHeight > 0.0f ? s.sourceHeight : 128.0f);
-        if (s.targetSlot != 0u) {
+        if (s.spineActor) {
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+            if (!b.spineActors || s.targetSlot != 0u || s.ownedByDocument || !s.worldSpaceSource ||
+                !b.spinePreview.HasActor(worldKey, s.sourceInstanceId)) {
+                return MakeRuntimeError(ErrorCode::InvalidHandle, "expected a live borrowed world Spine actor");
+            }
+            dst.sourceKind = ui_presentation::SlotSourceKind::SpineActor;
+            dst.renderMode = ui_presentation::SlotRenderMode::Direct;
+            dst.sourceInstanceId = s.sourceInstanceId;
+#else
+            return MakeRuntimeError(ErrorCode::UnsupportedPlatform, "Spine disabled");
+#endif
+        } else if (s.targetSlot != 0u) {
             dst.sourceKind = ui_presentation::SlotSourceKind::RenderTexture;
             dst.renderMode = ui_presentation::SlotRenderMode::Sample;
             dst.sampleTargetSlot = s.targetSlot;
@@ -3266,6 +3342,7 @@ Result<void> CloseRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t docu
         b.uiMountedDocActive[documentSlot - 1u] = false;
         b.uiMountedDocs[documentSlot - 1u] = ui_presentation::DocumentTableIdentity{};
         b.uiMountedDocWindowIds[documentSlot - 1u].Clear();
+        b.uiSlotBindings[documentSlot - 1u] = {};
     }
     return res;
 #else
@@ -3383,6 +3460,30 @@ Result<void> RecoverRuntimePresentationAfterRebind(Runtime2DApp& app) noexcept {
     return Result<void>::Success();
 }
 
+Result<Vec2> QueryRuntimeVfxAnchor(const Runtime2DApp& app,
+                                   const ::nova::presentation::contract::PresentationHandle& handle) noexcept {
+    namespace pc = ::nova::presentation::contract;
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (!impl || !impl->livePresentation.bundle) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation is not initialized");
+    }
+    if (handle.kind != pc::ObjectKind::EffectInstance || handle.generation != 1u ||
+        !handle.MatchesSessionAndWorld(impl->runtimeSessionId,
+                                      pc::WorldKey{impl->activeWorldKey ? impl->activeWorldKey : 1u})) {
+        return MakeRuntimeError(ErrorCode::InvalidHandle, "VFX handle does not match this world");
+    }
+    const auto& b = *impl->livePresentation.bundle;
+    for (const auto& slot : b.liveVfxSlots.AsSpan()) {
+        if (slot.active && slot.worldKey == handle.world.raw && slot.instanceId == handle.slot &&
+            handle.MatchesPlay(slot.playGeneration)) {
+            if (slot.gpu.Active() && !slot.gpu.Finished()) return slot.sampledAnchor;
+            if (slot.instance.IsInitialized() && !slot.instance.IsFinished()) return slot.instance.CurrentAnchor();
+            break;
+        }
+    }
+    return MakeRuntimeError(ErrorCode::InvalidHandle, "VFX play expired");
+}
+
 RuntimePresentationTelemetry QueryRuntimePresentationTelemetry(const Runtime2DApp& app) noexcept {
     RuntimePresentationTelemetry out{};
     const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
@@ -3427,13 +3528,14 @@ RuntimePresentationTelemetry QueryRuntimePresentationTelemetry(const Runtime2DAp
         }
         out.presentationSceneNodeCount = liveNodes;
     }
-    out.activeTweenRoots = b.tweenEngine.Stats().liveRoots;
+    out.activeTweenRoots = b.tweenEngine->Stats().liveRoots;
     out.tweenStepsExecuted = b.tweenStepsExecuted;
 
     uint32_t activeVfx = 0u;
     uint32_t activeParticles = 0u;
-    for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
-        const auto& slot = b.activeCpuVfx.Data()[i];
+    for (size_t i = 0u; i < b.liveVfxSlots.Size(); ++i) {
+        const auto& slot = b.liveVfxSlots.Data()[i];
+        if (slot.active) out.pendingVfxLocalSteps += slot.clock.pending / slot.clock.kUnitsPerStep;
         if (!slot.active || !slot.instance.IsInitialized()) {
             continue;
         }
@@ -3446,11 +3548,28 @@ RuntimePresentationTelemetry QueryRuntimePresentationTelemetry(const Runtime2DAp
             activeParticles += ns.aliveCount;
         }
     }
+    out.acceptedVfxLocalSteps = b.acceptedVfxLocalSteps;
+    out.rejectedVfxAdvances = b.rejectedVfxAdvances;
+    out.lastVfxAdvanceError = b.lastVfxAdvanceError;
+    out.backlogOnlyVfxLocalSteps = b.backlogOnlyVfxLocalSteps;
     out.activeCpuVfxEffects = activeVfx;
     out.activeCpuVfxParticles = activeParticles;
     out.extractedCpuVfxQuads = b.lastExtractedVfxQuads;
+    out.extractedCpuVfxTrails = b.lastExtractedTrails;
+    out.extractedComputeVfxImages = b.lastExtractedGpuImages;
+    out.computeRoutedEffects = b.computeRouted;
+    out.computeRejectedForceGpuCount = b.forceGpuRejected;
+    out.computeEnabled = b.activeProfileConfig.enableCompute;
+    out.spineEnabled = b.activeProfileConfig.enableSpine;
+    out.defaultEffectExecutionMode = static_cast<uint8_t>(b.effectMode);
+    out.receiptOverflowRejected = b.receiptOverflowRejected;
     out.activeSpriteDraws = static_cast<uint32_t>(b.activeSpriteDraws.Size());
     out.extractedSpriteSegments = b.lastExtractedSpriteSegments;
+    out.extractedSpriteItems = b.lastExtractedSpriteItems;
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+    out.spineWorldDraws = b.lastSpineWorldDraws;
+    out.spinePoseEvaluations = b.spineActors ? b.spineActors->PoseEvaluations() : 0u;
+#endif
     const nova::presentation::targets::RenderTexturePoolStats rtStats = b.renderTexturePool.Stats();
     out.activeLogicalRenderTextures = rtStats.activeLogicalCount;
     out.renderTextureDeviceEpoch = rtStats.currentDeviceEpoch;

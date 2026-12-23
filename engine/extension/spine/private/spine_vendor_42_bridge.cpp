@@ -216,21 +216,6 @@ inline constexpr uint32_t kSlotWingKey = 50u;
     return nullptr;
 }
 
-inline void CopyEventText(SpineTrackEvent& evt, const char* text) noexcept {
-    evt.stringLen = 0u;
-    memset(evt.stringBytes, 0, sizeof(evt.stringBytes));
-    if (text == nullptr) {
-        return;
-    }
-    const size_t rawLen = strlen(text);
-    const size_t capped = rawLen < (kMaxSpineEventTextBytes - 1u) ? rawLen : (kMaxSpineEventTextBytes - 1u);
-    if (capped > 0u) {
-        memcpy(evt.stringBytes, text, capped);
-    }
-    evt.stringBytes[capped] = '\0';
-    evt.stringLen = static_cast<uint32_t>(capped);
-}
-
 // Memory-only Spine TextureLoader: maps atlas pages to 1-based page indices without opening files or GPU objects.
 class NovaMemoryTextureLoader final : public ::spine::TextureLoader {
 public:
@@ -569,7 +554,10 @@ void NovaAnimListener::callback(::spine::AnimationState* /*state*/, ::spine::Eve
                     out.localTime = event->getTime();
                     out.intValue = event->getIntValue();
                     out.floatValue = event->getFloatValue();
-                    CopyEventText(out, event->getStringValue().buffer());
+                    const auto& name = event->getData().getName();
+                    const auto& value = event->getStringValue();
+                    out.AssignText(StringView(name.buffer(), name.length()),
+                                   StringView(value.buffer(), value.length()));
                 }
                 break;
         }
@@ -1047,8 +1035,6 @@ Result<void> SpinePrivateBridge::ResetInstanceForPool(SpineInstanceHandle instan
     for (uint32_t i = 0u; i < kMaxTrackPlayMappings; ++i) {
         inst->playBindings[i] = PlayIdBinding{};
     }
-    delete inst->combinedSkin;
-    inst->combinedSkin = nullptr;
     inst->skinCount = 0u;
     inst->overrideCount = 0u;
     inst->hasDrawOrderOverride = false;
@@ -1064,6 +1050,8 @@ Result<void> SpinePrivateBridge::ResetInstanceForPool(SpineInstanceHandle instan
     }
     inst->skeleton->setSkin(static_cast<::spine::Skin*>(nullptr));
     inst->skeleton->setToSetupPose();
+    delete inst->combinedSkin;
+    inst->combinedSkin = nullptr;
     inst->skeleton->setTime(0.0f);
     inst->skeleton->updateWorldTransform(::spine::Physics_Reset);
     return Result<void>::Success();
@@ -1221,7 +1209,8 @@ Result<void> SpinePrivateBridge::SetSkinCombination(SpineInstanceHandle instance
         }
     }
 
-    delete inst->combinedSkin;
+    // Skeleton::setSkin consults the old skin to transfer its attached slots.
+    ::spine::Skin* previousSkin = inst->combinedSkin;
     inst->combinedSkin = nextSkin;
     inst->skinCount = static_cast<uint32_t>(skinLayers.Size());
     for (uint32_t i = 0u; i < inst->skinCount; ++i) {
@@ -1231,6 +1220,7 @@ Result<void> SpinePrivateBridge::SetSkinCombination(SpineInstanceHandle instance
     // spine.md §3.3 step 2: setSkin then setSlotsToSetupPose before next track application.
     inst->skeleton->setSkin(inst->combinedSkin);
     inst->skeleton->setSlotsToSetupPose();
+    delete previousSkin;
     inst->ApplyPersistentOverridesToSkeleton();
     return Result<void>::Success();
 }
@@ -1305,6 +1295,43 @@ Result<void> SpinePrivateBridge::SetSlotDrawOrder(SpineInstanceHandle instance,
     }
     inst->ApplyPersistentOverridesToSkeleton();
     return Result<void>::Success();
+}
+
+bool SpinePrivateBridge::HasBoneKey(SpineInstanceHandle instance, uint32_t boneKey) const noexcept {
+    const auto* inst = IsInitialized() && boneKey != 0u ? m_impl->ResolveInstance(instance) : nullptr;
+    if (!inst || !inst->skeleton) {
+        return false;
+    }
+    // Use the exact pose mapping. A named bone may collide with another bone's one-based index.
+    auto& bones = inst->skeleton->getBones();
+    bool found = false;
+    for (size_t i = 0u; i < bones.size(); ++i) {
+        if (MapBoneKey(bones[i]->getData(), static_cast<uint32_t>(i)) != boneKey) {
+            continue;
+        }
+        if (found) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+bool SpinePrivateBridge::HasSlotKey(SpineInstanceHandle instance, uint32_t slotKey) const noexcept {
+    const auto* inst = IsInitialized() && slotKey != 0u ? m_impl->ResolveInstance(instance) : nullptr;
+    if (!inst || !inst->skeleton)
+        return false;
+    // Preserve the legacy mapping but never admit a slot that can emit the same marker twice.
+    auto& slots = inst->skeleton->getSlots();
+    bool found = false;
+    for (size_t i = 0u; i < slots.size(); ++i) {
+        if (MapSlotKey(slots[i]->getData(), static_cast<uint32_t>(i)) != slotKey)
+            continue;
+        if (found)
+            return false;
+        found = true;
+    }
+    return found;
 }
 
 Result<void> SpinePrivateBridge::SetSlotVisible(SpineInstanceHandle instance, uint32_t slotKey, bool visible) noexcept {

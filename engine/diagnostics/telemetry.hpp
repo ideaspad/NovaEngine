@@ -270,6 +270,7 @@ struct GpuReadbackResult {
     bool timestampSupported = true;
     bool disjoint = false;
     bool deviceLost = false;
+    bool dropped = false;
 };
 
 struct GpuPassSample {
@@ -312,6 +313,10 @@ public:
                                                  GpuPassSample& outSample) const noexcept;
 
 private:
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    // Keep preflight capacity drops visible in the same counter as backend drops.
+    friend class FrameProfiler;
+#endif
     struct PendingQuery {
         char passName[32]{};
         uint64_t submissionFrameId = 0;
@@ -399,6 +404,78 @@ private:
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
 namespace nova::diag {
+
+// Owned and called exclusively by the runtime thread. An advance may fail or skip
+// presentation, so attempts, presentation IDs and delayed GPU submissions are distinct.
+struct FrameIdentity {
+    // Opaque and unique per linked engine, zero when absent. Concurrent profilers
+    // can interleave attempts. Use presentedFrame for presentation sequence numbers.
+    uint64_t attempt = 0;
+    uint64_t presentedFrame = 0;
+    uint64_t worldKey = 0;
+    uint64_t simTick = 0;
+    uint32_t deviceGeneration = 0;
+};
+
+class FrameProfiler {
+public:
+    enum class Stage : uint8_t { Simulate, Extract, Render, Count };
+    enum Metric : uint32_t {
+        IntervalMs = 1, CpuTickMs, SimulateMs, ExtractMs, RenderMs, CommittedSteps, Presented, GpuPassMs
+    };
+
+    FrameProfiler() noexcept;
+    void Begin(double intervalSeconds, uint64_t startNs) noexcept;
+    void RecordStage(Stage stage, uint64_t startNs, uint64_t endNs) noexcept;
+    void End(uint64_t endNs, FrameIdentity identity, uint32_t steps) noexcept;
+    void OnDeviceLost() noexcept;
+    // Each attempt accepts up to kMaxPendingQueries distinct query IDs. Never
+    // reuse an ID in that attempt, even after it completes or on a different queue.
+    // Enqueue on the runtime thread after submission. Pass back the original identity
+    // with every readback, even when the backend has recycled a query index.
+    [[nodiscard]] ErrorCode SubmitGpuPass(uint32_t queryId, StringView pass, uint32_t queue = 0) noexcept;
+    [[nodiscard]] ErrorCode CompleteGpuPass(const FrameIdentity& submission, GpuReadbackResult readback) noexcept;
+    [[nodiscard]] const DiagnosticsServer& Metrics() const noexcept { return m_metrics; }
+    [[nodiscard]] const FrameIdentity& Latest() const noexcept { return m_latest; }
+    [[nodiscard]] const FrameIdentity& GpuSubmission() const noexcept { return m_gpuSubmission; }
+    [[nodiscard]] const GpuPassSample& LatestGpuPass() const noexcept { return m_lastPass; }
+    [[nodiscard]] const CpuProfiler& Cpu() const noexcept { return m_cpu; }
+    [[nodiscard]] const GpuTimestampCorrelator& Gpu() const noexcept { return m_gpu; }
+    [[nodiscard]] uint64_t WriteFailures() const noexcept { return m_writeFailures; }
+
+private:
+    void Publish(uint32_t id, MetricValue value) noexcept;
+    void ClearGpu(UnavailableReason reason) noexcept;
+    static constexpr size_t kStages = static_cast<size_t>(Stage::Count);
+    struct StageTotal {
+        uint64_t durationNs = 0;
+        bool sampled = false;
+        bool invalid = false;
+    };
+    struct PendingPass {
+        FrameIdentity frame{};
+        uint32_t queryId = 0;
+        // Independent column: the first m_issuedCount entries remember all IDs
+        // issued this attempt, even after the corresponding pending slots drain.
+        uint32_t issuedQueryId = 0;
+    };
+    DiagnosticsServer m_metrics{};
+    CpuProfiler m_cpu{};
+    GpuTimestampCorrelator m_gpu{};
+    PendingPass m_pending[GpuTimestampCorrelator::kMaxPendingQueries]{};
+    StageTotal m_stages[kStages]{};
+    FrameIdentity m_latest{};
+    FrameIdentity m_gpuSubmission{};
+    GpuPassSample m_lastPass{};
+    uint64_t m_attempt = 0;
+    uint64_t m_lastPresent = 0;
+    uint64_t m_startNs = 0;
+    uint64_t m_writeFailures = 0;
+    MetricValue m_interval{};
+    bool m_recording = false;
+    bool m_deviceLost = false;
+    uint32_t m_issuedCount = 0;
+};
 
 class ScopedCpuZone {
 public:

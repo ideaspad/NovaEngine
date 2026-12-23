@@ -1,6 +1,7 @@
 #include "material_pipeline_registry.hpp"
 
 #include <string.h>
+#include <utility>
 
 namespace nova::runtime2d::presentation {
 
@@ -91,10 +92,11 @@ Result<void> MaterialPipelineRegistry::Initialize(AllocatorContext allocator, si
     if (!allocator.IsValid() || maxSlots == 0u || maxSlots > 4096u) {
         return Result<void>::Failure(MakeRegistryError(ErrorCode::InvalidArgument, "invalid registry config", 2u));
     }
-    m_entries = Array<MaterialPipelineEntry>(allocator);
-    if (!m_entries.Reserve(maxSlots)) {
+    Array<MaterialPipelineEntry> entries(allocator);
+    if (!entries.Reserve(maxSlots)) {
         return Result<void>::Failure(MakeRegistryError(ErrorCode::OutOfMemory, "registry reserve failed", 3u));
     }
+    m_entries = std::move(entries);
     m_capacity = maxSlots;
     m_initialized = true;
     return Result<void>::Success();
@@ -104,6 +106,28 @@ void MaterialPipelineRegistry::Reset() noexcept {
     m_entries.Clear();
     m_capacity = 0u;
     m_initialized = false;
+}
+
+Result<void> MaterialPipelineRegistry::StageFrom(const MaterialPipelineRegistry& active) noexcept {
+    if (this == &active || !active.m_initialized || m_initialized) {
+        return MakeRegistryError(ErrorCode::InvalidState, "invalid material registry staging", 4u);
+    }
+    auto prepared = Initialize(active.m_entries.GetAllocator(), active.m_capacity);
+    if (!prepared) return prepared;
+    for (const auto& entry : active.m_entries.AsSpan()) {
+        if (!m_entries.TryPushBack(entry)) {
+            Reset();
+            return MakeRegistryError(ErrorCode::OutOfMemory, "copy material index failed", 5u);
+        }
+    }
+    return Result<void>::Success();
+}
+
+void MaterialPipelineRegistry::CommitStaged(MaterialPipelineRegistry&& staged) noexcept {
+    m_entries = std::move(staged.m_entries);
+    m_capacity = staged.m_capacity;
+    m_initialized = staged.m_initialized;
+    staged.Reset();
 }
 
 Result<void> MaterialPipelineRegistry::RegisterOrUpdate(const MaterialPipelineDesc& desc,
@@ -349,6 +373,32 @@ Result<void> BindAppMaterialRegistry(const void* appKey, MaterialPipelineRegistr
         }
     }
     return Result<void>::Failure(MakeRegistryError(ErrorCode::OutOfCapacity, "app registry binding table full", 51u));
+}
+
+Result<void> BindAppMaterialRegistryPair(const void* appKey, const void* rendererKey,
+                                        MaterialPipelineRegistry& registry) noexcept {
+    if (!appKey || !rendererKey || appKey == rendererKey || !registry.IsInitialized()) {
+        return MakeRegistryError(ErrorCode::InvalidArgument, "invalid registry binding pair", 54u);
+    }
+    AppRegistryBinding* app = nullptr;
+    AppRegistryBinding* renderer = nullptr;
+    AppRegistryBinding* available[2]{};
+    size_t count = 0;
+    for (size_t i = 0; i < kMaxAttachedRuntimeApps; ++i) {
+        auto& slot = g_appBindings[i];
+        if (slot.appKey == appKey) app = &slot;
+        if (slot.appKey == rendererKey) renderer = &slot;
+        if (!slot.appKey && count < 2u) available[count++] = &slot;
+    }
+    if (!app && count) app = available[--count];
+    if (!renderer && count) renderer = available[--count];
+    if (!app || !renderer) {
+        return MakeRegistryError(ErrorCode::OutOfCapacity, "app registry binding pair unavailable", 55u);
+    }
+    app->appKey = appKey;
+    renderer->appKey = rendererKey;
+    app->registry = renderer->registry = &registry;
+    return Result<void>::Success();
 }
 
 Result<void> SetAppLifecycleCallbacks(const void* appKey, const AppLifecycleCallbacks& callbacks) noexcept {

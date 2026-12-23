@@ -83,9 +83,18 @@ private:
 [[nodiscard]] Result<void> ValidateStateSchema(const StateSchema& schema,
                                                ReloadDiagnostic* diagnostic = nullptr) noexcept;
 // Validates a candidate StateSchema against a frozen ClassDB type table (C19-01 contract):
-// verifies stableFieldId existence, exactTypeGuid, Save/Observe flags, and tombstone preservation.
+// verifies both sides of the Save/Observe projection, exact types, capabilities and tombstones.
 [[nodiscard]] Result<void> ValidateStateSchemaAgainstClassDB(const ClassDB& db, const StateSchema& schema,
                                                              ReloadDiagnostic* diagnostic = nullptr) noexcept;
+// Bind an unannotated script declaration to the frozen contract. Failure never
+// partially publishes permissions into the candidate.
+[[nodiscard]] Result<void> BindStateSchemaToClassDB(const ClassDB& db, StateSchema& candidate,
+                                                    ReloadDiagnostic* diagnostic = nullptr) noexcept;
+// Preflight applies to the program itself, including programs with no live instances.
+// Removing reflected or exact-typed fields requires an explicit tombstone. Fully
+// dynamic scripts without a published field contract can change their local slots.
+[[nodiscard]] Result<void> ValidateStateEvolution(const StateSchema& source, const StateSchema& target,
+                                                  ReloadDiagnostic* diagnostic = nullptr) noexcept;
 // Checks candidate ClassDB compatibility against baseline ClassDB via ClassDB::CheckCompatibilityDetailed
 // and surfaces the deterministic first incompatibility in ReloadDiagnostic.
 [[nodiscard]] Result<void> CheckClassDBMigrationCompatibility(const ClassDB& baselineDb,

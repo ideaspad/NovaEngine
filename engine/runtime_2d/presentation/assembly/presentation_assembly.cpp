@@ -540,6 +540,15 @@ Result<void> PresentationAssemblySession::ConfigureRuntimeProfile(const Presenta
     return Result<void>::Success();
 }
 
+void PresentationAssemblySession::PublishPreparedCatalog(PresentationAssemblySession&& prepared) noexcept {
+    m_activeRecords = static_cast<Array<NpacRecordInfo>&&>(prepared.m_activeRecords);
+    m_config = prepared.m_config;
+    m_activeCatalogSha256 = prepared.m_activeCatalogSha256;
+    m_residentExtensionPools = prepared.m_residentExtensionPools;
+    m_activeEmptyCatalog = prepared.m_activeEmptyCatalog;
+    ++m_mountEpoch;
+}
+
 Result<void> PresentationAssemblySession::MountExplicitEmptyCatalog() noexcept {
     if (!m_initialized) {
         return Result<void>::Failure(MakeAssemblyError(ErrorCode::InvalidState, "assembly not initialized", 10u));
@@ -927,12 +936,21 @@ Result<EffectResolvedPlan> PresentationAssemblySession::SelectEffectExecutionPla
         return Result<EffectResolvedPlan>::Failure(
             MakeAssemblyError(ErrorCode::InvalidState, "assembly not initialized", 50u));
     }
+    return ResolveEffectPlan(m_config, mode, hasDependencyGroup, hasAnalyticPlan);
+}
+
+Result<EffectResolvedPlan> ResolveEffectPlan(const PresentationProfileConfig& profile,
+                                                              EffectExecutionMode mode, bool hasDependencyGroup,
+                                                              bool hasAnalyticPlan) noexcept {
+    if (mode > EffectExecutionMode::ForceGpu) {
+        return MakeAssemblyError(ErrorCode::InvalidArgument, "invalid particle policy", 50u);
+    }
     if (mode == EffectExecutionMode::CpuOnly) {
         return Result<EffectResolvedPlan>::Success(EffectResolvedPlan::CpuReference);
     }
     if (mode == EffectExecutionMode::ForceGpu) {
         if (hasDependencyGroup) {
-            if (!m_config.enableCompute) {
+            if (!profile.enableCompute) {
                 return Result<EffectResolvedPlan>::Failure(
                     MakeAssemblyError(ErrorCode::UnsupportedPlatform,
                                       "ForceGpu rejected for dependency group while Compute is disabled in P23", 51u));
@@ -949,7 +967,7 @@ Result<EffectResolvedPlan> PresentationAssemblySession::SelectEffectExecutionPla
     if (!hasDependencyGroup && hasAnalyticPlan) {
         return Result<EffectResolvedPlan>::Success(EffectResolvedPlan::AnalyticGpu);
     }
-    if (hasDependencyGroup && m_config.enableCompute) {
+    if (hasDependencyGroup && profile.enableCompute) {
         return Result<EffectResolvedPlan>::Success(EffectResolvedPlan::ComputeGpu);
     }
     return Result<EffectResolvedPlan>::Success(EffectResolvedPlan::CpuReference);

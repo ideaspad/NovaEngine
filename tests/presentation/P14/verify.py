@@ -159,7 +159,8 @@ def load_msvc_env(vcvars: Path) -> dict[str, str]:
     for line in res.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            env[k] = v
+            # vcvars may emit Path. A plain dict, unlike os.environ on Windows, is case sensitive.
+            env["PATH" if k.upper() == "PATH" else k] = v
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # Ensure ninja.exe from C:\nv41sdk is reachable if not already on PATH
     if Path("C:/nv41sdk/ninja.exe").exists():

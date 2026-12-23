@@ -1,5 +1,7 @@
 #include "renderer_2d.hpp"
 
+#include "memory/ownership.hpp"
+
 #include <new>
 #include <string.h>
 
@@ -238,7 +240,8 @@ static_assert(offsetof(PostViewportData, half) == 256u);
 
 [[nodiscard]] R2D_NOINLINE Result<Array<uint8_t>> PackNrg1Texture(AllocatorContext alloc, uint32_t width,
                                                                   uint32_t height,
-                                                                  Span<const uint8_t> rgbaPixels) noexcept {
+                                                                  Span<const uint8_t> rgbaPixels,
+                                                                  Array<uint8_t>* scratch = nullptr) noexcept {
     if (width == 0u || height == 0u || width > 4096u || height > 4096u) {
         return Result<Array<uint8_t>>::Failure(
             MakeRendererError(ErrorCode::InvalidArgument, "invalid NRG1 texture dimensions", 21u));
@@ -249,6 +252,10 @@ static_assert(offsetof(PostViewportData, half) == 256u);
             MakeRendererError(ErrorCode::InvalidArgument, "RGBA8 byte size mismatch", 22u));
     }
     Array<uint8_t> out(alloc);
+    if (scratch) {
+        out = std::move(*scratch);
+        out.Clear();
+    }
     const size_t total = static_cast<size_t>(expectedBytes) + 8u;
     if (!out.Reserve(total)) {
         return Result<Array<uint8_t>>::Failure(
@@ -325,7 +332,6 @@ struct Renderer2DImpl {
         uint32_t width = 0u;
         uint32_t height = 0u;
         asset::UploadTicket uploadTicket{};
-        Array<uint8_t> cachedRgba;
     };
 
     struct FramePassState {
@@ -1106,14 +1112,21 @@ struct Renderer2DImpl {
 
     struct OffscreenTargetGpuSlot {
         bool occupied = false;
+        bool retiring = false;
         rhi::TextureHandle texture{};
         rhi::TextureViewHandle view{};
         uint32_t deviceGeneration = 0u;
         uint64_t lastUsedSeq = 0u;
         OffscreenRingBuffers ring[Renderer2D::kFrameSlots]{};
+        rhi::CommandBuffer commands;
+        Array<render::BatchUpload2D> uploads;
+        Array<uint8_t> uploadStorage;
+        uint32_t preparedRing = 0u;
+        bool prepared = false;
     };
 
     struct OffscreenBindGroupEntry {
+        bool retiring = false;
         bool occupied = false;
         bool isMesh = false;
         rhi::TextureViewHandle views[4]{};
@@ -1177,12 +1190,12 @@ struct Renderer2DImpl {
           clearPass(&passState),
           batchPass(&passState),
           offscreenBgPairsScratch(alloc),
+          prefixUploads(alloc),
           offscreenBindingsScratch(alloc),
           plannedUploadsScratch(alloc),
           bufferRangesScratch(alloc),
           retiredExternalViews(alloc),
           retiredSprites(alloc) {
-        stagedSprite.cachedRgba = Array<uint8_t>(alloc);
     }
 
     static uint64_t SampleClockStatic(void* raw) noexcept {
@@ -1236,8 +1249,22 @@ struct Renderer2DImpl {
     FramePathTelemetry lastPathTelemetry{};
     FixedArray<OffscreenTargetGpuSlot, kMaxOffscreenGpuTargets> offscreenSlots{};
     FixedArray<OffscreenBindGroupEntry, kOffscreenBindGroupCacheLimit> offscreenBgCache{};
+    bool hasRetiringOffscreenGroups = false;
+    bool hasRetiringAttachments = false;
     uint64_t offscreenSeq = 0u;
     Array<rhi::BindGroupHandle> offscreenBgPairsScratch;
+    Array<rhi::PlannedUploadDesc> prefixUploads;
+    FixedArray<rhi::PlannedSegmentDesc, kMaxOffscreenGpuTargets> prefixSegments{};
+    FixedArray<rhi::TextureHandle, kMaxOffscreenGpuTargets> prefixColors{};
+    FixedArray<uint32_t, kMaxOffscreenGpuTargets> prefixSlots{};
+    uint32_t prefixCount = 0u;
+    uint32_t submittedPrefix = 0u;
+    bool submittingPrefix = false;
+    uint64_t pinnedFromSeq = UINT64_MAX;
+    rhi::SubmissionToken currentMainToken{};
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    bool failNextOffscreenBinding = false;
+#endif
     Array<render::BatchBindings2D> offscreenBindingsScratch;
     void* runtimeHookCtx = nullptr;
     Result<void> (*runtimeOnRebound)(void* ctx, uint32_t newGeneration, rhi::IDevice* activeDevice) noexcept = nullptr;
@@ -1245,6 +1272,9 @@ struct Renderer2DImpl {
     void (*runtimeOnShutdown)(void* ctx) noexcept = nullptr;
     uint32_t graphResourceVersion = 1u;
     uint32_t graphFrameIndex = 0u;
+    // Offscreen passes are encoded serially. FinishInto copies each stream
+    // into its target slot before the next pass reuses the scratch storage.
+    rhi::CommandEncoder offscreenEncoder{};
     rhi::CommandEncoder segEncoders[2]{};
     rhi::CommandBuffer segCmdBufs[2]{};
     Array<render::PlannedBufferUpload> plannedUploadsScratch;
@@ -1258,6 +1288,14 @@ struct Renderer2DImpl {
     Array<RetiredExternalViewEntry> retiredExternalViews;
     ExternalViewCacheStats externalViewStats{};
     uint64_t localBusyFrameRejections = 0u;
+    struct ProjectTextureBatch {
+        Unique<Array<ProjectTextureEntry>> next;
+        bool touched[kMaxProjectTextures]{};
+        size_t finalCount = 0u;
+        bool rejected = false;
+        bool changed = false;
+    };
+    Unique<ProjectTextureBatch> textureBatch;
     Array<ProjectTextureEntry>* projectTextures = nullptr;
     Result<void> (*rebuildProjectTexturesFn)(Renderer2DImpl&, rhi::IDevice&, void*,
                                              Result<void> (*)(void*, rhi::TextureHandle, uint32_t, uint32_t,
@@ -1371,6 +1409,8 @@ R2D_NOINLINE Result<void> Renderer2D::CreateOffscreenTargetHandles(uint32_t widt
     }
     rhi::TextureDesc td{};
     td.label = R2D_LABEL("Runtime2D.ColorTarget");
+    td.hasOptimizedClearColor = true;
+    td.optimizedClearColor = kMainClearColor;
     td.dimension = rhi::TextureDimension::Dim2D;
     td.format = m_colorFormat;
     td.extent = rhi::Extent3D{width, height, 1u};
@@ -1384,13 +1424,10 @@ R2D_NOINLINE Result<void> Renderer2D::CreateOffscreenTargetHandles(uint32_t widt
         step = TakeHandle(m_device->CreateTextureView(outTex, tvd), outView);
     }
     if (step.IsErr()) {
-        if (outView.IsValid()) {
-            (void)m_device->DestroyTextureView(outView);
-            outView = rhi::TextureViewHandle{};
-        }
         if (outTex.IsValid()) {
-            (void)m_device->DestroyTexture(outTex);
-            outTex = rhi::TextureHandle{};
+            (void)m_device->RetireOffscreenTexture(outTex, outView);
+            outView = {};
+            outTex = {};
         }
         m_device->Poll();
     }
@@ -1409,19 +1446,12 @@ Result<void> Renderer2D::CreateOffscreenTarget(uint32_t width, uint32_t height) 
 }
 
 void Renderer2D::DestroyOffscreenTarget() noexcept {
-    if (m_device == nullptr) {
-        m_colorView = rhi::TextureViewHandle{};
-        m_colorTex = rhi::TextureHandle{};
-        return;
+    // Unlike a world attachment, the renderer owns both handles of ColorTarget.
+    if (m_device && !m_device->IsLost() && m_colorTex.IsValid()) {
+        (void)m_device->RetireOffscreenTexture(m_colorTex, m_colorView);
     }
-    if (m_colorView.IsValid()) {
-        (void)m_device->DestroyTextureView(m_colorView);
-        m_colorView = rhi::TextureViewHandle{};
-    }
-    if (m_colorTex.IsValid()) {
-        (void)m_device->DestroyTexture(m_colorTex);
-        m_colorTex = rhi::TextureHandle{};
-    }
+    m_colorView = {};
+    m_colorTex = {};
 }
 
 R2D_NOINLINE Result<void> Renderer2D::EnsureSlotBuffer(rhi::BufferHandle& buf, size_t& capBytes, size_t neededBytes,
@@ -1591,6 +1621,27 @@ R2D_NOINLINE void DestroyPostResourcesInternal(Renderer2DImpl& impl, rhi::IDevic
     p.capturedWorldHeight = 0u;
     p.capturedFullWidth = 0u;
     p.capturedFullHeight = 0u;
+}
+
+// A full deletion queue leaves the group live. Keep its slot and views until
+// a later poll makes room. This also protects the retiring parent texture.
+void RetireOffscreenGroup(Renderer2DImpl& impl, rhi::IDevice& device,
+                          Renderer2DImpl::OffscreenBindGroupEntry& entry) noexcept {
+    if (entry.group.IsValid() && device.DestroyBindGroup(entry.group).IsErr()) {
+        entry.retiring = true;
+        impl.hasRetiringOffscreenGroups = true;
+        return;
+    }
+    entry = {};
+}
+
+void RetryOffscreenGroups(Renderer2DImpl& impl, rhi::IDevice& device) noexcept {
+    if (!impl.hasRetiringOffscreenGroups) return;
+    impl.hasRetiringOffscreenGroups = false;
+    for (uint32_t i = 0u; i < kOffscreenBindGroupCacheLimit; ++i) {
+        auto& entry = impl.offscreenBgCache[i];
+        if (entry.retiring) RetireOffscreenGroup(impl, device, entry);
+    }
 }
 
 R2D_NOINLINE void DestroyOffscreenGpuResourcesInternal(Renderer2DImpl& impl, rhi::IDevice* device,
@@ -2113,7 +2164,7 @@ R2D_NOINLINE void InstallPostHooksInternal(Renderer2DImpl& impl) noexcept {
     const rhi::TextureViewHandle (&views)[4], rhi::SamplerHandle sampler) noexcept {
     const uint64_t seq = ++impl.offscreenSeq;
     uint32_t freeIdx = kOffscreenBindGroupCacheLimit;
-    uint32_t lruIdx = 0u;
+    uint32_t lruIdx = kOffscreenBindGroupCacheLimit;
     uint64_t lruSeq = UINT64_MAX;
     for (uint32_t i = 0u; i < kOffscreenBindGroupCacheLimit; ++i) {
         Renderer2DImpl::OffscreenBindGroupEntry& e = impl.offscreenBgCache[i];
@@ -2123,6 +2174,7 @@ R2D_NOINLINE void InstallPostHooksInternal(Renderer2DImpl& impl) noexcept {
             }
             continue;
         }
+        if (e.retiring) continue;
         const bool viewsMatch = isMesh
                                     ? (e.views[0] == views[0])
                                     : (e.views[0] == views[0] && e.views[1] == views[1] && e.views[2] == views[2] &&
@@ -2131,15 +2183,19 @@ R2D_NOINLINE void InstallPostHooksInternal(Renderer2DImpl& impl) noexcept {
             e.lastUsedSeq = seq;
             return Result<rhi::BindGroupHandle>::Success(e.group);
         }
-        if (e.lastUsedSeq < lruSeq) {
+        if (e.lastUsedSeq < impl.pinnedFromSeq && e.lastUsedSeq < lruSeq) {
             lruSeq = e.lastUsedSeq;
             lruIdx = i;
         }
     }
     const uint32_t slotIdx = (freeIdx < kOffscreenBindGroupCacheLimit) ? freeIdx : lruIdx;
+    if (slotIdx == kOffscreenBindGroupCacheLimit) {
+        return MakeRendererError(ErrorCode::OutOfCapacity, "offscreen bindings pinned by pending frame", 86u);
+    }
     Renderer2DImpl::OffscreenBindGroupEntry& dst = impl.offscreenBgCache[slotIdx];
     if (dst.occupied && dst.group.IsValid()) {
-        (void)device.DestroyBindGroup(dst.group);
+        const auto removed = device.DestroyBindGroup(dst.group);
+        if (removed.IsErr()) return removed.GetError();
         dst.group = {};
     }
     rhi::BindGroupHandle created{};
@@ -2204,7 +2260,20 @@ R2D_NOINLINE void InstallPostHooksInternal(Renderer2DImpl& impl) noexcept {
     return s;
 }
 
-R2D_NOINLINE void RetireExternalViewEntryInternal(Renderer2DImpl& impl, rhi::IDevice* device, bool live,
+void InvalidateOffscreenGroups(Renderer2DImpl& impl, rhi::IDevice& device, rhi::TextureViewHandle view) noexcept {
+    if (!impl.destroyOffscreenGpuResourcesFn) return;
+    for (uint32_t j = 0u; j < kOffscreenBindGroupCacheLimit; ++j) {
+        auto& entry = impl.offscreenBgCache[j];
+        if (!entry.occupied || entry.retiring) continue;
+        for (uint32_t v = 0u; v < (entry.isMesh ? 1u : 4u); ++v) {
+            if (entry.views[v] != view) continue;
+            RetireOffscreenGroup(impl, device, entry);
+            break;
+        }
+    }
+}
+
+R2D_NOINLINE bool RetireExternalViewEntryInternal(Renderer2DImpl& impl, rhi::IDevice* device, bool live,
                                                   uint32_t curEpoch,
                                                   const Renderer2DImpl::ExternalViewEntry& e) noexcept {
     if (e.texture.IsValid()) {
@@ -2218,7 +2287,11 @@ R2D_NOINLINE void RetireExternalViewEntryInternal(Renderer2DImpl& impl, rhi::IDe
                 e.lastUsedToken.IsValid() && e.lastUsedToken.epoch == curEpoch && !device->IsComplete(e.lastUsedToken);
             // DestroyTextureView immediately unblocks DestroyTexture(tex) while RHI's
             // fence-gated deferred deletion retires the backend view in FIFO order.
-            (void)device->DestroyTextureView(e.view);
+            InvalidateOffscreenGroups(impl, *device, e.view);
+            if (e.view.DeviceEpoch() == curEpoch && !device->DestroyTextureView(e.view)) {
+                // Preserve ownership while a cached group or a full queue blocks release.
+                return impl.retiredExternalViews.TryPushBack({e.view, e.lastUsedToken, curEpoch});
+            }
             if (inFlight) {
                 Renderer2DImpl::RetiredExternalViewEntry re{};
                 re.view = rhi::TextureViewHandle{};
@@ -2232,6 +2305,7 @@ R2D_NOINLINE void RetireExternalViewEntryInternal(Renderer2DImpl& impl, rhi::IDe
             }
         }
     }
+    return true;
 }
 
 R2D_NOINLINE void SweepStaleExternalViewsInternal(Renderer2DImpl& impl, rhi::IDevice* device,
@@ -2243,13 +2317,12 @@ R2D_NOINLINE void SweepStaleExternalViewsInternal(Renderer2DImpl& impl, rhi::IDe
     uint32_t kept = 0u;
     for (uint32_t i = 0u; i < impl.externalViewCount; ++i) {
         const Renderer2DImpl::ExternalViewEntry& e = impl.externalViews[i];
-        if (e.deviceGeneration == deviceGeneration && device->GetTextureDesc(e.texture).IsOk()) {
+        if ((e.deviceGeneration == deviceGeneration && device->GetTextureDesc(e.texture).IsOk()) ||
+            !RetireExternalViewEntryInternal(impl, device, true, curEpochSweep, e)) {
             if (kept != i) {
                 impl.externalViews[kept] = e;
             }
             ++kept;
-        } else {
-            RetireExternalViewEntryInternal(impl, device, true, curEpochSweep, e);
         }
     }
     for (uint32_t i = kept; i < impl.externalViewCount; ++i) {
@@ -2552,29 +2625,28 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
     return Result<void>::Success();
 }
 
-[[nodiscard]] R2D_NOINLINE Result<void> RebuildPipelineIndexInternal(Renderer2DImpl& impl,
-                                                                     uint32_t deviceEpoch) noexcept {
-    Result<void> ensured = EnsureProjectWarmupStateInternal(impl);
-    if (ensured.IsErr()) {
-        return ensured;
-    }
-    Renderer2DImpl::ProjectWarmupState& pw = *impl.projectWarmup;
-    pw.pipelineIndex.Reset();
-    pw.pipelineKeyStrings.Clear();
-    pw.pipelineLookups.Clear();
-
+[[nodiscard]] R2D_NOINLINE Result<void> BuildWarmupIndex(AllocatorContext allocator,
+                                                         Renderer2DImpl::ProjectWarmupState& pw,
+                                                         ShaderWarmupStats& stats, uint32_t deviceEpoch) noexcept {
+    // The index borrows both arrays. Never invalidate the previous spans until
+    // Build has verified uniqueness and allocated its complete sorted order.
+    Array<String> keys(allocator);
+    Array<shader::PipelineLookup> lookups(allocator);
     const uint32_t builtinCount = pw.package.IsLoaded() ? kBuiltinCount : 4u;
     const size_t projCount = pw.activeWarmupManifest.IsLoaded() ? pw.activeWarmupManifest.EntryCount() : 0u;
+    if (projCount > UINT32_MAX - builtinCount) {
+        return MakeRendererError(ErrorCode::OutOfCapacity, "pipeline index too large", 40u);
+    }
     const size_t total = builtinCount + projCount;
 
-    if (!pw.pipelineKeyStrings.Reserve(total) || !pw.pipelineLookups.Reserve(total)) {
+    if (!keys.Reserve(total) || !lookups.Reserve(total)) {
         return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfMemory, "pipeline index reserve failed", 40u));
     }
 
     for (uint32_t i = 0u; i < builtinCount; ++i) {
-        String s(impl.allocator);
+        String s(allocator);
         if (!s.TryAssign(StringView(BuiltinName(i))) ||
-            !pw.pipelineKeyStrings.TryPushBack(std::move(s))) {
+            !keys.TryPushBack(std::move(s))) {
             return Result<void>::Failure(
                 MakeRendererError(ErrorCode::OutOfMemory, "builtin pipeline key alloc failed", 41u));
         }
@@ -2582,28 +2654,39 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
     for (size_t i = 0u; i < projCount; ++i) {
         const shader::WarmupEntry* entry = pw.activeWarmupManifest.Entry(i);
         if (entry == nullptr) {
-            continue;
+            return MakeRendererError(ErrorCode::InvalidState, "missing manifest entry", 42u);
         }
-        String s(impl.allocator);
-        if (!s.TryAssign(entry->variantKey.View()) || !pw.pipelineKeyStrings.TryPushBack(std::move(s))) {
+        String s(allocator);
+        if (!s.TryAssign(entry->variantKey.View()) || !keys.TryPushBack(std::move(s))) {
             return Result<void>::Failure(
                 MakeRendererError(ErrorCode::OutOfMemory, "project pipeline key alloc failed", 42u));
         }
     }
-    for (size_t i = 0u; i < pw.pipelineKeyStrings.Size(); ++i) {
-        const StringView sv = pw.pipelineKeyStrings.Data()[i].View();
-        (void)pw.pipelineLookups.TryPushBack(MakePipelineLookup(sv));
+    for (size_t i = 0u; i < keys.Size(); ++i) {
+        const StringView sv = keys.Data()[i].View();
+        (void)lookups.TryPushBack(MakePipelineLookup(sv));
     }
 
-    Result<void> built = pw.pipelineIndex.Build(impl.allocator, pw.pipelineLookups.AsSpan(), deviceEpoch);
+    Result<void> built = pw.pipelineIndex.Build(allocator, lookups.AsSpan(), deviceEpoch);
     if (built.IsErr()) {
         return built;
     }
-    impl.warmupStats.builtinPipelinesRequired = static_cast<uint32_t>(builtinCount);
-    impl.warmupStats.builtinPipelinesCreated = static_cast<uint32_t>(builtinCount);
-    impl.warmupStats.pipelineIndexEntries = static_cast<uint32_t>(pw.pipelineLookups.Size());
-    impl.warmupStats.deviceEpoch = deviceEpoch;
+    pw.pipelineKeyStrings = std::move(keys);
+    pw.pipelineLookups = std::move(lookups);
+    stats.builtinPipelinesRequired = static_cast<uint32_t>(builtinCount);
+    stats.builtinPipelinesCreated = static_cast<uint32_t>(builtinCount);
+    stats.pipelineIndexEntries = static_cast<uint32_t>(pw.pipelineLookups.Size());
+    stats.deviceEpoch = deviceEpoch;
     return Result<void>::Success();
+}
+
+[[nodiscard]] R2D_NOINLINE Result<void> RebuildPipelineIndexInternal(Renderer2DImpl& impl,
+                                                                     uint32_t deviceEpoch) noexcept {
+    const auto ensured = EnsureProjectWarmupStateInternal(impl);
+    if (ensured.IsErr()) {
+        return ensured;
+    }
+    return BuildWarmupIndex(impl.allocator, *impl.projectWarmup, impl.warmupStats, deviceEpoch);
 }
 
 [[nodiscard]] rhi::BackendType EffectiveShaderTargetBackend(rhi::BackendType deviceBackend) noexcept {
@@ -2619,36 +2702,16 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
 
 [[nodiscard]] shader::DiskCacheIdentity MakeRuntimeDiskCacheIdentity(const Renderer2DImpl& impl,
                                                                      rhi::IDevice& device) noexcept {
-    shader::DiskCacheIdentity id{};
-    id.gpuVendorId = 0x4E56u; // Non-zero runtime identity required by DiskCacheHeader::MatchesRuntime.
-    id.deviceId = 0x2204u;
-    id.driverVersion = StringView("1.0.0");
-    id.backendType = EffectiveShaderTargetBackend(device.GetBackendType());
-    id.engineCacheVersion = 1u;
-    id.buildId = impl.buildId.View();
-    return id;
+    return shader::DeviceDiskCacheIdentity(device, EffectiveShaderTargetBackend(device.GetBackendType()),
+                                           impl.buildId.View());
 }
 
-[[nodiscard]] R2D_NOINLINE Result<void> InitializeShaderLibraryInternal(Renderer2DImpl& impl,
-                                                                        rhi::IDevice& device) noexcept {
-    Result<void> ensured = EnsureProjectWarmupStateInternal(impl);
-    if (ensured.IsErr()) {
-        return ensured;
-    }
-    ShutdownShaderLibraryOnly(impl);
-    if (!impl.allocator.IsValid()) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "ShaderLibrary allocator invalid", 43u));
-    }
-    void* mem = impl.allocator.allocate(impl.allocator.state, sizeof(shader::ShaderLibrary),
-                                        alignof(shader::ShaderLibrary));
-    if (mem == nullptr) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfMemory, "ShaderLibrary alloc failed", 43u));
-    }
-    impl.projectWarmup->shaderLibrary = new (mem) shader::ShaderLibrary();
+[[nodiscard]] R2D_NOINLINE Result<void> ConfigureWarmupLibrary(const Renderer2DImpl& impl, rhi::IDevice& device,
+                                                               const shader::ShaderPackageManifest& package,
+                                                               shader::ShaderLibrary& library) noexcept {
     const rhi::BackendType effectiveBackend = EffectiveShaderTargetBackend(device.GetBackendType());
     shader::ShaderLibraryConfig cfg{};
     cfg.targetBackend = effectiveBackend;
-    const auto& package = impl.projectWarmup->package;
     if (package.IsLoaded()) {
         cfg.graphicsProfile = rhi::ResolveGraphicsProfile(package.Target(), package.BackendName());
 #if defined(NOVA_BACKEND_METAL)
@@ -2659,11 +2722,26 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
     cfg.missingPolicy = shader::MissingVariantPolicy::StrictFail;
     cfg.verifyPayloadDigestOnLoad = true;
     cfg.diskCacheIdentity = MakeRuntimeDiskCacheIdentity(impl, device);
-    Result<void> initRes = impl.projectWarmup->shaderLibrary->Initialize(impl.allocator, device, cfg);
-    if (initRes.IsErr()) {
-        ShutdownShaderLibraryOnly(impl);
+    return library.Initialize(impl.allocator, device, cfg);
+}
+
+[[nodiscard]] R2D_NOINLINE Result<void> InitializeShaderLibraryInternal(Renderer2DImpl& impl,
+                                                                        rhi::IDevice& device) noexcept {
+    const auto ensured = EnsureProjectWarmupStateInternal(impl);
+    if (ensured.IsErr()) {
+        return ensured;
     }
-    return initRes;
+    auto library = MakeUnique<shader::ShaderLibrary>(impl.allocator);
+    if (!library) {
+        return MakeRendererError(ErrorCode::OutOfMemory, "ShaderLibrary alloc failed", 43u);
+    }
+    const auto init = ConfigureWarmupLibrary(impl, device, impl.projectWarmup->package, *library);
+    if (init.IsErr()) {
+        return init;
+    }
+    ShutdownShaderLibraryOnly(impl);
+    impl.projectWarmup->shaderLibrary = library.Release();
+    return Result<void>::Success();
 }
 
 [[nodiscard]] R2D_NOINLINE Result<void> RebindProjectWarmupInternal(Renderer2DImpl& impl,
@@ -2672,19 +2750,30 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
     if (step.IsOk()) {
         step = InitializeShaderLibraryInternal(impl, device);
     }
-    if (step.IsOk() && impl.projectWarmup != nullptr && impl.projectWarmup->activeWarmupManifest.IsLoaded() &&
-        !impl.projectWarmup->cachedWarmupBundleBytes.IsEmpty()) {
+    if (step.IsOk() && impl.projectWarmup != nullptr && impl.projectWarmup->activeWarmupManifest.IsLoaded()) {
+        impl.warmupStats.diskCacheCompatible = impl.projectWarmup->activeWarmupManifest.Header().MatchesRuntime(
+            MakeRuntimeDiskCacheIdentity(impl, device));
+        impl.warmupStats.diskCacheResetRequired = !impl.warmupStats.diskCacheCompatible;
+        // Rebind may not advertise warmed entries from the lost generation.
+        impl.warmupStats.projectEntriesWarmed = 0u;
+        if (impl.projectWarmup->cachedWarmupBundleBytes.IsEmpty()) {
+            return step;
+        }
         Result<shader::MountReport> mr = impl.projectWarmup->shaderLibrary->MountProjectBundle(
             impl.projectWarmup->cachedWarmupBundleBytes.AsSpan(), impl.projectWarmup->activeWarmupManifest);
-        if (mr.IsOk()) {
-            shader::WarmupReport wr{};
-            (void)impl.projectWarmup->shaderLibrary->WarmupFromManifest(impl.projectWarmup->activeWarmupManifest,
-                                                                        shader::WarmupTier::Optional, &wr);
-            impl.warmupStats.projectEntriesTotal = wr.totalEntries;
-            impl.warmupStats.projectEntriesWarmed = wr.succeeded;
-            impl.warmupStats.diskCacheCompatible = wr.diskCacheCompatible;
-            impl.warmupStats.diskCacheResetRequired = wr.diskCacheResetRequired;
+        if (mr.IsErr()) {
+            return mr.GetError();
         }
+        shader::WarmupReport wr{};
+        const auto warmed = impl.projectWarmup->shaderLibrary->WarmupFromManifest(
+            impl.projectWarmup->activeWarmupManifest, shader::WarmupTier::Optional, &wr);
+        if (warmed.IsErr()) {
+            return warmed.GetError();
+        }
+        impl.warmupStats.projectEntriesTotal = wr.totalEntries;
+        impl.warmupStats.projectEntriesWarmed = wr.succeeded;
+        impl.warmupStats.diskCacheCompatible = wr.diskCacheCompatible;
+        impl.warmupStats.diskCacheResetRequired = wr.diskCacheResetRequired;
     }
     return step;
 }
@@ -2704,7 +2793,6 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
     }
     // RequestTexture has superseded any pending transfer, even if Publish or Upload fails below.
     impl.stagedSprite.active = false;
-    impl.stagedSprite.cachedRgba.Reset();
     const asset::LoadTicket ticket = req.Value().request.subscription.ticket;
     if (req.Value().request.started) {
         Result<void> comp = impl.assetManager->Complete(ticket, nrg1Bytes);
@@ -2778,10 +2866,14 @@ Result<void> Renderer2D::CreateDeviceResources() noexcept {
 
     const uint64_t cachedSpriteBytes =
         static_cast<uint64_t>(m_spriteAtlasWidth) * static_cast<uint64_t>(m_spriteAtlasHeight) * 4u;
+    // A rejected upload may have replaced the CPU slot. Only the lease associated
+    // with the displayed texture is authoritative for recovery after a trim.
+    const auto recovery = m_impl->activeSpriteLease.Bytes();
     const bool restoreExternalSprite = m_externalSpriteLoaded && m_spriteAtlasWidth > 0u && m_spriteAtlasHeight > 0u &&
-                                       m_cachedExternalSpriteRgba.Size() == cachedSpriteBytes;
-    const uint32_t spriteW = restoreExternalSprite ? m_spriteAtlasWidth : 96u;
-    const uint32_t spriteH = restoreExternalSprite ? m_spriteAtlasHeight : 96u;
+                                       recovery.Size() == cachedSpriteBytes + 8u;
+    if (m_externalSpriteLoaded && !restoreExternalSprite) {
+        return MakeRendererError(ErrorCode::InvalidState, "missing published sprite recovery lease", 45u);
+    }
 
     Result<void> step = CreateSampledTextureInternal(*m_device, R2D_CSTR("Runtime2D.WhiteTex"), 4u, 4u, m_whiteTex,
                                                      m_whiteView);
@@ -2844,19 +2936,12 @@ Result<void> Renderer2D::CreateDeviceResources() noexcept {
         }
         if (step.IsOk()) {
             if (restoreExternalSprite) {
-                Result<Array<uint8_t>> packed =
-                    PackNrg1Texture(m_allocator, spriteW, spriteH, m_cachedExternalSpriteRgba.AsSpan());
-                if (packed.IsErr()) {
-                    step = packed.GetError();
-                } else {
-                    asset::ReadLease nextLease{};
-                    step = PublishSpriteThroughAssetManagerSync(*m_impl, *m_device, packed.Value().AsSpan(),
-                                                                m_impl->spriteSourceKind, m_spriteAtlasTex,
-                                                                m_spriteAtlasView, nextLease);
-                    if (step.IsOk()) {
-                        m_impl->activeSpriteLease = std::move(nextLease);
-                        ++m_impl->spriteViewGen;
-                    }
+                asset::ReadLease nextLease{};
+                step = PublishSpriteThroughAssetManagerSync(*m_impl, *m_device, recovery, m_impl->spriteSourceKind,
+                                                            m_spriteAtlasTex, m_spriteAtlasView, nextLease);
+                if (step.IsOk()) {
+                    m_impl->activeSpriteLease = std::move(nextLease);
+                    ++m_impl->spriteViewGen;
                 }
             } else {
                 Array<uint8_t> atlasPx(m_allocator);
@@ -3168,6 +3253,7 @@ Result<void> Renderer2D::CreateDeviceResources() noexcept {
 }
 
 R2D_NOINLINE void Renderer2D::DestroyDeviceResources(bool issueDestroyCalls) noexcept {
+    RollbackProjectTextureBatch();
     const bool liveDevice = issueDestroyCalls && m_device != nullptr && !m_device->IsLost();
     if (liveDevice) {
         (void)m_device->WaitIdle();
@@ -3376,7 +3462,7 @@ Result<void> Renderer2D::Initialize(const Renderer2DConfig& config) noexcept {
     m_spriteAtlasHeight = 96u;
     m_deviceGeneration = 0u;
     m_lastFrameDirectTarget = false;
-    m_cachedExternalSpriteRgba = Array<uint8_t>(m_allocator);
+    m_spriteUploadScratch = Array<uint8_t>(m_allocator);
     m_visibilityResults = Array<ActorVisibilityResult>(m_allocator);
     if (!m_visibilityResults.Reserve(kDefaultSceneEntityCapacity) ||
         !m_impl->plannedUploadsScratch.Reserve(16u) || !m_impl->bufferRangesScratch.Reserve(16u) ||
@@ -3401,21 +3487,67 @@ Result<void> Renderer2D::Initialize(const Renderer2DConfig& config) noexcept {
     return Result<void>::Success();
 }
 
+namespace {
+// Only the attachment view belongs to this slot. Its parent remains with the
+// world owner, and ring buffers keep their original submission tokens.
+[[nodiscard]] Result<void> ReleaseAttachmentView(Renderer2DImpl::OffscreenTargetGpuSlot& slot,
+                                                  rhi::IDevice* liveDevice) noexcept {
+    if (slot.prepared) return MakeRendererError(ErrorCode::InvalidState, "attachment in prepared prefix", 95u);
+    if (liveDevice && slot.view.IsValid() && slot.view.DeviceEpoch() == liveDevice->GetEpoch()) {
+        const auto dropped = liveDevice->DestroyTextureView(slot.view);
+        if (!dropped) return dropped;
+    }
+    slot.view = {};
+    slot.texture = {};
+    slot.occupied = false;
+    slot.retiring = false;
+    return {};
+}
+
+void InvalidateAttachment(Renderer2DImpl& impl, Renderer2DImpl::OffscreenTargetGpuSlot& slot,
+                          rhi::IDevice* liveDevice) noexcept {
+    if (!ReleaseAttachmentView(slot, liveDevice)) {
+        slot.retiring = true;
+        impl.hasRetiringAttachments = true;
+    }
+}
+
+void RetryAttachments(Renderer2DImpl& impl, rhi::IDevice& device) noexcept {
+    if (!impl.hasRetiringAttachments) return;
+    impl.hasRetiringAttachments = false;
+    for (uint32_t i = 0u; i < kMaxOffscreenGpuTargets; ++i) {
+        auto& slot = impl.offscreenSlots[i];
+        if (slot.retiring) InvalidateAttachment(impl, slot, &device);
+    }
+}
+} // namespace
+
 void Renderer2D::InvalidateExternalTextureView(rhi::TextureHandle texture) noexcept {
     if (m_impl == nullptr || !texture.IsValid()) {
         return;
+    }
+    const bool live = m_device != nullptr && !m_device->IsLost();
+    // Attachment-only targets never enter externalViews. A full queue
+    // leaves each view owned by its slot until a later frame retries it.
+    if (m_impl->destroyOffscreenGpuResourcesFn) {
+        for (uint32_t i = 0u; i < kMaxOffscreenGpuTargets; ++i) {
+            auto& slot = m_impl->offscreenSlots[i];
+            if (slot.occupied && slot.texture == texture) {
+                if (slot.prepared) return;
+                InvalidateAttachment(*m_impl, slot, live ? m_device : nullptr);
+                break;
+            }
+        }
     }
     (void)m_impl->renderPipeline.StateTracker().UnregisterTexture(texture.value);
     if (m_impl->externalViewCount == 0u) {
         return;
     }
-    const bool live = m_device != nullptr && !m_device->IsLost();
     const uint32_t curEpoch = live ? m_device->GetEpoch() : 0u;
     uint32_t kept = 0u;
     for (uint32_t i = 0u; i < m_impl->externalViewCount; ++i) {
         const Renderer2DImpl::ExternalViewEntry& e = m_impl->externalViews[i];
-        if (e.texture == texture) {
-            RetireExternalViewEntryInternal(*m_impl, m_device, live, curEpoch, e);
+        if (e.texture == texture && RetireExternalViewEntryInternal(*m_impl, m_device, live, curEpoch, e)) {
             continue;
         }
         if (kept != i) {
@@ -3437,20 +3569,25 @@ void Renderer2D::InvalidateAllExternalTextureViews() noexcept {
     }
     const bool live = m_device != nullptr && !m_device->IsLost();
     const uint32_t curEpoch = live ? m_device->GetEpoch() : 0u;
+    uint32_t kept = 0u;
     for (uint32_t i = 0u; i < m_impl->externalViewCount; ++i) {
-        RetireExternalViewEntryInternal(*m_impl, m_device, live, curEpoch, m_impl->externalViews[i]);
-        m_impl->externalViews[i] = Renderer2DImpl::ExternalViewEntry{};
+        const auto& e = m_impl->externalViews[i];
+        if (!RetireExternalViewEntryInternal(*m_impl, m_device, live, curEpoch, e)) {
+            if (kept != i) m_impl->externalViews[kept] = e;
+            ++kept;
+        }
     }
-    m_impl->externalViewCount = 0u;
-    m_impl->externalViewStats.activeCount = 0u;
+    for (uint32_t i = kept; i < m_impl->externalViewCount; ++i) m_impl->externalViews[i] = {};
+    m_impl->externalViewCount = kept;
+    m_impl->externalViewStats.activeCount = kept;
     m_impl->externalViewStats.retiredPendingCount = static_cast<uint32_t>(m_impl->retiredExternalViews.Size());
 }
 
 R2D_NOINLINE void Renderer2D::ReclaimRetiredExternalViews() noexcept {
-    if (m_impl == nullptr || m_impl->retiredExternalViews.IsEmpty()) {
-        return;
-    }
+    if (m_impl == nullptr) return;
     const bool live = m_device != nullptr && !m_deviceLost && !m_device->IsLost();
+    if (live) RetryAttachments(*m_impl, *m_device);
+    if (m_impl->retiredExternalViews.IsEmpty()) return;
     const uint32_t curEpoch = live ? m_device->GetEpoch() : 0u;
     size_t kept = 0u;
     for (size_t i = 0u; i < m_impl->retiredExternalViews.Size(); ++i) {
@@ -3465,6 +3602,7 @@ R2D_NOINLINE void Renderer2D::ReclaimRetiredExternalViews() noexcept {
             continue;
         }
         if (live && re.view.IsValid() && re.deviceEpoch == curEpoch) {
+            InvalidateOffscreenGroups(*m_impl, *m_device, re.view);
             const Result<void> invRes = m_impl->batchFrames.InvalidateView(re.view);
             const Result<void> dstRes = invRes.IsOk() ? m_device->DestroyTextureView(re.view) : invRes;
             if (dstRes.IsErr()) {
@@ -3490,19 +3628,15 @@ void Renderer2D::ReleaseExternalTextureViews() noexcept {
         const bool live = m_device != nullptr && !m_deviceLost && !m_device->IsLost();
         for (uint32_t i = 0u; i < kOffscreenBindGroupCacheLimit; ++i) {
             Renderer2DImpl::OffscreenBindGroupEntry& e = m_impl->offscreenBgCache[i];
-            if (live && e.group.IsValid()) {
-                (void)m_device->DestroyBindGroup(e.group);
+            if (live) {
+                RetireOffscreenGroup(*m_impl, *m_device, e);
+            } else {
+                e = {};
             }
-            e = Renderer2DImpl::OffscreenBindGroupEntry{};
         }
         for (uint32_t t = 0u; t < kMaxOffscreenGpuTargets; ++t) {
             Renderer2DImpl::OffscreenTargetGpuSlot& s = m_impl->offscreenSlots[t];
-            if (live && s.view.IsValid()) {
-                (void)m_device->DestroyTextureView(s.view);
-            }
-            s.view = {};
-            s.texture = {};
-            s.occupied = false;
+            InvalidateAttachment(*m_impl, s, live ? m_device : nullptr);
         }
     }
 }
@@ -3527,6 +3661,10 @@ size_t Renderer2D::TrackedStateResourceCount() const noexcept {
 }
 
 void Renderer2D::OnDeviceLost() noexcept {
+    DiscardPreparedOffscreenTargets();
+    if (m_impl != nullptr) {
+        m_impl->currentMainToken = {};
+    }
     if (!m_initialized) {
         return;
     }
@@ -3637,7 +3775,6 @@ void Renderer2D::Shutdown() noexcept {
             m_impl->projectTextures = nullptr;
         }
         m_impl->retiredSprites.Reset();
-        m_impl->stagedSprite.cachedRgba.Reset();
         m_impl->offscreenBgPairsScratch.Reset();
         m_impl->offscreenBindingsScratch.Reset();
         m_impl->spriteHydration.Reset();
@@ -3661,7 +3798,7 @@ void Renderer2D::Shutdown() noexcept {
         }
         m_impl = nullptr;
     }
-    m_cachedExternalSpriteRgba.Reset();
+    m_spriteUploadScratch.Reset();
     m_visibilityResults.Reset();
     m_device = nullptr;
     m_readbackProvider = nullptr;
@@ -3760,9 +3897,25 @@ R2D_NOINLINE void Renderer2D::ReclaimRetiredTextures() noexcept {
     while (m_impl->retiredSprites.Size() > writeIdx) {
         m_impl->retiredSprites.PopBack();
     }
-    if (m_impl->assetManager) {
-        (void)m_impl->assetManager->Reclaim(0u);
+}
+
+bool Renderer2D::TrimAssetCache(AssetTrimReport& report) noexcept {
+    if (!m_impl || !m_impl->assetManager || m_impl->spriteActiveReaders || !report.pendingBytes) {
+        return false;
     }
+    report.requestedBytes = report.pendingBytes;
+    report.pendingBytes = 0;
+    ++report.passes;
+    auto& manager = *m_impl->assetManager;
+    report.evictedPayloadBytes = manager.Reclaim(report.requestedBytes);
+    report.scannedSlots = static_cast<uint32_t>(manager.LastReclaimStats().visited);
+    report.retiredLeaseBytes = manager.InspectMemory().retiredLeaseBytes;
+    report.droppedUploadScratchBytes = 0;
+    if (report.evictedPayloadBytes < report.requestedBytes && m_spriteUploadScratch.Capacity()) {
+        report.droppedUploadScratchBytes = m_spriteUploadScratch.Capacity();
+        m_spriteUploadScratch.Reset();
+    }
+    return true;
 }
 
 AssetTextureStateInfo Renderer2D::AssetTextureState() const noexcept {
@@ -3798,20 +3951,15 @@ Result<StagedSpriteUploadTicket> Renderer2D::StageExternalSpriteUploadRGBA8(
         return Result<StagedSpriteUploadTicket>::Failure(
             MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice first", 20u));
     }
-    Result<Array<uint8_t>> packed = PackNrg1Texture(m_allocator, width, height, rgbaPixels);
+    Result<Array<uint8_t>> packed = PackNrg1Texture(m_allocator, width, height, rgbaPixels, &m_spriteUploadScratch);
     if (packed.IsErr()) {
         return packed.GetError();
     }
-    Array<uint8_t> cachedCopy(m_allocator);
-    if (!cachedCopy.Reserve(rgbaPixels.Size())) {
-        return Result<StagedSpriteUploadTicket>::Failure(
-            MakeRendererError(ErrorCode::OutOfMemory, "sprite cache alloc failed", 22u));
-    }
-    for (size_t i = 0u; i < rgbaPixels.Size(); ++i) {
-        (void)cachedCopy.TryPushBack(rgbaPixels.Data()[i]);
-    }
-
     Result<asset::UploadTicket> up = BeginSpriteUpload(*m_impl, packed.Value().AsSpan());
+    // Complete copied into the immutable payload. Reuse the packing allocation
+    // for the next request without retaining another recovery copy.
+    m_spriteUploadScratch = std::move(packed.Value());
+    m_spriteUploadScratch.Clear();
     if (up.IsErr()) {
         return up.GetError();
     }
@@ -3820,7 +3968,6 @@ Result<StagedSpriteUploadTicket> Renderer2D::StageExternalSpriteUploadRGBA8(
     m_impl->stagedSprite.width = width;
     m_impl->stagedSprite.height = height;
     m_impl->stagedSprite.uploadTicket = up.Value();
-    m_impl->stagedSprite.cachedRgba = std::move(cachedCopy);
 
     return Result<StagedSpriteUploadTicket>::Success(
         StagedSpriteUploadTicket{up.Value().cpu.version, up.Value().cpu.sequence, up.Value().gpu});
@@ -3878,7 +4025,6 @@ Result<void> Renderer2D::FinishStagedSpriteUpload(StagedSpriteUploadTicket ticke
     m_spriteAtlasWidth = m_impl->stagedSprite.width;
     m_spriteAtlasHeight = m_impl->stagedSprite.height;
     m_externalSpriteLoaded = true;
-    m_cachedExternalSpriteRgba = std::move(m_impl->stagedSprite.cachedRgba);
 
     m_impl->spriteSourceKind = SpriteAssetSourceKind::DirectRgba8;
     m_impl->activeSpriteLease = std::move(newLease);
@@ -3902,7 +4048,6 @@ Result<void> Renderer2D::LoadExternalSpriteTextureRGBA8(uint32_t width, uint32_t
     if (step.IsErr()) {
         // The synchronous caller never receives a ticket to finish later.
         m_impl->stagedSprite.active = false;
-        m_impl->stagedSprite.cachedRgba.Reset();
     }
     return step;
 }
@@ -4055,19 +4200,6 @@ Result<void> Renderer2D::LoadShaderWarmupManifest(StringView manifestJson, Span<
     if (m_impl->projectWarmup != nullptr && m_impl->projectWarmup->package.IsLoaded()) {
         return MakeRendererError(ErrorCode::IncompatibleContent, "cannot overlay legacy manifest on v2", 50u);
     }
-    m_impl->rebindProjectWarmup = &RebindProjectWarmupInternal;
-    Result<void> pwInit = EnsureProjectWarmupStateInternal(*m_impl);
-    if (pwInit.IsErr()) {
-        return pwInit;
-    }
-    Renderer2DImpl::ProjectWarmupState& pw = *m_impl->projectWarmup;
-    if (pw.shaderLibrary == nullptr) {
-        Result<void> slInit = InitializeShaderLibraryInternal(*m_impl, *m_device);
-        if (slInit.IsErr()) {
-            return slInit;
-        }
-    }
-
     shader::WarmupManifest candidate;
     Result<void> loaded = candidate.LoadFromJson(m_allocator, manifestJson);
     if (loaded.IsErr()) {
@@ -4080,9 +4212,6 @@ Result<void> Renderer2D::LoadShaderWarmupManifest(StringView manifestJson, Span<
     const bool cacheCompatible = candidate.Header().MatchesRuntime(runtimeId);
     if (!cacheCompatible) {
         ++m_impl->warmupStats.staleCacheRejections;
-        m_impl->warmupStats.diskCacheCompatible = false;
-        m_impl->warmupStats.diskCacheResetRequired = true;
-        pw.shaderLibrary->ClearModuleCache();
         if (rejectStaleDiskCache) {
             return Result<void>::Failure(
                 MakeRendererError(ErrorCode::VersionMismatch, "stale shader warmup disk cache rejected", 51u));
@@ -4099,29 +4228,24 @@ Result<void> Renderer2D::LoadShaderWarmupManifest(StringView manifestJson, Span<
         }
     }
 
-    // 3. Optionally mount and warm project NVSH bundle against the candidate manifest.
-    shader::WarmupReport wr{};
-    wr.diskCacheCompatible = cacheCompatible;
-    wr.diskCacheResetRequired = !cacheCompatible;
-    wr.totalEntries = static_cast<uint32_t>(candidate.EntryCount());
-    if (!projectBundleBytes.IsEmpty()) {
-        Result<shader::MountReport> mounted = pw.shaderLibrary->MountProjectBundle(projectBundleBytes, candidate);
-        if (mounted.IsErr()) {
-            return mounted.GetError();
-        }
-        Result<shader::WarmupReport> warmed =
-            pw.shaderLibrary->WarmupFromManifest(candidate, shader::WarmupTier::Optional, &wr);
-        if (warmed.IsErr()) {
-            return warmed.GetError();
-        }
+    // All fallible steps, including module creation and the device-recovery
+    // copies, use independent ownership. Rejecting a candidate never clears the
+    // active module cache or its index. Only rejection counters are cumulative.
+    auto staged = MakeUnique<Renderer2DImpl::ProjectWarmupState>(m_allocator, m_allocator);
+    auto library = MakeUnique<shader::ShaderLibrary>(m_allocator);
+    if (!staged || !library) {
+        return MakeRendererError(ErrorCode::OutOfMemory, "warmup candidate allocation failed", 52u);
+    }
+    const auto initialized = ConfigureWarmupLibrary(*m_impl, *m_device, staged->package, *library);
+    if (initialized.IsErr()) {
+        return initialized;
     }
 
-    // 4. Commit manifest & rebuild O(log P) WarmupPipelineIndex at current device epoch.
-    String jsonCopy(m_allocator);
+    auto& jsonCopy = staged->cachedWarmupManifestJson;
     if (!jsonCopy.TryAssign(manifestJson)) {
         return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfMemory, "manifest json copy failed", 52u));
     }
-    Array<uint8_t> bundleCopy(m_allocator);
+    auto& bundleCopy = staged->cachedWarmupBundleBytes;
     if (!projectBundleBytes.IsEmpty()) {
         if (!bundleCopy.Reserve(projectBundleBytes.Size())) {
             return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfMemory, "bundle copy failed", 53u));
@@ -4131,20 +4255,43 @@ Result<void> Renderer2D::LoadShaderWarmupManifest(StringView manifestJson, Span<
         }
     }
 
-    pw.activeWarmupManifest = std::move(candidate);
-    pw.cachedWarmupManifestJson = std::move(jsonCopy);
-    pw.cachedWarmupBundleBytes = std::move(bundleCopy);
-
-    Result<void> idxRes = RebuildPipelineIndexInternal(*m_impl, m_device->GetEpoch());
-    if (idxRes.IsErr()) {
-        return idxRes;
+    // 3. Optionally mount and warm project NVSH bundle against the candidate manifest.
+    shader::WarmupReport wr{};
+    wr.diskCacheCompatible = cacheCompatible;
+    wr.diskCacheResetRequired = !cacheCompatible;
+    wr.totalEntries = static_cast<uint32_t>(candidate.EntryCount());
+    if (!projectBundleBytes.IsEmpty()) {
+        Result<shader::MountReport> mounted = library->MountProjectBundle(bundleCopy.AsSpan(), candidate);
+        if (mounted.IsErr()) {
+            return mounted.GetError();
+        }
+        Result<shader::WarmupReport> warmed =
+            library->WarmupFromManifest(candidate, shader::WarmupTier::Optional, &wr);
+        if (warmed.IsErr()) {
+            return warmed.GetError();
+        }
     }
 
-    m_impl->warmupStats.projectManifestLoaded = true;
-    m_impl->warmupStats.diskCacheCompatible = wr.diskCacheCompatible;
-    m_impl->warmupStats.diskCacheResetRequired = wr.diskCacheResetRequired;
-    m_impl->warmupStats.projectEntriesTotal = wr.totalEntries;
-    m_impl->warmupStats.projectEntriesWarmed = wr.succeeded;
+    staged->activeWarmupManifest = std::move(candidate);
+    ShaderWarmupStats stats = m_impl->warmupStats;
+    const auto indexed = BuildWarmupIndex(m_allocator, *staged, stats, m_device->GetEpoch());
+    if (indexed.IsErr()) {
+        return indexed;
+    }
+    stats.projectManifestLoaded = true;
+    stats.diskCacheCompatible = wr.diskCacheCompatible;
+    stats.diskCacheResetRequired = wr.diskCacheResetRequired;
+    stats.projectEntriesTotal = wr.totalEntries;
+    stats.projectEntriesWarmed = wr.succeeded;
+
+    // No allocation or fallible initialization after the old state is retired.
+    ShutdownProjectWarmupInternal(*m_impl, true);
+    staged->shaderLibrary = library.Release();
+    m_impl->projectWarmup = staged.Release();
+    m_impl->shutdownProjectWarmup = &ShutdownProjectWarmupInternal;
+    m_impl->recordPipelineHit = &RecordBuiltinPipelineHitInternal;
+    m_impl->rebindProjectWarmup = &RebindProjectWarmupInternal;
+    m_impl->warmupStats = stats;
     return Result<void>::Success();
 }
 
@@ -4197,6 +4344,11 @@ bool Renderer2D::IsBufferValidInTracker(rhi::BufferHandle buffer) const noexcept
 }
 
 Result<void> Renderer2D::Resize(uint32_t width, uint32_t height) noexcept {
+    return ResizeWithCommit(width, height, nullptr, nullptr);
+}
+
+Result<void> Renderer2D::ResizeWithCommit(uint32_t width, uint32_t height, ResizeCommit commit,
+                                          void* context) noexcept {
     if (!m_initialized || width == 0u || height == 0u) {
         return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidArgument, "invalid Resize arguments", 2u));
     }
@@ -4211,18 +4363,39 @@ Result<void> Renderer2D::Resize(uint32_t width, uint32_t height) noexcept {
     }
     if (width == m_width && height == m_height &&
         (!m_createOffscreenTarget || (m_colorTex.IsValid() && m_colorView.IsValid()))) {
-        return Result<void>::Success();
+        return commit ? commit(context) : Result<void>::Success();
     }
+    rhi::TextureHandle nextTex{};
+    rhi::TextureViewHandle nextView{};
+    const bool hadWorldCapture = m_impl && (m_impl->post.capturedWorldValid || m_impl->post.pendingWorldCapture);
+    const bool hadFullCapture = m_impl && (m_impl->post.capturedFullValid || m_impl->post.pendingFullFrameCapture);
     if (m_createOffscreenTarget) {
         // P1-01: Atomic offscreen rebuild — create replacement target BEFORE touching or destroying live target.
-        rhi::TextureHandle nextTex{};
-        rhi::TextureViewHandle nextView{};
         Result<void> step = CreateOffscreenTargetHandles(width, height, nextTex, nextView);
         if (step.IsErr()) {
             return step;
         }
-        (void)m_device->WaitIdle();
+        const auto waited = m_device->WaitIdle();
         ++m_waitIdleCalls;
+        if (!waited) {
+            (void)m_device->RetireOffscreenTexture(nextTex, nextView);
+            return waited;
+        }
+    }
+    if (commit) {
+        const auto ready = commit(context);
+        if (ready.IsErr()) {
+            if (nextTex.IsValid()) {
+                (void)m_device->RetireOffscreenTexture(nextTex, nextView);
+            }
+            return ready;
+        }
+    }
+    // Release all post-processing bindings that sample the old final color view first.
+    if (m_impl && m_impl->destroyPostResourcesFn) {
+        m_impl->destroyPostResourcesFn(*m_impl, m_device, !m_device->IsLost(), false);
+    }
+    if (m_createOffscreenTarget) {
         DestroyOffscreenTarget();
         m_colorTex = nextTex;
         m_colorView = nextView;
@@ -4234,11 +4407,6 @@ Result<void> Renderer2D::Resize(uint32_t width, uint32_t height) noexcept {
         m_slots[s].uboDirty = true;
     }
     if (m_impl != nullptr) {
-        const bool hadWorldCapture = m_impl->post.capturedWorldValid || m_impl->post.pendingWorldCapture;
-        const bool hadFullCapture = m_impl->post.capturedFullValid || m_impl->post.pendingFullFrameCapture;
-        if (m_impl->destroyPostResourcesFn != nullptr) {
-            m_impl->destroyPostResourcesFn(*m_impl, m_device, m_device != nullptr && !m_device->IsLost(), false);
-        }
         m_impl->post.pendingWorldCapture = false;
         m_impl->post.pendingFullFrameCapture = false;
         if (hadWorldCapture) {
@@ -4278,6 +4446,18 @@ namespace {
     return step;
 }
 
+void DropProjectHandles(rhi::IDevice& device, Renderer2DImpl::ProjectTextureEntry& row) noexcept {
+    // The same owned pair is used for rollback, hot swap, unload and shutdown.
+    // An external view may outlive this renderer. Transfer the pair to the device.
+    if (row.texture.IsValid()) {
+        const auto transferred = device.RetireTexture(row.texture, row.view);
+        if (transferred.IsOk()) {
+            row.view = {};
+            row.texture = {};
+        }
+    }
+}
+
 R2D_NOINLINE void DestroyProjectTexturesInternal(Renderer2DImpl& impl, rhi::IDevice* device, bool liveDevice) noexcept {
     if (impl.projectTextures == nullptr) {
         return;
@@ -4285,12 +4465,7 @@ R2D_NOINLINE void DestroyProjectTexturesInternal(Renderer2DImpl& impl, rhi::IDev
     for (size_t i = 0u; i < impl.projectTextures->Size(); ++i) {
         Renderer2DImpl::ProjectTextureEntry& pt = impl.projectTextures->Data()[i];
         if (liveDevice && device != nullptr) {
-            if (pt.view.IsValid()) {
-                (void)device->DestroyTextureView(pt.view);
-            }
-            if (pt.texture.IsValid()) {
-                (void)device->DestroyTexture(pt.texture);
-            }
+            DropProjectHandles(*device, pt);
         }
         pt.view = rhi::TextureViewHandle{};
         pt.texture = rhi::TextureHandle{};
@@ -4345,168 +4520,207 @@ R2D_NOINLINE void SeedProjectTexturesInternal(Renderer2DImpl& impl, rhi::IDevice
     }
 }
 
-[[nodiscard]] R2D_NOINLINE Result<void> EnsureProjectTexturesListInternal(Renderer2DImpl& impl,
-                                                                          AllocatorContext alloc) noexcept {
-    if (impl.projectTextures != nullptr) {
-        return Result<void>::Success();
-    }
-    void* mem = alloc.allocate(alloc.state, sizeof(Array<Renderer2DImpl::ProjectTextureEntry>),
-                               alignof(Array<Renderer2DImpl::ProjectTextureEntry>));
-    if (mem == nullptr) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfMemory, "project texture list OOM", 23u));
-    }
-    auto* list = new (mem) Array<Renderer2DImpl::ProjectTextureEntry>(alloc);
-    if (!list->Reserve(kMaxProjectTextures)) {
-        ShutdownProjectTexturesInternal(alloc, list);
-        return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfMemory, "project texture reserve OOM", 23u));
-    }
-    impl.projectTextures = list;
+void InstallProjectTextureHooks(Renderer2DImpl& impl) noexcept {
     impl.rebuildProjectTexturesFn = &RebuildProjectTexturesInternal;
     impl.destroyProjectTexturesFn = &DestroyProjectTexturesInternal;
     impl.shutdownProjectTexturesFn = &ShutdownProjectTexturesInternal;
     impl.resolveProjectTextureViewFn = &ResolveProjectTextureViewInternal;
     impl.registerProjectTextureViewsFn = &RegisterProjectTextureViewsInternal;
     impl.seedProjectTexturesFn = &SeedProjectTexturesInternal;
-    return Result<void>::Success();
+}
+
+size_t ProjectTextureIndex(const Renderer2DImpl& impl, uint64_t assetId) noexcept {
+    if (impl.projectTextures) {
+        for (size_t i = 0; i < impl.projectTextures->Size(); ++i) {
+            if (impl.projectTextures->Data()[i].assetId == assetId) return i;
+        }
+    }
+    return kMaxProjectTextures;
 }
 
 } // namespace
 
+Result<void> Renderer2D::BeginProjectTextureBatch() noexcept {
+    if (!m_initialized || !m_impl || m_impl->textureBatch || m_impl->prefixCount != 0u) {
+        return MakeRendererError(ErrorCode::InvalidState, "project texture batch unavailable", 20u);
+    }
+    auto batch = MakeUnique<Renderer2DImpl::ProjectTextureBatch>(m_allocator);
+    if (!batch) {
+        return MakeRendererError(ErrorCode::OutOfMemory, "project texture batch OOM", 23u);
+    }
+    batch->next = MakeUnique<Array<Renderer2DImpl::ProjectTextureEntry>>(m_allocator, m_allocator);
+    if (!batch->next || !batch->next->Reserve(kMaxProjectTextures)) {
+        return MakeRendererError(ErrorCode::OutOfMemory, "project texture table OOM", 23u);
+    }
+    batch->finalCount = ProjectTextureCount();
+    m_impl->textureBatch = std::move(batch);
+    return Result<void>::Success();
+}
+
+Result<rhi::TextureHandle> Renderer2D::PrepareProjectTextureRGBA8(
+    uint64_t assetId, uint32_t width, uint32_t height, Span<const uint8_t> rgbaPixels, bool premultiplied) noexcept {
+    if (!m_impl || !m_impl->textureBatch || m_impl->textureBatch->rejected) {
+        return MakeRendererError(ErrorCode::InvalidState, "no active project texture batch", 20u);
+    }
+    auto& batch = *m_impl->textureBatch;
+    batch.rejected = true;
+    if (!m_device || m_deviceLost || m_device->IsLost()) {
+        return MakeRendererError(ErrorCode::DeviceLost, "project texture device lost", 20u);
+    }
+    if (assetId == 0u || width == 0u || height == 0u || width > 4096u || height > 4096u ||
+        !rgbaPixels.Data() || rgbaPixels.Size() != static_cast<uint64_t>(width) * height * 4u) {
+        return MakeRendererError(ErrorCode::InvalidArgument, "invalid project texture", 21u);
+    }
+    const size_t index = ProjectTextureIndex(*m_impl, assetId);
+    if (index < kMaxProjectTextures && batch.touched[index]) {
+        return MakeRendererError(ErrorCode::DuplicateKey, "duplicate project texture change", 21u);
+    }
+    if (index == kMaxProjectTextures) {
+        for (const auto& candidate : batch.next->AsSpan()) {
+            if (candidate.assetId == assetId) {
+                return MakeRendererError(ErrorCode::DuplicateKey, "duplicate project texture change", 21u);
+            }
+        }
+        if (batch.finalCount == kMaxProjectTextures) {
+            return MakeRendererError(ErrorCode::OutOfCapacity, "project texture registry full", 23u);
+        }
+    }
+    Renderer2DImpl::ProjectTextureEntry candidate(m_allocator);
+    candidate.assetId = assetId;
+    candidate.width = width;
+    candidate.height = height;
+    candidate.premultiplied = premultiplied;
+    if (!candidate.cachedRgba.Reserve(rgbaPixels.Size())) {
+        return MakeRendererError(ErrorCode::OutOfMemory, "project texture CPU copy OOM", 24u);
+    }
+    for (uint8_t byte : rgbaPixels) {
+        (void)candidate.cachedRgba.TryPushBack(byte);
+    }
+    // Keep ownership in next even when creating a view or uploading fails.
+    // No view registration or graph mutation is allowed during preparation.
+    if (!batch.next->TryPushBack(std::move(candidate))) {
+        return MakeRendererError(ErrorCode::OutOfCapacity, "project texture candidate full", 25u);
+    }
+    auto& row = batch.next->Data()[batch.next->Size() - 1u];
+    auto step = CreateSampledTextureInternal(*m_device, R2D_CSTR("Runtime2D.ProjectTex"),
+                                             width, height, row.texture, row.view);
+    if (step) {
+        step = UploadTextureRGBA8(row.texture, width, height, row.cachedRgba.AsSpan());
+    }
+    if (!step) return step.GetError();
+    if (index < kMaxProjectTextures) batch.touched[index] = true;
+    else ++batch.finalCount;
+    batch.changed = true;
+    batch.rejected = false;
+    return row.texture;
+}
+
+Result<void> Renderer2D::PrepareProjectTextureRemoval(uint64_t assetId) noexcept {
+    if (!m_impl || !m_impl->textureBatch || m_impl->textureBatch->rejected) {
+        return MakeRendererError(ErrorCode::InvalidState, "no active project texture batch", 20u);
+    }
+    auto& batch = *m_impl->textureBatch;
+    batch.rejected = true;
+    const size_t index = ProjectTextureIndex(*m_impl, assetId);
+    if (index == kMaxProjectTextures) {
+        for (const auto& candidate : batch.next->AsSpan()) {
+            if (candidate.assetId == assetId) {
+                return MakeRendererError(ErrorCode::DuplicateKey, "duplicate project texture change", 26u);
+            }
+        }
+        return MakeRendererError(ErrorCode::NotFound, "project texture assetId not found", 26u);
+    }
+    if (batch.touched[index]) {
+        return MakeRendererError(ErrorCode::DuplicateKey, "duplicate project texture change", 26u);
+    }
+    batch.touched[index] = true;
+    --batch.finalCount;
+    batch.changed = true;
+    batch.rejected = false;
+    return Result<void>::Success();
+}
+
+void Renderer2D::RollbackProjectTextureBatch() noexcept {
+    if (!m_impl || !m_impl->textureBatch) return;
+    auto batch = std::move(m_impl->textureBatch);
+    if (m_device && !m_device->IsLost()) {
+        for (auto& row : batch->next->AsSpan()) DropProjectHandles(*m_device, row);
+        m_device->Poll();
+    }
+}
+
+void Renderer2D::CommitProjectTextureBatch() noexcept {
+    if (!m_impl || !m_impl->textureBatch) return;
+    if (m_impl->textureBatch->rejected || !m_impl->textureBatch->changed) {
+        RollbackProjectTextureBatch();
+        return;
+    }
+    auto batch = std::move(m_impl->textureBatch);
+    auto* previous = m_impl->projectTextures;
+    for (auto& row : batch->next->AsSpan()) row.viewGen = ++m_impl->nextProjectTexViewGen;
+    // finalCount was checked on every insertion. Space for all retained entries
+    // was reserved at Begin, and ownership transfer does not copy RGBA payloads.
+    if (previous) {
+        for (size_t i = 0; i < previous->Size(); ++i) {
+            if (!batch->touched[i]) {
+                (void)batch->next->TryPushBack(std::move(previous->Data()[i]));
+            }
+        }
+    }
+    m_impl->projectTextures = batch->next.Release();
+    InstallProjectTextureHooks(*m_impl);
+    ++m_impl->graphResourceVersion;
+    if (previous && m_device && !m_device->IsLost()) {
+        for (size_t i = 0; i < previous->Size(); ++i) {
+            if (!batch->touched[i]) continue;
+            auto& old = previous->Data()[i];
+            InvalidateExternalTextureView(old.texture);
+            if (old.view.IsValid()) {
+                (void)m_impl->batchFrames.InvalidateView(old.view);
+                InvalidateOffscreenGroups(*m_impl, *m_device, old.view);
+            }
+            DropProjectHandles(*m_device, old);
+        }
+        m_device->Poll();
+        RetryOffscreenGroups(*m_impl, *m_device);
+    }
+    ShutdownProjectTexturesInternal(m_allocator, previous);
+}
+
 Result<void> Renderer2D::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_t width, uint32_t height,
                                                      Span<const uint8_t> rgbaPixels, bool premultiplied) noexcept {
-    if (!m_initialized || m_impl == nullptr) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 20u));
+    const auto begin = BeginProjectTextureBatch();
+    if (!begin) return begin;
+    const auto prepared = PrepareProjectTextureRGBA8(assetId, width, height, rgbaPixels, premultiplied);
+    if (!prepared) {
+        RollbackProjectTextureBatch();
+        return prepared.GetError();
     }
-    if (m_deviceLost || m_device == nullptr || m_device->IsLost()) {
-        return Result<void>::Failure(
-            MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice first", 20u));
-    }
-    if (assetId == 0u || width == 0u || height == 0u || width > 4096u || height > 4096u) {
-        return Result<void>::Failure(
-            MakeRendererError(ErrorCode::InvalidArgument, "invalid project texture id or dimensions", 21u));
-    }
-    const uint64_t expectedBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
-    if (rgbaPixels.Data() == nullptr || rgbaPixels.Size() != expectedBytes) {
-        return Result<void>::Failure(
-            MakeRendererError(ErrorCode::InvalidArgument, "project texture RGBA8 byte size mismatch", 22u));
-    }
-    Result<void> listReady = EnsureProjectTexturesListInternal(*m_impl, m_allocator);
-    if (listReady.IsErr()) {
-        return listReady;
-    }
-    Array<Renderer2DImpl::ProjectTextureEntry>& projectTextures = *m_impl->projectTextures;
-
-    size_t existingIdx = projectTextures.Size();
-    for (size_t i = 0u; i < projectTextures.Size(); ++i) {
-        if (projectTextures.Data()[i].assetId == assetId) {
-            existingIdx = i;
-            break;
-        }
-    }
-    if (existingIdx == projectTextures.Size() && projectTextures.Size() >= kMaxProjectTextures) {
-        return Result<void>::Failure(
-            MakeRendererError(ErrorCode::OutOfCapacity, "project texture registry capacity reached", 23u));
-    }
-
-    Array<uint8_t> cpuCopy(m_allocator);
-    if (!cpuCopy.Reserve(rgbaPixels.Size())) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfMemory, "project texture CPU copy OOM", 24u));
-    }
-    for (size_t i = 0u; i < rgbaPixels.Size(); ++i) {
-        (void)cpuCopy.TryPushBack(rgbaPixels.Data()[i]);
-    }
-
-    rhi::TextureHandle newTex{};
-    rhi::TextureViewHandle newView{};
-    Result<void> step =
-        CreateSampledTextureInternal(*m_device, R2D_CSTR("Runtime2D.ProjectTex"), width, height, newTex, newView);
-    if (step.IsOk()) {
-        step = UploadTextureRGBA8(newTex, width, height, rgbaPixels);
-    }
-    if (step.IsErr()) {
-        if (newView.IsValid()) {
-            (void)m_device->DestroyTextureView(newView);
-        }
-        if (newTex.IsValid()) {
-            (void)m_device->DestroyTexture(newTex);
-        }
-        return step;
-    }
-
-    if (existingIdx < projectTextures.Size()) {
-        Renderer2DImpl::ProjectTextureEntry& pt = projectTextures.Data()[existingIdx];
-        if (pt.texture.IsValid()) {
-            (void)m_impl->renderPipeline.StateTracker().UnregisterTexture(pt.texture.value);
-        }
-        if (pt.view.IsValid()) {
-            (void)m_impl->batchFrames.InvalidateView(pt.view);
-            (void)m_device->DestroyTextureView(pt.view);
-        }
-        if (pt.texture.IsValid()) {
-            (void)m_device->DestroyTexture(pt.texture);
-        }
-        pt.width = width;
-        pt.height = height;
-        pt.premultiplied = premultiplied;
-        pt.texture = newTex;
-        pt.view = newView;
-        pt.viewGen = ++m_impl->nextProjectTexViewGen;
-        pt.cachedRgba = std::move(cpuCopy);
-    } else {
-        Renderer2DImpl::ProjectTextureEntry entry(m_allocator);
-        entry.assetId = assetId;
-        entry.width = width;
-        entry.height = height;
-        entry.premultiplied = premultiplied;
-        entry.texture = newTex;
-        entry.view = newView;
-        entry.viewGen = ++m_impl->nextProjectTexViewGen;
-        entry.cachedRgba = std::move(cpuCopy);
-        if (!projectTextures.TryPushBack(std::move(entry))) {
-            (void)m_device->DestroyTextureView(newView);
-            (void)m_device->DestroyTexture(newTex);
-            return Result<void>::Failure(
-                MakeRendererError(ErrorCode::OutOfMemory, "project texture registry push OOM", 25u));
-        }
-    }
-    ++m_impl->graphResourceVersion;
+    CommitProjectTextureBatch();
     return Result<void>::Success();
 }
 
 Result<void> Renderer2D::UnregisterProjectTexture(uint64_t assetId) noexcept {
-    if (!m_initialized || m_impl == nullptr) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 20u));
+    const auto begin = BeginProjectTextureBatch();
+    if (!begin) return begin;
+    const auto removed = PrepareProjectTextureRemoval(assetId);
+    if (!removed) {
+        RollbackProjectTextureBatch();
+        return removed;
     }
-    if (m_impl->projectTextures == nullptr) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::NotFound, "project texture assetId not found", 26u));
-    }
-    Array<Renderer2DImpl::ProjectTextureEntry>& projectTextures = *m_impl->projectTextures;
-    const bool live = m_device != nullptr && !m_deviceLost && !m_device->IsLost();
-    for (size_t i = 0u; i < projectTextures.Size(); ++i) {
-        if (projectTextures.Data()[i].assetId == assetId) {
-            Renderer2DImpl::ProjectTextureEntry& pt = projectTextures.Data()[i];
-            if (pt.texture.IsValid()) {
-                (void)m_impl->renderPipeline.StateTracker().UnregisterTexture(pt.texture.value);
-            }
-            if (live) {
-                if (pt.view.IsValid()) {
-                    (void)m_impl->batchFrames.InvalidateView(pt.view);
-                    (void)m_device->DestroyTextureView(pt.view);
-                }
-                if (pt.texture.IsValid()) {
-                    (void)m_device->DestroyTexture(pt.texture);
-                }
-            }
-            const size_t last = projectTextures.Size() - 1u;
-            if (i != last) {
-                projectTextures.Data()[i] = std::move(projectTextures.Data()[last]);
-            }
-            projectTextures.PopBack();
-            ++m_impl->graphResourceVersion;
-            return Result<void>::Success();
-        }
-    }
-    return Result<void>::Failure(MakeRendererError(ErrorCode::NotFound, "project texture assetId not found", 26u));
+    CommitProjectTextureBatch();
+    return Result<void>::Success();
+}
+
+bool Renderer2D::ProjectTextureAt(uint32_t index, uint64_t& assetId, uint32_t& width, uint32_t& height,
+                                  rhi::TextureHandle& texture) const noexcept {
+    if (index >= ProjectTextureCount()) return false;
+    const auto& pt = m_impl->projectTextures->Data()[index];
+    assetId = pt.assetId;
+    width = pt.width;
+    height = pt.height;
+    texture = pt.texture;
+    return true;
 }
 
 rhi::TextureHandle Renderer2D::ResolveProjectTexture(uint64_t assetId) const noexcept {
@@ -4566,9 +4780,9 @@ void Renderer2D::ApplyJobVisibilityResults(Span<const ActorVisibilityResult> res
     m_hasJobVisibility = true;
 }
 
-uint32_t Renderer2D::FilterVisibleBindings(Span<const render::SceneSpriteBinding> candidates,
+uint32_t Renderer2D::FilterVisibleBindings(Span<const render::FrozenSpriteRecord> candidates,
                                            Span<const uint32_t> candidateActorIndices,
-                                           Span<render::SceneSpriteBinding> outVisible) noexcept {
+                                           Span<render::FrozenSpriteRecord> outVisible) noexcept {
     uint32_t outCount = 0u;
     uint32_t visibleCount = 0u;
     uint32_t culledCount = 0u;
@@ -4625,6 +4839,13 @@ R2D_NOINLINE Result<rhi::TextureViewHandle> Renderer2D::ResolveViewForFrame(rhi:
             const rhi::TextureViewHandle ptView = m_impl->resolveProjectTextureViewFn(*m_impl, texture);
             if (ptView.IsValid()) {
                 return Result<rhi::TextureViewHandle>::Success(ptView);
+            }
+        }
+        if (m_impl->textureBatch) {
+            for (const auto& candidate : m_impl->textureBatch->next->AsSpan()) {
+                if (candidate.texture == texture) {
+                    return MakeRendererError(ErrorCode::InvalidState, "project texture not committed", 3u);
+                }
             }
         }
         const uint64_t currentFrame = static_cast<uint64_t>(m_impl->graphFrameIndex) + 1u;
@@ -4713,9 +4934,65 @@ R2D_NOINLINE Result<rhi::TextureViewHandle> Renderer2D::ResolveViewForFrame(rhi:
     return Result<rhi::TextureViewHandle>::Failure(MakeRendererError(ErrorCode::InvalidState, "impl missing", 3u));
 }
 
+Result<void> Renderer2D::MarkExternalColorTarget(rhi::TextureHandle texture) noexcept {
+    return MarkColorTargetImpl(texture, 0u);
+}
+
+Result<void> Renderer2D::MarkLiveVfxColorTarget(rhi::TextureHandle texture, uint32_t sampledSide) noexcept {
+    if (!sampledSide) {
+        return MakeRendererError(ErrorCode::InvalidArgument, "missing effect texture extent", 96u);
+    }
+    return MarkColorTargetImpl(texture, sampledSide);
+}
+
+Result<void> Renderer2D::MarkColorTargetImpl(rhi::TextureHandle texture, uint32_t sampledSide) noexcept {
+    if (!m_initialized || m_impl == nullptr || m_device == nullptr || m_deviceLost || m_device->IsLost()) {
+        return MakeRendererError(ErrorCode::InvalidState, "renderer cannot import color attachment", 95u);
+    }
+    const auto desc = m_device->GetTextureDesc(texture);
+    if (!desc) {
+        return desc.GetError();
+    }
+    if (sampledSide != 0u) {
+        const auto& td = desc.Value();
+        if (texture == m_colorTex || td.dimension != rhi::TextureDimension::Dim2D ||
+            td.extent.width != sampledSide || td.extent.height != sampledSide ||
+            td.arrayLayers != 1u || td.sampleCount != 1u ||
+            !rhi::HasUsage(td.usage, rhi::TextureUsage::Sampled) || rhi::HasUsage(td.usage, rhi::TextureUsage::Present)) {
+            return MakeRendererError(ErrorCode::InvalidState, "invalid sampled effect target", 96u);
+        }
+    }
+    if (!rhi::HasUsage(desc.Value().usage, rhi::TextureUsage::ColorAttachment) ||
+        !m_device->IsTextureSubresourceWritten(texture, 0u, 0u, rhi::TextureAspect::Color)) {
+        return MakeRendererError(ErrorCode::InvalidState, "external color attachment not initialized", 96u);
+    }
+    auto& tracker = m_impl->renderPipeline.StateTracker();
+    if (!tracker.HasResource(rhi::ResourceKind::Texture, texture.value)) {
+        const auto registered = tracker.RegisterTexture(texture.value, desc.Value());
+        if (!registered) {
+            return registered.GetError();
+        }
+    }
+    return tracker.MarkExternalTextureRegionWritten(
+        texture, 0u, 0u, rhi::TextureAspect::Color, rhi::Origin3D{},
+        rhi::Extent3D{desc.Value().extent.width, desc.Value().extent.height, 1u},
+        rhi::ResourceLayout::ColorAttachment, true);
+}
+
+rhi::SubmissionToken Renderer2D::LastSubmissionToken() const noexcept {
+    return m_impl != nullptr ? m_impl->currentMainToken : rhi::SubmissionToken{};
+}
+
 Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render::Batcher2D& batcher,
                                      rhi::ColorF clearColor, RenderFrameStats* outStats,
-                                     rhi::TextureViewHandle overrideColorView) noexcept {
+                                     rhi::TextureViewHandle overrideColorView,
+                                     Result<void> (*beforeUpload)(void*) noexcept, void* prepareCtx) noexcept {
+    if (m_impl != nullptr) {
+        m_impl->currentMainToken = {};
+        if (m_impl->prefixCount != 0u && (beforeUpload == nullptr || m_impl->submittedPrefix != 0u)) {
+            return MakeRendererError(ErrorCode::InvalidState, "invalid offscreen submission sequence", 87u);
+        }
+    }
     if (!m_initialized || m_impl == nullptr) {
         return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 4u));
     }
@@ -4735,6 +5012,7 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
 
     // C07-01: Per-frame asynchronous fence polling and deferred reclamation (ZERO WaitIdle!).
     m_device->Poll();
+    RetryOffscreenGroups(*m_impl, *m_device);
     ReclaimRetiredTextures();
     ReclaimRetiredExternalViews();
 
@@ -5144,9 +5422,39 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
                 rctx.hasPostProcess = postFrame.blurActive;
                 rctx.preflightHandle = m_device->GetPreflightHandle();
 
+                struct SubmitPrefix {
+                    Renderer2DImpl& impl;
+                    Result<void> (*callback)(void*) noexcept;
+                    void* context;
+                } prefix{*m_impl, beforeUpload, prepareCtx};
+                if (beforeUpload != nullptr) {
+                    rctx.prefixSegments = {m_impl->prefixSegments.Data(), m_impl->prefixCount};
+                    rctx.prefixColors = {m_impl->prefixColors.Data(), m_impl->prefixCount};
+                    rctx.prefixUploads = m_impl->prefixUploads.AsSpan();
+                    rctx.prefixContext = &prefix;
+                    rctx.submitPrefix = [](void* data) noexcept -> Result<void> {
+                        auto& p = *static_cast<SubmitPrefix*>(data);
+                        p.impl.submittingPrefix = true;
+                        const auto result = p.callback(p.context);
+                        p.impl.submittingPrefix = false;
+                        if (result.IsOk() && p.impl.submittedPrefix != p.impl.prefixCount) {
+                            return MakeRendererError(ErrorCode::InvalidState, "incomplete offscreen prefix", 88u);
+                        }
+                        return result;
+                    };
+                }
                 step = m_impl->renderPipeline.ExecuteSegmentedFrame(
                     rctx, Span<const render::FrameSegmentSpec>(segSpecs, segCount), preSubmitFn, &preCtx, segResult);
                 presentEndNs = m_impl->SampleClockNs();
+                // If a later prefix target failed, earlier writes remain real on the device.
+                // Reconcile those writes only after the speculative tracker has rolled back.
+                if (!step && m_impl->submittedPrefix < m_impl->prefixCount) {
+                    for (uint32_t i = 0; i < m_impl->submittedPrefix; ++i) {
+                        SeedTextureInTracker(*m_impl, *m_device, m_impl->prefixColors[i],
+                                             rhi::ResourceLayout::ColorAttachment, true);
+                    }
+                }
+                DiscardPreparedOffscreenTargets();
 
                 if (step.IsOk()) {
                     // A clear-only submission did not upload this slot's camera constants.
@@ -5207,6 +5515,7 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
 
     // Step 6: End BatchFrames2D with last valid prefix token (or empty token if zero segments were submitted).
     const rhi::SubmissionToken retireToken = segResult.lastValidPrefixToken;
+    m_impl->currentMainToken = retireToken;
     (void)m_impl->batchFrames.EndFrame(retireToken);
     ReclaimRetiredExternalViews();
     if (retireToken.IsValid()) {
@@ -5521,7 +5830,7 @@ FramePathTelemetry Renderer2D::LastFramePathTelemetry() const noexcept {
     return m_impl != nullptr ? m_impl->lastPathTelemetry : FramePathTelemetry{};
 }
 
-Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
+Result<void> Renderer2D::PrepareOffscreenTarget(
     rhi::TextureHandle targetTex, uint32_t targetWidth, uint32_t targetHeight, const Mat3& worldToTargetPixel,
     rhi::Rect2D clampedViewport, rhi::ColorF clearColor, const render::Graphics2D& graphics, render::Batcher2D& batcher,
     uint32_t* outDrawCalls, bool skipDrawsOnEmptyViewport) noexcept {
@@ -5529,26 +5838,37 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
         *outDrawCalls = 0u;
     }
     if (!m_initialized || m_impl == nullptr) {
-        return Result<rhi::SubmissionToken>::Failure(
+        return Result<void>::Failure(
             MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 80u));
     }
     if (m_deviceLost || m_device == nullptr || m_device->IsLost()) {
-        return Result<rhi::SubmissionToken>::Failure(
+        return Result<void>::Failure(
             MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; cannot render offscreen target", 80u));
     }
+    if (m_impl->textureBatch) {
+        return MakeRendererError(ErrorCode::InvalidState, "offscreen draw during project texture batch", 80u);
+    }
     if (!targetTex.IsValid() || targetWidth == 0u || targetHeight == 0u) {
-        return Result<rhi::SubmissionToken>::Failure(
+        return Result<void>::Failure(
             MakeRendererError(ErrorCode::InvalidArgument, "invalid offscreen render target handle or dimensions", 81u));
+    }
+    if (m_impl->prefixCount >= kMaxOffscreenGpuTargets || m_impl->submittingPrefix) {
+        return MakeRendererError(ErrorCode::OutOfCapacity, "offscreen prefix is full or busy", 89u);
+    }
+    if (m_impl->prefixCount == 0u) {
+        m_impl->pinnedFromSeq = m_impl->offscreenSeq + 1u;
     }
     m_impl->destroyOffscreenGpuResourcesFn = &DestroyOffscreenGpuResourcesInternal;
     if (m_device->GetTextureDesc(targetTex).IsErr()) {
-        return Result<rhi::SubmissionToken>::Failure(
+        return Result<void>::Failure(
             MakeRendererError(ErrorCode::InvalidHandle, "offscreen render target texture not live on active device",
                               82u));
     }
 
     // Zero WaitIdle: poll only to retire completed ring slots.
     m_device->Poll();
+    RetryOffscreenGroups(*m_impl, *m_device);
+    ReclaimRetiredExternalViews();
     const uint32_t curEpoch = m_device->GetEpoch();
 
     // Find or allocate a per-target GPU slot (sweep stale handles whose texture was destroyed).
@@ -5565,22 +5885,26 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
             continue;
         }
         if (s.deviceGeneration != m_deviceGeneration || m_device->GetTextureDesc(s.texture).IsErr()) {
-            if (s.view.IsValid()) {
-                (void)m_device->DestroyTextureView(s.view);
-                s.view = {};
-            }
-            s.occupied = false;
-            s.texture = {};
+            if (!ReleaseAttachmentView(s, m_device)) continue;
             if (freeSlotIdx == kMaxOffscreenGpuTargets) {
                 freeSlotIdx = i;
             }
             continue;
         }
+        if (s.retiring) {
+            if (s.texture == targetTex) {
+                return MakeRendererError(ErrorCode::OutOfCapacity, "attachment retirement pending", 96u);
+            }
+            continue;
+        }
         if (s.texture == targetTex) {
+            if (s.prepared) {
+                return MakeRendererError(ErrorCode::AlreadyExists, "duplicate offscreen target", 90u);
+            }
             targetSlotIdx = i;
             break;
         }
-        if (s.lastUsedSeq < lruSeq) {
+        if (!s.prepared && s.lastUsedSeq < lruSeq) {
             lruSeq = s.lastUsedSeq;
             lruSlotIdx = i;
         }
@@ -5588,20 +5912,21 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
     if (targetSlotIdx >= kMaxOffscreenGpuTargets) {
         targetSlotIdx = (freeSlotIdx < kMaxOffscreenGpuTargets) ? freeSlotIdx : lruSlotIdx;
         if (targetSlotIdx >= kMaxOffscreenGpuTargets) {
-            return Result<rhi::SubmissionToken>::Failure(
+            return Result<void>::Failure(
                 MakeRendererError(ErrorCode::OutOfCapacity, "offscreen GPU target slot table full", 83u));
         }
         Renderer2DImpl::OffscreenTargetGpuSlot& s = m_impl->offscreenSlots[targetSlotIdx];
-        if (s.view.IsValid()) {
-            (void)m_device->DestroyTextureView(s.view);
-            s.view = {};
+        if (s.occupied) {
+            const auto released = ReleaseAttachmentView(s, m_device);
+            if (!released) return released;
         }
         rhi::TextureViewDesc tvd{};
         tvd.label = R2D_LABEL("Runtime2D.OffscreenRTView");
-        Result<void> vr = TakeHandle(m_device->CreateTextureView(targetTex, tvd), s.view);
-        if (vr.IsErr()) {
-            return vr.GetError();
+        auto created = m_device->CreateTextureView(targetTex, tvd);
+        if (!created) {
+            return created.GetError();
         }
+        s.view = created.Value();
         s.occupied = true;
         s.texture = targetTex;
         s.deviceGeneration = m_deviceGeneration;
@@ -5620,11 +5945,16 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
         }
     }
     if (ringIdx >= kFrameSlots) {
-        return Result<rhi::SubmissionToken>::Failure(
+        return Result<void>::Failure(
             MakeRendererError(ErrorCode::OutOfCapacity, "all offscreen target ring slots in flight", 84u));
     }
     Renderer2DImpl::OffscreenRingBuffers& rb = gpuSlot.ring[ringIdx];
 
+    gpuSlot.uploads.Clear();
+    if (!gpuSlot.uploads.GetAllocator().IsValid()) {
+        gpuSlot.uploads = Array<render::BatchUpload2D>(m_allocator);
+        gpuSlot.uploadStorage = Array<uint8_t>(m_allocator);
+    }
     const bool drawContent = !skipDrawsOnEmptyViewport && clampedViewport.width > 0u && clampedViewport.height > 0u &&
                              !graphics.Items().IsEmpty();
 
@@ -5648,14 +5978,21 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
             uboDesc.memory = rhi::MemoryType::CPUToGPU;
             uboDesc.size = sizeof(ViewportUboData);
             step = TakeHandle(m_device->CreateBuffer(uboDesc), rb.viewportUbo);
-            if (step.IsOk()) {
-                const rhi::BindGroupEntry e{
-                    0u, rhi::BindGroupResource::FromBuffer(rb.viewportUbo, 0u, sizeof(ViewportUboData))};
-                step = TakeHandle(
-                    m_device->CreateBindGroup(
-                        {R2D_LABEL("Runtime2D.OffscreenVpBG"), m_viewportBgl, Span<const rhi::BindGroupEntry>(&e, 1u)}),
-                    rb.viewportBg);
+        }
+        // A failed bind group allocation leaves a reusable UBO, not a complete pair.
+        if (step.IsOk() && !rb.viewportBg.IsValid()) {
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+            if (m_impl->failNextOffscreenBinding) {
+                m_impl->failNextOffscreenBinding = false;
+                return MakeRendererError(ErrorCode::OutOfMemory, "injected viewport binding failure", 91u);
             }
+#endif
+            const rhi::BindGroupEntry e{
+                0u, rhi::BindGroupResource::FromBuffer(rb.viewportUbo, 0u, sizeof(ViewportUboData))};
+            step = TakeHandle(
+                m_device->CreateBindGroup(
+                    {R2D_LABEL("Runtime2D.OffscreenVpBG"), m_viewportBgl, Span<const rhi::BindGroupEntry>(&e, 1u)}),
+                rb.viewportBg);
         }
         const size_t instBytes = batcher.UploadInstances().Size() * sizeof(render::Instance2D);
         const size_t vertBytes = batcher.MergedVertices().Size() * sizeof(render::Vertex2D);
@@ -5749,9 +6086,31 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
             step = batcher.Prepare(graphics, scfg);
         }
         if (step.IsOk()) {
-            const Span<const render::BatchUpload2D> uploads = batcher.Uploads();
-            for (size_t ui = 0u; ui < uploads.Size() && step.IsOk(); ++ui) {
-                step = m_device->WriteBuffer(uploads[ui].buffer, uploads[ui].offset, uploads[ui].bytes);
+            // The batcher and vpUbo are reused by the next camera. Snapshot their
+            // bytes now so later compilation cannot change this segment's uploads.
+            const auto uploads = batcher.Uploads();
+            size_t bytes = 0u;
+            for (const auto& upload : uploads) {
+                if (upload.bytes.Size() > UINT32_MAX - bytes) {
+                    return MakeRendererError(ErrorCode::OutOfCapacity, "offscreen upload size overflow", 92u);
+                }
+                bytes += upload.bytes.Size();
+            }
+            if (!gpuSlot.uploads.Reserve(uploads.Size()) || !gpuSlot.uploadStorage.Reserve(bytes) ||
+                uploads.Size() > UINT32_MAX - m_impl->prefixUploads.Size() ||
+                !m_impl->prefixUploads.Reserve(m_impl->prefixUploads.Size() + uploads.Size())) {
+                return MakeRendererError(ErrorCode::OutOfMemory, "offscreen upload storage exhausted", 93u);
+            }
+            uint8_t* dst = gpuSlot.uploadStorage.Data();
+            for (auto upload : uploads) {
+                if (upload.bytes.IsEmpty()) {
+                    continue;
+                }
+                const size_t size = upload.bytes.Size();
+                memcpy(dst, upload.bytes.Data(), size);
+                upload.bytes = {dst, size};
+                (void)gpuSlot.uploads.TryPushBack(upload);
+                dst += size;
             }
         }
     }
@@ -5772,7 +6131,7 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
         encDesc.label = R2D_LABEL("Runtime2D.OffscreenRTClear");
     }
 
-    rhi::CommandEncoder enc;
+    auto& enc = m_impl->offscreenEncoder;
     step = enc.Initialize(*m_device, m_allocator, encDesc);
     if (step.IsErr()) {
         return step.GetError();
@@ -5804,20 +6163,70 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
         enc.Abort();
         return step.GetError();
     }
-    Result<rhi::CommandBuffer> cmd = enc.Finish();
-    if (cmd.IsErr()) {
-        return cmd.GetError();
+    step = enc.FinishInto(gpuSlot.commands);
+    if (!step) {
+        return step;
     }
-    Result<rhi::SubmissionToken> sub = m_device->Submit(cmd.Value());
-    if (sub.IsErr()) {
-        return sub.GetError();
+    const uint32_t index = m_impl->prefixCount++;
+    m_impl->prefixSlots[index] = targetSlotIdx;
+    m_impl->prefixColors[index] = targetTex;
+    m_impl->prefixSegments[index] = {&gpuSlot.commands, index + 1u};
+    gpuSlot.preparedRing = ringIdx;
+    gpuSlot.prepared = true;
+    for (const auto& up : gpuSlot.uploads.AsSpan()) {
+        rhi::PlannedUploadDesc desc{};
+        desc.segmentIndex = index;
+        desc.uploadIndex = static_cast<uint32_t>(m_impl->prefixUploads.Size());
+        desc.handleRaw = up.buffer.value;
+        desc.byteOffset = up.offset;
+        desc.byteSize = up.bytes.Size();
+        (void)m_impl->prefixUploads.TryPushBack(desc);
     }
-    rb.inFlightToken = sub.Value();
-    SeedTextureInTracker(*m_impl, *m_device, targetTex, rhi::ResourceLayout::ColorAttachment, true);
     if (outDrawCalls != nullptr) {
         *outDrawCalls = recordedDraws;
     }
+    return Result<void>::Success();
+}
+
+Result<rhi::SubmissionToken> Renderer2D::SubmitPreparedOffscreenTarget(rhi::TextureHandle targetTex) noexcept {
+    if (m_impl == nullptr || !m_impl->submittingPrefix || m_impl->submittedPrefix >= m_impl->prefixCount ||
+        m_impl->prefixColors[m_impl->submittedPrefix] != targetTex) {
+        return MakeRendererError(ErrorCode::InvalidState, "offscreen target not preflighted in order", 94u);
+    }
+    auto& slot = m_impl->offscreenSlots[m_impl->prefixSlots[m_impl->submittedPrefix]];
+    for (const auto& up : slot.uploads.AsSpan()) {
+        const auto written = m_device->WriteBuffer(up.buffer, up.offset, up.bytes);
+        if (!written) {
+            return written.GetError();
+        }
+    }
+    const auto sub = m_device->Submit(slot.commands);
+    if (sub) {
+        slot.ring[slot.preparedRing].inFlightToken = sub.Value();
+        ++m_impl->submittedPrefix;
+    }
     return sub;
 }
+
+void Renderer2D::DiscardPreparedOffscreenTargets() noexcept {
+    if (m_impl == nullptr || m_impl->submittingPrefix) {
+        return;
+    }
+    for (uint32_t i = 0u; i < m_impl->prefixCount; ++i) {
+        m_impl->offscreenSlots[m_impl->prefixSlots[i]].prepared = false;
+    }
+    m_impl->prefixUploads.Clear();
+    m_impl->submittedPrefix = 0u;
+    m_impl->prefixCount = 0u;
+    m_impl->pinnedFromSeq = UINT64_MAX;
+}
+
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+void Renderer2D::FailNextOffscreenBindingForTest() const noexcept {
+    if (m_impl != nullptr) {
+        m_impl->failNextOffscreenBinding = true;
+    }
+}
+#endif
 
 } // namespace nova::runtime2d

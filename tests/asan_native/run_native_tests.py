@@ -277,6 +277,8 @@ def capture_msvc_env(vcvars_path: Path, sdk_version: str) -> dict[str, str]:
     require(sys.platform == "win32", "Windows x64 MSVC runner requires win32 host")
     if os.environ.get("VSCMD_ARG_TGT_ARCH") == "x64" and shutil.which("cl.exe"):
         env = dict(os.environ)
+        # Windows os.environ enumerates uppercase keys, unlike vcvars64's set output.
+        env["VCToolsInstallDir"] = env.pop("VCTOOLSINSTALLDIR", "")
     else:
         require(vcvars_path.is_file(), f"missing vcvars64.bat: {vcvars_path}")
         import tempfile
@@ -308,7 +310,7 @@ def capture_msvc_env(vcvars_path: Path, sdk_version: str) -> dict[str, str]:
             if "=" in line:
                 k, v = line.split("=", 1)
                 if k:
-                    env[k] = v
+                    env["PATH" if k.upper() == "PATH" else k] = v
     require(env.get("VSCMD_ARG_TGT_ARCH") == "x64", "MSVC environment is not x64 (VSCMD_ARG_TGT_ARCH != x64)")
     cl_path = shutil.which("cl.exe", path=env.get("PATH"))
     require(cl_path is not None and bool(env.get("VCToolsInstallDir")), "cl.exe or VCToolsInstallDir missing")

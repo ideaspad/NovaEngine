@@ -51,6 +51,17 @@
       pointer-events: none;
       z-index: 10;
     }
+    /* The rejected insets can place the recovery controls outside the viewport. */
+    #nova-status[data-surface-rejected="true"] {
+      left: 12px;
+      right: 12px;
+      top: 50%;
+      transform: translateY(-50%);
+      box-sizing: border-box;
+      max-height: calc(100% - 12px);
+      overflow: auto;
+      pointer-events: auto;
+    }
     #nova-status[hidden] {
       display: none;
     }

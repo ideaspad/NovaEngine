@@ -1756,7 +1756,9 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
     const OwnedPipelineProgramDesc* mapping = nullptr;
 #endif
     BufferHandle vertexBuffers[kDefaultMaxVertexBuffers]{};
+#if defined(__ANDROID__)
     u64 vertexOffsets[kDefaultMaxVertexBuffers]{};
+#endif
     BufferHandle indexBuffer{};
     u64 indexOffset = 0;
     IndexFormat indexFormat = IndexFormat::Uint16;
@@ -2196,7 +2198,9 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                 const auto* p = rec.TryAs<CommandSetVertexBufferPayload>();
                 if (p != nullptr && p->slot < kDefaultMaxVertexBuffers) {
                     vertexBuffers[p->slot] = p->buffer;
+#if defined(__ANDROID__)
                     vertexOffsets[p->slot] = p->offset;
+#endif
                 }
                 break;
             }

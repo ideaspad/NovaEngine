@@ -27,6 +27,8 @@ RUNTIME_EXPORTS = {
     "nova_r2d_shutdown",
     "nova_r2d_feed_key",
     "nova_r2d_feed_key_mod",
+    "nova_r2d_text_state",
+    "nova_r2d_text_edit",
     "nova_r2d_feed_pointer_move",
     "nova_r2d_feed_pointer_button",
     "nova_r2d_feed_touch",
@@ -115,14 +117,14 @@ def on_step(var world : Runtime2DWorldCtx) {
 """
 
 
-def host_inputs(folder):
+def host_inputs(folder, *, single_locale=False, async_levels=False):
     # Reuse the builder's synthetic HUD and locales, with a pure RFC-0012 Runtime2DWorldCtx probe script.
     sys.path.insert(0, str(ROOT / "tools/project_builder"))
     try:
         from test_runtime2d_builder import _make_runtime2d_project
     finally:
         sys.path.pop(0)
-    proj = _make_runtime2d_project(folder, overrides={
+    proj = _make_runtime2d_project(folder, include_locales=not single_locale, overrides={
         "projectName": "WebHostProbe", "gameId": "web_host_probe", "simulationMode": "script-driven",
         "apiSchema": {
             "schemaVersion": 1,
@@ -149,6 +151,34 @@ def host_inputs(folder):
             }],
         },
     })
+    if async_levels:
+        config = proj / "nova.project.json"
+        cfg = json.loads(config.read_bytes())
+        index = "data/levels.json"
+        cfg["runtime2d"].update(asyncLevelLoading=True, levelManifestJson=index)
+        cfg["requiredProjectFiles"].append(index)
+        levels = []
+        for i, owner in enumerate(("bootstrap", "chapter2", "chapter3"), 1):
+            level = {"schemaVersion": 1, "levelId": i, "sceneName": cfg["runtime2d"]["initialSceneName"] if i == 1 else f"scene-{i}"}
+            path = f"data/level{i}.json"
+            levels.append({**level, "definitionPath": path, "subpackage": owner})
+            cfg["requiredProjectFiles"].append(path)
+            (proj / path).write_text(json.dumps(level), encoding="utf-8")
+            if i > 1:
+                cfg.setdefault("subpackages", []).append({"name": owner, "assets": [path],
+                                                         "dependencies": [levels[-2]["subpackage"]]})
+        (proj / index).write_text(json.dumps({"schemaVersion": 1, "levels": levels}), encoding="utf-8")
+        config.write_text(json.dumps(cfg), encoding="utf-8")
+    if single_locale:
+        # Exercise an additional BCP-47 table without any of the three fixed overrides.
+        config = proj / "nova.project.json"
+        cfg = json.loads(config.read_bytes())
+        path = "data/de-DE.csv"
+        (proj / path).write_text("key,text\nhud.title,Testspiel\n", encoding="utf-8", newline="\n")
+        cfg["requiredProjectFiles"].append(path)
+        cfg["locales"] = {"de-DE": path}
+        cfg["runtime2d"]["initialLocale"] = "de-DE"
+        config.write_text(json.dumps(cfg), encoding="utf-8")
     (Path(proj) / "scripts/rules.das").write_text(WEB_HOST_PROBE_DAS, encoding="utf-8")
     return proj
 
@@ -263,18 +293,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chrome", type=Path, help="Also exercise automatic startup under headless Chrome")
     parser.add_argument("--compiled", action="store_true", help="Compile the generic WebGL2 host probe with nano-aot")
+    parser.add_argument("--async-levels", action="store_true", help="Check script level subpackages and PAL reads")
+    parser.add_argument("--single-locale", action="store_true", help="Export only one non-builtin initial locale")
     parser.add_argument("--output", type=Path, help="Write verification.json outside the repository")
     parser.add_argument("--package", type=Path, help="Check a copy of an existing compiled Web host probe")
     args = parser.parse_args()
+    if args.async_levels and args.package:
+        parser.error("--async-levels requires a new export")
+    if args.single_locale and args.package:
+        parser.error("--single-locale requires a new export")
     args.compiled = args.compiled or bool(args.package)
     if args.output and args.output.resolve().is_relative_to(ROOT):
         parser.error("--output must be outside the repository")
     checks = []
-    with tempfile.TemporaryDirectory(prefix="nova-web-host-") as tmp:
+    # Keep Emscripten object and depfile paths below MAX_PATH in nested Windows review batches.
+    with tempfile.TemporaryDirectory(prefix="w" if sys.platform == "win32" else "nova-web-host-") as tmp:
         root = Path(tmp)
         key = root / "local.json"
         key.write_text(json.dumps({"keyId": 1, "seedHex": secrets.token_hex(32)}))
-        project = None if args.package else host_inputs(root / "inputs")
+        project = None if args.package else host_inputs(root / "inputs", single_locale=args.single_locale, async_levels=args.async_levels)
         profiles = [STATIC]
         if not args.compiled:
             profiles.append(SOURCE)
@@ -310,6 +347,8 @@ def main():
                     if args.chrome:
                         shutil.copyfile(HERE / "probe.html", out / "probe.html")
                         base += "probe.html" if args.compiled else "probe.html?metadata"
+                        if args.single_locale and args.compiled:
+                            base += "?single-locale"
                         browser = [
                             args.chrome, "--headless=new", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
                             "--no-first-run",
@@ -330,13 +369,14 @@ def main():
                             expected_trace = {
                                 "lifecycle": "ok",
                                 "input": "ok",
+                                "ime": "ok",
                                 "surface": "ok",
                                 "identity": "ok",
                                 "shutdown": "ok",
                             }
                             if trace != expected_trace or b'data-backend="WebGL2"' not in result.stdout:
                                 raise RuntimeError(server.trace)
-                            print("PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok")
+                            print("PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok ime=ok")
                         elif trace.get("reason") != "runtime_unavailable":
                             raise RuntimeError(server.trace)
                         else:

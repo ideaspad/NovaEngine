@@ -1,5 +1,5 @@
 # 2D Renderer library (DRAW-01..06, CAN-01..04, BATCH-01..09).
-# Links ONLY nova_foundation, nova_scene, nova_camera_2d, nova_rhi, and nova_render_core.
+# Links ONLY nova_foundation, nova_camera_2d, nova_rhi, and nova_render_core.
 add_library(nova_renderer_2d STATIC
     ${CMAKE_CURRENT_LIST_DIR}/graphics2d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/canvas_composer.cpp
@@ -19,7 +19,6 @@ endif()
 target_include_directories(nova_renderer_2d PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(nova_renderer_2d PUBLIC
     nova_foundation
-    nova_scene
     nova_camera_2d
     nova_rhi
     nova_render_core
@@ -27,6 +26,16 @@ target_link_libraries(nova_renderer_2d PUBLIC
 nova_apply_own_target_options(nova_renderer_2d)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(nova_renderer_2d PRIVATE -ffp-contract=off)
+endif()
+
+# Runtime adapter owns Scene queries. Consumers of the drawing library need no Scene headers.
+set(_scene_extract_dir "${CMAKE_CURRENT_LIST_DIR}/../../runtime_2d/scene_extract")
+add_library(nova_scene_extract_2d STATIC "${_scene_extract_dir}/scene_extract.cpp")
+target_include_directories(nova_scene_extract_2d PUBLIC "${_scene_extract_dir}")
+target_link_libraries(nova_scene_extract_2d PUBLIC nova_renderer_2d nova_scene)
+nova_apply_own_target_options(nova_scene_extract_2d)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(nova_scene_extract_2d PRIVATE -ffp-contract=off)
 endif()
 
 option(NOVA_BUILD_RENDERER_2D_TESTS "Build standalone nova_renderer_2d_tests" ON)
@@ -40,7 +49,7 @@ if(NOVA_BUILD_RENDERER_2D_TESTS)
     target_link_libraries(nova_renderer_2d_tests PRIVATE
         nova_renderer_2d
         nova_foundation
-        nova_scene
+        nova_scene_extract_2d
         nova_camera_2d
         nova_rhi
         nova_render_core

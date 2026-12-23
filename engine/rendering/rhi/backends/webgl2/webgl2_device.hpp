@@ -263,6 +263,9 @@ private:
     int m_contextHandle = 0;
 
 protected:
+#if defined(__EMSCRIPTEN__)
+    void OnDeviceLostMarked(ErrorCode reason) noexcept override;
+#endif
     [[nodiscard]] Result<void> OnBackendPreflightFrame(const FramePreflightRequest& request) const noexcept override;
     void OnBackendRetire(ResourceKind kind, rhi::u64 handleRaw, rhi::u64 backendId,
                          SubmissionToken retireAfter) noexcept override;

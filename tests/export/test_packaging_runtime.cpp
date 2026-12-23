@@ -360,6 +360,179 @@ void TestGroup3Rel02PairedCommitAndRecovery() noexcept {
         "web-prod", "wasm32", 2, 2, UpdateKind::DataContent, kRepDataOnly, "data/content_b.json", contentBSpan, 1u, kSigRel02ContentB);
     const UpdatePayloadData payloadsB[1] = {{contentBSpan}};
 
+    // A changed device policy applies before any boot branch can select content.
+    // Preserve the recovery state until the first admissible replacement commits.
+    for (uint32_t mode = 0u; mode < 2u; ++mode) {
+        for (uint32_t phase = 0u; phase < 4u; ++phase) {
+            FaultInjectablePairedStore store;
+            SeedContentAWithSave41(store);
+            ReleaseKeyRing policy = ring;
+            PairedUpdateCoordinator coord(store, policy);
+            if (phase != 0u) {
+                store.SetStagedBytes(64u);
+            }
+            TrialMarker marker{};
+            if (phase >= 2u) {
+                marker.active = true;
+                marker.candidateDigest = phase == 2u ? MakeDigest(kLogicDigestB) : MakeDigest(kLogicDigestA);
+                marker.candidateVersion = phase == 2u ? 2u : 1u;
+                store.SetTrialMarker(marker);
+            }
+            if (mode == 0u) {
+                Check(policy.RevokeContentDigest(MakeDigest(kLogicDigestA)) == ErrorCode::Ok,
+                      "REL-02 retire active A");
+            } else {
+                store.SetTrustedMinSecurityVersion(2u);
+            }
+            const auto refused = coord.RecoverOnBoot();
+            const auto reason = mode == 0u ? VerifyRejectionReason::RevokedContent
+                                            : VerifyRejectionReason::SecurityVersionDowngrade;
+            Check(!refused.committed && !refused.activePair.valid && refused.finalStage == UpdateStage::RepairRequired &&
+                      refused.updateError == ErrorCode::IncompatibleContent && refused.verifyReason == reason &&
+                      refused.recoveryOutcome == RecoveryOutcome::RepairRequiredRevokedFallback &&
+                      refused.preservedSaveRevision == 41u,
+                  "REL-02 boot requires repair for an ineligible latest pair");
+            PairedRecord latest{}, previous{};
+            Check(store.ReadBestValidVoucher(latest, previous) && latest.commitGen == 1u && !previous.valid &&
+                      latest.contentVersion == 1u && store.ActiveIndexSlot() == 0u &&
+                      store.StagedBytes() == (phase == 0u ? 0u : 64u) &&
+                      store.GetTrialMarker().active == marker.active &&
+                      store.GetTrialMarker().candidateDigest.Equals(marker.candidateDigest),
+                  "REL-02 rejected boot retains paired state and trial evidence");
+            CandidateUpdateParams repair{};
+            repair.manifest = manifestB;
+            repair.payloads = Span<const UpdatePayloadData>(payloadsB, 1u);
+            const auto accepted = coord.ExecuteUpdate(caps, repair);
+            Check(accepted.committed && accepted.activePair.contentVersion == 2u &&
+                      accepted.activePair.commitGen == 2u && accepted.preservedSaveRevision == 41u &&
+                      store.TrustedMinSecurityVersion() == 2u && store.StagedBytes() == 0u &&
+                      !store.GetTrialMarker().active && coord.RecoverOnBoot().recoveryOutcome == RecoveryOutcome::CleanActive,
+                  "REL-02 first approved update after refusal commits at the effective floor");
+        }
+    }
+
+    // A is content version 1, but its security version meets B's effective floor.
+    // A legal rollback must still work immediately after recovering a lagging index.
+    {
+        FaultInjectablePairedStore store;
+        SeedContentAWithSave41(store);
+        PairedRecord prior{}, unused{};
+        const SavePartitionState* save = store.FindPartition(1u);
+        Check(store.ReadBestValidVoucher(prior, unused) && save, "REL-02 read approved A");
+        prior.securityVersion = 2u;
+        Check(save && store.SeedActivePair(prior, *save) == ErrorCode::Ok, "REL-02 A at floor");
+        PairedUpdateCoordinator coord(store, ring);
+        CandidateUpdateParams params{};
+        params.manifest = manifestB;
+        params.payloads = Span<const UpdatePayloadData>(payloadsB, 1u);
+        params.migratedMinReadableContentVersion = 1u;
+        params.injectFault = FaultPoint::AfterCommitVoucherBeforeIndex;
+        const auto committed = coord.ExecuteUpdate(caps, params);
+        Check(committed.committed && store.ActiveIndexSlot() == 1u && !store.GetTrialMarker().active &&
+                  store.TrustedMinSecurityVersion() == 2u, "REL-02 recovered B owns the active slot");
+        const auto first = coord.RecordBootFailureAndRecover();
+        Check(first.activePair.contentVersion == 2u && store.GetTrialMarker().consecutiveFailures == 1u,
+              "REL-02 recovered B counts first failure");
+        const auto second = coord.RecordBootFailureAndRecover();
+        Check(second.recoveryOutcome == RecoveryOutcome::RolledBackAfterTrialFailure &&
+                  second.activePair.contentVersion == 1u && second.activePair.securityVersion == 2u &&
+                  second.activePair.commitGen == 3u && store.TrustedMinSecurityVersion() == 2u &&
+                  store.ActiveIndexSlot() == 0u && !store.GetTrialMarker().active,
+              "REL-02 compatible A at effective security floor remains eligible for rollback");
+        Check(FaultInjectablePairedStore::IsRecordChecksumValid(second.activePair) &&
+                  second.activePair.recordChecksum == coord.RecoverOnBoot().activePair.recordChecksum,
+              "REL-02 legal rollback reports the durable A voucher");
+        PairedRecord latest{}, previous{};
+        Check(store.WriteFormalSave(1u, 42u, 1u, 1u, UINT64_C(0x42424242)) == ErrorCode::Ok &&
+                  store.ReadBestValidVoucher(latest, previous) && latest.saveRevision == 42u &&
+                  previous.contentVersion == 2u && previous.commitGen == 2u &&
+                  coord.RecoverOnBoot().activePair.saveRevision == 42u,
+              "REL-02 first write after rollback keeps B and updates selected A");
+    }
+
+    // Successful reports must refer to the same stamped generation as the store.
+    {
+        FaultInjectablePairedStore store;
+        SeedContentAWithSave41(store);
+        PairedUpdateCoordinator coord(store, ring);
+        CandidateUpdateParams params{};
+        params.manifest = manifestB;
+        params.payloads = Span<const UpdatePayloadData>(payloadsB, 1u);
+        const auto committed = coord.ExecuteUpdate(caps, params);
+        Check(committed.committed && FaultInjectablePairedStore::IsRecordChecksumValid(committed.activePair) &&
+                  committed.activePair.recordChecksum == coord.RecoverOnBoot().activePair.recordChecksum,
+              "REL-02 successful update reports the durable B voucher");
+    }
+
+    // Re-run the same signed content into a different partition. Digest and
+    // content version alone do not distinguish these two transactions.
+    for (uint32_t phase = 0u; phase < 3u; ++phase) {
+        FaultInjectablePairedStore store;
+        SeedContentAWithSave41(store);
+        PairedUpdateCoordinator coord(store, ring);
+        CandidateUpdateParams params{};
+        params.manifest = manifestB;
+        params.payloads = Span<const UpdatePayloadData>(payloadsB, 1u);
+        Check(coord.ExecuteUpdate(caps, params).committed, "REL-02 initial B committed");
+        params.targetSavePartitionId = 3u;
+        params.injectFault = phase == 1u ? FaultPoint::BeforeCommitVoucher :
+                             phase == 2u ? FaultPoint::AfterCommitVoucherBeforeIndex : FaultPoint::None;
+        const auto result = coord.ExecuteUpdate(caps, params);
+        PairedRecord latest{}, prior{};
+        Check(store.ReadBestValidVoucher(latest, prior) && result.committed == (phase != 1u) &&
+                  result.activePair.commitGen == (phase == 1u ? 2u : 3u) &&
+                  latest.savePartitionId == (phase == 1u ? 2u : 3u) && prior.commitGen + 1u == latest.commitGen &&
+                  result.recoveryOutcome == (phase == 0u ? RecoveryOutcome::CleanActive :
+                                             phase == 1u ? RecoveryOutcome::RecoveredPreviousPair :
+                                                           RecoveryOutcome::RecoveredCommittedPair),
+              "REL-02 identical content in distinct partitions follows the voucher commit point");
+    }
+
+    // Unknown, already written, and not yet written generations on a cold boot
+    // or an immediate failure notification must have distinct outcomes.
+    for (uint32_t directFailure = 0u; directFailure < 2u; ++directFailure) {
+        for (uint64_t expected = 0u; expected < 3u; ++expected) {
+            FaultInjectablePairedStore store;
+            SeedContentAWithSave41(store);
+            PairedUpdateCoordinator coord(store, ring);
+            TrialMarker marker{};
+            marker.active = true;
+            marker.candidateDigest = MakeDigest(kLogicDigestA);
+            marker.candidateVersion = 1u;
+            marker.expectedCommitGen = expected;
+            store.SetTrialMarker(marker);
+            store.SetStagedBytes(64u);
+            store.SimulatePowerLoss();
+            const auto outcome = directFailure ? coord.RecordBootFailureAndRecover() : coord.RecoverOnBoot();
+            const bool committed = !directFailure && expected == 1u;
+            Check(outcome.committed == committed && outcome.activePair.commitGen == 1u &&
+                      outcome.recoveryOutcome == (committed ? RecoveryOutcome::RecoveredCommittedPair :
+                                                              RecoveryOutcome::RecoveredPreviousPair) &&
+                      store.StagedBytes() == 0u &&
+                      store.GetTrialMarker().consecutiveFailures == (directFailure && expected == 1u ? 1u : 0u),
+                  "REL-02 only a known matching generation can complete an interrupted commit");
+        }
+    }
+
+    {
+        FaultInjectablePairedStore store;
+        SeedContentAWithSave41(store);
+        PairedRecord pair{}, previous{};
+        const auto* save = store.FindPartition(1u);
+        Check(store.ReadBestValidVoucher(pair, previous) && save, "REL-02 read terminal generation");
+        pair.commitGen = UINT64_MAX;
+        Check(save && store.SeedActivePair(pair, *save) == ErrorCode::Ok, "REL-02 terminal generation");
+        PairedUpdateCoordinator coord(store, ring);
+        CandidateUpdateParams params{};
+        params.manifest = manifestB;
+        params.payloads = Span<const UpdatePayloadData>(payloadsB, 1u);
+        const auto exhausted = coord.ExecuteUpdate(caps, params);
+        Check(!exhausted.committed && exhausted.updateError == ErrorCode::OutOfCapacity &&
+                  !store.GetTrialMarker().active && !store.StagedBytes() && !store.FindPartition(2u) &&
+                  coord.RecoverOnBoot().activePair.commitGen == UINT64_MAX,
+              "REL-02 terminal generation rejects before staging or assigning zero");
+    }
+
     // Scenario 1: Power loss BEFORE commit voucher -> recovers complete consistent Content A + Save 41!
     {
         FaultInjectablePairedStore store;
@@ -393,6 +566,11 @@ void TestGroup3Rel02PairedCommitAndRecovery() noexcept {
         Check(r.activePair.contentVersion == 2 && r.activePair.savePartitionId == 2 &&
                   r.activePair.migrationBaselineRev == 41 && r.preservedSaveRevision == 41,
               "REL-02 Content B + migrated Save 41 intact");
+        PairedRecord latest{}, previous{};
+        Check(store.WriteFormalSave(2u, 42u, 2u, 2u, UINT64_C(0x42424242)) == ErrorCode::Ok &&
+                  store.ReadBestValidVoucher(latest, previous) && latest.saveRevision == 42u &&
+                  previous.contentVersion == 1u && previous.saveRevision == 41u,
+              "REL-02 recovered B owns the very first formal write");
     }
 
     // Scenario 3: Concurrent formal save change during prepare triggers re-migration under write lock!
@@ -434,6 +612,23 @@ void TestGroup3Rel02PairedCommitAndRecovery() noexcept {
         const SavePartitionState* partB = store.FindPartition(2u);
         Check(partB != nullptr && partB->saveRevision == 43 && partB->payloadChecksum == UINT64_C(0x43434343),
               "REL-02 Save 43 payload intact in partition 2");
+
+        // Resume the existing repair state at the last two representable counts.
+        TrialMarker nearLimit = store.GetTrialMarker();
+        Check(nearLimit.active && !nearLimit.healthConfirmed && nearLimit.consecutiveFailures == 2u,
+              "REL-02 repair retains the failed boot marker");
+        nearLimit.consecutiveFailures = UINT32_MAX - 1u;
+        store.SetTrialMarker(nearLimit);
+        for (unsigned retry = 0u; retry < 3u; ++retry) {
+            const auto stillRepair = coord.RecordBootFailureAndRecover();
+            Check(!stillRepair.committed && stillRepair.finalStage == UpdateStage::RepairRequired &&
+                      stillRepair.recoveryOutcome == RecoveryOutcome::RepairRequiredPreservedNewSave &&
+                      stillRepair.preservedSaveRevision == 43u && store.GetTrialMarker().active &&
+                      store.GetTrialMarker().consecutiveFailures == UINT32_MAX,
+                  "REL-02 repeated repair saturates without reporting a fresh commit");
+        }
+        Check(coord.RecoverOnBoot().finalStage == UpdateStage::RepairRequired,
+              "REL-02 cold boot preserves the saturated repair state");
     }
 
     // Scenario 5: Revoked A prevents rollback even when save is still readable by A!

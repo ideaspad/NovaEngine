@@ -9,8 +9,15 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 from typing import Any
 import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 
 DEFAULT_TOOL_DIRS = (
     "F:/emsdk/upstream/emscripten",
@@ -136,7 +143,7 @@ def audit_link_map(map_path: Path) -> dict[str, Any]:
     """Verify a linker .map file contains ZERO graphics, RHI GPU, window, or UI libraries."""
     text = map_path.read_text(encoding="utf-8", errors="replace")
     nova_libs = sorted(set(re.findall(r"libnova_[A-Za-z0-9_]+\.a\(", text)))
-    forbidden_matches = sorted(set(FORBIDDEN_LINK_MAP_RE.findall(text)))
+    forbidden_matches = sorted(set(FORBIDDEN_LINK_MAP_RE.findall(wasm_link_names(text))))
     return {
         "ok": len(forbidden_matches) == 0,
         "mapPath": str(map_path),

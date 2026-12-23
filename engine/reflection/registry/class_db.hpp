@@ -34,6 +34,9 @@ struct CompatibilityIssue {
         TombstoneDropped,
         MethodIncompatible,
         SignalIncompatible,
+        PropertyReadableFlagLost,
+        PropertyAnimatableFlagLost,
+        PropertyReplicatedFlagLost,
     };
 
     Kind kind = Kind::None;

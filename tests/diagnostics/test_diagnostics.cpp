@@ -294,6 +294,155 @@ void TestDiag02DebugDraw(HeapAllocator& allocator, MemoryTagRegistry& memRegistr
 #endif
 }
 
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+void TestFrameProfiler() {
+    static FrameProfiler p;
+    const auto& metrics = p.Metrics();
+    using Stage = FrameProfiler::Stage;
+    Check(metrics.RegisteredMetricCount() == 8 && !metrics.QueryMetric(FrameProfiler::CpuTickMs).IsAvailable(),
+          "C23 initial gauges are unavailable");
+    p.Begin(0.016, 1);
+    p.RecordStage(Stage::Simulate, 1, 1000001);
+    p.RecordStage(Stage::Simulate, 1000001, 3000001);
+    p.RecordStage(Stage::Extract, 3000001, 3000001);
+    p.RecordStage(Stage::Render, 3000001, 4000001);
+    p.End(5000001, {0, 7, 13, 42, 1}, 2);
+    const auto frame = p.Latest();
+    Check(frame.attempt == 1 && metrics.QueryMetric(FrameProfiler::SimulateMs).value == 3.0 &&
+              metrics.QueryMetric(FrameProfiler::CpuTickMs).value == 5.0 &&
+              metrics.QueryMetric(FrameProfiler::ExtractMs).IsAvailable() &&
+              metrics.QueryMetric(FrameProfiler::ExtractMs).value == 0.0 &&
+              metrics.QueryMetric(FrameProfiler::GpuPassMs).reason == UnavailableReason::UnsupportedBackend,
+          "C23 multi-step CPU accumulates, actual zero and unsupported GPU are distinct");
+    Check(p.SubmitGpuPass(11, "World", 1) == ErrorCode::Ok &&
+              p.SubmitGpuPass(11, "duplicate") == ErrorCode::AlreadyExists &&
+              p.SubmitGpuPass(12, "Ui") == ErrorCode::Ok, "C23 GPU submissions");
+    // Equal device, world, presentation, simulation tick and query on a different profiler.
+    static FrameProfiler other;
+    other.Begin(0.016, 1);
+    other.RecordStage(Stage::Render, 1, 1000001);
+    other.End(2000001, frame, 1);
+    const auto second = other.Latest();
+    GpuReadbackResult foreign{};
+    foreign.queryId = 11;
+    foreign.endTicks = 7654321;
+    Check(other.SubmitGpuPass(11, "Other") == ErrorCode::Ok && second.attempt != frame.attempt &&
+              p.CompleteGpuPass(second, foreign) == ErrorCode::StaleLease &&
+              other.CompleteGpuPass(frame, foreign) == ErrorCode::StaleLease &&
+              p.Gpu().PendingCount() == 2 && other.Gpu().PendingCount() == 1 &&
+              !other.Metrics().QueryMetric(FrameProfiler::GpuPassMs).IsAvailable(),
+          "C23 attempts from independent profilers cannot consume each other's queries");
+    foreign.endTicks = 0;
+    Check(other.CompleteGpuPass(second, foreign) == ErrorCode::Ok &&
+              other.CompleteGpuPass(second, foreign) == ErrorCode::NotFound &&
+              other.Metrics().QueryMetric(FrameProfiler::GpuPassMs).IsAvailable() &&
+              other.Metrics().QueryMetric(FrameProfiler::GpuPassMs).value == 0.0 &&
+              other.Metrics().QueryMetric(FrameProfiler::CpuTickMs).value == 2.0 &&
+              other.Metrics().QueryMetric(FrameProfiler::RenderMs).value == 1.0,
+          "C23 interleaved CPU records and a genuine zero GPU duration");
+    p.Begin(0.0, 0);
+    p.RecordStage(Stage::Render, 10, 9);
+    p.End(0, {0, 0, 13, 42, 1}, 0);
+    Check(p.Latest().attempt > second.attempt && p.Latest().attempt - frame.attempt > 1u &&
+              p.Cpu().FrameIntervalHistogram().Count() == 2u && other.Cpu().FrameIntervalHistogram().Count() == 1u,
+          "C23 attempt gaps do not add CPU intervals or inflate readback latency");
+    Check(!metrics.QueryMetric(FrameProfiler::SimulateMs).IsAvailable() &&
+              !metrics.QueryMetric(FrameProfiler::RenderMs).IsAvailable() &&
+              !metrics.QueryMetric(FrameProfiler::CpuTickMs).IsAvailable() &&
+              metrics.QueryMetric(FrameProfiler::Presented).value == 0.0 &&
+              p.SubmitGpuPass(13, "Skipped") == ErrorCode::InvalidState, "C23 missing clock / no output clears CPU");
+    p.Begin(0.016, 10);
+    p.End(20, {0, 8, 14, 1, 1}, 1);
+    GpuReadbackResult read{};
+    read.queryId = 11;
+    read.startTicks = 100;
+    read.endTicks = 2000100;
+    Check(p.CompleteGpuPass(p.Latest(), read) == ErrorCode::StaleLease && p.Gpu().PendingCount() == 2 &&
+              p.CompleteGpuPass(frame, read) == ErrorCode::Ok &&
+              p.GpuSubmission().worldKey == 13 && p.Latest().worldKey == 14 &&
+              p.LatestGpuPass().readbackLatencyFrames == 1 && p.LatestGpuPass().submissionFrameId == 7 &&
+              metrics.QueryMetric(FrameProfiler::GpuPassMs).value == 2.0, "C23 delayed readback stays with original world");
+    p.OnDeviceLost();
+    Check(metrics.QueryMetric(FrameProfiler::GpuPassMs).reason == UnavailableReason::DeviceLost &&
+              p.Gpu().PendingCount() == 0 && p.GpuSubmission().attempt == 0, "C23 loss clears old data");
+    p.Begin(0.01, 20);
+    p.End(21, {0, 9, 14, 2, 2}, 1);
+    read.disjoint = true;
+    Check(p.SubmitGpuPass(11, "New") == ErrorCode::Ok &&
+              p.CompleteGpuPass(frame, read) == ErrorCode::StaleLease &&
+              p.CompleteGpuPass(p.Latest(), read) == ErrorCode::Ok &&
+              metrics.QueryMetric(FrameProfiler::GpuPassMs).reason == UnavailableReason::GpuDisjoint &&
+              p.WriteFailures() == 0, "C23 device replacement rejects stale readback before recycled query");
+    read.disjoint = false;
+    read.dropped = true;
+    Check(p.SubmitGpuPass(12, "Direct") == ErrorCode::Ok &&
+              p.CompleteGpuPass(p.Latest(), read) == ErrorCode::NotFound, "C23 unmatched query cannot retire a pass");
+    read.queryId = 12;
+    Check(p.CompleteGpuPass(p.Latest(), read) == ErrorCode::Ok &&
+              metrics.QueryMetric(FrameProfiler::GpuPassMs).reason == UnavailableReason::Dropped &&
+              p.Gpu().PendingCount() == 0, "C23 expired readback slot is dropped rather than charged as zero");
+
+    // An old copy of the same query completion cannot be distinguished from a new
+    // submission on the same attempt. Reserve its ID even when another pass ends.
+    Check(p.SubmitGpuPass(11, "cross-queue", 1) == ErrorCode::AlreadyExists &&
+              p.SubmitGpuPass(12, "retry") == ErrorCode::AlreadyExists &&
+              p.CompleteGpuPass(p.Latest(), read) == ErrorCode::NotFound && p.Gpu().PendingCount() == 0,
+          "C23 consumed query IDs stay reserved across passes and queues");
+    p.Begin(0.01, 22);
+    p.End(23, {0, 10, 14, 3, 2}, 1);
+    const auto prior = p.Latest();
+    Check(p.SubmitGpuPass(UINT32_MAX, "prior") == ErrorCode::Ok, "C23 retain one earlier query");
+    p.Begin(0.01, 24);
+    p.End(25, {0, 11, 14, 4, 2}, 1);
+    const auto current = p.Latest();
+    constexpr uint32_t limit = GpuTimestampCorrelator::kMaxPendingQueries;
+    static_assert(limit == 64u);
+    for (uint32_t id = 0; id < limit - 1u; ++id) {
+        Check(p.SubmitGpuPass(id, "current") == ErrorCode::Ok, "C23 fill alongside an outstanding query");
+    }
+    const auto drops = p.Gpu().DroppedSubmissionCount();
+    Check(p.SubmitGpuPass(UINT32_MAX, "live") == ErrorCode::AlreadyExists &&
+              p.SubmitGpuPass(0, "live") == ErrorCode::AlreadyExists &&
+              p.SubmitGpuPass(63, "full") == ErrorCode::OutOfCapacity && p.Gpu().PendingCount() == limit &&
+              p.Gpu().DroppedSubmissionCount() == drops + 1u,
+          "C23 65th in-flight query is refused without consuming an ID");
+    read = {};
+    read.queryId = UINT32_MAX;
+    read.endTicks = 7654321;
+    Check(p.CompleteGpuPass(prior, read) == ErrorCode::Ok && p.GpuSubmission().attempt == prior.attempt &&
+              p.SubmitGpuPass(UINT32_MAX, "reused") == ErrorCode::Ok &&
+              p.CompleteGpuPass(prior, read) == ErrorCode::StaleLease && p.Gpu().PendingCount() == limit,
+          "C23 64th ID in this attempt can reuse the drained previous query");
+    read.endTicks = 0;
+    Check(p.CompleteGpuPass(current, read) == ErrorCode::Ok &&
+              metrics.QueryMetric(FrameProfiler::GpuPassMs).IsAvailable() &&
+              metrics.QueryMetric(FrameProfiler::GpuPassMs).value == 0.0,
+          "C23 old payload did not overwrite a measured zero");
+    for (uint32_t i = limit - 1u; i > 0u; --i) {
+        read.queryId = i - 1u;
+        Check(p.CompleteGpuPass(current, read) == ErrorCode::Ok, "C23 drain all other live IDs in reverse");
+    }
+    Check(p.Gpu().PendingCount() == 0 && p.SubmitGpuPass(0, "first") == ErrorCode::AlreadyExists &&
+              p.SubmitGpuPass(UINT32_MAX, "last") == ErrorCode::AlreadyExists &&
+              p.SubmitGpuPass(63, "65th") == ErrorCode::OutOfCapacity && p.Gpu().PendingCount() == 0 &&
+              p.Gpu().DroppedSubmissionCount() == drops + 2u,
+          "C23 65th distinct ID rejected after all 64 completed without leaving an orphan");
+    p.Begin(0.01, 26);
+    p.End(27, {0, 12, 14, 5, 2}, 1);
+    const auto oldDevice = p.Latest();
+    Check(p.SubmitGpuPass(0, "zero") == ErrorCode::Ok &&
+              p.SubmitGpuPass(63, "previously refused") == ErrorCode::Ok,
+          "C23 next attempt admits consumed and previously refused IDs");
+    p.OnDeviceLost();
+    p.Begin(0.01, 28);
+    p.End(29, {0, 12, 14, 5, 3}, 1);
+    Check(p.SubmitGpuPass(0, "replacement") == ErrorCode::Ok &&
+              p.CompleteGpuPass(oldDevice, read) == ErrorCode::StaleLease &&
+              p.CompleteGpuPass(p.Latest(), read) == ErrorCode::Ok && p.Gpu().PendingCount() == 0,
+          "C23 after loss the replacement owns the new zero query");
+}
+#endif
+
 void TestDiag03TelemetryAndGpuCorrelation() {
     // 1. Ring buffer overflow (DropNewest and OverwriteOldest).
     TelemetryRingBuffer<uint32_t, 4> dropRing(RingOverflowPolicy::DropNewest);
@@ -651,6 +800,32 @@ void TestDiag04MemoryAccountingAndReclaim() {
     Check(controller.CanAdmitNonCriticalAllocation(reg, 4u * kMiB),
           "DIAG-04 allocation admitted after fence completes");
     Check(reg.VerifyAllBalances(), "DIAG-04 all balances exact after fence release");
+
+    // Reuse the same output once the fence has drained and pressure is normal.
+    summary.hardAdmissionRejected = true;
+    summary.entries[ReclaimPassSummary::kMaxCallbacks - 1u].status = ErrorCode::InvalidState;
+    Check(controller.EvaluateAndReclaim(reg, summary) == ErrorCode::Ok && st.callCount == 3u,
+          "DIAG-04 normal pass runs no more callbacks");
+    Check(summary.levelBefore == PressureLevel::Normal && summary.levelAfter == PressureLevel::Normal &&
+              !summary.hardAdmissionRejected && summary.callbacksInvoked == 0u &&
+              summary.callbacksFailedOrRefused == 0u && summary.totalRefusedPinnedObjects == 0u,
+          "DIAG-04 normal pass clears hard rejection and callback counts");
+    Check(summary.totalRequestedReleaseBytes == 0u && summary.totalReclaimedNowBytes == 0u &&
+              summary.totalPendingFenceBytes == 0u && summary.targetReleaseBytes == 0u,
+          "DIAG-04 normal pass clears request and release totals");
+    for (const auto& entry : summary.entries) {
+        Check(entry.tag == MemoryTag::Core && entry.priority == 0 && entry.name[0] == '\0' &&
+                  entry.requestedReleaseBytes == 0u && entry.reclaimedNowBytes == 0u && entry.pendingFenceBytes == 0u &&
+                  entry.refusedPinnedObjects == 0u && entry.status == ErrorCode::Ok,
+              "DIAG-04 unused callback result reset");
+    }
+    const uint64_t remaining = 8u * kMiB + 512u * 1024u;
+    Check(summary.cpuLiveBeforeBytes == remaining && summary.cpuLiveAfterBytes == remaining &&
+              summary.cpuPendingFenceBeforeBytes == 0u && summary.cpuPendingFenceAfterBytes == 0u &&
+              summary.beforeSnapshot.allBalanced && summary.afterSnapshot.allBalanced &&
+              summary.beforeSnapshot.global.diagnosticsWithinBudget &&
+              summary.afterSnapshot.global.diagnosticsWithinBudget,
+          "DIAG-04 reused snapshots reflect the completed fence");
 }
 
 void TestDiag05LogRedactionFailureCaptureAndCrashMarker() {
@@ -827,6 +1002,7 @@ void TestDiag05LogRedactionFailureCaptureAndCrashMarker() {
     first.simTick = 420u;
     first.worldKey = 7u;
     first.memoryHighWaterBytes = 12345678u;
+    first.memoryTrusted = true;
     first.diagnosticsSelfBytes = 262144u;
     first.buildId = "nova-m4-0.4.0-abc123";
     first.rawMessage =
@@ -837,6 +1013,7 @@ void TestDiag05LogRedactionFailureCaptureAndCrashMarker() {
     FailureCaptureInput second = first;
     second.errorCode = ErrorCode::OutOfMemory;
     second.simTick = 421u;
+    second.memoryTrusted = false;
     Check(!capture.CaptureSignalSafe(second), "DIAG-05 second failure does not overwrite first");
     Check(capture.FirstErrorCode() == ErrorCode::DeviceLost && capture.SimTick() == 420u &&
                   capture.SubsequentAttemptCount() == 1u,
@@ -851,6 +1028,8 @@ void TestDiag05LogRedactionFailureCaptureAndCrashMarker() {
     Check(ContainsSubstring(summary, "tick=420") && ContainsSubstring(summary, "world=7"),
           "DIAG-05 summary includes tick and world");
     Check(ContainsSubstring(summary, "mem_high_water=12345678"), "DIAG-05 summary includes memory high-water");
+    Check(capture.MemoryTrusted() && ContainsSubstring(summary, "mem_trusted=1"),
+          "DIAG-05 memory trust latched with first error");
     Check(!ContainsSubstring(summary, "tok_crash_777") && !ContainsSubstring(summary, "crash_pw") &&
                   !ContainsSubstring(summary, "4111-1111") && !ContainsSubstring(summary, "999") &&
                   !ContainsSubstring(summary, "hello world") && !ContainsSubstring(summary, "/home/dave"),
@@ -994,8 +1173,12 @@ void TestDiag05LogRedactionFailureCaptureAndCrashMarker() {
                       capture.RedactedMessage().IsEmpty() && capture.FirstErrorCode() == ErrorCode::Ok,
               "DIAG-05 FailureCaptureBuffer getters empty after Reset");
         FailureCaptureInput extCap = first;
+        extCap.memoryTrusted = false;
         extCap.rawMessage = extendedSecrets;
         Check(capture.CaptureSignalSafe(extCap), "DIAG-05 FailureCaptureBuffer re-latches after Reset");
+        Check(!capture.MemoryTrusted() && ContainsSubstring(capture.SerializedSummary(), "mem_trusted=0") &&
+                      capture.MemoryHighWaterBytes() == first.memoryHighWaterBytes,
+              "DIAG-05 historical memory peak is explicitly untrusted");
         Check(!ContainsSubstring(capture.SerializedSummary(), "RAW_SESSION_SECRET_98765") &&
                       !ContainsSubstring(capture.SerializedSummary(), "PRIVATE_USER_PAYLOAD_XYZ") &&
                       !ContainsSubstring(capture.SerializedSummary(), "TopSecretPass99"),
@@ -1183,6 +1366,9 @@ int main() {
     TestDiag01ProfileAndAssertions();
     TestDiag02DebugDraw(allocator, memRegistry);
     TestDiag03TelemetryAndGpuCorrelation();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    TestFrameProfiler();
+#endif
     TestDiag04MemoryAccountingAndReclaim();
     TestDiag05LogRedactionFailureCaptureAndCrashMarker();
 

@@ -87,16 +87,33 @@ public:
         if (!m_payload) {
             return {};
         }
-        const auto data = m_payload->bytes.View();
-        return {reinterpret_cast<const uint8_t*>(data.Data()), data.Size()};
+        return {m_payload->data, m_payload->size};
     }
 
 private:
     friend class AssetManager;
+    // A lease may outlive the registry. Retain just its domain's byte counter,
+    // never a reference to a slot or to the newer generation.
+    using RetiredBytes = std::atomic<uint64_t>;
+    struct RetiredCharge {
+        Shared<RetiredBytes> counter;
+        uint32_t size = 0;
+        ~RetiredCharge() {
+            if (counter) {
+                counter->fetch_sub(size, std::memory_order_relaxed);
+            }
+        }
+    };
     struct Payload {
-        Payload(AllocatorContext allocator, LoadTicket t) : ticket(t), bytes(allocator) {}
+        Payload(AllocatorContext source, LoadTicket t) : ticket(t), allocator(source) {}
+        ~Payload();
+        [[nodiscard]] bool CopyBytes(Span<const uint8_t> source) noexcept;
+        [[nodiscard]] bool TryReleaseBytes() noexcept;
         LoadTicket ticket;
-        String bytes;
+        RetiredCharge retired; // Destroyed after the byte buffer.
+        AllocatorContext allocator;
+        uint8_t* data = nullptr;
+        uint32_t size = 0;
         Shared<Payload> nextRetired;
     };
     Shared<Payload> m_payload;
@@ -131,7 +148,11 @@ public:
     AssetManager(AllocatorContext allocator, Domain domain, ReadSource source = {}, Limits limits = {},
                  ContentValidator validator = {})
         : m_allocator(allocator), m_domain(domain), m_source(source), m_limits(limits), m_validator(validator),
-          m_storage(MakeUnique<Table>(allocator, allocator)) {}
+          m_storage(MakeUnique<Table>(allocator, allocator)) {
+        if (m_storage && !m_storage->retiredBytes) {
+            m_storage.Reset();
+        }
+    }
     bool IsValid() const {
         return bool(m_storage);
     }
@@ -160,6 +181,11 @@ public:
         return InspectSlot(h.index, h.generation, T::kType);
     }
     [[nodiscard]] Result<void> Cancel(Subscription subscription);
+    // Owner thread. Retry a snapshot of canceled staging buffers once, without
+    // restarting subscriptions. A rejected return remains charged to PendingBytes.
+    // Quiesce callbacks and drain these before teardown. Allocators must accept
+    // final releases of published snapshots, control blocks and registry storage.
+    [[nodiscard]] Result<void> RetryPendingReleases();
     [[nodiscard]] Result<void> Fail(LoadTicket ticket, ErrorCode error);
     [[nodiscard]] Result<void> Complete(LoadTicket ticket, Span<const uint8_t> bytes);
     // Owner thread, only at a safe publish point. Validated candidates are pinned
@@ -192,6 +218,8 @@ public:
         uint32_t evictableSlots = 0;
         uint32_t pinnedSlots = 0;
         uint32_t loadingSlots = 0;
+        // Subset of leasedPinnedBytes. Retired versions occupy no current slots.
+        uint64_t retiredLeaseBytes = 0;
     };
     [[nodiscard]] uint64_t Reclaim(uint64_t targetBytes);
     [[nodiscard]] ReclaimStats LastReclaimStats();
@@ -235,7 +263,15 @@ private:
     Result<Status> InspectSlot(uint32_t index, uint32_t generation, AssetType type);
     Error Check(uint32_t index, uint32_t generation, AssetType type) const;
     Slot* Pending(LoadTicket ticket);
-    void Stop(Slot& slot, ErrorCode error, Shared<ReadLease::Payload>& retiredCandidate);
+    // Declare outside the registry guard. A canceled, already copied candidate
+    // stays charged until its allocator has returned from releasing the bytes.
+    struct PendingRelease {
+        AssetManager& owner;
+        Shared<ReadLease::Payload> payload{};
+        ~PendingRelease();
+    };
+    bool ReleaseCandidate(Shared<ReadLease::Payload> payload);
+    void Stop(Slot& slot, ErrorCode error, PendingRelease& retiredCandidate);
     void ReleaseReaderSet(uint32_t& readerSetIndex);
     Result<uint32_t> AcquireReaderSet();
     static bool IsSlotPinned(const Slot& slot) noexcept {
@@ -263,10 +299,14 @@ private:
         Slot slots[kPageSize]{};
     };
     struct Table {
-        explicit Table(AllocatorContext allocator) : lookup(allocator), readerPool(allocator) {}
+        explicit Table(AllocatorContext allocator)
+            : lookup(allocator), readerPool(allocator), retiredBytes(MakeShared<ReadLease::RetiredBytes>(allocator, 0u)) {}
+        ~Table();
         Unique<Page> pages[kCapacity / kPageSize];
         FlatHashMap<IdentityKey, uint32_t> lookup;
         Array<ReaderSet> readerPool;
+        Shared<ReadLease::RetiredBytes> retiredBytes;
+        Shared<ReadLease::Payload> pendingReturns;
         uint32_t firstFreeReaderSet = kInvalidReaderSet;
         uint32_t count = 0;
         uint32_t firstFree = kCapacity;

@@ -502,6 +502,15 @@ Result<u64> RawResourceTable::Add(void* record, u64 backendObjectId) noexcept {
 }
 
 const ResourceSlotHeader* RawResourceTable::ResolveConst(u64 handleRaw, ErrorCode& outError) const noexcept {
+    const auto* slot = ResolveDependency(handleRaw, outError);
+    if (slot && slot->retiring) {
+        outError = ErrorCode::InvalidState;
+        return nullptr;
+    }
+    return slot;
+}
+
+const ResourceSlotHeader* RawResourceTable::ResolveDependency(u64 handleRaw, ErrorCode& outError) const noexcept {
     if (handleRaw == 0u) {
         outError = ErrorCode::InvalidHandle;
         return nullptr;
@@ -785,7 +794,7 @@ Result<void> RawBackendObjectTable::Insert(u64 handleRaw, u64 backendId, const v
     return Result<void>::Success();
 }
 
-BackendLiveSlotHeader* RawBackendObjectTable::ResolveLive(u64 handleRaw) const noexcept {
+u8* RawBackendObjectTable::ResolveLiveBytes(u64 handleRaw) const noexcept {
     if (m_epoch == 0u || handleRaw == 0u || m_liveData == nullptr) {
         return nullptr;
     }
@@ -798,16 +807,17 @@ BackendLiveSlotHeader* RawBackendObjectTable::ResolveLive(u64 handleRaw) const n
         return nullptr;
     }
     const u32 hGen = static_cast<u32>((handleRaw >> kHandleGenerationShift) & kHandleGenerationMask);
-    auto* slot = reinterpret_cast<BackendLiveSlotHeader*>(static_cast<u8*>(m_liveData) + index * m_layout.liveStride);
+    u8* bytes = static_cast<u8*>(m_liveData) + index * m_layout.liveStride;
+    const auto* slot = reinterpret_cast<const BackendLiveSlotHeader*>(bytes);
     if (!slot->occupied || slot->generation != hGen || slot->handleRaw != handleRaw) {
         return nullptr;
     }
-    return slot;
+    return bytes;
 }
 
 void* RawBackendObjectTable::Find(u64 handleRaw) const noexcept {
-    BackendLiveSlotHeader* slot = ResolveLive(handleRaw);
-    return slot != nullptr ? reinterpret_cast<u8*>(slot) + m_layout.liveObjOffset : nullptr;
+    u8* bytes = ResolveLiveBytes(handleRaw);
+    return bytes != nullptr ? bytes + m_layout.liveObjOffset : nullptr;
 }
 
 size_t RawBackendObjectTable::FindRetiredBucket(u64 backendId) const noexcept {
@@ -835,7 +845,8 @@ Result<void> RawBackendObjectTable::DetachToRetired(u64 handleRaw, u64 expectedB
         return Result<void>::Failure(
                 NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.BackendIndex", "backend index not initialized", 1));
     }
-    BackendLiveSlotHeader* slot = ResolveLive(handleRaw);
+    u8* bytes = ResolveLiveBytes(handleRaw);
+    const auto* slot = reinterpret_cast<const BackendLiveSlotHeader*>(bytes);
     if (slot == nullptr || expectedBackendId == 0u || slot->backendId != expectedBackendId) {
         return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "RHI.BackendIndex",
                                                          "live backend object mismatch on retire", 2));
@@ -853,10 +864,9 @@ Result<void> RawBackendObjectTable::DetachToRetired(u64 handleRaw, u64 expectedB
             bucket->occupied = true;
             bucket->handleRaw = slot->handleRaw;
             bucket->backendId = expectedBackendId;
-            memcpy(bucketBytes + m_layout.retiredObjOffset,
-                   reinterpret_cast<const u8*>(slot) + m_layout.liveObjOffset, m_layout.objSize);
+            memcpy(bucketBytes + m_layout.retiredObjOffset, bytes + m_layout.liveObjOffset, m_layout.objSize);
             ++m_retiredCount;
-            memset(slot, 0, m_layout.liveStride);
+            memset(bytes, 0, m_layout.liveStride);
             --m_liveCount;
             return Result<void>::Success();
         }
@@ -914,12 +924,13 @@ bool RawBackendObjectTable::TakeRetired(u64 backendId, void* outObj, u64* outHan
 }
 
 bool RawBackendObjectTable::TakeImmediate(u64 handleRaw, u64 expectedBackendId, void* outObj) noexcept {
-    BackendLiveSlotHeader* slot = ResolveLive(handleRaw);
+    u8* bytes = ResolveLiveBytes(handleRaw);
+    const auto* slot = reinterpret_cast<const BackendLiveSlotHeader*>(bytes);
     if (slot == nullptr || expectedBackendId == 0u || slot->backendId != expectedBackendId) {
         return false;
     }
-    memcpy(outObj, reinterpret_cast<const u8*>(slot) + m_layout.liveObjOffset, m_layout.objSize);
-    memset(slot, 0, m_layout.liveStride);
+    memcpy(outObj, bytes + m_layout.liveObjOffset, m_layout.objSize);
+    memset(bytes, 0, m_layout.liveStride);
     --m_liveCount;
     return true;
 }
@@ -1096,41 +1107,8 @@ DeviceBase::DeviceBase(AllocatorContext allocator, const DeviceCaps& caps, const
         ok = m_deferred.Initialize(allocator, 256).IsOk();
     }
     if (ok) {
-        ok = m_buffers.Initialize(allocator, kInitialBufferCapacity, m_epoch, kDefaultResourceTableBudget).IsOk();
+        ok = InitializeResourceTables();
     }
-    if (ok) {
-        ok = m_textures.Initialize(allocator, kInitialTextureCapacity, m_epoch, kDefaultResourceTableBudget).IsOk();
-    }
-    if (ok) {
-        ok = m_textureViews.Initialize(allocator, kInitialTextureViewCapacity, m_epoch, kDefaultResourceTableBudget)
-                     .IsOk();
-    }
-    if (ok) {
-        ok = m_samplers.Initialize(allocator, kInitialSamplerCapacity, m_epoch, 1024u).IsOk();
-    }
-    if (ok) {
-        ok = m_shaders.Initialize(allocator, kInitialShaderCapacity, m_epoch, 1024u).IsOk();
-    }
-    if (ok) {
-        ok = m_bindGroupLayouts.Initialize(allocator, kInitialBindGroupLayoutCapacity, m_epoch, 512u).IsOk();
-    }
-    if (ok) {
-        ok = m_bindGroups.Initialize(allocator, kInitialBindGroupCapacity, m_epoch, kDefaultResourceTableBudget).IsOk();
-    }
-    if (ok) {
-        ok = m_pipelineLayouts.Initialize(allocator, kInitialPipelineLayoutCapacity, m_epoch, 512u).IsOk();
-    }
-    if (ok) {
-        ok = m_pipelines.Initialize(allocator, kInitialPipelineCapacity, m_epoch, 1024u).IsOk();
-    }
-    if (ok) {
-        ok = m_fences.Initialize(allocator, kInitialFenceCapacity, m_epoch, 1024u).IsOk();
-    }
-#if NOVA_RHI_ENABLE_SWAPCHAIN
-    if (ok) {
-        ok = m_swapchains.Initialize(allocator, kInitialSwapchainCapacity, m_epoch, 128u).IsOk();
-    }
-#endif
     m_initialized = ok;
     m_lost = false;
     m_lostReason = ErrorCode::Ok;
@@ -1181,6 +1159,8 @@ Result<void> DeviceBase::EnsureInitialized() const noexcept {
 }
 
 void DeviceBase::MarkDeviceLost(ErrorCode reason) noexcept {
+    AbandonTextureRetirements();
+    m_retiringKinds = 0;
     m_lost = true;
     m_lostReason = reason == ErrorCode::Ok ? ErrorCode::DeviceLost : reason;
     OnDeviceLostMarked(m_lostReason);
@@ -1200,7 +1180,7 @@ bool DeviceBase::IsResourceContentsInvalidated(ResourceKind kind, u64 handleRaw)
     }
     ErrorCode code = ErrorCode::Ok;
     if (kind == ResourceKind::Buffer) {
-        const BufferRecord* record = m_buffers.Find(BufferHandle(handleRaw), code);
+        const BufferRecord* record = m_buffers.FindDependency(BufferHandle(handleRaw), code);
         return record != nullptr && record->contentsInvalidated;
     }
     if (kind == ResourceKind::Texture) {
@@ -1293,11 +1273,51 @@ bool DeviceBase::GetResourceBackendId(ResourceKind kind, u64 handleRaw, u64& out
     return false;
 }
 
+bool DeviceBase::InitializeResourceTables() noexcept {
+    bool ok = m_buffers.Initialize(m_allocator, kInitialBufferCapacity, m_epoch, kDefaultResourceTableBudget).IsOk();
+    if (ok) {
+        ok = m_textures.Initialize(m_allocator, kInitialTextureCapacity, m_epoch, kDefaultResourceTableBudget).IsOk();
+    }
+    if (ok) {
+        ok = m_textureViews.Initialize(m_allocator, kInitialTextureViewCapacity, m_epoch, kDefaultResourceTableBudget)
+                     .IsOk();
+    }
+    if (ok) {
+        ok = m_samplers.Initialize(m_allocator, kInitialSamplerCapacity, m_epoch, 1024u).IsOk();
+    }
+    if (ok) {
+        ok = m_shaders.Initialize(m_allocator, kInitialShaderCapacity, m_epoch, 1024u).IsOk();
+    }
+    if (ok) {
+        ok = m_bindGroupLayouts.Initialize(m_allocator, kInitialBindGroupLayoutCapacity, m_epoch, 512u).IsOk();
+    }
+    if (ok) {
+        ok = m_bindGroups.Initialize(m_allocator, kInitialBindGroupCapacity, m_epoch, kDefaultResourceTableBudget).IsOk();
+    }
+    if (ok) {
+        ok = m_pipelineLayouts.Initialize(m_allocator, kInitialPipelineLayoutCapacity, m_epoch, 512u).IsOk();
+    }
+    if (ok) {
+        ok = m_pipelines.Initialize(m_allocator, kInitialPipelineCapacity, m_epoch, 1024u).IsOk();
+    }
+    if (ok) {
+        ok = m_fences.Initialize(m_allocator, kInitialFenceCapacity, m_epoch, 1024u).IsOk();
+    }
+#if NOVA_RHI_ENABLE_SWAPCHAIN
+    if (ok) {
+        ok = m_swapchains.Initialize(m_allocator, kInitialSwapchainCapacity, m_epoch, 128u).IsOk();
+    }
+#endif
+    return ok;
+}
+
 bool DeviceBase::ResetResourceTablesForNewEpoch(u32 newEpoch) noexcept {
     if (!m_allocator.IsValid() || newEpoch == 0u || newEpoch > kHandleEpochMask) {
         return false;
     }
     m_epoch = newEpoch;
+    AbandonTextureRetirements();
+    m_retiringKinds = 0;
     m_uploadRing.ResetForNewEpoch(newEpoch);
     ResetPartialExecutionTracking();
     m_deferred.Reset();
@@ -1305,38 +1325,29 @@ bool DeviceBase::ResetResourceTablesForNewEpoch(u32 newEpoch) noexcept {
     m_completedValue = 0;
     m_lastSubmittedToken = SubmissionToken{};
     m_activePreflightReservationId = 0;
-    m_buffers = ResourceTable<BufferTag, BufferRecord>();
-    m_textures = ResourceTable<TextureTag, TextureRecord>();
-    m_textureViews = ResourceTable<TextureViewTag, TextureViewRecord>();
-    m_samplers = ResourceTable<SamplerTag, SamplerRecord>();
-    m_shaders = ResourceTable<ShaderModuleTag, ShaderRecord>();
-    m_bindGroupLayouts = ResourceTable<BindGroupLayoutTag, BindGroupLayoutRecord>();
-    m_bindGroups = ResourceTable<BindGroupTag, BindGroupRecord>();
-    m_pipelineLayouts = ResourceTable<PipelineLayoutTag, PipelineLayoutRecord>();
-    m_pipelines = ResourceTable<RenderPipelineTag, RenderPipelineRecord>();
-    m_fences = ResourceTable<FenceTag, FenceRecord>();
+    // Invalidate all old tables before any fallible allocation for the new epoch.
+    detail::RawResourceTable* const tables[] = {
+        &m_buffers.m_raw,
+        &m_textures.m_raw,
+        &m_textureViews.m_raw,
+        &m_samplers.m_raw,
+        &m_shaders.m_raw,
+        &m_bindGroupLayouts.m_raw,
+        &m_bindGroups.m_raw,
+        &m_pipelineLayouts.m_raw,
+        &m_pipelines.m_raw,
+        &m_fences.m_raw,
 #if NOVA_RHI_ENABLE_SWAPCHAIN
-    m_swapchains = ResourceTable<SwapchainTag, SwapchainRecord>();
+        &m_swapchains.m_raw,
 #endif
-    return m_buffers.Initialize(m_allocator, kInitialBufferCapacity, m_epoch, kDefaultResourceTableBudget).IsOk() &&
-           m_textures.Initialize(m_allocator, kInitialTextureCapacity, m_epoch, kDefaultResourceTableBudget).IsOk() &&
-           m_textureViews.Initialize(m_allocator, kInitialTextureViewCapacity, m_epoch, kDefaultResourceTableBudget)
-                   .IsOk() &&
-           m_samplers.Initialize(m_allocator, kInitialSamplerCapacity, m_epoch, 1024u).IsOk() &&
-           m_shaders.Initialize(m_allocator, kInitialShaderCapacity, m_epoch, 1024u).IsOk() &&
-           m_bindGroupLayouts.Initialize(m_allocator, kInitialBindGroupLayoutCapacity, m_epoch, 512u).IsOk() &&
-           m_bindGroups.Initialize(m_allocator, kInitialBindGroupCapacity, m_epoch, kDefaultResourceTableBudget)
-                   .IsOk() &&
-           m_pipelineLayouts.Initialize(m_allocator, kInitialPipelineLayoutCapacity, m_epoch, 512u).IsOk() &&
-           m_pipelines.Initialize(m_allocator, kInitialPipelineCapacity, m_epoch, 1024u).IsOk() &&
-           m_fences.Initialize(m_allocator, kInitialFenceCapacity, m_epoch, 1024u).IsOk() &&
-#if NOVA_RHI_ENABLE_SWAPCHAIN
-           m_swapchains.Initialize(m_allocator, kInitialSwapchainCapacity, m_epoch, 128u).IsOk() &&
-#endif
-           m_deferred.Initialize(m_allocator, 256).IsOk();
+    };
+    for (auto* table : tables) {
+        *table = detail::RawResourceTable{};
+    }
+    return InitializeResourceTables() && m_deferred.Initialize(m_allocator, 256).IsOk();
 }
 
-Result<void> DeviceBase::ValidateAndTrackDirectBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept {
+Result<void> DeviceBase::ValidateDirectBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept {
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
         return operational;
@@ -1351,19 +1362,50 @@ Result<void> DeviceBase::ValidateAndTrackDirectBufferWrite(BufferHandle buffer, 
         return Result<void>::Failure(
                 MakeError(ErrorCode::InvalidArgument, "buffer usage does not allow host writes"));
     }
-    if (sizeBytes == 0) {
-        return Result<void>::Success();
-    }
     if (offset > record->desc.size || sizeBytes > record->desc.size - offset) {
         return Result<void>::Failure(
                 MakeError(ErrorCode::InvalidArgument, "write range exceeds buffer size"));
+    }
+    if (sizeBytes != 0 && !record->writtenRanges.Reserve(record->writtenRanges.Size() + 1u)) {
+        return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "buffer range reservation failed"));
+    }
+    return Result<void>::Success();
+}
+
+void DeviceBase::CommitDirectBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept {
+    if (sizeBytes == 0u) {
+        return;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    BufferRecord* record = m_buffers.Find(buffer, code);
+    if (record == nullptr) {
+        return;
     }
     if (offset == 0 && sizeBytes == record->desc.size) {
         record->contentsInvalidated = false;
     }
     RecordCommittedBufferWrite(buffer, offset, sizeBytes);
     OnBufferWrite(buffer.value, offset, sizeBytes);
-    return Result<void>::Success();
+}
+
+Result<void> DeviceBase::ValidateAndTrackDirectBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept {
+    const Result<void> valid = ValidateDirectBufferWrite(buffer, offset, sizeBytes);
+    if (valid.IsOk()) {
+        CommitDirectBufferWrite(buffer, offset, sizeBytes);
+    }
+    return valid;
+}
+
+// A transfer keeps the slot available for inspection, returning old views and
+// collecting completed work. Later submissions must not extend its lifetime.
+const DeviceBase::TextureRecord* DeviceBase::FindTextureForSubmission(TextureHandle texture,
+                                                                      ErrorCode& outCode) const noexcept {
+    const auto* record = m_textures.Find(texture, outCode);
+    if (record && record->retiring) {
+        outCode = ErrorCode::InvalidState;
+        return nullptr;
+    }
+    return record;
 }
 
 bool DeviceBase::ValidateTextureViewLive(TextureViewHandle view, ErrorCode& outCode) const noexcept {
@@ -1371,7 +1413,7 @@ bool DeviceBase::ValidateTextureViewLive(TextureViewHandle view, ErrorCode& outC
     if (record == nullptr) {
         return false;
     }
-    return m_textures.IsAlive(record->texture, outCode);
+    return FindTextureForSubmission(record->texture, outCode) != nullptr;
 }
 
 bool DeviceBase::ValidateBindGroupLive(BindGroupHandle group, ErrorCode& outCode) const noexcept {
@@ -1379,7 +1421,7 @@ bool DeviceBase::ValidateBindGroupLive(BindGroupHandle group, ErrorCode& outCode
     if (record == nullptr) {
         return false;
     }
-    if (!m_bindGroupLayouts.IsAlive(record->layout, outCode)) {
+    if (!m_bindGroupLayouts.FindDependency(record->layout, outCode)) {
         return false;
     }
     for (size_t i = 0; i < record->entries.Size(); ++i) {
@@ -1389,7 +1431,7 @@ bool DeviceBase::ValidateBindGroupLive(BindGroupHandle group, ErrorCode& outCode
             return false;
         }
         if (entry->resource.kind == BindGroupResource::Kind::Buffer) {
-            if (!m_buffers.IsAlive(BufferHandle(entry->resource.handle), outCode)) {
+            if (!m_buffers.FindDependency(BufferHandle(entry->resource.handle), outCode)) {
                 return false;
             }
         } else if (entry->resource.kind == BindGroupResource::Kind::TextureView) {
@@ -1410,12 +1452,12 @@ bool DeviceBase::ValidateBindGroupLive(BindGroupHandle group, ErrorCode& outCode
 }
 
 bool DeviceBase::ValidatePipelineLayoutLive(PipelineLayoutHandle layout, ErrorCode& outCode) const noexcept {
-    const PipelineLayoutRecord* record = m_pipelineLayouts.Find(layout, outCode);
+    const PipelineLayoutRecord* record = m_pipelineLayouts.FindDependency(layout, outCode);
     if (record == nullptr) {
         return false;
     }
     for (size_t i = 0; i < record->layouts.Size(); ++i) {
-        if (!m_bindGroupLayouts.IsAlive(*record->layouts.TryGet(i), outCode)) {
+        if (!m_bindGroupLayouts.FindDependency(*record->layouts.TryGet(i), outCode)) {
             return false;
         }
     }
@@ -1431,10 +1473,10 @@ bool DeviceBase::ValidateRenderPipelineLive(RenderPipelineHandle pipeline, Error
     if (!ValidatePipelineLayoutLive(record->info.layout, outCode)) {
         return false;
     }
-    if (!m_shaders.IsAlive(record->info.vertexShader, outCode)) {
+    if (!m_shaders.FindDependency(record->info.vertexShader, outCode)) {
         return false;
     }
-    if (!m_shaders.IsAlive(record->info.fragmentShader, outCode)) {
+    if (!m_shaders.FindDependency(record->info.fragmentShader, outCode)) {
         return false;
     }
     outCode = ErrorCode::Ok;
@@ -1471,6 +1513,25 @@ u32 DeviceBase::GetEpoch() const noexcept { return m_epoch; }
 bool DeviceBase::IsLost() const noexcept { return m_lost; }
 ErrorCode DeviceBase::LostReason() const noexcept { return m_lostReason; }
 
+Result<u64> DeviceBase::PublishRawResource(detail::RawResourceTable& table, void* record, ResourceKind kind) noexcept {
+    const u64 backendId = ++m_nextBackendId;
+    Result<u64> added = table.Add(record, backendId);
+    if (added.IsOk()) {
+        OnBackendCreate(kind, added.Value(), backendId);
+    }
+    return added;
+}
+
+template <typename Tag, typename Record>
+Result<Handle<Tag>> DeviceBase::PublishResource(ResourceTable<Tag, Record>& table, Record&& record,
+                                                ResourceKind kind) noexcept {
+    const Result<u64> added = PublishRawResource(table.m_raw, &record, kind);
+    if (added.IsErr()) {
+        return Result<Handle<Tag>>::Failure(added.GetError());
+    }
+    return Result<Handle<Tag>>::Success(Handle<Tag>(added.Value()));
+}
+
 Result<BufferHandle> DeviceBase::CreateBuffer(const BufferDesc& desc) {
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
@@ -1494,13 +1555,7 @@ Result<BufferHandle> DeviceBase::CreateBuffer(const BufferDesc& desc) {
     BufferRecord record;
     record.desc = normalized;
     record.writtenRanges = detail::PodVec<BufferValidRange>(m_allocator);
-    const u64 backendId = ++m_nextBackendId;
-    Result<BufferHandle> added = m_buffers.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::Buffer, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_buffers, std::move(record), ResourceKind::Buffer);
 }
 
 Result<TextureHandle> DeviceBase::CreateTexture(const TextureDesc& desc) {
@@ -1534,13 +1589,7 @@ Result<TextureHandle> DeviceBase::CreateTexture(const TextureDesc& desc) {
     record.desc = normalized;
     record.byteSize = byteSize;
     record.writtenRegions = detail::PodVec<TextureWrittenRegion>(m_allocator);
-    const u64 backendId = ++m_nextBackendId;
-    Result<TextureHandle> added = m_textures.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::Texture, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_textures, std::move(record), ResourceKind::Texture);
 }
 
 Result<TextureViewHandle> DeviceBase::CreateTextureView(TextureHandle texture, const TextureViewDesc& desc) {
@@ -1555,6 +1604,9 @@ Result<TextureViewHandle> DeviceBase::CreateTextureView(TextureHandle texture, c
                 MakeError(code, "texture handle is stale, cross-device, or invalid"));
     }
     NormalizedTextureViewDesc normalized;
+    if (textureRecord->retiring) {
+        return Result<TextureViewHandle>::Failure(MakeError(ErrorCode::InvalidState, "texture is retiring"));
+    }
     const Result<void> normalize = NormalizeTextureViewDesc(textureRecord->desc, desc, normalized);
     if (normalize.IsErr()) {
         return Result<TextureViewHandle>::Failure(
@@ -1563,13 +1615,7 @@ Result<TextureViewHandle> DeviceBase::CreateTextureView(TextureHandle texture, c
     TextureViewRecord record;
     record.texture = texture;
     record.desc = normalized;
-    const u64 backendId = ++m_nextBackendId;
-    Result<TextureViewHandle> added = m_textureViews.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::TextureView, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_textureViews, std::move(record), ResourceKind::TextureView);
 }
 
 Result<SamplerHandle> DeviceBase::CreateSampler(const SamplerDesc& desc) {
@@ -1601,13 +1647,7 @@ Result<SamplerHandle> DeviceBase::CreateSampler(const SamplerDesc& desc) {
     record.desc = normalized;
     record.hash = hash;
     record.refCount = 1u;
-    const u64 backendId = ++m_nextBackendId;
-    Result<SamplerHandle> added = m_samplers.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::Sampler, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_samplers, std::move(record), ResourceKind::Sampler);
 }
 
 Result<ShaderModuleHandle> DeviceBase::CreateShaderModule(const ShaderModuleDesc& desc) {
@@ -1627,13 +1667,7 @@ Result<ShaderModuleHandle> DeviceBase::CreateShaderModule(const ShaderModuleDesc
     }
     ShaderRecord record;
     record.desc = std::move(normalized);
-    const u64 backendId = ++m_nextBackendId;
-    Result<ShaderModuleHandle> added = m_shaders.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::ShaderModule, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_shaders, std::move(record), ResourceKind::ShaderModule);
 }
 
 Result<BindGroupLayoutHandle> DeviceBase::CreateBindGroupLayout(const BindGroupLayoutDesc& desc) {
@@ -1676,13 +1710,7 @@ Result<BindGroupLayoutHandle> DeviceBase::CreateBindGroupLayout(const BindGroupL
     }
     BindGroupLayoutRecord record;
     record.desc = std::move(normalized);
-    const u64 backendId = ++m_nextBackendId;
-    Result<BindGroupLayoutHandle> added = m_bindGroupLayouts.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::BindGroupLayout, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_bindGroupLayouts, std::move(record), ResourceKind::BindGroupLayout);
 }
 
 Result<BindGroupHandle> DeviceBase::CreateBindGroup(const BindGroupDesc& desc) {
@@ -1719,6 +1747,11 @@ Result<BindGroupHandle> DeviceBase::CreateBindGroup(const BindGroupDesc& desc) {
                 return Result<BindGroupHandle>::Failure(
                         MakeError(code, "bind group references a stale or invalid buffer",
                                   static_cast<u32>(i + 1)));
+            }
+            // Bound even a group that binds this buffer at every entry.
+            if (entries.Size() > 0x7fffffffu - buffer->bindingReferences) {
+                return Result<BindGroupHandle>::Failure(
+                        MakeError(ErrorCode::OutOfCapacity, "buffer binding reference count exhausted"));
             }
             if (entry->resource.offset > buffer->desc.size) {
                 return Result<BindGroupHandle>::Failure(
@@ -1776,6 +1809,9 @@ Result<BindGroupHandle> DeviceBase::CreateBindGroup(const BindGroupDesc& desc) {
                         MakeError(code, "bind group texture view references an invalid texture",
                                   static_cast<u32>(i + 1)));
             }
+            if (texture->retiring) {
+                return Result<BindGroupHandle>::Failure(MakeError(ErrorCode::InvalidState, "texture is retiring"));
+            }
             const FormatCapabilities caps = GetFormatCapabilities(texture->desc.format);
             if (bindingType == BindingType::SampledTexture) {
                 if (!caps.sampled || caps.status != CapabilityStatus::Supported ||
@@ -1812,6 +1848,7 @@ Result<BindGroupHandle> DeviceBase::CreateBindGroup(const BindGroupDesc& desc) {
     if (added.IsErr()) {
         return added;
     }
+    UpdateBufferReferences(added.Value(), true);
     OnBackendCreate(ResourceKind::BindGroup, added.Value().value, backendId);
     return added;
 }
@@ -1856,13 +1893,7 @@ Result<PipelineLayoutHandle> DeviceBase::CreatePipelineLayout(const PipelineLayo
     PipelineLayoutRecord record;
     record.layouts = std::move(layouts);
     record.hash = hash;
-    const u64 backendId = ++m_nextBackendId;
-    Result<PipelineLayoutHandle> added = m_pipelineLayouts.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::PipelineLayout, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_pipelineLayouts, std::move(record), ResourceKind::PipelineLayout);
 }
 
 NOVA_RHI_NOINLINE Result<void> DeviceBase::ValidateAndCopyPipelineProgram(
@@ -1940,6 +1971,13 @@ Result<RenderPipelineHandle> DeviceBase::CreateRenderPipeline(const RenderPipeli
         return Result<RenderPipelineHandle>::Failure(
                 MakeError(code, "render pipeline layout handle is stale or invalid"));
     }
+    // A program-less pipeline still creates a transitive reference to every
+    // group layout. An older pipeline may continue using its original graph.
+    for (const auto group : layoutRecord->layouts) {
+        if (!m_bindGroupLayouts.IsAlive(group, code)) {
+            return Result<RenderPipelineHandle>::Failure(MakeError(code, "retired pipeline group layout"));
+        }
+    }
     ShaderRecord* vertexShader = m_shaders.Find(desc.vertexShader, code);
     if (vertexShader == nullptr) {
         return Result<RenderPipelineHandle>::Failure(MakeError(code, "vertex shader handle is stale or invalid"));
@@ -2000,13 +2038,7 @@ Result<RenderPipelineHandle> DeviceBase::CreateRenderPipeline(const RenderPipeli
     info.key = ComputePipelineKey(desc, compiled.hash);
     RenderPipelineRecord record;
     record.info = std::move(info);
-    const u64 backendId = ++m_nextBackendId;
-    Result<RenderPipelineHandle> added = m_pipelines.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::RenderPipeline, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_pipelines, std::move(record), ResourceKind::RenderPipeline);
 }
 
 Result<FenceHandle> DeviceBase::CreateFence(u64 initialValue) {
@@ -2016,16 +2048,19 @@ Result<FenceHandle> DeviceBase::CreateFence(u64 initialValue) {
     }
     FenceRecord record;
     record.value = initialValue;
-    const u64 backendId = ++m_nextBackendId;
-    Result<FenceHandle> added = m_fences.Add(std::move(record), backendId);
-    if (added.IsErr()) {
-        return added;
-    }
-    OnBackendCreate(ResourceKind::Fence, added.Value().value, backendId);
-    return added;
+    return PublishResource(m_fences, std::move(record), ResourceKind::Fence);
 }
 
 #if NOVA_RHI_ENABLE_SWAPCHAIN
+// A new swapchain generation is not visible to the caller until every
+// provisional image, its view and the swapchain slot are ready. None of these
+// handles can be in a command stream yet. Drop views before their images.
+void DeviceBase::DiscardSwapchainImages(Span<const TextureHandle> textures,
+                                       Span<const TextureViewHandle> views) noexcept {
+    for (const auto view : views) DiscardUnpublished(view);
+    for (const auto texture : textures) DiscardUnpublished(texture);
+}
+
 Result<void> DeviceBase::CreateSwapchainImages(Extent2D extent, Format format, u32 imageCount,
                                               Array<TextureHandle>& outTextures,
                                               Array<TextureViewHandle>& outViews) noexcept {
@@ -2034,6 +2069,12 @@ Result<void> DeviceBase::CreateSwapchainImages(Extent2D extent, Format format, u
     if (!outTextures.Reserve(imageCount) || !outViews.Reserve(imageCount)) {
         return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "swapchain image table allocation failed"));
     }
+    auto rollback = [&](const Error& error) noexcept {
+        DiscardSwapchainImages(outTextures.AsSpan(), outViews.AsSpan());
+        outViews.Clear();
+        outTextures.Clear();
+        return Result<void>::Failure(error);
+    };
     for (u32 i = 0; i < imageCount; ++i) {
         TextureDesc textureDesc;
         textureDesc.label = StringView("SwapchainImage");
@@ -2048,54 +2089,18 @@ Result<void> DeviceBase::CreateSwapchainImages(Extent2D extent, Format format, u
         textureDesc.usage = TextureUsage::ColorAttachment | TextureUsage::Sampled | TextureUsage::CopySrc |
                             TextureUsage::CopyDst | TextureUsage::Present;
         const Result<TextureHandle> texture = CreateTexture(textureDesc);
-        if (texture.IsErr()) {
-            for (size_t j = 0; j < outViews.Size(); ++j) {
-                const TextureViewHandle view = outViews.Data()[j];
-                (void)DestroyTextureView(view);
-            }
-            for (size_t j = 0; j < outTextures.Size(); ++j) {
-                const TextureHandle created = outTextures.Data()[j];
-                (void)DestroyTexture(created);
-            }
-            return Result<void>::Failure(texture.GetError());
-        }
+        if (texture.IsErr()) return rollback(texture.GetError());
         if (!outTextures.TryPushBack(texture.Value())) {
-            (void)DestroyTexture(texture.Value());
-            for (size_t j = 0; j < outViews.Size(); ++j) {
-                const TextureViewHandle createdView = outViews.Data()[j];
-                (void)DestroyTextureView(createdView);
-            }
-            for (size_t j = 0; j < outTextures.Size(); ++j) {
-                const TextureHandle created = outTextures.Data()[j];
-                (void)DestroyTexture(created);
-            }
-            return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "swapchain texture push failed"));
+            DiscardUnpublished(texture.Value());
+            return rollback(MakeError(ErrorCode::OutOfMemory, "swapchain texture push failed"));
         }
         TextureViewDesc viewDesc;
         viewDesc.label = StringView("SwapchainImageView");
         const Result<TextureViewHandle> view = CreateTextureView(texture.Value(), viewDesc);
-        if (view.IsErr()) {
-            for (size_t j = 0; j < outViews.Size(); ++j) {
-                const TextureViewHandle createdView = outViews.Data()[j];
-                (void)DestroyTextureView(createdView);
-            }
-            for (size_t j = 0; j < outTextures.Size(); ++j) {
-                const TextureHandle created = outTextures.Data()[j];
-                (void)DestroyTexture(created);
-            }
-            return Result<void>::Failure(view.GetError());
-        }
+        if (view.IsErr()) return rollback(view.GetError());
         if (!outViews.TryPushBack(view.Value())) {
-            (void)DestroyTextureView(view.Value());
-            for (size_t j = 0; j < outViews.Size(); ++j) {
-                const TextureViewHandle createdView = outViews.Data()[j];
-                (void)DestroyTextureView(createdView);
-            }
-            for (size_t j = 0; j < outTextures.Size(); ++j) {
-                const TextureHandle created = outTextures.Data()[j];
-                (void)DestroyTexture(created);
-            }
-            return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "swapchain view push failed"));
+            DiscardUnpublished(view.Value());
+            return rollback(MakeError(ErrorCode::OutOfMemory, "swapchain view push failed"));
         }
     }
     return Result<void>::Success();
@@ -2148,12 +2153,7 @@ Result<SwapchainHandle> DeviceBase::CreateSwapchain(const SwapchainDesc& desc) {
     const u64 backendId = ++m_nextBackendId;
     Result<SwapchainHandle> added = m_swapchains.Add(std::move(record), backendId);
     if (added.IsErr()) {
-        for (size_t i = 0; i < record.views.Size(); ++i) {
-            (void)DestroyTextureView(*record.views.TryGet(i));
-        }
-        for (size_t i = 0; i < record.textures.Size(); ++i) {
-            (void)DestroyTexture(*record.textures.TryGet(i));
-        }
+        DiscardSwapchainImages(record.textures.AsSpan(), record.views.AsSpan());
         return added;
     }
     OnBackendCreate(ResourceKind::Swapchain, added.Value().value, backendId);
@@ -2164,6 +2164,16 @@ Result<SwapchainHandle> DeviceBase::CreateSwapchain(const SwapchainDesc&) {
     return Result<SwapchainHandle>::Failure(MakeShippingError(ErrorCode::UnsupportedPlatform));
 }
 #endif
+
+void DeviceBase::DiscardUnpublishedCommon(detail::RawResourceTable& table, u64 handleRaw, ResourceKind kind) noexcept {
+    ErrorCode code = ErrorCode::Ok;
+    u64 backendId = 0u;
+    if (table.Remove(handleRaw, code, backendId)) {
+        OnBackendDestroy(kind, handleRaw, backendId);
+    } else {
+        OnDeviceError(code, "discard unpublished resource");
+    }
+}
 
 Result<void> DeviceBase::BeginDestroyCommon(ResourceKind kind, u64 handleRaw, bool found, u64 backendId,
                                             ErrorCode lookupCode,
@@ -2187,6 +2197,9 @@ Result<void> DeviceBase::BeginDestroyCommon(ResourceKind kind, u64 handleRaw, bo
                     MakeError(enqueued.Code(), "deferred deletion queue full or invalid"));
         }
     }
+    // The validated slot is still live and any necessary queue reservation
+    // has committed. Remove immediately below only resets this same slot.
+    if (kind == ResourceKind::BindGroup) UpdateBufferReferences(BindGroupHandle(handleRaw), false);
     ErrorCode removeCode = ErrorCode::Ok;
     if (!removeFn(tablePtr, handleRaw, removeCode)) {
         OnDeviceError(removeCode, ResourceKindName(kind));
@@ -2213,42 +2226,30 @@ Result<void> DeviceBase::BeginDestroy(ResourceTable<Tag, Record>& table, Handle<
     return BeginDestroyCommon(kind, handle.value, found, backendId, code, removeThunk, &table);
 }
 
-bool DeviceBase::BufferReferencedByBindGroup(u64 handleRaw) const noexcept {
-    const auto slots = m_bindGroups.Slots();
-    for (size_t i = 0; i < slots.Size(); ++i) {
-        if (!slots[i].alive) {
-            continue;
-        }
-        const Array<NormalizedBindGroupEntry>& entries = slots[i].record.entries;
-        for (size_t j = 0; j < entries.Size(); ++j) {
-            const NormalizedBindGroupEntry* entry = entries.TryGet(j);
-            if (entry->resource.kind == BindGroupResource::Kind::Buffer && entry->resource.handle == handleRaw) {
-                return true;
-            }
-        }
+void DeviceBase::UpdateBufferReferences(BindGroupHandle group, bool acquire) noexcept {
+    ErrorCode code = ErrorCode::Ok;
+    const auto* record = m_bindGroups.Find(group, code);
+    if (!record) return; // A failed backend publish may already have lost its epoch.
+    for (size_t i = 0; i < record->entries.Size(); ++i) {
+        const auto& resource = record->entries.TryGet(i)->resource;
+        if (resource.kind != BindGroupResource::Kind::Buffer) continue;
+        // Entries were validated before publication. Their live references
+        // exclude slot reuse, including while a transferred buffer waits.
+        auto& countOwner = m_buffers.Slots()[resource.handle & kHandleIndexMask].record;
+        if (acquire) ++countOwner.bindingReferences;
+        else --countOwner.bindingReferences;
     }
-    return false;
 }
 
 bool DeviceBase::TextureViewReferencedByBindGroup(u64 handleRaw) const noexcept {
-    const auto slots = m_bindGroups.Slots();
-    for (size_t i = 0; i < slots.Size(); ++i) {
-        if (!slots[i].alive) {
-            continue;
-        }
-        const Array<NormalizedBindGroupEntry>& entries = slots[i].record.entries;
-        for (size_t j = 0; j < entries.Size(); ++j) {
-            const NormalizedBindGroupEntry* entry = entries.TryGet(j);
-            if (entry->resource.kind == BindGroupResource::Kind::TextureView &&
-                entry->resource.handle == handleRaw) {
-                return true;
-            }
-        }
-    }
-    return false;
+    return ReferencedByBindGroup(BindGroupResource::Kind::TextureView, handleRaw);
 }
 
 bool DeviceBase::SamplerReferencedByBindGroup(u64 handleRaw) const noexcept {
+    return ReferencedByBindGroup(BindGroupResource::Kind::Sampler, handleRaw);
+}
+
+bool DeviceBase::ReferencedByBindGroup(BindGroupResource::Kind kind, u64 handleRaw) const noexcept {
     const auto slots = m_bindGroups.Slots();
     for (size_t i = 0; i < slots.Size(); ++i) {
         if (!slots[i].alive) {
@@ -2257,7 +2258,7 @@ bool DeviceBase::SamplerReferencedByBindGroup(u64 handleRaw) const noexcept {
         const Array<NormalizedBindGroupEntry>& entries = slots[i].record.entries;
         for (size_t j = 0; j < entries.Size(); ++j) {
             const NormalizedBindGroupEntry* entry = entries.TryGet(j);
-            if (entry->resource.kind == BindGroupResource::Kind::Sampler && entry->resource.handle == handleRaw) {
+            if (entry->resource.kind == kind && entry->resource.handle == handleRaw) {
                 return true;
             }
         }
@@ -2321,22 +2322,176 @@ bool DeviceBase::PipelineLayoutReferencedByPipeline(PipelineLayoutHandle layout)
     return false;
 }
 
+detail::ResourceSlotHeader* DeviceBase::RetirementSlot(ResourceKind kind, u32 index) noexcept {
+    const auto at = [index](auto& table) -> detail::ResourceSlotHeader* {
+        return index < table.Size() ? &table.Slots()[index] : nullptr;
+    };
+    switch (kind) {
+        case ResourceKind::Buffer: return at(m_buffers);
+        case ResourceKind::RenderPipeline: return at(m_pipelines);
+        case ResourceKind::PipelineLayout: return at(m_pipelineLayouts);
+        case ResourceKind::BindGroupLayout: return at(m_bindGroupLayouts);
+        case ResourceKind::ShaderModule: return at(m_shaders);
+        default: return nullptr;
+    }
+}
+
+Result<void> DeviceBase::RetireOwnedResource(ResourceKind kind, u64 raw) {
+    const auto ready = EnsureOperational();
+    if (!ready) return ready;
+    ErrorCode code = ErrorCode::Ok;
+    u64 backendId = 0;
+    if (!GetResourceBackendId(kind, raw, backendId, code)) {
+        return Result<void>::Failure(MakeError(code, "invalid owned retirement"));
+    }
+    // Reuse the exact reference checks, queue and backend detachment order of
+    // Destroy*. Only a live resource blocked on a reference or queue may wait.
+    const auto released = DestroyResource(kind, raw);
+    if (released || (released.Code() != ErrorCode::OutOfCapacity &&
+                     released.Code() != ErrorCode::InvalidState)) return released;
+    auto* slot = RetirementSlot(kind, static_cast<u32>(raw & kHandleIndexMask));
+    if (!slot || !slot->alive || slot->backendId != backendId || slot->retiring) return released;
+    slot->retiring = true;
+    m_retiringKinds |= 1u << static_cast<u32>(kind);
+    return Result<void>::Success();
+}
+
+void DeviceBase::RetryOwnedRetirements() noexcept {
+    // No auxiliary storage and no scan in the ordinary frame. Each affected
+    // table is bounded by its original slot budget. Visit dependants first.
+    constexpr ResourceKind order[]{ResourceKind::Buffer, ResourceKind::RenderPipeline,
+                                    ResourceKind::PipelineLayout, ResourceKind::BindGroupLayout,
+                                    ResourceKind::ShaderModule};
+    for (const auto kind : order) {
+        const u32 bit = 1u << static_cast<u32>(kind);
+        if (!(m_retiringKinds & bit)) continue;
+        m_retiringKinds &= ~bit;
+        for (u32 index = 0u;; ++index) {
+            auto* slot = RetirementSlot(kind, index);
+            if (!slot) break;
+            if (!slot->retiring) continue;
+            const u64 raw = (static_cast<u64>(m_epoch) << kHandleEpochShift) |
+                            (static_cast<u64>(slot->generation) << kHandleGenerationShift) | index;
+            slot->retiring = false;
+            const auto released = DestroyResource(kind, raw);
+            if (released) continue;
+            slot->retiring = true;
+            m_retiringKinds |= bit;
+            if (released.Code() == ErrorCode::OutOfCapacity) return;
+        }
+    }
+}
+
 Result<void> DeviceBase::DestroyBuffer(BufferHandle handle) {
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
         return operational;
     }
-    if (BufferReferencedByBindGroup(handle.value)) {
+    ErrorCode code = ErrorCode::Ok;
+    const auto* buffer = m_buffers.Find(handle, code);
+    if (buffer && buffer->bindingReferences != 0u) {
         return Result<void>::Failure(
                 MakeError(ErrorCode::InvalidState, "buffer is still referenced by a live bind group"));
     }
     return BeginDestroy(m_buffers, handle, ResourceKind::Buffer);
 }
 
+Result<void> DeviceBase::RetireTexture(TextureHandle texture, TextureViewHandle ownedView) {
+    return BeginTextureRetirement(texture, ownedView, false);
+}
+
+Result<void> DeviceBase::RetireOffscreenTexture(TextureHandle texture, TextureViewHandle ownedView) {
+    return BeginTextureRetirement(texture, ownedView, true);
+}
+
+Result<void> DeviceBase::BeginTextureRetirement(TextureHandle texture, TextureViewHandle ownedView, bool offscreen) {
+    auto operational = EnsureOperational();
+    if (operational.IsErr()) return operational;
+    ErrorCode code = ErrorCode::Ok;
+    auto* record = m_textures.Find(texture, code);
+    if (!record) return Result<void>::Failure(MakeError(code, "invalid texture retirement"));
+    const TextureUsage usage = record->desc.usage;
+    // A swapchain owns its image set. Even a sampled image cannot be retired
+    // individually if it participates in presentation.
+    if (!HasUsage(usage, TextureUsage::Sampled) || HasUsage(usage, TextureUsage::Present) ||
+        HasUsage(usage, TextureUsage::ColorAttachment) != offscreen) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "unexpected texture retirement role"));
+    }
+    if (record->retiring) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "texture already transferred"));
+    }
+    if (ownedView.IsValid()) {
+        const auto* view = m_textureViews.Find(ownedView, code);
+        if (!view) return Result<void>::Failure(MakeError(code, "invalid owned texture view"));
+        if (view->texture != texture) {
+            return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "texture view belongs to another texture"));
+        }
+        ++m_textureRetirements.pendingViews;
+    }
+    ++m_textureRetirements.pendingTextures;
+    record->retiring = true;
+    record->ownedView = ownedView;
+    // The live texture slot owns the retry link. Even a full deferred queue
+    // cannot lose the transfer, and the resource table bounds pending memory.
+    if (!TryReclaimTexture(texture, *record)) {
+        record->nextRetiring = m_retiringHead;
+        m_retiringHead = texture;
+    }
+    return Result<void>::Success();
+}
+
+bool DeviceBase::TryReclaimTexture(TextureHandle handle, TextureRecord& record) noexcept {
+    if (record.ownedView.IsValid()) {
+        if (TextureViewReferencedByBindGroup(record.ownedView.value)) return false;
+        const auto result = BeginDestroy(m_textureViews, record.ownedView, ResourceKind::TextureView);
+        if (result.IsErr()) {
+            if (result.Code() == ErrorCode::OutOfCapacity) ++m_textureRetirements.queueFullRetries;
+            return false;
+        }
+        record.ownedView = {};
+        --m_textureRetirements.pendingViews;
+        ++m_textureRetirements.reclaimedViews;
+    }
+    if (TextureReferencedByView(handle)) return false;
+    const auto result = BeginDestroy(m_textures, handle, ResourceKind::Texture);
+    if (result.IsErr()) {
+        if (result.Code() == ErrorCode::OutOfCapacity) ++m_textureRetirements.queueFullRetries;
+        return false;
+    }
+    --m_textureRetirements.pendingTextures;
+    ++m_textureRetirements.reclaimedTextures;
+    return true;
+}
+
+void DeviceBase::RetryTextureRetirements() noexcept {
+    TextureHandle* link = &m_retiringHead;
+    while (link->IsValid()) {
+        ErrorCode code = ErrorCode::Ok;
+        auto* record = m_textures.Find(*link, code);
+        if (!record) return;
+        const TextureHandle next = record->nextRetiring;
+        if (TryReclaimTexture(*link, *record)) *link = next;
+        else link = &record->nextRetiring;
+    }
+}
+
+void DeviceBase::AbandonTextureRetirements() noexcept {
+    m_retiringHead = {};
+    m_textureRetirements.abandonedTextures += m_textureRetirements.pendingTextures;
+    m_textureRetirements.abandonedViews += m_textureRetirements.pendingViews;
+    m_textureRetirements.pendingTextures = 0;
+    m_textureRetirements.pendingViews = 0;
+}
+
 Result<void> DeviceBase::DestroyTexture(TextureHandle handle) {
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
         return operational;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    const auto* texture = m_textures.Find(handle, code);
+    if (texture && texture->retiring) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "texture already transferred"));
     }
     if (TextureReferencedByView(handle)) {
         return Result<void>::Failure(
@@ -2349,6 +2504,14 @@ Result<void> DeviceBase::DestroyTextureView(TextureViewHandle handle) {
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
         return operational;
+    }
+    if (m_textureRetirements.pendingViews != 0u) {
+        ErrorCode code = ErrorCode::Ok;
+        const auto* view = m_textureViews.Find(handle, code);
+        const auto* texture = view ? m_textures.Find(view->texture, code) : nullptr;
+        if (texture && texture->ownedView == handle) {
+            return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "view already transferred"));
+        }
     }
     if (TextureViewReferencedByBindGroup(handle.value)) {
         return Result<void>::Failure(
@@ -2429,6 +2592,41 @@ Result<void> DeviceBase::DestroyFence(FenceHandle handle) {
 }
 
 #if NOVA_RHI_ENABLE_SWAPCHAIN
+Result<void> DeviceBase::PreflightSwapchainRetirement(const SwapchainRecord& record, bool destroyChain) const noexcept {
+    // Check the complete group before removing its first view. A failed resize
+    // must leave every original handle available for presentation and retry.
+    if (record.views.Size() != record.textures.Size()) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "incomplete swapchain image set"));
+    }
+    const auto slots = m_textureViews.Slots();
+    for (size_t i = 0; i < record.views.Size(); ++i) {
+        const TextureHandle texture = record.textures.Data()[i];
+        const TextureViewHandle view = record.views.Data()[i];
+        ErrorCode code = ErrorCode::Ok;
+        const auto* image = m_textures.Find(texture, code);
+        if (!image) return Result<void>::Failure(MakeError(code, "invalid swapchain texture"));
+        const auto* owned = m_textureViews.Find(view, code);
+        if (!owned) return Result<void>::Failure(MakeError(code, "invalid swapchain view"));
+        if (owned->texture != texture || image->retiring || TextureViewReferencedByBindGroup(view.value)) {
+            return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "swapchain image still referenced"));
+        }
+        for (size_t j = 0; j < slots.Size(); ++j) {
+            if (slots[j].alive && slots[j].record.texture == texture && &slots[j].record != owned) {
+                return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "external swapchain texture view"));
+            }
+        }
+    }
+    // Match BeginDestroyCommon. Completed records can be compacted by Enqueue.
+    if (m_lastSubmittedToken.IsValid() && m_completedValue < m_lastSubmittedToken.value) {
+        const size_t needed = record.views.Size() + record.textures.Size() + (destroyChain ? 1u : 0u);
+        if (needed > m_deferred.Capacity() - m_deferred.PendingCount()) {
+            return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "swapchain deletion queue full"));
+        }
+    }
+    return Result<void>::Success();
+}
+
+
 Result<void> DeviceBase::DestroySwapchain(SwapchainHandle handle) {
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
@@ -2444,6 +2642,8 @@ Result<void> DeviceBase::DestroySwapchain(SwapchainHandle handle) {
         return Result<void>::Failure(
                 MakeError(ErrorCode::InvalidState, "swapchain still has an acquired image"));
     }
+    const auto ready = PreflightSwapchainRetirement(*record, true);
+    if (ready.IsErr()) return ready;
     for (size_t i = 0; i < record->views.Size(); ++i) {
         const Result<void> destroyed = DestroyTextureView(*record->views.TryGet(i));
         if (destroyed.IsErr()) {
@@ -2487,7 +2687,7 @@ Result<NormalizedBufferDesc> DeviceBase::GetBufferDesc(BufferHandle handle) cons
         return Result<NormalizedBufferDesc>::Failure(initialized.GetError());
     }
     ErrorCode code = ErrorCode::Ok;
-    const BufferRecord* record = m_buffers.Find(handle, code);
+    const BufferRecord* record = m_buffers.FindDependency(handle, code);
     if (record == nullptr) {
         return Result<NormalizedBufferDesc>::Failure(MakeError(code, "buffer handle is stale or invalid"));
     }
@@ -2614,7 +2814,7 @@ Result<u32> DeviceBase::GetPipelineLayoutGroupCount(PipelineLayoutHandle layout)
         return Result<u32>::Failure(initialized.GetError());
     }
     ErrorCode code = ErrorCode::Ok;
-    const PipelineLayoutRecord* record = m_pipelineLayouts.Find(layout, code);
+    const PipelineLayoutRecord* record = m_pipelineLayouts.FindDependency(layout, code);
     if (record == nullptr) {
         return Result<u32>::Failure(MakeError(code, "pipeline layout handle is stale or invalid"));
     }
@@ -2627,7 +2827,7 @@ Result<BindGroupLayoutHandle> DeviceBase::GetPipelineLayoutGroup(PipelineLayoutH
         return Result<BindGroupLayoutHandle>::Failure(initialized.GetError());
     }
     ErrorCode code = ErrorCode::Ok;
-    const PipelineLayoutRecord* record = m_pipelineLayouts.Find(layout, code);
+    const PipelineLayoutRecord* record = m_pipelineLayouts.FindDependency(layout, code);
     if (record == nullptr) {
         return Result<BindGroupLayoutHandle>::Failure(MakeError(code, "pipeline layout handle is stale or invalid"));
     }
@@ -2663,29 +2863,12 @@ Result<void> DeviceBase::WriteBuffer(BufferHandle buffer, u64 offset, Span<const
     }
     return ValidateAndTrackDirectBufferWrite(buffer, offset, data.Size());
 #else
-    const Result<void> operational = EnsureOperational();
-    if (operational.IsErr()) {
-        return operational;
-    }
-    ErrorCode code = ErrorCode::Ok;
-    BufferRecord* record = m_buffers.Find(buffer, code);
-    if (record == nullptr) {
-        return Result<void>::Failure(MakeError(code, "buffer handle is stale or invalid"));
-    }
-    if (!HasUsage(record->desc.usage, BufferUsage::CopyDst) &&
-        !HasUsage(record->desc.usage, BufferUsage::MapWrite)) {
-        return Result<void>::Failure(
-                MakeError(ErrorCode::InvalidArgument, "buffer usage does not allow host writes"));
-    }
-    if (data.Size() == 0) {
-        return Result<void>::Success();
+    const Result<void> valid = ValidateDirectBufferWrite(buffer, offset, data.Size());
+    if (valid.IsErr() || data.Size() == 0) {
+        return valid;
     }
     if (data.Data() == nullptr) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "non-empty WriteBuffer span has null data"));
-    }
-    if (offset > record->desc.size || data.Size() > record->desc.size - offset) {
-        return Result<void>::Failure(
-                MakeError(ErrorCode::InvalidArgument, "write range exceeds buffer size"));
     }
     SubmissionToken retireAfter;
     if (m_lastSubmittedValue == UINT64_MAX) {
@@ -2700,17 +2883,52 @@ Result<void> DeviceBase::WriteBuffer(BufferHandle buffer, u64 offset, Span<const
                 MakeError(allocate.Code(), "upload ring allocation failed for WriteBuffer"));
     }
     memcpy(allocation.mapped, data.Data(), data.Size());
-    if (offset == 0 && data.Size() == record->desc.size) {
-        record->contentsInvalidated = false;
-    }
-    RecordCommittedBufferWrite(buffer, offset, data.Size());
-    OnBufferWrite(buffer.value, offset, data.Size());
+    CommitDirectBufferWrite(buffer, offset, data.Size());
     return Result<void>::Success();
 #endif
 }
 
+// Private to a preflight call. An early return drops all candidate restores.
+// Healthy resources need no entries. Only recovery from partial execution allocates.
+struct DeviceBase::RecoveryState {
+    struct Entry {
+        ResourceKind kind;
+        u32 firstSegment;
+        u64 handle;
+    };
+    detail::PodVec<Entry> restored;
+    u32 segment = 0;
+
+    explicit RecoveryState(AllocatorContext allocator) noexcept : restored(allocator) {}
+
+    [[nodiscard]] bool Contains(ResourceKind kind, u64 raw) const noexcept {
+        for (const Entry& entry : restored.AsSpan()) {
+            if (entry.kind == kind && entry.handle == raw && entry.firstSegment <= segment) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool Restore(const DeviceBase& device, ResourceKind kind, u64 raw, u32 firstSegment) noexcept {
+        if (!device.IsResourceContentsInvalidated(kind, raw)) {
+            return true;
+        }
+        for (Entry& entry : restored.AsSpan()) {
+            if (entry.kind == kind && entry.handle == raw) {
+                if (firstSegment < entry.firstSegment) {
+                    entry.firstSegment = firstSegment;
+                }
+                return true;
+            }
+        }
+        return restored.Reserve(restored.Size() + 1u) && restored.TryPushBack(Entry{kind, firstSegment, raw});
+    }
+};
+
 Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
-                                           SubmissionToken& outCandidateToken, FramePreflightError* outError) const noexcept {
+                                           SubmissionToken& outCandidateToken, FramePreflightError* outError,
+                                           RecoveryState* frameRecovery) const noexcept {
     outCandidateToken = SubmissionToken{};
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
@@ -2743,39 +2961,26 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
         Span<const Barrier> barriers;
         ResourceKind errorKind = ResourceKind::Buffer;
         u64 errorHandle = 0;
-        struct Restored {
-            ResourceKind kind = ResourceKind::Buffer;
-            u64 handle = 0;
-        };
-        FixedArray<Restored, 32> restoredHandles{};
-        u32 restoredCount = 0;
-
-        [[nodiscard]] bool IsRestored(ResourceKind kind, u64 raw) const noexcept {
-            for (u32 i = 0; i < restoredCount; ++i) {
-                if (restoredHandles[i].kind == kind && restoredHandles[i].handle == raw) {
-                    return true;
-                }
-            }
-            return false;
-        }
+        RecoveryState* recovery = nullptr;
+        bool restoreFailed = false;
         void MarkRestored(ResourceKind kind, u64 raw) noexcept {
-            if (!IsRestored(kind, raw) && restoredCount < restoredHandles.Size()) {
-                restoredHandles[restoredCount++] = Restored{kind, raw};
-            }
+            restoreFailed |= !recovery->Restore(*self, kind, raw, recovery->segment);
         }
         [[nodiscard]] bool IsBufferInvalidated(BufferHandle handle) const noexcept {
             ErrorCode code = ErrorCode::Ok;
-            const BufferRecord* rec = self->m_buffers.Find(handle, code);
-            return rec != nullptr && rec->contentsInvalidated && !IsRestored(ResourceKind::Buffer, handle.value);
+            const BufferRecord* rec = self->m_buffers.FindDependency(handle, code);
+            return rec != nullptr && rec->contentsInvalidated && !recovery->Contains(ResourceKind::Buffer, handle.value);
         }
         [[nodiscard]] bool IsTextureInvalidated(TextureHandle handle) const noexcept {
             ErrorCode code = ErrorCode::Ok;
             const TextureRecord* rec = self->m_textures.Find(handle, code);
-            return rec != nullptr && rec->contentsInvalidated && !IsRestored(ResourceKind::Texture, handle.value);
+            return rec != nullptr && rec->contentsInvalidated && !recovery->Contains(ResourceKind::Texture, handle.value);
         }
     };
 
+    RecoveryState localRecovery(m_allocator);
     StreamCheckContext checkCtx;
+    checkCtx.recovery = frameRecovery != nullptr ? frameRecovery : &localRecovery;
     checkCtx.self = this;
     checkCtx.barriers = barriers;
 
@@ -2943,8 +3148,8 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                                       "cannot copy from buffer invalidated by partial submission failure", pos));
                 }
                 if (payload->destinationOffset == 0 && payload->size == dstRec->desc.size &&
-                    !srcRec->contentsInvalidated &&
-                    IsBufferRangeCovered(srcRec->writtenRanges, payload->sourceOffset, payload->size)) {
+                    (ctx.recovery->Contains(ResourceKind::Buffer, payload->source.value) ||
+                     IsBufferRangeCovered(srcRec->writtenRanges, payload->sourceOffset, payload->size))) {
                     ctx.MarkRestored(ResourceKind::Buffer, payload->destination.value);
                 }
                 return Result<void>::Success();
@@ -2958,7 +3163,7 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                 if (srcBuf == nullptr) {
                     return Result<void>::Failure(MakeError(code, "copy source buffer is stale or invalid", pos));
                 }
-                const TextureRecord* dstTex = dev.m_textures.Find(payload->texture, code);
+                const TextureRecord* dstTex = dev.FindTextureForSubmission(payload->texture, code);
                 if (dstTex == nullptr) {
                     return Result<void>::Failure(MakeError(code, "copy destination texture is stale or invalid", pos));
                 }
@@ -2990,8 +3195,8 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                     payload->extent.width == dstTex->desc.extent.width &&
                     payload->extent.height == dstTex->desc.extent.height &&
                     payload->extent.depth == dstTex->desc.extent.depth &&
-                    !srcBuf->contentsInvalidated &&
-                    (copyLayout.requiredBytes == 0u ||
+                    (ctx.recovery->Contains(ResourceKind::Buffer, payload->buffer.value) ||
+                     copyLayout.requiredBytes == 0u ||
                      IsBufferRangeCovered(srcBuf->writtenRanges, payload->bufferOffset, copyLayout.requiredBytes))) {
                     ctx.MarkRestored(ResourceKind::Texture, payload->texture.value);
                 }
@@ -3019,7 +3224,7 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                                     MakeError(ErrorCode::InvalidArgument, "buffer barrier range exceeds buffer", pos));
                         }
                     } else if (barrier.kind == ResourceKind::Texture) {
-                        const TextureRecord* tex = dev.m_textures.Find(TextureHandle(barrier.handle), code);
+                        const TextureRecord* tex = dev.FindTextureForSubmission(TextureHandle(barrier.handle), code);
                         if (tex == nullptr) {
                             return Result<void>::Failure(MakeError(code, "stale texture barrier", pos));
                         }
@@ -3046,6 +3251,9 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
 
     const CommandStreamValidationResult streamCheck = ValidateCommandStream(
             commandBuffer.Bytes(), commandBuffer.CommandCount(), barriers.Size(), perRecordCheck, &checkCtx);
+    if (checkCtx.restoreFailed) {
+        return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "cannot record candidate recovery"));
+    }
     if (!streamCheck.ok) {
         if (outError != nullptr) {
             outError->commandByteOffset = static_cast<u32>(streamCheck.byteOffset);
@@ -3063,7 +3271,9 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
         bool alive = false;
         switch (references[i].kind) {
             case ResourceKind::Buffer: alive = m_buffers.IsAlive(BufferHandle(references[i].handle), code); break;
-            case ResourceKind::Texture: alive = m_textures.IsAlive(TextureHandle(references[i].handle), code); break;
+            case ResourceKind::Texture:
+                alive = FindTextureForSubmission(TextureHandle(references[i].handle), code) != nullptr;
+                break;
             case ResourceKind::TextureView:
                 alive = ValidateTextureViewLive(TextureViewHandle(references[i].handle), code);
                 break;
@@ -3459,6 +3669,7 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
 #endif
 
     // 1. Validate every planned upload before any device write.
+    RecoveryState recovery(m_allocator);
     u64 totalUploadBytes = 0;
     for (size_t i = 0; i < request.uploads.Size(); ++i) {
         const PlannedUploadDesc& up = request.uploads[i];
@@ -3485,6 +3696,12 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
                                     "planned upload byte range exceeds buffer size");
             }
             if (up.commandByteOffset == kInvalidIndex32 && up.byteSize > 0) {
+                // A planned full host upload restores only at its own segment.
+                if (buf->contentsInvalidated && up.byteOffset == 0u && up.byteSize == buf->desc.size &&
+                    !recovery.Restore(*this, up.kind, up.handleRaw, up.segmentIndex)) {
+                    return NOVA_PF_FAIL(ErrorCode::OutOfMemory, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                        up.uploadIndex, up.kind, up.handleRaw, "cannot record planned recovery");
+                }
                 if (up.byteSize > UINT64_MAX - totalUploadBytes) {
                     return NOVA_PF_FAIL(ErrorCode::OutOfCapacity, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
                                         up.uploadIndex, ResourceKind::Buffer, up.handleRaw,
@@ -3493,7 +3710,7 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
                 totalUploadBytes += up.byteSize;
             }
         } else if (up.kind == ResourceKind::Texture) {
-            const TextureRecord* tex = m_textures.Find(TextureHandle(up.handleRaw), code);
+            const TextureRecord* tex = FindTextureForSubmission(TextureHandle(up.handleRaw), code);
             if (tex == nullptr) {
                 return NOVA_PF_FAIL(code, up.segmentIndex, kInvalidIndex32, kInvalidIndex32, up.uploadIndex,
                                     ResourceKind::Texture, up.handleRaw, "planned upload texture is stale or invalid");
@@ -3549,9 +3766,10 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
             return NOVA_PF_FAIL(ErrorCode::InvalidArgument, static_cast<u32>(s), seg.logicalPassId, 0u,
                                 kInvalidIndex32, ResourceKind::Buffer, 0u, "planned segment commandBuffer is null");
         }
+        recovery.segment = static_cast<u32>(s);
         SubmissionToken candidate{};
         FramePreflightError error{};
-        const Result<void> prep = PrepareSubmission(*seg.commandBuffer, candidate, &error);
+        const Result<void> prep = PrepareSubmission(*seg.commandBuffer, candidate, &error, &recovery);
         if (prep.IsErr()) {
             return NOVA_PF_FAIL(prep.Code(), static_cast<u32>(s), seg.logicalPassId, error.commandByteOffset,
                                 kInvalidIndex32, error.resourceKind, error.resourceHandle, prep.GetError().message.Data());
@@ -3820,6 +4038,8 @@ void DeviceBase::CollectGarbage() noexcept {
     completed.value = m_completedValue;
     completed.epoch = m_epoch;
     (void)m_deferred.CollectCompleted(completed, &DeviceBase::DeferredDestroyThunk, this);
+    if (m_retiringHead.IsValid()) RetryTextureRetirements();
+    if (m_retiringKinds) RetryOwnedRetirements();
     (void)m_uploadRing.CollectCompleted(completed);
 }
 
@@ -3924,6 +4144,8 @@ Result<void> DeviceBase::ReconfigureSwapchain(SwapchainHandle swapchain, u32 wid
         return Result<void>::Failure(
                 MakeError(ErrorCode::InvalidState, "swapchain has an acquired image; present it before reconfigure"));
     }
+    const auto ready = PreflightSwapchainRetirement(*record, false);
+    if (ready.IsErr()) return ready;
     const Extent2D newExtent{width, height};
     const u32 imageCount = static_cast<u32>(record->textures.Size());
     Array<TextureHandle> newTextures;
@@ -3936,24 +4158,14 @@ Result<void> DeviceBase::ReconfigureSwapchain(SwapchainHandle swapchain, u32 wid
     for (size_t i = 0; i < record->views.Size(); ++i) {
         const Result<void> destroyed = DestroyTextureView(*record->views.TryGet(i));
         if (destroyed.IsErr()) {
-            for (size_t j = 0; j < newViews.Size(); ++j) {
-                (void)DestroyTextureView(newViews.Data()[j]);
-            }
-            for (size_t j = 0; j < newTextures.Size(); ++j) {
-                (void)DestroyTexture(newTextures.Data()[j]);
-            }
+            DiscardSwapchainImages(newTextures.AsSpan(), newViews.AsSpan());
             return destroyed;
         }
     }
     for (size_t i = 0; i < record->textures.Size(); ++i) {
         const Result<void> destroyed = DestroyTexture(*record->textures.TryGet(i));
         if (destroyed.IsErr()) {
-            for (size_t j = 0; j < newViews.Size(); ++j) {
-                (void)DestroyTextureView(newViews.Data()[j]);
-            }
-            for (size_t j = 0; j < newTextures.Size(); ++j) {
-                (void)DestroyTexture(newTextures.Data()[j]);
-            }
+            DiscardSwapchainImages(newTextures.AsSpan(), newViews.AsSpan());
             return destroyed;
         }
     }

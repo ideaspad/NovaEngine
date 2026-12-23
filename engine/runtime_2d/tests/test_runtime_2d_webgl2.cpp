@@ -227,6 +227,76 @@ bool CheckObservationFaults(WebGL2VerifySession& s) noexcept {
         SetFailTag(s, "dev_obs_stale_frame");
         return false;
     }
+    // A rejected ticket must not drain another request's valid pending readback.
+    const auto genuine = app.BeginDevGpuObservation(kW);
+    if (genuine.IsErr()) {
+        SetFailTag(s, "dev_obs_ticket_submit", genuine.Code());
+        return false;
+    }
+    auto wrongFrame = genuine.Value();
+    auto wrongDevice = genuine.Value();
+    ++wrongFrame.submittedFrameId;
+    ++wrongDevice.deviceEpoch;
+    if (app.CompleteDevGpuObservation(wrongFrame).Code() != ErrorCode::StaleLease ||
+        app.CompleteDevGpuObservation(wrongDevice).Code() != ErrorCode::StaleLease ||
+        app.CompleteDevGpuObservation(genuine.Value()).IsErr() || !unchanged()) {
+        SetFailTag(s, "dev_obs_ticket_consumed");
+        return false;
+    }
+    // A second read of this presentation needs a new task, never a new frame number.
+    const auto repeated = app.BeginDevGpuObservation(kW);
+    if (repeated.IsErr() || repeated.Value().requestId == genuine.Value().requestId ||
+        repeated.Value().submittedFrameId != genuine.Value().submittedFrameId ||
+        repeated.Value().submittedFrameId != app.PresentFrameId() ||
+        app.CompleteDevGpuObservation(genuine.Value()).IsOk()) {
+        SetFailTag(s, "dev_obs_repeat_ticket");
+        return false;
+    }
+    const auto copied = app.CompleteDevGpuObservation(repeated.Value());
+    if (copied.IsErr() || copied.Value().frameId != app.PresentFrameId() || !unchanged()) {
+        SetFailTag(s, "dev_obs_repeat_present");
+        return false;
+    }
+    // Reopening the adapter twice on the same presentation cannot revive the first ticket.
+    if (app.EnableDevObservation(UINT64_C(0xC2205612)).IsErr()) {
+        SetFailTag(s, "dev_obs_reopen_first");
+        return false;
+    }
+    const auto closed = app.BeginDevGpuObservation(kW);
+    app.DisableDevObservation();
+    if (closed.IsErr() || app.CompleteDevGpuObservation(closed.Value()).IsOk() ||
+        app.EnableDevObservation(UINT64_C(0xC2205612)).IsErr()) {
+        SetFailTag(s, "dev_obs_closed_ticket");
+        return false;
+    }
+    const auto reopened = app.BeginDevGpuObservation(kW);
+    if (reopened.IsErr() || reopened.Value().submittedFrameId != closed.Value().submittedFrameId ||
+        reopened.Value().requestId == closed.Value().requestId ||
+        app.CompleteDevGpuObservation(closed.Value()).Code() != ErrorCode::StaleLease) {
+        SetFailTag(s, "dev_obs_reopen_alias");
+        return false;
+    }
+    auto wrongOwner = reopened.Value();
+    auto wrongWorld = reopened.Value();
+    auto wrongEpoch = reopened.Value();
+    ++wrongOwner.sessionId;
+    ++wrongWorld.worldKey;
+    ++wrongEpoch.worldEpoch;
+    if (app.CompleteDevGpuObservation(wrongOwner).Code() != ErrorCode::StaleLease ||
+        app.CompleteDevGpuObservation(wrongWorld).Code() != ErrorCode::StaleLease ||
+        app.CompleteDevGpuObservation(wrongEpoch).Code() != ErrorCode::StaleLease) {
+        SetFailTag(s, "dev_obs_reopen_wrong_identity");
+        return false;
+    }
+    const auto matching = app.CompleteDevGpuObservation(reopened.Value());
+    if (matching.IsErr() || matching.Value().taskId != reopened.Value().requestId ||
+        matching.Value().sessionId != reopened.Value().sessionId ||
+        matching.Value().worldKey != reopened.Value().worldKey ||
+        matching.Value().worldEpoch != reopened.Value().worldEpoch ||
+        matching.Value().frameId != reopened.Value().submittedFrameId || !unchanged()) {
+        SetFailTag(s, "dev_obs_reopen_consumed");
+        return false;
+    }
     const auto prior = app.BeginDevGpuObservation(kW);
     if (prior.IsErr() || app.Restart().IsErr() || app.RenderFrame().IsErr() ||
         app.CompleteDevGpuObservation(prior.Value()).Code() != ErrorCode::StaleLease) {
@@ -632,6 +702,8 @@ int32_t nova_r2d_webgl2_step() {
             return 0;
         }
         if (obsFr.IsErr() || !obsFr.Value().valid || !obsFr.Value().gpuReadback || obsFr.Value().pngBytes == 0u ||
+            obsTk.Value().submittedFrameId != s.app->PresentFrameId() ||
+            obsFr.Value().frameId != s.app->PresentFrameId() ||
             s.app->Snapshot().simTick != tickBeforeProbe ||
             obsFr.Value().stateHash == 0u || obsFr.Value().runtimeWorldStateHash != hash ||
             obsFr.Value().worldKey != s.app->ActiveWorldKey() ||
@@ -714,6 +786,84 @@ int32_t nova_r2d_webgl2_step() {
         if (s.app->Snapshot().uiGlyphsRasterized == 0u ||
             s.app->ReadbackRGBA8({gFrameZh, kFrameBytes}).IsErr()) {
             SetFailTag(s, "px_glyph_reference");
+            return 0;
+        }
+        // Reading the earlier image after another simulation step must preserve its original identity.
+        const auto tick = s.app->Snapshot().simTick;
+        const auto hash = s.app->ComputeWorldStateHash();
+        if (s.app->EnableDevObservation(UINT64_C(0xC2205613)).IsErr()) {
+            SetFailTag(s, "dev_obs_delayed_enable");
+            return 0;
+        }
+        const uint64_t frozenFrame = s.app->PresentFrameId();
+        const auto delayed = s.app->BeginDevGpuObservation(kW);
+        if (delayed.IsErr() || s.app->StepFixedTicks(1u).IsErr() || s.app->Snapshot().simTick == tick) {
+            SetFailTag(s, "dev_obs_delayed_step");
+            return 0;
+        }
+        const auto frozen = s.app->CompleteDevGpuObservation(delayed.Value());
+        if (frozen.IsErr() || frozen.Value().frameId != frozenFrame ||
+            delayed.Value().submittedFrameId != frozenFrame ||
+            frozen.Value().simTick != tick || frozen.Value().stateHash != hash ||
+            frozen.Value().runtimeWorldStateHash != hash) {
+            SetFailTag(s, "dev_obs_frozen_identity");
+            return 0;
+        }
+        // A successful explicit step can itself present. Fail extraction on
+        // the next step so the new simulation really has no matching image.
+        const uint64_t renderedStep = s.app->Snapshot().simTick;
+        const uint64_t renderedFrame = s.app->PresentFrameId();
+        if (renderedFrame <= frozenFrame) {
+            SetFailTag(s, "dev_obs_delayed_present");
+            return 0;
+        }
+        s.app->SetExtractFaultForTest(true);
+        if (s.app->StepFixedTicks(1u).IsOk() || s.app->Snapshot().simTick != renderedStep + 1u ||
+            s.app->PresentFrameId() != renderedFrame ||
+            s.app->BeginDevGpuObservation(kW).Code() != ErrorCode::StaleLease) {
+            SetFailTag(s, "dev_obs_unpresented_step");
+            return 0;
+        }
+        s.app->ClearLastError();
+        s.app->SetPaused(true);
+        if (!s.app->IsPaused() || s.app->RenderFrame().IsErr()) {
+            SetFailTag(s, "dev_obs_paused_redraw");
+            return 0;
+        }
+        const auto paused = s.app->BeginDevGpuObservation(kW);
+        if (paused.IsErr() || paused.Value().submittedFrameId != s.app->PresentFrameId() ||
+            s.app->CompleteDevGpuObservation(paused.Value()).IsErr()) {
+            SetFailTag(s, "dev_obs_paused_baseline");
+            return 0;
+        }
+        // Only the private modal changes between these two observations.
+        const auto beforeModal = s.app->Snapshot().simTick;
+        const auto oldFrame = s.app->PresentFrameId();
+        const auto oldLayout = s.app->LastSubmittedUiLayout();
+        constexpr auto modal = "<rml><head><title>Pause</title></head>"
+                               "<body><button id=\"resume\">Resume</button></body></rml>";
+        if (!s.app->IsPaused() || !s.app->LastSubmissionToken().IsValid() ||
+            s.app->PushUiWindow("pause_modal", modal, UiLayerMode::Modal).IsErr() ||
+            s.app->Snapshot().simTick != beforeModal || s.app->PresentFrameId() != oldFrame ||
+            s.app->BeginDevGpuObservation(kW).Code() != ErrorCode::StaleLease) {
+            SetFailTag(s, "dev_obs_stale_modal");
+            return 0;
+        }
+        if (s.app->RenderFrame().IsErr() || s.app->LastSubmittedUiLayout().documentVersion == oldLayout.documentVersion) {
+            SetFailTag(s, "dev_obs_modal_redraw");
+            return 0;
+        }
+        const auto current = s.app->BeginDevGpuObservation(kW);
+        if (current.IsErr() || current.Value().submittedFrameId != s.app->PresentFrameId() ||
+            current.Value().submittedFrameId <= oldFrame ||
+            s.app->CompleteDevGpuObservation(current.Value()).IsErr() ||
+            s.app->Snapshot().simTick != beforeModal) {
+            SetFailTag(s, "dev_obs_modal_retry");
+            return 0;
+        }
+        s.app->SetPaused(false);
+        if (s.app->Restart().IsErr() || s.app->BeginDevGpuObservation(kW).Code() != ErrorCode::StaleLease) {
+            SetFailTag(s, "dev_obs_world_changed");
             return 0;
         }
         s.app->Shutdown();

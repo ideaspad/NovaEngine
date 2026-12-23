@@ -1,0 +1,962 @@
+#include <cstdio>
+
+#include "../../../engine/foundation/memory/ownership.hpp"
+#include "../../../engine/runtime_2d/presentation/spine/runtime_spine.hpp"
+#include "runtime_spine_fixture.hpp"
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+#include "../../../engine/runtime_2d/presentation/spine/runtime_spine_host.hpp"
+#include "ui_presentation_bridge.hpp"
+#endif
+
+namespace {
+using namespace nova;
+using namespace nova::runtime2d::internal;
+
+#define VERIFY(cond)                                                                                                   \
+    do {                                                                                                               \
+        if (!(cond)) {                                                                                                 \
+            std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #cond);                                                    \
+            return false;                                                                                              \
+        }                                                                                                              \
+    } while (false)
+
+// The test uses the real 4.2 runtime, NPAC parser, PresentationScene and
+// Graphics2D command stream. Only texture registration and device IDs are faked.
+struct Pages {
+    FixedArray<uint64_t, 8u> ids{};
+    uint32_t count = 0u;
+    uint32_t generation = 1u;
+    uint32_t failAfter = 8u;
+    bool lost = false;
+    bool conversionOk = true;
+
+    static Result<void> Upload(void* context, uint64_t id, uint32_t w, uint32_t h, asset::Bytes pixels) noexcept {
+        auto& p = *static_cast<Pages*>(context);
+        if (p.count >= p.failAfter)
+            return Error{ErrorCode::DeviceLost, {}, {}, 0u};
+        const bool dark = (p.count & 1u) != 0u;
+        p.conversionOk &= w == 256u && h == 256u && pixels.Size() == 256u * 256u * 4u &&
+                          pixels[0] == (dark ? 0u : 128u) && pixels[1] == 64u && pixels[3] == 128u;
+        p.ids[p.count++] = id;
+        return {};
+    }
+
+    static rhi::TextureHandle Resolve(const void* context, uint64_t id) noexcept {
+        const auto& p = *static_cast<const Pages*>(context);
+        if (!p.lost && id) {
+            for (uint32_t i = 0; i < p.count; ++i) {
+                if (p.ids[i] == id)
+                    return rhi::MakeHandle<rhi::TextureTag>(1u, i + 1u, p.generation);
+            }
+        }
+        return {};
+    }
+
+    static void Release(void* context, uint64_t id) noexcept {
+        auto& p = *static_cast<Pages*>(context);
+        for (uint32_t i = 0; i < p.count; ++i) {
+            if (p.ids[i] == id) {
+                p.ids[i] = p.ids[--p.count];
+                return;
+            }
+        }
+        p.conversionOk = false;
+    }
+};
+
+bool CheckEventText(AllocatorContext alloc) noexcept {
+    spine::SpineTrackEvent raw{};
+    VERIFY(!raw.eventNameTruncated && !raw.stringValueTruncated && !raw.eventNameLen && !raw.stringLen);
+    char limit[66]{};
+    for (size_t i = 0; i < 62u; ++i) limit[i] = 'x';
+    limit[62] = 'a';
+    const StringView exact(limit, 63u);
+    raw.AssignText(exact, exact);
+    VERIFY(!raw.eventNameTruncated && !raw.stringValueTruncated && raw.eventNameLen == 63u &&
+           raw.stringLen == 63u && !raw.eventNameBytes[63] && !raw.stringBytes[63]);
+    memcpy(limit + 62u, "音", 3u);
+    const StringView tooLong(limit, 65u);
+    raw.AssignText(tooLong, "stone_fx");
+    VERIFY(raw.eventNameTruncated && !raw.eventNameLen && !raw.eventNameBytes[0] &&
+           !raw.stringValueTruncated && raw.stringLen == 8u);
+    raw.AssignText("footstep", tooLong);
+    VERIFY(!raw.eventNameTruncated && raw.eventNameLen == 8u && raw.stringValueTruncated &&
+           raw.stringLen == 62u && !raw.stringBytes[62]);
+    raw.AssignText({}, {});
+    VERIFY(!raw.eventNameTruncated && !raw.stringValueTruncated && !raw.eventNameLen && !raw.stringLen);
+#if NOVA_SPINE_VENDOR_RUNTIME
+    // The original fixture has identical name and string. Change only the payload.
+    uint8_t data[4096]{};
+    auto built = spine::BuildCanonicalSpine42Spn1({data, sizeof(data)});
+    VERIFY(built.IsOk());
+    constexpr char key[] = "\"string\":\"footstep\"";
+    unsigned matches = 0u;
+    for (size_t i = 0; i + sizeof(key) - 1u <= built.Value(); ++i) {
+        if (memcmp(data + i, key, sizeof(key) - 1u) == 0) {
+            memcpy(data + i + sizeof("\"string\":\"") - 1u, "stone_fx", 8u);
+            ++matches;
+        }
+    }
+    VERIFY(matches == 1u);
+    spine::SpinePrivateBridge vendor;
+    VERIFY(vendor.Initialize(alloc).IsOk());
+    spine_2d::P03SpinePrivateAdapter adapter(&vendor);
+    spine_2d::SpineBridge2D bridge;
+    VERIFY(bridge.Initialize(alloc, &adapter).IsOk());
+    const spine::Spn1DeclaredDependency deps[] = {{0x21u, 1u}, {0x22u, 1u}};
+    const rhi::TextureHandle pages[] = {rhi::MakeHandle<rhi::TextureTag>(1u, 1u, 1u),
+                                        rhi::MakeHandle<rhi::TextureTag>(1u, 2u, 1u)};
+    spine_2d::SpineAssetLoadRequest load{};
+    load.assetGuid = 0x23u;
+    load.spn1Bytes = {data, built.Value()};
+    load.declaredDependencies = {deps, 2u};
+    load.pageTextures = {pages, 2u};
+    VERIFY(bridge.LoadAsset(load).IsOk());
+    spine_2d::SpineInstanceCreateDesc desc{};
+    desc.worldKey = 1u;
+    desc.assetGuid = load.assetGuid;
+    desc.creationOrder = 1u;
+    auto instance = bridge.CreateInstance(desc);
+    VERIFY(instance.IsOk());
+    const auto id = instance.Value();
+    VERIFY(bridge.SetAnimation(id, 0u, 4u, true, 0.0f).IsOk());
+    VERIFY(bridge.AdvanceInstance(id, 1u, 0.11f).IsOk());
+    VERIFY(bridge.AdvanceInstance(id, 2u, 0.11f).IsOk());
+    auto events = bridge.PendingEvents(id);
+    VERIFY(events.Size() == 2u && events[0].kind == spine_2d::SpineEventKind::Start);
+    const auto& event = events[1];
+    VERIFY(event.kind == spine_2d::SpineEventKind::UserEvent && event.eventName.Equals("footstep") &&
+           event.stringValue.Equals("stone_fx") && !event.eventNameTruncated && !event.stringValueTruncated);
+    VERIFY(bridge.DestroyInstance(id).IsOk());
+    bridge.Shutdown();
+    vendor.Shutdown();
+#else
+    (void)alloc;
+#endif
+    return true;
+}
+
+
+#if NOVA_SPINE_VENDOR_RUNTIME
+// The fallback hand is small and uses page 0. The second skin adds its own
+// weapon slot, and replaces the hand by a wider attachment on page 1.
+
+// "clip" has the canonical key 10. A non-canonical tenth slot also maps to 10.
+// Other slot keys on the same skeleton remain valid.
+bool CheckAmbiguousSlots(AllocatorContext alloc, spine_2d::SpineBridge2D& bridge, spine::Spn1BuildSpec spec,
+                         spine_2d::SpineAssetLoadRequest load) noexcept {
+    using namespace nova::spine_2d;
+    static constexpr char json[] = R"json({
+        "skeleton":{"spine":"4.2.43"},
+        "bones":[{"name":"root"},{"name":"spacer","parent":"root","x":7},{"name":"hand","parent":"root","x":92}],
+        "slots":[{"name":"clip","bone":"root"},{"name":"blade","bone":"root"},
+                 {"name":"hand","bone":"root","attachment":"hand_att"},
+                 {"name":"four","bone":"root"},{"name":"five","bone":"root"},
+                 {"name":"six","bone":"root"},{"name":"seven","bone":"root"},
+                 {"name":"eight","bone":"root"},{"name":"nine","bone":"root"},
+                 {"name":"ten","bone":"root"}],
+        "skins":[{"name":"default","attachments":{
+            "hand":{"hand_att":{"path":"hand_att","width":8,"height":8}}}}],
+        "animations":{"idle":{}}
+    })json";
+    spec.skeletonBytes = {reinterpret_cast<const uint8_t*>(json), sizeof(json) - 1u};
+    spec.capacity = {3u, 10u, 64u, 192u, 8u, 512u, 1024u, 16u};
+    spec.requiredCapabilities = 0u;
+    Array<uint8_t> data(alloc);
+    VERIFY(data.Reserve(4096u));
+    for (uint32_t i = 0; i < 4096u; ++i)
+        VERIFY(data.TryPushBack(0u));
+    const auto built = spine::EncodeSpn1Payload(spec, data.AsSpan());
+    VERIFY(built.IsOk());
+    load.assetGuid = 0x24u;
+    load.spn1Bytes = {data.Data(), built.Value()};
+    VERIFY(bridge.LoadAsset(load).IsOk());
+    SpineInstanceCreateDesc desc{};
+    desc.worldKey = 1u;
+    desc.assetGuid = load.assetGuid;
+    desc.creationOrder = 3u;
+    const auto actor = bridge.CreateInstance(desc);
+    VERIFY(actor.IsOk());
+    const auto handle = actor.Value();
+    // The second bone's fallback key and the named hand both map to 2.
+    SpineAttachmentBinding socket{};
+    socket.bindingId = 31u;
+    socket.boneKey = 2u;
+    VERIFY(bridge.BindBoneAttachment(handle, socket).Code() == ErrorCode::NotFound);
+    socket.boneKey = 1u;
+    VERIFY(bridge.BindBoneAttachment(handle, socket).IsOk());
+    VERIFY(bridge.HasSlotKey(handle, 2u) && bridge.HasSlotKey(handle, 30u));
+    VERIFY(!bridge.HasSlotKey(handle, 1u) && !bridge.HasSlotKey(handle, 999u));
+    SpineSlotInterleaveBinding marker{};
+    marker.bindingId = 1u;
+    marker.slotKey = 10u;
+    marker.side = SpineSlotSide::BeforeSlot;
+    const auto ambiguous = bridge.BindSlotInterleave(handle, marker);
+    SpineViewportDrawList view(alloc);
+    SpineViewportExtractParams params{};
+    if (ambiguous.IsOk()) {
+        VERIFY(bridge.AdvanceInstance(handle, 1u, 0.01f).IsOk());
+        VERIFY(bridge.ExtractForViewport(handle, params, view).IsOk());
+        uint32_t matched = 0u;
+        for (const auto& entry : view.orderedCommands.AsSpan()) {
+            if (entry.kind == SpineOrderedEntryKind::InterleaveMarker && entry.slotKey == 10u)
+                ++matched;
+        }
+        std::fprintf(stderr, "ambiguous slot 10 admitted, one binding produced %u markers\n", matched);
+    }
+    VERIFY(!bridge.HasSlotKey(handle, 10u));
+    VERIFY(ambiguous.Code() == ErrorCode::NotFound && !bridge.HasSlotInterleave(handle, 10u));
+    marker.slotKey = 30u;
+    marker.side = SpineSlotSide::AfterSlot;
+    VERIFY(bridge.BindSlotInterleave(handle, marker).IsOk());
+    marker.side = SpineSlotSide::BeforeSlot;
+    marker.bindingId = 2u;
+    marker.sourceOrder = SpineStableSourceKey{8u, 3u, 0u};
+    VERIFY(bridge.BindSlotInterleave(handle, marker).IsOk());
+    marker.bindingId = 3u;
+    marker.followSlotVisibility = true;
+    marker.sourceOrder = SpineStableSourceKey{8u, 2u, 0u};
+    VERIFY(bridge.BindSlotInterleave(handle, marker).IsOk());
+    VERIFY(bridge.AdvanceInstance(handle, 1u, 0.01f).IsOk());
+    VERIFY(bridge.ExtractForViewport(handle, params, view).IsOk());
+    const auto& ordered = view.orderedCommands;
+    VERIFY(bridge.EvaluateBoneAttachment(handle, 31u, Transform2D::Identity(), 1u).IsOk());
+    VERIFY(ordered.Size() == 4u && ordered[0].interleaveBindingId == 3u && ordered[1].interleaveBindingId == 2u);
+    VERIFY(ordered[2].kind == SpineOrderedEntryKind::MeshSegment && ordered[2].slotKey == 30u);
+    VERIFY(ordered[3].interleaveBindingId == 1u);
+    VERIFY(bridge.SetSlotVisible(handle, 30u, false).IsOk());
+    VERIFY(bridge.AdvanceInstance(handle, 2u, 0.01f).IsOk());
+    VERIFY(bridge.ExtractForViewport(handle, params, view).IsOk());
+    VERIFY(ordered.Size() == 2u && ordered[0].interleaveBindingId == 2u && ordered[1].interleaveBindingId == 1u);
+    VERIFY(ordered[0].visible && ordered[1].visible);
+    VERIFY(bridge.DestroyInstance(handle).IsOk());
+    VERIFY(!bridge.HasSlotInterleave(handle, 30u) && !bridge.HasSlotKey(handle, 30u));
+    std::puts("PASS ambiguous key rejected, order 3/2/mesh/1, hidden order 2/1");
+    return true;
+}
+
+// The external marker has no geometry; the weapon mesh belongs to the skeleton.
+bool CheckOutfitAndViews(AllocatorContext alloc) noexcept {
+    using namespace nova::spine_2d;
+    static constexpr char json[] = R"json({
+        "skeleton":{"spine":"4.2.43"},
+        "bones":[{"name":"root"},{"name":"hand","parent":"root","x":16,"y":4}],
+        "slots":[{"name":"body","bone":"root","attachment":"body_seq"},
+                 {"name":"blade","bone":"hand","attachment":"blade_gold"},
+                 {"name":"hand","bone":"hand","attachment":"hand_att"}],
+        "skins":[
+            {"name":"default","attachments":{
+                "body":{"body_seq":{"path":"body_seq","width":20,"height":20,
+                         "sequence":{"count":2,"start":0,"digits":1}}},
+                "hand":{"hand_att":{"path":"hand_att","width":8,"height":8}}}},
+            {"name":"base","attachments":{}},
+            {"name":"armor.red","attachments":{
+                "blade":{"blade_gold":{"path":"blade_gold","width":32,"height":4}},
+                "hand":{"hand_att":{"path":"body_seq1","width":16,"height":12}}}}
+        ],
+        "events":{"step":{"int":1}},
+        "animations":{"sequence_cycle":{
+            "bones":{"root":{"translate":[{"time":0},{"time":0.4}]}},
+            "attachments":{"default":{"body":{"body_seq":{
+                "sequence":[{"time":0,"mode":"loop","index":0,"delay":0.2}]}}}},
+            "drawOrder":[{"time":0.2,"offsets":[{"slot":"body","offset":2}]}],
+            "events":[{"time":0.2,"name":"step"}]
+        }}
+    })json";
+    spine::Spn1PageEntry pages[2]{};
+    for (uint32_t i = 0; i < 2u; ++i) {
+        pages[i].textureGuid = 0x21u + i;
+        pages[i].width = pages[i].height = 256u;
+        pages[i].srcEncoding = spine::Spn1ColorEncoding::Straight;
+        pages[i].uploadEncoding = spine::Spn1ColorEncoding::Premultiplied;
+        pages[i].filter = spine::Spn1FilterMode::Linear;
+        pages[i].wrapU = pages[i].wrapV = spine::Spn1WrapMode::Clamp;
+    }
+    spine::Spn1BuildSpec spec{};
+    spec.format = spine::Spn1Format::Json;
+    spec.exportMajor = 4u;
+    spec.exportMinor = 2u;
+    spec.exportPatch = 43u;
+    spec.scale = 1.0f;
+    spec.requiredCapabilities = spine::kSpn1CapSequence;
+    spec.skeletonBytes = {reinterpret_cast<const uint8_t*>(json), sizeof(json) - 1u};
+    spec.atlasBytes = {reinterpret_cast<const uint8_t*>(spine::kCanonicalSpine42AtlasText),
+                       sizeof(spine::kCanonicalSpine42AtlasText) - 1u};
+    spec.pages = {pages, 2u};
+    spec.capacity = {2u, 3u, 64u, 192u, 8u, 512u, 1024u, 16u};
+    Array<uint8_t> data(alloc);
+    VERIFY(data.Reserve(4096u));
+    for (uint32_t i = 0; i < 4096u; ++i)
+        VERIFY(data.TryPushBack(0u));
+    const auto built = spine::EncodeSpn1Payload(spec, data.AsSpan());
+    VERIFY(built.IsOk());
+    spine::SpinePrivateBridge vendor;
+    VERIFY(vendor.Initialize(alloc).IsOk());
+    P03SpinePrivateAdapter adapter(&vendor);
+    SpineBridge2D bridge;
+    VERIFY(bridge.Initialize(alloc, &adapter).IsOk());
+    const spine::Spn1DeclaredDependency deps[] = {{0x21u, 1u}, {0x22u, 1u}};
+    const rhi::TextureHandle textures[] = {rhi::MakeHandle<rhi::TextureTag>(1u, 1u, 1u),
+                                           rhi::MakeHandle<rhi::TextureTag>(1u, 2u, 1u)};
+    SpineAssetLoadRequest load{};
+    load.assetGuid = 0x23u;
+    load.spn1Bytes = {data.Data(), built.Value()};
+    load.declaredDependencies = {deps, 2u};
+    load.pageTextures = {textures, 2u};
+    VERIFY(bridge.LoadAsset(load).IsOk());
+    SpineInstanceCreateDesc desc{};
+    desc.worldKey = 1u;
+    desc.assetGuid = load.assetGuid;
+    desc.creationOrder = 1u;
+    const auto first = bridge.CreateInstance(desc);
+    desc.creationOrder = 2u;
+    const auto second = bridge.CreateInstance(desc);
+    VERIFY(first.IsOk() && second.IsOk());
+    const auto hero = first.Value();
+    const auto peer = second.Value();
+    VERIFY(bridge.SetAnimation(hero, 0u, 4u, true, 0.0f).IsOk());
+    VERIFY(bridge.SetAnimation(peer, 0u, 4u, true, 0.0f).IsOk());
+    SpineSlotInterleaveBinding marker{};
+    marker.bindingId = 99u;
+    marker.slotKey = 30u;
+    marker.side = SpineSlotSide::BeforeSlot;
+    marker.externalPayloadTag = 0x1234u;
+    VERIFY(bridge.BindSlotInterleave(hero, marker).IsOk());
+    const uint32_t base = 1u, armor = 2u, missing = 99u;
+    VERIFY(bridge.ApplyOutfit(hero, {&base, 1u}, {}).IsOk());
+    VERIFY(bridge.AdvanceInstance(hero, 1u, 0.05f).IsOk());
+    SpineViewportDrawList front(alloc), mirror(alloc);
+    SpineViewportExtractParams mainView{};
+    mainView.viewportId = 1u;
+    mainView.hostToTarget = Transform2D::Translation(Vec2(100.0f, 80.0f));
+    auto secondView = mainView;
+    secondView.viewportId = 2u;
+    secondView.hostToTarget = Transform2D(-1.0f, 0.0f, 300.0f, 0.0f, 1.0f, 80.0f);
+    const auto checkMesh = [&](uint32_t order, uint32_t key, uint64_t texture, float width) noexcept -> bool {
+        VERIFY(order < front.orderedCommands.Size());
+        const auto& c = front.orderedCommands[order];
+        VERIFY(c.visible && c.kind == SpineOrderedEntryKind::MeshSegment && c.slotKey == key);
+        VERIFY(c.meshChunkIndex < front.meshChunks.Size());
+        const auto& chunk = front.meshChunks[c.meshChunkIndex];
+        VERIFY(chunk.pageTextureGuid == texture && chunk.vertexCount == 4u && chunk.indexCount == 6u);
+        VERIFY(chunk.firstVertex + chunk.vertexCount <= front.vertices.Size());
+        float minX = front.vertices[chunk.firstVertex].x, maxX = minX;
+        for (uint32_t i = 1u; i < chunk.vertexCount; ++i) {
+            const float x = front.vertices[chunk.firstVertex + i].x;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+        }
+        VERIFY(fabsf(maxX - minX - width) < 0.001f);
+        return true;
+    };
+    VERIFY(bridge.ExtractForViewport(hero, mainView, front).IsOk());
+    VERIFY(front.meshChunks.Size() == 2u && checkMesh(2u, 30u, 0x21u, 8.0f));
+    VERIFY(bridge.ApplyOutfit(hero, {&armor, 1u}, {}).IsOk());
+    VERIFY(bridge.ApplyOutfit(hero, {&missing, 1u}, {}).IsErr());
+    VERIFY(bridge.AdvanceInstance(hero, 2u, 0.05f).IsOk());
+    VERIFY(bridge.ExtractForViewport(hero, mainView, front).IsOk());
+    VERIFY(front.meshChunks.Size() == 3u && front.orderedCommands.Size() == 4u);
+    VERIFY(checkMesh(0u, 20u, 0x21u, 20.0f));
+    VERIFY(checkMesh(1u, 2u, 0x21u, 32.0f));
+    VERIFY(checkMesh(3u, 30u, 0x22u, 16.0f));
+    VERIFY(bridge.AdvanceInstance(peer, 1u, 0.05f).IsOk());
+    VERIFY(bridge.AdvanceInstance(hero, 3u, 0.15f).IsOk());
+    const auto poses = bridge.QueryDiagnostics().totalPoseEvaluations;
+    VERIFY(bridge.ExtractForViewport(hero, mainView, front).IsOk());
+    VERIFY(bridge.ExtractForViewport(hero, secondView, mirror).IsOk());
+    VERIFY(front.viewportId == 1u && mirror.viewportId == 2u);
+    VERIFY(front.sourceAdvanceSeq == 3u && mirror.sourceAdvanceSeq == front.sourceAdvanceSeq);
+    VERIFY(front.sourcePoseVersion == mirror.sourcePoseVersion && !front.windingFlipped && mirror.windingFlipped);
+    VERIFY(front.orderedCommands.Size() == 4u && mirror.orderedCommands.Size() == 4u);
+    VERIFY(front.meshChunks.Size() == 3u && mirror.meshChunks.Size() == 3u);
+    for (size_t i = 0; i < front.orderedCommands.Size(); ++i) {
+        const auto& a = front.orderedCommands[i];
+        const auto& b = mirror.orderedCommands[i];
+        VERIFY(a.slotKey == b.slotKey && a.kind == b.kind && a.visible == b.visible);
+        if (a.kind == SpineOrderedEntryKind::MeshSegment) {
+            VERIFY(a.meshChunkIndex == b.meshChunkIndex && a.meshChunkIndex < front.meshChunks.Size());
+            VERIFY(front.meshChunks[a.meshChunkIndex].pageTextureGuid == mirror.meshChunks[b.meshChunkIndex].pageTextureGuid);
+        } else {
+            VERIFY(a.externalPayloadTag == b.externalPayloadTag && a.interleaveBindingId == b.interleaveBindingId);
+        }
+    }
+    VERIFY(checkMesh(0u, 2u, 0x21u, 32.0f));
+    VERIFY(checkMesh(2u, 30u, 0x22u, 16.0f));
+    VERIFY(checkMesh(3u, 20u, 0x22u, 20.0f));
+    const auto& split = front.orderedCommands[1];
+    VERIFY(split.kind == SpineOrderedEntryKind::InterleaveMarker && split.externalPayloadTag == 0x1234u &&
+           split.slotKey == 30u && split.side == SpineSlotSide::BeforeSlot && split.interleaveBindingId == 99u);
+    VERIFY(front.vertices.Size() == mirror.vertices.Size() && front.indices.Size() == mirror.indices.Size());
+    for (size_t i = 0u; i < front.vertices.Size(); ++i) {
+        const auto& a = front.vertices[i];
+        const auto& b = mirror.vertices[i];
+        VERIFY(fabsf(a.x + b.x - 400.0f) < 0.001f && fabsf(a.y - b.y) < 0.001f);
+        VERIFY(a.u == b.u && a.v == b.v && a.colorRGBA == b.colorRGBA);
+    }
+    VERIFY(front.indices.Size() == 18u);
+    for (size_t i = 0u; i < front.indices.Size(); i += 3u) {
+        VERIFY(front.indices[i] == mirror.indices[i] && front.indices[i + 1u] == mirror.indices[i + 2u] &&
+               front.indices[i + 2u] == mirror.indices[i + 1u]);
+    }
+    VERIFY(bridge.QueryDiagnostics().totalPoseEvaluations == poses);
+    const auto events = bridge.PendingEvents(hero);
+    VERIFY(events.Size() == 2u && events[1].eventName.Equals("step"));
+    VERIFY(bridge.ExtractForViewport(peer, mainView, front).IsOk());
+    VERIFY(front.meshChunks.Size() == 2u && checkMesh(0u, 20u, 0x21u, 20.0f) && checkMesh(1u, 30u, 0x21u, 8.0f));
+    VERIFY(bridge.ApplyOutfit(hero, {&base, 1u}, {}).IsOk());
+    VERIFY(bridge.AdvanceInstance(hero, 4u, 0.01f).IsOk());
+    VERIFY(bridge.ExtractForViewport(hero, mainView, front).IsOk());
+    VERIFY(front.meshChunks.Size() == 2u && checkMesh(1u, 30u, 0x21u, 8.0f));
+    // Reset repeatedly while wearing the second skin. The next sample must
+    // restore the default attachment and remove the skin-only weapon.
+    for (uint64_t i = 0u; i < 16u; ++i) {
+        const uint64_t seq = 5u + i * 2u;
+        VERIFY(bridge.ApplyOutfit(hero, {&armor, 1u}, {}).IsOk());
+        VERIFY(bridge.AdvanceInstance(hero, seq, 0.01f).IsOk());
+        VERIFY(bridge.ExtractForViewport(hero, mainView, front).IsOk());
+        VERIFY(front.meshChunks.Size() == 3u);
+        VERIFY(bridge.FullReset(hero).IsOk());
+        VERIFY(bridge.PendingEvents(hero).IsEmpty());
+        VERIFY(bridge.SetAnimation(hero, 0u, 4u, true, 0.0f).IsOk());
+        VERIFY(bridge.AdvanceInstance(hero, seq + 1u, 0.01f).IsOk());
+        VERIFY(bridge.ExtractForViewport(hero, mainView, front).IsOk());
+        VERIFY(front.meshChunks.Size() == 2u && checkMesh(0u, 20u, 0x21u, 20.0f));
+        VERIFY(checkMesh(2u, 30u, 0x21u, 8.0f));
+        const auto restarted = bridge.PendingEvents(hero);
+        VERIFY(restarted.Size() == 1u && restarted[0].kind == SpineEventKind::Start);
+    }
+    std::puts("PASS official Spine equipped FullReset and replay x16");
+    // Two old actors, a new asset, then a reload reusing the original numeric version.
+    const rhi::TextureHandle replacement[] = {rhi::MakeHandle<rhi::TextureTag>(1u, 3u, 1u),
+                                              rhi::MakeHandle<rhi::TextureTag>(1u, 4u, 1u)};
+    auto reload = load;
+    reload.assetVersion = 2u;
+    reload.unitsToPixels = 2.0f;
+    reload.pageTextures = {replacement, 2u};
+    VERIFY(bridge.ReloadAsset(reload).IsOk());
+    desc.creationOrder = 3u;
+    const auto newer = bridge.CreateInstance(desc);
+    VERIFY(newer.IsOk());
+    VERIFY(bridge.SetAnimation(newer.Value(), 0u, 4u, true, 0.0f).IsOk());
+    const auto checkRevision = [&](SpineInstanceHandle actor, uint64_t seq, uint32_t version, float scale,
+                                   rhi::TextureHandle page) noexcept -> bool {
+        VERIFY(bridge.AdvanceInstance(actor, seq, 0.01f).IsOk());
+        VERIFY(bridge.ExtractForViewport(actor, mainView, front).IsOk());
+        VERIFY(front.sourceAssetVersion == version && front.meshChunks.Size() == 2u);
+        VERIFY(front.meshChunks[0].textureHandle == page && front.meshChunks[1].textureHandle == page);
+        VERIFY(checkMesh(0u, 20u, 0x21u, 20.0f * scale));
+        SpineAttachmentBinding socket{};
+        socket.bindingId = static_cast<uint32_t>(seq);
+        socket.boneKey = 2u;
+        VERIFY(bridge.BindBoneAttachment(actor, socket).IsOk());
+        const auto hand = bridge.EvaluateBoneAttachment(actor, socket.bindingId, Transform2D::Identity(), 1u);
+        VERIFY(hand.IsOk());
+        const auto point = hand.Value().Apply(Vec2(0.0f, 0.0f));
+        VERIFY(fabsf(point.x - 16.0f * scale) < 0.001f && fabsf(point.y + 4.0f * scale) < 0.001f);
+        return true;
+    };
+    VERIFY(checkRevision(hero, 37u, 1u, 1.0f, textures[0]));
+    VERIFY(checkRevision(newer.Value(), 1u, 2u, 2.0f, replacement[0]));
+    const rhi::TextureHandle reused[] = {rhi::MakeHandle<rhi::TextureTag>(1u, 5u, 1u),
+                                         rhi::MakeHandle<rhi::TextureTag>(1u, 6u, 1u)};
+    reload.assetVersion = 1u;
+    reload.unitsToPixels = 3.0f;
+    reload.pageTextures = {reused, 2u};
+    VERIFY(bridge.ReloadAsset(reload).IsOk());
+    desc.creationOrder = 4u;
+    const auto latest = bridge.CreateInstance(desc);
+    VERIFY(latest.IsOk());
+    VERIFY(bridge.SetAnimation(latest.Value(), 0u, 4u, true, 0.0f).IsOk());
+    VERIFY(checkRevision(latest.Value(), 1u, 1u, 3.0f, reused[0]));
+    VERIFY(checkRevision(hero, 38u, 1u, 1.0f, textures[0]));
+    VERIFY(bridge.DestroyInstance(latest.Value()).IsOk());
+    VERIFY(bridge.DestroyInstance(hero).IsOk());
+    VERIFY(bridge.DestroyInstance(peer).IsOk());
+    VERIFY(checkRevision(newer.Value(), 2u, 2u, 2.0f, replacement[0]));
+    VERIFY(bridge.DestroyInstance(newer.Value()).IsOk());
+    VERIFY(bridge.UnloadAsset(load.assetGuid).IsOk());
+    VERIFY(bridge.QueryDiagnostics().activePageLeaseCount == 0u);
+    std::puts("PASS official Spine live reload 1/2/1, three scales and page generations");
+    VERIFY(CheckAmbiguousSlots(alloc, bridge, spec, load));
+    bridge.Shutdown();
+    vendor.Shutdown();
+    std::puts("PASS official Spine outfit 8/16/8, blade 32, animated draw order, external marker, two views");
+    return true;
+}
+#endif
+
+struct SlotWeapon {
+    EntityRef owner{};
+    rhi::TextureHandle texture = rhi::MakeHandle<rhi::TextureTag>(1u, 55u, 2u);
+    uint32_t calls = 0u;
+    uint32_t part = 0u;
+    uint16_t viewport = 0u;
+    uint16_t canvas = 0u;
+    float opacity = 0.0f;
+    float xScale = 0.0f;
+    bool reject = false;
+    bool miscount = false;
+
+    static Result<uint32_t> Emit(void* context, EntityRef host, uint32_t key, render::Graphics2D& graphics,
+                                 const spine_2d::SpineViewportExtractParams& vp, uint32_t first) noexcept {
+        auto& weapon = *static_cast<SlotWeapon*>(context);
+        if (host != weapon.owner || key != 30u)
+            return Error{ErrorCode::NotFound, {}, {}, 0u};
+        ++weapon.calls;
+        weapon.part = first;
+        weapon.viewport = vp.viewportId;
+        weapon.canvas = vp.canvasId;
+        weapon.opacity = vp.parentOpacity;
+        weapon.xScale = vp.hostToTarget.m00;
+        render::DrawSubmitOptions opt{};
+        opt.pipeline = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 3u, 1u);
+        opt.sampler = rhi::MakeHandle<rhi::SamplerTag>(1u, 1u, 1u);
+        opt.sortingLayer = vp.sortingLayer;
+        opt.zIndex = vp.orderInLayer;
+        opt.groupOrder = opt.sortingGroupId = vp.sortingGroupId;
+        opt.partOrder = first;
+        const Rect2 uv{Vec2(), Vec2(1.0f, 1.0f)};
+        const Rect2 dst{vp.hostToTarget.Apply(Vec2(20.0f, -10.0f)), Vec2(4.0f, 8.0f)};
+        auto sent = graphics.DrawImage(weapon.texture, uv, dst, 0.0f, 0.0f, 0xffffffffu, opt);
+        if (sent.IsErr())
+            return sent.GetError();
+        if (weapon.reject)
+            return Error{ErrorCode::OutOfCapacity, {}, {}, 0u};
+        return weapon.miscount ? 0u : 1u;
+    }
+};
+
+bool Run(AllocatorContext alloc) noexcept {
+    VERIFY(CheckEventText(alloc));
+#if NOVA_SPINE_VENDOR_RUNTIME
+    VERIFY(CheckOutfitAndViews(alloc));
+#endif
+    Array<uint8_t> npac(alloc);
+    Array<uint8_t> payload(alloc);
+    VERIFY(runtime_spine_fixture::Build(alloc, npac, payload));
+    auto catalog = asset::PresentationCatalog::Parse(alloc, npac.AsSpan(), true, payload.Size());
+    VERIFY(catalog.IsOk());
+    asset::PresentationCatalogMount mount(alloc, 1u, PackWorld(1u, 1u));
+    const asset::PresentationCatalog::RootRequest heroRoot{0x23u, 0u};
+    const Span<const asset::PresentationCatalog::RootRequest> roots(&heroRoot, 1u);
+    VERIFY(mount.PrepareCandidate(npac.AsSpan(), payload.AsSpan(), roots).Code() == ErrorCode::UnsupportedPlatform);
+    asset::CatalogValidationHooks hooks{};
+    hooks.spineValidator.validate = [](void*, uint16_t version, asset::Bytes body, asset::CatalogDiagnostic*) {
+        return RuntimeSpine::Validate(nullptr, version, body);
+    };
+    VERIFY(mount.PrepareCandidate(npac.AsSpan(), payload.AsSpan(), roots, hooks).IsOk());
+    VERIFY(mount.CommitCandidate().IsOk());
+    Pages pages{};
+    const SpinePageStore store{&pages, &Pages::Upload, &Pages::Resolve, &Pages::Release};
+    {
+        RuntimeSpine candidate(alloc);
+        pages.failAfter = 2u;
+        const auto attempted = candidate.Mount(catalog.Value(), payload.AsSpan(), store, 1u, 1u);
+#if NOVA_SPINE_VENDOR_RUNTIME
+        VERIFY(RuntimeSpine::OfficialAvailable());
+        VERIFY(attempted.Code() == ErrorCode::DeviceLost && pages.count == 2u);
+#else
+        VERIFY(!RuntimeSpine::OfficialAvailable());
+        VERIFY(attempted.Code() == ErrorCode::UnsupportedPlatform && pages.count == 0u);
+        return true;
+#endif
+    }
+    VERIFY(pages.count == 0u);
+    pages.failAfter = 8u;
+    {
+        RuntimeSpine live(alloc);
+        const auto mounted = live.Mount(catalog.Value(), payload.AsSpan(), store, 1u, 1u);
+        if (mounted.IsErr())
+            std::fprintf(stderr, "mount code %u\n", static_cast<unsigned>(mounted.Code()));
+        VERIFY(mounted.IsOk());
+        VERIFY(pages.count == 4u && pages.conversionOk);
+        {
+            RuntimeSpine rejected(alloc);
+            pages.failAfter = 6u;
+            VERIFY(rejected.Mount(catalog.Value(), payload.AsSpan(), store, 1u, 2u).Code() == ErrorCode::DeviceLost);
+        }
+        VERIFY(pages.count == 4u);
+        pages.failAfter = 8u;
+        scene::ComponentRegistry registry(alloc);
+        auto sceneOwner = MakeUnique<scene::PresentationScene>(alloc, PackWorld(1u, 1u), 8u, registry, alloc);
+        VERIFY(sceneOwner);
+        auto& world = *sceneOwner;
+        VERIFY(world.Initialize().IsOk());
+        const EntityUUID uuid{1u, 2u};
+        const auto hero = world.SpawnEntity(uuid, Transform2D::Identity());
+        VERIFY(hero.IsOk());
+        SpineActionRequest cmd{};
+        cmd.entity = hero.Value();
+        cmd.uuid = uuid;
+        cmd.assetGuid = 0x23u;
+        cmd.key = UINT64_C(0x100000001);
+        VERIFY(live.Execute(world, cmd).Code() == ErrorCode::InvalidArgument);
+        cmd.key = 99u;
+        VERIFY(live.Execute(world, cmd).IsErr());
+        VERIFY(!live.HasActor(hero.Value()));
+        cmd.action = SpineAction::Socket;
+        cmd.key = 999u;
+        VERIFY(live.Execute(world, cmd).Code() == ErrorCode::NotFound);
+        VERIFY(!live.HasActor(hero.Value()));
+        cmd.action = SpineAction::Play;
+        cmd.key = 4u;
+        cmd.loop = true;
+        VERIFY(live.Execute(world, cmd).IsOk());
+        VERIFY(live.HasActor(hero.Value()) && live.Snapshot(hero.Value()) == nullptr);
+        VERIFY(live.AwaitingFirstPose(world, hero.Value()));
+        VERIFY(!live.HasActor({PackWorld(1u, 2u), hero.Value().local}));
+        cmd.action = SpineAction::Skin;
+        cmd.key = 1u;
+        VERIFY(live.Execute(world, cmd).IsOk());
+        cmd.key = 99u;
+        VERIFY(live.Execute(world, cmd).IsErr());
+        cmd.action = SpineAction::Socket;
+        const uint64_t beforeMissing = live.PoseEvaluations();
+        for (uint32_t i = 0; i < spine_2d::kMaxBoneAttachments; ++i) {
+            cmd.key = 1000u + i;
+            VERIFY(live.Execute(world, cmd).Code() == ErrorCode::NotFound);
+        }
+        VERIFY(live.PoseEvaluations() == beforeMissing && live.AwaitingFirstPose(world, hero.Value()));
+        cmd.key = 2u;
+        VERIFY(live.Execute(world, cmd).IsOk());
+        VERIFY(live.Execute(world, cmd).Code() == ErrorCode::DuplicateKey);
+        cmd.action = SpineAction::Split;
+        cmd.key = 999u;
+        VERIFY(live.Execute(world, cmd).Code() == ErrorCode::NotFound);
+        VERIFY(!live.HasSplit(world, hero.Value(), cmd.key));
+        cmd.key = 30u;
+        cmd.splitOrder = -1;
+        VERIFY(!live.HasSplit(world, hero.Value(), cmd.key));
+        VERIFY(live.Execute(world, cmd).IsOk());
+        VERIFY(live.HasSplit(world, hero.Value(), cmd.key));
+        VERIFY(!live.HasSplit(world, hero.Value(), UINT64_C(0x10000001e)));
+        VERIFY(live.Execute(world, cmd).Code() == ErrorCode::DuplicateKey);
+        VERIFY(live.AwaitingFirstPose(world, hero.Value()));
+        const uint64_t beforeCommand = live.PoseEvaluations();
+        VERIFY(live.SocketAtCommand(world, hero.Value(), 0u).Code() == ErrorCode::InvalidArgument);
+        VERIFY(live.SocketAtCommand(world, hero.Value(), UINT64_C(0x100000002)).Code() == ErrorCode::InvalidArgument);
+        VERIFY(live.SocketAtCommand(world, hero.Value(), 1u).Code() == ErrorCode::NotFound);
+        VERIFY(live.PoseEvaluations() == beforeCommand);
+        const auto initialHand = live.SocketAtCommand(world, hero.Value(), 2u);
+        VERIFY(initialHand.IsOk());
+        const auto handPoint = initialHand.Value().Apply(Vec2(0.0f, 0.0f));
+        VERIFY(fabsf(handPoint.x - 20.0f) < 0.01f && fabsf(handPoint.y + 10.0f) < 0.01f);
+        VERIFY(live.SocketAtCommand(world, hero.Value(), 2u).IsOk());
+        VERIFY(live.PoseEvaluations() == beforeCommand + 1u);
+        VERIFY(live.Socket(world, hero.Value(), 2u).Code() == ErrorCode::InvalidState);
+        VERIFY(!live.Snapshot(hero.Value()) && live.AwaitingFirstPose(world, hero.Value()));
+        VERIFY(live.Advance(world, 1u, 0.1f).IsOk());
+        VERIFY(live.PoseEvaluations() == beforeCommand + 2u);
+        VERIFY(live.SocketAtCommand(world, hero.Value(), 2u).IsOk());
+        VERIFY(live.PoseEvaluations() == beforeCommand + 2u);
+        VERIFY(!live.AwaitingFirstPose(world, hero.Value()));
+        VERIFY(live.Socket(world, hero.Value(), 2u).IsOk());
+        VERIFY(live.Socket(world, hero.Value(), 99u).IsErr());
+        auto* pose = live.Snapshot(hero.Value());
+        VERIFY(pose && pose->skinVersion == 1u && !pose->vertices.IsEmpty());
+        const uint64_t poseVersion = pose->poseVersion;
+        const auto other = world.SpawnEntity({1u, 3u}, Transform2D::Identity());
+        VERIFY(other.IsOk());
+        cmd.action = SpineAction::Play;
+        cmd.key = 2u;
+        cmd.entity = other.Value();
+        VERIFY(live.Execute(world, cmd).Code() == ErrorCode::StaleLease);
+        cmd.uuid = {1u, 3u};
+        VERIFY(live.Execute(world, cmd).IsOk());
+        VERIFY(live.Advance(world, 1u, 0.1f).IsOk());
+        VERIFY(live.Snapshot(hero.Value())->poseVersion == poseVersion);
+        VERIFY(live.Snapshot(other.Value())->instance != live.Snapshot(hero.Value())->instance);
+
+        render::Graphics2D graphics;
+        VERIFY(graphics.Initialize(alloc).IsOk());
+        graphics.BeginFrame();
+        SpineDrawState state{};
+        state.premultiplied = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 1u, 1u);
+        state.multiply = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 2u, 1u);
+        state.linear = rhi::MakeHandle<rhi::SamplerTag>(1u, 1u, 1u);
+        state.nearest = rhi::MakeHandle<rhi::SamplerTag>(1u, 2u, 1u);
+        render::Graphics2DFrameLimits small{};
+        small.maxMeshes = 1u;
+        graphics.SetFrameLimits(small);
+        VERIFY(live.DrawWorld(world, graphics, state, 1u).IsErr());
+        VERIFY(graphics.Items().IsEmpty());
+        graphics.SetFrameLimits({});
+        pages.lost = true;
+        VERIFY(live.DrawWorld(world, graphics, state, 1u).IsErr());
+        VERIFY(graphics.Items().IsEmpty());
+        pages.lost = false;
+        ++pages.generation;
+        VERIFY(live.DrawWorld(world, graphics, state, 2u).IsOk());
+        const auto draws = graphics.Items().Size();
+        VERIFY(draws > 2u);
+        spine_2d::SpineViewportExtractParams mirror{};
+        mirror.hostToTarget.m00 = -1.0f;
+        mirror.parentOpacity = 0.5f;
+        VERIFY(live.Draw(hero.Value(), graphics, state, mirror).IsOk());
+        VERIFY(graphics.Items().Size() > draws && live.Snapshot(hero.Value())->poseVersion == poseVersion);
+        const size_t mirrored = graphics.Items().Size() - draws;
+        VERIFY(!live.HasSplit(world, other.Value(), 30u));
+        const auto evals = live.PoseEvaluations();
+        SlotWeapon weapon{};
+        weapon.owner = hero.Value();
+        live.SetInterleave(&weapon, &SlotWeapon::Emit);
+        const size_t base = graphics.Items().Size();
+        weapon.reject = true;
+        VERIFY(live.DrawWorld(world, graphics, state, 2u).Code() == ErrorCode::OutOfCapacity);
+        VERIFY(graphics.Items().Size() == base);
+        weapon.reject = false;
+        weapon.miscount = true;
+        VERIFY(live.Draw(hero.Value(), graphics, state, mirror).Code() == ErrorCode::InvalidState);
+        VERIFY(graphics.Items().Size() == base);
+        weapon.miscount = false;
+        VERIFY(live.DrawWorld(world, graphics, state, 2u, 7u).IsOk());
+        VERIFY(weapon.calls == 3u && weapon.viewport == 7u && weapon.canvas == 1u && weapon.opacity == 1.0f);
+        VERIFY(graphics.Items().Size() == base + draws + 1u);
+        VERIFY(weapon.part > 0u && weapon.part < mirrored);
+        const auto group = hero.Value().local.Index() + 1u;
+        for (size_t i = 0u; i <= mirrored; ++i) {
+            const auto& item = graphics.Items()[base + i];
+            VERIFY(item.partOrder == i && item.groupOrder == group);
+            VERIFY((item.sourceTexture == weapon.texture) == (i == weapon.part));
+        }
+        const auto reflected = live.Draw(hero.Value(), graphics, state, mirror);
+        VERIFY(reflected.IsOk() && reflected.Value() == mirrored + 1u);
+        VERIFY(weapon.calls == 4u && weapon.opacity == 0.5f && weapon.xScale == -1.0f);
+        VERIFY(live.PoseEvaluations() == evals);
+        std::printf("slot weapon part=%u hero=%zu world=%zu\n", weapon.part, mirrored + 1u, draws + 1u);
+        live.SetInterleave(nullptr, nullptr);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        RuntimeSpinePreview preview;
+        preview.Attach(&live, &state, [](const void* ptr, uint32_t& epoch) noexcept {
+            epoch = 2u;
+            return *static_cast<const SpineDrawState*>(ptr);
+        }, sceneOwner);
+        VERIFY(!preview.AwaitingFirstPose(hero.Value().world, hero.Value().local.raw));
+        static ui_presentation::UiPresentationBridge ui;
+        ui.Initialize(1u, 2u);
+        ui.RegisterSpineAdapter(&preview);
+        ui_presentation::SlotBindingDesc slot{};
+        slot.viewKey.Assign(StringView("hero"));
+        slot.sourceWorldKey = hero.Value().world;
+        slot.sourceInstanceId = hero.Value().local.raw;
+        slot.sourceKind = ui_presentation::SlotSourceKind::SpineActor;
+        slot.renderMode = ui_presentation::SlotRenderMode::Direct;
+        slot.ownership = ui_presentation::SlotOwnership::Borrow;
+        slot.clockDomain = ui_presentation::PresentationClockDomain::WorldScaled;
+        slot.sourceExtent = Vec2(128.0f, 128.0f);
+        slot.required = true;
+        auto doc = ui.MountDocumentBindingTable(slot.sourceWorldKey, 1u, 1u, 1u, 1u, {&slot, 1u});
+        VERIFY(doc.IsOk());
+        ui.AdvanceClocks(0.1, false);
+        VERIFY(ui.PrepareFrame(1u).IsOk());
+        ui_presentation::SlotRenderGeometryInput geom{};
+        geom.contentSizePhysical = slot.sourceExtent;
+        geom.dpr = geom.rmlEffectiveOpacity = 1.0f;
+        geom.visible = true;
+        const auto before = graphics.Items().Size();
+        VERIFY(ui.RenderSlotInPlace(doc.Value(), geom, &graphics).IsOk());
+        VERIFY(graphics.Items().Size() == before + mirrored);
+        VERIFY(ui.FinalizeAndPublishFrame(1u).IsOk());
+        VERIFY(live.Advance(world, 2u, 0.0f).IsOk());
+        ui.AdvanceClocks(0.1, true);
+        VERIFY(ui.PrepareFrame(2u).IsOk());
+        live.SetInterleave(&weapon, &SlotWeapon::Emit);
+        VERIFY(ui.RenderSlotInPlace(doc.Value(), geom, &graphics).IsOk());
+        VERIFY(weapon.calls == 5u && weapon.canvas == 2u);
+        VERIFY(graphics.Items().Size() == before + 2u * mirrored + 1u);
+        VERIFY(graphics.Items()[before + mirrored + weapon.part].sourceTexture == weapon.texture);
+        live.SetInterleave(nullptr, nullptr);
+        VERIFY(ui.FinalizeAndPublishFrame(2u).IsOk());
+        VERIFY(ui.CloseDocument(doc.Value(), 2u).IsOk());
+        VERIFY(live.Snapshot(hero.Value())->poseVersion == poseVersion);
+        ui.Reset();
+        std::printf("UI Direct first frame and paused mirror: %zu mesh draws\n", graphics.Items().Size() - before);
+#endif
+        const auto destroy = scene::SceneCommand::MakeDestroy(alloc, hero.Value());
+        VERIFY(world.CommitBatch({&destroy, 1u}, nullptr).IsOk());
+        VERIFY(!live.HasLiveActor(world, hero.Value()));
+        VERIFY(!live.HasSplit(world, hero.Value(), 30u));
+        VERIFY(live.SocketAtCommand(world, hero.Value(), 2u).Code() == ErrorCode::StaleLease);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        VERIFY(!preview.HasActor(hero.Value().world, hero.Value().local.raw));
+        VERIFY(!preview.AwaitingFirstPose(hero.Value().world, hero.Value().local.raw));
+#endif
+        VERIFY(live.Advance(world, 3u, 0.1f).IsOk());
+        VERIFY(live.Snapshot(hero.Value()) == nullptr);
+        VERIFY(live.Socket(world, hero.Value(), 2u).IsErr());
+        VERIFY(live.Snapshot(other.Value()) != nullptr);
+        live.ClearActors();
+        VERIFY(!live.HasActor(other.Value()));
+        VERIFY(live.Snapshot(other.Value()) == nullptr && pages.count == 4u);
+        sceneOwner = MakeUnique<scene::PresentationScene>(alloc, PackWorld(1u, 2u), 8u, registry, alloc);
+        VERIFY(sceneOwner);
+        auto& replacement = *sceneOwner;
+        VERIFY(replacement.Initialize().IsOk());
+        const auto newHero = replacement.SpawnEntity(cmd.uuid, Transform2D::Identity());
+        VERIFY(newHero.IsOk());
+        VERIFY(live.Execute(replacement, cmd).Code() == ErrorCode::StaleLease);
+        cmd.entity = newHero.Value();
+        VERIFY(live.Execute(replacement, cmd).IsOk());
+        VERIFY(!live.HasSplit(replacement, cmd.entity, 30u));
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        VERIFY(preview.AwaitingFirstPose(cmd.entity.world, cmd.entity.local.raw));
+        VERIFY(!preview.AwaitingFirstPose(hero.Value().world, cmd.entity.local.raw));
+#endif
+        VERIFY(live.Advance(replacement, 1u, 0.1f).IsOk());
+        VERIFY(!live.AwaitingFirstPose(replacement, cmd.entity));
+        VERIFY(live.Snapshot(cmd.entity) != nullptr && live.Snapshot(other.Value()) == nullptr);
+        cmd.uuid = {1u, 4u};
+        const auto pending = replacement.SpawnEntity(cmd.uuid, Transform2D::Identity());
+        VERIFY(pending.IsOk());
+        cmd.entity = pending.Value();
+        VERIFY(live.Execute(replacement, cmd).IsOk() && live.AwaitingFirstPose(replacement, cmd.entity));
+        const auto remove = scene::SceneCommand::MakeDestroy(alloc, cmd.entity);
+        VERIFY(replacement.CommitBatch({&remove, 1u}, nullptr).IsOk());
+        VERIFY(!live.AwaitingFirstPose(replacement, cmd.entity));
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        VERIFY(!preview.AwaitingFirstPose(cmd.entity.world, cmd.entity.local.raw));
+#endif
+        cmd.uuid = {1u, 5u};
+        const auto errorActor = replacement.SpawnEntity(cmd.uuid, Transform2D::Identity());
+        VERIFY(errorActor.IsOk());
+        cmd.entity = errorActor.Value();
+        VERIFY(live.Execute(replacement, cmd).IsOk() && live.AwaitingFirstPose(replacement, cmd.entity));
+        cmd.action = SpineAction::Socket;
+        cmd.key = 2u;
+        VERIFY(live.Execute(replacement, cmd).IsOk());
+        VERIFY(live.Advance(replacement, 0u, 0.0f).IsErr());
+        VERIFY(live.SocketAtCommand(replacement, cmd.entity, 2u).Code() == ErrorCode::InvalidState);
+        VERIFY(!live.AwaitingFirstPose(replacement, cmd.entity) && !live.Snapshot(cmd.entity));
+        VERIFY(pages.count == 4u);
+        std::printf("NPAC official Spine: pages=%u worldDraws=%zu mirroredDraws=%zu\n", pages.count, draws, mirrored);
+    }
+    VERIFY(pages.count == 0u && pages.conversionOk);
+    return true;
+}
+#if NOVA_SPINE_VENDOR_RUNTIME && defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+bool CheckMovingPreview(AllocatorContext alloc) noexcept {
+    Array<uint8_t> npac(alloc), payload(alloc);
+    VERIFY(runtime_spine_fixture::Build(alloc, npac, payload, true));
+    auto catalog = asset::PresentationCatalog::Parse(alloc, npac.AsSpan(), true, payload.Size());
+    VERIFY(catalog.IsOk());
+    Pages pages{};
+    const SpinePageStore store{&pages, &Pages::Upload, &Pages::Resolve, &Pages::Release};
+    RuntimeSpine live(alloc);
+    VERIFY(live.Mount(catalog.Value(), payload.AsSpan(), store, 1u, 1u).IsOk());
+    scene::ComponentRegistry registry(alloc);
+    auto owner = MakeUnique<scene::PresentationScene>(alloc, PackWorld(1u, 1u), 8u, registry, alloc);
+    VERIFY(owner && owner->Initialize().IsOk());
+    auto& scene = *owner;
+    const auto hero = scene.SpawnEntity({1u, 2u}, Transform2D::Identity());
+    const auto second = scene.SpawnEntity({1u, 3u}, Transform2D::Identity());
+    VERIFY(hero && second);
+    SpineActionRequest cmd{};
+    cmd.entity = hero.Value();
+    cmd.uuid = {1u, 2u};
+    cmd.assetGuid = 0x23u;
+    cmd.key = 4u;
+    cmd.loop = true;
+    VERIFY(live.Execute(scene, cmd).IsOk());
+    cmd.entity = second.Value();
+    cmd.uuid = {1u, 3u};
+    cmd.key = 2u;
+    VERIFY(live.Execute(scene, cmd).IsOk());
+    render::Graphics2D graphics;
+    VERIFY(graphics.Initialize(alloc).IsOk());
+    SpineDrawState state{};
+    state.premultiplied = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 1u, 1u);
+    state.multiply = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 2u, 1u);
+    state.linear = rhi::MakeHandle<rhi::SamplerTag>(1u, 1u, 1u);
+    state.nearest = rhi::MakeHandle<rhi::SamplerTag>(1u, 2u, 1u);
+    RuntimeSpinePreview preview;
+    preview.Attach(&live, &state, [](const void* ptr, uint32_t& epoch) noexcept {
+        epoch = 1u;
+        return *static_cast<const SpineDrawState*>(ptr);
+    }, owner);
+    static ui_presentation::UiPresentationBridge bridge;
+    bridge.Initialize(1u, 1u);
+    bridge.RegisterSpineAdapter(&preview);
+    ui_presentation::SlotBindingDesc slot{};
+    slot.viewKey.Assign(StringView("hero"));
+    slot.sourceWorldKey = hero.Value().world;
+    slot.sourceInstanceId = hero.Value().local.raw;
+    slot.sourceKind = ui_presentation::SlotSourceKind::SpineActor;
+    slot.renderMode = ui_presentation::SlotRenderMode::Direct;
+    slot.ownership = ui_presentation::SlotOwnership::Borrow;
+    slot.clockDomain = ui_presentation::PresentationClockDomain::WorldScaled;
+    slot.sourceExtent = Vec2(128.f, 128.f);
+    auto doc = bridge.MountDocumentBindingTable(slot.sourceWorldKey, 1u, 1u, 1u, 1u, {&slot, 1u});
+    VERIFY(doc.IsOk());
+    ui_presentation::SlotRenderGeometryInput geom{};
+    geom.contentSizePhysical = slot.sourceExtent;
+    const auto draw = [&](uint64_t seq) noexcept -> bool {
+        const auto evals = live.PoseEvaluations();
+        graphics.BeginFrame();
+        bridge.AdvanceClocks(0.05, false);
+        VERIFY(bridge.PrepareFrame(seq).IsOk());
+        VERIFY(bridge.RenderSlotInPlace(doc.Value(), geom, &graphics).IsOk());
+        VERIFY(bridge.FinalizeAndPublishFrame(seq).IsOk());
+        VERIFY(!graphics.HasActiveClip() && live.PoseEvaluations() == evals);
+        return true;
+    };
+    // The fixed step may bind before the first visual update publishes a pose.
+    VERIFY(draw(1u) && graphics.Items().IsEmpty());
+    VERIFY(live.Advance(scene, 1u, 0.1f).IsOk());
+    VERIFY(draw(2u) && !graphics.MeshVertices().IsEmpty());
+    const auto* first = live.Snapshot(hero.Value());
+    VERIFY(first && !first->vertices.IsEmpty());
+    const auto base = first->localBounds.position;
+    VERIFY(fabsf(graphics.MeshVertices()[0].x - (first->vertices[0].x - base.x)) < 0.01f);
+    VERIFY(bridge.CloseDocument(doc.Value(), 2u).IsOk());
+    VERIFY(live.Advance(scene, 2u, 0.05f).IsOk());
+    const auto* moved = live.Snapshot(hero.Value());
+    VERIFY(moved && !moved->vertices.IsEmpty());
+    VERIFY(fabsf(moved->localBounds.position.x - base.x - 2.5f) < 0.01f);
+    doc = bridge.MountDocumentBindingTable(slot.sourceWorldKey, 1u, 1u, 2u, 1u, {&slot, 1u});
+    VERIFY(doc.IsOk());
+    geom.contentOriginPhysical = Vec2(24.f, 142.f);
+    geom.contentSizePhysical = Vec2(256.f, 256.f);
+    geom.ancestorClipCount = 2u;
+    geom.ancestorClips[0] = {10, 145, 145, 215};
+    geom.ancestorClips[1] = {25, 140, 157, 245};
+    geom.rmlEffectiveOpacity = 0.f;
+    VERIFY(draw(3u) && graphics.Items().IsEmpty());
+    geom.rmlEffectiveOpacity = 0.5f;
+    VERIFY(draw(4u) && !graphics.MeshVertices().IsEmpty() && !graphics.Items().IsEmpty());
+    const auto& ref = moved->vertices[0];
+    const auto& point = graphics.MeshVertices()[0];
+    const float x = 24.f + (ref.x - base.x) * 2.f;
+    const float y = 142.f + (ref.y - base.y) * 2.f;
+    std::printf("P20 moving root local=%.2f screen=(%.2f,%.2f) expected=(%.2f,%.2f)\n",
+                moved->localBounds.position.x - base.x, point.x, point.y, x, y);
+    VERIFY(fabsf(point.x - x) < 0.01f && fabsf(point.y - y) < 0.01f);
+    VERIFY((point.colorRGBA >> 24u) == ((ref.colorRGBA >> 24u) + 1u) / 2u);
+    for (const auto& item : graphics.Items()) {
+        const auto* clip = graphics.TryGetClipState(item.batchKey.clipStateId);
+        VERIFY(clip && !clip->empty && clip->rect.x == 25 && clip->rect.y == 145);
+        VERIFY(clip->rect.width == 120u && clip->rect.height == 70u);
+    }
+    slot.sourceInstanceId = second.Value().local.raw;
+    doc = bridge.RebindDocumentSlot(doc.Value(), 0u, slot);
+    VERIFY(doc.IsOk() && draw(5u) && !graphics.MeshVertices().IsEmpty());
+    const auto* idle = live.Snapshot(second.Value());
+    VERIFY(idle && !idle->vertices.IsEmpty() && fabsf(idle->localBounds.position.x - base.x) > 0.01f);
+    const float idleX = 24.f + (idle->vertices[0].x - idle->localBounds.position.x) * 2.f;
+    VERIFY(fabsf(graphics.MeshVertices()[0].x - idleX) < 0.01f);
+    VERIFY(bridge.CloseDocument(doc.Value(), 5u).IsOk());
+    bridge.Reset();
+    return true;
+}
+#endif
+} // namespace
+
+int main() {
+    nova::HeapAllocator heap;
+#if NOVA_SPINE_VENDOR_RUNTIME && defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+    if (!CheckMovingPreview(heap.Context())) return 1;
+#endif
+    if (!Run(heap.Context()) || heap.ActiveCount() || heap.ActiveBytes() || heap.InvalidDeallocationCount())
+        return 1;
+    std::puts("PASS runtime Spine consumer, no live allocations");
+    return 0;
+}

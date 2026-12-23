@@ -128,10 +128,25 @@ async function check() {
   // 1. C23-01 / C22-03: buildId & 64-bit sessionId end-to-end propagation into Runtime2DApp.
   const initial = await stepOnce();
   point(initial, 0);
+  if (location.search === '?single-locale') {
+    const entries = api.manifest.artifacts.filter(item => item.path.startsWith('content/locales/'));
+    expect(entries.length === 1 && entries[0].path === 'content/locales/de-DE.csv' &&
+           initial.activeLocale === 'de-DE', 'standalone project locale was not activated at startup');
+  }
   expect(initial.buildId === api.config.buildId && initial.buildId === api.manifest.buildId,
     `buildId mismatch: snap=${initial.buildId} cfg=${api.config.buildId}`);
   expect(initial.sessionId === api.sessionId && BigInt(initial.sessionId) > 0n,
     `sessionId mismatch: snap=${initial.sessionId} api=${api.sessionId}`);
+  for (const field of ['worldKey', 'presentFrameId', 'lastSubmissionToken']) {
+    expect(typeof initial[field] === 'string' && /^[1-9][0-9]*$/.test(initial[field]),
+      'expected a lossless submitted identity for ' + field);
+  }
+  expect(Number.isInteger(initial.deviceGeneration) && initial.deviceGeneration > 0,
+    'missing active device generation');
+  for (const field of ['uiLayoutRevision', 'uiDocumentVersion']) {
+    expect(typeof initial[field] === 'string' && /^(0|[1-9][0-9]*)$/.test(initial[field]) &&
+           BigInt(initial[field]) <= 0xffffffffffffffffn, 'invalid submitted UI version for ' + field);
+  }
 
   // 2. G15: KeyP must NOT hijack host pause; manual pause via setPaused is independent of focus/blur.
   keyboard('keydown', 'p');
@@ -341,6 +356,10 @@ async function check() {
         retry1.getBoundingClientRect().height >= 44,
         'deliverable page missing reachable #nova-retry button');
       const snapFail1 = api.snapshot();
+      expect(snapFail1.lastSubmissionToken === '0' && snapFail1.worldKey === beforeLoss.worldKey &&
+        snapFail1.presentFrameId === beforeLoss.presentFrameId, 'failed rebuild exposed a stale submission');
+      expect(snapFail1.uiLayoutRevision === '0' && snapFail1.uiDocumentVersion === '0',
+        'device loss exposed a stale UI submission');
       expect(snapFail1.simTick === beforeLoss.simTick && snapFail1.kernelTick === beforeLoss.kernelTick &&
         snapFail1.worldStateHash === beforeLoss.worldStateHash && snapFail1.awaitingFirstFrame,
         'committed steps mutated during failed rebuild');
@@ -395,13 +414,56 @@ async function check() {
   }
 
   // 8. Generic pointer click on restart button resets score/progress cleanly.
+  const beforeRestart = api.snapshot();
   tapHudBox('restartBtn', 17);
   await stepOnce();
-  point(await stepOnce(), 0);
+  const afterRestart = await stepOnce();
+  point(afterRestart, 0);
+  expect(afterRestart.worldKey !== beforeRestart.worldKey && afterRestart.sessionId === beforeRestart.sessionId &&
+         afterRestart.deviceGeneration === beforeRestart.deviceGeneration &&
+         BigInt(afterRestart.presentFrameId) > BigInt(beforeRestart.presentFrameId),
+    'restart failed to publish a new world in the current session');
 
+  await checkEditor(game, api, stepOnce, dispatchPointer);
   const shutdown = api.shutdown();
+  expect(!doc.querySelector('textarea'), 'editor survived shutdown');
   expect(shutdown.deviceClean && !shutdown.liveResources && !shutdown.pendingDeferred, 'resources leaked');
-  return {lifecycle:'ok', input:'ok', surface:'ok', identity:'ok', shutdown:'ok'};
+  return {lifecycle:'ok', input:'ok', ime:'ok', surface:'ok', identity:'ok', shutdown:'ok'};
+}
+
+async function checkEditor(game, api, step, pointer) {
+  const doc = game.document;
+  const editor = () => doc.querySelector('textarea');
+  const compose = (target, type, data) =>
+    target.dispatchEvent(new game.CompositionEvent(type, { data, bubbles: true }));
+  async function push(id) {
+    const rml = '<rml><head><title>Editor</title></head><body style="font-family:NovaCJK;font-size:20px;">' +
+      '<input type="text" id="name" style="width:200px;height:36px;"/></body></rml>';
+    expect(api.pushUiWindow(id, rml, 'modal').ok, 'editor window rejected');
+    await step();
+    pointer('pointerdown', 52, 18);
+    pointer('pointerup', 52, 18);
+    await step();
+    expect(editor() && editor() === doc.activeElement, 'editor did not receive DOM focus');
+    return editor();
+  }
+  const first = await push('edit_a');
+  compose(first, 'compositionstart', '');
+  compose(first, 'compositionupdate', 'old');
+  const second = await push('edit_b');
+  expect(first !== second && !first.isConnected, 'new control reused stale editing connection');
+  compose(second, 'compositionstart', '');
+  compose(first, 'compositionend', 'stale');
+  compose(second, 'compositionupdate', 'x'.repeat(512));
+  compose(second, 'compositionupdate', 'new');
+  compose(second, 'compositionend', 'A');
+  await step();
+  expect(editor() === second, 'rejected input discarded current connection');
+  api.focusLost();
+  expect(!editor(), 'blur left an active editing connection');
+  api.focusGained();
+  await step();
+  expect(editor() && editor() !== second, 'focus restoration replayed an old generation');
 }
 
 check().then(result => {

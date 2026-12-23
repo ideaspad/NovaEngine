@@ -12,7 +12,7 @@ Runs:
    (with `--validation` D3D12 Debug Layer + GBV + DRED when available or `--require-validation`),
    producing real V01 hardware Compute->Draw evidence JSON.
 4. Executes `tests/presentation/P24/verify.py --v01-evidence <evidence> --shipping-map <off_map>`
-   and verifies `liveComputeHardwareVerified == True` and `status == PASS`.
+   and checks the standalone V01 record separately from signed game acceptance.
 """
 from __future__ import annotations
 
@@ -217,6 +217,8 @@ def main() -> int:
         raise RuntimeError(f"Spine ON assembly test failed (rc={asm_on.returncode})")
 
     evidence_path = out_dir / "v01_d3d12_live_evidence.json"
+    if evidence_path.exists():
+        raise RuntimeError("Use a fresh output directory for this capture")
     hw_cmd = [
         str(build_on / "bin/nova_p24_d3d12_compute_draw_tests.exe"),
         "--dxil-dir", str(out_dir / "dxil"),
@@ -280,12 +282,19 @@ def main() -> int:
         raise RuntimeError(f"P24 verify.py failed (rc={ver.returncode})")
 
     report = json.loads((verify_out / "p24_verify_report.json").read_text(encoding="utf-8"))
-    if not report.get("liveComputeHardwareVerified"):
-        raise RuntimeError("Expected liveComputeHardwareVerified=True from live D3D12 Compute->Draw capture!")
+    capture = json.loads(evidence_path.read_text(encoding="utf-8"))
+    if (report.get("liveComputeHardwareVerified") is not False
+            or report["liveArtifactChecks"]["v01ComputeEvidence"]["ok"] is not True
+            or capture.get("actualBackend") != "D3D12" or capture.get("selectedPath") != "ComputeIndirect"
+            or not capture.get("adapter") or capture["realPerfUs"]["samples"] <= 0
+            or (args.require_validation and capture.get("d3d12ValidationActive") is not True)):
+        raise RuntimeError("Standalone D3D12 Compute->Draw evidence incomplete or misclassified as game execution")
 
     print("STEP 5/5: Writing consolidated live summary...")
     summary = {
         "status": "PASS",
+        "scope": "standalone-d3d12-sample",
+        "gameHardwareVerified": False,
         "shadersValidated": len(shader_digests),
         "shaderDigests": shader_digests,
         "spineOfficialOnOutput": asm_on.stdout.strip().splitlines(),

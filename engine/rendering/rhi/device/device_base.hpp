@@ -51,7 +51,28 @@ public:
 
     [[nodiscard]] Result<void> DestroyResource(ResourceKind kind, u64 handleRaw) override;
     [[nodiscard]] Result<void> DestroyBuffer(BufferHandle handle) override;
+    // One-way transfer of an owned resource, including deferred queue pressure.
+    // On success the caller must forget the handle. A failed transfer leaves it
+    // with the caller. Borrowed and reference-counted resources are excluded.
+    [[nodiscard]] Result<void> RetireBuffer(BufferHandle handle) {
+        return RetireOwnedResource(ResourceKind::Buffer, handle.value);
+    }
+    [[nodiscard]] Result<void> RetireRenderPipeline(RenderPipelineHandle handle) {
+        return RetireOwnedResource(ResourceKind::RenderPipeline, handle.value);
+    }
+    [[nodiscard]] Result<void> RetirePipelineLayout(PipelineLayoutHandle handle) {
+        return RetireOwnedResource(ResourceKind::PipelineLayout, handle.value);
+    }
+    [[nodiscard]] Result<void> RetireBindGroupLayout(BindGroupLayoutHandle handle) {
+        return RetireOwnedResource(ResourceKind::BindGroupLayout, handle.value);
+    }
+    [[nodiscard]] Result<void> RetireShaderModule(ShaderModuleHandle handle) {
+        return RetireOwnedResource(ResourceKind::ShaderModule, handle.value);
+    }
     [[nodiscard]] Result<void> DestroyTexture(TextureHandle handle) override;
+    [[nodiscard]] Result<void> RetireTexture(TextureHandle texture, TextureViewHandle ownedView = {}) override;
+    [[nodiscard]] Result<void> RetireOffscreenTexture(TextureHandle texture, TextureViewHandle ownedView = {}) override;
+    [[nodiscard]] TextureRetirementStats TextureRetirements() const noexcept override { return m_textureRetirements; }
     [[nodiscard]] Result<void> DestroyTextureView(TextureViewHandle handle) override;
     [[nodiscard]] Result<void> DestroySampler(SamplerHandle handle) override;
     [[nodiscard]] Result<void> DestroyShaderModule(ShaderModuleHandle handle) override;
@@ -160,9 +181,11 @@ protected:
     // all transitive dependencies, token capacity and content validity before any
     // native command is issued. PublishSubmission advances the monotonic token and
     // publishes final state only after native submission succeeds.
+    struct RecoveryState;
     [[nodiscard]] Result<void> PrepareSubmission(const CommandBuffer& commandBuffer,
                                                  SubmissionToken& outCandidateToken,
-                                                 FramePreflightError* outError = nullptr) const noexcept;
+                                                 FramePreflightError* outError = nullptr,
+                                                 RecoveryState* frameRecovery = nullptr) const noexcept;
     [[nodiscard]] SubmissionToken PublishSubmission(const CommandBuffer& commandBuffer,
                                                     SubmissionToken candidateToken) noexcept;
     void MarkPartialExecutionFailure(const CommandBuffer& commandBuffer, u32 executedCommandCount) noexcept;
@@ -177,6 +200,8 @@ protected:
     void InvalidateTextureViewTarget(TextureViewHandle view) noexcept;
     // Direct buffer write validation/tracking for backends (e.g. WebGL2) that
     // upload directly via glBufferSubData without copying into CPU UploadRing.
+    [[nodiscard]] Result<void> ValidateDirectBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept;
+    void CommitDirectBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept;
     [[nodiscard]] Result<void> ValidateAndTrackDirectBufferWrite(BufferHandle buffer, u64 offset,
                                                                  u64 sizeBytes) noexcept;
     [[nodiscard]] bool ResetResourceTablesForNewEpoch(u32 newEpoch) noexcept;
@@ -215,7 +240,10 @@ protected:
 
     struct BufferRecord {
         NormalizedBufferDesc desc{};
-        bool contentsInvalidated = false;
+        // Share one word on 32- and 64-bit targets. Count entries, including
+        // multiple bindings of the same buffer within one group.
+        u32 contentsInvalidated : 1 = 0;
+        u32 bindingReferences : 31 = 0;
         detail::PodVec<BufferValidRange> writtenRanges;
     };
     struct TextureWrittenRegion {
@@ -231,6 +259,9 @@ protected:
         NormalizedTextureDesc desc{};
         u64 byteSize = 0;
         bool contentsInvalidated = false;
+        bool retiring = false;
+        TextureViewHandle ownedView{};
+        TextureHandle nextRetiring{};
         detail::PodVec<TextureWrittenRegion> writtenRegions;
     };
     struct TextureViewRecord {
@@ -276,6 +307,62 @@ protected:
     };
 #endif
 
+    // Creation failed before the handle escaped to any caller. Unlike public
+    // destruction, this path must not depend on space in the GPU retirement
+    // queue. Only the new slot is released. Never use it for published handles.
+    template <typename Tag, typename Record>
+    void DiscardUnpublishedSlot(ResourceTable<Tag, Record>& table, Handle<Tag> handle, ResourceKind kind) noexcept {
+        // A loss callback may already have dropped the entire provisional epoch.
+        if (handle.DeviceEpoch() != table.Epoch()) return;
+        DiscardUnpublishedCommon(table.m_raw, handle.value, kind);
+    }
+    void DiscardUnpublished(BufferHandle h) noexcept {
+        DiscardUnpublishedSlot(m_buffers, h, ResourceKind::Buffer);
+    }
+    void DiscardUnpublished(TextureHandle h) noexcept {
+        DiscardUnpublishedSlot(m_textures, h, ResourceKind::Texture);
+    }
+    void DiscardUnpublished(TextureViewHandle h) noexcept {
+        DiscardUnpublishedSlot(m_textureViews, h, ResourceKind::TextureView);
+    }
+    void DiscardUnpublished(SamplerHandle h) noexcept {
+        ErrorCode code = ErrorCode::Ok;
+        auto* rec = m_samplers.Find(h, code);
+        if (rec && rec->refCount > 1u) {
+            --rec->refCount;
+            return;
+        }
+        DiscardUnpublishedSlot(m_samplers, h, ResourceKind::Sampler);
+    }
+    void DiscardUnpublished(ShaderModuleHandle h) noexcept {
+        DiscardUnpublishedSlot(m_shaders, h, ResourceKind::ShaderModule);
+    }
+    void DiscardUnpublished(BindGroupLayoutHandle h) noexcept {
+        DiscardUnpublishedSlot(m_bindGroupLayouts, h, ResourceKind::BindGroupLayout);
+    }
+    void DiscardUnpublished(BindGroupHandle h) noexcept {
+        UpdateBufferReferences(h, false);
+        DiscardUnpublishedSlot(m_bindGroups, h, ResourceKind::BindGroup);
+    }
+    void DiscardUnpublished(PipelineLayoutHandle h) noexcept {
+        DiscardUnpublishedSlot(m_pipelineLayouts, h, ResourceKind::PipelineLayout);
+    }
+    void DiscardUnpublished(RenderPipelineHandle h) noexcept {
+        DiscardUnpublishedSlot(m_pipelines, h, ResourceKind::RenderPipeline);
+    }
+
+private:
+    [[nodiscard]] Result<u64> PublishRawResource(detail::RawResourceTable& table, void* record,
+                                                  ResourceKind kind) noexcept;
+    template <typename Tag, typename Record>
+    [[nodiscard]] Result<Handle<Tag>> PublishResource(ResourceTable<Tag, Record>& table, Record&& record,
+                                                       ResourceKind kind) noexcept;
+    void DiscardUnpublishedCommon(detail::RawResourceTable& table, u64 handleRaw, ResourceKind kind) noexcept;
+
+    [[nodiscard]] const TextureRecord* FindTextureForSubmission(TextureHandle texture, ErrorCode& outCode) const noexcept;
+    [[nodiscard]] bool ReferencedByBindGroup(BindGroupResource::Kind kind, u64 handleRaw) const noexcept;
+
+protected:
     [[nodiscard]] Result<void> BeginDestroyCommon(ResourceKind kind, u64 handleRaw, bool found, u64 backendId,
                                                   ErrorCode lookupCode,
                                                   bool (*removeFn)(void* table, u64 handleRaw,
@@ -285,6 +372,9 @@ protected:
     [[nodiscard]] Result<void> BeginDestroy(ResourceTable<Tag, Record>& table, Handle<Tag> handle,
                                             ResourceKind kind) noexcept;
 #if NOVA_RHI_ENABLE_SWAPCHAIN
+    void DiscardSwapchainImages(Span<const TextureHandle> textures, Span<const TextureViewHandle> views) noexcept;
+    [[nodiscard]] Result<void> PreflightSwapchainRetirement(const SwapchainRecord& record,
+                                                             bool destroyChain) const noexcept;
     [[nodiscard]] Result<void> CreateSwapchainImages(Extent2D extent, Format format, u32 imageCount,
                                                      Array<TextureHandle>& outTextures,
                                                      Array<TextureViewHandle>& outViews) noexcept;
@@ -292,7 +382,7 @@ protected:
     [[nodiscard]] Result<void> ValidateAndCopyPipelineProgram(const RenderPipelineDesc& desc,
                                                               const PipelineLayoutRecord& layoutRecord,
                                                               OwnedPipelineProgramDesc& outOwned) const noexcept;
-    [[nodiscard]] bool BufferReferencedByBindGroup(u64 handleRaw) const noexcept;
+    void UpdateBufferReferences(BindGroupHandle group, bool acquire) noexcept;
     [[nodiscard]] bool TextureViewReferencedByBindGroup(u64 handleRaw) const noexcept;
     [[nodiscard]] bool SamplerReferencedByBindGroup(u64 handleRaw) const noexcept;
     [[nodiscard]] bool LayoutReferenced(u64 layoutHandleRaw) const noexcept;
@@ -316,6 +406,12 @@ protected:
     SubmissionToken m_lastSubmittedToken{};
     UploadRing m_uploadRing;
     DeferredDeletionQueue m_deferred;
+    TextureRetirementStats m_textureRetirements{};
+    TextureHandle m_retiringHead{};
+    [[nodiscard]] Result<void> BeginTextureRetirement(TextureHandle texture, TextureViewHandle ownedView, bool offscreen);
+    [[nodiscard]] bool TryReclaimTexture(TextureHandle handle, TextureRecord& record) noexcept;
+    void RetryTextureRetirements() noexcept;
+    void AbandonTextureRetirements() noexcept;
 
     ResourceTable<BufferTag, BufferRecord> m_buffers;
     ResourceTable<TextureTag, TextureRecord> m_textures;
@@ -332,8 +428,15 @@ protected:
 #endif
     FixedArray<u64, 64> m_partiallyExecutedCommandIds{};
     u32 m_partiallyExecutedCursor = 0;
+    u32 m_retiringKinds = 0;
+    [[nodiscard]] Result<void> RetireOwnedResource(ResourceKind kind, u64 raw);
+    [[nodiscard]] detail::ResourceSlotHeader* RetirementSlot(ResourceKind kind, u32 index) noexcept;
+    void RetryOwnedRetirements() noexcept;
     u64 m_nextPreflightReservationId = 0;
     u64 m_activePreflightReservationId = 0;
+
+private:
+    [[nodiscard]] bool InitializeResourceTables() noexcept;
 };
 
 } // namespace nova::rhi

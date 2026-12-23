@@ -423,6 +423,10 @@ bool TestSuite3_SingleInstanceReferenceAndMath() {
         const auto iJsonRes = bridge.CreateInstance(aJsonRes.Value(), 1u);
         const auto iBinRes = bridge.CreateInstance(aBinRes.Value(), 2u);
         EXPECT_TRUE(iJsonRes.IsOk() && iBinRes.IsOk(), "create JSON and Binary instances");
+        EXPECT_TRUE(bridge.HasBoneKey(iJsonRes.Value(), 1u) && bridge.HasBoneKey(iBinRes.Value(), 2u),
+                    "root and hand resolve before the first pose");
+        EXPECT_TRUE(!bridge.HasBoneKey(iJsonRes.Value(), 0u) && !bridge.HasBoneKey(iBinRes.Value(), 999u),
+                    "invalid and missing bones do not resolve");
 
         // Unloading an asset with active instances must fail (reverse-order release invariant).
         EXPECT_TRUE(bridge.UnloadAsset(aJsonRes.Value()).Code() == nova::ErrorCode::InvalidState,
@@ -861,6 +865,7 @@ bool TestSuite3_SingleInstanceReferenceAndMath() {
         // Stale handle rejection after destroy.
         const SpineInstanceHandle stale = iJsonRes.Value();
         EXPECT_TRUE(bridge.DestroyInstance(stale).IsOk(), "destroy JSON instance");
+        EXPECT_TRUE(!bridge.HasBoneKey(stale, 1u), "destroyed instance cannot resolve a bone");
         EXPECT_TRUE(bridge.DestroyInstance(stale).Code() == nova::ErrorCode::InvalidHandle,
                     "double destroy must return InvalidHandle");
         EXPECT_TRUE(bridge.DestroyInstance(iBinRes.Value()).IsOk(), "destroy Binary instance");
@@ -940,6 +945,21 @@ bool TestSuite4_TwoInstanceSequenceWorkingCopyIsolation() {
     SpineVertex20B refVertsA[32]{};
     SpineDarkColor4B refDarkA[32]{};
     uint16_t refIdxA[64]{};
+
+    // The segment contains only integer, enum and bool fields. Compare every field exactly.
+    // C++ leaves the bytes between fields and after indexCount unspecified.
+    const auto equalSegments = [](const SpineMeshSegment* a, const SpineMeshSegment* b, uint32_t count) noexcept {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (a[i].segmentOrder != b[i].segmentOrder || a[i].kind != b[i].kind || a[i].slotKey != b[i].slotKey ||
+                a[i].bindingId != b[i].bindingId || a[i].pageIndex != b[i].pageIndex ||
+                a[i].textureGuid != b[i].textureGuid || a[i].blendMode != b[i].blendMode ||
+                a[i].usesTwoColorTint != b[i].usesTwoColorTint || a[i].isClipped != b[i].isClipped ||
+                a[i].vertexOffset != b[i].vertexOffset || a[i].vertexCount != b[i].vertexCount ||
+                a[i].indexOffset != b[i].indexOffset || a[i].indexCount != b[i].indexCount)
+                return false;
+        }
+        return true;
+    };
     SpineMeshSegment refSegsA[16]{};
     SpineBonePose refBonesA[8]{};
     SpineTrackEvent refEvtsA[16]{};
@@ -1141,7 +1161,7 @@ bool TestSuite4_TwoInstanceSequenceWorkingCopyIsolation() {
                     "interleaved A dark colors match serial ref");
         EXPECT_TRUE(memcmp(parIdxA, refIdxA, refOutA.indexCount * sizeof(uint16_t)) == 0,
                     "interleaved A indices match serial ref");
-        EXPECT_TRUE(memcmp(parSegsA, refSegsA, refOutA.segmentCount * sizeof(SpineMeshSegment)) == 0,
+        EXPECT_TRUE(equalSegments(parSegsA, refSegsA, refOutA.segmentCount),
                     "interleaved A segments (page 0 / GUID 0x21) match serial ref");
 
         EXPECT_TRUE(finB.Value().vertexCount == refOutB.vertexCount && finB.Value().indexCount == refOutB.indexCount &&
@@ -1149,7 +1169,7 @@ bool TestSuite4_TwoInstanceSequenceWorkingCopyIsolation() {
                     "interleaved B counts match serial ref");
         EXPECT_TRUE(memcmp(parVertsB, refVertsB, refOutB.vertexCount * sizeof(SpineVertex20B)) == 0,
                     "interleaved B vertices MUST match serial ref bit-for-bit (UV [0.5..1.0])");
-        EXPECT_TRUE(memcmp(parSegsB, refSegsB, refOutB.segmentCount * sizeof(SpineMeshSegment)) == 0,
+        EXPECT_TRUE(equalSegments(parSegsB, refSegsB, refOutB.segmentCount),
                     "interleaved B segments (page 1 / GUID 0x22) match serial ref");
 
         const SpineWorkingDomainStats stats = parallelBridge.WorkingDomainStats();

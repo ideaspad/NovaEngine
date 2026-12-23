@@ -24,12 +24,16 @@ struct UiWindowStackBridge {
     static void RecordFileLoadFailure(UiSystem& ui, UiContextHandle context) noexcept;
     static void RecordModalBlockedClick(UiSystem& ui, UiContextHandle context) noexcept;
     static void RecordHiddenClickRejection(UiSystem& ui, UiContextHandle context) noexcept;
+    static void PublishDocumentLayouts(UiSystem& ui, UiContextHandle context, Rml::ElementDocument* document) noexcept;
     static void SyncContextState(UiSystem& ui, UiContextHandle context, Rml::ElementDocument* topDocument,
                                  bool modalBarrierActive, StringView modalBackdropId, Rml::Element* focusedElement,
                                  bool markDirty, bool enableInput) noexcept;
     static void NotifyDocumentClosing(UiSystem& ui, UiContextHandle context,
                                       const Rml::ElementDocument* doc) noexcept;
     static void SuppressHeldKeysOnBarrierChange(UiSystem& ui, UiContextHandle context) noexcept;
+    static void InterruptHostTextInput(UiSystem& ui, UiContextHandle context) noexcept;
+    [[nodiscard]] static bool DispatchFocusedKey(UiSystem& ui, UiContextHandle context, uint32_t keyCode,
+                                                 bool pressed, uint32_t modifiers) noexcept;
     [[nodiscard]] static bool ProcessKeyCapture(UiSystem& ui, UiContextHandle context, uint32_t keyCode, bool pressed,
                                                 bool modalBarrierActive) noexcept;
     static void SetNextSourceSequence(UiSystem& ui, UiContextHandle context, uint64_t sequence) noexcept;

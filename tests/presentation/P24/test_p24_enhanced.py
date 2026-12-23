@@ -932,6 +932,14 @@ class TestLiveProjectBuilderReexportCommonVsEnhanced(unittest.TestCase):
             )
             v_cfg_path.write_text(json.dumps(v_cfg, indent=2), encoding="utf-8")
             ev_out = tmp / "out_enhanced_vendor"
+            # Vendor admission alone cannot assert that parity tests already passed.
+            with self.assertRaises(PipelineError) as denied:
+                run_export_pipeline(project_dir=enh_vendor_proj, target="windows",
+                                    profile="release-2d-windows-static", out_dir=ev_out,
+                                    templates_root=templates_root)
+            self.assertEqual(denied.exception.code, "spine_external_evidence_required")
+            v_cfg["presentationProfile"]["spine"]["claimOfficialVendorV15Pass"] = False
+            v_cfg_path.write_text(json.dumps(v_cfg, indent=2), encoding="utf-8")
             run_export_pipeline(
                 project_dir=enh_vendor_proj,
                 target="windows",
@@ -944,6 +952,7 @@ class TestLiveProjectBuilderReexportCommonVsEnhanced(unittest.TestCase):
             evm = json.loads((ev_out / "build-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(evm["presentationProfile"]["spine"]["runtimeMode"], "OfficialSpineCpp42")
             self.assertTrue(evm["presentationProfile"]["spine"]["officialVendorAdmitted"])
+            self.assertFalse(evm["presentationProfile"]["spine"]["claimOfficialVendorV15Pass"])
 
             # 3. Tamper detection: mutating build-manifest presentationProfile must fail validate_manifest!
             tampered = copy.deepcopy(em1)

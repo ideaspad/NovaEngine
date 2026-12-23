@@ -26,6 +26,6 @@
 
 当前决定见 [RFC-0003 基础库与第三方依赖边界](0003-foundation.md)。[RFC-0002](0002-no-stl.md) 保留原禁令的历史依据。
 
-[开放提案 RFC-0001](0001-m0.md) · [草案 RFC-0005 统一 EntityHandle / EntityRef](0005-entity-handle-unification.md) · [模板](TEMPLATE.md) · [决策登记册](../adr/README.md)
+[评审中 RFC-0019 正式游戏运行链的提交与恢复](0019-runtime-transactions.md) · [开放提案 RFC-0001](0001-m0.md) · [草案 RFC-0005 统一 EntityHandle / EntityRef](0005-entity-handle-unification.md) · [模板](TEMPLATE.md) · [决策登记册](../adr/README.md)
 
 跨模块契约、核心依赖、业务目标、兼容或发行策略变更先记录方案。由集成负责人分配唯一编号，提案人写 Draft，列生产者与消费者，进入 In Review 时请相关负责人以同一判据比较。保留反对意见、缺失证据和尚未答复的问题。记录采纳、部分采纳、拒绝或撤回及其依据，标记 Closed。涉及架构的结论进入 ADR，需求与用例同步更新。局部实现修复沿用已有决定。

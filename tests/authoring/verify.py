@@ -16,7 +16,7 @@ QA_CLI = QA_CLI_DIR / "nova_qa.py"
 if str(QA_CLI_DIR) not in sys.path:
     sys.path.insert(0, str(QA_CLI_DIR))
 
-from qa_core.runner import build_toolchain_env, run_argv, validate_png_bytes
+from qa_core.runner import audit_link_map, build_toolchain_env, run_argv, validate_png_bytes
 
 DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/TASK-005-11/qa-20261215")
 REQUIRED_CPP_FLAGS = ("-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti", "-ffp-contract=off")
@@ -62,6 +62,46 @@ def injected_failure(rc: int, stderr: str, output: Path, *, step: str, code: str
         and isinstance(inner, dict) and inner.get("code") == cause
         and (stage is None or inner.get("stage") == stage)
     )
+
+
+def published_wasm_runner(publication: Path, cli: dict) -> Path:
+    """Check the public files, including both JS loaders' adjacent WASM modules."""
+    root = publication.resolve(strict=True)
+    if root != publication:
+        raise ValueError(f"Unexpected publication location: {root}")
+
+    def artifact(path: Path) -> Path:
+        if path.resolve(strict=True) != path or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Invalid published artifact: {path}")
+        return path
+
+    manifest = artifact(root / "qa-build-manifest.json")
+    summary = json.loads(manifest.read_text(encoding="utf-8"))
+    if summary != cli:
+        raise ValueError("QA build manifest differs from CLI output")
+    if summary["ok"] is not True or summary["publishedDir"] != str(root) or set(summary["runners"]) != {"wasm"}:
+        raise ValueError("Unexpected publication identity or runner set")
+
+    info = summary["runners"]["wasm"]
+    directory = root / "bin" / "wasm"
+    runner = directory / "nova_qa_runner.js"
+    purity = directory / "nova_qa_purity_probe.js"
+    link_map = directory / "nova_qa_runner.map"
+    for reported, expected in ((info["runnerPath"], runner), (info["purityPath"], purity),
+                               (info["linkMapAudit"]["mapPath"], link_map)):
+        if reported != str(expected):
+            raise ValueError(f"Expected published path {expected}, got {reported!r}")
+        artifact(expected)
+    for loader in (runner, purity):
+        if not loader.read_text(encoding="utf-8").strip():
+            raise ValueError(f"Empty JS loader: {loader}")
+        module = artifact(loader.with_suffix(".wasm"))
+        if not module.read_bytes().startswith(b"\0asm\1\0\0\0"):
+            raise ValueError(f"Invalid WASM header: {module}")
+    audit = audit_link_map(link_map)
+    if not audit["ok"] or audit != info["linkMapAudit"]:
+        raise ValueError(f"Published link map failed audit or changed: {audit}")
+    return runner
 
 
 def main() -> int:
@@ -139,13 +179,16 @@ def main() -> int:
         [*build_cmd, "--out", str(build_pub)],
         timeout=720,
     )
-    build_json = json.loads(b_out) if rc == 0 and b_out.strip() else {}
-    record(rc == 0 and build_json.get("ok") is True, f"QA-01 local build exit={rc}")
-    if rc != 0:
+    if not record(rc == 0, f"QA-01 local build exit={rc}"):
         print(b_err[-2000:], flush=True)
         return 1
-
-    wasm_runner = Path(build_json["runners"]["wasm"]["runnerPath"])
+    try:
+        build_json = json.loads(b_out)
+        wasm_runner = published_wasm_runner(build_pub, build_json)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        record(False, f"QA-01 published WASM verification failed: {exc}")
+        return 1
+    record(True, "QA-01 CLI and published manifest agree, JS/WASM files readable, published map re-audited")
 
     # Verify link maps, WASM imports, and purity probes from published build manifest.
     for abi in ("wasm",):

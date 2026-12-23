@@ -655,6 +655,21 @@ def verify_presentation_catalog_dir(
     return pres_manifest
 
 
+def resolve_effect_compiler(explicit: Path | None, env: dict[str, str]) -> Path | None:
+    """Use only a caller-provided host tool, never a path from the game project."""
+    if explicit is None:
+        configured = env.get("NOVA_VFX_COOK_CLI", "").strip()
+        if not configured:
+            return None
+        explicit = Path(configured)
+    if explicit.is_symlink() or not explicit.is_file():
+        raise BakerBridgeError(
+            "missing_effect_compiler_tool",
+            f"Invalid or missing P12 effect compiler executable: {explicit}",
+        )
+    return explicit.resolve()
+
+
 def cook_presentation_catalog_with_nova_baker(
     *,
     project_cfg: dict[str, Any],
@@ -831,19 +846,8 @@ def cook_presentation_catalog_with_nova_baker(
             "params": item.get("params"),
         })
 
-    resolved_effect_cli: Path | None = effect_compiler_path
-    if resolved_effect_cli is None:
-        env_cli = baker_env.get("NOVA_VFX_COOK_CLI", "").strip()
-        if env_cli:
-            resolved_effect_cli = Path(env_cli)
-    if resolved_effect_cli is not None:
-        if resolved_effect_cli.is_symlink() or not resolved_effect_cli.is_file():
-            raise BakerBridgeError(
-                "missing_effect_compiler_tool",
-                f"Invalid or missing P12 effect compiler executable: {resolved_effect_cli}",
-            )
-        resolved_effect_cli = resolved_effect_cli.resolve()
-    elif has_effect_asset:
+    resolved_effect_cli = resolve_effect_compiler(effect_compiler_path, baker_env) if has_effect_asset else None
+    if has_effect_asset and resolved_effect_cli is None:
         raise BakerBridgeError(
             "missing_effect_compiler_tool",
             "presentationCatalog contains Effect asset(s) but no P12 effect compiler (effect_compiler_path / NOVA_VFX_COOK_CLI) was supplied",
@@ -888,6 +892,17 @@ def cook_presentation_catalog_with_nova_baker(
         argv.extend(["--effect-compiler", str(resolved_effect_cli), "--effect-compiler-protocol", "p12_cli"])
     if effective_spine:
         argv.append("--allow-spine")
+    # A requested default of CpuOnly can still be part of a switchable package.
+    # Limit variants only when Compute was explicitly disabled for this project.
+    profile = project_cfg.get("presentationProfile")
+    compute = profile.get("compute") if isinstance(profile, dict) else None
+    explicitly_disabled = (
+        raw_cfg.get("allowCompute") is False
+        or feature_switches.get("compute") is False
+        or (isinstance(compute, dict) and compute.get("enabled") is False)
+    )
+    if has_effect_asset and not effective_compute and explicitly_disabled and gpu_backend not in _NON_COMPUTE_BACKENDS:
+        argv.append("--disable-effect-compute")
     if explicit_empty:
         argv.append("--allow-empty")
 

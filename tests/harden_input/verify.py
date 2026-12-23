@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -19,6 +20,12 @@ LOG_LOCK = threading.Lock()
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\unit-harden-8")
 DEFAULT_TOOLCHAIN_ROOT = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
 
@@ -285,7 +292,7 @@ def build_and_run(out: Path, env: dict, name: str, sanitizer: str = "") -> dict:
 
     map_path = build_dir / "harden_input_tests.map"
     map_text = map_path.read_text(encoding="utf-8", errors="replace")
-    hit = FORBIDDEN_LINK.search(map_text)
+    hit = FORBIDDEN_LINK.search(wasm_link_names(map_text))
     if hit:
         snippet = map_text[max(0, hit.start() - 80) : hit.end() + 80]
         raise RuntimeError(f"Forbidden link dependency in {map_path}: {snippet}")

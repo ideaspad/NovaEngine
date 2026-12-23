@@ -45,6 +45,7 @@ from .effect_hook import (
     EffectCompilerTool,
     EffectScanResult,
     compile_effect_source,
+    effect_cli_mode,
     scan_effect_source,
     validate_nef1_envelope,
     verify_catalog_readback,
@@ -591,6 +592,12 @@ def cook_presentation(
             assert effect_tool is not None
             extra_factors["compilerBuildDigest"] = effect_tool.build_digest
             extra_factors["compilerProtocol"] = effect_tool.protocol_version
+            # One host binary may be called through different protocols and
+            # may synthesize reflection in fixture builds. Neither that
+            # output nor a pre-migration entry may serve a production cook.
+            extra_factors["compilerTransport"] = effect_tool.protocol
+            extra_factors["useTestReflection"] = effect_tool.use_test_reflection
+            extra_factors["effectCliMode"] = effect_cli_mode(effect_tool, profile, caps)
             extra_factors["limitsDigest"] = limits_digest
             extra_factors["capabilitiesDigest"] = caps_digest
 

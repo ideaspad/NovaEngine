@@ -29,6 +29,10 @@ bool Conflict(const InputBinding& a, ContextGroupId groupA, const InputBinding& 
     return Uses(b, a.primaryCode) || Uses(b, a.negativeCode) || Uses(b, a.upCode) || Uses(b, a.downCode);
 }
 bool Composite(const InputBinding& b, ActionValueType type) {
+    if (IsTouchSlot(b) || IsMouseHover(b) || IsMouseWheelY(b)) {
+        return type == (IsMouseWheelY(b) ? ActionValueType::Axis1D : ActionValueType::Pointer) &&
+               !b.negativeCode && !b.upCode && !b.downCode && b.requiredModifiers == kModNone;
+    }
     if (!b.negativeCode && !b.upCode && !b.downCode) {
         return true;
     }

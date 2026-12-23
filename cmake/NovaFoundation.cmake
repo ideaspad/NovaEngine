@@ -4,6 +4,8 @@
 # INTERFACE options leak into consumers; each target records its own list in
 # ${CMAKE_BINARY_DIR}/target_options_<CONFIG>.txt at configure time.
 
+include("${CMAKE_CURRENT_LIST_DIR}/NovaMsvcIncludes.cmake")
+
 if(MSVC)
     set(NOVA_OWN_COMPILE_OPTIONS /W4 /permissive- /utf-8 /GR- /EHs-c- /fp:precise /Zc:__cplusplus)
     if(NOVA_STRICT_WARNINGS)
@@ -40,18 +42,18 @@ set_target_properties(nova_foundation PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 )
 
-# Dependency direction guard (BUILD-01 negative case): Foundation must not
-# depend on Kernel, PAL or any higher layer even if those directories appear.
-foreach(forbidden_dir kernel platform scene shells)
-    if(EXISTS "${_nova_foundation_root}/engine/${forbidden_dir}")
-        # Existence is allowed; compile-time inclusion is checked by
-        # cmake/check_foundation_links.py. This placeholder keeps the guard
-        # explicit in the target definition file.
-    endif()
-endforeach()
+# Mobile exports suppress runtime tests. Allow a separate opt-in isolation
+# check without adding any test executable or library to the packaged game.
+option(NOVA_VERIFY_FOUNDATION_LINKS "Enable standalone Foundation isolation target" OFF)
+if(MSVC AND NOVA_BUILD_FOUNDATION_TESTS)
+    add_executable(nova_foundation_intern_probe EXCLUDE_FROM_ALL
+        ${_nova_foundation_root}/tests/foundation_intern/probe.cpp)
+    target_link_libraries(nova_foundation_intern_probe PRIVATE nova_foundation)
+    nova_apply_own_target_options(nova_foundation_intern_probe)
+endif()
 
 # ---- standalone foundation tests ------------------------------------------
-if(NOVA_BUILD_FOUNDATION_TESTS)
+if(NOVA_BUILD_FOUNDATION_TESTS OR NOVA_VERIFY_FOUNDATION_LINKS)
     add_executable(nova_foundation_tests
         ${_nova_foundation_root}/engine/foundation/tests/test_main.cpp
         ${_nova_foundation_root}/engine/foundation/tests/test_memory.cpp
@@ -63,6 +65,9 @@ if(NOVA_BUILD_FOUNDATION_TESTS)
         ${_nova_foundation_root}/engine/foundation/tests/test_migration.cpp
     )
     target_link_libraries(nova_foundation_tests PRIVATE nova_foundation)
+    if(NOT NOVA_BUILD_FOUNDATION_TESTS)
+        set_property(TARGET nova_foundation_tests PROPERTY EXCLUDE_FROM_ALL TRUE)
+    endif()
     target_include_directories(nova_foundation_tests PRIVATE
         ${_nova_foundation_root}/engine/foundation
     )
@@ -71,29 +76,34 @@ if(NOVA_BUILD_FOUNDATION_TESTS)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
 
+    set(_nova_probe_flags "")
+    set(_nova_map "${CMAKE_BINARY_DIR}/nova_foundation_tests.map")
+    if(CMAKE_CONFIGURATION_TYPES)
+        set(_nova_map "${CMAKE_BINARY_DIR}/nova_foundation_tests_$<CONFIG>.map")
+    endif()
     if(EMSCRIPTEN)
+        set(NOVA_VERIFY_PLATFORM wasm)
         set(NOVA_TEST_LINK_OPTIONS
             -O2
             -sENVIRONMENT=node
             -sWASM_ASYNC_COMPILATION=0
             -sEXIT_RUNTIME=1
-            -Wl,-Map=${CMAKE_BINARY_DIR}/nova_foundation_tests.map
+            "-Wl,-Map=${_nova_map}"
         )
         set_target_properties(nova_foundation_tests PROPERTIES SUFFIX ".js")
     elseif(MSVC)
-        set(NOVA_TEST_LINK_OPTIONS "/MAP:${CMAKE_BINARY_DIR}/nova_foundation_tests.map")
+        set(NOVA_VERIFY_PLATFORM windows)
+        set(NOVA_TEST_LINK_OPTIONS "/MAP:${_nova_map}")
     elseif(ANDROID)
-        set(NOVA_TEST_LINK_OPTIONS
-            -O2
-            -Wl,-Map=${CMAKE_BINARY_DIR}/nova_foundation_tests.map
-        )
+        set(NOVA_VERIFY_PLATFORM android)
+        set(NOVA_TEST_LINK_OPTIONS -O2 "-Wl,-Map=${_nova_map}")
+        set(_nova_probe_flags "--target=${CMAKE_CXX_COMPILER_TARGET}" "--sysroot=${CMAKE_SYSROOT}")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        set(NOVA_VERIFY_PLATFORM ios)
+        set(NOVA_TEST_LINK_OPTIONS "-Wl,-map,${_nova_map}")
+        set(_nova_probe_flags "--ios-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
     else()
-        set(NOVA_TEST_LINK_OPTIONS
-            -O2
-            -static-libgcc
-            -Wl,--no-insert-timestamp
-            -Wl,-Map=${CMAKE_BINARY_DIR}/nova_foundation_tests.map
-        )
+        message(FATAL_ERROR "No Foundation isolation checker for ${CMAKE_SYSTEM_NAME}")
     endif()
     target_link_options(nova_foundation_tests PRIVATE ${NOVA_TEST_LINK_OPTIONS})
 
@@ -112,18 +122,21 @@ if(NOVA_BUILD_FOUNDATION_TESTS)
 
     # BUILD-03 verification helper. Requires Python 3; never replaces the
     # standalone cmake/check_foundation_links.py invocation recorded in evidence.
-    find_package(Python3 COMPONENTS Interpreter QUIET)
-    if(Python3_Interpreter_FOUND AND EMSCRIPTEN)
-        set(NOVA_VERIFY_PLATFORM "wasm")
-        set(NOVA_TEST_BINARY "${CMAKE_BINARY_DIR}/bin/nova_foundation_tests.js")
+    if(NOVA_VERIFY_FOUNDATION_LINKS)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    else()
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+    endif()
+    if(Python3_Interpreter_FOUND)
         add_custom_target(nova_verify_foundation_links
             COMMAND ${Python3_EXECUTABLE} ${_nova_foundation_root}/cmake/check_foundation_links.py
                 --root ${_nova_foundation_root}
                 --platform ${NOVA_VERIFY_PLATFORM}
                 --compiler ${CMAKE_CXX_COMPILER}
-                --map ${CMAKE_BINARY_DIR}/nova_foundation_tests.map
-                --binary ${NOVA_TEST_BINARY}
-                --work-dir ${CMAKE_BINARY_DIR}/verify_work
+                --map "${_nova_map}"
+                --binary "$<TARGET_FILE:nova_foundation_tests>"
+                --work-dir "${CMAKE_BINARY_DIR}/verify_work/$<CONFIG>"
+                ${_nova_probe_flags}
             DEPENDS nova_foundation_tests
             COMMENT "Verifying Foundation header closure, links and binary imports"
             VERBATIM

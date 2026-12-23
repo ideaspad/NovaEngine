@@ -378,6 +378,27 @@ Result<void> ReloadSession::PreparePrograms(Span<const ProgramId> programs, cons
         }
     }
 
+    // Schema history belongs to the program. It must survive periods with zero
+    // instances, otherwise a tombstone could be dropped and later reused.
+    for (size_t i = 0; i < m_preparedPrograms.Size(); ++i) {
+        const PreparedProgram& pending = m_preparedPrograms.Data()[i];
+        const ProgramId id = pending.id;
+        const ProgramRecord* active = FindProgram(id);
+        if (active == nullptr) {
+            cleanup();
+            return Result<void>::Failure(
+                Fail(diagnostic, ErrorCode::InvalidState, ReloadPhase::Migration, "active program missing", id));
+        }
+        auto valid = ValidateStateEvolution(active->program->Schema(), pending.program->Schema(), diagnostic);
+        if (!valid) {
+            cleanup();
+            if (diagnostic != nullptr) {
+                diagnostic->program = id;
+            }
+            return valid;
+        }
+    }
+
     // Stage state migrations against immutable candidates; live state/programs
     // and subscriptions are still completely untouched here.
     m_stagedStats = MigrationStats{};

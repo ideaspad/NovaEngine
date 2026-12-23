@@ -15,8 +15,26 @@ class Conflict(Exception):
     pass
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args], encoding="utf-8").strip()
+def checkout(claim):
+    # Resolve the calling worktree, shared ledger and (only for a claim) its
+    # baseline in one Git process, before taking the SQLite writer lock.
+    command = ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]
+    if claim:
+        command.extend(["--verify", "HEAD"])
+    probe = subprocess.run(command, capture_output=True, encoding="utf-8")
+    lines = probe.stdout.splitlines()
+    if probe.returncode and claim and len(lines) == 2:
+        # Unborn HEAD still prints both paths. Defer rejection so a conflict
+        # takes precedence, just as it did when HEAD was queried after check().
+        baseline = None
+    else:
+        if probe.stderr:
+            sys.stderr.write(probe.stderr)
+        probe.check_returncode()
+        if len(lines) != (3 if claim else 2):
+            raise ValueError("unexpected git rev-parse output")
+        baseline = lines[2] if claim else None
+    return Path(lines[0]).resolve(), Path(lines[1]), baseline
 
 
 def identifier(value):
@@ -87,7 +105,7 @@ def check(request, held):
                            f"{paths or sorted(resources) or 'same task'}")
 
 
-def execute(db, root, args):
+def execute(db, root, args, baseline):
     # A single database in the common Git directory covers all linked worktrees.
     # The read/check/append is one transaction, including multi-path reservations.
     db.execute("BEGIN IMMEDIATE")
@@ -112,8 +130,9 @@ def execute(db, root, args):
         check(record, [*current.values(), *legacy(root)])
         if args.action == "check":
             return dict(paths=paths, resources=resources, reserved=False)
-        record.update(owner=identifier(args.owner), baseline=git("rev-parse", "HEAD"),
-                      checkout=str(root))
+        if not baseline:
+            raise ValueError("cannot verify HEAD for claim")
+        record.update(owner=identifier(args.owner), baseline=baseline, checkout=str(root))
     else:
         if key not in current:
             raise Conflict(f"no local reservation for {task}")
@@ -155,10 +174,9 @@ def main():
         print(uuid4())
         return 0
     try:
-        root = Path(git("rev-parse", "--show-toplevel")).resolve()
-        common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        root, common, baseline = checkout(args.action == "claim")
         with closing(sqlite3.connect(common / "nova-claims.sqlite3", timeout=10)) as db, db:
-            result = execute(db, root, args)
+            result = execute(db, root, args, baseline)
         # A successful reservation must remain readable on legacy console encodings.
         output = json.dumps(result, ensure_ascii=False, indent=2)
         try:

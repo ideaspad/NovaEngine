@@ -168,27 +168,23 @@ bool FaultInjectablePairedStore::WriteCommitVoucher(const PairedRecord& record, 
 
 bool FaultInjectablePairedStore::ReadBestValidVoucher(PairedRecord& outLatest,
                                                       PairedRecord& outPrevious) const noexcept {
+    uint32_t slot = 0u;
+    return ReadVoucherSlots(outLatest, outPrevious, slot);
+}
+
+bool FaultInjectablePairedStore::ReadVoucherSlots(PairedRecord& latest, PairedRecord& previous,
+                                                 uint32_t& latestSlot) const noexcept {
     const bool valid0 = IsRecordChecksumValid(m_voucherSlots[0]);
     const bool valid1 = IsRecordChecksumValid(m_voucherSlots[1]);
-    outLatest = PairedRecord{};
-    outPrevious = PairedRecord{};
+    latest = PairedRecord{};
+    previous = PairedRecord{};
     if (!valid0 && !valid1) {
         return false;
     }
-    if (valid0 && !valid1) {
-        outLatest = m_voucherSlots[0];
-        return true;
-    }
-    if (!valid0 && valid1) {
-        outLatest = m_voucherSlots[1];
-        return true;
-    }
-    if (m_voucherSlots[0].commitGen >= m_voucherSlots[1].commitGen) {
-        outLatest = m_voucherSlots[0];
-        outPrevious = m_voucherSlots[1];
-    } else {
-        outLatest = m_voucherSlots[1];
-        outPrevious = m_voucherSlots[0];
+    latestSlot = valid1 && (!valid0 || m_voucherSlots[1].commitGen > m_voucherSlots[0].commitGen) ? 1u : 0u;
+    latest = m_voucherSlots[latestSlot];
+    if (valid0 && valid1) {
+        previous = m_voucherSlots[latestSlot ^ 1u];
     }
     return true;
 }
@@ -228,6 +224,14 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
         report.finalStage = UpdateStage::Idle;
         report.recoveryOutcome = RecoveryOutcome::CleanActive;
         report.activePair = currentActive;
+        return report;
+    }
+
+    // Reserve a nonzero generation before staging, without mutating the active pair.
+    if (currentActive.commitGen == UINT64_MAX) {
+        report.updateError = ErrorCode::OutOfCapacity;
+        report.finalStage = UpdateStage::RollingBack;
+        report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
         return report;
     }
 
@@ -309,6 +313,7 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
     marker.active = true;
     marker.candidateDigest = params.manifest.logicContentDigest;
     marker.candidateVersion = params.manifest.contentVersion;
+    marker.expectedCommitGen = currentActive.commitGen + 1u;
     marker.consecutiveFailures = 0;
     marker.maxConsecutiveFailures = params.maxConsecutiveFailures;
     marker.healthConfirmed = false;
@@ -381,15 +386,6 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
 
     // Stage 8: Atomic Commit via dual-slot commit voucher
     report.finalStage = UpdateStage::Committing;
-    if (currentActive.commitGen == UINT64_MAX) {
-        m_store.ClearStaging();
-        m_store.ClearTrialMarker();
-        report.updateError = ErrorCode::OutOfCapacity;
-        report.finalStage = UpdateStage::RollingBack;
-        report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
-        report.activePair = currentActive;
-        return report;
-    }
     PairedRecord nextPair{};
     nextPair.contentDigest = params.manifest.logicContentDigest;
     nextPair.contentVersion = params.manifest.contentVersion;
@@ -399,7 +395,7 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
     nextPair.securityVersion = params.manifest.securityVersion;
     nextPair.minSecurityVersion = verify.effectiveMinSecurityVersion;
     nextPair.minReadableContentVersion = candidateSave.minReadableContentVersion;
-    nextPair.commitGen = currentActive.commitGen + 1u;
+    nextPair.commitGen = marker.expectedCommitGen;
     nextPair.valid = true;
 
     if (params.injectFault == FaultPoint::BeforeCommitVoucher) {
@@ -447,28 +443,25 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
     report.finalStage = UpdateStage::Committed;
     report.updateError = ErrorCode::Ok;
     report.recoveryOutcome = RecoveryOutcome::CleanActive;
-    report.activePair = nextPair;
+    report.activePair = m_store.SelectedVoucher();
     report.preservedSaveRevision = nextPair.saveRevision;
     return report;
 }
 
 UpdateTransactionReport PairedUpdateCoordinator::RecordBootFailureAndRecover() noexcept {
-    TrialMarker marker = m_store.GetTrialMarker();
-    marker.active = true;
-    marker.healthConfirmed = false;
-    ++marker.consecutiveFailures;
-    if (marker.maxConsecutiveFailures == 0) {
-        marker.maxConsecutiveFailures = 2;
-    }
-    m_store.SetTrialMarker(marker);
-    return RecoverOnBoot();
+    return Recover(true);
 }
 
 UpdateTransactionReport PairedUpdateCoordinator::RecoverOnBoot() noexcept {
+    return Recover(false);
+}
+
+UpdateTransactionReport PairedUpdateCoordinator::Recover(bool recordFailure) noexcept {
     UpdateTransactionReport report{};
     PairedRecord latest{};
     PairedRecord previous{};
-    if (!m_store.ReadBestValidVoucher(latest, previous)) {
+    uint32_t latestSlot = 0u;
+    if (!m_store.ReadVoucherSlots(latest, previous, latestSlot)) {
         report.finalStage = UpdateStage::RepairRequired;
         report.updateError = ErrorCode::InvalidState;
         report.recoveryOutcome = RecoveryOutcome::RepairRequiredPreservedNewSave;
@@ -482,11 +475,50 @@ UpdateTransactionReport PairedUpdateCoordinator::RecoverOnBoot() noexcept {
         latestSave != nullptr ? latestSave->minReadableContentVersion : latest.minReadableContentVersion;
     report.preservedSaveRevision = currentSaveRev;
 
-    const TrialMarker marker = m_store.GetTrialMarker();
+    // A valid voucher can become ineligible after the policy changes. Do not
+    // publish it, adjust the slot, or discard trial evidence until admitted.
+    const auto eligibility = [this](const PairedRecord& pair) noexcept {
+        if (m_keyRing.IsContentRevoked(pair.contentDigest)) {
+            return VerifyRejectionReason::RevokedContent;
+        }
+        return pair.securityVersion < m_store.TrustedMinSecurityVersion()
+                   ? VerifyRejectionReason::SecurityVersionDowngrade
+                   : VerifyRejectionReason::None;
+    };
+    report.verifyReason = eligibility(latest);
+    if (report.verifyReason != VerifyRejectionReason::None) {
+        report.finalStage = UpdateStage::RepairRequired;
+        report.updateError = ErrorCode::IncompatibleContent;
+        report.recoveryOutcome = RecoveryOutcome::RepairRequiredRevokedFallback;
+        return report;
+    }
+    m_store.SetActiveIndexSlot(latestSlot);
+    TrialMarker marker = m_store.GetTrialMarker();
+    if (recordFailure) {
+        // A recovered commit clears its marker. Anchor the next failure to
+        // the selected content instead of treating it as an interrupted trial.
+        if (!marker.active) {
+            marker.candidateDigest = latest.contentDigest;
+            marker.candidateVersion = latest.contentVersion;
+            marker.expectedCommitGen = latest.commitGen;
+        }
+        marker.active = true;
+        marker.healthConfirmed = false;
+        // Zero denotes an interrupted commit. A long-lived repair state must never wrap to zero.
+        if (marker.consecutiveFailures != UINT32_MAX) {
+            ++marker.consecutiveFailures;
+        }
+        if (marker.maxConsecutiveFailures == 0) {
+            marker.maxConsecutiveFailures = 2;
+        }
+        m_store.SetTrialMarker(marker);
+    }
 
     // Case A: Commit voucher was written with higher commitGen before power loss (index lagged behind).
-    const bool candidateCommitted = marker.active && !marker.healthConfirmed &&
-                                    marker.candidateDigest.Equals(latest.contentDigest) &&
+    const bool matchesLatest = marker.expectedCommitGen != 0u && marker.expectedCommitGen == latest.commitGen &&
+                               marker.candidateVersion == latest.contentVersion &&
+                               marker.candidateDigest.Equals(latest.contentDigest);
+    const bool candidateCommitted = marker.active && !marker.healthConfirmed && matchesLatest &&
                                     marker.consecutiveFailures == 0;
     if (candidateCommitted) {
         // Complete commit recovery cleanly onto B.
@@ -501,7 +533,7 @@ UpdateTransactionReport PairedUpdateCoordinator::RecoverOnBoot() noexcept {
     }
 
     // Case B: Power loss occurred before commit voucher (latest is still A, staged/trial B was incomplete).
-    if (marker.active && !marker.candidateDigest.Equals(latest.contentDigest)) {
+    if (marker.active && !matchesLatest) {
         m_store.ClearStaging();
         m_store.ClearTrialMarker();
         report.committed = false;
@@ -527,8 +559,8 @@ UpdateTransactionReport PairedUpdateCoordinator::RecoverOnBoot() noexcept {
         }
         // Rule 2: If previous content A was revoked or violates trusted MinSecurityVersion ->
         // MUST NOT roll back to revoked/insecure A; enter RepairRequired!
-        if (m_keyRing.IsContentRevoked(previous.contentDigest) ||
-            previous.securityVersion < m_store.TrustedMinSecurityVersion()) {
+        report.verifyReason = eligibility(previous);
+        if (report.verifyReason != VerifyRejectionReason::None) {
             report.committed = false;
             report.finalStage = UpdateStage::RepairRequired;
             report.updateError = ErrorCode::IncompatibleContent;
@@ -563,7 +595,7 @@ UpdateTransactionReport PairedUpdateCoordinator::RecoverOnBoot() noexcept {
         report.committed = false;
         report.finalStage = UpdateStage::RollingBack;
         report.recoveryOutcome = RecoveryOutcome::RolledBackAfterTrialFailure;
-        report.activePair = rolledBack;
+        report.activePair = m_store.SelectedVoucher();
         const SavePartitionState* prevSave = m_store.FindPartition(previous.savePartitionId);
         report.preservedSaveRevision = prevSave != nullptr ? prevSave->saveRevision : previous.saveRevision;
         return report;

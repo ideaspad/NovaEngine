@@ -908,6 +908,43 @@ void TestGroup4DowngradeAndCompatibilityNegatives() noexcept {
         Check(repB.committed && repB.activePair.securityVersion == 3u && store.TrustedMinSecurityVersion() == 3u,
               "Commit B raises TrustedMinSecurityVersion to 3");
 
+        // Exercise a policy change on the actually committed B, including residue
+        // from the next update. Neither a rejected boot nor a retry can select A.
+        for (uint32_t mode = 0u; mode < 2u; ++mode) {
+            FaultInjectablePairedStore durable = store;
+            ReleaseKeyRing currentPolicy = ring;
+            PairedUpdateCoordinator boot(durable, currentPolicy);
+            Check(boot.RecoverOnBoot().recoveryOutcome == RecoveryOutcome::CleanActive,
+                  "G4 committed B accepted exactly at the trusted floor");
+            Check(durable.WriteFormalSave(2u, 43u, 2u, 2u, UINT64_C(0x43434343)) == ErrorCode::Ok,
+                  "G4 preserve active revision before recovery");
+            if (mode == 0u) {
+                Check(currentPolicy.RevokeContentDigest(mB.logicContentDigest) == ErrorCode::Ok,
+                      "G4 retire committed B");
+            } else {
+                durable.SetTrustedMinSecurityVersion(4u);
+            }
+            durable.SetStagedBytes(128u);
+            durable.SimulatePowerLoss();
+            for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+                const auto result = boot.RecoverOnBoot();
+                const auto* saved = durable.FindPartition(2u);
+                Check(!result.committed && result.finalStage == UpdateStage::RepairRequired &&
+                          result.recoveryOutcome == RecoveryOutcome::RepairRequiredRevokedFallback &&
+                          result.preservedSaveRevision == 43u && durable.StagedBytes() == 128u &&
+                          durable.ActiveIndexSlot() == 1u && saved && saved->saveRevision == 43u &&
+                          saved->payloadChecksum == UINT64_C(0x43434343),
+                      "G4 rejected committed B remains in repair without discarding revision 43");
+            }
+            const TrialMarker before = durable.GetTrialMarker();
+            const auto refused = boot.RecordBootFailureAndRecover();
+            Check(refused.finalStage == UpdateStage::RepairRequired && !refused.activePair.valid &&
+                      durable.GetTrialMarker().active == before.active &&
+                      durable.GetTrialMarker().consecutiveFailures == before.consecutiveFailures &&
+                      durable.GetTrialMarker().healthConfirmed == before.healthConfirmed,
+                  "G4 ineligible content cannot consume a trial attempt");
+        }
+
         // Attempt C (contentVersion=3 > 2, securityVersion=2 < 3) with caller passing stale minSecurityVersion=1!
         UpdateManifest mC = MakeTwoItemBaselineManifest(1u, kWebSigPairedCDowngrade);
         mC.contentVersion = 3u;

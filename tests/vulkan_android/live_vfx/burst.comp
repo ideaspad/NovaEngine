@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Burst {
+    vec2 velocity;
+    float limit;
+    float angularVelocity;
+    vec2 size;
+    float age;
+    float side;
+    uint count;
+} burst;
+layout(set = 0, binding = 0, std430) writeonly buffer Transforms { vec4 axes[]; };
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= burst.count) return;
+    float speed = length(burst.velocity);
+    float k = burst.limit > 0.0 && speed > burst.limit ? burst.limit / speed : 1.0;
+    float rotation = burst.angularVelocity * burst.age;
+    float c = cos(rotation), s = sin(rotation);
+    // Vulkan uses positive viewport height. NDC -1 is the top of the texture.
+    float scale = 2.0 / burst.side;
+    axes[2 * index] = vec4(burst.velocity * k * burst.age, vec2(c, s) * burst.size.x) * scale;
+    axes[2 * index + 1] = vec4(vec2(-s, c) * burst.size.y * scale, 0, 0);
+}

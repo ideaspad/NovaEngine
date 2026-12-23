@@ -42,6 +42,15 @@ private:
     FixedArray<QueueProgress, kMaxTrackedQueues> m_queues{};
 };
 
+// Captured after submission. An attempt alone is not a unique candidate identity.
+struct TargetPublishRequest {
+    LogicalTargetHandle handle{};
+    uint64_t frameAttempt = 0u;
+    SubmissionFenceToken submitToken{};
+    PhysicalAllocationId physicalAllocId{};
+    uint64_t contentVersion = 0u;
+};
+
 // State of a physical pool slot backing persistent/transient RenderTextures.
 enum class PhysicalSlotState : uint8_t {
     Free = 0,
@@ -177,6 +186,11 @@ public:
                                                                 bool presentedOk,
                                                                 const FenceCompletionState* fences = nullptr) noexcept;
 
+    // Single render-thread writer. On failure every candidate remains pending for
+    // retry or explicit rollback. The empty batch is a no-op for an initialized world.
+    [[nodiscard]] Result<void> PublishCandidateBatch(uint64_t worldKey, Span<const TargetPublishRequest> requests,
+                                                     const FenceCompletionState* fences = nullptr) noexcept;
+
     // Destroys a logical target: immediately closes handle lookup (subsequent calls -> InvalidHandle),
     // cancels undelivered readback tickets for this handle, and retires physical allocations once
     // all active leases and GPU fences complete. Next allocation in the slot increments generation.
@@ -273,6 +287,10 @@ public:
     [[nodiscard]] uint32_t CurrentDeviceEpoch() const noexcept { return m_deviceEpoch; }
     [[nodiscard]] bool IsPhysicalSlotReusable(PhysicalAllocationId allocId) const noexcept;
     [[nodiscard]] PhysicalSlotState GetPhysicalSlotState(PhysicalAllocationId allocId) const noexcept;
+    // A frame may sample a persistent target without redrawing it. Include the final reader
+    // in the same retirement frontier as the submission that produced the texture.
+    [[nodiscard]] Result<void> RecordPublishedUse(uint64_t worldKey, LogicalTargetHandle handle,
+                                                   SubmissionFenceToken useToken) noexcept;
 
 private:
     struct PhysicalSlot {
@@ -340,6 +358,10 @@ private:
         bool deliveryReserved = false;
     };
 
+    [[nodiscard]] static bool CanRecordQueue(const PhysicalSlot& slot, uint32_t queueId) noexcept;
+    TargetCommandReceipt CommitValidatedCandidate(LogicalSlot& logical, PhysicalSlot& physical,
+                                                  SubmissionFenceToken submitToken,
+                                                  const FenceCompletionState* fences) noexcept;
     [[nodiscard]] Result<LogicalSlot*> ResolveLogicalMutable(uint64_t worldKey, LogicalTargetHandle handle) noexcept;
     [[nodiscard]] Result<const LogicalSlot*> ResolveLogicalConst(uint64_t worldKey,
                                                                  LogicalTargetHandle handle) const noexcept;

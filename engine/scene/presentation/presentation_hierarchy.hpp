@@ -4,6 +4,27 @@
 
 namespace nova::scene {
 
+// Explicit, stable field numbers for the presentation-only scalar overlay.
+// Changes do not affect entity identity, topology, components or simulation.
+enum class VisualScalar : uint32_t {
+    LocalX = 1u,
+    LocalY = 2u,
+    Opacity = 3u,
+    Red = 4u,
+    Green = 5u,
+    Blue = 6u,
+    Basis00 = 7u,
+    Basis01 = 8u,
+    Basis10 = 9u,
+    Basis11 = 10u
+};
+
+struct VisualScalarWrite {
+    EntityRef target{};
+    VisualScalar field{};
+    float value = 0.0f;
+};
+
 struct PresentationNode {
     EntityHandle self{};
     EntityUUID uuid{};
@@ -244,6 +265,11 @@ public:
     [[nodiscard]] EntityRef ResolveUuid(EntityUUID uuid) const noexcept;
     [[nodiscard]] bool IsAlive(EntityRef ref) const noexcept;
 
+    [[nodiscard]] ErrorCode ReadVisualScalar(EntityRef target, VisualScalar field, float& out) const noexcept;
+    // On success, each scratch value contains the prior channel value. A failed
+    // write restores all inputs and leaves both versions and notifications intact.
+    [[nodiscard]] ErrorCode ApplyVisualScalars(Span<VisualScalarWrite> writes) noexcept;
+
     // Transactional batch commit evaluated in a candidate overlay before publishing.
     // On any command failure or PostUpdate failure, all committed state and notifications remain untouched.
     [[nodiscard]] Result<void> CommitBatch(Span<const SceneCommand> commands, BatchCommitReceipt* outReceipt = nullptr,
@@ -275,7 +301,7 @@ private:
     }
     void InsertChildOrdered(Array<PresentationNode>& nodes, uint32_t childIdx, uint32_t parentIdx) noexcept;
     void DetachNode(Array<PresentationNode>& nodes, uint32_t childIdx) noexcept;
-    void RefreshCommittedTree() noexcept;
+    [[nodiscard]] bool RefreshCommittedTree() noexcept;
 
     AllocatorContext m_alloc;
     const ComponentRegistry& m_registry;

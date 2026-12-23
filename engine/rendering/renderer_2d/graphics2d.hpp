@@ -12,7 +12,6 @@
 #include "sequence/error.hpp"
 #include "sequence/fixed_array.hpp"
 #include "sequence/span.hpp"
-#include "world/world.hpp"
 
 namespace nova::render {
 
@@ -60,18 +59,17 @@ struct SpriteVisualDesc {
     AtlasRegion atlasRegion{};
 };
 
-struct SceneSpriteBinding {
-    EntityHandle entity{};
-    // Supply persistent creation/paint order. Zero uses the live, generation-tagged
-    // entity identity within this world only, independent of visible-list compaction.
-    uint64_t stableOrder = 0;
-    SpriteVisualDesc visual{};
+// Stable value identity. No source world, adapter, or live entity handle is retained.
+struct SpriteIdentity2D {
+    uint64_t high = 0;
+    uint64_t low = 0;
+    bool operator==(const SpriteIdentity2D&) const = default;
 };
 
 // Pure immutable value snapshot of one extracted 2D sprite (DRAW-01).
 // Carries ZERO pointers or live SceneWorld/EntityHandle references.
 struct FrozenSpriteRecord {
-    EntityUUID entityId{};
+    SpriteIdentity2D entityId{};
     uint64_t entityStableId = 0;
     uint64_t stableOrder = 0;
     Transform2D worldTransform = Transform2D::Identity();
@@ -107,8 +105,6 @@ public:
     FrozenScene2DSnapshot(FrozenScene2DSnapshot&&) noexcept = default;
     FrozenScene2DSnapshot& operator=(FrozenScene2DSnapshot&&) noexcept = default;
 
-    [[nodiscard]] Result<void> ExtractFromScene(const SceneWorld& world, Span<const SceneSpriteBinding> bindings,
-                                                AllocatorContext allocator, ClockSource clock = ClockSource{}) noexcept;
     void Clear() noexcept { m_records.Clear(); }
 
     [[nodiscard]] Span<const FrozenSpriteRecord> Records() const noexcept { return m_records.AsSpan(); }
@@ -118,6 +114,7 @@ public:
     [[nodiscard]] uint64_t LastExtractCopyBytes() const noexcept { return m_lastExtractCopyBytes; }
 
 private:
+    friend struct SceneExtractor2D;
     Array<FrozenSpriteRecord> m_records;
     uint64_t m_sourceWorldKey = 0;
     OptionalMetric<uint64_t> m_lastExtractTimeNs = OptionalMetric<uint64_t>::Unavailable();

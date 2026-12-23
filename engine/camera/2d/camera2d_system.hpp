@@ -88,6 +88,10 @@ struct Camera2DSnapshot {
                                                const Rect2& worldBounds) noexcept;
 [[nodiscard]] Result<ViewProj2D> BuildViewProj2D(const ScreenLayout& layout, const Camera2DState& state,
                                                  bool applyVisualPixelSnap) noexcept;
+// Target pixels are already physical. Use the same checked projection for drawing and picking.
+// Empty viewports are clear-only and must not publish a camera inverse.
+[[nodiscard]] Result<ViewProj2D> BuildTargetViewProj2D(const PixelRect& viewport,
+                                                       const Camera2DState& state) noexcept;
 [[nodiscard]] Result<Vec2> TransformScreenToWorld(const ViewProj2D& viewProj, const ScreenLayout& layout,
                                                   Vec2 screenLogicalPos, float edgeTolerance = 0.0f) noexcept;
 [[nodiscard]] Result<ProjectedPoint2D> TransformWorldToScreen(const ViewProj2D& viewProj, const ScreenLayout& layout,

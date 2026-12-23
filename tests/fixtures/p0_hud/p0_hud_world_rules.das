@@ -28,6 +28,11 @@ def on_reset(var world : Runtime2DWorldCtx) {
                                 4.0f, 0u, 2.0f, 1, true)
     stage_camera_request(world, 320.0f, 192.0f, 1.0f, 0.0f, true, true, true, true)
     stage_ui_bind_text(world, "hud", "title_text", "Nova2D P0 HUD")
+    stage_ui_bind_text(world, "hud", "level_text", "1")
+    stage_ui_bind_i32(world, "hud", "score_text", 0)
+    stage_ui_bind_text(world, "hud", "action_label", "Action")
+    stage_ui_bind_text(world, "hud", "locale_label", "Language")
+    stage_ui_bind_text(world, "hud", "restart_label", "Restart")
     stage_ui_bind_text(world, "hud", "status_text", "READY")
 }
 
@@ -77,5 +82,5 @@ def on_step(var world : Runtime2DWorldCtx) {
         }
     }
     write_field_i64(world, typeGuid, 1ul, score)
-    stage_ui_bind_i32(world, "hud", "score", int(score))
+    stage_ui_bind_i32(world, "hud", "score_text", int(score))
 }

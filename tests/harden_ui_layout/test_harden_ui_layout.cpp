@@ -12,6 +12,7 @@
 #include "renderer2d.hpp"
 #include "text/utf8.hpp"
 #include "ui.hpp"
+#include "../font_runs/synthetic_run_host.hpp"
 
 namespace {
 
@@ -998,6 +999,7 @@ uint64_t RunSuiteTofuFallbackHarden() noexcept {
         }
 
         // 2. Missing codepoints, blocked codepoints, font-missing, and malformed UTF-8 in UiSystem!
+        test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig cfg{};
         cfg.allocator = fx.allocator;
@@ -1034,14 +1036,30 @@ uint64_t RunSuiteTofuFallbackHarden() noexcept {
             '9',
         };
         const StringView corruptStr(reinterpret_cast<const char*>(badUtf8Bytes), sizeof(badUtf8Bytes));
+        // Count bad bytes independently of the rejected fragment. No malformed
+        // run may enter the host or poison the glyph cache.
+        ui.SetRasterizer(&runHost);
         const UiTextMetrics mCorrupt = ui.MeasureText(corruptStr, 20, 1.0f).Value();
         CHECK(kSuite, mCorrupt.utf8Errors == 14u);
-        CHECK(kSuite, mCorrupt.missingCount == 14u);
+        CHECK(kSuite, mCorrupt.codepointCount == 18u && mCorrupt.missingCount == 1u);
+        CHECK(kSuite, runHost.runs == 0u && ui.GetAtlas()->Stats().hostRasterizeFailureCount == 1u);
+        CHECK(kSuite, ui.GetAtlas()->Stats().missingCodepointCount == 8u);
         CHECK(kSuite, mCorrupt.asciiCount == 3u); // 'O', 'K', '9'
         CHECK(kSuite, mCorrupt.cjkCount == 1u);   // '得'
         CHECK(kSuite, mCorrupt.widthPx > 0);
         fp = FoldU64(fp, mCorrupt.utf8Errors);
         fp = FoldI64(fp, mCorrupt.widthPx);
+        // The same 14 malformed bytes across 14 lines yield 14 failed runs.
+        uint8_t separate[28]{};
+        for (size_t i = 0; i < 14u; ++i) {
+            separate[2 * i] = badUtf8Bytes[2 + i];
+            separate[2 * i + 1] = '\n';
+        }
+        const auto split = ui.MeasureText(StringView(reinterpret_cast<const char*>(separate), sizeof(separate)), 20, 1.0f);
+        CHECK(kSuite, split && split.Value().utf8Errors == 14u && split.Value().missingCount == 14u);
+        CHECK(kSuite, runHost.runs == 0u && ui.GetAtlas()->Stats().hostRasterizeFailureCount == 15u);
+        CHECK(kSuite, ui.GetAtlas()->Stats().missingCodepointCount == 8u);
+        ui.SetRasterizer(desk);
 
         // Invalid UTF-8 must not enter the model or consume the field name. Retry with replacement text.
         const UiContextHandle ctx = ui.CreateContext(StringView("tofu_ctx"), 800, 600, 1.0f).Value();
@@ -1055,8 +1073,23 @@ uint64_t RunSuiteTofuFallbackHarden() noexcept {
         CHECK(kSuite, ui.LoadDocumentFromMemory(ctx, StringView(tofuRml), StringView("tofu.rml")).IsOk());
         CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
         fx.g2d.BeginFrame();
+        // The replacement character is valid UTF-8. A scalar-only fixture
+        // cannot accept the full run. Reject input and drawing until retry.
+        CHECK(kSuite, ui.RenderContext(ctx, &fx.g2d).IsErr());
+        CHECK(kSuite, !ui.IsInputEnabled(ctx) && fx.g2d.Items().IsEmpty());
+        const auto failed = ui.GetAtlas()->Stats().hostRasterizeFailureCount;
+        CHECK(kSuite, failed > 15u);
+        const auto missing = ui.GetAtlas()->Stats().missingCodepointCount;
+        runHost.missingRuns = true;
+        ui.SetRasterizer(&runHost);
+        ui.BeginFrame();
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        fx.g2d.BeginFrame();
         CHECK(kSuite, ui.RenderContext(ctx, &fx.g2d).IsOk());
         CHECK(kSuite, ui.GetRenderStats().drawCommandsLastFrame > 0u);
+        CHECK(kSuite, runHost.runs > 0u && ui.GetAtlas()->Stats().missingCodepointCount > missing);
+        CHECK(kSuite, ui.GetAtlas()->Stats().hostRasterizeFailureCount == failed);
+        ui.SetRasterizer(desk);
 
         // SetFontMissing(true) fallback & full recovery
         desk->SetFontMissing(true);
@@ -1271,6 +1304,7 @@ uint64_t RunSuiteLocaleSwitchHitTestCaptureFreeze() noexcept {
         RhiFixture fx;
         CHECK(kSuite, fx.Init(heap.Context()));
 
+        test::SyntheticRunHost runHost;
         UiSystem ui;
         UiSystemConfig cfg{};
         cfg.allocator = fx.allocator;
@@ -1433,7 +1467,18 @@ uint64_t RunSuiteLocaleSwitchHitTestCaptureFreeze() noexcept {
         CHECK(kSuite, pseudoRes.IsOk());
         const String pseudoTitle = std::move(pseudoRes.Value());
         CHECK(kSuite, pRep.outputCodePoints > pRep.sourceCodePoints);
+        // Accented pseudo-localization can require the complete run. A
+        // placeholder's advance cannot be used as the actual title width.
+        const auto previousFailures = ui.GetAtlas()->Stats().hostRasterizeFailureCount;
+        const auto unsupported = ui.MeasureText(pseudoTitle.View(), 20, 1.0f);
+        CHECK(kSuite, unsupported && !unsupported.Value().utf8Errors && unsupported.Value().missingCount == 1u);
+        CHECK(kSuite, ui.GetAtlas()->Stats().hostRasterizeFailureCount == previousFailures + 1u);
+        ui.SetRasterizer(&runHost);
         const UiTextMetrics pseudoMetrics = ui.MeasureText(pseudoTitle.View(), 20, 1.0f).Value();
+        CHECK(kSuite, runHost.runs > 0u && !pseudoMetrics.missingCount && !pseudoMetrics.utf8Errors);
+        CHECK(kSuite, pseudoMetrics.codepointCount == pRep.outputCodePoints);
+        CHECK(kSuite, ui.GetAtlas()->Stats().hostRasterizeFailureCount == previousFailures + 1u);
+        ui.SetRasterizer(ui.GetDesktopRasterizer());
         const LayoutBound tightBound{0.0f, 0.0f, 180.0f, 36.0f};
         const TextMeasurement measured{static_cast<float>(pseudoMetrics.widthPx),
                                        static_cast<float>(pseudoMetrics.lineHeightPx)};

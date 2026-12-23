@@ -12,6 +12,7 @@ public:
     Win32GlyphRasterizer& operator=(const Win32GlyphRasterizer&) = delete;
     ~Win32GlyphRasterizer() override;
 
+    [[nodiscard]] bool SupportsTextRuns() const noexcept override { return true; }
     [[nodiscard]] bool Open() noexcept;
     [[nodiscard]] GlyphRasterizerBackend BackendKind() const noexcept override {
         return GlyphRasterizerBackend::WindowsDirectWrite;

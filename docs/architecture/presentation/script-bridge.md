@@ -62,6 +62,28 @@ P01 为世界、场景、UI 与表现命令定义一张操作表。P21 从同一
 | 15 Spine | 轨道、皮肤、挂点矩阵、播放代次 | playTrack、setSkin、bindSocket、splitSlot，禁止保留供应商指针 |
 | 16 RmlUi | 文档租约、节点绑定代次、布局尺寸 | bindImage、bindVisual、unbind，旧节点禁止重定向到同名新窗口 |
 
+### 待确认的请求号
+
+解释器与 Nano 共同提供 `pres_receipt_id_at(world, index:uint):uint64`。当前世界和会话的活动回执按请求号升序排列，索引从 0 开始。越界、重置候选或没有活动条目时返回 0。请求号可以不连续，最多查询 64 项。确认后同一次调用中的剩余索引会前移，可先保存全部请求号再逐一确认，或在每次确认成功后重新取索引 0。确认失败时结束本轮处理。禁止依赖 Nano 内部的计数和数组布局。
+
+[重载回归](../../../tests/reload_dascript/verify.py)在相同脚本副本中验证两桥处理稀疏号、部分确认、重置与排空。旧入口、操作表和世界 API 版本不变。使用新函数须更新解释宿主或重生成 Nano 模块并重新导出。
+
+### Tween 和特效跨步控制
+
+同批内用 `pres_tween_control(world, tweenLocalRef, playGen, action, seekSec)`。下一步收到已发布的 Tween 创建回执后，在确认回执前用 `pres_receipt_handle(world, requestId)` 和 `pres_receipt_play_gen(world, requestId)` 读取实例和播放代次。使用 `pres_tween_control_handle(world, tweenHandle, playGen, action, seekSec)`，首参之后依次传 `uint64`、`uint`、`uint`、`float`。动作 0 到 3 依次为暂停、定位、停止、完成。接口返回值只报告暂存结果，实际是否生效要核对控制命令的回执。
+
+已发布的特效使用 `pres_effect_stop_emission_handle(world, instHandle, playGen, keepTail)` 和 `pres_effect_release_handle(world, instHandle, playGen)`。从特效创建回执获取 `uint64` 实例 ID 与 `uint` 播放代次，停止发射时另传 `bool` 保留余尾选项。原有批内入口保留。确认回执后无法再次从该请求读回句柄。
+
+各入口沿用操作 39、60、61 的命令布局和版本 1.0。批内引用写入 `targetLocalRef` 并清空 `keyA`。跨步入口将实例 ID 写入 `keyA` 并清空 `targetLocalRef`，合法范围为 1 至 4294967294，禁止截断或使用无效槽哨兵。双引用、缺失引用、零代次、越界动作及非有限或负秒数在暂存阶段拒绝。过期播放、世界切换及实例回收由消费方复核。调用方不得将批内局部号当成已发布实例。
+
+原入口、字段顺序、操作表摘要及世界 API 版本保持不变。新函数由本代解释器和 Nano 模块共同提供，使用新入口的工程需重新生成脚本和导出游戏壳。复测见 [P21 同脚本双桥](../../../tests/presentation/P21/p21_dual_bridge_rules.das)。
+
+### 声明式角色预览
+
+同一步创建窗口和角色时，调用 `pres_ui_bind_declared_visual(world, windowKey, slotKey, visualLocalRef)`。窗口和槽键是 [nova-view 声明](../../../engine/runtime_2d/presentation/ui_slot/README.md)中非零十进制值对应的 `uint64`。角色引用是同批较早创建并已启动 Spine 的实体引用。调用 `pres_ui_unbind_declared(world, windowKey, slotKey)` 可主动解绑。宿主在窗口提交后解析键。无匹配返回 `NotFound`，重名声明返回 `DuplicateKey`，调用方应读取并确认回执后再重试。
+
+这两个入口复用操作 57 和 58。声明式调用置 `flags=1`，`keyA/keyB` 分别为窗口键与槽键，`u32B=0`。显式租约入口保留 `flags=0` 与非零绑定代次。图片绑定不得使用声明式标志。桥验证覆盖高位键传输、地址混用拒绝和失败回执后的重试，实际窗口解析及预览呈现需另验。
+
 ### 单次调用方轨迹
 
 下面是跨轮伪代码，不能作为现有 daScript 程序编译。大写常量表示项目已声明的稳定键，`submit` 仅封闭日志，提交权在宿主。先预热快速路径需要的全部资源，异步变体先等表现轮获得就绪回执，再发依赖命令。预览只持有世界角色的显示引用。

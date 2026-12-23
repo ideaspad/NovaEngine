@@ -79,7 +79,7 @@ class EffectCompilerTool:
         build_digest: str = "",
         command_prefix: tuple[str, ...] = (),
         timeout_sec: float = 60.0,
-        use_test_reflection: bool = True,
+        use_test_reflection: bool = False,
     ) -> "EffectCompilerTool":
         """Construct a verified hook targeting P12's native nova_vfx_cook_cli binary."""
         exe_path = Path(executable).resolve()
@@ -519,6 +519,19 @@ def scan_effect_source(
         return EffectScanResult(source_sha256=src_sha, dependencies=tuple(deps), diagnostics=diags)
 
 
+def effect_cli_mode(tool: EffectCompilerTool, target_profile: str, capabilities: dict | None = None) -> str:
+    """The exact optional switch is also part of the effect cache key."""
+    if tool.protocol != PROTOCOL_P12_CLI:
+        return ""
+    if tool.use_test_reflection:
+        return "--test-reflection"
+    if capabilities is not None and capabilities.get("computeEnabled") is False:
+        return ""
+    if target_profile in ("windows_d3d12", "android_vulkan", "ios_metal"):
+        return "--live-timed"
+    return ""
+
+
 def compile_effect_source(
     tool: EffectCompilerTool,
     raw_source_bytes: bytes,
@@ -560,8 +573,9 @@ def compile_effect_source(
             out_rel = "outputs/effect.nbl1"
             out_path = workdir / out_rel
             cli_args = [str(src_file), str(out_path), "--tier", str(quality_tier), "--variant", str(variant)]
-            if tool.use_test_reflection or not reflection:
-                cli_args.append("--test-reflection")
+            mode = effect_cli_mode(tool, target_profile, capabilities)
+            if mode:
+                cli_args.append(mode)
             resp = _invoke_p12_cli(tool, "compile", cli_args, workdir)
             verified_out = _safe_workdir_file(workdir, out_rel)
             nbl1_payload = verified_out.read_bytes()

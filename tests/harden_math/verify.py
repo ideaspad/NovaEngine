@@ -31,6 +31,12 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from wasm_link_map import wasm_link_names
+finally:
+    sys.path.pop(0)
 DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_harden_math"
 
 MATH_HEADERS = (
@@ -356,7 +362,7 @@ def main() -> int:
         env,
     )
     map_text = wasm_rel_map.read_text(encoding="utf-8", errors="replace")
-    bad_map = FORBIDDEN_LINK_RE.search(map_text)
+    bad_map = FORBIDDEN_LINK_RE.search(wasm_link_names(map_text))
     require(bad_map is None, f"wasm_release link map contains forbidden dependency: {bad_map.group(0) if bad_map else ''}")
 
     _, wasm_imp_out = run_cmd(

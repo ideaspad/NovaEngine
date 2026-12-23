@@ -487,8 +487,8 @@ struct NanoAotScriptHostImpl {
     Result<void> PopulateWorldCtx(IScriptWorldContext& world, TWorldCtx& wctx) noexcept {
         static_assert(sizeof(wctx.uiEvents) == kScriptMaxUiEventsPerStep * sizeof(wctx.uiEvents[0]),
                       "Regenerate the Nano world context after changing UI input capacity");
-        static_assert(sizeof(wctx.actions) / sizeof(wctx.actions[0]) == 32u,
-                      "TD-017: Keep NanoAOT inbound action capacity locked at 32 to match interpreter");
+        static_assert(sizeof(wctx.actions) / sizeof(wctx.actions[0]) == 64u,
+                      "Regenerate the Nano world context after changing the action map capacity");
         const StringView worldDigest = world.PresentationProtocolDigest();
         if (!worldDigest.IsEmpty() && worldDigest != StringView(kScriptPresentationProtocolDigestSha256)) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "presentation protocol digest mismatch");
@@ -543,7 +543,8 @@ struct NanoAotScriptHostImpl {
         const uint32_t declaredActions = world.DeclaredActionCount();
         const uint32_t ptrCount = world.ActivePointerCount();
         const uint32_t evCount = world.UiActionEventCount();
-        if (declaredActions > 32u || ptrCount > 16u || evCount > WorldInputStringScratch::kMaxUiEvents) {
+        if (declaredActions > FixedArrayLen(wctx.actions) || ptrCount > 16u ||
+            evCount > WorldInputStringScratch::kMaxUiEvents) {
             return Result<void>::Failure(MakeAotScriptError(
                 ErrorCode::OutOfCapacity, "NanoAOT input snapshot overflow", 40u));
         }
@@ -1621,7 +1622,9 @@ Result<void> NanoAotScriptHost2D::BindFieldSchema(const ScriptFieldSchemaDesc& c
     const uint32_t curCount = m_impl->fieldCount <= kMaxScriptFields ? m_impl->fieldCount : kMaxScriptFields;
     for (uint32_t i = 0u; i < curCount; ++i) {
         const uint64_t fid = m_impl->fields[i].fieldId;
-        if (IsSchemaTombstone(candidateSchema, fid) || FindSchemaField(candidateSchema, fid) == nullptr) {
+        const ScriptFieldDesc* field = FindSchemaField(candidateSchema, fid);
+        if (IsSchemaTombstone(candidateSchema, fid) || field == nullptr ||
+            (field->flags & ScriptFieldWritable) == 0u) {
             ++m_impl->bindingFailures;
             return m_impl->FieldSchemaFailure(fid, "existing script field incompatible with bound schema");
         }
@@ -1766,7 +1769,8 @@ Result<void> NanoAotScriptHost2D::ImportState(Span<const ScriptFieldKV> fields) 
         m_impl->fieldBool[i] = candidate[i].value != 0 ? 1 : 0;
     }
     m_impl->fieldCount = n;
-    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    // Like ExportState, a successful state transfer may be a rollback. Preserve the
+    // script diagnostic until the next invocation, reset or reload reports its own result.
     return Result<void>::Success();
 }
 

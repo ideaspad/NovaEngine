@@ -190,3 +190,19 @@ unexpected=0 injected=1
   - `python -B probes/shader/audit_toolchain.py --output "C:/AA/.temp/NovaEngine/TASK-001-04/review-20261215/sh01-audit"` -> `Status: PASS (ready_for_sh02_to_sh05=True)`，SHA-256 `4a26eff40ce20db2c0be0a3f0b294b119d44d70f54eaf10d18f69e04400f6b2e`（exit 0）。
   - `python -B probes/shader/run.py --output "C:/AA/.temp/NovaEngine/TASK-001-04/review-20261215/recheck"` -> Slang 与 GLSL 450 两条全链路在 RTX 2070 Vulkan 1.3（`frames=26 unexpected=0 injected=0` + 错误注入命中 `VUID-VkBufferCreateInfo-size-00912`）与 Chrome Headless WebGL2 全部一致，`PASS`（exit 0）。
 - 准予签收 `TASK-001-04`（`SH-01..SH-05`）为 **Done**。移动端、微信小游戏、其他 GPU 与正式 RHI 管线按上文保留未覆盖范围。
+
+## 2026-12-20 RTX 3060 Ti 独立复验
+
+本次复核 TASK-001-04 的 SH-01 至 SH-05。依据 [FR-001-04](../../specs/001-m0/spec.md) 和 [RHI §5.1–5.2](../../docs/rhi.md)，在第二台主机上对照 Vulkan、WebGL2 和原参考图。RTX 2070 仍是默认档。新档需显式选择，两台设备的证据分开记录。
+
+在装有 Vulkan 加载器、Khronos 验证层、Chrome 和 w64devkit 的 Windows x64 主机上，将 `VULKAN_SDK` 指向带有头文件、导入库和着色器工具的 SDK，确保该 SDK 的 Bin 和 w64devkit 的 bin 位于本次进程的 PATH 前部。为两条命令分别指定新的仓外空目录。以下为本次在隔离副本根目录执行的入口，使用相同的四个改动文件及原来的全部着色器输入。
+
+```powershell
+python -B probes/shader/run.py --device-profile rtx3060ti --output F:/NovaChecks/high20/build/graphics/gpu-p1-a1/local
+python -B probes/shader/run.py --output F:/NovaChecks/high20/build/graphics/gpu-p1-a2/default
+```
+
+- **显式档通过**。Windows 10 19045，NVIDIA GeForce RTX 3060 Ti 独显，PCI `10de:24c9`，驱动 560.94，Vulkan 设备 API 1.3.280，申请 1.3，Khronos 验证层 1.4.363。Chrome 159.0.8154.110 使用 ANGLE Direct3D 11 和同一型号及设备 ID。w64devkit 2.3.0 提供 GCC 15.1.0，Vulkan SDK 1.4.363.1 提供 Slang 2026.17。注入错误命中 `VUID-VkBufferCreateInfo-size-00912`。正常绘制未产生验证告警或错误。
+- **像素复核**。Slang、手写 GLSL 450 路线各运行 26 帧。逐帧重读 Vulkan、WebGL2 FBO、画布与参考图。两条路线相同输出之间、各路线的 Vulkan 与 WebGL2 之间，最大通道差均为 0。对参考图最大通道差为 1，各帧均满足原容差。保留槽位冲突、布局漂移、不支持的采样负例。355 项清单哈希复核一致，`manifest.json` SHA-256 为 `7c4dbc6e6c8eb101c5be4eacfdfe9f3f23b2a083a3cc388068aea1710f68f209`。
+- **默认档按预期拒绝**。同一 RTX 3060 Ti 不传选项时，工具链审核通过，Vulkan 设备选择报 `FAIL RTX 2070 with Vulkan 1.3`，进程退出 1。没有改写 12 月 15 日的 RTX 2070 结果。Python 测试 13/13 通过，额外在 CPU 上核对两种设备过滤逻辑，覆盖错卡、错误 PCI ID、软件渲染、错误 API 版本和未知档位。
+- **证据范围**。仓外 `F:/NovaChecks/high20/build/graphics/` 下的 `p1/inventory.json`、`gpu-p1-a1/readback.json` 及 `gpu-p1-a2/default.log` 分别保留源文件摘要、读回复核和默认拒绝。仅证明该机的独立探针，不外推到其他设备、正式 RHI 管线、性能预算或发布审批。

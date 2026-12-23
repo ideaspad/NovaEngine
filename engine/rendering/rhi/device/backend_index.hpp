@@ -75,7 +75,7 @@ public:
 
 private:
     void ReleaseStorage() noexcept;
-    [[nodiscard]] BackendLiveSlotHeader* ResolveLive(u64 handleRaw) const noexcept;
+    [[nodiscard]] u8* ResolveLiveBytes(u64 handleRaw) const noexcept;
     [[nodiscard]] size_t FindRetiredBucket(u64 backendId) const noexcept;
 
     AllocatorContext m_allocator{};

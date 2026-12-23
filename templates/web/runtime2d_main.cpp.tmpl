@@ -23,11 +23,40 @@
 #include "text/string.hpp"
 #include "webgl2_device.hpp"
 
+// The synchronous package hook is installed only on modules with startup assets.
+EM_JS(int, NovaJsMountInitialPackage, (), {
+    try {
+        const mount = Module.novaMountInitialPackage;
+        return !mount || mount() === 1 ? 1 : 0;
+    } catch (_) {
+        return 0;
+    }
+});
+
 // The host owns these temporary UTF-8 buffers only for the duration of nova_r2d_init.
 EM_JS(uint32_t, NovaJsProjectUiFile, (uint32_t index, uint32_t field), {
     const files = Module.novaProjectUiFiles;
     if (!files) return 0;
     return field === 4 ? files.length : files[index][field];
+});
+
+EM_JS(uint32_t, NovaJsProjectLocale, (uint32_t index, uint32_t field), {
+    const files = Module.novaProjectLocales;
+    if (!files) return 0;
+    return field === 4 ? files.length : files[index][field];
+});
+
+EM_JS(uint32_t, NovaJsLocaleFallback, (uint32_t index, uint32_t field), {
+    const edges = Module.novaLocaleFallbacks;
+    if (!edges) return 0;
+    return field === 4 ? edges.length : edges[index][field];
+});
+
+// Only valid during nova_r2d_init. Each row borrows one verified PNG.
+EM_JS(uint32_t, NovaJsProjectTexture, (uint32_t index, uint32_t field), {
+    const rows = Module.novaProjectTextures;
+    if (!rows) return 0;
+    return field === 9 ? rows.length : (rows[index][field] || 0);
 });
 
 // PAL §4.1.1 / G15 Web AsyncVFS producer dispatch bridges into JS Module hooks (lossless 32-bit hi/lo words).
@@ -105,6 +134,7 @@ bool gScriptInited = false;
 #endif
 Runtime2DApp gApp;
 bool gInitialized = false;
+bool gMounting = false;
 bool gContextLost = false;
 uint32_t gContextLostCount = 0u;
 uint32_t gContextRestoredCount = 0u;
@@ -189,15 +219,34 @@ const char* SimulationModeJsonLiteral(SimulationMode mode) noexcept {
 }
 
 Array<uint8_t> gReadbackRgba;
-Array<char> gActiveVfxJson;
 WebGL2DefaultFramebuffer gDefaultFb{};
 bool gHasDefaultFb = false;
 bool gReadbackRequested = false;
 char gLastError[512]{};
 char gJsonBuf[32768]{};
 
+// Never accept a weaker selection from JavaScript. A real mount also
+// checks the linked runtime's capability before it commits the catalog.
+constexpr bool kProjectSpineEnabled = {{PRESENTATION_SPINE_ENABLED}} != 0;
+constexpr bool kProjectSpineRequired = {{PRESENTATION_SPINE_REQUIRED}} != 0;
+constexpr bool kProjectSpineOfficial = {{PRESENTATION_SPINE_OFFICIAL}} != 0;
+constexpr bool kRequireOfficialSpine = kProjectSpineRequired || kProjectSpineOfficial;
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE == 1 && defined(NOVA_SPINE_VENDOR_RUNTIME) && NOVA_SPINE_VENDOR_RUNTIME == 1
+constexpr bool kOfficialSpineLinked = true;
+#else
+constexpr bool kOfficialSpineLinked = false;
+#endif
+constexpr bool kSpineSelectionValid = kRequireOfficialSpine == kOfficialSpineLinked &&
+    (!kRequireOfficialSpine || (kProjectSpineEnabled && kProjectSpineOfficial));
+
+[[nodiscard]] constexpr bool AcceptSpineSelection(int enabled, int empty) noexcept {
+    return kSpineSelectionValid && enabled == (kProjectSpineEnabled ? 1 : 0) &&
+           (!kRequireOfficialSpine || empty == 0);
+}
+
 // TD-025 cold-start presentation profile & project material registry state (zero STL, fixed capacity).
 struct HostPresentationProfileState {
+    bool catalogMounted = false;
     bool configured = false;
     bool explicitEmptyCatalog = false;
     bool spineEnabled = false;
@@ -211,15 +260,15 @@ struct HostRegisteredMaterialRecord {
     render::BlendMode2D blendMode = render::BlendMode2D::Alpha;
     bool isMesh = false;
     bool checkVertexLayout = false;
-    presentation::LayoutDigest32 vsLayoutSha256{};
-    presentation::LayoutDigest32 fsLayoutSha256{};
-    presentation::LayoutDigest32 materialLayoutSha256{};
-    presentation::LayoutDigest32 vertexLayoutSha256{};
-    char materialId[presentation::kMaxMaterialIdBytes]{};
-    char passId[presentation::kMaxPassIdBytes]{};
+    ::nova::runtime2d::presentation::LayoutDigest32 vsLayoutSha256{};
+    ::nova::runtime2d::presentation::LayoutDigest32 fsLayoutSha256{};
+    ::nova::runtime2d::presentation::LayoutDigest32 materialLayoutSha256{};
+    ::nova::runtime2d::presentation::LayoutDigest32 vertexLayoutSha256{};
+    char materialId[::nova::runtime2d::presentation::kMaxMaterialIdBytes]{};
+    char passId[::nova::runtime2d::presentation::kMaxPassIdBytes]{};
 };
 
-constexpr size_t kMaxHostProjectMaterials = presentation::kDefaultMaterialPipelineSlots;
+constexpr size_t kMaxHostProjectMaterials = ::nova::runtime2d::presentation::kDefaultMaterialPipelineSlots;
 HostPresentationProfileState gPresProfile{};
 HostRegisteredMaterialRecord gHostMaterials[kMaxHostProjectMaterials]{};
 
@@ -308,13 +357,13 @@ void ResetHostPresentationState() noexcept {
         if (!pipe.IsValid()) {
             return false;
         }
-        presentation::ExpectedMaterialLayout expected{};
+        ::nova::runtime2d::presentation::ExpectedMaterialLayout expected{};
         expected.vsLayoutSha256 = rec.vsLayoutSha256;
         expected.fsLayoutSha256 = rec.fsLayoutSha256;
         expected.materialLayoutSha256 = rec.materialLayoutSha256;
         expected.vertexLayoutSha256 = rec.vertexLayoutSha256;
         expected.checkVertexLayout = rec.checkVertexLayout;
-        Result<void> rb = presentation::RebindRuntimeMaterialPipeline(
+        Result<void> rb = ::nova::runtime2d::presentation::RebindRuntimeMaterialPipeline(
             gApp, rec.materialSlotId, newGen, newEpoch, pipe, &expected);
         if (rb.IsErr()) {
             return false;
@@ -360,6 +409,7 @@ struct ActiveAsyncTicketSlot {
     bool active = false;
     RuntimeAsyncReadTicket ticket{};
     uint64_t declaredBytes = 0u;
+    bool cancelPending = false;
 };
 
 struct AsyncStagingSlot {
@@ -391,7 +441,7 @@ uint32_t NextStagingToken() noexcept {
         }
     }
     if (freeSlot == kMaxActiveAsyncTickets) return false;
-    gActiveAsyncTickets[freeSlot] = ActiveAsyncTicketSlot{true, ticket, declaredBytes};
+    gActiveAsyncTickets[freeSlot] = ActiveAsyncTicketSlot{true, ticket, declaredBytes, false};
     return true;
 }
 
@@ -406,9 +456,11 @@ void RemoveActiveAsyncTicket(RuntimeAsyncReadTicket ticket) noexcept {
     }
 }
 
-bool FindActiveAsyncTicket(RuntimeAsyncReadTicket ticket, uint64_t& outDeclaredBytes) noexcept {
+bool FindActiveAsyncTicket(RuntimeAsyncReadTicket ticket, uint64_t& outDeclaredBytes,
+                           bool acceptCancellation = false) noexcept {
     for (size_t i = 0u; i < kMaxActiveAsyncTickets; ++i) {
         if (gActiveAsyncTickets[i].active && SameAsyncTicket(gActiveAsyncTickets[i].ticket, ticket)) {
+            if (gActiveAsyncTickets[i].cancelPending && !acceptCancellation) return false;
             outDeclaredBytes = gActiveAsyncTickets[i].declaredBytes;
             return true;
         }
@@ -459,7 +511,20 @@ ErrorCode MapJsAsyncErrorCode(int32_t jsCode) noexcept {
 
 bool CompleteAppAsyncRead(RuntimeAsyncReadTicket ticket, ErrorCode err, Span<const uint8_t> payload) noexcept {
     uint64_t declaredBytes = 0u;
-    if (!gInitialized || !FindActiveAsyncTicket(ticket, declaredBytes)) return false;
+    if (!gInitialized || !FindActiveAsyncTicket(ticket, declaredBytes, err == ErrorCode::Canceled)) return false;
+    // A terminal failure may be reported with the ticket instead of a staging
+    // token. Reclaim only that producer's buffer once its work has stopped.
+    if (err != ErrorCode::Ok) {
+        for (auto& slot : gAsyncStaging) {
+            if (slot.active && SameAsyncTicket(slot.ticket, ticket)) {
+                slot.active = false;
+                slot.token = 0u;
+                slot.ticket = RuntimeAsyncReadTicket{};
+                slot.buffer.Reset();
+                break;
+            }
+        }
+    }
     RemoveActiveAsyncTicket(ticket);
     return gApp.CompleteAsyncRead(ticket, err, payload);
 }
@@ -491,7 +556,14 @@ void WireAsyncReadProducerHooks() noexcept {
         return Result<void>::Success();
     };
     hooks.onCancel = [](void*, RuntimeAsyncReadTicket ticket) noexcept {
-        RemoveActiveAsyncTicket(ticket);
+        // Keep the PAL reservation until the producer confirms cancellation. The
+        // outstanding ticket can no longer start staging or publish a result.
+        for (auto& slot : gActiveAsyncTickets) {
+            if (slot.active && SameAsyncTicket(slot.ticket, ticket)) {
+                slot.cancelPending = true;
+                break;
+            }
+        }
         NovaJsNotifyAsyncReadCancel(
             static_cast<uint32_t>(ticket.session >> 32u), static_cast<uint32_t>(ticket.session & UINT64_C(0xFFFFFFFF)),
             static_cast<uint32_t>(ticket.world >> 32u), static_cast<uint32_t>(ticket.world & UINT64_C(0xFFFFFFFF)),
@@ -503,30 +575,6 @@ void WireAsyncReadProducerHooks() noexcept {
 
 void ClearAsyncReadProducerHooks() noexcept {
     gApp.SetAsyncReadProducerHooks(RuntimeAsyncReadProducerHooks{});
-}
-
-bool ContainsSubstrBytes(const Array<char>& buf, const char* needle) noexcept {
-    if (buf.IsEmpty() || !needle || !*needle) return false;
-    const size_t nlen = strlen(needle);
-    if (buf.Size() < nlen) return false;
-    for (size_t i = 0u; i <= buf.Size() - nlen; ++i) {
-        if (memcmp(buf.Data() + i, needle, nlen) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool StoreActiveVfxJson(const char* src, size_t len) noexcept {
-    gActiveVfxJson.Reset();
-    if (!src || len == 0u) return true;
-    Array<char> tmp(gScratchHeap.Context());
-    if (!tmp.Reserve(len)) return false;
-    for (size_t i = 0u; i < len; ++i) {
-        if (!tmp.TryPushBack(src[i])) return false;
-    }
-    gActiveVfxJson = static_cast<Array<char>&&>(tmp);
-    return true;
 }
 
 void SetLastError(const char* msg) noexcept {
@@ -698,7 +746,6 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
     gDefaultFb = WebGL2DefaultFramebuffer{};
     gReadbackRequested = false;
     gReadbackRgba.Reset();
-    gActiveVfxJson.Reset();
     ResetHostPresentationState();
     gCanvasSelector[0] = '\0';
     gBuildId[0] = '\0';
@@ -740,6 +787,10 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_verify_runtime_abi(const char* gameId, const c
         schemaView != StringView(kFrozenApiSchemaSha256)) {
         SetLastError("abi: apiSchemaSha256 mismatch");
         return -4;
+    }
+    if (!kSpineSelectionValid) {
+        SetLastError("abi: Spine vendor selection mismatch");
+        return -11;
     }
     if (kCompiledSimulationMode != SimulationMode::ScriptDriven) {
         SetLastError("abi: SimulationMode::ScriptDriven required");
@@ -797,7 +848,15 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     const char* buildId, uint32_t sessionIdLo, uint32_t sessionIdHi,
     const uint8_t* shaderManifest, uint32_t shaderManifestLen,
     const uint8_t* builtinNvsh, uint32_t builtinNvshLen) {
+    if (gMounting) {
+        SetLastError("cannot initialize during startup package mount");
+        return 0;
+    }
     SetLastError("");
+    if (!kSpineSelectionValid) {
+        SetLastError("presentation: Spine vendor selection mismatch");
+        return 0;
+    }
     // The shipping host must provide both verified artifacts on every initialization.
     // Check the WASM memory intervals before taking a span or disturbing an active session.
     const size_t heapSize = emscripten_get_heap_size();
@@ -809,6 +868,118 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
         !validBytes(builtinNvsh, builtinNvshLen, 64u * 1024u * 1024u)) {
         SetLastError("missing or invalid shader package range");
         return 0;
+    }
+    // Extra tables must be present before Initialize freezes the locale graph.
+    // The runtime also checks the combined capacity with built-in overrides.
+    InitialLocaleCsv localeTables[16]{};
+    const uint32_t localeCount = NovaJsProjectLocale(0u, 4u);
+    if (localeCount > 16u) {
+        SetLastError("too many initial locale tables");
+        return 0;
+    }
+    for (uint32_t i = 0u; i < localeCount; ++i) {
+        const auto* tag = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsProjectLocale(i, 0u)));
+        const auto* csv = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsProjectLocale(i, 2u)));
+        const uint32_t tagLength = NovaJsProjectLocale(i, 1u);
+        const uint32_t csvLength = NovaJsProjectLocale(i, 3u);
+        if (!validBytes(tag, tagLength, 31u) || !validBytes(csv, csvLength, 16u * 1024u * 1024u)) {
+            SetLastError("invalid initial locale table range");
+            return 0;
+        }
+        localeTables[i].tag = StringView(reinterpret_cast<const char*>(tag), tagLength);
+        localeTables[i].csv = StringView(reinterpret_cast<const char*>(csv), csvLength);
+    }
+    // Preserve the declared order for multi-parent locale fallback.
+    Array<ProjectLocaleFallback> localeEdges(gScratchHeap.Context());
+    const uint32_t edgeCount = NovaJsLocaleFallback(0u, 4u);
+    if (edgeCount > 16u * 8u || !localeEdges.Reserve(edgeCount)) {
+        SetLastError("invalid locale fallback count or allocation failure");
+        return 0;
+    }
+    for (uint32_t i = 0u; i < edgeCount; ++i) {
+        const auto* from = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsLocaleFallback(i, 0u)));
+        const auto* to = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsLocaleFallback(i, 2u)));
+        const uint32_t fromLength = NovaJsLocaleFallback(i, 1u);
+        const uint32_t toLength = NovaJsLocaleFallback(i, 3u);
+        if (!validBytes(from, fromLength, 31u) || !validBytes(to, toLength, 31u)) {
+            SetLastError("invalid locale fallback range");
+            return 0;
+        }
+        const ProjectLocaleFallback edge{
+            StringView(reinterpret_cast<const char*>(from), fromLength),
+            StringView(reinterpret_cast<const char*>(to), toLength)};
+        if (!localeEdges.TryPushBack(edge)) {
+            SetLastError("locale fallback allocation failed");
+            return 0;
+        }
+    }
+    InitialProjectTexturePng textures[64]{};
+    const uint32_t textureCount = NovaJsProjectTexture(0u, 9u);
+    if (textureCount > 64u) {
+        SetLastError("too many initial project textures");
+        return 0;
+    }
+    for (uint32_t i = 0u; i < textureCount; ++i) {
+        const auto* png = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsProjectTexture(i, 5u)));
+        const uint32_t length = NovaJsProjectTexture(i, 6u);
+        const uint32_t pma = NovaJsProjectTexture(i, 4u);
+        const auto* path = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsProjectTexture(i, 7u)));
+        const uint32_t pathLength = NovaJsProjectTexture(i, 8u);
+        if (pma > 1u || !validBytes(png, length, 32u * 1024u * 1024u) ||
+            !validBytes(path, pathLength, 0x7FFFFFFEu)) {
+            SetLastError("invalid initial project texture range or alpha mode");
+            return 0;
+        }
+        textures[i].assetId = CombineU64HiLo(NovaJsProjectTexture(i, 0u), NovaJsProjectTexture(i, 1u));
+        textures[i].width = NovaJsProjectTexture(i, 2u);
+        textures[i].height = NovaJsProjectTexture(i, 3u);
+        textures[i].premultiplied = pma != 0u;
+        textures[i].png = Span<const uint8_t>(png, length);
+        textures[i].assetPath = StringView(reinterpret_cast<const char*>(path), pathLength);
+        const uint32_t tileAddress = NovaJsProjectTexture(i, 10u);
+        const uint32_t tileCount = NovaJsProjectTexture(i, 11u);
+        static_assert(sizeof(ProjectAtlasTile) == 5u * sizeof(uint32_t));
+        // Check the complete byte interval before constructing a typed span.
+        constexpr uint32_t tileSize = sizeof(ProjectAtlasTile);
+        constexpr uint32_t maxTiles = 4096u;
+        const auto* tileBytes = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tileAddress));
+        if ((tileCount == 0u) != (tileAddress == 0u) || tileCount > maxTiles ||
+            tileAddress % alignof(ProjectAtlasTile) != 0u ||
+            (tileCount && !validBytes(tileBytes, tileCount * tileSize, maxTiles * tileSize))) {
+            SetLastError("invalid initial project atlas tile range");
+            return 0;
+        }
+        if (tileCount) {
+            textures[i].tiles = Span<const ProjectAtlasTile>(
+                reinterpret_cast<const ProjectAtlasTile*>(tileBytes), tileCount);
+        }
+    }
+    // The reset script may open a window with a linked project stylesheet.
+    // Borrow verified buffers only through Initialize, before the first reset.
+    Array<InitialProjectUiFile> uiFiles(gScratchHeap.Context());
+    const uint32_t uiFileCount = NovaJsProjectUiFile(0u, 4u);
+    uint32_t remainingUiBytes = 16u * 1024u * 1024u;
+    if (uiFileCount > remainingUiBytes || !uiFiles.Reserve(uiFileCount)) {
+        SetLastError("initial project UI table allocation failed");
+        return 0;
+    }
+    for (uint32_t i = 0u; i < uiFileCount; ++i) {
+        const auto* path = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsProjectUiFile(i, 0u)));
+        const auto* text = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(NovaJsProjectUiFile(i, 2u)));
+        const uint32_t pathLength = NovaJsProjectUiFile(i, 1u);
+        const uint32_t textLength = NovaJsProjectUiFile(i, 3u);
+        if (!validBytes(path, pathLength, 127u) || !validBytes(text, textLength, remainingUiBytes)) {
+            SetLastError("invalid initial project UI range");
+            return 0;
+        }
+        remainingUiBytes -= textLength;
+        const InitialProjectUiFile file{
+            StringView(reinterpret_cast<const char*>(path), pathLength),
+            StringView(reinterpret_cast<const char*>(text), textLength)};
+        if (!uiFiles.TryPushBack(file)) {
+            SetLastError("initial project UI table allocation failed");
+            return 0;
+        }
     }
     if (gInitialized) {
         uint64_t l = 0u, p = 0u;
@@ -913,6 +1084,11 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     // C22-03 / C23-01 explicit diagnostic session identity wired into Runtime2DApp.
     cfg.buildId = StringView(gBuildId);
     cfg.sessionId = gSessionId;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    cfg.monotonicClockNs = [](void*) noexcept -> uint64_t {
+        return static_cast<uint64_t>(emscripten_get_now() * 1000000.0);
+    };
+#endif
     cfg.requireExplicitSessionIdentity = true;
 
     if (rmlSrc && rmlLen > 0) {
@@ -993,14 +1169,29 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     (void)scriptLen;
 #endif
 
-    Result<void> initRes = gApp.Initialize(cfg);
-    const uint32_t uiFileCount = NovaJsProjectUiFile(0u, 4u);
-    for (uint32_t i = 0u; initRes.IsOk() && i < uiFileCount; ++i) {
-        const auto* path = reinterpret_cast<const char*>(static_cast<uintptr_t>(NovaJsProjectUiFile(i, 0u)));
-        const auto* text = reinterpret_cast<const char*>(static_cast<uintptr_t>(NovaJsProjectUiFile(i, 2u)));
-        initRes = gApp.RegisterProjectUiFile(StringView(path, NovaJsProjectUiFile(i, 1u)),
-                                           StringView(text, NovaJsProjectUiFile(i, 3u)));
-    }
+    cfg.initialLocaleTables = Span<const InitialLocaleCsv>(localeTables, localeCount);
+    cfg.localeFallbacks = Span<const ProjectLocaleFallback>(localeEdges.Data(), localeEdges.Size());
+    cfg.initialProjectTextures = Span<const InitialProjectTexturePng>(textures, textureCount);
+    cfg.initialProjectUiFiles = uiFiles.AsSpan();
+    {{APPLY_PROJECT_INPUT_MAP}}
+    {{APPLY_SCRIPT_LEVEL_ASSETS}}
+    // Only package-registration exports are callable here. Frame, input and
+    // script entry points remain unpublished until initialization completes.
+    const auto mount = [](void*, Runtime2DApp&) noexcept -> Result<void> {
+        gMounting = true;
+        const int mounted = NovaJsMountInitialPackage();
+        gMounting = false;
+        if (!mounted) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("WebHost.Package"),
+                                               StringView("startup package mount failed")});
+        }
+        if (kRequireOfficialSpine && !gPresProfile.catalogMounted) {
+            return Result<void>::Failure(Error{ErrorCode::MissingDependency, StringView("WebHost.Package"),
+                                               StringView("official Spine catalog not mounted")});
+        }
+        return Result<void>::Success();
+    };
+    Result<void> initRes = gApp.InitializeWithPackage(cfg, mount, nullptr);
     if (initRes.IsErr()) {
         SetLastErrorView(initRes.GetError().message);
         uint64_t l = 0u, p = 0u;
@@ -1024,6 +1215,12 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
 }
 
 EMSCRIPTEN_KEEPALIVE const char* nova_r2d_shutdown() {
+    if (gMounting) {
+        // Signal cancellation. The outer InitializeWithPackage owns teardown
+        // of the runtime and the host device after the callback unwinds.
+        gApp.Shutdown();
+        return "{\"deviceClean\":false,\"reason\":\"startup_cancelled\"}";
+    }
     uint64_t live = 0u, pending = 0u;
     bool clean = true;
     ShutdownInternal(live, pending, clean);
@@ -1044,12 +1241,47 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_shutdown() {
 //   1 = Complete output accepted (unique final output accepted for current surface; confirms first frame)
 //   2 = Frame slot busy (backpressure; yield without replaying dt or inputs)
 //   3 = No valid output (host blocked, zero-size, unavailable surface, or stale frozen version)
+// Expose the first failed submission even when the world has no fatal error.
+// Neither the source tag nor the message is safe for a browser error surface.
+static void SetWebFrameError(const Error& error, uint8_t stage) noexcept {
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    const char* reason = "frame failed";
+    switch (error.code) {
+        case ErrorCode::InvalidArgument: reason = "invalid argument"; break;
+        case ErrorCode::OutOfCapacity: reason = "capacity exhausted"; break;
+        case ErrorCode::OutOfMemory: reason = "out of memory"; break;
+        case ErrorCode::InvalidState: reason = "invalid state"; break;
+        case ErrorCode::InvalidHandle: reason = "invalid handle"; break;
+        case ErrorCode::DeviceLost: reason = "device lost"; break;
+        case ErrorCode::SurfaceLost: reason = "surface lost"; break;
+        case ErrorCode::NotFound: reason = "resource not found"; break;
+        case ErrorCode::StaleLease: reason = "stale lease"; break;
+        case ErrorCode::InternalError: reason = "internal error"; break;
+        default: break;
+    }
+    snprintf(gLastError, sizeof(gLastError), "%s (code=%u, stage=%u, position=%u)", reason,
+             static_cast<unsigned>(error.code), static_cast<unsigned>(stage), static_cast<unsigned>(error.position));
+#else
+    snprintf(gLastError, sizeof(gLastError), "frame (code=%u, stage=%u, position=%u)",
+             static_cast<unsigned>(error.code), static_cast<unsigned>(stage), static_cast<unsigned>(error.position));
+#endif
+}
+
+static void SetLastWebFrameError() noexcept {
+    const RuntimeFrameResult frame = gApp.LastFrameResult();
+    if (frame.code == RuntimeFrameResultCode::Failed && !frame.firstError.IsOk()) {
+        SetWebFrameError(frame.firstError, frame.firstErrorStage);
+    } else {
+        SetLastError("frame_failed");
+    }
+}
+
 static int FrameResult(const Result<void>& result) noexcept {
     if (result.IsOk()) {
         return 1;
     }
     const Error& error = result.GetError();
-    if (nova::runtime2d::detail::IsFrameSlotBackpressure(error)) {
+    if (nova::runtime2d::detail::IsPresentationBackpressure(error)) {
         if (!gDevice || gDevice->GetSyncStats().syncFaulted) {
             SetLastError("WebGL2 fence synchronization failed");
             return 0;
@@ -1059,15 +1291,7 @@ static int FrameResult(const Result<void>& result) noexcept {
     if (error.code == ErrorCode::SurfaceLost) {
         return 3;
     }
-    if (!error.message.IsEmpty()) {
-        SetLastErrorView(error.message);
-    } else {
-        // Some Shipping targets omit diagnostic strings. Keep the error identity.
-        const StringView tag = error.sourceTag.IsEmpty() ? StringView("frame") : error.sourceTag;
-        const int length = static_cast<int>(tag.Size() < 128u ? tag.Size() : 128u);
-        snprintf(gLastError, sizeof(gLastError), "%.*s (code=%u, position=%u)", length, tag.Data(),
-                 static_cast<unsigned>(error.code), static_cast<unsigned>(error.position));
-    }
+    SetWebFrameError(error, 0u);
     return 0;
 }
 
@@ -1099,7 +1323,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_advance_frame(double realDeltaSeconds) {
     const RuntimeFrameResultCode code = gApp.AdvanceFrameWithResult(realDeltaSeconds);
     if (FrameSyncFailed(code)) return 0;
     if (code == RuntimeFrameResultCode::Failed) {
-        SetLastErrorView(gApp.LastError());
+        SetLastWebFrameError();
     }
     return static_cast<int>(code);
 }
@@ -1139,7 +1363,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_render() {
     const RuntimeFrameResultCode code = gApp.RenderFrameWithResult(gDefaultFb.colorView);
     if (FrameSyncFailed(code)) return 0;
     if (code == RuntimeFrameResultCode::Failed) {
-        SetLastErrorView(gApp.LastError());
+        SetLastWebFrameError();
     } else if (code == RuntimeFrameResultCode::Presented) {
         const RuntimeFrameResult result = gApp.LastFrameResult();
         if (result.frameId != expectedFrame || result.frameId != gApp.PresentFrameId() ||
@@ -1169,6 +1393,50 @@ EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_device_generation() {
 
 EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_surface_version() {
     return gInitialized ? static_cast<uint32_t>(gApp.SurfaceVersion() & UINT64_C(0xFFFFFFFF)) : 0u;
+}
+
+// Borrowed on the main thread until the next call. Never pass the 64-bit
+// focus generation through a JS Number or keep a JS view across memory growth.
+EMSCRIPTEN_KEEPALIVE const void* nova_r2d_text_state() {
+    struct TextState {
+        uint32_t lo;
+        uint32_t hi;
+        float x;
+        float y;
+        float height;
+    };
+    static_assert(sizeof(TextState) == 20u);
+    static TextState state{};
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost()) return nullptr;
+    const uint64_t generation = gApp.TextInputGeneration();
+    if (generation == 0u) return nullptr;
+    state.lo = static_cast<uint32_t>(generation);
+    state.hi = static_cast<uint32_t>(generation >> 32u);
+    if (!gApp.QueryTextCaret(state.x, state.y, state.height)) {
+        state.x = state.y = state.height = 0.0f;
+    }
+    return &state;
+}
+
+// 1 accepted, 0 stale connection, -1 rejected (the same editor may retry).
+EMSCRIPTEN_KEEPALIVE int nova_r2d_text_edit(uint32_t hi, uint32_t lo, uint32_t op,
+                                           const char* bytes, uint32_t length) {
+    const uint64_t generation = (static_cast<uint64_t>(hi) << 32u) | lo;
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || generation == 0u ||
+        generation != gApp.TextInputGeneration()) return 0;
+    if (!bytes && length != 0u) return -1;
+    const StringView text(bytes ? bytes : "", length);
+    const auto status = [](const Result<void>& result) {
+        if (result.IsOk()) return 1;
+        return result.Code() == ErrorCode::StaleLease ? 0 : -1;
+    };
+    switch (op) {
+        case 0u: return status(gApp.FeedTextInput(text));
+        case 1u: return status(gApp.ImeSetComposition(text));
+        case 2u: return status(gApp.ImeCommitComposition(text));
+        case 3u: return status(gApp.ImeCancelComposition());
+        default: return -1;
+    }
 }
 
 // Explicit opt-in on-demand readback trigger.
@@ -1502,6 +1770,11 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_resize(int width, int height, float dpr) {
         SetLastError("DeviceLost: WebGL2 context lost");
         return 0;
     }
+    // Reject a lost or unavailable surface before changing runtime state.
+    // The next render reacquires the extent after the host resizes its canvas.
+    if (!SyncDefaultFramebuffer()) {
+        return 0;
+    }
     Result<void> r = gApp.Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height), dpr);
     if (r.IsErr()) {
         SetLastErrorView(r.GetError().message);
@@ -1511,9 +1784,6 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_resize(int width, int height, float dpr) {
     gHeight = static_cast<uint32_t>(height);
     gReadbackRequested = false;
     gReadbackRgba.Reset();
-    if (!SyncDefaultFramebuffer()) {
-        return 0;
-    }
     return 1;
 }
 
@@ -1543,6 +1813,11 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_update_surface(int width, int height, float dp
     insets.bottom = safeBottom;
     insets.left = safeLeft;
     insets.right = safeRight;
+    // Reject a lost or unavailable surface before changing runtime state.
+    // The next render reacquires the extent after the host resizes its canvas.
+    if (!SyncDefaultFramebuffer()) {
+        return 0;
+    }
     Result<void> r = gApp.UpdateSurface(static_cast<uint32_t>(width), static_cast<uint32_t>(height), dpr, insets);
     if (r.IsErr()) {
         SetLastErrorView(r.GetError().message);
@@ -1555,9 +1830,6 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_update_surface(int width, int height, float dp
         gReadbackRequested = false;
         gReadbackRgba.Reset();
     }
-    if (!SyncDefaultFramebuffer()) {
-        return 0;
-    }
     return 1;
 }
 
@@ -1567,18 +1839,30 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_try_reload(const char* name, const char* dasSr
         SetLastError("reload unavailable");
         return 0;
     }
-    // C20-01 two-phase transactional reload: prepare candidate first, commit only if clean.
-    Result<void> prep = gScriptHost.PrepareReload(StringView(name), StringView(dasSrc, static_cast<size_t>(dasLen)));
-    if (prep.IsErr()) {
-        SetLastErrorView(!gScriptHost.LastDiagnostic().IsEmpty() ? gScriptHost.LastDiagnostic() : prep.GetError().message);
+    // JS lends the source until this synchronous call returns. Publish through
+    // Runtime2D so a paused snapshot and the first new step see the same version.
+    struct ReloadInput {
+        StringView module;
+        StringView source;
+        bool prepareFailed;
+    } input{StringView(name), StringView(dasSrc, static_cast<size_t>(dasLen)), false};
+    StepBoundaryReloadOps ops{};
+    ops.context = &input;
+    ops.prepare = [](void* raw, uint64_t) noexcept -> Result<void> {
+        auto& request = *static_cast<ReloadInput*>(raw);
+        Result<void> result = gScriptHost.PrepareReload(request.module, request.source);
+        request.prepareFailed = result.IsErr();
+        return result;
+    };
+    ops.publish = [](void*, uint64_t) noexcept -> Result<void> { return gScriptHost.CommitPreparedReload(); };
+    ops.abort = [](void*) noexcept { gScriptHost.CancelPreparedReload(); };
+    Result<void> reload = gApp.ExecuteStepBoundaryReload(ops);
+    if (reload.IsErr()) {
+        const StringView diagnostic = gScriptHost.LastDiagnostic();
+        SetLastErrorView(input.prepareFailed && !diagnostic.IsEmpty() ? diagnostic : reload.GetError().message);
         return 0;
     }
-    Result<void> commit = gScriptHost.CommitPreparedReload();
-    if (commit.IsErr()) {
-        gScriptHost.CancelPreparedReload();
-        SetLastErrorView(!gScriptHost.LastDiagnostic().IsEmpty() ? gScriptHost.LastDiagnostic() : commit.GetError().message);
-        return 0;
-    }
+    SetLastError("");
     return 1;
 #elif defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
     if (!gInitialized || !gScriptInited) {
@@ -1650,11 +1934,6 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_load_sprite_png(const uint8_t* pngData, int pn
         SetLastErrorView(r.GetError().message);
         return 0;
     }
-    if (!gActiveVfxJson.IsEmpty() &&
-        (ContainsSubstrBytes(gActiveVfxJson, "\"sprite\"") ||
-         ContainsSubstrBytes(gActiveVfxJson, "\"tex/sprite\""))) {
-        (void)gApp.LoadVfxEmitterJson(StringView(gActiveVfxJson.Data(), gActiveVfxJson.Size()));
-    }
     SetLastError("");
     return 1;
 }
@@ -1677,6 +1956,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_context_lost() {
     gDefaultFb = WebGL2DefaultFramebuffer{};
     gReadbackRequested = false;
     gApp.OnDeviceLost();
+    gApp.SetReadbackProvider(nullptr);
     gReadbackProvider.Reset();
     gDevice.Reset();
     SetLastError("DeviceLost: WebGL2 context lost");
@@ -1687,6 +1967,15 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_context_restored() {
     if (!gInitialized || gCanvasSelector[0] == '\0') {
         SetLastError("not initialized");
         return 0;
+    }
+    // Duplicate notifications must not replace a live device or advance its generation.
+    if (!gContextLost) {
+        if (!gDevice || gDevice->IsLost() || gApp.IsDeviceLost()) {
+            SetLastError("DeviceLost: missing WebGL2 context loss notification");
+            return 0;
+        }
+        SetLastError("");
+        return 1;
     }
     WebGL2DeviceDesc devDesc{};
     devDesc.canvasSelector = StringView(gCanvasSelector);
@@ -1717,18 +2006,24 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_context_restored() {
         return 0;
     }
 
+    // Validate the target before handing the app either borrowed pointer.
+    Result<WebGL2DefaultFramebuffer> fbRes = nextDevice->AcquireDefaultFramebuffer();
+    if (fbRes.IsErr() || !fbRes.Value().colorView.IsValid()) {
+        SetLastErrorView(fbRes.IsErr() ? fbRes.GetError().message : StringView("default framebuffer unavailable after restore"));
+        return 0;
+    }
+
     Result<void> rebindRes = gApp.RebindDevice(nextDevice.Get(), nextReadback.Get());
     if (rebindRes.IsErr()) {
+        gApp.SetReadbackProvider(nullptr);
         SetLastErrorView(rebindRes.GetError().message);
         return 0;
     }
     if (!RebindRegisteredHostMaterials(nextDevice.Get())) {
+        // The app now borrows both locals. Detach while their owners are still alive.
+        gApp.OnDeviceLost();
+        gApp.SetReadbackProvider(nullptr);
         SetLastError("failed to rebind registered project material pipelines during restore");
-        return 0;
-    }
-    Result<WebGL2DefaultFramebuffer> fbRes = nextDevice->AcquireDefaultFramebuffer();
-    if (fbRes.IsErr() || !fbRes.Value().colorView.IsValid()) {
-        SetLastErrorView(fbRes.IsErr() ? fbRes.GetError().message : StringView("default framebuffer unavailable after restore"));
         return 0;
     }
 
@@ -1760,7 +2055,6 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_load_vfx_json(const char* jsonSrc, int jsonLen
         SetLastErrorView(r.GetError().message);
         return 0;
     }
-    (void)StoreActiveVfxJson(view.Data(), view.Size());
     SetLastError("");
     return 1;
 }
@@ -1769,8 +2063,12 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_load_vfx_json(const char* jsonSrc, int jsonLen
 // WebGL2 does not support GPU Compute; enabling Compute fails closed before publication.
 EMSCRIPTEN_KEEPALIVE int nova_r2d_configure_presentation(
     int spineEnabled, int computeEnabled, int computeRequestedMode, int explicitEmptyCatalog) {
-    if (!gInitialized || !gApp.IsInitialized()) {
+    if ((!gInitialized && !gMounting) || !gApp.IsInitialized()) {
         SetLastError("presentation: not initialized");
+        return 0;
+    }
+    if (!AcceptSpineSelection(spineEnabled, explicitEmptyCatalog)) {
+        SetLastError("presentation: Spine selection or catalog mismatch");
         return 0;
     }
     if (computeEnabled != 0) {
@@ -1781,12 +2079,13 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_configure_presentation(
         SetLastError("presentation: invalid computeRequestedMode");
         return 0;
     }
-    Result<void> ready = presentation::EnsureRuntimePresentationReady(gApp);
+    Result<void> ready = ::nova::runtime2d::presentation::EnsureRuntimePresentationReady(gApp);
     if (ready.IsErr()) {
         SetLastErrorView(ready.GetError().message);
         return 0;
     }
     gPresProfile.configured = true;
+    gPresProfile.catalogMounted = false;
     gPresProfile.explicitEmptyCatalog = (explicitEmptyCatalog != 0);
     gPresProfile.spineEnabled = (spineEnabled != 0);
     gPresProfile.computeEnabled = false;
@@ -1801,7 +2100,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_mount_presentation_catalog(
     const uint8_t* payloadData, uint32_t payloadLen,
     int explicitEmpty, int spineEnabled,
     const char* apiSchemaHex64, const char* shaderPkgHex64, const char* opTableHex64) {
-    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || !gDevice) {
+    if ((!gInitialized && !gMounting) || !gApp.IsInitialized() || gContextLost || gApp.IsDeviceLost() || !gDevice) {
         SetLastError("presentation: device unavailable");
         return 0;
     }
@@ -1813,23 +2112,31 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_mount_presentation_catalog(
         const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
         return start != 0u && len <= limit && start < heapSize && len <= heapSize - start;
     };
-    if (!validOptionalRange(catalogData, catalogLen, static_cast<uint32_t>(presentation::kNpacMaxCatalogBytes)) ||
+    if (!validOptionalRange(catalogData, catalogLen, static_cast<uint32_t>(::nova::runtime2d::presentation::kNpacMaxCatalogBytes)) ||
         !validOptionalRange(payloadData, payloadLen, 64u * 1024u * 1024u)) {
         SetLastError("presentation: invalid catalog or payload memory range");
         return 0;
     }
-    if (explicitEmpty == 0 && catalogLen < presentation::kNpacHeaderBytes) {
+    if (explicitEmpty == 0 && catalogLen < ::nova::runtime2d::presentation::kNpacHeaderBytes) {
         SetLastError("presentation: non-empty catalog requires valid NPAC bytes");
         return 0;
     }
-    presentation::PresentationMountOptions opts{};
+    if (!AcceptSpineSelection(spineEnabled, explicitEmpty) ||
+        (kRequireOfficialSpine && !gPresProfile.configured)) {
+        SetLastError("presentation: Spine selection or catalog mismatch");
+        return 0;
+    }
+    ::nova::runtime2d::presentation::PresentationMountOptions opts{};
+    opts.requireOfficialSpineVendor = kRequireOfficialSpine;
+    opts.defaultEffectExecutionMode = static_cast<::nova::runtime2d::presentation::EffectExecutionMode>(gPresProfile.computeRequestedMode);
+    opts.enableCompute = gPresProfile.computeEnabled;
     opts.explicitEmptyCatalog = (explicitEmpty != 0);
     opts.enableSpine = (spineEnabled != 0);
-    auto parseOptDigest = [](const char* hex, presentation::LayoutDigest32& out) noexcept -> bool {
+    auto parseOptDigest = [](const char* hex, ::nova::runtime2d::presentation::LayoutDigest32& out) noexcept -> bool {
         if (hex == nullptr || *hex == '\0') {
             return true;
         }
-        return presentation::ParseSha256Hex(StringView(hex), out);
+        return ::nova::runtime2d::presentation::ParseSha256Hex(StringView(hex), out);
     };
     if (!parseOptDigest(apiSchemaHex64, opts.apiSchemaSha256) ||
         !parseOptDigest(shaderPkgHex64, opts.shaderPackageSha256) ||
@@ -1841,12 +2148,13 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_mount_presentation_catalog(
         (catalogData != nullptr && catalogLen > 0u) ? Span<const uint8_t>(catalogData, catalogLen) : Span<const uint8_t>{};
     const Span<const uint8_t> paySpan =
         (payloadData != nullptr && payloadLen > 0u) ? Span<const uint8_t>(payloadData, payloadLen) : Span<const uint8_t>{};
-    Result<void> res = presentation::MountRuntimePresentationCatalog(gApp, catSpan, paySpan, opts);
+    Result<void> res = ::nova::runtime2d::presentation::MountRuntimePresentationCatalog(gApp, catSpan, paySpan, opts);
     if (res.IsErr()) {
         SetLastErrorView(res.GetError().message);
         return 0;
     }
     gPresProfile.configured = true;
+    gPresProfile.catalogMounted = true;
     gPresProfile.explicitEmptyCatalog = opts.explicitEmptyCatalog;
     gPresProfile.spineEnabled = opts.enableSpine;
     SetLastError("");
@@ -1860,7 +2168,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_register_project_material(
     const char* vsLayoutHex64, const char* fsLayoutHex64,
     const char* materialLayoutHex64, const char* vertexLayoutHex64,
     int checkVertexLayout) {
-    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || !gDevice) {
+    if ((!gInitialized && !gMounting) || !gApp.IsInitialized() || gContextLost || gApp.IsDeviceLost() || !gDevice) {
         SetLastError("material: device unavailable");
         return 0;
     }
@@ -1874,24 +2182,24 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_register_project_material(
     }
     const StringView matIdView(materialId);
     const StringView passIdView(passId);
-    if (matIdView.Size() >= presentation::kMaxMaterialIdBytes ||
-        passIdView.Size() >= presentation::kMaxPassIdBytes ||
+    if (matIdView.Size() >= ::nova::runtime2d::presentation::kMaxMaterialIdBytes ||
+        passIdView.Size() >= ::nova::runtime2d::presentation::kMaxPassIdBytes ||
         matIdView.StartsWith(StringView("Runtime2D."))) {
         SetLastError("material: invalid materialId or reserved Runtime2D. prefix");
         return 0;
     }
-    presentation::LayoutDigest32 vsDigest{};
-    presentation::LayoutDigest32 fsDigest{};
-    presentation::LayoutDigest32 matDigest{};
-    presentation::LayoutDigest32 vtxDigest{};
-    if (vsLayoutHex64 == nullptr || !presentation::ParseSha256Hex(StringView(vsLayoutHex64), vsDigest) ||
-        fsLayoutHex64 == nullptr || !presentation::ParseSha256Hex(StringView(fsLayoutHex64), fsDigest) ||
-        materialLayoutHex64 == nullptr || !presentation::ParseSha256Hex(StringView(materialLayoutHex64), matDigest)) {
+    ::nova::runtime2d::presentation::LayoutDigest32 vsDigest{};
+    ::nova::runtime2d::presentation::LayoutDigest32 fsDigest{};
+    ::nova::runtime2d::presentation::LayoutDigest32 matDigest{};
+    ::nova::runtime2d::presentation::LayoutDigest32 vtxDigest{};
+    if (vsLayoutHex64 == nullptr || !::nova::runtime2d::presentation::ParseSha256Hex(StringView(vsLayoutHex64), vsDigest) ||
+        fsLayoutHex64 == nullptr || !::nova::runtime2d::presentation::ParseSha256Hex(StringView(fsLayoutHex64), fsDigest) ||
+        materialLayoutHex64 == nullptr || !::nova::runtime2d::presentation::ParseSha256Hex(StringView(materialLayoutHex64), matDigest)) {
         SetLastError("material: invalid required shader layout digest");
         return 0;
     }
     const bool hasVertexHex = (vertexLayoutHex64 != nullptr && *vertexLayoutHex64 != '\0');
-    if (hasVertexHex && !presentation::ParseSha256Hex(StringView(vertexLayoutHex64), vtxDigest)) {
+    if (hasVertexHex && !::nova::runtime2d::presentation::ParseSha256Hex(StringView(vertexLayoutHex64), vtxDigest)) {
         SetLastError("material: invalid vertex layout digest");
         return 0;
     }
@@ -1904,7 +2212,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_register_project_material(
         SetLastError("material: renderer pipeline handle unavailable");
         return 0;
     }
-    presentation::MaterialPipelineDesc desc{};
+    ::nova::runtime2d::presentation::MaterialPipelineDesc desc{};
     desc.materialSlotId = materialSlotId;
     desc.deviceGeneration = gApp.ActiveDeviceGeneration();
     desc.deviceEpoch = static_cast<uint32_t>(gDevice->GetEpoch());
@@ -1918,14 +2226,14 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_register_project_material(
     desc.materialId = matIdView;
     desc.passId = passIdView;
 
-    presentation::ExpectedMaterialLayout expected{};
+    ::nova::runtime2d::presentation::ExpectedMaterialLayout expected{};
     expected.vsLayoutSha256 = vsDigest;
     expected.fsLayoutSha256 = fsDigest;
     expected.materialLayoutSha256 = matDigest;
     expected.vertexLayoutSha256 = vtxDigest;
     expected.checkVertexLayout = (checkVertexLayout != 0);
 
-    Result<void> res = presentation::RegisterRuntimeMaterialPipeline(gApp, desc, &expected);
+    Result<void> res = ::nova::runtime2d::presentation::RegisterRuntimeMaterialPipeline(gApp, desc, &expected);
     if (res.IsErr()) {
         SetLastErrorView(res.GetError().message);
         return 0;
@@ -2208,9 +2516,42 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
     }
     w.Raw(",\"buildId\":");
     w.Str(activeBuildId);
+    const auto levelRead = gApp.ScriptLevelRead();
+    if (levelRead.phase != nova::runtime2d::ScriptLevelReadPhase::Disabled) {
+        snprintf(tmp, sizeof(tmp),
+                 ",\"scriptLevelRead\":{\"phase\":%u,\"error\":%u,\"target\":%" PRIu32
+                 ",\"sequence\":\"%" PRIu64 "\",\"superseded\":\"%" PRIu64 "\","
+                 "\"ticket\":{\"session\":\"%" PRIu64 "\",\"world\":\"%" PRIu64 "\","
+                 "\"request\":\"%" PRIu64 "\",\"version\":\"%" PRIu64 "\"}}",
+                 static_cast<unsigned>(levelRead.phase), static_cast<unsigned>(levelRead.error), levelRead.target,
+                 levelRead.sequence, levelRead.superseded, levelRead.ticket.session, levelRead.ticket.world,
+                 levelRead.ticket.request, levelRead.ticket.version);
+        w.Raw(tmp);
+    }
     const camera::ScreenLayout layout = gApp.CurrentScreenLayout();
+    // Keep 64-bit identities lossless in JS. A zero submission token means
+    // there is no current submission, including during context loss.
+    const auto submission = gApp.LastSubmissionToken();
+    // These versions describe submitted UI only. Zero means unavailable and
+    // must never be synthesized from the current surface or frame counter.
+    const auto stamp = gApp.LastSubmittedUiLayout();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE && (!defined(NOVA_SHIPPING) || !NOVA_SHIPPING)
+    uint64_t submittedRawInputSeq = 0u;
+    if (gApp.QueryPresentedRawInputSequence(submittedRawInputSeq)) {
+        snprintf(tmp, sizeof(tmp), ",\"submittedRawInputSeq\":\"%" PRIu64 "\"", submittedRawInputSeq);
+        w.Raw(tmp);
+    } else {
+        w.Raw(",\"submittedRawInputSeq\":null");
+    }
+#endif
+    snprintf(tmp, sizeof(tmp),
+             ",\"uiLayoutRevision\":\"%" PRIu64 "\",\"uiDocumentVersion\":\"%" PRIu64 "\"",
+             stamp.layoutRevision, stamp.documentVersion);
+    w.Raw(tmp);
     snprintf(tmp, sizeof(tmp),
              ",\"sessionId\":\"%" PRIu64 "\",\"hostBlocked\":%s,\"manualPaused\":%s,"
+             "\"worldKey\":\"%" PRIu64 "\",\"presentFrameId\":\"%" PRIu64 "\","
+             "\"lastSubmissionToken\":\"%" PRIu64 "\",\"deviceGeneration\":%u,"
              "\"surfaceVersion\":%" PRIu64 ",\"rawDpr\":%.4f,\"effectiveDpr\":%.4f,"
              "\"lifecycleRevision\":%" PRIu64 ",\"hostSuspendTransitions\":%" PRIu64 ","
              "\"hostResumeTransitions\":%" PRIu64 ",\"inputReleaseTransitions\":%" PRIu64 ","
@@ -2218,6 +2559,10 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
              gApp.ActiveSessionId(),
              gApp.IsHostBlocked() ? "true" : "false",
              gApp.IsManualPaused() ? "true" : "false",
+             gApp.ActiveWorldKey(),
+             gApp.PresentFrameId(),
+             submission.value,
+             gApp.ActiveDeviceGeneration(),
              gApp.SurfaceVersion(),
              SanitizeJsonDouble(static_cast<double>(layout.rawDpr)),
              SanitizeJsonDouble(static_cast<double>(layout.effectiveDpr)),
@@ -2322,7 +2667,7 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
     w.Str(gl.renderer);
     w.Raw(",\"version\":");
     w.Str(gl.version);
-    const presentation::RuntimePresentationTelemetry presTel = presentation::QueryRuntimePresentationTelemetry(gApp);
+    const ::nova::runtime2d::presentation::RuntimePresentationTelemetry presTel = ::nova::runtime2d::presentation::QueryRuntimePresentationTelemetry(gApp);
     snprintf(tmp, sizeof(tmp),
              "},\"presentation\":{\"initialized\":%s,\"catalogMounted\":%s,\"explicitEmptyCatalog\":%s,"
              "\"catalogMountEpoch\":%" PRIu64 ",\"catalogRecordCount\":%u,\"decodedNef1Count\":%u,"

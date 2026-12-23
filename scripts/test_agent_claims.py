@@ -4,6 +4,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,20 +22,30 @@ LEGACY = (
 
 
 class AgentClaimsTests(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        self.env["PYTHONIOENCODING"] = "utf-8"
+        cls.addClassCleanup(temp.cleanup)
+        cls.prototype = Path(temp.name)
+        cls.base_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        cls.base_env["PYTHONIOENCODING"] = "utf-8"
         for args in [
             ["init", "-q"],
             ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
              "commit", "--allow-empty", "-m", "Initial"],
         ]:
-            subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True, capture_output=True)
-        (self.root / "specs").mkdir()
-        (self.root / "specs/rendering-work.md").write_text(LEGACY, encoding="utf-8")
+            subprocess.run(["git", *args], cwd=cls.prototype, env=cls.base_env, check=True, capture_output=True)
+        (cls.prototype / "specs").mkdir()
+        (cls.prototype / "specs/rendering-work.md").write_text(LEGACY, encoding="utf-8")
+
+    def setUp(self):
+        # Copy the entire pristine repository, including .git. No test shares
+        # a ledger, Git refs, legacy assignments or environment with another.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = self.base_env.copy()
+        shutil.copytree(self.prototype, self.root, dirs_exist_ok=True)
 
     def invoke(self, *args):
         return subprocess.run([sys.executable, "-B", str(CLI), *args], cwd=self.root, env=self.env,
@@ -143,3 +154,26 @@ class AgentClaimsTests(unittest.TestCase):
             self.expect(2, "claim", "TEST-A", "--owner", "alice", "--path", "tools/api")
         ledger.write_text(LEGACY.replace("Active", "Released"), encoding="utf-8")
         self.expect(0, "claim", "TEST-A", "--owner", "alice", "--path", "engine/rendering/rhi/device/")
+
+
+def load_tests(loader, tests, pattern):
+    if __package__:
+        from .script_case_workers import independent_cases
+    else:
+        from script_case_workers import independent_cases
+    # Estimate work in CLI invocations, including loop bodies. Only placement
+    # uses these estimates. All invocations, subprocesses and checks still run.
+    return independent_cases(tests, loader=loader, pattern=pattern, costs={
+        "test_active_rendering_ledger_claims_apply_before_first_write": 3,
+        "test_block_and_review_retain_ownership": 11,
+        "test_concurrent_writers_get_one_winner": 3,
+        "test_exclusive_resource": 4,
+        "test_handoff_between_independent_participants": 11,
+        "test_handoff_transfers_release_authority": 6,
+        "test_missing_owner_is_input_error": 2,
+        "test_new_id_is_optional_and_creates_no_claim": 3,
+        "test_nonliteral_paths_are_never_reserved": 8,
+        "test_paths_overlap_in_both_directions_but_not_by_string_prefix": 4,
+        "test_task_and_multi_path_conflicts_are_atomic": 5,
+        "test_unreadable_legacy_table_stops_new_claims": 4,
+    })

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -81,6 +82,66 @@ class ToolchainLockTests(unittest.TestCase):
     def request(self, item):
         return dict(target=item["target"], backend_type=item["backendType"], profile=item["profile"],
                     abi=item["abi"], configuration=item["configuration"], source_root=self.source)
+
+    def _fixture_verifier(self):
+        # Change the measured tree only. The scanner itself must always come from the engine.
+        verify = partial(locks.verify_toolchain_lock, source_root=self.source)
+        return patch.object(locks, "verify_toolchain_lock", verify)
+
+    def test_official_spine_lock_needs_admitted_version_and_unmodified_source(self):
+        from nova_builder.pipeline import PipelineError, resolve_release_lock
+        item = self.inventory("windows", "D3D12")
+        cpp = self.root / "spine-cpp/spine-cpp"
+        cpp.mkdir(parents=True)
+        source = cpp / "vendor.cpp"
+        source.write_bytes(b"fixture")
+        license_file = self.root / "LICENSE"
+        license_file.write_bytes(b"license")
+        entry = dict(path=str(cpp), version=locks.SPINE_COMMIT, origin="fixture")
+        item["dependencies"]["spine-cpp"] = entry
+        with patch.object(locks, "SPINE_CPP_SHA256", locks.source_tree_sha256(cpp)), \
+                patch.object(locks, "SPINE_LICENSE_SHA256", sha256(b"license").hexdigest()):
+            self.assertEqual(locks.locked_spine_checkout(item), self.root)
+            with patch.dict(entry, version="4.2"), self.assertRaisesRegex(ValueError, "admitted commit"):
+                locks.locked_spine_checkout(item)
+            source.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Official Spine source"):
+                locks.locked_spine_checkout(item)
+            # Even a freshly regenerated inventory cannot supersede P03 admission.
+            pin = locks.write_toolchain_lock(self.path, item)
+            inventory = self.root / "installed.json"
+            inventory.write_text(json.dumps(item), encoding="utf-8")
+            with self._fixture_verifier(), self.assertRaisesRegex(PipelineError, "Official Spine"):
+                resolve_release_lock(self.path, pin, inventory, target="windows", backend="D3D12",
+                                     profile=item["profile"], abi="x64", official_spine=True)
+
+    def test_native_spine_vendor_lock_includes_ios_and_excludes_templates(self):
+        from nova_builder.pipeline import _native_spine_lock_required, PipelineError, resolve_release_lock
+        official = dict(spine=dict(officialVendorAdmitted=True))
+        plain = dict(spine=dict(officialVendorAdmitted=False))
+        for target in ("android", "windows", "ios"):
+            with self.subTest(target=target):
+                self.assertTrue(_native_spine_lock_required(target, self.root, official))
+                self.assertFalse(_native_spine_lock_required(target, self.root, plain))
+                self.assertFalse(_native_spine_lock_required(target, self.root, None))
+                self.assertFalse(_native_spine_lock_required(target, None, official))
+        self.assertFalse(_native_spine_lock_required("web", self.root, official))
+
+        with patch.object(locks.platform, "system", return_value="Darwin"), self._fixture_verifier():
+            item = self.inventory("ios", "Metal")
+            pin = locks.write_toolchain_lock(self.path, item)
+            inventory = self.root / "installed.json"
+            inventory.write_text(json.dumps(item), encoding="utf-8")
+
+            def resolve(profile):
+                return resolve_release_lock(
+                    self.path, pin, inventory, target="ios", backend="Metal", profile=item["profile"], abi="arm64",
+                    official_spine=_native_spine_lock_required("ios", self.root, profile),
+                )
+
+            resolve(plain)
+            with self.assertRaisesRegex(PipelineError, "Missing spine-cpp"):
+                resolve(official)
 
     def test_unchanged_inventory_cannot_hide_source_or_dependency_drift(self):
         item = self.inventory()

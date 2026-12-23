@@ -4,6 +4,13 @@
 
 namespace nova::render {
 
+#if defined(NOVA_C08_PSO_PROBE) && !defined(NOVA_SHIPPING)
+// Only the standalone D3D12 recovery probe links these observers.
+double ProjectProbeNowUs() noexcept;
+void ObserveProjectPso(PipelineCache& cache, ShaderDomain domain, const rhi::RenderPipelineDesc& desc,
+                       PipelineLeaseTag lease, const Result<PipelineAcquireResult>& result) noexcept;
+#endif
+
 namespace {
 
 template <typename T>
@@ -139,7 +146,13 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateEx(ShaderDomain domain,
                                                            const rhi::RenderPipelineDesc& desc,
                                                            PipelineLeaseTag lease,
                                                            PipelineNowUsFn nowUs) noexcept {
+#if defined(NOVA_C08_PSO_PROBE) && !defined(NOVA_SHIPPING)
+    const auto result = GetOrCreateInternal(domain, desc, nullptr, lease, nowUs ? nowUs : ProjectProbeNowUs);
+    ObserveProjectPso(*this, domain, desc, lease, result);
+    return result;
+#else
     return GetOrCreateInternal(domain, desc, nullptr, lease, nowUs);
+#endif
 }
 
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING

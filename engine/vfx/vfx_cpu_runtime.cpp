@@ -1,5 +1,6 @@
 #include "vfx_cpu_runtime.hpp"
 
+#include <float.h>
 #include <math.h>
 #include <utility>
 
@@ -433,6 +434,62 @@ uint64_t VfxRateDistanceSim::ComputeFingerprint() const noexcept {
 // NEF1 Deterministic CPU Reference Runtime (P12.c + P12.d)
 // ============================================================================
 
+Result<void> VfxPlayOptions::Validate(const Nef1Plan& plan, Vec2 origin) const noexcept {
+    if (!plan.IsValid() || !isfinite(origin.x) || !isfinite(origin.y) || !isfinite(scale) || scale <= 0.0f) {
+        return Error{ErrorCode::InvalidArgument, "VFX.Play", "invalid plan, origin or scale"};
+    }
+    if (burstCount != 0u) {
+        if (plan.Nodes().Size() != 1u || plan.Bursts().Size() != 1u || !plan.DeathEdges().IsEmpty()) {
+            return Error{ErrorCode::UnsupportedPlatform, "VFX.Play", "count requires a single unchained burst"};
+        }
+        if (burstCount > plan.Nodes()[0].maxParticles) {
+            return Error{ErrorCode::OutOfCapacity, "VFX.Play", "burst exceeds emitter capacity"};
+        }
+    }
+    if (scale == 1.0f) return {};
+
+    // Reject before pool allocation or backend preparation. A nonzero field must
+    // remain representable even on targets that flush subnormal values to zero.
+    const auto representable = [this](float field) noexcept {
+        if (field == 0.0f) return true;
+        const double magnitude = fabs(static_cast<double>(field) * scale);
+        return magnitude >= FLT_MIN && magnitude <= FLT_MAX;
+    };
+    double maxSpeed = 0.0, maxExtent = 0.0, maxLife = 0.0;
+    for (const auto& node : plan.Nodes()) {
+        if (!representable(node.sizeX) || !representable(node.sizeY) || !representable(node.velX) ||
+            !representable(node.velY) || !representable(node.speedLimit)) {
+            return Error{ErrorCode::InvalidArgument, "VFX.Play", "unrepresentable scaled emitter"};
+        }
+        maxSpeed = fmax(maxSpeed, hypot(static_cast<double>(node.velX), node.velY) * scale);
+        maxExtent = fmax(maxExtent, hypot(static_cast<double>(node.sizeX), node.sizeY) * scale);
+        maxLife = fmax(maxLife, static_cast<double>(node.lifetimeNs) / 1.0e9);
+    }
+    for (const auto& h : plan.Histories()) {
+        if (!representable(h.width) || !representable(h.spacing)) {
+            return Error{ErrorCode::InvalidArgument, "VFX.Play", "unrepresentable scaled history"};
+        }
+        maxExtent = fmax(maxExtent, static_cast<double>(h.width) * scale);
+    }
+    // Bound inherited speed before applying the child speed limit. Include all
+    // allowed cascade levels in the maximum travel from the initial anchor.
+    double inherit = 0.0;
+    for (const auto& edge : plan.DeathEdges()) inherit = fmax(inherit, fabs(edge.inheritVelocity));
+    double speed = maxSpeed;
+    double reach = maxExtent + fmax(fabs(origin.x), fabs(origin.y)) + speed * maxLife;
+    if (!plan.DeathEdges().IsEmpty()) {
+        for (uint32_t depth = 0; depth < kNef1MaxCascadeDepth; ++depth) {
+            speed = maxSpeed + inherit * speed;
+            reach += speed * maxLife;
+        }
+    }
+    if (!(speed <= FLT_MAX && reach <= FLT_MAX)) {
+        return Error{ErrorCode::InvalidArgument, "VFX.Play", "scaled velocity or extent exceeds float range"};
+    }
+    return {};
+}
+
+
 Result<void> VfxCpuEffectInstance::CloneNodeStates(const Array<NodeState>& src, Array<NodeState>& dst) noexcept {
     dst = Array<NodeState>(m_allocator);
     if (!dst.Reserve(src.Size())) {
@@ -459,6 +516,7 @@ Result<void> VfxCpuEffectInstance::CloneNodeStates(const Array<NodeState>& src, 
         for (size_t k = 0u; k < s.trail.Size(); ++k) {
             (void)c.trail.TryPushBack(s.trail.Data()[k]);
         }
+        c.play = s.play;
         c.burstFired = s.burstFired;
         c.lifetimeSteps = s.lifetimeSteps;
         c.historyLifetimeSteps = s.historyLifetimeSteps;
@@ -533,12 +591,20 @@ Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, Shared
                                               uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
                                               const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
                                               uint32_t recoveryLogCapacity) noexcept {
+    return Initialize(allocator, std::move(plan), worldKey, instanceId, playGeneration, requestedMode,
+                      caps, initialAnchor, recoveryLogCapacity, {});
+}
+
+Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, Shared<Nef1Plan> plan, uint64_t worldKey,
+                                              uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                              const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
+                                              uint32_t recoveryLogCapacity, VfxPlayOptions options) noexcept {
     if (!plan.IsValid()) {
         return Result<void>::Failure(
             Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("null shared plan lease"), 0u});
     }
     Result<void> res = Initialize(allocator, *plan.Get(), worldKey, instanceId, playGeneration, requestedMode, caps,
-                                  initialAnchor, recoveryLogCapacity);
+                                  initialAnchor, recoveryLogCapacity, options);
     if (res.IsOk()) {
         m_ownedPlan = std::move(plan);
         m_plan = m_ownedPlan.Get();
@@ -550,11 +616,21 @@ Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, const 
                                               uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
                                               const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
                                               uint32_t recoveryLogCapacity) noexcept {
+    return Initialize(allocator, plan, worldKey, instanceId, playGeneration, requestedMode,
+                      caps, initialAnchor, recoveryLogCapacity, {});
+}
+
+Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, const Nef1Plan& plan, uint64_t worldKey,
+                                              uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                              const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
+                                              uint32_t recoveryLogCapacity, VfxPlayOptions options) noexcept {
     if (!allocator.IsValid() || !plan.IsValid() || worldKey == 0u || instanceId == 0u || playGeneration == 0u) {
         return Result<void>::Failure(
             Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("invalid initialization args"), 0u});
     }
 
+    const auto checked = options.Validate(plan, initialAnchor);
+    if (checked.IsErr()) return checked;
     const VfxPlanSelectionResult sel = SelectExecutionPlan(plan, requestedMode, caps);
     if (!sel.supported) {
         return Result<void>::Failure(
@@ -602,6 +678,7 @@ Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, const 
     for (size_t i = 0u; i < nodes.Size(); ++i) {
         const Nef1NodeRow& nr = nodes.Data()[i];
         NodeState ns;
+        ns.play = options;
         ns.particles = Array<VfxCpuParticle>(allocator);
         ns.writeScratch = Array<VfxCpuParticle>(allocator);
         ns.trail = Array<VfxTrailPointCpu>(allocator);
@@ -656,15 +733,15 @@ void VfxCpuEffectInstance::ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor
             const Nef1BurstRow& b = bursts.Data()[nr.bursts.first + bi];
             if (b.firstTimeNs == 0u && !ns.burstFired[bi]) {
                 ns.burstFired[bi] = true;
-                for (uint32_t k = 0u; k < b.count; ++k) {
+                for (uint32_t k = 0u; k < ns.play.Count(b.count); ++k) {
                     if (ns.particles.Size() < nr.maxParticles) {
                         VfxCpuParticle p{};
                         p.birthSeq = ns.nextBirthSeq++;
                         p.birthStep = 0u;
                         p.lifetimeSteps = ns.lifetimeSteps;
                         p.pos = (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? Vec2(0.0f, 0.0f) : anchor;
-                        p.vel = ApplySpeedLimit(Vec2(nr.velX, nr.velY), nr.speedLimit);
-                        p.size = Vec2(nr.sizeX, nr.sizeY);
+                        p.vel = ApplySpeedLimit(Vec2(nr.velX, nr.velY) * ns.play.scale, nr.speedLimit * ns.play.scale);
+                        p.size = Vec2(nr.sizeX, nr.sizeY) * ns.play.scale;
                         p.rotationRad = 0.0f;
                         p.angularVelocity = nr.angularVelocity;
                         p.alphaMultiplier = plan.EvaluateNodeAlpha(nIdx, 0.0f);
@@ -678,7 +755,7 @@ void VfxCpuEffectInstance::ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor
                             VfxTrailPointCpu tp{};
                             tp.worldPos =
                                 (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? (anchor + p.pos) : p.pos;
-                            tp.width = hr.width;
+                            tp.width = hr.width * ns.play.scale;
                             tp.birthStep = 0u;
                             tp.normalizedAge = 0.0f;
                             if (ns.trail.Size() < hr.capacity) {
@@ -716,8 +793,97 @@ bool VfxCpuEffectInstance::IsGroupDrained(const Nef1Plan& plan, uint32_t groupRo
     return true;
 }
 
+Result<void> VfxAnchorPath::Append(uint64_t duration, Vec2 end, uint64_t consuming) noexcept {
+    if (!duration || !IsFiniteFloat(end.x) || !IsFiniteFloat(end.y) ||
+        !IsFiniteFloat(m_start.x) || !IsFiniteFloat(m_start.y)) {
+        return Error{ErrorCode::InvalidArgument, "VFX.Anchor", "invalid time or position"};
+    }
+    if (duration > UINT64_MAX - m_pending) {
+        return Error{ErrorCode::OutOfCapacity, "VFX.Anchor", "time overflow"};
+    }
+    if (consuming > m_pending + duration) {
+        return Error{ErrorCode::InvalidArgument, "VFX.Anchor", "consume beyond path"};
+    }
+    // Merge consecutive stationary segments only. Even collinear movement
+    // with a speed change can change a delayed particle's birth position.
+    if (m_count) {
+        auto& tail = m_points[m_count - 1u];
+        const Vec2 prev = m_count == 1u ? m_start : m_points[m_count - 2u].end;
+        if (prev.x == end.x && prev.y == end.y && tail.end.x == end.x && tail.end.y == end.y &&
+            duration <= UINT64_MAX - tail.duration) {
+            tail.duration += duration;
+            m_pending += duration;
+            return {};
+        }
+    }
+    if (m_count > kMaxSegments || (m_count == kMaxSegments &&
+        consuming < m_points[0].duration - m_consumed)) {
+        return Error{ErrorCode::OutOfCapacity, "VFX.Anchor", "too many pending segments"};
+    }
+    m_points[m_count++] = {duration, end};
+    m_pending += duration;
+    return {};
+}
+
+Vec2 VfxAnchorPath::Sample(uint64_t offset) const noexcept {
+    Vec2 prev = m_start;
+    for (uint32_t i = 0u; i < m_count; ++i) {
+        const auto& segment = m_points[i];
+        const uint64_t spent = i == 0u ? m_consumed : 0u;
+        const uint64_t left = segment.duration - spent;
+        if (offset == left) return segment.end;
+        if (offset < left) {
+            const double t = static_cast<double>(spent + offset) / static_cast<double>(segment.duration);
+            return Vec2(static_cast<float>(prev.x + (static_cast<double>(segment.end.x) - prev.x) * t),
+                        static_cast<float>(prev.y + (static_cast<double>(segment.end.y) - prev.y) * t));
+        }
+        offset -= left;
+        prev = segment.end;
+    }
+    return prev;
+}
+
+void VfxAnchorPath::Consume(uint64_t duration) noexcept {
+    if (!duration || duration > m_pending) return;
+    m_pending -= duration;
+    uint32_t first = 0u;
+    while (first < m_count && duration >= m_points[first].duration - m_consumed) {
+        duration -= m_points[first].duration - m_consumed;
+        m_start = m_points[first++].end;
+        m_consumed = 0u;
+    }
+    m_consumed += duration;
+    if (first) {
+        m_count -= first;
+        for (uint32_t i = 0u; i < m_count; ++i) m_points[i] = m_points[first + i];
+    }
+}
+
+Result<void> VfxCpuEffectInstance::AdvanceAlongPath(uint32_t substeps, const VfxAnchorPath& path) noexcept {
+    if (!m_initialized || !m_plan || m_recoveryLog.Capacity() != 0u) {
+        return Error{ErrorCode::InvalidState, "VFX.Anchor", "requires retained CPU simulation"};
+    }
+    if (!substeps) return {};
+    if (m_currentStep > UINT64_MAX - substeps || m_advanceSeq == UINT64_MAX ||
+        path.Pending() < substeps * VfxAnchorPath::kStep) {
+        return Error{ErrorCode::OutOfCapacity, "VFX.Anchor", "insufficient path or step overflow"};
+    }
+    const Vec2 start = path.Sample(0u);
+    if (start.x != m_currentAnchor.x || start.y != m_currentAnchor.y) {
+        return Error{ErrorCode::InvalidArgument, "VFX.Anchor", "discontinuous anchor path"};
+    }
+    for (uint32_t i = 0u; i < substeps; ++i) {
+        const uint64_t offset = i * VfxAnchorPath::kStep;
+        const Vec2 next = path.Sample(offset + VfxAnchorPath::kStep);
+        ExecuteSingleSubstep(*m_plan, m_currentAnchor, next, 1u, false, &path, offset);
+    }
+    ++m_advanceSeq;
+    return {};
+}
+
 void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevAnchor, Vec2 nextAnchor,
-                                                uint32_t shardCount, bool suppressNotifications) noexcept {
+                                                uint32_t shardCount, bool suppressNotifications,
+                                                const VfxAnchorPath* path, uint64_t pathOffset) noexcept {
     const uint64_t nextStep = m_currentStep + 1u;
     const double h = 1.0 / static_cast<double>(plan.Header().stepHz);
     const Span<const Nef1NodeRow> nodes = plan.Nodes();
@@ -786,7 +952,7 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                     }
 
                     // Alive -> integrate motion (semi-implicit v1 = limit(v0), p1 = p0 + v1 * h)
-                    p.vel = ApplySpeedLimit(p.vel, nr.speedLimit);
+                    p.vel = ApplySpeedLimit(p.vel, nr.speedLimit * ns.play.scale);
                     p.pos.x = static_cast<float>(static_cast<double>(p.pos.x) + static_cast<double>(p.vel.x) * h);
                     p.pos.y = static_cast<float>(static_cast<double>(p.pos.y) + static_cast<double>(p.vel.y) * h);
                     // Exact rational angle & normalized age from integer step delta!
@@ -826,14 +992,15 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                     dueStep == nextStep) {
                     ns.burstFired[bi] = true;
                     const double frac = (remNs != 0u) ? (static_cast<double>(remNs) / 1e9) : 1.0;
-                    const Vec2 interpAnchor(
+                    const uint64_t within = remNs ? remNs : VfxAnchorPath::kStep;
+                    const Vec2 interpAnchor = path ? path->Sample(pathOffset + within) : Vec2(
                         static_cast<float>(static_cast<double>(prevAnchor.x) +
                                            (static_cast<double>(nextAnchor.x) - static_cast<double>(prevAnchor.x)) *
                                                frac),
                         static_cast<float>(static_cast<double>(prevAnchor.y) +
                                            (static_cast<double>(nextAnchor.y) - static_cast<double>(prevAnchor.y)) *
                                                frac));
-                    for (uint32_t k = 0u; k < b.count; ++k) {
+                    for (uint32_t k = 0u; k < ns.play.Count(b.count); ++k) {
                         if (ns.particles.Size() < nr.maxParticles) {
                             VfxCpuParticle p{};
                             p.birthSeq = ns.nextBirthSeq++;
@@ -841,8 +1008,8 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                             p.lifetimeSteps = ns.lifetimeSteps;
                             p.pos = (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? Vec2(0.0f, 0.0f)
                                                                                              : interpAnchor;
-                            p.vel = ApplySpeedLimit(Vec2(nr.velX, nr.velY), nr.speedLimit);
-                            p.size = Vec2(nr.sizeX, nr.sizeY);
+                            p.vel = ApplySpeedLimit(Vec2(nr.velX, nr.velY) * ns.play.scale, nr.speedLimit * ns.play.scale);
+                            p.size = Vec2(nr.sizeX, nr.sizeY) * ns.play.scale;
                             p.rotationRad = 0.0f;
                             p.angularVelocity = nr.angularVelocity;
                             p.alphaMultiplier = plan.EvaluateNodeAlpha(nIdx, 0.0f);
@@ -886,12 +1053,12 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
             const Nef1NodeRow& cnr = nodes.Data()[childRow];
             NodeState& cns = m_nodes.Data()[childRow];
             const Vec2 inheritedVel(
-                static_cast<float>(static_cast<double>(cnr.velX) +
+                static_cast<float>(static_cast<double>(cnr.velX * cns.play.scale) +
                                    static_cast<double>(edge.inheritVelocity) * static_cast<double>(snap.lastAliveVel.x)),
-                static_cast<float>(static_cast<double>(cnr.velY) +
+                static_cast<float>(static_cast<double>(cnr.velY * cns.play.scale) +
                                    static_cast<double>(edge.inheritVelocity) *
                                        static_cast<double>(snap.lastAliveVel.y)));
-            const Vec2 childVel = ApplySpeedLimit(inheritedVel, cnr.speedLimit);
+            const Vec2 childVel = ApplySpeedLimit(inheritedVel, cnr.speedLimit * cns.play.scale);
             for (uint32_t k = 0u; k < edge.childCount; ++k) {
                 if (cns.particles.Size() < cnr.maxParticles) {
                     VfxCpuParticle cp{};
@@ -900,7 +1067,7 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                     cp.lifetimeSteps = cns.lifetimeSteps;
                     cp.pos = snap.lastAlivePos;
                     cp.vel = childVel;
-                    cp.size = Vec2(cnr.sizeX, cnr.sizeY);
+                    cp.size = Vec2(cnr.sizeX, cnr.sizeY) * cns.play.scale;
                     cp.rotationRad = 0.0f;
                     cp.angularVelocity = cnr.angularVelocity;
                     cp.alphaMultiplier = plan.EvaluateNodeAlpha(childRow, 0.0f);
@@ -955,7 +1122,7 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                 const double dx = static_cast<double>(headWorld.x) - static_cast<double>(prevPos.x);
                 const double dy = static_cast<double>(headWorld.y) - static_cast<double>(prevPos.y);
                 const double dist = sqrt(dx * dx + dy * dy);
-                if (dist + 1e-6 >= static_cast<double>(hr.spacing)) {
+                if (dist + 1e-6 >= static_cast<double>(hr.spacing * ns.play.scale)) {
                     shouldAppend = true;
                 }
             }
@@ -969,7 +1136,7 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                 }
                 VfxTrailPointCpu tp{};
                 tp.worldPos = headWorld;
-                tp.width = hr.width;
+                tp.width = hr.width * ns.play.scale;
                 tp.birthStep = nextStep;
                 tp.normalizedAge = 0.0f;
                 (void)ns.trail.TryPushBack(tp);
@@ -1251,7 +1418,7 @@ Result<void> VfxCpuEffectInstance::ExtractReadOnly(uint16_t viewportId, uint32_t
         } else {
             // Trail output (does NOT draw source particle itself; requires >= 2 trail points)
             const Nef1HistoryRow& hr = m_plan->Histories().Data()[static_cast<uint32_t>(o.historyRow)];
-            view.trailWidth = hr.width;
+            view.trailWidth = hr.width * ns.play.scale;
             view.keepTail = (hr.flags & Nef1HistoryFlag_KeepTail) != 0u;
             if (ns.trail.Size() < 2u) {
                 view.kind = VfxOutputViewKind::Empty;
@@ -1262,7 +1429,7 @@ Result<void> VfxCpuEffectInstance::ExtractReadOnly(uint16_t viewportId, uint32_t
             } else {
                 Vec2 bMin(1e30f, 1e30f);
                 Vec2 bMax(-1e30f, -1e30f);
-                const float halfW = hr.width * 0.5f;
+                const float halfW = view.trailWidth * 0.5f;
                 for (size_t ti = 0u; ti < ns.trail.Size(); ++ti) {
                     const Vec2 tp = ns.trail.Data()[ti].worldPos;
                     if (tp.x - halfW < bMin.x) bMin.x = tp.x - halfW;
@@ -1321,6 +1488,10 @@ Result<void> VfxCpuEffectInstance::RecoverFromDeviceLost(const Nef1Plan& plan, c
     if (!plan.IsValid() || plan.Nodes().Size() != m_nodes.Size()) {
         return Result<void>::Failure(Error{ErrorCode::IncompatibleContent, StringView("VFX.Recovery"),
                                            StringView("cannot recover: plan node topology mismatch"), 0u});
+    }
+    if (!m_nodes.IsEmpty()) {
+        const auto checked = m_nodes[0].play.Validate(plan, m_recoveryLog.Samples()[0].position);
+        if (checked.IsErr()) return checked;
     }
     const VfxPlanSelectionResult sel = SelectExecutionPlan(plan, m_requestedMode, caps);
     if (!sel.supported) {

@@ -15,10 +15,54 @@ struct MockWorldField {
 
 class MockScriptWorldContext final : public IScriptWorldContext {
 public:
+    // A small ordered feed for dual-host tests. Reset candidates cannot see the live world's receipts.
+    PresentationReceiptSummary activeReceipts[3]{};
+    uint64_t ackedIds[3]{};
+    uint32_t activeCount = 0u;
+    uint32_t ackCount = 0u;
+
+    uint32_t ActivePresentationReceiptCount() const noexcept override {
+        return stepInfo.phase == ScriptCallPhase::ResetCandidate ? 0u : activeCount;
+    }
+    bool ReadActivePresentationReceiptAt(uint32_t index, PresentationReceiptSummary& out) const noexcept override {
+        out = PresentationReceiptSummary{};
+        if (index >= ActivePresentationReceiptCount()) {
+            return false;
+        }
+        out = activeReceipts[index];
+        return true;
+    }
+    Result<nova::presentation::contract::CommandReceipt> QueryPresentationReceipt(uint64_t requestId) const noexcept override {
+        using namespace nova::presentation::contract;
+        for (uint32_t i = 0u; i < ActivePresentationReceiptCount(); ++i) {
+            if (activeReceipts[i].requestId == requestId) {
+                CommandReceipt receipt{};
+                receipt.requestId = requestId;
+                receipt.status = static_cast<ReceiptStatus>(activeReceipts[i].status);
+                receipt.errorCode = static_cast<ContractError>(activeReceipts[i].errorCode);
+                return Result<CommandReceipt>::Success(receipt);
+            }
+        }
+        return IScriptWorldContext::QueryPresentationReceipt(requestId);
+    }
+    Result<void> AcknowledgePresentationReceipt(uint64_t requestId) noexcept override {
+        for (uint32_t i = 0u; i < ActivePresentationReceiptCount() && ackCount < 3u; ++i) {
+            if (activeReceipts[i].requestId == requestId) {
+                ackedIds[ackCount++] = requestId;
+                for (uint32_t j = i + 1u; j < activeCount; ++j) {
+                    activeReceipts[j - 1u] = activeReceipts[j];
+                }
+                --activeCount;
+                return Result<void>::Success();
+            }
+        }
+        return IScriptWorldContext::AcknowledgePresentationReceipt(requestId);
+    }
+
     ScriptStepInfo stepInfo{};
     Pcg32 rng{0x123456789ABCDEF0ULL, 1u}; // inc = 3u (proves CurrentRngIncrement parity!)
 
-    ScriptActionState actions[33]{};
+    ScriptActionState actions[65]{};
     uint32_t actionCount = 0u;
 
     bool keyHeld[512]{};

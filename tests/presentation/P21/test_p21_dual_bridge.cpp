@@ -63,6 +63,7 @@ public:
 
     // Telemetry & canonical presentation stream hash (SHA-256 over LE wire bytes)
     uint32_t presCmdCount = 0u;
+    ScriptPresentationCmd lastDecodedCommand{};
     uint32_t lastUiCount = 0u;
     int32_t lastSeqSum = 0;
     int32_t lastIdSum = 0;
@@ -167,6 +168,7 @@ public:
         legacyLatch = ScriptErrorLatch{};
         pendingLifecycle = false;
         presCmdCount = 0u;
+        lastDecodedCommand = {};
         lastUiCount = 0u;
         lastSeqSum = 0;
         lastIdSum = 0;
@@ -436,6 +438,7 @@ public:
             return Result<uint32_t>::Failure(Error{ErrorCode::InvalidEncoding, StringView("P21"), StringView("wire decode failed"), nextOp});
         }
         presHasher.Update(wire, sizeof(wire));
+        lastDecodedCommand = roundTrip;
         ++presCmdCount;
         return Result<uint32_t>::Success(localRef);
     }
@@ -908,6 +911,125 @@ bool RunCommonBridgeParitySuite(IScriptHost2D& host, const char* profileTag) {
            world.td027S33Status, world.td027S64Status, world.td027S64Handle, world.td027S64PlayGen,
            world.seededReceiptAckCount, world.ActivePresentationReceiptCount());
     world.ResetReceipts();
+
+    // Exercise both production bridges, including the Nano replay, on a
+    // high-bit instance ID. Verify the encoded command, not only script success.
+    CommandReceipt tween{};
+    tween.requestId = 201u;
+    tween.session = 1u;
+    tween.world = wk;
+    tween.programVersion = 1u;
+    tween.opOrdinal = 1u;
+    tween.status = ReceiptStatus::Published;
+    tween.errorCode = ContractError::Ok;
+    tween.resultHandle = PresentationHandle{1u, wk, 0x8000002Au, 3u, 7u, ObjectKind::TweenInstance, 0u};
+    CHECK(world.SeedReceipt(tween));
+    world.BeginStep(26u);
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(world.presCmdCount == 1u && world.ActivePresentationReceiptCount() == 0u);
+    const ScriptPresentationCmd& command = world.lastDecodedCommand;
+    CHECK(command.opcode == ScriptUnifiedOpCode::PresTweenControl);
+    CHECK(command.keyA == 0x8000002Au && command.targetLocalRef == 0u);
+    CHECK(command.u32A == 7u && command.u32B == 1u && command.f3 == 0.5f);
+    ScriptPresentationCmd ambiguous = command;
+    ambiguous.targetLocalRef = 1u;
+    CHECK(ValidatePresentationCommand(ambiguous, 1u, 1u).code == ContractError::InvalidArgument);
+    world.CommitStep();
+    char tweenHex[65]{};
+    FormatSha256Hex(world.lastPresDigest, tweenHex);
+    for (uint64_t tick = 27u; tick <= 32u; ++tick) {
+        world.BeginStep(tick);
+        CHECK(host.StepWorld(world).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.FirstErrorRecord().code == ContractError::InvalidArgument);
+        CHECK(world.FirstErrorRecord().opIndex == 1u && world.presCmdCount == 0u);
+    }
+    printf("PARITY[%s] TWEEN_HANDLE=PASS rejected=6 ambiguous=1 sha256=%s\n", profileTag, tweenHex);
+
+    CommandReceipt effect = tween;
+    effect.requestId = 202u;
+    effect.resultHandle = PresentationHandle{1u, wk, UINT32_MAX - 1u, 2u, 9u, ObjectKind::EffectInstance, 0u};
+    CHECK(world.SeedReceipt(effect));
+    char stopHex[65]{};
+    char releaseHex[65]{};
+    for (uint64_t tick = 33u; tick <= 34u; ++tick) {
+        const bool stop = tick == 33u;
+        world.BeginStep(tick);
+        CHECK(host.StepWorld(world).IsOk());
+        CHECK(world.presCmdCount == 1u && world.ActivePresentationReceiptCount() == (stop ? 1u : 0u));
+        const ScriptPresentationCmd& fx = world.lastDecodedCommand;
+        CHECK(fx.opcode == (stop ? ScriptUnifiedOpCode::PresEffectStopEmission : ScriptUnifiedOpCode::PresEffectRelease));
+        CHECK(fx.keyA == UINT32_MAX - 1u && fx.targetLocalRef == 0u);
+        CHECK(fx.u32A == 9u && fx.flags == (stop ? 1u : 0u));
+        ambiguous = fx;
+        ambiguous.targetLocalRef = 1u;
+        CHECK(ValidatePresentationCommand(ambiguous, 1u, 1u).code == ContractError::InvalidArgument);
+        world.CommitStep();
+        FormatSha256Hex(world.lastPresDigest, stop ? stopHex : releaseHex);
+    }
+    for (uint64_t tick = 35u; tick <= 39u; ++tick) {
+        world.BeginStep(tick);
+        CHECK(host.StepWorld(world).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.FirstErrorRecord().code == ContractError::InvalidArgument);
+        CHECK(world.FirstErrorRecord().opIndex == 1u && world.presCmdCount == 0u);
+    }
+    printf("PARITY[%s] EFFECT_HANDLE=PASS rejected=5 ambiguous=2 stop=%s release=%s\n",
+           profileTag, stopHex, releaseHex);
+
+    // This bridge fixture supplies consumer receipts. Real window resolution
+    // and visual mounting belong to the Runtime2D integration tests.
+    char bindHex[65]{};
+    char unbindHex[65]{};
+    for (uint64_t tick = 40u; tick <= 43u; ++tick) {
+        const bool unbind = tick == 43u;
+        world.BeginStep(tick);
+        CHECK(host.StepWorld(world).IsOk());
+        CHECK(world.presCmdCount == (unbind ? 1u : 2u));
+        CHECK(world.ActivePresentationReceiptCount() == 0u);
+        const ScriptPresentationCmd& ui = world.lastDecodedCommand;
+        CHECK(ui.opcode == (unbind ? ScriptUnifiedOpCode::PresUiUnbind : ScriptUnifiedOpCode::PresUiBindVisual));
+        CHECK(ui.keyA == UINT64_C(0x0020000000000001) && ui.keyB == UINT64_C(0x0020000000000003));
+        CHECK(ui.flags == 1u && ui.u32B == 0u && ui.targetLocalRef == (unbind ? 0u : 1u));
+        ScriptPresentationCmd bad = ui;
+        bad.u32B = 1u;
+        CHECK(ValidatePresentationCommand(bad, 1u, 1u).code == ContractError::InvalidArgument);
+        bad.u32B = 0u;
+        bad.flags = 2u;
+        CHECK(ValidatePresentationCommand(bad, 1u, 1u).code == ContractError::InvalidArgument);
+        bad.flags = 0u;
+        CHECK(ValidatePresentationCommand(bad, 1u, 1u).code == ContractError::InvalidArgument);
+        bad.flags = 1u;
+        bad.opcode = ScriptUnifiedOpCode::PresUiBindImage;
+        CHECK(ValidatePresentationCommand(bad, 1u, 1u).code == ContractError::InvalidArgument);
+        world.CommitStep();
+        char digest[65]{};
+        FormatSha256Hex(world.lastPresDigest, digest);
+        if (tick == 40u) {
+            memcpy(bindHex, digest, sizeof(bindHex));
+        } else if (unbind) {
+            memcpy(unbindHex, digest, sizeof(unbindHex));
+        } else {
+            CHECK(strcmp(bindHex, digest) == 0);
+        }
+        if (tick < 42u) {
+            CommandReceipt refusal{};
+            refusal.requestId = 301u + tick - 40u;
+            refusal.session = 1u;
+            refusal.world = wk;
+            refusal.programVersion = 1u;
+            refusal.opOrdinal = 2u;
+            refusal.status = ReceiptStatus::Failed;
+            refusal.errorCode = tick == 40u ? ContractError::NotFound : ContractError::DuplicateKey;
+            CHECK(world.SeedReceipt(refusal));
+        }
+    }
+    for (uint64_t tick = 44u; tick <= 47u; ++tick) {
+        world.BeginStep(tick);
+        CHECK(host.StepWorld(world).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.FirstErrorRecord().code == ContractError::InvalidArgument);
+        CHECK(world.FirstErrorRecord().opIndex == 1u && world.presCmdCount == 0u);
+    }
+    printf("PARITY[%s] DECLARED_VISUAL=PASS retry=2 rejected=4 bind=%s unbind=%s\n",
+           profileTag, bindHex, unbindHex);
 
     return true;
 }

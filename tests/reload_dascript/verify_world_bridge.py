@@ -107,6 +107,16 @@ def check_dual_mode_api_parity() -> dict:
                   "stage_locale_switch", "request_level_switch"):
         require(token in fixture_txt, f"p0_hud_world_rules.das missing {token}")
 
+    # Both backends can agree on a value while writing to the wrong RML field.
+    hud = (FIXTURES / "default_hud.rml").read_text(encoding="utf-8")
+    fields = set(re.findall(r"{{\s*(\w+)\s*}}", hud))
+    reset, step = fixture_txt.split("def on_step(", 1)
+    bindings = r'stage_ui_bind_(?:i32|text)\(world,\s*"hud",\s*"(\w+)"'
+    require('data-model="hud"' in hud and fields and set(re.findall(bindings, reset)) == fields,
+            "on_reset must initialize the fields of the P0 HUD")
+    require(set(re.findall(bindings, step)) <= fields and
+            'stage_ui_bind_i32(world, "hud", "score_text", int(score))' in step,
+            "on_step must publish the score to the P0 HUD field")
     return {"functionCount": len(interp_fns), "constantCount": len(interp_consts)}
 
 
@@ -332,7 +342,7 @@ struct Runtime2DWorldCtx {
     uint32_t rngStepsConsumed = 0;
 
     uint64_t keyBits[8]{};
-    WorldActionState actions[32]{};
+    WorldActionState actions[64]{};
     uint32_t actionCount = 0;
     WorldPointerState pointers[16]{};
     uint32_t pointerCount = 0;

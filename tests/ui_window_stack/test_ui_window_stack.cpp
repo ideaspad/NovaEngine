@@ -621,6 +621,95 @@ uint64_t RunSuite02() noexcept {
         CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_bag"));
         fp = FoldStr(fp, stack.GetFocusedElementId());
 
+        // Display-only overlay above a keyboard-driven title. The document
+        // participates in paint order, but neither focus nor press ownership.
+        {
+            UiWindowDesc title{};
+            title.windowId = StringView("title");
+            title.mode = UiWindowMode::Exclusive;
+            title.isInlineRml = true;
+            title.rmlContent = StringView(
+                "<rml><head><link type='text/rcss' href='theme_en.rcss'/></head><body data-model='game_ui'>"
+                "<button id='start' tabindex='0' style='tab-index:auto;' data-event-click='open_bag(100)'>Start</button>"
+                "<button id='locale' tabindex='0' style='tab-index:auto;'>Locale</button></body></rml>");
+            title.defaultFocusElementId = StringView("start");
+            UiWindowDesc preview{};
+            preview.windowId = StringView("preview");
+            preview.isInlineRml = true;
+            preview.rmlContent = StringView(
+                "<rml><body style='width:100%;height:100%;pointer-events:none;focus:none;tab-index:none;'>"
+                "<nova-view style='display:block;width:128px;height:128px;pointer-events:none;focus:none;'/>"
+                "</body></rml>");
+            preview.handleBackAction = false;
+            CHECK(kSuite, stack.PushWindow(title).IsOk());
+            CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+            const auto rect = stack.GetWindowElementRect(title.windowId, title.defaultFocusElementId).Value();
+            const int x = rect.CenterX(), y = rect.CenterY();
+            UiActionEvent events[2]{};
+            // Press across both activation and removal of the transparent layer.
+            for (uint64_t i = 0u; i < 2u; ++i) {
+                stack.BeginStep(101u + i);
+                const auto down = stack.ProcessPointerDown(2u, UiPointerButton::Primary, x, y, 101u + 2u * i);
+                CHECK(kSuite, down && down.Value().captureStarted);
+                if (i == 0u)
+                    CHECK(kSuite, stack.PushWindow(preview).IsOk());
+                else
+                    CHECK(kSuite, stack.CloseWindow(preview.windowId).IsOk());
+                CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+                CHECK(kSuite, stack.GetFocusedWindowId() == title.windowId);
+                CHECK(kSuite, stack.GetFocusedElementId() == title.defaultFocusElementId);
+                const auto up = stack.ProcessPointerUp(2u, UiPointerButton::Primary, x, y, 102u + 2u * i);
+                CHECK(kSuite, up && up.Value().triggeredClick);
+                CHECK(kSuite, ui.DrainActionEvents(ctx, {events, 2u}) == 1u && events[0].actionId == 100u);
+            }
+            CHECK(kSuite, stack.PushWindow(preview).IsOk());
+            CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+            stack.BeginStep(103u);
+            const auto enter = stack.ProcessKeyEvent(13u, true, 105u);
+            CHECK(kSuite, enter && enter.Value().targetWindowId.Equals(title.windowId));
+            CHECK(kSuite, stack.ProcessKeyEvent(13u, false, 106u).IsOk());
+            CHECK(kSuite, ui.DrainActionEvents(ctx, {events, 2u}) == 1u && events[0].actionId == 100u);
+            CHECK(kSuite, stack.ProcessKeyEvent(9u, true, 107u).IsOk());
+            CHECK(kSuite, stack.ProcessKeyEvent(9u, false, 108u).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("locale"));
+            // Modal focus wins, then returns through the preview to Locale.
+            CHECK(kSuite, stack.PushWindow(MakeConfirmDesc()).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_confirm"));
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("locale"));
+            CHECK(kSuite, stack.CloseWindow(title.windowId).IsOk());
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("hud"));
+            CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("slot_sword"));
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("hud"));
+            CHECK(kSuite, stack.CloseWindow(preview.windowId).IsOk());
+            // Even if its content opts out, a modal must block gameplay.
+            preview.mode = UiWindowMode::Modal;
+            CHECK(kSuite, stack.PushWindow(preview).IsOk());
+            const auto barrier = stack.ProcessKeyEvent(13u, true, 109u);
+            CHECK(kSuite, barrier && barrier.Value().blockedByModal && !barrier.Value().gameplayKeyEdge);
+            CHECK(kSuite, stack.ProcessKeyEvent(13u, false, 110u).IsOk());
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            // A hidden then revealed preview cannot claim focus from the HUD.
+            preview.mode = UiWindowMode::Overlay;
+            CHECK(kSuite, stack.PushWindow(preview).IsOk());
+            CHECK(kSuite, stack.PushWindow(title).IsOk());
+            CHECK(kSuite, !stack.IsWindowVisible(preview.windowId));
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            CHECK(kSuite, stack.IsWindowVisible(preview.windowId));
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("hud"));
+            CHECK(kSuite, stack.CloseWindow(preview.windowId).IsOk());
+            // A descendant may opt back in. Its window must keep normal focus.
+            preview.rmlContent = StringView(
+                "<rml><body style='pointer-events:none;focus:none;'>"
+                "<button id='active' style='pointer-events:auto;focus:auto;'>Tap</button></body></rml>");
+            preview.defaultFocusElementId = StringView("active");
+            CHECK(kSuite, stack.PushWindow(preview).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("active"));
+            CHECK(kSuite, stack.CloseWindow(preview.windowId).IsOk());
+        }
+
         // 2. Push Inventory -> focuses default #slot_sword, then user selects #slot_potion.
         CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
         CHECK(kSuite, stack.GetFocusedWindowId() == StringView("inventory"));

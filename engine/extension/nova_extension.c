@@ -802,7 +802,7 @@ int32_t NovaExtension_Prepare(NovaExtensionSlot* slot, const NovaExtensionIdenti
     if (count > NOVA_EXT_MAX_INSTANCES) {
         return NOVA_EXT_ERR_OUT_OF_CAPACITY;
     }
-    if (count != 0u && (size_t)count > SIZE_MAX / sizeof(ExtensionInstance)) {
+    if (count != 0u && sizeof(ExtensionInstance) > SIZE_MAX / (size_t)count) {
         return NOVA_EXT_ERR_OUT_OF_MEMORY;
     }
     for (i = 0; i < count; ++i) {
@@ -843,8 +843,22 @@ int32_t NovaExtension_Prepare(NovaExtensionSlot* slot, const NovaExtensionIdenti
         status = prepare_instances(g, states, count);
     }
     if (status != NOVA_EXT_OK) {
-        snprintf(slot->diagnostic, sizeof(slot->diagnostic), "prepare status %d after %u creates: %s",
-                 (int)status, (unsigned)g->count, NovaExtensionHost_Diagnostic(&g->host));
+        const char* detail = NovaExtensionHost_Diagnostic(&g->host);
+        int prefix = snprintf(slot->diagnostic, sizeof(slot->diagnostic), "prepare status %d after %u creates: ",
+                              (int)status, (unsigned)g->count);
+        if (prefix > 0 && (size_t)prefix < sizeof(slot->diagnostic)) {
+            /* Keep the status and count intact. Fit the detail without splitting UTF-8. */
+            size_t room = sizeof(slot->diagnostic) - (size_t)prefix - 1u;
+            size_t n = strlen(detail);
+            if (n > room) {
+                n = room;
+                while (n != 0u && ((unsigned char)detail[n] & 0xc0u) == 0x80u) {
+                    --n;
+                }
+            }
+            memcpy(slot->diagnostic + prefix, detail, n);
+            slot->diagnostic[(size_t)prefix + n] = '\0';
+        }
         g->retired = 1;
         slot->retired = g;
         (void)NovaExtension_Cleanup(slot);

@@ -18,6 +18,14 @@ set(NOVA_BUILD_PROFILE "{{PROFILE}}" CACHE STRING "Nova FeatureProfile (e.g. rel
 set(NOVA_WEB_SCRIPT_PROFILE "interpreter" CACHE STRING "Web script profile: interpreter or nano-aot")
 option(NOVA_WEB_USE_LTO "Enable -flto size optimization for nano-aot web builds" OFF)
 
+# Web exports only admit the official runtime. A missing checkout would otherwise
+# select the isolated contract fixture in engine/extension/spine.
+option(NOVA_ENABLE_SPINE "Enable the admitted Spine runtime in this Web package" OFF)
+set(NOVA_SPINE_VENDOR_DIR "" CACHE PATH "Official Spine checkout verified by the project builder")
+if(NOVA_ENABLE_SPINE AND NOT NOVA_SPINE_VENDOR_DIR)
+    message(FATAL_ERROR "Web Spine requires an admitted NOVA_SPINE_VENDOR_DIR")
+endif()
+
 # C23-01: Map release Web profiles to SHIPPING diagnostics BEFORE add_subdirectory(engine/runtime_2d)
 # so DebugDraw / ScopedCpuZone / *ForTest / DesktopGlyphRasterizer / NullDevice symbols are stripped from Shipping WASM.
 if(NOVA_BUILD_PROFILE STREQUAL "release-2d-web-static" OR NOVA_BUILD_PROFILE STREQUAL "release-2d-web-source")
@@ -73,6 +81,13 @@ target_link_libraries(nova_web_runtime2d PRIVATE
     nova_runtime_2d
     nova_rhi_webgl2
 )
+if(NOVA_ENABLE_SPINE)
+    if(NOT TARGET nova_spine_vendor_42 OR NOT TARGET nova_spine_gate OR NOT TARGET nova_spine_2d_bridge)
+        message(FATAL_ERROR "Web Spine requires the official 4.2 private bridge and runtime")
+    endif()
+    # The gate supplies feature macros to main.cpp without exposing vendor headers.
+    target_link_libraries(nova_web_runtime2d PRIVATE nova_spine_gate)
+endif()
 set(_nova_web_opt_flag -O2)
 if(_nova_is_shipping OR NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
     set(_nova_web_opt_flag -Oz)
@@ -189,6 +204,7 @@ target_compile_definitions(nova_web_runtime2d PRIVATE
 
 set(_nova_exported_fns "_malloc,_free,_nova_r2d_verify_runtime_abi,_nova_r2d_init,_nova_r2d_shutdown,_nova_r2d_advance_frame,_nova_r2d_step_fixed,_nova_r2d_render,_nova_r2d_last_frame_id_hi,_nova_r2d_last_frame_id_lo,_nova_r2d_device_generation,_nova_r2d_surface_version,_nova_r2d_request_readback,_nova_r2d_consume_readback,_nova_r2d_width,_nova_r2d_height,_nova_r2d_feed_key,_nova_r2d_feed_key_mod,_nova_r2d_feed_pointer_move,_nova_r2d_feed_pointer_button,_nova_r2d_feed_touch,_nova_r2d_feed_wheel,_nova_r2d_feed_pointer_cancel,_nova_r2d_click_pointer,_nova_r2d_set_suspend_reason,_nova_r2d_focus_lost,_nova_r2d_focus_gained,_nova_r2d_set_paused,_nova_r2d_set_locale,_nova_r2d_load_level,_nova_r2d_restart,_nova_r2d_resize,_nova_r2d_update_surface,_nova_r2d_try_reload,_nova_r2d_load_sprite_png,_nova_r2d_register_project_png,_nova_r2d_submit_level_read,_nova_r2d_load_vfx_json,_nova_r2d_configure_presentation,_nova_r2d_mount_presentation_catalog,_nova_r2d_register_project_material,_nova_r2d_push_ui_window,_nova_r2d_pop_ui_window,_nova_r2d_close_ui_window,_nova_r2d_context_lost,_nova_r2d_context_restored,_nova_r2d_async_vfs_begin_write,_nova_r2d_async_vfs_staging_ptr,_nova_r2d_async_vfs_staging_cap,_nova_r2d_async_vfs_commit_write,_nova_r2d_async_vfs_abort_write,_nova_r2d_async_vfs_fail,_nova_r2d_snapshot_json,_nova_r2d_last_error")
 
+string(APPEND _nova_exported_fns ",_nova_r2d_text_state,_nova_r2d_text_edit")
 nova_apply_own_target_options(nova_web_runtime2d)
 target_compile_options(nova_web_runtime2d PRIVATE -ffp-contract=off)
 target_link_options(nova_web_runtime2d PRIVATE

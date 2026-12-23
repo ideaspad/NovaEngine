@@ -728,7 +728,23 @@ void TestT05_BoneAttachmentMath(AllocatorContext alloc) noexcept {
     swordTip.inheritMask = kSpineInheritAll;
     swordTip.hostLostPolicy = SpineHostLostPolicy::FreezeLastConfirmed;
     swordTip.hostGeneration = 1u;
+    SpineAttachmentBinding rejected = swordTip;
+    rejected.hostGeneration = 2u;
+    CHECK(bridge.BindBoneAttachment(hero, rejected).Code() == ErrorCode::StaleLease);
+    rejected = swordTip;
+    rejected.hostLostPolicy = static_cast<SpineHostLostPolicy>(2u);
+    CHECK(bridge.BindBoneAttachment(hero, rejected).Code() == ErrorCode::InvalidArgument);
+    rejected = swordTip;
+    rejected.inheritMask = 0x80u;
+    CHECK(bridge.BindBoneAttachment(hero, rejected).Code() == ErrorCode::InvalidArgument);
+    rejected = swordTip;
+    for (uint32_t i = 0u; i < kMaxBoneAttachments; ++i) {
+        rejected.bindingId = swordTip.bindingId + i;
+        rejected.boneKey = 1000u + i;
+        CHECK(bridge.BindBoneAttachment(hero, rejected).Code() == ErrorCode::NotFound);
+    }
     CHECK(bridge.BindBoneAttachment(hero, swordTip).IsOk());
+    CHECK(bridge.BindBoneAttachment(hero, swordTip).Code() == ErrorCode::DuplicateKey);
 
     // Unflipped host H at (100, 80) -> EXACT (140, 52) (spine.md §4 table).
     const Transform2D hostNormal = Transform2D::Translation(Vec2(100.0f, 80.0f));
@@ -769,6 +785,37 @@ void TestT05_BoneAttachmentMath(AllocatorContext alloc) noexcept {
     CHECK(bridge.DetachBoneAttachment(hero, 100u, true, hostNormal, validNewParent, detachedLocal).IsOk());
     const Vec2 recomposed = validNewParent.Compose(detachedLocal).Apply(Vec2(0.0f, 0.0f));
     CHECK(Approx(recomposed.x, 140.0f) && Approx(recomposed.y, 52.0f));
+
+    // Rejected commands leave all slots available, including the original ID.
+    SpineAttachmentBinding extra = swordTip;
+    for (uint32_t i = 0u; i < kMaxBoneAttachments; ++i) {
+        extra.bindingId = swordTip.bindingId + i;
+        CHECK(bridge.BindBoneAttachment(hero, extra).IsOk());
+    }
+    ++extra.bindingId;
+    CHECK(bridge.BindBoneAttachment(hero, extra).Code() == ErrorCode::OutOfCapacity);
+    CHECK(bridge.DetachBoneAttachment(hero, 101u, false, hostNormal, validNewParent, detachedLocal).IsOk());
+    extra.hostLostPolicy = SpineHostLostPolicy::StopEmitting;
+    CHECK(bridge.BindBoneAttachment(hero, extra).IsOk());
+    CHECK(bridge.EvaluateBoneAttachment(hero, 100u, hostMirror, 1u).IsOk());
+    CHECK(bridge.EvaluateBoneAttachment(hero, extra.bindingId, hostNormal, 1u).IsOk());
+
+    // A delayed old-host call must not overwrite the last confirmed mirror transform.
+    CHECK(bridge.UpdateHostGeneration(hero, 2u).IsOk());
+    for (uint32_t generation = 1u; generation <= 2u; ++generation) {
+        const auto frozen = bridge.EvaluateBoneAttachment(hero, 100u, hostNormal, generation);
+        CHECK(frozen.IsOk());
+        const Vec2 tip = frozen.Value().Apply(Vec2(0.0f, 0.0f));
+        CHECK(Approx(tip.x, 60.0f) && Approx(tip.y, 52.0f));
+        CHECK(bridge.EvaluateBoneAttachment(hero, extra.bindingId, hostNormal, generation).Code() ==
+              ErrorCode::StaleLease);
+    }
+    CHECK(bridge.EvaluateBoneAttachment(hero, 102u, hostNormal, 1u).Code() == ErrorCode::StaleLease);
+    CHECK(bridge.DetachBoneAttachment(hero, extra.bindingId, false, hostNormal, validNewParent, detachedLocal).IsOk());
+    CHECK(bridge.BindBoneAttachment(hero, extra).Code() == ErrorCode::StaleLease);
+    extra.hostGeneration = 2u;
+    CHECK(bridge.BindBoneAttachment(hero, extra).IsOk());
+    CHECK(bridge.EvaluateBoneAttachment(hero, extra.bindingId, hostNormal, 2u).IsOk());
 
     CHECK(bridge.DestroyInstance(hero).IsOk());
     bridge.Shutdown();
@@ -1494,6 +1541,68 @@ void TestT11_VerifierAuditRegressions(AllocatorContext alloc) noexcept {
         SpineAssetLoadRequest reload2 = badScaleReload;
         reload2.unitsToPixels = 2.0f;
         CHECK(bridge.ReloadAsset(reload2).IsOk());
+        CHECK(bridge.QueryDiagnostics().activePageLeaseCount == 3u);
+
+        // Live users retain the old scale and pages. A new instance sees the reloaded data.
+        const SpineInstanceHandle inst2 = bridge.CreateInstance(desc).Value();
+        CHECK(bridge.QueryAssetVersion(kHeroAssetGuid) == 2u);
+        CHECK(bridge.QueryAssetPageTexture(kHeroAssetGuid, 0u) == pages2[0]);
+        CHECK(bridge.QueryDiagnostics().activePageLeaseCount == 5u);
+        SpineAttachmentBinding hand{};
+        hand.bindingId = 71u;
+        hand.boneKey = kBoneHandKey;
+        auto checkHand = [&](SpineInstanceHandle actor, float scale) {
+            const auto position = bridge.EvaluateInitialAttachment(actor, hand.bindingId, Transform2D::Identity(), 1u);
+            CHECK(position.IsOk());
+            if (position.IsOk()) {
+                const Vec2 point = position.Value().Apply(Vec2(0.0f, 0.0f));
+                CHECK(Approx(point.x, 20.0f * scale) && Approx(point.y, -10.0f * scale));
+            }
+        };
+        auto checkView = [&](SpineInstanceHandle actor, uint32_t version, rhi::TextureHandle expected) {
+            const auto* pose = bridge.TryGetPublishedSnapshot(actor);
+            CHECK(pose && pose->assetGuid == kHeroAssetGuid && pose->assetVersion == version);
+            CHECK(pose && !pose->segments.IsEmpty() && pose->segments[0].pageTextureHandle == expected);
+            SpineViewportDrawList view(alloc);
+            CHECK(bridge.ExtractForViewport(actor, SpineViewportExtractParams{}, view).IsOk());
+            CHECK(view.sourceAssetVersion == version && !view.meshChunks.IsEmpty());
+            CHECK(!view.meshChunks.IsEmpty() && view.meshChunks[0].textureHandle == expected);
+        };
+        CHECK(bridge.BindBoneAttachment(inst1, hand).IsOk());
+        CHECK(bridge.BindBoneAttachment(inst2, hand).IsOk());
+        checkHand(inst1, 1.0f);
+        checkHand(inst2, 2.0f);
+        CHECK(bridge.TryGetPublishedSnapshot(inst1) == nullptr);
+        CHECK(bridge.AdvanceInstance(inst1, 1u, 0.05f).IsOk());
+        CHECK(bridge.AdvanceInstance(inst2, 1u, 0.05f).IsOk());
+        checkHand(inst1, 1.0f);
+        checkHand(inst2, 2.0f);
+        checkView(inst1, 1u, page1[0]);
+        checkView(inst2, 2u, pages2[0]);
+
+        auto commitOld = [&](uint64_t seq, bool changeGuid) {
+            const auto job = bridge.PrepareAsyncEvalJob(inst1, seq, 0.05f);
+            CHECK(job.IsOk());
+            if (job.IsErr()) {
+                return;
+            }
+            CHECK(job.Value().assetVersion == 1u && Approx(job.Value().coordinateMapping.unitsToPixels, 1.0f));
+            SpineAsyncEvalResult result(alloc);
+            CHECK(bridge.ExecuteAsyncEvalJob(job.Value(), result).IsOk());
+            if (changeGuid) {
+                ++result.assetGuid;
+            }
+            const auto committed = bridge.CommitAsyncEvalResult(std::move(result));
+            CHECK(committed.IsOk() && committed.Value() == !changeGuid);
+        };
+        commitOld(2u, true);
+        CHECK(bridge.TryGetPublishedSnapshot(inst1) && bridge.TryGetPublishedSnapshot(inst1)->advanceSeq == 1u);
+        commitOld(3u, false);
+        CHECK(bridge.TryGetPublishedSnapshot(inst1) && bridge.TryGetPublishedSnapshot(inst1)->advanceSeq == 3u);
+        checkView(inst1, 1u, page1[0]);
+        checkView(inst2, 2u, pages2[0]);
+        CHECK(bridge.QueryDiagnostics().workingDomainActiveCount == 0u);
+        CHECK(bridge.DestroyInstance(inst2).IsOk());
         CHECK(bridge.QueryDiagnostics().activePageLeaseCount == 3u);
 
         // Destroy inst1 (bound to 1-page v1) -> leases drop 3 -> 2 AND retired v1 private asset is released in P03!

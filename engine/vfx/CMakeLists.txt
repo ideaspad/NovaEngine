@@ -95,7 +95,9 @@ option(NOVA_BUILD_VFX_HOST_TOOLS "Build host-only nova_vfx_cook_cli tool" OFF)
 if(NOVA_BUILD_VFX_HOST_TOOLS)
     add_executable(nova_vfx_cook_cli
         "${CMAKE_CURRENT_LIST_DIR}/data/nef1_cook_cli.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/emitter.cpp"
     )
+    target_include_directories(nova_vfx_cook_cli PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../rendering/rhi")
     target_link_libraries(nova_vfx_cook_cli PRIVATE nova_vfx_host_cook)
     nova_apply_own_target_options(nova_vfx_cook_cli)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

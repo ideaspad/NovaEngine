@@ -36,6 +36,22 @@
 [[nodiscard]] R2D_NOINLINE Result<void> WarmupBuiltins(Renderer2DImpl& impl, rhi::IDevice& device,
                                                        const Renderer2DImpl::BuiltinTargets& targets) noexcept;
 
+[[nodiscard]] Result<void> MountBuiltins(Renderer2DImpl& impl, rhi::IDevice& device) noexcept {
+    const auto initialized = InitializeShaderLibraryInternal(impl, device);
+    if (initialized.IsErr()) {
+        return initialized;
+    }
+    auto& state = *impl.projectWarmup;
+    const auto& manifest = state.package;
+    const shader::NamedBundleBytes bundle{manifest.Stage(0u)->bundlePath.View(), state.cachedWarmupBundleBytes.AsSpan()};
+    const auto mounted = state.shaderLibrary->MountPackageV2(
+        manifest, Span<const shader::NamedBundleBytes>(&bundle, 1u), &state.lease);
+    if (mounted.IsErr()) {
+        return mounted.GetError();
+    }
+    return Result<void>::Success();
+}
+
 [[nodiscard]] Result<void> PrepareBuiltins(Renderer2DImpl& impl, const Renderer2DConfig& config) noexcept {
     const Span<const uint8_t> json = config.shaderManifestV2;
     const Span<const uint8_t> bytes = config.builtinNvsh;
@@ -106,6 +122,11 @@
     }
     for (size_t i = 0u; i < bytes.Size(); ++i) {
         (void)state.cachedWarmupBundleBytes.TryPushBack(bytes[i]);
+    }
+    // Validate the owned NVSH before creating any RHI resource. Warmup consumes this same lease.
+    step = MountBuiltins(impl, *config.device);
+    if (step.IsErr()) {
+        return step;
     }
     // Install the two device-epoch callbacks only once the renderer owns both inputs.
     // Unconfigured module users need neither the package mount nor the v2 index rebuild.
@@ -280,20 +301,15 @@ struct PackageSink {
     }
     PackageSink sink(impl.allocator, targets);
     auto step = sink.ResolveUses(manifest);
-    if (step.IsOk()) {
-        step = InitializeShaderLibraryInternal(impl, device);
+    // Device teardown drops the old lease but retains the verified package inputs.
+    if (step.IsOk() && !state.lease.IsValid()) {
+        step = MountBuiltins(impl, device);
     }
     if (step.IsOk()) {
         step = sink.cache.Initialize(impl.allocator, device);
     }
     if (step.IsErr()) {
         return step;
-    }
-    const shader::NamedBundleBytes bundle{manifest.Stage(0u)->bundlePath.View(), state.cachedWarmupBundleBytes.AsSpan()};
-    const auto mounted = state.shaderLibrary->MountPackageV2(
-        manifest, Span<const shader::NamedBundleBytes>(&bundle, 1u), &state.lease);
-    if (mounted.IsErr()) {
-        return mounted.GetError();
     }
     sink.cache.SetLeaseValidator({state.shaderLibrary,
         [](void* context, render::PipelineLeaseTag tag, rhi::u32 epoch) noexcept {

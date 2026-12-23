@@ -63,21 +63,6 @@ inline constexpr uint32_t kSlotWingKey = 50u;
            (static_cast<uint32_t>(a) << 24u);
 }
 
-inline void CopyEventText(SpineTrackEvent& evt, const char* text) noexcept {
-    evt.stringLen = 0u;
-    memset(evt.stringBytes, 0, sizeof(evt.stringBytes));
-    if (text == nullptr) {
-        return;
-    }
-    const size_t rawLen = strlen(text);
-    const size_t capped = rawLen < (kMaxSpineEventTextBytes - 1u) ? rawLen : (kMaxSpineEventTextBytes - 1u);
-    if (capped > 0u) {
-        memcpy(evt.stringBytes, text, capped);
-    }
-    evt.stringBytes[capped] = '\0';
-    evt.stringLen = static_cast<uint32_t>(capped);
-}
-
 [[nodiscard]] inline Error MakeBridgeError(ErrorCode code, const char* msg, uint32_t pos = 0u) noexcept {
     return Error{code, StringView::FromBytes("Spine.Bridge", 12), StringView(msg), pos};
 }
@@ -227,7 +212,7 @@ void EmitEvent(Span<SpineTrackEvent> outEvents, uint32_t& count, uint32_t instan
     e.sourceOrder = sourceOrder++;
     e.intValue = intVal;
     e.floatValue = floatVal;
-    CopyEventText(e, text);
+    e.AssignText({}, text ? StringView(text) : StringView{});
 }
 
 void EmitStagedEvent(WorkingDomainSlot& dom, uint32_t instanceGen, uint64_t playId, uint32_t trackIndex,
@@ -247,7 +232,7 @@ void EmitStagedEvent(WorkingDomainSlot& dom, uint32_t instanceGen, uint64_t play
     e.sourceOrder = sourceOrder++;
     e.intValue = intVal;
     e.floatValue = floatVal;
-    CopyEventText(e, text);
+    e.AssignText({}, text ? StringView(text) : StringView{});
 }
 
 } // namespace
@@ -879,6 +864,22 @@ Result<void> SpinePrivateBridge::SetSlotDrawOrder(SpineInstanceHandle instance,
         inst->slotVisible[i] = nextVisible[i];
     }
     return Result<void>::Success();
+}
+
+bool SpinePrivateBridge::HasBoneKey(SpineInstanceHandle instance, uint32_t boneKey) const noexcept {
+    return IsInitialized() && m_impl->ResolveInstance(instance) && (boneKey == kBoneRootKey || boneKey == kBoneHandKey);
+}
+
+bool SpinePrivateBridge::HasSlotKey(SpineInstanceHandle instance, uint32_t slotKey) const noexcept {
+    const auto* inst = IsInitialized() && slotKey != 0u ? m_impl->ResolveInstance(instance) : nullptr;
+    if (!inst)
+        return false;
+    uint32_t matches = 0u;
+    for (uint32_t i = 0u; i < inst->drawOrderCount; ++i) {
+        if (inst->drawOrderSlotKeys[i] == slotKey)
+            ++matches;
+    }
+    return matches == 1u;
 }
 
 Result<void> SpinePrivateBridge::SetSlotVisible(SpineInstanceHandle instance, uint32_t slotKey, bool visible) noexcept {

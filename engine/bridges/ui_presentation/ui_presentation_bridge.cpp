@@ -804,6 +804,9 @@ void UiPresentationBridge::AdvanceSourceOnce(uint64_t worldKey, uint64_t sourceI
     }
 
     if (kind == SlotSourceKind::SpineActor) {
+        if (m_spineAdapter != nullptr && m_spineAdapter->AwaitingFirstPose(worldKey, sourceInstanceId)) {
+            return;
+        }
         SourceEntry* tracker = FindSourceMut(worldKey, sourceInstanceId);
         if (tracker == nullptr) {
             // Allocate lightweight tracking entry so Spine deduplication works across viewports.
@@ -1139,6 +1142,11 @@ Result<void> UiPresentationBridge::RenderSlotInPlace(const DocumentTableIdentity
     if (!slot.active || !slot.sourceAvailable || !geomInput.visible) {
         return Result<void>::Success();
     }
+    if (slot.desc.sourceKind == SlotSourceKind::SpineActor && m_spineAdapter != nullptr &&
+        m_spineAdapter->AwaitingFirstPose(slot.desc.sourceWorldKey, slot.desc.sourceInstanceId)) {
+        // A pending preview has no drawable geometry, isolation surface or hit region yet.
+        return Result<void>::Success();
+    }
 
     // Compute content rect (pre-ancestorTransform) and transform into post-ancestorTransform physical space (rmlui.md §6).
     Transform2D invAncestor = Transform2D::Identity();
@@ -1405,6 +1413,12 @@ Result<void> UiPresentationBridge::RenderSlotInPlace(const DocumentTableIdentity
             const uint32_t spanCount = spanCountRes.Value();
             if (spanCount > m_limits.maxDrawCommandsPerFrame - m_frameDrawCount) {
                 return rollbackAndFail(ErrorCode::OutOfCapacity, "draw command capacity exceeded on Spine Direct slot");
+            }
+            if (optionalGraphics2D && optionalGraphics2D->IsInitialized()) {
+                const auto drawn = m_spineAdapter->SubmitDirect(
+                    slot.desc.sourceWorldKey, slot.desc.sourceInstanceId, poseSeq,
+                    fit.sourceToPhysical, effectiveOpacity, *optionalGraphics2D);
+                if (drawn.IsErr()) return rollbackAndFail(drawn.Code(), "Spine Direct submission failed");
             }
             for (uint32_t i = 0u; i < spanCount; ++i) {
                 const SpineSlotDrawSpan& sp = spans[i];
@@ -1676,6 +1690,7 @@ SlotHitResult UiPresentationBridge::HitTestLogical(Vec2 logicalPoint, float dpr,
                 rec.cameraToken.valid && target != nullptr && target->desc.alive &&
                 target->desc.ref.deviceEpoch == m_deviceEpoch &&
                 target->desc.hasCameraInverse && target->desc.cameraToken.valid &&
+                target->desc.cameraToken.viewportId == rec.cameraToken.viewportId &&
                 target->desc.cameraToken.cameraGeneration == rec.cameraToken.cameraGeneration &&
                 target->desc.cameraToken.metricsRevision == rec.cameraToken.metricsRevision &&
                 (rec.cameraToken.presentationToken == 0u ||
@@ -1685,8 +1700,15 @@ SlotHitResult UiPresentationBridge::HitTestLogical(Vec2 logicalPoint, float dpr,
                 out.rejectReason = ErrorCode::StaleLease;
                 return out;
             }
-            out.worldPoint = rec.cameraToken.targetPixelToWorld.Apply(out.targetPixelPoint);
-            out.hasWorldPoint = true;
+            const auto& token = rec.cameraToken;
+            if (!token.hasPixelViewport ||
+                token.pixelViewport.ContainsHalfOpen(out.targetPixelPoint.x, out.targetPixelPoint.y)) {
+                const Vec2 world = token.targetPixelToWorld.Apply(out.targetPixelPoint);
+                if (IsFiniteFloat(world.x) && IsFiniteFloat(world.y)) {
+                    out.worldPoint = world;
+                    out.hasWorldPoint = true;
+                }
+            }
         }
     }
 

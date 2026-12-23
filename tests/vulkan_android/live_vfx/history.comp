@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "history.glsl"
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer Pages { Page pages[2]; };
+
+void main() {
+    uint dst = h.writePage, src = 1u - dst;
+    uint head = 0, count = 0, begin = h.first;
+    if (h.reset == 0u) {
+        head = pages[src].head;
+        count = pages[src].count;
+        begin = max(begin, pages[src].step + 1u);
+        for (uint i = 0u; i < count; ++i) {
+            uint index = (head + i) % h.capacity;
+            pages[dst].points[index] = pages[src].points[index];
+        }
+    }
+    float speed = length(h.velocity);
+    float k = h.limit > 0.0 && speed > h.limit ? h.limit / speed : 1.0;
+    vec2 velocity = h.velocity * k;
+    for (uint t = begin; t <= h.target; ++t) {
+        bool alive = (t - h.first) < h.life;
+        if (!alive && h.keepTail == 0u) count = 0;
+        while (count > 0u && t - pages[dst].points[head].birth >= h.pointLife) {
+            head = (head + 1u) % h.capacity;
+            --count;
+        }
+        if (!alive) continue;
+        vec2 pos = velocity * (float(t - h.first) / float(h.hz));
+        uint prev = (head + count + h.capacity - 1u) % h.capacity;
+        if (count > 0u && length(pos - pages[dst].points[prev].position) + 1e-6 < h.spacing) continue;
+        if (count == h.capacity) {
+            head = (head + 1u) % h.capacity;
+            --count;
+        }
+        uint slot = (head + count) % h.capacity;
+        pages[dst].points[slot] = Point(pos, h.width, t);
+        ++count;
+    }
+    pages[dst].head = head;
+    pages[dst].count = count;
+    pages[dst].step = h.target;
+    pages[dst].reserved = 0u;
+}

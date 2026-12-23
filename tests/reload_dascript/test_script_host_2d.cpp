@@ -181,6 +181,7 @@ bool TestFieldCapacityAndTransactions(AllocatorContext alloc) noexcept {
     // 7. ImportState duplicate keys -> AlreadyExists, old 16 items untouched!
     const ScriptFieldKV dupes[3] = {{1u, 11}, {2u, 22}, {1u, 33}};
     CHECK(host.ImportState(Span<const ScriptFieldKV>(dupes, 3u)).Code() == ErrorCode::AlreadyExists);
+    CHECK(strstr(host.LastDiagnostic().Data(), "duplicate script fieldId") != nullptr);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 16u && FindField(exported, count, 1u, val) && val == 902);
 
@@ -198,10 +199,13 @@ bool TestFieldCapacityAndTransactions(AllocatorContext alloc) noexcept {
     CHECK(strstr(host.LastDiagnostic().Data(), "rec02_reset_boom") != nullptr);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 16u && FindField(exported, count, 1u, val) && val == 902);
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(exported, count)).IsOk());
+    CHECK(strstr(host.LastDiagnostic().Data(), "rec02_reset_boom") != nullptr);
 
     // Next Step after REC-02 Reset panic still executes cleanly on old fields!
     in.simTick = 5u;
     CHECK(host.Step(in, out).IsOk());
+    CHECK(strcmp(host.LastDiagnostic().Data(), "ok") == 0);
     CHECK(out.scoreDelta == 3);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 16u && FindField(exported, count, 1u, val) && val == 912);
@@ -351,12 +355,45 @@ bool TestIsolatedCandidateAndFrozenSchema(AllocatorContext alloc) noexcept {
     CHECK(host.PrepareReloadWithSchema(StringView("v2.das"), StringView(kV2), schemaV2).IsOk());
     CHECK(host.HasPreparedReload() && host.PreparedVersion() == 2u && host.CurrentVersion() == 1u);
 
+    // The schema candidate has already captured field 7 = 25. No later write
+    // can be acknowledged and then overwritten with that older value at commit.
+    const uint64_t pendingGeneration = host.ProgramGeneration();
+    const ScriptFieldKV update[] = {{7u, 12345}};
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(update, 1u)).Code() == ErrorCode::InvalidState);
+    CHECK(host.ImportState(Span<const ScriptFieldKV>()).Code() == ErrorCode::InvalidState);
+    CHECK(host.Step(in, out).Code() == ErrorCode::InvalidState && out.scoreDelta == 0);
+    CHECK(host.Reset().Code() == ErrorCode::InvalidState);
+    CHECK(host.BindFieldSchema(schemaV1).Code() == ErrorCode::InvalidState);
+    CHECK(host.LoadSource(StringView("replace.das"), StringView(kV1)).Code() == ErrorCode::InvalidState);
+    CHECK(host.Initialize(alloc).Code() == ErrorCode::InvalidState);
+    CHECK(host.TryReload(StringView("nested.das"), StringView(kV1)).Code() == ErrorCode::InvalidState);
+    CHECK(host.HasPreparedReload() && host.PreparedVersion() == 2u && host.CurrentVersion() == 1u);
+    CHECK(host.ProgramGeneration() == pendingGeneration);
+    CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
+    CHECK(count == 1u && FindField(exported, count, 7u, val) && val == 25);
+
     // Cancel prepared candidate cleanly, then re-prepare and commit atomically!
     host.CancelPreparedReload();
     CHECK(!host.HasPreparedReload() && host.CurrentVersion() == 1u);
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(update, 1u)).IsOk());
+    CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
+    CHECK(count == 1u && FindField(exported, count, 7u, val) && val == 12345);
+
+    // Plain source replacement has no captured fields. The active program can still run.
+    CHECK(host.PrepareReload(StringView("plain.das"), StringView(kV1)).IsOk());
+    CHECK(host.LoadSource(StringView("replace.das"), StringView(kV2)).Code() == ErrorCode::InvalidState);
+    CHECK(host.Step(in, out).IsOk() && out.scoreDelta == 10);
+    CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
+    CHECK(count == 1u && FindField(exported, count, 7u, val) && val == 12355);
+    const ScriptFieldKV previous[] = {{7u, 25}};
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(previous, 1u)).IsOk());
+    host.CancelPreparedReload();
+    CHECK(host.ProgramGeneration() == pendingGeneration);
 
     CHECK(host.PrepareReloadWithSchema(StringView("v2.das"), StringView(kV2), schemaV2).IsOk());
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(update, 1u)).Code() == ErrorCode::InvalidState);
     CHECK(host.CommitPreparedReload().IsOk());
+    CHECK(host.ProgramGeneration() == pendingGeneration + 1u);
     CHECK(!host.HasPreparedReload() && host.CurrentVersion() == 2u);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 2u && FindField(exported, count, 7u, val) && val == 25 &&
@@ -368,6 +405,37 @@ bool TestIsolatedCandidateAndFrozenSchema(AllocatorContext alloc) noexcept {
     CHECK(out.scoreDelta == 20);
     CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     CHECK(count == 2u && FindField(exported, count, 7u, val) && val == 122);
+
+    // A reload cannot turn live writable state into an unrestorable snapshot.
+    ScriptFieldSchemaDesc narrowed = schemaV2;
+    narrowed.fields[0].flags &= ~ScriptFieldWritable;
+    CHECK(host.PrepareReloadWithSchema(StringView("bad_ro.das"), StringView(kV2), narrowed).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(!host.HasPreparedReload() && host.CurrentVersion() == 2u);
+
+    static constexpr const char* kV3 =
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) {\n"
+        "    set_field(ctx, 7l, get_field(ctx, 7l, 0l) + get_field(ctx, 11l, 0l))\n"
+        "    if (secondary_pressed(ctx)) { set_field(ctx, 11l, 100l) }\n"
+        "}\n";
+    ScriptFieldSchemaDesc schemaV3 = schemaV2;
+    schemaV3.fieldCount = 3u;
+    schemaV3.fields[2] = ScriptFieldDesc{11u, 0x101u, 9, ScriptFieldReadable | ScriptFieldObserve};
+    CHECK(host.PrepareReloadWithSchema(StringView("v3.das"), StringView(kV3), schemaV3).IsOk());
+    CHECK(host.CommitPreparedReload().IsOk() && host.CurrentVersion() == 3u);
+    CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
+    CHECK(count == 2u && FindField(exported, count, 7u, val) && val == 122);
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(exported, count)).IsOk());
+    in.simTick = 5u;
+    in.secondaryPressed = true;
+    CHECK(host.Step(in, out).Code() == ErrorCode::IncompatibleContent);
+    in.secondaryPressed = false;
+    CHECK(host.Step(in, out).IsOk());
+    CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
+    CHECK(count == 2u && FindField(exported, count, 7u, val) && val == 131);
 
     host.Shutdown();
     printf("PASS R2D-ISO cross_typeguid_rejected=1 bad_candidates=7 schema_guards=4 two_phase_v2=122\n");
