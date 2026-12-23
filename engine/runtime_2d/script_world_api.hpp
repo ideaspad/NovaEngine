@@ -1063,10 +1063,13 @@ struct ScriptBatchBudgetTracker {
         }
         if (opPayloadBytes > kScriptMaxBatchPayloadBytes ||
             payloadBytes > kScriptMaxBatchPayloadBytes - opPayloadBytes) {
+            // Keep the 32-bit diagnostic from wrapping on an oversized request.
+            const uint32_t required = opPayloadBytes > UINT32_MAX - payloadBytes
+                                          ? UINT32_MAX
+                                          : payloadBytes + opPayloadBytes;
             errorLatch.TryLatch(FirstError::Make(
                 ContractError::OutOfCapacity, stage, nextOrdinal, UINT32_MAX, 0u, 0u, static_cast<uint64_t>(op),
-                static_cast<uint64_t>(payloadBytes) + static_cast<uint64_t>(opPayloadBytes),
-                kScriptMaxBatchPayloadBytes));
+                required, kScriptMaxBatchPayloadBytes));
             return false;
         }
 

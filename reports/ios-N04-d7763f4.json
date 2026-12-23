@@ -1,0 +1,318 @@
+{
+  "scope": "Standalone iOS engineering run, not a cross-platform release receipt",
+  "date": "2026-12-20",
+  "revision": "d7763f495ea87434845003927f070480297e0ec8",
+  "sourceSha256": "74bff7c5414a5f136e753f6d3fb0e1cce9fe899d8d796f42b0bd6168087648d9",
+  "gameSourceSha256": "f785c23e7cbdace990f9739bedb7a89ab24d00e07d324b1869e53ea2a2091807",
+  "n04Accepted": false,
+  "releaseAccepted": false,
+  "sections": {
+    "A0_toolchain_and_lock": {
+      "minIOS": "15.0",
+      "msl": "2.4",
+      "sdkBuild": "24B8118",
+      "sdkVersion": "27.2",
+      "targetTriple": "arm64-apple-ios15.0",
+      "xcodeBuild": "27B52",
+      "xcodeVersion": "27.2",
+      "lockSha256": "83863576a355baac1547490e22354bc53621a2ad07f81d60a0f603fe472245d1",
+      "approved": false,
+      "negativeRejectsPassed": 11,
+      "machoMinos": "15.0"
+    },
+    "A1_msl24_nvsh_v2": {
+      "nvshSha256Run1": "f787fa5e4f9b2e1c6d28ec36d34e38e5d301123363ab74ab9db1a7557eb74b62",
+      "nvshSha256Run2": "f787fa5e4f9b2e1c6d28ec36d34e38e5d301123363ab74ab9db1a7557eb74b62",
+      "prewarmSha256": "0d97ec60435b17f7cd69c864354f7f5915edffcc0fe1bbf9f627f925d69149ab",
+      "deterministic": true,
+      "spoofRejects": {
+        "corrupt.nvsh": "7d0cc8848269bffce20f55f04b2593441c184050c831ea20b9b6d245e261fc63",
+        "extra-no-NAME.nvsh": "114bf955851c6071073468cae5f0f24aa1a161477338a1fa99fc3fa867c0bcf6",
+        "extra-no-TYPE.nvsh": "11a8a0aca858f91788b98ae6ff81b4447162797ffb017639f0eac99eed52c888",
+        "ios27.nvsh": "7f7c0b42b6d0ce850d10a98a7ee6b230d2be9a36a25177cd1e0a531d7763a4d3",
+        "simulator15.nvsh": "1f77cddb6b4db0909ba0ca547d68f8dbbf3f7fa97c21db0a6dcc1da7cf4cf04c",
+        "wrong-MTLB-NAME.nvsh": "c6e4b6813ff4a7c4ec359c0a26202bfe306c98aa554240f8db595b1d169735ba",
+        "wrong-MTLB-TYPE.nvsh": "d98656b4c485f39e0c0b9a6b78560cf61dfe12576bcd7654c76aa75e7ab02113",
+        "wrong-binding.nvsh": "67c2888b8f02d11ea37fa83163b9ced4e60ef1709d3a495d442a0ddadd55db09",
+        "wrong-entry.nvsh": "407cbf98ee39badc7ac2a9cd926ac3c178a8a6c319653dc48a7447a7633bdf60",
+        "wrong-stage.nvsh": "8f9569632c487095b6a8303d0cf3abb0c2556a1dbacc5e79fe6edda493918d56"
+      }
+    },
+    "A2_metal_caps_4layer": {
+      "scope": "Arena diagnostic",
+      "capsSha256": [
+        "b699dd1ea655a65973ae6195d78eb2722a125c819be193b9bb3bf8b9cc110574",
+        "e55fb43ac9ec5fa3923b03c873ebc5c6c0075093c5c8438ea35c674e27358b75"
+      ],
+      "rebuildRenegotiationPassed": true,
+      "admitted": true,
+      "effectiveArgumentBuffers": false,
+      "effectiveCompute": false,
+      "effectiveDrawIndexedIndirect": false,
+      "effectiveMemoryless": false,
+      "effectiveMsaaSampleMask": 1,
+      "effectiveReadbackMode": "SynchronousOnly",
+      "effectiveResolveSampleMask": 0,
+      "effectiveStorageBuffer": false,
+      "effectiveStorageTexture": false,
+      "effectiveTextureArray": false,
+      "ready": true
+    },
+    "A3_metal_rendering_parity": {
+      "scope": "Metal diagnostic encoder with engine texture allocation and readback",
+      "executableSha256": "e63b07e032d2a9d12b7ea760319c73e11abf7a3739a820416834a715d8da3d98",
+      "metalValidationErrors": 0,
+      "metalValidationWarnings": 0,
+      "width": 257,
+      "height": 129,
+      "allowedChannelDifference": 0,
+      "allowedPixelCount": 0,
+      "goldenRawSha256": "17657fef5a276283a17623cbe7d9dd06eb8f1b52dd07f754b54aecfae0784dbd",
+      "goldenPngSha256": "e1c3706dea9fb0d2044884de9c3d3d54bacdf08511bc69013eb33498c901d59d",
+      "cases": [
+        {
+          "name": "BGRA8",
+          "rawSha256": "17657fef5a276283a17623cbe7d9dd06eb8f1b52dd07f754b54aecfae0784dbd",
+          "actualPngSha256": "e1c3706dea9fb0d2044884de9c3d3d54bacdf08511bc69013eb33498c901d59d",
+          "diffPngSha256": "2613c2748bde2be1fc8aecbc3b3ec4b52d8cc737d5ec927323a5229de651279c",
+          "maxChannelDifference": 0,
+          "diffPixelCount": 0,
+          "firstDiff": null
+        },
+        {
+          "name": "RGBA8-resampled",
+          "rawSha256": "17657fef5a276283a17623cbe7d9dd06eb8f1b52dd07f754b54aecfae0784dbd",
+          "actualPngSha256": "e1c3706dea9fb0d2044884de9c3d3d54bacdf08511bc69013eb33498c901d59d",
+          "diffPngSha256": "2613c2748bde2be1fc8aecbc3b3ec4b52d8cc737d5ec927323a5229de651279c",
+          "maxChannelDifference": 0,
+          "diffPixelCount": 0,
+          "firstDiff": null
+        }
+      ],
+      "pass": true
+    },
+    "A4_signed_ipa_and_devices": {
+      "scope": "Apple Development",
+      "buildId": "nova-a1e54cd6a8d968b5",
+      "ipaSha256": "dad250feae44c145b27953db6dd57800cb3e481b025ad3694d41fbeef56ce7b1",
+      "executableSha256": "45e4078873b93d5b448be4eb66bcf0ed0c60c6c725880f1e73c2d6b5dc8be1eb",
+      "dwarfSha256": "9db8e210bbd012741171fe7089659572cb8c1bcdccb297cbd55102a4eebb3451",
+      "appUuid": "DFC4D8EC-6EE5-3BF3-A3B5-1BACCE13B81E",
+      "contentSha256": "4cee1623f49cd724d7359f5ebae97895bb367803c1ca0dd2435df129bfee874a",
+      "nativePackageSha256": "63d3e5305fb3b320bac9116798f6795ffea67ac501485d505f62f5e2f672fb5b",
+      "manifestSha256": "17ee66994c788413d9bf21e36cf640678c651cbca7eabe332925e639602a6eb2",
+      "devicesMatrix": [
+        "iPhone13,2 / iOS 17.4.1 (21E236) / Apple7"
+      ],
+      "realTouchVerified": false,
+      "realImeCandidateVerified": false,
+      "bgResume5xPassed": true
+    },
+    "A5_metal_compute_p18": {
+      "scope": "iOS diagnostic native Metal, product path unverified",
+      "binarySha256": "153697866537ea3998af8d555e3af6b45e22c389dd05906e1bf1f3739aad31f6",
+      "sentinel65Passed": true,
+      "parityMatch": true,
+      "preflightRejectsPassed": true,
+      "diagnosticPassed": true,
+      "expectedLast": 6507,
+      "workgroupSize": 64,
+      "images": {
+        "direct": {
+          "sha256": "6f9bd9eb8dc1379d4d7f2b19e40e5c233f69a8ec7a00982d4c42b0752012dd06",
+          "pngSha256": "1c68e6e754b90e6e3c4d258bdf003f638bf07ecc4e3c3e56e62386d66ee5e4ec",
+          "maxChannelDifference": 0,
+          "diffPixels": 0,
+          "firstDiffXY": null
+        },
+        "indirect": {
+          "sha256": "6f9bd9eb8dc1379d4d7f2b19e40e5c233f69a8ec7a00982d4c42b0752012dd06",
+          "pngSha256": "1c68e6e754b90e6e3c4d258bdf003f638bf07ecc4e3c3e56e62386d66ee5e4ec",
+          "maxChannelDifference": 0,
+          "diffPixels": 0,
+          "firstDiffXY": null
+        },
+        "indirectOffDirect": {
+          "sha256": "6f9bd9eb8dc1379d4d7f2b19e40e5c233f69a8ec7a00982d4c42b0752012dd06",
+          "pngSha256": "1c68e6e754b90e6e3c4d258bdf003f638bf07ecc4e3c3e56e62386d66ee5e4ec",
+          "maxChannelDifference": 0,
+          "diffPixels": 0,
+          "firstDiffXY": null
+        }
+      }
+    },
+    "A6_p19_p24_formal_player": {
+      "scope": "Independent Metal diagnostic only",
+      "formalExportUsed": false,
+      "formalPlayerVerified": false,
+      "birthSeq": [
+        0,
+        2,
+        4,
+        5
+      ],
+      "candidateApplied": false,
+      "before": {
+        "platform": "iphoneos",
+        "gpu": "Apple A14 GPU",
+        "kernels": 8,
+        "runs": 10,
+        "dispatches": 64,
+        "slotsAndReadbackPass": true,
+        "embeddedLibrariesChecked": true,
+        "accessMatches": false,
+        "accessDifferences": [
+          {
+            "kernel": "nova_cs_age_and_mark",
+            "buffer": "bReadPage",
+            "expected": 0,
+            "reflected": 1
+          },
+          {
+            "kernel": "nova_cs_prefix_scan_local",
+            "buffer": "bReadPage",
+            "expected": 0,
+            "reflected": 1
+          },
+          {
+            "kernel": "nova_cs_stable_compact",
+            "buffer": "bReadPage",
+            "expected": 0,
+            "reflected": 1
+          },
+          {
+            "kernel": "nova_cs_normal_emit",
+            "buffer": "bReadPage",
+            "expected": 0,
+            "reflected": 1
+          },
+          {
+            "kernel": "nova_cs_normal_emit",
+            "buffer": "bSpawnRequests",
+            "expected": 0,
+            "reflected": 1
+          }
+        ],
+        "captureSha256": "e2fb9e9b7d947bb02d055194b94db508d23ddce52924eb5385108bddae74f5e7"
+      },
+      "after": {
+        "platform": "iphoneos",
+        "gpu": "Apple A14 GPU",
+        "kernels": 8,
+        "runs": 10,
+        "dispatches": 64,
+        "slotsAndReadbackPass": true,
+        "embeddedLibrariesChecked": true,
+        "accessMatches": true,
+        "accessDifferences": [],
+        "captureSha256": "632d15008f0ff213595fa12ee6ab0e912a895a204ece74a032e93943f642e803"
+      },
+      "sameProcessAndOutputs": true,
+      "binarySha256": "153697866537ea3998af8d555e3af6b45e22c389dd05906e1bf1f3739aad31f6"
+    },
+    "A7_optional_enhancements": {
+      "memoryless": {
+        "evaluated": false,
+        "decision": "disabled"
+      },
+      "textureArray": {
+        "evaluated": false,
+        "decision": "disabled"
+      },
+      "msaa": {
+        "evaluated": false,
+        "decision": "disabled"
+      },
+      "argumentBuffers": {
+        "evaluated": false,
+        "decision": "disabled"
+      }
+    },
+    "A8_coldstart_v12_soak30m": {
+      "scope": "A4 development fixture, single scene",
+      "v12Paired": false,
+      "coldStart20x": {
+        "count": 20,
+        "submitToDisplayMs": [
+          18.66,
+          25.142,
+          30.161,
+          27.868,
+          25.431,
+          26.581,
+          30.547,
+          27.642,
+          25.7,
+          28.716,
+          27.157,
+          27.817,
+          27.341,
+          28.514,
+          29.906,
+          27.818,
+          27.525,
+          47.342,
+          25.565,
+          27.767
+        ],
+        "medianMs": 27.7045,
+        "p95NearestRankMs": 30.547,
+        "maxMs": 47.342,
+        "slowestRun": 18
+      },
+      "elapsedSeconds": 1860.337,
+      "pidObservations": 63,
+      "resumeCount": 5,
+      "displayTicks": [
+        0,
+        8548,
+        28116,
+        49486,
+        72652,
+        97620,
+        111846
+      ],
+      "thermalIntervalsSeconds": [
+        [
+          "Nominal",
+          1680.331550836
+        ]
+      ],
+      "activityMonitorWindowSeconds": 1680.24027375,
+      "physicalFootprintBytes": {
+        "count": 1642,
+        "first": 65340992.0,
+        "last": 65603136.0,
+        "minimum": 62965312.0,
+        "maximum": 65783360.0,
+        "median": 65635904.0,
+        "slopePerMinute": 13242.805
+      },
+      "residentBytes": {
+        "count": 1642,
+        "first": 76431360.0,
+        "last": 67387392.0,
+        "minimum": 64651264.0,
+        "maximum": 76464128.0,
+        "median": 67420160.0,
+        "slopePerMinute": -352278.43
+      },
+      "cpuPercent": {
+        "count": 1641,
+        "first": 12.814368395,
+        "last": 12.165488278,
+        "minimum": 0.001731851,
+        "maximum": 17.130541593,
+        "median": 12.502858088,
+        "slopePerMinute": -0.025
+      },
+      "unavailable": [
+        "engine heap for Atlas",
+        "power",
+        "GPU frame time",
+        "continuous display intervals",
+        "frequency throttling"
+      ]
+    }
+  }
+}

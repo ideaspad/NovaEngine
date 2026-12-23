@@ -273,11 +273,10 @@ class MetalCompiler:
                 raise ShaderError("shader_stage", "invalid Metal device library length")
             payload = library.read_bytes()
             functions = validate_device_library(payload, self.min_ios, self.msl_version)
-            if functions:
-                if entry not in functions:
-                    raise ShaderError("shader_stage", f"linked Metal library missing entry {entry!r}")
-                if functions[entry] is not None and functions[entry] != _MTLB_STAGE_TYPE[stage]:
-                    raise ShaderError("shader_stage", f"linked Metal library function {entry!r} has wrong stage type")
+            if entry not in functions:
+                raise ShaderError("shader_stage", f"linked Metal library missing entry {entry!r}")
+            if functions[entry] != _MTLB_STAGE_TYPE[stage]:
+                raise ShaderError("shader_stage", f"linked Metal library function {entry!r} has wrong stage type")
             # Offline evidence belongs to the build directory, never the game payload.
             receipt = dict(spirv=digest(spirv), msl=digest(source), air=digest(air.read_bytes()), library=digest(payload))
             (directory / ("metal-" + receipt["library"] + ".json")).write_bytes(canonical_v2(receipt))

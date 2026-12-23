@@ -77,10 +77,10 @@ void SealMetalFixture(uint8_t* data, size_t size) noexcept {
 uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
     // RFC-0014 §6.1 handoff vector. Fixed offsets are independent of the decoder.
     constexpr uint32_t minIos = 0x000f0000u;
-    constexpr uint32_t msl = 0x00020300u;
-    constexpr uint32_t librarySize = 118;
+    constexpr uint32_t msl = 0x00020400u;
+    constexpr uint32_t librarySize = 180;
     uint8_t wire[424 + librarySize] = {
-        'N','V','S','H', 2,0,0,0, 88,0,0,0, 5,1,1,0, 30,2,0,0,
+        'N','V','S','H', 2,0,0,0, 88,0,0,0, 5,1,1,0, 92,2,0,0,
         2,0,0,0, 88,0,0,0, 1,0,0,0, 88,1,0,0, 1,0,0,0, 136,1,0,0,
         156,1,0,0, 12,0,0,0, 168,1,0,0,
     };
@@ -96,7 +96,7 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
         row[116] = 1 - i;
     }
     memcpy(wire + 412, "vsMainfsMain", 12);
-    // Minimal MTLB envelope with one VERS record and dummy module bytes.
+    // Minimal MTLB envelope with two named function records and dummy module bytes.
     uint8_t* lib = wire + 424;
     memcpy(lib, "MTLB", 4);
     lib[4] = 1;
@@ -106,29 +106,38 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
     lib[12] = 15;
     lib[16] = librarySize;
     lib[24] = 88;
-    lib[32] = 22;
-    lib[72] = 114;
+    lib[32] = 84;
+    lib[72] = 176;
     lib[80] = 4;
-    lib[88] = 1;
-    lib[92] = 22;
-    memcpy(lib + 96, "VERS", 4);
-    lib[100] = 8;
-    lib[102] = 2;
-    lib[104] = 4;
-    lib[106] = 2;
-    lib[108] = 3;
-    memcpy(lib + 110, "ENDT", 4);
+    lib[88] = 2;
+    for (uint8_t i = 0; i < 2; ++i) {
+        uint8_t* record = lib + 92 + 42 * i;
+        record[0] = 42;
+        memcpy(record + 4, "VERS", 4);
+        record[8] = 8;
+        record[10] = 2;
+        record[12] = 4;
+        record[14] = 2;
+        record[16] = 4;
+        memcpy(record + 18, "NAME", 4);
+        record[22] = 7;
+        memcpy(record + 24, i ? "fsMain" : "vsMain", 7);
+        memcpy(record + 31, "TYPE", 4);
+        record[35] = 1;
+        record[37] = i;
+        memcpy(record + 38, "ENDT", 4);
+    }
     memcpy(wire + 344, ComputeSha256(lib, librarySize).bytes, 32);
     WriteLe16(wire + 376, 424);
     wire[380] = librarySize;
     wire[386] = 15;
-    wire[389] = 3;
+    wire[389] = 4;
     wire[390] = 2;
     wire[404] = 1;
     wire[408] = 2;
     SealMetalFixture(wire, sizeof(wire));
     const Span<const uint8_t> bytes(wire, sizeof(wire));
-    CheckNativeDigest(bytes, "b001f7924c88a181dc961f3c257b2bbbe6e0dbb4ea100ed7ec7481514b3015bd");
+    CheckNativeDigest(bytes, "e4807ec641e4f64cb9a0bc14c65dca6cf5307b124ce22e1f9e4417ac63d300b9");
 
     ShaderArtifactBundle bundle;
     BundleLoadOptions opts{};
@@ -187,10 +196,13 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
     // Recompute both checksums so only the actual MTLB target or layout is wrong.
     constexpr Change libraryCases[] = {
         {0,0}, {11,0x87}, {12,27}, {14,1}, {15,1}, {16,0}, {31,255}, {39,255},
-        {72,0}, {80,0}, {88,2}, {92,255}, {96,0}, {100,9}, {106,3}, {108,4}, {110,0},
+        {72,0}, {80,0}, {88,1}, {92,255}, {96,0}, {100,9}, {106,3}, {108,3}, {130,0},
+        {110,'Z'}, {123,'Z'}, {152,'Z'}, {165,'Z'}, // Missing NAME or TYPE in either function.
+        {116,'w'}, {129,1}, {158,'v'}, // Wrong entry, wrong stage, duplicate name.
     };
     for (const auto& change : libraryCases) {
         memcpy(changed, wire, sizeof(wire));
+        CHECK(changed[424 + change.offset] != change.value);
         changed[424 + change.offset] = change.value;
         memcpy(changed + 344, ComputeSha256(changed + 424, librarySize).bytes, 32);
         SealMetalFixture(changed, sizeof(changed));
