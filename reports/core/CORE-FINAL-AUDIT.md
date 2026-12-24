@@ -2,7 +2,7 @@
 
 - **汇总日期**：2026-12-24
 - **起始基线**：`bc8b5af`（合并自 `ad91a17`）
-- **本轮收口提交**：`c1ebefc`（Round 1–8 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、69 组未占用源码与工具链深度修复/加固、23 组强化回归套件，并完成 `4a04ae4` 主线整仓联合验证 4/4 组全过；**18 Done / 32 Blocked**）
+- **本轮收口提交**：`2f04ac9`（Round 1–9 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、85 组未占用源码与工具链深度修复/加固、39 组强化回归套件；**18 Done / 32 Blocked**）
 - **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
 - **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
 
@@ -176,3 +176,32 @@
 ### 7.3 Round 8 暴露的新缺陷（未占用项立即排入 Round 9 修复）
 - **未占用可直接修复**：`engine/foundation/sequence/array.hpp`（3 处缺陷：`:225-228` 未对齐 `Reserve`、`:294-301` 重入 `Clear` 双析构、`:229` 不可移动平凡拷贝 `memcpy`）；`engine/rendering/rhi/commands/command_stream.cpp` vs `webgl2_test_main.cpp`（Round 6 `CaseGl21` 零裁切/负视口 3/943 分歧）；`engine/asset/texture_hydrator.hpp`（`Rebuild`/`ReleaseDevice` 提前销毁外部视图或旧租约仍活跃的纹理）；`engine/scene/presentation/instance_pool.cpp`（`:394,:489,:313,:419,:437,:455` 与缺 `Reset/Shutdown`）。
 - **已查明受锁或待查状态**：`engine/runtime_2d/presentation/sprites/sprite_geometry.cpp`、`engine/extension/nova_extension.c`、`tools/qa_cli/qa_core/{runner,session}.py`、`tests/presentation/P04/verify.py:114`（将在 Round 9 逐文件核查写权后修复全部未占用项）。
+
+---
+
+## 八、Round 9 真实缺陷清零修复与深度套件强化收口（`09fdfb5..2f04ac9`，16/16 独立复核全过）
+
+全部 16 组均经 3 名独立复核人（`rev-r9-a` 6/6、`rev-r9-b` 5/5、`rev-r9-c` 5/5）在仓外独立重编与对抗复跑通过（复核中途拦下并修复 `r9-fix-array` `Reset()` 重入 UAF 与 `r9-sust03-compat` 4 槽饱和覆写），零冲突合入主线（63 文件，`+14,433 / -760` 行）：
+
+1. **Round 8 暴露缺陷全量修复（Group A，6/6 PASS）**：
+   - `b232eaf`（`r9-fix-array`）：修复 `engine/foundation/sequence/array.hpp` 4 处缺陷（`Reserve` 对齐检查、`Clear`/`Reset` 重入双析构/UAF、`TrySwapRemove` 顺序、不可移动平凡拷贝 `memcpy`），正式启用 `test_harden_containers.cpp` 全部 4 项断言（`nova_foundation_tests` 64/8,921、`harden_containers` 5,447、`sust01` 1,905 全过 0 泄漏）。
+   - `6a02d6e`（`r9-fix-rhi-gl21`）：对齐 `CommandEncoder` / `ValidateStructuralPayload` / `ProcessWebGL2CommandRecord` 三端视口与裁切契约，修复 `GL-21` 3/943 失败（`rhi/verify.py` 56/6,807 + 15/809 逐位一致，真机 Headless Chrome ANGLE RTX 3060 Ti `webgl2/verify.py` **22/22 组 / 982/982 项 0 失败** + Shipping 0 符号泄漏）。
+   - `cdf09ab`（`r9-fix-tex-hydr`）：修复 `engine/asset/texture_hydrator.hpp` 健康设备 `Rebuild`/`ReleaseDevice` 提前销毁外部 `TextureView` 或旧 CPU `ReadLease` 活跃纹理的缺陷（`asset/verify.py` 96,382、`asset_stress` 154,812、`P07` 105,585、`nova_catalog_texture_transaction_tests`、`nova_offscreen_retire_tests` 全部 0 泄漏）。
+   - `22aee79`（`r9-fix-inst-pool`）：修复 `engine/scene/presentation/instance_pool.{hpp,cpp}` `tailGeneration` 回绕、非有限 `deltaTime`、零世界/零代次，并补齐 0 泄漏 `Reset()`/`Shutdown()`。
+   - `53a7edc`（`r9-r2d-purity-docs`）：强化 `arena_simulation.hpp`、`purity_probe.cpp` 与 `scripts/check_docs.py`（CRLF 续行与注释绕过 `#include` / `<bits/stdc++.h>` 拦截，`scripts` 单元测试 158/158 全过）。
+   - `9435dbf`（`r9-fix-p04-pres`）：修复 `tests/presentation/P04/verify.py:114` 过期计数断言并强化 P04/P05/P07（P04 7/7 399 项 + 43/43、P05 9/9 1,318 项 MSVC+WASM UBSan、P07 105,635 项）。
+2. **ABI、打包、WASM OOM、内存域与运行时套件（Group B，5/5 PASS）**：
+   - `621a94d`（`r9-ext-abi-hdrs`）：加固 C99 `nova_extension_api.h`/`nova_extension_reload.h` 与 `abi_compat`（编译期检查 137→285，377 项双端全过）。
+   - `5a26d60`（`r9-pkg-hdrs-export`）：加固 C25 全部 5 份公共头（+100 条 `static_assert`）与 `tests/export`（`test_delivery_modes` 6→12、3 档 WASM 0 泄漏）。
+   - `89bce1c`（`r9-stress-wasm-oom`）：强化 `oom_allocator` 与 3 阶段 OOM 恢复扫描（1,180→2,730 项，注错 113→358，恢复 6→20，0 泄漏）。
+   - `8e7355a`（`r9-memory-domains`）：按 ADR-0030 权威 fail-closed 契约对齐 `MEM-04` 并扩容至 3,474 项（+510，Release/ASan/UBSan/LSan/Threads/Shipping 全过）。
+   - `24881da`（`r9-scene-data01`）：`scene_stress`、`data01_cook_runtime`（763→1,301）、`shader_runtime`（9,837→10,151）三档 WASM 0 泄漏通过。
+3. **呈现、UI、兼容迁移、打包与诊断探针（Group C，5/5 PASS）**：
+   - `0a05d47`（`r9-pres-p18-p22`）：修复 `P18/verify.py` ADR-0012 `<type_traits>` 白名单与 `CheckedAddU64` 歧义（`P18` 13/569、`P12` 6/1,461、`P22` 9,541/9,535 全过）。
+   - `3a8d075`（`r9-ui-data03`）：`tests/ui` 18/18 0 泄漏 + 真机 Chrome `data03_ui_autobind` 103/103 0 GL 错误 0 泄漏。
+   - `7c28593`（`r9-sust03-compat`）：严格 ISO C99 加固 5 份插件夹具（55/55 + `emcc`/`clang`/`MSVC` 5/5 0 警告）。
+   - `00bdc1f`（`r9-bundle-wasm2d`）：加固 `bundle_host`/`bundle_package`（真机 Chrome `bundle/verify.py` 49/49 268 项 0 泄漏；`tests/wasm_budget_2d/*` 因 `HudFactory.cmake` 受 `C26-1220-static-hud` 锁保护而诚实保持原样）。
+   - `2f04ac9`（`r9-diag-asan-native`）：`diagnostics/verify.py` 7 公共头 0 Shipping 符号、`reload/verify.py` 39/39、`asan_native` 14/14 + MSVC Release/Debug 9/9（主机缺 MSVC ASan 库诚实标注 `asan=BLOCKED`）。
+
+### Round 9 新暴露引擎缺陷
+- `engine/rendering/rhi/device/device_base.cpp:3408`（`DeviceBase::RecordCommittedTextureWrite`，及相关 `:139/:246/:3486`）：`DeviceBase::Submit` 提交 `CopyBufferToTexture` 后若 `writtenRegions.Reserve` OOM 被静默吞掉，`Submit` 返回成功但 `IsTextureSubresourceWritten` 仍为 `false`（已在 `tests/stress_wasm_oom/scenarios_subsystems.cpp` 以 `NOVA_R9_ENABLE_UNOWNED_RHI_WRITTEN_REGION_OOM_CHECKS=0` 建档）。
