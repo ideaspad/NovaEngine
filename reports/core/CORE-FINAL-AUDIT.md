@@ -288,3 +288,22 @@
 - `engine/runtime_2d/presentation/time/marker_crossing.cpp`（未占用）：`EvaluateMarkerCrossings` 未校验 `req.loopMode`（`>= 3` 越界枚举导致 Pass 1 与 Pass 2 分支分歧）。
 - `engine/runtime_2d/presentation/time/confirmation_queue.cpp`（未占用）：`ZeroDeltaTransferBatch::ComputeTrajectoryDigest()` 直接按公有可变 `stepCount`/`recordCount` 索引未按 `kMaxSteps`/`kMaxRecords` 截断（越界读风险）。
 - `engine/runtime_2d/presentation/time/presentation_scheduler.cpp`（未占用）：`DeviceAdvanceLedger::RecordPresentFailed` 未校验 `key.IsValid()`，且未在 `gs->isolated` 或旧 `activeDeviceEpoch` 下阻断状态写污染。
+
+---
+
+## 十三、Round 14 表现时间缺陷清零、R13 三项主线回归修复与全仓剩余 31 份 `verify.py` 闭环（`33aaac9..bd143a9`，7/7 独立复核全过）
+
+### 13.1 Post-R13 主线 `33aaac9` 联验暴露的 3 项回归（均已当轮清零）
+- `r14-main-verify` 在 `33aaac9` 上通过了 29/32 项（含 MSVC 10/11、真机 RTX 3060 Ti D3D12 + Chrome ANGLE WebGL2 22/22 + 12/12 像素一致、CI 60/60、`cmake` 12/12），并精准拦下 3 项 Round 13 交叉回归，已由 `e9f6fb1`（`r14-fix-r13-regressions`）当轮全部修复并经独立复核通过：
+  1. `engine/foundation/tests/test_harness.hpp` 移除超出 ADR-0012 支持集的 `<limits.h>`（改用 `<stdint.h>` `INT32_MAX`/`INT32_MIN`），`nova_verify_foundation_links` 恢复 **36/36 PASS**。
+  2. `engine/foundation/text/string_view.hpp` 移除裸 `<assert.h>`/`assert(...)`（消除 Debug WASM 意外导入 `env.__assert_fail`），`tests/diagnostics/verify.py` 恢复 **3 档全过 / 0 意外导入 / 7 公共头 / 0 Shipping 符号**。
+  3. `tests/sust01_container_san/verify.py` 增加 `_format_emconfig_raw_path()` 校验并恢复 `CACHE = r'...'` 格式，`scripts/test_*.py` 恢复 **176/176 PASS**（连带 `webgl2/verify.py` 尾部检查全部恢复绿色）。
+
+### 13.2 Round 14 7 组独立复核通过合入主线（38 文件，`+7,943 / -711` 行）
+- **A 组（`rev-r14-a` 4/4 PASS）**：
+  - `b54e6c0`（`r14-fix-pres-time`）：清零 Round 13 新发现的全部 3 项 `presentation/time/*.cpp` 缺陷（`marker_crossing.cpp` `IsValidLoopMode` 前置拦截、`confirmation_queue.cpp` `ComputeTrajectoryDigest()` 边界截断、`presentation_scheduler.cpp` `RecordPresentFailed` `key.IsValid()` + `isolated`/`activeDeviceEpoch` 防护；P05 MSVC+WASM 1,318、MSVC Runtime2D/W10/Wave 12,940、P04、P18 及 109 项 ASan/UBSan 对抗探针全过）。
+  - `e9f6fb1`（`r14-fix-r13-regressions`）：当轮修复上述 3 项 Round 13 回归（`nova_verify_foundation_links` 36/36、`nova_foundation_tests` 68/9,136、`diagnostics` 0 意外导入、`sust01` ASan/UBSan/LSan LIVE、`scripts` **176/176**）。
+  - `6517978`（`r14-verify-gpu-web`）与 `e125816`（`r14-verify-pres-p`）：加固剩余 8 份 GPU/Chrome WebGL2 与 9 份 `presentation/P*` `verify.py`（全词法祖先 NTFS 联接防护、严格 JSON 拒 NaN/重复键、`shell=False`+正超时、`PYTHONDONTWRITEBYTECODE=1`、Chrome 进程树 `finally` 清理；真机 Chrome `bundle`/`dascript_aot`/`data03`/`wire03` 与全部 9 份 P02..td022 实跑全过）。
+- **B 组（`rev-r14-b` 3/3 PASS）**：
+  - `401491f`（`r14-verify-sys-a`）与 `e2d5143`（`r14-verify-sys-b`）：加固最后 14 份核心/系统 `verify.py`（复核拦下并修复 `tests/final-device/verify.py` Chrome `Popen` 未置于 `finally:` 的进程泄漏缺陷；严守 `blind`/`device`/`asan_native`/`rhi_gles3`/`vulkan_android`/`final-device` 诚实边界与主机构建声明）。
+  - `bd143a9`（`r14-docs-tasks-sync`）：同步 `docs/TASKS.md` 与 Rounds 1–13 实测台账（保留全部原有编号与 L3 25/25、`product_release_gate = BLOCKED` 诚实评级）。
