@@ -391,6 +391,67 @@ bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
     CHECK(host.StepWorld(world).Code() == ErrorCode::InvalidArgument);
     CHECK(world.ErrorLatch().hasError && world.cameraBoundsCount == 0u);
 
+    // Wave 12: Direct IScriptWorldContext non-virtual feel/input helpers + NanoAOT host replay & fail-closed checks.
+    world.ResetStepTelemetry();
+    world.bufferedActionIds[0] = 10u;
+    world.bufferedActionCount = 1u;
+    world.comboMatchIds[0] = 77u;
+    world.comboMatchCount = 1u;
+    world.stepInfo.simTick = 11u;
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(!world.ErrorLatch().hasError);
+    CHECK(world.hitstopCount == 1u && fabs(world.lastHitstopSec - 0.125f) < 1e-5f);
+    CHECK(world.timeScaleCount == 1u && fabs(world.lastTimeScale - 0.5f) < 1e-5f);
+    CHECK(world.hapticsPulseCount == 1u && world.lastHapticsPadIndex == 1u &&
+          fabs(world.lastHapticsLowFreq - 0.8f) < 1e-5f && fabs(world.lastHapticsHighFreq - 0.4f) < 1e-5f &&
+          world.lastHapticsDurationMs == 150u);
+    CHECK(world.consumedBufferedCount == 1u && world.lastConsumedBufferedActionId == 10u);
+    CHECK(!world.ConsumeBufferedAction(10u));
+    CHECK(world.HasComboMatch(77u) && !world.HasComboMatch(88u));
+
+    // Forged NanoAOT payloads for Wave 12 must fail closed without mutating world state.
+    for (uint32_t forgedTick = 12u; forgedTick <= 15u; ++forgedTick) {
+        world.ResetStepTelemetry();
+        world.stepInfo.simTick = forgedTick;
+        CHECK(host.StepWorld(world).Code() == ErrorCode::InvalidArgument);
+        CHECK(world.ErrorLatch().hasError && world.hitstopCount == 0u &&
+              world.timeScaleCount == 0u && world.hapticsPulseCount == 0u);
+    }
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 16u;
+    CHECK(host.StepWorld(world).Code() == ErrorCode::OutOfCapacity);
+    CHECK(world.ErrorLatch().hasError && world.consumedBufferedCount == 0u);
+
+    // Direct IScriptWorldContext non-virtual helper validation & optional-provider fallback.
+    world.ResetStepTelemetry();
+    CHECK(world.TriggerHitstop(NAN).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.TriggerHitstop(INFINITY).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.TriggerHitstop(-0.01f).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.TriggerHitstop(4.01f).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.SetTimeScale(NAN).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.SetTimeScale(-INFINITY).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.SetTimeScale(-0.1f).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.SetTimeScale(4.5f).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.TriggerHapticsPulse(4u, 0.5f, 0.5f, 100u).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.TriggerHapticsPulse(0u, NAN, 0.5f, 100u).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.TriggerHapticsPulse(0u, 0.5f, INFINITY, 100u).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.TriggerHapticsPulse(0u, -0.1f, 0.5f, 100u).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.hitstopCount == 0u && world.timeScaleCount == 0u && world.hapticsPulseCount == 0u);
+    world.ResetStepTelemetry();
+    CHECK(world.TriggerHapticsPulse(3u, 1.5f, 2.0f, 9999u).IsOk());
+    CHECK(world.hapticsPulseCount == 1u && world.lastHapticsPadIndex == 3u &&
+          fabs(world.lastHapticsLowFreq - 1.0f) < 1e-5f && fabs(world.lastHapticsHighFreq - 1.0f) < 1e-5f &&
+          world.lastHapticsDurationMs == 5000u);
+    world.DetachFeelInputProviderForTest();
+    CHECK(world.TriggerHitstop(0.1f).Code() == ErrorCode::InvalidState);
+    CHECK(world.SetTimeScale(1.0f).Code() == ErrorCode::InvalidState);
+    CHECK(world.TriggerHapticsPulse(0u, 0.5f, 0.5f, 100u).Code() == ErrorCode::InvalidState);
+    CHECK(!world.ConsumeBufferedAction(10u) && !world.HasComboMatch(77u));
+    CHECK(world.BufferedActionCount() == 0u && world.ActiveComboMatchCount() == 0u);
+    world.ReattachFeelInputProviderForTest();
+    world.bufferedActionCount = 0u;
+    world.comboMatchCount = 0u;
+
     world.ResetStepTelemetry();
     world.stepInfo.phase = ScriptCallPhase::ResetCandidate;
     CHECK(host.ResetWorld(world).IsOk());

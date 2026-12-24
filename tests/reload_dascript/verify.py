@@ -487,6 +487,68 @@ class Build:
         stage_ui_bind_i32(world, "hud", "score_text", 114)
         return
     }
+    if (w11Tick == 200ul) {
+        let c1 = input_consume_buffered(world, 10u) ? 1 : 0
+        let c2 = input_consume_buffered(world, 10u) ? 1 : 0
+        let cMiss = input_consume_buffered(world, 99u) ? 1 : 0
+        let m1 = input_has_combo_match(world, 7u) ? 1 : 0
+        let m2 = input_has_combo_match(world, 7u) ? 1 : 0
+        let mMiss = input_has_combo_match(world, 8u) ? 1 : 0
+        if (c1 != 1 || c2 != 0 || cMiss != 0 || m1 != 1 || m2 != 1 || mMiss != 0) {
+            panic("w12 input buffer/combo mismatch")
+        }
+        if (!gameplay_trigger_hitstop(world, 0.15f) ||
+            !gameplay_set_time_scale(world, 0.5f) ||
+            !haptics_pulse(world, 2u, 0.75f, 0.25f, 180u)) {
+            panic("w12 feel/haptics rejected")
+        }
+        let packed = c1 * 10000 + c2 * 1000 + m1 * 100 + m2 * 10 + mMiss
+        stage_ui_bind_i32(world, "hud", "score_text", packed)
+        return
+    }
+    if (w11Tick == 201ul) {
+        if (input_consume_buffered(world, 0u) || input_has_combo_match(world, 0u)) {
+            panic("w12 zero id unexpectedly matched")
+        }
+        if (!gameplay_trigger_hitstop(world, 0.0f) || !gameplay_trigger_hitstop(world, 4.0f) ||
+            !gameplay_set_time_scale(world, 0.0f) || !gameplay_set_time_scale(world, 4.0f) ||
+            !haptics_pulse(world, 3u, 1.5f, 2.0f, 9000u)) {
+            panic("w12 boundary/clamping rejected")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", 201)
+        return
+    }
+    if (w11Tick >= 202ul && w11Tick <= 214ul) {
+        let nanVal = read_action_x(world, 1ul)
+        let negVal = read_action_y(world, 1ul)
+        let infVal = read_action_x(world, 2ul)
+        if (w11Tick == 202ul) { gameplay_trigger_hitstop(world, negVal) }
+        elif (w11Tick == 203ul) { gameplay_trigger_hitstop(world, nanVal) }
+        elif (w11Tick == 204ul) { gameplay_trigger_hitstop(world, infVal) }
+        elif (w11Tick == 205ul) { gameplay_trigger_hitstop(world, 4.25f) }
+        elif (w11Tick == 206ul) { gameplay_set_time_scale(world, negVal) }
+        elif (w11Tick == 207ul) { gameplay_set_time_scale(world, nanVal) }
+        elif (w11Tick == 208ul) { gameplay_set_time_scale(world, infVal) }
+        elif (w11Tick == 209ul) { gameplay_set_time_scale(world, 4.25f) }
+        elif (w11Tick == 210ul) { haptics_pulse(world, 4u, 0.5f, 0.5f, 100u) }
+        elif (w11Tick == 211ul) { haptics_pulse(world, 0u, negVal, 0.5f, 100u) }
+        elif (w11Tick == 212ul) { haptics_pulse(world, 0u, 0.5f, negVal, 100u) }
+        elif (w11Tick == 213ul) { haptics_pulse(world, 0u, nanVal, 0.5f, 100u) }
+        elif (w11Tick == 214ul) { haptics_pulse(world, 0u, 0.5f, infVal, 100u) }
+        // Follow-up ops after invalid call must be blocked by first-error latch!
+        gameplay_set_time_scale(world, 1.0f)
+        input_consume_buffered(world, 10u)
+        return
+    }
+    if (w11Tick == 215ul) {
+        if (!gameplay_trigger_hitstop(world, 0.05f) ||
+            !gameplay_set_time_scale(world, 1.0f) ||
+            !haptics_pulse(world, 0u, 0.25f, 0.5f, 50u)) {
+            panic("w12 recovery failed")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", 215)
+        return
+    }
 """,
         }
         for entry, guard in guards.items():
@@ -545,9 +607,11 @@ class Build:
         check(trace == self.run(label + "_repeat", "node", exe), f"{mode} world replay diverged")
         check("PASS WORLD receipts reset sparse mixed compacted empty" in trace, f"{mode} missing receipt checks")
         check("PASS WORLD w11_gameplay_parity rejected=12 recovered=1" in trace, f"{mode} missing Wave 11 gameplay parity checks")
+        check("PASS WORLD w12_feel_input_parity rejected=13 recovered=1" in trace, f"{mode} missing Wave 12 feel/input parity checks")
         check("PASS WORLD reload_rejected_continue=1 active=0 bytes=0" in trace, f"{mode} replay incomplete")
-        ticks = [line for line in trace.splitlines() if line.startswith("WORLD tick=") or line.startswith("WORLD w11_")]
-        check(len(ticks) == 4, f"{mode} missing tick trace: {ticks}")
+        ticks = [line for line in trace.splitlines()
+                 if line.startswith("WORLD tick=") or line.startswith("WORLD w11_") or line.startswith("WORLD w12_")]
+        check(len(ticks) == 6, f"{mode} missing tick trace: {ticks}")
         return ticks
 
     def audit(self, output, r2d_results, nano_results):

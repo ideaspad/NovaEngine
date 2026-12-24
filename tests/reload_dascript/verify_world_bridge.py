@@ -112,6 +112,11 @@ def check_dual_mode_api_parity() -> dict:
                    "camera_add_trauma", "camera_set_world_bounds", "camera_set_pixel_snap", "camera_reset_shake"):
         require(w11_fn in interp_fns and w11_fn in nano_fns, f"Wave 11 gameplay API missing: {w11_fn}")
 
+    # Verify Wave 12 hitstop, time-scale, haptics & input buffer/combo bindings exist in BOTH Interpreter and NanoAOT.
+    for w12_fn in ("gameplay_trigger_hitstop", "gameplay_set_time_scale", "haptics_pulse",
+                   "input_consume_buffered", "input_has_combo_match"):
+        require(w12_fn in interp_fns and w12_fn in nano_fns, f"Wave 12 feel/input API missing: {w12_fn}")
+
     # Both backends can agree on a value while writing to the wrong RML field.
     hud = (FIXTURES / "default_hud.rml").read_text(encoding="utf-8")
     fields = set(re.findall(r"{{\s*(\w+)\s*}}", hud))
@@ -299,6 +304,7 @@ struct WorldCameraCmd {
     float x = 0, y = 0, zoom = 1, rotation = 0;
     int32_t setPosition = 0, setZoom = 0, setRotation = 0, snapImmediate = 0;
     int32_t feelKind = 0;
+    uint32_t feelU32A = 0, feelU32B = 0;
 };
 struct WorldVfxCmd {
     uint64_t effectAssetId = 0, attachHigh = 0, attachLow = 0;
@@ -408,6 +414,13 @@ struct Runtime2DWorldCtx {
     uint32_t localeSwitchCount = 0;
     WorldLifecycleCmd lifecycleCmds[8]{};
     uint32_t lifecycleCmdCount = 0;
+
+    uint32_t bufferedActionIds[64]{};
+    uint32_t bufferedActionCount = 0;
+    uint32_t consumedBufferedIds[64]{};
+    uint32_t consumedBufferedCount = 0;
+    uint32_t comboMatchIds[16]{};
+    uint32_t comboMatchCount = 0;
 };
 
 } // namespace nova_runtime2d
@@ -646,6 +659,48 @@ struct StandaloneContext : InvocationState {
             w.cameras[0] = {100.0f, 0.0f, 50.0f, 100.0f, 0, 0, 0, 0, 2};
             w.cameraCount = 1u;
             RecordOp(w, 7u, 0u);
+        } else if (w.simTick == 11u) {
+            // Mode 11: Wave 12 positive hitstop, time-scale, haptics, buffered consume & combo match verification.
+            if (w.comboMatchCount != 1u || w.comboMatchIds[0] != 77u ||
+                w.bufferedActionCount != 1u || w.bufferedActionIds[0] != 10u) {
+                w.errorLatched = 1;
+                w.faultCode = 4u;
+                w.faultMessage = "w12 input snapshot mismatch";
+                return;
+            }
+            w.bufferedActionIds[0] = 0u;
+            w.consumedBufferedIds[0] = 10u;
+            w.consumedBufferedCount = 1u;
+            w.cameras[0] = {0.125f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 5, 0u, 0u};
+            w.cameras[1] = {0.5f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 6, 0u, 0u};
+            w.cameras[2] = {0.8f, 0.4f, 1.0f, 0.0f, 0, 0, 0, 0, 7, 1u, 150u};
+            w.cameraCount = 3u;
+            RecordOp(w, 7u, 0u);
+            RecordOp(w, 7u, 1u);
+            RecordOp(w, 7u, 2u);
+        } else if (w.simTick == 12u) {
+            // Mode 12: Forged out-of-range hitstop (> 4.0f) must fail closed.
+            w.cameras[0] = {5.0f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 5, 0u, 0u};
+            w.cameraCount = 1u;
+            RecordOp(w, 7u, 0u);
+        } else if (w.simTick == 13u) {
+            // Mode 13: Forged out-of-range time scale (> 4.0f) must fail closed.
+            w.cameras[0] = {4.5f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 6, 0u, 0u};
+            w.cameraCount = 1u;
+            RecordOp(w, 7u, 0u);
+        } else if (w.simTick == 14u) {
+            // Mode 14: Forged haptics padIndex >= 4 must fail closed.
+            w.cameras[0] = {0.5f, 0.5f, 1.0f, 0.0f, 0, 0, 0, 0, 7, 4u, 100u};
+            w.cameraCount = 1u;
+            RecordOp(w, 7u, 0u);
+        } else if (w.simTick == 15u) {
+            // Mode 15: Forged negative haptics motor must fail closed.
+            w.cameras[0] = {-0.25f, 0.5f, 1.0f, 0.0f, 0, 0, 0, 0, 7, 0u, 100u};
+            w.cameraCount = 1u;
+            RecordOp(w, 7u, 0u);
+        } else if (w.simTick == 16u) {
+            // Mode 16: Forged consumedBufferedCount overflow must fail closed.
+            w.consumedBufferedCount = 65u;
         }
     }
 };

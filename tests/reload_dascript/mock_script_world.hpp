@@ -18,9 +18,11 @@ class MockScriptWorldContext final : public IScriptWorldContext {
 public:
     MockScriptWorldContext() noexcept {
         BindGameplayProvider();
+        BindFeelInputProvider();
     }
     ~MockScriptWorldContext() override {
         ClearGameplayQueries();
+        ClearFeelInputProvider();
     }
     MockScriptWorldContext(const MockScriptWorldContext&) = delete;
     MockScriptWorldContext& operator=(const MockScriptWorldContext&) = delete;
@@ -146,6 +148,23 @@ public:
     uint32_t cameraResetShakeCount = 0u;
     uint32_t lastCameraResetSeed = 0u;
 
+    // Wave 12 hitstop, time-scale, haptics & input buffer/combo state + telemetry
+    uint32_t hitstopCount = 0u;
+    float lastHitstopSec = 0.0f;
+    uint32_t timeScaleCount = 0u;
+    float lastTimeScale = 1.0f;
+    uint32_t hapticsPulseCount = 0u;
+    uint32_t lastHapticsPadIndex = 0u;
+    float lastHapticsLowFreq = 0.0f;
+    float lastHapticsHighFreq = 0.0f;
+    uint32_t lastHapticsDurationMs = 0u;
+    uint32_t bufferedActionIds[64]{};
+    uint32_t bufferedActionCount = 0u;
+    uint32_t consumedBufferedCount = 0u;
+    uint32_t lastConsumedBufferedActionId = 0u;
+    uint32_t comboMatchIds[16]{};
+    uint32_t comboMatchCount = 0u;
+
     void ResetStepTelemetry() noexcept {
         latch = ScriptErrorLatch{};
         pendingLifecycle = false;
@@ -182,6 +201,17 @@ public:
         lastCameraPixelsPerUnit = 0.0f;
         cameraResetShakeCount = 0u;
         lastCameraResetSeed = 0u;
+        hitstopCount = 0u;
+        lastHitstopSec = 0.0f;
+        timeScaleCount = 0u;
+        lastTimeScale = 1.0f;
+        hapticsPulseCount = 0u;
+        lastHapticsPadIndex = 0u;
+        lastHapticsLowFreq = 0.0f;
+        lastHapticsHighFreq = 0.0f;
+        lastHapticsDurationMs = 0u;
+        consumedBufferedCount = 0u;
+        lastConsumedBufferedActionId = 0u;
     }
 
     ScriptStepInfo StepInfo() const noexcept override { return stepInfo; }
@@ -744,6 +774,135 @@ private:
         gp.setCameraPixelSnap = &MockSetCameraPixelSnap;
         gp.resetCameraShake = &MockResetCameraShake;
         SetGameplayProvider(gp);
+    }
+
+    static Result<void> MockTriggerHitstop(void* userData, float durationSec) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        ++self->hitstopCount;
+        self->lastHitstopSec = durationSec;
+        return Result<void>::Success();
+    }
+
+    static Result<void> MockSetTimeScale(void* userData, float scale) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        ++self->timeScaleCount;
+        self->lastTimeScale = scale;
+        return Result<void>::Success();
+    }
+
+    static Result<void> MockTriggerHapticsPulse(void* userData, uint32_t padIndex, float lowFreq, float highFreq,
+                                                uint32_t durationMs) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        ++self->hapticsPulseCount;
+        self->lastHapticsPadIndex = padIndex;
+        self->lastHapticsLowFreq = lowFreq;
+        self->lastHapticsHighFreq = highFreq;
+        self->lastHapticsDurationMs = durationMs;
+        return Result<void>::Success();
+    }
+
+    static bool MockConsumeBufferedAction(void* userData, uint32_t actionId) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (actionId == 0u || self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
+            return false;
+        }
+        const uint32_t n = self->bufferedActionCount < 64u ? self->bufferedActionCount : 64u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (self->bufferedActionIds[i] == actionId) {
+                self->bufferedActionIds[i] = 0u;
+                ++self->consumedBufferedCount;
+                self->lastConsumedBufferedActionId = actionId;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool MockHasComboMatch(void* userData, uint32_t comboId) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        if (comboId == 0u || self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
+            return false;
+        }
+        const uint32_t n = self->comboMatchCount < 16u ? self->comboMatchCount : 16u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (self->comboMatchIds[i] == comboId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static uint32_t MockBufferedActionCount(void* userData) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        if (self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
+            return 0u;
+        }
+        uint32_t count = 0u;
+        const uint32_t n = self->bufferedActionCount < 64u ? self->bufferedActionCount : 64u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (self->bufferedActionIds[i] != 0u) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    static uint32_t MockBufferedActionIdAt(void* userData, uint32_t index) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        if (self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
+            return 0u;
+        }
+        uint32_t seen = 0u;
+        const uint32_t n = self->bufferedActionCount < 64u ? self->bufferedActionCount : 64u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (self->bufferedActionIds[i] != 0u) {
+                if (seen == index) {
+                    return self->bufferedActionIds[i];
+                }
+                ++seen;
+            }
+        }
+        return 0u;
+    }
+
+    static uint32_t MockActiveComboMatchCount(void* userData) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        if (self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
+            return 0u;
+        }
+        return self->comboMatchCount < 16u ? self->comboMatchCount : 16u;
+    }
+
+    static uint32_t MockActiveComboMatchIdAt(void* userData, uint32_t index) noexcept {
+        const auto* self = static_cast<const MockScriptWorldContext*>(userData);
+        if (self->stepInfo.phase == ScriptCallPhase::ResetCandidate) {
+            return 0u;
+        }
+        const uint32_t n = self->comboMatchCount < 16u ? self->comboMatchCount : 16u;
+        return index < n ? self->comboMatchIds[index] : 0u;
+    }
+
+    void BindFeelInputProvider() noexcept {
+        FeelInputProvider fp{};
+        fp.userData = this;
+        fp.triggerHitstop = &MockTriggerHitstop;
+        fp.setTimeScale = &MockSetTimeScale;
+        fp.triggerHapticsPulse = &MockTriggerHapticsPulse;
+        fp.consumeBufferedAction = &MockConsumeBufferedAction;
+        fp.hasComboMatch = &MockHasComboMatch;
+        fp.bufferedActionCount = &MockBufferedActionCount;
+        fp.bufferedActionIdAt = &MockBufferedActionIdAt;
+        fp.activeComboMatchCount = &MockActiveComboMatchCount;
+        fp.activeComboMatchIdAt = &MockActiveComboMatchIdAt;
+        SetFeelInputProvider(fp);
+    }
+
+public:
+    void DetachFeelInputProviderForTest() noexcept {
+        ClearFeelInputProvider();
+    }
+    void ReattachFeelInputProviderForTest() noexcept {
+        BindFeelInputProvider();
     }
 };
 

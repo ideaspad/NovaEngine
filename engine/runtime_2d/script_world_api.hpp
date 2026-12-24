@@ -1595,6 +1595,111 @@ public:
         return out;
     }
 
+    // ------------------------------------------------------------------------
+    // Wave 12: Hitstop, Time-Scale, Haptics & Input Buffer/Combo Helpers
+    // (Non-virtual: preserves frozen vtable & ABI; zero-STL; fail-closed)
+    // ------------------------------------------------------------------------
+    static constexpr float kMinTimeScale = 0.0f;
+    static constexpr float kMaxTimeScale = 4.0f;
+    static constexpr float kMaxHitstopSec = 4.0f;
+    static constexpr uint32_t kMaxGamepadSlots = 4u;
+    static constexpr uint32_t kMaxHapticsDurationMs = 5000u;
+
+    [[nodiscard]] Result<void> TriggerHitstop(float durationSec) noexcept {
+        if (isfinite(durationSec) == 0 || durationSec < 0.0f || durationSec > kMaxHitstopSec) {
+            const Error err{ErrorCode::InvalidArgument, StringView("Runtime2D.Script"),
+                            StringView("hitstop duration must be finite in [0, 4]"), 57u};
+            LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        if (m_feelInputProvider.triggerHitstop == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("hitstop control unavailable outside active bound step"), 57u});
+        }
+        const float cleanSec = durationSec == 0.0f ? 0.0f : durationSec;
+        return m_feelInputProvider.triggerHitstop(m_feelInputProvider.userData, cleanSec);
+    }
+
+    [[nodiscard]] Result<void> SetTimeScale(float scale) noexcept {
+        if (isfinite(scale) == 0 || scale < kMinTimeScale || scale > kMaxTimeScale) {
+            const Error err{ErrorCode::InvalidArgument, StringView("Runtime2D.Script"),
+                            StringView("time scale must be finite in [0, 4]"), 57u};
+            LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        if (m_feelInputProvider.setTimeScale == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("time scale control unavailable outside active bound step"), 57u});
+        }
+        const float cleanScale = scale == 0.0f ? 0.0f : scale;
+        return m_feelInputProvider.setTimeScale(m_feelInputProvider.userData, cleanScale);
+    }
+
+    [[nodiscard]] Result<void> TriggerHapticsPulse(uint32_t padIndex, float lowFreq, float highFreq,
+                                                   uint32_t durationMs) noexcept {
+        if (padIndex >= kMaxGamepadSlots || isfinite(lowFreq) == 0 || isfinite(highFreq) == 0 ||
+            lowFreq < 0.0f || highFreq < 0.0f) {
+            const Error err{ErrorCode::InvalidArgument, StringView("Runtime2D.Script"),
+                            StringView("haptics pulse requires padIndex < 4 and finite non-negative motors"), 58u};
+            LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        if (m_feelInputProvider.triggerHapticsPulse == nullptr) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, StringView("Runtime2D.Script"),
+                      StringView("haptics control unavailable outside active bound step"), 58u});
+        }
+        const float clampedLow = lowFreq == 0.0f ? 0.0f : (lowFreq > 1.0f ? 1.0f : lowFreq);
+        const float clampedHigh = highFreq == 0.0f ? 0.0f : (highFreq > 1.0f ? 1.0f : highFreq);
+        const uint32_t clampedDur = durationMs > kMaxHapticsDurationMs ? kMaxHapticsDurationMs : durationMs;
+        return m_feelInputProvider.triggerHapticsPulse(m_feelInputProvider.userData, padIndex, clampedLow, clampedHigh,
+                                                       clampedDur);
+    }
+
+    [[nodiscard]] bool ConsumeBufferedAction(uint32_t actionId) noexcept {
+        if (actionId == 0u || m_feelInputProvider.consumeBufferedAction == nullptr) {
+            return false;
+        }
+        return m_feelInputProvider.consumeBufferedAction(m_feelInputProvider.userData, actionId);
+    }
+
+    [[nodiscard]] bool HasComboMatch(uint32_t comboId) const noexcept {
+        if (comboId == 0u || m_feelInputProvider.hasComboMatch == nullptr) {
+            return false;
+        }
+        return m_feelInputProvider.hasComboMatch(m_feelInputProvider.userData, comboId);
+    }
+
+    [[nodiscard]] uint32_t BufferedActionCount() const noexcept {
+        if (m_feelInputProvider.bufferedActionCount == nullptr) {
+            return 0u;
+        }
+        return m_feelInputProvider.bufferedActionCount(m_feelInputProvider.userData);
+    }
+
+    [[nodiscard]] uint32_t BufferedActionIdAt(uint32_t index) const noexcept {
+        if (m_feelInputProvider.bufferedActionIdAt == nullptr) {
+            return 0u;
+        }
+        return m_feelInputProvider.bufferedActionIdAt(m_feelInputProvider.userData, index);
+    }
+
+    [[nodiscard]] uint32_t ActiveComboMatchCount() const noexcept {
+        if (m_feelInputProvider.activeComboMatchCount == nullptr) {
+            return 0u;
+        }
+        return m_feelInputProvider.activeComboMatchCount(m_feelInputProvider.userData);
+    }
+
+    [[nodiscard]] uint32_t ActiveComboMatchIdAt(uint32_t index) const noexcept {
+        if (m_feelInputProvider.activeComboMatchIdAt == nullptr) {
+            return 0u;
+        }
+        return m_feelInputProvider.activeComboMatchIdAt(m_feelInputProvider.userData, index);
+    }
+
 protected:
     struct UiFeedbackProvider {
         void* userData = nullptr;
@@ -1630,6 +1735,20 @@ protected:
         void (*onContextDestroy)(void* destroyUserData) noexcept = nullptr;
     };
 
+    struct FeelInputProvider {
+        void* userData = nullptr;
+        Result<void> (*triggerHitstop)(void* userData, float durationSec) noexcept = nullptr;
+        Result<void> (*setTimeScale)(void* userData, float scale) noexcept = nullptr;
+        Result<void> (*triggerHapticsPulse)(void* userData, uint32_t padIndex, float lowFreq, float highFreq,
+                                            uint32_t durationMs) noexcept = nullptr;
+        bool (*consumeBufferedAction)(void* userData, uint32_t actionId) noexcept = nullptr;
+        bool (*hasComboMatch)(void* userData, uint32_t comboId) noexcept = nullptr;
+        uint32_t (*bufferedActionCount)(void* userData) noexcept = nullptr;
+        uint32_t (*bufferedActionIdAt)(void* userData, uint32_t index) noexcept = nullptr;
+        uint32_t (*activeComboMatchCount)(void* userData) noexcept = nullptr;
+        uint32_t (*activeComboMatchIdAt)(void* userData, uint32_t index) noexcept = nullptr;
+    };
+
     void SetUiFeedbackProvider(UiFeedbackProvider provider) noexcept {
         m_uiFeedbackProvider = provider;
     }
@@ -1659,9 +1778,18 @@ protected:
         m_gameplayProvider.queryCameraSnapshot = nullptr;
     }
 
+    void SetFeelInputProvider(FeelInputProvider provider) noexcept {
+        m_feelInputProvider = provider;
+    }
+
+    void ClearFeelInputProvider() noexcept {
+        m_feelInputProvider = FeelInputProvider{};
+    }
+
 private:
     UiFeedbackProvider m_uiFeedbackProvider{};
     GameplayProvider m_gameplayProvider{};
+    FeelInputProvider m_feelInputProvider{};
 };
 
 // Host-side read-only UI component & Camera2D state feedback queries (zero-STL, zero-RmlUi public boundary).

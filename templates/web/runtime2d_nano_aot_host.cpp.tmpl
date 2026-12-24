@@ -84,6 +84,23 @@ concept HasCameraFeelKind = requires(const TCameraCmd& c) {
     c.feelKind;
 };
 
+template <typename TCameraCmd>
+concept HasWave12FeelPayload = requires(const TCameraCmd& c) {
+    c.feelKind;
+    c.feelU32A;
+    c.feelU32B;
+};
+
+template <typename TWorldCtx>
+concept HasWave12InputFields = requires(TWorldCtx& w) {
+    w.bufferedActionIds;
+    w.bufferedActionCount;
+    w.consumedBufferedIds;
+    w.consumedBufferedCount;
+    w.comboMatchIds;
+    w.comboMatchCount;
+};
+
 template <typename TArr>
 constexpr uint32_t FixedArrayLen(const TArr& arr) noexcept {
     return static_cast<uint32_t>(sizeof(arr) / sizeof(arr[0]));
@@ -772,6 +789,30 @@ struct NanoAotScriptHostImpl {
             used += value.Size() + 1u;
         }
         wctx.locCount = kLocaleKeyCount;
+        if constexpr (HasWave12InputFields<TWorldCtx>) {
+            const uint32_t bufCap = FixedArrayLen(wctx.bufferedActionIds);
+            const uint32_t bufCount = world.BufferedActionCount();
+            uint32_t bufOut = 0u;
+            for (uint32_t i = 0u; i < bufCount && bufOut < bufCap; ++i) {
+                const uint32_t actId = world.BufferedActionIdAt(i);
+                if (actId != 0u) {
+                    wctx.bufferedActionIds[bufOut++] = actId;
+                }
+            }
+            wctx.bufferedActionCount = bufOut;
+            wctx.consumedBufferedCount = 0u;
+
+            const uint32_t comboCap = FixedArrayLen(wctx.comboMatchIds);
+            const uint32_t comboCount = world.ActiveComboMatchCount();
+            uint32_t comboOut = 0u;
+            for (uint32_t i = 0u; i < comboCount && comboOut < comboCap; ++i) {
+                const uint32_t cid = world.ActiveComboMatchIdAt(i);
+                if (cid != 0u) {
+                    wctx.comboMatchIds[comboOut++] = cid;
+                }
+            }
+            wctx.comboMatchCount = comboOut;
+        }
         wctx.hasPendingLifecycle = world.HasPendingLifecycleRequest() ? 1 : 0;
         wctx.errorLatched = world.ErrorLatch().hasError ? 1 : 0;
         return Result<void>::Success();
@@ -808,6 +849,12 @@ struct NanoAotScriptHostImpl {
             const uint32_t presCap = FixedArrayLen(wctx.presCmds);
             const uint32_t ackCap = FixedArrayLen(wctx.receiptAcks);
             if (wctx.presCmdCount > presCap || wctx.receiptAckCount > ackCap) {
+                countForged = true;
+            }
+        }
+        if constexpr (HasWave12InputFields<TWorldCtx>) {
+            const uint32_t consumedCap = FixedArrayLen(wctx.consumedBufferedIds);
+            if (wctx.consumedBufferedCount > consumedCap) {
                 countForged = true;
             }
         }
@@ -1058,6 +1105,40 @@ struct NanoAotScriptHostImpl {
                             res = world.ResetCameraShake();
                             break;
                         }
+                        if (c.feelKind == 5) {
+                            if (!ValidateNonNegativeFinite(c.x) || c.x > IScriptWorldContext::kMaxHitstopSec) {
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "invalid hitstop duration", opOrdinal));
+                                break;
+                            }
+                            res = world.TriggerHitstop(c.x);
+                            break;
+                        }
+                        if (c.feelKind == 6) {
+                            if (!ValidateNonNegativeFinite(c.x) || c.x > IScriptWorldContext::kMaxTimeScale) {
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "invalid time scale", opOrdinal));
+                                break;
+                            }
+                            res = world.SetTimeScale(c.x);
+                            break;
+                        }
+                        if (c.feelKind == 7) {
+                            if constexpr (HasWave12FeelPayload<decltype(c)>) {
+                                if (c.feelU32A >= IScriptWorldContext::kMaxGamepadSlots ||
+                                    !ValidateNonNegativeFinite(c.x) || !ValidateNonNegativeFinite(c.y)) {
+                                    res = Result<void>::Failure(MakeAotScriptError(
+                                        ErrorCode::InvalidArgument, "invalid haptics pulse", opOrdinal));
+                                    break;
+                                }
+                                res = world.TriggerHapticsPulse(c.feelU32A, c.x, c.y, c.feelU32B);
+                                break;
+                            } else {
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "haptics payload unavailable", opOrdinal));
+                                break;
+                            }
+                        }
                         if (c.feelKind != 0) {
                             res = Result<void>::Failure(MakeAotScriptError(
                                 ErrorCode::InvalidArgument, "invalid camera feel op kind", opOrdinal));
@@ -1261,6 +1342,15 @@ struct NanoAotScriptHostImpl {
                         world.LatchScriptFault(ackRes.GetError());
                     }
                     return ackRes;
+                }
+            }
+        }
+
+        if constexpr (HasWave12InputFields<TWorldCtx>) {
+            for (uint32_t b = 0u; b < wctx.consumedBufferedCount; ++b) {
+                const uint32_t actId = wctx.consumedBufferedIds[b];
+                if (actId != 0u) {
+                    (void)world.ConsumeBufferedAction(actId);
                 }
             }
         }

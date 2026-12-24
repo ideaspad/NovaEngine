@@ -2381,6 +2381,75 @@ bool CameraResetShakeFn(ScriptWorldBridgeCtx& ctx) {
     return FinishBridgeCoreOp(ctx, opIdx, ctx.world->ResetCameraShake());
 }
 
+// --- Wave 12: Hitstop, Time-Scale, Haptics & Input Buffer/Combo Queries (1:1 NanoAOT parity) ---
+bool GameplayTriggerHitstopFn(ScriptWorldBridgeCtx& ctx, float durationSec) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!ValidateNonNegativeFinite(durationSec) || durationSec > IScriptWorldContext::kMaxHitstopSec) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 57u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->TriggerHitstop(durationSec));
+}
+
+bool GameplaySetTimeScaleFn(ScriptWorldBridgeCtx& ctx, float scale) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!ValidateNonNegativeFinite(scale) || scale > IScriptWorldContext::kMaxTimeScale) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 57u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->SetTimeScale(scale));
+}
+
+bool HapticsPulseFn(ScriptWorldBridgeCtx& ctx, uint32_t padIndex, float lowFreq, float highFreq, uint32_t durationMs) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (padIndex >= IScriptWorldContext::kMaxGamepadSlots || !ValidateNonNegativeFinite(lowFreq) ||
+        !ValidateNonNegativeFinite(highFreq)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 58u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->TriggerHapticsPulse(padIndex, lowFreq, highFreq, durationMs));
+}
+
+bool InputConsumeBufferedFn(ScriptWorldBridgeCtx& ctx, uint32_t actionId) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError ||
+        actionId == 0u) {
+        return false;
+    }
+    return ctx.world->ConsumeBufferedAction(actionId);
+}
+
+bool InputHasComboMatchFn(const ScriptWorldBridgeCtx& ctx, uint32_t comboId) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError ||
+        comboId == 0u) {
+        return false;
+    }
+    return ctx.world->HasComboMatch(comboId);
+}
+
 class Module_NovaRuntime2D final : public das::Module {
 public:
     Module_NovaRuntime2D() : das::Module("nova_runtime2d") {
@@ -2641,6 +2710,13 @@ public:
         das::addExtern<DAS_BIND_FUN(CameraSetWorldBoundsFn)>(*this, lib, "camera_set_world_bounds", mod, "CameraSetWorldBoundsFn");
         das::addExtern<DAS_BIND_FUN(CameraSetPixelSnapFn)>(*this, lib, "camera_set_pixel_snap", mod, "CameraSetPixelSnapFn");
         das::addExtern<DAS_BIND_FUN(CameraResetShakeFn)>(*this, lib, "camera_reset_shake", mod, "CameraResetShakeFn");
+
+        // Wave 12: Hitstop, Time-Scale, Haptics & Input Buffer/Combo Queries (1:1 NanoAOT parity).
+        das::addExtern<DAS_BIND_FUN(GameplayTriggerHitstopFn)>(*this, lib, "gameplay_trigger_hitstop", mod, "GameplayTriggerHitstopFn");
+        das::addExtern<DAS_BIND_FUN(GameplaySetTimeScaleFn)>(*this, lib, "gameplay_set_time_scale", mod, "GameplaySetTimeScaleFn");
+        das::addExtern<DAS_BIND_FUN(HapticsPulseFn)>(*this, lib, "haptics_pulse", mod, "HapticsPulseFn");
+        das::addExtern<DAS_BIND_FUN(InputConsumeBufferedFn)>(*this, lib, "input_consume_buffered", mod, "InputConsumeBufferedFn");
+        das::addExtern<DAS_BIND_FUN(InputHasComboMatchFn)>(*this, lib, "input_has_combo_match", rd, "InputHasComboMatchFn");
     }
 };
 

@@ -45,7 +45,22 @@ namespace {
 
 constexpr size_t kMaxGameplayCameraHosts = 64u;
 constexpr uint32_t kMaxStagedCameraFeelOps = 64u;
+constexpr uint32_t kMaxStagedWave12FeelOps = 64u;
 constexpr size_t kStackSpatialHandleCapacity = 512u;
+
+enum class StagedWave12FeelOpKind : uint8_t {
+    TriggerHitstop = 0u,
+    SetTimeScale = 1u,
+    TriggerHapticsPulse = 2u,
+};
+
+struct StagedWave12FeelOp {
+    StagedWave12FeelOpKind kind = StagedWave12FeelOpKind::TriggerHitstop;
+    uint32_t padIndex = 0u;
+    uint32_t durationMs = 0u;
+    float valueA = 0.0f; // durationSec / timeScale / lowFreq
+    float valueB = 0.0f; // highFreq
+};
 
 enum class StagedCameraFeelOpKind : uint8_t {
     AddTrauma = 0u,
@@ -102,6 +117,13 @@ struct GameplayCameraSlot {
 
     FixedArray<StagedCameraFeelOp, kMaxStagedCameraFeelOps> stagedOps{};
     uint32_t stagedCount = 0u;
+    FixedArray<StagedWave12FeelOp, kMaxStagedWave12FeelOps> stagedFeelOps{};
+    uint32_t stagedFeelCount = 0u;
+    uint32_t committedHapticsCount = 0u;
+    uint32_t lastHapticsPadIndex = 0u;
+    float lastHapticsLowFreq = 0.0f;
+    float lastHapticsHighFreq = 0.0f;
+    uint32_t lastHapticsDurationMs = 0u;
     bool hasStepCameraRequest = false;
     ScriptCameraRequest stepCameraReq{};
 
@@ -118,6 +140,12 @@ struct GameplayCameraSlot {
         transitionCandidate = GameplayCameraFeelState{};
         hasTransitionCandidate = false;
         stagedCount = 0u;
+        stagedFeelCount = 0u;
+        committedHapticsCount = 0u;
+        lastHapticsPadIndex = 0u;
+        lastHapticsLowFreq = 0.0f;
+        lastHapticsHighFreq = 0.0f;
+        lastHapticsDurationMs = 0u;
         hasStepCameraRequest = false;
         stepCameraReq = ScriptCameraRequest{};
     }
@@ -564,6 +592,183 @@ struct SpatialBridgePredicateCtx {
     return PushStagedCameraFeelOp(owner, op);
 }
 
+[[nodiscard]] Result<void> PushStagedWave12FeelOp(Runtime2DAppImpl* owner, const StagedWave12FeelOp& op) noexcept {
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "feel control used outside active bound step", 57u));
+    }
+    if (slot->boundPausedUi) {
+        const Error err = MakeRuntimeError(ErrorCode::InvalidState, "paused UI cannot submit gameplay operations", 23u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    if (slot->stagedFeelCount >= kMaxStagedWave12FeelOps) {
+        const Error err = MakeRuntimeError(ErrorCode::OutOfCapacity, "staged feel op queue full", 57u);
+        slot->boundAdapter->LatchScriptFault(err);
+        return Result<void>::Failure(err);
+    }
+    slot->stagedFeelOps[slot->stagedFeelCount++] = op;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> TriggerHitstopBridgeCallback(void* userData, float durationSec) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    if (!isfinite(durationSec) || durationSec < 0.0f || durationSec > IScriptWorldContext::kMaxHitstopSec) {
+        return FailCameraFeelOp(
+            owner, MakeRuntimeError(ErrorCode::InvalidArgument, "hitstop duration must be finite in [0, 4]", 57u));
+    }
+    StagedWave12FeelOp op{};
+    op.kind = StagedWave12FeelOpKind::TriggerHitstop;
+    op.valueA = durationSec == 0.0f ? 0.0f : durationSec;
+    return PushStagedWave12FeelOp(owner, op);
+}
+
+[[nodiscard]] Result<void> SetTimeScaleBridgeCallback(void* userData, float scale) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    if (!isfinite(scale) || scale < IScriptWorldContext::kMinTimeScale || scale > IScriptWorldContext::kMaxTimeScale) {
+        return FailCameraFeelOp(
+            owner, MakeRuntimeError(ErrorCode::InvalidArgument, "time scale must be finite in [0, 4]", 57u));
+    }
+    StagedWave12FeelOp op{};
+    op.kind = StagedWave12FeelOpKind::SetTimeScale;
+    op.valueA = scale == 0.0f ? 0.0f : scale;
+    return PushStagedWave12FeelOp(owner, op);
+}
+
+[[nodiscard]] Result<void> TriggerHapticsPulseBridgeCallback(void* userData, uint32_t padIndex, float lowFreq,
+                                                             float highFreq, uint32_t durationMs) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    if (padIndex >= IScriptWorldContext::kMaxGamepadSlots || !isfinite(lowFreq) || !isfinite(highFreq) ||
+        lowFreq < 0.0f || highFreq < 0.0f) {
+        return FailCameraFeelOp(
+            owner,
+            MakeRuntimeError(ErrorCode::InvalidArgument,
+                             "haptics pulse requires padIndex < 4 and finite non-negative motors", 58u));
+    }
+    StagedWave12FeelOp op{};
+    op.kind = StagedWave12FeelOpKind::TriggerHapticsPulse;
+    op.padIndex = padIndex;
+    op.valueA = lowFreq == 0.0f ? 0.0f : (lowFreq > 1.0f ? 1.0f : lowFreq);
+    op.valueB = highFreq == 0.0f ? 0.0f : (highFreq > 1.0f ? 1.0f : highFreq);
+    op.durationMs =
+        durationMs > IScriptWorldContext::kMaxHapticsDurationMs ? IScriptWorldContext::kMaxHapticsDurationMs : durationMs;
+    return PushStagedWave12FeelOp(owner, op);
+}
+
+[[nodiscard]] bool ConsumeBufferedActionBridgeCallback(void* userData, uint32_t actionId) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundPhase != ScriptCallPhase::FixedStep || slot->boundPausedUi || actionId == 0u) {
+        return false;
+    }
+    if (owner->input.ConsumeBufferedAction(static_cast<input::ActionId>(actionId))) {
+        return true;
+    }
+    return owner->input.ConsumeBuffered(static_cast<input::ActionId>(actionId));
+}
+
+[[nodiscard]] bool HasComboMatchBridgeCallback(void* userData, uint32_t comboId) noexcept {
+    auto* owner = static_cast<Runtime2DAppImpl*>(userData);
+    GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundPhase != ScriptCallPhase::FixedStep || slot->boundPausedUi || comboId == 0u) {
+        return false;
+    }
+    return owner->input.HasComboMatch(static_cast<input::ComboId>(comboId));
+}
+
+[[nodiscard]] uint32_t CollectBufferedActionIds(const Runtime2DAppImpl* owner, uint32_t* outIds,
+                                                uint32_t cap) noexcept {
+    const GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundPhase != ScriptCallPhase::FixedStep || slot->boundPausedUi) {
+        return 0u;
+    }
+    const input::ActionFrame* frame = owner->input.CurrentFrame();
+    if (frame == nullptr) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (const input::ActionSnapshot& snap : frame->Actions()) {
+        if (snap.action == 0u || snap.action > UINT32_MAX) {
+            continue;
+        }
+        if (!owner->input.HasBufferedAction(snap.action) && !snap.buffered) {
+            continue;
+        }
+        const uint32_t id32 = static_cast<uint32_t>(snap.action);
+        bool dup = false;
+        for (uint32_t k = 0u; k < count && outIds != nullptr; ++k) {
+            if (outIds[k] == id32) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        if (outIds != nullptr && count < cap) {
+            outIds[count] = id32;
+        }
+        ++count;
+    }
+    return count;
+}
+
+[[nodiscard]] uint32_t BufferedActionCountBridgeCallback(void* userData) noexcept {
+    auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
+    uint32_t ids[64]{};
+    const uint32_t total = CollectBufferedActionIds(owner, ids, 64u);
+    return total <= 64u ? total : 64u;
+}
+
+[[nodiscard]] uint32_t BufferedActionIdAtBridgeCallback(void* userData, uint32_t index) noexcept {
+    if (index >= 64u) {
+        return 0u;
+    }
+    auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
+    uint32_t ids[64]{};
+    const uint32_t total = CollectBufferedActionIds(owner, ids, 64u);
+    return index < total ? ids[index] : 0u;
+}
+
+[[nodiscard]] uint32_t ActiveComboMatchCountBridgeCallback(void* userData) noexcept {
+    auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
+    const GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundPhase != ScriptCallPhase::FixedStep || slot->boundPausedUi) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (const input::ComboMatch& m : owner->input.LastComboMatches()) {
+        if (m.comboId != 0u && m.comboId <= UINT32_MAX) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+[[nodiscard]] uint32_t ActiveComboMatchIdAtBridgeCallback(void* userData, uint32_t index) noexcept {
+    auto* owner = static_cast<const Runtime2DAppImpl*>(userData);
+    const GameplayCameraSlot* slot = FindGameplaySlot(owner);
+    if (slot == nullptr || slot->boundAdapter == nullptr || !slot->boundAdapter->IsBound() ||
+        slot->boundPhase != ScriptCallPhase::FixedStep || slot->boundPausedUi) {
+        return 0u;
+    }
+    uint32_t seen = 0u;
+    for (const input::ComboMatch& m : owner->input.LastComboMatches()) {
+        if (m.comboId != 0u && m.comboId <= UINT32_MAX) {
+            if (seen == index) {
+                return static_cast<uint32_t>(m.comboId);
+            }
+            ++seen;
+        }
+    }
+    return 0u;
+}
+
 void FillScriptCameraSnapshot(const Runtime2DAppImpl* owner, const GameplayCameraSlot* slot,
                               ScriptCameraSnapshot& outSnap) noexcept {
     outSnap = ScriptCameraSnapshot{};
@@ -853,6 +1058,7 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
             gslot->boundPhase = phase;
             gslot->boundPausedUi = pausedUi;
             gslot->stagedCount = 0u;
+            gslot->stagedFeelCount = 0u;
             gslot->hasStepCameraRequest = false;
             gslot->stepCameraReq = ScriptCameraRequest{};
             SetGameplayProvider(GameplayProvider{
@@ -870,12 +1076,26 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
                 &QueryCameraSnapshotBridgeCallback,
                 &DestroyGameplayOwnerCallback,
             });
+            SetFeelInputProvider(FeelInputProvider{
+                m_owner,
+                &TriggerHitstopBridgeCallback,
+                &SetTimeScaleBridgeCallback,
+                &TriggerHapticsPulseBridgeCallback,
+                &ConsumeBufferedActionBridgeCallback,
+                &HasComboMatchBridgeCallback,
+                &BufferedActionCountBridgeCallback,
+                &BufferedActionIdAtBridgeCallback,
+                &ActiveComboMatchCountBridgeCallback,
+                &ActiveComboMatchIdAtBridgeCallback,
+            });
         } else {
             ClearGameplayQueries();
+            ClearFeelInputProvider();
         }
     } else {
         ClearUiFeedbackQueries();
         ClearGameplayQueries();
+        ClearFeelInputProvider();
     }
 
     if (m_owner != nullptr && phase == ScriptCallPhase::FixedStep) {
@@ -898,6 +1118,7 @@ void ScriptWorldContextAdapter::Unbind() noexcept {
     }
     ClearUiFeedbackQueries();
     ClearGameplayQueries();
+    ClearFeelInputProvider();
     m_bound = false;
     m_owner = nullptr;
     m_scene = nullptr;
@@ -2023,6 +2244,7 @@ void UnregisterGameplayCameraHost(Runtime2DAppImpl* owner) noexcept {
 void ClearStagedGameplayCameraOps(Runtime2DAppImpl* owner) noexcept {
     if (GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
         slot->stagedCount = 0u;
+        slot->stagedFeelCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }
@@ -2030,7 +2252,7 @@ void ClearStagedGameplayCameraOps(Runtime2DAppImpl* owner) noexcept {
 
 bool HasStagedGameplayCameraOps(const Runtime2DAppImpl* owner) noexcept {
     if (const GameplayCameraSlot* slot = FindGameplaySlot(owner)) {
-        return slot->stagedCount > 0u;
+        return slot->stagedCount > 0u || slot->stagedFeelCount > 0u;
     }
     return false;
 }
@@ -2049,6 +2271,7 @@ void RestoreGameplayCameraBackup(Runtime2DAppImpl* owner) noexcept {
             slot->hasBackup = false;
         }
         slot->stagedCount = 0u;
+        slot->stagedFeelCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }
@@ -2157,8 +2380,34 @@ Result<void> ApplyStagedGameplayCameraStep(Runtime2DAppImpl& owner, WorldMetaSta
         }
     }
 
+    for (uint32_t fi = 0u; fi < slot->stagedFeelCount; ++fi) {
+        const StagedWave12FeelOp& fop = slot->stagedFeelOps[fi];
+        if (fop.kind == StagedWave12FeelOpKind::TriggerHitstop) {
+            if (owner.kernel) {
+                const Result<void> hr = owner.kernel->TriggerHitstop(static_cast<double>(fop.valueA));
+                if (hr.IsErr()) {
+                    return hr;
+                }
+            }
+        } else if (fop.kind == StagedWave12FeelOpKind::SetTimeScale) {
+            if (owner.kernel) {
+                const Result<void> sr = owner.kernel->SetTimeScale(static_cast<double>(fop.valueA));
+                if (sr.IsErr()) {
+                    return sr;
+                }
+            }
+        } else if (fop.kind == StagedWave12FeelOpKind::TriggerHapticsPulse) {
+            ++slot->committedHapticsCount;
+            slot->lastHapticsPadIndex = fop.padIndex;
+            slot->lastHapticsLowFreq = fop.valueA;
+            slot->lastHapticsHighFreq = fop.valueB;
+            slot->lastHapticsDurationMs = fop.durationMs;
+        }
+    }
+
     slot->committed = next;
     slot->stagedCount = 0u;
+    slot->stagedFeelCount = 0u;
     slot->hasStepCameraRequest = false;
     slot->stepCameraReq = ScriptCameraRequest{};
     return Result<void>::Success();
@@ -2237,6 +2486,7 @@ Result<void> ApplyGameplayCameraForWorldTransition(Runtime2DAppImpl& owner, came
     slot->transitionCandidate = cand;
     slot->hasTransitionCandidate = true;
     slot->stagedCount = 0u;
+    slot->stagedFeelCount = 0u;
     slot->hasStepCameraRequest = false;
     slot->stepCameraReq = ScriptCameraRequest{};
     return Result<void>::Success();
@@ -2252,6 +2502,7 @@ void CommitGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept {
         }
         slot->hasBackup = false;
         slot->stagedCount = 0u;
+        slot->stagedFeelCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }
@@ -2262,6 +2513,7 @@ void AbortGameplayCameraWorldTransition(Runtime2DAppImpl* owner) noexcept {
         slot->hasTransitionCandidate = false;
         slot->transitionCandidate = GameplayCameraFeelState{};
         slot->stagedCount = 0u;
+        slot->stagedFeelCount = 0u;
         slot->hasStepCameraRequest = false;
         slot->stepCameraReq = ScriptCameraRequest{};
     }

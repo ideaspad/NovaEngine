@@ -331,7 +331,10 @@ struct WorldCameraCmd {
     setZoom : int
     setRotation : int
     snapImmediate : int
-    feelKind : int // 0=StageCameraRequest, 1=AddTrauma, 2=SetWorldBounds, 3=SetPixelSnap, 4=ResetShake
+    feelKind : int // 0=StageCameraRequest, 1=AddTrauma, 2=SetWorldBounds, 3=SetPixelSnap, 4=ResetShake,
+                   // 5=TriggerHitstop, 6=SetTimeScale, 7=TriggerHapticsPulse
+    feelU32A : uint
+    feelU32B : uint
 }
 
 struct WorldVfxCmd {
@@ -531,6 +534,14 @@ struct Runtime2DWorldCtx {
 
     presCmds : WorldPresentationCmd[256]
     presCmdCount : uint
+
+    // Wave 12: Input buffer & combo match snapshot + consumed buffer replay log
+    bufferedActionIds : uint[64]
+    bufferedActionCount : uint
+    consumedBufferedIds : uint[64]
+    consumedBufferedCount : uint
+    comboMatchIds : uint[16]
+    comboMatchCount : uint
 }
 
 def private is_finite_f32(v : float) : bool {
@@ -3033,4 +3044,148 @@ def public camera_reset_shake(var world : Runtime2DWorldCtx) : bool {
     world.cameras[i].feelKind = 4
     world.cameraCount = idx + 1u
     return record_world_op(world, 7u, idx)
+}
+
+// ============================================================================
+// Wave 12: Hitstop, Time-Scale, Haptics & Input Buffer/Combo (1:1 Parity)
+// ============================================================================
+
+def public gameplay_trigger_hitstop(var world : Runtime2DWorldCtx; durationSec : float) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_nonneg_finite(durationSec) || durationSec > 4.0f) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 57ul, 0u, 0u, "invalid hitstop duration")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 57ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 57ul, 65u, 64u, "camera command capacity exceeded")
+        return false
+    }
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = durationSec == 0.0f ? 0.0f : durationSec
+    world.cameras[i].y = 0.0f
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 5
+    world.cameras[i].feelU32A = 0u
+    world.cameras[i].feelU32B = 0u
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public gameplay_set_time_scale(var world : Runtime2DWorldCtx; scale : float) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_nonneg_finite(scale) || scale > 4.0f) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 57ul, 0u, 0u, "invalid time scale")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 57ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 57ul, 65u, 64u, "camera command capacity exceeded")
+        return false
+    }
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = scale == 0.0f ? 0.0f : scale
+    world.cameras[i].y = 0.0f
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 6
+    world.cameras[i].feelU32A = 0u
+    world.cameras[i].feelU32B = 0u
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public haptics_pulse(var world : Runtime2DWorldCtx; padIndex : uint; lowFreq : float; highFreq : float;
+                         durationMs : uint) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (padIndex >= 4u || !is_nonneg_finite(lowFreq) || !is_nonneg_finite(highFreq)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 58ul, 0u, 0u, "invalid haptics pulse")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 58ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 58ul, 65u, 64u, "camera command capacity exceeded")
+        return false
+    }
+    let idx = world.cameraCount
+    let i = int(idx)
+    let clampedLow = lowFreq == 0.0f ? 0.0f : (lowFreq > 1.0f ? 1.0f : lowFreq)
+    let clampedHigh = highFreq == 0.0f ? 0.0f : (highFreq > 1.0f ? 1.0f : highFreq)
+    let clampedDur = durationMs > 5000u ? 5000u : durationMs
+    world.cameras[i].x = clampedLow
+    world.cameras[i].y = clampedHigh
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 7
+    world.cameras[i].feelU32A = padIndex
+    world.cameras[i].feelU32B = clampedDur
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public input_consume_buffered(var world : Runtime2DWorldCtx; actionId : uint) : bool {
+    if (world.errorLatched != 0 || actionId == 0u) {
+        return false
+    }
+    let n = world.bufferedActionCount < 64u ? int(world.bufferedActionCount) : 64
+    for (i in range(n)) {
+        if (world.bufferedActionIds[i] == actionId) {
+            world.bufferedActionIds[i] = 0u
+            if (world.consumedBufferedCount < 64u) {
+                world.consumedBufferedIds[int(world.consumedBufferedCount)] = actionId
+                world.consumedBufferedCount = world.consumedBufferedCount + 1u
+            }
+            return true
+        }
+    }
+    return false
+}
+
+def public input_has_combo_match(world : Runtime2DWorldCtx; comboId : uint) : bool {
+    if (world.errorLatched != 0 || comboId == 0u) {
+        return false
+    }
+    let n = world.comboMatchCount < 16u ? int(world.comboMatchCount) : 16
+    for (i in range(n)) {
+        if (world.comboMatchIds[i] == comboId) {
+            return true
+        }
+    }
+    return false
 }

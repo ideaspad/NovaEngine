@@ -298,6 +298,78 @@ bool ExerciseWorld(AllocatorContext alloc) {
     REQUIRE(host.StepWorld(world).IsOk());
     REQUIRE(!world.latch.hasError && world.cameraTraumaCount == 1u && world.lastUiBindI32 == 114);
     printf("PASS WORLD w11_gameplay_parity rejected=12 recovered=1\n");
+
+    // Wave 12: Hitstop, Time-Scale, Haptics & Input Buffer/Combo 1:1 Interpreted + NanoAOT parity.
+    world.ResetStepTelemetry();
+    world.bufferedActionIds[0] = 10u;
+    world.bufferedActionIds[1] = 20u;
+    world.bufferedActionCount = 2u;
+    world.comboMatchIds[0] = 7u;
+    world.comboMatchCount = 1u;
+    world.stepInfo.simTick = 200u;
+    REQUIRE(host.StepWorld(world).IsOk());
+    REQUIRE(!world.latch.hasError);
+    REQUIRE(world.hitstopCount == 1u && fabs(world.lastHitstopSec - 0.15f) < 1e-5f);
+    REQUIRE(world.timeScaleCount == 1u && fabs(world.lastTimeScale - 0.5f) < 1e-5f);
+    REQUIRE(world.hapticsPulseCount == 1u && world.lastHapticsPadIndex == 2u &&
+            fabs(world.lastHapticsLowFreq - 0.75f) < 1e-5f &&
+            fabs(world.lastHapticsHighFreq - 0.25f) < 1e-5f &&
+            world.lastHapticsDurationMs == 180u);
+    REQUIRE(world.consumedBufferedCount == 1u && world.lastConsumedBufferedActionId == 10u);
+    // Action 10 was consumed one-shot; action 20 remains available.
+    REQUIRE(!world.ConsumeBufferedAction(10u));
+    REQUIRE(world.ConsumeBufferedAction(20u));
+    REQUIRE(world.lastUiBindI32 == 10110);
+    printf("WORLD w12_tick200 packed=%d hitstop=%.3f scale=%.2f haptics=%u,%.2f,%.2f,%u\n",
+           world.lastUiBindI32, world.lastHitstopSec, world.lastTimeScale,
+           world.lastHapticsPadIndex, world.lastHapticsLowFreq, world.lastHapticsHighFreq,
+           world.lastHapticsDurationMs);
+
+    // Tick 201: boundary values [0, 4] + haptics clamping (>1.0f -> 1.0f, >5000ms -> 5000ms) + zero-ID queries.
+    world.ResetStepTelemetry();
+    world.bufferedActionCount = 0u;
+    world.comboMatchCount = 0u;
+    world.stepInfo.simTick = 201u;
+    REQUIRE(host.StepWorld(world).IsOk());
+    REQUIRE(!world.latch.hasError);
+    REQUIRE(world.hitstopCount == 2u && fabs(world.lastHitstopSec - 4.0f) < 1e-5f);
+    REQUIRE(world.timeScaleCount == 2u && fabs(world.lastTimeScale - 4.0f) < 1e-5f);
+    REQUIRE(world.hapticsPulseCount == 1u && world.lastHapticsPadIndex == 3u &&
+            fabs(world.lastHapticsLowFreq - 1.0f) < 1e-5f &&
+            fabs(world.lastHapticsHighFreq - 1.0f) < 1e-5f &&
+            world.lastHapticsDurationMs == 5000u);
+    REQUIRE(world.lastUiBindI32 == 201);
+    printf("WORLD w12_tick201 hitstop=%.1f scale=%.1f haptics_clamped=%.1f,%.1f,%u\n",
+           world.lastHitstopSec, world.lastTimeScale, world.lastHapticsLowFreq,
+           world.lastHapticsHighFreq, world.lastHapticsDurationMs);
+
+    // Ticks 202..214: 13 fail-closed rejections (NaN/Inf/negative/out-of-range [0,4]/padIndex>=4) on BOTH VMs.
+    world.actionCount = 2u;
+    world.actions[0] = ScriptActionState{1u, NAN, -1.0f, false, false, false, false};
+    world.actions[1] = ScriptActionState{2u, INFINITY, -INFINITY, false, false, false, false};
+    for (uint32_t tick = 202u; tick <= 214u; ++tick) {
+        world.ResetStepTelemetry();
+        world.bufferedActionIds[0] = 10u;
+        world.bufferedActionCount = 1u;
+        world.stepInfo.simTick = tick;
+        const Result<void> badRes = host.StepWorld(world);
+        REQUIRE(badRes.IsErr() && badRes.Code() == ErrorCode::InvalidArgument);
+        REQUIRE(world.latch.hasError);
+        REQUIRE(world.hitstopCount == 0u && world.timeScaleCount == 0u &&
+                world.hapticsPulseCount == 0u && world.consumedBufferedCount == 0u);
+    }
+
+    // Tick 215: clean recovery after all 13 Wave 12 rejections.
+    world.ResetStepTelemetry();
+    world.actionCount = 1u;
+    world.actions[0] = ScriptActionState{1u, 0.0f, 0.0f, false, false, false, false};
+    world.bufferedActionCount = 0u;
+    world.comboMatchCount = 0u;
+    world.stepInfo.simTick = 215u;
+    REQUIRE(host.StepWorld(world).IsOk());
+    REQUIRE(!world.latch.hasError && world.hitstopCount == 1u && world.timeScaleCount == 1u &&
+            world.hapticsPulseCount == 1u && world.lastUiBindI32 == 215);
+    printf("PASS WORLD w12_feel_input_parity rejected=13 recovered=1\n");
     return true;
 }
 } // namespace
