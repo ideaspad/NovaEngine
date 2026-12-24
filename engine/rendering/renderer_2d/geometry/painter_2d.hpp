@@ -130,11 +130,11 @@ public:
 class Painter2D {
 public:
     Painter2D() noexcept = default;
-    ~Painter2D() = default;
+    ~Painter2D() noexcept;
     Painter2D(const Painter2D&) = delete;
     Painter2D& operator=(const Painter2D&) = delete;
-    Painter2D(Painter2D&&) noexcept = default;
-    Painter2D& operator=(Painter2D&&) noexcept = default;
+    Painter2D(Painter2D&& other) noexcept;
+    Painter2D& operator=(Painter2D&& other) noexcept;
 
     [[nodiscard]] Result<void> Initialize(AllocatorContext allocator,
                                           const TessellationBudget& budget = TessellationBudget{}) noexcept;
@@ -318,6 +318,9 @@ private:
                                             GeometryRejectInfo* outReject) noexcept;
     [[nodiscard]] Result<void> CaptureActivePathToFrozen(uint32_t& outFirstOp, uint32_t& outOpCount,
                                                          GeometryRejectInfo* outReject) noexcept;
+    void DestroyWorkspace() noexcept;
+
+    struct SubmitWorkspace;
 
     AllocatorContext m_allocator{};
     TessellationBudget m_budget{};
@@ -338,7 +341,17 @@ private:
     Array<PathOp> m_frozenOps;
     Array<Vec2> m_frozenPoints;
     Array<RecordedCommand> m_commands;
+    SubmitWorkspace* m_workspace = nullptr;
     bool m_initialized = false;
+};
+
+struct GeometryCacheStats {
+    uint32_t capacity = 0u;
+    uint32_t liveCount = 0u;
+    uint64_t hits = 0u;
+    uint64_t misses = 0u;
+    uint64_t inserts = 0u;
+    uint64_t invalidations = 0u;
 };
 
 // Bounded geometry cache with explicit device/instance generation & lease invalidation (geometry.md §6.2).
@@ -372,10 +385,24 @@ public:
                                     uint32_t activeDeviceGeneration) const noexcept;
     [[nodiscard]] Result<void> Insert(const Entry& entry) noexcept;
     [[nodiscard]] uint32_t LiveCount() const noexcept { return m_liveCount; }
+    [[nodiscard]] uint32_t Capacity() const noexcept { return static_cast<uint32_t>(m_entries.Size()); }
+    [[nodiscard]] GeometryCacheStats Stats() const noexcept {
+        return GeometryCacheStats{Capacity(), m_liveCount, m_hits, m_misses, m_inserts, m_invalidations};
+    }
+    void ResetStats() noexcept {
+        m_hits = 0u;
+        m_misses = 0u;
+        m_inserts = 0u;
+        m_invalidations = 0u;
+    }
 
 private:
     Array<Entry> m_entries;
     uint32_t m_liveCount = 0u;
+    mutable uint64_t m_hits = 0u;
+    mutable uint64_t m_misses = 0u;
+    uint64_t m_inserts = 0u;
+    uint64_t m_invalidations = 0u;
     bool m_initialized = false;
 };
 

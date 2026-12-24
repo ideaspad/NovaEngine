@@ -178,7 +178,111 @@ struct ProceduralOverlayEntry {
     uint32_t pointCount = 0u;
     FixedArray<Vec2, kMaxDashedOverlayPoints> points{};
     render::geometry::NineSliceDesc nineSlice{};
+    uint64_t contentHash = 0u;
+    uint32_t instanceGeneration = 0u;
 };
+
+struct CachedProceduralOverlayMeta {
+    rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint16;
+    render::geometry::PainterStats stats{};
+    uint32_t instanceGeneration = 0u;
+    bool valid = false;
+};
+
+[[nodiscard]] uint64_t HashProceduralOverlayEntry(const ProceduralOverlayEntry& e) noexcept {
+    HashBuilder h{};
+    h.U8(static_cast<uint8_t>(e.kind));
+    h.U8(e.screenSpace ? 1u : 0u);
+    h.I32(e.sortingLayer);
+    h.I32(e.zIndex);
+    h.F32(e.zDepth);
+    h.F32(e.opacity);
+    h.U64(render::geometry::HashTransform2D(e.transform));
+    h.U64(e.textureAssetId);
+    h.U8(e.linearSampler ? 1u : 0u);
+    h.F32(e.rect.position.x);
+    h.F32(e.rect.position.y);
+    h.F32(e.rect.size.x);
+    h.F32(e.rect.size.y);
+    for (size_t i = 0u; i < 4u; ++i) h.F32(e.cornerRadii[i]);
+    h.F32(e.fringeWidthPx);
+    h.F32(e.center.x);
+    h.F32(e.center.y);
+    h.F32(e.innerRadius);
+    h.F32(e.outerRadius);
+    h.F32(e.startAngleRad);
+    h.F32(e.sweepOrProgress);
+    h.U8(e.clockwise ? 1u : 0u);
+    h.U32(e.segmentCount);
+    h.F32(e.p0.x);
+    h.F32(e.p0.y);
+    h.F32(e.c1.x);
+    h.F32(e.c1.y);
+    h.F32(e.c2.x);
+    h.F32(e.c2.y);
+    h.F32(e.p1.x);
+    h.F32(e.p1.y);
+    h.U32(e.fillStyle.colorRGBA);
+    h.U8(static_cast<uint8_t>(e.fillStyle.aaMode));
+    h.U8(e.fillStyle.premultipliedColor ? 1u : 0u);
+    h.U64(e.fillStyle.styleVersion);
+    h.F32(e.strokeStyle.strip.widthStart);
+    h.F32(e.strokeStyle.strip.widthEnd);
+    h.U32(e.strokeStyle.strip.colorStartRGBA);
+    h.U32(e.strokeStyle.strip.colorEndRGBA);
+    h.U8(static_cast<uint8_t>(e.strokeStyle.aaMode));
+    h.U64(e.strokeStyle.styleVersion);
+    h.U32(e.dashPattern.count);
+    h.F32(e.dashPattern.phaseOffset);
+    for (uint32_t i = 0u; i < e.dashPattern.count && i < render::geometry::DashPattern2D::kMaxEntries; ++i) {
+        h.F32(e.dashPattern.lengths[i]);
+    }
+    h.U8(e.closed ? 1u : 0u);
+    h.U32(e.pointCount);
+    for (uint32_t i = 0u; i < e.pointCount && i < kMaxDashedOverlayPoints; ++i) {
+        h.F32(e.points[i].x);
+        h.F32(e.points[i].y);
+    }
+    h.F32(e.nineSlice.targetRect.position.x);
+    h.F32(e.nineSlice.targetRect.position.y);
+    h.F32(e.nineSlice.targetRect.size.x);
+    h.F32(e.nineSlice.targetRect.size.y);
+    h.F32(e.nineSlice.uvRect.position.x);
+    h.F32(e.nineSlice.uvRect.position.y);
+    h.F32(e.nineSlice.uvRect.size.x);
+    h.F32(e.nineSlice.uvRect.size.y);
+    h.F32(e.nineSlice.margins.left);
+    h.F32(e.nineSlice.margins.top);
+    h.F32(e.nineSlice.margins.right);
+    h.F32(e.nineSlice.margins.bottom);
+    h.F32(e.nineSlice.uvMargins.left);
+    h.F32(e.nineSlice.uvMargins.top);
+    h.F32(e.nineSlice.uvMargins.right);
+    h.F32(e.nineSlice.uvMargins.bottom);
+    h.F32(e.nineSlice.sourceSize.x);
+    h.F32(e.nineSlice.sourceSize.y);
+    h.U32(e.nineSlice.colorRGBA);
+    h.U32(e.nineSlice.materialSlot);
+    h.U32(e.nineSlice.localOrder);
+    return h.Finish();
+}
+
+template <typename T>
+[[nodiscard]] bool EnsureOverlayBufferSpace(Array<T>& arr, size_t extra) noexcept {
+    const size_t needed = arr.Size() + extra;
+    if (needed <= arr.Capacity()) {
+        return true;
+    }
+    size_t nextCap = arr.Capacity() == 0u ? 64u : arr.Capacity() * 2u;
+    while (nextCap < needed) {
+        if (nextCap > (SIZE_MAX / 2u)) {
+            nextCap = needed;
+            break;
+        }
+        nextCap *= 2u;
+    }
+    return arr.Reserve(nextCap);
+}
 
 void AccumulatePainterStats(render::geometry::PainterStats& dst, const render::geometry::PainterStats& src,
                             bool& ioHasBounds) noexcept {
@@ -261,6 +365,14 @@ struct OffscreenCoordinator {
     Array<ProceduralOverlayEntry> proceduralOverlays{};
     WorldKey proceduralOverlayWorldKey = 0u;
     render::geometry::Painter2D proceduralPainter{};
+    render::geometry::GeometryCache2D proceduralCache{};
+    render::geometry::MemoryGeometrySink overlayCaptureSink{};
+    bool overlayCaptureSinkReady = false;
+    Array<render::Vertex2D> cachedOverlayVerts{};
+    Array<uint16_t> cachedOverlayIdx16{};
+    Array<uint32_t> cachedOverlayIdx32{};
+    FixedArray<CachedProceduralOverlayMeta, kMaxProceduralOverlays> cachedOverlayMeta{};
+    uint32_t nextOverlayInstanceGen = 1u;
     render::geometry::PainterStats lastWorldOverlayStats{};
     render::geometry::PainterStats lastScreenOverlayStats{};
     render::geometry::PainterStats lastCombinedOverlayStats{};
@@ -279,12 +391,29 @@ struct OffscreenCoordinator {
         }
     }
 
+    void ClearProceduralCacheEntries(uint32_t invalidateDeviceGen = UINT32_MAX) noexcept {
+        if (invalidateDeviceGen != UINT32_MAX) {
+            proceduralCache.InvalidateDeviceGeneration(invalidateDeviceGen);
+        } else {
+            proceduralCache.Clear();
+        }
+        if (proceduralCache.LiveCount() == 0u) {
+            cachedOverlayVerts.Clear();
+            cachedOverlayIdx16.Clear();
+            cachedOverlayIdx32.Clear();
+            for (size_t i = 0u; i < kMaxProceduralOverlays; ++i) {
+                cachedOverlayMeta[i] = CachedProceduralOverlayMeta{};
+            }
+        }
+    }
+
     void ClearProceduralOverlays() noexcept {
         proceduralOverlays.Clear();
         proceduralOverlayWorldKey = 0u;
         if (proceduralPainter.IsInitialized()) {
             proceduralPainter.Cancel();
         }
+        ClearProceduralCacheEntries();
         lastWorldOverlayStats = {};
         lastScreenOverlayStats = {};
         lastCombinedOverlayStats = {};
@@ -313,6 +442,13 @@ struct OffscreenCoordinator {
         targetPasses.Reset();
         proceduralOverlays.Reset();
         proceduralPainter = render::geometry::Painter2D{};
+        proceduralCache = render::geometry::GeometryCache2D{};
+        overlayCaptureSink = render::geometry::MemoryGeometrySink{};
+        overlayCaptureSinkReady = false;
+        cachedOverlayVerts.Reset();
+        cachedOverlayIdx16.Reset();
+        cachedOverlayIdx32.Reset();
+        nextOverlayInstanceGen = 1u;
         active = false;
         rendererKey = nullptr;
         impl = nullptr;
@@ -705,6 +841,7 @@ void OnCoordinatorDeviceLost(void* rawCtx) noexcept {
         return;
     }
     coord->ReleaseBackings();
+    coord->ClearProceduralCacheEntries(0u);
     coord->candidateCount = 0u;
     for (size_t i = 0u; i < kMaxOffscreenCameraSlots; ++i) {
         if (coord->cameras[i].configured) {
@@ -834,6 +971,9 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
                 coord->impl = &impl;
                 coord->targetPasses = Array<targets::TargetPassDecl>(impl.renderAllocator);
                 coord->proceduralOverlays = Array<ProceduralOverlayEntry>(impl.renderAllocator);
+                coord->cachedOverlayVerts = Array<render::Vertex2D>(impl.renderAllocator);
+                coord->cachedOverlayIdx16 = Array<uint16_t>(impl.renderAllocator);
+                coord->cachedOverlayIdx32 = Array<uint32_t>(impl.renderAllocator);
                 break;
             }
         }
@@ -846,7 +986,24 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
         return MakeRuntimeError(ErrorCode::InvalidState, "procedural overlay coordinator unbound", 181u);
     }
     if (!coord.proceduralPainter.IsInitialized()) {
-        return coord.proceduralPainter.Initialize(coord.impl->renderAllocator);
+        Result<void> pInit = coord.proceduralPainter.Initialize(coord.impl->renderAllocator);
+        if (pInit.IsErr()) {
+            return pInit;
+        }
+    }
+    if (coord.proceduralCache.Capacity() == 0u) {
+        Result<void> cInit = coord.proceduralCache.Initialize(coord.impl->renderAllocator,
+                                                              static_cast<uint32_t>(kMaxProceduralOverlays));
+        if (cInit.IsErr()) {
+            return cInit;
+        }
+    }
+    if (!coord.overlayCaptureSinkReady) {
+        Result<void> sInit = coord.overlayCaptureSink.Initialize(coord.impl->renderAllocator);
+        if (sInit.IsErr()) {
+            return sInit;
+        }
+        coord.overlayCaptureSinkReady = true;
     }
     return Result<void>::Success();
 }
@@ -889,10 +1046,80 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
             return MakeRuntimeError(ErrorCode::OutOfMemory, "procedural overlay queue reserve failed", 186u);
         }
     }
-    if (!coord->proceduralOverlays.TryPushBack(entry)) {
+    ProceduralOverlayEntry stamped = entry;
+    stamped.contentHash = HashProceduralOverlayEntry(entry);
+    uint32_t instGen = coord->nextOverlayInstanceGen++;
+    if (instGen == 0u) {
+        instGen = coord->nextOverlayInstanceGen++;
+    }
+    stamped.instanceGeneration = instGen;
+    if (!coord->proceduralOverlays.TryPushBack(stamped)) {
         return MakeRuntimeError(ErrorCode::OutOfMemory, "procedural overlay queue push failed", 187u);
     }
     coord->proceduralOverlayWorldKey = impl.activeWorldKey;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> SubmitCapturedSegmentsToGraphics2D(
+    const render::geometry::MemoryGeometrySink& capture, render::Graphics2D& graphics,
+    const render::geometry::GeometrySubmitMeta& meta, render::geometry::GeometryRejectInfo* outReject) noexcept {
+    const Span<const render::geometry::RecordedGeometrySegment> segs = capture.Segments();
+    if (segs.IsEmpty()) {
+        return Result<void>::Success();
+    }
+    const Span<const render::Vertex2D> allVerts = capture.Vertices();
+    const Span<const uint16_t> allIdx16 = capture.Indices16();
+    const Span<const uint32_t> allIdx32 = capture.Indices32();
+
+    render::geometry::GeometryReservationRequest req{};
+    req.segmentCount = static_cast<uint32_t>(segs.Size());
+    req.deviceGeneration = meta.deviceGeneration;
+    req.targetLeaseToken = meta.targetLeaseToken;
+    for (size_t s = 0u; s < segs.Size(); ++s) {
+        const render::geometry::RecordedGeometrySegment& seg = segs[s];
+        uint64_t bytes = 0u;
+        if (!render::geometry::ComputeMeshPayloadBytes(seg.vertexCount, seg.indexCount, seg.indexFormat, bytes) ||
+            !render::geometry::CheckAddU64(req.totalVertices, seg.vertexCount, req.totalVertices) ||
+            !render::geometry::CheckAddU64(seg.indexFormat == rhi::IndexFormat::Uint16 ? req.totalIndices16
+                                                                                       : req.totalIndices32,
+                                           seg.indexCount,
+                                           seg.indexFormat == rhi::IndexFormat::Uint16 ? req.totalIndices16
+                                                                                       : req.totalIndices32) ||
+            !render::geometry::CheckAddU64(req.totalPayloadBytes, bytes, req.totalPayloadBytes)) {
+            return MakeRuntimeError(ErrorCode::SizeOverflow, "procedural overlay payload overflow", 188u);
+        }
+    }
+
+    render::geometry::Graphics2DGeometrySink sink(graphics);
+    const Result<uint64_t> tokRes = sink.BeginAtomicReservation(req, outReject);
+    if (tokRes.IsErr()) {
+        return tokRes.GetError();
+    }
+    const uint64_t token = tokRes.Value();
+    for (size_t s = 0u; s < segs.Size(); ++s) {
+        const render::geometry::RecordedGeometrySegment& seg = segs[s];
+        render::geometry::GeometrySegmentView view{};
+        view.vertices = Span<const render::Vertex2D>(allVerts.Data() + seg.firstVertex, seg.vertexCount);
+        if (seg.indexFormat == rhi::IndexFormat::Uint16) {
+            view.indices16 = Span<const uint16_t>(allIdx16.Data() + seg.firstIndex, seg.indexCount);
+        } else {
+            view.indices32 = Span<const uint32_t>(allIdx32.Data() + seg.firstIndex, seg.indexCount);
+        }
+        view.indexFormat = seg.indexFormat;
+        view.bounds = seg.bounds;
+        view.meta = meta;
+        view.segmentOrdinal = static_cast<uint32_t>(s);
+        const Result<void> wr = sink.WriteReservedSegment(token, view);
+        if (wr.IsErr()) {
+            sink.CancelReservation(token);
+            return wr;
+        }
+    }
+    const Result<void> cm = sink.CommitReservation(token);
+    if (cm.IsErr()) {
+        sink.CancelReservation(token);
+        return cm;
+    }
     return Result<void>::Success();
 }
 
@@ -918,6 +1145,9 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
         return pInit;
     }
 
+    const uint32_t deviceGen = impl.renderer.DeviceGeneration();
+    coord.ClearProceduralCacheEntries(deviceGen);
+
     const render::Graphics2DWatermark wm = graphics.CaptureWatermark();
     Result<void> act = impl.composer.ActivateCanvas(graphics, screenSpace ? kScreenCanvasId : kWorldCanvasId);
     if (act.IsErr()) {
@@ -925,6 +1155,8 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
         return act;
     }
 
+    const float effDpr = impl.dpr > 0.0f ? impl.dpr : 1.0f;
+    const uint32_t dprMilli = static_cast<uint32_t>(effDpr * 1000.0f + 0.5f);
     bool hasBounds = false;
     for (size_t i = 0u; i < coord.proceduralOverlays.Size(); ++i) {
         const ProceduralOverlayEntry& entry = coord.proceduralOverlays[i];
@@ -939,17 +1171,6 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
                 return MakeRuntimeError(ErrorCode::NotFound, "procedural overlay texture unavailable during extract",
                                         static_cast<uint32_t>(i + 1u));
             }
-        }
-        coord.proceduralPainter.SetTargetLease(impl.activeWorldKey, impl.renderer.DeviceGeneration());
-        render::geometry::GeometryRejectInfo reject{};
-        Result<void> rec = RecordProceduralOverlayIntoPainter(coord.proceduralPainter, entry, &reject);
-        if (rec.IsErr()) {
-            coord.proceduralPainter.Cancel();
-            graphics.RollbackToWatermark(wm);
-            return rec;
-        }
-        if (coord.proceduralPainter.RecordedCommandCount() == 0u) {
-            continue;
         }
 
         const bool usesPremul =
@@ -973,17 +1194,173 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
         meta.zDepth = entry.zDepth;
         meta.explicitStableOrder =
             (screenSpace ? UINT64_C(900000) : UINT64_C(700000)) + static_cast<uint64_t>(i) * 16u;
-        meta.deviceGeneration = impl.renderer.DeviceGeneration();
+        meta.deviceGeneration = deviceGen;
         meta.targetLeaseToken = impl.activeWorldKey;
 
-        render::geometry::Graphics2DGeometrySink sink(graphics);
+        render::geometry::AAMode2D keyAA = render::geometry::AAMode2D::None;
+        uint64_t keyStyleVer = 1u;
+        if (entry.kind == ProceduralOverlayKind::RoundedRectAA ||
+            entry.kind == ProceduralOverlayKind::StrokeRoundedRectAA) {
+            keyAA = render::geometry::AAMode2D::Fringe1Px;
+            keyStyleVer = entry.kind == ProceduralOverlayKind::RoundedRectAA ? entry.fillStyle.styleVersion
+                                                                             : entry.strokeStyle.styleVersion;
+        } else if (entry.kind == ProceduralOverlayKind::AnnularSector ||
+                   entry.kind == ProceduralOverlayKind::RadialCooldown) {
+            keyAA = entry.fillStyle.aaMode;
+            keyStyleVer = entry.fillStyle.styleVersion;
+        } else if (entry.kind == ProceduralOverlayKind::CubicBezier ||
+                   entry.kind == ProceduralOverlayKind::DashedPolyline) {
+            keyAA = entry.strokeStyle.aaMode;
+            keyStyleVer = entry.strokeStyle.styleVersion;
+        }
+
+        render::geometry::GeometryCacheKey cacheKey{};
+        cacheKey.sourceVersion = entry.contentHash;
+        cacheKey.styleVersion = keyStyleVer;
+        cacheKey.transformHash = render::geometry::HashTransform2D(entry.transform);
+        cacheKey.targetWidthPx = impl.width;
+        cacheKey.targetHeightPx = impl.height;
+        cacheKey.dprMilli = dprMilli;
+        cacheKey.toleranceMicroPx = 250000u;
+        cacheKey.aaMode = keyAA;
+        cacheKey.deviceGeneration = deviceGen;
+        cacheKey.instanceGeneration = entry.instanceGeneration;
+
+        render::geometry::GeometryRejectInfo reject{};
+        const render::geometry::GeometryCache2D::Entry* cached =
+            coord.proceduralCache.Find(cacheKey, impl.activeWorldKey, deviceGen);
+        if (cached != nullptr && i < kMaxProceduralOverlays && coord.cachedOverlayMeta[i].valid &&
+            coord.cachedOverlayMeta[i].instanceGeneration == entry.instanceGeneration) {
+            const CachedProceduralOverlayMeta& cmeta = coord.cachedOverlayMeta[i];
+            render::geometry::GeometryReservationRequest req{};
+            req.segmentCount = 1u;
+            req.totalVertices = cached->vertexCount;
+            if (cmeta.indexFormat == rhi::IndexFormat::Uint16) {
+                req.totalIndices16 = cached->indexCount;
+            } else {
+                req.totalIndices32 = cached->indexCount;
+            }
+            uint64_t payloadBytes = 0u;
+            if (!render::geometry::ComputeMeshPayloadBytes(cached->vertexCount, cached->indexCount, cmeta.indexFormat,
+                                                           payloadBytes)) {
+                graphics.RollbackToWatermark(wm);
+                return MakeRuntimeError(ErrorCode::SizeOverflow, "cached procedural overlay payload overflow", 188u);
+            }
+            req.totalPayloadBytes = payloadBytes;
+            req.deviceGeneration = deviceGen;
+            req.targetLeaseToken = impl.activeWorldKey;
+
+            render::geometry::Graphics2DGeometrySink sink(graphics);
+            const Result<uint64_t> tokRes = sink.BeginAtomicReservation(req, &reject);
+            if (tokRes.IsErr()) {
+                graphics.RollbackToWatermark(wm);
+                return tokRes.GetError();
+            }
+            const uint64_t token = tokRes.Value();
+            render::geometry::GeometrySegmentView view{};
+            view.vertices =
+                Span<const render::Vertex2D>(coord.cachedOverlayVerts.Data() + cached->firstVertex, cached->vertexCount);
+            if (cmeta.indexFormat == rhi::IndexFormat::Uint16) {
+                view.indices16 =
+                    Span<const uint16_t>(coord.cachedOverlayIdx16.Data() + cached->firstIndex, cached->indexCount);
+            } else {
+                view.indices32 =
+                    Span<const uint32_t>(coord.cachedOverlayIdx32.Data() + cached->firstIndex, cached->indexCount);
+            }
+            view.indexFormat = cmeta.indexFormat;
+            view.bounds = cached->bounds;
+            view.meta = meta;
+            view.segmentOrdinal = 0u;
+            const Result<void> wr = sink.WriteReservedSegment(token, view);
+            if (wr.IsErr()) {
+                sink.CancelReservation(token);
+                graphics.RollbackToWatermark(wm);
+                return wr;
+            }
+            const Result<void> cm = sink.CommitReservation(token);
+            if (cm.IsErr()) {
+                sink.CancelReservation(token);
+                graphics.RollbackToWatermark(wm);
+                return cm;
+            }
+            AccumulatePainterStats(outStats, cmeta.stats, hasBounds);
+            continue;
+        }
+
+        // Cache miss: tessellate into reusable capture sink (0 steady-state allocs), forward atomically, and cache.
+        coord.proceduralPainter.SetTargetLease(impl.activeWorldKey, deviceGen);
+        Result<void> rec = RecordProceduralOverlayIntoPainter(coord.proceduralPainter, entry, &reject);
+        if (rec.IsErr()) {
+            coord.proceduralPainter.Cancel();
+            graphics.RollbackToWatermark(wm);
+            return rec;
+        }
+        if (coord.proceduralPainter.RecordedCommandCount() == 0u) {
+            continue;
+        }
+
+        coord.overlayCaptureSink.ResetFrame();
         Result<render::geometry::PainterStats> sub =
-            coord.proceduralPainter.Submit(sink, meta, render::geometry::GeometryBatchLimits{}, &reject);
+            coord.proceduralPainter.Submit(coord.overlayCaptureSink, meta, render::geometry::GeometryBatchLimits{},
+                                           &reject);
         if (sub.IsErr()) {
             coord.proceduralPainter.Cancel();
             graphics.RollbackToWatermark(wm);
             return sub.GetError();
         }
+        const Result<void> forwarded =
+            SubmitCapturedSegmentsToGraphics2D(coord.overlayCaptureSink, graphics, meta, &reject);
+        if (forwarded.IsErr()) {
+            graphics.RollbackToWatermark(wm);
+            return forwarded;
+        }
+
+        // Populate GeometryCache2D for single-segment meshes (all 7 procedural game shapes in steady state).
+        if (coord.overlayCaptureSink.Segments().Size() == 1u && i < kMaxProceduralOverlays) {
+            const render::geometry::RecordedGeometrySegment& seg = coord.overlayCaptureSink.Segments()[0];
+            if (coord.proceduralCache.LiveCount() >= coord.proceduralCache.Capacity()) {
+                coord.ClearProceduralCacheEntries();
+            }
+            const bool is16 = (seg.indexFormat == rhi::IndexFormat::Uint16);
+            const bool spaceOk = EnsureOverlayBufferSpace(coord.cachedOverlayVerts, seg.vertexCount) &&
+                                 (is16 ? EnsureOverlayBufferSpace(coord.cachedOverlayIdx16, seg.indexCount)
+                                       : EnsureOverlayBufferSpace(coord.cachedOverlayIdx32, seg.indexCount));
+            if (spaceOk) {
+                const uint32_t firstV = static_cast<uint32_t>(coord.cachedOverlayVerts.Size());
+                const uint32_t firstI = static_cast<uint32_t>(is16 ? coord.cachedOverlayIdx16.Size()
+                                                                   : coord.cachedOverlayIdx32.Size());
+                const Span<const render::Vertex2D> srcV = coord.overlayCaptureSink.Vertices();
+                for (uint32_t k = 0u; k < seg.vertexCount; ++k) {
+                    (void)coord.cachedOverlayVerts.TryPushBack(srcV[seg.firstVertex + k]);
+                }
+                if (is16) {
+                    const Span<const uint16_t> srcI = coord.overlayCaptureSink.Indices16();
+                    for (uint32_t k = 0u; k < seg.indexCount; ++k) {
+                        (void)coord.cachedOverlayIdx16.TryPushBack(srcI[seg.firstIndex + k]);
+                    }
+                } else {
+                    const Span<const uint32_t> srcI = coord.overlayCaptureSink.Indices32();
+                    for (uint32_t k = 0u; k < seg.indexCount; ++k) {
+                        (void)coord.cachedOverlayIdx32.TryPushBack(srcI[seg.firstIndex + k]);
+                    }
+                }
+                render::geometry::GeometryCache2D::Entry ce{};
+                ce.key = cacheKey;
+                ce.targetLeaseToken = impl.activeWorldKey;
+                ce.vertexCount = seg.vertexCount;
+                ce.indexCount = seg.indexCount;
+                ce.firstVertex = firstV;
+                ce.firstIndex = firstI;
+                ce.bounds = seg.bounds;
+                if (coord.proceduralCache.Insert(ce).IsOk()) {
+                    coord.cachedOverlayMeta[i].indexFormat = seg.indexFormat;
+                    coord.cachedOverlayMeta[i].stats = sub.Value();
+                    coord.cachedOverlayMeta[i].instanceGeneration = entry.instanceGeneration;
+                    coord.cachedOverlayMeta[i].valid = true;
+                }
+            }
+        }
+
         AccumulatePainterStats(outStats, sub.Value(), hasBounds);
     }
     return Result<void>::Success();
@@ -1186,21 +1563,30 @@ void Runtime2DAppImpl::StageUpdate(float dt) noexcept {
     const FrameTimeView ft = kernel ? kernel->CurrentFrameTime()
                                     : FrameTimeView{fixedDt, dt, dt, 1.0f};
     const bool worldPaused = hostServices && hostServices->Paused();
-    [[maybe_unused]] const bool hostBlocked = hostServices && hostServices->lifecycle.HostBlocked();
+    const bool hostBlocked = hostServices && hostServices->lifecycle.HostBlocked();
     // StepFixedTicks presents the exact committed tick. Only frames driven by
     // elapsed time interpolate between the two fixed simulation snapshots.
     const float clampedAlpha = presentingExplicitTick ? 1.0f : fminf(1.0f, fmaxf(0.0f, ft.interpolationAlpha));
 
+    // K-D5: Advance live presentation clocks first so WorldClockController's 4-domain state
+    // (manualPaused, hostBlocked, host-resume foreground baseline reset) and kernel's FrameTimeView
+    // (timeScale, hitstopActive, fixed-step suppression) produce strictly separated domain deltas
+    // shared across lastClockState, Camera2D, UI, Tween, Spine, VFX, and UiPresentationBridge.
     lastClockState.fixedDt = ft.fixedDt > 0.0 ? ft.fixedDt : fixedDt;
-    lastClockState.visualDt = ft.visualDt;
-    lastClockState.uiUnscaledDt = ft.uiUnscaledDt;
+    lastClockState.visualDt = (worldPaused || hostBlocked || ft.hitstopActive || !(ft.visualDt > 0.0f)) ? 0.0f
+                                                                                                         : ft.visualDt;
+    lastClockState.uiUnscaledDt = (hostBlocked || !(ft.uiUnscaledDt > 0.0f)) ? 0.0f : ft.uiUnscaledDt;
     lastClockState.interpolationAlpha = clampedAlpha;
+
+    if (livePresentation.bundle) {
+        AdvanceLivePresentationFrame(ft, worldPaused, hostBlocked);
+    }
 
     if (worldPaused && input.IsInitialized()) {
         (void)input.PumpOnly();
     }
 
-    (void)camera.StepVisualFrame(kPrimaryViewportId, clampedAlpha, ft.visualDt);
+    (void)camera.StepVisualFrame(kPrimaryViewportId, clampedAlpha, lastClockState.visualDt);
 
     if (uiRefreshPendingAfterCommit) {
         uiRefreshPendingAfterCommit = false;
@@ -1212,16 +1598,14 @@ void Runtime2DAppImpl::StageUpdate(float dt) noexcept {
         if (hostServices && hostServices->lifecycle.ManualPaused() && !hostBlocked) {
             DrainPausedHudActions();
         }
-        // UI ticks strictly on uiUnscaledDt (4th clock domain) so menus/animations stay alive while paused!
+        // UI ticks strictly on reconciled uiUnscaledDt (flows during manual pause/hitstop, 0 during host block & host-resume baseline frame).
         if (uiWindowStack.IsInitialized()) {
-            (void)uiWindowStack.Update(static_cast<double>(ft.uiUnscaledDt));
+            (void)uiWindowStack.Update(static_cast<double>(lastClockState.uiUnscaledDt));
         } else if (uiCtx.IsValid()) {
-            (void)uiSystem.UpdateContext(uiCtx, static_cast<double>(ft.uiUnscaledDt));
+            (void)uiSystem.UpdateContext(uiCtx, static_cast<double>(lastClockState.uiUnscaledDt));
         }
     }
 #endif
-
-    AdvanceLivePresentationFrame(ft, worldPaused, hostBlocked);
 }
 
 namespace {
@@ -1329,18 +1713,34 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
     if (redrawOnly) {
         (void)b.clockController.BeginRedrawOnly();
         ++b.redrawSkippedAdvances;
+        lastClockState.visualDt = 0.0f;
+        lastClockState.uiUnscaledDt = 0.0f;
         return;
     }
 
+    // K-D5: Feed unscaled foreground frame delta to WorldClockController so P05 host-block/resume
+    // baseline-reset rules execute in exact integer units, then reconcile separately with kernel
+    // FrameTimeView::visualDt (which already incorporates timeScale, hitstopActive, and pause suppression).
     const double rawFrameDt = static_cast<double>(ft.uiUnscaledDt > 0.0f ? ft.uiUnscaledDt : ft.visualDt);
     (void)b.clockController.BeginRealtimeFrame(rawFrameDt);
     const nova::presentation::time::WorldTimeObservation obs =
         b.clockController.FinishFixedBatchAndEnterUpdate(true);
 
-    if (ft.visualDt > 0.0f && !worldPaused) {
+    const bool uiSuppressed = hostBlocked || (obs.uiUnscaledDeltaUnits <= 0);
+    const double effectiveUiSec =
+        uiSuppressed ? 0.0 : (ft.uiUnscaledDt > 0.0f ? static_cast<double>(ft.uiUnscaledDt) : 0.0);
+
+    const bool visualSuppressed =
+        worldPaused || hostBlocked || ft.hitstopActive || !(ft.visualDt > 0.0f) || (obs.visualDeltaUnits <= 0);
+    const double effectiveVisualSec = visualSuppressed ? 0.0 : static_cast<double>(ft.visualDt);
+
+    lastClockState.visualDt = static_cast<float>(effectiveVisualSec);
+    lastClockState.uiUnscaledDt = static_cast<float>(effectiveUiSec);
+
+    if (effectiveVisualSec > 0.0) {
         ++b.worldVisualAdvances;
     }
-    if (ft.uiUnscaledDt > 0.0f && !hostBlocked) {
+    if (effectiveUiSec > 0.0) {
         ++b.uiUnscaledAdvances;
     }
 
@@ -1348,11 +1748,11 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
     twClock.sessionId = runtimeSessionId;
     twClock.worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
     twClock.updateSequence = obs.presentationUpdateSeq;
-    twClock.worldPaused = worldPaused;
-    twClock.uiPaused = hostBlocked;
+    twClock.worldPaused = visualSuppressed;
+    twClock.uiPaused = uiSuppressed;
     twClock.isRedrawOnly = false;
-    (void)tween::CheckedSecondsToNs(worldPaused ? 0.0 : static_cast<double>(ft.visualDt), twClock.visualDtNs);
-    (void)tween::CheckedSecondsToNs(hostBlocked ? 0.0 : static_cast<double>(ft.uiUnscaledDt), twClock.uiUnscaledDtNs);
+    (void)tween::CheckedSecondsToNs(effectiveVisualSec, twClock.visualDtNs);
+    (void)tween::CheckedSecondsToNs(effectiveUiSec, twClock.uiUnscaledDtNs);
     const tween::StepReport twRep = b.tweenEngine->Step(twClock, b.tweenPropertyBridge, nullptr);
     if (twRep.error.IsOk() && !twRep.skippedDuplicateSequence) {
         ++b.tweenStepsExecuted;
@@ -1362,7 +1762,7 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
 #if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
     if (b.spineActors && b.presentationScene && !hostBlocked) {
         const auto step = b.spineActors->Advance(*b.presentationScene, obs.presentationUpdateSeq,
-                                                worldPaused ? 0.0f : ft.visualDt);
+                                                static_cast<float>(effectiveVisualSec));
         b.lastSpineAdvance = step.IsErr() ? step.GetError() : Error{};
     }
 #endif
@@ -1397,8 +1797,8 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
     }
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (!hostBlocked && ft.uiUnscaledDt > 0.0f) {
-        b.uiBridge.AdvanceClocks(static_cast<double>(ft.uiUnscaledDt), worldPaused);
+    if (effectiveUiSec > 0.0) {
+        b.uiBridge.AdvanceClocks(effectiveUiSec, visualSuppressed);
     }
 #endif
 }
@@ -3695,6 +4095,14 @@ render::geometry::PainterStats QueryRuntimeProceduralOverlayStats(const Runtime2
         return render::geometry::PainterStats{};
     }
     return coord->lastCombinedOverlayStats;
+}
+
+render::geometry::GeometryCacheStats QueryRuntimeProceduralOverlayCacheStats(const Runtime2DApp& app) noexcept {
+    const OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());
+    if (coord == nullptr || coord->impl == nullptr || !app.IsInitialized()) {
+        return render::geometry::GeometryCacheStats{};
+    }
+    return coord->proceduralCache.Stats();
 }
 
 Result<void> EnqueueRuntimeRoundedRectAA(Runtime2DApp& app, bool screenSpace, Rect2 rect, float cornerRadius,

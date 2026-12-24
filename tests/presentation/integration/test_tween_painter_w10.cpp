@@ -50,6 +50,8 @@ namespace nova::runtime2d {
 void ClearRuntimeProceduralOverlays(Runtime2DApp& app) noexcept;
 [[nodiscard]] uint32_t RuntimeProceduralOverlayCount(const Runtime2DApp& app) noexcept;
 [[nodiscard]] render::geometry::PainterStats QueryRuntimeProceduralOverlayStats(const Runtime2DApp& app) noexcept;
+[[nodiscard]] render::geometry::GeometryCacheStats QueryRuntimeProceduralOverlayCacheStats(
+    const Runtime2DApp& app) noexcept;
 [[nodiscard]] Result<void> EnqueueRuntimeRoundedRectAA(Runtime2DApp& app, bool screenSpace, Rect2 rect,
                                                        float cornerRadius, uint32_t colorRgba,
                                                        float fringeWidthPx = 1.0f, int16_t sortingLayer = 4,
@@ -1179,6 +1181,20 @@ void TestCore39DegenerateInputsAndOverlayCapacity(AllocatorContext alloc) noexce
         W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(twoPts, 2u), false, posInfF, 4.0f, 0.0f, stroke,
                                                &reject)
                       .IsErr());
+
+        // Degenerate zero-width strokes (widthStart == widthEnd == 0.0f) MUST fail closed!
+        StrokeStyle2D zeroWidthStroke = stroke;
+        zeroWidthStroke.strip.widthStart = 0.0f;
+        zeroWidthStroke.strip.widthEnd = 0.0f;
+        W10_CHECK(painter.StrokeQuadraticBezier(Vec2(0.0f, 0.0f), Vec2(10.0f, 20.0f), Vec2(20.0f, 0.0f),
+                                                zeroWidthStroke, 0u, &reject)
+                      .IsErr());
+        W10_CHECK(painter.StrokeCubicBezier(Vec2(0.0f, 0.0f), Vec2(5.0f, 10.0f), Vec2(15.0f, 10.0f), Vec2(20.0f, 0.0f),
+                                            zeroWidthStroke, 0u, &reject)
+                      .IsErr());
+        W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(twoPts, 2u), false, 8.0f, 4.0f, 0.0f, zeroWidthStroke,
+                                               &reject)
+                      .IsErr());
         W10_CHECK(painter.RecordedCommandCount() == 0u);
     }
 
@@ -1447,6 +1463,7 @@ void TestCore39GeometryCacheAndSteadyStateAllocations() noexcept {
         const uint64_t deltaFrees = painterHeap.TotalDeallocationCount() - freesBefore;
         W10_CHECK(painterHeap.ActiveCount() == activeBefore && painterHeap.ActiveBytes() == bytesBefore);
         W10_CHECK(deltaAllocs == deltaFrees);
+        W10_CHECK(deltaAllocs == 0u);
 
         printf("CORE39_STEADY_STATE_PAINTER repeats=%u cmds=4 total_allocs=%llu allocs_per_submit=%.2f "
                "active_blocks_delta=%lld active_bytes_delta=%lld\n",
@@ -1515,6 +1532,8 @@ void TestCore39GeometryCacheAndSteadyStateAllocations() noexcept {
         const uint64_t activeBytesBefore = runtimeHeap.ActiveBytes();
         const uint64_t totalAllocsBefore = runtimeHeap.TotalAllocationCount();
         const uint64_t totalFreesBefore = runtimeHeap.TotalDeallocationCount();
+        const GeometryCacheStats cacheBefore = QueryRuntimeProceduralOverlayCacheStats(app);
+        W10_CHECK(cacheBefore.liveCount == 4u && cacheBefore.capacity == 128u);
 
         constexpr uint32_t kSteadyFrames = 10u;
         for (uint32_t f = 0u; f < kSteadyFrames; ++f) {
@@ -1530,15 +1549,22 @@ void TestCore39GeometryCacheAndSteadyStateAllocations() noexcept {
 
         const uint64_t steadyAllocs = runtimeHeap.TotalAllocationCount() - totalAllocsBefore;
         const uint64_t steadyFrees = runtimeHeap.TotalDeallocationCount() - totalFreesBefore;
-        // Zero retained heap growth across repeated identical frames!
+        const GeometryCacheStats cacheAfter = QueryRuntimeProceduralOverlayCacheStats(app);
+        // Zero steady-state hot allocations, zero retained heap growth, and 100% GeometryCache2D reuse!
         W10_CHECK(runtimeHeap.ActiveCount() == activeBlocksBefore);
         W10_CHECK(runtimeHeap.ActiveBytes() == activeBytesBefore);
         W10_CHECK(steadyAllocs == steadyFrees);
+        W10_CHECK(steadyAllocs == 0u);
+        W10_CHECK(cacheAfter.hits >= cacheBefore.hits + kSteadyFrames * 4u);
+        W10_CHECK(cacheAfter.misses == cacheBefore.misses);
+        W10_CHECK(cacheAfter.liveCount == 4u);
 
         printf("CORE39_STEADY_STATE_RUNTIME frames=%u overlays=4 total_allocs=%llu allocs_per_frame=%.2f "
-               "active_blocks_delta=%lld active_bytes_delta=%lld\n",
+               "cache_hits_delta=%llu cache_misses_delta=%llu active_blocks_delta=%lld active_bytes_delta=%lld\n",
                kSteadyFrames, static_cast<unsigned long long>(steadyAllocs),
                static_cast<double>(steadyAllocs) / static_cast<double>(kSteadyFrames),
+               static_cast<unsigned long long>(cacheAfter.hits - cacheBefore.hits),
+               static_cast<unsigned long long>(cacheAfter.misses - cacheBefore.misses),
                static_cast<long long>(runtimeHeap.ActiveCount() - activeBlocksBefore),
                static_cast<long long>(runtimeHeap.ActiveBytes() - activeBytesBefore));
 
@@ -2066,6 +2092,140 @@ void TestPainter2DNanInfClipAndCapacityBoundary(AllocatorContext alloc) noexcept
     }
 }
 
+// ---- CORE-30 K-D5: Runtime2D 4-Domain Clock Passthrough (TimeScale / Hitstop / ManualPause / HostBlocked Resume) ----
+void TestCore30Kd5ClockDomainPassthrough(AllocatorContext alloc) noexcept {
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(alloc, desc);
+    W10_CHECK(devRes.IsOk());
+    if (devRes.IsErr()) return;
+    auto& dev = *devRes.Value();
+
+    W10ScriptHost host{};
+    Runtime2DApp app;
+    W10_CHECK(InitApp(alloc, dev, host, app));
+
+    (void)host.SpawnSpriteEntity(301u, 0.0f, 10.0f);
+    (void)host.SpawnSpriteEntity(302u, 0.0f, 40.0f);
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.StepFixedTicks(1u).IsOk());
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.StepFixedTicks(1u).IsOk());
+
+    const auto kWorldX = ResolveRuntimePresentationPropertyKey(app, 1u, 301u, 801u, 1u);
+    const auto kUiX = ResolveRuntimePresentationPropertyKey(app, 1u, 302u, 802u, 1u);
+    W10_CHECK(kWorldX.IsOk() && kUiX.IsOk());
+
+    // WorldVisual tween: 0 -> 1000 over 1.0s (1000 units/sec)
+    tween::TweenSequencePlan worldSeq(alloc, tween::TimeDomain::WorldVisual);
+    W10_CHECK(worldSeq.Append(tween::TweenSegmentSpec::FromTo(
+                                  kWorldX.Value(), tween::PropertyValue::Scalar(0.0f),
+                                  tween::PropertyValue::Scalar(1000.0f), tween::MillisecondsToNs(1000)))
+                  .IsOk());
+    W10_CHECK(worldSeq.Seal().IsOk());
+
+    // UiUnscaled tween: 0 -> 1000 over 1.0s (1000 units/sec)
+    tween::TweenSequencePlan uiSeq(alloc, tween::TimeDomain::UiUnscaled);
+    W10_CHECK(uiSeq.Append(tween::TweenSegmentSpec::FromTo(
+                               kUiX.Value(), tween::PropertyValue::Scalar(0.0f),
+                               tween::PropertyValue::Scalar(1000.0f), tween::MillisecondsToNs(1000)))
+                  .IsOk());
+    W10_CHECK(uiSeq.Seal().IsOk());
+
+    tween::SubmitOptions opts{};
+    opts.conflictPolicy = tween::ConflictPolicy::Replace;
+    W10_CHECK(SubmitRuntimeTweenSequence(app, worldSeq, opts).IsOk());
+    W10_CHECK(SubmitRuntimeTweenSequence(app, uiSeq, opts).IsOk());
+
+    // Frame 0 activates start phase (P10 §4).
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+
+    PresentationSpriteSnapshot sw{}, su{};
+    auto sampleBoth = [&]() noexcept {
+        W10_CHECK(app.InspectPresentationSprite(1u, 301u, 100u, sw));
+        W10_CHECK(app.InspectPresentationSprite(1u, 302u, 100u, su));
+    };
+    sampleBoth();
+    const float w0 = sw.worldTransform.m02;
+    const float u0 = su.worldTransform.m02;
+
+    // 1. Slow-mo 0.5x for 6 frames (0.10s real): World advances +50, UI advances +100!
+    W10_CHECK(app.SetGameplayTimeScale(0.5).IsOk());
+    for (uint32_t f = 0u; f < 6u; ++f) {
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        W10_CHECK(fabsf(app.CurrentClockState().visualDt - static_cast<float>(0.5 / 60.0)) < 1e-4f);
+        W10_CHECK(fabsf(app.CurrentClockState().uiUnscaledDt - static_cast<float>(1.0 / 60.0)) < 1e-4f);
+    }
+    sampleBoth();
+    const float wAfterSlow = sw.worldTransform.m02;
+    const float uAfterSlow = su.worldTransform.m02;
+    W10_CHECK(fabsf((wAfterSlow - w0) - 50.0f) < 1.0f);
+    W10_CHECK(fabsf((uAfterSlow - u0) - 100.0f) < 1.0f);
+
+    // 2. Hitstop 0.10s (2 x 0.05s real frames): World MUST stay frozen (+0), UI MUST advance (+100)!
+    W10_CHECK(app.SetGameplayTimeScale(1.0).IsOk());
+    W10_CHECK(app.TriggerGameplayHitstop(0.10, RuntimeHitstopPolicy::Replace).IsOk());
+    const auto telBeforeHitstop = QueryRuntimePresentationTelemetry(app);
+    for (uint32_t f = 0u; f < 2u; ++f) {
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.AdvanceFrame(0.05).IsOk());
+        W10_CHECK(app.CurrentClockState().visualDt == 0.0f);
+        W10_CHECK(fabsf(app.CurrentClockState().uiUnscaledDt - 0.05f) < 1e-4f);
+    }
+    const auto telAfterHitstop = QueryRuntimePresentationTelemetry(app);
+    sampleBoth();
+    W10_CHECK(telAfterHitstop.worldVisualAdvances == telBeforeHitstop.worldVisualAdvances);
+    W10_CHECK(telAfterHitstop.uiUnscaledAdvances == telBeforeHitstop.uiUnscaledAdvances + 2u);
+    W10_CHECK(fabsf(sw.worldTransform.m02 - wAfterSlow) < 0.01f);
+    W10_CHECK(fabsf((su.worldTransform.m02 - uAfterSlow) - 100.0f) < 1.0f);
+    const float uAfterHitstop = su.worldTransform.m02;
+
+    // 3. Host-blocked (backgrounded) + 5.0s resume first foreground frame:
+    //    BOTH World and UI MUST stay frozen (0.0s), NEVER leaking 5.0s background time into UI!
+    W10_CHECK(app.SetSuspendReason(HostSuspendReason::Hidden, true, 1000u).IsOk());
+    const auto telBeforeBlock = QueryRuntimePresentationTelemetry(app);
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.AdvanceFrame(0.05).IsOk());
+    W10_CHECK(app.CurrentClockState().visualDt == 0.0f);
+    W10_CHECK(app.CurrentClockState().uiUnscaledDt == 0.0f);
+    sampleBoth();
+    W10_CHECK(fabsf(sw.worldTransform.m02 - wAfterSlow) < 0.01f);
+    W10_CHECK(fabsf(su.worldTransform.m02 - uAfterHitstop) < 0.01f);
+
+    // Unblock and feed huge 5.0s background resume frame -> baseline reset suppresses BOTH visual & UI!
+    W10_CHECK(app.SetSuspendReason(HostSuspendReason::Hidden, false, 5001000u).IsOk());
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.AdvanceFrame(5.0).IsOk());
+    const auto telAfterHostResume = QueryRuntimePresentationTelemetry(app);
+    W10_CHECK(app.CurrentClockState().visualDt == 0.0f);
+    W10_CHECK(app.CurrentClockState().uiUnscaledDt == 0.0f);
+    W10_CHECK(telAfterHostResume.worldVisualAdvances == telBeforeBlock.worldVisualAdvances);
+    W10_CHECK(telAfterHostResume.uiUnscaledAdvances == telBeforeBlock.uiUnscaledAdvances);
+    sampleBoth();
+    W10_CHECK(fabsf(sw.worldTransform.m02 - wAfterSlow) < 0.01f);
+    W10_CHECK(fabsf(su.worldTransform.m02 - uAfterHitstop) < 0.01f);
+
+    // 4. Subsequent normal foreground frame (0.05s) resumes BOTH World (+50) and UI (+50) cleanly!
+    W10_CHECK(dev.WaitIdle().IsOk());
+    W10_CHECK(app.AdvanceFrame(0.05).IsOk());
+    const auto telAfterCleanResume = QueryRuntimePresentationTelemetry(app);
+    W10_CHECK(fabsf(app.CurrentClockState().visualDt - 0.05f) < 1e-4f);
+    W10_CHECK(fabsf(app.CurrentClockState().uiUnscaledDt - 0.05f) < 1e-4f);
+    W10_CHECK(telAfterCleanResume.worldVisualAdvances == telBeforeBlock.worldVisualAdvances + 1u);
+    W10_CHECK(telAfterCleanResume.uiUnscaledAdvances == telBeforeBlock.uiUnscaledAdvances + 1u);
+    sampleBoth();
+    W10_CHECK(fabsf((sw.worldTransform.m02 - wAfterSlow) - 50.0f) < 1.0f);
+    W10_CHECK(fabsf((su.worldTransform.m02 - uAfterHitstop) - 50.0f) < 1.0f);
+
+    W10_CHECK(dev.WaitIdle().IsOk());
+    app.Shutdown();
+    W10_CHECK(dev.WaitIdle().IsOk());
+    devRes.Value().Reset();
+}
+
 } // namespace
 
 int main() {
@@ -2079,6 +2239,7 @@ int main() {
     TestCore39GeometryCacheAndSteadyStateAllocations();
     TestTweenZeroDurationNanInfAndControlGuards(alloc);
     TestPainter2DNanInfClipAndCapacityBoundary(alloc);
+    TestCore30Kd5ClockDomainPassthrough(alloc);
 
     W10_CHECK(heap.ActiveCount() == 0u);
     W10_CHECK(heap.ActiveBytes() == 0u);
@@ -2090,6 +2251,6 @@ int main() {
                 static_cast<unsigned long long>(heap.ActiveBytes()));
         return 1;
     }
-    puts("PASS test_tween_painter_w10 (7/7 suites: composed tween + zero-duration/NaN/Inf/controls + Painter2D overlays/clip/128-129 + CORE-39, 0 leaks)");
+    puts("PASS test_tween_painter_w10 (8/8 suites: composed tween + zero-duration/NaN/Inf/controls + Painter2D overlays/clip/128-129 + CORE-39 zero-alloc/cache + CORE-30 K-D5, 0 leaks)");
     return 0;
 }

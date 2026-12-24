@@ -1,6 +1,7 @@
 #include "painter_2d.hpp"
 
 #include <cfloat>
+#include <new>
 
 namespace nova::render::geometry {
 
@@ -146,7 +147,172 @@ struct Vec2D {
     return ScalePremultipliedRGBA8(premul, opacity);
 }
 
-// Helper for collecting painter batches cleanly before atomic commit.
+// Reusable bump-pointer scratch allocator for external tessellation helpers (e.g. StripMeshGenerator2D,
+// de Casteljau stacks, ear-clipping tables) so repeated Painter2D::Submit() runs with 0 parent heap allocations.
+class PainterScratchAllocator final : public IAllocator {
+public:
+    static constexpr size_t kInitialSlabBytes = 65536u;
+    static constexpr size_t kMaxAutoGrowBytes = 8u * 1024u * 1024u;
+
+    explicit PainterScratchAllocator(AllocatorContext parent) noexcept
+        : m_parent(parent), m_instanceId(NextAllocatorInstanceId()), m_fallbacks(parent) {}
+
+    ~PainterScratchAllocator() override { ReleaseAll(); }
+
+    PainterScratchAllocator(const PainterScratchAllocator&) = delete;
+    PainterScratchAllocator& operator=(const PainterScratchAllocator&) = delete;
+
+    [[nodiscard]] bool ReserveInitial(size_t bytes = kInitialSlabBytes) noexcept {
+        if (m_slab != nullptr && m_slabCap >= bytes) {
+            return true;
+        }
+        if (m_slab != nullptr) {
+            (void)m_parent.deallocate(m_parent.state, m_slab, m_slabCap, kSlabAlign);
+            m_slab = nullptr;
+            m_slabCap = 0u;
+        }
+        if (bytes == 0u) {
+            return true;
+        }
+        void* mem = m_parent.allocate(m_parent.state, bytes, kSlabAlign);
+        if (mem == nullptr) {
+            return false;
+        }
+        m_slab = static_cast<uint8_t*>(mem);
+        m_slabCap = bytes;
+        m_offset = 0u;
+        return true;
+    }
+
+    void Reset() noexcept {
+        for (size_t i = 0u; i < m_fallbacks.Size(); ++i) {
+            const FallbackBlock& fb = m_fallbacks[i];
+            if (fb.ptr != nullptr) {
+                (void)m_parent.deallocate(m_parent.state, fb.ptr, fb.size, fb.align);
+            }
+        }
+        m_fallbacks.Clear();
+        const size_t needed = m_highWaterBytes;
+        m_offset = 0u;
+        m_currentLiveBytes = 0u;
+        m_highWaterBytes = 0u;
+        if (needed > m_slabCap && needed <= kMaxAutoGrowBytes) {
+            size_t target = m_slabCap > 0u ? m_slabCap : kInitialSlabBytes;
+            while (target < needed && target < kMaxAutoGrowBytes) {
+                target = (target <= kMaxAutoGrowBytes / 2u) ? (target * 2u) : kMaxAutoGrowBytes;
+            }
+            if (target > m_slabCap) {
+                void* nextSlab = m_parent.allocate(m_parent.state, target, kSlabAlign);
+                if (nextSlab != nullptr) {
+                    if (m_slab != nullptr) {
+                        (void)m_parent.deallocate(m_parent.state, m_slab, m_slabCap, kSlabAlign);
+                    }
+                    m_slab = static_cast<uint8_t*>(nextSlab);
+                    m_slabCap = target;
+                }
+            }
+        }
+    }
+
+    void ReleaseAll() noexcept {
+        for (size_t i = 0u; i < m_fallbacks.Size(); ++i) {
+            const FallbackBlock& fb = m_fallbacks[i];
+            if (fb.ptr != nullptr) {
+                (void)m_parent.deallocate(m_parent.state, fb.ptr, fb.size, fb.align);
+            }
+        }
+        m_fallbacks.Reset();
+        if (m_slab != nullptr) {
+            (void)m_parent.deallocate(m_parent.state, m_slab, m_slabCap, kSlabAlign);
+            m_slab = nullptr;
+            m_slabCap = 0u;
+        }
+        m_offset = 0u;
+        m_currentLiveBytes = 0u;
+        m_highWaterBytes = 0u;
+    }
+
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+
+    void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        if (sizeBytes == 0u) {
+            return nullptr;
+        }
+        const size_t effAlign = alignment > 0u ? alignment : alignof(max_align_t);
+        const bool pow2Align = (effAlign != 0u) && ((effAlign & (effAlign - 1u)) == 0u);
+        if (m_slab != nullptr && pow2Align && effAlign <= kSlabAlign) {
+            const size_t alignedOff = (m_offset + (effAlign - 1u)) & ~(effAlign - 1u);
+            if (alignedOff >= m_offset && sizeBytes <= m_slabCap - alignedOff) {
+                void* ptr = m_slab + alignedOff;
+                m_offset = alignedOff + sizeBytes;
+                m_currentLiveBytes += sizeBytes + effAlign;
+                if (m_currentLiveBytes > m_highWaterBytes) {
+                    m_highWaterBytes = m_currentLiveBytes;
+                }
+                return ptr;
+            }
+        }
+        void* ptr = m_parent.allocate(m_parent.state, sizeBytes, effAlign);
+        if (ptr != nullptr) {
+            m_currentLiveBytes += sizeBytes + effAlign;
+            if (m_currentLiveBytes > m_highWaterBytes) {
+                m_highWaterBytes = m_currentLiveBytes;
+            }
+            if (EnsureSpace(m_fallbacks, 1u)) {
+                (void)m_fallbacks.TryPushBack(FallbackBlock{ptr, sizeBytes, effAlign});
+            } else {
+                (void)m_parent.deallocate(m_parent.state, ptr, sizeBytes, effAlign);
+                return nullptr;
+            }
+        }
+        return ptr;
+    }
+
+    bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        if (ptr == nullptr) {
+            return true;
+        }
+        if (m_slab != nullptr) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(m_slab);
+            const uintptr_t hi = lo + m_slabCap;
+            if (p >= lo && p < hi) {
+                return true;
+            }
+        }
+        for (size_t i = m_fallbacks.Size(); i > 0u; --i) {
+            const size_t idx = i - 1u;
+            if (m_fallbacks[idx].ptr == ptr) {
+                const FallbackBlock fb = m_fallbacks[idx];
+                m_fallbacks[idx] = m_fallbacks[m_fallbacks.Size() - 1u];
+                m_fallbacks.PopBack();
+                return m_parent.deallocate(m_parent.state, fb.ptr, fb.size, fb.align);
+            }
+        }
+        return m_parent.deallocate(m_parent.state, ptr, sizeBytes, alignment);
+    }
+
+    uint64_t InstanceId() const noexcept override { return m_instanceId; }
+
+private:
+    static constexpr size_t kSlabAlign = 64u;
+    struct FallbackBlock {
+        void* ptr = nullptr;
+        size_t size = 0u;
+        size_t align = 0u;
+    };
+
+    AllocatorContext m_parent{};
+    uint64_t m_instanceId = 0u;
+    uint8_t* m_slab = nullptr;
+    size_t m_slabCap = 0u;
+    size_t m_offset = 0u;
+    size_t m_currentLiveBytes = 0u;
+    size_t m_highWaterBytes = 0u;
+    Array<FallbackBlock> m_fallbacks;
+};
+
+// Helper for collecting painter batches cleanly before atomic commit (reusable across Submit calls).
 struct PainterBatch {
     Array<Vertex2D> verts;
     Array<uint16_t> idx16;
@@ -157,8 +323,18 @@ struct PainterBatch {
 
 class PainterBatchBuilder {
 public:
-    explicit PainterBatchBuilder(AllocatorContext allocator, const GeometryBatchLimits& limits) noexcept
-        : m_allocator(allocator), m_limits(limits), m_batches(allocator) {
+    explicit PainterBatchBuilder(AllocatorContext allocator,
+                                 const GeometryBatchLimits& limits = GeometryBatchLimits{}) noexcept
+        : m_allocator(allocator),
+          m_batches(allocator),
+          m_remap(allocator),
+          m_stampArr(allocator),
+          m_segIdx32(allocator) {
+        Reset(limits);
+    }
+
+    void Reset(const GeometryBatchLimits& limits) noexcept {
+        m_limits = limits;
         m_format = (limits.preferredIndexFormat == rhi::IndexFormat::Uint32 && limits.allowUint32Fallback)
                        ? rhi::IndexFormat::Uint32
                        : rhi::IndexFormat::Uint16;
@@ -168,6 +344,16 @@ public:
         }
         m_maxIdx = limits.maxIndicesPerBatch >= 3u ? (limits.maxIndicesPerBatch - (limits.maxIndicesPerBatch % 3u))
                                                    : kDefaultMaxBatchIndices;
+        for (size_t i = 0u; i < m_activeBatchCount; ++i) {
+            m_batches[i].verts.Clear();
+            m_batches[i].idx16.Clear();
+            m_batches[i].idx32.Clear();
+            m_batches[i].bounds = Rect2{};
+        }
+        m_activeBatchCount = 0u;
+        m_remap.Clear();
+        m_stampArr.Clear();
+        m_segIdx32.Clear();
     }
 
     [[nodiscard]] Result<void> AppendIndexedMesh(Span<const Vertex2D> verts, Span<const uint32_t> indices,
@@ -177,13 +363,13 @@ public:
         }
         // Fast path: whole mesh fits in current or new single batch without remapping.
         if (verts.Size() <= m_maxVerts && indices.Size() <= m_maxIdx) {
-            if (m_batches.IsEmpty() || !CanFit(verts.Size(), indices.Size())) {
+            if (m_activeBatchCount == 0u || !CanFit(verts.Size(), indices.Size())) {
                 const Result<void> nb = StartBatch(outReject);
                 if (nb.IsErr()) {
                     return nb;
                 }
             }
-            PainterBatch& b = m_batches[m_batches.Size() - 1u];
+            PainterBatch& b = m_batches[m_activeBatchCount - 1u];
             if (!EnsureSpace(b.verts, verts.Size()) ||
                 (m_format == rhi::IndexFormat::Uint16 && !EnsureSpace(b.idx16, indices.Size())) ||
                 (m_format == rhi::IndexFormat::Uint32 && !EnsureSpace(b.idx32, indices.Size()))) {
@@ -205,15 +391,15 @@ public:
         }
 
         // General path: split across multiple batches with per-batch vertex remapping.
-        Array<uint32_t> remap(m_allocator);
-        Array<uint32_t> stampArr(m_allocator);
-        if (!remap.Reserve(verts.Size()) || !stampArr.Reserve(verts.Size())) {
+        m_remap.Clear();
+        m_stampArr.Clear();
+        if (!EnsureSpace(m_remap, verts.Size()) || !EnsureSpace(m_stampArr, verts.Size())) {
             return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                     "painter remap allocation failed", 201u);
         }
         for (size_t i = 0u; i < verts.Size(); ++i) {
-            (void)remap.TryPushBack(0u);
-            (void)stampArr.TryPushBack(0u);
+            (void)m_remap.TryPushBack(0u);
+            (void)m_stampArr.TryPushBack(0u);
         }
 
         uint32_t stamp = 1u;
@@ -224,10 +410,10 @@ public:
             if (nb.IsErr()) {
                 return nb;
             }
-            PainterBatch& b = m_batches[m_batches.Size() - 1u];
+            PainterBatch& b = m_batches[m_activeBatchCount - 1u];
             ++stamp;
             if (stamp == 0u) {
-                for (size_t k = 0u; k < stampArr.Size(); ++k) stampArr[k] = 0u;
+                for (size_t k = 0u; k < m_stampArr.Size(); ++k) m_stampArr[k] = 0u;
                 stamp = 1u;
             }
             while (tri < totalTris) {
@@ -242,7 +428,7 @@ public:
                             break;
                         }
                     }
-                    if (!dup && stampArr[s[k]] != stamp) ++needV;
+                    if (!dup && m_stampArr[s[k]] != stamp) ++needV;
                 }
                 const size_t curI = (m_format == rhi::IndexFormat::Uint16) ? b.idx16.Size() : b.idx32.Size();
                 if (b.verts.Size() + needV > m_maxVerts || curI + 3u > m_maxIdx) {
@@ -256,13 +442,13 @@ public:
                 }
                 uint32_t mapped[3];
                 for (uint32_t k = 0u; k < 3u; ++k) {
-                    if (stampArr[s[k]] != stamp) {
-                        stampArr[s[k]] = stamp;
-                        remap[s[k]] = static_cast<uint32_t>(b.verts.Size());
+                    if (m_stampArr[s[k]] != stamp) {
+                        m_stampArr[s[k]] = stamp;
+                        m_remap[s[k]] = static_cast<uint32_t>(b.verts.Size());
                         IncludeBounds(b, verts[s[k]]);
                         (void)b.verts.TryPushBack(verts[s[k]]);
                     }
-                    mapped[k] = remap[s[k]];
+                    mapped[k] = m_remap[s[k]];
                 }
                 PushTri(b, mapped[0], mapped[1], mapped[2]);
                 ++tri;
@@ -284,22 +470,22 @@ public:
         const Span<const uint32_t> allIdx32 = tempSink.Indices32();
         for (size_t i = 0u; i < segs.Size(); ++i) {
             const RecordedGeometrySegment& seg = segs[i];
-            Array<uint32_t> idx32(m_allocator);
-            if (!idx32.Reserve(seg.indexCount)) {
+            m_segIdx32.Clear();
+            if (!EnsureSpace(m_segIdx32, seg.indexCount)) {
                 return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                         "stroke segment index bridge allocation failed", 204u);
             }
             if (seg.indexFormat == rhi::IndexFormat::Uint16) {
                 for (uint32_t k = 0u; k < seg.indexCount; ++k) {
-                    (void)idx32.TryPushBack(static_cast<uint32_t>(allIdx16[seg.firstIndex + k]));
+                    (void)m_segIdx32.TryPushBack(static_cast<uint32_t>(allIdx16[seg.firstIndex + k]));
                 }
             } else {
                 for (uint32_t k = 0u; k < seg.indexCount; ++k) {
-                    (void)idx32.TryPushBack(allIdx32[seg.firstIndex + k]);
+                    (void)m_segIdx32.TryPushBack(allIdx32[seg.firstIndex + k]);
                 }
             }
             const Span<const Vertex2D> segVerts(allVerts.Data() + seg.firstVertex, seg.vertexCount);
-            const Result<void> r = AppendIndexedMesh(segVerts, idx32.AsSpan(), false, outReject);
+            const Result<void> r = AppendIndexedMesh(segVerts, m_segIdx32.AsSpan(), false, outReject);
             if (r.IsErr()) {
                 return r;
             }
@@ -309,11 +495,11 @@ public:
 
     [[nodiscard]] Result<void> CommitToSink(IGeometryReservationSink& sink, const GeometrySubmitMeta& meta,
                                             PainterStats& ioStats, GeometryRejectInfo* outReject) noexcept {
-        if (m_batches.IsEmpty()) {
+        if (m_activeBatchCount == 0u) {
             return Result<void>::Success();
         }
         GeometryReservationRequest req{};
-        req.segmentCount = static_cast<uint32_t>(m_batches.Size());
+        req.segmentCount = static_cast<uint32_t>(m_activeBatchCount);
         req.deviceGeneration = meta.deviceGeneration;
         req.targetLeaseToken = meta.targetLeaseToken;
 
@@ -323,7 +509,7 @@ public:
         float maxX = -FLT_MAX;
         float maxY = -FLT_MAX;
 
-        for (size_t i = 0u; i < m_batches.Size(); ++i) {
+        for (size_t i = 0u; i < m_activeBatchCount; ++i) {
             const PainterBatch& b = m_batches[i];
             const uint64_t idxCount =
                 (b.format == rhi::IndexFormat::Uint16) ? b.idx16.Size() : b.idx32.Size();
@@ -361,7 +547,7 @@ public:
         }
         const uint64_t token = tokRes.Value();
 
-        for (size_t i = 0u; i < m_batches.Size(); ++i) {
+        for (size_t i = 0u; i < m_activeBatchCount; ++i) {
             const PainterBatch& b = m_batches[i];
             GeometrySegmentView view{};
             view.vertices = b.verts.AsSpan();
@@ -393,17 +579,26 @@ public:
 
 private:
     [[nodiscard]] bool CanFit(size_t extraV, size_t extraI) const noexcept {
-        if (m_batches.IsEmpty()) return false;
-        const PainterBatch& b = m_batches[m_batches.Size() - 1u];
+        if (m_activeBatchCount == 0u) return false;
+        const PainterBatch& b = m_batches[m_activeBatchCount - 1u];
         const size_t curI = (m_format == rhi::IndexFormat::Uint16) ? b.idx16.Size() : b.idx32.Size();
         return (b.verts.Size() + extraV <= m_maxVerts) && (curI + extraI <= m_maxIdx);
     }
 
     [[nodiscard]] Result<void> StartBatch(GeometryRejectInfo* outReject) noexcept {
-        if (m_batches.Size() >= m_limits.maxBatchesPerSubmission) {
+        if (m_activeBatchCount >= m_limits.maxBatchesPerSubmission) {
             return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfCapacity,
                                     "painter batch count exceeded maxBatchesPerSubmission", 206u, 0u, 0u,
-                                    m_batches.Size() + 1u, m_limits.maxBatchesPerSubmission);
+                                    m_activeBatchCount + 1u, m_limits.maxBatchesPerSubmission);
+        }
+        if (m_activeBatchCount < m_batches.Size()) {
+            PainterBatch& reused = m_batches[m_activeBatchCount++];
+            reused.verts.Clear();
+            reused.idx16.Clear();
+            reused.idx32.Clear();
+            reused.format = m_format;
+            reused.bounds = Rect2{};
+            return Result<void>::Success();
         }
         if (!EnsureSpace(m_batches, 1u)) {
             return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
@@ -412,6 +607,7 @@ private:
         PainterBatch b{Array<Vertex2D>(m_allocator), Array<uint16_t>(m_allocator), Array<uint32_t>(m_allocator),
                        m_format, Rect2{}};
         (void)m_batches.TryPushBack(std::move(b));
+        ++m_activeBatchCount;
         return Result<void>::Success();
     }
 
@@ -444,6 +640,10 @@ private:
     uint32_t m_maxVerts = kDefaultMaxBatchVertices;
     uint32_t m_maxIdx = kDefaultMaxBatchIndices;
     Array<PainterBatch> m_batches;
+    size_t m_activeBatchCount = 0u;
+    Array<uint32_t> m_remap;
+    Array<uint32_t> m_stampArr;
+    Array<uint32_t> m_segIdx32;
 };
 
 // Build 1-pixel AA fringe along an exposed closed contour in target pixel space (geometry.md §5.3).
@@ -1275,12 +1475,165 @@ Result<void> GeometryTessellator2D::TriangulateSimplePolygon(
 
 // ---- Painter2D -------------------------------------------------------------
 
+struct Painter2D::SubmitWorkspace {
+    explicit SubmitWorkspace(AllocatorContext allocator) noexcept
+        : batchBuilder(allocator),
+          scratch(allocator),
+          dashPoints(allocator),
+          dashStarts(allocator),
+          dashCounts(allocator),
+          dashCur(allocator),
+          dashMerged(allocator),
+          subpathPoints(allocator),
+          subpathStarts(allocator),
+          subpathCounts(allocator),
+          closedFlags(allocator),
+          cleaned(allocator),
+          triIndices(allocator),
+          verts(allocator),
+          indices(allocator),
+          contour(allocator),
+          outerContour(allocator),
+          innerContour(allocator),
+          poly(allocator),
+          localPts(allocator),
+          localOuter(allocator),
+          localInner(allocator),
+          pairOutIdx(allocator),
+          pairInIdx(allocator),
+          regionBefore(allocator),
+          regionMidTmp(allocator),
+          regionMid(allocator),
+          regionAfter(allocator),
+          cleanPoly(allocator) {}
+
+    PainterBatchBuilder batchBuilder;
+    PainterScratchAllocator scratch;
+    MemoryGeometrySink tempSink;
+
+    Array<Vec2> dashPoints;
+    Array<uint32_t> dashStarts;
+    Array<uint32_t> dashCounts;
+    Array<Vec2> dashCur;
+    Array<Vec2> dashMerged;
+
+    Array<Vec2> subpathPoints;
+    Array<uint32_t> subpathStarts;
+    Array<uint32_t> subpathCounts;
+    Array<uint8_t> closedFlags;
+
+    Array<Vec2> cleaned;
+    Array<uint32_t> triIndices;
+    Array<Vertex2D> verts;
+    Array<uint32_t> indices;
+    Array<uint32_t> contour;
+    Array<uint32_t> outerContour;
+    Array<uint32_t> innerContour;
+    Array<PolylinePoint> poly;
+    Array<Vec2> localPts;
+    Array<Vec2> localOuter;
+    Array<Vec2> localInner;
+    Array<uint32_t> pairOutIdx;
+    Array<uint32_t> pairInIdx;
+    Array<Vec2> regionBefore;
+    Array<Vec2> regionMidTmp;
+    Array<Vec2> regionMid;
+    Array<Vec2> regionAfter;
+    Array<Vec2> cleanPoly;
+};
+
+void Painter2D::DestroyWorkspace() noexcept {
+    if (m_workspace != nullptr) {
+        m_workspace->~SubmitWorkspace();
+        if (m_allocator.IsValid()) {
+            (void)m_allocator.deallocate(m_allocator.state, m_workspace, sizeof(SubmitWorkspace),
+                                         alignof(SubmitWorkspace));
+        }
+        m_workspace = nullptr;
+    }
+}
+
+Painter2D::~Painter2D() noexcept { DestroyWorkspace(); }
+
+Painter2D::Painter2D(Painter2D&& other) noexcept
+    : m_allocator(other.m_allocator),
+      m_budget(other.m_budget),
+      m_targetTransform(other.m_targetTransform),
+      m_ancestorOpacity(other.m_ancestorOpacity),
+      m_targetLeaseToken(other.m_targetLeaseToken),
+      m_deviceGeneration(other.m_deviceGeneration),
+      m_activeOps(std::move(other.m_activeOps)),
+      m_activePoints(std::move(other.m_activePoints)),
+      m_pathActive(other.m_pathActive),
+      m_pathConsumed(other.m_pathConsumed),
+      m_hasCurrentPoint(other.m_hasCurrentPoint),
+      m_activeSubpathCount(other.m_activeSubpathCount),
+      m_frozenOps(std::move(other.m_frozenOps)),
+      m_frozenPoints(std::move(other.m_frozenPoints)),
+      m_commands(std::move(other.m_commands)),
+      m_workspace(other.m_workspace),
+      m_initialized(other.m_initialized) {
+    other.m_workspace = nullptr;
+    other.m_initialized = false;
+    other.m_pathActive = false;
+    other.m_pathConsumed = false;
+    other.m_hasCurrentPoint = false;
+    other.m_activeSubpathCount = 0u;
+}
+
+Painter2D& Painter2D::operator=(Painter2D&& other) noexcept {
+    if (this != &other) {
+        DestroyWorkspace();
+        m_allocator = other.m_allocator;
+        m_budget = other.m_budget;
+        m_targetTransform = other.m_targetTransform;
+        m_ancestorOpacity = other.m_ancestorOpacity;
+        m_targetLeaseToken = other.m_targetLeaseToken;
+        m_deviceGeneration = other.m_deviceGeneration;
+        m_activeOps = std::move(other.m_activeOps);
+        m_activePoints = std::move(other.m_activePoints);
+        m_pathActive = other.m_pathActive;
+        m_pathConsumed = other.m_pathConsumed;
+        m_hasCurrentPoint = other.m_hasCurrentPoint;
+        m_activeSubpathCount = other.m_activeSubpathCount;
+        m_frozenOps = std::move(other.m_frozenOps);
+        m_frozenPoints = std::move(other.m_frozenPoints);
+        m_commands = std::move(other.m_commands);
+        m_workspace = other.m_workspace;
+        m_initialized = other.m_initialized;
+        other.m_workspace = nullptr;
+        other.m_initialized = false;
+        other.m_pathActive = false;
+        other.m_pathConsumed = false;
+        other.m_hasCurrentPoint = false;
+        other.m_activeSubpathCount = 0u;
+    }
+    return *this;
+}
+
 Result<void> Painter2D::Initialize(AllocatorContext allocator, const TessellationBudget& budget) noexcept {
     if (!allocator.IsValid() || !IsFiniteFloat(budget.primaryTolerancePx) || !(budget.primaryTolerancePx > 0.0f) ||
         !IsFiniteFloat(budget.fallbackTolerancePx) || !(budget.fallbackTolerancePx >= budget.primaryTolerancePx)) {
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Geometry.Painter"),
                                            StringView("invalid Painter2D allocator or budget"), 60u});
     }
+    DestroyWorkspace();
+    void* wsMem = allocator.allocate(allocator.state, sizeof(SubmitWorkspace), alignof(SubmitWorkspace));
+    if (wsMem == nullptr) {
+        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
+                                           StringView("Painter2D workspace allocation failed"), 60u});
+    }
+    SubmitWorkspace* ws = ::new (wsMem) SubmitWorkspace(allocator);
+    const Result<void> sinkInit = ws->tempSink.Initialize(allocator);
+    if (sinkInit.IsErr() || !ws->scratch.ReserveInitial()) {
+        ws->~SubmitWorkspace();
+        (void)allocator.deallocate(allocator.state, ws, sizeof(SubmitWorkspace), alignof(SubmitWorkspace));
+        return Result<void>::Failure(sinkInit.IsErr()
+                                         ? sinkInit.GetError()
+                                         : Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
+                                                 StringView("Painter2D scratch slab allocation failed"), 60u});
+    }
+
     m_allocator = allocator;
     m_budget = budget;
     m_activeOps = Array<PathOp>(allocator);
@@ -1288,6 +1641,7 @@ Result<void> Painter2D::Initialize(AllocatorContext allocator, const Tessellatio
     m_frozenOps = Array<PathOp>(allocator);
     m_frozenPoints = Array<Vec2>(allocator);
     m_commands = Array<RecordedCommand>(allocator);
+    m_workspace = ws;
     m_targetTransform = Transform2D::Identity();
     m_ancestorOpacity = 1.0f;
     m_targetLeaseToken = 0u;
@@ -2052,9 +2406,10 @@ Result<void> Painter2D::StrokeQuadraticBezier(Vec2 p0, Vec2 control, Vec2 p1, co
         return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
                                 "StrokeQuadraticBezier requires finite control points, transform, and widths", 166u);
     }
-    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f) {
+    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f ||
+        !(style.strip.widthStart > 0.0f || style.strip.widthEnd > 0.0f)) {
         return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
-                                "StrokeQuadraticBezier requires non-negative stroke widths", 167u);
+                                "StrokeQuadraticBezier requires positive stroke width", 167u);
     }
     if (fixedSegments > m_budget.maxCurveSegments) {
         return SetPainterReject(outReject, GeometryRejectKind::QuotaExceeded, ErrorCode::QuotaExceeded,
@@ -2115,9 +2470,10 @@ Result<void> Painter2D::StrokeCubicBezier(Vec2 p0, Vec2 control1, Vec2 control2,
         return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
                                 "StrokeCubicBezier requires finite control points, transform, and widths", 172u);
     }
-    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f) {
+    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f ||
+        !(style.strip.widthStart > 0.0f || style.strip.widthEnd > 0.0f)) {
         return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
-                                "StrokeCubicBezier requires non-negative stroke widths", 173u);
+                                "StrokeCubicBezier requires positive stroke width", 173u);
     }
     if (fixedSegments > m_budget.maxCurveSegments) {
         return SetPainterReject(outReject, GeometryRejectKind::QuotaExceeded, ErrorCode::QuotaExceeded,
@@ -2196,9 +2552,10 @@ Result<void> Painter2D::StrokeDashedPolyline(Span<const Vec2> points, bool close
         return SetPainterReject(outReject, GeometryRejectKind::NonFiniteValue, ErrorCode::InvalidArgument,
                                 "StrokeDashedPolyline requires finite transform, opacity, phase, and widths", 179u);
     }
-    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f) {
+    if (style.strip.widthStart < 0.0f || style.strip.widthEnd < 0.0f ||
+        !(style.strip.widthStart > 0.0f || style.strip.widthEnd > 0.0f)) {
         return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidArgument,
-                                "StrokeDashedPolyline requires non-negative stroke widths", 180u);
+                                "StrokeDashedPolyline requires positive stroke width", 180u);
     }
     for (size_t i = 0u; i < points.Size(); ++i) {
         if (!points[i].IsFinite()) {
@@ -2302,9 +2659,17 @@ Result<void> Painter2D::StrokeDashedPolyline(Span<const Vec2> points, bool close
     }
     patRem -= remPhase;
 
-    // Stage dash sub-polylines first so quota/OOM failures remain 100% atomic.
-    Array<Array<Vec2>> dashes(m_allocator);
-    Array<Vec2> curDash(m_allocator);
+    // Stage dash sub-polylines into flat reusable workspace buffers (0 steady-state heap allocations).
+    SubmitWorkspace& ws = *m_workspace;
+    ws.dashPoints.Clear();
+    ws.dashStarts.Clear();
+    ws.dashCounts.Clear();
+    ws.dashCur.Clear();
+    ws.dashMerged.Clear();
+    Array<Vec2>& dashPoints = ws.dashPoints;
+    Array<uint32_t>& dashStarts = ws.dashStarts;
+    Array<uint32_t>& dashCounts = ws.dashCounts;
+    Array<Vec2>& curDash = ws.dashCur;
     uint32_t stepBudget = m_budget.maxTotalWorkQuota;
     const size_t edgeCount = closed ? points.Size() : (points.Size() - 1u);
 
@@ -2324,17 +2689,16 @@ Result<void> Painter2D::StrokeDashedPolyline(Span<const Vec2> points, bool close
 
     auto flushCurrentDash = [&]() noexcept -> bool {
         if (curDash.Size() >= 2u) {
-            if (!EnsureSpace(dashes, 1u)) {
+            if (!EnsureSpace(dashStarts, 1u) || !EnsureSpace(dashCounts, 1u) ||
+                !EnsureSpace(dashPoints, curDash.Size())) {
                 return false;
             }
-            Array<Vec2> copy(m_allocator);
-            if (!copy.Reserve(curDash.Size())) {
-                return false;
-            }
+            const uint32_t startIdx = static_cast<uint32_t>(dashPoints.Size());
             for (size_t k = 0u; k < curDash.Size(); ++k) {
-                (void)copy.TryPushBack(curDash[k]);
+                (void)dashPoints.TryPushBack(curDash[k]);
             }
-            (void)dashes.TryPushBack(std::move(copy));
+            (void)dashStarts.TryPushBack(startIdx);
+            (void)dashCounts.TryPushBack(static_cast<uint32_t>(curDash.Size()));
         }
         curDash.Clear();
         return true;
@@ -2408,32 +2772,36 @@ Result<void> Painter2D::StrokeDashedPolyline(Span<const Vec2> points, bool close
                                 "StrokeDashedPolyline final dash flush failed", 191u);
     }
 
-    if (dashes.IsEmpty()) {
+    if (dashStarts.IsEmpty()) {
         return Result<void>::Success();
     }
 
     // If closed polyline has a dash wrapping across points[0], merge last dash + first dash to preserve join!
-    if (closed && dashes.Size() >= 2u) {
-        const Array<Vec2>& first = dashes[0];
-        const Array<Vec2>& last = dashes[dashes.Size() - 1u];
-        const Vec2& lastEnd = last[last.Size() - 1u];
-        const Vec2& firstStart = first[0];
-        if (DistD(Vec2D{lastEnd.x, lastEnd.y}, Vec2D{firstStart.x, firstStart.y}) <= 1e-5) {
-            Array<Vec2> merged(m_allocator);
-            if (!merged.Reserve(last.Size() + first.Size())) {
+    bool wrappedFirst = false;
+    if (closed && dashStarts.Size() >= 2u) {
+        const uint32_t firstStart = dashStarts[0];
+        const uint32_t firstCount = dashCounts[0];
+        const size_t lastIdx = dashStarts.Size() - 1u;
+        const uint32_t lastStart = dashStarts[lastIdx];
+        const uint32_t lastCount = dashCounts[lastIdx];
+        const Vec2& lastEnd = dashPoints[lastStart + lastCount - 1u];
+        const Vec2& firstStartPt = dashPoints[firstStart];
+        if (DistD(Vec2D{lastEnd.x, lastEnd.y}, Vec2D{firstStartPt.x, firstStartPt.y}) <= 1e-5) {
+            if (!EnsureSpace(ws.dashMerged, static_cast<size_t>(lastCount) + static_cast<size_t>(firstCount))) {
                 return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                         "StrokeDashedPolyline wrap merge allocation failed", 192u);
             }
-            for (size_t k = 0u; k < last.Size(); ++k) (void)merged.TryPushBack(last[k]);
-            for (size_t k = 1u; k < first.Size(); ++k) (void)merged.TryPushBack(first[k]);
-            dashes[0] = std::move(merged);
-            dashes.PopBack();
+            for (uint32_t k = 0u; k < lastCount; ++k) (void)ws.dashMerged.TryPushBack(dashPoints[lastStart + k]);
+            for (uint32_t k = 1u; k < firstCount; ++k) (void)ws.dashMerged.TryPushBack(dashPoints[firstStart + k]);
+            dashStarts.PopBack();
+            dashCounts.PopBack();
+            wrappedFirst = true;
         }
     }
 
     size_t totalOps = 0u;
-    for (size_t d = 0u; d < dashes.Size(); ++d) {
-        totalOps += dashes[d].Size();
+    for (size_t d = 0u; d < dashStarts.Size(); ++d) {
+        totalOps += (d == 0u && wrappedFirst) ? ws.dashMerged.Size() : static_cast<size_t>(dashCounts[d]);
     }
     if (!EnsureSpace(m_frozenOps, totalOps) || !EnsureSpace(m_frozenPoints, totalOps) || !EnsureSpace(m_commands, 1u)) {
         return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
@@ -2441,11 +2809,12 @@ Result<void> Painter2D::StrokeDashedPolyline(Span<const Vec2> points, bool close
     }
 
     const uint32_t baseOp = static_cast<uint32_t>(m_frozenOps.Size());
-    for (size_t d = 0u; d < dashes.Size(); ++d) {
-        const Array<Vec2>& sp = dashes[d];
-        for (size_t k = 0u; k < sp.Size(); ++k) {
+    for (size_t d = 0u; d < dashStarts.Size(); ++d) {
+        const Vec2* spData = (d == 0u && wrappedFirst) ? ws.dashMerged.Data() : (dashPoints.Data() + dashStarts[d]);
+        const size_t spSize = (d == 0u && wrappedFirst) ? ws.dashMerged.Size() : static_cast<size_t>(dashCounts[d]);
+        for (size_t k = 0u; k < spSize; ++k) {
             const uint32_t ptIdx = static_cast<uint32_t>(m_frozenPoints.Size());
-            (void)m_frozenPoints.TryPushBack(sp[k]);
+            (void)m_frozenPoints.TryPushBack(spData[k]);
             (void)m_frozenOps.TryPushBack(PathOp{k == 0u ? PathOpKind::MoveTo : PathOpKind::LineTo, ptIdx, 1u});
         }
     }
@@ -2511,15 +2880,26 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
 
     PainterStats stats{};
     stats.commandCount = static_cast<uint32_t>(m_commands.Size());
-    PainterBatchBuilder builder(m_allocator, limits);
+    SubmitWorkspace& ws = *m_workspace;
+    PainterBatchBuilder& builder = ws.batchBuilder;
+    builder.Reset(limits);
+    ws.scratch.Reset();
+    struct ScratchResetGuard {
+        PainterScratchAllocator& arena;
+        ~ScratchResetGuard() { arena.Reset(); }
+    } scratchGuard{ws.scratch};
+    const AllocatorContext scratchAlloc = ws.scratch.Context();
 
     uint32_t remainingQuota = m_budget.maxTotalWorkQuota;
 
-    // Helper: flatten frozen ops of a command into subpaths using chosen tolerancePx.
-    auto flattenFrozenOps = [&](const RecordedCommand& cmd, double tolerancePx, Array<Array<Vec2>>& outSubpaths,
+    // Helper: flatten frozen ops of a command into flat reusable subpath arrays (0 steady-state allocations).
+    auto flattenFrozenOps = [&](const RecordedCommand& cmd, double tolerancePx, Array<Vec2>& outSubpathPoints,
+                                Array<uint32_t>& outSubpathStarts, Array<uint32_t>& outSubpathCounts,
                                 Array<uint8_t>& outClosedFlags, uint32_t& ioSplits,
                                 uint32_t cmdIdx) noexcept -> Result<void> {
-        outSubpaths.Clear();
+        outSubpathPoints.Clear();
+        outSubpathStarts.Clear();
+        outSubpathCounts.Clear();
         outClosedFlags.Clear();
         Vec2 currentPt{};
         Vec2 subpathStart{};
@@ -2529,18 +2909,16 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
             const PathOp& op = m_frozenOps[cmd.firstOp + i];
             switch (op.kind) {
                 case PathOpKind::MoveTo: {
-                    if (!EnsureSpace(outSubpaths, 1u) || !EnsureSpace(outClosedFlags, 1u)) {
+                    if (!EnsureSpace(outSubpathStarts, 1u) || !EnsureSpace(outSubpathCounts, 1u) ||
+                        !EnsureSpace(outClosedFlags, 1u) || !EnsureSpace(outSubpathPoints, 1u)) {
                         return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                                 "subpath list allocation failed", 110u, cmdIdx);
                     }
-                    Array<Vec2> sp(m_allocator);
-                    if (!sp.Reserve(16u)) {
-                        return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
-                                                "subpath point array allocation failed", 111u, cmdIdx);
-                    }
                     const Vec2 p = m_frozenPoints[op.firstPoint];
-                    (void)sp.TryPushBack(p);
-                    (void)outSubpaths.TryPushBack(std::move(sp));
+                    const uint32_t spStart = static_cast<uint32_t>(outSubpathPoints.Size());
+                    (void)outSubpathPoints.TryPushBack(p);
+                    (void)outSubpathStarts.TryPushBack(spStart);
+                    (void)outSubpathCounts.TryPushBack(1u);
                     (void)outClosedFlags.TryPushBack(0u);
                     currentPt = p;
                     subpathStart = p;
@@ -2548,55 +2926,59 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                     break;
                 }
                 case PathOpKind::LineTo: {
-                    if (!hasCur || outSubpaths.IsEmpty()) {
+                    if (!hasCur || outSubpathStarts.IsEmpty()) {
                         return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
                                                 "LineTo missing subpath", 112u, cmdIdx);
                     }
                     const Vec2 p = m_frozenPoints[op.firstPoint];
-                    Array<Vec2>& sp = outSubpaths[outSubpaths.Size() - 1u];
-                    if (!EnsureSpace(sp, 1u)) {
+                    if (!EnsureSpace(outSubpathPoints, 1u)) {
                         return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                                 "subpath LineTo allocation failed", 113u, cmdIdx);
                     }
-                    (void)sp.TryPushBack(p);
+                    (void)outSubpathPoints.TryPushBack(p);
+                    ++outSubpathCounts[outSubpathCounts.Size() - 1u];
                     currentPt = p;
                     break;
                 }
                 case PathOpKind::QuadTo: {
-                    if (!hasCur || outSubpaths.IsEmpty()) {
+                    if (!hasCur || outSubpathStarts.IsEmpty()) {
                         return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
                                                 "QuadTo missing subpath", 114u, cmdIdx);
                     }
                     const Vec2 c = m_frozenPoints[op.firstPoint];
                     const Vec2 e = m_frozenPoints[op.firstPoint + 1u];
-                    Array<Vec2>& sp = outSubpaths[outSubpaths.Size() - 1u];
+                    const size_t beforeSz = outSubpathPoints.Size();
                     const Result<void> tr = GeometryTessellator2D::TessellateQuadBezier(
-                        m_allocator, currentPt, c, e, cmd.targetTransform, tolerancePx, m_budget.maxSubdivisionDepth,
-                        m_budget.maxCurveSegments, remainingQuota, sp, &ioSplits, outReject);
+                        scratchAlloc, currentPt, c, e, cmd.targetTransform, tolerancePx, m_budget.maxSubdivisionDepth,
+                        m_budget.maxCurveSegments, remainingQuota, outSubpathPoints, &ioSplits, outReject);
                     if (tr.IsErr()) {
                         if (outReject != nullptr) outReject->pathIndex = cmdIdx;
                         return tr;
                     }
+                    outSubpathCounts[outSubpathCounts.Size() - 1u] +=
+                        static_cast<uint32_t>(outSubpathPoints.Size() - beforeSz);
                     currentPt = e;
                     break;
                 }
                 case PathOpKind::CubicTo: {
-                    if (!hasCur || outSubpaths.IsEmpty()) {
+                    if (!hasCur || outSubpathStarts.IsEmpty()) {
                         return SetPainterReject(outReject, GeometryRejectKind::InvalidInput, ErrorCode::InvalidState,
                                                 "CubicTo missing subpath", 115u, cmdIdx);
                     }
                     const Vec2 c1 = m_frozenPoints[op.firstPoint];
                     const Vec2 c2 = m_frozenPoints[op.firstPoint + 1u];
                     const Vec2 e = m_frozenPoints[op.firstPoint + 2u];
-                    Array<Vec2>& sp = outSubpaths[outSubpaths.Size() - 1u];
+                    const size_t beforeSz = outSubpathPoints.Size();
                     const Result<void> tr = GeometryTessellator2D::TessellateCubicBezier(
-                        m_allocator, currentPt, c1, c2, e, cmd.targetTransform, tolerancePx,
-                        m_budget.maxSubdivisionDepth, m_budget.maxCurveSegments, remainingQuota, sp, &ioSplits,
-                        outReject);
+                        scratchAlloc, currentPt, c1, c2, e, cmd.targetTransform, tolerancePx,
+                        m_budget.maxSubdivisionDepth, m_budget.maxCurveSegments, remainingQuota, outSubpathPoints,
+                        &ioSplits, outReject);
                     if (tr.IsErr()) {
                         if (outReject != nullptr) outReject->pathIndex = cmdIdx;
                         return tr;
                     }
+                    outSubpathCounts[outSubpathCounts.Size() - 1u] +=
+                        static_cast<uint32_t>(outSubpathPoints.Size() - beforeSz);
                     currentPt = e;
                     break;
                 }
@@ -2628,17 +3010,17 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
     };
 
     for (uint32_t cmdIdx = 0u; cmdIdx < static_cast<uint32_t>(m_commands.Size()); ++cmdIdx) {
+        ws.scratch.Reset();
         const RecordedCommand& cmd = m_commands[cmdIdx];
         const bool negDet = (cmd.targetTransform.Determinant() < 0.0f);
 
         switch (cmd.kind) {
             case DrawCmdKind::PathFill: {
-                Array<Array<Vec2>> subpaths(m_allocator);
-                Array<uint8_t> closedFlags(m_allocator);
                 uint32_t tier = 0u;
                 const Result<void> fl = runWithToleranceFallback(
                     [&](double tol) noexcept {
-                        return flattenFrozenOps(cmd, tol, subpaths, closedFlags, stats.curveSplits, cmdIdx);
+                        return flattenFrozenOps(cmd, tol, ws.subpathPoints, ws.subpathStarts, ws.subpathCounts,
+                                                ws.closedFlags, stats.curveSplits, cmdIdx);
                     },
                     tier);
                 if (fl.IsErr()) {
@@ -2646,7 +3028,7 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 }
                 if (tier > stats.actualToleranceTier) stats.actualToleranceTier = tier;
 
-                if (subpaths.Size() != 1u || closedFlags[0] == 0u) {
+                if (ws.subpathStarts.Size() != 1u || ws.closedFlags[0] == 0u) {
                     const Result<void> err =
                         SetPainterReject(outReject, GeometryRejectKind::DegenerateTopology, ErrorCode::InvalidArgument,
                                          "PathFill requires single closed subpath", 120u, cmdIdx);
@@ -2658,11 +3040,14 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 triOpts.maxIntersectionTests = m_budget.maxIntersectionTests;
                 triOpts.maxPointInTriangleTests = m_budget.maxPointInTriangleTests;
 
-                Array<Vec2> cleaned(m_allocator);
-                Array<uint32_t> triIndices(m_allocator);
+                Array<Vec2>& cleaned = ws.cleaned;
+                Array<uint32_t>& triIndices = ws.triIndices;
+                cleaned.Clear();
+                triIndices.Clear();
                 TriangulationStats triStats{};
+                const Span<const Vec2> sp0(ws.subpathPoints.Data() + ws.subpathStarts[0], ws.subpathCounts[0]);
                 const Result<void> tri = GeometryTessellator2D::TriangulateSimplePolygon(
-                    m_allocator, subpaths[0].AsSpan(), triOpts, cleaned, triIndices, &triStats, outReject);
+                    scratchAlloc, sp0, triOpts, cleaned, triIndices, &triStats, outReject);
                 if (tri.IsErr()) {
                     if (outReject != nullptr) outReject->pathIndex = cmdIdx;
                     return Result<PainterStats>::Failure(tri.GetError());
@@ -2681,8 +3066,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                           : EffectiveColorRGBA8(cmd.fillStyle.colorRGBA, cmd.ancestorOpacity,
                                                 cmd.fillStyle.premultipliedColor);
 
-                Array<Vertex2D> verts(m_allocator);
-                if (!verts.Reserve(cleaned.Size() * (useAA ? 2u : 1u))) {
+                Array<Vertex2D>& verts = ws.verts;
+                verts.Clear();
+                if (!EnsureSpace(verts, cleaned.Size() * (useAA ? 2u : 1u))) {
                     return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
                                                                StringView("fill vertex allocation failed"), 121u});
                 }
@@ -2700,8 +3086,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 // Determine contour winding in target space for AA fringe.
                 AAMode2D resolvedAA = cmd.fillStyle.aaMode;
                 if (useAA) {
-                    Array<uint32_t> contour(m_allocator);
-                    if (!contour.Reserve(cleaned.Size())) {
+                    Array<uint32_t>& contour = ws.contour;
+                    contour.Clear();
+                    if (!EnsureSpace(contour, cleaned.Size())) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("AA contour allocation failed"), 122u});
@@ -2714,7 +3101,7 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                                                  : static_cast<uint32_t>(i);
                         (void)contour.TryPushBack(idx);
                     }
-                    if (!TryAppendAAFringeClosedContour(m_allocator, verts, triIndices, contour.AsSpan(), 1.0)) {
+                    if (!TryAppendAAFringeClosedContour(scratchAlloc, verts, triIndices, contour.AsSpan(), 1.0)) {
                         if (cmd.fillStyle.aaFallback == AAFallbackPolicy::StrictReject) {
                             const Result<void> err =
                                 SetPainterReject(outReject, GeometryRejectKind::DegenerateTopology,
@@ -2736,47 +3123,46 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
             }
 
             case DrawCmdKind::PathStroke: {
-                Array<Array<Vec2>> subpaths(m_allocator);
-                Array<uint8_t> closedFlags(m_allocator);
                 uint32_t tier = 0u;
                 const Result<void> fl = runWithToleranceFallback(
                     [&](double tol) noexcept {
-                        return flattenFrozenOps(cmd, tol, subpaths, closedFlags, stats.curveSplits, cmdIdx);
+                        return flattenFrozenOps(cmd, tol, ws.subpathPoints, ws.subpathStarts, ws.subpathCounts,
+                                                ws.closedFlags, stats.curveSplits, cmdIdx);
                     },
                     tier);
                 if (fl.IsErr()) return Result<PainterStats>::Failure(fl.GetError());
                 if (tier > stats.actualToleranceTier) stats.actualToleranceTier = tier;
 
-                for (size_t spIdx = 0u; spIdx < subpaths.Size(); ++spIdx) {
-                    const Array<Vec2>& sp = subpaths[spIdx];
-                    if (sp.Size() < 2u) continue;
-                    Array<PolylinePoint> poly(m_allocator);
-                    if (!poly.Reserve(sp.Size())) {
+                for (size_t spIdx = 0u; spIdx < ws.subpathStarts.Size(); ++spIdx) {
+                    const uint32_t spCount = ws.subpathCounts[spIdx];
+                    if (spCount < 2u) continue;
+                    const Vec2* spData = ws.subpathPoints.Data() + ws.subpathStarts[spIdx];
+                    Array<PolylinePoint>& poly = ws.poly;
+                    poly.Clear();
+                    if (!EnsureSpace(poly, spCount)) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("stroke polyline allocation failed"),
                                                                    125u});
                     }
-                    for (size_t k = 0u; k < sp.Size(); ++k) {
+                    for (uint32_t k = 0u; k < spCount; ++k) {
                         PolylinePoint pp{};
-                        pp.position = sp[k];
+                        pp.position = spData[k];
                         (void)poly.TryPushBack(pp);
                     }
                     StripStyle ss = cmd.strokeStyle.strip;
-                    ss.closed = (closedFlags[spIdx] != 0u);
+                    ss.closed = (ws.closedFlags[spIdx] != 0u);
                     ss.tolerancePx =
                         (tier == 0u) ? m_budget.primaryTolerancePx : m_budget.fallbackTolerancePx;
 
-                    MemoryGeometrySink tempSink;
-                    const Result<void> si = tempSink.Initialize(m_allocator);
-                    if (si.IsErr()) return Result<PainterStats>::Failure(si.GetError());
-
+                    ws.tempSink.ResetFrame();
+                    ws.scratch.Reset();
                     const Result<StripExtractionStats> sr = StripMeshGenerator2D::ExtractPolyline(
-                        m_allocator, tempSink, poly.AsSpan(), ss, Transform2D::Identity(), cmd.targetTransform,
+                        scratchAlloc, ws.tempSink, poly.AsSpan(), ss, Transform2D::Identity(), cmd.targetTransform,
                         cmd.ancestorOpacity, baseMeta, limits, outReject);
                     if (sr.IsErr()) return Result<PainterStats>::Failure(sr.GetError());
 
-                    const Result<void> am = builder.AppendMemorySink(tempSink, outReject);
+                    const Result<void> am = builder.AppendMemorySink(ws.tempSink, outReject);
                     if (am.IsErr()) return Result<PainterStats>::Failure(am.GetError());
                 }
                 break;
@@ -2804,8 +3190,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
 
                 const bool isFullCircle = (absSweep >= kTwoPiD - 1e-4);
                 const uint32_t ptCount = isFullCircle ? segs : (segs + 1u);
-                Array<PolylinePoint> poly(m_allocator);
-                if (!poly.Reserve(ptCount)) {
+                Array<PolylinePoint>& poly = ws.poly;
+                poly.Clear();
+                if (!EnsureSpace(poly, ptCount)) {
                     return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
                                                                StringView("arc polyline allocation failed"), 126u});
                 }
@@ -2822,16 +3209,14 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
 
                 StripStyle ss = cmd.strokeStyle.strip;
                 ss.closed = isFullCircle;
-                MemoryGeometrySink tempSink;
-                const Result<void> si = tempSink.Initialize(m_allocator);
-                if (si.IsErr()) return Result<PainterStats>::Failure(si.GetError());
+                ws.tempSink.ResetFrame();
 
                 const Result<StripExtractionStats> sr = StripMeshGenerator2D::ExtractPolyline(
-                    m_allocator, tempSink, poly.AsSpan(), ss, Transform2D::Identity(), cmd.targetTransform,
+                    scratchAlloc, ws.tempSink, poly.AsSpan(), ss, Transform2D::Identity(), cmd.targetTransform,
                     cmd.ancestorOpacity, baseMeta, limits, outReject);
                 if (sr.IsErr()) return Result<PainterStats>::Failure(sr.GetError());
 
-                const Result<void> am = builder.AppendMemorySink(tempSink, outReject);
+                const Result<void> am = builder.AppendMemorySink(ws.tempSink, outReject);
                 if (am.IsErr()) return Result<PainterStats>::Failure(am.GetError());
                 break;
             }
@@ -2872,9 +3257,11 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                                                 cmd.fillStyle.premultipliedColor);
 
                 const uint32_t rimCount = isFullCircle ? segs : (segs + 1u);
-                Array<Vertex2D> verts(m_allocator);
-                Array<uint32_t> indices(m_allocator);
-                if (!verts.Reserve(1u + rimCount * 2u) || !indices.Reserve(segs * 3u + (rimCount + 1u) * 6u)) {
+                Array<Vertex2D>& verts = ws.verts;
+                Array<uint32_t>& indices = ws.indices;
+                verts.Clear();
+                indices.Clear();
+                if (!EnsureSpace(verts, 1u + rimCount * 2u) || !EnsureSpace(indices, segs * 3u + (rimCount + 1u) * 6u)) {
                     return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
                                                                StringView("sector mesh allocation failed"), 127u});
                 }
@@ -2915,9 +3302,10 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 AAMode2D resolvedAA = cmd.fillStyle.aaMode;
                 if (useAA) {
                     // Build exposed outer contour in positive target-space winding.
-                    Array<uint32_t> contour(m_allocator);
+                    Array<uint32_t>& contour = ws.contour;
+                    contour.Clear();
                     const uint32_t contourLen = isFullCircle ? rimCount : (1u + rimCount);
-                    if (!contour.Reserve(contourLen)) {
+                    if (!EnsureSpace(contour, contourLen)) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("sector AA contour failed"), 128u});
@@ -2929,7 +3317,7 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                         if (!isFullCircle) (void)contour.TryPushBack(0u);
                         for (uint32_t k = 0u; k < rimCount; ++k) (void)contour.TryPushBack(1u + rimCount - 1u - k);
                     }
-                    if (!TryAppendAAFringeClosedContour(m_allocator, verts, indices, contour.AsSpan(), 1.0)) {
+                    if (!TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, contour.AsSpan(), 1.0)) {
                         if (cmd.fillStyle.aaFallback == AAFallbackPolicy::StrictReject) {
                             const Result<void> err = SetPainterReject(
                                 outReject, GeometryRejectKind::DegenerateTopology, ErrorCode::InvalidState,
@@ -2986,9 +3374,11 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
 
                 // Paired inner/outer vertices preserving UV seam: 2*(segs+1) verts, 6*segs indices (geometry.md §6.1).
                 const uint32_t pairCount = segs + 1u;
-                Array<Vertex2D> verts(m_allocator);
-                Array<uint32_t> indices(m_allocator);
-                if (!verts.Reserve(pairCount * 4u) || !indices.Reserve(segs * 18u + 12u)) {
+                Array<Vertex2D>& verts = ws.verts;
+                Array<uint32_t>& indices = ws.indices;
+                verts.Clear();
+                indices.Clear();
+                if (!EnsureSpace(verts, pairCount * 4u) || !EnsureSpace(indices, segs * 18u + 12u)) {
                     return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
                                                                StringView("ring mesh allocation failed"), 130u});
                 }
@@ -3035,28 +3425,29 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
 
                 AAMode2D resolvedAA = cmd.fillStyle.aaMode;
                 if (useAA) {
-                    // For full circle ring: outer contour expands outward (+1), inner hole contour expands inward (-1)!
-                    // For partial ring arc: single closed loop around outer -> end cap -> inner reversed -> start cap.
                     const size_t savedVerts = verts.Size();
                     const size_t savedIndices = indices.Size();
                     bool aaOk = false;
                     if (isFullCircle) {
-                        Array<uint32_t> outerContour(m_allocator);
-                        Array<uint32_t> innerContour(m_allocator);
-                        if (outerContour.Reserve(segs) && innerContour.Reserve(segs)) {
+                        Array<uint32_t>& outerContour = ws.outerContour;
+                        Array<uint32_t>& innerContour = ws.innerContour;
+                        outerContour.Clear();
+                        innerContour.Clear();
+                        if (EnsureSpace(outerContour, segs) && EnsureSpace(innerContour, segs)) {
                             for (uint32_t k = 0u; k < segs; ++k) {
                                 const uint32_t idx = flipTri ? (segs - 1u - k) : k;
                                 (void)outerContour.TryPushBack(idx * 2u + 1u);
                                 (void)innerContour.TryPushBack(idx * 2u);
                             }
-                            aaOk = TryAppendAAFringeClosedContour(m_allocator, verts, indices, outerContour.AsSpan(),
+                            aaOk = TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, outerContour.AsSpan(),
                                                                   1.0) &&
-                                   TryAppendAAFringeClosedContour(m_allocator, verts, indices, innerContour.AsSpan(),
+                                   TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, innerContour.AsSpan(),
                                                                   -1.0);
                         }
                     } else {
-                        Array<uint32_t> contour(m_allocator);
-                        if (contour.Reserve(pairCount * 2u)) {
+                        Array<uint32_t>& contour = ws.contour;
+                        contour.Clear();
+                        if (EnsureSpace(contour, pairCount * 2u)) {
                             if (!flipTri) {
                                 for (uint32_t k = 0u; k < pairCount; ++k) (void)contour.TryPushBack(k * 2u + 1u);
                                 for (uint32_t k = pairCount; k > 0u; --k) (void)contour.TryPushBack((k - 1u) * 2u);
@@ -3064,7 +3455,7 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                                 for (uint32_t k = pairCount; k > 0u; --k) (void)contour.TryPushBack((k - 1u) * 2u + 1u);
                                 for (uint32_t k = 0u; k < pairCount; ++k) (void)contour.TryPushBack(k * 2u);
                             }
-                            aaOk = TryAppendAAFringeClosedContour(m_allocator, verts, indices, contour.AsSpan(), 1.0);
+                            aaOk = TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, contour.AsSpan(), 1.0);
                         }
                     }
                     if (!aaOk) {
@@ -3089,8 +3480,6 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
             }
 
             case DrawCmdKind::GradientRect: {
-                // Split rectangle along the two end-cap lines t=0 and t=1 along gradient axis so diagonal
-                // triangulation never causes color artifacts across out-of-range regions (geometry.md §5.1).
                 const Vec2 p0 = cmd.centerOrMin;
                 const Vec2 sz = cmd.sizeOrAxisStart;
                 const FixedArray<Vec2, 4> baseRect = {
@@ -3108,10 +3497,10 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 const Vec2 axisUnit(static_cast<float>(dx / axisLen), static_cast<float>(dy / axisLen));
 
                 // 3 regions: (-inf, 0], [0, axisLen], [axisLen, +inf)
-                Array<Vec2> regionBefore(m_allocator);
-                Array<Vec2> regionMidTmp(m_allocator);
-                Array<Vec2> regionMid(m_allocator);
-                Array<Vec2> regionAfter(m_allocator);
+                Array<Vec2>& regionBefore = ws.regionBefore;
+                Array<Vec2>& regionMidTmp = ws.regionMidTmp;
+                Array<Vec2>& regionMid = ws.regionMid;
+                Array<Vec2>& regionAfter = ws.regionAfter;
                 ClipConvexPolygonHalfPlane(m_allocator, baseRect.AsSpan(), axisStart, axisUnit, 0.0, false,
                                            regionBefore);
                 ClipConvexPolygonHalfPlane(m_allocator, baseRect.AsSpan(), axisStart, axisUnit, 0.0, true, regionMidTmp);
@@ -3129,9 +3518,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 for (size_t r = 0u; r < 3u; ++r) {
                     const Span<const Vec2> poly = regions[r];
                     if (poly.Size() < 3u) continue;
-                    // Deduplicate tiny slivers from clipping.
-                    Array<Vec2> cleanPoly(m_allocator);
-                    if (!cleanPoly.Reserve(poly.Size())) {
+                    Array<Vec2>& cleanPoly = ws.cleanPoly;
+                    cleanPoly.Clear();
+                    if (!EnsureSpace(cleanPoly, poly.Size())) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("gradient clip poly alloc failed"),
@@ -3151,9 +3540,11 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                     }
                     if (cleanPoly.Size() < 3u) continue;
 
-                    Array<Vertex2D> verts(m_allocator);
-                    Array<uint32_t> indices(m_allocator);
-                    if (!verts.Reserve(cleanPoly.Size()) || !indices.Reserve((cleanPoly.Size() - 2u) * 3u)) {
+                    Array<Vertex2D>& verts = ws.verts;
+                    Array<uint32_t>& indices = ws.indices;
+                    verts.Clear();
+                    indices.Clear();
+                    if (!EnsureSpace(verts, cleanPoly.Size()) || !EnsureSpace(indices, (cleanPoly.Size() - 2u) * 3u)) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("gradient mesh alloc failed"), 136u});
@@ -3195,8 +3586,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                     const double cy[4] = {ry0 + clampedR[0], ry0 + clampedR[1], ry1 - clampedR[2], ry1 - clampedR[3]};
                     const double startA[4] = {kPiD, 1.5 * kPiD, 0.0, 0.5 * kPiD};
 
-                    Array<Vec2> localPts(m_allocator);
-                    if (!localPts.Reserve(32u)) {
+                    Array<Vec2>& localPts = ws.localPts;
+                    localPts.Clear();
+                    if (!EnsureSpace(localPts, 32u)) {
                         return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                                 "RoundedRectFillAA contour allocation failed", 210u, cmdIdx);
                     }
@@ -3241,11 +3633,11 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                         }
                     }
 
-                    // Transform to target space and deduplicate coincident seam vertices.
                     const uint32_t colPremul = ToPremulWithOpacity(fillStyle.colorRGBA, cmd.ancestorOpacity,
                                                                    fillStyle.premultipliedColor);
-                    Array<Vertex2D> verts(m_allocator);
-                    if (!verts.Reserve(localPts.Size() * 2u)) {
+                    Array<Vertex2D>& verts = ws.verts;
+                    verts.Clear();
+                    if (!EnsureSpace(verts, localPts.Size() * 2u)) {
                         return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                                 "RoundedRectFillAA vertex alloc failed", 213u, cmdIdx);
                     }
@@ -3280,9 +3672,11 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                                                 "RoundedRectFillAA collapsed under singular transform", 215u, cmdIdx);
                     }
 
-                    Array<uint32_t> indices(m_allocator);
-                    Array<uint32_t> contour(m_allocator);
-                    if (!indices.Reserve((n - 2u) * 3u + n * 6u) || !contour.Reserve(n)) {
+                    Array<uint32_t>& indices = ws.indices;
+                    Array<uint32_t>& contour = ws.contour;
+                    indices.Clear();
+                    contour.Clear();
+                    if (!EnsureSpace(indices, (n - 2u) * 3u + n * 6u) || !EnsureSpace(contour, n)) {
                         return SetPainterReject(outReject, GeometryRejectKind::CapacityExceeded, ErrorCode::OutOfMemory,
                                                 "RoundedRectFillAA index alloc failed", 216u, cmdIdx);
                     }
@@ -3296,7 +3690,7 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                     }
 
                     AAMode2D resolvedAA = AAMode2D::Fringe1Px;
-                    if (!TryAppendAAFringeClosedContour(m_allocator, verts, indices, contour.AsSpan(), 1.0, 4.0,
+                    if (!TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, contour.AsSpan(), 1.0, 4.0,
                                                         fringePx)) {
                         if (fillStyle.aaFallback == AAFallbackPolicy::StrictReject) {
                             return SetPainterReject(outReject, GeometryRejectKind::DegenerateTopology,
@@ -3368,9 +3762,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                                                                cmd.fillStyle.premultipliedColor);
 
                 if (strokeW >= minDim - 1e-5) {
-                    // Inner hole collapses completely: emit solid expanded outer rounded rect + outer AA fringe.
-                    Array<Vec2> localPts(m_allocator);
-                    if (!localPts.Reserve(32u)) {
+                    Array<Vec2>& localPts = ws.localPts;
+                    localPts.Clear();
+                    if (!EnsureSpace(localPts, 32u)) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("RoundedRectStrokeAA solid alloc failed"),
@@ -3409,8 +3803,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                         }
                     }
 
-                    Array<Vertex2D> verts(m_allocator);
-                    if (!verts.Reserve(localPts.Size() * 2u)) {
+                    Array<Vertex2D>& verts = ws.verts;
+                    verts.Clear();
+                    if (!EnsureSpace(verts, localPts.Size() * 2u)) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("RoundedRectStrokeAA vert alloc"), 223u});
@@ -3439,9 +3834,11 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                             "RoundedRectStrokeAA collapsed under singular transform", 224u, cmdIdx);
                         return Result<PainterStats>::Failure(err.GetError());
                     }
-                    Array<uint32_t> indices(m_allocator);
-                    Array<uint32_t> contour(m_allocator);
-                    if (!indices.Reserve((n - 2u) * 3u + n * 6u) || !contour.Reserve(n)) {
+                    Array<uint32_t>& indices = ws.indices;
+                    Array<uint32_t>& contour = ws.contour;
+                    indices.Clear();
+                    contour.Clear();
+                    if (!EnsureSpace(indices, (n - 2u) * 3u + n * 6u) || !EnsureSpace(contour, n)) {
                         return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory,
                                                                    StringView("Geometry.Painter"),
                                                                    StringView("RoundedRectStrokeAA idx alloc"), 225u});
@@ -3454,7 +3851,7 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                     for (size_t i = 0u; i < n; ++i) (void)contour.TryPushBack(static_cast<uint32_t>(i));
 
                     AAMode2D resolvedAA = AAMode2D::Fringe1Px;
-                    if (!TryAppendAAFringeClosedContour(m_allocator, verts, indices, contour.AsSpan(), 1.0, 4.0,
+                    if (!TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, contour.AsSpan(), 1.0, 4.0,
                                                         static_cast<double>(cmd.fringeWidthPx))) {
                         if (cmd.fillStyle.aaFallback == AAFallbackPolicy::StrictReject) {
                             const Result<void> err = SetPainterReject(
@@ -3477,9 +3874,11 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 const double sharpInX[4] = {x0 + hw, x1 - hw, x1 - hw, x0 + hw};
                 const double sharpInY[4] = {y0 + hw, y0 + hw, y1 - hw, y1 - hw};
 
-                Array<Vec2> localOuter(m_allocator);
-                Array<Vec2> localInner(m_allocator);
-                if (!localOuter.Reserve(32u) || !localInner.Reserve(32u)) {
+                Array<Vec2>& localOuter = ws.localOuter;
+                Array<Vec2>& localInner = ws.localInner;
+                localOuter.Clear();
+                localInner.Clear();
+                if (!EnsureSpace(localOuter, 32u) || !EnsureSpace(localInner, 32u)) {
                     return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
                                                                StringView("RoundedRectStrokeAA pair alloc failed"),
                                                                227u});
@@ -3529,14 +3928,19 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
 
                 // Deduplicate outer and inner rings into unique target-space vertices while keeping exact pairing.
                 const size_t pairCount = localOuter.Size();
-                Array<Vertex2D> verts(m_allocator);
-                Array<uint32_t> outerContour(m_allocator);
-                Array<uint32_t> innerContour(m_allocator);
-                Array<uint32_t> pairOutIdx(m_allocator);
-                Array<uint32_t> pairInIdx(m_allocator);
-                if (!verts.Reserve(pairCount * 4u) || !outerContour.Reserve(pairCount) ||
-                    !innerContour.Reserve(pairCount) || !pairOutIdx.Reserve(pairCount) ||
-                    !pairInIdx.Reserve(pairCount)) {
+                Array<Vertex2D>& verts = ws.verts;
+                Array<uint32_t>& outerContour = ws.outerContour;
+                Array<uint32_t>& innerContour = ws.innerContour;
+                Array<uint32_t>& pairOutIdx = ws.pairOutIdx;
+                Array<uint32_t>& pairInIdx = ws.pairInIdx;
+                verts.Clear();
+                outerContour.Clear();
+                innerContour.Clear();
+                pairOutIdx.Clear();
+                pairInIdx.Clear();
+                if (!EnsureSpace(verts, pairCount * 4u) || !EnsureSpace(outerContour, pairCount) ||
+                    !EnsureSpace(innerContour, pairCount) || !EnsureSpace(pairOutIdx, pairCount) ||
+                    !EnsureSpace(pairInIdx, pairCount)) {
                     return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
                                                                StringView("RoundedRectStrokeAA ring alloc failed"),
                                                                229u});
@@ -3588,8 +3992,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                     return Result<PainterStats>::Failure(err.GetError());
                 }
 
-                Array<uint32_t> indices(m_allocator);
-                if (!indices.Reserve(pairCount * 6u + (outerContour.Size() + innerContour.Size()) * 6u)) {
+                Array<uint32_t>& indices = ws.indices;
+                indices.Clear();
+                if (!EnsureSpace(indices, pairCount * 6u + (outerContour.Size() + innerContour.Size()) * 6u)) {
                     return Result<PainterStats>::Failure(Error{ErrorCode::OutOfMemory, StringView("Geometry.Painter"),
                                                                StringView("RoundedRectStrokeAA indices alloc failed"),
                                                                232u});
@@ -3642,9 +4047,9 @@ Result<PainterStats> Painter2D::Submit(IGeometryReservationSink& sink, const Geo
                 const size_t savedIndices = indices.Size();
                 const double fringePx = static_cast<double>(cmd.fringeWidthPx);
                 const bool aaOk =
-                    TryAppendAAFringeClosedContour(m_allocator, verts, indices, outerContour.AsSpan(), 1.0, 4.0,
+                    TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, outerContour.AsSpan(), 1.0, 4.0,
                                                    fringePx) &&
-                    TryAppendAAFringeClosedContour(m_allocator, verts, indices, innerContour.AsSpan(), -1.0, 4.0,
+                    TryAppendAAFringeClosedContour(scratchAlloc, verts, indices, innerContour.AsSpan(), -1.0, 4.0,
                                                    fringePx);
                 AAMode2D resolvedAA = AAMode2D::Fringe1Px;
                 if (!aaOk) {
@@ -3729,13 +4134,20 @@ Result<void> GeometryCache2D::Initialize(AllocatorContext allocator, uint32_t ma
     }
     m_entries = std::move(entries);
     m_liveCount = 0u;
+    m_hits = 0u;
+    m_misses = 0u;
+    m_inserts = 0u;
+    m_invalidations = 0u;
     m_initialized = true;
     return Result<void>::Success();
 }
 
 void GeometryCache2D::Clear() noexcept {
     for (size_t i = 0u; i < m_entries.Size(); ++i) {
-        m_entries[i].occupied = false;
+        if (m_entries[i].occupied) {
+            m_entries[i].occupied = false;
+            ++m_invalidations;
+        }
     }
     m_liveCount = 0u;
 }
@@ -3745,6 +4157,7 @@ void GeometryCache2D::InvalidateDeviceGeneration(uint32_t activeDeviceGeneration
         if (m_entries[i].occupied && m_entries[i].key.deviceGeneration != activeDeviceGeneration) {
             m_entries[i].occupied = false;
             if (m_liveCount > 0u) --m_liveCount;
+            ++m_invalidations;
         }
     }
 }
@@ -3754,14 +4167,19 @@ void GeometryCache2D::InvalidateInstanceGeneration(uint32_t recycledInstanceGene
         if (m_entries[i].occupied && m_entries[i].key.instanceGeneration == recycledInstanceGeneration) {
             m_entries[i].occupied = false;
             if (m_liveCount > 0u) --m_liveCount;
+            ++m_invalidations;
         }
     }
 }
 
 const GeometryCache2D::Entry* GeometryCache2D::Find(const GeometryCacheKey& key, uint64_t activeLeaseToken,
                                                     uint32_t activeDeviceGeneration) const noexcept {
-    if (!m_initialized) return nullptr;
+    if (!m_initialized) {
+        ++m_misses;
+        return nullptr;
+    }
     if (activeDeviceGeneration != 0u && key.deviceGeneration != activeDeviceGeneration) {
+        ++m_misses;
         return nullptr;
     }
     const uint64_t h = HashGeometryCacheKey(key);
@@ -3770,9 +4188,11 @@ const GeometryCache2D::Entry* GeometryCache2D::Find(const GeometryCacheKey& key,
         if (!e.occupied || e.keyHash != h) continue;
         if (e.key == key && (activeLeaseToken == 0u || e.targetLeaseToken == activeLeaseToken) &&
             (activeDeviceGeneration == 0u || e.key.deviceGeneration == activeDeviceGeneration)) {
+            ++m_hits;
             return &e;
         }
     }
+    ++m_misses;
     return nullptr;
 }
 
@@ -3789,6 +4209,7 @@ Result<void> GeometryCache2D::Insert(const Entry& entry) noexcept {
     for (size_t i = 0u; i < m_entries.Size(); ++i) {
         if (m_entries[i].occupied && m_entries[i].keyHash == stored.keyHash && m_entries[i].key == stored.key) {
             m_entries[i] = stored;
+            ++m_inserts;
             return Result<void>::Success();
         }
         if (!m_entries[i].occupied && freeIdx == m_entries.Size()) {
@@ -3801,6 +4222,7 @@ Result<void> GeometryCache2D::Insert(const Entry& entry) noexcept {
     }
     m_entries[freeIdx] = stored;
     ++m_liveCount;
+    ++m_inserts;
     return Result<void>::Success();
 }
 
