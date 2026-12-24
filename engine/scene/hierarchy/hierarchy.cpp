@@ -143,6 +143,9 @@ Result<void> Hierarchy::SetParent(EntityHandle child, EntityHandle parent, bool 
         if (!Finite(local)) {
             return scene::Fail(ErrorCode::Overflow, "affine inverse");
         }
+        if (parent.IsValid() && !Finite(Get(parent)->worldMatrix.Compose(local))) {
+            return scene::Fail(ErrorCode::Overflow, "world matrix");
+        }
     }
     Detach(child);
     node.local = local;
