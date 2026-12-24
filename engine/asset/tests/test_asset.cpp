@@ -2089,6 +2089,181 @@ void CategoryResidencyBreakdown(AllocatorContext a) {
     NOVA_CHECK(bInvalid.totalLiveCount == 0u && bInvalid.totalResidentBytes == 0u);
     Pass("ASSET-08");
 }
+
+void TextureEnvelopeAndBudgetSync(AllocatorContext a) {
+    // 1) Single-source-of-truth default envelope limits cover 2048x2048 RGBA8 + 8 B NRG1 header.
+    const Limits def{};
+    NOVA_CHECK(kNrg1HeaderBytes == 8u);
+    NOVA_CHECK(kDefaultMaxTexturePixelBytes == 2048u * 2048u * 4u);
+    NOVA_CHECK(kDefaultMaxAssetBytes == 2048u * 2048u * 4u + 8u);
+    NOVA_CHECK(kDefaultPendingBytes == 2u * kDefaultMaxAssetBytes);
+    NOVA_CHECK(def.maxBytes == kDefaultMaxAssetBytes);
+    NOVA_CHECK(def.pendingBytes == kDefaultPendingBytes);
+    NOVA_CHECK(def.maxDimension == 4096u);
+
+    // 2) Exact 2048x2048 NRG1 subscribe boundary (== maxBytes accepted, +1 B and 2049x2048 rejected).
+    {
+        BudgetAllocator alloc(a);
+        Limits lim{};
+        lim.totalBudgetBytes = UINT64_C(2) * kDefaultMaxAssetBytes;
+        lim.maxPinnedBytes = kDefaultMaxAssetBytes;
+        AssetManager mgr(MakeAllocatorContext(alloc), {9, 33, 61}, {}, lim);
+        NOVA_CHECK(mgr.CurrentLimits().maxBytes == kDefaultMaxAssetBytes);
+        NOVA_CHECK(mgr.CurrentLimits().pendingBytes == kDefaultPendingBytes);
+        NOVA_CHECK(mgr.CurrentLimits().totalBudgetBytes == UINT64_C(2) * kDefaultMaxAssetBytes);
+        NOVA_CHECK(mgr.CurrentLimits().maxPinnedBytes == kDefaultMaxAssetBytes);
+
+        // Exact 2048x2048 NRG1 size (16,777,224 B) is admitted by Subscribe; +1 B and 2049x2048 rejected.
+        auto ok2048 = NOVA_GET(mgr.Load<Texture>({9501, AssetType::Texture}, Content{1u, kDefaultMaxAssetBytes, 0x1234u}));
+        NOVA_CHECK(ok2048.started);
+        NOVA_CHECK(mgr.Cancel(ok2048.subscription));
+
+        const uint64_t allocsBeforeOver = alloc.allocCalls.load();
+        NOVA_CHECK(mgr.Load<Blob>({9502, AssetType::Blob}, Content{1u, kDefaultMaxAssetBytes + 1u, 0x5678u}).Code() ==
+                   ErrorCode::OutOfCapacity);
+        NOVA_CHECK(mgr.Load<Texture>({9503, AssetType::Texture},
+                                     Content{1u, 2049u * 2048u * 4u + kNrg1HeaderBytes, 0x9abcu})
+                       .Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(alloc.allocCalls.load() == allocsBeforeOver && mgr.PendingBytes() == 0u);
+
+#if !defined(__EMSCRIPTEN__)
+        // Full 2048x2048 RGBA8 NRG1 (16,777,224 B) end-to-end Load -> Complete -> Publish -> Pin -> Hot-Reload!
+        Array<uint8_t> nrg2048(a);
+        NOVA_CHECK(nrg2048.Reserve(kDefaultMaxAssetBytes));
+        const uint8_t hdr2048[kNrg1HeaderBytes] = {'N', 'R', 'G', '1', 0x00u, 0x08u, 0x00u, 0x08u};
+        for (uint8_t b : hdr2048) {
+            NOVA_CHECK(nrg2048.TryPushBack(b));
+        }
+        for (uint32_t i = 0u; i < kDefaultMaxTexturePixelBytes; ++i) {
+            NOVA_CHECK(nrg2048.TryPushBack(0u));
+        }
+        nrg2048.Data()[kNrg1HeaderBytes] = 0x5Au;
+        nrg2048.Data()[kDefaultMaxAssetBytes - 1u] = 0xA5u;
+
+        auto req2048 = NOVA_GET(mgr.Load<Texture>({9504, AssetType::Texture}, Spec(1u, nrg2048.AsSpan())));
+        Publish(mgr, req2048.subscription.ticket, nrg2048.AsSpan());
+        NOVA_CHECK(mgr.SetAssetResidencyTier(req2048.handle, AssetResidencyTier::Pinned));
+        auto leaseV1 = NOVA_GET(mgr.Acquire(req2048.handle));
+        NOVA_CHECK(leaseV1.Bytes().Size() == kDefaultMaxAssetBytes && leaseV1.Bytes()[kNrg1HeaderBytes] == 0x5Au &&
+                   leaseV1.Bytes()[kDefaultMaxAssetBytes - 1u] == 0xA5u);
+
+        // Hot-reload 2048x2048 inside default 2x budget (16,777,224 + 16,777,224 == 33,554,448 B).
+        nrg2048.Data()[kNrg1HeaderBytes] = 0x7Bu;
+        auto tx = NOVA_GET(mgr.BeginAssetReload(req2048.handle, nrg2048.AsSpan()));
+        NOVA_CHECK(tx.stagedBytes == kDefaultMaxAssetBytes && mgr.PendingBytes() == kDefaultMaxAssetBytes);
+        NOVA_CHECK(NOVA_GET(mgr.CommitAssetReload(tx)) == 2u);
+        NOVA_CHECK(mgr.PendingBytes() == 0u && mgr.InspectMemory().retiredLeaseBytes == kDefaultMaxAssetBytes);
+        NOVA_CHECK(leaseV1.Bytes()[kNrg1HeaderBytes] == 0x5Au);
+        NOVA_CHECK(NOVA_GET(mgr.Acquire(req2048.handle)).Bytes()[kNrg1HeaderBytes] == 0x7Bu);
+        leaseV1 = {};
+        NOVA_CHECK(mgr.InspectMemory().retiredLeaseBytes == 0u);
+#endif
+    }
+
+    // 3) Exact <cap / ==cap / cap+1 / corrupt NRG1 + dynamic ConfigureBudgets (raise, lower, unlimited, fail-closed).
+    {
+        BudgetAllocator alloc(a);
+        constexpr uint32_t kSmallW = 65u;
+        constexpr uint32_t kSmallH = 64u;
+        constexpr uint32_t kSmallNrgBytes = kSmallW * kSmallH * 4u + kNrg1HeaderBytes; // 16,648 B (> 4097x1 = 16,396 B)
+        Limits lim{};
+        lim.maxBytes = kSmallNrgBytes;
+        lim.pendingBytes = kSmallNrgBytes;
+        lim.totalBudgetBytes = UINT64_C(2) * kSmallNrgBytes;
+        lim.maxPinnedBytes = kSmallNrgBytes;
+        AssetManager mgr(MakeAllocatorContext(alloc), {9, 33, 62}, {}, lim);
+
+        auto makeNrg1 = [&](uint32_t w, uint32_t h, uint8_t fill) -> Array<uint8_t> {
+            Array<uint8_t> buf(a);
+            const size_t pixelBytes = size_t(w) * size_t(h) * 4u;
+            const size_t total = pixelBytes + kNrg1HeaderBytes;
+            NOVA_CHECK(buf.Reserve(total));
+            const uint8_t hdr[kNrg1HeaderBytes] = {
+                'N', 'R', 'G', '1',
+                uint8_t(w & 0xFFu), uint8_t((w >> 8u) & 0xFFu),
+                uint8_t(h & 0xFFu), uint8_t((h >> 8u) & 0xFFu),
+            };
+            for (uint8_t b : hdr) {
+                NOVA_CHECK(buf.TryPushBack(b));
+            }
+            for (size_t i = 0u; i < pixelBytes; ++i) {
+                NOVA_CHECK(buf.TryPushBack(fill));
+            }
+            return buf;
+        };
+
+        auto texA = makeNrg1(kSmallW, kSmallH, 0x11u);
+        auto texB = makeNrg1(kSmallW, kSmallH, 0x22u);
+        auto texC = makeNrg1(kSmallW, kSmallH, 0x33u);
+
+        // Exact == maxBytes accepted & pinned.
+        auto hA = NOVA_GET(mgr.Load<Texture>({9510, AssetType::Texture}, Spec(1u, texA.AsSpan())));
+        Publish(mgr, hA.subscription.ticket, texA.AsSpan());
+        NOVA_CHECK(mgr.SetAssetResidencyTier(hA.handle, AssetResidencyTier::Pinned));
+
+        // Corrupt NRG1 (oversized dimension 4097x1) rejected cleanly without disturbing hA.
+        auto overDim = makeNrg1(4097u, 1u, 0xEEu);
+        auto hBadDim = NOVA_GET(mgr.Load<Texture>({9511, AssetType::Texture}, Spec(1u, overDim.AsSpan())));
+        NOVA_CHECK(mgr.Complete(hBadDim.subscription.ticket, overDim.AsSpan()).Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(mgr.PendingBytes() == 0u && NOVA_GET(mgr.Acquire(hA.handle)).Bytes()[kNrg1HeaderBytes] == 0x11u);
+
+        // Exact cap + 1 B rejected fail-closed with 0 allocs.
+        const uint64_t callsBeforeCapPlus1 = alloc.allocCalls.load();
+        NOVA_CHECK(mgr.Load<Blob>({9512, AssetType::Blob}, Content{1u, kSmallNrgBytes + 1u, 1u}).Code() ==
+                   ErrorCode::OutOfCapacity);
+        NOVA_CHECK(alloc.allocCalls.load() == callsBeforeCapPlus1);
+
+        // Load hB (reaches exact 2 * kSmallNrgBytes total budget); hC is rejected until budget is raised.
+        auto hB = NOVA_GET(mgr.Load<Texture>({9513, AssetType::Texture}, Spec(1u, texB.AsSpan())));
+        Publish(mgr, hB.subscription.ticket, texB.AsSpan());
+        NOVA_CHECK(mgr.SetAssetResidencyTier(hB.handle, AssetResidencyTier::Pinned).Code() == ErrorCode::OutOfCapacity);
+        auto hCFail = NOVA_GET(mgr.Load<Texture>({9514, AssetType::Texture}, Spec(1u, texC.AsSpan())));
+        NOVA_CHECK(mgr.Complete(hCFail.subscription.ticket, texC.AsSpan()).Code() == ErrorCode::OutOfCapacity);
+
+        // ConfigureBudgets fail-closed checks (0 allocs, limits unchanged on error).
+        const uint64_t callsBeforeCfg = alloc.allocCalls.load();
+        NOVA_CHECK(mgr.ConfigureBudgets(kSmallNrgBytes, kSmallNrgBytes).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(mgr.ConfigureBudgets(UINT64_C(4) * kSmallNrgBytes, kSmallNrgBytes - 1u).Code() ==
+                   ErrorCode::OutOfCapacity);
+        NOVA_CHECK(mgr.ConfigureBudgets(UINT64_C(2) * kSmallNrgBytes, UINT64_C(3) * kSmallNrgBytes).Code() ==
+                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(alloc.allocCalls.load() == callsBeforeCfg);
+        NOVA_CHECK(mgr.QueryResidencyBreakdown().totalBudgetBytes == UINT64_C(2) * kSmallNrgBytes);
+        NOVA_CHECK(mgr.QueryResidencyBreakdown().maxPinnedBytes == kSmallNrgBytes);
+
+        // Raise budget to 4x total / 2x pinned -> hB pin AND hC load both succeed!
+        NOVA_CHECK(mgr.ConfigureBudgets(UINT64_C(4) * kSmallNrgBytes, UINT64_C(2) * kSmallNrgBytes));
+        NOVA_CHECK(alloc.allocCalls.load() == callsBeforeCfg);
+        NOVA_CHECK(mgr.QueryResidencyBreakdown().totalBudgetBytes == UINT64_C(4) * kSmallNrgBytes);
+        NOVA_CHECK(mgr.QueryResidencyBreakdown().maxPinnedBytes == UINT64_C(2) * kSmallNrgBytes);
+        NOVA_CHECK(mgr.SetAssetResidencyTier(hB.handle, AssetResidencyTier::Pinned));
+        auto hCOk = NOVA_GET(mgr.Load<Texture>({9514, AssetType::Texture}, Spec(1u, texC.AsSpan())));
+        Publish(mgr, hCOk.subscription.ticket, texC.AsSpan());
+        NOVA_CHECK(mgr.QueryResidencyBreakdown().totalResidentBytes == UINT64_C(3) * kSmallNrgBytes);
+
+        // Unlimited (0, 0) allows pinning hC and loading more while single-asset maxBytes still holds.
+        NOVA_CHECK(mgr.ConfigureBudgets(0u, 0u));
+        NOVA_CHECK(mgr.SetAssetResidencyTier(hCOk.handle, AssetResidencyTier::Pinned));
+        NOVA_CHECK(mgr.Load<Blob>({9515, AssetType::Blob}, Content{1u, kSmallNrgBytes + 1u, 1u}).Code() ==
+                   ErrorCode::OutOfCapacity);
+
+        // Lowering budget to exact current usage succeeds and blocks next load; lowering below pending fails closed.
+        NOVA_CHECK(mgr.ConfigureBudgets(UINT64_C(3) * kSmallNrgBytes, UINT64_C(3) * kSmallNrgBytes));
+        auto hDFail = NOVA_GET(mgr.Load<Texture>({9516, AssetType::Texture}, Spec(1u, texA.AsSpan())));
+        NOVA_CHECK(mgr.Complete(hDFail.subscription.ticket, texA.AsSpan()).Code() == ErrorCode::OutOfCapacity);
+
+        // Lowering pendingBytes below active m_pending fails closed.
+        NOVA_CHECK(mgr.ConfigureBudgets(UINT64_C(5) * kSmallNrgBytes, UINT64_C(3) * kSmallNrgBytes));
+        auto txOpen = NOVA_GET(mgr.BeginAssetReload(hA.handle, texB.AsSpan()));
+        NOVA_CHECK(mgr.ConfigureBudgets(UINT64_C(5) * kSmallNrgBytes, UINT64_C(3) * kSmallNrgBytes, 0u,
+                                        kSmallNrgBytes - 1u)
+                       .Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(mgr.RollbackAssetReload(txOpen));
+        NOVA_CHECK(mgr.PendingBytes() == 0u);
+    }
+    printf("ASSET_ENVELOPE_BUDGET maxBytes=%u pendingBytes=%u sync=1 leaks=0\n", kDefaultMaxAssetBytes,
+           kDefaultPendingBytes);
+}
 } // namespace
 int main() {
     HeapAllocator heap;
@@ -2107,6 +2282,7 @@ int main() {
     ResidencyTiers(a);
     TransactionalHotReload(a);
     CategoryResidencyBreakdown(a);
+    TextureEnvelopeAndBudgetSync(a);
     NOVA_CHECK(!heap.ActiveCount() && !heap.ActiveBytes() && !heap.InvalidDeallocationCount() &&
                !heap.CrossContextDeallocationCount());
     printf("NOVA_ASSET_TESTS groups=%u checks=%u leaks=0\n", groups, checks);

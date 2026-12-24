@@ -1,11 +1,32 @@
 #include <stdio.h>
+#include <string.h>
 
+#include "accounting/host_memory_trim.hpp"
 #include "backends/null/null_device.hpp"
 #include "catalog_texture_fixture.hpp"
 #include "memory/allocator.hpp"
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
 #include "runtime_app.hpp"
 #include "script_world_api.hpp"
+
+#include "../../asset/asset_manager.hpp"
+
+namespace nova::runtime2d {
+[[nodiscard]] MemoryTrimResult TrimRuntime2DHostMemory(Runtime2DApp& app, uint64_t targetBytes = UINT64_MAX) noexcept;
+[[nodiscard]] asset::AssetManager::ResidencyBreakdown QueryRuntime2DAssetResidencyBreakdown(
+    const Runtime2DApp& app) noexcept;
+[[nodiscard]] Result<void> ConfigureRuntime2DAssetBudget(Runtime2DApp& app, uint64_t totalBudgetBytes,
+                                                         uint64_t maxPinnedBytes) noexcept;
+[[nodiscard]] Result<void> SetRuntime2DProjectTextureResidencyTier(Runtime2DApp& app, uint64_t assetId,
+                                                                   asset::AssetResidencyTier tier) noexcept;
+[[nodiscard]] Result<asset::ReadLease> AcquireRuntime2DProjectTextureLease(Runtime2DApp& app,
+                                                                           uint64_t assetId) noexcept;
+[[nodiscard]] Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(
+    Runtime2DApp& app, uint64_t assetId, uint32_t width, uint32_t height, Span<const uint8_t> rgbaPixels,
+    bool premultiplied = false) noexcept;
+[[nodiscard]] Result<asset::AssetVersion> CommitRuntime2DProjectTextureReload(
+    Runtime2DApp& app, const asset::ReloadTransaction& tx) noexcept;
+} // namespace nova::runtime2d
 
 namespace {
 using namespace nova;
@@ -451,6 +472,262 @@ bool Exercise(AllocatorContext alloc, UploadFault& fault, NullDevice& gpu, NullD
     return true;
 }
 
+bool FillByteArray(Array<uint8_t>& out, size_t count, uint8_t value) noexcept {
+    out.Clear();
+    if (!out.Reserve(count)) return false;
+    for (size_t i = 0u; i < count; ++i) {
+        if (!out.TryPushBack(value)) return false;
+    }
+    return true;
+}
+
+bool BuildSizedSingleTextureCatalog(uint64_t guid, uint16_t width, uint16_t height,
+                                    uint32_t variant, uint64_t version, Array<uint8_t>& outCat,
+                                    Array<uint8_t>& outPayload) noexcept {
+    outCat.Clear();
+    outPayload.Clear();
+    const uint64_t pixelBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
+    const uint64_t recordSize64 = pixelBytes + asset::kNrg1HeaderBytes;
+    if (width == 0u || height == 0u || recordSize64 > UINT32_MAX) return false;
+    const uint32_t recordSize = static_cast<uint32_t>(recordSize64);
+    if (!outCat.Reserve(32u + 84u) || !outPayload.Reserve(recordSize)) return false;
+    const uint8_t hdr[asset::kNrg1HeaderBytes] = {
+        'N', 'R', 'G', '1',
+        static_cast<uint8_t>(width & 0xFFu),
+        static_cast<uint8_t>((width >> 8u) & 0xFFu),
+        static_cast<uint8_t>(height & 0xFFu),
+        static_cast<uint8_t>((height >> 8u) & 0xFFu),
+    };
+    for (uint8_t b : hdr) {
+        if (!outPayload.TryPushBack(b)) return false;
+    }
+    for (uint64_t i = 0u; i < pixelBytes; ++i) {
+        if (!outPayload.TryPushBack(0x3Cu)) return false;
+    }
+
+    const auto digest = nova::runtime2d::presentation::ComputeSha256(outPayload.AsSpan());
+    test_catalog::WriteLe32(outCat, nova::runtime2d::presentation::kNpacMagic);
+    test_catalog::WriteLe16(outCat, nova::runtime2d::presentation::kNpacMajorV1);
+    test_catalog::WriteLe16(outCat, nova::runtime2d::presentation::kNpacMinorV1);
+    test_catalog::WriteLe32(outCat, 0u);
+    test_catalog::WriteLe32(outCat, 1u);
+    test_catalog::WriteLe32(outCat, 0u);
+    test_catalog::WriteLe32(outCat, 1u);
+    test_catalog::WriteLe64(outCat, 0u);
+    test_catalog::WriteLe64(outCat, guid);
+    test_catalog::WriteLe32(outCat, variant);
+    test_catalog::WriteLe16(
+        outCat, static_cast<uint16_t>(nova::runtime2d::presentation::PresentationAssetKind::Nrg1Texture));
+    test_catalog::WriteLe16(outCat, 1u);
+    test_catalog::WriteLe64(outCat, version);
+    test_catalog::WriteLe64(outCat, 0u);
+    test_catalog::WriteLe32(outCat, recordSize);
+    test_catalog::WriteLe32(outCat, 0u);
+    test_catalog::WriteLe32(outCat, 0u);
+    test_catalog::WriteLe32(outCat, 0u);
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        if (!outCat.TryPushBack(digest.bytes[j])) return false;
+    }
+    test_catalog::WriteLe32(outCat, 0u);
+    return outCat.Size() == 32u + 84u && outPayload.Size() == recordSize;
+}
+
+uint64_t QueryRenderDomainActiveBytes(const Runtime2DApp& app) noexcept {
+    TrackedMemorySnapshot snap{};
+    if (!app.CopyMemorySnapshot(snap) || snap.domainCount <= 2u) {
+        return UINT64_MAX;
+    }
+    return snap.domains[2].activeBytes;
+}
+
+bool TextureBudgetAnd2048Acceptance(AllocatorContext alloc) noexcept {
+    DeviceDesc desc{};
+    desc.backend = BackendType::Null;
+    desc.uploadRingBytes = 64u * 1024u * 1024u;
+    auto gpuRes = NullDevice::Create(alloc, desc);
+    CHECK(gpuRes.IsOk());
+    auto& gpu = *gpuRes.Value();
+
+    Host host;
+    Runtime2DApp app;
+    ProjectConfig cfg{};
+    cfg.allocator = alloc;
+    cfg.device = &gpu;
+    cfg.scriptHost = &host;
+    cfg.gameId = StringView("core03_budget");
+    cfg.initialSceneName = StringView("arena");
+    cfg.initialLocale = StringView("en-US");
+    cfg.enableUi = false;
+    cfg.headless = false;
+    cfg.workerThreadCount = 0u;
+    cfg.simulationMode = SimulationMode::ScriptDriven;
+    cfg.simulationModeExplicit = true;
+    cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+    cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+    OK(app.Initialize(cfg));
+
+    constexpr uint64_t kTex2048 = 91001u;
+    constexpr uint64_t kTexOversize = 91002u;
+    constexpr uint64_t kTexSmall = 91003u;
+    constexpr uint32_t kDim2048 = 2048u;
+    constexpr uint64_t kPixels2048 = static_cast<uint64_t>(kDim2048) * static_cast<uint64_t>(kDim2048) * 4u;
+    constexpr uint64_t kNrg2048 = kPixels2048 + asset::kNrg1HeaderBytes;
+
+    // 1) Default budget accepts valid 2048x2048 RGBA8 (16,777,224 B NRG1), pinning, and transactional hot-reload.
+    Array<uint8_t> px2048(alloc);
+    CHECK(FillByteArray(px2048, static_cast<size_t>(kPixels2048), 0x42u));
+    OK(app.RegisterProjectTextureRGBA8(kTex2048, kDim2048, kDim2048, px2048.AsSpan(), false));
+    OK(gpu.WaitIdle());
+    const auto tex2048HandleV1 = app.Renderer()->ResolveProjectTexture(kTex2048);
+    CHECK(tex2048HandleV1.IsValid());
+    auto lease2048V1 = AcquireRuntime2DProjectTextureLease(app, kTex2048);
+    OK(lease2048V1);
+    CHECK(lease2048V1.Value().Bytes().Size() == kNrg2048);
+    CHECK(lease2048V1.Value().Bytes()[asset::kNrg1HeaderBytes] == 0x42u);
+    OK(SetRuntime2DProjectTextureResidencyTier(app, kTex2048, asset::AssetResidencyTier::Pinned));
+
+    // Hot-reload 2048x2048 inside default 2x budget while holding v1 lease -> commits cleanly, v1 retired & freed.
+    memset(px2048.Data(), 0x79, px2048.Size());
+    auto reloadTx = BeginRuntime2DProjectTextureReload(app, kTex2048, kDim2048, kDim2048, px2048.AsSpan(), false);
+    OK(reloadTx);
+    auto reloadVer = CommitRuntime2DProjectTextureReload(app, reloadTx.Value());
+    OK(reloadVer);
+    OK(gpu.WaitIdle());
+    CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == kNrg2048);
+    CHECK(lease2048V1.Value().Bytes()[asset::kNrg1HeaderBytes] == 0x42u);
+    lease2048V1.Value() = asset::ReadLease{};
+    CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == 0u);
+    auto lease2048V2 = AcquireRuntime2DProjectTextureLease(app, kTex2048);
+    OK(lease2048V2);
+    CHECK(lease2048V2.Value().Bytes()[asset::kNrg1HeaderBytes] == 0x79u);
+    lease2048V2.Value() = asset::ReadLease{};
+
+    // Trim idle scratch before verifying zero scratch drift on over-budget / oversized rejections!
+    (void)TrimRuntime2DHostMemory(app, UINT64_MAX);
+    const auto tex2048HandleV2 = app.Renderer()->ResolveProjectTexture(kTex2048);
+    CHECK(tex2048HandleV2.IsValid() && tex2048HandleV2 != tex2048HandleV1);
+
+    // 2) Oversized 2049x2048 (16,785,416 B > 16,777,224 B) is rejected fail-closed with 0 render2d scratch drift,
+    //    preserving prior 2048x2048 texture & ledger, and next valid op succeeds.
+    Array<uint8_t> pxOversize(alloc);
+    CHECK(FillByteArray(pxOversize, 2049u * 2048u * 4u, 0xAAu));
+
+    const auto bdBeforeOver = QueryRuntime2DAssetResidencyBreakdown(app);
+    const uint64_t renderBeforeOver = QueryRenderDomainActiveBytes(app);
+    CHECK(renderBeforeOver != UINT64_MAX);
+    CHECK(app.RegisterProjectTextureRGBA8(kTexOversize, 2049u, 2048u, pxOversize.AsSpan(), false).Code() ==
+          ErrorCode::OutOfCapacity);
+    CHECK(BeginRuntime2DProjectTextureReload(app, kTex2048, 2049u, 2048u, pxOversize.AsSpan(), false).Code() ==
+          ErrorCode::OutOfCapacity);
+    const auto bdAfterOver = QueryRuntime2DAssetResidencyBreakdown(app);
+    const uint64_t renderAfterOver = QueryRenderDomainActiveBytes(app);
+    CHECK(renderAfterOver == renderBeforeOver);
+    CHECK(bdAfterOver.totalResidentBytes == bdBeforeOver.totalResidentBytes);
+    CHECK(bdAfterOver.pendingStagingBytes == 0u);
+    CHECK(app.Renderer()->ResolveProjectTexture(kTex2048) == tex2048HandleV2);
+    CHECK(!app.Renderer()->ResolveProjectTexture(kTexOversize).IsValid());
+
+    // Oversized catalog NRG1 (2049x2048) is rejected cleanly with rollback; valid 2048x2048 catalog mounts cleanly.
+    {
+        Array<uint8_t> catBytes(alloc);
+        Array<uint8_t> catPayload(alloc);
+        CHECK(BuildSizedSingleTextureCatalog(91010u, 2049u, 2048u, 0u, 1u, catBytes, catPayload));
+        CHECK(MountRuntimePresentationCatalog(app, catBytes.AsSpan(), catPayload.AsSpan()).Code() ==
+              ErrorCode::OutOfCapacity);
+        CHECK(!app.Renderer()->ResolveProjectTexture(91010u).IsValid());
+        CHECK(app.Renderer()->ResolveProjectTexture(kTex2048) == tex2048HandleV2);
+
+        CHECK(BuildSizedSingleTextureCatalog(91011u, 2048u, 2048u, 0u, 1u, catBytes, catPayload));
+        OK(MountRuntimePresentationCatalog(app, catBytes.AsSpan(), catPayload.AsSpan()));
+        OK(gpu.WaitIdle());
+        CHECK(app.Renderer()->ResolveProjectTexture(91011u).IsValid());
+        PresentationAutoMountRequest empty{};
+        empty.explicitEmptyCatalog = true;
+        OK(app.AutoMountPresentationPackage(empty));
+        OK(gpu.WaitIdle());
+        CHECK(!app.Renderer()->ResolveProjectTexture(91011u).IsValid());
+    }
+    pxOversize.Reset();
+
+    // Next valid operation after rejection succeeds cleanly.
+    Array<uint8_t> pxSmall(alloc);
+    CHECK(FillByteArray(pxSmall, 32u * 32u * 4u, 0x55u));
+    OK(app.RegisterProjectTextureRGBA8(kTexSmall, 32u, 32u, pxSmall.AsSpan(), false));
+    OK(gpu.WaitIdle());
+    CHECK(app.Renderer()->ResolveProjectTexture(kTexSmall).IsValid());
+
+    // Clear 2048^2 and small textures before testing dynamic ConfigureRuntime2DAssetBudget raise/lower/unlimited.
+    OK(app.UnregisterProjectTexture(kTex2048));
+    OK(app.UnregisterProjectTexture(kTexSmall));
+    (void)TrimRuntime2DHostMemory(app, UINT64_MAX);
+    OK(gpu.WaitIdle());
+    px2048.Reset();
+
+    // 3) ConfigureRuntime2DAssetBudget raise (64 MiB / 32 MiB), unlimited (0, 0), and lower enforcement!
+    constexpr uint64_t kBudget64M = UINT64_C(64) * 1024u * 1024u;
+    constexpr uint64_t kPinned32M = UINT64_C(32) * 1024u * 1024u;
+    OK(ConfigureRuntime2DAssetBudget(app, kBudget64M, kPinned32M));
+    const auto raisedBd = QueryRuntime2DAssetResidencyBreakdown(app);
+    CHECK(raisedBd.totalBudgetBytes == kBudget64M && raisedBd.maxPinnedBytes == kPinned32M);
+
+    // 3 x 12 MiB textures (1024x3072 = 12,582,920 B NRG1 each; 3x = 37,748,760 B <= 64 MiB) MUST succeed!
+    Array<uint8_t> px12M(alloc);
+    CHECK(FillByteArray(px12M, 1024u * 3072u * 4u, 0x24u));
+    OK(app.RegisterProjectTextureRGBA8(92001u, 1024u, 3072u, px12M.AsSpan(), false));
+    OK(gpu.WaitIdle());
+    OK(app.RegisterProjectTextureRGBA8(92002u, 1024u, 3072u, px12M.AsSpan(), false));
+    OK(gpu.WaitIdle());
+    OK(app.RegisterProjectTextureRGBA8(92003u, 1024u, 3072u, px12M.AsSpan(), false));
+    OK(gpu.WaitIdle());
+    CHECK(QueryRuntime2DAssetResidencyBreakdown(app).totalResidentBytes >= UINT64_C(3) * (1024u * 3072u * 4u + 8u));
+
+    // Pinning 2 x 12 MiB (25,165,840 B <= 32 MiB) MUST succeed; 3rd pin (37.7 MiB > 32 MiB) fails closed!
+    OK(SetRuntime2DProjectTextureResidencyTier(app, 92001u, asset::AssetResidencyTier::Pinned));
+    OK(SetRuntime2DProjectTextureResidencyTier(app, 92002u, asset::AssetResidencyTier::Pinned));
+    CHECK(SetRuntime2DProjectTextureResidencyTier(app, 92003u, asset::AssetResidencyTier::Pinned).Code() ==
+          ErrorCode::OutOfCapacity);
+
+    // Lowering below current residency or current pinned fails closed with limits untouched.
+    CHECK(ConfigureRuntime2DAssetBudget(app, UINT64_C(16) * 1024u * 1024u, kPinned32M).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(ConfigureRuntime2DAssetBudget(app, UINT64_C(20) * 1024u * 1024u, UINT64_C(16) * 1024u * 1024u).Code() ==
+          ErrorCode::OutOfCapacity);
+    CHECK(ConfigureRuntime2DAssetBudget(app, kBudget64M, UINT64_C(16) * 1024u * 1024u).Code() ==
+          ErrorCode::OutOfCapacity);
+    CHECK(QueryRuntime2DAssetResidencyBreakdown(app).totalBudgetBytes == kBudget64M);
+
+    // Lowering to resident + 2 MiB rejects a 4 MiB (1024x1024) texture with 0 scratch drift, then small succeeds.
+    (void)TrimRuntime2DHostMemory(app, UINT64_MAX);
+    // Keep only pinned 92001 & 92002 (25.1 MiB); tighten budget to resident + 2 MiB.
+    const auto tightBase = QueryRuntime2DAssetResidencyBreakdown(app);
+    OK(ConfigureRuntime2DAssetBudget(app, tightBase.totalResidentBytes + UINT64_C(2) * 1024u * 1024u,
+                                     tightBase.totalTierPinnedBytes + UINT64_C(1) * 1024u * 1024u));
+    Array<uint8_t> px4M(alloc);
+    CHECK(FillByteArray(px4M, 1024u * 1024u * 4u, 0x66u));
+    const uint64_t renderBeforeTight = QueryRenderDomainActiveBytes(app);
+    CHECK(app.RegisterProjectTextureRGBA8(92004u, 1024u, 1024u, px4M.AsSpan(), false).Code() ==
+          ErrorCode::OutOfCapacity);
+    CHECK(QueryRenderDomainActiveBytes(app) == renderBeforeTight);
+    // Next valid small texture fits in the 2 MiB headroom and succeeds!
+    OK(app.RegisterProjectTextureRGBA8(92005u, 32u, 32u, pxSmall.AsSpan(), false));
+    OK(gpu.WaitIdle());
+
+    // Unlimited (0, 0) allows loading 4 MiB texture and pinning it!
+    OK(ConfigureRuntime2DAssetBudget(app, 0u, 0u));
+    OK(app.RegisterProjectTextureRGBA8(92004u, 1024u, 1024u, px4M.AsSpan(), false));
+    OK(gpu.WaitIdle());
+    OK(SetRuntime2DProjectTextureResidencyTier(app, 92004u, asset::AssetResidencyTier::Pinned));
+
+    px4M.Reset();
+    px12M.Reset();
+    pxSmall.Reset();
+    app.Shutdown();
+    OK(gpu.WaitIdle());
+    CHECK(gpu.Stats().liveResources == 0u);
+    puts("CORE03_BUDGET 2048x2048_ok=1 oversize_rejected=1 budget_sync=1 zero_scratch_drift=1 leaks=0");
+    return true;
+}
+
 bool Run(AllocatorContext alloc) noexcept {
     UploadFault fault{alloc};
     DeviceDesc desc{};
@@ -458,7 +735,8 @@ bool Run(AllocatorContext alloc) noexcept {
     auto gpu = NullDevice::Create(alloc, desc);
     auto replacement = NullDevice::Create(alloc, desc);
     CHECK(gpu && replacement);
-    return Exercise(fault.Context(), fault, *gpu.Value(), *replacement.Value());
+    if (!Exercise(fault.Context(), fault, *gpu.Value(), *replacement.Value())) return false;
+    return TextureBudgetAnd2048Acceptance(alloc);
 }
 } // namespace
 

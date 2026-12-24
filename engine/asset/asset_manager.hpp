@@ -142,10 +142,16 @@ private:
     Shared<Payload> m_payload;
 };
 
+static constexpr uint32_t kNrg1HeaderBytes = 8u;
+static constexpr uint32_t kDefaultMaxTextureDimension = 4096u;
+static constexpr uint32_t kDefaultMaxTexturePixelBytes = 2048u * 2048u * 4u;
+static constexpr uint32_t kDefaultMaxAssetBytes = kDefaultMaxTexturePixelBytes + kNrg1HeaderBytes;
+static constexpr uint32_t kDefaultPendingBytes = 2u * kDefaultMaxAssetBytes;
+
 struct Limits {
-    uint32_t maxBytes = 16 * 1024 * 1024;
-    uint32_t pendingBytes = 32 * 1024 * 1024;
-    uint32_t maxDimension = 4096;
+    uint32_t maxBytes = kDefaultMaxAssetBytes;
+    uint32_t pendingBytes = kDefaultPendingBytes;
+    uint32_t maxDimension = kDefaultMaxTextureDimension;
     // Optional total CPU residency budget (live + retired leases + staged bytes; 0 = unlimited).
     uint64_t totalBudgetBytes = 0;
     // Optional cap on Pinned-tier bytes (0 = bounded by totalBudgetBytes if set, else unlimited).
@@ -318,6 +324,12 @@ public:
     [[nodiscard]] MemoryBreakdown InspectMemory();
     [[nodiscard]] ResidencyBreakdown QueryResidencyBreakdown();
     [[nodiscard]] uint32_t PendingBytes();
+    // Atomically updates residency, pinned, single-asset, and staging byte caps under m_lock.
+    // Fail-closed with zero heap allocations: passing maxBytes == 0 or pendingBytes == 0
+    // preserves the current limit for that field.
+    [[nodiscard]] Result<void> ConfigureBudgets(uint64_t totalBudgetBytes, uint64_t maxPinnedBytes,
+                                                uint32_t maxBytes = 0u, uint32_t pendingBytes = 0u);
+    [[nodiscard]] Limits CurrentLimits();
 
 private:
     friend class Hydration;

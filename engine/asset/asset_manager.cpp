@@ -87,13 +87,13 @@ bool HasMagic4(Span<const uint8_t> data, const char magic[4]) noexcept {
 }
 
 bool IsValidNrg1(Span<const uint8_t> data, uint32_t limit) noexcept {
-    if (data.Size() < 8u || memcmp(data.Data(), "NRG1", 4u) != 0) {
+    if (data.Size() < kNrg1HeaderBytes || memcmp(data.Data(), "NRG1", 4u) != 0) {
         return false;
     }
     const uint32_t w = ReadU16Le(data.Data() + 4u);
     const uint32_t h = ReadU16Le(data.Data() + 6u);
     return w > 0u && h > 0u && w <= limit && h <= limit &&
-           uint64_t(w) * uint64_t(h) * 4u + 8u == uint64_t(data.Size());
+           uint64_t(w) * uint64_t(h) * 4u + kNrg1HeaderBytes == uint64_t(data.Size());
 }
 
 bool IsValidFontMagic(Span<const uint8_t> data) noexcept {
@@ -786,7 +786,7 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
             Stop(*s, ErrorCode::IncompatibleContent, retiredCandidate);
             return Bad(ErrorCode::IncompatibleContent, "candidate rejected");
         }
-        if (expected.size > m_limits.pendingBytes - m_pending) {
+        if (m_pending > m_limits.pendingBytes || expected.size > m_limits.pendingBytes - m_pending) {
             Stop(*s, ErrorCode::OutOfCapacity, retiredCandidate);
             return Bad(ErrorCode::OutOfCapacity, "candidate rejected");
         }
@@ -1054,7 +1054,7 @@ Result<ReloadTransaction> AssetManager::BeginReloadSlot(uint32_t index, uint32_t
             }
             targetVersion = nextVersion;
         }
-        if (newSize > m_limits.pendingBytes - m_pending) {
+        if (m_pending > m_limits.pendingBytes || newSize > m_limits.pendingBytes - m_pending) {
             return Bad(ErrorCode::OutOfCapacity, "staging budget exceeded");
         }
         if (m_limits.totalBudgetBytes > 0u) {
@@ -1276,6 +1276,49 @@ void AssetManager::Touch(Table& table, uint32_t index) {
 uint32_t AssetManager::PendingBytes() {
     Guard guard(m_lock);
     return m_pending;
+}
+
+Result<void> AssetManager::ConfigureBudgets(uint64_t totalBudgetBytes, uint64_t maxPinnedBytes, uint32_t maxBytes,
+                                            uint32_t pendingBytes) {
+    Guard guard(m_lock);
+    if (!m_storage) {
+        return Bad(ErrorCode::InvalidState, "registry unavailable");
+    }
+    if (totalBudgetBytes > 0u && maxPinnedBytes > totalBudgetBytes) {
+        return Bad(ErrorCode::InvalidArgument, "maxPinnedBytes exceeds totalBudgetBytes");
+    }
+    const uint32_t nextMaxBytes = maxBytes != 0u ? maxBytes : m_limits.maxBytes;
+    const uint32_t nextPendingBytes = pendingBytes != 0u ? pendingBytes : m_limits.pendingBytes;
+    if (m_pending > nextPendingBytes) {
+        return Bad(ErrorCode::OutOfCapacity, "pending staging exceeds requested cap");
+    }
+    const Table& table = *m_storage;
+    const uint64_t retiredNow = table.retiredBytes->load(std::memory_order_relaxed);
+    const uint64_t used = table.totalResidentBytes + retiredNow + m_pending;
+    if (totalBudgetBytes > 0u && used > totalBudgetBytes) {
+        return Bad(ErrorCode::OutOfCapacity, "current residency exceeds requested budget");
+    }
+    uint64_t nextEffectivePinned = UINT64_MAX;
+    if (maxPinnedBytes > 0u && totalBudgetBytes > 0u) {
+        nextEffectivePinned = maxPinnedBytes < totalBudgetBytes ? maxPinnedBytes : totalBudgetBytes;
+    } else if (maxPinnedBytes > 0u) {
+        nextEffectivePinned = maxPinnedBytes;
+    } else if (totalBudgetBytes > 0u) {
+        nextEffectivePinned = totalBudgetBytes;
+    }
+    if (table.totalTierPinnedBytes > nextEffectivePinned) {
+        return Bad(ErrorCode::OutOfCapacity, "current pinned residency exceeds requested cap");
+    }
+    m_limits.totalBudgetBytes = totalBudgetBytes;
+    m_limits.maxPinnedBytes = maxPinnedBytes;
+    m_limits.maxBytes = nextMaxBytes;
+    m_limits.pendingBytes = nextPendingBytes;
+    return {};
+}
+
+Limits AssetManager::CurrentLimits() {
+    Guard guard(m_lock);
+    return m_limits;
 }
 
 AssetManager::ReclaimStats AssetManager::LastReclaimStats() {

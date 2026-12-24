@@ -1,11 +1,8 @@
 # CORE-03 证据记录：纹理限制与预算（C12-01 / PRD-002, PRD-004）
 
-> 依据 [核心验收矩阵 CORE-03](../../docs/engineering/CORE_ACCEPTANCE.md#core-03)、[核心研发台账](../../specs/core-work.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [证据模板](../../docs/templates/EVIDENCE.md)。  
-> **总评（Baseline `bc8b5af`）**：**失败（核心缺陷已实跑复现） / 源码写入阻塞（SOURCE-WRITE BLOCKED）**。  
-> **阻塞持有人（2026-12-21 Legacy `Review` 预约，未修改任何仓内源码或测试）**：
-> - `high20-assets`：`C12-1220-assets`（持有 `engine/asset/asset_manager.cpp`、`engine/asset/asset_manager.hpp`、`engine/asset/tests/test_asset.cpp`、`tests/check02_asset_evict/test_check02_asset_evict.cpp`）
-> - `high20-lead`：`C22-1220-catalog`（持有 `engine/runtime_2d/runtime_project_textures.cpp`、`engine/runtime_2d/presentation/assembly/presentation_assembly.cpp`、`engine/runtime_2d/tests/test_catalog_texture_transaction.cpp`）
-> - `high20-lead`：`C26-1221-link-columns`（持有 `tests/asset_stress/verify.py` 等 24 个验证脚本）
+> 依据 [核心验收矩阵 CORE-03](../../docs/engineering/CORE_ACCEPTANCE.md#core-03)、[核心研发台账](../../specs/core-work.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [证据模板](../../docs/templates/EVIDENCE.md)。
+> **当前总评（R18 修复，基线 `6275853`）**：**核心资产层与 Runtime2D 预算/限制统一已修复并实跑通过（NullDevice + Emscripten WASM Release/UBSan/ASan + MSVC x64 Release）**；`DEF-01`（`AssetManager` + `Runtime2D` 侧）、`DEF-02`、`DEF-04` 与 `DEF-05`（`runtime_project_textures.cpp:949` 告警）已全部关闭并补齐自动化回归。`DEF-03`（RHI 默认 4 MiB 上传环 / `renderer_2d.cpp` 分块上传）、`DEF-05`（`pipeline.py` 4096×4096 逐行滤镜字节）与真机 GPU 后端属本切片写入范围外后续跟踪项，诚实保留未关闭。
+> **历史初测记录（Baseline `bc8b5af`）**：保留如下初测复现与阻塞取证，未删改原记录。
 
 ---
 
@@ -164,7 +161,39 @@
 
 ### 独立复核记录
 
-- **复核人**：待 `@rev-core-p0` 填写
+- **复核人**：待 `@rev-r18-a` 填写
 - **日期**：待填写
 - **复现命令 / 运行号**：待填写
 - **分项意见、分歧与未覆盖范围**：待填写
+
+---
+
+## R18 修复与复测记录（基线 `6275853`，`R18-CORE03-ASSETS`）
+
+### 1. 源码修改清单（严格零 STL / 零 ABI 破坏）
+
+| 文件 | 修改摘要 | 对应缺陷 |
+| --- | --- | --- |
+| [asset_manager.hpp](../../engine/asset/asset_manager.hpp) | 新增单一事实源常量 `kNrg1HeaderBytes = 8u`、`kDefaultMaxTextureDimension = 4096u`、`kDefaultMaxTexturePixelBytes = 2048u * 2048u * 4u`（`16,777,216 B`）、`kDefaultMaxAssetBytes = 16,777,224 B`、`kDefaultPendingBytes = 33,554,448 B`；将 `Limits` 默认成员初始化统一对齐为 `kDefaultMaxAssetBytes` / `kDefaultPendingBytes` / `kDefaultMaxTextureDimension`（`sizeof(Limits) == 32`、布局与 ABI 零变化）；新增线程安全零分配 `ConfigureBudgets(...)` 与 `CurrentLimits()`。 | DEF-01, DEF-02 |
+| [asset_manager.cpp](../../engine/asset/asset_manager.cpp) | `IsValidNrg1` 引用 `kNrg1HeaderBytes`；`Complete` 与 `BeginReloadSlot` 防御 `m_pending > m_limits.pendingBytes` 下溢；实现 `AssetManager::ConfigureBudgets`（锁内校 `maxPinnedBytes <= totalBudgetBytes`、`m_pending <= nextPendingBytes`、`totalResidentBytes + retiredBytes + m_pending <= totalBudgetBytes`、`totalTierPinnedBytes <= nextEffectivePinned`，失败 `OutOfCapacity`/`InvalidArgument` 且零修改，成功原子更新 `m_limits`）与 `AssetManager::CurrentLimits`。 | DEF-01, DEF-02 |
+| [runtime_project_textures.cpp](../../engine/runtime_2d/runtime_project_textures.cpp) | 默认总预算与 Pin 上限按 `asset::kDefaultMaxAssetBytes` 统一为 `33,554,448 B`（2× `2048²` NRG1，支持单张 `2048²` 热换共存）与 `16,777,224 B`（1× `2048²` NRG1）；`CreateRuntimeAssetMemoryState` 复用 `asset::kDefaultMaxAssetBytes` / `kDefaultPendingBytes`；移除外层镜像字段 `configuredTotalBudgetBytes` / `configuredMaxPinnedBytes`，`ConfigureRuntime2DAssetBudget` 直接委托 `AssetManager::ConfigureBudgets`，`QueryRuntime2DAssetResidencyBreakdown` 直接返回底层真值；在 `RegisterProjectTextureRGBA8`、`BeginRuntime2DProjectTextureReload`、`TrackRuntimeInitialProjectTexture` 与 `PublishTypedAssetWithTier` 中于 `PackRgba8ToNrg1` 前预检 `CheckAssetLimitsFailClosed`，且所有失败路径经 `ResetScratchIfGrown` 回收扩容暂存；`ProjectTextureTransaction::PrepareCatalog` 同步校验 `wire.Size() <= asset::kDefaultMaxAssetBytes`；删除 `L949` 未使用变量 `isExistingTracked` 修复 Emscripten `-Werror,-Wunused-but-set-variable`。 | DEF-01, DEF-02, DEF-04, DEF-05（告警） |
+| [test_asset.cpp](../../engine/asset/tests/test_asset.cpp) | 新增 `TextureEnvelopeAndBudgetSync` 回归：验证默认 `Limits{}` 封装常量、`2048×2048` NRG1（`16,777,224 B`）接纳（原生端到端 `Load/Complete/Publish/Pin/BeginAssetReload/CommitAssetReload` + WASM 订阅与缩小上限等价全链）、`cap + 1 B`（`16,777,225 B`）与 `2049×2048`（`16,785,416 B`）零分配拒载、`4097×1` 超维拒载、`ConfigureBudgets` 提额/降额/不限量 `(0, 0)`/失败回滚（零分配、零泄漏）。 | 回归覆盖 |
+| [test_catalog_texture_transaction.cpp](../../engine/runtime_2d/tests/test_catalog_texture_transaction.cpp) | 新增 `TextureBudgetAnd2048Acceptance` 回归（`64 MiB` 上传环 `NullDevice`）：验证默认预算下 `2048×2048` RGBA8 注册、Pin 与热换成功且旧租约退役归零；`2049×2048` 注册/热换/Catalog 均以 `OutOfCapacity` 拒载且 `render2d` 域活跃字节零偏移（`renderDelta == 0`）、旧纹理与账本不变、后续 `32×32` 合法操作成功；`ConfigureRuntime2DAssetBudget(64 MiB, 32 MiB)` 实载 3×`12 MiB` 与 Pin 2×`12 MiB`、`(0, 0)` 不限量放行第 4 张、降额拦截 `4 MiB` 且零暂存偏移、退出 `liveResources == 0` 且零堆泄漏。 | 回归覆盖 |
+
+### 2. 修复后实跑验证矩阵（2026-12-24，仓外目录 `D:\nova-tmp\r18-core03-assets`，验收后已清理）
+
+| 运行号 | 工具链与构建档 | 实际命令 | 退出码 | 实测结果 |
+| --- | --- | --- | :---: | --- |
+| `RUN-R18-ASSET-WASM` | Emscripten `3.1.41-git`（`C:\nv41sdk\env.ps1`）WASM Release + 零 STL 扫描 + `llvm-nm` | `python -B engine/asset/verify.py --output D:\nova-tmp\r18-core03-assets\asset` | `0` | **PASS**：`ASSET_ENVELOPE_BUDGET maxBytes=16777224 pendingBytes=33554448 sync=1 leaks=0`；`NOVA_ASSET_TESTS groups=15 checks=162785 leaks=0`；`NOVA_ASSET_PURITY ok`；`PASS headers=6 targets=2 abi=wasm32 symbols_clean=1`。 |
+| `RUN-R18-STRESS-WASM` | Emscripten `3.1.41-git` WASM Release / UBSan / ASan + Baker DAG | `python -B tests/asset_stress/verify.py --output D:\nova-tmp\r18-core03-assets\asset_stress` | `0` | **PASS**：UBSan/ASan 自检 `LIVE`；3 档一致 `checks=165470 fp=5ba6e8c6c26ffba1 leaks=0`；5× 重复指纹一致；Baker `web_webgl2` 4A..4D 增量==冷烘 SHA-256 匹配（`7cbc5dd3ce931041..`）；5 种环路精确报错；`ALL PASS`。 |
+| `RUN-R18-C02-WASM` | Emscripten `3.1.41-git` WASM Release / UBSan / ASan（4,096 槽 LRU + 峰值门禁） | `python -B tests/check02_asset_evict/verify.py --output D:\nova-tmp\r18-core03-assets\c02` | `0` | **PASS**：UBSan/ASan 自检 `LIVE`；3 档一致 `checks=679500 digest=aa528d8e2d0d9c44 sync_delta=0B race_overshoot=0B wasted_allocs=0`；Release `full4096_p50=816.10us p95=1218.20us max=1419.60us`；5× 重复一致；`CHECK02_VERIFY_PASS`。 |
+| `RUN-R18-EM-RPT` | Emscripten `3.1.41-git` `-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions -DNOVA_RUNTIME2D_HAS_UI=0` | `emcmake cmake -S engine/runtime_2d -B D:\nova-tmp\r18-core03-assets\em_rt2d -G Ninja -DCMAKE_BUILD_TYPE=Release -DNOVA_STRICT_WARNINGS=ON -DNOVA_RUNTIME_2D_ENABLE_UI=OFF -DNOVA_BUILD_RUNTIME_2D_TESTS=OFF; cmake --build ... --target CMakeFiles/nova_runtime_2d.dir/runtime_project_textures.cpp.o --verbose` | `0` | **PASS（0 warnings）**：`runtime_project_textures.cpp.o` 在 `-Wall -Wextra -Werror -DNOVA_RUNTIME2D_HAS_UI=0` 下零告警编过。 |
+| `RUN-R18-MSVC-ASSET` | MSVC `19.44.35229.0` VS 17 2022 x64 Release（`-DNOVA_STRICT_WARNINGS=ON`） | `cmake -S engine/asset -B D:\nova-tmp\r18-core03-assets\msvc_asset -G "Visual Studio 17 2022" -A x64 -DNOVA_STRICT_WARNINGS=ON; cmake --build ... --config Release --target nova_asset_tests nova_asset_purity_probe; nova_asset_tests.exe; nova_asset_purity_probe.exe` | `0` | **PASS**：`ASSET_ENVELOPE_BUDGET maxBytes=16777224 pendingBytes=33554448 sync=1 leaks=0`；`NOVA_ASSET_TESTS groups=15 checks=16940055 leaks=0`（含原生完整 `2048×2048` 16 MiB+8 B 加载/Pin/热换）；`NOVA_ASSET_PURITY ok`。 |
+| `RUN-R18-MSVC-RT2D` | MSVC `19.44.35229.0` VS 17 2022 x64 Release（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_STRICT_WARNINGS=ON`） | `cmake -S engine/runtime_2d -B D:\nova-tmp\r18-core03-assets\msvc_rt2d -G "Visual Studio 17 2022" -A x64 -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_STRICT_WARNINGS=ON; cmake --build ... --config Release --target nova_catalog_texture_transaction_tests nova_runtime_2d_tests nova_wave_integration_tests; ...` | `0` | **PASS**：`nova_catalog_texture_transaction_tests` 输出 `CORE03_BUDGET 2048x2048_ok=1 oversize_rejected=1 budget_sync=1 zero_scratch_drift=1 leaks=0` 与 `PASS ... zero leaks`；`nova_runtime_2d_tests` 输出 `PASS: engine/runtime_2d test suite (0 failures)`；`nova_wave_integration_tests` 输出 `NOVA_WAVE8_INTEGRATION_TESTS PASS checks=12940 failures=0 leaks=0`。 |
+| `RUN-R18-DOCS` | Python `3.14.6` | `python -B scripts/check_docs.py` | `0` | **PASS**：`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`。 |
+
+### 3. 范围外遗留项（诚实标注）
+
+1. **`DEF-03`（默认 RHI `4 MiB` 上传环与项目纹理 GPU 显存计数）**：`engine/rendering/rhi/device/rhi_types.hpp` 与 `engine/runtime_2d/renderer_2d.cpp` 不在本切片写入白名单内。当前运行时加载 `> 4 MiB`（含 `2048×2048`）纹理要求宿主配置 `DeviceDesc::uploadRingBytes >= 16 MiB`（测试使用 `64 MiB`），待后续 `renderer_2d.cpp` 补齐分块上传与项目纹理 GPU 字节计数。
+2. **`DEF-05`（构建器 `pipeline.py`）**：`tools/project_builder/nova_builder/pipeline.py` 不在本切片写入白名单内，其 `_PNG_MAX_INFLATED_BYTES` 对 `4096×4096` 逐行滤镜字节偏移及与运行时 `2048²` 单图上限的同步对齐归构建器切片跟进。
+3. **跨端硬件 GPU 后端**：本次验证基于 `NullDevice` + Emscripten WASM（Node.js）与 MSVC x64 Release，未运行 Windows D3D12 / Chrome WebGL2 / Android GLES3 & Vulkan / iOS Metal 真机 GPU，结果不外推。

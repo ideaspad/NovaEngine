@@ -105,8 +105,9 @@ private:
 };
 
 constexpr size_t kMaxRuntimeAssetMemorySlots = 64u;
-constexpr uint64_t kDefaultAssetTotalBudgetBytes = UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
-constexpr uint64_t kDefaultAssetMaxPinnedBytes = UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024);
+constexpr uint64_t kDefaultAssetTotalBudgetBytes =
+    UINT64_C(2) * static_cast<uint64_t>(asset::kDefaultMaxAssetBytes);
+constexpr uint64_t kDefaultAssetMaxPinnedBytes = static_cast<uint64_t>(asset::kDefaultMaxAssetBytes);
 
 struct DomainHookSlot {
     const void* owner = nullptr;
@@ -353,8 +354,6 @@ struct RuntimeAssetMemoryState {
     HostMemoryTrimCoordinator trimCoordinator{};
 
     Unique<asset::AssetManager> assetManager;
-    uint64_t configuredTotalBudgetBytes = kDefaultAssetTotalBudgetBytes;
-    uint64_t configuredMaxPinnedBytes = kDefaultAssetMaxPinnedBytes;
     uint64_t nextAssetVersion = 0u;
     uint32_t inFlightReloadCount = 0u;
 
@@ -410,16 +409,21 @@ struct RuntimeAssetMemoryState {
         return nullptr;
     }
 
-    [[nodiscard]] uint64_t EffectiveTotalBudget() const noexcept { return configuredTotalBudgetBytes; }
+    [[nodiscard]] uint64_t EffectiveTotalBudget() const noexcept {
+        return assetManager ? assetManager->CurrentLimits().totalBudgetBytes : 0u;
+    }
     [[nodiscard]] uint64_t EffectivePinnedCap() const noexcept {
-        if (configuredMaxPinnedBytes > 0u && configuredTotalBudgetBytes > 0u) {
-            return configuredMaxPinnedBytes < configuredTotalBudgetBytes ? configuredMaxPinnedBytes
-                                                                         : configuredTotalBudgetBytes;
+        if (!assetManager) {
+            return 0u;
         }
-        if (configuredMaxPinnedBytes > 0u) {
-            return configuredMaxPinnedBytes;
+        const asset::Limits lim = assetManager->CurrentLimits();
+        if (lim.maxPinnedBytes > 0u && lim.totalBudgetBytes > 0u) {
+            return lim.maxPinnedBytes < lim.totalBudgetBytes ? lim.maxPinnedBytes : lim.totalBudgetBytes;
         }
-        return configuredTotalBudgetBytes;
+        if (lim.maxPinnedBytes > 0u) {
+            return lim.maxPinnedBytes;
+        }
+        return lim.totalBudgetBytes;
     }
 };
 
@@ -473,21 +477,32 @@ RuntimeAssetMemorySlot g_runtimeAssetMemorySlots[kMaxRuntimeAssetMemorySlots]{};
     return nullptr;
 }
 
+void ResetScratchIfGrown(Array<uint8_t>& scratch, size_t prevCap) noexcept {
+    if (scratch.Capacity() > prevCap) {
+        scratch.Reset();
+    } else {
+        scratch.Clear();
+    }
+}
+
 [[nodiscard]] bool PackRgba8ToNrg1(Array<uint8_t>& scratch, uint32_t width, uint32_t height,
                                    Span<const uint8_t> rgbaPixels) noexcept {
-    if (width == 0u || height == 0u || width > 4096u || height > 4096u || rgbaPixels.Data() == nullptr) {
+    if (width == 0u || height == 0u || width > asset::kDefaultMaxTextureDimension ||
+        height > asset::kDefaultMaxTextureDimension || rgbaPixels.Data() == nullptr) {
         return false;
     }
     const uint64_t pixelBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
     if (rgbaPixels.Size() != pixelBytes) {
         return false;
     }
-    const size_t totalBytes = static_cast<size_t>(pixelBytes + 8u);
+    const size_t prevCap = scratch.Capacity();
+    const size_t totalBytes = static_cast<size_t>(pixelBytes + asset::kNrg1HeaderBytes);
     scratch.Clear();
     if (!scratch.Reserve(totalBytes)) {
+        ResetScratchIfGrown(scratch, prevCap);
         return false;
     }
-    const uint8_t header[8] = {
+    const uint8_t header[asset::kNrg1HeaderBytes] = {
         'N', 'R', 'G', '1',
         static_cast<uint8_t>(width & 0xFFu),
         static_cast<uint8_t>((width >> 8u) & 0xFFu),
@@ -496,17 +511,33 @@ RuntimeAssetMemorySlot g_runtimeAssetMemorySlots[kMaxRuntimeAssetMemorySlots]{};
     };
     for (uint8_t b : header) {
         if (!scratch.TryPushBack(b)) {
-            scratch.Clear();
+            ResetScratchIfGrown(scratch, prevCap);
             return false;
         }
     }
     for (size_t i = 0u; i < rgbaPixels.Size(); ++i) {
         if (!scratch.TryPushBack(rgbaPixels.Data()[i])) {
-            scratch.Clear();
+            ResetScratchIfGrown(scratch, prevCap);
             return false;
         }
     }
     return true;
+}
+
+[[nodiscard]] Error CheckAssetLimitsFailClosed(const RuntimeAssetMemoryState& state, uint64_t incomingBytes) noexcept {
+    if (!state.assetManager) {
+        return Error{};
+    }
+    const asset::Limits lim = state.assetManager->CurrentLimits();
+    if (incomingBytes > static_cast<uint64_t>(lim.maxBytes)) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "Runtime2D asset exceeds single-asset byte limit", 41u);
+    }
+    const uint64_t pendingNow = static_cast<uint64_t>(state.assetManager->PendingBytes());
+    if (pendingNow > static_cast<uint64_t>(lim.pendingBytes) ||
+        incomingBytes > static_cast<uint64_t>(lim.pendingBytes) - pendingNow) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "Runtime2D asset exceeds staging byte limit", 41u);
+    }
+    return Error{};
 }
 
 [[nodiscard]] Error CheckTotalBudgetFailClosed(const RuntimeAssetMemoryState& state, uint64_t incomingBytes) noexcept {
@@ -565,6 +596,10 @@ RuntimeAssetMemorySlot g_runtimeAssetMemorySlots[kMaxRuntimeAssetMemorySlots]{};
     if (key.guid == 0u || payloadBytes.Data() == nullptr || payloadBytes.IsEmpty() ||
         payloadBytes.Size() > UINT32_MAX) {
         return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid Runtime2D asset payload", 41u);
+    }
+    const Error limitErr = CheckAssetLimitsFailClosed(state, static_cast<uint64_t>(payloadBytes.Size()));
+    if (!limitErr.IsOk()) {
+        return limitErr;
     }
     const Error totalBudgetErr = CheckTotalBudgetFailClosed(state, static_cast<uint64_t>(payloadBytes.Size()));
     if (!totalBudgetErr.IsOk()) {
@@ -822,7 +857,10 @@ Result<void> ProjectTextureTransaction::PrepareCatalog(const asset::Presentation
         if (rec.kind != asset::CatalogKind::TextureNrg1) continue;
         auto wire = catalog.SlicePayload(static_cast<uint32_t>(i), payload, &diagnostic);
         if (wire.IsErr()) return wire.GetError();
-        auto nrg = asset::Nrg1TextureView::Parse(wire.Value(), 4096u, &diagnostic);
+        if (wire.Value().Size() > asset::kDefaultMaxAssetBytes) {
+            return MakeRuntimeError(ErrorCode::OutOfCapacity, "catalog texture exceeds asset byte limit");
+        }
+        auto nrg = asset::Nrg1TextureView::Parse(wire.Value(), asset::kDefaultMaxTextureDimension, &diagnostic);
         if (nrg.IsErr()) return nrg.GetError();
         step = Stage(rec.guid, rec.variant, rec.contentVersion, nrg.Value().Width(), nrg.Value().Height(),
                      nrg.Value().Pixels(), false);
@@ -938,7 +976,8 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
 
     RuntimeAssetMemoryState* memState = LookupAssetMemoryState(m_impl);
     const bool trackable = memState != nullptr && memState->assetManager && assetId != 0u && width > 0u &&
-                           height > 0u && width <= 4096u && height <= 4096u && rgbaPixels.Data() != nullptr &&
+                           height > 0u && width <= asset::kDefaultMaxTextureDimension &&
+                           height <= asset::kDefaultMaxTextureDimension && rgbaPixels.Data() != nullptr &&
                            rgbaPixels.Size() == static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
 
     bool hasStagedReload = false;
@@ -946,14 +985,18 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
     bool hasPendingLoad = false;
     asset::Subscription pendingSub{};
     asset::AssetHandle<asset::Texture> pendingHandle{};
-    bool isExistingTracked = false;
+    const size_t prevScratchCap = trackable ? memState->nrg1PackScratch.Capacity() : 0u;
 
     if (trackable) {
         const asset::AssetKey key{assetId, asset::AssetType::Texture, 0u};
         const auto existingTier = memState->assetManager->GetAssetResidencyTier(key);
         const bool slotKnown = existingTier.IsOk();
 
-        const uint64_t incomingBytes = static_cast<uint64_t>(rgbaPixels.Size()) + 8u;
+        const uint64_t incomingBytes = static_cast<uint64_t>(rgbaPixels.Size()) + asset::kNrg1HeaderBytes;
+        const Error limitErr = CheckAssetLimitsFailClosed(*memState, incomingBytes);
+        if (!limitErr.IsOk()) {
+            return limitErr;
+        }
         const Error budgetErr = CheckTotalBudgetFailClosed(*memState, incomingBytes);
         if (!budgetErr.IsOk()) {
             return budgetErr;
@@ -974,8 +1017,8 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
             if (reloadRes.IsOk()) {
                 stagedReloadTx = reloadRes.Value();
                 hasStagedReload = true;
-                isExistingTracked = true;
             } else if (reloadRes.Code() != ErrorCode::InvalidState) {
+                ResetScratchIfGrown(memState->nrg1PackScratch, prevScratchCap);
                 if (reloadRes.Code() == ErrorCode::OutOfMemory) {
                     RequestAssetTrim(rgbaPixels.Size());
                 }
@@ -990,6 +1033,7 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
             };
             auto req = memState->assetManager->Load<asset::Texture>(key, content);
             if (req.IsErr()) {
+                ResetScratchIfGrown(memState->nrg1PackScratch, prevScratchCap);
                 if (req.Code() == ErrorCode::OutOfMemory) {
                     RequestAssetTrim(rgbaPixels.Size());
                 }
@@ -1000,6 +1044,7 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
                 pendingSub = req.Value().subscription;
                 auto comp = memState->assetManager->Complete(pendingSub.ticket, nrg1Bytes);
                 if (comp.IsErr()) {
+                    ResetScratchIfGrown(memState->nrg1PackScratch, prevScratchCap);
                     if (comp.Code() == ErrorCode::OutOfMemory) {
                         RequestAssetTrim(rgbaPixels.Size());
                     }
@@ -1025,6 +1070,9 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
         } else if (hasPendingLoad) {
             (void)memState->assetManager->Cancel(pendingSub);
         }
+        if (trackable) {
+            ResetScratchIfGrown(memState->nrg1PackScratch, prevScratchCap);
+        }
         if (result.Code() == ErrorCode::OutOfMemory) RequestAssetTrim(rgbaPixels.Size());
         return result;
     }
@@ -1034,6 +1082,7 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
             auto commitRes = memState->assetManager->CommitAssetReload(stagedReloadTx);
             if (commitRes.IsErr()) {
                 (void)memState->assetManager->RollbackAssetReload(stagedReloadTx);
+                ResetScratchIfGrown(memState->nrg1PackScratch, prevScratchCap);
                 return commitRes.GetError();
             }
             if (commitRes.Value() > memState->nextAssetVersion) {
@@ -1055,6 +1104,7 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
                 auto pub = memState->assetManager->Publish(pendingSub.ticket);
                 if (pub.IsErr()) {
                     (void)memState->assetManager->Cancel(pendingSub);
+                    ResetScratchIfGrown(memState->nrg1PackScratch, prevScratchCap);
                     return pub.GetError();
                 }
             }
@@ -1214,11 +1264,11 @@ Result<void> CreateRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept {
     state->stagedReloads = Array<StagedProjectTextureReload>(impl.renderAllocator);
 
     asset::Limits limits{};
-    limits.maxBytes = 16u * 1024u * 1024u;
-    limits.pendingBytes = 16u * 1024u * 1024u;
-    limits.maxDimension = 4096u;
-    limits.totalBudgetBytes = state->configuredTotalBudgetBytes;
-    limits.maxPinnedBytes = state->configuredMaxPinnedBytes;
+    limits.maxBytes = asset::kDefaultMaxAssetBytes;
+    limits.pendingBytes = asset::kDefaultPendingBytes;
+    limits.maxDimension = asset::kDefaultMaxTextureDimension;
+    limits.totalBudgetBytes = kDefaultAssetTotalBudgetBytes;
+    limits.maxPinnedBytes = kDefaultAssetMaxPinnedBytes;
     const asset::Domain assetDomain{
         impl.runtimeSessionId != 0u ? impl.runtimeSessionId : 1u,
         1u,
@@ -1400,6 +1450,21 @@ Result<void> TrackRuntimeInitialProjectTexture(Runtime2DAppImpl& impl, uint64_t 
     if (state == nullptr || !state->assetManager) {
         return Result<void>::Success();
     }
+    if (assetId == 0u || width == 0u || height == 0u || width > asset::kDefaultMaxTextureDimension ||
+        height > asset::kDefaultMaxTextureDimension || rgbaPixels.Data() == nullptr ||
+        rgbaPixels.Size() != static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid initial project texture RGBA8 payload", 41u);
+    }
+    const uint64_t incomingBytes = static_cast<uint64_t>(rgbaPixels.Size()) + asset::kNrg1HeaderBytes;
+    const Error limitErr = CheckAssetLimitsFailClosed(*state, incomingBytes);
+    if (!limitErr.IsOk()) {
+        return limitErr;
+    }
+    const Error budgetErr = CheckTotalBudgetFailClosed(*state, incomingBytes);
+    if (!budgetErr.IsOk()) {
+        return budgetErr;
+    }
+    const size_t prevScratchCap = state->nrg1PackScratch.Capacity();
     if (!PackRgba8ToNrg1(state->nrg1PackScratch, width, height, rgbaPixels)) {
         return MakeRuntimeError(ErrorCode::OutOfMemory, "initial project texture NRG1 staging OOM", 41u);
     }
@@ -1408,9 +1473,14 @@ Result<void> TrackRuntimeInitialProjectTexture(Runtime2DAppImpl& impl, uint64_t 
     Result<void> pub = PublishTypedAssetWithTier(*state, asset::AssetKey{assetId, asset::AssetType::Texture, 0u},
                                                  nrg1Bytes, asset::AssetResidencyTier::HighPriority, &handle);
     if (pub.IsErr()) {
+        ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
         return pub;
     }
-    return UpsertTrackedTexture(*state, assetId, handle, asset::AssetResidencyTier::HighPriority);
+    Result<void> upserted = UpsertTrackedTexture(*state, assetId, handle, asset::AssetResidencyTier::HighPriority);
+    if (upserted.IsErr()) {
+        ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
+    }
+    return upserted;
 }
 
 } // namespace internal
@@ -1430,10 +1500,7 @@ asset::AssetManager::ResidencyBreakdown QueryRuntime2DAssetResidencyBreakdown(co
     if (state == nullptr || !state->assetManager) {
         return asset::AssetManager::ResidencyBreakdown{};
     }
-    asset::AssetManager::ResidencyBreakdown bd = state->assetManager->QueryResidencyBreakdown();
-    bd.totalBudgetBytes = state->configuredTotalBudgetBytes;
-    bd.maxPinnedBytes = state->configuredMaxPinnedBytes;
-    return bd;
+    return state->assetManager->QueryResidencyBreakdown();
 }
 
 bool QueryRuntime2DMemoryResidencyReport(const Runtime2DApp& app, MemoryDomainResidencyReport& outReport) noexcept {
@@ -1465,24 +1532,7 @@ Result<void> ConfigureRuntime2DAssetBudget(Runtime2DApp& app, uint64_t totalBudg
     if (state == nullptr || !state->assetManager) {
         return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 41u);
     }
-    if (totalBudgetBytes > 0u && maxPinnedBytes > totalBudgetBytes) {
-        return MakeRuntimeError(ErrorCode::InvalidArgument, "maxPinnedBytes exceeds totalBudgetBytes", 41u);
-    }
-    const auto bd = state->assetManager->QueryResidencyBreakdown();
-    const uint64_t used = bd.totalResidentBytes + bd.retiredLeaseBytes + bd.pendingStagingBytes;
-    if (totalBudgetBytes > 0u && used > totalBudgetBytes) {
-        return MakeRuntimeError(ErrorCode::OutOfCapacity, "current asset residency exceeds requested budget", 41u);
-    }
-    const uint64_t effectivePinned =
-        (maxPinnedBytes > 0u && totalBudgetBytes > 0u)
-            ? (maxPinnedBytes < totalBudgetBytes ? maxPinnedBytes : totalBudgetBytes)
-            : (maxPinnedBytes > 0u ? maxPinnedBytes : totalBudgetBytes);
-    if (effectivePinned > 0u && bd.totalTierPinnedBytes > effectivePinned) {
-        return MakeRuntimeError(ErrorCode::OutOfCapacity, "current pinned residency exceeds requested cap", 41u);
-    }
-    state->configuredTotalBudgetBytes = totalBudgetBytes;
-    state->configuredMaxPinnedBytes = maxPinnedBytes;
-    return Result<void>::Success();
+    return state->assetManager->ConfigureBudgets(totalBudgetBytes, maxPinnedBytes);
 }
 
 Result<void> SetRuntime2DProjectTextureResidencyTier(Runtime2DApp& app, uint64_t assetId,
@@ -1556,8 +1606,8 @@ Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(Runtime2DApp
     if (page && (width != page->width || height != page->height)) {
         return MakeRuntimeError(ErrorCode::InvalidArgument, "reload changes project atlas dimensions", 41u);
     }
-    if (assetId == 0u || width == 0u || height == 0u || width > 4096u || height > 4096u ||
-        rgbaPixels.Data() == nullptr ||
+    if (assetId == 0u || width == 0u || height == 0u || width > asset::kDefaultMaxTextureDimension ||
+        height > asset::kDefaultMaxTextureDimension || rgbaPixels.Data() == nullptr ||
         rgbaPixels.Size() != static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u) {
         return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid reload texture RGBA8 payload", 41u);
     }
@@ -1568,7 +1618,11 @@ Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(Runtime2DApp
         return curTier.GetError();
     }
 
-    const uint64_t incomingBytes = static_cast<uint64_t>(rgbaPixels.Size()) + 8u;
+    const uint64_t incomingBytes = static_cast<uint64_t>(rgbaPixels.Size()) + asset::kNrg1HeaderBytes;
+    const Error limitErr = CheckAssetLimitsFailClosed(*state, incomingBytes);
+    if (!limitErr.IsOk()) {
+        return limitErr;
+    }
     const Error totalBudgetErr = CheckTotalBudgetFailClosed(*state, incomingBytes);
     if (!totalBudgetErr.IsOk()) {
         return totalBudgetErr;
@@ -1580,6 +1634,7 @@ Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(Runtime2DApp
         }
     }
 
+    const size_t prevScratchCap = state->nrg1PackScratch.Capacity();
     if (!PackRgba8ToNrg1(state->nrg1PackScratch, width, height, rgbaPixels)) {
         return MakeRuntimeError(ErrorCode::OutOfMemory, "reload NRG1 staging OOM", 41u);
     }
@@ -1595,15 +1650,18 @@ Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(Runtime2DApp
     }
     if (slot == nullptr) {
         if (state->stagedReloads.Size() >= RuntimeAssetMemoryState::kMaxStagedReloads) {
+            ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
             return MakeRuntimeError(ErrorCode::OutOfCapacity, "too many concurrent staged texture reloads", 41u);
         }
         if (state->stagedReloads.Size() == state->stagedReloads.Capacity()) {
             const size_t nextCap = state->stagedReloads.Capacity() > 0u ? state->stagedReloads.Capacity() * 2u : 4u;
             if (!state->stagedReloads.Reserve(nextCap)) {
+                ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
                 return MakeRuntimeError(ErrorCode::OutOfMemory, "staged reload table reserve failed", 41u);
             }
         }
         if (!state->stagedReloads.TryEmplaceBack(impl.renderAllocator)) {
+            ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
             return MakeRuntimeError(ErrorCode::OutOfMemory, "staged reload table emplace failed", 41u);
         }
         slot = &state->stagedReloads.Data()[state->stagedReloads.Size() - 1u];
@@ -1611,11 +1669,13 @@ Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(Runtime2DApp
 
     slot->rgbaPixels.Clear();
     if (!slot->rgbaPixels.Reserve(rgbaPixels.Size())) {
+        ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
         return MakeRuntimeError(ErrorCode::OutOfMemory, "staged reload pixel copy OOM", 41u);
     }
     for (size_t i = 0u; i < rgbaPixels.Size(); ++i) {
         if (!slot->rgbaPixels.TryPushBack(rgbaPixels.Data()[i])) {
             slot->rgbaPixels.Reset();
+            ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
             return MakeRuntimeError(ErrorCode::OutOfMemory, "staged reload pixel copy OOM", 41u);
         }
     }
@@ -1623,6 +1683,7 @@ Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(Runtime2DApp
     auto reloadRes = state->assetManager->BeginAssetReload(key, nrg1Bytes);
     if (reloadRes.IsErr()) {
         slot->rgbaPixels.Reset();
+        ResetScratchIfGrown(state->nrg1PackScratch, prevScratchCap);
         return reloadRes.GetError();
     }
 
