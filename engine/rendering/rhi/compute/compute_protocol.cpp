@@ -53,6 +53,48 @@ static_assert(sizeof(kComputeOpSpecs) / sizeof(kComputeOpSpecs[0]) ==
     return aOff < bEnd && bOff < aEnd;
 }
 
+[[nodiscard]] constexpr bool HasAllStageMasks(ComputeStageMask set, ComputeStageMask required) noexcept {
+    const u64 req = static_cast<u64>(required);
+    return req != 0u && (static_cast<u64>(set) & req) == req;
+}
+
+[[nodiscard]] constexpr bool HasAllAccessMasks(ComputeAccessMask set, ComputeAccessMask required) noexcept {
+    const u64 req = static_cast<u64>(required);
+    return req != 0u && (static_cast<u64>(set) & req) == req;
+}
+
+[[nodiscard]] inline bool IsComputeCapableDevice(const ComputeCapabilities& caps) noexcept {
+    if (IsBaseNonComputeProfile(caps.profile) || caps.backend == BackendType::WebGL2 ||
+        caps.backend == BackendType::Auto || !caps.supportsComputeQueue) {
+        return false;
+    }
+    if (caps.backend != BackendType::Null) {
+        if (caps.profile == GraphicsProfile::Invalid || GraphicsBackend(caps.profile) != caps.backend) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsAllZeroBytes(const u8* data, size_t count) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        if (data[i] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] const ComputeBindingReflection* FindKernelBinding(const ComputeKernelReflection& kernel, u32 group,
+                                                                u32 binding) noexcept {
+    for (size_t i = 0; i < kernel.bindings.Size(); ++i) {
+        if (kernel.bindings[i].group == group && kernel.bindings[i].binding == binding) {
+            return &kernel.bindings[i];
+        }
+    }
+    return nullptr;
+}
+
 template <typename StateT>
 [[nodiscard]] bool IsWriteSynchronizedFor(const StateT& state, u64 reqOff, u64 reqEnd, ComputeStageMask reqStage,
                                           ComputeAccessMask reqAccess) noexcept {
@@ -66,8 +108,8 @@ template <typename StateT>
     const u64 overlapEnd = reqEnd < state.writeEnd ? reqEnd : state.writeEnd;
     for (u32 i = 0; i < state.syncedAfterWriteCount; ++i) {
         const auto& sr = state.syncedAfterWrite[i];
-        if (sr.offset <= overlapOff && sr.end >= overlapEnd && HasStageMask(sr.dstStage, reqStage) &&
-            HasAccessMask(sr.dstAccess, reqAccess)) {
+        if (sr.offset <= overlapOff && sr.end >= overlapEnd && HasAllStageMasks(sr.dstStage, reqStage) &&
+            HasAllAccessMasks(sr.dstAccess, reqAccess)) {
             return true;
         }
     }
@@ -83,19 +125,41 @@ template <typename StateT>
     if (!RangesOverlap(state.readOffset, state.readEnd, writeOff, writeEnd)) {
         return true;
     }
-    return HasStageMask(state.syncedAfterReadDstStage, writerStage);
+    return HasAllStageMasks(state.syncedAfterReadDstStage, writerStage);
 }
 
 template <typename StateT>
 void RecordBufferWrite(StateT& state, u64 off, u64 end, ComputeStageMask stage, ComputeAccessMask access) noexcept {
-    state.hasPendingWrite = true;
-    state.writeOffset = off;
-    state.writeEnd = end;
-    state.writerStage = stage;
-    state.writerAccess = access;
-    state.syncedAfterWriteCount = 0;
-    state.hasPendingRead = false;
-    state.syncedAfterReadDstStage = ComputeStageMask::None;
+    if (!state.hasPendingWrite || (off <= state.writeOffset && end >= state.writeEnd)) {
+        state.hasPendingWrite = true;
+        state.writeOffset = off;
+        state.writeEnd = end;
+        state.writerStage = stage;
+        state.writerAccess = access;
+        state.syncedAfterWriteCount = 0;
+    } else {
+        // Preserve any disjoint unsynchronized pending write range while invalidating
+        // sync records that overlap the newly written range.
+        state.writeOffset = off < state.writeOffset ? off : state.writeOffset;
+        state.writeEnd = end > state.writeEnd ? end : state.writeEnd;
+        state.writerStage |= stage;
+        state.writerAccess |= access;
+        u32 keep = 0;
+        for (u32 i = 0; i < state.syncedAfterWriteCount; ++i) {
+            const auto& sr = state.syncedAfterWrite[i];
+            if (!RangesOverlap(sr.offset, sr.end, off, end)) {
+                if (keep != i) {
+                    state.syncedAfterWrite[keep] = sr;
+                }
+                ++keep;
+            }
+        }
+        state.syncedAfterWriteCount = keep;
+    }
+    if (state.hasPendingRead && off <= state.readOffset && end >= state.readEnd) {
+        state.hasPendingRead = false;
+        state.syncedAfterReadDstStage = ComputeStageMask::None;
+    }
 }
 
 template <typename StateT>
@@ -244,6 +308,11 @@ Result<void> ComputeCommandEncoder::AppendRecord(ComputeCommandOp op, const void
                 Error{ErrorCode::SizeOverflow, StringView("RHI.Compute.Encoder"),
                       StringView("compute command record stride overflow"), 3});
     }
+    if (m_commandCount == UINT32_MAX) {
+        return Result<void>::Failure(
+                Error{ErrorCode::OutOfCapacity, StringView("RHI.Compute.Encoder"),
+                      StringView("compute command count limit reached"), 5});
+    }
     void* block = nullptr;
     if (!m_arena.TryAllocate(stride, kCommandRecordAlignment, block)) {
         return Result<void>::Failure(
@@ -278,6 +347,11 @@ Result<void> ComputeCommandEncoder::SetComputeBindGroup(u32 group, BindGroupHand
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidState, StringView("RHI.Compute.Encoder"),
                       StringView("compute encoder is not active"), 1});
+    }
+    if (bindings.Size() > static_cast<size_t>(UINT32_MAX) - m_bindings.Size()) {
+        return Result<void>::Failure(
+                Error{ErrorCode::SizeOverflow, StringView("RHI.Compute.Encoder"),
+                      StringView("compute bind group table index overflow"), 3});
     }
     if (!m_bindings.Reserve(m_bindings.Size() + bindings.Size())) {
         return Result<void>::Failure(
@@ -325,6 +399,11 @@ Result<void> ComputeCommandEncoder::RecordBarriers(Span<const ComputeBarrier> ba
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.Compute.Encoder"),
                       StringView("RecordBarriers requires at least one barrier"), 2});
+    }
+    if (barriers.Size() > static_cast<size_t>(UINT32_MAX) - m_barriers.Size()) {
+        return Result<void>::Failure(
+                Error{ErrorCode::SizeOverflow, StringView("RHI.Compute.Encoder"),
+                      StringView("compute barrier table index overflow"), 4});
     }
     if (!m_barriers.Reserve(m_barriers.Size() + barriers.Size())) {
         return Result<void>::Failure(
@@ -445,13 +524,45 @@ Result<void> ComputePreflightContext::Initialize(AllocatorContext scratchAllocat
                                            StringView("preflight buffer state table allocation failed"), 2});
     }
     for (size_t i = 0; i < buffers.Size(); ++i) {
+        if (!buffers[i].handle.IsValid()) {
+            m_trackedBuffers.Reset();
+            m_initialized = false;
+            return Result<void>::Failure(Error{ErrorCode::InvalidHandle, StringView("RHI.Compute.Preflight"),
+                                               StringView("buffer resource spec contains invalid handle"),
+                                               static_cast<u32>(i)});
+        }
+        if (buffers[i].desc.size == 0u) {
+            m_trackedBuffers.Reset();
+            m_initialized = false;
+            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.Compute.Preflight"),
+                                               StringView("buffer resource spec size must be non-zero"),
+                                               static_cast<u32>(i)});
+        }
+        if (FindTrackedBuffer(m_trackedBuffers, buffers[i].handle) != nullptr) {
+            m_trackedBuffers.Reset();
+            m_initialized = false;
+            return Result<void>::Failure(Error{ErrorCode::DuplicateKey, StringView("RHI.Compute.Preflight"),
+                                               StringView("duplicate buffer handle in preflight resource specs"),
+                                               static_cast<u32>(i)});
+        }
         TrackedBufferState st{};
         st.handle = buffers[i].handle;
         st.desc = buffers[i].desc;
         if (buffers[i].requiresSynchronizationBeforeRead) {
+            if (buffers[i].initialWriterStage == ComputeStageMask::None ||
+                buffers[i].initialWriterAccess == ComputeAccessMask::None) {
+                m_trackedBuffers.Reset();
+                m_initialized = false;
+                return Result<void>::Failure(
+                        Error{ErrorCode::InvalidArgument, StringView("RHI.Compute.Preflight"),
+                              StringView("initial pending write requires non-empty stage and access masks"),
+                              static_cast<u32>(i)});
+            }
             u64 end = 0;
-            const u64 sz = buffers[i].initialWrittenSize == 0u ? buffers[i].desc.size : buffers[i].initialWrittenSize;
-            if (!CheckedAddU64(buffers[i].initialWrittenOffset, sz, end) || end > buffers[i].desc.size) {
+            const u64 sz = buffers[i].initialWrittenSize == 0u ? (buffers[i].desc.size - buffers[i].initialWrittenOffset)
+                                                               : buffers[i].initialWrittenSize;
+            if (buffers[i].initialWrittenOffset >= buffers[i].desc.size || sz == 0u ||
+                !CheckedAddU64(buffers[i].initialWrittenOffset, sz, end) || end > buffers[i].desc.size) {
                 m_trackedBuffers.Reset();
                 m_initialized = false;
                 return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.Compute.Preflight"),
@@ -488,7 +599,7 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
         return FailPreflight(ErrorCode::CrossContext, "compute command buffer device epoch mismatch", 0u, 0u, 0u, 0u,
                              0u);
     }
-    if (IsBaseNonComputeProfile(caps.profile) || caps.backend == BackendType::WebGL2 || !caps.supportsComputeQueue) {
+    if (!IsComputeCapableDevice(caps)) {
         return FailPreflight(ErrorCode::UnsupportedPlatform, "compute commands rejected on non-compute device", 0u, 0u,
                              0u, 0u, 0u);
     }
@@ -503,11 +614,14 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
     const Span<const u8> bytes = commandBuffer.Bytes();
     const Span<const ComputeBarrier> barrierTable = commandBuffer.Barriers();
     const Span<const RuntimeComputeBinding> bindingTable = commandBuffer.Bindings();
+    const u32 minStorageAlign = caps.minStorageBufferOffsetAlignment != 0u ? caps.minStorageBufferOffsetAlignment : 4u;
 
     size_t offset = 0;
     u32 index = 0;
     u32 barrierCursor = 0;
+    u32 bindingCursor = 0;
     bool inPass = false;
+    u32 activePassId = 0;
     bool hasPipeline = false;
     u32 activeKernelIndex = kInvalidIndex32;
     u32 dispatchCount = 0;
@@ -569,6 +683,10 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
             case ComputeCommandOp::SetComputePipeline: {
                 CmdSetComputePipelinePayload p{};
                 (void)view.ReadPayload(p);
+                if (p.reserved != 0u) {
+                    return FailPreflight(ErrorCode::InvalidArgument, "SetComputePipeline nonzero reserved field",
+                                         offset, index + 1u, p.pipeline.value, index, barrierCursor);
+                }
                 if (!p.pipeline.IsValid() || p.pipeline.DeviceEpoch() != caps.deviceEpoch) {
                     return FailPreflight(ErrorCode::CrossContext, "compute pipeline handle invalid or stale epoch",
                                          offset, index + 1u, p.pipeline.value, index, barrierCursor);
@@ -590,15 +708,25 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
             case ComputeCommandOp::SetComputeBindGroup: {
                 CmdSetComputeBindGroupPayload p{};
                 (void)view.ReadPayload(p);
+                if (p.reserved != 0u) {
+                    return FailPreflight(ErrorCode::InvalidArgument, "SetComputeBindGroup nonzero reserved field",
+                                         offset, index + 1u, p.bindGroup.value, index, barrierCursor);
+                }
                 if (p.group >= kMaxComputeBindGroups || !p.bindGroup.IsValid() ||
                     p.bindGroup.DeviceEpoch() != caps.deviceEpoch) {
                     return FailPreflight(ErrorCode::InvalidHandle, "compute bind group invalid or stale epoch", offset,
                                          index + 1u, p.bindGroup.value, index, barrierCursor);
                 }
-                if (static_cast<size_t>(p.bindingTableStart) > bindingTable.Size() ||
-                    static_cast<size_t>(p.bindingTableCount) > bindingTable.Size() - p.bindingTableStart) {
-                    return FailPreflight(ErrorCode::OutOfCapacity, "compute bind group table slice out of range",
+                if (p.bindingTableCount > kMaxComputeBindingsPerGroup) {
+                    return FailPreflight(ErrorCode::OutOfCapacity, "compute bind group exceeds max bindings per group",
                                          offset, index + 1u, p.bindGroup.value, index, barrierCursor);
+                }
+                if (static_cast<size_t>(p.bindingTableStart) > bindingTable.Size() ||
+                    static_cast<size_t>(p.bindingTableCount) > bindingTable.Size() - p.bindingTableStart ||
+                    p.bindingTableStart != bindingCursor) {
+                    return FailPreflight(ErrorCode::OutOfCapacity,
+                                         "compute bind group table slice out of range or out of cursor order", offset,
+                                         index + 1u, p.bindGroup.value, index, barrierCursor);
                 }
                 // Replace any previously bound entries in this group.
                 size_t writeIdx = 0;
@@ -624,13 +752,23 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                                              "binding entry group does not match SetComputeBindGroup group", offset,
                                              index + 1u, p.bindGroup.value, index, barrierCursor);
                     }
+                    if (entry.binding >= kMaxComputeBindingsPerGroup) {
+                        return FailPreflight(ErrorCode::OutOfCapacity,
+                                             "binding entry slot exceeds kMaxComputeBindingsPerGroup", offset,
+                                             index + 1u, p.bindGroup.value, index, barrierCursor);
+                    }
                     (void)activeBindings.TryPushBack(entry);
                 }
+                bindingCursor += p.bindingTableCount;
                 break;
             }
             case ComputeCommandOp::Dispatch: {
                 CmdDispatchPayload p{};
                 (void)view.ReadPayload(p);
+                if (p.reserved != 0u) {
+                    return FailPreflight(ErrorCode::InvalidArgument, "Dispatch nonzero reserved field", offset,
+                                         index + 1u, 0u, index, barrierCursor);
+                }
                 if (!hasPipeline || activeKernelIndex >= kernels.Size()) {
                     return FailPreflight(ErrorCode::InvalidState, "Dispatch recorded without active compute pipeline",
                                          offset, index + 1u, 0u, index, barrierCursor);
@@ -651,6 +789,24 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                                          "Dispatch workgroup size mismatches active kernel reflection", offset,
                                          index + 1u, 0u, index, barrierCursor);
                 }
+                u64 globalX = 0;
+                u64 globalY = 0;
+                u64 globalZ = 0;
+                if (!CheckedMulU64(p.groupCountX, p.workgroupSizeX, globalX) || globalX > UINT32_MAX ||
+                    !CheckedMulU64(p.groupCountY, p.workgroupSizeY, globalY) || globalY > UINT32_MAX ||
+                    !CheckedMulU64(p.groupCountZ, p.workgroupSizeZ, globalZ) || globalZ > UINT32_MAX) {
+                    return FailPreflight(ErrorCode::SizeOverflow,
+                                         "Dispatch groupCount * workgroupSize overflows 32-bit global invocation ID",
+                                         offset, index + 1u, 0u, index, barrierCursor);
+                }
+                u64 totalXY = 0;
+                u64 totalInvocations = 0;
+                if (!CheckedMulU64(globalX, globalY, totalXY) ||
+                    !CheckedMulU64(totalXY, globalZ, totalInvocations)) {
+                    return FailPreflight(ErrorCode::SizeOverflow,
+                                         "Dispatch total invocation count overflows 64-bit range", offset, index + 1u,
+                                         0u, index, barrierCursor);
+                }
                 ComputeReflectionDiagnostic diag{};
                 const Result<void> bindRes =
                         ValidateRuntimeBindingsAgainstKernel(kernel, activeBindings.AsSpan(), caps, &diag);
@@ -658,7 +814,7 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                     return FailPreflight(bindRes.Code(), diag.message, offset, index + 1u, 0u, index, barrierCursor);
                 }
 
-                // Check RAW / WAW / WAR synchronization on every bound storage buffer!
+                // Check RAW / WAW / WAR synchronization on every bound storage/uniform buffer!
                 for (size_t b = 0; b < activeBindings.Size(); ++b) {
                     const RuntimeComputeBinding& rb = activeBindings[b];
                     if (rb.isTexture) {
@@ -669,6 +825,28 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                         return FailPreflight(ErrorCode::NotFound, "bound compute storage buffer is not registered",
                                              offset, index + 1u, rb.bufferAccess.buffer.value, index, barrierCursor);
                     }
+                    if (st->handle.DeviceEpoch() != caps.deviceEpoch) {
+                        return FailPreflight(ErrorCode::CrossContext,
+                                             "bound compute buffer belongs to stale device epoch", offset, index + 1u,
+                                             rb.bufferAccess.buffer.value, index, barrierCursor);
+                    }
+                    const ComputeBindingReflection* reflected = FindKernelBinding(kernel, rb.group, rb.binding);
+                    if (reflected != nullptr) {
+                        if (reflected->kind == ComputeResourceKind::UniformBuffer) {
+                            if (!HasUsage(st->desc.usage, BufferUsage::Uniform)) {
+                                return FailPreflight(ErrorCode::InvalidState,
+                                                     "registered uniform buffer lacks BufferUsage::Uniform", offset,
+                                                     index + 1u, rb.bufferAccess.buffer.value, index, barrierCursor);
+                            }
+                        } else if (reflected->kind == ComputeResourceKind::ReadOnlyStorageBuffer ||
+                                   reflected->kind == ComputeResourceKind::ReadWriteStorageBuffer) {
+                            if (!HasUsage(st->desc.usage, BufferUsage::Storage)) {
+                                return FailPreflight(ErrorCode::InvalidState,
+                                                     "registered storage buffer lacks BufferUsage::Storage", offset,
+                                                     index + 1u, rb.bufferAccess.buffer.value, index, barrierCursor);
+                            }
+                        }
+                    }
                     u64 end = 0;
                     if (!CheckedAddU64(rb.bufferAccess.byteOffset, rb.bufferAccess.byteSize, end) ||
                         end > st->desc.size) {
@@ -677,8 +855,11 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                     }
                     if (AccessModeAllowsRead(rb.bufferAccess.access)) {
                         const ComputeAccessMask readMask =
-                                HasUsage(st->desc.usage, BufferUsage::Storage) ? ComputeAccessMask::StorageRead
-                                                                               : ComputeAccessMask::UniformRead;
+                                (reflected != nullptr && reflected->kind == ComputeResourceKind::UniformBuffer)
+                                        ? ComputeAccessMask::UniformRead
+                                        : (HasUsage(st->desc.usage, BufferUsage::Storage)
+                                                   ? ComputeAccessMask::StorageRead
+                                                   : ComputeAccessMask::UniformRead);
                         if (!IsWriteSynchronizedFor(*st, rb.bufferAccess.byteOffset, end,
                                                     ComputeStageMask::ComputeShader, readMask)) {
                             return FailPreflight(ErrorCode::InvalidState,
@@ -715,8 +896,13 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                         RecordBufferWrite(*st, rb.bufferAccess.byteOffset, end, ComputeStageMask::ComputeShader,
                                           ComputeAccessMask::StorageWrite);
                     } else if (AccessModeAllowsRead(rb.bufferAccess.access)) {
+                        const ComputeBindingReflection* reflected = FindKernelBinding(kernel, rb.group, rb.binding);
+                        const ComputeAccessMask readMask =
+                                (reflected != nullptr && reflected->kind == ComputeResourceKind::UniformBuffer)
+                                        ? ComputeAccessMask::UniformRead
+                                        : ComputeAccessMask::StorageRead;
                         RecordBufferRead(*st, rb.bufferAccess.byteOffset, end, ComputeStageMask::ComputeShader,
-                                         ComputeAccessMask::StorageRead);
+                                         readMask);
                     }
                 }
                 ++dispatchCount;
@@ -738,6 +924,11 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                         return FailPreflight(bv.Code(), bv.GetError().message.Data(), offset, index + 1u,
                                              barrier.handle, index, barrierCursor);
                     }
+                    if (BufferHandle(barrier.handle).DeviceEpoch() != caps.deviceEpoch) {
+                        return FailPreflight(ErrorCode::CrossContext,
+                                             "compute barrier resource handle belongs to stale device epoch", offset,
+                                             index + 1u, barrier.handle, index, barrierCursor);
+                    }
                     if (barrier.kind == ResourceKind::Buffer) {
                         TrackedBufferState* st = FindTrackedBuffer(trackedBuffers, BufferHandle(barrier.handle));
                         if (st == nullptr) {
@@ -745,14 +936,18 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                                                  index + 1u, barrier.handle, index, barrierCursor);
                         }
                         const u64 bOff = barrier.bufferOffset;
+                        if (bOff >= st->desc.size) {
+                            return FailPreflight(ErrorCode::OutOfCapacity, "barrier buffer offset exceeds buffer size",
+                                                 offset, index + 1u, barrier.handle, index, barrierCursor);
+                        }
                         const u64 bSize = barrier.bufferSize == 0u ? (st->desc.size - bOff) : barrier.bufferSize;
                         u64 bEnd = 0;
-                        if (bOff > st->desc.size || !CheckedAddU64(bOff, bSize, bEnd) || bEnd > st->desc.size) {
+                        if (bSize == 0u || !CheckedAddU64(bOff, bSize, bEnd) || bEnd > st->desc.size) {
                             return FailPreflight(ErrorCode::OutOfCapacity, "barrier buffer range exceeds buffer size",
                                                  offset, index + 1u, barrier.handle, index, barrierCursor);
                         }
-                        if (st->hasPendingWrite && HasStageMask(barrier.srcStageMask, st->writerStage) &&
-                            HasAccessMask(barrier.srcAccessMask, st->writerAccess)) {
+                        if (st->hasPendingWrite && HasAllStageMasks(barrier.srcStageMask, st->writerStage) &&
+                            HasAllAccessMasks(barrier.srcAccessMask, st->writerAccess)) {
                             if (st->syncedAfterWriteCount < st->syncedAfterWrite.Size()) {
                                 SyncedRange sr{};
                                 sr.offset = bOff;
@@ -761,14 +956,16 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                                 sr.dstAccess = barrier.dstAccessMask;
                                 st->syncedAfterWrite[st->syncedAfterWriteCount++] = sr;
                             }
-                            if (HasStageMask(barrier.srcStageMask, ComputeStageMask::Transfer) &&
+                            if (bOff <= st->writeOffset && bEnd >= st->writeEnd &&
+                                HasStageMask(barrier.srcStageMask, ComputeStageMask::Transfer) &&
                                 HasAccessMask(barrier.srcAccessMask, ComputeAccessMask::TransferWrite) &&
                                 HasStageMask(barrier.dstStageMask, ComputeStageMask::Host) &&
                                 HasAccessMask(barrier.dstAccessMask, ComputeAccessMask::HostRead)) {
                                 sawHostReadbackBarrier = true;
                             }
                         }
-                        if (st->hasPendingRead && HasStageMask(barrier.srcStageMask, st->readerStage)) {
+                        if (st->hasPendingRead && bOff <= st->readOffset && bEnd >= st->readEnd &&
+                            HasAllStageMasks(barrier.srcStageMask, st->readerStage)) {
                             st->syncedAfterReadDstStage |= barrier.dstStageMask;
                         }
                     }
@@ -779,9 +976,25 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
             case ComputeCommandOp::CopyBufferToBuffer: {
                 CmdCopyBufferToBufferPayload p{};
                 (void)view.ReadPayload(p);
+                if (!IsAllZeroBytes(p.reserved, sizeof(p.reserved))) {
+                    return FailPreflight(ErrorCode::InvalidArgument, "CopyBufferToBuffer nonzero reserved bytes",
+                                         offset, index + 1u, p.source.value, index, barrierCursor);
+                }
                 if (p.size == 0u) {
                     return FailPreflight(ErrorCode::InvalidArgument, "CopyBufferToBuffer size must be non-zero", offset,
                                          index + 1u, p.source.value, index, barrierCursor);
+                }
+                if (!p.source.IsValid() || !p.destination.IsValid()) {
+                    return FailPreflight(ErrorCode::InvalidHandle, "CopyBufferToBuffer references invalid handle",
+                                         offset, index + 1u, !p.source.IsValid() ? p.source.value : p.destination.value,
+                                         index, barrierCursor);
+                }
+                if (p.source.DeviceEpoch() != caps.deviceEpoch || p.destination.DeviceEpoch() != caps.deviceEpoch) {
+                    return FailPreflight(ErrorCode::CrossContext,
+                                         "CopyBufferToBuffer buffer belongs to stale device epoch", offset, index + 1u,
+                                         p.source.DeviceEpoch() != caps.deviceEpoch ? p.source.value
+                                                                                    : p.destination.value,
+                                         index, barrierCursor);
                 }
                 TrackedBufferState* src = FindTrackedBuffer(trackedBuffers, p.source);
                 TrackedBufferState* dst = FindTrackedBuffer(trackedBuffers, p.destination);
@@ -795,11 +1008,20 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                     return FailPreflight(ErrorCode::InvalidState, "CopyBufferToBuffer missing CopySrc/CopyDst usage",
                                          offset, index + 1u, p.source.value, index, barrierCursor);
                 }
+                if (p.destinationIsHostStaging && !HasUsage(dst->desc.usage, BufferUsage::MapRead)) {
+                    return FailPreflight(ErrorCode::InvalidState,
+                                         "CopyBufferToBuffer host staging destination lacks BufferUsage::MapRead",
+                                         offset, index + 1u, p.destination.value, index, barrierCursor);
+                }
                 u64 srcEnd = 0;
                 u64 dstEnd = 0;
                 if (!CheckedAddU64(p.sourceOffset, p.size, srcEnd) || srcEnd > src->desc.size ||
                     !CheckedAddU64(p.destinationOffset, p.size, dstEnd) || dstEnd > dst->desc.size) {
                     return FailPreflight(ErrorCode::OutOfCapacity, "CopyBufferToBuffer range exceeds buffer bounds",
+                                         offset, index + 1u, p.source.value, index, barrierCursor);
+                }
+                if (p.source == p.destination && RangesOverlap(p.sourceOffset, srcEnd, p.destinationOffset, dstEnd)) {
+                    return FailPreflight(ErrorCode::InvalidArgument, "CopyBufferToBuffer overlapping self-copy range",
                                          offset, index + 1u, p.source.value, index, barrierCursor);
                 }
                 if (!IsWriteSynchronizedFor(*src, p.sourceOffset, srcEnd, ComputeStageMask::Transfer,
@@ -824,20 +1046,40 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
             case ComputeCommandOp::BeginRenderPass: {
                 CmdComputeBeginRenderPassPayload p{};
                 (void)view.ReadPayload(p);
+                if (p.colorAttachmentCount != 1u || p.reserved != 0u) {
+                    return FailPreflight(ErrorCode::InvalidArgument,
+                                         "BeginRenderPass invalid colorAttachmentCount or reserved field", offset,
+                                         index + 1u, p.colorTarget.value, index, barrierCursor);
+                }
                 if (!p.colorTarget.IsValid() || p.colorTarget.DeviceEpoch() != caps.deviceEpoch) {
                     return FailPreflight(ErrorCode::CrossContext, "BeginRenderPass target view invalid or stale epoch",
                                          offset, index + 1u, p.colorTarget.value, index, barrierCursor);
                 }
+                activePassId = p.passId;
                 inPass = true;
                 break;
             }
             case ComputeCommandOp::EndRenderPass: {
+                CmdComputeEndRenderPassPayload p{};
+                (void)view.ReadPayload(p);
+                if (p.reserved != 0u) {
+                    return FailPreflight(ErrorCode::InvalidArgument, "EndRenderPass nonzero reserved field", offset,
+                                         index + 1u, 0u, index, barrierCursor);
+                }
+                if (p.passId != activePassId) {
+                    return FailPreflight(ErrorCode::InvalidState, "EndRenderPass passId mismatches active render pass",
+                                         offset, index + 1u, 0u, index, barrierCursor);
+                }
                 inPass = false;
                 break;
             }
             case ComputeCommandOp::DrawIndexedDirect: {
                 CmdDrawIndexedDirectPayload p{};
                 (void)view.ReadPayload(p);
+                if (p.reserved != 0u) {
+                    return FailPreflight(ErrorCode::InvalidArgument, "DrawIndexedDirect nonzero reserved field", offset,
+                                         index + 1u, p.desc.stateBuffer.value, index, barrierCursor);
+                }
                 if (p.vertexReadDeclarationCount < 3u) {
                     return FailPreflight(ErrorCode::InvalidState,
                                          "missing required vertex-read resource declaration for direct compute draw",
@@ -855,6 +1097,12 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                 if (dv.IsErr()) {
                     return FailPreflight(dv.Code(), dv.GetError().message.Data(), offset, index + 1u,
                                          p.desc.stateBuffer.value, index, barrierCursor);
+                }
+                if ((p.desc.stateOffset % minStorageAlign) != 0u ||
+                    (p.desc.visibleIndexOffset % minStorageAlign) != 0u) {
+                    return FailPreflight(ErrorCode::InvalidAlignment,
+                                         "direct draw storage buffer offset violates minStorageBufferOffsetAlignment",
+                                         offset, index + 1u, p.desc.stateBuffer.value, index, barrierCursor);
                 }
                 // Verify Compute StorageWrite -> VertexShader StorageRead on ALL 3 consumed buffers.
                 if (!IsWriteSynchronizedFor(*countSt, p.desc.visibleCountOffset, p.desc.visibleCountOffset + 4u,
@@ -889,6 +1137,11 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
             case ComputeCommandOp::DrawIndexedIndirectSingle: {
                 CmdDrawIndexedIndirectSinglePayload p{};
                 (void)view.ReadPayload(p);
+                if (p.reserved != 0u) {
+                    return FailPreflight(ErrorCode::InvalidArgument,
+                                         "DrawIndexedIndirectSingle nonzero reserved field", offset, index + 1u,
+                                         p.desc.indirectBuffer.value, index, barrierCursor);
+                }
                 if (p.vertexReadDeclarationCount < 2u) {
                     return FailPreflight(ErrorCode::InvalidState,
                                          "missing required vertex-read resource declaration for indirect compute draw",
@@ -906,6 +1159,12 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
                 if (iv.IsErr()) {
                     return FailPreflight(iv.Code(), iv.GetError().message.Data(), offset, index + 1u,
                                          p.desc.indirectBuffer.value, index, barrierCursor);
+                }
+                if ((p.desc.stateOffset % minStorageAlign) != 0u ||
+                    (p.desc.visibleIndexOffset % minStorageAlign) != 0u) {
+                    return FailPreflight(ErrorCode::InvalidAlignment,
+                                         "indirect draw storage buffer offset violates minStorageBufferOffsetAlignment",
+                                         offset, index + 1u, p.desc.stateBuffer.value, index, barrierCursor);
                 }
                 // Verify ALL THREE barriers independently (particle-compute.md §5):
                 // 1. Indirect args: Compute StorageWrite -> DrawIndirect IndirectRead
@@ -959,6 +1218,10 @@ ComputePreflightResult ComputePreflightContext::PreflightSegment(
         return FailPreflight(ErrorCode::InvalidState, "compute command stream left unconsumed tail barriers",
                              bytes.Size(), index, 0u, index, barrierCursor);
     }
+    if (static_cast<size_t>(bindingCursor) != bindingTable.Size()) {
+        return FailPreflight(ErrorCode::InvalidState, "compute command stream left unconsumed tail bindings",
+                             bytes.Size(), index, 0u, index, barrierCursor);
+    }
     if (requireHostSummaryBarrier && !sawHostReadbackBarrier) {
         return FailPreflight(ErrorCode::InvalidState,
                              "missing TransferWrite -> Host HostRead barrier for async completion summary",
@@ -1000,6 +1263,12 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
         report.message = "invalid allocator or unsealed compute command buffer";
         return report;
     }
+    if (commandBuffer.FormatVersion() != kComputeCommandStreamVersion ||
+        commandBuffer.ProtocolDigest() != ComputeCommandProtocolDigest()) {
+        report.code = ErrorCode::VersionMismatch;
+        report.message = "compute command protocol version or digest mismatch during reference execution";
+        return report;
+    }
 
     Array<RuntimeComputeBinding> activeBindings(allocator);
     if (!activeBindings.Reserve(kMaxDispatchBoundSlots)) {
@@ -1009,8 +1278,12 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
     }
 
     auto resolveHost = [&](BufferHandle h, u64 off, u64 sz) noexcept -> u8* {
+        if (!h.IsValid() || sz == 0u) {
+            return nullptr;
+        }
         for (size_t i = 0; i < hostBuffers.Size(); ++i) {
-            if (hostBuffers[i].handle == h && CheckByteRangeU64(hostBuffers[i].sizeBytes, off, sz)) {
+            if (hostBuffers[i].handle == h && hostBuffers[i].data != nullptr &&
+                CheckByteRangeU64(hostBuffers[i].sizeBytes, off, sz)) {
                 return hostBuffers[i].data + off;
             }
         }
@@ -1024,15 +1297,31 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
     u64 pixelHash = Hash64("nova.p18.pixels.v1", 18u, 0u);
 
     while (offset < bytes.Size()) {
+        const size_t remaining = bytes.Size() - offset;
+        if (remaining < sizeof(ComputeCommandHeader)) {
+            report.code = ErrorCode::InvalidArgument;
+            report.message = "truncated compute command header during reference execution";
+            return report;
+        }
         ComputeCommandHeader header{};
         memcpy(&header, bytes.Data() + offset, sizeof(header));
-        const ComputeCommandOpSpec* spec = FindComputeCommandOpSpec(header.op);
-        if (spec == nullptr) {
+        if (header.flags != 0u) {
             report.code = ErrorCode::InvalidArgument;
-            report.message = "unknown opcode during reference execution";
+            report.message = "nonzero compute command flags during reference execution";
+            return report;
+        }
+        const ComputeCommandOpSpec* spec = FindComputeCommandOpSpec(header.op);
+        if (spec == nullptr || header.payloadSize != spec->payloadSize) {
+            report.code = ErrorCode::InvalidArgument;
+            report.message = "unknown opcode or payload size mismatch during reference execution";
             return report;
         }
         const size_t stride = ComputeRecordStride(header.payloadSize);
+        if (stride == 0u || stride > remaining) {
+            report.code = ErrorCode::InvalidArgument;
+            report.message = "truncated compute command record during reference execution";
+            return report;
+        }
         ComputeCommandRecordView view{};
         view.op = spec->op;
         view.payload = bytes.Data() + offset + sizeof(ComputeCommandHeader);
@@ -1048,6 +1337,13 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
             case ComputeCommandOp::SetComputeBindGroup: {
                 CmdSetComputeBindGroupPayload p{};
                 (void)view.ReadPayload(p);
+                if (p.group >= kMaxComputeBindGroups ||
+                    static_cast<size_t>(p.bindingTableStart) > bindingTable.Size() ||
+                    static_cast<size_t>(p.bindingTableCount) > bindingTable.Size() - p.bindingTableStart) {
+                    report.code = ErrorCode::OutOfCapacity;
+                    report.message = "reference executor bind group table slice out of range";
+                    return report;
+                }
                 size_t writeIdx = 0;
                 for (size_t i = 0; i < activeBindings.Size(); ++i) {
                     if (activeBindings[i].group != p.group) {
@@ -1073,6 +1369,25 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
             case ComputeCommandOp::Dispatch: {
                 CmdDispatchPayload p{};
                 (void)view.ReadPayload(p);
+                if (p.groupCountX == 0u || p.groupCountY == 0u || p.groupCountZ == 0u ||
+                    p.workgroupSizeX == 0u || p.workgroupSizeY == 0u || p.workgroupSizeZ == 0u) {
+                    report.code = ErrorCode::InvalidArgument;
+                    report.message = "reference executor dispatch has zero groupCount or workgroupSize";
+                    return report;
+                }
+                u64 globalX = 0;
+                u64 globalY = 0;
+                u64 globalZ = 0;
+                u64 totalXY = 0;
+                u64 totalInv = 0;
+                if (!CheckedMulU64(p.groupCountX, p.workgroupSizeX, globalX) || globalX > UINT32_MAX ||
+                    !CheckedMulU64(p.groupCountY, p.workgroupSizeY, globalY) || globalY > UINT32_MAX ||
+                    !CheckedMulU64(p.groupCountZ, p.workgroupSizeZ, globalZ) || globalZ > UINT32_MAX ||
+                    !CheckedMulU64(globalX, globalY, totalXY) || !CheckedMulU64(totalXY, globalZ, totalInv)) {
+                    report.code = ErrorCode::SizeOverflow;
+                    report.message = "reference executor dispatch invocation count overflow";
+                    return report;
+                }
                 const ComputeKernelRegistration* reg = nullptr;
                 for (size_t i = 0; i < kernelCallbacks.Size(); ++i) {
                     if (kernelCallbacks[i].kernelIndex == activeKernelIndex) {
@@ -1118,6 +1433,24 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
             case ComputeCommandOp::CopyBufferToBuffer: {
                 CmdCopyBufferToBufferPayload p{};
                 (void)view.ReadPayload(p);
+                if (p.size == 0u || p.size > static_cast<u64>(SIZE_MAX)) {
+                    report.code = ErrorCode::InvalidArgument;
+                    report.message = "invalid host buffer copy size";
+                    return report;
+                }
+                u64 srcEnd = 0;
+                u64 dstEnd = 0;
+                if (!CheckedAddU64(p.sourceOffset, p.size, srcEnd) ||
+                    !CheckedAddU64(p.destinationOffset, p.size, dstEnd)) {
+                    report.code = ErrorCode::OutOfCapacity;
+                    report.message = "host buffer copy range overflow";
+                    return report;
+                }
+                if (p.source == p.destination && RangesOverlap(p.sourceOffset, srcEnd, p.destinationOffset, dstEnd)) {
+                    report.code = ErrorCode::InvalidArgument;
+                    report.message = "host buffer copy overlapping self-copy range";
+                    return report;
+                }
                 u8* src = resolveHost(p.source, p.sourceOffset, p.size);
                 u8* dst = resolveHost(p.destination, p.destinationOffset, p.size);
                 if (src == nullptr || dst == nullptr) {
@@ -1131,6 +1464,11 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
             case ComputeCommandOp::DrawIndexedDirect: {
                 CmdDrawIndexedDirectPayload p{};
                 (void)view.ReadPayload(p);
+                if ((p.desc.visibleCountOffset % 4u) != 0u) {
+                    report.code = ErrorCode::InvalidAlignment;
+                    report.message = "direct draw visibleCountOffset must be 4-byte aligned";
+                    return report;
+                }
                 const u8* countPtr = resolveHost(p.desc.visibleCountBuffer, p.desc.visibleCountOffset, 4u);
                 const u8* visPtr = resolveHost(p.desc.visibleIndexBuffer, p.desc.visibleIndexOffset,
                                                p.desc.visibleIndexSize);
@@ -1151,8 +1489,14 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
                         ++report.directDrawEmptyInstances;
                         continue;
                     }
+                    const u64 visElemOff = static_cast<u64>(inst) * sizeof(u32);
+                    if (!CheckByteRangeU64(p.desc.visibleIndexSize, visElemOff, sizeof(u32))) {
+                        report.code = ErrorCode::OutOfCapacity;
+                        report.message = "direct draw instance index exceeded visibleIndexBuffer range";
+                        return report;
+                    }
                     u32 visIdx = 0;
-                    memcpy(&visIdx, visPtr + static_cast<size_t>(inst) * sizeof(u32), sizeof(u32));
+                    memcpy(&visIdx, visPtr + static_cast<size_t>(visElemOff), sizeof(u32));
                     const u64 stateElemOff = static_cast<u64>(visIdx) * sizeof(u32);
                     if (!CheckByteRangeU64(p.desc.stateSize, stateElemOff, sizeof(u32))) {
                         report.code = ErrorCode::OutOfCapacity;
@@ -1160,12 +1504,16 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
                         return report;
                     }
                     u32 payloadWord = 0;
-                    memcpy(&payloadWord, statePtr + stateElemOff, sizeof(u32));
+                    memcpy(&payloadWord, statePtr + static_cast<size_t>(stateElemOff), sizeof(u32));
                     u32 recordWords[2] = {visIdx, payloadWord};
                     pixelHash = Hash64(recordWords, sizeof(recordWords), pixelHash);
                     ++report.drawnValidInstances;
-                    if (outRenderedInstances != nullptr &&
-                        outRenderedInstances->Reserve(outRenderedInstances->Size() + 1u)) {
+                    if (outRenderedInstances != nullptr) {
+                        if (!outRenderedInstances->Reserve(outRenderedInstances->Size() + 1u)) {
+                            report.code = ErrorCode::OutOfMemory;
+                            report.message = "direct draw output instance array allocation failed";
+                            return report;
+                        }
                         RenderedInstanceRecord rec{};
                         rec.visibleIndex = visIdx;
                         rec.payloadWord = payloadWord;
@@ -1178,6 +1526,11 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
             case ComputeCommandOp::DrawIndexedIndirectSingle: {
                 CmdDrawIndexedIndirectSinglePayload p{};
                 (void)view.ReadPayload(p);
+                if ((p.desc.indirectOffset % kIndirectArgsAlignment) != 0u) {
+                    report.code = ErrorCode::InvalidAlignment;
+                    report.message = "indirect draw indirectOffset must be 4-byte aligned";
+                    return report;
+                }
                 const u8* indPtr = resolveHost(p.desc.indirectBuffer, p.desc.indirectOffset,
                                                kDrawIndexedIndirectArgsSize);
                 const u8* visPtr = resolveHost(p.desc.visibleIndexBuffer, p.desc.visibleIndexOffset,
@@ -1199,8 +1552,14 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
                 }
                 report.indirectDrawInstancesSubmitted += args.instanceCount;
                 for (u32 inst = 0; inst < args.instanceCount; ++inst) {
+                    const u64 visElemOff = static_cast<u64>(inst) * sizeof(u32);
+                    if (!CheckByteRangeU64(p.desc.visibleIndexSize, visElemOff, sizeof(u32))) {
+                        report.code = ErrorCode::OutOfCapacity;
+                        report.message = "indirect draw instance index exceeded visibleIndexBuffer range";
+                        return report;
+                    }
                     u32 visIdx = 0;
-                    memcpy(&visIdx, visPtr + static_cast<size_t>(inst) * sizeof(u32), sizeof(u32));
+                    memcpy(&visIdx, visPtr + static_cast<size_t>(visElemOff), sizeof(u32));
                     const u64 stateElemOff = static_cast<u64>(visIdx) * sizeof(u32);
                     if (!CheckByteRangeU64(p.desc.stateSize, stateElemOff, sizeof(u32))) {
                         report.code = ErrorCode::OutOfCapacity;
@@ -1208,12 +1567,16 @@ ComputeReferenceExecutionReport ExecuteComputeReference(
                         return report;
                     }
                     u32 payloadWord = 0;
-                    memcpy(&payloadWord, statePtr + stateElemOff, sizeof(u32));
+                    memcpy(&payloadWord, statePtr + static_cast<size_t>(stateElemOff), sizeof(u32));
                     u32 recordWords[2] = {visIdx, payloadWord};
                     pixelHash = Hash64(recordWords, sizeof(recordWords), pixelHash);
                     ++report.drawnValidInstances;
-                    if (outRenderedInstances != nullptr &&
-                        outRenderedInstances->Reserve(outRenderedInstances->Size() + 1u)) {
+                    if (outRenderedInstances != nullptr) {
+                        if (!outRenderedInstances->Reserve(outRenderedInstances->Size() + 1u)) {
+                            report.code = ErrorCode::OutOfMemory;
+                            report.message = "indirect draw output instance array allocation failed";
+                            return report;
+                        }
                         RenderedInstanceRecord rec{};
                         rec.visibleIndex = visIdx;
                         rec.payloadWord = payloadWord;

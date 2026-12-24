@@ -48,8 +48,12 @@ enum class ComputeResourceKind : u8 {
            kind == ComputeResourceKind::ReadWriteStorageTexture;
 }
 
+[[nodiscard]] constexpr bool IsValidComputeResourceKind(ComputeResourceKind kind) noexcept {
+    return static_cast<u8>(kind) <= static_cast<u8>(ComputeResourceKind::ReadWriteStorageTexture);
+}
+
 // Metal binding table kind code aligned with P02 #42:
-// buffer/storage_buffer_* -> 1, texture/storage_texture_* -> 2, sampler -> 3.
+// buffer/storage_buffer_* -> 1, texture/storage_texture_* -> 2, sampler -> 3, invalid -> 0.
 [[nodiscard]] constexpr u32 ComputeResourceMetalKind(ComputeResourceKind kind) noexcept {
     if (IsBufferResourceKind(kind)) {
         return 1u;
@@ -57,7 +61,10 @@ enum class ComputeResourceKind : u8 {
     if (IsTextureResourceKind(kind)) {
         return 2u;
     }
-    return 3u;
+    if (kind == ComputeResourceKind::Sampler) {
+        return 3u;
+    }
+    return 0u;
 }
 
 enum class ComputePayloadFormat : u8 {

@@ -8,12 +8,43 @@ using rhi::u32;
 using rhi::u64;
 using rhi::u8;
 
+namespace {
+
+[[nodiscard]] bool IsComputeCapableCaps(const rhi::compute::ComputeCapabilities& caps) noexcept {
+    if (rhi::compute::IsBaseNonComputeProfile(caps.profile) || caps.backend == rhi::BackendType::WebGL2 ||
+        caps.backend == rhi::BackendType::Auto || !caps.supportsComputeQueue) {
+        return false;
+    }
+    if (caps.backend != rhi::BackendType::Null) {
+        if (caps.profile == rhi::GraphicsProfile::Invalid || rhi::GraphicsBackend(caps.profile) != caps.backend) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] const rhi::compute::ComputeBufferResourceSpec* FindBufferSpec(
+        Span<const rhi::compute::ComputeBufferResourceSpec> buffers, rhi::BufferHandle handle) noexcept {
+    for (size_t i = 0; i < buffers.Size(); ++i) {
+        if (buffers[i].handle == handle) {
+            return &buffers[i];
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
 Result<void> ComputeDispatchSession::Initialize(AllocatorContext allocator,
                                                 const rhi::compute::ComputeCapabilities& caps, u64 worldKey,
                                                 u64 playGeneration) noexcept {
     if (!allocator.IsValid() || caps.deviceEpoch == 0u || worldKey == 0u || playGeneration == 0u) {
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.ComputeDispatch"),
                                            StringView("invalid ComputeDispatchSession parameters"), 1});
+    }
+    if (!IsComputeCapableCaps(caps)) {
+        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Render.ComputeDispatch"),
+                                           StringView("ComputeDispatchSession rejected on non-compute backend"), 3});
     }
     m_allocator = allocator;
     m_caps = caps;
@@ -45,9 +76,13 @@ Result<void> ComputeDispatchSession::Initialize(AllocatorContext allocator,
 
 Result<void> ComputeDispatchSession::SetCommittedBaseline(rhi::BufferHandle stateBuffer, u64 contentVersion,
                                                           u64 inputCursor) noexcept {
-    if (!m_initialized) {
+    if (!m_initialized || m_caps.deviceEpoch == 0u) {
         return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("Render.ComputeDispatch"),
-                                           StringView("session not initialized"), 1});
+                                           StringView("session not initialized or device epoch invalid"), 1});
+    }
+    if (!IsComputeCapableCaps(m_caps)) {
+        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Render.ComputeDispatch"),
+                                           StringView("baseline state rejected on non-compute backend"), 3});
     }
     if (!stateBuffer.IsValid() || stateBuffer.DeviceEpoch() != m_caps.deviceEpoch) {
         return Result<void>::Failure(Error{ErrorCode::CrossContext, StringView("Render.ComputeDispatch"),
@@ -63,14 +98,24 @@ Result<void> ComputeDispatchSession::SetCommittedBaseline(rhi::BufferHandle stat
 ComputeSegmentedPreflightResult ComputeDispatchSession::PreflightSegmentedFrame(
         const ComputeTurnRequest& request) const noexcept {
     ComputeSegmentedPreflightResult out{};
-    if (!m_initialized) {
+    if (!m_initialized || m_caps.deviceEpoch == 0u) {
         out.code = ErrorCode::InvalidState;
-        out.message = "ComputeDispatchSession not initialized";
+        out.message = "ComputeDispatchSession not initialized or device epoch invalid";
+        return out;
+    }
+    if (!IsComputeCapableCaps(m_caps)) {
+        out.code = ErrorCode::UnsupportedPlatform;
+        out.message = "ComputeDispatchSession preflight rejected on non-compute backend";
         return out;
     }
     if (request.segments.IsEmpty()) {
         out.code = ErrorCode::InvalidArgument;
         out.message = "ComputeTurnRequest requires at least one segment";
+        return out;
+    }
+    if (request.segments.Size() > static_cast<size_t>(UINT32_MAX)) {
+        out.code = ErrorCode::OutOfCapacity;
+        out.message = "ComputeTurnRequest segment count exceeds u32 range";
         return out;
     }
     if (request.substepEnd < request.substepStart) {
@@ -101,6 +146,7 @@ ComputeSegmentedPreflightResult ComputeDispatchSession::PreflightSegmentedFrame(
         return out;
     }
 
+    u32 summarySegmentCount = 0;
     for (size_t i = 0; i < request.segments.Size(); ++i) {
         const ComputeSubmissionSegment& seg = request.segments[i];
         if (seg.commandBuffer == nullptr || !seg.commandBuffer->IsSealed()) {
@@ -109,13 +155,79 @@ ComputeSegmentedPreflightResult ComputeDispatchSession::PreflightSegmentedFrame(
             out.message = "segment has null or unsealed ComputeCommandBuffer";
             return out;
         }
+        if (seg.writesCandidatePage) {
+            if (!seg.candidateStateBuffer.IsValid()) {
+                out.code = ErrorCode::InvalidHandle;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "segment writesCandidatePage requires valid candidateStateBuffer";
+                return out;
+            }
+            if (seg.candidateStateBuffer.DeviceEpoch() != m_caps.deviceEpoch) {
+                out.code = ErrorCode::CrossContext;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "segment candidateStateBuffer belongs to stale device epoch";
+                return out;
+            }
+            if (m_hasCommittedBaseline && seg.candidateStateBuffer == m_committedStateBuffer) {
+                out.code = ErrorCode::InvalidState;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "segment candidateStateBuffer must not overwrite active committed page";
+                return out;
+            }
+            if (request.candidateStateBuffer.IsValid() && seg.candidateStateBuffer != request.candidateStateBuffer) {
+                out.code = ErrorCode::InvalidArgument;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "segment candidateStateBuffer mismatches ComputeTurnRequest candidateStateBuffer";
+                return out;
+            }
+        }
         if (seg.hasCompletionSummary) {
+            ++summarySegmentCount;
+            if (summarySegmentCount > 1u) {
+                out.code = ErrorCode::InvalidArgument;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "multiple completion summary segments in a single compute turn";
+                return out;
+            }
             if (!seg.deviceSummaryBuffer.IsValid() || !seg.hostStagingBuffer.IsValid() ||
                 seg.deviceSummaryBuffer.DeviceEpoch() != m_caps.deviceEpoch ||
                 seg.hostStagingBuffer.DeviceEpoch() != m_caps.deviceEpoch) {
                 out.code = ErrorCode::CrossContext;
                 out.failedSegmentIndex = static_cast<u32>(i);
                 out.message = "completion summary buffer invalid or stale epoch";
+                return out;
+            }
+            if ((seg.deviceSummaryOffset % 4u) != 0u || (seg.hostStagingOffset % 4u) != 0u) {
+                out.code = ErrorCode::InvalidAlignment;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "completion summary buffer offset must be 4-byte aligned";
+                return out;
+            }
+            const rhi::compute::ComputeBufferResourceSpec* devSpec =
+                    FindBufferSpec(request.buffers, seg.deviceSummaryBuffer);
+            const rhi::compute::ComputeBufferResourceSpec* hostSpec =
+                    FindBufferSpec(request.buffers, seg.hostStagingBuffer);
+            if (devSpec == nullptr || hostSpec == nullptr) {
+                out.code = ErrorCode::NotFound;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "completion summary buffer is not registered in request buffers";
+                return out;
+            }
+            if (!rhi::HasUsage(devSpec->desc.usage, rhi::BufferUsage::CopySrc) ||
+                !rhi::HasUsage(hostSpec->desc.usage, rhi::BufferUsage::CopyDst) ||
+                !rhi::HasUsage(hostSpec->desc.usage, rhi::BufferUsage::MapRead)) {
+                out.code = ErrorCode::InvalidState;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "completion summary buffers lack required CopySrc/CopyDst/MapRead usage";
+                return out;
+            }
+            if (!rhi::compute::CheckByteRangeU64(devSpec->desc.size, seg.deviceSummaryOffset,
+                                                 sizeof(ComputeCompletionPayload)) ||
+                !rhi::compute::CheckByteRangeU64(hostSpec->desc.size, seg.hostStagingOffset,
+                                                 sizeof(ComputeCompletionPayload))) {
+                out.code = ErrorCode::OutOfCapacity;
+                out.failedSegmentIndex = static_cast<u32>(i);
+                out.message = "completion summary buffer offset + payload size exceeds buffer bounds";
                 return out;
             }
         }
@@ -296,7 +408,7 @@ Result<u32> ComputeDispatchSession::OnFenceCompleted(u64 completedFenceValue, u3
                                           StringView("session not initialized"), 1});
     }
     // Reject stale callbacks from old device epochs (particle-compute.md §6).
-    if (callbackEpoch != m_caps.deviceEpoch) {
+    if (callbackEpoch == 0u || m_caps.deviceEpoch == 0u || callbackEpoch != m_caps.deviceEpoch) {
         return Result<u32>::Failure(Error{ErrorCode::CrossContext, StringView("Render.ComputeDispatch"),
                                           StringView("stale device epoch in fence completion callback"), 2});
     }
@@ -321,6 +433,13 @@ Result<u32> ComputeDispatchSession::OnFenceCompleted(u64 completedFenceValue, u3
         if (payload.magic != kComputeCompletionMagic) {
             return Result<u32>::Failure(Error{ErrorCode::IncompatibleContent, StringView("Render.ComputeDispatch"),
                                               StringView("async completion summary payload magic mismatch"),
+                                              static_cast<u32>(i)});
+        }
+        if (payload.drainLatched > 1u || payload.substepEnd < payload.substepStart ||
+            payload.reserved[0] != 0u || payload.reserved[1] != 0u || payload.reserved[2] != 0u ||
+            payload.reserved[3] != 0u) {
+            return Result<u32>::Failure(Error{ErrorCode::IncompatibleContent, StringView("Render.ComputeDispatch"),
+                                              StringView("async completion summary payload malformed fields"),
                                               static_cast<u32>(i)});
         }
     }

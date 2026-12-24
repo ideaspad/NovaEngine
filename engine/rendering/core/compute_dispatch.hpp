@@ -135,7 +135,11 @@ public:
 
     // Reader lease tracking: old committed pages cannot be reclaimed until BOTH
     // GPU fence completion AND reader count == 0.
-    void AcquireCommittedPageReader() noexcept { ++m_committedPageReaderCount; }
+    void AcquireCommittedPageReader() noexcept {
+        if (m_committedPageReaderCount < UINT32_MAX) {
+            ++m_committedPageReaderCount;
+        }
+    }
     void ReleaseCommittedPageReader() noexcept;
 
     // Processes an asynchronous GPU fence completion notification.

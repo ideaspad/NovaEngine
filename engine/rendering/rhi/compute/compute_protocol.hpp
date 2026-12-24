@@ -349,8 +349,11 @@ struct ComputeInvocationContext {
     Span<const ComputeHostBufferBinding> hostBuffers{};
 
     [[nodiscard]] u8* ResolveBufferBytes(BufferHandle handle, u64 offset, u64 sizeBytes) const noexcept {
+        if (!handle.IsValid() || sizeBytes == 0u) {
+            return nullptr;
+        }
         for (size_t i = 0; i < hostBuffers.Size(); ++i) {
-            if (hostBuffers[i].handle == handle &&
+            if (hostBuffers[i].handle == handle && hostBuffers[i].data != nullptr &&
                 CheckByteRangeU64(hostBuffers[i].sizeBytes, offset, sizeBytes)) {
                 return hostBuffers[i].data + offset;
             }
