@@ -1,4 +1,4 @@
-"""Wave 3 End-to-End Developer Journey Harness for external `starter-2d` projects.
+"""Wave 3-5 End-to-End Developer Journey Harness for external `starter-2d` & plugin projects.
 
 Exercises the complete NovaEngine developer workflow strictly outside the repo (ADR-0022):
   1. `nova_build.py init <tmp>/my_game --name my_game --template starter-2d --json`
@@ -9,6 +9,8 @@ Exercises the complete NovaEngine developer workflow strictly outside the repo (
   6. `nova_build.py export --project <tmp>/my_game --target web --profile release-2d-web-source --out <tmp>/dist_web`
      + `nova_build.py validate --manifest <tmp>/dist_web/build-manifest.json`
   7. `nova_build.py sdk pack --out <tmp>/sdk` -> `sdk verify` -> `sdk upgrade-check --project <tmp>/my_game`
+  8. Wave 4-5: `nova_build.py vfx-init` (all 4 Schema-2 presets) -> `vfx-preflight` -> `check` -> `export --target web`
+     + `nova_build.py plugin-init` (external C99 native plugin manifest & symbol check + ADR-0022 guard)
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ if str(HERE) not in sys.path:
 import nova_build
 from nova_builder.crypto import sha256_hex
 from nova_builder.dev_watch import DevWatchSession
+from nova_builder.plugin_scaffold import VFX_PRESETS
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -418,6 +421,201 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             p_dev = _exec("dev", "--project", str(game_dir), "--once", "--json")
             self.assertEqual(p_dev.returncode, 0, p_dev.stdout + p_dev.stderr)
             self.assertTrue(json.loads(p_dev.stdout.strip())["ok"])
+
+        # ADR-0022: refuse plugin-init and vfx-init inside repo via real CLI subprocess.
+        forbidden_plugin = REPO_ROOT / "tmp_e2e_forbidden_plugin"
+        p_bad_plug = _exec("plugin-init", str(forbidden_plugin), "--name", "bad_plugin", "--json")
+        self.assertEqual(p_bad_plug.returncode, 2)
+        self.assertEqual(json.loads(p_bad_plug.stderr)["code"], "inside_engine_repo")
+        self.assertFalse(forbidden_plugin.exists())
+
+        forbidden_vfx = REPO_ROOT / "tmp_e2e_forbidden_vfx.effect.json"
+        p_bad_vfx = _exec("vfx-init", str(forbidden_vfx), "--preset", "burst_sparks", "--json")
+        self.assertEqual(p_bad_vfx.returncode, 2)
+        self.assertEqual(json.loads(p_bad_vfx.stderr)["code"], "inside_engine_repo")
+        self.assertFalse(forbidden_vfx.exists())
+
+    def test_wave4_vfx_init_presets_and_plugin_init_e2e_journey(self) -> None:
+        """Chain `vfx-init` (all 4 presets) -> `vfx-preflight` -> `check` -> `export --target web`
+        plus `plugin-init` (C99 manifest/symbols + ADR-0022 refusal), strictly outside repo.
+        """
+        expected_presets = {
+            "burst_sparks": ("c300000000000001", 2),
+            "smoke_plume": ("c300000000000002", 2),
+            "hit_flash": ("c300000000000003", 3),
+            "weapon_trail": ("c300000000000004", 2),
+        }
+        self.assertEqual(set(VFX_PRESETS), set(expected_presets))
+
+        with tempfile.TemporaryDirectory(prefix="nova-e2e-w5-vfx-plugin-") as tmp:
+            tmp_root = Path(tmp).resolve()
+            self.assertFalse(
+                tmp_root.is_relative_to(REPO_ROOT.resolve()),
+                "Temp workspace must stay strictly outside NovaEngine repo (ADR-0022)",
+            )
+            game_dir = tmp_root / "vfx_preset_game"
+            dist_web = tmp_root / "dist_web_presets"
+            plugin_dir = tmp_root / "combat_vfx_plugin"
+
+            # ---- Part A: Scaffold starter-2d + generate all 4 VFX presets via `vfx-init` ----
+            rc, out, err = _run_cli([
+                "init", str(game_dir), "--name", "vfx_preset_game", "--template", "starter-2d", "--json",
+            ])
+            self.assertEqual(rc, 0, f"init failed: {err}")
+            self.assertTrue(json.loads(out)["ok"])
+
+            cfg_path = game_dir / "nova.project.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            preset_rel_paths: list[str] = []
+
+            for preset in VFX_PRESETS:
+                rel_eff = f"vfx/{preset}.effect.json"
+                out_eff = game_dir / rel_eff
+                with patch("nova_builder.plugin_scaffold._resolve_optional_vfx_cli", return_value=None):
+                    rc_vi, out_vi, err_vi = _run_cli([
+                        "vfx-init", str(out_eff), "--preset", preset, "--json",
+                    ])
+                self.assertEqual(rc_vi, 0, f"vfx-init {preset} failed: {err_vi}")
+                vi_res = json.loads(out_vi)
+                exp_guid, exp_emitters = expected_presets[preset]
+                self.assertTrue(vi_res["ok"])
+                self.assertEqual(vi_res["preset"], preset)
+                self.assertEqual(vi_res["schema"], 2)
+                self.assertEqual(vi_res["assetGuid"], exp_guid)
+                self.assertEqual(vi_res["emitterCount"], exp_emitters)
+                self.assertTrue(out_eff.is_file())
+                preset_rel_paths.append(rel_eff)
+                if rel_eff not in cfg["requiredProjectFiles"]:
+                    cfg["requiredProjectFiles"].append(rel_eff)
+
+            cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+
+            # ---- Part B: Chain `vfx-preflight --json` across starter + all 4 presets ----
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                rc_pf, out_pf, err_pf = _run_cli(["vfx-preflight", "--project", str(game_dir), "--json"])
+            self.assertEqual(rc_pf, 0, f"vfx-preflight failed: {out_pf}\n{err_pf}")
+            pf_res = json.loads(out_pf)
+            self.assertTrue(pf_res["ok"], pf_res)
+            self.assertEqual(pf_res["effectCount"], 1 + len(VFX_PRESETS))
+            self.assertEqual(pf_res["passedCount"], 1 + len(VFX_PRESETS))
+            self.assertEqual(pf_res["failedCount"], 0)
+            self.assertEqual(pf_res["errorCount"], 0)
+            by_eff_path = {e["path"]: e for e in pf_res["effects"]}
+            for preset, (exp_guid, exp_emitters) in expected_presets.items():
+                rel_eff = f"vfx/{preset}.effect.json"
+                self.assertIn(rel_eff, by_eff_path)
+                self.assertTrue(by_eff_path[rel_eff]["ok"])
+                self.assertEqual(by_eff_path[rel_eff]["assetGuid"], exp_guid)
+                self.assertEqual(by_eff_path[rel_eff]["emitterCount"], exp_emitters)
+
+            # ---- Part C: Chain `check --json` ----
+            rc_chk, out_chk, err_chk = _run_cli(["check", "--project", str(game_dir), "--json"])
+            self.assertEqual(rc_chk, 0, f"check failed: {out_chk}\n{err_chk}")
+            chk_res = json.loads(out_chk)
+            self.assertTrue(chk_res["ok"], chk_res["diagnostics"])
+            self.assertEqual(chk_res["errorCount"], 0)
+            self.assertEqual(chk_res["warningCount"], 0)
+            for cat in ("manifest", "paths", "script", "locales", "vfx"):
+                self.assertTrue(chk_res["checks"][cat]["ok"], f"Category {cat} failed")
+
+            # ---- Part D: Chain `export --target web` + `validate` ----
+            rc_exp, out_exp, err_exp = _run_cli([
+                "export",
+                "--project", str(game_dir),
+                "--target", "web",
+                "--profile", "release-2d-web-source",
+                "--out", str(dist_web),
+            ])
+            self.assertEqual(rc_exp, 0, f"export failed: {err_exp}")
+            exp_res = json.loads(out_exp)
+            self.assertTrue(exp_res["ok"])
+            self.assertEqual(exp_res["stagesCompleted"], 9)
+
+            manifest_path = dist_web / "build-manifest.json"
+            rc_val, out_val, err_val = _run_cli(["validate", "--manifest", str(manifest_path)])
+            self.assertEqual(rc_val, 0, f"validate failed: {out_val}\n{err_val}")
+            self.assertTrue(json.loads(out_val)["ok"])
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            by_art_path = {a["path"]: a for a in manifest["artifacts"]}
+            bootstrap = json.loads((dist_web / "content/bootstrap.pak").read_text(encoding="utf-8"))
+            for rel_eff in preset_rel_paths:
+                cooked_path = dist_web / "content" / rel_eff
+                self.assertTrue(cooked_path.is_file(), f"Missing cooked preset {rel_eff}")
+                art_key = f"content/{rel_eff}"
+                self.assertIn(art_key, by_art_path)
+                self.assertEqual(
+                    by_art_path[art_key]["sha256"],
+                    sha256_hex((game_dir / rel_eff).read_bytes()),
+                )
+                self.assertIn(rel_eff, bootstrap["runtime2d"]["vfxEffects"])
+
+            # ---- Part E: `plugin-init` external C99 plugin scaffold + manifest & entry symbols ----
+            rc_plug, out_plug, err_plug = _run_cli([
+                "plugin-init", str(plugin_dir), "--name", "combat_vfx_ext", "--json",
+            ])
+            self.assertEqual(rc_plug, 0, f"plugin-init failed: {err_plug}")
+            plug_res = json.loads(out_plug)
+            self.assertTrue(plug_res["ok"])
+            self.assertEqual(plug_res["pluginId"], "combat_vfx_ext")
+            self.assertEqual(plug_res["displayName"], "CombatVfxExt")
+            self.assertEqual(plug_res["cmakeTarget"], "nova_plugin_combat_vfx_ext")
+            self.assertEqual(plug_res["entrySymbol"], "nova_extension_get_entry")
+            self.assertEqual(plug_res["contractSymbol"], "nova_extension_get_contract")
+            self.assertEqual(plug_res["abi"], {"major": 1, "minMinor": 0, "maxMinor": 0})
+            self.assertEqual(
+                tuple(plug_res["files"]),
+                ("CMakeLists.txt", "README.md", "plugin.manifest.json", "src/plugin_main.c"),
+            )
+
+            plug_manifest = json.loads((plugin_dir / "plugin.manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(plug_manifest["schemaVersion"], 1)
+            self.assertEqual(plug_manifest["pluginId"], "combat_vfx_ext")
+            self.assertEqual(plug_manifest["entrySymbol"], "nova_extension_get_entry")
+            self.assertEqual(plug_manifest["contractSymbol"], "nova_extension_get_contract")
+            self.assertEqual(plug_manifest["abi"], {"major": 1, "minMinor": 0, "maxMinor": 0})
+            self.assertTrue(plug_manifest["hotUpgrade"]["supported"])
+            self.assertEqual(plug_manifest["hotUpgrade"]["stateExportHook"], "nova_plugin_export_state")
+            self.assertEqual(plug_manifest["hotUpgrade"]["stateImportHook"], "nova_plugin_import_state")
+            self.assertEqual(plug_manifest["build"]["standard"], "c99")
+            self.assertEqual(plug_manifest["build"]["stl"], "forbidden")
+            self.assertEqual(plug_manifest["build"]["cmakeTarget"], "nova_plugin_combat_vfx_ext")
+            self.assertEqual(plug_manifest["build"]["sources"], ["src/plugin_main.c"])
+
+            c_src = (plugin_dir / "src/plugin_main.c").read_text(encoding="utf-8")
+            for required_symbol in (
+                '#include "nova_extension_api.h"',
+                '#include "nova_extension_loader.h"',
+                "NOVA_EXTENSION_EXPORT int32_t nova_extension_get_entry(const NovaExtensionInitInfo* init_info)",
+                "NOVA_EXTENSION_EXPORT int32_t nova_extension_get_contract(NovaPluginContract* out_contract)",
+                "NOVA_EXTENSION_EXPORT int32_t nova_plugin_export_state(",
+                "NOVA_EXTENSION_EXPORT int32_t nova_plugin_import_state(",
+            ):
+                self.assertIn(required_symbol, c_src)
+            for forbidden_cpp in ("<vector>", "<string>", "std::", "namespace "):
+                self.assertNotIn(forbidden_cpp, c_src)
+
+            cmake_txt = (plugin_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn("LANGUAGES C", cmake_txt)
+            self.assertIn("C_STANDARD 99", cmake_txt)
+            self.assertIn("nova_plugin_combat_vfx_ext", cmake_txt)
+
+            # ---- Part F: ADR-0022 inside-repo refusal for `plugin-init` & `vfx-init` ----
+            inside_plugin = REPO_ROOT / "tmp_e2e_inside_plugin_refused"
+            rc_in_p, _, err_in_p = _run_cli(["plugin-init", str(inside_plugin), "--name", "inside_plug", "--json"])
+            self.assertEqual(rc_in_p, 2)
+            err_in_p_obj = json.loads(err_in_p)
+            self.assertEqual(err_in_p_obj["code"], "inside_engine_repo")
+            self.assertIn("ADR-0022", err_in_p_obj["message"])
+            self.assertFalse(inside_plugin.exists())
+
+            inside_vfx = REPO_ROOT / "tmp_e2e_inside_vfx_refused.effect.json"
+            rc_in_v, _, err_in_v = _run_cli(["vfx-init", str(inside_vfx), "--preset", "hit_flash", "--json"])
+            self.assertEqual(rc_in_v, 2)
+            err_in_v_obj = json.loads(err_in_v)
+            self.assertEqual(err_in_v_obj["code"], "inside_engine_repo")
+            self.assertIn("ADR-0022", err_in_v_obj["message"])
+            self.assertFalse(inside_vfx.exists())
 
 
 if __name__ == "__main__":
