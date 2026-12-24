@@ -1,3 +1,5 @@
+#include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
@@ -17,15 +19,26 @@ struct HostClock {
     HostClock() noexcept = default;
 
     [[nodiscard]] uint64_t NowNs() const noexcept {
+        constexpr uint64_t kNsPerSec = UINT64_C(1000000000);
         struct timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) + static_cast<uint64_t>(ts.tv_nsec);
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
+            return 0u;
+        }
+        const uint64_t sec = static_cast<uint64_t>(ts.tv_sec);
+        const uint64_t nsec = static_cast<uint64_t>(ts.tv_nsec);
+        if (sec > UINT64_MAX / kNsPerSec) {
+            return UINT64_MAX;
+        }
+        const uint64_t secNs = sec * kNsPerSec;
+        return nsec > UINT64_MAX - secNs ? UINT64_MAX : (secNs + nsec);
     }
 };
 
-[[maybe_unused]] uint64_t HostClockThunk(void* userData) noexcept {
-    return static_cast<const HostClock*>(userData)->NowNs();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+uint64_t HostClockThunk(void* userData) noexcept {
+    return userData != nullptr ? static_cast<const HostClock*>(userData)->NowNs() : 0u;
 }
+#endif
 
 // Deterministic baseline workload shared identically across ON / OFF / Shipping modes.
 uint64_t RunBaselineWorkload(uint64_t frameIndex, uint32_t entityCount) noexcept {
@@ -39,6 +52,9 @@ uint64_t RunBaselineWorkload(uint64_t frameIndex, uint32_t entityCount) noexcept
 }
 
 void SortDoubles(double* values, size_t count) noexcept {
+    if (values == nullptr || count < 2u) {
+        return;
+    }
     for (size_t i = 1; i < count; ++i) {
         const double key = values[i];
         size_t j = i;
@@ -50,7 +66,21 @@ void SortDoubles(double* values, size_t count) noexcept {
     }
 }
 
+[[nodiscard]] uint64_t TotalLeaks(const HeapAllocator& allocator) noexcept {
+    const uint64_t activeCount = allocator.ActiveCount();
+    const uint64_t activeBytes = allocator.ActiveBytes();
+    return activeBytes > UINT64_MAX - activeCount ? UINT64_MAX : (activeCount + activeBytes);
+}
+
+[[nodiscard]] bool AllocatorClean(const HeapAllocator& allocator) noexcept {
+    return allocator.ActiveCount() == 0u && allocator.ActiveBytes() == 0u &&
+           allocator.InvalidDeallocationCount() == 0u && allocator.CrossContextDeallocationCount() == 0u &&
+           allocator.FailureCount() == 0u;
+}
+
 struct ModeBenchResult {
+    static constexpr uint32_t kMaxRounds = 16u;
+
     const char* modeName = "";
     Histogram frameHistogram{};
     uint64_t checksum = 0;
@@ -58,8 +88,9 @@ struct ModeBenchResult {
     uint32_t rounds = 0;
     uint32_t framesPerRound = 0;
     uint32_t outlierRoundsRetained = 0;
-    double roundAvgMs[16]{};
-    bool roundIsOutlier[16]{};
+    double roundAvgMs[kMaxRounds]{};
+    bool roundIsOutlier[kMaxRounds]{};
+    bool ok = false;
 };
 
 ModeBenchResult RunBenchMode(const char* modeName, bool enableDiagnostics, HostClock& clock,
@@ -68,16 +99,19 @@ ModeBenchResult RunBenchMode(const char* modeName, bool enableDiagnostics, HostC
     constexpr uint32_t kFramesPerRound = 15;
     constexpr uint32_t kDebugLinesPerFrame = 10000;
     constexpr uint32_t kEntitiesPerFrame = 1024;
+    constexpr uint64_t kExpectedSamples = static_cast<uint64_t>(kRounds) * static_cast<uint64_t>(kFramesPerRound);
+    static_assert(kRounds > 0u && kRounds <= ModeBenchResult::kMaxRounds);
+    static_assert(kFramesPerRound > 0u);
 
     ModeBenchResult result{};
-    result.modeName = modeName;
+    result.modeName = modeName != nullptr ? modeName : "";
     result.rounds = kRounds;
     result.framesPerRound = kFramesPerRound;
+    bool allOpsOk = true;
 
-    static MemoryTagRegistry memRegistry;
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
     static CpuProfiler cpuProfiler;
     static DiagnosticsServer server;
-    memRegistry.Reset();
     cpuProfiler.Reset();
     cpuProfiler.SetEnabled(enableDiagnostics);
     cpuProfiler.SetOverflowPolicy(RingOverflowPolicy::OverwriteOldest);
@@ -87,21 +121,36 @@ ModeBenchResult RunBenchMode(const char* modeName, bool enableDiagnostics, HostC
     lineMetric.kind = MetricKind::Counter;
     lineMetric.unit = MetricUnit::Count;
     lineMetric.name = "debug_lines";
-    (void)server.RegisterMetric(lineMetric);
+    if (server.RegisterMetric(lineMetric) != ErrorCode::Ok) {
+        allOpsOk = false;
+    }
+#endif
 
 #if NOVA_DIAG_ENABLE_DEBUG_DRAW
+    static MemoryTagRegistry memRegistry;
+    memRegistry.Reset();
     DebugDrawCollector collector;
     DebugDrawBudget budget{};
     budget.maxLines2D = kDebugLinesPerFrame;
     budget.maxRects2D = 128;
     budget.maxCircles2D = 64;
     budget.maxMarkers2D = 64;
-    (void)collector.Initialize(allocator.Context(), budget, &memRegistry);
+    if (collector.Initialize(allocator.Context(), budget, &memRegistry) != ErrorCode::Ok ||
+        !collector.IsInitialized()) {
+        allOpsOk = false;
+    }
     collector.SetEnabled(enableDiagnostics);
     result.diagSelfBytes = collector.AllocatedBytes();
+    if (result.diagSelfBytes == 0u || !memRegistry.VerifyAllBalances()) {
+        allOpsOk = false;
+    }
 #else
     (void)allocator;
     result.diagSelfBytes = 0;
+#endif
+
+#if !NOVA_DIAG_ENABLE_HEAVY_TRACE && !NOVA_DIAG_ENABLE_DEBUG_DRAW
+    (void)enableDiagnostics;
 #endif
 
     uint64_t globalFrame = 0;
@@ -129,21 +178,27 @@ ModeBenchResult RunBenchMode(const char* modeName, bool enableDiagnostics, HostC
                 NOVA_DEBUG_DRAW_END_FRAME(collector);
             }
 
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
             if (enableDiagnostics) {
-                (void)server.Counter(1u, static_cast<int64_t>(kDebugLinesPerFrame));
+                if (server.Counter(1u, static_cast<int64_t>(kDebugLinesPerFrame)) != ErrorCode::Ok) {
+                    allOpsOk = false;
+                }
             }
+#endif
 
             const uint64_t t1 = clock.NowNs();
             const double frameMs = static_cast<double>(t1 >= t0 ? (t1 - t0) : 0u) / 1000000.0;
             NOVA_PROFILE_FRAME(cpuProfiler, globalFrame, frameMs);
-            (void)result.frameHistogram.RecordMs(frameMs);
+            if (!isfinite(frameMs) || frameMs < 0.0 || !result.frameHistogram.RecordMs(frameMs)) {
+                allOpsOk = false;
+            }
             roundTotalMs += frameMs;
         }
         result.roundAvgMs[r] = roundTotalMs / static_cast<double>(kFramesPerRound);
     }
 
     // Identify unstable/outlier rounds WITHOUT discarding them from raw samples or Histogram!
-    double sortedRounds[16]{};
+    double sortedRounds[ModeBenchResult::kMaxRounds]{};
     for (uint32_t r = 0; r < kRounds; ++r) {
         sortedRounds[r] = result.roundAvgMs[r];
     }
@@ -159,26 +214,51 @@ ModeBenchResult RunBenchMode(const char* modeName, bool enableDiagnostics, HostC
         }
     }
 
-#if NOVA_DIAG_ENABLE_DEBUG_DRAW
-    collector.Shutdown();
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    if (enableDiagnostics) {
+        if (!server.QueryMetric(1u).IsAvailable() ||
+            cpuProfiler.FrameIntervalHistogram().Count() != kExpectedSamples) {
+            allOpsOk = false;
+        }
+    }
+    cpuProfiler.Reset();
+    server.Reset();
 #endif
 
+#if NOVA_DIAG_ENABLE_DEBUG_DRAW
+    collector.Shutdown();
+    if (!memRegistry.VerifyAllBalances() || memRegistry.TagStats(MemoryTag::Diagnostics).liveBytes != 0u) {
+        allOpsOk = false;
+    }
+    memRegistry.Reset();
+#endif
+
+    if (result.frameHistogram.Count() != kExpectedSamples || result.frameHistogram.InvalidCount() != 0u ||
+        !result.frameHistogram.P50().IsAvailable() || !result.frameHistogram.P95().IsAvailable() ||
+        !result.frameHistogram.P99().IsAvailable() || !result.frameHistogram.Max().IsAvailable() ||
+        !result.frameHistogram.Mean().IsAvailable()) {
+        allOpsOk = false;
+    }
+
     result.checksum = accChecksum;
+    result.ok = allOpsOk;
     return result;
 }
 
 void PrintModeResult(const ModeBenchResult& r) noexcept {
+    const char* name = r.modeName != nullptr ? r.modeName : "";
+    const uint32_t roundCount = r.rounds <= ModeBenchResult::kMaxRounds ? r.rounds : ModeBenchResult::kMaxRounds;
     printf("BENCH_MODE profile=%s mode=%s rounds=%u frames_per_round=%u samples=%llu "
            "p50_ms=%.4f p95_ms=%.4f p99_ms=%.4f max_ms=%.4f mean_ms=%.4f "
            "outliers_retained=%u diag_self_bytes=%llu checksum=%016llx\n",
-           BuildProfileName(CurrentBuildProfile()), r.modeName, r.rounds, r.framesPerRound,
+           BuildProfileName(CurrentBuildProfile()), name, roundCount, r.framesPerRound,
            static_cast<unsigned long long>(r.frameHistogram.Count()), r.frameHistogram.P50().value,
            r.frameHistogram.P95().value, r.frameHistogram.P99().value, r.frameHistogram.Max().value,
            r.frameHistogram.Mean().value, r.outlierRoundsRetained, static_cast<unsigned long long>(r.diagSelfBytes),
            static_cast<unsigned long long>(r.checksum));
 
-    printf("BENCH_RAW_ROUNDS mode=%s", r.modeName);
-    for (uint32_t i = 0; i < r.rounds; ++i) {
+    printf("BENCH_RAW_ROUNDS mode=%s", name);
+    for (uint32_t i = 0; i < roundCount; ++i) {
         printf(" r%u=%.4f%s", i, r.roundAvgMs[i], r.roundIsOutlier[i] ? "*" : "");
     }
     printf("\n");
@@ -193,9 +273,11 @@ int main() {
 #if NOVA_DIAG_IS_SHIPPING
     const ModeBenchResult ship = RunBenchMode("shipping_compiled_out", false, clock, allocator);
     PrintModeResult(ship);
-    const uint64_t leaks = allocator.ActiveCount() + allocator.ActiveBytes();
-    printf("NOVA_DIAG_BENCH profile=Shipping leaks=%llu ok=1\n", static_cast<unsigned long long>(leaks));
-    return leaks == 0u ? 0 : 1;
+    const uint64_t leaks = TotalLeaks(allocator);
+    const bool ok = ship.ok && (ship.diagSelfBytes == 0u) && AllocatorClean(allocator);
+    printf("NOVA_DIAG_BENCH profile=Shipping leaks=%llu ok=%d\n", static_cast<unsigned long long>(leaks),
+           ok ? 1 : 0);
+    return ok ? 0 : 1;
 #else
     const ModeBenchResult offRes = RunBenchMode("dev_diag_off", false, clock, allocator);
     const ModeBenchResult onRes = RunBenchMode("dev_diag_on", true, clock, allocator);
@@ -204,13 +286,15 @@ int main() {
 
     const bool checksumMatch = (offRes.checksum == onRes.checksum);
     const double deltaP95Ms = onRes.frameHistogram.P95().value - offRes.frameHistogram.P95().value;
-    const uint64_t leaks = allocator.ActiveCount() + allocator.ActiveBytes();
-    const bool withinSelfBudget = (onRes.diagSelfBytes <= kDiagnosticsSelfBudgetBytes);
+    const uint64_t leaks = TotalLeaks(allocator);
+    const bool withinSelfBudget =
+            (offRes.diagSelfBytes <= kDiagnosticsSelfBudgetBytes) && (onRes.diagSelfBytes <= kDiagnosticsSelfBudgetBytes);
+    const bool ok = offRes.ok && onRes.ok && checksumMatch && withinSelfBudget && AllocatorClean(allocator);
 
     printf("NOVA_DIAG_BENCH profile=%s workload_checksum_match=%d delta_p95_ms=%.4f "
            "diag_within_8mib=%d leaks=%llu ok=%d\n",
            BuildProfileName(CurrentBuildProfile()), checksumMatch ? 1 : 0, deltaP95Ms, withinSelfBudget ? 1 : 0,
-           static_cast<unsigned long long>(leaks), (checksumMatch && withinSelfBudget && leaks == 0u) ? 1 : 0);
-    return (checksumMatch && withinSelfBudget && leaks == 0u) ? 0 : 1;
+           static_cast<unsigned long long>(leaks), ok ? 1 : 0);
+    return ok ? 0 : 1;
 #endif
 }

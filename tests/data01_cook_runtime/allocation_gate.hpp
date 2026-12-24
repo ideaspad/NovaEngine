@@ -46,12 +46,14 @@ public:
         m_failOnNth = oneBasedNth;
         m_failTargetDomain = targetDomain;
         m_armedCounter = 0;
+        m_failOnNthTriggered = false;
     }
 
     void DisarmFailOnNth() noexcept {
         m_failOnNth = 0;
         m_failTargetDomain = kInvalidMemoryDomain;
         m_armedCounter = 0;
+        m_failOnNthTriggered = false;
     }
 
     // Fail the next allocation whose requested size >= minBytes in targetDomain (one-shot).
@@ -74,36 +76,48 @@ public:
     }
 
     [[nodiscard]] bool IsDescendantOrSame(MemoryDomainId leaf, MemoryDomainId ancestor) const noexcept {
-        if (ancestor == kInvalidMemoryDomain) {
+        if (!IsValidDomain(leaf) || !IsValidDomain(ancestor)) {
             return false;
         }
-        for (MemoryDomainId cursor = leaf; cursor != kInvalidMemoryDomain; cursor = m_accounting.ParentOf(cursor)) {
+        MemoryDomainId cursor = leaf;
+        for (size_t steps = 0; steps < MemoryAccounting::kMaxDomains && cursor != kInvalidMemoryDomain; ++steps) {
             if (cursor == ancestor) {
                 return true;
             }
+            cursor = m_accounting.ParentOf(cursor);
         }
         return false;
     }
 
     [[nodiscard]] void* AllocateInDomain(MemoryDomainId domain, size_t sizeBytes, size_t alignment) noexcept {
-        if (m_instanceId == 0 || domain >= m_accounting.DomainCount()) {
+        if (m_instanceId == 0 || !IsValidDomain(domain)) {
+            SaturatingInc(m_invalidAllocFailures);
             return nullptr;
         }
         if (!IsValidAlignment(alignment)) {
-            ++m_invalidAllocFailures;
+            SaturatingInc(m_invalidAllocFailures);
             (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
                                                 ErrorCode::InvalidAlignment);
             return nullptr;
         }
 
         const size_t effectiveAlignment = alignment > alignof(BlockHeader) ? alignment : alignof(BlockHeader);
-        const size_t reservedBytes = DomainBoundAllocator::ReservedSizeFor(sizeBytes, alignment);
+        size_t reservedBytes = 0;
         size_t total = 0;
-        if (reservedBytes == 0 || !CheckAddSize(sizeof(BlockHeader), effectiveAlignment - 1, total) ||
+        if (!AlignUpChecked(sizeBytes == 0 ? 1u : sizeBytes, effectiveAlignment, reservedBytes) || reservedBytes == 0 ||
+            !CheckAddSize(sizeof(BlockHeader), effectiveAlignment - 1u, total) ||
             !CheckAddSize(total, reservedBytes, total)) {
-            ++m_invalidAllocFailures;
+            SaturatingInc(m_invalidAllocFailures);
             (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
                                                 ErrorCode::SizeOverflow);
+            return nullptr;
+        }
+
+        if (m_activeBlocks == UINT64_MAX || m_domainActiveBlocks[domain] == UINT64_MAX ||
+            m_totalAllocations == UINT64_MAX) {
+            SaturatingInc(m_invalidAllocFailures);
+            (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                ErrorCode::Overflow);
             return nullptr;
         }
 
@@ -111,17 +125,18 @@ public:
         if (m_failMinSize != 0 && !m_failMinSizeTriggered && sizeBytes >= m_failMinSize &&
             (m_failMinSizeDomain == kInvalidMemoryDomain || m_failMinSizeDomain == domain)) {
             m_failMinSizeTriggered = true;
-            ++m_minSizeFailures;
+            SaturatingInc(m_minSizeFailures);
             (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
                                                 ErrorCode::OutOfMemory);
             return nullptr;
         }
 
-        // 2) Exact N-th allocation OOM injection
+        // 2) Exact N-th allocation OOM injection (strict one-shot, saturation-safe counter)
         if (m_failOnNth != 0 && (m_failTargetDomain == kInvalidMemoryDomain || m_failTargetDomain == domain)) {
-            ++m_armedCounter;
-            if (m_armedCounter == m_failOnNth) {
-                ++m_nthFailures;
+            SaturatingInc(m_armedCounter);
+            if (!m_failOnNthTriggered && m_armedCounter == m_failOnNth) {
+                m_failOnNthTriggered = true;
+                SaturatingInc(m_nthFailures);
                 (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
                                                     ErrorCode::OutOfMemory);
                 return nullptr;
@@ -133,7 +148,7 @@ public:
             const uint64_t currentReserved = m_accounting.Stats(m_budgetDomain).reservedBytes;
             const uint64_t addBytes = static_cast<uint64_t>(reservedBytes);
             if (addBytes > m_budgetBytes || currentReserved > m_budgetBytes - addBytes) {
-                ++m_budgetFailures;
+                SaturatingInc(m_budgetFailures);
                 (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
                                                     ErrorCode::OutOfMemory);
                 return nullptr;
@@ -142,33 +157,59 @@ public:
 
         void* rawBase = malloc(total);
         if (rawBase == nullptr) {
-            ++m_backendOomFailures;
+            SaturatingInc(m_backendOomFailures);
             (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
                                                 ErrorCode::OutOfMemory);
             return nullptr;
         }
 
-        const uintptr_t start = reinterpret_cast<uintptr_t>(rawBase) + sizeof(BlockHeader);
-        const uintptr_t aligned =
-            (start + (effectiveAlignment - 1)) & ~(static_cast<uintptr_t>(effectiveAlignment) - 1);
+        const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(rawBase);
+        const uintptr_t alignMask = static_cast<uintptr_t>(effectiveAlignment) - 1u;
+        if (rawAddr > UINTPTR_MAX - sizeof(BlockHeader) ||
+            rawAddr + sizeof(BlockHeader) > UINTPTR_MAX - alignMask) {
+            free(rawBase);
+            SaturatingInc(m_invalidAllocFailures);
+            (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                ErrorCode::SizeOverflow);
+            return nullptr;
+        }
+        const uintptr_t start = rawAddr + sizeof(BlockHeader);
+        const uintptr_t aligned = (start + alignMask) & ~alignMask;
+        if (aligned < sizeof(BlockHeader) || (aligned & alignMask) != 0u) {
+            free(rawBase);
+            SaturatingInc(m_invalidAllocFailures);
+            (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                ErrorCode::InvalidAlignment);
+            return nullptr;
+        }
+        const uintptr_t headerAddr = aligned - sizeof(BlockHeader);
+        if (headerAddr < rawAddr || (headerAddr - rawAddr) >= effectiveAlignment) {
+            free(rawBase);
+            SaturatingInc(m_invalidAllocFailures);
+            (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                ErrorCode::SizeOverflow);
+            return nullptr;
+        }
+
+        if (!m_accounting.OnAllocate(domain, static_cast<uint64_t>(sizeBytes),
+                                     static_cast<uint64_t>(reservedBytes))) {
+            free(rawBase);
+            SaturatingInc(m_invalidAllocFailures);
+            (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                ErrorCode::Overflow);
+            return nullptr;
+        }
 
         BlockHeader header{};
         header.magic = kMagic;
         header.ownerInstanceId = m_instanceId;
         header.domain = domain;
+        header.padding = 0u;
         header.requestedSize = sizeBytes;
         header.reservedSize = reservedBytes;
         header.requestedAlignment = alignment;
         header.rawBase = rawBase;
-        memcpy(reinterpret_cast<void*>(aligned - sizeof(BlockHeader)), &header, sizeof(BlockHeader));
-
-        if (!m_accounting.OnAllocate(domain, static_cast<uint64_t>(sizeBytes),
-                                     static_cast<uint64_t>(reservedBytes))) {
-            free(rawBase);
-            (void)m_accounting.OnAllocateFailed(domain, static_cast<uint64_t>(sizeBytes), alignment,
-                                                ErrorCode::Overflow);
-            return nullptr;
-        }
+        memcpy(reinterpret_cast<void*>(headerAddr), &header, sizeof(BlockHeader));
 
         ++m_activeBlocks;
         ++m_domainActiveBlocks[domain];
@@ -181,37 +222,52 @@ public:
     }
 
     [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
-        if (ptr == nullptr || !IsValidAlignment(alignment)) {
-            ++m_invalidFreeCount;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if (m_instanceId == 0 || ptr == nullptr || !IsValidAlignment(alignment)) {
+            SaturatingInc(m_invalidFreeCount);
             return false;
         }
+        const size_t effectiveAlignment = alignment > alignof(BlockHeader) ? alignment : alignof(BlockHeader);
+        if (addr < sizeof(BlockHeader) || (addr & (static_cast<uintptr_t>(effectiveAlignment) - 1u)) != 0u) {
+            SaturatingInc(m_invalidFreeCount);
+            return false;
+        }
+        const uintptr_t headerAddr = addr - sizeof(BlockHeader);
+        void* headerPtr = reinterpret_cast<void*>(headerAddr);
         BlockHeader header{};
-        memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)),
-               sizeof(BlockHeader));
+        memcpy(&header, headerPtr, sizeof(BlockHeader));
         if (header.magic != kMagic) {
-            ++m_invalidFreeCount;
+            SaturatingInc(m_invalidFreeCount);
             return false;
         }
         if (header.ownerInstanceId != m_instanceId) {
-            ++m_crossContextFreeCount;
+            SaturatingInc(m_crossContextFreeCount);
             return false;
         }
-        if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment) {
-            ++m_invalidFreeCount;
+        size_t expectedReserved = 0;
+        if (!AlignUpChecked(sizeBytes == 0 ? 1u : sizeBytes, effectiveAlignment, expectedReserved) ||
+            expectedReserved == 0) {
+            SaturatingInc(m_invalidFreeCount);
             return false;
         }
-        if (header.domain >= m_accounting.DomainCount()) {
-            ++m_invalidFreeCount;
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(header.rawBase);
+        if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment ||
+            header.reservedSize != expectedReserved || header.rawBase == nullptr || baseAddr > headerAddr ||
+            (headerAddr - baseAddr) >= effectiveAlignment) {
+            SaturatingInc(m_invalidFreeCount);
+            return false;
+        }
+        if (!IsValidDomain(header.domain) || m_activeBlocks == 0 || m_domainActiveBlocks[header.domain] == 0 ||
+            m_totalDeallocations == UINT64_MAX) {
+            SaturatingInc(m_invalidFreeCount);
             return false;
         }
         if (!m_accounting.OnFree(header.domain, static_cast<uint64_t>(header.requestedSize),
                                  static_cast<uint64_t>(header.reservedSize), false)) {
-            ++m_invalidFreeCount;
+            SaturatingInc(m_invalidFreeCount);
             return false;
         }
-        header.magic = 0;
-        memcpy(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)), &header,
-               sizeof(BlockHeader));
+        ZeroHeaderMagic(headerPtr);
         free(header.rawBase);
         --m_activeBlocks;
         --m_domainActiveBlocks[header.domain];
@@ -227,13 +283,21 @@ public:
     [[nodiscard]] uint64_t TotalDeallocations() const noexcept { return m_totalDeallocations; }
     [[nodiscard]] uint64_t InvalidFreeCount() const noexcept { return m_invalidFreeCount; }
     [[nodiscard]] uint64_t CrossContextFreeCount() const noexcept { return m_crossContextFreeCount; }
+    [[nodiscard]] uint64_t InvalidAllocFailures() const noexcept { return m_invalidAllocFailures; }
+    [[nodiscard]] uint64_t BackendOomFailures() const noexcept { return m_backendOomFailures; }
     [[nodiscard]] uint64_t BudgetFailures() const noexcept { return m_budgetFailures; }
     [[nodiscard]] uint64_t NthFailures() const noexcept { return m_nthFailures; }
+    [[nodiscard]] bool NthTriggered() const noexcept { return m_failOnNthTriggered; }
     [[nodiscard]] uint64_t MinSizeFailures() const noexcept { return m_minSizeFailures; }
     [[nodiscard]] bool MinSizeTriggered() const noexcept { return m_failMinSizeTriggered; }
     [[nodiscard]] uint64_t ArmedCounter() const noexcept { return m_armedCounter; }
 
     [[nodiscard]] bool IsZeroLeakClean() const noexcept {
+        for (size_t i = 0; i < MemoryAccounting::kMaxDomains; ++i) {
+            if (m_domainActiveBlocks[i] != 0u) {
+                return false;
+            }
+        }
         const MemoryGlobalStats g = m_accounting.Global();
         return m_activeBlocks == 0 && m_totalAllocations == m_totalDeallocations && m_invalidFreeCount == 0 &&
                m_crossContextFreeCount == 0 && g.activeBytes == 0 && g.reservedBytes == 0 && g.requestedBytes == 0 &&
@@ -252,7 +316,27 @@ private:
         void* rawBase;
     };
     static_assert(sizeof(BlockHeader) % alignof(BlockHeader) == 0);
+    static_assert(offsetof(BlockHeader, magic) == 0);
     static constexpr uint64_t kMagic = UINT64_C(0x4E4F564144303147);
+
+    [[nodiscard]] bool IsValidDomain(MemoryDomainId domain) const noexcept {
+        return domain < MemoryAccounting::kMaxDomains && domain < m_accounting.DomainCount();
+    }
+
+    static void SaturatingInc(uint64_t& counter) noexcept {
+        if (counter < UINT64_MAX) {
+            ++counter;
+        }
+    }
+
+    // Zero header magic via volatile byte writes so DSE cannot eliminate the
+    // wipe before free() and stale/reused heap blocks cannot match kMagic.
+    static void ZeroHeaderMagic(void* headerPtr) noexcept {
+        volatile unsigned char* magicBytes = static_cast<volatile unsigned char*>(headerPtr);
+        for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+            magicBytes[i] = 0;
+        }
+    }
 
     uint64_t m_instanceId = 0;
     MemoryAccounting& m_accounting;
@@ -265,6 +349,7 @@ private:
     uint64_t m_failOnNth = 0;
     MemoryDomainId m_failTargetDomain = kInvalidMemoryDomain;
     uint64_t m_armedCounter = 0;
+    bool m_failOnNthTriggered = false;
 
     size_t m_failMinSize = 0;
     MemoryDomainId m_failMinSizeDomain = kInvalidMemoryDomain;
@@ -289,7 +374,7 @@ public:
         : m_gate(gate), m_previous(gate.ActiveDomain()) {
         m_gate.SetActiveDomain(domain);
     }
-    ~DomainScope() { m_gate.SetActiveDomain(m_previous); }
+    ~DomainScope() noexcept { m_gate.SetActiveDomain(m_previous); }
     DomainScope(const DomainScope&) = delete;
     DomainScope& operator=(const DomainScope&) = delete;
 
