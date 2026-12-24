@@ -2,7 +2,7 @@
 
 - **汇总日期**：2026-12-24
 - **起始基线**：`bc8b5af`（合并自 `ad91a17`）
-- **本轮收口提交**：`e1d0bcd`（Round 1–5 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、22 组未占用源码深度修复与安全/边界加固、7 组强化回归套件；**18 Done / 32 Blocked**）
+- **本轮收口提交**：`f05f033`（Round 1–6 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、38 组未占用源码深度修复与安全/边界加固、7 组强化回归套件；**18 Done / 32 Blocked**）
 - **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
 - **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
 
@@ -98,3 +98,29 @@
 - `wave13/ios-haptics`（`74ca2a5`）：iOS/Metal 宿主 `DisplayMetricsTransaction`/ProMotion 与自动静音震动契约（Windows 主机 239 项，`MAC-HANDOFF-REQUIRED`）
 - `wave13/qa-shader-gate`（`a7ebf57`）：QA CLI `03_shader_audit` NVSH 校验门禁与仓外 E2E 串联（44/44 + 7/7）
 - `wave13/docs-w12-sync`（`29eb68e`）：Wave 12 同步文档
+
+---
+
+## 五、Round 6 未占用核心模块深度加固收口（`9de196b..f05f033`，16/16 独立复核全过）
+
+全部 16 组均经 3 名独立复核人（`rev-r6-a` 6/6、`rev-r6-b` 5/5、`rev-r6-c` 5/5）在仓外独立重编并复跑通过，严格遵守 ADR-0012 零 STL、无 ABI 破坏、0 冲突合入主线（`+10,743 / -1,307` 行，69 文件）：
+
+1. **RHI 与 RenderCore（Group A，6/6 PASS）**：
+   - `44c6fb3`（`r6-rhi-sync`）：`barrier_compiler.cpp`、`tracker.cpp`、`test_sync.cpp`（RHI 56/6807 双端逐位一致）。
+   - `388bf0e`（`r6-rhi-cmd`）：`command_encoder.{hpp,cpp}`、`command_stream.cpp`、`upload_ring.{hpp,cpp}`（精确有限值/溢出/重叠自拷贝/OOM 回滚）。
+   - `61f7896`（`r6-rhi-compute`）：`compute_reflection.{hpp,cpp}`、`compute_protocol.{hpp,cpp}`、`compute_dispatch.{hpp,cpp}`（P18 10/416 + RHI 52/6405）。
+   - `a96d776`（`r6-rhi-null`）：`null_device.cpp`、`release_owner.{hpp,cpp}`、`rhi_types.cpp`、`format.cpp`（TTAS 并发锁 + `harden_rhi_null` 3/3 2166 项 0 泄漏 + Shipping 0 泄漏）。
+   - `2ec314b`（`r6-rhi-webgl2`）：`webgl2_commands.cpp`、`webgl2_internal.hpp`、`webgl2_test_main.cpp`（真机 Headless Chrome ANGLE WebGL2 22/943 含 GL-19..22 与 `WEBGL_lose_context` + Shipping 0 泄漏）。
+   - `e8e0e29`（`r6-render-canvas`）：`canvas.{hpp,cpp}`、`render_target.cpp`（跨代次保护、失败句柄保留、OOM 回滚、i64 裁剪防溢出）。
+2. **输入、场景快照、呈现精灵、PNG/Probe 与反射（Group B，5/5 PASS）**：
+   - `7651de7`（`r6-input-raw`）：`key_codes.cpp`、`raw_events.cpp`（`harden_input` 138,788 项 3 档 WASM 逐位一致）。
+   - `1f77c4d`（`r6-scene-snap`）：`snapshot/{binary.cpp,json.cpp,snapshot.hpp}`（截断/NaN/循环/UTF-8 校验，43/43 + 20 万层深度防栈溢出）。
+   - `e3ec0f2`（`r6-pres-sprites`）：`quality_controller.cpp`、`quality_quota.cpp`、`sprite_extractor.hpp`、`sprite_map_format.cpp`（P14 1,322 + P22 9,541/9,535 + R2D 12,940）。
+   - `24950c6`（`r6-png-probe`）：`png_decoder_2d.{hpp,cpp}`、`ai_probe/{compiler.cpp,png.cpp}`（PNG 炸弹/块序/尾部字节/NUL 修复，`harden_ai_probe` 1,933 + 76,478 模糊探针 0 泄漏 + Shipping 0 泄漏）。
+   - `3ead3d4`（`r6-refl-val`）：`reflection/{call/call.cpp,value/variant.{hpp,cpp},tests/{test_call,test_value}.cpp}`（双端逐位一致 26/1,217 + 12/768）。
+3. **daScript、基础哈希/目录、着色器与烘焙器、壳层（Group C，5/5 PASS）**：
+   - `48f86e2`（`r6-das-mod`）：`dascript_{diagnostics,runtime_lease,language}.{hpp,cpp}`、`reload/dascript_reload.hpp`（单调生命周期代次、有界上下文池、`reload_dascript` 全过 + Shipping 0 泄漏）。
+   - `646914f`（`r6-hash-cat`）：`flat_hash_map.hpp`、`test_hash.cpp`、`presentation_catalog.cpp`（`foundation` 60/7,741 + `harden_containers` 5,225 + `asset` 96,382）。
+   - `2adc823`（`r6-shader-comp`）：`tools/shader_compiler` NVSH v1/v2、Container v3 与缓存安全校验（45/45 + G06 21 负例 + `test_dx_workflow` 38/38）。
+   - `cc34271`（`r6-asset-baker`）：`tools/asset_baker` 路径/符号链接/图集/Prefab DAG 炸弹与原子发布回滚（35/35 + `COOK-01..06` + `asset_stress` 全过）。
+   - `f05f033`（`r6-shells-hl`）：`shells/headless/runner.{hpp,cpp}`、`shells/android/game/startup_diagnostics.{hpp,cpp}`、`android_vulkan_surface.{hpp,cpp}`（18 组 + 189 项主机契约，诚实标注仅 Windows 主机契约非真机 Android 运行）。
