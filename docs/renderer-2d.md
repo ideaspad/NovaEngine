@@ -110,6 +110,7 @@ public:
 **程序化几何与九宫格网格构建（Wave 9 C10，`22aeb9c`）**：
 - 在 [painter_2d.hpp](../engine/rendering/renderer_2d/geometry/painter_2d.hpp) 扩展 `Painter2D` 高阶程序化图形入口，统一输出至 20 B `Vertex2D` 索引网格通道并遵守全包预检与零部分提交契约：抗锯齿圆角矩形填充与描边（`FillRoundedRectAA` / `StrokeRoundedRectAA`，1 px 羽化裙边、角半径自动钳位且非法值失败关闭）、统一饼图/环形扇区与径向冷却进度扫描（`FillAnnularSector` / `FillRadialCooldown`）、二次/三次贝塞尔曲线描边（`StrokeQuadraticBezier` / `StrokeCubicBezier`，支持自适应 de Casteljau 与定步细分）、带相位偏移与拐角连接保持的虚线折线（`DashPattern2D` / `StrokeDashedPolyline`）以及命令流直录九宫格（`DrawNineSlice`）。
 - 在 [dynamic_mesh.hpp](../engine/rendering/renderer_2d/geometry/dynamic_mesh.hpp) 新增精确九宫格网格构建器 `BuildNineSliceMesh`（`NineSliceMargins`、`NineSliceDesc`、`kNineSliceVertexCount = 16`、`kNineSliceIndexCount = 54`，目标尺寸小于边距之和时按比例安全缩放，同时支持独立调用与 `DynamicMesh2D::BuildNineSliceMesh` 原子填充），完整回归见 [test_painter2d_shapes.cpp](../engine/rendering/renderer_2d/geometry/tests/test_painter2d_shapes.cpp)。
+- **Runtime2D 程序化叠加与组合补间接线（Wave 10，`f4604f8`）**：在 [runtime_app_render.cpp](../engine/runtime_2d/runtime_app_render.cpp) 与 [runtime_presentation_commands.cpp](../engine/runtime_2d/runtime_presentation_commands.cpp) 接通世界/屏幕空间 `Painter2D` 程序化叠加队列（上限 `kMaxProceduralOverlays = 128`，入队前经干跑预检失败关闭：`EnqueueRuntimeRoundedRectAA`、`EnqueueRuntimeStrokeRoundedRectAA`、`EnqueueRuntimeAnnularSector`、`EnqueueRuntimeRadialCooldown`、`EnqueueRuntimeCubicBezier`、`EnqueueRuntimeDashedPolyline`、`EnqueueRuntimeNineSlice`、`ClearRuntimeProceduralOverlays`、`QueryRuntimeProceduralOverlayStats`）及 Wave 9 组合补间序列/并行组（含三次贝塞尔与 `Yoyo`：`SubmitRuntimeTweenSequence`、`SubmitRuntimeTweenGroup`、`SetRuntimeTweenPlaybackRate`、`ReverseRuntimeTween`、`SeekRuntimeTween`），集成回归见 [test_tween_painter_w10.cpp](../tests/presentation/integration/test_tween_painter_w10.cpp)。
 
 ---
 
@@ -284,6 +285,10 @@ struct DrawItem2D {
 | 显式深度不透明组，World2DOpaque | 只有绘制契约允许提前、写深度且无画序依赖的图元可进入。近到远、相等按 stableOrder | 半透明、依赖画序或缺少深度附件时拒绝该配置，不能仅按 isOpaque 提升 |
 | UI，ScreenCanvasUI | 仅按 UI 的 PaintOrder，忽略世界层与深度。嵌入粒子占据宿主指定的连续画序区间 | 按滚动、裁剪、复合层顺序检查像素，禁止跨 UI 指令重排 |
 | 局部 Y-Sort | 限标记子树内按脚底 Y、stableOrder 升序，整组按外层键占一个位置 | 相邻树和其他画布顺序不受影响 |
+
+**确定性量化 Y-Sort 键与 `BatchBreakStats` 断批遥测（Wave 10 C10，`fb3227b`）**：
+- 在 [sorting_group2d.hpp](../engine/rendering/renderer_2d/sorting_group2d.hpp) / [sorting_group2d.cpp](../engine/rendering/renderer_2d/sorting_group2d.cpp) 新增 `SortingMode2D::QuantizedYSort`、`YSortRange2D`（`ValidateYSortRange2D`、`kDefaultYSortQuantizationBits = 24`）、单调整型量化函数 `ComputeQuantizedSortKey` / `ComputeYSortKey` 以及总序复合键 `ComposedSortKey2D`（`PackSortingGroupPrimaryKey`、`ComposeSortingGroupKey`、`ComposeYSortKey`、`ComposeSortingGroupYSortKey`、`ComposeSortingLeafYSortKey`，按 `sortingLayer` / `orderInLayer` / 量化键高位打包并以完整 `SourceOrderKey2D` 确定性消解等 Y 平局，对 NaN/Inf 及 `minY >= maxY` 失败关闭）。
+- 在 [batcher2d.hpp](../engine/rendering/renderer_2d/batcher2d.hpp) / [batcher2d.cpp](../engine/rendering/renderer_2d/batcher2d.cpp) 新增零每帧堆分配的 `BatchBreakStats`（`totalBatches`、`breaksByPipeline`、`breaksByTexture`、`breaksByBlend`、`breaksByScissorClip`、`breaksByMaterialParams`、`breaksByCapacity`、`breaksByOther`、`mergedDrawCalls` 与 `TotalBreaks()`）、纯投影函数 `SummarizeBatchBreakStats` 及只读访问器 `Batcher2D::BreakStats()`，回归覆盖见 [test_renderer2d.cpp](../engine/rendering/renderer_2d/tests/test_renderer2d.cpp)。
 
 **三种身份分别比较。** 以下为 G07、G09 和 G13 的目标契约。上方 `BatchKey` 示意字段不能单独决定合批。
 

@@ -119,7 +119,7 @@ InjectInput 与 [Input §4](./input.md) 使用同一规则。显式 tick 不接�
 
 ## 3. `InspectSceneJson()` 输出示意
 
-以下数值为协议样例，未做性能测量。矩形为逻辑坐标 `[left, top, right, bottom]`，64 位字段以字符串传输。Wave 3（`3130eaf`）在 [ai_probe.hpp](../engine/ai_probe/ai_probe.hpp) / [ai_probe.cpp](../engine/ai_probe/ai_probe.cpp) 通过 `DiagnosticsSources::telemetryCollector` 与 `LocalProbe::SetTelemetryCollector` 接入 C23 [TelemetryCollector](../engine/diagnostics/telemetry.hpp)：当开发档采集器非空且对应子系统存在样本时，`InspectSceneJson()` 额外附带确定性 `"jobs"`、`"uiTheme"`、`"vfx"`、`"scripting"` 快照字段（带单调序号）；未采集的子系统省略不伪填 0，Shipping 下与 Probe 一起严格编译剔除（回归见 [test_ai_probe_telemetry.cpp](../tests/ai_probe/test_ai_probe_telemetry.cpp)、[test_ai_probe_shipping.cpp](../tests/ai_probe/test_ai_probe_shipping.cpp) 与 [tests/ai_probe/verify.py](../tests/ai_probe/verify.py)）。
+以下数值为协议样例，未做性能测量。矩形为逻辑坐标 `[left, top, right, bottom]`，64 位字段以字符串传输。Wave 3（`3130eaf`）在 [ai_probe.hpp](../engine/ai_probe/ai_probe.hpp) / [ai_probe.cpp](../engine/ai_probe/ai_probe.cpp) 通过 `DiagnosticsSources::telemetryCollector` 与 `LocalProbe::SetTelemetryCollector` 接入 C23 [TelemetryCollector](../engine/diagnostics/telemetry.hpp)：当开发档采集器非空且对应子系统存在样本时，`InspectSceneJson()` 额外附带确定性 `"jobs"`、`"uiTheme"`、`"vfx"`、`"scripting"` 快照字段（带单调序号）；Wave 10（`7b9bf47`）进一步在采集器具备 `MemoryResidencyTelemetry` 样本时附带 `"memoryResidency"` 节（`sequence`、`totalActiveBytes`、`globalPeakBytes`、`liveAllocCount`、`refusedFreeRetries`、`lastTrimReclaimedBytes`、`lastTrimSkippedPinnedPools` 及 8 桶 `sizeHistogram` 数组，64 位整数以无损字符串编码）。未采集的子系统省略不伪填 0，Shipping 下与 Probe 一起严格编译剔除且 **0 泄漏符号**（回归见 [test_ai_probe_telemetry.cpp](../tests/ai_probe/test_ai_probe_telemetry.cpp)、[test_ai_probe_shipping.cpp](../tests/ai_probe/test_ai_probe_shipping.cpp) 与 [tests/ai_probe/verify.py](../tests/ai_probe/verify.py)）。
 
 ```json
 {

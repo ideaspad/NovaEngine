@@ -61,6 +61,7 @@
 2. **缩放与震动安全的二维边界收缩**：2D 通过 `ClampCameraPositionToBounds` 按当前旋转与缩放后的实际可见半宽高向内收缩 `worldBounds`（并在震动视觉叠加后保持边界安全），**场景范围小于视野时自动居中而非左右抖动**；
 3. **Trauma 屏幕震动曲线与无障碍护栏**：基于 `trauma ∈ [0, 1]` 线性衰减、确定性 `Pcg32` 晶格噪声与可配置响应曲线 `TraumaCurve`（`Quadratic` $t^2$ 默认 / `Cubic` $t^3$ 重击快速回落）及 `AddTrauma` / `AddShakeImpulse` 驱动独立视觉通道，提供全局 **减少运动 / 关闭震动（`reducedMotion`）** 选项；**严禁震动修改权威玩法朝向**（瞄准方向显式区分 `fixedState` 与 `visualState`）；
 4. **扩展设计中的多相机混合与防环依赖**：每 Viewport 维护按优先级和稳定 ID 排序的 `CameraStack`；支持可中断 Blend（连续切换从当前已混合态出发无跳变）；对位置、旋转和缩放分别插值后重建矩阵；离屏 RenderTexture 相机在提交前检查资源读写顺序，禁止相机同帧采样自身输出。
+5. **Runtime2D `ScriptWorldContext` 玩法手感接线（Wave 10，`49a5875`）**：在 [script_world_api.hpp](../engine/runtime_2d/script_world_api.hpp)、[runtime_script_world.cpp](../engine/runtime_2d/runtime_script_world.cpp) 与 [runtime_app_sim.cpp](../engine/runtime_2d/runtime_app_sim.cpp) 通过非虚 `GameplayProvider`（严格保持冻结虚表 ABI 与零 STL 边界）暴露相机手感与快照 API：`AddCameraTrauma`、`ConfigureCameraShake`（`ScriptCameraShakeConfig`、`ScriptCameraTraumaCurve`）、`ConfigureCameraFollowDeadzone`（`ScriptCameraFollowDeadzoneConfig`）、`SetCameraWorldBounds`、`SetCameraPixelSnap`、`ResetCameraShake`、`QueryCameraSnapshot`（`ScriptCameraSnapshot`）及宿主只读查询 `QueryScriptCameraSnapshot`（同步暴露 Wave 9 场景空间查询 `QueryEntitiesInRect` / `QueryEntitiesInRadius` / `FindNearestEntity`），集成回归见 [test_runtime_gameplay_w10.cpp](../engine/runtime_2d/tests/test_runtime_gameplay_w10.cpp)。
 
 ---
 

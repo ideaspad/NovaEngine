@@ -43,7 +43,7 @@ Android 的 Activity、JNI 桥、打包器须来自同一快照。输入法使�
 
 原生生成器在 `native::Prepare` 填充只读的 `ProjectConfig.initialProjectTextures`。初始化期间借用嵌入的 PNG，运行时在脚本首次 `on_reset` 前解码并注册，`native::Ready` 不重复上传。图集清单最多 64 张纹理，纹理 ID 非零且唯一，宽高均为 1 至 4096，单张 PNG 上限 32 MiB。缺图、尺寸不符或解码失败应修复源资源，禁止跳过检查。该字段改变了配置布局，旧导出须重新生成，应用壳、运行时和 RHI 一并从同代源码重编。
 
-图集清单由 `runtime2d.atlasManifestJson` 指向。每张纹理可提供 `tiles`，例如 `[{"index":7,"x":24,"y":0,"w":40,"h":32}]`。省略或使用空数组时按整图处理。每页最多 4096 项，按唯一的 32 位无符号索引查找，矩形以左上角为原点。归一化端点须与像素矩形吻合。[导出器](../tools/project_builder/nova_builder/atlas_tiles.py)逐项校验。请同时更新 Web 页面、宿主、WASM 和内容。原生的 `InitialProjectTexturePng` 增加了借用的切片表，须用同一版头文件重建。详见[重导与兼容说明](./rfc/0019-runtime-transactions.md#项目-png-图集索引)。
+图集清单由 `runtime2d.atlasManifestJson` 指向。每张纹理可提供 `tiles`，例如 `[{"index":7,"x":24,"y":0,"w":40,"h":32}]`。省略或使用空数组时按整图处理。每页最多 4096 项，按唯一的 32 位无符号索引查找，矩形以左上角为原点。归一化端点须与像素矩形吻合。[导出器](../tools/project_builder/nova_builder/atlas_tiles.py)逐项校验。Wave 10（`0ed53cd`）在 [atlas_tiles.py](../tools/project_builder/nova_builder/atlas_tiles.py) 扩展支持切片可选 `nineSlice`（`validate_nine_slice` 校验四边距非负且不超切片宽高）与 `flipbook`（`validate_flipbook` 校验 `cols`/`rows`/`frameCount`/`fps`/`loop`）元数据校验与规范化（`normalize_atlas_entry`，保持 `parse_atlas_tiles` 兼容），并同步在 [action_map.py](../tools/project_builder/nova_builder/action_map.py) 支持 Wave 9 输入 `profiles`/`analogCalibration`/`combos` 失败关闭校验与编译（回归见 [test_action_map.py](../tools/project_builder/test_action_map.py)）。请同时更新 Web 页面、宿主、WASM 和内容。原生的 `InitialProjectTexturePng` 增加了借用的切片表，须用同一版头文件重建。详见[重导与兼容说明](./rfc/0019-runtime-transactions.md#项目-png-图集索引)。
 
 首次重置也可以打开项目窗口。`ProjectConfig.initialProjectUiFiles` 同步提供嵌入的 RML 和 RCSS。使用 UTF-8、以正斜杠分隔的项目相对路径，路径最多 127 字节，扩展名为 `.rml` 或 `.rcss`。文件内容须为非空 UTF-8 且不含 NUL。旧模板在 `Ready` 中注册界面文件，首次重置可能报告样式表缺失。迁移时将模板和运行时一同更新。
 
