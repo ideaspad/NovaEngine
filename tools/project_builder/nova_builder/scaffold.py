@@ -9,11 +9,20 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
+import tempfile
 from typing import Any
 import zlib
 
-from .path_safety import PathTraversalError, safe_join, validate_identifier
+from .path_safety import (
+    PathTraversalError,
+    assert_no_case_collisions,
+    is_symlink_or_junction,
+    is_windows_reserved_name,
+    safe_join,
+    validate_identifier,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATES = ("minimal", "starter-2d")
@@ -67,15 +76,35 @@ def derive_project_name(game_id: str) -> str:
         return validate_identifier(f"Nova{candidate}"[:63], label="projectName")
 
 
+def _validate_out_dir_path(out_dir: Path) -> None:
+    raw_str = str(out_dir)
+    if not raw_str or not raw_str.strip():
+        raise ScaffoldError("invalid_target_dir", "Target directory path must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+        raise ScaffoldError(
+            "invalid_target_dir",
+            f"Control character rejected in target directory path: {raw_str!r}",
+            {"outDir": raw_str},
+        )
+    leaf = out_dir.name
+    if leaf and (leaf.endswith((" ", ".")) or is_windows_reserved_name(leaf)):
+        raise ScaffoldError(
+            "invalid_target_dir",
+            f"Unsafe or reserved target directory name rejected: {leaf!r}",
+            {"outDir": raw_str},
+        )
+
+
 def _assert_outside_engine_repo(out_dir: Path, repo_root: Path) -> None:
     """Enforce ADR-0022: generated game projects must stay strictly outside the engine repo."""
-    if out_dir.is_symlink():
+    _validate_out_dir_path(out_dir)
+    if is_symlink_or_junction(out_dir):
         raise ScaffoldError(
             "target_symlink_rejected",
-            f"Target directory '{out_dir}' must not be a symlink",
+            f"Target directory '{out_dir}' must not be a symlink or junction",
             {"outDir": str(out_dir)},
         )
-    # Check ancestor symlinks too via realpath + normcase (handles Windows case-insensitivity).
+    # Check ancestor symlinks/junctions too via realpath + normcase (handles Windows case-insensitivity).
     norm_out = Path(os.path.normcase(os.path.realpath(out_dir)))
     norm_repo = Path(os.path.normcase(os.path.realpath(repo_root)))
     if norm_out == norm_repo or norm_out.is_relative_to(norm_repo):
@@ -88,10 +117,11 @@ def _assert_outside_engine_repo(out_dir: Path, repo_root: Path) -> None:
 
 
 def _check_target_dir(out_dir: Path, *, force: bool) -> None:
-    if out_dir.is_symlink():
+    _validate_out_dir_path(out_dir)
+    if is_symlink_or_junction(out_dir):
         raise ScaffoldError(
             "target_symlink_rejected",
-            f"Target directory '{out_dir}' must not be a symlink",
+            f"Target directory '{out_dir}' must not be a symlink or junction",
             {"outDir": str(out_dir)},
         )
     if out_dir.exists() and not out_dir.is_dir():
@@ -106,6 +136,156 @@ def _check_target_dir(out_dir: Path, *, force: bool) -> None:
             f"Target directory '{out_dir}' is not empty. Pass --force to overwrite or choose an empty directory.",
             {"outDir": str(out_dir)},
         )
+
+
+def _write_staged_files(
+    staging_dir: Path,
+    text_files: dict[str, str],
+    binary_files: dict[str, bytes],
+) -> list[str]:
+    assert_no_case_collisions(list(text_files.keys()) + list(binary_files.keys()), label="scaffold output file")
+    created: list[str] = []
+    for rel, content in sorted(text_files.items()):
+        dst = safe_join(staging_dir, rel, label="scaffold output file")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(content, encoding="utf-8", newline="\n")
+        created.append(rel)
+    for rel, payload in sorted(binary_files.items()):
+        dst = safe_join(staging_dir, rel, label="scaffold binary file")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(payload)
+        created.append(rel)
+    return sorted(created)
+
+
+def _commit_staged_dir(
+    raw_out: Path,
+    text_files: dict[str, str],
+    binary_files: dict[str, bytes],
+    *,
+    force: bool,
+) -> tuple[Path, list[str]]:
+    """Stage scaffold files in a sibling temp directory and commit atomically with rollback."""
+    abs_out = Path(os.path.abspath(raw_out))
+    existed_before = abs_out.exists()
+    was_empty_dir = existed_before and abs_out.is_dir() and not any(abs_out.iterdir())
+
+    # Track any newly created parent directories so rollback can prune them if empty.
+    created_parents: list[Path] = []
+    parent = abs_out.parent
+    if not parent.exists():
+        missing_chain: list[Path] = []
+        cur = parent
+        while not cur.exists() and cur != cur.parent:
+            missing_chain.append(cur)
+            cur = cur.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        created_parents = list(missing_chain)
+
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{abs_out.name}.staging-", dir=str(parent)))
+    backup_dir: Path | None = None
+    try:
+        created = _write_staged_files(staging_dir, text_files, binary_files)
+
+        if not existed_before:
+            staging_dir.rename(abs_out)
+        elif was_empty_dir:
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{abs_out.name}.backup-", dir=str(parent)))
+            backup_dir.rmdir()
+            abs_out.rename(backup_dir)
+            try:
+                staging_dir.rename(abs_out)
+            except BaseException:
+                if backup_dir.exists() and not abs_out.exists():
+                    backup_dir.rename(abs_out)
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            backup_dir = None
+        else:
+            if not force:
+                raise ScaffoldError(
+                    "non_empty_target_dir",
+                    f"Target directory '{abs_out}' is not empty. Pass --force to overwrite or choose an empty directory.",
+                    {"outDir": str(abs_out)},
+                )
+            resolved_out = abs_out.resolve()
+            # Pre-validate every target destination (rejecting existing symlinks/junctions).
+            target_pairs: list[tuple[str, Path, Path]] = []
+            for rel in created:
+                src = safe_join(staging_dir, rel, label="staged scaffold file")
+                dst = safe_join(resolved_out, rel, label="scaffold target file")
+                target_pairs.append((rel, src, dst))
+
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{abs_out.name}.backup-", dir=str(parent)))
+            backed_up: list[tuple[Path, Path]] = []
+            newly_placed: list[Path] = []
+            created_subdirs: list[Path] = []
+            try:
+                for rel, src, dst in target_pairs:
+                    # Record missing intermediate subdirectories before creating them.
+                    sub_chain: list[Path] = []
+                    cur_sub = dst.parent
+                    while cur_sub != resolved_out and not cur_sub.exists():
+                        sub_chain.append(cur_sub)
+                        cur_sub = cur_sub.parent
+                    if sub_chain:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        created_subdirs.extend(sub_chain)
+                    if dst.exists():
+                        if dst.is_dir():
+                            raise ScaffoldError(
+                                "target_conflict_directory",
+                                f"Refusing to overwrite directory '{dst}' with file '{rel}'",
+                                {"path": rel},
+                            )
+                        bak = safe_join(backup_dir, rel, label="scaffold backup file")
+                        bak.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(dst, bak)
+                        backed_up.append((dst, bak))
+                    else:
+                        newly_placed.append(dst)
+                    os.replace(src, dst)
+            except BaseException:
+                # Roll back newly placed files, restore overwritten files, and prune empty new dirs.
+                for dst in reversed(newly_placed):
+                    try:
+                        if dst.exists():
+                            dst.unlink()
+                    except OSError:
+                        pass
+                for dst, bak in reversed(backed_up):
+                    try:
+                        if bak.exists():
+                            os.replace(bak, dst)
+                    except OSError:
+                        pass
+                for sub in created_subdirs:
+                    try:
+                        if sub.is_dir() and not any(sub.iterdir()):
+                            sub.rmdir()
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if backup_dir is not None and backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    backup_dir = None
+
+        return abs_out.resolve(), created
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        if not existed_before and abs_out.exists():
+            shutil.rmtree(abs_out, ignore_errors=True)
+        for p in created_parents:
+            try:
+                if p.is_dir() and not any(p.iterdir()):
+                    p.rmdir()
+            except OSError:
+                pass
+        raise
 
 
 def _make_starter_sprite_png(width: int = 16, height: int = 16) -> bytes:
@@ -950,9 +1130,6 @@ def scaffold_project(
     _assert_outside_engine_repo(raw_out, engine_root)
     _check_target_dir(raw_out, force=force)
 
-    raw_out.mkdir(parents=True, exist_ok=True)
-    resolved_out = raw_out.resolve()
-
     is_starter = template == "starter-2d"
     required_files = [
         "scripts/main.das",
@@ -1077,17 +1254,10 @@ def scaffold_project(
         }
         text_files["data/stage_01.json"] = json.dumps(stage_obj, indent=2) + "\n"
 
-    created: list[str] = []
-    for rel, content in sorted(text_files.items()):
-        dst = safe_join(resolved_out, rel, label="scaffold output file")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(content, encoding="utf-8", newline="\n")
-        created.append(rel)
-    for rel, payload in sorted(binary_files.items()):
-        dst = safe_join(resolved_out, rel, label="scaffold binary file")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(payload)
-        created.append(rel)
+    try:
+        resolved_out, created = _commit_staged_dir(raw_out, text_files, binary_files, force=force)
+    except PathTraversalError as exc:
+        raise ScaffoldError("path_traversal_rejected", str(exc), {"outDir": str(raw_out)}) from exc
 
     cli_rel = (engine_root / "tools" / "project_builder" / "nova_build.py").as_posix()
     return {

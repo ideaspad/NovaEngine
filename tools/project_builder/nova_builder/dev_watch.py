@@ -29,7 +29,7 @@ sys.dont_write_bytecode = True
 from .baker_bridge import BakerBridgeError, resolve_effect_compiler
 from .crypto import sha256_hex
 from .locale_graph import FIXED_LOCALES, resolve_locale_graph
-from .path_safety import PathTraversalError, safe_join
+from .path_safety import PathTraversalError, is_symlink_or_junction, safe_join
 from .pipeline import (
     _check_dascript_syntax_and_entry,
     _check_locale_csv_diagnostics,
@@ -1335,6 +1335,9 @@ def format_vfx_preflight_report(report: dict[str, Any]) -> str:
 # Incremental Project Watcher (`nova_build.py dev`)
 # ---------------------------------------------------------------------------
 
+MIN_WATCH_INTERVAL_SECONDS = 0.02
+
+
 @dataclass(frozen=True)
 class FileFingerprint:
     rel_path: str
@@ -1350,6 +1353,7 @@ class SnapshotDiff:
     modified: tuple[str, ...]
     removed: tuple[str, ...]
     domains: tuple[str, ...]
+    renamed: tuple[tuple[str, str], ...] = ()
 
     @property
     def has_changes(self) -> bool:
@@ -1360,6 +1364,7 @@ class SnapshotDiff:
             "added": list(self.added),
             "modified": list(self.modified),
             "removed": list(self.removed),
+            "renamed": [[old, new] for old, new in self.renamed],
             "domains": list(self.domains),
         }
 
@@ -1393,7 +1398,7 @@ def capture_project_snapshot(
 
     # 1. Always track nova.project.json
     cfg_path = root / "nova.project.json"
-    if cfg_path.is_file() and not cfg_path.is_symlink():
+    if cfg_path.is_file() and not is_symlink_or_junction(cfg_path):
         candidates["nova.project.json"] = cfg_path
         # Also track files declared in requiredProjectFiles (e.g. assets/, data/)
         try:
@@ -1406,7 +1411,7 @@ def capture_project_snapshot(
                         p = safe_join(root, rel, label="requiredProjectFiles")
                     except PathTraversalError:
                         continue
-                    if p.is_file() and not p.is_symlink():
+                    if p.is_file() and not is_symlink_or_junction(p):
                         candidates[p.relative_to(root).as_posix()] = p
         except (OSError, ValueError):
             pass
@@ -1414,15 +1419,20 @@ def capture_project_snapshot(
     # 2. Walk standard developer directories: scripts/, ui/, locales/, vfx/
     for dirname in _WATCHED_DIRS:
         sub = root / dirname
-        if not sub.is_dir() or sub.is_symlink():
+        if not sub.is_dir() or is_symlink_or_junction(sub):
             continue
-        for cur_root, dirnames, filenames in os.walk(sub):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIR_NAMES and not d.startswith("."))
+        for cur_root, dirnames, filenames in os.walk(sub, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_DIR_NAMES
+                and not d.startswith(".")
+                and not is_symlink_or_junction(Path(cur_root) / d)
+            )
             for fname in sorted(filenames):
                 if fname.startswith(".") or fname.endswith((".pyc", ".pyo", ".tmp", ".swp")):
                     continue
                 fpath = Path(cur_root) / fname
-                if fpath.is_symlink():
+                if is_symlink_or_junction(fpath):
                     continue
                 rel = fpath.relative_to(root).as_posix()
                 candidates[rel] = fpath
@@ -1462,7 +1472,7 @@ def diff_snapshots(
     previous: dict[str, FileFingerprint],
     current: dict[str, FileFingerprint],
 ) -> SnapshotDiff:
-    """Compute added/modified/removed files and impacted validation domains."""
+    """Compute added/modified/removed/renamed files and impacted validation domains."""
     prev_keys = set(previous.keys())
     curr_keys = set(current.keys())
     added = tuple(sorted(curr_keys - prev_keys))
@@ -1474,6 +1484,19 @@ def diff_snapshots(
         )
     )
 
+    # Pair exact content-hash matches between removed and added files as deterministic renames.
+    removed_by_sig: dict[tuple[int, str], list[str]] = {}
+    for rel in removed:
+        fp = previous[rel]
+        removed_by_sig.setdefault((fp.size, fp.sha256), []).append(rel)
+    renamed_pairs: list[tuple[str, str]] = []
+    for rel in added:
+        fp = current[rel]
+        bucket = removed_by_sig.get((fp.size, fp.sha256))
+        if bucket:
+            old_rel = bucket.pop(0)
+            renamed_pairs.append((old_rel, rel))
+
     domains: set[str] = set()
     for rel in added + modified:
         domains.add(current[rel].domain)
@@ -1484,6 +1507,7 @@ def diff_snapshots(
         modified=modified,
         removed=removed,
         domains=tuple(sorted(domains)),
+        renamed=tuple(renamed_pairs),
     )
 
 
@@ -2358,6 +2382,31 @@ def _summarize_vfx_preflight_cache(
     }
 
 
+def _collect_manifest_referenced_paths(cfg: dict[str, Any]) -> set[str]:
+    """Return normalized POSIX relative paths explicitly referenced by nova.project.json."""
+    refs: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str) and val.strip():
+            refs.add(val.replace("\\", "/").lstrip("./"))
+
+    for key in ("entryScript", "uiRml", "uiRcss"):
+        _add(cfg.get(key))
+    req = cfg.get("requiredProjectFiles")
+    if isinstance(req, list):
+        for item in req:
+            _add(item)
+    locales = cfg.get("locales")
+    if isinstance(locales, dict):
+        for item in locales.values():
+            _add(item)
+    r2d = cfg.get("runtime2d")
+    if isinstance(r2d, dict):
+        for key in ("atlasManifestJson", "actionMapJson", "localeFallbackGraphJson"):
+            _add(r2d.get(key))
+    return refs
+
+
 class DevWatchSession:
     """Stateful incremental watch session tracking per-domain diagnostics & file fingerprints."""
 
@@ -2368,7 +2417,14 @@ class DevWatchSession:
         runner: Path | None = None,
         effect_compiler: Path | None = None,
         env: dict[str, str] | None = None,
+        debounce_seconds: float = 0.0,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
+        if not _is_finite_number(debounce_seconds) or float(debounce_seconds) < 0.0:
+            raise DevWatchError(
+                "invalid_debounce",
+                f"debounce_seconds must be a non-negative finite number, got {debounce_seconds!r}",
+            )
         raw = Path(project_dir)
         if not raw.exists() or not raw.is_dir():
             raise DevWatchError("missing_project_dir", f"Project directory does not exist: {raw}")
@@ -2376,6 +2432,10 @@ class DevWatchSession:
         self.runner = runner
         self.effect_compiler = effect_compiler
         self.env = dict(os.environ if env is None else env)
+        self.debounce_seconds: float = float(debounce_seconds)
+        self._clock_fn: Callable[[], float] = clock_fn
+        self._pending_snapshot: dict[str, FileFingerprint] | None = None
+        self._pending_since: float | None = None
         self.cycle: int = 0
         self.snapshot: dict[str, FileFingerprint] = {}
         self._domain_diags: dict[str, list[dict[str, Any]]] = {d: [] for d in WATCH_DOMAINS}
@@ -2435,13 +2495,20 @@ class DevWatchSession:
 
         targeted: list[str] = []
         for rel in changed_vfx:
-            pf = run_vfx_preflight(
-                self.project_dir,
-                effect_path=Path(rel),
-                tier=self._vfx_tier,
-                effect_compiler=self.effect_compiler,
-                env=self.env,
-            )
+            try:
+                pf = run_vfx_preflight(
+                    self.project_dir,
+                    effect_path=Path(rel),
+                    tier=self._vfx_tier,
+                    effect_compiler=self.effect_compiler,
+                    env=self.env,
+                )
+            except DevWatchError as exc:
+                if exc.code in ("missing_effect_file", "not_a_file"):
+                    # File was deleted/renamed concurrently between snapshot and preflight.
+                    self._vfx_effect_reports.pop(rel, None)
+                    continue
+                raise
             self._vfx_analyzer = str(pf.get("analyzer", self._vfx_analyzer))
             for eff in pf["effects"]:
                 self._vfx_effect_reports[str(eff.get("path", rel))] = eff
@@ -2546,13 +2613,20 @@ class DevWatchSession:
         }
 
     def step(self) -> dict[str, Any] | None:
-        """Poll the project once; returns a structured event on initial pass or file changes, else None."""
+        """Poll the project once; returns a structured event on initial pass or settled file changes, else None."""
         t0 = time.perf_counter()
-        next_snapshot = capture_project_snapshot(self.project_dir, previous=self.snapshot or None)
+        if not self.project_dir.is_dir():
+            raise DevWatchError("missing_project_dir", f"Project directory no longer exists: {self.project_dir}")
+        next_snapshot = capture_project_snapshot(
+            self.project_dir,
+            previous=(self._pending_snapshot if self._pending_snapshot is not None else (self.snapshot or None)),
+        )
 
         if self.cycle == 0:
             self.cycle = 1
             self.snapshot = next_snapshot
+            self._pending_snapshot = None
+            self._pending_since = None
             targeted_vfx = self._run_full_validation()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             initial_diff = SnapshotDiff(added=(), modified=(), removed=(), domains=WATCH_DOMAINS)
@@ -2566,9 +2640,32 @@ class DevWatchSession:
                 targeted_vfx=targeted_vfx,
             )
 
-        diff = diff_snapshots(self.snapshot, next_snapshot)
-        if not diff.has_changes:
-            return None
+        if self.debounce_seconds > 0.0:
+            now = float(self._clock_fn())
+            if self._pending_snapshot is None:
+                if not diff_snapshots(self.snapshot, next_snapshot).has_changes:
+                    return None
+                self._pending_snapshot = next_snapshot
+                self._pending_since = now
+                return None
+            if diff_snapshots(self._pending_snapshot, next_snapshot).has_changes:
+                # More edits arrived while debouncing; reset quiet window.
+                self._pending_snapshot = next_snapshot
+                self._pending_since = now
+                return None
+            if self._pending_since is not None and (now - self._pending_since) < self.debounce_seconds:
+                return None
+            settled_snapshot = self._pending_snapshot
+            self._pending_snapshot = None
+            self._pending_since = None
+            diff = diff_snapshots(self.snapshot, settled_snapshot)
+            if not diff.has_changes:
+                return None
+            next_snapshot = settled_snapshot
+        else:
+            diff = diff_snapshots(self.snapshot, next_snapshot)
+            if not diff.has_changes:
+                return None
 
         self.cycle += 1
         self.snapshot = next_snapshot
@@ -2591,6 +2688,10 @@ class DevWatchSession:
 
         # Incremental domain re-validation for only impacted domains.
         to_validate: set[str] = set(changed_set)
+        if diff.added or diff.removed:
+            referenced = _collect_manifest_referenced_paths(cfg)
+            if any(rel in referenced for rel in (diff.added + diff.removed)):
+                to_validate.add("paths")
         if "paths" in to_validate:
             to_validate.add("vfx")  # Atlas/PNG edits can affect Schema-1 VFX texture bindings.
 
@@ -2701,22 +2802,34 @@ def run_dev_watch(
     project_dir: Path,
     *,
     interval: float = 0.5,
+    debounce: float = 0.0,
     once: bool = False,
     as_json: bool = False,
     runner: Path | None = None,
     effect_compiler: Path | None = None,
     env: dict[str, str] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    max_polls: int | None = None,
 ) -> int:
-    """Run the incremental project watcher; exits cleanly on --once or Ctrl+C."""
-    if not _is_finite_number(interval) or float(interval) <= 0.0:
-        raise DevWatchError("invalid_interval", f"--interval must be a positive finite number, got {interval!r}")
+    """Run the incremental project watcher; exits cleanly on --once, max_polls, or Ctrl+C."""
+    if not _is_finite_number(interval) or float(interval) < MIN_WATCH_INTERVAL_SECONDS:
+        raise DevWatchError(
+            "invalid_interval",
+            f"--interval must be a finite number >= {MIN_WATCH_INTERVAL_SECONDS}s to prevent busy-looping, got {interval!r}",
+        )
+    if not _is_finite_number(debounce) or float(debounce) < 0.0:
+        raise DevWatchError("invalid_debounce", f"--debounce must be a non-negative finite number, got {debounce!r}")
+    if max_polls is not None and (not _is_int_strict(max_polls) or max_polls < 0):
+        raise DevWatchError("invalid_max_polls", f"max_polls must be a non-negative integer, got {max_polls!r}")
 
     session = DevWatchSession(
         project_dir,
         runner=runner,
         effect_compiler=effect_compiler,
         env=env,
+        debounce_seconds=float(debounce),
+        clock_fn=clock_fn,
     )
 
     def _emit(ev: dict[str, Any]) -> None:
@@ -2734,9 +2847,11 @@ def run_dev_watch(
     if not as_json:
         print(f"Watching {session.project_dir} every {float(interval):.2f}s (Ctrl+C to stop)...", flush=True)
 
+    polls = 0
     try:
-        while True:
+        while max_polls is None or polls < max_polls:
             sleep_fn(float(interval))
+            polls += 1
             ev = session.step()
             if ev is not None:
                 _emit(ev)
@@ -2744,3 +2859,4 @@ def run_dev_watch(
         if not as_json:
             print("\nStopped NovaEngine dev watch.", flush=True)
         return 0
+    return 0

@@ -12,13 +12,21 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 sys.dont_write_bytecode = True
 
 from .baker_bridge import BakerBridgeError, resolve_effect_compiler
 from .crypto import sha256_hex
-from .path_safety import PathTraversalError, safe_join, validate_identifier
+from .path_safety import (
+    PathTraversalError,
+    assert_no_case_collisions,
+    is_symlink_or_junction,
+    is_windows_reserved_name,
+    safe_join,
+    validate_identifier,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # Matches NOVA_EXT_MAX_PLUGIN_ID (47) and path_safety.validate_identifier.
@@ -348,7 +356,11 @@ def _derive_display_name(plugin_id: str) -> str:
     candidate = "".join(p[:1].upper() + p[1:] for p in parts)
     if not candidate or not candidate[0].isalnum():
         candidate = "NovaPlugin"
-    return candidate[:63]
+    candidate = candidate[:63]
+    try:
+        return validate_identifier(candidate, label="displayName")
+    except PathTraversalError:
+        return validate_identifier(f"Nova{candidate}"[:63], label="displayName")
 
 
 def _derive_cmake_target(plugin_id: str) -> str:
@@ -360,15 +372,37 @@ def _derive_cmake_target(plugin_id: str) -> str:
 
 def _derive_file_extension(plugin_id: str) -> str:
     ext = re.sub(r"[^a-z0-9]", "", plugin_id.lower())[:15]
-    return ext or "nplug"
+    if not ext or is_windows_reserved_name(ext):
+        return "nplug"
+    return ext
+
+
+def _validate_target_path(target_path: Path) -> None:
+    raw_str = str(target_path)
+    if not raw_str or not raw_str.strip():
+        raise PluginScaffoldError("invalid_target_path", "Target path must not be empty")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+        raise PluginScaffoldError(
+            "invalid_target_path",
+            f"Control character rejected in target path: {raw_str!r}",
+            {"target": raw_str},
+        )
+    leaf = target_path.name
+    if leaf and (leaf.endswith((" ", ".")) or is_windows_reserved_name(leaf)):
+        raise PluginScaffoldError(
+            "invalid_target_path",
+            f"Unsafe or reserved target name rejected: {leaf!r}",
+            {"target": raw_str},
+        )
 
 
 def _assert_outside_engine_repo(target_path: Path, repo_root: Path, *, subject: str) -> None:
     """Enforce ADR-0022: generated external artifacts must stay strictly outside the engine repo."""
-    if target_path.is_symlink():
+    _validate_target_path(target_path)
+    if is_symlink_or_junction(target_path):
         raise PluginScaffoldError(
             "target_symlink_rejected",
-            f"Target path '{target_path}' must not be a symlink",
+            f"Target path '{target_path}' must not be a symlink or junction",
             {"target": str(target_path)},
         )
     norm_out = Path(os.path.normcase(os.path.realpath(target_path)))
@@ -383,10 +417,11 @@ def _assert_outside_engine_repo(target_path: Path, repo_root: Path, *, subject: 
 
 
 def _check_target_dir(out_dir: Path, *, force: bool) -> None:
-    if out_dir.is_symlink():
+    _validate_target_path(out_dir)
+    if is_symlink_or_junction(out_dir):
         raise PluginScaffoldError(
             "target_symlink_rejected",
-            f"Target directory '{out_dir}' must not be a symlink",
+            f"Target directory '{out_dir}' must not be a symlink or junction",
             {"outDir": str(out_dir)},
         )
     if out_dir.exists() and not out_dir.is_dir():
@@ -401,6 +436,139 @@ def _check_target_dir(out_dir: Path, *, force: bool) -> None:
             f"Target directory '{out_dir}' is not empty. Pass --force to overwrite or choose an empty directory.",
             {"outDir": str(out_dir)},
         )
+
+
+def _commit_plugin_staged_dir(
+    raw_out: Path,
+    files_map: dict[str, str],
+    *,
+    force: bool,
+) -> tuple[Path, list[str]]:
+    """Stage plugin scaffold files in a sibling temp dir and commit atomically with rollback."""
+    assert_no_case_collisions(files_map.keys(), label="plugin scaffold file")
+    abs_out = Path(os.path.abspath(raw_out))
+    existed_before = abs_out.exists()
+    was_empty_dir = existed_before and abs_out.is_dir() and not any(abs_out.iterdir())
+
+    created_parents: list[Path] = []
+    parent = abs_out.parent
+    if not parent.exists():
+        missing_chain: list[Path] = []
+        cur = parent
+        while not cur.exists() and cur != cur.parent:
+            missing_chain.append(cur)
+            cur = cur.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        created_parents = list(missing_chain)
+
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{abs_out.name}.staging-", dir=str(parent)))
+    backup_dir: Path | None = None
+    try:
+        created: list[str] = []
+        for rel, content in sorted(files_map.items()):
+            dst = safe_join(staging_dir, rel, label="plugin scaffold file")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(content, encoding="utf-8", newline="\n")
+            created.append(rel)
+
+        if not existed_before:
+            staging_dir.rename(abs_out)
+        elif was_empty_dir:
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{abs_out.name}.backup-", dir=str(parent)))
+            backup_dir.rmdir()
+            abs_out.rename(backup_dir)
+            try:
+                staging_dir.rename(abs_out)
+            except BaseException:
+                if backup_dir.exists() and not abs_out.exists():
+                    backup_dir.rename(abs_out)
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            backup_dir = None
+        else:
+            if not force:
+                raise PluginScaffoldError(
+                    "non_empty_target_dir",
+                    f"Target directory '{abs_out}' is not empty. Pass --force to overwrite or choose an empty directory.",
+                    {"outDir": str(abs_out)},
+                )
+            resolved_out = abs_out.resolve()
+            target_pairs = [
+                (
+                    rel,
+                    safe_join(staging_dir, rel, label="staged plugin file"),
+                    safe_join(resolved_out, rel, label="plugin target file"),
+                )
+                for rel in created
+            ]
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{abs_out.name}.backup-", dir=str(parent)))
+            backed_up: list[tuple[Path, Path]] = []
+            newly_placed: list[Path] = []
+            created_subdirs: list[Path] = []
+            try:
+                for rel, src, dst in target_pairs:
+                    sub_chain: list[Path] = []
+                    cur_sub = dst.parent
+                    while cur_sub != resolved_out and not cur_sub.exists():
+                        sub_chain.append(cur_sub)
+                        cur_sub = cur_sub.parent
+                    if sub_chain:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        created_subdirs.extend(sub_chain)
+                    if dst.exists():
+                        if dst.is_dir():
+                            raise PluginScaffoldError(
+                                "target_conflict_directory",
+                                f"Refusing to overwrite directory '{dst}' with file '{rel}'",
+                                {"path": rel},
+                            )
+                        bak = safe_join(backup_dir, rel, label="plugin backup file")
+                        bak.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(dst, bak)
+                        backed_up.append((dst, bak))
+                    else:
+                        newly_placed.append(dst)
+                    os.replace(src, dst)
+            except BaseException:
+                for dst in reversed(newly_placed):
+                    try:
+                        if dst.exists():
+                            dst.unlink()
+                    except OSError:
+                        pass
+                for dst, bak in reversed(backed_up):
+                    try:
+                        if bak.exists():
+                            os.replace(bak, dst)
+                    except OSError:
+                        pass
+                for sub in created_subdirs:
+                    try:
+                        if sub.is_dir() and not any(sub.iterdir()):
+                            sub.rmdir()
+                    except OSError:
+                        pass
+                raise
+            finally:
+                if backup_dir is not None and backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                    backup_dir = None
+
+        return abs_out.resolve(), sorted(created)
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        if not existed_before and abs_out.exists():
+            shutil.rmtree(abs_out, ignore_errors=True)
+        for p in created_parents:
+            try:
+                if p.is_dir() and not any(p.iterdir()):
+                    p.rmdir()
+            except OSError:
+                pass
+        raise
 
 
 def _render_plugin_manifest(
@@ -969,9 +1137,6 @@ def scaffold_plugin(
     _assert_outside_engine_repo(raw_out, engine_root, subject="native plugin project")
     _check_target_dir(raw_out, force=force)
 
-    raw_out.mkdir(parents=True, exist_ok=True)
-    resolved_out = raw_out.resolve()
-
     manifest_obj = _render_plugin_manifest(valid_id, display_name, cmake_target, file_ext)
     files_map: dict[str, str] = {
         "plugin.manifest.json": json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n",
@@ -980,12 +1145,10 @@ def scaffold_plugin(
         "README.md": _render_plugin_readme(valid_id, display_name, cmake_target, engine_root),
     }
 
-    created: list[str] = []
-    for rel, content in sorted(files_map.items()):
-        dst = safe_join(resolved_out, rel, label="plugin scaffold file")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(content, encoding="utf-8", newline="\n")
-        created.append(rel)
+    try:
+        resolved_out, created = _commit_plugin_staged_dir(raw_out, files_map, force=force)
+    except PathTraversalError as exc:
+        raise PluginScaffoldError("path_traversal_rejected", str(exc), {"outDir": str(raw_out)}) from exc
 
     return {
         "ok": True,
@@ -1090,44 +1253,56 @@ def init_vfx_preset(
     raw_out.parent.mkdir(parents=True, exist_ok=True)
     resolved_out = raw_out.resolve()
 
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{resolved_out.name}.tmp-", dir=str(resolved_out.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     generator = "python_fallback"
-    if resolved_cli is not None:
-        try:
-            proc = subprocess.run(
-                [str(resolved_cli), "init-preset", preset, "--out", str(resolved_out)],
-                env=active_env,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            if effect_compiler is not None:
-                raise PluginScaffoldError(
-                    "vfx_cli_failed",
-                    f"nova_vfx_cook_cli init-preset failed: {exc}",
-                    {"effectCompiler": str(resolved_cli), "preset": preset},
-                ) from exc
-            proc = None
-
-        if proc is not None:
-            if proc.returncode == 0 and resolved_out.is_file():
-                generator = "nef1_cook_cli"
-            elif effect_compiler is not None:
-                err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
-                raise PluginScaffoldError(
-                    "vfx_cli_failed",
-                    f"nova_vfx_cook_cli init-preset exited with code {proc.returncode}: {err_msg}",
-                    {"effectCompiler": str(resolved_cli), "preset": preset, "returncode": proc.returncode},
+    try:
+        if resolved_cli is not None:
+            try:
+                proc = subprocess.run(
+                    [str(resolved_cli), "init-preset", preset, "--out", str(tmp_path)],
+                    env=active_env,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30,
+                    check=False,
                 )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if effect_compiler is not None:
+                    raise PluginScaffoldError(
+                        "vfx_cli_failed",
+                        f"nova_vfx_cook_cli init-preset failed: {exc}",
+                        {"effectCompiler": str(resolved_cli), "preset": preset},
+                    ) from exc
+                proc = None
 
-    if generator == "python_fallback":
-        resolved_out.write_text(_VFX_PRESET_JSON[preset], encoding="utf-8", newline="\n")
+            if proc is not None:
+                if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                    generator = "nef1_cook_cli"
+                elif effect_compiler is not None:
+                    err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise PluginScaffoldError(
+                        "vfx_cli_failed",
+                        f"nova_vfx_cook_cli init-preset exited with code {proc.returncode}: {err_msg}",
+                        {"effectCompiler": str(resolved_cli), "preset": preset, "returncode": proc.returncode},
+                    )
 
-    written_bytes = resolved_out.read_bytes()
-    doc = json.loads(written_bytes.decode("utf-8"))
+        if generator == "python_fallback":
+            tmp_path.write_text(_VFX_PRESET_JSON[preset], encoding="utf-8", newline="\n")
+
+        written_bytes = tmp_path.read_bytes()
+        doc = json.loads(written_bytes.decode("utf-8"))
+        os.replace(tmp_path, resolved_out)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
     cli_rel = (engine_root / "tools" / "project_builder" / "nova_build.py").as_posix()
 
     return {

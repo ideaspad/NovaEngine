@@ -7,8 +7,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import struct
-from typing import Sequence
+from typing import Any, Sequence
+
+_HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_ANY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX128_ANY_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 
 _P = 2**255 - 19
 _L = 2**252 + 27742317777372353535851937790883648493
@@ -85,14 +90,80 @@ def _point_decode(data: bytes) -> tuple[int, int, int, int]:
     return x, y, 1, (x * y) % _P
 
 
+def _require_bytes(value: Any, *, label: str) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    raise ValueError(f"{label} must be bytes-like")
+
+
 def _clamp_scalar(seed: bytes) -> tuple[int, bytes]:
-    if len(seed) != 32:
+    seed_bytes = _require_bytes(seed, label="Ed25519 seed")
+    if len(seed_bytes) != 32:
         raise ValueError("Ed25519 seed must be 32 bytes")
-    h = bytearray(hashlib.sha512(seed).digest())
+    h = bytearray(hashlib.sha512(seed_bytes).digest())
     h[0] &= 248
     h[31] &= 127
     h[31] |= 64
     return int.from_bytes(h[:32], "little"), bytes(h[32:])
+
+
+def constant_time_compare(lhs: bytes | str, rhs: bytes | str) -> bool:
+    """Constant-time equality check for bytes or strings; fails closed on type mismatch."""
+    if isinstance(lhs, (bytes, bytearray, memoryview)) and isinstance(rhs, (bytes, bytearray, memoryview)):
+        return hmac.compare_digest(bytes(lhs), bytes(rhs))
+    if isinstance(lhs, str) and isinstance(rhs, str):
+        return hmac.compare_digest(lhs.encode("utf-8"), rhs.encode("utf-8"))
+    return False
+
+
+def validate_sha256_hex(value: Any, *, label: str = "sha256", allow_uppercase: bool = False) -> str:
+    """Validate an exact 64-character hex SHA-256 digest string and return lowercase hex."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a 64-hex string")
+    pattern = _HEX64_ANY_RE if allow_uppercase else _HEX64_LOWER_RE
+    if not pattern.fullmatch(value):
+        raise ValueError(f"Invalid {label}: expected exact 64-hex digest")
+    return value.lower()
+
+
+def verify_sha256_hex(data: bytes, expected_hex: Any, *, allow_uppercase: bool = False) -> bool:
+    """Verify SHA-256 digest of data against expected_hex using constant-time comparison."""
+    try:
+        raw = _require_bytes(data, label="data")
+        norm_expected = validate_sha256_hex(expected_hex, allow_uppercase=allow_uppercase)
+    except ValueError:
+        return False
+    return constant_time_compare(hashlib.sha256(raw).hexdigest(), norm_expected)
+
+
+def validate_ed25519_seed_hex(value: Any, *, label: str = "Ed25519 seed") -> bytes:
+    """Validate an exact 64-hex Ed25519 secret seed string and return 32 raw bytes."""
+    if not isinstance(value, str) or not _HEX64_ANY_RE.fullmatch(value):
+        raise ValueError(f"Invalid {label}: expected exact 64-hex string (32 bytes)")
+    return bytes.fromhex(value)
+
+
+def validate_ed25519_public_key_hex(value: Any, *, label: str = "Ed25519 public key") -> bytes:
+    """Validate an exact 64-hex Ed25519 public key string and verify it decodes on curve."""
+    if not isinstance(value, str) or not _HEX64_ANY_RE.fullmatch(value):
+        raise ValueError(f"Invalid {label}: expected exact 64-hex string (32 bytes)")
+    raw = bytes.fromhex(value)
+    _point_decode(raw)
+    return raw
+
+
+def validate_ed25519_signature_hex(value: Any, *, label: str = "Ed25519 signature") -> bytes:
+    """Validate an exact 128-hex RFC 8032 Ed25519 signature (canonical R on curve, S < L)."""
+    if not isinstance(value, str) or not _HEX128_ANY_RE.fullmatch(value):
+        raise ValueError(f"Invalid {label}: expected exact 128-hex string (64 bytes)")
+    raw = bytes.fromhex(value)
+    _point_decode(raw[:32])
+    s = int.from_bytes(raw[32:], "little")
+    if s >= _L:
+        raise ValueError(f"Invalid {label}: non-canonical scalar S >= L")
+    return raw
 
 
 def ed25519_public_key(seed: bytes) -> bytes:
@@ -103,40 +174,47 @@ def ed25519_public_key(seed: bytes) -> bytes:
 
 def ed25519_sign(seed: bytes, message: bytes) -> bytes:
     """Sign message using 32-byte secret seed; returns 64-byte RFC 8032 Ed25519 signature."""
+    msg_bytes = _require_bytes(message, label="message")
     scalar, prefix = _clamp_scalar(seed)
     pub = _point_encode(_point_mul(scalar, _BASE))
-    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _L
+    r = int.from_bytes(hashlib.sha512(prefix + msg_bytes).digest(), "little") % _L
     r_enc = _point_encode(_point_mul(r, _BASE))
-    h = int.from_bytes(hashlib.sha512(r_enc + pub + message).digest(), "little") % _L
+    h = int.from_bytes(hashlib.sha512(r_enc + pub + msg_bytes).digest(), "little") % _L
     s = (r + h * scalar) % _L
     return r_enc + s.to_bytes(32, "little")
 
 
 def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     """Verify 64-byte RFC 8032 Ed25519 signature with strict canonical S < L."""
-    if len(public_key) != 32 or len(signature) != 64:
+    try:
+        pub_bytes = _require_bytes(public_key, label="public_key")
+        msg_bytes = _require_bytes(message, label="message")
+        sig_bytes = _require_bytes(signature, label="signature")
+    except ValueError:
         return False
-    r_bytes = signature[:32]
-    s = int.from_bytes(signature[32:], "little")
+    if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+    r_bytes = sig_bytes[:32]
+    s = int.from_bytes(sig_bytes[32:], "little")
     if s >= _L:
         return False
     try:
-        a_pt = _point_decode(public_key)
+        a_pt = _point_decode(pub_bytes)
         r_pt = _point_decode(r_bytes)
     except ValueError:
         return False
-    h = int.from_bytes(hashlib.sha512(r_bytes + public_key + message).digest(), "little") % _L
+    h = int.from_bytes(hashlib.sha512(r_bytes + pub_bytes + msg_bytes).digest(), "little") % _L
     lhs = _point_mul(s, _BASE)
     rhs = _point_add(r_pt, _point_mul(h, a_pt))
     return hmac.compare_digest(_point_encode(lhs), _point_encode(rhs))
 
 
 def sha256_bytes(data: bytes) -> bytes:
-    return hashlib.sha256(data).digest()
+    return hashlib.sha256(_require_bytes(data, label="data")).digest()
 
 
 def sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return hashlib.sha256(_require_bytes(data, label="data")).hexdigest()
 
 
 def canonicalize_update_manifest(
@@ -174,12 +252,18 @@ def canonicalize_update_manifest(
     parts.append(struct.pack("<QQ", schema_hash, feature_hash))
     parts.append(struct.pack("<III", content_version, security_version, min_security_version_floor))
     parts.append(struct.pack("<BI", update_kind_enum, required_representation_bit))
-    parts.append(shell_digest)
-    parts.append(logic_content_digest)
-    parts.append(derived_digest)
+    def _digest32(d: Any, name: str) -> bytes:
+        raw = _require_bytes(d, label=name)
+        if len(raw) != 32:
+            raise ValueError(f"{name} must be exactly 32 bytes (got {len(raw)})")
+        return raw
+
+    parts.append(_digest32(shell_digest, "shell_digest"))
+    parts.append(_digest32(logic_content_digest, "logic_content_digest"))
+    parts.append(_digest32(derived_digest, "derived_digest"))
     parts.append(struct.pack("<I", len(items)))
     for item in items:
         parts.append(_str(item["path"]))
         parts.append(struct.pack("<BIQ", item["declaredKind"], item["representationBit"], item["sizeBytes"]))
-        parts.append(item["sha256"])
+        parts.append(_digest32(item["sha256"], f"item[{item['path']!r}].sha256"))
     return b"".join(parts)

@@ -18,8 +18,32 @@ ProbeFn = Callable[[list[str]], tuple[int, str]]
 WhichFn = Callable[[str, str | None], str | None]
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    try:
+        return list(path.iterdir())
+    except (OSError, ValueError):
+        return []
+
+
 def _default_which(name: str, path_env: str | None) -> str | None:
-    return shutil.which(name, path=path_env)
+    try:
+        return shutil.which(name, path=path_env)
+    except (OSError, ValueError):
+        return None
 
 
 def _default_probe(argv: list[str]) -> tuple[int, str]:
@@ -37,11 +61,29 @@ def _default_probe(argv: list[str]) -> tuple[int, str]:
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
     out = completed.stdout.decode("utf-8", errors="replace").strip()
     first_line = out.splitlines()[0].strip() if out else ""
     return completed.returncode, first_line
+
+
+def _safe_which(which_fn: WhichFn, name: str, path_env: str | None) -> str | None:
+    try:
+        resolved = which_fn(name, path_env)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(resolved, str) or not resolved.strip() or "\x00" in resolved:
+        return None
+    return resolved
+
+
+def _safe_probe(probe_fn: ProbeFn, argv: list[str]) -> tuple[int, str]:
+    try:
+        rc, out = probe_fn(argv)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    return int(rc), str(out or "").strip()
 
 
 def _check_entry(
@@ -72,13 +114,26 @@ def _find_tool(
     extra_files: tuple[Path, ...] = (),
 ) -> str | None:
     for name in candidates:
-        resolved = which_fn(name, path_env)
+        resolved = _safe_which(which_fn, name, path_env)
         if resolved:
             return resolved
     for candidate in extra_files:
-        if candidate.is_file():
+        if _safe_is_file(candidate):
             return str(candidate)
     return None
+
+
+def _probe_version_checked(
+    exe: str,
+    flag: str,
+    probe_fn: ProbeFn,
+) -> tuple[bool, str | None, str | None]:
+    """Run version probe and distinguish healthy invocation (rc==0) from broken shims/errors."""
+    rc, line = _safe_probe(probe_fn, [exe, flag])
+    if rc == 0:
+        return True, (line if line else None), None
+    err_detail = line or f"exit code {rc}"
+    return False, None, f"Probe '{Path(exe).name} {flag}' failed ({err_detail})"
 
 
 def _probe_version(
@@ -86,10 +141,38 @@ def _probe_version(
     flag: str,
     probe_fn: ProbeFn,
 ) -> str | None:
-    rc, line = probe_fn([exe, flag])
-    if rc == 0 and line:
-        return line
-    return line if line else None
+    ok, ver, _ = _probe_version_checked(exe, flag, probe_fn)
+    return ver if ok else None
+
+
+def _check_cli_tool(
+    tool_id: str,
+    name: str,
+    exe: str,
+    flag: str,
+    probe_fn: ProbeFn,
+    *,
+    fallback_hint: str,
+) -> dict[str, Any]:
+    ok, ver, err = _probe_version_checked(exe, flag, probe_fn)
+    if not ok:
+        return _check_entry(
+            tool_id,
+            name,
+            status="warn",
+            found=False,
+            version=None,
+            path=exe,
+            hint=f"{err}. {fallback_hint}",
+        )
+    return _check_entry(
+        tool_id,
+        name,
+        status="ok",
+        found=True,
+        version=ver,
+        path=exe,
+    )
 
 
 def _check_python(version_info: tuple[int, int, int] | None = None) -> dict[str, Any]:
@@ -108,63 +191,27 @@ def _check_python(version_info: tuple[int, int, int] | None = None) -> dict[str,
 
 
 def _check_cmake(path_env: str | None, which_fn: WhichFn, probe_fn: ProbeFn) -> dict[str, Any]:
+    hint = "Install CMake 3.24+ (https://cmake.org/download/) and add it to PATH."
     exe = _find_tool(("cmake",), path_env, which_fn)
     if not exe:
-        return _check_entry(
-            "cmake",
-            "CMake",
-            status="missing",
-            found=False,
-            hint="Install CMake 3.24+ (https://cmake.org/download/) and add it to PATH.",
-        )
-    return _check_entry(
-        "cmake",
-        "CMake",
-        status="ok",
-        found=True,
-        version=_probe_version(exe, "--version", probe_fn),
-        path=exe,
-    )
+        return _check_entry("cmake", "CMake", status="missing", found=False, hint=hint)
+    return _check_cli_tool("cmake", "CMake", exe, "--version", probe_fn, fallback_hint=hint)
 
 
 def _check_ninja(path_env: str | None, which_fn: WhichFn, probe_fn: ProbeFn) -> dict[str, Any]:
+    hint = "Install Ninja (optional but recommended for fast CMake builds) and add it to PATH."
     exe = _find_tool(("ninja",), path_env, which_fn)
     if not exe:
-        return _check_entry(
-            "ninja",
-            "Ninja",
-            status="warn",
-            found=False,
-            hint="Install Ninja (optional but recommended for fast CMake builds) and add it to PATH.",
-        )
-    return _check_entry(
-        "ninja",
-        "Ninja",
-        status="ok",
-        found=True,
-        version=_probe_version(exe, "--version", probe_fn),
-        path=exe,
-    )
+        return _check_entry("ninja", "Ninja", status="warn", found=False, hint=hint)
+    return _check_cli_tool("ninja", "Ninja", exe, "--version", probe_fn, fallback_hint=hint)
 
 
 def _check_node(path_env: str | None, which_fn: WhichFn, probe_fn: ProbeFn) -> dict[str, Any]:
+    hint = "Install Node.js 18+ (required for Web WASM smoke tests and JS script-check runners)."
     exe = _find_tool(("node",), path_env, which_fn)
     if not exe:
-        return _check_entry(
-            "node",
-            "Node.js",
-            status="missing",
-            found=False,
-            hint="Install Node.js 18+ (required for Web WASM smoke tests and JS script-check runners).",
-        )
-    return _check_entry(
-        "node",
-        "Node.js",
-        status="ok",
-        found=True,
-        version=_probe_version(exe, "--version", probe_fn),
-        path=exe,
-    )
+        return _check_entry("node", "Node.js", status="missing", found=False, hint=hint)
+    return _check_cli_tool("node", "Node.js", exe, "--version", probe_fn, fallback_hint=hint)
 
 
 def _check_msvc(
@@ -182,9 +229,20 @@ def _check_msvc(
             found=False,
             hint="MSVC x64 builds require a Windows host.",
         )
+    install_hint = "Install Visual Studio 2022 Build Tools with 'Desktop development with C++' (x64) and activate vcvars64.bat."
     cl_exe = _find_tool(("cl",), path_env, which_fn)
     if cl_exe:
-        _, banner = probe_fn([cl_exe])
+        rc, banner = _safe_probe(probe_fn, [cl_exe])
+        if rc != 0:
+            return _check_entry(
+                "msvc",
+                "MSVC (cl.exe)",
+                status="warn",
+                found=False,
+                version=None,
+                path=cl_exe,
+                hint=f"Probe 'cl.exe' failed ({banner or f'exit code {rc}'}). {install_hint}",
+            )
         return _check_entry(
             "msvc",
             "MSVC (cl.exe)",
@@ -194,54 +252,43 @@ def _check_msvc(
             path=cl_exe,
         )
     # Check if Visual Studio is installed via vswhere without mutating anything.
-    prog_x86 = env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-    vswhere = Path(prog_x86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-    if vswhere.is_file():
-        rc, vs_path = probe_fn([
-            str(vswhere),
-            "-latest",
-            "-requires",
-            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-property",
-            "installationPath",
-        ])
-        if rc == 0 and vs_path:
-            return _check_entry(
-                "msvc",
-                "MSVC (cl.exe)",
-                status="warn",
-                found=False,
-                version=f"VS installed at {vs_path}",
-                path=vs_path,
-                hint="Open 'x64 Native Tools Command Prompt for VS' or run vcvars64.bat before compiling Windows targets.",
-            )
+    prog_x86 = (env.get("ProgramFiles(x86)") or "").strip() or r"C:\Program Files (x86)"
+    if "\x00" not in prog_x86:
+        vswhere = Path(prog_x86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+        if _safe_is_file(vswhere):
+            rc, vs_path = _safe_probe(probe_fn, [
+                str(vswhere),
+                "-latest",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            if rc == 0 and vs_path:
+                return _check_entry(
+                    "msvc",
+                    "MSVC (cl.exe)",
+                    status="warn",
+                    found=False,
+                    version=f"VS installed at {vs_path}",
+                    path=vs_path,
+                    hint="Open 'x64 Native Tools Command Prompt for VS' or run vcvars64.bat before compiling Windows targets.",
+                )
     return _check_entry(
         "msvc",
         "MSVC (cl.exe)",
         status="missing",
         found=False,
-        hint="Install Visual Studio 2022 Build Tools with 'Desktop development with C++' (x64) and activate vcvars64.bat.",
+        hint=install_hint,
     )
 
 
 def _check_clang(path_env: str | None, which_fn: WhichFn, probe_fn: ProbeFn) -> dict[str, Any]:
+    hint = "Install LLVM/Clang and add clang++ to PATH (optional on Windows when MSVC is installed)."
     exe = _find_tool(("clang++", "clang"), path_env, which_fn)
     if not exe:
-        return _check_entry(
-            "clang",
-            "Clang / LLVM",
-            status="missing",
-            found=False,
-            hint="Install LLVM/Clang and add clang++ to PATH (optional on Windows when MSVC is installed).",
-        )
-    return _check_entry(
-        "clang",
-        "Clang / LLVM",
-        status="ok",
-        found=True,
-        version=_probe_version(exe, "--version", probe_fn),
-        path=exe,
-    )
+        return _check_entry("clang", "Clang / LLVM", status="missing", found=False, hint=hint)
+    return _check_cli_tool("clang", "Clang / LLVM", exe, "--version", probe_fn, fallback_hint=hint)
 
 
 def _check_emscripten(
@@ -250,28 +297,16 @@ def _check_emscripten(
     which_fn: WhichFn,
     probe_fn: ProbeFn,
 ) -> dict[str, Any]:
+    hint = "Install emsdk (https://emscripten.org/) and activate emsdk_env (or set EMSDK / PATH) for Web --compile-native."
     extra: list[Path] = []
     emsdk = env.get("EMSDK", "").strip()
-    if emsdk:
+    if emsdk and "\x00" not in emsdk:
         for rel in ("upstream/emscripten/em++.bat", "upstream/emscripten/em++", "upstream/emscripten/emcc.bat", "upstream/emscripten/emcc"):
             extra.append(Path(emsdk) / rel)
     exe = _find_tool(("em++", "emcc"), path_env, which_fn, tuple(extra))
     if not exe:
-        return _check_entry(
-            "emscripten",
-            "Emscripten (em++/emcc)",
-            status="missing",
-            found=False,
-            hint="Install emsdk (https://emscripten.org/) and activate emsdk_env (or set EMSDK / PATH) for Web --compile-native.",
-        )
-    return _check_entry(
-        "emscripten",
-        "Emscripten (em++/emcc)",
-        status="ok",
-        found=True,
-        version=_probe_version(exe, "--version", probe_fn),
-        path=exe,
-    )
+        return _check_entry("emscripten", "Emscripten (em++/emcc)", status="missing", found=False, hint=hint)
+    return _check_cli_tool("emscripten", "Emscripten (em++/emcc)", exe, "--version", probe_fn, fallback_hint=hint)
 
 
 def _check_slang(
@@ -280,29 +315,17 @@ def _check_slang(
     which_fn: WhichFn,
     probe_fn: ProbeFn,
 ) -> dict[str, Any]:
+    hint = "Install Slang (slangc) and add it to PATH or set SLANG_DIR/VULKAN_SDK for custom shader compilation."
     extra: list[Path] = []
     for var in ("SLANG_DIR", "VULKAN_SDK", "NOVA_VULKAN_SDK"):
         val = env.get(var, "").strip()
-        if val:
+        if val and "\x00" not in val:
             base = Path(val)
             extra.extend((base / "bin" / "slangc.exe", base / "Bin" / "slangc.exe", base / "bin" / "slangc"))
     exe = _find_tool(("slangc",), path_env, which_fn, tuple(extra))
     if not exe:
-        return _check_entry(
-            "slang",
-            "Slang (slangc)",
-            status="missing",
-            found=False,
-            hint="Install Slang (slangc) and add it to PATH or set SLANG_DIR/VULKAN_SDK for custom shader compilation.",
-        )
-    return _check_entry(
-        "slang",
-        "Slang (slangc)",
-        status="ok",
-        found=True,
-        version=_probe_version(exe, "-v", probe_fn),
-        path=exe,
-    )
+        return _check_entry("slang", "Slang (slangc)", status="missing", found=False, hint=hint)
+    return _check_cli_tool("slang", "Slang (slangc)", exe, "-v", probe_fn, fallback_hint=hint)
 
 
 def _check_dxc(
@@ -311,35 +334,23 @@ def _check_dxc(
     which_fn: WhichFn,
     probe_fn: ProbeFn,
 ) -> dict[str, Any]:
+    hint = "Install Windows 10/11 SDK or DirectX Shader Compiler (dxc) and add it to PATH for Windows D3D12 DXIL."
     extra: list[Path] = []
     for var in ("VULKAN_SDK", "NOVA_VULKAN_SDK", "DXC_DIR"):
         val = env.get(var, "").strip()
-        if val:
+        if val and "\x00" not in val:
             base = Path(val)
             extra.extend((base / "Bin" / "dxc.exe", base / "bin" / "dxc.exe", base / "bin" / "dxc"))
     exe = _find_tool(("dxc",), path_env, which_fn, tuple(extra))
     if not exe:
-        return _check_entry(
-            "dxc",
-            "DirectX Shader Compiler (dxc)",
-            status="missing",
-            found=False,
-            hint="Install Windows 10/11 SDK or DirectX Shader Compiler (dxc) and add it to PATH for Windows D3D12 DXIL.",
-        )
-    return _check_entry(
-        "dxc",
-        "DirectX Shader Compiler (dxc)",
-        status="ok",
-        found=True,
-        version=_probe_version(exe, "--version", probe_fn),
-        path=exe,
-    )
+        return _check_entry("dxc", "DirectX Shader Compiler (dxc)", status="missing", found=False, hint=hint)
+    return _check_cli_tool("dxc", "DirectX Shader Compiler (dxc)", exe, "--version", probe_fn, fallback_hint=hint)
 
 
 def _check_android_sdk(env: dict[str, str]) -> dict[str, Any]:
     sdk_raw = env.get("ANDROID_SDK_ROOT") or env.get("ANDROID_HOME") or ""
     sdk_raw = sdk_raw.strip()
-    if not sdk_raw:
+    if not sdk_raw or "\x00" in sdk_raw:
         return _check_entry(
             "android_sdk",
             "Android SDK",
@@ -348,7 +359,7 @@ def _check_android_sdk(env: dict[str, str]) -> dict[str, Any]:
             hint="Install Android SDK Command-line Tools (API 29-34) and set ANDROID_SDK_ROOT (or ANDROID_HOME).",
         )
     sdk_path = Path(sdk_raw)
-    if not sdk_path.is_dir():
+    if not _safe_is_dir(sdk_path):
         return _check_entry(
             "android_sdk",
             "Android SDK",
@@ -357,12 +368,12 @@ def _check_android_sdk(env: dict[str, str]) -> dict[str, Any]:
             path=sdk_raw,
             hint=f"ANDROID_SDK_ROOT/ANDROID_HOME points to missing directory '{sdk_raw}'. Update env var to a valid Android SDK.",
         )
-    has_platforms = (sdk_path / "platforms").is_dir() or (sdk_path / "platform-tools").is_dir()
+    has_platforms = _safe_is_dir(sdk_path / "platforms") or _safe_is_dir(sdk_path / "platform-tools")
     return _check_entry(
         "android_sdk",
         "Android SDK",
         status="ok" if has_platforms else "warn",
-        found=True,
+        found=has_platforms,
         version="detected" if has_platforms else "directory present (platforms/platform-tools not found)",
         path=str(sdk_path),
         hint=None if has_platforms else "Install Android SDK platform-tools and API 34 platform via sdkmanager.",
@@ -373,17 +384,17 @@ def _check_android_ndk(env: dict[str, str]) -> dict[str, Any]:
     ndk_path: Path | None = None
     for var in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_ROOT"):
         raw = env.get(var, "").strip()
-        if raw:
+        if raw and "\x00" not in raw:
             cand = Path(raw)
-            if cand.is_dir():
+            if _safe_is_dir(cand):
                 ndk_path = cand
                 break
     if ndk_path is None:
         sdk_raw = (env.get("ANDROID_SDK_ROOT") or env.get("ANDROID_HOME") or "").strip()
-        if sdk_raw:
+        if sdk_raw and "\x00" not in sdk_raw:
             ndk_parent = Path(sdk_raw) / "ndk"
-            if ndk_parent.is_dir():
-                versions = sorted((p for p in ndk_parent.iterdir() if p.is_dir()), reverse=True)
+            if _safe_is_dir(ndk_parent):
+                versions = sorted((p for p in _safe_iterdir(ndk_parent) if _safe_is_dir(p)), reverse=True)
                 if versions:
                     ndk_path = versions[0]
     if ndk_path is None:
@@ -395,7 +406,7 @@ def _check_android_ndk(env: dict[str, str]) -> dict[str, Any]:
             hint="Install Android NDK r26+ (arm64-v8a) and set ANDROID_NDK_HOME.",
         )
     toolchain_cmake = ndk_path / "build" / "cmake" / "android.toolchain.cmake"
-    if not toolchain_cmake.is_file():
+    if not _safe_is_file(toolchain_cmake):
         return _check_entry(
             "android_ndk",
             "Android NDK",
@@ -432,7 +443,7 @@ def _check_xcode(plat: str, path_env: str | None, which_fn: WhichFn, probe_fn: P
             found=False,
             hint="Install Xcode from the Mac App Store and run 'xcode-select --switch /Applications/Xcode.app'.",
         )
-    rc, ver_line = probe_fn([xcodebuild, "-version"])
+    rc, ver_line = _safe_probe(probe_fn, [xcodebuild, "-version"])
     if rc != 0:
         return _check_entry(
             "xcode",
@@ -445,8 +456,18 @@ def _check_xcode(plat: str, path_env: str | None, which_fn: WhichFn, probe_fn: P
     xcrun = _find_tool(("xcrun",), path_env, which_fn)
     sdk_suffix = ""
     if xcrun:
-        sdk_rc, sdk_ver = probe_fn([xcrun, "--sdk", "iphoneos", "--show-sdk-version"])
-        if sdk_rc == 0 and sdk_ver:
+        sdk_rc, sdk_ver = _safe_probe(probe_fn, [xcrun, "--sdk", "iphoneos", "--show-sdk-version"])
+        if sdk_rc != 0:
+            return _check_entry(
+                "xcode",
+                "Xcode & iPhoneOS SDK",
+                status="warn",
+                found=False,
+                version=ver_line or "Xcode",
+                path=xcodebuild,
+                hint="Xcode detected, but iPhoneOS SDK is missing. Install the iOS platform SDK in Xcode Settings > Platforms.",
+            )
+        if sdk_ver:
             sdk_suffix = f" (iPhoneOS SDK {sdk_ver})"
     return _check_entry(
         "xcode",

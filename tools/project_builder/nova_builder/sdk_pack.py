@@ -9,20 +9,48 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gzip
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 from typing import Any
+import zipfile
 
 sys.dont_write_bytecode = True
 
-from .crypto import ed25519_public_key, ed25519_sign, ed25519_verify, sha256_hex
+from .crypto import (
+    constant_time_compare,
+    ed25519_public_key,
+    ed25519_sign,
+    ed25519_verify,
+    sha256_hex,
+    validate_ed25519_public_key_hex,
+    validate_ed25519_seed_hex,
+    validate_ed25519_signature_hex,
+    validate_sha256_hex,
+)
 from .manifest import canonical_json_bytes
-from .path_safety import PathTraversalError, safe_join
+from .path_safety import (
+    PathTraversalError,
+    assert_no_case_collisions,
+    is_symlink_or_junction,
+    is_windows_reserved_name,
+    safe_join,
+)
+
+DETERMINISTIC_MTIME_EPOCH = 1577836800  # 2020-01-01T00:00:00Z
+DETERMINISTIC_ZIP_DATE_TIME = (2020, 1, 1, 0, 0, 0)
+DETERMINISTIC_FILE_MODE = 0o644
+DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB per file
+DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB total
+DEFAULT_MAX_FILES = 10000
 from .profiles import (
     FEATURE_PROFILES,
     PLATFORM_POLICIES,
@@ -88,12 +116,16 @@ def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+
 def _load_json_strict(path: Path, *, label: str) -> dict[str, Any]:
     if not path.is_file():
         raise SdkPackError("missing_file", f"{label} not found: {path}", {"path": str(path)})
     try:
         raw = path.read_text(encoding="utf-8")
-        obj = json.loads(raw, object_pairs_hook=_unique_json_pairs)
+        obj = json.loads(raw, object_pairs_hook=_unique_json_pairs, parse_constant=_reject_json_constant)
     except (OSError, ValueError) as exc:
         raise SdkPackError("malformed_json", f"Invalid {label}: {exc}", {"path": str(path)}) from exc
     if not isinstance(obj, dict):
@@ -220,19 +252,53 @@ def negotiate_sdk_compatibility(
 
 
 def _ensure_out_of_tree(out_dir: Path, repo_root: Path) -> Path:
+    if is_symlink_or_junction(out_dir):
+        raise SdkPackError(
+            "target_symlink_rejected",
+            f"SDK destination '{out_dir}' must not be a symlink or junction",
+            {"out": str(out_dir)},
+        )
     resolved_out = out_dir.resolve()
     resolved_repo = repo_root.resolve()
+    norm_out = Path(os.path.normcase(os.path.realpath(out_dir)))
     roots = [resolved_repo]
     if (resolved_repo.parent / ".git").exists():
         roots.append(resolved_repo.parent.resolve())
     for root in roots:
-        if resolved_out == root or resolved_out.is_relative_to(root) or root.is_relative_to(resolved_out):
+        norm_root = Path(os.path.normcase(os.path.realpath(root)))
+        if (
+            resolved_out == root
+            or resolved_out.is_relative_to(root)
+            or root.is_relative_to(resolved_out)
+            or norm_out == norm_root
+            or norm_out.is_relative_to(norm_root)
+            or norm_root.is_relative_to(norm_out)
+        ):
             raise SdkPackError(
                 "in_tree_destination_forbidden",
                 f"SDK staging destination must be strictly out-of-tree (got '{resolved_out}', repo '{root}')",
                 {"out": str(resolved_out), "repoRoot": str(root)},
             )
     return resolved_out
+
+
+def _validate_archive_member_rel(name: str) -> str:
+    """Validate that an archive member name is a canonical relative POSIX path with no host leak."""
+    if not isinstance(name, str) or not name:
+        raise SdkPackError("invalid_archive_path", "Archive member path must be a non-empty string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        raise SdkPackError("invalid_archive_path", f"Control character in archive path: {name!r}")
+    if "\\" in name or name.startswith("/") or name.startswith("//"):
+        raise SdkPackError("invalid_archive_path", f"Non-POSIX or absolute archive path rejected: {name!r}")
+    if PureWindowsPath(name).drive or ":" in name:
+        raise SdkPackError("invalid_archive_path", f"Host drive or colon leaked in archive path: {name!r}")
+    parts = name.split("/")
+    if any(not part or part in (".", "..") for part in parts):
+        raise SdkPackError("invalid_archive_path", f"Non-canonical or traversal archive path rejected: {name!r}")
+    for part in parts:
+        if part.endswith((" ", ".")) or is_windows_reserved_name(part):
+            raise SdkPackError("invalid_archive_path", f"Unsafe or reserved archive path segment: {name!r}")
+    return name
 
 
 def _detect_engine_version(repo_root: Path) -> str:
@@ -344,8 +410,18 @@ def _collect_sdk_sources(repo_root: Path) -> dict[str, list[tuple[Path, str, str
     templates: list[tuple[Path, str, str]] = []
     builder_tools: list[tuple[Path, str, str]] = []
 
+    def _has_symlink_ancestor(path: Path, stop_at: Path) -> bool:
+        cur = path
+        while True:
+            if is_symlink_or_junction(cur):
+                return True
+            if cur == stop_at or cur == cur.parent:
+                break
+            cur = cur.parent
+        return False
+
     def _add(bucket: list[tuple[Path, str, str]], src: Path, staged_rel: str) -> None:
-        if not src.is_file() or src.is_symlink():
+        if not src.is_file() or _has_symlink_ancestor(src, repo_root):
             return
         repo_rel = src.relative_to(repo_root).as_posix()
         bucket.append((src, staged_rel, repo_rel))
@@ -399,6 +475,12 @@ def _collect_sdk_sources(repo_root: Path) -> dict[str, list[tuple[Path, str, str
     for bucket in (public_headers, templates, builder_tools):
         bucket.sort(key=lambda item: item[1])
 
+    all_staged = [item[1] for bucket in (public_headers, templates, builder_tools) for item in bucket]
+    try:
+        assert_no_case_collisions(all_staged, label="SDK staged path")
+    except PathTraversalError as exc:
+        raise SdkPackError("path_collision_rejected", str(exc)) from exc
+
     if not public_headers:
         raise SdkPackError("missing_sdk_headers", f"No public headers found under {repo_root / 'engine'}")
     if not templates:
@@ -424,9 +506,358 @@ def _load_signing_key(signing_key_path: Path) -> tuple[int, bytes]:
     seed_hex = data.get("seedHex")
     if type(key_id) is not int or key_id <= 0:
         raise SdkPackError("invalid_signing_key", "signing key 'keyId' must be a positive integer")
-    if not isinstance(seed_hex, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", seed_hex.strip()):
+    if not isinstance(seed_hex, str):
         raise SdkPackError("invalid_signing_key", "signing key 'seedHex' must be a 64-hex Ed25519 seed")
-    return key_id, bytes.fromhex(seed_hex.strip())
+    try:
+        seed = validate_ed25519_seed_hex(seed_hex.strip(), label="signing key 'seedHex'")
+    except ValueError as exc:
+        raise SdkPackError("invalid_signing_key", str(exc)) from exc
+    return key_id, seed
+
+
+def _validate_size_caps(max_file_bytes: int, max_total_bytes: int, max_files: int) -> None:
+    for name, val in (
+        ("max_file_bytes", max_file_bytes),
+        ("max_total_bytes", max_total_bytes),
+        ("max_files", max_files),
+    ):
+        if type(val) is not int or val <= 0:
+            raise SdkPackError("invalid_size_cap", f"{name} must be a positive integer (got {val!r})")
+
+
+def create_deterministic_sdk_archive(
+    sdk_dir: Path,
+    archive_path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    max_files: int = DEFAULT_MAX_FILES,
+) -> dict[str, Any]:
+    """Create a reproducible .zip or .tar.gz archive from a staged SDK directory.
+
+    Guarantees:
+      - Lexicographically sorted canonical relative POSIX entries
+      - Fixed timestamps (2020-01-01T00:00:00Z) and permissions (0644, uid/gid 0)
+      - Zero host paths leaked in archive member names or gzip headers
+      - Strict per-file, total-byte, and file-count size caps; symlinks/junctions rejected
+    """
+    _validate_size_caps(max_file_bytes, max_total_bytes, max_files)
+    if is_symlink_or_junction(sdk_dir) or not sdk_dir.is_dir():
+        raise SdkPackError("missing_sdk_dir", f"SDK directory not found or invalid: {sdk_dir}")
+    if is_symlink_or_junction(archive_path):
+        raise SdkPackError("target_symlink_rejected", f"Archive path must not be a symlink or junction: {archive_path}")
+
+    resolved_sdk = sdk_dir.resolve()
+    name_lower = archive_path.name.lower()
+    if name_lower.endswith(".zip"):
+        fmt = "zip"
+    elif name_lower.endswith((".tar.gz", ".tgz")):
+        fmt = "tar.gz"
+    elif name_lower.endswith(".tar"):
+        fmt = "tar"
+    else:
+        raise SdkPackError(
+            "unsupported_archive_format",
+            f"Unsupported SDK archive format for '{archive_path.name}'; expected .zip, .tar.gz, .tgz, or .tar",
+            {"archivePath": str(archive_path)},
+        )
+
+    rel_entries: list[tuple[str, Path]] = []
+    for cur_root, dirnames, filenames in os.walk(resolved_sdk, followlinks=False):
+        clean_dirs: list[str] = []
+        for d in sorted(dirnames):
+            dp = Path(cur_root) / d
+            if is_symlink_or_junction(dp):
+                raise SdkPackError("symlink_rejected", f"Symlink or junction rejected in SDK directory: {dp.name}")
+            if d == "__pycache__":
+                continue
+            clean_dirs.append(d)
+        dirnames[:] = clean_dirs
+        for fname in sorted(filenames):
+            fp = Path(cur_root) / fname
+            if is_symlink_or_junction(fp):
+                raise SdkPackError("symlink_rejected", f"Symlink or junction rejected in SDK directory: {fname}")
+            if fname.endswith(".pyc"):
+                continue
+            rel = fp.relative_to(resolved_sdk).as_posix()
+            _validate_archive_member_rel(rel)
+            safe_join(resolved_sdk, rel, label="SDK archive member")
+            rel_entries.append((rel, fp))
+
+    rel_entries.sort(key=lambda item: item[0])
+    try:
+        assert_no_case_collisions([rel for rel, _ in rel_entries], label="SDK archive member")
+    except PathTraversalError as exc:
+        raise SdkPackError("path_collision_rejected", str(exc)) from exc
+
+    if len(rel_entries) > max_files:
+        raise SdkPackError(
+            "size_cap_exceeded",
+            f"SDK archive file count {len(rel_entries)} exceeds max_files cap {max_files}",
+            {"fileCount": len(rel_entries), "maxFiles": max_files},
+        )
+
+    payloads: list[tuple[str, bytes]] = []
+    total_bytes = 0
+    for rel, fp in rel_entries:
+        st_size = fp.stat().st_size
+        if st_size > max_file_bytes:
+            raise SdkPackError(
+                "size_cap_exceeded",
+                f"SDK file '{rel}' ({st_size} bytes) exceeds max_file_bytes cap {max_file_bytes}",
+                {"path": rel, "sizeBytes": st_size, "maxFileBytes": max_file_bytes},
+            )
+        if total_bytes + st_size > max_total_bytes:
+            raise SdkPackError(
+                "size_cap_exceeded",
+                f"SDK archive total size exceeds max_total_bytes cap {max_total_bytes}",
+                {"totalBytes": total_bytes + st_size, "maxTotalBytes": max_total_bytes},
+            )
+        raw = fp.read_bytes()
+        if len(raw) > max_file_bytes or total_bytes + len(raw) > max_total_bytes:
+            raise SdkPackError("size_cap_exceeded", f"SDK file '{rel}' exceeded size cap while reading")
+        total_bytes += len(raw)
+        payloads.append((rel, raw))
+
+    abs_archive = Path(os.path.abspath(archive_path))
+    abs_archive.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{abs_archive.name}.tmp-", dir=str(abs_archive.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if fmt == "zip":
+            with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                for rel, raw in payloads:
+                    zi = zipfile.ZipInfo(filename=rel, date_time=DETERMINISTIC_ZIP_DATE_TIME)
+                    zi.create_system = 3  # Unix
+                    zi.external_attr = (0o100000 | DETERMINISTIC_FILE_MODE) << 16
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zf.writestr(zi, raw)
+        elif fmt == "tar.gz":
+            with tmp_path.open("wb") as raw_fp:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fp, compresslevel=9, mtime=0) as gz_fp:
+                    with tarfile.TarFile(fileobj=gz_fp, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                        for rel, raw in payloads:
+                            ti = tarfile.TarInfo(name=rel)
+                            ti.size = len(raw)
+                            ti.mtime = DETERMINISTIC_MTIME_EPOCH
+                            ti.mode = DETERMINISTIC_FILE_MODE
+                            ti.uid = 0
+                            ti.gid = 0
+                            ti.uname = ""
+                            ti.gname = ""
+                            ti.type = tarfile.REGTYPE
+                            tf.addfile(ti, io.BytesIO(raw))
+        else:
+            with tarfile.open(tmp_path, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                for rel, raw in payloads:
+                    ti = tarfile.TarInfo(name=rel)
+                    ti.size = len(raw)
+                    ti.mtime = DETERMINISTIC_MTIME_EPOCH
+                    ti.mode = DETERMINISTIC_FILE_MODE
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    ti.type = tarfile.REGTYPE
+                    tf.addfile(ti, io.BytesIO(raw))
+
+        archive_sha = sha256_hex(tmp_path.read_bytes())
+        os.replace(tmp_path, abs_archive)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+    return {
+        "ok": True,
+        "archivePath": str(abs_archive.resolve()),
+        "format": fmt,
+        "archiveSha256": archive_sha,
+        "fileCount": len(payloads),
+        "totalBytes": total_bytes,
+        "entries": [rel for rel, _ in payloads],
+    }
+
+
+def verify_sdk_archive(
+    archive_path: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    max_files: int = DEFAULT_MAX_FILES,
+) -> dict[str, Any]:
+    """Verify deterministic structure, path safety, size caps, and manifest integrity of an SDK archive."""
+    _validate_size_caps(max_file_bytes, max_total_bytes, max_files)
+    errors: list[str] = []
+    if is_symlink_or_junction(archive_path) or not archive_path.is_file():
+        return {"ok": False, "errors": [f"SDK archive not found or invalid: {archive_path}"], "entries": []}
+
+    name_lower = archive_path.name.lower()
+    entries: list[str] = []
+    contents: dict[str, bytes] = {}
+    total_bytes = 0
+
+    try:
+        if name_lower.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, mode="r") as zf:
+                infos = zf.infolist()
+                if len(infos) > max_files:
+                    errors.append(f"SIZE_CAP_EXCEEDED: archive file count {len(infos)} > {max_files}")
+                for info in infos:
+                    if info.is_dir():
+                        errors.append(f"UNEXPECTED_DIR_ENTRY: '{info.filename}'")
+                        continue
+                    mode_type = (info.external_attr >> 16) & 0o170000
+                    if mode_type == 0o120000:
+                        errors.append(f"SYMLINK_REJECTED: '{info.filename}'")
+                        continue
+                    try:
+                        rel = _validate_archive_member_rel(info.filename)
+                    except SdkPackError as exc:
+                        errors.append(f"INVALID_ARCHIVE_PATH: {exc.message}")
+                        continue
+                    if rel in contents:
+                        errors.append(f"DUPLICATE_ENTRY: '{rel}'")
+                        continue
+                    if info.file_size > max_file_bytes:
+                        errors.append(f"SIZE_CAP_EXCEEDED: '{rel}' size {info.file_size} > {max_file_bytes}")
+                        continue
+                    if total_bytes + info.file_size > max_total_bytes:
+                        errors.append(f"SIZE_CAP_EXCEEDED: total archive bytes > {max_total_bytes}")
+                        break
+                    with zf.open(info, "r") as stream:
+                        raw = stream.read(max_file_bytes + 1)
+                    if len(raw) > max_file_bytes or total_bytes + len(raw) > max_total_bytes:
+                        errors.append(f"SIZE_CAP_EXCEEDED: '{rel}' uncompressed size exceeded cap")
+                        break
+                    total_bytes += len(raw)
+                    entries.append(rel)
+                    contents[rel] = raw
+        elif name_lower.endswith((".tar.gz", ".tgz", ".tar")):
+            with tarfile.open(archive_path, mode="r:*") as tf:
+                members = tf.getmembers()
+                if len(members) > max_files:
+                    errors.append(f"SIZE_CAP_EXCEEDED: archive file count {len(members)} > {max_files}")
+                for member in members:
+                    if member.issym() or member.islnk():
+                        errors.append(f"SYMLINK_REJECTED: '{member.name}'")
+                        continue
+                    if not member.isfile():
+                        errors.append(f"NON_REGULAR_MEMBER: '{member.name}'")
+                        continue
+                    try:
+                        rel = _validate_archive_member_rel(member.name)
+                    except SdkPackError as exc:
+                        errors.append(f"INVALID_ARCHIVE_PATH: {exc.message}")
+                        continue
+                    if rel in contents:
+                        errors.append(f"DUPLICATE_ENTRY: '{rel}'")
+                        continue
+                    if member.size > max_file_bytes:
+                        errors.append(f"SIZE_CAP_EXCEEDED: '{rel}' size {member.size} > {max_file_bytes}")
+                        continue
+                    if total_bytes + member.size > max_total_bytes:
+                        errors.append(f"SIZE_CAP_EXCEEDED: total archive bytes > {max_total_bytes}")
+                        break
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        errors.append(f"UNREADABLE_MEMBER: '{rel}'")
+                        continue
+                    raw = extracted.read(max_file_bytes + 1)
+                    if len(raw) > max_file_bytes or total_bytes + len(raw) > max_total_bytes:
+                        errors.append(f"SIZE_CAP_EXCEEDED: '{rel}' uncompressed size exceeded cap")
+                        break
+                    total_bytes += len(raw)
+                    entries.append(rel)
+                    contents[rel] = raw
+        else:
+            return {"ok": False, "errors": [f"UNSUPPORTED_FORMAT: '{archive_path.name}'"], "entries": []}
+    except (OSError, zipfile.BadZipFile, tarfile.TarError, EOFError) as exc:
+        return {"ok": False, "errors": [f"CORRUPT_ARCHIVE: {exc}"], "entries": []}
+
+    if entries != sorted(entries):
+        errors.append("UNSORTED_ARCHIVE_ENTRIES: archive members are not in canonical sorted order")
+
+    try:
+        assert_no_case_collisions(entries, label="archive member")
+    except PathTraversalError as exc:
+        errors.append(f"CASE_COLLISION: {exc}")
+
+    if "sdk_manifest.json" not in contents:
+        errors.append("MISSING_MANIFEST: sdk_manifest.json not present in archive")
+    else:
+        try:
+            manifest = json.loads(
+                contents["sdk_manifest.json"].decode("utf-8"),
+                object_pairs_hook=_unique_json_pairs,
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            errors.append(f"MALFORMED_MANIFEST: {exc}")
+            manifest = None
+        if manifest is not None and not isinstance(manifest, dict):
+            errors.append("MALFORMED_MANIFEST: sdk_manifest.json root must be a JSON object")
+        elif isinstance(manifest, dict):
+            checksums = manifest.get("checksums")
+            if not isinstance(checksums, dict):
+                errors.append("INVALID_CHECKSUMS: checksums must be a JSON object")
+            else:
+                declared: set[str] = {"sdk_manifest.json"}
+                for cat_name in ("publicHeaders", "templates", "builderTools"):
+                    cat = checksums.get(cat_name)
+                    if not isinstance(cat, dict) or not isinstance(cat.get("files"), list) or not cat["files"]:
+                        errors.append(f"MISSING_CATEGORY: checksums.{cat_name} must be an object with non-empty files")
+                        continue
+                    if cat.get("count") != len(cat["files"]):
+                        errors.append(
+                            f"COUNT_MISMATCH: checksums.{cat_name}.count={cat.get('count')!r} != {len(cat['files'])}"
+                        )
+                    valid_entries: list[dict[str, Any]] = []
+                    for entry in cat["files"]:
+                        rel = entry.get("path") if isinstance(entry, dict) else None
+                        sha = entry.get("sha256") if isinstance(entry, dict) else None
+                        size = entry.get("sizeBytes") if isinstance(entry, dict) else None
+                        if not isinstance(rel, str) or rel not in contents:
+                            errors.append(f"MISSING_ARCHIVE_FILE: '{rel}'")
+                            continue
+                        declared.add(rel)
+                        raw = contents[rel]
+                        if type(size) is not int or len(raw) != size:
+                            errors.append(f"SIZE_MISMATCH: '{rel}' expected {size!r}, got {len(raw)}")
+                        actual_sha = sha256_hex(raw)
+                        try:
+                            norm_sha = validate_sha256_hex(sha, label=f"{rel}.sha256")
+                        except ValueError:
+                            norm_sha = ""
+                        if not norm_sha or not constant_time_compare(actual_sha, norm_sha):
+                            errors.append(f"DIGEST_MISMATCH: '{rel}'")
+                        valid_entries.append(entry)
+                    recomputed_agg = _category_aggregate_sha256(valid_entries)
+                    if not isinstance(cat.get("aggregateSha256"), str) or not constant_time_compare(
+                        cat.get("aggregateSha256", ""), recomputed_agg
+                    ):
+                        errors.append(f"AGGREGATE_DIGEST_MISMATCH: checksums.{cat_name}")
+                recomputed_content = sha256_hex(canonical_json_bytes(checksums))
+                if not isinstance(manifest.get("contentDigestSha256"), str) or not constant_time_compare(
+                    manifest.get("contentDigestSha256", ""), recomputed_content
+                ):
+                    errors.append("CONTENT_DIGEST_MISMATCH: sdk_manifest.json contentDigestSha256 mismatch")
+                for rel in entries:
+                    if rel not in declared:
+                        errors.append(f"UNDECLARED_ARCHIVE_FILE: '{rel}'")
+
+    return {
+        "ok": len(errors) == 0,
+        "archivePath": str(archive_path.resolve()),
+        "entryCount": len(entries),
+        "totalBytes": total_bytes,
+        "entries": entries,
+        "errors": errors,
+    }
 
 
 def pack_sdk(
@@ -438,10 +869,24 @@ def pack_sdk(
     min_supported_engine_version: str | None = None,
     git_commit: str | None = None,
     signing_key_path: Path | None = None,
+    archive_path: Path | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    max_files: int = DEFAULT_MAX_FILES,
 ) -> dict[str, Any]:
     """Package a clean, reproducible NovaEngine SDK staging layout & sdk_manifest.json out-of-tree."""
+    _validate_size_caps(max_file_bytes, max_total_bytes, max_files)
     root = (repo_root or REPO_ROOT).resolve()
     dest = _ensure_out_of_tree(out_dir, root)
+    if dest.exists() and not dest.is_dir():
+        raise SdkPackError(
+            "target_not_directory",
+            f"SDK destination '{dest}' exists and is not a directory",
+            {"out": str(dest)},
+        )
+    resolved_archive: Path | None = None
+    if archive_path is not None:
+        resolved_archive = _ensure_out_of_tree(archive_path, root)
 
     eff_version = sdk_version or _detect_engine_version(root)
     if parse_semver(eff_version) is None:
@@ -482,10 +927,33 @@ def pack_sdk(
         for cat_name in ("publicHeaders", "templates", "builderTools"):
             entries: list[dict[str, Any]] = []
             for src_path, staged_rel, repo_rel in collected[cat_name]:
+                total_files += 1
+                if total_files > max_files:
+                    raise SdkPackError(
+                        "size_cap_exceeded",
+                        f"SDK file count exceeds max_files cap {max_files}",
+                        {"maxFiles": max_files},
+                    )
+                st_size = src_path.stat().st_size
+                if st_size > max_file_bytes:
+                    raise SdkPackError(
+                        "size_cap_exceeded",
+                        f"SDK source '{staged_rel}' ({st_size} bytes) exceeds max_file_bytes cap {max_file_bytes}",
+                        {"path": staged_rel, "sizeBytes": st_size, "maxFileBytes": max_file_bytes},
+                    )
+                if total_bytes + st_size > max_total_bytes:
+                    raise SdkPackError(
+                        "size_cap_exceeded",
+                        f"SDK total size exceeds max_total_bytes cap {max_total_bytes}",
+                        {"totalBytes": total_bytes + st_size, "maxTotalBytes": max_total_bytes},
+                    )
                 dst_path = safe_join(staging, staged_rel, label=f"staged {cat_name} path")
                 dst_path.parent.mkdir(parents=True, exist_ok=True)
                 raw = src_path.read_bytes()
+                if len(raw) > max_file_bytes or total_bytes + len(raw) > max_total_bytes:
+                    raise SdkPackError("size_cap_exceeded", f"SDK source '{staged_rel}' exceeded size cap")
                 dst_path.write_bytes(raw)
+                os.utime(dst_path, (DETERMINISTIC_MTIME_EPOCH, DETERMINISTIC_MTIME_EPOCH))
                 digest = sha256_hex(raw)
                 entries.append(
                     {
@@ -495,7 +963,6 @@ def pack_sdk(
                         "sha256": digest,
                     }
                 )
-                total_files += 1
                 total_bytes += len(raw)
 
             checksums[cat_name] = {
@@ -560,7 +1027,9 @@ def pack_sdk(
             manifest["signing"]["signatureHex"] = ed25519_sign(seed, payload).hex()
 
         manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode("utf-8")
-        (staging / "sdk_manifest.json").write_bytes(manifest_bytes)
+        staged_manifest = staging / "sdk_manifest.json"
+        staged_manifest.write_bytes(manifest_bytes)
+        os.utime(staged_manifest, (DETERMINISTIC_MTIME_EPOCH, DETERMINISTIC_MTIME_EPOCH))
 
         # Atomic-style publish with clean rollback if destination swap fails.
         backup: Path | None = None
@@ -583,7 +1052,7 @@ def pack_sdk(
         raise
 
     manifest_path = dest / "sdk_manifest.json"
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "sdkDir": str(dest),
         "manifestPath": str(manifest_path),
@@ -597,18 +1066,38 @@ def pack_sdk(
         "totalBytes": total_bytes,
         "signed": signing_key_path is not None,
     }
+    if resolved_archive is not None:
+        arch = create_deterministic_sdk_archive(
+            dest,
+            resolved_archive,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=max_total_bytes,
+            max_files=max_files,
+        )
+        result["archivePath"] = arch["archivePath"]
+        result["archiveSha256"] = arch["archiveSha256"]
+        result["archiveFormat"] = arch["format"]
+    return result
 
 
 def verify_sdk_package(
     sdk_manifest_path: Path,
     *,
     trusted_public_keys_hex: set[str] | list[str] | tuple[str, ...] | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    max_files: int = DEFAULT_MAX_FILES,
 ) -> dict[str, Any]:
     """Verify an SDK staging directory against sdk_manifest.json (digests, tamper, injection, signature)."""
+    _validate_size_caps(max_file_bytes, max_total_bytes, max_files)
+    if is_symlink_or_junction(sdk_manifest_path):
+        return {"ok": False, "errors": [f"SYMLINK_REJECTED: SDK manifest must not be a symlink: {sdk_manifest_path}"], "signatureVerified": False}
     mpath = sdk_manifest_path.resolve()
     errors: list[str] = []
     if not mpath.is_file():
         return {"ok": False, "errors": [f"SDK manifest not found: {mpath}"], "signatureVerified": False}
+    if mpath.stat().st_size > max_file_bytes:
+        return {"ok": False, "errors": [f"SIZE_CAP_EXCEEDED: sdk_manifest.json exceeds {max_file_bytes} bytes"], "signatureVerified": False}
 
     try:
         manifest = _load_json_strict(mpath, label="sdk_manifest.json")
@@ -656,6 +1145,7 @@ def verify_sdk_package(
     checksums = manifest.get("checksums")
     declared_paths: set[str] = set()
     checked_files = 0
+    total_verified_bytes = 0
     if not isinstance(checksums, dict):
         errors.append("INVALID_CHECKSUMS: checksums must be a JSON object")
     else:
@@ -683,6 +1173,9 @@ def verify_sdk_package(
                 if not isinstance(rel, str) or not rel:
                     errors.append(f"INVALID_ENTRY_PATH: missing path in checksums.{cat_name}")
                     continue
+                if checked_files >= max_files:
+                    errors.append(f"SIZE_CAP_EXCEEDED: manifest declares more than {max_files} files")
+                    break
                 try:
                     disk = safe_join(sdk_root, rel, label=f"checksums.{cat_name}.path")
                 except PathTraversalError as exc:
@@ -698,30 +1191,51 @@ def verify_sdk_package(
                 declared_paths.add(norm_rel)
 
                 unres = sdk_root.joinpath(*norm_rel.split("/"))
-                if unres.is_symlink() or disk.is_symlink():
-                    errors.append(f"SYMLINK_REJECTED: '{norm_rel}' must not be a symlink")
+                if is_symlink_or_junction(unres) or is_symlink_or_junction(disk):
+                    errors.append(f"SYMLINK_REJECTED: '{norm_rel}' must not be a symlink or junction")
                     continue
                 if not disk.is_file():
                     errors.append(f"MISSING_STAGED_FILE: '{norm_rel}' not found on disk")
                     continue
+                disk_size = disk.stat().st_size
+                if disk_size > max_file_bytes:
+                    errors.append(f"SIZE_CAP_EXCEEDED: '{norm_rel}' ({disk_size} bytes) > {max_file_bytes}")
+                    continue
+                if total_verified_bytes + disk_size > max_total_bytes:
+                    errors.append(f"SIZE_CAP_EXCEEDED: total verified SDK bytes > {max_total_bytes}")
+                    continue
                 raw = disk.read_bytes()
+                total_verified_bytes += len(raw)
                 if type(size) is not int or len(raw) != size:
                     errors.append(f"SIZE_MISMATCH: '{norm_rel}' expected {size!r} bytes, got {len(raw)}")
                 actual_sha = sha256_hex(raw)
-                if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha) or actual_sha != sha:
+                try:
+                    norm_sha = validate_sha256_hex(sha, label=f"{norm_rel}.sha256")
+                except ValueError:
+                    norm_sha = ""
+                if not norm_sha or not constant_time_compare(actual_sha, norm_sha):
                     errors.append(f"DIGEST_MISMATCH: '{norm_rel}' expected {sha!r}, got {actual_sha}")
                 checked_files += 1
                 valid_entries.append(entry)
 
             recomputed_agg = _category_aggregate_sha256(valid_entries)
-            if cat.get("aggregateSha256") != recomputed_agg:
+            if not isinstance(cat.get("aggregateSha256"), str) or not constant_time_compare(
+                cat.get("aggregateSha256", ""), recomputed_agg
+            ):
                 errors.append(
                     f"AGGREGATE_DIGEST_MISMATCH: checksums.{cat_name}.aggregateSha256="
                     f"{cat.get('aggregateSha256')!r} != {recomputed_agg}"
                 )
 
+        try:
+            assert_no_case_collisions(declared_paths, label="SDK manifest path")
+        except PathTraversalError as exc:
+            errors.append(f"CASE_COLLISION: {exc}")
+
         recomputed_content = sha256_hex(canonical_json_bytes(checksums))
-        if manifest.get("contentDigestSha256") != recomputed_content:
+        if not isinstance(manifest.get("contentDigestSha256"), str) or not constant_time_compare(
+            manifest.get("contentDigestSha256", ""), recomputed_content
+        ):
             errors.append(
                 f"CONTENT_DIGEST_MISMATCH: contentDigestSha256={manifest.get('contentDigestSha256')!r} "
                 f"!= {recomputed_content}"
@@ -732,11 +1246,23 @@ def verify_sdk_package(
         subtree = sdk_root / subtree_name
         if not subtree.exists():
             continue
-        for item in sorted(subtree.rglob("*")):
-            if item.is_symlink():
-                errors.append(f"SYMLINK_REJECTED: '{item.relative_to(sdk_root).as_posix()}'")
-                continue
-            if item.is_file():
+        if is_symlink_or_junction(subtree):
+            errors.append(f"SYMLINK_REJECTED: '{subtree_name}'")
+            continue
+        for cur_root, dirnames, filenames in os.walk(subtree, followlinks=False):
+            clean_dirs: list[str] = []
+            for d in sorted(dirnames):
+                dp = Path(cur_root) / d
+                if is_symlink_or_junction(dp):
+                    errors.append(f"SYMLINK_REJECTED: '{dp.relative_to(sdk_root).as_posix()}'")
+                    continue
+                clean_dirs.append(d)
+            dirnames[:] = clean_dirs
+            for fname in sorted(filenames):
+                item = Path(cur_root) / fname
+                if is_symlink_or_junction(item):
+                    errors.append(f"SYMLINK_REJECTED: '{item.relative_to(sdk_root).as_posix()}'")
+                    continue
                 rel = item.relative_to(sdk_root).as_posix()
                 if rel not in declared_paths:
                     errors.append(f"UNDECLARED_STAGED_FILE: '{rel}' is not listed in sdk_manifest.json")
@@ -744,33 +1270,38 @@ def verify_sdk_package(
     # Verify optional Ed25519 signature.
     signature_verified = False
     signing_key_trusted = False
-    trusted_set = (
-        {str(k).strip().lower() for k in trusted_public_keys_hex}
-        if trusted_public_keys_hex is not None
-        else None
-    )
+    trusted_set: set[str] | None = None
+    if trusted_public_keys_hex is not None:
+        trusted_set = set()
+        for k in trusted_public_keys_hex:
+            if isinstance(k, str):
+                trusted_set.add(k.strip().lower())
     signing = manifest.get("signing")
     if signing is not None:
         if not isinstance(signing, dict):
             errors.append("SIGNATURE_ERROR: signing block must be an object")
         else:
+            if signing.get("signed") is not True or signing.get("algorithm") != "Ed25519":
+                errors.append("SIGNATURE_ERROR: signing block must declare signed=true and algorithm='Ed25519'")
             pub_hex = signing.get("publicKeyHex")
             sig_hex = signing.get("signatureHex")
             if not isinstance(pub_hex, str) or not isinstance(sig_hex, str):
                 errors.append("SIGNATURE_ERROR: signing block requires publicKeyHex and signatureHex")
             else:
                 pub_norm = pub_hex.strip().lower()
-                if trusted_set is not None and pub_norm not in trusted_set:
+                if trusted_set is not None and not any(constant_time_compare(pub_norm, tk) for tk in trusted_set):
                     errors.append(f"UNTRUSTED_SIGNING_KEY: publicKeyHex '{pub_norm}' not in trusted keyring")
                 else:
                     unsigned = copy.deepcopy(manifest)
                     unsigned["signing"] = {k: v for k, v in signing.items() if k != "signatureHex"}
                     payload = canonical_json_bytes(unsigned)
                     try:
-                        ok_sig = ed25519_verify(bytes.fromhex(pub_norm), payload, bytes.fromhex(sig_hex.strip()))
+                        pub_bytes = validate_ed25519_public_key_hex(pub_norm, label="publicKeyHex")
+                        sig_bytes = validate_ed25519_signature_hex(sig_hex.strip(), label="signatureHex")
+                        ok_sig = ed25519_verify(pub_bytes, payload, sig_bytes)
                     except ValueError as exc:
                         ok_sig = False
-                        errors.append(f"SIGNATURE_ERROR: malformed hex: {exc}")
+                        errors.append(f"SIGNATURE_ERROR: malformed key/signature: {exc}")
                     if not ok_sig:
                         errors.append("SIGNATURE_ERROR: Ed25519 sdk_manifest signature verification FAILED")
                     else:

@@ -2272,5 +2272,536 @@ class ShaderInspectCliTests(unittest.TestCase):
             self.assertIn("FAIL (bad_magic)", formatted)
 
 
+class PathSafetyHardeningTests(unittest.TestCase):
+    def test_safe_join_rejects_traversal_absolute_drive_unc_control_and_reserved(self) -> None:
+        from nova_builder.path_safety import (
+            PathTraversalError,
+            assert_no_case_collisions,
+            detect_case_collisions,
+            safe_join,
+            validate_identifier,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="nova-dx-ps-") as tmp:
+            root = Path(tmp)
+            bad_rels = (
+                "",
+                "   ",
+                ".",
+                "./.",
+                "../escape.txt",
+                "sub/../../escape.txt",
+                ".. /escape.txt",
+                "/etc/passwd",
+                "\\windows\\system32",
+                "//server/share/file.txt",
+                r"\\server\share\file.txt",
+                r"\\?\C:\Windows\win.ini",
+                "C:/Windows/win.ini",
+                "C:relative.txt",
+                "file.txt:ads",
+                "bad\x00null.txt",
+                "bad\x1fctrl.txt",
+                "bad\x7fdel.txt",
+                "bad\nline.txt",
+                "CON",
+                "con.txt",
+                "NUL",
+                "nul ",
+                "COM1",
+                "com1 .log",
+                "LPT9.dat",
+                "sub/PRN.json",
+                "sub/AUX",
+                "sub/foo.",
+                "sub/foo ",
+            )
+            for rel in bad_rels:
+                with self.subTest(rel=rel):
+                    with self.assertRaises(PathTraversalError):
+                        safe_join(root, rel)
+
+            # Valid nested relative path succeeds.
+            ok_path = safe_join(root, "assets/sprites/hero.png")
+            self.assertEqual(ok_path, root.resolve() / "assets" / "sprites" / "hero.png")
+
+            # validate_identifier rejects control chars, trailing dot/space, and reserved names.
+            for bad_id in ("", "foo\x00bar", "foo\x07bar", "foo.", "foo ", "CON", "nul.ext", "com1", "lpt9", "a/b", ".."):
+                with self.subTest(identifier=bad_id):
+                    with self.assertRaises(PathTraversalError):
+                        validate_identifier(bad_id)
+
+            # Case-insensitive collision detection (exact + file/dir prefix).
+            self.assertEqual(
+                detect_case_collisions(["Assets/Hero.png", "assets/hero.png"]),
+                [("Assets/Hero.png", "assets/hero.png")],
+            )
+            self.assertEqual(
+                detect_case_collisions(["Data", "data/stage.json"]),
+                [("Data", "data/stage.json")],
+            )
+            with self.assertRaises(PathTraversalError):
+                assert_no_case_collisions(["ui/HUD.rml", "ui/hud.rml"])
+            assert_no_case_collisions(["ui/hud.rml", "ui/hud.rcss", "scripts/main.das"])
+
+    def test_safe_join_rejects_symlinks_and_windows_junctions(self) -> None:
+        import os
+        import subprocess
+        from nova_builder.path_safety import PathTraversalError, is_symlink_or_junction, safe_join
+
+        with tempfile.TemporaryDirectory(prefix="nova-dx-junc-") as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            inside_dir = root / "real_sub"
+            inside_dir.mkdir()
+            (inside_dir / "secret.txt").write_text("ok", encoding="utf-8")
+
+            if os.name == "nt":
+                junction = root / "junc_sub"
+                proc = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(junction), str(inside_dir)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+                self.assertTrue(is_symlink_or_junction(junction))
+                # Even though the junction points inside root, safe_join must reject it!
+                with self.assertRaises(PathTraversalError):
+                    safe_join(root, "junc_sub/secret.txt")
+                with self.assertRaises(PathTraversalError):
+                    safe_join(root, "junc_sub")
+            else:
+                link = root / "link_sub"
+                link.symlink_to(inside_dir, target_is_directory=True)
+                self.assertTrue(is_symlink_or_junction(link))
+                with self.assertRaises(PathTraversalError):
+                    safe_join(root, "link_sub/secret.txt")
+
+
+class ScaffoldAndPluginAtomicRollbackTests(unittest.TestCase):
+    def test_scaffold_project_atomic_rollback_on_new_and_force_dirs(self) -> None:
+        from nova_builder import scaffold as scaffold_mod
+
+        with tempfile.TemporaryDirectory(prefix="nova-dx-atomic-") as tmp:
+            root = Path(tmp)
+
+            # 1. Failure mid-staging on non-existent target dir leaves zero target or staging dirs.
+            target_new = root / "nested" / "atomic_game"
+            orig_write_text = Path.write_text
+            calls = 0
+
+            def _fail_on_third_write(self_path: Path, *args: object, **kwargs: object) -> int:
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    raise OSError("simulated disk full")
+                return orig_write_text(self_path, *args, **kwargs)
+
+            with patch.object(Path, "write_text", _fail_on_third_write):
+                with self.assertRaises(OSError):
+                    scaffold_project(target_new, game_id="atomic_demo", template="minimal")
+
+            self.assertFalse(target_new.exists())
+            self.assertEqual([p.name for p in root.rglob("*.staging-*")], [])
+
+            # 2. Failure mid-commit with --force restores pre-existing files and deletes newly created ones.
+            target_force = root / "existing_force"
+            target_force.mkdir()
+            (target_force / "nova.project.json").write_text('{"sentinel": true}\n', encoding="utf-8")
+            (target_force / "keep.txt").write_text("untouched", encoding="utf-8")
+
+            import os as _os
+            orig_replace = _os.replace
+            replace_calls = 0
+
+            def _fail_on_third_replace(src: object, dst: object) -> None:
+                nonlocal replace_calls
+                replace_calls += 1
+                if replace_calls == 3:
+                    raise OSError("simulated replace error")
+                orig_replace(src, dst)
+
+            with patch.object(scaffold_mod.os, "replace", _fail_on_third_replace):
+                with self.assertRaises(OSError):
+                    scaffold_project(target_force, game_id="force_demo", template="minimal", force=True)
+
+            self.assertEqual((target_force / "nova.project.json").read_text(encoding="utf-8"), '{"sentinel": true}\n')
+            self.assertEqual((target_force / "keep.txt").read_text(encoding="utf-8"), "untouched")
+            self.assertFalse((target_force / "scripts/main.das").exists())
+            self.assertEqual([p.name for p in root.glob(".*staging-*")], [])
+            self.assertEqual([p.name for p in root.glob(".*backup-*")], [])
+
+    def test_scaffold_plugin_atomic_rollback_and_reserved_name_hardening(self) -> None:
+        from nova_builder.plugin_scaffold import _derive_display_name, _derive_file_extension
+
+        # Derived names must never collapse to Windows reserved device names.
+        self.assertNotEqual(_derive_display_name("c_o_n").lower(), "con")
+        self.assertNotEqual(_derive_file_extension("c_o_n").lower(), "con")
+
+        with tempfile.TemporaryDirectory(prefix="nova-dx-plug-atomic-") as tmp:
+            root = Path(tmp)
+            # Reserved target directory leaf name rejected cleanly.
+            with self.assertRaises(PluginScaffoldError) as ctx_res:
+                scaffold_plugin(root / "CON", plugin_id="good_plug")
+            self.assertEqual(ctx_res.exception.code, "invalid_target_path")
+
+            # Mid-write failure leaves zero partial output dir.
+            target_plug = root / "atomic_plug"
+            orig_write_text = Path.write_text
+            calls = 0
+
+            def _fail_second(self_path: Path, *args: object, **kwargs: object) -> int:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("simulated plugin write failure")
+                return orig_write_text(self_path, *args, **kwargs)
+
+            with patch.object(Path, "write_text", _fail_second):
+                with self.assertRaises(OSError):
+                    scaffold_plugin(target_plug, plugin_id="good_plug")
+
+            self.assertFalse(target_plug.exists())
+            self.assertEqual([p.name for p in root.glob(".*staging-*")], [])
+
+
+class TemplatesEngineHardeningTests(unittest.TestCase):
+    def test_unknown_placeholders_fail_closed_and_injection_rejected(self) -> None:
+        from nova_builder.templates_engine import (
+            apply_overlays,
+            extract_overlays,
+            render_template_dir,
+            render_template_string,
+        )
+
+        # Single-pass rendering: variable value containing {{OTHER}} is NOT re-expanded.
+        out = render_template_string("A={{FIRST}} B={{SECOND}}", {"FIRST": "{{SECOND}}", "SECOND": "real"})
+        self.assertEqual(out, "A={{SECOND}} B=real")
+
+        # Unknown placeholder fails closed.
+        with self.assertRaises(ResolveError) as ctx_unk:
+            render_template_string("hello {{MISSING_VAR}}", {"KNOWN": "ok"})
+        self.assertEqual(ctx_unk.exception.code, "unknown_template_placeholder")
+
+        # Overlay marker or NUL injection in variable values fails closed.
+        for bad_val in ("x\x00y", "bad\nNOVA_OVERLAY_BEGIN:html_head\nevil", "bad NOVA_OVERLAY_END:html_head"):
+            with self.assertRaises(ResolveError) as ctx_inj:
+                render_template_string("hello {{NAME}}", {"NAME": bad_val})
+            self.assertEqual(ctx_inj.exception.code, "template_injection_rejected")
+
+        # Nested overlay marker injection in overlay body fails closed.
+        malicious_overlay = (
+            "// NOVA_OVERLAY_BEGIN:custom\n"
+            "ok();\n// NOVA_OVERLAY_BEGIN:other\n"
+            "// NOVA_OVERLAY_END:custom\n"
+        )
+        with self.assertRaises(ResolveError) as ctx_ov:
+            extract_overlays(malicious_overlay)
+        self.assertEqual(ctx_ov.exception.code, "template_injection_rejected")
+
+        with self.assertRaises(ResolveError) as ctx_ov2:
+            apply_overlays(
+                "// NOVA_OVERLAY_BEGIN:slot1\ndefault\n// NOVA_OVERLAY_END:slot1\n",
+                {"slot1": "x\nNOVA_OVERLAY_END:slot1\nevil"},
+                {"slot1"},
+            )
+        self.assertEqual(ctx_ov2.exception.code, "template_injection_rejected")
+
+        # render_template_dir fails closed on unknown placeholder without writing partial files,
+        # and rejects case-insensitive destination collisions.
+        with tempfile.TemporaryDirectory(prefix="nova-dx-tpl-") as tmp:
+            t = Path(tmp)
+            tpl_root = t / "templates"
+            (tpl_root / "web").mkdir(parents=True)
+            (tpl_root / "web" / "a.tmpl").write_text("ok={{GOOD}}\n", encoding="utf-8")
+            (tpl_root / "web" / "b.tmpl").write_text("bad={{NO_SUCH_VAR}}\n", encoding="utf-8")
+            (tpl_root / "web" / "template.json").write_text(
+                json.dumps({
+                    "target": "web",
+                    "templateVersion": "1.0.0",
+                    "files": [
+                        {"src": "a.tmpl", "dst": "a.txt"},
+                        {"src": "b.tmpl", "dst": "b.txt"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            stage = t / "stage"
+            with self.assertRaises(ResolveError) as ctx_dir:
+                render_template_dir(templates_root=tpl_root, target="web", staging_dir=stage, variables={"GOOD": "1"})
+            self.assertEqual(ctx_dir.exception.code, "unknown_template_placeholder")
+            self.assertFalse((stage / "a.txt").exists())
+
+            # Case-insensitive dst collision in template.json rejected.
+            (tpl_root / "web" / "template.json").write_text(
+                json.dumps({
+                    "target": "web",
+                    "templateVersion": "1.0.0",
+                    "files": [
+                        {"src": "a.tmpl", "dst": "Index.html"},
+                        {"src": "a.tmpl", "dst": "index.html"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ResolveError) as ctx_col:
+                render_template_dir(templates_root=tpl_root, target="web", staging_dir=stage, variables={"GOOD": "1"})
+            self.assertEqual(ctx_col.exception.code, "path_collision_rejected")
+
+            # Non-finite JSON constants (NaN/Infinity/-Infinity) in template.json fail closed.
+            for bad_const in ("NaN", "Infinity", "-Infinity"):
+                (tpl_root / "web" / "template.json").write_text(
+                    f'{{"target": "web", "files": [], "extra": {bad_const}}}',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ResolveError) as ctx_nan:
+                    render_template_dir(templates_root=tpl_root, target="web", staging_dir=stage, variables={})
+                self.assertEqual(ctx_nan.exception.code, "malformed_template_metadata")
+
+
+class CryptoHardeningTests(unittest.TestCase):
+    def test_constant_time_compare_and_key_hash_format_validation(self) -> None:
+        from nova_builder.crypto import (
+            canonicalize_update_manifest,
+            constant_time_compare,
+            ed25519_public_key,
+            ed25519_sign,
+            ed25519_verify,
+            sha256_hex,
+            validate_ed25519_public_key_hex,
+            validate_ed25519_seed_hex,
+            validate_ed25519_signature_hex,
+            validate_sha256_hex,
+            verify_sha256_hex,
+        )
+
+        self.assertTrue(constant_time_compare(b"abc", b"abc"))
+        self.assertFalse(constant_time_compare(b"abc", b"abd"))
+        self.assertTrue(constant_time_compare("hello-\u4f60\u597d", "hello-\u4f60\u597d"))
+        self.assertFalse(constant_time_compare("abc", b"abc"))  # type: ignore[arg-type]
+        self.assertFalse(constant_time_compare(None, "abc"))  # type: ignore[arg-type]
+
+        digest = sha256_hex(b"nova")
+        self.assertEqual(validate_sha256_hex(digest), digest)
+        self.assertTrue(verify_sha256_hex(b"nova", digest))
+        self.assertFalse(verify_sha256_hex(b"nova", digest.upper()))
+        self.assertTrue(verify_sha256_hex(b"nova", digest.upper(), allow_uppercase=True))
+        for bad_hex in ("", "0" * 63, "0" * 65, "g" * 64, "0x" + "0" * 62, f" {digest}", None, 123):
+            with self.assertRaises(ValueError):
+                validate_sha256_hex(bad_hex)
+            self.assertFalse(verify_sha256_hex(b"nova", bad_hex))
+
+        seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        seed = validate_ed25519_seed_hex(seed_hex)
+        pub = ed25519_public_key(seed)
+        sig = ed25519_sign(seed, b"payload")
+        self.assertEqual(validate_ed25519_public_key_hex(pub.hex()), pub)
+        self.assertEqual(validate_ed25519_signature_hex(sig.hex()), sig)
+        self.assertTrue(ed25519_verify(pub, b"payload", sig))
+
+        # Malformed types return False in ed25519_verify rather than crashing.
+        self.assertFalse(ed25519_verify(pub.hex(), b"payload", sig))  # type: ignore[arg-type]
+        self.assertFalse(ed25519_verify(None, b"payload", sig))  # type: ignore[arg-type]
+        # Non-canonical scalar S >= L rejected.
+        bad_s_sig = sig[:32] + (b"\xff" * 32)
+        with self.assertRaises(ValueError):
+            validate_ed25519_signature_hex(bad_s_sig.hex())
+        self.assertFalse(ed25519_verify(pub, b"payload", bad_s_sig))
+        # Out-of-field public key (y = 2^255 - 1 >= P) rejected.
+        with self.assertRaises(ValueError):
+            validate_ed25519_public_key_hex("ff" * 32)
+
+        # canonicalize_update_manifest rejects non-32-byte digests.
+        with self.assertRaises(ValueError):
+            canonicalize_update_manifest(
+                game_id="demo",
+                channel="stable",
+                platform_enum=1,
+                abi="wasm32",
+                engine_abi_version=1,
+                min_runtime_version=1,
+                schema_hash=1,
+                feature_hash=1,
+                content_version=1,
+                security_version=1,
+                min_security_version_floor=1,
+                update_kind_enum=1,
+                required_representation_bit=1,
+                shell_digest=b"short",
+                logic_content_digest=b"\x00" * 32,
+                derived_digest=b"\x00" * 32,
+                items=[],
+            )
+
+
+class DevWatchHardeningTests(unittest.TestCase):
+    def test_debounce_coalescing_and_revert_suppression(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-debounce-") as tmp:
+            proj = Path(tmp) / "deb_game"
+            scaffold_project(proj, game_id="deb_demo", template="starter-2d")
+
+            now = [100.0]
+            session = DevWatchSession(proj, debounce_seconds=0.25, clock_fn=lambda: now[0])
+            ev0 = session.step()
+            self.assertIsNotNone(ev0)
+            assert ev0 is not None
+            self.assertTrue(ev0["ok"])
+
+            # Edit script at t=100.0 -> buffered, not emitted yet.
+            das = proj / "scripts/main.das"
+            orig_das = das.read_text(encoding="utf-8")
+            das.write_text(orig_das + "\n// edit 1\n", encoding="utf-8")
+            self.assertIsNone(session.step())
+
+            # Second edit in ui/ at t=100.1 -> resets debounce timer, still buffered.
+            now[0] = 100.10
+            rcss = proj / "ui/hud.rcss"
+            orig_rcss = rcss.read_text(encoding="utf-8")
+            rcss.write_text(orig_rcss + "\n/* edit 2 */\n", encoding="utf-8")
+            self.assertIsNone(session.step())
+
+            # Before 0.25s quiet window elapses (t=100.30, only 0.20s since last edit) -> still None.
+            now[0] = 100.30
+            self.assertIsNone(session.step())
+
+            # Once quiet window elapses (t=100.40) -> ONE coalesced event covering both domains.
+            now[0] = 100.40
+            ev1 = session.step()
+            self.assertIsNotNone(ev1)
+            assert ev1 is not None
+            self.assertEqual(ev1["cycle"], 2)
+            self.assertEqual(sorted(ev1["changes"]["modified"]), ["scripts/main.das", "ui/hud.rcss"])
+            self.assertEqual(sorted(ev1["validatedDomains"]), ["script", "ui"])
+
+            # Edit and revert back to identical content within debounce window -> zero event emitted.
+            now[0] = 101.0
+            das.write_text(orig_das + "\n// transient\n", encoding="utf-8")
+            self.assertIsNone(session.step())
+            now[0] = 101.05
+            das.write_text(orig_das + "\n// edit 1\n", encoding="utf-8")
+            self.assertIsNone(session.step())
+            now[0] = 101.50
+            self.assertIsNone(session.step())
+
+    def test_deleted_and_renamed_required_file_updates_paths_and_no_busy_loop(self) -> None:
+        from nova_builder.dev_watch import DevWatchError
+
+        with tempfile.TemporaryDirectory(prefix="nova-dx-rename-") as tmp:
+            proj = Path(tmp) / "ren_game"
+            scaffold_project(proj, game_id="ren_demo", template="starter-2d")
+
+            session = DevWatchSession(proj)
+            ev0 = session.step()
+            assert ev0 is not None
+            self.assertTrue(ev0["ok"])
+
+            # Rename a requiredProjectFiles VFX effect -> detected in renamed + fails paths check!
+            src_vfx = proj / "vfx/spark_burst.effect.json"
+            dst_vfx = proj / "vfx/spark_renamed.effect.json"
+            src_vfx.rename(dst_vfx)
+
+            ev1 = session.step()
+            assert ev1 is not None
+            self.assertEqual(ev1["changes"]["renamed"], [["vfx/spark_burst.effect.json", "vfx/spark_renamed.effect.json"]])
+            self.assertIn("paths", ev1["validatedDomains"])
+            self.assertFalse(ev1["ok"])
+            self.assertFalse(ev1["checks"]["paths"]["ok"])
+
+            # Rename back -> recovers to ok=True.
+            dst_vfx.rename(src_vfx)
+            ev2 = session.step()
+            assert ev2 is not None
+            self.assertTrue(ev2["ok"])
+            self.assertTrue(ev2["checks"]["paths"]["ok"])
+
+            # Sub-floor busy-loop intervals rejected cleanly.
+            for bad_interval in (0.0, -0.5, 1e-6, 0.001, float("nan"), float("inf"), True):
+                with self.subTest(interval=bad_interval):
+                    with self.assertRaises(DevWatchError) as ctx_int:
+                        run_dev_watch(proj, interval=bad_interval, once=True)  # type: ignore[arg-type]
+                    self.assertEqual(ctx_int.exception.code, "invalid_interval")
+
+            # Deterministic max_polls stops cleanly without infinite busy loop.
+            sleeps: list[float] = []
+            stdout = io.StringIO()
+            with patch("sys.stdout", stdout):
+                rc = run_dev_watch(proj, interval=0.05, as_json=True, sleep_fn=sleeps.append, max_polls=2)
+            self.assertEqual(rc, 0)
+            self.assertEqual(sleeps, [0.05, 0.05])
+
+
+class DoctorHardeningTests(unittest.TestCase):
+    def test_doctor_honest_reporting_on_broken_probes_and_no_crash_on_bad_env(self) -> None:
+        # 1. Broken shims returning rc != 0 must NOT be reported as status="ok" or compileReady=True.
+        tools = {
+            "cmake": "C:/broken/cmake.exe",
+            "node": "C:/broken/node.exe",
+            "cl": "C:/broken/cl.exe",
+            "em++": "C:/broken/em++.bat",
+            "dxc": "C:/broken/dxc.exe",
+        }
+        report_broken = run_doctor(
+            env={
+                "PATH": "",
+                "ProgramFiles(x86)": "",
+                "ANDROID_SDK_ROOT": "bad\x00path",
+                "ANDROID_NDK_HOME": "bad\x00ndk",
+                "EMSDK": "bad\x00emsdk",
+                "SLANG_DIR": "bad\x00slang",
+                "VULKAN_SDK": "bad\x00vk",
+            },
+            platform_name="win32",
+            python_version=(3, 12, 0),
+            which_fn=lambda name, _p: tools.get(name),
+            probe_fn=lambda _argv: (1, "[WinError 193] not a valid Win32 application"),
+        )
+        self.assertTrue(report_broken["ok"])
+        by_id = {c["id"]: c for c in report_broken["checks"]}
+        for tid in ("cmake", "node", "msvc", "emscripten", "dxc"):
+            self.assertEqual(by_id[tid]["status"], "warn", f"{tid} should warn on failed probe")
+            self.assertFalse(by_id[tid]["found"], f"{tid} must not claim found=True on failed probe")
+            self.assertIsNone(by_id[tid]["version"])
+        for target in ("web", "windows", "android", "headless"):
+            self.assertFalse(report_broken["targets"][target]["compileReady"])
+
+        # 2. Throwing which_fn / probe_fn never crashes run_doctor.
+        def _boom_which(_name: str, _path: str | None) -> str | None:
+            raise OSError("PATH unreadable")
+
+        def _boom_probe(_argv: list[str]) -> tuple[int, str]:
+            raise OSError("exec failed")
+
+        report_boom = run_doctor(
+            env={"PATH": ""},
+            platform_name="linux",
+            python_version=(3, 12, 0),
+            which_fn=_boom_which,
+            probe_fn=_boom_probe,
+        )
+        self.assertTrue(report_boom["ok"])
+        self.assertEqual(report_boom["summary"]["readyTargets"], [])
+
+        # 3. macOS Xcode present but iPhoneOS SDK probe fails -> honest warn & ios compileReady=False.
+        mac_tools = {"cmake": "/usr/bin/cmake", "clang++": "/usr/bin/clang++", "xcodebuild": "/usr/bin/xcodebuild", "xcrun": "/usr/bin/xcrun"}
+
+        def _mac_probe(argv: list[str]) -> tuple[int, str]:
+            if "xcrun" in argv[0]:
+                return 1, "xcrun: error: SDK 'iphoneos' cannot be located"
+            return 0, f"{Path(argv[0]).name} 1.0"
+
+        report_mac = run_doctor(
+            env={"PATH": ""},
+            platform_name="darwin",
+            python_version=(3, 12, 0),
+            which_fn=lambda name, _p: mac_tools.get(name),
+            probe_fn=_mac_probe,
+        )
+        mac_by_id = {c["id"]: c for c in report_mac["checks"]}
+        self.assertEqual(mac_by_id["xcode"]["status"], "warn")
+        self.assertFalse(mac_by_id["xcode"]["found"])
+        self.assertFalse(report_mac["targets"]["ios"]["compileReady"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,11 +19,16 @@ if str(HERE) not in sys.path:
 
 from nova_builder.crypto import ed25519_public_key  # noqa: E402
 from nova_builder.sdk_pack import (  # noqa: E402
+    DETERMINISTIC_FILE_MODE,
+    DETERMINISTIC_MTIME_EPOCH,
+    DETERMINISTIC_ZIP_DATE_TIME,
     SdkPackError,
     check_project_upgrade,
+    create_deterministic_sdk_archive,
     negotiate_sdk_compatibility,
     pack_sdk,
     parse_semver,
+    verify_sdk_archive,
     verify_sdk_package,
 )
 
@@ -405,6 +410,134 @@ class SdkPackTests(unittest.TestCase):
 
         # Ensure zero __pycache__ inside tools/project_builder
         self.assertEqual(list(HERE.rglob("__pycache__")), [])
+
+    def test_deterministic_zip_and_targz_archives_fixed_metadata_and_no_host_paths(self) -> None:
+        import tarfile
+        import zipfile
+
+        sdk_a = self.root / "host_alpha_dir" / "sdk"
+        sdk_b = self.root / "host_beta_dir_longer" / "sdk"
+        zip_a = self.root / "out_a" / "nova-sdk.zip"
+        zip_b = self.root / "out_b" / "nova-sdk.zip"
+        tgz_a = self.root / "out_a" / "nova-sdk.tar.gz"
+        tgz_b = self.root / "out_b" / "nova-sdk.tar.gz"
+
+        res_a = pack_sdk(out_dir=sdk_a, repo_root=REPO_ROOT, sdk_version="0.1.0", archive_path=zip_a)
+        res_b = pack_sdk(out_dir=sdk_b, repo_root=REPO_ROOT, sdk_version="0.1.0", archive_path=zip_b)
+        self.assertEqual(res_a["archiveSha256"], res_b["archiveSha256"])
+        self.assertEqual(zip_a.read_bytes(), zip_b.read_bytes())
+
+        arch_tgz_a = create_deterministic_sdk_archive(sdk_a, tgz_a)
+        arch_tgz_b = create_deterministic_sdk_archive(sdk_b, tgz_b)
+        self.assertEqual(arch_tgz_a["archiveSha256"], arch_tgz_b["archiveSha256"])
+        self.assertEqual(tgz_a.read_bytes(), tgz_b.read_bytes())
+
+        # Inspect ZIP entries: sorted, fixed mtime/mode, zero host path leaks.
+        with zipfile.ZipFile(zip_a, "r") as zf:
+            infos = zf.infolist()
+            names = [i.filename for i in infos]
+            self.assertEqual(names, sorted(names))
+            for info in infos:
+                self.assertEqual(info.date_time, DETERMINISTIC_ZIP_DATE_TIME)
+                self.assertEqual((info.external_attr >> 16) & 0o777, DETERMINISTIC_FILE_MODE)
+                self.assertNotIn("host_alpha_dir", info.filename)
+                self.assertNotIn("\\", info.filename)
+                self.assertFalse(info.filename.startswith("/"))
+
+        # Inspect TAR.GZ entries: sorted, fixed mtime/mode, uid/gid=0, zero host path leaks.
+        with tarfile.open(tgz_a, "r:gz") as tf:
+            members = tf.getmembers()
+            names = [m.name for m in members]
+            self.assertEqual(names, sorted(names))
+            for m in members:
+                self.assertEqual(m.mtime, DETERMINISTIC_MTIME_EPOCH)
+                self.assertEqual(m.mode, DETERMINISTIC_FILE_MODE)
+                self.assertEqual((m.uid, m.gid, m.uname, m.gname), (0, 0, "", ""))
+                self.assertNotIn("host_alpha_dir", m.name)
+
+        self.assertTrue(verify_sdk_archive(zip_a)["ok"])
+        self.assertTrue(verify_sdk_archive(tgz_a)["ok"])
+
+    def test_size_caps_and_malicious_archive_rejection(self) -> None:
+        import zipfile
+
+        # 1. Size caps enforced in pack_sdk.
+        with self.assertRaises(SdkPackError) as ctx_file_cap:
+            pack_sdk(out_dir=self.root / "cap_file", repo_root=REPO_ROOT, max_file_bytes=64)
+        self.assertEqual(ctx_file_cap.exception.code, "size_cap_exceeded")
+
+        with self.assertRaises(SdkPackError) as ctx_total_cap:
+            pack_sdk(out_dir=self.root / "cap_total", repo_root=REPO_ROOT, max_total_bytes=1024)
+        self.assertEqual(ctx_total_cap.exception.code, "size_cap_exceeded")
+
+        # 2. Existing regular file as pack destination rejected cleanly.
+        not_a_dir = self.root / "plain_file"
+        not_a_dir.write_text("file", encoding="utf-8")
+        with self.assertRaises(SdkPackError) as ctx_file:
+            pack_sdk(out_dir=not_a_dir, repo_root=REPO_ROOT)
+        self.assertEqual(ctx_file.exception.code, "target_not_directory")
+
+        # 3. verify_sdk_archive rejects traversal, host paths, unsorted, case collision, and size cap.
+        bad_zip = self.root / "evil.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("z.txt", b"z")
+            zf.writestr("a.txt", b"a")
+            zf.writestr("A.txt", b"A")
+            zf.writestr("../escape.txt", b"bad")
+            zf.writestr("C:/Users/leak.txt", b"leak")
+        res_bad = verify_sdk_archive(bad_zip)
+        self.assertFalse(res_bad["ok"])
+        joined = "\n".join(res_bad["errors"])
+        self.assertIn("INVALID_ARCHIVE_PATH", joined)
+        self.assertIn("UNSORTED_ARCHIVE_ENTRIES", joined)
+        self.assertIn("CASE_COLLISION", joined)
+
+        # Size cap rejection on archive verification (blocks zip bomb).
+        bomb_zip = self.root / "bomb.zip"
+        with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("sdk_manifest.json", b"{}")
+            zf.writestr("big.bin", b"\x00" * 4096)
+        res_cap = verify_sdk_archive(bomb_zip, max_file_bytes=1024)
+        self.assertFalse(res_cap["ok"])
+        self.assertTrue(any("SIZE_CAP_EXCEEDED" in e for e in res_cap["errors"]))
+
+        # Fail-closed on empty/non-dict/NaN sdk_manifest.json in archive (must never return ok=True!).
+        for label, manifest_payload, expected_err in (
+            ("empty_obj", b"{}", "INVALID_CHECKSUMS"),
+            ("list_root", b"[]", "MALFORMED_MANIFEST"),
+            ("nan_checksums", b'{"checksums": NaN}', "MALFORMED_MANIFEST"),
+            ("inf_extra", b'{"checksums": {}, "extra": Infinity}', "MALFORMED_MANIFEST"),
+        ):
+            with self.subTest(case=label):
+                bad_manifest_zip = self.root / f"bad_manifest_{label}.zip"
+                with zipfile.ZipFile(bad_manifest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("evil.bin", b"undeclared")
+                    zf.writestr("sdk_manifest.json", manifest_payload)
+                res_m = verify_sdk_archive(bad_manifest_zip)
+                self.assertFalse(res_m["ok"], f"{label} should fail closed: {res_m}")
+                self.assertTrue(any(expected_err in e for e in res_m["errors"]), res_m["errors"])
+
+    def test_verify_sdk_package_rejects_bad_signing_metadata_and_size_caps(self) -> None:
+        key_file = self.root / "sdk_key.json"
+        key_file.write_text(json.dumps({"keyId": 1, "seedHex": TEST_SEED_HEX}), encoding="utf-8")
+        pub_hex = ed25519_public_key(bytes.fromhex(TEST_SEED_HEX)).hex()
+
+        sdk_dir = self.root / "sdk_sig_check"
+        pack_sdk(out_dir=sdk_dir, repo_root=REPO_ROOT, signing_key_path=key_file)
+        mpath = sdk_dir / "sdk_manifest.json"
+
+        # Size cap enforced in verify_sdk_package before loading oversized payloads.
+        res_cap = verify_sdk_package(mpath, max_file_bytes=16)
+        self.assertFalse(res_cap["ok"])
+        self.assertTrue(any("SIZE_CAP_EXCEEDED" in e for e in res_cap["errors"]))
+
+        # Tamper signing.algorithm -> rejected.
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        m["signing"]["algorithm"] = "none"
+        mpath.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        res_alg = verify_sdk_package(mpath, trusted_public_keys_hex=[pub_hex])
+        self.assertFalse(res_alg["ok"])
+        self.assertTrue(any("SIGNATURE_ERROR" in e for e in res_alg["errors"]))
 
 
 if __name__ == "__main__":

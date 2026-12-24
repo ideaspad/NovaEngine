@@ -1257,6 +1257,52 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
                 assert ev_fix_atlas is not None
                 self.assertTrue(ev_fix_atlas["ok"], ev_fix_atlas["diagnostics"])
 
+    def test_e2e_dx_hardening_debounce_rename_and_deterministic_sdk_archive(self) -> None:
+        from nova_builder.dev_watch import DevWatchSession
+        from nova_builder.sdk_pack import pack_sdk, verify_sdk_archive
+
+        with tempfile.TemporaryDirectory(prefix="nova-e2e-dx-harden-") as tmp:
+            root = Path(tmp)
+            proj = root / "hardened_game"
+            rc, out, err = _run_cli(["init", str(proj), "--name", "hardened_game", "--template", "starter-2d", "--json"])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(json.loads(out)["ok"])
+
+            # Debounced watch session catches delete/rename of required file and recovers cleanly.
+            clock = [10.0]
+            session = DevWatchSession(proj, debounce_seconds=0.2, clock_fn=lambda: clock[0])
+            init_ev = session.step()
+            assert init_ev is not None
+            self.assertTrue(init_ev["ok"])
+
+            src = proj / "locales/en.csv"
+            dst = proj / "locales/en_renamed.csv"
+            src.rename(dst)
+            self.assertIsNone(session.step())  # debouncing
+            clock[0] = 10.25
+            ev_ren = session.step()
+            assert ev_ren is not None
+            self.assertEqual(ev_ren["changes"]["renamed"], [["locales/en.csv", "locales/en_renamed.csv"]])
+            self.assertFalse(ev_ren["ok"])
+            self.assertFalse(ev_ren["checks"]["paths"]["ok"])
+
+            dst.rename(src)
+            clock[0] = 11.0
+            self.assertIsNone(session.step())
+            clock[0] = 11.25
+            ev_rec = session.step()
+            assert ev_rec is not None
+            self.assertTrue(ev_rec["ok"])
+
+            # Pack deterministic SDK archive from repo and verify end-to-end.
+            arch_1 = root / "sdk_1.zip"
+            arch_2 = root / "sdk_2.zip"
+            p1 = pack_sdk(out_dir=root / "sdk_stage_1", repo_root=REPO_ROOT, archive_path=arch_1)
+            p2 = pack_sdk(out_dir=root / "sdk_stage_2", repo_root=REPO_ROOT, archive_path=arch_2)
+            self.assertEqual(p1["archiveSha256"], p2["archiveSha256"])
+            ver = verify_sdk_archive(arch_1)
+            self.assertTrue(ver["ok"], ver["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
