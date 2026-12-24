@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "commands/command_encoder.hpp"
+#include "device/device_base.hpp"
 #include "geometry.hpp"
 #include "hash/hash.hpp"
 #include "memory/allocator.hpp"
@@ -103,6 +104,83 @@ struct ParityBackendOps {
     Result<void> (*readbackTextureRGBA8)(void* ctx, rhi::TextureHandle tex, uint32_t w, uint32_t h,
                                          Span<uint8_t> outRgba) noexcept = nullptr;
     double (*nowMs)(void* ctx) noexcept = nullptr;
+    uint32_t (*checkBackendErrors)(void* ctx) noexcept = nullptr;
+};
+
+[[nodiscard]] inline size_t CountDeviceBaseLiveResources(const rhi::DeviceBase& dev) noexcept {
+    return dev.LiveBufferCount() + dev.LiveTextureCount() + dev.LiveTextureViewCount() + dev.LiveSamplerCount() +
+           dev.LiveShaderCount() + dev.LiveBindGroupLayoutCount() + dev.LiveBindGroupCount() +
+           dev.LivePipelineLayoutCount() + dev.LiveRenderPipelineCount() + dev.LiveFenceCount() +
+           dev.LiveSwapchainCount();
+}
+
+[[nodiscard]] inline size_t CountDeviceBasePendingDeferred(const rhi::DeviceBase& dev) noexcept {
+    return dev.PendingDeferredCount();
+}
+
+[[nodiscard]] inline double ElapsedMsClamped(double t0, double t1) noexcept {
+    return (t1 >= t0) ? (t1 - t0) : 0.0;
+}
+
+struct ScopedTextureHandle {
+    rhi::IDevice* dev = nullptr;
+    rhi::TextureHandle handle{};
+    ScopedTextureHandle() noexcept = default;
+    explicit ScopedTextureHandle(rhi::IDevice& d) noexcept : dev(&d) {}
+    ~ScopedTextureHandle() noexcept { Reset(); }
+    ScopedTextureHandle(const ScopedTextureHandle&) = delete;
+    ScopedTextureHandle& operator=(const ScopedTextureHandle&) = delete;
+    void Reset() noexcept {
+        if (dev != nullptr && handle.IsValid()) {
+            (void)dev->DestroyTexture(handle);
+            handle = {};
+        }
+    }
+};
+
+struct ScopedTextureViewHandle {
+    rhi::IDevice* dev = nullptr;
+    rhi::TextureViewHandle handle{};
+    ScopedTextureViewHandle() noexcept = default;
+    explicit ScopedTextureViewHandle(rhi::IDevice& d) noexcept : dev(&d) {}
+    ~ScopedTextureViewHandle() noexcept { Reset(); }
+    ScopedTextureViewHandle(const ScopedTextureViewHandle&) = delete;
+    ScopedTextureViewHandle& operator=(const ScopedTextureViewHandle&) = delete;
+    void Reset() noexcept {
+        if (dev != nullptr && handle.IsValid()) {
+            (void)dev->DestroyTextureView(handle);
+            handle = {};
+        }
+    }
+};
+
+struct ScopedBindGroupHandle {
+    rhi::IDevice* dev = nullptr;
+    rhi::BindGroupHandle handle{};
+    ScopedBindGroupHandle() noexcept = default;
+    explicit ScopedBindGroupHandle(rhi::IDevice& d) noexcept : dev(&d) {}
+    ~ScopedBindGroupHandle() noexcept { Reset(); }
+    ScopedBindGroupHandle(const ScopedBindGroupHandle&) = delete;
+    ScopedBindGroupHandle& operator=(const ScopedBindGroupHandle&) = delete;
+    void Reset() noexcept {
+        if (dev != nullptr && handle.IsValid()) {
+            (void)dev->DestroyBindGroup(handle);
+            handle = {};
+        }
+    }
+};
+
+struct ScopedSceneDrain {
+    rhi::IDevice* dev = nullptr;
+    explicit ScopedSceneDrain(rhi::IDevice& d) noexcept : dev(&d) {}
+    ~ScopedSceneDrain() noexcept {
+        if (dev != nullptr) {
+            (void)dev->WaitIdle();
+            dev->CollectGarbage();
+        }
+    }
+    ScopedSceneDrain(const ScopedSceneDrain&) = delete;
+    ScopedSceneDrain& operator=(const ScopedSceneDrain&) = delete;
 };
 
 struct ParitySceneCapture {
@@ -138,16 +216,22 @@ struct CpuTexture {
 
     [[nodiscard]] bool Allocate(uint32_t w, uint32_t h, uint8_t fillR = 0u, uint8_t fillG = 0u, uint8_t fillB = 0u,
                                 uint8_t fillA = 0u) noexcept {
+        if (w == 0u || h == 0u) return false;
+        const uint64_t pxCount = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        if (pxCount > (static_cast<uint64_t>(SIZE_MAX) / 4u)) return false;
         width = w;
         height = h;
         rgba.Clear();
-        const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        const size_t total = static_cast<size_t>(pxCount * 4u);
         if (!rgba.Reserve(total)) return false;
         for (size_t i = 0u; i < total; i += 4u) {
-            (void)rgba.TryPushBack(fillR);
-            (void)rgba.TryPushBack(fillG);
-            (void)rgba.TryPushBack(fillB);
-            (void)rgba.TryPushBack(fillA);
+            if (!rgba.TryPushBack(fillR) || !rgba.TryPushBack(fillG) || !rgba.TryPushBack(fillB) ||
+                !rgba.TryPushBack(fillA)) {
+                rgba.Clear();
+                width = 0u;
+                height = 0u;
+                return false;
+            }
         }
         return true;
     }
@@ -185,12 +269,22 @@ struct CpuStencilTarget {
     explicit CpuStencilTarget(AllocatorContext alloc) noexcept : stencil(alloc) {}
 
     [[nodiscard]] bool Allocate(uint32_t w, uint32_t h, uint8_t clearVal = 0u) noexcept {
+        if (w == 0u || h == 0u) return false;
+        const uint64_t n64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+        if (n64 > static_cast<uint64_t>(SIZE_MAX)) return false;
         width = w;
         height = h;
         stencil.Clear();
-        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const size_t n = static_cast<size_t>(n64);
         if (!stencil.Reserve(n)) return false;
-        for (size_t i = 0u; i < n; ++i) (void)stencil.TryPushBack(clearVal);
+        for (size_t i = 0u; i < n; ++i) {
+            if (!stencil.TryPushBack(clearVal)) {
+                stencil.Clear();
+                width = 0u;
+                height = 0u;
+                return false;
+            }
+        }
         return true;
     }
 };
@@ -466,20 +560,21 @@ inline bool PushGrow(Array<T>& arr, const T& val) noexcept {
     return arr.TryPushBack(val);
 }
 
-inline void AppendRectQuad(Array<render::Vertex2D>& verts, Array<uint16_t>& indices, float x0, float y0, float x1,
-                           float y1, uint32_t colorRGBA, float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f,
-                           float v1 = 1.0f) noexcept {
+[[nodiscard]] inline bool AppendRectQuad(Array<render::Vertex2D>& verts, Array<uint16_t>& indices, float x0, float y0,
+                                         float x1, float y1, uint32_t colorRGBA, float u0 = 0.0f, float v0 = 0.0f,
+                                         float u1 = 1.0f, float v1 = 1.0f) noexcept {
+    if (verts.Size() + 4u > 65535u) return false;
     const uint16_t base = static_cast<uint16_t>(verts.Size());
-    (void)PushGrow(verts, render::Vertex2D{x0, y0, colorRGBA, u0, v0});
-    (void)PushGrow(verts, render::Vertex2D{x1, y0, colorRGBA, u1, v0});
-    (void)PushGrow(verts, render::Vertex2D{x1, y1, colorRGBA, u1, v1});
-    (void)PushGrow(verts, render::Vertex2D{x0, y1, colorRGBA, u0, v1});
-    (void)PushGrow(indices, base);
-    (void)PushGrow(indices, static_cast<uint16_t>(base + 1u));
-    (void)PushGrow(indices, static_cast<uint16_t>(base + 2u));
-    (void)PushGrow(indices, base);
-    (void)PushGrow(indices, static_cast<uint16_t>(base + 2u));
-    (void)PushGrow(indices, static_cast<uint16_t>(base + 3u));
+    return PushGrow(verts, render::Vertex2D{x0, y0, colorRGBA, u0, v0}) &&
+           PushGrow(verts, render::Vertex2D{x1, y0, colorRGBA, u1, v0}) &&
+           PushGrow(verts, render::Vertex2D{x1, y1, colorRGBA, u1, v1}) &&
+           PushGrow(verts, render::Vertex2D{x0, y1, colorRGBA, u0, v1}) &&
+           PushGrow(indices, base) &&
+           PushGrow(indices, static_cast<uint16_t>(base + 1u)) &&
+           PushGrow(indices, static_cast<uint16_t>(base + 2u)) &&
+           PushGrow(indices, base) &&
+           PushGrow(indices, static_cast<uint16_t>(base + 2u)) &&
+           PushGrow(indices, static_cast<uint16_t>(base + 3u));
 }
 
 // ---------------------------------------------------------------------------
@@ -495,6 +590,71 @@ public:
     ParityGpuContext& operator=(const ParityGpuContext&) = delete;
 
     [[nodiscard]] bool Initialize() noexcept {
+        if (m_ops.device == nullptr || m_ops.uploadTextureRGBA8 == nullptr || m_ops.readbackTextureRGBA8 == nullptr ||
+            m_ops.nowMs == nullptr) {
+            return false;
+        }
+        Destroy();
+        if (!InitializeInternal()) {
+            Destroy();
+            return false;
+        }
+        m_initialized = true;
+        return true;
+    }
+
+    void Destroy() noexcept {
+        if (m_ops.device == nullptr) return;
+        rhi::IDevice& dev = *m_ops.device;
+        (void)dev.WaitIdle();
+        auto dropBg = [&](rhi::BindGroupHandle& h) {
+            if (h.IsValid()) { (void)dev.DestroyBindGroup(h); h = {}; }
+        };
+        auto dropBuf = [&](rhi::BufferHandle& h) {
+            if (h.IsValid()) { (void)dev.DestroyBuffer(h); h = {}; }
+        };
+        auto dropPipe = [&](rhi::RenderPipelineHandle& h) {
+            if (h.IsValid()) { (void)dev.DestroyRenderPipeline(h); h = {}; }
+        };
+        dropBg(m_whiteBg);
+        for (uint32_t i = 0u; i < kMaxUboSlots; ++i) {
+            dropBg(m_uboBgs[i]);
+            dropBuf(m_ubos[i]);
+        }
+        dropBuf(m_vb);
+        dropBuf(m_ib);
+        dropBuf(m_instBuf);
+        dropBuf(m_paramBuf);
+        dropPipe(m_pipeMeshOpaque);
+        dropPipe(m_pipeMeshPremul);
+        dropPipe(m_pipeMeshOpaqueDS);
+        dropPipe(m_pipeMeshPremulDS);
+        dropPipe(m_pipeStencilWriteParent);
+        dropPipe(m_pipeStencilClearChild);
+        dropPipe(m_pipeStencilWriteChild);
+        dropPipe(m_pipeStencilTestInside);
+        dropPipe(m_pipeStencilTestOutside);
+        dropPipe(m_pipeStencilTestIgnore);
+        dropPipe(m_pipeMatPremul);
+        if (m_whiteView.IsValid()) { (void)dev.DestroyTextureView(m_whiteView); m_whiteView = {}; }
+        if (m_whiteTex.IsValid()) { (void)dev.DestroyTexture(m_whiteTex); m_whiteTex = {}; }
+        if (m_nearestSampler.IsValid()) { (void)dev.DestroySampler(m_nearestSampler); m_nearestSampler = {}; }
+        if (m_meshPl.IsValid()) { (void)dev.DestroyPipelineLayout(m_meshPl); m_meshPl = {}; }
+        if (m_matPl.IsValid()) { (void)dev.DestroyPipelineLayout(m_matPl); m_matPl = {}; }
+        if (m_meshBgl0.IsValid()) { (void)dev.DestroyBindGroupLayout(m_meshBgl0); m_meshBgl0 = {}; }
+        if (m_matBgl0.IsValid()) { (void)dev.DestroyBindGroupLayout(m_matBgl0); m_matBgl0 = {}; }
+        if (m_frameBgl1.IsValid()) { (void)dev.DestroyBindGroupLayout(m_frameBgl1); m_frameBgl1 = {}; }
+        if (m_meshVs.IsValid()) { (void)dev.DestroyShaderModule(m_meshVs); m_meshVs = {}; }
+        if (m_meshFs.IsValid()) { (void)dev.DestroyShaderModule(m_meshFs); m_meshFs = {}; }
+        if (m_matVs.IsValid()) { (void)dev.DestroyShaderModule(m_matVs); m_matVs = {}; }
+        if (m_matFs.IsValid()) { (void)dev.DestroyShaderModule(m_matFs); m_matFs = {}; }
+        (void)dev.WaitIdle();
+        dev.CollectGarbage();
+        m_initialized = false;
+    }
+
+private:
+    [[nodiscard]] bool InitializeInternal() noexcept {
         rhi::IDevice& dev = *m_ops.device;
 
         auto makeShader = [&](rhi::ShaderStage stage, const char* entry, StringView src,
@@ -675,59 +835,10 @@ public:
         auto wBgRes = dev.CreateBindGroup({"parity_white_bg", m_meshBgl0, Span<const rhi::BindGroupEntry>(whiteEntries, 2u)});
         if (wBgRes.IsErr()) return false;
         m_whiteBg = wBgRes.Value();
-
-        m_initialized = true;
         return true;
     }
 
-    void Destroy() noexcept {
-        if (!m_initialized || m_ops.device == nullptr) return;
-        rhi::IDevice& dev = *m_ops.device;
-        (void)dev.WaitIdle();
-        auto dropBg = [&](rhi::BindGroupHandle& h) {
-            if (h.IsValid()) { (void)dev.DestroyBindGroup(h); h = {}; }
-        };
-        auto dropBuf = [&](rhi::BufferHandle& h) {
-            if (h.IsValid()) { (void)dev.DestroyBuffer(h); h = {}; }
-        };
-        auto dropPipe = [&](rhi::RenderPipelineHandle& h) {
-            if (h.IsValid()) { (void)dev.DestroyRenderPipeline(h); h = {}; }
-        };
-        dropBg(m_whiteBg);
-        for (uint32_t i = 0u; i < kMaxUboSlots; ++i) {
-            dropBg(m_uboBgs[i]);
-            dropBuf(m_ubos[i]);
-        }
-        dropBuf(m_vb);
-        dropBuf(m_ib);
-        dropBuf(m_instBuf);
-        dropBuf(m_paramBuf);
-        dropPipe(m_pipeMeshOpaque);
-        dropPipe(m_pipeMeshPremul);
-        dropPipe(m_pipeMeshOpaqueDS);
-        dropPipe(m_pipeMeshPremulDS);
-        dropPipe(m_pipeStencilWriteParent);
-        dropPipe(m_pipeStencilClearChild);
-        dropPipe(m_pipeStencilWriteChild);
-        dropPipe(m_pipeStencilTestInside);
-        dropPipe(m_pipeStencilTestOutside);
-        dropPipe(m_pipeStencilTestIgnore);
-        dropPipe(m_pipeMatPremul);
-        if (m_whiteView.IsValid()) { (void)dev.DestroyTextureView(m_whiteView); m_whiteView = {}; }
-        if (m_whiteTex.IsValid()) { (void)dev.DestroyTexture(m_whiteTex); m_whiteTex = {}; }
-        if (m_nearestSampler.IsValid()) { (void)dev.DestroySampler(m_nearestSampler); m_nearestSampler = {}; }
-        if (m_meshPl.IsValid()) { (void)dev.DestroyPipelineLayout(m_meshPl); m_meshPl = {}; }
-        if (m_matPl.IsValid()) { (void)dev.DestroyPipelineLayout(m_matPl); m_matPl = {}; }
-        if (m_meshBgl0.IsValid()) { (void)dev.DestroyBindGroupLayout(m_meshBgl0); m_meshBgl0 = {}; }
-        if (m_matBgl0.IsValid()) { (void)dev.DestroyBindGroupLayout(m_matBgl0); m_matBgl0 = {}; }
-        if (m_frameBgl1.IsValid()) { (void)dev.DestroyBindGroupLayout(m_frameBgl1); m_frameBgl1 = {}; }
-        if (m_meshVs.IsValid()) { (void)dev.DestroyShaderModule(m_meshVs); m_meshVs = {}; }
-        if (m_meshFs.IsValid()) { (void)dev.DestroyShaderModule(m_meshFs); m_meshFs = {}; }
-        if (m_matVs.IsValid()) { (void)dev.DestroyShaderModule(m_matVs); m_matVs = {}; }
-        if (m_matFs.IsValid()) { (void)dev.DestroyShaderModule(m_matFs); m_matFs = {}; }
-        (void)dev.WaitIdle();
-        m_initialized = false;
-    }
+public:
 
     [[nodiscard]] MeshFrameUbo MakeMeshUbo(uint32_t w, uint32_t h, bool flipV = false) const noexcept {
         MeshFrameUbo u{};
@@ -926,32 +1037,44 @@ private:
 inline bool FinalizeCapture(ParityGpuContext& gpu, ParitySceneCapture& cap, const char* name, const char* category,
                             const char* refSceneName, uint32_t w, uint32_t h, rhi::TextureHandle rtTex,
                             const CpuTexture& cpuRef, double renderMs, bool contractOk, const char* details) noexcept {
+    if (w == 0u || h == 0u) return false;
+    const uint64_t pxCount = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (pxCount > (static_cast<uint64_t>(SIZE_MAX) / 4u)) return false;
+    const size_t totalBytes = static_cast<size_t>(pxCount * 4u);
+    if (cpuRef.rgba.Size() != totalBytes) return false;
+
     snprintf(cap.name, sizeof(cap.name), "%s", name);
     snprintf(cap.category, sizeof(cap.category), "%s", category);
     snprintf(cap.refSceneName, sizeof(cap.refSceneName), "%s", refSceneName);
     snprintf(cap.details, sizeof(cap.details), "%s", details);
     cap.width = w;
     cap.height = h;
-    cap.renderMs = renderMs;
+    cap.renderMs = (renderMs >= 0.0) ? renderMs : 0.0;
     cap.contractChecksOk = contractOk;
 
-    const size_t totalBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
     cap.gpuRgba.Clear();
     cap.refRgba.Clear();
     if (!cap.gpuRgba.Reserve(totalBytes) || !cap.refRgba.Reserve(totalBytes)) return false;
     for (size_t i = 0u; i < totalBytes; ++i) {
-        (void)cap.gpuRgba.TryPushBack(0u);
-        (void)cap.refRgba.TryPushBack(cpuRef.rgba[i]);
+        if (!cap.gpuRgba.TryPushBack(0u) || !cap.refRgba.TryPushBack(cpuRef.rgba[i])) return false;
     }
 
     const double t0 = gpu.m_ops.nowMs(gpu.m_ops.userCtx);
     const Result<void> rbRes = gpu.m_ops.readbackTextureRGBA8(gpu.m_ops.userCtx, rtTex, w, h, cap.gpuRgba.AsSpan());
     const double t1 = gpu.m_ops.nowMs(gpu.m_ops.userCtx);
-    cap.readbackMs = (t1 >= t0) ? (t1 - t0) : 0.0;
-    cap.gpuOk = rbRes.IsOk();
-    if (!cap.gpuOk) {
+    cap.readbackMs = ElapsedMsClamped(t0, t1);
+    uint32_t backendErr = 0u;
+    if (gpu.m_ops.checkBackendErrors != nullptr) {
+        backendErr = gpu.m_ops.checkBackendErrors(gpu.m_ops.userCtx);
+    }
+    cap.gpuOk = rbRes.IsOk() && (backendErr == 0u);
+    if (!rbRes.IsOk()) {
         printf("FAIL readback(%s): %.*s\n", name, static_cast<int>(rbRes.GetError().message.Size()),
                rbRes.GetError().message.Data());
+        return false;
+    }
+    if (backendErr != 0u) {
+        printf("FAIL backend error after scene(%s): err=%u\n", name, backendErr);
         return false;
     }
     cap.gpuHash = Hash64(cap.gpuRgba.Data(), totalBytes, 0u);
@@ -988,22 +1111,28 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
         }
     }
 
-    rhi::TextureHandle srcTex{}, maskATex{}, maskBTex{}, rtTex{};
-    rhi::TextureViewHandle srcView{}, maskAView{}, maskBView{}, rtView{};
-    if (!gpu.CreateSampledTex(srcCpu, srcTex, srcView) || !gpu.CreateSampledTex(maskACpu, maskATex, maskAView) ||
-        !gpu.CreateSampledTex(maskBCpu, maskBTex, maskBView) || !gpu.CreateColorRT(kW, kH, rtTex, rtView)) {
+    ScopedSceneDrain drain(dev);
+    ScopedTextureHandle srcTex(dev), maskATex(dev), maskBTex(dev), rtTex(dev);
+    ScopedTextureViewHandle srcView(dev), maskAView(dev), maskBView(dev), rtView(dev);
+    ScopedBindGroupHandle bgMatA(dev), bgMatB(dev);
+    if (!gpu.CreateSampledTex(srcCpu, srcTex.handle, srcView.handle) ||
+        !gpu.CreateSampledTex(maskACpu, maskATex.handle, maskAView.handle) ||
+        !gpu.CreateSampledTex(maskBCpu, maskBTex.handle, maskBView.handle) ||
+        !gpu.CreateColorRT(kW, kH, rtTex.handle, rtView.handle)) {
         printf("FAIL V02 CreateSampledTex/RT\n");
         return false;
     }
-    const rhi::BindGroupHandle bgMatA = gpu.CreateMatTexBindGroup(srcView, maskAView);
-    const rhi::BindGroupHandle bgMatB = gpu.CreateMatTexBindGroup(srcView, maskBView);
-    if (!bgMatA.IsValid() || !bgMatB.IsValid()) {
+    bgMatA.handle = gpu.CreateMatTexBindGroup(srcView.handle, maskAView.handle);
+    bgMatB.handle = gpu.CreateMatTexBindGroup(srcView.handle, maskBView.handle);
+    if (!bgMatA.handle.IsValid() || !bgMatB.handle.IsValid()) {
         printf("FAIL V02 CreateMatTexBindGroup\n");
         return false;
     }
 
-    // Exercise REAL engine MaterialSlotTable2D + Graphics2D + Batcher2D to verify V02 1->3->1 batch counts!
+    // Exercise REAL engine MaterialSlotTable2D + Graphics2D + Batcher2D + MaterialParamPagePool2D
+    // to verify V02 1->3->1 batch counts AND OOB param-page zero-upload rollback!
     bool batchContractOk = false;
+    bool oobZeroUploadOk = false;
     uint32_t b1 = 0u, b2 = 0u, b3 = 0u;
     {
         render::MaterialSlotTable2D matTable;
@@ -1015,11 +1144,11 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
             mA.deviceEpoch = dev.GetEpoch();
             mA.pipeline = gpu.m_pipeMatPremul;
             mA.fixedTextureCount = 1u;
-            mA.fixedTextures[0].texture = maskATex;
+            mA.fixedTextures[0].texture = maskATex.handle;
             mA.fixedTextures[0].sampler = gpu.m_nearestSampler;
             mA.blendMode = render::BlendMode2D::PremultipliedAlpha;
             render::CustomMaterialDesc2D mB = mA;
-            mB.fixedTextures[0].texture = maskBTex;
+            mB.fixedTextures[0].texture = maskBTex.handle;
             mB.fixedTextures[0].sampler = gpu.m_nearestSampler;
             const auto idA = matTable.RegisterOrFind(mA);
             const auto idB = matTable.RegisterOrFind(mB);
@@ -1037,7 +1166,7 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
                     opts.blendMode = static_cast<uint8_t>(render::BlendMode2D::PremultipliedAlpha);
                     opts.usesInlineParamStream = true;
                     opts.inlineParamWord = w.Value();
-                    if (g.DrawImage(srcTex, Rect2(Vec2(0, 0), Vec2(1, 1)),
+                    if (g.DrawImage(srcTex.handle, Rect2(Vec2(0, 0), Vec2(1, 1)),
                                     Rect2(Vec2(static_cast<float>(i % 10u) * 24.0f, static_cast<float>(i / 10u) * 12.0f),
                                           Vec2(20.0f, 10.0f)),
                                     0.0f, 0.0f, 0xFFFFFFFFu, opts)
@@ -1055,6 +1184,36 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
             }
         }
     }
+    {
+        render::MaterialParamPagePool2D pool;
+        if (pool.Initialize(alloc, 4u).IsOk()) {
+            render::MaterialParamPageDesc2D pDesc{};
+            pDesc.deviceEpoch = dev.GetEpoch();
+            pDesc.frameSlot = 0u;
+            pDesc.widthTexels = render::kDefaultParamPageWidthTexels;
+            pDesc.heightRows = 2u;
+            pDesc.rowStrideBytes = render::kDefaultParamRowStrideBytes;
+            pDesc.texture = maskATex.handle;
+            pDesc.view = maskAView.handle;
+            pDesc.sampler = gpu.m_nearestSampler;
+            const auto pageRes = pool.CreatePage(pDesc);
+            if (pageRes.IsOk() && pool.BeginCandidateFrame(dev.GetEpoch(), 0u).IsOk()) {
+                uint8_t rowBytes[render::kDefaultParamRowStrideBytes]{};
+                const auto row0 = pool.ReserveRowOnPage(pageRes.Value(), Span<const uint8_t>(rowBytes, sizeof(rowBytes)));
+                if (row0.IsOk()) {
+                    const auto oobRead = pool.ValidateRead(pageRes.Value(), row0.Value().pageGeneration, dev.GetEpoch(), 1u, 1u);
+                    pool.RollbackCandidateFrame();
+                    render::MaterialParamUploadRange2D ranges[2]{};
+                    uint64_t totalUploadBytes = 1u;
+                    const auto collected = pool.CollectUploadRanges(Span<render::MaterialParamUploadRange2D>(ranges, 2u),
+                                                                    &totalUploadBytes);
+                    oobZeroUploadOk = oobRead.IsErr() && collected.IsOk() && collected.Value() == 0u &&
+                                      totalUploadBytes == 0u && pool.ComputeDirtyUploadBytes() == 0u;
+                }
+            }
+        }
+    }
+    const bool v02ContractOk = batchContractOk && oobZeroUploadOk;
 
     // Build 100 visible non-overlapping instances: [0..44] MatA, [45..54] MatB (10 middle instances), [55..99] MatA -> 3 real GPU draw calls!
     Array<render::Instance2D> instances(alloc);
@@ -1105,7 +1264,9 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
     // Fullscreen transparent clear quad (avoids D3D12 clear-value warning while producing exact (0,0,0,0) background!)
     Array<render::Vertex2D> clearVerts(alloc);
     Array<uint16_t> clearIdx(alloc);
-    AppendRectQuad(clearVerts, clearIdx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u);
+    if (!AppendRectQuad(clearVerts, clearIdx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u)) {
+        return false;
+    }
 
     const double t0 = gpu.m_ops.nowMs(gpu.m_ops.userCtx);
     bool ok = gpu.WriteMeshUbo(0u, gpu.MakeMeshUbo(kW, kH, false)) && gpu.WriteMatUbo(1u, uboA) &&
@@ -1131,7 +1292,7 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
         rhi::CommandEncoder enc;
         ok = enc.Initialize(dev, alloc).IsOk();
         rhi::RenderPassColorAttachment colorAtt{};
-        colorAtt.view = rtView;
+        colorAtt.view = rtView.handle;
         colorAtt.loadOp = rhi::LoadOp::Clear;
         colorAtt.storeOp = rhi::StoreOp::Store;
         colorAtt.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -1145,15 +1306,15 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
              enc.SetIndexBuffer(gpu.m_ib, rhi::IndexFormat::Uint16, 0u).IsOk() &&
              enc.DrawIndexed(6u, 1u, 0u, 0, 0u).IsOk();
         // Batch 0: Material A [0..45)
-        ok = ok && enc.SetPipeline(gpu.m_pipeMatPremul).IsOk() && enc.SetBindGroup(0u, bgMatA).IsOk() &&
+        ok = ok && enc.SetPipeline(gpu.m_pipeMatPremul).IsOk() && enc.SetBindGroup(0u, bgMatA.handle).IsOk() &&
              enc.SetBindGroup(1u, gpu.m_uboBgs[1]).IsOk() && enc.SetVertexBuffer(0u, gpu.m_instBuf, 0u).IsOk() &&
              enc.SetVertexBuffer(1u, gpu.m_paramBuf, 0u).IsOk() && enc.Draw(6u, 45u, 0u, 0u).IsOk();
         // Batch 1: Material B [45..55)
-        ok = ok && enc.SetBindGroup(0u, bgMatB).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[2]).IsOk() &&
+        ok = ok && enc.SetBindGroup(0u, bgMatB.handle).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[2]).IsOk() &&
              enc.SetVertexBuffer(0u, gpu.m_instBuf, 45u * sizeof(render::Instance2D)).IsOk() &&
              enc.SetVertexBuffer(1u, gpu.m_paramBuf, 45u * sizeof(uint32_t)).IsOk() && enc.Draw(6u, 10u, 0u, 0u).IsOk();
         // Batch 2: Material A [55..100)
-        ok = ok && enc.SetBindGroup(0u, bgMatA).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[1]).IsOk() &&
+        ok = ok && enc.SetBindGroup(0u, bgMatA.handle).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[1]).IsOk() &&
              enc.SetVertexBuffer(0u, gpu.m_instBuf, 55u * sizeof(render::Instance2D)).IsOk() &&
              enc.SetVertexBuffer(1u, gpu.m_paramBuf, 55u * sizeof(uint32_t)).IsOk() && enc.Draw(6u, 45u, 0u, 0u).IsOk();
         ok = ok && enc.EndRenderPass().IsOk();
@@ -1181,25 +1342,14 @@ inline bool RunSceneV02(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
     if (!ok) {
         printf("FAIL scene ok=false\n");
     }
-    const double renderMs = gpu.m_ops.nowMs(gpu.m_ops.userCtx) - t0;
+    const double renderMs = ElapsedMsClamped(t0, gpu.m_ops.nowMs(gpu.m_ops.userCtx));
 
     char details[320]{};
-    snprintf(details, sizeof(details), "instances=100 dual_materials=2 batcher_1_3_1=%u/%u/%u gpu_draws=3", b1, b2, b3);
-    const bool capOk = ok && FinalizeCapture(gpu, outCap, "V02_dual_materials", "normal", "V02_dual_materials", kW, kH,
-                                             rtTex, cpuRef, renderMs, batchContractOk, details);
-
-    (void)dev.DestroyBindGroup(bgMatA);
-    (void)dev.DestroyBindGroup(bgMatB);
-    (void)dev.DestroyTextureView(rtView);
-    (void)dev.DestroyTexture(rtTex);
-    (void)dev.DestroyTextureView(maskBView);
-    (void)dev.DestroyTexture(maskBTex);
-    (void)dev.DestroyTextureView(maskAView);
-    (void)dev.DestroyTexture(maskATex);
-    (void)dev.DestroyTextureView(srcView);
-    (void)dev.DestroyTexture(srcTex);
-    (void)dev.WaitIdle();
-    return capOk;
+    snprintf(details, sizeof(details),
+             "instances=100 dual_materials=2 batcher_1_3_1=%u/%u/%u oob_zero_upload=%d gpu_draws=3", b1, b2, b3,
+             oobZeroUploadOk ? 1 : 0);
+    return ok && FinalizeCapture(gpu, outCap, "V02_dual_materials", "normal", "V02_dual_materials", kW, kH,
+                                 rtTex.handle, cpuRef, renderMs, v02ContractOk, details);
 }
 
 // ===========================================================================
@@ -1231,11 +1381,16 @@ inline bool RunSceneV05(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
         }
     }
 
-    rhi::TextureHandle atlasTex{}, rtTex{};
-    rhi::TextureViewHandle atlasView{}, rtView{};
-    if (!gpu.CreateSampledTex(atlasCpu, atlasTex, atlasView) || !gpu.CreateColorRT(kW, kH, rtTex, rtView)) return false;
-    const rhi::BindGroupHandle bgAtlas = gpu.CreateMeshTexBindGroup(atlasView);
-    if (!bgAtlas.IsValid()) return false;
+    ScopedSceneDrain drain(dev);
+    ScopedTextureHandle atlasTex(dev), rtTex(dev);
+    ScopedTextureViewHandle atlasView(dev), rtView(dev);
+    ScopedBindGroupHandle bgAtlas(dev);
+    if (!gpu.CreateSampledTex(atlasCpu, atlasTex.handle, atlasView.handle) ||
+        !gpu.CreateColorRT(kW, kH, rtTex.handle, rtView.handle)) {
+        return false;
+    }
+    bgAtlas.handle = gpu.CreateMeshTexBindGroup(atlasView.handle);
+    if (!bgAtlas.handle.IsValid()) return false;
 
     using namespace nova::presentation::sprites;
     constexpr uint64_t kSpriteGuid = UINT64_C(0x0050000000000005);
@@ -1275,7 +1430,7 @@ inline bool RunSceneV05(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
 
     SpriteBindingCache cache;
     if (cache.Initialize(alloc, dev.GetEpoch()).IsErr()) return false;
-    const rhi::TextureHandle pageHandles[1] = {atlasTex};
+    const rhi::TextureHandle pageHandles[1] = {atlasTex.handle};
     if (cache.CommitAtlasDirect(static_cast<BoundSpriteAtlas&&>(bound.Value()), 1u,
                                 Span<const rhi::TextureHandle>(pageHandles, 1u), dev.GetEpoch())
             .IsErr()) {
@@ -1319,18 +1474,22 @@ inline bool RunSceneV05(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
     Array<render::Vertex2D> verts(alloc);
     Array<uint16_t> idx(alloc);
     // Reserve quad 0 for opaque transparent-bg clear (verts 0..3, idx 0..5)
-    AppendRectQuad(verts, idx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u);
+    if (!AppendRectQuad(verts, idx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u)) {
+        return false;
+    }
     const uint32_t spriteFirstIndex = static_cast<uint32_t>(idx.Size());
-    auto appendGeom = [&](const SpriteGeometryOutput& g) {
+    auto appendGeom = [&](const SpriteGeometryOutput& g) -> bool {
+        if (verts.Size() + g.vertices.Size() > 65535u) return false;
         const uint16_t base = static_cast<uint16_t>(verts.Size());
-        for (size_t i = 0u; i < g.vertices.Size(); ++i) (void)PushGrow(verts, g.vertices[i]);
-        for (size_t i = 0u; i < g.indices.Size(); ++i) {
-            (void)PushGrow(idx, static_cast<uint16_t>(base + g.indices[i]));
+        for (size_t i = 0u; i < g.vertices.Size(); ++i) {
+            if (!PushGrow(verts, g.vertices[i])) return false;
         }
+        for (size_t i = 0u; i < g.indices.Size(); ++i) {
+            if (!PushGrow(idx, static_cast<uint16_t>(base + g.indices[i]))) return false;
+        }
+        return true;
     };
-    appendGeom(gUnflipped);
-    appendGeom(gFlipped);
-    appendGeom(gFlipRot);
+    if (!appendGeom(gUnflipped) || !appendGeom(gFlipped) || !appendGeom(gFlipRot)) return false;
     const uint32_t spriteIndexCount = static_cast<uint32_t>(idx.Size()) - spriteFirstIndex;
 
     // CPU reference ALWAYS uses the CORRECT (non-broken) flipped geometry for golden comparison!
@@ -1383,7 +1542,7 @@ inline bool RunSceneV05(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
         rhi::CommandEncoder enc;
         ok = enc.Initialize(dev, alloc).IsOk();
         rhi::RenderPassColorAttachment colorAtt{};
-        colorAtt.view = rtView;
+        colorAtt.view = rtView.handle;
         colorAtt.loadOp = rhi::LoadOp::Clear;
         colorAtt.storeOp = rhi::StoreOp::Store;
         colorAtt.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -1395,7 +1554,7 @@ inline bool RunSceneV05(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
              enc.SetVertexBuffer(0u, gpu.m_vb, 0u).IsOk() &&
              enc.SetIndexBuffer(gpu.m_ib, rhi::IndexFormat::Uint16, 0u).IsOk() &&
              enc.DrawIndexed(6u, 1u, 0u, 0, 0u).IsOk() && enc.SetPipeline(gpu.m_pipeMeshPremul).IsOk() &&
-             enc.SetBindGroup(0u, bgAtlas).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[0]).IsOk() &&
+             enc.SetBindGroup(0u, bgAtlas.handle).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[0]).IsOk() &&
              enc.DrawIndexed(spriteIndexCount, 1u, spriteFirstIndex, 0, 0u).IsOk() &&
              enc.EndRenderPass().IsOk();
         auto cb = enc.Finish();
@@ -1422,25 +1581,16 @@ inline bool RunSceneV05(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
     if (!ok) {
         printf("FAIL scene ok=false\n");
     }
-    const double renderMs = gpu.m_ops.nowMs(gpu.m_ops.userCtx) - t0;
+    const double renderMs = ElapsedMsClamped(t0, gpu.m_ops.nowMs(gpu.m_ops.userCtx));
 
     char details[320]{};
     snprintf(details, sizeof(details),
              "nsm1_nat2_rot90cw=1 unflipped_tl=(%.1f,%.1f) flipped_tl=(%.1f,%.1f) break_flipx=%d",
              gUnflipped.vertices[0].x, gUnflipped.vertices[0].y, gFlipped.vertices[0].x, gFlipped.vertices[0].y,
              breakFlipX ? 1 : 0);
-    const bool capOk = ok && FinalizeCapture(
-                                 gpu, outCap, breakFlipX ? "NEG_V05_broken_flipx" : "V05_sprite_flip_pivot_rotated",
-                                 breakFlipX ? "negative" : "normal", "V05_sprite_flip_pivot_rotated", kW, kH, rtTex,
-                                 cpuRef, renderMs, contractOk, details);
-
-    (void)dev.DestroyBindGroup(bgAtlas);
-    (void)dev.DestroyTextureView(rtView);
-    (void)dev.DestroyTexture(rtTex);
-    (void)dev.DestroyTextureView(atlasView);
-    (void)dev.DestroyTexture(atlasTex);
-    (void)dev.WaitIdle();
-    return capOk;
+    return ok && FinalizeCapture(gpu, outCap, breakFlipX ? "NEG_V05_broken_flipx" : "V05_sprite_flip_pivot_rotated",
+                                 breakFlipX ? "negative" : "normal", "V05_sprite_flip_pivot_rotated", kW, kH,
+                                 rtTex.handle, cpuRef, renderMs, contractOk, details);
 }
 
 // ===========================================================================
@@ -1484,7 +1634,9 @@ inline bool RunSceneV06(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
 
     Array<render::Vertex2D> verts(alloc);
     Array<uint16_t> idx(alloc);
-    AppendRectQuad(verts, idx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u);
+    if (!AppendRectQuad(verts, idx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u)) {
+        return false;
+    }
     const uint32_t drawFirstIdx = static_cast<uint32_t>(idx.Size());
 
     struct PanelCfg { float offsetX; float aY; float bY; bool bcSortAtRoot; uint32_t expectedFirst; uint32_t expectedLast; };
@@ -1492,6 +1644,42 @@ inline bool RunSceneV06(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
         {8.0f,   100.0f, 120.0f, false, 0u, 8u}, // Row 1: AC..AH, G, BC..BH
         {92.0f,  120.0f, 100.0f, false, 5u, 3u}, // Row 2: BC..BH, G, AC..AH
         {176.0f, 110.0f, 110.0f, true,  5u, 4u}, // Row 4: BC, AC..AH, BT..BH, G (tie-break + sortAtRoot!)
+    };
+
+    auto makeGroup = [](uint32_t groupId, uint32_t parentGroupId, int16_t layer, int16_t orderInLayer,
+                        float anchorY, render::SourceOrderKey2D srcOrder, uint32_t clipChainId,
+                        bool sortAtRoot) noexcept -> render::SortingGroupNode2D {
+        render::SortingGroupNode2D node{};
+        node.groupId = groupId;
+        node.parentGroupId = parentGroupId;
+        node.sortingLayer = layer;
+        node.orderInLayer = orderInLayer;
+        node.childSortMode = render::SortingMode2D::NormalPainterOrder;
+        node.childAxis = render::SortAxis2D{0.0f, 1.0f};
+        node.childYSortRange = render::YSortRange2D{};
+        node.anchorPos = Vec2(0.0f, anchorY);
+        node.zDepth = 0.0f;
+        node.sourceOrder = srcOrder;
+        node.explicitClipChainId = clipChainId;
+        node.enabled = true;
+        node.sortAtRoot = sortAtRoot;
+        return node;
+    };
+    auto makeLeaf = [](uint32_t itemIndex, uint32_t parentGroupId, int16_t layer, float anchorY,
+                       render::SourceOrderKey2D srcOrder) noexcept -> render::SortingLeafItem2D {
+        render::SortingLeafItem2D leaf{};
+        leaf.itemIndex = itemIndex;
+        leaf.parentGroupId = parentGroupId;
+        leaf.sortingLayer = layer;
+        leaf.orderInLayer = 0;
+        leaf.anchorPos = Vec2(0.0f, anchorY);
+        leaf.zDepth = 0.0f;
+        leaf.sourceOrder = srcOrder;
+        leaf.explicitClipChainId = 0u;
+        leaf.maskInteraction = 0u;
+        leaf.isOpaque = false;
+        leaf.visible = true;
+        return leaf;
     };
 
     bool contractOk = true;
@@ -1506,21 +1694,21 @@ inline bool RunSceneV06(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
         dom.rootAxis = render::SortAxis2D{0.0f, 1.0f};
 
         render::SortingGroupNode2D groups[4]{};
-        groups[0] = {1u, 0u, 2, 0, render::SortingMode2D::NormalPainterOrder, {0, 1}, {0, pc.aY}, 0.0f, {10u, 0u, 0u}, 11u, true, false};
-        groups[1] = {2u, 1u, 2, -1, render::SortingMode2D::NormalPainterOrder, {0, 1}, {0, pc.aY}, 0.0f, {10u, 1u, 0u}, 0u, true, false};
-        groups[2] = {3u, 0u, 2, 0, render::SortingMode2D::NormalPainterOrder, {0, 1}, {0, pc.bY}, 0.0f, {20u, 0u, 0u}, 77u, true, false};
-        groups[3] = {4u, 3u, 2, -1, render::SortingMode2D::NormalPainterOrder, {0, 1}, {0, pc.bY}, 0.0f, {20u, 1u, 0u}, 0u, true, pc.bcSortAtRoot};
+        groups[0] = makeGroup(1u, 0u, 2, 0, pc.aY, {10u, 0u, 0u}, 11u, false);
+        groups[1] = makeGroup(2u, 1u, 2, -1, pc.aY, {10u, 1u, 0u}, 0u, false);
+        groups[2] = makeGroup(3u, 0u, 2, 0, pc.bY, {20u, 0u, 0u}, 77u, false);
+        groups[3] = makeGroup(4u, 3u, 2, -1, pc.bY, {20u, 1u, 0u}, 0u, pc.bcSortAtRoot);
 
         render::SortingLeafItem2D leaves[9]{};
-        leaves[0] = {0u, 2u, 2, 0, {0, pc.aY}, 0.0f, {10u, 1u, 1u}, 0u, 0u, false, true};
-        leaves[1] = {1u, 1u, 2, 0, {0, pc.aY}, 0.0f, {10u, 2u, 0u}, 0u, 0u, false, true};
-        leaves[2] = {2u, 1u, 2, 0, {0, pc.aY}, 0.0f, {10u, 2u, 1u}, 0u, 0u, false, true};
-        leaves[3] = {3u, 1u, 2, 0, {0, pc.aY}, 0.0f, {10u, 2u, 2u}, 0u, 0u, false, true};
-        leaves[4] = {4u, 0u, 2, 0, {0, 110.0f}, 0.0f, {30u, 0u, 0u}, 0u, 0u, false, true};
-        leaves[5] = {5u, 4u, 2, 0, {0, pc.bY}, 0.0f, {20u, 1u, 1u}, 0u, 0u, false, true};
-        leaves[6] = {6u, 3u, 2, 0, {0, pc.bY}, 0.0f, {20u, 2u, 0u}, 0u, 0u, false, true};
-        leaves[7] = {7u, 3u, 2, 0, {0, pc.bY}, 0.0f, {20u, 2u, 1u}, 0u, 0u, false, true};
-        leaves[8] = {8u, 3u, 2, 0, {0, pc.bY}, 0.0f, {20u, 2u, 2u}, 0u, 0u, false, true};
+        leaves[0] = makeLeaf(0u, 2u, 2, pc.aY, {10u, 1u, 1u});
+        leaves[1] = makeLeaf(1u, 1u, 2, pc.aY, {10u, 2u, 0u});
+        leaves[2] = makeLeaf(2u, 1u, 2, pc.aY, {10u, 2u, 1u});
+        leaves[3] = makeLeaf(3u, 1u, 2, pc.aY, {10u, 2u, 2u});
+        leaves[4] = makeLeaf(4u, 0u, 2, 110.0f, {30u, 0u, 0u});
+        leaves[5] = makeLeaf(5u, 4u, 2, pc.bY, {20u, 1u, 1u});
+        leaves[6] = makeLeaf(6u, 3u, 2, pc.bY, {20u, 2u, 0u});
+        leaves[7] = makeLeaf(7u, 3u, 2, pc.bY, {20u, 2u, 1u});
+        leaves[8] = makeLeaf(8u, 3u, 2, pc.bY, {20u, 2u, 2u});
 
         if (sorter.BuildPlan(dom, Span<const render::SortingGroupNode2D>(groups, 4u),
                              Span<const render::SortingLeafItem2D>(leaves, 9u))
@@ -1549,8 +1737,10 @@ inline bool RunSceneV06(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
         for (size_t k = 0u; k < sorter.Entries().Size(); ++k) {
             const uint32_t partId = sorter.Entries()[k].itemIndex;
             const LocalRect& lr = partRects[partId];
-            AppendRectQuad(verts, idx, pc.offsetX + lr.x0, 12.0f + lr.y0, pc.offsetX + lr.x1, 12.0f + lr.y1,
-                           partColors[partId]);
+            if (!AppendRectQuad(verts, idx, pc.offsetX + lr.x0, 12.0f + lr.y0, pc.offsetX + lr.x1, 12.0f + lr.y1,
+                                partColors[partId])) {
+                return false;
+            }
         }
     }
     const uint32_t drawIdxCount = static_cast<uint32_t>(idx.Size()) - drawFirstIdx;
@@ -1565,9 +1755,10 @@ inline bool RunSceneV06(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
                          Span<const uint16_t>(idx.Data() + drawFirstIdx, drawIdxCount), ds);
     }
 
-    rhi::TextureHandle rtTex{};
-    rhi::TextureViewHandle rtView{};
-    if (!gpu.CreateColorRT(kW, kH, rtTex, rtView)) return false;
+    ScopedSceneDrain drain(dev);
+    ScopedTextureHandle rtTex(dev);
+    ScopedTextureViewHandle rtView(dev);
+    if (!gpu.CreateColorRT(kW, kH, rtTex.handle, rtView.handle)) return false;
 
     const double t0 = gpu.m_ops.nowMs(gpu.m_ops.userCtx);
     bool ok = gpu.WriteMeshUbo(0u, gpu.MakeMeshUbo(kW, kH, false)) &&
@@ -1583,7 +1774,7 @@ inline bool RunSceneV06(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
         rhi::CommandEncoder enc;
         ok = enc.Initialize(dev, alloc).IsOk();
         rhi::RenderPassColorAttachment colorAtt{};
-        colorAtt.view = rtView;
+        colorAtt.view = rtView.handle;
         colorAtt.loadOp = rhi::LoadOp::Clear;
         colorAtt.storeOp = rhi::StoreOp::Store;
         colorAtt.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -1621,19 +1812,14 @@ inline bool RunSceneV06(ParityGpuContext& gpu, AllocatorContext alloc, ParitySce
     if (!ok) {
         printf("FAIL scene ok=false\n");
     }
-    const double renderMs = gpu.m_ops.nowMs(gpu.m_ops.userCtx) - t0;
+    const double renderMs = ElapsedMsClamped(t0, gpu.m_ops.nowMs(gpu.m_ops.userCtx));
 
     char details[320]{};
     snprintf(details, sizeof(details), "panels=3(row1,row2,row4_sortAtRoot) parts_per_panel=9 reverse_hash_match=%d",
              hashForward == hashReversed ? 1 : 0);
-    const bool capOk = ok && FinalizeCapture(gpu, outCap, "V06_sorting_groups_interleave", "normal",
-                                             "V06_sorting_groups_interleave", kW, kH, rtTex, cpuRef, renderMs,
-                                             contractOk, details);
-
-    (void)dev.DestroyTextureView(rtView);
-    (void)dev.DestroyTexture(rtTex);
-    (void)dev.WaitIdle();
-    return capOk;
+    return ok && FinalizeCapture(gpu, outCap, "V06_sorting_groups_interleave", "normal",
+                                 "V06_sorting_groups_interleave", kW, kH, rtTex.handle, cpuRef, renderMs,
+                                 contractOk, details);
 }
 
 // ===========================================================================
@@ -1703,9 +1889,10 @@ inline bool RunSceneV08(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
     //   q11: Soft-edge mask panel [172..244, 16..112] (premul magenta with softMaskRect [176..240, 20..108], feather 16/16/12/12!)
     Array<render::Vertex2D> verts(alloc);
     Array<uint16_t> idx(alloc);
+    bool quadAllocOk = true;
     auto addQuad = [&](float x0, float y0, float x1, float y1, uint32_t col) -> uint32_t {
         const uint32_t first = static_cast<uint32_t>(idx.Size());
-        AppendRectQuad(verts, idx, x0, y0, x1, y1, col);
+        if (!AppendRectQuad(verts, idx, x0, y0, x1, y1, col)) quadAllocOk = false;
         return first;
     };
     const uint32_t qClear = addQuad(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u);
@@ -1720,6 +1907,7 @@ inline bool RunSceneV08(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
     const uint32_t qB3Ign = addQuad(16.0f, 76.0f, 160.0f, 104.0f, render::PackRGBA8(204u, 48u, 48u, 255u));
     const uint32_t qB3In = addQuad(16.0f, 76.0f, 160.0f, 104.0f, render::PackRGBA8(240u, 220u, 40u, 255u));
     const uint32_t qSoft = addQuad(172.0f, 16.0f, 244.0f, 112.0f, render::PackRGBA8(192u, 64u, 224u, 255u));
+    if (!quadAllocOk) return false;
 
     MeshFrameUbo uboNormal = gpu.MakeMeshUbo(kW, kH, false);
     MeshFrameUbo uboSoft = uboNormal;
@@ -1788,9 +1976,13 @@ inline bool RunSceneV08(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
         cpuDraw(qSoft, softSt);
     }
 
-    rhi::TextureHandle rtTex{}, dsTex{};
-    rhi::TextureViewHandle rtView{}, dsView{};
-    if (!gpu.CreateColorRT(kW, kH, rtTex, rtView) || !gpu.CreateDepthStencilRT(kW, kH, dsTex, dsView)) return false;
+    ScopedSceneDrain drain(dev);
+    ScopedTextureHandle rtTex(dev), dsTex(dev);
+    ScopedTextureViewHandle rtView(dev), dsView(dev);
+    if (!gpu.CreateColorRT(kW, kH, rtTex.handle, rtView.handle) ||
+        !gpu.CreateDepthStencilRT(kW, kH, dsTex.handle, dsView.handle)) {
+        return false;
+    }
 
     const double t0 = gpu.m_ops.nowMs(gpu.m_ops.userCtx);
     bool ok = gpu.WriteMeshUbo(0u, uboNormal) && gpu.WriteMeshUbo(1u, uboSoft) &&
@@ -1806,12 +1998,12 @@ inline bool RunSceneV08(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
         rhi::CommandEncoder enc;
         ok = enc.Initialize(dev, alloc).IsOk();
         rhi::RenderPassColorAttachment colorAtt{};
-        colorAtt.view = rtView;
+        colorAtt.view = rtView.handle;
         colorAtt.loadOp = rhi::LoadOp::Clear;
         colorAtt.storeOp = rhi::StoreOp::Store;
         colorAtt.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
         rhi::RenderPassDepthStencilAttachment depthAtt{};
-        depthAtt.view = dsView;
+        depthAtt.view = dsView.handle;
         depthAtt.depthLoadOp = rhi::LoadOp::Clear;
         depthAtt.depthStoreOp = rhi::StoreOp::Discard;
         depthAtt.depthClearValue = 1.0f;
@@ -1884,7 +2076,7 @@ inline bool RunSceneV08(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
     if (!ok) {
         printf("FAIL scene ok=false\n");
     }
-    const double renderMs = gpu.m_ops.nowMs(gpu.m_ops.userCtx) - t0;
+    const double renderMs = ElapsedMsClamped(t0, gpu.m_ops.nowMs(gpu.m_ops.userCtx));
 
     char details[320]{};
     snprintf(details, sizeof(details),
@@ -1892,15 +2084,8 @@ inline bool RunSceneV08(ParityGpuContext& gpu, AllocatorContext alloc, bool brea
              contractOk ? 1 : 0, breakMask ? 1 : 0);
     const char* name = customName ? customName : (breakMask ? "NEG_V08_broken_mask" : "V08_nested_stencil_rect_soft_mask");
     const char* cat = customCategory ? customCategory : (breakMask ? "negative" : "normal");
-    const bool capOk = ok && FinalizeCapture(gpu, outCap, name, cat, "V08_nested_stencil_rect_soft_mask", kW, kH, rtTex,
-                                             cpuRef, renderMs, contractOk, details);
-
-    (void)dev.DestroyTextureView(dsView);
-    (void)dev.DestroyTexture(dsTex);
-    (void)dev.DestroyTextureView(rtView);
-    (void)dev.DestroyTexture(rtTex);
-    (void)dev.WaitIdle();
-    return capOk;
+    return ok && FinalizeCapture(gpu, outCap, name, cat, "V08_nested_stencil_rect_soft_mask", kW, kH, rtTex.handle,
+                                 cpuRef, renderMs, contractOk, details);
 }
 
 // ===========================================================================
@@ -1923,9 +2108,10 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
     //   qZeroGrp: [216..244, 40..88] red (255, 128, 0, 255) rendered with tintScale = (0,0,0,0) -> MUST be (0,0,0,0)!
     Array<render::Vertex2D> verts(alloc);
     Array<uint16_t> idx(alloc);
+    bool quadAllocOk = true;
     auto addQuad = [&](float x0, float y0, float x1, float y1, uint32_t col) -> uint32_t {
         const uint32_t first = static_cast<uint32_t>(idx.Size());
-        AppendRectQuad(verts, idx, x0, y0, x1, y1, col);
+        if (!AppendRectQuad(verts, idx, x0, y0, x1, y1, col)) quadAllocOk = false;
         return first;
     };
     const uint32_t qClear = addQuad(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u);
@@ -1940,6 +2126,7 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
     const uint32_t qFullTex = addQuad(0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0xFFFFFFFFu);
     const uint32_t qZeroGrp = addQuad(216.0f, 40.0f, 244.0f, 88.0f, render::PackRGBA8(255u, 128u, 64u, 255u));
     (void)qCornerTR; (void)qCornerBL; (void)qCornerBR;
+    if (!quadAllocOk) return false;
 
     // CPU reference (ALWAYS renders exact isolated group alpha 0.375 -> overlap (32, 0, 64, 96)!)
     CpuTexture whiteCpu(alloc);
@@ -1965,11 +2152,16 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
         RasterizeMeshCpu(cpuRef, nullptr, whiteCpu, verts.AsSpan(), Span<const uint16_t>(idx.Data() + qZeroGrp, 6u), dsZero);
     }
 
-    rhi::TextureHandle rtATex{}, rtBTex{};
-    rhi::TextureViewHandle rtAView{}, rtBView{};
-    if (!gpu.CreateColorRT(kW, kH, rtATex, rtAView) || !gpu.CreateColorRT(kW, kH, rtBTex, rtBView)) return false;
-    const rhi::BindGroupHandle bgRtA = gpu.CreateMeshTexBindGroup(rtAView);
-    if (!bgRtA.IsValid()) return false;
+    ScopedSceneDrain drain(dev);
+    ScopedTextureHandle rtATex(dev), rtBTex(dev);
+    ScopedTextureViewHandle rtAView(dev), rtBView(dev);
+    ScopedBindGroupHandle bgRtA(dev);
+    if (!gpu.CreateColorRT(kW, kH, rtATex.handle, rtAView.handle) ||
+        !gpu.CreateColorRT(kW, kH, rtBTex.handle, rtBView.handle)) {
+        return false;
+    }
+    bgRtA.handle = gpu.CreateMeshTexBindGroup(rtAView.handle);
+    if (!bgRtA.handle.IsValid()) return false;
 
     MeshFrameUbo uboNormal = gpu.MakeMeshUbo(kW, kH, false);
     // CRITICAL WebGL2 single-flip ownership: sampling a GPU-rendered offscreen FBO texture on WebGL2 flips V once!
@@ -1994,7 +2186,7 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
         if (!wrongPerItemAlpha04375) {
             // Pass 1: Render isolated group into offscreen 257x129 RT A
             rhi::RenderPassColorAttachment attA{};
-            attA.view = rtAView;
+            attA.view = rtAView.handle;
             attA.loadOp = rhi::LoadOp::Clear;
             attA.storeOp = rhi::StoreOp::Store;
             attA.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -2012,7 +2204,7 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
         }
         // Pass 2: Final 257x129 RT B (4 corners + either isolated RT A @ 0.5 OR buggy per-item 0.25+0.25 -> 0.4375!)
         rhi::RenderPassColorAttachment attB{};
-        attB.view = rtBView;
+        attB.view = rtBView.handle;
         attB.loadOp = rhi::LoadOp::Clear;
         attB.storeOp = rhi::StoreOp::Store;
         attB.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -2027,7 +2219,7 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
              enc.SetBindGroup(0u, gpu.m_whiteBg).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[0]).IsOk() &&
              enc.DrawIndexed(24u, 1u, qCornerTL, 0, 0u).IsOk();
         if (!wrongPerItemAlpha04375) {
-            ok = ok && enc.SetBindGroup(0u, bgRtA).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[1]).IsOk() &&
+            ok = ok && enc.SetBindGroup(0u, bgRtA.handle).IsOk() && enc.SetBindGroup(1u, gpu.m_uboBgs[1]).IsOk() &&
                  enc.DrawIndexed(6u, 1u, qFullTex, 0, 0u).IsOk();
         } else {
             ok = ok && enc.DrawIndexed(6u, 1u, qRedBug, 0, 0u).IsOk() &&
@@ -2059,12 +2251,12 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
     if (!ok) {
         printf("FAIL scene ok=false\n");
     }
-    const double renderMs = gpu.m_ops.nowMs(gpu.m_ops.userCtx) - t0;
+    const double renderMs = ElapsedMsClamped(t0, gpu.m_ops.nowMs(gpu.m_ops.userCtx));
 
     const char* name = customName ? customName : (wrongPerItemAlpha04375 ? "NEG_V13_wrong_alpha_04375" : "V13_rt_257x129_premul_alpha");
     const char* cat = customCategory ? customCategory : (wrongPerItemAlpha04375 ? "negative" : "normal");
-    bool capOk = ok && FinalizeCapture(gpu, outCap, name, cat, "V13_rt_257x129_premul_alpha", kW, kH, rtBTex, cpuRef,
-                                       renderMs, true, "");
+    bool capOk = ok && FinalizeCapture(gpu, outCap, name, cat, "V13_rt_257x129_premul_alpha", kW, kH, rtBTex.handle,
+                                       cpuRef, renderMs, true, "");
     if (capOk) {
         const auto pxAt = [&](uint32_t x, uint32_t y) -> const uint8_t* {
             return outCap.gpuRgba.Data() + (static_cast<size_t>(y) * kW + x) * 4u;
@@ -2087,13 +2279,6 @@ inline bool RunSceneV13(ParityGpuContext& gpu, AllocatorContext alloc, bool wron
                  cornersOk ? 1 : 0, ov[0], ov[1], ov[2], ov[3], zp[0], zp[1], zp[2], zp[3],
                  wrongPerItemAlpha04375 ? "buggy_0.4375" : "isolated_0.375");
     }
-
-    (void)dev.DestroyBindGroup(bgRtA);
-    (void)dev.DestroyTextureView(rtBView);
-    (void)dev.DestroyTexture(rtBTex);
-    (void)dev.DestroyTextureView(rtAView);
-    (void)dev.DestroyTexture(rtATex);
-    (void)dev.WaitIdle();
     return capOk;
 }
 
@@ -2149,22 +2334,32 @@ inline bool RunSceneV14(ParityGpuContext& gpu, AllocatorContext alloc, bool half
 
     Array<render::Vertex2D> verts(alloc);
     Array<uint16_t> idx(alloc);
-    AppendRectQuad(verts, idx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u);
+    if (!AppendRectQuad(verts, idx, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0x00000000u)) {
+        return false;
+    }
     const uint32_t polyFirstIdx = static_cast<uint32_t>(idx.Size());
 
     const uint16_t baseL = static_cast<uint16_t>(verts.Size());
     for (size_t i = 0u; i < cleanL.Size(); ++i) {
-        (void)PushGrow(verts, render::Vertex2D{oxL + cleanL[i].x * scale, oyL + cleanL[i].y * scale,
-                                               render::PackRGBA8(48u, 208u, 192u, 255u), 0.5f, 0.5f});
+        if (!PushGrow(verts, render::Vertex2D{oxL + cleanL[i].x * scale, oyL + cleanL[i].y * scale,
+                                              render::PackRGBA8(48u, 208u, 192u, 255u), 0.5f, 0.5f})) {
+            return false;
+        }
     }
-    for (size_t i = 0u; i < triL.Size(); ++i) (void)PushGrow(idx, static_cast<uint16_t>(baseL + triL[i]));
+    for (size_t i = 0u; i < triL.Size(); ++i) {
+        if (!PushGrow(idx, static_cast<uint16_t>(baseL + triL[i]))) return false;
+    }
 
     const uint16_t baseR = static_cast<uint16_t>(verts.Size());
     for (size_t i = 0u; i < cleanR.Size(); ++i) {
-        (void)PushGrow(verts, render::Vertex2D{oxR + cleanR[i].x * scale, oyR + cleanR[i].y * scale,
-                                               render::PackRGBA8(232u, 128u, 48u, 255u), 0.5f, 0.5f});
+        if (!PushGrow(verts, render::Vertex2D{oxR + cleanR[i].x * scale, oyR + cleanR[i].y * scale,
+                                              render::PackRGBA8(232u, 128u, 48u, 255u), 0.5f, 0.5f})) {
+            return false;
+        }
     }
-    for (size_t i = 0u; i < triR.Size(); ++i) (void)PushGrow(idx, static_cast<uint16_t>(baseR + triR[i]));
+    for (size_t i = 0u; i < triR.Size(); ++i) {
+        if (!PushGrow(idx, static_cast<uint16_t>(baseR + triR[i]))) return false;
+    }
     const uint32_t polyIdxCount = static_cast<uint32_t>(idx.Size()) - polyFirstIdx;
 
     CpuTexture whiteCpu(alloc);
@@ -2177,9 +2372,10 @@ inline bool RunSceneV14(ParityGpuContext& gpu, AllocatorContext alloc, bool half
                          Span<const uint16_t>(idx.Data() + polyFirstIdx, polyIdxCount), ds);
     }
 
-    rhi::TextureHandle rtTex{};
-    rhi::TextureViewHandle rtView{};
-    if (!gpu.CreateColorRT(kW, kH, rtTex, rtView)) return false;
+    ScopedSceneDrain drain(dev);
+    ScopedTextureHandle rtTex(dev);
+    ScopedTextureViewHandle rtView(dev);
+    if (!gpu.CreateColorRT(kW, kH, rtTex.handle, rtView.handle)) return false;
 
     const double t0 = gpu.m_ops.nowMs(gpu.m_ops.userCtx);
     bool ok = gpu.WriteMeshUbo(0u, gpu.MakeMeshUbo(kW, kH, false)) &&
@@ -2195,7 +2391,7 @@ inline bool RunSceneV14(ParityGpuContext& gpu, AllocatorContext alloc, bool half
         rhi::CommandEncoder enc;
         ok = enc.Initialize(dev, alloc).IsOk();
         rhi::RenderPassColorAttachment colorAtt{};
-        colorAtt.view = rtView;
+        colorAtt.view = rtView.handle;
         colorAtt.loadOp = rhi::LoadOp::Clear;
         colorAtt.storeOp = rhi::StoreOp::Store;
         colorAtt.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -2233,11 +2429,11 @@ inline bool RunSceneV14(ParityGpuContext& gpu, AllocatorContext alloc, bool half
     if (!ok) {
         printf("FAIL scene ok=false\n");
     }
-    const double renderMs = gpu.m_ops.nowMs(gpu.m_ops.userCtx) - t0;
+    const double renderMs = ElapsedMsClamped(t0, gpu.m_ops.nowMs(gpu.m_ops.userCtx));
 
     const char* name = halfSize ? "V14_concave_polygon_half" : "V14_concave_polygon";
     const char* cat = halfSize ? "boundary" : "normal";
-    bool capOk = ok && FinalizeCapture(gpu, outCap, name, cat, name, kW, kH, rtTex, cpuRef, renderMs, true, "");
+    bool capOk = ok && FinalizeCapture(gpu, outCap, name, cat, name, kW, kH, rtTex.handle, cpuRef, renderMs, true, "");
     if (capOk) {
         // Verify concave notch pixel (2, 3.2) in left polygon is transparent (0,0,0,0), while lobe (2, 1.0) is filled!
         const uint32_t notchX = static_cast<uint32_t>(oxL + 2.0f * scale);
@@ -2257,10 +2453,6 @@ inline bool RunSceneV14(ParityGpuContext& gpu, AllocatorContext alloc, bool half
                  statsL.triangleCount, statsL.triangulatedArea, statsR.triangleCount, bowTieRejected ? 1 : 0,
                  notchClear ? 1 : 0, lobeFilled ? 1 : 0);
     }
-
-    (void)dev.DestroyTextureView(rtView);
-    (void)dev.DestroyTexture(rtTex);
-    (void)dev.WaitIdle();
     return capOk;
 }
 

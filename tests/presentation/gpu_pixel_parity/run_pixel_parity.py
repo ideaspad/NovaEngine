@@ -23,26 +23,56 @@ Honest blocked scope (explicitly recorded in report):
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
-import sys
+import tempfile
 import threading
 import zlib
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
-DEFAULT_OUT = Path("F:/NovaChecks/swarm-70e1620/gpu-pixel-parity")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-gpu-pixel-parity"
 DXC_PATH = Path(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.22621.0\x64\dxc.exe")
 TOLERANCE_SPEC = REPO_ROOT / "tests/presentation/contracts/specs/tolerances_and_acceptance.json"
+
+SHADER_TIMEOUT_S = 60
+TOOL_TIMEOUT_S = 60
+BUILD_TIMEOUT_S = 300
+D3D12_RUN_TIMEOUT_S = 120
+CHROME_TIMEOUT_S = 90.0
+MAX_HTTP_BODY_BYTES = 64 * 1024 * 1024
+
+SAFE_RGBA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.rgba$")
+SOFTWARE_RENDERER_RE = re.compile(r"(swiftshader|llvmpipe|softpipe|basic render driver|warp)", re.IGNORECASE)
+
+EXPECTED_SCENES: tuple[tuple[str, str, str, int, int], ...] = (
+    ("V02_dual_materials", "normal", "V02_dual_materials", 256, 128),
+    ("V05_sprite_flip_pivot_rotated", "normal", "V05_sprite_flip_pivot_rotated", 256, 160),
+    ("V06_sorting_groups_interleave", "normal", "V06_sorting_groups_interleave", 256, 128),
+    ("V08_nested_stencil_rect_soft_mask", "normal", "V08_nested_stencil_rect_soft_mask", 256, 128),
+    ("V13_rt_257x129_premul_alpha", "normal", "V13_rt_257x129_premul_alpha", 257, 129),
+    ("V14_concave_polygon", "normal", "V14_concave_polygon", 256, 128),
+    ("V14_concave_polygon_half", "boundary", "V14_concave_polygon_half", 128, 64),
+    ("NEG_V13_wrong_alpha_04375", "negative", "V13_rt_257x129_premul_alpha", 257, 129),
+    ("NEG_V05_broken_flipx", "negative", "V05_sprite_flip_pivot_rotated", 256, 160),
+    ("NEG_V08_broken_mask", "negative", "V08_nested_stencil_rect_soft_mask", 256, 128),
+    ("REC_V13_after_device_recreate", "recovery", "V13_rt_257x129_premul_alpha", 257, 129),
+    ("REC_V08_after_device_recreate", "recovery", "V08_nested_stencil_rect_soft_mask", 256, 128),
+)
 
 CPP_FILES = [
     HERE / "parity_scenes.hpp",
@@ -63,8 +93,56 @@ def require(cond: bool, msg: str) -> None:
         raise RuntimeError(msg)
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Non-standard JSON constant rejected: {token}")
+
+
+def strict_json_loads(text: str, context: str) -> dict:
+    try:
+        obj = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid JSON in {context}: {exc}") from exc
+    require(isinstance(obj, dict), f"JSON root must be an object in {context}")
+    return obj
+
+
+def is_exact_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def is_finite_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def safe_raw_file(raw_dir: Path, filename: object, *, must_exist: bool = True) -> Path:
+    require(isinstance(filename, str) and bool(SAFE_RGBA_NAME_RE.fullmatch(filename)),
+            f"Unsafe or malformed RGBA filename: {filename!r}")
+    root = raw_dir.resolve()
+    candidate = (root / filename).resolve()
+    require(candidate.parent == root, f"Path escape rejected: {filename!r}")
+    if must_exist:
+        require(candidate.is_file(), f"Missing RGBA readback artifact: {candidate}")
+    return candidate
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    timeout: int,
+    label: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    run_env = (env if env is not None else os.environ).copy()
+    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        return subprocess.run(cmd, env=run_env, capture_output=True, text=True, timeout=timeout, shell=False)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{label} timed out after {timeout}s: {' '.join(cmd)}") from exc
+
+
 def write_png_rgba8(path: Path, width: int, height: int, rgba: bytes) -> None:
     """Minimal deterministic stdlib RGBA8 PNG writer (zero external dependency)."""
+    require(width > 0 and height > 0, f"Invalid PNG dimensions for {path.name}: {width}x{height}")
     require(len(rgba) == width * height * 4, f"PNG size mismatch for {path.name}: {len(rgba)} != {width * height * 4}")
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = bytearray()
@@ -105,7 +183,14 @@ def find_slang_tools() -> tuple[Path, Path, Path, Path]:
     slangc = Path(os.environ.get("NOVA_SLANGC") or os.environ.get("SLANGC") or r"C:\nv41slang\bin\slangc.exe")
     spirv_val = Path(os.environ.get("NOVA_SPIRV_VAL") or r"C:\nv41slang\vk\Bin\spirv-val.exe")
     spirv_cross = Path(os.environ.get("NOVA_SPIRV_CROSS") or r"C:\nv41slang\vk\Bin\spirv-cross.exe")
-    dxc = DXC_PATH
+    dxc_env = os.environ.get("NOVA_DXC", "").strip()
+    if dxc_env:
+        dxc = Path(dxc_env)
+    elif DXC_PATH.exists():
+        dxc = DXC_PATH
+    else:
+        found_dxc = shutil.which("dxc")
+        dxc = Path(found_dxc) if found_dxc else DXC_PATH
     for tool in (slangc, spirv_val, spirv_cross, dxc):
         require(tool.exists(), f"Missing required shader tool: {tool}")
     return slangc, spirv_val, spirv_cross, dxc
@@ -147,26 +232,33 @@ def compile_shaders(out_dir: Path) -> tuple[Path, dict]:
         glsl_path = shader_tmp / f"{entry}.glsl"
 
         # 1) Slang -> HLSL -> DXC DXIL (D3D12)
-        r1 = subprocess.run(
+        r1 = run_cmd(
             [str(slangc), str(src_path), "-DNOVA_SHADER_HLSL=1", "-target", "hlsl", "-profile", hlsl_prof, "-entry", entry, "-o", str(hlsl_path)],
-            capture_output=True, text=True,
+            timeout=SHADER_TIMEOUT_S,
+            label=f"slangc HLSL ({entry})",
         )
         require(r1.returncode == 0, f"slangc HLSL failed for {entry}:\n{r1.stdout}\n{r1.stderr}")
-        r2 = subprocess.run(
+        r2 = run_cmd(
             [str(dxc), "-T", hlsl_prof, "-E", entry, str(hlsl_path), "-Fo", str(dxil_path)],
-            capture_output=True, text=True,
+            timeout=SHADER_TIMEOUT_S,
+            label=f"dxc DXIL ({entry})",
         )
         require(r2.returncode == 0, f"dxc DXIL failed for {entry}:\n{r2.stdout}\n{r2.stderr}")
         dxil_bytes = dxil_path.read_bytes()
         require(len(dxil_bytes) >= 36 and dxil_bytes[:4] == b"DXBC", f"Invalid DXIL blob for {entry}")
 
         # 2) Slang -> SPIR-V 1.3 -> spirv-val -> spirv-cross GLSL ES 3.00 (WebGL2)
-        r3 = subprocess.run(
+        r3 = run_cmd(
             [str(slangc), str(src_path), "-target", "spirv", "-profile", "spirv_1_3", "-entry", entry, "-stage", stage, "-o", str(spv_path)],
-            capture_output=True, text=True,
+            timeout=SHADER_TIMEOUT_S,
+            label=f"slangc SPIR-V ({entry})",
         )
         require(r3.returncode == 0, f"slangc SPIR-V failed for {entry}:\n{r3.stdout}\n{r3.stderr}")
-        r4 = subprocess.run([str(spirv_val), "--target-env", "vulkan1.3", str(spv_path)], capture_output=True, text=True)
+        r4 = run_cmd(
+            [str(spirv_val), "--target-env", "vulkan1.3", str(spv_path)],
+            timeout=SHADER_TIMEOUT_S,
+            label=f"spirv-val ({entry})",
+        )
         require(r4.returncode == 0, f"spirv-val failed for {entry}:\n{r4.stdout}\n{r4.stderr}")
         rn = "out" if stage == "vertex" else "in"
         cross_cmd = [
@@ -177,7 +269,7 @@ def compile_shaders(out_dir: Path) -> tuple[Path, dict]:
         ]
         if sym in ("kMatVs", "kMatFs"):
             cross_cmd.extend(["--rename-interface-variable", rn, "2", "novaV2"])
-        r5 = subprocess.run(cross_cmd, capture_output=True, text=True)
+        r5 = run_cmd(cross_cmd, timeout=SHADER_TIMEOUT_S, label=f"spirv-cross ({entry})")
         require(r5.returncode == 0, f"spirv-cross failed for {entry}:\n{r5.stdout}\n{r5.stderr}")
         glsl_text = sanitize_glsl_es300(glsl_path.read_text(encoding="utf-8"), stage)
 
@@ -198,8 +290,7 @@ def compile_shaders(out_dir: Path) -> tuple[Path, dict]:
         }
 
     header_lines.append("} // namespace nova::parity::shaders")
-    header_lines.append("")
-    (gen_dir / "parity_shaders_generated.hpp").write_text("\n".join(header_lines), encoding="utf-8")
+    (gen_dir / "parity_shaders_generated.hpp").write_text("\n".join(header_lines) + "\n", encoding="utf-8")
     return gen_dir, digests
 
 
@@ -208,10 +299,13 @@ def find_vcvars64() -> Path:
     if cand.exists():
         return cand
     vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
-    res = subprocess.run(
+    require(vswhere.exists(), f"vcvars64.bat and vswhere.exe not found ({vswhere})")
+    res = run_cmd(
         [str(vswhere), "-all", "-products", "*", "-property", "installationPath"],
-        capture_output=True, text=True, check=True,
+        timeout=TOOL_TIMEOUT_S,
+        label="vswhere",
     )
+    require(res.returncode == 0, f"vswhere failed:\n{res.stdout}\n{res.stderr}")
     for line in res.stdout.splitlines():
         c = Path(line.strip()) / "VC/Auxiliary/Build/vcvars64.bat"
         if c.exists():
@@ -222,12 +316,14 @@ def find_vcvars64() -> Path:
 def capture_vcvars_env(vcvars: Path, scratch: Path) -> dict[str, str]:
     bat = scratch / "_vcvars_env.bat"
     bat.write_text(f'@echo off\r\ncall "{vcvars}" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\nset\r\n', encoding="ascii")
-    completed = subprocess.run(["cmd.exe", "/c", str(bat)], capture_output=True, text=True, check=True)
+    completed = run_cmd(["cmd.exe", "/c", str(bat)], timeout=TOOL_TIMEOUT_S, label="vcvars64.bat")
+    require(completed.returncode == 0, f"vcvars64.bat failed:\n{completed.stdout}\n{completed.stderr}")
     env: dict[str, str] = {}
     for line in completed.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             env[k] = v
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -237,35 +333,43 @@ def run_d3d12_backend(out_dir: Path, gen_dir: Path, jobs: int, require_validatio
     raw_dir.mkdir(parents=True, exist_ok=True)
     env = capture_vcvars_env(find_vcvars64(), out_dir)
 
-    cfg = subprocess.run(
+    cfg = run_cmd(
         [
             "cmake", "-S", str(HERE), "-B", str(build_dir), "-G", "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl",
             f"-DNOVA_PARITY_GENERATED_DIR={gen_dir.as_posix()}",
         ],
-        env=env, capture_output=True, text=True,
+        env=env,
+        timeout=BUILD_TIMEOUT_S,
+        label="D3D12 CMake configure",
     )
     require(cfg.returncode == 0, f"D3D12 CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}")
 
-    bld = subprocess.run(
+    bld = run_cmd(
         ["cmake", "--build", str(build_dir), "--target", "nova_gpu_pixel_parity_d3d12", "--parallel", str(jobs)],
-        env=env, capture_output=True, text=True,
+        env=env,
+        timeout=BUILD_TIMEOUT_S,
+        label="D3D12 build",
     )
     require(bld.returncode == 0, f"D3D12 build failed:\n{bld.stdout}\n{bld.stderr}")
 
     exe = build_dir / "bin/nova_gpu_pixel_parity_d3d12.exe"
+    require(exe.is_file(), f"D3D12 parity binary missing: {exe}")
     cmd = [str(exe), "--out-dir", str(raw_dir)]
     if require_validation:
         cmd.append("--require-validation")
-    run = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    run = run_cmd(cmd, env=env, timeout=D3D12_RUN_TIMEOUT_S, label="D3D12 parity run")
     if run.stdout:
         print(run.stdout, end="")
     if run.stderr:
         print(run.stderr, file=sys.stderr, end="")
     require(run.returncode == 0, f"D3D12 parity run failed (exit={run.returncode})")
 
-    manifest = json.loads((raw_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = raw_dir / "manifest.json"
+    require(manifest_path.is_file(), f"D3D12 manifest missing: {manifest_path}")
+    manifest = strict_json_loads(manifest_path.read_text(encoding="utf-8"), str(manifest_path))
+    validate_d3d12_manifest(manifest, require_validation)
     manifest["rawDir"] = str(raw_dir)
     manifest["stdout"] = run.stdout.splitlines()
     return manifest
@@ -318,6 +422,124 @@ def find_chrome() -> str:
     return found
 
 
+def validate_scene_entries(scenes: object, backend: str) -> None:
+    require(isinstance(scenes, list), f"{backend} manifest scenes must be a list")
+    require(
+        len(scenes) == len(EXPECTED_SCENES),
+        f"{backend} manifest scene count mismatch: got {len(scenes)}, expected {len(EXPECTED_SCENES)}",
+    )
+    seen: set[str] = set()
+    by_name: dict[str, dict] = {}
+    for entry in scenes:
+        require(isinstance(entry, dict), f"{backend} scene entry must be an object")
+        name = entry.get("name")
+        require(isinstance(name, str) and bool(name), f"{backend} scene missing valid name")
+        require(name not in seen, f"{backend} duplicate scene name: {name}")
+        seen.add(name)
+        by_name[name] = entry
+
+    for exp_name, exp_cat, exp_ref, exp_w, exp_h in EXPECTED_SCENES:
+        require(exp_name in by_name, f"{backend} manifest missing required scene: {exp_name}")
+        s = by_name[exp_name]
+        require(s.get("category") == exp_cat, f"{backend} scene {exp_name} category mismatch: {s.get('category')!r}")
+        require(s.get("refSceneName") == exp_ref, f"{backend} scene {exp_name} refSceneName mismatch: {s.get('refSceneName')!r}")
+        require(is_exact_int(s.get("width")) and s["width"] == exp_w, f"{backend} scene {exp_name} width mismatch: {s.get('width')!r}")
+        require(is_exact_int(s.get("height")) and s["height"] == exp_h, f"{backend} scene {exp_name} height mismatch: {s.get('height')!r}")
+        require(isinstance(s.get("gpuOk"), bool) and s["gpuOk"] is True, f"{backend} scene {exp_name} gpuOk must be true")
+        require(isinstance(s.get("contractChecksOk"), bool), f"{backend} scene {exp_name} contractChecksOk must be bool")
+        require(is_finite_number(s.get("renderMs")) and float(s["renderMs"]) >= 0.0, f"{backend} scene {exp_name} invalid renderMs")
+        require(is_finite_number(s.get("readbackMs")) and float(s["readbackMs"]) >= 0.0, f"{backend} scene {exp_name} invalid readbackMs")
+        require(isinstance(s.get("details"), str), f"{backend} scene {exp_name} details must be str")
+        require(isinstance(s.get("gpuHash"), str) and s["gpuHash"].startswith("0x"), f"{backend} scene {exp_name} invalid gpuHash")
+        require(isinstance(s.get("refHash"), str) and s["refHash"].startswith("0x"), f"{backend} scene {exp_name} invalid refHash")
+
+
+def validate_d3d12_manifest(manifest: dict, require_validation: bool) -> None:
+    require(manifest.get("backend") == "d3d12", f"Unexpected D3D12 backend tag: {manifest.get('backend')!r}")
+    require(isinstance(manifest.get("adapter"), str) and bool(manifest["adapter"].strip()), "D3D12 adapter name missing")
+    require(manifest.get("primaryOk") is True, f"D3D12 primaryOk is not true: {manifest.get('primaryOk')!r}")
+    require(manifest.get("recoveryOk") is True, f"D3D12 recoveryOk is not true: {manifest.get('recoveryOk')!r}")
+    require(is_exact_int(manifest.get("d3d12Errors")) and manifest["d3d12Errors"] == 0,
+            f"D3D12 errors must be 0: {manifest.get('d3d12Errors')!r}")
+    require(is_exact_int(manifest.get("d3d12Warnings")) and manifest["d3d12Warnings"] == 0,
+            f"D3D12 warnings must be 0: {manifest.get('d3d12Warnings')!r}")
+    require(is_exact_int(manifest.get("d3d12LiveAllocationsAfterDestroy")) and manifest["d3d12LiveAllocationsAfterDestroy"] == 0,
+            f"D3D12 live allocations must be 0: {manifest.get('d3d12LiveAllocationsAfterDestroy')!r}")
+    require(is_exact_int(manifest.get("d3d12LiveLeaks")) and manifest["d3d12LiveLeaks"] == 0,
+            f"D3D12 COM liveLeaks must be 0: {manifest.get('d3d12LiveLeaks')!r}")
+    require(is_exact_int(manifest.get("d3d12RemovedReasonPhase1")) and manifest["d3d12RemovedReasonPhase1"] == 0,
+            f"D3D12 phase1 removedReason must be 0: {manifest.get('d3d12RemovedReasonPhase1')!r}")
+    require(is_exact_int(manifest.get("d3d12RemovedReasonPhase2")) and manifest["d3d12RemovedReasonPhase2"] == 0,
+            f"D3D12 phase2 removedReason must be 0: {manifest.get('d3d12RemovedReasonPhase2')!r}")
+    require(manifest.get("deviceLostPhase1") is False and manifest.get("deviceLostPhase2") is False,
+            "D3D12 deviceLost must be false in both phases")
+    require(is_exact_int(manifest.get("rhiLiveResourcesAfterDestroy")) and manifest["rhiLiveResourcesAfterDestroy"] == 0,
+            f"D3D12 RHI live resources must be 0: {manifest.get('rhiLiveResourcesAfterDestroy')!r}")
+    require(is_exact_int(manifest.get("rhiPendingDeferredAfterDestroy")) and manifest["rhiPendingDeferredAfterDestroy"] == 0,
+            f"D3D12 RHI pending deferred must be 0: {manifest.get('rhiPendingDeferredAfterDestroy')!r}")
+    if require_validation:
+        require(manifest.get("validationActive") is True, "D3D12 validation required but validationActive != true")
+        require(manifest.get("d3d12LiveAuditComplete") is True, "D3D12 validation required but d3d12LiveAuditComplete != true")
+    validate_scene_entries(manifest.get("scenes"), "d3d12")
+
+
+def validate_webgl2_manifest(manifest: dict) -> None:
+    require(manifest.get("backend") == "webgl2", f"Unexpected WebGL2 backend tag: {manifest.get('backend')!r}")
+    require(isinstance(manifest.get("renderer"), str) and bool(manifest["renderer"].strip()), "WebGL2 renderer string missing")
+    require(is_exact_int(manifest.get("rc")) and manifest["rc"] == 0, f"WebGL2 rc must be 0: {manifest.get('rc')!r}")
+    require(is_exact_int(manifest.get("hostLeaks")) and manifest["hostLeaks"] == 0,
+            f"WebGL2 hostLeaks must be 0: {manifest.get('hostLeaks')!r}")
+    require(manifest.get("primaryOk") is True, f"WebGL2 primaryOk is not true: {manifest.get('primaryOk')!r}")
+    require(manifest.get("recoveryOk") is True, f"WebGL2 recoveryOk is not true: {manifest.get('recoveryOk')!r}")
+    for key in (
+        "glErrPhase1",
+        "glErrPhase2",
+        "glErrorCountPhase1",
+        "glErrorCountPhase2",
+        "rhiLiveResourcesPhase1",
+        "rhiLiveResourcesPhase2",
+        "rhiPendingDeferredPhase1",
+        "rhiPendingDeferredPhase2",
+        "liveProgramsPhase1",
+        "liveProgramsPhase2",
+        "inFlightBatchesPhase1",
+        "inFlightBatchesPhase2",
+    ):
+        require(is_exact_int(manifest.get(key)) and manifest[key] == 0, f"WebGL2 {key} must be 0: {manifest.get(key)!r}")
+    for key in ("syncFaultedPhase1", "syncFaultedPhase2", "contextLostPhase1", "contextLostPhase2"):
+        require(manifest.get(key) is False, f"WebGL2 {key} must be false: {manifest.get(key)!r}")
+    require(
+        manifest.get("webglLoseContextExtensionTested") is True and manifest.get("webglLoseContextRestored") is True,
+        f"WebGL2 WEBGL_lose_context probe must test and restore: tested={manifest.get('webglLoseContextExtensionTested')!r} "
+        f"restored={manifest.get('webglLoseContextRestored')!r}",
+    )
+    validate_scene_entries(manifest.get("scenes"), "webgl2")
+
+
+def validate_tolerances(tol_json: dict) -> dict:
+    rules = tol_json.get("comparisonRules")
+    require(isinstance(rules, dict), "Tolerance spec missing comparisonRules")
+    tolerances = rules.get("imageTolerancesRGBA8")
+    require(isinstance(tolerances, dict), "Tolerance spec missing imageTolerancesRGBA8")
+    require(
+        tolerances.get("comparisonColorspace") == "linear_premul_rgba8_top_left",
+        f"Unexpected tolerance colorspace: {tolerances.get('comparisonColorspace')!r}",
+    )
+    require(
+        tolerances.get("missingToleranceMustNotPass") is True,
+        "Tolerance spec missingToleranceMustNotPass must be true",
+    )
+    for req_key in ("transparentBackgroundRegion", "interiorRegion", "translucentAndBlendRegion", "rasterEdgeAndAaRegion"):
+        region = tolerances.get(req_key)
+        require(isinstance(region, dict), f"Missing tolerance region: {req_key}")
+        max_ch = region.get("maxChannelDiff")
+        max_frac = region.get("maxOutlierPixelFraction")
+        require(is_exact_int(max_ch) and 0 <= max_ch <= 255, f"Invalid maxChannelDiff in {req_key}: {max_ch!r}")
+        require(is_finite_number(max_frac) and 0.0 <= float(max_frac) <= 1.0,
+                f"Invalid maxOutlierPixelFraction in {req_key}: {max_frac!r}")
+    return tolerances
+
+
 def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
     wasm_env, emcmake = build_wasm_env(out_dir)
     build_dir = out_dir / "build_webgl2"
@@ -327,19 +549,23 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
     site_dir.mkdir(parents=True, exist_ok=True)
 
     em_prefix = ["cmd", "/c", emcmake] if emcmake.lower().endswith((".bat", ".cmd")) else [emcmake]
-    cfg = subprocess.run(
+    cfg = run_cmd(
         [
             *em_prefix, "cmake", "-S", str(HERE), "-B", str(build_dir), "-G", "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
             f"-DNOVA_PARITY_GENERATED_DIR={gen_dir.as_posix()}",
         ],
-        env=wasm_env, capture_output=True, text=True,
+        env=wasm_env,
+        timeout=BUILD_TIMEOUT_S,
+        label="WebGL2 CMake configure",
     )
     require(cfg.returncode == 0, f"WebGL2 CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}")
 
-    bld = subprocess.run(
+    bld = run_cmd(
         ["cmake", "--build", str(build_dir), "--target", "nova_gpu_pixel_parity_webgl2", "--parallel", str(jobs)],
-        env=wasm_env, capture_output=True, text=True,
+        env=wasm_env,
+        timeout=BUILD_TIMEOUT_S,
+        label="WebGL2 build",
     )
     require(bld.returncode == 0, f"WebGL2 build failed:\n{bld.stdout}\n{bld.stderr}")
 
@@ -359,12 +585,19 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
 <script>
 (async () => {
   try {
-    // 1) Verify real WEBGL_lose_context extension event lifecycle on a dedicated probe canvas
+    // 1) Verify real WEBGL_lose_context extension event lifecycle + query unmasked GPU renderer on probe canvas
     let loseContextTested = false;
     let loseContextRestored = false;
+    let unmaskedVendor = '';
+    let unmaskedRenderer = '';
     const probeCanvas = document.getElementById('parity-loss-probe');
     const probeGl = probeCanvas.getContext('webgl2');
     if (probeGl) {
+      const dbg = probeGl.getExtension('WEBGL_debug_renderer_info');
+      if (dbg) {
+        unmaskedVendor = String(probeGl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || '');
+        unmaskedRenderer = String(probeGl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+      }
       const ext = probeGl.getExtension('WEBGL_lose_context');
       if (ext) {
         loseContextTested = true;
@@ -392,20 +625,31 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
     const reportText = mod.UTF8ToString(reportPtr);
     const reportObj = JSON.parse(reportText);
     const count = mod._nova_parity_get_scene_count();
+    if (!Array.isArray(reportObj.scenes) || reportObj.scenes.length !== count) {
+      throw new Error('Scene count mismatch between report JSON and WASM exports');
+    }
 
     for (let i = 0; i < count; i++) {
       const name = mod.UTF8ToString(mod._nova_parity_get_scene_name(i));
       const w = mod._nova_parity_get_scene_width(i);
       const h = mod._nova_parity_get_scene_height(i);
+      if (w <= 0 || h <= 0) {
+        throw new Error('Invalid scene dimensions for ' + name);
+      }
       const byteLen = w * h * 4;
       const gpuPtr = mod._nova_parity_get_gpu_ptr(i);
       const refPtr = mod._nova_parity_get_ref_ptr(i);
+      if (gpuPtr === 0 || refPtr === 0) {
+        throw new Error('Null pixel buffer pointer for ' + name);
+      }
       const gpuBytes = new Uint8Array(mod.HEAPU8.buffer, gpuPtr, byteLen).slice();
       const refBytes = new Uint8Array(mod.HEAPU8.buffer, refPtr, byteLen).slice();
       const gpuFile = name + '_webgl2.rgba';
       const refFile = name + '_ref.rgba';
-      await fetch('/__upload/' + gpuFile, { method: 'POST', body: gpuBytes });
-      await fetch('/__upload/' + refFile, { method: 'POST', body: refBytes });
+      const upGpu = await fetch('/__upload/' + encodeURIComponent(gpuFile), { method: 'POST', body: gpuBytes });
+      if (!upGpu.ok) throw new Error('Upload failed for ' + gpuFile + ' status=' + upGpu.status);
+      const upRef = await fetch('/__upload/' + encodeURIComponent(refFile), { method: 'POST', body: refBytes });
+      if (!upRef.ok) throw new Error('Upload failed for ' + refFile + ' status=' + upRef.status);
       reportObj.scenes[i].gpuFile = gpuFile;
       reportObj.scenes[i].refFile = refFile;
     }
@@ -413,13 +657,18 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
     const leaks = mod._nova_parity_shutdown();
     reportObj.rc = rc;
     reportObj.hostLeaks = leaks;
+    reportObj.unmaskedVendor = unmaskedVendor;
+    reportObj.unmaskedRenderer = unmaskedRenderer;
     reportObj.webglLoseContextExtensionTested = loseContextTested;
     reportObj.webglLoseContextRestored = loseContextRestored;
 
-    await fetch('/__done', { method: 'POST', body: JSON.stringify(reportObj) });
+    const doneResp = await fetch('/__done', { method: 'POST', body: JSON.stringify(reportObj) });
+    if (!doneResp.ok) throw new Error('Done callback failed status=' + doneResp.status);
     document.getElementById('status').textContent = 'DONE rc=' + rc + ' leaks=' + leaks;
   } catch (err) {
-    await fetch('/__done', { method: 'POST', body: JSON.stringify({ error: String(err) }) });
+    try {
+      await fetch('/__done', { method: 'POST', body: JSON.stringify({ error: String(err) }) });
+    } catch (_) {}
     document.getElementById('status').textContent = 'ERR:' + String(err);
   }
 })();
@@ -429,8 +678,9 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
 """
     (site_dir / "index.html").write_text(html, encoding="utf-8")
 
-    result_box: dict[str, dict | None] = {"manifest": None}
+    result_box: dict[str, dict | str | None] = {"manifest": None, "serverError": None}
     done_ev = threading.Event()
+    raw_dir_resolved = raw_dir.resolve()
 
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -440,18 +690,49 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
             return
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                raw_len = self.headers.get("Content-Length", "")
+                length = int(raw_len)
+                if length < 0 or length > MAX_HTTP_BODY_BYTES:
+                    self.send_response(413)
+                    self.end_headers()
+                    return
+            except ValueError:
+                self.send_response(400)
+                self.end_headers()
+                return
+
             body = self.rfile.read(length)
+            if len(body) != length:
+                self.send_response(400)
+                self.end_headers()
+                return
+
             if self.path.startswith("/__upload/"):
-                fname = Path(self.path[len("/__upload/") :]).name
-                (raw_dir / fname).write_bytes(body)
+                rel = self.path[len("/__upload/") :]
+                if "/" in rel or "\\" in rel or not SAFE_RGBA_NAME_RE.fullmatch(rel):
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                target = (raw_dir_resolved / rel).resolve()
+                if target.parent != raw_dir_resolved:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                target.write_bytes(body)
                 self.send_response(200)
                 self.end_headers()
             elif self.path == "/__done":
-                result_box["manifest"] = json.loads(body.decode("utf-8"))
-                self.send_response(200)
-                self.end_headers()
-                done_ev.set()
+                try:
+                    result_box["manifest"] = strict_json_loads(body.decode("utf-8"), "chrome /__done payload")
+                    self.send_response(200)
+                    self.end_headers()
+                except Exception as exc:
+                    result_box["serverError"] = f"Invalid /__done payload: {exc}"
+                    self.send_response(400)
+                    self.end_headers()
+                finally:
+                    done_ev.set()
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -482,8 +763,8 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
             f"http://127.0.0.1:{port}/index.html",
         ]
         with chrome_log.open("wb") as log_f:
-            proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-            got = done_ev.wait(timeout=90.0)
+            proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, shell=False)
+            got = done_ev.wait(timeout=CHROME_TIMEOUT_S)
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -492,15 +773,21 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
                 proc.kill()
                 proc.wait(timeout=5.0)
         log_tail = chrome_log.read_text(encoding="utf-8", errors="replace")[-1200:] if chrome_log.exists() else ""
-        require(got and result_box["manifest"] is not None, f"Chrome WebGL2 timed out:\n{log_tail}")
+        require(result_box["serverError"] is None, f"Chrome WebGL2 server error: {result_box['serverError']}")
+        require(got and isinstance(result_box["manifest"], dict), f"Chrome WebGL2 timed out after {CHROME_TIMEOUT_S}s:\n{log_tail}")
         manifest = result_box["manifest"]
         require("error" not in manifest, f"Chrome WebGL2 JS exception: {manifest.get('error')}")
-        require(manifest.get("rc") == 0 and manifest.get("hostLeaks") == 0, f"Chrome WebGL2 parity failed: {manifest}")
+        validate_webgl2_manifest(manifest)
         manifest["rawDir"] = str(raw_dir)
         manifest["chromePath"] = chrome_bin
         (raw_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         print(
-            f'WEBGL2_PARITY renderer="{manifest.get("renderer")}" glErr={manifest.get("glErrPhase1")}/{manifest.get("glErrPhase2")} '
+            f'WEBGL2_PARITY renderer="{manifest.get("renderer")}" '
+            f'unmaskedRenderer="{manifest.get("unmaskedRenderer", "")}" '
+            f'glErr={manifest.get("glErrPhase1")}/{manifest.get("glErrPhase2")} '
+            f'glErrCount={manifest.get("glErrorCountPhase1")}/{manifest.get("glErrorCountPhase2")} '
+            f'rhiLive={manifest.get("rhiLiveResourcesPhase1")}/{manifest.get("rhiLiveResourcesPhase2")} '
+            f'liveProg={manifest.get("liveProgramsPhase1")}/{manifest.get("liveProgramsPhase2")} '
             f'hostLeaks={manifest.get("hostLeaks")} loseContextRestored={manifest.get("webglLoseContextRestored")} '
             f'primary={manifest.get("primaryOk")} recovery={manifest.get("recoveryOk")}'
         )
@@ -508,6 +795,10 @@ def run_webgl2_chrome_backend(out_dir: Path, gen_dir: Path, jobs: int) -> dict:
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
         server.shutdown()
         server.server_close()
 
@@ -521,12 +812,20 @@ def compare_images(
     diff_png_path: Path | None = None,
 ) -> dict:
     """Compare RGBA8 top-left images using frozen P00 per-region tolerances."""
-    if tolerances is None:
+    if tolerances is None or not isinstance(tolerances, dict):
         raise ValueError("Missing image tolerances (missingToleranceMustNotPass=true)")
     for req_key in ("transparentBackgroundRegion", "interiorRegion", "translucentAndBlendRegion", "rasterEdgeAndAaRegion"):
-        if req_key not in tolerances:
+        region = tolerances.get(req_key)
+        if not isinstance(region, dict):
             raise ValueError(f"Missing required tolerance region: {req_key}")
+        max_ch = region.get("maxChannelDiff")
+        max_frac = region.get("maxOutlierPixelFraction")
+        if not is_exact_int(max_ch) or max_ch < 0 or max_ch > 255:
+            raise ValueError(f"Invalid maxChannelDiff for {req_key}: {max_ch!r}")
+        if not is_finite_number(max_frac) or float(max_frac) < 0.0 or float(max_frac) > 1.0:
+            raise ValueError(f"Invalid maxOutlierPixelFraction for {req_key}: {max_frac!r}")
 
+    require(width > 0 and height > 0, f"Invalid image dimensions: {width}x{height}")
     n_px = width * height
     require(len(actual) == n_px * 4 and len(ref) == n_px * 4, "Image buffer size mismatch")
 
@@ -544,11 +843,6 @@ def compare_images(
     total_abs_channel_sum = 0
     first_mismatch: dict | None = None
     diff_vis = bytearray(n_px * 4) if diff_png_path is not None else None
-
-    # Classify each pixel based on the CPU reference image's 4-neighborhood
-    def px_at(buf: bytes, x: int, y: int) -> tuple[int, int, int, int]:
-        o = (y * width + x) * 4
-        return buf[o], buf[o + 1], buf[o + 2], buf[o + 3]
 
     for y in range(height):
         for x in range(width):
@@ -670,8 +964,10 @@ def main() -> int:
     parser.add_argument("--no-require-d3d12-validation", action="store_true")
     args = parser.parse_args()
 
+    require(args.jobs >= 1, f"--jobs must be >= 1, got {args.jobs}")
     out_dir = args.output.resolve()
     require(not out_dir.is_relative_to(REPO_ROOT), f"--output must be out-of-repo: {out_dir}")
+    require(not REPO_ROOT.is_relative_to(out_dir), f"--output must not enclose repo root: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     png_dir = out_dir / "png"
     diff_dir = out_dir / "diff"
@@ -693,21 +989,28 @@ def main() -> int:
     gl_manifest = run_webgl2_chrome_backend(out_dir, gen_dir, args.jobs)
 
     print("[5/5] Performing per-channel pixel diffs, negative control checks, recovery 0-diff checks & PNG archival...")
-    tol_json = json.loads(TOLERANCE_SPEC.read_text(encoding="utf-8"))
-    tolerances = tol_json["comparisonRules"]["imageTolerancesRGBA8"]
+    tol_json = strict_json_loads(TOLERANCE_SPEC.read_text(encoding="utf-8"), str(TOLERANCE_SPEC))
+    tolerances = validate_tolerances(tol_json)
 
-    # Fail-closed check: missing tolerance MUST raise ValueError (never silently pass!)
-    missing_tol_rejected = False
-    try:
-        compare_images(bytes(16), bytes(16), 2, 2, None)
-    except ValueError:
-        missing_tol_rejected = True
-    require(missing_tol_rejected, "Missing tolerance failed to fail-closed!")
+    # Fail-closed check: missing or partial tolerance MUST raise ValueError (never silently pass!)
+    missing_tol_rejected = True
+    for bad_tol in (
+        None,
+        {},
+        {k: v for k, v in tolerances.items() if k != "transparentBackgroundRegion"},
+        {k: v for k, v in tolerances.items() if k != "rasterEdgeAndAaRegion"},
+    ):
+        try:
+            compare_images(bytes(16), bytes(16), 2, 2, bad_tol)
+            missing_tol_rejected = False
+        except ValueError:
+            pass
+    require(missing_tol_rejected, "Missing/partial tolerance failed to fail-closed!")
 
     d3d_by_name = {s["name"]: s for s in d3d_manifest["scenes"]}
     gl_by_name = {s["name"]: s for s in gl_manifest["scenes"]}
-    d3d_raw = Path(d3d_manifest["rawDir"])
-    gl_raw = Path(gl_manifest["rawDir"])
+    d3d_raw = Path(d3d_manifest["rawDir"]).resolve()
+    gl_raw = Path(gl_manifest["rawDir"]).resolve()
 
     # Keep pre-loss golden GPU bytes for 0-diff recovery assertions!
     d3d_golden_bytes: dict[str, bytes] = {}
@@ -716,18 +1019,23 @@ def main() -> int:
     scene_reports: list[dict] = []
     all_passed = True
 
-    for d3d_scene in d3d_manifest["scenes"]:
-        name = d3d_scene["name"]
-        cat = d3d_scene["category"]
-        ref_scene = d3d_scene["refSceneName"]
-        w, h = d3d_scene["width"], d3d_scene["height"]
-        gl_scene = gl_by_name[name]
-        require(gl_scene["width"] == w and gl_scene["height"] == h, f"Dimension mismatch on {name}")
+    for exp_name, exp_cat, exp_ref, exp_w, exp_h in EXPECTED_SCENES:
+        d3d_scene = d3d_by_name[exp_name]
+        gl_scene = gl_by_name[exp_name]
+        name = exp_name
+        cat = exp_cat
+        ref_scene = exp_ref
+        w, h = exp_w, exp_h
+        expected_bytes = w * h * 4
 
-        d3d_bytes = (d3d_raw / d3d_scene["gpuFile"]).read_bytes()
-        gl_bytes = (gl_raw / gl_scene["gpuFile"]).read_bytes()
-        d3d_ref_bytes = (d3d_raw / d3d_scene["refFile"]).read_bytes()
-        gl_ref_bytes = (gl_raw / gl_scene["refFile"]).read_bytes()
+        d3d_bytes = safe_raw_file(d3d_raw, d3d_scene.get("gpuFile")).read_bytes()
+        gl_bytes = safe_raw_file(gl_raw, gl_scene.get("gpuFile")).read_bytes()
+        d3d_ref_bytes = safe_raw_file(d3d_raw, d3d_scene.get("refFile")).read_bytes()
+        gl_ref_bytes = safe_raw_file(gl_raw, gl_scene.get("refFile")).read_bytes()
+        require(len(d3d_bytes) == expected_bytes, f"D3D12 GPU byte length mismatch on {name}")
+        require(len(gl_bytes) == expected_bytes, f"WebGL2 GPU byte length mismatch on {name}")
+        require(len(d3d_ref_bytes) == expected_bytes, f"D3D12 ref byte length mismatch on {name}")
+        require(len(gl_ref_bytes) == expected_bytes, f"WebGL2 ref byte length mismatch on {name}")
         require(d3d_ref_bytes == gl_ref_bytes, f"CPU reference mismatch between D3D12 and WebGL2 builds on {name}!")
 
         if cat in ("normal", "boundary"):
@@ -749,20 +1057,28 @@ def main() -> int:
         rec_d3d_zero = None
         rec_gl_zero = None
         if cat == "recovery":
+            require(ref_scene in d3d_golden_bytes and ref_scene in gl_golden_bytes,
+                    f"Missing pre-loss golden baseline for recovery scene {name} -> {ref_scene}")
             d3d_pre = d3d_golden_bytes[ref_scene]
             gl_pre = gl_golden_bytes[ref_scene]
+            require(len(d3d_bytes) == len(d3d_pre) and len(gl_bytes) == len(gl_pre),
+                    f"Recovery buffer length mismatch on {name}")
             d3d_diff_px = sum(1 for i in range(0, len(d3d_bytes), 4) if d3d_bytes[i : i + 4] != d3d_pre[i : i + 4])
             gl_diff_px = sum(1 for i in range(0, len(gl_bytes), 4) if gl_bytes[i : i + 4] != gl_pre[i : i + 4])
             rec_d3d_zero = {"diffPixelsVsPreLoss": d3d_diff_px, "exactZeroPixelDiff": d3d_diff_px == 0}
             rec_gl_zero = {"diffPixelsVsPreLoss": gl_diff_px, "exactZeroPixelDiff": gl_diff_px == 0}
 
         if cat == "negative":
-            # Negative control MUST FAIL diff against golden CPU reference on BOTH backends!
+            # Negative control MUST FAIL diff against golden CPU reference on BOTH backends and record firstMismatch!
             scene_ok = (
                 (not d3d_vs_ref["passed"])
                 and (not gl_vs_ref["passed"])
+                and (d3d_vs_ref["firstMismatch"] is not None)
+                and (gl_vs_ref["firstMismatch"] is not None)
                 and d3d_scene["contractChecksOk"]
                 and gl_scene["contractChecksOk"]
+                and d3d_scene["gpuOk"]
+                and gl_scene["gpuOk"]
             )
             verdict = "PASS_NEGATIVE_CAUGHT" if scene_ok else "FAIL_NEGATIVE_MISSED"
         elif cat == "recovery":
@@ -770,10 +1086,14 @@ def main() -> int:
                 d3d_vs_ref["passed"]
                 and gl_vs_ref["passed"]
                 and d3d_vs_gl["passed"]
+                and rec_d3d_zero is not None
+                and rec_gl_zero is not None
                 and rec_d3d_zero["exactZeroPixelDiff"]
                 and rec_gl_zero["exactZeroPixelDiff"]
                 and d3d_scene["contractChecksOk"]
                 and gl_scene["contractChecksOk"]
+                and d3d_scene["gpuOk"]
+                and gl_scene["gpuOk"]
             )
             verdict = "PASS_RECOVERY_ZERO_DIFF" if scene_ok else "FAIL_RECOVERY"
         else:
@@ -783,6 +1103,8 @@ def main() -> int:
                 and d3d_vs_gl["passed"]
                 and d3d_scene["contractChecksOk"]
                 and gl_scene["contractChecksOk"]
+                and d3d_scene["gpuOk"]
+                and gl_scene["gpuOk"]
             )
             verdict = "PASS" if scene_ok else "FAIL"
 
@@ -830,9 +1152,16 @@ def main() -> int:
             }
         )
 
+    d3d_is_sw = bool(SOFTWARE_RENDERER_RE.search(d3d_manifest["adapter"]))
+    gl_renderer = gl_manifest.get("renderer", "")
+    gl_unmasked_renderer = gl_manifest.get("unmaskedRenderer", "")
+    gl_is_sw = bool(SOFTWARE_RENDERER_RE.search(gl_renderer) or SOFTWARE_RENDERER_RE.search(gl_unmasked_renderer))
+
     final_report = {
         "suite": "gpu_pixel_parity",
         "overallPassed": all_passed,
+        "expectedSceneCount": len(EXPECTED_SCENES),
+        "actualSceneCount": len(scene_reports),
         "stlAudit": stl_audit,
         "missingToleranceFailClosed": missing_tol_rejected,
         "toleranceSpec": str(TOLERANCE_SPEC.relative_to(REPO_ROOT).as_posix()),
@@ -841,19 +1170,35 @@ def main() -> int:
         "backends": {
             "d3d12": {
                 "adapter": d3d_manifest["adapter"],
+                "isSoftwareRenderer": d3d_is_sw,
                 "bindingTier": d3d_manifest["bindingTier"],
                 "validationActive": d3d_manifest["validationActive"],
+                "liveAuditComplete": d3d_manifest["d3d12LiveAuditComplete"],
                 "errors": d3d_manifest["d3d12Errors"],
                 "warnings": d3d_manifest["d3d12Warnings"],
                 "liveAllocationsAfterDestroy": d3d_manifest["d3d12LiveAllocationsAfterDestroy"],
+                "liveLeaks": d3d_manifest["d3d12LiveLeaks"],
+                "rhiLiveResourcesAfterDestroy": d3d_manifest["rhiLiveResourcesAfterDestroy"],
+                "rhiPendingDeferredAfterDestroy": d3d_manifest["rhiPendingDeferredAfterDestroy"],
             },
             "chromeWebGL2": {
                 "vendor": gl_manifest.get("vendor", ""),
-                "renderer": gl_manifest.get("renderer", ""),
+                "renderer": gl_renderer,
+                "unmaskedVendor": gl_manifest.get("unmaskedVendor", ""),
+                "unmaskedRenderer": gl_unmasked_renderer,
+                "isSoftwareRenderer": gl_is_sw,
                 "version": gl_manifest.get("version", ""),
                 "chromePath": gl_manifest.get("chromePath", ""),
                 "glErrPhase1": gl_manifest.get("glErrPhase1", -1),
                 "glErrPhase2": gl_manifest.get("glErrPhase2", -1),
+                "glErrorCountPhase1": gl_manifest.get("glErrorCountPhase1", -1),
+                "glErrorCountPhase2": gl_manifest.get("glErrorCountPhase2", -1),
+                "rhiLiveResourcesPhase1": gl_manifest.get("rhiLiveResourcesPhase1", -1),
+                "rhiLiveResourcesPhase2": gl_manifest.get("rhiLiveResourcesPhase2", -1),
+                "rhiPendingDeferredPhase1": gl_manifest.get("rhiPendingDeferredPhase1", -1),
+                "rhiPendingDeferredPhase2": gl_manifest.get("rhiPendingDeferredPhase2", -1),
+                "liveProgramsPhase1": gl_manifest.get("liveProgramsPhase1", -1),
+                "liveProgramsPhase2": gl_manifest.get("liveProgramsPhase2", -1),
                 "hostLeaks": gl_manifest.get("hostLeaks", -1),
                 "webglLoseContextExtensionTested": gl_manifest.get("webglLoseContextExtensionTested", False),
                 "webglLoseContextRestored": gl_manifest.get("webglLoseContextRestored", False),
