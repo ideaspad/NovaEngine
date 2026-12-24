@@ -18,6 +18,10 @@ Result<void> Runtime2DAppImpl::TextOnlyLocaleConsumer::PrepareLocale(const i18n:
 }
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+namespace internal {
+void PruneStaleScriptUiVirtualLists(const Runtime2DAppImpl* owner) noexcept;
+} // namespace internal
+
 namespace {
 void EnsureRuntimeUiThemesBootstrapped(Runtime2DAppImpl& impl) noexcept;
 void ResetRuntimeUiComponentsForWorldChange(Runtime2DAppImpl& impl) noexcept;
@@ -3636,12 +3640,21 @@ struct TrackedVirtualListSlot {
     ui::UiVirtualizedListController controller{};
 };
 
+struct TrackedChatLogSlot {
+    bool active = false;
+    bool worldScoped = true;
+    uint32_t id = 0u;
+    ui::UiChatLogController controller{};
+};
+
 struct RuntimeUiComponentSidecar {
     const Runtime2DAppImpl* owner = nullptr;
     bool themesBootstrapped = false;
     uint32_t nextVirtualListId = 1u;
+    uint32_t nextChatLogId = 1u;
     FixedArray<TrackedTabGroupRef, 32u> trackedTabs{};
     FixedArray<TrackedVirtualListSlot, 8u> virtualLists{};
+    FixedArray<TrackedChatLogSlot, 8u> chatLogs{};
 
     void ShutdownVirtualLists(bool worldScopedOnly) noexcept {
         for (size_t i = 0u; i < virtualLists.Size(); ++i) {
@@ -3659,13 +3672,31 @@ struct RuntimeUiComponentSidecar {
         }
     }
 
+    void ShutdownChatLogs(bool worldScopedOnly) noexcept {
+        for (size_t i = 0u; i < chatLogs.Size(); ++i) {
+            auto& slot = chatLogs[i];
+            if (!slot.active) {
+                continue;
+            }
+            if (worldScopedOnly && !slot.worldScoped) {
+                continue;
+            }
+            slot.controller.Shutdown();
+            slot.active = false;
+            slot.id = 0u;
+            slot.worldScoped = true;
+        }
+    }
+
     void ClearAll() noexcept {
         ShutdownVirtualLists(false);
+        ShutdownChatLogs(false);
         for (size_t i = 0u; i < trackedTabs.Size(); ++i) {
             trackedTabs[i] = TrackedTabGroupRef{};
         }
         themesBootstrapped = false;
         nextVirtualListId = 1u;
+        nextChatLogId = 1u;
         owner = nullptr;
     }
 };
@@ -3838,7 +3869,8 @@ void ResetRuntimeUiComponentsForWorldChange(Runtime2DAppImpl& impl) noexcept {
         impl.renderer.InvalidateAllExternalTextureViews();
     }
 
-    // 4. Reset runtime-tracked tab groups and world-scoped virtualized list controllers.
+    // 4. Reset runtime-tracked tab groups, world-scoped virtualized lists & chat logs,
+    //    and prune script-owned virtual lists / chat logs bound to the outgoing world.
     if (RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(&impl)) {
         for (size_t i = 0u; i < sidecar->trackedTabs.Size(); ++i) {
             if (sidecar->trackedTabs[i].active) {
@@ -3848,7 +3880,9 @@ void ResetRuntimeUiComponentsForWorldChange(Runtime2DAppImpl& impl) noexcept {
             }
         }
         sidecar->ShutdownVirtualLists(true);
+        sidecar->ShutdownChatLogs(true);
     }
+    internal::PruneStaleScriptUiVirtualLists(&impl);
 }
 
 // Match tools/project_builder/nova_builder/profiles.py: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'.
@@ -4808,6 +4842,322 @@ Result<void> DestroyRuntimeUiVirtualList(Runtime2DApp& app, uint32_t listId) noe
         }
     }
     return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+}
+
+// ============================================================================
+// Wave 5: Safe Rich-Text Facade & Managed Virtualized Chat Log Slots
+// (Strictly zero-STL per ADR-0012; automatic world-change & shutdown cleanup)
+// ============================================================================
+
+Result<void> SetRuntimeUiRichText(Runtime2DApp& app, StringView windowId, StringView elementId,
+                                  StringView markupUtf8,
+                                  const ui::UiRichTextParseOptions* options) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 167u));
+    }
+    if (windowId.IsEmpty() || windowId.ContainsEmbeddedNul() || elementId.IsEmpty() ||
+        elementId.ContainsEmbeddedNul() || markupUtf8.ContainsEmbeddedNul() || !markupUtf8.CheckUtf8().IsValid()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid rich-text target or UTF-8 markup", 167u));
+    }
+    return impl->uiWindowStack.SetWindowElementRichText(windowId, elementId, markupUtf8, options);
+}
+
+Result<uint32_t> CreateRuntimeUiChatLog(Runtime2DApp& app, StringView modelName, uint32_t maxMessages,
+                                        uint32_t maxInputHistory, float viewportHeightPx, float rowStridePx,
+                                        uint32_t overscanRows, uint32_t maxPoolRows, uint32_t initialChannelMask,
+                                        bool worldScoped) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized() || !impl->uiSystem.IsInitialized()) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 168u));
+    }
+    if (!isfinite(viewportHeightPx) || viewportHeightPx <= 0.0f || !isfinite(rowStridePx) || rowStridePx <= 0.0f) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid chat log viewport or row stride", 168u));
+    }
+    if (maxMessages == 0u || maxMessages > ui::UiChatLogController::kMaxMessagesHardLimit) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "chat log maxMessages out of bounds", 168u));
+    }
+    if (maxInputHistory > ui::UiChatLogController::kMaxInputHistoryHardLimit) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfCapacity, "chat log maxInputHistory exceeds limit", 168u));
+    }
+    if (overscanRows > ui::UiVirtualizedListController::kMaxOverscanRows ||
+        maxPoolRows > ui::UiVirtualizedListController::kMaxPoolRowsHardLimit ||
+        (!modelName.IsEmpty() && maxPoolRows > ui::UiVirtualizedListController::kMaxBoundPoolRows)) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfCapacity, "chat log pool or overscan exceeds limit", 168u));
+    }
+    RuntimeUiComponentSidecar* sidecar = EnsureUiComponentSidecar(impl);
+    if (sidecar == nullptr) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "UI sidecar table full", 168u));
+    }
+    size_t freeIdx = sidecar->chatLogs.Size();
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        if (!sidecar->chatLogs[i].active) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx == sidecar->chatLogs.Size()) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "chat log table full", 168u));
+    }
+
+    TrackedChatLogSlot& slot = sidecar->chatLogs[freeIdx];
+    ui::UiChatLogConfig cfg{};
+    cfg.allocator = impl->uiAllocator;
+    cfg.maxMessages = maxMessages;
+    cfg.maxInputHistory = maxInputHistory;
+    cfg.viewportHeightPx = viewportHeightPx;
+    cfg.rowStridePx = rowStridePx;
+    cfg.overscanRows = overscanRows;
+    cfg.maxPoolRows = maxPoolRows;
+    cfg.initialChannelMask = initialChannelMask;
+
+    Result<void> step = slot.controller.Initialize(cfg);
+    if (step.IsErr()) {
+        return step.GetError();
+    }
+    if (!modelName.IsEmpty()) {
+        step = slot.controller.BindToDataModel(&impl->uiSystem, impl->uiWindowStack.GetContext(), modelName);
+        if (step.IsErr()) {
+            slot.controller.Shutdown();
+            return step.GetError();
+        }
+        const Result<uint32_t> synced = slot.controller.SyncDataModel();
+        if (synced.IsErr()) {
+            slot.controller.Shutdown();
+            return synced.GetError();
+        }
+    }
+    slot.active = true;
+    slot.worldScoped = worldScoped;
+    slot.id = sidecar->nextChatLogId++;
+    return Result<uint32_t>::Success(slot.id);
+}
+
+Result<void> DestroyRuntimeUiChatLog(Runtime2DApp& app, uint32_t chatLogId) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            slot.controller.Shutdown();
+            slot.active = false;
+            slot.id = 0u;
+            slot.worldScoped = true;
+            return Result<void>::Success();
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<uint64_t> PushRuntimeUiChatMessage(Runtime2DApp& app, uint32_t chatLogId, uint32_t channelBit,
+                                          StringView sender, StringView rawText, uint64_t timestampMs) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled) {
+        return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 168u));
+    }
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            const Result<uint64_t> pushed = slot.controller.PushMessage(channelBit, sender, rawText, timestampMs);
+            if (pushed.IsOk() && slot.controller.IsBoundToDataModel()) {
+                (void)slot.controller.SyncDataModel();
+            }
+            return pushed;
+        }
+    }
+    return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<void> ClearRuntimeUiChatLog(Runtime2DApp& app, uint32_t chatLogId) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            slot.controller.ClearMessages();
+            if (slot.controller.IsBoundToDataModel()) {
+                (void)slot.controller.SyncDataModel();
+            }
+            return Result<void>::Success();
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<void> SetRuntimeUiChatChannelFilter(Runtime2DApp& app, uint32_t chatLogId, uint32_t channelMask) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            const Result<void> res = slot.controller.SetChannelFilterMask(channelMask);
+            if (res.IsOk() && slot.controller.IsBoundToDataModel()) {
+                (void)slot.controller.SyncDataModel();
+            }
+            return res;
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<void> ScrollRuntimeUiChatLog(Runtime2DApp& app, uint32_t chatLogId, float offsetOrDeltaPx,
+                                    bool relative) noexcept {
+    if (!isfinite(offsetOrDeltaPx)) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite chat scroll", 168u));
+    }
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            const Result<void> res = relative ? slot.controller.ScrollBy(offsetOrDeltaPx)
+                                              : slot.controller.SetScrollOffset(offsetOrDeltaPx);
+            if (res.IsOk() && slot.controller.IsBoundToDataModel()) {
+                (void)slot.controller.SyncDataModel();
+            }
+            return res;
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<void> PinRuntimeUiChatLogBottom(Runtime2DApp& app, uint32_t chatLogId) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            const Result<void> res = slot.controller.ScrollToBottom();
+            if (res.IsOk() && slot.controller.IsBoundToDataModel()) {
+                (void)slot.controller.SyncDataModel();
+            }
+            return res;
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<void> PushRuntimeUiChatHistory(Runtime2DApp& app, uint32_t chatLogId, StringView utf8Text) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            return slot.controller.PushInputHistory(utf8Text);
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<bool> RecallRuntimeUiChatHistoryPrev(Runtime2DApp& app, uint32_t chatLogId, StringView currentInput,
+                                            ui::UiFixedText<256>& outText) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            return Result<bool>::Success(slot.controller.RecallPrevHistory(currentInput, outText));
+        }
+    }
+    return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<bool> RecallRuntimeUiChatHistoryNext(Runtime2DApp& app, uint32_t chatLogId,
+                                            ui::UiFixedText<256>& outText) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            return Result<bool>::Success(slot.controller.RecallNextHistory(outText));
+        }
+    }
+    return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<ui::UiChatLogStats> QueryRuntimeUiChatLogStats(const Runtime2DApp& app, uint32_t chatLogId) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    const RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<ui::UiChatLogStats>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        const auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            return Result<ui::UiChatLogStats>::Success(slot.controller.GetStats());
+        }
+    }
+    return Result<ui::UiChatLogStats>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<ui::UiVirtualListRange> QueryRuntimeUiChatLogRange(const Runtime2DApp& app, uint32_t chatLogId) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    const RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<ui::UiVirtualListRange>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        const auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            return Result<ui::UiVirtualListRange>::Success(slot.controller.GetVirtualListRange());
+        }
+    }
+    return Result<ui::UiVirtualListRange>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+}
+
+Result<ui::UiChatMessage> QueryRuntimeUiChatMessage(const Runtime2DApp& app, uint32_t chatLogId,
+                                                    uint32_t filteredIndex) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    const RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || chatLogId == 0u) {
+        return Result<ui::UiChatMessage>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        const auto& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.id == chatLogId) {
+            const ui::UiChatMessage* msg = slot.controller.GetFilteredMessage(filteredIndex);
+            if (msg == nullptr) {
+                return Result<ui::UiChatMessage>::Failure(
+                    MakeRuntimeError(ErrorCode::NotFound, "chat message index out of range", 168u));
+            }
+            return Result<ui::UiChatMessage>::Success(*msg);
+        }
+    }
+    return Result<ui::UiChatMessage>::Failure(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 168u));
 }
 #else
 Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp&, StringView) noexcept {

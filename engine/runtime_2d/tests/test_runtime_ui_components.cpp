@@ -56,6 +56,50 @@ void ClearRuntimeUiToasts(Runtime2DApp& app) noexcept;
 [[nodiscard]] Result<ui::UiVirtualListStats> QueryRuntimeUiVirtualListStats(const Runtime2DApp& app,
                                                                             uint32_t listId) noexcept;
 [[nodiscard]] Result<void> DestroyRuntimeUiVirtualList(Runtime2DApp& app, uint32_t listId) noexcept;
+
+// Wave 5: Safe Rich-Text & Managed Virtualized Chat Log facade functions (runtime_app_ui_assets.cpp).
+[[nodiscard]] Result<void> SetRuntimeUiRichText(Runtime2DApp& app, StringView windowId, StringView elementId,
+                                                StringView markupUtf8,
+                                                const ui::UiRichTextParseOptions* options = nullptr) noexcept;
+[[nodiscard]] Result<uint32_t> CreateRuntimeUiChatLog(Runtime2DApp& app, StringView modelName, uint32_t maxMessages,
+                                                      uint32_t maxInputHistory, float viewportHeightPx,
+                                                      float rowStridePx, uint32_t overscanRows, uint32_t maxPoolRows,
+                                                      uint32_t initialChannelMask = 0xFFFFFFFFu,
+                                                      bool worldScoped = true) noexcept;
+[[nodiscard]] Result<void> DestroyRuntimeUiChatLog(Runtime2DApp& app, uint32_t chatLogId) noexcept;
+[[nodiscard]] Result<uint64_t> PushRuntimeUiChatMessage(Runtime2DApp& app, uint32_t chatLogId, uint32_t channelBit,
+                                                        StringView sender, StringView rawText,
+                                                        uint64_t timestampMs = 0u) noexcept;
+[[nodiscard]] Result<void> ClearRuntimeUiChatLog(Runtime2DApp& app, uint32_t chatLogId) noexcept;
+[[nodiscard]] Result<void> SetRuntimeUiChatChannelFilter(Runtime2DApp& app, uint32_t chatLogId,
+                                                         uint32_t channelMask) noexcept;
+[[nodiscard]] Result<void> ScrollRuntimeUiChatLog(Runtime2DApp& app, uint32_t chatLogId, float offsetOrDeltaPx,
+                                                  bool relative = false) noexcept;
+[[nodiscard]] Result<void> PinRuntimeUiChatLogBottom(Runtime2DApp& app, uint32_t chatLogId) noexcept;
+[[nodiscard]] Result<void> PushRuntimeUiChatHistory(Runtime2DApp& app, uint32_t chatLogId,
+                                                    StringView utf8Text) noexcept;
+[[nodiscard]] Result<bool> RecallRuntimeUiChatHistoryPrev(Runtime2DApp& app, uint32_t chatLogId,
+                                                          StringView currentInput,
+                                                          ui::UiFixedText<256>& outText) noexcept;
+[[nodiscard]] Result<bool> RecallRuntimeUiChatHistoryNext(Runtime2DApp& app, uint32_t chatLogId,
+                                                          ui::UiFixedText<256>& outText) noexcept;
+[[nodiscard]] Result<ui::UiChatLogStats> QueryRuntimeUiChatLogStats(const Runtime2DApp& app,
+                                                                    uint32_t chatLogId) noexcept;
+[[nodiscard]] Result<ui::UiVirtualListRange> QueryRuntimeUiChatLogRange(const Runtime2DApp& app,
+                                                                        uint32_t chatLogId) noexcept;
+[[nodiscard]] Result<ui::UiChatMessage> QueryRuntimeUiChatMessage(const Runtime2DApp& app, uint32_t chatLogId,
+                                                                  uint32_t filteredIndex) noexcept;
+
+// Wave 5: Script-managed chat log query/history helpers (runtime_ui_transaction.cpp).
+[[nodiscard]] Result<ui::UiChatLogStats> QueryScriptUiChatLogStats(const Runtime2DApp& app, StringView chatId) noexcept;
+[[nodiscard]] Result<ui::UiVirtualListRange> QueryScriptUiChatLogRange(const Runtime2DApp& app,
+                                                                       StringView chatId) noexcept;
+[[nodiscard]] Result<ui::UiChatMessage> QueryScriptUiChatMessage(const Runtime2DApp& app, StringView chatId,
+                                                                 uint32_t filteredIndex) noexcept;
+[[nodiscard]] Result<bool> RecallScriptUiChatHistoryPrev(Runtime2DApp& app, StringView chatId, StringView currentInput,
+                                                         ui::UiFixedText<256>& outText) noexcept;
+[[nodiscard]] Result<bool> RecallScriptUiChatHistoryNext(Runtime2DApp& app, StringView chatId,
+                                                         ui::UiFixedText<256>& outText) noexcept;
 } // namespace nova::runtime2d
 
 namespace {
@@ -157,6 +201,17 @@ struct UiScriptTestHost final : IScriptHost2D {
         VListScrollToOutOfRange,
         VListSelectOutOfRange,
         VListDestroy,
+        RichTextSet,
+        RichTextSetThenFailStep,
+        ChatCreate,
+        ChatPush,
+        ChatFilter,
+        ChatScroll,
+        ChatHistoryPush,
+        ChatClear,
+        ChatDestroy,
+        ChatBatchThenNonFiniteScroll,
+        ChatCreateAndPushThenFailStep,
     };
 
     Mode mode = Mode::Idle;
@@ -315,6 +370,56 @@ struct UiScriptTestHost final : IScriptHost2D {
                                              StringView("inv_10k|99999"));
             case Mode::VListDestroy:
                 return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.destroy"), payloadArg);
+            case Mode::RichTextSet:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("richtext.set"), payloadArg);
+            case Mode::RichTextSetThenFailStep: {
+                Result<void> r =
+                    world.StageUiBindText(StringView("__nova_ui"), StringView("richtext.set"), payloadArg);
+                if (r.IsErr()) return r;
+                ScriptUiWindowCommand badClose{};
+                badClose.kind = ScriptUiWindowCommandKind::Close;
+                badClose.windowId = StringView("no_such_window_rt");
+                return world.StageUiWindowCommand(badClose);
+            }
+            case Mode::ChatCreate:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.create"), payloadArg);
+            case Mode::ChatPush:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.push"), payloadArg);
+            case Mode::ChatFilter:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.filter"), payloadArg);
+            case Mode::ChatScroll:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.scroll"), payloadArg);
+            case Mode::ChatHistoryPush:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.history_push"), payloadArg);
+            case Mode::ChatClear:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.clear"), payloadArg);
+            case Mode::ChatDestroy:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.destroy"), payloadArg);
+            case Mode::ChatBatchThenNonFiniteScroll: {
+                Result<void> r = world.StageUiBindText(StringView("__nova_ui"), StringView("chat.push"),
+                                                       StringView("guild_chat|1|Alice|Should roll back"));
+                if (r.IsErr()) return r;
+                r = world.StageUiBindText(StringView("__nova_ui"), StringView("chat.filter"),
+                                          StringView("guild_chat|2"));
+                if (r.IsErr()) return r;
+                r = world.StageUiBindText(StringView("__nova_ui"), StringView("chat.history_push"),
+                                          StringView("guild_chat|/rollback_cmd"));
+                if (r.IsErr()) return r;
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("chat.scroll"),
+                                             StringView("guild_chat|NaN"));
+            }
+            case Mode::ChatCreateAndPushThenFailStep: {
+                Result<void> r = world.StageUiBindText(StringView("__nova_ui"), StringView("chat.create"),
+                                                       StringView("ephemeral_chat|32|120|24|8|4|0xFFFFFFFF|1"));
+                if (r.IsErr()) return r;
+                r = world.StageUiBindText(StringView("__nova_ui"), StringView("chat.push"),
+                                          StringView("ephemeral_chat|1|Bob|Never committed"));
+                if (r.IsErr()) return r;
+                ScriptUiWindowCommand badClose{};
+                badClose.kind = ScriptUiWindowCommandKind::Close;
+                badClose.windowId = StringView("nonexistent_chat_win");
+                return world.StageUiWindowCommand(badClose);
+            }
         }
         return Result<void>::Success();
     }
@@ -947,6 +1052,322 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         dev.CompleteAllSubmissions();
         CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value().firstVisible == 2000u);
 
+        // --------------------------------------------------------------------
+        // 5d. Wave 5: Safe Rich-Text Sanitization & Virtualized Chat Log Bridge
+        // --------------------------------------------------------------------
+        // 5d-1. Direct facade SetRuntimeUiRichText & script-driven richtext.set injection rejection
+        static const char* kRichPreviewRml =
+            "<rml><head><link type=\"text/rcss\" href=\"default_hud.rcss\"/></head>"
+            "<body><div id=\"rich_box\" style=\"position:absolute;left:360px;top:20px;width:260px;height:120px;\">"
+            "<div id=\"rich_msg\" style=\"display:block;height:40px;\">Initial</div>"
+            "</div></body></rml>";
+        OK(app.PushUiWindow(StringView("rich_preview"), StringView(kRichPreviewRml), UiLayerMode::Overlay));
+
+        OK(SetRuntimeUiRichText(
+            app, StringView("rich_preview"), StringView("rich_msg"),
+            StringView("[b]Safe[/b] <button id=\"evil_facade_btn\">Inject</button> & [color=#ff8800]Gold[/color]")));
+        {
+            ui::UiDomSnapshot snap{};
+            OK(g_observedStack->CaptureWindowDomSnapshot(StringView("rich_preview"), heap.Context(), snap));
+            CHECK(snap.FindById(StringView("evil_facade_btn")) == nullptr);
+            uint32_t spanCount = 0u;
+            bool sawSafe = false;
+            bool sawEscapedTag = false;
+            bool sawGold = false;
+            for (size_t i = 0u; i < snap.nodes.Size(); ++i) {
+                const auto& node = snap.nodes[i];
+                CHECK(!node.tag.Equals(StringView("button")));
+                CHECK(!node.tag.Equals(StringView("script")));
+                if (node.tag.Equals(StringView("span"))) {
+                    ++spanCount;
+                }
+                if (strstr(node.text.CStr(), "Safe") != nullptr) sawSafe = true;
+                if (strstr(node.text.CStr(), "<button id=\"evil_facade_btn\">Inject</button>") != nullptr) {
+                    sawEscapedTag = true;
+                }
+                if (strstr(node.text.CStr(), "Gold") != nullptr) sawGold = true;
+            }
+            CHECK(spanCount >= 2u && sawSafe && sawEscapedTag && sawGold);
+        }
+
+        // Script-driven richtext.set: safe markup + RML/HTML injection payload strictly escaped!
+        host.mode = UiScriptTestHost::Mode::RichTextSet;
+        host.payloadArg = StringView(
+            "rich_preview|rich_msg|[b]Quest[/b]: <script id=\"evil_script\">x()</script>"
+            "<button id=\"evil_btn\">X</button> | [color=#ffaa00]ok[/color]");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        uint32_t questSpanCount = 0u;
+        {
+            ui::UiDomSnapshot snap{};
+            OK(g_observedStack->CaptureWindowDomSnapshot(StringView("rich_preview"), heap.Context(), snap));
+            CHECK(snap.FindById(StringView("evil_btn")) == nullptr);
+            CHECK(snap.FindById(StringView("evil_script")) == nullptr);
+            bool sawQuest = false;
+            bool sawEscapedScript = false;
+            bool sawPipeOk = false;
+            for (size_t i = 0u; i < snap.nodes.Size(); ++i) {
+                const auto& node = snap.nodes[i];
+                CHECK(!node.tag.Equals(StringView("button")));
+                CHECK(!node.tag.Equals(StringView("script")));
+                if (node.tag.Equals(StringView("span"))) {
+                    ++questSpanCount;
+                }
+                if (strstr(node.text.CStr(), "Quest") != nullptr) sawQuest = true;
+                if (strstr(node.text.CStr(), "<script id=\"evil_script\">x()</script>") != nullptr) {
+                    sawEscapedScript = true;
+                }
+                if (strstr(node.text.CStr(), "ok") != nullptr) sawPipeOk = true;
+            }
+            CHECK(questSpanCount >= 2u && sawQuest && sawEscapedScript && sawPipeOk);
+        }
+
+        // Fail-closed prepare checks for invalid richtext.set windowId/elementId + atomic rollback!
+        host.mode = UiScriptTestHost::Mode::RichTextSet;
+        host.payloadArg = StringView("missing_win|rich_msg|[b]Nope[/b]");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::RichTextSet;
+        host.payloadArg = StringView("rich_preview|missing_elem|[b]Nope[/b]");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::RichTextSet;
+        host.payloadArg = StringView("../bad|rich_msg|[b]Nope[/b]");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+
+        host.mode = UiScriptTestHost::Mode::RichTextSetThenFailStep;
+        host.payloadArg = StringView("rich_preview|rich_msg|[b]MUST_ROLL_BACK[/b]");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        {
+            ui::UiDomSnapshot snap{};
+            OK(g_observedStack->CaptureWindowDomSnapshot(StringView("rich_preview"), heap.Context(), snap));
+            uint32_t spanCountAfter = 0u;
+            bool sawQuestAfter = false;
+            bool sawRolledBackText = false;
+            for (size_t i = 0u; i < snap.nodes.Size(); ++i) {
+                const auto& node = snap.nodes[i];
+                if (node.tag.Equals(StringView("span"))) {
+                    ++spanCountAfter;
+                    if (strstr(node.text.CStr(), "Quest") != nullptr) sawQuestAfter = true;
+                    if (strstr(node.text.CStr(), "MUST_ROLL_BACK") != nullptr) sawRolledBackText = true;
+                }
+            }
+            CHECK(spanCountAfter == questSpanCount && sawQuestAfter && !sawRolledBackText);
+        }
+        OK(app.CloseUiWindow(StringView("rich_preview")));
+
+        // 5d-2. Direct facade managed UiChatLogController slots (eviction, filter, sticky-bottom, unread, history)
+        CHECK(CreateRuntimeUiChatLog(app, StringView("bad_pool_chat"), 16u, 4u, 96.0f, 24.0f, 1u, 65u, 0xFFFFFFFFu,
+                                     true)
+                  .Code() == ErrorCode::OutOfCapacity);
+        const Result<uint32_t> facadeChatRes =
+            CreateRuntimeUiChatLog(app, StringView("party_chat_dm"), 10u, 3u, 96.0f, 24.0f, 1u, 8u, 0xFFFFFFFFu, true);
+        CHECK(facadeChatRes.IsOk() && facadeChatRes.Value() > 0u);
+        const uint32_t facadeChatId = facadeChatRes.Value();
+
+        // Push 14 messages across channels 1 and 2 into capacity-10 ring -> 4 evicted, pinned bottom, 0 unread.
+        for (uint32_t m = 0u; m < 14u; ++m) {
+            char msgBuf[64]{};
+            const int n = snprintf(msgBuf, sizeof(msgBuf), "Line %u", static_cast<unsigned>(m));
+            const uint32_t chBit = (m % 2u == 0u) ? 1u : 2u;
+            CHECK(PushRuntimeUiChatMessage(app, facadeChatId, chBit, StringView("Sys"),
+                                           StringView(msgBuf, n > 0 ? static_cast<size_t>(n) : 0u), m * 100u)
+                      .IsOk());
+        }
+        const ui::UiChatLogStats fcSt0 = QueryRuntimeUiChatLogStats(app, facadeChatId).Value();
+        CHECK(fcSt0.totalPushed == 14u && fcSt0.evictedCount == 4u && fcSt0.storedMessageCount == 10u);
+        CHECK(fcSt0.filteredMessageCount == 10u && fcSt0.pinnedToBottom && fcSt0.unreadCount == 0u);
+        const ui::UiVirtualListRange fcRg0 = QueryRuntimeUiChatLogRange(app, facadeChatId).Value();
+        CHECK(fcRg0.poolCapacity == 8u && fcRg0.activeSlotCount <= 8u);
+
+        // Scroll up to unpin, push 2 matching messages -> unreadCount == 2; PinBottom resets unreadCount == 0.
+        CHECK(ScrollRuntimeUiChatLog(app, facadeChatId, NAN, false).Code() == ErrorCode::InvalidArgument);
+        OK(ScrollRuntimeUiChatLog(app, facadeChatId, 0.0f, false));
+        CHECK(!QueryRuntimeUiChatLogStats(app, facadeChatId).Value().pinnedToBottom);
+        CHECK(PushRuntimeUiChatMessage(app, facadeChatId, 1u, StringView("P1"), StringView("Unread A"), 1500u).IsOk());
+        CHECK(PushRuntimeUiChatMessage(app, facadeChatId, 2u, StringView("P2"), StringView("Unread B"), 1600u).IsOk());
+        const ui::UiChatLogStats fcStUnread = QueryRuntimeUiChatLogStats(app, facadeChatId).Value();
+        CHECK(!fcStUnread.pinnedToBottom && fcStUnread.unreadCount == 2u && fcStUnread.evictedCount == 6u);
+        OK(PinRuntimeUiChatLogBottom(app, facadeChatId));
+        const ui::UiChatLogStats fcStPinned = QueryRuntimeUiChatLogStats(app, facadeChatId).Value();
+        CHECK(fcStPinned.pinnedToBottom && fcStPinned.unreadCount == 0u);
+
+        // Channel filter to channel 1 only -> 5 filtered messages; restore to all (3u) -> 10 messages.
+        OK(SetRuntimeUiChatChannelFilter(app, facadeChatId, 1u));
+        CHECK(QueryRuntimeUiChatLogStats(app, facadeChatId).Value().filteredMessageCount == 5u);
+        CHECK(QueryRuntimeUiChatMessage(app, facadeChatId, 4u).Value().rawText.Equals(StringView("Unread A")));
+        OK(SetRuntimeUiChatChannelFilter(app, facadeChatId, 3u));
+        CHECK(QueryRuntimeUiChatLogStats(app, facadeChatId).Value().filteredMessageCount == 10u);
+
+        // Input history ring (capacity 3): push 4 -> oldest dropped; Prev saves draft, Next restores draft.
+        OK(PushRuntimeUiChatHistory(app, facadeChatId, StringView("/old")));
+        OK(PushRuntimeUiChatHistory(app, facadeChatId, StringView("/help")));
+        OK(PushRuntimeUiChatHistory(app, facadeChatId, StringView("/who")));
+        OK(PushRuntimeUiChatHistory(app, facadeChatId, StringView("/dance")));
+        CHECK(QueryRuntimeUiChatLogStats(app, facadeChatId).Value().inputHistoryCount == 3u);
+        ui::UiFixedText<256> recalled{};
+        CHECK(RecallRuntimeUiChatHistoryPrev(app, facadeChatId, StringView("draft_txt"), recalled).Value());
+        CHECK(recalled.Equals(StringView("/dance")));
+        CHECK(RecallRuntimeUiChatHistoryPrev(app, facadeChatId, StringView("ignored"), recalled).Value());
+        CHECK(recalled.Equals(StringView("/who")));
+        CHECK(RecallRuntimeUiChatHistoryPrev(app, facadeChatId, StringView("ignored"), recalled).Value());
+        CHECK(recalled.Equals(StringView("/help")));
+        CHECK(!RecallRuntimeUiChatHistoryPrev(app, facadeChatId, StringView("ignored"), recalled).Value());
+        CHECK(RecallRuntimeUiChatHistoryNext(app, facadeChatId, recalled).Value());
+        CHECK(recalled.Equals(StringView("/who")));
+        CHECK(RecallRuntimeUiChatHistoryNext(app, facadeChatId, recalled).Value());
+        CHECK(recalled.Equals(StringView("/dance")));
+        CHECK(RecallRuntimeUiChatHistoryNext(app, facadeChatId, recalled).Value());
+        CHECK(recalled.Equals(StringView("draft_txt")));
+
+        // 5d-3. Script-driven transactional "__nova_ui" chat.* commands & atomic rollback
+        // Prepare fail-closed rejections: invalid ID, bad pool cap (> 64), bad maxMessages (0), non-finite stride.
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("../bad_chat|16|96|24|8|4");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("bad_pool|16|96|24|65|4");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("bad_cap|0|96|24|8|4");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("bad_stride|16|96|0|8|4");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(QueryScriptUiChatLogStats(app, StringView("bad_pool")).Code() == ErrorCode::NotFound);
+
+        // Create script-managed chat log: maxMessages=8, viewport=96px, stride=24px, maxPool=8, history=3
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("guild_chat|8|96|24|8|3|0xFFFFFFFF|1");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+
+        // Duplicate create fails closed.
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("guild_chat|8|96|24|8|3");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+
+        // Push 10 messages (channels 1 & 2, including '|' inside message text) -> 2 evicted, 8 stored, pinned.
+        for (uint32_t m = 0u; m < 10u; ++m) {
+            char pay[128]{};
+            const uint32_t chBit = (m % 2u == 0u) ? 1u : 2u;
+            const int n = snprintf(pay, sizeof(pay), "guild_chat|%u|Hero%u|Msg %u | [b]ok[/b]",
+                                   static_cast<unsigned>(chBit), static_cast<unsigned>(m), static_cast<unsigned>(m));
+            host.mode = UiScriptTestHost::Mode::ChatPush;
+            host.payloadArg = StringView(pay, n > 0 ? static_cast<size_t>(n) : 0u);
+            OK(app.StepFixedTicks(1u));
+            dev.CompleteAllSubmissions();
+        }
+        const ui::UiChatLogStats scSt0 = QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value();
+        CHECK(scSt0.totalPushed == 10u && scSt0.evictedCount == 2u && scSt0.storedMessageCount == 8u);
+        CHECK(scSt0.filteredMessageCount == 8u && scSt0.pinnedToBottom && scSt0.unreadCount == 0u);
+        CHECK(QueryScriptUiChatMessage(app, StringView("guild_chat"), 7u)
+                  .Value()
+                  .rawText.Equals(StringView("Msg 9 | [b]ok[/b]")));
+
+        // Verify DataModel mirror populated for pure RML binding.
+        int32_t dmChatStored = 0;
+        int32_t dmChatUnread = -1;
+        bool dmChatPinned = false;
+        OK(g_observedStack->GetModelInt32(StringView("guild_chat"), StringView("stored_count"), dmChatStored));
+        OK(g_observedStack->GetModelInt32(StringView("guild_chat"), StringView("unread_count"), dmChatUnread));
+        OK(g_observedStack->GetModelBool(StringView("guild_chat"), StringView("pinned_to_bottom"), dmChatPinned));
+        CHECK(dmChatStored == 8 && dmChatUnread == 0 && dmChatPinned);
+
+        // Reject channelBit==0 and non-finite scroll in prepare.
+        host.mode = UiScriptTestHost::Mode::ChatPush;
+        host.payloadArg = StringView("guild_chat|0|Hero|Bad channel");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::ChatScroll;
+        host.payloadArg = StringView("guild_chat|inf");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+
+        // Scroll up (0px) -> unpins; push matching message -> unreadCount == 1; scroll bottom -> re-pins & unread==0.
+        host.mode = UiScriptTestHost::Mode::ChatScroll;
+        host.payloadArg = StringView("guild_chat|0");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(!QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value().pinnedToBottom);
+
+        host.mode = UiScriptTestHost::Mode::ChatPush;
+        host.payloadArg = StringView("guild_chat|1|Scout|Boss incoming!");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ui::UiChatLogStats scStUnread = QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value();
+        CHECK(!scStUnread.pinnedToBottom && scStUnread.unreadCount == 1u);
+
+        host.mode = UiScriptTestHost::Mode::ChatScroll;
+        host.payloadArg = StringView("guild_chat|bottom");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ui::UiChatLogStats scStRepinned = QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value();
+        CHECK(scStRepinned.pinnedToBottom && scStRepinned.unreadCount == 0u);
+
+        // Filter to channel 1 only, then push history entries and verify recall.
+        host.mode = UiScriptTestHost::Mode::ChatFilter;
+        host.payloadArg = StringView("guild_chat|0x1");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ui::UiChatLogStats scStFiltered = QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value();
+        CHECK(scStFiltered.channelFilterMask == 1u && scStFiltered.filteredMessageCount == 4u);
+
+        host.mode = UiScriptTestHost::Mode::ChatHistoryPush;
+        host.payloadArg = StringView("guild_chat|/party ready | go");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        host.mode = UiScriptTestHost::Mode::ChatHistoryPush;
+        host.payloadArg = StringView("guild_chat|/status");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+
+        ui::UiFixedText<256> scRecalled{};
+        CHECK(RecallScriptUiChatHistoryPrev(app, StringView("guild_chat"), StringView("typing..."), scRecalled).Value());
+        CHECK(scRecalled.Equals(StringView("/status")));
+        CHECK(RecallScriptUiChatHistoryPrev(app, StringView("guild_chat"), StringView(""), scRecalled).Value());
+        CHECK(scRecalled.Equals(StringView("/party ready | go")));
+        CHECK(RecallScriptUiChatHistoryNext(app, StringView("guild_chat"), scRecalled).Value());
+        CHECK(scRecalled.Equals(StringView("/status")));
+        CHECK(RecallScriptUiChatHistoryNext(app, StringView("guild_chat"), scRecalled).Value());
+        CHECK(scRecalled.Equals(StringView("typing...")));
+
+        // Atomic rollback: batch of valid chat.push + chat.filter + chat.history_push + NaN chat.scroll MUST roll back!
+        const ui::UiChatLogStats scBeforeRollback = QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value();
+        host.mode = UiScriptTestHost::Mode::ChatBatchThenNonFiniteScroll;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        const ui::UiChatLogStats scAfterRollback = QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value();
+        CHECK(scAfterRollback.totalPushed == scBeforeRollback.totalPushed);
+        CHECK(scAfterRollback.channelFilterMask == scBeforeRollback.channelFilterMask);
+        CHECK(scAfterRollback.filteredMessageCount == scBeforeRollback.filteredMessageCount);
+        CHECK(scAfterRollback.inputHistoryCount == scBeforeRollback.inputHistoryCount);
+
+        // Atomic rollback: chat.create + chat.push + failing CloseWindow MUST NOT create ephemeral_chat!
+        host.mode = UiScriptTestHost::Mode::ChatCreateAndPushThenFailStep;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(QueryScriptUiChatLogStats(app, StringView("ephemeral_chat")).Code() == ErrorCode::NotFound);
+
+        // Script chat.clear + chat.destroy + re-create cleanly before Restart!
+        host.mode = UiScriptTestHost::Mode::ChatClear;
+        host.payloadArg = StringView("guild_chat|messages");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value().storedMessageCount == 0u);
+        CHECK(QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value().inputHistoryCount == 2u);
+
+        host.mode = UiScriptTestHost::Mode::ChatDestroy;
+        host.payloadArg = StringView("guild_chat");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiChatLogStats(app, StringView("guild_chat")).Code() == ErrorCode::NotFound);
+
+        // Re-create script chat log so Restart() verifies automatic world-change teardown of BOTH facade & script chats!
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("guild_chat|16|96|24|8|4");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        host.mode = UiScriptTestHost::Mode::ChatPush;
+        host.payloadArg = StringView("guild_chat|1|Hero|Before restart");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiChatLogStats(app, StringView("guild_chat")).Value().storedMessageCount == 1u);
+
         // Push a fresh confirm dialog right before Restart to verify Restart cleans up BOTH confirm & script vlist!
         host.mode = UiScriptTestHost::Mode::ConfirmPushScript;
         host.payloadArg = StringView("confirm_reset|Reset?|Confirm reset?|Yes|No|300|777");
@@ -983,6 +1404,8 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
               ErrorCode::NotFound);
         CHECK(QueryRuntimeUiVirtualListRange(app, listId).Code() == ErrorCode::NotFound);
         CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Code() == ErrorCode::NotFound);
+        CHECK(QueryRuntimeUiChatLogStats(app, facadeChatId).Code() == ErrorCode::NotFound);
+        CHECK(QueryScriptUiChatLogStats(app, StringView("guild_chat")).Code() == ErrorCode::NotFound);
         const ScriptUiStateFeedback postRestartFb = QueryScriptUiStateFeedback(app);
         CHECK(postRestartFb.ActiveThemeId() == StringView("high_contrast"));
         CHECK(postRestartFb.activeToastCount == 0u);
@@ -1001,6 +1424,22 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         OK(app.StepFixedTicks(1u));
         dev.CompleteAllSubmissions();
         CHECK(QueryScriptUiVirtualListRange(app, StringView("post_restart_10k")).IsOk());
+        // Re-create BOTH non-world-scoped facade chat log & script chat log to verify full Shutdown tears down with 0 leaks!
+        const Result<uint32_t> postRestartChatId = CreateRuntimeUiChatLog(
+            app, StringView("post_restart_chat_dm"), 16u, 4u, 96.0f, 24.0f, 1u, 8u, 0xFFFFFFFFu, false);
+        CHECK(postRestartChatId.IsOk());
+        CHECK(PushRuntimeUiChatMessage(app, postRestartChatId.Value(), 1u, StringView("Sys"),
+                                       StringView("Shutdown leak check"), 1u)
+                  .IsOk());
+        host.mode = UiScriptTestHost::Mode::ChatCreate;
+        host.payloadArg = StringView("post_restart_script_chat|16|96|24|8|4");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        host.mode = UiScriptTestHost::Mode::ChatPush;
+        host.payloadArg = StringView("post_restart_script_chat|1|Hero|Shutdown script chat");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiChatLogStats(app, StringView("post_restart_script_chat")).Value().storedMessageCount == 1u);
         CHECK(EnqueueRuntimeUiToast(app, t1).IsOk());
         OK(app.RenderFrame());
         dev.CompleteAllSubmissions();

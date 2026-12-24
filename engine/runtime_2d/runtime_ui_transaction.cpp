@@ -16,6 +16,7 @@ namespace {
 constexpr const char* kRuntimeUiCommandModel = "__nova_ui";
 constexpr size_t kMaxScriptUiBridgeApps = 16u;
 constexpr size_t kMaxScriptVirtualListsPerApp = 8u;
+constexpr size_t kMaxScriptChatLogsPerApp = 8u;
 constexpr uint32_t kMaxScriptConfirmGuards = 8u;
 constexpr size_t kMaxStagedUiTxMeta = 16u;
 constexpr float kMaxConfirmArmDelayMs = 60000.0f;
@@ -98,15 +99,40 @@ struct ScriptVirtualListSlot {
     }
 };
 
+struct ScriptChatLogSlot {
+    bool active = false;
+    uint64_t worldKey = 0u;
+    ui::UiFixedText<64> chatId{};
+    ui::UiChatLogController controller{};
+    uint32_t poolCapacity = 0u;
+
+    void ShutdownSlot() noexcept {
+        controller.Shutdown();
+        active = false;
+        worldKey = 0u;
+        chatId.Clear();
+        poolCapacity = 0u;
+    }
+};
+
 struct ScriptUiBridgeSidecar {
     Runtime2DAppImpl* owner = nullptr;
     const Renderer2D* rendererKey = nullptr;
     FixedArray<ScriptVirtualListSlot, kMaxScriptVirtualListsPerApp> vlists{};
+    FixedArray<ScriptChatLogSlot, kMaxScriptChatLogsPerApp> chatLogs{};
 
     void ShutdownAllVirtualLists() noexcept {
         for (size_t i = 0u; i < vlists.Size(); ++i) {
             if (vlists[i].active) {
                 vlists[i].ShutdownSlot();
+            }
+        }
+    }
+
+    void ShutdownAllChatLogs() noexcept {
+        for (size_t i = 0u; i < chatLogs.Size(); ++i) {
+            if (chatLogs[i].active) {
+                chatLogs[i].ShutdownSlot();
             }
         }
     }
@@ -117,10 +143,16 @@ struct ScriptUiBridgeSidecar {
                 vlists[i].ShutdownSlot();
             }
         }
+        for (size_t i = 0u; i < chatLogs.Size(); ++i) {
+            if (chatLogs[i].active && chatLogs[i].worldKey != liveWorldKey) {
+                chatLogs[i].ShutdownSlot();
+            }
+        }
     }
 
     void ClearAll() noexcept {
         ShutdownAllVirtualLists();
+        ShutdownAllChatLogs();
         owner = nullptr;
         rendererKey = nullptr;
     }
@@ -181,6 +213,34 @@ ScriptUiBridgeSidecar g_scriptUiSidecars[kMaxScriptUiBridgeApps]{};
     for (size_t i = 0u; i < sidecar->vlists.Size(); ++i) {
         const ScriptVirtualListSlot& slot = sidecar->vlists[i];
         if (slot.active && slot.worldKey == worldKey && slot.listId.Equals(listId)) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] ScriptChatLogSlot* FindLiveScriptChatLog(ScriptUiBridgeSidecar* sidecar, uint64_t worldKey,
+                                                       StringView chatId) noexcept {
+    if (sidecar == nullptr || chatId.IsEmpty()) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        ScriptChatLogSlot& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.worldKey == worldKey && slot.chatId.Equals(chatId)) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const ScriptChatLogSlot* FindLiveScriptChatLogConst(const ScriptUiBridgeSidecar* sidecar,
+                                                                  uint64_t worldKey, StringView chatId) noexcept {
+    if (sidecar == nullptr || chatId.IsEmpty()) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < sidecar->chatLogs.Size(); ++i) {
+        const ScriptChatLogSlot& slot = sidecar->chatLogs[i];
+        if (slot.active && slot.worldKey == worldKey && slot.chatId.Equals(chatId)) {
             return &slot;
         }
     }
@@ -306,6 +366,38 @@ ScriptUiBridgeSidecar g_scriptUiSidecars[kMaxScriptUiBridgeApps]{};
     }
     outVal = static_cast<uint32_t>(acc);
     return true;
+}
+
+[[nodiscard]] bool ParseUint32MaskAscii(StringView s, uint32_t& outVal) noexcept {
+    if (s.IsEmpty() || s.Data() == nullptr) {
+        return false;
+    }
+    if (s.Size() > 2u && s.Data()[0] == '0' && (s.Data()[1] == 'x' || s.Data()[1] == 'X')) {
+        if (s.Size() > 10u) {
+            return false;
+        }
+        uint64_t acc = 0u;
+        for (size_t i = 2u; i < s.Size(); ++i) {
+            const char c = s.Data()[i];
+            uint32_t digit = 0u;
+            if (c >= '0' && c <= '9') {
+                digit = static_cast<uint32_t>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                digit = 10u + static_cast<uint32_t>(c - 'a');
+            } else if (c >= 'A' && c <= 'F') {
+                digit = 10u + static_cast<uint32_t>(c - 'A');
+            } else {
+                return false;
+            }
+            acc = (acc << 4u) | static_cast<uint64_t>(digit);
+            if (acc > UINT32_MAX) {
+                return false;
+            }
+        }
+        outVal = static_cast<uint32_t>(acc);
+        return true;
+    }
+    return ParseUint32Ascii(s, outVal);
 }
 
 [[nodiscard]] bool ParseUint64Ascii(StringView s, uint64_t& outVal) noexcept {
@@ -794,6 +886,367 @@ struct ParsedVListCreate {
     return true;
 }
 
+// Splits payload on the first `prefixPipes` '|' delimiters, returning prefixPipes + 1 views
+// where the final view holds the remaining text verbatim (allowing '|' inside chat/rich text).
+[[nodiscard]] bool SplitPrefixPipeFields(StringView payload, size_t prefixPipes, StringView* outParts) noexcept {
+    if (payload.Data() == nullptr || outParts == nullptr) {
+        return false;
+    }
+    size_t start = 0u;
+    for (size_t p = 0u; p < prefixPipes; ++p) {
+        size_t found = payload.Size();
+        for (size_t i = start; i < payload.Size(); ++i) {
+            if (payload.Data()[i] == '|') {
+                found = i;
+                break;
+            }
+        }
+        if (found == payload.Size()) {
+            return false;
+        }
+        outParts[p] = StringView(payload.Data() + start, found - start);
+        start = found + 1u;
+    }
+    outParts[prefixPipes] = StringView(payload.Data() + start, payload.Size() - start);
+    return true;
+}
+
+struct ParsedChatCreate {
+    StringView chatId{};
+    uint32_t maxMessages = 256u;
+    float viewportHeightPx = 240.0f;
+    float rowStridePx = 24.0f;
+    uint32_t maxPoolRows = 32u;
+    uint32_t maxInputHistory = 32u;
+    uint32_t initialChannelMask = 0xFFFFFFFFu;
+    uint32_t overscanRows = 2u;
+};
+
+// Payload: "chatId|maxMessages|viewportHeightPx|rowStridePx[|maxPoolRows[|maxInputHistory[|initialChannelMask[|overscanRows]]]]".
+[[nodiscard]] ErrorCode ParseStagedChatCreate(StringView payload, ParsedChatCreate& out) noexcept {
+    out = ParsedChatCreate{};
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return ErrorCode::InvalidArgument;
+    }
+    StringView parts[8]{};
+    const size_t n = SplitPipeFields(payload, parts, 8u);
+    if (n < 4u || n > 8u) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!IsValidUiIdentifier(parts[0]) || parts[0] == StringView(kRuntimeUiCommandModel) ||
+        parts[0] == StringView("theme")) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!ParseUint32Ascii(parts[1], out.maxMessages) || out.maxMessages == 0u) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (out.maxMessages > ui::UiChatLogController::kMaxMessagesHardLimit) {
+        return ErrorCode::OutOfCapacity;
+    }
+    if (!ParsePositiveFloatAscii(parts[2], out.viewportHeightPx, kMaxVirtualListMetricPx) ||
+        !ParsePositiveFloatAscii(parts[3], out.rowStridePx, kMaxVirtualListMetricPx)) {
+        return ErrorCode::InvalidArgument;
+    }
+    out.maxPoolRows = 32u;
+    if (n >= 5u && !parts[4].IsEmpty()) {
+        if (!ParseUint32Ascii(parts[4], out.maxPoolRows)) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (out.maxPoolRows > ui::UiVirtualizedListController::kMaxBoundPoolRows) {
+            return ErrorCode::OutOfCapacity;
+        }
+    }
+    out.maxInputHistory = 32u;
+    if (n >= 6u && !parts[5].IsEmpty()) {
+        if (!ParseUint32Ascii(parts[5], out.maxInputHistory)) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (out.maxInputHistory > ui::UiChatLogController::kMaxInputHistoryHardLimit) {
+            return ErrorCode::OutOfCapacity;
+        }
+    }
+    out.initialChannelMask = 0xFFFFFFFFu;
+    if (n >= 7u && !parts[6].IsEmpty()) {
+        if (!ParseUint32MaskAscii(parts[6], out.initialChannelMask)) {
+            return ErrorCode::InvalidArgument;
+        }
+    }
+    out.overscanRows = 2u;
+    if (n == 8u && !parts[7].IsEmpty()) {
+        if (!ParseUint32Ascii(parts[7], out.overscanRows)) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (out.overscanRows > ui::UiVirtualizedListController::kMaxOverscanRows) {
+            return ErrorCode::OutOfCapacity;
+        }
+    }
+    if (out.maxPoolRows == 0u) {
+        const double visRows =
+            ceil(static_cast<double>(out.viewportHeightPx) / static_cast<double>(out.rowStridePx)) + 1.0;
+        const uint64_t desired = static_cast<uint64_t>(visRows) + static_cast<uint64_t>(out.overscanRows) * 2u;
+        out.maxPoolRows =
+            desired == 0u ? 1u
+                          : (desired > ui::UiVirtualizedListController::kMaxBoundPoolRows
+                                 ? ui::UiVirtualizedListController::kMaxBoundPoolRows
+                                 : static_cast<uint32_t>(desired));
+    }
+    out.chatId = parts[0];
+    return ErrorCode::Ok;
+}
+
+struct ParsedChatPush {
+    StringView chatId{};
+    uint32_t channelBit = 0u;
+    StringView sender{};
+    StringView rawText{};
+};
+
+// Payload: "chatId|channelBit|sender|rawText" (remainder after 3rd '|' preserved verbatim).
+[[nodiscard]] bool ParseStagedChatPush(StringView payload, ParsedChatPush& out) noexcept {
+    out = ParsedChatPush{};
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[4]{};
+    if (!SplitPrefixPipeFields(payload, 3u, parts)) {
+        return false;
+    }
+    if (!IsValidUiIdentifier(parts[0]) || !ParseUint32MaskAscii(parts[1], out.channelBit) || out.channelBit == 0u ||
+        parts[2].Size() >= 64u || parts[3].Size() >= 256u) {
+        return false;
+    }
+    out.chatId = parts[0];
+    out.sender = parts[2];
+    out.rawText = parts[3];
+    return true;
+}
+
+// Payload: "chatId|channelMask".
+[[nodiscard]] bool ParseStagedChatFilter(StringView payload, StringView& outChatId, uint32_t& outMask) noexcept {
+    outChatId = StringView();
+    outMask = 0u;
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[2]{};
+    if (SplitPipeFields(payload, parts, 2u) != 2u || !IsValidUiIdentifier(parts[0]) ||
+        !ParseUint32MaskAscii(parts[1], outMask)) {
+        return false;
+    }
+    outChatId = parts[0];
+    return true;
+}
+
+enum class StagedChatScrollMode : uint8_t {
+    Absolute = 0u,
+    Relative = 1u,
+    PinBottom = 2u,
+};
+
+// Payload: "chatId|bottom", "chatId|pin", "chatId|offsetPx[|abs]", or "chatId|deltaPx|by".
+[[nodiscard]] bool ParseStagedChatScroll(StringView payload, StringView& outChatId, float& outValue,
+                                         StagedChatScrollMode& outMode) noexcept {
+    outChatId = StringView();
+    outValue = 0.0f;
+    outMode = StagedChatScrollMode::Absolute;
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[3]{};
+    const size_t n = SplitPipeFields(payload, parts, 3u);
+    if (n != 2u && n != 3u) {
+        return false;
+    }
+    if (!IsValidUiIdentifier(parts[0])) {
+        return false;
+    }
+    if (n == 2u && (parts[1] == StringView("bottom") || parts[1] == StringView("pin"))) {
+        outChatId = parts[0];
+        outMode = StagedChatScrollMode::PinBottom;
+        return true;
+    }
+    if (!ParseFiniteFloatAscii(parts[1], outValue)) {
+        return false;
+    }
+    if (n == 3u) {
+        if (parts[2] == StringView("by")) {
+            outMode = StagedChatScrollMode::Relative;
+        } else if (parts[2] == StringView("abs") || parts[2].IsEmpty()) {
+            outMode = StagedChatScrollMode::Absolute;
+        } else {
+            return false;
+        }
+    }
+    outChatId = parts[0];
+    return true;
+}
+
+// Payload: "chatId|utf8Text" (remainder after 1st '|' preserved verbatim).
+[[nodiscard]] bool ParseStagedChatHistoryPush(StringView payload, StringView& outChatId,
+                                              StringView& outText) noexcept {
+    outChatId = StringView();
+    outText = StringView();
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[2]{};
+    if (!SplitPrefixPipeFields(payload, 1u, parts) || !IsValidUiIdentifier(parts[0]) || parts[1].Size() >= 256u) {
+        return false;
+    }
+    outChatId = parts[0];
+    outText = parts[1];
+    return true;
+}
+
+enum class StagedChatClearScope : uint8_t {
+    Messages = 0u,
+    History = 1u,
+    All = 2u,
+};
+
+// Payload: "chatId" or "chatId|messages|history|all".
+[[nodiscard]] bool ParseStagedChatClear(StringView payload, StringView& outChatId,
+                                        StagedChatClearScope& outScope) noexcept {
+    outChatId = StringView();
+    outScope = StagedChatClearScope::Messages;
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[2]{};
+    const size_t n = SplitPipeFields(payload, parts, 2u);
+    if ((n != 1u && n != 2u) || !IsValidUiIdentifier(parts[0])) {
+        return false;
+    }
+    if (n == 2u && !parts[1].IsEmpty()) {
+        if (parts[1] == StringView("messages")) {
+            outScope = StagedChatClearScope::Messages;
+        } else if (parts[1] == StringView("history")) {
+            outScope = StagedChatClearScope::History;
+        } else if (parts[1] == StringView("all")) {
+            outScope = StagedChatClearScope::All;
+        } else {
+            return false;
+        }
+    }
+    outChatId = parts[0];
+    return true;
+}
+
+// Payload: "windowId|elementId|markupUtf8" (remainder after 2nd '|' preserved verbatim).
+[[nodiscard]] bool ParseStagedRichTextSet(StringView payload, StringView& outWindowId, StringView& outElementId,
+                                          StringView& outMarkupUtf8) noexcept {
+    outWindowId = StringView();
+    outElementId = StringView();
+    outMarkupUtf8 = StringView();
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[3]{};
+    if (!SplitPrefixPipeFields(payload, 2u, parts)) {
+        return false;
+    }
+    if (!IsValidUiIdentifier(parts[0]) || !IsValidUiIdentifier(parts[1])) {
+        return false;
+    }
+    outWindowId = parts[0];
+    outElementId = parts[1];
+    outMarkupUtf8 = parts[2];
+    return true;
+}
+
+void SyncScriptChatLogDataModel(ui::UiWindowStack& stack, const ScriptChatLogSlot& slot) noexcept {
+    if (!stack.IsInitialized() || !slot.active || !slot.controller.IsInitialized()) {
+        return;
+    }
+    const StringView model = slot.chatId.View();
+    const ui::UiChatLogStats st = slot.controller.GetStats();
+    const ui::UiVirtualListRange r = slot.controller.GetVirtualListRange();
+    const int32_t totalPushedClamped =
+        st.totalPushed > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(st.totalPushed);
+    const int32_t evictedClamped =
+        st.evictedCount > static_cast<uint64_t>(INT32_MAX) ? INT32_MAX : static_cast<int32_t>(st.evictedCount);
+
+    (void)stack.SetModelInt32(model, StringView("stored_count"), static_cast<int32_t>(st.storedMessageCount));
+    (void)stack.SetModelInt32(model, StringView("filtered_count"), static_cast<int32_t>(st.filteredMessageCount));
+    (void)stack.SetModelInt32(model, StringView("unread_count"), static_cast<int32_t>(st.unreadCount));
+    (void)stack.SetModelInt32(model, StringView("channel_mask"), static_cast<int32_t>(st.channelFilterMask));
+    (void)stack.SetModelBool(model, StringView("pinned_to_bottom"), st.pinnedToBottom);
+    (void)stack.SetModelInt32(model, StringView("total_pushed"), totalPushedClamped);
+    (void)stack.SetModelInt32(model, StringView("evicted_count"), evictedClamped);
+    (void)stack.SetModelInt32(model, StringView("history_count"), static_cast<int32_t>(st.inputHistoryCount));
+    (void)stack.SetModelInt32(model, StringView("visible_start"), static_cast<int32_t>(r.visibleStart));
+    (void)stack.SetModelInt32(model, StringView("visible_end"), static_cast<int32_t>(r.visibleEnd));
+    (void)stack.SetModelInt32(model, StringView("active_slots"), static_cast<int32_t>(r.activeSlotCount));
+    (void)stack.SetModelFloat32(model, StringView("scroll_offset_px"), r.scrollOffsetPx);
+    (void)stack.SetModelFloat32(model, StringView("max_scroll_offset_px"), r.maxScrollOffsetPx);
+
+    const Span<const ui::UiVirtualListRowBinding> pool = slot.controller.GetPoolBindings();
+    char fieldBuf[64]{};
+    for (size_t s = 0u; s < pool.Size(); ++s) {
+        const ui::UiVirtualListRowBinding& b = pool[s];
+        const ui::UiChatMessage* msg = b.active ? slot.controller.GetFilteredMessage(b.itemIndex) : nullptr;
+        int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_active", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelBool(model, StringView(fieldBuf, static_cast<size_t>(n)), b.active && msg != nullptr);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_index", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelInt32(model, StringView(fieldBuf, static_cast<size_t>(n)),
+                                      (b.active && msg != nullptr) ? static_cast<int32_t>(b.itemIndex) : -1);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_sender", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelText(model, StringView(fieldBuf, static_cast<size_t>(n)),
+                                     msg != nullptr ? msg->sender.View() : StringView());
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_text", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelText(model, StringView(fieldBuf, static_cast<size_t>(n)),
+                                     msg != nullptr ? msg->rawText.View() : StringView());
+        }
+    }
+}
+
+void ClearScriptChatLogDataModel(ui::UiWindowStack& stack, const ScriptChatLogSlot& slot) noexcept {
+    if (!stack.IsInitialized() || !slot.active) {
+        return;
+    }
+    const StringView model = slot.chatId.View();
+    (void)stack.SetModelInt32(model, StringView("stored_count"), 0);
+    (void)stack.SetModelInt32(model, StringView("filtered_count"), 0);
+    (void)stack.SetModelInt32(model, StringView("unread_count"), 0);
+    (void)stack.SetModelInt32(model, StringView("channel_mask"), 0);
+    (void)stack.SetModelBool(model, StringView("pinned_to_bottom"), true);
+    (void)stack.SetModelInt32(model, StringView("total_pushed"), 0);
+    (void)stack.SetModelInt32(model, StringView("evicted_count"), 0);
+    (void)stack.SetModelInt32(model, StringView("history_count"), 0);
+    (void)stack.SetModelInt32(model, StringView("visible_start"), 0);
+    (void)stack.SetModelInt32(model, StringView("visible_end"), 0);
+    (void)stack.SetModelInt32(model, StringView("active_slots"), 0);
+    (void)stack.SetModelFloat32(model, StringView("scroll_offset_px"), 0.0f);
+    (void)stack.SetModelFloat32(model, StringView("max_scroll_offset_px"), 0.0f);
+
+    char fieldBuf[64]{};
+    for (uint32_t s = 0u; s < slot.poolCapacity; ++s) {
+        int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_active", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelBool(model, StringView(fieldBuf, static_cast<size_t>(n)), false);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_index", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelInt32(model, StringView(fieldBuf, static_cast<size_t>(n)), -1);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_sender", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelText(model, StringView(fieldBuf, static_cast<size_t>(n)), StringView());
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_text", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelText(model, StringView(fieldBuf, static_cast<size_t>(n)), StringView());
+        }
+    }
+}
+
 void SyncScriptVirtualListDataModel(ui::UiWindowStack& stack, const ScriptVirtualListSlot& slot) noexcept {
     if (!stack.IsInitialized() || !slot.active || !slot.controller.IsInitialized()) {
         return;
@@ -1171,6 +1624,39 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
         for (size_t vi = 0u; vi < vvlists.Size(); ++vi) {
             if (!vvlists[vi].active) {
                 return static_cast<int32_t>(vi);
+            }
+        }
+        return -1;
+    };
+
+    struct VirtualChatEntry {
+        bool active = false;
+        char id[64]{};
+    };
+    FixedArray<VirtualChatEntry, kMaxScriptChatLogsPerApp> vchats{};
+    if (const ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(this)) {
+        for (size_t ci = 0u; ci < sidecar->chatLogs.Size(); ++ci) {
+            const ScriptChatLogSlot& liveChat = sidecar->chatLogs[ci];
+            if (liveChat.active && liveChat.worldKey == targetWorldKey && liveChat.controller.IsInitialized()) {
+                vchats[ci].active = true;
+                CopyUtf8(vchats[ci].id, sizeof(vchats[ci].id), liveChat.chatId.View());
+            }
+        }
+    }
+
+    auto findVirtualChat = [&](StringView chatId) noexcept -> int32_t {
+        for (size_t ci = 0u; ci < vchats.Size(); ++ci) {
+            if (vchats[ci].active && StringView(vchats[ci].id) == chatId) {
+                return static_cast<int32_t>(ci);
+            }
+        }
+        return -1;
+    };
+
+    auto findFreeVirtualChat = [&]() noexcept -> int32_t {
+        for (size_t ci = 0u; ci < vchats.Size(); ++ci) {
+            if (!vchats[ci].active) {
+                return static_cast<int32_t>(ci);
             }
         }
         return -1;
@@ -1585,6 +2071,180 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                             return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
                         }
                         vvlists[static_cast<size_t>(idx)] = VirtualVListEntry{};
+                        break;
+                    }
+                    if (fieldName == StringView("chat.create")) {
+                        ParsedChatCreate parsed{};
+                        if (op.kind != StagedUiOpKind::BindText) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "chat.create requires text payload", 18u));
+                        }
+                        const ErrorCode parseErr = ParseStagedChatCreate(StringView(op.textOrStyle), parsed);
+                        if (parseErr != ErrorCode::Ok) {
+                            return failPrepare(MakeRuntimeError(parseErr, "invalid staged chat.create payload", 18u));
+                        }
+                        if (findVirtualChat(parsed.chatId) >= 0 || findVirtualVList(parsed.chatId) >= 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::AlreadyExists,
+                                                                "duplicate chat log id", 18u));
+                        }
+                        const int32_t freeSlot = findFreeVirtualChat();
+                        if (freeSlot < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity,
+                                                                "script chat log pool full", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        VirtualChatEntry& vc = vchats[static_cast<size_t>(freeSlot)];
+                        vc.active = true;
+                        CopyUtf8(vc.id, sizeof(vc.id), parsed.chatId);
+                        break;
+                    }
+                    if (fieldName == StringView("chat.push")) {
+                        ParsedChatPush parsed{};
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedChatPush(StringView(op.textOrStyle), parsed)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged chat.push payload", 18u));
+                        }
+                        if (findVirtualChat(parsed.chatId) < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("chat.filter")) {
+                        StringView chatId{};
+                        uint32_t channelMask = 0u;
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedChatFilter(StringView(op.textOrStyle), chatId, channelMask)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged chat.filter payload", 18u));
+                        }
+                        if (findVirtualChat(chatId) < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("chat.scroll")) {
+                        StringView chatId{};
+                        float scrollVal = 0.0f;
+                        StagedChatScrollMode mode = StagedChatScrollMode::Absolute;
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedChatScroll(StringView(op.textOrStyle), chatId, scrollVal, mode)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid or non-finite staged chat.scroll payload", 18u));
+                        }
+                        if (findVirtualChat(chatId) < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("chat.history_push")) {
+                        StringView chatId{};
+                        StringView historyText{};
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedChatHistoryPush(StringView(op.textOrStyle), chatId, historyText)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged chat.history_push payload", 18u));
+                        }
+                        if (findVirtualChat(chatId) < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("chat.clear")) {
+                        StringView chatId{};
+                        StagedChatClearScope clearScope = StagedChatClearScope::Messages;
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedChatClear(StringView(op.textOrStyle), chatId, clearScope)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged chat.clear payload", 18u));
+                        }
+                        if (findVirtualChat(chatId) < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("chat.destroy")) {
+                        const StringView chatId(op.textOrStyle);
+                        if (op.kind != StagedUiOpKind::BindText || !IsValidUiIdentifier(chatId)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged chat.destroy id", 18u));
+                        }
+                        const int32_t idx = findVirtualChat(chatId);
+                        if (idx < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        vchats[static_cast<size_t>(idx)] = VirtualChatEntry{};
+                        break;
+                    }
+                    if (fieldName == StringView("richtext.set")) {
+                        StringView winId{};
+                        StringView elemId{};
+                        StringView markupUtf8{};
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedRichTextSet(StringView(op.textOrStyle), winId, elemId, markupUtf8)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged richtext.set payload", 18u));
+                        }
+                        const int32_t winIdx = findVirtualWin(winId);
+                        if (winIdx < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound,
+                                                                "richtext.set windowId not found", 18u));
+                        }
+                        // If window is already active on stack, validate elementId existence during prepare.
+                        if (vstack[static_cast<uint32_t>(winIdx)].preparedEntryIdx == UINT32_MAX &&
+                            !(reservedHud && winIdx == 0)) {
+                            ui::UiFixedText<256> probeText{};
+                            const Result<void> elCheck = uiWindowStack.GetWindowElementText(winId, elemId, probeText);
+                            if (elCheck.IsErr()) {
+                                return failPrepare(elCheck.GetError());
+                            }
+                        }
+                        // Dry-run safe rich-text sanitizer in prepare so invalid markup fails before commit.
+                        String sanitizedProbe(uiAllocator);
+                        const Result<void> sanRes =
+                            ui::RenderRichTextToSafeRml(markupUtf8, uiAllocator, sanitizedProbe, nullptr);
+                        if (sanRes.IsErr()) {
+                            return failPrepare(sanRes.GetError());
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
                         break;
                     }
                     return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "unknown __nova_ui command", 18u));
@@ -2050,6 +2710,160 @@ Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx
                     ClearScriptVirtualListDataModel(uiWindowStack, *slot);
                     slot->ShutdownSlot();
                 }
+            } else if (fieldName == StringView("chat.create")) {
+                ParsedChatCreate parsed{};
+                const ErrorCode parseErr = ParseStagedChatCreate(StringView(op.textOrStyle), parsed);
+                if (parseErr != ErrorCode::Ok) {
+                    result = MakeRuntimeError(parseErr, "invalid chat.create payload", 18u);
+                } else {
+                    ScriptUiBridgeSidecar* sidecar = EnsureScriptUiSidecar(this);
+                    if (sidecar == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::OutOfCapacity, "script UI sidecar full", 18u);
+                    } else if (FindLiveScriptChatLog(sidecar, commitWorldKey, parsed.chatId) != nullptr ||
+                               FindLiveScriptVList(sidecar, commitWorldKey, parsed.chatId) != nullptr) {
+                        result = MakeRuntimeError(ErrorCode::AlreadyExists, "duplicate chat log id", 18u);
+                    } else {
+                        ScriptChatLogSlot* freeSlot = nullptr;
+                        for (size_t ci = 0u; ci < sidecar->chatLogs.Size(); ++ci) {
+                            if (!sidecar->chatLogs[ci].active) {
+                                freeSlot = &sidecar->chatLogs[ci];
+                                break;
+                            }
+                        }
+                        if (freeSlot == nullptr) {
+                            result = MakeRuntimeError(ErrorCode::OutOfCapacity, "script chat log pool full", 18u);
+                        } else {
+                            ui::UiChatLogConfig cfg{};
+                            cfg.allocator = uiAllocator;
+                            cfg.maxMessages = parsed.maxMessages;
+                            cfg.maxInputHistory = parsed.maxInputHistory;
+                            cfg.viewportHeightPx = parsed.viewportHeightPx;
+                            cfg.rowStridePx = parsed.rowStridePx;
+                            cfg.overscanRows = parsed.overscanRows;
+                            cfg.maxPoolRows = parsed.maxPoolRows;
+                            cfg.initialChannelMask = parsed.initialChannelMask;
+                            result = freeSlot->controller.Initialize(cfg);
+                            if (result.IsOk()) {
+                                freeSlot->active = true;
+                                freeSlot->worldKey = commitWorldKey;
+                                freeSlot->chatId.Assign(parsed.chatId);
+                                freeSlot->poolCapacity = freeSlot->controller.GetVirtualListRange().poolCapacity;
+                                SyncScriptChatLogDataModel(uiWindowStack, *freeSlot);
+                            }
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("chat.push")) {
+                ParsedChatPush parsed{};
+                if (!ParseStagedChatPush(StringView(op.textOrStyle), parsed)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid chat.push payload", 18u);
+                } else {
+                    ScriptChatLogSlot* slot =
+                        FindLiveScriptChatLog(FindScriptUiSidecar(this), commitWorldKey, parsed.chatId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u);
+                    } else {
+                        const Result<uint64_t> pushed =
+                            slot->controller.PushMessage(parsed.channelBit, parsed.sender, parsed.rawText, 0u);
+                        if (pushed.IsErr()) {
+                            result = pushed.GetError();
+                        } else {
+                            SyncScriptChatLogDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("chat.filter")) {
+                StringView chatId{};
+                uint32_t channelMask = 0u;
+                if (!ParseStagedChatFilter(StringView(op.textOrStyle), chatId, channelMask)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid chat.filter payload", 18u);
+                } else {
+                    ScriptChatLogSlot* slot = FindLiveScriptChatLog(FindScriptUiSidecar(this), commitWorldKey, chatId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u);
+                    } else {
+                        result = slot->controller.SetChannelFilterMask(channelMask);
+                        if (result.IsOk()) {
+                            SyncScriptChatLogDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("chat.scroll")) {
+                StringView chatId{};
+                float scrollVal = 0.0f;
+                StagedChatScrollMode mode = StagedChatScrollMode::Absolute;
+                if (!ParseStagedChatScroll(StringView(op.textOrStyle), chatId, scrollVal, mode)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid chat.scroll payload", 18u);
+                } else {
+                    ScriptChatLogSlot* slot = FindLiveScriptChatLog(FindScriptUiSidecar(this), commitWorldKey, chatId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u);
+                    } else {
+                        if (mode == StagedChatScrollMode::PinBottom) {
+                            result = slot->controller.ScrollToBottom();
+                        } else if (mode == StagedChatScrollMode::Relative) {
+                            result = slot->controller.ScrollBy(scrollVal);
+                        } else {
+                            result = slot->controller.SetScrollOffset(scrollVal);
+                        }
+                        if (result.IsOk()) {
+                            SyncScriptChatLogDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("chat.history_push")) {
+                StringView chatId{};
+                StringView historyText{};
+                if (!ParseStagedChatHistoryPush(StringView(op.textOrStyle), chatId, historyText)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid chat.history_push payload", 18u);
+                } else {
+                    ScriptChatLogSlot* slot = FindLiveScriptChatLog(FindScriptUiSidecar(this), commitWorldKey, chatId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u);
+                    } else {
+                        result = slot->controller.PushInputHistory(historyText);
+                        if (result.IsOk()) {
+                            SyncScriptChatLogDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("chat.clear")) {
+                StringView chatId{};
+                StagedChatClearScope clearScope = StagedChatClearScope::Messages;
+                if (!ParseStagedChatClear(StringView(op.textOrStyle), chatId, clearScope)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid chat.clear payload", 18u);
+                } else {
+                    ScriptChatLogSlot* slot = FindLiveScriptChatLog(FindScriptUiSidecar(this), commitWorldKey, chatId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u);
+                    } else {
+                        if (clearScope == StagedChatClearScope::Messages || clearScope == StagedChatClearScope::All) {
+                            slot->controller.ClearMessages();
+                        }
+                        if (clearScope == StagedChatClearScope::History || clearScope == StagedChatClearScope::All) {
+                            slot->controller.ClearInputHistory();
+                        }
+                        SyncScriptChatLogDataModel(uiWindowStack, *slot);
+                    }
+                }
+            } else if (fieldName == StringView("chat.destroy")) {
+                const StringView chatId(op.textOrStyle);
+                ScriptChatLogSlot* slot = FindLiveScriptChatLog(FindScriptUiSidecar(this), commitWorldKey, chatId);
+                if (slot == nullptr) {
+                    result = MakeRuntimeError(ErrorCode::NotFound, "chat log not found", 18u);
+                } else {
+                    ClearScriptChatLogDataModel(uiWindowStack, *slot);
+                    slot->ShutdownSlot();
+                }
+            } else if (fieldName == StringView("richtext.set")) {
+                StringView winId{};
+                StringView elemId{};
+                StringView markupUtf8{};
+                if (!ParseStagedRichTextSet(StringView(op.textOrStyle), winId, elemId, markupUtf8)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid richtext.set payload", 18u);
+                } else {
+                    result = uiWindowStack.SetWindowElementRichText(winId, elemId, markupUtf8, nullptr);
+                }
             }
             continue;
         }
@@ -2128,5 +2942,98 @@ Result<void> Runtime2DAppImpl::ApplyStagedScriptUiOps(const ScriptWorldContextAd
     }
     return CommitStagedUiTransaction(localTx, targetMeta);
 }
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+Result<ui::UiChatLogStats> QueryScriptUiChatLogStats(const Runtime2DApp& app, StringView chatId) noexcept {
+    if (!app.IsInitialized() || chatId.IsEmpty()) {
+        return Result<ui::UiChatLogStats>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    Runtime2DAppImpl* owner = LookupScriptUiBridgeHostByRenderer(app.Renderer());
+    if (owner == nullptr) {
+        return Result<ui::UiChatLogStats>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    PruneStaleScriptUiVirtualLists(owner);
+    const ScriptChatLogSlot* slot = FindLiveScriptChatLogConst(FindScriptUiSidecar(owner), owner->activeWorldKey, chatId);
+    if (slot == nullptr || !slot->controller.IsInitialized()) {
+        return Result<ui::UiChatLogStats>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    return Result<ui::UiChatLogStats>::Success(slot->controller.GetStats());
+}
+
+Result<ui::UiVirtualListRange> QueryScriptUiChatLogRange(const Runtime2DApp& app, StringView chatId) noexcept {
+    if (!app.IsInitialized() || chatId.IsEmpty()) {
+        return Result<ui::UiVirtualListRange>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    Runtime2DAppImpl* owner = LookupScriptUiBridgeHostByRenderer(app.Renderer());
+    if (owner == nullptr) {
+        return Result<ui::UiVirtualListRange>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    PruneStaleScriptUiVirtualLists(owner);
+    const ScriptChatLogSlot* slot = FindLiveScriptChatLogConst(FindScriptUiSidecar(owner), owner->activeWorldKey, chatId);
+    if (slot == nullptr || !slot->controller.IsInitialized()) {
+        return Result<ui::UiVirtualListRange>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    return Result<ui::UiVirtualListRange>::Success(slot->controller.GetVirtualListRange());
+}
+
+Result<ui::UiChatMessage> QueryScriptUiChatMessage(const Runtime2DApp& app, StringView chatId,
+                                                   uint32_t filteredIndex) noexcept {
+    if (!app.IsInitialized() || chatId.IsEmpty()) {
+        return Result<ui::UiChatMessage>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    Runtime2DAppImpl* owner = LookupScriptUiBridgeHostByRenderer(app.Renderer());
+    if (owner == nullptr) {
+        return Result<ui::UiChatMessage>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    PruneStaleScriptUiVirtualLists(owner);
+    const ScriptChatLogSlot* slot = FindLiveScriptChatLogConst(FindScriptUiSidecar(owner), owner->activeWorldKey, chatId);
+    if (slot == nullptr || !slot->controller.IsInitialized()) {
+        return Result<ui::UiChatMessage>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    const ui::UiChatMessage* msg = slot->controller.GetFilteredMessage(filteredIndex);
+    if (msg == nullptr) {
+        return Result<ui::UiChatMessage>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "script chat message index out of range", 18u));
+    }
+    return Result<ui::UiChatMessage>::Success(*msg);
+}
+
+Result<bool> RecallScriptUiChatHistoryPrev(Runtime2DApp& app, StringView chatId, StringView currentInput,
+                                           ui::UiFixedText<256>& outText) noexcept {
+    if (!app.IsInitialized() || chatId.IsEmpty()) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    Runtime2DAppImpl* owner = LookupScriptUiBridgeHostByRenderer(app.Renderer());
+    if (owner == nullptr) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    PruneStaleScriptUiVirtualLists(owner);
+    ScriptChatLogSlot* slot = FindLiveScriptChatLog(FindScriptUiSidecar(owner), owner->activeWorldKey, chatId);
+    if (slot == nullptr || !slot->controller.IsInitialized()) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    return Result<bool>::Success(slot->controller.RecallPrevHistory(currentInput, outText));
+}
+
+Result<bool> RecallScriptUiChatHistoryNext(Runtime2DApp& app, StringView chatId,
+                                           ui::UiFixedText<256>& outText) noexcept {
+    if (!app.IsInitialized() || chatId.IsEmpty()) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    Runtime2DAppImpl* owner = LookupScriptUiBridgeHostByRenderer(app.Renderer());
+    if (owner == nullptr) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    PruneStaleScriptUiVirtualLists(owner);
+    ScriptChatLogSlot* slot = FindLiveScriptChatLog(FindScriptUiSidecar(owner), owner->activeWorldKey, chatId);
+    if (slot == nullptr || !slot->controller.IsInitialized()) {
+        return Result<bool>::Failure(MakeRuntimeError(ErrorCode::NotFound, "script chat log not found", 18u));
+    }
+    return Result<bool>::Success(slot->controller.RecallNextHistory(outText));
+}
+#endif
 
 } // namespace nova::runtime2d
