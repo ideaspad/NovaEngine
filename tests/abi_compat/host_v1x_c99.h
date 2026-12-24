@@ -3,6 +3,9 @@
 
 #include "abi_v1_versions.h"
 
+#include <stddef.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -48,6 +51,43 @@ struct NovaCompatHostV1X {
     NovaCompatRegisteredLanguageV1X languages[NOVA_EXT_MAX_LANGUAGES];
     NovaLanguageAllocation allocations[NOVA_EXT_MAX_ALLOCATIONS];
 };
+
+/* Compile-time magic, alignment, and size guards for v1.x test host structures. */
+NOVA_ABI_V1_STATIC_ASSERT(NOVA_COMPAT_HOST_MAGIC != 0u && NOVA_COMPAT_TOKEN_MAGIC != 0u &&
+                          NOVA_COMPAT_HOST_MAGIC != NOVA_COMPAT_TOKEN_MAGIC &&
+                          NOVA_COMPAT_HOST_MAGIC != NOVA_EXT_HOST_MAGIC &&
+                          NOVA_COMPAT_TOKEN_MAGIC != NOVA_EXT_TOKEN_MAGIC,
+                          host_v1x_magic_unique);
+
+NOVA_ABI_V1_ASSERT_ALIGN_VALID(NovaCompatTokenV1X, HostV1XToken);
+NOVA_ABI_V1_ASSERT_ALIGN_VALID(NovaCompatRegisteredLanguageV1X, HostV1XRegLang);
+NOVA_ABI_V1_ASSERT_ALIGN_VALID(NovaCompatHostV1X, HostV1X);
+
+NOVA_ABI_V1_STATIC_ASSERT(sizeof(NovaCompatTokenV1X) == 24u &&
+                          sizeof(NovaCompatTokenV1X) == sizeof(NovaExtensionToken) &&
+                          NOVA_ABI_V1_ALIGNOF(NovaCompatTokenV1X, HostV1XToken) == 8u &&
+                          offsetof(NovaCompatTokenV1X, magic) == 0u &&
+                          offsetof(NovaCompatTokenV1X, host) == 8u &&
+                          offsetof(NovaCompatTokenV1X, generation) == 16u,
+                          host_v1x_token_layout);
+
+NOVA_ABI_V1_STATIC_ASSERT(NOVA_EXT_FIELD_SIZE(NovaCompatRegisteredLanguageV1X, table) ==
+                          sizeof(NovaLanguageTableV1_2) &&
+                          NOVA_ABI_V1_ALIGNOF(NovaCompatRegisteredLanguageV1X, HostV1XRegLang) >=
+                          NOVA_ABI_V1_ALIGNOF(NovaLanguageTableV1_2, LanguageTableV1_2) &&
+                          NOVA_EXT_FIELD_SIZE(NovaCompatRegisteredLanguageV1X, name) ==
+                          NOVA_EXT_MAX_LANGUAGE_NAME + 1u &&
+                          NOVA_EXT_FIELD_SIZE(NovaCompatRegisteredLanguageV1X, extension) ==
+                          NOVA_EXT_MAX_EXTENSION_LENGTH + 1u,
+                          host_v1x_registered_language_layout);
+
+NOVA_ABI_V1_STATIC_ASSERT(offsetof(NovaCompatHostV1X, magic) == 0u &&
+                          NOVA_EXT_FIELD_SIZE(NovaCompatHostV1X, diagnostic) == NOVA_EXT_DIAGNOSTIC_CAPACITY &&
+                          NOVA_EXT_FIELD_SIZE(NovaCompatHostV1X, languages) ==
+                          NOVA_EXT_MAX_LANGUAGES * sizeof(NovaCompatRegisteredLanguageV1X) &&
+                          NOVA_EXT_FIELD_SIZE(NovaCompatHostV1X, allocations) ==
+                          NOVA_EXT_MAX_ALLOCATIONS * sizeof(NovaLanguageAllocation),
+                          host_v1x_struct_layout);
 
 NovaProcFn nova_host_v11_get_proc(const char* proc_name);
 NovaProcFn nova_host_v12_get_proc(const char* proc_name);

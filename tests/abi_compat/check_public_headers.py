@@ -30,14 +30,27 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
+
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "nova-core-19" / "public_headers"
+DEFAULT_SUBPROCESS_TIMEOUT_SEC = 120
+BUILD_SUBPROCESS_TIMEOUT_SEC = 300
+SHORT_SUBPROCESS_TIMEOUT_SEC = 60
+PROBE_VERSION_TIMEOUT_SEC = 30
+
+PRIVATE_OWN_HEADER_NAMES = frozenset({
+    "rmlui_bridge_private.h",
+    "presentation_rmlui_element.h",
+    "runtime_app_internal.hpp",
+})
 
 # ADR-0012 forbidden competing STL headers (checked on lowercased filename/stem).
 FORBIDDEN_STL_HEADERS = set("""
@@ -78,7 +91,207 @@ ALLOWED_WINDOWS_CRT_RE = re.compile(
 )
 
 
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a symlink, NTFS junction, or Windows reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            return True
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
+            return True
+    return False
+
+
+def _is_same_or_within(child: Path, parent: Path) -> bool:
+    c = os.path.normcase(os.path.normpath(str(child)))
+    p = os.path.normcase(os.path.normpath(str(parent)))
+    try:
+        return os.path.commonpath([c, p]) == p
+    except ValueError:
+        return False
+
+
+def _is_strictly_within(child: Path, parent: Path) -> bool:
+    c = os.path.normcase(os.path.normpath(str(child)))
+    p = os.path.normcase(os.path.normpath(str(parent)))
+    return _is_same_or_within(child, parent) and c != p
+
+
+def _deepest_existing_ancestor(path: Path) -> Path | None:
+    cur = path
+    while True:
+        if cur.exists() or is_reparse_or_symlink(cur):
+            return cur
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def validate_output_dir(raw_output: Path, repo_root: Path) -> Path:
+    """Validate that an out-of-tree output directory is safe and free of symlink/junction escapes."""
+    raw_str = str(raw_output)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise ValueError(f"Invalid output directory path: {raw_output!r}")
+
+    raw_abs = Path(os.path.abspath(raw_str))
+    repo_abs = Path(os.path.abspath(str(repo_root)))
+    repo_resolved = repo_root.resolve()
+
+    if is_reparse_or_symlink(raw_abs):
+        raise ValueError(f"Output directory must not be a symlink or junction: {raw_abs}")
+    existing_ancestor = _deepest_existing_ancestor(raw_abs)
+    if existing_ancestor is not None and is_reparse_or_symlink(existing_ancestor):
+        raise ValueError(f"Output directory ancestor must not be a symlink or junction: {existing_ancestor}")
+    if raw_abs.exists() and not raw_abs.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {raw_abs}")
+
+    out_resolved = raw_abs.resolve(strict=False)
+    if out_resolved == out_resolved.parent:
+        raise ValueError(f"Output directory must not be a filesystem root: {out_resolved}")
+    if _is_same_or_within(raw_abs, repo_abs) or _is_same_or_within(out_resolved, repo_resolved):
+        raise ValueError(f"Output directory must be outside the repository: {out_resolved}")
+    if _is_same_or_within(repo_abs, raw_abs) or _is_same_or_within(repo_resolved, out_resolved):
+        raise ValueError(f"Output directory must not be an ancestor of the repository: {out_resolved}")
+    return out_resolved
+
+
+def _validate_child_name(name: str) -> None:
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise ValueError(f"Invalid child directory name: {name!r}")
+
+
+def _assert_tree_free_of_reparse_points(root_dir: Path) -> None:
+    if is_reparse_or_symlink(root_dir):
+        raise RuntimeError(f"Refusing to operate on symlink/junction: {root_dir}")
+    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+        cur = Path(dirpath)
+        for entry in (*dirnames, *filenames):
+            p = cur / entry
+            if is_reparse_or_symlink(p):
+                raise RuntimeError(f"Refusing to traverse/delete symlink or junction: {p}")
+
+
+def safe_reset_dir(parent: Path, name: str) -> Path:
+    """Safely clear and recreate a managed child directory without following symlinks/junctions."""
+    _validate_child_name(name)
+    if not parent.is_dir() or is_reparse_or_symlink(parent):
+        raise RuntimeError(f"Unsafe parent directory: {parent}")
+    parent_resolved = parent.resolve()
+    target = parent / name
+    if is_reparse_or_symlink(target):
+        raise RuntimeError(f"Refusing to delete symlink/junction: {target}")
+    if target.exists():
+        if not target.is_dir():
+            raise RuntimeError(f"Expected directory, found non-directory: {target}")
+        target_resolved = target.resolve()
+        if not _is_strictly_within(target_resolved, parent_resolved):
+            raise RuntimeError(f"Directory escapes parent root: {target_resolved} (parent {parent_resolved})")
+        _assert_tree_free_of_reparse_points(target)
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+    if is_reparse_or_symlink(target) or not _is_strictly_within(target.resolve(), parent_resolved):
+        raise RuntimeError(f"Created directory failed containment check: {target}")
+    return target
+
+
+def safe_ensure_dir(parent: Path, name: str) -> Path:
+    """Safely create or reuse a managed child directory without following symlinks/junctions."""
+    _validate_child_name(name)
+    if not parent.is_dir() or is_reparse_or_symlink(parent):
+        raise RuntimeError(f"Unsafe parent directory: {parent}")
+    parent_resolved = parent.resolve()
+    target = parent / name
+    if is_reparse_or_symlink(target):
+        raise RuntimeError(f"Refusing to use symlink/junction directory: {target}")
+    if target.exists() and not target.is_dir():
+        raise RuntimeError(f"Expected directory, found non-directory: {target}")
+    target.mkdir(parents=True, exist_ok=True)
+    if is_reparse_or_symlink(target) or not _is_strictly_within(target.resolve(), parent_resolved):
+        raise RuntimeError(f"Managed directory failed containment check: {target}")
+    return target
+
+
+def safe_write_text(path: Path, content: str, *, encoding: str = "utf-8", newline: str = "\n") -> None:
+    """Write UTF-8 text while refusing symlinks, junctions, or directory targets."""
+    if is_reparse_or_symlink(path):
+        raise RuntimeError(f"Refusing to write through symlink/junction: {path}")
+    if path.exists() and path.is_dir():
+        raise RuntimeError(f"Refusing to overwrite directory: {path}")
+    path.write_text(content, encoding=encoding, newline=newline)
+
+
+def run_command_safe(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+    env: dict[str, str] | None = None,
+) -> dict:
+    """Execute a subprocess with shell=False, bounded timeout, and PYTHONDONTWRITEBYTECODE=1."""
+    if not cmd or any(not isinstance(arg, str) or "\x00" in arg for arg in cmd):
+        raise ValueError(f"Invalid subprocess command arguments: {cmd!r}")
+    if timeout <= 0:
+        raise ValueError(f"Subprocess timeout must be positive: {timeout}")
+    proc_env = dict(os.environ if env is None else env)
+    proc_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            env=proc_env,
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return {
+            "returncode": res.returncode,
+            "stdout": res.stdout or "",
+            "stderr": res.stderr or "",
+            "timed_out": False,
+            "error": "",
+        }
+    except subprocess.TimeoutExpired as exc:
+        out_text = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", errors="replace") if exc.stdout else "")
+        err_text = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", errors="replace") if exc.stderr else "")
+        return {
+            "returncode": -1,
+            "stdout": out_text,
+            "stderr": err_text,
+            "timed_out": True,
+            "error": f"command timed out after {timeout}s",
+        }
+    except OSError as exc:
+        return {
+            "returncode": -1,
+            "stdout": "",
+            "stderr": "",
+            "timed_out": False,
+            "error": str(exc),
+        }
+
+
 def sha256_file(path: Path) -> str:
+    if is_reparse_or_symlink(path) or not path.is_file():
+        raise RuntimeError(f"Refusing to hash non-regular or symlink/junction file: {path}")
     h = hashlib.sha256()
     with path.open("rb") as fh:
         while chunk := fh.read(1 << 20):
@@ -87,16 +300,22 @@ def sha256_file(path: Path) -> str:
 
 
 def load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
+    sys.dont_write_bytecode = True
+    if is_reparse_or_symlink(path) or not path.is_file():
+        raise RuntimeError(f"Refusing to load non-regular or symlink/junction module: {path}")
+    resolved = path.resolve()
+    if not _is_strictly_within(resolved, REPO_ROOT.resolve()):
+        raise RuntimeError(f"Refusing to load module outside repository: {resolved}")
+    spec = importlib.util.spec_from_file_location(name, resolved)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load module {name} from {path}")
+        raise RuntimeError(f"cannot load module {name} from {resolved}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
 def module_specs(root: Path) -> list[dict]:
-    """Return the 12 core modules, their public header filters, and public-only include dirs."""
+    """Return the 14 public-header modules (12 core + daScript/Spine), filters, and public-only include dirs."""
     e = root / "engine"
     foundation_inc = [e / "foundation"]
     platform_inc = [e / "platform/core", *foundation_inc]
@@ -273,60 +492,111 @@ def module_specs(root: Path) -> list[dict]:
 
 
 def collect_module_headers(root: Path, spec: dict) -> tuple[list[Path], list[str]]:
+    root_resolved = root.resolve()
     base: Path = spec["dir"]
+    if is_reparse_or_symlink(base) or not base.is_dir():
+        raise RuntimeError(f"Unsafe or missing module directory: {base}")
+    base_resolved = base.resolve()
+    if not _is_same_or_within(base_resolved, root_resolved):
+        raise RuntimeError(f"Module directory escapes repository root: {base_resolved}")
+
     public_headers: list[Path] = []
     private_headers: list[str] = []
-    for path in sorted(base.rglob("*")):
-        if not path.is_file() or path.suffix.lower() not in {".hpp", ".h"}:
-            continue
-        rel_mod = path.relative_to(base)
-        rel_repo = path.relative_to(root).as_posix()
-        if "tests" in rel_mod.parts or "test" in rel_mod.parts or "upstream" in rel_mod.parts:
-            continue
-        if (
-            any(part in spec["exclude_parts"] for part in rel_mod.parts)
-            or path.name in spec["private_files"]
-            or path.suffix.lower() not in spec["suffixes"]
-        ):
-            private_headers.append(rel_repo)
-            continue
-        public_headers.append(path)
+    for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames.sort(key=lambda s: (s.lower(), s))
+        filenames.sort(key=lambda s: (s.lower(), s))
+        for d in dirnames:
+            dpath = cur_dir / d
+            if is_reparse_or_symlink(dpath):
+                raise RuntimeError(f"Refusing to traverse symlink/junction inside module tree: {dpath}")
+        for fname in filenames:
+            path = cur_dir / fname
+            if path.suffix.lower() not in {".hpp", ".h"}:
+                continue
+            if is_reparse_or_symlink(path):
+                raise RuntimeError(f"Refusing symlink/junction header inside module tree: {path}")
+            if not path.is_file():
+                continue
+            path_resolved = path.resolve()
+            if not _is_strictly_within(path_resolved, base_resolved) or not _is_strictly_within(path_resolved, root_resolved):
+                raise RuntimeError(f"Header resolves outside module/repository root: {path} -> {path_resolved}")
+            rel_mod = path.relative_to(base)
+            rel_repo = path.relative_to(root).as_posix()
+            if "tests" in rel_mod.parts or "test" in rel_mod.parts or "upstream" in rel_mod.parts:
+                continue
+            if (
+                any(part in spec["exclude_parts"] for part in rel_mod.parts)
+                or path.name in spec["private_files"]
+                or path.suffix.lower() not in spec["suffixes"]
+            ):
+                private_headers.append(rel_repo)
+                continue
+            public_headers.append(path)
+    public_headers.sort(key=lambda p: p.relative_to(root).as_posix())
+    private_headers.sort()
     return public_headers, private_headers
 
 
 def inspect_transitive_deps(deps: list[str], root: Path) -> list[str]:
-    """Return forbidden STL, vendor, or OS/graphics headers in an MSVC /sourceDependencies list."""
+    """Return sorted, deduplicated forbidden STL, vendor, or OS/graphics headers in /sourceDependencies."""
+    root_resolved = root.resolve()
     leaks: list[str] = []
     for raw in deps:
-        norm = raw.replace("\\", "/")
+        raw_str = str(raw).strip()
+        if not raw_str:
+            continue
+        norm = raw_str.replace("\\", "/").rstrip("/")
         lower = norm.lower()
         base_name = lower.rsplit("/", 1)[-1]
         if base_name in FORBIDDEN_STL_HEADERS:
-            leaks.append(f"STL:{base_name} ({raw})")
+            leaks.append(f"STL:{base_name} ({raw_str})")
             continue
+
+        resolved_path: Path | None = None
+        resolved_lower = ""
+        resolved_base = ""
+        try:
+            cand = Path(raw_str)
+            resolved_path = cand.resolve()
+            resolved_lower = resolved_path.as_posix().lower()
+            resolved_base = resolved_lower.rsplit("/", 1)[-1]
+        except OSError:
+            resolved_path = None
+
+        if resolved_base and resolved_base in FORBIDDEN_STL_HEADERS:
+            leaks.append(f"STL:{resolved_base} ({raw_str})")
+            continue
+
         # Distinguish Nova's own zero-vendor public headers inside engine/modules/dascript/
         # from external/vendor daScript SDK headers (e.g. include/daScript/daScript.h).
         in_own_repo = False
         rel = ""
-        try:
-            resolved = Path(raw).resolve()
-            if resolved.is_relative_to(root):
-                in_own_repo = True
-                rel = resolved.relative_to(root).as_posix().lower()
-        except OSError:
-            pass
+        if resolved_path is not None and _is_same_or_within(resolved_path, root_resolved):
+            in_own_repo = True
+            rel = resolved_path.relative_to(root_resolved).as_posix().lower()
+
         if in_own_repo:
             if rel == "engine/rendering/rhi/backends/null/null_device.hpp":
                 continue
-            if rel.startswith("third_party/") or "/backends/" in rel or "/private/" in rel:
+            rel_base = rel.rsplit("/", 1)[-1]
+            if (
+                rel.startswith("third_party/")
+                or "/backends/" in rel
+                or "/private/" in rel
+                or "/internal/" in rel
+                or "/ui_slot/" in rel
+                or rel_base in PRIVATE_OWN_HEADER_NAMES
+            ):
                 leaks.append(f"PRIVATE_OR_VENDOR_TREE:{rel}")
                 continue
             if rel.startswith("engine/"):
                 continue
-        if FORBIDDEN_VENDOR_OR_OS_RE.search(lower):
-            leaks.append(f"VENDOR_OR_OS:{raw}")
+
+        if FORBIDDEN_VENDOR_OR_OS_RE.search(lower) or (resolved_lower and FORBIDDEN_VENDOR_OR_OS_RE.search(resolved_lower)):
+            leaks.append(f"VENDOR_OR_OS:{raw_str}")
             continue
-    return leaks
+    return sorted(set(leaks))
 
 
 def compile_single_header_msvc(
@@ -339,11 +609,13 @@ def compile_single_header_msvc(
     index: int,
 ) -> dict:
     rel_repo = header.relative_to(root).as_posix()
-    tag = f"{index:03d}_{module_name.replace('/', '_')}_{header.stem}"
-    probe_cpp = work_dir / f"{tag}.cpp"
-    obj_path = work_dir / f"{tag}.obj"
-    dep_json = work_dir / f"{tag}.deps.json"
-    probe_cpp.write_text(f'#include "{header.as_posix()}"\n', encoding="utf-8", newline="\n")
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{index:03d}_{module_name.replace('/', '_')}_{header.stem}")
+    probe_cpp = work_dir / f"{safe_tag}.cpp"
+    obj_path = work_dir / f"{safe_tag}.obj"
+    dep_json = work_dir / f"{safe_tag}.deps.json"
+    header_posix = header.as_posix()
+    if '"' in header_posix or "\n" in header_posix or "\r" in header_posix:
+        raise ValueError(f"Unsafe header path for #include directive: {header_posix!r}")
 
     cmd = [
         cl_exe,
@@ -364,42 +636,60 @@ def compile_single_header_msvc(
         str(dep_json),
         str(probe_cpp),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
     leaks: list[str] = []
     dep_count = 0
-    header_seen = False
-    if res.returncode == 0 and dep_json.is_file():
-        data = json.loads(dep_json.read_text(encoding="utf-8-sig"))
-        includes = data.get("Data", {}).get("Includes", [])
-        dep_count = len(includes)
-        resolved_target = header.resolve()
-        header_seen = any(Path(p).resolve() == resolved_target for p in includes if os.path.exists(p))
-        leaks = inspect_transitive_deps(includes, root)
-        if not header_seen:
-            leaks.append("MISSING_SELF_DEPENDENCY")
-    elif res.returncode == 0:
-        leaks.append("MISSING_SOURCE_DEPENDENCIES_JSON")
+    res = {"returncode": -1, "stdout": "", "stderr": "", "timed_out": False, "error": ""}
+    try:
+        safe_write_text(probe_cpp, f'#include "{header_posix}"\n')
+        res = run_command_safe(cmd, timeout=DEFAULT_SUBPROCESS_TIMEOUT_SEC)
+        if res["timed_out"]:
+            leaks.append("COMPILE_TIMEOUT")
+        elif res["returncode"] == 0 and dep_json.is_file() and not is_reparse_or_symlink(dep_json):
+            try:
+                data = json.loads(dep_json.read_text(encoding="utf-8-sig"))
+                includes = data.get("Data", {}).get("Includes", [])
+                if not isinstance(includes, list):
+                    leaks.append("INVALID_SOURCE_DEPENDENCIES_JSON")
+                    includes = []
+            except (OSError, json.JSONDecodeError):
+                leaks.append("INVALID_SOURCE_DEPENDENCIES_JSON")
+                includes = []
+            dep_count = len(includes)
+            resolved_target = os.path.normcase(str(header.resolve()))
+            header_seen = False
+            for inc_path in includes:
+                try:
+                    if os.path.exists(inc_path) and os.path.normcase(str(Path(inc_path).resolve())) == resolved_target:
+                        header_seen = True
+                        break
+                except OSError:
+                    continue
+            leaks.extend(inspect_transitive_deps(includes, root))
+            if not header_seen:
+                leaks.append("MISSING_SELF_DEPENDENCY")
+        elif res["returncode"] == 0:
+            leaks.append("MISSING_SOURCE_DEPENDENCIES_JSON")
+    finally:
+        probe_cpp.unlink(missing_ok=True)
+        obj_path.unlink(missing_ok=True)
+        dep_json.unlink(missing_ok=True)
 
-    probe_cpp.unlink(missing_ok=True)
-    obj_path.unlink(missing_ok=True)
-    dep_json.unlink(missing_ok=True)
-    ok = res.returncode == 0 and not leaks
+    leaks = sorted(set(leaks))
+    ok = res["returncode"] == 0 and not res["timed_out"] and not leaks
+    combined_out = "\n".join(part for part in (res["error"], res["stdout"], res["stderr"]) if part).strip()
     return {
         "module": module_name,
         "header": rel_repo,
-        "exit_code": res.returncode,
+        "exit_code": res["returncode"],
         "ok": ok,
         "transitive_includes": dep_count,
         "leaks": leaks,
-        "output": (res.stdout + "\n" + res.stderr).strip() if not ok else "",
+        "output": combined_out if not ok else "",
     }
 
 
 def run_pillar1_standalone_headers(root: Path, out: Path, cl_exe: str, jobs: int) -> dict:
-    work_dir = out / "standalone_headers"
-    if work_dir.exists():
-        shutil.rmtree(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = safe_reset_dir(out, "standalone_headers")
 
     tasks: list[tuple[str, Path, list[Path], int]] = []
     module_summary: dict[str, dict] = {}
@@ -411,7 +701,7 @@ def run_pillar1_standalone_headers(root: Path, out: Path, cl_exe: str, jobs: int
             "passed": 0,
             "failed": 0,
             "leaks": 0,
-            "private_excluded": priv,
+            "private_excluded": sorted(priv),
             "failures": [],
         }
         for hdr in pub:
@@ -436,32 +726,57 @@ def run_pillar1_standalone_headers(root: Path, out: Path, cl_exe: str, jobs: int
                 ms["leaks"] += len(rec["leaks"])
                 ms["failures"].append(rec)
 
+    for ms in module_summary.values():
+        ms["failures"].sort(key=lambda r: r["header"])
     results.sort(key=lambda r: (r["module"], r["header"]))
-    # Also verify rhi.hpp under NOVA_SHIPPING=1 excludes null_device.hpp completely.
+
+    # Also verify rhi.hpp under NOVA_SHIPPING=1 excludes null_device.hpp completely and has zero leaks.
     rhi_hdr = root / "engine/rendering/rhi/rhi.hpp"
     ship_probe = work_dir / "rhi_shipping_probe.cpp"
     ship_obj = work_dir / "rhi_shipping_probe.obj"
     ship_dep = work_dir / "rhi_shipping_probe.deps.json"
-    ship_probe.write_text(f'#include "{rhi_hdr.as_posix()}"\n', encoding="utf-8", newline="\n")
-    ship_res = subprocess.run(
-        [
-            cl_exe, "/nologo", "/std:c++20", "/permissive-", "/utf-8", "/W4", "/WX",
-            "/GR-", "/EHs-c-", "/fp:precise", "/Zc:__cplusplus", "/DNOVA_SHIPPING=1",
-            "/c", f"/I{root / 'engine/rendering/rhi'}", f"/I{root / 'engine/foundation'}",
-            f"/Fo{ship_obj}", "/sourceDependencies", str(ship_dep), str(ship_probe),
-        ],
-        capture_output=True, text=True, errors="replace", timeout=120,
-    )
     ship_null_leaked = True
-    if ship_res.returncode == 0 and ship_dep.is_file():
-        ship_incs = json.loads(ship_dep.read_text(encoding="utf-8-sig")).get("Data", {}).get("Includes", [])
-        ship_null_leaked = any("null_device.hpp" in p.replace("\\", "/").lower() for p in ship_incs)
-    ship_probe.unlink(missing_ok=True)
-    ship_obj.unlink(missing_ok=True)
-    ship_dep.unlink(missing_ok=True)
+    ship_header_seen = False
+    ship_leaks: list[str] = []
+    ship_res = {"returncode": -1, "stdout": "", "stderr": "", "timed_out": False, "error": ""}
+    try:
+        safe_write_text(ship_probe, f'#include "{rhi_hdr.as_posix()}"\n')
+        ship_res = run_command_safe(
+            [
+                cl_exe, "/nologo", "/std:c++20", "/permissive-", "/utf-8", "/W4", "/WX",
+                "/GR-", "/EHs-c-", "/fp:precise", "/Zc:__cplusplus", "/DNOVA_SHIPPING=1",
+                "/c", f"/I{root / 'engine/rendering/rhi'}", f"/I{root / 'engine/foundation'}",
+                f"/Fo{ship_obj}", "/sourceDependencies", str(ship_dep), str(ship_probe),
+            ],
+            timeout=DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+        )
+        if ship_res["returncode"] == 0 and not ship_res["timed_out"] and ship_dep.is_file() and not is_reparse_or_symlink(ship_dep):
+            try:
+                ship_incs = json.loads(ship_dep.read_text(encoding="utf-8-sig")).get("Data", {}).get("Includes", [])
+                if isinstance(ship_incs, list):
+                    ship_null_leaked = any("null_device.hpp" in str(p).replace("\\", "/").lower() for p in ship_incs)
+                    rhi_resolved = os.path.normcase(str(rhi_hdr.resolve()))
+                    ship_header_seen = any(
+                        os.path.exists(p) and os.path.normcase(str(Path(p).resolve())) == rhi_resolved
+                        for p in ship_incs
+                    )
+                    ship_leaks = inspect_transitive_deps(ship_incs, root)
+            except (OSError, json.JSONDecodeError):
+                ship_leaks = ["INVALID_SOURCE_DEPENDENCIES_JSON"]
+    finally:
+        ship_probe.unlink(missing_ok=True)
+        ship_obj.unlink(missing_ok=True)
+        ship_dep.unlink(missing_ok=True)
     shipping_rhi_check = {
-        "exit_code": ship_res.returncode,
-        "null_device_excluded": (ship_res.returncode == 0 and not ship_null_leaked),
+        "exit_code": ship_res["returncode"],
+        "null_device_excluded": (
+            ship_res["returncode"] == 0
+            and not ship_res["timed_out"]
+            and not ship_null_leaked
+            and ship_header_seen
+            and not ship_leaks
+        ),
+        "leaks": ship_leaks,
     }
 
     total = len(results)
@@ -485,23 +800,24 @@ def run_pillar1_standalone_headers(root: Path, out: Path, cl_exe: str, jobs: int
 
 
 def dumpbin_dependents(dumpbin_exe: str, binary: Path) -> list[str]:
-    res = subprocess.run(
+    if is_reparse_or_symlink(binary) or not binary.is_file():
+        raise RuntimeError(f"Refusing to run dumpbin on non-regular or symlink/junction binary: {binary}")
+    res = run_command_safe(
         [dumpbin_exe, "/nologo", "/dependents", str(binary)],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=60,
+        timeout=SHORT_SUBPROCESS_TIMEOUT_SEC,
     )
-    if res.returncode != 0:
-        raise RuntimeError(f"dumpbin failed on {binary}: {res.stdout}\n{res.stderr}")
+    if res["returncode"] != 0 or res["timed_out"]:
+        raise RuntimeError(f"dumpbin failed on {binary}: {res['error']}\n{res['stdout']}\n{res['stderr']}")
     return sorted({
         line.strip()
-        for line in res.stdout.splitlines()
+        for line in res["stdout"].splitlines()
         if line[:1].isspace() and line.strip().lower().endswith(".dll")
     })
 
 
 def audit_msvc_map(map_path: Path, extra_forbidden: tuple[str, ...] = ()) -> dict:
+    if is_reparse_or_symlink(map_path) or not map_path.is_file():
+        raise RuntimeError(f"Refusing to read non-regular or symlink/junction map file: {map_path}")
     text = map_path.read_text(encoding="utf-8", errors="replace")
     lower = text.lower()
     archives = sorted({
@@ -509,12 +825,12 @@ def audit_msvc_map(map_path: Path, extra_forbidden: tuple[str, ...] = ()) -> dic
         for m in re.finditer(r"(?:^|\s)([\w.+-]+):\S+\.obj\b", lower)
     })
     forbidden = (*FORBIDDEN_LINK_TOKENS, *extra_forbidden)
-    hits = [
+    hits = sorted({
         f"{tok} in {arc}"
         for arc in archives
         for tok in forbidden
         if tok in arc
-    ]
+    })
     return {
         "map": str(map_path),
         "bytes": len(text),
@@ -526,27 +842,24 @@ def audit_msvc_map(map_path: Path, extra_forbidden: tuple[str, ...] = ()) -> dic
 def run_pillar2_consumers_and_headless(
     root: Path, out: Path, cl_exe: str, dumpbin_exe: str, cmake_exe: str, jobs: int
 ) -> dict:
-    build_dir = out / "msvc_core_build"
-    if build_dir.exists():
-        shutil.rmtree(build_dir)
-    build_dir.mkdir(parents=True, exist_ok=True)
-    logs = out / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
+    build_dir = safe_reset_dir(out, "msvc_core_build")
+    logs = safe_ensure_dir(out, "logs")
 
     def run_step(name: str, cmd: list[str], cwd: Path = root) -> dict:
         t0 = time.monotonic()
-        res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, errors="replace", timeout=300)
-        (logs / f"{name}.log").write_text(
-            f"cmd: {' '.join(cmd)}\nexit: {res.returncode}\n--- stdout ---\n{res.stdout}\n--- stderr ---\n{res.stderr}\n",
-            encoding="utf-8",
-            newline="\n",
+        res = run_command_safe(cmd, cwd=cwd, timeout=BUILD_SUBPROCESS_TIMEOUT_SEC)
+        safe_write_text(
+            logs / f"{name}.log",
+            f"cmd: {' '.join(cmd)}\nexit: {res['returncode']}\ntimed_out: {res['timed_out']}\n"
+            f"error: {res['error']}\n--- stdout ---\n{res['stdout']}\n--- stderr ---\n{res['stderr']}\n",
         )
         return {
             "name": name,
-            "exit_code": res.returncode,
+            "exit_code": res["returncode"],
+            "timed_out": res["timed_out"],
             "seconds": round(time.monotonic() - t0, 3),
-            "stdout_tail": res.stdout.strip().splitlines()[-4:] if res.stdout.strip() else [],
-            "stderr_tail": res.stderr.strip().splitlines()[-4:] if res.stderr.strip() else [],
+            "stdout_tail": res["stdout"].strip().splitlines()[-4:] if res["stdout"].strip() else [],
+            "stderr_tail": res["stderr"].strip().splitlines()[-4:] if res["stderr"].strip() else [],
         }
 
     cfg_cmd = [
@@ -607,8 +920,7 @@ def run_pillar2_consumers_and_headless(
         probe_results[pname] = run_step(f"run_{pname}", [str(ppath)], cwd=build_dir)
 
     # Run official cmake/check_foundation_links.py --platform windows.
-    fl_work = out / "foundation_links_work"
-    fl_work.mkdir(parents=True, exist_ok=True)
+    fl_work = safe_reset_dir(out, "foundation_links_work")
     fl_res = run_step(
         "check_foundation_links",
         [
@@ -623,13 +935,11 @@ def run_pillar2_consumers_and_headless(
     )
 
     # Build and link two independent external minimal consumers (zero STL, /W4 /WX /GR- /EHs-c-).
-    cons_dir = out / "minimal_consumers"
-    if cons_dir.exists():
-        shutil.rmtree(cons_dir)
-    cons_dir.mkdir(parents=True, exist_ok=True)
+    cons_dir = safe_reset_dir(out, "minimal_consumers")
 
     headless_cpp = cons_dir / "minimal_headless_consumer.cpp"
-    headless_cpp.write_text(
+    safe_write_text(
+        headless_cpp,
         '#include "foundation.hpp"\n'
         '#include "host.hpp"\n'
         '#include "kernel.hpp"\n'
@@ -648,12 +958,11 @@ def run_pillar2_consumers_and_headless(
         '    printf("MINIMAL_HEADLESS_CONSUMER %s key=%llu\\n", ok ? "PASS" : "FAIL", static_cast<unsigned long long>(world.Key()));\n'
         '    return ok ? 0 : 1;\n'
         '}\n',
-        encoding="utf-8",
-        newline="\n",
     )
 
     core2d_cpp = cons_dir / "minimal_core2d_consumer.cpp"
-    core2d_cpp.write_text(
+    safe_write_text(
+        core2d_cpp,
         '#include "foundation.hpp"\n'
         '#include "rhi.hpp"\n'
         '#include "core/core.hpp"\n'
@@ -682,14 +991,26 @@ def run_pillar2_consumers_and_headless(
         '    printf("MINIMAL_CORE2D_CONSUMER %s activeBytes=%llu\\n", (ok && zeroLeaks) ? "PASS" : "FAIL", static_cast<unsigned long long>(heap.ActiveBytes()));\n'
         '    return (ok && zeroLeaks) ? 0 : 1;\n'
         '}\n',
-        encoding="utf-8",
-        newline="\n",
     )
 
+    build_dir_resolved = build_dir.resolve()
+
     def find_lib(name: str) -> Path:
-        matches = list(build_dir.rglob(f"{name}.lib"))
+        matches: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(build_dir, topdown=True, followlinks=False):
+            cur = Path(dirpath)
+            dirnames.sort(key=lambda s: (s.lower(), s))
+            for d in list(dirnames):
+                if is_reparse_or_symlink(cur / d):
+                    dirnames.remove(d)
+            for fname in sorted(filenames, key=lambda s: (s.lower(), s)):
+                if fname.lower() == f"{name.lower()}.lib":
+                    cand = cur / fname
+                    if not is_reparse_or_symlink(cand) and _is_strictly_within(cand.resolve(), build_dir_resolved):
+                        matches.append(cand)
         if not matches:
             raise RuntimeError(f"built static library not found: {name}.lib in {build_dir}")
+        matches.sort(key=lambda p: p.as_posix().lower())
         return matches[0]
 
     e = root / "engine"
@@ -802,10 +1123,7 @@ def run_pillar2_consumers_and_headless(
 
 
 def run_pillar3_negative_stl_controls(root: Path, out: Path, cl_exe: str) -> dict:
-    neg_dir = out / "neg_stl_control"
-    if neg_dir.exists():
-        shutil.rmtree(neg_dir)
-    neg_dir.mkdir(parents=True, exist_ok=True)
+    neg_dir = safe_reset_dir(out, "neg_stl_control")
 
     check_docs_mod = load_module("nova_check_docs_core19", root / "scripts/check_docs.py")
     check_fl_mod = load_module("nova_check_fl_core19", root / "cmake/check_foundation_links.py")
@@ -813,55 +1131,56 @@ def run_pillar3_negative_stl_controls(root: Path, out: Path, cl_exe: str) -> dic
     cases: list[dict] = []
 
     def record(name: str, expected_reject: bool, violations: list[str], note: str = ""):
-        rejected = len(violations) > 0
+        sorted_viols = sorted(str(v) for v in violations)
+        rejected = len(sorted_viols) > 0
         ok = (rejected == expected_reject)
         cases.append({
             "case": name,
             "expected_reject": expected_reject,
             "actual_rejected": rejected,
             "ok": ok,
-            "violations": violations,
+            "violations": sorted_viols,
             "note": note,
         })
 
     # 1. Synthetic .hpp containing #include <vector> + std::vector
     syn_hpp = neg_dir / "bad_vector.hpp"
-    syn_hpp.write_text("#pragma once\n#include <vector>\nstruct Bad { std::vector<int> items; };\n", encoding="utf-8")
+    safe_write_text(syn_hpp, "#pragma once\n#include <vector>\nstruct Bad { std::vector<int> items; };\n")
     record("check_docs_synthetic_hpp_vector", True, list(check_docs_mod.cpp_violations("engine/synthetic/bad_vector.hpp", syn_hpp.read_text(encoding="utf-8"))))
 
     # 2. Synthetic .cpp containing #include <string> + std::string + alias
     syn_cpp = neg_dir / "bad_string.cpp"
-    syn_cpp.write_text("#include <string>\nusing AliasStr = std::string;\nAliasStr MakeName() { return {}; }\n", encoding="utf-8")
+    safe_write_text(syn_cpp, "#include <string>\nusing AliasStr = std::string;\nAliasStr MakeName() { return {}; }\n")
     record("check_docs_synthetic_cpp_string", True, list(check_docs_mod.cpp_violations("engine/synthetic/bad_string.cpp", syn_cpp.read_text(encoding="utf-8"))))
 
     # 3. Synthetic .cpp containing using namespace std + std::unique_ptr
     syn_ns = neg_dir / "bad_ns_smartptr.cpp"
-    syn_ns.write_text("#include <memory>\nusing namespace std;\nstd::unique_ptr<int> p;\n", encoding="utf-8")
+    safe_write_text(syn_ns, "#include <memory>\nusing namespace std;\nstd::unique_ptr<int> p;\n")
     record("check_docs_synthetic_ns_unique_ptr", True, list(check_docs_mod.cpp_violations("engine/synthetic/bad_ns_smartptr.cpp", syn_ns.read_text(encoding="utf-8"))))
 
     # 4. Positive control: ADR-0012 allowed language & thread primitives must PASS
     pos_hpp = neg_dir / "good_primitives.hpp"
-    pos_hpp.write_text(
+    safe_write_text(
+        pos_hpp,
         "#pragma once\n#include <atomic>\n#include <cstdint>\n#include <type_traits>\n#include <utility>\n"
         "#include <initializer_list>\n"
         "struct Good { std::atomic<uint32_t> n{0u}; void Set(uint32_t v) { n.store(std::move(v), std::memory_order_release); } };\n"
         "static_assert(std::is_trivially_copyable_v<uint32_t>);\n",
-        encoding="utf-8",
     )
     record("check_docs_positive_adr0012_primitives", False, list(check_docs_mod.cpp_violations("engine/synthetic/good_primitives.hpp", pos_hpp.read_text(encoding="utf-8"))))
 
     # 5. Full check_cpp tree scan: root third_party/<pkg>/ exempted, nested engine/third_party/ rejected, private bridge using std::vector rejected
     tree = neg_dir / "fake_repo"
     (tree / "third_party/FakeVendor/include").mkdir(parents=True)
-    (tree / "third_party/FakeVendor/include/vendor.h").write_text("#pragma once\n#include <vector>\nstruct V { std::vector<int> x; };\n", encoding="utf-8")
+    safe_write_text(tree / "third_party/FakeVendor/include/vendor.h", "#pragma once\n#include <vector>\nstruct V { std::vector<int> x; };\n")
     (tree / "engine/ui/private").mkdir(parents=True)
-    (tree / "engine/ui/private/clean_bridge.cpp").write_text('#include <FakeVendor/include/vendor.h>\nint OkBridge() { return 1; }\n', encoding="utf-8")
+    safe_write_text(tree / "engine/ui/private/clean_bridge.cpp", '#include <FakeVendor/include/vendor.h>\nint OkBridge() { return 1; }\n')
     clean_viols = list(check_docs_mod.check_cpp(tree, {}))
     record("check_docs_tree_vendor_exempt_and_clean_bridge", False, clean_viols)
 
-    (tree / "engine/ui/private/leaky_bridge.cpp").write_text('#include <FakeVendor/include/vendor.h>\nstd::string BadLocal() { return {}; }\n', encoding="utf-8")
+    safe_write_text(tree / "engine/ui/private/leaky_bridge.cpp", '#include <FakeVendor/include/vendor.h>\nstd::string BadLocal() { return {}; }\n')
     (tree / "engine/third_party/sneaky").mkdir(parents=True)
-    (tree / "engine/third_party/sneaky/bypass.hpp").write_text("#pragma once\n#include <vector>\n", encoding="utf-8")
+    safe_write_text(tree / "engine/third_party/sneaky/bypass.hpp", "#pragma once\n#include <vector>\n")
     dirty_viols = list(check_docs_mod.check_cpp(tree, {}))
     both_caught = any("leaky_bridge.cpp" in v for v in dirty_viols) and any("engine/third_party/sneaky/bypass.hpp" in v for v in dirty_viols)
     record("check_docs_tree_leaky_bridge_and_nested_third_party", True, dirty_viols if both_caught else [], note="both leaky private bridge and nested third_party bypass must be caught")
@@ -873,28 +1192,31 @@ def run_pillar3_negative_stl_controls(root: Path, out: Path, cl_exe: str) -> dic
     record("check_foundation_links_self_test", False, fl_errs, note="; ".join(fl_notes))
 
     # 7. Compiler-level MSVC /sourceDependencies negative controls (STL <vector> and OS <windows.h>)
-    comp_neg = neg_dir / "compiler_neg"
-    comp_neg.mkdir(parents=True, exist_ok=True)
+    comp_neg = safe_reset_dir(neg_dir, "compiler_neg")
     for label, code in (
         ("msvc_deps_reject_stl_vector", "#pragma once\n#include <vector>\nstruct BadVec { int x; };\n"),
         ("msvc_deps_reject_os_windows_h", "#pragma once\n#include <windows.h>\nstruct BadWin { int x; };\n"),
     ):
         hdr = comp_neg / f"{label}.hpp"
-        hdr.write_text(code, encoding="utf-8")
         probe = comp_neg / f"{label}.cpp"
-        probe.write_text(f'#include "{hdr.as_posix()}"\n', encoding="utf-8")
         obj = comp_neg / f"{label}.obj"
         dep = comp_neg / f"{label}.deps.json"
+        safe_write_text(hdr, code)
+        safe_write_text(probe, f'#include "{hdr.as_posix()}"\n')
         # Note: omit /WX on windows.h/STL synthetic negative control so the compiler completes and emits /sourceDependencies
-        res = subprocess.run(
+        res = run_command_safe(
             [cl_exe, "/nologo", "/std:c++20", "/c", f"/Fo{obj}", "/sourceDependencies", str(dep), str(probe)],
-            capture_output=True, text=True, errors="replace", timeout=60,
+            timeout=SHORT_SUBPROCESS_TIMEOUT_SEC,
         )
-        leaks = []
-        if res.returncode == 0 and dep.is_file():
-            includes = json.loads(dep.read_text(encoding="utf-8-sig")).get("Data", {}).get("Includes", [])
-            leaks = inspect_transitive_deps(includes, root)
-        record(label, True, leaks[:5], note=f"cl_exit={res.returncode}, leak_count={len(leaks)}")
+        leaks: list[str] = []
+        if res["returncode"] == 0 and not res["timed_out"] and dep.is_file() and not is_reparse_or_symlink(dep):
+            try:
+                includes = json.loads(dep.read_text(encoding="utf-8-sig")).get("Data", {}).get("Includes", [])
+                if isinstance(includes, list):
+                    leaks = inspect_transitive_deps(includes, root)
+            except (OSError, json.JSONDecodeError):
+                leaks = []
+        record(label, True, leaks[:5], note=f"cl_exit={res['returncode']}, leak_count={len(leaks)}")
 
     all_ok = all(c["ok"] for c in cases)
     return {
@@ -907,11 +1229,32 @@ def run_pillar3_negative_stl_controls(root: Path, out: Path, cl_exe: str) -> dic
 
 def run_pillar4_bridge_and_provenance_audit(root: Path) -> dict:
     """Audit own targets vs private bridges vs third-party provenance files."""
+    root_resolved = root.resolve()
     checks: list[dict] = []
 
-    def check_pattern(label: str, rel_path: str, pattern: str):
+    def read_repo_text(rel_path: str) -> str:
         p = root / rel_path
-        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+        if is_reparse_or_symlink(p) or not p.is_file():
+            return ""
+        try:
+            if not _is_strictly_within(p.resolve(), root_resolved):
+                return ""
+            return p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def read_repo_json(rel_path: str) -> dict:
+        raw = read_repo_text(rel_path)
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def check_pattern(label: str, rel_path: str, pattern: str):
+        text = read_repo_text(rel_path)
         ok = bool(re.search(pattern, text, re.S))
         checks.append({"check": label, "file": rel_path, "ok": ok})
 
@@ -929,18 +1272,15 @@ def run_pillar4_bridge_and_provenance_audit(root: Path) -> dict:
                   r"target_link_libraries\s*\(\s*nova_rhi_d3d12\s+PUBLIC\s+nova_rhi\s+PRIVATE\s+d3d12\s+dxgi\s+user32")
 
     # Verify third-party provenance ledgers exist and parse.
-    notices = root / "THIRD_PARTY_NOTICES.md"
-    sources_json = root / "engine/foundation/upstream/sources.json"
-    lock_json = root / "probes/common/baseline.lock.json"
-    notices_text = notices.read_text(encoding="utf-8") if notices.is_file() else ""
+    notices_text = read_repo_text("THIRD_PARTY_NOTICES.md")
     for vendor in ("Godot Engine", "PCG32", "daScript", "RmlUi", "Vulkan Memory Allocator", "Slang", "PixiJS", "Spine Runtimes"):
         checks.append({
             "check": f"THIRD_PARTY_NOTICES traces {vendor}",
             "file": "THIRD_PARTY_NOTICES.md",
             "ok": vendor in notices_text,
         })
-    sdata = json.loads(sources_json.read_text(encoding="utf-8"))
-    ldata = json.loads(lock_json.read_text(encoding="utf-8"))
+    sdata = read_repo_json("engine/foundation/upstream/sources.json")
+    ldata = read_repo_json("probes/common/baseline.lock.json")
     checks.append({
         "check": "Godot commit pinned in engine/foundation/upstream/sources.json",
         "file": "engine/foundation/upstream/sources.json",
@@ -970,10 +1310,15 @@ def main(argv=None) -> int:
     parser.add_argument("--skip-build", action="store_true", help="Skip Pillar 2 CMake build & minimal consumer link")
     args = parser.parse_args(argv)
 
-    out = args.output.resolve()
-    if out.is_relative_to(REPO_ROOT):
-        parser.error(f"Output directory must be outside the repository: {out}")
+    if args.jobs < 1:
+        parser.error(f"--jobs must be >= 1, got {args.jobs}")
+    try:
+        out = validate_output_dir(args.output, REPO_ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
+    if is_reparse_or_symlink(out):
+        parser.error(f"Output directory resolved to symlink or junction: {out}")
 
     cl_exe = shutil.which("cl")
     dumpbin_exe = shutil.which("dumpbin")
@@ -986,8 +1331,9 @@ def main(argv=None) -> int:
         print("ERROR: cmake / ninja not found in PATH.", file=sys.stderr)
         return 2
 
-    cl_ver = subprocess.run([cl_exe], capture_output=True, text=True, errors="replace")
-    cl_banner = (cl_ver.stderr or cl_ver.stdout).splitlines()[0].strip() if (cl_ver.stderr or cl_ver.stdout) else "unknown"
+    cl_ver = run_command_safe([cl_exe], timeout=PROBE_VERSION_TIMEOUT_SEC)
+    banner_src = cl_ver["stderr"] or cl_ver["stdout"]
+    cl_banner = banner_src.splitlines()[0].strip() if banner_src else "unknown"
     print(f"MSVC: {cl_banner}", flush=True)
 
     print("[1/4] Compiling all public headers standalone under MSVC /W4 /WX /GR- /EHs-c- + /sourceDependencies...", flush=True)
@@ -1016,7 +1362,12 @@ def main(argv=None) -> int:
     p4 = run_pillar4_bridge_and_provenance_audit(REPO_ROOT)
     print(f"  Pillar 4: {p4['status']} ({p4['checks_passed']}/{p4['checks_total']} checks)", flush=True)
 
-    overall = all(x.get("status") in ("PASS", "SKIPPED") for x in (p1, p2, p3, p4)) and (p1["status"] == "PASS")
+    overall = (
+        p1.get("status") == "PASS"
+        and p3.get("status") == "PASS"
+        and p4.get("status") == "PASS"
+        and (p2.get("status") == "SKIPPED" if args.skip_build else p2.get("status") == "PASS")
+    )
     summary = {
         "result": "PASS" if overall else "FAIL",
         "compiler_banner": cl_banner,
@@ -1027,7 +1378,7 @@ def main(argv=None) -> int:
         "pillar4_bridge_and_provenance": p4,
     }
     summary_path = out / "core19_header_isolation_summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    safe_write_text(summary_path, json.dumps(summary, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
     print("----", flush=True)
     print(f"Summary: {summary_path}", flush=True)
     print(f"RESULT {summary['result']}", flush=True)
