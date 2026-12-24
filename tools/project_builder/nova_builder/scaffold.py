@@ -601,6 +601,8 @@ def _render_en_csv(project_name: str) -> str:
         "hud.toast.welcome,Ready,,Initial toast notification\n"
         "hud.toast.burst,Spark burst!,,Burst triggered toast\n"
         'hud.toast.theme_switched,"Theme: {theme}",theme:string,Theme switched toast\n'
+        'hud.toast.locale_switched,"Locale: {locale}",locale:string,Locale switched toast\n'
+        'hud.toast.burst_summary,"Wave {wave} - Score {score} ({count, plural, one {# burst} other {# bursts}})",wave:number;score:number;count:number,Burst summary toast\n'
     )
 
 
@@ -619,6 +621,8 @@ def _render_zh_cn_csv(project_name: str) -> str:
         "hud.toast.welcome,就绪,,初始提示条\n"
         "hud.toast.burst,火花爆发!,,触发特效提示\n"
         'hud.toast.theme_switched,"主题: {theme}",theme:string,主题切换提示\n'
+        'hud.toast.locale_switched,"语言: {locale}",locale:string,语言切换提示\n'
+        'hud.toast.burst_summary,"波次 {wave} - 得分 {score} ({count, plural, other {# 次爆发}})",wave:number;score:number;count:number,爆发摘要提示\n'
     )
 
 

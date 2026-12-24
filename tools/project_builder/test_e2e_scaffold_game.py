@@ -1,4 +1,4 @@
-"""Wave 3-5 End-to-End Developer Journey Harness for external `starter-2d` & plugin projects.
+"""Wave 3-8 End-to-End Developer Journey Harness for external `starter-2d` & plugin projects.
 
 Exercises the complete NovaEngine developer workflow strictly outside the repo (ADR-0022):
   1. `nova_build.py init <tmp>/my_game --name my_game --template starter-2d --json`
@@ -11,6 +11,9 @@ Exercises the complete NovaEngine developer workflow strictly outside the repo (
   7. `nova_build.py sdk pack --out <tmp>/sdk` -> `sdk verify` -> `sdk upgrade-check --project <tmp>/my_game`
   8. Wave 4-5: `nova_build.py vfx-init` (all 4 Schema-2 presets) -> `vfx-preflight` -> `check` -> `export --target web`
      + `nova_build.py plugin-init` (external C99 native plugin manifest & symbol check + ADR-0022 guard)
+  9. Wave 6-8: Full Waves 1-7 integration pipeline adding `i18n audit/pseudo/export-pack/import-pack`,
+     `nova_qa.py preflight` (`localeAudit` + `vfxPreflight` + `projectCheck`), and incremental `ui/themes.json`
+     + VFX watch validation on one external game.
 """
 from __future__ import annotations
 
@@ -29,12 +32,14 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+QA_CLI = REPO_ROOT / "tools" / "qa_cli" / "nova_qa.py"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import nova_build
 from nova_builder.crypto import sha256_hex
 from nova_builder.dev_watch import DevWatchSession
+from nova_builder.locale_graph import extract_placeholders, parse_locale_csv
 from nova_builder.plugin_scaffold import VFX_PRESETS
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -616,6 +621,434 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             self.assertEqual(err_in_v_obj["code"], "inside_engine_repo")
             self.assertIn("ADR-0022", err_in_v_obj["message"])
             self.assertFalse(inside_vfx.exists())
+
+    def test_waves_1_to_7_full_external_game_pipeline(self) -> None:
+        """Wave 8 full Waves 1-7 end-to-end external game & tooling integration journey (ADR-0022)."""
+        with tempfile.TemporaryDirectory(prefix="nova-e2e-w1-w7-") as tmp:
+            tmp_root = Path(tmp).resolve()
+            self.assertFalse(
+                tmp_root.is_relative_to(REPO_ROOT.resolve()),
+                "Temp workspace must stay strictly outside NovaEngine repo (ADR-0022)",
+            )
+            game_dir = tmp_root / "nova_quest"
+            plugin_dir = tmp_root / "nova_quest_plugin"
+            pseudo_csv_path = tmp_root / "pseudo_en.csv"
+            pack_path = tmp_root / "zh_cn_pack.json"
+            qa_preflight_out = tmp_root / "qa_preflight"
+            dist_web = tmp_root / "dist_web"
+            sdk_dir = tmp_root / "sdk"
+
+            # ---- 1. init --template starter-2d (outside repo) ----
+            rc, out, err = _run_cli([
+                "init", str(game_dir), "--name", "nova_quest", "--template", "starter-2d", "--json",
+            ])
+            self.assertEqual(rc, 0, f"init failed: {err}")
+            init_res = json.loads(out)
+            self.assertTrue(init_res["ok"])
+            self.assertEqual(init_res["gameId"], "nova_quest")
+            self.assertEqual(init_res["template"], "starter-2d")
+
+            cfg_path = game_dir / "nova.project.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["ui"], {"defaultTheme": "nova-dark"})
+            self.assertEqual(cfg["runtime"], {"workerThreads": "auto"})
+
+            # ---- 2. vfx-init preset into game + vfx-preflight --json ----
+            preset_rel = "vfx/burst_sparks.effect.json"
+            preset_path = game_dir / preset_rel
+            with patch("nova_builder.plugin_scaffold._resolve_optional_vfx_cli", return_value=None):
+                rc_vi, out_vi, err_vi = _run_cli([
+                    "vfx-init", str(preset_path), "--preset", "burst_sparks", "--json",
+                ])
+            self.assertEqual(rc_vi, 0, f"vfx-init failed: {err_vi}")
+            vi_res = json.loads(out_vi)
+            self.assertTrue(vi_res["ok"])
+            self.assertEqual(vi_res["preset"], "burst_sparks")
+            self.assertEqual(vi_res["schema"], 2)
+            self.assertTrue(preset_path.is_file())
+
+            if preset_rel not in cfg["requiredProjectFiles"]:
+                cfg["requiredProjectFiles"].append(preset_rel)
+                cfg_path.write_text(
+                    json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                rc_vpf, out_vpf, err_vpf = _run_cli([
+                    "vfx-preflight", "--project", str(game_dir), "--json",
+                ])
+            self.assertEqual(rc_vpf, 0, f"vfx-preflight failed: {out_vpf}\n{err_vpf}")
+            vpf_res = json.loads(out_vpf)
+            self.assertTrue(vpf_res["ok"], vpf_res)
+            self.assertEqual(vpf_res["effectCount"], 2)
+            self.assertEqual(vpf_res["passedCount"], 2)
+            self.assertEqual(vpf_res["failedCount"], 0)
+            self.assertEqual(vpf_res["errorCount"], 0)
+            vpf_paths = {eff["path"] for eff in vpf_res["effects"]}
+            self.assertEqual(vpf_paths, {"vfx/spark_burst.effect.json", preset_rel})
+
+            # ---- 3. plugin-init external C99 plugin alongside game ----
+            rc_plug, out_plug, err_plug = _run_cli([
+                "plugin-init", str(plugin_dir), "--name", "quest_combat_ext", "--json",
+            ])
+            self.assertEqual(rc_plug, 0, f"plugin-init failed: {err_plug}")
+            plug_res = json.loads(out_plug)
+            self.assertTrue(plug_res["ok"])
+            self.assertEqual(plug_res["pluginId"], "quest_combat_ext")
+            self.assertEqual(plug_res["entrySymbol"], "nova_extension_get_entry")
+            self.assertEqual(plug_res["contractSymbol"], "nova_extension_get_contract")
+            plug_manifest = json.loads((plugin_dir / "plugin.manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(plug_manifest["build"]["standard"], "c99")
+            self.assertEqual(plug_manifest["build"]["stl"], "forbidden")
+            self.assertTrue((plugin_dir / "src/plugin_main.c").is_file())
+            self.assertTrue((plugin_dir / "CMakeLists.txt").is_file())
+
+            # ---- 4. i18n audit -> pseudo -> export-pack -> modify -> import-pack round-trip ----
+            rc_aud, out_aud, err_aud = _run_cli([
+                "i18n", "audit", "--project", str(game_dir), "--json",
+            ])
+            self.assertEqual(rc_aud, 0, f"i18n audit failed: {out_aud}\n{err_aud}")
+            aud_res = json.loads(out_aud)
+            self.assertTrue(aud_res["ok"], aud_res)
+            self.assertEqual(aud_res["baseLocale"], "en")
+            self.assertEqual(aud_res["errorCount"], 0)
+            self.assertEqual(aud_res["placeholderIssues"], [])
+            self.assertEqual(aud_res["missingReferencedKeyCount"], 0)
+            self.assertGreaterEqual(aud_res["baseKeyCount"], 14)
+            for tag in ("en", "zh-CN"):
+                self.assertIn(tag, aud_res["locales"])
+                self.assertEqual(aud_res["locales"][tag]["coverageRate"], 1.0)
+                self.assertEqual(aud_res["locales"][tag]["untranslatedKeys"], [])
+                self.assertEqual(aud_res["locales"][tag]["missingKeys"], [])
+                self.assertEqual(aud_res["locales"][tag]["emptyKeys"], [])
+
+            rc_ps, out_ps, err_ps = _run_cli([
+                "i18n", "pseudo",
+                "--project", str(game_dir),
+                "--out", str(pseudo_csv_path),
+                "--json",
+            ])
+            self.assertEqual(rc_ps, 0, f"i18n pseudo failed: {err_ps}")
+            ps_res = json.loads(out_ps)
+            self.assertTrue(ps_res["ok"])
+            self.assertEqual(ps_res["sourceLocale"], "en")
+            self.assertEqual(ps_res["entryCount"], aud_res["baseKeyCount"])
+            self.assertTrue(pseudo_csv_path.is_file())
+
+            en_entries = parse_locale_csv(game_dir / "locales/en.csv")
+            pseudo_entries = parse_locale_csv(pseudo_csv_path)
+            self.assertEqual(list(pseudo_entries.keys()), list(en_entries.keys()))
+            placeholder_keys_checked = 0
+            for key, en_entry in en_entries.items():
+                pseudo_text = pseudo_entries[key]["text"]
+                self.assertTrue(
+                    pseudo_text.startswith("[") and pseudo_text.endswith("]"),
+                    f"Pseudo text for {key!r} should be bracketed: {pseudo_text!r}",
+                )
+                en_ph = extract_placeholders(en_entry["text"])
+                pseudo_ph = extract_placeholders(pseudo_text)
+                self.assertEqual(
+                    pseudo_ph,
+                    en_ph,
+                    f"Pseudo-locale altered placeholders for {key!r}: {pseudo_text!r}",
+                )
+                if en_ph:
+                    placeholder_keys_checked += 1
+            self.assertGreaterEqual(placeholder_keys_checked, 6)
+            self.assertIn("{level}", pseudo_entries["hud.level"]["text"])
+            self.assertIn("{wave}", pseudo_entries["hud.toast.burst_summary"]["text"])
+            self.assertIn("{score}", pseudo_entries["hud.toast.burst_summary"]["text"])
+            self.assertIn("{count, plural,", pseudo_entries["hud.toast.burst_summary"]["text"])
+
+            rc_ep, out_ep, err_ep = _run_cli([
+                "i18n", "export-pack",
+                "--project", str(game_dir),
+                "--locale", "zh-CN",
+                "--out", str(pack_path),
+                "--json",
+            ])
+            self.assertEqual(rc_ep, 0, f"i18n export-pack failed: {err_ep}")
+            ep_res = json.loads(out_ep)
+            self.assertTrue(ep_res["ok"])
+            self.assertEqual(ep_res["baseLocale"], "en")
+            self.assertEqual(ep_res["targetLocale"], "zh-CN")
+            self.assertEqual(ep_res["entryCount"], aud_res["baseKeyCount"])
+            self.assertEqual(ep_res["untranslatedCount"], 0)
+            self.assertTrue(pack_path.is_file())
+
+            # Modify two translations in the exported pack (one plain, one with {placeholder}).
+            pack_doc = json.loads(pack_path.read_text(encoding="utf-8"))
+            updated_targets = {
+                "hud.btn.action": "脉冲爆发",
+                "hud.toast.theme_switched": "当前主题: {theme}",
+            }
+            for item in pack_doc["entries"]:
+                if item["key"] in updated_targets:
+                    item["translation"] = updated_targets[item["key"]]
+            pack_path.write_text(
+                json.dumps(pack_doc, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            rc_ip, out_ip, err_ip = _run_cli([
+                "i18n", "import-pack",
+                "--project", str(game_dir),
+                "--pack", str(pack_path),
+                "--json",
+            ])
+            self.assertEqual(rc_ip, 0, f"i18n import-pack failed: {out_ip}\n{err_ip}")
+            ip_res = json.loads(out_ip)
+            self.assertTrue(ip_res["ok"], ip_res)
+            self.assertTrue(ip_res["written"])
+            self.assertEqual(ip_res["targetLocale"], "zh-CN")
+            self.assertEqual(ip_res["unresolvedConflictCount"], 0)
+            self.assertEqual(ip_res["conflicts"], [])
+            self.assertEqual(ip_res["placeholderIssues"], [])
+            self.assertEqual(sorted(ip_res["updatedKeys"]), sorted(updated_targets.keys()))
+
+            zh_entries_after = parse_locale_csv(game_dir / "locales/zh-CN.csv")
+            for k, expected_val in updated_targets.items():
+                self.assertEqual(zh_entries_after[k]["text"], expected_val)
+
+            rc_aud2, out_aud2, err_aud2 = _run_cli([
+                "i18n", "audit", "--project", str(game_dir), "--json",
+            ])
+            self.assertEqual(rc_aud2, 0, f"post-import i18n audit failed: {out_aud2}\n{err_aud2}")
+            aud2_res = json.loads(out_aud2)
+            self.assertTrue(aud2_res["ok"])
+            self.assertEqual(aud2_res["errorCount"], 0)
+            self.assertEqual(aud2_res["locales"]["zh-CN"]["coverageRate"], 1.0)
+
+            # ---- 5. nova_build.py check --json + nova_qa.py preflight ----
+            rc_chk, out_chk, err_chk = _run_cli(["check", "--project", str(game_dir), "--json"])
+            self.assertEqual(rc_chk, 0, f"check failed: {out_chk}\n{err_chk}")
+            chk_res = json.loads(out_chk)
+            self.assertTrue(chk_res["ok"], chk_res["diagnostics"])
+            self.assertEqual(chk_res["errorCount"], 0)
+            self.assertEqual(chk_res["warningCount"], 0)
+            for cat in ("manifest", "paths", "script", "locales", "vfx"):
+                self.assertTrue(chk_res["checks"][cat]["ok"], f"Category {cat} failed")
+
+            qa_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            qa_env.pop("NOVA_VFX_COOK_CLI", None)
+            qa_proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(QA_CLI), "preflight",
+                    "--project", str(game_dir),
+                    "--out", str(qa_preflight_out),
+                ],
+                cwd=str(REPO_ROOT),
+                env=qa_env,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            self.assertEqual(
+                qa_proc.returncode,
+                0,
+                f"nova_qa.py preflight failed (rc={qa_proc.returncode}):\n{qa_proc.stdout}\n{qa_proc.stderr}",
+            )
+            qa_res = json.loads(qa_proc.stdout)
+            self.assertTrue(qa_res["ok"], qa_res)
+            self.assertEqual(qa_res["failedStages"], [])
+            self.assertEqual(qa_res["errorCount"], 0)
+            self.assertTrue(qa_res["checks"]["projectCheck"]["ok"])
+            self.assertEqual(qa_res["checks"]["projectCheck"]["warningCount"], 0)
+            self.assertTrue(qa_res["checks"]["vfxPreflight"]["ok"])
+            self.assertEqual(qa_res["checks"]["vfxPreflight"]["errorCount"], 0)
+            self.assertEqual(qa_res["checks"]["vfxPreflight"]["effectCount"], 2)
+            self.assertEqual(qa_res["checks"]["vfxPreflight"]["passedCount"], 2)
+            self.assertTrue(qa_res["localeAudit"]["ok"])
+            self.assertTrue(qa_res["localeAudit"]["audited"])
+            self.assertEqual(qa_res["localeAudit"]["placeholderErrorCount"], 0)
+            self.assertEqual(qa_res["localeAudit"]["missingKeyWarningCount"], 0)
+            self.assertEqual(qa_res["localeAudit"]["warningCount"], 0)
+            self.assertEqual(qa_res["localeAudit"]["locales"]["en"]["coverageRate"], 1.0)
+            self.assertEqual(qa_res["localeAudit"]["locales"]["zh-CN"]["coverageRate"], 1.0)
+            self.assertTrue((qa_preflight_out / "preflight_report.json").is_file())
+
+            # ---- 6. dev --once --json + incremental ui/themes.json & VFX mutations ----
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                rc_dev, out_dev, err_dev = _run_cli([
+                    "dev", "--project", str(game_dir), "--once", "--json",
+                ])
+            self.assertEqual(rc_dev, 0, f"dev --once failed: {out_dev}\n{err_dev}")
+            dev_once = json.loads(out_dev.strip())
+            self.assertEqual(dev_once["event"], "initial_check")
+            self.assertTrue(dev_once["ok"], dev_once["diagnostics"])
+            self.assertTrue(dev_once["uiThemes"]["present"])
+            self.assertTrue(dev_once["uiThemes"]["ok"])
+            self.assertEqual(dev_once["uiThemes"]["defaultTheme"], "nova-dark")
+            self.assertTrue(dev_once["vfxPreflight"]["ok"])
+            self.assertEqual(dev_once["vfxPreflight"]["effectCount"], 2)
+
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                session = DevWatchSession(game_dir)
+                ev0 = session.step()
+                assert ev0 is not None
+                self.assertTrue(ev0["ok"])
+
+                # 6a. Incremental valid + invalid + restored ui/themes.json mutation.
+                themes_path = game_dir / "ui/themes.json"
+                orig_themes_txt = themes_path.read_text(encoding="utf-8")
+                tweaked_themes = json.loads(orig_themes_txt)
+                for theme_obj in tweaked_themes["themes"]:
+                    if theme_obj["id"] == "nova-dark":
+                        for tok in theme_obj["tokens"]:
+                            if tok["name"] == "color.accent":
+                                tok["value"] = "#38BDF8FF"
+                themes_path.write_text(
+                    json.dumps(tweaked_themes, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ev_ui_ok = session.step()
+                assert ev_ui_ok is not None
+                self.assertTrue(ev_ui_ok["ok"], ev_ui_ok["diagnostics"])
+                self.assertTrue(ev_ui_ok["incremental"])
+                self.assertEqual(ev_ui_ok["validatedDomains"], ["ui"])
+                self.assertTrue(ev_ui_ok["uiThemes"]["ok"])
+
+                broken_themes = json.loads(orig_themes_txt)
+                broken_themes["themes"][0]["tokens"][0]["value"] = "NOT_HEX"
+                themes_path.write_text(
+                    json.dumps(broken_themes, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ev_ui_bad = session.step()
+                assert ev_ui_bad is not None
+                self.assertFalse(ev_ui_bad["ok"])
+                self.assertTrue(ev_ui_bad["incremental"])
+                self.assertEqual(ev_ui_bad["validatedDomains"], ["ui"])
+                self.assertFalse(ev_ui_bad["uiThemes"]["ok"])
+                self.assertFalse(ev_ui_bad["checks"]["ui"]["ok"])
+
+                themes_path.write_text(orig_themes_txt, encoding="utf-8", newline="\n")
+                ev_ui_fixed = session.step()
+                assert ev_ui_fixed is not None
+                self.assertTrue(ev_ui_fixed["ok"], ev_ui_fixed["diagnostics"])
+                self.assertEqual(ev_ui_fixed["validatedDomains"], ["ui"])
+                self.assertTrue(ev_ui_fixed["uiThemes"]["ok"])
+
+                # 6b. Incremental valid + cyclic + restored VFX preset mutation.
+                orig_preset_txt = preset_path.read_text(encoding="utf-8")
+                tweaked_vfx = json.loads(orig_preset_txt)
+                tweaked_vfx["emitters"][0]["maxParticles"] += 8
+                preset_path.write_text(
+                    json.dumps(tweaked_vfx, indent=2) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ev_vfx_ok = session.step()
+                assert ev_vfx_ok is not None
+                self.assertTrue(ev_vfx_ok["ok"], ev_vfx_ok["diagnostics"])
+                self.assertTrue(ev_vfx_ok["incremental"])
+                self.assertEqual(ev_vfx_ok["validatedDomains"], ["vfx"])
+                self.assertIn(preset_rel, ev_vfx_ok["vfxPreflight"]["targeted"])
+
+                cyclic_vfx = json.loads(orig_preset_txt)
+                cyclic_vfx["emitters"][0].pop("bursts", None)
+                cyclic_vfx["emitters"][0]["onDeath"] = {
+                    "source": cyclic_vfx["emitters"][1]["emitterId"],
+                    "count": 1,
+                }
+                preset_path.write_text(
+                    json.dumps(cyclic_vfx, indent=2) + "\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ev_vfx_bad = session.step()
+                assert ev_vfx_bad is not None
+                self.assertFalse(ev_vfx_bad["ok"])
+                self.assertTrue(ev_vfx_bad["incremental"])
+                self.assertEqual(ev_vfx_bad["validatedDomains"], ["vfx"])
+                self.assertGreaterEqual(ev_vfx_bad["vfxPreflight"]["cycleCount"], 1)
+                self.assertTrue(
+                    any(d["code"] == "dependency_cycle" for d in ev_vfx_bad["diagnostics"]),
+                    ev_vfx_bad["diagnostics"],
+                )
+
+                preset_path.write_text(orig_preset_txt, encoding="utf-8", newline="\n")
+                ev_vfx_fixed = session.step()
+                assert ev_vfx_fixed is not None
+                self.assertTrue(ev_vfx_fixed["ok"], ev_vfx_fixed["diagnostics"])
+                self.assertEqual(ev_vfx_fixed["validatedDomains"], ["vfx"])
+                self.assertEqual(ev_vfx_fixed["vfxPreflight"]["cycleCount"], 0)
+
+            # ---- 7. export --target web + validate + sdk pack/verify/upgrade-check ----
+            rc_exp, out_exp, err_exp = _run_cli([
+                "export",
+                "--project", str(game_dir),
+                "--target", "web",
+                "--profile", "release-2d-web-source",
+                "--out", str(dist_web),
+            ])
+            self.assertEqual(rc_exp, 0, f"export failed: {err_exp}")
+            exp_res = json.loads(out_exp)
+            self.assertTrue(exp_res["ok"])
+            self.assertEqual(exp_res["stagesCompleted"], 9)
+
+            manifest_path = dist_web / "build-manifest.json"
+            rc_val, out_val, err_val = _run_cli(["validate", "--manifest", str(manifest_path)])
+            self.assertEqual(rc_val, 0, f"validate failed: {out_val}\n{err_val}")
+            self.assertTrue(json.loads(out_val)["ok"])
+
+            # Verify round-tripped zh-CN CSV, ui/themes.json, and both VFX effects landed in Web export.
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            by_art_path = {a["path"]: a for a in manifest["artifacts"]}
+            for rel_asset in (
+                "locales/zh-CN.csv",
+                "ui/themes.json",
+                "vfx/spark_burst.effect.json",
+                preset_rel,
+            ):
+                cooked_path = dist_web / "content" / rel_asset
+                self.assertTrue(cooked_path.is_file(), f"Missing exported asset {rel_asset}")
+                art_key = f"content/{rel_asset}"
+                self.assertIn(art_key, by_art_path)
+                self.assertEqual(
+                    by_art_path[art_key]["sha256"],
+                    sha256_hex((game_dir / rel_asset).read_bytes()),
+                )
+            exported_zh = parse_locale_csv(dist_web / "content/locales/zh-CN.csv")
+            for k, expected_val in updated_targets.items():
+                self.assertEqual(exported_zh[k]["text"], expected_val)
+
+            rc_pack, out_pack, err_pack = _run_cli([
+                "sdk", "pack",
+                "--out", str(sdk_dir),
+                "--sdk-version", "0.1.0",
+                "--channel", "stable",
+            ])
+            self.assertEqual(rc_pack, 0, f"sdk pack failed: {err_pack}")
+            pack_res = json.loads(out_pack)
+            self.assertTrue(pack_res["ok"])
+            sdk_manifest_path = Path(pack_res["manifestPath"])
+            self.assertTrue(sdk_manifest_path.is_file())
+
+            rc_ver, out_ver, err_ver = _run_cli([
+                "sdk", "verify", "--sdk-manifest", str(sdk_manifest_path),
+            ])
+            self.assertEqual(rc_ver, 0, f"sdk verify failed: {out_ver}\n{err_ver}")
+            ver_res = json.loads(out_ver)
+            self.assertTrue(ver_res["ok"], ver_res["errors"])
+
+            rc_up, out_up, err_up = _run_cli([
+                "sdk", "upgrade-check",
+                "--sdk-manifest", str(sdk_manifest_path),
+                "--project", str(game_dir),
+            ])
+            self.assertEqual(rc_up, 0, f"sdk upgrade-check failed: {out_up}\n{err_up}")
+            up_res = json.loads(out_up)
+            self.assertEqual(up_res["classification"], "Compatible")
 
 
 if __name__ == "__main__":
