@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,8 +33,30 @@ class CookError(ValueError):
         super().__init__(json.dumps(self.diagnostic, ensure_ascii=False, sort_keys=True))
 
 
+def _normalize_json(value):
+    """Canonicalize -0.0 to +0.0 recursively while preserving bool/int distinction."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite float: {value!r}")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, list):
+        return [_normalize_json(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_json(item) for item in value)
+    if isinstance(value, dict):
+        return {k: _normalize_json(v) for k, v in value.items()}
+    return value
+
+
+def _parse_json_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite float: {raw}")
+    return 0.0 if val == 0.0 else val
+
+
 def canonical(data):
-    return json.dumps(data, sort_keys=True, allow_nan=False, ensure_ascii=False,
+    return json.dumps(_normalize_json(data), sort_keys=True, allow_nan=False, ensure_ascii=False,
                       separators=(",", ":")).encode("utf-8")
 
 
@@ -42,6 +65,11 @@ def digest(data):
 
 
 def document(data, path, *, array=False):
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise CookError("invalid_json", path=path, reason="expected bytes")
+    if len(data) > MAX_FILE_BYTES:
+        raise CookError("source_too_large", path=path, limit=MAX_FILE_BYTES)
+
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -50,7 +78,8 @@ def document(data, path, *, array=False):
             result[key] = value
         return result
     try:
-        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        obj = json.loads(bytes(data).decode("utf-8"), object_pairs_hook=unique,
+                         parse_float=_parse_json_float)
         canonical(obj)  # Reject non-finite numbers and unpaired surrogates.
     except (ValueError, RecursionError) as exc:
         if isinstance(exc, CookError):
@@ -88,10 +117,55 @@ def atomic_write(path, data):
         name.unlink(missing_ok=True)
 
 
-def _file(root, relative):
-    path = (root / relative).resolve()
-    if not path.is_relative_to(root.resolve()) or path == root.resolve() or path.name.endswith(".meta"):
+def _validate_root(root) -> Path:
+    if isinstance(root, Path):
+        raw = str(root)
+    elif isinstance(root, str):
+        raw = root
+    else:
+        raise CookError("invalid_path", path=str(root))
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise CookError("invalid_path", path=raw)
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CookError("invalid_path", path=repr(raw)) from exc
+    return Path(raw)
+
+
+def _validate_rel_path(relative) -> str:
+    if isinstance(relative, Path):
+        rel = relative.as_posix()
+    elif isinstance(relative, str):
+        rel = relative
+    else:
         raise CookError("invalid_path", path=str(relative))
+    if (not rel or "\\" in rel or ":" in rel or rel.startswith("/") or rel.endswith("/")
+            or "//" in rel or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel)):
+        raise CookError("invalid_path", path=repr(rel))
+    try:
+        rel.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CookError("invalid_path", path=repr(rel)) from exc
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts) or parts[-1].lower().endswith(".meta"):
+        raise CookError("invalid_path", path=rel)
+    return rel
+
+
+def _file(root, relative):
+    root_path = _validate_root(root)
+    rel = _validate_rel_path(relative)
+    root_resolved = root_path.resolve()
+    cur = root_resolved
+    for part in rel.split("/"):
+        cur = cur / part
+        if cur.is_symlink():
+            raise CookError("invalid_path", path=rel)
+    path = cur.resolve()
+    if (not path.is_relative_to(root_resolved) or path == root_resolved
+            or path.name.lower().endswith(".meta")):
+        raise CookError("invalid_path", path=rel)
     return path
 
 
@@ -99,11 +173,36 @@ def _sidecar(path):
     return path.with_name(path.name + ".meta")
 
 
+def _validate_meta_doc(spec, path_name):
+    identity = guid(spec.get("guid"))
+    kind = spec.get("type")
+    deps = spec.get("dependencies", [])
+    params = spec.get("import", {})
+    if (not isinstance(kind, str) or kind not in KINDS
+            or not isinstance(deps, list) or not isinstance(params, dict)
+            or set(spec) - {"guid", "type", "dependencies", "import"} or len(deps) > MAX_DEPS):
+        raise CookError("invalid_meta", path=path_name)
+    deps = tuple(sorted(guid(d) for d in deps))
+    if len(deps) != len(set(deps)):
+        raise CookError("duplicate_dependency", path=path_name)
+    return identity, kind, deps, params
+
+
 def _registered_ids(root):
     existing = {}
-    for other in sorted(root.rglob("*.meta")):
-        other_id = guid(document(other.read_bytes(), str(other)).get("guid"))
+    names = {}
+    remaining_meta = MAX_METADATA_BYTES
+    for other in _sidecars(root):
         other_name = other.relative_to(root).as_posix()[:-5]
+        if other.is_symlink():
+            raise CookError("invalid_meta", path=other_name)
+        raw = _read_bounded(other, remaining_meta, MAX_METADATA_BYTES, "metadata_budget", other_name + ".meta")
+        remaining_meta -= len(raw)
+        spec = document(raw, str(other))
+        other_id, _, _, _ = _validate_meta_doc(spec, other_name)
+        if other_name.casefold() in names:
+            raise CookError("duplicate_path", paths=[names[other_name.casefold()], other_name])
+        names[other_name.casefold()] = other_name
         if other_id in existing:
             raise CookError("duplicate_guid", guid=other_id, paths=[existing[other_id], other_name])
         existing[other_id] = other_name
@@ -159,32 +258,47 @@ def register_batch(root, specs, *, resolve_paths=True):
     """Reserve identities once, resolve forward references, then write new sidecars."""
     if not isinstance(specs, list) or not 0 < len(specs) <= MAX_ASSETS:
         raise CookError("invalid_batch", limit=MAX_ASSETS)
-    root = root.resolve()
+    root = _validate_root(root).resolve()
     existing = _registered_ids(root)
     known = {name: identity for identity, name in existing.items()}
-    ids, pending, seen = {}, [], set()
+    existing_cf = {name.casefold(): name for name in existing.values()}
+    ids, pending, seen, seen_cf = {}, [], set(), set()
     for index, spec in enumerate(specs):
         if (not isinstance(spec, dict) or set(spec) - {"path", "kind", "guid", "dependencies", "params"}
-                or not isinstance(spec.get("path"), str) or "\0" in spec["path"]):
+                or not isinstance(spec.get("path"), str)):
             raise CookError("invalid_registration", index=index)
         relative, kind, asset_id = spec["path"], spec.get("kind"), spec.get("guid")
         path = _file(root, relative)
-        if kind not in KINDS or not path.is_file():
+        if not isinstance(kind, str) or kind not in KINDS or not path.is_file():
             raise CookError("invalid_source", path=relative, type=kind)
-        if path in seen:
+        rel_posix = path.relative_to(root).as_posix()
+        rel_cf = rel_posix.casefold()
+        if path in seen or rel_cf in seen_cf:
             raise CookError("duplicate_path", path=relative)
         seen.add(path)
+        seen_cf.add(rel_cf)
         meta = _sidecar(path)
+        if meta.is_symlink():
+            raise CookError("invalid_meta", path=relative)
         if meta.exists():
-            saved = document(meta.read_bytes(), str(meta))
-            identity = guid(saved.get("guid"))
-            if saved.get("type") != kind or (asset_id is not None and identity != guid(asset_id)):
+            if not meta.is_file():
+                raise CookError("invalid_meta", path=relative)
+            raw = _read_bounded(meta, MAX_METADATA_BYTES, MAX_METADATA_BYTES, "metadata_budget", relative + ".meta")
+            saved = document(raw, str(meta))
+            identity, saved_kind, _, _ = _validate_meta_doc(saved, relative)
+            if saved_kind != kind or (asset_id is not None and identity != guid(asset_id)):
                 raise CookError("already_registered", path=relative)
         else:
-            identity = _reserve_id(existing, path.relative_to(root).as_posix(), kind, asset_id)
+            if rel_cf in existing_cf:
+                raise CookError("duplicate_path", paths=[existing_cf[rel_cf], rel_posix])
+            if len(existing) >= MAX_ASSETS:
+                raise CookError("asset_limit", limit=MAX_ASSETS)
+            identity = _reserve_id(existing, rel_posix, kind, asset_id)
+            existing_cf[rel_cf] = rel_posix
             pending.append((meta, identity, spec))
         ids[relative] = identity
-    known.update(ids)
+        known[rel_posix] = identity
+        known[relative] = identity
     writes = []
     for meta, identity, spec in pending:
         params, deps = spec.get("params"), spec.get("dependencies", [])
@@ -195,8 +309,13 @@ def register_batch(root, specs, *, resolve_paths=True):
         resolved = sorted(guid(known.get(dep, dep) if resolve_paths else dep) for dep in deps)
         if len(resolved) != len(set(resolved)):
             raise CookError("duplicate_dependency", path=spec["path"])
-        payload = canonical({"guid": identity, "type": spec["kind"],
-                             "dependencies": resolved, "import": params or {}}) + b"\n"
+        try:
+            payload = canonical({"guid": identity, "type": spec["kind"],
+                                 "dependencies": resolved, "import": params or {}}) + b"\n"
+        except (ValueError, TypeError) as exc:
+            raise CookError("invalid_params", path=spec["path"]) from exc
+        if len(payload) > MAX_METADATA_BYTES:
+            raise CookError("metadata_budget", path=spec["path"] + ".meta", limit=MAX_METADATA_BYTES)
         writes.append((meta, payload))
     _publish_sidecars(root, writes)
     return ids
@@ -204,20 +323,32 @@ def register_batch(root, specs, *, resolve_paths=True):
 
 def register(root, relative, kind, *, asset_id=None, dependencies=(), params=None):
     """Allocate once. An existing sidecar remains the source of truth."""
-    spec = {"path": str(relative), "kind": kind, "guid": asset_id,
+    rel = _validate_rel_path(relative)
+    if isinstance(dependencies, (str, bytes)):
+        raise CookError("invalid_dependencies", path=rel)
+    spec = {"path": rel, "kind": kind, "guid": asset_id,
             "dependencies": list(dependencies), "params": params}
-    return register_batch(root, [spec], resolve_paths=False)[str(relative)]
+    return register_batch(root, [spec], resolve_paths=False)[rel]
 
 
 def move(root, old, new):
-    source, dest = _file(root, old), _file(root, new)
-    if not source.is_file() or not _sidecar(source).is_file() or dest.exists() or _sidecar(dest).exists():
+    root_path = _validate_root(root).resolve()
+    source, dest = _file(root_path, old), _file(root_path, new)
+    src_meta, dst_meta = _sidecar(source), _sidecar(dest)
+    if (source.is_symlink() or src_meta.is_symlink() or not source.is_file() or not src_meta.is_file()
+            or dest.exists() or dst_meta.exists() or dst_meta.is_symlink()):
         raise CookError("invalid_move", source=str(old), destination=str(new))
-    identity = guid(document(_sidecar(source).read_bytes(), str(old)).get("guid"))
+    if dest.parent.is_dir():
+        dest_cf = dest.name.casefold()
+        for sibling in dest.parent.iterdir():
+            if sibling.name.casefold() == dest_cf and sibling != source:
+                raise CookError("invalid_move", source=str(old), destination=str(new))
+    raw = _read_bounded(src_meta, MAX_METADATA_BYTES, MAX_METADATA_BYTES, "metadata_budget", str(old) + ".meta")
+    identity, _, _, _ = _validate_meta_doc(document(raw, str(old)), str(old))
     dest.parent.mkdir(parents=True, exist_ok=True)
     source.rename(dest)
     try:
-        _sidecar(source).rename(_sidecar(dest))
+        src_meta.rename(dst_meta)
     except OSError:
         dest.rename(source)
         raise
@@ -237,6 +368,8 @@ class Asset:
 def _sidecars(root):
     paths = []
     for path in root.rglob("*.meta"):
+        if not path.is_symlink() and not path.is_file():
+            raise CookError("invalid_meta", path=path.relative_to(root).as_posix())
         if len(paths) >= MAX_ASSETS:
             raise CookError("asset_limit", limit=MAX_ASSETS)
         paths.append(path)
@@ -257,7 +390,7 @@ def _read_bounded(path, remaining, limit, code, name):
 
 
 def scan(root):
-    root = root.resolve()
+    root = _validate_root(root).resolve()
     assets = {}
     names = {}
     remaining_sources, remaining_meta = MAX_SOURCE_BYTES, MAX_METADATA_BYTES
@@ -272,19 +405,12 @@ def scan(root):
         raw = _read_bounded(meta, remaining_meta, MAX_METADATA_BYTES, "metadata_budget", name + ".meta")
         remaining_meta -= len(raw)
         spec = document(raw, name + ".meta")
-        identity = guid(spec.get("guid"))
+        identity, kind, deps, params = _validate_meta_doc(spec, name)
         if identity in assets:
             raise CookError("duplicate_guid", guid=identity, paths=[assets[identity].name, name])
-        deps, params = spec.get("dependencies", []), spec.get("import", {})
-        if (spec.get("type") not in KINDS or not isinstance(deps, list) or not isinstance(params, dict)
-                or set(spec) - {"guid", "type", "dependencies", "import"} or len(deps) > MAX_DEPS):
-            raise CookError("invalid_meta", path=name)
-        deps = tuple(sorted(guid(d) for d in deps))
-        if len(deps) != len(set(deps)):
-            raise CookError("duplicate_dependency", path=name)
         data = _read_bounded(source, remaining_sources, MAX_SOURCE_BYTES, "source_budget", name)
         remaining_sources -= len(data)
-        assets[identity] = Asset(identity, name, spec["type"], data, deps, params)
+        assets[identity] = Asset(identity, name, kind, data, deps, params)
     if not assets:
         raise CookError("empty_registry", root=str(root))
     return assets
@@ -292,6 +418,8 @@ def scan(root):
 
 def plan(assets):
     """Postorder, stable across directory enumerations. Validate before cache lookup."""
+    if not isinstance(assets, dict):
+        raise CookError("invalid_assets")
     order, stack, done, active = [], [], set(), {}
     for root in sorted(assets):
         if root in done:

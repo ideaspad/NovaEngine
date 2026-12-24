@@ -12,7 +12,7 @@ from typing import Sequence
 
 from .atlas import MAX_DIMENSION, MAX_PAGES, MAX_TILES
 from .catalog import format_guid, parse_guid_u64
-from .registry import CookError, document
+from .registry import MAX_FILE_BYTES, CookError, document
 
 NSM1_MAGIC = b"NSM1"
 NSM1_VERSION = 1
@@ -38,24 +38,53 @@ MAX_CONTOUR_VERTICES = 256
 MAX_CONTOUR_WORK = 4096
 
 
+_UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+
+
+def _is_neg_zero(val: float) -> bool:
+    return val == 0.0 and math.copysign(1.0, val) < 0.0
+
+
+def _is_f32_finite(val: float) -> bool:
+    if not math.isfinite(val):
+        return False
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", val))[0]
+    except OverflowError:
+        return False
+    return math.isfinite(f32)
+
+
 def _clean_f32(value: float, field: str, **ctx) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise CookError("invalid_float", field=field, value=value, **ctx)
-    f = float(value)
+    try:
+        f = float(value)
+    except OverflowError as exc:
+        raise CookError("non_finite_float", field=field, value=repr(value), **ctx) from exc
     if not math.isfinite(f):
         raise CookError("non_finite_float", field=field, value=value, **ctx)
     # Quantize to IEEE-754 float32 and normalize -0.0 to +0.0.
-    f32 = struct.unpack("<f", struct.pack("<f", f))[0]
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", f))[0]
+    except OverflowError as exc:
+        raise CookError("non_finite_float", field=field, value=value, **ctx) from exc
     if not math.isfinite(f32):
         raise CookError("non_finite_float", field=field, value=value, **ctx)
     return 0.0 if f32 == 0.0 else f32
 
 
 def _checked_scaled_dim(d: int, scale_num: int, scale_den: int, **ctx) -> int:
-    """Compute max(1, floor((2*d*m + n) / (2*n))) per sprite.md §2.3."""
+    """Compute max(1, floor((2*d*m + n) / (2*n))) per sprite.md §2.3 with checked u64 math."""
     if d <= 0 or scale_num <= 0 or scale_den <= 0:
         raise CookError("invalid_scale", dim=d, scaleNum=scale_num, scaleDen=scale_den, **ctx)
-    scaled = max(1, (2 * d * scale_num + scale_den) // (2 * scale_den))
+    dm = d * scale_num
+    two_dm = 2 * dm
+    num = two_dm + scale_den
+    den = 2 * scale_den
+    if dm > _UINT64_MAX or two_dm > _UINT64_MAX or num > _UINT64_MAX or den > _UINT64_MAX:
+        raise CookError("scale_overflow", dim=d, scaleNum=scale_num, scaleDen=scale_den, **ctx)
+    scaled = max(1, num // den)
     if scaled > MAX_DIMENSION - 2:
         raise CookError("oversized_tile", scaled=scaled, maxDimension=MAX_DIMENSION, **ctx)
     return scaled
@@ -118,9 +147,16 @@ def triangulate_contour(
     bounds_w: int,
     bounds_h: int,
     *,
+    min_x: int = 0,
+    min_y: int = 0,
     sprite_guid: str = "",
 ) -> tuple[list[tuple[float, float]], list[int]]:
     """Validate and ear-clip triangulate a simple polygon contour per sprite.md §4.2."""
+    for bv in (min_x, min_y, bounds_w, bounds_h):
+        if isinstance(bv, bool) or not isinstance(bv, int):
+            raise CookError("invalid_contour", guid=sprite_guid, reason="bounds must be ints")
+    if min_x < 0 or min_y < 0 or bounds_w <= min_x or bounds_h <= min_y:
+        raise CookError("invalid_contour", guid=sprite_guid, reason="invalid contour bounds")
     if not isinstance(points, (list, tuple)) or len(points) < 3:
         raise CookError("invalid_contour", guid=sprite_guid, reason="need at least 3 vertices")
     if len(points) > MAX_CONTOUR_VERTICES:
@@ -132,8 +168,9 @@ def triangulate_contour(
             raise CookError("invalid_contour", guid=sprite_guid, reason="point must be [x, y]")
         px = _clean_f32(pt[0], "contour.x", guid=sprite_guid)
         py = _clean_f32(pt[1], "contour.y", guid=sprite_guid)
-        if not (0.0 <= px <= bounds_w and 0.0 <= py <= bounds_h):
-            raise CookError("contour_out_of_bounds", guid=sprite_guid, point=[px, py], bounds=[bounds_w, bounds_h])
+        if not (min_x <= px <= bounds_w and min_y <= py <= bounds_h):
+            raise CookError("contour_out_of_bounds", guid=sprite_guid, point=[px, py],
+                            bounds=[min_x, min_y, bounds_w, bounds_h])
         if not cleaned or cleaned[-1] != (px, py):
             cleaned.append((px, py))
 
@@ -221,7 +258,9 @@ def triangulate_contour(
 
 
 def _decode_nrg1(nrg1_bytes: bytes, tex_guid: str) -> tuple[int, int, memoryview]:
-    if len(nrg1_bytes) < 8 or nrg1_bytes[:4] != b"NRG1":
+    if not isinstance(nrg1_bytes, (bytes, bytearray, memoryview)):
+        raise CookError("invalid_nrg1", guid=tex_guid)
+    if len(nrg1_bytes) < 8 or bytes(nrg1_bytes[:4]) != b"NRG1":
         raise CookError("invalid_nrg1", guid=tex_guid)
     w, h = struct.unpack_from("<HH", nrg1_bytes, 4)
     if not (0 < w <= MAX_DIMENSION and 0 < h <= MAX_DIMENSION):
@@ -446,6 +485,11 @@ def bake_sprite_map(
     path: str = "",
 ) -> SpriteMapBakeResult:
     """Compile a SpriteMap JSON specification into deterministic NSM1 body + NAT2 pages."""
+    if not isinstance(spec, dict):
+        raise CookError("sprite_map_invalid_spec", path=path)
+    if not isinstance(nrg1_by_guid, dict):
+        raise CookError("sprite_map_invalid_sources", path=path)
+
     allowed_top = {
         "schema", "atlasGuid", "variant", "maxSize", "maxPages", "premultiply", "extrude",
         "allowRotation", "scale", "sprites",
@@ -453,8 +497,13 @@ def bake_sprite_map(
     unknown = set(spec) - allowed_top
     if unknown:
         raise CookError("sprite_map_unknown_fields", path=path, fields=sorted(unknown))
-    if spec.get("schema", 1) != 1:
-        raise CookError("sprite_map_unsupported_schema", path=path, schema=spec.get("schema"))
+    schema = spec.get("schema", 1)
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema != 1:
+        raise CookError("sprite_map_unsupported_schema", path=path, schema=schema)
+
+    declared_atlas_guid = 0
+    if "atlasGuid" in spec and spec["atlasGuid"] is not None:
+        declared_atlas_guid = parse_guid_u64(spec["atlasGuid"])
 
     map_variant = spec.get("variant", variant)
     if isinstance(map_variant, bool) or not isinstance(map_variant, int) or not 0 <= map_variant <= 0xFFFFFFFF:
@@ -513,7 +562,7 @@ def bake_sprite_map(
             raise CookError("slice_out_of_bounds", path=path, guid=format_guid(sp_guid), slice=sl, source=[src_w, src_h])
 
         ppu = _clean_f32(sp.get("pixelsPerUnit", 1.0), "pixelsPerUnit", guid=format_guid(sp_guid))
-        if ppu <= 0.0:
+        if ppu <= 0.0 or not (_is_f32_finite(float(sw) / ppu) and _is_f32_finite(float(sh) / ppu)):
             raise CookError("invalid_pixels_per_unit", path=path, guid=format_guid(sp_guid), pixelsPerUnit=ppu)
 
         pv = sp.get("pivot", [0.5, 0.5])
@@ -522,10 +571,14 @@ def bake_sprite_map(
         px = _clean_f32(pv[0], "pivot.x", guid=format_guid(sp_guid))
         py = _clean_f32(pv[1], "pivot.y", guid=format_guid(sp_guid))
         pv_origin = sp.get("pivotOrigin", "top_left")
+        if not isinstance(pv_origin, str) or pv_origin not in ("top_left", "bottom_left"):
+            raise CookError("invalid_pivot_origin", path=path, guid=format_guid(sp_guid), pivotOrigin=pv_origin)
+        if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0):
+            raise CookError("pivot_out_of_range", path=path, guid=format_guid(sp_guid), pivot=[px, py])
         if pv_origin == "bottom_left":
             py = _clean_f32(1.0 - py, "pivot.y", guid=format_guid(sp_guid))
-        elif pv_origin != "top_left":
-            raise CookError("invalid_pivot_origin", path=path, guid=format_guid(sp_guid), pivotOrigin=pv_origin)
+            if not (0.0 <= py <= 1.0):
+                raise CookError("pivot_out_of_range", path=path, guid=format_guid(sp_guid), pivot=[px, py])
 
         border = sp.get("border", [0, 0, 0, 0])
         if not isinstance(border, list) or len(border) != 4 or any(type(v) is not int or v < 0 or v > 0xFFFF for v in border):
@@ -545,12 +598,26 @@ def bake_sprite_map(
         force_rotate = sp.get("forceRotate", False)
         if not isinstance(force_rotate, bool):
             raise CookError("invalid_force_rotate", path=path, guid=format_guid(sp_guid))
+        if force_rotate and not allow_rotation:
+            raise CookError("rotation_disabled", path=path, guid=format_guid(sp_guid))
 
         explicit_transparent = sp.get("transparent", False)
         if not isinstance(explicit_transparent, bool):
             raise CookError("invalid_transparent", path=path, guid=format_guid(sp_guid))
 
+        auto_trim = sp.get("autoTrim", True)
+        if not isinstance(auto_trim, bool):
+            raise CookError("invalid_auto_trim", path=path, guid=format_guid(sp_guid), autoTrim=auto_trim)
+
         if explicit_transparent:
+            if force_rotate:
+                raise CookError("invalid_transparent", path=path, guid=format_guid(sp_guid), reason="forceRotate")
+            if "crop" in sp:
+                cr = sp["crop"]
+                if not isinstance(cr, list) or len(cr) != 4 or any(type(v) is not int for v in cr) or cr != [0, 0, 0, 0]:
+                    raise CookError("invalid_crop", path=path, guid=format_guid(sp_guid))
+            if "contour" in sp and sp["contour"] is not None:
+                raise CookError("invalid_contour", path=path, guid=format_guid(sp_guid), reason="transparent sprite")
             cx = cy = cw = ch = 0
         elif "crop" in sp:
             cr = sp["crop"]
@@ -561,7 +628,7 @@ def bake_sprite_map(
                 pass
             elif cx < 0 or cy < 0 or cw <= 0 or ch <= 0 or cx + cw > sw or cy + ch > sh:
                 raise CookError("crop_out_of_bounds", path=path, guid=format_guid(sp_guid), crop=cr, slice=[sw, sh])
-        elif sp.get("autoTrim", True):
+        elif auto_trim:
             cx, cy, cw, ch = _auto_trim_slice(src_px, src_w, sx, sy, sw, sh)
         else:
             cx, cy, cw, ch = 0, 0, sw, sh
@@ -571,7 +638,7 @@ def bake_sprite_map(
         contour_idx: list[int] = []
         if not is_transparent and "contour" in sp and sp["contour"] is not None:
             contour_pts, contour_idx = triangulate_contour(
-                sp["contour"], sw, sh, sprite_guid=format_guid(sp_guid)
+                sp["contour"], cx + cw, cy + ch, min_x=cx, min_y=cy, sprite_guid=format_guid(sp_guid)
             )
 
         scaled_w = scaled_h = 0
@@ -609,9 +676,11 @@ def bake_sprite_map(
     nat2_sha256 = b"\x00" * 32
 
     if non_empty:
-        if "atlasGuid" not in spec or spec["atlasGuid"] is None:
+        if declared_atlas_guid == 0:
             raise CookError("missing_atlas_guid", path=path)
-        atlas_guid = parse_guid_u64(spec["atlasGuid"])
+        atlas_guid = declared_atlas_guid
+        if atlas_guid in seen_sprite_guids or atlas_guid in used_sources:
+            raise CookError("atlas_guid_collision", path=path, atlasGuid=format_guid(atlas_guid))
 
         # Sort by longest side desc, shortest side desc, sprite GUID asc.
         pack_order = sorted(
@@ -682,6 +751,8 @@ def bake_sprite_map(
         total_bytes = pixel_offset + sum(w * h * 4 for w, h, _ in pages)
         if check_size is not None:
             check_size(total_bytes)
+        if total_bytes > MAX_FILE_BYTES or total_bytes > 0xFFFFFFFF:
+            raise CookError("atlas_too_large", path=path, bytes=total_bytes, limit=MAX_FILE_BYTES)
 
         nat2_buf = bytearray(total_bytes)
         nat2_flags = (NAT2_FLAG_PREMULTIPLY if premultiply else 0) | (NAT2_FLAG_EXTRUDE if extrude else 0)
@@ -778,6 +849,10 @@ def bake_sprite_map(
 
 def validate_nat2(nat2_bytes: bytes) -> dict:
     """Strictly validate a NAT2 payload per sprite.md §2.1."""
+    if not isinstance(nat2_bytes, (bytes, bytearray, memoryview)):
+        raise CookError("nat2_invalid_buffer")
+    if len(nat2_bytes) > MAX_FILE_BYTES:
+        raise CookError("nat2_oversized", size=len(nat2_bytes), limit=MAX_FILE_BYTES)
     if len(nat2_bytes) < NAT2_HEADER_STRUCT.size:
         raise CookError("nat2_truncated_header", size=len(nat2_bytes))
     magic, flags, page_count, tile_count, reserved = NAT2_HEADER_STRUCT.unpack_from(nat2_bytes, 0)
@@ -838,6 +913,10 @@ def validate_nat2(nat2_bytes: bytes) -> dict:
 
 def decode_and_validate_nsm1(nsm1_body: bytes, nat2_bytes: bytes | None = None) -> dict:
     """Strictly decode and validate an NSM1 SpriteMap body (and cross-check NAT2 if provided)."""
+    if not isinstance(nsm1_body, (bytes, bytearray, memoryview)):
+        raise CookError("nsm1_invalid_buffer")
+    if len(nsm1_body) > MAX_FILE_BYTES:
+        raise CookError("nsm1_oversized", size=len(nsm1_body), limit=MAX_FILE_BYTES)
     if len(nsm1_body) < NSM1_HEADER_SIZE:
         raise CookError("nsm1_truncated_header", size=len(nsm1_body))
     (magic, version, row_stride, variant, row_count, atlas_guid,
@@ -864,11 +943,19 @@ def decode_and_validate_nsm1(nsm1_body: bytes, nat2_bytes: bytes | None = None) 
          c_off, c_vc, c_ic, r_res) = NSM1_ROW_STRUCT.unpack_from(nsm1_body, off)
         if sp_guid == 0 or src_guid == 0 or sp_guid <= prev_guid or r_res != 0:
             raise CookError("nsm1_invalid_row_key", row=i, guid=f"{sp_guid:016x}")
+        if atlas_guid != 0 and (sp_guid == atlas_guid or src_guid == atlas_guid):
+            raise CookError("nsm1_atlas_guid_collision", row=i, atlasGuid=f"{atlas_guid:016x}")
         prev_guid = sp_guid
         if flags & ~NSM1_VALID_FLAGS:
             raise CookError("nsm1_unknown_flags", row=i, guid=f"{sp_guid:016x}", flags=flags)
-        if sw == 0 or sh == 0 or not (math.isfinite(ppu) and ppu > 0.0 and math.isfinite(pv_x) and math.isfinite(pv_y)):
+        if (sw == 0 or sh == 0 or sx + sw > 0xFFFF or sy + sh > 0xFFFF
+                or not (math.isfinite(ppu) and ppu > 0.0
+                        and _is_f32_finite(float(sw) / ppu) and _is_f32_finite(float(sh) / ppu)
+                        and math.isfinite(pv_x) and math.isfinite(pv_y)
+                        and 0.0 <= pv_x <= 1.0 and 0.0 <= pv_y <= 1.0)):
             raise CookError("nsm1_invalid_geometry", row=i, guid=f"{sp_guid:016x}")
+        if _is_neg_zero(ppu) or _is_neg_zero(pv_x) or _is_neg_zero(pv_y):
+            raise CookError("nsm1_negative_zero", row=i, guid=f"{sp_guid:016x}")
         if bl + br > sw or bt + bb > sh:
             raise CookError("nsm1_border_oob", row=i, guid=f"{sp_guid:016x}")
         if sm == 0 or sn == 0 or math.gcd(sm, sn) != 1:
@@ -882,11 +969,13 @@ def decode_and_validate_nsm1(nsm1_body: bytes, nat2_bytes: bytes | None = None) 
         else:
             if cw == 0 or ch == 0 or cx + cw > sw or cy + ch > sh:
                 raise CookError("nsm1_crop_oob", row=i, guid=f"{sp_guid:016x}")
+            _checked_scaled_dim(cw, sm, sn, row=i, guid=f"{sp_guid:016x}")
+            _checked_scaled_dim(ch, sm, sn, row=i, guid=f"{sp_guid:016x}")
 
         contour_pts = []
         contour_idx = []
         if c_vc or c_ic:
-            if c_vc < 3 or c_ic < 3 or c_ic % 3 != 0:
+            if c_vc < 3 or c_vc > MAX_CONTOUR_VERTICES or c_ic < 3 or c_ic % 3 != 0:
                 raise CookError("nsm1_invalid_contour_counts", row=i, guid=f"{sp_guid:016x}")
             need = c_vc * 8 + c_ic * 4
             if c_off != contour_cursor or c_off + need > contour_bytes:
@@ -894,15 +983,26 @@ def decode_and_validate_nsm1(nsm1_body: bytes, nat2_bytes: bytes | None = None) 
             abs_c = contour_base + c_off
             for vi in range(c_vc):
                 vx, vy = struct.unpack_from("<ff", nsm1_body, abs_c + vi * 8)
-                if not (math.isfinite(vx) and math.isfinite(vy) and 0.0 <= vx <= sw and 0.0 <= vy <= sh):
+                if not (math.isfinite(vx) and math.isfinite(vy) and cx <= vx <= cx + cw and cy <= vy <= cy + ch):
                     raise CookError("nsm1_contour_vertex_oob", row=i, guid=f"{sp_guid:016x}")
+                if _is_neg_zero(vx) or _is_neg_zero(vy):
+                    raise CookError("nsm1_negative_zero", row=i, guid=f"{sp_guid:016x}")
                 contour_pts.append((vx, vy))
             idx_base = abs_c + c_vc * 8
+            double_area_sum = 0.0
             for ii in range(c_ic):
                 (ti,) = struct.unpack_from("<I", nsm1_body, idx_base + ii * 4)
                 if ti >= c_vc:
                     raise CookError("nsm1_contour_index_oob", row=i, guid=f"{sp_guid:016x}", index=ti, vertexCount=c_vc)
                 contour_idx.append(ti)
+            for t in range(0, c_ic, 3):
+                p0 = contour_pts[contour_idx[t]]
+                p1 = contour_pts[contour_idx[t + 1]]
+                p2 = contour_pts[contour_idx[t + 2]]
+                cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+                double_area_sum += abs(cross)
+            if not (double_area_sum > 1e-6):
+                raise CookError("nsm1_contour_zero_area", row=i, guid=f"{sp_guid:016x}")
             contour_cursor += need
         elif c_off != 0:
             raise CookError("nsm1_nonzero_empty_contour_offset", row=i, guid=f"{sp_guid:016x}")
@@ -978,7 +1078,27 @@ def sprite_map_asset(asset, assets, outputs, check_size=None) -> SpriteMapBakeRe
     merged = dict(spec)
     merged.update(asset.params)
     nrg1_map: dict[int, bytes] = {}
+    non_texture_guids: dict[int, str] = {}
     for dep_hex in asset.deps:
-        if assets[dep_hex].kind == "Texture":
-            nrg1_map[parse_guid_u64(dep_hex)] = outputs[dep_hex]
-    return bake_sprite_map(merged, nrg1_map, check_size=check_size, path=asset.name)
+        if dep_hex not in assets:
+            raise CookError("missing_source_texture", path=asset.name, sourceTexture=dep_hex)
+        dep_asset = assets[dep_hex]
+        dep_u64 = parse_guid_u64(dep_hex)
+        if dep_asset.kind == "Texture":
+            if dep_hex not in outputs:
+                raise CookError("missing_source_texture", path=asset.name, sourceTexture=dep_hex)
+            nrg1_map[dep_u64] = outputs[dep_hex]
+        else:
+            non_texture_guids[dep_u64] = dep_asset.kind
+    sprites_raw = merged.get("sprites")
+    if isinstance(sprites_raw, list):
+        for sp in sprites_raw:
+            if isinstance(sp, dict) and "sourceTexture" in sp:
+                sg = parse_guid_u64(sp["sourceTexture"])
+                if sg in non_texture_guids:
+                    raise CookError("source_texture_kind_mismatch", path=asset.name,
+                                    sourceTexture=format_guid(sg), actualKind=non_texture_guids[sg])
+    res = bake_sprite_map(merged, nrg1_map, check_size=check_size, path=asset.name)
+    if res.atlas_guid != 0 and res.atlas_guid == parse_guid_u64(asset.id):
+        raise CookError("atlas_guid_collision", path=asset.name, atlasGuid=format_guid(res.atlas_guid))
+    return res
