@@ -1612,6 +1612,156 @@ void RunPerfSuite() noexcept {
     TD030_CHECK(heapAlloc.ActiveBytes() == 0u);
 }
 
+// ----------------------------------------------------------------------------
+// CORE-50 Regression: DEFECT-CORE50-01 (0 B Steady-State Host Growth Across
+// Repeated OnDeviceLost() + RebindDevice() Cycles) & CORE-48 G-01 Modal Guard
+// ----------------------------------------------------------------------------
+void RunCore50RebindMemoryAndModalRegression() noexcept {
+    HeapAllocator heapAlloc;
+    AllocatorContext alloc = heapAlloc.Context();
+
+    DeviceDesc devDesc{};
+    devDesc.backend = BackendType::Null;
+    devDesc.uploadRingBytes = 4u * 1024u * 1024u;
+    Result<Unique<NullDevice>> devRes = NullDevice::Create(alloc, devDesc);
+    TD030_CHECK(devRes.IsOk() && static_cast<bool>(devRes.Value()));
+    if (devRes.IsErr()) {
+        return;
+    }
+    Unique<NullDevice> activeDev = std::move(devRes.Value());
+
+    SceneSpawnerScriptHost scriptHost{};
+    Runtime2DApp app{};
+    TD030_CHECK(InitApp(alloc, activeDev.Get(), &scriptHost, app, "core50_rebind_slope").IsOk());
+    if (!app.IsInitialized()) {
+        return;
+    }
+
+    Result<uint32_t> rtARes = CreateRuntimeOffscreenTarget(app, 128u, 128u);
+    Result<uint32_t> rtBRes = CreateRuntimeOffscreenTarget(app, 96u, 96u);
+    TD030_CHECK(rtARes.IsOk() && rtBRes.IsOk());
+    if (rtARes.IsErr() || rtBRes.IsErr()) {
+        app.Shutdown();
+        return;
+    }
+    const uint32_t rtA = rtARes.Value();
+    const uint32_t rtB = rtBRes.Value();
+
+    UiSlotMountDesc slotA = MakeSampleSlot("preview", rtA, 128.0f, 128.0f);
+    UiSlotMountDesc slotB = MakeSampleSlot("preview", rtB, 96.0f, 96.0f);
+    TD030_CHECK(MountRuntimeUiPresentationDocumentForWindow(app, 1u, StringView("char_win"),
+                                                            Span<const UiSlotMountDesc>(&slotA, 1u))
+                    .IsOk());
+    TD030_CHECK(MountRuntimeUiPresentationDocumentForWindow(app, 2u, StringView("shop_win"),
+                                                            Span<const UiSlotMountDesc>(&slotB, 1u))
+                    .IsOk());
+    TD030_CHECK(app.PushUiWindow(StringView("char_win"), StringView(kCharWinRml), UiLayerMode::Overlay).IsOk());
+    TD030_CHECK(app.PushUiWindow(StringView("shop_win"), StringView(kShopWinRml), UiLayerMode::Overlay).IsOk());
+
+    OffscreenCameraConfig camA{};
+    camA.position = Vec2(100.0f, 100.0f);
+    camA.kindMask = (1u << 1u) | (1u << 3u);
+    OffscreenCameraConfig camB{};
+    camB.position = Vec2(420.0f, 220.0f);
+    camB.kindMask = (1u << 2u);
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtA, camA).IsOk());
+    TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtB, camB).IsOk());
+    TD030_CHECK(SetRuntimeModalBackdropBlurEnabled(app, true).IsOk());
+
+    activeDev->CompleteAllSubmissions();
+    TD030_CHECK(app.RenderFrame().IsOk());
+
+    // CORE-48 G-01 verification: Modal window MUST block <nova-view> hit & click penetration.
+    const Result<OffscreenSlotHitInfo> beforeModal = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    TD030_CHECK(beforeModal.IsOk() && beforeModal.Value().hit);
+    TD030_CHECK(app.PushUiWindow(StringView("modal_dlg"), StringView(kModalDialogRml), UiLayerMode::Modal).IsOk());
+    activeDev->CompleteAllSubmissions();
+    TD030_CHECK(app.RenderFrame().IsOk());
+    const Result<OffscreenSlotHitInfo> duringModalHit = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    const Result<OffscreenSlotHitInfo> duringModalClick = ClickRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f), 11u);
+    TD030_CHECK(duringModalHit.IsErr() || !duringModalHit.Value().hit);
+    TD030_CHECK(duringModalClick.IsErr() || !duringModalClick.Value().hit);
+    TD030_CHECK(app.PopUiWindow().IsOk());
+    activeDev->CompleteAllSubmissions();
+    TD030_CHECK(app.RenderFrame().IsOk());
+    const Result<OffscreenSlotHitInfo> afterModal = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    TD030_CHECK(afterModal.IsOk() && afterModal.Value().hit &&
+                NearF(afterModal.Value().worldPoint.x, 100.0f) && NearF(afterModal.Value().worldPoint.y, 100.0f));
+
+    // DEFECT-CORE50-01 verification: 24 full OnDeviceLost() + RebindDevice() cycles with fresh
+    // device epochs MUST hold 0 B steady-state host growth (RenderPipeline::m_committedVersions cleared).
+    uint64_t bytesAtC6 = 0u;
+    uint64_t bytesAtC12 = 0u;
+    uint64_t bytesAtC18 = 0u;
+    uint64_t bytesAtC24 = 0u;
+    uint64_t liveResAtC6 = 0u;
+    uint64_t liveResAtC24 = 0u;
+    for (uint32_t cycle = 1u; cycle <= 24u; ++cycle) {
+        activeDev->CompleteAllSubmissions();
+        app.OnDeviceLost();
+        activeDev->Poll();
+        activeDev->CollectGarbage();
+        TD030_CHECK(activeDev->Stats().liveResources == 0u);
+        TD030_CHECK(app.IsDeviceLost());
+
+        Result<Unique<NullDevice>> nextRes = NullDevice::Create(alloc, devDesc);
+        TD030_CHECK(nextRes.IsOk() && static_cast<bool>(nextRes.Value()));
+        if (nextRes.IsErr()) {
+            break;
+        }
+        Unique<NullDevice> nextDev = std::move(nextRes.Value());
+        TD030_CHECK(nextDev->GetEpoch() != activeDev->GetEpoch());
+        TD030_CHECK(app.RebindDevice(nextDev.Get()).IsOk());
+        TD030_CHECK(!app.IsDeviceLost());
+        activeDev = std::move(nextDev);
+
+        camA.position = Vec2(100.0f + static_cast<float>(cycle % 4u), 100.0f);
+        TD030_CHECK(SetRuntimeOffscreenTargetCamera(app, rtA, camA).IsOk());
+        activeDev->CompleteAllSubmissions();
+        TD030_CHECK(app.RenderFrame().IsOk());
+        activeDev->CompleteAllSubmissions();
+        activeDev->Poll();
+        activeDev->CollectGarbage();
+
+        const Result<OffscreenSlotHitInfo> hit = ClickRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f), 100u + cycle);
+        TD030_CHECK(hit.IsOk() && hit.Value().hit &&
+                    NearF(hit.Value().worldPoint.x, camA.position.x) && NearF(hit.Value().worldPoint.y, 100.0f));
+
+        if (cycle == 6u) {
+            bytesAtC6 = heapAlloc.ActiveBytes();
+            liveResAtC6 = activeDev->Stats().liveResources;
+        } else if (cycle == 12u) {
+            bytesAtC12 = heapAlloc.ActiveBytes();
+        } else if (cycle == 18u) {
+            bytesAtC18 = heapAlloc.ActiveBytes();
+        } else if (cycle == 24u) {
+            bytesAtC24 = heapAlloc.ActiveBytes();
+            liveResAtC24 = activeDev->Stats().liveResources;
+        }
+    }
+
+    TD030_CHECK(bytesAtC6 > 0u);
+    TD030_CHECK(bytesAtC12 == bytesAtC6);
+    TD030_CHECK(bytesAtC18 == bytesAtC12);
+    TD030_CHECK(bytesAtC24 == bytesAtC18);
+    TD030_CHECK(liveResAtC24 == liveResAtC6);
+    printf("CORE50_REBIND_SLOPE cycles=24 c6=%" PRIu64 " c12=%" PRIu64 " c18=%" PRIu64 " c24=%" PRIu64
+           " delta18=%" PRId64 " gpuLive=%" PRIu64 "->%" PRIu64 " modalBlocked=1\n",
+           bytesAtC6, bytesAtC12, bytesAtC18, bytesAtC24,
+           static_cast<int64_t>(bytesAtC24) - static_cast<int64_t>(bytesAtC6), liveResAtC6, liveResAtC24);
+
+    app.Shutdown();
+    activeDev->CompleteAllSubmissions();
+    activeDev->Poll();
+    activeDev->CollectGarbage();
+    TD030_CHECK(activeDev->TextureRetirements().pendingTextures == 0u);
+    TD030_CHECK(activeDev->Stats().liveResources == 0u);
+    activeDev.Reset();
+    TD030_CHECK(heapAlloc.ActiveCount() == 0u);
+    TD030_CHECK(heapAlloc.ActiveBytes() == 0u);
+    TD030_CHECK(heapAlloc.InvalidDeallocationCount() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -1633,9 +1783,10 @@ int main() {
     RunInitialBudget(false, false, FailedClearRetry::Saturated);
     RunBoundarySuite();
     RunPerfSuite();
+    RunCore50RebindMemoryAndModalRegression();
 
     if (g_failures == 0) {
-        printf("PASS nova_td030_offscreen_blur_tests (5/5 dimensions verified, 0 failures)\n");
+        printf("PASS nova_td030_offscreen_blur_tests (5/5 dimensions + CORE-50 rebind/modal verified, 0 failures)\n");
         return 0;
     }
     printf("FAIL nova_td030_offscreen_blur_tests (%d failures)\n", g_failures);

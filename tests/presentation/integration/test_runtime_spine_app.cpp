@@ -621,6 +621,210 @@ bool CheckInitialSpinePose(AllocatorContext allocator, bool enableUi) noexcept {
     return true;
 }
 
+bool CheckCore40And50CombinedSpineUiVfxRebind(AllocatorContext allocator) noexcept {
+    Array<uint8_t> npac(allocator), payload(allocator);
+    REQUIRE(runtime_spine_fixture::Build(allocator, npac, payload));
+    HeapAllocator isolatedHeap;
+    const AllocatorContext isoAlloc = isolatedHeap.Context();
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto created = rhi::NullDevice::Create(isoAlloc, desc);
+    REQUIRE(created.IsOk());
+    Unique<rhi::NullDevice> activeDev = std::move(created.Value());
+
+    SpineHost host;
+    host.playAtReset = true;
+    host.insertWeapon = true;
+    Runtime2DApp app{};
+    ProjectConfig cfg{};
+    cfg.allocator = isoAlloc;
+    cfg.device = activeDev.Get();
+    cfg.scriptHost = &host;
+    cfg.gameId = StringView("core40_50_spine");
+    cfg.initialSceneName = StringView("stage_01");
+    cfg.initialLocale = StringView("zh-Hans");
+    cfg.zhHansCsvOverride = StringView("key,text,args,note\nui.hero,英雄预览,,UI\n");
+    cfg.enUsCsvOverride = StringView("key,text,args,note\nui.hero,Hero Preview,,UI\n");
+    cfg.width = 640u;
+    cfg.height = 384u;
+    cfg.enableUi = true;
+    cfg.headless = false;
+    cfg.workerThreadCount = 0u;
+    cfg.simulationMode = SimulationMode::ScriptDriven;
+    cfg.simulationModeExplicit = true;
+    cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+    cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+
+    PresentationAutoMountRequest request{};
+    request.catalogBytes = npac.AsSpan();
+    request.payloadBytes = payload.AsSpan();
+    request.enableSpine = true;
+    request.requireOfficialSpineVendor = true;
+    request.autoDiscoverProjectMaterials = false;
+    const auto mount = [](void* context, Runtime2DApp& target) noexcept {
+        return target.AutoMountPresentationPackage(*static_cast<const PresentationAutoMountRequest*>(context));
+    };
+    REQUIRE(Checked(app.InitializeWithPackage(cfg, mount, &request)));
+    REQUIRE(app.GetLocalizedText(StringView("ui.hero")).Equals(StringView("英雄预览")));
+    REQUIRE(Checked(activeDev->WaitIdle()));
+    REQUIRE(Checked(app.StepFixedTicks(1u)));
+    const auto actorEntity = host.results[0].resultHandle;
+    REQUIRE(actorEntity.IsValid() && actorEntity.kind == pc::ObjectKind::Entity);
+
+    const auto rtHero = CreateRuntimeOffscreenTarget(app, 128u, 128u);
+    const auto rtShop = CreateRuntimeOffscreenTarget(app, 96u, 96u);
+    REQUIRE(rtHero.IsOk() && rtShop.IsOk());
+    OffscreenCameraConfig camHero{};
+    camHero.position = Vec2(200.0f, 64.0f);
+    camHero.renderLivePresentation = true;
+    OffscreenCameraConfig camShop{};
+    camShop.position = Vec2(420.0f, 220.0f);
+    camShop.renderLivePresentation = false;
+    REQUIRE(Checked(SetRuntimeOffscreenTargetCamera(app, rtHero.Value(), camHero)));
+    REQUIRE(Checked(SetRuntimeOffscreenTargetCamera(app, rtShop.Value(), camShop)));
+
+    // Mount combined offscreen Sample <nova-view> + Direct Spine <nova-view> + isolated second window.
+    UiSlotMountDesc heroSlots[2]{};
+    heroSlots[0].viewKey = StringView("preview");
+    heroSlots[0].targetSlot = rtHero.Value();
+    heroSlots[0].worldSpaceSource = true;
+    heroSlots[0].interactive = true;
+    heroSlots[0].sourceWidth = 128.0f;
+    heroSlots[0].sourceHeight = 128.0f;
+    heroSlots[1].viewKey = StringView("hero_direct");
+    heroSlots[1].spineActor = true;
+    heroSlots[1].sourceInstanceId = EntityHandle::Pack(actorEntity.slot - 1u, actorEntity.generation).raw;
+    heroSlots[1].worldSpaceSource = true;
+    heroSlots[1].interactive = true;
+    heroSlots[1].sourceWidth = 128.0f;
+    heroSlots[1].sourceHeight = 128.0f;
+    UiSlotMountDesc shopSlot{};
+    shopSlot.viewKey = StringView("preview");
+    shopSlot.targetSlot = rtShop.Value();
+    shopSlot.worldSpaceSource = true;
+    shopSlot.interactive = true;
+    shopSlot.sourceWidth = 96.0f;
+    shopSlot.sourceHeight = 96.0f;
+    REQUIRE(Checked(MountRuntimeUiPresentationDocumentForWindow(app, 1u, StringView("char_win"),
+                                                                Span<const UiSlotMountDesc>(heroSlots, 2u))));
+    REQUIRE(Checked(MountRuntimeUiPresentationDocumentForWindow(app, 2u, StringView("shop_win"),
+                                                                Span<const UiSlotMountDesc>(&shopSlot, 1u))));
+
+    constexpr const char* kHeroWin =
+        "<rml><head><title>Hero</title></head><body style='width:640px;height:384px;'>"
+        "<nova-view id='nv_rt' view-key='preview' input-mode='box' "
+        "style='display:block;position:absolute;left:16px;top:16px;width:128px;height:128px;pointer-events:auto;'/>"
+        "<nova-view id='nv_dir' view-key='hero_direct' input-mode='box' "
+        "style='display:block;position:absolute;left:160px;top:16px;width:128px;height:128px;pointer-events:auto;'/>"
+        "</body></rml>";
+    constexpr const char* kShopWin =
+        "<rml><head><title>Shop</title></head><body style='width:640px;height:384px;'>"
+        "<nova-view id='nv_shop' view-key='preview' input-mode='box' "
+        "style='display:block;position:absolute;left:320px;top:16px;width:96px;height:96px;pointer-events:auto;'/>"
+        "</body></rml>";
+    constexpr const char* kModalWin =
+        "<rml><head><title>Modal</title></head><body style='width:640px;height:384px;'>"
+        "<div style='display:block;position:absolute;left:0px;top:0px;width:640px;height:384px;background-color:#101820;'></div>"
+        "</body></rml>";
+    REQUIRE(Checked(app.PushUiWindow(StringView("char_win"), StringView(kHeroWin), UiLayerMode::Overlay)));
+    REQUIRE(Checked(app.PushUiWindow(StringView("shop_win"), StringView(kShopWin), UiLayerMode::Overlay)));
+
+    // Single Spine pose evaluation shared across world + offscreen RT + Direct <nova-view>.
+    REQUIRE(Checked(activeDev->WaitIdle()));
+    REQUIRE(Checked(app.AdvanceFrame(1.0 / 60.0)));
+    const auto f1 = QueryRuntimePresentationTelemetry(app);
+    REQUIRE(f1.spineWorldDraws >= 7u && f1.uiSlotDrawsLastFrame >= 2u);
+    REQUIRE(Checked(activeDev->WaitIdle()));
+    REQUIRE(Checked(app.AdvanceFrame(1.0 / 60.0)));
+    const auto f2 = QueryRuntimePresentationTelemetry(app);
+    REQUIRE(f2.spinePoseEvaluations == f1.spinePoseEvaluations + 1u);
+
+    // 0-dt redraw must NOT re-evaluate Spine pose.
+    REQUIRE(Checked(activeDev->WaitIdle()));
+    REQUIRE(Checked(app.RenderFrame()));
+    REQUIRE(QueryRuntimePresentationTelemetry(app).spinePoseEvaluations == f2.spinePoseEvaluations);
+
+    // Pause split-domain: Spine & world visual freeze while UI unscaled clock ticks.
+    app.SetPaused(true);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        REQUIRE(Checked(activeDev->WaitIdle()));
+        REQUIRE(Checked(app.AdvanceFrame(1.0 / 60.0)));
+    }
+    const auto pausedTel = QueryRuntimePresentationTelemetry(app);
+    REQUIRE(pausedTel.spinePoseEvaluations == f2.spinePoseEvaluations);
+    REQUIRE(pausedTel.worldVisualAdvances == f2.worldVisualAdvances);
+    REQUIRE(pausedTel.uiUnscaledAdvances == f2.uiUnscaledAdvances + 4u);
+    app.SetPaused(false);
+
+    // Locale switch & invalid locale rollback.
+    REQUIRE(app.SetLocale(StringView("xx-BAD")).IsErr());
+    REQUIRE(app.GetLocalizedText(StringView("ui.hero")).Equals(StringView("英雄预览")));
+    REQUIRE(Checked(app.SetLocale(StringView("en-US"))));
+    REQUIRE(app.GetLocalizedText(StringView("ui.hero")).Equals(StringView("Hero Preview")));
+
+    // CORE-48 G-01 modal barrier: Modal window blocks <nova-view> hit & click penetration.
+    const auto hitBefore = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    REQUIRE(hitBefore.IsOk() && hitBefore.Value().hit);
+    REQUIRE(Checked(app.PushUiWindow(StringView("modal_guard"), StringView(kModalWin), UiLayerMode::Modal)));
+    REQUIRE(Checked(activeDev->WaitIdle()));
+    REQUIRE(Checked(app.RenderFrame()));
+    const auto hitModal = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    const auto clickModal = ClickRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f), 42u);
+    REQUIRE(hitModal.IsErr() || !hitModal.Value().hit);
+    REQUIRE(clickModal.IsErr() || !clickModal.Value().hit);
+    REQUIRE(Checked(app.PopUiWindow()));
+    REQUIRE(Checked(activeDev->WaitIdle()));
+    REQUIRE(Checked(app.RenderFrame()));
+    const auto hitRestored = HitTestRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f));
+    REQUIRE(hitRestored.IsOk() && hitRestored.Value().hit);
+
+    // DEFECT-CORE50-01: 12 full OnDeviceLost() + RebindDevice() cycles -> exact 0 B steady-state growth.
+    uint64_t bytesC4 = 0u;
+    uint64_t bytesC8 = 0u;
+    uint64_t bytesC12 = 0u;
+    for (uint32_t cyc = 1u; cyc <= 12u; ++cyc) {
+        activeDev->CompleteAllSubmissions();
+        app.OnDeviceLost();
+        activeDev->Poll();
+        activeDev->CollectGarbage();
+        REQUIRE(activeDev->Stats().liveResources == 0u);
+        auto nextDev = rhi::NullDevice::Create(isoAlloc, desc);
+        REQUIRE(nextDev.IsOk());
+        REQUIRE(Checked(app.RebindDevice(nextDev.Value().Get())));
+        activeDev = std::move(nextDev.Value());
+        REQUIRE(CheckPageIsolation(app));
+        camHero.position.x = 200.0f + static_cast<float>(cyc % 4u);
+        REQUIRE(Checked(SetRuntimeOffscreenTargetCamera(app, rtHero.Value(), camHero)));
+        activeDev->CompleteAllSubmissions();
+        REQUIRE(Checked(app.RenderFrame()));
+        activeDev->CompleteAllSubmissions();
+        activeDev->Poll();
+        activeDev->CollectGarbage();
+        const auto hitPost = ClickRuntimeNovaViewLogical(app, Vec2(80.0f, 80.0f), 300u + cyc);
+        REQUIRE(hitPost.IsOk() && hitPost.Value().hit);
+        if (cyc == 4u) bytesC4 = isolatedHeap.ActiveBytes();
+        if (cyc == 8u) bytesC8 = isolatedHeap.ActiveBytes();
+        if (cyc == 12u) bytesC12 = isolatedHeap.ActiveBytes();
+    }
+    REQUIRE(bytesC4 > 0u && bytesC8 == bytesC4 && bytesC12 == bytesC8);
+    std::printf("PASS CORE40/50 Spine+UI+Offscreen+Modal+Rebind cycles=12 c4=%llu c8=%llu c12=%llu delta8=%lld\n",
+                static_cast<unsigned long long>(bytesC4), static_cast<unsigned long long>(bytesC8),
+                static_cast<unsigned long long>(bytesC12),
+                static_cast<long long>(bytesC12) - static_cast<long long>(bytesC4));
+
+    app.Shutdown();
+    REQUIRE(!app.HasRetainedMemory());
+    activeDev->CompleteAllSubmissions();
+    activeDev->Poll();
+    activeDev->CollectGarbage();
+    REQUIRE(activeDev->Stats().liveResources == 0u);
+    activeDev.Reset();
+    REQUIRE(isolatedHeap.ActiveCount() == 0u && isolatedHeap.ActiveBytes() == 0u &&
+            isolatedHeap.InvalidDeallocationCount() == 0u);
+    return true;
+}
+
 // ============================================================================
 // Wave 12: Official Spine 4.2 Bone-Socket World Transforms & Animation Events
 //          -> LiveVfxMultiNodeInstance Attachment, Event Bursts & Fail-Safe
@@ -1722,6 +1926,7 @@ int main() {
     if (!CheckSpineInsertion(heap.Context(), nullptr, nullptr)) return 1;
     if (argc == 3 && !CheckSpineInsertion(heap.Context(), argv[1], argv[2])) return 1;
     if (!CheckInitialSpinePose(heap.Context(), false) || !CheckInitialSpinePose(heap.Context(), true)) return 1;
+    if (!CheckCore40And50CombinedSpineUiVfxRebind(heap.Context())) return 1;
     if (!CheckWave12SpineVfxSocketAndEvents(heap.Context())) return 1;
 #endif
     if (!Run(heap.Context()) || heap.ActiveCount() || heap.ActiveBytes() || heap.InvalidDeallocationCount())

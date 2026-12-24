@@ -2689,6 +2689,275 @@ int main(int argc, char** argv) {
     RunTd027ReceiptSaturationTest();
     RunTd030MultiWindowAndDeferredHitTest();
 
+    // ------------------------------------------------------------------------
+    // 10. CORE-40 + CORE-50 Combined Frame, Tail-Fault Zero-Double-Step Recovery,
+    //     Pause/Suspend Split, Locale Switch, Modal Guard & DEFECT-CORE50-01 Rebind Slope
+    // ------------------------------------------------------------------------
+    {
+        using namespace nova::presentation::contract;
+        HeapAllocator coreHeap;
+        AllocatorContext coreAlloc = coreHeap.Context();
+        DeviceDesc coreDevDesc{};
+        coreDevDesc.backend = BackendType::Null;
+        coreDevDesc.uploadRingBytes = 4u * 1024u * 1024u;
+        Result<Unique<NullDevice>> coreDevRes = NullDevice::Create(coreAlloc, coreDevDesc);
+        P23_E2E_CHECK(coreDevRes.IsOk() && static_cast<bool>(coreDevRes.Value()));
+        if (coreDevRes.IsOk()) {
+            Unique<NullDevice> curDev = std::move(coreDevRes.Value());
+            LivePresentationScriptHost coreHost{};
+            coreHost.hasFourNodeEffect = scriptHost.hasFourNodeEffect;
+            Runtime2DApp coreApp{};
+            ProjectConfig coreCfg{};
+            coreCfg.allocator = coreAlloc;
+            coreCfg.device = curDev.Get();
+            coreCfg.scriptHost = &coreHost;
+            coreCfg.gameId = StringView("core40_50_e2e");
+            coreCfg.initialSceneName = StringView("stage_01");
+            coreCfg.initialLocale = StringView("zh-Hans");
+            coreCfg.zhHansCsvOverride = StringView("key,text,args,note\nhud.title,组合回归,,HUD\n");
+            coreCfg.enUsCsvOverride = StringView("key,text,args,note\nhud.title,Combined Regression,,HUD\n");
+            coreCfg.width = 640u;
+            coreCfg.height = 384u;
+            coreCfg.enableUi = true;
+            coreCfg.headless = false;
+            coreCfg.workerThreadCount = 0u;
+            coreCfg.simulationMode = SimulationMode::ScriptDriven;
+            coreCfg.simulationModeExplicit = true;
+            coreCfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+            coreCfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+            P23_E2E_CHECK(coreApp.Initialize(coreCfg).IsOk());
+            if (coreApp.IsInitialized()) {
+                P23_E2E_CHECK(coreApp.GetLocalizedText(StringView("hud.title")).Equals(StringView("组合回归")));
+
+                PresentationMountOptions coreMountOpts{};
+                coreMountOpts.explicitEmptyCatalog = false;
+                P23_E2E_CHECK(
+                    MountRuntimePresentationCatalog(coreApp, popCat.AsSpan(), popPayload.AsSpan(), coreMountOpts).IsOk());
+
+                uint8_t px4x4[4u * 4u * 4u]{};
+                for (size_t i = 0u; i < sizeof(px4x4); i += 4u) {
+                    px4x4[i + 0u] = 240u;
+                    px4x4[i + 1u] = 180u;
+                    px4x4[i + 2u] = 60u;
+                    px4x4[i + 3u] = 255u;
+                }
+                P23_E2E_CHECK(coreApp.RegisterProjectTextureRGBA8(kProjectSpriteTexGuid, 4u, 4u,
+                                                                  Span<const uint8_t>(px4x4, sizeof(px4x4)))
+                                  .IsOk());
+
+                Result<uint32_t> rtA = CreateRuntimeOffscreenTarget(coreApp, 128u, 128u);
+                Result<uint32_t> rtB = CreateRuntimeOffscreenTarget(coreApp, 96u, 96u);
+                P23_E2E_CHECK(rtA.IsOk() && rtB.IsOk());
+                if (rtA.IsOk() && rtB.IsOk()) {
+                    UiSlotMountDesc sA{};
+                    sA.viewKey = StringView("preview");
+                    sA.targetSlot = rtA.Value();
+                    sA.worldSpaceSource = true;
+                    sA.interactive = true;
+                    sA.sourceWidth = 128.0f;
+                    sA.sourceHeight = 128.0f;
+                    UiSlotMountDesc sB{};
+                    sB.viewKey = StringView("preview");
+                    sB.targetSlot = rtB.Value();
+                    sB.worldSpaceSource = true;
+                    sB.interactive = true;
+                    sB.sourceWidth = 96.0f;
+                    sB.sourceHeight = 96.0f;
+                    P23_E2E_CHECK(MountRuntimeUiPresentationDocumentForWindow(
+                                      coreApp, 1u, StringView("char_win"), Span<const UiSlotMountDesc>(&sA, 1u))
+                                      .IsOk());
+                    P23_E2E_CHECK(MountRuntimeUiPresentationDocumentForWindow(
+                                      coreApp, 2u, StringView("shop_win"), Span<const UiSlotMountDesc>(&sB, 1u))
+                                      .IsOk());
+                    P23_E2E_CHECK(coreApp.PushUiWindow(StringView("char_win"), StringView(kCharWinPreviewRml),
+                                                       UiLayerMode::Overlay)
+                                      .IsOk());
+                    P23_E2E_CHECK(coreApp.PushUiWindow(StringView("shop_win"), StringView(kShopWinPreviewRml),
+                                                       UiLayerMode::Overlay)
+                                      .IsOk());
+
+                    OffscreenCameraConfig camA{};
+                    camA.position = Vec2(200.0f, 160.0f);
+                    camA.renderLivePresentation = true;
+                    OffscreenCameraConfig camB{};
+                    camB.position = Vec2(420.0f, 220.0f);
+                    camB.renderLivePresentation = false;
+                    P23_E2E_CHECK(SetRuntimeOffscreenTargetCamera(coreApp, rtA.Value(), camA).IsOk());
+                    P23_E2E_CHECK(SetRuntimeOffscreenTargetCamera(coreApp, rtB.Value(), camB).IsOk());
+
+                    coreHost.mode = LivePresentationScriptHost::Mode::EmitFullPresentationBatch;
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.AdvanceFrame(1.0 / 60.0).IsOk());
+                    coreHost.mode = LivePresentationScriptHost::Mode::Idle;
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.AdvanceFrame(1.0 / 60.0).IsOk());
+
+                    // F1a: StageExtract fault on RenderFrame -> 0 double-stepping on recovery.
+                    const uint64_t presBeforeF1a = coreApp.PresentFrameId();
+                    const RuntimePresentationTelemetry telBeforeF1a = QueryRuntimePresentationTelemetry(coreApp);
+                    coreApp.SetExtractFaultForTest(true);
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.RenderFrame().IsErr());
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF1a);
+                    coreApp.ClearLastError();
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.RenderFrame().IsOk());
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF1a + 1u);
+                    const RuntimePresentationTelemetry telAfterF1a = QueryRuntimePresentationTelemetry(coreApp);
+                    P23_E2E_CHECK(telAfterF1a.worldVisualAdvances == telBeforeF1a.worldVisualAdvances);
+                    P23_E2E_CHECK(telAfterF1a.uiUnscaledAdvances == telBeforeF1a.uiUnscaledAdvances);
+                    P23_E2E_CHECK(telAfterF1a.acceptedVfxLocalSteps == telBeforeF1a.acceptedVfxLocalSteps);
+
+                    // F1b: StageExtract fault on AdvanceFrame -> StageUpdate commits 1 step, RenderFrame recovers with 0 extra steps.
+                    const uint64_t simBeforeF1b = coreApp.CommittedStepCount();
+                    const uint64_t presBeforeF1b = coreApp.PresentFrameId();
+                    coreApp.SetExtractFaultForTest(true);
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.AdvanceFrame(1.0 / 60.0).IsErr());
+                    P23_E2E_CHECK(coreApp.CommittedStepCount() == simBeforeF1b + 1u);
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF1b);
+                    const RuntimePresentationTelemetry telMidF1b = QueryRuntimePresentationTelemetry(coreApp);
+                    coreApp.ClearLastError();
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.RenderFrame().IsOk());
+                    P23_E2E_CHECK(coreApp.CommittedStepCount() == simBeforeF1b + 1u);
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF1b + 1u);
+                    const RuntimePresentationTelemetry telAfterF1b = QueryRuntimePresentationTelemetry(coreApp);
+                    P23_E2E_CHECK(telAfterF1b.worldVisualAdvances == telMidF1b.worldVisualAdvances);
+                    P23_E2E_CHECK(telAfterF1b.uiUnscaledAdvances == telMidF1b.uiUnscaledAdvances);
+                    P23_E2E_CHECK(telAfterF1b.acceptedVfxLocalSteps == telMidF1b.acceptedVfxLocalSteps);
+
+                    // F2/F3/F4/F5: Offscreen upload fault, RenderGraph preflight & segment faults, post-submit publish fault.
+                    camA.position.x += 8.0f;
+                    camB.position.x += 12.0f;
+                    P23_E2E_CHECK(SetRuntimeOffscreenTargetCamera(coreApp, rtA.Value(), camA).IsOk());
+                    P23_E2E_CHECK(SetRuntimeOffscreenTargetCamera(coreApp, rtB.Value(), camB).IsOk());
+                    SetRuntimeOffscreenUploadFaultForTest(coreApp, rtB.Value(), true);
+                    curDev->CompleteAllSubmissions();
+                    const uint64_t presBeforeF2 = coreApp.PresentFrameId();
+                    const Result<void> f2Res = coreApp.RenderFrame();
+                    P23_E2E_CHECK(f2Res.IsErr() && f2Res.Code() == ErrorCode::IOError && f2Res.GetError().position == rtB.Value());
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF2);
+                    coreApp.ClearLastError();
+
+                    coreApp.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::InjectFeedbackLoopDecl);
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.RenderFrame().IsErr());
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF2);
+                    coreApp.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::FailSecondSegmentPreSubmit);
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.RenderFrame().IsErr());
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF2);
+                    coreApp.SetRenderGraphFaultModeForTest(RenderGraphFaultMode::None);
+                    coreApp.ClearLastError();
+
+                    coreApp.SetOffscreenPublishOrdinalFaultForTest(1u);
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.RenderFrame().Code() == ErrorCode::StaleLease);
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF2);
+                    coreApp.ClearLastError();
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.RenderFrame().IsOk());
+                    P23_E2E_CHECK(coreApp.PresentFrameId() == presBeforeF2 + 1u);
+
+                    // Pause split-domain + HostSuspend + Locale switch/rollback.
+                    coreApp.SetPaused(true);
+                    const uint64_t simPaused = coreApp.CommittedStepCount();
+                    const RuntimePresentationTelemetry telPaused0 = QueryRuntimePresentationTelemetry(coreApp);
+                    for (uint32_t pf = 0u; pf < 3u; ++pf) {
+                        curDev->CompleteAllSubmissions();
+                        P23_E2E_CHECK(coreApp.AdvanceFrame(1.0 / 60.0).IsOk());
+                    }
+                    const RuntimePresentationTelemetry telPaused1 = QueryRuntimePresentationTelemetry(coreApp);
+                    P23_E2E_CHECK(coreApp.CommittedStepCount() == simPaused);
+                    P23_E2E_CHECK(telPaused1.worldVisualAdvances == telPaused0.worldVisualAdvances);
+                    P23_E2E_CHECK(telPaused1.uiUnscaledAdvances == telPaused0.uiUnscaledAdvances + 3u);
+
+                    P23_E2E_CHECK(coreApp.SetSuspendReason(HostSuspendReason::HostSuspend, true, 1000u).IsOk());
+                    curDev->CompleteAllSubmissions();
+                    P23_E2E_CHECK(coreApp.AdvanceFrame(1.0 / 60.0).IsOk());
+                    P23_E2E_CHECK(QueryRuntimePresentationTelemetry(coreApp).uiUnscaledAdvances == telPaused1.uiUnscaledAdvances);
+                    P23_E2E_CHECK(coreApp.SetSuspendReason(HostSuspendReason::HostSuspend, false, 2000u).IsOk());
+                    coreApp.SetPaused(false);
+
+                    P23_E2E_CHECK(coreApp.SetLocale(StringView("xx-INVALID")).IsErr());
+                    P23_E2E_CHECK(coreApp.GetLocalizedText(StringView("hud.title")).Equals(StringView("组合回归")));
+                    P23_E2E_CHECK(coreApp.SetLocale(StringView("en-US")).IsOk());
+                    P23_E2E_CHECK(coreApp.GetLocalizedText(StringView("hud.title")).Equals(StringView("Combined Regression")));
+
+                    // F6 + DEFECT-CORE50-01: partial rebuild fault (0 GPU leaks) + 18-cycle rebind slope == 0 B.
+                    curDev->CompleteAllSubmissions();
+                    coreApp.OnDeviceLost();
+                    curDev->Poll();
+                    curDev->CollectGarbage();
+                    P23_E2E_CHECK(curDev->Stats().liveResources == 0u);
+                    {
+                        Result<Unique<NullDevice>> failDevRes = NullDevice::Create(coreAlloc, coreDevDesc);
+                        P23_E2E_CHECK(failDevRes.IsOk());
+                        if (failDevRes.IsOk()) {
+                            SetRuntimeOffscreenRebuildOrdinalFaultForTest(coreApp, 1u, true);
+                            P23_E2E_CHECK(coreApp.RebindDevice(failDevRes.Value().Get()).Code() == ErrorCode::OutOfMemory);
+                            P23_E2E_CHECK(coreApp.IsDeviceLost());
+                            failDevRes.Value()->CompleteAllSubmissions();
+                            failDevRes.Value()->Poll();
+                            failDevRes.Value()->CollectGarbage();
+                            P23_E2E_CHECK(failDevRes.Value()->Stats().liveResources == 0u);
+                        }
+                    }
+
+                    uint64_t coreBytesC6 = 0u;
+                    uint64_t coreBytesC12 = 0u;
+                    uint64_t coreBytesC18 = 0u;
+                    for (uint32_t cyc = 1u; cyc <= 18u; ++cyc) {
+                        if (cyc > 1u) {
+                            curDev->CompleteAllSubmissions();
+                            coreApp.OnDeviceLost();
+                            curDev->Poll();
+                            curDev->CollectGarbage();
+                            P23_E2E_CHECK(curDev->Stats().liveResources == 0u);
+                        }
+                        Result<Unique<NullDevice>> nxt = NullDevice::Create(coreAlloc, coreDevDesc);
+                        P23_E2E_CHECK(nxt.IsOk());
+                        if (nxt.IsErr()) break;
+                        P23_E2E_CHECK(coreApp.RebindDevice(nxt.Value().Get()).IsOk());
+                        curDev = std::move(nxt.Value());
+                        camA.position.x = 200.0f + static_cast<float>(cyc % 4u);
+                        P23_E2E_CHECK(SetRuntimeOffscreenTargetCamera(coreApp, rtA.Value(), camA).IsOk());
+                        curDev->CompleteAllSubmissions();
+                        P23_E2E_CHECK(coreApp.RenderFrame().IsOk());
+                        curDev->CompleteAllSubmissions();
+                        curDev->Poll();
+                        curDev->CollectGarbage();
+                        const Result<OffscreenSlotHitInfo> clickA =
+                            ClickRuntimeNovaViewLogical(coreApp, Vec2(64.0f, 64.0f), 200u + cyc);
+                        P23_E2E_CHECK(clickA.IsOk() && clickA.Value().hit && clickA.Value().hasWorldPoint);
+                        if (cyc == 6u) coreBytesC6 = coreHeap.ActiveBytes();
+                        if (cyc == 12u) coreBytesC12 = coreHeap.ActiveBytes();
+                        if (cyc == 18u) coreBytesC18 = coreHeap.ActiveBytes();
+                    }
+                    P23_E2E_CHECK(coreBytesC6 > 0u);
+                    P23_E2E_CHECK(coreBytesC12 == coreBytesC6);
+                    P23_E2E_CHECK(coreBytesC18 == coreBytesC12);
+                    printf("CORE40_50_E2E_SOAK cycles=18 c6=%llu c12=%llu c18=%llu delta12=%lld\n",
+                           static_cast<unsigned long long>(coreBytesC6),
+                           static_cast<unsigned long long>(coreBytesC12),
+                           static_cast<unsigned long long>(coreBytesC18),
+                           static_cast<long long>(coreBytesC18) - static_cast<long long>(coreBytesC6));
+                }
+                coreApp.Shutdown();
+                P23_E2E_CHECK(!coreApp.HasRetainedMemory());
+            }
+            curDev->CompleteAllSubmissions();
+            curDev->Poll();
+            curDev->CollectGarbage();
+            P23_E2E_CHECK(curDev->Stats().liveResources == 0u);
+            curDev.Reset();
+        }
+        P23_E2E_CHECK(coreHeap.ActiveCount() == 0u);
+        P23_E2E_CHECK(coreHeap.ActiveBytes() == 0u);
+        P23_E2E_CHECK(coreHeap.InvalidDeallocationCount() == 0u);
+    }
+
     popCat.Reset();
     popPayload.Reset();
     emptyNpac.Reset();

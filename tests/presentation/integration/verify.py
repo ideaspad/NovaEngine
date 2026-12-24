@@ -9,19 +9,28 @@ Runs strictly out-of-tree (default: %TEMP%/nova-swarm-p23) and exercises:
 """
 from __future__ import annotations
 
+import os
+import sys
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
-import sys
 import tempfile
 from typing import Any
 import zlib
+
+TIMEOUT_TOOL_S = 120
+TIMEOUT_BUILD_S = 600
+TIMEOUT_RUN_S = 240
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BUILDER_ROOT = REPO_ROOT / "tools" / "project_builder"
@@ -32,6 +41,151 @@ from nova_builder.crypto import sha256_hex
 from nova_builder.manifest import validate_manifest
 from nova_builder.pipeline import PipelineError, run_export_pipeline
 from nova_builder import prewarm_v2 as prewarm
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    is_path_junction = getattr(os.path, "isjunction", None)
+    if callable(is_path_junction):
+        try:
+            if is_path_junction(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag) or stat.S_ISLNK(st.st_mode)
+
+
+def _is_root_path(path: Path) -> bool:
+    return (
+        path == path.parent
+        or not path.name
+        or (bool(path.anchor) and path == Path(path.anchor))
+        or len(path.parts) <= 1
+    )
+
+
+def _reject_reparse_ancestors(path: Path) -> None:
+    anchor = Path(path.anchor) if path.anchor else None
+    for ancestor in (path, *path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+
+def validate_output_dir(raw_output: str | Path, repo_root: Path = REPO_ROOT) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError("--output contains NUL, control, or surrogate characters")
+    raw = Path(text)
+    if raw.drive and not raw.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    if os.name == "nt":
+        _, rest = os.path.splitdrive(text)
+        if ":" in rest:
+            raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+    elif ":" in text:
+        raise ValueError(f"--output contains invalid colon: {raw_output}")
+
+    if raw.is_absolute():
+        cur = Path(raw.anchor)
+        walk_parts = raw.parts[1:] if raw.anchor else raw.parts
+    else:
+        cwd = Path.cwd()
+        _reject_reparse_ancestors(cwd)
+        cur = cwd
+        walk_parts = raw.parts
+    for part in walk_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            if not _is_root_path(cur) and _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+        else:
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+            try:
+                cur_st = os.lstat(cur)
+            except OSError:
+                cur_st = None
+            if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
+                raise ValueError(f"--output or ancestor exists and is not a directory: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if _is_root_path(abs_path):
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+    _reject_reparse_ancestors(abs_path)
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if _is_root_path(resolved):
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    lexical_repo = Path(os.path.abspath(str(repo_root)))
+    resolved_repo = repo_root.resolve()
+    roots = [resolved_repo]
+    if lexical_repo != resolved_repo:
+        roots.append(lexical_repo)
+    if (resolved_repo.parent / ".git").exists():
+        roots.append(resolved_repo.parent)
+    for root in roots:
+        for candidate in (abs_path, resolved):
+            if candidate.is_relative_to(root) or root.is_relative_to(candidate):
+                raise ValueError(f"--output must be strictly outside repository ({root}): {candidate}")
+    return resolved
+
+
+def _run_cmd(
+    cmd: list[str],
+    *,
+    timeout: int,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    run_env = dict(os.environ if env is None else env)
+    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        shell=False,
+        timeout=timeout,
+    )
 
 # Only the isolated vendor implementation may include official Spine headers.
 SPINE_VENDOR_INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"][ \t]*spine[/\\]', re.I | re.M)
@@ -163,9 +317,12 @@ def check_zero_stl() -> dict[str, Any]:
         REPO_ROOT / "engine/bridges/spine_2d/spine_2d_p03_adapter.hpp",
         REPO_ROOT / "engine/bridges/spine_2d/spine_2d_private_adapter.hpp",
         REPO_ROOT / "engine/extension/spine/spine_private_bridge.hpp",
+        REPO_ROOT / "engine/runtime_2d/presentation/ui_slot/live_visual_slot.hpp",
+        REPO_ROOT / "engine/rendering/core/render_pipeline.cpp",
         REPO_ROOT / "tests/presentation/integration/runtime_spine_fixture.hpp",
         REPO_ROOT / "tests/presentation/integration/test_runtime_spine.cpp",
         REPO_ROOT / "tests/presentation/integration/test_runtime_spine_app.cpp",
+        REPO_ROOT / "tests/presentation/td030_offscreen_blur/test_td030_offscreen_blur.cpp",
     ]
     violations: list[dict[str, Any]] = []
     for path in targets:
@@ -218,7 +375,11 @@ def run_cpp_assembly_tests(out_dir: Path, *, clean: bool = False) -> dict[str, A
         steps.append(("run", [str(build_dir / "nova_p23_assembly_tests.exe")]))
         proc = None
         for step_name, cmd in steps:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            step_timeout = TIMEOUT_BUILD_S if step_name in ("configure", "build") else TIMEOUT_RUN_S
+            try:
+                proc = _run_cmd(cmd, timeout=step_timeout)
+            except subprocess.TimeoutExpired:
+                return {"status": "FAIL", "step": step_name, "reason": f"timeout after {step_timeout}s"}
             if proc.returncode != 0:
                 return {"status": "FAIL", "step": step_name, "returncode": proc.returncode,
                         "output": (proc.stdout + proc.stderr)[-4000:]}
@@ -246,7 +407,10 @@ def run_cpp_assembly_tests(out_dir: Path, *, clean: bool = False) -> dict[str, A
             "if errorlevel 1 exit /b 4",
         ])
         run_bat.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
-        proc = subprocess.run(["cmd.exe", "/d", "/c", str(run_bat)], capture_output=True, text=True, check=False)
+        try:
+            proc = _run_cmd(["cmd.exe", "/d", "/c", str(run_bat)], timeout=TIMEOUT_BUILD_S)
+        except subprocess.TimeoutExpired:
+            return {"status": "FAIL", "step": "msvc_vcvars", "reason": f"timeout after {TIMEOUT_BUILD_S}s"}
         if proc.returncode != 0 or "PASS nova_p23_assembly_tests" not in proc.stdout:
             return {"status": "FAIL", "step": "msvc_vcvars", "returncode": proc.returncode,
                     "output": (proc.stdout + proc.stderr)[-4000:]}
@@ -382,10 +546,18 @@ def run_td019_live_slang_check(out_dir: Path) -> dict[str, Any]:
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     slang_root = Path(r"C:\nv41slang")
     extra_bins = [
+        slang_root / "bin",
+        slang_root / "vk" / "Bin",
         slang_root / "slang" / "bin",
         slang_root / "vulkan-sdk" / "Bin",
         Path(r"F:\NovaChecks\relay1217\shader_tool\vulkan-sdk-1.4.363.1\Bin"),
     ]
+    for env_tool in ("NOVA_SLANGC", "SLANGC"):
+        raw_tool = os.environ.get(env_tool, "").strip()
+        if raw_tool:
+            p_tool = Path(raw_tool)
+            if p_tool.is_file():
+                extra_bins.insert(0, p_tool.parent)
     present_bins = [str(p) for p in extra_bins if p.is_dir()]
     if present_bins:
         env["PATH"] = os.pathsep.join([*present_bins, env.get("PATH", "")])
@@ -476,7 +648,43 @@ def _make_solid_png(width: int, height: int, rgba: tuple[int, int, int, int]) ->
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw_rows, 9)) + _chunk(b"IEND", b"")
 
 
-def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any]:
+def _detect_rmlui_dir(explicit: Path | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    env_rml = os.environ.get("RMLUI_SOURCE_DIR", "").strip()
+    if env_rml:
+        candidates.append(Path(env_rml))
+    candidates.extend([
+        Path(r"C:\AA\.temp\NovaEngine\deps\rmlui-58c75153"),
+        Path.home() / ".nova_toolchains" / "deps" / "rmlui-58c75153",
+    ])
+    for cand in candidates:
+        if (cand / "CMakeLists.txt").is_file():
+            return cand
+    return None
+
+
+def _detect_spine_vendor_dir(explicit: Path | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    env_spine = os.environ.get("NOVA_SPINE_VENDOR_DIR", "").strip()
+    if env_spine:
+        candidates.append(Path(env_spine))
+    candidates.append(Path(r"C:\nv41sdk\vendor\spine-runtimes-4.2"))
+    for cand in candidates:
+        if (cand / "spine-cpp").is_dir():
+            return cand
+    return None
+
+
+def run_live_runtime_e2e(
+    out_dir: Path,
+    *,
+    clean: bool = False,
+    rmlui_dir: Path | None = None,
+) -> dict[str, Any]:
     """Build P12 nova_vfx_cook_cli + live Runtime2DApp E2E, cook 4-node NEF1 NPAC via P09 baker, and execute E2E."""
     build_dir = out_dir / "live_e2e_build"
     if clean and build_dir.exists():
@@ -491,6 +699,11 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
     if not (os.name == "nt" and (shutil.which("cl") or vcvars is not None)):
         return {"status": "BLOCKED", "reason": "No C++ host compiler (cl) found on PATH or vcvars64.bat"}
 
+    rmlui_flag = ""
+    detected_rmlui = _detect_rmlui_dir(rmlui_dir)
+    if detected_rmlui is not None:
+        rmlui_flag = f' -DRMLUI_SOURCE_DIR="{detected_rmlui.as_posix()}"'
+
     # 1. Build both native P12 nova_vfx_cook_cli and live nova_p23_live_runtime_e2e (with real RmlUi 6.1).
     build_bat = out_dir / "build_p23_live_e2e.cmd"
     lines = ["@echo off"]
@@ -499,7 +712,7 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
     if need_configure:
         lines.extend([
             f'"{cmake_exe}" -S "{src_dir}" -B "{build_dir}" -G Ninja -DCMAKE_BUILD_TYPE=Release '
-            f'-DNOVA_BUILD_P23_LIVE_RUNTIME_E2E=ON -DNOVA_BUILD_VFX_HOST_TOOLS=ON',
+            f'-DNOVA_BUILD_P23_LIVE_RUNTIME_E2E=ON -DNOVA_BUILD_VFX_HOST_TOOLS=ON{rmlui_flag}',
             "if errorlevel 1 exit /b 2",
         ])
     lines.extend([
@@ -507,8 +720,10 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
         "if errorlevel 1 exit /b 3",
     ])
     build_bat.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
-    bproc = subprocess.run(["cmd.exe", "/d", "/c", str(build_bat)], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", check=False)
+    try:
+        bproc = _run_cmd(["cmd.exe", "/d", "/c", str(build_bat)], timeout=TIMEOUT_BUILD_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "live_e2e_build", "reason": f"timeout after {TIMEOUT_BUILD_S}s"}
     if bproc.returncode != 0:
         return {
             "status": "FAIL",
@@ -589,22 +804,26 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
 
     baker_cli = REPO_ROOT / "tools/asset_baker/baker.py"
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
-    r_reg = subprocess.run(
-        [sys.executable, "-B", str(baker_cli), "register-batch", str(src_npac), str(reg_file)],
-        cwd=str(work), env=env, capture_output=True, text=True, check=False,
-    )
+    try:
+        r_reg = _run_cmd(
+            [sys.executable, "-B", str(baker_cli), "register-batch", str(src_npac), str(reg_file)],
+            cwd=work, env=env, timeout=TIMEOUT_TOOL_S,
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "baker_register", "reason": f"timeout after {TIMEOUT_TOOL_S}s"}
     if r_reg.returncode != 0:
         return {"status": "FAIL", "step": "baker_register", "output": (r_reg.stdout + r_reg.stderr)[-4000:]}
 
-    r_cook = subprocess.run(
-        [
-            sys.executable, "-B", str(baker_cli), "cook-presentation",
-            str(src_npac), "--output", str(out_npac), "--cache", str(cache_npac),
-            "--profile", "web_webgl2", "--root", "ab00000000000001",
-            "--effect-compiler", str(cook_cli), "--effect-compiler-protocol", "p12_cli",
-        ],
-        cwd=str(work), env=env, capture_output=True, text=True, check=False,
-    )
+    cook_cmd = [
+        sys.executable, "-B", str(baker_cli), "cook-presentation",
+        str(src_npac), "--output", str(out_npac), "--cache", str(cache_npac),
+        "--profile", "web_webgl2", "--root", "ab00000000000001",
+        "--effect-compiler", str(cook_cli), "--effect-compiler-protocol", "p12_cli",
+    ]
+    try:
+        r_cook = _run_cmd(cook_cmd, cwd=work, env=env, timeout=TIMEOUT_TOOL_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "baker_cook_4node", "reason": f"timeout after {TIMEOUT_TOOL_S}s"}
     if r_cook.returncode != 0:
         return {"status": "FAIL", "step": "baker_cook_4node", "output": (r_cook.stdout + r_cook.stderr)[-4000:]}
 
@@ -615,10 +834,13 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
 
     mixed = work / "mixed"
     mixed.mkdir()
-    mixed_args = list(r_cook.args)
+    mixed_args = list(cook_cmd)
     mixed_args[mixed_args.index("--output") + 1] = str(mixed)
     mixed_args.extend(["--root", slow["assetGuid"]])
-    mixed_cook = subprocess.run(mixed_args, cwd=str(work), env=env, capture_output=True, text=True, check=False)
+    try:
+        mixed_cook = _run_cmd(mixed_args, cwd=work, env=env, timeout=TIMEOUT_TOOL_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "baker_cook_mixed", "reason": f"timeout after {TIMEOUT_TOOL_S}s"}
     if mixed_cook.returncode:
         return {"status": "FAIL", "step": "baker_cook_mixed", "output": (mixed_cook.stdout + mixed_cook.stderr)[-4000:]}
 
@@ -633,22 +855,30 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
     )
     debt = work / "debt"
     debt.mkdir()
-    debt_args = list(r_cook.args)
+    debt_args = list(cook_cmd)
     debt_args[debt_args.index("cook-presentation") + 1] = str(debt_source)
     debt_args[debt_args.index("--output") + 1] = str(debt)
     debt_args[debt_args.index("--cache") + 1] = str(work / "debt_cache")
-    debt_cook = subprocess.run(debt_args, cwd=str(work), env=env, capture_output=True, text=True, check=False)
+    try:
+        debt_cook = _run_cmd(debt_args, cwd=work, env=env, timeout=TIMEOUT_TOOL_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "baker_cook_debt", "reason": f"timeout after {TIMEOUT_TOOL_S}s"}
     if debt_cook.returncode:
         return {"status": "FAIL", "step": "baker_cook_debt", "output": (debt_cook.stdout + debt_cook.stderr)[-4000:]}
 
     # 3. Execute live Runtime2DApp + RmlUi <nova-view> + cooked 4-node NEF1 E2E binary!
-    eproc = subprocess.run(
-        [str(e2e_exe), str(cat_path), str(pay_path), str(mixed / "catalog.npac"), str(mixed / "payloads.nbl"),
-         str(debt / "catalog.npac"), str(debt / "payloads.nbl")],
-        cwd=str(work), capture_output=True, text=True, check=False,
-    )
+    try:
+        eproc = _run_cmd(
+            [str(e2e_exe), str(cat_path), str(pay_path), str(mixed / "catalog.npac"), str(mixed / "payloads.nbl"),
+             str(debt / "catalog.npac"), str(debt / "payloads.nbl")],
+            cwd=work, timeout=TIMEOUT_RUN_S,
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "live_e2e_run", "reason": f"timeout after {TIMEOUT_RUN_S}s"}
     if (eproc.returncode != 0 or "PASS nova_p23_live_runtime_e2e" not in eproc.stdout
-            or eproc.stdout.count("P23 exact frame=1024 ") != 1):
+            or eproc.stdout.count("P23 exact frame=1024 ") != 1
+            or "CORE40_50_E2E_SOAK " not in eproc.stdout
+            or "delta12=0" not in eproc.stdout):
         return {
             "status": "FAIL",
             "step": "live_e2e_run",
@@ -664,18 +894,140 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
     }
 
 
+def run_combined_spine_td030_regression(
+    out_dir: Path,
+    *,
+    clean: bool = False,
+    rmlui_dir: Path | None = None,
+    spine_vendor_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run combined Sprite+Spine+UI+VFX+TD-030+device-recovery regression (CORE-40 & CORE-50)."""
+    vcvars = _find_vcvars64()
+    cmake_exe = shutil.which("cmake")
+    ninja_exe = shutil.which("ninja")
+    if not cmake_exe or not ninja_exe:
+        return {"status": "BLOCKED", "reason": "cmake or ninja missing from PATH"}
+    if not (os.name == "nt" and (shutil.which("cl") or vcvars is not None)):
+        return {"status": "BLOCKED", "reason": "No C++ host compiler (cl) found on PATH or vcvars64.bat"}
+
+    detected_rmlui = _detect_rmlui_dir(rmlui_dir)
+    detected_spine = _detect_spine_vendor_dir(spine_vendor_dir)
+    rmlui_flag = f' -DRMLUI_SOURCE_DIR="{detected_rmlui.as_posix()}"' if detected_rmlui is not None else ""
+
+    # 1. Build & execute nova_td030_offscreen_blur_tests (5/5 TD-030/020 + CORE-50 rebind 0B slope & modal guard).
+    td030_src = REPO_ROOT / "tests/presentation/td030_offscreen_blur"
+    td030_build = out_dir / "td030_build"
+    if clean and td030_build.exists():
+        shutil.rmtree(td030_build)
+    td030_need_cfg = not (td030_build / "build.ninja").is_file()
+    spine_flags = ""
+    if detected_spine is not None:
+        spine_flags = f' -DNOVA_ENABLE_SPINE=ON -DNOVA_SPINE_VENDOR_DIR="{detected_spine.as_posix()}"'
+    td030_bat = out_dir / "run_td030_combined.cmd"
+    td030_lines = ["@echo off"]
+    if not shutil.which("cl") and vcvars is not None:
+        td030_lines.extend([f'call "{vcvars}" >nul', "if errorlevel 1 exit /b 1"])
+    if td030_need_cfg:
+        td030_lines.extend([
+            f'"{cmake_exe}" -S "{td030_src}" -B "{td030_build}" -G Ninja -DCMAKE_BUILD_TYPE=Release'
+            f'{rmlui_flag}{spine_flags}',
+            "if errorlevel 1 exit /b 2",
+        ])
+    td030_lines.extend([
+        f'"{cmake_exe}" --build "{td030_build}" --target nova_td030_offscreen_blur_tests --parallel 4',
+        "if errorlevel 1 exit /b 3",
+    ])
+    td030_bat.write_text("\r\n".join(td030_lines) + "\r\n", encoding="ascii")
+    try:
+        tb = _run_cmd(["cmd.exe", "/d", "/c", str(td030_bat)], timeout=TIMEOUT_BUILD_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "td030_build", "reason": f"timeout after {TIMEOUT_BUILD_S}s"}
+    if tb.returncode != 0:
+        return {"status": "FAIL", "step": "td030_build", "returncode": tb.returncode,
+                "output": (tb.stdout + tb.stderr)[-4000:]}
+    td030_exe = td030_build / "nova_td030_offscreen_blur_tests.exe"
+    if not td030_exe.is_file():
+        matches = list(td030_build.rglob("nova_td030_offscreen_blur_tests.exe"))
+        td030_exe = matches[0] if matches else td030_exe
+    try:
+        tr = _run_cmd([str(td030_exe)], cwd=out_dir, timeout=TIMEOUT_RUN_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "td030_run", "reason": f"timeout after {TIMEOUT_RUN_S}s"}
+    if (tr.returncode != 0 or "PASS nova_td030_offscreen_blur_tests" not in tr.stdout
+            or "CORE50_REBIND_SLOPE " not in tr.stdout or "delta18=0" not in tr.stdout
+            or "modalBlocked=1" not in tr.stdout):
+        return {"status": "FAIL", "step": "td030_run", "returncode": tr.returncode,
+                "output": (tr.stdout + tr.stderr)[-4000:]}
+
+    result: dict[str, Any] = {
+        "status": "PASS",
+        "td030Output": tr.stdout.strip(),
+        "spineEnabled": detected_spine is not None,
+    }
+    if detected_spine is None:
+        result["spineAppStatus"] = "SKIPPED_NO_SPINE_VENDOR"
+        return result
+
+    # 2. Official Spine 4.2 combined regression: nova_runtime_spine_app_tests (Sprite+Spine+UI+VFX+Rebind 0B slope).
+    r2d_src = REPO_ROOT / "engine/runtime_2d"
+    spine_build = out_dir / "spine_app_build"
+    if clean and spine_build.exists():
+        shutil.rmtree(spine_build)
+    spine_need_cfg = not (spine_build / "build.ninja").is_file()
+    spine_bat = out_dir / "run_spine_combined.cmd"
+    spine_lines = ["@echo off"]
+    if not shutil.which("cl") and vcvars is not None:
+        spine_lines.extend([f'call "{vcvars}" >nul', "if errorlevel 1 exit /b 1"])
+    if spine_need_cfg:
+        spine_lines.extend([
+            f'"{cmake_exe}" -S "{r2d_src}" -B "{spine_build}" -G Ninja -DCMAKE_BUILD_TYPE=Release '
+            f'-DNOVA_RUNTIME_2D_ENABLE_UI=ON -DNOVA_BUILD_RUNTIME_2D_TESTS=ON '
+            f'-DNOVA_BUILD_RUNTIME_2D_GPU_VERIFY=OFF -DNOVA_BUILD_RUNTIME_2D_SHIPPING_PROBE=OFF '
+            f'-DNOVA_ENABLE_SPINE=ON -DNOVA_SPINE_VENDOR_DIR="{detected_spine.as_posix()}"{rmlui_flag}',
+            "if errorlevel 1 exit /b 2",
+        ])
+    spine_lines.extend([
+        f'"{cmake_exe}" --build "{spine_build}" --target nova_runtime_spine_app_tests --parallel 4',
+        "if errorlevel 1 exit /b 3",
+    ])
+    spine_bat.write_text("\r\n".join(spine_lines) + "\r\n", encoding="ascii")
+    try:
+        sb = _run_cmd(["cmd.exe", "/d", "/c", str(spine_bat)], timeout=TIMEOUT_BUILD_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "spine_app_build", "reason": f"timeout after {TIMEOUT_BUILD_S}s"}
+    if sb.returncode != 0:
+        return {"status": "FAIL", "step": "spine_app_build", "returncode": sb.returncode,
+                "output": (sb.stdout + sb.stderr)[-4000:]}
+    spine_exe = spine_build / "nova_runtime_spine_app_tests.exe"
+    if not spine_exe.is_file():
+        matches = list(spine_build.rglob("nova_runtime_spine_app_tests.exe"))
+        spine_exe = matches[0] if matches else spine_exe
+    try:
+        sr = _run_cmd([str(spine_exe)], cwd=out_dir, timeout=TIMEOUT_RUN_S)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "spine_app_run", "reason": f"timeout after {TIMEOUT_RUN_S}s"}
+    if (sr.returncode != 0 or "PASS P23 Spine Runtime2DApp (NullDevice)" not in sr.stdout
+            or "PASS CORE40/50 Spine+UI+Offscreen+Modal+Rebind" not in sr.stdout
+            or "delta8=0" not in sr.stdout):
+        return {"status": "FAIL", "step": "spine_app_run", "returncode": sr.returncode,
+                "output": (sr.stdout + sr.stderr)[-4000:]}
+    result["spineAppStatus"] = "PASS"
+    result["spineAppOutput"] = sr.stdout.strip()
+    return result
+
+
 def run_p21_op_table_parity() -> dict[str, Any]:
     script = REPO_ROOT / "tools/binding_generator/presentation_ops.py"
     if not script.is_file():
         return {"status": "FAIL", "error": f"missing {script}"}
-    proc = subprocess.run(
-        [sys.executable, "-B", str(script), "--verify-repo", str(REPO_ROOT)],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        proc = _run_cmd(
+            [sys.executable, "-B", str(script), "--verify-repo", str(REPO_ROOT)],
+            cwd=REPO_ROOT,
+            timeout=TIMEOUT_TOOL_S,
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "step": "p21_op_table_parity", "reason": f"timeout after {TIMEOUT_TOOL_S}s"}
     return {
         "status": "PASS" if proc.returncode == 0 else "FAIL",
         "returncode": proc.returncode,
@@ -698,8 +1050,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail instead of skipping when slangc is unavailable for TD-019 live Slang verification",
     )
+    parser.add_argument("--rmlui-dir", type=Path, default=None, help="Optional RmlUi source directory")
+    parser.add_argument("--spine-vendor-dir", type=Path, default=None, help="Optional official Spine 4.2 vendor directory")
     args = parser.parse_args(argv)
-    out_dir = args.output.resolve()
+    out_dir = validate_output_dir(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     all_keys = (
@@ -709,6 +1063,7 @@ def main(argv: list[str] | None = None) -> int:
         "v00Exports",
         "td019LiveSlang",
         "liveRuntimeE2E",
+        "combinedSpineTd030",
     )
 
     report: dict[str, Any] = {
@@ -722,9 +1077,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.cpp_only:
         report["v00Exports"] = run_v00_exports(out_dir)
         report["td019LiveSlang"] = run_td019_live_slang_check(out_dir)
-        report["liveRuntimeE2E"] = run_live_runtime_e2e(out_dir, clean=args.clean)
+        report["liveRuntimeE2E"] = run_live_runtime_e2e(out_dir, clean=args.clean, rmlui_dir=args.rmlui_dir)
+        report["combinedSpineTd030"] = run_combined_spine_td030_regression(
+            out_dir,
+            clean=args.clean,
+            rmlui_dir=args.rmlui_dir,
+            spine_vendor_dir=args.spine_vendor_dir,
+        )
     else:
-        for omitted in ("v00Exports", "td019LiveSlang", "liveRuntimeE2E"):
+        for omitted in ("v00Exports", "td019LiveSlang", "liveRuntimeE2E", "combinedSpineTd030"):
             report[omitted] = {
                 "status": "SKIPPED_CPP_ONLY",
                 "reason": "omitted by --cpp-only",

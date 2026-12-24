@@ -2592,6 +2592,13 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileFrame(const RenderConte
     // 3. Classify cache hit vs exact invalidation reason(s).
     const PlanInvalidationReason invalidation = ClassifyCacheInvalidation(context, viewport);
     const bool cacheHit = (invalidation == PlanInvalidationReason::None);
+    // DEFECT-CORE50-01: when the active RHI device epoch changes across OnDeviceLost()/RebindDevice(),
+    // purge dead-device resource handles from m_committedVersions before compiling lifetimes so
+    // repeated device rebuilds maintain 0 B steady-state host memory growth and bounded scan cost.
+    const rhi::u64 currentDeviceEpoch = static_cast<rhi::u64>(context.device->GetEpoch());
+    if (m_activeDeviceEpoch != 0u && currentDeviceEpoch != 0u && currentDeviceEpoch != m_activeDeviceEpoch) {
+        m_committedVersions.Clear();
+    }
     rhi::u64 offscreenPeakBytes = m_cachedOffscreenPeakBytes;
     u32 peakTransientAttachments = m_cachedPeakTransientAttachments;
     rhi::u64 peakTransientBytes = m_cachedPeakTransientBytes;
