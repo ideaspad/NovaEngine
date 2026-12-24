@@ -49,6 +49,53 @@ namespace {
     return device.WriteBuffer(buffer, offset, bytes).Code();
 }
 
+// Release matching RmlUi FileTextureDatabase entries for this render interface so live UI <img>
+// elements reload updated pixels/dimensions on next render and old GPU textures retire cleanly
+// during live execution (CORE-49 G-03). CallbackTextureDatabase (glyph atlas) is untouched.
+[[nodiscard]] NOVA_UI_NOINLINE bool InvalidateRmlCachedTexturesForPath(NovaRmlRenderInterface* self, StringView path,
+                                                                       bool relayoutLiveDocs) noexcept {
+    if (self == nullptr || path.IsEmpty()) {
+        return false;
+    }
+    bool releasedAny = false;
+    const Rml::StringList sources = Rml::GetTextureSourceList();
+    for (size_t i = 0u; i < sources.size(); ++i) {
+        const Rml::String& src = sources[i];
+        const StringView srcView(src.c_str(), src.size());
+        if (PathMatchesAsset(srcView, path)) {
+            if (Rml::ReleaseTexture(src, self)) {
+                releasedAny = true;
+            }
+        }
+    }
+    if (!releasedAny) {
+        const Rml::String direct(path.Data(), path.Size());
+        if (Rml::ReleaseTexture(direct, self)) {
+            releasedAny = true;
+        }
+    }
+    if (releasedAny) {
+        const int numContexts = Rml::GetNumContexts();
+        for (int c = 0; c < numContexts; ++c) {
+            Rml::Context* ctx = Rml::GetContext(c);
+            if (ctx == nullptr) {
+                continue;
+            }
+            const int numDocs = ctx->GetNumDocuments();
+            for (int d = 0; d < numDocs; ++d) {
+                Rml::ElementDocument* doc = ctx->GetDocument(d);
+                if (auto* tracked = rmlui_dynamic_cast<NovaTrackedDocument*>(doc)) {
+                    tracked->InvalidateLayout();
+                    if (relayoutLiveDocs) {
+                        doc->UpdateDocument();
+                    }
+                }
+            }
+        }
+    }
+    return releasedAny;
+}
+
 } // namespace
 
 Result<void> NovaRmlRenderInterface::Initialize(AllocatorContext allocator, rhi::IDevice* device,
@@ -160,19 +207,26 @@ Result<void> NovaRmlRenderInterface::RegisterTextureAsset(StringView path, uint3
     if (rgbaPixels.Size() < expected) {
         return Result<void>::Failure(MakeUiError(ErrorCode::BufferTooSmall, "texture RGBA bytes too small", 2));
     }
-    // Update existing entry in-place if path already registered.
+    // Update existing entry in-place if path already registered (atomic staging preserves old bytes on OOM).
     for (size_t i = 0; i < m_textureAssets.Size(); ++i) {
         if (m_textureAssets.Data()[i].path.Equals(path)) {
             RegisteredTextureAsset& existing = m_textureAssets.Data()[i];
-            if (!ResizeBytes(existing.rgba, expected)) {
+            Array<uint8_t> staged(m_allocator);
+            if (!ResizeBytes(staged, expected)) {
                 return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "texture asset update OOM", 3));
             }
-            memcpy(existing.rgba.Data(), rgbaPixels.Data(), expected);
+            memcpy(staged.Data(), rgbaPixels.Data(), expected);
+            const rhi::TextureHandle prevExt = existing.externalOwned ? existing.externalTexture : rhi::TextureHandle{};
+            existing.rgba = std::move(staged);
             existing.width = width;
             existing.height = height;
             existing.externalOwned = false;
             existing.externalTexture = rhi::TextureHandle{};
             ++existing.assetVersion;
+            const bool released = InvalidateRmlCachedTexturesForPath(this, path, !m_rendering);
+            if (prevExt.IsValid() && !released) {
+                NotifyExternalInvalidation(prevExt, UiBridgeTextureInvalidationReason::TextureReleased);
+            }
             return Result<void>::Success();
         }
     }
@@ -193,6 +247,7 @@ Result<void> NovaRmlRenderInterface::RegisterTextureAsset(StringView path, uint3
         }
     }
     (void)m_textureAssets.TryPushBack(std::move(asset));
+    (void)InvalidateRmlCachedTexturesForPath(this, path, !m_rendering);
     return Result<void>::Success();
 }
 
@@ -205,12 +260,17 @@ Result<void> NovaRmlRenderInterface::RegisterExternalTextureAsset(StringView pat
     for (size_t i = 0; i < m_textureAssets.Size(); ++i) {
         if (m_textureAssets.Data()[i].path.Equals(path)) {
             RegisteredTextureAsset& existing = m_textureAssets.Data()[i];
+            const rhi::TextureHandle prevExt = existing.externalOwned ? existing.externalTexture : rhi::TextureHandle{};
             existing.width = width;
             existing.height = height;
             existing.externalOwned = true;
             existing.externalTexture = texture;
             existing.assetVersion = assetVersion;
             existing.rgba.Reset();
+            const bool released = InvalidateRmlCachedTexturesForPath(this, path, !m_rendering);
+            if (prevExt.IsValid() && prevExt != texture && !released) {
+                NotifyExternalInvalidation(prevExt, UiBridgeTextureInvalidationReason::TextureReleased);
+            }
             return Result<void>::Success();
         }
     }
@@ -228,6 +288,7 @@ Result<void> NovaRmlRenderInterface::RegisterExternalTextureAsset(StringView pat
         }
     }
     (void)m_textureAssets.TryPushBack(std::move(asset));
+    (void)InvalidateRmlCachedTexturesForPath(this, path, !m_rendering);
     return Result<void>::Success();
 }
 
@@ -240,12 +301,14 @@ void NovaRmlRenderInterface::UnregisterTextureAsset(StringView path) noexcept {
                 m_textureAssets.Data()[i] = std::move(m_textureAssets.Data()[last]);
             }
             m_textureAssets.PopBack();
-            if (ext.IsValid()) {
+            const bool released = InvalidateRmlCachedTexturesForPath(this, path, false);
+            if (ext.IsValid() && !released) {
                 NotifyExternalInvalidation(ext, UiBridgeTextureInvalidationReason::TextureReleased);
             }
             return;
         }
     }
+    (void)InvalidateRmlCachedTexturesForPath(this, path, false);
 }
 
 void NovaRmlRenderInterface::SetTextureAssetProvider(UiTextureAssetResolveFn fn, void* userData) noexcept {

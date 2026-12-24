@@ -104,6 +104,29 @@ void ClearRuntimeUiToasts(Runtime2DApp& app) noexcept;
                                                          ui::UiFixedText<256>& outText) noexcept;
 [[nodiscard]] Result<bool> RecallScriptUiChatHistoryNext(Runtime2DApp& app, StringView chatId,
                                                          ui::UiFixedText<256>& outText) noexcept;
+
+// CORE-49: Unified {Theme, Font, Atlas} atomic UI hot-reload coordinator & render diagnostics (runtime_app_ui_assets.cpp).
+[[nodiscard]] Result<uint64_t> BeginRuntimeUiAssetHotReloadBatch(
+    Runtime2DApp& app, StringView themeConfigJsonUtf8, StringView targetThemeId, StringView fontFamily,
+    Span<const uint8_t> fontBytes, uint16_t fontWeight, bool fontItalic, bool fontFallback,
+    ui::IGlyphRasterizer* candidateRasterizer, Span<const StringView> atlasPaths, Span<const uint32_t> atlasWidths,
+    Span<const uint32_t> atlasHeights, Span<const Span<const uint8_t>> atlasRgbaSpans,
+    Span<const StringView> retireAtlasPaths) noexcept;
+[[nodiscard]] Result<void> CommitRuntimeUiAssetHotReloadBatch(Runtime2DApp& app, uint64_t batchTicket) noexcept;
+[[nodiscard]] Result<void> RollbackRuntimeUiAssetHotReloadBatch(Runtime2DApp& app, uint64_t batchTicket) noexcept;
+[[nodiscard]] Result<void> ApplyRuntimeUiAssetHotReloadBatch(
+    Runtime2DApp& app, StringView themeConfigJsonUtf8, StringView targetThemeId, StringView fontFamily,
+    Span<const uint8_t> fontBytes, uint16_t fontWeight, bool fontItalic, bool fontFallback,
+    ui::IGlyphRasterizer* candidateRasterizer, Span<const StringView> atlasPaths, Span<const uint32_t> atlasWidths,
+    Span<const uint32_t> atlasHeights, Span<const Span<const uint8_t>> atlasRgbaSpans,
+    Span<const StringView> retireAtlasPaths) noexcept;
+[[nodiscard]] ui::UiRenderStats QueryRuntimeUiRenderStats(const Runtime2DApp& app) noexcept;
+[[nodiscard]] int32_t QueryRuntimeUiPrimaryFontVersion(const Runtime2DApp& app, int32_t pixelSize) noexcept;
+[[nodiscard]] Result<void> RegisterRuntimeUiTextureAsset(Runtime2DApp& app, StringView path, uint32_t width,
+                                                         uint32_t height, Span<const uint8_t> rgbaPixels) noexcept;
+void UnregisterRuntimeUiTextureAsset(Runtime2DApp& app, StringView path) noexcept;
+[[nodiscard]] uint64_t QueryRuntimeUiLastFrameDrawSignature(const Runtime2DApp& app, uint32_t* outDrawCount,
+                                                            uint64_t* outFirstImageTexHandle) noexcept;
 } // namespace nova::runtime2d
 
 namespace {
@@ -571,6 +594,7 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
               ErrorCode::NotFound);
 
         // 2b. Theme with broken RCSS, missing required token, and collapsed hit-target button
+        // CORE-49 G-01a: failed MountRuntimeUiThemeConfigJson MUST unregister newlyRegistered themes!
         CHECK(MountRuntimeUiThemeConfigJson(
                   app, StringView("{\"ui\":{\"defaultTheme\":\"bad_rcss\",\"themes\":[{\"id\":\"bad_rcss\","
                                   "\"stylesheet\":\"missing_file.rcss\",\"inlineStylesheet\":false,"
@@ -580,11 +604,13 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
                                   "{\"name\":\"spacing.gap\",\"kind\":\"spacing\",\"value\":8},"
                                   "{\"name\":\"font.scale.title\",\"kind\":\"fontScale\",\"value\":1.0}]}]}}"))
                   .IsErr());
+        CHECK(QueryRuntimeUiThemeState(app).registeredThemeCount == beforeInvalid.registeredThemeCount);
 
         CHECK(MountRuntimeUiThemeConfigJson(
                   app, StringView("{\"ui\":{\"defaultTheme\":\"incomplete_toks\",\"themes\":[{\"id\":\"incomplete_toks\","
                                   "\"tokens\":[{\"name\":\"color.panel.bg\",\"kind\":\"color\",\"value\":\"#112233ff\"}]}]}}"))
                   .Code() == ErrorCode::NotFound);
+        CHECK(QueryRuntimeUiThemeState(app).registeredThemeCount == beforeInvalid.registeredThemeCount);
 
         // Register a theme with collapsed hit-target stylesheet (hides button!)
         ui::UiThemeToken collapseToks[5] = {
@@ -1896,6 +1922,18 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         CHECK(strstr(slot2Text.CStr(), "Row#5011") != nullptr);
         CHECK(strstr(slot2Text.CStr(), "ASYNC_OK_5011") != nullptr);
 
+        // SetItemProvider swap MUST bump bindGeneration on active slots so pre-swap async completions are rejected!
+        {
+            const uint64_t preSwapGen = vlist.FindBindingForItem(5010u)->bindGeneration;
+            vlist.SetItemProvider(&Core47BackingStore::Provide, &store);
+            const ui::UiVirtualListRowBinding* postSwapBind = vlist.FindBindingForItem(5010u);
+            CHECK(postSwapBind != nullptr && postSwapBind->bindGeneration > preSwapGen);
+            ui::UiVirtualListItemData staleProviderPayload{};
+            staleProviderPayload.stableKey = key5011;
+            staleProviderPayload.primaryText.Assign(StringView("STALE_PRE_PROVIDER_SWAP"));
+            CHECK(!vlist.TryCommitAsyncRowData(2u, preSwapGen, staleProviderPayload, key5011));
+        }
+
         // 8c. Item deletion shifting selection, G-02 inactive tail slot reset + generation bump,
         //     delete-all -> re-insert recovery, & focus fallback on row removal
         const uint64_t selKey = store.rows.Data()[5005u].stableKey;
@@ -2112,6 +2150,508 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         OK(uiSys.DestroyContext(uiCtx));
         uiSys.Shutdown();
         CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
+    }
+
+    // ------------------------------------------------------------------------
+    // 9. CORE-49: UI Asset Hot-Reload (Theme/Font/Atlas), Tail-Failure Rollback,
+    //    Same-ID Retry, In-Place Texture Swap & Live GPU Reclamation (0 leaks)
+    // ------------------------------------------------------------------------
+    {
+        auto fillSolidRgba = [](Array<uint8_t>& buf, uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b,
+                                uint8_t a) noexcept -> bool {
+            buf.Clear();
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+            if (!buf.Reserve(total)) {
+                return false;
+            }
+            for (size_t i = 0u; i < total; i += 4u) {
+                (void)buf.TryPushBack(r);
+                (void)buf.TryPushBack(g);
+                (void)buf.TryPushBack(b);
+                (void)buf.TryPushBack(a);
+            }
+            return true;
+        };
+
+        // 9b. CORE-49 G-03: In-place UI <img> texture reload, intrinsic resize, live GPU reclamation, & 80-round soak
+        uint32_t g03TexReleased = 0u;
+        uint32_t g03SoakReleased = 0u;
+        {
+            render::Graphics2D g2d;
+            OK(g2d.Initialize(heap.Context(), 512u, 8192u, 16384u));
+
+            ui::UiSystem uiSys;
+            ui::UiSystemConfig uiCfg{};
+            uiCfg.allocator = heap.Context();
+            uiCfg.device = &dev;
+            uiCfg.graphics2D = &g2d;
+            OK(uiSys.Initialize(uiCfg));
+
+            const Result<ui::UiContextHandle> ctxRes = uiSys.CreateContext(StringView("core49_g03_ctx"), 640, 384, 1.0f);
+            CHECK(ctxRes.IsOk());
+            const ui::UiContextHandle uiCtx = ctxRes.Value();
+
+            ui::UiWindowStack stack;
+            ui::UiWindowStackConfig stCfg{};
+            stCfg.allocator = heap.Context();
+            stCfg.uiSystem = &uiSys;
+            stCfg.context = uiCtx;
+            stCfg.initialLocaleTag = StringView("en-US");
+            OK(stack.Initialize(stCfg));
+
+            Array<uint8_t> red32(heap.Context());
+            Array<uint8_t> green32(heap.Context());
+            Array<uint8_t> blue48(heap.Context());
+            CHECK(fillSolidRgba(red32, 32u, 32u, 220u, 40u, 40u, 255u));
+            CHECK(fillSolidRgba(green32, 32u, 32u, 40u, 220u, 60u, 255u));
+            CHECK(fillSolidRgba(blue48, 48u, 48u, 40u, 90u, 230u, 255u));
+
+            OK(uiSys.RegisterTextureAsset(StringView("sheet.rgba"), 32u, 32u, red32.AsSpan()));
+
+            static const char* kImgWinRml =
+                "<rml><head><style>"
+                "body { font-family: NovaCJK; font-size: 16px; position: absolute; left: 0px; top: 0px; width: 640px; height: 384px; }"
+                "#icon_box { position: absolute; left: 20px; top: 20px; }"
+                "#hero_img { display: inline-block; }"
+                "</style></head><body><div id=\"icon_box\"><img id=\"hero_img\" src=\"sheet.rgba\"/></div></body></rml>";
+
+            ui::UiWindowDesc imgWin{};
+            imgWin.windowId = StringView("img_hot_win");
+            imgWin.mode = ui::UiWindowMode::Overlay;
+            imgWin.rmlContent = StringView(kImgWinRml);
+            imgWin.isInlineRml = true;
+            OK(stack.PushWindow(imgWin));
+            OK(stack.Update(0.0));
+
+            auto renderAndFindImgHandle = [&]() noexcept -> uint64_t {
+                g2d.BeginFrame();
+                if (uiSys.RenderContext(uiCtx, &g2d).IsErr()) {
+                    return 0u;
+                }
+                const Span<const ui::UiDrawRecord> draws = uiSys.LastFrameDraws();
+                uint64_t found = 0u;
+                for (size_t i = 0u; i < draws.Size(); ++i) {
+                    if (draws[i].textureHandle != 0u && draws[i].vertexCount == 4u && draws[i].indexCount == 6u) {
+                        found = draws[i].textureHandle;
+                        break;
+                    }
+                }
+                const rhi::SubmissionToken tok = dev.LastSubmittedToken();
+                uiSys.NotifyFrameSubmitted(tok);
+                dev.CompleteAllSubmissions();
+                (void)uiSys.CollectDeferredDeletions(tok);
+                return found;
+            };
+
+            const uint64_t tex1 = renderAndFindImgHandle();
+            CHECK(tex1 != 0u);
+            const ui::UiRectI rect1 = stack.GetWindowElementRect(StringView("img_hot_win"), StringView("hero_img")).Value();
+            CHECK(rect1.width == 32 && rect1.height == 32);
+            const ui::UiRenderStats st1 = uiSys.GetRenderStats();
+            CHECK(st1.activeTextures == 1u && st1.texturesReleased == 0u);
+
+            // Truncated RGBA8 update MUST fail closed without swapping or releasing live texture!
+            CHECK(uiSys.RegisterTextureAsset(StringView("sheet.rgba"), 32u, 32u, Span<const uint8_t>(red32.Data(), 16u))
+                      .Code() == ErrorCode::BufferTooSmall);
+            const uint64_t texAfterBad = renderAndFindImgHandle();
+            CHECK(texAfterBad == tex1);
+            CHECK(uiSys.GetRenderStats().activeTextures == 1u && uiSys.GetRenderStats().texturesReleased == 0u);
+
+            // In-place same-size hot-reload MUST release old texture and load new texture on live doc!
+            OK(uiSys.RegisterTextureAsset(StringView("sheet.rgba"), 32u, 32u, green32.AsSpan()));
+            CHECK(uiSys.GetRenderStats().texturesReleased >= 1u);
+            OK(stack.Update(0.0));
+            const uint64_t tex2 = renderAndFindImgHandle();
+            CHECK(tex2 != 0u && tex2 != tex1);
+            CHECK(uiSys.GetRenderStats().activeTextures == 1u);
+
+            // In-place resized hot-reload (32x32 -> 48x48) MUST swap handle AND update intrinsic DOM dimensions!
+            OK(uiSys.RegisterTextureAsset(StringView("sheet.rgba"), 48u, 48u, blue48.AsSpan()));
+            OK(stack.Update(0.0));
+            const uint64_t tex3 = renderAndFindImgHandle();
+            CHECK(tex3 != 0u && tex3 != tex2);
+            const ui::UiRectI rect3 = stack.GetWindowElementRect(StringView("img_hot_win"), StringView("hero_img")).Value();
+            CHECK(rect3.width == 48 && rect3.height == 48);
+            CHECK(uiSys.GetRenderStats().activeTextures == 1u && uiSys.GetRenderStats().texturesReleased >= 2u);
+
+            // 80 consecutive in-place hot-reload rounds (> legacy 64 cap) MUST never exhaust bridge texture slots!
+            uint64_t prevSoakTex = tex3;
+            for (uint32_t round = 0u; round < 80u; ++round) {
+                const Span<const uint8_t> pixels = (round % 2u == 0u) ? red32.AsSpan() : green32.AsSpan();
+                OK(uiSys.RegisterTextureAsset(StringView("sheet.rgba"), 32u, 32u, pixels));
+                OK(stack.Update(0.0));
+                const uint64_t curTex = renderAndFindImgHandle();
+                CHECK(curTex != 0u && curTex != prevSoakTex);
+                CHECK(uiSys.GetRenderStats().activeTextures == 1u);
+                prevSoakTex = curTex;
+            }
+            g03SoakReleased = uiSys.GetRenderStats().texturesReleased;
+            CHECK(g03SoakReleased >= 82u);
+
+            // Close document + UnregisterTextureAsset MUST release and reclaim GPU texture DURING live execution!
+            OK(stack.CloseWindow(StringView("img_hot_win")));
+            OK(stack.Update(0.0));
+            uiSys.UnregisterTextureAsset(StringView("sheet.rgba"));
+            dev.CompleteAllSubmissions();
+            (void)uiSys.CollectDeferredDeletions(dev.LastSubmittedToken());
+            const ui::UiRenderStats stAfterUnreg = uiSys.GetRenderStats();
+            g03TexReleased = stAfterUnreg.texturesReleased;
+            CHECK(stAfterUnreg.activeTextures == 0u && stAfterUnreg.texturesReleased >= 83u);
+            CHECK(stAfterUnreg.deferredPendingGeometries == 0u);
+
+            stack.Shutdown();
+            OK(uiSys.DestroyContext(uiCtx));
+            uiSys.Shutdown();
+            CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
+        }
+
+        // 9a & 9c. CORE-49 G-01a + G-04: Runtime2DApp Theme JSON rollback/same-ID retry AND unified
+        //          {Theme, Font, Atlas} two-phase + one-shot hot-reload batch (before-fail, after-fail,
+        //          fixed next-valid single-switch, stale ticket rejection, & 0 leaks)!
+        {
+            class FaultyProbeRasterizer final : public ui::IGlyphRasterizer {
+            public:
+                [[nodiscard]] ui::GlyphRasterizerBackend BackendKind() const noexcept override {
+                    return ui::GlyphRasterizerBackend::DesktopDeterministic;
+                }
+                [[nodiscard]] ui::FontFaceMetrics QueryFaceMetrics(StringView, uint16_t px, uint16_t,
+                                                                   float scale) const noexcept override {
+                    ui::FontFaceMetrics m{};
+                    m.pixelSize = static_cast<int32_t>(px);
+                    m.scale = scale;
+                    return m;
+                }
+                [[nodiscard]] bool RasterizeGlyph(const ui::GlyphRasterizeRequest&, Span<uint8_t>,
+                                                  ui::RasterizedGlyphInfo& outInfo) noexcept override {
+                    outInfo = ui::RasterizedGlyphInfo{};
+                    outInfo.found = false;
+                    outInfo.hostFailed = true;
+                    return false;
+                }
+            };
+
+            UiScriptTestHost host{};
+            Runtime2DApp app;
+            ProjectConfig cfg{};
+            cfg.allocator = heap.Context();
+            cfg.device = &dev;
+            cfg.scriptHost = &host;
+            cfg.gameId = StringView("core49_hotreload");
+            cfg.buildId = StringView("r18-core49");
+            cfg.sessionId = 9491u;
+            cfg.initialSceneName = StringView("stage_01");
+            cfg.initialLocale = StringView("en-US");
+            cfg.width = 640u;
+            cfg.height = 384u;
+            cfg.enableUi = true;
+            cfg.headless = false;
+            cfg.workerThreadCount = 0u;
+            cfg.simulationMode = SimulationMode::ScriptDriven;
+            cfg.simulationModeExplicit = true;
+            cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+            cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+            cfg.rmlOverrideUtf8 = StringView(kThemedHudRml);
+            cfg.rcssOverrideUtf8 = StringView(kThemedHudRcss);
+            cfg.configureHud = &ConfigureThemedHud;
+
+            g_observedStack = nullptr;
+            OK(app.Initialize(cfg));
+            CHECK(g_observedStack != nullptr);
+
+            // Seed initial UI texture assets (sheet.rgba + old_badge.rgba) and push a settings window with <img> & focus.
+            Array<uint8_t> sheetV1(heap.Context());
+            Array<uint8_t> sheetV2(heap.Context());
+            Array<uint8_t> oldBadge(heap.Context());
+            CHECK(fillSolidRgba(sheetV1, 32u, 32u, 200u, 50u, 50u, 255u));
+            CHECK(fillSolidRgba(sheetV2, 48u, 48u, 50u, 210u, 90u, 255u));
+            CHECK(fillSolidRgba(oldBadge, 16u, 16u, 230u, 200u, 40u, 255u));
+            OK(RegisterRuntimeUiTextureAsset(app, StringView("sheet.rgba"), 32u, 32u, sheetV1.AsSpan()));
+            OK(RegisterRuntimeUiTextureAsset(app, StringView("old_badge.rgba"), 16u, 16u, oldBadge.AsSpan()));
+
+            static const char* kSettingsHotRml =
+                "<rml><head><link type=\"text/rcss\" href=\"default_hud.rcss\"/></head>"
+                "<body><div id=\"settings_panel\" style=\"position:absolute;left:24px;top:160px;width:340px;height:180px;\">"
+                "<img id=\"hero_icon\" src=\"sheet.rgba\"/>"
+                "<img id=\"old_badge\" src=\"old_badge.rgba\"/>"
+                "<button id=\"btn_apply\" style=\"display:block;width:120px;height:32px;\">Apply</button>"
+                "</div></body></rml>";
+            StringView reqHits[1] = {StringView("btn_apply")};
+            UiWindowRequest setWin{};
+            setWin.windowId = StringView("settings_hot");
+            setWin.mode = UiLayerMode::Overlay;
+            setWin.rmlContent = StringView(kSettingsHotRml);
+            setWin.defaultFocusElementId = StringView("btn_apply");
+            setWin.requiredHitElementIds = Span<const StringView>(reqHits, 1u);
+            OK(app.PushUiWindow(setWin));
+            OK(g_observedStack->FocusWindowElement(StringView("settings_hot"), StringView("btn_apply")));
+            OK(app.RenderFrame());
+            dev.CompleteAllSubmissions();
+
+            // 9a. G-01a exact repro: MountRuntimeUiThemeConfigJson fails on broken RCSS -> 0 reg leak -> fixed same-ID succeeds!
+            const ui::UiThemeState g01Before = QueryRuntimeUiThemeState(app);
+            static const char* kHotV2BrokenRcssJson =
+                "{\"ui\":{\"defaultTheme\":\"hot_v2\",\"themes\":[{\"id\":\"hot_v2\","
+                "\"stylesheet\":\"body { width: 640px; height: 384px; } button { broken_decl\",\"inlineStylesheet\":true,"
+                "\"tokens\":[{\"name\":\"color.panel.bg\",\"kind\":\"color\",\"value\":\"#223344ff\"},"
+                "{\"name\":\"color.text.primary\",\"kind\":\"color\",\"value\":\"#ffffffff\"},"
+                "{\"name\":\"spacing.panel\",\"kind\":\"spacing\",\"value\":14},"
+                "{\"name\":\"spacing.gap\",\"kind\":\"spacing\",\"value\":8},"
+                "{\"name\":\"font.scale.title\",\"kind\":\"fontScale\",\"value\":1.2}]}]}}";
+            CHECK(MountRuntimeUiThemeConfigJson(app, StringView(kHotV2BrokenRcssJson)).IsErr());
+            const ui::UiThemeState g01AfterFail = QueryRuntimeUiThemeState(app);
+            CHECK(g01AfterFail.registeredThemeCount == g01Before.registeredThemeCount);
+            CHECK(g01AfterFail.themeGeneration == g01Before.themeGeneration);
+            CHECK(g01AfterFail.activeThemeId.Equals(g01Before.activeThemeId.View()));
+            CHECK(!g01AfterFail.hasPendingSwitch);
+
+            // Fixed same-ID "hot_v2" JSON MUST succeed (NO AlreadyExists leak!)
+            static const char* kHotV2FixedJson =
+                "{\"ui\":{\"defaultTheme\":\"hot_v2\",\"themes\":[{\"id\":\"hot_v2\","
+                "\"tokens\":[{\"name\":\"color.panel.bg\",\"kind\":\"color\",\"value\":\"#223344ff\"},"
+                "{\"name\":\"color.text.primary\",\"kind\":\"color\",\"value\":\"#ffffffff\"},"
+                "{\"name\":\"spacing.panel\",\"kind\":\"spacing\",\"value\":14},"
+                "{\"name\":\"spacing.gap\",\"kind\":\"spacing\",\"value\":8},"
+                "{\"name\":\"font.scale.title\",\"kind\":\"fontScale\",\"value\":1.2}]}]}}";
+            OK(MountRuntimeUiThemeConfigJson(app, StringView(kHotV2FixedJson)));
+            const ui::UiThemeState g01AfterRetry = QueryRuntimeUiThemeState(app);
+            CHECK(g01AfterRetry.activeThemeId.Equals(StringView("hot_v2")));
+            CHECK(g01AfterRetry.registeredThemeCount == g01Before.registeredThemeCount + 1u);
+            CHECK(g01AfterRetry.themeGeneration == g01Before.themeGeneration + 1u);
+
+            // Render once after hot_v2 and capture complete before-fail baseline for unified {Theme, Font, Atlas} batch!
+            OK(app.RenderFrame());
+            dev.CompleteAllSubmissions();
+            const ui::UiThemeState beforeUnified = QueryRuntimeUiThemeState(app);
+            const ui::UiRectI panelRectBefore =
+                g_observedStack->GetWindowElementRect(StringView("settings_hot"), StringView("settings_panel")).Value();
+            const ui::UiRectI iconRectBefore =
+                g_observedStack->GetWindowElementRect(StringView("settings_hot"), StringView("hero_icon")).Value();
+            CHECK(iconRectBefore.width == 32 && iconRectBefore.height == 32);
+            CHECK(g_observedStack->GetFocusedElementId() == StringView("btn_apply"));
+            const int32_t fontVerBefore = QueryRuntimeUiPrimaryFontVersion(app, 16);
+            uint32_t drawCountBefore = 0u;
+            uint64_t imgTexBefore = 0u;
+            const uint64_t drawSigBefore =
+                QueryRuntimeUiLastFrameDrawSignature(app, &drawCountBefore, &imgTexBefore);
+            CHECK(drawCountBefore > 0u && imgTexBefore != 0u);
+
+            auto verifyExactPreservation = [&]() noexcept -> bool {
+                const ui::UiThemeState stNow = QueryRuntimeUiThemeState(app);
+                CHECK(stNow.activeThemeId.Equals(beforeUnified.activeThemeId.View()));
+                CHECK(stNow.themeGeneration == beforeUnified.themeGeneration);
+                CHECK(stNow.registeredThemeCount == beforeUnified.registeredThemeCount);
+                CHECK(!stNow.hasPendingSwitch);
+                CHECK(g_observedStack->GetFocusedElementId() == StringView("btn_apply"));
+                const ui::UiRectI pRect =
+                    g_observedStack->GetWindowElementRect(StringView("settings_hot"), StringView("settings_panel"))
+                        .Value();
+                const ui::UiRectI iRect =
+                    g_observedStack->GetWindowElementRect(StringView("settings_hot"), StringView("hero_icon")).Value();
+                CHECK(pRect.x == panelRectBefore.x && pRect.y == panelRectBefore.y &&
+                      pRect.width == panelRectBefore.width && pRect.height == panelRectBefore.height);
+                CHECK(iRect.width == 32 && iRect.height == 32);
+                CHECK(QueryRuntimeUiPrimaryFontVersion(app, 16) == fontVerBefore);
+                OK(app.RenderFrame());
+                dev.CompleteAllSubmissions();
+                uint32_t drawCountNow = 0u;
+                uint64_t imgTexNow = 0u;
+                const uint64_t drawSigNow = QueryRuntimeUiLastFrameDrawSignature(app, &drawCountNow, &imgTexNow);
+                CHECK(drawCountNow == drawCountBefore && imgTexNow == imgTexBefore && drawSigNow == drawSigBefore);
+                return true;
+            };
+
+            // Minimal valid SFNT header (TrueType 0x00010000, numTables=1, 12 + 16 = 28 bytes) vs corrupt bytes.
+            const uint8_t validSfntBytes[28] = {
+                0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x01u, 0x00u, 0x10u, 0x00u, 0x00u, 0x00u, 0x00u,
+                'h',   'e',   'a',   'd',   0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x1Cu,
+                0x00u, 0x00u, 0x00u, 0x00u};
+            const uint8_t corruptFontBytes[8] = {0xDEu, 0xADu, 0xBEu, 0xEFu, 0x00u, 0xFFu, 0x13u, 0x37u};
+
+            static const char* kUnifiedV2Json =
+                "{\"ui\":{\"defaultTheme\":\"unified_v2\",\"themes\":[{\"id\":\"unified_v2\","
+                "\"tokens\":[{\"name\":\"color.panel.bg\",\"kind\":\"color\",\"value\":\"#331828ff\"},"
+                "{\"name\":\"color.text.primary\",\"kind\":\"color\",\"value\":\"#fff0d8ff\"},"
+                "{\"name\":\"spacing.panel\",\"kind\":\"spacing\",\"value\":20},"
+                "{\"name\":\"spacing.gap\",\"kind\":\"spacing\",\"value\":12},"
+                "{\"name\":\"font.scale.title\",\"kind\":\"fontScale\",\"value\":1.3}]}]}}";
+
+            // 9c-1. Tail failure #1: valid theme + valid font + valid atlas #1 + TRUNCATED last atlas #2!
+            {
+                const StringView paths[2] = {StringView("sheet.rgba"), StringView("tail_bad.rgba")};
+                const uint32_t widths[2] = {48u, 32u};
+                const uint32_t heights[2] = {48u, 32u};
+                const Span<const uint8_t> spans[2] = {sheetV2.AsSpan(), Span<const uint8_t>(sheetV1.Data(), 12u)};
+                CHECK(ApplyRuntimeUiAssetHotReloadBatch(
+                          app, StringView(kUnifiedV2Json), StringView(), StringView("NovaHotFont"),
+                          Span<const uint8_t>(validSfntBytes, sizeof(validSfntBytes)), 400u, false, false, nullptr,
+                          Span<const StringView>(paths, 2u), Span<const uint32_t>(widths, 2u),
+                          Span<const uint32_t>(heights, 2u), Span<const Span<const uint8_t>>(spans, 2u),
+                          Span<const StringView>())
+                          .Code() == ErrorCode::BufferTooSmall);
+                CHECK(verifyExactPreservation());
+            }
+
+            // 9c-2. Tail failure #2: valid theme + CORRUPT font bytes + valid atlas!
+            {
+                const StringView paths[1] = {StringView("sheet.rgba")};
+                const uint32_t widths[1] = {48u};
+                const uint32_t heights[1] = {48u};
+                const Span<const uint8_t> spans[1] = {sheetV2.AsSpan()};
+                CHECK(ApplyRuntimeUiAssetHotReloadBatch(
+                          app, StringView(kUnifiedV2Json), StringView(), StringView("NovaHotFont"),
+                          Span<const uint8_t>(corruptFontBytes, sizeof(corruptFontBytes)), 400u, false, false, nullptr,
+                          Span<const StringView>(paths, 1u), Span<const uint32_t>(widths, 1u),
+                          Span<const uint32_t>(heights, 1u), Span<const Span<const uint8_t>>(spans, 1u),
+                          Span<const StringView>())
+                          .Code() == ErrorCode::IncompatibleContent);
+                CHECK(verifyExactPreservation());
+            }
+
+            // 9c-3. Tail failure #3: valid theme + FAULTY candidate rasterizer + valid atlas!
+            {
+                FaultyProbeRasterizer badRast{};
+                const StringView paths[1] = {StringView("sheet.rgba")};
+                const uint32_t widths[1] = {48u};
+                const uint32_t heights[1] = {48u};
+                const Span<const uint8_t> spans[1] = {sheetV2.AsSpan()};
+                CHECK(ApplyRuntimeUiAssetHotReloadBatch(
+                          app, StringView(kUnifiedV2Json), StringView(), StringView("NovaHotFont"),
+                          Span<const uint8_t>(validSfntBytes, sizeof(validSfntBytes)), 400u, false, false, &badRast,
+                          Span<const StringView>(paths, 1u), Span<const uint32_t>(widths, 1u),
+                          Span<const uint32_t>(heights, 1u), Span<const Span<const uint8_t>>(spans, 1u),
+                          Span<const StringView>())
+                          .Code() == ErrorCode::InvalidState);
+                CHECK(verifyExactPreservation());
+            }
+
+            // 9c-4. Tail failure #4: broken RCSS theme + valid font + valid atlas!
+            {
+                static const char* kUnifiedBadRcssJson =
+                    "{\"ui\":{\"defaultTheme\":\"unified_v2\",\"themes\":[{\"id\":\"unified_v2\","
+                    "\"stylesheet\":\"missing_unified.rcss\",\"inlineStylesheet\":false,"
+                    "\"tokens\":[{\"name\":\"color.panel.bg\",\"kind\":\"color\",\"value\":\"#331828ff\"},"
+                    "{\"name\":\"color.text.primary\",\"kind\":\"color\",\"value\":\"#fff0d8ff\"},"
+                    "{\"name\":\"spacing.panel\",\"kind\":\"spacing\",\"value\":20},"
+                    "{\"name\":\"spacing.gap\",\"kind\":\"spacing\",\"value\":12},"
+                    "{\"name\":\"font.scale.title\",\"kind\":\"fontScale\",\"value\":1.3}]}]}}";
+                const StringView paths[1] = {StringView("sheet.rgba")};
+                const uint32_t widths[1] = {48u};
+                const uint32_t heights[1] = {48u};
+                const Span<const uint8_t> spans[1] = {sheetV2.AsSpan()};
+                CHECK(ApplyRuntimeUiAssetHotReloadBatch(
+                          app, StringView(kUnifiedBadRcssJson), StringView(), StringView("NovaHotFont"),
+                          Span<const uint8_t>(validSfntBytes, sizeof(validSfntBytes)), 400u, false, false, nullptr,
+                          Span<const StringView>(paths, 1u), Span<const uint32_t>(widths, 1u),
+                          Span<const uint32_t>(heights, 1u), Span<const Span<const uint8_t>>(spans, 1u),
+                          Span<const StringView>())
+                          .IsErr());
+                CHECK(verifyExactPreservation());
+            }
+
+            // 9c-5. Two-phase Begin -> pre-commit isolation -> explicit Rollback -> StaleLease guard!
+            {
+                const StringView paths[1] = {StringView("sheet.rgba")};
+                const uint32_t widths[1] = {48u};
+                const uint32_t heights[1] = {48u};
+                const Span<const uint8_t> spans[1] = {sheetV2.AsSpan()};
+                const Result<uint64_t> stagedRes = BeginRuntimeUiAssetHotReloadBatch(
+                    app, StringView(kUnifiedV2Json), StringView(), StringView("NovaHotFont"),
+                    Span<const uint8_t>(validSfntBytes, sizeof(validSfntBytes)), 400u, false, false, nullptr,
+                    Span<const StringView>(paths, 1u), Span<const uint32_t>(widths, 1u),
+                    Span<const uint32_t>(heights, 1u), Span<const Span<const uint8_t>>(spans, 1u),
+                    Span<const StringView>());
+                CHECK(stagedRes.IsOk() && stagedRes.Value() > 0u);
+                // While staged (before commit), active theme/layout/draw signature MUST still be old!
+                CHECK(QueryRuntimeUiThemeState(app).activeThemeId.Equals(StringView("hot_v2")));
+                CHECK(QueryRuntimeUiThemeState(app).themeGeneration == beforeUnified.themeGeneration);
+                // Second concurrent Begin MUST be rejected while first batch is active!
+                CHECK(BeginRuntimeUiAssetHotReloadBatch(
+                          app, StringView(), StringView("default"), StringView(), Span<const uint8_t>(), 400u, false,
+                          false, nullptr, Span<const StringView>(), Span<const uint32_t>(), Span<const uint32_t>(),
+                          Span<const Span<const uint8_t>>(), Span<const StringView>())
+                          .Code() == ErrorCode::InvalidState);
+                OK(RollbackRuntimeUiAssetHotReloadBatch(app, stagedRes.Value()));
+                // Stale ticket rollback/commit MUST fail with StaleLease!
+                CHECK(RollbackRuntimeUiAssetHotReloadBatch(app, stagedRes.Value()).Code() == ErrorCode::StaleLease);
+                CHECK(CommitRuntimeUiAssetHotReloadBatch(app, stagedRes.Value()).Code() == ErrorCode::StaleLease);
+                CHECK(verifyExactPreservation());
+            }
+
+            // 9c-6. Fixed next-valid unified reload: SINGLE switch of Theme + Font + Atlas + Retire old atlas!
+            const uint32_t texRelBeforeCommit = QueryRuntimeUiRenderStats(app).texturesReleased;
+            {
+                const StringView paths[1] = {StringView("sheet.rgba")};
+                const uint32_t widths[1] = {48u};
+                const uint32_t heights[1] = {48u};
+                const Span<const uint8_t> spans[1] = {sheetV2.AsSpan()};
+                const StringView retirePaths[1] = {StringView("old_badge.rgba")};
+                const Result<uint64_t> ticketRes = BeginRuntimeUiAssetHotReloadBatch(
+                    app, StringView(kUnifiedV2Json), StringView(), StringView("NovaHotFont"),
+                    Span<const uint8_t>(validSfntBytes, sizeof(validSfntBytes)), 400u, false, false, nullptr,
+                    Span<const StringView>(paths, 1u), Span<const uint32_t>(widths, 1u),
+                    Span<const uint32_t>(heights, 1u), Span<const Span<const uint8_t>>(spans, 1u),
+                    Span<const StringView>(retirePaths, 1u));
+                CHECK(ticketRes.IsOk() && ticketRes.Value() > 0u);
+                OK(CommitRuntimeUiAssetHotReloadBatch(app, ticketRes.Value()));
+                // Double commit & late rollback MUST return StaleLease (single switch guaranteed!).
+                CHECK(CommitRuntimeUiAssetHotReloadBatch(app, ticketRes.Value()).Code() == ErrorCode::StaleLease);
+                CHECK(RollbackRuntimeUiAssetHotReloadBatch(app, ticketRes.Value()).Code() == ErrorCode::StaleLease);
+            }
+
+            const ui::UiThemeState afterUnified = QueryRuntimeUiThemeState(app);
+            CHECK(afterUnified.activeThemeId.Equals(StringView("unified_v2")));
+            CHECK(afterUnified.themeGeneration == beforeUnified.themeGeneration + 1u);
+            CHECK(afterUnified.registeredThemeCount == beforeUnified.registeredThemeCount + 1u);
+            CHECK(!afterUnified.hasPendingSwitch);
+            CHECK(g_observedStack->GetFocusedElementId() == StringView("btn_apply"));
+            CHECK(QueryRuntimeUiPrimaryFontVersion(app, 16) > fontVerBefore);
+
+            OK(app.RenderFrame());
+            dev.CompleteAllSubmissions();
+            uint32_t drawCountAfter = 0u;
+            uint64_t imgTexAfter = 0u;
+            (void)QueryRuntimeUiLastFrameDrawSignature(app, &drawCountAfter, &imgTexAfter);
+            CHECK(imgTexAfter != 0u && imgTexAfter != imgTexBefore);
+            const ui::UiRectI iconRectAfter =
+                g_observedStack->GetWindowElementRect(StringView("settings_hot"), StringView("hero_icon")).Value();
+            CHECK(iconRectAfter.width == 48 && iconRectAfter.height == 48);
+            const ui::UiRenderStats rsAfterCommit = QueryRuntimeUiRenderStats(app);
+            CHECK(rsAfterCommit.texturesReleased >= texRelBeforeCommit + 2u);
+
+            // Verify Restart() cleans up an uncommitted staged batch without leaking themes or heap memory!
+            {
+                static const char* kRestartStagedJson =
+                    "{\"ui\":{\"defaultTheme\":\"restart_staged\",\"themes\":[{\"id\":\"restart_staged\","
+                    "\"tokens\":[{\"name\":\"color.panel.bg\",\"kind\":\"color\",\"value\":\"#101010ff\"},"
+                    "{\"name\":\"color.text.primary\",\"kind\":\"color\",\"value\":\"#ffffffff\"},"
+                    "{\"name\":\"spacing.panel\",\"kind\":\"spacing\",\"value\":10},"
+                    "{\"name\":\"spacing.gap\",\"kind\":\"spacing\",\"value\":8},"
+                    "{\"name\":\"font.scale.title\",\"kind\":\"fontScale\",\"value\":1.0}]}]}}";
+                const Result<uint64_t> pendingBeforeRestart = BeginRuntimeUiAssetHotReloadBatch(
+                    app, StringView(kRestartStagedJson), StringView(), StringView(), Span<const uint8_t>(), 400u,
+                    false, false, nullptr, Span<const StringView>(), Span<const uint32_t>(), Span<const uint32_t>(),
+                    Span<const Span<const uint8_t>>(), Span<const StringView>());
+                CHECK(pendingBeforeRestart.IsOk());
+                OK(app.Restart());
+                dev.CompleteAllSubmissions();
+                CHECK(QueryRuntimeUiThemeState(app).activeThemeId.Equals(StringView("unified_v2")));
+                CHECK(!QueryRuntimeUiThemeState(app).hasPendingSwitch);
+                CHECK(QueryRuntimeUiThemeState(app).registeredThemeCount == afterUnified.registeredThemeCount);
+                CHECK(CommitRuntimeUiAssetHotReloadBatch(app, pendingBeforeRestart.Value()).Code() ==
+                      ErrorCode::StaleLease);
+            }
+
+            printf("CORE49_METRICS g01_reg_leak=0 g03_inplace_swap=1 g03_soak_released=%u g03_final_released=%u "
+                   "g04_theme_gen=%llu->%llu g04_font_ver=%d->%d g04_tex_released=%u->%u\n",
+                   static_cast<unsigned>(g03SoakReleased), static_cast<unsigned>(g03TexReleased),
+                   static_cast<unsigned long long>(beforeUnified.themeGeneration),
+                   static_cast<unsigned long long>(afterUnified.themeGeneration), fontVerBefore,
+                   QueryRuntimeUiPrimaryFontVersion(app, 16), static_cast<unsigned>(texRelBeforeCommit),
+                   static_cast<unsigned>(rsAfterCommit.texturesReleased));
+
+            app.Shutdown();
+            CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
+        }
     }
 
     devRes.Value().Reset();

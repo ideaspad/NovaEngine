@@ -1374,6 +1374,16 @@ void UiVirtualizedListController::SetItemProvider(UiVirtualListItemProviderFn pr
     }
     m_impl->itemProvider = provider;
     m_impl->itemProviderUserData = userData;
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        UiVirtualListRowBinding& b = m_impl->poolBindings.Data()[s];
+        if (b.active) {
+            b.itemKey = m_impl->ResolveItemKey(b.itemIndex);
+            ++b.bindGeneration;
+            if (b.bindGeneration == 0u) {
+                b.bindGeneration = 1u;
+            }
+        }
+    }
     InvalidateAllItems();
 }
 

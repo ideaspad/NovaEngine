@@ -1326,6 +1326,10 @@ void ClearScriptVirtualListDataModel(ui::UiWindowStack& stack, const ScriptVirtu
         if (n > 0) {
             (void)stack.SetModelBool(model, StringView(fieldBuf, static_cast<size_t>(n)), false);
         }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_offset_px", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelFloat32(model, StringView(fieldBuf, static_cast<size_t>(n)), 0.0f);
+        }
     }
 }
 
@@ -1937,7 +1941,7 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                         if (parseErr != ErrorCode::Ok) {
                             return failPrepare(MakeRuntimeError(parseErr, "invalid staged vlist.create payload", 18u));
                         }
-                        if (findVirtualVList(parsed.listId) >= 0) {
+                        if (findVirtualVList(parsed.listId) >= 0 || findVirtualChat(parsed.listId) >= 0) {
                             return failPrepare(MakeRuntimeError(ErrorCode::AlreadyExists,
                                                                 "duplicate virtual list id", 18u));
                         }
@@ -2601,7 +2605,8 @@ Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx
                     ScriptUiBridgeSidecar* sidecar = EnsureScriptUiSidecar(this);
                     if (sidecar == nullptr) {
                         result = MakeRuntimeError(ErrorCode::OutOfCapacity, "script UI sidecar full", 18u);
-                    } else if (FindLiveScriptVList(sidecar, commitWorldKey, parsed.listId) != nullptr) {
+                    } else if (FindLiveScriptVList(sidecar, commitWorldKey, parsed.listId) != nullptr ||
+                               FindLiveScriptChatLog(sidecar, commitWorldKey, parsed.listId) != nullptr) {
                         result = MakeRuntimeError(ErrorCode::AlreadyExists, "duplicate virtual list id", 18u);
                     } else {
                         ScriptVirtualListSlot* freeSlot = nullptr;

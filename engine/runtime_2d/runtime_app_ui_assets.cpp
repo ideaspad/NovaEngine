@@ -3647,11 +3647,61 @@ struct TrackedChatLogSlot {
     ui::UiChatLogController controller{};
 };
 
+struct StagedUiHotReloadAtlas {
+    ui::UiFixedText<128> path{};
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    Array<uint8_t> rgba{};
+
+    StagedUiHotReloadAtlas() noexcept = default;
+    explicit StagedUiHotReloadAtlas(AllocatorContext alloc) noexcept : rgba(alloc) {}
+};
+
+struct StagedUiHotReloadBatch {
+    bool active = false;
+    uint64_t ticket = 0u;
+    bool themePrepared = false;
+    ui::UiFixedText<64> targetThemeId{};
+    Array<ui::UiFixedText<64>> newlyRegisteredThemes{};
+    bool hasFont = false;
+    ui::UiFixedText<64> fontFamily{};
+    Array<uint8_t> fontBytes{};
+    uint16_t fontWeight = 400u;
+    bool fontItalic = false;
+    bool fontFallback = false;
+    ui::IGlyphRasterizer* candidateRasterizer = nullptr;
+    Array<StagedUiHotReloadAtlas> atlases{};
+    Array<ui::UiFixedText<128>> retireAtlasPaths{};
+
+    void Release() noexcept {
+        active = false;
+        ticket = 0u;
+        themePrepared = false;
+        targetThemeId.Clear();
+        newlyRegisteredThemes.Reset();
+        hasFont = false;
+        fontFamily.Clear();
+        fontBytes.Reset();
+        fontWeight = 400u;
+        fontItalic = false;
+        fontFallback = false;
+        candidateRasterizer = nullptr;
+        for (size_t i = 0u; i < atlases.Size(); ++i) {
+            atlases.Data()[i].rgba.Reset();
+        }
+        atlases.Reset();
+        retireAtlasPaths.Reset();
+    }
+};
+
 struct RuntimeUiComponentSidecar {
     const Runtime2DAppImpl* owner = nullptr;
     bool themesBootstrapped = false;
     uint32_t nextVirtualListId = 1u;
     uint32_t nextChatLogId = 1u;
+    uint64_t nextHotReloadTicket = 1u;
+    uint64_t hotReloadCommits = 0u;
+    StagedUiHotReloadBatch hotReloadBatch{};
     FixedArray<TrackedTabGroupRef, 32u> trackedTabs{};
     FixedArray<TrackedVirtualListSlot, 8u> virtualLists{};
     FixedArray<TrackedChatLogSlot, 8u> chatLogs{};
@@ -3689,6 +3739,7 @@ struct RuntimeUiComponentSidecar {
     }
 
     void ClearAll() noexcept {
+        hotReloadBatch.Release();
         ShutdownVirtualLists(false);
         ShutdownChatLogs(false);
         for (size_t i = 0u; i < trackedTabs.Size(); ++i) {
@@ -3697,6 +3748,8 @@ struct RuntimeUiComponentSidecar {
         themesBootstrapped = false;
         nextVirtualListId = 1u;
         nextChatLogId = 1u;
+        nextHotReloadTicket = 1u;
+        hotReloadCommits = 0u;
         owner = nullptr;
     }
 };
@@ -3838,7 +3891,19 @@ void ResetRuntimeUiComponentsForWorldChange(Runtime2DAppImpl& impl) noexcept {
     if (!impl.uiWindowStack.IsInitialized()) {
         return;
     }
-    // 1. Discard any staged in-flight theme switch without disturbing the active theme.
+    // 1. Discard any staged in-flight theme switch and unified UI hot-reload batch without disturbing live state.
+    if (RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(&impl)) {
+        if (sidecar->hotReloadBatch.active) {
+            if (sidecar->hotReloadBatch.themePrepared) {
+                impl.uiWindowStack.RollbackThemeSwitch();
+            }
+            for (size_t k = sidecar->hotReloadBatch.newlyRegisteredThemes.Size(); k > 0u; --k) {
+                (void)impl.uiWindowStack.UnregisterTheme(
+                    sidecar->hotReloadBatch.newlyRegisteredThemes.Data()[k - 1u].View());
+            }
+            sidecar->hotReloadBatch.Release();
+        }
+    }
     impl.uiWindowStack.RollbackThemeSwitch();
 
     // 2. Clear transient world toasts so expired/old world banners do not bleed into the new world.
@@ -4451,11 +4516,26 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
             MakeRuntimeError(ErrorCode::InvalidArgument, "malformed UI theme config JSON", 160u));
     }
 
-    // Atomically register all newly parsed themes; unregister them if any entry in the batch fails.
+    // Reject duplicate theme IDs within the same batch before touching UiWindowStack.
+    for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+        for (size_t j = 0u; j < i; ++j) {
+            if (parsedThemes.Data()[i].themeId.Equals(parsedThemes.Data()[j].themeId.View())) {
+                return Result<void>::Failure(
+                    MakeRuntimeError(ErrorCode::AlreadyExists, "duplicate themeId in UI theme config JSON", 160u));
+            }
+        }
+    }
+
+    // Atomically register all newly parsed themes; unregister them on ANY registration or activation failure (CORE-49 G-01a).
     Array<ui::UiFixedText<64>> newlyRegistered(impl->uiAllocator);
     if (!parsedThemes.IsEmpty() && !newlyRegistered.Reserve(parsedThemes.Size())) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "theme batch reserve OOM", 160u));
     }
+    auto rollbackNewlyRegistered = [&]() noexcept {
+        for (size_t k = newlyRegistered.Size(); k > 0u; --k) {
+            (void)impl->uiWindowStack.UnregisterTheme(newlyRegistered.Data()[k - 1u].View());
+        }
+    };
     for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
         const ParsedProjectTheme& pt = parsedThemes.Data()[i];
         ui::UiThemeDescriptor desc{};
@@ -4468,9 +4548,7 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
 
         const Result<void> regRes = impl->uiWindowStack.RegisterTheme(desc);
         if (regRes.IsErr()) {
-            for (size_t k = newlyRegistered.Size(); k > 0u; --k) {
-                (void)impl->uiWindowStack.UnregisterTheme(newlyRegistered.Data()[k - 1u].View());
-            }
+            rollbackNewlyRegistered();
             return regRes;
         }
         (void)newlyRegistered.TryPushBack(pt.themeId);
@@ -4480,6 +4558,7 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
         const Result<void> prep = impl->uiWindowStack.PrepareThemeSwitch(defaultTheme.View());
         if (prep.IsErr()) {
             impl->uiWindowStack.RollbackThemeSwitch();
+            rollbackNewlyRegistered();
             impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
                            prep.GetError().message, prep.GetError().code);
             return prep;
@@ -4487,6 +4566,7 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
         const Result<void> comm = impl->uiWindowStack.CommitThemeSwitch();
         if (comm.IsErr()) {
             impl->uiWindowStack.RollbackThemeSwitch();
+            rollbackNewlyRegistered();
             impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
                            comm.GetError().message, comm.GetError().code);
             return comm;
@@ -4500,6 +4580,493 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
                        defaultTheme.View());
     }
     return Result<void>::Success();
+}
+
+namespace {
+
+[[nodiscard]] uint32_t ReadBe32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+           (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+}
+
+[[nodiscard]] uint16_t ReadBe16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | static_cast<uint16_t>(p[1]));
+}
+
+[[nodiscard]] bool HasValidFontContainerHeader(Span<const uint8_t> bytes) noexcept {
+    if (bytes.Data() == nullptr || bytes.Size() < 12u) {
+        return false;
+    }
+    const uint32_t tag = ReadBe32(bytes.Data());
+    // SFNT TrueType (0x00010000 / 'true') or OpenType CFF ('OTTO').
+    if (tag == 0x00010000u || tag == 0x74727565u || tag == 0x4F54544Fu) {
+        const uint16_t numTables = ReadBe16(bytes.Data() + 4u);
+        if (numTables == 0u) {
+            return false;
+        }
+        const size_t minDirBytes = 12u + static_cast<size_t>(numTables) * 16u;
+        return bytes.Size() >= minDirBytes;
+    }
+    // TrueType Collection ('ttcf').
+    if (tag == 0x74746366u) {
+        if (bytes.Size() < 16u) {
+            return false;
+        }
+        const uint32_t numFonts = ReadBe32(bytes.Data() + 8u);
+        if (numFonts == 0u || numFonts > 4096u) {
+            return false;
+        }
+        return bytes.Size() >= 12u + static_cast<size_t>(numFonts) * 4u;
+    }
+    // WOFF ('wOFF') or WOFF2 ('wOF2').
+    if (tag == 0x774F4646u || tag == 0x774F4632u) {
+        const size_t minHdr = (tag == 0x774F4646u) ? 44u : 48u;
+        if (bytes.Size() < minHdr) {
+            return false;
+        }
+        const uint32_t declaredLen = ReadBe32(bytes.Data() + 8u);
+        return declaredLen >= minHdr && static_cast<size_t>(declaredLen) <= bytes.Size();
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsValidUiHotReloadAssetPath(StringView p) noexcept {
+    if (p.IsEmpty() || p.Size() >= 128u || p.Data() == nullptr || p.ContainsEmbeddedNul() ||
+        !p.CheckUtf8().IsValid()) {
+        return false;
+    }
+    size_t pos = 0u;
+    while (pos < p.Size()) {
+        size_t next = pos;
+        while (next < p.Size() && p.Data()[next] != '/' && p.Data()[next] != '\\') {
+            ++next;
+        }
+        if (next - pos == 2u && p.Data()[pos] == '.' && p.Data()[pos + 1u] == '.') {
+            return false;
+        }
+        pos = next + 1u;
+    }
+    return true;
+}
+
+} // namespace
+
+// Unified {Theme, Font, Atlas} two-phase atomic UI asset hot-reload coordinator (CORE-49 G-04).
+// All theme JSON, font container/rasterizer probes, and atlas RGBA8 bounds are validated & staged
+// before ANY live UI state mutates; any failure rolls back cleanly with zero leaks.
+Result<uint64_t> BeginRuntimeUiAssetHotReloadBatch(
+    Runtime2DApp& app, StringView themeConfigJsonUtf8, StringView targetThemeId, StringView fontFamily,
+    Span<const uint8_t> fontBytes, uint16_t fontWeight, bool fontItalic, bool fontFallback,
+    ui::IGlyphRasterizer* candidateRasterizer, Span<const StringView> atlasPaths, Span<const uint32_t> atlasWidths,
+    Span<const uint32_t> atlasHeights, Span<const Span<const uint8_t>> atlasRgbaSpans,
+    Span<const StringView> retireAtlasPaths) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized() || !impl->uiSystem.IsInitialized()) {
+        return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 169u));
+    }
+    EnsureRuntimeUiThemesBootstrapped(*impl);
+    RuntimeUiComponentSidecar* sidecar = EnsureUiComponentSidecar(impl);
+    if (sidecar == nullptr) {
+        return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "UI sidecar table full", 169u));
+    }
+    if (sidecar->hotReloadBatch.active) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "UI hot-reload batch already active", 169u));
+    }
+
+    // 1. Validate atlas spans & RGBA8 pixel bounds (including tail item) BEFORE touching any live state.
+    if (atlasPaths.Size() != atlasWidths.Size() || atlasPaths.Size() != atlasHeights.Size() ||
+        atlasPaths.Size() != atlasRgbaSpans.Size()) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "mismatched UI atlas batch span lengths", 169u));
+    }
+    if (atlasPaths.Size() > 16u || retireAtlasPaths.Size() > 16u) {
+        return Result<uint64_t>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfCapacity, "UI atlas hot-reload batch exceeds max 16 entries", 169u));
+    }
+    for (size_t i = 0u; i < atlasPaths.Size(); ++i) {
+        if (!IsValidUiHotReloadAssetPath(atlasPaths[i])) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI atlas path in hot-reload batch", 169u));
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (atlasPaths[i] == atlasPaths[j]) {
+                return Result<uint64_t>::Failure(
+                    MakeRuntimeError(ErrorCode::DuplicateKey, "duplicate UI atlas path in hot-reload batch", 169u));
+            }
+        }
+        const uint32_t w = atlasWidths[i];
+        const uint32_t h = atlasHeights[i];
+        if (w == 0u || h == 0u || w > static_cast<uint32_t>(INT32_MAX) || h > static_cast<uint32_t>(INT32_MAX) ||
+            w > (SIZE_MAX / 4u) / h) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI atlas dimensions in hot-reload batch", 169u));
+        }
+        const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        if (atlasRgbaSpans[i].Data() == nullptr || atlasRgbaSpans[i].Size() < expected) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::BufferTooSmall, "truncated UI atlas RGBA8 bytes in hot-reload batch", 169u));
+        }
+    }
+    for (size_t i = 0u; i < retireAtlasPaths.Size(); ++i) {
+        if (!IsValidUiHotReloadAssetPath(retireAtlasPaths[i])) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid retired UI atlas path", 169u));
+        }
+    }
+
+    // 2. Pre-validate candidate font container header & candidate glyph rasterizer BEFORE touching any live state.
+    const bool hasFontPayload = !fontFamily.IsEmpty() || !fontBytes.IsEmpty();
+    if (hasFontPayload) {
+        if (fontFamily.IsEmpty() || fontFamily.Size() >= 64u || fontFamily.ContainsEmbeddedNul() ||
+            !fontFamily.CheckUtf8().IsValid()) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid font family in hot-reload batch", 169u));
+        }
+        if (!HasValidFontContainerHeader(fontBytes)) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::IncompatibleContent, "corrupt or unsupported font header in hot-reload batch", 169u));
+        }
+    }
+    if (candidateRasterizer != nullptr) {
+        ui::GlyphRasterizeRequest probeReq{};
+        probeReq.family = !fontFamily.IsEmpty() ? fontFamily : StringView("NovaCJK");
+        probeReq.fontFamilyHash =
+            static_cast<uint32_t>(Hash64(probeReq.family.Data(), probeReq.family.Size(), UINT64_C(0x5549)));
+        probeReq.codepoint = static_cast<uint32_t>('A');
+        probeReq.pixelSize = 16u;
+        probeReq.weight = fontWeight != 0u ? fontWeight : 400u;
+        probeReq.scale = 1.0f;
+        probeReq.style = fontItalic ? 1u : 0u;
+        uint8_t probePixels[64u * 64u]{};
+        ui::RasterizedGlyphInfo probeInfo{};
+        if (!candidateRasterizer->RasterizeGlyph(probeReq, Span<uint8_t>(probePixels, sizeof(probePixels)), probeInfo) ||
+            probeInfo.hostFailed) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidState, "candidate font rasterizer failed pre-commit probe", 169u));
+        }
+    }
+
+    // 3. Parse optional theme JSON & validate targetThemeId BEFORE registering any theme.
+    ui::UiFixedText<64> parsedDefaultTheme{};
+    bool hasParsedDefaultTheme = false;
+    Array<ParsedProjectTheme> parsedThemes(impl->uiAllocator);
+    if (!themeConfigJsonUtf8.IsEmpty()) {
+        if (themeConfigJsonUtf8.ContainsEmbeddedNul() || !themeConfigJsonUtf8.CheckUtf8().IsValid()) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI theme config JSON", 169u));
+        }
+        UiThemeJsonCursor cur{themeConfigJsonUtf8.Data(), themeConfigJsonUtf8.Size(), 0u};
+        if (!ParseUiThemeSectionFields(cur, impl->uiAllocator, parsedDefaultTheme, hasParsedDefaultTheme,
+                                       parsedThemes) ||
+            !cur.Eof()) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "malformed UI theme config JSON", 169u));
+        }
+        for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+            for (size_t j = 0u; j < i; ++j) {
+                if (parsedThemes.Data()[i].themeId.Equals(parsedThemes.Data()[j].themeId.View())) {
+                    return Result<uint64_t>::Failure(
+                        MakeRuntimeError(ErrorCode::AlreadyExists, "duplicate themeId in hot-reload batch", 169u));
+                }
+            }
+        }
+    }
+
+    ui::UiFixedText<64> effectiveTargetTheme{};
+    if (!targetThemeId.IsEmpty()) {
+        if (!IsValidProjectUiThemeId(targetThemeId)) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid targetThemeId in hot-reload batch", 169u));
+        }
+        effectiveTargetTheme.Assign(targetThemeId);
+    } else if (hasParsedDefaultTheme) {
+        effectiveTargetTheme = parsedDefaultTheme;
+    }
+
+    // 4. Stage deep copies of font bytes, atlas RGBA8 payloads, and retirement paths into the batch.
+    StagedUiHotReloadBatch staged{};
+    staged.newlyRegisteredThemes = Array<ui::UiFixedText<64>>(impl->uiAllocator);
+    staged.fontBytes = Array<uint8_t>(impl->uiAllocator);
+    staged.atlases = Array<StagedUiHotReloadAtlas>(impl->uiAllocator);
+    staged.retireAtlasPaths = Array<ui::UiFixedText<128>>(impl->uiAllocator);
+
+    auto abortBatch = [&](Error err) noexcept -> Result<uint64_t> {
+        if (staged.themePrepared) {
+            impl->uiWindowStack.RollbackThemeSwitch();
+        }
+        for (size_t k = staged.newlyRegisteredThemes.Size(); k > 0u; --k) {
+            (void)impl->uiWindowStack.UnregisterTheme(staged.newlyRegisteredThemes.Data()[k - 1u].View());
+        }
+        staged.Release();
+        return Result<uint64_t>::Failure(err);
+    };
+
+    if (!parsedThemes.IsEmpty() && !staged.newlyRegisteredThemes.Reserve(parsedThemes.Size())) {
+        return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload theme tracking OOM", 169u));
+    }
+    if (hasFontPayload) {
+        if (!staged.fontBytes.Reserve(fontBytes.Size())) {
+            return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload font staging OOM", 169u));
+        }
+        for (size_t i = 0u; i < fontBytes.Size(); ++i) {
+            (void)staged.fontBytes.TryPushBack(fontBytes[i]);
+        }
+        staged.hasFont = true;
+        staged.fontFamily.Assign(fontFamily);
+        staged.fontWeight = fontWeight != 0u ? fontWeight : 400u;
+        staged.fontItalic = fontItalic;
+        staged.fontFallback = fontFallback;
+    }
+    staged.candidateRasterizer = candidateRasterizer;
+
+    if (!atlasPaths.IsEmpty()) {
+        if (!staged.atlases.Reserve(atlasPaths.Size())) {
+            return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload atlas table OOM", 169u));
+        }
+        for (size_t i = 0u; i < atlasPaths.Size(); ++i) {
+            const size_t expected = static_cast<size_t>(atlasWidths[i]) * static_cast<size_t>(atlasHeights[i]) * 4u;
+            StagedUiHotReloadAtlas item(impl->uiAllocator);
+            item.path.Assign(atlasPaths[i]);
+            item.width = atlasWidths[i];
+            item.height = atlasHeights[i];
+            if (!item.rgba.Reserve(expected)) {
+                return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload atlas pixels OOM", 169u));
+            }
+            for (size_t b = 0u; b < expected; ++b) {
+                (void)item.rgba.TryPushBack(atlasRgbaSpans[i][b]);
+            }
+            if (!staged.atlases.TryPushBack(std::move(item))) {
+                return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload atlas push OOM", 169u));
+            }
+        }
+    }
+    if (!retireAtlasPaths.IsEmpty()) {
+        if (!staged.retireAtlasPaths.Reserve(retireAtlasPaths.Size())) {
+            return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload retire path OOM", 169u));
+        }
+        for (size_t i = 0u; i < retireAtlasPaths.Size(); ++i) {
+            ui::UiFixedText<128> rp{};
+            rp.Assign(retireAtlasPaths[i]);
+            (void)staged.retireAtlasPaths.TryPushBack(rp);
+        }
+    }
+
+    // 5. Register candidate themes and run UiWindowStack::PrepareThemeSwitch (rolls back on ANY error).
+    for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+        const ParsedProjectTheme& pt = parsedThemes.Data()[i];
+        ui::UiThemeDescriptor desc{};
+        desc.themeId = pt.themeId.View();
+        desc.tokens = Span<const ui::UiThemeToken>(pt.tokens.Data(), pt.tokens.Size());
+        desc.stylesheetPathOrContent = pt.stylesheet.View();
+        desc.applyStylesheet = pt.applyStylesheet;
+        desc.isInlineStylesheet = pt.isInlineStylesheet;
+        desc.verifyCriticalHitTargets = pt.verifyCriticalHitTargets;
+
+        const Result<void> regRes = impl->uiWindowStack.RegisterTheme(desc);
+        if (regRes.IsErr()) {
+            return abortBatch(regRes.GetError());
+        }
+        (void)staged.newlyRegisteredThemes.TryPushBack(pt.themeId);
+    }
+
+    if (!effectiveTargetTheme.IsEmpty()) {
+        const Result<void> prep = impl->uiWindowStack.PrepareThemeSwitch(effectiveTargetTheme.View());
+        if (prep.IsErr()) {
+            impl->uiWindowStack.RollbackThemeSwitch();
+            return abortBatch(prep.GetError());
+        }
+        staged.themePrepared = true;
+        staged.targetThemeId = effectiveTargetTheme;
+    }
+
+    staged.ticket = sidecar->nextHotReloadTicket++;
+    if (staged.ticket == 0u) {
+        staged.ticket = sidecar->nextHotReloadTicket++;
+    }
+    staged.active = true;
+    sidecar->hotReloadBatch = std::move(staged);
+    return Result<uint64_t>::Success(sidecar->hotReloadBatch.ticket);
+}
+
+Result<void> RollbackRuntimeUiAssetHotReloadBatch(Runtime2DApp& app, uint64_t batchTicket) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 169u));
+    }
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || !sidecar->hotReloadBatch.active || batchTicket == 0u ||
+        sidecar->hotReloadBatch.ticket != batchTicket) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::StaleLease, "stale or inactive UI hot-reload batch ticket", 169u));
+    }
+    if (sidecar->hotReloadBatch.themePrepared) {
+        impl->uiWindowStack.RollbackThemeSwitch();
+    }
+    for (size_t k = sidecar->hotReloadBatch.newlyRegisteredThemes.Size(); k > 0u; --k) {
+        (void)impl->uiWindowStack.UnregisterTheme(
+            sidecar->hotReloadBatch.newlyRegisteredThemes.Data()[k - 1u].View());
+    }
+    sidecar->hotReloadBatch.Release();
+    return Result<void>::Success();
+}
+
+Result<void> CommitRuntimeUiAssetHotReloadBatch(Runtime2DApp& app, uint64_t batchTicket) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized() || !impl->uiSystem.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 169u));
+    }
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || !sidecar->hotReloadBatch.active || batchTicket == 0u ||
+        sidecar->hotReloadBatch.ticket != batchTicket) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::StaleLease, "stale or inactive UI hot-reload batch ticket", 169u));
+    }
+
+    StagedUiHotReloadBatch batch = std::move(sidecar->hotReloadBatch);
+    sidecar->hotReloadBatch.Release();
+
+    auto abortCommit = [&](Error err) noexcept -> Result<void> {
+        if (batch.themePrepared) {
+            impl->uiWindowStack.RollbackThemeSwitch();
+        }
+        for (size_t k = batch.newlyRegisteredThemes.Size(); k > 0u; --k) {
+            (void)impl->uiWindowStack.UnregisterTheme(batch.newlyRegisteredThemes.Data()[k - 1u].View());
+        }
+        batch.Release();
+        return Result<void>::Failure(err);
+    };
+
+    // 1. Apply validated font face & rasterizer (bumping font versions & marking active contexts dirty).
+    bool fontChanged = false;
+    if (batch.hasFont) {
+        const Result<void> fontRes = impl->uiSystem.LoadFontFaceFromMemory(
+            batch.fontFamily.View(), batch.fontBytes.AsSpan(), batch.fontWeight, batch.fontItalic, batch.fontFallback);
+        if (fontRes.IsErr()) {
+            return abortCommit(fontRes.GetError());
+        }
+        fontChanged = true;
+    }
+    if (batch.candidateRasterizer != nullptr) {
+        impl->uiSystem.SetRasterizer(batch.candidateRasterizer);
+        fontChanged = true;
+    }
+    if (fontChanged) {
+        impl->uiSystem.InvalidateCodepointAndBumpFonts(static_cast<uint32_t>('A'));
+    }
+
+    // 2. Apply staged UI atlases (in-place RmlUi texture cache release + GPU retirement via G-03) and retire old paths.
+    for (size_t i = 0u; i < batch.atlases.Size(); ++i) {
+        const StagedUiHotReloadAtlas& a = batch.atlases.Data()[i];
+        const Result<void> texRes =
+            impl->uiSystem.RegisterTextureAsset(a.path.View(), a.width, a.height, a.rgba.AsSpan());
+        if (texRes.IsErr()) {
+            return abortCommit(texRes.GetError());
+        }
+    }
+    for (size_t i = 0u; i < batch.retireAtlasPaths.Size(); ++i) {
+        impl->uiSystem.UnregisterTextureAsset(batch.retireAtlasPaths.Data()[i].View());
+    }
+
+    // 3. Commit staged theme switch in one atomic step.
+    if (batch.themePrepared) {
+        const Result<void> comm = impl->uiWindowStack.CommitThemeSwitch();
+        if (comm.IsErr()) {
+            return abortCommit(comm.GetError());
+        }
+    }
+
+    if (impl->renderer.IsInitialized()) {
+        impl->renderer.InvalidateAllExternalTextureViews();
+    }
+    impl->CancelHudPress();
+    (void)impl->uiWindowStack.Update(0.0);
+    ++sidecar->hotReloadCommits;
+    impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Ui"), StringView("rt.ui_hot_reload_committed"),
+                   batch.targetThemeId.View());
+    batch.Release();
+    return Result<void>::Success();
+}
+
+Result<void> ApplyRuntimeUiAssetHotReloadBatch(
+    Runtime2DApp& app, StringView themeConfigJsonUtf8, StringView targetThemeId, StringView fontFamily,
+    Span<const uint8_t> fontBytes, uint16_t fontWeight, bool fontItalic, bool fontFallback,
+    ui::IGlyphRasterizer* candidateRasterizer, Span<const StringView> atlasPaths, Span<const uint32_t> atlasWidths,
+    Span<const uint32_t> atlasHeights, Span<const Span<const uint8_t>> atlasRgbaSpans,
+    Span<const StringView> retireAtlasPaths) noexcept {
+    const Result<uint64_t> begun = BeginRuntimeUiAssetHotReloadBatch(
+        app, themeConfigJsonUtf8, targetThemeId, fontFamily, fontBytes, fontWeight, fontItalic, fontFallback,
+        candidateRasterizer, atlasPaths, atlasWidths, atlasHeights, atlasRgbaSpans, retireAtlasPaths);
+    if (begun.IsErr()) {
+        return begun.GetError();
+    }
+    return CommitRuntimeUiAssetHotReloadBatch(app, begun.Value());
+}
+
+ui::UiRenderStats QueryRuntimeUiRenderStats(const Runtime2DApp& app) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiSystem.IsInitialized()) {
+        return ui::UiRenderStats{};
+    }
+    return impl->uiSystem.GetRenderStats();
+}
+
+int32_t QueryRuntimeUiPrimaryFontVersion(const Runtime2DApp& app, int32_t pixelSize) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiSystem.IsInitialized()) {
+        return 0;
+    }
+    return impl->uiSystem.GetPrimaryFontVersion(pixelSize);
+}
+
+Result<void> RegisterRuntimeUiTextureAsset(Runtime2DApp& app, StringView path, uint32_t width, uint32_t height,
+                                           Span<const uint8_t> rgbaPixels) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiSystem.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 169u));
+    }
+    return impl->uiSystem.RegisterTextureAsset(path, width, height, rgbaPixels);
+}
+
+void UnregisterRuntimeUiTextureAsset(Runtime2DApp& app, StringView path) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl != nullptr && impl->uiEnabled && impl->uiSystem.IsInitialized()) {
+        impl->uiSystem.UnregisterTextureAsset(path);
+    }
+}
+
+uint64_t QueryRuntimeUiLastFrameDrawSignature(const Runtime2DApp& app, uint32_t* outDrawCount,
+                                              uint64_t* outFirstImageTexHandle) noexcept {
+    if (outDrawCount != nullptr) {
+        *outDrawCount = 0u;
+    }
+    if (outFirstImageTexHandle != nullptr) {
+        *outFirstImageTexHandle = 0u;
+    }
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiSystem.IsInitialized()) {
+        return 0u;
+    }
+    const Span<const ui::UiDrawRecord> draws = impl->uiSystem.LastFrameDraws();
+    if (outDrawCount != nullptr) {
+        *outDrawCount = static_cast<uint32_t>(draws.Size());
+    }
+    HashBuilder hb;
+    hb.U32(static_cast<uint32_t>(draws.Size()));
+    for (size_t i = 0u; i < draws.Size(); ++i) {
+        const ui::UiDrawRecord& d = draws[i];
+        hb.U64(d.textureHandle);
+        hb.U64(d.rhiTexture.value);
+        hb.U32(d.vertexCount);
+        hb.U32(d.indexCount);
+        hb.F32(d.translationX);
+        hb.F32(d.translationY);
+        if (outFirstImageTexHandle != nullptr && *outFirstImageTexHandle == 0u && d.textureHandle != 0u &&
+            d.vertexCount == 4u && d.indexCount == 6u) {
+            *outFirstImageTexHandle = d.textureHandle;
+        }
+    }
+    return hb.Finish();
 }
 
 Result<void> RegisterRuntimeUiTheme(Runtime2DApp& app, const ui::UiThemeDescriptor& desc) noexcept {
@@ -5170,6 +5737,12 @@ Result<void> DismissRuntimeUiToast(Runtime2DApp&, uint64_t) noexcept {
     return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 163u));
 }
 void ClearRuntimeUiToasts(Runtime2DApp&) noexcept {}
+Result<void> CommitRuntimeUiAssetHotReloadBatch(Runtime2DApp&, uint64_t) noexcept {
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 169u));
+}
+Result<void> RollbackRuntimeUiAssetHotReloadBatch(Runtime2DApp&, uint64_t) noexcept {
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 169u));
+}
 #endif
 
 } // namespace nova::runtime2d
