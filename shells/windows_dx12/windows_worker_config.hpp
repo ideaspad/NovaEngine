@@ -15,6 +15,17 @@
 
 namespace nova::windows {
 
+inline constexpr uint32_t kMinWorkerChunkSize = 1u;
+inline constexpr uint32_t kMaxWorkerChunkSize = 65536u;
+
+static_assert(runtime2d::kMinWorkerThreadPolicy == -1, "WorkerThreadPolicy::Auto must be -1");
+static_assert(runtime2d::kMaxWorkerThreadCount == 8, "WorkerThreadPolicy max workers must be 8");
+
+// Pure bounds check for worker thread policy (-1=Auto, 0=InlineZero, 1..8).
+[[nodiscard]] constexpr bool IsValidWorkerPolicyValue(int32_t policy) noexcept {
+    return policy >= runtime2d::kMinWorkerThreadPolicy && policy <= runtime2d::kMaxWorkerThreadCount;
+}
+
 struct ManifestWorkerThreadConfig {
     bool hasRuntimeBlock = false;
     bool hasWorkerThreads = false;
@@ -158,7 +169,7 @@ struct WorkerJsonCursor {
                         }
                         cp = (cp << 4u) | static_cast<uint32_t>(d);
                     }
-                    if (cp == 0u) {
+                    if (cp == 0u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
                         return false;
                     }
                     if (cp < 0x80u) {
@@ -336,7 +347,9 @@ enum class WorkerFieldLookup : uint8_t {
 [[nodiscard]] inline WorkerFieldLookup WorkerFindObjectField(StringView objJson, StringView targetKey,
                                                              StringView& outValue) noexcept {
     outValue = StringView();
-    if (objJson.Data() == nullptr || objJson.IsEmpty()) {
+    if (objJson.Data() == nullptr || objJson.IsEmpty() || objJson.ContainsEmbeddedNul() ||
+        targetKey.Data() == nullptr || targetKey.IsEmpty() || targetKey.Size() >= 128u ||
+        targetKey.ContainsEmbeddedNul()) {
         return WorkerFieldLookup::Malformed;
     }
     WorkerJsonCursor cur(objJson);
@@ -416,16 +429,57 @@ enum class WorkerFieldLookup : uint8_t {
 
 } // namespace detail
 
+// Validates an explicit non-negative worker thread count (fail-closed on huge >8, and on 0 when !allowZero).
+[[nodiscard]] inline Result<int32_t> ValidateWorkerThreadCount(uint32_t requestedThreads,
+                                                               bool allowZero = true) noexcept {
+    if (!allowZero && requestedThreads == 0u) {
+        return Result<int32_t>::Failure(detail::MakeWorkerConfigError(
+            ErrorCode::InvalidArgument, "worker thread count must be >= 1 when inline-zero is disallowed", 13u));
+    }
+    if (requestedThreads > static_cast<uint32_t>(runtime2d::kMaxWorkerThreadCount)) {
+        return Result<int32_t>::Failure(detail::MakeWorkerConfigError(
+            ErrorCode::InvalidArgument, "worker thread count exceeds maximum supported cap (8)", 14u));
+    }
+    return Result<int32_t>::Success(static_cast<int32_t>(requestedThreads));
+}
+
+// Validates a ProjectConfig::workerThreadCount value (0..8 or kWorkerThreadsAuto == UINT32_MAX).
+// Fails closed on any out-of-range or huge value instead of relying on unchecked integer conversion.
+[[nodiscard]] inline Result<int32_t> ValidateProjectWorkerThreadCount(uint32_t rawWorkerThreadCount) noexcept {
+    if (rawWorkerThreadCount == runtime2d::kWorkerThreadsAuto) {
+        return Result<int32_t>::Success(static_cast<int32_t>(runtime2d::WorkerThreadPolicy::Auto));
+    }
+    return ValidateWorkerThreadCount(rawWorkerThreadCount, true);
+}
+
+// Validates a complete WorkerThreadConfig (policy bounds + non-zero bounded chunk sizes).
+[[nodiscard]] inline Result<void> ValidateWorkerThreadConfig(const runtime2d::WorkerThreadConfig& cfg) noexcept {
+    if (!IsValidWorkerPolicyValue(cfg.policy)) {
+        return Result<void>::Failure(detail::MakeWorkerConfigError(
+            ErrorCode::InvalidArgument,
+            "invalid worker thread policy (expected Auto=-1, InlineZero=0, or 1..8)", 15u));
+    }
+    if (cfg.visibilityChunkSize < kMinWorkerChunkSize || cfg.visibilityChunkSize > kMaxWorkerChunkSize) {
+        return Result<void>::Failure(detail::MakeWorkerConfigError(
+            ErrorCode::InvalidArgument, "visibilityChunkSize out of range 1..65536", 15u));
+    }
+    if (cfg.transformChunkSize < kMinWorkerChunkSize || cfg.transformChunkSize > kMaxWorkerChunkSize) {
+        return Result<void>::Failure(detail::MakeWorkerConfigError(
+            ErrorCode::InvalidArgument, "transformChunkSize out of range 1..65536", 15u));
+    }
+    return Result<void>::Success();
+}
+
 // Parses a standalone JSON value for runtime.workerThreads:
 //   - integer 0..8 -> outPolicy = 0..8
 //   - string "auto" -> outPolicy = -1 (WorkerThreadPolicy::Auto)
 // Rejects booleans, floats, negative integers (including -1/-2), out-of-range integers (>8),
-// non-"auto" strings, null, arrays, objects, and malformed JSON tokens.
+// non-"auto" strings, null, arrays, objects, embedded NUL, and malformed JSON tokens.
 [[nodiscard]] inline Result<void> ParseWorkerThreadsJsonValue(StringView valueJson, int32_t& outPolicy) noexcept {
     outPolicy = 0;
-    if (valueJson.Data() == nullptr || valueJson.IsEmpty()) {
+    if (valueJson.Data() == nullptr || valueJson.IsEmpty() || valueJson.ContainsEmbeddedNul()) {
         return Result<void>::Failure(
-            detail::MakeWorkerConfigError(ErrorCode::InvalidArgument, "empty runtime.workerThreads value", 1u));
+            detail::MakeWorkerConfigError(ErrorCode::InvalidArgument, "empty or invalid runtime.workerThreads value", 1u));
     }
     detail::WorkerJsonCursor cur(valueJson);
     cur.SkipWs();
@@ -491,10 +545,20 @@ enum class WorkerFieldLookup : uint8_t {
 [[nodiscard]] inline Result<ManifestWorkerThreadConfig> ParseManifestWorkerThreadConfig(
     StringView manifestJson,
     int32_t defaultPolicy = static_cast<int32_t>(runtime2d::WorkerThreadPolicy::Workers2)) noexcept {
+    if (!IsValidWorkerPolicyValue(defaultPolicy)) {
+        return Result<ManifestWorkerThreadConfig>::Failure(detail::MakeWorkerConfigError(
+            ErrorCode::InvalidArgument,
+            "invalid default worker thread policy (expected Auto=-1, InlineZero=0, or 1..8)", 9u));
+    }
     Result<runtime2d::ResolvedWorkerThreadConfig> defaultResolved =
         runtime2d::ResolveWorkerThreadPolicy(defaultPolicy);
     if (defaultResolved.IsErr()) {
         return defaultResolved.GetError();
+    }
+
+    if (manifestJson.Data() == nullptr || manifestJson.IsEmpty() || manifestJson.ContainsEmbeddedNul()) {
+        return Result<ManifestWorkerThreadConfig>::Failure(
+            detail::MakeWorkerConfigError(ErrorCode::IncompatibleContent, "malformed manifest JSON document", 10u));
     }
 
     StringView runtimeSlice{};
@@ -549,12 +613,18 @@ enum class WorkerFieldLookup : uint8_t {
 }
 
 // Deterministic target-platform resolution helper (explicitly models native vs Emscripten/WASM clamp-to-0).
+// Fails closed on invalid policy (< -1 or > 8) or invalid zero hardwareConcurrency (0).
 [[nodiscard]] inline Result<PlatformWorkerResolution> ResolveWorkerPolicyForTarget(
     int32_t policy, bool isEmscriptenWasm, uint32_t hardwareConcurrency) noexcept {
-    if (policy < runtime2d::kMinWorkerThreadPolicy || policy > runtime2d::kMaxWorkerThreadCount) {
+    if (!IsValidWorkerPolicyValue(policy)) {
         return Result<PlatformWorkerResolution>::Failure(detail::MakeWorkerConfigError(
             ErrorCode::InvalidArgument,
             "invalid worker thread policy (expected Auto=-1, InlineZero=0, or 1..8)", 16u));
+    }
+    if (hardwareConcurrency == 0u) {
+        return Result<PlatformWorkerResolution>::Failure(detail::MakeWorkerConfigError(
+            ErrorCode::InvalidArgument,
+            "invalid hardwareConcurrency (expected >= 1)", 17u));
     }
     PlatformWorkerResolution out{};
     out.requestedPolicy = policy;
@@ -589,11 +659,13 @@ enum class WorkerFieldLookup : uint8_t {
     if (outBuf == nullptr || outCap == 0u) {
         return 0u;
     }
-    char policyBuf[16]{};
+    char policyBuf[32]{};
     if (requestedPolicy == static_cast<int32_t>(runtime2d::WorkerThreadPolicy::Auto)) {
         snprintf(policyBuf, sizeof(policyBuf), "auto");
-    } else {
+    } else if (IsValidWorkerPolicyValue(requestedPolicy)) {
         snprintf(policyBuf, sizeof(policyBuf), "%d", static_cast<int>(requestedPolicy));
+    } else {
+        snprintf(policyBuf, sizeof(policyBuf), "invalid(%d)", static_cast<int>(requestedPolicy));
     }
     const int n = snprintf(
         outBuf, outCap,

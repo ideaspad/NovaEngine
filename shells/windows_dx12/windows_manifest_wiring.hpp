@@ -8,7 +8,9 @@
 //
 // Strictly zero-STL (ADR-0012).
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "memory/allocator.hpp"
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
@@ -110,13 +112,28 @@ struct WindowsColdStartState {
     ~WindowsColdStartState() noexcept { UnloadPlugins(); }
     WindowsColdStartState(const WindowsColdStartState&) = delete;
     WindowsColdStartState& operator=(const WindowsColdStartState&) = delete;
+    WindowsColdStartState(WindowsColdStartState&&) = delete;
+    WindowsColdStartState& operator=(WindowsColdStartState&&) = delete;
+
+    [[nodiscard]] bool HasLoadedPlugins() const noexcept {
+        return pluginSession != nullptr && loadedPluginCount > 0u;
+    }
 
     void UnloadPlugins(WindowsPluginUnloadReport* outReport = nullptr) noexcept {
         WindowsPluginUnloadReport localReport{};
         WindowsPluginUnloadReport* targetReport = outReport != nullptr ? outReport : &localReport;
         if (pluginSession != nullptr) {
             UnloadWindowsPluginSession(pluginSession, pluginAllocator, targetReport);
-            unloadedPluginCount += targetReport->unloadedCount;
+            if (targetReport->unloadedCount > UINT32_MAX - unloadedPluginCount) {
+                unloadedPluginCount = UINT32_MAX;
+            } else {
+                unloadedPluginCount += targetReport->unloadedCount;
+            }
+            if (targetReport->failedCount > 0u) {
+                pluginLastStatus = NOVA_EXT_ERR_INVALID_STATE;
+                plugin_detail::CopyBoundedCstr(pluginDiagnostic, sizeof(pluginDiagnostic),
+                                               "plugin unload encountered closed or failed handle");
+            }
         } else if (outReport != nullptr) {
             *outReport = WindowsPluginUnloadReport{};
         }
@@ -145,13 +162,13 @@ struct WindowsColdStartState {
         workerClampedForPlatform = false;
         uiThemeConfigured = false;
         uiThemeMounted = false;
-        activeUiTheme[0] = '\0';
-        uiThemesJsonPath[0] = '\0';
+        memset(activeUiTheme, 0, sizeof(activeUiTheme));
+        memset(uiThemesJsonPath, 0, sizeof(uiThemesJsonPath));
         pluginManifestPresent = false;
         loadedPluginCount = 0u;
         unloadedPluginCount = 0u;
         pluginLastStatus = NOVA_EXT_OK;
-        pluginDiagnostic[0] = '\0';
+        memset(pluginDiagnostic, 0, sizeof(pluginDiagnostic));
         dpiScale = 1.0f;
         displayMetricsGeneration = 0u;
         displayLogicalWidth = 0u;
@@ -170,7 +187,7 @@ struct WindowsColdStartState {
         hapticsPulsesClamped = 0u;
         hapticsPulsesCanceledByMute = 0u;
         hapticsPulsesCanceledByDisconnect = 0u;
-        resolvedPackageDir[0] = '\0';
+        memset(resolvedPackageDir, 0, sizeof(resolvedPackageDir));
         for (size_t i = 0u; i < runtime2d::presentation::kDefaultMaterialPipelineSlots; ++i) {
             materials[i] = WindowsColdStartMaterialRecord{};
         }

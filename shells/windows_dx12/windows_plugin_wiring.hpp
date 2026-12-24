@@ -27,6 +27,9 @@ inline constexpr size_t kMaxPluginSymbolBytes = 128u;
 inline constexpr size_t kMaxPluginDiagnosticBytes = 256u;
 inline constexpr size_t kMaxPluginFileBytes = 64u * 1024u * 1024u;
 
+static_assert(NOVA_EXT_MAX_PLUGIN_ID < kMaxPluginIdBytes,
+              "kMaxPluginIdBytes must exceed NOVA_EXT_MAX_PLUGIN_ID for NUL termination");
+
 struct WindowsPluginManifestEntry {
     char id[kMaxPluginIdBytes]{};
     char path[kMaxPluginPathBytes]{};
@@ -222,7 +225,7 @@ struct JsonCursor {
                         }
                         cp = (cp << 4u) | static_cast<uint32_t>(d);
                     }
-                    if (cp == 0u) {
+                    if (cp == 0u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
                         return false;
                     }
                     if (cp < 0x80u) {
@@ -400,7 +403,9 @@ enum class FieldStatus : uint8_t {
 [[nodiscard]] inline FieldStatus FindObjectField(StringView objJson, StringView targetKey,
                                                  StringView& outValue) noexcept {
     outValue = StringView();
-    if (objJson.Data() == nullptr || objJson.IsEmpty()) {
+    if (objJson.Data() == nullptr || objJson.IsEmpty() || objJson.ContainsEmbeddedNul() ||
+        targetKey.Data() == nullptr || targetKey.IsEmpty() || targetKey.Size() >= 128u ||
+        targetKey.ContainsEmbeddedNul()) {
         return FieldStatus::Malformed;
     }
     JsonCursor cur(objJson);
@@ -514,7 +519,8 @@ enum class FieldStatus : uint8_t {
 }
 
 [[nodiscard]] inline bool JoinPath(char* out, size_t cap, StringView dir, StringView rel) noexcept {
-    if (out == nullptr || cap < 4u || dir.IsEmpty() || rel.IsEmpty()) {
+    if (out == nullptr || cap < 4u || dir.Data() == nullptr || rel.Data() == nullptr || dir.IsEmpty() ||
+        rel.IsEmpty() || dir.ContainsEmbeddedNul() || rel.ContainsEmbeddedNul()) {
         return false;
     }
     const bool hasSep = (dir[dir.Size() - 1u] == '/' || dir[dir.Size() - 1u] == '\\');
@@ -534,101 +540,84 @@ enum class FieldStatus : uint8_t {
     return true;
 }
 
-[[nodiscard]] inline bool ComputeFileSha256Bounded(const char* filePath, AllocatorContext allocator,
-                                                   runtime2d::presentation::LayoutDigest32& outDigest,
-                                                   char* outDiag, uint32_t diagCap) noexcept {
-    outDigest = runtime2d::presentation::LayoutDigest32{};
-    if (filePath == nullptr || filePath[0] == '\0' || !allocator.IsValid()) {
-        CopyBoundedCstr(outDiag, diagCap, "invalid file path or allocator for plugin SHA-256 preflight");
+[[nodiscard]] inline bool BoundedCstrView(const char* buf, size_t cap, StringView& outView) noexcept {
+    outView = StringView();
+    if (buf == nullptr || cap == 0u) {
         return false;
     }
-    FILE* f = nullptr;
-#if defined(_MSC_VER)
-    if (fopen_s(&f, filePath, "rb") != 0 || f == nullptr) {
-        CopyBoundedCstr(outDiag, diagCap, "plugin binary not found for SHA-256 preflight");
+    const void* nul = memchr(buf, '\0', cap);
+    if (nul == nullptr) {
         return false;
     }
-#else
-    f = fopen(filePath, "rb");
-    if (f == nullptr) {
-        CopyBoundedCstr(outDiag, diagCap, "plugin binary not found for SHA-256 preflight");
-        return false;
-    }
-#endif
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        CopyBoundedCstr(outDiag, diagCap, "plugin binary fseek failed during SHA-256 preflight");
-        return false;
-    }
-    const long sz = ftell(f);
-    if (sz <= 0 || static_cast<size_t>(sz) > kMaxPluginFileBytes || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
-        CopyBoundedCstr(outDiag, diagCap, "plugin binary empty or exceeds size limit during SHA-256 preflight");
-        return false;
-    }
-    const size_t total = static_cast<size_t>(sz);
-    Array<uint8_t> bytes(allocator);
-    if (!bytes.Reserve(total)) {
-        fclose(f);
-        CopyBoundedCstr(outDiag, diagCap, "OOM reading plugin binary for SHA-256 preflight");
-        return false;
-    }
-    uint8_t chunk[4096]{};
-    size_t remaining = total;
-    while (remaining > 0u) {
-        const size_t want = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-        const size_t got = fread(chunk, 1u, want, f);
-        if (got != want) {
-            fclose(f);
-            CopyBoundedCstr(outDiag, diagCap, "short read on plugin binary during SHA-256 preflight");
-            return false;
-        }
-        for (size_t i = 0u; i < got; ++i) {
-            if (!bytes.TryPushBack(chunk[i])) {
-                fclose(f);
-                CopyBoundedCstr(outDiag, diagCap, "OOM buffering plugin binary during SHA-256 preflight");
-                return false;
-            }
-        }
-        remaining -= got;
-    }
-    fclose(f);
-    outDigest = runtime2d::presentation::ComputeSha256(bytes.AsSpan());
+    const size_t len = static_cast<size_t>(static_cast<const char*>(nul) - buf);
+    outView = StringView(buf, len);
     return true;
 }
 
-struct Sha256PreflightContext {
-    AllocatorContext allocator{};
-    bool checkSha256 = false;
-    runtime2d::presentation::LayoutDigest32 expectedSha256{};
-};
+[[nodiscard]] inline char ToAsciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
 
-inline int32_t Sha256PreflightValidator(const char* libraryPath, uint32_t libraryPathLen, void* userData,
-                                        char* outDiagnostic, uint32_t diagnosticCapacity) {
-    if (libraryPath == nullptr || libraryPathLen == 0u || userData == nullptr) {
-        CopyBoundedCstr(outDiagnostic, diagnosticCapacity, "invalid SHA-256 preflight arguments");
-        return NOVA_EXT_ERR_VALIDATION_FAILED;
+[[nodiscard]] inline bool EqualsAsciiCaseInsensitive(StringView a, const char* b) noexcept {
+    if (b == nullptr) {
+        return false;
     }
-    const auto* ctx = static_cast<const Sha256PreflightContext*>(userData);
-    if (!ctx->checkSha256) {
-        return NOVA_EXT_OK;
+    const size_t bLen = strlen(b);
+    if (a.Size() != bLen) {
+        return false;
     }
-    runtime2d::presentation::LayoutDigest32 actual{};
-    if (!ComputeFileSha256Bounded(libraryPath, ctx->allocator, actual, outDiagnostic, diagnosticCapacity)) {
-        return NOVA_EXT_ERR_VALIDATION_FAILED;
+    for (size_t i = 0u; i < bLen; ++i) {
+        if (ToAsciiLower(a[i]) != ToAsciiLower(b[i])) {
+            return false;
+        }
     }
-    if (actual != ctx->expectedSha256) {
-        CopyBoundedCstr(outDiagnostic, diagnosticCapacity, "plugin SHA-256 digest mismatch (preflight rejected)");
-        return NOVA_EXT_ERR_VALIDATION_FAILED;
+    return true;
+}
+
+// Rejects Windows DOS reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+// including when followed by an extension (e.g. CON.dll, nul.foo.dll).
+[[nodiscard]] inline bool IsWindowsReservedDeviceSegment(StringView segment) noexcept {
+    if (segment.IsEmpty() || segment.Data() == nullptr) {
+        return false;
     }
-    return NOVA_EXT_OK;
+    size_t baseLen = segment.Size();
+    for (size_t i = 0u; i < segment.Size(); ++i) {
+        if (segment[i] == '.') {
+            baseLen = i;
+            break;
+        }
+    }
+    const StringView base = segment.First(baseLen);
+    if (base.Size() == 3u) {
+        return EqualsAsciiCaseInsensitive(base, "con") || EqualsAsciiCaseInsensitive(base, "prn") ||
+               EqualsAsciiCaseInsensitive(base, "aux") || EqualsAsciiCaseInsensitive(base, "nul");
+    }
+    if (base.Size() == 4u) {
+        const char d = base[3];
+        if (d >= '1' && d <= '9') {
+            const StringView prefix = base.First(3u);
+            return EqualsAsciiCaseInsensitive(prefix, "com") || EqualsAsciiCaseInsensitive(prefix, "lpt");
+        }
+    }
+    return false;
+}
+
+inline void FormatDigestHex64Lower(const runtime2d::presentation::LayoutDigest32& digest, char outHex[65]) noexcept {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 32u; ++i) {
+        outHex[i * 2u] = kHex[(digest.bytes[i] >> 4u) & 0xFu];
+        outHex[i * 2u + 1u] = kHex[digest.bytes[i] & 0xFu];
+    }
+    outHex[64] = '\0';
 }
 
 } // namespace plugin_detail
 
-// Validates plugin identifier: ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ without "..".
+// Validates plugin identifier: ^[A-Za-z0-9][A-Za-z0-9._-]{0,46}$ without ".."
+// (bounded to NOVA_EXT_MAX_PLUGIN_ID so process-wide loader tracking always matches).
 [[nodiscard]] inline bool ValidateWindowsPluginId(StringView id) noexcept {
-    if (id.IsEmpty() || id.Data() == nullptr || id.Size() >= kMaxPluginIdBytes) {
+    if (id.IsEmpty() || id.Data() == nullptr || id.Size() > NOVA_EXT_MAX_PLUGIN_ID ||
+        id.Size() >= kMaxPluginIdBytes || id.ContainsEmbeddedNul()) {
         return false;
     }
     if (!plugin_detail::IsAsciiAlnum(id[0])) {
@@ -648,7 +637,8 @@ inline int32_t Sha256PreflightValidator(const char* libraryPath, uint32_t librar
 
 // Validates optional plugin C entry symbol: ^[A-Za-z_][A-Za-z0-9_]{0,126}$.
 [[nodiscard]] inline bool ValidateWindowsPluginSymbol(StringView symbol) noexcept {
-    if (symbol.IsEmpty() || symbol.Data() == nullptr || symbol.Size() >= kMaxPluginSymbolBytes) {
+    if (symbol.IsEmpty() || symbol.Data() == nullptr || symbol.Size() >= kMaxPluginSymbolBytes ||
+        symbol.ContainsEmbeddedNul()) {
         return false;
     }
     const char first = symbol[0];
@@ -666,9 +656,12 @@ inline int32_t Sha256PreflightValidator(const char* libraryPath, uint32_t librar
 
 // Strict safe relative `.dll` path validator:
 // Rejects leading `/` or `\`, backslashes, drive letters/ADS `:`, `..` and `.` segments,
-// empty segments (`//`), control chars, embedded NUL, and non-`.dll` extensions.
+// empty segments (`//`), control chars (< 0x20 / 0x7F), Windows wildcard/invalid chars,
+// trailing space/dot segment canonicalization tricks, Windows reserved DOS device names,
+// invalid UTF-8, embedded NUL, and non-`.dll` extensions or dot-only stems (`..dll`, `...dll`).
 [[nodiscard]] inline bool ValidateWindowsPluginRelativePath(StringView rel) noexcept {
-    if (rel.IsEmpty() || rel.Data() == nullptr || rel.Size() >= kMaxPluginPathBytes) {
+    if (rel.IsEmpty() || rel.Data() == nullptr || rel.Size() >= kMaxPluginPathBytes ||
+        rel.ContainsEmbeddedNul() || !rel.CheckUtf8().IsValid()) {
         return false;
     }
     if (rel[0] == '/' || rel[0] == '\\') {
@@ -677,28 +670,46 @@ inline int32_t Sha256PreflightValidator(const char* libraryPath, uint32_t librar
     size_t segStart = 0u;
     size_t lastSegStart = 0u;
     for (size_t i = 0u; i <= rel.Size(); ++i) {
-        const char c = (i < rel.Size()) ? rel[i] : '/';
-        if (c == '\\' || c == ':' || c == '\0' || (static_cast<unsigned char>(c) < 0x20u)) {
-            return false;
+        const bool atEnd = (i == rel.Size());
+        const char c = atEnd ? '/' : rel[i];
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!atEnd) {
+            if (c == '\\' || c == ':' || c == '\0' || uc < 0x20u || uc == 0x7Fu || c == '<' || c == '>' ||
+                c == '"' || c == '|' || c == '?' || c == '*') {
+                return false;
+            }
         }
         if (c == '/') {
             const size_t segLen = i - segStart;
             if (segLen == 0u) {
                 return false;
             }
-            if (segLen == 1u && rel[segStart] == '.') {
+            const StringView seg(rel.Data() + segStart, segLen);
+            if (segLen == 1u && seg[0] == '.') {
                 return false;
             }
-            if (segLen == 2u && rel[segStart] == '.' && rel[segStart + 1u] == '.') {
+            if (segLen == 2u && seg[0] == '.' && seg[1] == '.') {
+                return false;
+            }
+            // Reject trailing space or trailing dot on any segment (Win32 silently strips them).
+            if (seg[segLen - 1u] == ' ' || seg[segLen - 1u] == '.') {
+                return false;
+            }
+            if (plugin_detail::IsWindowsReservedDeviceSegment(seg)) {
                 return false;
             }
             lastSegStart = segStart;
             segStart = i + 1u;
         }
     }
-    // Require a non-empty stem + ".dll" (case-insensitive) in the final path segment.
+    // Require a non-empty, safe stem + ".dll" (case-insensitive) in the final path segment.
     const size_t fileLen = rel.Size() - lastSegStart;
     if (fileLen <= 4u) {
+        return false;
+    }
+    const StringView stem(rel.Data() + lastSegStart, fileLen - 4u);
+    if ((stem.Size() == 1u && stem[0] == '.') || (stem.Size() == 2u && stem[0] == '.' && stem[1] == '.') ||
+        stem[stem.Size() - 1u] == ' ' || stem[stem.Size() - 1u] == '.') {
         return false;
     }
     const char d0 = rel[rel.Size() - 4u];
@@ -708,6 +719,111 @@ inline int32_t Sha256PreflightValidator(const char* libraryPath, uint32_t librar
     const bool isDll = (d0 == '.') && (d1 == 'd' || d1 == 'D') && (d2 == 'l' || d2 == 'L') &&
                        (d3 == 'l' || d3 == 'L');
     return isDll;
+}
+
+// Validates package root directory passed to LoadWindowsPluginSession:
+// Rejects empty/nullptr, overlong, embedded NUL, invalid UTF-8, control chars, UNC/NT prefixes,
+// drive-relative or ADS colons, and `..` traversal segments.
+[[nodiscard]] inline bool ValidateWindowsPluginPackageDir(StringView dir) noexcept {
+    if (dir.IsEmpty() || dir.Data() == nullptr || dir.Size() >= NOVA_DYNAMIC_PATH_CAPACITY ||
+        dir.ContainsEmbeddedNul() || !dir.CheckUtf8().IsValid()) {
+        return false;
+    }
+    for (size_t i = 0u; i < dir.Size(); ++i) {
+        const unsigned char uc = static_cast<unsigned char>(dir[i]);
+        if (uc < 0x20u || uc == 0x7Fu) {
+            return false;
+        }
+    }
+    const auto isSep = [](char ch) noexcept { return ch == '/' || ch == '\\'; };
+    if (dir.Size() >= 2u && isSep(dir[0]) && isSep(dir[1])) {
+        return false; // Reject UNC (\\server\share, //server/share) and \\?\ or \\.\ prefixes.
+    }
+    if (dir.Size() >= 4u && isSep(dir[0]) && dir[1] == '?' && dir[2] == '?' && isSep(dir[3])) {
+        return false; // Reject NT object namespace \??\ prefix.
+    }
+    const bool hasDrive = (dir.Size() >= 2u && plugin_detail::IsAsciiAlpha(dir[0]) && dir[1] == ':');
+    for (size_t i = 0u; i < dir.Size(); ++i) {
+        if (dir[i] == ':') {
+            if (!hasDrive || i != 1u || dir.Size() < 3u || !isSep(dir[2])) {
+                return false; // Reject drive-relative (C:foo) or NTFS ADS (:stream).
+            }
+        }
+    }
+    size_t segStart = hasDrive ? 3u : (isSep(dir[0]) ? 1u : 0u);
+    for (size_t i = segStart; i <= dir.Size(); ++i) {
+        if (i == dir.Size() || isSep(dir[i])) {
+            const size_t segLen = i - segStart;
+            if (segLen == 2u && dir[segStart] == '.' && dir[segStart + 1u] == '.') {
+                return false;
+            }
+            segStart = i + 1u;
+        }
+    }
+    return true;
+}
+
+// Unloaded-handle guards for safe inspection & symbol resolution against a plugin session.
+[[nodiscard]] inline bool IsWindowsPluginHandleOpen(const NovaDynamicLibrary& library) noexcept {
+    return library.magic == NOVA_DYNAMIC_LIBRARY_MAGIC && library.os_handle != nullptr;
+}
+
+[[nodiscard]] inline bool IsWindowsPluginSlotLoaded(const WindowsLoadedPluginSlot& slot) noexcept {
+    return slot.active && IsWindowsPluginHandleOpen(slot.library);
+}
+
+[[nodiscard]] inline const WindowsLoadedPluginSlot* FindLoadedWindowsPluginSlot(
+    const WindowsPluginSession* session, StringView pluginId) noexcept {
+    if (session == nullptr || session->loadedCount == 0u || !ValidateWindowsPluginId(pluginId)) {
+        return nullptr;
+    }
+    const uint32_t count =
+        session->loadedCount <= kMaxWindowsManifestPlugins ? session->loadedCount : kMaxWindowsManifestPlugins;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const WindowsLoadedPluginSlot& slot = session->slots[i];
+        if (!IsWindowsPluginSlotLoaded(slot)) {
+            continue;
+        }
+        StringView slotId{};
+        if (plugin_detail::BoundedCstrView(slot.id, sizeof(slot.id), slotId) && slotId == pluginId) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] inline int32_t ResolveLoadedWindowsPluginProc(WindowsPluginSession* session, StringView pluginId,
+                                                            const char* symbolName, NovaProcFn* outProc) noexcept {
+    if (outProc != nullptr) {
+        *outProc = nullptr;
+    }
+    if (outProc == nullptr || !ValidateWindowsPluginId(pluginId)) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if (symbolName != nullptr) {
+        StringView symView{};
+        if (!plugin_detail::BoundedCstrView(symbolName, kMaxPluginSymbolBytes, symView) ||
+            !ValidateWindowsPluginSymbol(symView)) {
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (session == nullptr || session->loadedCount == 0u) {
+        return NOVA_EXT_ERR_INVALID_STATE;
+    }
+    const uint32_t count =
+        session->loadedCount <= kMaxWindowsManifestPlugins ? session->loadedCount : kMaxWindowsManifestPlugins;
+    for (uint32_t i = 0u; i < count; ++i) {
+        WindowsLoadedPluginSlot& slot = session->slots[i];
+        StringView slotId{};
+        if (!plugin_detail::BoundedCstrView(slot.id, sizeof(slot.id), slotId) || slotId != pluginId) {
+            continue;
+        }
+        if (!IsWindowsPluginSlotLoaded(slot)) {
+            return NOVA_EXT_ERR_INVALID_STATE;
+        }
+        return NovaDynamicPlugin_ResolveProc(&slot.library, symbolName, outProc);
+    }
+    return NOVA_EXT_ERR_NOT_FOUND;
 }
 
 // Parses optional top-level `"plugins": [ { "id", "path", "symbol"?, "sha256"? }, ... ]` from
@@ -883,7 +999,8 @@ inline int32_t Sha256PreflightValidator(const char* libraryPath, uint32_t librar
 }
 
 // Unloads all loaded plugins in strict reverse order (LIFO), revoking host tokens and closing OS
-// library handles via Wave 3 NovaDynamicPlugin_Close. Safe to call multiple times (idempotent).
+// library handles via Wave 3 NovaDynamicPlugin_Close. Guards against unloaded/corrupt handles and
+// out-of-range counts. Safe to call multiple times (idempotent).
 inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, AllocatorContext allocator,
                                        WindowsPluginUnloadReport* outReport = nullptr) noexcept {
     if (outReport != nullptr) {
@@ -892,12 +1009,25 @@ inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, Allocator
     if (session == nullptr) {
         return;
     }
-    for (uint32_t i = session->loadedCount; i > 0u; --i) {
+    const uint32_t count =
+        session->loadedCount <= kMaxWindowsManifestPlugins ? session->loadedCount : kMaxWindowsManifestPlugins;
+    for (uint32_t i = count; i > 0u; --i) {
         WindowsLoadedPluginSlot& slot = session->slots[i - 1u];
-        if (!slot.active) {
+        const bool handleOpen = IsWindowsPluginHandleOpen(slot.library);
+        if (!slot.active && !handleOpen) {
             continue;
         }
         NovaExtensionHost_RevokeToken(&slot.host, &slot.token);
+        if (!handleOpen) {
+            if (outReport != nullptr) {
+                ++outReport->failedCount;
+            }
+            slot.library = NovaDynamicLibrary{};
+            slot.active = false;
+            slot.id[0] = '\0';
+            slot.resolvedPath[0] = '\0';
+            continue;
+        }
         const int32_t closeStatus = NovaDynamicPlugin_Close(&slot.library);
         if (outReport != nullptr) {
             if (closeStatus == NOVA_EXT_OK) {
@@ -911,6 +1041,8 @@ inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, Allocator
             }
         }
         slot.active = false;
+        slot.id[0] = '\0';
+        slot.resolvedPath[0] = '\0';
     }
     session->loadedCount = 0u;
     if (allocator.IsValid()) {
@@ -920,7 +1052,8 @@ inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, Allocator
 }
 
 // Loads and negotiates all entries in `manifest` relative to `packageDir` using Wave 3
-// `NovaDynamicPlugin_LoadIntoHost` (which runs the SHA-256 preflight hook BEFORE LoadLibraryW).
+// `NovaDynamicPlugin_LoadIntoHost` (which enforces relative path, duplicate plugin_id, and
+// built-in FIPS 180-4 SHA-256 preflight BEFORE LoadLibraryW).
 // On ANY failure, rolls back all previously loaded plugins in reverse order (zero leaked DLL handles).
 [[nodiscard]] inline Result<void> LoadWindowsPluginSession(const WindowsPluginManifest& manifest,
                                                            StringView packageDir, AllocatorContext allocator,
@@ -932,15 +1065,72 @@ inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, Allocator
         outDiag[0] = '\0';
     }
     if (!manifest.present || manifest.count == 0u) {
+        if (outSession != nullptr) {
+            if (!allocator.IsValid()) {
+                outLastStatus = NOVA_EXT_ERR_INVALID_ARGUMENT;
+                plugin_detail::CopyBoundedCstr(outDiag, outDiagCap,
+                                               "invalid allocator unloading previous plugin session");
+                return Result<void>::Failure(plugin_detail::MakePluginError(
+                    ErrorCode::InvalidArgument, "invalid allocator for plugin session unload", 9u));
+            }
+            UnloadWindowsPluginSession(outSession, allocator);
+        }
         plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "none");
         return Result<void>::Success();
     }
-    if (!allocator.IsValid() || packageDir.IsEmpty()) {
+    if (manifest.count > kMaxWindowsManifestPlugins) {
+        outLastStatus = NOVA_EXT_ERR_OUT_OF_CAPACITY;
+        plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "plugin manifest count exceeds maximum capacity");
+        return Result<void>::Failure(plugin_detail::MakePluginError(
+            ErrorCode::OutOfCapacity, "plugin manifest count exceeds maximum capacity", manifest.count));
+    }
+    if (!allocator.IsValid() || !ValidateWindowsPluginPackageDir(packageDir)) {
         outLastStatus = NOVA_EXT_ERR_INVALID_ARGUMENT;
         plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "invalid allocator or packageDir for plugin load");
         return Result<void>::Failure(
             plugin_detail::MakePluginError(ErrorCode::InvalidArgument, "invalid plugin loader arguments", 10u));
     }
+
+    // Structural preflight over all entries BEFORE unloading an existing session or touching the OS loader.
+    StringView validatedIds[kMaxWindowsManifestPlugins]{};
+    StringView validatedPaths[kMaxWindowsManifestPlugins]{};
+    StringView validatedSymbols[kMaxWindowsManifestPlugins]{};
+    for (uint32_t i = 0u; i < manifest.count; ++i) {
+        const WindowsPluginManifestEntry& entry = manifest.entries[i];
+        StringView idView{};
+        StringView pathView{};
+        StringView symView{};
+        if (!plugin_detail::BoundedCstrView(entry.id, sizeof(entry.id), idView) ||
+            !ValidateWindowsPluginId(idView) ||
+            !plugin_detail::BoundedCstrView(entry.path, sizeof(entry.path), pathView) ||
+            !ValidateWindowsPluginRelativePath(pathView) ||
+            !plugin_detail::BoundedCstrView(entry.symbol, sizeof(entry.symbol), symView) ||
+            (!symView.IsEmpty() && !ValidateWindowsPluginSymbol(symView))) {
+            outLastStatus = NOVA_EXT_ERR_VALIDATION_FAILED;
+            plugin_detail::CopyBoundedCstr(outDiag, outDiagCap,
+                                           "plugin manifest entry failed id/path/symbol validation");
+            return Result<void>::Failure(
+                plugin_detail::MakePluginError(ErrorCode::InvalidArgument, "unsafe plugin entry fields", i));
+        }
+        if (entry.hasSha256 && entry.expectedSha256.IsZero()) {
+            outLastStatus = NOVA_EXT_ERR_VALIDATION_FAILED;
+            plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "plugin entry has zero SHA-256 digest");
+            return Result<void>::Failure(
+                plugin_detail::MakePluginError(ErrorCode::InvalidArgument, "zero plugin SHA-256 digest", i));
+        }
+        for (uint32_t prev = 0u; prev < i; ++prev) {
+            if (validatedIds[prev] == idView) {
+                outLastStatus = NOVA_EXT_ERR_ALREADY_EXISTS;
+                plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "duplicate plugin 'id' in manifest");
+                return Result<void>::Failure(
+                    plugin_detail::MakePluginError(ErrorCode::AlreadyExists, "duplicate plugin id", i));
+            }
+        }
+        validatedIds[i] = idView;
+        validatedPaths[i] = pathView;
+        validatedSymbols[i] = symView;
+    }
+
     if (outSession != nullptr) {
         UnloadWindowsPluginSession(outSession, allocator);
     }
@@ -959,26 +1149,20 @@ inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, Allocator
 
     for (uint32_t i = 0u; i < manifest.count; ++i) {
         const WindowsPluginManifestEntry& entry = manifest.entries[i];
-        if (!ValidateWindowsPluginId(StringView(entry.id)) ||
-            !ValidateWindowsPluginRelativePath(StringView(entry.path))) {
-            UnloadWindowsPluginSession(session, allocator);
-            outLastStatus = NOVA_EXT_ERR_VALIDATION_FAILED;
-            plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "plugin manifest entry failed path/id validation");
-            return Result<void>::Failure(
-                plugin_detail::MakePluginError(ErrorCode::InvalidArgument, "unsafe plugin path or id", i));
-        }
+        const StringView idView = validatedIds[i];
+        const StringView pathView = validatedPaths[i];
+        const StringView symView = validatedSymbols[i];
 
         WindowsLoadedPluginSlot& slot = session->slots[i];
         slot = WindowsLoadedPluginSlot{};
-        if (!plugin_detail::JoinPath(slot.resolvedPath, sizeof(slot.resolvedPath), packageDir,
-                                     StringView(entry.path))) {
+        if (!plugin_detail::JoinPath(slot.resolvedPath, sizeof(slot.resolvedPath), packageDir, pathView)) {
             UnloadWindowsPluginSession(session, allocator);
             outLastStatus = NOVA_EXT_ERR_INVALID_ARGUMENT;
             plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "resolved plugin path exceeds capacity");
             return Result<void>::Failure(
                 plugin_detail::MakePluginError(ErrorCode::InvalidArgument, "resolved plugin path too long", i));
         }
-        plugin_detail::CopyBoundedCstr(slot.id, sizeof(slot.id), entry.id);
+        plugin_detail::CopyBounded(slot.id, sizeof(slot.id), idView);
 
         NovaExtensionHost_Init(&slot.host);
         NovaExtensionToken* tok = NovaExtensionHost_IssueToken(&slot.host, &slot.token);
@@ -992,21 +1176,26 @@ inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, Allocator
         contract.required_capabilities = entry.requiredCapabilities;
         contract.optional_features = 0u;
 
-        plugin_detail::Sha256PreflightContext preflight{};
-        preflight.allocator = allocator;
-        preflight.checkSha256 = entry.hasSha256;
-        preflight.expectedSha256 = entry.expectedSha256;
-
+        char expectedShaHex[65]{};
         NovaDynamicPluginSpec spec{};
         spec.struct_size = static_cast<uint32_t>(sizeof(spec));
-        spec.library_path = slot.resolvedPath;
-        spec.library_path_len = static_cast<uint32_t>(strlen(slot.resolvedPath));
-        if (entry.symbol[0] != '\0') {
-            spec.entry_symbol = entry.symbol;
-            spec.entry_symbol_len = static_cast<uint32_t>(strlen(entry.symbol));
+        spec.library_path = pathView.Data();
+        spec.library_path_len = static_cast<uint32_t>(pathView.Size());
+        spec.base_dir = packageDir.Data();
+        spec.base_dir_len = static_cast<uint32_t>(packageDir.Size());
+        spec.flags = NOVA_DYNAMIC_FLAG_REQUIRE_RELATIVE_PATH;
+        spec.plugin_id = slot.id;
+        spec.plugin_id_len = static_cast<uint32_t>(idView.Size());
+        if (!symView.IsEmpty()) {
+            spec.entry_symbol = symView.Data();
+            spec.entry_symbol_len = static_cast<uint32_t>(symView.Size());
         }
-        spec.validate_pre_load = &plugin_detail::Sha256PreflightValidator;
-        spec.validator_user_data = &preflight;
+        if (entry.hasSha256) {
+            plugin_detail::FormatDigestHex64Lower(entry.expectedSha256, expectedShaHex);
+            spec.expected_sha256 = expectedShaHex;
+            spec.expected_sha256_len = 64u;
+            spec.flags |= NOVA_DYNAMIC_FLAG_REQUIRE_SHA256;
+        }
 
         const int32_t loadStatus = NovaDynamicPlugin_LoadIntoHost(
             &slot.host, &initInfo, &hostProfile, &contract, &spec, &slot.library, &slot.negotiation);
@@ -1024,6 +1213,8 @@ inline void UnloadWindowsPluginSession(WindowsPluginSession*& session, Allocator
             UnloadWindowsPluginSession(session, allocator);
             const ErrorCode errCode =
                 (loadStatus == NOVA_EXT_ERR_VALIDATION_FAILED) ? ErrorCode::IncompatibleContent
+                : (loadStatus == NOVA_EXT_ERR_ALREADY_EXISTS)  ? ErrorCode::AlreadyExists
+                : (loadStatus == NOVA_EXT_ERR_INVALID_ENCODING) ? ErrorCode::InvalidEncoding
                 : (loadStatus == NOVA_EXT_ERR_NOT_FOUND || loadStatus == NOVA_EXT_ERR_LOAD_FAILED)
                     ? ErrorCode::NotFound
                     : ErrorCode::InvalidState;
