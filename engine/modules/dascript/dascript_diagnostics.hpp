@@ -70,6 +70,9 @@ enum class DiagnosticCategory : uint8_t {
 
 // Self-contained structured diagnostic record copied at bridge boundaries.
 // Owns its UTF-8 buffers so callers may inspect it safely after candidate disposal.
+inline constexpr uint32_t kMaxValidDiagnosticLine = 0x7FFFFFFFu;
+inline constexpr uint32_t kMaxValidDiagnosticColumn = 0x7FFFFFFFu;
+
 struct StructuredScriptDiagnostic {
     ErrorCode code = ErrorCode::Ok;
     DiagnosticCategory category = DiagnosticCategory::None;
@@ -83,25 +86,84 @@ struct StructuredScriptDiagnostic {
     char message[320]{};
 
     [[nodiscard]] constexpr bool IsOk() const noexcept { return code == ErrorCode::Ok; }
-    [[nodiscard]] constexpr bool HasLocation() const noexcept { return sourceFile[0] != '\0' && line != 0u; }
+    [[nodiscard]] constexpr bool HasLocation() const noexcept {
+        return sourceFile[0] != '\0' && line != 0u && line <= kMaxValidDiagnosticLine;
+    }
 };
 
 namespace detail {
 
-inline size_t AppendLiteral(char* dst, size_t cap, size_t at, const char* text) noexcept {
-    if (dst == nullptr || cap == 0u || text == nullptr) {
+[[nodiscard]] constexpr uint32_t SanitizeLine(uint32_t line) noexcept {
+    return (line == 0u || line > kMaxValidDiagnosticLine) ? 0u : line;
+}
+
+[[nodiscard]] constexpr uint32_t SanitizeColumn(uint32_t sanitizedLine, uint32_t column) noexcept {
+    return (sanitizedLine == 0u || column == 0u || column > kMaxValidDiagnosticColumn) ? 0u : column;
+}
+
+inline void SanitizeDiagnosticLocation(uint32_t& line, uint32_t& column) noexcept {
+    line = SanitizeLine(line);
+    column = SanitizeColumn(line, column);
+}
+
+inline size_t AppendBounded(char* dst, size_t cap, size_t at, const char* src, size_t maxSrcLen,
+                            bool singleLine = false) noexcept {
+    if (dst == nullptr || cap == 0u) {
+        return 0u;
+    }
+    if (at >= cap) {
+        dst[cap - 1u] = '\0';
+        return cap - 1u;
+    }
+    if (src == nullptr || maxSrcLen == 0u) {
+        dst[at] = '\0';
         return at;
     }
-    for (size_t i = 0u; text[i] != '\0' && at + 1u < cap; ++i) {
-        dst[at++] = text[i];
+    const size_t avail = (cap - 1u) - at;
+    const size_t scanLimit = maxSrcLen < (avail + 1u) ? maxSrcLen : (avail + 1u);
+    size_t srcLen = 0u;
+    while (srcLen < scanLimit && src[srcLen] != '\0') {
+        ++srcLen;
+    }
+    size_t copyLen = srcLen < avail ? srcLen : avail;
+    if (copyLen < srcLen) {
+        while (copyLen > 0u && (static_cast<unsigned char>(src[copyLen]) & 0xC0u) == 0x80u) {
+            --copyLen;
+        }
+    }
+    for (size_t i = 0u; i < copyLen; ++i) {
+        char c = src[i];
+        if (singleLine && (c == '\r' || c == '\n')) {
+            c = ' ';
+        }
+        dst[at++] = c;
     }
     dst[at] = '\0';
     return at;
 }
 
+inline size_t AppendLiteral(char* dst, size_t cap, size_t at, const char* text) noexcept {
+    if (dst == nullptr || cap == 0u) {
+        return 0u;
+    }
+    if (at >= cap) {
+        dst[cap - 1u] = '\0';
+        return cap - 1u;
+    }
+    if (text == nullptr) {
+        dst[at] = '\0';
+        return at;
+    }
+    return AppendBounded(dst, cap, at, text, cap, false);
+}
+
 inline size_t AppendUint(char* dst, size_t cap, size_t at, uint64_t value) noexcept {
     if (dst == nullptr || cap == 0u) {
-        return at;
+        return 0u;
+    }
+    if (at >= cap) {
+        dst[cap - 1u] = '\0';
+        return cap - 1u;
     }
     char digits[24]{};
     size_t count = 0u;
@@ -124,18 +186,7 @@ inline void CopyUtf8Bounded(char* dst, size_t cap, const char* src) noexcept {
         dst[0] = '\0';
         return;
     }
-    size_t len = 0u;
-    while (src[len] != '\0') {
-        ++len;
-    }
-    size_t n = len < (cap - 1u) ? len : (cap - 1u);
-    while (n > 0u && n < len && (static_cast<unsigned char>(src[n]) & 0xC0u) == 0x80u) {
-        --n;
-    }
-    for (size_t i = 0u; i < n; ++i) {
-        dst[i] = src[i];
-    }
-    dst[n] = '\0';
+    (void)AppendBounded(dst, cap, 0u, src, cap, false);
 }
 
 inline void CopyViewBounded(char* dst, size_t cap, StringView src) noexcept {
@@ -146,14 +197,13 @@ inline void CopyViewBounded(char* dst, size_t cap, StringView src) noexcept {
         dst[0] = '\0';
         return;
     }
-    size_t n = src.Size() < (cap - 1u) ? src.Size() : (cap - 1u);
-    while (n > 0u && n < src.Size() && (static_cast<unsigned char>(src.Data()[n]) & 0xC0u) == 0x80u) {
-        --n;
-    }
-    for (size_t i = 0u; i < n; ++i) {
-        dst[i] = src.Data()[i];
-    }
-    dst[n] = '\0';
+    (void)AppendBounded(dst, cap, 0u, src.Data(), src.Size(), false);
+}
+
+inline void SanitizeDiagnostic(StructuredScriptDiagnostic& diag) noexcept {
+    SanitizeDiagnosticLocation(diag.line, diag.column);
+    diag.sourceFile[sizeof(diag.sourceFile) - 1u] = '\0';
+    diag.message[sizeof(diag.message) - 1u] = '\0';
 }
 
 inline bool ContainsAsciiInsensitive(const char* haystack, const char* needle) noexcept {
@@ -205,14 +255,16 @@ inline DiagnosticCategory ClassifyCompileMessage(const char* message) noexcept {
     }
     outBuf[0] = '\0';
     size_t at = 0u;
+    const uint32_t safeLine = detail::SanitizeLine(diag.line);
+    const uint32_t safeColumn = detail::SanitizeColumn(safeLine, diag.column);
     if (diag.sourceFile[0] != '\0') {
-        at = detail::AppendLiteral(outBuf, outCap, at, diag.sourceFile);
-        if (diag.line != 0u) {
+        at = detail::AppendBounded(outBuf, outCap, at, diag.sourceFile, sizeof(diag.sourceFile), true);
+        if (safeLine != 0u) {
             at = detail::AppendLiteral(outBuf, outCap, at, ":");
-            at = detail::AppendUint(outBuf, outCap, at, diag.line);
-            if (diag.column != 0u) {
+            at = detail::AppendUint(outBuf, outCap, at, safeLine);
+            if (safeColumn != 0u) {
                 at = detail::AppendLiteral(outBuf, outCap, at, ":");
-                at = detail::AppendUint(outBuf, outCap, at, diag.column);
+                at = detail::AppendUint(outBuf, outCap, at, safeColumn);
             }
         }
         at = detail::AppendLiteral(outBuf, outCap, at, " ");
@@ -226,7 +278,11 @@ inline DiagnosticCategory ClassifyCompileMessage(const char* message) noexcept {
         at = detail::AppendUint(outBuf, outCap, at, diag.fieldId);
     }
     at = detail::AppendLiteral(outBuf, outCap, at, "): ");
-    at = detail::AppendLiteral(outBuf, outCap, at, diag.message[0] != '\0' ? diag.message : "ok");
+    if (diag.message[0] != '\0') {
+        at = detail::AppendBounded(outBuf, outCap, at, diag.message, sizeof(diag.message), true);
+    } else {
+        at = detail::AppendLiteral(outBuf, outCap, at, diag.IsOk() ? "ok" : "error");
+    }
     return at;
 }
 

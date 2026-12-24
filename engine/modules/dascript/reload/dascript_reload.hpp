@@ -9,10 +9,10 @@ namespace nova::reload {
 // Source text is borrowed only for Register or synchronous PreparePrograms.
 // The compiled candidate owns the text and its VM until session retirement.
 struct DaScriptSource {
-    ProgramId program;
-    TypeGUID typeGuid;
-    StringView path;
-    StringView source;
+    ProgramId program = 0u;
+    TypeGUID typeGuid = kInvalidTypeGuid;
+    StringView path{};
+    StringView source{};
     const ClassDB* frozenClassDb = nullptr;
     CompatibilityPolicy compatibilityPolicy = CompatibilityPolicy::StrictBackward;
 };
@@ -47,6 +47,9 @@ public:
     DaScriptReloadFactory(AllocatorContext allocator, ReloadSession& session,
                           Span<const DaScriptSource> sources) noexcept
         : m_allocator(allocator), m_session(session), m_sources(sources) {}
+
+    DaScriptReloadFactory(const DaScriptReloadFactory&) = delete;
+    DaScriptReloadFactory& operator=(const DaScriptReloadFactory&) = delete;
 
     [[nodiscard]] Result<void> Register(ProgramId program, ReloadDiagnostic& diagnostic) noexcept;
     [[nodiscard]] ProgramFactory Factory() noexcept { return {this, Prepare}; }

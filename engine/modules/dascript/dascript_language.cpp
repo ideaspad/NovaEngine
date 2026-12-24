@@ -2,6 +2,7 @@
 #include <daScript/ast/ast_handle.h>
 #include <daScript/daScript.h>
 #include <nova_embedded_builtin_das.h>
+#include <new>
 #include <stdio.h>
 #include <string.h>
 #if NOVA_DASCRIPT_DEV_INSPECT
@@ -22,11 +23,13 @@ public:
         if (owner == nullptr) {
             return;
         }
-        owner->m_lastDiagnostic = diag;
+        nova::dascript::StructuredScriptDiagnostic sanitized = diag;
+        nova::dascript::detail::SanitizeDiagnostic(sanitized);
+        owner->m_lastDiagnostic = sanitized;
 #if NOVA_DASCRIPT_DEV_INSPECT
-        if (!diag.IsOk()) {
+        if (!sanitized.IsOk()) {
             auto& dev = owner->m_dev;
-            dev.errorHistory[dev.errorHistoryHead] = diag;
+            dev.errorHistory[dev.errorHistoryHead] = sanitized;
             dev.errorHistoryHead = (dev.errorHistoryHead + 1u) % nova::dascript::kMaxDevErrorHistory;
             if (dev.errorHistoryCount < nova::dascript::kMaxDevErrorHistory) {
                 ++dev.errorHistoryCount;
@@ -34,6 +37,30 @@ public:
             ++dev.totalErrorCount;
         }
 #endif
+    }
+
+    static void RegisterActiveContext(DaScriptLanguage* owner) noexcept {
+        if (owner != nullptr) {
+            ++owner->m_activeContexts;
+        }
+    }
+
+    static void UnregisterActiveContext(DaScriptLanguage* owner) noexcept {
+        if (owner != nullptr && owner->m_activeContexts > 0u) {
+            --owner->m_activeContexts;
+        }
+    }
+
+    static void MarkInvokeOk(DaScriptLanguage* owner, uint64_t version, const char* sourceFile) noexcept {
+        if (owner == nullptr) {
+            return;
+        }
+        nova::dascript::StructuredScriptDiagnostic ok{};
+        ok.programId = owner->m_id;
+        ok.lastKnownGoodGeneration = owner->m_lastKnownGoodGeneration;
+        ok.attemptedGeneration = version;
+        nova::dascript::detail::CopyUtf8Bounded(ok.sourceFile, sizeof(ok.sourceFile), sourceFile);
+        owner->m_lastDiagnostic = ok;
     }
 
     static uint64_t LastKnownGoodGeneration(const DaScriptLanguage* owner) noexcept {
@@ -168,6 +195,9 @@ using namespace nova;
 using namespace nova::script;
 
 Field* Lookup(Invocation& frame, int32_t id) {
+    if (!frame.error.IsOk()) {
+        return nullptr;
+    }
     if (!frame.host.Resolve()) {
         frame.error = Fail(ErrorCode::InvalidHandle, "expired host");
         return nullptr;
@@ -189,6 +219,9 @@ void WriteField(Invocation& frame, int32_t id, int32_t value) {
     }
 }
 int32_t OwnerScore(Invocation& frame) {
+    if (!frame.error.IsOk()) {
+        return 0;
+    }
     SceneWorld* scene = frame.host.Resolve();
     const Attributes* data = scene ? scene->Data(frame.host.owner.local) : nullptr;
     if (!data) {
@@ -252,6 +285,8 @@ das::CodeOfPolicies Policies() {
     return policy;
 }
 
+constexpr uint32_t kMaxContextStackBytes = 4u * 1024u * 1024u;
+
 class Interpreter final : public ScriptContext {
 public:
     Interpreter(DaScriptLanguage* owner, const ScriptAsset& asset, uint64_t version, WorldKey key,
@@ -259,20 +294,34 @@ public:
         : ScriptContext(asset, version, key),
           m_owner(owner),
           m_lease(&InitDasCoreModules, &RegisterNovaScriptModule, &FinalizeDasInit, &ShutdownDasModules),
-          m_source(allocator) {}
-    ~Interpreter() override { delete m_context; }
+          m_source(allocator) {
+        DasLanguageDiagnosticRecorder::RegisterActiveContext(m_owner);
+    }
+    ~Interpreter() override {
+        delete m_context;
+        m_context = nullptr;
+        DasLanguageDiagnosticRecorder::UnregisterActiveContext(m_owner);
+    }
 
     Result<void> Compile(const ScriptAsset& asset, ScriptDiagnostic& diagnostic) {
-        if (!asset.path.StartsWith("res://") || !asset.path.EndsWith(".das") || asset.path.Size() >= sizeof(m_path) ||
-            memchr(asset.path.Data(), 0, asset.path.Size()) || asset.source.IsEmpty() ||
-            asset.source.Size() > 1024u * 1024u || memchr(asset.source.Data(), 0, asset.source.Size())) {
+        if (asset.path.Data() == nullptr || asset.path.IsEmpty() || !asset.path.StartsWith("res://") ||
+            !asset.path.EndsWith(".das") || asset.path.Size() >= sizeof(m_path) ||
+            memchr(asset.path.Data(), 0, asset.path.Size()) != nullptr || asset.source.Data() == nullptr ||
+            asset.source.IsEmpty() || asset.source.Size() > DaScriptLanguage::kMaxScriptSourceBytes ||
+            memchr(asset.source.Data(), 0, asset.source.Size()) != nullptr) {
+            nova::dascript::detail::CopyViewBounded(diagnostic.file, sizeof(diagnostic.file), asset.path);
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                    "invalid script source or path");
             RecordStructured(ErrorCode::InvalidArgument, nova::dascript::DiagnosticCategory::InputValidation,
-                             0u, 0u, "invalid script source or path");
+                             0u, 0u, "invalid script source or path", diagnostic.file);
             return Fail(ErrorCode::InvalidArgument, "invalid script source or path");
         }
         memcpy(m_path, asset.path.Data(), asset.path.Size());
+        m_path[asset.path.Size()] = '\0';
         memcpy(diagnostic.file, m_path, sizeof(m_path));
-        if (!m_source.TryAssignCString(asset.source)) {
+        if (!m_source.TryAssignCString(asset.source) || m_source.TryCStr() == nullptr) {
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                    "script source allocation failed");
             RecordStructured(ErrorCode::OutOfMemory, nova::dascript::DiagnosticCategory::Capacity,
                              0u, 0u, "script source allocation failed");
             return Fail(ErrorCode::OutOfMemory, "script source");
@@ -295,13 +344,31 @@ public:
         // Never simulate a program that has overridden the host policy.
         for (const auto& option : m_code->options) {
             if (StringView(option.name.c_str()) != "gen2") {
-                snprintf(diagnostic.detail, sizeof(diagnostic.detail), "unapproved option %s", option.name.c_str());
+                char optionMsg[256]{};
+                snprintf(optionMsg, sizeof(optionMsg), "unapproved option %s", option.name.c_str());
+                nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail), optionMsg);
                 RecordStructured(ErrorCode::CompileFailed, nova::dascript::DiagnosticCategory::Policy,
                                  0u, 0u, diagnostic.detail);
                 return Fail(ErrorCode::CompileFailed, "script option");
             }
         }
-        m_context = new das::Context(m_code->getContextStackSize());
+        const uint32_t stackSize = m_code->getContextStackSize();
+        if (stackSize == 0u || stackSize > kMaxContextStackBytes) {
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                    "daScript context stack size out of bounds");
+            RecordStructured(ErrorCode::OutOfCapacity, nova::dascript::DiagnosticCategory::Capacity,
+                             0u, 0u, diagnostic.detail);
+            return Fail(ErrorCode::OutOfCapacity, "context stack budget");
+        }
+        delete m_context;
+        m_context = new (std::nothrow) das::Context(stackSize);
+        if (m_context == nullptr) {
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                    "daScript context allocation failed");
+            RecordStructured(ErrorCode::OutOfMemory, nova::dascript::DiagnosticCategory::Capacity,
+                             0u, 0u, diagnostic.detail);
+            return Fail(ErrorCode::OutOfMemory, "context allocation");
+        }
         if (!das::simulateProgram(m_code, *m_context, log)) {
             return CompilationError(diagnostic, log, true);
         }
@@ -309,7 +376,8 @@ public:
         m_entry = m_context->findFunction("hit", unique);
         if (!m_entry || !unique || !m_entry->debugInfo ||
             !das::verifyCall<int32_t, Invocation&, int32_t>(m_entry->debugInfo, m_group)) {
-            snprintf(diagnostic.detail, sizeof(diagnostic.detail), "expected hit(var HostState, int) returning int");
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                    "expected hit(var HostState, int) returning int");
             RecordStructured(ErrorCode::CompileFailed, nova::dascript::DiagnosticCategory::Binding,
                              0u, 0u, diagnostic.detail);
             return Fail(ErrorCode::CompileFailed, "entry binding");
@@ -319,10 +387,23 @@ public:
 
     Result<int32_t> Invoke(HostState host, ScriptStateBlock& draft, int32_t argument,
                            ScriptDiagnostic& diagnostic) noexcept override {
+        if (m_context == nullptr || m_entry == nullptr) {
+            memcpy(diagnostic.file, m_path, sizeof(m_path));
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                    "uninitialized daScript context");
+            RecordStructured(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::Internal,
+                             0u, 0u, diagnostic.detail);
+            diagnostic.error = Fail(ErrorCode::InvalidState, "uninitialized daScript context");
+            return diagnostic.error;
+        }
         if (host.owner.world != world || !host.Resolve()) {
+            memcpy(diagnostic.file, m_path, sizeof(m_path));
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                    "world or owner mismatch");
             RecordStructured(ErrorCode::InvalidHandle, nova::dascript::DiagnosticCategory::RuntimeContract,
-                             0u, 0u, "world or owner mismatch");
-            return Fail(ErrorCode::InvalidHandle, "world or owner mismatch");
+                             0u, 0u, diagnostic.detail);
+            diagnostic.error = Fail(ErrorCode::InvalidHandle, "world or owner mismatch");
+            return diagnostic.error;
         }
 #if NOVA_DASCRIPT_DEV_INSPECT
         const uint64_t tStartNs = DasLanguageDiagnosticRecorder::SampleClockNs(m_owner);
@@ -341,8 +422,12 @@ public:
                 return err;
             }
             if (!frame.error.IsOk()) {
+                memcpy(diagnostic.file, m_path, sizeof(m_path));
+                nova::dascript::detail::CopyViewBounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                        frame.error.message);
+                diagnostic.error = frame.error;
                 RecordStructured(frame.error.code, nova::dascript::DiagnosticCategory::RuntimeContract,
-                                 0u, 0u, frame.error.message.Data());
+                                 0u, 0u, diagnostic.detail);
 #if NOVA_DASCRIPT_DEV_INSPECT
                 const uint64_t tEndNs = DasLanguageDiagnosticRecorder::SampleClockNs(m_owner);
                 DasLanguageDiagnosticRecorder::RecordInvokeTiming(
@@ -350,12 +435,22 @@ public:
 #endif
                 return frame.error;
             }
+            DasLanguageDiagnosticRecorder::MarkInvokeOk(m_owner, program.version, m_path);
 #if NOVA_DASCRIPT_DEV_INSPECT
             const uint64_t tEndNs = DasLanguageDiagnosticRecorder::SampleClockNs(m_owner);
             DasLanguageDiagnosticRecorder::RecordInvokeTiming(
                 m_owner, draft, program.version, tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, false);
 #endif
             return das::cast<int32_t>::to(result);
+        } catch (const std::bad_alloc&) {
+            const Error err = Recover(diagnostic, "interpreter out of memory", ErrorCode::OutOfMemory,
+                                      nova::dascript::DiagnosticCategory::Capacity);
+#if NOVA_DASCRIPT_DEV_INSPECT
+            const uint64_t tEndNs = DasLanguageDiagnosticRecorder::SampleClockNs(m_owner);
+            DasLanguageDiagnosticRecorder::RecordInvokeTiming(
+                m_owner, draft, program.version, tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true);
+#endif
+            return err;
         } catch (...) {
             const Error err = Recover(diagnostic, "interpreter exception");
 #if NOVA_DASCRIPT_DEV_INSPECT
@@ -369,16 +464,18 @@ public:
 
 private:
     void RecordStructured(ErrorCode code, nova::dascript::DiagnosticCategory category,
-                          uint32_t line, uint32_t column, const char* message) const noexcept {
+                          uint32_t line, uint32_t column, const char* message,
+                          const char* sourceOverride = nullptr) const noexcept {
         nova::dascript::StructuredScriptDiagnostic s{};
         s.code = code;
         s.category = category;
-        s.line = line;
-        s.column = column;
+        s.line = nova::dascript::detail::SanitizeLine(line);
+        s.column = nova::dascript::detail::SanitizeColumn(s.line, column);
         s.programId = m_owner != nullptr ? m_owner->Id() : 0u;
         s.lastKnownGoodGeneration = DasLanguageDiagnosticRecorder::LastKnownGoodGeneration(m_owner);
         s.attemptedGeneration = program.version;
-        nova::dascript::detail::CopyUtf8Bounded(s.sourceFile, sizeof(s.sourceFile), m_path);
+        nova::dascript::detail::CopyUtf8Bounded(s.sourceFile, sizeof(s.sourceFile),
+                                                sourceOverride != nullptr ? sourceOverride : m_path);
         nova::dascript::detail::CopyUtf8Bounded(s.message, sizeof(s.message), message);
         DasLanguageDiagnosticRecorder::RecordDiagnostic(m_owner, s);
     }
@@ -386,38 +483,56 @@ private:
     Error CompilationError(ScriptDiagnostic& diagnostic, das::TextWriter& log, bool isLinkStage) const noexcept {
         if (m_code) {
             for (const auto& error : m_code->errors) {
-                diagnostic.column = error.at.column;
-                snprintf(diagnostic.detail, sizeof(diagnostic.detail), "%s", error.what.c_str());
+                const uint32_t safeLine = nova::dascript::detail::SanitizeLine(error.at.line);
+                const uint32_t safeCol = nova::dascript::detail::SanitizeColumn(safeLine, error.at.column);
+                diagnostic.column = safeCol;
+                nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail), error.what.c_str());
                 const auto category = isLinkStage ? nova::dascript::DiagnosticCategory::LinkSimulate
                                                   : nova::dascript::detail::ClassifyCompileMessage(error.what.c_str());
-                RecordStructured(ErrorCode::CompileFailed, category, error.at.line, error.at.column,
-                                 error.what.c_str());
+                RecordStructured(ErrorCode::CompileFailed, category, safeLine, safeCol, error.what.c_str());
                 return Fail(ErrorCode::CompileFailed, isLinkStage ? "daScript link/simulate" : "daScript compilation",
-                            error.at.line);
+                            safeLine);
             }
         }
-        const auto logText = log.str();
-        const char* fallback = !logText.empty() ? logText.c_str()
-                                                : (isLinkStage ? "daScript link/simulate failed"
-                                                               : "daScript rejected the program");
-        snprintf(diagnostic.detail, sizeof(diagnostic.detail), "%s", fallback);
-        RecordStructured(ErrorCode::CompileFailed,
-                         isLinkStage ? nova::dascript::DiagnosticCategory::LinkSimulate
-                                     : nova::dascript::DiagnosticCategory::Compile,
-                         0u, 0u, fallback);
+        const char* staticFallback = isLinkStage ? "daScript link/simulate failed" : "daScript rejected the program";
+        try {
+            const auto logText = log.str();
+            const char* fallback = !logText.empty() ? logText.c_str() : staticFallback;
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail), fallback);
+            const auto category = isLinkStage ? nova::dascript::DiagnosticCategory::LinkSimulate
+                                              : nova::dascript::detail::ClassifyCompileMessage(fallback);
+            RecordStructured(ErrorCode::CompileFailed, category, 0u, 0u, fallback);
+        } catch (...) {
+            nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail), staticFallback);
+            RecordStructured(ErrorCode::CompileFailed,
+                             isLinkStage ? nova::dascript::DiagnosticCategory::LinkSimulate
+                                         : nova::dascript::DiagnosticCategory::Compile,
+                             0u, 0u, staticFallback);
+        }
         return Fail(ErrorCode::CompileFailed, isLinkStage ? "daScript link/simulate" : "daScript compilation");
     }
 
-    Error Recover(ScriptDiagnostic& diagnostic, const char* message) noexcept {
-        const uint32_t line = m_context->exceptionAt.line;
-        const uint32_t column = m_context->exceptionAt.column;
+    Error Recover(ScriptDiagnostic& diagnostic, const char* message,
+                  ErrorCode code = ErrorCode::InvalidState,
+                  nova::dascript::DiagnosticCategory category =
+                      nova::dascript::DiagnosticCategory::RuntimeException) noexcept {
+        const uint32_t rawLine = m_context != nullptr ? m_context->exceptionAt.line : 0u;
+        const uint32_t rawCol = m_context != nullptr ? m_context->exceptionAt.column : 0u;
+        const uint32_t line = nova::dascript::detail::SanitizeLine(rawLine);
+        const uint32_t column = nova::dascript::detail::SanitizeColumn(line, rawCol);
+        const char* safeMessage = (message != nullptr && message[0] != '\0') ? message : "daScript runtime exception";
         diagnostic.column = column;
         memcpy(diagnostic.file, m_path, sizeof(m_path));
-        snprintf(diagnostic.detail, sizeof(diagnostic.detail), "%s", message);
-        RecordStructured(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::RuntimeException,
-                         line, column, message);
-        m_context->restart();
-        diagnostic.error = Fail(ErrorCode::InvalidState, "daScript execution", line);
+        nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail), safeMessage);
+        RecordStructured(code, category, line, column, safeMessage);
+        if (m_context != nullptr) {
+            try {
+                m_context->restart();
+            } catch (...) {
+                // Keep Recover noexcept even if daScript restart throws.
+            }
+        }
+        diagnostic.error = Fail(code, "daScript execution", line);
         return diagnostic.error;
     }
 
@@ -437,16 +552,92 @@ DaScriptLanguage::~DaScriptLanguage() {
     m_lease.Release();
 }
 
+Result<void> DaScriptLanguage::Shutdown() noexcept {
+    if (m_activeContexts > 0u) {
+        return Fail(ErrorCode::InvalidState, "active daScript contexts remain");
+    }
+    m_lease.Release();
+    m_lastKnownGoodGeneration = 0u;
+    m_lastDiagnostic = nova::dascript::StructuredScriptDiagnostic{};
+#if NOVA_DASCRIPT_DEV_INSPECT
+    const nova::dascript::DevWatchCallback savedWatch = m_dev.watchCallback;
+    void* savedWatchUser = m_dev.watchUserData;
+    const nova::dascript::DevMonotonicClockFn savedClock = m_dev.clockFn;
+    void* savedClockUser = m_dev.clockUserData;
+    m_dev = DevInspectState{};
+    m_dev.watchCallback = savedWatch;
+    m_dev.watchUserData = savedWatchUser;
+    m_dev.clockFn = savedClock;
+    m_dev.clockUserData = savedClockUser;
+#endif
+    return {};
+}
+
 Result<ScriptContext*> DaScriptLanguage::Prepare(const ScriptAsset& asset, uint64_t version, WorldKey world,
                                                  ScriptDiagnostic& diagnostic) noexcept {
     diagnostic = {};
 #if NOVA_DASCRIPT_DEV_INSPECT
     const uint64_t tStartNs = DasLanguageDiagnosticRecorder::SampleClockNs(this);
 #endif
+    auto rejectDirect = [&](ErrorCode code, nova::dascript::DiagnosticCategory category,
+                            const char* message, const char* detail) noexcept -> Result<ScriptContext*> {
+        nova::dascript::detail::CopyViewBounded(diagnostic.file, sizeof(diagnostic.file), asset.path);
+        nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail), detail);
+        diagnostic.error = Fail(code, message);
+        nova::dascript::StructuredScriptDiagnostic s{};
+        s.code = code;
+        s.category = category;
+        s.programId = m_id;
+        s.lastKnownGoodGeneration = m_lastKnownGoodGeneration;
+        s.attemptedGeneration = version;
+        nova::dascript::detail::CopyUtf8Bounded(s.sourceFile, sizeof(s.sourceFile), diagnostic.file);
+        nova::dascript::detail::CopyUtf8Bounded(s.message, sizeof(s.message), diagnostic.detail);
+        DasLanguageDiagnosticRecorder::RecordDiagnostic(this, s);
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tEndNs = DasLanguageDiagnosticRecorder::SampleClockNs(this);
+        DasLanguageDiagnosticRecorder::RecordPrepareFailure(
+            this, version, tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u);
+#endif
+        return diagnostic.error;
+    };
+
+    if (!m_allocator.IsValid()) {
+        return rejectDirect(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::Internal,
+                            "invalid script allocator", "invalid script allocator");
+    }
+    if (version == 0u || world == 0u || asset.guid == 0u || asset.language != m_id || !asset.defaults.Validate()) {
+        return rejectDirect(ErrorCode::InvalidArgument, nova::dascript::DiagnosticCategory::InputValidation,
+                            "invalid script prepare request", "invalid script prepare request");
+    }
+    if (asset.path.Data() == nullptr || asset.path.IsEmpty() || !asset.path.StartsWith("res://") ||
+        !asset.path.EndsWith(".das") || asset.path.Size() >= sizeof(diagnostic.file) ||
+        memchr(asset.path.Data(), 0, asset.path.Size()) != nullptr || asset.source.Data() == nullptr ||
+        asset.source.IsEmpty() || asset.source.Size() > kMaxScriptSourceBytes ||
+        memchr(asset.source.Data(), 0, asset.source.Size()) != nullptr) {
+        return rejectDirect(ErrorCode::InvalidArgument, nova::dascript::DiagnosticCategory::InputValidation,
+                            "invalid script source or path", "invalid script source or path");
+    }
+    if (m_activeContexts >= m_maxActiveContexts) {
+        return rejectDirect(ErrorCode::OutOfCapacity, nova::dascript::DiagnosticCategory::Capacity,
+                            "daScript context pool exhausted", "daScript context pool exhausted");
+    }
+
+    const bool wasLeaseActive = m_lease.IsActive();
     Interpreter* next = nullptr;
     try {
         m_lease.Acquire(&InitDasCoreModules, &RegisterNovaScriptModule, &FinalizeDasInit, &ShutdownDasModules);
-        next = new Interpreter(this, asset, version, world, m_allocator);
+        if (!m_lease.IsActive()) {
+            return rejectDirect(ErrorCode::OutOfCapacity, nova::dascript::DiagnosticCategory::Capacity,
+                                "daScript runtime lease exhausted", "daScript runtime lease exhausted");
+        }
+        next = new (std::nothrow) Interpreter(this, asset, version, world, m_allocator);
+        if (next == nullptr) {
+            if (!wasLeaseActive && m_activeContexts == 0u) {
+                m_lease.Release();
+            }
+            return rejectDirect(ErrorCode::OutOfMemory, nova::dascript::DiagnosticCategory::Capacity,
+                                "interpreter allocation failed", "interpreter allocation failed");
+        }
         const auto compiled = next->Compile(asset, diagnostic);
         if (compiled) {
             diagnostic = {};
@@ -460,16 +651,32 @@ Result<ScriptContext*> DaScriptLanguage::Prepare(const ScriptAsset& asset, uint6
             return next;
         }
         diagnostic.error = compiled.GetError();
+    } catch (const std::bad_alloc&) {
+        diagnostic.error = Fail(ErrorCode::OutOfMemory, "interpreter out of memory");
+        nova::dascript::detail::CopyViewBounded(diagnostic.file, sizeof(diagnostic.file), asset.path);
+        nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                "out of memory preparing interpreter");
+        nova::dascript::StructuredScriptDiagnostic s{};
+        s.code = ErrorCode::OutOfMemory;
+        s.category = nova::dascript::DiagnosticCategory::Capacity;
+        s.programId = m_id;
+        s.lastKnownGoodGeneration = m_lastKnownGoodGeneration;
+        s.attemptedGeneration = version;
+        nova::dascript::detail::CopyUtf8Bounded(s.sourceFile, sizeof(s.sourceFile), diagnostic.file);
+        nova::dascript::detail::CopyUtf8Bounded(s.message, sizeof(s.message), diagnostic.detail);
+        DasLanguageDiagnosticRecorder::RecordDiagnostic(this, s);
     } catch (...) {
         diagnostic.error = Fail(ErrorCode::CompileFailed, "interpreter initialization");
-        snprintf(diagnostic.detail, sizeof(diagnostic.detail), "exception preparing interpreter");
+        nova::dascript::detail::CopyViewBounded(diagnostic.file, sizeof(diagnostic.file), asset.path);
+        nova::dascript::detail::CopyUtf8Bounded(diagnostic.detail, sizeof(diagnostic.detail),
+                                                "exception preparing interpreter");
         nova::dascript::StructuredScriptDiagnostic s{};
         s.code = ErrorCode::CompileFailed;
         s.category = nova::dascript::DiagnosticCategory::Internal;
         s.programId = m_id;
         s.lastKnownGoodGeneration = m_lastKnownGoodGeneration;
         s.attemptedGeneration = version;
-        nova::dascript::detail::CopyViewBounded(s.sourceFile, sizeof(s.sourceFile), asset.path);
+        nova::dascript::detail::CopyUtf8Bounded(s.sourceFile, sizeof(s.sourceFile), diagnostic.file);
         nova::dascript::detail::CopyUtf8Bounded(s.message, sizeof(s.message), diagnostic.detail);
         DasLanguageDiagnosticRecorder::RecordDiagnostic(this, s);
     }
@@ -481,14 +688,21 @@ Result<ScriptContext*> DaScriptLanguage::Prepare(const ScriptAsset& asset, uint6
     }
 #endif
     delete next;
+    if (!wasLeaseActive && m_activeContexts == 0u) {
+        m_lease.Release();
+    }
     return diagnostic.error;
 }
 
 #if NOVA_DASCRIPT_DEV_INSPECT
 bool DaScriptLanguage::InspectDevSnapshot(nova::dascript::DevScriptInspectSnapshot& out) const noexcept {
+    static_assert(kFields <= nova::dascript::kMaxDevBoundFields,
+                  "ScriptStateBlock kFields must fit DevScriptInspectSnapshot::boundFields");
     out = nova::dascript::DevScriptInspectSnapshot{};
     out.programId = m_id;
-    out.currentVersion = static_cast<uint32_t>(m_lastKnownGoodGeneration);
+    out.currentVersion = m_lastKnownGoodGeneration > 0xFFFFFFFFu
+                             ? 0xFFFFFFFFu
+                             : static_cast<uint32_t>(m_lastKnownGoodGeneration);
     out.activeGeneration = m_lastKnownGoodGeneration;
     out.boundTypeGuid = m_dev.boundTypeGuid;
     nova::dascript::detail::CopyUtf8Bounded(out.activeSourceFile, sizeof(out.activeSourceFile),
@@ -503,8 +717,9 @@ bool DaScriptLanguage::InspectDevSnapshot(nova::dascript::DevScriptInspectSnapsh
     out.totalStepDurationNs = m_dev.totalStepDurationNs;
     out.errorHistoryCount = m_dev.errorHistoryCount;
     out.totalErrorCount = m_dev.totalErrorCount;
-    out.boundFieldCount = m_dev.boundFieldCount;
-    for (uint32_t i = 0u; i < m_dev.boundFieldCount; ++i) {
+    const uint32_t fieldCount = m_dev.boundFieldCount <= kFields ? m_dev.boundFieldCount : kFields;
+    out.boundFieldCount = fieldCount;
+    for (uint32_t i = 0u; i < fieldCount; ++i) {
         out.boundFields[i] = m_dev.boundFields[i];
     }
     return true;
@@ -530,6 +745,9 @@ bool DaScriptLanguage::QueryDevErrorHistory(Span<nova::dascript::StructuredScrip
 }
 
 void DaScriptLanguage::ResetDevErrorHistory() noexcept {
+    for (uint32_t i = 0u; i < nova::dascript::kMaxDevErrorHistory; ++i) {
+        m_dev.errorHistory[i] = nova::dascript::StructuredScriptDiagnostic{};
+    }
     m_dev.errorHistoryHead = 0u;
     m_dev.errorHistoryCount = 0u;
     m_dev.totalErrorCount = 0u;
