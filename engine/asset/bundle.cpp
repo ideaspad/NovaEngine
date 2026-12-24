@@ -27,12 +27,15 @@ bool Path(StringView path) {
     size_t start = 6;
     for (size_t i = start; i <= path.Size(); ++i) {
         if (i == path.Size() || path[i] == '/') {
-            if (i == start || path[i - 1] == '.' || path[i - 1] == ' ') {
+            if (i == start || path[start] == '.' || path[i - 1] == '.' || path[i - 1] == ' ') {
                 return false;
             }
             start = i + 1;
         } else {
             char c = path[i];
+            if (c == '.' && i > start && path[i - 1] == '.') {
+                return false;
+            }
             if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' ||
                   c == '_')) {
                 return false;
@@ -134,7 +137,11 @@ public:
                         if (m.m_byGuid.Contains(entry.key.guid) || paths.Contains(path)) {
                             return Bad(ErrorCode::DuplicateKey, "duplicate GUID or path");
                         }
-                        if ((index == entries.Capacity() && !entries.Reserve(index ? index * 2 : 8)) ||
+                        size_t nextCap = index ? size_t(index) * 2u : 8u;
+                        if (nextCap > AssetManager::kCapacity) {
+                            nextCap = AssetManager::kCapacity;
+                        }
+                        if ((index == entries.Capacity() && !entries.Reserve(nextCap)) ||
                             !entries.TryPushBack(entry) ||
                             m.m_byGuid.TryInsert(entry.key.guid, index) != decltype(m.m_byGuid)::MapStatus::Ok ||
                             paths.TryInsert(path, index) != decltype(paths)::MapStatus::Ok) {
@@ -217,7 +224,8 @@ private:
         }
         uint32_t start = pos;
         while (pos < text.Size() && text[pos] != '"') {
-            if (uint8_t(text[pos]) < 32 || text[pos] == '\\') {
+            const uint8_t b = static_cast<uint8_t>(text[pos]);
+            if (b < 0x20u || b == 0x7Fu || text[pos] == '\\') {
                 return false;
             }
             ++pos;
@@ -267,9 +275,9 @@ private:
                 c = char(c + 32);
             }
             if (c >= 'a' && c <= 'f') {
-                id = id * 16 + c - 'a' + 10;
+                id = (id << 4u) | uint64_t(c - 'a' + 10);
             } else if (c >= '0' && c <= '9') {
-                id = id * 16 + c - '0';
+                id = (id << 4u) | uint64_t(c - '0');
             } else {
                 return false;
             }
@@ -364,6 +372,34 @@ private:
     uint32_t pos = 0;
 };
 
+Manifest::Manifest(Manifest&& other) noexcept
+    : m_text(std::move(other.m_text)), m_gameId(other.m_gameId), m_script(other.m_script), m_scene(other.m_scene),
+      m_entries(std::move(other.m_entries)), m_byGuid(std::move(other.m_byGuid)), m_order(std::move(other.m_order)),
+      m_required(other.m_required) {
+    other.m_gameId = {};
+    other.m_script = {};
+    other.m_scene = {};
+    other.m_required = 0;
+}
+
+Manifest& Manifest::operator=(Manifest&& other) noexcept {
+    if (this != &other) {
+        m_text = std::move(other.m_text);
+        m_gameId = other.m_gameId;
+        m_script = other.m_script;
+        m_scene = other.m_scene;
+        m_entries = std::move(other.m_entries);
+        m_byGuid = std::move(other.m_byGuid);
+        m_order = std::move(other.m_order);
+        m_required = other.m_required;
+        other.m_gameId = {};
+        other.m_script = {};
+        other.m_scene = {};
+        other.m_required = 0;
+    }
+    return *this;
+}
+
 Result<Manifest> Manifest::Parse(AllocatorContext allocator, StringView json, bool layoutAvailable,
                                  DependencyDiagnostic* diagnostic) {
     if (diagnostic) {
@@ -372,7 +408,8 @@ Result<Manifest> Manifest::Parse(AllocatorContext allocator, StringView json, bo
     if (!allocator.IsValid()) {
         return Bad(ErrorCode::InvalidArgument, "manifest allocator");
     }
-    if (!json.Data() || json.Size() > 4u * 1024 * 1024 || !ValidateUtf8(json.Data(), json.Size()).IsValid()) {
+    if (!json.Data() || json.IsEmpty() || json.Size() > 4u * 1024 * 1024 || json.ContainsEmbeddedNul() ||
+        !ValidateUtf8(json.Data(), json.Size()).IsValid()) {
         return Bad(ErrorCode::InvalidEncoding, "manifest input");
     }
     Manifest manifest;
@@ -391,7 +428,7 @@ Result<Manifest> Manifest::Parse(AllocatorContext allocator, StringView json, bo
 }
 const BundleEntry* Manifest::Find(AssetGUID guid) const {
     const auto* index = m_byGuid.Find(guid);
-    return index ? m_entries.Data() + *index : nullptr;
+    return (index && *index < m_entries.Size()) ? m_entries.Data() + *index : nullptr;
 }
 Result<void> Manifest::Resolve(DependencyDiagnostic* diagnostic) {
     struct Node {

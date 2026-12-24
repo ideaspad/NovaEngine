@@ -26,6 +26,12 @@ struct DependencyDiagnostic {
 // Development source manifest v1, canonical res:// paths and GUID dependencies.
 class Manifest {
 public:
+    Manifest() noexcept = default;
+    Manifest(const Manifest&) = delete;
+    Manifest& operator=(const Manifest&) = delete;
+    Manifest(Manifest&& other) noexcept;
+    Manifest& operator=(Manifest&& other) noexcept;
+
     [[nodiscard]] static Result<Manifest> Parse(AllocatorContext allocator, StringView json,
                                                 bool layoutAvailable = false,
                                                 DependencyDiagnostic* diagnostic = nullptr);
@@ -42,7 +48,8 @@ public:
         return m_entries.AsSpan();
     }
     Span<const uint32_t> Closure() const {
-        return {m_order.Data(), m_required};
+        const size_t count = m_required <= m_order.Size() ? m_required : m_order.Size();
+        return {m_order.Data(), count};
     }
     const BundleEntry* Find(AssetGUID guid) const;
     [[nodiscard]] Result<String> SaveKey(AllocatorContext allocator, StringView key) const;

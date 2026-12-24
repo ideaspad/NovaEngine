@@ -29,6 +29,12 @@ class CookedBundle {
 public:
     static constexpr uint32_t kMaxDepsPerEntry = 4096;
 
+    CookedBundle() noexcept = default;
+    CookedBundle(const CookedBundle&) = delete;
+    CookedBundle& operator=(const CookedBundle&) = delete;
+    CookedBundle(CookedBundle&& other) noexcept;
+    CookedBundle& operator=(CookedBundle&& other) noexcept;
+
     [[nodiscard]] static Result<CookedBundle> Parse(AllocatorContext allocator, StringView canonicalJson);
     StringView Profile() const {
         return m_profile;
@@ -70,6 +76,31 @@ private:
     FlatHashMap<uint64_t, uint32_t> m_byGuid;
     StringView m_profile, m_tree;
 };
+
+class Nrg1View {
+public:
+    static constexpr uint32_t kHeaderBytes = 8u;
+    static constexpr uint32_t kMaxDimension = 4096u;
+
+    [[nodiscard]] static Result<Nrg1View> Parse(Bytes payload, uint32_t maxDimension = kMaxDimension);
+    uint16_t Width() const noexcept {
+        return m_width;
+    }
+    uint16_t Height() const noexcept {
+        return m_height;
+    }
+    Bytes Pixels() const noexcept {
+        return m_pixels;
+    }
+
+private:
+    uint16_t m_width = 0;
+    uint16_t m_height = 0;
+    Bytes m_pixels{};
+};
+
+// Strips and validates a 4-byte NBL1 binary envelope, requiring a non-empty body.
+[[nodiscard]] Result<Bytes> UnwrapNbl1(Bytes payload);
 
 struct Tile {
     uint64_t guid = 0;

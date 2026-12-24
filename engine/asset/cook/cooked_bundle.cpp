@@ -45,6 +45,12 @@ uint32_t Rotate(uint32_t x, unsigned n) noexcept {
 // SHA-256 compression over explicit big-endian words. One block of scratch,
 // independent of artifact size. Check integrity against a trusted manifest.
 bool Matches(Bytes bytes, StringView digest) noexcept {
+    if (digest.Size() != 64u || !digest.Data() || bytes.Size() > (SIZE_MAX - 72u)) {
+        return false;
+    }
+    if (bytes.Size() != 0u && !bytes.Data()) {
+        return false;
+    }
     constexpr uint32_t k[] = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -105,6 +111,9 @@ bool Matches(Bytes bytes, StringView digest) noexcept {
 
 template <class T> bool PushGrow(Array<T>& arr, T value) noexcept {
     if (arr.Size() == arr.Capacity()) {
+        if (arr.Capacity() > SIZE_MAX / 2u) {
+            return false;
+        }
         const size_t nextCap = arr.Capacity() ? arr.Capacity() * 2u : 16u;
         if (!arr.Reserve(nextCap)) {
             return false;
@@ -123,7 +132,11 @@ struct Reader {
     bool oom = false;
 
     bool Take(StringView token) noexcept {
-        if (token.Size() > text.Size() - pos || memcmp(text.Data() + pos, token.Data(), token.Size())) {
+        if (token.IsEmpty()) {
+            return true;
+        }
+        if (!text.Data() || !token.Data() || token.Size() > text.Size() - pos ||
+            memcmp(text.Data() + pos, token.Data(), token.Size()) != 0) {
             return false;
         }
         pos += token.Size();
@@ -257,9 +270,31 @@ StringView ExpectedFormatForKind(Kind kind, StringView pixelFormat) noexcept {
 }
 } // namespace
 
+CookedBundle::CookedBundle(CookedBundle&& other) noexcept
+    : m_entries(std::move(other.m_entries)), m_depGuids(std::move(other.m_depGuids)),
+      m_depIndices(std::move(other.m_depIndices)), m_byGuid(std::move(other.m_byGuid)), m_profile(other.m_profile),
+      m_tree(other.m_tree) {
+    other.m_profile = {};
+    other.m_tree = {};
+}
+
+CookedBundle& CookedBundle::operator=(CookedBundle&& other) noexcept {
+    if (this != &other) {
+        m_entries = std::move(other.m_entries);
+        m_depGuids = std::move(other.m_depGuids);
+        m_depIndices = std::move(other.m_depIndices);
+        m_byGuid = std::move(other.m_byGuid);
+        m_profile = other.m_profile;
+        m_tree = other.m_tree;
+        other.m_profile = {};
+        other.m_tree = {};
+    }
+    return *this;
+}
+
 const Entry* CookedBundle::Find(uint64_t id) const {
     const auto* index = m_byGuid.Find(id);
-    return index ? m_entries.Data() + *index : nullptr;
+    return (index && *index < m_entries.Size()) ? m_entries.Data() + *index : nullptr;
 }
 
 Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView text) {
@@ -267,7 +302,8 @@ Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView 
     // actual rows, without growing a second table during WASM startup.
     constexpr size_t kMaxAssets = 16384;
     constexpr size_t kMaxManifestBytes = 32u * 1024 * 1024;
-    if (!allocator.IsValid() || text.Size() > kMaxManifestBytes) {
+    if (!allocator.IsValid() || !text.Data() || text.IsEmpty() || text.Size() > kMaxManifestBytes ||
+        text.ContainsEmbeddedNul() || !ValidateUtf8(text.Data(), text.Size()).IsValid()) {
         return Bad("manifest bounds");
     }
     Reader r{text};
@@ -312,8 +348,8 @@ Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView 
             return Error{ErrorCode::OutOfMemory, "CookedBundle", "index"};
         }
     } while (r.Take(","));
-    if (!r.Take("],\"profile\":") || !r.String(bundle.m_profile) || !r.Take(",\"schema\":1,\"tree\":") ||
-        !r.String(bundle.m_tree) || !Hex(bundle.m_tree, 64) || !r.Take("}")) {
+    if (bundle.m_entries.Size() != rows || !r.Take("],\"profile\":") || !r.String(bundle.m_profile) ||
+        !r.Take(",\"schema\":1,\"tree\":") || !r.String(bundle.m_tree) || !Hex(bundle.m_tree, 64) || !r.Take("}")) {
         return Bad("manifest footer", uint32_t(r.pos));
     }
     r.Take("\n");
@@ -338,6 +374,36 @@ Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView 
     return bundle;
 }
 
+Result<Nrg1View> Nrg1View::Parse(Bytes payload, uint32_t maxDimension) {
+    if (!maxDimension || maxDimension > kMaxDimension) {
+        return Bad("texture dimension limit");
+    }
+    if (!payload.Data() || payload.Size() < kHeaderBytes || memcmp(payload.Data(), "NRG1", 4u) != 0) {
+        return Bad("texture header");
+    }
+    const uint16_t w = U16(payload.Data() + 4u);
+    const uint16_t h = U16(payload.Data() + 6u);
+    if (!w || !h || w > maxDimension || h > maxDimension) {
+        return Bad("texture dimensions");
+    }
+    const uint64_t pixelBytes = 4ull * uint64_t(w) * uint64_t(h);
+    if (pixelBytes != uint64_t(payload.Size() - kHeaderBytes)) {
+        return Bad("texture dimensions");
+    }
+    Nrg1View view;
+    view.m_width = w;
+    view.m_height = h;
+    view.m_pixels = {payload.Data() + kHeaderBytes, size_t(pixelBytes)};
+    return view;
+}
+
+Result<Bytes> UnwrapNbl1(Bytes payload) {
+    if (!payload.Data() || payload.Size() <= 4u || memcmp(payload.Data(), "NBL1", 4u) != 0) {
+        return Bad("nbl1 envelope");
+    }
+    return Bytes{payload.Data() + 4u, payload.Size() - 4u};
+}
+
 Result<void> CookedBundle::Verify(uint64_t guid, Bytes bytes) const {
     auto* entry = Find(guid);
     if (!entry) {
@@ -348,12 +414,9 @@ Result<void> CookedBundle::Verify(uint64_t guid, Bytes bytes) const {
     }
     const auto deps = Dependencies(*entry);
     if (entry->kind == Kind::Texture) {
-        if (bytes.Size() < 8 || memcmp(bytes.Data(), "NRG1", 4)) {
-            return Bad("texture header");
-        }
-        uint32_t w = U16(bytes.Data() + 4), h = U16(bytes.Data() + 6);
-        if (!w || !h || w > 4096 || h > 4096 || bytes.Size() != 8ull + 4ull * w * h) {
-            return Bad("texture dimensions");
+        auto tex = Nrg1View::Parse(bytes);
+        if (!tex) {
+            return tex.GetError();
         }
     } else if (entry->kind == Kind::Atlas) {
         auto atlas = AtlasView::Parse(bytes);
@@ -391,6 +454,30 @@ Result<void> CookedBundle::Verify(uint64_t guid, Bytes bytes) const {
             !ValidateUtf8(reinterpret_cast<const char*>(bytes.Data()), bytes.Size()).IsValid()) {
             return Bad("utf8 json artifact");
         }
+        for (size_t i = 0; i < bytes.Size(); ++i) {
+            const uint8_t b = bytes[i];
+            if ((b < 0x20u && b != '\t' && b != '\n' && b != '\r') || b == 0x7Fu) {
+                return Bad("json control byte");
+            }
+        }
+        size_t begin = 0u;
+        size_t end = bytes.Size();
+        if (end >= 3u && bytes[0] == 0xEFu && bytes[1] == 0xBBu && bytes[2] == 0xBFu) {
+            begin = 3u;
+        }
+        while (begin < end &&
+               (bytes[begin] == ' ' || bytes[begin] == '\t' || bytes[begin] == '\n' || bytes[begin] == '\r')) {
+            ++begin;
+        }
+        while (end > begin && (bytes[end - 1u] == ' ' || bytes[end - 1u] == '\t' || bytes[end - 1u] == '\n' ||
+                               bytes[end - 1u] == '\r')) {
+            --end;
+        }
+        if (end - begin < 2u ||
+            !((bytes[begin] == '{' && bytes[end - 1u] == '}') ||
+              (bytes[begin] == '[' && bytes[end - 1u] == ']'))) {
+            return Bad("json envelope");
+        }
     } else if (entry->kind == Kind::Font) {
         if (!bytes.Data() || bytes.Size() < 12u) {
             return Bad("font artifact header");
@@ -410,7 +497,7 @@ Result<void> CookedBundle::Verify(uint64_t guid, Bytes bytes) const {
         }
         for (size_t i = 0; i < bytes.Size(); ++i) {
             const uint8_t b = bytes[i];
-            if (b < 0x20u && b != '\t' && b != '\n' && b != '\r') {
+            if ((b < 0x20u && b != '\t' && b != '\n' && b != '\r') || b == 0x7Fu) {
                 return Bad("text control byte");
             }
         }
@@ -435,7 +522,7 @@ Result<Array<uint32_t>> CookedBundle::CollectClosure(AllocatorContext allocator,
     }
     for (size_t i = 0; i < roots.Size(); ++i) {
         const auto* idx = m_byGuid.Find(roots[i]);
-        if (!idx) {
+        if (!idx || *idx >= total) {
             return Missing();
         }
         needed.Data()[*idx] = 1u;
@@ -519,11 +606,18 @@ Result<AtlasPage> AtlasView::Page(uint32_t pageIndex) const {
     if (!m_isNat2) {
         return AtlasPage{m_width, m_height, m_pixels};
     }
-    const uint8_t* desc = m_pages.Data() + size_t(pageIndex) * 16u;
+    const size_t descOff = size_t(pageIndex) * 16u;
+    if (!m_pages.Data() || descOff > m_pages.Size() || m_pages.Size() - descOff < 16u) {
+        return Bad("atlas page bounds", pageIndex);
+    }
+    const uint8_t* desc = m_pages.Data() + descOff;
     const uint16_t w = U16(desc + 0u);
     const uint16_t h = U16(desc + 2u);
     const uint32_t off = U32(desc + 4u);
     const uint32_t len = U32(desc + 8u);
+    if (!m_raw.Data() || off > m_raw.Size() || len > m_raw.Size() - off) {
+        return Bad("atlas page range", pageIndex);
+    }
     return AtlasPage{w, h, {m_raw.Data() + off, len}};
 }
 
@@ -718,6 +812,9 @@ Result<double> Field::Number() const {
         return Bad("number field");
     }
     const uint64_t raw = Le(value.Data(), 8);
+    if (((raw >> 52u) & 0x7FFu) == 0x7FFu) {
+        return Bad("finite number");
+    }
     double number;
     static_assert(sizeof(number) == sizeof(raw));
     memcpy(&number, &raw, sizeof(number));
@@ -730,7 +827,11 @@ Result<StringView> Field::Text() const {
     if (type != FieldType::Text || !ValidateUtf8(value.Data(), value.Size()).IsValid()) {
         return Bad("text field");
     }
-    return StringView{reinterpret_cast<const char*>(value.Data()), value.Size()};
+    const StringView text{reinterpret_cast<const char*>(value.Data()), value.Size()};
+    if (text.ContainsEmbeddedNul()) {
+        return Bad("text field nul");
+    }
+    return text;
 }
 namespace {
 Field ReadField(const uint8_t* p) noexcept {
@@ -773,13 +874,27 @@ Result<PrefabView> PrefabView::Parse(Bytes bytes) {
     return view;
 }
 Result<Field> PrefabView::Find(uint64_t id) const {
-    const auto* p = m_fields.Data();
+    if (!m_count || !m_fields.Data()) {
+        return Missing();
+    }
+    size_t offset = 0u;
     for (unsigned i = 0; i < m_count; ++i) {
+        if (offset > m_fields.Size() || m_fields.Size() - offset < 14u) {
+            return Bad("field bounds", i);
+        }
+        const uint8_t* p = m_fields.Data() + offset;
+        const uint32_t len = U32(p + 10u);
+        if (len > m_fields.Size() - offset - 14u) {
+            return Bad("field bounds", i);
+        }
         const auto field = ReadField(p);
         if (field.stableFieldId == id) {
             return field;
         }
-        p += 14 + field.value.Size();
+        if (field.stableFieldId > id) {
+            return Missing();
+        }
+        offset += 14u + size_t(len);
     }
     return Missing();
 }
