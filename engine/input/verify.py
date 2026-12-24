@@ -2,11 +2,23 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+REPARSE_LINK_TAGS = frozenset((
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+))
+FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+DEFAULT_SUBPROCESS_TIMEOUT = 240
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -33,25 +45,148 @@ def require(value, detail):
         raise RuntimeError(detail)
 
 
+def _validate_timeout(timeout):
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None and is_junction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0) in REPARSE_LINK_TAGS:
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def validate_output_dir(raw_output, forbidden_roots) -> Path:
+    raw_str = os.fspath(raw_output)
+    if not isinstance(raw_str, str) or not raw_str or not raw_str.strip():
+        raise RuntimeError("output directory must be a non-empty path")
+    if "\x00" in raw_str or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+        raise RuntimeError("output directory contains disallowed control or NUL characters")
+    raw_path = Path(raw_str)
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise RuntimeError(f"output directory contains invalid colon or ADS syntax: {raw_str}")
+    prefix = Path(raw_path.anchor) if raw_path.is_absolute() else Path.cwd()
+    rel_parts = raw_path.parts[1:] if raw_path.is_absolute() else raw_path.parts
+    for part in rel_parts:
+        if part == ".":
+            continue
+        if part == "..":
+            prefix = prefix.parent
+            continue
+        prefix = prefix / part
+        if _is_reparse_or_link(prefix):
+            raise RuntimeError(f"output directory must not traverse symlink or junction: {prefix}")
+    candidate = Path(os.path.abspath(raw_str))
+    anchor = Path(candidate.anchor) if candidate.anchor else None
+    for current in (candidate, *candidate.parents):
+        if anchor is not None and current == anchor:
+            break
+        if sys.platform == "darwin" and str(current) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_or_link(current):
+            raise RuntimeError(f"output directory must not use symlink or junction: {current}")
+    if candidate.exists() and not candidate.is_dir():
+        raise RuntimeError(f"output path exists and is not a directory: {candidate}")
+    resolved = candidate.resolve(strict=False)
+    for path_item in (candidate, resolved):
+        if (path_item == path_item.parent
+                or (path_item.anchor and path_item == Path(path_item.anchor))
+                or len(path_item.parts) <= 1):
+            raise RuntimeError(f"output directory must not be a filesystem or drive root: {path_item}")
+    for forbidden in forbidden_roots:
+        for forbidden_root in (forbidden, forbidden.resolve()):
+            for path_item in (candidate, resolved):
+                if path_item.is_relative_to(forbidden_root):
+                    raise RuntimeError(f"use an out-of-tree directory outside {forbidden_root}: {path_item}")
+                if forbidden_root.is_relative_to(path_item):
+                    raise RuntimeError(f"output directory must not be an ancestor of {forbidden_root}: {path_item}")
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if "\x00" in key:
+            raise ValueError("NUL byte is not allowed in JSON key")
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _strict_json_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float not allowed: {token!r}")
+    return value
+
+
+def parse_json_strict(text, *, context="JSON"):
+    if not isinstance(text, str):
+        raise ValueError(f"{context}: expected JSON string")
+    if "\x00" in text:
+        raise ValueError(f"{context}: NUL byte is not allowed in JSON")
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+            parse_float=_strict_json_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{context}: invalid JSON: {exc}") from exc
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--abi", choices=("auto", "wasm", "native", "both"), default="auto")
     args = parser.parse_args()
-    out = args.output.resolve()
-    require(not out.is_relative_to(ROOT), "use an out-of-tree directory")
+    out = validate_output_dir(args.output, [ROOT])
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
 
     def which(tool):
         return shutil.which(tool, path=env.get("PATH"))
 
-    def run(name, *cmd_args):
+    def run(name, *cmd_args, timeout=DEFAULT_SUBPROCESS_TIMEOUT):
+        _validate_timeout(timeout)
         cmd = list(map(str, cmd_args))
         cmd[0] = which(cmd[0]) or cmd[0]
-        if cmd[0].lower().endswith((".bat", ".cmd")):
+        if os.name == "nt" and cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
-        result = subprocess.run(cmd, cwd=out, env=env, timeout=240, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            result = subprocess.run(
+                cmd,
+                cwd=out,
+                env=env,
+                shell=False,
+                timeout=timeout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except subprocess.TimeoutExpired as exc:
+            partial = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", "replace")
+            (out / (name + ".log")).write_bytes(partial + f"\nTIMEOUT after {timeout}s\n".encode("utf-8"))
+            raise
         (out / (name + ".log")).write_bytes(result.stdout)
         data = result.stdout.decode(errors="replace").replace("\r", "").strip()
         if result.returncode:
@@ -106,7 +241,14 @@ def main():
             run(abi + "_build", "cmake", "--build", build, "--target", *TARGETS, "--parallel", "6", "--verbose")
             require((build / "input_links.txt").read_text(encoding="utf-8") == "nova_foundation;nova_camera_2d",
                     "direct links")
-            commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+            commands = parse_json_strict(
+                (build / "compile_commands.json").read_text(encoding="utf-8"),
+                context="compile_commands.json",
+            )
+            require(
+                isinstance(commands, list) and all(isinstance(item, dict) for item in commands),
+                "compile_commands.json must be a list of objects",
+            )
             for item in commands:
                 if Path(item["file"]).resolve().is_relative_to(HERE):
                     require(all(flag in item["command"].split() for flag in FLAGS), item["file"])
@@ -175,7 +317,15 @@ def main():
             else:
                 script = ("const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
                           "console.log(JSON.stringify(WebAssembly.Module.imports(m)))")
-                imports = json.loads(run(label + "_imports", "node", "-e", script, exe.with_suffix(".wasm")))
+                imports = parse_json_strict(
+                    run(label + "_imports", "node", "-e", script, exe.with_suffix(".wasm")),
+                    context=label + "_imports",
+                )
+                require(
+                    isinstance(imports, list)
+                    and all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in imports),
+                    "invalid wasm imports JSON",
+                )
                 require(all(item["name"] in ALLOWED_WASM_IMPORTS for item in imports), imports)
         require(f"NOVA_INPUT_TESTS groups={EXPECTED_GROUPS}" in results[abi][0] and
                 results[abi][1] == "NOVA_INPUT_PURITY ok", abi)

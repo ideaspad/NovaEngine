@@ -3,12 +3,24 @@ from pathlib import Path
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import runpy
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
+
+sys.dont_write_bytecode = True
+
+REPARSE_LINK_TAGS = frozenset((
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+))
+FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+DEFAULT_SUBPROCESS_TIMEOUT = 900
 
 ROOT = Path(__file__).resolve().parents[3]
 TEMP = Path("C:/AA/.temp/NovaEngine")
@@ -36,6 +48,124 @@ endforeach()
 """
 
 
+def _validate_timeout(timeout):
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _child_env(extra=None):
+    env = os.environ.copy()
+    if extra:
+        env.update(extra)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None and is_junction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0) in REPARSE_LINK_TAGS:
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def validate_output_dir(raw_output, forbidden_roots) -> Path:
+    raw_str = os.fspath(raw_output)
+    if not isinstance(raw_str, str) or not raw_str or not raw_str.strip():
+        raise RuntimeError("--output must be a non-empty path")
+    if "\x00" in raw_str or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_str):
+        raise RuntimeError("--output contains disallowed control or NUL characters")
+    raw_path = Path(raw_str)
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise RuntimeError(f"--output contains invalid colon or ADS syntax: {raw_str}")
+    prefix = Path(raw_path.anchor) if raw_path.is_absolute() else Path.cwd()
+    rel_parts = raw_path.parts[1:] if raw_path.is_absolute() else raw_path.parts
+    for part in rel_parts:
+        if part == ".":
+            continue
+        if part == "..":
+            prefix = prefix.parent
+            continue
+        prefix = prefix / part
+        if _is_reparse_or_link(prefix):
+            raise RuntimeError(f"--output must not traverse symlink or junction: {prefix}")
+    candidate = Path(os.path.abspath(raw_str))
+    anchor = Path(candidate.anchor) if candidate.anchor else None
+    for current in (candidate, *candidate.parents):
+        if anchor is not None and current == anchor:
+            break
+        if sys.platform == "darwin" and str(current) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_or_link(current):
+            raise RuntimeError(f"--output must not use symlink or junction: {current}")
+    if candidate.exists() and not candidate.is_dir():
+        raise RuntimeError(f"--output exists and is not a directory: {candidate}")
+    resolved = candidate.resolve(strict=False)
+    for path_item in (candidate, resolved):
+        if (path_item == path_item.parent
+                or (path_item.anchor and path_item == Path(path_item.anchor))
+                or len(path_item.parts) <= 1):
+            raise RuntimeError(f"--output must not be a filesystem or drive root: {path_item}")
+    for forbidden in forbidden_roots:
+        for forbidden_root in (forbidden, forbidden.resolve()):
+            for path_item in (candidate, resolved):
+                if path_item.is_relative_to(forbidden_root):
+                    raise RuntimeError(f"--output must be outside {forbidden_root}: {path_item}")
+                if forbidden_root.is_relative_to(path_item):
+                    raise RuntimeError(f"--output must not be an ancestor of {forbidden_root}: {path_item}")
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if "\x00" in key:
+            raise ValueError("NUL byte is not allowed in JSON key")
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _strict_json_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float not allowed: {token!r}")
+    return value
+
+
+def parse_json_strict(text, *, context="JSON"):
+    if not isinstance(text, str):
+        raise ValueError(f"{context}: expected JSON string")
+    if "\x00" in text:
+        raise ValueError(f"{context}: NUL byte is not allowed in JSON")
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+            parse_float=_strict_json_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{context}: invalid JSON: {exc}") from exc
+
+
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -60,8 +190,8 @@ def check_checkout(source, revision, label, version_pattern, inputs):
         raise RuntimeError(f"{label}: version mismatch in {source / 'CMakeLists.txt'}")
 
     def git(*args):
-        proc = subprocess.run(["git", "--no-optional-locks", *args], cwd=source, capture_output=True,
-                              encoding="utf-8", errors="replace", timeout=90)
+        proc = subprocess.run(["git", "--no-optional-locks", *args], cwd=source, env=_child_env(),
+                              capture_output=True, encoding="utf-8", errors="replace", shell=False, timeout=90)
         if proc.returncode:
             raise RuntimeError(f"{label}: {source}: {proc.stderr.strip()}")
         return proc.stdout.strip()
@@ -102,13 +232,18 @@ def check_archives(directory, target, allow_custom=False, *, das_cache=None):
     custom_allowed = allow_custom or (os.environ.get("NOVA_ALLOW_CUSTOM_DAS_ARCHIVES", "").strip() == "1")
     manifest_hashes = None
     manifest_path = directory / "checksums.json"
-    if manifest_path.is_file():
+    if manifest_path.exists() or manifest_path.is_symlink():
+        if _is_reparse_or_link(manifest_path):
+            raise RuntimeError(f"{target}: symlink or junction not allowed for {manifest_path}")
+        if not manifest_path.is_file():
+            raise RuntimeError(f"{target}: expected regular file at {manifest_path}")
         try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                manifest_hashes = data
-        except (OSError, ValueError):
-            manifest_hashes = None
+            data = parse_json_strict(manifest_path.read_text(encoding="utf-8"), context=str(manifest_path))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise RuntimeError(f"{target}: invalid {manifest_path}: {exc}") from exc
+        if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+            raise RuntimeError(f"{target}: {manifest_path} must be a JSON object of string hashes")
+        manifest_hashes = data
     paths = []
     for library, expected in zip(("full", "uriparser"), HASHES[target], strict=True):
         filename = f"libnova_das_{library}.a"
@@ -141,11 +276,27 @@ def check_tools(names, path=None):
         raise RuntimeError("missing tools on PATH: " + ", ".join(missing))
 
 
-def run(command, log, cwd=ROOT):
+def run(command, log, cwd=ROOT, timeout=DEFAULT_SUBPROCESS_TIMEOUT):
+    _validate_timeout(timeout)
     command = list(map(str, command))
+    if os.name == "nt" and command and command[0].lower().endswith((".bat", ".cmd")):
+        command = ["cmd", "/c", *command]
     print(" ".join(command), flush=True)
-    with log.open("wb") as stream:
-        result = subprocess.run(command, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT)
+    try:
+        with log.open("wb") as stream:
+            result = subprocess.run(
+                command,
+                cwd=cwd,
+                env=_child_env(),
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                shell=False,
+                timeout=timeout,
+            )
+    except subprocess.TimeoutExpired:
+        with log.open("ab") as stream:
+            stream.write(f"\nTIMEOUT after {timeout}s\n".encode("utf-8"))
+        raise
     output = log.read_text(encoding="utf-8", errors="replace")
     if result.returncode:
         print(output[-5000:], flush=True)
@@ -176,7 +327,12 @@ def verify(target, rebuild, out=OUT, das=DAS, cache=CACHE):
         build / "configure.log")
     tests = ["nova_script_tests", "nova_e02_channels", "nova_e02_pool"]
     run(["cmake", "--build", build, "--parallel", "3", "--target", *tests], build / "build.log")
-    commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+    commands = parse_json_strict(
+        (build / "compile_commands.json").read_text(encoding="utf-8"),
+        context="compile_commands.json",
+    )
+    if not isinstance(commands, list) or not all(isinstance(item, dict) for item in commands):
+        raise RuntimeError("compile_commands.json must be a list of objects")
     for command in commands:
         if Path(command["file"]).name in ("scripting.cpp", "mock_language.cpp", "test_vm.cpp", "test_main.cpp",
                                          "e02_channels.cpp", "e02_pool.cpp"):
@@ -226,13 +382,12 @@ def main(argv=None):
     parser.add_argument("--target", choices=HASHES)
     parser.add_argument("--rebuild-vendor", action="store_true")
     args = parser.parse_args(argv)
-    out, das, cache = args.output.resolve(), args.dascript_dir.resolve(), args.das_cache.resolve()
+    das, cache = args.dascript_dir.resolve(), args.das_cache.resolve()
     targets = [args.target] if args.target else list(HASHES)
     if args.rebuild_vendor and "wasm" in targets and "NOVA_VENDOR_LOCK" in os.environ:
         parser.error("--rebuild-vendor cannot replace the prebuilt inputs pinned by NOVA_VENDOR_LOCK")
     try:
-        if out.is_relative_to(ROOT) or out.is_relative_to(das):
-            raise RuntimeError(f"--output must be outside the project and daScript checkout: {out}")
+        out = validate_output_dir(args.output, [ROOT, das])
         check_tools(["git"])
         check_dascript(das)
         if not args.rebuild_vendor:
@@ -244,16 +399,16 @@ def main(argv=None):
         if "wasm" in targets:
             tools += ["emcmake", "em++", "node"]
         check_tools(tools)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         parser.error(str(error))
     if args.preflight_only:
         print(f"PASS preflight {'+'.join(targets)} daScript={das} cache={cache if not args.rebuild_vendor else 'source'}")
         return
     out.mkdir(parents=True, exist_ok=True)
-    os.environ.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out))
+    os.environ.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out), PYTHONDONTWRITEBYTECODE="1")
     os.environ.setdefault("BINARYEN_CORES", "4")
-    if run(["git", "rev-parse", "HEAD"], out / "revision.log", das).strip() != REV or run(
-            ["git", "status", "--porcelain"], out / "status.log", das).strip():
+    if run(["git", "rev-parse", "HEAD"], out / "revision.log", das, timeout=90).strip() != REV or run(
+            ["git", "status", "--porcelain"], out / "status.log", das, timeout=90).strip():
         raise RuntimeError(f"expected clean locked daScript checkout at {das}")
     results = [verify(target, args.rebuild_vendor, out, das, cache) for target in targets]
     if len(results[0]) != 10 or results[0] != results[-1]:
