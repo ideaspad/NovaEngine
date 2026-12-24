@@ -313,3 +313,24 @@
 - **真机双 GPU（RTX 3060 Ti）与跨后端像素一致（3/3 PASS）**：真机 D3D12 `run_d3d12_hardening.py`（`passed_hardware_d3d12` 0 错 0 警 0 泄漏）、真机 Chrome ANGLE `webgl2/verify.py`（22/22 / 982 项 + `WEBGL_lose_context` + Shipping 0 符号 + 尾部 `scripts` 176/176 全过）、真机 `gpu_pixel_parity/run_pixel_parity.py`（**12/12 场景全过**，0 错 0 泄漏）。
 - **回归清零与核心套件（10/10 PASS）**：`diagnostics`（7 公共头、0 意外 WASM 导入、0 Shipping DebugDraw 符号）、`sust01_container_san`（ASan/UBSan/LSan 实爆 3/3）、`P04`/`P18`/`P19`/`P20`、真机 Chrome `bundle`（268/268）/`dascript_aot`（80 步 0 像素差）/`data03_ui_autobind`/`device`（14/14，`performance=blocked` 诚实标注）。
 - **CI、CMake、脚本与文档门禁（4/4 PASS）**：`ci`（60/60）、`cmake/test_nova_platform.py`（12/12）、`scripts`（176/176）、`board.py` & `check_docs.py`（211 文档，0 错误），仓库 0 `__pycache__`、工作区洁净。
+
+---
+
+## 十四、Round 15 真机 VFX/P18 硬件 E2E、P22/P24/TD025、ISO C99 ABI 插件与 Android 主机套件加固（`5c4528b..8899f7b`，7/7 独立复核全过）
+
+全部 7 组均经 2 名独立复核人（`rev-r15-a` 4/4、`rev-r15-b` 3/3）逐项重跑真机 GPU / 严格 C99 / 对抗探针通过后零冲突合入主线（31 文件，`+10,815 / -2,462` 行）：
+
+- **A 组（`rev-r15-a` 4/4 PASS）**：
+  - `37c9c62`（`r15-vfx-gpu-e2e`）：修复 `vfx_d3d12_e2e.cpp` GPU 写入缓冲区 64B 局部写入静默失败与 `vfx_webgl2_e2e.cpp` `AdvanceToStep(45)` 步序倒退缺陷，消除全部部分初始化 GPU 句柄泄漏；**RTX 3060 Ti 真机 D3D12（9/1,822 项，Gen1/Gen2 `errors=0 warnings=0 liveLeaks=0`）+ 真机 Chrome ANGLE WebGL 2.0（0 GL 错误 0 泄漏，Gen2 恢复哈希一致）全过**。
+  - `f1bde8f`（`r15-p18-d3d12-hw`）：加固 `P18/test_p18_d3d12_hw.cpp` & `verify_d3d12_hw.py`；**RTX 3060 Ti 真机 D3D12 硬件实跑通过（8/229 项，`ID3D12Debug1`+GBV+DRED，11 DXIL，Direct vs ExecuteIndirect 像素一致，0 错 0 警 0 泄漏）**。
+  - `aaf7425`（`r15-pres-p22-p24`）：加固 `P05`（1->27）、`P07`（2->20）、`P14`（1->31）、`P22`（Dev 9,541->9,914 / Ship 9,535->9,909）、`P24`（40/40 + C++ 146/143）。
+  - `07b00ab`（`r15-td025-spine-e2e`）：加固 `td025_auto_mount`（417 项）、`td025_host_wiring`（Win32 `ctest 5/5` + 181 项）、`spine_ui_disabled`（3,705->4,394 项，0 Spine 符号）。
+- **B 组（`rev-r15-b` 3/3 PASS）**：
+  - `c1d401c`（`r15-abi-c99-plugins`）：修复 `plugin_v10_heap.c` 3 处 `-Wmissing-prototypes` 严格 ISO C99 告警（`emcc`/`clang`/MSVC 3/3 全过），`abi_compat/verify.py` 扩展至 **680 项（+303）**、`sust03` 56/56 全过。
+  - `d16f073`（`r15-android-jni-apk`）：加固 `mock_jni/jni.h`、Android JNI 文本桥/布局/启动诊断 C++ 套件（211/125/152 项）与 `test_build_apk.py`（4->12/12，复核补齐词法祖先 NTFS 联接与严格 JSON 防护及 ~560 KB 栈迁出，Android 全部单测 82 项全过，严格标注仅主机离线契约）。
+  - `8899f7b`（`r15-mem-bundle-vfx`）：加固 `memory_domains`（23/4,272）、真机 Chrome `bundle`（49/49 & 268 项 0 泄漏）、`vfx_stress`（29,806）、`runtime/verify_fuzz04.py` 与 `blind/sealed/assertions.py`（保持盲测诚实边界）。
+
+### Round 15 新暴露范围外缺陷（建档备查）
+- `tests/presentation/P18/CMakeLists.txt`：自 `c14f88b` 起缺少 `shells/windows_dx12` 依赖的 `engine/platform/core`（`nova_platform_core`）。
+- `tests/presentation/P24/CMakeLists.txt`：自 `ff9006f` 起漏挂 `vfx_cpu_runtime.cpp`/`vfx_plan.cpp`/`nef1_reader.cpp`；`tests/presentation/P24/verify.py` 无 `-B` 运行时在设 `dont_write_bytecode` 前即导入包。
+- `tests/android/verify.py:53`：STL 正则误伤 ADR-0012 允许的 `std::atomic`/`std::thread`；`shells/android/game/android_font.cpp:241-251,270-280` 连续 JNI 调用中 OOM 缺中间 `ExceptionCheck()` 且调用栈约 105 KB。
