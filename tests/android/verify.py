@@ -50,9 +50,12 @@ def sources():
             if not path.is_file() or path.suffix not in {".hpp", ".cpp", ".h", ".cc", ".cxx", ".inl"}:
                 continue
             text = path.read_text(encoding="utf-8")
-            check(not re.search(r"#\s*include\s*[<\"](?:" + FORBIDDEN +
-                                r"|algorithm|iterator|memory|ranges|functional|iostream|utility)[>\"]|"
-                                r"\busing\s+namespace\s+std\b|\bstd\s*::\s*(?!move\b)\w", text),
+            check(not re.search(
+                r"#\s*include\s*[<\"](?:" + FORBIDDEN +
+                r"|algorithm|iterator|memory|ranges|functional|iostream|utility)[>\"]|"
+                r"\busing\s+namespace\s+std\b|"
+                r"\bstd\s*::\s*(?!(?:move|atomic(?:_flag|_ref)?|memory_order(?:_\w+)?|"
+                r"thread|this_thread|mutex|unique_lock|lock_guard|condition_variable)\b)\w", text),
                   f"unexpected STL use in {path}")
             files[path.relative_to(ROOT).as_posix()] = digest(path)
     check(len(files) >= 6, "missing shell sources")

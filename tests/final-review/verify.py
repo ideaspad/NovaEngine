@@ -200,6 +200,10 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "legacy_or_manual_probe",
         "Historical M0 TEST-001-09 foundation/STL probe; superseded by check_docs.py and root CTest purity probes",
     ),
+    "tests/ai_probe/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone Wave 3 AI Probe C24 telemetry coverage verifier (opt-in via --extra-suite; core ai_probe is also covered by wasm-2d root CTest and blind)",
+    ),
     "tests/asset_stress/verify.py": (
         "legacy_or_manual_probe",
         "On-demand asset concurrency and incremental baker stress suite (opt-in via --extra-suite)",

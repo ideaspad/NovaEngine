@@ -1,5 +1,6 @@
 #include "android_font.hpp"
 
+#include <stdlib.h>
 #include <string.h>
 
 namespace nova::android_game {
@@ -7,6 +8,66 @@ namespace nova::android_game {
 #if NOVA_ANDROID_FONT_HAS_JNI
 
 namespace {
+
+template <typename T>
+struct ScopedZeroBuffer {
+    T* data = nullptr;
+    size_t count = 0u;
+
+    ScopedZeroBuffer() noexcept = default;
+    ~ScopedZeroBuffer() noexcept {
+        if (data) {
+            free(data);
+        }
+    }
+    ScopedZeroBuffer(const ScopedZeroBuffer&) = delete;
+    ScopedZeroBuffer& operator=(const ScopedZeroBuffer&) = delete;
+
+    [[nodiscard]] bool Allocate(size_t elements) noexcept {
+        if (data) {
+            free(data);
+            data = nullptr;
+            count = 0u;
+        }
+        if (elements == 0u) {
+            return true;
+        }
+        if (elements > SIZE_MAX / sizeof(T)) {
+            return false;
+        }
+        void* raw = calloc(elements, sizeof(T));
+        if (!raw) {
+            return false;
+        }
+        data = static_cast<T*>(raw);
+        count = elements;
+        return true;
+    }
+};
+
+[[nodiscard]] bool MeasureValidUtf16Length(StringView utf8, uint32_t& outUtf16Length) noexcept {
+    outUtf16Length = 0u;
+    if (utf8.Size() > kAndroidTextMaxRunUtf8Bytes || (utf8.Size() > 0u && utf8.Data() == nullptr)) {
+        return false;
+    }
+    size_t bytePos = 0u;
+    uint32_t u16Pos = 0u;
+    while (bytePos < utf8.Size()) {
+        uint32_t cp = 0u;
+        size_t len = 0u;
+        if (!DecodeUtf8Scalar(utf8, bytePos, cp, len)) {
+            return false;
+        }
+        const uint32_t u16Units = cp > 0xFFFFu ? 2u : 1u;
+        if (u16Pos + u16Units > kAndroidTextMaxUtf16Units) {
+            return false;
+        }
+        u16Pos += u16Units;
+        bytePos += len;
+    }
+    outUtf16Length = u16Pos;
+    return true;
+}
 
 [[nodiscard]] bool IsValidLayoutRequest(const AndroidTextLayoutRequest& request, float& outScaledSize) noexcept {
     outScaledSize = static_cast<float>(request.pixelSize) * request.scale;
@@ -103,7 +164,7 @@ jbyteArray AndroidFont::AcquireFamilyArray(StringView family) const noexcept {
             return cachedFamilyArray;
         }
         jbyteArray local = env->NewByteArray(static_cast<jsize>(size));
-        if (!local) return nullptr;
+        if (!local || env->ExceptionCheck()) return nullptr;
         if (size > 0) {
             env->SetByteArrayRegion(local, 0, static_cast<jsize>(size),
                                     reinterpret_cast<const jbyte*>(family.Data()));
@@ -119,7 +180,7 @@ jbyteArray AndroidFont::AcquireFamilyArray(StringView family) const noexcept {
         return cachedFamilyArray;
     }
     jbyteArray local = env->NewByteArray(static_cast<jsize>(size));
-    if (!local) return nullptr;
+    if (!local || env->ExceptionCheck()) return nullptr;
     env->SetByteArrayRegion(local, 0, static_cast<jsize>(size),
                             reinterpret_cast<const jbyte*>(family.Data()));
     return env->ExceptionCheck() ? nullptr : local;
@@ -242,9 +303,8 @@ bool AndroidFont::AnalyzeLayout(const AndroidTextLayoutRequest& request, Android
         return false;
     }
 
-    uint32_t utf16ToUtf8[kAndroidTextMaxUtf16Units + 1u]{};
     uint32_t utf16Length = 0u;
-    if (!BuildUtf8Utf16Map(request.textUtf8, {utf16ToUtf8, kAndroidTextMaxUtf16Units + 1u}, utf16Length)) {
+    if (!MeasureValidUtf16Length(request.textUtf8, utf16Length)) {
         return false;
     }
     outMetrics.utf16UnitLength = utf16Length;
@@ -253,31 +313,46 @@ bool AndroidFont::AnalyzeLayout(const AndroidTextLayoutRequest& request, Android
         return true;
     }
 
+    const size_t lineIntCount = static_cast<size_t>(kAndroidTextMaxLines) * kAndroidLayoutLineIntStride;
+    const size_t lineFloatCount = static_cast<size_t>(kAndroidTextMaxLines) * kAndroidLayoutLineFloatStride;
+    const size_t charEdgeCount = static_cast<size_t>(utf16Length) + 1u;
+
+    ScopedZeroBuffer<int32_t> lineInts;
+    ScopedZeroBuffer<float> lineFloats;
+    ScopedZeroBuffer<float> charPrimaryX;
+    ScopedZeroBuffer<float> charSecondaryX;
+    ScopedZeroBuffer<int32_t> charFlags;
+    if (!lineInts.Allocate(lineIntCount) || !lineFloats.Allocate(lineFloatCount) ||
+        !charPrimaryX.Allocate(charEdgeCount) || !charSecondaryX.Allocate(charEdgeCount) ||
+        !charFlags.Allocate(utf16Length)) {
+        return false;
+    }
+
     if (env->PushLocalFrame(12) != JNI_OK) {
         env->ExceptionClear();
         return false;
     }
 
     int32_t header[kAndroidLayoutHeaderIntCount]{};
-    int32_t lineInts[kAndroidTextMaxLines * kAndroidLayoutLineIntStride]{};
-    float lineFloats[kAndroidTextMaxLines * kAndroidLayoutLineFloatStride]{};
-    float charPrimaryX[kAndroidTextMaxUtf16Units + 1u]{};
-    float charSecondaryX[kAndroidTextMaxUtf16Units + 1u]{};
-    int32_t charFlags[kAndroidTextMaxUtf16Units]{};
-
     jint status = -1;
     const jmethodID method = env->GetStaticMethodID(owner, "layoutAnalyze", "([B[BZFIIFI[I[I[F[F[F[I)I");
     if (method && !env->ExceptionCheck()) {
         jbyteArray name = AcquireFamilyArray(request.family);
-        jbyteArray text = MakeUtf8ByteArray(env, request.textUtf8);
-        jintArray headerArr = env->NewIntArray(static_cast<jsize>(kAndroidLayoutHeaderIntCount));
+        jbyteArray text = (name && !env->ExceptionCheck()) ? MakeUtf8ByteArray(env, request.textUtf8) : nullptr;
+        jintArray headerArr =
+            (text && !env->ExceptionCheck()) ? env->NewIntArray(static_cast<jsize>(kAndroidLayoutHeaderIntCount))
+                                             : nullptr;
         jintArray lineIntsArr =
-            env->NewIntArray(static_cast<jsize>(kAndroidTextMaxLines * kAndroidLayoutLineIntStride));
+            (headerArr && !env->ExceptionCheck()) ? env->NewIntArray(static_cast<jsize>(lineIntCount)) : nullptr;
         jfloatArray lineFloatsArr =
-            env->NewFloatArray(static_cast<jsize>(kAndroidTextMaxLines * kAndroidLayoutLineFloatStride));
-        jfloatArray primaryArr = env->NewFloatArray(static_cast<jsize>(utf16Length + 1u));
-        jfloatArray secondaryArr = env->NewFloatArray(static_cast<jsize>(utf16Length + 1u));
-        jintArray flagsArr = env->NewIntArray(static_cast<jsize>(utf16Length));
+            (lineIntsArr && !env->ExceptionCheck()) ? env->NewFloatArray(static_cast<jsize>(lineFloatCount)) : nullptr;
+        jfloatArray primaryArr =
+            (lineFloatsArr && !env->ExceptionCheck()) ? env->NewFloatArray(static_cast<jsize>(charEdgeCount))
+                                                      : nullptr;
+        jfloatArray secondaryArr =
+            (primaryArr && !env->ExceptionCheck()) ? env->NewFloatArray(static_cast<jsize>(charEdgeCount)) : nullptr;
+        jintArray flagsArr =
+            (secondaryArr && !env->ExceptionCheck()) ? env->NewIntArray(static_cast<jsize>(utf16Length)) : nullptr;
 
         if (name && text && headerArr && lineIntsArr && lineFloatsArr && primaryArr && secondaryArr && flagsArr &&
             !env->ExceptionCheck()) {
@@ -289,21 +364,29 @@ bool AndroidFont::AnalyzeLayout(const AndroidTextLayoutRequest& request, Android
             if (!env->ExceptionCheck() && (status == 1 || status == -2)) {
                 env->GetIntArrayRegion(headerArr, 0, static_cast<jsize>(kAndroidLayoutHeaderIntCount), header);
                 const uint32_t linesToRead =
-                    header[0] > 0 ? (static_cast<uint32_t>(header[0]) > kAndroidTextMaxLines
-                                         ? kAndroidTextMaxLines
-                                         : static_cast<uint32_t>(header[0]))
-                                  : 0u;
+                    (!env->ExceptionCheck() && header[0] > 0)
+                        ? (static_cast<uint32_t>(header[0]) > kAndroidTextMaxLines
+                               ? kAndroidTextMaxLines
+                               : static_cast<uint32_t>(header[0]))
+                        : 0u;
                 if (!env->ExceptionCheck() && linesToRead > 0u) {
                     env->GetIntArrayRegion(lineIntsArr, 0,
-                                           static_cast<jsize>(linesToRead * kAndroidLayoutLineIntStride), lineInts);
-                    env->GetFloatArrayRegion(lineFloatsArr, 0,
-                                             static_cast<jsize>(linesToRead * kAndroidLayoutLineFloatStride),
-                                             lineFloats);
+                                           static_cast<jsize>(linesToRead * kAndroidLayoutLineIntStride),
+                                           lineInts.data);
+                    if (!env->ExceptionCheck()) {
+                        env->GetFloatArrayRegion(lineFloatsArr, 0,
+                                                 static_cast<jsize>(linesToRead * kAndroidLayoutLineFloatStride),
+                                                 lineFloats.data);
+                    }
                 }
                 if (!env->ExceptionCheck()) {
-                    env->GetFloatArrayRegion(primaryArr, 0, static_cast<jsize>(utf16Length + 1u), charPrimaryX);
-                    env->GetFloatArrayRegion(secondaryArr, 0, static_cast<jsize>(utf16Length + 1u), charSecondaryX);
-                    env->GetIntArrayRegion(flagsArr, 0, static_cast<jsize>(utf16Length), charFlags);
+                    env->GetFloatArrayRegion(primaryArr, 0, static_cast<jsize>(charEdgeCount), charPrimaryX.data);
+                }
+                if (!env->ExceptionCheck()) {
+                    env->GetFloatArrayRegion(secondaryArr, 0, static_cast<jsize>(charEdgeCount), charSecondaryX.data);
+                }
+                if (!env->ExceptionCheck()) {
+                    env->GetIntArrayRegion(flagsArr, 0, static_cast<jsize>(utf16Length), charFlags.data);
                 }
             }
         }
@@ -320,11 +403,11 @@ bool AndroidFont::AnalyzeLayout(const AndroidTextLayoutRequest& request, Android
     }
     const AndroidStaticLayoutRaw raw{
         {header, kAndroidLayoutHeaderIntCount},
-        {lineInts, kAndroidTextMaxLines * kAndroidLayoutLineIntStride},
-        {lineFloats, kAndroidTextMaxLines * kAndroidLayoutLineFloatStride},
-        {charPrimaryX, utf16Length + 1u},
-        {charSecondaryX, utf16Length + 1u},
-        {charFlags, utf16Length},
+        {lineInts.data, lineInts.count},
+        {lineFloats.data, lineFloats.count},
+        {charPrimaryX.data, charPrimaryX.count},
+        {charSecondaryX.data, charSecondaryX.count},
+        {charFlags.data, charFlags.count},
     };
     return AssembleParagraphFromStaticLayout(request.textUtf8, request.baseRtl, raw, buffers, outMetrics, outCounts);
 }
@@ -361,9 +444,12 @@ bool AndroidFont::CaretForUtf8Index(const AndroidTextLayoutRequest& request, uin
     const jmethodID method = env->GetStaticMethodID(owner, "layoutCaretForOffset", "([B[BZFIIFII[I[F)I");
     if (method && !env->ExceptionCheck()) {
         jbyteArray name = AcquireFamilyArray(request.family);
-        jbyteArray text = MakeUtf8ByteArray(env, request.textUtf8);
-        jintArray intsArr = env->NewIntArray(static_cast<jsize>(kAndroidHitTestIntCount));
-        jfloatArray floatsArr = env->NewFloatArray(static_cast<jsize>(kAndroidHitTestFloatCount));
+        jbyteArray text = (name && !env->ExceptionCheck()) ? MakeUtf8ByteArray(env, request.textUtf8) : nullptr;
+        jintArray intsArr =
+            (text && !env->ExceptionCheck()) ? env->NewIntArray(static_cast<jsize>(kAndroidHitTestIntCount)) : nullptr;
+        jfloatArray floatsArr =
+            (intsArr && !env->ExceptionCheck()) ? env->NewFloatArray(static_cast<jsize>(kAndroidHitTestFloatCount))
+                                                : nullptr;
         if (name && text && intsArr && floatsArr && !env->ExceptionCheck()) {
             status = env->CallStaticIntMethod(
                 owner, method, name, text, request.baseRtl ? JNI_TRUE : JNI_FALSE, static_cast<double>(scaledSize),
@@ -372,7 +458,9 @@ bool AndroidFont::CaretForUtf8Index(const AndroidTextLayoutRequest& request, uin
                 static_cast<jint>(utf16Index), intsArr, floatsArr);
             if (!env->ExceptionCheck() && status == 1) {
                 env->GetIntArrayRegion(intsArr, 0, static_cast<jsize>(kAndroidHitTestIntCount), outInts);
-                env->GetFloatArrayRegion(floatsArr, 0, static_cast<jsize>(kAndroidHitTestFloatCount), outFloats);
+                if (!env->ExceptionCheck()) {
+                    env->GetFloatArrayRegion(floatsArr, 0, static_cast<jsize>(kAndroidHitTestFloatCount), outFloats);
+                }
             }
         }
     }
@@ -408,9 +496,13 @@ bool AndroidFont::HitTestPosition(const AndroidTextLayoutRequest& request, float
         return false;
     }
 
-    uint32_t utf16ToUtf8[kAndroidTextMaxUtf16Units + 1u]{};
+    ScopedZeroBuffer<uint32_t> utf16ToUtf8;
+    const size_t mapCapacity = request.textUtf8.Size() + 1u;
+    if (!utf16ToUtf8.Allocate(mapCapacity)) {
+        return false;
+    }
     uint32_t utf16Length = 0u;
-    if (!BuildUtf8Utf16Map(request.textUtf8, {utf16ToUtf8, kAndroidTextMaxUtf16Units + 1u}, utf16Length)) {
+    if (!BuildUtf8Utf16Map(request.textUtf8, {utf16ToUtf8.data, utf16ToUtf8.count}, utf16Length)) {
         return false;
     }
     if (utf16Length == 0u) {
@@ -430,9 +522,12 @@ bool AndroidFont::HitTestPosition(const AndroidTextLayoutRequest& request, float
     const jmethodID method = env->GetStaticMethodID(owner, "layoutHitTest", "([B[BZFIIFIFF[I[F)I");
     if (method && !env->ExceptionCheck()) {
         jbyteArray name = AcquireFamilyArray(request.family);
-        jbyteArray text = MakeUtf8ByteArray(env, request.textUtf8);
-        jintArray intsArr = env->NewIntArray(static_cast<jsize>(kAndroidHitTestIntCount));
-        jfloatArray floatsArr = env->NewFloatArray(static_cast<jsize>(kAndroidHitTestFloatCount));
+        jbyteArray text = (name && !env->ExceptionCheck()) ? MakeUtf8ByteArray(env, request.textUtf8) : nullptr;
+        jintArray intsArr =
+            (text && !env->ExceptionCheck()) ? env->NewIntArray(static_cast<jsize>(kAndroidHitTestIntCount)) : nullptr;
+        jfloatArray floatsArr =
+            (intsArr && !env->ExceptionCheck()) ? env->NewFloatArray(static_cast<jsize>(kAndroidHitTestFloatCount))
+                                                : nullptr;
         if (name && text && intsArr && floatsArr && !env->ExceptionCheck()) {
             status = env->CallStaticIntMethod(
                 owner, method, name, text, request.baseRtl ? JNI_TRUE : JNI_FALSE, static_cast<double>(scaledSize),
@@ -441,7 +536,9 @@ bool AndroidFont::HitTestPosition(const AndroidTextLayoutRequest& request, float
                 static_cast<double>(xPx), static_cast<double>(yPx), intsArr, floatsArr);
             if (!env->ExceptionCheck() && status == 1) {
                 env->GetIntArrayRegion(intsArr, 0, static_cast<jsize>(kAndroidHitTestIntCount), outInts);
-                env->GetFloatArrayRegion(floatsArr, 0, static_cast<jsize>(kAndroidHitTestFloatCount), outFloats);
+                if (!env->ExceptionCheck()) {
+                    env->GetFloatArrayRegion(floatsArr, 0, static_cast<jsize>(kAndroidHitTestFloatCount), outFloats);
+                }
             }
         }
     }
@@ -456,7 +553,7 @@ bool AndroidFont::HitTestPosition(const AndroidTextLayoutRequest& request, float
     }
     bool u8Clamped = false;
     const uint32_t u8Offset =
-        Utf16IndexToUtf8Byte({utf16ToUtf8, utf16Length + 1u}, utf16Length, outInts[1], false, u8Clamped);
+        Utf16IndexToUtf8Byte({utf16ToUtf8.data, utf16Length + 1u}, utf16Length, outInts[1], false, u8Clamped);
     uint32_t snappedU16 = 0u;
     if (outInts[1] <= 0) {
         snappedU16 = 0u;
@@ -464,7 +561,7 @@ bool AndroidFont::HitTestPosition(const AndroidTextLayoutRequest& request, float
         snappedU16 = utf16Length;
     } else {
         snappedU16 = static_cast<uint32_t>(outInts[1]);
-        if (utf16ToUtf8[snappedU16] == utf16ToUtf8[snappedU16 - 1u]) {
+        if (utf16ToUtf8.data[snappedU16] == utf16ToUtf8.data[snappedU16 - 1u]) {
             --snappedU16;
         }
     }
@@ -491,21 +588,28 @@ bool AndroidFont::QuerySelectionRects(const AndroidTextLayoutRequest& request, u
     if (selUtf8Start == selUtf8End || request.textUtf8.IsEmpty()) {
         return true;
     }
-    AndroidTextLineMetrics lines[kAndroidTextMaxLines]{};
-    AndroidTextClusterInfo clusters[kAndroidTextMaxClusters]{};
+    float scaledSize = 0.0f;
+    if (!IsValidLayoutRequest(request, scaledSize) || !env || !owner) {
+        return false;
+    }
+    ScopedZeroBuffer<AndroidTextLineMetrics> lines;
+    ScopedZeroBuffer<AndroidTextClusterInfo> clusters;
+    if (!lines.Allocate(kAndroidTextMaxLines) || !clusters.Allocate(kAndroidTextMaxClusters)) {
+        return false;
+    }
     AndroidTextParagraphMetrics metrics{};
     AndroidTextLayoutCounts counts{};
     const AndroidTextLayoutBuffers buffers{
-        {lines, kAndroidTextMaxLines},
+        {lines.data, lines.count},
         {},
-        {clusters, kAndroidTextMaxClusters},
+        {clusters.data, clusters.count},
     };
     if (!AnalyzeLayout(request, buffers, metrics, counts)) {
         return false;
     }
     uint32_t totalWritten = 0u;
     for (uint32_t li = 0u; li < counts.lineCount; ++li) {
-        const AndroidTextLineMetrics& lm = lines[li];
+        const AndroidTextLineMetrics& lm = lines.data[li];
         if (lm.clusterCount == 0u || lm.firstClusterIndex + lm.clusterCount > counts.clusterCount) {
             continue;
         }
@@ -515,8 +619,8 @@ bool AndroidFont::QuerySelectionRects(const AndroidTextLayoutRequest& request, u
             (remaining > 0u && outRects.Data())
                 ? Span<AndroidTextSelectionRect>{outRects.Data() + totalWritten, remaining}
                 : Span<AndroidTextSelectionRect>{};
-        if (!BuildSelectionRectsFromClusters({clusters + lm.firstClusterIndex, lm.clusterCount}, li, lm.top, lm.height,
-                                             selUtf8Start, selUtf8End, dst, lineRects)) {
+        if (!BuildSelectionRectsFromClusters({clusters.data + lm.firstClusterIndex, lm.clusterCount}, li, lm.top,
+                                             lm.height, selUtf8Start, selUtf8End, dst, lineRects)) {
             return false;
         }
         totalWritten += lineRects;
@@ -575,7 +679,7 @@ bool AndroidFont::HasColorEmojiGlyphs(const ui::GlyphRasterizeRequest& request,
     const jmethodID method = env->GetStaticMethodID(owner, "hasColorEmoji", "([B[BFII)I");
     if (method && !env->ExceptionCheck()) {
         jbyteArray name = AcquireFamilyArray(request.family);
-        jbyteArray text = MakeUtf8ByteArray(env, targetUtf8);
+        jbyteArray text = (name && !env->ExceptionCheck()) ? MakeUtf8ByteArray(env, targetUtf8) : nullptr;
         if (name && text && !env->ExceptionCheck()) {
             status = env->CallStaticIntMethod(owner, method, name, text, static_cast<double>(scaledSize),
                                               static_cast<jint>(request.weight), static_cast<jint>(request.style));

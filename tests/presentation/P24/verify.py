@@ -24,6 +24,9 @@ import tempfile
 import unittest
 from typing import Any
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -155,7 +158,7 @@ def run_verification(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     report_path = out_dir / "p24_verify_report.json"
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return report
 
 
@@ -178,7 +181,7 @@ def main() -> int:
     args = parser.parse_args()
 
     report = run_verification(args)
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     return 0 if report["status"] == "PASS" else 1
 
 

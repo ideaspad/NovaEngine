@@ -4,21 +4,56 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import math
-import json
+import os
 from pathlib import Path
+import stat
+import sys
 import tempfile
 from typing import Any, Iterator
 
-from .runner import build_toolchain_env, invoke_qa_runner, validate_png_bytes
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+from .runner import (
+    build_toolchain_env,
+    dumps_strict_json,
+    ensure_outside_repo,
+    invoke_qa_runner,
+    loads_strict_json,
+    validate_png_bytes,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _GIT_ROOT = _REPO_ROOT.parent if (_REPO_ROOT.parent / ".git").exists() else _REPO_ROOT
 
 
 def _ensure_outside_repo(path: Path, label: str = "output path") -> Path:
-    resolved = path.resolve()
-    if resolved.is_relative_to(_REPO_ROOT) or resolved.is_relative_to(_GIT_ROOT):
-        raise ValueError(f"{label} must be outside repository: {resolved}")
+    return ensure_outside_repo(path, label)
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    file_attr_reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(info, "st_file_attributes", 0) & file_attr_reparse)
+
+
+def _contained_child(root: Path, *parts: str) -> Path:
+    root_resolved = root.resolve()
+    candidate = root_resolved
+    for part in parts:
+        if not part or "\x00" in part or part in (".", "..") or "/" in part or "\\" in part:
+            raise ValueError(f"invalid relative path component: {part!r}")
+        candidate = candidate / part
+        if _is_reparse_or_symlink(candidate):
+            raise ValueError(f"refusing symlink or reparse point inside {root_resolved}: {candidate}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"path escapes {root_resolved}: {resolved}")
     return resolved
 
 
@@ -46,9 +81,13 @@ DIGEST_FIELDS = (
 
 def load_project_inputs(project_dir: Path) -> dict[str, Any]:
     """Read fixture project files so every CLI invocation exercises real authored files."""
-    project = project_dir.resolve()
-    cfg = json.loads((project / "nova.project.json").read_text(encoding="utf-8"))
-    replay_cfg = json.loads((project / "inputs" / "replay.json").read_text(encoding="utf-8"))
+    raw = os.fspath(project_dir)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError("project_dir must be a non-empty path without NUL bytes")
+    project = Path(raw).resolve()
+    cfg = loads_strict_json(_contained_child(project, "nova.project.json").read_text(encoding="utf-8"))
+    replay_path = _contained_child(project, "inputs", "replay.json")
+    replay_cfg = loads_strict_json(replay_path.read_text(encoding="utf-8"))
     events_spec = ",".join(f"{int(e['tick'])}:{e['action']}" for e in replay_cfg.get("events", []))
     return {
         "projectDir": str(project),
@@ -58,16 +97,16 @@ def load_project_inputs(project_dir: Path) -> dict[str, Any]:
         "ticks": int(replay_cfg.get("ticks", 24)),
         "locale": str(replay_cfg.get("locale", "en-US")),
         "inputsSpec": events_spec,
-        "inputLogPath": str((project / "inputs" / "replay.json").resolve()),
+        "inputLogPath": str(replay_path),
         "replayJson": replay_cfg,
-        "script": (project / "scripts" / "game.das").read_text(encoding="utf-8"),
-        "upgradeScript": (project / "scripts" / "game_upgrade.das").read_text(encoding="utf-8"),
-        "brokenScript": (project / "scripts" / "game_broken.das").read_text(encoding="utf-8"),
-        "rml": (project / "ui" / "hud.rml").read_text(encoding="utf-8"),
-        "rcss": (project / "ui" / "hud.rcss").read_text(encoding="utf-8"),
-        "enCsv": (project / "locales" / "en-US.csv").read_text(encoding="utf-8"),
-        "zhCsv": (project / "locales" / "zh-CN.csv").read_text(encoding="utf-8"),
-        "brokenCsv": (project / "locales" / "zh-CN_broken.csv").read_text(encoding="utf-8"),
+        "script": _contained_child(project, "scripts", "game.das").read_text(encoding="utf-8"),
+        "upgradeScript": _contained_child(project, "scripts", "game_upgrade.das").read_text(encoding="utf-8"),
+        "brokenScript": _contained_child(project, "scripts", "game_broken.das").read_text(encoding="utf-8"),
+        "rml": _contained_child(project, "ui", "hud.rml").read_text(encoding="utf-8"),
+        "rcss": _contained_child(project, "ui", "hud.rcss").read_text(encoding="utf-8"),
+        "enCsv": _contained_child(project, "locales", "en-US.csv").read_text(encoding="utf-8"),
+        "zhCsv": _contained_child(project, "locales", "zh-CN.csv").read_text(encoding="utf-8"),
+        "brokenCsv": _contained_child(project, "locales", "zh-CN_broken.csv").read_text(encoding="utf-8"),
     }
 
 
@@ -145,6 +184,7 @@ def validate_gpu_capture_record(
     expected_source: str | None = None,
     previous_frame_id: int = 0,
     out_png_path: Path | None = None,
+    allowed_png_root: Path | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Strictly verify a single PROBE-08 hardware GPU capture record against correlation and anti-spoof rules."""
     source = record.get("captureSource") or record.get("source")
@@ -232,7 +272,49 @@ def validate_gpu_capture_record(
                 "detail": "invalid pngHex",
             }
     elif isinstance(png_path_raw, str) and png_path_raw:
-        p = Path(png_path_raw)
+        if "\x00" in png_path_raw:
+            return False, {
+                "ok": False,
+                "code": "InvalidArgument",
+                "error": "missing_gpu_readback_rejected",
+                "detail": "pngPath contains NUL byte",
+            }
+        raw_p = Path(png_path_raw)
+        if ".." in raw_p.parts:
+            return False, {
+                "ok": False,
+                "code": "InvalidArgument",
+                "error": "missing_gpu_readback_rejected",
+                "detail": "pngPath traversal rejected",
+            }
+        if allowed_png_root is not None:
+            root = allowed_png_root.resolve()
+            p = (raw_p if raw_p.is_absolute() else (root / raw_p))
+            if _is_reparse_or_symlink(p):
+                return False, {
+                    "ok": False,
+                    "code": "InvalidArgument",
+                    "error": "missing_gpu_readback_rejected",
+                    "detail": "pngPath symlink rejected",
+                }
+            resolved_p = p.resolve()
+            if not resolved_p.is_relative_to(root):
+                return False, {
+                    "ok": False,
+                    "code": "InvalidArgument",
+                    "error": "missing_gpu_readback_rejected",
+                    "detail": "pngPath escapes allowed root",
+                }
+            p = resolved_p
+        else:
+            if _is_reparse_or_symlink(raw_p):
+                return False, {
+                    "ok": False,
+                    "code": "InvalidArgument",
+                    "error": "missing_gpu_readback_rejected",
+                    "detail": "pngPath symlink rejected",
+                }
+            p = raw_p.resolve()
         if not p.is_file():
             return False, {
                 "ok": False,
@@ -396,6 +478,7 @@ def verify_gpu_capture_session(
     *,
     out_dir: Path | None = None,
     expected_source: str | None = None,
+    allowed_png_root: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Verify a full PROBE-08 real-GPU capture session payload and optionally archive PNGs outside repo."""
     out_path = _ensure_outside_repo(out_dir, "out_dir") if out_dir is not None else None
@@ -460,6 +543,7 @@ def verify_gpu_capture_session(
             expected_source=source,
             previous_frame_id=prev_frame,
             out_png_path=png_dest,
+            allowed_png_root=allowed_png_root,
         )
         if not ok:
             return 2, res
@@ -482,7 +566,7 @@ def verify_gpu_capture_session(
     }
     if out_path is not None:
         (out_path / "gpu_capture_summary.json").write_text(
-            json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+            dumps_strict_json(summary) + "\n", encoding="utf-8", newline="\n"
         )
     return 0, summary
 
@@ -497,8 +581,14 @@ def run_gpu_capture_verification(
 ) -> tuple[int, dict[str, Any]]:
     """Run a hardware GPU capture runner or load a GPU capture report and verify PROBE-08 invariants."""
     if report_path is not None:
-        payload = json.loads(report_path.read_text(encoding="utf-8"))
-        return verify_gpu_capture_session(payload, out_dir=out_dir, expected_source=expected_source)
+        resolved_report = Path(report_path).resolve()
+        payload = loads_strict_json(resolved_report.read_text(encoding="utf-8"))
+        return verify_gpu_capture_session(
+            payload,
+            out_dir=out_dir,
+            expected_source=expected_source,
+            allowed_png_root=resolved_report.parent,
+        )
     if runner_path is None:
         return 2, {"ok": False, "code": "InvalidArgument", "error": "report_or_runner_required"}
     with _isolated_work_dir(out_dir, prefix="nova_qa_gpu_") as work:
@@ -674,7 +764,7 @@ def run_deterministic_replay(
     }
     if out_path is not None:
         (out_path / "replay_summary.json").write_text(
-            json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+            dumps_strict_json(summary) + "\n", encoding="utf-8", newline="\n"
         )
     return 0, summary
 
@@ -718,11 +808,11 @@ def run_qa02_session(
         ],
     }
     transcript_path = out / "input_transcript.json"
-    transcript_path.write_text(json.dumps(transcript, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    transcript_path.write_text(dumps_strict_json(transcript) + "\n", encoding="utf-8", newline="\n")
 
     snapshots_path = out / "state_snapshots.json"
     snapshots_path.write_text(
-        json.dumps(payload.get("snapshots", []), indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        dumps_strict_json(payload.get("snapshots", [])) + "\n", encoding="utf-8", newline="\n"
     )
 
     archived_frames: list[dict[str, Any]] = []
@@ -770,7 +860,7 @@ def run_qa02_session(
         "leaks": payload.get("leaks", -1),
     }
     (out / "qa02_summary.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        dumps_strict_json(summary) + "\n", encoding="utf-8", newline="\n"
     )
     return 0, summary
 
@@ -842,9 +932,9 @@ def export_failure_report(
         if extra_key in payload:
             report[extra_key] = payload[extra_key]
 
-    canonical = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    canonical = dumps_strict_json(report) + "\n"
     report["reportDigestSha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    report_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    report_out.write_text(dumps_strict_json(report) + "\n", encoding="utf-8", newline="\n")
     return 0, report
 
 
@@ -856,7 +946,7 @@ def replay_from_failure_report(
     verify_reproduction: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Reproduce an exported QA-03 failure-report.json deterministically via nova_qa_runner."""
-    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report = loads_strict_json(report_path.read_text(encoding="utf-8"))
     project_dir = Path(report["projectDir"])
     proj = load_project_inputs(project_dir)
     proj["seed"] = int(report["seed"])
