@@ -361,3 +361,13 @@
 ### 15.4 Round 17 回归清零与全绿复验（`61dad44`，`rev-r17` 独立复核 PASS）
 - `61dad44`（`r17-fix-utf8-unc`）：零测试削弱，在 `engine/foundation/text/utf8.hpp` 恢复既有 `DecodeUtf8` 错误码优先级契约（保留全部 Table 3-7 合法性、`constexpr`、`EncodeUtf8` 边界校验与 ABI 静态断言），并在 `tests/presentation/P18/verify_d3d12_hw.py` 拦截全部混合斜杠 UNC 与设备路径前缀。
 - 独立复核全量通过：`tests/harden_strings/verify.py`（3 档 **40,197/40,197**，0 失败 0 泄漏，哈希 `c1d25e5695b5130a`）、`nova_verify_foundation_links`（36/36）、`nova_foundation_tests`（68/9,136）、`stress_unicode_i18n`（24,311/24,311）、真机 RTX 3060 Ti D3D12 `P18/verify_d3d12_hw.py`（8/229 + 18/18 负例拦截）、含 Wave 13 RenderGraph 的 `engine/rendering/rhi/verify.py` 双端一致（`render_core` 17/947 + `RHI` 56/6,807）、`ci` 60/60、`scripts` 176/176、`check_docs.py` 211 文档。
+
+---
+
+## 十六、Round 18（Wave A）解锁后首轮 20 Agent CORE & Wave 13 总攻（`6275853..35cf5e1`，16/16 独立复核全过，18 → 28 Done）
+
+历史 225 条本地锁释放后，首轮 16 组零重叠开发与 3 名独立复核人全部一次通过（107 文件，`+21,524 / -1,377` 行，零冲突合入）：
+- **新增 10 项 CORE 正式转 `Done`（总计 28/50 = 56%）**：`CORE-02`（`913e7c6`）、`CORE-05`（`42fc2c3`）、`CORE-07`（`be0f9b9`+`7be5d56`）、`CORE-15` & `CORE-16`（`3d7fb02`）、`CORE-37`（`cc5522d`）、`CORE-38`（`bb49c4e`）、`CORE-41`（`8fdbc67`）、`CORE-44`（`f1e37c0`）、`CORE-48`（`c421795`）。
+- **全部剩余 6 个 Wave 13 代码分支合入主线（7/7 代码分支全部落地）**：`wave13/rt-telemetry-feel`（`7be5d56`）、`wave13/rhi-leak-attrib`（`9bf19a9`）、`wave13/android-haptics` + `wave13/ios-haptics` + `wave13/qa-shader-gate`（`6377fcf`）、`wave13/wstack-scene-policy`（`c421795`）。
+- **历轮锁内引擎缺陷集中清零**：`runtime_project_textures.cpp:949`（`c1567e7`）、`runtime_app.cpp:45-57`（`7be5d56`）、`device_base.cpp:3408` OOM（`9bf19a9`）、`spine_vendor_42_bridge.cpp:378,:441`（`cc5522d`）、`gles3_device.cpp` & `qa_reload_bridge.cpp`（`6377fcf`）。
+- **Wave B 待收口剩余 22 项（其中 9 项核心已在 Wave A 落地）**：`CORE-01`/`03`/`04`/`06`/`08`/`09`/`20`/`22`/`25`/`27`/`28`/`30`/`35`/`36`/`39`/`40`/`42`/`43`/`46`/`47`/`49`/`50`。
