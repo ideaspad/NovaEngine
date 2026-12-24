@@ -59,14 +59,68 @@ constexpr KeyNameEntry kKeyTable[] = {
 
 #undef NOVA_KEY_ENTRY
 
+constexpr size_t kKeyTableCount = sizeof(kKeyTable) / sizeof(kKeyTable[0]);
+
+constexpr bool BytesEqual(const char* a, const char* b, size_t len) noexcept {
+    for (size_t i = 0; i < len; ++i) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+constexpr bool ValidateKeyTable() noexcept {
+    for (size_t i = 0; i < kKeyTableCount; ++i) {
+        if (kKeyTable[i].key == PhysicalKey::None || kKeyTable[i].name == nullptr || kKeyTable[i].length == 0u) {
+            return false;
+        }
+        if (i > 0u && ControlCode(kKeyTable[i - 1u].key) >= ControlCode(kKeyTable[i].key)) {
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (kKeyTable[j].length == kKeyTable[i].length &&
+                BytesEqual(kKeyTable[j].name, kKeyTable[i].name, kKeyTable[i].length)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+constexpr size_t MinKeyNameLength() noexcept {
+    size_t minLen = kKeyTable[0].length;
+    for (size_t i = 1; i < kKeyTableCount; ++i) {
+        if (kKeyTable[i].length < minLen) {
+            minLen = kKeyTable[i].length;
+        }
+    }
+    return minLen;
+}
+
+constexpr size_t MaxKeyNameLength() noexcept {
+    size_t maxLen = kKeyTable[0].length;
+    for (size_t i = 1; i < kKeyTableCount; ++i) {
+        if (kKeyTable[i].length > maxLen) {
+            maxLen = kKeyTable[i].length;
+        }
+    }
+    return maxLen;
+}
+
+static_assert(ValidateKeyTable(), "kKeyTable must have strictly ascending unique keys and unique non-empty names");
+constexpr size_t kMinKeyNameLength = MinKeyNameLength();
+constexpr size_t kMaxKeyNameLength = MaxKeyNameLength();
+
 } // namespace
 
 PhysicalKey PhysicalKeyFromW3cCode(StringView code) noexcept {
-    if (code.IsEmpty()) {
+    const size_t len = code.Size();
+    if (code.Data() == nullptr || len < kMinKeyNameLength || len > kMaxKeyNameLength) {
         return PhysicalKey::None;
     }
     for (const auto& entry : kKeyTable) {
-        if (entry.length == code.Size() && StringView(entry.name, entry.length) == code) {
+        if (entry.length == len && StringView(entry.name, entry.length) == code) {
             return entry.key;
         }
     }
@@ -74,12 +128,22 @@ PhysicalKey PhysicalKeyFromW3cCode(StringView code) noexcept {
 }
 
 StringView W3cCodeFromPhysicalKey(PhysicalKey key) noexcept {
-    if (key == PhysicalKey::None) {
+    const uint32_t target = ControlCode(key);
+    if (target == 0u) {
         return {};
     }
-    for (const auto& entry : kKeyTable) {
-        if (entry.key == key) {
-            return StringView(entry.name, entry.length);
+    size_t lo = 0;
+    size_t hi = kKeyTableCount;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        const uint32_t midCode = ControlCode(kKeyTable[mid].key);
+        if (midCode == target) {
+            return StringView(kKeyTable[mid].name, kKeyTable[mid].length);
+        }
+        if (midCode < target) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
         }
     }
     return {};

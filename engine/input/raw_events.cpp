@@ -59,14 +59,17 @@ RawEvent RawQueue::Normalize(HostEvent event, uint64_t now, RouteStamp stamp) {
     return record;
 }
 Result<DeviceId> RawQueue::Connect(DeviceKind kind, uint64_t now, RouteStamp stamp) {
-    if (!Capacity() || kind > DeviceKind::Virtual || m_sequence == UINT64_MAX) {
+    if (!Capacity() || m_sequence == UINT64_MAX) {
         return Bad(ErrorCode::InvalidState, "connect");
+    }
+    if (kind > DeviceKind::Virtual) {
+        return Bad(ErrorCode::InvalidArgument, "device kind");
     }
     uint32_t slot = kNoSlot;
     if (kind == DeviceKind::Gamepad) {
         bool occupied[kPadLimit]{};
         for (const auto& dev : m_devices) {
-            if (dev.active && dev.kind == kind) {
+            if (dev.active && dev.kind == kind && dev.slot < kPadLimit) {
                 occupied[dev.slot] = true;
             }
         }
@@ -90,6 +93,7 @@ Result<DeviceId> RawQueue::Connect(DeviceKind kind, uint64_t now, RouteStamp sta
         auto r = Enqueue(Normalize({id, EventKind::Connect}, now, stamp));
         if (!r) {
             d.active = false;
+            d.slot = kNoSlot;
             return r.GetError();
         }
         return id;
@@ -213,8 +217,8 @@ Result<void> RawQueue::ValidateHostEvent(const HostEvent& e) const {
     if (!Capacity() || m_sequence == UINT64_MAX) {
         return Bad(ErrorCode::InvalidState, "queue unavailable");
     }
-    if (e.kind == EventKind::Connect || e.kind == EventKind::Resync) {
-        return Bad(ErrorCode::InvalidArgument, "reserved event");
+    if (e.kind > EventKind::Wheel || e.kind == EventKind::Connect || e.kind == EventKind::Resync) {
+        return Bad(ErrorCode::InvalidArgument, "reserved or invalid event");
     }
     if (e.kind == EventKind::FocusLost) {
         return {};
@@ -231,8 +235,8 @@ Result<void> RawQueue::Push(HostEvent e, uint64_t now, RouteStamp stamp) {
     if (!Capacity() || m_sequence == UINT64_MAX) {
         return Bad(ErrorCode::InvalidState, "queue unavailable");
     }
-    if (e.kind == EventKind::Connect || e.kind == EventKind::Resync) {
-        return Bad(ErrorCode::InvalidArgument, "reserved event");
+    if (e.kind > EventKind::Wheel || e.kind == EventKind::Connect || e.kind == EventKind::Resync) {
+        return Bad(ErrorCode::InvalidArgument, "reserved or invalid event");
     }
     DeviceKind source = DeviceKind::Keyboard;
     if (e.kind == EventKind::FocusLost) {
@@ -251,18 +255,23 @@ Result<void> RawQueue::Push(HostEvent e, uint64_t now, RouteStamp stamp) {
     auto record = Normalize(e, now, stamp);
     if (e.kind == EventKind::Disconnect) {
         m_devices[e.device.index].active = false;
+        m_devices[e.device.index].slot = kNoSlot;
     }
     TrackPointerState(e, source);
     return Enqueue(record, allowCoalesce);
 }
 Result<void> RawQueue::Replay(const RawEvent& record) {
-    if (!Capacity() || record.sequence <= m_sequence || record.timestampUs < m_timestamp ||
+    if (!Capacity()) {
+        return Bad(ErrorCode::InvalidState, "queue unavailable");
+    }
+    if (record.sequence <= m_sequence || record.timestampUs < m_timestamp ||
         record.source > DeviceKind::Virtual || !Valid(record.event, record.source)) {
         return Bad(ErrorCode::InvalidArgument, "raw ordering or sample");
     }
     auto kind = record.event.kind;
     auto id = record.event.device;
-    if (kind == EventKind::Connect) {
+    const bool isConnect = (kind == EventKind::Connect);
+    if (isConnect) {
         if (id.index >= kDeviceLimit || m_devices[id.index].active || id.generation <= m_devices[id.index].generation) {
             return Bad(ErrorCode::InvalidHandle, "replay device");
         }
@@ -270,8 +279,8 @@ Result<void> RawQueue::Replay(const RawEvent& record) {
             if (record.padSlot >= kPadLimit) {
                 return Bad(ErrorCode::InvalidArgument, "pad slot");
             }
-            for (auto& d : m_devices) {
-                if (d.active && d.slot == record.padSlot) {
+            for (const auto& d : m_devices) {
+                if (d.active && d.kind == DeviceKind::Gamepad && d.slot == record.padSlot) {
                     return Bad(ErrorCode::DuplicateKey, "pad occupied");
                 }
             }
@@ -279,22 +288,36 @@ Result<void> RawQueue::Replay(const RawEvent& record) {
             return Bad(ErrorCode::InvalidArgument, "pad slot");
         }
         m_devices[id.index] = {record.source, id.generation, record.padSlot, true};
-    } else if (kind != EventKind::FocusLost && kind != EventKind::Resync) {
+    } else if (kind == EventKind::FocusLost || kind == EventKind::Resync) {
+        if (id != DeviceId{} || record.padSlot != kNoSlot) {
+            return Bad(ErrorCode::InvalidArgument, "global event metadata");
+        }
+    } else {
         if (!Connected(id) || m_devices[id.index].kind != record.source || m_devices[id.index].slot != record.padSlot) {
             return Bad(ErrorCode::InvalidHandle, "replay generation");
         }
         if (kind == EventKind::Disconnect) {
             m_devices[id.index].active = false;
+            m_devices[id.index].slot = kNoSlot;
         }
     }
     m_timestamp = record.timestampUs;
     m_sequence = record.sequence;
     TrackPointerState(record.event, record.source);
-    return Enqueue(record, false);
+    auto r = Enqueue(record, false);
+    if (!r && isConnect) {
+        m_devices[id.index].active = false;
+        m_devices[id.index].slot = kNoSlot;
+    }
+    return r;
 }
 Result<void> RawQueue::Enqueue(RawEvent r, bool allowCoalesce) {
+    const uint32_t cap = Capacity();
+    if (!cap) {
+        return Bad(ErrorCode::InvalidState, "queue unavailable");
+    }
     if (allowCoalesce && m_count && Move(r.event.kind)) {
-        auto& last = m_ring.Data()[(m_head + m_count - 1) % Capacity()];
+        auto& last = m_ring.Data()[(m_head + m_count - 1) % cap];
         if (last.stamp == r.stamp && last.event.kind == r.event.kind && last.event.device == r.event.device &&
             last.event.pointer == r.event.pointer && last.event.code == r.event.code &&
             last.event.modifiers == r.event.modifiers) {
@@ -303,9 +326,9 @@ Result<void> RawQueue::Enqueue(RawEvent r, bool allowCoalesce) {
             return {};
         }
     }
-    if (m_count == Capacity()) {
+    if (m_count == cap) {
         ++m_stats.overflows;
-        m_stats.dropped += m_count + 1;
+        m_stats.dropped += static_cast<uint64_t>(m_count) + 1u;
         ++m_stats.resyncs;
         ClearAllPressedPointers();
         m_head = 0;
@@ -315,10 +338,12 @@ Result<void> RawQueue::Enqueue(RawEvent r, bool allowCoalesce) {
         }
         r.event = {};
         r.event.kind = EventKind::Resync;
+        r.source = DeviceKind{};
+        r.padSlot = kNoSlot;
         m_ring.Data()[0] = r;
         return Bad(ErrorCode::OutOfCapacity, "event ring resynchronized");
     }
-    m_ring.Data()[(m_head + m_count) % Capacity()] = r;
+    m_ring.Data()[(m_head + m_count) % cap] = r;
     ++m_count;
     if (m_count > m_highWater) {
         m_highWater = m_count;
@@ -326,11 +351,12 @@ Result<void> RawQueue::Enqueue(RawEvent r, bool allowCoalesce) {
     return {};
 }
 bool RawQueue::Pop(RawEvent& out) {
-    if (!m_count) {
+    const uint32_t cap = Capacity();
+    if (!m_count || !cap) {
         return false;
     }
     out = m_ring.Data()[m_head];
-    m_head = (m_head + 1) % Capacity();
+    m_head = (m_head + 1) % cap;
     --m_count;
     return true;
 }
