@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "graphics2d.hpp"
+#include "spine_2d_ergonomics.hpp"
 #include "spine_2d_math.hpp"
 #include "spine_2d_private_adapter.hpp"
 #include "spine_2d_sorting.hpp"
@@ -254,10 +255,37 @@ public:
     [[nodiscard]] Result<void> SetPaused(SpineInstanceHandle handle, bool paused) noexcept;
     [[nodiscard]] Result<void> SetTimeScale(SpineInstanceHandle handle, float timeScale) noexcept;
 
-    // --- Skinning & outfit swap (spine.md §3.3) ---
+    // --- Animation mix / crossfade rule table (Wave 11) ---
+    [[nodiscard]] Result<void> SetMixRuleTable(SpineInstanceHandle handle, const SpineMixRuleTable& table) noexcept;
+    [[nodiscard]] Result<void> SetMixDuration(SpineInstanceHandle handle,
+                                              StringView fromAnim,
+                                              StringView toAnim,
+                                              float durationSec) noexcept;
+    [[nodiscard]] Result<void> SetDefaultMixDuration(SpineInstanceHandle handle, float durationSec) noexcept;
+    [[nodiscard]] Result<float> QueryMixDuration(SpineInstanceHandle handle,
+                                                 StringView fromAnim,
+                                                 StringView toAnim) const noexcept;
+    [[nodiscard]] Result<float> QueryLastAppliedMixDuration(SpineInstanceHandle handle,
+                                                            uint32_t trackIndex = 0u) const noexcept;
+    [[nodiscard]] Result<uint64_t> SetAnimationByName(SpineInstanceHandle handle,
+                                                      uint32_t trackIndex,
+                                                      StringView animationName,
+                                                      bool loop,
+                                                      float mixDurationOverride = -1.0f) noexcept;
+    [[nodiscard]] Result<uint64_t> AddAnimationByName(SpineInstanceHandle handle,
+                                                      uint32_t trackIndex,
+                                                      StringView animationName,
+                                                      bool loop,
+                                                      float delaySeconds = 0.0f,
+                                                      float mixDurationOverride = -1.0f) noexcept;
+
+    // --- Skinning, outfit swap & transactional composite skins (spine.md §3.3, Wave 11) ---
     [[nodiscard]] Result<void> ApplyOutfit(SpineInstanceHandle handle,
                                            Span<const uint32_t> skinKeys,
                                            Span<const SpineSlotOverrideRequest> overrides) noexcept;
+    [[nodiscard]] Result<void> ApplyCompositeSkin(SpineInstanceHandle handle,
+                                                  const SpineCompositeSkinSpec& spec) noexcept;
+    [[nodiscard]] Result<SpineCompositeSkinSpec> QueryActiveCompositeSkin(SpineInstanceHandle handle) const noexcept;
     [[nodiscard]] Result<void> SetSlotAttachmentOverride(SpineInstanceHandle handle,
                                                          uint32_t slotKey,
                                                          uint32_t attachmentKey,
@@ -296,6 +324,13 @@ public:
                                                                const Transform2D& hostToTarget,
                                                                uint32_t currentHostGeneration) noexcept;
 
+    // Named bone socket world-space transform query (x, y, rotationRad, scaleX, scaleY) on live published pose.
+    [[nodiscard]] Result<void> QueryBoneSocketTransform(
+        SpineInstanceHandle handle,
+        StringView boneName,
+        SpineBoneSocketTransform& outSocket,
+        const Transform2D& hostToTarget = Transform2D::Identity()) const noexcept;
+
     // --- Slot interleaving bindings (spine.md §5.2) ---
     [[nodiscard]] bool HasSlotKey(SpineInstanceHandle handle, uint32_t slotKey) const noexcept;
     [[nodiscard]] bool HasSlotInterleave(SpineInstanceHandle handle, uint32_t slotKey) const noexcept;
@@ -324,6 +359,12 @@ public:
 
     [[nodiscard]] const SpineFrameSnapshot* TryGetPublishedSnapshot(SpineInstanceHandle handle) const noexcept;
     [[nodiscard]] Span<const SpineEventRecord> PendingEvents(SpineInstanceHandle handle) const noexcept;
+
+    // --- Bounded per-step deterministic named animation event queue (zero-step redraw invariant) ---
+    [[nodiscard]] const SpineAnimationEventQueue* AnimationEventQueue(SpineInstanceHandle handle) const noexcept;
+    [[nodiscard]] uint32_t DrainAnimationEvents(SpineInstanceHandle handle,
+                                                Span<SpineAnimationEvent> outEvents) noexcept;
+    void ClearAnimationEvents(SpineInstanceHandle handle) noexcept;
 
     // --- Working-copy isolation parallel evaluation (spine.md §7.1, V15) ---
     // Phase 1 (owner thread): acquires an exclusive P03 working-copy domain and steps sequence phase.
@@ -371,6 +412,16 @@ private:
         FixedArray<uint64_t, kMaxPagesPerSkeleton> pageTextureGuids{};
         FixedArray<rhi::TextureHandle, kMaxPagesPerSkeleton> pageTextureHandles{};
         uint32_t pageCount = 0u;
+        SpineAssetNameTable nameTable{};
+
+        void Clear() noexcept {
+            assetGuid = 0u;
+            assetVersion = 0u;
+            privateHandle = {};
+            coordMapping = {};
+            pageCount = 0u;
+            nameTable.Clear();
+        }
     };
 
     struct AssetSlot {
@@ -381,6 +432,15 @@ private:
         uint32_t currentHandleRefCount = 0u;
         FixedArray<RetiredPrivateAsset, kMaxRetiredPrivateHandles> retiredHandles{};
         uint32_t retiredHandleCount = 0u;
+
+        void Clear() noexcept {
+            occupied = false;
+            current.Clear();
+            desc = {};
+            activeInstanceRefCount = 0u;
+            currentHandleRefCount = 0u;
+            retiredHandleCount = 0u;
+        }
     };
 
     enum class DeferredCmdKind : uint8_t {
@@ -430,8 +490,15 @@ private:
 
         FixedArray<uint32_t, kMaxSkinsInCombination> activeSkins{};
         uint32_t activeSkinCount = 0u;
+        SpineCompositeSkinSpec activeCompositeSkin{};
         FixedArray<nova::spine::SpineAttachmentOverride, kMaxSlotOverrides> activeOverrides{};
         uint32_t activeOverrideCount = 0u;
+
+        bool hasCustomMixTable = false;
+        SpineMixRuleTable mixRuleTable{};
+        FixedArray<uint32_t, kMaxTracksPerInstance> trackLastAnimKey{};
+        FixedArray<SpineBoundedText, kMaxTracksPerInstance> trackLastAnimName{};
+        FixedArray<float, kMaxTracksPerInstance> trackLastAppliedMix{};
 
         FixedArray<SpineAttachmentBinding, kMaxBoneAttachments> boneAttachments{};
         FixedArray<Transform2D, kMaxBoneAttachments> lastConfirmedAttachmentMatrices{};
@@ -443,6 +510,7 @@ private:
 
         SpineFrameSnapshot publishedSnapshot;
         Array<SpineEventRecord> pendingEvents;
+        SpineAnimationEventQueue stepEventQueue{};
 
         explicit InstanceSlot(AllocatorContext allocator) noexcept
             : publishedSnapshot(allocator), pendingEvents(allocator) {}
@@ -462,6 +530,17 @@ private:
     [[nodiscard]] Result<void> AppendBackendEvents(const InstanceSlot& inst,
                                                    Span<const nova::spine::SpineTrackEvent> rawEvents,
                                                    Array<SpineEventRecord>& dstEvents) const noexcept;
+    void PopulateStepEventQueue(InstanceSlot& inst,
+                                uint64_t advanceSeq,
+                                Span<const nova::spine::SpineTrackEvent> rawEvents) const noexcept;
+    void PopulateStepEventQueueFromRecords(InstanceSlot& inst,
+                                           uint64_t advanceSeq,
+                                           Span<const SpineEventRecord> records) const noexcept;
+    [[nodiscard]] float ResolveEffectiveMixDuration(const InstanceSlot& slot,
+                                                    uint32_t trackIndex,
+                                                    uint32_t toAnimKey,
+                                                    StringView toAnimName,
+                                                    float mixDurationOverride) const noexcept;
     void BuildBoundaryRules(const InstanceSlot& slot,
                             FixedArray<nova::spine::SpineSlotBoundaryRule, kMaxInterleaveBindings>& outRules,
                             uint32_t& outCount) const noexcept;

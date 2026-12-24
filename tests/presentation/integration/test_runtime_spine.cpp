@@ -1,4 +1,6 @@
+#include <cmath>
 #include <cstdio>
+#include <limits>
 
 #include "../../../engine/foundation/memory/ownership.hpp"
 #include "../../../engine/runtime_2d/presentation/spine/runtime_spine.hpp"
@@ -827,10 +829,493 @@ bool Run(AllocatorContext alloc) noexcept {
         VERIFY(live.Advance(replacement, 0u, 0.0f).IsErr());
         VERIFY(live.SocketAtCommand(replacement, cmd.entity, 2u).Code() == ErrorCode::InvalidState);
         VERIFY(!live.AwaitingFirstPose(replacement, cmd.entity) && !live.Snapshot(cmd.entity));
+
+        // Wave 11 RuntimeSpine ergonomics smoke on live NPAC-mounted hero (mix rules, composite skin, events, bone socket).
+        const auto w11Entity = replacement.SpawnEntity({1u, 6u}, Transform2D::Translation(Vec2(100.0f, 50.0f)));
+        VERIFY(w11Entity.IsOk());
+        SpineActionRequest w11Cmd{};
+        w11Cmd.action = SpineAction::Play;
+        w11Cmd.entity = w11Entity.Value();
+        w11Cmd.uuid = {1u, 6u};
+        w11Cmd.assetGuid = 0x23u;
+        w11Cmd.key = 2u; // idle
+        w11Cmd.loop = true;
+        VERIFY(live.Execute(replacement, w11Cmd).IsOk());
+        VERIFY(live.SetDefaultMixDuration(replacement, w11Entity.Value(), 0.12f).IsOk());
+        VERIFY(live.SetMixDuration(replacement, w11Entity.Value(), StringView("idle"), StringView("run"), 0.22f).IsOk());
+        VERIFY(live.SetMixDuration(replacement, w11Entity.Value(), StringView("idle"), StringView("run"), -0.1f).Code() ==
+               ErrorCode::InvalidArgument);
+        const auto qMix = live.QueryMixDuration(replacement, w11Entity.Value(), StringView("idle"), StringView("run"));
+        VERIFY(qMix.IsOk() && fabsf(qMix.Value() - 0.22f) < 1e-5f);
+        VERIFY(live.PlayAnimationByName(replacement, w11Entity.Value(), 0u, StringView("idle"), true).IsOk());
+        VERIFY(live.PlayAnimationByName(replacement, w11Entity.Value(), 0u, StringView("run"), true).IsOk());
+        const auto appliedMix = live.QueryLastAppliedMixDuration(replacement, w11Entity.Value(), 0u);
+        VERIFY(appliedMix.IsOk() && fabsf(appliedMix.Value() - 0.22f) < 1e-5f);
+
+        spine_2d::SpineCompositeSkinSpec validSkin{};
+        VERIFY(validSkin.AddLayer(StringView("base")).IsOk());
+        VERIFY(validSkin.AddLayer(StringView("armor.red")).IsOk());
+        VERIFY(live.ApplyCompositeSkin(replacement, w11Entity.Value(), validSkin).IsOk());
+        spine_2d::SpineCompositeSkinSpec badSkin{};
+        VERIFY(badSkin.AddLayer(StringView("base")).IsOk());
+        VERIFY(badSkin.AddLayer(StringView("missing_layer")).IsOk());
+        VERIFY(live.ApplyCompositeSkin(replacement, w11Entity.Value(), badSkin).Code() == ErrorCode::NotFound);
+        const auto activeSkin = live.QueryActiveCompositeSkin(replacement, w11Entity.Value());
+        VERIFY(activeSkin.IsOk() && activeSkin.Value().LayerCount() == 2u &&
+               activeSkin.Value().Layer(0u) == StringView("base") &&
+               activeSkin.Value().Layer(1u) == StringView("armor.red"));
+
+        // Advance past run's 0.25s footstep event, inspect queue, then verify zero-step redraw invariance.
+        VERIFY(live.Advance(replacement, 2u, 0.30f).IsOk());
+        const auto* rtEvents = live.AnimationEvents(replacement, w11Entity.Value());
+        VERIFY(rtEvents != nullptr && rtEvents->Count() == 1u &&
+               (*rtEvents)[0u].name.Equals(StringView("footstep")) &&
+               fabsf((*rtEvents)[0u].timeSec - 0.25f) < 1e-4f);
+        const uint64_t evalsBeforeRedraw = live.PoseEvaluations();
+        VERIFY(live.Advance(replacement, 3u, 0.0f).IsOk());
+        VERIFY(live.PoseEvaluations() == evalsBeforeRedraw);
+        VERIFY(live.AnimationEvents(replacement, w11Entity.Value())->IsEmpty());
+
+        spine_2d::SpineBoneSocketTransform handSocket{};
+        VERIFY(live.QueryBoneSocketTransform(replacement, w11Entity.Value(), StringView("hand"), handSocket).IsOk());
+        VERIFY(handSocket.active && fabsf(handSocket.x - 120.0f) < 0.05f && fabsf(handSocket.y - 40.0f) < 0.05f);
+        VERIFY(fabsf(handSocket.rotationRad + 1.5707963f) < 0.01f);
+        VERIFY(fabsf(handSocket.scaleX - 1.0f) < 0.01f && fabsf(handSocket.scaleY - 1.0f) < 0.01f);
+        VERIFY(live.QueryBoneSocketTransform(replacement, w11Entity.Value(), StringView("no_such_bone"), handSocket)
+                   .Code() == ErrorCode::NotFound);
+
         VERIFY(pages.count == 4u);
         std::printf("NPAC official Spine: pages=%u worldDraws=%zu mirroredDraws=%zu\n", pages.count, draws, mirrored);
     }
     VERIFY(pages.count == 0u && pages.conversionOk);
+    return true;
+}
+
+bool CheckWave11ErgonomicsUnitAndBridge(AllocatorContext alloc) noexcept {
+    using namespace nova::spine_2d;
+
+    // 1. Standalone SpineMixRuleTable: deterministic queries, fail-closed NaN/Inf/negative, bounded zero-alloc capacity.
+    {
+        SpineMixRuleTable table{};
+        VERIFY(table.DefaultMixDuration() == 0.0f && table.RuleCount() == 0u);
+        VERIFY(table.SetDefaultMixDuration(0.15f).IsOk());
+        VERIFY(fabsf(table.DefaultMixDuration() - 0.15f) < 1e-6f);
+        VERIFY(fabsf(table.QueryMixDuration(StringView("idle"), StringView("jump")) - 0.15f) < 1e-6f);
+
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView("run"), 0.25f).IsOk());
+        VERIFY(table.SetMixDuration(StringView("run"), StringView("attack"), 0.08f).IsOk());
+        VERIFY(table.SetMixDuration(StringView("attack"), StringView("idle"), 0.20f).IsOk());
+        VERIFY(table.RuleCount() == 3u);
+        VERIFY(table.HasExplicitRule(StringView("idle"), StringView("run")));
+        VERIFY(!table.HasExplicitRule(StringView("run"), StringView("idle")));
+        VERIFY(fabsf(table.QueryMixDuration(StringView("idle"), StringView("run")) - 0.25f) < 1e-6f);
+        VERIFY(fabsf(table.QueryMixDuration(StringView("run"), StringView("attack")) - 0.08f) < 1e-6f);
+        VERIFY(fabsf(table.QueryMixDuration(StringView("attack"), StringView("idle")) - 0.20f) < 1e-6f);
+        VERIFY(fabsf(table.QueryMixDuration(StringView("run"), StringView("idle")) - 0.15f) < 1e-6f);
+
+        // Overwrite existing rule in-place without growing count; normalize -0.0f to +0.0f.
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView("run"), -0.0f).IsOk());
+        VERIFY(table.RuleCount() == 3u);
+        const float zeroMix = table.QueryMixDuration(StringView("idle"), StringView("run"));
+        VERIFY(zeroMix == 0.0f && !std::signbit(zeroMix));
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView("run"), 0.18f).IsOk());
+
+        // Fail-closed checks: NaN, +Inf, -Inf, negative, empty name, oversized name leave prior state intact.
+        const float nanVal = std::numeric_limits<float>::quiet_NaN();
+        const float posInf = std::numeric_limits<float>::infinity();
+        const float negInf = -std::numeric_limits<float>::infinity();
+        VERIFY(table.SetDefaultMixDuration(nanVal).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetDefaultMixDuration(posInf).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetDefaultMixDuration(negInf).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetDefaultMixDuration(-0.001f).Code() == ErrorCode::InvalidArgument);
+        VERIFY(fabsf(table.DefaultMixDuration() - 0.15f) < 1e-6f);
+
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView("run"), nanVal).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView("run"), posInf).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView("run"), negInf).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView("run"), -0.05f).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetMixDuration(StringView(""), StringView("run"), 0.1f).Code() == ErrorCode::InvalidArgument);
+        VERIFY(table.SetMixDuration(StringView("idle"), StringView(""), 0.1f).Code() == ErrorCode::InvalidArgument);
+        char tooLong[kMaxEventTextBytes + 2u]{};
+        for (uint32_t i = 0u; i < kMaxEventTextBytes; ++i) tooLong[i] = 'a';
+        VERIFY(table.SetMixDuration(StringView(tooLong, kMaxEventTextBytes), StringView("run"), 0.1f).Code() ==
+               ErrorCode::InvalidArgument);
+        VERIFY(fabsf(table.QueryMixDuration(StringView("idle"), StringView("run")) - 0.18f) < 1e-6f);
+
+        VERIFY(table.RemoveMixDuration(StringView("attack"), StringView("idle")));
+        VERIFY(!table.HasExplicitRule(StringView("attack"), StringView("idle")));
+        VERIFY(fabsf(table.QueryMixDuration(StringView("attack"), StringView("idle")) - 0.15f) < 1e-6f);
+
+        // Bounded capacity check.
+        table.ClearRules();
+        for (uint32_t i = 0u; i < kMaxMixRules; ++i) {
+            char name[16]{};
+            const int n = std::snprintf(name, sizeof(name), "anim_%u", i);
+            VERIFY(n > 0);
+            VERIFY(table.SetMixDuration(StringView(name, static_cast<size_t>(n)), StringView("target"), 0.1f).IsOk());
+        }
+        VERIFY(table.RuleCount() == kMaxMixRules);
+        VERIFY(table.SetMixDuration(StringView("overflow"), StringView("target"), 0.1f).Code() ==
+               ErrorCode::OutOfCapacity);
+        VERIFY(table.RuleCount() == kMaxMixRules);
+    }
+
+    // 2. Standalone SpineCompositeSkinSpec & SpineAnimationEventQueue bounds checks.
+    {
+        SpineCompositeSkinSpec spec{};
+        VERIFY(spec.AddLayer(StringView("")).Code() == ErrorCode::InvalidArgument);
+        char tooLong[kMaxEventTextBytes + 2u]{};
+        for (uint32_t i = 0u; i < kMaxEventTextBytes; ++i) tooLong[i] = 's';
+        VERIFY(spec.AddLayer(StringView(tooLong, kMaxEventTextBytes)).Code() == ErrorCode::InvalidArgument);
+        for (uint32_t i = 0u; i < kMaxCompositeSkinLayers; ++i) {
+            char layer[16]{};
+            const int n = std::snprintf(layer, sizeof(layer), "layer_%u", i);
+            VERIFY(n > 0);
+            VERIFY(spec.AddLayer(StringView(layer, static_cast<size_t>(n))).IsOk());
+        }
+        VERIFY(spec.LayerCount() == kMaxCompositeSkinLayers);
+        VERIFY(spec.AddLayer(StringView("extra")).Code() == ErrorCode::OutOfCapacity);
+
+        SpineAnimationEventQueue q{};
+        VERIFY(q.IsEmpty() && q.Count() == 0u && q.DroppedCount() == 0u);
+        for (uint32_t i = 0u; i < kMaxAnimationEventsPerStep; ++i) {
+            SpineAnimationEvent ev{};
+            ev.name.Assign(StringView("tick"));
+            ev.intValue = static_cast<int32_t>(i);
+            VERIFY(q.Push(ev).IsOk());
+        }
+        SpineAnimationEvent overflowEv{};
+        overflowEv.name.Assign(StringView("dropped"));
+        VERIFY(q.Push(overflowEv).Code() == ErrorCode::OutOfCapacity);
+        VERIFY(q.Count() == kMaxAnimationEventsPerStep && q.DroppedCount() == 1u);
+        FixedArray<SpineAnimationEvent, 4u> batch{};
+        VERIFY(q.Drain(batch.AsSpan()) == 4u);
+        VERIFY(batch[0u].intValue == 0 && batch[3u].intValue == 3);
+        VERIFY(q.Count() == kMaxAnimationEventsPerStep - 4u && q[0u].intValue == 4);
+    }
+
+#if NOVA_SPINE_VENDOR_RUNTIME
+    // 3. Full official Spine 4.2 bridge test covering:
+    //    - Mix table crossfade transitions (idle -> run -> attack)
+    //    - Composite equipment skins (base_body + armor_gold + weapon_blade) & missing-layer atomic rollback
+    //    - Deterministic multi-event queue (footstep, hit_frame, vfx_trigger) + zero-step redraw invariance
+    //    - Bone socket world-space transform query (x, y, rotationRad, scaleX, scaleY) on live animated bones
+    static constexpr char kRichAtlas[] =
+        "\npage0.png\n"
+        "size: 256, 256\n"
+        "format: RGBA8888\n"
+        "filter: Linear, Linear\n"
+        "repeat: none\n"
+        "pma: true\n"
+        "body_tex\n"
+        "  bounds: 0, 0, 64, 64\n"
+        "blade_tex\n"
+        "  bounds: 64, 0, 64, 64\n"
+        "\npage1.png\n"
+        "size: 256, 256\n"
+        "format: RGBA8888\n"
+        "filter: Linear, Linear\n"
+        "repeat: none\n"
+        "pma: true\n"
+        "armor_tex\n"
+        "  bounds: 0, 0, 64, 64\n";
+
+    static constexpr char kRichJson[] = R"json({
+        "skeleton":{"spine":"4.2.43"},
+        "bones":[
+            {"name":"root"},
+            {"name":"hand","parent":"root","x":20,"y":10,"rotation":90},
+            {"name":"weapon_socket","parent":"hand","x":10,"y":0,"scaleX":2,"scaleY":0.5}
+        ],
+        "slots":[
+            {"name":"body","bone":"root","attachment":"body_att"},
+            {"name":"armor","bone":"root","attachment":"armor_att"},
+            {"name":"weapon","bone":"weapon_socket","attachment":"weapon_att"}
+        ],
+        "skins":[
+            {"name":"default","attachments":{}},
+            {"name":"base","attachments":{}},
+            {"name":"armor.red","attachments":{}},
+            {"name":"weapon.iron","attachments":{}},
+            {"name":"base_body","attachments":{
+                "body":{"body_att":{"path":"body_tex","width":20,"height":20}}}},
+            {"name":"armor_gold","attachments":{
+                "armor":{"armor_att":{"path":"armor_tex","width":24,"height":24}}}},
+            {"name":"weapon_blade","attachments":{
+                "weapon":{"weapon_att":{"path":"blade_tex","width":32,"height":8}}}}
+        ],
+        "events":{
+            "footstep":{"int":1,"float":0.4,"string":"stone_left"},
+            "hit_frame":{"int":42,"float":1.25,"string":"slash_heavy"},
+            "vfx_trigger":{"int":7,"float":0.75,"string":"spark_burst"}
+        },
+        "animations":{
+            "idle":{
+                "bones":{"root":{"translate":[{"time":0,"x":0,"y":0},{"time":1.0,"x":0,"y":0}]}}
+            },
+            "run":{
+                "bones":{"root":{"translate":[{"time":0,"x":40,"y":0},{"time":0.5,"x":40,"y":0}]}},
+                "events":[
+                    {"time":0.10,"name":"footstep","int":1,"float":0.4,"string":"stone_left"},
+                    {"time":0.20,"name":"hit_frame","int":42,"float":1.25,"string":"slash_heavy"},
+                    {"time":0.30,"name":"vfx_trigger","int":7,"float":0.75,"string":"spark_burst"}
+                ]
+            },
+            "attack":{
+                "bones":{
+                    "root":{"translate":[{"time":0,"x":0,"y":0},{"time":0.8,"x":0,"y":0}]},
+                    "hand":{"rotate":[{"time":0,"value":0},{"time":0.4,"value":-45}]}
+                },
+                "events":[
+                    {"time":0.15,"name":"hit_frame","int":99,"float":2.5,"string":"crit_strike"}
+                ]
+            }
+        }
+    })json";
+
+    spine::Spn1PageEntry pages[2]{};
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        pages[i].textureGuid = 0x41u + i;
+        pages[i].width = pages[i].height = 256u;
+        pages[i].srcEncoding = spine::Spn1ColorEncoding::Straight;
+        pages[i].uploadEncoding = spine::Spn1ColorEncoding::Premultiplied;
+        pages[i].filter = spine::Spn1FilterMode::Linear;
+        pages[i].wrapU = pages[i].wrapV = spine::Spn1WrapMode::Clamp;
+    }
+    spine::Spn1BuildSpec spec{};
+    spec.format = spine::Spn1Format::Json;
+    spec.exportMajor = 4u;
+    spec.exportMinor = 2u;
+    spec.exportPatch = 43u;
+    spec.scale = 1.0f;
+    spec.requiredCapabilities = 0u;
+    spec.skeletonBytes = {reinterpret_cast<const uint8_t*>(kRichJson), sizeof(kRichJson) - 1u};
+    spec.atlasBytes = {reinterpret_cast<const uint8_t*>(kRichAtlas), sizeof(kRichAtlas) - 1u};
+    spec.pages = {pages, 2u};
+    spec.capacity = {3u, 3u, 64u, 192u, 8u, 512u, 1024u, 16u};
+
+    Array<uint8_t> spn1(alloc);
+    VERIFY(spn1.Reserve(4096u));
+    for (uint32_t i = 0u; i < 4096u; ++i) VERIFY(spn1.TryPushBack(0u));
+    const auto built = spine::EncodeSpn1Payload(spec, spn1.AsSpan());
+    VERIFY(built.IsOk());
+
+    spine::SpinePrivateBridge vendor;
+    VERIFY(vendor.Initialize(alloc).IsOk());
+    P03SpinePrivateAdapter adapter(&vendor);
+    SpineBridge2D bridge;
+    VERIFY(bridge.Initialize(alloc, &adapter).IsOk());
+
+    const spine::Spn1DeclaredDependency deps[] = {{0x41u, 1u}, {0x42u, 1u}};
+    const rhi::TextureHandle textures[] = {rhi::MakeHandle<rhi::TextureTag>(1u, 1u, 1u),
+                                           rhi::MakeHandle<rhi::TextureTag>(1u, 2u, 1u)};
+    SpineAssetLoadRequest load{};
+    load.assetGuid = 0x43u;
+    load.spn1Bytes = {spn1.Data(), built.Value()};
+    load.declaredDependencies = {deps, 2u};
+    load.pageTextures = {textures, 2u};
+    VERIFY(bridge.LoadAsset(load).IsOk());
+
+    SpineInstanceCreateDesc desc{};
+    desc.worldKey = 1u;
+    desc.assetGuid = load.assetGuid;
+    desc.creationOrder = 1u;
+    const auto instRes = bridge.CreateInstance(desc);
+    VERIFY(instRes.IsOk());
+    const SpineInstanceHandle hero = instRes.Value();
+
+    // Bone socket query before any published pose fails closed with InvalidState.
+    SpineBoneSocketTransform socket{};
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("hand"), socket).Code() == ErrorCode::InvalidState);
+
+    // --- A. Composite Equipment Skins & Missing-Layer Atomic Rollback ---
+    SpineCompositeSkinSpec emptySpec{};
+    VERIFY(bridge.ApplyCompositeSkin(hero, emptySpec).Code() == ErrorCode::InvalidArgument);
+
+    SpineCompositeSkinSpec baseOnly{};
+    VERIFY(baseOnly.AddLayer(StringView("base_body")).IsOk());
+    VERIFY(bridge.ApplyCompositeSkin(hero, baseOnly).IsOk());
+    VERIFY(bridge.QuerySkinVersion(hero).Value() == 1u);
+
+    SpineViewportDrawList view(alloc);
+    SpineViewportExtractParams vp{};
+    VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("idle"), true).IsOk());
+    VERIFY(bridge.AdvanceInstance(hero, 1u, 0.05f).IsOk());
+    VERIFY(bridge.ExtractForViewport(hero, vp, view).IsOk());
+    VERIFY(view.meshChunks.Size() == 1u && view.meshChunks[0u].pageTextureGuid == 0x41u);
+
+    // Combine base_body + armor_gold + weapon_blade: all 3 slots appear across page 0 and page 1.
+    SpineCompositeSkinSpec fullEquip{};
+    VERIFY(fullEquip.AddLayer(StringView("base_body")).IsOk());
+    VERIFY(fullEquip.AddLayer(StringView("armor_gold")).IsOk());
+    VERIFY(fullEquip.AddLayer(StringView("weapon_blade")).IsOk());
+    VERIFY(bridge.ApplyCompositeSkin(hero, fullEquip).IsOk());
+    VERIFY(bridge.QuerySkinVersion(hero).Value() == 2u);
+    VERIFY(bridge.AdvanceInstance(hero, 2u, 0.05f).IsOk());
+    VERIFY(bridge.ExtractForViewport(hero, vp, view).IsOk());
+    VERIFY(view.meshChunks.Size() == 3u);
+    VERIFY(view.meshChunks[0u].pageTextureGuid == 0x41u);
+    VERIFY(view.meshChunks[1u].pageTextureGuid == 0x42u);
+    VERIFY(view.meshChunks[2u].pageTextureGuid == 0x41u);
+
+    // Missing layer in composite spec must fail pre-validation and keep fullEquip intact (atomic rollback!).
+    SpineCompositeSkinSpec brokenEquip{};
+    VERIFY(brokenEquip.AddLayer(StringView("base_body")).IsOk());
+    VERIFY(brokenEquip.AddLayer(StringView("armor_gold")).IsOk());
+    VERIFY(brokenEquip.AddLayer(StringView("mythril_wings_missing")).IsOk());
+    VERIFY(bridge.ApplyCompositeSkin(hero, brokenEquip).Code() == ErrorCode::NotFound);
+    VERIFY(bridge.QuerySkinVersion(hero).Value() == 2u);
+    const auto activeAfterFail = bridge.QueryActiveCompositeSkin(hero);
+    VERIFY(activeAfterFail.IsOk() && activeAfterFail.Value().LayerCount() == 3u &&
+           activeAfterFail.Value().Layer(0u) == StringView("base_body") &&
+           activeAfterFail.Value().Layer(1u) == StringView("armor_gold") &&
+           activeAfterFail.Value().Layer(2u) == StringView("weapon_blade"));
+    VERIFY(bridge.AdvanceInstance(hero, 3u, 0.05f).IsOk());
+    VERIFY(bridge.ExtractForViewport(hero, vp, view).IsOk());
+    VERIFY(view.meshChunks.Size() == 3u);
+    VERIFY(view.meshChunks[0u].pageTextureGuid == 0x41u && view.meshChunks[1u].pageTextureGuid == 0x42u &&
+           view.meshChunks[2u].pageTextureGuid == 0x41u);
+
+    // --- B. Mix Table Transitions (idle -> run -> attack) with smooth deterministic crossfade ---
+    SpineMixRuleTable mixTable{};
+    VERIFY(mixTable.SetDefaultMixDuration(0.12f).IsOk());
+    VERIFY(mixTable.SetMixDuration(StringView("idle"), StringView("run"), 0.25f).IsOk());
+    VERIFY(mixTable.SetMixDuration(StringView("run"), StringView("attack"), 0.08f).IsOk());
+    VERIFY(mixTable.SetMixDuration(StringView("attack"), StringView("idle"), 0.20f).IsOk());
+    VERIFY(bridge.SetMixRuleTable(hero, mixTable).IsOk());
+
+    VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("nonexistent_anim"), true).Code() == ErrorCode::NotFound);
+    VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("run"), true).IsOk());
+    VERIFY(fabsf(bridge.QueryLastAppliedMixDuration(hero, 0u).Value() - 0.25f) < 1e-6f);
+
+    // Step 0.125s (halfway through 0.25s idle->run crossfade): root X should be blended smoothly (~20, strictly in (5, 35))!
+    VERIFY(bridge.AdvanceInstance(hero, 4u, 0.125f).IsOk());
+    SpineBoneSocketTransform rootMidMix{};
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("root"), rootMidMix).IsOk());
+    VERIFY(rootMidMix.x > 15.0f && rootMidMix.x < 25.0f && fabsf(rootMidMix.y) < 0.01f);
+
+    // Step another 0.225s (total run time = 0.35s, past mix completion and all 3 run events: 0.10, 0.20, 0.30).
+    // Note: footstep at 0.10 fired during step 4 (0 -> 0.125s), hit_frame (0.20) & vfx_trigger (0.30) fire during step 5!
+    const auto* qStep4 = bridge.AnimationEventQueue(hero);
+    VERIFY(qStep4 != nullptr && qStep4->Count() == 1u);
+    VERIFY((*qStep4)[0u].name.Equals(StringView("footstep")) && (*qStep4)[0u].intValue == 1 &&
+           fabsf((*qStep4)[0u].floatValue - 0.4f) < 1e-5f &&
+           (*qStep4)[0u].stringValue.Equals(StringView("stone_left")) && (*qStep4)[0u].trackIndex == 0u &&
+           fabsf((*qStep4)[0u].timeSec - 0.10f) < 1e-4f);
+
+    VERIFY(bridge.AdvanceInstance(hero, 5u, 0.225f).IsOk());
+    // After mix finishes (t=0.35s > 0.25s), root X reaches full run target (40.0).
+    SpineBoneSocketTransform rootFullRun{};
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("root"), rootFullRun).IsOk());
+    VERIFY(fabsf(rootFullRun.x - 40.0f) < 0.05f);
+
+    // --- C. Deterministic Animation Event Queue + Zero-Step Redraw Invariance ---
+    const auto* qStep5 = bridge.AnimationEventQueue(hero);
+    VERIFY(qStep5 != nullptr && qStep5->Count() == 2u);
+    VERIFY((*qStep5)[0u].name.Equals(StringView("hit_frame")) && (*qStep5)[0u].intValue == 42 &&
+           fabsf((*qStep5)[0u].floatValue - 1.25f) < 1e-5f &&
+           (*qStep5)[0u].stringValue.Equals(StringView("slash_heavy")) && (*qStep5)[0u].trackIndex == 0u &&
+           fabsf((*qStep5)[0u].timeSec - 0.20f) < 1e-4f);
+    VERIFY((*qStep5)[1u].name.Equals(StringView("vfx_trigger")) && (*qStep5)[1u].intValue == 7 &&
+           fabsf((*qStep5)[1u].floatValue - 0.75f) < 1e-5f &&
+           (*qStep5)[1u].stringValue.Equals(StringView("spark_burst")) && (*qStep5)[1u].trackIndex == 0u &&
+           fabsf((*qStep5)[1u].timeSec - 0.30f) < 1e-4f);
+    VERIFY((*qStep5)[0u].sourceOrder < (*qStep5)[1u].sourceOrder);
+
+    // Pure viewport redraw & duplicate-seq Advance must NOT duplicate events or re-evaluate pose.
+    const uint64_t evalsAtStep5 = bridge.QueryDiagnostics().totalPoseEvaluations;
+    VERIFY(bridge.ExtractForViewport(hero, vp, view).IsOk());
+    VERIFY(bridge.ExtractForViewport(hero, vp, view).IsOk());
+    VERIFY(bridge.AdvanceInstance(hero, 5u, 0.0f).IsOk());
+    VERIFY(bridge.QueryDiagnostics().totalPoseEvaluations == evalsAtStep5);
+    VERIFY(bridge.AnimationEventQueue(hero)->Count() == 2u);
+
+    // Drain events, then verify zero-step redraw-only observation AND new-seq zero-dt advance emit 0 events.
+    FixedArray<SpineAnimationEvent, 8u> drained{};
+    VERIFY(bridge.DrainAnimationEvents(hero, drained.AsSpan()) == 2u);
+    VERIFY(drained[0u].name.Equals(StringView("hit_frame")) && drained[1u].name.Equals(StringView("vfx_trigger")));
+    VERIFY(bridge.AnimationEventQueue(hero)->IsEmpty());
+
+    nova::presentation::time::WorldTimeObservation redrawObs{};
+    redrawObs.presentationUpdateSeq = 6u;
+    redrawObs.isRedrawOnly = true;
+    VERIFY(bridge.AdvanceInstanceFromTimeObservation(hero, redrawObs).IsOk());
+    VERIFY(bridge.QueryDiagnostics().totalPoseEvaluations == evalsAtStep5);
+    VERIFY(bridge.AnimationEventQueue(hero)->IsEmpty());
+
+    VERIFY(bridge.AdvanceInstance(hero, 6u, 0.0f).IsOk());
+    VERIFY(bridge.AnimationEventQueue(hero)->IsEmpty());
+
+    // Verify all 3 events in a single step in deterministic order + undrained redraw-only clears queue.
+    VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("attack"), false).IsOk());
+    VERIFY(fabsf(bridge.QueryLastAppliedMixDuration(hero, 0u).Value() - 0.08f) < 1e-6f);
+    VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("run"), true, 0.0f).IsOk());
+    VERIFY(bridge.AdvanceInstance(hero, 7u, 0.35f).IsOk());
+    const auto* qAll3 = bridge.AnimationEventQueue(hero);
+    VERIFY(qAll3 != nullptr && qAll3->Count() == 3u);
+    VERIFY((*qAll3)[0u].name.Equals(StringView("footstep")) && (*qAll3)[1u].name.Equals(StringView("hit_frame")) &&
+           (*qAll3)[2u].name.Equals(StringView("vfx_trigger")));
+    VERIFY((*qAll3)[0u].sourceOrder < (*qAll3)[1u].sourceOrder && (*qAll3)[1u].sourceOrder < (*qAll3)[2u].sourceOrder);
+    // Undrained queue followed by redraw-only observation must clear (no stale replay on redraw).
+    redrawObs.presentationUpdateSeq = 8u;
+    VERIFY(bridge.AdvanceInstanceFromTimeObservation(hero, redrawObs).IsOk());
+    VERIFY(bridge.AnimationEventQueue(hero)->IsEmpty());
+
+    // --- D. Bone Socket World-Space Transform Queries (x, y, rotationRad, scaleX, scaleY) ---
+    VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("attack"), false, 0.0f).IsOk());
+    VERIFY(bridge.AdvanceInstance(hero, 9u, 0.40f).IsOk());
+    // At attack t=0.40s: root=(0,0), hand=(20,10) with setup rot 90deg + anim -45deg = +45deg in Spine Y-up.
+    // In Nova Y-down: hand position = (20, -10), rotationRad = -pi/4 (-45deg), scale = (1, 1).
+    // weapon_socket is child of hand at local (+10, 0) with scale (2.0, 0.5):
+    //   Spine pos = (20 + 10*cos(45deg), 10 + 10*sin(45deg)) = (27.07107, 17.07107)
+    //   Nova pos  = (27.07107, -17.07107), rotationRad = -pi/4, scaleX = 2.0, scaleY = 0.5!
+    SpineBoneSocketTransform handSock{};
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("hand"), handSock).IsOk());
+    VERIFY(handSock.active && fabsf(handSock.x - 20.0f) < 0.05f && fabsf(handSock.y + 10.0f) < 0.05f);
+    VERIFY(fabsf(handSock.rotationRad + 0.78539816f) < 0.01f);
+    VERIFY(fabsf(handSock.scaleX - 1.0f) < 0.01f && fabsf(handSock.scaleY - 1.0f) < 0.01f);
+
+    SpineBoneSocketTransform weaponSock{};
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("weapon_socket"), weaponSock).IsOk());
+    VERIFY(weaponSock.active);
+    VERIFY(fabsf(weaponSock.x - 27.07107f) < 0.05f && fabsf(weaponSock.y + 17.07107f) < 0.05f);
+    VERIFY(fabsf(weaponSock.rotationRad + 0.78539816f) < 0.01f);
+    VERIFY(fabsf(weaponSock.scaleX - 2.0f) < 0.01f && fabsf(weaponSock.scaleY - 0.5f) < 0.01f);
+
+    // With scaled & translated host world transform H = Translation(100, 50) * Scale(2, 2):
+    const Transform2D hostTransform = Transform2D(2.0f, 0.0f, 100.0f, 0.0f, 2.0f, 50.0f);
+    SpineBoneSocketTransform worldWeaponSock{};
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("weapon_socket"), worldWeaponSock, hostTransform).IsOk());
+    VERIFY(fabsf(worldWeaponSock.x - (100.0f + 2.0f * 27.07107f)) < 0.05f);
+    VERIFY(fabsf(worldWeaponSock.y - (50.0f - 2.0f * 17.07107f)) < 0.05f);
+    VERIFY(fabsf(worldWeaponSock.rotationRad + 0.78539816f) < 0.01f);
+    VERIFY(fabsf(worldWeaponSock.scaleX - 4.0f) < 0.01f && fabsf(worldWeaponSock.scaleY - 1.0f) < 0.01f);
+
+    // Reflected host transform H = Scale(-1, 1) flips handedness cleanly (scaleY < 0).
+    const Transform2D reflectedHost = Transform2D(-1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    SpineBoneSocketTransform mirroredSock{};
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("hand"), mirroredSock, reflectedHost).IsOk());
+    VERIFY(fabsf(mirroredSock.x + 20.0f) < 0.05f && fabsf(mirroredSock.y + 10.0f) < 0.05f);
+    VERIFY(fabsf(mirroredSock.scaleX - 1.0f) < 0.01f && fabsf(mirroredSock.scaleY + 1.0f) < 0.01f);
+
+    // Fail-closed bone socket queries.
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("missing_bone"), handSock).Code() == ErrorCode::NotFound);
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView(""), handSock).Code() == ErrorCode::InvalidArgument);
+    VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("hand"), handSock,
+                                           Transform2D(nanVal, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f))
+               .Code() == ErrorCode::InvalidArgument);
+    VERIFY(bridge.QueryBoneSocketTransform(SpineInstanceHandle{}, StringView("hand"), handSock).Code() ==
+           ErrorCode::InvalidHandle);
+
+    VERIFY(bridge.DestroyInstance(hero).IsOk());
+    VERIFY(bridge.UnloadAsset(load.assetGuid).IsOk());
+    bridge.Shutdown();
+    vendor.Shutdown();
+    std::puts("PASS Wave 11 Spine ergonomics: mix table, composite skins + rollback, event queue + redraw invariance, bone socket");
+#else
+    (void)alloc;
+#endif
     return true;
 }
 #if NOVA_SPINE_VENDOR_RUNTIME && defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
@@ -952,6 +1437,7 @@ bool CheckMovingPreview(AllocatorContext alloc) noexcept {
 
 int main() {
     nova::HeapAllocator heap;
+    if (!CheckWave11ErgonomicsUnitAndBridge(heap.Context())) return 1;
 #if NOVA_SPINE_VENDOR_RUNTIME && defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
     if (!CheckMovingPreview(heap.Context())) return 1;
 #endif

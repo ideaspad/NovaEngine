@@ -58,6 +58,32 @@ public:
     // Sample the command-time bone without consuming a visual tick or publishing to UI.
     [[nodiscard]] Result<Transform2D> SocketAtCommand(const scene::PresentationScene& scene, EntityRef entity,
                                                       uint64_t socketKey) noexcept;
+
+    // --- Wave 11 Spine 2D ergonomics (mix rules, composite skins, event queue, bone socket world query) ---
+    [[nodiscard]] Result<void> SetMixRuleTable(const scene::PresentationScene& scene, EntityRef entity,
+                                               const spine_2d::SpineMixRuleTable& table) noexcept;
+    [[nodiscard]] Result<void> SetMixDuration(const scene::PresentationScene& scene, EntityRef entity,
+                                              StringView fromAnim, StringView toAnim, float durationSec) noexcept;
+    [[nodiscard]] Result<void> SetDefaultMixDuration(const scene::PresentationScene& scene, EntityRef entity,
+                                                     float durationSec) noexcept;
+    [[nodiscard]] Result<float> QueryMixDuration(const scene::PresentationScene& scene, EntityRef entity,
+                                                 StringView fromAnim, StringView toAnim) const noexcept;
+    [[nodiscard]] Result<float> QueryLastAppliedMixDuration(const scene::PresentationScene& scene, EntityRef entity,
+                                                            uint32_t trackIndex = 0u) const noexcept;
+    [[nodiscard]] Result<uint64_t> PlayAnimationByName(const scene::PresentationScene& scene, EntityRef entity,
+                                                       uint32_t trackIndex, StringView animName, bool loop,
+                                                       float mixDurationOverride = -1.0f) noexcept;
+    [[nodiscard]] Result<void> ApplyCompositeSkin(const scene::PresentationScene& scene, EntityRef entity,
+                                                  const spine_2d::SpineCompositeSkinSpec& spec) noexcept;
+    [[nodiscard]] Result<spine_2d::SpineCompositeSkinSpec> QueryActiveCompositeSkin(
+        const scene::PresentationScene& scene, EntityRef entity) const noexcept;
+    [[nodiscard]] const spine_2d::SpineAnimationEventQueue* AnimationEvents(const scene::PresentationScene& scene,
+                                                                            EntityRef entity) const noexcept;
+    [[nodiscard]] uint32_t DrainAnimationEvents(const scene::PresentationScene& scene, EntityRef entity,
+                                                Span<spine_2d::SpineAnimationEvent> outEvents) noexcept;
+    [[nodiscard]] Result<void> QueryBoneSocketTransform(const scene::PresentationScene& scene, EntityRef entity,
+                                                        StringView boneName,
+                                                        spine_2d::SpineBoneSocketTransform& outSocket) const noexcept;
     // A window can bind the actor in the same command batch as Play, before
     // the first visual Update publishes a pose. Drawing still needs Snapshot.
     [[nodiscard]] bool HasActor(EntityRef entity) const noexcept { return Find(entity) != nullptr; }

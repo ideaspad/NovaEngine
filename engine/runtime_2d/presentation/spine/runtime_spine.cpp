@@ -359,6 +359,93 @@ Result<Transform2D> RuntimeSpine::SocketAtCommand(const scene::PresentationScene
     return m_bridge.EvaluateInitialAttachment(actor->handle, key, node->worldMatrix, entity.local.Generation());
 }
 
+Result<void> RuntimeSpine::SetMixRuleTable(const scene::PresentationScene& scene, EntityRef entity,
+                                           const spine_2d::SpineMixRuleTable& table) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine mix rule host");
+    return m_bridge.SetMixRuleTable(actor->handle, table);
+}
+
+Result<void> RuntimeSpine::SetMixDuration(const scene::PresentationScene& scene, EntityRef entity, StringView fromAnim,
+                                          StringView toAnim, float durationSec) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine mix rule host");
+    return m_bridge.SetMixDuration(actor->handle, fromAnim, toAnim, durationSec);
+}
+
+Result<void> RuntimeSpine::SetDefaultMixDuration(const scene::PresentationScene& scene, EntityRef entity,
+                                                 float durationSec) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine mix rule host");
+    return m_bridge.SetDefaultMixDuration(actor->handle, durationSec);
+}
+
+Result<float> RuntimeSpine::QueryMixDuration(const scene::PresentationScene& scene, EntityRef entity,
+                                             StringView fromAnim, StringView toAnim) const noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine mix rule host");
+    return m_bridge.QueryMixDuration(actor->handle, fromAnim, toAnim);
+}
+
+Result<float> RuntimeSpine::QueryLastAppliedMixDuration(const scene::PresentationScene& scene, EntityRef entity,
+                                                        uint32_t trackIndex) const noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine mix rule host");
+    return m_bridge.QueryLastAppliedMixDuration(actor->handle, trackIndex);
+}
+
+Result<uint64_t> RuntimeSpine::PlayAnimationByName(const scene::PresentationScene& scene, EntityRef entity,
+                                                   uint32_t trackIndex, StringView animName, bool loop,
+                                                   float mixDurationOverride) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine play host");
+    return m_bridge.SetAnimationByName(actor->handle, trackIndex, animName, loop, mixDurationOverride);
+}
+
+Result<void> RuntimeSpine::ApplyCompositeSkin(const scene::PresentationScene& scene, EntityRef entity,
+                                              const spine_2d::SpineCompositeSkinSpec& spec) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine skin host");
+    return m_bridge.ApplyCompositeSkin(actor->handle, spec);
+}
+
+Result<spine_2d::SpineCompositeSkinSpec> RuntimeSpine::QueryActiveCompositeSkin(const scene::PresentationScene& scene,
+                                                                                EntityRef entity) const noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine skin host");
+    return m_bridge.QueryActiveCompositeSkin(actor->handle);
+}
+
+const spine_2d::SpineAnimationEventQueue* RuntimeSpine::AnimationEvents(const scene::PresentationScene& scene,
+                                                                        EntityRef entity) const noexcept {
+    const auto* actor = FindLive(scene, entity);
+    return actor ? m_bridge.AnimationEventQueue(actor->handle) : nullptr;
+}
+
+uint32_t RuntimeSpine::DrainAnimationEvents(const scene::PresentationScene& scene, EntityRef entity,
+                                            Span<spine_2d::SpineAnimationEvent> outEvents) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    return actor ? m_bridge.DrainAnimationEvents(actor->handle, outEvents) : 0u;
+}
+
+Result<void> RuntimeSpine::QueryBoneSocketTransform(const scene::PresentationScene& scene, EntityRef entity,
+                                                    StringView boneName,
+                                                    spine_2d::SpineBoneSocketTransform& outSocket) const noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine bone socket host");
+    const auto* node = scene.GetNode(entity);
+    return m_bridge.QueryBoneSocketTransform(actor->handle, boneName, outSocket, node->worldMatrix);
+}
+
 Result<void> RuntimeSpine::Advance(const scene::PresentationScene& scene, uint64_t sequence,
                                    float visualDeltaSeconds) noexcept {
     Error first{};
@@ -384,6 +471,9 @@ Result<void> RuntimeSpine::Advance(const scene::PresentationScene& scene, uint64
                 }
                 (void)m_bridge.DispatchPendingEvents(actor.handle, nullptr, nullptr);
             }
+        } else {
+            // Zero-step redraw tick or inactive node: clear per-step animation events (zero-step redraw invariance).
+            m_bridge.ClearAnimationEvents(actor.handle);
         }
         m_actors[kept++] = actor;
     }

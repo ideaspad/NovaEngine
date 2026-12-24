@@ -165,7 +165,7 @@ Result<void> SpineBridge2D::Initialize(AllocatorContext allocator,
             MakeSpineError(ErrorCode::OutOfMemory, StringView("failed to reserve SpineBridge2D pools"), 4));
     }
     for (uint32_t i = 0u; i < config.maxAssets; ++i) {
-        (void)m_assets.TryPushBack(AssetSlot{});
+        (void)m_assets.TryEmplaceBack();
     }
     for (uint32_t i = 0u; i < config.maxInstances; ++i) {
         if (!m_instances.TryEmplaceBack(allocator)) {
@@ -376,7 +376,7 @@ Result<void> SpineBridge2D::LoadAsset(const SpineAssetLoadRequest& request) noex
         return Result<void>::Failure(handleRes.GetError());
     }
 
-    *freeSlot = AssetSlot{};
+    freeSlot->Clear();
     freeSlot->occupied = true;
     freeSlot->current.assetGuid = request.assetGuid;
     freeSlot->current.assetVersion = request.assetVersion;
@@ -390,6 +390,8 @@ Result<void> SpineBridge2D::LoadAsset(const SpineAssetLoadRequest& request) noex
         freeSlot->current.pageTextureGuids[p] = entry.textureGuid;
         freeSlot->current.pageTextureHandles[p] = request.pageTextures[p];
     }
+    freeSlot->current.nameTable.PopulateFromSkeletonBytes(
+        parsed.skeletonBytes, parsed.header.format == nova::spine::Spn1Format::Json);
     ++m_diagnostics.activeAssetLeaseCount;
     m_diagnostics.activePageLeaseCount += parsed.pageCount;
     return Result<void>::Success();
@@ -486,6 +488,8 @@ Result<void> SpineBridge2D::ReloadAsset(const SpineAssetLoadRequest& request) no
         existing->current.pageTextureGuids[p] = entry.textureGuid;
         existing->current.pageTextureHandles[p] = request.pageTextures[p];
     }
+    existing->current.nameTable.PopulateFromSkeletonBytes(
+        parsed.skeletonBytes, parsed.header.format == nova::spine::Spn1Format::Json);
 
     m_diagnostics.activePageLeaseCount = m_diagnostics.activePageLeaseCount - oldPageCount + parsed.pageCount;
     if (oldCurrentHandleRefCount == 0u) {
@@ -519,7 +523,7 @@ Result<void> SpineBridge2D::UnloadAsset(uint64_t assetGuid) noexcept {
     m_privateRuntime->ReleaseAsset(slot->current.privateHandle);
     m_diagnostics.activeAssetLeaseCount -= 1u;
     m_diagnostics.activePageLeaseCount -= slot->current.pageCount;
-    *slot = AssetSlot{};
+    slot->Clear();
     return Result<void>::Success();
 }
 
@@ -597,11 +601,20 @@ Result<SpineInstanceHandle> SpineBridge2D::CreateInstance(const SpineInstanceCre
     slot.asyncInFlight = false;
     slot.inFlightRequestSeq = 0u;
     slot.activeSkinCount = 0u;
+    slot.activeCompositeSkin.Clear();
     slot.activeOverrideCount = 0u;
+    slot.hasCustomMixTable = false;
+    slot.mixRuleTable.Reset();
+    for (uint32_t t = 0u; t < kMaxTracksPerInstance; ++t) {
+        slot.trackLastAnimKey[t] = 0u;
+        slot.trackLastAnimName[t].Clear();
+        slot.trackLastAppliedMix[t] = 0.0f;
+    }
     slot.boneAttachmentCount = 0u;
     slot.interleaveBindingCount = 0u;
     slot.publishedSnapshot.ClearData();
     slot.pendingEvents.Clear();
+    slot.stepEventQueue.Clear();
 
     ++asset->activeInstanceRefCount;
     ++asset->currentHandleRefCount;
@@ -666,7 +679,7 @@ Result<void> SpineBridge2D::DestroyInstance(SpineInstanceHandle handle) noexcept
 
     slot->alive = false;
     slot->generation = (slot->generation == UINT32_MAX) ? 1u : (slot->generation + 1u);
-    slot->boundAsset = {};
+    slot->boundAsset.Clear();
     slot->privateInstance = {};
     slot->paused = false;
     slot->timeScale = 1.0f;
@@ -678,11 +691,20 @@ Result<void> SpineBridge2D::DestroyInstance(SpineInstanceHandle handle) noexcept
     slot->asyncInFlight = false;
     slot->inFlightRequestSeq = 0u;
     slot->activeSkinCount = 0u;
+    slot->activeCompositeSkin.Clear();
     slot->activeOverrideCount = 0u;
+    slot->hasCustomMixTable = false;
+    slot->mixRuleTable.Reset();
+    for (uint32_t t = 0u; t < kMaxTracksPerInstance; ++t) {
+        slot->trackLastAnimKey[t] = 0u;
+        slot->trackLastAnimName[t].Clear();
+        slot->trackLastAppliedMix[t] = 0.0f;
+    }
     slot->boneAttachmentCount = 0u;
     slot->interleaveBindingCount = 0u;
     slot->publishedSnapshot.ClearData();
     slot->pendingEvents.Clear();
+    slot->stepEventQueue.Clear();
     return Result<void>::Success();
 }
 
@@ -733,6 +755,88 @@ Result<void> SpineBridge2D::AppendBackendEvents(const InstanceSlot& inst,
     return Result<void>::Success();
 }
 
+void SpineBridge2D::PopulateStepEventQueue(InstanceSlot& inst,
+                                           uint64_t advanceSeq,
+                                           Span<const nova::spine::SpineTrackEvent> rawEvents) const noexcept {
+    for (size_t i = 0u; i < rawEvents.Size(); ++i) {
+        const nova::spine::SpineTrackEvent& src = rawEvents[i];
+        if (src.kind != nova::spine::SpineTrackEventKind::UserEvent) {
+            continue;
+        }
+        SpineEventRecord rec{};
+        CopyEventText(src, rec);
+        SpineAnimationEvent ev{};
+        ev.name = rec.eventName;
+        ev.nameTruncated = rec.eventNameTruncated;
+        ev.stringValue = rec.stringValue;
+        ev.stringTruncated = rec.stringValueTruncated;
+        if (m_capabilities.runtimeMode == SpineRuntimeMode::MockPrivateBridge && ev.name.View().IsEmpty() &&
+            !ev.nameTruncated && !ev.stringValue.View().IsEmpty()) {
+            ev.name = ev.stringValue;
+        }
+        ev.intValue = src.intValue;
+        ev.floatValue = src.floatValue;
+        ev.trackIndex = src.trackIndex;
+        ev.timeSec = src.localTime;
+        ev.loopIndex = src.loopIndex;
+        ev.sourceOrder = src.sourceOrder;
+        ev.playbackId = src.playId;
+        ev.advanceSeq = advanceSeq;
+        (void)inst.stepEventQueue.Push(ev);
+    }
+}
+
+void SpineBridge2D::PopulateStepEventQueueFromRecords(InstanceSlot& inst,
+                                                      uint64_t advanceSeq,
+                                                      Span<const SpineEventRecord> records) const noexcept {
+    for (size_t i = 0u; i < records.Size(); ++i) {
+        const SpineEventRecord& src = records[i];
+        if (src.kind != SpineEventKind::UserEvent) {
+            continue;
+        }
+        SpineAnimationEvent ev{};
+        ev.name = src.eventName;
+        ev.nameTruncated = src.eventNameTruncated;
+        ev.stringValue = src.stringValue;
+        ev.stringTruncated = src.stringValueTruncated;
+        if (m_capabilities.runtimeMode == SpineRuntimeMode::MockPrivateBridge && ev.name.View().IsEmpty() &&
+            !ev.nameTruncated && !ev.stringValue.View().IsEmpty()) {
+            ev.name = ev.stringValue;
+        }
+        ev.intValue = src.intValue;
+        ev.floatValue = src.floatValue;
+        ev.trackIndex = src.trackIndex;
+        ev.timeSec = src.localTime;
+        ev.loopIndex = src.loopIndex;
+        ev.sourceOrder = src.sourceOrder;
+        ev.playbackId = src.playbackId;
+        ev.advanceSeq = advanceSeq;
+        (void)inst.stepEventQueue.Push(ev);
+    }
+}
+
+float SpineBridge2D::ResolveEffectiveMixDuration(const InstanceSlot& slot,
+                                                 uint32_t trackIndex,
+                                                 uint32_t toAnimKey,
+                                                 StringView toAnimName,
+                                                 float mixDurationOverride) const noexcept {
+    if (mixDurationOverride >= 0.0f) {
+        return mixDurationOverride == 0.0f ? 0.0f : mixDurationOverride;
+    }
+    if (!slot.hasCustomMixTable || trackIndex >= kMaxTracksPerInstance) {
+        return mixDurationOverride;
+    }
+    StringView fromName = slot.trackLastAnimName[trackIndex].View();
+    if (fromName.IsEmpty() && slot.trackLastAnimKey[trackIndex] != 0u) {
+        fromName = slot.boundAsset.nameTable.FindAnimationName(slot.trackLastAnimKey[trackIndex]);
+    }
+    StringView resolvedToName = toAnimName;
+    if (resolvedToName.IsEmpty() && toAnimKey != 0u) {
+        resolvedToName = slot.boundAsset.nameTable.FindAnimationName(toAnimKey);
+    }
+    return slot.mixRuleTable.QueryMixDuration(fromName, resolvedToName);
+}
+
 Result<uint64_t> SpineBridge2D::SetAnimation(SpineInstanceHandle handle,
                                              uint32_t trackIndex,
                                              uint32_t animationKey,
@@ -752,6 +856,9 @@ Result<uint64_t> SpineBridge2D::SetAnimation(SpineInstanceHandle handle,
             MakeSpineError(ErrorCode::InvalidArgument, StringView("non-finite mixDuration"), 3));
     }
 
+    const float effectiveMix =
+        ResolveEffectiveMixDuration(*slot, trackIndex, animationKey, StringView{}, mixDurationOverride);
+
     // Re-entrancy boundary (spine.md §3.2): writes during event callbacks queue to next turn!
     if (m_dispatchingCallbacks) {
         const uint64_t reservedId = m_nextPlayId++;
@@ -761,7 +868,7 @@ Result<uint64_t> SpineBridge2D::SetAnimation(SpineInstanceHandle handle,
         cmd.trackIndex = trackIndex;
         cmd.animationKey = animationKey;
         cmd.loop = loop;
-        cmd.mixDuration = mixDurationOverride;
+        cmd.mixDuration = effectiveMix;
         cmd.preallocatedPlayId = reservedId;
         if (!m_nextTurnCommands.TryPushBack(cmd)) {
             return Result<uint64_t>::Failure(
@@ -776,7 +883,7 @@ Result<uint64_t> SpineBridge2D::SetAnimation(SpineInstanceHandle handle,
     cmd.loop = loop;
     cmd.isQueue = false;
     cmd.isEmptyFade = false;
-    cmd.mixDurationSeconds = mixDurationOverride;
+    cmd.mixDurationSeconds = effectiveMix;
 
     uint32_t immCount = 0u;
     if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
@@ -786,6 +893,9 @@ Result<uint64_t> SpineBridge2D::SetAnimation(SpineInstanceHandle handle,
     if (res.IsErr()) {
         return res;
     }
+    slot->trackLastAnimKey[trackIndex] = animationKey;
+    slot->trackLastAnimName[trackIndex].Assign(slot->boundAsset.nameTable.FindAnimationName(animationKey));
+    slot->trackLastAppliedMix[trackIndex] = (effectiveMix >= 0.0f) ? effectiveMix : 0.0f;
     const Result<void> evRes = AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
     if (evRes.IsErr()) {
@@ -814,6 +924,9 @@ Result<uint64_t> SpineBridge2D::AddAnimation(SpineInstanceHandle handle,
             MakeSpineError(ErrorCode::InvalidArgument, StringView("non-finite delay or mixDuration"), 3));
     }
 
+    const float effectiveMix =
+        ResolveEffectiveMixDuration(*slot, trackIndex, animationKey, StringView{}, mixDurationOverride);
+
     if (m_dispatchingCallbacks) {
         const uint64_t reservedId = m_nextPlayId++;
         DeferredCommand cmd{};
@@ -823,7 +936,7 @@ Result<uint64_t> SpineBridge2D::AddAnimation(SpineInstanceHandle handle,
         cmd.animationKey = animationKey;
         cmd.loop = loop;
         cmd.delaySeconds = delaySeconds;
-        cmd.mixDuration = mixDurationOverride;
+        cmd.mixDuration = effectiveMix;
         cmd.preallocatedPlayId = reservedId;
         if (!m_nextTurnCommands.TryPushBack(cmd)) {
             return Result<uint64_t>::Failure(
@@ -839,7 +952,7 @@ Result<uint64_t> SpineBridge2D::AddAnimation(SpineInstanceHandle handle,
     cmd.isQueue = true;
     cmd.isEmptyFade = false;
     cmd.delaySeconds = delaySeconds;
-    cmd.mixDurationSeconds = mixDurationOverride;
+    cmd.mixDurationSeconds = effectiveMix;
 
     uint32_t immCount = 0u;
     if (!slot->hasPublishedSnapshot) slot->publishedSnapshot.bonePoses.Clear();
@@ -849,6 +962,9 @@ Result<uint64_t> SpineBridge2D::AddAnimation(SpineInstanceHandle handle,
     if (res.IsErr()) {
         return res;
     }
+    slot->trackLastAnimKey[trackIndex] = animationKey;
+    slot->trackLastAnimName[trackIndex].Assign(slot->boundAsset.nameTable.FindAnimationName(animationKey));
+    slot->trackLastAppliedMix[trackIndex] = (effectiveMix >= 0.0f) ? effectiveMix : 0.0f;
     const Result<void> evRes = AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
     if (evRes.IsErr()) {
@@ -901,6 +1017,9 @@ Result<uint64_t> SpineBridge2D::SetEmptyAnimation(SpineInstanceHandle handle,
     if (res.IsErr()) {
         return res;
     }
+    slot->trackLastAnimKey[trackIndex] = 0u;
+    slot->trackLastAnimName[trackIndex].Clear();
+    slot->trackLastAppliedMix[trackIndex] = mixDuration;
     const Result<void> evRes = AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
     if (evRes.IsErr()) {
@@ -936,6 +1055,9 @@ Result<void> SpineBridge2D::ClearTrack(SpineInstanceHandle handle, uint32_t trac
     if (res.IsErr()) {
         return res;
     }
+    slot->trackLastAnimKey[trackIndex] = 0u;
+    slot->trackLastAnimName[trackIndex].Clear();
+    slot->trackLastAppliedMix[trackIndex] = 0.0f;
     return AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
 }
@@ -964,6 +1086,9 @@ Result<void> SpineBridge2D::ClearTracks(SpineInstanceHandle handle) noexcept {
         if (res.IsErr()) {
             return res;
         }
+        slot->trackLastAnimKey[t] = 0u;
+        slot->trackLastAnimName[t].Clear();
+        slot->trackLastAppliedMix[t] = 0.0f;
         const Result<void> evRes = AppendBackendEvents(
             *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
         if (evRes.IsErr()) {
@@ -988,10 +1113,146 @@ Result<void> SpineBridge2D::FullReset(SpineInstanceHandle handle) noexcept {
         return res;
     }
     slot->activeSkinCount = 0u;
+    slot->activeCompositeSkin.Clear();
     slot->activeOverrideCount = 0u;
+    slot->hasCustomMixTable = false;
+    slot->mixRuleTable.Reset();
+    for (uint32_t t = 0u; t < kMaxTracksPerInstance; ++t) {
+        slot->trackLastAnimKey[t] = 0u;
+        slot->trackLastAnimName[t].Clear();
+        slot->trackLastAppliedMix[t] = 0.0f;
+    }
     slot->isolatedAfterError = false;
     slot->pendingEvents.Clear();
+    slot->stepEventQueue.Clear();
     return Result<void>::Success();
+}
+
+Result<void> SpineBridge2D::SetMixRuleTable(SpineInstanceHandle handle, const SpineMixRuleTable& table) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    slot->mixRuleTable = table;
+    slot->hasCustomMixTable = true;
+    return Result<void>::Success();
+}
+
+Result<void> SpineBridge2D::SetMixDuration(SpineInstanceHandle handle,
+                                           StringView fromAnim,
+                                           StringView toAnim,
+                                           float durationSec) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    const Result<void> res = slot->mixRuleTable.SetMixDuration(fromAnim, toAnim, durationSec);
+    if (res.IsOk()) {
+        slot->hasCustomMixTable = true;
+    }
+    return res;
+}
+
+Result<void> SpineBridge2D::SetDefaultMixDuration(SpineInstanceHandle handle, float durationSec) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    const Result<void> res = slot->mixRuleTable.SetDefaultMixDuration(durationSec);
+    if (res.IsOk()) {
+        slot->hasCustomMixTable = true;
+    }
+    return res;
+}
+
+Result<float> SpineBridge2D::QueryMixDuration(SpineInstanceHandle handle,
+                                              StringView fromAnim,
+                                              StringView toAnim) const noexcept {
+    const InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<float>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    return Result<float>::Success(slot->mixRuleTable.QueryMixDuration(fromAnim, toAnim));
+}
+
+Result<float> SpineBridge2D::QueryLastAppliedMixDuration(SpineInstanceHandle handle,
+                                                         uint32_t trackIndex) const noexcept {
+    const InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<float>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    if (trackIndex >= kMaxTracksPerInstance) {
+        return Result<float>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("trackIndex out of range"), 2));
+    }
+    return Result<float>::Success(slot->trackLastAppliedMix[trackIndex]);
+}
+
+Result<uint64_t> SpineBridge2D::SetAnimationByName(SpineInstanceHandle handle,
+                                                   uint32_t trackIndex,
+                                                   StringView animationName,
+                                                   bool loop,
+                                                   float mixDurationOverride) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    if (animationName.IsEmpty() || animationName.Size() >= kMaxEventTextBytes) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid animation name"), 2));
+    }
+    if (!IsFiniteFloat(mixDurationOverride)) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("non-finite mixDuration"), 3));
+    }
+    const uint32_t animKey = slot->boundAsset.nameTable.FindAnimationKey(animationName);
+    if (animKey == 0u) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::NotFound, StringView("unknown or ambiguous Spine animation name"), 4));
+    }
+    const float effectiveMix =
+        ResolveEffectiveMixDuration(*slot, trackIndex, animKey, animationName, mixDurationOverride);
+    const Result<uint64_t> res = SetAnimation(handle, trackIndex, animKey, loop, effectiveMix);
+    if (res.IsOk() && !m_dispatchingCallbacks && trackIndex < kMaxTracksPerInstance) {
+        slot->trackLastAnimName[trackIndex].Assign(animationName);
+    }
+    return res;
+}
+
+Result<uint64_t> SpineBridge2D::AddAnimationByName(SpineInstanceHandle handle,
+                                                   uint32_t trackIndex,
+                                                   StringView animationName,
+                                                   bool loop,
+                                                   float delaySeconds,
+                                                   float mixDurationOverride) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    if (animationName.IsEmpty() || animationName.Size() >= kMaxEventTextBytes) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid animation name"), 2));
+    }
+    if (!IsFiniteFloat(delaySeconds) || !IsFiniteFloat(mixDurationOverride)) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("non-finite delay or mixDuration"), 3));
+    }
+    const uint32_t animKey = slot->boundAsset.nameTable.FindAnimationKey(animationName);
+    if (animKey == 0u) {
+        return Result<uint64_t>::Failure(
+            MakeSpineError(ErrorCode::NotFound, StringView("unknown or ambiguous Spine animation name"), 4));
+    }
+    const float effectiveMix =
+        ResolveEffectiveMixDuration(*slot, trackIndex, animKey, animationName, mixDurationOverride);
+    const Result<uint64_t> res = AddAnimation(handle, trackIndex, animKey, loop, delaySeconds, effectiveMix);
+    if (res.IsOk() && !m_dispatchingCallbacks && trackIndex < kMaxTracksPerInstance) {
+        slot->trackLastAnimName[trackIndex].Assign(animationName);
+    }
+    return res;
 }
 
 Result<void> SpineBridge2D::SetPaused(SpineInstanceHandle handle, bool paused) noexcept {
@@ -1111,8 +1372,13 @@ Result<void> SpineBridge2D::ApplyOutfit(SpineInstanceHandle handle,
     }
 
     slot->activeSkinCount = static_cast<uint32_t>(skinKeys.Size());
+    slot->activeCompositeSkin.Clear();
     for (uint32_t i = 0u; i < slot->activeSkinCount; ++i) {
         slot->activeSkins[i] = skinKeys[i];
+        const StringView resolvedName = slot->boundAsset.nameTable.FindSkinName(skinKeys[i]);
+        if (!resolvedName.IsEmpty()) {
+            (void)slot->activeCompositeSkin.AddLayer(resolvedName);
+        }
     }
     slot->activeOverrideCount = static_cast<uint32_t>(overrides.Size());
     for (uint32_t i = 0u; i < slot->activeOverrideCount; ++i) {
@@ -1120,6 +1386,86 @@ Result<void> SpineBridge2D::ApplyOutfit(SpineInstanceHandle handle,
     }
     ++slot->skinVersion;
     return Result<void>::Success();
+}
+
+Result<void> SpineBridge2D::ApplyCompositeSkin(SpineInstanceHandle handle,
+                                               const SpineCompositeSkinSpec& spec) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    if (spec.layerCount == 0u) {
+        return Result<void>::Failure(MakeSpineError(
+            ErrorCode::InvalidArgument, StringView("composite skin spec requires at least one layer"), 2));
+    }
+    if (spec.layerCount > kMaxCompositeSkinLayers) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::OutOfCapacity, StringView("composite skin layer count exceeds limit"), 3));
+    }
+
+    // Phase 1: pre-validate ALL layer names before touching P03 or any active skin state!
+    FixedArray<nova::spine::SpineSkinLayerEntry, kMaxCompositeSkinLayers> skinEntries{};
+    for (uint32_t i = 0u; i < spec.layerCount; ++i) {
+        const StringView name = spec.layers[i].View();
+        if (name.IsEmpty() || name.Size() >= kMaxEventTextBytes) {
+            return Result<void>::Failure(
+                MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid skin layer name in composite spec"), i));
+        }
+        const uint32_t key = slot->boundAsset.nameTable.FindSkinKey(name);
+        if (key == 0u) {
+            return Result<void>::Failure(
+                MakeSpineError(ErrorCode::NotFound, StringView("missing or ambiguous skin layer in composite spec"), i));
+        }
+        skinEntries[i] = nova::spine::SpineSkinLayerEntry{key};
+    }
+
+    // Save previous skins so any backend failure rolls back atomically leaving active skin intact.
+    FixedArray<nova::spine::SpineSkinLayerEntry, kMaxSkinsInCombination> prevSkinEntries{};
+    for (uint32_t i = 0u; i < slot->activeSkinCount; ++i) {
+        prevSkinEntries[i] = nova::spine::SpineSkinLayerEntry{slot->activeSkins[i]};
+    }
+
+    const Result<void> skinRes = m_privateRuntime->SetSkinCombination(
+        slot->privateInstance, Span<const nova::spine::SpineSkinLayerEntry>(skinEntries.Data(), spec.layerCount));
+    if (skinRes.IsErr()) {
+        return skinRes;
+    }
+
+    // Re-apply active slot overrides; roll back to previous skin combination atomically if any fails.
+    for (uint32_t i = 0u; i < slot->activeOverrideCount; ++i) {
+        const Result<void> ovRes =
+            m_privateRuntime->ApplyAttachmentOverride(slot->privateInstance, slot->activeOverrides[i]);
+        if (ovRes.IsErr()) {
+            (void)m_privateRuntime->SetSkinCombination(
+                slot->privateInstance,
+                Span<const nova::spine::SpineSkinLayerEntry>(prevSkinEntries.Data(), slot->activeSkinCount));
+            for (uint32_t j = 0u; j < slot->activeOverrideCount; ++j) {
+                (void)m_privateRuntime->ApplyAttachmentOverride(slot->privateInstance, slot->activeOverrides[j]);
+            }
+            return ovRes;
+        }
+    }
+
+    if (!slot->hasPublishedSnapshot) {
+        slot->publishedSnapshot.bonePoses.Clear();
+    }
+    slot->activeSkinCount = spec.layerCount;
+    for (uint32_t i = 0u; i < spec.layerCount; ++i) {
+        slot->activeSkins[i] = skinEntries[i].skinKey;
+    }
+    slot->activeCompositeSkin = spec;
+    ++slot->skinVersion;
+    return Result<void>::Success();
+}
+
+Result<SpineCompositeSkinSpec> SpineBridge2D::QueryActiveCompositeSkin(SpineInstanceHandle handle) const noexcept {
+    const InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<SpineCompositeSkinSpec>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    return Result<SpineCompositeSkinSpec>::Success(slot->activeCompositeSkin);
 }
 
 Result<void> SpineBridge2D::SetSlotAttachmentOverride(SpineInstanceHandle handle,
@@ -1322,6 +1668,58 @@ Result<Transform2D> SpineBridge2D::EvaluateInitialAttachment(SpineInstanceHandle
                                                           const Transform2D& hostToTarget,
                                                           uint32_t currentHostGeneration) noexcept {
     return ResolveAttachment(handle, bindingId, hostToTarget, currentHostGeneration, true);
+}
+
+Result<void> SpineBridge2D::QueryBoneSocketTransform(SpineInstanceHandle handle,
+                                                     StringView boneName,
+                                                     SpineBoneSocketTransform& outSocket,
+                                                     const Transform2D& hostToTarget) const noexcept {
+    const InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    if (boneName.IsEmpty() || boneName.Size() >= kMaxEventTextBytes) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid bone socket name"), 2));
+    }
+    if (!IsTransformFinite(hostToTarget)) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("non-finite hostToTarget in bone socket query"), 3));
+    }
+    if (!slot->boundAsset.privateHandle.IsValid()) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::MissingDependency, StringView("Spine asset missing"), 4));
+    }
+    if (!slot->hasPublishedSnapshot || !slot->publishedSnapshot.valid) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidState, StringView("instance has no published pose snapshot"), 5));
+    }
+
+    const uint32_t boneKey = slot->boundAsset.nameTable.FindBoneKey(boneName);
+    if (boneKey == 0u) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::NotFound, StringView("unknown or ambiguous bone socket name"), 6));
+    }
+
+    const SpineBonePose* foundBone = nullptr;
+    for (size_t i = 0u; i < slot->publishedSnapshot.bonePoses.Size(); ++i) {
+        if (slot->publishedSnapshot.bonePoses[i].boneKey == boneKey) {
+            if (foundBone != nullptr) {
+                return Result<void>::Failure(
+                    MakeSpineError(ErrorCode::NotFound, StringView("ambiguous bone key in published pose"), boneKey));
+            }
+            foundBone = &slot->publishedSnapshot.bonePoses[i];
+        }
+    }
+    if (foundBone == nullptr) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::NotFound, StringView("bone socket not found in published pose"), boneKey));
+    }
+
+    return DecomposeBoneSocketTransform(hostToTarget, slot->boundAsset.coordMapping.ToTransform2D(),
+                                        foundBone->skeletonTransform, slot->boundAsset.coordMapping.flipYToDown,
+                                        foundBone->active, outSocket);
 }
 
 nova::spine::SpineEvaluationBuffers SpineBridge2D::ScratchBuffers(uint32_t effectiveEventCap) noexcept {
@@ -1568,6 +1966,11 @@ Result<void> SpineBridge2D::FlushDeferredCommandsForInstance(InstanceSlot& slot)
                         m_privateRuntime->SubmitTrackCommand(slot.privateInstance, tc, evSpan, immCount);
                     if (r.IsErr()) {
                         res = Result<void>::Failure(r.GetError());
+                    } else if (cmd.trackIndex < kMaxTracksPerInstance) {
+                        slot.trackLastAnimKey[cmd.trackIndex] = cmd.animationKey;
+                        slot.trackLastAnimName[cmd.trackIndex].Assign(
+                            slot.boundAsset.nameTable.FindAnimationName(cmd.animationKey));
+                        slot.trackLastAppliedMix[cmd.trackIndex] = (cmd.mixDuration >= 0.0f) ? cmd.mixDuration : 0.0f;
                     }
                     break;
                 }
@@ -1584,6 +1987,11 @@ Result<void> SpineBridge2D::FlushDeferredCommandsForInstance(InstanceSlot& slot)
                         m_privateRuntime->SubmitTrackCommand(slot.privateInstance, tc, evSpan, immCount);
                     if (r.IsErr()) {
                         res = Result<void>::Failure(r.GetError());
+                    } else if (cmd.trackIndex < kMaxTracksPerInstance) {
+                        slot.trackLastAnimKey[cmd.trackIndex] = cmd.animationKey;
+                        slot.trackLastAnimName[cmd.trackIndex].Assign(
+                            slot.boundAsset.nameTable.FindAnimationName(cmd.animationKey));
+                        slot.trackLastAppliedMix[cmd.trackIndex] = (cmd.mixDuration >= 0.0f) ? cmd.mixDuration : 0.0f;
                     }
                     break;
                 }
@@ -1596,11 +2004,20 @@ Result<void> SpineBridge2D::FlushDeferredCommandsForInstance(InstanceSlot& slot)
                         m_privateRuntime->SubmitTrackCommand(slot.privateInstance, tc, evSpan, immCount);
                     if (r.IsErr()) {
                         res = Result<void>::Failure(r.GetError());
+                    } else if (cmd.trackIndex < kMaxTracksPerInstance) {
+                        slot.trackLastAnimKey[cmd.trackIndex] = 0u;
+                        slot.trackLastAnimName[cmd.trackIndex].Clear();
+                        slot.trackLastAppliedMix[cmd.trackIndex] = cmd.mixDuration;
                     }
                     break;
                 }
                 case DeferredCmdKind::ClearTrack:
                     res = m_privateRuntime->ClearTrack(slot.privateInstance, cmd.trackIndex, evSpan, immCount);
+                    if (res.IsOk() && cmd.trackIndex < kMaxTracksPerInstance) {
+                        slot.trackLastAnimKey[cmd.trackIndex] = 0u;
+                        slot.trackLastAnimName[cmd.trackIndex].Clear();
+                        slot.trackLastAppliedMix[cmd.trackIndex] = 0.0f;
+                    }
                     break;
                 case DeferredCmdKind::ClearTracks:
                     for (uint32_t t = 0u; t < kMaxTracksPerInstance; ++t) {
@@ -1610,6 +2027,9 @@ Result<void> SpineBridge2D::FlushDeferredCommandsForInstance(InstanceSlot& slot)
                             res = tr;
                             break;
                         }
+                        slot.trackLastAnimKey[t] = 0u;
+                        slot.trackLastAnimName[t].Clear();
+                        slot.trackLastAppliedMix[t] = 0.0f;
                         if (c > 0u) {
                             (void)AppendBackendEvents(
                                 slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), c),
@@ -1850,11 +2270,18 @@ Result<void> SpineBridge2D::AdvanceInstance(SpineInstanceHandle handle,
 
     // Preserve any immediate events queued before AdvanceInstance (e.g., Interrupt/Start from SetAnimation),
     // then append step events in exact order.
+    const bool wasPublished = slot->hasPublishedSnapshot;
     const Result<void> evRes = AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), out.eventCount), slot->pendingEvents);
     if (evRes.IsErr()) {
         slot->isolatedAfterError = true;
         return evRes;
+    }
+
+    slot->stepEventQueue.Clear();
+    if (effectiveDelta > 0.0f || !wasPublished) {
+        PopulateStepEventQueue(*slot, advanceSeq,
+                               Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), out.eventCount));
     }
 
     slot->publishedSnapshot = std::move(candidateSnapshot);
@@ -1884,7 +2311,8 @@ Result<void> SpineBridge2D::AdvanceInstanceFromTimeObservation(
             MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
     }
     if (obs.isRedrawOnly) {
-        // Pure redraw never re-evaluates pose or emits events (time-events.md §2, V11, V15).
+        // Pure redraw never re-evaluates pose or emits duplicate events (time-events.md §2, V11, V15).
+        slot->stepEventQueue.Clear();
         return Result<void>::Success();
     }
     int64_t domainUnits = 0;
@@ -1947,6 +2375,30 @@ Span<const SpineEventRecord> SpineBridge2D::PendingEvents(SpineInstanceHandle ha
         return Span<const SpineEventRecord>{};
     }
     return slot->pendingEvents.AsSpan();
+}
+
+const SpineAnimationEventQueue* SpineBridge2D::AnimationEventQueue(SpineInstanceHandle handle) const noexcept {
+    const InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return nullptr;
+    }
+    return &slot->stepEventQueue;
+}
+
+uint32_t SpineBridge2D::DrainAnimationEvents(SpineInstanceHandle handle,
+                                             Span<SpineAnimationEvent> outEvents) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return 0u;
+    }
+    return slot->stepEventQueue.Drain(outEvents);
+}
+
+void SpineBridge2D::ClearAnimationEvents(SpineInstanceHandle handle) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot != nullptr) {
+        slot->stepEventQueue.Clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,6 +2767,8 @@ Result<bool> SpineBridge2D::CommitAsyncEvalResult(SpineAsyncEvalResult&& result)
     published.valid = true;
 
     slot->publishedSnapshot = std::move(published);
+    slot->stepEventQueue.Clear();
+    PopulateStepEventQueueFromRecords(*slot, result.advanceSeq, result.events.AsSpan());
     for (size_t i = 0u; i < result.events.Size(); ++i) {
         (void)slot->pendingEvents.TryPushBack(result.events[i]);
     }
