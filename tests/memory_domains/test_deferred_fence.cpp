@@ -1,5 +1,7 @@
 #include "test_harness.hpp"
 
+#include "accounting/host_memory_trim.hpp"
+#include "accounting/memory_residency.hpp"
 #include "memory/ownership.hpp"
 #include "memory_pressure.hpp"
 #include "resources/deferred_deletion.hpp"
@@ -225,6 +227,41 @@ void SnapshotReaderDeferredReleaseTiming(TestContext& context) noexcept {
         SharedCount saturated(UINT32_MAX);
         NOVA_MCHECK(context, !saturated.TryRetain() && saturated.Count() == UINT32_MAX);
         NOVA_MCHECK(context, saturated.TryRelease() == RefReleaseResult::NotLast && saturated.Count() == UINT32_MAX - 1u);
+
+        // R7 ownership hardening: same-control Shared move-assignment and misaligned allocator rejection
+        {
+            Shared<TrackedElement> s1 = MakeShared<TrackedElement>(snapAlloc.Context(), 555);
+            Shared<TrackedElement> s2 = s1;
+            NOVA_MCHECK(context, s1.IsValid() && s1.UseCount() == 2 && s2.UseCount() == 2);
+            s1 = std::move(s2);
+            NOVA_MCHECK(context, s1.IsValid() && s1->value == 555 && s1.UseCount() == 1 && !s2.IsValid());
+        }
+        {
+            struct alignas(64) OverAlignedOwnerObj {
+                uint64_t v = 0;
+                uint64_t pad[7]{};
+                explicit OverAlignedOwnerObj(uint64_t in) noexcept : v(in) {}
+            };
+            struct MisalignedOwnerParent final : public IAllocator {
+                uint64_t id = NextAllocatorInstanceId();
+                HeapAllocator backing;
+                uint64_t InstanceId() const noexcept override { return id; }
+                void* Allocate(size_t bytes, size_t alignment) noexcept override {
+                    const size_t align = alignment > 16u ? alignment : 16u;
+                    void* p = backing.Allocate(bytes + 16u, align);
+                    return p != nullptr ? static_cast<unsigned char*>(p) + 1u : nullptr;
+                }
+                bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+                    const size_t align = alignment > 16u ? alignment : 16u;
+                    return ptr != nullptr &&
+                           backing.Deallocate(static_cast<unsigned char*>(ptr) - 1u, bytes + 16u, align);
+                }
+            };
+            MisalignedOwnerParent misalign;
+            Unique<OverAlignedOwnerObj> badU = MakeUnique<OverAlignedOwnerObj>(MakeAllocatorContext(misalign), UINT64_C(1));
+            Shared<OverAlignedOwnerObj> badS = MakeShared<OverAlignedOwnerObj>(MakeAllocatorContext(misalign), UINT64_C(2));
+            NOVA_MCHECK(context, !badU && !badS && misalign.backing.ActiveCount() == 0u);
+        }
     }
 
     NOVA_MCHECK(context, TrackedElement::live == 0);
@@ -361,6 +398,146 @@ void GpuDeviceFenceThreeFrameDeferredDeletion(TestContext& context) noexcept {
     NOVA_MCHECK(context, gpuAlloc.IsClean() && queueAlloc.IsClean());
     NOVA_MCHECK(context, accounting.Global().activeBytes == 0 && accounting.Global().reservedBytes == 0 &&
                              accounting.Global().pendingFreeBytes == 0);
+
+    // R7 diagnostics hardening: MemoryTagStats balance, PressureLevel enum safety,
+    // MemoryPressureHysteresis deadbands & anti-chatter, and MemoryPressureController bounds.
+    {
+        diag::MemoryTagStats badStats{};
+        badStats.allocatedBytesTotal = 1000u;
+        badStats.freedBytesTotal = 0u;
+        badStats.liveBytes = 1000u;
+        badStats.highWaterBytes = 500u;
+        NOVA_MCHECK(context, !badStats.IsBalanced());
+        badStats.highWaterBytes = 1000u;
+        NOVA_MCHECK(context, badStats.IsBalanced());
+
+        NOVA_MCHECK(context, diag::IsValidPressureLevel(diag::PressureLevel::Normal) &&
+                                 diag::IsValidPressureLevel(diag::PressureLevel::Soft) &&
+                                 diag::IsValidPressureLevel(diag::PressureLevel::Hard) &&
+                                 !diag::IsValidPressureLevel(static_cast<diag::PressureLevel>(99u)));
+        NOVA_MCHECK(context, strcmp(diag::PressureLevelName(static_cast<diag::PressureLevel>(99u)), "Unknown") == 0);
+
+        diag::MemoryPressureHysteresis hyst;
+        NOVA_MCHECK(context, !hyst.IsConfigured() && hyst.Update(10000u) == diag::PressureLevel::Normal &&
+                                 hyst.TransitionCount() == 0u);
+
+        const diag::MemoryPressureHysteresisConfig badConfigs[5] = {
+                {1000u, 0u, 2000u, 1600u},
+                {1000u, 1200u, 2000u, 1600u},
+                {1000u, 800u, 2000u, 2100u},
+                {2100u, 800u, 2000u, 1600u},
+                {1000u, 900u, 2000u, 850u},
+        };
+        for (const diag::MemoryPressureHysteresisConfig& bc : badConfigs) {
+            NOVA_MCHECK(context, !diag::IsValidPressureHysteresisConfig(bc));
+            NOVA_MCHECK(context, hyst.Configure(bc) == ErrorCode::InvalidArgument);
+            NOVA_MCHECK(context, diag::ClassifyPressureWithHysteresis(diag::PressureLevel::Hard, 5000u, bc) ==
+                                     diag::PressureLevel::Normal);
+        }
+        NOVA_MCHECK(context, !hyst.IsConfigured());
+
+        const diag::MemoryPressureHysteresisConfig goodHyst{1000u, 800u, 2000u, 1600u};
+        NOVA_MCHECK(context, hyst.Configure(goodHyst) == ErrorCode::Ok && hyst.IsConfigured());
+        // Rejected reconfigure preserves prior valid config.
+        NOVA_MCHECK(context, hyst.Configure(badConfigs[1]) == ErrorCode::InvalidArgument &&
+                                 hyst.Config().softEnterBytes == 1000u && hyst.Config().hardEnterBytes == 2000u);
+
+        // Hysteresis deadband & anti-chatter transitions
+        NOVA_MCHECK(context, hyst.Update(999u) == diag::PressureLevel::Normal && hyst.TransitionCount() == 0u);
+        NOVA_MCHECK(context, hyst.Update(1000u) == diag::PressureLevel::Soft && hyst.TransitionCount() == 1u);
+        NOVA_MCHECK(context, hyst.Update(950u) == diag::PressureLevel::Soft &&
+                                 hyst.Update(800u) == diag::PressureLevel::Soft &&
+                                 hyst.Update(1999u) == diag::PressureLevel::Soft && hyst.TransitionCount() == 1u);
+        NOVA_MCHECK(context, hyst.Update(799u) == diag::PressureLevel::Normal && hyst.TransitionCount() == 2u);
+        NOVA_MCHECK(context, hyst.Update(900u) == diag::PressureLevel::Normal && hyst.TransitionCount() == 2u);
+        NOVA_MCHECK(context, hyst.Update(2000u) == diag::PressureLevel::Hard && hyst.TransitionCount() == 3u);
+        NOVA_MCHECK(context, hyst.Update(1999u) == diag::PressureLevel::Hard &&
+                                 hyst.Update(1600u) == diag::PressureLevel::Hard && hyst.TransitionCount() == 3u);
+        NOVA_MCHECK(context, hyst.Update(1599u) == diag::PressureLevel::Soft && hyst.TransitionCount() == 4u);
+        NOVA_MCHECK(context, hyst.Update(2500u) == diag::PressureLevel::Hard && hyst.TransitionCount() == 5u &&
+                                 hyst.Update(500u) == diag::PressureLevel::Normal && hyst.TransitionCount() == 6u);
+        NOVA_MCHECK(context,
+                    diag::ClassifyPressureWithHysteresis(static_cast<diag::PressureLevel>(99u), 500u, goodHyst) ==
+                            diag::PressureLevel::Normal &&
+                        diag::ClassifyPressureWithHysteresis(static_cast<diag::PressureLevel>(99u), 1200u, goodHyst) ==
+                            diag::PressureLevel::Soft &&
+                        diag::ClassifyPressureWithHysteresis(static_cast<diag::PressureLevel>(99u), 2000u, goodHyst) ==
+                            diag::PressureLevel::Hard);
+
+        // Registry-coupled hysteresis tracks CPU live bytes (including pending fence) and ignores RHI_GPU_Est
+        diag::MemoryTagRegistry hystReg;
+        NOVA_MCHECK(context, hystReg.RecordAlloc(diag::MemoryTag::RHI_GPU_Est, 10000u) == ErrorCode::Ok);
+        hyst.Reset();
+        NOVA_MCHECK(context, hyst.Update(hystReg) == diag::PressureLevel::Normal && hyst.TransitionCount() == 0u);
+        NOVA_MCHECK(context, hystReg.RecordAlloc(diag::MemoryTag::RHI_CPU, 1200u) == ErrorCode::Ok);
+        NOVA_MCHECK(context, hystReg.MarkPendingFence(diag::MemoryTag::RHI_CPU, 1200u) == ErrorCode::Ok);
+        NOVA_MCHECK(context, hyst.Update(hystReg) == diag::PressureLevel::Soft && hyst.TransitionCount() == 1u);
+        NOVA_MCHECK(context, hystReg.OnFenceCompleted(diag::MemoryTag::RHI_CPU, 400u) == ErrorCode::Ok);
+        // 800B left >= softExit (800B) -> stays Soft!
+        NOVA_MCHECK(context, hyst.Update(hystReg) == diag::PressureLevel::Soft && hyst.TransitionCount() == 1u);
+        NOVA_MCHECK(context, hystReg.OnFenceCompleted(diag::MemoryTag::RHI_CPU, 1u) == ErrorCode::Ok);
+        // 799B < softExit -> drops to Normal!
+        NOVA_MCHECK(context, hyst.Update(hystReg) == diag::PressureLevel::Normal && hyst.TransitionCount() == 2u);
+        NOVA_MCHECK(context, hystReg.OnFenceCompleted(diag::MemoryTag::RHI_CPU, 799u) == ErrorCode::Ok);
+        NOVA_MCHECK(context, hystReg.RecordFree(diag::MemoryTag::RHI_GPU_Est, 10000u) == ErrorCode::Ok);
+        NOVA_MCHECK(context, hystReg.VerifyAllBalances());
+
+        // MemoryPressureController invalid config preservation & overflow admission rejection
+        diag::MemoryPressureController ctrl;
+        NOVA_MCHECK(context, ctrl.Configure(diag::MemoryBudgetConfig{0u, 1000u}) == ErrorCode::InvalidArgument);
+        NOVA_MCHECK(context, ctrl.Configure(diag::MemoryBudgetConfig{2000u, 1000u}) == ErrorCode::InvalidArgument);
+        NOVA_MCHECK(context, ctrl.Configure(diag::MemoryBudgetConfig{1000u, 2000u}) == ErrorCode::Ok);
+        NOVA_MCHECK(context, ctrl.Configure(diag::MemoryBudgetConfig{3000u, 1000u}) == ErrorCode::InvalidArgument &&
+                                 ctrl.Config().softThresholdBytes == 1000u && ctrl.Config().hardThresholdBytes == 2000u);
+        NOVA_MCHECK(context, !ctrl.CanAdmitNonCriticalAllocation(hystReg, UINT64_MAX));
+        NOVA_MCHECK(context, ctrl.RegisterCallback(diag::MemoryTag::Asset, 1, "NullFn", nullptr, nullptr) ==
+                                 ErrorCode::InvalidArgument);
+    }
+
+    // R5/R7 DeferredDeletionQueue per-category accounting, backpressure, ForceDrainOldest & leak formatter
+    {
+        rhi::DeferredDeletionQueue catQueue;
+        NOVA_MCHECK(context, catQueue.Initialize(queueAlloc.Context(), 4).IsOk());
+        NOVA_MCHECK(context,
+                    catQueue.Enqueue(1, rhi::ResourceKind::Buffer, 101, 101, rhi::SubmissionToken{5, 1}, 256).IsOk());
+        NOVA_MCHECK(context,
+                    catQueue.Enqueue(2, rhi::ResourceKind::Texture, 102, 102, rhi::SubmissionToken{6, 1}, 512).IsOk());
+        NOVA_MCHECK(context,
+                    catQueue.Enqueue(3, rhi::ResourceKind::Buffer, 103, 103, rhi::SubmissionToken{7, 1}, 128).IsOk());
+        NOVA_MCHECK(context, catQueue.PendingCount() == 3u && catQueue.PendingBytes() == 896u);
+        NOVA_MCHECK(context, catQueue.PendingCountForCategory(rhi::RhiResourceCategory::Buffer) == 2u &&
+                                 catQueue.PendingBytesForCategory(rhi::RhiResourceCategory::Buffer) == 384u);
+        NOVA_MCHECK(context, catQueue.PendingCountForCategory(rhi::RhiResourceCategory::Texture) == 1u &&
+                                 catQueue.PendingBytesForCategory(rhi::RhiResourceCategory::Texture) == 512u);
+        NOVA_MCHECK(context, catQueue.UtilizationPercent() == 75u && catQueue.IsBackpressured(75u) &&
+                                 !catQueue.IsBackpressured(76u));
+        NOVA_MCHECK(context,
+                    catQueue.Enqueue(4, rhi::ResourceKind::Sampler, 104, 104, rhi::SubmissionToken{8, 1}, 64).IsOk());
+        NOVA_MCHECK(context, catQueue.PeakDepth() == 4u);
+        NOVA_MCHECK(context,
+                    !catQueue.Enqueue(5, rhi::ResourceKind::Buffer, 105, 105, rhi::SubmissionToken{9, 1}, 32).IsOk());
+        NOVA_MCHECK(context, catQueue.EnqueueRejectCount() == 1u);
+        NOVA_MCHECK(context, catQueue.ForceDrainOldest(2, nullptr, nullptr) == 2u);
+        NOVA_MCHECK(context, catQueue.ForcedDrainCount() == 1u && catQueue.PendingCount() == 2u &&
+                                 catQueue.PendingBytes() == 192u);
+        NOVA_MCHECK(context, catQueue.ForceDrain(nullptr, nullptr) == 2u && catQueue.ForcedDrainCount() == 2u &&
+                                 catQueue.PendingCount() == 0u && catQueue.PendingBytes() == 0u);
+
+        rhi::RhiResourceLedgerSnapshot leakSnap{};
+        leakSnap.deviceEpoch = 3u;
+        leakSnap.totalLiveCount = 1u;
+        leakSnap.totalLiveBytes = 256u;
+        leakSnap.categories[static_cast<size_t>(rhi::RhiResourceCategory::Buffer)].liveCount = 1u;
+        leakSnap.categories[static_cast<size_t>(rhi::RhiResourceCategory::Buffer)].liveBytes = 256u;
+        char summaryBuf[256]{};
+        const size_t written = rhi::FormatResourceLeakSummary(leakSnap, summaryBuf, sizeof(summaryBuf));
+        NOVA_MCHECK(context, written > 0u && strstr(summaryBuf, "status=LEAK") != nullptr &&
+                                 strstr(summaryBuf, "Buffer(") != nullptr);
+        char tinyBuf[1]{'X'};
+        NOVA_MCHECK(context, rhi::FormatResourceLeakSummary(leakSnap, tinyBuf, 1u) == 0u && tinyBuf[0] == '\0');
+        catQueue.Reset();
+    }
+    NOVA_MCHECK(context, queueAlloc.IsClean());
     context.MixDigest(totalReserved);
 }
 
@@ -434,6 +611,147 @@ void CombinedReaderAndDeviceFenceDualGate(TestContext& context) noexcept {
         NOVA_MCHECK(context, reclaimer.FlushOwnerThread(kOwnerThread) == 1);
         NOVA_MCHECK(context, resB->physicallyFreed && resB->freeCount == 1 && resB->freedOnThreadId == kOwnerThread);
         NOVA_MCHECK(context, reclaimer.FlushOwnerThread(kOwnerThread) == 0);
+    }
+
+    // R7 HostMemoryTrimCoordinator hardening: unknown/invalid MemoryPoolTrimStatus,
+    // nested in-flight leases, mid-trim reentrancy rejection, RefusedHostReturn retry
+    // attribution onto MemoryDomainResidencyReport, and clean recovery.
+    {
+        class TrimProbePool final : public IReclaimableMemoryPool {
+        public:
+            TrimProbePool(const char* name, MemoryDomainId domain, uint64_t resident) noexcept
+                : m_name(name), m_domain(domain), m_resident(resident) {}
+
+            void SetMode(MemoryPoolTrimStatus status, uint64_t reportedRetries = 0u) noexcept {
+                m_mode = status;
+                m_reportedRetries = reportedRetries;
+            }
+            void SetReenter(HostMemoryTrimCoordinator* coord, IReclaimableMemoryPool* extraPool,
+                            TrimPoolHandle protectHandle) noexcept {
+                m_coord = coord;
+                m_extraPool = extraPool;
+                m_protectHandle = protectHandle;
+            }
+
+            [[nodiscard]] uint32_t TrimCalls() const noexcept { return m_trimCalls; }
+            [[nodiscard]] bool SawRegisterRejected() const noexcept { return m_registerRejected; }
+            [[nodiscard]] bool SawTrimRejected() const noexcept { return m_trimRejected; }
+
+            [[nodiscard]] const char* PoolName() const noexcept override { return m_name; }
+            [[nodiscard]] MemoryDomainId Domain() const noexcept override { return m_domain; }
+            [[nodiscard]] uint64_t ResidentBytes() const noexcept override { return m_resident; }
+            [[nodiscard]] uint64_t ReclaimableBytes() const noexcept override { return m_resident; }
+            [[nodiscard]] bool IsPinnedOrInFlight() const noexcept override { return false; }
+
+            [[nodiscard]] MemoryPoolTrimOutcome TrimBytes(uint64_t targetBytes) noexcept override {
+                ++m_trimCalls;
+                if (m_coord != nullptr) {
+                    if (m_extraPool != nullptr) {
+                        m_registerRejected = !m_coord->RegisterPool(m_extraPool, kTrimPriorityLow).IsValid();
+                    }
+                    const MemoryTrimResult nested = m_coord->TrimAllReclaimableMemory();
+                    m_trimRejected = (nested.reclaimedBytes == 0u && nested.failedPools == 1u);
+                    if (m_protectHandle.IsValid()) {
+                        (void)m_coord->BeginPoolInFlight(m_protectHandle);
+                    }
+                }
+                MemoryPoolTrimOutcome out{};
+                out.status = m_mode;
+                out.refusedHostReturnRetries = m_reportedRetries;
+                if (m_mode != MemoryPoolTrimStatus::Trimmed) {
+                    out.residentBytesAfter = m_resident;
+                    return out;
+                }
+                const uint64_t reclaimed = targetBytes < m_resident ? targetBytes : m_resident;
+                m_resident -= reclaimed;
+                out.reclaimedBytes = reclaimed;
+                out.residentBytesAfter = m_resident;
+                return out;
+            }
+
+        private:
+            const char* m_name = "";
+            MemoryDomainId m_domain = kInvalidMemoryDomain;
+            uint64_t m_resident = 0u;
+            uint32_t m_trimCalls = 0u;
+            MemoryPoolTrimStatus m_mode = MemoryPoolTrimStatus::Trimmed;
+            uint64_t m_reportedRetries = 0u;
+            HostMemoryTrimCoordinator* m_coord = nullptr;
+            IReclaimableMemoryPool* m_extraPool = nullptr;
+            TrimPoolHandle m_protectHandle{};
+            bool m_registerRejected = false;
+            bool m_trimRejected = false;
+        };
+
+        HeapAllocator reportStorage;
+        auto report = MakeUnique<MemoryDomainResidencyReport>(reportStorage.Context());
+        NOVA_MCHECK(context, static_cast<bool>(report));
+        if (report) {
+            const MemoryDomainId trimRoot = report->RegisterDomain("trim_root");
+            const MemoryDomainId domHigh = report->RegisterDomain("trim.high", trimRoot);
+            const MemoryDomainId domMid = report->RegisterDomain("trim.mid", trimRoot);
+            const MemoryDomainId domBad = report->RegisterDomain("trim.bad", trimRoot);
+            const MemoryDomainId domRefuse = report->RegisterDomain("trim.refuse", trimRoot);
+
+            HostMemoryTrimCoordinator coord;
+            coord.AttachResidencyReport(report.Get());
+
+            TrimProbePool highPool("high", domHigh, 4096u);
+            TrimProbePool midPool("mid", domMid, 4096u);
+            TrimProbePool badStatusPool("bad_status", domBad, 2048u);
+            TrimProbePool refusePool("refuse_host", domRefuse, 2048u);
+            TrimProbePool extraPool("extra", domHigh, 1024u);
+
+            badStatusPool.SetMode(static_cast<MemoryPoolTrimStatus>(99u));
+            refusePool.SetMode(MemoryPoolTrimStatus::RefusedHostReturn, 0u); // 0 retries must normalize to >= 1
+
+            const TrimPoolHandle hHigh = coord.RegisterPool(&highPool, kTrimPriorityHigh);
+            const TrimPoolHandle hMid = coord.RegisterPool(&midPool, kTrimPriorityNormal);
+            const TrimPoolHandle hBad = coord.RegisterPool(&badStatusPool, kTrimPriorityLow);
+            const TrimPoolHandle hRefuse = coord.RegisterPool(&refusePool, kTrimPriorityLow);
+            NOVA_MCHECK(context, hHigh.IsValid() && hMid.IsValid() && hBad.IsValid() && hRefuse.IsValid());
+            NOVA_MCHECK(context, !coord.RegisterPool(&highPool, kTrimPriorityHigh).IsValid()); // duplicate rejected
+
+            // Nested active in-flight leases block unregistration until every lease ends
+            NOVA_MCHECK(context, coord.BeginPoolInFlight(hMid) && coord.BeginPoolInFlight(hMid));
+            NOVA_MCHECK(context, coord.EndPoolInFlight(hMid) && coord.IsPoolPinnedOrInFlight(hMid));
+            NOVA_MCHECK(context, !coord.UnregisterPool(hMid));
+            NOVA_MCHECK(context, coord.EndPoolInFlight(hMid) && !coord.IsPoolPinnedOrInFlight(hMid));
+
+            // Zero-byte trim pass executes cleanly without invoking pools
+            const MemoryTrimResult zeroPass = coord.TrimReclaimableMemory(0u);
+            NOVA_MCHECK(context, zeroPass.reclaimedBytes == 0u && zeroPass.failedPools == 0u &&
+                                     zeroPass.remainingResidentBytes == 12288u && highPool.TrimCalls() == 0u);
+
+            // Mid-trim callback rejects reentrant RegisterPool & TrimAllReclaimableMemory, protects hMid in-flight,
+            // counts invalid enum status (99) AND RefusedHostReturn as failedPools, and attributes retry to report!
+            highPool.SetReenter(&coord, &extraPool, hMid);
+            const MemoryTrimResult pass1 = coord.TrimAllReclaimableMemory();
+            NOVA_MCHECK(context, highPool.SawRegisterRejected() && highPool.SawTrimRejected());
+            NOVA_MCHECK(context, pass1.reclaimedBytes == 4096u && pass1.trimmedPools == 1u);
+            NOVA_MCHECK(context, pass1.skippedPinnedPools == 1u && midPool.TrimCalls() == 0u);
+            NOVA_MCHECK(context, pass1.failedPools == 2u && coord.TotalFailedPools() == 2u);
+            NOVA_MCHECK(context, pass1.refusedHostReturnRetries == 1u &&
+                                     coord.PoolRefusedHostReturnRetries(hRefuse) == 1u &&
+                                     coord.TotalRefusedHostReturnRetries() == 1u);
+            NOVA_MCHECK(context, report->GlobalRefusedFreeRetryCount() == 1u &&
+                                     report->DomainEntry(domRefuse).refusedFreeRetryCount == 1u &&
+                                     report->DomainEntry(trimRoot).refusedFreeRetryCount == 1u);
+            NOVA_MCHECK(context, pass1.remainingResidentBytes == 8192u);
+
+            // Recovery: release in-flight lease & restore normal statuses -> all remaining 8192B reclaimed cleanly!
+            NOVA_MCHECK(context, coord.EndPoolInFlight(hMid));
+            badStatusPool.SetMode(MemoryPoolTrimStatus::Trimmed);
+            refusePool.SetMode(MemoryPoolTrimStatus::Trimmed);
+            const MemoryTrimResult pass2 = coord.TrimAllReclaimableMemory();
+            NOVA_MCHECK(context, pass2.reclaimedBytes == 8192u && pass2.trimmedPools == 3u &&
+                                     pass2.failedPools == 0u && pass2.remainingResidentBytes == 0u);
+            NOVA_MCHECK(context, coord.UnregisterPool(hHigh) && coord.UnregisterPool(hMid) &&
+                                     coord.UnregisterPool(hBad) && coord.UnregisterPool(hRefuse));
+            NOVA_MCHECK(context, coord.RegisteredPoolCount() == 0u && !coord.IsPoolRegistered(hHigh));
+            report.Reset();
+        }
+        NOVA_MCHECK(context, reportStorage.ActiveCount() == 0u);
     }
 
     NOVA_MCHECK(context, payloadAlloc.IsClean() && queueAlloc.IsClean());

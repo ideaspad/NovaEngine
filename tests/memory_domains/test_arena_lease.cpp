@@ -80,9 +80,10 @@ void FrameLinearArenaClassic193Counterexample(TestContext& context) noexcept {
         NOVA_MCHECK(context, !arena.TryAllocate(1, 6, overflowOut));
         NOVA_MCHECK(context, overflowOut == sentinel && arena.UsedBytes() == 256);
 
-        // Reset rewinds frame arena cleanly; test Mark / Rewind / zero-length behavior
+        // Reset rewinds frame arena cleanly; test Mark / Rewind / Rewind(0) / zero-length behavior
         arena.Reset();
         NOVA_MCHECK(context, arena.UsedBytes() == 0);
+        NOVA_MCHECK(context, arena.Rewind(0) && arena.UsedBytes() == 0);
         void* p1 = arena.Allocate(17, 1);
         NOVA_MCHECK(context, p1 == arena.Base() && arena.UsedBytes() == 17);
         const size_t mark = arena.Mark();
@@ -92,6 +93,90 @@ void FrameLinearArenaClassic193Counterexample(TestContext& context) noexcept {
         NOVA_MCHECK(context, !arena.Rewind(mark + 1));
         void* z = arena.Allocate(0, 16);
         NOVA_MCHECK(context, z == static_cast<unsigned char*>(arena.Base()) + 32 && arena.UsedBytes() == 17);
+        NOVA_MCHECK(context, arena.Rewind(0) && arena.UsedBytes() == 0);
+        NOVA_MCHECK(context, !arena.Rewind(1));
+        void* reusedBase = arena.Allocate(8, 8);
+        NOVA_MCHECK(context, reusedBase == arena.Base() && arena.UsedBytes() == 8);
+    }
+
+    // R7 LinearArena::Rewind(0) on invalid, zero-capacity, bad-alignment, and moved-from arenas
+    {
+        LinearArena defaultArena;
+        NOVA_MCHECK(context, !defaultArena.IsValid() && defaultArena.Base() == nullptr);
+        NOVA_MCHECK(context, !defaultArena.Rewind(0) && !defaultArena.Rewind(1));
+        NOVA_MCHECK(context, defaultArena.Allocate(1, 1) == nullptr && defaultArena.FailureCount() == 1);
+
+        LinearArena zeroCap(frameAlloc.Context(), 0, 64);
+        NOVA_MCHECK(context, !zeroCap.IsValid() && !zeroCap.Rewind(0) && !zeroCap.Rewind(1));
+
+        LinearArena badBaseAlign(frameAlloc.Context(), 256, 3);
+        NOVA_MCHECK(context, !badBaseAlign.IsValid() && !badBaseAlign.Rewind(0) && !badBaseAlign.Rewind(1));
+
+        LinearArena invalidCtx(AllocatorContext{}, 256, 64);
+        NOVA_MCHECK(context, !invalidCtx.IsValid() && !invalidCtx.Rewind(0));
+
+        // Over-aligned base (256B), self-move preservation, and moved-from Rewind(0) rejection
+        LinearArena overAligned(frameAlloc.Context(), 512, 256);
+        NOVA_MCHECK(context, overAligned.IsValid() && overAligned.BaseAlignment() == 256);
+        NOVA_MCHECK(context, (reinterpret_cast<uintptr_t>(overAligned.Base()) % 256u) == 0);
+        void* p256 = overAligned.Allocate(32, 256);
+        NOVA_MCHECK(context, p256 != nullptr && (reinterpret_cast<uintptr_t>(p256) % 256u) == 0);
+        NOVA_MCHECK(context, overAligned.Allocate(16, 512) == nullptr && overAligned.UsedBytes() == 32);
+
+        void* origBase = overAligned.Base();
+        LinearArena& selfRef = overAligned;
+        overAligned = std::move(selfRef);
+        NOVA_MCHECK(context, overAligned.IsValid() && overAligned.Base() == origBase && overAligned.UsedBytes() == 32);
+
+        LinearArena moved(std::move(overAligned));
+        NOVA_MCHECK(context, moved.IsValid() && moved.Base() == origBase && moved.UsedBytes() == 32);
+        NOVA_MCHECK(context, !overAligned.IsValid() && overAligned.Base() == nullptr &&
+                                 overAligned.CapacityBytes() == 0 && overAligned.UsedBytes() == 0);
+        NOVA_MCHECK(context, !overAligned.Rewind(0) && !overAligned.Rewind(1));
+        NOVA_MCHECK(context, overAligned.Allocate(1, 1) == nullptr);
+        NOVA_MCHECK(context, moved.Rewind(0) && moved.UsedBytes() == 0);
+
+        // Move-assign over another live arena releases destination storage cleanly
+        LinearArena target(frameAlloc.Context(), 128, 64);
+        NOVA_MCHECK(context, target.IsValid());
+        target = std::move(moved);
+        NOVA_MCHECK(context, target.IsValid() && target.Base() == origBase && target.CapacityBytes() == 512);
+        NOVA_MCHECK(context, !moved.IsValid() && !moved.Rewind(0));
+    }
+
+    // Misaligned backing allocator must be rejected cleanly by LinearArena without leaking
+    {
+        struct MisalignedLinearParent final : public IAllocator {
+            uint64_t id = NextAllocatorInstanceId();
+            HeapAllocator backing;
+            uint64_t allocs = 0;
+            uint64_t frees = 0;
+            uint64_t InstanceId() const noexcept override { return id; }
+            void* Allocate(size_t bytes, size_t alignment) noexcept override {
+                const size_t align = alignment > 16u ? alignment : 16u;
+                void* p = backing.Allocate(bytes + 16u, align);
+                if (p == nullptr) {
+                    return nullptr;
+                }
+                ++allocs;
+                return static_cast<unsigned char*>(p) + 1u;
+            }
+            bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+                if (ptr == nullptr) {
+                    return false;
+                }
+                const size_t align = alignment > 16u ? alignment : 16u;
+                const bool ok = backing.Deallocate(static_cast<unsigned char*>(ptr) - 1u, bytes + 16u, align);
+                if (ok) {
+                    ++frees;
+                }
+                return ok;
+            }
+        };
+        MisalignedLinearParent misalign;
+        LinearArena badArena(MakeAllocatorContext(misalign), 256, 64);
+        NOVA_MCHECK(context, !badArena.IsValid() && !badArena.Rewind(0));
+        NOVA_MCHECK(context, misalign.allocs == 1u && misalign.frees == 1u && misalign.backing.ActiveCount() == 0u);
     }
 
     // Backing arena storage released on destruction -> zero leaks in frame domain
@@ -210,8 +295,165 @@ void JobScratchAndFrameCrossFrameIsolation(TestContext& context) noexcept {
 
         NOVA_MCHECK(context, space.Release(jobLeases[2]));
         NOVA_MCHECK(context, space.CrossFrameLeaseCount() == 0);
+        NOVA_MCHECK(context, space.CrossFrameEpoch() == 1u);
         NOVA_MCHECK(context, space.ResetCrossFrameIfIdle());
-        NOVA_MCHECK(context, space.CrossFrameUsedBytes() == 0);
+        NOVA_MCHECK(context, space.CrossFrameUsedBytes() == 0 && space.CrossFrameEpoch() == 2u);
+
+        // R5 CORE-14: Cross-frame epoch ABA at the EXACT SAME payload address after ResetCrossFrameIfIdle.
+        LeaseSpace::Lease recycledJob{};
+        NOVA_MCHECK(context, space.AllocateCrossFrame(jobSizes[0], jobAligns[0], recycledJob));
+        NOVA_MCHECK(context, recycledJob.IsValid() && recycledJob.epoch == 2u);
+        NOVA_MCHECK(context, recycledJob.payload == jobLeases[0].payload);
+        NOVA_MCHECK(context, recycledJob.token != jobLeases[0].token);
+        void* recycledPtr = space.Resolve(recycledJob);
+        NOVA_MCHECK(context, recycledPtr == jobPtrs[0]);
+        memset(recycledPtr, 0x5B, jobSizes[0]);
+
+        // Stale epoch-1 lease at the same address must fail Resolve & Release without harming epoch-2 lease!
+        NOVA_MCHECK(context, space.Resolve(jobLeases[0]) == nullptr);
+        NOVA_MCHECK(context, !space.Release(jobLeases[0]));
+
+        // Tampered leases (forged epoch, swapped kind, forged sizeBytes) must also be rejected!
+        LeaseSpace::Lease forgedEpoch = jobLeases[0];
+        forgedEpoch.epoch = 2u;
+        NOVA_MCHECK(context, space.Resolve(forgedEpoch) == nullptr && !space.Release(forgedEpoch));
+
+        LeaseSpace::Lease swappedKind = recycledJob;
+        swappedKind.kind = LeaseSpace::LeaseKind::Frame;
+        NOVA_MCHECK(context, space.Resolve(swappedKind) == nullptr && !space.Release(swappedKind));
+
+        LeaseSpace::Lease forgedSize = recycledJob;
+        forgedSize.sizeBytes = jobSizes[0] + 1u;
+        NOVA_MCHECK(context, space.Resolve(forgedSize) == nullptr && !space.Release(forgedSize));
+
+        // Invalid alignment / SIZE_MAX overflow leave outLease untouched and lease counts unchanged
+        LeaseSpace::Lease sentinelLease = recycledJob;
+        NOVA_MCHECK(context, !space.AllocateFrame(16, 0, sentinelLease) && sentinelLease.token == recycledJob.token);
+        NOVA_MCHECK(context, !space.AllocateFrame(16, 3, sentinelLease) && sentinelLease.token == recycledJob.token);
+        NOVA_MCHECK(context, !space.AllocateFrame(16, LeaseSpace::kMaxLeaseAlignment * 2u, sentinelLease));
+        NOVA_MCHECK(context, !space.AllocateCrossFrame(SIZE_MAX, 16, sentinelLease) &&
+                                 sentinelLease.token == recycledJob.token);
+        NOVA_MCHECK(context, space.CrossFrameLeaseCount() == 1u);
+
+        // Live epoch-2 lease payload remains completely intact and releases cleanly
+        NOVA_MCHECK(context, space.Resolve(recycledJob) == recycledPtr &&
+                                 static_cast<unsigned char*>(recycledPtr)[0] == 0x5Bu &&
+                                 static_cast<unsigned char*>(recycledPtr)[jobSizes[0] - 1] == 0x5Bu);
+        NOVA_MCHECK(context, space.Release(recycledJob) && space.CrossFrameLeaseCount() == 0u);
+    }
+
+    // 1b. R5 CORE-12: LeaseSpace partial-construction rollback on OOM & zero-capacity rejection
+    {
+        FailingAllocator oomLeaseAlloc(accounting, frameDomain);
+        {
+            LeaseSpace zeroFrame(oomLeaseAlloc.Context(), 0, 512);
+            LeaseSpace zeroCross(oomLeaseAlloc.Context(), 512, 0);
+            LeaseSpace invalidCtx(AllocatorContext{}, 512, 512);
+            NOVA_MCHECK(context, !zeroFrame.IsValid() && !zeroFrame.BeginFrame() && !zeroFrame.ResetCrossFrameIfIdle());
+            NOVA_MCHECK(context, !zeroCross.IsValid() && !zeroCross.BeginFrame() && !zeroCross.ResetCrossFrameIfIdle());
+            NOVA_MCHECK(context, !invalidCtx.IsValid() && !invalidCtx.BeginFrame());
+            NOVA_MCHECK(context, oomLeaseAlloc.ActiveBlocks() == 0u && oomLeaseAlloc.Attempts() == 0u);
+        }
+        // Attempt 1 (frame arena) succeeds, Attempt 2 (cross-frame arena) fails OOM -> must roll back frame arena!
+        oomLeaseAlloc.FailOnAttempt(2);
+        {
+            LeaseSpace partial(oomLeaseAlloc.Context(), 512, 512);
+            LeaseSpace::Lease out{};
+            NOVA_MCHECK(context, !partial.IsValid());
+            NOVA_MCHECK(context, partial.FrameCapacityBytes() == 0u && partial.CrossFrameCapacityBytes() == 0u);
+            NOVA_MCHECK(context, partial.CrossFrameEpoch() == 0u && partial.FrameEpoch() == 0u);
+            NOVA_MCHECK(context, !partial.BeginFrame() && !partial.AllocateFrame(32, 16, out) &&
+                                     !partial.AllocateCrossFrame(32, 16, out) && !partial.ResetCrossFrameIfIdle());
+            NOVA_MCHECK(context, oomLeaseAlloc.ActiveBlocks() == 0u && oomLeaseAlloc.IsClean());
+        }
+        oomLeaseAlloc.AllowAll();
+        NOVA_MCHECK(context, oomLeaseAlloc.IsClean());
+    }
+
+    // 1c. R5 CORE-14: Same-address sequential-lifetime ABA & cross-instance foreign lease isolation
+    {
+        constexpr size_t kFixedSlotSize = 1024u;
+        struct FixedSlotAllocator final : public IAllocator {
+            alignas(64) unsigned char slots[2][kFixedSlotSize]{};
+            bool used[2]{false, false};
+            uint64_t id = NextAllocatorInstanceId();
+
+            uint64_t InstanceId() const noexcept override { return id; }
+            void* Allocate(size_t bytes, size_t alignment) noexcept override {
+                if (bytes > kFixedSlotSize || alignment > 64u) {
+                    return nullptr;
+                }
+                for (size_t i = 0; i < 2u; ++i) {
+                    if (!used[i]) {
+                        used[i] = true;
+                        return slots[i];
+                    }
+                }
+                return nullptr;
+            }
+            bool Deallocate(void* ptr, size_t, size_t) noexcept override {
+                for (size_t i = 0; i < 2u; ++i) {
+                    if (ptr == slots[i] && used[i]) {
+                        used[i] = false;
+                        return true;
+                    }
+                }
+                return false;
+            }
+        };
+
+        FixedSlotAllocator fixedAlloc;
+        const AllocatorContext fixedCtx = MakeAllocatorContext(fixedAlloc);
+        LeaseSpace::Lease oldFrameLease{};
+        LeaseSpace::Lease oldCrossLease{};
+        {
+            LeaseSpace space1(fixedCtx, 512, 512);
+            NOVA_MCHECK(context, space1.IsValid() && space1.BeginFrame());
+            NOVA_MCHECK(context, space1.AllocateFrame(64, 16, oldFrameLease));
+            NOVA_MCHECK(context, space1.AllocateCrossFrame(64, 16, oldCrossLease));
+            NOVA_MCHECK(context, space1.Resolve(oldFrameLease) != nullptr && space1.Resolve(oldCrossLease) != nullptr);
+            // Destroy space1 while leaving oldFrameLease & oldCrossLease un-released by a stale holder.
+        }
+        NOVA_MCHECK(context, !fixedAlloc.used[0] && !fixedAlloc.used[1]);
+
+        // Lifetime 2 occupies the EXACT SAME backing addresses & identical epochs (frameEpoch=1, crossEpoch=1).
+        {
+            LeaseSpace space2(fixedCtx, 512, 512);
+            LeaseSpace::Lease newFrameLease{};
+            LeaseSpace::Lease newCrossLease{};
+            NOVA_MCHECK(context, space2.IsValid() && space2.BeginFrame());
+            NOVA_MCHECK(context, space2.AllocateFrame(64, 16, newFrameLease));
+            NOVA_MCHECK(context, space2.AllocateCrossFrame(64, 16, newCrossLease));
+            NOVA_MCHECK(context, newFrameLease.payload == oldFrameLease.payload &&
+                                     newFrameLease.epoch == oldFrameLease.epoch);
+            NOVA_MCHECK(context, newCrossLease.payload == oldCrossLease.payload &&
+                                     newCrossLease.epoch == oldCrossLease.epoch);
+            NOVA_MCHECK(context, (newFrameLease.token >> 32u) != (oldFrameLease.token >> 32u));
+            NOVA_MCHECK(context, (newCrossLease.token >> 32u) != (oldCrossLease.token >> 32u));
+            memset(newFrameLease.payload, 0x2D, 64);
+            memset(newCrossLease.payload, 0x3E, 64);
+
+            // Stale leases from destroyed space1 MUST fail Resolve & Release on space2 (no same-address ABA!).
+            NOVA_MCHECK(context, space2.Resolve(oldFrameLease) == nullptr && !space2.Release(oldFrameLease));
+            NOVA_MCHECK(context, space2.Resolve(oldCrossLease) == nullptr && !space2.Release(oldCrossLease));
+
+            // Foreign lease from a concurrently live LeaseSpace must also be rejected.
+            LeaseSpace foreignSpace(leaseAlloc.Context(), 512, 512);
+            LeaseSpace::Lease foreignLease{};
+            NOVA_MCHECK(context, foreignSpace.IsValid() && foreignSpace.AllocateCrossFrame(64, 16, foreignLease));
+            NOVA_MCHECK(context, space2.Resolve(foreignLease) == nullptr && !space2.Release(foreignLease));
+            NOVA_MCHECK(context, foreignSpace.Resolve(newCrossLease) == nullptr && !foreignSpace.Release(newCrossLease));
+            NOVA_MCHECK(context, foreignSpace.Release(foreignLease));
+
+            // Live leases on space2 remain untouched and release cleanly.
+            NOVA_MCHECK(context, space2.Resolve(newFrameLease) == newFrameLease.payload &&
+                                     static_cast<unsigned char*>(newFrameLease.payload)[0] == 0x2Du);
+            NOVA_MCHECK(context, space2.Resolve(newCrossLease) == newCrossLease.payload &&
+                                     static_cast<unsigned char*>(newCrossLease.payload)[0] == 0x3Eu);
+            NOVA_MCHECK(context, space2.Release(newFrameLease) && space2.Release(newCrossLease));
+            NOVA_MCHECK(context, space2.FrameLeaseCount() == 0u && space2.CrossFrameLeaseCount() == 0u);
+        }
+        NOVA_MCHECK(context, !fixedAlloc.used[0] && !fixedAlloc.used[1]);
     }
 
     // 2. Per-job independent temporary LinearArena bound to job domain, surviving frame
