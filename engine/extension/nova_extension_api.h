@@ -8,9 +8,29 @@
 extern "C" {
 #endif
 
+#ifdef __cplusplus
+#define NOVA_EXT_NULL nullptr
+#define NOVA_EXT_CAST(type, expr) static_cast<type>(expr)
+#define NOVA_EXT_FIELD_SIZE(struct_type, field_name) (sizeof(struct_type::field_name))
+#else
+#define NOVA_EXT_NULL NULL
+#define NOVA_EXT_CAST(type, expr) ((type)(expr))
+#define NOVA_EXT_FIELD_SIZE(struct_type, field_name) (sizeof(((const struct_type*)0)->field_name))
+#endif
+
 /* Pure C99 extension ABI (ABI-01..04, docs/scripting.md §4). */
 #define NOVA_EXT_ABI_MAJOR 1u
 #define NOVA_EXT_ABI_MINOR 0u
+#define NOVA_EXT_ABI_PACK_VERSION(major_ver, minor_ver) \
+    ((NOVA_EXT_CAST(uint64_t, NOVA_EXT_CAST(uint32_t, (major_ver))) << 32) | \
+     NOVA_EXT_CAST(uint64_t, NOVA_EXT_CAST(uint32_t, (minor_ver))))
+#define NOVA_EXT_ABI_CURRENT_PACKED NOVA_EXT_ABI_PACK_VERSION(NOVA_EXT_ABI_MAJOR, NOVA_EXT_ABI_MINOR)
+
+/* Strict C99/C++20 prefix size and field-coverage helpers (zero OOB reads on short prefixes). */
+#define NOVA_EXT_FIELD_END_OFFSET(struct_type, field_name) \
+    (offsetof(struct_type, field_name) + NOVA_EXT_FIELD_SIZE(struct_type, field_name))
+#define NOVA_EXT_STRUCT_HAS_FIELD(struct_size_bytes, struct_type, field_name) \
+    (NOVA_EXT_CAST(size_t, (struct_size_bytes)) >= NOVA_EXT_FIELD_END_OFFSET(struct_type, field_name))
 
 /* Status codes are fixed int32_t values; no C++ bool crosses the boundary. */
 #define NOVA_EXT_OK 0
@@ -36,6 +56,8 @@ extern "C" {
 #define NOVA_EXT_ERR_UPGRADE_EXPORT_FAILED 20
 #define NOVA_EXT_ERR_UPGRADE_IMPORT_FAILED 21
 #define NOVA_EXT_ERR_UPGRADE_ROLLBACK_FAILED 22
+#define NOVA_EXT_STATUS_MIN NOVA_EXT_OK
+#define NOVA_EXT_STATUS_MAX NOVA_EXT_ERR_UPGRADE_ROLLBACK_FAILED
 
 /* Host capability bitmask flags for cross-version negotiation. */
 #define NOVA_HOST_CAP_LANGUAGE_REGISTRY (1u << 0)
@@ -53,11 +75,19 @@ extern "C" {
      NOVA_HOST_CAP_DEBUG_TRACE | NOVA_HOST_CAP_STATE_MIGRATION | NOVA_HOST_CAP_HOT_RELOAD | \
      NOVA_HOST_CAP_TRANSACTIONAL_UPGRADE)
 
+#define NOVA_HOST_CAP_KNOWN_MASK \
+    (NOVA_HOST_CAP_LANGUAGE_REGISTRY | NOVA_HOST_CAP_VALUE_API | NOVA_HOST_CAP_DOMAIN_ALLOC | \
+     NOVA_HOST_CAP_DEBUG_TRACE | NOVA_HOST_CAP_STATE_MIGRATION | NOVA_HOST_CAP_HOT_RELOAD | \
+     NOVA_HOST_CAP_TELEMETRY | NOVA_HOST_CAP_ASYNC_FENCE | NOVA_HOST_CAP_TRANSACTIONAL_UPGRADE)
+
 /* Optional feature flags negotiable between host and plugin. */
 #define NOVA_EXT_OPT_FEAT_ZERO_COPY_SNAPSHOT (1u << 0)
 #define NOVA_EXT_OPT_FEAT_INCREMENTAL_IMPORT (1u << 1)
 #define NOVA_EXT_OPT_FEAT_DIAGNOSTIC_TAGS (1u << 2)
 #define NOVA_EXT_OPT_FEAT_STRICT_SANDBOX (1u << 3)
+#define NOVA_EXT_OPT_FEAT_KNOWN_MASK \
+    (NOVA_EXT_OPT_FEAT_ZERO_COPY_SNAPSHOT | NOVA_EXT_OPT_FEAT_INCREMENTAL_IMPORT | \
+     NOVA_EXT_OPT_FEAT_DIAGNOSTIC_TAGS | NOVA_EXT_OPT_FEAT_STRICT_SANDBOX)
 
 /* Language capability bit flags. */
 #define NOVA_LANG_CAP_COMPILE_SOURCE (1u << 0)
@@ -66,6 +96,9 @@ extern "C" {
 #define NOVA_LANG_CAP_STATE_MIGRATION (1u << 3)
 #define NOVA_LANG_CAP_MULTITHREADED (1u << 4)
 #define NOVA_LANG_CAP_DEBUG_TRACE (1u << 5)
+#define NOVA_LANG_CAP_KNOWN_MASK \
+    (NOVA_LANG_CAP_COMPILE_SOURCE | NOVA_LANG_CAP_STATIC_TYPING | NOVA_LANG_CAP_HOT_RELOAD | \
+     NOVA_LANG_CAP_STATE_MIGRATION | NOVA_LANG_CAP_MULTITHREADED | NOVA_LANG_CAP_DEBUG_TRACE)
 
 /* Value kinds for NovaValue; Strings are borrowed UTF-8 (ptr + byte length). */
 #define NOVA_VALUE_KIND_NIL 0u
@@ -73,6 +106,7 @@ extern "C" {
 #define NOVA_VALUE_KIND_INT64 2u
 #define NOVA_VALUE_KIND_FLOAT64 3u
 #define NOVA_VALUE_KIND_STRING 4u
+#define NOVA_VALUE_KIND_MAX NOVA_VALUE_KIND_STRING
 
 typedef struct NovaValue {
     uint32_t kind;
@@ -137,8 +171,7 @@ typedef struct NovaLanguageTableV1 {
     NovaLanguageRestoreFn restore;
 } NovaLanguageTableV1;
 
-#define NOVA_LANGUAGE_TABLE_V1_REQUIRED_SIZE \
-    (offsetof(NovaLanguageTableV1, restore) + sizeof(((const NovaLanguageTableV1*)0)->restore))
+#define NOVA_LANGUAGE_TABLE_V1_REQUIRED_SIZE NOVA_EXT_FIELD_END_OFFSET(NovaLanguageTableV1, restore)
 
 /* Host functions resolved through get_proc_address. Each name has one exact C
  * prototype so wasm32 callers can cast back without guessing signatures. */
@@ -247,8 +280,7 @@ typedef struct NovaExtensionHostProfile {
 } NovaExtensionHostProfile;
 
 #define NOVA_EXT_HOST_PROFILE_REQUIRED_SIZE \
-    (offsetof(NovaExtensionHostProfile, optional_features) + \
-     sizeof(((const NovaExtensionHostProfile*)0)->optional_features))
+    NOVA_EXT_FIELD_END_OFFSET(NovaExtensionHostProfile, optional_features)
 
 typedef struct NovaPluginContract {
     uint32_t struct_size;
@@ -259,8 +291,7 @@ typedef struct NovaPluginContract {
 } NovaPluginContract;
 
 #define NOVA_PLUGIN_CONTRACT_REQUIRED_SIZE \
-    (offsetof(NovaPluginContract, optional_features) + \
-     sizeof(((const NovaPluginContract*)0)->optional_features))
+    NOVA_EXT_FIELD_END_OFFSET(NovaPluginContract, optional_features)
 
 typedef struct NovaNegotiationResult {
     int32_t status;
@@ -279,6 +310,178 @@ int32_t NovaExtensionHost_InvokeEntryNegotiated(NovaExtensionHost* host, NovaExt
                                                 const NovaPluginContract* plugin_contract,
                                                 NovaExtensionEntryFn entry,
                                                 NovaNegotiationResult* out_result);
+
+/* ---- Strict C99 / C++20 inline ABI version, size, and reserved-field helpers ---- */
+static inline NovaAbiVersion NovaAbiVersion_Make(uint32_t major_ver, uint32_t minor_ver) {
+    NovaAbiVersion ver;
+    ver.major = major_ver;
+    ver.minor = minor_ver;
+    return ver;
+}
+
+static inline int32_t NovaAbiVersion_Compare(NovaAbiVersion left, NovaAbiVersion right) {
+    if (left.major != right.major) {
+        return left.major < right.major ? -1 : 1;
+    }
+    if (left.minor != right.minor) {
+        return left.minor < right.minor ? -1 : 1;
+    }
+    return 0;
+}
+
+static inline uint32_t NovaAbiVersion_IsCompatible(NovaAbiVersion host_abi, NovaAbiVersion required_abi) {
+    return (host_abi.major == required_abi.major && host_abi.minor >= required_abi.minor) ? 1u : 0u;
+}
+
+static inline uint32_t NovaAbiVersion_IsInRange(NovaAbiVersion host_abi, NovaAbiVersion min_abi,
+                                                NovaAbiVersion max_abi) {
+    if (NovaAbiVersion_Compare(min_abi, max_abi) > 0) {
+        return 0u;
+    }
+    return (NovaAbiVersion_Compare(host_abi, min_abi) >= 0 &&
+            NovaAbiVersion_Compare(host_abi, max_abi) <= 0)
+               ? 1u
+               : 0u;
+}
+
+static inline uint32_t NovaExt_ReadStructSize(const void* struct_ptr) {
+    if (struct_ptr == NOVA_EXT_NULL) {
+        return 0u;
+    }
+    return *NOVA_EXT_CAST(const uint32_t*, struct_ptr);
+}
+
+static inline uint32_t NovaExt_IsStructSizeValid(uint32_t struct_size, size_t required_size) {
+    return (NOVA_EXT_CAST(size_t, struct_size) >= required_size) ? 1u : 0u;
+}
+
+static inline size_t NovaExt_ClampedPrefixSize(uint32_t struct_size, size_t receiver_capacity) {
+    size_t declared = NOVA_EXT_CAST(size_t, struct_size);
+    return declared < receiver_capacity ? declared : receiver_capacity;
+}
+
+static inline uint32_t NovaExtensionInitInfo_HasHostFeatures(const NovaExtensionInitInfo* info) {
+    uint32_t struct_size;
+    if (info == NOVA_EXT_NULL) {
+        return 0u;
+    }
+    struct_size = NovaExt_ReadStructSize(info);
+    return NOVA_EXT_STRUCT_HAS_FIELD(struct_size, NovaExtensionInitInfo, host_features) ? 1u : 0u;
+}
+
+static inline uint32_t NovaExtensionInitInfo_HostFeatures(const NovaExtensionInitInfo* info) {
+    const unsigned char* bytes;
+    if (NovaExtensionInitInfo_HasHostFeatures(info) == 0u) {
+        return 0u;
+    }
+    bytes = NOVA_EXT_CAST(const unsigned char*, NOVA_EXT_CAST(const void*, info));
+    return *NOVA_EXT_CAST(const uint32_t*,
+                          NOVA_EXT_CAST(const void*, bytes + offsetof(NovaExtensionInitInfo, host_features)));
+}
+
+static inline uint32_t NovaExtensionInitInfo_ReservedZero(const NovaExtensionInitInfo* info) {
+    uint32_t struct_size;
+    const unsigned char* bytes;
+    if (info == NOVA_EXT_NULL) {
+        return 0u;
+    }
+    struct_size = NovaExt_ReadStructSize(info);
+    if (!NOVA_EXT_STRUCT_HAS_FIELD(struct_size, NovaExtensionInitInfo, reserved0)) {
+        return 1u;
+    }
+    bytes = NOVA_EXT_CAST(const unsigned char*, NOVA_EXT_CAST(const void*, info));
+    return *NOVA_EXT_CAST(const uint32_t*,
+                          NOVA_EXT_CAST(const void*, bytes + offsetof(NovaExtensionInitInfo, reserved0))) == 0u
+               ? 1u
+               : 0u;
+}
+
+static inline int32_t NovaExtensionInitInfo_ValidatePrefix(const NovaExtensionInitInfo* info,
+                                                           uint32_t expected_major,
+                                                           uint32_t max_minor) {
+    uint32_t struct_size;
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    const unsigned char* bytes;
+    NovaGetProcAddressFn get_proc;
+    void* token;
+    if (info == NOVA_EXT_NULL) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    struct_size = NovaExt_ReadStructSize(info);
+    if (NovaExt_IsStructSizeValid(struct_size, NOVA_EXT_INIT_INFO_REQUIRED_SIZE) == 0u) {
+        return NOVA_EXT_ERR_SHORT_STRUCT;
+    }
+    bytes = NOVA_EXT_CAST(const unsigned char*, NOVA_EXT_CAST(const void*, info));
+    abi_major = *NOVA_EXT_CAST(const uint32_t*,
+                               NOVA_EXT_CAST(const void*, bytes + offsetof(NovaExtensionInitInfo, abi_major)));
+    abi_minor = *NOVA_EXT_CAST(const uint32_t*,
+                               NOVA_EXT_CAST(const void*, bytes + offsetof(NovaExtensionInitInfo, abi_minor)));
+    if (abi_major != expected_major || abi_minor > max_minor) {
+        return NOVA_EXT_ERR_ABI_MISMATCH;
+    }
+    get_proc = *NOVA_EXT_CAST(const NovaGetProcAddressFn*,
+                              NOVA_EXT_CAST(const void*, bytes + offsetof(NovaExtensionInitInfo, get_proc_address)));
+    token = *NOVA_EXT_CAST(void* const*,
+                           NOVA_EXT_CAST(const void*, bytes + offsetof(NovaExtensionInitInfo, library_token)));
+    if (get_proc == NOVA_EXT_NULL || token == NOVA_EXT_NULL) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if (NovaExtensionInitInfo_ReservedZero(info) == 0u) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    return NOVA_EXT_OK;
+}
+
+static inline uint32_t NovaValue_IsValidKind(uint32_t kind) {
+    return kind <= NOVA_VALUE_KIND_MAX ? 1u : 0u;
+}
+
+static inline uint32_t NovaValue_ReservedZero(const NovaValue* value) {
+    return (value != NOVA_EXT_NULL && value->reserved == 0u) ? 1u : 0u;
+}
+
+static inline uint32_t NovaValue_IsWellFormed(const NovaValue* value) {
+    if (value == NOVA_EXT_NULL || NovaValue_IsValidKind(value->kind) == 0u || value->reserved != 0u) {
+        return 0u;
+    }
+    if (value->kind == NOVA_VALUE_KIND_STRING && value->string_length > 0u &&
+        value->string_data == NOVA_EXT_NULL) {
+        return 0u;
+    }
+    return 1u;
+}
+
+static inline int32_t NovaLanguageTableV1_ValidateHeader(const NovaLanguageTableV1* table,
+                                                         uint32_t expected_major,
+                                                         uint32_t max_minor) {
+    uint32_t struct_size;
+    if (table == NOVA_EXT_NULL) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    struct_size = NovaExt_ReadStructSize(table);
+    if (NovaExt_IsStructSizeValid(struct_size, NOVA_LANGUAGE_TABLE_V1_REQUIRED_SIZE) == 0u) {
+        return NOVA_EXT_ERR_SHORT_STRUCT;
+    }
+    if (table->abi_major != expected_major || table->abi_minor > max_minor) {
+        return NOVA_EXT_ERR_ABI_MISMATCH;
+    }
+    return NOVA_EXT_OK;
+}
+
+static inline uint32_t NovaExtensionHostProfile_IsSizeValid(const NovaExtensionHostProfile* profile) {
+    return (profile != NOVA_EXT_NULL &&
+            NovaExt_IsStructSizeValid(NovaExt_ReadStructSize(profile), NOVA_EXT_HOST_PROFILE_REQUIRED_SIZE) != 0u)
+               ? 1u
+               : 0u;
+}
+
+static inline uint32_t NovaPluginContract_IsSizeValid(const NovaPluginContract* contract) {
+    return (contract != NOVA_EXT_NULL &&
+            NovaExt_IsStructSizeValid(NovaExt_ReadStructSize(contract), NOVA_PLUGIN_CONTRACT_REQUIRED_SIZE) != 0u)
+               ? 1u
+               : 0u;
+}
 
 #ifdef __cplusplus
 }

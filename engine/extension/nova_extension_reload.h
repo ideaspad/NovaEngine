@@ -11,11 +11,14 @@ extern "C" {
  * Serialize lifecycle and ABI calls on the owning thread. Acquire BEFORE
  * queueing work, return on the owner after completion. Never copy live slots,
  * leases, pins or hosts. Zero-initialize each before first use. */
+#define NOVA_EXT_IDENTITY_SHA256_LENGTH 64u
+#define NOVA_EXT_IDENTITY_SHA256_CAPACITY 65u
+
 typedef struct NovaExtensionIdentity {
     uint32_t major;
     uint32_t minor;
     uint32_t schema_version;
-    char sha256[65];
+    char sha256[NOVA_EXT_IDENTITY_SHA256_CAPACITY];
 } NovaExtensionIdentity;
 
 #define NOVA_EXTENSION_GENERATED_IDENTITY \
@@ -112,8 +115,7 @@ typedef struct NovaPluginDescriptor {
 } NovaPluginDescriptor;
 
 #define NOVA_PLUGIN_DESCRIPTOR_REQUIRED_SIZE \
-    (offsetof(NovaPluginDescriptor, initial_state_count) + \
-     sizeof(((const NovaPluginDescriptor*)0)->initial_state_count))
+    NOVA_EXT_FIELD_END_OFFSET(NovaPluginDescriptor, initial_state_count)
 
 typedef struct NovaManagedPlugin {
     uint32_t in_use;
@@ -169,6 +171,7 @@ const char* NovaPluginManager_Diagnostic(const NovaPluginManager* manager);
 #define NOVA_UPGRADE_PHASE_STAGED 3u
 #define NOVA_UPGRADE_PHASE_COMMITTED 4u
 #define NOVA_UPGRADE_PHASE_ROLLED_BACK 5u
+#define NOVA_UPGRADE_PHASE_MAX NOVA_UPGRADE_PHASE_ROLLED_BACK
 
 /* Optional export/import callbacks; NULL defaults to v1 snapshot and v2 restore. */
 typedef int32_t (*NovaUpgradeExportStateFn)(const NovaLanguageTableV1* v1_table, void* v1_instance,
@@ -193,8 +196,7 @@ typedef struct NovaUpgradeRequest {
 } NovaUpgradeRequest;
 
 #define NOVA_UPGRADE_REQUEST_REQUIRED_SIZE \
-    (offsetof(NovaUpgradeRequest, migration_user_data) + \
-     sizeof(((const NovaUpgradeRequest*)0)->migration_user_data))
+    NOVA_EXT_FIELD_END_OFFSET(NovaUpgradeRequest, migration_user_data)
 
 typedef struct NovaUpgradeSnapshotRecord NovaUpgradeSnapshotRecord;
 
@@ -240,7 +242,66 @@ int32_t NovaExtension_RollbackUpgrade(NovaUpgradeTransaction* tx);
 int32_t NovaExtension_ExecuteUpgrade(NovaExtensionSlot* slot, const NovaUpgradeRequest* request,
                                      NovaUpgradeResult* out_result);
 
+/* ---- Strict C99 / C++20 inline identity, descriptor, and upgrade helpers ---- */
+static inline uint32_t NovaExtensionIdentity_HasValidSha256(const NovaExtensionIdentity* identity) {
+    uint32_t i;
+    if (identity == NOVA_EXT_NULL || identity->sha256[NOVA_EXT_IDENTITY_SHA256_LENGTH] != '\0') {
+        return 0u;
+    }
+    for (i = 0u; i < NOVA_EXT_IDENTITY_SHA256_LENGTH; ++i) {
+        char ch = identity->sha256[i];
+        int is_digit = (ch >= '0' && ch <= '9');
+        int is_lower_hex = (ch >= 'a' && ch <= 'f');
+        if (!is_digit && !is_lower_hex) {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static inline uint32_t NovaExtensionIdentity_IsCompatible(const NovaExtensionIdentity* host_identity,
+                                                          const NovaExtensionIdentity* plugin_identity) {
+    uint32_t i;
+    if (host_identity == NOVA_EXT_NULL || plugin_identity == NOVA_EXT_NULL) {
+        return 0u;
+    }
+    if (host_identity->major != plugin_identity->major ||
+        host_identity->minor < plugin_identity->minor ||
+        host_identity->schema_version != plugin_identity->schema_version) {
+        return 0u;
+    }
+    if (NovaExtensionIdentity_HasValidSha256(host_identity) == 0u ||
+        NovaExtensionIdentity_HasValidSha256(plugin_identity) == 0u) {
+        return 0u;
+    }
+    for (i = 0u; i < NOVA_EXT_IDENTITY_SHA256_CAPACITY; ++i) {
+        if (host_identity->sha256[i] != plugin_identity->sha256[i]) {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static inline uint32_t NovaPluginDescriptor_IsSizeValid(const NovaPluginDescriptor* descriptor) {
+    return (descriptor != NOVA_EXT_NULL &&
+            NovaExt_IsStructSizeValid(NovaExt_ReadStructSize(descriptor), NOVA_PLUGIN_DESCRIPTOR_REQUIRED_SIZE) != 0u)
+               ? 1u
+               : 0u;
+}
+
+static inline uint32_t NovaUpgradeRequest_IsSizeValid(const NovaUpgradeRequest* request) {
+    return (request != NOVA_EXT_NULL &&
+            NovaExt_IsStructSizeValid(NovaExt_ReadStructSize(request), NOVA_UPGRADE_REQUEST_REQUIRED_SIZE) != 0u)
+               ? 1u
+               : 0u;
+}
+
+static inline uint32_t NovaUpgrade_IsValidPhase(uint32_t phase) {
+    return phase <= NOVA_UPGRADE_PHASE_MAX ? 1u : 0u;
+}
+
 #ifdef __cplusplus
 }
 #endif
-#endif
+
+#endif /* NOVA_EXTENSION_RELOAD_H */

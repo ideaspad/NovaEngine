@@ -54,7 +54,7 @@ static int32_t v1x_value_clone(void* library_token, NovaValue* dst, const NovaVa
     if (status != NOVA_EXT_OK) {
         return status;
     }
-    if (dst == NULL || src == NULL || src->kind > NOVA_VALUE_KIND_STRING) {
+    if (dst == NULL || NovaValue_IsWellFormed(src) == 0u) {
         set_diag_text(host, "invalid value clone args", NOVA_EXT_ERR_INVALID_ARGUMENT);
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
@@ -114,7 +114,7 @@ static int32_t v1x_alloc(void* library_token, uint32_t owner_domain, uint32_t si
         return NOVA_EXT_ERR_OUT_OF_CAPACITY;
     }
     total = (uint64_t)size_bytes + (uint64_t)alignment - 1u;
-    if (total > (uint64_t)SIZE_MAX) {
+    if (total > (uint64_t)SIZE_MAX || size_bytes > UINT32_MAX - host->active_alloc_bytes) {
         return NOVA_EXT_ERR_OUT_OF_MEMORY;
     }
     base = malloc((size_t)total);
@@ -216,7 +216,7 @@ int32_t nova_v1x_language_register_v1(void* library_token, const NovaLanguageTab
         set_diag_text(host, "language table is null", NOVA_EXT_ERR_INVALID_ARGUMENT);
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
-    if (table->struct_size < NOVA_LANGUAGE_TABLE_V1_REQUIRED_SIZE) {
+    if (NovaExt_IsStructSizeValid(NovaExt_ReadStructSize(table), NOVA_LANGUAGE_TABLE_V1_REQUIRED_SIZE) == 0u) {
         set_diag_text(host, "language table struct_size shorter than required prefix", NOVA_EXT_ERR_SHORT_STRUCT);
         return NOVA_EXT_ERR_SHORT_STRUCT;
     }
@@ -228,6 +228,23 @@ int32_t nova_v1x_language_register_v1(void* library_token, const NovaLanguageTab
         set_diag_text(host, "host ABI minor is lower than language table requires", NOVA_EXT_ERR_ABI_MISMATCH);
         return NOVA_EXT_ERR_ABI_MISMATCH;
     }
+    if ((table->abi_minor >= NOVA_EXT_ABI_MINOR_V1_2 &&
+         table->struct_size < (uint32_t)sizeof(NovaLanguageTableV1_2)) ||
+        (table->abi_minor >= NOVA_EXT_ABI_MINOR_V1_1 &&
+         table->struct_size < (uint32_t)sizeof(NovaLanguageTableV1_1))) {
+        set_diag_text(host, "language table struct_size shorter than declared minor version",
+                      NOVA_EXT_ERR_SHORT_STRUCT);
+        return NOVA_EXT_ERR_SHORT_STRUCT;
+    }
+    if (NOVA_EXT_STRUCT_HAS_FIELD(table->struct_size, NovaLanguageTableV1_1, reserved_v11)) {
+        uint32_t reserved_v11 = 0u;
+        memcpy(&reserved_v11, ((const unsigned char*)table) + offsetof(NovaLanguageTableV1_1, reserved_v11),
+               sizeof(reserved_v11));
+        if (reserved_v11 != 0u) {
+            set_diag_text(host, "language table reserved_v11 must be zero", NOVA_EXT_ERR_INVALID_ARGUMENT);
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
+    }
     if (table->language_name == NULL || table->language_name_len == 0u ||
         table->language_name_len > NOVA_EXT_MAX_LANGUAGE_NAME) {
         set_diag_text(host, "invalid language name", NOVA_EXT_ERR_INVALID_ARGUMENT);
@@ -237,6 +254,14 @@ int32_t nova_v1x_language_register_v1(void* library_token, const NovaLanguageTab
         (table->extension_len > 0u && table->extension == NULL)) {
         set_diag_text(host, "invalid language extension", NOVA_EXT_ERR_INVALID_ARGUMENT);
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if (memchr(table->language_name, '\0', table->language_name_len) != NULL) {
+        set_diag_text(host, "language name contains embedded NUL", NOVA_EXT_ERR_INVALID_ENCODING);
+        return NOVA_EXT_ERR_INVALID_ENCODING;
+    }
+    if (table->extension_len > 0u && memchr(table->extension, '\0', table->extension_len) != NULL) {
+        set_diag_text(host, "language extension contains embedded NUL", NOVA_EXT_ERR_INVALID_ENCODING);
+        return NOVA_EXT_ERR_INVALID_ENCODING;
     }
     if (table->create == NULL || table->destroy == NULL || table->call == NULL || table->get == NULL ||
         table->set == NULL || table->snapshot == NULL || table->restore == NULL) {
@@ -261,14 +286,8 @@ int32_t nova_v1x_language_register_v1(void* library_token, const NovaLanguageTab
     }
     {
         NovaCompatRegisteredLanguageV1X* slot = &host->languages[free_index];
-        size_t max_copy = (size_t)host->table_capacity_bytes;
-        size_t copy_size = (size_t)table->struct_size;
-        if (max_copy > sizeof(slot->table)) {
-            max_copy = sizeof(slot->table);
-        }
-        if (copy_size > max_copy) {
-            copy_size = max_copy;
-        }
+        size_t max_copy = NovaExt_ClampedPrefixSize(host->table_capacity_bytes, sizeof(slot->table));
+        size_t copy_size = NovaExt_ClampedPrefixSize(table->struct_size, max_copy);
         /* Pre-poison slot storage with 0xA5 before zeroing and prefix-copying
          * to catch any missing zero-init of trailing bytes. */
         memset(slot, 0xA5, sizeof(*slot));
@@ -346,8 +365,10 @@ void NovaCompatHostV1X_Init(NovaCompatHostV1X* host, uint32_t abi_minor) {
     host->abi_minor = abi_minor;
     if (abi_minor >= NOVA_EXT_ABI_MINOR_V1_2) {
         host->table_capacity_bytes = (uint32_t)sizeof(NovaLanguageTableV1_2);
-    } else {
+    } else if (abi_minor >= NOVA_EXT_ABI_MINOR_V1_1) {
         host->table_capacity_bytes = (uint32_t)sizeof(NovaLanguageTableV1_1);
+    } else {
+        host->table_capacity_bytes = (uint32_t)sizeof(NovaLanguageTableV1);
     }
     host->token_generation = 1u;
     host->session_epoch = 100u;
@@ -355,7 +376,8 @@ void NovaCompatHostV1X_Init(NovaCompatHostV1X* host, uint32_t abi_minor) {
 }
 
 NovaCompatTokenV1X* NovaCompatHostV1X_IssueToken(NovaCompatHostV1X* host, NovaCompatTokenV1X* storage) {
-    if (host == NULL || storage == NULL || host->magic != NOVA_COMPAT_HOST_MAGIC) {
+    if (host == NULL || storage == NULL || host->magic != NOVA_COMPAT_HOST_MAGIC ||
+        host->token_generation == UINT64_MAX) {
         return NULL;
     }
     memset(storage, 0, sizeof(*storage));
@@ -377,8 +399,11 @@ void NovaCompatHostV1X_RevokeToken(NovaCompatHostV1X* host, NovaCompatTokenV1X* 
     if (token->host == host) {
         token->magic = 0u;
         token->generation = 0u;
+        token->host = NULL;
     }
-    host->token_generation += 1u;
+    if (host->token_generation != UINT64_MAX) {
+        host->token_generation += 1u;
+    }
 }
 
 void NovaCompatHostV1X_FillInitInfoV1_1(NovaCompatHostV1X* host, NovaCompatTokenV1X* token,
@@ -422,6 +447,8 @@ void NovaCompatHostV1X_FillInitInfoV1_2(NovaCompatHostV1X* host, NovaCompatToken
 int32_t NovaCompatHostV1X_InvokeEntry(NovaCompatHostV1X* host, const NovaExtensionInitInfo* info,
                                       NovaExtensionEntryFn entry) {
     NovaCompatHostV1X* token_host = NULL;
+    NovaExtensionInitInfo prefix;
+    uint32_t declared_size;
     int32_t status;
     if (host == NULL || host->magic != NOVA_COMPAT_HOST_MAGIC) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
@@ -430,14 +457,63 @@ int32_t NovaCompatHostV1X_InvokeEntry(NovaCompatHostV1X* host, const NovaExtensi
         set_diag_text(host, "missing init info or entry", NOVA_EXT_ERR_INVALID_ARGUMENT);
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
-    if (info->struct_size < NOVA_EXT_INIT_INFO_REQUIRED_SIZE) {
+    declared_size = NovaExt_ReadStructSize(info);
+    if (NovaExt_IsStructSizeValid(declared_size, NOVA_EXT_INIT_INFO_REQUIRED_SIZE) == 0u) {
         set_diag_text(host, "init_info struct_size shorter than required prefix", NOVA_EXT_ERR_SHORT_STRUCT);
         return NOVA_EXT_ERR_SHORT_STRUCT;
     }
-    status = validate_token(info->library_token, &token_host);
+    memset(&prefix, 0, sizeof(prefix));
+    memcpy(&prefix, info, NovaExt_ClampedPrefixSize(declared_size, sizeof(prefix)));
+    if (prefix.abi_major != NOVA_EXT_ABI_MAJOR || prefix.abi_minor > host->abi_minor) {
+        set_diag_text(host, "init_info ABI version mismatch", NOVA_EXT_ERR_ABI_MISMATCH);
+        return NOVA_EXT_ERR_ABI_MISMATCH;
+    }
+    if ((prefix.abi_minor >= NOVA_EXT_ABI_MINOR_V1_2 &&
+         declared_size < (uint32_t)sizeof(NovaExtensionInitInfoV1_2)) ||
+        (prefix.abi_minor >= NOVA_EXT_ABI_MINOR_V1_1 &&
+         declared_size < (uint32_t)sizeof(NovaExtensionInitInfoV1_1))) {
+        set_diag_text(host, "init_info struct_size shorter than declared minor version", NOVA_EXT_ERR_SHORT_STRUCT);
+        return NOVA_EXT_ERR_SHORT_STRUCT;
+    }
+    if (prefix.get_proc_address == NULL) {
+        set_diag_text(host, "init_info missing get_proc_address", NOVA_EXT_ERR_INVALID_ARGUMENT);
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    status = validate_token(prefix.library_token, &token_host);
     if (status != NOVA_EXT_OK || token_host != host) {
         set_diag_text(host, "invalid or revoked library token", NOVA_EXT_ERR_INVALID_TOKEN);
         return NOVA_EXT_ERR_INVALID_TOKEN;
+    }
+    if (NovaExtensionInitInfo_ReservedZero(info) == 0u) {
+        set_diag_text(host, "init_info reserved0 must be zero", NOVA_EXT_ERR_INVALID_ARGUMENT);
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if (NOVA_EXT_STRUCT_HAS_FIELD(declared_size, NovaExtensionInitInfoV1_1, reserved_v11)) {
+        uint32_t reserved_v11 = 0u;
+        memcpy(&reserved_v11, ((const unsigned char*)info) + offsetof(NovaExtensionInitInfoV1_1, reserved_v11),
+               sizeof(reserved_v11));
+        if (reserved_v11 != 0u) {
+            set_diag_text(host, "init_info reserved_v11 must be zero", NOVA_EXT_ERR_INVALID_ARGUMENT);
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (NOVA_EXT_STRUCT_HAS_FIELD(declared_size, NovaExtensionInitInfoV1_2, reserved_v12_a)) {
+        uint32_t reserved_v12_a = 0u;
+        memcpy(&reserved_v12_a, ((const unsigned char*)info) + offsetof(NovaExtensionInitInfoV1_2, reserved_v12_a),
+               sizeof(reserved_v12_a));
+        if (reserved_v12_a != 0u) {
+            set_diag_text(host, "init_info reserved_v12_a must be zero", NOVA_EXT_ERR_INVALID_ARGUMENT);
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
+    }
+    if (NOVA_EXT_STRUCT_HAS_FIELD(declared_size, NovaExtensionInitInfoV1_2, reserved_v12_b)) {
+        uint32_t reserved_v12_b = 0u;
+        memcpy(&reserved_v12_b, ((const unsigned char*)info) + offsetof(NovaExtensionInitInfoV1_2, reserved_v12_b),
+               sizeof(reserved_v12_b));
+        if (reserved_v12_b != 0u) {
+            set_diag_text(host, "init_info reserved_v12_b must be zero", NOVA_EXT_ERR_INVALID_ARGUMENT);
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
     }
     host->diagnostic[0] = '\0';
     status = entry(info);
