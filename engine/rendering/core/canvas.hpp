@@ -15,7 +15,10 @@ public:
     [[nodiscard]] Result<void> SetTargetExtent(rhi::Extent2D extent) noexcept;
     [[nodiscard]] Result<void> SetViewportRect(i32 x, i32 y, u32 width, u32 height) noexcept;
     [[nodiscard]] Result<void> SetClipRect(i32 x, i32 y, u32 width, u32 height) noexcept;
-    void ClearClipRect() noexcept { m_hasClip = false; }
+    void ClearClipRect() noexcept {
+        m_hasClip = false;
+        m_clipRect = rhi::Rect2D{};
+    }
     [[nodiscard]] Result<void> SetViewportScale(float scale) noexcept;
 
     [[nodiscard]] u32 LogicalWidth() const noexcept { return m_logicalWidth; }

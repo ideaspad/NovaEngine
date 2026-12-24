@@ -24,13 +24,15 @@ namespace {
     return true;
 }
 
-[[nodiscard]] rhi::u64 EstimateAttachmentBytes(rhi::Extent2D extent, rhi::Format format, rhi::u32 sampleCount) noexcept {
+[[nodiscard]] bool TryEstimateAttachmentBytes(rhi::Extent2D extent, rhi::Format format, rhi::u32 sampleCount,
+                                              rhi::u64& outBytes) noexcept {
+    outBytes = 0u;
     if (extent.width == 0u || extent.height == 0u || format == rhi::Format::Undefined) {
-        return 0u;
+        return true;
     }
     const rhi::FormatInfo info = rhi::GetFormatInfo(format);
     if (!info.known || info.bytesPerBlock == 0u || info.blockWidth == 0u || info.blockHeight == 0u) {
-        return 0u;
+        return true;
     }
     const rhi::u64 blocksX = (static_cast<rhi::u64>(extent.width) + info.blockWidth - 1u) / info.blockWidth;
     const rhi::u64 blocksY = (static_cast<rhi::u64>(extent.height) + info.blockHeight - 1u) / info.blockHeight;
@@ -40,9 +42,244 @@ namespace {
     const rhi::u64 samples = sampleCount == 0u ? 1u : static_cast<rhi::u64>(sampleCount);
     if (!MulU64(blocksX, blocksY, blocks) || !MulU64(blocks, info.bytesPerBlock, singleSample) ||
         !MulU64(singleSample, samples, total)) {
-        return UINT64_MAX;
+        return false;
     }
-    return total;
+    outBytes = total;
+    return true;
+}
+
+[[nodiscard]] rhi::u64 EstimateAttachmentBytes(rhi::Extent2D extent, rhi::Format format, rhi::u32 sampleCount) noexcept {
+    rhi::u64 total = 0u;
+    return TryEstimateAttachmentBytes(extent, format, sampleCount, total) ? total : UINT64_MAX;
+}
+
+[[nodiscard]] bool TryEstimateRenderTargetBytes(const RenderTargetDesc& desc, rhi::u64& outBytes) noexcept {
+    outBytes = 0u;
+    rhi::u64 colorBytes = 0u;
+    if (!TryEstimateAttachmentBytes(desc.extent, desc.colorFormat, desc.sampleCount, colorBytes)) {
+        return false;
+    }
+    if (!desc.hasDepth) {
+        outBytes = colorBytes;
+        return true;
+    }
+    rhi::u64 depthBytes = 0u;
+    if (!TryEstimateAttachmentBytes(desc.extent, desc.depthFormat, desc.sampleCount, depthBytes)) {
+        return false;
+    }
+    return AddU64(colorBytes, depthBytes, outBytes);
+}
+
+[[nodiscard]] bool RenderTargetHasAnyHandle(const RenderTarget& target) noexcept {
+    return target.ColorTexture().IsValid() || target.DepthTexture().IsValid() || target.ColorView().IsValid() ||
+           target.DepthView().IsValid() || target.StencilView().IsValid();
+}
+
+[[nodiscard]] rhi::u32 RenderTargetOwnerEpoch(const RenderTarget& target) noexcept {
+    if (target.ColorTexture().IsValid()) {
+        return target.ColorTexture().DeviceEpoch();
+    }
+    if (target.ColorView().IsValid()) {
+        return target.ColorView().DeviceEpoch();
+    }
+    if (target.DepthTexture().IsValid()) {
+        return target.DepthTexture().DeviceEpoch();
+    }
+    if (target.DepthView().IsValid()) {
+        return target.DepthView().DeviceEpoch();
+    }
+    if (target.StencilView().IsValid()) {
+        return target.StencilView().DeviceEpoch();
+    }
+    return 0u;
+}
+
+[[nodiscard]] bool IsValidDepthViewAspect(rhi::Format depthFormat, rhi::TextureAspect aspect) noexcept {
+    switch (aspect) {
+        case rhi::TextureAspect::Depth: return rhi::IsDepthFormat(depthFormat);
+        case rhi::TextureAspect::Stencil: return rhi::IsStencilFormat(depthFormat);
+        case rhi::TextureAspect::All: return rhi::IsDepthFormat(depthFormat) || rhi::IsStencilFormat(depthFormat);
+        case rhi::TextureAspect::Color:
+        default: return false;
+    }
+}
+
+[[nodiscard]] Result<void> ValidateRenderTargetDesc(const rhi::IDevice& device, const RenderTargetDesc& desc,
+                                                    rhi::TextureUsage& outColorUsage,
+                                                    rhi::TextureUsage& outDepthUsage) noexcept {
+    outColorUsage = rhi::TextureUsage::None;
+    outDepthUsage = rhi::TextureUsage::None;
+    if (device.IsLost()) {
+        const ErrorCode lostCode = device.LostReason() != ErrorCode::Ok ? device.LostReason() : ErrorCode::DeviceLost;
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(lostCode, "Render.RenderTarget", "device is lost", 20));
+    }
+    if (device.GetEpoch() == 0u) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.RenderTarget", "device epoch is invalid", 21));
+    }
+    if (desc.extent.width == 0u || desc.extent.height == 0u) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget", "render target extent is zero", 2));
+    }
+    const rhi::Limits& limits = device.GetLimits();
+    if (limits.maxTextureDimension2D == 0u || desc.extent.width > limits.maxTextureDimension2D ||
+        desc.extent.height > limits.maxTextureDimension2D) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.RenderTarget",
+                                                         "render target extent exceeds device limits", 22));
+    }
+    if (desc.sampleCount == 0u || (desc.sampleCount & (desc.sampleCount - 1u)) != 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                         "sample count must be a nonzero power of two", 3));
+    }
+    if (desc.sampleCount > 8u) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "unsupported sample count", 3));
+    }
+    if (desc.colorFormat == rhi::Format::Undefined || !rhi::IsKnownFormat(desc.colorFormat)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                         "color format is undefined or unknown", 23));
+    }
+    if (!rhi::IsColorFormat(desc.colorFormat)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                         "color format must be a color format", 24));
+    }
+    if (desc.hasDepth) {
+        if (desc.depthFormat == rhi::Format::Undefined || !rhi::IsKnownFormat(desc.depthFormat)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                             "depth target has undefined or unknown format", 4));
+        }
+        if (!rhi::IsDepthFormat(desc.depthFormat) && !rhi::IsStencilFormat(desc.depthFormat)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                             "depth format must be a depth or stencil format", 25));
+        }
+    }
+
+    constexpr rhi::u32 kKnownTextureUsage = static_cast<rhi::u32>(rhi::TextureUsage::Sampled) |
+                                            static_cast<rhi::u32>(rhi::TextureUsage::ColorAttachment) |
+                                            static_cast<rhi::u32>(rhi::TextureUsage::DepthStencilAttachment) |
+                                            static_cast<rhi::u32>(rhi::TextureUsage::Storage) |
+                                            static_cast<rhi::u32>(rhi::TextureUsage::CopySrc) |
+                                            static_cast<rhi::u32>(rhi::TextureUsage::CopyDst) |
+                                            static_cast<rhi::u32>(rhi::TextureUsage::Present);
+
+    const rhi::u8 sampleBit = desc.sampleCount == 1u ? 0x01u
+                                                     : (desc.sampleCount == 2u ? 0x02u
+                                                                               : (desc.sampleCount == 4u ? 0x04u : 0x08u));
+    const rhi::FormatCapabilities colorCaps = device.GetFormatCapabilities(desc.colorFormat);
+    if (colorCaps.status != rhi::CapabilityStatus::Supported || !colorCaps.renderAttachment) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget",
+                                                         "color format is not supported as render attachment", 5));
+    }
+    if ((colorCaps.msaaSampleMask & sampleBit) == 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget",
+                                                         "color format does not support requested MSAA sample count", 6));
+    }
+    rhi::TextureUsage resolvedColorUsage = desc.colorUsage;
+    if (resolvedColorUsage == rhi::TextureUsage::None) {
+        resolvedColorUsage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::CopySrc;
+        if (desc.sampleCount == 1u) {
+            resolvedColorUsage = resolvedColorUsage | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+        }
+    } else {
+        if ((static_cast<rhi::u32>(resolvedColorUsage) & ~kKnownTextureUsage) != 0u) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                             "explicit colorUsage contains unknown flags", 7));
+        }
+        if (!rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::ColorAttachment) ||
+            rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::DepthStencilAttachment)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                             "explicit colorUsage must include ColorAttachment only", 7));
+        }
+        if (desc.sampleCount > 1u &&
+            (rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::Sampled) ||
+             rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::Storage) ||
+             rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::CopyDst) ||
+             rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::Present))) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                             "multisampled color target forbids sampled/storage/copy-dst/present",
+                                                             7));
+        }
+    }
+    if ((rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::Sampled) && !colorCaps.sampled) ||
+        (rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::CopySrc) && !colorCaps.copySrc) ||
+        (rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::CopyDst) && !colorCaps.copyDst) ||
+        (rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::Storage) &&
+         (!colorCaps.storage || !rhi::HasFeature(device.GetFeatures(), rhi::Feature::StorageTexture)))) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget",
+                                                         "requested colorUsage unsupported for color format", 8));
+    }
+
+    rhi::TextureUsage resolvedDepthUsage = rhi::TextureUsage::None;
+    if (desc.hasDepth) {
+        const rhi::FormatCapabilities depthCaps = device.GetFormatCapabilities(desc.depthFormat);
+        if (depthCaps.status != rhi::CapabilityStatus::Supported || !depthCaps.renderAttachment) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget",
+                                                             "depth format is not supported as depth-stencil attachment",
+                                                             9));
+        }
+        if ((depthCaps.msaaSampleMask & sampleBit) == 0u) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget",
+                                                             "depth format does not support requested MSAA sample count",
+                                                             10));
+        }
+        if (!IsValidDepthViewAspect(desc.depthFormat, desc.depthViewAspect)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                             "depthViewAspect is incompatible with depth format", 26));
+        }
+        if (desc.hasStencilView && !rhi::IsStencilFormat(desc.depthFormat)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                             "hasStencilView requires a stencil-capable depth format",
+                                                             11));
+        }
+        resolvedDepthUsage = desc.depthUsage;
+        if (resolvedDepthUsage == rhi::TextureUsage::None) {
+            resolvedDepthUsage = rhi::TextureUsage::DepthStencilAttachment;
+            if (depthCaps.copySrc) {
+                resolvedDepthUsage = resolvedDepthUsage | rhi::TextureUsage::CopySrc;
+            }
+            if (desc.sampleCount == 1u && depthCaps.sampled) {
+                resolvedDepthUsage = resolvedDepthUsage | rhi::TextureUsage::Sampled;
+            }
+        } else {
+            if ((static_cast<rhi::u32>(resolvedDepthUsage) & ~kKnownTextureUsage) != 0u) {
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                                 "explicit depthUsage contains unknown flags", 12));
+            }
+            if (!rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::DepthStencilAttachment) ||
+                rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::ColorAttachment) ||
+                rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::Present)) {
+                return Result<void>::Failure(
+                        NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                            "explicit depthUsage must include DepthStencilAttachment only", 12));
+            }
+            if (desc.sampleCount > 1u &&
+                (rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::Sampled) ||
+                 rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::Storage) ||
+                 rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::CopyDst))) {
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget",
+                                                                 "multisampled depth target forbids sampled/storage/copy-dst",
+                                                                 12));
+            }
+        }
+        if ((rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::Sampled) && !depthCaps.sampled) ||
+            (rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::CopySrc) && !depthCaps.copySrc) ||
+            (rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::CopyDst) && !depthCaps.copyDst) ||
+            (rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::Storage) &&
+             (!depthCaps.storage || !rhi::HasFeature(device.GetFeatures(), rhi::Feature::StorageTexture)))) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget",
+                                                             "requested depthUsage unsupported for depth format", 13));
+        }
+    }
+
+    rhi::u64 estimatedBytes = 0u;
+    if (!TryEstimateRenderTargetBytes(desc, estimatedBytes)) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "Render.RenderTarget", "render target byte size overflow", 27));
+    }
+
+    outColorUsage = resolvedColorUsage;
+    outDepthUsage = resolvedDepthUsage;
+    return Result<void>::Success();
 }
 
 } // namespace
@@ -217,76 +454,15 @@ rhi::u64 RenderTarget::EstimatedBytes() const noexcept {
 }
 
 Result<void> RenderTarget::Create(rhi::IDevice& device, const RenderTargetDesc& desc) noexcept {
-    if (IsValid()) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.RenderTarget", "render target already owns handles", 1));
+    if (RenderTargetHasAnyHandle(*this)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.RenderTarget",
+                                                         "render target already owns handles", 1));
     }
-    if (desc.extent.width == 0 || desc.extent.height == 0) {
-        return Result<void>::Failure(
-                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget", "render target extent is zero", 2));
-    }
-    if (desc.sampleCount != 1 && desc.sampleCount != 2 && desc.sampleCount != 4 && desc.sampleCount != 8) {
-        return Result<void>::Failure(
-                NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "unsupported sample count", 3));
-    }
-    if (desc.hasDepth && desc.depthFormat == rhi::Format::Undefined) {
-        return Result<void>::Failure(
-                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget", "depth target has undefined format", 4));
-    }
-    const rhi::u8 sampleBit = desc.sampleCount == 1u ? 0x01u
-                                                     : (desc.sampleCount == 2u ? 0x02u
-                                                                               : (desc.sampleCount == 4u ? 0x04u : 0x08u));
-    const rhi::FormatCapabilities colorCaps = device.GetFormatCapabilities(desc.colorFormat);
-    if (colorCaps.status != rhi::CapabilityStatus::Supported || !colorCaps.renderAttachment) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "color format is not supported as render attachment", 5));
-    }
-    if ((colorCaps.msaaSampleMask & sampleBit) == 0u) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "color format does not support requested MSAA sample count", 6));
-    }
-    rhi::TextureUsage resolvedColorUsage = desc.colorUsage;
-    if (resolvedColorUsage == rhi::TextureUsage::None) {
-        resolvedColorUsage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::CopySrc;
-        if (desc.sampleCount == 1u) {
-            resolvedColorUsage = resolvedColorUsage | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
-        }
-    } else if (!rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::ColorAttachment)) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget", "explicit colorUsage must include ColorAttachment", 7));
-    }
-    if ((rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::Sampled) && !colorCaps.sampled) ||
-        (rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::CopySrc) && !colorCaps.copySrc) ||
-        (rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::CopyDst) && !colorCaps.copyDst) ||
-        (rhi::HasUsage(resolvedColorUsage, rhi::TextureUsage::Storage) && !colorCaps.storage)) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "requested colorUsage unsupported for color format", 8));
-    }
-
+    rhi::TextureUsage resolvedColorUsage = rhi::TextureUsage::None;
     rhi::TextureUsage resolvedDepthUsage = rhi::TextureUsage::None;
-    if (desc.hasDepth) {
-        const rhi::FormatCapabilities depthCaps = device.GetFormatCapabilities(desc.depthFormat);
-        if (depthCaps.status != rhi::CapabilityStatus::Supported || !depthCaps.renderAttachment) {
-            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "depth format is not supported as depth-stencil attachment", 9));
-        }
-        if ((depthCaps.msaaSampleMask & sampleBit) == 0u) {
-            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "depth format does not support requested MSAA sample count", 10));
-        }
-        if (desc.hasStencilView && !rhi::IsStencilFormat(desc.depthFormat)) {
-            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget", "hasStencilView requires a stencil-capable depth format", 11));
-        }
-        resolvedDepthUsage = desc.depthUsage;
-        if (resolvedDepthUsage == rhi::TextureUsage::None) {
-            resolvedDepthUsage = rhi::TextureUsage::DepthStencilAttachment;
-            if (depthCaps.copySrc) {
-                resolvedDepthUsage = resolvedDepthUsage | rhi::TextureUsage::CopySrc;
-            }
-            if (desc.sampleCount == 1u && depthCaps.sampled) {
-                resolvedDepthUsage = resolvedDepthUsage | rhi::TextureUsage::Sampled;
-            }
-        } else if (!rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::DepthStencilAttachment)) {
-            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.RenderTarget", "explicit depthUsage must include DepthStencilAttachment", 12));
-        }
-        if ((rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::Sampled) && !depthCaps.sampled) ||
-            (rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::CopySrc) && !depthCaps.copySrc) ||
-            (rhi::HasUsage(resolvedDepthUsage, rhi::TextureUsage::CopyDst) && !depthCaps.copyDst)) {
-            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "Render.RenderTarget", "requested depthUsage unsupported for depth format", 13));
-        }
+    const Result<void> validated = ValidateRenderTargetDesc(device, desc, resolvedColorUsage, resolvedDepthUsage);
+    if (validated.IsErr()) {
+        return validated;
     }
 
     rhi::TextureDesc colorDesc;
@@ -304,12 +480,19 @@ Result<void> RenderTarget::Create(rhi::IDevice& device, const RenderTargetDesc& 
     if (color.IsErr()) {
         return Result<void>::Failure(color.GetError());
     }
+    if (!color.Value().IsValid()) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "Render.RenderTarget",
+                                                         "device returned invalid color texture handle", 28));
+    }
     rhi::TextureViewDesc viewDesc;
     viewDesc.label = StringView("RenderTargetColorView");
     const Result<rhi::TextureViewHandle> colorView = device.CreateTextureView(color.Value(), viewDesc);
-    if (colorView.IsErr()) {
+    if (colorView.IsErr() || !colorView.Value().IsValid()) {
         (void)device.DestroyTexture(color.Value());
-        return Result<void>::Failure(colorView.GetError());
+        return colorView.IsErr()
+                       ? Result<void>::Failure(colorView.GetError())
+                       : Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "Render.RenderTarget",
+                                                                   "device returned invalid color view handle", 29));
     }
     rhi::TextureHandle depth;
     rhi::TextureViewHandle depthView;
@@ -327,21 +510,28 @@ Result<void> RenderTarget::Create(rhi::IDevice& device, const RenderTargetDesc& 
         depthDesc.sampleCount = desc.sampleCount;
         depthDesc.usage = resolvedDepthUsage;
         const Result<rhi::TextureHandle> depthTexture = device.CreateTexture(depthDesc);
-        if (depthTexture.IsErr()) {
+        if (depthTexture.IsErr() || !depthTexture.Value().IsValid()) {
             (void)device.DestroyTextureView(colorView.Value());
             (void)device.DestroyTexture(color.Value());
-            return Result<void>::Failure(depthTexture.GetError());
+            return depthTexture.IsErr()
+                           ? Result<void>::Failure(depthTexture.GetError())
+                           : Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "Render.RenderTarget",
+                                                                       "device returned invalid depth texture handle",
+                                                                       30));
         }
         depth = depthTexture.Value();
         rhi::TextureViewDesc depthViewDesc;
         depthViewDesc.label = StringView("RenderTargetDepthView");
         depthViewDesc.range.aspect = desc.depthViewAspect;
         const Result<rhi::TextureViewHandle> createdDepthView = device.CreateTextureView(depth, depthViewDesc);
-        if (createdDepthView.IsErr()) {
+        if (createdDepthView.IsErr() || !createdDepthView.Value().IsValid()) {
             (void)device.DestroyTexture(depth);
             (void)device.DestroyTextureView(colorView.Value());
             (void)device.DestroyTexture(color.Value());
-            return Result<void>::Failure(createdDepthView.GetError());
+            return createdDepthView.IsErr()
+                           ? Result<void>::Failure(createdDepthView.GetError())
+                           : Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "Render.RenderTarget",
+                                                                       "device returned invalid depth view handle", 31));
         }
         depthView = createdDepthView.Value();
         if (desc.hasStencilView) {
@@ -349,12 +539,16 @@ Result<void> RenderTarget::Create(rhi::IDevice& device, const RenderTargetDesc& 
             stencilViewDesc.label = StringView("RenderTargetStencilView");
             stencilViewDesc.range.aspect = rhi::TextureAspect::Stencil;
             const Result<rhi::TextureViewHandle> createdStencilView = device.CreateTextureView(depth, stencilViewDesc);
-            if (createdStencilView.IsErr()) {
+            if (createdStencilView.IsErr() || !createdStencilView.Value().IsValid()) {
                 (void)device.DestroyTextureView(depthView);
                 (void)device.DestroyTexture(depth);
                 (void)device.DestroyTextureView(colorView.Value());
                 (void)device.DestroyTexture(color.Value());
-                return Result<void>::Failure(createdStencilView.GetError());
+                return createdStencilView.IsErr()
+                               ? Result<void>::Failure(createdStencilView.GetError())
+                               : Result<void>::Failure(NOVA_RHI_MAKE_ERROR(
+                                         ErrorCode::InvalidHandle, "Render.RenderTarget",
+                                         "device returned invalid stencil view handle", 32));
             }
             stencilView = createdStencilView.Value();
         }
@@ -376,9 +570,19 @@ Result<void> RenderTarget::Create(rhi::IDevice& device, const RenderTargetDesc& 
 }
 
 Result<void> RenderTarget::Destroy(rhi::IDevice& device) noexcept {
-    if (!IsValid() && !m_depth.IsValid()) {
+    if (!RenderTargetHasAnyHandle(*this)) {
         ResetFields();
         return Result<void>::Success();
+    }
+    const rhi::u32 ownerEpoch = RenderTargetOwnerEpoch(*this);
+    if (ownerEpoch != 0u && device.GetEpoch() != ownerEpoch) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "Render.RenderTarget",
+                                                         "render target belongs to a different device epoch", 1));
+    }
+    if (device.IsLost()) {
+        const ErrorCode lostCode = device.LostReason() != ErrorCode::Ok ? device.LostReason() : ErrorCode::DeviceLost;
+        ResetFields();
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(lostCode, "Render.RenderTarget", "device is lost", 2));
     }
     Error firstError;
     bool failed = false;
@@ -388,37 +592,44 @@ Result<void> RenderTarget::Destroy(rhi::IDevice& device) noexcept {
             firstError = error;
         }
     };
-    if (m_colorView.IsValid()) {
-        const Result<void> result = device.DestroyTextureView(m_colorView);
-        if (result.IsErr()) {
-            recordError(result.GetError());
+    auto destroyView = [&](rhi::TextureViewHandle& handle) {
+        if (!handle.IsValid()) {
+            return;
         }
-    }
-    if (m_depthView.IsValid()) {
-        const Result<void> result = device.DestroyTextureView(m_depthView);
-        if (result.IsErr()) {
+        const Result<void> result = device.DestroyTextureView(handle);
+        if (result.IsOk()) {
+            handle = rhi::TextureViewHandle();
+        } else {
             recordError(result.GetError());
+            if (result.Code() == ErrorCode::InvalidHandle) {
+                handle = rhi::TextureViewHandle();
+            }
         }
-    }
-    if (m_stencilView.IsValid()) {
-        const Result<void> result = device.DestroyTextureView(m_stencilView);
-        if (result.IsErr()) {
+    };
+    auto destroyTexture = [&](rhi::TextureHandle& handle) {
+        if (!handle.IsValid()) {
+            return;
+        }
+        const Result<void> result = device.DestroyTexture(handle);
+        if (result.IsOk()) {
+            handle = rhi::TextureHandle();
+        } else {
             recordError(result.GetError());
+            if (result.Code() == ErrorCode::InvalidHandle) {
+                handle = rhi::TextureHandle();
+            }
         }
+    };
+    destroyView(m_colorView);
+    destroyView(m_depthView);
+    destroyView(m_stencilView);
+    destroyTexture(m_color);
+    destroyTexture(m_depth);
+    if (!RenderTargetHasAnyHandle(*this)) {
+        ResetFields();
+    } else {
+        m_hasDepth = m_depth.IsValid() && m_depthView.IsValid();
     }
-    if (m_color.IsValid()) {
-        const Result<void> result = device.DestroyTexture(m_color);
-        if (result.IsErr()) {
-            recordError(result.GetError());
-        }
-    }
-    if (m_depth.IsValid()) {
-        const Result<void> result = device.DestroyTexture(m_depth);
-        if (result.IsErr()) {
-            recordError(result.GetError());
-        }
-    }
-    ResetFields();
     if (failed) {
         return Result<void>::Failure(firstError);
     }
@@ -427,12 +638,28 @@ Result<void> RenderTarget::Destroy(rhi::IDevice& device) noexcept {
 
 Result<void> WindowRenderTargets::Resize(rhi::IDevice& device, rhi::Extent2D extent, rhi::Format colorFormat,
                                          rhi::Format depthFormat) noexcept {
-    ++m_resizeCount;
-    if (extent.width == 0 || extent.height == 0) {
-        const Result<void> released = m_current.Destroy(device);
+    if (RenderTargetHasAnyHandle(m_current)) {
+        const rhi::u32 ownerEpoch = RenderTargetOwnerEpoch(m_current);
+        if (ownerEpoch != 0u && device.GetEpoch() != ownerEpoch) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "Render.WindowTargets",
+                                                             "window render target belongs to a different device epoch",
+                                                             1));
+        }
+    }
+    if (extent.width == 0u || extent.height == 0u) {
+        if (RenderTargetHasAnyHandle(m_current)) {
+            const Result<void> released = m_current.Destroy(device);
+            if (released.IsErr()) {
+                if (!RenderTargetHasAnyHandle(m_current)) {
+                    m_extent = rhi::Extent2D{0, 0};
+                }
+                return released;
+            }
+        }
         m_extent = rhi::Extent2D{0, 0};
         ++m_generation;
-        return released;
+        ++m_resizeCount;
+        return Result<void>::Success();
     }
     RenderTargetDesc desc;
     desc.extent = extent;
@@ -445,24 +672,42 @@ Result<void> WindowRenderTargets::Resize(rhi::IDevice& device, rhi::Extent2D ext
     if (created.IsErr()) {
         return created;
     }
-    if (m_current.IsValid()) {
+    if (RenderTargetHasAnyHandle(m_current)) {
         const Result<void> destroyed = m_current.Destroy(device);
         if (destroyed.IsErr()) {
             (void)next.Destroy(device);
+            if (!RenderTargetHasAnyHandle(m_current)) {
+                m_extent = rhi::Extent2D{0, 0};
+            }
             return destroyed;
         }
     }
     m_current = std::move(next);
     m_extent = extent;
     ++m_generation;
+    ++m_resizeCount;
     return Result<void>::Success();
 }
 
 Result<void> WindowRenderTargets::Release(rhi::IDevice& device) noexcept {
-    const Result<void> released = m_current.Destroy(device);
+    if (RenderTargetHasAnyHandle(m_current)) {
+        const rhi::u32 ownerEpoch = RenderTargetOwnerEpoch(m_current);
+        if (ownerEpoch != 0u && device.GetEpoch() != ownerEpoch) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "Render.WindowTargets",
+                                                             "window render target belongs to a different device epoch",
+                                                             2));
+        }
+        const Result<void> released = m_current.Destroy(device);
+        if (released.IsErr()) {
+            if (!RenderTargetHasAnyHandle(m_current)) {
+                m_extent = rhi::Extent2D{0, 0};
+            }
+            return released;
+        }
+    }
     m_extent = rhi::Extent2D{0, 0};
     ++m_generation;
-    return released;
+    return Result<void>::Success();
 }
 
 // ---- TransientRenderTargetPool --------------------------------------------
@@ -470,14 +715,26 @@ Result<void> WindowRenderTargets::Release(rhi::IDevice& device) noexcept {
 Result<void> TransientRenderTargetPool::Initialize(AllocatorContext allocator, rhi::u32 maxEntries,
                                                    rhi::u64 maxResidentBytes) noexcept {
     if (!allocator.IsValid() || maxEntries == 0u || maxResidentBytes == 0u) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.TransientPool", "invalid transient render target pool parameters", 0));
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.TransientPool",
+                                                         "invalid transient render target pool parameters", 0));
+    }
+    if (m_initialized) {
+        for (size_t i = 0; i < m_entries.Size(); ++i) {
+            const PoolEntry* entry = m_entries.TryGet(i);
+            if (entry != nullptr && (entry->inUse || RenderTargetHasAnyHandle(entry->target))) {
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(
+                        ErrorCode::InvalidState, "Render.TransientPool",
+                        "transient pool still owns live targets; call Reset before re-initializing", 2));
+            }
+        }
+    }
+    Array<PoolEntry> nextEntries(allocator);
+    if (!nextEntries.Reserve(maxEntries)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "Render.TransientPool",
+                                                         "pool entry allocation failed", 1));
     }
     m_allocator = allocator;
-    m_entries = Array<PoolEntry>(allocator);
-    if (!m_entries.Reserve(maxEntries)) {
-        m_entries.Reset();
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "Render.TransientPool", "pool entry allocation failed", 1));
-    }
+    m_entries = std::move(nextEntries);
     m_maxEntries = maxEntries;
     m_maxResidentBytes = maxResidentBytes;
     m_activeCount = 0u;
@@ -492,10 +749,14 @@ Result<void> TransientRenderTargetPool::Initialize(AllocatorContext allocator, r
 
 Result<rhi::u32> TransientRenderTargetPool::Acquire(rhi::IDevice& device, const RenderTargetDesc& desc) noexcept {
     if (!m_initialized) {
-        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.TransientPool", "transient pool not initialized", 0));
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.TransientPool",
+                                                             "transient pool not initialized", 0));
     }
-    if (device.IsLost()) {
-        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::DeviceLost, "Render.TransientPool", "device is lost", 0));
+    rhi::TextureUsage unusedColorUsage = rhi::TextureUsage::None;
+    rhi::TextureUsage unusedDepthUsage = rhi::TextureUsage::None;
+    const Result<void> validated = ValidateRenderTargetDesc(device, desc, unusedColorUsage, unusedDepthUsage);
+    if (validated.IsErr()) {
+        return Result<rhi::u32>::Failure(validated.GetError());
     }
     const rhi::u32 epoch = device.GetEpoch();
 
@@ -524,25 +785,49 @@ Result<rhi::u32> TransientRenderTargetPool::Acquire(rhi::IDevice& device, const 
         return Result<rhi::u32>::Success(static_cast<rhi::u32>(i));
     }
 
-    // Reclaim completed idle entries if we are at entry cap or would exceed residency budget.
-    const rhi::u64 colorEst = EstimateAttachmentBytes(desc.extent, desc.colorFormat, desc.sampleCount);
-    const rhi::u64 depthEst = desc.hasDepth ? EstimateAttachmentBytes(desc.extent, desc.depthFormat, desc.sampleCount) : 0u;
     rhi::u64 neededBytes = 0u;
-    if (!AddU64(colorEst, depthEst, neededBytes)) {
-        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "Render.TransientPool", "transient target size overflow", 1));
+    if (!TryEstimateRenderTargetBytes(desc, neededBytes)) {
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "Render.TransientPool",
+                                                             "transient target size overflow", 1));
     }
     if (neededBytes > m_maxResidentBytes) {
-        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool", "transient target exceeds pool residency budget", 2));
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool",
+                                                             "transient target exceeds pool residency budget", 2));
     }
+
     size_t validCount = 0u;
+    size_t reclaimableSlots = 0u;
+    rhi::u64 reclaimableBytes = 0u;
     for (size_t i = 0; i < m_entries.Size(); ++i) {
-        if (m_entries.TryGet(i)->target.IsValid()) {
+        const PoolEntry* entry = m_entries.TryGet(i);
+        if (RenderTargetHasAnyHandle(entry->target)) {
             ++validCount;
+            if (!entry->inUse) {
+                const bool crossEpoch = entry->deviceEpoch != epoch;
+                const bool fenceDone = !entry->hasRetireToken || device.IsComplete(entry->retireToken);
+                if (crossEpoch || fenceDone) {
+                    ++reclaimableSlots;
+                    rhi::u64 nextReclaim = 0u;
+                    reclaimableBytes = AddU64(reclaimableBytes, entry->estimatedBytes, nextReclaim) ? nextReclaim : UINT64_MAX;
+                }
+            }
         }
     }
-    if (validCount >= m_maxEntries ||
-        (m_residentBytes > m_maxResidentBytes - neededBytes)) {
-        const rhi::u64 targetResidency = m_maxResidentBytes - neededBytes;
+
+    const rhi::u64 targetResidency = m_maxResidentBytes - neededBytes;
+    const size_t minValidAfterReclaim = validCount >= reclaimableSlots ? (validCount - reclaimableSlots) : 0u;
+    const rhi::u64 minResidentAfterReclaim =
+            m_residentBytes >= reclaimableBytes ? (m_residentBytes - reclaimableBytes) : 0u;
+    if (minValidAfterReclaim >= m_maxEntries) {
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool",
+                                                             "transient target pool entry capacity exhausted", 3));
+    }
+    if (minResidentAfterReclaim > targetResidency) {
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool",
+                                                             "transient target pool residency budget exhausted", 4));
+    }
+
+    if (validCount >= m_maxEntries || m_residentBytes > targetResidency) {
         const Result<void> reclaimed = ReclaimCompleted(device, targetResidency);
         if (reclaimed.IsErr()) {
             return Result<rhi::u32>::Failure(reclaimed.GetError());
@@ -552,16 +837,23 @@ Result<rhi::u32> TransientRenderTargetPool::Acquire(rhi::IDevice& device, const 
     // Find an empty/destroyed slot or append if under m_maxEntries.
     size_t targetSlot = m_entries.Size();
     for (size_t i = 0; i < m_entries.Size(); ++i) {
-        if (!m_entries.TryGet(i)->inUse && !m_entries.TryGet(i)->target.IsValid()) {
+        const PoolEntry* entry = m_entries.TryGet(i);
+        if (!entry->inUse && !RenderTargetHasAnyHandle(entry->target)) {
             targetSlot = i;
             break;
         }
     }
     if (targetSlot == m_entries.Size() && m_entries.Size() >= m_maxEntries) {
-        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool", "transient target pool entry capacity exhausted", 3));
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool",
+                                                             "transient target pool entry capacity exhausted", 3));
     }
-    if (m_residentBytes > m_maxResidentBytes - neededBytes) {
-        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool", "transient target pool residency budget exhausted", 4));
+    if (m_residentBytes > targetResidency) {
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "Render.TransientPool",
+                                                             "transient target pool residency budget exhausted", 4));
+    }
+    if (targetSlot == m_entries.Size() && !m_entries.Reserve(m_entries.Size() + 1u)) {
+        return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "Render.TransientPool",
+                                                             "pool entry reserve failed", 5));
     }
 
     PoolEntry fresh{};
@@ -576,11 +868,11 @@ Result<rhi::u32> TransientRenderTargetPool::Acquire(rhi::IDevice& device, const 
     fresh.hasRetireToken = false;
 
     if (targetSlot == m_entries.Size()) {
-        if (!m_entries.Reserve(m_entries.Size() + 1u)) {
+        if (!m_entries.TryPushBack(std::move(fresh))) {
             (void)fresh.target.Destroy(device);
-            return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "Render.TransientPool", "pool entry reserve failed", 5));
+            return Result<rhi::u32>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "Render.TransientPool",
+                                                                 "pool entry push failed", 6));
         }
-        (void)m_entries.TryPushBack(std::move(fresh));
     } else {
         *m_entries.TryGet(targetSlot) = std::move(fresh);
     }
@@ -600,14 +892,22 @@ Result<rhi::u32> TransientRenderTargetPool::Acquire(rhi::IDevice& device, const 
 
 Result<void> TransientRenderTargetPool::Release(rhi::u32 entryIndex, rhi::SubmissionToken retireToken) noexcept {
     if (!m_initialized || entryIndex >= m_entries.Size()) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.TransientPool", "invalid transient pool entry index", entryIndex));
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.TransientPool",
+                                                         "invalid transient pool entry index", entryIndex));
     }
     PoolEntry* entry = m_entries.TryGet(entryIndex);
     if (!entry->inUse) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.TransientPool", "transient pool entry is not currently acquired", entryIndex));
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.TransientPool",
+                                                         "transient pool entry is not currently acquired", entryIndex));
+    }
+    if ((retireToken.value != 0u) != (retireToken.epoch != 0u)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.TransientPool",
+                                                         "retire token is malformed", entryIndex));
     }
     if (retireToken.IsValid() && retireToken.epoch != entry->deviceEpoch) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.TransientPool", "retire token epoch mismatches transient pool entry", entryIndex));
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.TransientPool",
+                                                         "retire token epoch mismatches transient pool entry",
+                                                         entryIndex));
     }
     entry->inUse = false;
     entry->retireToken = retireToken;
@@ -628,7 +928,7 @@ Result<void> TransientRenderTargetPool::ReclaimCompleted(rhi::IDevice& device,
     const bool deviceLost = device.IsLost();
     size_t validCount = 0u;
     for (size_t i = 0; i < m_entries.Size(); ++i) {
-        if (m_entries.TryGet(i)->target.IsValid()) {
+        if (RenderTargetHasAnyHandle(m_entries.TryGet(i)->target)) {
             ++validCount;
         }
     }
@@ -636,7 +936,7 @@ Result<void> TransientRenderTargetPool::ReclaimCompleted(rhi::IDevice& device,
     bool failed = false;
     for (size_t i = 0; i < m_entries.Size(); ++i) {
         PoolEntry* entry = m_entries.TryGet(i);
-        if (entry->inUse || !entry->target.IsValid()) {
+        if (entry->inUse || !RenderTargetHasAnyHandle(entry->target)) {
             continue;
         }
         const bool crossEpoch = entry->deviceEpoch != epoch;
@@ -653,6 +953,9 @@ Result<void> TransientRenderTargetPool::ReclaimCompleted(rhi::IDevice& device,
             if (destroyed.IsErr() && !failed) {
                 failed = true;
                 firstError = destroyed.GetError();
+            }
+            if (RenderTargetHasAnyHandle(entry->target)) {
+                continue;
             }
         } else {
             // Cross-epoch or lost-device handles cannot be destroyed on the active device.
@@ -681,24 +984,53 @@ Result<void> TransientRenderTargetPool::Reset(rhi::IDevice& device) noexcept {
     const bool deviceLost = device.IsLost();
     Error firstError{};
     bool failed = false;
+    bool anySurvivingHandles = false;
     for (size_t i = 0; i < m_entries.Size(); ++i) {
         PoolEntry* entry = m_entries.TryGet(i);
-        if (entry->target.IsValid()) {
+        if (RenderTargetHasAnyHandle(entry->target)) {
             if (entry->deviceEpoch == epoch && !deviceLost) {
                 const Result<void> destroyed = entry->target.Destroy(device);
                 if (destroyed.IsErr() && !failed) {
                     failed = true;
                     firstError = destroyed.GetError();
                 }
+                if (RenderTargetHasAnyHandle(entry->target)) {
+                    anySurvivingHandles = true;
+                    continue;
+                }
             } else {
                 entry->target = RenderTarget{};
             }
         }
+        entry->inUse = false;
+        entry->hasRetireToken = false;
+        entry->retireToken = rhi::SubmissionToken{};
+        entry->estimatedBytes = 0u;
+        entry->deviceEpoch = 0u;
     }
-    m_entries.Clear();
-    m_activeCount = 0u;
-    m_residentBytes = 0u;
-    m_activeBytes = 0u;
+    if (!anySurvivingHandles) {
+        m_entries.Clear();
+        m_activeCount = 0u;
+        m_residentBytes = 0u;
+        m_activeBytes = 0u;
+    } else {
+        m_activeCount = 0u;
+        m_residentBytes = 0u;
+        m_activeBytes = 0u;
+        for (size_t i = 0; i < m_entries.Size(); ++i) {
+            const PoolEntry* entry = m_entries.TryGet(i);
+            if (!RenderTargetHasAnyHandle(entry->target)) {
+                continue;
+            }
+            rhi::u64 nextResident = 0u;
+            m_residentBytes = AddU64(m_residentBytes, entry->estimatedBytes, nextResident) ? nextResident : UINT64_MAX;
+            if (entry->inUse) {
+                ++m_activeCount;
+                rhi::u64 nextActive = 0u;
+                m_activeBytes = AddU64(m_activeBytes, entry->estimatedBytes, nextActive) ? nextActive : UINT64_MAX;
+            }
+        }
+    }
     if (failed) {
         return Result<void>::Failure(firstError);
     }
