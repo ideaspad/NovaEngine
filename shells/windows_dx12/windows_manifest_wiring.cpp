@@ -15,6 +15,12 @@
 #include "runtime_app.hpp"
 #include "sequence/array.hpp"
 
+namespace nova::runtime2d {
+[[nodiscard]] Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app,
+                                                         StringView themeConfigJsonUtf8) noexcept;
+[[nodiscard]] Result<void> SwitchRuntimeUiTheme(Runtime2DApp& app, StringView themeId) noexcept;
+} // namespace nova::runtime2d
+
 namespace nova::windows {
 namespace {
 
@@ -639,6 +645,86 @@ enum class FieldLookupStatus : uint8_t {
     return ComputeSha256(bytes) == expected;
 }
 
+[[nodiscard]] bool IsJsonNullSlice(StringView slice) noexcept {
+    JsonCursor cur(slice);
+    cur.SkipWs();
+    if (cur.pos + 4u <= cur.size && memcmp(cur.data + cur.pos, "null", 4u) == 0) {
+        cur.pos += 4u;
+        cur.SkipWs();
+        return cur.Eof();
+    }
+    return false;
+}
+
+[[nodiscard]] bool FindArtifactRecordAnyBundle(StringView manifestJson, StringView targetPath,
+                                               bool& outFound, uint64_t& outSize,
+                                               LayoutDigest32& outSha) noexcept {
+    outFound = false;
+    outSize = 0u;
+    outSha = LayoutDigest32{};
+    StringView arrSlice{};
+    const FieldLookupStatus st = FindObjectField(manifestJson, StringView("artifacts"), arrSlice);
+    if (st == FieldLookupStatus::NotFound) {
+        return true;
+    }
+    if (st == FieldLookupStatus::Malformed) {
+        return false;
+    }
+    JsonCursor cur(arrSlice);
+    cur.SkipWs();
+    if (cur.Eof() || cur.Peek() != '[') {
+        return false;
+    }
+    ++cur.pos;
+    cur.SkipWs();
+    if (!cur.Eof() && cur.Peek() == ']') {
+        ++cur.pos;
+        cur.SkipWs();
+        return cur.Eof();
+    }
+    uint32_t matches = 0u;
+    for (;;) {
+        cur.SkipWs();
+        const size_t elemStart = cur.pos;
+        if (!SkipJsonValue(cur, 1u)) {
+            return false;
+        }
+        const StringView elem(cur.data + elemStart, cur.pos - elemStart);
+        char pathBuf[256]{};
+        size_t pathLen = 0u;
+        if (ReadRequiredString(elem, StringView("path"), pathBuf, sizeof(pathBuf), pathLen) &&
+            StringView(pathBuf, pathLen) == targetPath) {
+            char shaBuf[80]{};
+            size_t shaLen = 0u;
+            uint64_t sz = 0u;
+            if (!ReadRequiredU64(elem, StringView("sizeBytes"), sz) ||
+                !ReadRequiredString(elem, StringView("sha256"), shaBuf, sizeof(shaBuf), shaLen) ||
+                !ParseSha256Hex(StringView(shaBuf, shaLen), outSha)) {
+                return false;
+            }
+            outSize = sz;
+            ++matches;
+        }
+        cur.SkipWs();
+        if (cur.Eof()) {
+            return false;
+        }
+        if (cur.Peek() == ']') {
+            ++cur.pos;
+            cur.SkipWs();
+            if (!cur.Eof() || matches > 1u) {
+                return false;
+            }
+            outFound = (matches == 1u);
+            return true;
+        }
+        if (cur.Peek() != ',') {
+            return false;
+        }
+        ++cur.pos;
+    }
+}
+
 [[nodiscard]] bool FindArtifactRecord(StringView manifestJson, StringView targetPath, StringView expectedBundleId,
                                       uint64_t& outSize, LayoutDigest32& outSha) noexcept {
     StringView arrSlice{};
@@ -1175,6 +1261,167 @@ struct ParsedProfileSwitches {
 
 } // namespace
 
+bool IsValidWindowsUiThemeId(StringView themeId) noexcept {
+    if (themeId.IsEmpty() || themeId.Data() == nullptr || themeId.Size() >= 64u) {
+        return false;
+    }
+    const char first = themeId[0];
+    const bool firstOk = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+                         (first >= '0' && first <= '9');
+    if (!firstOk) {
+        return false;
+    }
+    for (size_t i = 0u; i < themeId.Size(); ++i) {
+        const char c = themeId[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+        if (c == '.' && i + 1u < themeId.Size() && themeId[i + 1u] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<WindowsManifestUiThemeConfig> ParseWindowsManifestUiThemeConfig(StringView manifestJson) noexcept {
+    if (!ValidateJsonDocument(manifestJson)) {
+        return Result<WindowsManifestUiThemeConfig>::Failure(
+            MakeWiringError(ErrorCode::IncompatibleContent, "malformed manifest JSON for UI theme config", 60u));
+    }
+    WindowsManifestUiThemeConfig out{};
+
+    StringView uiSlice{};
+    const FieldLookupStatus uiSt = FindObjectField(manifestJson, StringView("ui"), uiSlice);
+    if (uiSt == FieldLookupStatus::Malformed) {
+        return Result<WindowsManifestUiThemeConfig>::Failure(
+            MakeWiringError(ErrorCode::IncompatibleContent, "malformed manifest 'ui' field", 61u));
+    }
+    if (uiSt == FieldLookupStatus::Found && !IsJsonNullSlice(uiSlice)) {
+        JsonCursor uiCur(uiSlice);
+        uiCur.SkipWs();
+        if (uiCur.Eof() || uiCur.Peek() != '{') {
+            return Result<WindowsManifestUiThemeConfig>::Failure(
+                MakeWiringError(ErrorCode::InvalidArgument, "manifest 'ui' must be a JSON object", 62u));
+        }
+        out.hasUiBlock = true;
+
+        StringView dtSlice{};
+        const FieldLookupStatus dtSt = FindObjectField(uiSlice, StringView("defaultTheme"), dtSlice);
+        if (dtSt == FieldLookupStatus::Malformed) {
+            return Result<WindowsManifestUiThemeConfig>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "malformed ui.defaultTheme field", 63u));
+        }
+        if (dtSt == FieldLookupStatus::Found && !IsJsonNullSlice(dtSlice)) {
+            size_t dtLen = 0u;
+            if (!ParseStringSlice(dtSlice, out.defaultTheme, sizeof(out.defaultTheme), dtLen) ||
+                !IsValidWindowsUiThemeId(StringView(out.defaultTheme, dtLen))) {
+                return Result<WindowsManifestUiThemeConfig>::Failure(
+                    MakeWiringError(ErrorCode::InvalidArgument, "invalid ui.defaultTheme identifier", 64u));
+            }
+            out.hasDefaultTheme = true;
+        }
+
+        StringView tjSlice{};
+        const FieldLookupStatus tjSt = FindObjectField(uiSlice, StringView("themesJson"), tjSlice);
+        if (tjSt == FieldLookupStatus::Malformed) {
+            return Result<WindowsManifestUiThemeConfig>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "malformed ui.themesJson field", 65u));
+        }
+        if (tjSt == FieldLookupStatus::Found && !IsJsonNullSlice(tjSlice)) {
+            size_t tjLen = 0u;
+            if (!ParseStringSlice(tjSlice, out.themesJsonPath, sizeof(out.themesJsonPath), tjLen) ||
+                !IsSafeRelativePath(StringView(out.themesJsonPath, tjLen))) {
+                return Result<WindowsManifestUiThemeConfig>::Failure(
+                    MakeWiringError(ErrorCode::InvalidArgument, "unsafe or invalid ui.themesJson path", 66u));
+            }
+            out.hasThemesJson = true;
+        }
+
+        StringView inlineThemesSlice{};
+        const FieldLookupStatus itSt = FindObjectField(uiSlice, StringView("themes"), inlineThemesSlice);
+        if (itSt == FieldLookupStatus::Malformed) {
+            return Result<WindowsManifestUiThemeConfig>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "malformed ui.themes field", 67u));
+        }
+        if (itSt == FieldLookupStatus::Found && !IsJsonNullSlice(inlineThemesSlice)) {
+            JsonCursor itCur(inlineThemesSlice);
+            itCur.SkipWs();
+            if (itCur.Eof() || itCur.Peek() != '[') {
+                return Result<WindowsManifestUiThemeConfig>::Failure(
+                    MakeWiringError(ErrorCode::InvalidArgument, "ui.themes must be a JSON array", 68u));
+            }
+            out.hasInlineThemes = true;
+        }
+    }
+
+    auto applyExtraThemesPath = [&](StringView candidateSlice, uint32_t errPos) noexcept -> Result<void> {
+        char pathBuf[256]{};
+        size_t pathLen = 0u;
+        if (!ParseStringSlice(candidateSlice, pathBuf, sizeof(pathBuf), pathLen) ||
+            !IsSafeRelativePath(StringView(pathBuf, pathLen))) {
+            return Result<void>::Failure(
+                MakeWiringError(ErrorCode::InvalidArgument, "unsafe or invalid uiThemesJson path", errPos));
+        }
+        if (out.hasThemesJson && strcmp(out.themesJsonPath, pathBuf) != 0) {
+            return Result<void>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "conflicting uiThemesJson paths in manifest", errPos));
+        }
+        CopyBounded(out.themesJsonPath, sizeof(out.themesJsonPath), StringView(pathBuf, pathLen));
+        out.hasThemesJson = true;
+        return Result<void>::Success();
+    };
+
+    // Optional top-level uiThemesJson.
+    StringView topThemesSlice{};
+    const FieldLookupStatus topThemesSt = FindObjectField(manifestJson, StringView("uiThemesJson"), topThemesSlice);
+    if (topThemesSt == FieldLookupStatus::Malformed) {
+        return Result<WindowsManifestUiThemeConfig>::Failure(
+            MakeWiringError(ErrorCode::IncompatibleContent, "malformed top-level uiThemesJson", 69u));
+    }
+    if (topThemesSt == FieldLookupStatus::Found && !IsJsonNullSlice(topThemesSlice)) {
+        Result<void> r = applyExtraThemesPath(topThemesSlice, 70u);
+        if (r.IsErr()) {
+            return r.GetError();
+        }
+    }
+
+    // Optional runtime2d.uiThemesJson (emitted by project_builder into bootstrap.pak).
+    StringView r2dSlice{};
+    const FieldLookupStatus r2dSt = FindObjectField(manifestJson, StringView("runtime2d"), r2dSlice);
+    if (r2dSt == FieldLookupStatus::Malformed) {
+        return Result<WindowsManifestUiThemeConfig>::Failure(
+            MakeWiringError(ErrorCode::IncompatibleContent, "malformed runtime2d object", 71u));
+    }
+    if (r2dSt == FieldLookupStatus::Found && !IsJsonNullSlice(r2dSlice)) {
+        JsonCursor r2dCur(r2dSlice);
+        r2dCur.SkipWs();
+        if (!r2dCur.Eof() && r2dCur.Peek() == '{') {
+            StringView r2dThemesSlice{};
+            const FieldLookupStatus r2dThemesSt =
+                FindObjectField(r2dSlice, StringView("uiThemesJson"), r2dThemesSlice);
+            if (r2dThemesSt == FieldLookupStatus::Malformed) {
+                return Result<WindowsManifestUiThemeConfig>::Failure(
+                    MakeWiringError(ErrorCode::IncompatibleContent, "malformed runtime2d.uiThemesJson", 72u));
+            }
+            if (r2dThemesSt == FieldLookupStatus::Found && !IsJsonNullSlice(r2dThemesSlice)) {
+                Result<void> r = applyExtraThemesPath(r2dThemesSlice, 73u);
+                if (r.IsErr()) {
+                    return r.GetError();
+                }
+            }
+        }
+    }
+
+    return Result<WindowsManifestUiThemeConfig>::Success(out);
+}
+
+void UnloadWindowsManifestPlugins(WindowsColdStartState& state,
+                                  WindowsPluginUnloadReport* outReport) noexcept {
+    state.UnloadPlugins(outReport);
+}
+
 Result<ManifestWorkerThreadConfig> LoadWindowsManifestWorkerConfig(StringView explicitPackageDir,
                                                                    AllocatorContext allocator,
                                                                    int32_t defaultPolicy) noexcept {
@@ -1465,6 +1712,108 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
             ErrorCode::IncompatibleContent, "runtime.workerThreads disagrees between manifest and bootstrap", 31u));
     }
 
+    // 3c. Parse & cross-check optional UI theme config (`ui.defaultTheme`, `ui.themesJson`, `runtime2d.uiThemesJson`).
+    Result<WindowsManifestUiThemeConfig> mUiRes = ParseWindowsManifestUiThemeConfig(manifestJson);
+    if (mUiRes.IsErr()) {
+        return mUiRes.GetError();
+    }
+    Result<WindowsManifestUiThemeConfig> bUiRes = ParseWindowsManifestUiThemeConfig(bootJson);
+    if (bUiRes.IsErr()) {
+        return bUiRes.GetError();
+    }
+    const WindowsManifestUiThemeConfig& mUi = mUiRes.Value();
+    const WindowsManifestUiThemeConfig& bUi = bUiRes.Value();
+    if (mUi.hasUiBlock != bUi.hasUiBlock || mUi.hasDefaultTheme != bUi.hasDefaultTheme ||
+        (mUi.hasDefaultTheme && strcmp(mUi.defaultTheme, bUi.defaultTheme) != 0)) {
+        return Result<void>::Failure(MakeWiringError(
+            ErrorCode::IncompatibleContent, "ui.defaultTheme disagrees between manifest and bootstrap", 31u));
+    }
+    if (mUi.hasThemesJson && bUi.hasThemesJson && strcmp(mUi.themesJsonPath, bUi.themesJsonPath) != 0) {
+        return Result<void>::Failure(MakeWiringError(
+            ErrorCode::IncompatibleContent, "uiThemesJson disagrees between manifest and bootstrap", 31u));
+    }
+    char resolvedUiThemesRel[256]{};
+    if (mUi.hasThemesJson) {
+        CopyBounded(resolvedUiThemesRel, sizeof(resolvedUiThemesRel), StringView(mUi.themesJsonPath));
+    } else if (bUi.hasThemesJson) {
+        CopyBounded(resolvedUiThemesRel, sizeof(resolvedUiThemesRel), StringView(bUi.themesJsonPath));
+    }
+
+    Array<uint8_t> uiThemesFileBytes(allocator);
+    char uiThemesFileDefault[64]{};
+    bool hasUiThemesFile = false;
+    if (resolvedUiThemesRel[0] != '\0') {
+        const StringView relView(resolvedUiThemesRel);
+        char artPathBuf[320]{};
+        if (relView.StartsWith(StringView("content/"))) {
+            CopyBounded(artPathBuf, sizeof(artPathBuf), relView);
+        } else if (!JoinPath(artPathBuf, sizeof(artPathBuf), StringView("content"), relView)) {
+            return Result<void>::Failure(MakeWiringError(ErrorCode::InvalidArgument, "uiThemesJson path too long", 31u));
+        }
+        bool hasArtRecord = false;
+        uint64_t artSize = 0u;
+        LayoutDigest32 artSha{};
+        if (!FindArtifactRecordAnyBundle(manifestJson, StringView(artPathBuf), hasArtRecord, artSize, artSha)) {
+            return Result<void>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "invalid uiThemesJson artifact record", 31u));
+        }
+        char fullThemesPath[768]{};
+        if (!JoinPath(fullThemesPath, sizeof(fullThemesPath), StringView(pkgDir), StringView(artPathBuf))) {
+            return Result<void>::Failure(MakeWiringError(ErrorCode::InvalidArgument, "uiThemesJson full path too long", 31u));
+        }
+        if (!FileExistsRegular(fullThemesPath) && !hasArtRecord && !relView.StartsWith(StringView("content/"))) {
+            if (!JoinPath(fullThemesPath, sizeof(fullThemesPath), StringView(pkgDir), relView)) {
+                return Result<void>::Failure(
+                    MakeWiringError(ErrorCode::InvalidArgument, "uiThemesJson fallback path too long", 31u));
+            }
+        }
+        Result<void> readThemes = ReadFileBounded(fullThemesPath, kMaxManifestBytes, allocator, uiThemesFileBytes);
+        if (readThemes.IsErr()) {
+            return readThemes;
+        }
+        if (hasArtRecord &&
+            (uiThemesFileBytes.Size() != artSize || !VerifyDigestMatches(uiThemesFileBytes.AsSpan(), artSha))) {
+            return Result<void>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "uiThemesJson size or SHA-256 mismatch", 31u));
+        }
+        const StringView themesText(reinterpret_cast<const char*>(uiThemesFileBytes.Data()), uiThemesFileBytes.Size());
+        if (themesText.IsEmpty() || !ValidateJsonDocument(themesText)) {
+            return Result<void>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "corrupt uiThemesJson document", 31u));
+        }
+        StringView fileDtSlice{};
+        const FieldLookupStatus fileDtSt = FindObjectField(themesText, StringView("defaultTheme"), fileDtSlice);
+        if (fileDtSt == FieldLookupStatus::Malformed) {
+            return Result<void>::Failure(
+                MakeWiringError(ErrorCode::IncompatibleContent, "malformed defaultTheme in uiThemesJson", 31u));
+        }
+        if (fileDtSt == FieldLookupStatus::Found && !IsJsonNullSlice(fileDtSlice)) {
+            size_t fdtLen = 0u;
+            if (!ParseStringSlice(fileDtSlice, uiThemesFileDefault, sizeof(uiThemesFileDefault), fdtLen) ||
+                !IsValidWindowsUiThemeId(StringView(uiThemesFileDefault, fdtLen))) {
+                return Result<void>::Failure(
+                    MakeWiringError(ErrorCode::InvalidArgument, "invalid defaultTheme in uiThemesJson", 31u));
+            }
+        }
+        hasUiThemesFile = true;
+    }
+
+    // 3d. Parse & cross-check optional native `.dll` plugins[] manifest BEFORE opening any library.
+    Result<WindowsPluginManifest> mPluginsRes = ParseWindowsPluginManifest(manifestJson);
+    if (mPluginsRes.IsErr()) {
+        return mPluginsRes.GetError();
+    }
+    Result<WindowsPluginManifest> bPluginsRes = ParseWindowsPluginManifest(bootJson);
+    if (bPluginsRes.IsErr()) {
+        return bPluginsRes.GetError();
+    }
+    const WindowsPluginManifest& mPlugins = mPluginsRes.Value();
+    const WindowsPluginManifest& bPlugins = bPluginsRes.Value();
+    if (bPlugins.present && (!mPlugins.present || !SameWindowsPluginManifest(mPlugins, bPlugins))) {
+        return Result<void>::Failure(MakeWiringError(
+            ErrorCode::IncompatibleContent, "plugins[] manifest disagrees between build-manifest and bootstrap", 31u));
+    }
+
     // 4. Load & SHA-256 verify NPAC catalog + payload + presentation_manifest.json BEFORE mutating Runtime2DApp.
     Array<uint8_t> catBytes(allocator);
     Array<uint8_t> payBytes(allocator);
@@ -1569,6 +1918,66 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
         }
     }
 
+    // 5b. Auto-mount optional UI theme config via Wave 2 MountRuntimeUiThemeConfigJson / SwitchRuntimeUiTheme.
+    const bool uiThemeConfigured = mUi.hasDefaultTheme || mUi.hasInlineThemes || hasUiThemesFile;
+    bool uiThemeMounted = false;
+    char activeUiThemeBuf[64]{};
+    if (uiThemeConfigured) {
+        Runtime2DApp::UiGlyphStats uiProbeStats{};
+        const bool uiAvailable = app.QueryUiGlyphStats(uiProbeStats);
+        if (uiAvailable) {
+            if (hasUiThemesFile) {
+                const StringView themesJsonView(reinterpret_cast<const char*>(uiThemesFileBytes.Data()),
+                                                uiThemesFileBytes.Size());
+                Result<void> mountThemes = MountRuntimeUiThemeConfigJson(app, themesJsonView);
+                if (mountThemes.IsErr()) {
+                    return mountThemes;
+                }
+                if (uiThemesFileDefault[0] != '\0') {
+                    CopyBounded(activeUiThemeBuf, sizeof(activeUiThemeBuf), StringView(uiThemesFileDefault));
+                }
+            }
+            if (mUi.hasInlineThemes || (!hasUiThemesFile && mUi.hasDefaultTheme)) {
+                StringView mUiSlice{};
+                if (FindObjectField(manifestJson, StringView("ui"), mUiSlice) != FieldLookupStatus::Found) {
+                    return Result<void>::Failure(
+                        MakeWiringError(ErrorCode::IncompatibleContent, "missing manifest ui block during mount", 37u));
+                }
+                Result<void> mountUi = MountRuntimeUiThemeConfigJson(app, mUiSlice);
+                if (mountUi.IsErr()) {
+                    return mountUi;
+                }
+                if (mUi.hasDefaultTheme) {
+                    CopyBounded(activeUiThemeBuf, sizeof(activeUiThemeBuf), StringView(mUi.defaultTheme));
+                }
+            } else if (hasUiThemesFile && mUi.hasDefaultTheme) {
+                Result<void> swRes = SwitchRuntimeUiTheme(app, StringView(mUi.defaultTheme));
+                if (swRes.IsErr()) {
+                    return swRes;
+                }
+                CopyBounded(activeUiThemeBuf, sizeof(activeUiThemeBuf), StringView(mUi.defaultTheme));
+            }
+            uiThemeMounted = true;
+        }
+    }
+
+    // 5c. Load & negotiate optional native `.dll` plugins via Wave 3 NovaDynamicPlugin_LoadIntoHost.
+    WindowsPluginSession* loadedPluginSession = nullptr;
+    int32_t pluginStatus = NOVA_EXT_OK;
+    char pluginDiag[kMaxPluginDiagnosticBytes]{};
+    if (mPlugins.present && mPlugins.count > 0u) {
+        Result<void> plugRes = LoadWindowsPluginSession(mPlugins, StringView(pkgDir), allocator,
+                                                        loadedPluginSession, pluginStatus, pluginDiag,
+                                                        sizeof(pluginDiag));
+        if (plugRes.IsErr()) {
+            outState.pluginManifestPresent = true;
+            outState.loadedPluginCount = 0u;
+            outState.pluginLastStatus = pluginStatus;
+            CopyBounded(outState.pluginDiagnostic, sizeof(outState.pluginDiagnostic), StringView(pluginDiag));
+            return plugRes;
+        }
+    }
+
     // 6. Commit resolved cold-start state for telemetry & device-loss rebind.
     const RuntimeJobDiagnostics jobDiag = app.QueryJobDiagnostics();
     outState.manifestLoaded = true;
@@ -1587,6 +1996,16 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
     outState.resolvedWorkerThreads = app.WorkerThreadCount();
     outState.hardwareConcurrency = jobDiag.hardwareConcurrency;
     outState.workerClampedForPlatform = mWorker.resolved.clampedForPlatform;
+    outState.uiThemeConfigured = uiThemeConfigured;
+    outState.uiThemeMounted = uiThemeMounted;
+    CopyBounded(outState.activeUiTheme, sizeof(outState.activeUiTheme), StringView(activeUiThemeBuf));
+    CopyBounded(outState.uiThemesJsonPath, sizeof(outState.uiThemesJsonPath), StringView(resolvedUiThemesRel));
+    outState.pluginManifestPresent = mPlugins.present;
+    outState.loadedPluginCount = loadedPluginSession != nullptr ? loadedPluginSession->loadedCount : 0u;
+    outState.pluginLastStatus = pluginStatus;
+    CopyBounded(outState.pluginDiagnostic, sizeof(outState.pluginDiagnostic), StringView(pluginDiag));
+    outState.pluginAllocator = loadedPluginSession != nullptr ? allocator : AllocatorContext{};
+    outState.pluginSession = loadedPluginSession;
     CopyBounded(outState.resolvedPackageDir, sizeof(outState.resolvedPackageDir), StringView(pkgDir));
     for (uint32_t i = 0u; i < parsedMatCount; ++i) {
         outState.materials[i] = parsedMats[i];

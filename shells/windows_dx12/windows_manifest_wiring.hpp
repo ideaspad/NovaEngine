@@ -14,6 +14,7 @@
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
 #include "sequence/error.hpp"
 #include "text/string_view.hpp"
+#include "windows_plugin_wiring.hpp"
 #include "windows_worker_config.hpp"
 
 namespace nova::rhi {
@@ -25,6 +26,15 @@ class Runtime2DApp;
 } // namespace nova::runtime2d
 
 namespace nova::windows {
+
+struct WindowsManifestUiThemeConfig {
+    bool hasUiBlock = false;
+    bool hasDefaultTheme = false;
+    bool hasThemesJson = false;
+    bool hasInlineThemes = false;
+    char defaultTheme[64]{};
+    char themesJsonPath[256]{};
+};
 
 struct WindowsColdStartMaterialRecord {
     bool active = false;
@@ -60,10 +70,43 @@ struct WindowsColdStartState {
     uint32_t resolvedWorkerThreads = 0u;
     uint32_t hardwareConcurrency = 0u;
     bool workerClampedForPlatform = false;
+    // Wave 4: UI theme auto-mount diagnostics.
+    bool uiThemeConfigured = false;
+    bool uiThemeMounted = false;
+    char activeUiTheme[64]{};
+    char uiThemesJsonPath[256]{};
+    // Wave 4: Native DLL plugin manifest loader state & reverse-order shutdown ownership.
+    bool pluginManifestPresent = false;
+    uint32_t loadedPluginCount = 0u;
+    uint32_t unloadedPluginCount = 0u;
+    int32_t pluginLastStatus = NOVA_EXT_OK;
+    char pluginDiagnostic[kMaxPluginDiagnosticBytes]{};
+    AllocatorContext pluginAllocator{};
+    WindowsPluginSession* pluginSession = nullptr;
+
     char resolvedPackageDir[512]{};
     WindowsColdStartMaterialRecord materials[runtime2d::presentation::kDefaultMaterialPipelineSlots]{};
 
+    WindowsColdStartState() noexcept = default;
+    ~WindowsColdStartState() noexcept { UnloadPlugins(); }
+    WindowsColdStartState(const WindowsColdStartState&) = delete;
+    WindowsColdStartState& operator=(const WindowsColdStartState&) = delete;
+
+    void UnloadPlugins(WindowsPluginUnloadReport* outReport = nullptr) noexcept {
+        WindowsPluginUnloadReport localReport{};
+        WindowsPluginUnloadReport* targetReport = outReport != nullptr ? outReport : &localReport;
+        if (pluginSession != nullptr) {
+            UnloadWindowsPluginSession(pluginSession, pluginAllocator, targetReport);
+            unloadedPluginCount += targetReport->unloadedCount;
+        } else if (outReport != nullptr) {
+            *outReport = WindowsPluginUnloadReport{};
+        }
+        loadedPluginCount = 0u;
+        pluginAllocator = AllocatorContext{};
+    }
+
     void Reset() noexcept {
+        UnloadPlugins();
         manifestLoaded = false;
         catalogMounted = false;
         explicitEmptyCatalog = false;
@@ -81,12 +124,29 @@ struct WindowsColdStartState {
         resolvedWorkerThreads = 0u;
         hardwareConcurrency = 0u;
         workerClampedForPlatform = false;
+        uiThemeConfigured = false;
+        uiThemeMounted = false;
+        activeUiTheme[0] = '\0';
+        uiThemesJsonPath[0] = '\0';
+        pluginManifestPresent = false;
+        loadedPluginCount = 0u;
+        unloadedPluginCount = 0u;
+        pluginLastStatus = NOVA_EXT_OK;
+        pluginDiagnostic[0] = '\0';
         resolvedPackageDir[0] = '\0';
         for (size_t i = 0u; i < runtime2d::presentation::kDefaultMaterialPipelineSlots; ++i) {
             materials[i] = WindowsColdStartMaterialRecord{};
         }
     }
 };
+
+// Validates a UI theme identifier against ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$ without "..".
+[[nodiscard]] bool IsValidWindowsUiThemeId(StringView themeId) noexcept;
+
+// Parses optional `ui.defaultTheme`, `ui.themesJson`, `ui.themes`, and `runtime2d.uiThemesJson`
+// / top-level `uiThemesJson` from build-manifest.json or bootstrap.pak (fail-closed on malformed values).
+[[nodiscard]] Result<WindowsManifestUiThemeConfig> ParseWindowsManifestUiThemeConfig(
+    StringView manifestJson) noexcept;
 
 // Pre-reads optional runtime.workerThreads from build-manifest.json before JobSystem startup.
 // Missing manifest returns defaultPolicy cleanly; corrupt JSON or invalid runtime.workerThreads
@@ -97,12 +157,17 @@ struct WindowsColdStartState {
 
 // Automatically resolves build-manifest.json (from explicitPackageDir, NOVA_WINDOWS_PACKAGE_DIR,
 // executable directory, or current working directory), verifies bootstrap.pak + artifacts + digests,
-// applies Spine/Compute profile switches, mounts NPAC catalog, and registers project materials.
+// applies Spine/Compute profile switches, mounts NPAC catalog, registers project materials,
+// auto-mounts optional UI theme config, and loads/negotiates optional native `.dll` plugins.
 // When explicitPackageDir or NOVA_WINDOWS_PACKAGE_DIR is set (or requireManifest=true), a missing
 // manifest fails closed.
 [[nodiscard]] Result<void> LoadAndWireWindowsPackagePresentation(
     runtime2d::Runtime2DApp& app, StringView explicitPackageDir, WindowsColdStartState& outState,
     AllocatorContext allocator, bool requireManifest = false) noexcept;
+
+// Cleanly unloads all manifest-loaded native `.dll` plugins in strict reverse order on shutdown.
+void UnloadWindowsManifestPlugins(WindowsColdStartState& state,
+                                  WindowsPluginUnloadReport* outReport = nullptr) noexcept;
 
 // Automatically rebinds all cold-start registered project materials after D3D12 device loss/rebind.
 [[nodiscard]] Result<void> RebindWindowsColdStartPresentation(

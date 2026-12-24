@@ -28,17 +28,42 @@ if(TARGET nova_ui)
 endif()
 
 if(TARGET nova_runtime_2d AND TARGET nova_ui)
+    if(NOT TARGET nova_extension)
+        add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../engine/extension"
+            "${CMAKE_CURRENT_BINARY_DIR}/_ext" EXCLUDE_FROM_ALL)
+    endif()
     include("${CMAKE_CURRENT_LIST_DIR}/vfx/live_shaders.cmake")
     target_sources(nova_windows_dx12_shell PRIVATE windows_host.cpp windows_manifest_wiring.cpp windows_vfx.cpp
-        windows_frame_timing.hpp)
+        windows_frame_timing.hpp windows_plugin_wiring.hpp)
     nova_add_live_vfx_shaders(nova_windows_dx12_shell)
-    target_link_libraries(nova_windows_dx12_shell PRIVATE nova_runtime_2d nova_input imm32)
+    target_link_libraries(nova_windows_dx12_shell PRIVATE nova_runtime_2d nova_input nova_extension imm32)
     if(BUILD_TESTING AND NOT NOVA_SHIPPING)
         add_executable(nova_win32_startup_tests tests/test_windows_startup.cpp)
-        target_link_libraries(nova_win32_startup_tests PRIVATE nova_windows_dx12_shell nova_runtime_2d nova_rhi)
+        target_link_libraries(nova_win32_startup_tests PRIVATE nova_windows_dx12_shell nova_runtime_2d nova_rhi nova_extension)
         nova_apply_own_target_options(nova_win32_startup_tests)
         add_test(NAME win32_startup COMMAND nova_win32_startup_tests)
         set_tests_properties(win32_startup PROPERTIES ENVIRONMENT "NOVA_WINDOWS_PACKAGE_DIR=")
+
+        add_library(nova_win32_test_plugin SHARED tests/test_win32_plugin.c)
+        target_include_directories(nova_win32_test_plugin PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../engine/extension")
+        set_target_properties(nova_win32_test_plugin PROPERTIES
+            C_STANDARD 99
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        )
+        target_compile_options(nova_win32_test_plugin PRIVATE /O2 /W4 /WX /utf-8)
+
+        add_executable(nova_win32_manifest_wiring_tests tests/test_windows_manifest_wiring_wave4.cpp)
+        target_link_libraries(nova_win32_manifest_wiring_tests PRIVATE
+            nova_windows_dx12_shell nova_runtime_2d nova_ui nova_rhi nova_extension)
+        target_compile_definitions(nova_win32_manifest_wiring_tests PRIVATE
+            NOVA_WIN32_TEST_PLUGIN_PATH="$<TARGET_FILE:nova_win32_test_plugin>")
+        add_dependencies(nova_win32_manifest_wiring_tests nova_win32_test_plugin)
+        nova_apply_own_target_options(nova_win32_manifest_wiring_tests)
+        add_test(NAME win32_manifest_wiring_wave4 COMMAND nova_win32_manifest_wiring_tests)
+        set_tests_properties(win32_manifest_wiring_wave4 PROPERTIES ENVIRONMENT "NOVA_WINDOWS_PACKAGE_DIR=")
     endif()
 endif()
 if(TARGET nova_native_package)
@@ -79,7 +104,7 @@ if(NOVA_WINDOWS_VALIDATION_PACKAGE_DIR)
     target_include_directories(nova_windows_dx12_validation PRIVATE "${_backend}")
     nova_add_live_vfx_shaders(nova_windows_dx12_validation)
     target_link_libraries(nova_windows_dx12_validation PRIVATE nova_native_package nova_runtime_2d
-        nova_ui nova_input nova_rhi d3d12 dxgi user32 imm32 dwrite)
+        nova_ui nova_input nova_rhi nova_extension d3d12 dxgi user32 imm32 dwrite)
     if(CMAKE_GENERATOR MATCHES "Ninja")
         foreach(part IN ITEMS commands compute core pipeline surface timestamps)
             set_property(SOURCE "${_backend}/d3d12_device.cpp" APPEND PROPERTY OBJECT_DEPENDS

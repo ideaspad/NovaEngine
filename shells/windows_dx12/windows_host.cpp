@@ -590,6 +590,7 @@ void Report(const char* stage, const Error& error) noexcept {
                "\"x\":%.6f,\"y\":%.6f,\"fatal\":%d,\"errors\":%u,"
                "\"presCatalogMounted\":%d,\"presRecords\":%u,\"presMaterials\":%u,"
                "\"presSpine\":%d,\"presCompute\":%d,\"manifestLoaded\":%d,\"rebindCount\":%u,"
+               "\"activeUiTheme\":\"%s\",\"uiThemeMounted\":%d,\"loadedPlugins\":%u,"
                "\"workerPolicy\":%d,\"workerThreads\":%u,\"workerFromManifest\":%d,\"workerClamped\":%d,"
                "\"spineWorldDraws\":%u,\"spinePoseEvaluations\":%llu,"
                "\"sampled\":%d,\"hostUs\":%llu,\"level\":%u,\"world\":%llu,\"paused\":%d,"
@@ -608,6 +609,8 @@ void Report(const char* stage, const Error& error) noexcept {
                presTel.catalogMounted ? 1 : 0, presTel.catalogRecordCount, presTel.materialActiveCount,
                host.coldStart.spineEnabled ? 1 : 0, host.coldStart.computeEnabled ? 1 : 0,
                host.coldStart.manifestLoaded ? 1 : 0, host.coldStart.rebindCount,
+               host.coldStart.activeUiTheme, host.coldStart.uiThemeMounted ? 1 : 0,
+               static_cast<unsigned>(host.coldStart.loadedPluginCount),
                static_cast<int>(host.coldStart.requestedWorkerPolicy),
                static_cast<unsigned>(host.coldStart.resolvedWorkerThreads),
                host.coldStart.workerConfigFromManifest ? 1 : 0,
@@ -812,7 +815,13 @@ int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& packag
                                            host.coldStart.resolvedWorkerThreads, host.coldStart.hardwareConcurrency,
                                            host.coldStart.workerConfigFromManifest,
                                            host.coldStart.workerClampedForPlatform) > 0u) {
-            fprintf(stderr, "windows/D3D12 startup %s\n", workerDiag);
+            fprintf(stderr,
+                    "windows/D3D12 startup %s uiTheme=%s uiThemeMounted=%d pluginsLoaded=%u pluginStatus=%d\n",
+                    workerDiag,
+                    host.coldStart.activeUiTheme[0] != '\0' ? host.coldStart.activeUiTheme : "none",
+                    host.coldStart.uiThemeMounted ? 1 : 0,
+                    static_cast<unsigned>(host.coldStart.loadedPluginCount),
+                    static_cast<int>(host.coldStart.pluginLastStatus));
         }
     }
     ShowWindow(window, SW_SHOW);
@@ -865,6 +874,7 @@ int RunWindowsGame(const GamePackage& package, bool validation) noexcept {
                     status = 21;
                 }
                 host->app.Shutdown();
+                UnloadWindowsManifestPlugins(host->coldStart);
                 package.shutdown();
                 graphics.Close();
                 if (!status && !graphics.ClosedCleanly()) {

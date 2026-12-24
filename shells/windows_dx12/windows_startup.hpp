@@ -83,8 +83,10 @@ template<class Bind>
         return wired;
     };
     const auto initialized = app.InitializeWithPackage(effectiveConfig, mount, &context);
-    if (!initialized)
+    if (!initialized) {
+        UnloadWindowsManifestPlugins(state);
         return {context.failure, context.stage, initialized.GetError()};
+    }
 
     const runtime2d::RuntimeJobDiagnostics jobDiag = app.QueryJobDiagnostics();
     state.workerConfigFromManifest = state.workerConfigFromManifest || manifestWorker.Value().hasWorkerThreads;
@@ -94,8 +96,10 @@ template<class Bind>
     state.workerClampedForPlatform = manifestWorker.Value().resolved.clampedForPlatform;
 
     // A generated Windows package may load a legacy world-relative emitter here.
-    if (!package.ready(app))
+    if (!package.ready(app)) {
+        UnloadWindowsManifestPlugins(state);
         return {16, "ready", package.error()};
+    }
     return {};
 }
 
