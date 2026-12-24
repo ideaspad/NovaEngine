@@ -140,3 +140,25 @@
   python -B scripts/check_docs.py
   python -B -m unittest discover -s scripts -p "test_*.py"
   ```
+
+## Round 5 增量加固记录：`C09-05` 移动端多视口 SafeAreaInsets 与 Scissor 边界钳制（基线 `670cb16`）
+
+**增量结论**：在严格不触碰遗留占锁 `render_pipeline.{hpp,cpp}` 的前提下，已在独占写集（[viewport.hpp](../../engine/rendering/core/viewport.hpp)、[viewport.cpp](../../engine/rendering/core/viewport.cpp)、[test_core_main.cpp](../../engine/rendering/core/tests/test_core_main.cpp)、[purity_probe.cpp](../../engine/rendering/core/tests/purity_probe.cpp)、[CORE-32.md](CORE-32.md)）落地移动端多视口安全区与 Scissor 零越界钳制能力，并通过 MSVC x64 Release 与 Emscripten wasm32 Release 双目标字节一致验证（`RESULT PASS`，0 失败、0 泄漏、0 STL、纯度与独立头全绿）。
+
+### 运行 4：`RUN-CORE32-R5-VP-20261224`（MSVC x64 + Emscripten wasm32 双目标回归与纯度验证）
+
+| 项目 | 实测记录 |
+| --- | --- |
+| 身份 | 日期 `2026-12-24`；运行号 `RUN-CORE32-R5-VP-20261224`；执行者 `r5-core32-vp`（Claim owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；基线修订 `670cb16`；目标档：Windows x64 MSVC Release + Emscripten wasm32 Release（Node）；仓外输出根 `%TEMP%\nova-r5-core32\rhi`。 |
+| 交付改动 | 1. **[viewport.hpp](../../engine/rendering/core/viewport.hpp) / [viewport.cpp](../../engine/rendering/core/viewport.cpp)**：新增零 STL、零 `<cmath>`（IEEE-754 32 位指数掩码 `0x7F800000u` 判有限）的 `SafeAreaInsets`、`ClampedViewportResult`、`SetSafeAreaInsets`/`SafeArea`、`ResolveClampedForTarget`、`ClampSubScissorForTarget` 与静态 `ClampViewportRect`/`ClampScissorRect`。拒载 `NaN`/`sNaN`/`+Inf`/`-Inf`、负宽/高、非法深度范围（`minDepth < 0` / `maxDepth > 1` / `minDepth > maxDepth`）、负安全区与超 `INT32_MAX` 目标尺寸，规范化 `-0.0f -> +0.0f`；使用 `double` + `i64` 区间求交与安全区内缩 `ceil`/`floor` 像素取整，确保竖屏/横屏/分屏多视口子 Scissor 严守安全区与表面边界、杜绝 OOB Scissor UB 与整数溢出，亚像素坍塌同步使 `IsEmpty()` 返回 `true`。<br>2. **[test_core_main.cpp](../../engine/rendering/core/tests/test_core_main.cpp)**：新增回归套件 `C09-05`（102 项检查），覆盖非法 IEEE-754/深度/安全区/超大目标拒载、`INT32_MIN`/`INT32_MAX`/`UINT32_MAX` 极值无溢出钳制、竖屏 `1080x2400` 上下分屏安全区隔离、横屏 `2400x1080` 左右分屏小数 `ceil`/`floor` 钳制与离屏非变异覆盖、亚像素坍塌，以及与 `RenderPipeline` 的旋转 `ViewportChanged` 与安全区坍塌 `SuspendedZeroArea` 跳过/恢复联动。<br>3. **[purity_probe.cpp](../../engine/rendering/core/tests/purity_probe.cpp)**：全覆盖链接并运行上述全部新增 `Viewport` API（0 STL、0 外部图形/窗口库）。 |
+| 构建与制品 | 命令：加载 `C:\nv41sdk\env.ps1` 与 VS 2022 `vcvars64.bat` 后执行 `python -B engine/rendering/rhi/verify.py --output "%TEMP%\nova-r5-core32\rhi"` → 退出码 **`0`**（`RESULT PASS`）。制品摘要：<br>- `native/bin/nova_render_core_tests.exe`：`701,440 B`，SHA-256 `4a1daa9cca897b9f648c0306c2a2749b39ea4d7fd5e35f03d490df034ae08d06`；<br>- `native/bin/nova_render_core_purity_probe.exe`：`120,320 B`，SHA-256 `6c39afb3953cd514b581f1d1c4c7c20706bff43f6be7461e85ff6df68fa93843`；<br>- `wasm/bin/nova_render_core_tests.wasm`：`720,420 B`，SHA-256 `1691b887e4615de1ed2e1b502e05f8371bd3c041c17b9e79ed3050eefcbf333f`；<br>- `wasm/bin/nova_render_core_purity_probe.wasm`：`9,583 B`，SHA-256 `bcdaa1145c6943215474db0d057a309f2ff713bf0ff90c8d7e3cd25979fc6631`。 |
+| 实测结果 | 1. **`nova_rhi_tests`（MSVC x64 / Emscripten wasm32）**：`cases=47 checks=6118 failures=0 failed_cases=0`，CRLF/LF 归一化后双目标输出**逐字节一致**；<br>2. **`nova_render_core_tests`（MSVC x64 / Emscripten wasm32）**：`cases=15 checks=809 failures=0 failed_cases=0`（含 `C09-05` `102 checks`、`TestAllocator::ActiveBlocks()==0`），CRLF/LF 归一化后双目标输出**逐字节一致**；<br>3. **纯度与头文件闭包**：`nova_rhi_purity_probe` 与 `nova_render_core_purity_probe` 原生仅导入 `KERNEL32.dll`（4 项纯归档成员 `LIBCMT.lib`/`libucrt.lib`/`libvcruntime.lib`/`nova_render_core.lib`），WASM 链接图 0 禁止库；40 个 RHI + 7 个 Core 公共头 MSVC 独立编译全绿，`em++` 合并头编译全绿，依赖闭包与私有 SDK 负例注入检测全绿；<br>4. **文档与 STL 门禁**：`python -B scripts/check_docs.py` 退出码 **`0`**（0 断链、0 ADR-0012 STL 违规）。 |
+| 边界与剩余缺口 | 1. `engine/rendering/core/render_pipeline.{hpp,cpp}` 仍受遗留 `high20-renderer` `Review` 占锁保护，本轮严格未改动；因此 `RenderPipeline::ViewportSnapshot` 尚未在 `TargetExtent` 不变时单独哈希 `SafeArea()`（旋转变更 `TargetExtent` 会触发 `ViewportChanged`，安全区坍塌会经 `IsEmpty()` 触发 `SuspendedZeroArea`），纯安全区变更缓存失效待 `render_pipeline.{hpp,cpp}` 交接后补齐；<br>2. 本次验证为 CPU `NullDevice`（MSVC x64 + Node wasm32）单测与纯度门禁，不外推为 Android/iOS 真机驱动级硬件表现。 |
+
+### Round 5 独立复核命令（`@rev-r5-b`）
+
+```powershell
+. 'C:\nv41sdk\env.ps1'
+cmd /c 'call "D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat" >nul && python -B engine/rendering/rhi/verify.py --output "%TEMP%\nova-rev-r5-core32\rhi"'
+python -B scripts/check_docs.py
+```

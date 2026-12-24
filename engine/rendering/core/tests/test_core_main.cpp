@@ -3173,6 +3173,320 @@ void G0804DiagnosticEdgesCacheHitDirectFbo0AndPool(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void C0905MultiViewportSafeAreaAndScissorClamping(TestContext& context) {
+    auto floatFromBits = [](rhi::u32 bits) noexcept -> float {
+        float value = 0.0f;
+        memcpy(&value, &bits, sizeof(float));
+        return value;
+    };
+    auto floatToBits = [](float value) noexcept -> rhi::u32 {
+        rhi::u32 bits = 0u;
+        memcpy(&bits, &value, sizeof(rhi::u32));
+        return bits;
+    };
+    const float kNan = floatFromBits(0x7FC00000u);
+    const float kSnan = floatFromBits(0x7FA00001u);
+    const float kPosInf = floatFromBits(0x7F800000u);
+    const float kNegInf = floatFromBits(0xFF800000u);
+    const float kNegZero = floatFromBits(0x80000000u);
+
+    // 1. Reject NaN / sNaN / +Inf / -Inf / negative extents / bad depth / negative safe-area / oversized surface.
+    {
+        const rhi::Extent2D surface{1080u, 2400u};
+        const rhi::ViewportRect validVp{10.0f, 20.0f, 100.0f, 200.0f, 0.0f, 1.0f};
+
+        rhi::ViewportRect bad = validVp;
+        bad.x = kNan;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.y = kPosInf;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.width = kNegInf;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.height = kSnan;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.height = -1.0f;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.width = -0.5f;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.minDepth = 0.8f;
+        bad.maxDepth = 0.2f;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.minDepth = -0.1f;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.maxDepth = 1.5f;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.minDepth = kNan;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        bad = validVp;
+        bad.maxDepth = kPosInf;
+        NOVA_CHECK(context, Viewport::ClampViewportRect(bad, surface).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, Viewport::ClampViewportRect(validVp, rhi::Extent2D{0x80000001u, 100u}).Code() ==
+                                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, Viewport::ClampViewportRect(validVp, rhi::Extent2D{100u, 0x80000001u}).Code() ==
+                                   ErrorCode::InvalidArgument);
+
+        const SafeAreaInsets negSafeL{-1.0f, 0.0f, 0.0f, 0.0f};
+        const SafeAreaInsets negSafeT{0.0f, -0.25f, 0.0f, 0.0f};
+        const SafeAreaInsets negSafeR{0.0f, 0.0f, -2.0f, 0.0f};
+        const SafeAreaInsets negSafeB{0.0f, 0.0f, 0.0f, -0.5f};
+        const SafeAreaInsets nanSafe{0.0f, kNan, 0.0f, 0.0f};
+        const SafeAreaInsets infSafe{0.0f, 0.0f, kPosInf, 0.0f};
+        const SafeAreaInsets negInfSafe{0.0f, 0.0f, 0.0f, kNegInf};
+        NOVA_CHECK(context, Viewport::ClampViewportRect(validVp, surface, negSafeL).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, Viewport::ClampViewportRect(validVp, surface, nanSafe).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, Viewport::ClampViewportRect(validVp, surface, infSafe).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, Viewport::ClampViewportRect(validVp, surface, negInfSafe).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   Viewport::ClampScissorRect(rhi::Rect2D{0, 0, 100, 100}, surface, negSafeL).Code() ==
+                           ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   Viewport::ClampScissorRect(rhi::Rect2D{0, 0, 100, 100}, surface, nanSafe).Code() ==
+                           ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   Viewport::ClampScissorRect(rhi::Rect2D{0, 0, 100, 100}, surface, infSafe).Code() ==
+                           ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, Viewport::ClampScissorRect(rhi::Rect2D{0, 0, 100, 100},
+                                                       rhi::Extent2D{0x80000001u, 100u})
+                                    .Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, Viewport::ClampScissorRect(rhi::Rect2D{0, 0, 100, 100},
+                                                       rhi::Extent2D{100u, 0x80000001u})
+                                    .Code() == ErrorCode::InvalidArgument);
+
+        Viewport vp;
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(negSafeL).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(negSafeT).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(negSafeR).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(negSafeB).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(nanSafe).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(infSafe).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(negInfSafe).Code() == ErrorCode::InvalidArgument);
+        // -0.0f safe-area insets are accepted and normalized to +0.0f.
+        NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{kNegZero, kNegZero, kNegZero, kNegZero}).IsOk());
+        NOVA_CHECK(context, floatToBits(vp.SafeArea().left) == 0u && floatToBits(vp.SafeArea().top) == 0u &&
+                                   floatToBits(vp.SafeArea().right) == 0u && floatToBits(vp.SafeArea().bottom) == 0u);
+        NOVA_CHECK(context, vp.SetScale(kNan).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetScale(kPosInf).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetScale(kNegInf).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetTargetExtent(rhi::Extent2D{0x80000001u, 100u}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.SetTargetExtent(rhi::Extent2D{100u, 0x80000001u}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, vp.ResolveClampedForTarget(surface, nanSafe).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   vp.ResolveClampedForTarget(rhi::Extent2D{0x80000001u, 100u}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   vp.ClampSubScissorForTarget(rhi::Rect2D{0, 0, 10, 10}, surface, infSafe).Code() ==
+                           ErrorCode::InvalidArgument);
+        NOVA_CHECK(context,
+                   vp.ClampSubScissorForTarget(rhi::Rect2D{0, 0, 10, 10}, rhi::Extent2D{100u, 0x80000001u}).Code() ==
+                           ErrorCode::InvalidArgument);
+
+        // Negative origin and OOB right/bottom clamp cleanly without UB.
+        const Result<rhi::ViewportRect> negOriginClamped =
+                Viewport::ClampViewportRect(rhi::ViewportRect{-25.0f, -10.0f, 100.0f, 50.0f, 0.0f, 1.0f},
+                                            rhi::Extent2D{64u, 32u});
+        NOVA_CHECK(context, negOriginClamped.IsOk() && negOriginClamped.Value().x == 0.0f &&
+                                   negOriginClamped.Value().y == 0.0f && negOriginClamped.Value().width == 64.0f &&
+                                   negOriginClamped.Value().height == 32.0f);
+
+        const Result<rhi::Rect2D> oobScissor =
+                Viewport::ClampScissorRect(rhi::Rect2D{-50, 2200, 2000, 500}, surface,
+                                           SafeAreaInsets{0.0f, 120.0f, 0.0f, 80.0f});
+        NOVA_CHECK(context, oobScissor.IsOk() && oobScissor.Value().x == 0 && oobScissor.Value().y == 2200 &&
+                                   oobScissor.Value().width == 1080u && oobScissor.Value().height == 120u);
+
+        // Extreme INT32_MIN/INT32_MAX/UINT32_MAX scissors never signed/unsigned overflow.
+        const Result<rhi::Rect2D> hugeNegScissor =
+                Viewport::ClampScissorRect(rhi::Rect2D{INT32_MIN, INT32_MIN, UINT32_MAX, UINT32_MAX}, surface,
+                                           SafeAreaInsets{10.0f, 120.0f, 20.0f, 80.0f});
+        NOVA_CHECK(context, hugeNegScissor.IsOk() && hugeNegScissor.Value().x == 10 &&
+                                   hugeNegScissor.Value().y == 120 && hugeNegScissor.Value().width == 1050u &&
+                                   hugeNegScissor.Value().height == 2200u);
+        const Result<rhi::Rect2D> hugePosScissor =
+                Viewport::ClampScissorRect(rhi::Rect2D{INT32_MAX, INT32_MAX, UINT32_MAX, UINT32_MAX}, surface,
+                                           SafeAreaInsets{10.0f, 120.0f, 20.0f, 80.0f});
+        NOVA_CHECK(context, hugePosScissor.IsOk() && hugePosScissor.Value().width == 0u &&
+                                   hugePosScissor.Value().height == 0u);
+
+        // Sub-rect completely inside top notch collapses safely to empty.
+        const Result<rhi::Rect2D> notchOnly =
+                Viewport::ClampScissorRect(rhi::Rect2D{0, 0, 1080, 100}, surface,
+                                           SafeAreaInsets{0.0f, 120.0f, 0.0f, 80.0f});
+        NOVA_CHECK(context, notchOnly.IsOk() && notchOnly.Value().width == 0u && notchOnly.Value().height == 0u);
+    }
+
+    // 2. Portrait mobile (1080x2400) split-screen top/bottom multi-viewport isolation.
+    {
+        const rhi::Extent2D portrait{1080u, 2400u};
+        const SafeAreaInsets portraitSafe{0.0f, 120.0f, 0.0f, 80.0f};
+
+        Viewport topVp;
+        NOVA_CHECK(context, topVp.SetReferenceExtent(1080u, 2400u).IsOk());
+        NOVA_CHECK(context, topVp.SetRect(0, 0, 1080u, 1200u).IsOk());
+        NOVA_CHECK(context, topVp.SetTargetExtent(portrait).IsOk());
+        NOVA_CHECK(context, topVp.SetSafeAreaInsets(portraitSafe).IsOk());
+
+        Viewport botVp;
+        NOVA_CHECK(context, botVp.SetReferenceExtent(1080u, 2400u).IsOk());
+        NOVA_CHECK(context, botVp.SetRect(0, 1200, 1080u, 1200u).IsOk());
+        NOVA_CHECK(context, botVp.SetTargetExtent(portrait).IsOk());
+        NOVA_CHECK(context, botVp.SetSafeAreaInsets(portraitSafe).IsOk());
+
+        const Result<ClampedViewportResult> topRes = topVp.ResolveClampedForTarget(portrait);
+        const Result<ClampedViewportResult> botRes = botVp.ResolveClampedForTarget(portrait);
+        NOVA_CHECK(context, topRes.IsOk() && topRes.Value().valid && topRes.Value().scissor.x == 0 &&
+                                   topRes.Value().scissor.y == 120 && topRes.Value().scissor.width == 1080u &&
+                                   topRes.Value().scissor.height == 1080u);
+        NOVA_CHECK(context, botRes.IsOk() && botRes.Value().valid && botRes.Value().scissor.x == 0 &&
+                                   botRes.Value().scissor.y == 1200 && botRes.Value().scissor.width == 1080u &&
+                                   botRes.Value().scissor.height == 1120u);
+        // Zero overlap between top and bottom viewports, both strictly inside safe area.
+        NOVA_CHECK(context, topRes.Value().scissor.y + static_cast<i32>(topRes.Value().scissor.height) <=
+                                   botRes.Value().scissor.y);
+        NOVA_CHECK(context, botRes.Value().scissor.y + static_cast<i32>(botRes.Value().scissor.height) <=
+                                   static_cast<i32>(portrait.height) - 80);
+        // ContainsPixel respects safe-area cutout boundaries.
+        NOVA_CHECK(context, !topVp.ContainsPixel(540u, 119u) && topVp.ContainsPixel(540u, 120u));
+        NOVA_CHECK(context, botVp.ContainsPixel(540u, 2319u) && !botVp.ContainsPixel(540u, 2320u));
+
+        // Oversized sub-scissor inside top viewport is clamped to top viewport's safe bounds (cannot bleed into bottom).
+        const Result<rhi::Rect2D> topClip = topVp.ClampSubScissorForTarget(rhi::Rect2D{-20, 0, 1400, 2000}, portrait);
+        NOVA_CHECK(context, topClip.IsOk() && topClip.Value().x == 0 && topClip.Value().y == 120 &&
+                                   topClip.Value().width == 1080u && topClip.Value().height == 1080u);
+        // Bottom sub-scissor spilling upward cannot bleed into top viewport or bottom home indicator.
+        const Result<rhi::Rect2D> botClip = botVp.ClampSubScissorForTarget(rhi::Rect2D{0, 1000, 1080, 1500}, portrait);
+        NOVA_CHECK(context, botClip.IsOk() && botClip.Value().x == 0 && botClip.Value().y == 1200 &&
+                                   botClip.Value().width == 1080u && botClip.Value().height == 1120u);
+    }
+
+    // 3. Landscape mobile (2400x1080) split-screen left/right + fractional safe-area rounding (ceil/floor)
+    //    + non-mutating offscreen override + sub-pixel collapse.
+    {
+        const rhi::Extent2D landscape{2400u, 1080u};
+        const SafeAreaInsets landscapeSafe{120.25f, 0.0f, 60.25f, 48.5f};
+
+        Viewport leftVp;
+        NOVA_CHECK(context, leftVp.SetReferenceExtent(2400u, 1080u).IsOk());
+        NOVA_CHECK(context, leftVp.SetRect(0, 0, 1200u, 1080u).IsOk());
+        NOVA_CHECK(context, leftVp.SetTargetExtent(landscape).IsOk());
+        NOVA_CHECK(context, leftVp.SetSafeAreaInsets(landscapeSafe).IsOk());
+
+        Viewport rightVp;
+        NOVA_CHECK(context, rightVp.SetReferenceExtent(2400u, 1080u).IsOk());
+        NOVA_CHECK(context, rightVp.SetRect(1200, 0, 1200u, 1080u).IsOk());
+        NOVA_CHECK(context, rightVp.SetTargetExtent(landscape).IsOk());
+        NOVA_CHECK(context, rightVp.SetSafeAreaInsets(landscapeSafe).IsOk());
+
+        const Result<ClampedViewportResult> leftRes = leftVp.ResolveClampedForTarget(landscape);
+        const Result<ClampedViewportResult> rightRes = rightVp.ResolveClampedForTarget(landscape);
+        // Left: ceil(120.25) = 121 .. 1200 => width 1079; height floor(1080 - 48.5) = 1031.
+        NOVA_CHECK(context, leftRes.IsOk() && leftRes.Value().valid && leftRes.Value().scissor.x == 121 &&
+                                   leftRes.Value().scissor.y == 0 && leftRes.Value().scissor.width == 1079u &&
+                                   leftRes.Value().scissor.height == 1031u);
+        // Right: 1200 .. floor(2400 - 60.25) = 2339 => width 1139; height 1031.
+        NOVA_CHECK(context, rightRes.IsOk() && rightRes.Value().valid && rightRes.Value().scissor.x == 1200 &&
+                                   rightRes.Value().scissor.y == 0 && rightRes.Value().scissor.width == 1139u &&
+                                   rightRes.Value().scissor.height == 1031u);
+        // Sub-scissor from left viewport spilling into right viewport stays isolated to [121, 1200).
+        const Result<rhi::Rect2D> leftSub =
+                leftVp.ClampSubScissorForTarget(rhi::Rect2D{1000, 500, 500, 700}, landscape);
+        NOVA_CHECK(context, leftSub.IsOk() && leftSub.Value().x == 1000 && leftSub.Value().y == 500 &&
+                                   leftSub.Value().width == 200u && leftSub.Value().height == 531u);
+
+        // Explicit target + safe-area override does not mutate stored TargetExtent or SafeArea.
+        const Result<ClampedViewportResult> offscreenOverride =
+                leftVp.ResolveClampedForTarget(rhi::Extent2D{1200u, 540u}, SafeAreaInsets{10.0f, 10.0f, 10.0f, 10.0f});
+        NOVA_CHECK(context, offscreenOverride.IsOk() && offscreenOverride.Value().valid &&
+                                   offscreenOverride.Value().scissor.x == 10 &&
+                                   offscreenOverride.Value().scissor.y == 10 &&
+                                   offscreenOverride.Value().scissor.width == 590u &&
+                                   offscreenOverride.Value().scissor.height == 520u);
+        NOVA_CHECK(context, leftVp.TargetExtent().width == 2400u && leftVp.TargetExtent().height == 1080u &&
+                                   leftVp.SafeArea().left == 120.25f && leftVp.SafeArea().bottom == 48.5f);
+
+        // Sub-pixel safe-area window collapses cleanly to invalid/empty (0 whole pixels).
+        Viewport narrowVp;
+        NOVA_CHECK(context, narrowVp.SetReferenceExtent(64u, 64u).IsOk());
+        NOVA_CHECK(context, narrowVp.SetRect(0, 0, 64u, 64u).IsOk());
+        NOVA_CHECK(context, narrowVp.SetTargetExtent(rhi::Extent2D{64u, 64u}).IsOk());
+        NOVA_CHECK(context, narrowVp.SetSafeAreaInsets(SafeAreaInsets{31.75f, 0.0f, 31.75f, 0.0f}).IsOk());
+        const Result<ClampedViewportResult> narrowRes = narrowVp.ResolveClampedForTarget(rhi::Extent2D{64u, 64u});
+        NOVA_CHECK(context, narrowRes.IsOk() && !narrowRes.Value().valid && narrowRes.Value().scissor.width == 0u &&
+                                   narrowRes.Value().viewport.width == 0.0f && narrowVp.IsEmpty());
+        const Result<rhi::Rect2D> narrowSub =
+                narrowVp.ClampSubScissorForTarget(rhi::Rect2D{0, 0, 64, 64}, rhi::Extent2D{64u, 64u});
+        NOVA_CHECK(context, narrowSub.IsOk() && narrowSub.Value().width == 0u && narrowSub.Value().height == 0u);
+    }
+
+    // 4. Portrait->Landscape rotation invalidates RenderPipeline plan cache with ViewportChanged,
+    //    and excessive safe-area collapsing viewport triggers SuspendedZeroArea cleanly and recovers.
+    {
+        TestAllocator allocator;
+        {
+            auto created = MakeDevice(allocator.Context());
+            NOVA_CHECK(context, created.IsOk());
+            if (created.IsErr()) return;
+            Unique<rhi::NullDevice> device = std::move(created.Value());
+
+            rhi::TextureHandle rt{};
+            rhi::TextureViewHandle rtView{};
+            NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, rt, rtView));
+
+            ClearColorPass clearPass("ClearSafe", PassSlot::PreWorld2D, rt.value, rtView);
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&clearPass).IsOk());
+
+            Viewport vp;
+            NOVA_CHECK(context, vp.SetReferenceExtent(64u, 64u).IsOk());
+            NOVA_CHECK(context, vp.SetRect(0, 0, 64u, 64u).IsOk());
+            NOVA_CHECK(context, vp.SetTargetExtent(rhi::Extent2D{64u, 128u}).IsOk());
+            NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{0.0f, 8.0f, 0.0f, 6.0f}).IsOk());
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &enc;
+            ctx.activeViewport = &vp;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && !pipe.LastPlanStats().cacheHit &&
+                                       clearPass.executeCount == 1u);
+
+            // Rotating portrait -> landscape invalidates cached plan with ViewportChanged.
+            NOVA_CHECK(context, vp.SetTargetExtent(rhi::Extent2D{128u, 64u}).IsOk());
+            NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{8.0f, 0.0f, 6.0f, 4.0f}).IsOk());
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 1u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && !pipe.LastPlanStats().cacheHit &&
+                                       HasInvalidation(pipe.LastPlanStats().invalidationReasons,
+                                                       PlanInvalidationReason::ViewportChanged) &&
+                                       clearPass.executeCount == 2u);
+
+            // Collapsing safe-area insets makes viewport empty -> SuspendedZeroArea skip.
+            NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{70.0f, 0.0f, 70.0f, 0.0f}).IsOk());
+            NOVA_CHECK(context, vp.IsEmpty());
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 2u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && clearPass.executeCount == 2u &&
+                                       pipe.LastOutputDecision().route == OutputTargetRoute::SuspendedZeroArea);
+
+            // Restoring safe-area recovers rendering cleanly on the next frame.
+            NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{4.0f, 4.0f, 4.0f, 4.0f}).IsOk());
+            NOVA_CHECK(context, !vp.IsEmpty());
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 3u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && clearPass.executeCount == 3u);
+        }
+        NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+    }
+}
+
 } // namespace
 
 } // namespace nova::render::test
@@ -3207,6 +3521,8 @@ int main() {
             G0803PassMergingCutsAndDrawOnlyContract);
     RunCase(context, "G08-04 on-demand diagnostic edges, cache-hit recheck, direct FBO 0 and transient pool",
             G0804DiagnosticEdgesCacheHitDirectFbo0AndPool);
+    RunCase(context, "C09-05 multi-viewport safe-area and scissor clamping without OOB UB",
+            C0905MultiViewportSafeAreaAndScissorClamping);
     printf("NOVA_RENDER_CORE_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases),
            static_cast<unsigned long long>(context.checks),
