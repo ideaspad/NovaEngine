@@ -43,6 +43,15 @@ using rhi::Format;
 using rhi::SurfaceState;
 using rhi::u32;
 
+constexpr u32 kMaxSurfaceExtent = 65535u;
+constexpr u32 kMinSwapchainImages = 2u;
+constexpr u32 kMaxSwapchainImages = 16u;
+
+[[nodiscard]] constexpr bool IsValidPreTransform(PreTransform t) noexcept {
+    return t == PreTransform::Identity || t == PreTransform::Rotate90 ||
+           t == PreTransform::Rotate180 || t == PreTransform::Rotate270;
+}
+
 [[nodiscard]] Error MakeVkAndroidError(ErrorCode code, const char* msg) noexcept {
     return Error{code, StringView("Platform.VulkanAndroid"), StringView(msg), 0};
 }
@@ -88,6 +97,10 @@ struct Impl {
     u32 nextMockImage = 0;
     bool acquired = false;
     u32 acquiredIndex = 0;
+    u32 acquiredGeneration = 0;
+    u32 acquiredSurfaceGeneration = 0;
+    u32 surfaceGeneration = 0;
+    void* activeNativeWindow = nullptr;
     AndroidVulkanStats stats{};
     String lastDiagnostic;
 
@@ -119,10 +132,16 @@ struct Impl {
             return Result<void>::Failure(opened.GetError());
         }
         device = std::move(opened.Value());
-        info.apiVersion = diagnostics.startup.adapters[diagnostics.startup.selected].apiVersion;
+        if (diagnostics.startup.selected < diagnostics.startup.examined &&
+            diagnostics.startup.selected < rhi::vulkan::Startup::kMaxAdapters) {
+            info.apiVersion = diagnostics.startup.adapters[diagnostics.startup.selected].apiVersion;
+        } else {
+            info.apiVersion = 0u;
+        }
         CopyName(info.deviceName, sizeof(info.deviceName), diagnostics.adapter);
         info.isRealAndroidVulkan = true;
         info.surfaceCreated = true;
+        activeNativeWindow = nativeWindow;
         return Result<void>::Success();
     }
 
@@ -200,6 +219,10 @@ struct Impl {
             window = nullptr;
         }
 #endif
+        activeNativeWindow = nullptr;
+        acquired = false;
+        acquiredGeneration = 0;
+        acquiredSurfaceGeneration = 0;
     }
 };
 
@@ -249,6 +272,21 @@ Result<Unique<AndroidVulkanSurface>> AndroidVulkanSurface::Create(
                 MakeVkAndroidError(ErrorCode::UnsupportedPlatform, "mock driver disabled in shipping"));
     }
 #endif
+    if (config.minImageCount != 0u &&
+        (config.minImageCount < kMinSwapchainImages || config.minImageCount > kMaxSwapchainImages)) {
+        if (outDiagnostic != nullptr) {
+            (void)outDiagnostic->TryAssign(StringView("minImageCount must be 0 or in [2, 16]"));
+        }
+        return Result<Unique<AndroidVulkanSurface>>::Failure(
+                MakeVkAndroidError(ErrorCode::InvalidArgument, "invalid minImageCount"));
+    }
+    if (config.width > kMaxSurfaceExtent || config.height > kMaxSurfaceExtent) {
+        if (outDiagnostic != nullptr) {
+            (void)outDiagnostic->TryAssign(StringView("surface extent exceeds maximum bounds"));
+        }
+        return Result<Unique<AndroidVulkanSurface>>::Failure(
+                MakeVkAndroidError(ErrorCode::InvalidArgument, "surface extent out of range"));
+    }
     void* raw = allocator.AllocateRaw(sizeof(detail::Impl), alignof(detail::Impl));
     if (raw == nullptr) {
         return Result<Unique<AndroidVulkanSurface>>::Failure(
@@ -258,6 +296,7 @@ Result<Unique<AndroidVulkanSurface>> AndroidVulkanSurface::Create(
     impl->validation = config.enableValidation;
     impl->mailboxPresent = config.mailboxPresent;
     impl->requestedMinImages = config.minImageCount > 0 ? config.minImageCount : 3u;
+    impl->surfaceGeneration = 1u;
 
     auto cleanup = [&]() {
         impl->DestroyAll();
@@ -270,6 +309,7 @@ Result<Unique<AndroidVulkanSurface>> AndroidVulkanSurface::Create(
     info.format = config.preferSrgb ? Format::RGBA8Srgb : Format::RGBA8Unorm;
     if (config.enableMockDriverForTests) {
         impl->mockMode = true;
+        impl->activeNativeWindow = config.nativeWindow;
         info.isRealAndroidVulkan = false;
         info.surfaceCreated = true;
         info.apiVersion = (1u << 22) | (3u << 12);
@@ -314,9 +354,13 @@ SurfaceState AndroidVulkanSurface::State() const noexcept {
 Format AndroidVulkanSurface::PreferredFormat() const noexcept { return m_info.format; }
 
 void AndroidVulkanSurface::Recover() noexcept {
-    if (m_impl == nullptr || m_impl->state == SurfaceState::Lost) {
+    if (m_impl == nullptr || m_impl->state != SurfaceState::OutOfDate || !m_info.surfaceCreated) {
         return;
     }
+    // Clear any stale in-flight acquisition from the invalidated swapchain generation before rebuild.
+    m_impl->acquired = false;
+    m_impl->acquiredGeneration = 0;
+    m_impl->acquiredSurfaceGeneration = 0;
     if (m_info.extent.width > 0 && m_info.extent.height > 0) {
         if (Resize(m_info.extent.width, m_info.extent.height, m_info.preTransform).IsOk()) {
             m_impl->stats.outOfDateRecoveries += 1u;
@@ -332,6 +376,27 @@ StringView AndroidVulkanSurface::LastDiagnostic() const noexcept {
     return m_impl != nullptr ? m_impl->lastDiagnostic.View() : StringView();
 }
 
+u32 AndroidVulkanSurface::SurfaceGeneration() const noexcept {
+    return m_impl != nullptr ? m_impl->surfaceGeneration : 0u;
+}
+
+void* AndroidVulkanSurface::ActiveNativeWindow() const noexcept {
+    return (m_impl != nullptr && m_info.surfaceCreated) ? m_impl->activeNativeWindow : nullptr;
+}
+
+bool AndroidVulkanSurface::MatchesNativeWindow(const void* nativeWindow) const noexcept {
+    return m_impl != nullptr && m_info.surfaceCreated && nativeWindow != nullptr &&
+           m_impl->activeNativeWindow == nativeWindow;
+}
+
+bool AndroidVulkanSurface::IsGenerationCurrent(u32 surfaceGeneration, u32 swapchainGeneration) const noexcept {
+    return m_impl != nullptr && m_info.surfaceCreated && m_info.swapchainActive &&
+           m_impl->state == SurfaceState::Active &&
+           surfaceGeneration != 0u && swapchainGeneration != 0u &&
+           m_impl->surfaceGeneration == surfaceGeneration &&
+           m_info.swapchainGeneration == swapchainGeneration;
+}
+
 Result<void> AndroidVulkanSurface::Resize(u32 width, u32 height, PreTransform transform) noexcept {
     if (m_impl == nullptr) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "not initialized"));
@@ -339,8 +404,23 @@ Result<void> AndroidVulkanSurface::Resize(u32 width, u32 height, PreTransform tr
     if (m_impl->state == SurfaceState::Lost) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
     }
+    if (!IsValidPreTransform(transform)) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "invalid pre-transform"));
+    }
+    if (width > kMaxSurfaceExtent || height > kMaxSurfaceExtent) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "surface extent out of range"));
+    }
     if (!m_info.surfaceCreated || m_impl->acquired) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "surface detached or image pending"));
+    }
+    if (width == 0 || height == 0) {
+        m_info.extent = {0, 0};
+        m_info.swapchainActive = false;
+        m_impl->state = SurfaceState::Minimized;
+        m_impl->acquired = false;
+        m_impl->acquiredGeneration = 0;
+        m_impl->acquiredSurfaceGeneration = 0;
+        return Result<void>::Success();
     }
 #if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
@@ -356,13 +436,6 @@ Result<void> AndroidVulkanSurface::Resize(u32 width, u32 height, PreTransform tr
         transform = m_info.preTransform;
     }
 #endif
-    if (width == 0 || height == 0) {
-        m_info.extent = {0, 0};
-        m_info.swapchainActive = false;
-        m_impl->state = SurfaceState::Minimized;
-        m_impl->acquired = false;
-        return Result<void>::Success();
-    }
     m_info.extent = {width, height};
     m_info.preTransform = transform;
     m_info.swapchainActive = true;
@@ -370,6 +443,8 @@ Result<void> AndroidVulkanSurface::Resize(u32 width, u32 height, PreTransform tr
     m_impl->stats.swapchainRebuilds += 1u;
     m_impl->state = SurfaceState::Active;
     m_impl->acquired = false;
+    m_impl->acquiredGeneration = 0;
+    m_impl->acquiredSurfaceGeneration = 0;
     return Result<void>::Success();
 }
 
@@ -380,18 +455,40 @@ Result<void> AndroidVulkanSurface::SuspendSurface() noexcept {
     if (m_impl->state == SurfaceState::Lost) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
     }
+    if (!m_info.surfaceCreated) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "surface already suspended"));
+    }
 #if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
         m_impl->DestroyAll();
-    }
+    } else
 #endif
+    {
+        m_impl->activeNativeWindow = nullptr;
+        m_impl->acquired = false;
+        m_impl->acquiredGeneration = 0;
+        m_impl->acquiredSurfaceGeneration = 0;
+    }
     m_info.surfaceCreated = false;
     m_info.swapchainActive = false;
     m_info.extent = {0, 0};
     m_impl->state = SurfaceState::Minimized;
-    m_impl->acquired = false;
     m_impl->stats.suspendCount += 1u;
     return Result<void>::Success();
+}
+
+Result<void> AndroidVulkanSurface::SuspendSurface(const void* expectedNativeWindow) noexcept {
+    if (m_impl == nullptr) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "not initialized"));
+    }
+    if (m_impl->state == SurfaceState::Lost) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
+    }
+    if (!MatchesNativeWindow(expectedNativeWindow)) {
+        m_impl->SetDiag("stale or mismatched ANativeWindow rejected in SuspendSurface");
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "stale native window handle"));
+    }
+    return SuspendSurface();
 }
 
 Result<void> AndroidVulkanSurface::ResumeSurface(void* nativeWindow, u32 width, u32 height) noexcept {
@@ -404,21 +501,37 @@ Result<void> AndroidVulkanSurface::ResumeSurface(void* nativeWindow, u32 width, 
     if (m_info.surfaceCreated) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "suspend before resume"));
     }
+    if (nativeWindow == nullptr) {
+        m_impl->SetDiag("null ANativeWindow rejected in ResumeSurface");
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "ANativeWindow is null"));
+    }
+    if (width > kMaxSurfaceExtent || height > kMaxSurfaceExtent) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "surface extent out of range"));
+    }
 #if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
         auto attached = m_impl->Attach(*this, nativeWindow, m_info);
         if (!attached) {
             return attached;
         }
-    }
-#else
-    (void)nativeWindow;
+    } else
 #endif
+    {
+        m_impl->activeNativeWindow = nativeWindow;
+    }
     m_info.surfaceCreated = true;
+    const u32 previousSurfaceGen = m_impl->surfaceGeneration;
+    m_impl->surfaceGeneration += 1u;
     auto resized = Resize(width, height, m_info.preTransform);
     if (!resized) {
         m_impl->DestroyAll();
         m_info.surfaceCreated = false;
+        m_info.swapchainActive = false;
+        m_info.extent = {0, 0};
+        m_impl->surfaceGeneration = previousSurfaceGen;
+        if (m_impl->state != SurfaceState::Lost) {
+            m_impl->state = SurfaceState::Minimized;
+        }
         return resized;
     }
     m_impl->stats.resumeCount += 1u;
@@ -432,12 +545,12 @@ Result<u32> AndroidVulkanSurface::AcquireNextSwapchainImage() noexcept {
     if (m_impl->state == SurfaceState::Lost) {
         return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
     }
-    if (m_impl->state == SurfaceState::Minimized || !m_info.swapchainActive) {
-        m_impl->stats.zeroAreaSkips += 1u;
-        return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "surface minimized or suspended"));
-    }
     if (m_impl->state == SurfaceState::OutOfDate) {
         return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "swapchain out of date"));
+    }
+    if (m_impl->state == SurfaceState::Minimized || !m_info.surfaceCreated || !m_info.swapchainActive) {
+        m_impl->stats.zeroAreaSkips += 1u;
+        return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "surface minimized or suspended"));
     }
     if (m_impl->acquired) {
         return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "image pending presentation"));
@@ -465,6 +578,8 @@ Result<u32> AndroidVulkanSurface::AcquireNextSwapchainImage() noexcept {
     }
     m_impl->acquired = true;
     m_impl->acquiredIndex = idx;
+    m_impl->acquiredGeneration = m_info.swapchainGeneration;
+    m_impl->acquiredSurfaceGeneration = m_impl->surfaceGeneration;
     m_impl->stats.framesAcquired += 1u;
     return Result<u32>::Success(idx);
 }
@@ -476,8 +591,27 @@ Result<void> AndroidVulkanSurface::PresentSwapchainImage(u32 imageIndex) noexcep
     if (m_impl->state == SurfaceState::Lost) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
     }
+    if (m_impl->state == SurfaceState::OutOfDate) {
+        m_impl->acquired = false;
+        m_impl->acquiredGeneration = 0;
+        m_impl->acquiredSurfaceGeneration = 0;
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "swapchain out of date"));
+    }
+    if (m_impl->state == SurfaceState::Minimized || !m_info.surfaceCreated || !m_info.swapchainActive) {
+        m_impl->acquired = false;
+        m_impl->acquiredGeneration = 0;
+        m_impl->acquiredSurfaceGeneration = 0;
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "surface minimized or suspended"));
+    }
     if (!m_impl->acquired || imageIndex != m_impl->acquiredIndex) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "image not acquired"));
+    }
+    if (m_impl->acquiredGeneration != m_info.swapchainGeneration ||
+        m_impl->acquiredSurfaceGeneration != m_impl->surfaceGeneration) {
+        m_impl->acquired = false;
+        m_impl->acquiredGeneration = 0;
+        m_impl->acquiredSurfaceGeneration = 0;
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "stale swapchain generation"));
     }
 #if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
@@ -494,13 +628,30 @@ Result<void> AndroidVulkanSurface::PresentSwapchainImage(u32 imageIndex) noexcep
     }
 #endif
     m_impl->acquired = false;
+    m_impl->acquiredGeneration = 0;
+    m_impl->acquiredSurfaceGeneration = 0;
     m_impl->stats.framesPresented += 1u;
     return Result<void>::Success();
 }
 
+Result<void> AndroidVulkanSurface::PresentSwapchainImage(u32 imageIndex, u32 expectedSwapchainGeneration) noexcept {
+    if (m_impl == nullptr) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "not initialized"));
+    }
+    if (m_impl->state == SurfaceState::Lost) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
+    }
+    if (expectedSwapchainGeneration == 0u || expectedSwapchainGeneration != m_info.swapchainGeneration) {
+        m_impl->SetDiag("stale swapchain generation rejected in PresentSwapchainImage");
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "stale swapchain generation"));
+    }
+    return PresentSwapchainImage(imageIndex);
+}
+
 void AndroidVulkanSurface::NotifyOutOfDate() noexcept {
-    if (m_impl != nullptr && m_impl->state != SurfaceState::Lost) {
+    if (m_impl != nullptr && m_impl->state == SurfaceState::Active && m_info.surfaceCreated) {
         m_impl->state = SurfaceState::OutOfDate;
+        m_info.swapchainActive = false;
         m_impl->SetDiag("VK_ERROR_OUT_OF_DATE_KHR signaled");
     }
 }
@@ -509,6 +660,9 @@ void AndroidVulkanSurface::NotifyDeviceLost() noexcept {
     if (m_impl != nullptr) {
         m_impl->state = SurfaceState::Lost;
         m_info.swapchainActive = false;
+        m_impl->acquired = false;
+        m_impl->acquiredGeneration = 0;
+        m_impl->acquiredSurfaceGeneration = 0;
         m_impl->SetDiag("VK_ERROR_DEVICE_LOST signaled");
     }
 }

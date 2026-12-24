@@ -268,9 +268,13 @@ bool SkipJsonString(JsonCursor& cur) noexcept {
             }
             if (esc == 'u') {
                 if (cur.pos + 4u > cur.size) return false;
+                uint32_t cp = 0u;
                 for (size_t i = 0u; i < 4u; ++i) {
-                    if (HexDigitValue(cur.data[cur.pos++]) < 0) return false;
+                    const int d = HexDigitValue(cur.data[cur.pos++]);
+                    if (d < 0) return false;
+                    cp = (cp << 4u) | static_cast<uint32_t>(d);
                 }
+                if (cp == 0u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
                 continue;
             }
             return false;
@@ -314,7 +318,7 @@ bool ParseJsonStringInto(JsonCursor& cur, char* out, size_t cap, size_t& outLen)
                         if (d < 0) return false;
                         cp = (cp << 4u) | static_cast<uint32_t>(d);
                     }
-                    if (cp == 0u) return false;
+                    if (cp == 0u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
                     if (cp < 0x80u) {
                         if (!emit(static_cast<char>(cp))) return false;
                     } else if (cp < 0x800u) {
@@ -1072,14 +1076,18 @@ bool ValidateAndroidSafeRelativePath(const char* relPath, size_t len) noexcept {
     size_t segStart = 0u;
     for (size_t i = 0u; i <= len; ++i) {
         const char c = (i < len) ? relPath[i] : '/';
-        if (c == '\\' || c == ':' || c == '\0' || static_cast<unsigned char>(c) < 0x20u) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (c == '\\' || c == ':' || c == '\0' || uc < 0x20u || uc == 0x7Fu) {
+            return false;
+        }
+        if (c == '.' && i + 1u < len && relPath[i + 1u] == '.') {
             return false;
         }
         if (c == '/') {
             const size_t segLen = i - segStart;
             if (segLen == 0u) return false;
-            if (segLen == 1u && relPath[segStart] == '.') return false;
-            if (segLen == 2u && relPath[segStart] == '.' && relPath[segStart + 1u] == '.') return false;
+            if (relPath[segStart] == '.') return false;
+            if (relPath[i - 1u] == '.' || relPath[i - 1u] == ' ') return false;
             segStart = i + 1u;
         }
     }
@@ -1132,14 +1140,19 @@ bool ValidateAndroidPluginRelativeSoPath(const char* relPath, size_t len) noexce
     size_t lastSegStart = 0u;
     for (size_t i = 0u; i <= len; ++i) {
         const char c = (i < len) ? relPath[i] : '/';
-        if (c == '\\' || c == ':' || c == '\0' || static_cast<unsigned char>(c) < 0x20u) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (c == '\\' || c == ':' || c == '\0' || uc <= 0x20u || uc >= 0x7Fu ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == '%') {
+            return false;
+        }
+        if (c == '.' && i + 1u < len && relPath[i + 1u] == '.') {
             return false;
         }
         if (c == '/') {
             const size_t segLen = i - segStart;
             if (segLen == 0u) return false;
-            if (segLen == 1u && relPath[segStart] == '.') return false;
-            if (segLen == 2u && relPath[segStart] == '.' && relPath[segStart + 1u] == '.') return false;
+            if (relPath[segStart] == '.') return false;
+            if (relPath[i - 1u] == '.') return false;
             lastSegStart = segStart;
             segStart = i + 1u;
         }
@@ -1316,12 +1329,16 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
                                                     int32_t defaultWorkerPolicy,
                                                     uint32_t hardwareConcurrency) noexcept {
     outManifest = AndroidHostManifest{};
-    if (!ResolveAndroidWorkerPolicy(defaultWorkerPolicy, hardwareConcurrency, outManifest.workers)) {
+    AndroidHostManifest parsed{};
+    if (!ResolveAndroidWorkerPolicy(defaultWorkerPolicy, hardwareConcurrency, parsed.workers)) {
         return MakeParseFailure(ManifestParseStatus::InvalidWorkerThreads, 0u,
                                 "invalid default worker thread policy");
     }
     if (manifestJson == nullptr || len == 0u) {
         return MakeParseFailure(ManifestParseStatus::MalformedJson, 0u, "empty manifest JSON");
+    }
+    if (len > kMaxAndroidManifestJsonBytes) {
+        return MakeParseFailure(ManifestParseStatus::MalformedJson, 0u, "manifest JSON exceeds size limit");
     }
     const JsonSlice doc{manifestJson, len};
 
@@ -1339,7 +1356,7 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
             return MakeParseFailure(ManifestParseStatus::InvalidWorkerThreads, 0u,
                                     "manifest 'runtime' must be a JSON object");
         }
-        outManifest.workers.hasRuntimeBlock = true;
+        parsed.workers.hasRuntimeBlock = true;
 
         JsonSlice wtSlice{};
         const FieldLookup wtSt = FindJsonObjectField(runtimeSlice, "workerThreads", wtSlice);
@@ -1350,11 +1367,11 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
         if (wtSt == FieldLookup::Found) {
             int32_t parsedPolicy = 0;
             if (!ParseAndroidWorkerThreadsValue(wtSlice.data, wtSlice.size, parsedPolicy) ||
-                !ResolveAndroidWorkerPolicy(parsedPolicy, hardwareConcurrency, outManifest.workers)) {
+                !ResolveAndroidWorkerPolicy(parsedPolicy, hardwareConcurrency, parsed.workers)) {
                 return MakeParseFailure(ManifestParseStatus::InvalidWorkerThreads, 0u,
                                         "runtime.workerThreads must be exact integer 0..8 or \"auto\"");
             }
-            outManifest.workers.hasWorkerThreads = true;
+            parsed.workers.hasWorkerThreads = true;
         }
     }
 
@@ -1371,7 +1388,7 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
             return MakeParseFailure(ManifestParseStatus::InvalidThemeId, 0u,
                                     "manifest 'ui' must be a JSON object");
         }
-        outManifest.uiTheme.hasUiBlock = true;
+        parsed.uiTheme.hasUiBlock = true;
 
         JsonSlice dtSlice{};
         const FieldLookup dtSt = FindJsonObjectField(uiSlice, "defaultTheme", dtSlice);
@@ -1381,13 +1398,13 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
         }
         if (dtSt == FieldLookup::Found && !IsJsonNull(dtSlice)) {
             size_t dtLen = 0u;
-            if (!ParseJsonStringSlice(dtSlice, outManifest.uiTheme.defaultTheme,
-                                      sizeof(outManifest.uiTheme.defaultTheme), dtLen) ||
-                !ValidateAndroidUiThemeId(outManifest.uiTheme.defaultTheme, dtLen)) {
+            if (!ParseJsonStringSlice(dtSlice, parsed.uiTheme.defaultTheme,
+                                      sizeof(parsed.uiTheme.defaultTheme), dtLen) ||
+                !ValidateAndroidUiThemeId(parsed.uiTheme.defaultTheme, dtLen)) {
                 return MakeParseFailure(ManifestParseStatus::InvalidThemeId, 0u,
                                         "invalid ui.defaultTheme identifier");
             }
-            outManifest.uiTheme.hasDefaultTheme = true;
+            parsed.uiTheme.hasDefaultTheme = true;
         }
 
         JsonSlice tjSlice{};
@@ -1398,13 +1415,13 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
         }
         if (tjSt == FieldLookup::Found && !IsJsonNull(tjSlice)) {
             size_t tjLen = 0u;
-            if (!ParseJsonStringSlice(tjSlice, outManifest.uiTheme.themesJsonPath,
-                                      sizeof(outManifest.uiTheme.themesJsonPath), tjLen) ||
-                !ValidateAndroidSafeRelativePath(outManifest.uiTheme.themesJsonPath, tjLen)) {
+            if (!ParseJsonStringSlice(tjSlice, parsed.uiTheme.themesJsonPath,
+                                      sizeof(parsed.uiTheme.themesJsonPath), tjLen) ||
+                !ValidateAndroidSafeRelativePath(parsed.uiTheme.themesJsonPath, tjLen)) {
                 return MakeParseFailure(ManifestParseStatus::InvalidThemesJsonPath, 0u,
                                         "unsafe or invalid ui.themesJson path");
             }
-            outManifest.uiTheme.hasThemesJson = true;
+            parsed.uiTheme.hasThemesJson = true;
         }
 
         JsonSlice inlineSlice{};
@@ -1419,7 +1436,7 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
                 return MakeParseFailure(ManifestParseStatus::InvalidThemeId, 0u,
                                         "ui.themes must be a JSON array");
             }
-            outManifest.uiTheme.hasInlineThemes = true;
+            parsed.uiTheme.hasInlineThemes = true;
         }
     }
 
@@ -1431,13 +1448,13 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
             return MakeParseFailure(ManifestParseStatus::InvalidThemesJsonPath, 0u,
                                     "unsafe or invalid uiThemesJson path");
         }
-        if (outManifest.uiTheme.hasThemesJson && strcmp(outManifest.uiTheme.themesJsonPath, pathBuf) != 0) {
+        if (parsed.uiTheme.hasThemesJson && strcmp(parsed.uiTheme.themesJsonPath, pathBuf) != 0) {
             return MakeParseFailure(ManifestParseStatus::ConflictingThemesJsonPath, 0u,
                                     "conflicting uiThemesJson paths in manifest");
         }
-        CopyStrBounded(outManifest.uiTheme.themesJsonPath, sizeof(outManifest.uiTheme.themesJsonPath),
+        CopyStrBounded(parsed.uiTheme.themesJsonPath, sizeof(parsed.uiTheme.themesJsonPath),
                        pathBuf, pathLen);
-        outManifest.uiTheme.hasThemesJson = true;
+        parsed.uiTheme.hasThemesJson = true;
         return AndroidManifestParseResult{};
     };
 
@@ -1490,7 +1507,7 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
         }
         ++cur.pos;
         cur.SkipWs();
-        outManifest.plugins.present = true;
+        parsed.plugins.present = true;
         if (!cur.Eof() && cur.Peek() == ']') {
             ++cur.pos;
             cur.SkipWs();
@@ -1498,11 +1515,12 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
                 return MakeParseFailure(ManifestParseStatus::MalformedJson, 0u,
                                         "trailing characters after plugins[] array");
             }
+            outManifest = parsed;
             return AndroidManifestParseResult{};
         }
 
         for (;;) {
-            const uint32_t idx = outManifest.plugins.count;
+            const uint32_t idx = parsed.plugins.count;
             if (idx >= kMaxAndroidManifestPlugins) {
                 return MakeParseFailure(ManifestParseStatus::TooManyPlugins, idx,
                                         "manifest plugins[] exceeds maximum capacity");
@@ -1524,14 +1542,19 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
             AndroidPluginManifestEntry entry{};
             JsonSlice idSlice{};
             size_t idLen = 0u;
-            if (FindJsonObjectField(elem, "id", idSlice) != FieldLookup::Found ||
+            const FieldLookup idSt = FindJsonObjectField(elem, "id", idSlice);
+            if (idSt == FieldLookup::Malformed) {
+                return MakeParseFailure(ManifestParseStatus::MalformedJson, idx,
+                                        "malformed plugin 'id' field");
+            }
+            if (idSt != FieldLookup::Found ||
                 !ParseJsonStringSlice(idSlice, entry.id, sizeof(entry.id), idLen) ||
                 !ValidateAndroidPluginId(entry.id, idLen)) {
                 return MakeParseFailure(ManifestParseStatus::InvalidPluginId, idx,
                                         "invalid or missing plugin 'id'");
             }
             for (uint32_t prev = 0u; prev < idx; ++prev) {
-                if (strcmp(outManifest.plugins.entries[prev].id, entry.id) == 0) {
+                if (strcmp(parsed.plugins.entries[prev].id, entry.id) == 0) {
                     return MakeParseFailure(ManifestParseStatus::DuplicatePluginId, idx,
                                             "duplicate plugin 'id' in manifest");
                 }
@@ -1539,7 +1562,12 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
 
             JsonSlice pathSlice{};
             size_t pathLen = 0u;
-            if (FindJsonObjectField(elem, "path", pathSlice) != FieldLookup::Found ||
+            const FieldLookup pathSt = FindJsonObjectField(elem, "path", pathSlice);
+            if (pathSt == FieldLookup::Malformed) {
+                return MakeParseFailure(ManifestParseStatus::MalformedJson, idx,
+                                        "malformed plugin 'path' field");
+            }
+            if (pathSt != FieldLookup::Found ||
                 !ParseJsonStringSlice(pathSlice, entry.path, sizeof(entry.path), pathLen) ||
                 !ValidateAndroidPluginRelativeSoPath(entry.path, pathLen)) {
                 return MakeParseFailure(ManifestParseStatus::UnsafePluginPath, idx,
@@ -1594,30 +1622,31 @@ AndroidManifestParseResult ParseAndroidHostManifest(const char* manifestJson, si
                 entry.requiredCapabilities = reqCaps;
             }
 
-            outManifest.plugins.entries[outManifest.plugins.count++] = entry;
+            parsed.plugins.entries[parsed.plugins.count++] = entry;
 
             cur.SkipWs();
             if (cur.Eof()) {
-                return MakeParseFailure(ManifestParseStatus::MalformedJson, outManifest.plugins.count,
+                return MakeParseFailure(ManifestParseStatus::MalformedJson, parsed.plugins.count,
                                         "unterminated plugins[] array");
             }
             if (cur.Peek() == ']') {
                 ++cur.pos;
                 cur.SkipWs();
                 if (!cur.Eof()) {
-                    return MakeParseFailure(ManifestParseStatus::MalformedJson, outManifest.plugins.count,
+                    return MakeParseFailure(ManifestParseStatus::MalformedJson, parsed.plugins.count,
                                             "trailing characters after plugins[] array");
                 }
                 break;
             }
             if (cur.Peek() != ',') {
-                return MakeParseFailure(ManifestParseStatus::MalformedJson, outManifest.plugins.count,
+                return MakeParseFailure(ManifestParseStatus::MalformedJson, parsed.plugins.count,
                                         "expected ',' or ']' in plugins[] array");
             }
             ++cur.pos;
         }
     }
 
+    outManifest = parsed;
     return AndroidManifestParseResult{};
 }
 
@@ -1625,7 +1654,7 @@ bool ExtractAndroidManifestUiObjectSlice(const char* manifestJson, size_t len,
                                          const char*& outSlice, size_t& outSliceLen) noexcept {
     outSlice = nullptr;
     outSliceLen = 0u;
-    if (manifestJson == nullptr || len == 0u) return false;
+    if (manifestJson == nullptr || len == 0u || len > kMaxAndroidManifestJsonBytes) return false;
     JsonSlice uiSlice{};
     if (FindJsonObjectField(JsonSlice{manifestJson, len}, "ui", uiSlice) != FieldLookup::Found ||
         IsJsonNull(uiSlice)) {
@@ -1679,6 +1708,10 @@ size_t FormatHostManifestDiagnosticLine(const AndroidHostManifestDiagnostics& di
     b.Append(" workerPolicy=");
     if (diag.requestedWorkerPolicy == kAndroidWorkerPolicyAuto) {
         b.Append("auto");
+    } else if (diag.requestedWorkerPolicy < 0) {
+        b.AppendI32(0);
+    } else if (diag.requestedWorkerPolicy > kAndroidMaxWorkerThreads) {
+        b.AppendI32(kAndroidMaxWorkerThreads);
     } else {
         b.AppendI32(diag.requestedWorkerPolicy);
     }
@@ -1691,7 +1724,24 @@ size_t FormatHostManifestDiagnosticLine(const AndroidHostManifestDiagnostics& di
     b.Append(" workerClamped=");
     b.AppendChar(diag.workerClamped ? '1' : '0');
     b.Append(" uiTheme=");
-    b.Append(diag.defaultTheme[0] != '\0' ? diag.defaultTheme : "none");
+    size_t themeLen = 0u;
+    bool themeTerminated = false;
+    for (size_t i = 0u; i < sizeof(diag.defaultTheme); ++i) {
+        if (diag.defaultTheme[i] == '\0') {
+            themeLen = i;
+            themeTerminated = true;
+            break;
+        }
+    }
+    if (!themeTerminated) {
+        b.Append("invalid");
+    } else if (themeLen == 0u) {
+        b.Append("none");
+    } else if (ValidateAndroidUiThemeId(diag.defaultTheme, themeLen)) {
+        b.Append(diag.defaultTheme);
+    } else {
+        b.Append("invalid");
+    }
     b.Append(" uiThemeConfigured=");
     b.AppendChar(diag.uiThemeConfigured ? '1' : '0');
     b.Append(" uiThemeMounted=");

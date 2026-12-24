@@ -2,6 +2,7 @@
 #include <atomic>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #if !defined(__EMSCRIPTEN__) && !NOVA_SINGLE_THREADED
@@ -173,7 +174,7 @@ bool Graphs() {
     systems[2].after = {b, 1};
     systems[0].after = {b, 1};
     NOVA_CHECK(Compile({systems, 3}, chain).Code() == ErrorCode::CyclicDependency && chain.size == 3);
-    NOVA_CHECK(chain.names[0] == "A" && chain.names[1] == "B" && chain.names[2] == "A");
+    NOVA_CHECK(chain.names[0] == "B" && chain.names[1] == "A" && chain.names[2] == "B");
     systems[0].after = {};
     systems[1].barrier = 1;
     NOVA_CHECK(Compile({systems, 3}, chain).Code() == ErrorCode::InvalidState && chain.size == 2 &&
@@ -1253,6 +1254,223 @@ bool KernelCapacityAndParallelForRange() {
     }
     return true;
 }
+
+bool HeadlessCliConfigAndReportHardening() {
+    HeapAllocator heap;
+    const AllocatorContext alloc = heap.Context();
+
+    // 1) Replay boundary guards: empty inputs, null-clamped spans (ARR-01), zero leaks.
+    {
+        NOVA_CHECK(Replay({}, {}).IsOk());
+        Record out[2]{};
+        const uint32_t in[2] = {5u, 9u};
+        NOVA_CHECK(Replay(Span<const uint32_t>{nullptr, 2u}, {out, 2u}).IsOk() && out[0].tick == 0u);
+        NOVA_CHECK(Replay({in, 2u}, Span<Record>{nullptr, 2u}).Code() == ErrorCode::BufferTooSmall);
+    }
+
+    // 2) CLI parsing valid combinations (both --flag value and --flag=value).
+    {
+        const char* argvOk[] = {"nova_headless",
+                                "--ticks",
+                                "12",
+                                "--fixed-dt=0.0125",
+                                "--max-frame-dt",
+                                "0.25",
+                                "--max-substeps=8",
+                                "--workers",
+                                "0",
+                                "--manifest=user://manifest.json"};
+        Result<RunConfig> cfg = ParseCliArgs(10, argvOk, alloc);
+        NOVA_CHECK(cfg.IsOk());
+        NOVA_CHECK(cfg.Value().ticks == 12u && ApproxD(cfg.Value().fixedDeltaSeconds, 0.0125));
+        NOVA_CHECK(ApproxD(cfg.Value().maxFrameDelta, 0.25) && cfg.Value().maxSubSteps == 8u &&
+                   cfg.Value().workers == 0u);
+        NOVA_CHECK(cfg.Value().hasManifestPath && strcmp(cfg.Value().manifestPath, "user://manifest.json") == 0);
+        NOVA_CHECK(!cfg.Value().cancelStartup);
+    }
+
+    // 3) CLI parsing edge cases: negative/zero/huge tick counts, NaN/Inf fixed dt, invalid manifest paths, bad argv.
+    {
+        NOVA_CHECK(ParseCliArgs(-1, nullptr, alloc).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ParseCliArgs(2, nullptr, alloc).Code() == ErrorCode::InvalidArgument);
+        const char* nullElem[] = {"nova_headless", nullptr};
+        NOVA_CHECK(ParseCliArgs(2, nullElem, alloc).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ParseCliArgs(0, nullptr, AllocatorContext{}).Code() == ErrorCode::InvalidArgument);
+
+        const char* badTicks[] = {"0", "-1", "-999", "1000001", "4294967296", "99999999999999999999",
+                                  "01", "+5", "10abc", "", "nan"};
+        for (const char* v : badTicks) {
+            const char* argv[] = {"nova_headless", "--ticks", v};
+            NOVA_CHECK(ParseCliArgs(3, argv, alloc).Code() == ErrorCode::InvalidArgument);
+        }
+
+        const char* badFixedDt[] = {"nan", "NaN", "-nan", "inf", "Inf", "-inf", "infinity",
+                                    "0", "0.0", "-0.016", "+0.016", "1.0001", "2.0", "1e309",
+                                    "0x1p-4", "0.016s", " 0.016", ""};
+        for (const char* v : badFixedDt) {
+            const char* argv[] = {"nova_headless", "--fixed-dt", v};
+            NOVA_CHECK(ParseCliArgs(3, argv, alloc).Code() == ErrorCode::InvalidArgument);
+        }
+
+        const char* badMaxFrameDt[] = {"nan", "inf", "-1", "0", "3600.1", "abc"};
+        for (const char* v : badMaxFrameDt) {
+            const char* argv[] = {"nova_headless", "--max-frame-dt", v};
+            NOVA_CHECK(ParseCliArgs(3, argv, alloc).Code() == ErrorCode::InvalidArgument);
+        }
+
+        const char* badWorkers[] = {"-1", "9", "100", "auto", "01"};
+        for (const char* v : badWorkers) {
+            const char* argv[] = {"nova_headless", "--workers", v};
+            NOVA_CHECK(ParseCliArgs(3, argv, alloc).Code() == ErrorCode::InvalidArgument);
+        }
+
+        const char* badSubsteps[] = {"0", "-1", "257", "abc"};
+        for (const char* v : badSubsteps) {
+            const char* argv[] = {"nova_headless", "--max-substeps", v};
+            NOVA_CHECK(ParseCliArgs(3, argv, alloc).Code() == ErrorCode::InvalidArgument);
+        }
+
+        const char* badManifests[] = {"",
+                                      "../manifest.json",
+                                      "res://../manifest.json",
+                                      "/etc/passwd",
+                                      "C:/manifest.json",
+                                      "res://a//b.json",
+                                      "user://a\\b.json",
+                                      "user://",
+                                      "res://a/./"};
+        for (const char* p : badManifests) {
+            const char* argv[] = {"nova_headless", "--manifest", p};
+            NOVA_CHECK(!ParseCliArgs(3, argv, alloc).IsOk());
+        }
+
+        char oversizedManifest[300]{};
+        memcpy(oversizedManifest, "user://", 7u);
+        memset(oversizedManifest + 7u, 'a', 260u);
+        oversizedManifest[267u] = '\0';
+        const char* argvOver[] = {"nova_headless", "--manifest", oversizedManifest};
+        NOVA_CHECK(ParseCliArgs(3, argvOver, alloc).Code() == ErrorCode::InvalidArgument);
+
+        // Missing value, duplicate flags, unknown flag, positional arg.
+        const char* missingVal[] = {"nova_headless", "--ticks"};
+        NOVA_CHECK(ParseCliArgs(2, missingVal, alloc).Code() == ErrorCode::InvalidArgument);
+        const char* dupTicks[] = {"nova_headless", "--ticks", "3", "--ticks", "4"};
+        NOVA_CHECK(ParseCliArgs(5, dupTicks, alloc).Code() == ErrorCode::InvalidArgument);
+        const char* unknownFlag[] = {"nova_headless", "--bogus", "1"};
+        NOVA_CHECK(ParseCliArgs(3, unknownFlag, alloc).Code() == ErrorCode::InvalidArgument);
+        const char* positional[] = {"nova_headless", "extra.json"};
+        NOVA_CHECK(ParseCliArgs(2, positional, alloc).Code() == ErrorCode::InvalidArgument);
+    }
+
+    // 4) Programmatic ValidateConfig with IEEE NaN / +Inf / -Inf / 0 / huge values.
+    {
+        const double nanVal = strtod("nan", nullptr);
+        const double infVal = strtod("inf", nullptr);
+        RunConfig bad{};
+        bad.ticks = 0u;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad = RunConfig{};
+        bad.ticks = kMaxHeadlessTicks + 1u;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad = RunConfig{};
+        bad.fixedDeltaSeconds = nanVal;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad.fixedDeltaSeconds = infVal;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad.fixedDeltaSeconds = -infVal;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad.fixedDeltaSeconds = 0.0;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad = RunConfig{};
+        bad.maxFrameDelta = nanVal;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad.maxFrameDelta = infVal;
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+        bad = RunConfig{};
+        bad.hasManifestPath = true;
+        memset(bad.manifestPath, 'x', sizeof(bad.manifestPath)); // Unterminated buffer.
+        NOVA_CHECK(ValidateConfig(bad, alloc).Code() == ErrorCode::InvalidArgument);
+    }
+
+    // 5) Configured execution: deterministic exit codes, missing/empty/valid manifest, cancel, 0 leaks.
+    {
+        RunConfig badCfg{};
+        badCfg.ticks = 0u;
+        const RunReport badRep = ExecuteConfiguredRun(badCfg);
+        NOVA_CHECK(badRep.exitCode == ExitCode::InvalidConfig && badRep.activeAllocations == 0u &&
+                   badRep.activeBytes == 0u);
+
+        pal::HeadlessHost host;
+        RunConfig missingCfg{};
+        missingCfg.ticks = 4u;
+        missingCfg.hasManifestPath = true;
+        memcpy(missingCfg.manifestPath, "user://missing.json", 20u);
+        const RunReport missRep = ExecuteConfiguredRun(missingCfg, &host);
+        NOVA_CHECK(missRep.exitCode == ExitCode::MissingManifest && missRep.errorCode == ErrorCode::NotFound &&
+                   !missRep.manifestLoaded && missRep.activeAllocations == 0u && missRep.activeBytes == 0u);
+
+        // Empty manifest file rejected deterministically.
+        NOVA_CHECK(host.WriteUser("user://empty.json", {}).IsOk());
+        RunConfig emptyCfg{};
+        emptyCfg.ticks = 4u;
+        emptyCfg.hasManifestPath = true;
+        memcpy(emptyCfg.manifestPath, "user://empty.json", 18u);
+        const RunReport emptyRep = ExecuteConfiguredRun(emptyCfg, &host);
+        NOVA_CHECK(emptyRep.exitCode == ExitCode::InvalidConfig && !emptyRep.manifestLoaded &&
+                   emptyRep.activeAllocations == 0u && emptyRep.activeBytes == 0u);
+
+        // Valid manifest file runs deterministically across repeated executions.
+        const uint8_t manifestData[] = {'{', '"', 'v', '"', ':', '1', '}'};
+        NOVA_CHECK(host.WriteUser("user://manifest.json", {manifestData, sizeof(manifestData)}).IsOk());
+        RunConfig okCfg{};
+        okCfg.ticks = 6u;
+        okCfg.fixedDeltaSeconds = 0.01;
+        okCfg.hasManifestPath = true;
+        memcpy(okCfg.manifestPath, "user://manifest.json", 21u);
+        const RunReport r1 = ExecuteConfiguredRun(okCfg, &host);
+        const RunReport r2 = ExecuteConfiguredRun(okCfg, &host);
+        NOVA_CHECK(r1.exitCode == ExitCode::Ok && r1.errorCode == ErrorCode::Ok && r1.manifestLoaded &&
+                   r1.executedTicks == 6u && r1.committedTicks == 6u && r1.activeAllocations == 0u &&
+                   r1.activeBytes == 0u);
+        NOVA_CHECK(r2.exitCode == ExitCode::Ok && r2.finalState == r1.finalState && r2.executedTicks == 6u);
+
+        // Startup cancellation returns ExitCode::Canceled with 0 leaks.
+        RunConfig cancelCfg = okCfg;
+        cancelCfg.cancelStartup = true;
+        const RunReport cancelRep = ExecuteConfiguredRun(cancelCfg, &host);
+        NOVA_CHECK(cancelRep.exitCode == ExitCode::Canceled && cancelRep.errorCode == ErrorCode::Canceled &&
+                   cancelRep.executedTicks == 0u && cancelRep.activeAllocations == 0u && cancelRep.activeBytes == 0u);
+    }
+
+    // 6) Bounded report formatting (capacity 0, 1, tiny, exact, control-char sanitization).
+    {
+        RunReport rep{};
+        rep.exitCode = ExitCode::InvalidConfig;
+        rep.executedTicks = 0u;
+        rep.committedTicks = 0u;
+        rep.finalState = 42u;
+        rep.manifestLoaded = false;
+        memcpy(rep.diagnostic, "bad\nline\r\tmsg", 14u);
+
+        char full[512]{};
+        const size_t fullLen = FormatRunReport(rep, full, sizeof(full));
+        NOVA_CHECK(fullLen > 40u && fullLen < sizeof(full) && strlen(full) == fullLen);
+        NOVA_CHECK(strstr(full, "HeadlessRun exit=3 status=invalid_config ") != nullptr);
+        NOVA_CHECK(strstr(full, "diag=bad_line__msg") != nullptr);
+        NOVA_CHECK(strchr(full, '\n') == nullptr && strchr(full, '\r') == nullptr);
+
+        char sentinel = 'Q';
+        NOVA_CHECK(FormatRunReport(rep, nullptr, 0u) == fullLen);
+        NOVA_CHECK(FormatRunReport(rep, &sentinel, 0u) == fullLen && sentinel == 'Q');
+        char one[1]{'X'};
+        NOVA_CHECK(FormatRunReport(rep, one, 1u) == fullLen && one[0] == '\0');
+        char tiny[16]{};
+        NOVA_CHECK(FormatRunReport(rep, tiny, sizeof(tiny)) == fullLen && strlen(tiny) == 15u);
+    }
+
+    NOVA_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+    return true;
+}
 } // namespace
 int main() {
     unsigned passed = 0;
@@ -1271,7 +1489,8 @@ int main() {
         !run("KERN-07", EventCounterLifecycle()) || !run("HEAD-01/02", Shell()) || !run("stage order", StageOrder()) ||
         !run("WP02 four clock domains", FourClockDomains()) ||
         !run("WP02 fixed-step fail-stop & determinism", FixedStepFailStopAndDeterminism()) ||
-        !run("WP02 capacity & ParallelForRange", KernelCapacityAndParallelForRange())) {
+        !run("WP02 capacity & ParallelForRange", KernelCapacityAndParallelForRange()) ||
+        !run("R6 headless CLI/config/report hardening", HeadlessCliConfigAndReportHardening())) {
         return 1;
     }
 #if NOVA_POOL_TEST

@@ -205,6 +205,7 @@ inline constexpr int32_t kAndroidWorkerPolicyInlineZero = 0;
 inline constexpr int32_t kAndroidMaxWorkerThreads = 8;
 inline constexpr int32_t kAndroidDefaultWorkerThreads = 2;
 
+inline constexpr size_t kMaxAndroidManifestJsonBytes = 1024u * 1024u;
 inline constexpr size_t kMaxAndroidThemeIdBytes = 64u;
 inline constexpr size_t kMaxAndroidThemesJsonPathBytes = 256u;
 inline constexpr uint32_t kMaxAndroidManifestPlugins = 16u;
@@ -413,6 +414,20 @@ inline void CopyBoundedCstr(char* dst, size_t cap, const char* src) noexcept {
     dst[n] = '\0';
 }
 
+[[nodiscard]] inline bool BoundedStrLen(const char* src, size_t cap, size_t& outLen) noexcept {
+    outLen = 0u;
+    if (src == nullptr || cap == 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < cap; ++i) {
+        if (src[i] == '\0') {
+            outLen = i;
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] inline bool JoinRootAndRelativePath(char* out, size_t cap, const char* rootDir,
                                                   const char* relPath) noexcept {
     if (out == nullptr || cap < 4u || rootDir == nullptr || relPath == nullptr) {
@@ -421,6 +436,9 @@ inline void CopyBoundedCstr(char* dst, size_t cap, const char* src) noexcept {
     const size_t rootLen = strlen(rootDir);
     const size_t relLen = strlen(relPath);
     if (rootLen == 0u || relLen == 0u) {
+        return false;
+    }
+    if (relPath[0] == '/' || relPath[0] == '\\') {
         return false;
     }
     const bool hasSep = (rootDir[rootLen - 1u] == '/' || rootDir[rootLen - 1u] == '\\');
@@ -531,16 +549,28 @@ inline void UnloadAndroidPluginSession(AndroidPluginSession& session,
 
     for (uint32_t i = 0u; i < manifest.count; ++i) {
         const AndroidPluginManifestEntry& entry = manifest.entries[i];
-        const size_t idLen = strlen(entry.id);
-        const size_t pathLen = strlen(entry.path);
-        if (!ValidateAndroidPluginId(entry.id, idLen) ||
+        size_t idLen = 0u;
+        size_t pathLen = 0u;
+        size_t symLen = 0u;
+        if (!plugin_detail::BoundedStrLen(entry.id, sizeof(entry.id), idLen) ||
+            !plugin_detail::BoundedStrLen(entry.path, sizeof(entry.path), pathLen) ||
+            !plugin_detail::BoundedStrLen(entry.symbol, sizeof(entry.symbol), symLen) ||
+            !ValidateAndroidPluginId(entry.id, idLen) ||
             !ValidateAndroidPluginRelativeSoPath(entry.path, pathLen)) {
             UnloadAndroidPluginSession(outSession, nullptr);
             plugin_detail::CopyBoundedCstr(outDiag, outDiagCap,
                                            "plugin entry failed id or relative .so path validation");
             return NOVA_EXT_ERR_VALIDATION_FAILED;
         }
-        if (entry.symbol[0] != '\0' && !ValidateAndroidPluginSymbol(entry.symbol, strlen(entry.symbol))) {
+        for (uint32_t prev = 0u; prev < i; ++prev) {
+            if (strcmp(outSession.slots[prev].id, entry.id) == 0) {
+                UnloadAndroidPluginSession(outSession, nullptr);
+                plugin_detail::CopyBoundedCstr(outDiag, outDiagCap,
+                                               "duplicate plugin id rejected before load");
+                return NOVA_EXT_ERR_VALIDATION_FAILED;
+            }
+        }
+        if (symLen > 0u && !ValidateAndroidPluginSymbol(entry.symbol, symLen)) {
             UnloadAndroidPluginSession(outSession, nullptr);
             plugin_detail::CopyBoundedCstr(outDiag, outDiagCap, "plugin entry failed symbol validation");
             return NOVA_EXT_ERR_VALIDATION_FAILED;

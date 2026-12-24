@@ -90,13 +90,21 @@ public:
     [[nodiscard]] const AndroidVulkanInfo& Info() const noexcept { return m_info; }
     [[nodiscard]] AndroidVulkanStats Stats() const noexcept;
     [[nodiscard]] StringView LastDiagnostic() const noexcept;
+    [[nodiscard]] rhi::u32 SurfaceGeneration() const noexcept;
+    [[nodiscard]] void* ActiveNativeWindow() const noexcept;
+    [[nodiscard]] bool MatchesNativeWindow(const void* nativeWindow) const noexcept;
+    [[nodiscard]] bool IsGenerationCurrent(rhi::u32 surfaceGeneration,
+                                           rhi::u32 swapchainGeneration) const noexcept;
 
     [[nodiscard]] Result<void> Resize(rhi::u32 width, rhi::u32 height,
                                       PreTransform transform = PreTransform::Identity) noexcept;
     [[nodiscard]] Result<void> SuspendSurface() noexcept;
+    [[nodiscard]] Result<void> SuspendSurface(const void* expectedNativeWindow) noexcept;
     [[nodiscard]] Result<void> ResumeSurface(void* nativeWindow, rhi::u32 width, rhi::u32 height) noexcept;
     [[nodiscard]] Result<rhi::u32> AcquireNextSwapchainImage() noexcept;
     [[nodiscard]] Result<void> PresentSwapchainImage(rhi::u32 imageIndex) noexcept;
+    [[nodiscard]] Result<void> PresentSwapchainImage(rhi::u32 imageIndex,
+                                                     rhi::u32 expectedSwapchainGeneration) noexcept;
 
     void NotifyOutOfDate() noexcept;
     void NotifyDeviceLost() noexcept;
