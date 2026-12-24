@@ -4097,37 +4097,102 @@ void CaseGl21(TestContext& context) {
         NOVA_GL_CHECK(context, device.PollGlError() == 0);
     }
 
-    // 3. Out-of-bounds scissor (32, 32, 16, 16) and zero scissor (0, 0, 0, 0) clamp to empty -> 0 white pixels.
+    // 3. Out-of-bounds positive scissor (32, 32, 16, 16) clamps safely to empty -> 0 white pixels.
     {
         NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f},
                                               Rect2D{32, 32, 16, 16})
                                            .IsOk());
         NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
         NOVA_GL_CHECK(context, countWhite() == 0u);
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
 
-        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f},
-                                              Rect2D{0, 0, 0, 0})
+    // 4. Oversized positive-origin viewports (including float-sum overflow) clamp safely to target bounds.
+    {
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{0.0f, 0.0f, 100.0f, 100.0f, 0.0f, 1.0f},
+                                              Rect2D{0, 0, 16, 16})
+                                           .IsOk());
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 256u);
+
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{2.0f, 3.0f, 100.0f, 100.0f, 0.0f, 1.0f},
+                                              Rect2D{0, 0, 16, 16})
+                                           .IsOk());
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 182u); // 14 * 13
+
+        // Finite float x + width overflow (> FLT_MAX) must widen to double and clamp without producing +Inf/0.
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{0.0f, 0.0f, 3.0e38f, 3.0e38f, 0.0f, 1.0f},
+                                              Rect2D{0, 0, 16, 16})
+                                           .IsOk());
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 256u);
+
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{3.0e38f, 0.0f, 3.0e38f, 16.0f, 0.0f, 1.0f},
+                                              Rect2D{0, 0, 16, 16})
                                            .IsOk());
         NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
         NOVA_GL_CHECK(context, countWhite() == 0u);
         NOVA_GL_CHECK(context, device.PollGlError() == 0);
     }
 
-    // 4. Negative/oversized viewport (-8, -4, 100, 100) clamps safely to full 16x16 -> 256 white pixels.
+    // 5. Unified RHI structural contract: zero-extent scissors, negative-origin scissors/viewports,
+    //    non-positive viewport extents, non-finite values, and invalid depth ranges are rejected cleanly
+    //    with InvalidArgument and 0 GL errors across both CommandEncoder and stream/WebGL2 validation.
     {
-        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{-8.0f, -4.0f, 100.0f, 100.0f, 0.0f, 1.0f},
-                                              Rect2D{0, 0, 16, 16})
-                                           .IsOk());
-        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
-        NOVA_GL_CHECK(context, countWhite() == 256u);
-        NOVA_GL_CHECK(context, device.PollGlError() == 0);
-    }
+        const ViewportRect validVp{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f};
+        const Rect2D validSc{0, 0, 16, 16};
 
-    // 5. Negative scissor origin (-4, -4, 16, 16) rejected cleanly by stream validation with 0 GL errors.
-    {
-        const Result<SubmissionToken> negSc =
-                submitWithVpSc(ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f}, Rect2D{-4, -4, 16, 16});
-        NOVA_GL_CHECK(context, negSc.IsErr() && negSc.Code() == ErrorCode::InvalidArgument);
+        const Rect2D invalidScissors[6] = {
+                Rect2D{0, 0, 0, 0},   Rect2D{0, 0, 0, 16}, Rect2D{0, 0, 16, 0},
+                Rect2D{-4, -4, 16, 16}, Rect2D{-1, 0, 16, 16}, Rect2D{0, -1, 16, 16},
+        };
+        for (u32 i = 0u; i < 6u; ++i) {
+            const Result<SubmissionToken> res = submitWithVpSc(validVp, invalidScissors[i]);
+            NOVA_GL_CHECK(context, res.IsErr() && res.Code() == ErrorCode::InvalidArgument);
+        }
+
+        float posInf = 0.0f;
+        const u32 posInfBits = 0x7F800000u;
+        memcpy(&posInf, &posInfBits, sizeof(posInf));
+        float qNan = 0.0f;
+        const u32 qNanBits = 0x7FC00000u;
+        memcpy(&qNan, &qNanBits, sizeof(qNan));
+        const ViewportRect invalidViewports[10] = {
+                ViewportRect{-8.0f, -4.0f, 100.0f, 100.0f, 0.0f, 1.0f},
+                ViewportRect{-1.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f},
+                ViewportRect{0.0f, -1.0f, 16.0f, 16.0f, 0.0f, 1.0f},
+                ViewportRect{0.0f, 0.0f, 0.0f, 16.0f, 0.0f, 1.0f},
+                ViewportRect{0.0f, 0.0f, 16.0f, -4.0f, 0.0f, 1.0f},
+                ViewportRect{0.0f, 0.0f, posInf, 16.0f, 0.0f, 1.0f},
+                ViewportRect{qNan, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f},
+                ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.8f, 0.2f},
+                ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, -0.1f, 1.0f},
+                ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.1f},
+        };
+        for (u32 i = 0u; i < 10u; ++i) {
+            const Result<SubmissionToken> res = submitWithVpSc(invalidViewports[i], validSc);
+            NOVA_GL_CHECK(context, res.IsErr() && res.Code() == ErrorCode::InvalidArgument);
+        }
+
+        // Verify CommandEncoder enforces the exact same structural rejections before emitting commands.
+        Result<CommandEncoder> encRes =
+                BeginColorPass(device, allocator, view, 16, 16, ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+        NOVA_GL_CHECK(context, encRes.IsOk());
+        if (encRes.IsOk()) {
+            CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+            const u32 countBefore = enc.CommandCount();
+            for (u32 i = 0u; i < 6u; ++i) {
+                const Result<void> scRes = enc.SetScissor(invalidScissors[i]);
+                NOVA_GL_CHECK(context, scRes.IsErr() && scRes.Code() == ErrorCode::InvalidArgument);
+            }
+            for (u32 i = 0u; i < 10u; ++i) {
+                const Result<void> vpRes = enc.SetViewport(invalidViewports[i]);
+                NOVA_GL_CHECK(context, vpRes.IsErr() && vpRes.Code() == ErrorCode::InvalidArgument);
+            }
+            NOVA_GL_CHECK(context, enc.CommandCount() == countBefore);
+            enc.Abort();
+        }
         NOVA_GL_CHECK(context, device.PollGlError() == 0);
     }
 }

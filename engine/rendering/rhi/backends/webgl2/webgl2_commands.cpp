@@ -94,18 +94,25 @@ i64 ClampI64(i64 value, i64 lo, i64 hi) noexcept {
     return value;
 }
 
-i64 FloatToInt64(float value) noexcept {
-    if (!IsFiniteF32(value)) {
+bool IsFiniteF64(double value) noexcept {
+    u64 bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & UINT64_C(0x7FF0000000000000)) != UINT64_C(0x7FF0000000000000);
+}
+
+i64 DoubleToInt64(double value) noexcept {
+    if (!IsFiniteF64(value)) {
         return 0;
     }
-    constexpr float kMaxSafe = 2147483520.0f;
+    constexpr double kMaxSafe = 2147483647.0;
+    constexpr double kMinSafe = -2147483648.0;
     if (value >= kMaxSafe) {
         return static_cast<i64>(INT32_MAX);
     }
-    if (value <= -kMaxSafe) {
+    if (value <= kMinSafe) {
         return static_cast<i64>(INT32_MIN);
     }
-    return value >= 0.0f ? static_cast<i64>(value + 0.5f) : static_cast<i64>(value - 0.5f);
+    return value >= 0.0 ? static_cast<i64>(value + 0.5) : static_cast<i64>(value - 0.5);
 }
 
 void ComputeClampedGlViewport(const ViewportRect& viewport, u32 targetWidth, u32 targetHeight,
@@ -115,10 +122,14 @@ void ComputeClampedGlViewport(const ViewportRect& viewport, u32 targetWidth, u32
                                                                : static_cast<i64>(targetWidth);
     const i64 maxH = targetHeight > static_cast<u32>(INT32_MAX) ? static_cast<i64>(INT32_MAX)
                                                                 : static_cast<i64>(targetHeight);
-    const i64 rawX0 = FloatToInt64(viewport.x);
-    const i64 rawY0 = FloatToInt64(viewport.y);
-    const i64 rawX1 = FloatToInt64(viewport.x + (viewport.width > 0.0f ? viewport.width : 0.0f));
-    const i64 rawY1 = FloatToInt64(viewport.y + (viewport.height > 0.0f ? viewport.height : 0.0f));
+    const double vx = static_cast<double>(viewport.x);
+    const double vy = static_cast<double>(viewport.y);
+    const double vw = viewport.width > 0.0f ? static_cast<double>(viewport.width) : 0.0;
+    const double vh = viewport.height > 0.0f ? static_cast<double>(viewport.height) : 0.0;
+    const i64 rawX0 = DoubleToInt64(vx);
+    const i64 rawY0 = DoubleToInt64(vy);
+    const i64 rawX1 = DoubleToInt64(vx + vw);
+    const i64 rawY1 = DoubleToInt64(vy + vh);
     const i64 x0 = ClampI64(rawX0, 0, maxW);
     const i64 y0 = ClampI64(rawY0, 0, maxH);
     const i64 x1 = ClampI64(rawX1, x0, maxW);
@@ -2095,8 +2106,9 @@ NOVA_WEBGL2_NOINLINE Result<void> ProcessWebGL2CommandRecord(void* userData, con
             }
             const ViewportRect& vp = payload->viewport;
             if (!IsFiniteF32(vp.x) || !IsFiniteF32(vp.y) || !IsFiniteF32(vp.width) || !IsFiniteF32(vp.height) ||
-                !IsFiniteF32(vp.minDepth) || !IsFiniteF32(vp.maxDepth) || vp.width <= 0.0f || vp.height <= 0.0f ||
-                vp.minDepth < 0.0f || vp.maxDepth > 1.0f || vp.minDepth > vp.maxDepth) {
+                !IsFiniteF32(vp.minDepth) || !IsFiniteF32(vp.maxDepth) || vp.x < 0.0f || vp.y < 0.0f ||
+                vp.width <= 0.0f || vp.height <= 0.0f || vp.minDepth < 0.0f || vp.maxDepth > 1.0f ||
+                vp.minDepth > vp.maxDepth) {
                 return fail(ErrorCode::InvalidArgument, "viewport payload is invalid or non-finite");
             }
             state.viewport = vp;
@@ -2110,7 +2122,11 @@ NOVA_WEBGL2_NOINLINE Result<void> ProcessWebGL2CommandRecord(void* userData, con
             if (!state.inPass) {
                 return fail(ErrorCode::InvalidState, "SetScissor called outside a render pass");
             }
-            state.scissor = payload->scissor;
+            const Rect2D& sc = payload->scissor;
+            if (sc.x < 0 || sc.y < 0 || sc.width == 0u || sc.height == 0u) {
+                return fail(ErrorCode::InvalidArgument, "SetScissor rect is empty or negative");
+            }
+            state.scissor = sc;
             return Result<void>::Success();
         }
         case CommandOp::Draw:
