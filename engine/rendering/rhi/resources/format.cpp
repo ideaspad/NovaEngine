@@ -126,7 +126,7 @@ FormatInfo GetFormatInfo(Format format) noexcept {
 
 FormatCapabilities GetFormatCapabilities(Format format, DeviceTier tier) noexcept {
     const PackedFormatEntry* entry = FindEntry(format);
-    if (entry == nullptr) {
+    if (entry == nullptr || static_cast<u8>(tier) > static_cast<u8>(DeviceTier::Tier3)) {
         FormatCapabilities unknown;
         unknown.status = CapabilityStatus::Unavailable;
         return unknown;
@@ -177,10 +177,16 @@ Result<void> ComputeReadbackLayout(u32 width, u32 height, Format format, u32 row
     }
     const u64 tightRow = blocksX * info.bytesPerBlock;
     const u64 rowAlign64 = static_cast<u64>(rowAlignment);
-    if (tightRow > static_cast<u64>(UINT32_MAX) - (rowAlign64 - 1u)) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "aligned row bytes overflow", 0));
+    const u64 rowRem = tightRow % rowAlign64;
+    u64 alignedRow = tightRow;
+    if (rowRem != 0u) {
+        const u64 rowPad = rowAlign64 - rowRem;
+        if (tightRow > static_cast<u64>(UINT32_MAX) - rowPad) {
+            return Result<void>::Failure(
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "aligned row bytes overflow", 0));
+        }
+        alignedRow = tightRow + rowPad;
     }
-    const u64 alignedRow = ((tightRow + rowAlign64 - 1u) / rowAlign64) * rowAlign64;
     if (alignedRow > static_cast<u64>(UINT32_MAX)) {
         return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "aligned row bytes exceed u32", 0));
     }
@@ -191,10 +197,16 @@ Result<void> ComputeReadbackLayout(u32 width, u32 height, Format format, u32 row
     const u64 alignedPadded = blocksY * alignedRow;
     const u64 alignedTotal = blocksY == 1u ? tightRow : ((blocksY - 1u) * alignedRow + tightRow);
     const u64 offAlign64 = static_cast<u64>(offsetAlignment);
-    if (requestedOffset > UINT64_MAX - (offAlign64 - 1u)) {
-        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "readback buffer offset overflow", 0));
+    const u64 offRem = requestedOffset % offAlign64;
+    u64 alignedOffset = requestedOffset;
+    if (offRem != 0u) {
+        const u64 offPad = offAlign64 - offRem;
+        if (requestedOffset > UINT64_MAX - offPad) {
+            return Result<void>::Failure(
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "readback buffer offset overflow", 0));
+        }
+        alignedOffset = requestedOffset + offPad;
     }
-    const u64 alignedOffset = ((requestedOffset + offAlign64 - 1u) / offAlign64) * offAlign64;
     if (alignedTotal > UINT64_MAX - alignedOffset || alignedPadded > UINT64_MAX - alignedOffset) {
         return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "readback required buffer bytes overflow", 0));
     }

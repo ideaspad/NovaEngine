@@ -68,9 +68,15 @@ void DestroyNullDeviceObject(NullDevice* object, void*) noexcept {
 
 } // namespace
 
-NullSurface::NullSurface(Extent2D extent, Format format) noexcept : m_extent(extent), m_format(format) {}
+NullSurface::NullSurface(Extent2D extent, Format format) noexcept : m_extent(extent), m_format(format) {
+    if (m_extent.width == 0u || m_extent.height == 0u) {
+        m_state = SurfaceState::Minimized;
+    }
+}
 
-void NullSurface::Recover() noexcept { m_state = SurfaceState::Active; }
+void NullSurface::Recover() noexcept {
+    m_state = (m_extent.width == 0u || m_extent.height == 0u) ? SurfaceState::Minimized : SurfaceState::Active;
+}
 
 void NullSurface::SetExtent(u32 width, u32 height) noexcept {
     m_extent.width = width;
@@ -117,6 +123,11 @@ Result<Unique<NullDevice>> NullDevice::Create(AllocatorContext allocator, const 
     if (!allocator.IsValid()) {
         return Result<Unique<NullDevice>>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.NullDevice"), StringView("invalid allocator"), 0});
+    }
+    if (desc.maxFramesInFlight == 0u) {
+        return Result<Unique<NullDevice>>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("RHI.NullDevice"),
+                      StringView("maxFramesInFlight must be nonzero"), 0});
     }
     if (outDiagnostic != nullptr && !outDiagnostic->GetAllocator().IsValid()) {
         *outDiagnostic = String(allocator);
@@ -191,6 +202,8 @@ void NullDevice::OnBackendCreate(ResourceKind kind, u64 handleRaw, u64 backendId
         case ResourceKind::Fence:
         case ResourceKind::Swapchain:
             break;
+        default:
+            break;
     }
     RecordAudit(NullAuditOp::ResourceCreated, kind, handleRaw, backendId);
 }
@@ -239,7 +252,8 @@ void NullDevice::OnSubmissionPublished(SubmissionToken token, const CommandBuffe
 }
 
 void NullDevice::OnBufferWrite(u64 handleRaw, u64 offset, u64 sizeBytes) noexcept {
-    m_stats.uploadBytes += sizeBytes;
+    m_stats.uploadBytes =
+            sizeBytes > UINT64_MAX - m_stats.uploadBytes ? UINT64_MAX : (m_stats.uploadBytes + sizeBytes);
     RecordAudit(NullAuditOp::BufferWritten, ResourceKind::Buffer, handleRaw, offset, sizeBytes);
 }
 
@@ -274,10 +288,12 @@ Result<SubmissionToken> NullDevice::Submit(const CommandBuffer& commandBuffer) {
     }
     if (m_failNextSubmit) {
         m_failNextSubmit = false;
+        const ErrorCode code = m_injectedCode;
+        m_injectedCode = ErrorCode::InternalError;
         ++m_stats.submissionsFailed;
-        RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, 0, static_cast<u64>(m_injectedCode));
+        RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, 0, static_cast<u64>(code));
         return Result<SubmissionToken>::Failure(
-                Error{m_injectedCode, StringView("RHI.NullDevice"), StringView("injected submit failure"), 0});
+                Error{code, StringView("RHI.NullDevice"), StringView("injected submit failure"), 0});
     }
     if (!commandBuffer.IsSealed()) {
         ++m_stats.submissionsFailed;
@@ -321,15 +337,18 @@ Result<SubmissionToken> NullDevice::Submit(const CommandBuffer& commandBuffer) {
     }
     if (m_partialFailNextSubmit) {
         m_partialFailNextSubmit = false;
-        const u32 executed = m_partialFailAfterCommands > commandBuffer.CommandCount()
-                                     ? commandBuffer.CommandCount()
-                                     : m_partialFailAfterCommands;
+        const u32 requestedExecuted = m_partialFailAfterCommands;
+        m_partialFailAfterCommands = 0u;
+        const ErrorCode code = m_injectedCode;
+        m_injectedCode = ErrorCode::InternalError;
+        const u32 executed =
+                requestedExecuted > commandBuffer.CommandCount() ? commandBuffer.CommandCount() : requestedExecuted;
         MarkPartialExecutionFailure(commandBuffer, executed);
         ++m_stats.submissionsFailed;
         RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, commandBuffer.Id(),
-                    static_cast<u64>(m_injectedCode), executed);
+                    static_cast<u64>(code), executed);
         return Result<SubmissionToken>::Failure(
-                Error{m_injectedCode, StringView("RHI.NullDevice"),
+                Error{code, StringView("RHI.NullDevice"),
                       StringView("injected partial execution failure; affected targets invalidated"), executed});
     }
     return Result<SubmissionToken>::Success(PublishSubmission(commandBuffer, candidate));
@@ -337,10 +356,13 @@ Result<SubmissionToken> NullDevice::Submit(const CommandBuffer& commandBuffer) {
 
 void NullDevice::SimulateNextSubmitFailure(ErrorCode code) noexcept {
     m_failNextSubmit = true;
+    m_partialFailNextSubmit = false;
+    m_partialFailAfterCommands = 0u;
     m_injectedCode = code == ErrorCode::Ok ? ErrorCode::InternalError : code;
 }
 
 void NullDevice::SimulateNextSubmitPartialFailure(u32 executedCommandCount, ErrorCode code) noexcept {
+    m_failNextSubmit = false;
     m_partialFailNextSubmit = true;
     m_partialFailAfterCommands = executedCommandCount;
     m_injectedCode = code == ErrorCode::Ok ? ErrorCode::InternalError : code;
@@ -349,6 +371,9 @@ void NullDevice::SimulateNextSubmitPartialFailure(u32 executedCommandCount, Erro
 void NullDevice::SimulateDeviceLost(ErrorCode reason) noexcept { MarkDeviceLost(reason); }
 
 void NullDevice::CompleteSubmissionsUpTo(u64 submissionValue) noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
     const u64 last = LastSubmittedToken().value;
     const u64 clamped = submissionValue > last ? last : submissionValue;
     if (clamped > CompletedSubmissionValue()) {
@@ -358,7 +383,13 @@ void NullDevice::CompleteSubmissionsUpTo(u64 submissionValue) noexcept {
 }
 
 void NullDevice::CompleteAllSubmissions() noexcept {
-    SetCompletedSubmissionValue(LastSubmittedToken().value);
+    if (!IsInitialized()) {
+        return;
+    }
+    const u64 last = LastSubmittedToken().value;
+    if (last > CompletedSubmissionValue()) {
+        SetCompletedSubmissionValue(last);
+    }
     CollectGarbage();
 }
 
@@ -367,31 +398,30 @@ Result<void> NullDevice::FormatTrace(AllocatorContext allocator, String& outTrac
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.NullDevice"), StringView("invalid trace allocator"), 0});
     }
-    if (!outTrace.GetAllocator().IsValid()) {
-        outTrace = String(allocator);
-    }
-    if (!outTrace.TryAssign(StringView())) {
+    const AllocatorContext targetAllocator = outTrace.GetAllocator().IsValid() ? outTrace.GetAllocator() : allocator;
+    String formatted(targetAllocator);
+    if (!formatted.TryAssign(StringView())) {
         return Result<void>::Failure(
                 Error{ErrorCode::OutOfMemory, StringView("RHI.NullDevice"), StringView("trace reset failed"), 0});
     }
     for (u32 i = 0; i < m_auditCount; ++i) {
         const NullAuditEvent& event = m_audit[i];
         const char* opName = AuditOpName(event.op);
-        if (!AppendText(outTrace, StringView(opName))) {
+        if (!AppendText(formatted, StringView(opName))) {
             return Result<void>::Failure(
                     Error{ErrorCode::OutOfMemory, StringView("RHI.NullDevice"), StringView("trace append failed"), 1});
         }
         auto appendKeyValue = [&](const char* key, u64 value) -> bool {
-            return AppendText(outTrace, StringView(" ")) && AppendText(outTrace, StringView(key)) &&
-                   AppendText(outTrace, StringView("=")) && AppendNumber(outTrace, value);
+            return AppendText(formatted, StringView(" ")) && AppendText(formatted, StringView(key)) &&
+                   AppendText(formatted, StringView("=")) && AppendNumber(formatted, value);
         };
         switch (event.op) {
             case NullAuditOp::DeviceCreated:
                 break;
             case NullAuditOp::ResourceCreated:
             case NullAuditOp::ResourceDestroyed:
-                if (!AppendText(outTrace, StringView(" kind=")) ||
-                    !AppendText(outTrace, StringView(ResourceKindName(event.kind)))) {
+                if (!AppendText(formatted, StringView(" kind=")) ||
+                    !AppendText(formatted, StringView(ResourceKindName(event.kind)))) {
                     return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.NullDevice"),
                                                        StringView("trace append failed"), 2});
                 }
@@ -402,16 +432,16 @@ Result<void> NullDevice::FormatTrace(AllocatorContext allocator, String& outTrac
                 }
                 break;
             case NullAuditOp::Command:
-                if (!AppendText(outTrace, StringView(" op=")) ||
-                    !AppendText(outTrace, StringView(CommandOpName(static_cast<CommandOp>(event.a)))) ||
+                if (!AppendText(formatted, StringView(" op=")) ||
+                    !AppendText(formatted, StringView(CommandOpName(static_cast<CommandOp>(event.a)))) ||
                     !appendKeyValue("index", event.b)) {
                     return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.NullDevice"),
                                                        StringView("trace append failed"), 4});
                 }
                 break;
             case NullAuditOp::BarrierRecorded:
-                if (!AppendText(outTrace, StringView(" kind=")) ||
-                    !AppendText(outTrace, StringView(ResourceKindName(event.kind))) ||
+                if (!AppendText(formatted, StringView(" kind=")) ||
+                    !AppendText(formatted, StringView(ResourceKindName(event.kind))) ||
                     !appendKeyValue("slot", HandleSlot(event.handle)) ||
                     !appendKeyValue("gen", HandleGeneration(event.handle)) ||
                     !appendKeyValue("old", event.a) || !appendKeyValue("new", event.b)) {
@@ -426,11 +456,12 @@ Result<void> NullDevice::FormatTrace(AllocatorContext allocator, String& outTrac
                 }
                 break;
         }
-        if (!AppendText(outTrace, StringView("\n"))) {
+        if (!AppendText(formatted, StringView("\n"))) {
             return Result<void>::Failure(
                     Error{ErrorCode::OutOfMemory, StringView("RHI.NullDevice"), StringView("trace append failed"), 7});
         }
     }
+    outTrace = std::move(formatted);
     return Result<void>::Success();
 }
 

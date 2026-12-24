@@ -95,7 +95,7 @@ AnalyticDualStreamCheckResult CheckAnalyticDualStreamCapabilities(const Graphics
 }
 
 bool IsRectCoveredByUnion2D(Span<const Rect2U> regions, Rect2U target) noexcept {
-    if (target.x0 >= target.x1 || target.y0 >= target.y1 || regions.Size() == 0u) {
+    if (target.x0 >= target.x1 || target.y0 >= target.y1 || regions.Size() == 0u || regions.Data() == nullptr) {
         return false;
     }
     // Fast path: a single region completely covers target.
@@ -186,7 +186,7 @@ bool RawPodVec::Reserve(size_t newCapacity, size_t elemSize, size_t alignment) n
     if (newCapacity <= m_capacity) {
         return true;
     }
-    if (newCapacity > UINT32_MAX || !m_allocator.IsValid()) {
+    if (elemSize == 0u || newCapacity > UINT32_MAX || !m_allocator.IsValid()) {
         return false;
     }
     size_t newBytes = 0;
@@ -212,7 +212,7 @@ bool RawPodVec::Reserve(size_t newCapacity, size_t elemSize, size_t alignment) n
 }
 
 bool RawPodVec::TryPushBack(const void* elem, size_t elemSize) noexcept {
-    if (m_size >= m_capacity || m_data == nullptr || elem == nullptr) {
+    if (elemSize == 0u || m_size >= m_capacity || m_data == nullptr || elem == nullptr) {
         return false;
     }
     memcpy(static_cast<u8*>(m_data) + m_size * elemSize, elem, elemSize);
@@ -221,35 +221,72 @@ bool RawPodVec::TryPushBack(const void* elem, size_t elemSize) noexcept {
 }
 
 bool RawPodVec::AssignCopy(const void* source, size_t count, size_t elemSize, size_t alignment) noexcept {
-    m_size = 0;
     if (count == 0u) {
+        m_size = 0;
         return true;
     }
-    if (source == nullptr) {
+    if (source == nullptr || elemSize == 0u) {
         return false;
     }
     if (count > m_capacity) {
+        if (count > UINT32_MAX || !m_allocator.IsValid()) {
+            return false;
+        }
         size_t targetCap = count;
         if (m_capacity > 0u) {
             targetCap = m_capacity;
             while (targetCap < count) {
-                if (targetCap > (static_cast<size_t>(-1) / 2u)) {
+                if (targetCap > (static_cast<size_t>(UINT32_MAX) / 2u)) {
                     targetCap = count;
                     break;
                 }
                 targetCap *= 2u;
             }
         }
-        if (!Reserve(targetCap, elemSize, alignment)) {
+        size_t allocBytes = 0;
+        void* raw = nullptr;
+        if (CheckByteSize(targetCap, elemSize, allocBytes)) {
+            raw = m_allocator.AllocateRaw(allocBytes, alignment);
+        }
+        if (raw == nullptr && targetCap != count) {
+            targetCap = count;
+            if (CheckByteSize(targetCap, elemSize, allocBytes)) {
+                raw = m_allocator.AllocateRaw(allocBytes, alignment);
+            }
+        }
+        if (raw == nullptr) {
             return false;
         }
+        size_t copyBytes = 0;
+        if (!CheckByteSize(count, elemSize, copyBytes)) {
+            (void)m_allocator.DeallocateRaw(raw, allocBytes, alignment);
+            return false;
+        }
+        memcpy(raw, source, copyBytes);
+        if (m_data != nullptr) {
+            size_t oldBytes = 0;
+            if (CheckByteSize(m_capacity, elemSize, oldBytes)) {
+                (void)m_allocator.DeallocateRaw(m_data, oldBytes, alignment);
+            }
+        }
+        m_data = raw;
+        m_capacity = targetCap;
+        m_size = count;
+        return true;
     }
-    memcpy(m_data, source, count * elemSize);
+    size_t copyBytes = 0;
+    if (!CheckByteSize(count, elemSize, copyBytes)) {
+        return false;
+    }
+    memmove(m_data, source, copyBytes);
     m_size = count;
     return true;
 }
 
 void RawPodVec::MoveFrom(RawPodVec& other, size_t elemSize, size_t alignment) noexcept {
+    if (this == &other) {
+        return;
+    }
     Reset(elemSize, alignment);
     m_allocator = other.m_allocator;
     m_data = other.m_data;
