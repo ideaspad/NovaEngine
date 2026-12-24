@@ -3,8 +3,12 @@
 
 #include "dascript_diagnostics.hpp"
 #include "dascript_reload.hpp"
+#include "dascript_runtime_lease.hpp"
+#include "nano_contract_bridge.hpp"
 #include "script_host_2d.hpp"
 
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -1183,6 +1187,588 @@ bool TestHost2DAliasMigrationAndRollback(AllocatorContext alloc) noexcept {
     return true;
 }
 
+struct MockLeaseCounters {
+    uint32_t initCore = 0u;
+    uint32_t regModA = 0u;
+    uint32_t regModB = 0u;
+    uint32_t finalize = 0u;
+    uint32_t shutdown = 0u;
+};
+
+MockLeaseCounters g_mockLease{};
+
+void MockInitCore() { ++g_mockLease.initCore; }
+void MockRegModA() { ++g_mockLease.regModA; }
+void MockRegModB() { ++g_mockLease.regModB; }
+void MockFinalize() { ++g_mockLease.finalize; }
+void MockShutdown() { ++g_mockLease.shutdown; }
+
+bool TestRuntimeLeaseEpochAndShutdownReinit(AllocatorContext alloc) noexcept {
+    // All prior tests have shut down their hosts/sessions, so runtime lifecycle must be idle.
+    CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u);
+    CHECK(!DasRuntimeLease::IsManagedActive());
+    CHECK(DasRuntimeLease::CurrentEpoch() == 0u);
+    CHECK(!DasRuntimeLifecycle::IsEpochActive(0u));
+    CHECK(!DasRuntimeLifecycle::ReleaseEpoch(0u));
+    CHECK(!DasRuntimeLifecycle::ReleaseEpoch(1u));
+
+    // 1. Direct DasRuntimeLease monotonic epoch, module dedup, move semantics, and stale-epoch guards.
+    g_mockLease = MockLeaseCounters{};
+    uint64_t epoch1 = 0u;
+    uint64_t epoch2 = 0u;
+    uint64_t epoch3 = 0u;
+    {
+        DasRuntimeLease lease1(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+        CHECK(lease1.IsActive());
+        epoch1 = lease1.Epoch();
+        CHECK(epoch1 > 0u);
+        CHECK(DasRuntimeLease::CurrentEpoch() == epoch1);
+        CHECK(DasRuntimeLifecycle::IsEpochActive(epoch1));
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u);
+        CHECK(g_mockLease.initCore == 1u && g_mockLease.regModA == 1u && g_mockLease.finalize == 1u &&
+              g_mockLease.shutdown == 0u);
+
+        // Idempotent re-acquire on active lease must not bump refcount.
+        lease1.Acquire(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u && lease1.Epoch() == epoch1);
+
+        // Second lease with duplicate module callback deduplicates registration in the same epoch.
+        DasRuntimeLease lease2(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+        CHECK(lease2.IsActive() && lease2.Epoch() == epoch1);
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 2u);
+        CHECK(g_mockLease.initCore == 1u && g_mockLease.regModA == 1u);
+
+        // Third lease with distinct module callback registers it once in the same epoch.
+        DasRuntimeLease lease3(&MockInitCore, &MockRegModB, &MockFinalize, &MockShutdown);
+        CHECK(lease3.IsActive() && lease3.Epoch() == epoch1);
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 3u && g_mockLease.regModB == 1u);
+
+        // Move-construct transfers ownership without changing refcount; moved-from Release is a no-op.
+        DasRuntimeLease lease4(static_cast<DasRuntimeLease&&>(lease3));
+        CHECK(!lease3.IsActive() && lease3.Epoch() == 0u);
+        CHECK(lease4.IsActive() && lease4.Epoch() == epoch1);
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 3u);
+        lease3.Release();
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 3u);
+
+        // Move-assign releases prior target lease (3 -> 2) and adopts source lease.
+        lease4 = static_cast<DasRuntimeLease&&>(lease2);
+        CHECK(!lease2.IsActive() && lease2.Epoch() == 0u);
+        CHECK(lease4.IsActive() && lease4.Epoch() == epoch1);
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 2u && g_mockLease.shutdown == 0u);
+
+        // Wrong-epoch release must fail closed without touching active refcount.
+        CHECK(!DasRuntimeLifecycle::ReleaseEpoch(epoch1 + 99u));
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 2u && DasRuntimeLease::CurrentEpoch() == epoch1);
+
+        lease4.Release();
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u && g_mockLease.shutdown == 0u);
+        lease1.Release();
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u && g_mockLease.shutdown == 1u);
+        CHECK(!DasRuntimeLease::IsManagedActive() && DasRuntimeLease::CurrentEpoch() == 0u);
+        CHECK(!DasRuntimeLifecycle::IsEpochActive(epoch1));
+    }
+
+    // Re-acquiring after 1 -> 0 shutdown advances epoch strictly monotonically and rejects stale epoch1 release.
+    {
+        DasRuntimeLease leaseA(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+        epoch2 = leaseA.Epoch();
+        CHECK(epoch2 > epoch1 && leaseA.IsActive());
+        CHECK(g_mockLease.initCore == 2u && g_mockLease.regModA == 2u && g_mockLease.finalize == 2u);
+        CHECK(!DasRuntimeLifecycle::ReleaseEpoch(epoch1));
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u && DasRuntimeLease::CurrentEpoch() == epoch2);
+
+        // Simulate external shutdown invalidating leaseA's epoch; IsActive detects staleness and Acquire recovers.
+        CHECK(DasRuntimeLifecycle::ReleaseEpoch(epoch2));
+        CHECK(g_mockLease.shutdown == 2u && DasRuntimeLease::ActiveLeaseCount() == 0u);
+        CHECK(!leaseA.IsActive());
+        leaseA.Acquire(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+        epoch3 = leaseA.Epoch();
+        CHECK(epoch3 > epoch2 && leaseA.IsActive() && DasRuntimeLease::ActiveLeaseCount() == 1u);
+        leaseA.Release();
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u && g_mockLease.shutdown == 3u);
+    }
+
+    // 2. Real DasScriptHost2D + ReloadSession multi-bridge coexistence, clean Shutdown/reinit, and bounded host pool.
+    static constexpr const char* kHostStep =
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) {\n"
+        "    let next = get_field(ctx, 7l, 0l) + 3l\n"
+        "    set_field(ctx, 7l, next)\n"
+        "    add_score(ctx, int(next))\n"
+        "}\n";
+
+    static constexpr const char* kSessStep =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    define_int(layout, 7ul, 4l)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int {\n"
+        "    let v = read_int(draft, 7ul) + int64(delta)\n"
+        "    write_int(draft, 7ul, v)\n"
+        "    return int(v)\n"
+        "}\n";
+
+    // Invalid allocator must fail closed without acquiring or leaking a runtime lease.
+    {
+        DasScriptHost2D badHost;
+        CHECK(badHost.Initialize(AllocatorContext{}).Code() == ErrorCode::InvalidArgument);
+        CHECK(!badHost.IsInitialized());
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u && DasRuntimeLease::CurrentEpoch() == 0u);
+    }
+
+    uint64_t realEpochA = 0u;
+    uint64_t realEpochB = 0u;
+    {
+        DasScriptHost2D host1;
+        DasScriptHost2D host2;
+        CHECK(host1.Initialize(alloc).IsOk());
+        realEpochA = DasRuntimeLease::CurrentEpoch();
+        CHECK(realEpochA > epoch3 && DasRuntimeLease::ActiveLeaseCount() == 1u);
+        CHECK(host1.LoadSource(StringView("coexist_h1.das"), StringView(kHostStep)).IsOk());
+
+        CHECK(host2.Initialize(alloc).IsOk());
+        CHECK(DasRuntimeLease::CurrentEpoch() == realEpochA && DasRuntimeLease::ActiveLeaseCount() == 2u);
+        CHECK(host2.LoadSource(StringView("coexist_h2.das"), StringView(kHostStep)).IsOk());
+
+        {
+            ReloadSession session(alloc);
+            ReloadDiagnostic diag{};
+            const DaScriptSource src[] = {{31u, 0x3100u, "res://coexist_s.das", kSessStep, nullptr}};
+            DaScriptReloadFactory fac(alloc, session, {src, 1});
+            CHECK(fac.Register(31u, diag).IsOk());
+            CHECK(DasRuntimeLease::CurrentEpoch() == realEpochA && DasRuntimeLease::ActiveLeaseCount() >= 3u);
+            auto inst = session.CreateInstance(31u, &diag);
+            CHECK(inst.IsOk());
+            auto callRes = session.Call(inst.Value(), kDaScriptClick, 5, &diag);
+            CHECK(callRes.IsOk() && callRes.Value() == 9);
+        }
+
+        // Session destroyed; both hosts remain active on realEpochA.
+        CHECK(DasRuntimeLease::CurrentEpoch() == realEpochA && DasRuntimeLease::ActiveLeaseCount() == 2u);
+        host1.Shutdown();
+        // Idempotent second Shutdown must keep state clean and never underflow lease refcount.
+        host1.Shutdown();
+        CHECK(!host1.IsInitialized() && host1.CurrentVersion() == 0u && host1.ProgramGeneration() == 0u);
+        StructuredScriptDiagnostic sd{};
+        CHECK(!QueryHostDiagnostic(host1, sd));
+        CHECK(DasRuntimeLease::CurrentEpoch() == realEpochA && DasRuntimeLease::ActiveLeaseCount() == 1u);
+
+        ScriptTickInput in{};
+        ScriptTickOutput out{};
+        in.simTick = 1u;
+        CHECK(host2.Step(in, out).IsOk() && out.scoreDelta == 3);
+        host2.Shutdown();
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u && !DasRuntimeLease::IsManagedActive());
+        CHECK(DasRuntimeLease::CurrentEpoch() == 0u && !DasRuntimeLifecycle::IsEpochActive(realEpochA));
+        CHECK(!DasRuntimeLifecycle::ReleaseEpoch(realEpochA));
+
+        // Clean re-Initialize after full Shutdown advances real lease epoch monotonically.
+        CHECK(host1.Initialize(alloc).IsOk());
+        realEpochB = DasRuntimeLease::CurrentEpoch();
+        CHECK(realEpochB > realEpochA && DasRuntimeLease::ActiveLeaseCount() == 1u);
+        CHECK(host1.LoadSource(StringView("reinit_h1.das"), StringView(kHostStep)).IsOk());
+        CHECK(host1.CurrentVersion() == 1u && host1.ProgramGeneration() == 1u && host1.BindingFailureCount() == 0u);
+        CHECK(host1.Step(in, out).IsOk() && out.scoreDelta == 3);
+        host1.Shutdown();
+    }
+
+    // 3. Bounded multi-host pool: 8 simultaneous hosts, interleaved Shutdown, slot reuse, zero leaks.
+    {
+        constexpr uint32_t kPoolSize = 8u;
+        DasScriptHost2D pool[kPoolSize];
+        const uint64_t beforePoolEpoch = realEpochB;
+        uint64_t poolEpoch = 0u;
+        for (uint32_t i = 0u; i < kPoolSize; ++i) {
+            CHECK(pool[i].Initialize(alloc).IsOk());
+            if (i == 0u) {
+                poolEpoch = DasRuntimeLease::CurrentEpoch();
+                CHECK(poolEpoch > beforePoolEpoch);
+            } else {
+                CHECK(DasRuntimeLease::CurrentEpoch() == poolEpoch);
+            }
+            CHECK(DasRuntimeLease::ActiveLeaseCount() == i + 1u);
+            char name[32]{};
+            snprintf(name, sizeof(name), "pool_%u.das", i);
+            CHECK(pool[i].LoadSource(StringView(name), StringView(kHostStep)).IsOk());
+            ScriptTickInput in{};
+            ScriptTickOutput out{};
+            in.simTick = static_cast<uint64_t>(i + 1u);
+            CHECK(pool[i].Step(in, out).IsOk() && out.scoreDelta == 3);
+            StructuredScriptDiagnostic sd{};
+            CHECK(QueryHostDiagnostic(pool[i], sd) && sd.IsOk() && sd.lastKnownGoodGeneration == 1u);
+        }
+        // Shut down even slots, verify odd slots remain live, then re-initialize even slot 0 cleanly.
+        for (uint32_t i = 0u; i < kPoolSize; i += 2u) {
+            pool[i].Shutdown();
+        }
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == kPoolSize / 2u && DasRuntimeLease::CurrentEpoch() == poolEpoch);
+        CHECK(pool[0].Initialize(alloc).IsOk());
+        CHECK(pool[0].LoadSource(StringView("pool_reused.das"), StringView(kHostStep)).IsOk());
+        ScriptTickInput in{};
+        ScriptTickOutput out{};
+        in.simTick = 9u;
+        CHECK(pool[0].Step(in, out).IsOk() && out.scoreDelta == 3);
+        CHECK(pool[1].Step(in, out).IsOk() && out.scoreDelta == 6);
+        pool[0].Shutdown();
+        for (uint32_t i = 1u; i < kPoolSize; i += 2u) {
+            pool[i].Shutdown();
+        }
+    }
+    CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u && !DasRuntimeLease::IsManagedActive() &&
+          DasRuntimeLease::CurrentEpoch() == 0u);
+    printf("PASS ERG-LEASE-POOL monotonic_epochs=1 stale_rejected=1 coexist=3 host_pool=8 reinit_clean=1\n");
+    return true;
+}
+
+bool TestInvalidAndOversizedSourceRejection(AllocatorContext alloc) noexcept {
+    static constexpr const char* kValidHost =
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) {\n"
+        "    let s = get_field(ctx, 7l, 0l) + 4l\n"
+        "    set_field(ctx, 7l, s)\n"
+        "    add_score(ctx, int(s))\n"
+        "}\n";
+
+    static constexpr const char* kValidReload =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    define_int(layout, 7ul, 10l)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int {\n"
+        "    let v = read_int(draft, 7ul) + int64(delta)\n"
+        "    write_int(draft, 7ul, v)\n"
+        "    return int(v)\n"
+        "}\n";
+
+    constexpr size_t kOversizeBytes = 1024u * 1024u + 1u;
+    Array<char> hugeSource(alloc);
+    CHECK(hugeSource.Reserve(kOversizeBytes));
+    for (size_t i = 0u; i < kOversizeBytes; ++i) {
+        if (!hugeSource.TryPushBack(' ')) {
+            return false;
+        }
+    }
+    CHECK(hugeSource.Size() == kOversizeBytes);
+    const StringView hugeView(hugeSource.Data(), hugeSource.Size());
+
+    // 1. DasScriptHost2D invalid/oversized moduleName & dasSource rejection + ticket/digest guards.
+    {
+        DasScriptHost2D host;
+        CHECK(host.Initialize(alloc).IsOk());
+        CHECK(host.LoadSource(StringView("guard_v1.das"), StringView(kValidHost)).IsOk());
+
+        ScriptTickInput in{};
+        ScriptTickOutput out{};
+        in.simTick = 1u;
+        CHECK(host.Step(in, out).IsOk() && out.scoreDelta == 4);
+
+        char name119[120]{};
+        for (size_t i = 0u; i < 115u; ++i) {
+            name119[i] = 'm';
+        }
+        memcpy(name119 + 115u, ".das", 4u);
+        name119[119] = '\0';
+        CHECK(host.PrepareReload(StringView(name119, 119u), StringView(kValidHost)).IsOk());
+        host.CancelPreparedReload();
+
+        char name120[121]{};
+        for (size_t i = 0u; i < 116u; ++i) {
+            name120[i] = 'm';
+        }
+        memcpy(name120 + 116u, ".das", 4u);
+        name120[120] = '\0';
+
+        StructuredScriptDiagnostic sd{};
+        const StringView badNames[] = {
+            StringView(),
+            StringView(""),
+            StringView(name120, 120u),
+            StringView("bad\0name.das", 12u),
+        };
+        for (size_t i = 0u; i < sizeof(badNames) / sizeof(badNames[0]); ++i) {
+            CHECK(host.TryReload(badNames[i], StringView(kValidHost)).Code() == ErrorCode::InvalidArgument);
+            CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::InputValidation &&
+                  sd.lastKnownGoodGeneration == 1u);
+        }
+
+        const StringView badSources[] = {
+            StringView(),
+            StringView(""),
+            StringView("options gen2\0\n", 14u),
+            hugeView,
+        };
+        for (size_t i = 0u; i < sizeof(badSources) / sizeof(badSources[0]); ++i) {
+            CHECK(host.TryReload(StringView("bad_src.das"), badSources[i]).Code() == ErrorCode::InvalidArgument);
+            CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::InputValidation &&
+                  sd.lastKnownGoodGeneration == 1u);
+        }
+
+        // Ticket program generation & presentation protocol digest checks.
+        CHECK(host.IsProgramGenerationCurrent(1u) && !host.IsProgramGenerationCurrent(0u) &&
+              !host.IsProgramGenerationCurrent(2u));
+        CHECK(host.ValidateTicketProgramGeneration(0u).Code() == ErrorCode::InvalidHandle);
+        CHECK(host.ValidateTicketProgramGeneration(2u).Code() == ErrorCode::VersionMismatch);
+        CHECK(host.ValidateTicketProgramGeneration(1u).IsOk());
+        CHECK(!host.PresentationProtocolDigest().IsEmpty());
+        CHECK(host.VerifyPresentationProtocolDigest(StringView()).Code() == ErrorCode::IncompatibleContent);
+        CHECK(host.VerifyPresentationProtocolDigest(StringView("deadbeef")).Code() == ErrorCode::IncompatibleContent);
+        CHECK(host.VerifyPresentationProtocolDigest(host.PresentationProtocolDigest()).IsOk());
+
+        // Active V1 state and execution remain intact after all rejections.
+        CHECK(host.ProgramGeneration() == 1u && host.CurrentVersion() == 1u);
+        in.simTick = 2u;
+        CHECK(host.Step(in, out).IsOk() && out.scoreDelta == 8);
+        host.Shutdown();
+    }
+
+    // 2. ReloadSession / DaScriptReloadFactory invalid/oversized source & path rejection.
+    {
+        constexpr ProgramId kProg = 88u;
+        constexpr TypeGUID kGuid = 0x8800u;
+        ReloadSession session(alloc);
+        ReloadDiagnostic diag{};
+        const DaScriptSource srcV1[] = {{kProg, kGuid, "res://guard_r1.das", kValidReload, nullptr}};
+        DaScriptReloadFactory fV1(alloc, session, {srcV1, 1});
+        CHECK(fV1.Register(kProg, diag).IsOk());
+        auto instRes = session.CreateInstance(kProg, &diag);
+        CHECK(instRes.IsOk());
+        auto c1 = session.Call(instRes.Value(), kDaScriptClick, 5, &diag);
+        CHECK(c1.IsOk() && c1.Value() == 15);
+
+        // Exact 127-byte path succeeds on Prepare + Cancel; 128-byte path is rejected.
+        char path127[128]{};
+        memcpy(path127, "res://", 6u);
+        for (size_t i = 6u; i < 123u; ++i) {
+            path127[i] = 'r';
+        }
+        memcpy(path127 + 123u, ".das", 4u);
+        path127[127] = '\0';
+        {
+            const DaScriptSource okPath[] = {{kProg, kGuid, StringView(path127, 127u), kValidReload, nullptr}};
+            DaScriptReloadFactory fOk(alloc, session, {okPath, 1});
+            CHECK(session.PreparePrograms({&kProg, 1}, fOk.Factory(), &diag).IsOk());
+            session.CancelPrepared();
+        }
+
+        char path128[129]{};
+        memcpy(path128, "res://", 6u);
+        for (size_t i = 6u; i < 124u; ++i) {
+            path128[i] = 'r';
+        }
+        memcpy(path128 + 124u, ".das", 4u);
+        path128[128] = '\0';
+
+        const DaScriptSource badCandidates[] = {
+            {kProg, kInvalidTypeGuid, "res://bad_guid.das", kValidReload, nullptr},
+            {kProg, kGuid, "no_prefix.das", kValidReload, nullptr},
+            {kProg, kGuid, "res://bad_ext.txt", kValidReload, nullptr},
+            {kProg, kGuid, StringView(path128, 128u), kValidReload, nullptr},
+            {kProg, kGuid, StringView("res://a\0b.das", 13u), kValidReload, nullptr},
+            {kProg, kGuid, "res://empty_src.das", StringView(), nullptr},
+            {kProg, kGuid, "res://nul_src.das", StringView("options gen2\0\n", 14u), nullptr},
+            {kProg, kGuid, "res://huge_src.das", hugeView, nullptr},
+        };
+        StructuredScriptDiagnostic sd{};
+        for (size_t i = 0u; i < sizeof(badCandidates) / sizeof(badCandidates[0]); ++i) {
+            DaScriptReloadFactory fBad(alloc, session, {&badCandidates[i], 1});
+            CHECK(session.PreparePrograms({&kProg, 1}, fBad.Factory(), &diag).Code() == ErrorCode::InvalidArgument);
+            CHECK(fBad.LastDiagnostic().category == DiagnosticCategory::InputValidation &&
+                  fBad.LastDiagnostic().lastKnownGoodGeneration == 1u);
+            CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::InputValidation &&
+                  sd.lastKnownGoodGeneration == 1u);
+        }
+
+        // Duplicate candidate for same ProgramId -> AlreadyExists.
+        {
+            const DaScriptSource dupPair[] = {
+                {kProg, kGuid, "res://dup1.das", kValidReload, nullptr},
+                {kProg, kGuid, "res://dup2.das", kValidReload, nullptr},
+            };
+            DaScriptReloadFactory fDup(alloc, session, {dupPair, 2});
+            CHECK(session.PreparePrograms({&kProg, 1}, fDup.Factory(), &diag).Code() == ErrorCode::AlreadyExists);
+            CHECK(fDup.LastDiagnostic().category == DiagnosticCategory::InputValidation);
+        }
+
+        // Missing candidate for requested ProgramId -> MissingDependency.
+        {
+            const DaScriptSource other[] = {{kProg + 1u, kGuid, "res://other.das", kValidReload, nullptr}};
+            DaScriptReloadFactory fMiss(alloc, session, {other, 1});
+            CHECK(session.PreparePrograms({&kProg, 1}, fMiss.Factory(), &diag).Code() == ErrorCode::MissingDependency);
+            CHECK(fMiss.LastDiagnostic().category == DiagnosticCategory::InputValidation);
+        }
+
+        // Active V1 remains untouched and executes cleanly.
+        CHECK(session.ProgramVersion(kProg) == 1u && session.PreparedProgramCount() == 0u);
+        auto c2 = session.Call(instRes.Value(), kDaScriptClick, 7, &diag);
+        CHECK(c2.IsOk() && c2.Value() == 22);
+    }
+
+    CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u);
+    printf("PASS ERG-INPUT-GUARDS host_bad=8 reload_bad=10 oversize_1mib=2 tickets_digest=1\n");
+    return true;
+}
+
+bool TestDiagnosticSanitizationAndDevHistoryRing(AllocatorContext alloc) noexcept {
+    // 1. StructuredScriptDiagnostic location sanitization, category names, and UTF-8 bounded formatting.
+    CHECK(nova::dascript::detail::SanitizeLine(0u) == 0u);
+    CHECK(nova::dascript::detail::SanitizeLine(1u) == 1u);
+    CHECK(nova::dascript::detail::SanitizeLine(kMaxValidDiagnosticLine) == kMaxValidDiagnosticLine);
+    CHECK(nova::dascript::detail::SanitizeLine(kMaxValidDiagnosticLine + 1u) == 0u);
+    CHECK(nova::dascript::detail::SanitizeLine(UINT32_MAX) == 0u);
+    CHECK(nova::dascript::detail::SanitizeColumn(0u, 5u) == 0u);
+    CHECK(nova::dascript::detail::SanitizeColumn(5u, 0u) == 0u);
+    CHECK(nova::dascript::detail::SanitizeColumn(5u, kMaxValidDiagnosticColumn) == kMaxValidDiagnosticColumn);
+    CHECK(nova::dascript::detail::SanitizeColumn(5u, UINT32_MAX) == 0u);
+
+    for (uint8_t c = 0u; c <= static_cast<uint8_t>(DiagnosticCategory::Internal); ++c) {
+        const char* name = DiagnosticCategoryName(static_cast<DiagnosticCategory>(c));
+        CHECK(name != nullptr && name[0] != '\0' && strcmp(name, "Unknown") != 0);
+    }
+    CHECK(strcmp(DiagnosticCategoryName(static_cast<DiagnosticCategory>(99u)), "Unknown") == 0);
+
+    StructuredScriptDiagnostic raw{};
+    raw.code = ErrorCode::CompileFailed;
+    raw.category = DiagnosticCategory::Syntax;
+    raw.line = UINT32_MAX;
+    raw.column = 42u;
+    raw.fieldId = 7u;
+    raw.lastKnownGoodGeneration = 3u;
+    nova::dascript::detail::CopyUtf8Bounded(raw.sourceFile, sizeof(raw.sourceFile), "res://bad\nfile.das");
+    nova::dascript::detail::CopyUtf8Bounded(raw.message, sizeof(raw.message), "line1\r\nline2");
+    CHECK(!raw.HasLocation());
+    char buf[256]{};
+    const size_t n = FormatStructuredDiagnostic(raw, buf, sizeof(buf));
+    CHECK(n > 0u && strstr(buf, "4294967295") == nullptr);
+    CHECK(strchr(buf, '\n') == nullptr && strchr(buf, '\r') == nullptr);
+    CHECK(strstr(buf, "field=7") != nullptr && strstr(buf, "lkg_gen=3") != nullptr);
+    CHECK(FormatStructuredDiagnostic(raw, nullptr, 64u) == 0u);
+    CHECK(FormatStructuredDiagnostic(raw, buf, 0u) == 0u);
+    char one[1]{'x'};
+    CHECK(FormatStructuredDiagnostic(raw, one, sizeof(one)) == 0u && one[0] == '\0');
+    char tiny[8]{};
+    const size_t tn = FormatStructuredDiagnostic(raw, tiny, sizeof(tiny));
+    CHECK(tn < sizeof(tiny) && tiny[tn] == '\0');
+
+    // UTF-8 multi-byte boundary truncation: 3-byte CJK char "\xE4\xB8\xAD" must not split mid-sequence.
+    char utf8Dst[5]{}; // cap=5 -> max 4 content bytes; "ab" (2) + 3-byte char (3) = 5 -> must truncate to "ab" (2)
+    nova::dascript::detail::CopyUtf8Bounded(utf8Dst, sizeof(utf8Dst), "ab\xE4\xB8\xAD");
+    CHECK(strcmp(utf8Dst, "ab") == 0);
+
+    // 2. Dev error history ring buffer wraparound (> kMaxDevErrorHistory = 16) and undersized/null query rejection.
+    static constexpr const char* kPanicScript =
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) {\n"
+        "    panic(\"ring_err\")\n"
+        "}\n";
+
+    DasScriptHost2D host;
+    CHECK(host.Initialize(alloc).IsOk());
+    CHECK(host.LoadSource(StringView("ring.das"), StringView(kPanicScript)).IsOk());
+    ScriptTickInput in{};
+    ScriptTickOutput out{};
+    for (uint32_t i = 0u; i < kMaxDevErrorHistory + 4u; ++i) {
+        in.simTick = static_cast<uint64_t>(i + 1u);
+        CHECK(host.Step(in, out).Code() == ErrorCode::InvalidState);
+    }
+
+    DevScriptInspectSnapshot snap{};
+    CHECK(InspectHostDevSnapshot(host, snap));
+    CHECK(snap.errorHistoryCount == kMaxDevErrorHistory && snap.totalErrorCount == kMaxDevErrorHistory + 4u);
+
+    StructuredScriptDiagnostic smallHist[4]{};
+    uint32_t outCount = 99u;
+    CHECK(!QueryHostDevErrorHistory(host, Span<StructuredScriptDiagnostic>(smallHist, 4u), outCount));
+    CHECK(outCount == 0u);
+    CHECK(!QueryHostDevErrorHistory(host, Span<StructuredScriptDiagnostic>(nullptr, kMaxDevErrorHistory), outCount));
+    CHECK(outCount == 0u);
+
+    StructuredScriptDiagnostic fullHist[kMaxDevErrorHistory]{};
+    CHECK(QueryHostDevErrorHistory(host, Span<StructuredScriptDiagnostic>(fullHist, kMaxDevErrorHistory), outCount));
+    CHECK(outCount == kMaxDevErrorHistory);
+    CHECK(fullHist[0].category == DiagnosticCategory::RuntimeException && fullHist[0].line == 5u);
+    CHECK(fullHist[kMaxDevErrorHistory - 1u].category == DiagnosticCategory::RuntimeException &&
+          fullHist[kMaxDevErrorHistory - 1u].line == 5u);
+
+    ResetHostDevErrorHistory(host);
+    CHECK(QueryHostDevErrorHistory(host, Span<StructuredScriptDiagnostic>(fullHist, kMaxDevErrorHistory), outCount));
+    CHECK(outCount == 0u);
+    host.Shutdown();
+
+    printf("PASS ERG-DIAG-RING sanitize=1 utf8_trunc=1 ring_wrap=20->16\n");
+    return true;
+}
+
+bool TestNanoContractHeaderGuards() noexcept {
+    using namespace nova::c20_nano;
+
+    size_t payloadBytes = 999u;
+    CHECK(TryCheckedFieldPayloadBytes(0u, payloadBytes) && payloadBytes == 0u);
+    CHECK(TryCheckedFieldPayloadBytes(16u, payloadBytes) && payloadBytes == 256u);
+    CHECK(!TryCheckedFieldPayloadBytes(17u, payloadBytes) && payloadBytes == 0u);
+    CHECK(!TryCheckedFieldPayloadBytes(UINT32_MAX, payloadBytes) && payloadBytes == 0u);
+
+    ScriptFieldKV buf16[kNanoMaxScriptFields]{};
+    ScriptFieldKV buf15[15]{};
+    CHECK(HasExportBufferCapacity(Span<ScriptFieldKV>(buf16, 16u), 16u));
+    CHECK(!HasExportBufferCapacity(Span<ScriptFieldKV>(buf15, 15u), 16u));
+    CHECK(!HasExportBufferCapacity(Span<ScriptFieldKV>(buf16, 16u), 17u));
+    CHECK(!HasExportBufferCapacity(nullptr, 16u, 1u));
+    CHECK(HasExportBufferCapacity(nullptr, 0u, 0u));
+    CHECK(!HasExportBufferCapacity(Span<ScriptFieldKV>(nullptr, 16u), 1u));
+    CHECK(HasExportBufferCapacity(Span<ScriptFieldKV>(nullptr, 0u), 0u));
+
+    const ScriptFieldKV uniqueFields[3] = {{1u, 10}, {2u, 20}, {3u, 30}};
+    const ScriptFieldKV dupFields[3] = {{1u, 10}, {2u, 20}, {1u, 30}};
+    const ScriptFieldKV seventeenFields[17]{};
+    CHECK(ValidateImportFieldSpan(Span<const ScriptFieldKV>(uniqueFields, 3u)) == ErrorCode::Ok);
+    CHECK(ValidateImportFieldSpan(Span<const ScriptFieldKV>(nullptr, 0u)) == ErrorCode::Ok);
+    CHECK(ValidateImportFieldBuffer(nullptr, 0u) == ErrorCode::Ok);
+    CHECK(ValidateImportFieldBuffer(nullptr, 1u) == ErrorCode::InvalidArgument);
+    CHECK(ValidateImportFieldBuffer(nullptr, 17u) == ErrorCode::OutOfCapacity);
+    CHECK(ValidateImportFieldSpan(Span<const ScriptFieldKV>(dupFields, 3u)) == ErrorCode::AlreadyExists);
+    CHECK(ValidateImportFieldSpan(Span<const ScriptFieldKV>(seventeenFields, 17u)) == ErrorCode::OutOfCapacity);
+
+    const float nanVal = NAN;
+    const float infVal = INFINITY;
+    CHECK(SanitizeNanoSpeedMultiplier(nanVal) == kNanoDefaultSpeedMultiplier);
+    CHECK(SanitizeNanoSpeedMultiplier(infVal) == kNanoDefaultSpeedMultiplier);
+    CHECK(SanitizeNanoSpeedMultiplier(-infVal) == kNanoDefaultSpeedMultiplier);
+    CHECK(SanitizeNanoSpeedMultiplier(0.0f) == kNanoDefaultSpeedMultiplier);
+    CHECK(SanitizeNanoSpeedMultiplier(2.5f) == 2.5f);
+    CHECK(SanitizeNanoSpeedMultiplier(10.0f) == 10.0f);
+    CHECK(SanitizeNanoSpeedMultiplier(10.1f) == kNanoDefaultSpeedMultiplier);
+
+    uint32_t nextVer = 99u;
+    CHECK(!TryCheckedNextVersion(0u, nextVer) && nextVer == 0u);
+    CHECK(TryCheckedNextVersion(1u, nextVer) && nextVer == 2u);
+    CHECK(!TryCheckedNextVersion(UINT32_MAX, nextVer) && nextVer == 0u);
+
+    uint32_t nextFail = 0u;
+    CHECK(TryCheckedNextFailureCount(0u, nextFail) && nextFail == 1u);
+    CHECK(!TryCheckedNextFailureCount(UINT32_MAX, nextFail) && nextFail == UINT32_MAX);
+
+    const NanoVersionToken t0{0u};
+    const NanoVersionToken t1{1u};
+    CHECK(!t0.IsValid() && !t0.MatchesActive(1u));
+    CHECK(t1.IsValid() && t1.MatchesActive(1u) && !t1.MatchesActive(0u) && !t1.MatchesActive(2u));
+
+    printf("PASS ERG-NANO-HDR bounds=1 overflow=1 dup_null=1 speed_nan=1 stale_token=1\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1192,7 +1778,11 @@ int main() {
                     TestHost2DDevWatchAndInspect(heap.Context()) &&
                     TestReloadSessionPermissionsAndDevInspect(heap.Context()) &&
                     TestReloadSessionC19SchemaEvolutionAndAliasMigration(heap.Context()) &&
-                    TestHost2DAliasMigrationAndRollback(heap.Context());
+                    TestHost2DAliasMigrationAndRollback(heap.Context()) &&
+                    TestRuntimeLeaseEpochAndShutdownReinit(heap.Context()) &&
+                    TestInvalidAndOversizedSourceRejection(heap.Context()) &&
+                    TestDiagnosticSanitizationAndDevHistoryRing(heap.Context()) &&
+                    TestNanoContractHeaderGuards();
     const bool clean = heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u &&
                        heap.InvalidDeallocationCount() == 0u && heap.CrossContextDeallocationCount() == 0u;
     printf("ergonomics_checks=%u active=%llu bytes=%llu clean=%d\n", g_checks,
