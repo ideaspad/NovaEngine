@@ -1,8 +1,19 @@
 """BUD-03 actual presentation intervals. Input timestamps are in milliseconds."""
 
+import decimal
 import unittest
 
 from present import analyze
+
+MAX_INT64 = (1 << 63) - 1
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _DictSubclass(dict):
+    pass
 
 
 class PresentTests(unittest.TestCase):
@@ -76,3 +87,52 @@ class PresentTests(unittest.TestCase):
         ):
             with self.subTest(timestamps=timestamps), self.assertRaises(ValueError):
                 analyze({"source": "present", "timestamps_ms": timestamps})
+
+    def test_rejects_non_dict_root_and_corrupt_truncated_inputs(self):
+        for payload in (None, [], '{"source":"present"', b'{"source":', 0, True,
+                        _DictSubclass(source="present", timestamps_ms=[0, 16])):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                analyze(payload)
+        with self.assertRaises(ValueError):
+            analyze({"source": _StrSubclass("present"), "timestamps_ms": [0, 16]})
+
+    def test_rejects_extra_keys_and_dishonest_status_fields(self):
+        for extra in (
+            {"status": "blocked"},
+            {"status": "untested"},
+            {"blocked": True},
+            {"untested": True},
+            {"skipped": True},
+            {"simulated": True},
+            {"mock": True},
+            {"extrapolated": True},
+            {"truncated": True},
+            {"unexpected": 1},
+            {1: "bad", "extra": 2},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                analyze({"source": "present", "timestamps_ms": [0, 16]} | extra)
+
+    def test_rejects_negative_zero_overflow_and_fps_overflow(self):
+        for timestamps in (
+            [-0.0, 16],
+            [0, MAX_INT64 + 1],
+            [0, float(1 << 63)],
+            [0, 1e308],
+            [0, 10**400],
+            [0, 1e-20],
+            [0, 1e-305],
+        ):
+            with self.subTest(timestamps=timestamps), self.assertRaises(ValueError):
+                analyze({"source": "present", "timestamps_ms": timestamps})
+
+    def test_exact_sixty_fps_gate_does_not_round_up_to_pass(self):
+        # Exact span is 50.000000000000001 ms > 50 ms for 3 intervals, so FPS < 60.
+        result = analyze({"source": "present", "timestamps_ms": [9e-15, 16, 32, 50.00000000000001]})
+        self.assertIs(result["passed"], False)
+        with decimal.localcontext() as ctx:
+            ctx.prec = 3
+            boundary = analyze({"source": "present", "timestamps_ms": [100, 116.67, 150]})
+        self.assertEqual(boundary["over_16_ratio"], 0.5)
+        self.assertEqual(boundary["over_33_ratio"], 0.0)
+        self.assertIs(boundary["passed"], False)

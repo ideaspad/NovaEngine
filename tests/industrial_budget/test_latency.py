@@ -6,6 +6,16 @@ from itertools import permutations
 
 from latency import analyze
 
+MAX_INT64 = (1 << 63) - 1
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _DictSubclass(dict):
+    pass
+
 
 def frame(session="a", index=0, times=(10, 12, 17)):
     return [
@@ -89,3 +99,60 @@ class LatencyTests(unittest.TestCase):
                     event[key] = value
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     analyze({"events": events})
+
+    def test_rejects_non_dict_root_and_corrupt_truncated_inputs(self):
+        for payload in (None, [], '{"events":[', b'{"events":', 0, True, _DictSubclass(events=frame())):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                analyze(payload)
+        with self.assertRaises(ValueError):
+            analyze({"events": [_DictSubclass(frame()[0]), *frame()[1:]]})
+        # Truncated trailing frame after a complete frame must fail closed.
+        with self.assertRaises(ValueError):
+            analyze({"events": frame("a", 0) + frame("a", 1)[:2]})
+
+    def test_rejects_extra_keys_and_dishonest_status_fields(self):
+        for extra in (
+            {"status": "blocked"},
+            {"status": "untested"},
+            {"blocked": True},
+            {"untested": True},
+            {"skipped": True},
+            {"simulated": True},
+            {"mock": True},
+            {"extrapolated": True},
+            {"truncated": True},
+            {"unexpected": 1},
+            {1: "bad", "extra": 2},
+        ):
+            with self.subTest(top=extra), self.assertRaises(ValueError):
+                analyze({"events": frame()} | extra)
+            with self.subTest(event=extra), self.assertRaises(ValueError):
+                events = frame()
+                events[1] = events[1] | extra
+                analyze({"events": events})
+
+    def test_rejects_negative_zero_overflow_and_dirty_labels(self):
+        for bad_time in (-0.0, MAX_INT64 + 1, float(1 << 63), 1e308, 10**400):
+            events = frame(times=(bad_time, bad_time, bad_time))
+            with self.subTest(t_ms=bad_time), self.assertRaises(ValueError):
+                analyze({"events": events})
+        for bad_frame in (MAX_INT64 + 1, 10**30):
+            with self.subTest(frame=bad_frame), self.assertRaises(ValueError):
+                analyze({"events": frame(index=bad_frame)})
+        for bad_session in (" a", "a ", "a\n", "a\r", "a\t", "a\x00", "a\x7f", _StrSubclass("a")):
+            with self.subTest(session=bad_session), self.assertRaises(ValueError):
+                analyze({"events": frame(session=bad_session)})
+        for bad_stage in (" input", "input ", "input\n", "input\x00", _StrSubclass("input")):
+            events = frame()
+            events[0]["stage"] = bad_stage
+            with self.subTest(stage=bad_stage), self.assertRaises(ValueError):
+                analyze({"events": events})
+
+    def test_exact_decimal_subtraction_without_float_noise(self):
+        result = analyze({"events": frame("a", 0, (100, 100.1, 116.67))})
+        self.assertEqual(result["times_ms"], [16.67])
+        self.assertEqual(result["input_to_submit_ms"], [0.1])
+        self.assertEqual(result["submit_to_present_ms"], [16.57])
+        self.assertEqual(result["p95_ms"], 16.67)
+        self.assertEqual(result["max_ms"], 16.67)
+        self.assertIs(result["passed"], True)

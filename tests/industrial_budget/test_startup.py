@@ -5,6 +5,16 @@ from copy import deepcopy
 
 from startup import analyze
 
+MAX_INT64 = (1 << 63) - 1
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _DictSubclass(dict):
+    pass
+
 
 def runs():
     # Each fresh process has its own clock. Host offsets must not count as launch time.
@@ -99,3 +109,78 @@ class StartupTests(unittest.TestCase):
                     rows = runs()
                     rows[17][field] = value
                     analyze({"runs": rows})
+
+    def test_rejects_non_dict_root_and_corrupt_truncated_inputs(self):
+        for payload in (None, [], '{"runs":[', b'{"runs":', 0, True, _DictSubclass(runs=runs())):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                analyze(payload)
+        rows = runs()
+        rows[0] = _DictSubclass(rows[0])
+        with self.assertRaises(ValueError):
+            analyze({"runs": rows})
+
+    def test_rejects_extra_keys_and_dishonest_status_fields(self):
+        for extra in (
+            {"status": "blocked"},
+            {"status": "untested"},
+            {"blocked": True},
+            {"untested": True},
+            {"skipped": True},
+            {"simulated": True},
+            {"mock": True},
+            {"extrapolated": True},
+            {"truncated": True},
+            {"unexpected": 1},
+            {1: "bad", "extra": 2},
+        ):
+            with self.subTest(top=extra), self.assertRaises(ValueError):
+                analyze({"runs": runs()} | extra)
+            with self.subTest(run=extra), self.assertRaises(ValueError):
+                rows = runs()
+                rows[3] = rows[3] | extra
+                analyze({"runs": rows})
+
+    def test_rejects_negative_zero_overflow_and_dirty_labels(self):
+        for field in ("host_ms", "input_ms", "visible_ms"):
+            for value in (-0.0, MAX_INT64 + 1, float(1 << 63), 1e308, 10**400):
+                rows = runs()
+                rows[0].update(host_ms=0, input_ms=0, visible_ms=0)
+                rows[0][field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    analyze({"runs": rows})
+        for bad_id in (" start-0", "start-0 ", "start-0\n", "start-0\r", "start-0\t",
+                       "start-0\x00", "start-0\x7f", _StrSubclass("start-0")):
+            rows = runs()
+            rows[0]["id"] = bad_id
+            with self.subTest(id=bad_id), self.assertRaises(ValueError):
+                analyze({"runs": rows})
+        for bad_cache in ("cold ", " warm", "cold\n", _StrSubclass("cold")):
+            rows = runs()
+            rows[0]["cache"] = bad_cache
+            with self.subTest(cache=bad_cache), self.assertRaises(ValueError):
+                analyze({"runs": rows})
+
+    def test_exact_boundary_at_1500ms_does_not_round_down_to_pass(self):
+        # 2500.2 - 1000.2 is 1499.9999999999998 in binary float, but exactly 1500 ms.
+        rows = runs()
+        rows[0].update(host_ms=1000.2, input_ms=1000.3, visible_ms=2500.2)
+        result = analyze({"runs": rows})
+        self.assertIs(result["passed"], False)
+        self.assertEqual(result["times_ms"][0], 1500)
+        self.assertEqual(result["host_to_input_ms"][0], 0.1)
+        self.assertEqual(result["input_to_visible_ms"][0], 1499.9)
+        self.assertEqual(result["worst_ms"], 1500)
+        self.assertEqual(result["worst_id"], "start-0")
+
+        # Tie-breaking on exact 1500 ms must preserve first-seen run even with float offsets.
+        rows[1].update(host_ms=0, input_ms=0, visible_ms=1500)
+        tied = analyze({"runs": rows})
+        self.assertEqual(tied["worst_id"], "start-0")
+        self.assertIs(tied["passed"], False)
+
+    def test_deterministic_by_cache_key_order(self):
+        rows = runs()
+        rows[0]["cache"] = "warm"
+        rows[1]["cache"] = "cold"
+        result = analyze({"runs": rows})
+        self.assertEqual(list(result["by_cache"].keys()), ["cold", "warm"])
