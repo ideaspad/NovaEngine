@@ -239,6 +239,8 @@ void Runtime2DAppImpl::OnModalBarrierChanged(bool modalActive, int32_t /*barrier
     // while BeginStep still owns a frozen candidate, so never pump that step.
     if (input.StepPhase() == input::StepPhase::Idle) (void)input.PumpOnly();
     input.SetModalKeyBarrier(modalActive);
+    input.ClearInputBuffer();
+    input.ResetComboState();
     input.Router().SetModalBarrier(modalActive, modalInputGroup);
     if (modalActive) input.ClearPointerDown();
 }

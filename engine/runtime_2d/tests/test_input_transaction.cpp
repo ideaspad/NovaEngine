@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 
 #include "backends/null/null_device.hpp"
 #include "memory/allocator.hpp"
@@ -1277,17 +1278,524 @@ bool CheckAsyncSwitches(HeapAllocator& heap) noexcept {
     return true;
 }
 } // namespace level_test
+
+namespace wave10_input {
+
+bool ApproxEq(float a, float b, float eps = 1e-3f) noexcept {
+    const float diff = a - b;
+    return diff >= -eps && diff <= eps;
+}
+
+bool LiveRebindAndRollbackDuringHeldKeys(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    static constexpr ActionDef actions[] = {
+        {kActionMove, ActionValueType::Axis2D, AggregateMode::SumClamp, 0u},
+        {kActionJump, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u},
+        {kActionPrimary, ActionValueType::Button, AggregateMode::MaxMagnitude, 2u},
+        {kActionSecondary, ActionValueType::Button, AggregateMode::MaxMagnitude, 2u},
+    };
+    static constexpr InputBinding bindings[] = {
+        {101u, kActionMove, DeviceKind::Keyboard, KeyD, KeyA, KeyW, KeyS},
+        {103u, kActionJump, DeviceKind::Keyboard, KeySpace},
+        {104u, kActionPrimary, DeviceKind::Keyboard, KeyJ},
+        {107u, kActionSecondary, DeviceKind::Keyboard, KeyK},
+    };
+    InputSystem2D io;
+    CHECK(io.BeginRebind().Code() == ErrorCode::InvalidState);
+
+    InputSystemConfig cfg{};
+    cfg.allocator = heap.Context();
+    cfg.customActions = {actions, 4u};
+    cfg.customBindings = {bindings, 4u};
+    cfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+    CHECK(io.Initialize(cfg));
+    CHECK(io.BindingCode(103u) == KeySpace && io.BindingCode(104u) == KeyJ && io.BindingCode(107u) == KeyK);
+
+    // Hold Jump (Space) and Primary (J) across tick 1.
+    CHECK(io.FeedKey(KeySpace, true, false, 1000u));
+    CHECK(io.FeedKey(KeyJ, true, false, 1100u));
+    auto f1 = io.PumpAndStep(1u);
+    CHECK(f1 && f1.Value()->Find(kActionJump)->held && f1.Value()->Find(kActionJump)->justPressed);
+    CHECK(f1.Value()->Find(kActionPrimary)->held && f1.Value()->Find(kActionPrimary)->justPressed);
+
+    // Transactional rebind while keys are held: Reject on collision, Swap, then Rollback.
+    CHECK(io.BeginRebind() && io.IsRebindTransactionActive());
+    RebindChange collide{};
+    collide.stableBindingId = 103u;
+    collide.primaryCode = KeyJ;
+    CHECK(io.StageRebind(collide, RebindConflictPolicy::Reject).Code() == ErrorCode::AlreadyExists);
+    CHECK(io.IsRebindTransactionActive());
+
+    auto swapped = io.StageRebind(collide, RebindConflictPolicy::Swap);
+    CHECK(swapped && swapped.Value().swapped && swapped.Value().conflictingBindingId == 104u);
+    // Uncommitted swap must not alter active router bindings yet.
+    CHECK(io.BindingCode(103u) == KeySpace && io.BindingCode(104u) == KeyJ);
+
+    io.RollbackRebind();
+    CHECK(!io.IsRebindTransactionActive());
+    CHECK(io.BindingCode(103u) == KeySpace && io.BindingCode(104u) == KeyJ);
+
+    // Held keys stay cleanly held on tick 2 with zero phantom press/release edges after rollback.
+    auto f2 = io.PumpAndStep(2u);
+    CHECK(f2 && f2.Value()->Find(kActionJump)->held && !f2.Value()->Find(kActionJump)->justPressed &&
+          !f2.Value()->Find(kActionJump)->justReleased);
+    CHECK(f2.Value()->Find(kActionPrimary)->held && !f2.Value()->Find(kActionPrimary)->justPressed &&
+          !f2.Value()->Find(kActionPrimary)->justReleased);
+
+    // Live CommitRebind while Space & J are held: rebind Jump Space -> Z, keep Primary on J.
+    CHECK(io.BeginRebind());
+    RebindChange toZ{};
+    toZ.stableBindingId = 103u;
+    toZ.primaryCode = KeyZ;
+    auto stagedZ = io.StageRebind(toZ, RebindConflictPolicy::Reject);
+    CHECK(stagedZ && !stagedZ.Value().swapped && !stagedZ.Value().overwritten);
+    CHECK(io.CommitRebind() && !io.IsRebindTransactionActive());
+    CHECK(io.BindingCode(103u) == KeyZ && io.BindingCode(104u) == KeyJ);
+
+    // Rebound Jump is cleanly released; untouched Primary remains held without re-triggering.
+    auto f3 = io.PumpAndStep(3u);
+    CHECK(f3 && !f3.Value()->Find(kActionJump)->held);
+    CHECK(f3.Value()->Find(kActionPrimary)->held && !f3.Value()->Find(kActionPrimary)->justPressed);
+
+    // Releasing old Space causes no phantom Jump; pressing new Z triggers Jump.
+    CHECK(io.FeedKey(KeySpace, false, false, 2000u));
+    auto f4 = io.PumpAndStep(4u);
+    CHECK(f4 && !f4.Value()->Find(kActionJump)->held && !f4.Value()->Find(kActionJump)->justPressed);
+    CHECK(io.FeedKey(KeyZ, true, false, 2100u));
+    auto f5 = io.PumpAndStep(5u);
+    CHECK(f5 && f5.Value()->Find(kActionJump)->held && f5.Value()->Find(kActionJump)->justPressed);
+
+    // Overwrite policy clears conflicting binding cleanly.
+    CHECK(io.BeginRebind());
+    RebindChange overwrite{};
+    overwrite.stableBindingId = 107u;
+    overwrite.primaryCode = KeyJ;
+    auto ow = io.StageRebind(overwrite, RebindConflictPolicy::Overwrite);
+    CHECK(ow && ow.Value().overwritten && ow.Value().conflictingBindingId == 104u);
+    CHECK(io.CommitRebind());
+    CHECK(io.BindingCode(107u) == KeyJ && io.BindingCode(104u) == 0u);
+
+    // Rebind must be rejected while a fixed-step candidate is open.
+    CHECK(io.BeginStep(6u));
+    CHECK(io.BeginRebind().Code() == ErrorCode::InvalidState);
+    CHECK(io.CommitStep(6u));
+
+    io.Shutdown();
+    return true;
+}
+
+bool NamedProfileSwitching(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    static constexpr ActionDef actions[] = {
+        {kActionJump, ActionValueType::Button, AggregateMode::MaxMagnitude, 2u},
+        {kActionPrimary, ActionValueType::Button, AggregateMode::MaxMagnitude, 2u},
+        {kActionSecondary, ActionValueType::Button, AggregateMode::MaxMagnitude, 2u},
+    };
+    static constexpr InputBinding profileDefault[] = {
+        {103u, kActionJump, DeviceKind::Keyboard, KeySpace},
+        {104u, kActionPrimary, DeviceKind::Keyboard, KeyJ},
+        {107u, kActionSecondary, DeviceKind::Keyboard, KeyK},
+    };
+    static constexpr InputBinding profileSouthpaw[] = {
+        {103u, kActionJump, DeviceKind::Keyboard, KeyEnter},
+        {104u, kActionPrimary, DeviceKind::Keyboard, KeyZ},
+        {107u, kActionSecondary, DeviceKind::Keyboard, KeyK},
+    };
+    InputSystem2D io;
+    InputSystemConfig cfg{};
+    cfg.allocator = heap.Context();
+    cfg.customActions = {actions, 3u};
+    cfg.customBindings = {profileDefault, 3u};
+    cfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+    CHECK(io.Initialize(cfg));
+
+    CHECK(io.ProfileCount() == 0u && io.ActiveProfile().IsEmpty());
+    CHECK(io.RegisterProfile(StringView("default"), {profileDefault, 3u}));
+    CHECK(io.RegisterProfile(StringView("southpaw"), {profileSouthpaw, 3u}));
+    CHECK(io.RegisterProfile(StringView("default"), {profileDefault, 3u}).Code() == ErrorCode::DuplicateKey);
+    CHECK(io.RegisterProfile(StringView(""), {profileDefault, 3u}).Code() == ErrorCode::InvalidArgument);
+    CHECK(io.ProfileCount() == 2u && io.HasProfile(StringView("default")) && io.HasProfile(StringView("southpaw")));
+
+    CHECK(io.SwitchProfile(StringView("default")));
+    CHECK(io.ActiveProfile() == StringView("default"));
+    CHECK(io.FeedKey(KeySpace, true, false, 1000u) && io.FeedKey(KeyK, true, false, 1050u));
+    auto f1 = io.PumpAndStep(1u);
+    CHECK(f1 && f1.Value()->Find(kActionJump)->held && f1.Value()->Find(kActionSecondary)->held);
+
+    // Switch profile while Space (changed) and K (unchanged) are held.
+    CHECK(io.SwitchProfile(StringView("southpaw")));
+    CHECK(io.ActiveProfile() == StringView("southpaw"));
+    CHECK(io.BindingCode(103u) == KeyEnter && io.BindingCode(104u) == KeyZ && io.BindingCode(107u) == KeyK);
+
+    auto f2 = io.PumpAndStep(2u);
+    CHECK(f2 && !f2.Value()->Find(kActionJump)->held);
+    CHECK(f2.Value()->Find(kActionSecondary)->held && !f2.Value()->Find(kActionSecondary)->justPressed);
+
+    // Old Jump key release does not fire; new Enter key fires Jump.
+    CHECK(io.FeedKey(KeySpace, false, false, 1200u));
+    CHECK(io.FeedKey(KeyEnter, true, false, 1300u));
+    auto f3 = io.PumpAndStep(3u);
+    CHECK(f3 && f3.Value()->Find(kActionJump)->held && f3.Value()->Find(kActionJump)->justPressed);
+
+    CHECK(io.UnregisterProfile(StringView("default")) && io.ProfileCount() == 1u &&
+          !io.HasProfile(StringView("default")));
+    CHECK(io.UnregisterProfile(StringView("southpaw")) && io.ProfileCount() == 0u && io.ActiveProfile().IsEmpty());
+    CHECK(io.SwitchProfile(StringView("southpaw")).Code() == ErrorCode::NotFound);
+
+    io.Shutdown();
+    return true;
+}
+
+bool InputBufferOneShotAndWorldSwitchClearing(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    // Part A: Standalone InputSystem2D buffer recording on commit, rollback restoration, one-shot consume,
+    // coyote window, tick expiry, and EnterWorld clearing.
+    {
+        InputSystem2D io;
+        InputSystemConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.inputBufferConfig = ActionInputBufferConfig{150000000ULL, 6u};
+        cfg.stepDurationNs = 16666667ULL;
+        CHECK(io.Initialize(cfg));
+
+        CHECK(io.FeedKey(KeySpace, true, false, 1000u));
+        CHECK(io.BeginStep(1u));
+        // Uncommitted step must not record into ActionInputBuffer yet.
+        CHECK(!io.HasBufferedAction(kActionJump) && io.InputBuffer().ActiveCount() == 0u);
+        CHECK(io.RollbackStep(1u));
+        CHECK(!io.HasBufferedAction(kActionJump) && io.InputBuffer().ActiveCount() == 0u);
+
+        // Retry and commit records exactly once.
+        CHECK(io.BeginStep(1u) && io.CommitStep(1u));
+        CHECK(io.HasBufferedAction(kActionJump) && io.InputBuffer().ActiveCount() == 1u);
+
+        // Consuming during an open candidate that rolls back must restore the buffered entry for retry.
+        CHECK(io.BeginStep(2u));
+        BufferedActionEntry entry{};
+        CHECK(io.ConsumeBufferedAction(kActionJump, &entry));
+        CHECK(entry.actionId == kActionJump && entry.tick == 1u && entry.consumed);
+        CHECK(!io.ConsumeBufferedAction(kActionJump)); // One-shot!
+        CHECK(io.RollbackStep(2u));
+        // Retry must be able to consume the restored entry once and only once.
+        CHECK(io.BeginStep(2u));
+        CHECK(io.HasBufferedAction(kActionJump));
+        CHECK(io.ConsumeBufferedAction(kActionJump, &entry));
+        CHECK(!io.ConsumeBufferedAction(kActionJump));
+        CHECK(io.CommitStep(2u));
+        CHECK(!io.HasBufferedAction(kActionJump) && io.InputBuffer().ActiveCount() == 0u);
+
+        // Coyote window consumption (respects both buffer window and coyote eligibility window).
+        CHECK(io.FeedKey(KeyJ, true, false, 2000u) && io.PumpAndStep(3u));
+        const uint64_t ts3 = io.LastCommittedStepTimestampNs();
+        CHECK(ts3 == 3u * 16666667ULL);
+        CHECK(!io.ConsumeWithCoyoteWindow(kActionPrimary, ts3 + 50000000ULL, 100000000ULL,
+                                          ts3 > 120000000ULL ? ts3 - 120000000ULL : 0u, 20000000ULL));
+        CHECK(io.HasBufferedActionNs(kActionPrimary, ts3 + 50000000ULL, 100000000ULL));
+        CHECK(io.ConsumeWithCoyoteWindow(kActionPrimary, ts3 + 50000000ULL, 100000000ULL, ts3, 100000000ULL, &entry));
+        CHECK(entry.actionId == kActionPrimary && entry.tick == 3u);
+        CHECK(!io.ConsumeWithCoyoteWindow(kActionPrimary, ts3 + 50000000ULL, 100000000ULL, ts3, 100000000ULL));
+
+        // Window expiration by tick (windowTicks = 6: recorded on tick 4, valid through tick 9, expired at tick 10).
+        CHECK(io.FeedKey(KeyK, true, false, 3000u) && io.PumpAndStep(4u));
+        CHECK(io.HasBufferedAction(kActionSecondary));
+        for (uint64_t t = 5u; t <= 9u; ++t) {
+            CHECK(io.PumpAndStep(t));
+            CHECK(io.HasBufferedAction(kActionSecondary));
+        }
+        CHECK(io.PumpAndStep(10u));
+        CHECK(!io.HasBufferedAction(kActionSecondary) && !io.ConsumeBufferedAction(kActionSecondary));
+
+        // EnterWorld clears all stale buffered actions (active and unpruned) so they never leak across levels.
+        CHECK(io.FeedKey(KeySpace, false, false, 4000u) && io.PumpAndStep(11u));
+        CHECK(io.FeedKey(KeySpace, true, false, 4100u) && io.PumpAndStep(12u));
+        CHECK(io.HasBufferedAction(kActionJump) && io.InputBuffer().ActiveCount() == 2u);
+        io.EnterWorld(2u);
+        CHECK(!io.HasBufferedAction(kActionJump) && io.InputBuffer().ActiveCount() == 0u);
+        io.Shutdown();
+    }
+
+    // Part B: Runtime2DApp LoadLevel & Restart clear ActionInputBuffer across world transitions.
+    {
+        rhi::DeviceDesc desc{};
+        desc.backend = rhi::BackendType::Null;
+        desc.uploadRingBytes = 4u * 1024u * 1024u;
+        auto device = rhi::NullDevice::Create(heap.Context(), desc);
+        CHECK(device);
+        auto& dev = *device.Value();
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.gameId = "input_buf_world";
+        cfg.buildId = "c14-w10-buf";
+        cfg.sessionId = 4101u;
+        test::UseArena(cfg);
+        cfg.enableUi = true;
+        CHECK(app.Initialize(cfg));
+        const auto tick = [&]() {
+            const auto r = app.StepFixedTicks(1u);
+            dev.CompleteAllSubmissions();
+            return r.IsOk();
+        };
+        CHECK(tick());
+        CHECK(app.FeedKey(KeySpace, true, false, 1000u) && tick());
+        CHECK(app.Input()->HasBufferedAction(kActionJump));
+        CHECK(app.LoadLevel(2u, "stage_02"));
+        CHECK(!app.Input()->HasBufferedAction(kActionJump) && app.Input()->InputBuffer().ActiveCount() == 0u);
+
+        CHECK(app.FeedKey(KeySpace, false, false, 2000u) && tick());
+        CHECK(app.FeedKey(KeySpace, true, false, 2100u) && tick());
+        CHECK(app.Input()->HasBufferedAction(kActionJump));
+        CHECK(app.Restart());
+        CHECK(!app.Input()->HasBufferedAction(kActionJump) && app.Input()->InputBuffer().ActiveCount() == 0u);
+
+        app.Shutdown();
+        CHECK(dev.WaitIdle() && dev.Stats().liveResources == 0u);
+    }
+    return true;
+}
+
+bool ComboChordMatchingAndModalClearing(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    constexpr ComboId kComboDash = 501u;
+    constexpr ComboId kComboBurst = 502u;
+
+    // Part A: Standalone InputSystem2D sequence + chord matching, rollback safety, modal & world-switch clearing.
+    {
+        InputSystem2D io;
+        InputSystemConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.stepDurationNs = 16666667ULL;
+        CHECK(io.Initialize(cfg));
+
+        ComboPattern seq{};
+        seq.comboId = kComboDash;
+        seq.kind = ComboKind::Sequence;
+        seq.stepCount = 2u;
+        seq.steps[0] = kActionPrimary;
+        seq.steps[1] = kActionJump;
+        seq.maxStepGapNs = 100000000ULL;
+        seq.maxTotalWindowNs = 250000000ULL;
+        seq.priority = 10;
+        CHECK(io.RegisterComboPattern(seq));
+
+        ComboPattern chord{};
+        chord.comboId = kComboBurst;
+        chord.kind = ComboKind::Chord;
+        chord.stepCount = 2u;
+        chord.steps[0] = kActionPrimary;
+        chord.steps[1] = kActionSecondary;
+        chord.maxStepGapNs = 100000000ULL;
+        chord.priority = 20;
+        CHECK(io.RegisterComboPattern(chord));
+        CHECK(io.ComboPatternCount() == 2u && io.HasComboPattern(kComboDash) && io.HasComboPattern(kComboBurst));
+
+        // Sequence match with rollback check on the triggering step.
+        CHECK(io.FeedKey(KeyJ, true, false, 1000u) && io.PumpAndStep(1u));
+        CHECK(io.LastComboMatches().IsEmpty());
+
+        CHECK(io.FeedKey(KeySpace, true, false, 2000u));
+        CHECK(io.BeginStep(2u));
+        CHECK(io.LastComboMatches().IsEmpty());
+        CHECK(io.RollbackStep(2u));
+        CHECK(io.LastComboMatches().IsEmpty());
+        CHECK(io.BeginStep(2u) && io.CommitStep(2u));
+        CHECK(io.HasComboMatch(kComboDash) && io.LastComboMatches().Size() == 1u);
+        CHECK(io.LastComboMatches()[0].tick == 2u && io.LastComboMatches()[0].kind == ComboKind::Sequence);
+
+        // Next idle tick clears transient step matches.
+        CHECK(io.FeedKey(KeyJ, false, false, 3000u) && io.FeedKey(KeySpace, false, false, 3100u));
+        CHECK(io.PumpAndStep(3u) && io.LastComboMatches().IsEmpty());
+
+        // Simultaneous chord match triggers once and does not re-fire while held.
+        CHECK(io.FeedKey(KeyJ, true, false, 4000u) && io.FeedKey(KeyK, true, false, 4050u));
+        CHECK(io.PumpAndStep(4u));
+        CHECK(io.HasComboMatch(kComboBurst) && io.LastComboMatches()[0].kind == ComboKind::Chord);
+        CHECK(io.PumpAndStep(5u) && !io.HasComboMatch(kComboBurst));
+        CHECK(io.FeedKey(KeyJ, false, false, 5000u) && io.FeedKey(KeyK, false, false, 5050u) && io.PumpAndStep(6u));
+
+        // Modal barrier clears in-progress combo state while retaining registered patterns.
+        CHECK(io.FeedKey(KeyJ, true, false, 6000u) && io.PumpAndStep(7u));
+        io.SetModalKeyBarrier(true);
+        io.Router().SetModalBarrier(true);
+        CHECK(io.LastComboMatches().IsEmpty() && io.InputBuffer().ActiveCount() == 0u);
+        io.SetModalKeyBarrier(false);
+        io.Router().SetModalBarrier(false);
+        CHECK(io.FeedKey(KeyJ, false, false, 6500u) && io.FeedKey(KeySpace, true, false, 6600u));
+        CHECK(io.PumpAndStep(8u) && !io.HasComboMatch(kComboDash));
+        CHECK(io.ComboPatternCount() == 2u);
+
+        // World switch clears in-progress combo state while retaining registered patterns.
+        CHECK(io.FeedKey(KeySpace, false, false, 7000u) && io.PumpAndStep(9u));
+        CHECK(io.FeedKey(KeyJ, true, false, 7100u) && io.PumpAndStep(10u));
+        io.EnterWorld(2u);
+        CHECK(io.FeedKey(KeyJ, false, false, 7200u) && io.FeedKey(KeySpace, true, false, 7300u));
+        CHECK(io.PumpAndStep(11u) && !io.HasComboMatch(kComboDash));
+        CHECK(io.ComboPatternCount() == 2u);
+
+        // Fresh sequence after world switch still matches cleanly.
+        CHECK(io.FeedKey(KeySpace, false, false, 8000u) && io.PumpAndStep(12u));
+        CHECK(io.FeedKey(KeyJ, true, false, 8100u) && io.PumpAndStep(13u));
+        CHECK(io.FeedKey(KeySpace, true, false, 8200u) && io.PumpAndStep(14u));
+        CHECK(io.HasComboMatch(kComboDash));
+
+        CHECK(io.UnregisterComboPattern(kComboDash) && !io.HasComboPattern(kComboDash) &&
+              io.ComboPatternCount() == 1u);
+        io.Shutdown();
+    }
+
+    // Part B: Runtime2DApp modal push clears buffered actions & combo state via OnModalBarrierChanged.
+    {
+        rhi::DeviceDesc desc{};
+        desc.backend = rhi::BackendType::Null;
+        desc.uploadRingBytes = 4u * 1024u * 1024u;
+        auto device = rhi::NullDevice::Create(heap.Context(), desc);
+        CHECK(device);
+        auto& dev = *device.Value();
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.gameId = "input_modal_clear";
+        cfg.buildId = "c14-w10-modal";
+        cfg.sessionId = 4102u;
+        test::UseArena(cfg);
+        cfg.enableUi = true;
+        CHECK(app.Initialize(cfg));
+        const auto tick = [&]() {
+            const auto r = app.StepFixedTicks(1u);
+            dev.CompleteAllSubmissions();
+            return r.IsOk();
+        };
+        CHECK(tick());
+        CHECK(app.FeedKey(KeySpace, true, false, 1000u) && tick());
+        CHECK(app.Input()->HasBufferedAction(kActionJump) && app.Input()->InputBuffer().ActiveCount() == 1u);
+        CHECK(app.PushUiWindow("modal_clear", "<rml><head><title>M</title></head><body>M</body></rml>",
+                               UiLayerMode::Modal));
+        CHECK(!app.Input()->HasBufferedAction(kActionJump) && app.Input()->InputBuffer().ActiveCount() == 0u);
+        CHECK(app.Input()->LastComboMatches().IsEmpty());
+        CHECK(app.PopUiWindow() && tick());
+        app.Shutdown();
+        CHECK(dev.WaitIdle() && dev.Stats().liveResources == 0u);
+    }
+    return true;
+}
+
+bool AnalogStickShapingAndSnapshotRouting(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    constexpr uint32_t kLeftStickCode = 10u;
+    constexpr uint32_t kTriggerCode = 11u;
+    static constexpr ActionDef actions[] = {
+        {kActionMove, ActionValueType::Axis2D, AggregateMode::SumClamp, 0u},
+        {kActionPrimary, ActionValueType::Axis1D, AggregateMode::MaxMagnitude, 0u},
+    };
+    static constexpr InputBinding bindings[] = {
+        {201u, kActionMove, DeviceKind::Gamepad, kLeftStickCode},
+        {202u, kActionPrimary, DeviceKind::Gamepad, kTriggerCode},
+    };
+
+    InputSystem2D io;
+    InputSystemConfig cfg{};
+    cfg.allocator = heap.Context();
+    cfg.customActions = {actions, 2u};
+    cfg.customBindings = {bindings, 2u};
+    cfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+    CHECK(io.Initialize(cfg));
+
+    auto pad = io.ConnectGamepad(100u);
+    CHECK(pad);
+
+    // Invalid configs fail closed without altering current config.
+    AnalogStickConfig bad{};
+    bad.innerDeadzone = 0.9f;
+    bad.outerThreshold = 0.5f;
+    CHECK(io.SetAnalogStickConfig(bad).Code() == ErrorCode::InvalidArgument);
+    bad = AnalogStickConfig{};
+    bad.responseGamma = 0.5f;
+    CHECK(io.SetAnalogStickConfig(bad).Code() == ErrorCode::InvalidArgument);
+
+    AnalogStickConfig stickCfg{};
+    stickCfg.innerDeadzone = 0.20f;
+    stickCfg.outerThreshold = 0.90f;
+    stickCfg.axialDeadzone = 0.0f;
+    stickCfg.responseGamma = 2.0f;
+    stickCfg.axialSnap = false;
+    stickCfg.clampToUnitCircle = true;
+    CHECK(io.SetAnalogStickConfig(stickCfg));
+
+    // Sub-deadzone stick noise zeroes cleanly before entering ActionFrame / SimulationInput.
+    CHECK(io.FeedGamepadStick(pad.Value(), kLeftStickCode, 0.10f, 0.10f, 200u));
+    auto f1 = io.PumpAndStep(1u);
+    CHECK(f1);
+    const SimulationInput sim1 = io.BuildSimulationInput(1u, 1.0f / 60.0f);
+    CHECK(ApproxEq(sim1.move.x, 0.0f) && ApproxEq(sim1.move.y, 0.0f));
+    CHECK(ApproxEq(f1.Value()->Find(kActionMove)->Value().x, 0.0f));
+
+    // Mid-deflection applies deadzone remap + gamma=2.0: (0.55 - 0.20) / (0.90 - 0.20) = 0.5 -> 0.5^2 = 0.25.
+    CHECK(io.FeedGamepadAxis(pad.Value(), kLeftStickCode, 0.55f, 0.0f, 300u));
+    auto f2 = io.PumpAndStep(2u);
+    CHECK(f2);
+    const SimulationInput sim2 = io.BuildSimulationInput(2u, 1.0f / 60.0f);
+    CHECK(ApproxEq(sim2.move.x, 0.25f) && ApproxEq(sim2.move.y, 0.0f));
+    CHECK(ApproxEq(f2.Value()->Find(kActionMove)->Value().x, 0.25f));
+
+    // Oversaturated diagonal is normalized onto the unit circle (never > 1.0 magnitude).
+    CHECK(io.FeedGamepadStick(pad.Value(), kLeftStickCode, 0.95f, 0.95f, 400u));
+    auto f3 = io.PumpAndStep(3u);
+    CHECK(f3);
+    const SimulationInput sim3 = io.BuildSimulationInput(3u, 1.0f / 60.0f);
+    CHECK(ApproxEq(sim3.move.x, 0.70710678f) && ApproxEq(sim3.move.y, 0.70710678f));
+
+    // Non-finite input is rejected fail-closed without corrupting router state.
+    const uint32_t nanBits = 0x7FC00000u;
+    const uint32_t infBits = 0x7F800000u;
+    float nanVal = 0.0f;
+    float infVal = 0.0f;
+    memcpy(&nanVal, &nanBits, sizeof(nanVal));
+    memcpy(&infVal, &infBits, sizeof(infVal));
+    CHECK(io.FeedGamepadStick(pad.Value(), kLeftStickCode, nanVal, 0.0f, 500u).Code() == ErrorCode::InvalidArgument);
+    CHECK(io.FeedGamepadAxis(pad.Value(), kLeftStickCode, 0.0f, infVal, 510u).Code() == ErrorCode::InvalidArgument);
+    CHECK(!io.ShapeAnalogStick(Vec2(nanVal, 0.0f)).valid);
+    CHECK(!io.ShapeAnalogStick(Vec2(0.0f, infVal)).valid);
+
+    // Axial snap zeroes minor off-axis drift cleanly.
+    AnalogStickConfig snapCfg{};
+    snapCfg.innerDeadzone = 0.15f;
+    snapCfg.outerThreshold = 0.90f;
+    snapCfg.axialDeadzone = 0.15f;
+    snapCfg.responseGamma = 1.0f;
+    snapCfg.axialSnap = true;
+    CHECK(io.FeedGamepadStick(pad.Value(), kLeftStickCode, 0.92f, 0.10f, snapCfg, 600u));
+    auto f4 = io.PumpAndStep(4u);
+    CHECK(f4);
+    const SimulationInput sim4 = io.BuildSimulationInput(4u, 1.0f / 60.0f);
+    CHECK(ApproxEq(sim4.move.x, 1.0f) && ApproxEq(sim4.move.y, 0.0f));
+
+    // 1D trigger axis is NOT subjected to 2D stick inner deadzone (0.10 passes through).
+    CHECK(io.FeedGamepadAxis(pad.Value(), kTriggerCode, 0.10f, 0.0f, 700u));
+    auto f5 = io.PumpAndStep(5u);
+    CHECK(f5 && ApproxEq(f5.Value()->Find(kActionPrimary)->Value().x, 0.10f));
+
+    io.Shutdown();
+    return true;
+}
+
+} // namespace wave10_input
 } // namespace
 
 int main() {
     nova::HeapAllocator heap;
     if (!ChordIsolation(heap) || !DeferredModal(heap) || !ModalActions(heap) || !Exercise(heap) ||
-        !level_test::CheckAsyncSwitches(heap) || heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u ||
-        heap.InvalidDeallocationCount() != 0u) {
+        !level_test::CheckAsyncSwitches(heap) || !wave10_input::LiveRebindAndRollbackDuringHeldKeys(heap) ||
+        !wave10_input::NamedProfileSwitching(heap) ||
+        !wave10_input::InputBufferOneShotAndWorldSwitchClearing(heap) ||
+        !wave10_input::ComboChordMatchingAndModalClearing(heap) ||
+        !wave10_input::AnalogStickShapingAndSnapshotRouting(heap) || heap.ActiveCount() != 0u ||
+        heap.ActiveBytes() != 0u || heap.InvalidDeallocationCount() != 0u) {
         printf("heap blocks=%zu bytes=%zu invalid=%zu\n", static_cast<size_t>(heap.ActiveCount()),
                static_cast<size_t>(heap.ActiveBytes()), static_cast<size_t>(heap.InvalidDeallocationCount()));
         return 1;
     }
-    printf("C14 Runtime2D rollback, late input and pointer identity PASS\n");
+    printf("C14 Runtime2D rollback, late input, pointer identity and Wave 10 input integration PASS\n");
     return 0;
 }

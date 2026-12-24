@@ -29,6 +29,9 @@ struct InputSystemConfig {
     Span<const input::ActionDef> customActions{};
     Span<const input::InputBinding> customBindings{};
     InputMappingPolicy mappingPolicy = InputMappingPolicy::LegacyDefaultFallback;
+    input::AnalogStickConfig analogStickConfig{};
+    input::ActionInputBufferConfig inputBufferConfig{};
+    uint64_t stepDurationNs = 16666667ULL;
 };
 
 // Unified 2D input controller built directly on nova::input::ActionMap + InputRouter (C14-01).
@@ -87,13 +90,84 @@ public:
                                                      uint32_t hostUsHi, uint32_t hostUsLo, bool isTouch = false,
                                                      uint32_t code = 0u) noexcept;
 
-    // Gamepad registration and ingestion.
+    // Gamepad registration, analog stick shaping, and ingestion.
     [[nodiscard]] Result<input::DeviceId> ConnectGamepad(uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> DisconnectGamepad(input::DeviceId device, uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> FeedGamepadButton(input::DeviceId device, uint32_t code, bool down,
                                                  uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> FeedGamepadAxis(input::DeviceId device, uint32_t code, float x, float y,
                                                uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> SetAnalogStickConfig(const input::AnalogStickConfig& config) noexcept;
+    [[nodiscard]] const input::AnalogStickConfig& AnalogStickConfig() const noexcept { return m_analogStickConfig; }
+    void SetAnalogStickShapingEnabled(bool enabled) noexcept { m_analogStickShapingEnabled = enabled; }
+    [[nodiscard]] bool AnalogStickShapingEnabled() const noexcept { return m_analogStickShapingEnabled; }
+    [[nodiscard]] input::AnalogStickResult ShapeAnalogStick(Vec2 rawInput) const noexcept;
+    [[nodiscard]] static input::AnalogStickResult ShapeAnalogStick(Vec2 rawInput,
+                                                                   const input::AnalogStickConfig& config) noexcept;
+    [[nodiscard]] Result<void> FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                                uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                                const input::AnalogStickConfig& config,
+                                                uint64_t hostUs = 0u) noexcept;
+
+    // Transactional runtime action rebinding (Wave 9 C14; edge-preserving on held keys).
+    [[nodiscard]] Result<void> BeginRebind() noexcept;
+    [[nodiscard]] Result<input::RebindConflictInfo> StageRebind(
+        const input::RebindChange& change,
+        input::RebindConflictPolicy policy = input::RebindConflictPolicy::Reject) noexcept;
+    [[nodiscard]] Result<void> CommitRebind() noexcept;
+    void RollbackRebind() noexcept;
+    [[nodiscard]] bool IsRebindTransactionActive() const noexcept;
+
+    // Named input binding profile registry & runtime switching (Wave 9 C14; edge-preserving).
+    [[nodiscard]] Result<void> RegisterProfile(StringView name, Span<const input::InputBinding> bindings) noexcept;
+    [[nodiscard]] Result<void> UnregisterProfile(StringView name) noexcept;
+    [[nodiscard]] Result<void> SwitchProfile(StringView name) noexcept;
+    [[nodiscard]] StringView ActiveProfile() const noexcept;
+    [[nodiscard]] bool HasProfile(StringView name) const noexcept;
+    [[nodiscard]] uint32_t ProfileCount() const noexcept;
+    [[nodiscard]] Span<const input::InputBinding> ActiveBindings() const noexcept;
+    [[nodiscard]] uint32_t BindingCode(input::BindingId id) const noexcept;
+
+    // Bounded coyote / action input buffer (Wave 9 C14).
+    // Press edges are recorded on CommitStep; rolled-back steps never duplicate or leak entries;
+    // EnterWorld, modal barriers, focus loss, suspend, and shutdown clear stale buffered actions.
+    void ConfigureInputBuffer(const input::ActionInputBufferConfig& config) noexcept;
+    void ClearInputBuffer() noexcept;
+    void ClearBufferedAction(input::ActionId action) noexcept;
+    void SetStepDurationNs(uint64_t durationNs) noexcept;
+    [[nodiscard]] uint64_t StepDurationNs() const noexcept { return m_stepDurationNs; }
+    [[nodiscard]] uint64_t LastCommittedStepTimestampNs() const noexcept { return m_lastCommittedTimestampNs; }
+    [[nodiscard]] bool HasBufferedAction(input::ActionId action) const noexcept;
+    [[nodiscard]] bool HasBufferedActionNs(input::ActionId action, uint64_t nowNs, uint64_t windowNs) const noexcept;
+    [[nodiscard]] bool HasBufferedActionAtTick(input::ActionId action, uint64_t currentTick,
+                                               uint32_t windowTicks) const noexcept;
+    [[nodiscard]] bool ConsumeBufferedAction(input::ActionId action,
+                                             input::BufferedActionEntry* outEntry = nullptr) noexcept;
+    [[nodiscard]] bool ConsumeBufferedActionNs(input::ActionId action, uint64_t nowNs, uint64_t windowNs,
+                                               input::BufferedActionEntry* outEntry = nullptr) noexcept;
+    [[nodiscard]] bool ConsumeBufferedActionAtTick(input::ActionId action, uint64_t currentTick, uint32_t windowTicks,
+                                                   input::BufferedActionEntry* outEntry = nullptr) noexcept;
+    [[nodiscard]] bool ConsumeWithCoyoteWindow(input::ActionId action, uint64_t nowNs, uint64_t bufferWindowNs,
+                                               uint64_t lastEligibleNs, uint64_t coyoteWindowNs,
+                                               input::BufferedActionEntry* outEntry = nullptr) noexcept;
+    [[nodiscard]] const input::ActionInputBuffer& InputBuffer() const noexcept { return m_actionBuffer; }
+    [[nodiscard]] input::ActionInputBuffer& InputBuffer() noexcept { return m_actionBuffer; }
+
+    // Deterministic per-fixed-step chord & sequence combo matcher (Wave 9 C14).
+    // Evaluated on CommitStep; state is cleared cleanly on modal barrier, world switch, focus loss, and suspend.
+    [[nodiscard]] Result<void> RegisterComboPattern(const input::ComboPattern& pattern) noexcept;
+    [[nodiscard]] bool UnregisterComboPattern(input::ComboId comboId) noexcept;
+    [[nodiscard]] bool HasComboPattern(input::ComboId comboId) const noexcept;
+    [[nodiscard]] uint32_t ComboPatternCount() const noexcept;
+    void ClearComboPatterns() noexcept;
+    void ResetComboState() noexcept;
+    [[nodiscard]] Span<const input::ComboMatch> LastComboMatches() const noexcept {
+        return {m_lastComboMatches, m_lastComboMatchCount};
+    }
+    [[nodiscard]] bool HasComboMatch(input::ComboId comboId) const noexcept;
+    [[nodiscard]] const input::InputSequenceMatcher& ComboMatcher() const noexcept { return m_comboMatcher; }
+    [[nodiscard]] input::InputSequenceMatcher& ComboMatcher() noexcept { return m_comboMatcher; }
 
     // Lifecycle, focus, suspend, and capture cancellation controls (aligned with C05-01 ReleaseKeys & C16-01).
     [[nodiscard]] Result<void> OnFocusLost(uint64_t hostUs = 0u) noexcept;
@@ -182,8 +256,12 @@ public:
 private:
     static constexpr uint32_t kMaxTrackedKeys = 512u;
     static constexpr uint32_t kMaxTrackedTouches = input::ActionFrame::kMaxTouchPoints;
+    static constexpr uint64_t kDefaultStepDurationNs = 16666667ULL;
 
     [[nodiscard]] uint64_t ResolveHostUs(uint64_t hostUs) noexcept;
+    [[nodiscard]] uint64_t ComputeStepTimestampNs(uint64_t tick) const noexcept;
+    [[nodiscard]] uint64_t CurrentBufferTick() const noexcept;
+    [[nodiscard]] bool IsGamepadAxis2DBinding(uint32_t code) const noexcept;
     void RecordError(Error err) noexcept;
     void CountCancelEdges(const input::ActionFrame* frame) noexcept;
     void ClearTrackedPhysicalState() noexcept;
@@ -219,6 +297,17 @@ private:
     uint64_t m_lastHostUs = 0u;
     uint64_t m_focusLostCount = 0u;
     uint64_t m_synthesizedCancelEdges = 0u;
+    input::AnalogStickConfig m_analogStickConfig{};
+    bool m_analogStickShapingEnabled = true;
+    input::ActionInputBuffer m_actionBuffer{};
+    input::ActionInputBuffer m_actionBufferSnapshot{};
+    bool m_hasActionBufferSnapshot = false;
+    input::InputSequenceMatcher m_comboMatcher{};
+    input::ComboMatch m_lastComboMatches[input::kMaxComboMatchesPerStep]{};
+    uint32_t m_lastComboMatchCount = 0u;
+    uint64_t m_stepDurationNs = kDefaultStepDurationNs;
+    uint64_t m_lastCommittedTick = 0u;
+    uint64_t m_lastCommittedTimestampNs = 0u;
     Error m_lastError{};
 };
 

@@ -56,6 +56,48 @@ uint64_t InputSystem2D::ResolveHostUs(uint64_t hostUs) noexcept {
     return hostUs;
 }
 
+uint64_t InputSystem2D::ComputeStepTimestampNs(uint64_t tick) const noexcept {
+    if (tick == 0u) {
+        return 0u;
+    }
+    const uint64_t stepNs = m_stepDurationNs > 0u ? m_stepDurationNs : kDefaultStepDurationNs;
+    if (tick > UINT64_MAX / stepNs) {
+        return UINT64_MAX;
+    }
+    return tick * stepNs;
+}
+
+uint64_t InputSystem2D::CurrentBufferTick() const noexcept {
+    if (!m_initialized) {
+        return 0u;
+    }
+    if (StepPhase() == input::StepPhase::CandidateOpen) {
+        if (const input::ActionFrame* cand = CandidateFrame()) {
+            return cand->Tick();
+        }
+    }
+    return m_lastCommittedTick;
+}
+
+bool InputSystem2D::IsGamepadAxis2DBinding(uint32_t code) const noexcept {
+    if (!m_initialized || code == 0u) {
+        return false;
+    }
+    const Span<const input::InputBinding> bindings = m_router.Bindings();
+    const Span<const input::ActionDef> actions = m_actionMap.Actions();
+    for (size_t i = 0u; i < bindings.Size(); ++i) {
+        const input::InputBinding& b = bindings[i];
+        if (b.device == input::DeviceKind::Gamepad && b.primaryCode == code && b.negativeCode == 0u) {
+            const uint32_t actionIdx = m_actionMap.ActionIndex(b.actionId);
+            if (actionIdx != UINT32_MAX && actionIdx < actions.Size() &&
+                actions[actionIdx].type == input::ActionValueType::Axis2D) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void InputSystem2D::RecordError(Error err) noexcept {
     if (!err.IsOk()) {
         m_lastError = err;
@@ -79,6 +121,11 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
     m_lastError = Error{};
     if (!config.allocator.IsValid()) {
         const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid allocator", 1u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (!input::IsValidAnalogStickConfig(config.analogStickConfig)) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid analog stick config", 6u);
         RecordError(err);
         return Result<void>::Failure(err);
     }
@@ -173,6 +220,16 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
     ClearTrackedPhysicalState();
     m_focusLostCount = 0u;
     m_synthesizedCancelEdges = 0u;
+    m_analogStickConfig = config.analogStickConfig;
+    m_analogStickShapingEnabled = true;
+    m_actionBuffer = input::ActionInputBuffer(config.inputBufferConfig);
+    m_actionBufferSnapshot = input::ActionInputBuffer(config.inputBufferConfig);
+    m_hasActionBufferSnapshot = false;
+    m_comboMatcher.Clear();
+    m_lastComboMatchCount = 0u;
+    m_stepDurationNs = config.stepDurationNs > 0u ? config.stepDurationNs : kDefaultStepDurationNs;
+    m_lastCommittedTick = 0u;
+    m_lastCommittedTimestampNs = 0u;
     m_initialized = true;
     return Result<void>::Success();
 }
@@ -215,6 +272,9 @@ void InputSystem2D::TrackRaw(const input::RawEvent& raw) noexcept {
     const auto& e = raw.event;
     if (e.kind == input::EventKind::FocusLost || e.kind == input::EventKind::Resync) {
         ClearTrackedPhysicalState();
+        ClearInputBuffer();
+        ResetComboState();
+        m_hasActionBufferSnapshot = false;
         if (e.kind == input::EventKind::FocusLost) {
             ++m_focusLostCount;
         }
@@ -267,6 +327,9 @@ void InputSystem2D::EnterWorld(uint64_t world) noexcept {
     }
     m_router.EnterWorld(world);
     ClearTrackedPhysicalState();
+    ClearInputBuffer();
+    ResetComboState();
+    m_hasActionBufferSnapshot = false;
     m_lastPointerLogical = m_rawPointerLogical = {};
 }
 void InputSystem2D::ClearStepEdges() noexcept {
@@ -337,6 +400,8 @@ void InputSystem2D::SetModalKeyBarrier(bool active) noexcept {
     for (auto& bits : m_heldKeysBitmap) {
         bits = 0u;
     }
+    ClearInputBuffer();
+    ResetComboState();
 }
 
 void InputSystem2D::Shutdown() noexcept {
@@ -351,6 +416,16 @@ void InputSystem2D::Shutdown() noexcept {
     m_lastPointerLogical = Vec2{};
     ClearTrackedPhysicalState();
     m_lastHostUs = 0u;
+    m_analogStickConfig = input::AnalogStickConfig{};
+    m_analogStickShapingEnabled = true;
+    m_actionBuffer.Clear();
+    m_actionBufferSnapshot.Clear();
+    m_hasActionBufferSnapshot = false;
+    m_comboMatcher.Clear();
+    m_lastComboMatchCount = 0u;
+    m_stepDurationNs = kDefaultStepDurationNs;
+    m_lastCommittedTick = 0u;
+    m_lastCommittedTimestampNs = 0u;
     m_initialized = false;
 }
 
@@ -618,16 +693,313 @@ Result<void> InputSystem2D::FeedGamepadAxis(input::DeviceId device, uint32_t cod
         RecordError(err);
         return Result<void>::Failure(err);
     }
+    if (!isfinite(x) || !isfinite(y)) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "non-finite gamepad axis input", 17u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Vec2 value(x, y);
+    if (m_analogStickShapingEnabled && IsGamepadAxis2DBinding(code)) {
+        const input::AnalogStickResult shaped = input::ShapeAnalogStick2D(value, m_analogStickConfig);
+        if (!shaped.valid) {
+            const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid gamepad stick shaping input", 17u);
+            RecordError(err);
+            return Result<void>::Failure(err);
+        }
+        value = shaped.value;
+    }
     input::HostEvent ev{};
     ev.device = device;
     ev.kind = input::EventKind::Axis;
     ev.code = code;
-    ev.value = Vec2(x, y);
+    ev.value = value;
     Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
     if (res.IsErr()) {
         RecordError(res.GetError());
     }
     return res;
+}
+
+Result<void> InputSystem2D::SetAnalogStickConfig(const input::AnalogStickConfig& config) noexcept {
+    if (!input::IsValidAnalogStickConfig(config)) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid analog stick config", 28u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    m_analogStickConfig = config;
+    return Result<void>::Success();
+}
+
+input::AnalogStickResult InputSystem2D::ShapeAnalogStick(Vec2 rawInput) const noexcept {
+    return input::ShapeAnalogStick2D(rawInput, m_analogStickConfig);
+}
+
+input::AnalogStickResult InputSystem2D::ShapeAnalogStick(Vec2 rawInput,
+                                                         const input::AnalogStickConfig& config) noexcept {
+    return input::ShapeAnalogStick2D(rawInput, config);
+}
+
+Result<void> InputSystem2D::FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                             uint64_t hostUs) noexcept {
+    return FeedGamepadStick(device, code, rawX, rawY, m_analogStickConfig, hostUs);
+}
+
+Result<void> InputSystem2D::FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
+                                             const input::AnalogStickConfig& config, uint64_t hostUs) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 29u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    const input::AnalogStickResult shaped = input::ShapeAnalogStick2D(Vec2(rawX, rawY), config);
+    if (!shaped.valid) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid analog stick input or config", 29u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    input::HostEvent ev{};
+    ev.device = device;
+    ev.kind = input::EventKind::Axis;
+    ev.code = code;
+    ev.value = shaped.value;
+    Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+Result<void> InputSystem2D::BeginRebind() noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 30u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Result<void> res = m_router.BeginRebind();
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+Result<input::RebindConflictInfo> InputSystem2D::StageRebind(const input::RebindChange& change,
+                                                             input::RebindConflictPolicy policy) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 31u);
+        RecordError(err);
+        return Result<input::RebindConflictInfo>::Failure(err);
+    }
+    Result<input::RebindConflictInfo> res = m_router.StageRebind(change, policy);
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+Result<void> InputSystem2D::CommitRebind() noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 32u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Result<void> res = m_router.CommitRebind();
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+void InputSystem2D::RollbackRebind() noexcept {
+    if (m_initialized) {
+        m_router.RollbackRebind();
+    }
+}
+
+bool InputSystem2D::IsRebindTransactionActive() const noexcept {
+    return m_initialized && m_router.IsRebindTransactionActive();
+}
+
+Result<void> InputSystem2D::RegisterProfile(StringView name, Span<const input::InputBinding> bindings) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 33u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Result<void> res = m_router.RegisterProfile(name, bindings);
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+Result<void> InputSystem2D::UnregisterProfile(StringView name) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 34u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Result<void> res = m_router.UnregisterProfile(name);
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+Result<void> InputSystem2D::SwitchProfile(StringView name) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 35u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Result<void> res = m_router.SwitchProfile(name);
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+StringView InputSystem2D::ActiveProfile() const noexcept {
+    return m_initialized ? m_router.ActiveProfile() : StringView{};
+}
+
+bool InputSystem2D::HasProfile(StringView name) const noexcept {
+    return m_initialized && m_router.HasProfile(name);
+}
+
+uint32_t InputSystem2D::ProfileCount() const noexcept {
+    return m_initialized ? m_router.ProfileCount() : 0u;
+}
+
+Span<const input::InputBinding> InputSystem2D::ActiveBindings() const noexcept {
+    return m_initialized ? m_router.Bindings() : Span<const input::InputBinding>{};
+}
+
+uint32_t InputSystem2D::BindingCode(input::BindingId id) const noexcept {
+    return m_initialized ? m_router.BindingCode(id) : 0u;
+}
+
+void InputSystem2D::ConfigureInputBuffer(const input::ActionInputBufferConfig& config) noexcept {
+    m_actionBuffer.SetDefaultWindowNs(config.defaultWindowNs);
+    m_actionBuffer.SetDefaultWindowTicks(config.defaultWindowTicks);
+    m_actionBufferSnapshot.SetDefaultWindowNs(config.defaultWindowNs);
+    m_actionBufferSnapshot.SetDefaultWindowTicks(config.defaultWindowTicks);
+}
+
+void InputSystem2D::ClearInputBuffer() noexcept {
+    m_actionBuffer.Clear();
+    m_actionBufferSnapshot.Clear();
+}
+
+void InputSystem2D::ClearBufferedAction(input::ActionId action) noexcept {
+    m_actionBuffer.ClearAction(action);
+}
+
+void InputSystem2D::SetStepDurationNs(uint64_t durationNs) noexcept {
+    m_stepDurationNs = durationNs > 0u ? durationNs : kDefaultStepDurationNs;
+}
+
+bool InputSystem2D::HasBufferedAction(input::ActionId action) const noexcept {
+    const uint64_t tick = CurrentBufferTick();
+    if (tick == 0u) {
+        return false;
+    }
+    return m_actionBuffer.HasBufferedActionAtTick(action, tick);
+}
+
+bool InputSystem2D::HasBufferedActionNs(input::ActionId action, uint64_t nowNs, uint64_t windowNs) const noexcept {
+    return m_initialized && m_actionBuffer.HasBufferedAction(action, nowNs, windowNs);
+}
+
+bool InputSystem2D::HasBufferedActionAtTick(input::ActionId action, uint64_t currentTick,
+                                            uint32_t windowTicks) const noexcept {
+    return m_initialized && m_actionBuffer.HasBufferedActionAtTick(action, currentTick, windowTicks);
+}
+
+bool InputSystem2D::ConsumeBufferedAction(input::ActionId action, input::BufferedActionEntry* outEntry) noexcept {
+    if (!m_initialized || StepPhase() == input::StepPhase::RollbackPendingRetry) {
+        return false;
+    }
+    const uint64_t tick = CurrentBufferTick();
+    if (tick == 0u) {
+        return false;
+    }
+    return m_actionBuffer.ConsumeBufferedActionAtTick(action, tick, outEntry);
+}
+
+bool InputSystem2D::ConsumeBufferedActionNs(input::ActionId action, uint64_t nowNs, uint64_t windowNs,
+                                            input::BufferedActionEntry* outEntry) noexcept {
+    if (!m_initialized || StepPhase() == input::StepPhase::RollbackPendingRetry) {
+        return false;
+    }
+    return m_actionBuffer.ConsumeBufferedAction(action, nowNs, windowNs, outEntry);
+}
+
+bool InputSystem2D::ConsumeBufferedActionAtTick(input::ActionId action, uint64_t currentTick, uint32_t windowTicks,
+                                                input::BufferedActionEntry* outEntry) noexcept {
+    if (!m_initialized || StepPhase() == input::StepPhase::RollbackPendingRetry) {
+        return false;
+    }
+    return m_actionBuffer.ConsumeBufferedActionAtTick(action, currentTick, windowTicks, outEntry);
+}
+
+bool InputSystem2D::ConsumeWithCoyoteWindow(input::ActionId action, uint64_t nowNs, uint64_t bufferWindowNs,
+                                            uint64_t lastEligibleNs, uint64_t coyoteWindowNs,
+                                            input::BufferedActionEntry* outEntry) noexcept {
+    if (!m_initialized || StepPhase() == input::StepPhase::RollbackPendingRetry) {
+        return false;
+    }
+    return m_actionBuffer.ConsumeWithCoyoteWindow(action, nowNs, bufferWindowNs, lastEligibleNs, coyoteWindowNs,
+                                                  outEntry);
+}
+
+Result<void> InputSystem2D::RegisterComboPattern(const input::ComboPattern& pattern) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 36u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    Result<void> res = m_comboMatcher.RegisterPattern(pattern);
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+bool InputSystem2D::UnregisterComboPattern(input::ComboId comboId) noexcept {
+    if (!m_initialized) {
+        return false;
+    }
+    return m_comboMatcher.UnregisterPattern(comboId);
+}
+
+bool InputSystem2D::HasComboPattern(input::ComboId comboId) const noexcept {
+    return m_initialized && m_comboMatcher.HasPattern(comboId);
+}
+
+uint32_t InputSystem2D::ComboPatternCount() const noexcept {
+    return m_initialized ? m_comboMatcher.PatternCount() : 0u;
+}
+
+void InputSystem2D::ClearComboPatterns() noexcept {
+    m_comboMatcher.Clear();
+    m_lastComboMatchCount = 0u;
+}
+
+void InputSystem2D::ResetComboState() noexcept {
+    m_comboMatcher.ResetState();
+    m_lastComboMatchCount = 0u;
+}
+
+bool InputSystem2D::HasComboMatch(input::ComboId comboId) const noexcept {
+    if (comboId == 0u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < m_lastComboMatchCount; ++i) {
+        if (m_lastComboMatches[i].comboId == comboId) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Result<void> InputSystem2D::OnFocusLost(uint64_t hostUs) noexcept {
@@ -735,14 +1107,22 @@ Result<const input::ActionFrame*> InputSystem2D::BeginStep(uint64_t simTick) noe
         RecordError(err);
         return Result<const input::ActionFrame*>::Failure(err);
     }
+    const bool retrying = StepPhase() == input::StepPhase::RollbackPendingRetry;
     Result<const input::ActionFrame*> begun = m_router.BeginStep(simTick);
     if (begun.IsErr()) {
         RecordError(begun.GetError());
         if (begun.Code() == ErrorCode::OutOfCapacity) {
             ClearTrackedPhysicalState();
+            ClearInputBuffer();
+            ResetComboState();
+            m_hasActionBufferSnapshot = false;
         }
     } else {
         m_stepWheelDelta = begun.Value()->WheelDelta();
+        if (!retrying) {
+            m_actionBufferSnapshot = m_actionBuffer;
+            m_hasActionBufferSnapshot = true;
+        }
     }
     return begun;
 }
@@ -759,8 +1139,23 @@ Result<const input::ActionFrame*> InputSystem2D::CommitStep(uint64_t simTick) no
         return committed;
     }
     ClearStepEdges();
+    m_hasActionBufferSnapshot = false;
     m_lastFrame = committed.Value();
     CountCancelEdges(m_lastFrame);
+    m_lastComboMatchCount = 0u;
+    if (m_lastFrame != nullptr) {
+        m_lastCommittedTick = m_lastFrame->Tick();
+        m_lastCommittedTimestampNs = ComputeStepTimestampNs(m_lastCommittedTick);
+        if (m_modalKeyBarrier) {
+            ClearInputBuffer();
+            ResetComboState();
+        } else {
+            (void)m_actionBuffer.RecordFromFrame(*m_lastFrame, m_lastCommittedTimestampNs);
+            m_lastComboMatchCount = m_comboMatcher.EvaluateFrame(
+                *m_lastFrame, m_lastCommittedTimestampNs,
+                Span<input::ComboMatch>(m_lastComboMatches, input::kMaxComboMatchesPerStep));
+        }
+    }
     return committed;
 }
 
@@ -773,6 +1168,8 @@ Result<void> InputSystem2D::RollbackStep(uint64_t simTick) noexcept {
     Result<void> res = m_router.RollbackStep(simTick);
     if (res.IsErr()) {
         RecordError(res.GetError());
+    } else if (m_hasActionBufferSnapshot) {
+        m_actionBuffer = m_actionBufferSnapshot;
     }
     return res;
 }
@@ -786,6 +1183,10 @@ Result<void> InputSystem2D::DiscardCandidate() noexcept {
     Result<void> res = m_router.DiscardCandidate();
     if (res) {
         ClearStepEdges();
+        if (m_hasActionBufferSnapshot) {
+            m_actionBuffer = m_actionBufferSnapshot;
+            m_hasActionBufferSnapshot = false;
+        }
     }
     if (res.IsErr()) {
         RecordError(res.GetError());
@@ -858,6 +1259,10 @@ Result<input::ContextToken> InputSystem2D::PushContext(input::InputContext ctx) 
     Result<input::ContextToken> res = m_router.PushContext(ctx);
     if (res.IsErr()) {
         RecordError(res.GetError());
+    } else if (ctx.mode == input::ContextBlockMode::BlockLower && ctx.actions.IsEmpty() &&
+               ctx.contextGroup == input::kGlobalContextGroup) {
+        ClearInputBuffer();
+        ResetComboState();
     }
     return res;
 }
