@@ -700,6 +700,14 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
     if (!allocator.IsValid() || passCapacity == 0 || pendingUseCapacity == 0) {
         return NOVA_RP_ERR(ErrorCode::InvalidArgument, "invalid pipeline parameters", 0);
     }
+    if (m_hasPendingSubmission) {
+        if (m_pendingTracker != nullptr) {
+            m_pendingTracker->AbortSubmission();
+        }
+        m_pendingTracker = nullptr;
+        m_hasPendingSubmission = false;
+    }
+    m_initialized = false;
     m_allocator = allocator;
     m_passes = rhi::detail::PodVec<PassEntry>(allocator);
     m_lastExecutedSlots = rhi::detail::PodVec<PassSlot>(allocator);
@@ -717,6 +725,7 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
     m_scratchPreflightSegments = rhi::detail::PodVec<rhi::PlannedSegmentDesc>(allocator);
     m_scratchPreflightUploads = rhi::detail::PodVec<rhi::PlannedUploadDesc>(allocator);
     m_committedVersions = rhi::detail::PodVec<ResourceVersionEntry>(allocator);
+    m_passTimings = rhi::detail::PodVec<RenderGraphPassTimingEntry>(allocator);
     m_cachedPasses = rhi::detail::PodVec<CompiledPassInfo>(allocator);
     m_cachedUses = rhi::detail::PodVec<FrozenUseEntry>(allocator);
     m_cachedUploads = rhi::detail::PodVec<FrozenUploadEntry>(allocator);
@@ -724,21 +733,7 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
     m_cachedEdges = rhi::detail::PodVec<PassDependencyEdge>(allocator);
     m_cachedLifetimes = rhi::detail::PodVec<ResourceLifetimeEntry>(allocator);
 
-    const size_t useReserve = pendingUseCapacity < 64u ? 64u : pendingUseCapacity;
-    const size_t uploadReserve = 32u;
-    if (!m_passes.Reserve(passCapacity) || !m_lastExecutedSlots.Reserve(passCapacity) ||
-        !m_scratchPasses.Reserve(passCapacity) || !m_cachedPasses.Reserve(passCapacity) ||
-        !m_scratchAttachments.Reserve(passCapacity) || !m_cachedAttachments.Reserve(passCapacity) ||
-        !m_compiledPhysicalPasses.Reserve(passCapacity) || !m_scratchLiveMask.Reserve(passCapacity) ||
-        !m_scratchUses.Reserve(useReserve) || !m_cachedUses.Reserve(useReserve) ||
-        !m_scratchUploads.Reserve(uploadReserve) || !m_cachedUploads.Reserve(uploadReserve) ||
-#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
-        !m_scratchEdges.Reserve(useReserve) || !m_cachedEdges.Reserve(useReserve) ||
-#endif
-        !m_scratchLifetimes.Reserve(useReserve) || !m_cachedLifetimes.Reserve(useReserve) ||
-        !m_committedVersions.Reserve(useReserve) ||
-        !m_scratchMergedBarriers.Reserve(useReserve) || !m_compiledBarriers.Reserve(useReserve) ||
-        !m_physicalBarriers.Reserve(useReserve)) {
+    auto resetAllTables = [&]() noexcept {
         m_passes.Reset();
         m_lastExecutedSlots.Reset();
         m_scratchPasses.Reset();
@@ -755,20 +750,43 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
         m_scratchPreflightSegments.Reset();
         m_scratchPreflightUploads.Reset();
         m_committedVersions.Reset();
+        m_passTimings.Reset();
         m_cachedPasses.Reset();
         m_cachedUses.Reset();
         m_cachedUploads.Reset();
         m_cachedAttachments.Reset();
         m_cachedEdges.Reset();
         m_cachedLifetimes.Reset();
+        m_scratchPassUses.Clear();
+    };
+
+    const size_t useReserve = pendingUseCapacity < 64u ? 64u : pendingUseCapacity;
+    const size_t uploadReserve = 32u;
+    if (!m_passes.Reserve(passCapacity) || !m_lastExecutedSlots.Reserve(passCapacity) ||
+        !m_scratchPasses.Reserve(passCapacity) || !m_cachedPasses.Reserve(passCapacity) ||
+        !m_passTimings.Reserve(passCapacity) ||
+        !m_scratchAttachments.Reserve(passCapacity) || !m_cachedAttachments.Reserve(passCapacity) ||
+        !m_compiledPhysicalPasses.Reserve(passCapacity) || !m_scratchLiveMask.Reserve(passCapacity) ||
+        !m_scratchUses.Reserve(useReserve) || !m_cachedUses.Reserve(useReserve) ||
+        !m_scratchUploads.Reserve(uploadReserve) || !m_cachedUploads.Reserve(uploadReserve) ||
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+        !m_scratchEdges.Reserve(useReserve) || !m_cachedEdges.Reserve(useReserve) ||
+#endif
+        !m_scratchLifetimes.Reserve(useReserve) || !m_cachedLifetimes.Reserve(useReserve) ||
+        !m_committedVersions.Reserve(useReserve) ||
+        !m_scratchMergedBarriers.Reserve(useReserve) || !m_compiledBarriers.Reserve(useReserve) ||
+        !m_physicalBarriers.Reserve(useReserve)) {
+        resetAllTables();
         return NOVA_RP_ERR(ErrorCode::OutOfMemory, "pass table allocation failed", 1);
     }
     const Result<void> passUsesInit = m_scratchPassUses.Initialize(allocator, 32u);
     if (passUsesInit.IsErr()) {
+        resetAllTables();
         return passUsesInit;
     }
     const Result<void> trackerResult = m_tracker.Initialize(allocator, pendingUseCapacity);
     if (trackerResult.IsErr()) {
+        resetAllTables();
         return trackerResult;
     }
 
@@ -780,6 +798,8 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
     m_cachedResourceVersionHint = 0;
     m_cachedRegistrationRevision = 0;
     m_cachedOffscreenPeakBytes = 0;
+    m_cachedPeakTransientAttachments = 0;
+    m_cachedPeakTransientBytes = 0;
     m_cachedLivePassCount = 0;
     m_cachedCulledPassCount = 0;
     m_cachedSkippedUploadCount = 0;
@@ -796,6 +816,7 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
     m_hasValidCachedPlan = false;
     m_diagnosticEdgesValid = false;
     m_lastCompileFailed = false;
+    m_pendingDeviceEpochReset = false;
 
     m_registrationRevision = 0;
     m_renderCount = 0;
@@ -805,12 +826,16 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
     m_cacheHitCount = 0;
     m_cacheMissCount = 0;
     m_recompileCount = 0;
+    m_deviceEpochRecoveryCount = 0;
+    m_activeDeviceEpoch = 0;
     m_hasPendingSubmission = false;
     m_pendingTracker = nullptr;
     m_lastFailedPassName = StringView();
     m_lastFailure = RenderFailureInfo{};
     m_lastPlanStats = FramePlanStats{};
+    m_lastTransientPeakReport = RenderGraphTransientPeakReport{};
     m_lastOutputDecision = OutputTargetDecision{};
+    m_hasExecutionDiagnostics = false;
     m_initialized = true;
     return Result<void>::Success();
 }
@@ -818,6 +843,110 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
 void RenderPipeline::InvalidatePlanCache() noexcept {
     m_hasValidCachedPlan = false;
     m_diagnosticEdgesValid = false;
+}
+
+Result<void> RenderPipeline::RecoverFromDeviceEpochReset(u64 newDeviceEpoch) noexcept {
+    if (!m_initialized) {
+        return NOVA_RP_ERR(ErrorCode::InvalidState, "pipeline not initialized", 0);
+    }
+    if (newDeviceEpoch == 0u) {
+        return NOVA_RP_ERR(ErrorCode::InvalidArgument, "device epoch reset requires nonzero epoch", 1);
+    }
+
+    if (m_hasPendingSubmission) {
+        if (m_pendingTracker != nullptr) {
+            m_pendingTracker->AbortSubmission();
+        }
+        m_pendingTracker = nullptr;
+        m_hasPendingSubmission = false;
+    }
+
+    // Release all stale per-epoch tracker registrations, transient attachment refs,
+    // committed resource versions, and cached compiled plans cleanly (0 leaks).
+    m_tracker.Reset();
+    m_committedVersions.Clear();
+    m_lastExecutedSlots.Clear();
+    m_passTimings.Clear();
+    m_cachedPasses.Clear();
+    m_cachedUses.Clear();
+    m_cachedUploads.Clear();
+    m_cachedAttachments.Clear();
+    m_cachedEdges.Clear();
+    m_cachedLifetimes.Clear();
+    m_compiledPhysicalPasses.Clear();
+    m_compiledBarriers.Clear();
+    m_physicalBarriers.Clear();
+    m_scratchPasses.Clear();
+    m_scratchUses.Clear();
+    m_scratchUploads.Clear();
+    m_scratchAttachments.Clear();
+    m_scratchEdges.Clear();
+    m_scratchLifetimes.Clear();
+    m_scratchMergedBarriers.Clear();
+    m_scratchLiveMask.Clear();
+    m_scratchPreflightSegments.Clear();
+    m_scratchPreflightUploads.Clear();
+    m_scratchPassUses.Clear();
+
+    m_cachedViewport = ViewportSnapshot{};
+    m_cachedSceneColorView = rhi::TextureViewHandle{};
+    m_cachedSceneDepthView = rhi::TextureViewHandle{};
+    m_cachedSwapchainView = rhi::TextureViewHandle{};
+    m_cachedDeviceEpoch = static_cast<rhi::u32>(newDeviceEpoch & UINT64_C(0xFFFFFFFF));
+    m_cachedOffscreenPeakBytes = 0u;
+    m_cachedPeakTransientAttachments = 0u;
+    m_cachedPeakTransientBytes = 0u;
+    m_cachedLivePassCount = 0u;
+    m_cachedCulledPassCount = 0u;
+    m_cachedSkippedUploadCount = 0u;
+    m_hasValidCachedPlan = false;
+    m_diagnosticEdgesValid = false;
+    m_lastCompileFailed = false;
+    m_pendingDeviceEpochReset = true;
+
+    ++m_deviceEpochRecoveryCount;
+    m_activeDeviceEpoch = newDeviceEpoch;
+    m_lastFailedPassName = StringView();
+    m_lastFailure = RenderFailureInfo{};
+    m_lastOutputDecision = OutputTargetDecision{};
+
+    m_lastPlanStats.deviceEpoch = m_cachedDeviceEpoch;
+    m_lastPlanStats.enabledPassCount = 0u;
+    m_lastPlanStats.livePassCount = 0u;
+    m_lastPlanStats.culledPassCount = 0u;
+    m_lastPlanStats.physicalPassCount = 0u;
+    m_lastPlanStats.mergedPassCount = 0u;
+    m_lastPlanStats.declaredUseCount = 0u;
+    m_lastPlanStats.edgeCount = 0u;
+    m_lastPlanStats.rawBarrierCount = 0u;
+    m_lastPlanStats.barrierCount = 0u;
+    m_lastPlanStats.resourceCount = 0u;
+    m_lastPlanStats.plannedUploadCount = 0u;
+    m_lastPlanStats.skippedPlannedUploadCount = 0u;
+    m_lastPlanStats.offscreenTexturePeakBytes = 0u;
+    m_lastPlanStats.compileDurationNs = 0u;
+    m_lastPlanStats.compileDurationAvailable = false;
+    m_lastPlanStats.diagnosticEdgesGenerated = false;
+    m_lastPlanStats.cacheHit = false;
+    m_lastPlanStats.invalidationReasons = PlanInvalidationReason::DeviceEpochChanged;
+    m_lastPlanStats.lastSubmittedToken = rhi::SubmissionToken{};
+
+    m_lastTransientPeakReport = RenderGraphTransientPeakReport{};
+    m_lastTransientPeakReport.compiledPlanEpoch = newDeviceEpoch;
+    m_lastTransientPeakReport.recompileCount = m_recompileCount;
+    m_lastTransientPeakReport.lastInvalidationReason = PlanInvalidationReason::DeviceEpochChanged;
+    m_hasExecutionDiagnostics = true;
+    return Result<void>::Success();
+}
+
+RenderGraphExecutionDiagnostics RenderPipeline::QueryExecutionDiagnostics() const noexcept {
+    RenderGraphExecutionDiagnostics snapshot{};
+    snapshot.passTimings = m_passTimings.AsSpan();
+    snapshot.transientPeak = m_lastTransientPeakReport;
+    snapshot.deviceEpochRecoveryCount = m_deviceEpochRecoveryCount;
+    snapshot.activeDeviceEpoch = m_activeDeviceEpoch;
+    snapshot.valid = m_hasExecutionDiagnostics;
+    return snapshot;
 }
 
 rhi::u64 RenderPipeline::ContentVersion(rhi::ResourceKind kind, rhi::u64 handle) const noexcept {
@@ -957,6 +1086,7 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FailPass(RenderContext& contex
     m_lastFailure.resourceHandle = resourceHandle;
     m_lastFailure.reason = StringView(message);
     m_lastExecutedSlots.Clear();
+    m_passTimings.Clear();
     m_hasPendingSubmission = false;
     m_pendingTracker = nullptr;
     tracker.AbortSubmission();
@@ -1016,6 +1146,11 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
         outViewport.height = context.activeViewport->Height();
         outViewport.targetExtent = context.activeViewport->TargetExtent();
         outViewport.scaleBits = FloatToBits(context.activeViewport->Scale());
+        const SafeAreaInsets safeArea = context.activeViewport->SafeArea();
+        outViewport.safeLeftBits = FloatToBits(safeArea.left);
+        outViewport.safeTopBits = FloatToBits(safeArea.top);
+        outViewport.safeRightBits = FloatToBits(safeArea.right);
+        outViewport.safeBottomBits = FloatToBits(safeArea.bottom);
         outViewport.enabled = context.activeViewport->IsEnabled();
     }
 
@@ -1461,8 +1596,12 @@ NOVA_RENDER_NOINLINE PlanInvalidationReason RenderPipeline::ClassifyCacheInvalid
                                                                  const ViewportSnapshot& viewport) const noexcept {
     PlanInvalidationReason reasons = PlanInvalidationReason::None;
     if (!m_hasValidCachedPlan) {
-        reasons = reasons | (m_lastCompileFailed ? PlanInvalidationReason::PreviousCompileFailed
-                                                 : PlanInvalidationReason::InitialCompile);
+        if (m_pendingDeviceEpochReset) {
+            reasons = reasons | PlanInvalidationReason::DeviceEpochChanged;
+        } else {
+            reasons = reasons | (m_lastCompileFailed ? PlanInvalidationReason::PreviousCompileFailed
+                                                     : PlanInvalidationReason::InitialCompile);
+        }
         return reasons;
     }
     if (m_cachedRegistrationRevision != m_registrationRevision) {
@@ -1583,11 +1722,15 @@ NOVA_RENDER_NOINLINE PlanInvalidationReason RenderPipeline::ClassifyCacheInvalid
 NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileCullingAndLifetimes(const RenderContext& context,
                                                         u32& outLivePassCount, u32& outCulledPassCount,
                                                         u32& outSkippedUploadCount,
-                                                        rhi::u64& outOffscreenPeakBytes) noexcept {
+                                                        rhi::u64& outOffscreenPeakBytes,
+                                                        u32& outPeakTransientAttachments,
+                                                        rhi::u64& outPeakTransientBytes) noexcept {
     outLivePassCount = 0u;
     outCulledPassCount = 0u;
     outSkippedUploadCount = 0u;
     outOffscreenPeakBytes = 0u;
+    outPeakTransientAttachments = 0u;
+    outPeakTransientBytes = 0u;
 
     m_scratchLifetimes.Clear();
     m_scratchLiveMask.Clear();
@@ -1746,27 +1889,42 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileCullingAndLifetimes(con
                 found->written = found->written || use.writes;
                 found->read = found->read || !use.writes || use.needsOldContents;
                 found->isOffscreenAttachment = found->isOffscreenAttachment || ui.usage.isAttachment;
-                found->isTransient = found->isTransient && ui.usage.isTransient;
+                if (use.writes || ui.usage.isAttachment) {
+                    found->isTransient = found->isTransient && ui.usage.isTransient;
+                }
             }
         }
     }
 
-    // 5. Compute true concurrent offscreen attachment peak bytes across live pass intervals [first, last].
+    // 5. Compute true concurrent offscreen & transient attachment peaks across live pass intervals [first, last].
     for (u32 p = 0; p < passCount; ++p) {
         if (m_scratchPasses.TryGet(p)->culled) {
             continue;
         }
         u64 activeAtP = 0u;
+        u32 transientCountAtP = 0u;
+        u64 transientBytesAtP = 0u;
         for (size_t i = 0; i < m_scratchLifetimes.Size(); ++i) {
             const ResourceLifetimeEntry& lt = *m_scratchLifetimes.TryGet(i);
             if (lt.kind == rhi::ResourceKind::Texture && lt.isOffscreenAttachment &&
                 p >= lt.firstPassIndex && p <= lt.lastPassIndex) {
                 u64 sum = 0u;
                 activeAtP = AddU64(activeAtP, lt.estimatedBytes, sum) ? sum : UINT64_MAX;
+                if (lt.isTransient) {
+                    ++transientCountAtP;
+                    u64 tSum = 0u;
+                    transientBytesAtP = AddU64(transientBytesAtP, lt.estimatedBytes, tSum) ? tSum : UINT64_MAX;
+                }
             }
         }
         if (activeAtP > outOffscreenPeakBytes) {
             outOffscreenPeakBytes = activeAtP;
+        }
+        if (transientCountAtP > outPeakTransientAttachments) {
+            outPeakTransientAttachments = transientCountAtP;
+        }
+        if (transientBytesAtP > outPeakTransientBytes) {
+            outPeakTransientBytes = transientBytesAtP;
         }
     }
 
@@ -2435,6 +2593,8 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileFrame(const RenderConte
     const PlanInvalidationReason invalidation = ClassifyCacheInvalidation(context, viewport);
     const bool cacheHit = (invalidation == PlanInvalidationReason::None);
     rhi::u64 offscreenPeakBytes = m_cachedOffscreenPeakBytes;
+    u32 peakTransientAttachments = m_cachedPeakTransientAttachments;
+    rhi::u64 peakTransientBytes = m_cachedPeakTransientBytes;
     u32 livePassCount = m_cachedLivePassCount;
     u32 culledPassCount = m_cachedCulledPassCount;
     u32 skippedUploadCount = m_cachedSkippedUploadCount;
@@ -2448,8 +2608,9 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileFrame(const RenderConte
             m_scratchUploads.TryGet(u)->live = m_cachedUploads.TryGet(u)->live;
         }
     } else {
-        const Result<void> culled = CompileCullingAndLifetimes(context, livePassCount, culledPassCount,
-                                                               skippedUploadCount, offscreenPeakBytes);
+        const Result<void> culled = CompileCullingAndLifetimes(
+                context, livePassCount, culledPassCount, skippedUploadCount, offscreenPeakBytes,
+                peakTransientAttachments, peakTransientBytes);
         if (culled.IsErr()) {
             m_lastCompileFailed = true;
             RenderContext mutableCtx = context;
@@ -2563,6 +2724,8 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileFrame(const RenderConte
         m_cachedResourceVersionHint = context.resourceVersionHint;
         m_cachedRegistrationRevision = m_registrationRevision;
         m_cachedOffscreenPeakBytes = offscreenPeakBytes;
+        m_cachedPeakTransientAttachments = peakTransientAttachments;
+        m_cachedPeakTransientBytes = peakTransientBytes;
         m_cachedLivePassCount = livePassCount;
         m_cachedCulledPassCount = culledPassCount;
         m_cachedSkippedUploadCount = skippedUploadCount;
@@ -2580,7 +2743,9 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileFrame(const RenderConte
         m_hasValidCachedPlan = true;
     }
     m_lastCompileFailed = false;
+    m_pendingDeviceEpochReset = false;
     m_lastOutputDecision = outputDecision;
+    m_activeDeviceEpoch = static_cast<rhi::u64>(context.device->GetEpoch());
 
     const rhi::u64 compileEndNs = hasClock ? context.clockNowNs(context.clockUserData) : 0u;
     m_lastPlanStats.frameIndex = context.frameIndex;
@@ -2608,14 +2773,56 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileFrame(const RenderConte
     m_lastPlanStats.cacheHitCount = m_cacheHitCount;
     m_lastPlanStats.cacheMissCount = m_cacheMissCount;
     m_lastPlanStats.recompileCount = m_recompileCount;
+
+    // Populate zero-STL execution diagnostics snapshot (0 heap allocs when within pre-reserved capacity).
+    m_passTimings.Clear();
+    if (m_cachedPasses.Size() > m_passTimings.Capacity() && !m_passTimings.Reserve(m_cachedPasses.Size())) {
+        m_lastCompileFailed = true;
+        RenderContext mutableCtx = context;
+        return FailPass(mutableCtx, tracker, nullptr, ErrorCode::OutOfMemory,
+                        NOVA_RP_MSG("execution diagnostics timing table allocation failed"), 0u,
+                        rhi::ResourceKind::Buffer, 0u);
+    }
+    m_lastTransientPeakReport = RenderGraphTransientPeakReport{};
+    m_lastTransientPeakReport.livePassCount = m_cachedLivePassCount;
+    m_lastTransientPeakReport.culledPassCount = m_cachedCulledPassCount;
+    m_lastTransientPeakReport.physicalPassCount = static_cast<u32>(m_compiledPhysicalPasses.Size());
+    m_lastTransientPeakReport.mergedPassCount = mergedPassCount;
+    m_lastTransientPeakReport.peakTransientAttachments = m_cachedPeakTransientAttachments;
+    m_lastTransientPeakReport.peakTransientBytes = m_cachedPeakTransientBytes;
+    m_lastTransientPeakReport.compiledPlanEpoch = m_activeDeviceEpoch;
+    m_lastTransientPeakReport.recompileCount = m_recompileCount;
+    m_lastTransientPeakReport.lastInvalidationReason = invalidation;
+
+    for (u32 p = 0; p < static_cast<u32>(m_cachedPasses.Size()); ++p) {
+        const CompiledPassInfo& pi = *m_cachedPasses.TryGet(p);
+        RenderGraphPassTimingEntry timing{};
+        timing.passIndex = p;
+        timing.slot = pi.slot;
+        timing.mergedPhysicalPassIndex = pi.culled ? rhi::kInvalidIndex32 : pi.physicalPassIndex;
+        timing.culled = pi.culled;
+        timing.mergeCutReason = pi.culled ? PassMergeCutReason::None : pi.cutReasonFromPrevious;
+        timing.lastCpuDurationUs = 0u;
+        timing.drawItemCount = 0u;
+        (void)m_passTimings.TryPushBack(timing);
+        if (!pi.culled) {
+            const u32 cutIdx = static_cast<u32>(pi.cutReasonFromPrevious);
+            if (cutIdx < kPassMergeCutReasonCount) {
+                ++m_lastTransientPeakReport.cutReasonCounts[cutIdx];
+            }
+        }
+    }
+    m_hasExecutionDiagnostics = true;
     return Result<void>::Success();
 }
 
 NOVA_RENDER_NOINLINE Result<void> RenderPipeline::VerifyPassEncodedAccesses(const RenderContext& context, u32 passIndex, size_t usageStart,
                                                        size_t streamByteStart, bool graphOwnedRenderPass,
                                                        ActiveBindGroupState& activeBindGroups,
+                                                       u32& outDrawItemCount,
                                                        rhi::ResourceKind& outFailedKind,
                                                        rhi::u64& outFailedHandle) const noexcept {
+    outDrawItemCount = 0u;
     outFailedKind = rhi::ResourceKind::Buffer;
     outFailedHandle = 0;
 
@@ -2916,6 +3123,9 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::VerifyPassEncodedAccesses(cons
             }
             case rhi::CommandOp::Draw:
             case rhi::CommandOp::DrawIndexed: {
+                if (outDrawItemCount < UINT32_MAX) {
+                    ++outDrawItemCount;
+                }
                 const Result<void> bgCheck = verifyBoundBindGroups();
                 if (bgCheck.IsErr()) {
                     return bgCheck;
@@ -2993,8 +3203,11 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::RecordPassRange(RenderContext&
         const u32 passOrdinal = p + 1u;
         const size_t usageStart = context.encoder->UsageCount();
         const size_t streamByteStart = context.encoder->EncodedBytes().Size();
+        const bool hasClock = context.clockNowNs != nullptr;
+        const rhi::u64 passStartNs = hasClock ? context.clockNowNs(context.clockUserData) : 0u;
 
         const Result<void> executed = pass->Execute(context);
+        const rhi::u64 passEndNs = hasClock ? context.clockNowNs(context.clockUserData) : 0u;
         if (executed.IsErr()) {
             return FailPass(context, tracker, pass, executed.Code(),
                             graphOwned ? NOVA_RP_MSG("draw-only pass Execute failed")
@@ -3008,15 +3221,23 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::RecordPassRange(RenderContext&
                             passOrdinal, rhi::ResourceKind::Buffer, 0);
         }
 
+        u32 drawItemCount = 0u;
         rhi::ResourceKind failedKind = rhi::ResourceKind::Buffer;
         rhi::u64 failedHandle = 0;
         const Result<void> verified = VerifyPassEncodedAccesses(context, p, usageStart, streamByteStart, graphOwned,
-                                                                bindState, failedKind, failedHandle);
+                                                                bindState, drawItemCount, failedKind, failedHandle);
         if (verified.IsErr()) {
             const char* msg = verified.GetError().message.Data() != nullptr
                                       ? verified.GetError().message.Data()
                                       : NOVA_RP_MSG("pass accessed a resource not covered by its declared uses");
             return FailPass(context, tracker, pass, verified.Code(), msg, passOrdinal, failedKind, failedHandle);
+        }
+
+        RenderGraphPassTimingEntry* timing = m_passTimings.TryGet(p);
+        if (timing != nullptr) {
+            timing->lastCpuDurationUs =
+                    (hasClock && passEndNs >= passStartNs) ? ((passEndNs - passStartNs) / 1000u) : 0u;
+            timing->drawItemCount = drawItemCount;
         }
 
         if (m_lastExecutedSlots.Size() >= m_lastExecutedSlots.Capacity() &&
@@ -3121,6 +3342,16 @@ Result<void> RenderPipeline::Render(RenderContext& context) noexcept {
     m_lastFailedPassName = StringView();
     m_lastFailure = RenderFailureInfo{};
     if (context.activeViewport != nullptr && context.activeViewport->IsEmpty()) {
+        m_passTimings.Clear();
+        m_lastTransientPeakReport.livePassCount = 0u;
+        m_lastTransientPeakReport.culledPassCount = 0u;
+        m_lastTransientPeakReport.physicalPassCount = 0u;
+        m_lastTransientPeakReport.mergedPassCount = 0u;
+        m_lastTransientPeakReport.peakTransientAttachments = 0u;
+        m_lastTransientPeakReport.peakTransientBytes = 0u;
+        for (u32 i = 0; i < kPassMergeCutReasonCount; ++i) {
+            m_lastTransientPeakReport.cutReasonCounts[i] = 0u;
+        }
         m_lastOutputDecision.route = OutputTargetRoute::SuspendedZeroArea;
         m_lastOutputDecision.blockers = DirectOutputBlocker::ZeroExtent;
         return Result<void>::Success();
@@ -3273,6 +3504,16 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
     m_lastFailedPassName = StringView();
     m_lastFailure = RenderFailureInfo{};
     if (context.activeViewport != nullptr && context.activeViewport->IsEmpty()) {
+        m_passTimings.Clear();
+        m_lastTransientPeakReport.livePassCount = 0u;
+        m_lastTransientPeakReport.culledPassCount = 0u;
+        m_lastTransientPeakReport.physicalPassCount = 0u;
+        m_lastTransientPeakReport.mergedPassCount = 0u;
+        m_lastTransientPeakReport.peakTransientAttachments = 0u;
+        m_lastTransientPeakReport.peakTransientBytes = 0u;
+        for (u32 i = 0; i < kPassMergeCutReasonCount; ++i) {
+            m_lastTransientPeakReport.cutReasonCounts[i] = 0u;
+        }
         m_lastOutputDecision.route = OutputTargetRoute::SuspendedZeroArea;
         m_lastOutputDecision.blockers = DirectOutputBlocker::ZeroExtent;
         outResult.allSucceeded = true;
@@ -3305,6 +3546,7 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
             segments[s].passCount > m_cachedPasses.Size() - cursor) {
             tracker.AbortSubmission();
             abortAllSegmentEncoders();
+            m_passTimings.Clear();
             ++m_abortedCount;
             return NOVA_RP_ERR(ErrorCode::InvalidArgument, "segments do not contiguously partition enabled passes", static_cast<u32>(s + 1u));
         }
@@ -3313,6 +3555,7 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
     if (cursor != static_cast<u32>(m_cachedPasses.Size())) {
         tracker.AbortSubmission();
         abortAllSegmentEncoders();
+        m_passTimings.Clear();
         ++m_abortedCount;
         return NOVA_RP_ERR(ErrorCode::InvalidArgument, "segments do not cover all enabled passes", cursor);
     }
@@ -3330,6 +3573,7 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
             tracker.AbortSubmission();
             abortAllSegmentEncoders();
             m_lastExecutedSlots.Clear();
+            m_passTimings.Clear();
             ++m_abortedCount;
             return finished;
         }
@@ -3407,6 +3651,7 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
         tracker.AbortSubmission();
         abortAllSegmentEncoders();
         m_lastExecutedSlots.Clear();
+        m_passTimings.Clear();
         ++m_abortedCount;
         return NOVA_RP_ERR(ErrorCode::InvalidState, "frame prefix requires whole-frame preflight", 0);
     }
@@ -3418,6 +3663,7 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
             tracker.AbortSubmission();
             abortAllSegmentEncoders();
             m_lastExecutedSlots.Clear();
+            m_passTimings.Clear();
             ++m_abortedCount;
             return NOVA_RP_ERR(ErrorCode::OutOfMemory, "preflight segment list allocation failed", 0);
         }
@@ -3460,6 +3706,7 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
             tracker.AbortSubmission();
             abortAllSegmentEncoders();
             m_lastExecutedSlots.Clear();
+            m_passTimings.Clear();
             ++m_abortedCount;
             if (pf.IsOk() && pf.Value().reservationId != 0u) {
                 effectivePreflight.Release(pf.Value().reservationId);
@@ -3503,6 +3750,7 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
             tracker.AbortSubmission();
             abortAllSegmentEncoders();
             m_lastExecutedSlots.Clear();
+            m_passTimings.Clear();
             ++m_abortedCount;
             releasePreflight();
             return submitted;

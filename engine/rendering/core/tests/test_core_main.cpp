@@ -3458,9 +3458,8 @@ void C0905MultiViewportSafeAreaAndScissorClamping(TestContext& context) {
             NOVA_CHECK(context, pipe.Render(ctx).IsOk() && !pipe.LastPlanStats().cacheHit &&
                                        clearPass.executeCount == 1u);
 
-            // Rotating portrait -> landscape invalidates cached plan with ViewportChanged.
-            NOVA_CHECK(context, vp.SetTargetExtent(rhi::Extent2D{128u, 64u}).IsOk());
-            NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{8.0f, 0.0f, 6.0f, 4.0f}).IsOk());
+            // Safe-area-only change (same target extent) invalidates cached plan with ViewportChanged.
+            NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{4.0f, 12.0f, 4.0f, 6.0f}).IsOk());
             NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
             ctx.frameIndex = 1u;
             NOVA_CHECK(context, pipe.Render(ctx).IsOk() && !pipe.LastPlanStats().cacheHit &&
@@ -3468,23 +3467,452 @@ void C0905MultiViewportSafeAreaAndScissorClamping(TestContext& context) {
                                                        PlanInvalidationReason::ViewportChanged) &&
                                        clearPass.executeCount == 2u);
 
+            // Rotating portrait -> landscape invalidates cached plan with ViewportChanged.
+            NOVA_CHECK(context, vp.SetTargetExtent(rhi::Extent2D{128u, 64u}).IsOk());
+            NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{8.0f, 0.0f, 6.0f, 4.0f}).IsOk());
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 2u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && !pipe.LastPlanStats().cacheHit &&
+                                       HasInvalidation(pipe.LastPlanStats().invalidationReasons,
+                                                       PlanInvalidationReason::ViewportChanged) &&
+                                       clearPass.executeCount == 3u);
+
             // Collapsing safe-area insets makes viewport empty -> SuspendedZeroArea skip.
             NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{70.0f, 0.0f, 70.0f, 0.0f}).IsOk());
             NOVA_CHECK(context, vp.IsEmpty());
             NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
-            ctx.frameIndex = 2u;
-            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && clearPass.executeCount == 2u &&
+            ctx.frameIndex = 3u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && clearPass.executeCount == 3u &&
                                        pipe.LastOutputDecision().route == OutputTargetRoute::SuspendedZeroArea);
+            const RenderGraphExecutionDiagnostics zeroDiag = pipe.QueryExecutionDiagnostics();
+            NOVA_CHECK(context, zeroDiag.valid && zeroDiag.passTimings.IsEmpty() &&
+                                       zeroDiag.transientPeak.livePassCount == 0u &&
+                                       zeroDiag.transientPeak.peakTransientAttachments == 0u &&
+                                       zeroDiag.transientPeak.peakTransientBytes == 0u);
 
             // Restoring safe-area recovers rendering cleanly on the next frame.
             NOVA_CHECK(context, vp.SetSafeAreaInsets(SafeAreaInsets{4.0f, 4.0f, 4.0f, 4.0f}).IsOk());
             NOVA_CHECK(context, !vp.IsEmpty());
             NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
-            ctx.frameIndex = 3u;
-            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && clearPass.executeCount == 3u);
+            ctx.frameIndex = 4u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && clearPass.executeCount == 4u);
         }
         NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
     }
+}
+
+void C0906ExecutionDiagnosticsPassMergeCutAndTransientPeak(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) return;
+        Unique<rhi::NullDevice> device = std::move(created.Value());
+
+        rhi::TextureHandle blurXTex{};
+        rhi::TextureViewHandle blurXView{};
+        rhi::TextureHandle blurYTex{};
+        rhi::TextureViewHandle blurYView{};
+        rhi::TextureHandle finalRt{};
+        rhi::TextureViewHandle finalView{};
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, blurXTex, blurXView));   // 64*64*4 = 16384 B
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 32, 32, blurYTex, blurYView));   // 32*32*4 = 4096 B
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 128, 128, finalRt, finalView));  // 128*128*4 = 65536 B
+
+        // Minimal pipeline for Draw & DrawIndexed counting.
+        const rhi::ShaderModuleHandle vs =
+                device->CreateShaderModule({StringView("vs"), rhi::ShaderStage::Vertex, StringView("main"),
+                                            StringView("src")})
+                        .Value();
+        const rhi::ShaderModuleHandle fs =
+                device->CreateShaderModule({StringView("fs"), rhi::ShaderStage::Fragment, StringView("main"),
+                                            StringView("src")})
+                        .Value();
+        const rhi::PipelineLayoutHandle pl =
+                device->CreatePipelineLayout({StringView("pl"), Span<const rhi::BindGroupLayoutHandle>()}).Value();
+        rhi::ColorTargetState cts{};
+        cts.format = rhi::Format::RGBA8Unorm;
+        rhi::RenderPipelineDesc rpd{};
+        rpd.layout = pl;
+        rpd.vertexShader = vs;
+        rpd.fragmentShader = fs;
+        rpd.colorTargets = Span<const rhi::ColorTargetState>(&cts, 1u);
+        const rhi::RenderPipelineHandle rpo = device->CreateRenderPipeline(rpd).Value();
+
+        rhi::BufferDesc idxDesc{};
+        idxDesc.size = 64u;
+        idxDesc.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst;
+        idxDesc.memory = rhi::MemoryType::CPUToGPU;
+        const rhi::BufferHandle idxBuf = device->CreateBuffer(idxDesc).Value();
+
+        auto makeColorRpDesc = [](rhi::TextureViewHandle view, rhi::LoadOp loadOp, rhi::StoreOp storeOp,
+                                  rhi::Extent2D renderExt, rhi::Extent2D surfaceExt = {128u, 128u}) noexcept
+                -> RenderPassAttachmentDesc {
+            RenderPassAttachmentDesc d{};
+            d.colorAttachmentCount = 1u;
+            d.colorAttachments[0].view = view;
+            d.colorAttachments[0].loadOp = loadOp;
+            d.colorAttachments[0].storeOp = storeOp;
+            d.surfaceExtent = surfaceExt;
+            d.renderArea = rhi::Rect2D{0, 0, renderExt.width, renderExt.height};
+            return d;
+        };
+
+        struct StepClock {
+            rhi::u64 nowNs = 0u;
+            rhi::u64 stepNs = 25000u; // 25 us per query
+        };
+        auto stepClockFn = [](void* ud) noexcept -> rhi::u64 {
+            auto* clk = static_cast<StepClock*>(ud);
+            const rhi::u64 current = clk->nowNs;
+            clk->nowNs += clk->stepNs;
+            return current;
+        };
+        struct RewindClock {
+            rhi::u64 nowNs = 100000u;
+        };
+        auto rewindClockFn = [](void* ud) noexcept -> rhi::u64 {
+            auto* clk = static_cast<RewindClock*>(ud);
+            const rhi::u64 current = clk->nowNs;
+            clk->nowNs = current >= 10000u ? (current - 10000u) : 0u;
+            return current;
+        };
+
+        struct DrawArgs {
+            rhi::RenderPipelineHandle pipe{};
+            rhi::BufferHandle idxBuf{};
+            u32 drawCount = 0u;
+            u32 indexedCount = 0u;
+        };
+        DrawArgs uiDrawArgs{rpo, idxBuf, 2u, 1u};
+        DrawArgs overlayDrawArgs{rpo, idxBuf, 3u, 0u};
+
+        // Pass 0: PopupBlurX (transient 16384 B, cullable, mergeable)
+        FlexibleG08Pass blurX("BlurX", PassSlot::PostProcess, PassFlags::AllowCulling | PassFlags::AllowPassMerge);
+        blurX.provideRenderPassDesc = true;
+        blurX.rpDesc = makeColorRpDesc(blurXView, rhi::LoadOp::Clear, rhi::StoreOp::Store, {64u, 64u});
+        blurX.AddUsage(PassUsage::TransientColorAttachmentClear(blurXTex.value));
+
+        // Pass 1: PopupBlurY (samples blurX -> SampledDependency cut, transient 4096 B, cullable, mergeable)
+        FlexibleG08Pass blurY("BlurY", PassSlot::PostProcess, PassFlags::AllowCulling | PassFlags::AllowPassMerge);
+        blurY.provideRenderPassDesc = true;
+        blurY.rpDesc = makeColorRpDesc(blurYView, rhi::LoadOp::Clear, rhi::StoreOp::Store, {32u, 32u});
+        blurY.AddUsage(PassUsage::SampledTextureRead(blurXTex.value));
+        blurY.AddUsage(PassUsage::TransientColorAttachmentClear(blurYTex.value));
+
+        // Pass 2: ScreenUI (samples blurY -> SampledDependency cut, writes finalRt, 2 Draw + 1 DrawIndexed = 3 draws)
+        FlexibleG08Pass screenUi("ScreenUI", PassSlot::ScreenCanvasUI,
+                                 PassFlags::HasSideEffect | PassFlags::AllowPassMerge);
+        screenUi.provideRenderPassDesc = true;
+        screenUi.rpDesc = makeColorRpDesc(finalView, rhi::LoadOp::Clear, rhi::StoreOp::Store, {128u, 128u});
+        screenUi.AddUsage(PassUsage::SampledTextureRead(blurYTex.value));
+        screenUi.AddUsage(PassUsage::ColorAttachmentClear(finalRt.value));
+        screenUi.AddUsage(PassUsage::BufferRead(idxBuf.value, rhi::PipelineStage::VertexInput,
+                                                rhi::AccessFlags::IndexBufferRead, 0u, 64u));
+        screenUi.userData = &uiDrawArgs;
+        screenUi.execFn = [](RenderContext& c, void* ud) noexcept -> Result<void> {
+            const auto* a = static_cast<const DrawArgs*>(ud);
+            Result<void> s = c.encoder->SetPipeline(a->pipe);
+            if (s.IsOk() && a->indexedCount > 0u) {
+                s = c.encoder->SetIndexBuffer(a->idxBuf, rhi::IndexFormat::Uint16, 0u);
+            }
+            for (u32 i = 0; s.IsOk() && i < a->drawCount; ++i) {
+                s = c.encoder->Draw(3u, 1u, 0u, 0u);
+            }
+            for (u32 i = 0; s.IsOk() && i < a->indexedCount; ++i) {
+                s = c.encoder->DrawIndexed(3u, 1u, 0u, 0, 0u);
+            }
+            return s;
+        };
+
+        // Pass 3: Overlay (merges into ScreenUI physical pass! 3 Draws)
+        FlexibleG08Pass overlay("Overlay", PassSlot::Overlay, PassFlags::HasSideEffect | PassFlags::AllowPassMerge);
+        overlay.provideRenderPassDesc = true;
+        overlay.rpDesc = makeColorRpDesc(finalView, rhi::LoadOp::Load, rhi::StoreOp::Store, {128u, 128u});
+        overlay.AddUsage(PassUsage::ColorAttachmentLoad(finalRt.value));
+        overlay.userData = &overlayDrawArgs;
+        overlay.execFn = screenUi.execFn;
+
+        RenderPipeline pipe;
+        NOVA_CHECK(context, pipe.Initialize(allocator.Context(), 16u, 64u).IsOk());
+        NOVA_CHECK(context, pipe.SeedExternalBufferRange(*device, idxBuf, 0u, 64u, true).IsOk());
+        NOVA_CHECK(context, pipe.RegisterPass(&blurX).IsOk());
+        NOVA_CHECK(context, pipe.RegisterPass(&blurY).IsOk());
+        NOVA_CHECK(context, pipe.RegisterPass(&screenUi).IsOk());
+        NOVA_CHECK(context, pipe.RegisterPass(&overlay).IsOk());
+
+        // Before first render, diagnostics are cleanly empty and not yet valid.
+        const RenderGraphExecutionDiagnostics preDiag = pipe.QueryExecutionDiagnostics();
+        NOVA_CHECK(context, !preDiag.valid && preDiag.passTimings.IsEmpty() && preDiag.deviceEpochRecoveryCount == 0u);
+
+        // Frame 0: BlurX + BlurY live concurrently at BlurY -> peakTransientAttachments=2, peakTransientBytes=20480.
+        //          ScreenUI + Overlay merge into physical pass 2 -> mergedPassCount=1, physicalPassCount=3.
+        StepClock clk{};
+        CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+        RenderContext ctx{};
+        ctx.device = device.Get();
+        ctx.encoder = &enc;
+        ctx.frameIndex = 0u;
+        ctx.enableDeadPassCulling = true;
+        ctx.enablePassMerging = true;
+        ctx.clockNowNs = stepClockFn;
+        ctx.clockUserData = &clk;
+
+        NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+        const RenderGraphExecutionDiagnostics d0 = pipe.QueryExecutionDiagnostics();
+        NOVA_CHECK(context, d0.valid && d0.activeDeviceEpoch == static_cast<rhi::u64>(device->GetEpoch()));
+        NOVA_CHECK(context, d0.transientPeak.livePassCount == 4u && d0.transientPeak.culledPassCount == 0u &&
+                                   d0.transientPeak.physicalPassCount == 3u && d0.transientPeak.mergedPassCount == 1u);
+        NOVA_CHECK(context, d0.transientPeak.peakTransientAttachments == 2u &&
+                                   d0.transientPeak.peakTransientBytes == (16384u + 4096u));
+        NOVA_CHECK(context, d0.transientPeak.compiledPlanEpoch == static_cast<rhi::u64>(device->GetEpoch()) &&
+                                   d0.transientPeak.recompileCount == 1u &&
+                                   d0.transientPeak.lastInvalidationReason == PlanInvalidationReason::InitialCompile);
+        // Cut reason histogram: FirstPass=1 (BlurX), SampledDependency=2 (BlurY, ScreenUI), None=1 (Overlay merged).
+        NOVA_CHECK(context, d0.transientPeak.cutReasonCounts[static_cast<u32>(PassMergeCutReason::FirstPass)] == 1u &&
+                                   d0.transientPeak.cutReasonCounts[static_cast<u32>(PassMergeCutReason::SampledDependency)] == 2u &&
+                                   d0.transientPeak.cutReasonCounts[static_cast<u32>(PassMergeCutReason::None)] == 1u);
+        u32 cutSum = 0u;
+        for (u32 i = 0; i < kPassMergeCutReasonCount; ++i) {
+            cutSum += d0.transientPeak.cutReasonCounts[i];
+        }
+        NOVA_CHECK(context, cutSum == d0.transientPeak.livePassCount);
+
+        NOVA_CHECK(context, d0.passTimings.Size() == 4u);
+        if (d0.passTimings.Size() == 4u) {
+            NOVA_CHECK(context, d0.passTimings[0].passIndex == 0u && d0.passTimings[0].slot == PassSlot::PostProcess &&
+                                       d0.passTimings[0].mergedPhysicalPassIndex == 0u && !d0.passTimings[0].culled &&
+                                       d0.passTimings[0].mergeCutReason == PassMergeCutReason::FirstPass &&
+                                       d0.passTimings[0].lastCpuDurationUs == 25u && d0.passTimings[0].drawItemCount == 0u);
+            NOVA_CHECK(context, d0.passTimings[1].passIndex == 1u &&
+                                       d0.passTimings[1].mergedPhysicalPassIndex == 1u && !d0.passTimings[1].culled &&
+                                       d0.passTimings[1].mergeCutReason == PassMergeCutReason::SampledDependency &&
+                                       d0.passTimings[1].lastCpuDurationUs == 25u && d0.passTimings[1].drawItemCount == 0u);
+            NOVA_CHECK(context, d0.passTimings[2].passIndex == 2u &&
+                                       d0.passTimings[2].slot == PassSlot::ScreenCanvasUI &&
+                                       d0.passTimings[2].mergedPhysicalPassIndex == 2u && !d0.passTimings[2].culled &&
+                                       d0.passTimings[2].mergeCutReason == PassMergeCutReason::SampledDependency &&
+                                       d0.passTimings[2].lastCpuDurationUs == 25u && d0.passTimings[2].drawItemCount == 3u);
+            NOVA_CHECK(context, d0.passTimings[3].passIndex == 3u && d0.passTimings[3].slot == PassSlot::Overlay &&
+                                       d0.passTimings[3].mergedPhysicalPassIndex == 2u && !d0.passTimings[3].culled &&
+                                       d0.passTimings[3].mergeCutReason == PassMergeCutReason::None &&
+                                       d0.passTimings[3].lastCpuDurationUs == 25u && d0.passTimings[3].drawItemCount == 3u);
+        }
+
+        // Frame 1: Steady-state cache hit -> ZERO heap allocations during Render() + QueryExecutionDiagnostics()!
+        NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+        ctx.frameIndex = 1u;
+        const uint64_t allocsBefore = allocator.TotalAllocations();
+        NOVA_CHECK(context, pipe.Render(ctx).IsOk() && pipe.LastPlanStats().cacheHit);
+        const RenderGraphExecutionDiagnostics d1 = pipe.QueryExecutionDiagnostics();
+        NOVA_CHECK(context, allocator.TotalAllocations() == allocsBefore);
+        NOVA_CHECK(context, d1.transientPeak.recompileCount == 1u &&
+                                   d1.transientPeak.lastInvalidationReason == PlanInvalidationReason::None &&
+                                   d1.transientPeak.peakTransientAttachments == 2u &&
+                                   d1.transientPeak.peakTransientBytes == (16384u + 4096u) &&
+                                   d1.passTimings.Size() == 4u && d1.passTimings[2].drawItemCount == 3u &&
+                                   d1.passTimings[3].drawItemCount == 3u);
+
+        // Frame 2: Disable pass merging -> cutReasonCounts[MergingDisabled] == 3, mergedPassCount == 0.
+        NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+        ctx.frameIndex = 2u;
+        ctx.enablePassMerging = false;
+        NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+        const RenderGraphExecutionDiagnostics d2 = pipe.QueryExecutionDiagnostics();
+        NOVA_CHECK(context, d2.transientPeak.physicalPassCount == 4u && d2.transientPeak.mergedPassCount == 0u &&
+                                   d2.transientPeak.cutReasonCounts[static_cast<u32>(PassMergeCutReason::FirstPass)] == 1u &&
+                                   d2.transientPeak.cutReasonCounts[static_cast<u32>(PassMergeCutReason::MergingDisabled)] == 3u);
+
+        // Frame 3: Non-monotonic clock (backward timestamp) clamps duration safely to 0 without underflow.
+        RewindClock rewindClk{};
+        NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+        ctx.frameIndex = 3u;
+        ctx.clockNowNs = rewindClockFn;
+        ctx.clockUserData = &rewindClk;
+        NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+        const RenderGraphExecutionDiagnostics dRewind = pipe.QueryExecutionDiagnostics();
+        NOVA_CHECK(context, dRewind.passTimings.Size() == 4u);
+        for (size_t i = 0; i < dRewind.passTimings.Size(); ++i) {
+            NOVA_CHECK(context, dRewind.passTimings[i].lastCpuDurationUs == 0u);
+        }
+        ctx.clockNowNs = stepClockFn;
+        ctx.clockUserData = &clk;
+
+        // Frame 4: ScreenUI stops sampling BlurY -> BlurX & BlurY culled -> transient peaks drop to 0!
+        screenUi.ClearUsages();
+        screenUi.AddUsage(PassUsage::ColorAttachmentClear(finalRt.value));
+        screenUi.AddUsage(PassUsage::BufferRead(idxBuf.value, rhi::PipelineStage::VertexInput,
+                                                rhi::AccessFlags::IndexBufferRead, 0u, 64u));
+        NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+        ctx.frameIndex = 4u;
+        ctx.enablePassMerging = true;
+        NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+        const RenderGraphExecutionDiagnostics d3 = pipe.QueryExecutionDiagnostics();
+        NOVA_CHECK(context, d3.transientPeak.livePassCount == 2u && d3.transientPeak.culledPassCount == 2u &&
+                                   d3.transientPeak.physicalPassCount == 1u && d3.transientPeak.mergedPassCount == 1u &&
+                                   d3.transientPeak.peakTransientAttachments == 0u &&
+                                   d3.transientPeak.peakTransientBytes == 0u);
+        if (d3.passTimings.Size() == 4u) {
+            NOVA_CHECK(context, d3.passTimings[0].culled &&
+                                       d3.passTimings[0].mergedPhysicalPassIndex == rhi::kInvalidIndex32 &&
+                                       d3.passTimings[0].drawItemCount == 0u && d3.passTimings[0].lastCpuDurationUs == 0u);
+            NOVA_CHECK(context, d3.passTimings[1].culled &&
+                                       d3.passTimings[1].mergedPhysicalPassIndex == rhi::kInvalidIndex32 &&
+                                       d3.passTimings[1].drawItemCount == 0u && d3.passTimings[1].lastCpuDurationUs == 0u);
+            NOVA_CHECK(context, !d3.passTimings[2].culled && d3.passTimings[2].mergedPhysicalPassIndex == 0u &&
+                                       d3.passTimings[2].mergeCutReason == PassMergeCutReason::FirstPass &&
+                                       d3.passTimings[2].drawItemCount == 3u);
+            NOVA_CHECK(context, !d3.passTimings[3].culled && d3.passTimings[3].mergedPhysicalPassIndex == 0u &&
+                                       d3.passTimings[3].mergeCutReason == PassMergeCutReason::None &&
+                                       d3.passTimings[3].drawItemCount == 3u);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void C0907DeviceEpochResetRecoveryAndZeroLeakLoop(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // Uninitialized pipeline rejects RecoverFromDeviceEpochReset.
+        RenderPipeline uninitPipe;
+        NOVA_CHECK(context, uninitPipe.RecoverFromDeviceEpochReset(1u).Code() == ErrorCode::InvalidState);
+
+        RenderPipeline pipe;
+        NOVA_CHECK(context, pipe.Initialize(allocator.Context(), 16u, 64u).IsOk());
+        NOVA_CHECK(context, pipe.RecoverFromDeviceEpochReset(0u).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, pipe.DeviceEpochRecoveryCount() == 0u);
+
+        FlexibleG08Pass transientPass("TransientPass", PassSlot::PreWorld2D,
+                                      PassFlags::AllowCulling | PassFlags::AllowPassMerge);
+        transientPass.provideRenderPassDesc = true;
+        FlexibleG08Pass finalPass("FinalPass", PassSlot::ScreenCanvasUI,
+                                  PassFlags::HasSideEffect | PassFlags::AllowPassMerge);
+        finalPass.provideRenderPassDesc = true;
+        NOVA_CHECK(context, pipe.RegisterPass(&transientPass).IsOk());
+        NOVA_CHECK(context, pipe.RegisterPass(&finalPass).IsOk());
+
+        auto configureForDevice = [&](rhi::IDevice& dev, rhi::TextureHandle& outTrans,
+                                      rhi::TextureViewHandle& outTransView, rhi::TextureHandle& outFinal,
+                                      rhi::TextureViewHandle& outFinalView) -> bool {
+            if (!MakeSimpleTarget(dev, 64, 64, outTrans, outTransView) ||
+                !MakeSimpleTarget(dev, 64, 64, outFinal, outFinalView)) {
+                return false;
+            }
+            transientPass.ClearUsages();
+            transientPass.AddUsage(PassUsage::TransientColorAttachmentClear(outTrans.value));
+            transientPass.rpDesc = RenderPassAttachmentDesc{};
+            transientPass.rpDesc.colorAttachmentCount = 1u;
+            transientPass.rpDesc.colorAttachments[0].view = outTransView;
+            transientPass.rpDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            transientPass.rpDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            transientPass.rpDesc.surfaceExtent = rhi::Extent2D{64u, 64u};
+            transientPass.rpDesc.renderArea = rhi::Rect2D{0, 0, 64u, 64u};
+
+            finalPass.ClearUsages();
+            finalPass.AddUsage(PassUsage::SampledTextureRead(outTrans.value));
+            finalPass.AddUsage(PassUsage::ColorAttachmentClear(outFinal.value));
+            finalPass.rpDesc = RenderPassAttachmentDesc{};
+            finalPass.rpDesc.colorAttachmentCount = 1u;
+            finalPass.rpDesc.colorAttachments[0].view = outFinalView;
+            finalPass.rpDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            finalPass.rpDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            finalPass.rpDesc.surfaceExtent = rhi::Extent2D{64u, 64u};
+            finalPass.rpDesc.renderArea = rhi::Rect2D{0, 0, 64u, 64u};
+            return true;
+        };
+
+        // Run 5 full device-epoch loss + reset + recompile + cache-hit cycles.
+        constexpr u32 kCycles = 5u;
+        rhi::u64 prevEpoch = 0u;
+        for (u32 cycle = 0; cycle < kCycles; ++cycle) {
+            auto created = MakeDevice(allocator.Context());
+            NOVA_CHECK(context, created.IsOk());
+            if (created.IsErr()) return;
+            Unique<rhi::NullDevice> device = std::move(created.Value());
+            const rhi::u64 epoch = static_cast<rhi::u64>(device->GetEpoch());
+            NOVA_CHECK(context, epoch > prevEpoch);
+            prevEpoch = epoch;
+
+            if (cycle > 0u) {
+                NOVA_CHECK(context, pipe.RecoverFromDeviceEpochReset(epoch).IsOk());
+                NOVA_CHECK(context, pipe.DeviceEpochRecoveryCount() == static_cast<rhi::u64>(cycle));
+                // Stale tracker resources, transient lifetimes, and pending submissions must be released cleanly.
+                NOVA_CHECK(context, !pipe.HasPendingSubmission() && pipe.StateTracker().BufferCount() == 0u &&
+                                           pipe.StateTracker().TextureCount() == 0u &&
+                                           pipe.CompiledLifetimes().IsEmpty() &&
+                                           pipe.CompiledPhysicalPasses().IsEmpty());
+                const RenderGraphExecutionDiagnostics resetDiag = pipe.QueryExecutionDiagnostics();
+                NOVA_CHECK(context, resetDiag.valid && resetDiag.passTimings.IsEmpty() &&
+                                           resetDiag.activeDeviceEpoch == epoch &&
+                                           resetDiag.deviceEpochRecoveryCount == static_cast<rhi::u64>(cycle) &&
+                                           resetDiag.transientPeak.compiledPlanEpoch == epoch &&
+                                           resetDiag.transientPeak.peakTransientAttachments == 0u &&
+                                           resetDiag.transientPeak.peakTransientBytes == 0u &&
+                                           resetDiag.transientPeak.lastInvalidationReason ==
+                                                   PlanInvalidationReason::DeviceEpochChanged);
+                // Rendering before updating stale old-epoch pass handles fails with CrossContext and leaves
+                // passTimings empty while preserving DeviceEpochChanged pending recovery state.
+                CommandEncoder staleEnc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+                RenderContext staleCtx{};
+                staleCtx.device = device.Get();
+                staleCtx.encoder = &staleEnc;
+                NOVA_CHECK(context, pipe.Render(staleCtx).Code() == ErrorCode::CrossContext);
+                NOVA_CHECK(context, pipe.QueryExecutionDiagnostics().passTimings.IsEmpty());
+            }
+
+            rhi::TextureHandle transTex{};
+            rhi::TextureViewHandle transView{};
+            rhi::TextureHandle finalTex{};
+            rhi::TextureViewHandle finalView{};
+            NOVA_CHECK(context, configureForDevice(*device, transTex, transView, finalTex, finalView));
+
+            // Frame A on this epoch: deterministic recompile (InitialCompile on cycle 0, DeviceEpochChanged on cycles 1..4).
+            CommandEncoder encA = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &encA;
+            ctx.frameIndex = cycle * 10u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            const PlanInvalidationReason expectedReason =
+                    cycle == 0u ? PlanInvalidationReason::InitialCompile : PlanInvalidationReason::DeviceEpochChanged;
+            NOVA_CHECK(context, !pipe.LastPlanStats().cacheHit &&
+                                       pipe.LastPlanStats().invalidationReasons == expectedReason &&
+                                       pipe.LastPlanStats().recompileCount == static_cast<rhi::u64>(cycle + 1u));
+            const RenderGraphExecutionDiagnostics diagA = pipe.QueryExecutionDiagnostics();
+            NOVA_CHECK(context, diagA.valid && diagA.activeDeviceEpoch == epoch &&
+                                       diagA.transientPeak.compiledPlanEpoch == epoch &&
+                                       diagA.transientPeak.recompileCount == static_cast<rhi::u64>(cycle + 1u) &&
+                                       diagA.transientPeak.lastInvalidationReason == expectedReason &&
+                                       diagA.transientPeak.peakTransientAttachments == 1u &&
+                                       diagA.transientPeak.peakTransientBytes == 16384u);
+            // Tracker only holds the 2 live textures of this epoch (never accumulates stale old-epoch handles!).
+            NOVA_CHECK(context, pipe.StateTracker().TextureCount() == 2u);
+
+            Result<rhi::CommandBuffer> cbA = encA.Finish();
+            NOVA_CHECK(context, cbA.IsOk() && device->Submit(cbA.Value()).IsOk());
+
+            // Frame B on same epoch: steady-state cache hit with 0 heap allocations.
+            CommandEncoder encB = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            ctx.encoder = &encB;
+            ctx.frameIndex = cycle * 10u + 1u;
+            ctx.deferStateCommit = true; // Leave deferred submission pending before simulated device loss!
+            const uint64_t allocsBefore = allocator.TotalAllocations();
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && pipe.LastPlanStats().cacheHit);
+            NOVA_CHECK(context, allocator.TotalAllocations() == allocsBefore && pipe.HasPendingSubmission());
+
+            // Simulate device loss mid-frame (pending deferred submission gets aborted cleanly by next recovery).
+            device->SimulateDeviceLost(ErrorCode::DeviceLost);
+            NOVA_CHECK(context, pipe.Render(ctx).Code() == ErrorCode::InvalidState); // pending submission still blocks
+        }
+
+        // Back-to-back double recovery cleanly aborts pending submission and increments recovery count twice.
+        NOVA_CHECK(context, pipe.RecoverFromDeviceEpochReset(prevEpoch + 1u).IsOk());
+        NOVA_CHECK(context, pipe.RecoverFromDeviceEpochReset(prevEpoch + 2u).IsOk());
+        NOVA_CHECK(context, pipe.DeviceEpochRecoveryCount() == static_cast<rhi::u64>(kCycles + 1u) &&
+                                   !pipe.HasPendingSubmission() && pipe.StateTracker().TextureCount() == 0u &&
+                                   pipe.QueryExecutionDiagnostics().activeDeviceEpoch == prevEpoch + 2u);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
 } // namespace
@@ -3523,6 +3951,10 @@ int main() {
             G0804DiagnosticEdgesCacheHitDirectFbo0AndPool);
     RunCase(context, "C09-05 multi-viewport safe-area and scissor clamping without OOB UB",
             C0905MultiViewportSafeAreaAndScissorClamping);
+    RunCase(context, "C09-06 execution diagnostics pass merge/cut, draw counts, timing and transient peak",
+            C0906ExecutionDiagnosticsPassMergeCutAndTransientPeak);
+    RunCase(context, "C09-07 repeated device-epoch reset recovery with zero leaks and clean recompile",
+            C0907DeviceEpochResetRecoveryAndZeroLeakLoop);
     printf("NOVA_RENDER_CORE_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases),
            static_cast<unsigned long long>(context.checks),

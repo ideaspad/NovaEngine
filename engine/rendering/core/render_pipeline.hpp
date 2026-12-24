@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include "binding/binding.hpp"
 #include "commands/command_encoder.hpp"
 #include "core/pipeline_cache.hpp"
@@ -440,6 +442,53 @@ struct FramePlanStats {
     rhi::SubmissionToken lastSubmittedToken{};
 };
 
+inline constexpr u32 kPassMergeCutReasonCount = 16u;
+static_assert(static_cast<u32>(PassMergeCutReason::PartialViewportClear) + 1u == kPassMergeCutReasonCount,
+              "kPassMergeCutReasonCount must match PassMergeCutReason enumerator count");
+
+// Per-logical-pass execution diagnostic entry populated during compile/execute
+// with zero per-frame heap allocations.
+struct RenderGraphPassTimingEntry {
+    u32 passIndex = 0;
+    PassSlot slot = PassSlot::PreWorld2D;
+    u32 mergedPhysicalPassIndex = rhi::kInvalidIndex32;
+    bool culled = false;
+    PassMergeCutReason mergeCutReason = PassMergeCutReason::None;
+    rhi::u64 lastCpuDurationUs = 0;
+    u32 drawItemCount = 0;
+};
+static_assert(std::is_trivially_copyable_v<RenderGraphPassTimingEntry> &&
+                      std::is_standard_layout_v<RenderGraphPassTimingEntry>,
+              "RenderGraphPassTimingEntry must remain trivially copyable and standard layout");
+
+// Frame-level transient attachment peak & merge/cut breakdown report.
+struct RenderGraphTransientPeakReport {
+    u32 livePassCount = 0;
+    u32 culledPassCount = 0;
+    u32 physicalPassCount = 0;
+    u32 mergedPassCount = 0;
+    u32 peakTransientAttachments = 0;
+    rhi::u64 peakTransientBytes = 0;
+    rhi::u64 compiledPlanEpoch = 0;
+    rhi::u64 recompileCount = 0;
+    PlanInvalidationReason lastInvalidationReason = PlanInvalidationReason::None;
+    u32 cutReasonCounts[kPassMergeCutReasonCount]{};
+};
+static_assert(std::is_trivially_copyable_v<RenderGraphTransientPeakReport> &&
+                      std::is_standard_layout_v<RenderGraphTransientPeakReport>,
+              "RenderGraphTransientPeakReport must remain trivially copyable and standard layout");
+
+// Zero-STL deterministic execution diagnostic snapshot returned by QueryExecutionDiagnostics().
+struct RenderGraphExecutionDiagnostics {
+    Span<const RenderGraphPassTimingEntry> passTimings{};
+    RenderGraphTransientPeakReport transientPeak{};
+    rhi::u64 deviceEpochRecoveryCount = 0;
+    rhi::u64 activeDeviceEpoch = 0;
+    bool valid = false;
+};
+static_assert(std::is_standard_layout_v<RenderGraphExecutionDiagnostics>,
+              "RenderGraphExecutionDiagnostics must remain standard layout");
+
 struct RenderFailureInfo {
     ErrorCode code = ErrorCode::Ok;
     u32 passOrdinal = 0;
@@ -509,6 +558,16 @@ public:
     // Generates full RAW/WAR/WAW diagnostic edges on demand for the last compiled frame plan.
     [[nodiscard]] Result<void> BuildDiagnosticEdges() noexcept;
     void InvalidatePlanCache() noexcept;
+
+    // Invalidates cached compiled plans (PlanInvalidationReason::DeviceEpochChanged),
+    // releases stale transient attachment & tracker refs cleanly (0 leaks), increments
+    // the recovery counter, and guarantees deterministic recompile on the next frame.
+    [[nodiscard]] Result<void> RecoverFromDeviceEpochReset(u64 newDeviceEpoch) noexcept;
+
+    // Returns deterministic execution diagnostic snapshot populated during compile/execute
+    // with zero per-frame heap allocations.
+    [[nodiscard]] RenderGraphExecutionDiagnostics QueryExecutionDiagnostics() const noexcept;
+    [[nodiscard]] rhi::u64 DeviceEpochRecoveryCount() const noexcept { return m_deviceEpochRecoveryCount; }
 
     // Seed real externally-written byte/region coverage into the internal tracker
     // (auto-registers the handle from device descriptors when not yet tracked).
@@ -604,6 +663,10 @@ private:
         u32 height = 0;
         rhi::Extent2D targetExtent{0, 0};
         u32 scaleBits = 0;
+        u32 safeLeftBits = 0;
+        u32 safeTopBits = 0;
+        u32 safeRightBits = 0;
+        u32 safeBottomBits = 0;
         bool enabled = true;
 
         [[nodiscard]] bool operator==(const ViewportSnapshot& other) const noexcept {
@@ -611,6 +674,8 @@ private:
                    x == other.x && y == other.y && width == other.width && height == other.height &&
                    targetExtent.width == other.targetExtent.width &&
                    targetExtent.height == other.targetExtent.height && scaleBits == other.scaleBits &&
+                   safeLeftBits == other.safeLeftBits && safeTopBits == other.safeTopBits &&
+                   safeRightBits == other.safeRightBits && safeBottomBits == other.safeBottomBits &&
                    enabled == other.enabled;
         }
         [[nodiscard]] bool operator!=(const ViewportSnapshot& other) const noexcept { return !(*this == other); }
@@ -636,7 +701,9 @@ private:
     [[nodiscard]] Result<void> CompileCullingAndLifetimes(const RenderContext& context,
                                                           u32& outLivePassCount, u32& outCulledPassCount,
                                                           u32& outSkippedUploadCount,
-                                                          rhi::u64& outOffscreenPeakBytes) noexcept;
+                                                          rhi::u64& outOffscreenPeakBytes,
+                                                          u32& outPeakTransientAttachments,
+                                                          rhi::u64& outPeakTransientBytes) noexcept;
     [[nodiscard]] Result<void> MaterializeDiagnosticEdges(const rhi::detail::PodVec<CompiledPassInfo>& passes,
                                                           const rhi::detail::PodVec<FrozenUseEntry>& uses,
                                                           rhi::detail::PodVec<PassDependencyEdge>& outEdges) noexcept;
@@ -663,6 +730,7 @@ private:
                                                          size_t usageStart, size_t streamByteStart,
                                                          bool graphOwnedRenderPass,
                                                          ActiveBindGroupState& activeBindGroups,
+                                                         u32& outDrawItemCount,
                                                          rhi::ResourceKind& outFailedKind,
                                                          rhi::u64& outFailedHandle) const noexcept;
     [[nodiscard]] bool EnsureResourceRegistered(const RenderContext& context, rhi::ResourceStateTracker& tracker,
@@ -694,6 +762,7 @@ private:
     rhi::detail::PodVec<rhi::PlannedSegmentDesc> m_scratchPreflightSegments;
     rhi::detail::PodVec<rhi::PlannedUploadDesc> m_scratchPreflightUploads;
     rhi::detail::PodVec<ResourceVersionEntry> m_committedVersions;
+    rhi::detail::PodVec<RenderGraphPassTimingEntry> m_passTimings;
 
     // Cached structural plan (pass order, frozen declarations, culling, lifetimes, optional edges).
     rhi::detail::PodVec<CompiledPassInfo> m_cachedPasses;
@@ -710,6 +779,8 @@ private:
     rhi::u32 m_cachedResourceVersionHint = 0;
     rhi::u64 m_cachedRegistrationRevision = 0;
     rhi::u64 m_cachedOffscreenPeakBytes = 0;
+    u32 m_cachedPeakTransientAttachments = 0;
+    rhi::u64 m_cachedPeakTransientBytes = 0;
     u32 m_cachedLivePassCount = 0;
     u32 m_cachedCulledPassCount = 0;
     u32 m_cachedSkippedUploadCount = 0;
@@ -726,6 +797,7 @@ private:
     bool m_hasValidCachedPlan = false;
     bool m_diagnosticEdgesValid = false;
     bool m_lastCompileFailed = false;
+    bool m_pendingDeviceEpochReset = false;
 
     rhi::u64 m_registrationRevision = 0;
     rhi::u32 m_renderCount = 0;
@@ -735,6 +807,8 @@ private:
     rhi::u64 m_cacheHitCount = 0;
     rhi::u64 m_cacheMissCount = 0;
     rhi::u64 m_recompileCount = 0;
+    rhi::u64 m_deviceEpochRecoveryCount = 0;
+    rhi::u64 m_activeDeviceEpoch = 0;
 
     bool m_hasPendingSubmission = false;
     rhi::ResourceStateTracker* m_pendingTracker = nullptr;
@@ -742,9 +816,10 @@ private:
     StringView m_lastFailedPassName{};
     RenderFailureInfo m_lastFailure{};
     FramePlanStats m_lastPlanStats{};
+    RenderGraphTransientPeakReport m_lastTransientPeakReport{};
     OutputTargetDecision m_lastOutputDecision{};
+    bool m_hasExecutionDiagnostics = false;
     bool m_initialized = false;
 };
 
 } // namespace nova::render
-

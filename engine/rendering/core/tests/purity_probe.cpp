@@ -62,5 +62,30 @@ int main() {
         staticScissor.Value().width != 592 || staticScissor.Value().height != 288) {
         return 9;
     }
+
+    // Verify zero-STL execution diagnostics & device-epoch reset recovery APIs.
+    nova::HeapAllocator allocator;
+    {
+        nova::render::RenderPipeline pipeline;
+        if (pipeline.Initialize(allocator.Context(), 8, 16).IsErr()) {
+            return 10;
+        }
+        if (pipeline.RecoverFromDeviceEpochReset(0u).Code() != nova::ErrorCode::InvalidArgument) {
+            return 11;
+        }
+        if (pipeline.RecoverFromDeviceEpochReset(2u).IsErr()) {
+            return 12;
+        }
+        const nova::render::RenderGraphExecutionDiagnostics diag = pipeline.QueryExecutionDiagnostics();
+        if (!diag.valid || diag.deviceEpochRecoveryCount != 1u || diag.activeDeviceEpoch != 2u ||
+            diag.transientPeak.compiledPlanEpoch != 2u ||
+            diag.transientPeak.lastInvalidationReason != nova::render::PlanInvalidationReason::DeviceEpochChanged ||
+            !diag.passTimings.IsEmpty()) {
+            return 13;
+        }
+    }
+    if (allocator.ActiveCount() != 0u || allocator.ActiveBytes() != 0u) {
+        return 14;
+    }
     return 0;
 }
