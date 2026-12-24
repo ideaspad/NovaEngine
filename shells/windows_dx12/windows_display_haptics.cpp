@@ -36,17 +36,36 @@ void Win32XInputHapticsSink::SetBackendForTest(Win32XInputSetStateFn fn) noexcep
     m_setState = fn;
 }
 
+void Win32XInputHapticsSink::MuteAllSlotsNow(bool forceAllSlots) noexcept {
+    for (uint32_t slot = 0u; slot < pal::kMaxGamepadSlots; ++slot) {
+        const bool active =
+            m_lastApplied[slot].leftMotorSpeed != 0u || m_lastApplied[slot].rightMotorSpeed != 0u;
+        if (!forceAllSlots && !active) {
+            continue;
+        }
+        Win32XInputVibration zero{};
+        m_lastApplied[slot] = zero;
+        ++m_applyCount;
+        ++m_zeroWriteCount;
+        if (m_setState != nullptr) {
+            m_lastError[slot] = m_setState(slot, &zero);
+        } else {
+            m_lastError[slot] = kWin32ErrorSuccess;
+        }
+    }
+}
+
 void Win32XInputHapticsSink::Shutdown() noexcept {
     if (m_setState != nullptr) {
+        MuteAllSlotsNow(false);
+    } else {
         for (uint32_t slot = 0u; slot < pal::kMaxGamepadSlots; ++slot) {
-            if (m_lastApplied[slot].leftMotorSpeed != 0u || m_lastApplied[slot].rightMotorSpeed != 0u) {
-                Win32XInputVibration zero{};
-                (void)m_setState(slot, &zero);
-                m_lastApplied[slot] = zero;
-                ++m_applyCount;
-                ++m_zeroWriteCount;
-            }
+            m_lastApplied[slot] = {};
         }
+    }
+    for (uint32_t slot = 0u; slot < pal::kMaxGamepadSlots; ++slot) {
+        m_slotDisconnected[slot] = false;
+        m_disconnectedGeneration[slot] = 0u;
     }
     m_setState = nullptr;
     if (m_module != nullptr) {
@@ -78,6 +97,7 @@ void Win32XInputHapticsSink::ApplyMotorState(uint32_t slotIndex, uint64_t device
     m_lastError[slotIndex] = err;
     if (err == kWin32ErrorDeviceNotConnected) {
         m_slotDisconnected[slotIndex] = true;
+        m_disconnectedGeneration[slotIndex] = deviceGeneration;
         ++m_disconnectErrorCount;
     }
 }

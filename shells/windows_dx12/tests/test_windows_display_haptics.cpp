@@ -1,12 +1,19 @@
-// Wave 12 MSVC tests for Windows DX12 PAL DisplayMetricsTransaction (DPI/Safe-Area)
-// and Auto-Mute Haptics integration (strictly zero-STL per ADR-0012):
+// Wave 12+ MSVC tests for Windows DX12 PAL DisplayMetricsTransaction (DPI/Safe-Area),
+// Auto-Mute Haptics integration, and Runtime2DApp adapter hardening (strictly zero-STL per ADR-0012):
 //   1. DPI change transaction staging, coalescing, atomic commit, and explicit rollback
 //   2. Invalid DPI / viewport / safe-area fail-closed rejection preserving committed state
 //   3. Atomic commit & rollback integration with Runtime2DApp surface/camera queries + WindowsColdStartState
 //   4. Haptics pulse clamping, invalid/stale-generation fail-closed rejection, and deterministic dt expiry
 //   5. Automatic haptics mute & zero-motor sink writes on WM_KILLFOCUS, WM_ACTIVATE(WA_INACTIVE),
 //      minimized/occluded, gamepad disconnect (explicit + XInput ERROR_DEVICE_NOT_CONNECTED), and shutdown
-//   6. Zero heap/GPU resource leaks.
+//   6. Logical-vs-physical DPI conversion parity and rejection of NaN/Inf/zero/extreme scale, overflow,
+//      out-of-range orientation (B6a), and float-precision safe-viewport collapse (B6b)
+//   7. BindRuntime2DApp / SyncCommittedDisplayMetricsToSurface / WM_DPICHANGED + invalid resize rollback +
+//      WM_DISPLAYCHANGE / WM_SIZE recovery (resolving CORE-09 B5 split-brain)
+//   8. Stale-generation controller reconnect rejection across bridge & bound Runtime2DApp + XInput disconnect
+//      generation reconciliation without spurious drop of reconnected controller
+//   9. Rapid focus-flicker, WM_ACTIVATEAPP, WM_SIZE(SIZE_MINIMIZED), and destructor guaranteed XInput zero-mute
+//  10. Zero heap/GPU resource leaks.
 
 #include "../windows_display_haptics.hpp"
 #include "../windows_manifest_wiring.hpp"
@@ -74,6 +81,7 @@ public:
 
 struct FakeXInputState {
     uint32_t calls = 0u;
+    uint32_t zeroCalls = 0u;
     uint32_t returnCode = kWin32ErrorSuccess;
     uint32_t lastSlot = 0u;
     Win32XInputVibration lastVibration{};
@@ -87,6 +95,9 @@ uint32_t __stdcall FakeXInputSetState(uint32_t userIndex, Win32XInputVibration* 
     g_fakeXInput.lastSlot = userIndex;
     if (vibration != nullptr) {
         g_fakeXInput.lastVibration = *vibration;
+        if (vibration->leftMotorSpeed == 0u && vibration->rightMotorSpeed == 0u) {
+            ++g_fakeXInput.zeroCalls;
+        }
         if (userIndex < kMaxGamepadSlots) {
             g_fakeXInput.slotVibrations[userIndex] = *vibration;
         }
@@ -111,6 +122,45 @@ struct DummyScript final : IScriptHost2D {
     Result<void> ResetWorld(IScriptWorldContext&) noexcept override { return {}; }
     Result<void> StepWorld(IScriptWorldContext&) noexcept override { return {}; }
 };
+
+[[nodiscard]] bool InitTestRuntimeApp(AllocatorContext allocator, Unique<rhi::NullDevice>& outGpu,
+                                      Runtime2DApp& app, DummyScript& script,
+                                      WindowsColdStartState& cold) noexcept {
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    auto gpu = rhi::NullDevice::Create(allocator, desc);
+    CHECK(gpu);
+    outGpu = static_cast<Unique<rhi::NullDevice>&&>(gpu.Value());
+
+    auto config = MakeUnique<ProjectConfig>(allocator);
+    CHECK(config);
+    config->allocator = allocator;
+    config->device = outGpu.Get();
+    config->scriptHost = &script;
+    config->gameId = "win32_display_haptics";
+    config->initialSceneName = "arena";
+    config->initialLocale = "en-US";
+    config->width = 1280u;
+    config->height = 720u;
+    config->dpr = 1.0f;
+    config->enableUi = false;
+    config->headless = false;
+    config->workerThreadCount = 0u;
+    config->simulationMode = SimulationMode::ScriptDriven;
+    config->simulationModeExplicit = true;
+    config->driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+    config->inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+
+    GamePackage package{};
+    package.ready = [](Runtime2DApp& live) noexcept { return live.IsInitialized(); };
+    package.error = []() noexcept { return Error{ErrorCode::InvalidState, "Test", "ready failed"}; };
+
+    const auto startup = InitializeWindowsPackage(
+        app, *config, package, cold,
+        [](Runtime2DApp& live) noexcept -> Result<void> { return live.SetPresentationVfxBackend({}); });
+    CHECK(startup.exitCode == 0);
+    return true;
+}
 
 bool TestDisplayMetricsCommitCoalesceRollback() noexcept {
     WindowsDisplayHapticsBridge bridge{};
@@ -232,41 +282,12 @@ bool TestDisplayMetricsInvalidFailClosed() noexcept {
 }
 
 bool TestRuntime2DAtomicCommitAndColdStartDiagnostics(AllocatorContext allocator) noexcept {
-    rhi::DeviceDesc desc{};
-    desc.backend = rhi::BackendType::Null;
-    auto gpu = rhi::NullDevice::Create(allocator, desc);
-    CHECK(gpu);
-
-    auto config = MakeUnique<ProjectConfig>(allocator);
+    Unique<rhi::NullDevice> gpu;
     auto cold = MakeUnique<WindowsColdStartState>(allocator);
-    CHECK(config && cold);
-
+    CHECK(cold);
     DummyScript script{};
     Runtime2DApp app;
-    config->allocator = allocator;
-    config->device = gpu.Value().Get();
-    config->scriptHost = &script;
-    config->gameId = "win32_display_haptics";
-    config->initialSceneName = "arena";
-    config->initialLocale = "en-US";
-    config->width = 1280u;
-    config->height = 720u;
-    config->dpr = 1.0f;
-    config->enableUi = false;
-    config->headless = false;
-    config->workerThreadCount = 0u;
-    config->simulationMode = SimulationMode::ScriptDriven;
-    config->simulationModeExplicit = true;
-    config->driverPolicy = DriverSelectionPolicy::ExplicitRequired;
-    config->inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
-
-    GamePackage package{};
-    package.ready = [](Runtime2DApp& live) noexcept { return live.IsInitialized(); };
-    package.error = []() noexcept { return Error{ErrorCode::InvalidState, "Test", "ready failed"}; };
-
-    const auto startup = InitializeWindowsPackage(app, *config, package, *cold,
-        [](Runtime2DApp& live) noexcept -> Result<void> { return live.SetPresentationVfxBackend({}); });
-    CHECK(startup.exitCode == 0);
+    CHECK(InitTestRuntimeApp(allocator, gpu, app, script, *cold));
 
     MockHapticsSink sink{};
     WindowsDisplayHapticsBridge bridge(&sink);
@@ -343,7 +364,7 @@ bool TestRuntime2DAtomicCommitAndColdStartDiagnostics(AllocatorContext allocator
 
     bridge.Shutdown();
     app.Shutdown();
-    CHECK(gpu.Value()->WaitIdle() && !gpu.Value()->Stats().liveResources);
+    CHECK(gpu->WaitIdle() && !gpu->Stats().liveResources);
     return true;
 }
 
@@ -458,8 +479,6 @@ bool TestHapticsAutoMuteLifecycleAndShutdown() noexcept {
     CHECK(!bridge.RequestPulse({0u, 0.5f, 0.5f, 250u, g0.Value()}));
 
     bridge.OnWin32Activate(kWin32ActivateActive, false);
-    // Still minimized/occluded? Note: OnWin32Activate(active, minimized=false) clears minimized;
-    // explicitly test OnOccluded(true) independently below.
     CHECK(!bridge.IsHapticsMuted());
 
     // 3. WM_ACTIVATE(WA_INACTIVE) alone auto-mutes active rumble.
@@ -529,6 +548,405 @@ bool TestHapticsAutoMuteLifecycleAndShutdown() noexcept {
     return true;
 }
 
+bool TestLogicalPhysicalDpiParityAndExtremeRejections() noexcept {
+    struct ParityCase {
+        uint32_t dpi;
+        uint32_t logicalW;
+        uint32_t logicalH;
+        uint32_t physicalW;
+        uint32_t physicalH;
+    };
+    const ParityCase cases[] = {
+        {96u, 1280u, 720u, 1280u, 720u},
+        {120u, 1280u, 720u, 1600u, 900u},
+        {144u, 1280u, 720u, 1920u, 1080u},
+        {168u, 1280u, 720u, 2240u, 1260u},
+        {192u, 1280u, 720u, 2560u, 1440u},
+        {240u, 1280u, 720u, 3200u, 1800u},
+        {288u, 1280u, 720u, 3840u, 2160u},
+        {384u, 960u, 540u, 3840u, 2160u},
+    };
+    for (const ParityCase& c : cases) {
+        const auto scale = ConvertWin32DpiToScale(c.dpi, c.dpi);
+        CHECK(scale);
+        const auto logFromPhys = ConvertWin32PhysicalToLogicalExtent(c.physicalW, c.physicalH, scale.Value());
+        CHECK(logFromPhys && logFromPhys.Value().width == c.logicalW && logFromPhys.Value().height == c.logicalH);
+        const auto physFromLog = ConvertWin32LogicalToPhysicalExtent(c.logicalW, c.logicalH, scale.Value());
+        CHECK(physFromLog && physFromLog.Value().width == c.physicalW && physFromLog.Value().height == c.physicalH);
+
+        const DisplaySafeAreaInsets logicalSafe{24.0f, 16.0f, 12.0f, 12.0f};
+        const auto fromPhys = BuildWin32DisplayMetricsSnapshot(
+            c.physicalW, c.physicalH, scale.Value(), logicalSafe, 7u, DisplayOrientation::LandscapeLeft);
+        const auto fromLog = BuildWin32DisplayMetricsFromLogical(
+            c.logicalW, c.logicalH, scale.Value(), logicalSafe, 7u, DisplayOrientation::LandscapeLeft);
+        CHECK(fromPhys && fromLog);
+        CHECK(fromPhys.Value() == fromLog.Value());
+    }
+
+    // Physical safe-area to logical safe-area conversion parity & rejection.
+    const auto convertedSafe = ConvertWin32PhysicalSafeAreaToLogical({36.0f, 24.0f, 18.0f, 18.0f}, 1.5f);
+    CHECK(convertedSafe);
+    CHECK(ApproxEq(convertedSafe.Value().top, 24.0f) && ApproxEq(convertedSafe.Value().bottom, 16.0f));
+    CHECK(ApproxEq(convertedSafe.Value().left, 12.0f) && ApproxEq(convertedSafe.Value().right, 12.0f));
+    CHECK(!ConvertWin32PhysicalSafeAreaToLogical({-1.0f, 0.0f, 0.0f, 0.0f}, 1.5f));
+    CHECK(!ConvertWin32PhysicalSafeAreaToLogical({NAN, 0.0f, 0.0f, 0.0f}, 1.5f));
+    CHECK(!ConvertWin32PhysicalSafeAreaToLogical({0.0f, INFINITY, 0.0f, 0.0f}, 1.5f));
+    CHECK(!ConvertWin32PhysicalSafeAreaToLogical({12.0f, 0.0f, 0.0f, 0.0f}, 0.0f));
+
+    // Extreme / anisotropic / out-of-range DPI & scale rejections.
+    CHECK(!ConvertWin32DpiToScale(0u, 96u));
+    CHECK(!ConvertWin32DpiToScale(96u, 0u));
+    CHECK(!ConvertWin32DpiToScale(96u, 144u));   // Anisotropic X/Y mismatch
+    CHECK(!ConvertWin32DpiToScale(12u, 12u));    // Below kWin32MinDpi
+    CHECK(!ConvertWin32DpiToScale(2048u, 2048u));// Above kWin32MaxDpi
+
+    const float badScales[] = {
+        0.0f, -0.0f, -1.0f, NAN, INFINITY, -INFINITY, 0.1f, 1e-20f, 16.5f, 1000.0f, FLT_MAX};
+    for (const float s : badScales) {
+        const auto p2l = ConvertWin32PhysicalToLogicalExtent(1920u, 1080u, s);
+        CHECK(!p2l && p2l.GetError().code == ErrorCode::InvalidArgument);
+        const auto l2p = ConvertWin32LogicalToPhysicalExtent(1280u, 720u, s);
+        CHECK(!l2p && l2p.GetError().code == ErrorCode::InvalidArgument);
+        const auto snap = BuildWin32DisplayMetricsSnapshot(1920u, 1080u, s);
+        CHECK(!snap && snap.GetError().code == ErrorCode::InvalidArgument);
+    }
+
+    // Sub-1px collapse under high DPI fails closed (no silent clamp to 1u).
+    const auto subPixelCollapse = ConvertWin32PhysicalToLogicalExtent(1u, 1u, 4.0f);
+    CHECK(!subPixelCollapse && subPixelCollapse.GetError().code == ErrorCode::InvalidArgument);
+    const auto subPixelLogCollapse = ConvertWin32LogicalToPhysicalExtent(1u, 1u, 0.25f);
+    CHECK(!subPixelLogCollapse && subPixelLogCollapse.GetError().code == ErrorCode::InvalidArgument);
+
+    // uint32 overflow fails closed with ErrorCode::Overflow.
+    const auto physOverflow = ConvertWin32PhysicalToLogicalExtent(UINT32_MAX, 1080u, 0.5f);
+    CHECK(!physOverflow && physOverflow.GetError().code == ErrorCode::Overflow);
+    const auto logOverflow = ConvertWin32LogicalToPhysicalExtent(UINT32_MAX, 720u, 2.0f);
+    CHECK(!logOverflow && logOverflow.GetError().code == ErrorCode::Overflow);
+
+    // Out-of-range DisplayOrientation (CORE-09 B6a) fails closed.
+    const auto badOrient = BuildWin32DisplayMetricsSnapshot(
+        1920u, 1080u, 1.5f, {}, 0u, static_cast<DisplayOrientation>(99));
+    CHECK(!badOrient && badOrient.GetError().code == ErrorCode::InvalidArgument);
+    const auto badOrientLog = BuildWin32DisplayMetricsFromLogical(
+        1280u, 720u, 1.5f, {}, 0u, static_cast<DisplayOrientation>(99));
+    CHECK(!badOrientLog && badOrientLog.GetError().code == ErrorCode::InvalidArgument);
+
+    // Extreme safe-area insets + float-precision safe-viewport collapse (CORE-09 B6b) fail closed.
+    const auto extremeInset = BuildWin32DisplayMetricsSnapshot(
+        1920u, 1080u, 1.5f, {FLT_MAX, 0.0f, 0.0f, 0.0f});
+    CHECK(!extremeInset && extremeInset.GetError().code == ErrorCode::InvalidArgument);
+    const auto floatCollapse = BuildWin32DisplayMetricsSnapshot(
+        16777217u, 720u, 1.0f, {0.0f, 0.0f, 16777216.0f, 0.0f});
+    CHECK(!floatCollapse && floatCollapse.GetError().code == ErrorCode::InvalidArgument);
+    return true;
+}
+
+bool TestBindRuntime2DAppAndDpiRollbackRecovery(AllocatorContext allocator) noexcept {
+    // Uninitialized Runtime2DApp must be rejected fail-closed.
+    {
+        Runtime2DApp uninitApp;
+        WindowsDisplayHapticsBridge bridge{};
+        const auto bindErr = bridge.BindRuntime2DApp(uninitApp);
+        CHECK(!bindErr && bindErr.GetError().code == ErrorCode::InvalidState);
+        CHECK(!bridge.HasBoundRuntime2DApp());
+    }
+
+    Unique<rhi::NullDevice> gpu;
+    auto cold = MakeUnique<WindowsColdStartState>(allocator);
+    CHECK(cold);
+    DummyScript script{};
+    Runtime2DApp app;
+    CHECK(InitTestRuntimeApp(allocator, gpu, app, script, *cold));
+
+    g_fakeXInput = {};
+    Win32XInputHapticsSink xinputSink{};
+    xinputSink.SetBackendForTest(&FakeXInputSetState);
+    WindowsDisplayHapticsBridge bridge(&xinputSink);
+
+    // Sync before commit fails closed.
+    CHECK(bridge.BindRuntime2DApp(app, false));
+    CHECK(bridge.HasBoundRuntime2DApp());
+    CHECK(!bridge.SyncCommittedDisplayMetricsToSurface(true));
+
+    // Initial commit (1280x720 @ 96 DPI) + sync to bound Runtime2DApp.
+    CHECK(bridge.StageWin32DpiMetrics(1280u, 720u, 96u, 96u, {}, 1u));
+    CHECK(bridge.CommitDisplayMetrics());
+    const auto initSync = bridge.SyncCommittedDisplayMetricsToSurface(true);
+    CHECK(initSync && initSync.Value() == 2u);
+    CHECK(bridge.LastSyncedRuntimeMetricsGeneration() == 2u);
+    CHECK(bridge.SnapshotDiagnostics().runtimeAppBound);
+    CHECK(bridge.SnapshotDiagnostics().syncedRuntimeMetricsGeneration == 2u);
+
+    const RuntimeDisplayMetricsSnapshot dmAfterInit = app.QueryDisplayMetrics();
+    CHECK(dmAfterInit.logicalWidth == 1280u && dmAfterInit.logicalHeight == 720u);
+    CHECK(dmAfterInit.physicalWidth == 1280u && dmAfterInit.physicalHeight == 720u);
+    CHECK(ApproxEq(dmAfterInit.dpiScale, 1.0f));
+    const uint64_t svBeforeDpi = app.SurfaceVersion();
+
+    // WM_DPICHANGED stages 144 DPI (1.5x, physical 1920x1080 -> logical 1280x720) without mutating committed state.
+    const auto dpiStage = bridge.OnWin32DpiChanged(144u, 144u, 1920u, 1080u, {24.0f, 16.0f, 12.0f, 12.0f}, 2u);
+    CHECK(dpiStage && bridge.PendingDpiX() == 144u && bridge.PendingDpiY() == 144u);
+    CHECK(bridge.MetricsGeneration() == 1u);
+    CHECK(app.QueryDisplayMetrics().metricsGeneration == 2u);
+
+    // Invalid WM_SIZE & invalid WM_DPICHANGED during pending transaction fail closed without corrupting committed state.
+    const auto badZeroResize = bridge.OnWin32SizeTransaction(kWin32SizeRestored, 0u, 0u, 144u, 144u);
+    CHECK(!badZeroResize && badZeroResize.GetError().code == ErrorCode::InvalidArgument);
+    const auto badDpi = bridge.OnWin32DpiChanged(96u, 144u, 1920u, 1080u);
+    CHECK(!badDpi && badDpi.GetError().code == ErrorCode::InvalidArgument);
+    const auto badInsetResize = bridge.OnWin32SizeTransaction(
+        kWin32SizeRestored, 1920u, 1080u, 144u, 144u, {400.0f, 400.0f, 0.0f, 0.0f});
+    CHECK(!badInsetResize && badInsetResize.GetError().code == ErrorCode::InvalidArgument);
+    CHECK(bridge.MetricsGeneration() == 1u);
+    CHECK(app.SurfaceVersion() == svBeforeDpi);
+
+    // Simulated swapchain resize failure rolls back the staged WM_DPICHANGED atomically.
+    const auto failedCommit = bridge.CommitDisplayMetricsToBoundRuntime(
+        [](const DisplayMetricsSnapshot&) noexcept -> Result<void> {
+            return Error{ErrorCode::SurfaceLost, "Test", "swapchain resize failed"};
+        },
+        true);
+    CHECK(!failedCommit && failedCommit.GetError().code == ErrorCode::SurfaceLost);
+    CHECK(!bridge.HasStagedDisplayMetrics());
+    CHECK(bridge.PendingDpiX() == 0u && bridge.PendingDpiY() == 0u);
+    CHECK(bridge.MetricsGeneration() == 1u);
+    CHECK(app.SurfaceVersion() == svBeforeDpi);
+    CHECK(app.QueryDisplayMetrics() == dmAfterInit);
+
+    // Recovery: WM_DISPLAYCHANGE (192 DPI = 2.0x, physical 2560x1440 -> logical 1280x720) commits atomically to bridge + Runtime2DApp!
+    const auto dispStage = bridge.OnWin32DisplayChange(2560u, 1440u, 192u, 192u, {20.0f, 16.0f, 8.0f, 8.0f}, 3u);
+    CHECK(dispStage);
+    bool resizeSawPhysical = false;
+    const auto recovered = bridge.CommitDisplayMetricsToBoundRuntime(
+        [&](const DisplayMetricsSnapshot& pending) noexcept -> Result<void> {
+            resizeSawPhysical = (pending.physicalWidth == 2560u && pending.physicalHeight == 1440u &&
+                                 pending.logicalWidth == 1280u && pending.logicalHeight == 720u);
+            return {};
+        },
+        true);
+    CHECK(recovered && resizeSawPhysical);
+    CHECK(recovered.Value().metricsGeneration == 2u);
+    CHECK(app.SurfaceVersion() > svBeforeDpi);
+
+    // Verify ZERO split-brain between Runtime2DApp::QueryDisplayMetrics() and CurrentScreenLayout() (CORE-09 B5).
+    const RuntimeDisplayMetricsSnapshot dmRecovered = app.QueryDisplayMetrics();
+    CHECK(dmRecovered.metricsGeneration == 3u);
+    CHECK(dmRecovered.logicalWidth == 1280u && dmRecovered.logicalHeight == 720u);
+    CHECK(dmRecovered.physicalWidth == 2560u && dmRecovered.physicalHeight == 1440u);
+    CHECK(ApproxEq(dmRecovered.dpiScale, 2.0f));
+    CHECK(ApproxEq(dmRecovered.safeArea.top, 20.0f) && ApproxEq(dmRecovered.safeArea.bottom, 16.0f));
+    CHECK(ApproxEq(dmRecovered.safeArea.left, 8.0f) && ApproxEq(dmRecovered.safeArea.right, 8.0f));
+
+    const camera::ScreenLayout layout = app.CurrentScreenLayout();
+    CHECK(ApproxEq(layout.surfaceLogicalSize.x, 1280.0f) && ApproxEq(layout.surfaceLogicalSize.y, 720.0f));
+    CHECK(ApproxEq(layout.rawDpr, 2.0f));
+    CHECK(ApproxEq(layout.safeAreaLogical.position.x, 8.0f) && ApproxEq(layout.safeAreaLogical.position.y, 20.0f));
+    const auto worldPt = app.ScreenToWorld({640.0f, 360.0f});
+    const auto uiPt = app.HostToUiDesign({640.0f, 360.0f});
+    CHECK(worldPt && isfinite(worldPt.Value().x) && isfinite(worldPt.Value().y));
+    CHECK(uiPt && isfinite(uiPt.Value().x) && isfinite(uiPt.Value().y));
+
+    // Valid WM_SIZE transaction (SIZE_RESTORED 1600x900 @ 120 DPI -> logical 1280x720) + SyncCommittedDisplayMetricsToSurface.
+    CHECK(bridge.OnWin32SizeTransaction(kWin32SizeRestored, 1600u, 900u, 120u, 120u, {10.0f, 10.0f, 5.0f, 5.0f}, 3u));
+    CHECK(bridge.CommitDisplayMetrics());
+    CHECK(bridge.SyncCommittedDisplayMetricsToSurface(true));
+    CHECK(app.QueryDisplayMetrics().physicalWidth == 1600u);
+    CHECK(app.QueryDisplayMetrics().logicalWidth == 1280u);
+    CHECK(ApproxEq(app.QueryDisplayMetrics().dpiScale, 1.25f));
+
+    // DeviceLost on bound Runtime2DApp rolls back CommitDisplayMetricsToBoundRuntime cleanly.
+    const uint64_t genBeforeLost = bridge.MetricsGeneration();
+    app.OnDeviceLost();
+    CHECK(bridge.OnWin32DpiChanged(192u, 192u, 2560u, 1440u));
+    const auto lostRes = bridge.CommitDisplayMetricsToBoundRuntime(true);
+    CHECK(!lostRes && lostRes.GetError().code == ErrorCode::DeviceLost);
+    CHECK(bridge.MetricsGeneration() == genBeforeLost);
+    CHECK(!bridge.HasStagedDisplayMetrics());
+
+    bridge.Shutdown();
+    CHECK(!bridge.HasBoundRuntime2DApp());
+    app.Shutdown();
+    xinputSink.Shutdown();
+    CHECK(gpu->WaitIdle() && !gpu->Stats().liveResources);
+    return true;
+}
+
+bool TestStaleGenerationReconnectAndBoundRuntimeHaptics(AllocatorContext allocator) noexcept {
+    Unique<rhi::NullDevice> gpu;
+    auto cold = MakeUnique<WindowsColdStartState>(allocator);
+    CHECK(cold);
+    DummyScript script{};
+    Runtime2DApp app;
+    CHECK(InitTestRuntimeApp(allocator, gpu, app, script, *cold));
+
+    g_fakeXInput = {};
+    Win32XInputHapticsSink xinputSink{};
+    xinputSink.SetBackendForTest(&FakeXInputSetState);
+    WindowsDisplayHapticsBridge bridge(&xinputSink);
+    CHECK(bridge.BindRuntime2DApp(app, false));
+
+    // Connect slot 0 -> syncs both bridge and bound Runtime2DApp.
+    const auto gen1 = bridge.ConnectGamepad(0u, 0x5555u, true);
+    CHECK(gen1 && gen1.Value() == 1u);
+
+    // Trigger rumble via bound Runtime2DApp -> flows through adapter to Win32XInputHapticsSink!
+    CHECK(bridge.TriggerBoundRuntimeHaptics({0u, 0.5f, 0.25f, 800u, gen1.Value()}));
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+    CHECK(g_fakeXInput.calls == 1u);
+    CHECK(g_fakeXInput.lastVibration.leftMotorSpeed == 32768u);
+    CHECK(g_fakeXInput.lastVibration.rightMotorSpeed == 16384u);
+
+    // ReconnectGamepad on the SAME slot & SAME hostDeviceId MUST mute motors with {0, 0} and bump generation.
+    const uint32_t zeroCallsBeforeReconnect = g_fakeXInput.zeroCalls;
+    const auto gen3 = bridge.ReconnectGamepad(0u, 0x5555u, true);
+    CHECK(gen3 && gen3.Value() >= gen1.Value() + 2u);
+    CHECK(g_fakeXInput.zeroCalls > zeroCallsBeforeReconnect);
+    CHECK(g_fakeXInput.slotVibrations[0u].leftMotorSpeed == 0u);
+    CHECK(g_fakeXInput.slotVibrations[0u].rightMotorSpeed == 0u);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+
+    // Stale generations (gen1 and intermediate disconnect generation gen1+1) MUST fail closed with StaleLease and 0 XInput writes!
+    const uint32_t callsBeforeStale = g_fakeXInput.calls;
+    const auto staleBridge1 = bridge.RequestPulse({0u, 0.8f, 0.8f, 400u, gen1.Value()});
+    const auto staleBridge2 = bridge.RequestPulse({0u, 0.8f, 0.8f, 400u, gen1.Value() + 1u});
+    const auto staleRuntime1 = bridge.TriggerBoundRuntimeHaptics({0u, 0.8f, 0.8f, 400u, gen1.Value()});
+    const auto staleRuntime2 = app.TriggerGamepadHaptics(0u, 0.8f, 0.8f, 400u, gen1.Value() + 1u);
+    CHECK(!staleBridge1 && staleBridge1.GetError().code == ErrorCode::StaleLease);
+    CHECK(!staleBridge2 && staleBridge2.GetError().code == ErrorCode::StaleLease);
+    CHECK(!staleRuntime1 && staleRuntime1.GetError().code == ErrorCode::StaleLease);
+    CHECK(!staleRuntime2 && staleRuntime2.GetError().code == ErrorCode::StaleLease);
+    CHECK(g_fakeXInput.calls == callsBeforeStale);
+
+    // Fresh pulse with gen3 succeeds and drives XInput.
+    CHECK(bridge.TriggerBoundRuntimeHaptics({0u, 0.75f, 0.5f, 500u, gen3.Value()}));
+    CHECK(g_fakeXInput.calls == callsBeforeStale + 1u);
+    CHECK(g_fakeXInput.slotVibrations[0u].leftMotorSpeed == ConvertMotorIntensityToXInputWord(0.75f));
+    CHECK(g_fakeXInput.slotVibrations[0u].rightMotorSpeed == ConvertMotorIntensityToXInputWord(0.5f));
+
+    // Simulate XInput ERROR_DEVICE_NOT_CONNECTED while rumbling -> ReconcileSinkDisconnects -> reconnect healthy controller.
+    g_fakeXInput.returnCode = kWin32ErrorDeviceNotConnected;
+    CHECK(bridge.TriggerBoundRuntimeHaptics({0u, 0.6f, 0.4f, 400u, gen3.Value()}));
+    CHECK(xinputSink.DisconnectErrorCount() >= 1u);
+    bridge.ReconcileSinkDisconnects(xinputSink);
+    CHECK(bridge.Haptics().ConnectedCount() == 0u);
+    CHECK(app.ActiveGamepadRumbleCount() == 0u);
+
+    // Plug in healthy new controller on slot 0 -> subsequent ReconcileSinkDisconnects MUST NOT spuriously drop it!
+    g_fakeXInput.returnCode = kWin32ErrorSuccess;
+    const auto gen5 = bridge.ConnectGamepad(0u, 0x7777u, true);
+    CHECK(gen5 && gen5.Value() > gen3.Value());
+    bridge.ReconcileSinkDisconnects(xinputSink);
+    CHECK(bridge.Haptics().ConnectedCount() == 1u);
+    CHECK(bridge.TriggerBoundRuntimeHaptics({0u, 0.4f, 0.2f, 300u, gen5.Value()}));
+    CHECK(app.ActiveGamepadRumbleCount() == 1u);
+
+    // OnWin32Destroy guarantees zero-motor XInput mute and clean Runtime2DApp unbind.
+    const uint32_t zeroCallsBeforeDestroy = g_fakeXInput.zeroCalls;
+    bridge.OnWin32Destroy();
+    CHECK(bridge.IsShutDown());
+    CHECK(!bridge.HasBoundRuntime2DApp());
+    CHECK(g_fakeXInput.zeroCalls > zeroCallsBeforeDestroy);
+    CHECK(g_fakeXInput.slotVibrations[0u].leftMotorSpeed == 0u);
+    CHECK(g_fakeXInput.slotVibrations[0u].rightMotorSpeed == 0u);
+
+    app.Shutdown();
+    xinputSink.Shutdown();
+    CHECK(gpu->WaitIdle() && !gpu->Stats().liveResources);
+    return true;
+}
+
+bool TestRapidFocusFlickerActivateAppMinimizeAndDestroyAutoMute() noexcept {
+    g_fakeXInput = {};
+    Win32XInputHapticsSink xinputSink{};
+    xinputSink.SetBackendForTest(&FakeXInputSetState);
+
+    {
+        WindowsDisplayHapticsBridge bridge(&xinputSink);
+        CHECK(bridge.StageWin32DpiMetrics(1920u, 1080u, 144u, 144u, {16.0f, 16.0f, 8.0f, 8.0f}, 1u));
+        CHECK(bridge.CommitDisplayMetrics());
+        const DisplayMetricsSnapshot preserved = bridge.CommittedDisplayMetrics();
+
+        const auto g0 = bridge.ConnectGamepad(0u, 0x1001u, true);
+        const auto g1 = bridge.ConnectGamepad(1u, 0x1002u, true);
+        CHECK(g0 && g1);
+
+        // 1. Rapid focus-flicker (32 cycles): every WM_KILLFOCUS zeroes both active slots;
+        // muted pulses fail closed with 0 XInput writes; WM_SETFOCUS never resurrects old rumble.
+        for (uint32_t iter = 0u; iter < 32u; ++iter) {
+            CHECK(bridge.RequestPulse({0u, 0.9f, 0.3f, 600u, g0.Value()}));
+            CHECK(bridge.RequestPulse({1u, 0.2f, 0.8f, 600u, g1.Value()}));
+            CHECK(bridge.Haptics().ActiveRumbleCount() == 2u);
+            CHECK(g_fakeXInput.slotVibrations[0u].leftMotorSpeed > 0u);
+            CHECK(g_fakeXInput.slotVibrations[1u].rightMotorSpeed > 0u);
+
+            const uint32_t zeroBeforeKill = g_fakeXInput.zeroCalls;
+            bridge.OnWin32KillFocus();
+            CHECK(bridge.IsHapticsMuted());
+            CHECK(bridge.Haptics().ActiveRumbleCount() == 0u);
+            CHECK(g_fakeXInput.zeroCalls >= zeroBeforeKill + 2u);
+            CHECK(g_fakeXInput.slotVibrations[0u] == Win32XInputVibration{});
+            CHECK(g_fakeXInput.slotVibrations[1u] == Win32XInputVibration{});
+
+            const uint32_t callsWhileMuted = g_fakeXInput.calls;
+            const auto rej = bridge.RequestPulse({0u, 0.5f, 0.5f, 200u, g0.Value()});
+            CHECK(!rej && rej.GetError().code == ErrorCode::InvalidState);
+            CHECK(g_fakeXInput.calls == callsWhileMuted);
+
+            bridge.OnWin32SetFocus();
+            CHECK(!bridge.IsHapticsMuted());
+            CHECK(bridge.Haptics().ActiveRumbleCount() == 0u);
+            CHECK(g_fakeXInput.calls == callsWhileMuted);
+        }
+
+        // 2. WM_ACTIVATEAPP(false) immediately zeroes XInput motors & overlaps cleanly with WM_ACTIVATE.
+        CHECK(bridge.RequestPulse({0u, 0.85f, 0.55f, 1000u, g0.Value()}));
+        const uint32_t zeroBeforeAppDeact = g_fakeXInput.zeroCalls;
+        bridge.OnWin32ActivateApp(false);
+        CHECK(bridge.IsHapticsMuted() && bridge.HasHapticsMuteReason(HapticsMuteReason::Background));
+        CHECK(g_fakeXInput.zeroCalls > zeroBeforeAppDeact);
+        CHECK(g_fakeXInput.slotVibrations[0u] == Win32XInputVibration{});
+
+        // Window WA_ACTIVE while app is still deactivated MUST keep haptics muted.
+        bridge.OnWin32Activate(kWin32ActivateActive, false);
+        CHECK(bridge.IsHapticsMuted());
+        CHECK(!bridge.RequestPulse({0u, 0.5f, 0.5f, 100u, g0.Value()}));
+
+        bridge.OnWin32ActivateApp(true);
+        CHECK(!bridge.IsHapticsMuted());
+
+        // 3. WM_SIZE(SIZE_MINIMIZED) immediately zeroes XInput motors and preserves committed display metrics.
+        CHECK(bridge.RequestPulse({0u, 0.7f, 0.7f, 1000u, g0.Value()}));
+        const uint32_t zeroBeforeMin = g_fakeXInput.zeroCalls;
+        const auto minRes = bridge.OnWin32SizeTransaction(kWin32SizeMinimized, 0u, 0u, 144u, 144u);
+        CHECK(!minRes && minRes.GetError().code == ErrorCode::InvalidState);
+        CHECK(bridge.IsHapticsMuted() && bridge.HasHapticsMuteReason(HapticsMuteReason::Occluded));
+        CHECK(g_fakeXInput.zeroCalls > zeroBeforeMin);
+        CHECK(g_fakeXInput.slotVibrations[0u] == Win32XInputVibration{});
+        CHECK(bridge.CommittedDisplayMetrics() == preserved);
+
+        // Restore unmutes cleanly.
+        CHECK(bridge.OnWin32SizeTransaction(kWin32SizeRestored, 1920u, 1080u, 144u, 144u));
+        CHECK(!bridge.IsHapticsMuted());
+
+        // 4. Leave both slots actively rumbling when bridge leaves scope -> destructor guarantees XInput {0, 0} mute!
+        CHECK(bridge.RequestPulse({0u, 1.0f, 0.5f, 1000u, g0.Value()}));
+        CHECK(bridge.RequestPulse({1u, 0.5f, 1.0f, 1000u, g1.Value()}));
+        CHECK(g_fakeXInput.slotVibrations[0u].leftMotorSpeed == 65535u);
+        CHECK(g_fakeXInput.slotVibrations[1u].rightMotorSpeed == 65535u);
+    }
+    // Bridge destructor must have guaranteed {0, 0} on all active XInput slots.
+    CHECK(g_fakeXInput.slotVibrations[0u] == Win32XInputVibration{});
+    CHECK(g_fakeXInput.slotVibrations[1u] == Win32XInputVibration{});
+
+    // 5. Explicit Win32XInputHapticsSink::MuteAllSlotsNow(true) forces zero-writes on all 4 slots.
+    const uint32_t zeroBeforeForce = g_fakeXInput.zeroCalls;
+    xinputSink.MuteAllSlotsNow(true);
+    CHECK(g_fakeXInput.zeroCalls == zeroBeforeForce + kMaxGamepadSlots);
+
+    xinputSink.Shutdown();
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -537,7 +955,11 @@ int main() {
         !TestDisplayMetricsInvalidFailClosed() ||
         !TestRuntime2DAtomicCommitAndColdStartDiagnostics(allocator.Context()) ||
         !TestHapticsClampingAndXInputSink() ||
-        !TestHapticsAutoMuteLifecycleAndShutdown()) {
+        !TestHapticsAutoMuteLifecycleAndShutdown() ||
+        !TestLogicalPhysicalDpiParityAndExtremeRejections() ||
+        !TestBindRuntime2DAppAndDpiRollbackRecovery(allocator.Context()) ||
+        !TestStaleGenerationReconnectAndBoundRuntimeHaptics(allocator.Context()) ||
+        !TestRapidFocusFlickerActivateAppMinimizeAndDestroyAutoMute()) {
         return 1;
     }
     if (allocator.ActiveBytes() != 0u || allocator.ActiveCount() != 0u) {
@@ -546,6 +968,6 @@ int main() {
                 static_cast<unsigned long long>(allocator.ActiveCount()));
         return 2;
     }
-    printf("Windows DX12 DisplayMetricsTransaction & Auto-Mute Haptics tests passed (0 leaks)\n");
+    printf("Windows DX12 DisplayMetricsTransaction & Auto-Mute Haptics tests passed (9 suites, 0 leaks)\n");
     return 0;
 }

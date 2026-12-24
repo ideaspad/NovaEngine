@@ -107,3 +107,38 @@
 - 日期：待填
 - 复现命令与运行号：待填
 - 分项意见与结论：待填
+
+---
+
+## Round 5 Windows DX12 桥接层加固记录（基线 `670cb16`）
+
+### 轮次 3：`CORE-09-R5-WIN-20261224-03`（`windows_display_haptics.{hpp,cpp}` 加固与 Win32 CTest 全套复验）
+
+> **边界与阻塞诚实声明**：
+> 1. 本轮仅修改独占认领写集内的 [windows_display_haptics.hpp](../../shells/windows_dx12/windows_display_haptics.hpp)、[windows_display_haptics.cpp](../../shells/windows_dx12/windows_display_haptics.cpp)、[test_windows_display_haptics.cpp](../../shells/windows_dx12/tests/test_windows_display_haptics.cpp) 与本报告 [CORE-09.md](CORE-09.md)。
+> 2. 正式宿主调用点 [windows_host.cpp](../../shells/windows_dx12/windows_host.cpp) 仍受历史 `high20-lead: N02-1220-windows (Review)` 占锁保护，本轮**未作任何修改**；待该认领释放后即可直接接入本轮就绪的 `BindRuntime2DApp` / `CommitDisplayMetricsToBoundRuntime` / `OnWin32DpiChanged` / `OnWin32ActivateApp` / `OnWin32DisplayChange` / `OnWin32SizeTransaction` 调用链以闭合 `B5` 宿主断链。
+> 3. 本机**未接入物理 XInput / Gamepad 手柄设备**，全部 XInput 写零/断连/重连验证均经 `Win32XInputHapticsSink::SetBackendForTest(&FakeXInputSetState)` 与 `MockHapticsSink` 软件模拟回调完成，**不得外推为物理手柄硬件实测通过**。
+
+#### 1. 本轮桥接层加固项（严格遵循 ADR-0012 零 STL / 热路径零分配 / 零 Runtime2D 头耦合）
+
+1. **就绪态 `Runtime2DApp` 零分配适配器（解决 `B5` 脑裂的桥接能力）**：
+   - 新增 `WindowsDisplayHapticsBridge::BindRuntime2DApp` / `UnbindRuntime2DApp` / `HasBoundRuntime2DApp`、`SyncCommittedDisplayMetricsToSurface`、`CommitDisplayMetricsToBoundRuntime` 与 `TriggerBoundRuntimeHaptics`，采用模板类型擦除函数指针表与内联对齐缓冲（零堆分配、零 STL、且 [windows_display_haptics.hpp](../../shells/windows_dx12/windows_display_haptics.hpp) 不引入 `runtime_app.hpp` 或 `<windows.h>`）。
+   - `CommitDisplayMetricsToBoundRuntime` 与 `SyncCommittedDisplayMetricsToSurface` 走 `Runtime2DApp::StageDisplayMetrics` + `CommitDisplayMetrics(true)`，以逻辑视口尺寸与安全区同步 `UpdateSurface` 并原子递增 `QueryDisplayMetrics()`，保证 `QueryDisplayMetrics()`、`CurrentScreenLayout()` 与 `SurfaceVersion()` 同代一致；若 swapchain 缩放回调或 `Runtime2DApp`（含 `DeviceLost`）失败则自动回滚，零污染已提交状态。
+   - 内联 `IRuntimeHapticsSink` 适配器将 `Runtime2DApp` 震动输出转发至 `Win32XInputHapticsSink`，并在静音或关闭状态下强制 fail-closed 写 `{0, 0}`。
+2. **逻辑/物理 DPI 换算与极值 fail-closed**：
+   - 新增 `ValidateWin32DpiScale`（限定 `[0.25x, 16.0x]`）、`ConvertWin32DpiToScale`（拒收 `0`、非各向同性 `dpiX != dpiY`、越界 DPI `[24, 1536]`）、`ConvertWin32PhysicalToLogicalExtent`、`ConvertWin32LogicalToPhysicalExtent`、`ConvertWin32PhysicalSafeAreaToLogical` 与 `BuildWin32DisplayMetricsFromLogical`。
+   - 严拒 `NaN` / `±Inf` / `0` / 负值 / 越界缩放、高 DPI 下坍缩至 `< 1px`、`uint32` 溢出、越界 `DisplayOrientation(99)`（`B6a`）及极端安全区 / 单精度归零安全视口（`B6b`：`16777217u` 与 `left=16777216.0f`）。
+3. **Win32 消息确定性事务与旧代重连拒收**：
+   - 补齐 `OnWin32ActivateApp`（`WM_ACTIVATEAPP`，与 `WM_ACTIVATE` 独立静音位）、`OnWin32KillFocus` / `OnWin32SetFocus`（`WM_KILLFOCUS` / `WM_SETFOCUS`）、`OnWin32DpiChanged`（`WM_DPICHANGED`）、`OnWin32DisplayChange`（`WM_DISPLAYCHANGE`）、`OnWin32SizeTransaction`（`WM_SIZE`）与 `OnWin32Destroy`（`WM_DESTROY`）。
+   - 新增 `ReconnectGamepad`（先断连写 `{0, 0}` 并递增代次再重连，即使同槽同 `hostDeviceId` 也严格抬升 `deviceGeneration`，旧代请求统一以 `ErrorCode::StaleLease` 拒收且 `0` 次 XInput 写入）。
+   - 修复 `Win32XInputHapticsSink` 断连信号未绑定代次的隐患：记录 `m_disconnectedGeneration` 并新增 `ConsumeSlotDisconnectedGeneration` / `ClearSlotDisconnectedSignalIfGeneration`，避免断连写 `{0, 0}` 时残留的 `ERROR_DEVICE_NOT_CONNECTED` 误踢后续新接入的控制器；新增 `MuteAllSlotsNow` 并在 `WindowsDisplayHapticsBridge::~WindowsDisplayHapticsBridge()` 调用幂等 `Shutdown()` 保证销毁/最小化/失焦/断连均写 `{0, 0}`。
+
+#### 2. 实测记录与制品留证
+
+| 项目 | 实测记录 |
+| --- | --- |
+| 身份 | 日期 `2026-12-24`；运行号 `CORE-09-R5-WIN-20261224-03`；执行者 `r5-win-haptics`（认领人 `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；独立复核人待 `@rev-r5-c` |
+| 构建 | 源码基线 `670cb16` + 独占 4 文件改动；MSVC `19.44.35229.0`（VS 2022 x64 Release，Windows SDK `10.0.22621.0`，`C:\nv41sdk\env.ps1`）、CMake、CTest；仓外目录 `%TEMP%\nova-r5-win-haptics`；SHA-256：`windows_display_haptics.hpp` = `DC42AEDFCA63B88577E8D5A7C7E6539E0C44EA9CC39C43B0BD650EDC335F25C5`，`windows_display_haptics.cpp` = `BCF908A3F5907100B26D1FF2042A9D2CC8A3134710BB657E27B0C2A25943DBB4`，`test_windows_display_haptics.cpp` = `AF1AE769E54B1078A0586427FB608253C7E652117BA51393A66EDA80C4DED0B4`，`nova_win32_display_haptics_tests.exe` = `21CDE0E1FD8DA84F691903E1D1F63DC7F850A97FA637EFFB8FFACB6687AEF95A` |
+| 环境 | Windows 10 x64 (`10.0.19045.0`)；离线本地；NullDevice + Win32 Mock XInput（**无物理手柄，软件路径**） |
+| 执行 | 1. 仓外构建 5 个 Win32 测试目标并执行 `ctest --test-dir %TEMP%\nova-r5-win-haptics -C Release -R win32_ --output-on-failure` → 退出码 `0`：**5/5 PASS**（`win32_glyph` 1.70s、`win32_ime` 0.91s、`win32_startup` 0.96s、`win32_manifest_wiring_wave4` 1.49s、`win32_display_haptics` 1.20s，总计 6.28s）。<br>2. 直跑 `nova_win32_display_haptics_tests.exe` → 退出码 `0`：`Windows DX12 DisplayMetricsTransaction & Auto-Mute Haptics tests passed (9 suites, 0 leaks)`（覆盖原有 5 组 + 新增 4 组：逻辑/物理 DPI 换算对等与 `B6a`/`B6b`/极值拒收、`BindRuntime2DApp` + `WM_DPICHANGED` + 非法 resize 回滚 + `WM_DISPLAYCHANGE`/`WM_SIZE` 恢复、旧代重连拒收与 XInput 断连代次对账、32 轮高频焦点抖动 + `WM_ACTIVATEAPP` + `WM_SIZE(SIZE_MINIMIZED)` + 析构写零静音）。<br>3. 独立头编译检查 `cl /nologo /std:c++20 /W4 /WX /EHs-c- /GR- /Zs /Ishells\windows_dx12 /Iengine\platform\core /Iengine\foundation standalone_header_check.cpp` → 退出码 `0`（零 Runtime2D / Win32 / STL 耦合）；3 个 C++ 改动文件零 STL 扫描 `0` 命中。<br>4. `python -B scripts/check_docs.py` → 退出码 `0` |
+| 状态变化 | PAL + Windows 桥接层（`windows_display_haptics.{hpp,cpp}`）全项就绪并通过 5/5 Win32 CTest（9 suites, 0 leaks）；但整链 `B5` 仍待 `high20-lead: N02-1220-windows` 释放后接入 `windows_host.cpp`，`A3` 仍待 `C22-1220-boundaries`/`C23-1220-diagnostics` 释放，物理手柄硬件实测仍缺席，故整链总判定维持 `BLOCKED` |
