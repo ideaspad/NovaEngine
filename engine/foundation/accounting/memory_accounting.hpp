@@ -65,10 +65,13 @@ public:
     static constexpr size_t kMaxNameLength = 31;
 
     MemoryAccounting() noexcept = default;
-    MemoryAccounting(const MemoryAccounting& other) noexcept
-        : m_global(other.m_global), m_domainCount(other.m_domainCount),
-          m_failureRecordCount(other.m_failureRecordCount), m_droppedFailures(other.m_droppedFailures),
-          m_failureSequence(other.m_failureSequence) {
+    MemoryAccounting(const MemoryAccounting& other) noexcept {
+        Guard guard(other);
+        m_global = other.m_global;
+        m_domainCount = other.m_domainCount;
+        m_failureRecordCount = other.m_failureRecordCount;
+        m_droppedFailures = other.m_droppedFailures;
+        m_failureSequence = other.m_failureSequence;
         for (size_t i = 0; i < kMaxDomains; ++i) {
             m_domains[i] = other.m_domains[i];
         }
@@ -78,6 +81,11 @@ public:
     }
     MemoryAccounting& operator=(const MemoryAccounting& other) noexcept {
         if (this != &other) {
+            const bool thisFirst = reinterpret_cast<uintptr_t>(this) < reinterpret_cast<uintptr_t>(&other);
+            const MemoryAccounting& first = thisFirst ? *this : other;
+            const MemoryAccounting& second = thisFirst ? other : *this;
+            Guard firstGuard(first);
+            Guard secondGuard(second);
             m_global = other.m_global;
             for (size_t i = 0; i < kMaxDomains; ++i) {
                 m_domains[i] = other.m_domains[i];
@@ -89,15 +97,15 @@ public:
             m_failureRecordCount = other.m_failureRecordCount;
             m_droppedFailures = other.m_droppedFailures;
             m_failureSequence = other.m_failureSequence;
-            m_lock.store(0u, std::memory_order_relaxed);
         }
         return *this;
     }
 
     // Finish domain creation before starting workers. Names and parent links
-    // are immutable thereafter. Borrow records or copy/reset only at rest.
+    // are immutable thereafter. Borrow records only at rest.
     [[nodiscard]] MemoryDomainId CreateDomain(const char* name = nullptr,
                                               MemoryDomainId parent = kInvalidMemoryDomain) noexcept {
+        Guard guard(*this);
         if (m_domainCount >= kMaxDomains) {
             return kInvalidMemoryDomain;
         }
@@ -252,7 +260,8 @@ private:
         for (MemoryDomainId cursor = domain; cursor != kInvalidMemoryDomain; cursor = ParentOf(cursor)) {
             const MemoryDomainStats& stats = m_domains[cursor].stats;
             uint64_t probe = 0;
-            if (!SubChecked(stats.requestedBytes, requestedBytes, probe) ||
+            if ((requestedBytes == 0u && reservedBytes == 0u && stats.releaseCount >= stats.allocationCount) ||
+                !SubChecked(stats.requestedBytes, requestedBytes, probe) ||
                 !SubChecked(stats.activeBytes, reservedBytes, probe) || stats.releaseCount == UINT64_MAX) {
                 return false;
             }

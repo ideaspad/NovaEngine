@@ -1420,6 +1420,528 @@ void ResidencySyncPeakLiveHighWatermarkD04(TestContext& context) {
     NOVA_CHECK(context, parent.ActiveCount() == 0u && storage.ActiveCount() == 0u);
 }
 
+struct LedgerStressState {
+    MemoryAccounting ledger{};
+    MemoryDomainId root = kInvalidMemoryDomain;
+    MemoryDomainId left = kInvalidMemoryDomain;
+    MemoryDomainId right = kInvalidMemoryDomain;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> leftOps{0u};
+    std::atomic<uint64_t> rightOps{0u};
+    std::atomic<uint64_t> failures{0u};
+};
+
+#if defined(_WIN32) || !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+struct LedgerStressWorkerArg {
+    LedgerStressState* state = nullptr;
+    uint32_t workerIndex = 0u;
+};
+
+#if defined(_WIN32)
+DWORD WINAPI LedgerStressWorkerProc(LPVOID param) noexcept {
+#else
+void* LedgerStressWorkerProc(void* param) noexcept {
+#endif
+    LedgerStressWorkerArg* arg = static_cast<LedgerStressWorkerArg*>(param);
+    LedgerStressState& state = *arg->state;
+    const bool isLeft = (arg->workerIndex & 1u) == 0u;
+    const MemoryDomainId domain = isLeft ? state.left : state.right;
+    uint32_t iter = 0u;
+    while (!state.stop.load(std::memory_order_acquire)) {
+        const uint64_t req = 16u + ((iter + arg->workerIndex * 7u) & 63u);
+        const uint64_t res = (req + 15u) & ~UINT64_C(15);
+        if (!state.ledger.OnAllocate(domain, req, res)) {
+            state.failures.fetch_add(1u, std::memory_order_relaxed);
+            break;
+        }
+        if ((iter & 3u) == 0u) {
+            if (!state.ledger.OnFree(domain, req, res, true) ||
+                !state.ledger.OnPendingFreeReleased(domain, res)) {
+                state.failures.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            }
+        } else {
+            if (!state.ledger.OnFree(domain, req, res, false)) {
+                state.failures.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            }
+        }
+        if (isLeft) {
+            state.leftOps.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            state.rightOps.fetch_add(1u, std::memory_order_relaxed);
+        }
+        ++iter;
+    }
+#if defined(_WIN32)
+    return 0;
+#else
+    return nullptr;
+#endif
+}
+#endif
+
+void AccountingZeroByteUnderflowAndConcurrentCopy(TestContext& context) {
+    // 1. Out-of-range domain IDs and zero-byte mismatched/double free rejection.
+    MemoryAccounting ledger;
+    const MemoryDomainId root = ledger.CreateDomain("root");
+    const MemoryDomainId child = ledger.CreateDomain("child", root);
+    NOVA_CHECK(context, root == 0u && child == 1u);
+
+    const MemoryDomainId invalidIds[] = {
+        2u,
+        static_cast<MemoryDomainId>(MemoryAccounting::kMaxDomains),
+        static_cast<MemoryDomainId>(MemoryAccounting::kMaxDomains + 7u),
+        UINT32_C(0x80000000),
+        kInvalidMemoryDomain,
+    };
+    for (size_t i = 0; i < sizeof(invalidIds) / sizeof(invalidIds[0]); ++i) {
+        const MemoryDomainId bad = invalidIds[i];
+        NOVA_CHECK(context, !ledger.OnAllocate(bad, 16u, 16u));
+        NOVA_CHECK(context, !ledger.OnFree(bad, 0u, 0u, false));
+        NOVA_CHECK(context, !ledger.OnPendingFreeReleased(bad, 0u));
+        NOVA_CHECK(context, !ledger.OnFailure(bad, 16u, 16u));
+        NOVA_CHECK(context, ledger.ParentOf(bad) == kInvalidMemoryDomain);
+        NOVA_CHECK(context, strcmp(ledger.NameOf(bad), "") == 0);
+        NOVA_CHECK(context, ledger.Stats(bad).allocationCount == 0u);
+    }
+
+    // Fresh domain: zero-byte free must be rejected and must not inflate releaseCount.
+    NOVA_CHECK(context, !ledger.OnFree(child, 0u, 0u, false));
+    NOVA_CHECK(context, !ledger.OnFree(child, 0u, 0u, true));
+    NOVA_CHECK(context, ledger.Stats(child).releaseCount == 0u && ledger.Stats(root).releaseCount == 0u);
+
+    // Legitimate 0-byte allocate/free pair succeeds once; second free is rejected.
+    NOVA_CHECK(context, ledger.OnAllocate(child, 0u, 0u));
+    NOVA_CHECK(context, ledger.OnFree(child, 0u, 0u, false));
+    NOVA_CHECK(context, !ledger.OnFree(child, 0u, 0u, false));
+    NOVA_CHECK(context, ledger.Stats(child).allocationCount == 1u && ledger.Stats(child).releaseCount == 1u);
+    NOVA_CHECK(context, ledger.Stats(root).allocationCount == 1u && ledger.Stats(root).releaseCount == 1u);
+
+    // Split non-zero byte frees remain compatible with existing debit-fault tests.
+    NOVA_CHECK(context, ledger.OnAllocate(child, 64u, 64u));
+    NOVA_CHECK(context, ledger.OnFree(child, 1u, 1u, false));
+    NOVA_CHECK(context, ledger.OnFree(child, 63u, 63u, false));
+    NOVA_CHECK(context, ledger.Global().activeBytes == 0u && ledger.Global().reservedBytes == 0u);
+
+    // 2. Multi-threaded stress: concurrent alloc/free vs copy-construction & copy-assignment.
+    HeapAllocator storage;
+    auto state = MakeUnique<LedgerStressState>(storage.Context());
+    auto assigned = MakeUnique<MemoryAccounting>(storage.Context());
+    NOVA_CHECK(context, state && assigned);
+    if (!state || !assigned) {
+        return;
+    }
+    state->root = state->ledger.CreateDomain("stress_root");
+    state->left = state->ledger.CreateDomain("stress_left", state->root);
+    state->right = state->ledger.CreateDomain("stress_right", state->root);
+
+    auto checkSnapshotConsistent = [&](const MemoryAccounting& snap) noexcept -> bool {
+        const MemoryGlobalStats g = snap.Global();
+        const MemoryDomainStats r = snap.Stats(state->root);
+        const MemoryDomainStats l = snap.Stats(state->left);
+        const MemoryDomainStats ri = snap.Stats(state->right);
+        return g.activeBytes == r.activeBytes && g.reservedBytes == r.reservedBytes &&
+               g.requestedBytes == r.requestedBytes && g.pendingFreeBytes == r.pendingFreeBytes &&
+               g.reservedBytes == g.activeBytes + g.pendingFreeBytes &&
+               r.activeBytes == l.activeBytes + ri.activeBytes &&
+               r.reservedBytes == l.reservedBytes + ri.reservedBytes &&
+               r.pendingFreeBytes == l.pendingFreeBytes + ri.pendingFreeBytes &&
+               r.allocationCount == l.allocationCount + ri.allocationCount &&
+               r.releaseCount == l.releaseCount + ri.releaseCount &&
+               g.peakActiveBytes >= g.activeBytes && r.peakActiveBytes >= r.activeBytes &&
+               l.peakActiveBytes >= l.activeBytes && ri.peakActiveBytes >= ri.activeBytes &&
+               g.peakActiveBytes <= l.peakActiveBytes + ri.peakActiveBytes;
+    };
+
+    uint64_t tears = 0u;
+#if defined(_WIN32)
+    LedgerStressWorkerArg args[4]{
+        {state.Get(), 0u},
+        {state.Get(), 1u},
+        {state.Get(), 2u},
+        {state.Get(), 3u},
+    };
+    HANDLE workers[4]{};
+    bool allStarted = true;
+    for (size_t i = 0; i < 4u; ++i) {
+        workers[i] = CreateThread(nullptr, 0, LedgerStressWorkerProc, &args[i], 0, nullptr);
+        if (workers[i] == nullptr) {
+            allStarted = false;
+        }
+    }
+    NOVA_CHECK(context, allStarted);
+    for (uint32_t i = 0; i < 8000u; ++i) {
+        MemoryAccounting copy(state->ledger);
+        if (!checkSnapshotConsistent(copy)) {
+            ++tears;
+        }
+        *assigned = state->ledger;
+        if (!checkSnapshotConsistent(*assigned)) {
+            ++tears;
+        }
+    }
+    state->stop.store(true, std::memory_order_release);
+    for (size_t i = 0; i < 4u; ++i) {
+        if (workers[i] != nullptr) {
+            WaitForSingleObject(workers[i], INFINITE);
+            CloseHandle(workers[i]);
+        }
+    }
+#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    LedgerStressWorkerArg args[4]{
+        {state.Get(), 0u},
+        {state.Get(), 1u},
+        {state.Get(), 2u},
+        {state.Get(), 3u},
+    };
+    pthread_t workers[4]{};
+    bool started[4]{};
+    bool allStarted = true;
+    for (size_t i = 0; i < 4u; ++i) {
+        if (pthread_create(&workers[i], nullptr, LedgerStressWorkerProc, &args[i]) == 0) {
+            started[i] = true;
+        } else {
+            allStarted = false;
+        }
+    }
+    NOVA_CHECK(context, allStarted);
+    for (uint32_t i = 0; i < 8000u; ++i) {
+        MemoryAccounting copy(state->ledger);
+        if (!checkSnapshotConsistent(copy)) {
+            ++tears;
+        }
+        *assigned = state->ledger;
+        if (!checkSnapshotConsistent(*assigned)) {
+            ++tears;
+        }
+    }
+    state->stop.store(true, std::memory_order_release);
+    for (size_t i = 0; i < 4u; ++i) {
+        if (started[i]) {
+            (void)pthread_join(workers[i], nullptr);
+        }
+    }
+#else
+    for (uint32_t i = 0; i < 256u; ++i) {
+        NOVA_CHECK(context, state->ledger.OnAllocate(state->left, 32u, 32u));
+        NOVA_CHECK(context, state->ledger.OnAllocate(state->right, 48u, 48u));
+        MemoryAccounting copy(state->ledger);
+        if (!checkSnapshotConsistent(copy)) {
+            ++tears;
+        }
+        *assigned = state->ledger;
+        if (!checkSnapshotConsistent(*assigned)) {
+            ++tears;
+        }
+        NOVA_CHECK(context, state->ledger.OnFree(state->left, 32u, 32u, false));
+        NOVA_CHECK(context, state->ledger.OnFree(state->right, 48u, 48u, false));
+        state->leftOps.fetch_add(1u, std::memory_order_relaxed);
+        state->rightOps.fetch_add(1u, std::memory_order_relaxed);
+    }
+#endif
+
+    NOVA_CHECK(context, tears == 0u);
+    NOVA_CHECK(context, state->failures.load(std::memory_order_acquire) == 0u);
+    const uint64_t lOps = state->leftOps.load(std::memory_order_acquire);
+    const uint64_t rOps = state->rightOps.load(std::memory_order_acquire);
+    NOVA_CHECK(context, lOps > 0u && rOps > 0u);
+    const MemoryGlobalStats finalGlobal = state->ledger.Global();
+    const MemoryDomainStats finalRoot = state->ledger.Stats(state->root);
+    const MemoryDomainStats finalLeft = state->ledger.Stats(state->left);
+    const MemoryDomainStats finalRight = state->ledger.Stats(state->right);
+    NOVA_CHECK(context, finalGlobal.activeBytes == 0u && finalGlobal.reservedBytes == 0u &&
+                            finalGlobal.pendingFreeBytes == 0u && finalGlobal.peakActiveBytes > 0u);
+    NOVA_CHECK(context, finalLeft.allocationCount == lOps && finalLeft.releaseCount == lOps);
+    NOVA_CHECK(context, finalRight.allocationCount == rOps && finalRight.releaseCount == rOps);
+    NOVA_CHECK(context, finalRoot.allocationCount == lOps + rOps && finalRoot.releaseCount == lOps + rOps);
+
+    assigned.Reset();
+    state.Reset();
+    NOVA_CHECK(context, storage.ActiveCount() == 0u);
+}
+
+void DomainBoundAllocatorHardeningEdgeCases(TestContext& context) {
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    MemoryAccounting ledger;
+    const MemoryDomainId root = ledger.CreateDomain("dba_root");
+    const MemoryDomainId domA = ledger.CreateDomain("dba_a", root);
+    const MemoryDomainId domB = ledger.CreateDomain("dba_b", root);
+
+    // Out-of-range domain allocators yield invalid contexts and reject operations cleanly.
+    DomainBoundAllocator badMax(ledger, static_cast<MemoryDomainId>(MemoryAccounting::kMaxDomains));
+    DomainBoundAllocator badUnreg(ledger, 3u);
+    DomainBoundAllocator badInvalid(ledger, kInvalidMemoryDomain);
+    NOVA_CHECK(context, !badMax.Context().IsValid() && !badUnreg.Context().IsValid() && !badInvalid.Context().IsValid());
+    NOVA_CHECK(context, badMax.Allocate(32u, 16u) == nullptr && badUnreg.Allocate(32u, 16u) == nullptr &&
+                            badInvalid.Allocate(32u, 16u) == nullptr);
+
+    DomainBoundAllocator allocA(ledger, domA);
+    DomainBoundAllocator allocB(ledger, domB);
+    NOVA_CHECK(context, allocA.Context().IsValid() && allocB.Context().IsValid());
+
+    // Size-0 allocations, alignment guarantees, overflow/invalid-alignment OOM paths.
+    NOVA_CHECK(context, allocA.Allocate(16u, 0u) == nullptr);
+    NOVA_CHECK(context, allocA.Allocate(16u, 3u) == nullptr);
+    NOVA_CHECK(context, allocA.Allocate(SIZE_MAX, 16u) == nullptr);
+    NOVA_CHECK(context, allocA.Allocate(SIZE_MAX - 7u, 16u) == nullptr);
+    NOVA_CHECK(context, allocA.Failures() == 4u && allocA.ActiveBlocks() == 0u);
+
+    const size_t alignments[] = {1u, 2u, 4u, 8u, 16u, 64u, 256u};
+    for (size_t i = 0; i < sizeof(alignments) / sizeof(alignments[0]); ++i) {
+        const size_t align = alignments[i];
+        void* p0 = allocA.Allocate(0u, align);
+        NOVA_CHECK(context, p0 != nullptr);
+        if (p0 != nullptr) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(p0);
+            NOVA_CHECK(context, (addr & (align - 1u)) == 0u);
+            NOVA_CHECK(context, allocA.ActiveRequestedBytes() == 0u &&
+                                    allocA.ActiveReservedBytes() == DomainBoundAllocator::ReservedSizeFor(0u, align));
+            NOVA_CHECK(context, !allocA.Deallocate(p0, 1u, align));
+            NOVA_CHECK(context, !allocA.Deallocate(p0, 0u, align * 2u));
+            NOVA_CHECK(context, allocA.Deallocate(p0, 0u, align));
+        }
+    }
+    NOVA_CHECK(context, allocA.IsClean());
+
+    // Misaligned pointer with alignment=1 must be rejected without touching out-of-bounds memory.
+    void* byteAligned = allocA.Allocate(32u, 1u);
+    NOVA_CHECK(context, byteAligned != nullptr);
+    if (byteAligned != nullptr) {
+        void* shifted = static_cast<unsigned char*>(byteAligned) + 1u;
+        const uint64_t invalidBefore = allocA.InvalidFreeCount();
+        NOVA_CHECK(context, !allocA.Deallocate(shifted, 32u, 1u));
+        NOVA_CHECK(context, !allocA.MarkDeferredFree(shifted, 32u, 1u));
+        NOVA_CHECK(context, !allocA.CompleteDeferredFree(shifted, 32u, 1u));
+        NOVA_CHECK(context, allocA.InvalidFreeCount() == invalidBefore + 3u);
+        NOVA_CHECK(context, allocA.Deallocate(byteAligned, 32u, 1u));
+    }
+
+    // Realloc pattern: grow from 32B to 128B preserving payload, and failed grow keeps old block intact.
+    void* oldBuf = allocA.Allocate(32u, 16u);
+    NOVA_CHECK(context, oldBuf != nullptr);
+    if (oldBuf != nullptr) {
+        memset(oldBuf, 0x5A, 32u);
+        NOVA_CHECK(context, allocA.Allocate(SIZE_MAX, 16u) == nullptr);
+        NOVA_CHECK(context, allocA.ActiveBlocks() == 1u && allocA.ActiveRequestedBytes() == 32u);
+        void* newBuf = allocA.Allocate(128u, 32u);
+        NOVA_CHECK(context, newBuf != nullptr);
+        if (newBuf != nullptr) {
+            memcpy(newBuf, oldBuf, 32u);
+            NOVA_CHECK(context, allocA.Deallocate(oldBuf, 32u, 16u));
+            const unsigned char* bytes = static_cast<const unsigned char*>(newBuf);
+            bool preserved = true;
+            for (size_t i = 0; i < 32u; ++i) {
+                if (bytes[i] != 0x5Au) {
+                    preserved = false;
+                }
+            }
+            NOVA_CHECK(context, preserved);
+            NOVA_CHECK(context, allocA.Deallocate(newBuf, 128u, 32u));
+        } else {
+            NOVA_CHECK(context, allocA.Deallocate(oldBuf, 32u, 16u));
+        }
+    }
+    NOVA_CHECK(context, allocA.IsClean());
+
+    // Cross-domain MarkDeferredFree and CompleteDeferredFree must increment CrossDomainFreeCount.
+    void* blk = allocA.Allocate(64u, 16u);
+    NOVA_CHECK(context, blk != nullptr);
+    if (blk != nullptr) {
+        const uint64_t bCross0 = allocB.CrossDomainFreeCount();
+        const uint64_t bInvalid0 = allocB.InvalidFreeCount();
+        NOVA_CHECK(context, !allocB.MarkDeferredFree(blk, 64u, 16u));
+        NOVA_CHECK(context, allocB.CrossDomainFreeCount() == bCross0 + 1u);
+        NOVA_CHECK(context, allocB.InvalidFreeCount() == bInvalid0);
+        NOVA_CHECK(context, allocA.ActiveBlocks() == 1u && allocA.PendingFreeBlocks() == 0u);
+
+        NOVA_CHECK(context, allocA.MarkDeferredFree(blk, 64u, 16u));
+        NOVA_CHECK(context, !allocB.CompleteDeferredFree(blk, 64u, 16u));
+        NOVA_CHECK(context, allocB.CrossDomainFreeCount() == bCross0 + 2u);
+        NOVA_CHECK(context, allocB.InvalidFreeCount() == bInvalid0);
+        NOVA_CHECK(context, allocA.PendingFreeBlocks() == 1u);
+
+        NOVA_CHECK(context, allocA.CompleteDeferredFree(blk, 64u, 16u));
+    }
+
+    // Ledger-rejected MarkDeferredFree and CompleteDeferredFree must increment InvalidFreeCount.
+    void* blk2 = allocA.Allocate(64u, 16u);
+    NOVA_CHECK(context, blk2 != nullptr);
+    if (blk2 != nullptr) {
+        const uint64_t aInvalid0 = allocA.InvalidFreeCount();
+        NOVA_CHECK(context, ledger.OnFree(root, 64u, 64u, false));
+        NOVA_CHECK(context, !allocA.MarkDeferredFree(blk2, 64u, 16u));
+        NOVA_CHECK(context, allocA.InvalidFreeCount() == aInvalid0 + 1u);
+        NOVA_CHECK(context, ledger.OnAllocate(root, 64u, 64u));
+        NOVA_CHECK(context, allocA.MarkDeferredFree(blk2, 64u, 16u));
+
+        NOVA_CHECK(context, ledger.OnPendingFreeReleased(root, 64u));
+        NOVA_CHECK(context, !allocA.CompleteDeferredFree(blk2, 64u, 16u));
+        NOVA_CHECK(context, allocA.InvalidFreeCount() == aInvalid0 + 2u);
+        NOVA_CHECK(context, ledger.OnAllocate(root, 64u, 64u));
+        NOVA_CHECK(context, ledger.OnFree(root, 64u, 64u, true));
+        NOVA_CHECK(context, allocA.CompleteDeferredFree(blk2, 64u, 16u));
+    }
+    NOVA_CHECK(context, allocA.IsClean() && allocB.IsClean() && ledger.Global().reservedBytes == 0u);
+#else
+    (void)context;
+#endif
+}
+
+class HostTrimHardeningPool final : public IReclaimableMemoryPool {
+public:
+    HostTrimHardeningPool(const char* name, MemoryDomainId domain, uint64_t resident) noexcept
+        : m_name(name), m_domain(domain), m_resident(resident) {}
+
+    void SetInvalidStatusMode(bool enable) noexcept { m_returnInvalidStatus = enable; }
+    void SetReenterActions(HostMemoryTrimCoordinator* coord, IReclaimableMemoryPool* extraPool,
+                           TrimPoolHandle protectHandle) noexcept {
+        m_coord = coord;
+        m_extraPool = extraPool;
+        m_protectHandle = protectHandle;
+    }
+
+    [[nodiscard]] uint32_t TrimCalls() const noexcept { return m_trimCalls; }
+    [[nodiscard]] bool SawRegisterRejected() const noexcept { return m_registerRejected; }
+    [[nodiscard]] bool SawTrimAllRejected() const noexcept { return m_trimAllRejected; }
+
+    [[nodiscard]] const char* PoolName() const noexcept override { return m_name; }
+    [[nodiscard]] MemoryDomainId Domain() const noexcept override { return m_domain; }
+    [[nodiscard]] uint64_t ResidentBytes() const noexcept override { return m_resident; }
+    [[nodiscard]] uint64_t ReclaimableBytes() const noexcept override { return m_resident; }
+    [[nodiscard]] bool IsPinnedOrInFlight() const noexcept override { return false; }
+
+    [[nodiscard]] MemoryPoolTrimOutcome TrimBytes(uint64_t targetBytes) noexcept override {
+        ++m_trimCalls;
+        if (m_coord != nullptr) {
+            if (m_extraPool != nullptr) {
+                m_registerRejected = !m_coord->RegisterPool(m_extraPool, kTrimPriorityLow).IsValid();
+            }
+            const MemoryTrimResult nestedAll = m_coord->TrimAllReclaimableMemory();
+            m_trimAllRejected = (nestedAll.reclaimedBytes == 0u && nestedAll.failedPools == 1u);
+            if (m_protectHandle.IsValid()) {
+                (void)m_coord->BeginPoolInFlight(m_protectHandle);
+            }
+        }
+        MemoryPoolTrimOutcome out{};
+        if (m_returnInvalidStatus) {
+            out.status = static_cast<MemoryPoolTrimStatus>(99u);
+            out.residentBytesAfter = m_resident;
+            return out;
+        }
+        const uint64_t reclaimed = targetBytes < m_resident ? targetBytes : m_resident;
+        m_resident -= reclaimed;
+        out.status = MemoryPoolTrimStatus::Trimmed;
+        out.reclaimedBytes = reclaimed;
+        out.residentBytesAfter = m_resident;
+        return out;
+    }
+
+private:
+    const char* m_name = "";
+    MemoryDomainId m_domain = kInvalidMemoryDomain;
+    uint64_t m_resident = 0u;
+    uint32_t m_trimCalls = 0u;
+    bool m_returnInvalidStatus = false;
+    HostMemoryTrimCoordinator* m_coord = nullptr;
+    IReclaimableMemoryPool* m_extraPool = nullptr;
+    TrimPoolHandle m_protectHandle{};
+    bool m_registerRejected = false;
+    bool m_trimAllRejected = false;
+};
+
+void HostMemoryTrimLeasesReentrancyAndUnknownStatus(TestContext& context) {
+    HostMemoryTrimCoordinator coord;
+    HostTrimHardeningPool highPool("high", 0u, 4096u);
+    HostTrimHardeningPool midPool("mid", 1u, 4096u);
+    HostTrimHardeningPool badStatusPool("bad_status", 2u, 4096u);
+    HostTrimHardeningPool extraPool("extra", 3u, 4096u);
+    badStatusPool.SetInvalidStatusMode(true);
+
+    const TrimPoolHandle hHigh = coord.RegisterPool(&highPool, kTrimPriorityHigh);
+    const TrimPoolHandle hMid = coord.RegisterPool(&midPool, kTrimPriorityNormal);
+    const TrimPoolHandle hBad = coord.RegisterPool(&badStatusPool, kTrimPriorityLow);
+    NOVA_CHECK(context, hHigh.IsValid() && hMid.IsValid() && hBad.IsValid());
+
+    // Nested active leases protect midPool until every lease ends.
+    NOVA_CHECK(context, coord.BeginPoolInFlight(hMid));
+    NOVA_CHECK(context, coord.BeginPoolInFlight(hMid));
+    NOVA_CHECK(context, coord.EndPoolInFlight(hMid));
+    NOVA_CHECK(context, coord.IsPoolPinnedOrInFlight(hMid));
+    NOVA_CHECK(context, !coord.UnregisterPool(hMid));
+    NOVA_CHECK(context, coord.EndPoolInFlight(hMid));
+    NOVA_CHECK(context, !coord.IsPoolPinnedOrInFlight(hMid));
+
+    // Mid-trim callback: reentrant RegisterPool & TrimAllReclaimableMemory rejected,
+    // acquiring a lease on midPool skips midPool within the same pass, and unknown
+    // MemoryPoolTrimStatus from badStatusPool is counted as a failure.
+    highPool.SetReenterActions(&coord, &extraPool, hMid);
+    const MemoryTrimResult res = coord.TrimAllReclaimableMemory();
+    NOVA_CHECK(context, highPool.SawRegisterRejected());
+    NOVA_CHECK(context, highPool.SawTrimAllRejected());
+    NOVA_CHECK(context, res.reclaimedBytes == 4096u);
+    NOVA_CHECK(context, res.trimmedPools == 1u);
+    NOVA_CHECK(context, res.skippedPinnedPools == 1u && midPool.TrimCalls() == 0u);
+    NOVA_CHECK(context, res.failedPools == 1u && coord.TotalFailedPools() == 1u);
+    NOVA_CHECK(context, res.remainingResidentBytes == 8192u);
+
+    // Release lease acquired during trim and reclaim midPool.
+    NOVA_CHECK(context, coord.EndPoolInFlight(hMid));
+    badStatusPool.SetInvalidStatusMode(false);
+    const MemoryTrimResult res2 = coord.TrimAllReclaimableMemory();
+    NOVA_CHECK(context, res2.reclaimedBytes == 8192u && res2.failedPools == 0u && res2.remainingResidentBytes == 0u);
+    NOVA_CHECK(context, coord.UnregisterPool(hHigh) && coord.UnregisterPool(hMid) && coord.UnregisterPool(hBad));
+}
+
+void HashDeterminismSeedsNullAndRotateEdgeCases(TestContext& context) {
+    // RotateLeft64 must handle 0 and >= 64 shift counts without UB (including constexpr).
+    constexpr uint64_t kPattern = UINT64_C(0x0123456789ABCDEF);
+    static_assert(RotateLeft64(kPattern, 0u) == kPattern);
+    static_assert(RotateLeft64(kPattern, 64u) == kPattern);
+    static_assert(RotateLeft64(kPattern, 65u) == RotateLeft64(kPattern, 1u));
+    static_assert(RotateLeft64(kPattern, 128u) == kPattern);
+    NOVA_CHECK(context, RotateLeft64(kPattern, 0u) == kPattern);
+    NOVA_CHECK(context, RotateLeft64(kPattern, 64u) == kPattern);
+    NOVA_CHECK(context, RotateLeft64(kPattern, 65u) == RotateLeft64(kPattern, 1u));
+
+    // Null pointer with non-zero length must behave consistently as empty (0 bytes)
+    // across both Fnv1a64 and Hash64, matching length-0 non-null pointers for all seeds.
+    NOVA_CHECK(context, Fnv1a64(nullptr, 0u) == kFnvOffsetBasis64);
+    NOVA_CHECK(context, Fnv1a64(nullptr, 16u) == kFnvOffsetBasis64);
+    const uint64_t seeds[] = {0u, 1u, 42u, UINT64_C(0xDEADBEEFCAFEBABE), UINT64_MAX};
+    for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); ++i) {
+        const uint64_t seed = seeds[i];
+        const uint64_t emptyPtr = Hash64("", 0u, seed);
+        NOVA_CHECK(context, Hash64(nullptr, 0u, seed) == emptyPtr);
+        NOVA_CHECK(context, Hash64(nullptr, 16u, seed) == emptyPtr);
+        NOVA_CHECK(context, Hash64(StringView(), seed) == emptyPtr);
+    }
+    NOVA_CHECK(context, Hash64("", 0u, 0u) == UINT64_C(18245329596460922824));
+    NOVA_CHECK(context, Hash64(nullptr, 16u, 0u) == UINT64_C(18245329596460922824));
+    NOVA_CHECK(context, Hash64("hello", 5u, 0u) == UINT64_C(8598028013266430258));
+    NOVA_CHECK(context, Hash64("hello", 5u, 42u) == UINT64_C(2054570879657029220));
+    NOVA_CHECK(context, Hash64("", 0u, 0u) != Hash64("", 0u, 1u));
+    NOVA_CHECK(context, Hash64("", 0u, 1u) != Hash64("", 0u, UINT64_MAX));
+
+    // Unaligned input invariance across all stripe/tail boundaries (0..72 bytes) and seeds.
+    alignas(16) unsigned char baseBuf[80]{};
+    for (size_t i = 0; i < 72u; ++i) {
+        baseBuf[i] = static_cast<unsigned char>((i * 53u + 17u) & 0xFFu);
+    }
+    const size_t lengths[] = {0u, 1u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 31u, 32u, 33u, 63u, 64u, 72u};
+    for (size_t shift = 1u; shift <= 7u; ++shift) {
+        unsigned char shifted[80]{};
+        memcpy(shifted + shift, baseBuf, 72u);
+        for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); ++li) {
+            const size_t len = lengths[li];
+            NOVA_CHECK(context, Hash64(baseBuf, len, 0u) == Hash64(shifted + shift, len, 0u));
+            NOVA_CHECK(context, Hash64(baseBuf, len, UINT64_C(0x123456789ABCDEF0)) ==
+                                    Hash64(shifted + shift, len, UINT64_C(0x123456789ABCDEF0)));
+            NOVA_CHECK(context, Fnv1a64(baseBuf, len) == Fnv1a64(shifted + shift, len));
+        }
+    }
+}
+
 } // namespace
 
 void RunAccountingTests(TestContext& context) {
@@ -1448,6 +1970,14 @@ void RunAccountingTests(TestContext& context) {
             ResidencyConcurrentSyncZeroTearsD03);
     RunCase(context, "CORE13-D04 SyncFromLedger and SyncFromSession monotonic peakLiveAllocationCount",
             ResidencySyncPeakLiveHighWatermarkD04);
+    RunCase(context, "R7-ACCT-01 zero-byte underflow, out-of-range domain and concurrent copy stress",
+            AccountingZeroByteUnderflowAndConcurrentCopy);
+    RunCase(context, "R7-DBA-01 DomainBoundAllocator alignment, size-0, realloc and cross-domain deferred",
+            DomainBoundAllocatorHardeningEdgeCases);
+    RunCase(context, "R7-TRIM-01 HostMemoryTrimCoordinator nested leases, reentrancy and unknown status",
+            HostMemoryTrimLeasesReentrancyAndUnknownStatus);
+    RunCase(context, "R7-HASH-01 RotateLeft64, null/empty seeds and unaligned determinism",
+            HashDeterminismSeedsNullAndRotateEdgeCases);
 }
 
 } // namespace nova::test

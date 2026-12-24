@@ -270,6 +270,7 @@ public:
                 break;
             case MemoryPoolTrimStatus::RefusedHostReturn:
             case MemoryPoolTrimStatus::Failed:
+            default:
                 ++result.failedPools;
                 break;
             }

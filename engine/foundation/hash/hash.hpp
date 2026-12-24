@@ -17,7 +17,8 @@ inline constexpr uint64_t kFnvOffsetBasis64 = UINT64_C(14695981039346656037);
 inline constexpr uint64_t kFnvPrime64 = UINT64_C(1099511628211);
 
 [[nodiscard]] inline constexpr uint64_t RotateLeft64(uint64_t value, uint32_t bits) noexcept {
-    return (value << bits) | (value >> ((64u - bits) & 63u));
+    const uint32_t shift = bits & 63u;
+    return (value << shift) | (value >> ((64u - shift) & 63u));
 }
 
 [[nodiscard]] inline constexpr uint64_t Mix64(uint64_t value) noexcept {
@@ -104,39 +105,36 @@ inline constexpr uint64_t kXxhPrime5 = UINT64_C(2870177450012600261);
 // bit-identical to upstream xxHash; versioned as nova.kHashAlgorithmVersion=1.
 [[nodiscard]] inline uint64_t Hash64(const void* data, size_t size, uint64_t seed = 0) noexcept {
     const unsigned char* bytes = static_cast<const unsigned char*>(data);
+    const size_t effectiveSize = bytes != nullptr ? size : 0;
     uint64_t accumulator1 = seed + detail::kXxhPrime1 + detail::kXxhPrime2;
     uint64_t accumulator2 = seed + detail::kXxhPrime2;
     uint64_t accumulator3 = seed;
     uint64_t accumulator4 = seed - detail::kXxhPrime1;
     size_t offset = 0;
-    if (bytes != nullptr) {
-        while (offset + 32 <= size) {
-            accumulator1 = detail::XxhStripRound(accumulator1, detail::ReadLe64(bytes + offset));
-            accumulator2 = detail::XxhStripRound(accumulator2, detail::ReadLe64(bytes + offset + 8));
-            accumulator3 = detail::XxhStripRound(accumulator3, detail::ReadLe64(bytes + offset + 16));
-            accumulator4 = detail::XxhStripRound(accumulator4, detail::ReadLe64(bytes + offset + 24));
-            offset += 32;
-        }
+    while (effectiveSize - offset >= 32) {
+        accumulator1 = detail::XxhStripRound(accumulator1, detail::ReadLe64(bytes + offset));
+        accumulator2 = detail::XxhStripRound(accumulator2, detail::ReadLe64(bytes + offset + 8));
+        accumulator3 = detail::XxhStripRound(accumulator3, detail::ReadLe64(bytes + offset + 16));
+        accumulator4 = detail::XxhStripRound(accumulator4, detail::ReadLe64(bytes + offset + 24));
+        offset += 32;
     }
     uint64_t hash = RotateLeft64(accumulator1, 1) + RotateLeft64(accumulator2, 7) +
                     RotateLeft64(accumulator3, 12) + RotateLeft64(accumulator4, 18);
-    hash += static_cast<uint64_t>(size) * detail::kXxhPrime1;
-    if (bytes != nullptr) {
-        while (offset + 8 <= size) {
-            hash ^= detail::XxhStripRound(0, detail::ReadLe64(bytes + offset));
-            hash = RotateLeft64(hash, 27) * detail::kXxhPrime1 + detail::kXxhPrime4;
-            offset += 8;
-        }
-        if (offset + 4 <= size) {
-            hash ^= static_cast<uint64_t>(detail::ReadLe32(bytes + offset)) * detail::kXxhPrime1;
-            hash = RotateLeft64(hash, 23) * detail::kXxhPrime2 + detail::kXxhPrime3;
-            offset += 4;
-        }
-        while (offset < size) {
-            hash ^= static_cast<uint64_t>(bytes[offset]) * detail::kXxhPrime5;
-            hash = RotateLeft64(hash, 11) * detail::kXxhPrime1;
-            ++offset;
-        }
+    hash += static_cast<uint64_t>(effectiveSize) * detail::kXxhPrime1;
+    while (effectiveSize - offset >= 8) {
+        hash ^= detail::XxhStripRound(0, detail::ReadLe64(bytes + offset));
+        hash = RotateLeft64(hash, 27) * detail::kXxhPrime1 + detail::kXxhPrime4;
+        offset += 8;
+    }
+    if (effectiveSize - offset >= 4) {
+        hash ^= static_cast<uint64_t>(detail::ReadLe32(bytes + offset)) * detail::kXxhPrime1;
+        hash = RotateLeft64(hash, 23) * detail::kXxhPrime2 + detail::kXxhPrime3;
+        offset += 4;
+    }
+    while (offset < effectiveSize) {
+        hash ^= static_cast<uint64_t>(bytes[offset]) * detail::kXxhPrime5;
+        hash = RotateLeft64(hash, 11) * detail::kXxhPrime1;
+        ++offset;
     }
     return detail::XxhAvalanche(hash);
 }

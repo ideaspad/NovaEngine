@@ -25,7 +25,7 @@ namespace nova {
 class DomainBoundAllocator : public IAllocator {
 public:
     DomainBoundAllocator(MemoryAccounting& accounting, MemoryDomainId domain) noexcept
-        : m_instanceId(domain < accounting.DomainCount() ? NextAllocatorInstanceId() : 0),
+        : m_instanceId(ResolveInstanceId(accounting, domain)),
           m_accounting(accounting), m_domain(domain) {}
 
     ~DomainBoundAllocator() override = default;
@@ -108,14 +108,17 @@ public:
 private:
     [[nodiscard]] bool DeallocateLocked(void* ptr, size_t sizeBytes, size_t alignment, void*& raw) noexcept {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        if (ptr == nullptr || !IsValidAlignment(alignment) ||
-            addr < sizeof(BlockHeader) || (addr & (alignment - 1u)) != 0u) {
+        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+            ++m_invalidFreeCount;
+            return false;
+        }
+        const size_t effectiveAlignment = alignment > alignof(BlockHeader) ? alignment : alignof(BlockHeader);
+        if (addr < sizeof(BlockHeader) || (addr & (effectiveAlignment - 1u)) != 0u) {
             ++m_invalidFreeCount;
             return false;
         }
         BlockHeader header{};
-        memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)),
-               sizeof(BlockHeader));
+        memcpy(&header, reinterpret_cast<const void*>(addr - sizeof(BlockHeader)), sizeof(BlockHeader));
         if (header.magic != kMagic) {
             ++m_invalidFreeCount;
             return false;
@@ -124,11 +127,10 @@ private:
             ++m_crossDomainFreeCount;
             return false;
         }
-        if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment) {
-            ++m_invalidFreeCount;
-            return false;
-        }
-        if (header.deferred != 0) {
+        if (m_instanceId == 0 || header.requestedSize != sizeBytes || header.requestedAlignment != alignment ||
+            header.deferred != 0 || m_activeBlocks == 0 ||
+            m_activeRequestedBytes < static_cast<uint64_t>(header.requestedSize) ||
+            m_activeReservedBytes < static_cast<uint64_t>(header.reservedSize)) {
             ++m_invalidFreeCount;
             return false;
         }
@@ -137,7 +139,7 @@ private:
             ++m_invalidFreeCount;
             return false;
         }
-        void* headerPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader));
+        void* headerPtr = reinterpret_cast<void*>(addr - sizeof(BlockHeader));
         ZeroHeaderMagic(headerPtr);
         --m_activeBlocks;
         m_activeRequestedBytes -= static_cast<uint64_t>(header.requestedSize);
@@ -153,26 +155,39 @@ public:
     [[nodiscard]] bool MarkDeferredFree(void* ptr, size_t sizeBytes, size_t alignment) noexcept {
         MemoryAccounting::Guard guard(m_accounting);
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        if (ptr == nullptr || !IsValidAlignment(alignment) ||
-            addr < sizeof(BlockHeader) || (addr & (alignment - 1u)) != 0u) {
+        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+            ++m_invalidFreeCount;
+            return false;
+        }
+        const size_t effectiveAlignment = alignment > alignof(BlockHeader) ? alignment : alignof(BlockHeader);
+        if (addr < sizeof(BlockHeader) || (addr & (effectiveAlignment - 1u)) != 0u) {
             ++m_invalidFreeCount;
             return false;
         }
         BlockHeader header{};
-        memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)),
-               sizeof(BlockHeader));
-        if (header.magic != kMagic || header.ownerInstanceId != m_instanceId || header.domain != m_domain ||
-            header.requestedSize != sizeBytes || header.requestedAlignment != alignment || header.deferred != 0) {
+        memcpy(&header, reinterpret_cast<const void*>(addr - sizeof(BlockHeader)), sizeof(BlockHeader));
+        if (header.magic != kMagic) {
+            ++m_invalidFreeCount;
+            return false;
+        }
+        if (header.ownerInstanceId != m_instanceId || header.domain != m_domain) {
+            ++m_crossDomainFreeCount;
+            return false;
+        }
+        if (m_instanceId == 0 || header.requestedSize != sizeBytes || header.requestedAlignment != alignment ||
+            header.deferred != 0 || m_activeBlocks == 0 ||
+            m_activeRequestedBytes < static_cast<uint64_t>(header.requestedSize) ||
+            m_activeReservedBytes < static_cast<uint64_t>(header.reservedSize)) {
             ++m_invalidFreeCount;
             return false;
         }
         if (!m_accounting.FreeLocked(m_domain, static_cast<uint64_t>(header.requestedSize),
                                      static_cast<uint64_t>(header.reservedSize), true)) {
+            ++m_invalidFreeCount;
             return false;
         }
         header.deferred = 1;
-        memcpy(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)), &header,
-               sizeof(BlockHeader));
+        memcpy(reinterpret_cast<void*>(addr - sizeof(BlockHeader)), &header, sizeof(BlockHeader));
         --m_activeBlocks;
         m_activeRequestedBytes -= static_cast<uint64_t>(header.requestedSize);
         m_activeReservedBytes -= static_cast<uint64_t>(header.reservedSize);
@@ -198,23 +213,36 @@ public:
 private:
     [[nodiscard]] bool CompleteDeferredFreeLocked(void* ptr, size_t sizeBytes, size_t alignment, void*& raw) noexcept {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        if (ptr == nullptr || !IsValidAlignment(alignment) ||
-            addr < sizeof(BlockHeader) || (addr & (alignment - 1u)) != 0u) {
+        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+            ++m_invalidFreeCount;
+            return false;
+        }
+        const size_t effectiveAlignment = alignment > alignof(BlockHeader) ? alignment : alignof(BlockHeader);
+        if (addr < sizeof(BlockHeader) || (addr & (effectiveAlignment - 1u)) != 0u) {
             ++m_invalidFreeCount;
             return false;
         }
         BlockHeader header{};
-        memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)),
-               sizeof(BlockHeader));
-        if (header.magic != kMagic || header.ownerInstanceId != m_instanceId || header.domain != m_domain ||
-            header.requestedSize != sizeBytes || header.requestedAlignment != alignment || header.deferred != 1) {
+        memcpy(&header, reinterpret_cast<const void*>(addr - sizeof(BlockHeader)), sizeof(BlockHeader));
+        if (header.magic != kMagic) {
+            ++m_invalidFreeCount;
+            return false;
+        }
+        if (header.ownerInstanceId != m_instanceId || header.domain != m_domain) {
+            ++m_crossDomainFreeCount;
+            return false;
+        }
+        if (m_instanceId == 0 || header.requestedSize != sizeBytes || header.requestedAlignment != alignment ||
+            header.deferred != 1 || m_pendingFreeBlocks == 0 ||
+            m_pendingFreeBytes < static_cast<uint64_t>(header.reservedSize)) {
             ++m_invalidFreeCount;
             return false;
         }
         if (!m_accounting.CompleteLocked(m_domain, static_cast<uint64_t>(header.reservedSize))) {
+            ++m_invalidFreeCount;
             return false;
         }
-        void* headerPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader));
+        void* headerPtr = reinterpret_cast<void*>(addr - sizeof(BlockHeader));
         header.deferred = 0;
         memcpy(headerPtr, &header, sizeof(BlockHeader));
         ZeroHeaderMagic(headerPtr);
@@ -269,6 +297,11 @@ private:
     static_assert(sizeof(BlockHeader) % alignof(BlockHeader) == 0);
     static_assert(offsetof(BlockHeader, magic) == 0);
     static constexpr uint64_t kMagic = UINT64_C(0x4E4F5641444F4D31);
+
+    [[nodiscard]] static uint64_t ResolveInstanceId(MemoryAccounting& accounting, MemoryDomainId domain) noexcept {
+        MemoryAccounting::Guard guard(accounting);
+        return accounting.IsValidDomain(domain) ? NextAllocatorInstanceId() : 0u;
+    }
 
     static void ZeroHeaderMagic(void* headerPtr) noexcept {
         volatile unsigned char* magicBytes = static_cast<volatile unsigned char*>(headerPtr);
