@@ -478,6 +478,10 @@ Result<Array<uint8_t>> EncodePrefabTreeNptr(const PrefabTree& tree, AllocatorCon
             return FailDiag(outDiag, ErrorCode::InvalidArgument, tree.rootAssetGuid, "fields", i, fld.fieldId,
                             "unknown field value kind");
         }
+        if (valueBlob.Size() > UINT32_MAX) {
+            return FailDiag(outDiag, ErrorCode::SizeOverflow, tree.rootAssetGuid, "values", i, fld.fieldId,
+                            "value blob overflow");
+        }
         (void)fieldOffsets.TryPushBack(startOff);
         (void)fieldSizes.TryPushBack(static_cast<uint32_t>(valueBlob.Size()) - startOff);
     }
@@ -508,8 +512,12 @@ Result<Array<uint8_t>> EncodePrefabTreeNptr(const PrefabTree& tree, AllocatorCon
     }
 
     const size_t prefix = wrapNbl1 ? 4u : 0u;
+    size_t totalOutBytes = 0u;
+    if (!CheckAddSize(prefix, bodyBytes, totalOutBytes) || totalOutBytes > UINT32_MAX) {
+        return FailDiag(outDiag, ErrorCode::SizeOverflow, tree.rootAssetGuid, "header", 0u, 0u, "output size overflow");
+    }
     Array<uint8_t> out(allocator);
-    if (!PrepareColumn(out, static_cast<uint32_t>(prefix + bodyBytes), uint8_t{0})) {
+    if (!PrepareColumn(out, static_cast<uint32_t>(totalOutBytes), uint8_t{0})) {
         return FailDiag(outDiag, ErrorCode::OutOfMemory, tree.rootAssetGuid, "buffer", 0u, 0u, "output buffer");
     }
 
@@ -777,7 +785,7 @@ Result<PrefabTree> DecodePrefabTreeNptr(Span<const uint8_t> bytes, AssetGUID ass
             const StringView sv(reinterpret_cast<const char*>(vp), valBytes);
             Result<FieldValue> fv = FieldValue::FromString(allocator, sv);
             if (!fv) {
-                return FailDiag(outDiag, fv.Code(), assetGuid, "fields", i, fieldId, "invalid utf8 string");
+                return FailDiag(outDiag, fv.Code(), assetGuid, "fields", i, fieldId, fv.GetError().message);
             }
             val = std::move(fv.Value());
             break;
@@ -1252,7 +1260,8 @@ struct ExpandedNode {
                         Result<FieldValue> cloned = sf.value.Clone(alloc);
                         if (!cloned) {
                             activeStack.PopBack();
-                            return cloned.GetError();
+                            return FailDiag(outDiag, cloned.Code(), assetGuid, "fields", static_cast<uint32_t>(f),
+                                            sf.fieldId, cloned.GetError().message);
                         }
                         ef.current = std::move(cloned.Value());
                     }
@@ -1460,14 +1469,16 @@ void MarkExpandedSubtreeDeleted(Array<ExpandedNode>& nodes, uint32_t rootIdx) no
                 if (field->hasPrevLayer) {
                     Result<FieldValue> restored = field->prevLayer.Clone(alloc);
                     if (!restored) {
-                        return restored.GetError();
+                        return FailDiag(outDiag, restored.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                        restored.GetError().message);
                     }
                     field->current = std::move(restored.Value());
                     field->hasRefTarget = field->prevHasRefTarget;
                     if (field->prevHasRefTarget) {
                         Result<PrefabSourceRefTarget> rt = field->prevRefTarget.Clone(alloc);
                         if (!rt) {
-                            return rt.GetError();
+                            return FailDiag(outDiag, rt.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                            rt.GetError().message);
                         }
                         field->refTarget = std::move(rt.Value());
                     }
@@ -1491,14 +1502,16 @@ void MarkExpandedSubtreeDeleted(Array<ExpandedNode>& nodes, uint32_t rootIdx) no
                 // Save previous layer value so a subsequent ClearField restores it.
                 Result<FieldValue> saved = field->current.Clone(alloc);
                 if (!saved) {
-                    return saved.GetError();
+                    return FailDiag(outDiag, saved.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                    saved.GetError().message);
                 }
                 field->prevLayer = std::move(saved.Value());
                 field->prevHasRefTarget = field->hasRefTarget;
                 if (field->hasRefTarget) {
                     Result<PrefabSourceRefTarget> rt = field->refTarget.Clone(alloc);
                     if (!rt) {
-                        return rt.GetError();
+                        return FailDiag(outDiag, rt.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                        rt.GetError().message);
                     }
                     field->prevRefTarget = std::move(rt.Value());
                 }
@@ -1509,13 +1522,15 @@ void MarkExpandedSubtreeDeleted(Array<ExpandedNode>& nodes, uint32_t rootIdx) no
                     field->hasRefTarget = true;
                     Result<PrefabSourceRefTarget> rt = ov.refTarget.Clone(alloc);
                     if (!rt) {
-                        return rt.GetError();
+                        return FailDiag(outDiag, rt.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                        rt.GetError().message);
                     }
                     field->refTarget = std::move(rt.Value());
                 } else {
                     Result<FieldValue> cloned = ov.fieldValue.Clone(alloc);
                     if (!cloned) {
-                        return cloned.GetError();
+                        return FailDiag(outDiag, cloned.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                        cloned.GetError().message);
                     }
                     field->current = std::move(cloned.Value());
                     field->hasRefTarget = false;
@@ -1528,13 +1543,15 @@ void MarkExpandedSubtreeDeleted(Array<ExpandedNode>& nodes, uint32_t rootIdx) no
                     nf.hasRefTarget = true;
                     Result<PrefabSourceRefTarget> rt = ov.refTarget.Clone(alloc);
                     if (!rt) {
-                        return rt.GetError();
+                        return FailDiag(outDiag, rt.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                        rt.GetError().message);
                     }
                     nf.refTarget = std::move(rt.Value());
                 } else {
                     Result<FieldValue> cloned = ov.fieldValue.Clone(alloc);
                     if (!cloned) {
-                        return cloned.GetError();
+                        return FailDiag(outDiag, cloned.Code(), assetGuid, "overrides", i, ov.fieldId,
+                                        cloned.GetError().message);
                     }
                     nf.current = std::move(cloned.Value());
                 }
@@ -1561,6 +1578,9 @@ Result<PrefabTree> PrefabSourceLibrary::Expand(AssetGUID assetGuid, const Compon
                                                PrefabTreeDiagnostic* outDiag) const noexcept {
     if (outDiag) {
         *outDiag = {};
+    }
+    if (!IsValidAssetGuid(assetGuid)) {
+        return FailDiag(outDiag, ErrorCode::InvalidArgument, assetGuid, "header", 0u, 0u, "zero asset guid");
     }
     // Resolve variant base chain (derived -> ... -> rootBase).
     Array<AssetGUID> variantChain(m_alloc);
@@ -1786,7 +1806,8 @@ Result<PrefabTree> PrefabSourceLibrary::Expand(AssetGUID assetGuid, const Compon
                 } else {
                     Result<FieldValue> cloned = ef.current.Clone(m_alloc);
                     if (!cloned) {
-                        return cloned.GetError();
+                        return FailDiag(outDiag, cloned.Code(), assetGuid, "fields", canonicalIdx, ef.id,
+                                        cloned.GetError().message);
                     }
                     if (!GrowArrayChecked(tree.fields, tree.fields.Size() + 1u) ||
                         !tree.fields.TryPushBack(PrefabTreeField(ef.id, std::move(cloned.Value())))) {
@@ -1904,9 +1925,17 @@ namespace {
                 return FailDiag(outDiag, ErrorCode::InvalidState, tree.rootAssetGuid, "callerOverrides", i, ov.fieldId,
                                 "field unknown or not overridable");
             }
+            if (ov.hasRefTarget) {
+                return FailDiag(outDiag, ErrorCode::InvalidArgument, tree.rootAssetGuid, "callerOverrides", i,
+                                ov.fieldId, "refTarget override not supported on compiled tree");
+            }
             if (ov.fieldValue.kind != schema->kind || !ov.fieldValue.IsValidValue()) {
                 return FailDiag(outDiag, ErrorCode::IncompatibleContent, tree.rootAssetGuid, "callerOverrides", i,
                                 ov.fieldId, "caller override field type mismatch");
+            }
+            if (ov.fieldValue.kind == FieldValueKind::RefIndex && ov.fieldValue.refIndex >= tree.refs.Size()) {
+                return FailDiag(outDiag, ErrorCode::InvalidArgument, tree.rootAssetGuid, "callerOverrides", i,
+                                ov.fieldValue.refIndex, "caller override ref index out of bounds");
             }
             const PrefabTreeComponent& comp = tree.components.Data()[compIdx];
             bool updated = false;
@@ -1915,7 +1944,8 @@ namespace {
                 if (pf.fieldId == ov.fieldId) {
                     Result<FieldValue> cloned = ov.fieldValue.Clone(alloc);
                     if (!cloned) {
-                        return cloned.GetError();
+                        return FailDiag(outDiag, cloned.Code(), tree.rootAssetGuid, "callerOverrides", i, ov.fieldId,
+                                        cloned.GetError().message);
                     }
                     pf.value = std::move(cloned.Value());
                     updated = true;
@@ -1969,7 +1999,7 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
 
     Result<PrefabTree> clonedTree = inputTree.Clone(allocator);
     if (!clonedTree) {
-        return clonedTree.GetError();
+        return FailDiag(outDiag, clonedTree.Code(), rootGuid, "tree", 0u, 0u, clonedTree.GetError().message);
     }
     PrefabTree& tree = clonedTree.Value();
     tree.rootAssetGuid = rootGuid;
@@ -1988,11 +2018,17 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
     const uint32_t nodesPerInst = static_cast<uint32_t>(tree.nodes.Size());
     const uint32_t compsPerInst = static_cast<uint32_t>(tree.components.Size());
 
-    // Pre-check total entity capacity.
+    // Pre-check total entity and component batch counts (also bounds TempBatchKey 1..total).
     size_t totalNodes = 0u;
-    if (!CheckByteSize(count, nodesPerInst, totalNodes) || totalNodes > scene.Entities().AvailableCount()) {
+    if (!CheckByteSize(count, nodesPerInst, totalNodes) || totalNodes >= UINT32_MAX ||
+        totalNodes > scene.Entities().AvailableCount()) {
         return FailDiag(outDiag, ErrorCode::OutOfCapacity, rootGuid, "capacity", 0u, totalNodes,
                         "insufficient entity capacity");
+    }
+    size_t totalComps = 0u;
+    if (!CheckByteSize(count, compsPerInst, totalComps) || totalComps >= UINT32_MAX) {
+        return FailDiag(outDiag, ErrorCode::Overflow, rootGuid, "components", 0u, totalComps,
+                        "component batch count overflow");
     }
 
     // Pre-check per-type component slot capacity.
@@ -2060,6 +2096,10 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
     // Pre-derive ALL node UUIDs across all `count` instances and verify zero collisions.
     const uint64_t baseInstanceId =
         options.useExplicitInstanceId ? options.explicitInstanceId : scene.NextInstanceSequence();
+    if (static_cast<uint64_t>(count) > UINT64_MAX - baseInstanceId) {
+        return FailDiag(outDiag, ErrorCode::Overflow, rootGuid, "batch", 0u, baseInstanceId,
+                        "instance id sequence overflow");
+    }
     Array<EntityUUID> derivedUuids(allocator);
     if (!derivedUuids.Reserve(totalNodes)) {
         return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "uuid", 0u, 0u, "oom");
@@ -2088,7 +2128,18 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
     }
 
     // Build one unified atomic SceneCommand batch for all `count` instances.
+    const size_t setParentPerInst = (nodesPerInst > 0u ? static_cast<size_t>(nodesPerInst - 1u) : 0u) +
+                                    (options.parentIsRoot ? 0u : 1u);
+    size_t cmdsPerInst = 0u;
+    size_t totalCmds = 0u;
+    if (!CheckAddSize(nodesPerInst, setParentPerInst, cmdsPerInst) ||
+        !CheckAddSize(cmdsPerInst, compsPerInst, cmdsPerInst) || !CheckByteSize(count, cmdsPerInst, totalCmds)) {
+        return FailDiag(outDiag, ErrorCode::SizeOverflow, rootGuid, "commands", 0u, 0u, "command count overflow");
+    }
     Array<SceneCommand> cmds(allocator);
+    if (totalCmds > 0u && !cmds.Reserve(totalCmds)) {
+        return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "commands", 0u, 0u, "oom");
+    }
     for (uint32_t inst = 0; inst < count; ++inst) {
         const uint32_t nodeKeyBase = inst * nodesPerInst + 1u;
         const uint32_t compKeyBase = inst * compsPerInst + 1u;
@@ -2101,24 +2152,18 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
             const EntityUUID uuid = derivedUuids.Data()[static_cast<size_t>(inst) * nodesPerInst + n];
             SceneCommand spawn = SceneCommand::MakeSpawn(allocator, uuid, nodeKeyBase + n, localMat, tn.siblingOrder,
                                                          tn.active, tn.visible, ColorLinearRGBA::White());
-            if (!GrowArrayChecked(cmds, cmds.Size() + 1u) || !cmds.TryPushBack(std::move(spawn))) {
-                return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "commands", n, 0u, "oom");
-            }
+            (void)cmds.TryPushBack(std::move(spawn));
             if (n == 0u) {
                 if (!options.parentIsRoot) {
                     SceneCommand setP = SceneCommand::MakeSetParentTemp(allocator, nodeKeyBase + n, options.parent, 0u,
                                                                         false, false, true, tn.siblingOrder);
-                    if (!GrowArrayChecked(cmds, cmds.Size() + 1u) || !cmds.TryPushBack(std::move(setP))) {
-                        return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "commands", n, 0u, "oom");
-                    }
+                    (void)cmds.TryPushBack(std::move(setP));
                 }
             } else {
                 SceneCommand setP = SceneCommand::MakeSetParentTemp(
                     allocator, nodeKeyBase + n, EntityRef{}, nodeKeyBase + tn.parentIndex, false, false, true,
                     tn.siblingOrder);
-                if (!GrowArrayChecked(cmds, cmds.Size() + 1u) || !cmds.TryPushBack(std::move(setP))) {
-                    return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "commands", n, 0u, "oom");
-                }
+                (void)cmds.TryPushBack(std::move(setP));
             }
         }
         for (uint32_t c = 0; c < compsPerInst; ++c) {
@@ -2133,18 +2178,41 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
                     const PrefabTreeField& pf = tree.fields.Data()[tc.fieldStart + f];
                     Result<FieldValue> cloned = pf.value.Clone(allocator);
                     if (!cloned) {
-                        return cloned.GetError();
+                        return FailDiag(outDiag, cloned.Code(), rootGuid, "fields", c, pf.fieldId,
+                                        cloned.GetError().message);
                     }
                     (void)addC.initialFields.TryPushBack(ComponentFieldEntry(pf.fieldId, std::move(cloned.Value())));
                 }
             }
-            if (!GrowArrayChecked(cmds, cmds.Size() + 1u) || !cmds.TryPushBack(std::move(addC))) {
-                return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "commands", c, 0u, "oom");
-            }
+            (void)cmds.TryPushBack(std::move(addC));
         }
     }
 
+    // Pre-reserve ALL output storage & BatchCommitReceipt BEFORE CommitBatch so that once CommitBatch
+    // publishes entities/components, output population and ref remapping perform zero fallible allocations.
+    Array<PrefabTreeInstance> instances(allocator);
+    if (!instances.Reserve(count)) {
+        return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "instances", 0u, 0u, "oom");
+    }
+    for (uint32_t inst = 0; inst < count; ++inst) {
+        PrefabTreeInstance outInst(allocator);
+        outInst.rootAssetGuid = rootGuid;
+        outInst.world = scene.World();
+        outInst.instanceId = baseInstanceId + inst;
+        if ((nodesPerInst > 0u && !outInst.nodes.Reserve(nodesPerInst)) ||
+            (compsPerInst > 0u && !outInst.components.Reserve(compsPerInst))) {
+            return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "instances", inst, 0u, "oom");
+        }
+        (void)instances.TryPushBack(std::move(outInst));
+    }
+
     BatchCommitReceipt receipt(allocator);
+    if ((totalNodes > 0u && !receipt.entities.Reserve(totalNodes)) ||
+        (totalComps > 0u && !receipt.components.Reserve(totalComps)) ||
+        (totalComps > 0u && !receipt.notifications.Reserve(totalComps))) {
+        return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "receipt", 0u, 0u, "oom");
+    }
+
     Result<void> commitRes =
         scene.CommitBatch(cmds.AsSpan(), &receipt, options.postUpdateHook, options.postUpdateUserData);
     if (!commitRes) {
@@ -2152,24 +2220,13 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
                         commitRes.GetError().message);
     }
 
-    // Build output instances & resolve/remap every RefIndex field to live EntityRef/ComponentRef + UUID.
-    Array<PrefabTreeInstance> instances(allocator);
-    if (!instances.Reserve(count)) {
-        return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "instances", 0u, 0u, "oom");
-    }
-
+    // Infallible post-commit publish: populate pre-reserved instances & remap every RefIndex field in-place.
     for (uint32_t inst = 0; inst < count; ++inst) {
         const uint32_t nodeKeyBase = inst * nodesPerInst + 1u;
         const uint32_t compKeyBase = inst * compsPerInst + 1u;
 
-        PrefabTreeInstance outInst(allocator);
-        outInst.rootAssetGuid = rootGuid;
-        outInst.world = scene.World();
-        outInst.instanceId = baseInstanceId + inst;
+        PrefabTreeInstance& outInst = instances.Data()[inst];
         outInst.commitVersion = receipt.commitVersion;
-        if (!outInst.nodes.Reserve(nodesPerInst) || !outInst.components.Reserve(compsPerInst)) {
-            return FailDiag(outDiag, ErrorCode::OutOfMemory, rootGuid, "instances", inst, 0u, "oom");
-        }
 
         for (uint32_t n = 0; n < nodesPerInst; ++n) {
             const EntityRef eRef = receipt.FindEntity(nodeKeyBase + n);
@@ -2183,7 +2240,7 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
                 InstantiatedTreeComponent{c, tc.nodeIndex, tc.typeGuid, tc.componentKey, cRef});
         }
 
-        // Remap all RefIndex fields on this instance's components.
+        // Remap all RefIndex fields on this instance's components (field already exists from initialFields -> 0 allocs).
         for (uint32_t c = 0; c < compsPerInst; ++c) {
             const PrefabTreeComponent& tc = tree.components.Data()[c];
             const ComponentRef cRef = outInst.components.Data()[c].ref;
@@ -2215,7 +2272,6 @@ Result<Array<PrefabTreeInstance>> InstantiatePrefabTreeBatch(PresentationScene& 
                                                          FieldAccessDomain::Authoritative);
             }
         }
-        (void)instances.TryPushBack(std::move(outInst));
     }
 
     if (!options.useExplicitInstanceId) {

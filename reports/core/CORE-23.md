@@ -70,4 +70,34 @@
 
 ## 非认领范围源码审计观察（只读记录，不修改）
 
-- **`engine/scene/presentation/prefab_tree.cpp`（不在本任务写集内）**：`InstantiatePrefabTreeBatch`（[prefab_tree.cpp](../../engine/scene/presentation/prefab_tree.cpp#L2147-L2172)）在 `scene.CommitBatch(...)`（L2148–2149）已经向 `PresentationScene` 发布实体与组件之后，才对输出容器执行 `instances.Reserve(count)`（L2157）与 `outInst.nodes.Reserve(...)` / `outInst.components.Reserve(...)`（L2170）。若在 `CommitBatch` 成功后的输出预留阶段触发 OOM，将返回 `ErrorCode::OutOfMemory` 而已发布的实体/组件滞留在场景中且 `NextInstanceSequence` 未推进。因 `engine/scene/presentation/` 不在 CORE-23 认领写集内，此处仅只读留档，建议后续由 `PresentationScene` 责任包将输出容器预留前移至 `CommitBatch` 之前。
+- **`engine/scene/presentation/prefab_tree.cpp`（已于 Round 5 `r5-core23-ptree` 闭环修复，见下文）**：原 `InstantiatePrefabTreeBatch`（基线 `670cb16` 原 L2147–L2172）在 `scene.CommitBatch(...)` 发布实体与组件之后才对 `instances`、`outInst.nodes`、`outInst.components` 执行 `Reserve()`，且未预先预留 `BatchCommitReceipt`。下文记录 Round 5 完整修复与 4 目标复测证据。
+- **`engine/scene/presentation/presentation_hierarchy.cpp`（只读观察，不在本轮写集内）**：`PresentationScene::CommitBatch` Phase 2e（[presentation_hierarchy.cpp](../../engine/scene/presentation/presentation_hierarchy.cpp#L1390-L1419)）在 Phase 2c 已创建新实体并写入 `m_nodes` 之后仍存在基于 `scene.m_alloc` 的 `PrepareColumn(candCompLiveRef, ...)` 与 `m_components.Add` 字段克隆分配；若 `scene` 自身分配器在 Phase 2e 触发 OOM 仍可能残留部分实体。本轮严守独占写集未修改该文件，建议后续由 `PresentationScene` 核心包前移 Phase 2e 预留。
+
+## Round 5 后置修复记录（`r5-core23-ptree`，`prefab_tree.cpp` + `instance_pool.cpp`）
+
+本轮（基线 `670cb16`，独占写集 `engine/scene/presentation/prefab_tree.{hpp,cpp}`、`engine/scene/presentation/instance_pool.cpp`、`reports/core/CORE-23.md`，Owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）闭环修复 `InstantiatePrefabTreeBatch` 的 `CommitBatch` 后置 OOM 孤儿实体缺陷及同批审计发现的 7 项边界/OOM/状态一致性缺陷（严格零 STL，`prefab_tree.hpp` 零 ABI 改动）。
+
+### 修复清单（严格零 STL，遵守 ADR-0012）
+
+| 编号 | 位置与根因 | 修复方案 | 复测结果 |
+| --- | --- | --- | --- |
+| `R5-D1` | [prefab_tree.cpp](../../engine/scene/presentation/prefab_tree.cpp#L2189-L2277) `InstantiatePrefabTreeBatch` 在 `scene.CommitBatch(...)` 之后调用 `instances.Reserve(count)` 与 `outInst.{nodes,components}.Reserve(...)`，且未预留 `BatchCommitReceipt` 导致 `CommitBatch` Phase 2c/2e 在 OOM 下静默丢弃 `TempEntityBinding`/`TempComponentBinding` | 在 `scene.CommitBatch(...)` 之前一次性预计算并预留 `cmds`、`instances`、每个 `outInst.nodes` / `outInst.components` 及 `receipt.{entities,components,notifications}`，并校验 `totalNodes`/`totalComps`/`baseInstanceId + count` 上界；`CommitBatch` 成功后发布与 `RefIndex` 原地回填严格零分配（`postCommitAllocs=0`） | 修前 `S1` N-th OOM 扫出孤儿实体、槽位泄漏与静默成功；修后 32 个分配点单点+连续 OOM 全 0 孤儿、0 泄漏、立即恢复通过 |
+| `R5-D2` | [prefab_tree.cpp](../../engine/scene/presentation/prefab_tree.cpp#L1614-L1616) `PrefabSourceLibrary::Expand(kInvalidAssetGuid)` 跳过 `while` 循环后对空 `variantChain` 执行 `Data()[Size()-1]` 空指针越界 | 入口增加 `if (!IsValidAssetGuid(assetGuid))` 守卫，返回 `ErrorCode::InvalidArgument` 并填写 `outDiag` | `S3a` 通过（MSVC + WASM Release/UBSan/ASan） |
+| `R5-D3` | [prefab_tree.cpp](../../engine/scene/presentation/prefab_tree.cpp#L1953-L1964) `ApplyCallerOverridesToTree` 在 `ValidatePrefabTree` 之后运行且未校验 `RefIndex` 越界及 `hasRefTarget`，可在回填阶段越界读 `tree.refs` | 拒绝编译树上的 `ov.hasRefTarget` 并校验 `ov.fieldValue.refIndex < tree.refs.Size()` | `S3b` 通过（0 越界、0 副作用） |
+| `R5-D4` | `prefab_tree.cpp` 多处 `Clone`/`FromString` 失败直接返回 `GetError()` 未填写 `PrefabTreeDiagnostic`，及 `EncodePrefabTreeNptr` 两处 32 位尺寸截断风险（L410/L484） | 统一经 `FailDiag` 填充 `outDiag`；补齐 `valueBlob.Size() > UINT32_MAX` 与 `CheckAddSize(prefix, bodyBytes, totalOutBytes) <= UINT32_MAX` 守卫 | `S1`/`S2`/`S3d`/`S3e` 全量 OOM 扫描 `diag.code == OutOfMemory` 100% 一致 |
+| `R5-D5` | [instance_pool.cpp](../../engine/scene/presentation/instance_pool.cpp#L109-L120) `AcquireFromBucket` 依赖隐式预留；`RequestAsync`（L200-L220）在 `m_tickets` 扩容前自增 `m_nextRequestId` | `AcquireFromBucket` 在 `InstantiatePrefabTree` 前显式 `bucket.slots.Reserve(bucket.maxSlots)`；`RequestAsync` 先预留 `m_tickets` 并守卫 `UINT64_MAX` 溢出后再递增 `m_nextRequestId` | `S2a`/`S2b` 通过（OOM 后 `requestId` 仍严格从 `1` 递增） |
+| `R5-D6` | [instance_pool.cpp](../../engine/scene/presentation/instance_pool.cpp#L325-L345) `Release` 先递增 `slot.generation`/清空 `slot.instance` 后忽略 `scene.CommitBatch(Destroy)` 返回值，导致销毁 OOM 时实体滞留场景而槽位被回收 | 先执行 `scene.CommitBatch(Destroy)`，失败时立即返回错误并保持槽位 `Active`/句柄完好；成功后再推进代次、清空实例与流转状态；补齐 `CompleteTail` `tailGeneration` 回绕防零与 `HotReplace` `catalogEpoch` 溢出守卫 | `S2c`/`S2d` 通过（销毁 OOM 零孤儿、重试即回收） |
+
+### Round 5 实跑验证（仓外 `%TEMP%\nova-r5-core23\`）
+
+探针源码：`%TEMP%\nova-r5-core23\probe\probe_r5_ptree.cpp`（SHA-256 `ABB1F29EEF708A90DA63D0A210B3B5B5004581CBC68FCEF4E1F037DA2C2C35A9`，`cpp_violations == 0`）。
+
+| 运行项 | 目标 / 构建档 | 退出码 | 实测结果与摘要 |
+| --- | --- | ---: | --- |
+| R5-0 修前基线复现 | MSVC 19.44 x64 Release（基线 `670cb16`，`--safe-prefix`） | `1` | `S1_BASELINE totalAllocs=36`；`R5_PTREE_PROBE checks=2861 failures=251 digest=777b0306c19492c9`（精确复现 post-`CommitBatch` 孤儿实体、`receipt` 静默丢绑定、`RequestAsync` ID 泄漏、`Release` 吞错与 `outDiag` 缺失） |
+| R5-1 `nova_p04_scene_tests` + `nova_scene_tests` (MSVC 修后) | MSVC 19.44 x64 Release (`/W4 /WX /GR- /EHs-c-`) | `0` | `P04 scene tests: 6/6 passed (active_bytes=0)`；`nova_scene_tests: 43/43 passed`（规范轨迹 SHA-256 `96471a1bc070bc19f4848619f62ccd644b342b42a63781b56b2b1b36912135ca`） |
+| R5-2 `probe_r5_ptree` (MSVC 修后) | MSVC 19.44 x64 Release | `0` | `S1_BASELINE totalAllocs=32 allocsAtPostUpdate=32 postCommitAllocs=0`；`R5_PTREE_PROBE checks=3200 failures=0 digest=4b185070ca96d04b` |
+| R5-3 `nova_p04_scene_tests` + `nova_scene_tests` + `probe_r5_ptree` (WASM Release) | Emscripten 3.1.41 wasm32 Release + Node v26.13.0 | `0` | `P04 scene tests: 6/6 passed (active_bytes=0)`；`nova_scene_tests: 43/43 passed`；`S1_BASELINE totalAllocs=32 allocsAtPostUpdate=32 postCommitAllocs=0`；`R5_PTREE_PROBE checks=3200 failures=0 digest=4b185070ca96d04b`（与 MSVC 逐位一致） |
+| R5-4 `probe_r5_ptree` (WASM UBSan + ASan) | Emscripten 3.1.41 wasm32 `-fsanitize={undefined,address} -fno-sanitize-recover=all` | `0` | UBSan 与 ASan 双档均 `0` 报错，输出逐位一致：`postCommitAllocs=0`、`R5_PTREE_PROBE checks=3200 failures=0 digest=4b185070ca96d04b` |
+| R5-5 `engine/scene/verify.py` (WASM 纯度) | Emscripten 3.1.41 wasm32 Release | `0` | 16 份公共头（含 `prefab_tree.hpp`、`instance_pool.hpp`）独立编译通过；7 项最小 WASM 导入；`43/43 passed 96471a1b...`；变异体第 3 步 `Total` 差异命中；源码无漂移 |
+| R5-6 零 STL 与文档门禁 | Python 3.14.6 | `0` | `prefab_tree.hpp` / `prefab_tree.cpp` / `instance_pool.cpp` / `probe_r5_ptree.cpp` 均 `ZERO_STL_VIOLATIONS 0`；`python -B scripts/check_docs.py` 退出 `0` |

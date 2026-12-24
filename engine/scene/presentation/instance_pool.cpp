@@ -126,6 +126,9 @@ Result<PoolInstanceRef> PrefabInstancePool::AcquireFromBucket(PresentationScene&
         if (bucket.slots.Size() >= bucket.maxSlots) {
             return Fail(ErrorCode::OutOfCapacity, "pool bucket exhausted");
         }
+        if (!bucket.slots.Reserve(bucket.maxSlots)) {
+            return Fail(ErrorCode::OutOfMemory, "pool slots");
+        }
     }
 
     PrefabTreeInstantiateOptions instOpts = options;
@@ -206,11 +209,17 @@ Result<AsyncInstantiateTicket> PrefabInstancePool::RequestAsync(const Presentati
     if (PendingTicketCount() >= m_maxPendingTickets) {
         return Fail(ErrorCode::OutOfCapacity, "async ticket capacity");
     }
+    if (m_nextRequestId == UINT64_MAX) {
+        return Fail(ErrorCode::Overflow, "async request id overflow");
+    }
+    if (!GrowArrayChecked(m_tickets, m_tickets.Size() + 1u)) {
+        return Fail(ErrorCode::OutOfMemory, "async tickets");
+    }
 
     AsyncInstantiateTicket ticket{};
     ticket.session = m_session;
     ticket.world = m_worldKey;
-    ticket.requestId = m_nextRequestId++;
+    ticket.requestId = m_nextRequestId;
     ticket.catalogEpoch = m_catalogEpoch;
     ticket.bucketIndex = bucketIdx;
     ticket.assetGuid = key.assetGuid;
@@ -218,10 +227,8 @@ Result<AsyncInstantiateTicket> PrefabInstancePool::RequestAsync(const Presentati
     ticket.parent = parent;
     ticket.parentIsRoot = parentIsRoot;
 
-    if (!GrowArrayChecked(m_tickets, m_tickets.Size() + 1u) ||
-        !m_tickets.TryPushBack(TicketRecord{ticket, AsyncTicketState::Pending})) {
-        return Fail(ErrorCode::OutOfMemory, "async tickets");
-    }
+    (void)m_tickets.TryPushBack(TicketRecord{ticket, AsyncTicketState::Pending});
+    ++m_nextRequestId;
     return ticket;
 }
 
@@ -330,7 +337,18 @@ Result<void> PrefabInstancePool::Release(PresentationScene& scene, PoolInstanceR
         detachedTransform = rootNode->worldMatrix;
     }
 
-    // Immediately invalidate visible handle generation BEFORE destroying entities.
+    // Destroy the instance subtree in the scene FIRST (cascades to all children & components).
+    // CommitBatch invokes no callbacks when postUpdateHook == nullptr; if it fails (e.g. OOM),
+    // leave the pool slot intact so no live scene entities are orphaned.
+    if (scene.IsAlive(rootEntity)) {
+        SceneCommand destroyCmd = SceneCommand::MakeDestroy(m_alloc, rootEntity);
+        Result<void> destroyRes = scene.CommitBatch(Span<const SceneCommand>(&destroyCmd, 1u));
+        if (!destroyRes) {
+            return destroyRes.GetError();
+        }
+    }
+
+    // Invalidate visible handle generation & release slot instance ownership.
     if (slot.generation >= m_maxSlotGeneration) {
         slot.state = PoolSlotState::Retired;
     } else {
@@ -338,12 +356,6 @@ Result<void> PrefabInstancePool::Release(PresentationScene& scene, PoolInstanceR
     }
     slot.activeInstanceId = 0u;
     slot.runtimeState = {};
-
-    // Destroy the instance subtree in the scene (cascades to all children & components).
-    if (scene.IsAlive(rootEntity)) {
-        SceneCommand destroyCmd = SceneCommand::MakeDestroy(m_alloc, rootEntity);
-        (void)scene.CommitBatch(Span<const SceneCommand>(&destroyCmd, 1u));
-    }
     slot.instance = PrefabTreeInstance(m_alloc);
 
     if (slot.state == PoolSlotState::Retired) {
@@ -380,7 +392,11 @@ Result<void> PrefabInstancePool::CompleteTail(TailLeaseRef lease) noexcept {
     if (slot.state != PoolSlotState::DrainingTail || slot.tailGeneration != lease.tailGeneration) {
         return Fail(ErrorCode::StaleLease, "stale tail lease");
     }
-    ++slot.tailGeneration;
+    if (slot.tailGeneration == UINT32_MAX) {
+        slot.tailGeneration = 1u;
+    } else {
+        ++slot.tailGeneration;
+    }
     slot.state = PoolSlotState::WaitingFence;
     TryRecycleSlot(slot);
     return {};
@@ -492,6 +508,9 @@ Result<PoolBucketKey> PrefabInstancePool::HotReplace(const PresentationScene& sc
     }
     clonedPlan.Value().rootAssetGuid = assetGuid;
 
+    if (m_catalogEpoch == UINT64_MAX) {
+        return Fail(ErrorCode::Overflow, "catalog epoch overflow");
+    }
     const uint64_t nextEpoch = m_catalogEpoch + 1u;
     const PoolBucketKey newKey{m_worldKey, nextEpoch, assetGuid, newContentDigest, layoutVersion};
 
