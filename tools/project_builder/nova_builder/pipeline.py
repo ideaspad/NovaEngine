@@ -35,7 +35,13 @@ from .baker_bridge import (
 from .crypto import ed25519_public_key, ed25519_sign, sha256_hex
 from .enhanced_profile import EnhancedProfileError, resolve_presentation_profile
 from .spine_admission import admitted_checkout, official_spine_required, require_web_spine_catalog
-from .locale_graph import FIXED_LOCALES, locale_assets, resolve_locale_graph
+from .locale_graph import (
+    FIXED_LOCALES,
+    audit_locale_tables,
+    locale_assets,
+    parse_locale_csv,
+    resolve_locale_graph,
+)
 from .manifest import canonical_json_bytes, compute_separate_digests, validate_manifest
 from .path_safety import PathTraversalError, safe_join, validate_identifier
 from .prewarm import (
@@ -5482,6 +5488,7 @@ def run_project_check(
                     locale_files[tag] = matches[0]
 
     locale_key_sets: dict[str, tuple[str, set[str]]] = {}
+    locale_parsed_tables: dict[str, tuple[str, dict[str, dict[str, Any]]]] = {}
     for tag, loc_rel in sorted(locale_files.items()):
         if not isinstance(loc_rel, str) or loc_rel not in validated_deps:
             diagnostics.append(_make_diagnostic(
@@ -5493,28 +5500,15 @@ def run_project_check(
                 message=f"Locale '{tag}' file '{loc_rel}' must be listed in requiredProjectFiles and exist on disk",
             ))
             continue
-        csv_diags, key_set = _check_locale_csv_diagnostics(loc_rel, validated_deps[loc_rel].read_bytes())
+        loc_payload = validated_deps[loc_rel].read_bytes()
+        csv_diags, key_set = _check_locale_csv_diagnostics(loc_rel, loc_payload)
         diagnostics.extend(csv_diags)
         locale_key_sets[tag] = (loc_rel, key_set)
-
-    # Cross-locale key parity warning (helpful DX without blocking intentional fallback).
-    if len(locale_key_sets) > 1:
-        all_keys: set[str] = set()
-        for _, ks in locale_key_sets.values():
-            all_keys.update(ks)
-        for tag, (loc_rel, ks) in sorted(locale_key_sets.items()):
-            missing_keys = sorted(all_keys - ks)
-            if missing_keys:
-                sample = ", ".join(missing_keys[:5])
-                suffix = f" (+{len(missing_keys) - 5} more)" if len(missing_keys) > 5 else ""
-                diagnostics.append(_make_diagnostic(
-                    severity="warning",
-                    category="locales",
-                    code="locale_missing_keys",
-                    file=loc_rel,
-                    line=1,
-                    message=f"Locale '{tag}' is missing {len(missing_keys)} key(s) present in other locales: {sample}{suffix}",
-                ))
+        if not any(d["severity"] == "error" for d in csv_diags):
+            try:
+                locale_parsed_tables[tag] = (loc_rel, parse_locale_csv(loc_payload))
+            except ValueError:
+                pass
 
     locale_graph_obj: Any = None
     graph_rel = r2d_raw.get("localeFallbackGraphJson")
@@ -5574,6 +5568,87 @@ def run_project_check(
                 file=err_file,
                 line=err_line,
                 message=str(exc),
+            ))
+
+    # Cross-locale key parity warning (helpful DX without blocking intentional fallback).
+    if len(locale_key_sets) > 1:
+        all_keys: set[str] = set()
+        for _, ks in locale_key_sets.values():
+            all_keys.update(ks)
+        for tag, (loc_rel, ks) in sorted(locale_key_sets.items()):
+            missing_keys = sorted(all_keys - ks)
+            if missing_keys:
+                sample = ", ".join(missing_keys[:5])
+                suffix = f" (+{len(missing_keys) - 5} more)" if len(missing_keys) > 5 else ""
+                diagnostics.append(_make_diagnostic(
+                    severity="warning",
+                    category="locales",
+                    code="locale_missing_keys",
+                    file=loc_rel,
+                    line=1,
+                    message=f"Locale '{tag}' is missing {len(missing_keys)} key(s) present in other locales: {sample}{suffix}",
+                ))
+
+    # Placeholder parity, empty translations, and .rml/.das key reference audit.
+    if locale_parsed_tables:
+        audit_base: str | None = None
+        if isinstance(locale_graph_obj, dict):
+            cand_default = locale_graph_obj.get("defaultLocale")
+            if isinstance(cand_default, str) and cand_default in locale_parsed_tables:
+                audit_base = cand_default
+        if audit_base is None:
+            cand_initial = r2d_raw.get("initialLocale")
+            if isinstance(cand_initial, str) and cand_initial in locale_parsed_tables:
+                audit_base = cand_initial
+
+        source_texts: dict[str, str] = {}
+        for dep_rel, dep_path in sorted(validated_deps.items()):
+            if dep_rel.lower().endswith((".rml", ".das")) and dep_path.is_file():
+                try:
+                    source_texts[dep_rel] = dep_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
+
+        audit_res = audit_locale_tables(
+            {tag: entries for tag, (_, entries) in locale_parsed_tables.items()},
+            base_locale=audit_base,
+            source_files=source_texts,
+        )
+        for issue in audit_res["placeholderIssues"]:
+            tag = issue["locale"]
+            loc_rel = locale_parsed_tables[tag][0]
+            diag_code = (
+                "locale_malformed_placeholder"
+                if issue["kind"] == "malformed_placeholder"
+                else "locale_placeholder_mismatch"
+            )
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="locales",
+                code=diag_code,
+                file=loc_rel,
+                line=issue.get("line") or 1,
+                message=issue["message"],
+            ))
+        for tag, stats in sorted(audit_res["locales"].items()):
+            loc_rel, entries = locale_parsed_tables[tag]
+            for empty_key in stats["emptyKeys"]:
+                diagnostics.append(_make_diagnostic(
+                    severity="warning",
+                    category="locales",
+                    code="locale_empty_translation",
+                    file=loc_rel,
+                    line=entries[empty_key].get("line") or 1,
+                    message=f"Locale '{tag}' key '{empty_key}' has an empty translation",
+                ))
+        for ref in audit_res["missingReferencedKeys"]:
+            diagnostics.append(_make_diagnostic(
+                severity="warning",
+                category="locales",
+                code="locale_missing_referenced_key",
+                file=ref["file"],
+                line=ref["line"],
+                message=f"Referenced locale key '{ref['key']}' ({ref['kind']}) is not defined in any locale table",
             ))
 
     # ---- 5. VFX / Emitter Preflight ----
