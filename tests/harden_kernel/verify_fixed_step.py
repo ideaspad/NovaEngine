@@ -55,7 +55,20 @@ def main() -> None:
     matrix = run(out, "fixed_step", ["node", str(script)]).strip()
     if matrix != "PASS C04 fixed=72 display=8 reference=2 shutdown=3":
         raise SystemExit(f"Unexpected matrix report {matrix}")
-    print(json.dumps({"original": base.strip().splitlines()[-1], "matrix": matrix}))
+    core07_30_script = out / "test_harden_kernel.js"
+    run(out, "compile_core07_30", [
+        "em++", "-std=c++20", "-O2", "-DNDEBUG", "-Wall", "-Wextra", "-Werror",
+        "-ffp-contract=off", "-fno-exceptions", "-fno-rtti", "-Iengine/foundation",
+        "-Iengine/kernel/core", "-Iengine/kernel/jobs", "-Iengine/platform/core",
+        str(HERE / "test_harden_kernel.cpp"), str(out / "kernel/libnova_kernel.a"),
+        str(out / "kernel/libnova_jobs.a"), str(out / "platform/libnova_platform_core.a"),
+        str(out / "libnova_foundation.a"), "-sENVIRONMENT=node", "-sWASM_ASYNC_COMPILATION=0",
+        "-sALLOW_MEMORY_GROWTH=1", "-sEXIT_RUNTIME=1", "-sSTACK_OVERFLOW_CHECK=2", "-o", str(core07_30_script),
+    ])
+    core07_30 = run(out, "core07_30", ["node", str(core07_30_script)]).strip()
+    if not core07_30.startswith("PASS CORE07_CORE30_KERNEL ") or "failures=0 leaks=0" not in core07_30:
+        raise SystemExit(f"Unexpected core07_30 report {core07_30}")
+    print(json.dumps({"original": base.strip().splitlines()[-1], "matrix": matrix, "core07_30": core07_30}))
 
 
 if __name__ == "__main__":

@@ -1034,6 +1034,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     for (uint32_t i = 0; i < count && Published() && m_frameError.IsOk(); ++i) {
         const uint64_t prevTick = m_tick;
         const uint64_t attemptTick = prevTick + 1;
+        const KernelTimeScaleController prevTimeScale = m_timeScale;
         m_tick = attemptTick;
         m_currentStage = Stage::First;
         Invoke(Stage::First, static_cast<float>(step));
@@ -1058,6 +1059,9 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         }
         if (!m_frameError.IsOk() || !Published()) {
             m_tick = prevTick;
+            m_timeScale = prevTimeScale;
+            m_frameTime.timeScale = m_timeScale.TimeScale();
+            m_frameTime.hitstopActive = wasHitstop || m_timeScale.IsHitstopActive();
             const Error stepErr = !m_frameError.IsOk() ? m_frameError : Fail(ErrorCode::Canceled, "shutdown");
             const Stage failStage = !m_frameError.IsOk() ? m_failedStage : m_currentStage;
             report.hasError = true;
@@ -1093,7 +1097,13 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         if (realtime && Published() && m_timeScale.IsHitstopActive()) {
             // Hitstop triggered during this fixed step: halt remaining substeps
             // in this frame and discard unexecuted whole-step backlog so resume has no catch-up spike.
-            m_accumulatorTicks %= stepTicks;
+            const uint64_t remainderTicks = m_accumulatorTicks % stepTicks;
+            const uint64_t substepDropTicks = m_accumulatorTicks - remainderTicks;
+            if (substepDropTicks > 0) {
+                AddDroppedTicks(substepDropTicks);
+                report.substepDroppedTicks += substepDropTicks;
+            }
+            m_accumulatorTicks = remainderTicks;
             m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
             m_frameTime.visualDt = 0.0f;
             m_frameTime.hitstopActive = true;
@@ -1113,6 +1123,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     }
     m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
     m_frameTime.timeScale = m_timeScale.TimeScale();
+    m_frameTime.hitstopActive = wasHitstop || m_timeScale.IsHitstopActive();
     const float displayDelta = (realtime && wasHitstop) ? 0.0f : frameDelta;
     double renderStartSec = 0.0;
     double renderEndSec = 0.0;

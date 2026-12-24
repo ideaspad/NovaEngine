@@ -137,7 +137,8 @@ public:
     // return with no frame error and Published() == true, after m_tick and accumulator deduction
     // are finalized. Must be allocation-free and infallible.
     // onRollback(committedTick, failedStage, firstError) runs if a fixed step fails or is
-    // interrupted by Shutdown, after CurrentTick() is restored to committedTick.
+    // interrupted by Shutdown, after CurrentTick() and TimeScaleController() (timeScale/hitstop)
+    // are restored to pre-step state.
     // Optional onSeal(attemptTick) runs after all PostUpdate observers, before
     // consuming time. It must return a refusal before publishing an irreversible
     // change. Once accepted, no other callback intervenes before confirmation.
