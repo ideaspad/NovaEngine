@@ -91,11 +91,19 @@ private:
 
 inline LeaseSpace::LeaseSpace(AllocatorContext allocator, size_t frameCapacityBytes,
                               size_t crossFrameCapacityBytes) noexcept
-    : m_frameArena(allocator, frameCapacityBytes, kMaxLeaseAlignment),
-      m_crossArena(allocator, crossFrameCapacityBytes, kMaxLeaseAlignment) {}
+    : m_frameArena(crossFrameCapacityBytes != 0 ? allocator : AllocatorContext{}, frameCapacityBytes,
+                   kMaxLeaseAlignment),
+      m_crossArena(m_frameArena.IsValid() ? allocator : AllocatorContext{}, crossFrameCapacityBytes,
+                   kMaxLeaseAlignment) {
+    if (!m_crossArena.IsValid()) {
+        // Partial construction rollback: never retain the frame arena or allow
+        // partial use when the cross-frame arena fails to allocate.
+        m_frameArena = LinearArena{};
+    }
+}
 
 inline bool LeaseSpace::BeginFrame() noexcept {
-    if (!m_frameArena.IsValid() || m_frameEpoch == UINT64_MAX) {
+    if (!IsValid() || m_frameEpoch == UINT64_MAX) {
         return false;
     }
     ++m_frameEpoch;
@@ -136,7 +144,7 @@ inline bool LeaseSpace::AllocateInternal(LinearArena& arena, LeaseKind kind, siz
 }
 
 inline bool LeaseSpace::AllocateFrame(size_t sizeBytes, size_t alignment, Lease& outLease) noexcept {
-    if (m_frameEpoch == 0) {
+    if (!IsValid() || m_frameEpoch == 0) {
         return false;
     }
     if (!AllocateInternal(m_frameArena, LeaseKind::Frame, sizeBytes, alignment, outLease)) {
@@ -147,6 +155,9 @@ inline bool LeaseSpace::AllocateFrame(size_t sizeBytes, size_t alignment, Lease&
 }
 
 inline bool LeaseSpace::AllocateCrossFrame(size_t sizeBytes, size_t alignment, Lease& outLease) noexcept {
+    if (!IsValid()) {
+        return false;
+    }
     if (!AllocateInternal(m_crossArena, LeaseKind::CrossFrame, sizeBytes, alignment, outLease)) {
         return false;
     }
@@ -218,7 +229,7 @@ inline bool LeaseSpace::Release(const Lease& lease) noexcept {
 }
 
 inline bool LeaseSpace::ResetCrossFrameIfIdle() noexcept {
-    if (m_crossLeaseCount != 0) {
+    if (!IsValid() || m_crossLeaseCount != 0) {
         return false;
     }
     m_crossArena.Reset();
