@@ -1,5 +1,15 @@
 # 当前交接
 
+## 2026-12-24 · Wave 8 全栈 E2E 外部游戏流水线与统一零 STL C++20 集成测试（`a565b48..68db489`）
+
+- **Wave 8 核心落地（`a565b48..68db489`，2 个提交，严格遵守 [ADR-0012](adr/0012-stl-boundary.md) 与 [ADR-0022](adr/0022-showcase-regression.md)，详见 [工程欠项](engineering/TECH_DEBT.md)）**：
+  1. **Waves 1–7 外部游戏全链路 E2E 流水线与 `starter-2d` 本地化占位符对等（`789a0be`）**：在 [scaffold.py](../tools/project_builder/nova_builder/scaffold.py) 为 `starter-2d` 的 `en.csv` / `zh-CN.csv` 增补含 `{placeholder}` 与复数占位符的 `hud.toast.locale_switched` 及 `hud.toast.burst_summary`；在 [test_e2e_scaffold_game.py](../tools/project_builder/test_e2e_scaffold_game.py) 新增 `test_waves_1_to_7_full_external_game_pipeline`，在仓外独立外部游戏目录串联验证 Waves 1–7 完整开发者流水线（`project_builder` 套件 **258/258** 通过）。
+  2. **统一零 STL C++20 全栈集成测试 `nova_wave_integration_tests`（`68db489`）**：在 [engine/runtime_2d/CMakeLists.txt](../engine/runtime_2d/CMakeLists.txt) 与 [test_wave_integration.cpp](../engine/runtime_2d/tests/test_wave_integration.cpp) 落地统一零 STL C++20 集成测试（**278/278** 项检查通过，零 GPU `liveResources` 与零 `HeapAllocator` 泄漏），在单个活跃 `Runtime2DApp` 会话中联合验证 Waves 1–7 全部核心子系统：显式多线程 `InitializeWithWorkers` + 固定步变换/可见性 + C23 `TelemetryCollector` / C24 `LocalProbe` 挂载、启动 JSON 主题挂载/事务切换/坏主题回滚、`"__nova_ui"` 脚本命令（`toast`/`tab`/`confirm`/`vlist`/`chat` 防 `<script>`/`<button>` RML 注入与 `richtext.set`）、C13 `LayoutParagraph` 混合 LTR/RTL + 组合音标 + ZWJ 彩色 Emoji 与 `UiSystem` 字素簇光标编辑（诚实断言 `certified == false`）、多节点 VFX Flipbook/速度拉伸/染色统一覆盖与回滚、C19 反射 `CompareSchemas`/`MigrateRecord`、C24 `InspectSceneJson()`（`jobs`/`uiTheme`/`vfx`/`scripting`）及干净 `Restart()` + `Shutdown()` 零泄漏校验。
+- **诚实就绪度与外部阻塞（严禁外推）**：
+  - 25 个保留领域成熟度维持 **`L3`（25/25，`0 L4/L5`）**，**`product_release_gate = BLOCKED`**；
+  - 复杂文本与 RTL 仍为 **未认证（`certified = false`）**；
+  - **macOS / Xcode 27+ 编译与归档（含 Wave 6 iOS/Metal 宿主清单真机实测）、Android NDK 实编与物理 Android 真机复测（含 `StaticLayout` JNI 桥与 Wave 5 清单/`.so` 插件加载）、物理 iOS 真机 Metal/Safari、非 Adreno Android 物理多 GPU（ARM Mali / Immortalis）、正式生产签名与已批工具链锁、第 2 款独立外部游戏及人工 `BLIND-03` / `PILOT-01..04`** 仍为外部阻塞项。
+
 ## 2026-12-24 · Wave 7 CLI i18n 工具链、Web 安全富文本/聊天桥与 QA `localeAudit` 门禁（`262aeae..a565b48`）
 
 - **Wave 7 核心落地（`262aeae..a565b48`，3 个提交，严格遵守 [ADR-0012](adr/0012-stl-boundary.md) 与 [ADR-0022](adr/0022-showcase-regression.md)）**：

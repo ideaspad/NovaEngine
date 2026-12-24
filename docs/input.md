@@ -1,6 +1,6 @@
 # 输入动作与映射系统规范（Input System）
 
-[总纲 §4.1、§5](architecture.md) · [平台](platform.md) · [屏幕坐标](camera.md) · [UI 与窗口栈](ui.md) · [Probe](ai-probe.md) · [交付总表](engineering/PRODUCTION_READINESS.md)
+[总纲 §4.1、§5](architecture.md) · [平台](platform.md) · [屏幕坐标](camera.md) · [UI 与窗口栈](ui.md) · [Probe](ai-probe.md) · [交付总表](engineering/PRODUCTION_READINESS.md) · [当前交接](HANDOFF.md) · [工程欠项](engineering/TECH_DEBT.md)
 
 ## 1. 数据流与拦截优先级架构
 

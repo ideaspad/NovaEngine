@@ -1,6 +1,6 @@
 # 内存所有权、容量与失败恢复
 
-[Foundation](foundation.md) 定义类型，[Kernel](kernel.md) 提供装配上下文，[场景](scene.md) 决定发布点。[性能预算](engineering/PERFORMANCE_BUDGET.md)区分核心回归与外部制品验收。下表按资源寿命划分责任，实际记账域和实施顺序见 §4。
+[Foundation](foundation.md) 定义类型，[Kernel](kernel.md) 提供装配上下文，[场景](scene.md) 决定发布点；当前进展与阻塞见[当前交接](HANDOFF.md)与[工程欠项](engineering/TECH_DEBT.md)。[性能预算](engineering/PERFORMANCE_BUDGET.md)区分核心回归与外部制品验收。下表按资源寿命划分责任，实际记账域和实施顺序见 §4。
 
 ## 1. 分配域
 

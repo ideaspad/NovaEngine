@@ -1,6 +1,6 @@
 # 资产管线与资源管理系统规范（Asset & Resource System）
 
-> [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **平台 VFS**：[platform.md](./platform.md) · **底层 RHI**：[rhi.md](./rhi.md)<br>
+> [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **平台 VFS**：[platform.md](./platform.md) · **底层 RHI**：[rhi.md](./rhi.md) · **当前交接**：[HANDOFF.md](./HANDOFF.md) · **工程欠项**：[TECH_DEBT.md](./engineering/TECH_DEBT.md)<br>
 > **核心原则**：资产生命周期与实体生命周期彻底分离；本地纯离线工具链，输入与输出均可在本地复现；同一份 `AssetHandle` 在加载前、水合中、加载后、失败回退及热重载全过程保持句柄稳定。
 
 ---

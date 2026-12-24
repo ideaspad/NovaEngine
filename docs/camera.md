@@ -1,6 +1,6 @@
 # 相机系统与多端屏幕适配规范（Camera & Screen Adaptation）
 
-> [选型记录](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **平台尺寸/DPR**：[platform.md](./platform.md) · **视口与画布**：[renderer-2d.md](./renderer-2d.md) · **UI 适配**：[ui.md](./ui.md)<br>
+> [选型记录](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **平台尺寸/DPR**：[platform.md](./platform.md) · **视口与画布**：[renderer-2d.md](./renderer-2d.md) · **UI 适配**：[ui.md](./ui.md) · **当前交接**：[HANDOFF.md](./HANDOFF.md) · **工程欠项**：[TECH_DEBT.md](./engineering/TECH_DEBT.md)<br>
 > **核心目标**：统一 `Surface -> Viewport -> Camera -> RenderView` 管线，使一套设计分辨率自动、无变形、无裁切关键 HUD、避让屏幕缺口，按 [ADR-0024](adr/0024-four-platform-delivery.md) 适配 Windows、Android、iOS 与 Web（桌面及移动浏览器）四平台正式交付与开发验证制品。
 
 ---

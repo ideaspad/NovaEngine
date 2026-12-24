@@ -1,5 +1,11 @@
 # NovaEngine 变更记录
 
+## 2026-12-24 · Wave 8 全栈外部游戏 E2E 流水线与统一零 STL C++20 集成测试（`a565b48..68db489`）
+
+- **Waves 1–7 外部游戏全链路 E2E 回归（C13 / C25，`789a0be`）**：在 [scaffold.py](tools/project_builder/nova_builder/scaffold.py) 补齐 `starter-2d` `en.csv` / `zh-CN.csv` 占位符与 ICU 复数对等条目（`hud.toast.locale_switched`、`hud.toast.burst_summary`），并在 [test_e2e_scaffold_game.py](tools/project_builder/test_e2e_scaffold_game.py) 新增仓外 Waves 1–7 完整外部游戏流水线回归（`project_builder` 套件 **258/258** 通过，遵守 [ADR-0022](docs/adr/0022-showcase-regression.md)）。
+- **统一零 STL C++20 全栈集成测试 `nova_wave_integration_tests`（C03 / C13 / C15 / C18 / C19 / C22 / C23 / C24，`68db489`）**：在 [engine/runtime_2d/CMakeLists.txt](engine/runtime_2d/CMakeLists.txt) 与 [test_wave_integration.cpp](engine/runtime_2d/tests/test_wave_integration.cpp) 新增零 STL（遵守 [ADR-0012](docs/adr/0012-stl-boundary.md)）统一集成测试，**278/278** 项检查在单一活跃 `Runtime2DApp` 会话内联合覆盖 Waves 1–7（多线程工作池、主题事务与回滚、`"__nova_ui"` 全套组件含安全富文本/聊天防注入、C13 复杂文本 `certified = false` 与 `UiSystem` 字素簇编辑、多节点 VFX Flipbook/拉伸/染色覆盖、C19 Schema 演进迁移、C23/C24 遥测与 `InspectSceneJson()` 及 `Restart()`/`Shutdown()` **0 泄漏**）。
+- **正式就绪度边界**：25 领域维持 **`L3`（25/25，`0 L4/L5`）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false`**；macOS/Xcode 27+、Android NDK 与物理真机复测、物理 iOS 真机、非 Adreno GPU 与正式签名/盲测仍为外部阻塞。详见 [docs/HANDOFF.md](docs/HANDOFF.md) 与 [docs/engineering/TECH_DEBT.md](docs/engineering/TECH_DEBT.md)。
+
 ## 2026-12-24 · Wave 7 CLI i18n 子命令、Web 安全富文本/聊天桥与 QA `localeAudit` 预检门禁（`262aeae..a565b48`）
 
 - **`nova_build.py i18n` 本地化 CLI 子命令（C13 / C25，`18ad52f`）**：在 [nova_build.py](tools/project_builder/nova_build.py) 新增 `i18n audit`、`i18n pseudo`、`i18n export-pack`、`i18n import-pack` 四项子命令，收口 [locale_graph.py](tools/project_builder/nova_builder/locale_graph.py) 覆盖率/占位符审计、伪本地化生成与 SHA-256 冲突保护的 Translator Pack 工作流，扩展 [test_locale_graph.py](tools/project_builder/test_locale_graph.py)。

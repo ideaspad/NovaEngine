@@ -1,6 +1,6 @@
 # 场景与混合实体架构（Scene & Multi-World Runtime）
 
-> [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **微内核底座**：[kernel.md](./kernel.md)<br>
+> [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **微内核底座**：[kernel.md](./kernel.md) · **当前交接**：[HANDOFF.md](./HANDOFF.md) · **工程欠项**：[TECH_DEBT.md](./engineering/TECH_DEBT.md)<br>
 > **职责边界**：定义实体标识、组件存储、场景层级、Multi-World 隔离、延迟结构变更、双缓冲事件流、确定性固定步长主循环与回放契约。
 
 ---
@@ -13,7 +13,7 @@
 | :--- | :--- | :--- | :--- |
 | **实现与调试复杂度** | 低 | 极高（迁移图/Chunk/Query Cache/并发锁） | **中低**（百行级紧凑 `ComponentPool<T>` + 显式 Stage） |
 | **Unity 体验 & Godot 反射契合度** | 中（易继承失控） | 低（C++ 模板 Query 难跨多语言 C ABI） | **极高**（Entity + Component + `ScriptComponent` 天然一体） |
-| **微信小游戏 / WebGL2 兼容** | 中 | 需额外验证迁移、调度与单线程路径 | 支持单线程，包体由 E07 测量 |
+| **Web（WASM + WebGL2）兼容** | 中 | 需额外验证迁移、调度与单线程路径 | 支持单线程，包体由 E07 测量 |
 | **性能表现** | 关注分散分配和虚调用成本 | 关注批量多组件查询与结构迁移成本 | 以 E02/E04 测量 1K–50K 实体的遍历、迁移与渲染成本 |
 | **扩展上限** | 差 | 高 | **高**（可通过插件注册独立世界，单世界和多世界容量分别验证） |
 
