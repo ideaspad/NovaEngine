@@ -326,4 +326,3 @@ if __name__ == "__main__":
     except ValueError as exc:
         print(str(exc), file=sys.stderr, flush=True)
         raise SystemExit(1)
-

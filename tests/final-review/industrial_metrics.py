@@ -405,4 +405,3 @@ def industrial_metrics(name, run_dir, log, track=Path):
         return data
     except (ValueError, OSError, KeyError, TypeError, AttributeError, UnicodeDecodeError) as exc:
         raise ValueError(f"{name}: invalid report: {exc}") from exc
-

@@ -2,7 +2,7 @@
 
 - **汇总日期**：2026-12-24
 - **起始基线**：`bc8b5af`（合并自 `ad91a17`）
-- **本轮收口提交**：`2f04ac9`（Round 1–9 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、85 组未占用源码与工具链深度修复/加固、39 组强化回归套件；**18 Done / 32 Blocked**）
+- **本轮收口提交**：`810a90d`（Round 1–10 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、100 组未占用源码与工具链深度修复/加固、54 组强化回归套件，并完成 `3711012` 主线整仓 + 真机 Chrome WebGL2 联合验证 24/24 全过；**18 Done / 32 Blocked**）
 - **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
 - **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
 
@@ -205,3 +205,23 @@
 
 ### Round 9 新暴露引擎缺陷
 - `engine/rendering/rhi/device/device_base.cpp:3408`（`DeviceBase::RecordCommittedTextureWrite`，及相关 `:139/:246/:3486`）：`DeviceBase::Submit` 提交 `CopyBufferToTexture` 后若 `writtenRegions.Reserve` OOM 被静默吞掉，`Submit` 返回成功但 `IsTextureSubresourceWritten` 仍为 `false`（已在 `tests/stress_wasm_oom/scenarios_subsystems.cpp` 以 `NOVA_R9_ENABLE_UNOWNED_RHI_WRITTEN_REGION_OOM_CHECKS=0` 建档）。
+
+---
+
+## 九、Round 10 剩余核心头、真机 GPU 套件、P01–P20 与 Post-R9 主线联合验证收口（`3711012..810a90d`，15/15 + 24/24 全过）
+
+### 9.1 Post-R9 主线 `3711012` 整仓联合构建与真机 GPU 验证（`r10-main-verify`，4 大组 / 24 套件全过，0 失败 0 泄漏）
+- **MSVC x64 Release（8 目标 + 5/5 Win32 CTest）**：`nova_runtime_2d_tests`、`nova_runtime_ui_components_tests`、`nova_runtime_gameplay_w10_tests`、`nova_wave_integration_tests`（12,940）、`nova_runtime_telemetry_tests`（96）、`nova_runtime_2d_purity_probe`、`nova_foundation_tests`（64/8,919）、`nova_headless_tests`（18 组）、Win32 `win32_*` 5/5 全过。
+- **双端与真机 Chrome ANGLE RTX 3060 Ti WebGL 2.0**：`rhi/verify.py`（56/6,807 + 15/809 双端逐位一致）、**真机 `webgl2/verify.py` 22/22 `GL-01..22`（982 项 0 失败 + `WEBGL_lose_context` 像素一致 + Shipping 0 符号）**、`reflection/verify.py`（28/1,645 + 12/1,005 + C99 6/6）、`asset/verify.py`（96,382）、`scene/verify.py`（43/43）。
+- **核心强化套件与全套工具链**：`harden_containers`（5,447）、`memory_domains`（3,474）、`P04`（7/7 + 43/43）、`P18`（13/569）、`sust03_compat_migration`（55/55）、`project_builder`（302，6 跳过）、`shader_compiler`（88，16 缺 SDK 跳过）、`asset_baker`（35/35）、`scripts`（158/158）、`check_docs.py`（211 文档）。
+
+### 9.2 Round 10 15 组独立复核通过合入主线（64 文件，`+22,344 / -1,471` 行）
+- **A 组（`rev-r10-a` 5/5 PASS）**：`ad6719d`（Foundation `color`/`integer_math`/`pcg32`/`capacity` + `test_migration` 68/9,136）、`7bee2d4`（Input/PAL/GLES3 公共头，复核中修复 IEEE-754 倒数溢出与 `GLsizei` 边界）、`8d08cfc`（`runtime/verify_fuzz04` + `verify.py` 3 档 0 泄漏）、`5aca89b`（`e2e_asset_bake` 27,867x3 + `e2e_script_ui` 494）、`b8ee0ce`（真机 Chrome `wire03_rendergraph_2d` 0 像素差 + `wire07_generated_bindings` 376 项）。
+- **B 组（`rev-r10-b` 5/5 PASS）**：`9e6273f`（真机 Chrome `render2d_gpu` 0 像素差 + `probe08_gpu`，复核中对齐 14 键 `PROBE_NEGATIVES` 契约）、`4217871`（真机 Chrome `check01_batcher_gpu` + `check03` 1,254 + `check04` WASM+MSVC 6 模式逐位一致）、`1fa286a`（`rhi_gles3` 206 + `android` 276/1,018 仅主机契约）、`02d09e9`（`final-review` 指标与 NDK 工具严格 JSON/路径/防虚报）、`a583cc2`（`authoring` QA 重载桥/纯度探针/双分配器真实泄漏统计 34/34）。
+- **C 组（`rev-r10-c` 5/5 PASS）**：`9726a25`（P01 3,782 / P02 239 / P03 63 0 符号）、`50ba3f7`（P06 370 / 修复 P11 编译断裂 801 / P15 475）、`6949980`（P16 277 / P17 11 套件）、`46621de`（修复 `P19/CMakeLists.txt` 缺 `vfx_cpu_runtime.cpp` 导致的 `LNK2019` 15+7 套件全过 / P20 Spine 4.2 318 项）、`810a90d`（`presentation/integration` 7+7 / P08 101 / P09 11）。
+
+### 9.3 Round 10 新暴露缺陷（排入 Round 11 核查修复未占用项）
+- `engine/foundation/tests/test_accounting.cpp:14,16` vs `cmake/check_foundation_links.py`：`<windows.h>`/`<pthread.h>` 触发 `nova_verify_foundation_links` 失败。
+- `tests/presentation/P17/verify.py`：`vfx_canvas_output.cpp` 编译漏挂 `engine/vfx/vfx_cpu_runtime.cpp`。
+- `tests/final-review/verify.py`：`tests/ai_probe/verify.py` 未分类导致 `test_outside_batch_classification_zero_uncategorized` 失败。
+- `engine/platform/gles3/gles3_device.cpp`（`WriteTexturePixels` 32 位溢出、`ReadTextureRGBA8TopLeft` mip-0 边界、`u32->EGLint` 缺上界）；`engine/extension/spine/private/spine_vendor_42_bridge.cpp:378,:441`（`>64` 事件静默丢弃与未校验 JSON 空指针崩溃）；`tests/authoring/{qa_reload_bridge.cpp,CMakeLists.txt}`（无效分配器放行与 MSVC 链接标志泄漏）。

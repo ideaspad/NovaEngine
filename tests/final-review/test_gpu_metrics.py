@@ -623,4 +623,3 @@ class IndustrialMetricsHardeningTests(unittest.TestCase):
                 with self.subTest(bad_log=bad_log):
                     with self.assertRaises(ValueError):
                         industrial_metrics("check02_asset_evict", root, bad_log)
-

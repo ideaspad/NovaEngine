@@ -263,4 +263,3 @@ class AndroidEvidenceTests(unittest.TestCase):
                 with self.subTest(bad_cmd=bad_cmd):
                     with self.assertRaises(ValueError):
                         android_ndk.run_command(bad_cmd, dict(os.environ), root / "bad_c.log", timeout=5)
-

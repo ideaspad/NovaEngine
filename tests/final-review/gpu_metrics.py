@@ -298,4 +298,3 @@ def gpu_metrics(name: str, run_dir: Path, log: str, track=Path) -> dict:
     except (OSError, AttributeError, KeyError, TypeError, IndexError, ValueError, UnicodeDecodeError) as exc:
         raise ValueError(f"{name} malformed WebGL2 evidence: {exc}") from exc
     raise ValueError(f"{name} WebGL2 parity, scope or pass marker mismatch")
-
