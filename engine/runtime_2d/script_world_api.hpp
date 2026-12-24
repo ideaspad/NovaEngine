@@ -1100,12 +1100,75 @@ struct ScriptBatchBudgetTracker {
 };
 
 // ============================================================================
+// Read-Only UI Component State Feedback (Zero-STL, Zero-RmlUi, Frozen-ABI Safe)
+// ============================================================================
+
+enum class ScriptUiConfirmOutcome : uint8_t {
+    Pending = 0u,
+    Confirmed = 1u,
+    Canceled = 2u,
+    DismissedByBack = 3u,
+    DismissedByBackdrop = 4u,
+    ClosedExternally = 5u,
+};
+
+struct ScriptUiConfirmResultFeedback {
+    char windowId[64]{};
+    uint64_t requestTag = 0u;
+    ScriptUiConfirmOutcome outcome = ScriptUiConfirmOutcome::Pending;
+    bool hasResult = false;
+    bool guardBlockedPrematureConfirm = false;
+    uint32_t blockedConfirmAttempts = 0u;
+    uint32_t blockedRoutingAttempts = 0u;
+
+    [[nodiscard]] StringView WindowId() const noexcept { return StringView(windowId); }
+};
+
+struct ScriptUiStateFeedback {
+    char activeThemeId[64]{};
+    uint64_t themeGeneration = 0u;
+    uint32_t activeToastCount = 0u;
+    uint32_t queuedToastCount = 0u;
+    uint32_t activeVirtualListCount = 0u;
+    bool hasPendingThemeSwitch = false;
+    bool hasActiveConfirmDialog = false;
+    bool activeConfirmArmed = false;
+    ScriptUiConfirmResultFeedback lastConfirmResult{};
+
+    [[nodiscard]] StringView ActiveThemeId() const noexcept { return StringView(activeThemeId); }
+};
+
+struct ScriptUiVirtualListRangeFeedback {
+    char listId[64]{};
+    uint32_t totalItemCount = 0u;
+    uint32_t firstVisible = 0u;
+    uint32_t visibleCount = 0u;
+    uint32_t renderStart = 0u;
+    uint32_t renderCount = 0u;
+    uint32_t activeSlotCount = 0u;
+    uint32_t poolCapacity = 0u;
+    int32_t selectedItemIndex = -1;
+    uint64_t selectedItemKey = 0u;
+    float scrollOffsetPx = 0.0f;
+    float maxScrollOffsetPx = 0.0f;
+    uint32_t peakActiveSlots = 0u;
+    uint64_t scrollUpdates = 0u;
+    uint64_t revision = 0u;
+
+    [[nodiscard]] StringView ListId() const noexcept { return StringView(listId); }
+};
+
+// ============================================================================
 // Unified Script World Context (5 Core Primitive Groups)
 // ============================================================================
 
 class IScriptWorldContext {
 public:
-    virtual ~IScriptWorldContext() = default;
+    virtual ~IScriptWorldContext() {
+        if (m_uiFeedbackProvider.onContextDestroy != nullptr) {
+            m_uiFeedbackProvider.onContextDestroy(m_uiFeedbackProvider.userData);
+        }
+    }
 
     // ------------------------------------------------------------------------
     // Group 1: Step, Input Actions, UI Action Events & Candidate RNG
@@ -1283,6 +1346,74 @@ public:
         }
         return Result<void>::Success();
     }
+
+    // ------------------------------------------------------------------------
+    // Read-Only UI Component State Feedback (Non-virtual: preserves vtable & frozen ABI)
+    // ------------------------------------------------------------------------
+    [[nodiscard]] ScriptUiStateFeedback QueryUiStateFeedback() const noexcept {
+        ScriptUiStateFeedback out{};
+        if (m_uiFeedbackProvider.queryUiState != nullptr) {
+            m_uiFeedbackProvider.queryUiState(m_uiFeedbackProvider.userData, m_uiFeedbackProvider.worldKey,
+                                              m_uiFeedbackProvider.isResetCandidate, out);
+        }
+        return out;
+    }
+    [[nodiscard]] uint32_t ActiveUiToastCount() const noexcept {
+        return QueryUiStateFeedback().activeToastCount;
+    }
+    [[nodiscard]] ScriptUiConfirmResultFeedback LastUiConfirmResult() const noexcept {
+        return QueryUiStateFeedback().lastConfirmResult;
+    }
+    [[nodiscard]] Result<ScriptUiVirtualListRangeFeedback> QueryUiVirtualListRange(
+        StringView listId) const noexcept {
+        if (listId.IsEmpty() || listId.Size() >= 64u) {
+            return Result<ScriptUiVirtualListRangeFeedback>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("Runtime2D.Script"),
+                      StringView("invalid virtual list id"), 54u});
+        }
+        ScriptUiVirtualListRangeFeedback out{};
+        if (m_uiFeedbackProvider.queryVirtualListRange != nullptr &&
+            m_uiFeedbackProvider.queryVirtualListRange(m_uiFeedbackProvider.userData, m_uiFeedbackProvider.worldKey,
+                                                       m_uiFeedbackProvider.isResetCandidate, listId, out)) {
+            return Result<ScriptUiVirtualListRangeFeedback>::Success(out);
+        }
+        return Result<ScriptUiVirtualListRangeFeedback>::Failure(
+            Error{ErrorCode::NotFound, StringView("Runtime2D.Script"),
+                  StringView("virtual list not found"), 54u});
+    }
+
+protected:
+    struct UiFeedbackProvider {
+        void* userData = nullptr;
+        uint64_t worldKey = 0u;
+        bool isResetCandidate = false;
+        void (*queryUiState)(void* userData, uint64_t worldKey, bool isResetCandidate,
+                             ScriptUiStateFeedback& outState) noexcept = nullptr;
+        bool (*queryVirtualListRange)(void* userData, uint64_t worldKey, bool isResetCandidate, StringView listId,
+                                      ScriptUiVirtualListRangeFeedback& outRange) noexcept = nullptr;
+        void (*onContextDestroy)(void* userData) noexcept = nullptr;
+    };
+
+    void SetUiFeedbackProvider(UiFeedbackProvider provider) noexcept {
+        m_uiFeedbackProvider = provider;
+    }
+
+    void ClearUiFeedbackQueries() noexcept {
+        m_uiFeedbackProvider.worldKey = 0u;
+        m_uiFeedbackProvider.isResetCandidate = false;
+        m_uiFeedbackProvider.queryUiState = nullptr;
+        m_uiFeedbackProvider.queryVirtualListRange = nullptr;
+    }
+
+private:
+    UiFeedbackProvider m_uiFeedbackProvider{};
 };
+
+// Host-side read-only UI component state feedback queries (zero-STL, zero-RmlUi public boundary).
+class Runtime2DApp;
+
+[[nodiscard]] ScriptUiStateFeedback QueryScriptUiStateFeedback(const Runtime2DApp& app) noexcept;
+[[nodiscard]] Result<ScriptUiVirtualListRangeFeedback> QueryScriptUiVirtualListRange(
+    const Runtime2DApp& app, StringView listId) noexcept;
 
 } // namespace nova::runtime2d

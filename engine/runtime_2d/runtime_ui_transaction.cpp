@@ -1,76 +1,367 @@
 #include "runtime_app_internal.hpp"
 
+#include <float.h>
+#include <limits.h>
 #include <stdlib.h>
 
 namespace nova::runtime2d {
 
 using namespace internal;
 
-// Prepared window, theme, and binding tokens are owned by one transaction until commit or reverse cancellation.
+// Prepared window, theme, confirm-dialog, virtualized-list, and binding tokens are owned by one
+// transaction until commit or reverse cancellation (strictly zero-STL per ADR-0012).
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
 namespace {
 
 constexpr const char* kRuntimeUiCommandModel = "__nova_ui";
+constexpr size_t kMaxScriptUiBridgeApps = 16u;
+constexpr size_t kMaxScriptVirtualListsPerApp = 8u;
+constexpr uint32_t kMaxScriptConfirmGuards = 8u;
+constexpr size_t kMaxStagedUiTxMeta = 16u;
+constexpr float kMaxConfirmArmDelayMs = 60000.0f;
+constexpr float kMaxVirtualListMetricPx = 100000.0f;
 
-struct StagedThemeTxEntry {
+struct StagedUiTxMeta {
     const StagedUiTransaction* tx = nullptr;
+    const Runtime2DAppImpl* owner = nullptr;
     ui::UiWindowStack* stack = nullptr;
-    size_t entryIndex = SIZE_MAX;
+    uint64_t targetWorldKey = 0u;
+    bool isResetCandidate = false;
+    bool hasThemeSwitch = false;
+    size_t themeEntryIndex = SIZE_MAX;
 };
 
-StagedThemeTxEntry g_stagedThemeTxs[16]{};
+StagedUiTxMeta g_stagedUiTxMeta[kMaxStagedUiTxMeta]{};
 
-[[nodiscard]] StagedThemeTxEntry* FindStagedThemeTx(const StagedUiTransaction* tx) noexcept {
+[[nodiscard]] StagedUiTxMeta* FindStagedUiTxMeta(const StagedUiTransaction* tx) noexcept {
     if (tx == nullptr) {
         return nullptr;
     }
-    for (size_t i = 0u; i < 16u; ++i) {
-        if (g_stagedThemeTxs[i].tx == tx) {
-            return &g_stagedThemeTxs[i];
+    for (size_t i = 0u; i < kMaxStagedUiTxMeta; ++i) {
+        if (g_stagedUiTxMeta[i].tx == tx) {
+            return &g_stagedUiTxMeta[i];
         }
     }
     return nullptr;
 }
 
-[[nodiscard]] bool RecordStagedThemeTx(const StagedUiTransaction* tx, ui::UiWindowStack* stack,
-                                       size_t entryIndex) noexcept {
-    if (StagedThemeTxEntry* existing = FindStagedThemeTx(tx)) {
-        existing->stack = stack;
-        existing->entryIndex = entryIndex;
-        return true;
+[[nodiscard]] StagedUiTxMeta* EnsureStagedUiTxMeta(const StagedUiTransaction* tx,
+                                                   const Runtime2DAppImpl* owner) noexcept {
+    if (tx == nullptr) {
+        return nullptr;
     }
-    for (size_t i = 0u; i < 16u; ++i) {
-        if (g_stagedThemeTxs[i].tx == nullptr) {
-            g_stagedThemeTxs[i].tx = tx;
-            g_stagedThemeTxs[i].stack = stack;
-            g_stagedThemeTxs[i].entryIndex = entryIndex;
-            return true;
+    if (StagedUiTxMeta* existing = FindStagedUiTxMeta(tx)) {
+        existing->owner = owner;
+        return existing;
+    }
+    for (size_t i = 0u; i < kMaxStagedUiTxMeta; ++i) {
+        if (g_stagedUiTxMeta[i].tx == nullptr) {
+            g_stagedUiTxMeta[i] = StagedUiTxMeta{};
+            g_stagedUiTxMeta[i].tx = tx;
+            g_stagedUiTxMeta[i].owner = owner;
+            return &g_stagedUiTxMeta[i];
         }
     }
-    return false;
+    return nullptr;
 }
 
-void ClearStagedThemeTx(const StagedUiTransaction* tx) noexcept {
-    if (StagedThemeTxEntry* existing = FindStagedThemeTx(tx)) {
-        existing->tx = nullptr;
-        existing->stack = nullptr;
-        existing->entryIndex = SIZE_MAX;
+void ClearStagedUiTxMeta(const StagedUiTransaction* tx) noexcept {
+    if (StagedUiTxMeta* existing = FindStagedUiTxMeta(tx)) {
+        *existing = StagedUiTxMeta{};
     }
 }
 
-[[nodiscard]] bool ParsePositiveFloatAscii(StringView s, float& outVal) noexcept {
-    if (s.IsEmpty() || s.Size() >= 32u) {
+void ClearStagedUiTxMetaForOwner(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return;
+    }
+    for (size_t i = 0u; i < kMaxStagedUiTxMeta; ++i) {
+        if (g_stagedUiTxMeta[i].owner == owner) {
+            g_stagedUiTxMeta[i] = StagedUiTxMeta{};
+        }
+    }
+}
+
+struct ScriptVirtualListSlot {
+    bool active = false;
+    uint64_t worldKey = 0u;
+    ui::UiFixedText<64> listId{};
+    ui::UiVirtualizedListController controller{};
+    uint32_t poolCapacity = 0u;
+
+    void ShutdownSlot() noexcept {
+        controller.Shutdown();
+        active = false;
+        worldKey = 0u;
+        listId.Clear();
+        poolCapacity = 0u;
+    }
+};
+
+struct ScriptUiBridgeSidecar {
+    Runtime2DAppImpl* owner = nullptr;
+    const Renderer2D* rendererKey = nullptr;
+    FixedArray<ScriptVirtualListSlot, kMaxScriptVirtualListsPerApp> vlists{};
+
+    void ShutdownAllVirtualLists() noexcept {
+        for (size_t i = 0u; i < vlists.Size(); ++i) {
+            if (vlists[i].active) {
+                vlists[i].ShutdownSlot();
+            }
+        }
+    }
+
+    void PruneWorldMismatch(uint64_t liveWorldKey) noexcept {
+        for (size_t i = 0u; i < vlists.Size(); ++i) {
+            if (vlists[i].active && vlists[i].worldKey != liveWorldKey) {
+                vlists[i].ShutdownSlot();
+            }
+        }
+    }
+
+    void ClearAll() noexcept {
+        ShutdownAllVirtualLists();
+        owner = nullptr;
+        rendererKey = nullptr;
+    }
+};
+
+ScriptUiBridgeSidecar g_scriptUiSidecars[kMaxScriptUiBridgeApps]{};
+
+[[nodiscard]] ScriptUiBridgeSidecar* FindScriptUiSidecar(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < kMaxScriptUiBridgeApps; ++i) {
+        if (g_scriptUiSidecars[i].owner == owner) {
+            return &g_scriptUiSidecars[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] ScriptUiBridgeSidecar* EnsureScriptUiSidecar(Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+    if (ScriptUiBridgeSidecar* existing = FindScriptUiSidecar(owner)) {
+        existing->rendererKey = &owner->renderer;
+        return existing;
+    }
+    for (size_t i = 0u; i < kMaxScriptUiBridgeApps; ++i) {
+        if (g_scriptUiSidecars[i].owner == nullptr) {
+            g_scriptUiSidecars[i].ClearAll();
+            g_scriptUiSidecars[i].owner = owner;
+            g_scriptUiSidecars[i].rendererKey = &owner->renderer;
+            return &g_scriptUiSidecars[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] ScriptVirtualListSlot* FindLiveScriptVList(ScriptUiBridgeSidecar* sidecar, uint64_t worldKey,
+                                                         StringView listId) noexcept {
+    if (sidecar == nullptr || listId.IsEmpty()) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < sidecar->vlists.Size(); ++i) {
+        ScriptVirtualListSlot& slot = sidecar->vlists[i];
+        if (slot.active && slot.worldKey == worldKey && slot.listId.Equals(listId)) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const ScriptVirtualListSlot* FindLiveScriptVListConst(const ScriptUiBridgeSidecar* sidecar,
+                                                                    uint64_t worldKey, StringView listId) noexcept {
+    if (sidecar == nullptr || listId.IsEmpty()) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < sidecar->vlists.Size(); ++i) {
+        const ScriptVirtualListSlot& slot = sidecar->vlists[i];
+        if (slot.active && slot.worldKey == worldKey && slot.listId.Equals(listId)) {
+            return &slot;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool IsValidUiIdentifier(StringView id) noexcept {
+    if (id.IsEmpty() || id.Size() > 63u || id.Data() == nullptr || id.ContainsEmbeddedNul()) {
+        return false;
+    }
+    const char first = id.Data()[0];
+    const bool firstOk = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+                         (first >= '0' && first <= '9') || first == '_';
+    if (!firstOk) {
+        return false;
+    }
+    for (size_t i = 0u; i < id.Size(); ++i) {
+        const char c = id.Data()[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+        if (c == '.' && i + 1u < id.Size() && id.Data()[i + 1u] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Strict ASCII decimal float parser: rejects NaN, Inf, hex floats, whitespace, and overflow deterministically.
+[[nodiscard]] bool ParseFiniteFloatAscii(StringView s, float& outVal) noexcept {
+    if (s.IsEmpty() || s.Size() >= 32u || s.Data() == nullptr) {
+        return false;
+    }
+    size_t i = 0u;
+    const char* p = s.Data();
+    const size_t n = s.Size();
+    if (p[i] == '+' || p[i] == '-') {
+        ++i;
+    }
+    size_t intDigits = 0u;
+    while (i < n && p[i] >= '0' && p[i] <= '9') {
+        ++i;
+        ++intDigits;
+    }
+    size_t fracDigits = 0u;
+    if (i < n && p[i] == '.') {
+        ++i;
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            ++i;
+            ++fracDigits;
+        }
+    }
+    if (intDigits == 0u && fracDigits == 0u) {
+        return false;
+    }
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        ++i;
+        if (i < n && (p[i] == '+' || p[i] == '-')) {
+            ++i;
+        }
+        size_t expDigits = 0u;
+        while (i < n && p[i] >= '0' && p[i] <= '9') {
+            ++i;
+            ++expDigits;
+        }
+        if (expDigits == 0u) {
+            return false;
+        }
+    }
+    if (i != n) {
         return false;
     }
     char buf[32]{};
-    memcpy(buf, s.Data(), s.Size());
-    buf[s.Size()] = '\0';
+    memcpy(buf, p, n);
+    buf[n] = '\0';
     char* endPtr = nullptr;
     const double parsed = strtod(buf, &endPtr);
-    if (endPtr == buf || endPtr != buf + s.Size() || !isfinite(parsed) || parsed <= 0.0 || parsed > 86400.0) {
+    if (endPtr != buf + n || !isfinite(parsed) || fabs(parsed) > static_cast<double>(FLT_MAX)) {
         return false;
     }
-    outVal = static_cast<float>(parsed);
+    const float fval = static_cast<float>(parsed);
+    if (!isfinite(fval)) {
+        return false;
+    }
+    outVal = fval;
+    return true;
+}
+
+[[nodiscard]] bool ParsePositiveFloatAscii(StringView s, float& outVal, float maxVal = 86400.0f) noexcept {
+    float parsed = 0.0f;
+    if (!ParseFiniteFloatAscii(s, parsed) || parsed <= 0.0f || parsed > maxVal) {
+        return false;
+    }
+    outVal = parsed;
+    return true;
+}
+
+[[nodiscard]] bool ParseNonNegativeFloatAscii(StringView s, float maxVal, float& outVal) noexcept {
+    float parsed = 0.0f;
+    if (!ParseFiniteFloatAscii(s, parsed) || parsed < 0.0f || parsed > maxVal) {
+        return false;
+    }
+    outVal = parsed;
+    return true;
+}
+
+[[nodiscard]] bool ParseUint32Ascii(StringView s, uint32_t& outVal) noexcept {
+    if (s.IsEmpty() || s.Size() > 10u || s.Data() == nullptr) {
+        return false;
+    }
+    uint64_t acc = 0u;
+    for (size_t i = 0u; i < s.Size(); ++i) {
+        const char c = s.Data()[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        acc = acc * 10u + static_cast<uint64_t>(c - '0');
+        if (acc > UINT32_MAX) {
+            return false;
+        }
+    }
+    outVal = static_cast<uint32_t>(acc);
+    return true;
+}
+
+[[nodiscard]] bool ParseUint64Ascii(StringView s, uint64_t& outVal) noexcept {
+    if (s.IsEmpty() || s.Size() > 20u || s.Data() == nullptr) {
+        return false;
+    }
+    uint64_t acc = 0u;
+    for (size_t i = 0u; i < s.Size(); ++i) {
+        const char c = s.Data()[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (acc > (UINT64_MAX - digit) / 10u) {
+            return false;
+        }
+        acc = acc * 10u + digit;
+    }
+    outVal = acc;
+    return true;
+}
+
+[[nodiscard]] bool ParseInt32Ascii(StringView s, int32_t& outVal) noexcept {
+    if (s.IsEmpty() || s.Size() > 11u || s.Data() == nullptr) {
+        return false;
+    }
+    size_t i = 0u;
+    bool neg = false;
+    if (s.Data()[0] == '-') {
+        neg = true;
+        i = 1u;
+    }
+    if (i >= s.Size()) {
+        return false;
+    }
+    uint64_t acc = 0u;
+    const uint64_t limit = neg ? (static_cast<uint64_t>(INT32_MAX) + 1u) : static_cast<uint64_t>(INT32_MAX);
+    for (; i < s.Size(); ++i) {
+        const char c = s.Data()[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        acc = acc * 10u + static_cast<uint64_t>(c - '0');
+        if (acc > limit) {
+            return false;
+        }
+    }
+    if (neg) {
+        if (acc == static_cast<uint64_t>(INT32_MAX) + 1u) {
+            outVal = INT32_MIN;
+        } else {
+            outVal = -static_cast<int32_t>(acc);
+        }
+    } else {
+        outVal = static_cast<int32_t>(acc);
+    }
     return true;
 }
 
@@ -168,6 +459,423 @@ void ClearStagedThemeTx(const StagedUiTransaction* tx) noexcept {
     return true;
 }
 
+struct ParsedConfirmPush {
+    StringView id{};
+    StringView title{};
+    StringView body{};
+    StringView confirmLabel{};
+    StringView cancelLabel{};
+    float armDelayMs = 0.0f;
+    uint64_t requestTag = 0u;
+};
+
+// Payload formats:
+//   "id|title|body"
+//   "id|title|body|armDelayMs"
+//   "id|title|body|confirmLabel|cancelLabel"
+//   "id|title|body|confirmLabel|cancelLabel|armDelayMs"
+//   "id|title|body|confirmLabel|cancelLabel|armDelayMs|requestTag"
+[[nodiscard]] bool ParseStagedConfirmPush(StringView payload, ParsedConfirmPush& out) noexcept {
+    out = ParsedConfirmPush{};
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[7]{};
+    const size_t n = SplitPipeFields(payload, parts, 7u);
+    if (n < 3u || n > 7u) {
+        return false;
+    }
+    if (!IsValidUiIdentifier(parts[0]) || parts[1].IsEmpty() || parts[1].Size() >= 64u || parts[2].IsEmpty() ||
+        parts[2].Size() >= 160u) {
+        return false;
+    }
+    out.id = parts[0];
+    out.title = parts[1];
+    out.body = parts[2];
+    out.confirmLabel = StringView("Confirm");
+    out.cancelLabel = StringView("Cancel");
+    out.armDelayMs = 0.0f;
+    if (n == 4u) {
+        if (!parts[3].IsEmpty() && !ParseNonNegativeFloatAscii(parts[3], kMaxConfirmArmDelayMs, out.armDelayMs)) {
+            return false;
+        }
+    } else if (n >= 5u) {
+        if (!parts[3].IsEmpty()) {
+            if (parts[3].Size() >= 48u) {
+                return false;
+            }
+            out.confirmLabel = parts[3];
+        }
+        if (!parts[4].IsEmpty()) {
+            if (parts[4].Size() >= 48u) {
+                return false;
+            }
+            out.cancelLabel = parts[4];
+        }
+        if (n >= 6u && !parts[5].IsEmpty()) {
+            if (!ParseNonNegativeFloatAscii(parts[5], kMaxConfirmArmDelayMs, out.armDelayMs)) {
+                return false;
+            }
+        }
+        if (n == 7u && !parts[6].IsEmpty()) {
+            if (!ParseUint64Ascii(parts[6], out.requestTag) || out.requestTag == 0u) {
+                return false;
+            }
+        }
+    }
+    if (out.requestTag == 0u) {
+        const uint64_t h = Hash64(out.id.Data(), out.id.Size(), UINT64_C(0x5549434F4E464952));
+        out.requestTag = h != 0u ? h : 1u;
+    }
+    return true;
+}
+
+[[nodiscard]] bool AppendRawText(char* dst, size_t cap, size_t& len, StringView text) noexcept {
+    if (len + text.Size() >= cap) {
+        return false;
+    }
+    if (text.Size() > 0u && text.Data() != nullptr) {
+        memcpy(dst + len, text.Data(), text.Size());
+        len += text.Size();
+    }
+    dst[len] = '\0';
+    return true;
+}
+
+[[nodiscard]] bool AppendXmlEscaped(char* dst, size_t cap, size_t& len, StringView text) noexcept {
+    for (size_t i = 0u; i < text.Size(); ++i) {
+        const char c = text.Data()[i];
+        StringView rep{};
+        switch (c) {
+            case '&': rep = StringView("&amp;"); break;
+            case '<': rep = StringView("&lt;"); break;
+            case '>': rep = StringView("&gt;"); break;
+            case '"': rep = StringView("&quot;"); break;
+            case '\'': rep = StringView("&#39;"); break;
+            default:
+                if (!AppendRawText(dst, cap, len, StringView(&c, 1u))) {
+                    return false;
+                }
+                continue;
+        }
+        if (!AppendRawText(dst, cap, len, rep)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool BuildConfirmDialogRml(const ParsedConfirmPush& parsed, uint32_t viewportW, uint32_t viewportH,
+                                         char* outBuf, size_t outCap, size_t& outLen) noexcept {
+    outLen = 0u;
+    if (outBuf == nullptr || outCap < 512u) {
+        return false;
+    }
+    const uint32_t w = viewportW >= 320u ? viewportW : 640u;
+    const uint32_t h = viewportH >= 240u ? viewportH : 384u;
+    const uint32_t boxW = w >= 400u ? 360u : (w - 40u);
+    const uint32_t boxH = h >= 240u ? 190u : (h - 40u);
+    const uint32_t boxX = (w - boxW) / 2u;
+    const uint32_t boxY = (h - boxH) / 2u;
+
+    char headBuf[320]{};
+    const int headLen = snprintf(
+        headBuf, sizeof(headBuf),
+        "<rml><head><title>Confirm</title></head>"
+        "<body style=\"position:absolute;left:0px;top:0px;width:%upx;height:%upx;\">"
+        "<div id=\"confirm_box\" style=\"position:absolute;left:%upx;top:%upx;width:%upx;height:%upx;\">"
+        "<div id=\"confirm_title\" style=\"display:block;height:28px;\">",
+        static_cast<unsigned>(w), static_cast<unsigned>(h), static_cast<unsigned>(boxX), static_cast<unsigned>(boxY),
+        static_cast<unsigned>(boxW), static_cast<unsigned>(boxH));
+    if (headLen <= 0 || static_cast<size_t>(headLen) >= sizeof(headBuf)) {
+        return false;
+    }
+    if (!AppendRawText(outBuf, outCap, outLen, StringView(headBuf, static_cast<size_t>(headLen))) ||
+        !AppendXmlEscaped(outBuf, outCap, outLen, parsed.title) ||
+        !AppendRawText(outBuf, outCap, outLen,
+                       StringView("</div><div id=\"confirm_body\" style=\"display:block;height:56px;\">")) ||
+        !AppendXmlEscaped(outBuf, outCap, outLen, parsed.body) ||
+        !AppendRawText(
+            outBuf, outCap, outLen,
+            StringView("</div><button id=\"btn_confirm\" style=\"display:block;width:140px;height:36px;\">")) ||
+        !AppendXmlEscaped(outBuf, outCap, outLen, parsed.confirmLabel) ||
+        !AppendRawText(
+            outBuf, outCap, outLen,
+            StringView("</button><button id=\"btn_cancel\" style=\"display:block;width:140px;height:36px;\">")) ||
+        !AppendXmlEscaped(outBuf, outCap, outLen, parsed.cancelLabel) ||
+        !AppendRawText(outBuf, outCap, outLen, StringView("</button></div></body></rml>"))) {
+        return false;
+    }
+    return true;
+}
+
+struct ParsedVListCreate {
+    StringView listId{};
+    float viewportHeightPx = 0.0f;
+    float itemStridePx = 0.0f;
+    uint32_t totalItemCount = 0u;
+    uint32_t overscanRows = 2u;
+    uint32_t maxPoolRows = 32u;
+};
+
+// Payload: "listId|viewportHeightPx|itemStridePx|totalItemCount[|overscanRows[|maxPoolRows]]".
+[[nodiscard]] ErrorCode ParseStagedVListCreate(StringView payload, ParsedVListCreate& out) noexcept {
+    out = ParsedVListCreate{};
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return ErrorCode::InvalidArgument;
+    }
+    StringView parts[6]{};
+    const size_t n = SplitPipeFields(payload, parts, 6u);
+    if (n < 4u || n > 6u) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!IsValidUiIdentifier(parts[0]) || parts[0] == StringView(kRuntimeUiCommandModel) ||
+        parts[0] == StringView("theme")) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!ParsePositiveFloatAscii(parts[1], out.viewportHeightPx, kMaxVirtualListMetricPx) ||
+        !ParsePositiveFloatAscii(parts[2], out.itemStridePx, kMaxVirtualListMetricPx)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!ParseUint32Ascii(parts[3], out.totalItemCount)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (out.totalItemCount > static_cast<uint32_t>(INT32_MAX)) {
+        return ErrorCode::OutOfCapacity;
+    }
+    out.overscanRows = 2u;
+    if (n >= 5u && !parts[4].IsEmpty()) {
+        if (!ParseUint32Ascii(parts[4], out.overscanRows)) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (out.overscanRows > ui::UiVirtualizedListController::kMaxOverscanRows) {
+            return ErrorCode::OutOfCapacity;
+        }
+    }
+    out.maxPoolRows = 32u;
+    if (n == 6u && !parts[5].IsEmpty()) {
+        if (!ParseUint32Ascii(parts[5], out.maxPoolRows)) {
+            return ErrorCode::InvalidArgument;
+        }
+        if (out.maxPoolRows > ui::UiVirtualizedListController::kMaxBoundPoolRows) {
+            return ErrorCode::OutOfCapacity;
+        }
+    }
+    if (out.maxPoolRows == 0u) {
+        const double visRows =
+            ceil(static_cast<double>(out.viewportHeightPx) / static_cast<double>(out.itemStridePx)) + 1.0;
+        const uint64_t desired = static_cast<uint64_t>(visRows) + static_cast<uint64_t>(out.overscanRows) * 2u;
+        out.maxPoolRows =
+            desired == 0u ? 1u
+                          : (desired > ui::UiVirtualizedListController::kMaxBoundPoolRows
+                                 ? ui::UiVirtualizedListController::kMaxBoundPoolRows
+                                 : static_cast<uint32_t>(desired));
+    }
+    out.listId = parts[0];
+    return ErrorCode::Ok;
+}
+
+// Payload: "listId|newTotalItemCount".
+[[nodiscard]] ErrorCode ParseStagedVListSetCount(StringView payload, StringView& outListId,
+                                                 uint32_t& outTotalCount) noexcept {
+    outListId = StringView();
+    outTotalCount = 0u;
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return ErrorCode::InvalidArgument;
+    }
+    StringView parts[2]{};
+    if (SplitPipeFields(payload, parts, 2u) != 2u || !IsValidUiIdentifier(parts[0])) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!ParseUint32Ascii(parts[1], outTotalCount)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (outTotalCount > static_cast<uint32_t>(INT32_MAX)) {
+        return ErrorCode::OutOfCapacity;
+    }
+    outListId = parts[0];
+    return ErrorCode::Ok;
+}
+
+// Payload: "listId|scrollOffsetPx" or "listId|deltaPx|by" or "listId|scrollOffsetPx|abs".
+[[nodiscard]] bool ParseStagedVListScroll(StringView payload, StringView& outListId, float& outValue,
+                                          bool& outRelative) noexcept {
+    outListId = StringView();
+    outValue = 0.0f;
+    outRelative = false;
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[3]{};
+    const size_t n = SplitPipeFields(payload, parts, 3u);
+    if (n != 2u && n != 3u) {
+        return false;
+    }
+    if (!IsValidUiIdentifier(parts[0]) || !ParseFiniteFloatAscii(parts[1], outValue)) {
+        return false;
+    }
+    if (n == 3u) {
+        if (parts[2] == StringView("by")) {
+            outRelative = true;
+        } else if (parts[2] == StringView("abs") || parts[2].IsEmpty()) {
+            outRelative = false;
+        } else {
+            return false;
+        }
+    }
+    outListId = parts[0];
+    return true;
+}
+
+// Payload: "listId|itemIndex" or "listId|itemIndex|align" (nearest|top|center|bottom|0..3).
+[[nodiscard]] bool ParseStagedVListScrollTo(StringView payload, StringView& outListId, uint32_t& outIndex,
+                                            ui::UiVirtualListScrollAlign& outAlign) noexcept {
+    outListId = StringView();
+    outIndex = 0u;
+    outAlign = ui::UiVirtualListScrollAlign::Nearest;
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[3]{};
+    const size_t n = SplitPipeFields(payload, parts, 3u);
+    if (n != 2u && n != 3u) {
+        return false;
+    }
+    if (!IsValidUiIdentifier(parts[0]) || !ParseUint32Ascii(parts[1], outIndex)) {
+        return false;
+    }
+    if (n == 3u && !parts[2].IsEmpty()) {
+        if (parts[2] == StringView("nearest") || parts[2] == StringView("0")) {
+            outAlign = ui::UiVirtualListScrollAlign::Nearest;
+        } else if (parts[2] == StringView("top") || parts[2] == StringView("1")) {
+            outAlign = ui::UiVirtualListScrollAlign::Top;
+        } else if (parts[2] == StringView("center") || parts[2] == StringView("2")) {
+            outAlign = ui::UiVirtualListScrollAlign::Center;
+        } else if (parts[2] == StringView("bottom") || parts[2] == StringView("3")) {
+            outAlign = ui::UiVirtualListScrollAlign::Bottom;
+        } else {
+            return false;
+        }
+    }
+    outListId = parts[0];
+    return true;
+}
+
+// Payload: "listId|itemIndex" or "listId|itemIndex|stableKey" (itemIndex == -1 / "none" / "clear" clears selection).
+[[nodiscard]] bool ParseStagedVListSelect(StringView payload, StringView& outListId, int32_t& outIndex,
+                                          uint64_t& outStableKey) noexcept {
+    outListId = StringView();
+    outIndex = -1;
+    outStableKey = 0u;
+    if (payload.IsEmpty() || payload.ContainsEmbeddedNul() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[3]{};
+    const size_t n = SplitPipeFields(payload, parts, 3u);
+    if (n != 2u && n != 3u) {
+        return false;
+    }
+    if (!IsValidUiIdentifier(parts[0])) {
+        return false;
+    }
+    if (parts[1] == StringView("none") || parts[1] == StringView("clear")) {
+        outIndex = -1;
+    } else {
+        if (!ParseInt32Ascii(parts[1], outIndex) || outIndex < -1) {
+            return false;
+        }
+    }
+    if (n == 3u && !parts[2].IsEmpty()) {
+        if (!ParseUint64Ascii(parts[2], outStableKey)) {
+            return false;
+        }
+    }
+    outListId = parts[0];
+    return true;
+}
+
+void SyncScriptVirtualListDataModel(ui::UiWindowStack& stack, const ScriptVirtualListSlot& slot) noexcept {
+    if (!stack.IsInitialized() || !slot.active || !slot.controller.IsInitialized()) {
+        return;
+    }
+    const StringView model = slot.listId.View();
+    const ui::UiVirtualListRange r = slot.controller.GetRange();
+    const uint32_t visibleCount = r.visibleEnd >= r.visibleStart ? (r.visibleEnd - r.visibleStart) : 0u;
+    (void)stack.SetModelInt32(model, StringView("total_count"), static_cast<int32_t>(r.totalItemCount));
+    (void)stack.SetModelInt32(model, StringView("visible_start"), static_cast<int32_t>(r.visibleStart));
+    (void)stack.SetModelInt32(model, StringView("visible_end"), static_cast<int32_t>(r.visibleEnd));
+    (void)stack.SetModelInt32(model, StringView("visible_count"), static_cast<int32_t>(visibleCount));
+    (void)stack.SetModelInt32(model, StringView("render_start"), static_cast<int32_t>(r.renderStart));
+    (void)stack.SetModelInt32(model, StringView("render_end"), static_cast<int32_t>(r.renderEnd));
+    (void)stack.SetModelInt32(model, StringView("active_slots"), static_cast<int32_t>(r.activeSlotCount));
+    (void)stack.SetModelInt32(model, StringView("selected_index"), r.selectedItemIndex);
+    (void)stack.SetModelFloat32(model, StringView("scroll_offset_px"), r.scrollOffsetPx);
+    (void)stack.SetModelFloat32(model, StringView("max_scroll_offset_px"), r.maxScrollOffsetPx);
+    (void)stack.SetModelFloat32(model, StringView("total_height_px"), r.totalHeightPx);
+    (void)stack.SetModelFloat32(model, StringView("top_spacer_px"), r.topSpacerPx);
+    (void)stack.SetModelFloat32(model, StringView("bottom_spacer_px"), r.bottomSpacerPx);
+
+    const Span<const ui::UiVirtualListRowBinding> pool = slot.controller.GetPoolBindings();
+    char fieldBuf[64]{};
+    for (size_t s = 0u; s < pool.Size(); ++s) {
+        const ui::UiVirtualListRowBinding& b = pool[s];
+        int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_active", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelBool(model, StringView(fieldBuf, static_cast<size_t>(n)), b.active);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_index", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelInt32(model, StringView(fieldBuf, static_cast<size_t>(n)),
+                                      b.active ? static_cast<int32_t>(b.itemIndex) : -1);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_selected", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelBool(model, StringView(fieldBuf, static_cast<size_t>(n)), b.active && b.selected);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_offset_px", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelFloat32(model, StringView(fieldBuf, static_cast<size_t>(n)),
+                                        b.active ? b.offsetPx : 0.0f);
+        }
+    }
+}
+
+void ClearScriptVirtualListDataModel(ui::UiWindowStack& stack, const ScriptVirtualListSlot& slot) noexcept {
+    if (!stack.IsInitialized() || !slot.active) {
+        return;
+    }
+    const StringView model = slot.listId.View();
+    (void)stack.SetModelInt32(model, StringView("total_count"), 0);
+    (void)stack.SetModelInt32(model, StringView("visible_start"), 0);
+    (void)stack.SetModelInt32(model, StringView("visible_end"), 0);
+    (void)stack.SetModelInt32(model, StringView("visible_count"), 0);
+    (void)stack.SetModelInt32(model, StringView("render_start"), 0);
+    (void)stack.SetModelInt32(model, StringView("render_end"), 0);
+    (void)stack.SetModelInt32(model, StringView("active_slots"), 0);
+    (void)stack.SetModelInt32(model, StringView("selected_index"), -1);
+    (void)stack.SetModelFloat32(model, StringView("scroll_offset_px"), 0.0f);
+    (void)stack.SetModelFloat32(model, StringView("max_scroll_offset_px"), 0.0f);
+    (void)stack.SetModelFloat32(model, StringView("total_height_px"), 0.0f);
+    (void)stack.SetModelFloat32(model, StringView("top_spacer_px"), 0.0f);
+    (void)stack.SetModelFloat32(model, StringView("bottom_spacer_px"), 0.0f);
+
+    char fieldBuf[64]{};
+    for (uint32_t s = 0u; s < slot.poolCapacity; ++s) {
+        int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_active", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelBool(model, StringView(fieldBuf, static_cast<size_t>(n)), false);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_index", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelInt32(model, StringView(fieldBuf, static_cast<size_t>(n)), -1);
+        }
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_selected", static_cast<unsigned>(s));
+        if (n > 0) {
+            (void)stack.SetModelBool(model, StringView(fieldBuf, static_cast<size_t>(n)), false);
+        }
+    }
+}
+
 ui::UiWindowDesc BuildWindowDescFromStagedOp(const StagedUiOp& op) noexcept {
     ui::UiWindowDesc desc{};
     desc.windowId = StringView(op.modelOrWinId);
@@ -189,16 +897,155 @@ ui::UiWindowDesc BuildWindowDescFromStagedOp(const StagedUiOp& op) noexcept {
     desc.closeOnBackdropClick = op.closeOnBackdrop;
     return desc;
 }
+
 } // namespace
+
+namespace internal {
+
+void RegisterScriptUiBridgeHost(Runtime2DAppImpl* owner) noexcept {
+    (void)EnsureScriptUiSidecar(owner);
+}
+
+void UnregisterScriptUiBridgeHost(Runtime2DAppImpl* owner) noexcept {
+    ClearStagedUiTxMetaForOwner(owner);
+    if (ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(owner)) {
+        sidecar->ClearAll();
+    }
+}
+
+void PruneStaleScriptUiVirtualLists(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return;
+    }
+    if (ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(owner)) {
+        sidecar->PruneWorldMismatch(owner->activeWorldKey);
+    }
+}
+
+Runtime2DAppImpl* LookupScriptUiBridgeHostByRenderer(const Renderer2D* rendererKey) noexcept {
+    if (rendererKey == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < kMaxScriptUiBridgeApps; ++i) {
+        if (g_scriptUiSidecars[i].owner != nullptr && g_scriptUiSidecars[i].rendererKey == rendererKey) {
+            return g_scriptUiSidecars[i].owner;
+        }
+    }
+    return nullptr;
+}
+
+void QueryRuntimeUiStateFeedbackInternal(const Runtime2DAppImpl* owner, uint64_t worldKey, bool isResetCandidate,
+                                         ScriptUiStateFeedback& outState) noexcept {
+    outState = ScriptUiStateFeedback{};
+    if (owner == nullptr || !owner->uiEnabled || !owner->uiWindowStack.IsInitialized()) {
+        return;
+    }
+    const ui::UiThemeState themeSt = owner->uiWindowStack.GetThemeState();
+    CopyUtf8(outState.activeThemeId, sizeof(outState.activeThemeId), themeSt.activeThemeId.View());
+    outState.themeGeneration = themeSt.themeGeneration;
+    outState.hasPendingThemeSwitch = themeSt.hasPendingSwitch;
+
+    if (!isResetCandidate) {
+        const ui::UiToastStats toastSt = owner->uiWindowStack.GetToastStats();
+        outState.activeToastCount = toastSt.activeVisibleCount;
+        outState.queuedToastCount = toastSt.queuedCount;
+
+        const ui::UiConfirmDialogResult lastConfirm = owner->uiWindowStack.GetLastConfirmDialogResult();
+        if (!lastConfirm.windowId.IsEmpty() || lastConfirm.requestTag != 0u) {
+            outState.lastConfirmResult.hasResult = true;
+            CopyUtf8(outState.lastConfirmResult.windowId, sizeof(outState.lastConfirmResult.windowId),
+                     lastConfirm.windowId.View());
+            outState.lastConfirmResult.requestTag = lastConfirm.requestTag;
+            outState.lastConfirmResult.outcome =
+                static_cast<ScriptUiConfirmOutcome>(static_cast<uint8_t>(lastConfirm.outcome));
+            outState.lastConfirmResult.guardBlockedPrematureConfirm = lastConfirm.guardBlockedPrematureConfirm;
+            outState.lastConfirmResult.blockedConfirmAttempts = lastConfirm.blockedConfirmAttempts;
+            outState.lastConfirmResult.blockedRoutingAttempts = lastConfirm.blockedRoutingAttempts;
+        }
+
+        const uint32_t depth = owner->uiWindowStack.GetStackDepth();
+        for (uint32_t i = depth; i > 0u; --i) {
+            const StringView winId = owner->uiWindowStack.GetWindowIdAt(i - 1u);
+            if (winId.IsEmpty()) {
+                continue;
+            }
+            const Result<ui::UiConfirmDialogResult> cRes = owner->uiWindowStack.GetConfirmDialogResult(winId);
+            if (cRes.IsOk() && cRes.Value().outcome == ui::UiConfirmOutcome::Pending) {
+                outState.hasActiveConfirmDialog = true;
+                outState.activeConfirmArmed = owner->uiWindowStack.IsConfirmDialogArmed(winId);
+                break;
+            }
+        }
+    }
+
+    if (const ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(owner)) {
+        uint32_t activeLists = 0u;
+        for (size_t i = 0u; i < sidecar->vlists.Size(); ++i) {
+            if (sidecar->vlists[i].active && sidecar->vlists[i].worldKey == worldKey) {
+                ++activeLists;
+            }
+        }
+        outState.activeVirtualListCount = activeLists;
+    }
+}
+
+bool QueryRuntimeUiVirtualListRangeInternal(const Runtime2DAppImpl* owner, uint64_t worldKey, bool /*isResetCandidate*/,
+                                            StringView listId, ScriptUiVirtualListRangeFeedback& outRange) noexcept {
+    outRange = ScriptUiVirtualListRangeFeedback{};
+    if (owner == nullptr || !owner->uiEnabled || !owner->uiWindowStack.IsInitialized() || listId.IsEmpty()) {
+        return false;
+    }
+    const ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(owner);
+    const ScriptVirtualListSlot* slot = FindLiveScriptVListConst(sidecar, worldKey, listId);
+    if (slot == nullptr || !slot->controller.IsInitialized()) {
+        return false;
+    }
+    const ui::UiVirtualListRange r = slot->controller.GetRange();
+    const ui::UiVirtualListStats st = slot->controller.GetStats();
+    CopyUtf8(outRange.listId, sizeof(outRange.listId), slot->listId.View());
+    outRange.totalItemCount = r.totalItemCount;
+    outRange.firstVisible = r.visibleStart;
+    outRange.visibleCount = r.visibleEnd >= r.visibleStart ? (r.visibleEnd - r.visibleStart) : 0u;
+    outRange.renderStart = r.renderStart;
+    outRange.renderCount = r.renderEnd >= r.renderStart ? (r.renderEnd - r.renderStart) : 0u;
+    outRange.activeSlotCount = r.activeSlotCount;
+    outRange.poolCapacity = r.poolCapacity;
+    outRange.selectedItemIndex = r.selectedItemIndex;
+    outRange.selectedItemKey = r.selectedItemKey;
+    outRange.scrollOffsetPx = r.scrollOffsetPx;
+    outRange.maxScrollOffsetPx = r.maxScrollOffsetPx;
+    outRange.peakActiveSlots = st.peakActiveSlots;
+    outRange.scrollUpdates = st.scrollUpdates;
+    outRange.revision = r.revision;
+    return true;
+}
+
+} // namespace internal
+#else
+namespace internal {
+void RegisterScriptUiBridgeHost(Runtime2DAppImpl*) noexcept {}
+void UnregisterScriptUiBridgeHost(Runtime2DAppImpl*) noexcept {}
+void PruneStaleScriptUiVirtualLists(const Runtime2DAppImpl*) noexcept {}
+Runtime2DAppImpl* LookupScriptUiBridgeHostByRenderer(const Renderer2D*) noexcept { return nullptr; }
+void QueryRuntimeUiStateFeedbackInternal(const Runtime2DAppImpl*, uint64_t, bool,
+                                         ScriptUiStateFeedback& outState) noexcept {
+    outState = ScriptUiStateFeedback{};
+}
+bool QueryRuntimeUiVirtualListRangeInternal(const Runtime2DAppImpl*, uint64_t, bool, StringView,
+                                            ScriptUiVirtualListRangeFeedback& outRange) noexcept {
+    outRange = ScriptUiVirtualListRangeFeedback{};
+    return false;
+}
+} // namespace internal
 #endif
 
 void Runtime2DAppImpl::CancelStagedUiTransaction(StagedUiTransaction& tx) noexcept {
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    if (StagedThemeTxEntry* themeTx = FindStagedThemeTx(&tx)) {
-        if (uiEnabled && uiWindowStack.IsInitialized() && themeTx->stack == &uiWindowStack) {
+    if (StagedUiTxMeta* txMeta = FindStagedUiTxMeta(&tx)) {
+        if (txMeta->hasThemeSwitch && uiEnabled && uiWindowStack.IsInitialized() && txMeta->stack == &uiWindowStack) {
             uiWindowStack.RollbackThemeSwitch();
         }
-        ClearStagedThemeTx(&tx);
+        ClearStagedUiTxMeta(&tx);
     }
     if (uiEnabled && uiWindowStack.IsInitialized()) {
         for (size_t i = tx.entries.Size(); i > 0u; --i) {
@@ -235,12 +1082,28 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
     };
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    const ScriptStepInfo stepInfo = ctx.StepInfo();
+    const bool isResetCandidate = (stepInfo.phase == ScriptCallPhase::ResetCandidate);
+    const uint64_t targetWorldKey = stepInfo.worldKey != 0u ? stepInfo.worldKey : activeWorldKey;
+    if (!isResetCandidate) {
+        PruneStaleScriptUiVirtualLists(this);
+    }
+
+    StagedUiTxMeta* txMeta = EnsureStagedUiTxMeta(&outTx, this);
+    if (txMeta == nullptr) {
+        return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged UI tx meta table full", 18u));
+    }
+    txMeta->targetWorldKey = targetWorldKey;
+    txMeta->isResetCandidate = isResetCandidate;
+
     struct VirtualWinEntry {
         char id[64]{};
         uint32_t preparedEntryIdx = UINT32_MAX;
+        bool isConfirm = false;
     };
     FixedArray<VirtualWinEntry, ui::UiWindowStack::kMaxWindowStackDepth> vstack{};
     uint32_t vcount = 0u;
+    uint32_t vconfirmCount = 0u;
     bool reservedHud = false;
     if (uiEnabled && uiWindowStack.IsInitialized()) {
         const uint32_t depth = uiWindowStack.GetStackDepth();
@@ -253,8 +1116,15 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
             ++vcount;
         }
         for (uint32_t i = 0u; i < depth && vcount < ui::UiWindowStack::kMaxWindowStackDepth; ++i) {
-            CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), uiWindowStack.GetWindowIdAt(i));
+            const StringView winId = uiWindowStack.GetWindowIdAt(i);
+            CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), winId);
             vstack[vcount].preparedEntryIdx = UINT32_MAX;
+            const Result<ui::UiConfirmDialogResult> cRes = uiWindowStack.GetConfirmDialogResult(winId);
+            vstack[vcount].isConfirm = (!isResetCandidate && cRes.IsOk() &&
+                                        cRes.Value().outcome == ui::UiConfirmOutcome::Pending);
+            if (vstack[vcount].isConfirm) {
+                ++vconfirmCount;
+            }
             ++vcount;
         }
     }
@@ -263,6 +1133,44 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
         for (uint32_t i = 0u; i < vcount; ++i) {
             if (StringView(vstack[i].id) == id) {
                 return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    };
+
+    struct VirtualVListEntry {
+        bool active = false;
+        char id[64]{};
+        uint32_t totalItemCount = 0u;
+        int32_t selectedIndex = -1;
+    };
+    FixedArray<VirtualVListEntry, kMaxScriptVirtualListsPerApp> vvlists{};
+    if (const ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(this)) {
+        for (size_t vi = 0u; vi < sidecar->vlists.Size(); ++vi) {
+            const ScriptVirtualListSlot& liveSlot = sidecar->vlists[vi];
+            if (liveSlot.active && liveSlot.worldKey == targetWorldKey && liveSlot.controller.IsInitialized()) {
+                const ui::UiVirtualListRange r = liveSlot.controller.GetRange();
+                vvlists[vi].active = true;
+                CopyUtf8(vvlists[vi].id, sizeof(vvlists[vi].id), liveSlot.listId.View());
+                vvlists[vi].totalItemCount = r.totalItemCount;
+                vvlists[vi].selectedIndex = r.selectedItemIndex;
+            }
+        }
+    }
+
+    auto findVirtualVList = [&](StringView listId) noexcept -> int32_t {
+        for (size_t vi = 0u; vi < vvlists.Size(); ++vi) {
+            if (vvlists[vi].active && StringView(vvlists[vi].id) == listId) {
+                return static_cast<int32_t>(vi);
+            }
+        }
+        return -1;
+    };
+
+    auto findFreeVirtualVList = [&]() noexcept -> int32_t {
+        for (size_t vi = 0u; vi < vvlists.Size(); ++vi) {
+            if (!vvlists[vi].active) {
+                return static_cast<int32_t>(vi);
             }
         }
         return -1;
@@ -334,27 +1242,29 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                             return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid staged themeId", 18u));
                         }
                         // Last-wins within a single transaction: replace an earlier staged theme switch cleanly.
-                        if (StagedThemeTxEntry* prev = FindStagedThemeTx(&outTx)) {
-                            if (prev->entryIndex < outTx.entries.Size()) {
-                                outTx.entries.Data()[prev->entryIndex].skipOnCommit = true;
+                        if (txMeta->hasThemeSwitch) {
+                            if (txMeta->themeEntryIndex < outTx.entries.Size()) {
+                                outTx.entries.Data()[txMeta->themeEntryIndex].skipOnCommit = true;
                             }
                             uiWindowStack.RollbackThemeSwitch();
-                            ClearStagedThemeTx(&outTx);
+                            txMeta->hasThemeSwitch = false;
+                            txMeta->stack = nullptr;
+                            txMeta->themeEntryIndex = SIZE_MAX;
                         }
                         const Result<void> prepTheme = uiWindowStack.PrepareThemeSwitch(themeId);
                         if (prepTheme.IsErr()) {
                             return failPrepare(prepTheme.GetError());
                         }
-                        const size_t themeEntryIdx = outTx.entries.Size();
-                        if (!RecordStagedThemeTx(&outTx, &uiWindowStack, themeEntryIdx)) {
-                            uiWindowStack.RollbackThemeSwitch();
-                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged theme tx table full", 18u));
-                        }
+                        txMeta->hasThemeSwitch = true;
+                        txMeta->stack = &uiWindowStack;
+                        txMeta->themeEntryIndex = outTx.entries.Size();
                         PreparedUiOpEntry entry{};
                         entry.op = op;
                         if (!outTx.entries.TryPushBack(entry)) {
                             uiWindowStack.RollbackThemeSwitch();
-                            ClearStagedThemeTx(&outTx);
+                            txMeta->hasThemeSwitch = false;
+                            txMeta->stack = nullptr;
+                            txMeta->themeEntryIndex = SIZE_MAX;
                             return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
                         }
                         break;
@@ -411,6 +1321,270 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                         if (!outTx.entries.TryPushBack(entry)) {
                             return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
                         }
+                        break;
+                    }
+                    if (fieldName == StringView("confirm.push")) {
+                        ParsedConfirmPush parsed{};
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedConfirmPush(StringView(op.textOrStyle), parsed)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged confirm.push payload", 18u));
+                        }
+                        if (findVirtualWin(parsed.id) >= 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::AlreadyExists,
+                                                                "duplicate confirm dialog windowId", 18u));
+                        }
+                        if (vcount >= ui::UiWindowStack::kMaxWindowStackDepth) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity, "window stack full", 18u));
+                        }
+                        if (vconfirmCount >= kMaxScriptConfirmGuards) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity,
+                                                                "max confirm dialogs reached", 18u));
+                        }
+                        char rmlBuf[2048]{};
+                        size_t rmlLen = 0u;
+                        if (!BuildConfirmDialogRml(parsed, width, height, rmlBuf, sizeof(rmlBuf), rmlLen)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity,
+                                                                "confirm dialog RML exceeds buffer", 18u));
+                        }
+                        ui::UiWindowDesc winDesc{};
+                        winDesc.windowId = parsed.id;
+                        winDesc.mode = ui::UiWindowMode::Modal;
+                        winDesc.rmlContent = StringView(rmlBuf, rmlLen);
+                        winDesc.isInlineRml = true;
+                        winDesc.defaultFocusElementId = StringView("btn_cancel");
+                        winDesc.handleBackAction = true;
+                        winDesc.closeOnBackdropClick = false;
+                        const Result<void> vr = uiWindowStack.ValidateWindowCandidate(winDesc);
+                        if (vr.IsErr()) {
+                            return failPrepare(vr.GetError());
+                        }
+                        const uint32_t entryIdx = static_cast<uint32_t>(outTx.entries.Size());
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), parsed.id);
+                        vstack[vcount].preparedEntryIdx = entryIdx;
+                        vstack[vcount].isConfirm = true;
+                        ++vcount;
+                        ++vconfirmCount;
+                        break;
+                    }
+                    if (fieldName == StringView("confirm.dismiss")) {
+                        int32_t targetIdx = -1;
+                        if (op.kind == StagedUiOpKind::BindBool) {
+                            if (!op.boolVal) {
+                                break; // Explicit false is a valid no-op.
+                            }
+                            for (uint32_t k = vcount; k > 0u; --k) {
+                                if (vstack[k - 1u].isConfirm) {
+                                    targetIdx = static_cast<int32_t>(k - 1u);
+                                    break;
+                                }
+                            }
+                            if (targetIdx < 0) {
+                                return failPrepare(MakeRuntimeError(ErrorCode::NotFound,
+                                                                    "no active confirm dialog to dismiss", 18u));
+                            }
+                        } else if (op.kind == StagedUiOpKind::BindText) {
+                            const StringView targetId(op.textOrStyle);
+                            if (targetId.IsEmpty()) {
+                                for (uint32_t k = vcount; k > 0u; --k) {
+                                    if (vstack[k - 1u].isConfirm) {
+                                        targetIdx = static_cast<int32_t>(k - 1u);
+                                        break;
+                                    }
+                                }
+                                if (targetIdx < 0) {
+                                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound,
+                                                                        "no active confirm dialog to dismiss", 18u));
+                                }
+                            } else {
+                                if (!IsValidUiIdentifier(targetId)) {
+                                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                        "invalid confirm.dismiss windowId", 18u));
+                                }
+                                targetIdx = findVirtualWin(targetId);
+                                if (targetIdx < 0 || !vstack[static_cast<uint32_t>(targetIdx)].isConfirm) {
+                                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound,
+                                                                        "confirm dialog not found", 18u));
+                                }
+                            }
+                        } else {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "confirm.dismiss requires text or bool", 18u));
+                        }
+                        const uint32_t uIdx = static_cast<uint32_t>(targetIdx);
+                        char resolvedId[64]{};
+                        CopyUtf8(resolvedId, sizeof(resolvedId), StringView(vstack[uIdx].id));
+                        const uint32_t prepIdx = vstack[uIdx].preparedEntryIdx;
+                        for (uint32_t k = uIdx; k + 1u < vcount; ++k) {
+                            vstack[k] = vstack[k + 1u];
+                        }
+                        --vcount;
+                        if (vconfirmCount > 0u) {
+                            --vconfirmCount;
+                        }
+                        if (prepIdx != UINT32_MAX) {
+                            // Dismissing a confirm dialog staged earlier in the same step cancels both cleanly.
+                            outTx.entries.Data()[prepIdx].skipOnCommit = true;
+                        } else {
+                            PreparedUiOpEntry entry{};
+                            entry.op = op;
+                            entry.op.kind = StagedUiOpKind::BindText;
+                            CopyUtf8(entry.op.textOrStyle, sizeof(entry.op.textOrStyle), StringView(resolvedId));
+                            if (!outTx.entries.TryPushBack(entry)) {
+                                return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                            }
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("vlist.create")) {
+                        ParsedVListCreate parsed{};
+                        if (op.kind != StagedUiOpKind::BindText) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "vlist.create requires text payload", 18u));
+                        }
+                        const ErrorCode parseErr = ParseStagedVListCreate(StringView(op.textOrStyle), parsed);
+                        if (parseErr != ErrorCode::Ok) {
+                            return failPrepare(MakeRuntimeError(parseErr, "invalid staged vlist.create payload", 18u));
+                        }
+                        if (findVirtualVList(parsed.listId) >= 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::AlreadyExists,
+                                                                "duplicate virtual list id", 18u));
+                        }
+                        const int32_t freeSlot = findFreeVirtualVList();
+                        if (freeSlot < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity,
+                                                                "script virtual list pool full", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        VirtualVListEntry& vs = vvlists[static_cast<size_t>(freeSlot)];
+                        vs.active = true;
+                        CopyUtf8(vs.id, sizeof(vs.id), parsed.listId);
+                        vs.totalItemCount = parsed.totalItemCount;
+                        vs.selectedIndex = -1;
+                        break;
+                    }
+                    if (fieldName == StringView("vlist.set_count")) {
+                        StringView listId{};
+                        uint32_t newCount = 0u;
+                        if (op.kind != StagedUiOpKind::BindText) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "vlist.set_count requires text payload", 18u));
+                        }
+                        const ErrorCode parseErr = ParseStagedVListSetCount(StringView(op.textOrStyle), listId, newCount);
+                        if (parseErr != ErrorCode::Ok) {
+                            return failPrepare(MakeRuntimeError(parseErr, "invalid staged vlist.set_count payload", 18u));
+                        }
+                        const int32_t idx = findVirtualVList(listId);
+                        if (idx < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        VirtualVListEntry& vs = vvlists[static_cast<size_t>(idx)];
+                        vs.totalItemCount = newCount;
+                        if (vs.selectedIndex >= 0 && static_cast<uint32_t>(vs.selectedIndex) >= newCount) {
+                            vs.selectedIndex = -1;
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("vlist.scroll")) {
+                        StringView listId{};
+                        float scrollVal = 0.0f;
+                        bool relative = false;
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedVListScroll(StringView(op.textOrStyle), listId, scrollVal, relative)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid or non-finite staged vlist.scroll payload", 18u));
+                        }
+                        if (findVirtualVList(listId) < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("vlist.scroll_to")) {
+                        StringView listId{};
+                        uint32_t itemIndex = 0u;
+                        ui::UiVirtualListScrollAlign align = ui::UiVirtualListScrollAlign::Nearest;
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedVListScrollTo(StringView(op.textOrStyle), listId, itemIndex, align)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged vlist.scroll_to payload", 18u));
+                        }
+                        const int32_t idx = findVirtualVList(listId);
+                        if (idx < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u));
+                        }
+                        const VirtualVListEntry& vs = vvlists[static_cast<size_t>(idx)];
+                        if (vs.totalItemCount == 0u || itemIndex >= vs.totalItemCount) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "vlist.scroll_to itemIndex out of range", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("vlist.select")) {
+                        StringView listId{};
+                        int32_t itemIndex = -1;
+                        uint64_t stableKey = 0u;
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedVListSelect(StringView(op.textOrStyle), listId, itemIndex, stableKey)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged vlist.select payload", 18u));
+                        }
+                        const int32_t idx = findVirtualVList(listId);
+                        if (idx < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u));
+                        }
+                        VirtualVListEntry& vs = vvlists[static_cast<size_t>(idx)];
+                        if (itemIndex >= 0 && static_cast<uint32_t>(itemIndex) >= vs.totalItemCount) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "vlist.select itemIndex out of range", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        vs.selectedIndex = itemIndex;
+                        break;
+                    }
+                    if (fieldName == StringView("vlist.destroy")) {
+                        const StringView listId(op.textOrStyle);
+                        if (op.kind != StagedUiOpKind::BindText || !IsValidUiIdentifier(listId)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument,
+                                                                "invalid staged vlist.destroy id", 18u));
+                        }
+                        const int32_t idx = findVirtualVList(listId);
+                        if (idx < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        vvlists[static_cast<size_t>(idx)] = VirtualVListEntry{};
                         break;
                     }
                     return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "unknown __nova_ui command", 18u));
@@ -498,6 +1672,7 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                 }
                 CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), winId);
                 vstack[vcount].preparedEntryIdx = entryIdx;
+                vstack[vcount].isConfirm = false;
                 ++vcount;
                 break;
             }
@@ -506,6 +1681,9 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                     return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "window stack is empty", 19u));
                 }
                 --vcount;
+                if (vstack[vcount].isConfirm && vconfirmCount > 0u) {
+                    --vconfirmCount;
+                }
                 if (vstack[vcount].preparedEntryIdx != UINT32_MAX) {
                     PreparedUiOpEntry& pe = outTx.entries.Data()[vstack[vcount].preparedEntryIdx];
                     if (pe.hasPreparedTicket) {
@@ -531,6 +1709,9 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                 }
                 const uint32_t uIdx = static_cast<uint32_t>(idx);
                 const uint32_t prepIdx = vstack[uIdx].preparedEntryIdx;
+                if (vstack[uIdx].isConfirm && vconfirmCount > 0u) {
+                    --vconfirmCount;
+                }
                 for (uint32_t k = uIdx; k + 1u < vcount; ++k) {
                     vstack[k] = vstack[k + 1u];
                 }
@@ -562,6 +1743,9 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                 bool hasLiveToPop = false;
                 for (uint32_t k = vcount; k > targetU + 1u; --k) {
                     const uint32_t popIdx = k - 1u;
+                    if (vstack[popIdx].isConfirm && vconfirmCount > 0u) {
+                        --vconfirmCount;
+                    }
                     if (vstack[popIdx].preparedEntryIdx != UINT32_MAX) {
                         PreparedUiOpEntry& pe = outTx.entries.Data()[vstack[popIdx].preparedEntryIdx];
                         if (pe.hasPreparedTicket) {
@@ -596,36 +1780,54 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
     }
 
     outTx.active = !outTx.entries.IsEmpty();
+    if (!outTx.active) {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        ClearStagedUiTxMeta(&outTx);
+#endif
+    }
     return Result<void>::Success();
 }
 
 Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx,
                                                          WorldMetaState& targetMeta) noexcept {
     if (!tx.active) {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        ClearStagedUiTxMeta(&tx);
+#endif
         tx.ClearState();
         return Result<void>::Success();
     }
     Result<void> result = Result<void>::Success();
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-    // Commit any prepared theme switch BEFORE window stack mutations bump stackMutationEpoch,
-    // so both CommitThemeSwitch() validates cleanly and windows pushed in the same step inherit the new theme.
-    if (StagedThemeTxEntry* themeTx = FindStagedThemeTx(&tx)) {
-        const size_t themeIdx = themeTx->entryIndex;
-        ClearStagedThemeTx(&tx);
-        if (!uiEnabled || !uiWindowStack.IsInitialized()) {
-            result = MakeRuntimeError(ErrorCode::InvalidState, "UI closed after theme preparation", 18u);
-        } else {
-            result = uiWindowStack.CommitThemeSwitch();
-            if (result.IsOk()) {
-                if (themeIdx < tx.entries.Size()) {
-                    tx.entries.Data()[themeIdx].skipOnCommit = true;
+    uint64_t commitWorldKey = activeWorldKey;
+    if (StagedUiTxMeta* txMeta = FindStagedUiTxMeta(&tx)) {
+        commitWorldKey = txMeta->targetWorldKey != 0u ? txMeta->targetWorldKey : activeWorldKey;
+        if (ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(this)) {
+            sidecar->PruneWorldMismatch(commitWorldKey);
+        }
+        // Commit any prepared theme switch BEFORE window stack mutations bump stackMutationEpoch,
+        // so both CommitThemeSwitch() validates cleanly and windows pushed in the same step inherit the new theme.
+        const bool commitTheme = txMeta->hasThemeSwitch;
+        const size_t themeIdx = txMeta->themeEntryIndex;
+        ClearStagedUiTxMeta(&tx);
+        if (commitTheme) {
+            if (!uiEnabled || !uiWindowStack.IsInitialized()) {
+                result = MakeRuntimeError(ErrorCode::InvalidState, "UI closed after theme preparation", 18u);
+            } else {
+                result = uiWindowStack.CommitThemeSwitch();
+                if (result.IsOk()) {
+                    if (themeIdx < tx.entries.Size()) {
+                        tx.entries.Data()[themeIdx].skipOnCommit = true;
+                    }
+                    if (renderer.IsInitialized()) {
+                        renderer.InvalidateAllExternalTextureViews();
+                    }
+                    CancelHudPress();
                 }
-                if (renderer.IsInitialized()) {
-                    renderer.InvalidateAllExternalTextureViews();
-                }
-                CancelHudPress();
             }
         }
+    } else if (ScriptUiBridgeSidecar* sidecar = FindScriptUiSidecar(this)) {
+        sidecar->PruneWorldMismatch(commitWorldKey);
     }
 #endif
     for (size_t i = 0u; i < tx.entries.Size() && result.IsOk(); ++i) {
@@ -685,6 +1887,168 @@ Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx
                     result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tab.select payload", 18u);
                 } else {
                     result = uiWindowStack.SelectTabById(winId, groupId, tabId, true);
+                }
+            } else if (fieldName == StringView("confirm.push")) {
+                ParsedConfirmPush parsed{};
+                char rmlBuf[2048]{};
+                size_t rmlLen = 0u;
+                if (!ParseStagedConfirmPush(StringView(op.textOrStyle), parsed) ||
+                    !BuildConfirmDialogRml(parsed, width, height, rmlBuf, sizeof(rmlBuf), rmlLen)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid confirm.push payload", 18u);
+                } else {
+                    ui::UiConfirmDialogDesc confirmDesc{};
+                    confirmDesc.windowDesc.windowId = parsed.id;
+                    confirmDesc.windowDesc.mode = ui::UiWindowMode::Modal;
+                    confirmDesc.windowDesc.rmlContent = StringView(rmlBuf, rmlLen);
+                    confirmDesc.windowDesc.isInlineRml = true;
+                    confirmDesc.windowDesc.defaultFocusElementId = StringView("btn_cancel");
+                    confirmDesc.confirmElementId = StringView("btn_confirm");
+                    confirmDesc.cancelElementId = StringView("btn_cancel");
+                    confirmDesc.requestTag = parsed.requestTag;
+                    confirmDesc.confirmArmDelaySeconds = parsed.armDelayMs * 0.001f;
+                    confirmDesc.allowCancelBeforeArmed = true;
+                    confirmDesc.allowBackToCancel = true;
+                    confirmDesc.allowBackdropToCancel = false;
+                    confirmDesc.autoCloseOnDecision = true;
+                    const Result<ui::UiWindowHandle> pushed = uiWindowStack.PushConfirmDialog(confirmDesc);
+                    if (pushed.IsErr()) {
+                        result = pushed.GetError();
+                    } else {
+                        CancelHudPress();
+                        (void)uiWindowStack.Update(0.0);
+                    }
+                }
+            } else if (fieldName == StringView("confirm.dismiss")) {
+                const StringView winId(op.textOrStyle);
+                if (winId.IsEmpty()) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "missing confirm.dismiss windowId", 18u);
+                } else {
+                    result = uiWindowStack.CloseWindow(winId);
+                    if (result.IsOk()) {
+                        if (renderer.IsInitialized()) {
+                            renderer.InvalidateAllExternalTextureViews();
+                        }
+                        CancelHudPress();
+                        (void)uiWindowStack.Update(0.0);
+                    }
+                }
+            } else if (fieldName == StringView("vlist.create")) {
+                ParsedVListCreate parsed{};
+                const ErrorCode parseErr = ParseStagedVListCreate(StringView(op.textOrStyle), parsed);
+                if (parseErr != ErrorCode::Ok) {
+                    result = MakeRuntimeError(parseErr, "invalid vlist.create payload", 18u);
+                } else {
+                    ScriptUiBridgeSidecar* sidecar = EnsureScriptUiSidecar(this);
+                    if (sidecar == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::OutOfCapacity, "script UI sidecar full", 18u);
+                    } else if (FindLiveScriptVList(sidecar, commitWorldKey, parsed.listId) != nullptr) {
+                        result = MakeRuntimeError(ErrorCode::AlreadyExists, "duplicate virtual list id", 18u);
+                    } else {
+                        ScriptVirtualListSlot* freeSlot = nullptr;
+                        for (size_t vi = 0u; vi < sidecar->vlists.Size(); ++vi) {
+                            if (!sidecar->vlists[vi].active) {
+                                freeSlot = &sidecar->vlists[vi];
+                                break;
+                            }
+                        }
+                        if (freeSlot == nullptr) {
+                            result = MakeRuntimeError(ErrorCode::OutOfCapacity, "script virtual list pool full", 18u);
+                        } else {
+                            ui::UiVirtualListConfig cfg{};
+                            cfg.allocator = uiAllocator;
+                            cfg.viewportHeightPx = parsed.viewportHeightPx;
+                            cfg.itemStridePx = parsed.itemStridePx;
+                            cfg.overscanRows = parsed.overscanRows;
+                            cfg.maxPoolRows = parsed.maxPoolRows;
+                            cfg.totalItemCount = parsed.totalItemCount;
+                            result = freeSlot->controller.Initialize(cfg);
+                            if (result.IsOk()) {
+                                freeSlot->active = true;
+                                freeSlot->worldKey = commitWorldKey;
+                                freeSlot->listId.Assign(parsed.listId);
+                                freeSlot->poolCapacity = freeSlot->controller.GetRange().poolCapacity;
+                                SyncScriptVirtualListDataModel(uiWindowStack, *freeSlot);
+                            }
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("vlist.set_count")) {
+                StringView listId{};
+                uint32_t newCount = 0u;
+                const ErrorCode parseErr = ParseStagedVListSetCount(StringView(op.textOrStyle), listId, newCount);
+                if (parseErr != ErrorCode::Ok) {
+                    result = MakeRuntimeError(parseErr, "invalid vlist.set_count payload", 18u);
+                } else {
+                    ScriptVirtualListSlot* slot = FindLiveScriptVList(FindScriptUiSidecar(this), commitWorldKey, listId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u);
+                    } else {
+                        result = slot->controller.SetTotalItemCount(newCount);
+                        if (result.IsOk()) {
+                            SyncScriptVirtualListDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("vlist.scroll")) {
+                StringView listId{};
+                float scrollVal = 0.0f;
+                bool relative = false;
+                if (!ParseStagedVListScroll(StringView(op.textOrStyle), listId, scrollVal, relative)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid vlist.scroll payload", 18u);
+                } else {
+                    ScriptVirtualListSlot* slot = FindLiveScriptVList(FindScriptUiSidecar(this), commitWorldKey, listId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u);
+                    } else {
+                        result = relative ? slot->controller.ScrollBy(scrollVal)
+                                          : slot->controller.SetScrollOffset(scrollVal);
+                        if (result.IsOk()) {
+                            SyncScriptVirtualListDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("vlist.scroll_to")) {
+                StringView listId{};
+                uint32_t itemIndex = 0u;
+                ui::UiVirtualListScrollAlign align = ui::UiVirtualListScrollAlign::Nearest;
+                if (!ParseStagedVListScrollTo(StringView(op.textOrStyle), listId, itemIndex, align)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid vlist.scroll_to payload", 18u);
+                } else {
+                    ScriptVirtualListSlot* slot = FindLiveScriptVList(FindScriptUiSidecar(this), commitWorldKey, listId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u);
+                    } else {
+                        result = slot->controller.ScrollToIndex(itemIndex, align);
+                        if (result.IsOk()) {
+                            SyncScriptVirtualListDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("vlist.select")) {
+                StringView listId{};
+                int32_t itemIndex = -1;
+                uint64_t stableKey = 0u;
+                if (!ParseStagedVListSelect(StringView(op.textOrStyle), listId, itemIndex, stableKey)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid vlist.select payload", 18u);
+                } else {
+                    ScriptVirtualListSlot* slot = FindLiveScriptVList(FindScriptUiSidecar(this), commitWorldKey, listId);
+                    if (slot == nullptr) {
+                        result = MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u);
+                    } else {
+                        result = slot->controller.SelectIndex(itemIndex, stableKey);
+                        if (result.IsOk()) {
+                            SyncScriptVirtualListDataModel(uiWindowStack, *slot);
+                        }
+                    }
+                }
+            } else if (fieldName == StringView("vlist.destroy")) {
+                const StringView listId(op.textOrStyle);
+                ScriptVirtualListSlot* slot = FindLiveScriptVList(FindScriptUiSidecar(this), commitWorldKey, listId);
+                if (slot == nullptr) {
+                    result = MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 18u);
+                } else {
+                    ClearScriptVirtualListDataModel(uiWindowStack, *slot);
+                    slot->ShutdownSlot();
                 }
             }
             continue;

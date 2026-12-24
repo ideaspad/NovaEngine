@@ -135,11 +135,41 @@ struct UiScriptTestHost final : IScriptHost2D {
         DismissToastById,
         ClearToasts,
         SelectStatsTab,
+        ObserveFeedbackOnly,
+        ConfirmPushScript,
+        ConfirmPushInvalidArmDelay,
+        ConfirmPushDuplicate,
+        ConfirmPushThenFailStep,
+        ConfirmDismissById,
+        ConfirmDismissTopBool,
+        ConfirmDismissInvalidId,
+        ConfirmPushAndDismissSameStep,
+        VListCreateInvalidPoolCap,
+        VListCreateInvalidStride,
+        VListCreate10K,
+        VListScrollAbs,
+        VListScrollBy,
+        VListScrollTo,
+        VListSelect,
+        VListSetCount,
+        VListBatchThenNonFiniteScroll,
+        VListScrollInf,
+        VListScrollToOutOfRange,
+        VListSelectOutOfRange,
+        VListDestroy,
     };
 
     Mode mode = Mode::Idle;
     StringView themeTarget{};
     int32_t dismissToastId = 0;
+    StringView payloadArg{};
+    StringView observeVListId{};
+
+    // Script-observed state feedback snapshots captured inside StepWorld()
+    ScriptUiStateFeedback observedUiState{};
+    bool observedVListOk = false;
+    ErrorCode observedVListErr = ErrorCode::Ok;
+    ScriptUiVirtualListRangeFeedback observedVListRange{};
 
     Result<void> LoadSource(StringView, StringView) noexcept override { return Result<void>::Success(); }
     Result<void> TryReload(StringView, StringView) noexcept override { return Result<void>::Success(); }
@@ -156,19 +186,36 @@ struct UiScriptTestHost final : IScriptHost2D {
     bool SupportsWorldContext() const noexcept override { return true; }
     Result<void> ResetWorld(IScriptWorldContext&) noexcept override { return Result<void>::Success(); }
 
+    void CaptureFeedback(const IScriptWorldContext& world) noexcept {
+        observedUiState = world.QueryUiStateFeedback();
+        observedVListOk = false;
+        observedVListErr = ErrorCode::Ok;
+        observedVListRange = ScriptUiVirtualListRangeFeedback{};
+        if (!observeVListId.IsEmpty()) {
+            const Result<ScriptUiVirtualListRangeFeedback> vr = world.QueryUiVirtualListRange(observeVListId);
+            if (vr.IsOk()) {
+                observedVListOk = true;
+                observedVListRange = vr.Value();
+            } else {
+                observedVListErr = vr.Code();
+            }
+        }
+    }
+
     Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
-        switch (mode) {
+        CaptureFeedback(world);
+        const Mode activeMode = mode;
+        mode = Mode::Idle;
+        switch (activeMode) {
             case Mode::Idle:
+            case Mode::ObserveFeedbackOnly:
                 return Result<void>::Success();
             case Mode::SwitchThemeOk:
-                mode = Mode::Idle;
                 return world.StageUiBindText(StringView("__nova_ui"), StringView("theme.switch"), themeTarget);
             case Mode::SwitchThemeInvalid:
-                mode = Mode::Idle;
                 return world.StageUiBindText(StringView("__nova_ui"), StringView("theme.switch"),
                                              StringView("does_not_exist"));
             case Mode::SwitchThemeThenFailStep: {
-                mode = Mode::Idle;
                 const Result<void> okTheme =
                     world.StageUiBindText(StringView("__nova_ui"), StringView("theme.switch"), themeTarget);
                 if (okTheme.IsErr()) {
@@ -181,19 +228,93 @@ struct UiScriptTestHost final : IScriptHost2D {
                 return world.StageUiWindowCommand(badClose);
             }
             case Mode::EnqueueToast:
-                mode = Mode::Idle;
                 return world.StageUiBindText(StringView("__nova_ui"), StringView("toast.enqueue"),
                                              StringView("Loot|Found Epic Sword|1.0|high|loot_sword"));
             case Mode::DismissToastById:
-                mode = Mode::Idle;
                 return world.StageUiBindInt32(StringView("__nova_ui"), StringView("toast.dismiss"), dismissToastId);
             case Mode::ClearToasts:
-                mode = Mode::Idle;
                 return world.StageUiBindBool(StringView("__nova_ui"), StringView("toast.clear"), true);
             case Mode::SelectStatsTab:
-                mode = Mode::Idle;
                 return world.StageUiBindText(StringView("__nova_ui"), StringView("tab.select"),
                                              StringView("tabs_win|main_tabs|stats"));
+            case Mode::ConfirmPushScript:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("confirm.push"), payloadArg);
+            case Mode::ConfirmPushInvalidArmDelay:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("confirm.push"),
+                                             StringView("bad_confirm|Title|Body|Yes|No|-50"));
+            case Mode::ConfirmPushDuplicate:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("confirm.push"),
+                                             StringView("script_confirm|Dup|Dup Body|Yes|No|100"));
+            case Mode::ConfirmPushThenFailStep: {
+                const Result<void> r1 = world.StageUiBindText(
+                    StringView("__nova_ui"), StringView("confirm.push"),
+                    StringView("rolled_back_confirm|Rollback|Should not open|Ok|No|200|9901"));
+                if (r1.IsErr()) {
+                    return r1;
+                }
+                ScriptUiWindowCommand badClose{};
+                badClose.kind = ScriptUiWindowCommandKind::Close;
+                badClose.windowId = StringView("nonexistent_window");
+                return world.StageUiWindowCommand(badClose);
+            }
+            case Mode::ConfirmDismissById:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("confirm.dismiss"), payloadArg);
+            case Mode::ConfirmDismissTopBool:
+                return world.StageUiBindBool(StringView("__nova_ui"), StringView("confirm.dismiss"), true);
+            case Mode::ConfirmDismissInvalidId:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("confirm.dismiss"), payloadArg);
+            case Mode::ConfirmPushAndDismissSameStep: {
+                const Result<void> r1 = world.StageUiBindText(
+                    StringView("__nova_ui"), StringView("confirm.push"),
+                    StringView("ephemeral_confirm|Temp|Auto cancel|Ok|Cancel|100|8802"));
+                if (r1.IsErr()) {
+                    return r1;
+                }
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("confirm.dismiss"),
+                                             StringView("ephemeral_confirm"));
+            }
+            case Mode::VListCreateInvalidPoolCap:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.create"),
+                                             StringView("too_big_pool|320|32|10000|2|65"));
+            case Mode::VListCreateInvalidStride:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.create"),
+                                             StringView("bad_stride|320|0|10000|2|16"));
+            case Mode::VListCreate10K:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.create"), payloadArg);
+            case Mode::VListScrollAbs:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.scroll"), payloadArg);
+            case Mode::VListScrollBy:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.scroll"), payloadArg);
+            case Mode::VListScrollTo:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.scroll_to"), payloadArg);
+            case Mode::VListSelect:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.select"), payloadArg);
+            case Mode::VListSetCount:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.set_count"), payloadArg);
+            case Mode::VListBatchThenNonFiniteScroll: {
+                Result<void> r = world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.set_count"),
+                                                       StringView("inv_10k|10000"));
+                if (r.IsErr()) return r;
+                r = world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.scroll"),
+                                          StringView("inv_10k|32000"));
+                if (r.IsErr()) return r;
+                r = world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.select"),
+                                          StringView("inv_10k|1005"));
+                if (r.IsErr()) return r;
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.scroll"),
+                                             StringView("inv_10k|NaN"));
+            }
+            case Mode::VListScrollInf:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.scroll"),
+                                             StringView("inv_10k|-inf"));
+            case Mode::VListScrollToOutOfRange:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.scroll_to"),
+                                             StringView("inv_10k|99999|top"));
+            case Mode::VListSelectOutOfRange:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.select"),
+                                             StringView("inv_10k|99999"));
+            case Mode::VListDestroy:
+                return world.StageUiBindText(StringView("__nova_ui"), StringView("vlist.destroy"), payloadArg);
         }
         return Result<void>::Success();
     }
@@ -576,6 +697,270 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         CHECK(IsRuntimeUiConfirmDialogArmed(app, StringView("confirm_reset")));
 
         // --------------------------------------------------------------------
+        // 5b. Wave 3: Script-Driven confirm.push / confirm.dismiss & Feedback
+        // --------------------------------------------------------------------
+        // Close direct confirm dialog before exercising script-driven confirm bridge.
+        OK(app.CloseUiWindow(StringView("confirm_reset")));
+        CHECK(!app.HasActiveModalUiWindow());
+
+        // Invalid armDelayMs fails closed in prepare with zero UI mutation.
+        host.mode = UiScriptTestHost::Mode::ConfirmPushInvalidArmDelay;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(!app.HasActiveModalUiWindow());
+
+        // Valid confirm.push followed by failing step op rolls back atomically.
+        host.mode = UiScriptTestHost::Mode::ConfirmPushThenFailStep;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(!app.HasActiveModalUiWindow());
+        CHECK(!g_observedStack->IsWindowAlive(StringView("rolled_back_confirm")));
+
+        // Same-step confirm.push + confirm.dismiss cancels cleanly without leaving modal open.
+        host.mode = UiScriptTestHost::Mode::ConfirmPushAndDismissSameStep;
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(!app.HasActiveModalUiWindow());
+        CHECK(!g_observedStack->IsWindowAlive(StringView("ephemeral_confirm")));
+
+        // Script-driven confirm.push with XML-escaped body & 300ms arm delay.
+        host.mode = UiScriptTestHost::Mode::ConfirmPushScript;
+        host.payloadArg = StringView("script_confirm|Delete Save?|Erase slot <1> & reset?|Delete|Keep|300|8801");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(app.HasActiveModalUiWindow());
+        CHECK(g_observedStack->IsWindowAlive(StringView("script_confirm")));
+        CHECK(!IsRuntimeUiConfirmDialogArmed(app, StringView("script_confirm")));
+        ui::UiFixedText<256> escapedBody{};
+        OK(g_observedStack->GetWindowElementText(StringView("script_confirm"), StringView("confirm_body"), escapedBody));
+        CHECK(escapedBody.Equals(StringView("Erase slot <1> & reset?")));
+        CHECK(g_observedStack->IsWindowElementHitTarget(StringView("script_confirm"), StringView("btn_confirm")));
+        CHECK(g_observedStack->IsWindowElementHitTarget(StringView("script_confirm"), StringView("btn_cancel")));
+
+        // Host & script read-only state feedback both observe active theme, toast count, and pending confirm.
+        const ScriptUiStateFeedback hostFbPending = QueryScriptUiStateFeedback(app);
+        CHECK(hostFbPending.ActiveThemeId() == StringView("high_contrast"));
+        CHECK(hostFbPending.activeToastCount == 1u);
+        CHECK(hostFbPending.hasActiveConfirmDialog && !hostFbPending.activeConfirmArmed);
+        CHECK(hostFbPending.lastConfirmResult.hasResult);
+        CHECK(hostFbPending.lastConfirmResult.WindowId() == StringView("script_confirm"));
+        CHECK(hostFbPending.lastConfirmResult.requestTag == 8801u);
+        CHECK(hostFbPending.lastConfirmResult.outcome == ScriptUiConfirmOutcome::Pending);
+
+        // Duplicate confirm.push and invalid confirm.dismiss fail closed while preserving live dialog.
+        host.mode = UiScriptTestHost::Mode::ConfirmPushDuplicate;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(g_observedStack->IsWindowAlive(StringView("script_confirm")));
+
+        host.mode = UiScriptTestHost::Mode::ConfirmDismissInvalidId;
+        host.payloadArg = StringView("hud"); // Non-confirm window must be rejected by confirm.dismiss!
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(g_observedStack->IsWindowAlive(StringView("script_confirm")));
+
+        host.mode = UiScriptTestHost::Mode::ConfirmDismissInvalidId;
+        host.payloadArg = StringView("no_such_confirm");
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(g_observedStack->IsWindowAlive(StringView("script_confirm")));
+
+        // Advance uiUnscaledDt >= 0.3s so script confirm dialog becomes armed!
+        for (int i = 0; i < 4; ++i) {
+            OK(app.AdvanceFrame(0.1));
+            dev.CompleteAllSubmissions();
+        }
+        CHECK(IsRuntimeUiConfirmDialogArmed(app, StringView("script_confirm")));
+        CHECK(QueryScriptUiStateFeedback(app).activeConfirmArmed);
+
+        // Script observer inside StepWorld sees armed confirm dialog + theme + toast count.
+        host.mode = UiScriptTestHost::Mode::ObserveFeedbackOnly;
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.observedUiState.ActiveThemeId() == StringView("high_contrast"));
+        CHECK(host.observedUiState.hasActiveConfirmDialog && host.observedUiState.activeConfirmArmed);
+        CHECK(host.observedUiState.lastConfirmResult.requestTag == 8801u);
+
+        // Script-driven confirm.dismiss by explicit windowId.
+        host.mode = UiScriptTestHost::Mode::ConfirmDismissById;
+        host.payloadArg = StringView("script_confirm");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(!app.HasActiveModalUiWindow());
+        CHECK(!g_observedStack->IsWindowAlive(StringView("script_confirm")));
+        const ScriptUiStateFeedback hostFbDismissed = QueryScriptUiStateFeedback(app);
+        CHECK(!hostFbDismissed.hasActiveConfirmDialog);
+        CHECK(hostFbDismissed.lastConfirmResult.hasResult);
+        CHECK(hostFbDismissed.lastConfirmResult.requestTag == 8801u);
+        CHECK(hostFbDismissed.lastConfirmResult.outcome == ScriptUiConfirmOutcome::ClosedExternally);
+
+        // Script-driven confirm.push + confirm.dismiss(bool=true) topmost dismiss.
+        host.mode = UiScriptTestHost::Mode::ConfirmPushScript;
+        host.payloadArg = StringView("confirm_top_bool|Quit?|Leave stage?|0");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(app.HasActiveModalUiWindow());
+        host.mode = UiScriptTestHost::Mode::ConfirmDismissTopBool;
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(!app.HasActiveModalUiWindow());
+        CHECK(QueryScriptUiStateFeedback(app).lastConfirmResult.WindowId() == StringView("confirm_top_bool"));
+        CHECK(QueryScriptUiStateFeedback(app).lastConfirmResult.outcome == ScriptUiConfirmOutcome::ClosedExternally);
+
+        // --------------------------------------------------------------------
+        // 5c. Wave 3: Script-Driven 10,000-Item vlist.* Lifecycle & Rollback
+        // --------------------------------------------------------------------
+        // Invalid pool capacity (> 64) and invalid stride (<= 0) fail closed in prepare.
+        host.mode = UiScriptTestHost::Mode::VListCreateInvalidPoolCap;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(QueryScriptUiStateFeedback(app).activeVirtualListCount == 0u);
+
+        host.mode = UiScriptTestHost::Mode::VListCreateInvalidStride;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(QueryScriptUiStateFeedback(app).activeVirtualListCount == 0u);
+
+        // Create 10,000-item script virtualized list with bounded 16-row recycled pool.
+        host.mode = UiScriptTestHost::Mode::VListCreate10K;
+        host.payloadArg = StringView("inv_10k|320|32|10000|2|16");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiStateFeedback(app).activeVirtualListCount == 1u);
+
+        const Result<ScriptUiVirtualListRangeFeedback> sv0Res =
+            QueryScriptUiVirtualListRange(app, StringView("inv_10k"));
+        CHECK(sv0Res.IsOk());
+        const ScriptUiVirtualListRangeFeedback sv0 = sv0Res.Value();
+        CHECK(sv0.ListId() == StringView("inv_10k"));
+        CHECK(sv0.totalItemCount == 10000u);
+        CHECK(sv0.firstVisible == 0u && sv0.visibleCount == 10u);
+        CHECK(sv0.poolCapacity == 16u && sv0.activeSlotCount <= 16u && sv0.peakActiveSlots <= 16u);
+        CHECK(sv0.selectedItemIndex == -1);
+
+        // Verify DataModel mirror updated for pure RML data-model="inv_10k" binding.
+        int32_t dmTotalCount = 0;
+        int32_t dmVisibleCount = 0;
+        OK(g_observedStack->GetModelInt32(StringView("inv_10k"), StringView("total_count"), dmTotalCount));
+        OK(g_observedStack->GetModelInt32(StringView("inv_10k"), StringView("visible_count"), dmVisibleCount));
+        CHECK(dmTotalCount == 10000 && dmVisibleCount == 10);
+
+        // Absolute scroll to row 5000 (160000px), then relative scroll +320px (row 5010).
+        host.mode = UiScriptTestHost::Mode::VListScrollAbs;
+        host.payloadArg = StringView("inv_10k|160000");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ScriptUiVirtualListRangeFeedback sv1 = QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value();
+        CHECK(sv1.firstVisible == 5000u && sv1.visibleCount == 10u);
+        CHECK(sv1.activeSlotCount <= 16u && sv1.peakActiveSlots <= 16u);
+
+        host.mode = UiScriptTestHost::Mode::VListScrollBy;
+        host.payloadArg = StringView("inv_10k|320|by");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ScriptUiVirtualListRangeFeedback sv2 = QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value();
+        CHECK(sv2.firstVisible == 5010u && sv2.visibleCount == 10u);
+        CHECK(sv2.activeSlotCount <= 16u && sv2.peakActiveSlots <= 16u);
+
+        // scroll_to(9999, bottom) and scroll_to(2500, top)
+        host.mode = UiScriptTestHost::Mode::VListScrollTo;
+        host.payloadArg = StringView("inv_10k|9999|bottom");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ScriptUiVirtualListRangeFeedback svEnd =
+            QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value();
+        CHECK(svEnd.firstVisible == 9990u && svEnd.visibleCount == 10u);
+        CHECK(svEnd.activeSlotCount <= 16u && svEnd.peakActiveSlots <= 16u);
+
+        host.mode = UiScriptTestHost::Mode::VListScrollTo;
+        host.payloadArg = StringView("inv_10k|2500|top");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ScriptUiVirtualListRangeFeedback svTop =
+            QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value();
+        CHECK(svTop.firstVisible == 2500u && svTop.visibleCount == 10u);
+
+        // select item 2503 with stableKey 992503, then verify script-side observer matches host!
+        host.mode = UiScriptTestHost::Mode::VListSelect;
+        host.payloadArg = StringView("inv_10k|2503|992503");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+
+        host.mode = UiScriptTestHost::Mode::ObserveFeedbackOnly;
+        host.observeVListId = StringView("inv_10k");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(host.observedVListOk);
+        CHECK(host.observedVListRange.totalItemCount == 10000u);
+        CHECK(host.observedVListRange.firstVisible == 2500u && host.observedVListRange.visibleCount == 10u);
+        CHECK(host.observedVListRange.selectedItemIndex == 2503);
+        CHECK(host.observedVListRange.selectedItemKey == 992503u);
+        CHECK(host.observedVListRange.activeSlotCount <= 16u && host.observedVListRange.poolCapacity == 16u);
+
+        // set_count: grow to 12,000 (selection kept), then shrink to 2,000 (selection cleared, scroll clamped).
+        host.mode = UiScriptTestHost::Mode::VListSetCount;
+        host.payloadArg = StringView("inv_10k|12000");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value().totalItemCount == 12000u);
+        CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value().selectedItemIndex == 2503);
+
+        host.mode = UiScriptTestHost::Mode::VListSetCount;
+        host.payloadArg = StringView("inv_10k|2000");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        const ScriptUiVirtualListRangeFeedback beforeBadScroll =
+            QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value();
+        CHECK(beforeBadScroll.totalItemCount == 2000u);
+        CHECK(beforeBadScroll.selectedItemIndex == -1);
+        CHECK(beforeBadScroll.firstVisible == 1990u && beforeBadScroll.visibleCount == 10u);
+
+        // Atomic invalid-scroll rollback: valid set_count + valid scroll + valid select + NaN scroll MUST roll back!
+        host.mode = UiScriptTestHost::Mode::VListBatchThenNonFiniteScroll;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        const ScriptUiVirtualListRangeFeedback afterBadScroll =
+            QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value();
+        CHECK(afterBadScroll.totalItemCount == beforeBadScroll.totalItemCount);
+        CHECK(afterBadScroll.firstVisible == beforeBadScroll.firstVisible);
+        CHECK(afterBadScroll.visibleCount == beforeBadScroll.visibleCount);
+        CHECK(afterBadScroll.selectedItemIndex == beforeBadScroll.selectedItemIndex);
+        CHECK(fabsf(afterBadScroll.scrollOffsetPx - beforeBadScroll.scrollOffsetPx) < 0.001f);
+        CHECK(afterBadScroll.revision == beforeBadScroll.revision);
+
+        // Reject -inf scroll, out-of-range scroll_to, and out-of-range select during prepare!
+        host.mode = UiScriptTestHost::Mode::VListScrollInf;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::VListScrollToOutOfRange;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        host.mode = UiScriptTestHost::Mode::VListSelectOutOfRange;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value().revision == beforeBadScroll.revision);
+
+        // Explicit vlist.destroy and clean re-creation under the same listId (10,000 items).
+        host.mode = UiScriptTestHost::Mode::VListDestroy;
+        host.payloadArg = StringView("inv_10k");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Code() == ErrorCode::NotFound);
+        CHECK(QueryScriptUiStateFeedback(app).activeVirtualListCount == 0u);
+
+        host.mode = UiScriptTestHost::Mode::VListCreate10K;
+        host.payloadArg = StringView("inv_10k|320|32|10000|2|16");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        host.mode = UiScriptTestHost::Mode::VListScrollAbs;
+        host.payloadArg = StringView("inv_10k|64000");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Value().firstVisible == 2000u);
+
+        // Push a fresh confirm dialog right before Restart to verify Restart cleans up BOTH confirm & script vlist!
+        host.mode = UiScriptTestHost::Mode::ConfirmPushScript;
+        host.payloadArg = StringView("confirm_reset|Reset?|Confirm reset?|Yes|No|300|777");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(app.HasActiveModalUiWindow());
+        CHECK(!IsRuntimeUiConfirmDialogArmed(app, StringView("confirm_reset")));
+        for (int i = 0; i < 4; ++i) {
+            OK(app.AdvanceFrame(0.1));
+            dev.CompleteAllSubmissions();
+        }
+        CHECK(IsRuntimeUiConfirmDialogArmed(app, StringView("confirm_reset")));
+
+        // --------------------------------------------------------------------
         // 6. Clean World Restart & Full Shutdown (0 leaks)
         // --------------------------------------------------------------------
         OK(app.Restart());
@@ -593,15 +978,29 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         CHECK(lastConfirm.requestTag == 777u && lastConfirm.outcome == ui::UiConfirmOutcome::ClosedExternally);
         CHECK(g_observedStack->IsWindowAlive(StringView("hud")));
         CHECK(g_observedStack->IsWindowElementHitTarget(StringView("hud"), StringView("btn_hud_ok")));
-        // Tracked tab group & world-scoped virtualized list cleanly reset on world restart
+        // Tracked tab group, host virtualized list & script-driven 10,000-item virtualized list cleanly torn down!
         CHECK(QueryRuntimeUiTabGroupState(app, StringView("tabs_win"), StringView("main_tabs")).Code() ==
               ErrorCode::NotFound);
         CHECK(QueryRuntimeUiVirtualListRange(app, listId).Code() == ErrorCode::NotFound);
+        CHECK(QueryScriptUiVirtualListRange(app, StringView("inv_10k")).Code() == ErrorCode::NotFound);
+        const ScriptUiStateFeedback postRestartFb = QueryScriptUiStateFeedback(app);
+        CHECK(postRestartFb.ActiveThemeId() == StringView("high_contrast"));
+        CHECK(postRestartFb.activeToastCount == 0u);
+        CHECK(postRestartFb.activeVirtualListCount == 0u);
+        CHECK(!postRestartFb.hasActiveConfirmDialog);
+        CHECK(postRestartFb.lastConfirmResult.requestTag == 777u);
+        CHECK(postRestartFb.lastConfirmResult.outcome == ScriptUiConfirmOutcome::ClosedExternally);
 
-        // Re-create a virtual list + toast after restart to verify full Shutdown cleans up everything cleanly!
+        // Re-create BOTH host & script-driven 10,000-item virtual list + toast after restart to verify full Shutdown
+        // tears down everything cleanly with 0 HeapAllocator leaks!
         const Result<uint32_t> listId2 = CreateRuntimeUiVirtualList(
             app, StringView("inv_vlist_2"), 320.0f, 32.0f, 1000u, 2u, 16u, &ProvideVirtualItem, &vlState, false);
         CHECK(listId2.IsOk());
+        host.mode = UiScriptTestHost::Mode::VListCreate10K;
+        host.payloadArg = StringView("post_restart_10k|320|32|10000|2|16");
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(QueryScriptUiVirtualListRange(app, StringView("post_restart_10k")).IsOk());
         CHECK(EnqueueRuntimeUiToast(app, t1).IsOk());
         OK(app.RenderFrame());
         dev.CompleteAllSubmissions();

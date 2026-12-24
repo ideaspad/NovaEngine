@@ -5,8 +5,36 @@ namespace nova::runtime2d {
 
 using namespace internal;
 
+namespace internal {
+void RegisterScriptUiBridgeHost(Runtime2DAppImpl* owner) noexcept;
+void UnregisterScriptUiBridgeHost(Runtime2DAppImpl* owner) noexcept;
+void PruneStaleScriptUiVirtualLists(const Runtime2DAppImpl* owner) noexcept;
+void QueryRuntimeUiStateFeedbackInternal(const Runtime2DAppImpl* owner, uint64_t worldKey, bool isResetCandidate,
+                                         ScriptUiStateFeedback& outState) noexcept;
+[[nodiscard]] bool QueryRuntimeUiVirtualListRangeInternal(const Runtime2DAppImpl* owner, uint64_t worldKey,
+                                                          bool isResetCandidate, StringView listId,
+                                                          ScriptUiVirtualListRangeFeedback& outRange) noexcept;
+[[nodiscard]] Runtime2DAppImpl* LookupScriptUiBridgeHostByRenderer(const Renderer2D* rendererKey) noexcept;
+} // namespace internal
+
 // Host calls read the candidate world and stage operations. Only the fixed step publishes them.
 namespace {
+
+void QueryUiStateBridgeCallback(void* userData, uint64_t worldKey, bool isResetCandidate,
+                                ScriptUiStateFeedback& outState) noexcept {
+    QueryRuntimeUiStateFeedbackInternal(static_cast<const Runtime2DAppImpl*>(userData), worldKey, isResetCandidate,
+                                        outState);
+}
+
+bool QueryUiVirtualListBridgeCallback(void* userData, uint64_t worldKey, bool isResetCandidate, StringView listId,
+                                      ScriptUiVirtualListRangeFeedback& outRange) noexcept {
+    return QueryRuntimeUiVirtualListRangeInternal(static_cast<const Runtime2DAppImpl*>(userData), worldKey,
+                                                  isResetCandidate, listId, outRange);
+}
+
+void DestroyUiBridgeOwnerCallback(void* userData) noexcept {
+    UnregisterScriptUiBridgeHost(static_cast<Runtime2DAppImpl*>(userData));
+}
 
 // Mapped switches only publish a read intent at commit. This step still belongs
 // to the original world, including its presentation and VFX transactions.
@@ -112,6 +140,19 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
     m_reqPaused = false;
     RebuildEntityCache();
 
+    if (m_owner != nullptr) {
+        RegisterScriptUiBridgeHost(m_owner);
+        const bool isReset = (phase == ScriptCallPhase::ResetCandidate);
+        if (!isReset) {
+            PruneStaleScriptUiVirtualLists(m_owner);
+        }
+        const uint64_t feedbackWorldKey = targetScene != nullptr ? targetScene->Key() : m_owner->activeWorldKey;
+        SetUiFeedbackProvider(UiFeedbackProvider{m_owner, feedbackWorldKey, isReset, &QueryUiStateBridgeCallback,
+                                                 &QueryUiVirtualListBridgeCallback, &DestroyUiBridgeOwnerCallback});
+    } else {
+        ClearUiFeedbackQueries();
+    }
+
     if (m_owner != nullptr && phase == ScriptCallPhase::FixedStep) {
         const StagedScriptUiActionRecord* srcRecords =
             pausedUi ? owner->scriptUiRecords : owner->stagedStepUiRecords;
@@ -125,6 +166,7 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
 }
 
 void ScriptWorldContextAdapter::Unbind() noexcept {
+    ClearUiFeedbackQueries();
     m_bound = false;
     m_owner = nullptr;
     m_scene = nullptr;
@@ -1226,5 +1268,43 @@ Result<void> ScriptWorldContextAdapter::ValidateTicketGeneration(
 }
 
 } // namespace internal
+
+ScriptUiStateFeedback QueryScriptUiStateFeedback(const Runtime2DApp& app) noexcept {
+    ScriptUiStateFeedback out{};
+    if (!app.IsInitialized()) {
+        return out;
+    }
+    Runtime2DAppImpl* owner = internal::LookupScriptUiBridgeHostByRenderer(app.Renderer());
+    if (owner == nullptr) {
+        return out;
+    }
+    internal::PruneStaleScriptUiVirtualLists(owner);
+    internal::QueryRuntimeUiStateFeedbackInternal(owner, owner->activeWorldKey, false, out);
+    return out;
+}
+
+Result<ScriptUiVirtualListRangeFeedback> QueryScriptUiVirtualListRange(const Runtime2DApp& app,
+                                                                       StringView listId) noexcept {
+    if (listId.IsEmpty() || listId.Size() >= 64u) {
+        return Result<ScriptUiVirtualListRangeFeedback>::Failure(
+            internal::MakeRuntimeError(ErrorCode::InvalidArgument, "invalid virtual list id", 54u));
+    }
+    if (!app.IsInitialized()) {
+        return Result<ScriptUiVirtualListRangeFeedback>::Failure(
+            internal::MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 54u));
+    }
+    Runtime2DAppImpl* owner = internal::LookupScriptUiBridgeHostByRenderer(app.Renderer());
+    if (owner == nullptr) {
+        return Result<ScriptUiVirtualListRangeFeedback>::Failure(
+            internal::MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 54u));
+    }
+    internal::PruneStaleScriptUiVirtualLists(owner);
+    ScriptUiVirtualListRangeFeedback out{};
+    if (!internal::QueryRuntimeUiVirtualListRangeInternal(owner, owner->activeWorldKey, false, listId, out)) {
+        return Result<ScriptUiVirtualListRangeFeedback>::Failure(
+            internal::MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 54u));
+    }
+    return Result<ScriptUiVirtualListRangeFeedback>::Success(out);
+}
 
 } // namespace nova::runtime2d
