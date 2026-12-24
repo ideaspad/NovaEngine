@@ -4,6 +4,23 @@
 #include <stdint.h>
 #include <string.h>
 
+typedef struct BadMajorInitInfoAlign {
+    char pad;
+    NovaExtensionInitInfo value;
+} BadMajorInitInfoAlign;
+
+typedef char nova_bad_major_init_req_check[(NOVA_EXT_INIT_INFO_REQUIRED_SIZE >= sizeof(uint32_t) &&
+                                            NOVA_EXT_INIT_INFO_REQUIRED_SIZE <= sizeof(NovaExtensionInitInfo))
+                                               ? 1
+                                               : -1];
+typedef char nova_bad_major_overflow_check[(NOVA_EXT_ABI_MAJOR < UINT32_MAX) ? 1 : -1];
+
+#define BAD_MAJOR_INIT_INFO_ALIGN (offsetof(BadMajorInitInfoAlign, value))
+
+static int is_aligned(const void* ptr, size_t align) {
+    return (ptr != NULL && align != 0u && (((uintptr_t)ptr) & (align - 1u)) == 0u) ? 1 : 0;
+}
+
 static void* bad_create(void* user_data) {
     (void)user_data;
     return NULL;
@@ -59,23 +76,41 @@ static int32_t bad_restore(void* instance, void* user_data, const uint8_t* bytes
 }
 
 int32_t nova_sust03_bad_major_entry(const NovaExtensionInitInfo* init_info) {
+    NovaExtensionInitInfo local_info;
+    uint32_t init_size = 0u;
     NovaLanguageRegisterFn reg_fn;
     NovaLanguageTableV1 table;
-    if (init_info == NULL || init_info->get_proc_address == NULL || init_info->library_token == NULL) {
+    static const char kLangName[] = "sust03-bad-major";
+    static const char kExt[] = "bm";
+
+    if (!is_aligned(init_info, BAD_MAJOR_INIT_INFO_ALIGN)) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
-    reg_fn = (NovaLanguageRegisterFn)init_info->get_proc_address("nova_language_register_v1");
+    memcpy(&init_size, init_info, sizeof(init_size));
+    if (init_size < NOVA_EXT_INIT_INFO_REQUIRED_SIZE) {
+        return NOVA_EXT_ERR_SHORT_STRUCT;
+    }
+    memset(&local_info, 0, sizeof(local_info));
+    memcpy(&local_info, init_info,
+           (size_t)init_size < sizeof(local_info) ? (size_t)init_size : sizeof(local_info));
+    if (local_info.abi_major != NOVA_EXT_ABI_MAJOR) {
+        return NOVA_EXT_ERR_ABI_MISMATCH;
+    }
+    if (local_info.get_proc_address == NULL || local_info.library_token == NULL) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    reg_fn = (NovaLanguageRegisterFn)local_info.get_proc_address("nova_language_register_v1");
     if (reg_fn == NULL) {
         return NOVA_EXT_ERR_MISSING_SYMBOL;
     }
     memset(&table, 0, sizeof(table));
     table.struct_size = (uint32_t)sizeof(NovaLanguageTableV1);
-    table.abi_major = 2u; /* Incompatible major ABI version */
+    table.abi_major = NOVA_EXT_ABI_MAJOR + 1u; /* Incompatible major ABI version */
     table.abi_minor = 0u;
-    table.language_name = "sust03-bad-major";
-    table.language_name_len = 16u;
-    table.extension = "bm";
-    table.extension_len = 2u;
+    table.language_name = kLangName;
+    table.language_name_len = (uint32_t)(sizeof(kLangName) - 1u);
+    table.extension = kExt;
+    table.extension_len = (uint32_t)(sizeof(kExt) - 1u);
     table.create = bad_create;
     table.destroy = bad_destroy;
     table.call = bad_call;
@@ -83,7 +118,7 @@ int32_t nova_sust03_bad_major_entry(const NovaExtensionInitInfo* init_info) {
     table.set = bad_set;
     table.snapshot = bad_snapshot;
     table.restore = bad_restore;
-    return reg_fn(init_info->library_token, &table);
+    return reg_fn(local_info.library_token, &table);
 }
 
 #if defined(NOVA_SUST03_BUILD_DLL)
