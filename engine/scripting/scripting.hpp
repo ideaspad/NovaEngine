@@ -97,7 +97,11 @@ public:
     [[nodiscard]] Result<void> Unregister(uint32_t id) noexcept;
 
 private:
+    friend class ScriptGroup;
+    [[nodiscard]] bool AcquireLanguage(uint32_t id) noexcept;
+    void ReleaseLanguage(uint32_t id) noexcept;
     IScriptLanguage* m_languages[8]{};
+    uint32_t m_activeContexts[8]{};
 };
 
 struct Slot {

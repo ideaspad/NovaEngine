@@ -45,10 +45,14 @@ bool TestVM(ScriptServer& server, WorldManager& worlds) {
         CHECK(group.Connect(sender, 22, b.Value(), {}));
         CHECK(group.Connect(sender, 22, b.Value(), {}).Code() == ErrorCode::AlreadyExists);
         CHECK(group.Emit(sender, 22, Kind::Opaque, 9, diagnostic).Code() == ErrorCode::InvalidArgument);
+        CHECK(diagnostic.error.code == ErrorCode::InvalidArgument);
         auto emitted = group.Emit(sender, 22, Kind::Int32, 3, diagnostic);
-        CHECK(emitted && emitted.Value() == 1 && right->State().fields[0].value == 3);
+        CHECK(emitted && emitted.Value() == 1 && diagnostic.error.IsOk() && right->State().fields[0].value == 3);
         CHECK(left->State().fields[0].value == 6);
+        CHECK(server.Unregister(mock.Id()).Code() == ErrorCode::InvalidState);
+        CHECK(server.Find(mock.Id()) == &mock);
         CHECK(group.Detach(b.Value()) && !group.Resolve(b.Value()));
+        CHECK(group.Detach(b.Value()).Code() == ErrorCode::InvalidHandle);
         auto rebound = group.Attach(receiver);
         CHECK(rebound && rebound.Value().index == b.Value().index && rebound.Value() != b.Value());
         CHECK(!group.ConnectionCount() && group.Connect(sender, 22, rebound.Value(), {}));
@@ -856,6 +860,92 @@ bool TestInterruptedSessionAndRepeatedCycles(CheckState& state, HeapAllocator& h
     return state.failures == 0;
 }
 
+bool TestReloadDiagnosticInvariants(CheckState& state) noexcept {
+    const uint32_t failuresBefore = state.failures;
+    // 1. Copy/move of ReloadDiagnostic must rebind error.message to destination's own detail buffer
+    //    so destroying or mutating the source never leaves a dangling pointer.
+    reload::ReloadDiagnostic copied{};
+    reload::ReloadDiagnostic assigned{};
+    reload::ReloadDiagnostic moved{};
+    reload::ReloadDiagnostic moveAssigned{};
+    {
+        reload::ReloadDiagnostic src{};
+        reload::SetDiagnostic(src, ErrorCode::VersionMismatch, reload::ReloadPhase::Migration,
+                              StringView("schema version regression"), 400u, 100u, 7u, StringView("res://a.das"), 19u);
+        REL_CHECK(!src.IsOk());
+        REL_CHECK(src.error.message.Data() == src.detail);
+        REL_CHECK(src.error.message == StringView("schema version regression"));
+        REL_CHECK(src.error.position == 19u && src.program == 400u && src.module == 100u && src.fieldId == 7u);
+
+        reload::ReloadDiagnostic tmpCopy(src);
+        copied = tmpCopy;
+        assigned = src;
+        reload::ReloadDiagnostic tmpMove(std::move(tmpCopy));
+        moved = std::move(tmpMove);
+        moveAssigned = std::move(src);
+
+        // Clobber source buffer before scope exit to catch any dangling alias.
+        memset(src.detail, 'Z', sizeof(src.detail) - 1u);
+        src.detail[sizeof(src.detail) - 1u] = '\0';
+    }
+    REL_CHECK(copied.error.message.Data() == copied.detail);
+    REL_CHECK(copied.error.message == StringView("schema version regression"));
+    REL_CHECK(assigned.error.message.Data() == assigned.detail);
+    REL_CHECK(assigned.error.message == StringView("schema version regression"));
+    REL_CHECK(moved.error.message.Data() == moved.detail);
+    REL_CHECK(moved.error.message == StringView("schema version regression"));
+    REL_CHECK(moveAssigned.error.message.Data() == moveAssigned.detail);
+    REL_CHECK(moveAssigned.error.message == StringView("schema version regression"));
+
+    // Self-copy and self-move preserve message binding.
+    reload::ReloadDiagnostic* selfPtr = &copied;
+    copied = *selfPtr;
+    REL_CHECK(copied.error.message.Data() == copied.detail);
+    REL_CHECK(copied.error.message == StringView("schema version regression"));
+
+    // 2. Null-span, embedded NUL, aliasing own buffers, and bounded truncation.
+    reload::ReloadDiagnostic edge{};
+    reload::SetDiagnostic(edge, ErrorCode::InvalidArgument, reload::ReloadPhase::Prepare, StringView(nullptr, 32u), 1u,
+                          2u, 3u, StringView(nullptr, 16u), 4u);
+    REL_CHECK(edge.detail[0] == '\0' && edge.file[0] == '\0' && edge.error.message.IsEmpty());
+    REL_CHECK(edge.error.message.Data() == edge.detail);
+
+    const char nulMsg[] = {'o', 'k', '\0', 'x', 'y'};
+    reload::SetDiagnostic(edge, ErrorCode::IncompatibleContent, reload::ReloadPhase::Binding,
+                          StringView::FromBytes(nulMsg, sizeof(nulMsg)), 1u, 2u, 3u, StringView("res://f.das"), 9u);
+    REL_CHECK(edge.error.message == StringView("ok") && edge.error.message.Size() == 2u);
+    REL_CHECK(edge.detail[2] == '\0' && edge.detail[3] == '\0');
+
+    // Aliasing edge.detail and edge.file as inputs to SetDiagnostic must not corrupt text.
+    reload::SetDiagnostic(edge, ErrorCode::CompileFailed, reload::ReloadPhase::Prepare, StringView(edge.detail), 5u, 6u,
+                          7u, StringView(edge.file), 11u);
+    REL_CHECK(edge.error.message == StringView("ok") && strcmp(edge.file, "res://f.das") == 0);
+    REL_CHECK(edge.error.message.Data() == edge.detail);
+
+    // Overlong message and file truncate cleanly with NUL termination.
+    char huge[512];
+    memset(huge, 'A', sizeof(huge) - 1u);
+    huge[sizeof(huge) - 1u] = '\0';
+    reload::SetDiagnostic(edge, ErrorCode::OutOfCapacity, reload::ReloadPhase::Commit, StringView(huge, 500u), 0u, 0u,
+                          0u, StringView(huge, 200u), 0u);
+    REL_CHECK(strlen(edge.detail) == sizeof(edge.detail) - 1u);
+    REL_CHECK(strlen(edge.file) == sizeof(edge.file) - 1u);
+    REL_CHECK(edge.error.message.Size() == sizeof(edge.detail) - 1u);
+    REL_CHECK(edge.error.message.Data() == edge.detail);
+
+    // PhaseName & ClearDiagnostic invariants.
+    REL_CHECK(strcmp(reload::PhaseName(reload::ReloadPhase::None), "None") == 0);
+    REL_CHECK(strcmp(reload::PhaseName(reload::ReloadPhase::Instance), "Instance") == 0);
+    REL_CHECK(strcmp(reload::PhaseName(static_cast<reload::ReloadPhase>(250u)), "Unknown") == 0);
+    reload::ClearDiagnostic(edge);
+    REL_CHECK(edge.IsOk() && edge.phase == reload::ReloadPhase::None && edge.detail[0] == '\0' && edge.file[0] == '\0');
+
+    if (state.failures == failuresBefore) {
+        printf("PASS REL-HARDEN-05 diag_copy_rebind=1 null_span=1 embedded_nul=1 truncation=1\n");
+    }
+    return state.failures == 0;
+}
+
 } // namespace
 
 bool RunReloadHardeningTests(uint32_t& outChecks, uint32_t& outFailures) noexcept {
@@ -869,6 +959,7 @@ bool RunReloadHardeningTests(uint32_t& outChecks, uint32_t& outFailures) noexcep
     REL_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
     (void)TestOomGraphAndSessionStaging(state, heap);
     (void)TestInterruptedSessionAndRepeatedCycles(state, heap);
+    (void)TestReloadDiagnosticInvariants(state);
     REL_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
     outChecks = state.checks;
     outFailures = state.failures;

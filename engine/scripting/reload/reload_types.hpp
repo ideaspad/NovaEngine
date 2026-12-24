@@ -37,6 +37,13 @@ struct ReloadDiagnostic {
     char file[128]{};
     char detail[320]{};
 
+    ReloadDiagnostic() noexcept = default;
+    ReloadDiagnostic(const ReloadDiagnostic& other) noexcept;
+    ReloadDiagnostic& operator=(const ReloadDiagnostic& other) noexcept;
+    ReloadDiagnostic(ReloadDiagnostic&& other) noexcept;
+    ReloadDiagnostic& operator=(ReloadDiagnostic&& other) noexcept;
+    ~ReloadDiagnostic() = default;
+
     [[nodiscard]] bool IsOk() const noexcept { return error.IsOk(); }
 };
 
