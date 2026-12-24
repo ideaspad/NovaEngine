@@ -542,6 +542,14 @@ struct Runtime2DWorldCtx {
     consumedBufferedCount : uint
     comboMatchIds : uint[16]
     comboMatchCount : uint
+
+    // CORE-05: Full 128-bit nearest-entity query result cache (cleared on entry & before each query)
+    nearestHit : int
+    nearestWorldKey : uint64
+    nearestUuidHigh : uint64
+    nearestUuidLow : uint64
+    nearestEntityIndex : int
+    nearestDistSq : float
 }
 
 def private is_finite_f32(v : float) : bool {
@@ -2871,13 +2879,23 @@ def public world_query_count_in_radius(var world : Runtime2DWorldCtx; cx : float
     return matched
 }
 
-def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : uint64 {
+def private clear_nearest_entity_result(var world : Runtime2DWorldCtx) {
+    world.nearestHit = 0
+    world.nearestWorldKey = 0ul
+    world.nearestUuidHigh = 0ul
+    world.nearestUuidLow = 0ul
+    world.nearestEntityIndex = -1
+    world.nearestDistSq = 0.0f
+}
+
+def public world_find_nearest_entity_uuid(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : bool {
+    clear_nearest_entity_result(world)
     if (world.errorLatched != 0) {
-        return 0ul
+        return false
     }
     if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(maxRadius)) {
         latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid nearest entity query")
-        return 0ul
+        return false
     }
     let ox = double(cx)
     let oy = double(cy)
@@ -2888,6 +2906,7 @@ def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; 
     var bestDistSq = 0.0lf
     var bestHi = 0ul
     var bestLo = 0ul
+    var bestIdx = -1
     for (i in range(n)) {
         if (world.entities[i].alive == 0) {
             continue
@@ -2912,8 +2931,50 @@ def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; 
         bestDistSq = distSq
         bestHi = hi
         bestLo = lo
+        bestIdx = i
     }
-    return hasBest ? bestLo : 0ul
+    if (!hasBest) {
+        return false
+    }
+    let maxFloat = 3.4028234663852886e+38lf
+    world.nearestHit = 1
+    world.nearestWorldKey = world.worldKey
+    world.nearestUuidHigh = bestHi
+    world.nearestUuidLow = bestLo
+    world.nearestEntityIndex = bestIdx
+    world.nearestDistSq = bestDistSq > maxFloat ? 3.4028234663852886e+38f : float(bestDistSq)
+    return true
+}
+
+def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : uint64 {
+    if (!world_find_nearest_entity_uuid(world, cx, cy, maxRadius)) {
+        return 0ul
+    }
+    return world.nearestUuidLow
+}
+
+def public world_nearest_entity_hit(world : Runtime2DWorldCtx) : bool {
+    return world.nearestHit != 0
+}
+
+def public world_nearest_entity_uuid_hi(world : Runtime2DWorldCtx) : uint64 {
+    return world.nearestHit != 0 ? world.nearestUuidHigh : 0ul
+}
+
+def public world_nearest_entity_uuid_lo(world : Runtime2DWorldCtx) : uint64 {
+    return world.nearestHit != 0 ? world.nearestUuidLow : 0ul
+}
+
+def public world_nearest_entity_world_key(world : Runtime2DWorldCtx) : uint64 {
+    return world.nearestHit != 0 ? world.nearestWorldKey : 0ul
+}
+
+def public world_nearest_entity_index(world : Runtime2DWorldCtx) : int {
+    return world.nearestHit != 0 ? world.nearestEntityIndex : -1
+}
+
+def public world_nearest_entity_dist_sq(world : Runtime2DWorldCtx) : float {
+    return world.nearestHit != 0 ? world.nearestDistSq : 0.0f
 }
 
 def public camera_add_trauma(var world : Runtime2DWorldCtx; amount : float) : bool {

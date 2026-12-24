@@ -1207,6 +1207,28 @@ struct ScriptNearestEntityMatch {
 };
 static_assert(std::is_trivially_copyable_v<ScriptNearestEntityMatch>);
 
+// Per-call cached result of the most recent nearest-entity query on a script world bridge.
+// Explicitly separates hit/miss (bool hit) from full 128-bit EntityUUID (allowing high!=0, low==0),
+// world identity (worldKey), step-start snapshot index (-1 when missed/absent), and squared distance.
+// Always cleared before every query and at every ResetWorld/StepWorld entry to prevent stale carry-over.
+struct ScriptNearestEntityQueryState {
+    bool hit = false;
+    uint64_t worldKey = 0u;
+    ScriptEntityUuid uuid{};
+    int32_t entityIndex = -1;
+    float distanceSquared = 0.0f;
+
+    constexpr void Reset() noexcept {
+        hit = false;
+        worldKey = 0u;
+        uuid = ScriptEntityUuid{};
+        entityIndex = -1;
+        distanceSquared = 0.0f;
+    }
+};
+static_assert(std::is_trivially_copyable_v<ScriptNearestEntityQueryState>);
+static_assert(std::is_standard_layout_v<ScriptNearestEntityQueryState>);
+
 enum class ScriptCameraTraumaCurve : uint8_t {
     Quadratic = 2u, // intensity = trauma^2 (default)
     Cubic = 3u,     // intensity = trauma^3

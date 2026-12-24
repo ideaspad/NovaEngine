@@ -101,6 +101,16 @@ concept HasWave12InputFields = requires(TWorldCtx& w) {
     w.comboMatchCount;
 };
 
+template <typename TWorldCtx>
+concept HasNearestEntityQueryFields = requires(TWorldCtx& w) {
+    w.nearestHit;
+    w.nearestWorldKey;
+    w.nearestUuidHigh;
+    w.nearestUuidLow;
+    w.nearestEntityIndex;
+    w.nearestDistSq;
+};
+
 template <typename TArr>
 constexpr uint32_t FixedArrayLen(const TArr& arr) noexcept {
     return static_cast<uint32_t>(sizeof(arr) / sizeof(arr[0]));
@@ -527,6 +537,14 @@ struct NanoAotScriptHostImpl {
         }
         memset(&wctx, 0, sizeof(TWorldCtx));
         memset(&worldStrings, 0, sizeof(worldStrings));
+        if constexpr (HasNearestEntityQueryFields<TWorldCtx>) {
+            wctx.nearestHit = 0;
+            wctx.nearestWorldKey = 0u;
+            wctx.nearestUuidHigh = 0u;
+            wctx.nearestUuidLow = 0u;
+            wctx.nearestEntityIndex = -1;
+            wctx.nearestDistSq = 0.0f;
+        }
 
         const ScriptStepInfo info = world.StepInfo();
         wctx.worldKey = info.worldKey;

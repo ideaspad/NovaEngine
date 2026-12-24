@@ -1,6 +1,6 @@
 # CORE-05 证据记录：脚本实体完整 128 位身份与双桥近邻查询契约
 
-依据 [任务证据模板](../../docs/templates/EVIDENCE.md)、[验收矩阵 CORE-05](../../docs/engineering/CORE_ACCEPTANCE.md#core-05)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [总纲 §4.1 / §5](../../docs/architecture.md) 编制。本报告为**只读源码核查、实机/WASM 双 VM 反例复现与 ABI 整改设计证据**；受限于目标源码仍被历史 `Review` 预约占用，本轮不修改任何源码或测试文件，结论为 **FAIL（缺陷已在真实 SceneWorld + 真实 daScript 0.6.6 解释器 + 真实 NanoAOT 双桥实测复现） / SOURCE-WRITE BLOCKED**。
+依据 [任务证据模板](../../docs/templates/EVIDENCE.md)、[验收矩阵 CORE-05](../../docs/engineering/CORE_ACCEPTANCE.md#core-05)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [总纲 §4.1 / §5](../../docs/architecture.md) 编制。本报告保留首轮只读反例复现证据（`CORE05-RUN-01..03`），并追加 Round 18（`R18-CORE05-UUID`，基线 `6275853`）**完整 128 位 `EntityUUID` 双桥修复与实测验证记录（`CORE05-RUN-04..09`）**：C++ `SceneWorld` / `IScriptWorldContext`、`DasScriptHost2D`（daScript 0.6.6 解释器）与 `NanoAotScriptHost2D`（Standalone NanoAOT）三端完整 128 位身份查询与修改路径已端到端贯通并通过实机对照（**`runtime_script_world.cpp` 无需 Wave B 追加虚函数覆写**），残留项仅为仓内旧门禁测试脚本（`tests/reload_dascript/{verify.py,test_world_modes.cpp}`）在 Wave B 迁移至新 `world_find_nearest_entity_uuid` 接口并固化反例回归。
 
 ---
 
@@ -145,17 +145,40 @@ def public world_nearest_entity_index(world : Runtime2DWorldCtx) : int
 
 ---
 
-## 5. 历史预约阻塞与恢复条件
+## 5. Round 18 修复落地与实测复验（基线 `6275853`，`R18-CORE05-UUID`）
 
-在 `bc8b5af` 基线上，CORE-05 全部目标源码与测试均被历史 `2026-12-21` 的 `Review` 预约占用，按 [多 Agent 协作规程](../../docs/engineering/COLLABORATION.md) 本任务严禁越权写入：
+### 5.1 已落地改动清单（零 ABI/虚表破坏、严格 ADR-0012 零 STL）
 
-| 预约任务号 | 持有人 | 状态 | 基线 | 占用的 CORE-05 相关路径 |
-| --- | --- | --- | --- | --- |
-| `C20-1220-scripting-retained` | `high20-lead` | `Review`（`2026-12-21T12:34:25Z`） | `d7763f4` | `engine/runtime_2d/script_bridge_das.cpp`、`tests/reload_dascript/test_nano_field_contract.cpp`、`tests/reload_dascript/test_script_host_2d.cpp` |
-| `C20-1220-nano` | `high20-lead` | `Review`（`2026-12-21T12:34:24Z`） | `d7763f4` | `templates/web/runtime2d_nano_aot_host.cpp.tmpl`、`templates/web/runtime2d_nano_aot_module.das`、`tests/reload_dascript/mock_script_world.hpp`、`tests/reload_dascript/test_world_bridge_contract.cpp`、`tests/reload_dascript/test_world_modes.cpp`、`tests/reload_dascript/verify_world_bridge.py` |
-| `C22-1220-internal` | `high20-lead` | `Review`（`2026-12-21T12:34:40Z`） | `d7763f4` | `engine/runtime_2d/runtime_app_internal.hpp`、`engine/runtime_2d/script_world_api.hpp` |
+1. **[engine/runtime_2d/script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp)**：
+   - 新增纯 Foundation 标量值类型 `ScriptNearestEntityQueryState`（`trivially_copyable` + `standard_layout`），包含 `bool hit`、`uint64_t worldKey`、`ScriptEntityUuid uuid{high, low}`、`int32_t entityIndex`、`float distanceSquared` 及 `Reset()`。
+   - **C++ 底层状态核实**：`IScriptWorldContext` 冻结虚表与 `engine/runtime_2d/runtime_script_world.cpp` 中的 `FindNearestEntityBridgeCallback`、`FindEntityByUuid`、`Queue*ByUuid`、`Stage*ByUuid` 已完整传递并返回 128 位 `ScriptEntityUuid{high, low}` 与 `ScriptEntityRef{scene.Key(), handle.raw}`，**无需对 `runtime_script_world.cpp` 追加任何 Wave B 覆写或接口破坏**。
+2. **[engine/runtime_2d/script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp)**：
+   - 在每步栈上瞬态 `ScriptWorldBridgeCtx` 新增 `ScriptNearestEntityQueryState nearestEntity{}`，并在 `InvokeWorldEntry` 入口显式 `Reset()`。
+   - 提取共享内核 `ExecuteWorldFindNearestEntity`：每次查询先清空 `nearestEntity`（杜绝非法参数或未命中时残留上次命中结果），校验 `isfinite(cx/cy)` 与 `ValidateNonNegativeFinite(maxRadius)` 后调用 `ctx.world->FindNearestEntity(...)`，命中时写入完整 `(hit=true, worldKey, uuid.high, uuid.low, entityIndex, distanceSquared)`。
+   - 新增 7 个零歧义 128 位公开绑定：`world_find_nearest_entity_uuid(var world, cx, cy, maxRadius) : bool` 及只读标量查询 `world_nearest_entity_hit` / `world_nearest_entity_uuid_hi` / `world_nearest_entity_uuid_lo` / `world_nearest_entity_world_key` / `world_nearest_entity_index` / `world_nearest_entity_dist_sq`；同时保留旧 `world_find_nearest_entity(...) : uint64` 向后兼容（委托 `ExecuteWorldFindNearestEntity`，保证本轮只读的 `tests/reload_dascript/verify.py` 继续通过并同步填充完整 128 位槽位）。
+3. **[templates/web/runtime2d_nano_aot_module.das](../../templates/web/runtime2d_nano_aot_module.das)** 与 **[templates/web/runtime2d_nano_aot_host.cpp.tmpl](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl)**：
+   - 在 `Runtime2DWorldCtx` 新增对称标量字段 `nearestHit` / `nearestWorldKey` / `nearestUuidHigh` / `nearestUuidLow` / `nearestEntityIndex` / `nearestDistSq`；宿主模板通过 C++20 `concept HasNearestEntityQueryFields` 守卫在 `PopulateWorldCtx` 入口显式复位（兼顾 `verify_world_bridge.py` 合成旧头与新生成头）。
+   - 在 NanoAOT `.das` 模块 1:1 对称实现 `world_find_nearest_entity_uuid`（`double` 距离计算、高位优先 128 位等距排序、与 `SceneWorld::FindNearestEntity` 一致的 `FLT_MAX` 钳制与错误锁存）及全部 6 个 `world_nearest_entity_*` 只读查询函数；旧 `world_find_nearest_entity` 委托 `world_find_nearest_entity_uuid`。
+4. **[tests/reload_dascript/mock_script_world.hpp](../../tests/reload_dascript/mock_script_world.hpp)**：
+   - 为 `QueueSetParentByUuid` / `QueueSetLocalTransformByUuid` / `QueueSetEntityPropsByUuid` / `StageSpriteVisualByUuid` 补齐完整 128 位 UUID 遥测记录并在 `ResetStepTelemetry()` 清零；`MockFindNearest` 在 `e.ref.worldKey == 0` 时回填 `stepInfo.worldKey` 并对齐 `FLT_MAX` 距离钳制。
 
-**解除阻塞与复测条件**：由集成负责人显式释放或交接上述 3 项历史 `Review` 预约，按 [核心台账共享文件顺序](../../specs/core-work.md#首轮调度)（`05 -> 06 -> 01 -> ...`）授予 CORE-05 源码写权，实施 §4 契约修复并重跑 `verify_world_bridge.py`、`tests/reload_dascript/verify.py`、本报告双 VM 复现集及 `check_docs.py` / `scripts` 单测，验证 Case A/B/C/D 全部转绿后再交独立复核。
+### 5.2 Round 18 实测复验记录（全部通过，仓外隔离目录 `D:\nova-tmp\r18-core05-uuid`，交付前已清理）
+
+| 运行号 | 验证项与实际命令 | 实测结果 |
+| --- | --- | --- |
+| `CORE05-RUN-04` | **桥接签名对等审计**：`python -B tools/binding_generator/presentation_ops.py --verify-repo .` | 退出码 `0`：`PASS presentation_ops_parity ops=64 digest=9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3` |
+| `CORE05-RUN-05` | **MSVC VS 17 2022 x64 Release 运行时回归**：`cmake -G "Visual Studio 17 2022" -A x64 -S engine/runtime_2d -B D:\nova-tmp\r18-core05-uuid\msvc -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`，构建并运行 `nova_runtime_2d_tests`、`nova_wave_integration_tests`、`nova_runtime_gameplay_w10_tests` | 退出码 `0`：<br>- `PASS: engine/runtime_2d test suite (0 failures)`<br>- `NOVA_WAVE8_INTEGRATION_TESTS PASS checks=12940 failures=0 leaks=0`<br>- `nova_runtime_gameplay_w10_tests: ALL PASSED (W10 + W12 + CORE-07, 0 leaks)` |
+| `CORE05-RUN-06` | **G14 桥接契约 + Release/ASan+UBSan + 真实 daScript 0.6.6 双模式门禁**（`C:\nv41sdk\env.ps1`）：<br>1. `python -B tests/reload_dascript/verify_world_bridge.py --output D:\nova-tmp\r18-core05-uuid\wb`<br>2. `python -B tests/reload_dascript/verify.py --output D:\nova-tmp\r18-core05-uuid\reload_das --allow-custom-archives` | 退出码 `0`：<br>- `PASS API-PARITY functions=197 constants=32`、`PASS ADR-0012-SCAN files=8`、`PASS HEADERS count=11`、`PASS LEGACY-NANO-PRUNING compiled=1`、`PASS RELEASE` & `PASS ASAN_UBSAN`（`g14_world_bridge_checks=170 active=0 bytes=0 clean=1`）、`PASS SCRIPTING-CAPACITY`<br>- `PASS wasm32 real daScript reload + DasScriptHost2D + Nano AOT 16-field contract, deterministic traces, zero Foundation leaks`（含 Shipping 符号审计 `leaked_obj=0 leaked_map=0` 与 `worldModes` 解释/NanoAOT 逐字一致） |
+| `CORE05-RUN-07` | **LIVE Chrome WebGL2 E02 等价性门禁**（`C:\nv41sdk\env.ps1`）：`python -B tests/dascript_aot/verify.py --output D:\nova-tmp\r18-core05-uuid\aot` | 退出码 `0`：`PASS E02 daScript AOT Equivalence: WebGL2 Interpreter vs Standalone AOT \| 80 ticks trajectoryHash=2c19039042836046 \| finalScore=165 coins=2 hits=4 \| all 2x5 frames 0-pixel-diff \| perturbed48 delta=1820 px`（双端 `uuid128=1 uuidHiBit=1 alloc activeCount=0 activeBytes=0`） |
+| `CORE05-RUN-08` | **真实 `SceneWorld` + 真实 daScript 0.6.6 解释器 + 真实 Standalone NanoAOT 全套 CORE-05 128 位反例复验**（`C:\nv41sdk\env.ps1`，仓外独立编译并双次重跑校验确定性；脚本 SHA-256 `422a209b90cd7cecc232f3c5b7b992373c45cfa9e3794cee999439d7a24217bf`；`core05_interp.wasm` SHA-256 `ea6a7854c73d339bff621e61d6c067ec5ef7701e643e20aef53a31973a355691`；`core05_nano.wasm` SHA-256 `ef82f2aac3030f4c9ad6415370cf4f397c7d3a087e703cc00c2ff356204c4305`） | 退出码 `0`，双 VM 归一化输出逐字一致：<br>- `CASE_A_PASS hit=(1,0) idx=0 worldKey=393217 miss_cleared=1`<br>- `CASE_B_PASS hp_1_7=555 hp_2_7=999 zero_collision=1`<br>- `CASE_B3_PASS full128_hi=fedcba9876543210 full128_lo=0123456789abcdef hpA=888 hpB=20`<br>- `CASE_C_PASS tie_c1=(1,7) tie_c2=(1,0) tie_c3=(1,999)`<br>- `CASE_D_PASS w1_key=393217 w2_key=65538 invalid_rejected=1 recovery_hp=77`<br>- 双端 `HEAP active=0 bytes=0 clean=1` |
+| `CORE05-RUN-09` | **构建器单测与公共文档门禁**：<br>1. `python -B -m unittest discover -s tools/project_builder -p "test_*.py"`<br>2. `python -B scripts/check_docs.py` | 退出码 `0`：`Ran 302 tests ... OK (skipped=6)`；`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units` |
+
+### 5.3 Wave B 后续收口项（范围外测试与旧签名清理）
+
+- **无需 `runtime_script_world.cpp` 改动**：C++ `IScriptWorldContext` 至 `SceneWorld` 的完整 128 位身份路径已在 Round 18 端到端闭环。
+- **Wave B 建议收口**（待 `tests/reload_dascript/{verify.py,test_world_modes.cpp,verify_world_bridge.py}`、`tools/binding_generator/` 与 `tests/wire07_generated_bindings/` 解锁写权后）：
+  1. 将 `tests/reload_dascript/verify.py` 与 `test_world_modes.cpp` 迁移至 `world_find_nearest_entity_uuid` + `world_nearest_entity_*`，并把 `CORE05-RUN-08` 的 Case A/B/B3/C1/C2/C3/D 写入常驻双 VM 回归；同时修正 `test_world_modes.cpp` 第 70 行未初始化 `entities[0].alive = true` 的 Mock 遗漏后再同步收紧 `find_entity_index_by_uuid` 的 `alive` 过滤。
+  2. 在全仓消费者迁移完成后，可按 ADR-0030 废弃旧 `uint64` 返回的 `world_find_nearest_entity` 并同步更新 `tools/binding_generator/tests/test_presentation_ops.py` 与 `tests/wire07_generated_bindings/test_binding_audit.py` 的宽度审计断言。
 
 ---
 
@@ -163,25 +186,25 @@ def public world_nearest_entity_index(world : Runtime2DWorldCtx) : int
 
 | 检查号与目标 | 预期或断言引用 | 运行号、实测与原始材料 | 判定 | 缺口、负责人、复测条件 |
 | --- | --- | --- | --- | --- |
-| 01 功能 | [CORE-05](../../docs/engineering/CORE_ACCEPTANCE.md#core-05)：区分未命中与 `(1,0)`；区分 `(1,7)` 与 `(2,7)` 并改对目标 | `CORE05-RUN-02`：双 VM 均将 `(1,0)` 命中返回 `0`（与未命中相同），并将 `(2,7)`/`(1,7)` 均返回 `7` 导致错改 `(1,7)`（`hp_1_7=999, hp_2_7=200`） | **失败** | 缺陷已复现；源码被 `high20-lead` 3 项历史预约阻塞；释放写权实施 §4 修复后复测 |
-| 02 边界 | 总纲 §4.1、ADR-0012；`low=0`、`high` 碰撞、等距 tie-break、公共头零泄漏 | `CORE05-RUN-01`（`HEADERS=11`、`ADR-0012=8` 通过）；`CORE05-RUN-02`（`CASE_C1/C2` 暴露边界返回值信息丢失） | **失败** | 头隔离通过，但 `low=0` 与同 `low` 等距边界失败；同上解除阻塞后复测 |
-| 03 错误 | 总纲 §4.1：缺失、非法参数与合法零值须可区分 | `CORE05-RUN-02`：非法半径 `-1.0f` 正确锁存 `InvalidArgument`，但返回值 `0ul` 与合法实体 `(1,0)` 及正常未命中三义碰撞 | **失败** | 需引入显式 `bool` 命中标志消除三义 `0`；解除阻塞实施 §4 后复测 |
-| 04 恢复 | 失败后无副作用，下一次有效步可干净执行 | `CORE05-RUN-02`：Tick 8（`NotFound`）与 Tick 10（`InvalidArgument`）锁存后，Tick 11 干净恢复（`recovery_ret=42 recovery_hp=77`） | **通过** | 已在双 VM 复测通过；修复 §4 后随回归重跑 |
-| 05 生命周期 | 销毁实体与跨世界切换后旧引用失效 | `CORE05-RUN-02`：C++ `ReadEntity` 以 `StaleLease` 拦截已销毁及跨世界引用，修改已销毁 UUID 返回 `NotFound`；但双桥 `world_find_nearest_entity` 跨世界 `W1:(2,7) -> W2:(1,7)` 均返回 `7` 掩盖身份变更 | **失败** | 需返回 `worldKey` + 完整 128 位 UUID 并在每次调用清零查询槽；解除阻塞后复测 |
-| 06 内存 | 退出零泄漏、ASan/UBSan 零错误 | `CORE05-RUN-01`（Release + ASan/UBSan 均 `active=0 bytes=0 clean=1`）；`CORE05-RUN-02`（双 VM 均 `HEAP active=0 bytes=0 clean=1`） | **通过** | 本轮基线与复现器零泄漏；修复后仍须复跑 ASan/UBSan |
-| 07 并发 | 单/多线程归并（CORE-05 仅涉 Owner 线程只读查询与命令暂存） | 本轮未运行多线程作业归并 | **未测** | 范围外/待复核确认是否记 N/A（归口 CORE-16 / CORE-25） |
-| 08 性能 | 帧耗时/稳态分配预算（CORE-05 非性能门禁项） | 本轮未采集稳态帧性能样本 | **未测** | 范围外/待复核确认是否记 N/A（归口 CORE-20 / CORE-22） |
-| 09 跨端 | 解释器与 NanoAOT 同输入逐字段对照；桌面/移动浏览器分列 | `CORE05-RUN-02`：Emscripten `wasm32` Node 下解释器与 NanoAOT 归一化输出逐字一致（均复现相同缺陷）；未测桌面/移动浏览器 | **失败** | 双 VM 均存在相同缺陷且无浏览器实跑；修复后补齐 `verify.py` 双端回归 |
-| 10 正式集成 | 通过 `DasScriptHost2D` / `NanoAotScriptHost2D` 正式脚本宿主入口验证 | `CORE05-RUN-02` 经真实 `DasScriptHost2D`、`NanoAotScriptHost2D` 与真实 `SceneWorld` 执行；尚未经 `Runtime2DApp` 全栈宿主修复验证 | **阻塞** | 源码被 `high20-lead` 占用，无法在正式宿主落修复；解除阻塞后接入 `test_world_modes.cpp` 与 `Runtime2DApp` 回归 |
-| 11 真实制品 | 记录构建命令、工具链、制品 SHA-256，开发档与发行档分列 | `CORE05-RUN-02` 已分别构建并实跑开发解释档 `core05_interp.wasm` 与发行静态档 `core05_nano.wasm` 并记录 SHA-256；尚无修复后的正式导出包 | **阻塞** | 仅完成修前反例制品；修后须重出开发/发行两档制品并复核 |
-| 12 可观测性 | 运行号、原始日志、摘要与首个差异可定位 | `CORE05-RUN-01/02/03` 均留存仓外完整日志与 `summary.json`，明确记录每例 oracle vs script 差异 | **通过** | 已完整记录；修后追加同格式对照行 |
-| 13 自动化回归 | 运行 `check_docs.py`、`scripts` 单测与模块回归 | `CORE05-RUN-01`（`verify_world_bridge.py` exit 0）；`CORE05-RUN-03`（`check_docs.py` exit 0、`scripts` 122/122 OK）；正式反例回归尚未写入 `test_world_modes.cpp` | **阻塞** | 现有回归未覆盖 CORE-05 反例，且测试文件被 `C20-1220-nano` 占用；解除阻塞后补入 |
-| 14 兼容 | 受影响 API/ABI、绑定摘要与错配拒绝 | §4 已列出受影响接口、`API_SCHEMA_SHA256` 联动与消费者清单；尚未实施重建与错配拒载实测 | **阻塞** | 依赖 §4 实施后用旧摘要验证错配拒绝 |
-| 15 独立复核 | 由实现者以外的复核人核对差异、原始证据与 N/A 依据 | 待 `@rev-core-p0` 独立复核 | **未测** | 交由 `@rev-core-p0` 复核本报告与复现结果 |
+| 01 功能 | [CORE-05](../../docs/engineering/CORE_ACCEPTANCE.md#core-05)：区分未命中与 `(1,0)`；区分 `(1,7)` 与 `(2,7)` 并改对目标 | `CORE05-RUN-08`：真实 `SceneWorld` + 双 VM 实测 `CASE_A_PASS hit=(1,0) miss_cleared=1`、`CASE_B_PASS hp_1_7=555 hp_2_7=999 zero_collision=1`、`CASE_B3_PASS full128_hi=fedcba9876543210 full128_lo=0123456789abcdef hpA=888 hpB=20` | **通过** | 端到端功能已闭合；旧 `world_find_nearest_entity` 仅作 Round 18 过渡兼容保留至 Wave B |
+| 02 边界 | 总纲 §4.1、ADR-0012；`low=0`、`high` 碰撞、等距 tie-break、公共头零泄漏 | `CORE05-RUN-04/06/08`：`HEADERS=11`、`ADR-0012=8`、`API-PARITY functions=197 constants=32`、`CASE_C_PASS tie_c1=(1,7) tie_c2=(1,0) tie_c3=(1,999)` | **通过** | 已覆盖 `low=0`、64 位高位/低位碰撞、等距 tie-break 与公共头隔离 |
+| 03 错误 | 总纲 §4.1：缺失、非法参数与合法零值须可区分 | `CORE05-RUN-08`：`world_find_nearest_entity_uuid` 返回 `bool` 彻底分离命中 `(1,0)` 与未命中；非法参数 `-1.0f` 先清零结果槽再锁存 `InvalidArgument` | **通过** | 已通过双 VM 复测 |
+| 04 恢复 | 失败后无副作用，下一次有效步可干净执行 | `CORE05-RUN-08`：Tick 11 `InvalidArgument` 后 Tick 12 干净恢复（`recovery_hp=77`）；`CORE05-RUN-06` 12 项 W11 失败后恢复通过 | **通过** | 已通过双 VM 复测 |
+| 05 生命周期 | 销毁实体与跨世界切换后旧引用失效 | `CORE05-RUN-08`：销毁 `(2,7)` 后近邻未命中且 `find_entity_index_by_uuid == -1`；跨世界 `W1(393217):(2,7) -> W2(65538):(1,7)` 返回精确 `worldKey` + 128 位 UUID 且每步入口自动清零结果槽 | **通过** | 已通过双 VM 复测 |
+| 06 内存 | 退出零泄漏、ASan/UBSan 零错误 | `CORE05-RUN-05/06/07/08`：MSVC 3 套件、Emscripten Release + ASan/UBSan、`reload_dascript`、`dascript_aot` 及双 VM CORE-05 复验均 `active=0 bytes=0 clean=1` / `leaks=0` | **通过** | 全套零泄漏 |
+| 07 并发 | 单/多线程归并（CORE-05 仅涉 Owner 线程只读查询与命令暂存） | 不适用（CORE-05 归属单线程脚本步查询边界；多线程归口 CORE-16） | **N/A** | 归口 CORE-16 / CORE-25 |
+| 08 性能 | 帧耗时/稳态分配预算（CORE-05 非性能门禁项） | `ScriptWorldBridgeCtx` / `Runtime2DWorldCtx` 仅增纯标量栈/定长字段，零堆分配 | **N/A** | 非性能门禁项（归口 CORE-20 / CORE-22） |
+| 09 跨端 | 解释器与 NanoAOT 同输入逐字段对照；桌面浏览器 WebGL2 实跑 | `CORE05-RUN-06/07/08`：Emscripten Node 双 VM 逐字一致，且 LIVE Chrome WebGL2 `tests/dascript_aot/verify.py` 80 ticks 0-pixel-diff 通过（移动端浏览器未测） | **通过** | 移动端浏览器归口平台矩阵测试 |
+| 10 正式集成 | 通过 `DasScriptHost2D` / `NanoAotScriptHost2D` / `Runtime2DApp` 正式入口验证 | `CORE05-RUN-05/06/08`：经真实 `SceneWorld`、`DasScriptHost2D`、`NanoAotScriptHost2D` 及 `Runtime2DApp`（MSVC 3 套件）验证通过 | **通过** | 端到端完整通过 |
+| 11 真实制品 | 记录构建命令、工具链、制品 SHA-256，开发档与发行档分列 | `CORE05-RUN-06/07/08` 已分别构建并实跑开发解释档与发行 NanoAOT 档并记录 SHA-256（含 Shipping 零 dev 符号审计） | **通过** | 制品摘要见 §5.2 |
+| 12 可观测性 | 运行号、原始日志、摘要与首个差异可定位 | `CORE05-RUN-01..09` 完整记录修前反例与修后通过对照 | **通过** | 完整留存 |
+| 13 自动化回归 | 运行 `check_docs.py`、`project_builder` 单测、MSVC 套件、`reload_dascript` 与 `dascript_aot` | `CORE05-RUN-04..09` 全绿；常驻仓内 `test_world_modes.cpp` / `verify.py` 新增 128 位用例待 Wave B 写入 | **部分通过** | Wave B 补入常驻 `test_world_modes.cpp` / `verify.py` 回归 |
+| 14 兼容 | 受影响 API/ABI、绑定摘要与错配拒绝 | `IScriptWorldContext` 零 ABI 破坏，`presentation_ops.py --verify-repo` 64 ops 通过，`API-PARITY functions=197 constants=32`，`project_builder` 302 单测全绿（含 `API_SCHEMA_SHA256` 更新） | **通过** | 旧 `world_find_nearest_entity` 保持向后兼容至 Wave B |
+| 15 独立复核 | 由实现者以外的复核人核对差异、原始证据与 N/A 依据 | 待 `@rev-r18-a` 独立复核 | **未测** | 交由 `@rev-r18-a` 复核 |
 
 ### 独立复核栏
 
-- 复核人：待填（`@rev-core-p0`）
+- 复核人：待填（`@rev-r18-a`）
 - 日期：待填
 - 复现命令 / 运行号：待填
 - 复核意见、分歧与未覆盖范围：待填

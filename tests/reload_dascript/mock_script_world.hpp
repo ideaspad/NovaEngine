@@ -103,10 +103,16 @@ public:
     uint32_t destroyCount = 0u;
     ScriptEntityUuid lastDestroy{};
     uint32_t parentCount = 0u;
+    ScriptEntityUuid lastParentChildUuid{};
+    ScriptEntityUuid lastParentUuid{};
     uint32_t transformCount = 0u;
+    ScriptEntityUuid lastTransformUuid{};
     ScriptTransform2D lastTransform{};
     uint32_t propsCount = 0u;
+    ScriptEntityUuid lastPropsUuid{};
+    ScriptEntityPropsPatch lastProps{};
     uint32_t spriteCount = 0u;
+    ScriptEntityUuid lastSpriteUuid{};
     ScriptSpriteVisualDesc lastSprite{};
     uint32_t cameraCount = 0u;
     ScriptCameraRequest lastCamera{};
@@ -170,10 +176,17 @@ public:
         pendingLifecycle = false;
         spawnCount = 0u;
         destroyCount = 0u;
+        lastDestroy = ScriptEntityUuid{};
         parentCount = 0u;
+        lastParentChildUuid = ScriptEntityUuid{};
+        lastParentUuid = ScriptEntityUuid{};
         transformCount = 0u;
+        lastTransformUuid = ScriptEntityUuid{};
         propsCount = 0u;
+        lastPropsUuid = ScriptEntityUuid{};
+        lastProps = ScriptEntityPropsPatch{};
         spriteCount = 0u;
+        lastSpriteUuid = ScriptEntityUuid{};
         cameraCount = 0u;
         vfxCount = 0u;
         uiBindI32Count = 0u;
@@ -329,8 +342,10 @@ public:
         ++parentCount;
         return Result<void>::Success();
     }
-    Result<void> QueueSetParentByUuid(ScriptEntityUuid, ScriptEntityUuid) noexcept override {
+    Result<void> QueueSetParentByUuid(ScriptEntityUuid childUuid, ScriptEntityUuid parentUuid) noexcept override {
         ++parentCount;
+        lastParentChildUuid = childUuid;
+        lastParentUuid = parentUuid;
         return Result<void>::Success();
     }
     Result<void> QueueSetLocalTransform(ScriptEntityRef, ScriptTransform2D local) noexcept override {
@@ -338,17 +353,21 @@ public:
         lastTransform = local;
         return Result<void>::Success();
     }
-    Result<void> QueueSetLocalTransformByUuid(ScriptEntityUuid, ScriptTransform2D local) noexcept override {
+    Result<void> QueueSetLocalTransformByUuid(ScriptEntityUuid uuid, ScriptTransform2D local) noexcept override {
         ++transformCount;
+        lastTransformUuid = uuid;
         lastTransform = local;
         return Result<void>::Success();
     }
-    Result<void> QueueSetEntityProps(ScriptEntityRef, const ScriptEntityPropsPatch&) noexcept override {
+    Result<void> QueueSetEntityProps(ScriptEntityRef, const ScriptEntityPropsPatch& props) noexcept override {
         ++propsCount;
+        lastProps = props;
         return Result<void>::Success();
     }
-    Result<void> QueueSetEntityPropsByUuid(ScriptEntityUuid, const ScriptEntityPropsPatch&) noexcept override {
+    Result<void> QueueSetEntityPropsByUuid(ScriptEntityUuid uuid, const ScriptEntityPropsPatch& props) noexcept override {
         ++propsCount;
+        lastPropsUuid = uuid;
+        lastProps = props;
         return Result<void>::Success();
     }
 
@@ -357,8 +376,9 @@ public:
         lastSprite = visual;
         return Result<void>::Success();
     }
-    Result<void> StageSpriteVisualByUuid(ScriptEntityUuid, const ScriptSpriteVisualDesc& visual) noexcept override {
+    Result<void> StageSpriteVisualByUuid(ScriptEntityUuid uuid, const ScriptSpriteVisualDesc& visual) noexcept override {
         ++spriteCount;
+        lastSpriteUuid = uuid;
         lastSprite = visual;
         return Result<void>::Success();
     }
@@ -706,9 +726,13 @@ private:
             hasBest = true;
             bestDistSq = distSq;
             best.ref = e.ref;
+            if (best.ref.worldKey == 0u) {
+                best.ref.worldKey = self->stepInfo.worldKey;
+            }
             best.uuid = e.uuid;
             best.worldPosition = Vec2(e.world.x, e.world.y);
-            best.distanceSquared = static_cast<float>(distSq);
+            constexpr double kMaxFloat = 3.4028234663852886e+38;
+            best.distanceSquared = distSq > kMaxFloat ? 3.4028234663852886e+38f : static_cast<float>(distSq);
         }
         if (!hasBest) {
             return Result<Optional<ScriptNearestEntityMatch>>::Success(Optional<ScriptNearestEntityMatch>{});

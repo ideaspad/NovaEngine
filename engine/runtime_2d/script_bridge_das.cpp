@@ -72,6 +72,8 @@ struct ScriptWorldBridgeCtx {
     bool hasCachedEntity = false;
     uint32_t cachedEntityIndex = 0u;
     ScriptEntitySnapshot cachedEntity{};
+
+    ScriptNearestEntityQueryState nearestEntity{};
 };
 
 } // namespace nova::runtime2d::detail
@@ -2292,27 +2294,95 @@ uint32_t WorldQueryCountInRadiusFn(ScriptWorldBridgeCtx& ctx, float cx, float cy
     return res.Value().totalMatched;
 }
 
-uint64_t WorldFindNearestEntityFn(ScriptWorldBridgeCtx& ctx, float cx, float cy, float maxRadius) {
+int32_t ResolveNearestEntitySnapshotIndex(ScriptWorldBridgeCtx& ctx, ScriptEntityUuid target) noexcept {
+    if (ctx.world == nullptr || !target.IsValid()) {
+        return -1;
+    }
+    if (ctx.hasCachedEntity && ctx.cachedEntity.alive && ctx.cachedEntity.uuid == target) {
+        return static_cast<int32_t>(ctx.cachedEntityIndex);
+    }
+    const uint32_t count = ctx.world->EntityCount();
+    int32_t fallbackIdx = -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        Result<ScriptEntitySnapshot> snap = ctx.world->ReadEntityAt(i);
+        if (snap.IsOk() && snap.Value().uuid == target) {
+            if (snap.Value().alive) {
+                ctx.cachedEntityIndex = i;
+                ctx.cachedEntity = snap.Value();
+                ctx.hasCachedEntity = true;
+                return static_cast<int32_t>(i);
+            }
+            if (fallbackIdx < 0) {
+                fallbackIdx = static_cast<int32_t>(i);
+            }
+        }
+    }
+    return fallbackIdx;
+}
+
+bool ExecuteWorldFindNearestEntity(ScriptWorldBridgeCtx& ctx, float cx, float cy, float maxRadius) noexcept {
+    ctx.nearestEntity.Reset();
     if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
-        return 0u;
+        return false;
     }
     const uint32_t nextOp = ctx.batch.totalOps + 1u;
     if (!isfinite(cx) || !isfinite(cy) || !ValidateNonNegativeFinite(maxRadius)) {
         LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
                               nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
-        return 0u;
+        return false;
     }
     const Result<Optional<ScriptNearestEntityMatch>> res =
         ctx.world->FindNearestEntity(Vec2(cx, cy), maxRadius, ScriptSpatialQueryFilter{});
     if (res.IsErr()) {
         LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
                               nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
-        return 0u;
+        return false;
     }
     if (!res.Value().HasValue()) {
+        return false;
+    }
+    const ScriptNearestEntityMatch& match = res.Value().Value();
+    ctx.nearestEntity.hit = true;
+    ctx.nearestEntity.worldKey = match.ref.worldKey != 0u ? match.ref.worldKey : ctx.stepInfo.worldKey;
+    ctx.nearestEntity.uuid = match.uuid;
+    ctx.nearestEntity.entityIndex = ResolveNearestEntitySnapshotIndex(ctx, match.uuid);
+    ctx.nearestEntity.distanceSquared = match.distanceSquared;
+    return true;
+}
+
+bool WorldFindNearestEntityUuidFn(ScriptWorldBridgeCtx& ctx, float cx, float cy, float maxRadius) {
+    return ExecuteWorldFindNearestEntity(ctx, cx, cy, maxRadius);
+}
+
+uint64_t WorldFindNearestEntityFn(ScriptWorldBridgeCtx& ctx, float cx, float cy, float maxRadius) {
+    if (!ExecuteWorldFindNearestEntity(ctx, cx, cy, maxRadius)) {
         return 0u;
     }
-    return res.Value().Value().uuid.low;
+    return ctx.nearestEntity.uuid.low;
+}
+
+bool WorldNearestEntityHitFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.nearestEntity.hit;
+}
+
+uint64_t WorldNearestEntityUuidHiFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.nearestEntity.hit ? ctx.nearestEntity.uuid.high : 0u;
+}
+
+uint64_t WorldNearestEntityUuidLoFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.nearestEntity.hit ? ctx.nearestEntity.uuid.low : 0u;
+}
+
+uint64_t WorldNearestEntityWorldKeyFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.nearestEntity.hit ? ctx.nearestEntity.worldKey : 0u;
+}
+
+int32_t WorldNearestEntityIndexFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.nearestEntity.hit ? ctx.nearestEntity.entityIndex : -1;
+}
+
+float WorldNearestEntityDistSqFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.nearestEntity.hit ? ctx.nearestEntity.distanceSquared : 0.0f;
 }
 
 bool CameraAddTraumaFn(ScriptWorldBridgeCtx& ctx, float amount) {
@@ -2706,6 +2776,13 @@ public:
         das::addExtern<DAS_BIND_FUN(WorldQueryCountInRectFn)>(*this, lib, "world_query_count_in_rect", mod, "WorldQueryCountInRectFn");
         das::addExtern<DAS_BIND_FUN(WorldQueryCountInRadiusFn)>(*this, lib, "world_query_count_in_radius", mod, "WorldQueryCountInRadiusFn");
         das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFn)>(*this, lib, "world_find_nearest_entity", mod, "WorldFindNearestEntityFn");
+        das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityUuidFn)>(*this, lib, "world_find_nearest_entity_uuid", mod, "WorldFindNearestEntityUuidFn");
+        das::addExtern<DAS_BIND_FUN(WorldNearestEntityHitFn)>(*this, lib, "world_nearest_entity_hit", rd, "WorldNearestEntityHitFn");
+        das::addExtern<DAS_BIND_FUN(WorldNearestEntityUuidHiFn)>(*this, lib, "world_nearest_entity_uuid_hi", rd, "WorldNearestEntityUuidHiFn");
+        das::addExtern<DAS_BIND_FUN(WorldNearestEntityUuidLoFn)>(*this, lib, "world_nearest_entity_uuid_lo", rd, "WorldNearestEntityUuidLoFn");
+        das::addExtern<DAS_BIND_FUN(WorldNearestEntityWorldKeyFn)>(*this, lib, "world_nearest_entity_world_key", rd, "WorldNearestEntityWorldKeyFn");
+        das::addExtern<DAS_BIND_FUN(WorldNearestEntityIndexFn)>(*this, lib, "world_nearest_entity_index", rd, "WorldNearestEntityIndexFn");
+        das::addExtern<DAS_BIND_FUN(WorldNearestEntityDistSqFn)>(*this, lib, "world_nearest_entity_dist_sq", rd, "WorldNearestEntityDistSqFn");
         das::addExtern<DAS_BIND_FUN(CameraAddTraumaFn)>(*this, lib, "camera_add_trauma", mod, "CameraAddTraumaFn");
         das::addExtern<DAS_BIND_FUN(CameraSetWorldBoundsFn)>(*this, lib, "camera_set_world_bounds", mod, "CameraSetWorldBoundsFn");
         das::addExtern<DAS_BIND_FUN(CameraSetPixelSnapFn)>(*this, lib, "camera_set_pixel_snap", mod, "CameraSetPixelSnapFn");
@@ -3610,6 +3687,7 @@ struct DasScriptHostImpl {
         bridgeCtx.stepInfo = world.StepInfo();
         bridgeCtx.programGeneration = programGeneration;
         bridgeCtx.batch.Reset();
+        bridgeCtx.nearestEntity.Reset();
         InvocationCleanup cleanup{*active};
 
         try {
