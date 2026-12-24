@@ -10,11 +10,22 @@ namespace detail {
 
 namespace {
 
-inline constexpr uint32_t kMaxRenderScopeDepth = 4u;
+inline constexpr uint32_t kMaxRenderScopeDepth = kMaxPresentationRenderScopeDepth;
+
+struct RenderScopeEntry {
+    ActiveRmlRenderScope scope{};
+    const ScopedRmlUiPresentationRenderFrame* owner = nullptr;
+    uint64_t token = 0u;
+    uint64_t epoch = 0u;
+};
 
 ActiveRmlRenderScope g_activeScope{};
-FixedArray<ActiveRmlRenderScope, kMaxRenderScopeDepth> g_scopeStack{};
+uint64_t g_activeScopeToken = 0u;
+uint64_t g_activeScopeEpoch = 0u;
+FixedArray<RenderScopeEntry, kMaxRenderScopeDepth> g_scopeStack{};
 uint32_t g_scopeDepth = 0u;
+uint64_t g_nextScopeToken = 1u;
+uint64_t g_scopeEpoch = 1u;
 RmlUiNovaViewRenderTrace g_trace{};
 bool g_instancerRegistered = false;
 
@@ -22,23 +33,70 @@ bool g_instancerRegistered = false;
     return (IsFiniteFloat(dpr) && dpr > 0.0f) ? dpr : 1.0f;
 }
 
-[[nodiscard]] inline bool PushRenderScope(const ActiveRmlRenderScope& nextScope) noexcept {
-    if (g_scopeDepth >= kMaxRenderScopeDepth) {
+[[nodiscard]] inline uint64_t AllocateScopeToken() noexcept {
+    const uint64_t token = g_nextScopeToken;
+    g_nextScopeToken = (g_nextScopeToken == UINT64_MAX) ? 1u : (g_nextScopeToken + 1u);
+    return token;
+}
+
+inline void BumpScopeEpoch() noexcept {
+    g_scopeEpoch = (g_scopeEpoch == UINT64_MAX) ? 1u : (g_scopeEpoch + 1u);
+}
+
+inline void SyncActiveScopeFromStack() noexcept {
+    if (g_scopeDepth == 0u) {
+        g_activeScope = ActiveRmlRenderScope{};
+        g_activeScopeToken = 0u;
+        g_activeScopeEpoch = 0u;
+        return;
+    }
+    const RenderScopeEntry& top = g_scopeStack[g_scopeDepth - 1u];
+    g_activeScope = top.scope;
+    g_activeScopeToken = top.token;
+    g_activeScopeEpoch = top.epoch;
+}
+
+[[nodiscard]] inline bool PushRenderScope(const ScopedRmlUiPresentationRenderFrame* owner,
+                                          const ActiveRmlRenderScope& nextScope) noexcept {
+    if (owner == nullptr || nextScope.bridge == nullptr || nextScope.bindingCount > kMaxDocuments ||
+        g_scopeDepth >= kMaxRenderScopeDepth) {
         return false;
     }
-    g_scopeStack[g_scopeDepth++] = g_activeScope;
-    g_activeScope = nextScope;
+    for (uint32_t i = 0u; i < g_scopeDepth; ++i) {
+        if (g_scopeStack[i].owner == owner) {
+            return false;
+        }
+    }
+    RenderScopeEntry entry{};
+    entry.scope = nextScope;
+    entry.owner = owner;
+    entry.token = AllocateScopeToken();
+    entry.epoch = g_scopeEpoch;
+    g_scopeStack[g_scopeDepth++] = entry;
+    SyncActiveScopeFromStack();
     return true;
 }
 
-inline void PopRenderScope() noexcept {
-    if (g_scopeDepth == 0u) {
-        g_activeScope = ActiveRmlRenderScope{};
+inline void PopRenderScope(const ScopedRmlUiPresentationRenderFrame* owner) noexcept {
+    if (owner == nullptr || g_scopeDepth == 0u) {
         return;
     }
-    --g_scopeDepth;
-    g_activeScope = g_scopeStack[g_scopeDepth];
-    g_scopeStack[g_scopeDepth] = ActiveRmlRenderScope{};
+    // Search top-down so LIFO pops hit immediately at g_scopeDepth - 1.
+    // Invalidated scopes (cleared by UnregisterNovaViewRmlUiElementScope epoch bump) are absent
+    // and become safe no-ops; out-of-order destruction removes only the matching entry without
+    // popping a newer top scope or resurrecting an already-destroyed outer scope.
+    for (uint32_t i = g_scopeDepth; i > 0u; --i) {
+        const uint32_t idx = i - 1u;
+        if (g_scopeStack[idx].owner == owner && g_scopeStack[idx].epoch == g_scopeEpoch) {
+            for (uint32_t j = idx + 1u; j < g_scopeDepth; ++j) {
+                g_scopeStack[j - 1u] = g_scopeStack[j];
+            }
+            --g_scopeDepth;
+            g_scopeStack[g_scopeDepth] = RenderScopeEntry{};
+            SyncActiveScopeFromStack();
+            return;
+        }
+    }
 }
 
 class NovaViewInstancer final : public Rml::ElementInstancer {
@@ -134,7 +192,11 @@ void NovaViewElement::OnChildRemove(Rml::Element* child) {
 
 void NovaViewElement::OnRender() {
     ++g_trace.onRenderCallbacks;
-    if (g_activeScope.bridge == nullptr) {
+    const uint64_t entryScopeToken = g_activeScopeToken;
+    const uint64_t entryScopeEpoch = g_activeScopeEpoch;
+    UiPresentationBridge* const entryBridge = g_activeScope.bridge;
+    if (entryBridge == nullptr || entryScopeToken == 0u || entryScopeEpoch == 0u ||
+        entryScopeEpoch != g_scopeEpoch) {
         return;
     }
 
@@ -297,14 +359,25 @@ void NovaViewElement::OnRender() {
         geom.ancestorClips[geom.ancestorClipCount++] = effectiveViewportClip;
     }
 
+    render::Graphics2D* const entryGraphics2D = g_activeScope.graphics2D;
     const uint64_t g2dItemsBefore =
-        (g_activeScope.graphics2D != nullptr && g_activeScope.graphics2D->IsInitialized())
-            ? static_cast<uint64_t>(g_activeScope.graphics2D->Items().Size())
+        (entryGraphics2D != nullptr && entryGraphics2D->IsInitialized())
+            ? static_cast<uint64_t>(entryGraphics2D->Items().Size())
             : 0u;
-    const uint32_t skippedBefore = g_activeScope.bridge->Diagnostics().skippedEmptyClipSlots;
+    const uint32_t skippedBefore = entryBridge->Diagnostics().skippedEmptyClipSlots;
 
     const Result<void> renderRes =
-        g_activeScope.bridge->RenderSlotInPlace(resolvedDocId, geom, g_activeScope.graphics2D);
+        entryBridge->RenderSlotInPlace(resolvedDocId, geom, entryGraphics2D);
+
+    // Re-validate active scope pointer, monotonic token, and epoch after RenderSlotInPlace():
+    // a re-entrant callback may have invoked UnregisterNovaViewRmlUiElementScope() or replaced
+    // the active render scope.
+    if (g_activeScope.bridge == nullptr || g_activeScope.bridge != entryBridge ||
+        g_activeScopeToken != entryScopeToken || g_activeScopeEpoch != entryScopeEpoch ||
+        g_scopeEpoch != entryScopeEpoch) {
+        InvalidateSlotCache();
+        return;
+    }
 
     const uint32_t skippedAfter = g_activeScope.bridge->Diagnostics().skippedEmptyClipSlots;
     if (skippedAfter > skippedBefore) {
@@ -341,11 +414,12 @@ Result<void> RegisterNovaViewRmlUiElement() noexcept {
 }
 
 void UnregisterNovaViewRmlUiElementScope() noexcept {
-    detail::g_activeScope = detail::ActiveRmlRenderScope{};
+    detail::BumpScopeEpoch();
     for (uint32_t i = 0u; i < detail::kMaxRenderScopeDepth; ++i) {
-        detail::g_scopeStack[i] = detail::ActiveRmlRenderScope{};
+        detail::g_scopeStack[i] = detail::RenderScopeEntry{};
     }
     detail::g_scopeDepth = 0u;
+    detail::SyncActiveScopeFromStack();
 }
 
 RmlUiNovaViewRenderTrace GetLastNovaViewRenderTrace() noexcept { return detail::g_trace; }
@@ -357,12 +431,15 @@ ScopedRmlUiPresentationRenderFrame::ScopedRmlUiPresentationRenderFrame(UiPresent
                                                                        render::Graphics2D* graphics2D,
                                                                        float dpr) noexcept
     : m_active(false) {
+    if (!CanBindPresentationRenderFrame(bridge, identity)) {
+        return;
+    }
     detail::ActiveRmlRenderScope next{};
     next.bridge = bridge;
     next.identity = identity;
     next.graphics2D = graphics2D;
     next.dpr = detail::SanitizeDpr(dpr);
-    m_active = detail::PushRenderScope(next);
+    m_active = detail::PushRenderScope(this, next);
 }
 
 ScopedRmlUiPresentationRenderFrame::ScopedRmlUiPresentationRenderFrame(UiPresentationBridge* bridge,
@@ -370,23 +447,23 @@ ScopedRmlUiPresentationRenderFrame::ScopedRmlUiPresentationRenderFrame(UiPresent
                                                                        render::Graphics2D* graphics2D,
                                                                        float dpr) noexcept
     : m_active(false) {
+    if (!CanBindPresentationRenderFrame(bridge, bindings)) {
+        return;
+    }
     detail::ActiveRmlRenderScope next{};
     next.bridge = bridge;
-    if (bindings.Data() != nullptr) {
-        const size_t n = bindings.Size() < kMaxDocuments ? bindings.Size() : kMaxDocuments;
-        for (size_t i = 0u; i < n; ++i) {
-            next.bindings[i] = bindings[i];
-        }
-        next.bindingCount = static_cast<uint32_t>(n);
+    for (size_t i = 0u; i < bindings.Size(); ++i) {
+        next.bindings[i] = bindings[i];
     }
+    next.bindingCount = static_cast<uint32_t>(bindings.Size());
     next.graphics2D = graphics2D;
     next.dpr = detail::SanitizeDpr(dpr);
-    m_active = detail::PushRenderScope(next);
+    m_active = detail::PushRenderScope(this, next);
 }
 
 ScopedRmlUiPresentationRenderFrame::~ScopedRmlUiPresentationRenderFrame() noexcept {
     if (m_active) {
-        detail::PopRenderScope();
+        detail::PopRenderScope(this);
         m_active = false;
     }
 }
