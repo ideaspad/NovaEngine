@@ -268,6 +268,17 @@ struct PrefabInstantiateOptions {
     Span<const PrefabOverride> overrides{};
 };
 
+// Non-owning per-instance descriptor for transactional SpawnPrefabBatch.
+struct PrefabBatchSpawnItem {
+    uint64_t prefabId = 0;
+    uint64_t instanceId = 0;
+    uint64_t uuidSalt = 0;
+    EntityHandle parentHandle{};
+    Optional<Transform2D> rootTransform{};
+    Span<const PrefabOverride> overrides{};
+};
+static_assert(std::is_nothrow_move_constructible_v<PrefabBatchSpawnItem>);
+
 struct InstantiatedNode {
     String path;
     String name;
@@ -331,6 +342,9 @@ private:
     friend Result<PrefabInstance> InstantiatePrefab(SceneWorld& world, const PrefabLibrary& library, uint64_t prefabId,
                                                     const PrefabInstantiateOptions& options,
                                                     PrefabReport* outReport) noexcept;
+    friend Result<Array<PrefabInstance>> SpawnPrefabBatch(SceneWorld& world, const PrefabLibrary& library,
+                                                          Span<const PrefabBatchSpawnItem> items,
+                                                          PrefabReport* outReport) noexcept;
     friend Result<class SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& library,
                                                    const struct SceneAsset& nextScene,
                                                    PrefabReport* outReport) noexcept;
@@ -416,11 +430,21 @@ private:
                                           PrefabReport* outReport = nullptr) noexcept;
 
 // Instantiates a Prefab (including nested prefabs, overrides, and internal reference remapping)
-// into a live SceneWorld with atomic rollback on any error.
+// into a live SceneWorld with atomic rollback (zero leaked slots or mutated generations) on any error.
 [[nodiscard]] Result<PrefabInstance> InstantiatePrefab(SceneWorld& world, const PrefabLibrary& library,
                                                        uint64_t prefabId,
                                                        const PrefabInstantiateOptions& options = {},
                                                        PrefabReport* outReport = nullptr) noexcept;
+
+// Transactionally spawns N prefab instances into a live SceneWorld with optional per-instance
+// parent, transform, and override descriptors. Pre-validates every prefab, override, UUID uniqueness
+// (against existing world entities and across the batch), registry AvailableCount(), and component
+// pool capacity before mutating SceneWorld. Any mid-commit or Refresh() failure rolls back atomically
+// to the exact prior entity/generation/free-slot/high-water/hierarchy state (zero leaked slots,
+// zero mutated generations, zero onDestroy callbacks).
+[[nodiscard]] Result<Array<PrefabInstance>> SpawnPrefabBatch(SceneWorld& world, const PrefabLibrary& library,
+                                                             Span<const PrefabBatchSpawnItem> items,
+                                                             PrefabReport* outReport = nullptr) noexcept;
 
 // Cleanly destroys all live entities in SceneWorld in bounded deferred batches, bumping every slot's generation.
 [[nodiscard]] Result<void> UnloadSceneWorld(SceneWorld& world) noexcept;

@@ -119,6 +119,10 @@ private:
     [[nodiscard]] Result<void> PrepareWorldSlots(uint32_t capacity, AllocatorContext allocator);
     void InitAvailableBits(uint32_t capacity);
     void ClearPendingDestroy(EntityHandle h) noexcept;
+    void RevertCreate(EntityHandle h) noexcept;
+    void RestoreHighWaterMark(uint32_t highWater) noexcept {
+        m_high = highWater;
+    }
     uint64_t& LeafWord(uint32_t wordIndex) {
         return wordIndex < kInlineAvailWords ? m_availInline[wordIndex]
                                              : m_availExtra.Data()[wordIndex - kInlineAvailWords];

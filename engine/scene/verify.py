@@ -98,7 +98,7 @@ def build(out, wasm):
     stdout, stderr = run(out, *cmd, timeout=45)
     base.with_suffix(".trace").write_bytes(stdout.encode())
     print(target, name, imports, stderr.strip(), hashlib.sha256(stdout.encode()).hexdigest(), flush=True)
-    if not stdout or "40/40 passed" not in stderr:
+    if not stdout or "43/43 passed" not in stderr:
         raise RuntimeError("incomplete test suite")
     for label in ("trace", "mutant"):
         ticks = [line.split() for line in stdout.splitlines() if line.startswith(label+" ")]

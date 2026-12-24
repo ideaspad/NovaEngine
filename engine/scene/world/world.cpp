@@ -1,5 +1,7 @@
 #include "world.hpp"
 #include <atomic>
+#include <limits>
+#include <math.h>
 #include <string.h>
 
 namespace nova {
@@ -46,6 +48,219 @@ void SortSnapshotRows(SnapshotRow* rows, uint32_t count) noexcept {
         rows[0] = tmp;
         SiftDownSnapshotRows(rows, 0u, end);
     }
+}
+struct WorldAabb2D {
+    double minX = 0.0;
+    double minY = 0.0;
+    double maxX = 0.0;
+    double maxY = 0.0;
+};
+[[nodiscard]] bool IsCanonicalEntityBefore(EntityUUID idA, EntityHandle a, EntityUUID idB, EntityHandle b) noexcept {
+    if (!(idA == idB)) {
+        return idA.Before(idB);
+    }
+    if (a.Index() != b.Index()) {
+        return a.Index() < b.Index();
+    }
+    return a.raw < b.raw;
+}
+[[nodiscard]] bool IsCanonicalEntityBefore(const SceneWorld& world, EntityHandle a, EntityHandle b) noexcept {
+    return IsCanonicalEntityBefore(world.Id(a), a, world.Id(b), b);
+}
+void SiftDownEntityMaxHeap(const SceneWorld& world, EntityHandle* handles, uint32_t start, uint32_t end) noexcept {
+    uint32_t root = start;
+    while (root * 2u + 1u < end) {
+        const uint32_t child = root * 2u + 1u;
+        uint32_t largest = root;
+        if (IsCanonicalEntityBefore(world, handles[largest], handles[child])) {
+            largest = child;
+        }
+        if (child + 1u < end && IsCanonicalEntityBefore(world, handles[largest], handles[child + 1u])) {
+            largest = child + 1u;
+        }
+        if (largest == root) {
+            return;
+        }
+        const EntityHandle tmp = handles[root];
+        handles[root] = handles[largest];
+        handles[largest] = tmp;
+        root = largest;
+    }
+}
+void BuildEntityMaxHeap(const SceneWorld& world, EntityHandle* handles, uint32_t count) noexcept {
+    if (count < 2u) {
+        return;
+    }
+    for (uint32_t start = count / 2u; start > 0u; --start) {
+        SiftDownEntityMaxHeap(world, handles, start - 1u, count);
+    }
+}
+void SortEntityHandlesAscending(const SceneWorld& world, EntityHandle* handles, uint32_t count,
+                                bool alreadyMaxHeap) noexcept {
+    if (count < 2u) {
+        return;
+    }
+    if (!alreadyMaxHeap) {
+        BuildEntityMaxHeap(world, handles, count);
+    }
+    for (uint32_t end = count - 1u; end > 0u; --end) {
+        const EntityHandle tmp = handles[end];
+        handles[end] = handles[0];
+        handles[0] = tmp;
+        SiftDownEntityMaxHeap(world, handles, 0u, end);
+    }
+}
+void CollectCanonicalBounded(const SceneWorld& world, EntityHandle candidate, Span<EntityHandle> outHandles,
+                             uint32_t outCap, uint32_t& written, uint32_t& totalMatched, bool& heapBuilt) noexcept {
+    ++totalMatched;
+    if (outCap == 0u) {
+        return;
+    }
+    if (written < outCap) {
+        outHandles[written++] = candidate;
+        return;
+    }
+    if (!heapBuilt) {
+        BuildEntityMaxHeap(world, outHandles.Data(), outCap);
+        heapBuilt = true;
+    }
+    if (IsCanonicalEntityBefore(world, candidate, outHandles[0])) {
+        outHandles[0] = candidate;
+        SiftDownEntityMaxHeap(world, outHandles.Data(), 0u, outCap);
+    }
+}
+[[nodiscard]] bool ResolveEntityWorldMatrix(const Hierarchy& tree, const HierarchyComponent& node,
+                                            Transform2D& outMatrix) noexcept {
+    if (!node.dirty) {
+        outMatrix = node.worldMatrix;
+        return Hierarchy::Finite(outMatrix);
+    }
+    Transform2D composed = node.local;
+    if (!Hierarchy::Finite(composed)) {
+        return false;
+    }
+    EntityHandle cur = node.parent;
+    uint32_t guard = 0u;
+    while (cur.IsValid()) {
+        const HierarchyComponent* parent = tree.Get(cur);
+        if (!parent) {
+            break;
+        }
+        if (!parent->dirty) {
+            composed = parent->worldMatrix.Compose(composed);
+            if (!Hierarchy::Finite(composed)) {
+                return false;
+            }
+            outMatrix = composed;
+            return true;
+        }
+        composed = parent->local.Compose(composed);
+        if (!Hierarchy::Finite(composed)) {
+            return false;
+        }
+        cur = parent->parent;
+        if (++guard > kWorldEntityCapacityLimit) {
+            return false;
+        }
+    }
+    outMatrix = composed;
+    return true;
+}
+[[nodiscard]] bool ComputeEntityWorldAabb(const SceneWorld& world, EntityHandle h, const Transform2D& worldMatrix,
+                                          bool useBounds, WorldAabb2D& outBox) noexcept {
+    const double wx = static_cast<double>(worldMatrix.m02);
+    const double wy = static_cast<double>(worldMatrix.m12);
+    if (!useBounds) {
+        outBox = {wx, wy, wx, wy};
+        return true;
+    }
+    double localCenterX = 0.0;
+    double localCenterY = 0.0;
+    double localHalfX = 0.0;
+    double localHalfY = 0.0;
+    bool hasExtent = false;
+    if (const EntityPropsComponent* props = world.GetEntityProps(h)) {
+        if (IsFiniteFloat(props->width) && IsFiniteFloat(props->height) && props->width > 0.0f &&
+            props->height > 0.0f) {
+            localHalfX = 0.5 * static_cast<double>(props->width);
+            localHalfY = 0.5 * static_cast<double>(props->height);
+            hasExtent = true;
+        }
+    }
+    if (!hasExtent) {
+        if (const Sprite2DComponent* sprite = world.GetSprite2D(h)) {
+            if (sprite->size.IsFinite() && sprite->pivot.IsFinite() && sprite->size.x > 0.0f &&
+                sprite->size.y > 0.0f) {
+                const double sizeX = static_cast<double>(sprite->size.x);
+                const double sizeY = static_cast<double>(sprite->size.y);
+                const double pivotX = static_cast<double>(sprite->pivot.x);
+                const double pivotY = static_cast<double>(sprite->pivot.y);
+                const double localMinX = -pivotX * sizeX;
+                const double localMaxX = (1.0 - pivotX) * sizeX;
+                const double localMinY = -pivotY * sizeY;
+                const double localMaxY = (1.0 - pivotY) * sizeY;
+                localCenterX = 0.5 * (localMinX + localMaxX);
+                localCenterY = 0.5 * (localMinY + localMaxY);
+                localHalfX = 0.5 * (localMaxX - localMinX);
+                localHalfY = 0.5 * (localMaxY - localMinY);
+                hasExtent = true;
+            }
+        }
+    }
+    if (!hasExtent) {
+        outBox = {wx, wy, wx, wy};
+        return true;
+    }
+    const double m00 = static_cast<double>(worldMatrix.m00);
+    const double m01 = static_cast<double>(worldMatrix.m01);
+    const double m10 = static_cast<double>(worldMatrix.m10);
+    const double m11 = static_cast<double>(worldMatrix.m11);
+    const double cx = m00 * localCenterX + m01 * localCenterY + wx;
+    const double cy = m10 * localCenterX + m11 * localCenterY + wy;
+    const double hx = fabs(m00) * localHalfX + fabs(m01) * localHalfY;
+    const double hy = fabs(m10) * localHalfX + fabs(m11) * localHalfY;
+    const double minX = cx - hx;
+    const double maxX = cx + hx;
+    const double minY = cy - hy;
+    const double maxY = cy + hy;
+    if (!isfinite(minX) || !isfinite(maxX) || !isfinite(minY) || !isfinite(maxY)) {
+        return false;
+    }
+    outBox = {minX, minY, maxX, maxY};
+    return true;
+}
+[[nodiscard]] bool PassesSpatialFilter(const SceneWorld& world, EntityHandle h,
+                                       const SpatialQueryFilter& filter) noexcept {
+    if (filter.exclude.IsValid() && h == filter.exclude) {
+        return false;
+    }
+    if (filter.layerMask == 0u) {
+        return false;
+    }
+    const MetaComponent* meta = world.GetMeta(h);
+    const uint32_t entityLayerMask = meta ? meta->layerMask : 1u;
+    const uint32_t entityFlags = meta ? meta->flags : 0u;
+    const bool entityActive = meta ? meta->active : true;
+    if (filter.activeOnly && !entityActive) {
+        return false;
+    }
+    if ((entityLayerMask & filter.layerMask) == 0u) {
+        return false;
+    }
+    if (filter.tagMask != 0u && (entityFlags & filter.tagMask) == 0u) {
+        return false;
+    }
+    if (filter.requiredTag.IsValid() && (!meta || !(meta->tag == filter.requiredTag))) {
+        return false;
+    }
+    return true;
+}
+[[nodiscard]] double PointToAabbDistanceSquared(double px, double py, const WorldAabb2D& box) noexcept {
+    const double clampedX = px < box.minX ? box.minX : (px > box.maxX ? box.maxX : px);
+    const double clampedY = py < box.minY ? box.minY : (py > box.maxY ? box.maxY : py);
+    const double dx = clampedX - px;
+    const double dy = clampedY - py;
+    return dx * dx + dy * dy;
 }
 } // namespace
 WorldManager::WorldManager(AllocatorContext allocator, uint64_t session, uint64_t generation)
@@ -1134,5 +1349,223 @@ Result<SnapshotReader> SceneWorld::ReadSnapshot() const {
     }
     SortSnapshotRows(page->rows.Data(), page->count);
     return SnapshotReader(std::move(page));
+}
+void SceneWorld::RevertSpawnedEntities(Span<const EntityHandle> spawned,
+                                       const scene::SpawnRollbackMark& mark) noexcept {
+    for (size_t idx = spawned.Size(); idx > 0u; --idx) {
+        const EntityHandle h = spawned[idx - 1u];
+        if (!m_entities.IsAlive(h)) {
+            continue;
+        }
+        if (const HierarchyComponent* node = m_tree.Get(h)) {
+            while (node->firstChild.IsValid()) {
+                m_tree.Detach(node->firstChild);
+            }
+            m_tree.RemoveLeaf(h);
+        }
+        const EntityUUID id = Id(h);
+        const Attributes* attr = m_attributes.Get(h);
+        if (attr && attr->target.Valid()) {
+            UnlinkTarget(h.Index(), attr->target);
+        }
+        EraseUuid(id);
+        RetireEntityComponents(h);
+        (void)m_attributes.Remove(h);
+        m_ids.Data()[h.Index()] = {};
+        m_entities.RevertCreate(h);
+    }
+    m_entities.RestoreHighWaterMark(mark.highWater);
+    while (m_tree.m_dirtyRoots.Size() > mark.dirtyRootsSize) {
+        m_tree.m_dirtyRoots.PopBack();
+    }
+    m_tree.m_dirtyRootsFull = mark.dirtyRootsFull;
+    m_tree.m_anyDirty = mark.anyDirty;
+}
+Result<SpatialQueryResult> SceneWorld::QueryEntitiesInRect(const Rect2& rect, Span<EntityHandle> outHandles,
+                                                           const SpatialQueryFilter& filter) const noexcept {
+    if (m_committing) {
+        return scene::Fail(ErrorCode::InvalidState, "spatial query during commit");
+    }
+    if (!rect.IsFinite() || rect.size.x < 0.0f || rect.size.y < 0.0f) {
+        return scene::Fail(ErrorCode::InvalidArgument, "invalid query rect");
+    }
+    SpatialQueryResult summary{};
+    if (filter.layerMask == 0u || m_entities.AliveCount() == 0u) {
+        return summary;
+    }
+    const double rectMinX = static_cast<double>(rect.position.x);
+    const double rectMinY = static_cast<double>(rect.position.y);
+    const double rectMaxX = rectMinX + static_cast<double>(rect.size.x);
+    const double rectMaxY = rectMinY + static_cast<double>(rect.size.y);
+    const bool useBounds = filter.boundsMode != SpatialBoundsMode::PositionOnly;
+    const uint32_t outCap =
+        outHandles.Size() > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(outHandles.Size());
+    const uint32_t high = m_entities.HighWaterMark();
+    bool heapBuilt = false;
+    for (uint32_t i = 0u; i < high; ++i) {
+        const EntityHandle h = m_entities.At(i);
+        if (!h.IsValid() || !PassesSpatialFilter(*this, h, filter)) {
+            continue;
+        }
+        const HierarchyComponent* node = m_tree.Get(h);
+        if (!node) {
+            continue;
+        }
+        Transform2D worldMatrix{};
+        if (!ResolveEntityWorldMatrix(m_tree, *node, worldMatrix)) {
+            return scene::Fail(ErrorCode::Overflow, "world matrix", i);
+        }
+        WorldAabb2D box{};
+        if (!ComputeEntityWorldAabb(*this, h, worldMatrix, useBounds, box)) {
+            return scene::Fail(ErrorCode::Overflow, "world bounds", i);
+        }
+        if (box.minX > rectMaxX || box.maxX < rectMinX || box.minY > rectMaxY || box.maxY < rectMinY) {
+            continue;
+        }
+        if (filter.predicate != nullptr && !filter.predicate(*this, h, filter.predicateUserData)) {
+            continue;
+        }
+        CollectCanonicalBounded(*this, h, outHandles, outCap, summary.written, summary.totalMatched, heapBuilt);
+    }
+    SortEntityHandlesAscending(*this, outHandles.Data(), summary.written, heapBuilt);
+    summary.truncated = summary.totalMatched > outCap;
+    return summary;
+}
+Result<SpatialQueryResult> SceneWorld::QueryEntitiesInRadius(Vec2 center, float radius, Span<EntityHandle> outHandles,
+                                                             const SpatialQueryFilter& filter) const noexcept {
+    if (m_committing) {
+        return scene::Fail(ErrorCode::InvalidState, "spatial query during commit");
+    }
+    if (!center.IsFinite() || !IsFiniteFloat(radius) || radius < 0.0f) {
+        return scene::Fail(ErrorCode::InvalidArgument, "invalid query radius or center");
+    }
+    SpatialQueryResult summary{};
+    if (filter.layerMask == 0u || m_entities.AliveCount() == 0u) {
+        return summary;
+    }
+    const double cx = static_cast<double>(center.x);
+    const double cy = static_cast<double>(center.y);
+    const double radiusD = static_cast<double>(radius);
+    const double radiusSq = radiusD * radiusD;
+    const bool useBounds = filter.boundsMode != SpatialBoundsMode::PositionOnly;
+    const uint32_t outCap =
+        outHandles.Size() > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(outHandles.Size());
+    const uint32_t high = m_entities.HighWaterMark();
+    bool heapBuilt = false;
+    for (uint32_t i = 0u; i < high; ++i) {
+        const EntityHandle h = m_entities.At(i);
+        if (!h.IsValid() || !PassesSpatialFilter(*this, h, filter)) {
+            continue;
+        }
+        const HierarchyComponent* node = m_tree.Get(h);
+        if (!node) {
+            continue;
+        }
+        Transform2D worldMatrix{};
+        if (!ResolveEntityWorldMatrix(m_tree, *node, worldMatrix)) {
+            return scene::Fail(ErrorCode::Overflow, "world matrix", i);
+        }
+        WorldAabb2D box{};
+        if (!ComputeEntityWorldAabb(*this, h, worldMatrix, useBounds, box)) {
+            return scene::Fail(ErrorCode::Overflow, "world bounds", i);
+        }
+        const double distSq = PointToAabbDistanceSquared(cx, cy, box);
+        if (!(distSq <= radiusSq)) {
+            continue;
+        }
+        if (filter.predicate != nullptr && !filter.predicate(*this, h, filter.predicateUserData)) {
+            continue;
+        }
+        CollectCanonicalBounded(*this, h, outHandles, outCap, summary.written, summary.totalMatched, heapBuilt);
+    }
+    SortEntityHandlesAscending(*this, outHandles.Data(), summary.written, heapBuilt);
+    summary.truncated = summary.totalMatched > outCap;
+    return summary;
+}
+namespace {
+[[nodiscard]] Result<Optional<NearestEntityMatch>>
+FindNearestEntityImpl(const SceneWorld& world, bool committing, Vec2 origin, bool hasMaxRadius, float maxRadius,
+                      const SpatialQueryFilter& filter) noexcept {
+    if (committing) {
+        return scene::Fail(ErrorCode::InvalidState, "spatial query during commit");
+    }
+    if (!origin.IsFinite()) {
+        return scene::Fail(ErrorCode::InvalidArgument, "non-finite query origin");
+    }
+    if (hasMaxRadius && (!IsFiniteFloat(maxRadius) || maxRadius < 0.0f)) {
+        return scene::Fail(ErrorCode::InvalidArgument, "invalid maxRadius");
+    }
+    if (filter.layerMask == 0u || world.Entities().AliveCount() == 0u) {
+        return Optional<NearestEntityMatch>{};
+    }
+    const double ox = static_cast<double>(origin.x);
+    const double oy = static_cast<double>(origin.y);
+    const double maxRadiusSq = hasMaxRadius ? (static_cast<double>(maxRadius) * static_cast<double>(maxRadius)) : 0.0;
+    const bool useBounds = filter.boundsMode == SpatialBoundsMode::EntityBounds;
+    const uint32_t high = world.Entities().HighWaterMark();
+    bool hasBest = false;
+    double bestDistSq = 0.0;
+    NearestEntityMatch best{};
+    for (uint32_t i = 0u; i < high; ++i) {
+        const EntityHandle h = world.Entities().At(i);
+        if (!h.IsValid() || !PassesSpatialFilter(world, h, filter)) {
+            continue;
+        }
+        const HierarchyComponent* node = world.Tree().Get(h);
+        if (!node) {
+            continue;
+        }
+        Transform2D worldMatrix{};
+        if (!ResolveEntityWorldMatrix(world.Tree(), *node, worldMatrix)) {
+            return scene::Fail(ErrorCode::Overflow, "world matrix", i);
+        }
+        double distSq = 0.0;
+        if (useBounds) {
+            WorldAabb2D box{};
+            if (!ComputeEntityWorldAabb(world, h, worldMatrix, true, box)) {
+                return scene::Fail(ErrorCode::Overflow, "world bounds", i);
+            }
+            distSq = PointToAabbDistanceSquared(ox, oy, box);
+        } else {
+            const double dx = static_cast<double>(worldMatrix.m02) - ox;
+            const double dy = static_cast<double>(worldMatrix.m12) - oy;
+            distSq = dx * dx + dy * dy;
+        }
+        if (hasMaxRadius && !(distSq <= maxRadiusSq)) {
+            continue;
+        }
+        const EntityUUID id = world.Id(h);
+        if (hasBest) {
+            if (distSq > bestDistSq) {
+                continue;
+            }
+            if (distSq == bestDistSq && !IsCanonicalEntityBefore(id, h, best.id, best.handle)) {
+                continue;
+            }
+        }
+        if (filter.predicate != nullptr && !filter.predicate(world, h, filter.predicateUserData)) {
+            continue;
+        }
+        hasBest = true;
+        bestDistSq = distSq;
+        best.handle = h;
+        best.id = id;
+        best.worldPosition = Vec2(worldMatrix.m02, worldMatrix.m12);
+        const double maxFloat = static_cast<double>(std::numeric_limits<float>::max());
+        best.distanceSquared = distSq > maxFloat ? std::numeric_limits<float>::max() : static_cast<float>(distSq);
+    }
+    if (!hasBest) {
+        return Optional<NearestEntityMatch>{};
+    }
+    return Optional<NearestEntityMatch>(best);
+}
+} // namespace
+Result<Optional<NearestEntityMatch>> SceneWorld::FindNearestEntity(Vec2 origin,
+                                                                   const SpatialQueryFilter& filter) const noexcept {
+    return FindNearestEntityImpl(*this, m_committing, origin, false, 0.0f, filter);
+}
+Result<Optional<NearestEntityMatch>> SceneWorld::FindNearestEntity(Vec2 origin, float maxRadius,
+                                                                   const SpatialQueryFilter& filter) const noexcept {
+    return FindNearestEntityImpl(*this, m_committing, origin, true, maxRadius, filter);
 }
 } // namespace nova

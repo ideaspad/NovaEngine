@@ -141,6 +141,22 @@ void EntityRegistry::ClearPendingDestroy(EntityHandle h) noexcept {
         AtSlot(h.Index()).pending = false;
     }
 }
+void EntityRegistry::RevertCreate(EntityHandle h) noexcept {
+    if (!IsAlive(h) || Pending(h)) {
+        return;
+    }
+    const uint32_t idx = h.Index();
+    Slot& slot = AtSlot(idx);
+    slot.tag = 0;
+    --m_alive;
+    const uint32_t wordIdx = idx / 64u;
+    const uint32_t bit = idx % 64u;
+    const uint32_t grp = wordIdx / 64u;
+    const uint32_t wInGrp = wordIdx % 64u;
+    LeafWord(wordIdx) |= (UINT64_C(1) << bit);
+    m_availSummary[grp] |= (UINT64_C(1) << wInGrp);
+    m_availRoot |= (UINT64_C(1) << grp);
+}
 Result<void> EntityRegistry::CommitDestroyImmediate(EntityHandle h) {
     if (!Pending(h)) {
         return scene::Fail(ErrorCode::InvalidHandle, "commit destroy");

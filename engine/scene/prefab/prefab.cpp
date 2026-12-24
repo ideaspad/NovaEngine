@@ -724,41 +724,6 @@ struct ExpandFrame {
     return node.externalTarget;
 }
 
-void RollbackSpawned(SceneWorld& world, Span<const EntityHandle> spawned) noexcept {
-    if (spawned.IsEmpty()) {
-        return;
-    }
-    Callback<void(EntityUUID)> savedOnDestroy = std::move(world.onDestroy);
-    world.onDestroy = {};
-    const WorldKey key = world.Key();
-    size_t idx = spawned.Size();
-    while (idx > 0u) {
-        uint32_t queued = 0u;
-        while (idx > 0u) {
-            const EntityHandle h = spawned[idx - 1u];
-            if (!world.Entities().IsAlive(h) || world.Entities().Pending(h)) {
-                --idx;
-                continue;
-            }
-            Result<void> res = world.Destroy({key, h});
-            if (!res) {
-                if (res.Code() == ErrorCode::OutOfCapacity && queued > 0u) {
-                    break;
-                }
-                --idx;
-                continue;
-            }
-            ++queued;
-            --idx;
-        }
-        if (queued > 0u) {
-            (void)world.Commit();
-        }
-    }
-    (void)world.Refresh();
-    world.onDestroy = std::move(savedOnDestroy);
-}
-
 [[nodiscard]] Result<void> CommitStagedBatchToWorld(SceneWorld& world, Array<StagedNode>& nodes,
                                                     EntityHandle externalParent, Array<EntityHandle>& spawnedLog,
                                                     PrefabReport* report) noexcept {
@@ -804,6 +769,18 @@ void RollbackSpawned(SceneWorld& world, Span<const EntityHandle> spawned) noexce
 }
 
 } // namespace
+
+struct PrefabWorldTransaction {
+    [[nodiscard]] static uint32_t AttributesAvailable(const SceneWorld& world) noexcept {
+        return world.AttributesAvailableCount();
+    }
+    [[nodiscard]] static SpawnRollbackMark Begin(const SceneWorld& world) noexcept {
+        return world.BeginSpawnTransaction();
+    }
+    static void Revert(SceneWorld& world, Span<const EntityHandle> spawned, const SpawnRollbackMark& mark) noexcept {
+        world.RevertSpawnedEntities(spawned, mark);
+    }
+};
 
 struct PrefabInstanceBuilder {
     static void PopulateNoAlloc(PrefabInstance& instance, const SceneWorld& world, uint64_t prefabId,
@@ -1583,9 +1560,11 @@ Result<PrefabInstance> InstantiatePrefab(SceneWorld& world, const PrefabLibrary&
     }
     const uint32_t enabledCount = finalized.Value();
 
-    // 2. Pre-check world capacity and UUID uniqueness before mutating SceneWorld.
-    const uint32_t freeUpperBound = world.Entities().Capacity() - world.Entities().AliveCount();
-    if (enabledCount > freeUpperBound) {
+    // 2. Pre-check world capacity (accounting for retired slots and attributes pool) and UUID uniqueness before mutating SceneWorld.
+    const uint32_t availableEntities = world.Entities().AvailableCount();
+    const uint32_t availableAttributes = PrefabWorldTransaction::AttributesAvailable(world);
+    const uint32_t availableSlots = availableEntities < availableAttributes ? availableEntities : availableAttributes;
+    if (enabledCount > availableSlots) {
         RecordConflict(outReport, PrefabConflictReason::CapacityExceeded, ErrorCode::OutOfCapacity, UINT32_MAX,
                        prefabId, 0u, 0u, PrefabValueType::None, PrefabValueType::None, {}, "world entity capacity");
         return Fail(ErrorCode::OutOfCapacity, "world capacity");
@@ -1613,11 +1592,12 @@ Result<PrefabInstance> InstantiatePrefab(SceneWorld& world, const PrefabLibrary&
         return Fail(ErrorCode::OutOfMemory, "prefab instance");
     }
 
-    // 4. Commit to SceneWorld with full atomic rollback on any mid-spawn / hierarchy / refresh failure.
+    // 4. Commit to SceneWorld with exact atomic rollback (no mutated generations or leaked slots).
+    const SpawnRollbackMark rollbackMark = PrefabWorldTransaction::Begin(world);
     Result<void> committed = CommitStagedBatchToWorld(world, staged, options.parentHandle, spawnedLog, outReport);
     if (!committed) {
         const uint32_t rolled = static_cast<uint32_t>(spawnedLog.Size());
-        RollbackSpawned(world, spawnedLog.AsSpan());
+        PrefabWorldTransaction::Revert(world, spawnedLog.AsSpan(), rollbackMark);
         if (outReport) {
             outReport->rolledBack = true;
             outReport->rolledBackEntities = rolled;
@@ -1629,7 +1609,7 @@ Result<PrefabInstance> InstantiatePrefab(SceneWorld& world, const PrefabLibrary&
         const uint32_t rolled = static_cast<uint32_t>(spawnedLog.Size());
         RecordConflict(outReport, PrefabConflictReason::TransformOverflow, refreshed.Code(), UINT32_MAX, prefabId, 0u,
                        0u, PrefabValueType::None, PrefabValueType::None, {}, refreshed.GetError().message);
-        RollbackSpawned(world, spawnedLog.AsSpan());
+        PrefabWorldTransaction::Revert(world, spawnedLog.AsSpan(), rollbackMark);
         if (outReport) {
             outReport->rolledBack = true;
             outReport->rolledBackEntities = rolled;
@@ -1641,6 +1621,208 @@ Result<PrefabInstance> InstantiatePrefab(SceneWorld& world, const PrefabLibrary&
     PrefabInstanceBuilder::PopulateNoAlloc(result, world, prefabId, options.instanceId, world.Key(), enabledCount,
                                            options.parentHandle, externalParentUuid, staged);
     return result;
+}
+
+Result<Array<PrefabInstance>> SpawnPrefabBatch(SceneWorld& world, const PrefabLibrary& library,
+                                               Span<const PrefabBatchSpawnItem> items,
+                                               PrefabReport* outReport) noexcept {
+    if (outReport) {
+        outReport->Clear();
+    }
+    const AllocatorContext alloc = world.Allocator();
+    if (!world.CanReplace() || !world.Pending().IsEmpty() || !world.Entities().Capacity()) {
+        RecordConflict(outReport, PrefabConflictReason::WorldStateInvalid, ErrorCode::InvalidState, UINT32_MAX, 0u, 0u,
+                       0u, PrefabValueType::None, PrefabValueType::None, {}, "world not at structural boundary");
+        return Fail(ErrorCode::InvalidState, "world not at structural boundary");
+    }
+    if (items.IsEmpty()) {
+        return Array<PrefabInstance>(alloc);
+    }
+
+    struct StagedBatchEntry {
+        uint64_t prefabId = 0u;
+        uint64_t instanceId = 0u;
+        EntityHandle parentHandle{};
+        uint32_t enabledCount = 0u;
+        Array<StagedNode> nodes;
+        explicit StagedBatchEntry(AllocatorContext a) noexcept : nodes(a) {}
+        StagedBatchEntry(StagedBatchEntry&&) noexcept = default;
+        StagedBatchEntry& operator=(StagedBatchEntry&&) noexcept = default;
+        StagedBatchEntry(const StagedBatchEntry&) = delete;
+        StagedBatchEntry& operator=(const StagedBatchEntry&) = delete;
+    };
+
+    const size_t itemCount = items.Size();
+    Array<StagedBatchEntry> stagedItems(alloc);
+    if (!stagedItems.Reserve(itemCount)) {
+        RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, 0u, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, {}, "prefab batch staging");
+        return Fail(ErrorCode::OutOfMemory, "prefab batch staging");
+    }
+
+    const uint32_t availableEntities = world.Entities().AvailableCount();
+    const uint32_t availableAttributes = PrefabWorldTransaction::AttributesAvailable(world);
+    const uint32_t availableSlots = availableEntities < availableAttributes ? availableEntities : availableAttributes;
+    uint32_t totalEnabled = 0u;
+
+    // 1. Validate, expand, apply overrides, and pre-check capacity for EVERY batch item before touching SceneWorld.
+    for (size_t idx = 0u; idx < itemCount; ++idx) {
+        const PrefabBatchSpawnItem& item = items[idx];
+        const uint32_t itemPos = static_cast<uint32_t>(idx);
+        if (item.prefabId == 0u) {
+            RecordConflict(outReport, PrefabConflictReason::InvalidAsset, ErrorCode::InvalidArgument, itemPos, 0u, 0u,
+                           0u, PrefabValueType::None, PrefabValueType::None, {}, "batch prefabId must be non-zero");
+            return Fail(ErrorCode::InvalidArgument, "batch prefabId", itemPos);
+        }
+        if (item.instanceId == 0u) {
+            RecordConflict(outReport, PrefabConflictReason::InvalidValue, ErrorCode::InvalidArgument, itemPos,
+                           item.prefabId, 0u, 0u, PrefabValueType::None, PrefabValueType::None, {},
+                           "batch instanceId must be non-zero");
+            return Fail(ErrorCode::InvalidArgument, "batch instanceId", itemPos);
+        }
+        if (item.parentHandle.IsValid() && !world.Entities().IsAlive(item.parentHandle)) {
+            RecordConflict(outReport, PrefabConflictReason::InvalidValue, ErrorCode::InvalidHandle, itemPos,
+                           item.prefabId, 0u, 0u, PrefabValueType::None, PrefabValueType::None, {},
+                           "invalid batch parentHandle");
+            return Fail(ErrorCode::InvalidHandle, "batch parentHandle", itemPos);
+        }
+
+        StagedBatchEntry entry(alloc);
+        entry.prefabId = item.prefabId;
+        entry.instanceId = item.instanceId;
+        entry.parentHandle = item.parentHandle;
+
+        Result<void> expanded = ExpandPrefabIterative(library, item.prefabId, entry.nodes, outReport, alloc);
+        if (!expanded) {
+            return expanded.GetError();
+        }
+        if (!item.overrides.IsEmpty()) {
+            Result<void> applied = ApplyOverridesToRange(entry.nodes, 0u, entry.nodes.Size(), {}, item.overrides,
+                                                         item.prefabId, outReport, alloc);
+            if (!applied) {
+                return applied.GetError();
+            }
+        }
+        Result<uint32_t> finalized = FinalizeStagedNodes(entry.nodes, item.prefabId, item.instanceId, item.uuidSalt,
+                                                         item.rootTransform, outReport);
+        if (!finalized) {
+            return finalized.GetError();
+        }
+        entry.enabledCount = finalized.Value();
+        if (entry.enabledCount > availableSlots || totalEnabled > availableSlots - entry.enabledCount) {
+            RecordConflict(outReport, PrefabConflictReason::CapacityExceeded, ErrorCode::OutOfCapacity, itemPos,
+                           item.prefabId, 0u, 0u, PrefabValueType::None, PrefabValueType::None, {},
+                           "world entity capacity exceeded by prefab batch");
+            return Fail(ErrorCode::OutOfCapacity, "prefab batch capacity", itemPos);
+        }
+        totalEnabled += entry.enabledCount;
+        (void)stagedItems.TryPushBack(std::move(entry));
+    }
+
+    // 2. Verify UUID uniqueness against both live SceneWorld entities and across all staged batch items.
+    if (totalEnabled > 0u) {
+        uint32_t bucketCount = 8u;
+        const uint32_t targetBuckets = totalEnabled * 2u;
+        while (bucketCount < targetBuckets) {
+            bucketCount <<= 1u;
+        }
+        constexpr uint32_t kEmptyBucket = UINT32_MAX;
+        Array<uint32_t> seenBuckets(alloc);
+        Array<EntityUUID> seenUuids(alloc);
+        if (!PrepareColumn(seenBuckets, bucketCount, kEmptyBucket) || !seenUuids.Reserve(totalEnabled)) {
+            RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, 0u, 0u, 0u,
+                           PrefabValueType::None, PrefabValueType::None, {}, "prefab batch uuid index");
+            return Fail(ErrorCode::OutOfMemory, "prefab batch uuid index");
+        }
+        const uint32_t mask = bucketCount - 1u;
+        for (size_t idx = 0u; idx < itemCount; ++idx) {
+            const StagedBatchEntry& entry = stagedItems.Data()[idx];
+            const uint32_t itemPos = static_cast<uint32_t>(idx);
+            for (size_t n = 0u; n < entry.nodes.Size(); ++n) {
+                const StagedNode& node = entry.nodes.Data()[n];
+                if (!node.effectiveEnabled) {
+                    continue;
+                }
+                if (world.Resolve(node.assignedUuid).IsValid()) {
+                    RecordConflict(outReport, PrefabConflictReason::DuplicateUuid, ErrorCode::DuplicateKey, itemPos,
+                                   node.sourcePrefabId, node.localNodeId, 0u, PrefabValueType::None,
+                                   PrefabValueType::None, node.path.View(), "instance uuid already exists in world");
+                    return Fail(ErrorCode::DuplicateKey, "duplicate instance uuid", itemPos);
+                }
+                uint32_t bucket = static_cast<uint32_t>(HashKey(node.assignedUuid)) & mask;
+                while (seenBuckets.Data()[bucket] != kEmptyBucket) {
+                    const uint32_t existing = seenBuckets.Data()[bucket];
+                    if (seenUuids.Data()[existing] == node.assignedUuid) {
+                        RecordConflict(outReport, PrefabConflictReason::DuplicateUuid, ErrorCode::DuplicateKey, itemPos,
+                                       node.sourcePrefabId, node.localNodeId, 0u, PrefabValueType::None,
+                                       PrefabValueType::None, node.path.View(), "duplicate instance uuid within batch");
+                        return Fail(ErrorCode::DuplicateKey, "duplicate batch uuid", itemPos);
+                    }
+                    bucket = (bucket + 1u) & mask;
+                }
+                const uint32_t seenIdx = static_cast<uint32_t>(seenUuids.Size());
+                (void)seenUuids.TryPushBack(node.assignedUuid);
+                seenBuckets.Data()[bucket] = seenIdx;
+            }
+        }
+    }
+
+    // 3. Pre-reserve ALL output PrefabInstances and rollback tracking BEFORE mutating SceneWorld.
+    Array<PrefabInstance> results(alloc);
+    Array<EntityHandle> spawnedLog(alloc);
+    if (!results.Reserve(itemCount) || (totalEnabled > 0u && !spawnedLog.Reserve(totalEnabled))) {
+        RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory, UINT32_MAX, 0u, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, {}, "prefab batch output reserve");
+        return Fail(ErrorCode::OutOfMemory, "prefab batch output");
+    }
+    for (size_t idx = 0u; idx < itemCount; ++idx) {
+        PrefabInstance inst(alloc);
+        if (!stagedItems.Data()[idx].nodes.IsEmpty() && !inst.m_nodes.Reserve(stagedItems.Data()[idx].nodes.Size())) {
+            RecordConflict(outReport, PrefabConflictReason::OutOfMemory, ErrorCode::OutOfMemory,
+                           static_cast<uint32_t>(idx), stagedItems.Data()[idx].prefabId, 0u, 0u, PrefabValueType::None,
+                           PrefabValueType::None, {}, "prefab batch instance reserve");
+            return Fail(ErrorCode::OutOfMemory, "prefab batch instance");
+        }
+        (void)results.TryPushBack(std::move(inst));
+    }
+
+    // 4. Transactional commit: any spawn/hierarchy/Refresh() error rolls back to exact prior world state.
+    const SpawnRollbackMark rollbackMark = PrefabWorldTransaction::Begin(world);
+    for (size_t idx = 0u; idx < itemCount; ++idx) {
+        StagedBatchEntry& entry = stagedItems.Data()[idx];
+        Result<void> committed =
+            CommitStagedBatchToWorld(world, entry.nodes, entry.parentHandle, spawnedLog, outReport);
+        if (!committed) {
+            const uint32_t rolled = static_cast<uint32_t>(spawnedLog.Size());
+            PrefabWorldTransaction::Revert(world, spawnedLog.AsSpan(), rollbackMark);
+            if (outReport) {
+                outReport->rolledBack = true;
+                outReport->rolledBackEntities = rolled;
+            }
+            return committed.GetError();
+        }
+    }
+    Result<unsigned> refreshed = world.Refresh();
+    if (!refreshed) {
+        const uint32_t rolled = static_cast<uint32_t>(spawnedLog.Size());
+        RecordConflict(outReport, PrefabConflictReason::TransformOverflow, refreshed.Code(), UINT32_MAX, 0u, 0u, 0u,
+                       PrefabValueType::None, PrefabValueType::None, {}, refreshed.GetError().message);
+        PrefabWorldTransaction::Revert(world, spawnedLog.AsSpan(), rollbackMark);
+        if (outReport) {
+            outReport->rolledBack = true;
+            outReport->rolledBackEntities = rolled;
+        }
+        return refreshed.GetError();
+    }
+
+    for (size_t idx = 0u; idx < itemCount; ++idx) {
+        StagedBatchEntry& entry = stagedItems.Data()[idx];
+        const EntityUUID externalParentUuid = entry.parentHandle.IsValid() ? world.Id(entry.parentHandle) : EntityUUID{};
+        PrefabInstanceBuilder::PopulateNoAlloc(results.Data()[idx], world, entry.prefabId, entry.instanceId,
+                                               world.Key(), entry.enabledCount, entry.parentHandle, externalParentUuid,
+                                               entry.nodes);
+    }
+    return results;
 }
 
 Result<void> UnloadSceneWorld(SceneWorld& world) noexcept {
@@ -1807,8 +1989,8 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
             return finalized.GetError();
         }
         staged.enabledCount = finalized.Value();
-        if (staged.enabledCount > world.Entities().Capacity() ||
-            totalEnabled > world.Entities().Capacity() - staged.enabledCount) {
+        const uint32_t postUnloadCap = world.Entities().Capacity() - world.Entities().RetiredCount();
+        if (staged.enabledCount > postUnloadCap || totalEnabled > postUnloadCap - staged.enabledCount) {
             RecordConflict(outReport, PrefabConflictReason::CapacityExceeded, ErrorCode::OutOfCapacity,
                            static_cast<uint32_t>(e), entry.prefabId, 0u, 0u, PrefabValueType::None,
                            PrefabValueType::None, {}, "next scene exceeds world capacity");
@@ -1859,12 +2041,13 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
     }
 
     // 4. Commit all staged entries of nextScene into world; roll back cleanly on any failure.
+    const SpawnRollbackMark switchRollbackMark = PrefabWorldTransaction::Begin(world);
     for (size_t e = 0; e < entryCount; ++e) {
         Result<void> committed =
             CommitStagedBatchToWorld(world, stagedEntries.Data()[e].nodes, {}, allSpawned, outReport);
         if (!committed) {
             const uint32_t rolled = static_cast<uint32_t>(allSpawned.Size());
-            RollbackSpawned(world, allSpawned.AsSpan());
+            PrefabWorldTransaction::Revert(world, allSpawned.AsSpan(), switchRollbackMark);
             if (outReport) {
                 outReport->rolledBack = true;
                 outReport->rolledBackEntities = rolled;
@@ -1878,7 +2061,7 @@ Result<SceneInstance> SwitchScene(SceneWorld& world, const PrefabLibrary& librar
         RecordConflict(outReport, PrefabConflictReason::TransformOverflow, refreshed.Code(), UINT32_MAX, 0u, 0u, 0u,
                        PrefabValueType::None, PrefabValueType::None, nextScene.name.View(),
                        refreshed.GetError().message);
-        RollbackSpawned(world, allSpawned.AsSpan());
+        PrefabWorldTransaction::Revert(world, allSpawned.AsSpan(), switchRollbackMark);
         if (outReport) {
             outReport->rolledBack = true;
             outReport->rolledBackEntities = rolled;

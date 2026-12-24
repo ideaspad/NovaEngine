@@ -2919,6 +2919,507 @@ bool WorldManagerMultiTicketSlots(HeapAllocator& heap) {
     }
     return true;
 }
+
+bool SpatialQueryRectAndBounds(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xC06901ULL);
+    const auto wkRes = manager.Create(64u);
+    CHECK(wkRes);
+    const WorldKey wk = wkRes.Value();
+    SceneWorld& world = *manager.Find(wk);
+    CHECK(world.Reserve2DComponents().IsOk());
+
+    StringInternTable intern(alloc);
+    StringName tagEnemy{};
+    StringName tagPickup{};
+    CHECK(intern.TryIntern("enemy", tagEnemy) && intern.TryIntern("pickup", tagPickup));
+
+    // Create a slot hole first so slot indices are scrambled relative to canonical EntityUUID order.
+    const EntityHandle temp0 = world.Spawn({0x9000ULL, 999u}).Value();
+    const EntityHandle temp1 = world.Spawn({0x9000ULL, 998u}).Value();
+    CHECK(world.Destroy({wk, temp0}).IsOk() && world.Commit().IsOk());
+    (void)temp1;
+
+    // Spawn entities in REVERSE UUID order so slot order != canonical EntityUUID order.
+    const EntityUUID u8{0x10ULL, 80u};
+    const EntityUUID u7{0x10ULL, 70u};
+    const EntityUUID u6{0x10ULL, 60u};
+    const EntityUUID u5{0x10ULL, 50u};
+    const EntityUUID u4{0x10ULL, 40u};
+    const EntityUUID u3{0x10ULL, 30u};
+    const EntityUUID u2{0x10ULL, 20u};
+    const EntityUUID u1{0x10ULL, 10u};
+
+    // u8: point entity at (5, 5), default layer 1, no MetaComponent.
+    const EntityHandle h8 = world.Spawn(u8, {8}, Transform2D::Translation({5.0f, 5.0f})).Value();
+    // u7: parent at (10, 0), u6: child at local (0, 5) -> world (10, 5), on right boundary of [0, 10]x[0, 10].
+    const EntityHandle h7 = world.Spawn(u7, {7}, Transform2D::Translation({10.0f, 0.0f})).Value();
+    const EntityHandle h6 = world.Spawn(u6, {6}, Transform2D::Translation({0.0f, 5.0f})).Value();
+    CHECK(world.SetParent(h6, h7).IsOk());
+    // u5: center outside [0, 10]x[0, 10] at (14, 5), but EntityPropsComponent width=10 -> x in [9, 19], overlaps!
+    const EntityHandle h5 = world.Spawn(u5, {5}, Transform2D::Translation({14.0f, 5.0f})).Value();
+    EntityPropsComponent props5{};
+    props5.width = 10.0f;
+    props5.height = 4.0f;
+    CHECK(world.SetEntityProps(h5, props5).IsOk());
+    // u4: Sprite2DComponent size=(20, 10), pivot=(0, 0), rotated 90 deg around (12, 0) -> world AABB [2, 12]x[0, 20]!
+    const EntityHandle h4 =
+        world.Spawn(u4, {4}, Transform2D(0.0f, -1.0f, 12.0f, 1.0f, 0.0f, 0.0f)).Value();
+    Sprite2DComponent sprite4{};
+    sprite4.size = {20.0f, 10.0f};
+    sprite4.pivot = {0.0f, 0.0f};
+    CHECK(world.SetSprite2D(h4, sprite4).IsOk());
+    // u3: at (2, 2), layer 1<<2, flags 0xA, tag "enemy", active=true.
+    const EntityHandle h3 = world.Spawn(u3, {3}, Transform2D::Translation({2.0f, 2.0f})).Value();
+    MetaComponent meta3{};
+    meta3.layerMask = 1u << 2u;
+    meta3.flags = 0xAu;
+    meta3.tag = tagEnemy;
+    meta3.active = true;
+    CHECK(world.SetMeta(h3, meta3).IsOk());
+    // u2: at (3, 3), layer 1<<2, flags 0x4, tag "pickup", active=false (inactive!).
+    const EntityHandle h2 = world.Spawn(u2, {2}, Transform2D::Translation({3.0f, 3.0f})).Value();
+    MetaComponent meta2{};
+    meta2.layerMask = 1u << 2u;
+    meta2.flags = 0x4u;
+    meta2.tag = tagPickup;
+    meta2.active = false;
+    CHECK(world.SetMeta(h2, meta2).IsOk());
+    // u1: far away at (100, 100), layer 1<<2, tag "enemy".
+    const EntityHandle h1 = world.Spawn(u1, {1}, Transform2D::Translation({100.0f, 100.0f})).Value();
+    CHECK(world.SetMeta(h1, meta3).IsOk());
+    // Destroy temp1 so it does not sit at (0, 0).
+    CHECK(world.Destroy({wk, temp1}).IsOk() && world.Commit().IsOk());
+    CHECK(world.Refresh().IsOk());
+
+    // Confirm slot order is scrambled (h8 took recycled slot 0 while h3 has a higher slot index).
+    CHECK(h8.Index() < h3.Index() && u3.Before(u8));
+
+    // Hot query loop MUST perform ZERO heap allocations!
+    const uint64_t allocsBeforeQueries = heap.TotalAllocationCount();
+
+    const Rect2 queryRect({0.0f, 0.0f}, {10.0f, 10.0f});
+    EntityHandle outBuf[16]{};
+
+    // 1. Default Auto bounds (activeOnly=true): matches h3, h4, h5, h6, h7, h8 (h2 inactive, h1 outside).
+    //    Results MUST be strictly sorted by canonical EntityUUID: h3 < h4 < h5 < h6 < h7 < h8!
+    auto rAll = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u));
+    CHECK(rAll && rAll.Value().written == 6u && rAll.Value().totalMatched == 6u && !rAll.Value().truncated);
+    const EntityHandle expectedAll[6] = {h3, h4, h5, h6, h7, h8};
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        CHECK(outBuf[i] == expectedAll[i]);
+    }
+
+    // 2. Bounded truncation (capacity = 3): MUST return exact first 3 in canonical EntityUUID order (h3, h4, h5)!
+    EntityHandle smallBuf[3]{};
+    auto rTrunc = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(smallBuf, 3u));
+    CHECK(rTrunc && rTrunc.Value().written == 3u && rTrunc.Value().totalMatched == 6u && rTrunc.Value().truncated);
+    CHECK(smallBuf[0] == h3 && smallBuf[1] == h4 && smallBuf[2] == h5);
+
+    // 3. Capacity = 1 bounded span returns exact canonical minimum (h3)!
+    EntityHandle oneBuf[1]{};
+    auto rOne = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(oneBuf, 1u));
+    CHECK(rOne && rOne.Value().written == 1u && rOne.Value().totalMatched == 6u && rOne.Value().truncated);
+    CHECK(oneBuf[0] == h3);
+
+    // 4. Zero-capacity span counts matches without writing or failing!
+    auto rCountOnly = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>{});
+    CHECK(rCountOnly && rCountOnly.Value().written == 0u && rCountOnly.Value().totalMatched == 6u &&
+          rCountOnly.Value().truncated);
+
+    // 5. PositionOnly excludes h4 (origin at (12,0)) and h5 (origin at (14,5))!
+    SpatialQueryFilter posOnlyFilter{};
+    posOnlyFilter.boundsMode = SpatialBoundsMode::PositionOnly;
+    auto rPos = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u), posOnlyFilter);
+    CHECK(rPos && rPos.Value().written == 4u && rPos.Value().totalMatched == 4u && !rPos.Value().truncated);
+    CHECK(outBuf[0] == h3 && outBuf[1] == h6 && outBuf[2] == h7 && outBuf[3] == h8);
+
+    // 6. Layer/tag/activeOnly/exclude/predicate filtering.
+    SpatialQueryFilter layerFilter{};
+    layerFilter.layerMask = 1u << 2u;
+    layerFilter.activeOnly = false;
+    auto rLayer = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u), layerFilter);
+    CHECK(rLayer && rLayer.Value().written == 2u && outBuf[0] == h2 && outBuf[1] == h3);
+
+    layerFilter.tagMask = 0x8u;
+    auto rTagMask = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u), layerFilter);
+    CHECK(rTagMask && rTagMask.Value().written == 1u && outBuf[0] == h3);
+
+    SpatialQueryFilter reqTagFilter{};
+    reqTagFilter.requiredTag = tagPickup;
+    reqTagFilter.activeOnly = false;
+    auto rReqTag = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u), reqTagFilter);
+    CHECK(rReqTag && rReqTag.Value().written == 1u && outBuf[0] == h2);
+
+    SpatialQueryFilter emptyLayer{};
+    emptyLayer.layerMask = 0u;
+    auto rEmptyLayer = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u), emptyLayer);
+    CHECK(rEmptyLayer && rEmptyLayer.Value().written == 0u && rEmptyLayer.Value().totalMatched == 0u);
+
+    SpatialQueryFilter predFilter{};
+    predFilter.exclude = h3;
+    int32_t minScore = 7;
+    predFilter.predicate = [](const SceneWorld& w, EntityHandle e, void* user) noexcept -> bool {
+        const Attributes* attr = w.Data(e);
+        return attr != nullptr && attr->score >= *static_cast<const int32_t*>(user);
+    };
+    predFilter.predicateUserData = &minScore;
+    auto rPred = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u), predFilter);
+    CHECK(rPred && rPred.Value().written == 2u && outBuf[0] == h7 && outBuf[1] == h8);
+
+    // 7. Dirty unrefreshed transform query computes exact world position without mutating world!
+    CHECK(world.SetLocal(h1, Transform2D::Translation({4.0f, 4.0f})).IsOk());
+    CHECK(world.Tree().Get(h1)->dirty);
+    auto rDirty = world.QueryEntitiesInRect(queryRect, Span<EntityHandle>(outBuf, 16u));
+    CHECK(rDirty && rDirty.Value().written == 7u && outBuf[0] == h1 && outBuf[1] == h3);
+
+    // 8. Zero-size valid point rect matches exact overlapping point/bounds.
+    auto rZeroRect = world.QueryEntitiesInRect(Rect2({5.0f, 5.0f}, {0.0f, 0.0f}), Span<EntityHandle>(outBuf, 16u));
+    CHECK(rZeroRect && rZeroRect.Value().written == 2u && outBuf[0] == h4 && outBuf[1] == h8);
+
+    // 9. Fail-closed invalid rect rejections leave caller buffer untouched!
+    outBuf[0] = h8;
+    CHECK(world.QueryEntitiesInRect(Rect2({NAN, 0.0f}, {10.0f, 10.0f}), Span<EntityHandle>(outBuf, 16u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(world.QueryEntitiesInRect(Rect2({0.0f, 0.0f}, {-1.0f, 10.0f}), Span<EntityHandle>(outBuf, 16u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(world.QueryEntitiesInRect(Rect2({0.0f, 0.0f}, {10.0f, -0.01f}), Span<EntityHandle>(outBuf, 16u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(world.QueryEntitiesInRect(Rect2({0.0f, 0.0f}, {INFINITY, 10.0f}), Span<EntityHandle>(outBuf, 16u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(outBuf[0] == h8);
+
+    CHECK(heap.TotalAllocationCount() == allocsBeforeQueries);
+    return manager.Stop(wk).IsOk();
+}
+
+bool SpatialQueryRadiusAndNearest(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xC06902ULL);
+    const auto wk1Res = manager.Create(32u);
+    const auto wk2Res = manager.Create(32u);
+    CHECK(wk1Res && wk2Res);
+    const WorldKey wk1 = wk1Res.Value();
+    const WorldKey wk2 = wk2Res.Value();
+    SceneWorld& w1 = *manager.Find(wk1);
+    SceneWorld& w2 = *manager.Find(wk2);
+    CHECK(w1.Reserve2DComponents().IsOk() && w2.Reserve2DComponents().IsOk());
+
+    // Four entities at EXACT distance 5.0 (distSq = 25.0) from origin (0, 0), plus one farther entity at (6, 0).
+    const EntityUUID ids[4] = {{0x20ULL, 100u}, {0x20ULL, 200u}, {0x20ULL, 300u}, {0x20ULL, 400u}};
+    const Vec2 pts[4] = {{3.0f, 4.0f}, {-3.0f, 4.0f}, {4.0f, -3.0f}, {-5.0f, 0.0f}};
+
+    // World 1: spawn in DESCENDING UUID order (ids[3] gets slot 0, ids[0] gets slot 3).
+    EntityHandle h1[4]{};
+    for (int i = 3; i >= 0; --i) {
+        h1[i] = w1.Spawn(ids[i], {i}, Transform2D::Translation(pts[i])).Value();
+    }
+    const EntityHandle hFar = w1.Spawn({0x20ULL, 50u}, {99}, Transform2D::Translation({6.0f, 0.0f})).Value();
+    // Attach a 4x4 EntityPropsComponent on hFar -> closest point to origin is (4, 0) (distSq = 16)!
+    EntityPropsComponent farProps{};
+    farProps.width = 4.0f;
+    farProps.height = 4.0f;
+    CHECK(w1.SetEntityProps(hFar, farProps).IsOk());
+    CHECK(w1.Refresh().IsOk());
+
+    // World 2: create dummy slots, destroy selectively to scramble slots & generations, then spawn in order [2, 0, 3, 1].
+    const EntityHandle d0 = w2.Spawn({0xFFULL, 1u}).Value();
+    const EntityHandle d1 = w2.Spawn({0xFFULL, 2u}).Value();
+    const EntityHandle d2 = w2.Spawn({0xFFULL, 3u}).Value();
+    CHECK(w2.Destroy({wk2, d0}).IsOk() && w2.Destroy({wk2, d2}).IsOk() && w2.Commit().IsOk());
+    const uint32_t order[4] = {2u, 0u, 3u, 1u};
+    EntityHandle h2[4]{};
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint32_t idx = order[k];
+        h2[idx] = w2.Spawn(ids[idx], {static_cast<int32_t>(idx)}, Transform2D::Translation(pts[idx])).Value();
+    }
+    CHECK(w2.Destroy({wk2, d1}).IsOk() && w2.Commit().IsOk());
+    CHECK(w2.Refresh().IsOk());
+    CHECK(h1[0].Index() != h2[0].Index());
+
+    const uint64_t allocsBefore = heap.TotalAllocationCount();
+
+    // 1. Radius query: PositionOnly at radius=5.0f matches exact 4 equidistant entities in canonical UUID order!
+    EntityHandle outBuf[8]{};
+    SpatialQueryFilter posOnly{};
+    posOnly.boundsMode = SpatialBoundsMode::PositionOnly;
+    auto r1 = w1.QueryEntitiesInRadius({0.0f, 0.0f}, 5.0f, Span<EntityHandle>(outBuf, 8u), posOnly);
+    CHECK(r1 && r1.Value().written == 4u && r1.Value().totalMatched == 4u && !r1.Value().truncated);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        CHECK(outBuf[i] == h1[i]);
+    }
+    // Bounded truncation to 2 returns exact first 2 canonical UUIDs!
+    auto r1Trunc = w1.QueryEntitiesInRadius({0.0f, 0.0f}, 5.0f, Span<EntityHandle>(outBuf, 2u), posOnly);
+    CHECK(r1Trunc && r1Trunc.Value().written == 2u && r1Trunc.Value().totalMatched == 4u && r1Trunc.Value().truncated);
+    CHECK(outBuf[0] == h1[0] && outBuf[1] == h1[1]);
+
+    // Auto bounds mode includes hFar because its 4x4 AABB reaches x=4 (dist=4 <= 5)!
+    auto rAuto = w1.QueryEntitiesInRadius({0.0f, 0.0f}, 5.0f, Span<EntityHandle>(outBuf, 8u));
+    CHECK(rAuto && rAuto.Value().written == 5u && outBuf[0] == hFar && outBuf[1] == h1[0]);
+
+    // Radius == 0.0f matches only exact coincident point.
+    auto rZero = w1.QueryEntitiesInRadius({3.0f, 4.0f}, 0.0f, Span<EntityHandle>(outBuf, 8u), posOnly);
+    CHECK(rZero && rZero.Value().written == 1u && outBuf[0] == h1[0]);
+
+    // 2. Fail-closed NaN / Inf / negative radius & NaN center rejection (output untouched!).
+    outBuf[0] = hFar;
+    CHECK(w1.QueryEntitiesInRadius({0.0f, 0.0f}, -0.001f, Span<EntityHandle>(outBuf, 8u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(w1.QueryEntitiesInRadius({0.0f, 0.0f}, -100.0f, Span<EntityHandle>(outBuf, 8u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(w1.QueryEntitiesInRadius({0.0f, 0.0f}, NAN, Span<EntityHandle>(outBuf, 8u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(w1.QueryEntitiesInRadius({0.0f, 0.0f}, INFINITY, Span<EntityHandle>(outBuf, 8u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(w1.QueryEntitiesInRadius({0.0f, 0.0f}, -INFINITY, Span<EntityHandle>(outBuf, 8u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(w1.QueryEntitiesInRadius({NAN, 0.0f}, 5.0f, Span<EntityHandle>(outBuf, 8u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(w1.QueryEntitiesInRadius({0.0f, INFINITY}, 5.0f, Span<EntityHandle>(outBuf, 8u)).Code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(outBuf[0] == hFar);
+
+    // 3. FindNearestEntity tie-breaking strictly by canonical EntityUUID across BOTH differently laid-out worlds!
+    auto n1 = w1.FindNearestEntity({0.0f, 0.0f});
+    auto n2 = w2.FindNearestEntity({0.0f, 0.0f});
+    CHECK(n1 && n1.Value().HasValue() && n2 && n2.Value().HasValue());
+    CHECK(n1.Value().Value().id == ids[0] && n1.Value().Value().handle == h1[0]);
+    CHECK(n2.Value().Value().id == ids[0] && n2.Value().Value().handle == h2[0]);
+    CHECK(n1.Value().Value().distanceSquared == 25.0f && n2.Value().Value().distanceSquared == 25.0f);
+
+    // Exclude winner -> BOTH worlds break remaining 3-way tie to exact second canonical UUID ids[1]!
+    SpatialQueryFilter excl1{};
+    excl1.exclude = h1[0];
+    SpatialQueryFilter excl2{};
+    excl2.exclude = h2[0];
+    auto n1b = w1.FindNearestEntity({0.0f, 0.0f}, excl1);
+    auto n2b = w2.FindNearestEntity({0.0f, 0.0f}, excl2);
+    CHECK(n1b && n1b.Value().HasValue() && n1b.Value().Value().id == ids[1]);
+    CHECK(n2b && n2b.Value().HasValue() && n2b.Value().Value().id == ids[1]);
+
+    // EntityBounds mode in FindNearestEntity sees hFar's AABB edge at distance 4 (distSq=16 < 25)!
+    SpatialQueryFilter boundsFilter{};
+    boundsFilter.boundsMode = SpatialBoundsMode::EntityBounds;
+    auto nBounds = w1.FindNearestEntity({0.0f, 0.0f}, boundsFilter);
+    CHECK(nBounds && nBounds.Value().HasValue() && nBounds.Value().Value().handle == hFar &&
+          nBounds.Value().Value().distanceSquared == 16.0f);
+
+    // Radius-bounded FindNearestEntity: radius 4.9f excludes all position-only entities -> empty Optional!
+    auto nEmpty = w1.FindNearestEntity({0.0f, 0.0f}, 4.9f);
+    CHECK(nEmpty && !nEmpty.Value().HasValue());
+    auto nExact = w1.FindNearestEntity({0.0f, 0.0f}, 5.0f);
+    CHECK(nExact && nExact.Value().HasValue() && nExact.Value().Value().id == ids[0]);
+
+    // Fail-closed FindNearestEntity invalid arguments.
+    CHECK(w1.FindNearestEntity({0.0f, 0.0f}, -1.0f).Code() == ErrorCode::InvalidArgument);
+    CHECK(w1.FindNearestEntity({0.0f, 0.0f}, NAN).Code() == ErrorCode::InvalidArgument);
+    CHECK(w1.FindNearestEntity({0.0f, 0.0f}, INFINITY).Code() == ErrorCode::InvalidArgument);
+    CHECK(w1.FindNearestEntity({NAN, 0.0f}).Code() == ErrorCode::InvalidArgument);
+
+    // Zero heap allocations across all radius and nearest queries!
+    CHECK(heap.TotalAllocationCount() == allocsBefore);
+    return manager.Stop(wk1).IsOk() && manager.Stop(wk2).IsOk();
+}
+
+bool PrefabBatchTransactionalSpawnAndRollback(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xC06903ULL);
+    const auto wkRes = manager.Create(16u);
+    CHECK(wkRes);
+    const WorldKey wk = wkRes.Value();
+    SceneWorld& world = *manager.Find(wk);
+
+    uint32_t destroyCount = 0u;
+    world.onDestroy = {[](void* p, EntityUUID) { ++(*static_cast<uint32_t*>(p)); }, &destroyCount};
+
+    scene::PrefabLibrary library(alloc);
+    // Prefab 10: 2-node turret (Root -> Barrel, Root targets Barrel).
+    {
+        scene::PrefabAsset p(alloc, 10ULL, 1u);
+        auto root = MakeNode(alloc, 1u, 0u, "Turret", Transform2D::Translation({1.0f, 2.0f}), 10, 2u);
+        CHECK(root.SetField(1u, scene::PrefabValue::FromInt64(100)));
+        CHECK(p.AddNode(std::move(root)));
+        CHECK(p.AddNode(MakeNode(alloc, 2u, 1u, "Barrel", Transform2D::Translation({3.0f, 0.0f}), 5, 1u)));
+        CHECK(library.Register(std::move(p)));
+    }
+    // Prefab 20: 1-node crate.
+    {
+        scene::PrefabAsset p(alloc, 20ULL, 1u);
+        CHECK(p.AddNode(MakeNode(alloc, 1u, 0u, "Crate", Transform2D::Translation({0.0f, 1.0f}), 1)));
+        CHECK(library.Register(std::move(p)));
+    }
+    // Prefab 30: finite-local 2-node prefab that spawns cleanly then overflows Refresh()!
+    {
+        scene::PrefabAsset p(alloc, 30ULL, 1u);
+        CHECK(p.AddNode(MakeNode(alloc, 1u, 0u, "HugeP", {1e25f, 0.0f, 0.0f, 0.0f, 1e25f, 0.0f}, 1)));
+        CHECK(p.AddNode(MakeNode(alloc, 2u, 1u, "HugeC", {1e25f, 0.0f, 0.0f, 0.0f, 1e25f, 0.0f}, 2)));
+        CHECK(library.Register(std::move(p)));
+    }
+
+    // 1. Empty batch succeeds cleanly with 0 mutations.
+    scene::PrefabReport report(alloc);
+    auto emptyRes = scene::SpawnPrefabBatch(world, library, {}, &report);
+    CHECK(emptyRes && emptyRes.Value().IsEmpty() && world.Entities().AliveCount() == 0u);
+
+    // Pre-populate sentinel parent + child + create a recycled hole at slot 2 (generation == 2).
+    const EntityHandle sentinelP = world.Spawn({0x7000ULL, 1u}, {77}, Transform2D::Translation({10.0f, 20.0f})).Value();
+    const EntityHandle sentinelC = world.Spawn({0x7000ULL, 2u}, {88}, Transform2D::Translation({1.0f, 0.0f})).Value();
+    const EntityHandle tempHole = world.Spawn({0x7000ULL, 3u}, {99}).Value();
+    CHECK(world.SetParent(sentinelC, sentinelP).IsOk());
+    CHECK(world.Destroy({wk, tempHole}).IsOk() && world.Commit().IsOk() && world.Refresh().IsOk());
+    CHECK(destroyCount == 1u);
+    CHECK(world.Entities().AliveCount() == 2u && world.Entities().HighWaterMark() == 3u &&
+          world.Entities().AvailableCount() == 14u);
+
+    const auto canonBeforeFail = scene::Canonical(world, alloc);
+    CHECK(canonBeforeFail);
+
+    // 2. Pre-check failure: capacity exhaustion (16 total - 2 alive = 14 available; request 8 x 2 = 16 entities!).
+    {
+        scene::PrefabBatchSpawnItem overCap[8]{};
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            overCap[i].prefabId = 10ULL;
+            overCap[i].instanceId = 100u + i;
+        }
+        auto failed = scene::SpawnPrefabBatch(world, library, Span<const scene::PrefabBatchSpawnItem>(overCap, 8u),
+                                              &report);
+        CHECK(failed.Code() == ErrorCode::OutOfCapacity);
+        CHECK(!report.rolledBack && report.conflicts.Size() == 1u &&
+              report.conflicts.Data()[0].reason == scene::PrefabConflictReason::CapacityExceeded);
+        CHECK(world.Entities().AliveCount() == 2u && world.Entities().HighWaterMark() == 3u && destroyCount == 1u);
+    }
+
+    // 3. Pre-check failure: duplicate UUID within batch & invalid parent handle -> 0 mutations!
+    {
+        scene::PrefabBatchSpawnItem dupItems[2]{};
+        dupItems[0] = {10ULL, 1ULL, 0u, {}, {}, {}};
+        dupItems[1] = {10ULL, 1ULL, 0u, {}, {}, {}};
+        auto dupFail = scene::SpawnPrefabBatch(world, library, Span<const scene::PrefabBatchSpawnItem>(dupItems, 2u),
+                                               &report);
+        CHECK(dupFail.Code() == ErrorCode::DuplicateKey &&
+              report.conflicts.Data()[0].reason == scene::PrefabConflictReason::DuplicateUuid);
+
+        scene::PrefabBatchSpawnItem deadParent[1]{};
+        deadParent[0] = {20ULL, 1ULL, 0u, tempHole, {}, {}};
+        CHECK(scene::SpawnPrefabBatch(world, library, Span<const scene::PrefabBatchSpawnItem>(deadParent, 1u), &report)
+                  .Code() == ErrorCode::InvalidHandle);
+        CHECK(world.Entities().AliveCount() == 2u && world.Entities().HighWaterMark() == 3u && destroyCount == 1u);
+    }
+
+    // 4. Mid-commit failure (item 0 & item 1 spawn cleanly into slots 2, 3, 4; item 2 spawns into 5, 6 then Refresh() overflows!):
+    //    MUST roll back atomically to EXACT prior entity/generation/free-slot/high-water/hierarchy state!
+    {
+        scene::PrefabBatchSpawnItem midFail[3]{};
+        midFail[0] = {10ULL, 501ULL, 0u, sentinelP, Optional<Transform2D>(Transform2D::Translation({2.0f, 0.0f})), {}};
+        midFail[1] = {20ULL, 502ULL, 0u, {}, {}, {}};
+        midFail[2] = {30ULL, 503ULL, 0u, {}, {}, {}};
+        auto failed =
+            scene::SpawnPrefabBatch(world, library, Span<const scene::PrefabBatchSpawnItem>(midFail, 3u), &report);
+        CHECK(failed.Code() == ErrorCode::Overflow);
+        CHECK(report.rolledBack && report.rolledBackEntities == 5u);
+        // Zero user onDestroy calls, exact prior counts, exact HighWaterMark == 3, exact sentinelP->firstChild == sentinelC!
+        CHECK(destroyCount == 1u);
+        CHECK(world.Entities().AliveCount() == 2u && world.Entities().AvailableCount() == 14u &&
+              world.Entities().RetiredCount() == 0u && world.Entities().HighWaterMark() == 3u);
+        CHECK(world.Tree().Get(sentinelP)->firstChild == sentinelC &&
+              !world.Tree().Get(sentinelC)->nextSibling.IsValid() &&
+              !world.Tree().Get(sentinelC)->prevSibling.IsValid());
+
+        const auto canonAfterFail = scene::Canonical(world, alloc);
+        CHECK(canonAfterFail);
+        auto diff = scene::Compare(canonBeforeFail.Value().AsSpan(), canonAfterFail.Value().AsSpan());
+        CHECK(diff && !diff.Value().HasValue());
+
+        // Verify ZERO mutated generations: spawning a probe takes slot 2 at generation == 2 (NOT 3!),
+        // and a second probe takes slot 3 at generation == 1 (NOT 2!)!
+        const auto p0 = world.Spawn({0x7001ULL, 1u});
+        const auto p1 = world.Spawn({0x7001ULL, 2u});
+        CHECK(p0 && p0.Value().Index() == 2u && p0.Value().Generation() == 2u);
+        CHECK(p1 && p1.Value().Index() == 3u && p1.Value().Generation() == 1u);
+        CHECK(world.Destroy({wk, p0.Value()}).IsOk() && world.Destroy({wk, p1.Value()}).IsOk() &&
+              world.Commit().IsOk() && world.Refresh().IsOk());
+        CHECK(destroyCount == 3u);
+    }
+
+    // 5. Successful heterogeneous batch spawn with per-instance transforms, parent handles, and overrides!
+    {
+        auto ov0 = scene::PrefabOverride::MakeScore(alloc, "Turret", 777);
+        auto ov1 = scene::PrefabOverride::MakeField(alloc, "Turret", 1u, scene::PrefabValue::FromInt64(999));
+        CHECK(ov0 && ov1);
+        Array<scene::PrefabOverride> item0Ovs(alloc);
+        CHECK(item0Ovs.Reserve(2u) && item0Ovs.TryPushBack(std::move(ov0.Value())) &&
+              item0Ovs.TryPushBack(std::move(ov1.Value())));
+
+        scene::PrefabBatchSpawnItem batch[3]{};
+        batch[0] = {10ULL, 1ULL, 42u, sentinelP, Optional<Transform2D>(Transform2D::Translation({5.0f, 0.0f})),
+                    item0Ovs.AsSpan()};
+        batch[1] = {10ULL, 2ULL, 42u, {}, Optional<Transform2D>(Transform2D::Translation({20.0f, 10.0f})), {}};
+        batch[2] = {20ULL, 3ULL, 42u, {}, Optional<Transform2D>(Transform2D::Translation({-3.0f, 4.0f})), {}};
+
+        auto spawned =
+            scene::SpawnPrefabBatch(world, library, Span<const scene::PrefabBatchSpawnItem>(batch, 3u), &report);
+        CHECK(spawned && spawned.Value().Size() == 3u && !report.rolledBack);
+        CHECK(world.Entities().AliveCount() == 2u + 5u);
+
+        const auto& inst0 = spawned.Value().Data()[0];
+        const auto& inst1 = spawned.Value().Data()[1];
+        const auto& inst2 = spawned.Value().Data()[2];
+        CHECK(inst0.SpawnedCount() == 2u && inst1.SpawnedCount() == 2u && inst2.SpawnedCount() == 1u);
+        const auto* t0 = inst0.FindByPath("Turret");
+        const auto* b0 = inst0.FindByPath("Turret/Barrel");
+        CHECK(t0 && b0 && t0->parentHandle == sentinelP && world.Data(t0->handle)->score == 777 &&
+              t0->FindField(1u)->value.intValue == 999);
+        // sentinelP(10,20) + rootTransform(5,0) + local(1,2) = (16,22); barrel +(3,0) = (19,22)!
+        CHECK(world.Tree().Get(t0->handle)->worldMatrix.ApproxEquals(Transform2D::Translation({16.0f, 22.0f})));
+        CHECK(world.Tree().Get(b0->handle)->worldMatrix.ApproxEquals(Transform2D::Translation({19.0f, 22.0f})));
+        CHECK(t0->targetHandle == b0->handle && world.Data(t0->handle)->target == b0->uuid);
+
+        const auto* t1 = inst1.FindByPath("Turret");
+        const auto* c2 = inst2.FindByPath("Crate");
+        CHECK(t1 && c2 && t1->uuid != t0->uuid);
+        CHECK(world.Tree().Get(t1->handle)->worldMatrix.ApproxEquals(Transform2D::Translation({21.0f, 12.0f})));
+        CHECK(world.Tree().Get(c2->handle)->worldMatrix.ApproxEquals(Transform2D::Translation({-3.0f, 5.0f})));
+        CHECK(scene::Encode(world, alloc).IsOk());
+    }
+
+    // 6. AllocationGate OOM sweep across SpawnPrefabBatch: 0 leaks, 0 orphans, 0 mutated generations!
+    {
+        AllocationGate gate(heap);
+        WorldManager oomMgr(MakeAllocatorContext(gate), 0xC06904ULL);
+        const auto oomWk = oomMgr.Create(16u);
+        CHECK(oomWk);
+        SceneWorld& oomWorld = *oomMgr.Find(oomWk.Value());
+        const auto pre = oomWorld.Spawn({0x7002ULL, 1u}, {11});
+        CHECK(pre && oomWorld.Refresh().IsOk());
+
+        scene::PrefabBatchSpawnItem batch[2]{};
+        batch[0] = {10ULL, 11ULL, 0u, {}, {}, {}};
+        batch[1] = {20ULL, 12ULL, 0u, {}, {}, {}};
+
+        const uint64_t baselineAllocs = heap.ActiveCount();
+        bool succeeded = false;
+        for (unsigned budget = 0u; budget < 160u; ++budget) {
+            gate.remaining = budget;
+            auto res = scene::SpawnPrefabBatch(oomWorld, library, Span<const scene::PrefabBatchSpawnItem>(batch, 2u));
+            if (res) {
+                CHECK(res.Value().Size() == 2u && oomWorld.Entities().AliveCount() == 4u);
+                // Slot 1 MUST still be generation 1 (never mutated by earlier OOM failures)!
+                CHECK(res.Value().Data()[0].RootHandle().Index() == 1u &&
+                      res.Value().Data()[0].RootHandle().Generation() == 1u);
+                succeeded = true;
+                break;
+            }
+            CHECK(res.Code() == ErrorCode::OutOfMemory);
+            CHECK(oomWorld.Entities().AliveCount() == 1u && oomWorld.Entities().HighWaterMark() == 1u &&
+                  oomWorld.Entities().IsAlive(pre.Value()));
+            CHECK(heap.ActiveCount() == baselineAllocs);
+        }
+        gate.remaining = UINT32_MAX;
+        CHECK(succeeded && oomMgr.Stop(oomWk.Value()).IsOk());
+    }
+
+    return manager.Stop(wk).IsOk();
+}
 } // namespace
 int main() {
     struct Test {
@@ -2945,7 +3446,10 @@ int main() {
                           {"WP04-POOL-O1-DEFERRED", ComponentPoolO1Deferred},
                           {"WP04-HIERARCHY-DIRTY-DEPTH", HierarchyDirtyRootAndDepth},
                           {"WP04-SYNC-ONDESTROY-GUARD", SyncPlannerReleasesCommitGuardBeforeOnDestroy},
-                          {"WP04-WORLD-MULTI-TICKET", WorldManagerMultiTicketSlots}};
+                          {"WP04-WORLD-MULTI-TICKET", WorldManagerMultiTicketSlots},
+                          {"SPATIAL-QUERY-RECT", SpatialQueryRectAndBounds},
+                          {"SPATIAL-QUERY-RADIUS-NEAREST", SpatialQueryRadiusAndNearest},
+                          {"PREFAB-BATCH-TRANSACTIONAL", PrefabBatchTransactionalSpawnAndRollback}};
     unsigned passed = 0;
     for (const auto& test : tests) {
         nova::HeapAllocator heap;

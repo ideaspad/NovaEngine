@@ -3,11 +3,19 @@
 #include "../components/components_2d.hpp"
 #include "../hierarchy/hierarchy.hpp"
 #include "entity.hpp"
+#include "spatial_query.hpp"
 
 namespace nova {
 class Timeline;
 namespace scene {
 class SyncPlanner;
+struct PrefabWorldTransaction;
+struct SpawnRollbackMark {
+    uint32_t highWater = 0u;
+    uint32_t dirtyRootsSize = 0u;
+    bool anyDirty = false;
+    bool dirtyRootsFull = false;
+};
 } // namespace scene
 
 enum class EditKind : uint8_t { Destroy, Reparent };
@@ -247,6 +255,18 @@ public:
     [[nodiscard]] Result<void> Commit();
     [[nodiscard]] Result<void> DiscardPending();
     [[nodiscard]] Result<SnapshotReader> ReadSnapshot() const;
+    // Zero-allocation deterministic 2D spatial gameplay queries.
+    // Results are strictly ordered by canonical EntityUUID (EntityHandle::Index() secondary tiebreak).
+    [[nodiscard]] Result<SpatialQueryResult>
+    QueryEntitiesInRect(const Rect2& rect, Span<EntityHandle> outHandles,
+                        const SpatialQueryFilter& filter = {}) const noexcept;
+    [[nodiscard]] Result<SpatialQueryResult>
+    QueryEntitiesInRadius(Vec2 center, float radius, Span<EntityHandle> outHandles,
+                          const SpatialQueryFilter& filter = {}) const noexcept;
+    [[nodiscard]] Result<Optional<NearestEntityMatch>>
+    FindNearestEntity(Vec2 origin, const SpatialQueryFilter& filter = {}) const noexcept;
+    [[nodiscard]] Result<Optional<NearestEntityMatch>>
+    FindNearestEntity(Vec2 origin, float maxRadius, const SpatialQueryFilter& filter = {}) const noexcept;
     Span<const StructuralCommand> Pending() const {
         return m_queue.Pending();
     }
@@ -262,6 +282,15 @@ private:
     friend class WorldManager;
     friend class Timeline;
     friend class scene::SyncPlanner;
+    friend struct scene::PrefabWorldTransaction;
+    uint32_t AttributesAvailableCount() const noexcept {
+        return static_cast<uint32_t>(m_attributes.Capacity() - m_attributes.Size());
+    }
+    scene::SpawnRollbackMark BeginSpawnTransaction() const noexcept {
+        return {m_entities.HighWaterMark(), static_cast<uint32_t>(m_tree.m_dirtyRoots.Size()), m_tree.m_anyDirty,
+                m_tree.m_dirtyRootsFull};
+    }
+    void RevertSpawnedEntities(Span<const EntityHandle> spawned, const scene::SpawnRollbackMark& mark) noexcept;
     bool AnyPoolBorrowed() const noexcept;
     // A post-commit observer may inspect a stable world, but cannot retire its own callback storage.
     bool CanRetire() const noexcept {
