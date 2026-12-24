@@ -18,6 +18,26 @@ inline constexpr uint32_t kHandleEpochMask = (1u << kHandleEpochBits) - 1u;
 inline constexpr uint32_t kHandleIndexShift = 0u;
 inline constexpr uint32_t kHandleGenerationShift = kHandleIndexBits;
 inline constexpr uint32_t kHandleEpochShift = kHandleIndexBits + kHandleGenerationBits;
+inline constexpr uint64_t kInvalidHandleRaw = 0u;
+
+static_assert(kHandleIndexBits + kHandleGenerationBits + kHandleEpochBits == 64u,
+              "RHI handle bit packing must span exactly 64 bits");
+
+[[nodiscard]] constexpr uint32_t UnpackHandleIndex(uint64_t raw) noexcept {
+    return static_cast<uint32_t>(raw) & kHandleIndexMask;
+}
+
+[[nodiscard]] constexpr uint32_t UnpackHandleGeneration(uint64_t raw) noexcept {
+    return static_cast<uint32_t>(raw >> kHandleGenerationShift) & kHandleGenerationMask;
+}
+
+[[nodiscard]] constexpr uint32_t UnpackHandleEpoch(uint64_t raw) noexcept {
+    return static_cast<uint32_t>(raw >> kHandleEpochShift) & kHandleEpochMask;
+}
+
+[[nodiscard]] constexpr bool IsValidPackedHandleRaw(uint64_t raw) noexcept {
+    return raw != kInvalidHandleRaw && UnpackHandleGeneration(raw) != 0u && UnpackHandleEpoch(raw) != 0u;
+}
 
 enum class ResourceKind : uint8_t {
     Buffer = 0,
@@ -32,6 +52,10 @@ enum class ResourceKind : uint8_t {
     Fence,
     Swapchain,
 };
+
+[[nodiscard]] constexpr bool IsKnownResourceKind(ResourceKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(ResourceKind::Swapchain);
+}
 
 [[nodiscard]] inline const char* ResourceKindName(ResourceKind kind) noexcept {
     switch (kind) {
@@ -57,17 +81,17 @@ struct Handle {
     constexpr Handle() noexcept = default;
     constexpr explicit Handle(uint64_t raw) noexcept : value(raw) {}
 
-    [[nodiscard]] constexpr bool IsValid() const noexcept { return value != 0; }
+    [[nodiscard]] static constexpr Handle Null() noexcept { return Handle(); }
+    [[nodiscard]] constexpr bool IsNull() const noexcept { return value == kInvalidHandleRaw; }
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return value != kInvalidHandleRaw; }
+    [[nodiscard]] constexpr bool IsPackedValid() const noexcept { return IsValidPackedHandleRaw(value); }
+    [[nodiscard]] constexpr bool MatchesEpoch(uint32_t epoch) const noexcept {
+        return epoch != 0u && epoch <= kHandleEpochMask && IsPackedValid() && DeviceEpoch() == epoch;
+    }
     [[nodiscard]] explicit constexpr operator bool() const noexcept { return IsValid(); }
-    [[nodiscard]] constexpr uint32_t Index() const noexcept {
-        return static_cast<uint32_t>(value) & kHandleIndexMask;
-    }
-    [[nodiscard]] constexpr uint32_t Generation() const noexcept {
-        return (static_cast<uint32_t>(value >> kHandleGenerationShift)) & kHandleGenerationMask;
-    }
-    [[nodiscard]] constexpr uint32_t DeviceEpoch() const noexcept {
-        return (static_cast<uint32_t>(value >> kHandleEpochShift)) & kHandleEpochMask;
-    }
+    [[nodiscard]] constexpr uint32_t Index() const noexcept { return UnpackHandleIndex(value); }
+    [[nodiscard]] constexpr uint32_t Generation() const noexcept { return UnpackHandleGeneration(value); }
+    [[nodiscard]] constexpr uint32_t DeviceEpoch() const noexcept { return UnpackHandleEpoch(value); }
     [[nodiscard]] constexpr bool operator==(const Handle& other) const noexcept { return value == other.value; }
     [[nodiscard]] constexpr bool operator!=(const Handle& other) const noexcept { return value != other.value; }
 };
@@ -114,11 +138,29 @@ struct SubmissionToken {
     uint64_t value = 0;
     uint32_t epoch = 0;
 
-    [[nodiscard]] constexpr bool IsValid() const noexcept { return value != 0 && epoch != 0; }
+    [[nodiscard]] constexpr bool IsValid() const noexcept {
+        return value != 0u && epoch != 0u && epoch <= kHandleEpochMask;
+    }
+    [[nodiscard]] constexpr bool MatchesEpoch(uint32_t expectedEpoch) const noexcept {
+        return IsValid() && expectedEpoch != 0u && epoch == expectedEpoch;
+    }
     [[nodiscard]] constexpr bool operator==(const SubmissionToken& other) const noexcept {
         return value == other.value && epoch == other.epoch;
     }
     [[nodiscard]] constexpr bool operator!=(const SubmissionToken& other) const noexcept { return !(*this == other); }
 };
+
+static_assert(MakeHandle<BufferTag>(0u, 0u, 1u).IsNull());
+static_assert(MakeHandle<BufferTag>(1u, 0u, 0u).IsNull());
+static_assert(MakeHandle<BufferTag>(kHandleEpochMask + 1u, 0u, 1u).IsNull());
+static_assert(MakeHandle<BufferTag>(1u, kHandleIndexMask + 1u, 1u).IsNull());
+static_assert(MakeHandle<BufferTag>(1u, 0u, kHandleGenerationMask + 1u).IsNull());
+static_assert(MakeHandle<BufferTag>(kHandleEpochMask, kHandleIndexMask, kHandleGenerationMask).IsPackedValid());
+static_assert(MakeHandle<BufferTag>(kHandleEpochMask, kHandleIndexMask, kHandleGenerationMask).DeviceEpoch() ==
+              kHandleEpochMask);
+static_assert(MakeHandle<BufferTag>(kHandleEpochMask, kHandleIndexMask, kHandleGenerationMask).Index() ==
+              kHandleIndexMask);
+static_assert(MakeHandle<BufferTag>(kHandleEpochMask, kHandleIndexMask, kHandleGenerationMask).Generation() ==
+              kHandleGenerationMask);
 
 } // namespace nova::rhi

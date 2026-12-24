@@ -590,6 +590,246 @@ constexpr bool CheckFailureReportingAndRebuildRecovery() {
     return true;
 }
 
+constexpr bool CheckUnknownDuplicatesAndVersionUnderflow() {
+    // 1. Version underflow (< Vulkan 1.0, 1.0.4095, 1.2.4095, zero, non-zero variant, invalid platformCap).
+    static_assert(!IsValidApiVersion(0u));
+    static_assert(!IsValidApiVersion(1u));
+    static_assert(!IsValidApiVersion(kMinValidApiVersion - 1u));
+    static_assert(IsValidApiVersion(kMinValidApiVersion));
+    static_assert(!IsValidApiVersion(kVersion13 | (1u << 29)));
+    static_assert(!IsValidApiVersion(UINT32_MAX));
+    static_assert(!AtLeast(0u, 0u));
+    static_assert(!AtLeast(kVersion11 - 1u, kVersion11));
+    static_assert(!AtLeast(kVersion13 - 1u, kVersion13));
+    static_assert(EffectiveApiVersion(0u) == 0u);
+    static_assert(EffectiveApiVersion(kMinValidApiVersion - 1u) == 0u);
+    static_assert(EffectiveApiVersion(kVersion13, kMinValidApiVersion - 1u) == 0u);
+    static_assert(EffectiveApiVersion(kVersion13, UINT32_MAX) == 0u);
+
+    {
+        const Startup underflowLoader = Begin(kVersion11 - 1u, kAllInstance);
+        if (!underflowLoader.hasFailure || underflowLoader.stage != Stage::Loader ||
+            underflowLoader.instanceVersion != 0u || underflowLoader.CanCreateDevice()) {
+            return false;
+        }
+        const Startup zeroLoader = Begin(0u, kAllInstance);
+        if (!zeroLoader.hasFailure || zeroLoader.stage != Stage::Loader) {
+            return false;
+        }
+        const Startup underflowCap = Begin(kVersion13, kAllInstance, false, PathRequest::Auto, 1u);
+        if (!underflowCap.hasFailure || underflowCap.stage != Stage::Loader) {
+            return false;
+        }
+        auto underflowDev = Begin(kVersion13, kAllInstance);
+        underflowDev.adapterCount = 1;
+        underflowDev.Record(Candidate(kVersion11 - 1u, kAllDevice));
+        if (underflowDev.CanCreateDevice() || underflowDev.eligible != 0u ||
+            (underflowDev.adapters[0].Missing() & Device11) == 0u) {
+            return false;
+        }
+        auto below13Dev = Begin(kVersion13, kAllInstance);
+        below13Dev.adapterCount = 1;
+        below13Dev.Record(Candidate(kVersion13 - 1u, kAllDevice));
+        if (!below13Dev.CanCreateDevice() || below13Dev.candidatePath != ExecutionPath::Classic ||
+            below13Dev.enabledVersion != kVersion11) {
+            return false;
+        }
+    }
+
+    // 2. Unknown PathRequest fails closed even in validation mode.
+    {
+        const PathRequest bogus = static_cast<PathRequest>(99u);
+        const Startup inst = Begin(kVersion13, kAllInstance, true, bogus);
+        if (!inst.hasFailure || inst.stage != Stage::Validation || inst.instanceVersion != 0u ||
+            (inst.restrictionReasons & RestrictionForcedPathUnsupported) == 0u || inst.CanCreateDevice()) {
+            return false;
+        }
+        // Also verify Record() rejects an externally corrupted requestedPath.
+        auto state = Begin(kVersion13, kAllInstance, true, PathRequest::Auto);
+        state.requestedPath = bogus;
+        state.adapterCount = 1;
+        state.Record(Candidate(kVersion13, kAllDevice));
+        if (state.CanCreateDevice() || state.eligible != 0u ||
+            state.adapters[0].candidatePath != ExecutionPath::Unready ||
+            (state.adapters[0].restrictionReasons & RestrictionForcedPathUnsupported) == 0u) {
+            return false;
+        }
+    }
+
+    // 3. Unknown or cross-scope Requirement bits fail closed on instance and device.
+    {
+        constexpr uint32_t kUnknownBit = 1u << 25;
+        const Startup unknownInst = Begin(kVersion13, kAllInstance | kUnknownBit);
+        if (!unknownInst.hasFailure || unknownInst.stage != Stage::Instance || unknownInst.instanceVersion != 0u) {
+            return false;
+        }
+        const Startup deviceBitInInst = Begin(kVersion13, kAllInstance | Swapchain);
+        if (!deviceBitInInst.hasFailure || deviceBitInInst.stage != Stage::Instance) {
+            return false;
+        }
+        auto unknownDev = Begin(kVersion13, kAllInstance);
+        unknownDev.adapterCount = 1;
+        unknownDev.Record(Candidate(kVersion13, kAllDevice | kUnknownBit));
+        if (unknownDev.CanCreateDevice() || unknownDev.eligible != 0u ||
+            (unknownDev.adapters[0].restrictionReasons & RestrictionMissingBaseRequirements) == 0u) {
+            return false;
+        }
+        auto instBitInDev = Begin(kVersion13, kAllInstance);
+        instBitInDev.adapterCount = 1;
+        instBitInDev.Record(Candidate(kVersion13, kAllDevice | Surface));
+        if (instBitInDev.CanCreateDevice() || instBitInDev.eligible != 0u) {
+            return false;
+        }
+    }
+
+    // 4. Unknown QueryState fails closed (never promoted to Supported) + instance query failures.
+    {
+        const QueryState bogusQuery = static_cast<QueryState>(77u);
+        auto state = Begin(kVersion13, kAllInstance);
+        state.adapterCount = 1;
+        Adapter a = Candidate(kVersion13, kAllDevice);
+        a.dynamicRendering = bogusQuery;
+        state.Record(a);
+        if (!state.CanCreateDevice() || state.candidatePath != ExecutionPath::Classic ||
+            state.adapters[0].dynamicRendering != QueryState::QueryFailed ||
+            (state.adapters[0].restrictionReasons & RestrictionFeatureQueryUnavailable) == 0u) {
+            return false;
+        }
+
+        auto badBase = Begin(kVersion13, kAllInstance);
+        badBase.adapterCount = 1;
+        Adapter b = Candidate(kVersion13, kAllDevice);
+        b.queueQuery = bogusQuery;
+        badBase.Record(b);
+        if (badBase.CanCreateDevice() || badBase.eligible != 0u) {
+            return false;
+        }
+
+        // SetExtensionStates sanitizes unknown state and preserves Unqueried pair.
+        Adapter c = Candidate(kVersion13, kDevice);
+        c.SetExtensionStates(QueryState::Unqueried, QueryState::Unqueried);
+        if (c.deviceExtensionsQuery != QueryState::Unqueried || (c.available & Swapchain) != 0u) {
+            return false;
+        }
+        c.SetExtensionStates(bogusQuery, QueryState::Supported);
+        if (c.deviceExtensionsQuery != QueryState::QueryFailed || c.swapchainExt != QueryState::QueryFailed) {
+            return false;
+        }
+
+        // Instance surface maintenance explicitly Unsupported overrides raw available bit.
+        Startup s{};
+        s.loaderVersion = kVersion13;
+        s.surfaceMaintenanceExt = QueryState::Unsupported;
+        s.CheckInstance(kAllInstance, false);
+        if (s.hasFailure || s.HasPresentMaintenanceInstance() ||
+            (s.availableInstance & SurfaceMaintenance) != 0u ||
+            (s.restrictionReasons & RestrictionMissingPresentMaintenanceInstance) == 0u) {
+            return false;
+        }
+
+        // Failed instance extension query fails closed.
+        Startup failedExtQuery{};
+        failedExtQuery.loaderVersion = kVersion13;
+        failedExtQuery.instanceExtensionsQuery = QueryState::QueryFailed;
+        failedExtQuery.CheckInstance(kAllInstance, false);
+        if (!failedExtQuery.hasFailure || failedExtQuery.stage != Stage::Instance) {
+            return false;
+        }
+
+        // Failed validation layer query fails closed in validation mode.
+        Startup failedValQuery{};
+        failedValQuery.loaderVersion = kVersion13;
+        failedValQuery.validationLayerQuery = QueryState::QueryFailed;
+        failedValQuery.CheckInstance(kAllInstance, true);
+        if (!failedValQuery.hasFailure || failedValQuery.stage != Stage::Validation) {
+            return false;
+        }
+    }
+
+    // 5. Queue sentinel UINT32_MAX, generation wrap-around, and CheckInstance after failure without ResetForRebuild.
+    {
+        Adapter q = Candidate(kVersion11, kDevice & ~GraphicsPresent);
+        q.ObserveQueue(UINT32_MAX, true, true);
+        if (q.family != UINT32_MAX || (q.available & GraphicsPresent) != 0u) {
+            return false;
+        }
+        q.ObserveQueue(4u, true, true);
+        q.ObserveQueue(4u, true, true);
+        q.ObserveQueue(5u, true, true);
+        if (q.family != 4u || (q.available & GraphicsPresent) == 0u) {
+            return false;
+        }
+
+        Startup wrap{};
+        wrap.deviceGeneration = UINT32_MAX;
+        wrap.ResetForRebuild();
+        if (wrap.deviceGeneration != 1u) {
+            return false;
+        }
+
+        Startup sticky = Begin(kVersion10, kAllInstance);
+        sticky.loaderVersion = kVersion13;
+        sticky.CheckInstance(kAllInstance, false); // Must stay failed until ResetForRebuild().
+        if (!sticky.hasFailure || sticky.instanceVersion != 0u || sticky.firstFailedStage != Stage::Loader) {
+            return false;
+        }
+    }
+
+    // 6. Requirement list and extension name gates (unknown, duplicates, missing, null/empty).
+    {
+        constexpr uint32_t validReqs[] = {Surface, AndroidSurface, SurfaceCapabilities2};
+        const ExtensionGateReport ok = ValidateRequirementList(validReqs, 3u, kKnownInstanceRequirements, kAllInstance);
+        if (ok.status != ExtensionGateStatus::Ok || ok.acceptedMask != (Surface | AndroidSurface | SurfaceCapabilities2) ||
+            ok.missingMask != 0u) {
+            return false;
+        }
+        constexpr uint32_t dupReqs[] = {Surface, AndroidSurface, Surface};
+        const ExtensionGateReport dup = ValidateRequirementList(dupReqs, 3u, kKnownInstanceRequirements, kAllInstance);
+        if (dup.status != ExtensionGateStatus::DuplicateEntry || dup.offendingIndex != 2u) {
+            return false;
+        }
+        constexpr uint32_t unknownReqs[] = {Surface, 1u << 26};
+        const ExtensionGateReport unk =
+            ValidateRequirementList(unknownReqs, 2u, kKnownInstanceRequirements, kAllInstance);
+        if (unk.status != ExtensionGateStatus::UnknownEntry || unk.offendingIndex != 1u) {
+            return false;
+        }
+        constexpr uint32_t multiBitReqs[] = {Surface | AndroidSurface};
+        const ExtensionGateReport multi =
+            ValidateRequirementList(multiBitReqs, 1u, kKnownInstanceRequirements, kAllInstance);
+        if (multi.status != ExtensionGateStatus::UnknownEntry || multi.offendingIndex != 0u) {
+            return false;
+        }
+        const ExtensionGateReport missing = ValidateRequirementList(validReqs, 3u, kKnownInstanceRequirements, kInstance);
+        if (missing.status != ExtensionGateStatus::MissingRequired || missing.missingMask != SurfaceCapabilities2) {
+            return false;
+        }
+        if (ValidateRequirementList(nullptr, 1u, kKnownInstanceRequirements, kAllInstance).status !=
+            ExtensionGateStatus::InvalidList) {
+            return false;
+        }
+
+        constexpr const char* validNames[] = {"VK_KHR_surface", "VK_KHR_android_surface", "VK_KHR_swapchain"};
+        if (ValidateExtensionNames(validNames, 3u).status != ExtensionGateStatus::Ok) {
+            return false;
+        }
+        constexpr const char* dupNames[] = {"VK_KHR_surface", "VK_KHR_swapchain", "VK_KHR_surface"};
+        const ExtensionGateReport dupName = ValidateExtensionNames(dupNames, 3u);
+        if (dupName.status != ExtensionGateStatus::DuplicateEntry || dupName.offendingIndex != 2u) {
+            return false;
+        }
+        constexpr const char* emptyName[] = {"VK_KHR_surface", ""};
+        const ExtensionGateReport emp = ValidateExtensionNames(emptyName, 2u);
+        if (emp.status != ExtensionGateStatus::InvalidList || emp.offendingIndex != 1u) {
+            return false;
+        }
+        if (ValidateExtensionNames(nullptr, 1u).status != ExtensionGateStatus::InvalidList) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static_assert(CheckInstanceGates());
 static_assert(CheckDeviceGates());
 static_assert(CheckThreeTierSelection());
@@ -597,6 +837,7 @@ static_assert(CheckQueryStatesAndIsolation());
 static_assert(CheckForcedValidationPath());
 static_assert(CheckMultiGpuTieBreak());
 static_assert(CheckFailureReportingAndRebuildRecovery());
+static_assert(CheckUnknownDuplicatesAndVersionUnderflow());
 } // namespace
 
 int main() {
@@ -617,6 +858,7 @@ int main() {
     run("forced_validation_path", CheckForcedValidationPath());
     run("multi_gpu_tie_break", CheckMultiGpuTieBreak());
     run("failure_reporting_and_rebuild_recovery", CheckFailureReportingAndRebuildRecovery());
+    run("unknown_duplicates_and_version_underflow", CheckUnknownDuplicatesAndVersionUnderflow());
     printf("NOVA_VULKAN_REQUIREMENTS_TESTS passed=%d failed=%d\n", passed, failed);
     return failed == 0 ? 0 : 1;
 }

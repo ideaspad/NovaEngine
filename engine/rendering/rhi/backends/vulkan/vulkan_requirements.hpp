@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace nova::rhi::vulkan {
@@ -32,6 +33,7 @@ enum Requirement : uint32_t {
 };
 
 // Keep the admission policy testable on hosts without Android or Vulkan headers.
+constexpr uint32_t kMinValidApiVersion = 0x00400000u; // Vulkan 1.0.0 (variant 0)
 constexpr uint32_t kVersion11 = 0x00401000u;
 constexpr uint32_t kVersion12 = 0x00402000u;
 constexpr uint32_t kVersion13 = 0x00403000u;
@@ -46,6 +48,9 @@ constexpr uint32_t kDevice = Device11 | Swapchain | GraphicsPresent | Depth32 | 
 constexpr uint32_t kModernDevice = Device13 | DynamicRendering | Synchronization2 | Timeline;
 constexpr uint32_t kPresentMaintenanceDevice = SwapchainMaintenance | PresentFences;
 constexpr uint32_t kEnhancedDevice = kModernDevice | kPresentMaintenanceDevice;
+constexpr uint32_t kKnownInstanceRequirements = kInstance | kEnhancedInstance | kValidation;
+constexpr uint32_t kKnownDeviceRequirements = kDevice | kEnhancedDevice;
+constexpr uint32_t kKnownRequirements = kKnownInstanceRequirements | kKnownDeviceRequirements;
 
 // RFC-0017 3-tier execution paths plus explicit Unready state before Stage::Ready.
 enum class ExecutionPath : uint8_t {
@@ -88,24 +93,124 @@ enum RestrictionReason : uint32_t {
 
 constexpr bool IsVariantZero(uint32_t version) noexcept {
     // Android uses Vulkan variant zero. A different variant is not a newer Vulkan version.
-    return (version >> 29) == 0;
+    return (version >> 29) == 0u;
+}
+
+constexpr uint32_t ApiVariant(uint32_t version) noexcept { return version >> 29; }
+constexpr uint32_t ApiMajor(uint32_t version) noexcept { return (version >> 22) & 0x7Fu; }
+constexpr uint32_t ApiMinor(uint32_t version) noexcept { return (version >> 12) & 0x3FFu; }
+constexpr uint32_t ApiPatch(uint32_t version) noexcept { return version & 0xFFFu; }
+
+constexpr bool IsValidApiVersion(uint32_t version) noexcept {
+    return IsVariantZero(version) && version >= kMinValidApiVersion;
+}
+
+constexpr bool IsKnownPathRequest(PathRequest request) noexcept {
+    return static_cast<uint8_t>(request) <= static_cast<uint8_t>(PathRequest::Enhanced);
+}
+
+constexpr bool IsKnownQueryState(QueryState state) noexcept {
+    return static_cast<uint8_t>(state) <= static_cast<uint8_t>(QueryState::QueryFailed);
 }
 
 constexpr bool AtLeast(uint32_t version, uint32_t minimum) noexcept {
-    return IsVariantZero(version) && version >= minimum;
+    return IsValidApiVersion(version) && IsValidApiVersion(minimum) && version >= minimum;
 }
 
 constexpr uint32_t EffectiveApiVersion(uint32_t reported, uint32_t platformCap = 0u) noexcept {
-    if (!IsVariantZero(reported)) {
+    if (!IsValidApiVersion(reported)) {
         return 0u;
     }
     if (platformCap == 0u) {
         return reported;
     }
-    if (!IsVariantZero(platformCap)) {
+    if (!IsValidApiVersion(platformCap)) {
         return 0u;
     }
     return reported < platformCap ? reported : platformCap;
+}
+
+enum class ExtensionGateStatus : uint8_t {
+    Ok = 0,
+    InvalidList,
+    UnknownEntry,
+    DuplicateEntry,
+    MissingRequired,
+};
+
+struct ExtensionGateReport {
+    ExtensionGateStatus status = ExtensionGateStatus::Ok;
+    uint32_t offendingIndex = UINT32_MAX;
+    uint32_t acceptedMask = 0u;
+    uint32_t missingMask = 0u;
+};
+
+constexpr ExtensionGateReport ValidateRequirementList(const uint32_t* requested, uint32_t count,
+                                                      uint32_t knownMask, uint32_t availableMask) noexcept {
+    ExtensionGateReport report{};
+    if (count > 0u && requested == nullptr) {
+        report.status = ExtensionGateStatus::InvalidList;
+        return report;
+    }
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t bit = requested[i];
+        const bool isSingleBit = bit != 0u && (bit & (bit - 1u)) == 0u;
+        if (!isSingleBit || (bit & ~knownMask) != 0u) {
+            report.status = ExtensionGateStatus::UnknownEntry;
+            report.offendingIndex = i;
+            return report;
+        }
+        if ((seen & bit) != 0u) {
+            report.status = ExtensionGateStatus::DuplicateEntry;
+            report.offendingIndex = i;
+            return report;
+        }
+        seen |= bit;
+    }
+    report.acceptedMask = seen & availableMask;
+    report.missingMask = seen & ~availableMask;
+    if (report.missingMask != 0u) {
+        report.status = ExtensionGateStatus::MissingRequired;
+    }
+    return report;
+}
+
+constexpr bool CStringsEqual(const char* a, const char* b) noexcept {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    size_t i = 0u;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+constexpr ExtensionGateReport ValidateExtensionNames(const char* const* names, uint32_t count) noexcept {
+    ExtensionGateReport report{};
+    if (count > 0u && names == nullptr) {
+        report.status = ExtensionGateStatus::InvalidList;
+        return report;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (names[i] == nullptr || names[i][0] == '\0') {
+            report.status = ExtensionGateStatus::InvalidList;
+            report.offendingIndex = i;
+            return report;
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (CStringsEqual(names[j], names[i])) {
+                report.status = ExtensionGateStatus::DuplicateEntry;
+                report.offendingIndex = i;
+                return report;
+            }
+        }
+    }
+    return report;
 }
 
 constexpr uint8_t PathRank(ExecutionPath path) noexcept {
@@ -190,25 +295,31 @@ struct Adapter {
     uint32_t restrictionReasons = RestrictionNone;
 
     constexpr void ObserveQueue(uint32_t index, bool graphics, bool present) noexcept {
-        if (family == UINT32_MAX && graphics && present) {
+        if (index != UINT32_MAX && family == UINT32_MAX && graphics && present) {
             family = index;
             available |= GraphicsPresent;
         }
     }
 
     constexpr void SetExtensionStates(QueryState swapchain, QueryState swapchainMaintenance) noexcept {
-        deviceExtensionsQuery =
-            (swapchain == QueryState::QueryFailed || swapchainMaintenance == QueryState::QueryFailed)
-                ? QueryState::QueryFailed
-                : QueryState::Supported;
-        swapchainExt = swapchain;
-        swapchainMaintenanceExt = swapchainMaintenance;
-        if (swapchain == QueryState::Supported) {
+        const QueryState cleanSwapchain = IsKnownQueryState(swapchain) ? swapchain : QueryState::QueryFailed;
+        const QueryState cleanMaint =
+            IsKnownQueryState(swapchainMaintenance) ? swapchainMaintenance : QueryState::QueryFailed;
+        if (cleanSwapchain == QueryState::QueryFailed || cleanMaint == QueryState::QueryFailed) {
+            deviceExtensionsQuery = QueryState::QueryFailed;
+        } else if (cleanSwapchain == QueryState::Unqueried && cleanMaint == QueryState::Unqueried) {
+            deviceExtensionsQuery = QueryState::Unqueried;
+        } else {
+            deviceExtensionsQuery = QueryState::Supported;
+        }
+        swapchainExt = cleanSwapchain;
+        swapchainMaintenanceExt = cleanMaint;
+        if (cleanSwapchain == QueryState::Supported) {
             available |= Swapchain;
         } else {
             available &= ~Swapchain;
         }
-        if (swapchainMaintenance == QueryState::Supported) {
+        if (cleanMaint == QueryState::Supported) {
             available |= SwapchainMaintenance;
         } else {
             available &= ~SwapchainMaintenance;
@@ -216,20 +327,20 @@ struct Adapter {
     }
 
     constexpr void SetRenderFeatureStates(QueryState dr, QueryState sync2, QueryState tl) noexcept {
-        dynamicRendering = dr;
-        synchronization2 = sync2;
-        timelineSemaphore = tl;
-        if (dr == QueryState::Supported) {
+        dynamicRendering = IsKnownQueryState(dr) ? dr : QueryState::QueryFailed;
+        synchronization2 = IsKnownQueryState(sync2) ? sync2 : QueryState::QueryFailed;
+        timelineSemaphore = IsKnownQueryState(tl) ? tl : QueryState::QueryFailed;
+        if (dynamicRendering == QueryState::Supported) {
             available |= DynamicRendering;
         } else {
             available &= ~DynamicRendering;
         }
-        if (sync2 == QueryState::Supported) {
+        if (synchronization2 == QueryState::Supported) {
             available |= Synchronization2;
         } else {
             available &= ~Synchronization2;
         }
-        if (tl == QueryState::Supported) {
+        if (timelineSemaphore == QueryState::Supported) {
             available |= Timeline;
         } else {
             available &= ~Timeline;
@@ -237,8 +348,8 @@ struct Adapter {
     }
 
     constexpr void SetPresentFenceState(QueryState fence) noexcept {
-        presentFences = fence;
-        if (fence == QueryState::Supported) {
+        presentFences = IsKnownQueryState(fence) ? fence : QueryState::QueryFailed;
+        if (presentFences == QueryState::Supported) {
             available |= PresentFences;
         } else {
             available &= ~PresentFences;
@@ -288,12 +399,17 @@ struct Adapter {
         return FeatureStatesMask(QueryState::QueryFailed);
     }
     [[nodiscard]] constexpr bool HasFailedFeatureQuery() const noexcept {
-        return dynamicRendering == QueryState::QueryFailed || synchronization2 == QueryState::QueryFailed ||
+        return !IsKnownQueryState(dynamicRendering) || !IsKnownQueryState(synchronization2) ||
+               !IsKnownQueryState(timelineSemaphore) || !IsKnownQueryState(presentFences) ||
+               dynamicRendering == QueryState::QueryFailed || synchronization2 == QueryState::QueryFailed ||
                timelineSemaphore == QueryState::QueryFailed || presentFences == QueryState::QueryFailed;
     }
     [[nodiscard]] constexpr bool HasFailedBaseQuery() const noexcept {
-        return deviceExtensionsQuery == QueryState::QueryFailed || queueQuery == QueryState::QueryFailed ||
-               surfaceQuery == QueryState::QueryFailed;
+        return !IsKnownQueryState(deviceExtensionsQuery) || !IsKnownQueryState(queueQuery) ||
+               !IsKnownQueryState(surfaceQuery) || !IsKnownQueryState(swapchainExt) ||
+               !IsKnownQueryState(swapchainMaintenanceExt) || deviceExtensionsQuery == QueryState::QueryFailed ||
+               queueQuery == QueryState::QueryFailed || surfaceQuery == QueryState::QueryFailed ||
+               swapchainExt == QueryState::QueryFailed || swapchainMaintenanceExt == QueryState::QueryFailed;
     }
     [[nodiscard]] constexpr bool HasFailedQuery() const noexcept {
         return HasFailedBaseQuery() || HasFailedFeatureQuery();
@@ -336,7 +452,7 @@ struct Startup {
     constexpr void ResetForRebuild() noexcept {
         const PathRequest req = requestedPath;
         const uint32_t cap = platformApiVersion;
-        const uint32_t nextGen = deviceGeneration + 1u;
+        const uint32_t nextGen = (deviceGeneration == UINT32_MAX) ? 1u : (deviceGeneration + 1u);
         *this = Startup{};
         requestedPath = req;
         platformApiVersion = cap;
@@ -353,7 +469,8 @@ struct Startup {
     }
 
     constexpr void MarkReady() noexcept {
-        if (!hasFailure && candidatePath != ExecutionPath::Unready) {
+        if (!hasFailure && instanceVersion != 0u && missingInstance == 0u && selected < examined &&
+            examined == adapterCount && candidatePath != ExecutionPath::Unready) {
             stage = Stage::Ready;
             finalPolicy = candidatePath;
         }
@@ -419,10 +536,14 @@ struct Startup {
     }
 
     constexpr void CheckInstance(uint32_t available, bool validate, PathRequest request) noexcept {
+        if (hasFailure) {
+            return;
+        }
         validationMode = validate;
         requestedPath = request;
         restrictionReasons = RestrictionNone;
-        availableInstance = available & ~(Loader11 | Loader13);
+        const bool hasUnknownInstanceBits = (available & ~kKnownInstanceRequirements) != 0u;
+        availableInstance = available & kKnownInstanceRequirements & ~(Loader11 | Loader13);
         const uint32_t effectiveLoader = EffectiveApiVersion(loaderVersion, platformApiVersion);
         if (AtLeast(effectiveLoader, kVersion11)) {
             availableInstance |= Loader11;
@@ -430,12 +551,24 @@ struct Startup {
         if (AtLeast(effectiveLoader, kVersion13)) {
             availableInstance |= Loader13;
         }
-        if (surfaceCapabilities2Ext == QueryState::Unqueried && (availableInstance & SurfaceCapabilities2)) {
-            surfaceCapabilities2Ext = QueryState::Supported;
-        }
-        if (surfaceMaintenanceExt == QueryState::Unqueried && (availableInstance & SurfaceMaintenance)) {
-            surfaceMaintenanceExt = QueryState::Supported;
-        }
+        auto reconcileInstanceExt = [&](QueryState& state, uint32_t bit) {
+            if (!IsKnownQueryState(state)) {
+                state = QueryState::QueryFailed;
+                availableInstance &= ~bit;
+            } else if (state == QueryState::Supported) {
+                availableInstance |= bit;
+            } else if (state == QueryState::Unsupported || state == QueryState::QueryFailed) {
+                availableInstance &= ~bit;
+            } else if ((availableInstance & bit) != 0u) {
+                state = QueryState::Supported;
+            }
+        };
+        reconcileInstanceExt(surfaceCapabilities2Ext, SurfaceCapabilities2);
+        reconcileInstanceExt(surfaceMaintenanceExt, SurfaceMaintenance);
+        const bool badInstanceExtQuery =
+            !IsKnownQueryState(instanceExtensionsQuery) || instanceExtensionsQuery == QueryState::QueryFailed;
+        const bool badValidationQuery =
+            validate && (!IsKnownQueryState(validationLayerQuery) || validationLayerQuery == QueryState::QueryFailed);
         missingInstance = MissingInstance(availableInstance, validate);
         instanceVersion = 0;
         enabledVersion = 0;
@@ -444,9 +577,18 @@ struct Startup {
         finalPolicy = ExecutionPath::Unready;
         if (missingInstance & Loader11) {
             FailAt(Stage::Loader);
-        } else if (missingInstance & kInstance) {
+        } else if (hasUnknownInstanceBits || badInstanceExtQuery || (missingInstance & kInstance)) {
+            if (hasUnknownInstanceBits || badInstanceExtQuery) {
+                restrictionReasons |= RestrictionMissingBaseRequirements;
+            }
             FailAt(Stage::Instance);
-        } else if (missingInstance & kValidation) {
+        } else if (badValidationQuery || (missingInstance & kValidation)) {
+            if (badValidationQuery) {
+                restrictionReasons |= RestrictionMissingBaseRequirements;
+            }
+            FailAt(Stage::Validation);
+        } else if (!IsKnownPathRequest(request)) {
+            restrictionReasons |= RestrictionForcedPathUnsupported;
             FailAt(Stage::Validation);
         } else if (!validate && request != PathRequest::Auto) {
             // Release mode is auto-only per RFC-0017 §3.
@@ -474,6 +616,8 @@ struct Startup {
         if (stage != Stage::Adapters || !instanceVersion || missingInstance || hasFailure || examined >= kMaxAdapters) {
             return;
         }
+        const bool hasUnknownDeviceBits = (adapter.available & ~kKnownDeviceRequirements) != 0u;
+        adapter.available &= kKnownDeviceRequirements;
         if (adapter.family == UINT32_MAX) {
             adapter.available &= ~GraphicsPresent;
         }
@@ -488,7 +632,10 @@ struct Startup {
 
         // Reconcile explicit QueryState fields with available bits while keeping Unqueried distinct from Unsupported.
         auto reconcile = [&](QueryState& state, uint32_t bit) {
-            if (state == QueryState::Supported) {
+            if (!IsKnownQueryState(state)) {
+                state = QueryState::QueryFailed;
+                adapter.available &= ~bit;
+            } else if (state == QueryState::Supported) {
                 adapter.available |= bit;
             } else if (state == QueryState::Unsupported || state == QueryState::QueryFailed) {
                 adapter.available &= ~bit;
@@ -524,7 +671,7 @@ struct Startup {
             adapter.restrictionReasons |= RestrictionMissingPresentMaintenanceInstance;
         }
 
-        if (adapter.Missing() != 0 || adapter.HasFailedBaseQuery()) {
+        if (hasUnknownDeviceBits || adapter.Missing() != 0 || adapter.HasFailedBaseQuery()) {
             adapter.restrictionReasons |= RestrictionMissingBaseRequirements;
             if (eligible == 0) {
                 restrictionReasons |= adapter.restrictionReasons;
@@ -551,9 +698,12 @@ struct Startup {
 
             if (requestedPath == PathRequest::Auto) {
                 adapter.candidatePath = adapter.supportedPath;
+            } else if (!IsKnownPathRequest(requestedPath)) {
+                adapter.candidatePath = ExecutionPath::Unready;
+                adapter.restrictionReasons |= RestrictionForcedPathUnsupported;
             } else {
                 const ExecutionPath forced = RequestedExecutionPath(requestedPath);
-                if (PathRank(adapter.supportedPath) >= PathRank(forced)) {
+                if (forced != ExecutionPath::Unready && PathRank(adapter.supportedPath) >= PathRank(forced)) {
                     adapter.candidatePath = forced;
                     if (PathRank(forced) < PathRank(adapter.supportedPath)) {
                         adapter.restrictionReasons |= RestrictionForcedPathRequested;
