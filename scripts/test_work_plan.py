@@ -163,6 +163,149 @@ class WorkTests(unittest.TestCase):
         self.add_industrial()
         self.mutate(self.work, "first | -", "first | FIX-01", "later phase prerequisite")
 
+    def test_malformed_markdown_tables_and_missing_tasks_file_fail_closed(self):
+        # Missing cells / malformed row in work.md
+        self.docs[self.work] += "\n| ONE-03 | broken | - | ok |"
+        self.plan("expected 10 nonempty cells")
+
+        # Reset and verify a spec folder missing tasks.md is NOT silently skipped
+        self.setUp()
+        del self.docs["specs/002-m1/tasks.md"]
+        self.plan("specs/002-m1/tasks.md: missing or empty table 任务")
+
+    def test_fenced_code_blocks_do_not_fake_or_pollute_headings(self):
+        # Fake heading inside fenced code block must not trigger unmapped chapter
+        self.docs["docs/mod.md"] += "\n```markdown\n## 2. Example Only\n```\n~~~md\n## 3. Tilde Fence\n~~~"
+        self.plan()
+
+        # And a coverage.md reference to a heading that ONLY exists inside a fence must fail
+        self.mutate("specs/coverage.md", "§1", "§1,2", "missing section docs/mod.md §2")
+
+    def test_malformed_section_tokens_and_scope_path_traversal_rejected(self):
+        self.mutate("specs/coverage.md", "§1", "§1,,1", "missing section")
+
+        self.setUp()
+        self.mutate("specs/coverage.md", "engine/a/", "engine/a/../b/", "outside TASK-001-01 scope")
+
+        self.setUp()
+        from work_plan import contains
+        self.assertFalse(contains("", "engine/a"))
+        self.assertFalse(contains(".", "engine/a"))
+        self.assertFalse(contains("engine/a/", "engine/a/../b"))
+        self.assertFalse(contains("engine/a/", "engine\\a\\file.cpp"))
+        self.assertFalse(contains("engine/a/", "engine/a\x00/file.cpp"))
+        self.assertTrue(contains("engine/a/", "engine/a/sub/file.cpp"))
+
+    def test_duplicate_ids_across_spec_tasks_coverage_and_index(self):
+        # Duplicate FR in spec.md
+        self.docs["specs/001-m0/spec.md"] += (
+            "\n| FR-001-01 | PRD-001 | ADR-0001 | E01 | TEST-001-02 | a | b | c |"
+        )
+        self.plan("invalid or duplicate requirement FR-001-01")
+
+        # Duplicate TEST in spec.md
+        self.setUp()
+        self.docs["specs/001-m0/spec.md"] += (
+            "\n| FR-001-02 | PRD-001 | ADR-0001 | E01 | TEST-001-01 | a | b | c |"
+        )
+        self.plan("duplicate test TEST-001-01")
+
+        # Duplicate TASK in tasks.md
+        self.setUp()
+        self.docs["specs/001-m0/tasks.md"] += (
+            "\n| TASK-001-01 | FR-001-01 | - | Dev | engine/a/ | Active | Alice | - |"
+        )
+        self.plan("invalid or duplicate package TASK-001-01")
+
+        # Invalid unit suffix -00
+        self.setUp()
+        self.mutate(self.work, "ONE-02", "ONE-00", "unknown or duplicate unit ONE-00")
+
+        # Duplicate phase row in docs/TASKS.md
+        self.setUp()
+        self.docs["docs/TASKS.md"] += "\n| [M0 dup](p) | 1 | TASK-001-01 | a |"
+        self.plan("duplicate phase M0")
+
+    def test_malformed_tasks_index_ranges_and_prereq_lists(self):
+        # Reversed range in docs/TASKS.md
+        self.mutate("docs/TASKS.md", "TASK-001-01", "TASK-001-05 至 01", "invalid task range")
+
+        # Malformed TASK token in docs/TASKS.md
+        self.setUp()
+        self.mutate("docs/TASKS.md", "TASK-001-01", "TASK-001-999", "malformed task reference")
+
+        # Malformed prerequisite list (trailing comma, space, duplicate)
+        for bad_dep, expected in (
+            ("ONE-01,", "malformed prerequisite list"),
+            ("ONE-01, ONE-01", "malformed prerequisite list"),
+            ("ONE-01,ONE-01", "duplicate prerequisite ONE-01"),
+        ):
+            with self.subTest(bad_dep=bad_dep):
+                self.setUp()
+                self.mutate(self.work, "next | ONE-01", f"next | {bad_dep}", expected)
+
+    def test_cycle_detection_self_direct_multihop_and_multiple_disconnected(self):
+        # 1. Self-loop on unit
+        self.mutate(self.work, "first | -", "first | ONE-01", "execution cycle: ONE-01 -> ONE-01")
+
+        # 2. Direct 2-node cycle
+        self.setUp()
+        self.mutate(self.work, "first | -", "first | ONE-02", "execution cycle: ONE-01 -> ONE-02 -> ONE-01")
+
+        # 3. Multiple disconnected cycles reported together deterministically
+        self.setUp()
+        self.docs[self.work] = self.docs[self.work].replace("first | -", "first | ONE-02", 1)
+        self.docs["specs/002-m1/work.md"] = self.docs["specs/002-m1/work.md"].replace(
+            "first | -", "first | TWO3-01", 1
+        )
+        errors = []
+        build(self.docs, rows, check_scopes, errors)
+        cycles = [e for e in errors if e.startswith("execution cycle:")]
+        self.assertEqual(cycles, [
+            "execution cycle: ONE-01 -> ONE-02 -> ONE-01",
+            "execution cycle: TWO3-01 -> TWO3-01",
+        ])
+
+    def test_reserved_units_without_device_do_not_collide_on_dash(self):
+        self.docs["specs/coverage.md"] = self.docs["specs/coverage.md"].replace(
+            "engine/a/ | 2", "engine/a/lib1/ | 1"
+        ) + "\n| ALT | M0 | TASK-001-01 | C | [mod](../docs/mod.md) §1 | engine/a/lib2/ | 1 |"
+        self.docs[self.work] = self.docs[self.work].replace(
+            "Planned | - | -", "Active | Alice | -", 1
+        ).replace(
+            "ONE-02 | next | ONE-01 | ok | failed | 1 | GPU | Planned | - | -",
+            "ALT-01 | next | - | ok | failed | 1 | - | Active | Bob | -",
+        )
+        units, _ = self.plan()
+        self.assertEqual([u["status"] for u in units[:2]], ["Active", "Active"])
+
+    def test_deterministic_output_and_errors_across_docs_dict_permutations(self):
+        # Valid registry: shuffled dict key orders must produce byte-identical JSON outputs
+        keys = list(self.docs.keys())
+        baseline_units, baseline_pkgs = self.plan()
+        baseline_json = json.dumps({"units": baseline_units, "packages": baseline_pkgs}, sort_keys=False)
+
+        for perm in (list(reversed(keys)), keys[2:] + keys[:2]):
+            reordered = {k: self.docs[k] for k in perm}
+            errs = []
+            u, p = build(reordered, rows, check_scopes, errs)
+            self.assertEqual(errs, [])
+            self.assertEqual(json.dumps({"units": u, "packages": p}, sort_keys=False), baseline_json)
+
+        # Invalid registry with multiple unmapped chapters + multiple cycles: errors list is identical
+        self.docs["docs/alpha.md"] = "## 1. Unmapped A"
+        self.docs["docs/zeta.md"] = "## 1. Unmapped Z"
+        self.docs[self.work] = self.docs[self.work].replace("first | -", "first | ONE-02", 1)
+        self.docs["specs/002-m1/work.md"] = self.docs["specs/002-m1/work.md"].replace(
+            "first | -", "first | TWO3-01", 1
+        )
+        bad_keys = list(self.docs.keys())
+        err_fwd, err_rev = [], []
+        build({k: self.docs[k] for k in bad_keys}, rows, check_scopes, err_fwd)
+        build({k: self.docs[k] for k in reversed(bad_keys)}, rows, check_scopes, err_rev)
+        self.assertTrue(err_fwd)
+        self.assertEqual(err_fwd, err_rev)
+
 
 class AssessmentTests(unittest.TestCase):
     def setUp(self):
@@ -221,6 +364,21 @@ class AssessmentTests(unittest.TestCase):
             with self.subTest(field=old):
                 self.lines[0] = original.replace(old, new)
                 self.assess(error)
+
+    def test_readiness_output_is_deterministic_regardless_of_row_order(self):
+        expected = self.assess()
+        self.lines.reverse()
+        self.assertEqual(self.assess(), expected)
+        self.lines = self.lines[7:] + self.lines[:7]
+        self.assertEqual(self.assess(), expected)
+
+    def test_readiness_rejects_invalid_domain_id_and_malformed_markdown(self):
+        self.lines[0] = self.lines[0].replace("01 |", "99 |", 1)
+        self.assess("invalid domain 99")
+
+        self.setUp()
+        self.lines[0] = "01 | d1 | L2 | 部分接入"
+        self.assess("expected 8 nonempty cells")
 
 
 if __name__ == "__main__":

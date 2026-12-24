@@ -1483,6 +1483,364 @@ class ProjectBuilderTests(unittest.TestCase):
             self.assertFalse(bad_trusted["ok"])
             self.assertTrue(any("UNTRUSTED_SIGNING_KEY" in e for e in bad_trusted["errors"]))
 
+    def test_e2e_multi_target_clean_exports_are_byte_deterministic_and_diff_build_detects_drift(self):
+        cases = (
+            ("web_static", ["--target", "web", "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot"]),
+            ("web_source", ["--target", "web", "--profile", "release-2d-web-source"]),
+            ("android_vulkan", ["--target", "android", "--profile", "release-2d-mobile", "--backend", "Vulkan"]),
+            ("android_gles3", ["--target", "android", "--profile", "release-2d-mobile", "--backend", "GLES3"]),
+            ("windows_static", ["--target", "windows", "--profile", "release-2d-windows-static"]),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proj = _make_sample_project(t / "proj")
+            for label, extra_args in cases:
+                with self.subTest(case=label):
+                    out_a = t / f"{label}_a"
+                    out_b = t / f"{label}_b"
+                    with (patch("nova_builder.pipeline._probe_compiler_version", return_value="det-mock"),
+                          patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                          patch("sys.stdout", io.StringIO())):
+                        rc_a = nova_build.main(["export", "--project", str(proj), "--out", str(out_a), *extra_args])
+                        rc_b = nova_build.main(["export", "--project", str(proj), "--out", str(out_b), *extra_args])
+                    self.assertEqual(rc_a, 0)
+                    self.assertEqual(rc_b, 0)
+
+                    # Every non-manifest file must be byte-for-byte identical across clean exports.
+                    files_a = {
+                        p.relative_to(out_a).as_posix(): sha256_hex(p.read_bytes())
+                        for p in sorted(out_a.rglob("*"))
+                        if p.is_file() and p.name != "build-manifest.json"
+                    }
+                    files_b = {
+                        p.relative_to(out_b).as_posix(): sha256_hex(p.read_bytes())
+                        for p in sorted(out_b.rglob("*"))
+                        if p.is_file() and p.name != "build-manifest.json"
+                    }
+                    self.assertEqual(files_a, files_b)
+
+                    m_a = json.loads((out_a / "build-manifest.json").read_text(encoding="utf-8"))
+                    m_b = json.loads((out_b / "build-manifest.json").read_text(encoding="utf-8"))
+                    for digest_key in ("shellDigest", "logicContentDigest", "derivedDigest", "schemaHash"):
+                        self.assertEqual(m_a[digest_key], m_b[digest_key], f"{label}: {digest_key} drifted")
+
+                    diff_out = io.StringIO()
+                    with patch("sys.stdout", diff_out):
+                        rc_diff = nova_build.main([
+                            "diff-build",
+                            "--base", str(out_a / "build-manifest.json"),
+                            "--new", str(out_b / "build-manifest.json"),
+                        ])
+                    self.assertEqual(rc_diff, 0)
+                    self.assertTrue(json.loads(diff_out.getvalue())["identical"])
+
+            # Mutating one project asset must cause diff-build to return 3 (non-identical).
+            out_base = t / "web_static_a"
+            (proj / "assets" / "level1.json").write_text('{"level":2,"scoreStep":25}\n', encoding="utf-8")
+            out_drift = t / "web_static_drift"
+            with (patch("nova_builder.pipeline._probe_compiler_version", return_value="det-mock"),
+                  patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                  patch("sys.stdout", io.StringIO())):
+                rc_drift = nova_build.main([
+                    "export", "--project", str(proj), "--target", "web",
+                    "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+                    "--out", str(out_drift),
+                ])
+            self.assertEqual(rc_drift, 0)
+            drift_buf = io.StringIO()
+            with patch("sys.stdout", drift_buf):
+                rc_diff_bad = nova_build.main([
+                    "diff-build",
+                    "--base", str(out_base / "build-manifest.json"),
+                    "--new", str(out_drift / "build-manifest.json"),
+                ])
+            self.assertEqual(rc_diff_bad, 3)
+            self.assertFalse(json.loads(drift_buf.getvalue())["identical"])
+
+    def test_e2e_warm_cache_matches_cold_export_and_corrupt_cache_index_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proj = _make_sample_project(t / "proj")
+            out_cold = t / "dist_cold"
+            out_warm = t / "dist_warm"
+            cache = t / "cache"
+            base_args = [
+                "export", "--project", str(proj), "--target", "web",
+                "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+            ]
+            with (patch("nova_builder.pipeline._probe_compiler_version", return_value="cache-mock"),
+                  patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                  patch("sys.stdout", io.StringIO())):
+                self.assertEqual(nova_build.main([*base_args, "--out", str(out_cold)]), 0)
+                self.assertEqual(nova_build.main([*base_args, "--out", str(out_warm), "--cache-dir", str(cache)]), 0)
+                # Second warm export hits populated cache.
+                self.assertEqual(nova_build.main([*base_args, "--out", str(out_warm), "--cache-dir", str(cache)]), 0)
+
+            diff = diff_builds(out_cold / "build-manifest.json", out_warm / "build-manifest.json", normalized=True)
+            self.assertTrue(diff["identical"], diff)
+            baseline = {
+                p.relative_to(out_warm).as_posix(): sha256_hex(p.read_bytes())
+                for p in sorted(out_warm.rglob("*")) if p.is_file()
+            }
+
+            # Corrupt build_cache.json syntax -> CLI must fail closed with rc=2 and preserve out_warm.
+            (cache / "build_cache.json").write_text("{corrupt json", encoding="utf-8")
+            err_buf = io.StringIO()
+            with (patch("nova_builder.pipeline._probe_compiler_version", return_value="cache-mock"),
+                  patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                  patch("sys.stderr", err_buf)):
+                rc_bad = nova_build.main([*base_args, "--out", str(out_warm), "--cache-dir", str(cache)])
+            self.assertEqual(rc_bad, 2)
+            payload = json.loads(err_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "corrupt_build_cache")
+            after = {
+                p.relative_to(out_warm).as_posix(): sha256_hex(p.read_bytes())
+                for p in sorted(out_warm.rglob("*")) if p.is_file()
+            }
+            self.assertEqual(after, baseline)
+
+    def test_e2e_cli_validate_negative_matrix_tampered_artifact_sig_and_malformed_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proj = _make_sample_project(t / "proj")
+            out = t / "dist_signed"
+            key = t / "sign.json"
+            seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+            key.write_text(json.dumps({"keyId": 7, "seedHex": seed_hex}), encoding="utf-8")
+
+            with (patch("nova_builder.pipeline._probe_compiler_version", return_value="val-mock"),
+                  patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                  patch("sys.stdout", io.StringIO())):
+                self.assertEqual(nova_build.main([
+                    "export", "--project", str(proj), "--target", "web",
+                    "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+                    "--signing-key", str(key), "--out", str(out),
+                ]), 0)
+
+            mpath = out / "build-manifest.json"
+            original_manifest = mpath.read_bytes()
+            val_ok_buf = io.StringIO()
+            with patch("sys.stdout", val_ok_buf):
+                self.assertEqual(nova_build.main(["validate", "--manifest", str(mpath), "--strict-licenses"]), 0)
+            self.assertTrue(json.loads(val_ok_buf.getvalue())["signatureVerified"])
+
+            # 1. Tamper 1 byte of an exported artifact -> rc=2
+            pak = out / "content" / "bootstrap.pak"
+            original_pak = pak.read_bytes()
+            pak.write_bytes(original_pak + b" ")
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                self.assertEqual(nova_build.main(["validate", "--manifest", str(mpath)]), 2)
+            self.assertFalse(json.loads(buf.getvalue())["ok"])
+            pak.write_bytes(original_pak)
+
+            # 2. Tamper Ed25519 signatureHex -> rc=2
+            mobj = json.loads(original_manifest.decode("utf-8"))
+            sig_hex = mobj["signing"]["signatureHex"]
+            mobj["signing"]["signatureHex"] = ("0" if sig_hex[0] != "0" else "1") + sig_hex[1:]
+            mpath.write_text(json.dumps(mobj, indent=2, sort_keys=True), encoding="utf-8")
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                self.assertEqual(nova_build.main(["validate", "--manifest", str(mpath)]), 2)
+            res_sig = json.loads(buf.getvalue())
+            self.assertFalse(res_sig["ok"])
+            self.assertFalse(res_sig["signatureVerified"])
+            mpath.write_bytes(original_manifest)
+
+            # 3. Malformed / non-object / duplicate-key JSON manifests fail closed with rc=2
+            for label, bad_text in (
+                ("truncated", '{"schemaVersion": 1,'),
+                ("array_root", "[]"),
+                ("duplicate_key", '{"target":"web","target":"ios"}'),
+            ):
+                with self.subTest(case=label):
+                    bad_manifest = t / f"bad_{label}.json"
+                    bad_manifest.write_text(bad_text, encoding="utf-8")
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with patch("sys.stdout", out_buf), patch("sys.stderr", err_buf):
+                        rc = nova_build.main(["validate", "--manifest", str(bad_manifest)])
+                    self.assertEqual(rc, 2)
+                    combined = out_buf.getvalue().strip() or err_buf.getvalue().strip()
+                    self.assertFalse(json.loads(combined)["ok"])
+
+    def test_e2e_cli_cross_target_backend_and_signing_key_negatives_preserve_prior_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proj = _make_sample_project(t / "proj")
+            out = t / "dist_web"
+            with (patch("nova_builder.pipeline._probe_compiler_version", return_value="neg-mock"),
+                  patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                  patch("sys.stdout", io.StringIO())):
+                self.assertEqual(nova_build.main([
+                    "export", "--project", str(proj), "--target", "web",
+                    "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+                    "--out", str(out),
+                ]), 0)
+            baseline = {
+                p.relative_to(out).as_posix(): sha256_hex(p.read_bytes())
+                for p in sorted(out.rglob("*")) if p.is_file()
+            }
+
+            bad_key_short = t / "short_key.json"
+            bad_key_short.write_text(json.dumps({"keyId": 1, "seedHex": "abcd"}), encoding="utf-8")
+            bad_key_json = t / "corrupt_key.json"
+            bad_key_json.write_text("{broken", encoding="utf-8")
+
+            negatives = (
+                ("android_missing_backend", ["--target", "android", "--profile", "release-2d-mobile"]),
+                ("windows_vulkan", ["--target", "windows", "--profile", "release-2d-windows-static", "--backend", "Vulkan"]),
+                ("web_d3d12", ["--target", "web", "--profile", "release-2d-web-static", "--backend", "D3D12"]),
+                ("ios_gles3", ["--target", "ios", "--profile", "release-2d-mobile", "--backend", "GLES3"]),
+                ("headless_web_profile", ["--target", "headless", "--profile", "release-2d-web-static"]),
+                ("short_signing_key", [
+                    "--target", "web", "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+                    "--signing-key", str(bad_key_short),
+                ]),
+                ("corrupt_signing_key", [
+                    "--target", "web", "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+                    "--signing-key", str(bad_key_json),
+                ]),
+            )
+            for label, extra in negatives:
+                with self.subTest(case=label):
+                    err_buf = io.StringIO()
+                    with (patch("nova_builder.pipeline._probe_compiler_version", return_value="neg-mock"),
+                          patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                          patch("sys.stderr", err_buf)):
+                        rc = nova_build.main(["export", "--project", str(proj), "--out", str(out), *extra])
+                    self.assertEqual(rc, 2)
+                    err_payload = json.loads(err_buf.getvalue())
+                    self.assertFalse(err_payload["ok"])
+                    after = {
+                        p.relative_to(out).as_posix(): sha256_hex(p.read_bytes())
+                        for p in sorted(out.rglob("*")) if p.is_file()
+                    }
+                    self.assertEqual(after, baseline)
+
+    def test_e2e_cli_checklist_determinism_and_missing_manifest_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proj = _make_sample_project(t / "proj")
+            out_web = t / "dist_web"
+            with (patch("nova_builder.pipeline._probe_compiler_version", return_value="chk-mock"),
+                  patch("nova_builder.pipeline._default_toolchain_env", return_value={}),
+                  patch("sys.stdout", io.StringIO())):
+                self.assertEqual(nova_build.main([
+                    "export", "--project", str(proj), "--target", "web",
+                    "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+                    "--out", str(out_web),
+                ]), 0)
+
+            chk_a = t / "checklist_a.json"
+            chk_b = t / "checklist_b.json"
+            with patch("sys.stdout", io.StringIO()):
+                self.assertEqual(nova_build.main([
+                    "checklist", "--manifests", str(out_web / "build-manifest.json"), "--out", str(chk_a),
+                ]), 0)
+                self.assertEqual(nova_build.main([
+                    "checklist", "--manifests", str(out_web / "build-manifest.json"), "--out", str(chk_b),
+                ]), 0)
+            self.assertEqual(chk_a.read_bytes(), chk_b.read_bytes())
+
+            # Missing manifest path fails closed with rc=2 and does not create output checklist file.
+            chk_missing = t / "checklist_missing.json"
+            err_buf = io.StringIO()
+            with patch("sys.stderr", err_buf):
+                rc_missing = nova_build.main([
+                    "checklist", "--manifests", str(t / "does_not_exist.json"), "--out", str(chk_missing),
+                ])
+            self.assertEqual(rc_missing, 2)
+            self.assertFalse(json.loads(err_buf.getvalue())["ok"])
+            self.assertFalse(chk_missing.exists())
+
+    def test_e2e_junction_and_nul_control_guards_preserve_existing_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            good_proj = _make_sample_project(t / "proj_good")
+            out = t / "dist_existing"
+            run_export_pipeline(
+                project_dir=good_proj,
+                target="web",
+                profile="release-2d-web-static",
+                web_script_profile="nano-aot",
+                out_dir=out,
+                templates_root=REPO_ROOT / "templates",
+            )
+            baseline = {
+                p.relative_to(out).as_posix(): sha256_hex(p.read_bytes())
+                for p in sorted(out.rglob("*")) if p.is_file()
+            }
+
+            # 1. NUL byte and Windows reserved device name in requiredProjectFiles rejected at Stage 1.
+            for label, bad_rel in (
+                ("nul_byte", "assets/bad\x00.json"),
+                ("reserved_con", "assets/CON.json"),
+                ("ctrl_char", "assets/bad\x07.json"),
+            ):
+                with self.subTest(case=label):
+                    p_bad = _make_sample_project(t / f"proj_{label}", overrides={
+                        "requiredProjectFiles": ["scripts/main.das", bad_rel],
+                    })
+                    with self.assertRaises(PipelineError) as ctx:
+                        run_export_pipeline(
+                            project_dir=p_bad,
+                            target="web",
+                            profile="release-2d-web-static",
+                            web_script_profile="nano-aot",
+                            out_dir=out,
+                            templates_root=REPO_ROOT / "templates",
+                        )
+                    self.assertEqual(ctx.exception.stage, "01_validate_config")
+                    self.assertEqual(ctx.exception.code, "path_traversal_rejected")
+                    self.assertEqual({
+                        p.relative_to(out).as_posix(): sha256_hex(p.read_bytes())
+                        for p in sorted(out.rglob("*")) if p.is_file()
+                    }, baseline)
+
+            # 2. NTFS junction / POSIX symlink inside project assets pointing outside root rejected fail-closed.
+            outside_dir = t / "outside_secret_dir"
+            outside_dir.mkdir()
+            (outside_dir / "leak.json").write_text('{"secret":true}\n', encoding="utf-8")
+            p_link = _make_sample_project(t / "proj_link", overrides={
+                "requiredProjectFiles": ["scripts/main.das", "assets/linked/leak.json", "ui/layout.rml", "ui/style.rcss"],
+            })
+            link_path = p_link / "assets" / "linked"
+            link_created = False
+            try:
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(outside_dir), str(link_path))
+                    link_created = True
+                else:
+                    os.symlink(outside_dir, link_path)
+                    link_created = True
+            except OSError:
+                link_created = False
+
+            if link_created:
+                try:
+                    with self.assertRaises(PipelineError) as ctx_link:
+                        run_export_pipeline(
+                            project_dir=p_link,
+                            target="web",
+                            profile="release-2d-web-static",
+                            web_script_profile="nano-aot",
+                            out_dir=out,
+                            templates_root=REPO_ROOT / "templates",
+                        )
+                    self.assertEqual(ctx_link.exception.stage, "01_validate_config")
+                    self.assertEqual(ctx_link.exception.code, "path_traversal_rejected")
+                    self.assertEqual({
+                        p.relative_to(out).as_posix(): sha256_hex(p.read_bytes())
+                        for p in sorted(out.rglob("*")) if p.is_file()
+                    }, baseline)
+                finally:
+                    if os.name == "nt" and link_path.exists():
+                        link_path.rmdir()
+                    elif link_path.is_symlink():
+                        link_path.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()
