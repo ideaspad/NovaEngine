@@ -943,6 +943,588 @@ NOVA_TEST_NOINLINE void Ref06HardeningGuards(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+NOVA_TEST_NOINLINE void Ref07Round8NameAndSealHardening(TestContext& context) {
+    TestAllocator allocator;
+    {
+        ClassDB db(allocator.Context());
+        constexpr size_t kMaxNameLen = kMaxReflectionNameLength;
+        constexpr size_t kMaxTextLen = kMaxReflectionTextLength;
+
+        // 1. InternName rejects empty/null, embedded NUL, invalid UTF-8, and oversized strings.
+        {
+            const uint64_t attemptsBefore = allocator.Attempts();
+            NOVA_CHECK(context, db.InternName(StringView()).Code() == ErrorCode::InvalidArgument);
+            NOVA_CHECK(context, db.InternName(StringView(nullptr, 8)).Code() == ErrorCode::InvalidArgument);
+            const char embeddedNul[] = {'a', 'b', '\0', 'c'};
+            NOVA_CHECK(context, db.InternName(StringView(embeddedNul, sizeof(embeddedNul))).Code() ==
+                                        ErrorCode::InvalidEncoding);
+            const char badUtf8[] = {'\xFF', '\xFE'};
+            NOVA_CHECK(context, db.InternName(StringView(badUtf8, sizeof(badUtf8))).Code() ==
+                                        ErrorCode::InvalidEncoding);
+            char oversizedText[kMaxTextLen + 2];
+            memset(oversizedText, 't', kMaxTextLen + 1);
+            oversizedText[kMaxTextLen + 1] = '\0';
+            NOVA_CHECK(context, db.InternName(StringView(oversizedText, kMaxTextLen + 1)).Code() ==
+                                        ErrorCode::OutOfCapacity);
+            NOVA_CHECK(context, allocator.Attempts() == attemptsBefore);
+        }
+
+        // 2. External-table malformed names (embedded NUL, control char, invalid UTF-8, oversized, stale)
+        //    rejected across type/property/alias/hint/deprecation/method/param/signal/enum/default StringName.
+        {
+            TestAllocator extAlloc;
+            StringInternTable extNames(extAlloc.Context());
+            const char nulText[] = {'b', 'a', '\0', 'd'};
+            const char ctrlText[] = "bad\nname";
+            const char badUtf8[] = {'\xC0', '\xAF'};
+            char exactName[kMaxNameLen + 1];
+            memset(exactName, 'n', kMaxNameLen);
+            exactName[kMaxNameLen] = '\0';
+            char overName[kMaxNameLen + 2];
+            memset(overName, 'o', kMaxNameLen + 1);
+            overName[kMaxNameLen + 1] = '\0';
+            char overText[kMaxTextLen + 2];
+            memset(overText, 'd', kMaxTextLen + 1);
+            overText[kMaxTextLen + 1] = '\0';
+
+            StringName nulSn;
+            StringName ctrlSn;
+            StringName badUtf8Sn;
+            StringName exactSn;
+            StringName overNameSn;
+            StringName overTextSn;
+            NOVA_CHECK(context, extNames.TryIntern(StringView(nulText, sizeof(nulText)), nulSn));
+            NOVA_CHECK(context, extNames.TryIntern(StringView(ctrlText), ctrlSn));
+            NOVA_CHECK(context, extNames.TryIntern(StringView(badUtf8, sizeof(badUtf8)), badUtf8Sn));
+            NOVA_CHECK(context, extNames.TryIntern(StringView(exactName, kMaxNameLen), exactSn));
+            NOVA_CHECK(context, extNames.TryIntern(StringView(overName, kMaxNameLen + 1), overNameSn));
+            NOVA_CHECK(context, extNames.TryIntern(StringView(overText, kMaxTextLen + 1), overTextSn));
+
+            StringName staleSn;
+            {
+                StringInternTable doomed(extAlloc.Context());
+                NOVA_CHECK(context, doomed.TryIntern(StringView("Gone"), staleSn));
+            }
+            NOVA_CHECK(context, staleSn.IsValid() && staleSn.View().Data() == nullptr);
+
+            const size_t typesBefore = db.TypeCount();
+            const size_t enumsBefore = db.EnumCount();
+            const uint64_t genBefore = db.Generation();
+
+            // Type names: embedded NUL, control char, invalid UTF-8, oversized, stale.
+            {
+                TypeInfo t = MakeType(db, 8101, "Placeholder");
+                t.name = nulSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.name = ctrlSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.name = badUtf8Sn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.name = overNameSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::OutOfCapacity);
+                t.name = staleSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidHandle);
+            }
+
+            // Property name, alias, optional hint/deprecationMessage, and default StringName validation.
+            {
+                TypeInfo t = MakeSimpleType(db, 8102, "PropBadNames", 1, "ok", VariantType::Int64,
+                                            Variant::FromInt64(0));
+                t.properties.TryGet(0)->name = nulSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.properties.TryGet(0)->name = overNameSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::OutOfCapacity);
+                t.properties.TryGet(0)->name = staleSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidHandle);
+
+                t.properties.TryGet(0)->name = Name(db, "ok");
+                t.properties.TryGet(0)->hint.tooltip = staleSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidHandle);
+                t.properties.TryGet(0)->hint.tooltip = nulSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.properties.TryGet(0)->hint.tooltip = overTextSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::OutOfCapacity);
+                t.properties.TryGet(0)->hint.tooltip = StringName();
+
+                t.properties.TryGet(0)->evolution.deprecationMessage = badUtf8Sn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.properties.TryGet(0)->evolution.deprecationMessage = StringName();
+
+                t.properties.TryGet(0)->evolution.aliases[0] = nulSn;
+                t.properties.TryGet(0)->evolution.aliasCount = 1;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.properties.TryGet(0)->evolution.aliases[0] = overNameSn;
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::OutOfCapacity);
+                t.properties.TryGet(0)->evolution.aliasCount = 0;
+
+                // Corrupted aliasCount > kMaxPropertyAliases must clamp safely in Aliases()/HasAlias().
+                PropertyEvolutionInfo corruptEvol{};
+                corruptEvol.aliasCount = 99u;
+                NOVA_CHECK(context, corruptEvol.Aliases().Size() == kMaxPropertyAliases);
+                NOVA_CHECK(context, !corruptEvol.HasAlias(StringView()));
+                NOVA_CHECK(context, !corruptEvol.HasAlias(StringView("missing")));
+
+                // TryAddAlias rejects stale, embedded NUL, control char, invalid UTF-8, and oversized names.
+                PropertyEvolutionInfo aliasGuard{};
+                NOVA_CHECK(context, !aliasGuard.TryAddAlias(staleSn));
+                NOVA_CHECK(context, !aliasGuard.TryAddAlias(nulSn));
+                NOVA_CHECK(context, !aliasGuard.TryAddAlias(ctrlSn));
+                NOVA_CHECK(context, !aliasGuard.TryAddAlias(badUtf8Sn));
+                NOVA_CHECK(context, !aliasGuard.TryAddAlias(overNameSn));
+                NOVA_CHECK(context, aliasGuard.TryAddAlias(exactSn));
+                NOVA_CHECK(context, !aliasGuard.TryAddAlias(exactSn)); // duplicate rejected
+                NOVA_CHECK(context, aliasGuard.aliasCount == 1u);
+
+                // Validation failure must NOT touch ClassDB allocator (0 allocations / no m_names pollution).
+                {
+                    TypeInfo noAllocFail = MakeSimpleType(db, 8109, "NoAllocFailType", 1, "v", VariantType::Int64,
+                                                          Variant::FromInt64(0));
+                    noAllocFail.properties.TryGet(0)->hint.tooltip = nulSn;
+                    const uint64_t attemptsBefore = allocator.Attempts();
+                    NOVA_CHECK(context, db.RegisterType(noAllocFail).Code() == ErrorCode::InvalidEncoding);
+                    NOVA_CHECK(context, allocator.Attempts() == attemptsBefore);
+                }
+            }
+            {
+                TypeInfo t = MakeSimpleType(db, 8103, "DefaultSnBad", 1, "tag", VariantType::StringName,
+                                            Variant::FromStringName(nulSn));
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.properties.TryGet(0)->defaultValue = Variant::FromStringName(badUtf8Sn);
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+                t.properties.TryGet(0)->defaultValue = Variant::FromStringName(overTextSn);
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::OutOfCapacity);
+            }
+
+            // Method, parameter, signal, enum, and enum value malformed names.
+            {
+                TypeInfo t = MakeType(db, 8104, "BadMemberNames");
+                MethodInfo m = MakeMethod(db, "ok_fn", VariantType::Nil);
+                m.name = ctrlSn;
+                (void)AddMethod(t, std::move(m));
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+
+                t.methods.Clear();
+                MethodInfo m2 = MakeMethod(db, "ok_fn", VariantType::Nil);
+                ParameterInfo p = MakeParameter(db, "ok_p", VariantType::Int64);
+                p.name = overNameSn;
+                (void)AddParameter(m2, p);
+                (void)AddMethod(t, std::move(m2));
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::OutOfCapacity);
+
+                t.methods.Clear();
+                SignalInfo sig;
+                sig.name = nulSn;
+                sig.payloadFields = Array<ParameterInfo>(db.Allocator());
+                (void)t.signals.Reserve(1);
+                (void)t.signals.TryPushBack(std::move(sig));
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::InvalidEncoding);
+
+                // Duplicate signal name within type rejected transactionally.
+                t.signals.Clear();
+                SignalInfo s1;
+                s1.name = Name(db, "dup_sig");
+                s1.payloadFields = Array<ParameterInfo>(db.Allocator());
+                SignalInfo s2;
+                s2.name = Name(db, "dup_sig");
+                s2.payloadFields = Array<ParameterInfo>(db.Allocator());
+                (void)t.signals.Reserve(2);
+                (void)t.signals.TryPushBack(std::move(s1));
+                (void)t.signals.TryPushBack(std::move(s2));
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::AlreadyExists);
+
+                // Cross-property alias 2-cycle rejected transactionally.
+                t.signals.Clear();
+                PropertyInfo cycA = MakeProperty(db, 1, "alpha", VariantType::Int64, PropertyFlags::Save,
+                                                 Variant::FromInt64(0));
+                PropertyInfo cycB = MakeProperty(db, 2, "beta", VariantType::Int64, PropertyFlags::Save,
+                                                 Variant::FromInt64(0));
+                NOVA_CHECK(context, cycA.evolution.TryAddAlias(Name(db, "beta")));
+                NOVA_CHECK(context, cycB.evolution.TryAddAlias(Name(db, "alpha")));
+                (void)AddProperty(t, cycA);
+                (void)AddProperty(t, cycB);
+                NOVA_CHECK(context, db.RegisterType(t).Code() == ErrorCode::AlreadyExists);
+            }
+            {
+                EnumInfo e = MakeEnum(db, 811, "Placeholder");
+                (void)AddEnumValue(e, db, "Valid", 1);
+                e.name = nulSn;
+                NOVA_CHECK(context, db.RegisterEnum(e).Code() == ErrorCode::InvalidEncoding);
+                e.name = overNameSn;
+                NOVA_CHECK(context, db.RegisterEnum(e).Code() == ErrorCode::OutOfCapacity);
+                e.name = staleSn;
+                NOVA_CHECK(context, db.RegisterEnum(e).Code() == ErrorCode::InvalidHandle);
+                e.name = Name(db, "ValidEnumName");
+                e.values.TryGet(0)->name = ctrlSn;
+                NOVA_CHECK(context, db.RegisterEnum(e).Code() == ErrorCode::InvalidEncoding);
+                e.values.TryGet(0)->name = overNameSn;
+                NOVA_CHECK(context, db.RegisterEnum(e).Code() == ErrorCode::OutOfCapacity);
+            }
+
+            NOVA_CHECK(context, db.TypeCount() == typesBefore && db.EnumCount() == enumsBefore &&
+                                        db.Generation() == genBefore);
+
+            // Exact max identifier length (256 bytes) MUST succeed.
+            {
+                TypeInfo exactType = MakeType(db, 8105, "Placeholder");
+                exactType.name = exactSn;
+                (void)AddProperty(exactType, MakeProperty(db, 1, "p", VariantType::Int64, PropertyFlags::Save,
+                                                          Variant::FromInt64(7)));
+                exactType.properties.TryGet(0)->name = exactSn;
+                NOVA_CHECK(context, db.RegisterType(exactType).IsOk());
+                NOVA_CHECK(context, db.FindByName(StringView(exactName, kMaxNameLen)) != nullptr);
+            }
+            extNames.Release();
+            NOVA_CHECK(context, extAlloc.ActiveBlocks() == 0);
+        }
+
+        // 3. Invalid enum / type-kind values and ResolveMethod hardening.
+        {
+            EnumInfo mode = MakeEnum(db, 812, "R8Mode");
+            (void)AddEnumValue(mode, db, "Off", 10);
+            (void)AddEnumValue(mode, db, "On", 20);
+            NOVA_CHECK(context, db.RegisterEnum(mode).IsOk());
+
+            const size_t typesBefore = db.TypeCount();
+            const uint64_t genBefore = db.Generation();
+
+            // Unrecognized VariantType (200) must return InvalidArgument, NOT UnsupportedPlatform.
+            {
+                TypeInfo badPropType = MakeSimpleType(db, 8110, "BadPropKind", 1, "x",
+                                                      static_cast<VariantType>(200), Variant::FromInt64(0));
+                NOVA_CHECK(context, db.RegisterType(badPropType).Code() == ErrorCode::InvalidArgument);
+            }
+            {
+                TypeInfo badRetType = MakeType(db, 8111, "BadRetKind");
+                MethodInfo m = MakeMethod(db, "f", static_cast<VariantType>(200));
+                (void)AddMethod(badRetType, std::move(m));
+                NOVA_CHECK(context, db.RegisterType(badRetType).Code() == ErrorCode::InvalidArgument);
+            }
+            {
+                TypeInfo badParamType = MakeType(db, 8112, "BadParamKind");
+                MethodInfo m = MakeMethod(db, "f", VariantType::Nil);
+                (void)AddParameter(m, MakeParameter(db, "a", static_cast<VariantType>(kVariantTypeCount)));
+                (void)AddMethod(badParamType, std::move(m));
+                NOVA_CHECK(context, db.RegisterType(badParamType).Code() == ErrorCode::InvalidArgument);
+            }
+            // Void method with non-zero returnTypeGuid, and enum returnTypeGuid with non-Int64 returnType.
+            {
+                TypeInfo voidWithGuid = MakeType(db, 8113, "VoidWithRetGuid");
+                MethodInfo m = MakeMethod(db, "f", VariantType::Nil);
+                m.returnTypeGuid = 812;
+                (void)AddMethod(voidWithGuid, std::move(m));
+                NOVA_CHECK(context, db.RegisterType(voidWithGuid).Code() == ErrorCode::InvalidArgument);
+            }
+            {
+                TypeInfo badEnumRet = MakeType(db, 8114, "BadEnumRet");
+                MethodInfo m = MakeMethod(db, "f", VariantType::Float64);
+                m.returnTypeGuid = 812;
+                (void)AddMethod(badEnumRet, std::move(m));
+                NOVA_CHECK(context, db.RegisterType(badEnumRet).Code() == ErrorCode::InvalidArgument);
+            }
+            // Property referencing registered enum via exactTypeGuid: must be Int64 with valid enum member default.
+            {
+                TypeInfo badEnumPropType = MakeSimpleType(db, 8115, "BadEnumPropType", 1, "m", VariantType::Float64,
+                                                          Variant::FromFloat64(10.0));
+                badEnumPropType.properties.TryGet(0)->exactTypeGuid = 812;
+                NOVA_CHECK(context, db.RegisterType(badEnumPropType).Code() == ErrorCode::InvalidArgument);
+
+                TypeInfo badEnumPropDefault = MakeSimpleType(db, 8116, "BadEnumPropDefault", 1, "m",
+                                                             VariantType::Int64, Variant::FromInt64(99));
+                badEnumPropDefault.properties.TryGet(0)->exactTypeGuid = 812;
+                NOVA_CHECK(context, db.RegisterType(badEnumPropDefault).Code() == ErrorCode::InvalidArgument);
+            }
+            // Unknown CompatibilityPolicy rejected.
+            {
+                TypeInfo badPolicy = MakeType(db, 8117, "BadPolicy");
+                badPolicy.compatibilityPolicy = static_cast<CompatibilityPolicy>(99);
+                NOVA_CHECK(context, db.RegisterType(badPolicy).Code() == ErrorCode::InvalidArgument);
+            }
+            NOVA_CHECK(context, db.TypeCount() == typesBefore && db.Generation() == genBefore);
+
+            // Valid enum property + method for ResolveMethod hardening.
+            TypeInfo good = MakeSimpleType(db, 8118, "GoodR8Type", 1, "m", VariantType::Int64, Variant::FromInt64(10));
+            good.properties.TryGet(0)->exactTypeGuid = 812;
+            MethodInfo fn = MakeMethod(db, "ping", VariantType::Int64);
+            (void)AddParameter(fn, MakeParameter(db, "a", VariantType::Int64));
+            (void)AddMethod(good, std::move(fn));
+            const Result<TypeID> goodId = db.RegisterType(good);
+            NOVA_CHECK(context, goodId.IsOk());
+
+            if (goodId.IsOk()) {
+                const StringName pingName = Name(db, "ping");
+                const VariantType badTag[1] = {static_cast<VariantType>(200)};
+                const VariantType arrTag[1] = {VariantType::Array};
+                NOVA_CHECK(context, db.ResolveMethod(goodId.Value(), pingName, Span<const VariantType>(badTag, 1))
+                                            .Code() == ErrorCode::InvalidArgument);
+                NOVA_CHECK(context, db.ResolveMethod(goodId.Value(), pingName, Span<const VariantType>(arrTag, 1))
+                                            .Code() == ErrorCode::UnsupportedPlatform);
+                VariantType tooManyArgs[17];
+                for (size_t i = 0; i < 17; ++i) {
+                    tooManyArgs[i] = VariantType::Int64;
+                }
+                NOVA_CHECK(context, db.ResolveMethod(goodId.Value(), pingName, Span<const VariantType>(tooManyArgs, 17))
+                                            .Code() == ErrorCode::OutOfCapacity);
+
+                StringName staleMethodName;
+                {
+                    StringInternTable tempTable(allocator.Context());
+                    NOVA_CHECK(context, tempTable.TryIntern(StringView("ping"), staleMethodName));
+                }
+                const VariantType okArg[1] = {VariantType::Int64};
+                NOVA_CHECK(context, db.ResolveMethod(goodId.Value(), staleMethodName, Span<const VariantType>(okArg, 1))
+                                            .Code() == ErrorCode::InvalidHandle);
+            }
+        }
+
+        // 4. Post-freeze (post-seal) mutation rejection including InternName(new) while preserving read-only InternName(existing).
+        {
+            allocator.FailAll();
+            NOVA_CHECK(context, db.Freeze().IsOk() && db.IsFrozen());
+            allocator.AllowAll();
+
+            const uint64_t blocksWhileFrozen = allocator.ActiveBlocks();
+            const uint64_t genWhileFrozen = db.Generation();
+
+            const Result<StringName> existingLookup = db.InternName(StringView("GoodR8Type"));
+            NOVA_CHECK(context, existingLookup.IsOk() && existingLookup.Value().View() == StringView("GoodR8Type"));
+
+            const Result<StringName> blockedNewName = db.InternName(StringView("MustNotInternAfterFreeze"));
+            NOVA_CHECK(context, blockedNewName.IsErr() && blockedNewName.Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, allocator.ActiveBlocks() == blocksWhileFrozen && db.Generation() == genWhileFrozen);
+            NOVA_CHECK(context, db.FindByName(StringView("MustNotInternAfterFreeze")) == nullptr);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+NOVA_TEST_NOINLINE void Ref08OomRollbackAndDeterministicOrdering(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // 1. OOM rollback sweep for RegisterEnum & RegisterType with external names, string defaults, methods, signals.
+        TestAllocator scratchAlloc;
+        StringInternTable extNames(scratchAlloc.Context());
+        auto extName = [&](const char* text) -> StringName {
+            StringName out;
+            NOVA_CHECK(context, extNames.TryIntern(StringView(text), out));
+            return out;
+        };
+
+        // Helper allocator that fails on exact Nth allocation after FailOnNth().
+        class StepFailAllocator final : public IAllocator {
+        public:
+            explicit StepFailAllocator(TestAllocator& inner) noexcept
+                : m_inner(inner), m_instanceId(NextAllocatorInstanceId()) {}
+            ~StepFailAllocator() override = default;
+            [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_instanceId; }
+            [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+            void FailOnNth(uint64_t nth) noexcept {
+                m_count = 0;
+                m_failOn = nth;
+            }
+            void AllowAll() noexcept {
+                m_count = 0;
+                m_failOn = 0;
+            }
+            [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+                ++m_count;
+                if (m_failOn != 0 && m_count == m_failOn) {
+                    return nullptr;
+                }
+                return m_inner.Allocate(sizeBytes, alignment);
+            }
+            [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+                return m_inner.Deallocate(ptr, sizeBytes, alignment);
+            }
+
+        private:
+            TestAllocator& m_inner;
+            uint64_t m_instanceId = 0;
+            uint64_t m_count = 0;
+            uint64_t m_failOn = 0;
+        };
+
+        // 1a. Exhaustive OOM rollback sweep on RegisterEnum (0 leaks, no partial enum, retry succeeds).
+        {
+            EnumInfo enumCand;
+            enumCand.enumGuid = 9501;
+            enumCand.name = extName("OomEnum");
+            enumCand.values = Array<EnumValueInfo>(scratchAlloc.Context());
+            (void)enumCand.values.Reserve(3);
+            (void)enumCand.values.TryPushBack(EnumValueInfo{extName("E0"), 10});
+            (void)enumCand.values.TryPushBack(EnumValueInfo{extName("E1"), 20});
+            (void)enumCand.values.TryPushBack(EnumValueInfo{extName("E2"), 30});
+
+            bool reachedSuccess = false;
+            for (uint64_t step = 1; step <= 32; ++step) {
+                TestAllocator inner;
+                StepFailAllocator fault(inner);
+                {
+                    ClassDB db(fault.Context());
+                    EnumInfo base = MakeEnum(db, 9500, "KeepEnum");
+                    (void)AddEnumValue(base, db, "K", 1);
+                    NOVA_CHECK(context, db.RegisterEnum(base).IsOk());
+
+                    const size_t enumsBefore = db.EnumCount();
+                    const uint64_t genBefore = db.Generation();
+                    fault.FailOnNth(step);
+                    const Result<void> res = db.RegisterEnum(enumCand);
+                    fault.AllowAll();
+                    if (res.IsErr()) {
+                        NOVA_CHECK(context, res.Code() == ErrorCode::OutOfMemory);
+                        NOVA_CHECK(context, db.EnumCount() == enumsBefore && db.Generation() == genBefore);
+                        NOVA_CHECK(context, db.FindEnumByGuid(9501) == nullptr &&
+                                                    db.FindEnumByName(StringView("OomEnum")) == nullptr);
+                        NOVA_CHECK(context, db.FindEnumByGuid(9500) != nullptr);
+                        // Retry with allocation restored MUST succeed cleanly.
+                        NOVA_CHECK(context, db.RegisterEnum(enumCand).IsOk());
+                        NOVA_CHECK(context, db.EnumCount() == enumsBefore + 1 && db.FindEnumByGuid(9501) != nullptr);
+                    } else {
+                        reachedSuccess = true;
+                        NOVA_CHECK(context, db.EnumCount() == enumsBefore + 1 && db.FindEnumByGuid(9501) != nullptr);
+                        break;
+                    }
+                }
+                NOVA_CHECK(context, inner.ActiveBlocks() == 0 && inner.ActiveBytes() == 0);
+            }
+            NOVA_CHECK(context, reachedSuccess);
+        }
+
+        // 1b. Exhaustive OOM rollback sweep on RegisterType with external names, String/StringName defaults,
+        //     aliases, methods, signals, and tombstones.
+        {
+            Variant strDef;
+            NOVA_CHECK(context, strDef.TrySetString(scratchAlloc.Context(), StringView("oom_string_default")));
+            TypeInfo typeCand;
+            typeCand.typeGuid = 9601;
+            typeCand.name = extName("OomRichType");
+            typeCand.size = 64;
+            typeCand.alignment = 8;
+            typeCand.properties = Array<PropertyInfo>(scratchAlloc.Context());
+            typeCand.methods = Array<MethodInfo>(scratchAlloc.Context());
+            typeCand.signals = Array<SignalInfo>(scratchAlloc.Context());
+            typeCand.tombstoneFieldIds = Array<uint64_t>(scratchAlloc.Context());
+
+            PropertyInfo p0;
+            p0.stableFieldId = 1;
+            p0.name = extName("title");
+            p0.variantType = VariantType::String;
+            p0.flags = PropertyFlags::Save;
+            p0.defaultValue = strDef;
+            p0.hint.group = extName("GroupA");
+            p0.hint.tooltip = extName("TooltipA");
+            (void)p0.evolution.TryAddAlias(extName("legacy_title"));
+            PropertyInfo p1;
+            p1.stableFieldId = 2;
+            p1.name = extName("tag");
+            p1.variantType = VariantType::StringName;
+            p1.flags = PropertyFlags::Export;
+            p1.defaultValue = Variant::FromStringName(extName("TagVal"));
+            (void)typeCand.properties.Reserve(2);
+            (void)typeCand.properties.TryPushBack(p0);
+            (void)typeCand.properties.TryPushBack(p1);
+
+            MethodInfo m0;
+            m0.name = extName("run");
+            m0.returnType = VariantType::Int64;
+            m0.parameters = Array<ParameterInfo>(scratchAlloc.Context());
+            ParameterInfo mp0;
+            mp0.name = extName("msg");
+            mp0.variantType = VariantType::String;
+            mp0.hasDefaultValue = true;
+            mp0.defaultValue = strDef;
+            (void)m0.parameters.Reserve(1);
+            (void)m0.parameters.TryPushBack(mp0);
+            (void)typeCand.methods.Reserve(1);
+            (void)typeCand.methods.TryPushBack(std::move(m0));
+
+            SignalInfo s0;
+            s0.name = extName("on_run");
+            s0.payloadFields = Array<ParameterInfo>(scratchAlloc.Context());
+            ParameterInfo sp0;
+            sp0.name = extName("code");
+            sp0.variantType = VariantType::Int64;
+            (void)s0.payloadFields.Reserve(1);
+            (void)s0.payloadFields.TryPushBack(sp0);
+            (void)typeCand.signals.Reserve(1);
+            (void)typeCand.signals.TryPushBack(std::move(s0));
+
+            (void)typeCand.tombstoneFieldIds.Reserve(2);
+            (void)typeCand.tombstoneFieldIds.TryPushBack(90);
+            (void)typeCand.tombstoneFieldIds.TryPushBack(91);
+
+            bool reachedSuccess = false;
+            for (uint64_t step = 1; step <= 64; ++step) {
+                TestAllocator inner;
+                StepFailAllocator fault(inner);
+                {
+                    ClassDB db(fault.Context());
+                    NOVA_CHECK(context, db.RegisterType(MakeSimpleType(db, 9600, "KeepType", 1, "x",
+                                                                       VariantType::Int64, Variant::FromInt64(0)))
+                                                .IsOk());
+
+                    const size_t typesBefore = db.TypeCount();
+                    const uint64_t genBefore = db.Generation();
+                    fault.FailOnNth(step);
+                    const Result<TypeID> res = db.RegisterType(typeCand);
+                    fault.AllowAll();
+                    if (res.IsErr()) {
+                        NOVA_CHECK(context, res.Code() == ErrorCode::OutOfMemory);
+                        NOVA_CHECK(context, db.TypeCount() == typesBefore && db.Generation() == genBefore);
+                        NOVA_CHECK(context, db.FindByGuid(9601) == nullptr &&
+                                                    db.FindByName(StringView("OomRichType")) == nullptr &&
+                                                    db.FindById(static_cast<TypeID>(typesBefore + 1)) == nullptr);
+                        NOVA_CHECK(context, db.FindByGuid(9600) != nullptr);
+                        // Retry with allocation restored MUST succeed cleanly.
+                        const Result<TypeID> retry = db.RegisterType(typeCand);
+                        NOVA_CHECK(context, retry.IsOk() && db.TypeCount() == typesBefore + 1 &&
+                                                    db.FindByGuid(9601) != nullptr);
+                    } else {
+                        reachedSuccess = true;
+                        NOVA_CHECK(context, db.TypeCount() == typesBefore + 1 && db.FindByGuid(9601) != nullptr);
+                        break;
+                    }
+                }
+                NOVA_CHECK(context, inner.ActiveBlocks() == 0 && inner.ActiveBytes() == 0);
+            }
+            NOVA_CHECK(context, reachedSuccess);
+        }
+
+        // 2. Deterministic iteration & lookup ordering across multiple FlatHashMap rehashes (>20 types & enums).
+        {
+            ClassDB db(allocator.Context());
+            constexpr size_t kCount = 24;
+            for (size_t i = 0; i < kCount; ++i) {
+                char enumNameBuf[32];
+                snprintf(enumNameBuf, sizeof(enumNameBuf), "DetEnum_%02u", static_cast<unsigned>(i));
+                EnumInfo e = MakeEnum(db, 10000u + i, enumNameBuf);
+                (void)AddEnumValue(e, db, "V0", static_cast<int64_t>(i));
+                NOVA_CHECK(context, db.RegisterEnum(e).IsOk());
+
+                char typeNameBuf[32];
+                snprintf(typeNameBuf, sizeof(typeNameBuf), "DetType_%02u", static_cast<unsigned>(i));
+                TypeInfo t = MakeSimpleType(db, 20000u + i, typeNameBuf, 100u + i, "field", VariantType::Int64,
+                                            Variant::FromInt64(static_cast<int64_t>(i)));
+                NOVA_CHECK(context, db.RegisterType(t).IsOk());
+            }
+            NOVA_CHECK(context, db.Freeze().IsOk());
+            NOVA_CHECK(context, db.EnumCount() == kCount && db.TypeCount() == kCount);
+            NOVA_CHECK(context, db.EnumAt(kCount) == nullptr && db.TypeAt(kCount) == nullptr);
+            for (size_t i = 0; i < kCount; ++i) {
+                const EnumInfo* e = db.EnumAt(i);
+                const TypeInfo* t = db.TypeAt(i);
+                NOVA_CHECK(context, e != nullptr && e->enumGuid == 10000u + i && db.FindEnumByGuid(e->enumGuid) == e &&
+                                            db.FindEnumByName(e->name.View()) == e);
+                NOVA_CHECK(context, t != nullptr && t->typeGuid == 20000u + i &&
+                                            t->typeId == static_cast<TypeID>(i + 1) && db.FindById(t->typeId) == t &&
+                                            db.FindByGuid(t->typeGuid) == t && db.FindByName(t->name) == t);
+            }
+        }
+        extNames.Release();
+        NOVA_CHECK(context, scratchAlloc.ActiveBlocks() == 0 && scratchAlloc.ActiveBytes() == 0);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
+}
+
 } // namespace
 
 void RunRegistryTests(TestContext& context) {
@@ -952,6 +1534,9 @@ void RunRegistryTests(TestContext& context) {
     RunCase(context, "REF-04 defaults and enum validation", Ref04DefaultsAndEnums);
     RunCase(context, "REF-05 Freeze, cached generations and Reset rebuild", Ref05FreezeCacheAndResetInvalidation);
     RunCase(context, "REF-06 overload/duplicate-param/Nil-prop/non-finite/GUID collision guards", Ref06HardeningGuards);
+    RunCase(context, "REF-07 name/UTF-8/NUL/length/enum/type-kind/freeze hardening", Ref07Round8NameAndSealHardening);
+    RunCase(context, "REF-08 OOM rollback and deterministic lookup/iteration ordering",
+            Ref08OomRollbackAndDeterministicOrdering);
 }
 
 } // namespace nova::test

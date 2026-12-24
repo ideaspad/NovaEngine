@@ -17,21 +17,113 @@ constexpr const char* kSource = "Reflection.ClassDB";
     return Error{code, StringView(kSource), StringView(message), position};
 }
 
+[[nodiscard]] uint32_t SaturatePosition(size_t offset) noexcept {
+    return offset > static_cast<size_t>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(offset);
+}
+
 [[nodiscard]] bool EqualName(const StringName& left, const StringName& right) noexcept {
     if (!left.IsValid() || !right.IsValid()) {
         return left.IsValid() == right.IsValid();
     }
-    return left.View() == right.View();
+    const StringView leftView = left.View();
+    const StringView rightView = right.View();
+    if (leftView.Data() == nullptr || rightView.Data() == nullptr) {
+        return false;
+    }
+    return leftView == rightView;
 }
 
-[[nodiscard]] bool IsValidRequiredName(const StringName& name) noexcept {
-    return name.IsValid() && !name.View().IsEmpty();
+[[nodiscard]] bool ValidateIdentifierView(StringView view, const char* what, uint32_t position, Error& error) noexcept {
+    if (view.Data() == nullptr || view.IsEmpty()) {
+        error = MakeError(ErrorCode::InvalidArgument, what, position);
+        return false;
+    }
+    if (view.Size() > kMaxReflectionNameLength) {
+        error = MakeError(ErrorCode::OutOfCapacity, "reflection identifier exceeds maximum length", position);
+        return false;
+    }
+    for (size_t i = 0; i < view.Size(); ++i) {
+        const unsigned char byte = static_cast<unsigned char>(view[i]);
+        if (byte < 0x20u || byte == 0x7Fu) {
+            error = MakeError(ErrorCode::InvalidEncoding, "reflection identifier contains NUL or control byte",
+                              position);
+            return false;
+        }
+    }
+    if (!view.CheckUtf8().IsValid()) {
+        error = MakeError(ErrorCode::InvalidEncoding, "reflection identifier is not valid UTF-8", position);
+        return false;
+    }
+    return true;
 }
 
-constexpr uint32_t kKnownPropertyFlagsMask =
-        static_cast<uint32_t>(PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Export |
-                              PropertyFlags::Observe | PropertyFlags::Transient | PropertyFlags::Save |
-                              PropertyFlags::Replicated | PropertyFlags::Animatable);
+[[nodiscard]] bool ValidateRequiredName(const StringName& name, const char* what, uint32_t position,
+                                        Error& error) noexcept {
+    if (!name.IsValid()) {
+        error = MakeError(ErrorCode::InvalidArgument, what, position);
+        return false;
+    }
+    const StringView view = name.View();
+    if (view.Data() == nullptr) {
+        error = MakeError(ErrorCode::InvalidHandle, "stale name handle", position);
+        return false;
+    }
+    return ValidateIdentifierView(view, what, position, error);
+}
+
+[[nodiscard]] bool ValidateOptionalText(const StringName& text, uint32_t position, Error& error) noexcept {
+    if (!text.IsValid()) {
+        return true;
+    }
+    const StringView view = text.View();
+    if (view.Data() == nullptr) {
+        error = MakeError(ErrorCode::InvalidHandle, "stale optional text handle", position);
+        return false;
+    }
+    if (view.Size() > kMaxReflectionTextLength) {
+        error = MakeError(ErrorCode::OutOfCapacity, "optional reflection text exceeds maximum length", position);
+        return false;
+    }
+    if (view.ContainsEmbeddedNul()) {
+        error = MakeError(ErrorCode::InvalidEncoding, "optional reflection text contains embedded NUL", position);
+        return false;
+    }
+    if (!view.CheckUtf8().IsValid()) {
+        error = MakeError(ErrorCode::InvalidEncoding, "optional reflection text is not valid UTF-8", position);
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool ValidateVariantTypeKind(VariantType type, bool allowNil, const char* nilMessage,
+                                           const char* unsupportedMessage, uint32_t position, Error& error) noexcept {
+    if (!IsKnownVariantType(type)) {
+        error = MakeError(ErrorCode::InvalidArgument, "unrecognized variant type", position);
+        return false;
+    }
+    if (!allowNil && type == VariantType::Nil) {
+        error = MakeError(ErrorCode::InvalidArgument, nilMessage, position);
+        return false;
+    }
+    if (!IsSupportedVariantType(type)) {
+        error = MakeError(ErrorCode::UnsupportedPlatform, unsupportedMessage, position);
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool EnumContainsValue(const EnumInfo& enumInfo, int64_t value) noexcept {
+    for (size_t i = 0; i < enumInfo.values.Size(); ++i) {
+        if (enumInfo.values.TryGet(i)->value == value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] uint64_t NextGeneration(uint64_t current) noexcept {
+    return current == UINT64_MAX ? 1u : (current + 1u);
+}
 
 [[nodiscard]] bool HasFiniteDefaultValue(const Variant& value) noexcept {
     switch (value.Type()) {
@@ -69,34 +161,74 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     }
 }
 
+[[nodiscard]] bool ValidateDefaultVariant(const Variant& value, VariantType expectedType, const char* mismatchMessage,
+                                          const char* nonFiniteMessage, uint32_t position, Error& error) noexcept {
+    const Result<void> valid = value.Validate();
+    if (valid.IsErr()) {
+        error = MakeError(valid.Code(), mismatchMessage, position);
+        return false;
+    }
+    if (value.Type() != expectedType) {
+        error = MakeError(ErrorCode::InvalidArgument, mismatchMessage, position);
+        return false;
+    }
+    if (!HasFiniteDefaultValue(value)) {
+        error = MakeError(ErrorCode::InvalidArgument, nonFiniteMessage, position);
+        return false;
+    }
+    if (value.Type() == VariantType::StringName) {
+        StringName sn;
+        if (!value.TryGetStringName(sn)) {
+            error = MakeError(ErrorCode::InvalidHandle, "invalid StringName default", position);
+            return false;
+        }
+        const StringView view = sn.View();
+        if (view.Data() == nullptr) {
+            error = MakeError(ErrorCode::InvalidHandle, "stale StringName default", position);
+            return false;
+        }
+        if (view.Size() > kMaxReflectionTextLength) {
+            error = MakeError(ErrorCode::OutOfCapacity, "default StringName exceeds maximum length", position);
+            return false;
+        }
+        if (view.ContainsEmbeddedNul() || !view.CheckUtf8().IsValid()) {
+            error = MakeError(ErrorCode::InvalidEncoding, "default StringName contains NUL or invalid UTF-8", position);
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool InternRequired(StringInternTable& names, const StringName& source, StringName& destination,
-                                  const char* what, Error& error) noexcept {
-    if (!IsValidRequiredName(source)) {
-        error = MakeError(ErrorCode::InvalidArgument, what, 0);
+                                  const char* what, uint32_t position, Error& error) noexcept {
+    if (!ValidateRequiredName(source, what, position, error)) {
         return false;
     }
     if (!names.TryIntern(source.View(), destination)) {
-        error = MakeError(ErrorCode::OutOfMemory, "name intern allocation failed", 0);
+        error = MakeError(ErrorCode::OutOfMemory, "name intern allocation failed", position);
         return false;
     }
     return true;
 }
 
 [[nodiscard]] bool InternOptional(StringInternTable& names, const StringName& source, StringName& destination,
-                                  Error& error) noexcept {
+                                  uint32_t position, Error& error) noexcept {
     if (!source.IsValid()) {
         destination = StringName();
         return true;
     }
+    if (!ValidateOptionalText(source, position, error)) {
+        return false;
+    }
     if (!names.TryIntern(source.View(), destination)) {
-        error = MakeError(ErrorCode::OutOfMemory, "hint name intern allocation failed", 0);
+        error = MakeError(ErrorCode::OutOfMemory, "hint name intern allocation failed", position);
         return false;
     }
     return true;
 }
 
-[[nodiscard]] bool DeepCopyDefaultVariant(const Variant& source, AllocatorContext allocator, StringInternTable& names,
-                                          Variant& destination, const char* what, Error& error) noexcept {
+[[nodiscard]] bool DeepCopyNonStringNameDefault(const Variant& source, AllocatorContext allocator, Variant& destination,
+                                                const char* what, Error& error) noexcept {
     if (source.Validate().IsErr()) {
         error = MakeError(ErrorCode::InvalidArgument, what, 0);
         return false;
@@ -109,17 +241,6 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         return true;
     }
     if (source.Type() == VariantType::StringName) {
-        StringName sourceName;
-        if (!source.TryGetStringName(sourceName)) {
-            error = MakeError(ErrorCode::InvalidArgument, what, 0);
-            return false;
-        }
-        StringName interned;
-        if (!names.TryIntern(sourceName.View(), interned)) {
-            error = MakeError(ErrorCode::OutOfMemory, "default StringName intern allocation failed", 0);
-            return false;
-        }
-        destination.SetStringName(interned);
         return true;
     }
     const Result<void> copied = destination.TryCopyFrom(source);
@@ -130,8 +251,27 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     return true;
 }
 
-[[nodiscard]] bool CopyParameters(const Array<ParameterInfo>& source, Array<ParameterInfo>& destination,
-                                  AllocatorContext allocator, StringInternTable& names, Error& error) noexcept {
+[[nodiscard]] bool InternDefaultStringNameIfNeeded(const Variant& source, StringInternTable& names,
+                                                   Variant& destination, const char* what, Error& error) noexcept {
+    if (source.Type() != VariantType::StringName) {
+        return true;
+    }
+    StringName sourceName;
+    if (!source.TryGetStringName(sourceName)) {
+        error = MakeError(ErrorCode::InvalidArgument, what, 0);
+        return false;
+    }
+    StringName interned;
+    if (!names.TryIntern(sourceName.View(), interned)) {
+        error = MakeError(ErrorCode::OutOfMemory, "default StringName intern allocation failed", 0);
+        return false;
+    }
+    destination.SetStringName(interned);
+    return true;
+}
+
+[[nodiscard]] bool StageParametersStorage(const Array<ParameterInfo>& source, Array<ParameterInfo>& destination,
+                                          AllocatorContext allocator, Error& error) noexcept {
     if (!destination.Reserve(source.Size())) {
         error = MakeError(ErrorCode::OutOfMemory, "parameter array allocation failed", 0);
         return false;
@@ -139,23 +279,38 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     for (size_t i = 0; i < source.Size(); ++i) {
         const ParameterInfo& from = *source.TryGet(i);
         ParameterInfo to;
-        if (!InternRequired(names, from.name, to.name, "parameter name", error)) {
-            return false;
-        }
         to.variantType = from.variantType;
         to.exactTypeGuid = from.exactTypeGuid;
         to.enumTypeGuid = from.enumTypeGuid;
         to.isMutableRef = from.isMutableRef;
         to.hasDefaultValue = from.hasDefaultValue;
         if (from.hasDefaultValue) {
-            if (!DeepCopyDefaultVariant(from.defaultValue, allocator, names, to.defaultValue,
-                                        "invalid parameter default value", error)) {
+            if (!DeepCopyNonStringNameDefault(from.defaultValue, allocator, to.defaultValue,
+                                              "invalid parameter default value", error)) {
                 return false;
             }
         }
         if (!destination.TryPushBack(to)) {
             error = MakeError(ErrorCode::OutOfMemory, "parameter append failed", 0);
             return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool InternParametersNames(const Array<ParameterInfo>& source, Array<ParameterInfo>& destination,
+                                         StringInternTable& names, Error& error) noexcept {
+    for (size_t i = 0; i < source.Size(); ++i) {
+        const ParameterInfo& from = *source.TryGet(i);
+        ParameterInfo& to = *destination.TryGet(i);
+        if (!InternRequired(names, from.name, to.name, "parameter name", static_cast<uint32_t>(i), error)) {
+            return false;
+        }
+        if (from.hasDefaultValue) {
+            if (!InternDefaultStringNameIfNeeded(from.defaultValue, names, to.defaultValue,
+                                                 "invalid parameter default value", error)) {
+                return false;
+            }
         }
     }
     return true;
@@ -171,10 +326,8 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     destination.size = source.size;
     destination.alignment = source.alignment;
     destination.isTriviallyRelocatable = source.isTriviallyRelocatable;
-    if (!InternRequired(names, source.name, destination.name, "type name", error)) {
-        return false;
-    }
 
+    // Phase 1: stage all candidate-owned arrays and String default allocations before touching `names`.
     destination.properties = Array<PropertyInfo>(allocator);
     if (!destination.properties.Reserve(source.properties.Size())) {
         error = MakeError(ErrorCode::OutOfMemory, "property array allocation failed", 0);
@@ -197,24 +350,13 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         to.evolution.aliasCount = from.evolution.aliasCount;
         to.getter = from.getter;
         to.setter = from.setter;
-        if (!InternRequired(names, from.name, to.name, "property name", error) ||
-            !InternOptional(names, from.hint.group, to.hint.group, error) ||
-            !InternOptional(names, from.hint.tooltip, to.hint.tooltip, error) ||
-            !InternOptional(names, from.evolution.deprecationMessage, to.evolution.deprecationMessage, error)) {
-            return false;
-        }
         if (from.evolution.aliasCount > kMaxPropertyAliases) {
             error = MakeError(ErrorCode::OutOfCapacity, "property alias count exceeds maximum",
                               static_cast<uint32_t>(i));
             return false;
         }
-        for (uint32_t a = 0; a < from.evolution.aliasCount; ++a) {
-            if (!InternRequired(names, from.evolution.aliases[a], to.evolution.aliases[a], "property alias", error)) {
-                return false;
-            }
-        }
-        if (!DeepCopyDefaultVariant(from.defaultValue, allocator, names, to.defaultValue,
-                                    "invalid property default value", error)) {
+        if (!DeepCopyNonStringNameDefault(from.defaultValue, allocator, to.defaultValue,
+                                          "invalid property default value", error)) {
             return false;
         }
         if (!destination.properties.TryPushBack(to)) {
@@ -236,11 +378,8 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         to.hasSideEffects = from.hasSideEffects;
         to.variantCall = from.variantCall;
         to.ptrCall = from.ptrCall;
-        if (!InternRequired(names, from.name, to.name, "method name", error)) {
-            return false;
-        }
         to.parameters = Array<ParameterInfo>(allocator);
-        if (!CopyParameters(from.parameters, to.parameters, allocator, names, error)) {
+        if (!StageParametersStorage(from.parameters, to.parameters, allocator, error)) {
             return false;
         }
         if (!destination.methods.TryPushBack(std::move(to))) {
@@ -257,11 +396,8 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     for (size_t i = 0; i < source.signals.Size(); ++i) {
         const SignalInfo& from = *source.signals.TryGet(i);
         SignalInfo to;
-        if (!InternRequired(names, from.name, to.name, "signal name", error)) {
-            return false;
-        }
         to.payloadFields = Array<ParameterInfo>(allocator);
-        if (!CopyParameters(from.payloadFields, to.payloadFields, allocator, names, error)) {
+        if (!StageParametersStorage(from.payloadFields, to.payloadFields, allocator, error)) {
             return false;
         }
         if (!destination.signals.TryPushBack(std::move(to))) {
@@ -283,6 +419,48 @@ constexpr uint32_t kKnownPropertyFlagsMask =
             }
         }
     }
+
+    // Phase 2: intern all validated names and StringName defaults into ClassDB's intern table.
+    if (!InternRequired(names, source.name, destination.name, "type name", 0, error)) {
+        return false;
+    }
+    for (size_t i = 0; i < source.properties.Size(); ++i) {
+        const PropertyInfo& from = *source.properties.TryGet(i);
+        PropertyInfo& to = *destination.properties.TryGet(i);
+        const uint32_t pos = static_cast<uint32_t>(i);
+        if (!InternRequired(names, from.name, to.name, "property name", pos, error) ||
+            !InternOptional(names, from.hint.group, to.hint.group, pos, error) ||
+            !InternOptional(names, from.hint.tooltip, to.hint.tooltip, pos, error) ||
+            !InternOptional(names, from.evolution.deprecationMessage, to.evolution.deprecationMessage, pos, error)) {
+            return false;
+        }
+        for (uint32_t a = 0; a < from.evolution.aliasCount; ++a) {
+            if (!InternRequired(names, from.evolution.aliases[a], to.evolution.aliases[a], "property alias", pos,
+                                error)) {
+                return false;
+            }
+        }
+        if (!InternDefaultStringNameIfNeeded(from.defaultValue, names, to.defaultValue,
+                                             "invalid property default value", error)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < source.methods.Size(); ++i) {
+        const MethodInfo& from = *source.methods.TryGet(i);
+        MethodInfo& to = *destination.methods.TryGet(i);
+        if (!InternRequired(names, from.name, to.name, "method name", static_cast<uint32_t>(i), error) ||
+            !InternParametersNames(from.parameters, to.parameters, names, error)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < source.signals.Size(); ++i) {
+        const SignalInfo& from = *source.signals.TryGet(i);
+        SignalInfo& to = *destination.signals.TryGet(i);
+        if (!InternRequired(names, from.name, to.name, "signal name", static_cast<uint32_t>(i), error) ||
+            !InternParametersNames(from.payloadFields, to.payloadFields, names, error)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -290,23 +468,26 @@ constexpr uint32_t kKnownPropertyFlagsMask =
                                       EnumInfo& destination, Error& error) noexcept {
     destination = EnumInfo{};
     destination.enumGuid = source.enumGuid;
-    if (!InternRequired(names, source.name, destination.name, "enum name", error)) {
-        return false;
-    }
     destination.values = Array<EnumValueInfo>(allocator);
     if (!destination.values.Reserve(source.values.Size())) {
         error = MakeError(ErrorCode::OutOfMemory, "enum value array allocation failed", 0);
         return false;
     }
     for (size_t i = 0; i < source.values.Size(); ++i) {
-        const EnumValueInfo& from = *source.values.TryGet(i);
         EnumValueInfo to;
-        to.value = from.value;
-        if (!InternRequired(names, from.name, to.name, "enum value name", error)) {
-            return false;
-        }
+        to.value = source.values.TryGet(i)->value;
         if (!destination.values.TryPushBack(to)) {
             error = MakeError(ErrorCode::OutOfMemory, "enum value append failed", 0);
+            return false;
+        }
+    }
+    if (!InternRequired(names, source.name, destination.name, "enum name", 0, error)) {
+        return false;
+    }
+    for (size_t i = 0; i < source.values.Size(); ++i) {
+        const EnumValueInfo& from = *source.values.TryGet(i);
+        EnumValueInfo& to = *destination.values.TryGet(i);
+        if (!InternRequired(names, from.name, to.name, "enum value name", static_cast<uint32_t>(i), error)) {
             return false;
         }
     }
@@ -322,71 +503,62 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     bool seenDefault = false;
     for (size_t i = 0; i < parameters.Size(); ++i) {
         const ParameterInfo& parameter = *parameters.TryGet(i);
-        if (!IsValidRequiredName(parameter.name)) {
-            error = MakeError(ErrorCode::InvalidArgument, "parameter name is empty", static_cast<uint32_t>(i));
+        const uint32_t pos = static_cast<uint32_t>(i);
+        if (!ValidateRequiredName(parameter.name, "parameter name is empty", pos, error)) {
             return false;
         }
-        if (parameter.variantType == VariantType::Nil) {
-            error = MakeError(ErrorCode::InvalidArgument, "parameter type cannot be Nil", static_cast<uint32_t>(i));
-            return false;
-        }
-        if (!IsSupportedVariantType(parameter.variantType)) {
-            error = MakeError(ErrorCode::UnsupportedPlatform, "unsupported parameter variant type",
-                              static_cast<uint32_t>(i));
+        if (!ValidateVariantTypeKind(parameter.variantType, false, "parameter type cannot be Nil",
+                                     "unsupported parameter variant type", pos, error)) {
             return false;
         }
         if (parameter.enumTypeGuid != kInvalidTypeGuid) {
             if (parameter.variantType != VariantType::Int64) {
-                error = MakeError(ErrorCode::InvalidArgument, "enum parameter must use Int64", static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::InvalidArgument, "enum parameter must use Int64", pos);
                 return false;
             }
             if (db.FindEnumByGuid(parameter.enumTypeGuid) == nullptr) {
-                error = MakeError(ErrorCode::InvalidArgument, "unknown enum type", static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::InvalidArgument, "unknown enum type", pos);
                 return false;
             }
         }
+        const EnumInfo* exactEnumInfo = parameter.exactTypeGuid != kInvalidTypeGuid
+                                                ? db.FindEnumByGuid(parameter.exactTypeGuid)
+                                                : nullptr;
+        if (exactEnumInfo != nullptr && parameter.variantType != VariantType::Int64) {
+            error = MakeError(ErrorCode::InvalidArgument, "enum exactTypeGuid parameter must use Int64", pos);
+            return false;
+        }
         if (seenDefault && !parameter.hasDefaultValue) {
-            error = MakeError(ErrorCode::InvalidArgument, "non-trailing default parameter", static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "non-trailing default parameter", pos);
             return false;
         }
         if (parameter.hasDefaultValue) {
             seenDefault = true;
-            if (parameter.defaultValue.Validate().IsErr() ||
-                parameter.defaultValue.Type() != parameter.variantType) {
-                error = MakeError(ErrorCode::InvalidArgument, "parameter default type mismatch",
-                                  static_cast<uint32_t>(i));
-                return false;
-            }
-            if (!HasFiniteDefaultValue(parameter.defaultValue)) {
-                error = MakeError(ErrorCode::InvalidArgument, "parameter default value must be finite",
-                                  static_cast<uint32_t>(i));
+            if (!ValidateDefaultVariant(parameter.defaultValue, parameter.variantType,
+                                        "parameter default type mismatch", "parameter default value must be finite",
+                                        pos, error)) {
                 return false;
             }
             if (parameter.enumTypeGuid != kInvalidTypeGuid) {
                 int64_t value = 0;
-                if (!parameter.defaultValue.TryGetInt64(value)) {
-                    error = MakeError(ErrorCode::InvalidArgument, "enum default must be Int64",
-                                      static_cast<uint32_t>(i));
+                const EnumInfo* enumInfo = db.FindEnumByGuid(parameter.enumTypeGuid);
+                if (!parameter.defaultValue.TryGetInt64(value) || enumInfo == nullptr ||
+                    !EnumContainsValue(*enumInfo, value)) {
+                    error = MakeError(ErrorCode::InvalidArgument, "invalid enum default value", pos);
                     return false;
                 }
-                const EnumInfo* enumInfo = db.FindEnumByGuid(parameter.enumTypeGuid);
-                bool found = false;
-                for (size_t j = 0; enumInfo != nullptr && j < enumInfo->values.Size(); ++j) {
-                    if (enumInfo->values.TryGet(j)->value == value) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    error = MakeError(ErrorCode::InvalidArgument, "invalid enum default value",
-                                      static_cast<uint32_t>(i));
+            }
+            if (exactEnumInfo != nullptr) {
+                int64_t value = 0;
+                if (!parameter.defaultValue.TryGetInt64(value) || !EnumContainsValue(*exactEnumInfo, value)) {
+                    error = MakeError(ErrorCode::InvalidArgument, "invalid enum exactTypeGuid default value", pos);
                     return false;
                 }
             }
         }
         for (size_t j = 0; j < i; ++j) {
             if (EqualName(parameters.TryGet(j)->name, parameter.name)) {
-                error = MakeError(ErrorCode::AlreadyExists, "duplicate parameter name", static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::AlreadyExists, "duplicate parameter name", pos);
                 return false;
             }
         }
@@ -394,107 +566,103 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     return true;
 }
 
-[[nodiscard]] bool ValidateProperties(const Array<PropertyInfo>& properties, size_t typeSize, Error& error) noexcept {
+[[nodiscard]] bool ValidateProperties(const ClassDB& db, const Array<PropertyInfo>& properties, size_t typeSize,
+                                      Error& error) noexcept {
     for (size_t i = 0; i < properties.Size(); ++i) {
         const PropertyInfo& property = *properties.TryGet(i);
-        if (!IsValidRequiredName(property.name)) {
-            error = MakeError(ErrorCode::InvalidArgument, "property name is empty", static_cast<uint32_t>(i));
+        const uint32_t pos = static_cast<uint32_t>(i);
+        if (!ValidateRequiredName(property.name, "property name is empty", pos, error)) {
             return false;
         }
         if (property.stableFieldId == 0) {
-            error = MakeError(ErrorCode::InvalidArgument, "stableFieldId must be non-zero", static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "stableFieldId must be non-zero", pos);
             return false;
         }
-        if ((static_cast<uint32_t>(property.flags) & ~kKnownPropertyFlagsMask) != 0u) {
-            error = MakeError(ErrorCode::InvalidArgument, "unknown property flag bits", static_cast<uint32_t>(i));
+        if (!IsKnownPropertyFlags(property.flags)) {
+            error = MakeError(ErrorCode::InvalidArgument, "unknown property flag bits", pos);
             return false;
         }
         if (HasForbiddenTransientSave(property.flags)) {
-            error = MakeError(ErrorCode::InvalidArgument, "Transient+Save flags are forbidden",
-                              static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "Transient+Save flags are forbidden", pos);
             return false;
         }
         if (HasFlag(property.flags, PropertyFlags::Animatable) && !HasFlag(property.flags, PropertyFlags::Writable)) {
-            error = MakeError(ErrorCode::InvalidArgument, "Animatable property must be Writable",
-                              static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "Animatable property must be Writable", pos);
             return false;
         }
-        if (property.variantType == VariantType::Nil) {
-            error = MakeError(ErrorCode::InvalidArgument, "property type cannot be Nil", static_cast<uint32_t>(i));
+        if (!ValidateVariantTypeKind(property.variantType, false, "property type cannot be Nil",
+                                     "unsupported property variant type", pos, error)) {
             return false;
         }
-        if (!IsSupportedVariantType(property.variantType)) {
-            error = MakeError(ErrorCode::UnsupportedPlatform, "unsupported property variant type",
-                              static_cast<uint32_t>(i));
+        if (!ValidateDefaultVariant(property.defaultValue, property.variantType, "property default type mismatch",
+                                    "property default value must be finite", pos, error)) {
             return false;
         }
-        if (property.defaultValue.Validate().IsErr() || property.defaultValue.Type() != property.variantType) {
-            error = MakeError(ErrorCode::InvalidArgument, "property default type mismatch", static_cast<uint32_t>(i));
-            return false;
-        }
-        if (!HasFiniteDefaultValue(property.defaultValue)) {
-            error = MakeError(ErrorCode::InvalidArgument, "property default value must be finite",
-                              static_cast<uint32_t>(i));
-            return false;
+        if (property.exactTypeGuid != kInvalidTypeGuid) {
+            if (const EnumInfo* enumInfo = db.FindEnumByGuid(property.exactTypeGuid); enumInfo != nullptr) {
+                if (property.variantType != VariantType::Int64) {
+                    error = MakeError(ErrorCode::InvalidArgument, "enum property must use Int64", pos);
+                    return false;
+                }
+                int64_t enumDefault = 0;
+                if (!property.defaultValue.TryGetInt64(enumDefault) || !EnumContainsValue(*enumInfo, enumDefault)) {
+                    error = MakeError(ErrorCode::InvalidArgument, "invalid enum property default value", pos);
+                    return false;
+                }
+            }
         }
         if (!isfinite(property.hint.minValue) || !isfinite(property.hint.maxValue) || !isfinite(property.hint.step)) {
-            error = MakeError(ErrorCode::InvalidArgument, "property hint bounds must be finite",
-                              static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "property hint bounds must be finite", pos);
             return false;
         }
         if (property.hint.minValue > property.hint.maxValue) {
-            error = MakeError(ErrorCode::InvalidArgument, "property hint minValue exceeds maxValue",
-                              static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "property hint minValue exceeds maxValue", pos);
             return false;
         }
-        if (property.hint.step < 0.0) {
-            error = MakeError(ErrorCode::InvalidArgument, "property hint step must be non-negative",
-                              static_cast<uint32_t>(i));
+        if (property.hint.step < 0.0f) {
+            error = MakeError(ErrorCode::InvalidArgument, "property hint step must be non-negative", pos);
+            return false;
+        }
+        if (!ValidateOptionalText(property.hint.group, pos, error) ||
+            !ValidateOptionalText(property.hint.tooltip, pos, error) ||
+            !ValidateOptionalText(property.evolution.deprecationMessage, pos, error)) {
             return false;
         }
         // A schema-only property has no POD storage. Only concrete offsets index the object.
         if (property.byteOffset != UINT32_MAX && property.byteOffset >= typeSize) {
-            error = MakeError(ErrorCode::InvalidArgument, "property byteOffset out of range",
-                              static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "property byteOffset out of range", pos);
             return false;
         }
         if (property.evolution.introducedInVersion == 0) {
-            error = MakeError(ErrorCode::InvalidArgument, "property introducedInVersion must be non-zero",
-                              static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::InvalidArgument, "property introducedInVersion must be non-zero", pos);
             return false;
         }
         if (property.evolution.deprecatedInVersion != 0) {
             if (!property.evolution.isDeprecated) {
-                error = MakeError(ErrorCode::InvalidArgument, "deprecatedInVersion requires isDeprecated=true",
-                                  static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::InvalidArgument, "deprecatedInVersion requires isDeprecated=true", pos);
                 return false;
             }
             if (property.evolution.deprecatedInVersion < property.evolution.introducedInVersion) {
-                error = MakeError(ErrorCode::InvalidArgument, "deprecatedInVersion precedes introducedInVersion",
-                                  static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::InvalidArgument, "deprecatedInVersion precedes introducedInVersion", pos);
                 return false;
             }
         }
         if (property.evolution.aliasCount > kMaxPropertyAliases) {
-            error = MakeError(ErrorCode::OutOfCapacity, "property aliasCount exceeds maximum",
-                              static_cast<uint32_t>(i));
+            error = MakeError(ErrorCode::OutOfCapacity, "property aliasCount exceeds maximum", pos);
             return false;
         }
         for (uint32_t a = 0; a < property.evolution.aliasCount; ++a) {
             const StringName& alias = property.evolution.aliases[a];
-            if (!IsValidRequiredName(alias)) {
-                error = MakeError(ErrorCode::InvalidArgument, "property alias is empty", static_cast<uint32_t>(i));
+            if (!ValidateRequiredName(alias, "property alias is empty", pos, error)) {
                 return false;
             }
             if (EqualName(alias, property.name)) {
-                error = MakeError(ErrorCode::InvalidArgument, "property alias matches canonical property name",
-                                  static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::InvalidArgument, "property alias matches canonical property name", pos);
                 return false;
             }
             for (uint32_t prevA = 0; prevA < a; ++prevA) {
                 if (EqualName(property.evolution.aliases[prevA], alias)) {
-                    error = MakeError(ErrorCode::AlreadyExists, "duplicate alias within property",
-                                      static_cast<uint32_t>(i));
+                    error = MakeError(ErrorCode::AlreadyExists, "duplicate alias within property", pos);
                     return false;
                 }
             }
@@ -502,25 +670,22 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         for (size_t j = 0; j < i; ++j) {
             const PropertyInfo& previous = *properties.TryGet(j);
             if (previous.stableFieldId == property.stableFieldId) {
-                error = MakeError(ErrorCode::AlreadyExists, "duplicate stableFieldId within type",
-                                  static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::AlreadyExists, "duplicate stableFieldId within type", pos);
                 return false;
             }
             if (EqualName(previous.name, property.name)) {
-                error = MakeError(ErrorCode::AlreadyExists, "duplicate property name within type",
-                                  static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::AlreadyExists, "duplicate property name within type", pos);
                 return false;
             }
             for (uint32_t a = 0; a < property.evolution.aliasCount; ++a) {
                 if (EqualName(previous.name, property.evolution.aliases[a])) {
                     error = MakeError(ErrorCode::AlreadyExists, "property alias collides with another property name",
-                                      static_cast<uint32_t>(i));
+                                      pos);
                     return false;
                 }
                 for (uint32_t pa = 0; pa < previous.evolution.aliasCount; ++pa) {
                     if (EqualName(previous.evolution.aliases[pa], property.evolution.aliases[a])) {
-                        error = MakeError(ErrorCode::AlreadyExists, "property alias collides with another alias",
-                                          static_cast<uint32_t>(i));
+                        error = MakeError(ErrorCode::AlreadyExists, "property alias collides with another alias", pos);
                         return false;
                     }
                 }
@@ -528,7 +693,7 @@ constexpr uint32_t kKnownPropertyFlagsMask =
             for (uint32_t pa = 0; pa < previous.evolution.aliasCount; ++pa) {
                 if (EqualName(previous.evolution.aliases[pa], property.name)) {
                     error = MakeError(ErrorCode::AlreadyExists, "property name collides with another property alias",
-                                      static_cast<uint32_t>(i));
+                                      pos);
                     return false;
                 }
             }
@@ -571,13 +736,21 @@ constexpr uint32_t kKnownPropertyFlagsMask =
 [[nodiscard]] bool ValidateMethods(const ClassDB& db, const Array<MethodInfo>& methods, Error& error) noexcept {
     for (size_t i = 0; i < methods.Size(); ++i) {
         const MethodInfo& method = *methods.TryGet(i);
-        if (!IsValidRequiredName(method.name)) {
-            error = MakeError(ErrorCode::InvalidArgument, "method name is empty", static_cast<uint32_t>(i));
+        const uint32_t pos = static_cast<uint32_t>(i);
+        if (!ValidateRequiredName(method.name, "method name is empty", pos, error)) {
             return false;
         }
-        if (method.returnType != VariantType::Nil && !IsSupportedVariantType(method.returnType)) {
-            error = MakeError(ErrorCode::UnsupportedPlatform, "unsupported method return type",
-                              static_cast<uint32_t>(i));
+        if (!ValidateVariantTypeKind(method.returnType, true, "method return type invalid",
+                                     "unsupported method return type", pos, error)) {
+            return false;
+        }
+        if (method.returnType == VariantType::Nil && method.returnTypeGuid != kInvalidTypeGuid) {
+            error = MakeError(ErrorCode::InvalidArgument, "void method cannot specify returnTypeGuid", pos);
+            return false;
+        }
+        if (method.returnTypeGuid != kInvalidTypeGuid && db.FindEnumByGuid(method.returnTypeGuid) != nullptr &&
+            method.returnType != VariantType::Int64) {
+            error = MakeError(ErrorCode::InvalidArgument, "enum return type must use Int64", pos);
             return false;
         }
         if (!ValidateParameters(db, method.parameters, error)) {
@@ -585,8 +758,7 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         }
         for (size_t j = 0; j < i; ++j) {
             if (SignaturesConflict(method, *methods.TryGet(j))) {
-                error = MakeError(ErrorCode::AlreadyExists, "ambiguous method signature/overload",
-                                  static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::AlreadyExists, "ambiguous method signature/overload", pos);
                 return false;
             }
         }
@@ -597,8 +769,8 @@ constexpr uint32_t kKnownPropertyFlagsMask =
 [[nodiscard]] bool ValidateSignals(const ClassDB& db, const Array<SignalInfo>& signals, Error& error) noexcept {
     for (size_t i = 0; i < signals.Size(); ++i) {
         const SignalInfo& signal = *signals.TryGet(i);
-        if (!IsValidRequiredName(signal.name)) {
-            error = MakeError(ErrorCode::InvalidArgument, "signal name is empty", static_cast<uint32_t>(i));
+        const uint32_t pos = static_cast<uint32_t>(i);
+        if (!ValidateRequiredName(signal.name, "signal name is empty", pos, error)) {
             return false;
         }
         if (!ValidateParameters(db, signal.payloadFields, error)) {
@@ -606,8 +778,7 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         }
         for (size_t j = 0; j < i; ++j) {
             if (EqualName(signal.name, signals.TryGet(j)->name)) {
-                error = MakeError(ErrorCode::AlreadyExists, "duplicate signal name within type",
-                                  static_cast<uint32_t>(i));
+                error = MakeError(ErrorCode::AlreadyExists, "duplicate signal name within type", pos);
                 return false;
             }
         }
@@ -672,15 +843,14 @@ constexpr uint32_t kKnownPropertyFlagsMask =
             return false;
         }
     }
-    if (!IsValidRequiredName(type.name)) {
-        error = MakeError(ErrorCode::InvalidArgument, "type name is empty", 0);
+    if (!ValidateRequiredName(type.name, "type name is empty", 0, error)) {
         return false;
     }
     if (type.alignment != 0 && !IsPowerOfTwo(type.alignment)) {
         error = MakeError(ErrorCode::InvalidAlignment, "type alignment must be a power of two", 0);
         return false;
     }
-    if (!ValidateProperties(type.properties, type.size, error)) {
+    if (!ValidateProperties(db, type.properties, type.size, error)) {
         return false;
     }
     if (!ValidateTombstones(type.properties, type.tombstoneFieldIds, error)) {
@@ -701,6 +871,27 @@ ClassDB::ClassDB(AllocatorContext allocator) noexcept
 Result<StringName> ClassDB::InternName(StringView text) noexcept {
     if (!m_allocator.IsValid()) {
         return Result<StringName>::Failure(MakeError(ErrorCode::OutOfMemory, "ClassDB has no allocator"));
+    }
+    if (text.Data() == nullptr || text.IsEmpty()) {
+        return Result<StringName>::Failure(MakeError(ErrorCode::InvalidArgument, "name is empty"));
+    }
+    if (text.Size() > kMaxReflectionTextLength) {
+        return Result<StringName>::Failure(MakeError(ErrorCode::OutOfCapacity, "name exceeds maximum length"));
+    }
+    if (text.ContainsEmbeddedNul()) {
+        return Result<StringName>::Failure(MakeError(ErrorCode::InvalidEncoding, "name contains embedded NUL"));
+    }
+    const Utf8Validation utf8 = text.CheckUtf8();
+    if (!utf8.IsValid()) {
+        return Result<StringName>::Failure(
+                MakeError(ErrorCode::InvalidEncoding, "name is not valid UTF-8", SaturatePosition(utf8.errorOffset)));
+    }
+    if (m_frozen) {
+        const StringName existing = m_names.Find(text);
+        if (existing.IsValid()) {
+            return Result<StringName>::Success(existing);
+        }
+        return Result<StringName>::Failure(MakeError(ErrorCode::InvalidState, "ClassDB is frozen"));
     }
     StringName name;
     if (!m_names.TryIntern(text, name)) {
@@ -723,10 +914,13 @@ Result<TypeID> ClassDB::RegisterType(const TypeInfo& info) noexcept {
         return Result<TypeID>::Failure(MakeError(ErrorCode::AlreadyExists, "duplicate TypeGUID"));
     }
     if (info.name.IsValid()) {
-        const StringName existingName = m_names.Find(info.name.View());
-        if (existingName.IsValid() &&
-            (m_typeByName.Find(existingName) != nullptr || m_enumByName.Find(existingName) != nullptr)) {
-            return Result<TypeID>::Failure(MakeError(ErrorCode::AlreadyExists, "duplicate type name"));
+        const StringView nameView = info.name.View();
+        if (nameView.Data() != nullptr && !nameView.IsEmpty()) {
+            const StringName existingName = m_names.Find(nameView);
+            if (existingName.IsValid() &&
+                (m_typeByName.Find(existingName) != nullptr || m_enumByName.Find(existingName) != nullptr)) {
+                return Result<TypeID>::Failure(MakeError(ErrorCode::AlreadyExists, "duplicate type name"));
+            }
         }
     }
     Error error;
@@ -735,17 +929,20 @@ Result<TypeID> ClassDB::RegisterType(const TypeInfo& info) noexcept {
     }
     if (m_types.Size() >= static_cast<size_t>(UINT32_MAX) ||
         info.properties.Size() >= static_cast<size_t>(UINT32_MAX) ||
-        m_nextMethodId > static_cast<uint64_t>(UINT32_MAX) ||
-        info.methods.Size() > static_cast<uint64_t>(UINT32_MAX) - m_nextMethodId + 1u ||
-        m_nextSignalId > static_cast<uint64_t>(UINT32_MAX) ||
-        info.signals.Size() > static_cast<uint64_t>(UINT32_MAX) - m_nextSignalId + 1u) {
+        (info.methods.Size() != 0 &&
+         (m_nextMethodId > static_cast<uint64_t>(UINT32_MAX) ||
+          info.methods.Size() > static_cast<uint64_t>(UINT32_MAX) - m_nextMethodId + 1u)) ||
+        (info.signals.Size() != 0 &&
+         (m_nextSignalId > static_cast<uint64_t>(UINT32_MAX) ||
+          info.signals.Size() > static_cast<uint64_t>(UINT32_MAX) - m_nextSignalId + 1u))) {
         return Result<TypeID>::Failure(MakeError(ErrorCode::OutOfCapacity, "runtime reflection ID space exhausted"));
+    }
+    const size_t newCount = m_types.Size() + 1;
+    if (!m_types.Reserve(newCount) || !m_typeByGuid.Reserve(newCount) || !m_typeByName.Reserve(newCount)) {
+        return Result<TypeID>::Failure(MakeError(ErrorCode::OutOfMemory, "ClassDB table allocation failed"));
     }
     TypeInfo candidate;
     if (!BuildTypeCandidate(info, m_allocator, m_names, candidate, error)) {
-        return Result<TypeID>::Failure(error);
-    }
-    if (!ValidateType(*this, candidate, error)) {
         return Result<TypeID>::Failure(error);
     }
     if (m_typeByGuid.Find(candidate.typeGuid) != nullptr || m_enumByGuid.Find(candidate.typeGuid) != nullptr) {
@@ -753,10 +950,6 @@ Result<TypeID> ClassDB::RegisterType(const TypeInfo& info) noexcept {
     }
     if (m_typeByName.Find(candidate.name) != nullptr || m_enumByName.Find(candidate.name) != nullptr) {
         return Result<TypeID>::Failure(MakeError(ErrorCode::AlreadyExists, "duplicate type name"));
-    }
-    const size_t newCount = m_types.Size() + 1;
-    if (!m_types.Reserve(newCount) || !m_typeByGuid.Reserve(newCount) || !m_typeByName.Reserve(newCount)) {
-        return Result<TypeID>::Failure(MakeError(ErrorCode::OutOfMemory, "ClassDB table allocation failed"));
     }
     const TypeID typeId = static_cast<TypeID>(m_types.Size() + 1);
     candidate.typeId = typeId;
@@ -786,7 +979,7 @@ Result<TypeID> ClassDB::RegisterType(const TypeInfo& info) noexcept {
     }
     m_nextMethodId += methodCount;
     m_nextSignalId += signalCount;
-    ++m_generation;
+    m_generation = NextGeneration(m_generation);
     return Result<TypeID>::Success(typeId);
 }
 
@@ -800,27 +993,26 @@ Result<void> ClassDB::RegisterEnum(const EnumInfo& info) noexcept {
     if (info.enumGuid == kInvalidTypeGuid) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "enumGuid must be non-zero"));
     }
-    if (!IsValidRequiredName(info.name)) {
-        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "enum name is empty"));
+    Error error;
+    if (!ValidateRequiredName(info.name, "enum name is empty", 0, error)) {
+        return Result<void>::Failure(error);
     }
     if (info.values.Size() == 0) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "enum requires at least one value"));
     }
     for (size_t i = 0; i < info.values.Size(); ++i) {
         const EnumValueInfo& value = *info.values.TryGet(i);
-        if (!IsValidRequiredName(value.name)) {
-            return Result<void>::Failure(
-                    MakeError(ErrorCode::InvalidArgument, "enum value name is empty", static_cast<uint32_t>(i)));
+        const uint32_t pos = static_cast<uint32_t>(i);
+        if (!ValidateRequiredName(value.name, "enum value name is empty", pos, error)) {
+            return Result<void>::Failure(error);
         }
         for (size_t j = 0; j < i; ++j) {
             const EnumValueInfo& previous = *info.values.TryGet(j);
             if (EqualName(previous.name, value.name)) {
-                return Result<void>::Failure(
-                        MakeError(ErrorCode::AlreadyExists, "duplicate enum value name", static_cast<uint32_t>(i)));
+                return Result<void>::Failure(MakeError(ErrorCode::AlreadyExists, "duplicate enum value name", pos));
             }
             if (previous.value == value.value) {
-                return Result<void>::Failure(
-                        MakeError(ErrorCode::AlreadyExists, "duplicate enum numeric value", static_cast<uint32_t>(i)));
+                return Result<void>::Failure(MakeError(ErrorCode::AlreadyExists, "duplicate enum numeric value", pos));
             }
         }
     }
@@ -835,17 +1027,16 @@ Result<void> ClassDB::RegisterEnum(const EnumInfo& info) noexcept {
     if (m_enums.Size() >= static_cast<size_t>(UINT32_MAX)) {
         return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "enum table capacity exhausted"));
     }
+    const size_t newCount = m_enums.Size() + 1;
+    if (!m_enums.Reserve(newCount) || !m_enumByGuid.Reserve(newCount) || !m_enumByName.Reserve(newCount)) {
+        return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "enum table allocation failed"));
+    }
     EnumInfo candidate;
-    Error error;
     if (!BuildEnumCandidate(info, m_allocator, m_names, candidate, error)) {
         return Result<void>::Failure(error);
     }
     if (m_enumByName.Find(candidate.name) != nullptr || m_typeByName.Find(candidate.name) != nullptr) {
         return Result<void>::Failure(MakeError(ErrorCode::AlreadyExists, "duplicate enum name"));
-    }
-    const size_t newCount = m_enums.Size() + 1;
-    if (!m_enums.Reserve(newCount) || !m_enumByGuid.Reserve(newCount) || !m_enumByName.Reserve(newCount)) {
-        return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "enum table allocation failed"));
     }
     const uint32_t mapValue = static_cast<uint32_t>(m_enums.Size() + 1);
     const StringName internedName = candidate.name;
@@ -861,7 +1052,7 @@ Result<void> ClassDB::RegisterEnum(const EnumInfo& info) noexcept {
         m_enums.PopBack();
         return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "enum index insertion failed"));
     }
-    ++m_generation;
+    m_generation = NextGeneration(m_generation);
     return Result<void>::Success();
 }
 
@@ -881,7 +1072,7 @@ void ClassDB::Reset() noexcept {
     m_nextMethodId = 1;
     m_nextSignalId = 1;
     m_frozen = false;
-    ++m_generation;
+    m_generation = NextGeneration(m_generation);
 }
 
 const TypeInfo* ClassDB::FindById(TypeID id) const noexcept {
@@ -892,6 +1083,9 @@ const TypeInfo* ClassDB::FindById(TypeID id) const noexcept {
 }
 
 const TypeInfo* ClassDB::FindByGuid(TypeGUID guid) const noexcept {
+    if (guid == kInvalidTypeGuid) {
+        return nullptr;
+    }
     const TypeID* id = m_typeByGuid.Find(guid);
     return id != nullptr ? FindById(*id) : nullptr;
 }
@@ -904,6 +1098,10 @@ const TypeInfo* ClassDB::FindByName(StringName name) const noexcept {
 }
 
 const TypeInfo* ClassDB::FindByName(StringView name) const noexcept {
+    if (name.Data() == nullptr || name.IsEmpty() || name.Size() > kMaxReflectionNameLength ||
+        name.ContainsEmbeddedNul()) {
+        return nullptr;
+    }
     const StringName interned = m_names.Find(name);
     if (!interned.IsValid()) {
         return nullptr;
@@ -913,6 +1111,9 @@ const TypeInfo* ClassDB::FindByName(StringView name) const noexcept {
 }
 
 const EnumInfo* ClassDB::FindEnumByGuid(TypeGUID guid) const noexcept {
+    if (guid == kInvalidTypeGuid) {
+        return nullptr;
+    }
     const uint32_t* indexPlusOne = m_enumByGuid.Find(guid);
     if (indexPlusOne == nullptr || *indexPlusOne == 0) {
         return nullptr;
@@ -921,6 +1122,10 @@ const EnumInfo* ClassDB::FindEnumByGuid(TypeGUID guid) const noexcept {
 }
 
 const EnumInfo* ClassDB::FindEnumByName(StringView name) const noexcept {
+    if (name.Data() == nullptr || name.IsEmpty() || name.Size() > kMaxReflectionNameLength ||
+        name.ContainsEmbeddedNul()) {
+        return nullptr;
+    }
     const StringName interned = m_names.Find(name);
     if (!interned.IsValid()) {
         return nullptr;
@@ -952,7 +1157,8 @@ const PropertyInfo* ClassDB::FindProperty(TypeID typeId, uint64_t stableFieldId)
 
 const PropertyInfo* ClassDB::FindPropertyByName(TypeID typeId, StringView name) const noexcept {
     const TypeInfo* type = FindById(typeId);
-    if (type == nullptr || name.IsEmpty()) {
+    if (type == nullptr || name.Data() == nullptr || name.IsEmpty() || name.Size() > kMaxReflectionNameLength ||
+        name.ContainsEmbeddedNul()) {
         return nullptr;
     }
     for (size_t i = 0; i < type->properties.Size(); ++i) {
@@ -970,7 +1176,8 @@ const PropertyInfo* ClassDB::FindPropertyByNameOrAlias(TypeID typeId, StringView
         *outMatchedViaAlias = false;
     }
     const TypeInfo* type = FindById(typeId);
-    if (type == nullptr || name.IsEmpty()) {
+    if (type == nullptr || name.Data() == nullptr || name.IsEmpty() || name.Size() > kMaxReflectionNameLength ||
+        name.ContainsEmbeddedNul()) {
         return nullptr;
     }
     for (size_t i = 0; i < type->properties.Size(); ++i) {
@@ -1023,14 +1230,35 @@ Result<MethodID> ClassDB::ResolveMethod(TypeID typeId, StringName name,
     if (!name.IsValid()) {
         return Result<MethodID>::Failure(MakeError(ErrorCode::InvalidArgument, "method name is invalid"));
     }
+    const StringView nameView = name.View();
+    if (nameView.Data() == nullptr) {
+        return Result<MethodID>::Failure(MakeError(ErrorCode::InvalidHandle, "method name handle is stale"));
+    }
+    if (nameView.IsEmpty()) {
+        return Result<MethodID>::Failure(MakeError(ErrorCode::InvalidArgument, "method name is empty"));
+    }
+    if (argTypes.Size() > kMaxMethodParameters) {
+        return Result<MethodID>::Failure(MakeError(ErrorCode::OutOfCapacity, "too many method argument types"));
+    }
     if (argTypes.Size() > 0 && argTypes.Data() == nullptr) {
         return Result<MethodID>::Failure(MakeError(ErrorCode::InvalidArgument, "argument types buffer is null"));
+    }
+    for (size_t a = 0; a < argTypes.Size(); ++a) {
+        if (!IsKnownVariantType(argTypes[a])) {
+            return Result<MethodID>::Failure(
+                    MakeError(ErrorCode::InvalidArgument, "unrecognized argument variant type",
+                              static_cast<uint32_t>(a)));
+        }
+        if (!IsSupportedVariantType(argTypes[a])) {
+            return Result<MethodID>::Failure(
+                    MakeError(ErrorCode::UnsupportedPlatform, "unsupported argument variant type",
+                              static_cast<uint32_t>(a)));
+        }
     }
     const TypeInfo* type = FindById(typeId);
     if (type == nullptr) {
         return Result<MethodID>::Failure(MakeError(ErrorCode::NotFound, "unknown type id"));
     }
-    bool matched = false;
     MethodID matchedId = kInvalidMethodId;
     size_t matches = 0;
     for (size_t i = 0; i < type->methods.Size(); ++i) {
@@ -1057,7 +1285,6 @@ Result<MethodID> ClassDB::ResolveMethod(TypeID typeId, StringName name,
             }
         }
         if (compatible) {
-            matched = true;
             matchedId = method.id;
             ++matches;
         }
@@ -1068,7 +1295,6 @@ Result<MethodID> ClassDB::ResolveMethod(TypeID typeId, StringName name,
     if (matches > 1) {
         return Result<MethodID>::Failure(MakeError(ErrorCode::AlreadyExists, "ambiguous method overload"));
     }
-    (void)matched;
     return Result<MethodID>::Success(matchedId);
 }
 
@@ -1081,7 +1307,8 @@ Result<ClassDB::CachedType> ClassDB::CacheType(TypeID id) const noexcept {
 }
 
 const TypeInfo* ClassDB::Resolve(const CachedType& cached) const noexcept {
-    if (cached.owner != this || cached.generation != m_generation || cached.info == nullptr) {
+    if (cached.owner != this || cached.generation == 0 || cached.generation != m_generation ||
+        cached.id == kInvalidTypeId || cached.info == nullptr) {
         return nullptr;
     }
     const TypeInfo* current = FindById(cached.id);
