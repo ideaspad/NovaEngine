@@ -2,7 +2,7 @@
 
 - **汇总日期**：2026-12-24
 - **起始基线**：`bc8b5af`（合并自 `ad91a17`）
-- **本轮收口提交**：`810a90d`（Round 1–10 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、100 组未占用源码与工具链深度修复/加固、54 组强化回归套件，并完成 `3711012` 主线整仓 + 真机 Chrome WebGL2 联合验证 24/24 全过；**18 Done / 32 Blocked**）
+- **本轮收口提交**：`51285c8`（Round 1–11 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、116 组未占用源码与工具链深度修复/加固、70 组强化回归套件；**18 Done / 32 Blocked**）
 - **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
 - **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
 
@@ -225,3 +225,22 @@
 - `tests/presentation/P17/verify.py`：`vfx_canvas_output.cpp` 编译漏挂 `engine/vfx/vfx_cpu_runtime.cpp`。
 - `tests/final-review/verify.py`：`tests/ai_probe/verify.py` 未分类导致 `test_outside_batch_classification_zero_uncategorized` 失败。
 - `engine/platform/gles3/gles3_device.cpp`（`WriteTexturePixels` 32 位溢出、`ReadTextureRGBA8TopLeft` mip-0 边界、`u32->EGLint` 缺上界）；`engine/extension/spine/private/spine_vendor_42_bridge.cpp:378,:441`（`>64` 事件静默丢弃与未校验 JSON 空指针崩溃）；`tests/authoring/{qa_reload_bridge.cpp,CMakeLists.txt}`（无效分配器放行与 MSVC 链接标志泄漏）。
+
+---
+
+## 十、Round 11 剩余缺陷清零与全仓未占用套件闭环收口（`ea0e632..51285c8`，16/16 独立复核全过）
+
+全部 16 组均经 3 名独立复核人（`rev-r11-a` 6/6、`rev-r11-b` 5/5、`rev-r11-c` 5/5）在仓外独立重编与三路合并复跑通过（复核中途拦下并修复 `industrial_budget/common.py` `Fraction` 三路集成冲突与 `tests/blind` 尾部空行），零冲突合入主线（76 文件，`+15,730 / -1,525` 行）：
+
+- **A 组（`rev-r11-a` 6/6 PASS）**：
+  - `a256a58`（`r11-fix-found-links`）：修复 `test_accounting.cpp` 系统头触发 `nova_verify_foundation_links` 失败（MSVC+WASM 双端 36/36 单头与链接器全过，`nova_foundation_tests` 68/9,136 & 10,156）。
+  - `6573497`（`r11-fix-p17-pres`）：修复 `tests/presentation/P17/verify.py` 漏挂 `vfx_cpu_runtime.cpp`（P17 11 套件 + `vfxChannelRngLinkProbe=PASS`、P10 38 项、`contracts` 通过）。
+  - `314ed41`（`r11-fix-auth-rhi`）：修复 `tests/authoring/CMakeLists.txt` MSVC 链接标志 `LNK4044` 泄漏（0 警告），加固 `conformance_common.hpp` 与 `run_d3d12_hardening.py`（**RTX 3060 Ti 真机 D3D12 硬件实跑通过 `status=passed_hardware_d3d12`**）。
+  - `496ad3c`（`r11-vma-render-hdrs`）：加固 `vma.cpp` 与剩余 6 份 RHI/RenderCore 公共头（`rhi/verify.py` 双端逐位一致 + 真机 Chrome `webgl2/verify.py` 22/22 全过）。
+  - `4f5b609` & `8e6be71`：`final-review` 42/42 全过、`check02_asset_evict` 679,500x3 全过、联合 `scripts/test_*.py` **176/176 全过**。
+- **B 组（`rev-r11-b` 5/5 PASS）**：
+  - `32b1f39` + `a294db6` + `4bac0bb`：`tests/industrial_budget` 全套 25 个文件三路加固，独立三路合并验证 **121/121 OK**（未放宽任何原始预算阈值）。
+  - `f5386d6` & `e52352a`：`reload_dascript`（`ergonomics=536`, `shipping=80`, `leaked_obj=0 leaked_map=0`）与 `stress_hot_reload`（50 轮 daScript 0.6.6 热重载 4,855 项 0 泄漏 + 12/12）。
+- **C 组（`rev-r11-c` 5/5 PASS）**：
+  - `b4b3422`（`r11-ai-probe-diag` + `R11-FIX-PROFILES-STRIP`）：修复 Round 7 `304ffb8` 在 `profiles.py` 引入的 `stripPolicy` 优先级回归，使 `harden_export/verify.py` 全三阶段 **1,095/1,095 恢复通过** + `test_target_profiles.py` 11/11 + `ai_probe` 96+23（0 Shipping 符号）+ `harden_diag` 2,357/2,312（严守 7 公共头与 0 Shipping 符号）。
+  - `9ee89f0`、`0ed5db6`、`4a8784c`、`51285c8`：`web_host`/`device`（25/25 + 真机 Chrome `device/verify.py` 14/14 诚实标注 `performance=blocked`）、`blind` 纯度/模式/Shipping 夹具（仅引擎夹具加固，无盲测外推）、以及 `vulkan_android` 2 路主机契约合并验证（342+653 项，严格标注仅 Windows 主机离线契约，无真机 Android 运行声称）。
