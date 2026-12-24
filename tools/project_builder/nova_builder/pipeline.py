@@ -761,8 +761,13 @@ def build_frozen_field_schema_template_vars(frozen_schema: dict[str, Any]) -> di
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_MAX_DIM = 4096
+_PNG_MAX_RGBA8_PIXEL_BYTES = 2048 * 2048 * 4  # 16,777,216 B (matches asset::kDefaultMaxTexturePixelBytes)
+_NRG1_HEADER_BYTES = 8  # matches asset::kNrg1HeaderBytes
+_PNG_MAX_NRG1_BYTES = _PNG_MAX_RGBA8_PIXEL_BYTES + _NRG1_HEADER_BYTES  # 16,777,224 B (matches asset::kDefaultMaxAssetBytes)
 _PNG_MAX_FILE_BYTES = 32 * 1024 * 1024
-_PNG_MAX_INFLATED_BYTES = 64 * 1024 * 1024
+# Covers worst-case RGBA16 (8 B/px) plus per-row filter bytes across non-interlaced and Adam7 passes
+# for any image within _PNG_MAX_NRG1_BYTES and _PNG_MAX_DIM (eliminating DEF-05 filter-byte drift).
+_PNG_MAX_INFLATED_BYTES = _PNG_MAX_RGBA8_PIXEL_BYTES * 2 + _PNG_MAX_DIM * 7
 _PNG_VALID_DEPTHS: dict[int, tuple[int, ...]] = {
     0: (1, 2, 4, 8, 16),
     2: (8, 16),
@@ -927,6 +932,14 @@ def _validate_png_bytes(data: bytes, name: str) -> tuple[int, int]:
                     "04_cook_assets",
                     "invalid_runtime2d_assets",
                     f"PNG asset '{name}' dimensions out of range ({width}x{height})",
+                )
+            nrg1_bytes = width * height * 4 + _NRG1_HEADER_BYTES
+            if nrg1_bytes > _PNG_MAX_NRG1_BYTES:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "invalid_runtime2d_assets",
+                    f"PNG asset '{name}' RGBA8+NRG1 size ({nrg1_bytes} bytes for {width}x{height}) "
+                    f"exceeds runtime limit ({_PNG_MAX_NRG1_BYTES} bytes)",
                 )
             valid_depths = _PNG_VALID_DEPTHS.get(color_type)
             if compression != 0 or filter_method != 0 or interlace not in (0, 1) or not valid_depths or bit_depth not in valid_depths:
@@ -1539,8 +1552,14 @@ def _validate_atlas_manifest(name: str, atlas: Any, png_sizes: dict[str, tuple[i
         if not _web_project_path(path, ".png") or path not in png_sizes:
             raise invalid(f"textures[{index}].path must reference a PNG listed in requiredProjectFiles")
         size = texture.get("width"), texture.get("height")
-        if any(type(n) is not int or not 1 <= n <= 4096 for n in size) or size != png_sizes[path]:
-            raise invalid(f"textures[{index}] expects dimensions in 1..4096 matching '{path}' {png_sizes[path]}")
+        if any(type(n) is not int or not 1 <= n <= _PNG_MAX_DIM for n in size) or size != png_sizes[path]:
+            raise invalid(f"textures[{index}] expects dimensions in 1..{_PNG_MAX_DIM} matching '{path}' {png_sizes[path]}")
+        nrg1_bytes = size[0] * size[1] * 4 + _NRG1_HEADER_BYTES
+        if nrg1_bytes > _PNG_MAX_NRG1_BYTES:
+            raise invalid(
+                f"textures[{index}] RGBA8+NRG1 size ({nrg1_bytes} bytes for {size[0]}x{size[1]}) "
+                f"exceeds runtime limit ({_PNG_MAX_NRG1_BYTES} bytes)"
+            )
         if not isinstance(texture.get("premultiplied", False), bool):
             raise invalid(f"textures[{index}].premultiplied must be boolean")
         try:

@@ -1316,6 +1316,10 @@ struct Renderer2DImpl {
     // AssetManager remembers the last request even if the upload fails. Only the
     // lease committed with the GPU view identifies the currently displayed version.
     uint64_t lastCpuAssetVersion = 0u;
+    uint64_t failedUploadVersion = 0u;
+    uint32_t failedUploadSize = 0u;
+    uint64_t failedUploadDigest = 0u;
+    asset::AssetHandle<asset::Texture> failedUploadHandle{};
     asset::ReadLease activeSpriteLease{};
     uint64_t spriteViewGen = 1u;
     SpriteAssetSourceKind spriteSourceKind = SpriteAssetSourceKind::Procedural;
@@ -1352,59 +1356,124 @@ struct Renderer2DImpl {
 
 R2D_NOINLINE Result<void> Renderer2D::UploadTextureRGBA8(rhi::TextureHandle texture, uint32_t width, uint32_t height,
                                                          Span<const uint8_t> pixels) noexcept {
-    rhi::BufferDesc bd{};
-    bd.label = R2D_LABEL("Runtime2D.TexUpload");
-    bd.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
-    bd.memory = rhi::MemoryType::CPUToGPU;
-    bd.size = pixels.Size();
-
-    rhi::BufferHandle staging{};
-    Result<void> step = TakeHandle(m_device->CreateBuffer(bd), staging);
-    if (step.IsErr()) {
-        return step;
+    if (width == 0u || height == 0u || pixels.Data() == nullptr) {
+        return MakeRendererError(ErrorCode::InvalidArgument, "invalid RGBA8 texture upload arguments", 17u);
+    }
+    const uint64_t rowBytes64 = static_cast<uint64_t>(width) * 4u;
+    const uint64_t totalBytes64 = rowBytes64 * static_cast<uint64_t>(height);
+    if (totalBytes64 != static_cast<uint64_t>(pixels.Size())) {
+        return MakeRendererError(ErrorCode::InvalidArgument, "RGBA8 texture pixel byte count mismatch", 17u);
     }
 
-    step = m_device->WriteBuffer(staging, 0u, pixels);
-    if (step.IsOk()) {
-        rhi::CommandEncoder enc;
-        step = enc.Initialize(*m_device, m_allocator, {});
-        if (step.IsOk()) {
-            rhi::BufferTextureCopy copy{};
-            copy.buffer = staging;
-            copy.bufferOffset = 0u;
-            copy.bytesPerRow = width * 4u;
-            copy.rowsPerImage = height;
-            copy.texture = texture;
-            copy.mipLevel = 0u;
-            copy.arrayLayer = 0u;
-            copy.origin = rhi::Origin3D{0u, 0u, 0u};
-            copy.extent = rhi::Extent3D{width, height, 1u};
-            step = enc.CopyBufferToTexture(copy);
+    const size_t rowBytes = static_cast<size_t>(rowBytes64);
+    const size_t totalBytes = pixels.Size();
+    m_device->Poll();
+
+    // Chunk oversized textures (e.g. 2048x2048 = 16 MiB) into scanline-aligned bands so
+    // they upload cleanly through a bounded RHI upload ring (default 4 MiB) without hitting
+    // OutOfCapacity, while keeping fits-in-ring uploads strictly single-shot and WaitIdle-free.
+    const size_t ringCap = m_device->GetUploadRing().CapacityBytes();
+    uint32_t rowsPerBand = height;
+    if (m_device->GetBackendType() != rhi::BackendType::WebGL2 && ringCap > 0u && totalBytes > ringCap) {
+        if (rowBytes > ringCap) {
+            return MakeRendererError(ErrorCode::OutOfCapacity, "texture scanline exceeds RHI upload ring capacity",
+                                     17u);
         }
-        if (step.IsOk()) {
-            Result<rhi::CommandBuffer> cmd = enc.Finish();
-            if (cmd.IsErr()) {
-                step = cmd.GetError();
-            } else {
-                Result<rhi::SubmissionToken> sub = m_device->Submit(cmd.Value());
-                if (sub.IsErr()) {
-                    step = sub.GetError();
+        const size_t bandBudget = (ringCap >= rowBytes * 2u) ? (ringCap / 2u) : ringCap;
+        const size_t computedRows = bandBudget / rowBytes;
+        rowsPerBand = computedRows == 0u ? 1u
+                                         : (computedRows > height ? height : static_cast<uint32_t>(computedRows));
+    }
+
+    for (uint32_t y = 0u; y < height;) {
+        const uint32_t bandRows = (height - y < rowsPerBand) ? (height - y) : rowsPerBand;
+        const size_t bandOffset = static_cast<size_t>(y) * rowBytes;
+        const size_t bandBytes = static_cast<size_t>(bandRows) * rowBytes;
+
+        rhi::BufferDesc bd{};
+        bd.label = R2D_LABEL("Runtime2D.TexUpload");
+        bd.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
+        bd.memory = rhi::MemoryType::CPUToGPU;
+        bd.size = bandBytes;
+
+        rhi::BufferHandle staging{};
+        Result<void> step = TakeHandle(m_device->CreateBuffer(bd), staging);
+        if (step.IsErr()) {
+            return step;
+        }
+
+        const Span<const uint8_t> bandPixels = pixels.Subspan(bandOffset, bandBytes);
+        step = m_device->WriteBuffer(staging, 0u, bandPixels);
+        if (step.IsErr() && step.Code() == ErrorCode::OutOfCapacity) {
+            m_device->Poll();
+            step = m_device->WriteBuffer(staging, 0u, bandPixels);
+            if (step.IsErr() && step.Code() == ErrorCode::OutOfCapacity) {
+                // Only stall when the bounded upload ring is physically full from earlier bands
+                // or queued uploads, and account the WaitIdle honestly in m_waitIdleCalls.
+                const Result<void> waited = m_device->WaitIdle();
+                ++m_waitIdleCalls;
+                if (waited.IsErr()) {
+                    step = waited;
                 } else {
-                    // One-time static texture init upload completion (not per-frame).
-                    step = m_device->WaitIdle();
+                    step = m_device->WriteBuffer(staging, 0u, bandPixels);
                 }
             }
-        } else {
-            enc.Abort();
         }
+
+        if (step.IsOk()) {
+            rhi::CommandEncoder enc;
+            step = enc.Initialize(*m_device, m_allocator, {});
+            if (step.IsOk()) {
+                rhi::BufferTextureCopy copy{};
+                copy.buffer = staging;
+                copy.bufferOffset = 0u;
+                copy.bytesPerRow = width * 4u;
+                copy.rowsPerImage = bandRows;
+                copy.texture = texture;
+                copy.mipLevel = 0u;
+                copy.arrayLayer = 0u;
+                copy.origin = rhi::Origin3D{0u, y, 0u};
+                copy.extent = rhi::Extent3D{width, bandRows, 1u};
+                step = enc.CopyBufferToTexture(copy);
+            }
+            if (step.IsOk()) {
+                Result<rhi::CommandBuffer> cmd = enc.Finish();
+                if (cmd.IsErr()) {
+                    step = cmd.GetError();
+                } else {
+                    Result<rhi::SubmissionToken> sub = m_device->Submit(cmd.Value());
+                    if (sub.IsErr()) {
+                        step = sub.GetError();
+                    }
+                }
+            } else {
+                enc.Abort();
+            }
+        }
+
+        // DeviceBase defers staging buffer destruction behind m_lastSubmittedToken automatically;
+        // no implicit WaitIdle() is issued on normal fits-in-ring uploads (DEF-35-03).
+        Result<void> destroyed = m_device->DestroyBuffer(staging);
+        if (destroyed.IsErr() && destroyed.Code() == ErrorCode::OutOfCapacity) {
+            m_device->Poll();
+            destroyed = m_device->DestroyBuffer(staging);
+            if (destroyed.IsErr() && destroyed.Code() == ErrorCode::OutOfCapacity && rowsPerBand < height) {
+                (void)m_device->WaitIdle();
+                ++m_waitIdleCalls;
+                destroyed = m_device->DestroyBuffer(staging);
+            }
+        }
+        m_device->Poll();
+        if (step.IsErr()) {
+            return step;
+        }
+        if (destroyed.IsErr()) {
+            return destroyed;
+        }
+        y += bandRows;
     }
 
-    const Result<void> destroyed = m_device->DestroyBuffer(staging);
-    m_device->Poll();
-    if (step.IsErr()) {
-        return step;
-    }
-    return destroyed;
+    return Result<void>::Success();
 }
 
 R2D_NOINLINE Result<void> Renderer2D::CreateOffscreenTargetHandles(uint32_t width, uint32_t height,
@@ -2790,23 +2859,59 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
 
 [[nodiscard]] R2D_NOINLINE Result<asset::UploadTicket> BeginSpriteUpload(Renderer2DImpl& impl,
                                                                          Span<const uint8_t> nrg1Bytes) noexcept {
+    const uint64_t digest = Fnv1a64(nrg1Bytes.Data(), nrg1Bytes.Size());
+    // DEF-35-01: Retrying the exact same sprite payload after a GPU submit / ring failure
+    // reuses the already-published CPU version instead of double-bumping publishedVersion.
+    if (impl.failedUploadVersion != 0u && impl.failedUploadVersion == impl.lastCpuAssetVersion &&
+        impl.failedUploadSize == static_cast<uint32_t>(nrg1Bytes.Size()) && impl.failedUploadDigest == digest &&
+        impl.failedUploadHandle.IsValid() && impl.spriteHydration->NeedsUpload()) {
+        bool exactRetryMatch = false;
+        {
+            Result<asset::ReadLease> existingLease = impl.assetManager->Acquire(impl.failedUploadHandle);
+            if (existingLease.IsOk()) {
+                const Span<const uint8_t> existingBytes = existingLease.Value().Bytes();
+                exactRetryMatch = existingLease.Value().Ticket().version == impl.failedUploadVersion &&
+                                  existingBytes.Size() == nrg1Bytes.Size() &&
+                                  (existingBytes.IsEmpty() ||
+                                   memcmp(existingBytes.Data(), nrg1Bytes.Data(), nrg1Bytes.Size()) == 0);
+            }
+        }
+        if (exactRetryMatch) {
+            impl.stagedSprite.active = false;
+            Result<asset::UploadTicket> retryUp = impl.spriteHydration->Upload();
+            if (retryUp.IsOk()) {
+                impl.failedUploadVersion = 0u;
+                impl.failedUploadSize = 0u;
+                impl.failedUploadDigest = 0u;
+                impl.failedUploadHandle = {};
+            }
+            return retryUp;
+        }
+    }
+
     if (impl.lastCpuAssetVersion == UINT64_MAX) {
         return MakeRendererError(ErrorCode::OutOfCapacity, "sprite asset version exhausted", 44u);
     }
     const asset::AssetKey key{kSpriteAtlasAssetGuid, asset::AssetType::Texture, 0u};
-    const asset::Content content{++impl.lastCpuAssetVersion, static_cast<uint32_t>(nrg1Bytes.Size()),
-                                 Fnv1a64(nrg1Bytes.Data(), nrg1Bytes.Size())};
+    const uint64_t nextVersion = impl.lastCpuAssetVersion + 1u;
+    const asset::Content content{nextVersion, static_cast<uint32_t>(nrg1Bytes.Size()), digest};
 
     Result<asset::VisualRequest> req = impl.spriteHydration->RequestTexture(key, content);
     if (req.IsErr()) {
         return req.GetError();
     }
+    impl.lastCpuAssetVersion = nextVersion;
+    impl.failedUploadVersion = 0u;
+    impl.failedUploadSize = 0u;
+    impl.failedUploadDigest = 0u;
+    impl.failedUploadHandle = {};
     // RequestTexture has superseded any pending transfer, even if Publish or Upload fails below.
     impl.stagedSprite.active = false;
     const asset::LoadTicket ticket = req.Value().request.subscription.ticket;
     if (req.Value().request.started) {
         Result<void> comp = impl.assetManager->Complete(ticket, nrg1Bytes);
         if (comp.IsErr()) {
+            (void)impl.assetManager->Fail(ticket, comp.Code());
             return comp.GetError();
         }
         Result<void> pub = impl.assetManager->Publish(ticket);
@@ -2814,7 +2919,14 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
             return pub.GetError();
         }
     }
-    return impl.spriteHydration->Upload();
+    Result<asset::UploadTicket> up = impl.spriteHydration->Upload();
+    if (up.IsErr()) {
+        impl.failedUploadVersion = nextVersion;
+        impl.failedUploadSize = static_cast<uint32_t>(nrg1Bytes.Size());
+        impl.failedUploadDigest = digest;
+        impl.failedUploadHandle = req.Value().request.handle;
+    }
+    return up;
 }
 
 [[nodiscard]] R2D_NOINLINE Result<void> WaitForSpriteUpload(rhi::IDevice& device,
@@ -2824,6 +2936,7 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
 }
 
 [[nodiscard]] R2D_NOINLINE Result<void> FinishSpriteUpload(Renderer2DImpl& impl, asset::UploadTicket ticket,
+                                                           rhi::SubmissionToken retireAfterFence,
                                                            rhi::TextureHandle& outTex, rhi::TextureViewHandle& outView,
                                                            asset::ReadLease& outLease) noexcept {
     const asset::AssetHandle<asset::Texture> handle{ticket.cpu.index, ticket.cpu.generation};
@@ -2831,7 +2944,7 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
     if (lease.IsErr()) {
         return lease.GetError();
     }
-    Result<void> fin = impl.spriteHydration->Finish(ticket);
+    Result<void> fin = impl.spriteHydration->Finish(ticket, retireAfterFence);
     if (fin.IsErr()) {
         return fin;
     }
@@ -2858,7 +2971,8 @@ R2D_NOINLINE void RecordBuiltinPipelineHitInternal(Renderer2DImpl& impl, const R
     if (wait.IsErr()) {
         return wait;
     }
-    Result<void> fin = FinishSpriteUpload(impl, up.Value(), outTex, outView, outLease);
+    Result<void> fin =
+        FinishSpriteUpload(impl, up.Value(), impl.lastSubmittedFrameToken, outTex, outView, outLease);
     if (fin.IsOk()) {
         impl.spriteSourceKind = sourceKind;
     }
@@ -2923,10 +3037,8 @@ Result<void> Renderer2D::CreateDeviceResources() noexcept {
     if (step.IsOk()) {
         if (!m_impl->assetManager) {
             asset::Domain domain{m_impl->sessionId != 0u ? m_impl->sessionId : 1u, 1u, 1u};
+            // Single source of truth: matches asset::kDefaultMaxAssetBytes (2048^2 RGBA8 + 8 B NRG1).
             asset::Limits limits{};
-            limits.maxBytes = 64u * 1024u * 1024u;
-            limits.pendingBytes = 64u * 1024u * 1024u;
-            limits.maxDimension = 4096u;
             m_impl->assetManager = MakeUnique<asset::AssetManager>(m_allocator, m_allocator, domain, asset::ReadSource{},
                                                                    limits);
             if (!m_impl->assetManager || !m_impl->assetManager->IsValid()) {
@@ -2943,6 +3055,11 @@ Result<void> Renderer2D::CreateDeviceResources() noexcept {
         }
         if (step.IsOk()) {
             step = m_impl->spriteHydration->Rebuild(*m_device);
+        }
+        if (step.IsOk()) {
+            for (uint32_t r = 0u; r < m_impl->spriteActiveReaders; ++r) {
+                m_impl->spriteHydration->AcquireReaderLease();
+            }
         }
         if (step.IsOk()) {
             if (restoreExternalSprite) {
@@ -3316,6 +3433,10 @@ R2D_NOINLINE void Renderer2D::DestroyDeviceResources(bool issueDestroyCalls) noe
         m_impl->warmupStats.pipelineIndexEntries = 0u;
         m_impl->warmupStats.deviceEpoch = 0u;
         m_impl->stagedSprite.active = false;
+        m_impl->failedUploadVersion = 0u;
+        m_impl->failedUploadSize = 0u;
+        m_impl->failedUploadDigest = 0u;
+        m_impl->failedUploadHandle = {};
         m_impl->lastSubmittedFrameToken = rhi::SubmissionToken{};
 
         // All cached bindings were released before retiring the hydrator's owned pairs.
@@ -3844,6 +3965,14 @@ uint64_t Renderer2D::TrackedGpuResourceBytes() const noexcept {
     }
     if (m_impl != nullptr) {
         bytes += m_impl->post.blurResidentBytes;
+        if (m_impl->projectTextures != nullptr) {
+            for (size_t i = 0u; i < m_impl->projectTextures->Size(); ++i) {
+                const auto& pt = m_impl->projectTextures->Data()[i];
+                if (pt.texture.IsValid()) {
+                    bytes += static_cast<uint64_t>(pt.width) * static_cast<uint64_t>(pt.height) * 4u;
+                }
+            }
+        }
     }
     // Triple-buffered GPU ring buffers + viewport UBOs.
     for (uint32_t s = 0u; s < kFrameSlots; ++s) {
@@ -3861,12 +3990,18 @@ uint64_t Renderer2D::TrackedGpuResourceBytes() const noexcept {
 void Renderer2D::AcquireSpriteReaderLease() noexcept {
     if (m_impl != nullptr) {
         ++m_impl->spriteActiveReaders;
+        if (m_impl->spriteHydration) {
+            m_impl->spriteHydration->AcquireReaderLease();
+        }
     }
 }
 
 void Renderer2D::ReleaseSpriteReaderLease() noexcept {
     if (m_impl != nullptr && m_impl->spriteActiveReaders > 0u) {
         --m_impl->spriteActiveReaders;
+        if (m_impl->spriteHydration) {
+            m_impl->spriteHydration->ReleaseReaderLease();
+        }
         if (m_impl->spriteActiveReaders == 0u) {
             ReclaimRetiredTextures();
         }
@@ -3961,8 +4096,21 @@ Result<StagedSpriteUploadTicket> Renderer2D::StageExternalSpriteUploadRGBA8(
         return Result<StagedSpriteUploadTicket>::Failure(
             MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice first", 20u));
     }
+    const asset::Limits curLimits = m_impl->assetManager->CurrentLimits();
+    if (width > 0u && height > 0u && width <= curLimits.maxDimension && height <= curLimits.maxDimension) {
+        const uint64_t nrgBytes =
+            static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u + asset::kNrg1HeaderBytes;
+        if (nrgBytes > curLimits.maxBytes || nrgBytes > curLimits.pendingBytes) {
+            return Result<StagedSpriteUploadTicket>::Failure(
+                MakeRendererError(ErrorCode::OutOfCapacity, "sprite texture exceeds asset byte limit", 20u));
+        }
+    }
+    const size_t prevScratchCap = m_spriteUploadScratch.Capacity();
     Result<Array<uint8_t>> packed = PackNrg1Texture(m_allocator, width, height, rgbaPixels, &m_spriteUploadScratch);
     if (packed.IsErr()) {
+        if (m_spriteUploadScratch.Capacity() > prevScratchCap) {
+            m_spriteUploadScratch.Reset();
+        }
         return packed.GetError();
     }
     Result<asset::UploadTicket> up = BeginSpriteUpload(*m_impl, packed.Value().AsSpan());
@@ -4013,8 +4161,8 @@ Result<void> Renderer2D::FinishStagedSpriteUpload(StagedSpriteUploadTicket ticke
     rhi::TextureHandle newTex{};
     rhi::TextureViewHandle newView{};
     asset::ReadLease newLease{};
-    Result<void> fin =
-        FinishSpriteUpload(*m_impl, m_impl->stagedSprite.uploadTicket, newTex, newView, newLease);
+    Result<void> fin = FinishSpriteUpload(*m_impl, m_impl->stagedSprite.uploadTicket, m_impl->lastSubmittedFrameToken,
+                                          newTex, newView, newLease);
     if (fin.IsErr()) {
         m_impl->retiredSprites.PopBack();
         if (fin.Code() == ErrorCode::StaleLease) {

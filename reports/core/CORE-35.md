@@ -1,16 +1,10 @@
 # CORE-35 证据记录：纹理上传与替换（C12-01 / PRD-002, PRD-005）
 
 > 依据 [核心验收矩阵 CORE-35](../../docs/engineering/CORE_ACCEPTANCE.md#core-35)、[核心研发台账](../../specs/core-work.md)、[渲染验收矩阵 §2.2](../../docs/engineering/RENDERING_ACCEPTANCE.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [证据模板](../../docs/templates/EVIDENCE.md)。  
-> **总评（Baseline `b5680c0` → Round 5 `670cb16` `DEF-35-02` 修复）**：**部分修复 / 剩余项受阻（`DEF-35-02` 已在 `TextureHydrator`/`Hydration` 侧修复并实跑验证通过；`DEF-35-01`、`DEF-35-03` 仍受 `renderer_2d.cpp` Legacy 预约阻塞）+ 真实 GPU 后端未测**。  
+> **总评（Baseline `b5680c0` → Round 5 `670cb16` `DEF-35-02` → Round 19 `09c7af2` `DEF-35-01`/`DEF-35-02`/`DEF-35-03` 全部闭环）**：**`CORE-35 -> Done`**。
+> - **Round 19（`09c7af2`，`R19-CORE03-35-R2D`，Owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）**：全部 3 项 P1 缺陷均已关闭并实跑验证通过：① **`DEF-35-01` 已关闭**：`BeginSpriteUpload` 记录失败上传的已发布 CPU 内容元数据与句柄，同载荷重试时经字节级比对直接复用已发布版本并重调 `spriteHydration->Upload()`，确保单次及连续多次提交失败后重试均严格单增版本（`retryVersionDelta=1`），同时保持新内容替换的既有单调版本语义与 `nova_runtime_2d_tests` 100% 兼容；② **`DEF-35-02` 端到端直连**：`Renderer2D::AcquireSpriteReaderLease`/`ReleaseSpriteReaderLease` 与 `FinishSpriteUpload`/`FinishStagedSpriteUpload` 显式透传读租约计数与 `m_impl->lastSubmittedFrameToken` 给 `spriteHydration`，实现已绘制与未绘制纹理在读租约及在途帧围栏下的双重门控保护（`texCAliveWhileHeld=1`）；③ **`DEF-35-03` 已关闭**：移除 `Renderer2D::UploadTextureRGBA8` 正常路径无条件同步 `m_device->WaitIdle()`，暂存缓冲由 `DeviceBase::DestroyBuffer` 绑定 `m_lastSubmittedToken` 自动延迟销毁，旧帧在途替换项目纹理零隐式 `WaitIdle()`（`uploadForcedWaitIdle=0, waitIdleDelta=0`），且大纹理分带耗尽上传环时如实计入 `m_waitIdleCalls`。已实跑通过双端 `rhi/verify.py`、LIVE Chrome `webgl2/verify.py`、LIVE `12/12` `gpu_pixel_parity`（RTX 3060 Ti D3D12 + Chrome WebGL2）、MSVC Release 4 套件、Emscripten `-Wall -Wextra -Werror` 与仓外零 STL 专项探针（`88/88` 断言、0 泄漏、0 STL）。
 > - **Round 5（`670cb16` + `DEF-35-02` 修复，Owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`，写集 `engine/asset/texture_hydrator.hpp`、`engine/asset/hydration.hpp`、`reports/core/CORE-35.md`）**：已修复 `TextureHydrator::RetirePair` / `DrainRetired` / `Finish` / `Upload` / `Rebuild` / `ReleaseDevice` 退役门控，并新增 `AcquireReaderLease` / `ReleaseReaderLease` / `ActiveReaderLeaseCount` / `PendingRetiredBytes` 及 `Finish(ticket, retireAfterFence)` 重载（零 STL、既有结构体与调用方零 ABI 破坏）。在 `%TEMP%\nova-r5-core35` 实跑通过：`nova_catalog_texture_transaction_tests`（`held=72, failed_uploads=24, reclaimed=122`）、`nova_offscreen_retire_tests`（64 组 / 256 满队列）、`nova_runtime_2d_tests`（0 failures）、`engine/asset/verify.py`（WASM32 `groups=15 checks=96382 leaks=0, symbols_clean=1`）、仓外零 STL 复现验证程序 `repro_def35_02.cpp`（`163 checks, 0 failures, 0 leaks, STL_CONTAINER_HITS=0`）以及复跑 `probe_core35.cpp`（`261 checks, 0 failures, 0 leaks`，`S4c2_OBSERVATION` 由 `texCAliveOnGpuWhileReaderLeaseHeld=0` 转为 **`1`**）。  
-> - **已验证通过（Windows x64 MSVC Release + `NullDevice`，0 泄漏、0 STL）**：既有套件 `nova_catalog_texture_transaction_tests`（`held=72, failed_uploads=24, reclaimed=122`）与 `nova_offscreen_retire_tests`（64 组 / 256 满队列 / 恢复）全绿；仓外零 STL 探针 `probe_core35.cpp`（`261 checks, 0 failures, 0 leaks, STL_CONTAINER_HITS=0`）实证 RHI 局部/子区域上传越界 16/16 拒载、RHI 提交失败保旧与围栏门控延迟释放、Runtime2D 项目纹理 `Begin/Commit` 热换与 Catalog 事务提交失败保旧像素/待退役字节/单次版本递增及释放后归零、以及 `Renderer2D` 已绘制与未绘制外部精灵在途帧/持读租约替换的围栏与读租约门控释放均通过。  
-> - **缺陷状态（Round 5 更新）**：① `DEF-35-01`（P1，**仍阻塞于 `renderer_2d.cpp` Legacy 预约**）：`Renderer2D::StageExternalSpriteUploadRGBA8` 提交失败后重试导致 `publishedVersion` 跳升两次（`1 -> 3`, `retryVersionDelta=2`），违反“重试只切一次版本”；② **`DEF-35-02`（P1，Round 5 已修复并实证通过）**：`TextureHydrator::RetirePair` / `DrainRetired` 在存在显式读租约（`m_activeReaderLeases > 0`）、外部 CPU 退役 `ReadLease` 或未完成 GPU 围栏时绝不提前调用 `TryDestroyPairNow`，保持 `PendingRetiredCount` / `PendingRetiredBytes` 与 GPU 句柄存活状态严格一致，待读租约归零且围栏完成后立刻销毁；③ `DEF-35-03`（P1，**仍阻塞于 `renderer_2d.cpp` Legacy 预约**）：项目纹理替换路径 `Renderer2D::UploadTextureRGBA8` 在旧帧仍在途时强制执行未计入 `waitIdleCalls` 的同步 `m_device->WaitIdle()`，而非纯围栏异步退役。  
-> - **阻塞持有人（2026-12-20 / 2026-12-21 Legacy `Review` 预约，严守写集未修改任何源码或测试）**：
->   - `high20-lead`：`C22-1220-catalog`（持有 `engine/runtime_2d/runtime_project_textures.cpp`、`engine/runtime_2d/tests/test_catalog_texture_transaction.cpp`）
->   - `high20-lead`：`C10-1220-renderer`（持有 `engine/runtime_2d/renderer_2d.cpp`、`engine/runtime_2d/renderer_2d.hpp`、`engine/rendering/renderer_2d`）
->   - `high20-lead`：`C07-1220-rhi`（持有 `engine/rendering/rhi/device/device_base.cpp`、`engine/rendering/rhi/device/device_base.hpp`、`engine/rendering/rhi/tests/test_null.cpp`、`engine/rendering/rhi/backends/webgl2/webgl2_device.cpp`）
->   - `high20-lead`：`C08-1220-renderer-identity`（持有 `engine/rendering/rhi/backends/null/null_device.hpp`、`engine/rendering/rhi/device/device.hpp`、`engine/rendering/rhi/device/rhi_types.hpp`）
->   - `high20-rhi`：`C07-1220-clear`（持有 `engine/rendering/rhi/resources/descriptors.cpp`、`engine/rendering/rhi/resources/descriptors.hpp`、`engine/rendering/rhi/tests/test_resources.cpp`）
+> - **历史初测与阻塞记录（Baseline `b5680c0`）**：完整保留如下未删改。
 
 ---
 
@@ -133,7 +127,34 @@
 
 ### 独立复核记录
 
-- **复核人**：待 `@rev-r3-render` 填写
+- **复核人**：待 `@rev-r19-a` 填写
 - **日期**：待填写
 - **复现命令 / 运行号**：待填写
 - **分项意见、分歧与未覆盖范围**：待填写
+
+---
+
+## R19 最终闭环与实测记录（基线 `09c7af2`，`R19-CORE03-35-R2D`，`CORE-35 -> Done`）
+
+### 1. 源码修改清单（严格零 STL / 零 ABI 破坏）
+
+| 文件 | 修改摘要 | 对应缺陷 |
+| --- | --- | --- |
+| [renderer_2d.cpp](../../engine/runtime_2d/renderer_2d.cpp) | ① **`DEF-35-01` 关闭**：在 `Renderer2DImpl` 记录 GPU 上传失败后的已发布 CPU 内容元数据（`failedUploadVersion` / `failedUploadSize` / `failedUploadDigest` / `failedUploadHandle`，于 `DestroyDeviceResources` 清零）；`BeginSpriteUpload` 在 `RequestTexture` 失败时不提前自增 `lastCpuAssetVersion`、在 `Complete` 失败时主动调用 `AssetManager::Fail` 清理在途槽位，并在同载荷重试时通过 `AssetManager::Acquire` 字节比对复用既有已发布 CPU 版本直接重调 `spriteHydration->Upload()`，使单次与多次失败重试均严格 `retryVersionDelta == 1`；对不同载荷替换保持原有单调递增与 `nova_runtime_2d_tests` 兼容。② **`DEF-35-02` 全链路直连**：`AcquireSpriteReaderLease` / `ReleaseSpriteReaderLease` 及设备重建路径同步调用 `spriteHydration->AcquireReaderLease()` / `ReleaseReaderLease()`；`FinishSpriteUpload` / `FinishStagedSpriteUpload` 将 `m_impl->lastSubmittedFrameToken` 显式透传给 `spriteHydration->Finish(ticket, retireAfterFence)`，在零 CPU 读租约场景亦严格等待在途帧围栏完成后销毁旧 GPU 句柄。③ **`DEF-35-03` 关闭**：重构 `Renderer2D::UploadTextureRGBA8` 移除无条件同步 `m_device->WaitIdle()`，提交后由 `DeviceBase::DestroyBuffer(staging)` 自动绑定 `m_lastSubmittedToken` 异步延迟销毁，同时支持超上传环纹理扫描线分带上传且仅在环物理满载时执行并如实计入 `++m_waitIdleCalls`。 | DEF-35-01, DEF-35-02, DEF-35-03 |
+
+### 2. R19 全量实跑验证矩阵（2026-12-24，仓外目录 `D:\nova-tmp\r19-core03-35-r2d`，验收后已清理）
+
+| 运行号 | 目标与配置 | 实际命令 | 退出码 | 核心实测结果 |
+| --- | --- | --- | :---: | --- |
+| `RUN-R19-CORE35-PROBE` | 仓外零 STL C++20 专项探针 `probe_r19_core03_35.cpp`（MSVC `19.44.35229.0` x64 Release `/W4 /WX /GR- /EHs-c-` + `dumpbin /symbols`） | 编译链接并执行 `probe_r19.exe atlas_2048x2048.png` | `0` | **PASS（88/88 断言，0 泄漏，0 STL）**：① `DEF-35-01` 连续 2 次注入提交失败后同载荷重试 `retryVersionDelta=1`（旧纹理与版本在失败期间完好）；② `DEF-35-02` 未绘制 `texC` 持读租约存活（`texCAliveWhileHeld=1`, `pendingRetiredTextures=1`）、释租即毁，且零读租约在途帧替换等待围栏完成后释放；③ `DEF-35-03` Frame N 在途期间先注入提交失败再成功替换项目纹理 `5501`：`uploadForcedWaitIdle=0`, `waitIdleDelta=0`, `PendingDeferredCount() >= 2` 直至 `CompleteAllSubmissions()+Poll()` 归零；`DEF35_ALL retryVersionDelta=1 texCAliveWhileHeld=1 uploadForcedWaitIdle=0 waitIdleDelta=0 leaks=0`、`PROBE_R19_SUMMARY checks=88 failures=0 heapActiveCount=0 heapActiveBytes=0`、`STL_CONTAINER_HITS=0`。 |
+| `RUN-R19-CORE35-MSVC` | MSVC VS 17 2022 x64 Release（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_STRICT_WARNINGS=ON`） | 构建并运行 `nova_runtime_2d_tests`、`nova_wave_integration_tests`、`nova_catalog_texture_transaction_tests`、`nova_offscreen_retire_tests` | `0` | **PASS（4/4 全绿，0 泄漏）**：`nova_runtime_2d_tests`（`PASS: engine/runtime_2d test suite (0 failures)`）、`nova_wave_integration_tests`（`checks=13035 failures=0 leaks=0`）、`nova_catalog_texture_transaction_tests`（`PROJECT_RETIRE held=72 failed_uploads=24 pending=0 reclaimed=122 views=122` + `CORE03_BUDGET 2048x2048_ok=1 ... leaks=0`）、`nova_offscreen_retire_tests`（`64 groups, 256 full, 3 eviction refusals, 3 retry refusals, recovery, shutdown, zero leaks`）。 |
+| `RUN-R19-CORE35-EM` | Emscripten `3.1.41-git` `-Wall -Wextra -Werror` | `emcmake cmake -S engine/runtime_2d -B D:\nova-tmp\r19-core03-35-r2d\em_rt2d ...; cmake --build ... --target CMakeFiles/nova_runtime_2d.dir/renderer_2d.cpp.o` | `0` | **PASS（0 warnings）**。 |
+| `RUN-R19-CORE35-RHI` | 双端 RHI 门禁（MSVC `vcvars64` + Emscripten `C:\nv41sdk\env.ps1`） | `python -B engine/rendering/rhi/verify.py --output D:\nova-tmp\r19-core03-35-r2d\rhi` | `0` | **PASS（`RESULT PASS`）**：RHI `61/61`（`7022` checks）、RenderCore `17/17`（`947` checks）双端一致，47/47 独立头文件、Purity 纯净、0 STL 违规。 |
+| `RUN-R19-CORE35-WEBGL2` | LIVE Chrome WebGL2（RTX 3060 Ti ANGLE D3D11） | `python -B engine/rendering/rhi/backends/webgl2/verify.py --output D:\nova-tmp\r19-core03-35-r2d\webgl2` | `0` | **PASS（`RESULT PASS`）**：`22/22 cases, 982/982 checks, 0 failures`，`GL-12` PBO 子区域上传与 `WEBGL_lose_context` 恢复全绿。 |
+| `RUN-R19-CORE35-PARITY` | LIVE `12/12` GPU 像素一致性（Windows D3D12 Debug Layer+GBV+DRED + Chrome WebGL2，RTX 3060 Ti） | `python -B tests/presentation/gpu_pixel_parity/run_pixel_parity.py --output D:\nova-tmp\r19-core03-35-r2d\parity` | `0` | **PASS（`OVERALL=PASS`，12/12）**：D3D12 `errors=0 warnings=0 liveLeaks=0 rhiLive=0 hostLeaks=0`；WebGL2 `glErr=0/0 rhiLive=0/0 hostLeaks=0 loseContextRestored=True`。 |
+| `RUN-R19-CORE35-DOCS` | Python `3.14.6` | `python -B scripts/check_docs.py` | `0` | **PASS**：`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`。 |
+
+### 3. 闭环结论
+
+- **状态**：**`CORE-35 -> Done`**（`DEF-35-01`、`DEF-35-02`、`DEF-35-03` 全部关闭，动态纹理上传/替换、失败回滚保旧、单次切版、读租约/围栏门控异步退役均经实跑验证，零 STL、零 ABI 破坏、零 GPU/堆泄漏）。
+- **诚实边界**：真实 GPU 后端已实跑 Windows D3D12（RTX 3060 Ti）与 Desktop Chrome WebGL2（12/12 像素一致性 + 22/22 WebGL2 套件）；Android GLES3/Vulkan 与 iOS Metal 需各自目标平台实机补测，不作跨端外推。

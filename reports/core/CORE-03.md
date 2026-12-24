@@ -1,7 +1,8 @@
 # CORE-03 证据记录：纹理限制与预算（C12-01 / PRD-002, PRD-004）
 
 > 依据 [核心验收矩阵 CORE-03](../../docs/engineering/CORE_ACCEPTANCE.md#core-03)、[核心研发台账](../../specs/core-work.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [证据模板](../../docs/templates/EVIDENCE.md)。
-> **当前总评（R18 修复，基线 `6275853`）**：**核心资产层与 Runtime2D 预算/限制统一已修复并实跑通过（NullDevice + Emscripten WASM Release/UBSan/ASan + MSVC x64 Release）**；`DEF-01`（`AssetManager` + `Runtime2D` 侧）、`DEF-02`、`DEF-04` 与 `DEF-05`（`runtime_project_textures.cpp:949` 告警）已全部关闭并补齐自动化回归。`DEF-03`（RHI 默认 4 MiB 上传环 / `renderer_2d.cpp` 分块上传）、`DEF-05`（`pipeline.py` 4096×4096 逐行滤镜字节）与真机 GPU 后端属本切片写入范围外后续跟踪项，诚实保留未关闭。
+> **当前总评（R19 闭环，基线 `09c7af2`，`R19-CORE03-35-R2D`）**：**`CORE-03 -> Done`**。全部 5 项缺陷（`DEF-01`、`DEF-02`、`DEF-03`、`DEF-04`、`DEF-05`）均已闭环并实跑通过：`Renderer2D::UploadTextureRGBA8` 已补齐基于扫描线分带（`CopyBufferToTexture`）的大纹理上传，在默认 `4 MiB` RHI 上传环下端到端打通 `2048×2048 RGBA8`（`16,777,216 B` 像素 / `16,777,224 B` NRG1）初始化、注册、热换与回滚恢复，同步对齐 `Renderer2D` 内部 `AssetManager` 默认阈值及 `TrackedGpuResourceBytes()` 项目纹理显存计数；`tools/project_builder/nova_builder/pipeline.py` 已对齐运行时 `16,777,224 B` NRG1 单图上限与逐行滤镜字节预算（`11/11` 构建器矩阵 + `308/308` 构建器单测全绿）；已实跑通过双端 `rhi/verify.py`、LIVE Chrome `webgl2/verify.py`、LIVE `12/12` `gpu_pixel_parity`（RTX 3060 Ti D3D12 + Chrome WebGL2）、MSVC VS 17 2022 x64 Release 4 套件、Emscripten `-Wall -Wextra -Werror` 与仓外零 STL 复测探针（`88/88` 断言、0 泄漏、0 STL）。
+> **前次 R18 修复记录（基线 `6275853`）**：已关闭 `DEF-01`（`AssetManager` + `Runtime2D` 侧）、`DEF-02`、`DEF-04` 与 `DEF-05`（`runtime_project_textures.cpp:949` 告警），原记录完整保留如下。
 > **历史初测记录（Baseline `bc8b5af`）**：保留如下初测复现与阻塞取证，未删改原记录。
 
 ---
@@ -192,8 +193,38 @@
 | `RUN-R18-MSVC-RT2D` | MSVC `19.44.35229.0` VS 17 2022 x64 Release（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_STRICT_WARNINGS=ON`） | `cmake -S engine/runtime_2d -B D:\nova-tmp\r18-core03-assets\msvc_rt2d -G "Visual Studio 17 2022" -A x64 -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_STRICT_WARNINGS=ON; cmake --build ... --config Release --target nova_catalog_texture_transaction_tests nova_runtime_2d_tests nova_wave_integration_tests; ...` | `0` | **PASS**：`nova_catalog_texture_transaction_tests` 输出 `CORE03_BUDGET 2048x2048_ok=1 oversize_rejected=1 budget_sync=1 zero_scratch_drift=1 leaks=0` 与 `PASS ... zero leaks`；`nova_runtime_2d_tests` 输出 `PASS: engine/runtime_2d test suite (0 failures)`；`nova_wave_integration_tests` 输出 `NOVA_WAVE8_INTEGRATION_TESTS PASS checks=12940 failures=0 leaks=0`。 |
 | `RUN-R18-DOCS` | Python `3.14.6` | `python -B scripts/check_docs.py` | `0` | **PASS**：`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`。 |
 
-### 3. 范围外遗留项（诚实标注）
+### 3. R18 范围外遗留项（已于 R19 全部闭环）
 
-1. **`DEF-03`（默认 RHI `4 MiB` 上传环与项目纹理 GPU 显存计数）**：`engine/rendering/rhi/device/rhi_types.hpp` 与 `engine/runtime_2d/renderer_2d.cpp` 不在本切片写入白名单内。当前运行时加载 `> 4 MiB`（含 `2048×2048`）纹理要求宿主配置 `DeviceDesc::uploadRingBytes >= 16 MiB`（测试使用 `64 MiB`），待后续 `renderer_2d.cpp` 补齐分块上传与项目纹理 GPU 字节计数。
-2. **`DEF-05`（构建器 `pipeline.py`）**：`tools/project_builder/nova_builder/pipeline.py` 不在本切片写入白名单内，其 `_PNG_MAX_INFLATED_BYTES` 对 `4096×4096` 逐行滤镜字节偏移及与运行时 `2048²` 单图上限的同步对齐归构建器切片跟进。
-3. **跨端硬件 GPU 后端**：本次验证基于 `NullDevice` + Emscripten WASM（Node.js）与 MSVC x64 Release，未运行 Windows D3D12 / Chrome WebGL2 / Android GLES3 & Vulkan / iOS Metal 真机 GPU，结果不外推。
+1. **`DEF-03`（默认 RHI `4 MiB` 上传环与项目纹理 GPU 显存计数）**：已于 R19 闭环（见下节）。
+2. **`DEF-05`（构建器 `pipeline.py`）**：已于 R19 闭环（见下节）。
+3. **跨端硬件 GPU 后端**：R19 已实跑 LIVE Windows D3D12（RTX 3060 Ti，Debug Layer + GBV + DRED）与 LIVE Chrome WebGL2（12/12 像素一致性 + 22/22 WebGL2 套件）；Android GLES3/Vulkan 与 iOS Metal 仍需对应平台宿主机/真机实跑，不以桌面结果外推。
+
+---
+
+## R19 最终闭环与实测记录（基线 `09c7af2`，`R19-CORE03-35-R2D`，`CORE-03 -> Done`）
+
+### 1. 源码修改清单（严格零 STL / 零 ABI 破坏）
+
+| 文件 | 修改摘要 | 对应缺陷 |
+| --- | --- | --- |
+| [renderer_2d.cpp](../../engine/runtime_2d/renderer_2d.cpp) | ① `Renderer2D::UploadTextureRGBA8` 新增扫描线分带上传：当 `pixels.Size() > uploadRing.CapacityBytes()`（如默认 `4 MiB` 上传环上传 `2048×2048 RGBA8` = `16 MiB` 或 `1024×3072` = `12 MiB`）时自动按行对齐切分为双缓冲带（`ringCap / 2`）分带执行 `CopyBufferToTexture(origin={0,y,0}, extent={width,bandRows,1})`，仅在环物理满载时 `Poll()` / `WaitIdle()` 并如实计入 `m_waitIdleCalls`，保持 `kDefaultUploadRingBytes = 4 MiB`（与 [RHI 规格](../../docs/rhi.md) 一致、零默认常驻内存膨胀）；当纹理可单次装入上传环时保持单提交、零 `WaitIdle()`。② `CreateDeviceResources` 将 `Renderer2D` 内部 `AssetManager` 阈值统一对齐为默认 `asset::Limits{}`（`kDefaultMaxAssetBytes = 16,777,224 B`、`kDefaultPendingBytes = 33,554,448 B`、`kDefaultMaxTextureDimension = 4096`），并在 `StageExternalSpriteUploadRGBA8` 打包前预检单件字节上限，杜绝超限请求触发暂存扩容。③ `TrackedGpuResourceBytes()` 补齐活跃 `projectTextures` GPU 像素字节（`width × height × 4`）统计。 | DEF-03 |
+| [pipeline.py](../../tools/project_builder/nova_builder/pipeline.py) | 引入与运行时单一事实源完全一致的常量：`_PNG_MAX_DIM = 4096`、`_PNG_MAX_RGBA8_PIXEL_BYTES = 2048 * 2048 * 4`（`16,777,216 B`）、`_NRG1_HEADER_BYTES = 8`、`_PNG_MAX_NRG1_BYTES = 16,777,224`、`_PNG_MAX_INFLATED_BYTES = _PNG_MAX_RGBA8_PIXEL_BYTES * 2 + _PNG_MAX_DIM * 7`（`33,583,104 B`，覆盖 RGBA16 与非交错/Adam7 逐行滤镜字节，消除滤镜字节偏移矛盾）；在 `_validate_png_bytes` 与 `_validate_atlas_manifest` 双向同步执行 `width * height * 4 + 8 <= 16,777,224` 裁决，实现构建器与运行时对 `2048×2048` / `4096×1024`（放行）与 `2049×2048` / `4096×4095` / `4096×4096` / `4097×1`（拒载）的 100% 一致性。 | DEF-01, DEF-05 |
+
+### 2. R19 全量实跑验证矩阵（2026-12-24，仓外目录 `D:\nova-tmp\r19-core03-35-r2d`，验收后已清理）
+
+| 运行号 | 工具链 / 目标 | 实际命令 | 退出码 | 实测结果 |
+| --- | --- | --- | :---: | --- |
+| `RUN-R19-BUILDER-MATRIX` | Python `3.14.6`（`pipeline.py` 11 组边界矩阵） | `python -B D:\nova-tmp\r19-core03-35-r2d\probe_r19\check_builder_matrix.py` | `0` | **PASS（11/11）**：`CONSTS dim=4096 rgba8=16777216 hdr=8 nrg1=16777224 inflated=33583104`；放行 `2048×2047`、`1778×2359`、`2048×2048`（RGBA8 / Adam7 / RGBA16）、`4096×1024`、`1024×4096`；精确拒载 `2049×2048`、`4096×4095`、`4096×4096`、`4097×1`（PNG 与 Atlas 双向一致，`failures=0`）。 |
+| `RUN-R19-BUILDER-UNIT` | Python `3.14.6`（`tools/project_builder` 全量单测） | `python -B -m unittest discover -s tools/project_builder -p "test_*.py"` | `0` | **PASS**：`Ran 308 tests in 619.938s — OK (skipped=6)`。 |
+| `RUN-R19-RHI-DUAL` | MSVC `19.44.35229.0`（`vcvars64`）+ Emscripten `3.1.41-git`（`C:\nv41sdk\env.ps1`）双端 RHI 门禁 | `python -B engine/rendering/rhi/verify.py --output D:\nova-tmp\r19-core03-35-r2d\rhi` | `0` | **PASS（`RESULT PASS`）**：Native/WASM RHI `61 cases, 7022 checks, 0 failures`、RenderCore `17 cases, 947 checks, 0 failures` 双端输出完全一致；47/47 独立头文件编译通过；Purity 探针导入纯净；`check_docs.py` 零 STL 违规。 |
+| `RUN-R19-WEBGL2-LIVE` | LIVE Chrome WebGL2（RTX 3060 Ti ANGLE D3D11 + `C:\nv41sdk\env.ps1`） | `python -B engine/rendering/rhi/backends/webgl2/verify.py --output D:\nova-tmp\r19-core03-35-r2d\webgl2` | `0` | **PASS（`RESULT PASS`）**：`cases=22, checks=982, failures=0`（`GL-01..GL-18` 全过，含 `GL-12` PBO 子区域上传与 `WEBGL_lose_context` 真实恢复）；Shipping 符号纯度 `2/2` 清洁；`scripts` 单测全绿。 |
+| `RUN-R19-PARITY-LIVE` | LIVE `12/12` GPU 像素一致性（Windows D3D12 Debug Layer+GBV+DRED + Chrome WebGL2，RTX 3060 Ti） | `python -B tests/presentation/gpu_pixel_parity/run_pixel_parity.py --output D:\nova-tmp\r19-core03-35-r2d\parity` | `0` | **PASS（`OVERALL=PASS`，12/12）**：D3D12 `errors=0 warnings=0 liveLeaks=0 rhiLive=0 hostLeaks=0`；WebGL2 `glErr=0/0 rhiLive=0/0 hostLeaks=0 loseContextRestored=True`；全部 7 项正向 + 3 项负向控制 + 2 项设备重建零差通过。 |
+| `RUN-R19-MSVC-RT2D` | MSVC VS 17 2022 x64 Release（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_STRICT_WARNINGS=ON`） | 构建并实跑 `nova_runtime_2d_tests`、`nova_wave_integration_tests`、`nova_catalog_texture_transaction_tests`、`nova_offscreen_retire_tests` | `0` | **PASS（4/4 全绿，0 泄漏）**：`nova_runtime_2d_tests`（`0 failures`）、`nova_wave_integration_tests`（`checks=13035 failures=0 leaks=0`）、`nova_catalog_texture_transaction_tests`（`CORE03_BUDGET 2048x2048_ok=1 oversize_rejected=1 budget_sync=1 zero_scratch_drift=1 leaks=0` + `PROJECT_RETIRE held=72 failed_uploads=24 pending=0 reclaimed=122 views=122`）、`nova_offscreen_retire_tests`（`64 groups, 256 full, zero leaks`）。 |
+| `RUN-R19-EM-R2D` | Emscripten `3.1.41-git` `-Wall -Wextra -Werror` | `emcmake cmake -S engine/runtime_2d -B D:\nova-tmp\r19-core03-35-r2d\em_rt2d -G Ninja -DCMAKE_BUILD_TYPE=Release -DNOVA_STRICT_WARNINGS=ON -DNOVA_RUNTIME_2D_ENABLE_UI=OFF -DNOVA_BUILD_RUNTIME_2D_TESTS=OFF; cmake --build ... --target CMakeFiles/nova_runtime_2d.dir/renderer_2d.cpp.o` | `0` | **PASS（0 warnings）**：`renderer_2d.cpp.o` 在 Emscripten 严格告警模式下零告警编过。 |
+| `RUN-R19-PROBE` | 仓外零 STL C++20 专项探针 `probe_r19_core03_35.cpp`（MSVC `/W4 /WX /GR- /EHs-c-` + `dumpbin /symbols`） | 编译链接并执行 `probe_r19.exe atlas_2048x2048.png` | `0` | **PASS（88/88 断言，0 泄漏，0 STL）**：默认 `4 MiB` 上传环上 `2048×2048` 初始 PNG 初始化、`12 MiB` 注册、`2048×2048` 热换失败回滚+重试、全区域写入校验、`TrackedGpuResourceBytes` 计数与 `2049×2048` 零暂存拒载全绿：`DEF03_DEFAULT_4MIB_RING init2048=1 reg12m=1 reload2048_rollback_retry=1 sprite_cap_aligned=1 leaks=0`、`PROBE_R19_SUMMARY checks=88 failures=0 heapActiveCount=0 heapActiveBytes=0`、`STL_CONTAINER_HITS=0`。 |
+| `RUN-R19-DOCS` | Python `3.14.6` | `python -B scripts/check_docs.py` | `0` | **PASS**：`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`。 |
+
+### 3. 闭环结论
+
+- **状态**：**`CORE-03 -> Done`**（`DEF-01`、`DEF-02`、`DEF-03`、`DEF-04`、`DEF-05` 全部关闭并经实跑复测通过，零 STL、零 ABI 破坏、零 GPU/堆泄漏）。
+- **诚实边界**：跨端硬件实跑已覆盖 Windows D3D12（RTX 3060 Ti）与 Desktop Chrome WebGL2；Android GLES3/Vulkan 与 iOS Metal 需各自目标平台实机补测，不作跨端外推。
