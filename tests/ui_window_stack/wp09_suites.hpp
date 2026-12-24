@@ -250,6 +250,113 @@ inline uint64_t RunSuite14() noexcept {
         CHECK(kSuite, stack.Update(-1.0).Code() == ErrorCode::InvalidArgument);
         CHECK(kSuite, stack.Update(static_cast<double>(NAN)).Code() == ErrorCode::InvalidArgument);
 
+        // 5. Nested Modal Stacking + Middle-Modal Close + Deep Focus Restoration across 4 layers:
+        //    HUD (#btn_skill) -> Inventory (#slot_potion) -> Modal A (#btn_ma_2) -> Modal B (#btn_mb_2) -> Exclusive.
+        {
+            stack.ClearAll();
+            UiWindowDesc hudLayer = MakeHudDesc();
+            hudLayer.isHudLayer = true;
+            CHECK(kSuite, stack.PushWindow(hudLayer).IsOk());
+            CHECK(kSuite, stack.FocusWindowElement(StringView("hud"), StringView("btn_skill")).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_skill"));
+
+            CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
+            CHECK(kSuite, stack.FocusWindowElement(StringView("inventory"), StringView("slot_potion")).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("slot_potion"));
+
+            static const char* kModalARml =
+                "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head>"
+                "<body><div id=\"ma_bd\" class=\"modal-backdrop\">"
+                "<div style=\"position: absolute; left: 100px; top: 200px; width: 300px; height: 220px; background-color: #2a1d24; padding: 12px;\">"
+                "<button id=\"btn_ma_1\">MA1</button><button id=\"btn_ma_2\">MA2</button>"
+                "</div></div></body></rml>";
+            static const char* kModalBRml =
+                "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head>"
+                "<body><div id=\"mb_bd\" class=\"modal-backdrop\">"
+                "<div style=\"position: absolute; left: 520px; top: 200px; width: 300px; height: 220px; background-color: #1d2a24; padding: 12px;\">"
+                "<button id=\"btn_mb_1\">MB1</button><button id=\"btn_mb_2\">MB2</button>"
+                "</div></div></body></rml>";
+
+            UiWindowDesc modalA{};
+            modalA.windowId = StringView("modal_a");
+            modalA.mode = UiWindowMode::Modal;
+            modalA.isInlineRml = true;
+            modalA.rmlPath = StringView("modal_a.rml");
+            modalA.rmlContent = StringView(kModalARml);
+            modalA.defaultFocusElementId = StringView("btn_ma_1");
+            modalA.backdropElementId = StringView("ma_bd");
+            CHECK(kSuite, stack.PushWindow(modalA).IsOk());
+            CHECK(kSuite, stack.GetModalBarrierIndex() == 2);
+            CHECK(kSuite, stack.FocusWindowElement(StringView("modal_a"), StringView("btn_ma_2")).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_ma_2"));
+
+            UiWindowDesc modalB{};
+            modalB.windowId = StringView("modal_b");
+            modalB.mode = UiWindowMode::Modal;
+            modalB.isInlineRml = true;
+            modalB.rmlPath = StringView("modal_b.rml");
+            modalB.rmlContent = StringView(kModalBRml);
+            modalB.defaultFocusElementId = StringView("btn_mb_1");
+            modalB.backdropElementId = StringView("mb_bd");
+            CHECK(kSuite, stack.PushWindow(modalB).IsOk());
+            CHECK(kSuite, stack.Update(0.016).IsOk());
+            CHECK(kSuite, stack.GetModalBarrierIndex() == 3);
+            CHECK(kSuite, stack.FocusWindowElement(StringView("modal_b"), StringView("btn_mb_2")).IsOk());
+            CHECK(kSuite, stack.GetFocusedElementId() == StringView("btn_mb_2"));
+
+            // Lower Modal A stays visible under Modal B, but reports blockedByModal and rejects pointer clicks!
+            UiWindowInfo maInfo{};
+            CHECK(kSuite, stack.GetWindowInfo(StringView("modal_a"), maInfo).IsOk());
+            CHECK(kSuite, maInfo.visible && maInfo.blockedByModal);
+            const UiRectI maBtnRect = stack.GetWindowElementRect(StringView("modal_a"), StringView("btn_ma_1")).Value();
+            const UiRectI mbBtnRect = stack.GetWindowElementRect(StringView("modal_b"), StringView("btn_mb_2")).Value();
+            stack.BeginStep(20u);
+            const Result<UiInputRouteResult> clickLowerModal =
+                stack.ProcessPointerClick(maBtnRect.CenterX(), maBtnRect.CenterY(), 20u);
+            CHECK(kSuite, clickLowerModal.IsOk() && clickLowerModal.Value().blockedByModal &&
+                              !clickLowerModal.Value().triggeredClick);
+            const Result<UiInputRouteResult> clickTopModal =
+                stack.ProcessPointerClick(mbBtnRect.CenterX(), mbBtnRect.CenterY(), 21u);
+            CHECK(kSuite, clickTopModal.IsOk() && clickTopModal.Value().triggeredClick &&
+                              clickTopModal.Value().hitWindowId.Equals(StringView("modal_b")));
+
+            // Exclusive above dual modals hides BOTH modals, then popping Exclusive restores visibility & modal_b focus!
+            UiWindowDesc exclTop{};
+            exclTop.windowId = StringView("excl_top");
+            exclTop.mode = UiWindowMode::Exclusive;
+            exclTop.rmlPath = StringView("exclusive.rml");
+            exclTop.defaultFocusElementId = StringView("btn_excl_close");
+            CHECK(kSuite, stack.PushWindow(exclTop).IsOk());
+            CHECK(kSuite, stack.GetModalBarrierIndex() == 4);
+            CHECK(kSuite, !stack.IsWindowVisible(StringView("modal_a")) &&
+                              !stack.IsWindowVisible(StringView("modal_b")));
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            CHECK(kSuite, stack.IsWindowVisible(StringView("modal_a")) &&
+                              stack.IsWindowVisible(StringView("modal_b")));
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("modal_b") &&
+                              stack.GetFocusedElementId() == StringView("btn_mb_2"));
+            CHECK(kSuite, stack.GetModalBarrierIndex() == 3);
+
+            // Middle-close modal_a while modal_b is active: modal_b stays barrier & focused; popping modal_b
+            // drops barrier completely and restores inventory:#slot_potion, then popping inventory restores hud:#btn_skill!
+            CHECK(kSuite, stack.CloseWindow(StringView("modal_a")).IsOk());
+            CHECK(kSuite, stack.GetStackDepth() == 3u && stack.GetModalBarrierIndex() == 2);
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("modal_b") &&
+                              stack.GetFocusedElementId() == StringView("btn_mb_2"));
+
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            CHECK(kSuite, !stack.HasActiveModalBarrier() && stack.GetModalBarrierIndex() == -1);
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("inventory") &&
+                              stack.GetFocusedElementId() == StringView("slot_potion"));
+
+            CHECK(kSuite, stack.PopWindow().IsOk());
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("hud") &&
+                              stack.GetFocusedElementId() == StringView("btn_skill"));
+
+            fp = FoldU64(fp, stack.GetStats().focusRestoredFromSaved);
+            fp = FoldU64(fp, stack.GetStats().modalBlockedPointers);
+        }
+
         fp = FoldU64(fp, stack.GetStackDepth());
         fp = FoldU64(fp, stack.GetStats().pushCount);
 
@@ -965,6 +1072,143 @@ inline uint64_t RunSuite17() noexcept {
         stack.ClearAll();
         CHECK(kSuite, stack.GetStackDepth() == 0u);
         CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 0u);
+        stack.Shutdown();
+        CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        ui.Shutdown();
+    }
+    // 7. Empty-stack, double-pop, double-complete/cancel stale-ticket, and 60-round rapid open/close churn flatness.
+    {
+        const AllocatorContext alloc = MakeAllocatorContext(heap);
+        RhiFixture fx;
+        CHECK(kSuite, fx.Init(alloc));
+
+        UiSystem ui;
+        UiSystemConfig uiCfg{};
+        uiCfg.allocator = alloc;
+        uiCfg.device = fx.device.Get();
+        uiCfg.graphics2D = &fx.g2d;
+        CHECK(kSuite, ui.Initialize(uiCfg).IsOk());
+        RegisterBaseVirtualFiles(kSuite, ui);
+
+        const UiContextHandle ctx = ui.CreateContext(StringView("ws17_churn_ctx"), 1280, 720, 1.0f).Value();
+        RegisterGameDataModel(kSuite, ui, ctx);
+
+        UiWindowStack stack;
+        UiWindowStackConfig sCfg{};
+        sCfg.allocator = MakeAllocatorContext(stackHeap);
+        sCfg.uiSystem = &ui;
+        sCfg.context = ctx;
+        CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+
+        const uint64_t churnEmptyBytes = stackHeap.ActiveBytes();
+        CHECK(kSuite, churnEmptyBytes > 0u && churnEmptyBytes < 8192u);
+
+        // (a) Empty-stack & double-pop defensive behavior.
+        CHECK(kSuite, stack.PopWindow().Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.PopWindow().Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.PopTo(StringView("hud")).Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.CloseWindow(StringView("hud")).Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.CloseWindow(UiWindowHandle{}).IsErr());
+        CHECK(kSuite, stack.BeginCloseWindow(StringView("hud")).Code() == ErrorCode::NotFound);
+        const Result<UiBackActionResult> emptyBack = stack.ProcessBackAction(1u);
+        CHECK(kSuite, emptyBack.IsOk() && !emptyBack.Value().handled && !emptyBack.Value().closedWindow &&
+                          !emptyBack.Value().blockedByModal);
+        const Result<UiKeyRouteResult> emptyKey = stack.ProcessKeyEvent(13u, true, 2u);
+        CHECK(kSuite, emptyKey.IsOk() && !emptyKey.Value().consumedByUi && !emptyKey.Value().blockedByModal);
+        const Result<UiInputRouteResult> emptyClick = stack.ProcessPointerClick(100, 100, 3u);
+        CHECK(kSuite, emptyClick.IsOk() && !emptyClick.Value().consumed && !emptyClick.Value().blockedByModal);
+        stack.ClearAll();
+        CHECK(kSuite, stack.GetStackDepth() == 0u && stack.GetLiveRmlDocumentCount() == 0u);
+
+        // Push 1 window -> PopWindow -> immediate second PopWindow (double-pop) & stale handle close!
+        const Result<UiWindowHandle> hSingle = stack.PushWindow(MakeHudDesc());
+        CHECK(kSuite, hSingle.IsOk() && stack.GetStackDepth() == 1u);
+        CHECK(kSuite, stack.PopWindow().IsOk());
+        CHECK(kSuite, stack.PopWindow().Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.CloseWindow(hSingle.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.CloseWindow(StringView("hud")).Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.GetStackDepth() == 0u && stack.GetLiveRmlDocumentCount() == 0u);
+        CHECK(kSuite, stack.GetFocusedWindowId().IsEmpty() && stack.GetFocusedElementId().IsEmpty());
+        CHECK(kSuite, stackHeap.ActiveBytes() == churnEmptyBytes);
+
+        // Double-cancel prepare ticket & double-complete close ticket rejected cleanly with StaleLease!
+        const Result<UiWindowPrepareTicket> cancelPrep = stack.BeginPushWindow(MakeInventoryDesc(), true);
+        CHECK(kSuite, cancelPrep.IsOk());
+        CHECK(kSuite, stack.CancelPreparingWindow(cancelPrep.Value()).IsOk());
+        CHECK(kSuite, stack.CancelPreparingWindow(cancelPrep.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.CompletePushWindow(cancelPrep.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.GetStats().pendingRequests == 0u && stack.GetStats().inFlightCandidateDocs == 0u);
+
+        CHECK(kSuite, stack.PushWindow(MakeHudDesc()).IsOk());
+        const Result<UiWindowCloseTicket> closeT = stack.BeginCloseWindow(StringView("hud"));
+        CHECK(kSuite, closeT.IsOk());
+        CHECK(kSuite, stack.CompleteCloseWindow(closeT.Value()).IsOk());
+        CHECK(kSuite, stack.CompleteCloseWindow(closeT.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(kSuite, stack.GetStackDepth() == 0u && stack.GetLiveRmlDocumentCount() == 0u);
+
+        // (b) 60-round rapid open/close churn across sync, async, modal-stacking, and PopTo patterns!
+        UiWindowDesc baseHud = MakeHudDesc();
+        baseHud.isHudLayer = true;
+        CHECK(kSuite, stack.PushWindow(baseHud).IsOk());
+        CHECK(kSuite, stack.FocusWindowElement(StringView("hud"), StringView("btn_skill")).IsOk());
+        uint64_t steadyChurnBytes = 0u;
+
+        for (uint32_t round = 1u; round <= 60u; ++round) {
+            const uint32_t pattern = round % 4u;
+            if (pattern == 0u) {
+                CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
+                CHECK(kSuite, stack.FocusWindowElement(StringView("inventory"), StringView("slot_potion")).IsOk());
+                CHECK(kSuite, stack.PushWindow(MakeConfirmDesc()).IsOk());
+                CHECK(kSuite, stack.HasActiveModalBarrier());
+                CHECK(kSuite, stack.PopWindow().IsOk());
+                CHECK(kSuite, !stack.HasActiveModalBarrier());
+                CHECK(kSuite, stack.GetFocusedWindowId() == StringView("inventory") &&
+                                  stack.GetFocusedElementId() == StringView("slot_potion"));
+                CHECK(kSuite, stack.PopWindow().IsOk());
+            } else if (pattern == 1u) {
+                const Result<UiWindowPrepareTicket> pt = stack.BeginPushWindow(MakeInventoryDesc(), true);
+                CHECK(kSuite, pt.IsOk());
+                CHECK(kSuite, stack.CompletePushWindow(pt.Value()).IsOk());
+                const Result<UiWindowCloseTicket> ct = stack.BeginCloseWindow(StringView("inventory"));
+                CHECK(kSuite, ct.IsOk());
+                CHECK(kSuite, stack.CompleteCloseWindow(ct.Value()).IsOk());
+            } else if (pattern == 2u) {
+                CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
+                CHECK(kSuite, stack.PushWindow(MakeDetailDesc()).IsOk());
+                CHECK(kSuite, stack.CloseWindow(StringView("inventory")).IsOk());
+                CHECK(kSuite, stack.GetTopWindowId() == StringView("item_detail"));
+                CHECK(kSuite, stack.PopWindow().IsOk());
+            } else {
+                CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
+                CHECK(kSuite, stack.PushWindow(MakeDetailDesc()).IsOk());
+                CHECK(kSuite, stack.PushWindow(MakeConfirmDesc()).IsOk());
+                const Result<uint32_t> popped = stack.PopTo(StringView("hud"));
+                CHECK(kSuite, popped.IsOk() && popped.Value() == 3u);
+            }
+
+            if (round % 15u == 0u) {
+                CHECK(kSuite, stack.Update(0.016).IsOk());
+                CHECK(kSuite, stack.GetStackDepth() == 1u && stack.GetLiveRmlDocumentCount() == 1u);
+                CHECK(kSuite, !stack.HasActiveModalBarrier());
+                CHECK(kSuite, stack.GetFocusedWindowId() == StringView("hud") &&
+                                  stack.GetFocusedElementId() == StringView("btn_skill"));
+                CHECK(kSuite, stack.GetStats().pendingRequests == 0u && stack.GetStats().inFlightCandidateDocs == 0u);
+                if (round == 15u) {
+                    steadyChurnBytes = stackHeap.ActiveBytes();
+                } else {
+                    CHECK(kSuite, stackHeap.ActiveBytes() == steadyChurnBytes);
+                }
+            }
+        }
+
+        fp = FoldU64(fp, stack.GetStats().pushCount);
+        fp = FoldU64(fp, stack.GetStats().popCount);
+        fp = FoldU64(fp, stack.GetStats().staleAsyncCompletionsRejected);
+        fp = FoldU64(fp, stack.GetStats().staleCloseCompletionsRejected);
+
+        stack.ClearAll();
+        CHECK(kSuite, stack.GetStackDepth() == 0u && stack.GetLiveRmlDocumentCount() == 0u);
+        CHECK(kSuite, stackHeap.ActiveBytes() == churnEmptyBytes);
         stack.Shutdown();
         CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
         ui.Shutdown();

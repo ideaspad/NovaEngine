@@ -402,6 +402,127 @@ ReflectionSuiteResult RunReflectionVariantCowUnicodeSuite() noexcept {
 
         RCHECK(failAlloc.InjectedFailures() >= 3u);
 
+        // 5. Full corpus (ZWJ / RTL / deep combining) & boundary UTF-8 scalar Reflection round-trip + COW detach
+        for (size_t i = 0u; i < kScriptCorpusCount; ++i) {
+            const ScriptSample& sample = kScriptCorpus[i];
+            const StringView sv(sample.utf8Bytes, sample.byteLength);
+
+            Result<Variant> vRes = Variant::TryFromString(alloc, sv);
+            RCHECK(vRes.IsOk());
+            Variant v1 = std::move(vRes.Value());
+            RCHECK(v1.Validate().IsOk());
+            RCHECK(v1.StringUseCount() == 1u);
+
+            // COW share + TryCopyFrom + self-copy + independent detachment on TrySetString
+            Variant v2;
+            RCHECK(v2.TryCopyFrom(v1).IsOk());
+            Variant v3(v2);
+            RCHECK(v1.StringUseCount() == 3u);
+            RCHECK(v2.TryCopyFrom(v2).IsOk());
+            RCHECK(v1.StringUseCount() == 3u);
+            RCHECK(v2.TrySetString(alloc, StringView(kSampleEmojiZwjFamily, sizeof(kSampleEmojiZwjFamily) - 1u)));
+            RCHECK(v1.StringUseCount() == 2u && v2.StringUseCount() == 1u);
+            RCHECK(v1.AsStringView() == sv && v3.AsStringView() == sv);
+            v3.SetInt64(static_cast<int64_t>(i));
+            RCHECK(v1.StringUseCount() == 1u);
+
+            // Round-trip through CallVariantByName -> VerifyUtf8RoundTripAndExtractCodepoints
+            Result<Variant> vLocRes = Variant::TryFromString(alloc, StringView(sample.localeTag));
+            RCHECK(vLocRes.IsOk());
+            Variant callArgs[3] = {v1, std::move(vLocRes.Value()), Variant::FromInt64(static_cast<int64_t>(100u + i))};
+            Result<Variant> ret = CallVariantByName(db, compTypeId, bannerMethod, &comp, Span<const Variant>(callArgs, 3u));
+            RCHECK(ret.IsOk());
+            RCHECK(ret.Value().Type() == VariantType::String);
+            RCHECK(ret.Value().Validate().IsOk());
+            RCHECK(ret.Value().AsStringView() == sv);
+            RCHECK(comp.lastText.View() == sv);
+
+            Array<uint32_t> cps(alloc);
+            RCHECK(VerifyUtf8RoundTripAndExtractCodepoints(alloc, ret.Value().AsStringView(), cps));
+            RCHECK(cps.Size() == sample.expectedCodePoints);
+            fp = FoldStr(fp, ret.Value().AsStringView());
+            fp = FoldU64(fp, static_cast<uint64_t>(cps.Size()));
+        }
+
+        // Exact UTF-8 boundary scalar values (1/2/3/4-byte limits + zero-width joiners/BOM) round-trip via Reflection
+        {
+            static constexpr uint32_t kBoundaryScalars[] = {
+                0x0021u, 0x007Fu, 0x0080u, 0x07FFu, 0x0800u, 0x200Bu, 0x200Cu, 0x200Du,
+                0xD7FFu, 0xE000u, 0xFEFFu, 0xFFFDu, 0xFFFFu, 0x10000u, 0x10FFFFu,
+            };
+            constexpr size_t kBoundaryCount = sizeof(kBoundaryScalars) / sizeof(kBoundaryScalars[0]);
+            String boundaryStr(alloc);
+            for (size_t i = 0u; i < kBoundaryCount; ++i) {
+                uint8_t enc[4]{};
+                const uint32_t len = EncodeUtf8(kBoundaryScalars[i], enc);
+                RCHECK(len >= 1u && len <= 4u);
+                RCHECK(boundaryStr.TryAppend(StringView(reinterpret_cast<const char*>(enc), len)));
+            }
+            Result<Variant> bVarRes = Variant::TryFromString(alloc, boundaryStr.View());
+            RCHECK(bVarRes.IsOk() && bVarRes.Value().Validate().IsOk());
+            StringName bSn{};
+            RCHECK(internTable.TryIntern(bVarRes.Value().AsStringView(), bSn));
+            Result<Variant> convRes = Variant::Convert(Variant::FromStringName(bSn), VariantType::String, alloc);
+            RCHECK(convRes.IsOk() && convRes.Value().AsStringView() == boundaryStr.View());
+
+            Result<Variant> locEn = Variant::TryFromString(alloc, "en-US");
+            RCHECK(locEn.IsOk());
+            Variant bArgs[3] = {std::move(convRes.Value()), std::move(locEn.Value()), Variant::FromInt64(999)};
+            Result<Variant> bRet = CallVariantByName(db, compTypeId, bannerMethod, &comp, Span<const Variant>(bArgs, 3u));
+            RCHECK(bRet.IsOk() && bRet.Value().AsStringView() == boundaryStr.View());
+
+            Array<uint32_t> decodedScalars(alloc);
+            RCHECK(VerifyUtf8RoundTripAndExtractCodepoints(alloc, bRet.Value().AsStringView(), decodedScalars));
+            RCHECK(decodedScalars.Size() == kBoundaryCount);
+            for (size_t i = 0u; i < kBoundaryCount; ++i) {
+                RCHECK(decodedScalars.Data()[i] == kBoundaryScalars[i]);
+            }
+            fp = FoldStr(fp, bRet.Value().AsStringView());
+
+            // Negative EncodeUtf8 checks: surrogates & > U+10FFFF return 0 and preserve output bytes
+            static constexpr uint32_t kInvalidScalars[] = {0xD800u, 0xDAAAu, 0xDFFFu, 0x110000u, 0xFFFFFFFFu};
+            for (size_t i = 0u; i < sizeof(kInvalidScalars) / sizeof(kInvalidScalars[0]); ++i) {
+                uint8_t guard[4] = {0xA5u, 0x5Au, 0xA5u, 0x5Au};
+                RCHECK(EncodeUtf8(kInvalidScalars[i], guard) == 0u);
+                RCHECK(guard[0] == 0xA5u && guard[1] == 0x5Au && guard[2] == 0xA5u && guard[3] == 0x5Au);
+            }
+        }
+
+        // 6. Malformed UTF-8 corpus rejection in Reflection Variant::TryFromString & TrySetString (strong exception/value safety)
+        {
+            const StringView baselineText(kSampleRtlBidiNested, sizeof(kSampleRtlBidiNested) - 1u);
+            Result<Variant> keeperRes = Variant::TryFromString(alloc, baselineText);
+            RCHECK(keeperRes.IsOk());
+            Variant keeper = std::move(keeperRes.Value());
+
+            for (size_t i = 0u; i < kMalformedUtf8CorpusCount; ++i) {
+                const MalformedUtf8Sample& bad = kMalformedUtf8Corpus[i];
+                const StringView badView(reinterpret_cast<const char*>(bad.bytes), bad.length);
+
+                const Utf8Validation v = badView.CheckUtf8();
+                RCHECK(!v.IsValid() && v.error == bad.expectedError && v.errorOffset == bad.expectedOffset &&
+                       v.codePointCount == bad.expectedPrecedingCodePoints);
+
+                Result<Variant> badVar = Variant::TryFromString(alloc, badView);
+                RCHECK(badVar.IsErr());
+                RCHECK(badVar.GetError().code == ErrorCode::InvalidEncoding);
+                RCHECK(badVar.GetError().position == static_cast<uint32_t>(bad.expectedOffset));
+
+                RCHECK(!keeper.TrySetString(alloc, badView));
+                RCHECK(keeper.Type() == VariantType::String && keeper.AsStringView() == baselineText);
+                RCHECK(keeper.StringUseCount() == 1u);
+                fp = FoldU64(fp, static_cast<uint64_t>(bad.expectedError));
+                fp = FoldU64(fp, static_cast<uint64_t>(bad.expectedOffset));
+            }
+
+            // Negative CallVariantByName arg mismatch must preserve component's last Unicode text cleanly
+            String savedBefore(alloc);
+            RCHECK(savedBefore.TryAssign(comp.lastText.View()));
+            Variant badArgs[2] = {keeper, Variant::FromInt64(1)};
+            RCHECK(CallVariantByName(db, compTypeId, bannerMethod, &comp, Span<const Variant>(badArgs, 2u)).IsErr());
+            RCHECK(comp.lastText.View() == savedBefore.View());
+        }
+
         // Canonical schema export determinism
         Result<String> schema1 = db.ExportApiSchemaJson();
         Result<String> schema2 = db.ExportApiSchemaJson();

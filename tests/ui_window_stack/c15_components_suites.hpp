@@ -662,8 +662,10 @@ inline uint64_t RunSuite20() noexcept {
         CHECK(kSuite, nVis == 2u);
         CHECK(kSuite, visToasts[0].toastId == id2.Value() && visToasts[1].toastId == idCrit.Value());
 
-        // Manual dismiss promotes highest-priority queued toast (idHigh)!
+        // Manual dismiss promotes highest-priority queued toast (idHigh); double-dismiss returns NotFound!
         CHECK(kSuite, stack.DismissToast(id2.Value()).IsOk());
+        CHECK(kSuite, stack.DismissToast(id2.Value()).Code() == ErrorCode::NotFound);
+        CHECK(kSuite, stack.DismissToast(UINT64_C(999999)).Code() == ErrorCode::NotFound);
         CHECK(kSuite, stack.GetVisibleToasts(Span<UiToastEntry>(visToasts.Data(), visToasts.Size())) == 2u);
         CHECK(kSuite, visToasts[1].toastId == idHigh.Value());
 
@@ -835,6 +837,87 @@ inline uint64_t RunSuite20() noexcept {
         CHECK(kSuite, !stack.IsWindowAlive(StringView("confirm_dialog")));
         CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::Canceled &&
                           stack.GetLastConfirmDialogResult().requestTag == 999u);
+
+        // Stacked dual Modal ConfirmDialogs + rapid open/close churn preserving tabbed panel focus!
+        {
+            (void)ui.DrainActionEvents(ctx, Span<UiActionEvent>(drained.Data(), drained.Size()));
+            const uint32_t baseDepth = stack.GetStackDepth();
+            UiConfirmDialogDesc outerConf = confDesc;
+            outerConf.windowDesc = MakeConfirmDesc(true, false);
+            outerConf.windowDesc.windowId = StringView("confirm_outer");
+            outerConf.requestTag = 1101u;
+            outerConf.confirmArmDelaySeconds = 0.0f;
+
+            UiConfirmDialogDesc innerConf = confDesc;
+            innerConf.windowDesc = MakeConfirmDesc(true, false);
+            innerConf.windowDesc.windowId = StringView("confirm_inner");
+            innerConf.requestTag = 1102u;
+            innerConf.confirmArmDelaySeconds = 0.0f;
+
+            CHECK(kSuite, stack.PushConfirmDialog(outerConf).IsOk());
+            CHECK(kSuite, stack.PushConfirmDialog(innerConf).IsOk());
+            CHECK(kSuite, stack.GetStackDepth() == baseDepth + 2u);
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_inner"));
+            CHECK(kSuite, stack.GetModalBarrierIndex() == static_cast<int32_t>(baseDepth + 1u));
+
+            // Back closes inner confirm first and restores focus to outer confirm!
+            const Result<UiBackActionResult> closeInner = stack.ProcessBackAction(60u);
+            CHECK(kSuite, closeInner.IsOk() && closeInner.Value().closedWindow &&
+                              !stack.IsWindowAlive(StringView("confirm_inner")));
+            CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::DismissedByBack &&
+                              stack.GetLastConfirmDialogResult().requestTag == 1102u);
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("confirm_outer") &&
+                              stack.GetFocusedElementId() == StringView("btn_confirm"));
+
+            // Confirming outer dialog closes it and restores focus cleanly to tabbed_inv:#btn_sword!
+            CHECK(kSuite, stack.Update(0.016).IsOk());
+            const UiRectI outerConfBtn =
+                stack.GetWindowElementRect(StringView("confirm_outer"), StringView("btn_confirm")).Value();
+            stack.BeginStep(60u);
+            const Result<UiInputRouteResult> outerOk =
+                stack.ProcessPointerClick(outerConfBtn.CenterX(), outerConfBtn.CenterY(), 61u);
+            CHECK(kSuite, outerOk.IsOk() && outerOk.Value().triggeredClick &&
+                              !stack.IsWindowAlive(StringView("confirm_outer")));
+            CHECK(kSuite, ui.DrainActionEvents(ctx, Span<UiActionEvent>(drained.Data(), drained.Size())) == 1u);
+            CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::Confirmed &&
+                              stack.GetLastConfirmDialogResult().requestTag == 1101u);
+            CHECK(kSuite, stack.GetStackDepth() == baseDepth);
+            CHECK(kSuite, stack.GetFocusedWindowId() == StringView("tabbed_inv") &&
+                              stack.GetFocusedElementId() == StringView("btn_sword"));
+
+            // 16-round rapid ConfirmDialog open/close churn alternating Back / Cancel / Armed-Confirm.
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                UiConfirmDialogDesc churnConf = confDesc;
+                churnConf.windowDesc = MakeConfirmDesc(true, false);
+                churnConf.requestTag = 2000u + r;
+                churnConf.confirmArmDelaySeconds = 0.0f;
+                CHECK(kSuite, stack.PushConfirmDialog(churnConf).IsOk());
+                if ((r % 3u) == 0u) {
+                    const Result<UiBackActionResult> b = stack.ProcessBackAction(100u + r);
+                    CHECK(kSuite, b.IsOk() && b.Value().closedWindow);
+                    CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::DismissedByBack);
+                } else if ((r % 3u) == 1u) {
+                    CHECK(kSuite, stack.Update(0.016).IsOk());
+                    const UiRectI cRect =
+                        stack.GetWindowElementRect(StringView("confirm_dialog"), StringView("btn_cancel")).Value();
+                    stack.BeginStep(100u + r);
+                    CHECK(kSuite, stack.ProcessPointerClick(cRect.CenterX(), cRect.CenterY(), 200u + r).Value().triggeredClick);
+                    (void)ui.DrainActionEvents(ctx, Span<UiActionEvent>(drained.Data(), drained.Size()));
+                    CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::Canceled);
+                } else {
+                    CHECK(kSuite, stack.Update(0.016).IsOk());
+                    const UiRectI okRect =
+                        stack.GetWindowElementRect(StringView("confirm_dialog"), StringView("btn_confirm")).Value();
+                    stack.BeginStep(100u + r);
+                    CHECK(kSuite, stack.ProcessPointerClick(okRect.CenterX(), okRect.CenterY(), 300u + r).Value().triggeredClick);
+                    (void)ui.DrainActionEvents(ctx, Span<UiActionEvent>(drained.Data(), drained.Size()));
+                    CHECK(kSuite, stack.GetLastConfirmDialogResult().outcome == UiConfirmOutcome::Confirmed);
+                }
+                CHECK(kSuite, stack.GetStackDepth() == baseDepth);
+                CHECK(kSuite, stack.GetFocusedWindowId() == StringView("tabbed_inv") &&
+                                  stack.GetFocusedElementId() == StringView("btn_sword"));
+            }
+        }
 
         // Closing tabbed_inv cleans up tab group automatically.
         CHECK(kSuite, stack.CloseWindow(StringView("tabbed_inv")).IsOk());

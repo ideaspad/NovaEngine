@@ -119,6 +119,27 @@ inline constexpr char kSampleEmojiComplex[] =
 inline constexpr char kSampleMixedPolyglot[] =
     "Mix:\xE4\xB8\xAD\xF0\xA0\xAE\xB7|\xD9\x85\xD9\x8E\xD8\xB1\xD9\x92|\xF0\x9F\x98\x80\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x92\xBB";
 
+// Multi-ZWJ Emoji sequences: Family (4-person 3xZWJ) + Fitzpatrick Astronaut ZWJ + Rainbow Flag VS16+ZWJ
+// Codepoints: 👨(1)ZWJ(2)👩(3)ZWJ(4)👧(5)ZWJ(6)👦(7) ' '(8) 👩(9)🏽(10)ZWJ(11)🚀(12) ' '(13) 🏳(14)️(15)ZWJ(16)🌈(17) = 17
+inline constexpr char kSampleEmojiZwjFamily[] =
+    "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6 "
+    "\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x9A\x80 "
+    "\xF0\x9F\x8F\xB3\xEF\xB8\x8F\xE2\x80\x8D\xF0\x9F\x8C\x88";
+
+// Nested RTL BiDi isolates (RLI U+2067, FSI U+2068, PDI U+2069) + directional marks (RLM U+200F, LRM U+200E)
+// Codepoints: RLI(1)س(2)َ(3)ل(4)ا(5)م(6) ' '(7) FSI(8)R(9)T(10)L(11)-(12)1(13)2(14)3(15) PDI(16)RLM(17)LRM(18)PDI(19) = 19
+inline constexpr char kSampleRtlBidiNested[] =
+    "\xE2\x81\xA7\xD8\xB3\xD9\x8E\xD9\x84\xD8\xA7\xD9\x85 "
+    "\xE2\x81\xA8" "RTL-123" "\xE2\x81\xA9\xE2\x80\x8F\xE2\x80\x8E\xE2\x81\xA9";
+
+// Deep stacked combining diacritics (Latin 5-mark stack + 3-mark stack + Cyrillic NFD + 3-mark stack)
+// Codepoints: e(1)+5(2..6)+' '(7)+o(8)+3(9..11)+' '(12)+и(13)+̆(14)+' '(15)+Z(16)+3(17..19) = 19
+inline constexpr char kSampleCombiningDeepStack[] =
+    "e\xCC\x81\xCC\x82\xCC\x88\xCC\xA3\xCC\xB2 "
+    "o\xCC\x80\xCC\x84\xCC\x8C "
+    "\xD0\xB8\xCC\x86 "
+    "Z\xCC\x83\xCC\x87\xCC\xA7";
+
 inline constexpr ScriptSample kScriptCorpus[] = {
     {"ascii", "en-US", kSampleAscii, sizeof(kSampleAscii) - 1u, 24u, false, true},
     {"zh_hans", "zh-Hans-CN", kSampleZhHans, sizeof(kSampleZhHans) - 1u, 11u, false, true},
@@ -131,6 +152,9 @@ inline constexpr ScriptSample kScriptCorpus[] = {
     {"ru_cyrillic", "ru-RU", kSampleRuCyrillic, sizeof(kSampleRuCyrillic) - 1u, 13u, false, true},
     {"emoji_complex", "en-US", kSampleEmojiComplex, sizeof(kSampleEmojiComplex) - 1u, 11u, false, true},
     {"mixed_polyglot", "zh-Hans-CN", kSampleMixedPolyglot, sizeof(kSampleMixedPolyglot) - 1u, 16u, false, true},
+    {"emoji_zwj_family", "en-US", kSampleEmojiZwjFamily, sizeof(kSampleEmojiZwjFamily) - 1u, 17u, false, true},
+    {"rtl_bidi_nested", "ar-SA", kSampleRtlBidiNested, sizeof(kSampleRtlBidiNested) - 1u, 19u, true, true},
+    {"combining_deep_stack", "en-US", kSampleCombiningDeepStack, sizeof(kSampleCombiningDeepStack) - 1u, 19u, false, true},
 };
 
 inline constexpr size_t kScriptCorpusCount = sizeof(kScriptCorpus) / sizeof(kScriptCorpus[0]);
@@ -148,15 +172,33 @@ struct MalformedUtf8Sample {
 inline constexpr MalformedUtf8Sample kMalformedUtf8Corpus[] = {
     {"lone_continuation", {0x80u}, 1u, Utf8Error::InvalidLeadByte, 0u, 0u},
     {"truncated_2byte", {0xC2u}, 1u, Utf8Error::TruncatedSequence, 0u, 0u},
+    {"truncated_3byte_1of3", {0xE4u}, 1u, Utf8Error::TruncatedSequence, 0u, 0u},
     {"truncated_3byte_cjk", {0xE4u, 0xB8u}, 2u, Utf8Error::TruncatedSequence, 0u, 0u},
+    {"truncated_4byte_1of4", {0xF0u}, 1u, Utf8Error::TruncatedSequence, 0u, 0u},
+    {"truncated_4byte_2of4", {0xF0u, 0x9Fu}, 2u, Utf8Error::TruncatedSequence, 0u, 0u},
     {"truncated_4byte_emoji", {0xF0u, 0x9Fu, 0x98u}, 3u, Utf8Error::TruncatedSequence, 0u, 0u},
+    {"truncated_after_zwj", {0xF0u, 0x9Fu, 0x91u, 0xA8u, 0xE2u, 0x80u, 0x8Du, 0xF0u, 0x9Fu}, 9u, Utf8Error::TruncatedSequence, 7u, 2u},
+    {"truncated_after_rtl", {0xD9u, 0x85u, 0xD9u, 0x8Eu, 0xE2u, 0x81u}, 6u, Utf8Error::TruncatedSequence, 4u, 2u},
     {"bad_continuation_after_cjk", {0xE4u, 0xB8u, 0xADu, 0xE6u, 0x96u, 0x20u}, 6u, Utf8Error::InvalidContinuation, 3u, 1u},
+    {"bad_cont_3byte_pos1", {0xE4u, 0x41u, 0xADu}, 3u, Utf8Error::InvalidContinuation, 0u, 0u},
+    {"bad_cont_4byte_pos1", {0xF0u, 0x20u, 0x98u, 0x80u}, 4u, Utf8Error::InvalidContinuation, 0u, 0u},
+    {"bad_cont_4byte_pos2", {0xF0u, 0x9Fu, 0x20u, 0x80u}, 4u, Utf8Error::InvalidContinuation, 0u, 0u},
+    {"bad_cont_4byte_pos3", {0xF0u, 0x9Fu, 0x98u, 0x20u}, 4u, Utf8Error::InvalidContinuation, 0u, 0u},
+    {"overlong_2byte_nul", {0xC0u, 0x80u}, 2u, Utf8Error::OverlongEncoding, 0u, 0u},
     {"overlong_2byte_slash", {0xC0u, 0xAFu}, 2u, Utf8Error::OverlongEncoding, 0u, 0u},
+    {"overlong_2byte_max_ascii", {0xC1u, 0xBFu}, 2u, Utf8Error::OverlongEncoding, 0u, 0u},
+    {"overlong_3byte_nul", {0xE0u, 0x80u, 0x80u}, 3u, Utf8Error::OverlongEncoding, 0u, 0u},
     {"overlong_3byte_slash", {0xE0u, 0x80u, 0xAFu}, 3u, Utf8Error::OverlongEncoding, 0u, 0u},
+    {"overlong_3byte_max_2byte", {0xE0u, 0x9Fu, 0xBFu}, 3u, Utf8Error::OverlongEncoding, 0u, 0u},
+    {"overlong_4byte_nul", {0xF0u, 0x80u, 0x80u, 0x80u}, 4u, Utf8Error::OverlongEncoding, 0u, 0u},
     {"overlong_4byte_slash", {0xF0u, 0x80u, 0x80u, 0xAFu}, 4u, Utf8Error::OverlongEncoding, 0u, 0u},
+    {"overlong_4byte_max_3byte", {0xF0u, 0x8Fu, 0xBFu, 0xBFu}, 4u, Utf8Error::OverlongEncoding, 0u, 0u},
+    {"overlong_after_combining", {0x61u, 0xCCu, 0x82u, 0xC0u, 0xAFu}, 5u, Utf8Error::OverlongEncoding, 3u, 2u},
     {"utf16_high_surrogate", {0xEDu, 0xA0u, 0x80u}, 3u, Utf8Error::SurrogateCodePoint, 0u, 0u},
     {"utf16_low_surrogate", {0xEDu, 0xBFu, 0xBFu}, 3u, Utf8Error::SurrogateCodePoint, 0u, 0u},
+    {"cesu8_surrogate_pair", {0xEDu, 0xA0u, 0xBDu, 0xEDu, 0xB8u, 0x80u}, 6u, Utf8Error::SurrogateCodePoint, 0u, 0u},
     {"above_unicode_max", {0xF4u, 0x90u, 0x80u, 0x80u}, 4u, Utf8Error::CodePointOutOfRange, 0u, 0u},
+    {"invalid_lead_f5", {0xF5u, 0x80u, 0x80u, 0x80u}, 4u, Utf8Error::InvalidLeadByte, 0u, 0u},
     {"invalid_lead_fe_after_ascii", {0x41u, 0x42u, 0xFEu, 0x43u}, 4u, Utf8Error::InvalidLeadByte, 2u, 2u},
     {"invalid_lead_ff_after_emoji", {0xF0u, 0x9Fu, 0x98u, 0x80u, 0xFFu}, 5u, Utf8Error::InvalidLeadByte, 4u, 1u},
 };

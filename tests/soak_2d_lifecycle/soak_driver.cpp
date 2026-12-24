@@ -284,6 +284,7 @@ void S1ExecuteTick(void* ctx, float /*dt*/) noexcept {
     }
 
     // 3. Entity lifecycle churn: deterministic spawns + deferred destroys
+    EntityHandle destroyedThisTick{};
     if (s.poolCount < 32u && (tick % 3u == 0u || s.poolCount < 16u)) {
         const uint32_t r = s.rng.NextU32();
         const float px = static_cast<float>(static_cast<int32_t>(r % 400u) - 200);
@@ -302,6 +303,7 @@ void S1ExecuteTick(void* ctx, float /*dt*/) noexcept {
         const uint32_t victimIdx = s.rng.NextU32() % s.poolCount;
         const EntityHandle victim = s.pool[victimIdx];
         SOAK_OK(s.world->Destroy(EntityRef{s.world->Key(), victim}));
+        destroyedThisTick = victim;
         s.pool[victimIdx] = s.pool[s.poolCount - 1u];
         --s.poolCount;
         ++s.totalDestroys;
@@ -309,6 +311,10 @@ void S1ExecuteTick(void* ctx, float /*dt*/) noexcept {
 
     // 4. Advance SceneWorld Timeline (runs SceneStage::First -> FixedUpdate -> Commit -> Refresh -> PostUpdate)
     SOAK_OK(s.timeline->StepFixedTicks(*s.world, 1u));
+    if (destroyedThisTick.IsValid()) {
+        SOAK_CHECK(!s.world->Entities().IsAlive(destroyedThisTick));
+        SOAK_CHECK(s.world->Destroy(EntityRef{s.world->Key(), destroyedThisTick}).Code() == ErrorCode::InvalidHandle);
+    }
 
     // 5. Fixed-step deterministic hero trajectory update (universal clock, zero custom animation)
     {
@@ -825,10 +831,14 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                 SOAK_CHECK(timeline.State().tick == tickBeforePause + 1u);
                 ++summary.totalTicks;
 
-                // 5. Scene switch (SoakSceneMount A -> B) + VFX world switch + Partial texture reload
+                // 5. Scene switch (SoakSceneMount A -> B) + failed-manifest preservation + VFX world switch + Partial texture reload
+                const WorldKey sceneAWorld = sceneMount.ActiveWorldKey();
                 SOAK_OK(sceneMount.SwitchTo(kManifestSceneB, 2u));
                 ++summary.totalSceneSwitches;
                 const WorldKey sceneBWorld = sceneMount.ActiveWorldKey();
+                SOAK_CHECK(sceneBWorld != 0u && sceneBWorld != sceneAWorld);
+                SOAK_CHECK(sceneMount.SwitchTo("{malformed_scene_manifest", 3u).IsErr());
+                SOAK_CHECK(sceneMount.ActiveWorldKey() == sceneBWorld);
                 vfxSys.SetActiveWorld(sceneBWorld, true);
                 SOAK_CHECK(vfxSys.ActiveInstanceCount() == 0u);
                 const vfx::EffectInstanceHandle fxB = SOAK_TAKE(vfxSys.SpawnEmitter(em, sceneBWorld, vfx::Vec3{2.0f, 3.0f, 0.0f}));
@@ -956,6 +966,99 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                        static_cast<unsigned long long>(rec.liveSnap.activeBytes[static_cast<size_t>(SoakDomain::Input)]),
                        static_cast<unsigned long long>(rec.liveSnap.activeBytes[static_cast<size_t>(SoakDomain::Rhi)]),
                        rec.liveEntities, rec.liveVfx);
+            }
+        }
+    }
+
+    // Repeated init/shutdown + multi-hop scene-switch (A -> B -> A -> B) flatness soak:
+    // exercises full EngineApp + NullDevice + SoakSceneMount + VFX + Input + Localization lifecycle
+    // across 24 back-to-back restarts, asserting bit-exact per-domain live flatness & 0-byte post-shutdown.
+    {
+        bool hasCycleBaseline = false;
+        DomainSnapshot cycleBaseline{};
+        constexpr uint32_t kFlatCycles = 24u;
+        for (uint32_t cycle = 1u; cycle <= kFlatCycles; ++cycle) {
+            DomainSnapshot cycleLiveSnap{};
+            {
+                pal::HeadlessHost host;
+                EngineConfig appCfg{};
+                appCfg.fixedDeltaSeconds = kFixedDtSec;
+                appCfg.maxFrameDelta = 0.25;
+                appCfg.maxSubSteps = 4;
+                appCfg.headless = true;
+                appCfg.workers = 0;
+
+                EngineApp app(appCfg);
+                SOAK_OK(app.Inject(host.Services()));
+                SOAK_OK(app.Initialize());
+                SOAK_CHECK(app.Published());
+                SOAK_OK(app.StepFixedTicks(3u));
+                SOAK_CHECK(app.CurrentTick() == 3u);
+
+                rhi::DeviceDesc devDesc{};
+                devDesc.uploadRingBytes = 4096u;
+                Unique<rhi::NullDevice> device = SOAK_TAKE(rhi::NullDevice::Create(ledger.Context(SoakDomain::Rhi), devDesc));
+
+                SoakSceneMount mount(ledger.Context(SoakDomain::Scene), ledger.Context(SoakDomain::Asset),
+                                     1000u + cycle, *device);
+                SOAK_OK(mount.SwitchTo(kManifestSceneA, 1u));
+                const WorldKey keyA1 = mount.ActiveWorldKey();
+                SOAK_OK(mount.SwitchTo(kManifestSceneB, 2u));
+                const WorldKey keyB1 = mount.ActiveWorldKey();
+                SOAK_CHECK(keyB1 != keyA1);
+                SOAK_OK(mount.SwitchTo(kManifestSceneA, 3u));
+                const WorldKey keyA2 = mount.ActiveWorldKey();
+                SOAK_CHECK(keyA2 != keyB1 && keyA2 != keyA1);
+                SOAK_OK(mount.SwitchTo(kManifestSceneB, 4u));
+                const WorldKey keyB2 = mount.ActiveWorldKey();
+                SOAK_CHECK(keyB2 != keyA2);
+                // Bad manifest must not disrupt active scene B or leak memory
+                SOAK_CHECK(mount.SwitchTo("{\"bundleFormatVersion\":999}", 5u).IsErr());
+                SOAK_CHECK(mount.ActiveWorldKey() == keyB2);
+                summary.totalSceneSwitches += 4u;
+
+                vfx::VfxSystem vfxSys;
+                SOAK_OK(vfxSys.Initialize(ledger.Context(SoakDomain::Vfx), rhi::NullDevice::NullCaps(), 8u));
+                vfxSys.SetActiveWorld(keyB2, true);
+                const vfx::CompiledEmitter em = BuildSoakEmitter(20u, seed ^ cycle, false);
+                const vfx::EffectInstanceHandle fx = SOAK_TAKE(vfxSys.SpawnEmitter(em, keyB2, vfx::Vec3{1.0f, 2.0f, 0.0f}));
+                SOAK_OK(vfxSys.StepFixed(2u, kFixedDtF));
+                SOAK_CHECK(vfxSys.IsAlive(fx));
+
+                i18n::LocalizationServer loc(ledger.Context(SoakDomain::Localization));
+                SetupSoakLocalization(loc);
+                SOAK_OK(loc.SetActiveLocale("zh-CN"));
+                SOAK_OK(loc.SetActiveLocale("en-US"));
+
+                cycleLiveSnap = ledger.Capture();
+                overallSha.UpdateU32(cycle);
+                overallSha.UpdateU64(cycleLiveSnap.globalActiveBytes);
+                overallSha.UpdateU64(cycleLiveSnap.totalActiveBlocks);
+                overallSha.UpdateU64(vfxSys.ComputeStateFingerprint(cycle));
+
+                vfxSys.Shutdown();
+                mount.Shutdown();
+                app.Shutdown();
+                SOAK_CHECK(app.Stopped());
+                device->CompleteAllSubmissions();
+                SOAK_CHECK(device->LiveBufferCount() == 0u && device->LiveTextureCount() == 0u &&
+                           device->LiveTextureViewCount() == 0u && device->PendingDeferredCount() == 0u);
+                SOAK_CHECK(host.heap.ActiveCount() == 0u && host.heap.ActiveBytes() == 0u);
+            }
+
+            ledger.AssertPerRoundDomainsClean();
+            const DomainSnapshot cyclePost = ledger.Capture();
+            SOAK_CHECK(cyclePost.globalActiveBytes == 0u && cyclePost.totalActiveBlocks == 0u);
+            if (!hasCycleBaseline) {
+                hasCycleBaseline = true;
+                cycleBaseline = cycleLiveSnap;
+            } else {
+                for (size_t d = 0; d < SoakMemoryLedger::kDomainCount; ++d) {
+                    SOAK_CHECK(cycleLiveSnap.activeBytes[d] == cycleBaseline.activeBytes[d]);
+                    SOAK_CHECK(cycleLiveSnap.activeBlocks[d] == cycleBaseline.activeBlocks[d]);
+                }
+                SOAK_CHECK(cycleLiveSnap.globalActiveBytes == cycleBaseline.globalActiveBytes);
+                SOAK_CHECK(cycleLiveSnap.totalActiveBlocks == cycleBaseline.totalActiveBlocks);
             }
         }
     }

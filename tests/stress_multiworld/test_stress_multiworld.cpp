@@ -382,6 +382,11 @@ void BombardWithStaleHandles(const StaleWorldHandles& stale, FullWorld* survivin
     ++rejectedCounter;
     MW_CHECK(cc, worldMgr.Stop(stale.worldKey).Code() == ErrorCode::InvalidHandle);
     ++rejectedCounter;
+    MW_CHECK(cc, worldMgr.NextReplacementKey(stale.worldKey).Code() == ErrorCode::InvalidHandle);
+    ++rejectedCounter;
+    MW_CHECK(cc, worldMgr.BeginWorldRequest(stale.worldKey, 1u).Code() == ErrorCode::InvalidHandle);
+    ++rejectedCounter;
+    MW_CHECK(cc, worldMgr.ActiveWorldTicketCount(stale.worldKey) == 0u);
     MW_CHECK(cc, worldMgr.Request(stale.heroRef, 999u).Code() == ErrorCode::InvalidHandle);
     ++rejectedCounter;
     MW_CHECK(cc, worldMgr.Complete(stale.completion).Code() == ErrorCode::InvalidHandle);
@@ -399,10 +404,13 @@ void BombardWithStaleHandles(const StaleWorldHandles& stale, FullWorld* survivin
             continue;
         }
 
-        // SceneWorld cross-world destroy/reparent MUST fail.
+        // SceneWorld cross-world destroy/reparent MUST fail (both foreign child and foreign parent).
         MW_CHECK(cc, scene->Destroy(stale.heroRef).Code() == ErrorCode::InvalidHandle);
         ++rejectedCounter;
         MW_CHECK(cc, scene->DeferParent(stale.propRef, EntityRef{sw.key, sw.rootEntity}).Code() ==
+                         ErrorCode::InvalidHandle);
+        ++rejectedCounter;
+        MW_CHECK(cc, scene->DeferParent(EntityRef{sw.key, sw.propEntity}, stale.heroRef).Code() ==
                          ErrorCode::InvalidHandle);
         ++rejectedCounter;
 
@@ -494,6 +502,12 @@ SuiteResult RunSuitePrimary500(uint64_t seed, uint32_t perturbDelta) noexcept {
         StaleWorldHandles stales[5]{};
         size_t staleCount = 0u;
 
+        // Capture a pending WorldTicket on W0 to verify stale ticket rejection even after ABA slot reuse!
+        auto w0TicketRes = worldMgr.BeginWorldRequest(worlds[0].key, 42u);
+        MW_CHECK(cc, w0TicketRes.IsOk());
+        const WorldTicket staleW0Ticket = w0TicketRes.IsOk() ? w0TicketRes.Value() : WorldTicket{};
+        MW_CHECK(cc, worldMgr.ValidateWorldTicket(staleW0Ticket).IsOk());
+
         // Temporary 5th world for ABA WorldManager slot reuse (reuses W0's freed slot 1 with generation 2!).
         FullWorld reuseWorld;
         bool reuseActive = false;
@@ -557,6 +571,11 @@ SuiteResult RunSuitePrimary500(uint64_t seed, uint32_t perturbDelta) noexcept {
                 MW_CHECK(cc, (reuseWorld.key >> 16u) > (oldW0Key >> 16u));
                 // Bombard reuseWorld immediately with W0's old handles (identical slot & local entity index!).
                 BombardWithStaleHandles(stales[1], &reuseWorld, 1u, worldMgr, cc, out.staleProbesRejected);
+                // W0's pre-teardown WorldTicket MUST be rejected even after W4_Reuse occupies the same slot!
+                MW_CHECK(cc, worldMgr.ValidateWorldTicket(staleW0Ticket).Code() == ErrorCode::InvalidHandle);
+                MW_CHECK(cc, worldMgr.ConsumeWorldTicket(staleW0Ticket).Code() == ErrorCode::InvalidHandle);
+                MW_CHECK(cc, worldMgr.CancelWorldTicket(staleW0Ticket).Code() == ErrorCode::InvalidHandle);
+                out.staleProbesRejected += 3u;
             }
 
             // ---- Tear down W4_Reuse at Tick 300 ----
@@ -660,6 +679,10 @@ SuiteResult RunSuitePermutedVfxSwitch(uint64_t seed) noexcept {
                 sharedVfx.SetActiveWorld(worlds[2].key, true);
                 MW_CHECK(cc, !sharedVfx.IsAlive(sharedFxInst.Value()));
                 MW_CHECK(cc, sharedVfx.ActiveInstanceCount() == 0u);
+                // Stale VFX handle from previous world MUST be rejected on mutation & destroy!
+                MW_CHECK(cc, sharedVfx.SetEffectTransform(sharedFxInst.Value(), vfx::Vec3(1.0f, 2.0f, 0.0f)).IsErr());
+                MW_CHECK(cc, sharedVfx.DestroyEffect(sharedFxInst.Value()).IsErr());
+                out.staleProbesRejected += 2u;
                 stales[staleCount++] = TeardownFullWorld(worlds[3], worldMgr, sharedAlloc, true, cc);
                 ++out.worldTeardowns;
             } else if (tick == 70u) {
@@ -690,6 +713,234 @@ SuiteResult RunSuitePermutedVfxSwitch(uint64_t seed) noexcept {
     out.failures = cc.failures;
     out.digest = hasher.Finalize();
     return out;
+}
+
+// Helper sub-suite: Destroy-during-step, re-entrant onDestroy guards, peer-world teardown during step,
+// and mid-step VFX destruction with zero leaks and deterministic digest folding.
+void RunDestroyDuringStepChecks(uint64_t seed, CheckCounter& cc, uint64_t& rejectedCounter, Sha256& hasher) noexcept {
+    HeapAllocator localAlloc;
+    {
+        const rhi::DeviceCaps rhiCaps = rhi::NullDevice::NullCaps();
+        WorldManager mgr(localAlloc.Context(), UINT64_C(0x9099), 1u);
+
+        auto kARes = mgr.Create(64u);
+        auto kBRes = mgr.Create(64u);
+        MW_CHECK(cc, kARes.IsOk() && kBRes.IsOk());
+        if (kARes.IsErr() || kBRes.IsErr()) {
+            return;
+        }
+        const WorldKey keyA = kARes.Value();
+        const WorldKey keyB = kBRes.Value();
+        SceneWorld* worldA = mgr.Find(keyA);
+        SceneWorld* worldB = mgr.Find(keyB);
+        MW_CHECK(cc, worldA != nullptr && worldB != nullptr);
+        if (worldA == nullptr || worldB == nullptr) {
+            return;
+        }
+
+        const EntityUUID parentUuid{UINT64_C(0xD57E0001), 1u};
+        const EntityUUID childUuid{UINT64_C(0xD57E0001), 2u};
+        const EntityUUID grandUuid{UINT64_C(0xD57E0001), 3u};
+        const EntityUUID observerUuid{UINT64_C(0xD57E0001), 4u};
+        const EntityUUID peerUuid{UINT64_C(0xD57E0002), 1u};
+
+        const EntityHandle parent = worldA->Spawn(parentUuid, Attributes{10, {}}, Transform2D::Translation(Vec2(10.0f, 0.0f))).Value();
+        const EntityHandle child = worldA->Spawn(childUuid, Attributes{20, {}}, Transform2D::Translation(Vec2(5.0f, 0.0f))).Value();
+        const EntityHandle grand = worldA->Spawn(grandUuid, Attributes{30, {}}, Transform2D::Translation(Vec2(2.0f, 0.0f))).Value();
+        const EntityHandle observer = worldA->Spawn(observerUuid, Attributes{40, parentUuid}, Transform2D::Translation(Vec2(0.0f, 0.0f))).Value();
+        const EntityHandle peerEnt = worldB->Spawn(peerUuid, Attributes{50, {}}, Transform2D::Translation(Vec2(9.0f, 9.0f))).Value();
+        MW_CHECK(cc, parent.IsValid() && child.IsValid() && grand.IsValid() && observer.IsValid() && peerEnt.IsValid());
+        MW_CHECK(cc, worldA->SetParent(child, parent).IsOk());
+        MW_CHECK(cc, worldA->SetParent(grand, child).IsOk());
+        MW_CHECK(cc, worldA->Refresh().IsOk());
+        MW_CHECK(cc, worldB->Refresh().IsOk());
+
+        auto compARes = mgr.Request(EntityRef{keyA, parent}, 11u);
+        auto ticketARes = mgr.BeginWorldRequest(keyA, 12u);
+        auto ticketBRes = mgr.BeginWorldRequest(keyB, 13u);
+        MW_CHECK(cc, compARes.IsOk() && ticketARes.IsOk() && ticketBRes.IsOk());
+        Completion compA = compARes.Value();
+        compA.score = 999;
+        const WorldTicket ticketA = ticketARes.Value();
+        const WorldTicket ticketB = ticketBRes.Value();
+
+        vfx::VfxSystem vfxA;
+        MW_CHECK(cc, vfxA.Initialize(localAlloc.Context(), rhiCaps, 8u).IsOk());
+        vfxA.SetActiveWorld(keyA, true);
+        MultiWorldVfxCollector quadOut(vfx::OutputType::CanvasQuad, keyA);
+        MW_CHECK(cc, vfxA.RegisterOutput(&quadOut).IsOk());
+        auto fxAssetRes = BuildWorldVfxAsset(localAlloc.Context(), 5u, seed ^ UINT64_C(0xD57E));
+        MW_CHECK(cc, fxAssetRes.IsOk());
+        const vfx::EffectInstanceHandle fxVictim =
+            vfxA.SpawnEffect(fxAssetRes.Value(), keyA, vfx::Vec3(1.0f, 2.0f, 0.0f)).Value();
+        const vfx::EffectInstanceHandle fxSurvivor =
+            vfxA.SpawnEffect(fxAssetRes.Value(), keyA, vfx::Vec3(3.0f, 4.0f, 0.0f)).Value();
+        MW_CHECK(cc, vfxA.IsAlive(fxVictim) && vfxA.IsAlive(fxSurvivor));
+
+        struct DestroyStepCtx {
+            WorldManager* mgr = nullptr;
+            SceneWorld* worldA = nullptr;
+            WorldKey keyA = 0u;
+            WorldKey keyB = 0u;
+            EntityHandle parent{};
+            EntityHandle child{};
+            EntityHandle grand{};
+            EntityHandle observer{};
+            EntityUUID parentUuid{};
+            EntityUUID childUuid{};
+            EntityUUID grandUuid{};
+            Completion compA{};
+            WorldTicket ticketA{};
+            WorldTicket ticketB{};
+            vfx::VfxSystem* vfxA = nullptr;
+            MultiWorldVfxCollector* quadOut = nullptr;
+            vfx::EffectInstanceHandle fxVictim{};
+            vfx::EffectInstanceHandle fxSurvivor{};
+            CheckCounter* cc = nullptr;
+            uint64_t* rejected = nullptr;
+            EntityUUID destroyedOrder[8]{};
+            uint32_t destroyedCount = 0u;
+            bool fixedRan = false;
+            bool postRan = false;
+        };
+
+        DestroyStepCtx ctx{};
+        ctx.mgr = &mgr;
+        ctx.worldA = worldA;
+        ctx.keyA = keyA;
+        ctx.keyB = keyB;
+        ctx.parent = parent;
+        ctx.child = child;
+        ctx.grand = grand;
+        ctx.observer = observer;
+        ctx.parentUuid = parentUuid;
+        ctx.childUuid = childUuid;
+        ctx.grandUuid = grandUuid;
+        ctx.compA = compA;
+        ctx.ticketA = ticketA;
+        ctx.ticketB = ticketB;
+        ctx.vfxA = &vfxA;
+        ctx.quadOut = &quadOut;
+        ctx.fxVictim = fxVictim;
+        ctx.fxSurvivor = fxSurvivor;
+        ctx.cc = &cc;
+        ctx.rejected = &rejectedCounter;
+
+        // Re-entrant onDestroy observer verifying leaf-first cascade and forbidding world teardown/commit inside callback.
+        worldA->onDestroy = Callback<void(EntityUUID)>(
+            [](void* raw, EntityUUID id) noexcept {
+                auto* c = static_cast<DestroyStepCtx*>(raw);
+                if (c->destroyedCount < 8u) {
+                    c->destroyedOrder[c->destroyedCount++] = id;
+                }
+                MW_CHECK(*c->cc, c->mgr->Stop(c->keyA).Code() == ErrorCode::InvalidState);
+                MW_CHECK(*c->cc, c->worldA->Commit().Code() == ErrorCode::InvalidState);
+                MW_CHECK(*c->cc, c->worldA->Spawn(EntityUUID{UINT64_C(0xBAD), c->destroyedCount}).Code() ==
+                                     ErrorCode::InvalidState);
+                *c->rejected += 3u;
+            },
+            &ctx);
+
+        ReplayHeader hdr{};
+        hdr.hz = kFixedHz;
+        hdr.seed = seed ^ UINT64_C(0xD57E1111);
+        hdr.stream = 77u;
+        InputLog log(hdr);
+        Timeline timeline(localAlloc.Context());
+        MW_CHECK(cc, timeline.Configure(hdr, log, false).IsOk());
+
+        timeline.onStage = Callback<void(SceneStage)>(
+            [](void* raw, SceneStage stage) noexcept {
+                auto* c = static_cast<DestroyStepCtx*>(raw);
+                if (stage == SceneStage::FixedUpdate) {
+                    c->fixedRan = true;
+                    // Queue deferred cascade destroy of parent (and idempotent duplicate destroy).
+                    MW_CHECK(*c->cc, c->worldA->Destroy(EntityRef{c->keyA, c->parent}).IsOk());
+                    MW_CHECK(*c->cc, c->worldA->Destroy(EntityRef{c->keyA, c->parent}).IsOk());
+                    // Before structural commit, parent is still alive & marked pending.
+                    MW_CHECK(*c->cc, c->worldA->Entities().IsAlive(c->parent));
+                    MW_CHECK(*c->cc, c->worldA->Entities().Pending(c->parent));
+
+                    // Direct structural edits, world teardown, and ticket/completion mutations on stepping worldA MUST fail.
+                    MW_CHECK(*c->cc, c->worldA->Spawn(EntityUUID{UINT64_C(0xD57E9999), 1u}).Code() == ErrorCode::InvalidState);
+                    MW_CHECK(*c->cc, c->worldA->SetParent(c->observer, c->parent).Code() == ErrorCode::InvalidState);
+                    MW_CHECK(*c->cc, c->worldA->Commit().Code() == ErrorCode::InvalidState);
+                    MW_CHECK(*c->cc, c->worldA->DiscardPending().Code() == ErrorCode::InvalidState);
+                    MW_CHECK(*c->cc, c->mgr->Stop(c->keyA).Code() == ErrorCode::InvalidState);
+                    MW_CHECK(*c->cc, c->mgr->NextReplacementKey(c->keyA).Code() == ErrorCode::InvalidState);
+                    MW_CHECK(*c->cc, c->mgr->Complete(c->compA).Code() == ErrorCode::InvalidState);
+                    MW_CHECK(*c->cc, c->mgr->ValidateWorldTicket(c->ticketA).Code() == ErrorCode::InvalidState);
+                    *c->rejected += 8u;
+
+                    // Destroy VFX effect mid-step: stale handle rejected immediately while survivor stays alive.
+                    MW_CHECK(*c->cc, c->vfxA->DestroyEffect(c->fxVictim).IsOk());
+                    MW_CHECK(*c->cc, !c->vfxA->IsAlive(c->fxVictim));
+                    MW_CHECK(*c->cc, c->vfxA->SetEffectTransform(c->fxVictim, vfx::Vec3(9.0f, 9.0f, 0.0f)).IsErr());
+                    MW_CHECK(*c->cc, c->vfxA->IsAlive(c->fxSurvivor));
+                    ++(*c->rejected);
+
+                    // Stopping UNRELATED peer worldB during worldA's step succeeds cleanly & invalidates worldB's ticket.
+                    MW_CHECK(*c->cc, c->mgr->Stop(c->keyB).IsOk());
+                    MW_CHECK(*c->cc, c->mgr->Find(c->keyB) == nullptr);
+                    MW_CHECK(*c->cc, c->mgr->ValidateWorldTicket(c->ticketB).Code() == ErrorCode::InvalidHandle);
+                    ++(*c->rejected);
+                } else if (stage == SceneStage::PostUpdate) {
+                    c->postRan = true;
+                    // Structural commit has already run: entire subtree is gone, observer target cleared.
+                    MW_CHECK(*c->cc, !c->worldA->Entities().IsAlive(c->parent));
+                    MW_CHECK(*c->cc, !c->worldA->Entities().IsAlive(c->child));
+                    MW_CHECK(*c->cc, !c->worldA->Entities().IsAlive(c->grand));
+                    MW_CHECK(*c->cc, c->worldA->Entities().IsAlive(c->observer));
+                    MW_CHECK(*c->cc, !c->worldA->Resolve(c->parentUuid).IsValid());
+                    MW_CHECK(*c->cc, !c->worldA->Resolve(c->childUuid).IsValid());
+                    MW_CHECK(*c->cc, !c->worldA->Resolve(c->grandUuid).IsValid());
+                    MW_CHECK(*c->cc, c->destroyedCount == 3u);
+                    MW_CHECK(*c->cc, c->destroyedOrder[0] == c->grandUuid &&
+                                         c->destroyedOrder[1] == c->childUuid &&
+                                         c->destroyedOrder[2] == c->parentUuid);
+                    const Attributes* obsAttr = c->worldA->Data(c->observer);
+                    MW_CHECK(*c->cc, obsAttr != nullptr && !obsAttr->target.Valid());
+
+                    // Stale entity destroy inside PostUpdate returns InvalidHandle.
+                    MW_CHECK(*c->cc, c->worldA->Destroy(EntityRef{c->keyA, c->parent}).Code() == ErrorCode::InvalidHandle);
+                    MW_CHECK(*c->cc, c->worldA->Destroy(EntityRef{c->keyA, c->grand}).Code() == ErrorCode::InvalidHandle);
+                    *c->rejected += 2u;
+
+                    // Survivor VFX steps & extracts cleanly after mid-step victim destruction.
+                    MW_CHECK(*c->cc, c->vfxA->StepFixed(1u, kFixedDt).IsOk());
+                    c->quadOut->ResetFrame();
+                    vfx::RenderExtractionContext ext{};
+                    ext.viewportId = 7u;
+                    ext.worldKey = c->keyA;
+                    ext.renderFrameIndex = 1u;
+                    MW_CHECK(*c->cc, c->vfxA->Extract(ext).IsOk());
+                    MW_CHECK(*c->cc, c->quadOut->ExtractedInstances() == 1u);
+                }
+            },
+            &ctx);
+
+        MW_CHECK(cc, timeline.StepFixedTicks(*worldA, 1u).IsOk());
+        MW_CHECK(cc, ctx.fixedRan && ctx.postRan && ctx.destroyedCount == 3u);
+
+        // Post-step: worldA ticket is now consumable, while compA (for destroyed parent) is rejected as InvalidHandle!
+        MW_CHECK(cc, mgr.ValidateWorldTicket(ticketA).IsOk());
+        MW_CHECK(cc, mgr.ConsumeWorldTicket(ticketA).IsOk());
+        MW_CHECK(cc, mgr.ConsumeWorldTicket(ticketA).Code() == ErrorCode::StaleLease);
+        MW_CHECK(cc, mgr.Complete(compA).Code() == ErrorCode::InvalidHandle);
+        rejectedCounter += 2u;
+
+        hasher.UpdateU32(ctx.destroyedCount);
+        hasher.UpdateU32(worldA->Entities().AliveCount());
+        hasher.UpdateU64(vfxA.ComputeStateFingerprint(99u));
+
+        // Clean teardown
+        timeline.onStage.Reset();
+        worldA->onDestroy.Reset();
+        vfxA.UnregisterOutput(vfx::OutputType::CanvasQuad);
+        vfxA.Shutdown();
+        MW_CHECK(cc, mgr.Stop(keyA).IsOk());
+    }
+    MW_CHECK(cc, IsAllocatorZeroClean(localAlloc));
 }
 
 // ============================================================================
@@ -745,15 +996,43 @@ SuiteResult RunSuiteCrossWorldMatrix(uint64_t seed) noexcept {
                 const EntityRef heroA{worlds[a].key, worlds[a].heroEntity};
                 const EntityRef propA{worlds[a].key, worlds[a].propEntity};
 
-                // 1. Scene: World B rejects Destroy & DeferParent with World A's EntityRef.
+                // 1. Scene: World B rejects Destroy & DeferParent (both directions) with World A's EntityRef.
                 MW_CHECK(cc, sceneB->Destroy(heroA).Code() == ErrorCode::InvalidHandle);
                 MW_CHECK(cc, sceneB->DeferParent(propA, EntityRef{worlds[b].key, worlds[b].rootEntity}).Code() ==
                                  ErrorCode::InvalidHandle);
+                MW_CHECK(cc, sceneB->DeferParent(EntityRef{worlds[b].key, worlds[b].propEntity}, heroA).Code() ==
+                                 ErrorCode::InvalidHandle);
+                // UUID namespace isolation: World B must never resolve World A's entity UUIDs.
+                MW_CHECK(cc, !sceneB->Resolve(worlds[a].heroUuid).IsValid());
+                MW_CHECK(cc, !sceneB->Resolve(worlds[a].propUuid).IsValid());
                 // Wrong-session completion rejected by WorldManager.
                 Completion forgedComp = worlds[b].pendingCompletion;
                 forgedComp.session = UINT64_C(0xBAD5E55);
                 MW_CHECK(cc, worldMgr.Complete(forgedComp).Code() == ErrorCode::CrossContext);
-                out.staleProbesRejected += 3u;
+                out.staleProbesRejected += 4u;
+
+                // WorldTicket cross-world / cross-session / version isolation.
+                auto tickARes = worldMgr.BeginWorldRequest(worlds[a].key, 500u + a * 10u + b);
+                MW_CHECK(cc, tickARes.IsOk());
+                if (tickARes.IsOk()) {
+                    const WorldTicket validA = tickARes.Value();
+                    WorldTicket forgedSess = validA;
+                    forgedSess.session = UINT64_C(0xBAD5E55);
+                    MW_CHECK(cc, worldMgr.ValidateWorldTicket(forgedSess).Code() == ErrorCode::CrossContext);
+
+                    WorldTicket forgedWorld = validA;
+                    forgedWorld.world = worlds[b].key;
+                    MW_CHECK(cc, worldMgr.ValidateWorldTicket(forgedWorld).Code() == ErrorCode::StaleLease);
+                    MW_CHECK(cc, worldMgr.ConsumeWorldTicket(forgedWorld).Code() == ErrorCode::StaleLease);
+
+                    WorldTicket forgedVer = validA;
+                    forgedVer.version ^= 1u;
+                    MW_CHECK(cc, worldMgr.ValidateWorldTicket(forgedVer).Code() == ErrorCode::StaleLease);
+
+                    MW_CHECK(cc, worldMgr.ConsumeWorldTicket(validA).IsOk());
+                    MW_CHECK(cc, worldMgr.ConsumeWorldTicket(validA).Code() == ErrorCode::StaleLease);
+                    out.staleProbesRejected += 5u;
+                }
 
                 // 2. VFX: Extracting World B with World A's worldKey yields 0 particles & 0 violations.
                 worlds[b].quadCollector->ResetFrame();
@@ -764,6 +1043,24 @@ SuiteResult RunSuiteCrossWorldMatrix(uint64_t seed) noexcept {
                 MW_CHECK(cc, worlds[b].quadCollector->ExtractedInstances() == 0u);
                 ++out.staleProbesRejected;
             }
+        }
+
+        // Cross-world StepCheckpoint isolation: restoring World A's checkpoint into World B MUST fail
+        // without consuming World A's valid checkpoint!
+        {
+            SceneWorld* scene0 = worldMgr.Find(worlds[0].key);
+            SceneWorld* scene1 = worldMgr.Find(worlds[1].key);
+            Array<scene::StepEntityState> scratch0(sharedAlloc.Context());
+            MW_CHECK(cc, scratch0.Reserve(kMaxEntities));
+            scene::StepCheckpoint cp0{};
+            MW_CHECK(cc, scene0->CaptureStep(cp0, scratch0).IsOk());
+            MW_CHECK(cc, scene1->RestoreStep(cp0, scratch0).Code() == ErrorCode::InvalidState);
+            ++out.staleProbesRejected;
+            // World 0's checkpoint MUST remain intact and restorable once, then reject double-restore.
+            MW_CHECK(cc, scene0->RestoreStep(cp0, scratch0).IsOk());
+            MW_CHECK(cc, scene0->Refresh().IsOk());
+            MW_CHECK(cc, scene0->RestoreStep(cp0, scratch0).Code() == ErrorCode::InvalidState);
+            ++out.staleProbesRejected;
         }
 
         // Verify ALL 4 worlds have IDENTICAL canonical bytes after the 12-pair cross-world attack matrix!
@@ -789,6 +1086,7 @@ SuiteResult RunSuiteCrossWorldMatrix(uint64_t seed) noexcept {
     }
 
     MW_CHECK(cc, IsAllocatorZeroClean(sharedAlloc));
+    RunDestroyDuringStepChecks(seed ^ UINT64_C(0xD57E), cc, out.staleProbesRejected, hasher);
     out.checks = cc.checks;
     out.failures = cc.failures;
     out.digest = hasher.Finalize();
