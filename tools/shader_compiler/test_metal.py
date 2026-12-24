@@ -440,5 +440,645 @@ class MetalTranslationTests(unittest.TestCase):
             self.assertIn(b"[[texture(0)]]", msl_1)
 
 
+class _FakeCrossForReflect:
+    """Minimal pure-Python Cross stand-in for synthetic reflection tests."""
+    def __init__(self, size_map=None):
+        self._size_map = size_map or {}
+
+    def compiler(self):
+        return object()
+
+    def sizes(self, _compiler, type_key, length):
+        if type_key in self._size_map:
+            vals = self._size_map[type_key]
+            if len(vals) != length:
+                raise AssertionError(f"size_map mismatch for {type_key}")
+            return iter(vals)
+        return iter([16] * length)
+
+
+def _valid_raw_reflect(stage="vertex"):
+    mode = {"vertex": "vert", "fragment": "frag", "compute": "comp"}[stage]
+    entry = {"name": "main", "mode": mode}
+    if stage == "compute":
+        entry["workgroup_size"] = [8, 8, 1]
+    return {
+        "entryPoints": [entry],
+        "types": {
+            "_10": {
+                "name": "Params",
+                "members": [
+                    {"name": "mvp", "type": "vec4", "offset": 0},
+                ],
+            },
+        },
+        "ubos": [
+            {"type": "_10", "name": "uParams", "block_size": 16, "set": 0, "binding": 0},
+        ],
+        "inputs": [{"type": "vec4", "name": "inPos", "location": 0}] if stage == "vertex" else [],
+        "outputs": [],
+    }
+
+
+def _valid_legacy_reflect(stage="vertex"):
+    return {
+        "stage": stage,
+        "request": {"source": "synthetic.slang"},
+        "pushConstants": [],
+        "vertexLayout": {
+            "attributes": [{"location": 0, "type": "vec4"}] if stage == "vertex" else [],
+            "buffers": [],
+        },
+        "groups": [
+            {"group": 0, "entries": [
+                {
+                    "binding": 0, "name": "Params", "type": "UniformBuffer", "count": 1,
+                    "visibility": 1 if stage == "vertex" else 2, "blockSize": 16,
+                    "members": [
+                        {"name": "color", "type": "vec4", "offset": 0, "size": 16,
+                         "array": [], "arrayStride": 0, "matrixStride": 0, "rowMajor": False},
+                    ],
+                },
+            ]},
+            {"group": 1, "entries": []},
+            {"group": 2, "entries": []},
+            {"group": 3, "entries": []},
+        ],
+        "combinedSamplerPairs": [],
+        "backendBindingRemap": {
+            "uniformBlocks": [{"group": 0, "binding": 0, "block": "NovaBlock_0_0", "uniformBlock": 0}],
+            "combinedSamplers": [],
+        },
+    }
+
+
+def _make_mock_cdll():
+    import ctypes as ct
+
+    class _Fn:
+        def __init__(self, impl=None):
+            self.argtypes = None
+            self.restype = None
+            self._impl = impl or (lambda *args: 0)
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class _MockLib:
+        def __init__(self):
+            self.destroy_calls = []
+            self.last_error = b"mock error"
+            self.create_status = 0
+            self.create_handle = 0x1234
+            self.compile_bytes = b"#version 300 es\nvoid main() {}\n"
+            self.res_list = None
+            self.res_count = 0
+            self.pair_list = None
+            self.pair_count = 0
+
+            def _create(out_ctx):
+                if self.create_handle is not None:
+                    out_ctx._obj.value = self.create_handle
+                return self.create_status
+
+            def _destroy(ctx):
+                self.destroy_calls.append(ctx.value if isinstance(ctx, ct.c_void_p) else ctx)
+
+            def _get_res(_res, _kind, out_ptr, out_cnt):
+                if self.res_list is not None:
+                    ct.cast(ct.byref(out_ptr._obj), ct.POINTER(ct.c_void_p))[0] = ct.addressof(self.res_list)
+                out_cnt._obj.value = self.res_count
+                return 0
+
+            def _get_pairs(_comp, out_ptr, out_cnt):
+                if self.pair_list is not None:
+                    ct.cast(ct.byref(out_ptr._obj), ct.POINTER(ct.c_void_p))[0] = ct.addressof(self.pair_list)
+                out_cnt._obj.value = self.pair_count
+                return 0
+
+            def _compile(_comp, out_str):
+                out_str._obj.value = self.compile_bytes
+                return 0
+
+            self.spvc_context_create = _Fn(_create)
+            self.spvc_context_destroy = _Fn(_destroy)
+            self.spvc_context_get_last_error_string = _Fn(lambda _ctx: self.last_error)
+            self.spvc_context_parse_spirv = _Fn(lambda _c, _w, _n, out: (setattr(out._obj, "value", 0x10), 0)[1])
+            self.spvc_context_create_compiler = _Fn(lambda _c, _b, _i, _m, out: (setattr(out._obj, "value", 0x20), 0)[1])
+            self.spvc_compiler_create_compiler_options = _Fn(lambda _c, out: (setattr(out._obj, "value", 0x30), 0)[1])
+            self.spvc_compiler_options_set_uint = _Fn()
+            self.spvc_compiler_options_set_bool = _Fn()
+            self.spvc_compiler_install_compiler_options = _Fn()
+            self.spvc_compiler_get_type_handle = _Fn(lambda _c, _id: 0x40)
+            self.spvc_compiler_get_declared_struct_member_size = _Fn(lambda _c, _h, _i, out: (setattr(out._obj, "value", 16), 0)[1])
+            self.spvc_compiler_create_shader_resources = _Fn(lambda _c, out: (setattr(out._obj, "value", 0x50), 0)[1])
+            self.spvc_resources_get_resource_list_for_type = _Fn(_get_res)
+            self.spvc_compiler_build_combined_image_samplers = _Fn()
+            self.spvc_compiler_get_combined_image_samplers = _Fn(_get_pairs)
+            self.spvc_compiler_get_decoration = _Fn(lambda _c, _r, _d: 0)
+            self.spvc_compiler_set_name = _Fn()
+            self.spvc_compiler_compile = _Fn(_compile)
+
+    return _MockLib()
+
+
+class ReflectionHardeningTests(unittest.TestCase):
+    def _req(self, stage="vertex"):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            stage=stage,
+            source="synthetic.slang",
+            spec={"entry": "main", "surface": "screen", "stage": stage},
+        )
+
+    def test_reflect_malformed_json_and_missing_keys_fail_closed(self):
+        cross = _FakeCrossForReflect()
+        req = self._req("vertex")
+        bad_payloads = [
+            None,
+            [],
+            "not-a-dict",
+            {},  # missing entryPoints
+            {"entryPoints": []},
+            {"entryPoints": "main"},
+            {"entryPoints": ["not-a-dict"]},
+            {**_valid_raw_reflect(), "types": []},
+            {**_valid_raw_reflect(), "ubos": {}},
+            {**_valid_raw_reflect(), "ubos": ["not-a-dict"]},
+            {**_valid_raw_reflect(), "ubos": [{"name": "u", "type": "_10", "block_size": 16}]},
+            {**_valid_raw_reflect(), "ubos": [{"set": 0, "binding": 0, "type": "_10", "block_size": 16}]},
+            {**_valid_raw_reflect(), "ubos": [{"set": 0, "binding": 0, "name": "u", "type": "_10"}]},
+            {**_valid_raw_reflect(), "ubos": [{"set": 0, "binding": 0, "name": "u", "type": "_missing", "block_size": 16}]},
+            {**_valid_raw_reflect(), "types": {"_10": "not-a-dict"}},
+            {**_valid_raw_reflect(), "types": {"_10": {"name": "P", "members": "not-a-list"}}},
+            {**_valid_raw_reflect(), "types": {"_10": {"name": "P", "members": [{"name": "a", "type": "vec4"}]}}},
+            {**_valid_raw_reflect(), "inputs": "not-a-list"},
+            {**_valid_raw_reflect(), "outputs": "not-a-list"},
+            {**_valid_raw_reflect(), "outputs": [{"location": 0}]},  # missing type
+            {**_valid_raw_reflect(), "push_constants": {}},
+            {**_valid_raw_reflect(), "push_constants": [{"name": "pc", "type": "_empty"}],
+             "types": {**_valid_raw_reflect()["types"], "_empty": {"name": "Empty", "members": []}}},
+        ]
+        for idx, payload in enumerate(bad_payloads):
+            with self.subTest(idx=idx):
+                with self.assertRaises(ShaderError):
+                    reflect(req, payload, cross)
+
+        # Compute spec constant flags non-list
+        bad_comp = _valid_raw_reflect("compute")
+        bad_comp["entryPoints"][0]["workgroup_size_is_spec_constant_id"] = True
+        with self.assertRaises(ShaderError):
+            reflect(self._req("compute"), bad_comp, cross)
+
+        # Unknown stage
+        bad_stage_req = self._req("vertex")
+        bad_stage_req.stage = "geometry"
+        with self.assertRaises(ShaderError):
+            reflect(bad_stage_req, _valid_raw_reflect(), cross)
+
+    def test_reflect_rejects_bool_as_int_and_bad_types(self):
+        cross = _FakeCrossForReflect()
+        req = self._req("vertex")
+        cases = [
+            ("bool_set", {**_valid_raw_reflect(), "ubos": [
+                {"type": "_10", "name": "u", "block_size": 16, "set": True, "binding": 0}]}),
+            ("bool_binding", {**_valid_raw_reflect(), "ubos": [
+                {"type": "_10", "name": "u", "block_size": 16, "set": 0, "binding": False}]}),
+            ("float_set", {**_valid_raw_reflect(), "ubos": [
+                {"type": "_10", "name": "u", "block_size": 16, "set": 0.5, "binding": 0}]}),
+            ("bool_block_size", {**_valid_raw_reflect(), "ubos": [
+                {"type": "_10", "name": "u", "block_size": True, "set": 0, "binding": 0}]}),
+            ("bool_offset", {**_valid_raw_reflect(), "types": {
+                "_10": {"name": "P", "members": [{"name": "a", "type": "vec4", "offset": False}]}}}),
+            ("bool_array_stride", {**_valid_raw_reflect(), "types": {
+                "_10": {"name": "P", "members": [{"name": "a", "type": "vec4", "offset": 0, "array_stride": True}]}}}),
+            ("str_row_major", {**_valid_raw_reflect(), "types": {
+                "_10": {"name": "P", "members": [{"name": "a", "type": "vec4", "offset": 0, "row_major": "false"}]}}}),
+            ("str_readonly", {**_valid_raw_reflect(), "ssbos": [
+                {"type": "_10", "name": "s", "block_size": 16, "set": 1, "binding": 0, "readonly": "true"}]}),
+            ("bool_output_loc", {**_valid_raw_reflect(), "outputs": [
+                {"type": "vec4", "name": "o", "location": True}]}),
+            ("bool_member_array", {**_valid_raw_reflect(), "types": {
+                "_10": {"name": "P", "members": [{"name": "a", "type": "vec4", "offset": 0, "array": [True]}]}}}),
+        ]
+        for label, payload in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ShaderError):
+                    reflect(req, payload, cross)
+
+    def test_reflect_descriptor_array_bounds_and_literal_flags(self):
+        cross = _FakeCrossForReflect()
+        req = self._req("fragment")
+        cases = [
+            ("missing_literal_flag", {"array": [4]}),
+            ("non_list_literal_flag", {"array": [2], "array_size_is_literal": True}),
+            ("non_bool_literal_flag", {"array": [2], "array_size_is_literal": [1]}),
+            ("wrong_len_literal_flag", {"array": [2], "array_size_is_literal": [True, True]}),
+            ("false_literal_flag", {"array": [2], "array_size_is_literal": [False]}),
+            ("bool_dim", {"array": [True], "array_size_is_literal": [True]}),
+            ("non_list_array", {"array": 2, "array_size_is_literal": [True]}),
+            ("zero_dim", {"array": [0], "array_size_is_literal": [True]}),
+            ("over_limit_dim", {"array": [17], "array_size_is_literal": [True]}),
+        ]
+        for label, extra in cases:
+            raw = _valid_raw_reflect("fragment")
+            raw["separate_images"] = [
+                {"type": "sampler2D", "name": "tex", "set": 1, "binding": 0, **extra},
+            ]
+            with self.subTest(label=label):
+                with self.assertRaises(ShaderError):
+                    reflect(req, raw, cross)
+
+    def test_reflect_binding_collisions_and_out_of_range_slots(self):
+        cross = _FakeCrossForReflect()
+        req = self._req("vertex")
+        # Same (set, binding) different kind
+        raw_diff = _valid_raw_reflect("vertex")
+        raw_diff["separate_images"] = [{"type": "texture2D", "name": "tex", "set": 0, "binding": 0}]
+        with self.assertRaises(ShaderError):
+            reflect(req, raw_diff, cross)
+        # Same (set, binding) same kind
+        raw_same = _valid_raw_reflect("vertex")
+        raw_same["ubos"].append({"type": "_10", "name": "u2", "block_size": 16, "set": 0, "binding": 0})
+        with self.assertRaises(ShaderError):
+            reflect(req, raw_same, cross)
+        # Out-of-range stageInterface output location & duplicate output location
+        for bad_outputs in (
+            [{"type": "vec4", "location": 16}],
+            [{"type": "vec4", "location": -1}],
+            [{"type": "vec4", "location": 0}, {"type": "vec2", "location": 0}],
+        ):
+            raw_out = {**_valid_raw_reflect("vertex"), "outputs": bad_outputs}
+            with self.subTest(bad_outputs=bad_outputs):
+                with self.assertRaises(ShaderError):
+                    reflect(req, raw_out, cross)
+
+    def test_reflect_struct_member_size_offset_overflow_and_bounds(self):
+        req = self._req("vertex")
+        cases = [
+            ("ubo_zero_block", 0, 0, 16),
+            ("ubo_u32_overflow_block", 0x100000000, 0, 16),
+            ("member_exceeds_block", 16, 8, 16),
+            ("member_offset_size_u32_overflow", 0xFFFFFFFF, 0xFFFFFFF0, 32),
+            ("negative_offset", 32, -4, 16),
+        ]
+        for label, block_size, offset, size in cases:
+            raw = _valid_raw_reflect("vertex")
+            raw["ubos"][0]["block_size"] = block_size
+            raw["types"]["_10"]["members"][0]["offset"] = offset
+            with self.subTest(label=label):
+                with self.assertRaises(ShaderError):
+                    reflect(req, raw, _FakeCrossForReflect({"_10": [size]}))
+
+    def test_reflect_deterministic_ordering(self):
+        cross = _FakeCrossForReflect({"_10": [16], "_20": [16], "_30": [16]})
+        req = self._req("vertex")
+        raw_a = {
+            "entryPoints": [{"name": "main", "mode": "vert"}],
+            "types": {
+                "_10": {"name": "A", "members": [{"name": "a", "type": "vec4", "offset": 0}]},
+                "_20": {"name": "P0", "members": [{"name": "x", "type": "vec4", "offset": 0}]},
+                "_30": {"name": "P1", "members": [{"name": "y", "type": "vec4", "offset": 16}]},
+            },
+            "ubos": [
+                {"type": "_10", "name": "u1", "block_size": 16, "set": 1, "binding": 2},
+                {"type": "_10", "name": "u0", "block_size": 16, "set": 0, "binding": 0},
+            ],
+            "push_constants": [
+                {"name": "pcB", "type": "_30"},
+                {"name": "pcA", "type": "_20"},
+            ],
+            "inputs": [
+                {"type": "vec2", "location": 2},
+                {"type": "vec4", "location": 0},
+            ],
+            "outputs": [
+                {"type": "vec2", "location": 3},
+                {"type": "vec4", "location": 1},
+            ],
+        }
+        raw_b = {
+            **raw_a,
+            "ubos": list(reversed(raw_a["ubos"])),
+            "push_constants": list(reversed(raw_a["push_constants"])),
+            "inputs": list(reversed(raw_a["inputs"])),
+            "outputs": list(reversed(raw_a["outputs"])),
+        }
+        res_a = reflect(req, raw_a, cross)
+        res_b = reflect(req, raw_b, cross)
+        self.assertEqual(res_a, res_b)
+        self.assertEqual(res_a["layoutSha256"], res_b["layoutSha256"])
+
+    def test_attributes_rejects_malformed_and_bool_locations(self):
+        from nova_shader.reflection import attributes
+
+        bad_inputs = [
+            None,
+            "not-a-list",
+            ["not-a-dict"],
+            [{"location": 0}],  # missing type
+            [{"location": 0, "type": ["vec4"]}],  # unhashable type
+            [{"location": True, "type": "vec4"}],
+            [{"location": False, "type": "vec4"}],
+            [{"location": 1.5, "type": "vec4"}],
+            [{"location": "0", "type": "vec4"}],
+            [{"location": -1, "type": "vec4"}],
+            [{"location": 16, "type": "vec4"}],
+        ]
+        for idx, bad in enumerate(bad_inputs):
+            with self.subTest(idx=idx, bad=bad):
+                with self.assertRaises(ShaderError):
+                    attributes(bad, "synthetic.vert")
+
+    def test_flatten_v2_members_overflow_overlap_duplicates_and_bad_types(self):
+        from nova_shader.reflection import _flatten_v2_members
+
+        cases = [
+            ("non_list", "bad"),
+            ("non_dict_member", ["bad"]),
+            ("missing_offset", [{"name": "a", "type": "vec4", "size": 16}]),
+            ("unhashable_type", [{"name": "a", "type": ["vec4"], "offset": 0, "size": 16}]),
+            ("bool_offset", [{"name": "a", "type": "vec4", "offset": False, "size": 16}]),
+            ("bool_size", [{"name": "a", "type": "vec4", "offset": 0, "size": True}]),
+            ("str_row_major", [{"name": "m", "type": "mat4", "offset": 0, "size": 64, "matrixStride": 16, "rowMajor": "false"}]),
+            ("zero_size", [{"name": "a", "type": "vec4", "offset": 0, "size": 0}]),
+            ("undersized_vec4", [{"name": "a", "type": "vec4", "offset": 0, "size": 8}]),
+            ("u32_offset_size_overflow", [{"name": "a", "type": "vec4", "offset": 0xFFFFFFF8, "size": 16}]),
+            ("prim_array_count_overflow", [{"name": "a", "type": "vec4", "offset": 0, "size": 16,
+                                            "array": [0x10000, 0x10000], "arrayStride": 16}]),
+            ("struct_array_offset_overflow", [{"name": "s", "type": "S", "offset": 0xFFFFFFF0, "size": 32,
+                                               "array": [2], "arrayStride": 32,
+                                               "members": [{"name": "x", "type": "vec4", "offset": 0, "size": 16}]}]),
+            ("small_array_stride", [{"name": "a", "type": "vec4", "offset": 0, "size": 32,
+                                     "array": [2], "arrayStride": 8}]),
+            ("small_matrix_stride", [{"name": "m", "type": "mat4", "offset": 0, "size": 64,
+                                      "matrixStride": 8, "rowMajor": False}]),
+            ("duplicate_names", [
+                {"name": "x", "type": "vec4", "offset": 0, "size": 16},
+                {"name": "x", "type": "vec4", "offset": 16, "size": 16},
+            ]),
+            ("overlapping_members", [
+                {"name": "a", "type": "vec4", "offset": 0, "size": 16},
+                {"name": "b", "type": "vec4", "offset": 8, "size": 16},
+            ]),
+            ("non_list_nested", [{"name": "s", "type": "S", "offset": 0, "size": 16, "members": True}]),
+        ]
+        for label, members_list in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(ShaderError):
+                    _flatten_v2_members(members_list, source="synthetic.slang")
+
+    def test_reflect_to_v2_and_unified_slot_collisions_bounds_and_malformed(self):
+        from nova_shader.reflection import reflect_to_v2
+
+        # 1. reflect_to_v2 duplicate (group, binding) same & different kind
+        dup_diff = _valid_legacy_reflect("fragment")
+        dup_diff["groups"][0]["entries"].append(
+            {"binding": 0, "name": "tex", "type": "SampledTexture", "count": 1, "visibility": 2}
+        )
+        with self.assertRaises(ShaderError):
+            reflect_to_v2(dup_diff, target="android", backend_type="Vulkan")
+
+        # 2. reflect_to_v2 out-of-range group & binding
+        oob_grp = _valid_legacy_reflect("fragment")
+        oob_grp["groups"].append({"group": 4, "entries": [
+            {"binding": 0, "name": "tex", "type": "SampledTexture", "count": 1, "visibility": 2}
+        ]})
+        with self.assertRaises(ShaderError):
+            reflect_to_v2(oob_grp, target="android", backend_type="Vulkan")
+
+        oob_bnd = _valid_legacy_reflect("fragment")
+        oob_bnd["groups"][1]["entries"].append(
+            {"binding": 16, "name": "tex", "type": "SampledTexture", "count": 1, "visibility": 2}
+        )
+        with self.assertRaises(ShaderError):
+            reflect_to_v2(oob_bnd, target="android", backend_type="Vulkan")
+
+        # 3. bool-as-int in count/group/binding/location & UBO member exceeding blockSize & missing ESSL remap
+        for fn in (reflect_to_v2, reflect_to_unified):
+            # count=True silently bypassed `!= 1`
+            bool_cnt = _valid_legacy_reflect("vertex")
+            bool_cnt["groups"][0]["entries"][0]["count"] = True
+            with self.subTest(fn=fn.__name__, case="bool_count"):
+                with self.assertRaises(ShaderError):
+                    fn(bool_cnt, target="android", backend_type="Vulkan")
+
+            # group=True
+            bool_grp = _valid_legacy_reflect("vertex")
+            bool_grp["groups"][0]["group"] = True
+            with self.subTest(fn=fn.__name__, case="bool_group"):
+                with self.assertRaises(ShaderError):
+                    fn(bool_grp, target="android", backend_type="Vulkan")
+
+            # vertex input location=16 / duplicate / bool
+            for bad_attrs in (
+                [{"location": 16, "type": "vec4"}],
+                [{"location": True, "type": "vec4"}],
+                [{"location": 0, "type": "vec4"}, {"location": 0, "type": "vec2"}],
+            ):
+                bad_vs = _valid_legacy_reflect("vertex")
+                bad_vs["vertexLayout"]["attributes"] = bad_attrs
+                with self.subTest(fn=fn.__name__, case=f"attrs_{bad_attrs}"):
+                    with self.assertRaises(ShaderError):
+                        fn(bad_vs, target="android", backend_type="Vulkan")
+
+            # UBO member exceeds blockSize
+            oob_ubo = _valid_legacy_reflect("vertex")
+            oob_ubo["groups"][0]["entries"][0]["blockSize"] = 8
+            with self.subTest(fn=fn.__name__, case="member_exceeds_blockSize"):
+                with self.assertRaises(ShaderError):
+                    fn(oob_ubo, target="android", backend_type="Vulkan")
+
+            # Missing ESSL uniformBlock remap entry must raise ShaderError, not KeyError
+            no_remap = _valid_legacy_reflect("vertex")
+            no_remap["backendBindingRemap"] = {"uniformBlocks": [], "combinedSamplers": []}
+            with self.subTest(fn=fn.__name__, case="missing_essl_block_remap"):
+                with self.assertRaises(ShaderError):
+                    fn(no_remap, target="web", backend_type="WebGL2")
+
+            # Dangling or conflicting combined sampler pairs
+            dangling_pair = _valid_legacy_reflect("fragment")
+            dangling_pair["combinedSamplerPairs"] = [{"image": [2, 0], "sampler": [2, 1]}]
+            with self.subTest(fn=fn.__name__, case="dangling_pair"):
+                with self.assertRaises(ShaderError):
+                    fn(dangling_pair, target="android", backend_type="Vulkan")
+
+            conflict_pair = _valid_legacy_reflect("fragment")
+            conflict_pair["groups"][2]["entries"] = [
+                {"binding": 0, "name": "tex", "type": "SampledTexture", "count": 1, "visibility": 2},
+                {"binding": 1, "name": "smp", "type": "Sampler", "count": 1, "visibility": 2},
+            ]
+            conflict_pair["backendBindingRemap"]["combinedSamplers"] = [
+                {"image": [2, 0], "sampler": [2, 1], "uniform": "uA"},
+                {"image": [2, 0], "sampler": [2, 1], "uniform": "uB"},
+            ]
+            with self.subTest(fn=fn.__name__, case="conflicting_pair_name"):
+                with self.assertRaises(ShaderError):
+                    fn(conflict_pair, target="web", backend_type="WebGL2")
+
+            # Malformed top-level
+            for bad_top in (None, {}, {"stage": "vertex", "groups": "bad"}):
+                with self.subTest(fn=fn.__name__, case=f"bad_top_{type(bad_top).__name__}"):
+                    with self.assertRaises(ShaderError):
+                        fn(bad_top, target="android", backend_type="Vulkan")
+
+    def test_cross_stage_collisions_and_varying_interface_validation(self):
+        from nova_shader.reflection import summarize_program_resources, validate_stage_varying_interface
+
+        # Malformed stageInterface / bool / OOB / duplicate varying locations
+        bad_pairs = [
+            (None, {}),
+            ({"stageInterface": "bad"}, {"stageInterface": {"inputs": [], "outputs": []}}),
+            ({"stageInterface": {"outputs": [{"location": True, "type": "vec4"}]}},
+             {"stageInterface": {"inputs": [{"location": 1, "type": "vec4"}]}}),
+            ({"stageInterface": {"outputs": [{"location": 16, "type": "vec4"}]}},
+             {"stageInterface": {"inputs": [{"location": 16, "type": "vec4"}]}}),
+            ({"stageInterface": {"outputs": [{"location": 0, "type": "vec4"}, {"location": 0, "type": "vec2"}]}},
+             {"stageInterface": {"inputs": [{"location": 0, "type": "vec2"}]}}),
+        ]
+        for idx, (vs_r, fs_r) in enumerate(bad_pairs):
+            with self.subTest(idx=idx):
+                with self.assertRaises(ShaderError):
+                    validate_stage_varying_interface(vs_r, fs_r)
+
+        # Cross-stage binding slot collision (VS has UniformBuffer at (0,0), FS has SampledTexture at (0,0))
+        vs_leg = _valid_legacy_reflect("vertex")
+        vs_leg["stageInterface"] = {"inputs": [], "outputs": [{"location": 0, "type": "vec4"}]}
+        fs_compat = _valid_legacy_reflect("fragment")
+        fs_compat["stageInterface"] = {"inputs": [{"location": 0, "type": "vec4"}], "outputs": []}
+        validate_stage_varying_interface(vs_leg, fs_compat)  # compatible shared UBO allowed
+
+        fs_collide = _valid_legacy_reflect("fragment")
+        fs_collide["stageInterface"] = {"inputs": [{"location": 0, "type": "vec4"}], "outputs": []}
+        fs_collide["groups"][0]["entries"] = [
+            {"binding": 0, "name": "tex", "type": "SampledTexture", "count": 1, "visibility": 2},
+        ]
+        with self.assertRaises(ShaderError):
+            validate_stage_varying_interface(vs_leg, fs_collide)
+
+        # summarize_program_resources rejects cross-stage slot collision (different kind at (0,0))
+        vs_v2 = {
+            "layout": {"inputs": [], "resources": [[0, 0, "buffer", 16, []]]},
+            "blocks": [[0, 0, "U", False]], "pairs": [], "metalBindings": [],
+        }
+        fs_v2_collide = {
+            "layout": {"inputs": [], "resources": [[0, 0, "texture", 0, []]]},
+            "blocks": [], "pairs": [], "metalBindings": [],
+        }
+        with self.assertRaises(ShaderError):
+            summarize_program_resources(vs_v2, fs_v2_collide)
+
+    def test_cross_ctypes_error_decode_and_context_lifecycle(self):
+        import ctypes as ct
+
+        mock_lib = _make_mock_cdll()
+        req = self._req("vertex")
+        valid_spv = b"\x03\x02\x23\x07" + b"\x00" * 16
+
+        with patch("nova_shader.cross.ct.CDLL", return_value=mock_lib):
+            # 1. Non-UTF-8 error string from spvc_context_get_last_error_string -> ShaderError, not UnicodeDecodeError
+            mock_lib.last_error = b"invalid \xff\xfe token"
+            with Cross("fake.dll", valid_spv, req) as cross:
+                with self.assertRaises(ShaderError) as err:
+                    cross.check(-1)
+                self.assertEqual(err.exception.code, "cross")
+                self.assertIn("\ufffd", str(err.exception))
+
+            # 2. Non-UTF-8 output from spvc_compiler_compile -> ShaderError, not UnicodeDecodeError
+            mock_lib.compile_bytes = b"#version 300 es\n// \xff\xfe\nvoid main(){}\n"
+            with Cross("fake.dll", valid_spv, req) as cross:
+                with self.assertRaises(ShaderError) as err:
+                    cross.emit(cross.compiler(), False)
+                self.assertEqual(err.exception.code, "cross")
+
+            # 3. Context create failure (ctx remains NULL) must NOT call spvc_context_destroy
+            mock_lib.destroy_calls.clear()
+            mock_lib.create_status = -1
+            mock_lib.create_handle = None
+            cross_fail = Cross("fake.dll", valid_spv, req)
+            with self.assertRaises(ShaderError):
+                cross_fail.__enter__()
+            cross_fail.__exit__(None, None, None)
+            self.assertEqual(mock_lib.destroy_calls, [])
+
+            # 4. Context create returning 0 with NULL handle must fail closed
+            mock_lib.create_status = 0
+            mock_lib.create_handle = None
+            with self.assertRaises(ShaderError):
+                with Cross("fake.dll", valid_spv, req):
+                    pass
+
+            # 5. Double __exit__ destroys context at most once
+            mock_lib.destroy_calls.clear()
+            mock_lib.create_status = 0
+            mock_lib.create_handle = 0x5678
+            c_once = Cross("fake.dll", valid_spv, req)
+            c_once.__enter__()
+            c_once.__exit__(None, None, None)
+            c_once.__exit__(None, None, None)
+            self.assertEqual(mock_lib.destroy_calls, [0x5678])
+
+    def test_cross_ctypes_count_bounds_null_pointers_and_null_names(self):
+        import ctypes as ct
+        from nova_shader.cross import Resource, UBO
+
+        mock_lib = _make_mock_cdll()
+        req = self._req("vertex")
+        valid_spv = b"\x03\x02\x23\x07" + b"\x00" * 16
+
+        with patch("nova_shader.cross.ct.CDLL", return_value=mock_lib):
+            with Cross("fake.dll", valid_spv, req) as cross:
+                comp = cross.compiler()
+
+                # 1. Excessive resource count -> ShaderError without OOM
+                mock_lib.res_list = None
+                mock_lib.res_count = 100000
+                with self.assertRaises(ShaderError):
+                    cross.resources(ct.c_void_p(0x50), UBO)
+
+                # 2. NULL resource pointer with non-zero count -> ShaderError, not ValueError
+                mock_lib.res_list = None
+                mock_lib.res_count = 2
+                with self.assertRaises(ShaderError):
+                    cross.resources(ct.c_void_p(0x50), UBO)
+
+                # 3. Zero count with NULL pointer -> []
+                mock_lib.res_list = None
+                mock_lib.res_count = 0
+                self.assertEqual(cross.resources(ct.c_void_p(0x50), UBO), [])
+
+                # 4. Excessive combined pair count & NULL pairs with non-zero count -> ShaderError
+                mock_lib.pair_list = None
+                mock_lib.pair_count = 100000
+                with self.assertRaises(ShaderError):
+                    cross.combined_pairs(comp)
+                mock_lib.pair_count = 1
+                with self.assertRaises(ShaderError):
+                    cross.combined_pairs(comp)
+
+                # 5. NULL Resource.name normalized to b"" without mutating C buffer
+                c_arr = (Resource * 1)(Resource(1, 2, 3, None))
+                mock_lib.res_list = c_arr
+                mock_lib.res_count = 1
+                items = cross.resources(ct.c_void_p(0x50), UBO)
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0].name, b"")
+                self.assertIsNone(c_arr[0].name)
+
+                # 6. sizes() validates type_key and length
+                for bad_key, bad_len in (
+                    ("_notanint", 1),
+                    ("-1", 1),
+                    ("_4294967296", 1),
+                    (123, 1),
+                    ("_10", -1),
+                    ("_10", True),
+                    ("_10", 100000),
+                ):
+                    with self.subTest(bad_key=bad_key, bad_len=bad_len):
+                        with self.assertRaises(ShaderError):
+                            list(cross.sizes(comp, bad_key, bad_len))
+
+
 if __name__ == "__main__":
     unittest.main()

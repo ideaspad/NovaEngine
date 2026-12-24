@@ -1,8 +1,28 @@
 """Fixed cross-frontend acceptance catalog. No fallback on frontend failure."""
-from .request import Request
+from .request import ROOT, Normalized, Request, ShaderError, normalize
 
 BASE = "tools/shader_compiler/fixtures/"
 FAMILIES = ("sprite", "sdf_text", "rmlui")
+
+
+def validate_catalog(requests, *, root=ROOT) -> list[Normalized]:
+    """Validate and normalize a catalog of Requests, rejecting empty lists, bad types, or duplicate variants."""
+    if isinstance(requests, (str, bytes)) or not isinstance(requests, (list, tuple)):
+        raise ShaderError("catalog", "catalog must be a list or tuple of Request entries")
+    if not requests:
+        raise ShaderError("catalog", "catalog must be non-empty")
+    normalized: list[Normalized] = []
+    seen: set[tuple[str, str]] = set()
+    for idx, item in enumerate(requests):
+        if not isinstance(item, Request):
+            raise ShaderError("catalog", f"catalog[{idx}] must be a Request instance")
+        norm = normalize(item, root=root)
+        key = (norm.shader_id, norm.variant)
+        if key in seen:
+            raise ShaderError("duplicate", f"duplicate catalog variant {key!r}", norm.source)
+        seen.add(key)
+        normalized.append(norm)
+    return normalized
 
 
 def catalog():

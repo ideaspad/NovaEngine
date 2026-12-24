@@ -33,7 +33,23 @@ from .request import (
 )
 
 MAX_PREWARM_BYTES = 4 * 1024 * 1024
+MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 MAX_TABLE_ENTRIES = 4096
+MAX_USES = MAX_TABLE_ENTRIES * 4
+MAX_ENTRY_POINT_BYTES = 127
+MAX_STAGE_INPUTS = 16
+MAX_STAGE_RESOURCES = 64
+MAX_STAGE_BLOCKS = 64
+MAX_STAGE_PAIRS = 64
+MAX_STAGE_METAL_BINDINGS = 64
+MAX_UBO_MEMBERS = 256
+MAX_REQUEST_DEFINES = 256
+MAX_REQUEST_DEPENDENCIES = 256
+MAX_REQUEST_TOOLS = 32
+MAX_REQUEST_OPTIONS = 64
+MAX_REQUEST_OPTION_ARGS = 128
+MAX_VERTEX_BUFFERS = 8
+MAX_VERTEX_ATTRIBUTES = 16
 VALID_TIERS = ("bootstrap", "scene", "optional")
 VALID_SOURCES = ("builtin", "project")
 VALID_ORIENTATIONS = ("Direct", "OffscreenFbo")
@@ -177,6 +193,65 @@ def _utf8_key(s: str) -> bytes:
     return s.encode("utf-8")
 
 
+def _canonical_wire(obj: Any, field: str, code: str = "shader_schema") -> bytes:
+    try:
+        return canonical_v2(obj)
+    except (TypeError, ValueError) as exc:
+        raise PackageError(code, f"{field} is not valid canonical JSON: {exc}", field=field) from exc
+
+
+def _validate_stage_bundle_path(
+    bundle_path: Any,
+    *,
+    target: str,
+    backend_type: str,
+    field: str = "bundlePath",
+    key: str = "",
+) -> str:
+    bpath = validate_rel_path(bundle_path, field, error_code="shader_artifact")
+    expected_prefix = f"shaders/{target}/{backend_type}/"
+    if not bpath.startswith(expected_prefix):
+        raise PackageError(
+            "shader_target",
+            f"bundlePath {bpath!r} must reside under {expected_prefix!r} with .nvsh suffix",
+            field=field,
+            path=bpath,
+            key=key,
+        )
+    leaf = bpath[len(expected_prefix):]
+    if "/" in leaf or not leaf.endswith(".nvsh") or len(leaf) <= 5:
+        raise PackageError(
+            "shader_target",
+            f"bundlePath {bpath!r} must be a flat <name>.nvsh file directly under {expected_prefix!r}",
+            field=field,
+            path=bpath,
+            key=key,
+        )
+    return bpath
+
+
+def _validate_use_row(u: Any, idx: int) -> list:
+    if not isinstance(u, (list, tuple)) or len(u) != 7:
+        raise PackageError("shader_schema", f"uses[{idx}] must be a 7-tuple", field=f"uses[{idx}]")
+    src, mat_id, pass_id, scene_id, tier, k, pkey = u
+    if not isinstance(src, str) or src not in VALID_SOURCES:
+        raise PackageError("shader_schema", f"invalid use source {src!r}", field=f"uses[{idx}][0]")
+    validate_utf8_name(mat_id, f"uses[{idx}][1]", error_code="shader_schema")
+    validate_utf8_name(pass_id, f"uses[{idx}][2]", error_code="shader_schema")
+    if src == "project" and mat_id.startswith("Runtime2D."):
+        raise PackageError("shader_schema", "project use cannot use Runtime2D. prefix", field=f"uses[{idx}][1]")
+    if not isinstance(tier, str) or tier not in VALID_TIERS:
+        raise PackageError("shader_schema", f"invalid tier {tier!r}", field=f"uses[{idx}][4]")
+    validate_utf8_name(scene_id, f"uses[{idx}][3]", allow_empty=(tier != "scene"), error_code="shader_schema")
+    if tier != "scene" and scene_id != "":
+        raise PackageError("shader_schema", "non-scene use must have empty sceneId", field=f"uses[{idx}][3]")
+    validate_u32(k, f"uses[{idx}][5]", error_code="shader_schema")
+    if k not in VALID_SLOT_COUNTS:
+        raise PackageError("shader_schema", f"invalid slot count k={k}", field=f"uses[{idx}][5]")
+    validate_hex64(pkey, f"uses[{idx}][6]", error_code="shader_coverage")
+    return [src, mat_id, pass_id, scene_id, tier, k, pkey]
+
+
 def _check_strictly_sorted(items: list, key_fn, field: str, code: str = "shader_schema") -> None:
     prev = None
     for idx, item in enumerate(items):
@@ -293,6 +368,8 @@ def validate_pass_spec(spec: dict[str, Any], *, source: str) -> dict[str, Any]:
 
 
 def validate_pass_specs_list(specs: list[dict[str, Any]], *, source: str) -> list[dict[str, Any]]:
+    if source not in VALID_SOURCES:
+        raise PackageError("shader_schema", f"invalid pass source {source!r}", field="source")
     if not isinstance(specs, list):
         raise PackageError("shader_schema", "shaderPasses must be an array", field="shaderPasses")
     seen_ids: set[tuple[str, str]] = set()
@@ -327,6 +404,8 @@ def validate_stage_request(req: Any, *, field: str = "request") -> dict[str, Any
     deps = req["dependencies"]
     if not isinstance(deps, list):
         raise PackageError("shader_schema", f"{field}.dependencies must be an array", field=f"{field}.dependencies")
+    if len(deps) > MAX_REQUEST_DEPENDENCIES:
+        raise PackageError("shader_schema", f"{field}.dependencies exceeds {MAX_REQUEST_DEPENDENCIES} entries", field=f"{field}.dependencies")
     for idx, dep in enumerate(deps):
         if not isinstance(dep, list) or len(dep) != 2:
             raise PackageError("shader_schema", f"{field}.dependencies[{idx}] must be [path, sha256]", field=f"{field}.dependencies[{idx}]")
@@ -339,6 +418,8 @@ def validate_stage_request(req: Any, *, field: str = "request") -> dict[str, Any
     defines = req["defines"]
     if not isinstance(defines, list):
         raise PackageError("shader_schema", f"{field}.defines must be an array", field=f"{field}.defines")
+    if len(defines) > MAX_REQUEST_DEFINES:
+        raise PackageError("shader_schema", f"{field}.defines exceeds {MAX_REQUEST_DEFINES} entries", field=f"{field}.defines")
     for idx, d in enumerate(defines):
         if not isinstance(d, list) or len(d) != 2:
             raise PackageError("shader_schema", f"{field}.defines[{idx}] must be [name, value]", field=f"{field}.defines[{idx}]")
@@ -349,6 +430,8 @@ def validate_stage_request(req: Any, *, field: str = "request") -> dict[str, Any
     tools = req["tools"]
     if not isinstance(tools, list) or not tools:
         raise PackageError("shader_schema", f"{field}.tools must be a non-empty array", field=f"{field}.tools")
+    if len(tools) > MAX_REQUEST_TOOLS:
+        raise PackageError("shader_schema", f"{field}.tools exceeds {MAX_REQUEST_TOOLS} entries", field=f"{field}.tools")
     tool_names: set[str] = set()
     for idx, t in enumerate(tools):
         if not isinstance(t, list) or len(t) != 3:
@@ -362,9 +445,13 @@ def validate_stage_request(req: Any, *, field: str = "request") -> dict[str, Any
     options = req["options"]
     if not isinstance(options, list):
         raise PackageError("shader_schema", f"{field}.options must be an array", field=f"{field}.options")
+    if len(options) > MAX_REQUEST_OPTIONS:
+        raise PackageError("shader_schema", f"{field}.options exceeds {MAX_REQUEST_OPTIONS} entries", field=f"{field}.options")
     for idx, o in enumerate(options):
         if not isinstance(o, list) or len(o) != 2 or not isinstance(o[1], list):
             raise PackageError("shader_schema", f"{field}.options[{idx}] must be [toolName, args[]]", field=f"{field}.options[{idx}]")
+        if len(o[1]) > MAX_REQUEST_OPTION_ARGS:
+            raise PackageError("shader_schema", f"{field}.options[{idx}][1] exceeds {MAX_REQUEST_OPTION_ARGS} args", field=f"{field}.options[{idx}][1]")
         tname = validate_utf8_name(o[0], f"{field}.options[{idx}][0]", error_code="shader_schema")
         if tname not in tool_names:
             raise PackageError("shader_schema", f"{field}.options[{idx}] references undeclared tool {tname!r}", field=f"{field}.options[{idx}]")
@@ -383,6 +470,8 @@ def validate_reflection_v2(
 ) -> dict[str, Any]:
     """Validate SHADER_PACKAGE.md §3 reflection object."""
     spec = resolve_target_spec(target, backend_type)
+    if not isinstance(stage, str) or stage not in ("vertex", "fragment"):
+        raise PackageError("shader_stage", f"invalid stage {stage!r}", field=field)
     _check_exact_keys(refl, _REFLECTION_KEYS, field, code="shader_schema")
     layout = _check_exact_keys(refl["layout"], _LAYOUT_KEYS, f"{field}.layout", code="shader_schema")
 
@@ -390,13 +479,15 @@ def validate_reflection_v2(
     inputs = layout["inputs"]
     if not isinstance(inputs, list):
         raise PackageError("shader_schema", f"{field}.layout.inputs must be an array", field=f"{field}.layout.inputs")
+    if len(inputs) > MAX_STAGE_INPUTS:
+        raise PackageError("shader_schema", f"{field}.layout.inputs exceeds {MAX_STAGE_INPUTS} entries", field=f"{field}.layout.inputs")
     if stage == "fragment" and len(inputs) != 0:
         raise PackageError("shader_stage", "fragment reflection.layout.inputs must be empty", field=f"{field}.layout.inputs")
     for idx, inp in enumerate(inputs):
         if not isinstance(inp, list) or len(inp) != 3:
             raise PackageError("shader_schema", f"invalid input tuple at {field}.layout.inputs[{idx}]", field=f"{field}.layout.inputs[{idx}]")
         loc = validate_u32(inp[0], f"{field}.layout.inputs[{idx}][0]", error_code="shader_schema")
-        scalar = inp[1]
+        scalar = validate_utf8_name(inp[1], f"{field}.layout.inputs[{idx}][1]", error_code="shader_schema")
         comps = validate_u32(inp[2], f"{field}.layout.inputs[{idx}][2]", error_code="shader_schema")
         if loc > 15 or scalar not in VALID_SCALARS_INPUT or not (1 <= comps <= 4):
             raise PackageError("shader_stage", f"invalid input spec {inp!r}", field=f"{field}.layout.inputs[{idx}]")
@@ -406,13 +497,15 @@ def validate_reflection_v2(
     resources = layout["resources"]
     if not isinstance(resources, list):
         raise PackageError("shader_schema", f"{field}.layout.resources must be an array", field=f"{field}.layout.resources")
+    if len(resources) > MAX_STAGE_RESOURCES:
+        raise PackageError("shader_schema", f"{field}.layout.resources exceeds {MAX_STAGE_RESOURCES} entries", field=f"{field}.layout.resources")
     res_by_slot: dict[tuple[int, int], tuple[str, int, list]] = {}
     for idx, res in enumerate(resources):
         if not isinstance(res, list) or len(res) != 5:
             raise PackageError("shader_schema", f"invalid resource tuple at {field}.layout.resources[{idx}]", field=f"{field}.layout.resources[{idx}]")
         grp = validate_u32(res[0], f"{field}.layout.resources[{idx}][0]", error_code="shader_schema")
         bnd = validate_u32(res[1], f"{field}.layout.resources[{idx}][1]", error_code="shader_schema")
-        kind = res[2]
+        kind = validate_utf8_name(res[2], f"{field}.layout.resources[{idx}][2]", error_code="shader_schema")
         byte_size = validate_u32(res[3], f"{field}.layout.resources[{idx}][3]", error_code="shader_schema")
         members = res[4]
         if grp > 3 or bnd > 15:
@@ -435,6 +528,8 @@ def validate_reflection_v2(
     blocks = refl["blocks"]
     if not isinstance(blocks, list):
         raise PackageError("shader_schema", f"{field}.blocks must be an array", field=f"{field}.blocks")
+    if len(blocks) > MAX_STAGE_BLOCKS:
+        raise PackageError("shader_schema", f"{field}.blocks exceeds {MAX_STAGE_BLOCKS} entries", field=f"{field}.blocks")
     for idx, blk in enumerate(blocks):
         if not isinstance(blk, list) or len(blk) != 4:
             raise PackageError("shader_schema", f"invalid block entry at {field}.blocks[{idx}]", field=f"{field}.blocks[{idx}]")
@@ -453,6 +548,8 @@ def validate_reflection_v2(
     pairs = refl["pairs"]
     if not isinstance(pairs, list):
         raise PackageError("shader_schema", f"{field}.pairs must be an array", field=f"{field}.pairs")
+    if len(pairs) > MAX_STAGE_PAIRS:
+        raise PackageError("shader_schema", f"{field}.pairs exceeds {MAX_STAGE_PAIRS} entries", field=f"{field}.pairs")
     for idx, pair in enumerate(pairs):
         if not isinstance(pair, list) or len(pair) != 6:
             raise PackageError("shader_schema", f"invalid pair entry at {field}.pairs[{idx}]", field=f"{field}.pairs[{idx}]")
@@ -474,6 +571,8 @@ def validate_reflection_v2(
     metal = refl["metalBindings"]
     if not isinstance(metal, list):
         raise PackageError("shader_schema", f"{field}.metalBindings must be an array", field=f"{field}.metalBindings")
+    if len(metal) > MAX_STAGE_METAL_BINDINGS:
+        raise PackageError("shader_schema", f"{field}.metalBindings exceeds {MAX_STAGE_METAL_BINDINGS} entries", field=f"{field}.metalBindings")
     if spec.nvsh_backend != "Metal":
         if metal:
             raise PackageError("shader_stage", "non-Metal reflection must have empty metalBindings", field=f"{field}.metalBindings")
@@ -484,7 +583,7 @@ def validate_reflection_v2(
             grp = validate_u32(mb[0], f"{field}.metalBindings[{idx}][0]", error_code="shader_schema")
             bnd = validate_u32(mb[1], f"{field}.metalBindings[{idx}][1]", error_code="shader_schema")
             elem = validate_u32(mb[2], f"{field}.metalBindings[{idx}][2]", error_code="shader_schema")
-            kind = mb[3]
+            kind = validate_utf8_name(mb[3], f"{field}.metalBindings[{idx}][3]", error_code="shader_schema")
             validate_u32(mb[4], f"{field}.metalBindings[{idx}][4]", error_code="shader_schema")
             if elem != 0 or res_by_slot.get((grp, bnd), (None,))[0] != kind:
                 raise PackageError("shader_stage", f"invalid metalBinding {mb!r}", field=f"{field}.metalBindings[{idx}]")
@@ -496,6 +595,8 @@ def validate_reflection_v2(
 
 
 def _validate_ubo_members(members: list, block_size: int, field: str) -> None:
+    if len(members) > MAX_UBO_MEMBERS:
+        raise PackageError("shader_schema", f"UBO member list {field} exceeds {MAX_UBO_MEMBERS} entries", field=field)
     seen_names: set[str] = set()
     prev_end = 0
     prev_off = -1
@@ -520,6 +621,12 @@ def _validate_ubo_members(members: list, block_size: int, field: str) -> None:
             raise PackageError("shader_stage", f"invalid UBO member type {m[:4]!r}", field=f"{field}[{idx}]")
         if count < 1 or size == 0:
             raise PackageError("shader_stage", f"invalid UBO member count/size for {name!r}", field=f"{field}[{idx}]")
+        if (offset % 4) != 0 or (size % 4) != 0 or (arr_stride % 4) != 0 or (mat_stride % 4) != 0:
+            raise PackageError(
+                "shader_stage",
+                f"UBO member {name!r} offset/size/stride must be 4-byte aligned",
+                field=f"{field}[{idx}]",
+            )
         if count == 1 and arr_stride != 0:
             raise PackageError("shader_stage", f"non-array member {name!r} must have arrayStride=0", field=f"{field}[{idx}]")
         if cols == 1 and (mat_stride != 0 or row_major):
@@ -579,15 +686,23 @@ def build_stage_record(
 ) -> dict[str, Any]:
     """Construct and validate a SHADER_PACKAGE.md §2 stage record."""
     spec = resolve_target_spec(target, backend_type)
-    if stage not in ("vertex", "fragment"):
+    if not isinstance(stage, str) or stage not in ("vertex", "fragment"):
         raise PackageError("shader_stage", f"invalid stage {stage!r}")
-    if output_orientation not in VALID_ORIENTATIONS:
+    if not isinstance(output_orientation, str) or output_orientation not in VALID_ORIENTATIONS:
         raise PackageError("shader_target", f"invalid outputOrientation {output_orientation!r}")
     if stage == "fragment" and output_orientation != "Direct":
         raise PackageError("shader_stage", "fragment stage outputOrientation must be 'Direct'")
+    validate_utf8_name(entry_point, "entryPoint", error_code="shader_stage")
+    if len(entry_point.encode("utf-8")) > MAX_ENTRY_POINT_BYTES:
+        raise PackageError("shader_stage", f"entryPoint exceeds {MAX_ENTRY_POINT_BYTES} UTF-8 bytes: {entry_point!r}")
     if spec.is_essl and entry_point != "main":
         raise PackageError("shader_stage", f"ESSL entryPoint must be 'main', got {entry_point!r}")
-    validate_rel_path(bundle_path, "bundlePath", error_code="shader_artifact")
+    if not isinstance(payload, (bytes, bytearray)):
+        raise PackageError("shader_stage", "payload must be bytes")
+    payload = bytes(payload)
+    if not (1 <= len(payload) <= MAX_BUNDLE_BYTES):
+        raise PackageError("shader_stage", f"payload size {len(payload)} invalid (must be 1..{MAX_BUNDLE_BYTES})")
+    _validate_stage_bundle_path(bundle_path, target=target, backend_type=backend_type, field="bundlePath")
     validate_stage_request(request)
     validate_reflection_v2(reflection, stage=stage, target=target, backend_type=backend_type)
 
@@ -638,14 +753,15 @@ def merge_program_reflection(
     inputs = list(vs_refl["layout"]["inputs"])
 
     # 1. Merge logical resources across stages (exact equality required on shared slot).
-    merged_res: dict[tuple[int, int], tuple[list, int]] = {}
+    merged_res: dict[tuple[int, int], tuple[list, bytes, int]] = {}
     for stage_bit, refl in ((1, vs_refl), (2, fs_refl)):
         for res in refl["layout"]["resources"]:
             slot = (res[0], res[1])
             body = res[2:]  # [kind, byteSize, members]
+            body_wire = _canonical_wire(body, f"resource({slot[0]},{slot[1]})", code="shader_program")
             if slot in merged_res:
-                prev_body, prev_vis = merged_res[slot]
-                if prev_body != body:
+                prev_body, prev_wire, prev_vis = merged_res[slot]
+                if prev_wire != body_wire:
                     raise PackageError(
                         "shader_program",
                         f"cross-stage resource conflict at ({slot[0]},{slot[1]})",
@@ -654,12 +770,12 @@ def merge_program_reflection(
                         expected=prev_body,
                         actual=body,
                     )
-                merged_res[slot] = (prev_body, prev_vis | stage_bit)
+                merged_res[slot] = (prev_body, prev_wire, prev_vis | stage_bit)
             else:
-                merged_res[slot] = (body, stage_bit)
+                merged_res[slot] = (body, body_wire, stage_bit)
     material_layout = [
         [slot[0], slot[1], body[0], body[1], body[2], vis]
-        for slot, (body, vis) in sorted(merged_res.items())
+        for slot, (body, _, vis) in sorted(merged_res.items())
     ]
 
     # 2. Merge UBO blocks across stages -> sequential point 0, 1, ...
@@ -707,6 +823,14 @@ def merge_program_reflection(
         [key[0], key[1], key[2], key[3], unit, aliases]
         for unit, (key, aliases) in enumerate(sorted(merged_pairs.items()))
     ]
+    if len(out_pairs) > MAX_STAGE_PAIRS:
+        raise PackageError(
+            "shader_schema",
+            f"merged program mapping.pairs exceeds {MAX_STAGE_PAIRS} entries ({len(out_pairs)})",
+            target=target,
+            backend_type=backend_type,
+            field="mapping.pairs",
+        )
 
     # 4. Metal bindings: prepend stageBit, VS first then FS.
     out_metal = []
@@ -731,8 +855,12 @@ def build_program_record(
     link_options: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Merge a VS and FS stage record into a SHADER_PACKAGE.md §4 program record."""
-    if vs_stage["stage"] != "vertex" or fs_stage["stage"] != "fragment":
+    if not isinstance(vs_stage, dict) or not isinstance(fs_stage, dict):
+        raise PackageError("shader_schema", "program stages must be stage record dicts")
+    if vs_stage.get("stage") != "vertex" or fs_stage.get("stage") != "fragment":
         raise PackageError("shader_program", "program requires one vertex stage and one fragment stage")
+    if not isinstance(link_options, (list, tuple)):
+        raise PackageError("shader_schema", "linkOptions must be a list or tuple", field="linkOptions")
     link_opts = list(link_options)
     if link_opts:
         raise PackageError("shader_program", "v2 first edition requires linkOptions=[]", actual=link_opts)
@@ -773,6 +901,10 @@ def validate_fixed_state(
     attributes = vlayout["attributes"]
     if not isinstance(buffers, list) or not isinstance(attributes, list):
         raise PackageError("shader_schema", "vertexLayout.buffers and attributes must be arrays", field=f"{field}.vertexLayout")
+    if len(buffers) > MAX_VERTEX_BUFFERS:
+        raise PackageError("shader_schema", f"{field}.vertexLayout.buffers exceeds {MAX_VERTEX_BUFFERS} entries", field=f"{field}.vertexLayout.buffers")
+    if len(attributes) > MAX_VERTEX_ATTRIBUTES:
+        raise PackageError("shader_schema", f"{field}.vertexLayout.attributes exceeds {MAX_VERTEX_ATTRIBUTES} entries", field=f"{field}.vertexLayout.attributes")
 
     buf_strides: dict[int, int] = {}
     for idx, buf in enumerate(buffers):
@@ -837,7 +969,16 @@ def validate_fixed_state(
         )
 
     if vs_inputs is not None:
-        expected_locs = {inp[0]: (inp[1], inp[2]) for inp in vs_inputs}
+        if not isinstance(vs_inputs, list):
+            raise PackageError("shader_schema", "vs_inputs must be an array", field=f"{field}.vertexLayout.attributes")
+        expected_locs: dict[int, tuple[str, int]] = {}
+        for idx, inp in enumerate(vs_inputs):
+            if not isinstance(inp, list) or len(inp) != 3:
+                raise PackageError("shader_schema", f"invalid vs_inputs[{idx}]", field=f"vs_inputs[{idx}]")
+            in_loc = validate_u32(inp[0], f"vs_inputs[{idx}][0]", error_code="shader_schema")
+            in_scalar = validate_utf8_name(inp[1], f"vs_inputs[{idx}][1]", error_code="shader_schema")
+            in_comps = validate_u32(inp[2], f"vs_inputs[{idx}][2]", error_code="shader_schema")
+            expected_locs[in_loc] = (in_scalar, in_comps)
         if attr_by_loc != expected_locs:
             raise PackageError(
                 "shader_pipeline",
@@ -968,9 +1109,15 @@ def _derive_indices(
 
         # Check (source, materialId, passId, orientation, attachments, k) uniqueness
         pipe = pipelines_by_key[pkey]
-        prog = programs_by_key[pipe["programKey"]]
-        vs_stage = stages_by_key[prog["vs"]]
-        fs_key = prog["fs"]
+        prog_key = pipe.get("programKey")
+        if prog_key not in programs_by_key:
+            raise PackageError("shader_pipeline", f"pipeline {pkey!r} references unknown programKey {prog_key!r}", key=pkey)
+        prog = programs_by_key[prog_key]
+        vs_key = prog.get("vs")
+        fs_key = prog.get("fs")
+        if vs_key not in stages_by_key or fs_key not in stages_by_key:
+            raise PackageError("shader_program", f"program {prog_key!r} references unknown stage", key=prog_key)
+        vs_stage = stages_by_key[vs_key]
         if fs_key not in slot_counts:
             fs = stages_by_key[fs_key]
             declared = dict(fs["request"]["defines"]).get("NOVA_TEXTURE_SLOTS")
@@ -1051,33 +1198,57 @@ def assemble_prewarm_v2(
     resolve_target_spec(target, backend_type)
     _check_build_id(build_id)
 
-    # Deduplicate stages/programs/pipelines with conflict check
+    for arg_name, arg_val in (("stages", stages), ("programs", programs), ("pipelines", pipelines), ("uses", uses)):
+        if not isinstance(arg_val, list):
+            raise PackageError("shader_schema", f"{arg_name} must be a list", field=arg_name)
+
+    # Deduplicate stages/programs/pipelines with wire-exact conflict check (rejects bool-as-int discrepancies).
     stages_map: dict[str, dict[str, Any]] = {}
-    for st in stages:
-        vk = st["variantKey"]
-        if vk in stages_map and stages_map[vk] != st:
+    stages_wire: dict[str, bytes] = {}
+    for idx, st in enumerate(stages):
+        if not isinstance(st, dict):
+            raise PackageError("shader_schema", f"stages[{idx}] must be a dict", field=f"stages[{idx}]")
+        vk = validate_hex64(st.get("variantKey"), f"stages[{idx}].variantKey", error_code="shader_schema")
+        wire = _canonical_wire(st, f"stages[{idx}]", code="shader_schema")
+        if vk in stages_map and stages_wire[vk] != wire:
             raise PackageError("shader_stage", f"conflicting duplicate stage {vk!r}", key=vk)
         stages_map[vk] = st
+        stages_wire[vk] = wire
 
     programs_map: dict[str, dict[str, Any]] = {}
-    for pr in programs:
-        pk = pr["programKey"]
-        if pk in programs_map and programs_map[pk] != pr:
+    programs_wire: dict[str, bytes] = {}
+    for idx, pr in enumerate(programs):
+        if not isinstance(pr, dict):
+            raise PackageError("shader_schema", f"programs[{idx}] must be a dict", field=f"programs[{idx}]")
+        pk = validate_hex64(pr.get("programKey"), f"programs[{idx}].programKey", error_code="shader_schema")
+        wire = _canonical_wire(pr, f"programs[{idx}]", code="shader_schema")
+        if pk in programs_map and programs_wire[pk] != wire:
             raise PackageError("shader_program", f"conflicting duplicate program {pk!r}", key=pk)
         programs_map[pk] = pr
+        programs_wire[pk] = wire
 
     pipelines_map: dict[str, dict[str, Any]] = {}
-    for pl in pipelines:
-        pk = pl["pipelineKey"]
-        if pk in pipelines_map and pipelines_map[pk] != pl:
+    pipelines_wire: dict[str, bytes] = {}
+    for idx, pl in enumerate(pipelines):
+        if not isinstance(pl, dict):
+            raise PackageError("shader_schema", f"pipelines[{idx}] must be a dict", field=f"pipelines[{idx}]")
+        pk = validate_hex64(pl.get("pipelineKey"), f"pipelines[{idx}].pipelineKey", error_code="shader_schema")
+        wire = _canonical_wire(pl, f"pipelines[{idx}]", code="shader_schema")
+        if pk in pipelines_map and pipelines_wire[pk] != wire:
             raise PackageError("shader_pipeline", f"conflicting duplicate pipeline {pk!r}", key=pk)
         pipelines_map[pk] = pl
+        pipelines_wire[pk] = wire
 
     if len(stages_map) > MAX_TABLE_ENTRIES or len(programs_map) > MAX_TABLE_ENTRIES or len(pipelines_map) > MAX_TABLE_ENTRIES:
         raise PackageError("shader_schema", "table exceeds 4096 entry limit")
 
-    # Deduplicate identical uses and sort ascending
-    dedup_uses_map = {tuple(u): list(u) for u in uses}
+    # Validate each use row before deduplicating so bool-as-int (False==0, True==1) can never collide silently.
+    dedup_uses_map: dict[tuple, list] = {}
+    for idx, u in enumerate(uses):
+        row = _validate_use_row(u, idx)
+        dedup_uses_map[tuple(row)] = row
+    if len(dedup_uses_map) > MAX_USES:
+        raise PackageError("shader_schema", f"uses exceeds {MAX_USES} entries", field="uses")
     sorted_uses = sorted(dedup_uses_map.values(), key=_use_sort_key)
 
     if require_builtin and not any(u[0] == "builtin" for u in sorted_uses):
@@ -1166,6 +1337,8 @@ def validate_prewarm_v2(
     build_id = _check_build_id(root["buildId"], "buildId", code="shader_schema")
 
     header = _check_exact_keys(root["diskCacheHeader"], _DISK_CACHE_KEYS, "diskCacheHeader", code="shader_schema")
+    validate_utf8_name(header["backendType"], "diskCacheHeader.backendType", error_code="shader_schema")
+    _check_build_id(header["buildId"], "diskCacheHeader.buildId", code="shader_schema")
     if validate_u32(header["engineCacheVersion"], "diskCacheHeader.engineCacheVersion", error_code="shader_schema") != 1:
         raise PackageError("shader_schema", "diskCacheHeader.engineCacheVersion must be 1", field="diskCacheHeader.engineCacheVersion")
     if release_package:
@@ -1183,13 +1356,25 @@ def validate_prewarm_v2(
     for table_name in ("stages", "programs", "pipelines", "uses", "builtinPipelines", "requiredVariants"):
         if not isinstance(root[table_name], list):
             raise PackageError("shader_schema", f"{table_name} must be an array", field=table_name)
-    for capped in ("stages", "programs", "pipelines"):
+    for capped in ("stages", "programs", "pipelines", "builtinPipelines", "requiredVariants"):
         if len(root[capped]) > MAX_TABLE_ENTRIES:
             raise PackageError("shader_schema", f"{capped} exceeds {MAX_TABLE_ENTRIES} entries", field=capped)
+    if len(root["uses"]) > MAX_USES:
+        raise PackageError("shader_schema", f"uses exceeds {MAX_USES} entries", field="uses")
     _check_exact_keys(root["tiers"], _TIERS_KEYS, "tiers", code="shader_schema")
     for tname in VALID_TIERS:
-        if not isinstance(root["tiers"][tname], list):
+        tlist = root["tiers"][tname]
+        if not isinstance(tlist, list):
             raise PackageError("shader_schema", f"tiers.{tname} must be an array", field=f"tiers.{tname}")
+        if len(tlist) > MAX_TABLE_ENTRIES:
+            raise PackageError("shader_schema", f"tiers.{tname} exceeds {MAX_TABLE_ENTRIES} entries", field=f"tiers.{tname}")
+        for idx, item in enumerate(tlist):
+            validate_hex64(item, f"tiers.{tname}[{idx}]", error_code="shader_schema")
+        _check_strictly_sorted(tlist, _utf8_key, f"tiers.{tname}", code="shader_schema")
+    for idx_name in ("builtinPipelines", "requiredVariants"):
+        for idx, item in enumerate(root[idx_name]):
+            validate_hex64(item, f"{idx_name}[{idx}]", error_code="shader_schema")
+        _check_strictly_sorted(root[idx_name], _utf8_key, idx_name, code="shader_schema")
     total_variants = validate_u32(root["totalVariants"], "totalVariants", error_code="shader_schema")
 
     # 3. shader_target: target/backend pair, buildId/header agreement
@@ -1233,11 +1418,18 @@ def validate_prewarm_v2(
             actual=build_id,
         )
 
-    # Parse any provided NVSH bundles once
+    # Parse any provided NVSH bundles once in deterministic sorted path order
     parsed_bundles: dict[str, Any] = {}
     if bundle_bytes_by_path is not None:
-        for bpath, bdata in bundle_bytes_by_path.items():
-            validate_rel_path(bpath, "bundlePath", error_code="shader_artifact")
+        if not isinstance(bundle_bytes_by_path, dict):
+            raise PackageError("shader_artifact", "bundle_bytes_by_path must be a mapping of relPath -> bytes")
+        validated_bpaths: list[str] = []
+        for bpath in bundle_bytes_by_path:
+            validated_bpaths.append(validate_rel_path(bpath, "bundlePath", error_code="shader_artifact"))
+        for bpath in sorted(validated_bpaths, key=_utf8_key):
+            bdata = bundle_bytes_by_path[bpath]
+            if not isinstance(bdata, (bytes, bytearray)):
+                raise PackageError("shader_artifact", f"bundle {bpath!r} payload must be bytes", path=bpath)
             if spec.nvsh_version == 1:
                 parsed_bundles[bpath] = parse_nvsh_v1(bdata, verify_checksums=True, validate_payloads=True, reject_uncompiled=True)
             else:
@@ -1247,17 +1439,18 @@ def validate_prewarm_v2(
                 parsed_bundles[bpath] = parse_nvsh_v2(bdata, min_ios=metal_versions[0], msl_version=metal_versions[1])
 
     # 4. shader_stage: validate stages, keys, reflections, and optional NVSH bindings
-    expected_prefix = f"shaders/{target}/{backend_type}/"
     stages_by_key: dict[str, dict[str, Any]] = {}
     for idx, st in enumerate(root["stages"]):
         f = f"stages[{idx}]"
         _check_exact_keys(st, _STAGE_KEYS, f, code="shader_schema")
         vkey = validate_hex64(st["variantKey"], f"{f}.variantKey", error_code="shader_schema")
-        stage = st["stage"]
+        stage = validate_utf8_name(st["stage"], f"{f}.stage", error_code="shader_schema")
         if stage not in ("vertex", "fragment"):
             raise PackageError("shader_stage", f"invalid stage {stage!r}", field=f"{f}.stage", key=vkey)
         ep = validate_utf8_name(st["entryPoint"], f"{f}.entryPoint", error_code="shader_stage")
-        orient = st["outputOrientation"]
+        if len(ep.encode("utf-8")) > MAX_ENTRY_POINT_BYTES:
+            raise PackageError("shader_stage", f"entryPoint exceeds {MAX_ENTRY_POINT_BYTES} UTF-8 bytes", field=f"{f}.entryPoint", key=vkey)
+        orient = validate_utf8_name(st["outputOrientation"], f"{f}.outputOrientation", error_code="shader_schema")
         if orient not in VALID_ORIENTATIONS:
             raise PackageError("shader_target", f"invalid outputOrientation {orient!r}", field=f"{f}.outputOrientation", key=vkey)
         if stage == "fragment" and orient != "Direct":
@@ -1265,15 +1458,9 @@ def validate_prewarm_v2(
         if spec.is_essl and ep != "main":
             raise PackageError("shader_stage", f"ESSL entryPoint must be 'main', got {ep!r}", field=f"{f}.entryPoint", key=vkey)
 
-        bpath = validate_rel_path(st["bundlePath"], f"{f}.bundlePath", error_code="shader_artifact")
-        if not bpath.startswith(expected_prefix) or not bpath.endswith(".nvsh"):
-            raise PackageError(
-                "shader_target",
-                f"bundlePath {bpath!r} must reside under {expected_prefix!r} with .nvsh suffix",
-                field=f"{f}.bundlePath",
-                path=bpath,
-                key=vkey,
-            )
+        bpath = _validate_stage_bundle_path(
+            st["bundlePath"], target=target, backend_type=backend_type, field=f"{f}.bundlePath", key=vkey
+        )
         nvsh_ver = validate_u32(st["nvshVersion"], f"{f}.nvshVersion", error_code="shader_schema")
         if nvsh_ver != spec.nvsh_version:
             raise PackageError(
@@ -1433,24 +1620,7 @@ def validate_prewarm_v2(
 
     # 7. shader_coverage: uses, reachability closure, tiers, builtinPipelines, requiredVariants, totalVariants
     for idx, u in enumerate(root["uses"]):
-        if not isinstance(u, list) or len(u) != 7:
-            raise PackageError("shader_schema", f"uses[{idx}] must be a 7-tuple", field=f"uses[{idx}]")
-        src, mat_id, pass_id, scene_id, tier, k, pkey = u
-        if src not in VALID_SOURCES:
-            raise PackageError("shader_schema", f"invalid use source {src!r}", field=f"uses[{idx}][0]")
-        validate_utf8_name(mat_id, f"uses[{idx}][1]", error_code="shader_schema")
-        validate_utf8_name(pass_id, f"uses[{idx}][2]", error_code="shader_schema")
-        if src == "project" and mat_id.startswith("Runtime2D."):
-            raise PackageError("shader_schema", "project use cannot use Runtime2D. prefix", field=f"uses[{idx}][1]")
-        if tier not in VALID_TIERS:
-            raise PackageError("shader_schema", f"invalid tier {tier!r}", field=f"uses[{idx}][4]")
-        validate_utf8_name(scene_id, f"uses[{idx}][3]", allow_empty=(tier != "scene"), error_code="shader_schema")
-        if tier != "scene" and scene_id != "":
-            raise PackageError("shader_schema", f"non-scene use must have empty sceneId", field=f"uses[{idx}][3]")
-        validate_u32(k, f"uses[{idx}][5]", error_code="shader_schema")
-        if k not in VALID_SLOT_COUNTS:
-            raise PackageError("shader_schema", f"invalid slot count k={k}", field=f"uses[{idx}][5]")
-        validate_hex64(pkey, f"uses[{idx}][6]", error_code="shader_coverage")
+        _validate_use_row(u, idx)
     _check_strictly_sorted(root["uses"], _use_sort_key, "uses", code="shader_schema")
 
     if require_builtin and not any(u[0] == "builtin" for u in root["uses"]):
@@ -1483,7 +1653,8 @@ def validate_prewarm_v2(
         expected_by_bundle: dict[str, set[str]] = {}
         for st in root["stages"]:
             expected_by_bundle.setdefault(st["bundlePath"], set()).add(st["variantKey"])
-        for bpath, bundle in parsed_bundles.items():
+        for bpath in sorted(parsed_bundles, key=_utf8_key):
+            bundle = parsed_bundles[bpath]
             variants = set(bundle) if spec.nvsh_version == 2 else {e.variant_key for e in bundle.entries}
             extra_variants = sorted(variants - expected_by_bundle.get(bpath, set()))
             if extra_variants:
@@ -1518,15 +1689,30 @@ def _stage_sources(inputs: dict, frozen: dict[str, str]) -> tuple[list, list]:
 
 def _publish_pair(root: Path, directory: Path, bundle_name: str, bundle: bytes, manifest: bytes) -> None:
     """Stage both outputs before replacing either. Roll back the bundle on manifest failure."""
-    if not directory.resolve().is_relative_to(root):
+    validate_rel_path(bundle_name, "bundleName", error_code="shader_artifact")
+    if "/" in bundle_name or not bundle_name.endswith(".nvsh") or len(bundle_name) <= 5:
+        raise PackageError("shader_artifact", f"bundle_name must be a flat <name>.nvsh filename, got {bundle_name!r}")
+    root_path = Path(root)
+    if root_path.is_symlink():
+        raise PackageError("shader_artifact", "package output root must not be a symlink")
+    root_resolved = root_path.resolve()
+    dir_path = Path(directory)
+    if not dir_path.resolve().is_relative_to(root_resolved):
         raise PackageError("shader_artifact", "shader output directory escapes package root")
-    directory.mkdir(parents=True, exist_ok=True)
-    binary = directory / bundle_name
-    index = directory / "pso_prewarm.json"
+    cur = dir_path
+    while True:
+        if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+            raise PackageError("shader_artifact", "shader output directory component is a symlink or non-directory", path=cur.name)
+        if cur == root_path or cur.resolve() == root_resolved or cur.parent == cur:
+            break
+        cur = cur.parent
+    dir_path.mkdir(parents=True, exist_ok=True)
+    binary = dir_path / bundle_name
+    index = dir_path / "pso_prewarm.json"
     for dest in (binary, index):
         if dest.is_symlink() or (dest.exists() and not dest.is_file()):
             raise PackageError("shader_artifact", "expected a regular output file", path=dest.name)
-    with TemporaryDirectory(prefix=".shader-", dir=directory) as work:
+    with TemporaryDirectory(prefix=".shader-", dir=dir_path) as work:
         staged = Path(work)
         new_binary = staged / "bundle"
         new_index = staged / "manifest"
@@ -1571,8 +1757,8 @@ def compile_unified_v2_package(
     validate_pass_specs_list(list(project_specs), source="project")
     _check_build_id(build_id)
     validate_rel_path(bundle_name, "bundleName", error_code="shader_artifact")
-    if not bundle_name.endswith(".nvsh") or "/" in bundle_name:
-        raise PackageError("shader_artifact", f"bundle_name must be a flat *.nvsh filename, got {bundle_name!r}")
+    if not bundle_name.endswith(".nvsh") or len(bundle_name) <= 5 or "/" in bundle_name:
+        raise PackageError("shader_artifact", f"bundle_name must be a flat <name>.nvsh filename, got {bundle_name!r}")
 
     active_tools = tools or Toolchain()
     target_compiler = None
@@ -1584,7 +1770,10 @@ def compile_unified_v2_package(
         from .metal import MetalCompiler
         target_compiler = MetalCompiler(active_tools)
         metal_versions = (target_compiler.min_ios, target_compiler.msl_version)
-    out_root = Path(output_dir).resolve()
+    raw_out = Path(output_dir)
+    if raw_out.is_symlink():
+        raise PackageError("shader_artifact", "output_dir must not be a symlink")
+    out_root = raw_out.resolve()
     rel_bundle_path = f"shaders/{target}/{backend_type}/{bundle_name}"
     target_dir = out_root / "shaders" / target / backend_type
 
@@ -1724,7 +1913,7 @@ def compile_unified_v2_package(
 
     sorted_stage_keys = sorted(stages_by_key, key=_utf8_key)
     if metal_versions is not None:
-        nvsh_bytes = serialize_nvsh_v2(list(stages_by_key.values()), payloads_by_key,
+        nvsh_bytes = serialize_nvsh_v2([stages_by_key[vk] for vk in sorted_stage_keys], payloads_by_key,
                                        min_ios=metal_versions[0], msl_version=metal_versions[1])
     else:
         nvsh_entries = [

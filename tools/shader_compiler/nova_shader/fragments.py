@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
@@ -47,6 +48,7 @@ from .reflection import (
     validate_stage_varying_interface,
 )
 from .request import (
+    NAME,
     Request,
     digest,
     parse_strict_json,
@@ -56,6 +58,8 @@ from .request import (
 )
 
 FRAGMENT_VERSION = 1
+_MAX_FRAGMENT_FILE_BYTES = 16 * 1024 * 1024
+_RESERVED_MODULE_IDS = frozenset({"builtin", "project"})
 
 _FRAGMENT_REQUIRED_KEYS = frozenset({"fragmentVersion", "moduleId", "graphicsPasses", "computePasses"})
 _FRAGMENT_ALLOWED_KEYS = _FRAGMENT_REQUIRED_KEYS | frozenset({"source", "sourceRoot"})
@@ -147,7 +151,11 @@ def _validate_compute_pass_fragment_entry(spec: Any, *, source: str, field: str)
     if source == "project" and cs_sid.startswith("Runtime2D."):
         raise PackageError("shader_schema", f"{field}.compute[0] uses reserved 'Runtime2D.' prefix", field=f"{field}.compute[0]")
     validate_rel_path(comp[1], f"{field}.compute[1]", error_code="shader_artifact")
-    validate_utf8_name(comp[2], f"{field}.compute[2]", error_code="shader_schema")
+    if comp[1].startswith("-"):
+        raise PackageError("shader_artifact", f"{field}.compute[1] must not start with '-'", field=f"{field}.compute[1]")
+    cs_entry = validate_utf8_name(comp[2], f"{field}.compute[2]", error_code="shader_schema")
+    if not re.fullmatch(NAME, cs_entry):
+        raise PackageError("shader_schema", f"{field}.compute[2] must be a valid entry identifier", field=f"{field}.compute[2]")
 
     defines = spec["defines"]
     if not isinstance(defines, list):
@@ -176,22 +184,27 @@ def _validate_compute_pass_fragment_entry(spec: Any, *, source: str, field: str)
     caps = spec["requiredCapabilities"]
     if not isinstance(caps, list) or not caps:
         raise PackageError("shader_schema", f"{field}.requiredCapabilities must be a non-empty array", field=f"{field}.requiredCapabilities")
+    seen_caps: set[str] = set()
     for idx, cap in enumerate(caps):
         validate_utf8_name(cap, f"{field}.requiredCapabilities[{idx}]", error_code="shader_schema")
         if cap not in VALID_COMPUTE_CAPABILITIES:
             raise PackageError("shader_pipeline", f"unknown compute capability {cap!r}", field=f"{field}.requiredCapabilities[{idx}]")
-    if "Compute" not in caps:
+        if cap in seen_caps:
+            raise PackageError("shader_schema", f"duplicate compute capability {cap!r}", field=f"{field}.requiredCapabilities[{idx}]")
+        seen_caps.add(cap)
+    if "Compute" not in seen_caps:
         raise PackageError("shader_pipeline", f"{field}.requiredCapabilities must include 'Compute'", field=f"{field}.requiredCapabilities")
 
     draw_mode = spec["drawMode"]
     if draw_mode not in VALID_COMPUTE_DRAW_MODES:
         raise PackageError("shader_schema", f"invalid compute drawMode {draw_mode!r}", field=f"{field}.drawMode")
-    if draw_mode == "IndirectIndexed" and "IndirectIndexed" not in caps:
+    if draw_mode == "IndirectIndexed" and "IndirectIndexed" not in seen_caps:
         raise PackageError("shader_pipeline", f"{field} drawMode=IndirectIndexed requires 'IndirectIndexed' capability", field=f"{field}.drawMode")
 
     usage = spec["usage"]
     if not isinstance(usage, list) or not usage:
         raise PackageError("shader_schema", f"{field}.usage must be a non-empty array of [tier, sceneId]", field=f"{field}.usage")
+    seen_usage: set[tuple[str, str]] = set()
     for idx, row in enumerate(usage):
         if not isinstance(row, list) or len(row) != 2:
             raise PackageError("shader_schema", f"{field}.usage[{idx}] must be [tier, sceneId]", field=f"{field}.usage[{idx}]")
@@ -201,6 +214,10 @@ def _validate_compute_pass_fragment_entry(spec: Any, *, source: str, field: str)
         validate_utf8_name(scene_id, f"{field}.usage[{idx}][1]", allow_empty=(tier != "scene"), error_code="shader_schema")
         if tier != "scene" and scene_id != "":
             raise PackageError("shader_schema", f"non-scene tier {tier!r} must have empty sceneId", field=f"{field}.usage[{idx}][1]")
+        usage_key = (tier, scene_id)
+        if usage_key in seen_usage:
+            raise PackageError("shader_schema", f"duplicate compute usage entry {usage_key!r}", field=f"{field}.usage[{idx}]")
+        seen_usage.add(usage_key)
 
     paired = spec.get("pairedGraphics")
     if paired is not None:
@@ -241,6 +258,8 @@ def validate_module_fragment(
             field="fragmentVersion",
         )
     module_id = validate_utf8_name(doc["moduleId"], "moduleId", error_code="shader_schema")
+    if module_id in _RESERVED_MODULE_IDS:
+        raise PackageError("shader_schema", f"fragment moduleId {module_id!r} is reserved", field="moduleId")
     source = doc.get("source", default_source)
     if source not in VALID_SOURCES:
         raise PackageError("shader_schema", f"invalid fragment source {source!r}", field="source")
@@ -248,6 +267,8 @@ def validate_module_fragment(
         raise PackageError("shader_schema", f"fragment {module_id!r} is not authorized to declare source='builtin'", field="source")
 
     raw_root = doc.get("sourceRoot", ".")
+    if not isinstance(raw_root, str):
+        raise PackageError("shader_artifact", "fragment sourceRoot must be a string", field="sourceRoot")
     if raw_root == ".":
         resolved_root = base_dir.resolve()
     else:
@@ -287,7 +308,14 @@ def load_module_fragment(
     """Load and strictly validate a module fragment JSON file from disk."""
     frag_path = Path(path).resolve()
     try:
+        st = frag_path.stat()
+        if not frag_path.is_file():
+            raise PackageError("shader_artifact", f"shader module fragment {frag_path.name} is not a regular file", path=frag_path.name)
+        if st.st_size > _MAX_FRAGMENT_FILE_BYTES:
+            raise PackageError("shader_artifact", f"shader module fragment {frag_path.name} exceeds size limit", path=frag_path.name)
         raw = frag_path.read_bytes()
+    except PackageError:
+        raise
     except OSError as exc:
         raise PackageError("shader_artifact", f"cannot read shader module fragment {frag_path.name}: {exc}", path=frag_path.name) from exc
     doc = parse_strict_json(raw, require_canonical=False, error_code="shader_schema")
@@ -318,7 +346,7 @@ def merge_shader_fragments(
     validate_pass_specs_list(list(builtin_specs), source="builtin")
     validate_pass_specs_list(list(project_specs), source="project")
 
-    seen_modules: set[str] = {"builtin"}
+    seen_modules: set[str] = set(_RESERVED_MODULE_IDS)
     seen_gfx_pairs: dict[tuple[str, str], str] = {}
     seen_cmp_pairs: dict[tuple[str, str], str] = {}
     # shaderId -> (stage, resolved_src_root, rel_path, source_entry)
@@ -371,13 +399,20 @@ def merge_shader_fragments(
         _add_graphics("builtin", "builtin", builtin_root, spec)
 
     for frag in fragments:
+        if not isinstance(frag, FragmentInput):
+            raise PackageError("shader_schema", "fragments entries must be FragmentInput instances", field="fragments")
+        validate_utf8_name(frag.module_id, "moduleId", error_code="shader_schema")
+        if frag.source not in VALID_SOURCES:
+            raise PackageError("shader_schema", f"invalid fragment source {frag.source!r}", field="source")
         if frag.module_id in seen_modules:
-            raise PackageError("shader_schema", f"duplicate shader module fragment id {frag.module_id!r}", field="moduleId")
+            raise PackageError("shader_schema", f"duplicate or reserved shader module fragment id {frag.module_id!r}", field="moduleId")
         seen_modules.add(frag.module_id)
-        for gspec in frag.graphics_passes:
-            _add_graphics(frag.module_id, frag.source, frag.source_root, gspec)
-        for cspec in frag.compute_passes:
-            _add_compute(frag.module_id, frag.source, frag.source_root, cspec)
+        for idx, gspec in enumerate(frag.graphics_passes):
+            valid_g = _validate_graphics_pass_fragment_entry(gspec, source=frag.source, field=f"{frag.module_id}.graphicsPasses[{idx}]")
+            _add_graphics(frag.module_id, frag.source, frag.source_root, valid_g)
+        for idx, cspec in enumerate(frag.compute_passes):
+            valid_c = _validate_compute_pass_fragment_entry(cspec, source=frag.source, field=f"{frag.module_id}.computePasses[{idx}]")
+            _add_compute(frag.module_id, frag.source, frag.source_root, valid_c)
 
     if project_specs:
         if project_root is None:
@@ -655,6 +690,7 @@ def _run_v3_assembly(
             fs_defs = list(base_defs)
             if k > 0:
                 fs_defs.append(["NOVA_TEXTURE_SLOTS", str(k)])
+            fs_defs = _dedup_defines(fs_defs)
             fs_rec, fs_pay, fs_prod = stage_fn(
                 src_root, f_sid, f_path, f_entry, "fragment", fs_defs, "Direct", target, backend_type, rel_bundle_path,
             )
@@ -675,9 +711,15 @@ def _run_v3_assembly(
                             link_fn(products_by_key[pair_id[0]], products_by_key[pair_id[1]])
                     verified_links.add(pair_id)
                 prog = build_program_record_v3(vs_stage, fs_stage, target=target, backend_type=backend_type)
-                programs_by_key[prog["programKey"]] = prog
+                pk = prog["programKey"]
+                if pk in programs_by_key and programs_by_key[pk] != prog:
+                    raise PackageError("shader_program", f"programKey {pk!r} collision with differing record", key=pk)
+                programs_by_key[pk] = prog
                 pipe = build_pipeline_record_v3(prog, pspec["state"])
-                pipelines_by_key[pipe["pipelineKey"]] = pipe
+                pipe_k = pipe["pipelineKey"]
+                if pipe_k in pipelines_by_key and pipelines_by_key[pipe_k] != pipe:
+                    raise PackageError("shader_pipeline", f"pipelineKey {pipe_k!r} collision with differing record", key=pipe_k)
+                pipelines_by_key[pipe_k] = pipe
                 graphics_pipes_by_pair.setdefault(pair_key, []).append(pipe["pipelineKey"])
                 for tier, scene_id in pspec["usage"]:
                     uses.append([source_kind, pspec["materialId"], pspec["passId"], scene_id, tier, k, pipe["pipelineKey"]])
@@ -697,7 +739,10 @@ def _run_v3_assembly(
             shared_memory_bytes=cspec["sharedMemoryBytes"],
             required_capabilities=cspec["requiredCapabilities"],
         )
-        compute_pipelines_by_key[cpipe["computePipelineKey"]] = cpipe
+        cp_k = cpipe["computePipelineKey"]
+        if cp_k in compute_pipelines_by_key and compute_pipelines_by_key[cp_k] != cpipe:
+            raise PackageError("shader_pipeline", f"computePipelineKey {cp_k!r} collision with differing record", key=cp_k)
+        compute_pipelines_by_key[cp_k] = cpipe
 
         paired_spec = cspec.get("pairedGraphics")
         paired_keys = [""]

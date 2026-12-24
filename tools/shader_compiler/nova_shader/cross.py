@@ -8,6 +8,8 @@ from .request import ShaderError, STAGES
 DEPTH, FLIP, VERSION, ES = 0x1000003, 0x1000004, 0x2000008, 0x2000009
 LOCATION, BINDING, SET = 30, 33, 34
 UBO, INPUT, OUTPUT = 1, 3, 4
+MAX_CROSS_ITEMS = 4096
+U32_MAX = 0xFFFFFFFF
 
 
 class Pair(ct.Structure):
@@ -53,21 +55,46 @@ class Cross:
     def check(self, status):
         if status:
             reason = self.lib.spvc_context_get_last_error_string(self.ctx) if self.ctx else b"create context"
-            raise ShaderError("cross", (reason or b"unknown error").decode(), self.request.source)
+            if isinstance(reason, (bytes, bytearray)):
+                message = reason.decode("utf-8", errors="replace") if reason else "unknown error"
+            else:
+                message = str(reason) if reason else "unknown error"
+            raise ShaderError("cross", message, self.request.source)
 
     def __enter__(self):
-        self.check(self.lib.spvc_context_create(ct.byref(self.ctx)))
+        status = self.lib.spvc_context_create(ct.byref(self.ctx))
+        if status:
+            try:
+                self.check(status)
+            finally:
+                if self.ctx:
+                    self.lib.spvc_context_destroy(self.ctx)
+                    self.ctx = ct.c_void_p()
+        if not self.ctx:
+            raise ShaderError("cross", "SPIRV-Cross returned null context", self.request.source)
         return self
 
     def __exit__(self, *_):
-        self.lib.spvc_context_destroy(self.ctx)
+        if self.ctx:
+            try:
+                self.lib.spvc_context_destroy(self.ctx)
+            finally:
+                self.ctx = ct.c_void_p()
 
     def compiler(self):
+        if not self.ctx:
+            raise ShaderError("cross", "SPIRV-Cross context is not initialized", self.request.source)
         ir, compiler, options = ct.c_void_p(), ct.c_void_p(), ct.c_void_p()
         lib = self.lib
         self.check(lib.spvc_context_parse_spirv(self.ctx, self.words, ct.c_size_t(len(self.words)), ct.byref(ir)))
+        if not ir:
+            raise ShaderError("cross", "SPIRV-Cross returned null parsed IR", self.request.source)
         self.check(lib.spvc_context_create_compiler(self.ctx, 1, ir, 1, ct.byref(compiler)))
+        if not compiler:
+            raise ShaderError("cross", "SPIRV-Cross returned null compiler", self.request.source)
         self.check(lib.spvc_compiler_create_compiler_options(compiler, ct.byref(options)))
+        if not options:
+            raise ShaderError("cross", "SPIRV-Cross returned null compiler options", self.request.source)
         self.check(lib.spvc_compiler_options_set_uint(options, VERSION, 300))
         self.check(lib.spvc_compiler_options_set_bool(options, ES, 1))
         if self.request.stage == "vertex":
@@ -77,7 +104,17 @@ class Cross:
         return compiler
 
     def sizes(self, compiler, type_key, length):
-        handle = ct.c_void_p(self.lib.spvc_compiler_get_type_handle(compiler, int(type_key.removeprefix("_"))))
+        if not isinstance(type_key, str):
+            raise ShaderError("reflection", f"invalid block type key {type_key!r}", self.request.source)
+        raw_id = type_key.removeprefix("_")
+        if not raw_id or not raw_id.isascii() or not raw_id.isdigit():
+            raise ShaderError("reflection", f"invalid block type key {type_key!r}", self.request.source)
+        type_id = int(raw_id)
+        if type_id > U32_MAX:
+            raise ShaderError("reflection", f"block type id out of range {type_key!r}", self.request.source)
+        if type(length) is not int or length < 0 or length > MAX_CROSS_ITEMS:
+            raise ShaderError("reflection", f"invalid struct member count {length!r} for {type_key!r}", self.request.source)
+        handle = ct.c_void_p(self.lib.spvc_compiler_get_type_handle(compiler, type_id))
         if not handle:
             raise ShaderError("reflection", f"unknown block {type_key}", self.request.source)
         for index in range(length):
@@ -88,21 +125,43 @@ class Cross:
     def resources(self, resources, kind):
         values, count = ct.POINTER(Resource)(), ct.c_size_t()
         self.check(self.lib.spvc_resources_get_resource_list_for_type(resources, kind, ct.byref(values), ct.byref(count)))
-        return values[:count.value]
+        n = count.value
+        if n == 0:
+            return []
+        if n > MAX_CROSS_ITEMS:
+            raise ShaderError("cross", f"SPIRV-Cross resource count {n} exceeds limit {MAX_CROSS_ITEMS}", self.request.source)
+        if not values:
+            raise ShaderError("cross", f"SPIRV-Cross returned null resource list with count {n}", self.request.source)
+        return [
+            Resource(item.id, item.base, item.type, item.name if item.name is not None else b"")
+            for item in values[:n]
+        ]
 
-    def combined_pairs(self, compiler):
-        """Extract deterministic (image, sampler) logical slot pairs without requiring ESSL emission."""
+    def _read_combined_pairs(self, compiler):
         lib = self.lib
         self.check(lib.spvc_compiler_build_combined_image_samplers(compiler))
         pairs, count = ct.POINTER(Pair)(), ct.c_size_t()
         self.check(lib.spvc_compiler_get_combined_image_samplers(compiler, ct.byref(pairs), ct.byref(count)))
+        n = count.value
+        if n == 0:
+            return []
+        if n > MAX_CROSS_ITEMS:
+            raise ShaderError("cross", f"SPIRV-Cross combined sampler count {n} exceeds limit {MAX_CROSS_ITEMS}", self.request.source)
+        if not pairs:
+            raise ShaderError("cross", f"SPIRV-Cross returned null combined sampler list with count {n}", self.request.source)
+        return pairs[:n]
+
+    def combined_pairs(self, compiler):
+        """Extract deterministic (image, sampler) logical slot pairs without requiring ESSL emission."""
+        lib = self.lib
+        raw_pairs = self._read_combined_pairs(compiler)
 
         def slot(resource):
             return tuple(lib.spvc_compiler_get_decoration(compiler, resource, key) for key in (SET, BINDING))
 
         seen = set()
         result = []
-        for image, sampler in sorted((slot(p.image), slot(p.sampler)) for p in pairs[:count.value]):
+        for image, sampler in sorted((slot(p.image), slot(p.sampler)) for p in raw_pairs):
             key = (image, sampler)
             if key in seen:
                 continue
@@ -114,14 +173,14 @@ class Cross:
         lib = self.lib
         resources = ct.c_void_p()
         self.check(lib.spvc_compiler_create_shader_resources(compiler, ct.byref(resources)))
-        self.check(lib.spvc_compiler_build_combined_image_samplers(compiler))
-        pairs, count = ct.POINTER(Pair)(), ct.c_size_t()
-        self.check(lib.spvc_compiler_get_combined_image_samplers(compiler, ct.byref(pairs), ct.byref(count)))
+        if not resources:
+            raise ShaderError("cross", "SPIRV-Cross returned null shader resources", self.request.source)
+        raw_pairs = self._read_combined_pairs(compiler)
 
         def slot(resource):
             return tuple(lib.spvc_compiler_get_decoration(compiler, resource, key) for key in (SET, BINDING))
 
-        pair_list = sorted((slot(p.image), slot(p.sampler), p.combined) for p in pairs[:count.value])
+        pair_list = sorted((slot(p.image), slot(p.sampler), p.combined) for p in raw_pairs)
         combined = []
         for unit, (image, sampler, identifier) in enumerate(pair_list):
             name = "novaTex_%d_%d_%d_%d" % (*image, *sampler)
@@ -147,7 +206,11 @@ class Cross:
         self.check(lib.spvc_compiler_compile(compiler, ct.byref(data)))
         if not data.value:
             raise ShaderError("cross", "SPIRV-Cross returned empty GLSL output", self.request.source)
-        return data.value.decode().replace("\r\n", "\n"), dict(uniformBlocks=blocks, combinedSamplers=combined)
+        try:
+            text = data.value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ShaderError("cross", "SPIRV-Cross returned non-UTF-8 GLSL output", self.request.source) from exc
+        return text.replace("\r\n", "\n"), dict(uniformBlocks=blocks, combinedSamplers=combined)
 
 
 def export_es(tools, cross, manifest, folder):

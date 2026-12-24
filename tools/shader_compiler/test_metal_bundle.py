@@ -368,3 +368,374 @@ class MetalBundleTests(unittest.TestCase):
         self.assertEqual(len(parsed), 3)
         self.assertEqual(len(verified["entries"]), 3)
         self.assertLess(elapsed_ms, 500.0)
+
+
+class PackageV2HardeningTests(unittest.TestCase):
+    """Hardening regressions for nova_shader.package_v2 vs SHADER_PACKAGE.md & C++ reader limits."""
+
+    def _expect(self, code, fn, *args, **kwargs):
+        with self.assertRaises(ShaderError) as caught:
+            fn(*args, **kwargs)
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        return caught.exception
+
+    def _base_request(self):
+        return {
+            "shaderId": "hardening.quad",
+            "source": ["shaders/quad.slang", "11" * 32],
+            "sourceEntry": "main",
+            "dependencies": [],
+            "defines": [],
+            "tools": [["slangc", "2025", "22" * 32]],
+            "options": [],
+        }
+
+    def _empty_refl(self):
+        return {"layout": {"inputs": [], "resources": []}, "blocks": [], "pairs": [], "metalBindings": []}
+
+    def _minimal_package(self):
+        from nova_shader.package_v2 import (
+            assemble_prewarm_v2,
+            build_pipeline_record,
+            build_program_record,
+            build_stage_record,
+        )
+
+        bpath = "shaders/web/WebGL2/shaders.nvsh"
+        req = self._base_request()
+        refl = self._empty_refl()
+        vs = build_stage_record(
+            target="web", backend_type="WebGL2", stage="vertex", entry_point="main",
+            output_orientation="Direct", bundle_path=bpath,
+            payload=b"#version 300 es\nvoid main(){gl_Position=vec4(0.0);}\n",
+            request=req, reflection=refl,
+        )
+        fs = build_stage_record(
+            target="web", backend_type="WebGL2", stage="fragment", entry_point="main",
+            output_orientation="Direct", bundle_path=bpath,
+            payload=b"#version 300 es\nprecision highp float;out vec4 o;void main(){o=vec4(1.0);}\n",
+            request=req, reflection=refl,
+        )
+        prog = build_program_record(vs, fs, target="web", backend_type="WebGL2")
+        state = {
+            "vertexLayout": {"buffers": [], "attributes": []},
+            "primitive": ["TriangleList", "None", "CounterClockwise"],
+            "depthStencil": ["Undefined", False, "Always", False],
+            "colorTargets": [["RGBA8Unorm", 15, False, ["One", "Zero", "Add"], ["One", "Zero", "Add"]]],
+            "sampleCount": 1,
+        }
+        pipe = build_pipeline_record(prog, state)
+        use = ["builtin", "Runtime2D.QuadAlpha", "main", "", "bootstrap", 0, pipe["pipelineKey"]]
+        manifest, raw = assemble_prewarm_v2(
+            target="web", backend_type="WebGL2", build_id="hardening-build",
+            stages=[vs, fs], programs=[prog], pipelines=[pipe], uses=[use],
+        )
+        return vs, fs, prog, pipe, use, manifest, raw
+
+    def test_ubo_member_alignment_and_member_count_limit(self):
+        from nova_shader.package_v2 import validate_reflection_v2
+
+        def _ubo_refl(block_size, members):
+            return {
+                "layout": {"inputs": [], "resources": [[0, 0, "buffer", block_size, members]]},
+                "blocks": [[0, 0, "U", False]],
+                "pairs": [],
+                "metalBindings": [],
+            }
+
+        # C++ shader_package.cpp IsMemberValid requires 4-byte alignment on offset/size/arrayStride/matrixStride.
+        for label, block_size, member in (
+            ("misaligned_offset", 16, ["a", "f32", 1, 1, 1, 4, 1, 0, 0, False]),
+            ("misaligned_size", 16, ["a", "f32", 1, 1, 0, 5, 1, 0, 0, False]),
+            ("misaligned_array_stride", 64, ["a", "f32", 4, 1, 0, 36, 2, 18, 0, False]),
+            ("misaligned_matrix_stride", 64, ["m", "f32", 4, 2, 0, 36, 1, 0, 18, False]),
+        ):
+            with self.subTest(label=label):
+                self._expect(
+                    "shader_stage", validate_reflection_v2, _ubo_refl(block_size, [member]),
+                    stage="vertex", target="web", backend_type="WebGL2",
+                )
+
+        # C++ ParseMembersArray caps UBO members at 256.
+        too_many_members = [[f"m{i}", "f32", 1, 1, i * 4, 4, 1, 0, 0, False] for i in range(257)]
+        self._expect(
+            "shader_schema", validate_reflection_v2, _ubo_refl(257 * 4, too_many_members),
+            stage="vertex", target="web", backend_type="WebGL2",
+        )
+
+    def test_request_and_reflection_table_limits_match_cpp_reader(self):
+        from nova_shader.package_v2 import (
+            merge_program_reflection,
+            validate_reflection_v2,
+            validate_stage_request,
+        )
+
+        # Request limits from shader_package.cpp: deps<=256, defines<=256, tools<=32, options<=64, args<=128.
+        req_deps = self._base_request()
+        req_deps["dependencies"] = [[f"inc/d{i:03d}.slang", "33" * 32] for i in range(257)]
+        self._expect("shader_schema", validate_stage_request, req_deps)
+
+        req_defs = self._base_request()
+        req_defs["defines"] = [[f"D{i:03d}", "1"] for i in range(257)]
+        self._expect("shader_schema", validate_stage_request, req_defs)
+
+        req_tools = self._base_request()
+        req_tools["tools"] = [[f"tool{i:02d}", "1.0", "22" * 32] for i in range(33)]
+        self._expect("shader_schema", validate_stage_request, req_tools)
+
+        req_opts = self._base_request()
+        req_opts["options"] = [["slangc", ["-O1"]] for _ in range(65)]
+        self._expect("shader_schema", validate_stage_request, req_opts)
+
+        req_args = self._base_request()
+        req_args["options"] = [["slangc", [f"-D{i}" for i in range(129)]]]
+        self._expect("shader_schema", validate_stage_request, req_args)
+
+        # C++ ParseStageReflectionPairs caps reflection.pairs at 64 (8 textures x 9 samplers = 72 valid pairs).
+        tex_res = [[0, b, "texture", 0, []] for b in range(8)]
+        smp_res = [[1, b, "sampler", 0, []] for b in range(9)]
+        pairs_65 = [[0, t, 1, s, "", False] for t in range(8) for s in range(9)][:65]
+        refl_65 = {
+            "layout": {"inputs": [], "resources": tex_res + smp_res},
+            "blocks": [],
+            "pairs": pairs_65,
+            "metalBindings": [],
+        }
+        self._expect(
+            "shader_schema", validate_reflection_v2, refl_65,
+            stage="fragment", target="android", backend_type="Vulkan",
+        )
+
+        # C++ ParseMappingPairsArray caps merged program.mapping.pairs at 64.
+        vs_pairs = [[0, t, 1, s, "", False] for t in range(5) for s in range(8)]  # 40 pairs
+        fs_pairs = [[0, t, 1, s, "", False] for t in range(5, 8) for s in range(9)]  # 27 distinct pairs -> 67 merged
+        vs_refl = {
+            "layout": {"inputs": [], "resources": [[0, b, "texture", 0, []] for b in range(5)] + [[1, b, "sampler", 0, []] for b in range(8)]},
+            "blocks": [], "pairs": vs_pairs, "metalBindings": [],
+        }
+        fs_refl = {
+            "layout": {"inputs": [], "resources": [[0, b, "texture", 0, []] for b in range(5, 8)] + [[1, b, "sampler", 0, []] for b in range(9)]},
+            "blocks": [], "pairs": fs_pairs, "metalBindings": [],
+        }
+        self._expect(
+            "shader_schema", merge_program_reflection, vs_refl, fs_refl,
+            target="android", backend_type="Vulkan",
+        )
+
+    def test_prewarm_uses_and_derived_index_limits(self):
+        from nova_shader.package_v2 import assemble_prewarm_v2, validate_prewarm_v2
+        from nova_shader.request import canonical_v2
+
+        vs, fs, prog, pipe, _, manifest, _ = self._minimal_package()
+
+        # Unsorted / non-hex64 derived index must fail at shader_schema (matching C++ ParseSortedKeyArray).
+        bad_tier = deepcopy(manifest)
+        bad_tier["tiers"]["bootstrap"] = ["not-hex64"]
+        self._expect("shader_schema", validate_prewarm_v2, canonical_v2(bad_tier))
+
+        bad_req_order = deepcopy(manifest)
+        bad_req_order["requiredVariants"] = list(reversed(bad_req_order["requiredVariants"]))
+        self._expect("shader_schema", validate_prewarm_v2, canonical_v2(bad_req_order))
+
+        # C++ ParseRootUses caps uses at 4096 * 4 = 16384.
+        pkey = pipe["pipelineKey"]
+        many_uses = [
+            ["builtin", f"M{i:05d}", "p", "", "bootstrap", 0, pkey]
+            for i in range(16385)
+        ]
+        self._expect(
+            "shader_schema", assemble_prewarm_v2,
+            target="web", backend_type="WebGL2", build_id="many-uses",
+            stages=[vs, fs], programs=[prog], pipelines=[pipe], uses=many_uses,
+        )
+
+    def test_build_stage_record_and_validate_stage_inputs(self):
+        from nova_shader.package_v2 import build_stage_record, validate_prewarm_v2
+        from nova_shader.request import canonical_v2, hash_v2
+
+        req = self._base_request()
+        refl = self._empty_refl()
+        vk_bpath = "shaders/android/Vulkan/shaders.nvsh"
+        vk_payload = struct.pack("<5I", 0x07230203, 0x00010300, 0, 1, 0)
+
+        # Invalid / oversized entryPoint on non-ESSL target rejected by build_stage_record.
+        for bad_ep in ("", "bad\x00ep", 123, "a" * 128):
+            with self.subTest(bad_ep=bad_ep):
+                self._expect(
+                    "shader_stage", build_stage_record,
+                    target="android", backend_type="Vulkan", stage="vertex",
+                    entry_point=bad_ep, output_orientation="Direct",
+                    bundle_path=vk_bpath, payload=vk_payload, request=req, reflection=refl,
+                )
+
+        # Empty or non-bytes payload rejected by build_stage_record with PackageError (not TypeError).
+        for bad_payload in (b"", "not-bytes"):
+            with self.subTest(bad_payload=bad_payload):
+                self._expect(
+                    "shader_stage", build_stage_record,
+                    target="android", backend_type="Vulkan", stage="vertex",
+                    entry_point="main", output_orientation="Direct",
+                    bundle_path=vk_bpath, payload=bad_payload, request=req, reflection=refl,
+                )
+
+        # Wrong target prefix, nested subdir, and empty-stem '.nvsh' rejected in build_stage_record & validate_prewarm_v2.
+        for bad_bp in (
+            "shaders/web/WebGL2/shaders.nvsh",
+            "shaders/android/Vulkan/sub/shaders.nvsh",
+            "shaders/android/Vulkan/.nvsh",
+        ):
+            with self.subTest(bad_bp=bad_bp):
+                self._expect(
+                    "shader_target", build_stage_record,
+                    target="android", backend_type="Vulkan", stage="vertex",
+                    entry_point="main", output_orientation="Direct",
+                    bundle_path=bad_bp, payload=vk_payload, request=req, reflection=refl,
+                )
+
+        _, _, _, _, _, manifest, _ = self._minimal_package()
+        for bad_bp in ("shaders/web/WebGL2/sub/shaders.nvsh", "shaders/web/WebGL2/.nvsh"):
+            with self.subTest(validate_bp=bad_bp):
+                bad_m = deepcopy(manifest)
+                bad_m["stages"][0]["bundlePath"] = bad_bp
+                self._expect("shader_target", validate_prewarm_v2, canonical_v2(bad_m))
+
+        # validate_prewarm_v2 also enforces 127-byte entryPoint limit on Vulkan manifests.
+        vk_m = deepcopy(manifest)
+        vk_m["target"] = "android"
+        vk_m["backendType"] = "Vulkan"
+        vk_m["diskCacheHeader"]["backendType"] = "Vulkan"
+        long_ep = "e" * 128
+        for st in vk_m["stages"]:
+            st["bundlePath"] = vk_bpath
+        vk_m["stages"][0]["entryPoint"] = long_ep
+        vk_m["stages"][0]["variantKey"] = hash_v2([
+            "stage", 2, "android", "Vulkan", 1, vk_m["stages"][0]["stage"], long_ep,
+            vk_m["stages"][0]["outputOrientation"], vk_m["stages"][0]["request"],
+            vk_m["stages"][0]["layoutSha256"],
+        ])
+        self._expect("shader_stage", validate_prewarm_v2, canonical_v2(vk_m))
+
+    def test_validate_reflection_and_pass_specs_reject_unknown_stage_and_source(self):
+        from nova_shader.package_v2 import (
+            validate_pass_specs_list,
+            validate_prewarm_v2,
+            validate_reflection_v2,
+        )
+        from nova_shader.request import canonical_v2
+
+        refl = self._empty_refl()
+        for bad_stage in ("compute", "bogus", 123):
+            with self.subTest(bad_stage=bad_stage):
+                self._expect(
+                    "shader_stage", validate_reflection_v2, refl,
+                    stage=bad_stage, target="android", backend_type="Vulkan",
+                )
+
+        self._expect("shader_schema", validate_pass_specs_list, [], source="bogus")
+
+        # Non-string diskCacheHeader.backendType fails at schema phase (shader_schema), not shader_target.
+        _, _, _, _, _, manifest, _ = self._minimal_package()
+        bad_hdr = deepcopy(manifest)
+        bad_hdr["diskCacheHeader"]["backendType"] = 123
+        self._expect("shader_schema", validate_prewarm_v2, canonical_v2(bad_hdr))
+
+    def test_bool_as_int_collisions_and_malformed_inputs_in_assemble_and_merge(self):
+        from nova_shader.package_v2 import (
+            assemble_prewarm_v2,
+            build_program_record,
+            merge_program_reflection,
+            validate_fixed_state,
+        )
+
+        vs, fs, prog, pipe, use, _, _ = self._minimal_package()
+
+        # Bool-as-int in uses must never be silently swallowed by Python tuple dedup (False == 0).
+        bool_use = list(use)
+        bool_use[5] = False
+        self._expect(
+            "shader_schema", assemble_prewarm_v2,
+            target="web", backend_type="WebGL2", build_id="bool-use",
+            stages=[vs, fs], programs=[prog], pipelines=[pipe], uses=[bool_use, use],
+        )
+
+        # Duplicate stage differing only by bool vs int (nvshVersion: True vs 1) must be caught as conflict.
+        vs_bool = deepcopy(vs)
+        vs_bool["nvshVersion"] = True
+        self._expect(
+            "shader_stage", assemble_prewarm_v2,
+            target="web", backend_type="WebGL2", build_id="bool-stage",
+            stages=[vs_bool, vs, fs], programs=[prog], pipelines=[pipe], uses=[use],
+        )
+
+        # merge_program_reflection must reject bool vs int mismatch on shared UBO member.
+        vs_ubo = {
+            "layout": {"inputs": [], "resources": [[0, 0, "buffer", 16, [["v", "f32", 4, 1, 0, 16, 1, 0, 0, False]]]]},
+            "blocks": [[0, 0, "U", False]], "pairs": [], "metalBindings": [],
+        }
+        fs_ubo = deepcopy(vs_ubo)
+        fs_ubo["layout"]["resources"][0][4][0][9] = 0  # int 0 instead of bool False
+        self._expect(
+            "shader_program", merge_program_reflection, vs_ubo, fs_ubo,
+            target="web", backend_type="WebGL2",
+        )
+
+        # validate_fixed_state must reject bool-as-int in vs_inputs.
+        state = {
+            "vertexLayout": {
+                "buffers": [[0, 4, False]],
+                "attributes": [[0, 0, "Float32", 0]],
+            },
+            "primitive": ["TriangleList", "None", "CounterClockwise"],
+            "depthStencil": ["Undefined", False, "Always", False],
+            "colorTargets": [["RGBA8Unorm", 15, False, ["One", "Zero", "Add"], ["One", "Zero", "Add"]]],
+            "sampleCount": 1,
+        }
+        self._expect("shader_schema", validate_fixed_state, state, vs_inputs=[[0, "f32", True]])
+
+        # build_program_record rejects string link_options="" instead of coercing via list("").
+        self._expect(
+            "shader_schema", build_program_record, vs, fs,
+            target="web", backend_type="WebGL2", link_options="",
+        )
+
+    def test_validate_prewarm_bundle_map_type_and_deterministic_order(self):
+        from nova_shader.package_v2 import validate_prewarm_v2
+
+        _, _, _, _, _, _, raw = self._minimal_package()
+        self._expect("shader_artifact", validate_prewarm_v2, raw, bundle_bytes_by_path=[])
+        self._expect(
+            "shader_artifact", validate_prewarm_v2, raw,
+            bundle_bytes_by_path={"shaders/web/WebGL2/shaders.nvsh": "not-bytes"},
+        )
+
+        # Deterministic error regardless of dict insertion order in bundle_bytes_by_path.
+        map_a = {
+            "shaders/web/WebGL2/z.nvsh": b"not-nvsh",
+            "shaders/web/WebGL2/a.nvsh": "not-bytes",
+        }
+        map_b = {
+            "shaders/web/WebGL2/a.nvsh": "not-bytes",
+            "shaders/web/WebGL2/z.nvsh": b"not-nvsh",
+        }
+        err_a = self._expect("shader_artifact", validate_prewarm_v2, raw, bundle_bytes_by_path=map_a)
+        err_b = self._expect("shader_artifact", validate_prewarm_v2, raw, bundle_bytes_by_path=map_b)
+        self.assertEqual(str(err_a), str(err_b))
+
+    def test_publish_pair_rejects_bad_bundle_name_and_symlinked_dirs(self):
+        import os
+        import tempfile
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from nova_shader.package_v2 import _publish_pair
+
+        temp_base = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "nova-r7-shader-backends" / "pkg"
+        temp_base.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=temp_base) as work:
+            root = Path(work).resolve()
+            dest = root / "shaders" / "web" / "WebGL2"
+            for bad_name in ("../escape.nvsh", "pso_prewarm.json", ".nvsh", "sub/a.nvsh"):
+                with self.subTest(bad_name=bad_name):
+                    self._expect("shader_artifact", _publish_pair, root, dest, bad_name, b"bundle", b"manifest")
+            with patch.object(Path, "is_symlink", lambda p: p == dest):
+                self._expect("shader_artifact", _publish_pair, root, dest, "shaders.nvsh", b"bundle", b"manifest")
+

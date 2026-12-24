@@ -76,6 +76,8 @@ def validate_u32(value, field, *, error_code="shader_schema"):
 
 
 MAX_JSON_DEPTH = 64
+MAX_INCLUDE_DEPTH = 64
+MAX_INCLUDE_FILES = 256
 
 
 def _check_json_depth(value, depth, error_code):
@@ -166,10 +168,21 @@ class ShaderError(ValueError):
 
 
 def relative(root, name):
-    candidate = (root / str(name).replace("\\", "/")).resolve()
-    if not candidate.is_relative_to(root):
+    if not isinstance(name, (str, Path)):
+        raise ShaderError("path", "source path must be a string or Path", name)
+    raw = str(name)
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        raise ShaderError("path", "source path is empty or contains forbidden control characters", name)
+    root_resolved = Path(root).resolve()
+    try:
+        candidate = (root_resolved / raw.replace("\\", "/")).resolve()
+    except (OSError, ValueError) as exc:
+        raise ShaderError("path", f"invalid source path: {exc}", name) from exc
+    if not candidate.is_relative_to(root_resolved):
         raise ShaderError("path", "source escapes repository", name)
-    return candidate.relative_to(root).as_posix()
+    if candidate == root_resolved:
+        raise ShaderError("path", "source must name a file within repository", name)
+    return candidate.relative_to(root_resolved).as_posix()
 
 
 def clean(text):
@@ -189,6 +202,10 @@ def closure(root, main):
             raise ShaderError("cycle", " -> ".join(stack + [name]), origin, line, column)
         if name in files:
             return
+        if len(stack) >= MAX_INCLUDE_DEPTH:
+            raise ShaderError("include", f"include nesting depth exceeds limit {MAX_INCLUDE_DEPTH}", origin, line, column)
+        if len(files) >= MAX_INCLUDE_FILES:
+            raise ShaderError("include", f"include file count exceeds limit {MAX_INCLUDE_FILES}", origin, line, column)
         path = root / name
         try:
             data = path.read_bytes()
@@ -206,6 +223,7 @@ def closure(root, main):
                 include = re.fullmatch(r'"([^"]+)"\s*', directive[1])
                 start = directive.start(1) + 1
                 if (not include or include[1].startswith(("/", "\\")) or "\\" in include[1]
+                        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in include[1])
                         or Path(include[1]).is_absolute() or ":" in include[1]):
                     raise ShaderError("include", "expected a quoted relative include", name, number, start)
                 child = relative(root, Path(name).parent / include[1])
@@ -248,10 +266,17 @@ class Normalized:
 def normalize(request, root=ROOT):
     root = Path(root).resolve()
     source = relative(root, request.source)
+    if source.startswith("-"):
+        raise ShaderError("path", "source path must not start with '-'", source)
     files = closure(root, source)
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", request.shader_id) or ".." in request.shader_id or request.shader_id.startswith("/"):
+    if (not isinstance(request.shader_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_./-]+", request.shader_id)
+            or ".." in request.shader_id
+            or request.shader_id.startswith("/")
+            or request.shader_id.endswith("/")
+            or any(seg in ("", ".", "..") for seg in request.shader_id.split("/"))):
         raise ShaderError("id", "invalid shaderId", source)
-    if not re.fullmatch(NAME, request.entry or ""):
+    if not isinstance(request.entry, str) or not re.fullmatch(NAME, request.entry):
         raise ShaderError("entry", "expected a nonempty entry identifier", source)
     # Anchor request errors at the entry declaration if present, otherwise at the TU start.
     site = (source, 1, 1)
@@ -261,7 +286,7 @@ def normalize(request, root=ROOT):
         if found:
             site = (name, text.count("\n", 0, found.start()) + 1, found.start() - text.rfind("\n", 0, found.start()))
             break
-    if request.stage not in STAGES:
+    if not isinstance(request.stage, str) or request.stage not in STAGES:
         raise ShaderError("stage", f"unknown stage {request.stage!r}", *site)
     suffix = Path(source).suffix.lower()
     if suffix not in (".slang", ".glsl", ".vert", ".frag", ".comp"):
@@ -274,8 +299,16 @@ def normalize(request, root=ROOT):
             raise ShaderError("stage", "stage disagrees with GLSL suffix", *site)
         if not re.match(r"\s*#\s*version\s+450\b", clean(files[source].decode("utf-8-sig"))):
             raise ShaderError("frontend", "expected #version 450", source)
+    if isinstance(request.defines, (str, bytes)):
+        raise ShaderError("define", "defines must be a sequence of definition strings", source)
+    try:
+        raw_defines = list(request.defines)
+    except TypeError as exc:
+        raise ShaderError("define", "defines must be a sequence of definition strings", source) from exc
     macros = {}
-    for define in request.defines:
+    for define in raw_defines:
+        if not isinstance(define, str):
+            raise ShaderError("define", f"invalid definition {define!r}", source)
         key, sep, value = define.partition("=")
         value = value if sep else "1"
         if VOLATILE.search(define):
@@ -283,8 +316,16 @@ def normalize(request, root=ROOT):
         if not re.fullmatch(NAME, key) or not re.fullmatch(r"[A-Za-z0-9_.+-]*", value) or key in macros:
             raise ShaderError("define", f"invalid or duplicate definition {define!r}", source)
         macros[key] = value
-    profiles = set(request.profiles)
-    if not profiles or profiles.difference(PROFILES) or request.surface not in ("direct", "fbo"):
+    if isinstance(request.profiles, (str, bytes)):
+        raise ShaderError("profile", "profiles must be a sequence of target profile names", source)
+    try:
+        raw_profiles = list(request.profiles)
+    except TypeError as exc:
+        raise ShaderError("profile", "profiles must be a sequence of target profile names", source) from exc
+    if any(not isinstance(p, str) for p in raw_profiles):
+        raise ShaderError("profile", "profile names must be strings", source)
+    profiles = set(raw_profiles)
+    if not profiles or profiles.difference(PROFILES) or not isinstance(request.surface, str) or request.surface not in ("direct", "fbo"):
         raise ShaderError("profile", "unknown or empty target selection", source)
     profiles.add("spirv13")
     options = dict(entry=request.entry, stage=request.stage, frontend=frontend, profiles=sorted(profiles),

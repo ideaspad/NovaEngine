@@ -15,7 +15,27 @@ from .metal_bundle import (
     _MTLB_STAGE_TYPE,
     validate_device_library,
 )
-from .request import NAME, Request, ShaderError, canonical_v2, digest
+from .request import NAME, Request, ShaderError, canonical_v2, digest, validate_utf8_name
+
+
+def _has_forbidden_chars(raw: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw)
+
+
+def _safe_env_path() -> str:
+    env_path = os.environ.get("PATH", "")
+    safe = []
+    for entry in env_path.split(os.pathsep):
+        raw = entry.strip()
+        if not raw or _has_forbidden_chars(raw):
+            continue
+        try:
+            p = Path(raw)
+            if p.is_absolute():
+                safe.append(str(p))
+        except (OSError, ValueError):
+            continue
+    return os.pathsep.join(safe)
 
 
 def _version(key: str) -> int:
@@ -120,7 +140,12 @@ def _bind_resources(cross: Cross, compiler, stage: str, reflection: dict) -> dic
         raise ShaderError("shader_stage", "Metal reflection does not match SPIR-V resource slots")
     layout = reflection.get("layout")
     if isinstance(layout, dict) and isinstance(layout.get("resources"), list):
-        reflected_kinds = {(int(r[0]), int(r[1])): r[2] for r in layout["resources"]}
+        reflected_kinds = {}
+        for r in layout["resources"]:
+            if (not isinstance(r, (list, tuple)) or len(r) < 3
+                    or type(r[0]) is not int or type(r[1]) is not int or not isinstance(r[2], str)):
+                raise ShaderError("shader_stage", "malformed Metal reflection layout resource entry")
+            reflected_kinds[(r[0], r[1])] = r[2]
         expected_kinds = {
             slot: _expected_layout_kind(rtype, nw)
             for slot, (_, _, rtype, nw) in variables.items()
@@ -201,13 +226,16 @@ class MetalCompiler:
 
     def translate_stage(self, *, spirv: bytes, stage: str, source_entry: str, reflection: dict,
                         target_entry: str | None = None):
-        if stage not in _MODELS or not re.fullmatch(NAME, source_entry):
+        if (not isinstance(stage, str) or stage not in _MODELS
+                or not isinstance(source_entry, str) or not re.fullmatch(NAME, source_entry)):
             raise ShaderError("shader_stage", "expected vertex, fragment or compute and a source entry")
-        if spirv[:8] != bytes.fromhex("0302230700030100"):
+        if not isinstance(spirv, (bytes, bytearray)) or spirv[:8] != bytes.fromhex("0302230700030100"):
             raise ShaderError("shader_stage", "Metal translation requires validated SPIR-V 1.3")
+        if not isinstance(reflection, dict):
+            raise ShaderError("shader_stage", "Metal reflection must be a JSON object")
         version = (self.msl_version >> 16) * 10000 + ((self.msl_version >> 8) & 255) * 100
         target = ("nova_" + stage) if target_entry is None else target_entry
-        if not re.fullmatch(NAME, target) or len(target.encode("utf-8")) > 127:
+        if not isinstance(target, str) or not re.fullmatch(NAME, target) or len(target.encode("utf-8")) > 127:
             raise ShaderError("shader_stage", "invalid Metal target entry identifier")
         request = Request("metal", "<metal>", source_entry, stage)
         try:
@@ -217,38 +245,92 @@ class MetalCompiler:
             raise ShaderError("toolchain", "missing SPIRV-Cross MSL C API") from exc
         return source, target
 
-    def _run(self, args: list[str], folder: Path, *, source: bytes | None = None) -> str:
+    def _sanitize(self, text: str, folder: Path) -> str:
+        msg = text.replace("\\", "/")
+        cands = [folder]
         try:
-            result = subprocess.run([str(self._xcrun), "--sdk", "iphoneos", *args], cwd=folder,
-                                    input=source, capture_output=True, timeout=120, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            cands.append(folder.resolve())
+        except (OSError, ValueError):
+            pass
+        if self._xcrun is not None:
+            cands.extend([self._xcrun, self._xcrun.parent])
+        for p in sorted({c.as_posix(): c for c in cands}.values(), key=lambda x: len(x.as_posix()), reverse=True):
+            posix = p.as_posix()
+            msg = msg.replace(posix + "/", "").replace(posix, "<stage>" if p in (folder, folder.resolve()) else p.name)
+        return msg.replace(str(folder), "<stage>")
+
+    def _run(self, args: list[str], folder: Path, *, source: bytes | None = None) -> str:
+        if not args:
+            raise ShaderError("toolchain", "xcrun invocation requires arguments")
+        argv = [str(self._xcrun), "--sdk", "iphoneos"]
+        for raw_arg in args:
+            if not isinstance(raw_arg, (str, os.PathLike)):
+                raise ShaderError("toolchain", "xcrun: invalid non-string argument")
+            arg = os.fspath(raw_arg)
+            if not isinstance(arg, str) or any(ch in arg for ch in ("\x00", "\r", "\n")):
+                raise ShaderError("toolchain", "xcrun: argument contains forbidden control characters")
+            argv.append(arg)
+        try:
+            result = subprocess.run(argv, cwd=folder, input=source, capture_output=True,
+                                    shell=False, timeout=120, check=False)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise ShaderError("toolchain", f"xcrun {args[0]} failed: {type(exc).__name__}") from exc
         if result.returncode:
-            output = (result.stderr or result.stdout).decode("utf-8", errors="replace")
-            detail = output.replace(str(folder), "<stage>")[:1500]
+            stderr_text = result.stderr.decode("utf-8", errors="replace").strip()
+            stdout_text = result.stdout.decode("utf-8", errors="replace").strip()
+            output = "\n".join(part for part in (stderr_text, stdout_text) if part)
+            detail = self._sanitize(output, folder)[:1500] if output else f"(exit code {result.returncode})"
             raise ShaderError("compile" if "-o" in args else "toolchain", f"xcrun {args[0]}: {detail}")
         return result.stdout.decode("utf-8", errors="replace").strip()
 
     def _discover(self, folder: Path):
-        command = shutil.which(os.environ.get("NOVA_XCRUN", "xcrun"))
+        raw_cmd = os.environ.get("NOVA_XCRUN", "xcrun")
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip() or _has_forbidden_chars(raw_cmd):
+            raise ShaderError("toolchain", "invalid NOVA_XCRUN path")
+        if ("/" in raw_cmd or "\\" in raw_cmd) and not Path(raw_cmd).is_absolute():
+            raise ShaderError("toolchain", "NOVA_XCRUN with path separators must be absolute")
+        safe_path = _safe_env_path()
+        command = shutil.which(raw_cmd) if Path(raw_cmd).is_absolute() else shutil.which(raw_cmd, path=safe_path)
         if not command:
             raise ShaderError("toolchain", "ios/Metal requires Xcode xcrun and the iPhoneOS Metal toolchain")
-        self._xcrun = Path(command).resolve()
-        metal = Path(self._run(["--find", "metal"], folder))
+        resolved_cmd = Path(command).resolve()
+        if not resolved_cmd.is_file():
+            raise ShaderError("toolchain", "ios/Metal requires Xcode xcrun and the iPhoneOS Metal toolchain")
+        if not Path(raw_cmd).is_absolute():
+            cwd_resolved = Path.cwd().resolve()
+            safe_dirs = {Path(d).resolve() for d in safe_path.split(os.pathsep) if d}
+            if resolved_cmd.parent == cwd_resolved and cwd_resolved not in safe_dirs:
+                raise ShaderError("toolchain", "refusing to execute xcrun from current working directory")
+        self._xcrun = resolved_cmd
+        metal_raw = self._run(["--find", "metal"], folder)
+        if not metal_raw or _has_forbidden_chars(metal_raw):
+            raise ShaderError("toolchain", "incomplete Xcode or iPhoneOS Metal identity")
+        metal = Path(metal_raw)
         sdk = self._run(["--show-sdk-version"], folder)
         sdk_build = self._run(["--show-sdk-build-version"], folder)
         version = self._run(["metal", "--version"], folder)
         xcode = self._run(["xcodebuild", "-version"], folder)
         if not metal.is_absolute() or not metal.is_file() or not (sdk and sdk_build and version and xcode):
             raise ShaderError("toolchain", "incomplete Xcode or iPhoneOS Metal identity")
+        ver_line = self._sanitize(version.splitlines()[0].strip(), folder)
+        xcrun_ver = self._sanitize(f"{' '.join(xcode.split())} iPhoneOS {sdk} {sdk_build}", folder)
+        validate_utf8_name(ver_line, "apple-metal.version", error_code="toolchain")
+        validate_utf8_name(xcrun_ver, "xcrun.version", error_code="toolchain")
+        try:
+            metal_sha = digest(metal.read_bytes())
+            xcrun_sha = digest(self._xcrun.read_bytes())
+        except OSError as exc:
+            raise ShaderError("toolchain", f"cannot read Apple Metal binaries: {exc.strerror or type(exc).__name__}") from exc
         self._apple_tools = [
-            ["apple-metal", version.splitlines()[0], digest(metal.read_bytes())],
+            ["apple-metal", ver_line, metal_sha],
             ["nova-metal", "1", digest(Path(__file__).read_text(encoding="utf-8").encode())],
-            ["xcrun", f"{' '.join(xcode.split())} iPhoneOS {sdk} {sdk_build}", digest(self._xcrun.read_bytes())],
+            ["xcrun", xcrun_ver, xcrun_sha],
         ]
 
     def compile_stage(self, *, spirv: bytes, stage: str, source_entry: str, reflection: dict, directory: Path,
                       target_entry: str | None = None):
+        if not isinstance(reflection, dict) or not isinstance(reflection.get("metalBindings"), list):
+            raise ShaderError("shader_stage", "Metal reflection missing metalBindings list")
         source, entry = self.translate_stage(
             spirv=spirv, stage=stage, source_entry=source_entry, reflection=reflection, target_entry=target_entry,
         )
