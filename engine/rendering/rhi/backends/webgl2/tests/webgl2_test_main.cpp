@@ -774,6 +774,7 @@ void CaseGl11Restore(TestContext& context) {
         return;
     }
     ColorF black{0.0f, 0.0f, 0.0f, 1.0f};
+    const WebGL2StateCacheStats cacheBeforeRestoreDraw = device.GetStateCacheStats();
     const Result<void> drawn = DrawFullscreenAndSubmit(
             device, allocator, pipelineResult.Value(), BindGroupHandle{}, false, quadResult.Value(), 4, 1, targetView,
             16, 16, black);
@@ -781,6 +782,14 @@ void CaseGl11Restore(TestContext& context) {
     if (drawn.IsErr()) {
         PrintDeviceError("GL11.RestoredDraw", drawn.GetError());
     }
+    const WebGL2StateCacheStats cacheAfterRestoreDraw = device.GetStateCacheStats();
+    NOVA_GL_CHECK(context, cacheAfterRestoreDraw.programApplies > cacheBeforeRestoreDraw.programApplies);
+    NOVA_GL_CHECK(context, cacheAfterRestoreDraw.vaoApplies > cacheBeforeRestoreDraw.vaoApplies);
+    NOVA_GL_CHECK(context, cacheAfterRestoreDraw.blendApplies > cacheBeforeRestoreDraw.blendApplies);
+    NOVA_GL_CHECK(context, cacheAfterRestoreDraw.depthApplies > cacheBeforeRestoreDraw.depthApplies);
+    NOVA_GL_CHECK(context, cacheAfterRestoreDraw.cullApplies > cacheBeforeRestoreDraw.cullApplies);
+    NOVA_GL_CHECK(context, cacheAfterRestoreDraw.scissorApplies > cacheBeforeRestoreDraw.scissorApplies);
+    NOVA_GL_CHECK(context, cacheAfterRestoreDraw.viewportApplies > cacheBeforeRestoreDraw.viewportApplies);
     static u8 restoredPixels[16 * 16 * 4];
     const Result<void> read = device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(restoredPixels, sizeof(restoredPixels)));
     NOVA_GL_CHECK(context, read.IsOk());
@@ -3467,6 +3476,884 @@ void CaseGl18FinishAsync(TestContext& context) {
     NOVA_GL_CHECK(context, device.PollGlError() == 0);
 }
 
+// ---------------------------------------------------------------------------
+// Round 6 WebGL2 Command Validation & State Cache Coherence Cases (GL-19..GL-22)
+// ---------------------------------------------------------------------------
+
+void CaseGl19(TestContext& context) {
+    WebGL2Device* devicePtr = g_state.device.Get();
+    NOVA_GL_CHECK(context, devicePtr != nullptr);
+    if (devicePtr == nullptr) {
+        return;
+    }
+    WebGL2Device& device = *devicePtr;
+    const AllocatorContext allocator = g_state.allocator.Context();
+
+    TextureHandle target{};
+    TextureViewHandle view{};
+    NOVA_GL_CHECK(context, MakeTarget(device, 8, 8, target, view));
+    Result<BufferHandle> quadBuf = MakeFloatBuffer(device, kFullPosQuad, 8);
+    Result<PipelineLayoutHandle> emptyPl = MakePipelineLayout(device, nullptr, 0);
+    NOVA_GL_CHECK(context, quadBuf.IsOk() && emptyPl.IsOk());
+    if (quadBuf.IsErr() || emptyPl.IsErr()) {
+        return;
+    }
+    VertexBufferLayout vbl{0, 8, false};
+    VertexAttribute pa{0, 0, VertexFormat::Float32x2, 0};
+    ColorTargetState ct = MakeColorTarget(Format::RGBA8Unorm);
+    Result<RenderPipelineHandle> redPipe = MakePipeline(
+            device, emptyPl.Value(), kFullPosVS, kRedFS, &vbl, 1, &pa, 1, &ct, 1);
+    NOVA_GL_CHECK(context, redPipe.IsOk());
+    if (redPipe.IsErr()) {
+        return;
+    }
+
+    BufferDesc idxDesc;
+    idxDesc.usage = BufferUsage::Index | BufferUsage::CopyDst;
+    idxDesc.memory = MemoryType::Auto;
+    idxDesc.size = 16;
+    Result<BufferHandle> idxBuf = device.CreateBuffer(idxDesc);
+    NOVA_GL_CHECK(context, idxBuf.IsOk());
+    const u16 idxData[6] = {0, 1, 2, 2, 1, 3};
+    if (idxBuf.IsOk()) {
+        NOVA_GL_CHECK(context, device.WriteBuffer(idxBuf.Value(), 0,
+                                                  Span<const u8>(reinterpret_cast<const u8*>(idxData), sizeof(idxData)))
+                                           .IsOk());
+    }
+
+    // 1. Zero-count Draw / DrawIndexed must succeed with zero native draws, zero state-cache
+    //    applies for draw state, and untouched clear pixels.
+    {
+        const WebGL2SyncStats syncBefore = device.GetSyncStats();
+        const WebGL2StateCacheStats cacheBefore = device.GetStateCacheStats();
+        Result<CommandEncoder> encRes =
+                BeginColorPass(device, allocator, view, 8, 8, ColorF{0.0f, 0.0f, 1.0f, 1.0f});
+        NOVA_GL_CHECK(context, encRes.IsOk());
+        if (encRes.IsOk()) {
+            CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+            Result<void> s = enc.SetPipeline(redPipe.Value());
+            if (s.IsOk()) s = enc.SetVertexBuffer(0, quadBuf.Value(), 0);
+            if (s.IsOk() && idxBuf.IsOk()) s = enc.SetIndexBuffer(idxBuf.Value(), IndexFormat::Uint16, 0);
+            if (s.IsOk()) s = enc.Draw(0, 1, 0, 0);
+            if (s.IsOk()) s = enc.Draw(4, 0, 0, 0);
+            if (s.IsOk() && idxBuf.IsOk()) s = enc.DrawIndexed(0, 1, 0, 0, 0);
+            if (s.IsOk() && idxBuf.IsOk()) s = enc.DrawIndexed(6, 0, 0, 0, 0);
+            if (s.IsOk()) s = enc.EndRenderPass();
+            NOVA_GL_CHECK(context, s.IsOk());
+            if (s.IsOk()) {
+                NOVA_GL_CHECK(context, FinishAndSubmit(device, enc).IsOk());
+            }
+        }
+        const WebGL2SyncStats syncAfter = device.GetSyncStats();
+        const WebGL2StateCacheStats cacheAfter = device.GetStateCacheStats();
+        NOVA_GL_CHECK(context, syncAfter.nativeDrawCalls == syncBefore.nativeDrawCalls);
+        NOVA_GL_CHECK(context, cacheAfter.programApplies == cacheBefore.programApplies);
+        NOVA_GL_CHECK(context, cacheAfter.vaoApplies == cacheBefore.vaoApplies);
+        static u8 px[8 * 8 * 4];
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(px, sizeof(px))).IsOk());
+        NOVA_GL_CHECK(context, PixelMatches(px, 4 * 8 + 4, 0, 0, 255, 255, 0));
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 2. Synthetic CommandOp::Draw with non-zero firstInstance must be rejected (UnsupportedPlatform).
+    {
+        CommandStream stream;
+        NOVA_GL_CHECK(context, stream.Initialize(allocator, 2048, 32).IsOk());
+        CommandBeginRenderPassPayload bp{};
+        bp.colorCount = 1u;
+        bp.colorAttachments[0].view = view;
+        bp.colorAttachments[0].loadOp = LoadOp::Clear;
+        bp.colorAttachments[0].storeOp = StoreOp::Store;
+        bp.colorAttachments[0].clearValue = ColorF{0.0f, 0.0f, 0.0f, 1.0f};
+        CommandSetPipelinePayload sp{redPipe.Value()};
+        CommandSetVertexBufferPayload svb{0u, 0u, quadBuf.Value(), 0u};
+        CommandDrawPayload dp{4u, 1u, 0u, 1u}; // firstInstance = 1
+        CommandEndRenderPassPayload ep{1u};
+        NOVA_GL_CHECK(context, stream.Append(CommandOp::BeginRenderPass, &bp, sizeof(bp)).IsOk());
+        NOVA_GL_CHECK(context, stream.Append(CommandOp::SetPipeline, &sp, sizeof(sp)).IsOk());
+        NOVA_GL_CHECK(context, stream.Append(CommandOp::SetVertexBuffer, &svb, sizeof(svb)).IsOk());
+        NOVA_GL_CHECK(context, stream.Append(CommandOp::Draw, &dp, sizeof(dp)).IsOk());
+        NOVA_GL_CHECK(context, stream.Append(CommandOp::EndRenderPass, &ep, sizeof(ep)).IsOk());
+        CommandReference refs[3] = {
+                {ResourceKind::TextureView, view.value},
+                {ResourceKind::RenderPipeline, redPipe.Value().value},
+                {ResourceKind::Buffer, quadBuf.Value().value},
+        };
+        Result<CommandBuffer> synth = CommandBuffer::CreateSyntheticForTest(
+                allocator, stream.Bytes(), {}, {}, Span<const CommandReference>(refs, 3), stream.CommandCount(),
+                device.GetEpoch());
+        NOVA_GL_CHECK(context, synth.IsOk());
+        if (synth.IsOk()) {
+            const u64 drawsBefore = device.GetSyncStats().nativeDrawCalls;
+            const Result<SubmissionToken> res = device.Submit(synth.Value());
+            NOVA_GL_CHECK(context, res.IsErr() && res.Code() == ErrorCode::UnsupportedPlatform);
+            NOVA_GL_CHECK(context, device.GetSyncStats().nativeDrawCalls == drawsBefore);
+        }
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 3. CopyBufferToBuffer: zero-size, overlapping self-copy, OOB copy rejected; non-overlapping self-copy succeeds.
+    BufferDesc copyDesc;
+    copyDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+    copyDesc.memory = MemoryType::Auto;
+    copyDesc.size = 64;
+    Result<BufferHandle> copyBuf = device.CreateBuffer(copyDesc);
+    NOVA_GL_CHECK(context, copyBuf.IsOk());
+    if (copyBuf.IsOk()) {
+        u8 pattern[64];
+        for (u32 i = 0; i < 64u; ++i) {
+            pattern[i] = static_cast<u8>(0x20u + i);
+        }
+        NOVA_GL_CHECK(context, device.WriteBuffer(copyBuf.Value(), 0, Span<const u8>(pattern, sizeof(pattern))).IsOk());
+
+        // Overlapping self-copy through real CommandEncoder (previously triggered GL_INVALID_VALUE!).
+        {
+            const u64 copiesBefore = device.GetSyncStats().nativeCopyCalls;
+            Result<CommandEncoder> encRes = MakeEncoder(device, allocator, "gl19_overlap_copy");
+            NOVA_GL_CHECK(context, encRes.IsOk());
+            if (encRes.IsOk()) {
+                CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+                Result<void> s = enc.CopyBufferToBuffer(copyBuf.Value(), 0, copyBuf.Value(), 8, 16);
+                Result<void> sub = s.IsOk() ? FinishAndSubmit(device, enc) : s;
+                NOVA_GL_CHECK(context, sub.IsErr() && sub.Code() == ErrorCode::InvalidArgument);
+                NOVA_GL_CHECK(context, device.GetSyncStats().nativeCopyCalls == copiesBefore);
+            }
+            NOVA_GL_CHECK(context, device.PollGlError() == 0);
+        }
+
+        // Synthetic zero-size copy and OOB copy rejected.
+        auto submitSyntheticCopy = [&](u64 srcOff, u64 dstOff, u64 sz) -> Result<SubmissionToken> {
+            CommandStream stream;
+            if (stream.Initialize(allocator, 512, 8).IsErr()) {
+                return Result<SubmissionToken>::Failure(Error{ErrorCode::OutOfMemory, StringView("T"), StringView("init"), 0});
+            }
+            CommandCopyBufferToBufferPayload cp{copyBuf.Value(), copyBuf.Value(), srcOff, dstOff, sz};
+            if (stream.Append(CommandOp::CopyBufferToBuffer, &cp, sizeof(cp)).IsErr()) {
+                return Result<SubmissionToken>::Failure(Error{ErrorCode::InternalError, StringView("T"), StringView("app"), 0});
+            }
+            CommandReference ref{ResourceKind::Buffer, copyBuf.Value().value};
+            Result<CommandBuffer> synth = CommandBuffer::CreateSyntheticForTest(
+                    allocator, stream.Bytes(), {}, {}, Span<const CommandReference>(&ref, 1), stream.CommandCount(),
+                    device.GetEpoch());
+            if (synth.IsErr()) {
+                return Result<SubmissionToken>::Failure(synth.GetError());
+            }
+            return device.Submit(synth.Value());
+        };
+        const u64 copiesBeforeBad = device.GetSyncStats().nativeCopyCalls;
+        const Result<SubmissionToken> zeroCopy = submitSyntheticCopy(0, 16, 0);
+        NOVA_GL_CHECK(context, zeroCopy.IsErr() && zeroCopy.Code() == ErrorCode::InvalidArgument);
+        const Result<SubmissionToken> oobSrcCopy = submitSyntheticCopy(56, 0, 16);
+        NOVA_GL_CHECK(context, oobSrcCopy.IsErr() && oobSrcCopy.Code() == ErrorCode::InvalidArgument);
+        const Result<SubmissionToken> oobDstCopy = submitSyntheticCopy(0, 56, 16);
+        NOVA_GL_CHECK(context, oobDstCopy.IsErr() && oobDstCopy.Code() == ErrorCode::InvalidArgument);
+        NOVA_GL_CHECK(context, device.GetSyncStats().nativeCopyCalls == copiesBeforeBad);
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+
+        // Non-overlapping self-copy [0, 16) -> [32, 48) succeeds cleanly and copies exact bytes.
+        {
+            Result<CommandEncoder> encRes = MakeEncoder(device, allocator, "gl19_disjoint_copy");
+            NOVA_GL_CHECK(context, encRes.IsOk());
+            if (encRes.IsOk()) {
+                CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+                Result<void> s = enc.CopyBufferToBuffer(copyBuf.Value(), 0, copyBuf.Value(), 32, 16);
+                NOVA_GL_CHECK(context, s.IsOk());
+                if (s.IsOk()) {
+                    NOVA_GL_CHECK(context, FinishAndSubmit(device, enc).IsOk());
+                }
+            }
+            u8 readBack[64] = {};
+            NOVA_GL_CHECK(context, device.ReadBufferRange(copyBuf.Value(), 0, 64, Span<u8>(readBack, 64)).IsOk());
+            NOVA_GL_CHECK(context, memcmp(readBack + 32, pattern, 16) == 0);
+            NOVA_GL_CHECK(context, device.PollGlError() == 0);
+        }
+    }
+}
+
+void CaseGl20(TestContext& context) {
+    WebGL2Device* devicePtr = g_state.device.Get();
+    NOVA_GL_CHECK(context, devicePtr != nullptr);
+    if (devicePtr == nullptr) {
+        return;
+    }
+    WebGL2Device& device = *devicePtr;
+    const AllocatorContext allocator = g_state.allocator.Context();
+
+    TextureHandle target{};
+    TextureViewHandle view{};
+    NOVA_GL_CHECK(context, MakeTarget(device, 8, 8, target, view));
+    Result<BufferHandle> quadBuf = MakeFloatBuffer(device, kFullPosQuad, 8);
+    Result<PipelineLayoutHandle> emptyPl = MakePipelineLayout(device, nullptr, 0);
+    NOVA_GL_CHECK(context, quadBuf.IsOk() && emptyPl.IsOk());
+    if (quadBuf.IsErr() || emptyPl.IsErr()) {
+        return;
+    }
+    VertexBufferLayout vbl{0, 8, false};
+    VertexAttribute pa{0, 0, VertexFormat::Float32x2, 0};
+    ColorTargetState ct = MakeColorTarget(Format::RGBA8Unorm);
+    Result<RenderPipelineHandle> greenPipe = MakePipeline(
+            device, emptyPl.Value(), kFullPosVS, kGreenFS, &vbl, 1, &pa, 1, &ct, 1);
+    NOVA_GL_CHECK(context, greenPipe.IsOk());
+    if (greenPipe.IsErr()) {
+        return;
+    }
+
+    // 1. OOB vertex range, GLsizei overflow, misaligned vertex offset, non-index buffer bound as index buffer.
+    auto submitSyntheticDraw = [&](u64 vbOffset, u32 vertexCount, u32 instanceCount, u32 firstVertex,
+                                   bool indexed, BufferHandle indexHandle, IndexFormat idxFmt, u64 idxOffset,
+                                   u32 indexCount, u32 firstIndex) -> Result<SubmissionToken> {
+        CommandStream stream;
+        if (stream.Initialize(allocator, 2048, 32).IsErr()) {
+            return Result<SubmissionToken>::Failure(Error{ErrorCode::OutOfMemory, StringView("T"), StringView("init"), 0});
+        }
+        CommandBeginRenderPassPayload bp{};
+        bp.colorCount = 1u;
+        bp.colorAttachments[0].view = view;
+        bp.colorAttachments[0].loadOp = LoadOp::Clear;
+        bp.colorAttachments[0].storeOp = StoreOp::Store;
+        bp.colorAttachments[0].clearValue = ColorF{0.0f, 0.0f, 0.0f, 1.0f};
+        CommandSetPipelinePayload sp{greenPipe.Value()};
+        CommandSetVertexBufferPayload svb{0u, 0u, quadBuf.Value(), vbOffset};
+        CommandEndRenderPassPayload ep{1u};
+        (void)stream.Append(CommandOp::BeginRenderPass, &bp, sizeof(bp));
+        (void)stream.Append(CommandOp::SetPipeline, &sp, sizeof(sp));
+        (void)stream.Append(CommandOp::SetVertexBuffer, &svb, sizeof(svb));
+        CommandReference refs[4] = {
+                {ResourceKind::TextureView, view.value},
+                {ResourceKind::RenderPipeline, greenPipe.Value().value},
+                {ResourceKind::Buffer, quadBuf.Value().value},
+                {ResourceKind::Buffer, indexHandle.value},
+        };
+        u32 refCount = 3u;
+        if (indexed) {
+            CommandSetIndexBufferPayload sib{};
+            sib.buffer = indexHandle;
+            sib.offset = idxOffset;
+            sib.format = idxFmt;
+            (void)stream.Append(CommandOp::SetIndexBuffer, &sib, sizeof(sib));
+            CommandDrawIndexedPayload dip{indexCount, instanceCount, firstIndex, 0, 0u};
+            (void)stream.Append(CommandOp::DrawIndexed, &dip, sizeof(dip));
+            refCount = 4u;
+        } else {
+            CommandDrawPayload dp{vertexCount, instanceCount, firstVertex, 0u};
+            (void)stream.Append(CommandOp::Draw, &dp, sizeof(dp));
+        }
+        (void)stream.Append(CommandOp::EndRenderPass, &ep, sizeof(ep));
+        Result<CommandBuffer> synth = CommandBuffer::CreateSyntheticForTest(
+                allocator, stream.Bytes(), {}, {}, Span<const CommandReference>(refs, refCount),
+                stream.CommandCount(), device.GetEpoch());
+        if (synth.IsErr()) {
+            return Result<SubmissionToken>::Failure(synth.GetError());
+        }
+        return device.Submit(synth.Value());
+    };
+
+    BufferDesc idxDesc;
+    idxDesc.usage = BufferUsage::Index | BufferUsage::CopyDst;
+    idxDesc.memory = MemoryType::Auto;
+    idxDesc.size = 32;
+    Result<BufferHandle> idxBuf = device.CreateBuffer(idxDesc);
+    NOVA_GL_CHECK(context, idxBuf.IsOk());
+    const u32 idx32[6] = {0, 1, 2, 2, 1, 3};
+    if (idxBuf.IsOk()) {
+        NOVA_GL_CHECK(context, device.WriteBuffer(idxBuf.Value(), 0,
+                                                  Span<const u8>(reinterpret_cast<const u8*>(idx32), sizeof(idx32)))
+                                           .IsOk());
+    }
+
+    const u64 drawsBeforeOob = device.GetSyncStats().nativeDrawCalls;
+    // quadBuf has 32 bytes (4 vertices * 8 bytes): vertexCount=5 is OOB!
+    const Result<SubmissionToken> oobVertCount =
+            submitSyntheticDraw(0, 5, 1, 0, false, BufferHandle{}, IndexFormat::Uint16, 0, 0, 0);
+    NOVA_GL_CHECK(context, oobVertCount.IsErr() && oobVertCount.Code() == ErrorCode::InvalidArgument);
+    // firstVertex=2, vertexCount=3 -> 5 vertices > 4!
+    const Result<SubmissionToken> oobFirstVert =
+            submitSyntheticDraw(0, 3, 1, 2, false, BufferHandle{}, IndexFormat::Uint16, 0, 0, 0);
+    NOVA_GL_CHECK(context, oobFirstVert.IsErr() && oobFirstVert.Code() == ErrorCode::InvalidArgument);
+    // GLsizei overflow (> INT32_MAX).
+    const Result<SubmissionToken> overflowVerts =
+            submitSyntheticDraw(0, 0x80000001u, 1, 0, false, BufferHandle{}, IndexFormat::Uint16, 0, 0, 0);
+    NOVA_GL_CHECK(context, overflowVerts.IsErr() && overflowVerts.Code() == ErrorCode::OutOfCapacity);
+    // Misaligned vertex buffer offset (2 bytes).
+    const Result<SubmissionToken> misalignedVb =
+            submitSyntheticDraw(2, 3, 1, 0, false, BufferHandle{}, IndexFormat::Uint16, 0, 0, 0);
+    NOVA_GL_CHECK(context, misalignedVb.IsErr() && misalignedVb.Code() == ErrorCode::InvalidAlignment);
+    // Non-index buffer bound as index buffer.
+    const Result<SubmissionToken> nonIdxAsIdx =
+            submitSyntheticDraw(0, 0, 1, 0, true, quadBuf.Value(), IndexFormat::Uint16, 0, 3, 0);
+    NOVA_GL_CHECK(context, nonIdxAsIdx.IsErr() && nonIdxAsIdx.Code() == ErrorCode::InvalidArgument);
+    if (idxBuf.IsOk()) {
+        // Misaligned Uint32 index offset (2 bytes).
+        const Result<SubmissionToken> misalignedIdx =
+                submitSyntheticDraw(0, 0, 1, 0, true, idxBuf.Value(), IndexFormat::Uint32, 2, 3, 0);
+        NOVA_GL_CHECK(context, misalignedIdx.IsErr() && misalignedIdx.Code() == ErrorCode::InvalidAlignment);
+        // OOB index range (offset 16 + firstIndex 2 * 4 + indexCount 3 * 4 = 36 > 32).
+        const Result<SubmissionToken> oobIdx =
+                submitSyntheticDraw(0, 0, 1, 0, true, idxBuf.Value(), IndexFormat::Uint32, 16, 3, 2);
+        NOVA_GL_CHECK(context, oobIdx.IsErr() && oobIdx.Code() == ErrorCode::InvalidArgument);
+    }
+    NOVA_GL_CHECK(context, device.GetSyncStats().nativeDrawCalls == drawsBeforeOob);
+    NOVA_GL_CHECK(context, device.PollGlError() == 0);
+
+    // 2. Valid DrawIndexed with Uint32 + offset renders exact green pixels.
+    if (idxBuf.IsOk()) {
+        Result<CommandEncoder> encRes =
+                BeginColorPass(device, allocator, view, 8, 8, ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+        NOVA_GL_CHECK(context, encRes.IsOk());
+        if (encRes.IsOk()) {
+            CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+            Result<void> s = enc.SetPipeline(greenPipe.Value());
+            if (s.IsOk()) s = enc.SetVertexBuffer(0, quadBuf.Value(), 0);
+            if (s.IsOk()) s = enc.SetIndexBuffer(idxBuf.Value(), IndexFormat::Uint32, 0);
+            if (s.IsOk()) s = enc.DrawIndexed(6, 1, 0, 0, 0);
+            if (s.IsOk()) s = enc.EndRenderPass();
+            NOVA_GL_CHECK(context, s.IsOk());
+            if (s.IsOk()) {
+                NOVA_GL_CHECK(context, FinishAndSubmit(device, enc).IsOk());
+            }
+        }
+        static u8 px[8 * 8 * 4];
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(px, sizeof(px))).IsOk());
+        NOVA_GL_CHECK(context, PixelMatches(px, 4 * 8 + 4, 0, 255, 0, 255, 0));
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 3. UBO alignment boundary (GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT) + compatible bind-group
+    //    persistence across SetPipeline + bind-group layout mismatch rejection!
+    static constexpr char kUboColorFS[] = R"GLSL(#version 300 es
+precision highp float;
+layout(std140) uniform Tint { vec4 c; };
+out vec4 color;
+void main() { color = c; }
+)GLSL";
+    static constexpr char kUboColorHalfFS[] = R"GLSL(#version 300 es
+precision highp float;
+layout(std140) uniform Tint { vec4 c; };
+out vec4 color;
+void main() { color = vec4(c.rgb * 0.5, 1.0); }
+)GLSL";
+    const u32 uboAlign = static_cast<u32>(device.GetContextInfo().uniformBufferOffsetAlignment);
+    const u32 strideBytes = uboAlign >= 64u ? uboAlign : 64u;
+    BufferDesc uboDesc;
+    uboDesc.usage = BufferUsage::Uniform | BufferUsage::CopyDst;
+    uboDesc.memory = MemoryType::Auto;
+    uboDesc.size = static_cast<u64>(strideBytes) * 2u;
+    Result<BufferHandle> uboBuf = device.CreateBuffer(uboDesc);
+    NOVA_GL_CHECK(context, uboBuf.IsOk());
+    if (uboBuf.IsOk()) {
+        const float c0[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        const float c1[4] = {0.0f, 1.0f, 0.5f, 1.0f};
+        NOVA_GL_CHECK(context, device.WriteBuffer(uboBuf.Value(), 0,
+                                                  Span<const u8>(reinterpret_cast<const u8*>(c0), sizeof(c0))).IsOk());
+        NOVA_GL_CHECK(context, device.WriteBuffer(uboBuf.Value(), strideBytes,
+                                                  Span<const u8>(reinterpret_cast<const u8*>(c1), sizeof(c1))).IsOk());
+    }
+    BindingLayoutEntry uboEntry{0, BindingType::UniformBuffer, ShaderStage::Fragment, 1};
+    Result<BindGroupLayoutHandle> bglA = MakeLayout(device, 0, &uboEntry, 1);
+    BindingLayoutEntry otherEntry{1, BindingType::UniformBuffer, ShaderStage::Fragment, 1};
+    Result<BindGroupLayoutHandle> bglB = MakeLayout(device, 0, &otherEntry, 1);
+    Result<PipelineLayoutHandle> plA = bglA.IsOk() ? MakePipelineLayout(device, &bglA.Value(), 1)
+                                                   : Result<PipelineLayoutHandle>::Failure(bglA.GetError());
+    Result<RenderPipelineHandle> uboPipe1 = plA.IsOk()
+            ? MakePipeline(device, plA.Value(), kFullPosVS, kUboColorFS, &vbl, 1, &pa, 1, &ct, 1)
+            : Result<RenderPipelineHandle>::Failure(plA.GetError());
+    Result<RenderPipelineHandle> uboPipe2 = plA.IsOk()
+            ? MakePipeline(device, plA.Value(), kFullPosVS, kUboColorHalfFS, &vbl, 1, &pa, 1, &ct, 1)
+            : Result<RenderPipelineHandle>::Failure(plA.GetError());
+
+    if (uboBuf.IsOk() && bglA.IsOk() && bglB.IsOk() && uboPipe1.IsOk() && uboPipe2.IsOk()) {
+        // Non-zero aligned UBO offset = strideBytes renders c1 = (0, 255, 128, 255).
+        BindGroupEntry alignedEntry{0, BindGroupResource::FromBuffer(uboBuf.Value(), strideBytes, 16u)};
+        Result<BindGroupHandle> alignedBg = MakeBindGroup(device, bglA.Value(), &alignedEntry, 1);
+        NOVA_GL_CHECK(context, alignedBg.IsOk());
+        // Compatible bind group bound ONCE before SetPipeline(uboPipe1) and reused across SetPipeline(uboPipe2)!
+        if (alignedBg.IsOk()) {
+            Result<CommandEncoder> encRes =
+                    BeginColorPass(device, allocator, view, 8, 8, ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+            NOVA_GL_CHECK(context, encRes.IsOk());
+            if (encRes.IsOk()) {
+                CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+                Result<void> s = enc.SetBindGroup(0, alignedBg.Value());
+                if (s.IsOk()) s = enc.SetVertexBuffer(0, quadBuf.Value(), 0);
+                if (s.IsOk()) s = enc.SetPipeline(uboPipe1.Value());
+                if (s.IsOk()) s = enc.Draw(4, 1, 0, 0);
+                if (s.IsOk()) s = enc.SetPipeline(uboPipe2.Value());
+                if (s.IsOk()) s = enc.Draw(4, 1, 0, 0);
+                if (s.IsOk()) s = enc.EndRenderPass();
+                NOVA_GL_CHECK(context, s.IsOk());
+                if (s.IsOk()) {
+                    NOVA_GL_CHECK(context, FinishAndSubmit(device, enc).IsOk());
+                }
+            }
+            static u8 px[8 * 8 * 4];
+            NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(px, sizeof(px))).IsOk());
+            NOVA_GL_CHECK(context, PixelMatches(px, 4 * 8 + 4, 0, 128, 64, 255, 2));
+            NOVA_GL_CHECK(context, device.PollGlError() == 0);
+        }
+
+        // Wrong bind-group layout (bglB instead of bglA) rejected via synthetic CB with InvalidState.
+        BindGroupEntry wrongLayoutEntry{1, BindGroupResource::FromBuffer(uboBuf.Value(), 0, 16u)};
+        Result<BindGroupHandle> wrongBg = MakeBindGroup(device, bglB.Value(), &wrongLayoutEntry, 1);
+        NOVA_GL_CHECK(context, wrongBg.IsOk());
+        if (wrongBg.IsOk()) {
+            CommandStream stream;
+            NOVA_GL_CHECK(context, stream.Initialize(allocator, 2048, 32).IsOk());
+            CommandBeginRenderPassPayload bp{};
+            bp.colorCount = 1u;
+            bp.colorAttachments[0].view = view;
+            bp.colorAttachments[0].loadOp = LoadOp::Clear;
+            bp.colorAttachments[0].storeOp = StoreOp::Store;
+            CommandSetPipelinePayload sp{uboPipe1.Value()};
+            CommandSetBindGroupPayload sbg{0u, 0u, wrongBg.Value(), {}};
+            CommandSetVertexBufferPayload svb{0u, 0u, quadBuf.Value(), 0u};
+            CommandDrawPayload dp{4u, 1u, 0u, 0u};
+            CommandEndRenderPassPayload ep{1u};
+            (void)stream.Append(CommandOp::BeginRenderPass, &bp, sizeof(bp));
+            (void)stream.Append(CommandOp::SetPipeline, &sp, sizeof(sp));
+            (void)stream.Append(CommandOp::SetBindGroup, &sbg, sizeof(sbg));
+            (void)stream.Append(CommandOp::SetVertexBuffer, &svb, sizeof(svb));
+            (void)stream.Append(CommandOp::Draw, &dp, sizeof(dp));
+            (void)stream.Append(CommandOp::EndRenderPass, &ep, sizeof(ep));
+            CommandReference refs[4] = {
+                    {ResourceKind::TextureView, view.value},
+                    {ResourceKind::RenderPipeline, uboPipe1.Value().value},
+                    {ResourceKind::BindGroup, wrongBg.Value().value},
+                    {ResourceKind::Buffer, quadBuf.Value().value},
+            };
+            Result<CommandBuffer> synth = CommandBuffer::CreateSyntheticForTest(
+                    allocator, stream.Bytes(), {}, {}, Span<const CommandReference>(refs, 4),
+                    stream.CommandCount(), device.GetEpoch());
+            NOVA_GL_CHECK(context, synth.IsOk());
+            if (synth.IsOk()) {
+                const u64 drawsBefore = device.GetSyncStats().nativeDrawCalls;
+                const Result<SubmissionToken> badLayoutSub = device.Submit(synth.Value());
+                NOVA_GL_CHECK(context, badLayoutSub.IsErr() && badLayoutSub.Code() == ErrorCode::InvalidState);
+                NOVA_GL_CHECK(context, device.GetSyncStats().nativeDrawCalls == drawsBefore);
+            }
+            NOVA_GL_CHECK(context, device.PollGlError() == 0);
+        }
+
+        // Zero-size UBO binding rejected cleanly (size == 0 must not reach glBindBufferRange).
+        BindGroupEntry zeroUboEntry{0, BindGroupResource::FromBuffer(uboBuf.Value(), 0, 0u)};
+        Result<BindGroupHandle> zeroBg = MakeBindGroup(device, bglA.Value(), &zeroUboEntry, 1);
+        if (zeroBg.IsOk()) {
+            const Result<void> zeroDraw = DrawFullscreenAndSubmit(
+                    device, allocator, uboPipe1.Value(), zeroBg.Value(), true, quadBuf.Value(), 4, 1, view, 8, 8,
+                    ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+            NOVA_GL_CHECK(context, zeroDraw.IsErr());
+        } else {
+            NOVA_GL_CHECK(context, zeroBg.IsErr());
+        }
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 4. Texture-FBO feedback loop: sampling the active color attachment in the same pass rejected cleanly!
+    {
+        Result<SamplerHandle> samp = MakeNearestSampler(device);
+        BindingLayoutEntry texEntries[2] = {
+                {0, BindingType::SampledTexture, ShaderStage::Fragment, 1},
+                {1, BindingType::Sampler, ShaderStage::Fragment, 1},
+        };
+        Result<BindGroupLayoutHandle> texBgl = MakeLayout(device, 0, texEntries, 2);
+        Result<PipelineLayoutHandle> texPl = texBgl.IsOk() ? MakePipelineLayout(device, &texBgl.Value(), 1)
+                                                           : Result<PipelineLayoutHandle>::Failure(texBgl.GetError());
+        Result<BufferHandle> uvQuad = MakeFloatBuffer(device, kQuadUV, 16);
+        VertexBufferLayout uvVbl{0, 16, false};
+        VertexAttribute uvAttrs[2] = {{0, 0, VertexFormat::Float32x2, 0}, {1, 0, VertexFormat::Float32x2, 8}};
+        Result<RenderPipelineHandle> texPipe = texPl.IsOk()
+                ? MakePipeline(device, texPl.Value(), kFullUVVS, kTexturedColorFS, &uvVbl, 1, uvAttrs, 2, &ct, 1)
+                : Result<RenderPipelineHandle>::Failure(texPl.GetError());
+        if (samp.IsOk() && texBgl.IsOk() && texPipe.IsOk() && uvQuad.IsOk()) {
+            BindGroupEntry fbEntries[2] = {
+                    {0, BindGroupResource::FromTextureView(view)},
+                    {1, BindGroupResource::FromSampler(samp.Value())},
+            };
+            Result<BindGroupHandle> fbBg = MakeBindGroup(device, texBgl.Value(), fbEntries, 2);
+            NOVA_GL_CHECK(context, fbBg.IsOk());
+            if (fbBg.IsOk()) {
+                const u64 drawsBefore = device.GetSyncStats().nativeDrawCalls;
+                const Result<void> fbDraw = DrawFullscreenAndSubmit(
+                        device, allocator, texPipe.Value(), fbBg.Value(), true, uvQuad.Value(), 4, 1, view, 8, 8,
+                        ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+                NOVA_GL_CHECK(context, fbDraw.IsErr() && fbDraw.Code() == ErrorCode::InvalidState);
+                NOVA_GL_CHECK(context, device.GetSyncStats().nativeDrawCalls == drawsBefore);
+                NOVA_GL_CHECK(context, device.PollGlError() == 0);
+            }
+        }
+    }
+}
+
+void CaseGl21(TestContext& context) {
+    WebGL2Device* devicePtr = g_state.device.Get();
+    NOVA_GL_CHECK(context, devicePtr != nullptr);
+    if (devicePtr == nullptr) {
+        return;
+    }
+    WebGL2Device& device = *devicePtr;
+    const AllocatorContext allocator = g_state.allocator.Context();
+
+    TextureHandle target{};
+    TextureViewHandle view{};
+    NOVA_GL_CHECK(context, MakeTarget(device, 16, 16, target, view));
+    Result<BufferHandle> quadBuf = MakeFloatBuffer(device, kFullPosQuad, 8);
+    Result<PipelineLayoutHandle> emptyPl = MakePipelineLayout(device, nullptr, 0);
+    NOVA_GL_CHECK(context, quadBuf.IsOk() && emptyPl.IsOk());
+    if (quadBuf.IsErr() || emptyPl.IsErr()) {
+        return;
+    }
+    VertexBufferLayout vbl{0, 8, false};
+    VertexAttribute pa{0, 0, VertexFormat::Float32x2, 0};
+    ColorTargetState ct = MakeColorTarget(Format::RGBA8Unorm);
+    Result<RenderPipelineHandle> whitePipe = MakePipeline(
+            device, emptyPl.Value(), kFullPosVS, kWhiteFS, &vbl, 1, &pa, 1, &ct, 1);
+    NOVA_GL_CHECK(context, whitePipe.IsOk());
+    if (whitePipe.IsErr()) {
+        return;
+    }
+
+    auto submitWithVpSc = [&](ViewportRect vp, Rect2D sc) -> Result<SubmissionToken> {
+        CommandStream stream;
+        if (stream.Initialize(allocator, 2048, 32).IsErr()) {
+            return Result<SubmissionToken>::Failure(Error{ErrorCode::OutOfMemory, StringView("T"), StringView("init"), 0});
+        }
+        CommandBeginRenderPassPayload bp{};
+        bp.colorCount = 1u;
+        bp.colorAttachments[0].view = view;
+        bp.colorAttachments[0].loadOp = LoadOp::Clear;
+        bp.colorAttachments[0].storeOp = StoreOp::Store;
+        bp.colorAttachments[0].clearValue = ColorF{0.0f, 0.0f, 0.0f, 1.0f};
+        CommandSetPipelinePayload sp{whitePipe.Value()};
+        CommandSetVertexBufferPayload svb{0u, 0u, quadBuf.Value(), 0u};
+        CommandSetViewportPayload svp{vp};
+        CommandSetScissorPayload ssc{sc};
+        CommandDrawPayload dp{4u, 1u, 0u, 0u};
+        CommandEndRenderPassPayload ep{1u};
+        (void)stream.Append(CommandOp::BeginRenderPass, &bp, sizeof(bp));
+        (void)stream.Append(CommandOp::SetPipeline, &sp, sizeof(sp));
+        (void)stream.Append(CommandOp::SetVertexBuffer, &svb, sizeof(svb));
+        (void)stream.Append(CommandOp::SetViewport, &svp, sizeof(svp));
+        (void)stream.Append(CommandOp::SetScissor, &ssc, sizeof(ssc));
+        (void)stream.Append(CommandOp::Draw, &dp, sizeof(dp));
+        (void)stream.Append(CommandOp::EndRenderPass, &ep, sizeof(ep));
+        CommandReference refs[3] = {
+                {ResourceKind::TextureView, view.value},
+                {ResourceKind::RenderPipeline, whitePipe.Value().value},
+                {ResourceKind::Buffer, quadBuf.Value().value},
+        };
+        Result<CommandBuffer> synth = CommandBuffer::CreateSyntheticForTest(
+                allocator, stream.Bytes(), {}, {}, Span<const CommandReference>(refs, 3), stream.CommandCount(),
+                device.GetEpoch());
+        if (synth.IsErr()) {
+            return Result<SubmissionToken>::Failure(synth.GetError());
+        }
+        return device.Submit(synth.Value());
+    };
+
+    static u8 pixels[16 * 16 * 4];
+    auto countWhite = [&]() -> u32 {
+        u32 count = 0u;
+        for (u32 i = 0; i < 16u * 16u; ++i) {
+            if (pixels[i * 4u] > 200u && pixels[i * 4u + 1u] > 200u && pixels[i * 4u + 2u] > 200u) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    // 1. Fractional boundary viewport (0.5, 0.5, 15.5, 15.5) through CommandEncoder -> clamped safely to 15x15.
+    {
+        Result<CommandEncoder> encRes =
+                BeginColorPass(device, allocator, view, 16, 16, ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+        NOVA_GL_CHECK(context, encRes.IsOk());
+        if (encRes.IsOk()) {
+            CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+            Result<void> s = enc.SetPipeline(whitePipe.Value());
+            if (s.IsOk()) s = enc.SetVertexBuffer(0, quadBuf.Value(), 0);
+            if (s.IsOk()) s = enc.SetViewport(ViewportRect{0.5f, 0.5f, 15.5f, 15.5f, 0.0f, 1.0f});
+            if (s.IsOk()) s = enc.SetScissor(Rect2D{0, 0, 16, 16});
+            if (s.IsOk()) s = enc.Draw(4, 1, 0, 0);
+            if (s.IsOk()) s = enc.EndRenderPass();
+            NOVA_GL_CHECK(context, s.IsOk());
+            if (s.IsOk()) {
+                NOVA_GL_CHECK(context, FinishAndSubmit(device, enc).IsOk());
+            }
+        }
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 225u); // 15 * 15
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 2. Oversized scissor (10, 5, 0xFFFFFFFF, 0xFFFFFFFF) clamps safely to (10, 5, 6, 11) -> 66 white pixels.
+    {
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f},
+                                              Rect2D{10, 5, 0xFFFFFFFFu, 0xFFFFFFFFu})
+                                           .IsOk());
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 66u);
+        NOVA_GL_CHECK(context, PixelMatches(pixels, 5 * 16 + 10, 255, 255, 255, 255, 0));
+        NOVA_GL_CHECK(context, PixelMatches(pixels, 15 * 16 + 15, 255, 255, 255, 255, 0));
+        NOVA_GL_CHECK(context, PixelMatches(pixels, 4 * 16 + 10, 0, 0, 0, 255, 0));
+        NOVA_GL_CHECK(context, PixelMatches(pixels, 5 * 16 + 9, 0, 0, 0, 255, 0));
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 3. Out-of-bounds scissor (32, 32, 16, 16) and zero scissor (0, 0, 0, 0) clamp to empty -> 0 white pixels.
+    {
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f},
+                                              Rect2D{32, 32, 16, 16})
+                                           .IsOk());
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 0u);
+
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f},
+                                              Rect2D{0, 0, 0, 0})
+                                           .IsOk());
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 0u);
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 4. Negative/oversized viewport (-8, -4, 100, 100) clamps safely to full 16x16 -> 256 white pixels.
+    {
+        NOVA_GL_CHECK(context, submitWithVpSc(ViewportRect{-8.0f, -4.0f, 100.0f, 100.0f, 0.0f, 1.0f},
+                                              Rect2D{0, 0, 16, 16})
+                                           .IsOk());
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(target, 0, Span<u8>(pixels, sizeof(pixels))).IsOk());
+        NOVA_GL_CHECK(context, countWhite() == 256u);
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 5. Negative scissor origin (-4, -4, 16, 16) rejected cleanly by stream validation with 0 GL errors.
+    {
+        const Result<SubmissionToken> negSc =
+                submitWithVpSc(ViewportRect{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f}, Rect2D{-4, -4, 16, 16});
+        NOVA_GL_CHECK(context, negSc.IsErr() && negSc.Code() == ErrorCode::InvalidArgument);
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+}
+
+void CaseGl22(TestContext& context) {
+    WebGL2Device* devicePtr = g_state.device.Get();
+    NOVA_GL_CHECK(context, devicePtr != nullptr);
+    if (devicePtr == nullptr) {
+        return;
+    }
+    WebGL2Device& device = *devicePtr;
+    const AllocatorContext allocator = g_state.allocator.Context();
+
+    TextureHandle texA{};
+    TextureViewHandle viewA{};
+    TextureHandle texB{};
+    TextureViewHandle viewB{};
+    NOVA_GL_CHECK(context, MakeTarget(device, 8, 8, texA, viewA));
+    NOVA_GL_CHECK(context, MakeTarget(device, 8, 8, texB, viewB));
+    Result<BufferHandle> quadPos = MakeFloatBuffer(device, kFullPosQuad, 8);
+    Result<BufferHandle> quadUv = MakeFloatBuffer(device, kQuadUV, 16);
+    Result<SamplerHandle> sampler = MakeNearestSampler(device);
+    Result<PipelineLayoutHandle> emptyPl = MakePipelineLayout(device, nullptr, 0);
+    NOVA_GL_CHECK(context, quadPos.IsOk() && quadUv.IsOk() && sampler.IsOk() && emptyPl.IsOk());
+    if (quadPos.IsErr() || quadUv.IsErr() || sampler.IsErr() || emptyPl.IsErr()) {
+        return;
+    }
+
+    VertexBufferLayout posVbl{0, 8, false};
+    VertexAttribute posAttr{0, 0, VertexFormat::Float32x2, 0};
+    ColorTargetState noMaskBlend = MakeColorTarget(Format::RGBA8Unorm, true, BlendFactor::SrcAlpha,
+                                                   BlendFactor::OneMinusSrcAlpha, BlendOp::Add, 0x00u);
+    ColorTargetState opaqueCt = MakeColorTarget(Format::RGBA8Unorm);
+    Result<RenderPipelineHandle> maskedPipe = MakePipeline(
+            device, emptyPl.Value(), kFullPosVS, kRedFS, &posVbl, 1, &posAttr, 1, &noMaskBlend, 1);
+    Result<RenderPipelineHandle> greenPipe = MakePipeline(
+            device, emptyPl.Value(), kFullPosVS, kGreenFS, &posVbl, 1, &posAttr, 1, &opaqueCt, 1);
+    Result<RenderPipelineHandle> bluePipe = MakePipeline(
+            device, emptyPl.Value(), kFullPosVS, kBlueFS, &posVbl, 1, &posAttr, 1, &opaqueCt, 1);
+    NOVA_GL_CHECK(context, maskedPipe.IsOk() && greenPipe.IsOk() && bluePipe.IsOk());
+    if (maskedPipe.IsErr() || greenPipe.IsErr() || bluePipe.IsErr()) {
+        return;
+    }
+
+    // 1. After EndRenderPass with narrow scissor + writeMask=0 + blend + offscreen FBO:
+    //    FBO must be unbound (0) and GL_SCISSOR_TEST must be disabled, and a following LoadOp::Load
+    //    pass renders full target cleanly without stale scissor or writeMask.
+    {
+        Rect2D narrow{2, 2, 3, 3};
+        NOVA_GL_CHECK(context, DrawFullscreenAndSubmit(
+                                       device, allocator, maskedPipe.Value(), BindGroupHandle{}, false, quadPos.Value(),
+                                       4, 1, viewA, 8, 8, ColorF{1.0f, 0.0f, 0.0f, 1.0f}, TextureViewHandle{}, 1.0f,
+                                       false, &narrow)
+                                           .IsOk());
+#if defined(__EMSCRIPTEN__)
+        const int fboAfterEnd = EM_ASM_INT({ return GLctx.getParameter(GLctx.FRAMEBUFFER_BINDING) ? 1 : 0; });
+        const int scissorAfterEnd = EM_ASM_INT({ return GLctx.isEnabled(GLctx.SCISSOR_TEST) ? 1 : 0; });
+        NOVA_GL_CHECK(context, fboAfterEnd == 0);
+        NOVA_GL_CHECK(context, scissorAfterEnd == 0);
+#endif
+        // Follow immediately with a LoadOp::Load pass (no clear) using greenPipe.
+        Result<CommandEncoder> encRes = MakeEncoder(device, allocator, "gl22_load_pass");
+        NOVA_GL_CHECK(context, encRes.IsOk());
+        if (encRes.IsOk()) {
+            CommandEncoder enc = static_cast<CommandEncoder&&>(encRes.Value());
+            RenderPassColorAttachment ca;
+            ca.view = viewA;
+            ca.loadOp = LoadOp::Load;
+            ca.storeOp = StoreOp::Store;
+            RenderPassDesc pass;
+            pass.colorAttachments = Span<const RenderPassColorAttachment>(&ca, 1);
+            Result<void> s = enc.BeginRenderPass(pass);
+            if (s.IsOk()) s = enc.SetPipeline(greenPipe.Value());
+            if (s.IsOk()) s = enc.SetVertexBuffer(0, quadPos.Value(), 0);
+            if (s.IsOk()) s = enc.Draw(4, 1, 0, 0);
+            if (s.IsOk()) s = enc.EndRenderPass();
+            NOVA_GL_CHECK(context, s.IsOk());
+            if (s.IsOk()) {
+                NOVA_GL_CHECK(context, FinishAndSubmit(device, enc).IsOk());
+            }
+        }
+        static u8 px[8 * 8 * 4];
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(texA, 0, Span<u8>(px, sizeof(px))).IsOk());
+        NOVA_GL_CHECK(context, PixelMatches(px, 0, 0, 255, 0, 255, 0));
+        NOVA_GL_CHECK(context, PixelMatches(px, 7 * 8 + 7, 0, 255, 0, 255, 0));
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 2. Ping-pong render targets (Pass 1 samples texA -> writes texB; Pass 2 samples texB -> writes texA):
+    //    Proactive unbinding of cached texture units prevents stale feedback-loop GL errors.
+    {
+        BindingLayoutEntry texEntries[2] = {
+                {0, BindingType::SampledTexture, ShaderStage::Fragment, 1},
+                {1, BindingType::Sampler, ShaderStage::Fragment, 1},
+        };
+        Result<BindGroupLayoutHandle> texBgl = MakeLayout(device, 0, texEntries, 2);
+        Result<PipelineLayoutHandle> texPl = texBgl.IsOk() ? MakePipelineLayout(device, &texBgl.Value(), 1)
+                                                           : Result<PipelineLayoutHandle>::Failure(texBgl.GetError());
+        VertexBufferLayout uvVbl{0, 16, false};
+        VertexAttribute uvAttrs[2] = {{0, 0, VertexFormat::Float32x2, 0}, {1, 0, VertexFormat::Float32x2, 8}};
+        Result<RenderPipelineHandle> texPipe = texPl.IsOk()
+                ? MakePipeline(device, texPl.Value(), kFullUVVS, kTexturedColorFS, &uvVbl, 1, uvAttrs, 2, &opaqueCt, 1)
+                : Result<RenderPipelineHandle>::Failure(texPl.GetError());
+        if (texBgl.IsOk() && texPipe.IsOk()) {
+            BindGroupEntry entriesA[2] = {
+                    {0, BindGroupResource::FromTextureView(viewA)},
+                    {1, BindGroupResource::FromSampler(sampler.Value())},
+            };
+            BindGroupEntry entriesB[2] = {
+                    {0, BindGroupResource::FromTextureView(viewB)},
+                    {1, BindGroupResource::FromSampler(sampler.Value())},
+            };
+            Result<BindGroupHandle> bgA = MakeBindGroup(device, texBgl.Value(), entriesA, 2);
+            Result<BindGroupHandle> bgB = MakeBindGroup(device, texBgl.Value(), entriesB, 2);
+            NOVA_GL_CHECK(context, bgA.IsOk() && bgB.IsOk());
+            if (bgA.IsOk() && bgB.IsOk()) {
+                // texA is green from step 1 -> sample texA into texB (texB becomes green).
+                NOVA_GL_CHECK(context, DrawFullscreenAndSubmit(
+                                               device, allocator, texPipe.Value(), bgA.Value(), true, quadUv.Value(), 4,
+                                               1, viewB, 8, 8, ColorF{0.0f, 0.0f, 0.0f, 1.0f})
+                                                   .IsOk());
+                // Now immediately sample texB into texA (texA was bound on unit 0 in previous pass!).
+                NOVA_GL_CHECK(context, DrawFullscreenAndSubmit(
+                                               device, allocator, texPipe.Value(), bgB.Value(), true, quadUv.Value(), 4,
+                                               1, viewA, 8, 8, ColorF{0.0f, 0.0f, 0.0f, 1.0f})
+                                                   .IsOk());
+                static u8 px[8 * 8 * 4];
+                NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(texA, 0, Span<u8>(px, sizeof(px))).IsOk());
+                NOVA_GL_CHECK(context, PixelMatches(px, 4 * 8 + 4, 0, 255, 0, 255, 0));
+                NOVA_GL_CHECK(context, device.PollGlError() == 0);
+            }
+        }
+    }
+
+    // 3. Dry-run mid-pass failure: valid Clear + Draw #1 followed by invalid Draw #2 -> zero GL mutations!
+    {
+        const WebGL2SyncStats before = device.GetSyncStats();
+        CommandStream stream;
+        NOVA_GL_CHECK(context, stream.Initialize(allocator, 2048, 32).IsOk());
+        CommandBeginRenderPassPayload bp{};
+        bp.colorCount = 1u;
+        bp.colorAttachments[0].view = viewA;
+        bp.colorAttachments[0].loadOp = LoadOp::Clear;
+        bp.colorAttachments[0].storeOp = StoreOp::Store;
+        bp.colorAttachments[0].clearValue = ColorF{1.0f, 1.0f, 1.0f, 1.0f};
+        CommandSetPipelinePayload sp{bluePipe.Value()};
+        CommandSetVertexBufferPayload svb{0u, 0u, quadPos.Value(), 0u};
+        CommandDrawPayload goodDraw{4u, 1u, 0u, 0u};
+        CommandDrawPayload badDraw{100u, 1u, 0u, 0u}; // OOB vertexCount!
+        CommandEndRenderPassPayload ep{1u};
+        (void)stream.Append(CommandOp::BeginRenderPass, &bp, sizeof(bp));
+        (void)stream.Append(CommandOp::SetPipeline, &sp, sizeof(sp));
+        (void)stream.Append(CommandOp::SetVertexBuffer, &svb, sizeof(svb));
+        (void)stream.Append(CommandOp::Draw, &goodDraw, sizeof(goodDraw));
+        (void)stream.Append(CommandOp::Draw, &badDraw, sizeof(badDraw));
+        (void)stream.Append(CommandOp::EndRenderPass, &ep, sizeof(ep));
+        CommandReference refs[3] = {
+                {ResourceKind::TextureView, viewA.value},
+                {ResourceKind::RenderPipeline, bluePipe.Value().value},
+                {ResourceKind::Buffer, quadPos.Value().value},
+        };
+        Result<CommandBuffer> synth = CommandBuffer::CreateSyntheticForTest(
+                allocator, stream.Bytes(), {}, {}, Span<const CommandReference>(refs, 3), stream.CommandCount(),
+                device.GetEpoch());
+        NOVA_GL_CHECK(context, synth.IsOk());
+        if (synth.IsOk()) {
+            const Result<SubmissionToken> res = device.Submit(synth.Value());
+            NOVA_GL_CHECK(context, res.IsErr() && res.Code() == ErrorCode::InvalidArgument);
+            const WebGL2SyncStats after = device.GetSyncStats();
+            NOVA_GL_CHECK(context, after.nativeClearCalls == before.nativeClearCalls);
+            NOVA_GL_CHECK(context, after.nativeDrawCalls == before.nativeDrawCalls);
+            NOVA_GL_CHECK(context, after.fencesCreated == before.fencesCreated);
+        }
+        // texA must still hold green from step 2 (not white clear or blue draw).
+        static u8 px[8 * 8 * 4];
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(texA, 0, Span<u8>(px, sizeof(px))).IsOk());
+        NOVA_GL_CHECK(context, PixelMatches(px, 4 * 8 + 4, 0, 255, 0, 255, 0));
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+
+    // 4. Runtime GL error cleanup: inject a live GL error before Submit; ExecuteCommandBuffer must catch it,
+    //    clean up bound FBO/program/VAO/scissor/blend/state cache, leave live gl.getError() == 0, and allow
+    //    subsequent valid passes to render cleanly with 0 GL errors!
+    {
+#if defined(__EMSCRIPTEN__)
+        EM_ASM({ GLctx.enable(0xDEAD); });
+#endif
+        const Result<void> failedRun = DrawFullscreenAndSubmit(
+                device, allocator, maskedPipe.Value(), BindGroupHandle{}, false, quadPos.Value(), 4, 1, viewB, 8, 8,
+                ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+#if defined(__EMSCRIPTEN__)
+        NOVA_GL_CHECK(context, failedRun.IsErr() && failedRun.Code() == ErrorCode::InternalError);
+        const int liveErr = EM_ASM_INT({ return GLctx.getError(); });
+        const int fboBound = EM_ASM_INT({ return GLctx.getParameter(GLctx.FRAMEBUFFER_BINDING) ? 1 : 0; });
+        const int progBound = EM_ASM_INT({ return GLctx.getParameter(GLctx.CURRENT_PROGRAM) ? 1 : 0; });
+        const int vaoBound = EM_ASM_INT({ return GLctx.getParameter(GLctx.VERTEX_ARRAY_BINDING) ? 1 : 0; });
+        const int scissorOn = EM_ASM_INT({ return GLctx.isEnabled(GLctx.SCISSOR_TEST) ? 1 : 0; });
+        const int blendOn = EM_ASM_INT({ return GLctx.isEnabled(GLctx.BLEND) ? 1 : 0; });
+        NOVA_GL_CHECK(context, liveErr == 0);
+        NOVA_GL_CHECK(context, fboBound == 0);
+        NOVA_GL_CHECK(context, progBound == 0);
+        NOVA_GL_CHECK(context, vaoBound == 0);
+        NOVA_GL_CHECK(context, scissorOn == 0);
+        NOVA_GL_CHECK(context, blendOn == 0);
+        // Drain recorded lastGlError once, then subsequent PollGlError() must be 0.
+        const u32 capturedErr = device.PollGlError();
+        NOVA_GL_CHECK(context, capturedErr != 0u);
+        NOVA_GL_CHECK(context, device.PollGlError() == 0u);
+#else
+        (void)failedRun;
+#endif
+        // Subsequent valid draw into a fresh target must succeed with exact blue pixels and 0 GL errors.
+        TextureHandle recoveryTex{};
+        TextureViewHandle recoveryView{};
+        NOVA_GL_CHECK(context, MakeTarget(device, 8, 8, recoveryTex, recoveryView));
+        NOVA_GL_CHECK(context, DrawFullscreenAndSubmit(
+                                       device, allocator, bluePipe.Value(), BindGroupHandle{}, false, quadPos.Value(),
+                                       4, 1, recoveryView, 8, 8, ColorF{0.0f, 0.0f, 0.0f, 1.0f})
+                                           .IsOk());
+        static u8 px[8 * 8 * 4];
+        NOVA_GL_CHECK(context, device.ReadTextureRGBA8TopLeft(recoveryTex, 0, Span<u8>(px, sizeof(px))).IsOk());
+        NOVA_GL_CHECK(context, PixelMatches(px, 4 * 8 + 4, 0, 0, 255, 255, 0));
+        NOVA_GL_CHECK(context, device.PollGlError() == 0);
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -3524,6 +4411,18 @@ int nova_webgl2_phase1() {
     context.EndCase();
     context.BeginCase("GL-17 Shared GL programs, VAO/UBO/Texture cache and force-rebind parity");
     CaseGl17(context);
+    context.EndCase();
+    context.BeginCase("GL-19 Zero-count draws/copies, firstInstance guard and self-copy validation");
+    CaseGl19(context);
+    context.EndCase();
+    context.BeginCase("GL-20 OOB vertex/index offsets, bind-group layout, UBO alignment and feedback loop");
+    CaseGl20(context);
+    context.EndCase();
+    context.BeginCase("GL-21 Scissor/viewport negative and oversized clamping safety");
+    CaseGl21(context);
+    context.EndCase();
+    context.BeginCase("GL-22 Render-pass end state, ping-pong coherence and partial-pass error cleanup");
+    CaseGl22(context);
     context.EndCase();
     context.BeginCase("GL-18 In-stream barriers, bad-tail zero-write, backendId reuse and async fence");
     g_state.gl18CaseOpen = true;

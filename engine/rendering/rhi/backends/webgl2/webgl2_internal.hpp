@@ -322,7 +322,10 @@ struct DrawState {
     rhi::u32 targetHeight = 0;
     rhi::u32 colorCount = 0;
     rhi::TextureHandle colorTextures[4]{};
+    rhi::u32 colorBaseMips[4] = {};
     rhi::Format colorFormats[4] = {};
+    rhi::TextureHandle depthTexture{};
+    rhi::u32 depthBaseMip = 0;
     rhi::Format depthFormat = rhi::Format::Undefined;
     rhi::RenderPipelineHandle pipeline{};
     rhi::BindGroupHandle bindGroups[4]{};
