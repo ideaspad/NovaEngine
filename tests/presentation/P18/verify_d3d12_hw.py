@@ -107,15 +107,24 @@ def _reject_reparse_ancestors(path: Path, label: str = "--output") -> None:
             raise ValueError(f"{label} must not be or traverse a symlink/junction: {ancestor}")
 
 
+def _reject_unc_or_device_prefix(raw_text: str, label: str, context: str = "use") -> None:
+    slash_norm = raw_text.replace("/", "\\")
+    if slash_norm.startswith(("\\\\?\\", "\\\\.\\")):
+        raise ValueError(f"{label} must not {context} a Windows device namespace path: {raw_text}")
+    if slash_norm.startswith("\\\\"):
+        raise ValueError(f"{label} must not {context} a UNC or Windows device namespace path: {raw_text}")
+
+
 def _validate_path_chars(raw_value: str | Path, label: str) -> str:
     text = str(raw_value)
     if not text or not text.strip():
         raise ValueError(f"{label} must be a non-empty path")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
         raise ValueError(f"{label} contains NUL, control, or surrogate characters")
-    if os.name == "nt" and (text.startswith("\\\\?\\") or text.startswith("\\\\.\\")):
-        raise ValueError(f"{label} must not use a Windows device namespace path: {raw_value}")
+    _reject_unc_or_device_prefix(text, label, "use")
     raw = Path(text)
+    if raw.drive:
+        _reject_unc_or_device_prefix(raw.drive, label, "use")
     if raw.drive and not raw.root:
         raise ValueError(f"{label} must not be a drive-relative path: {raw_value}")
     if os.name == "nt":
@@ -134,6 +143,9 @@ def validate_output_dir(raw_output: str | Path, repo_root: Path = REPO_ROOT) -> 
     if raw.is_absolute():
         cur = Path(raw.anchor)
         walk_parts = raw.parts[1:] if raw.anchor else raw.parts
+    elif os.name == "nt" and not raw.drive and raw.root:
+        cur = Path(Path.cwd().anchor)
+        walk_parts = raw.parts[1:]
     else:
         cwd = Path.cwd()
         _reject_reparse_ancestors(cwd, "--output")
@@ -161,6 +173,7 @@ def validate_output_dir(raw_output: str | Path, repo_root: Path = REPO_ROOT) -> 
                 raise ValueError(f"--output or ancestor exists and is not a directory: {cur}")
 
     abs_path = Path(os.path.abspath(text))
+    _reject_unc_or_device_prefix(str(abs_path), "--output", "normalize to")
     if _is_root_path(abs_path):
         raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
     _reject_reparse_ancestors(abs_path, "--output")
@@ -173,6 +186,7 @@ def validate_output_dir(raw_output: str | Path, repo_root: Path = REPO_ROOT) -> 
         raise ValueError(f"--output exists and is not a directory: {abs_path}")
 
     resolved = abs_path.resolve()
+    _reject_unc_or_device_prefix(str(resolved), "--output", "resolve to")
     if _is_root_path(resolved):
         raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
     _reject_reparse_ancestors(resolved, "--output")
@@ -190,10 +204,12 @@ def validate_output_dir(raw_output: str | Path, repo_root: Path = REPO_ROOT) -> 
 def validate_agility_bin(raw_agility: str | Path) -> Path:
     text = _validate_path_chars(raw_agility, "--agility-bin")
     abs_path = Path(os.path.abspath(text))
+    _reject_unc_or_device_prefix(str(abs_path), "--agility-bin", "normalize to")
     _reject_reparse_ancestors(abs_path, "--agility-bin")
     if not abs_path.is_dir():
         raise ValueError(f"--agility-bin does not exist or is not a directory: {abs_path}")
     resolved = abs_path.resolve()
+    _reject_unc_or_device_prefix(str(resolved), "--agility-bin", "resolve to")
     _reject_reparse_ancestors(resolved, "--agility-bin")
     return resolved
 

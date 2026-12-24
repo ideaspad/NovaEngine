@@ -83,12 +83,8 @@ struct Utf8Validation {
 
 [[nodiscard]] constexpr Utf8Decoded DecodeUtf8(const uint8_t* data, size_t size, size_t offset) noexcept {
     Utf8Decoded decoded;
-    if (offset >= size) {
+    if (data == nullptr || offset >= size) {
         decoded.error = Utf8Error::TruncatedSequence;
-        return decoded;
-    }
-    if (data == nullptr) {
-        decoded.error = Utf8Error::InvalidLeadByte;
         return decoded;
     }
     const uint8_t lead = data[offset];
@@ -106,9 +102,13 @@ struct Utf8Validation {
         decoded.error = Utf8Error::InvalidLeadByte;
         return decoded;
     }
-    const size_t available = size - offset;
-    const uint32_t checkCount =
-        available < static_cast<size_t>(length) ? static_cast<uint32_t>(available) : length;
+    // Precedence contract: lead byte -> truncation -> continuation bytes ->
+    // overlong -> surrogate -> out-of-range. Strict Unicode Table 3-7 validity
+    // is enforced before any code point is accepted.
+    if (static_cast<size_t>(length) > size - offset) {
+        decoded.error = Utf8Error::TruncatedSequence;
+        return decoded;
+    }
     uint32_t codePoint = 0;
     if (length == 2) {
         codePoint = lead & 0x1Fu;
@@ -117,38 +117,13 @@ struct Utf8Validation {
     } else {
         codePoint = lead & 0x07u;
     }
-    // Validate all present continuation bytes (including Unicode Table 3-7
-    // second-byte restrictions) before reporting truncation, so ill-formed
-    // prefixes never masquerade as valid truncated sequences.
-    for (uint32_t i = 1; i < checkCount; ++i) {
+    for (uint32_t i = 1; i < length; ++i) {
         const uint8_t continuation = data[offset + i];
         if (!IsUtf8Continuation(continuation)) {
             decoded.error = Utf8Error::InvalidContinuation;
             return decoded;
         }
-        if (i == 1u) {
-            if (lead == 0xE0u && continuation < 0xA0u) {
-                decoded.error = Utf8Error::OverlongEncoding;
-                return decoded;
-            }
-            if (lead == 0xEDu && continuation >= 0xA0u) {
-                decoded.error = Utf8Error::SurrogateCodePoint;
-                return decoded;
-            }
-            if (lead == 0xF0u && continuation < 0x90u) {
-                decoded.error = Utf8Error::OverlongEncoding;
-                return decoded;
-            }
-            if (lead == 0xF4u && continuation >= 0x90u) {
-                decoded.error = Utf8Error::CodePointOutOfRange;
-                return decoded;
-            }
-        }
         codePoint = (codePoint << 6) | (continuation & 0x3Fu);
-    }
-    if (available < static_cast<size_t>(length)) {
-        decoded.error = Utf8Error::TruncatedSequence;
-        return decoded;
     }
     uint32_t minimum = 0;
     if (length == 2) {
