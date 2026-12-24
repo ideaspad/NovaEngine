@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "diag_profile.hpp"
 #include "math/rect2.hpp"
@@ -15,10 +16,26 @@
 
 namespace nova::diag {
 
+static_assert(NOVA_DIAG_IS_SHIPPING == 0, "DebugDraw API must be compiled out in Shipping builds");
+
 enum class DebugDrawSpace : uint8_t {
     World = 0,
     Screen = 1,
 };
+
+[[nodiscard]] constexpr bool IsValidDebugDrawSpace(DebugDrawSpace space) noexcept {
+    return space == DebugDrawSpace::World || space == DebugDrawSpace::Screen;
+}
+
+[[nodiscard]] constexpr const char* DebugDrawSpaceName(DebugDrawSpace space) noexcept {
+    switch (space) {
+        case DebugDrawSpace::World:
+            return "World";
+        case DebugDrawSpace::Screen:
+            return "Screen";
+    }
+    return "Unknown";
+}
 
 struct DebugLine2D {
     Vec2 a{};
@@ -66,6 +83,37 @@ struct DebugDrawBudget {
     uint32_t maxRects2D = 2048;
     uint32_t maxCircles2D = 1024;
     uint32_t maxMarkers2D = 1024;
+
+    [[nodiscard]] constexpr bool IsZero() const noexcept {
+        return maxLines2D == 0u && maxRects2D == 0u && maxCircles2D == 0u && maxMarkers2D == 0u;
+    }
+
+    [[nodiscard]] constexpr bool TryComputeTotalBytes(size_t& outBytes) const noexcept {
+        constexpr size_t kMaxSize = static_cast<size_t>(-1);
+        if (static_cast<size_t>(maxLines2D) > kMaxSize / sizeof(DebugLine2D) ||
+            static_cast<size_t>(maxRects2D) > kMaxSize / sizeof(DebugRect2D) ||
+            static_cast<size_t>(maxCircles2D) > kMaxSize / sizeof(DebugCircle2D) ||
+            static_cast<size_t>(maxMarkers2D) > kMaxSize / sizeof(DebugMarker2D)) {
+            return false;
+        }
+        const size_t bLines = static_cast<size_t>(maxLines2D) * sizeof(DebugLine2D);
+        const size_t bRects = static_cast<size_t>(maxRects2D) * sizeof(DebugRect2D);
+        const size_t bCircles = static_cast<size_t>(maxCircles2D) * sizeof(DebugCircle2D);
+        const size_t bMarkers = static_cast<size_t>(maxMarkers2D) * sizeof(DebugMarker2D);
+        if (bLines > kMaxSize - bRects) {
+            return false;
+        }
+        const size_t s1 = bLines + bRects;
+        if (s1 > kMaxSize - bCircles) {
+            return false;
+        }
+        const size_t s2 = s1 + bCircles;
+        if (s2 > kMaxSize - bMarkers) {
+            return false;
+        }
+        outBytes = s2 + bMarkers;
+        return true;
+    }
 };
 
 struct DebugDrawFrameStats {
@@ -162,6 +210,9 @@ class DebugDraw2D {
 public:
     explicit DebugDraw2D(DebugDrawCollector* collector) noexcept : m_collector(collector) {}
 
+    [[nodiscard]] bool IsValid() const noexcept { return m_collector != nullptr && m_collector->IsInitialized(); }
+    [[nodiscard]] explicit operator bool() const noexcept { return IsValid(); }
+
     bool Line(Vec2 a, Vec2 b, ColorRGBA8 color, DebugDrawSpace space = DebugDrawSpace::World, uint64_t worldKey = 0,
               uint32_t layer = 0, float durationSec = 0.0f) noexcept;
     bool Rect(Rect2 rect, ColorRGBA8 color, bool filled = false, DebugDrawSpace space = DebugDrawSpace::World,
@@ -181,11 +232,26 @@ private:
     DebugDrawCollector* m_collector = nullptr;
 };
 
+static_assert(sizeof(DebugDrawSpace) == 1u, "DebugDrawSpace ABI size invariant");
+static_assert(IsValidDebugDrawSpace(DebugDrawSpace::World) && IsValidDebugDrawSpace(DebugDrawSpace::Screen) &&
+                  !IsValidDebugDrawSpace(static_cast<DebugDrawSpace>(2u)),
+              "DebugDrawSpace validation invariant");
+static_assert(std::is_trivially_copyable_v<DebugLine2D> && std::is_aggregate_v<DebugLine2D>);
+static_assert(std::is_trivially_copyable_v<DebugRect2D> && std::is_aggregate_v<DebugRect2D>);
+static_assert(std::is_trivially_copyable_v<DebugCircle2D> && std::is_aggregate_v<DebugCircle2D>);
+static_assert(std::is_trivially_copyable_v<DebugMarker2D> && std::is_aggregate_v<DebugMarker2D>);
+static_assert(std::is_trivially_copyable_v<DebugDrawBudget> && std::is_aggregate_v<DebugDrawBudget>);
+static_assert(std::is_trivially_copyable_v<DebugDrawFrameStats> && std::is_aggregate_v<DebugDrawFrameStats>);
+static_assert(!std::is_copy_constructible_v<DebugDrawCollector> && !std::is_copy_assignable_v<DebugDrawCollector>);
+static_assert(!std::is_move_constructible_v<DebugDrawCollector> && !std::is_move_assignable_v<DebugDrawCollector>);
+static_assert(std::is_nothrow_destructible_v<DebugDrawCollector>);
+static_assert(std::is_trivially_copyable_v<DebugDraw2D> && sizeof(DebugDraw2D) == sizeof(DebugDrawCollector*));
+
 } // namespace nova::diag
 
 #    define NOVA_DEBUG_DRAW(expr) ((void)(expr))
-#    define NOVA_DEBUG_DRAW_BEGIN_FRAME(collector, frameId, deltaSec) ((collector).BeginFrame((frameId), (deltaSec)))
-#    define NOVA_DEBUG_DRAW_END_FRAME(collector) ((collector).EndFrame())
+#    define NOVA_DEBUG_DRAW_BEGIN_FRAME(collector, frameId, deltaSec) ((void)(collector).BeginFrame((frameId), (deltaSec)))
+#    define NOVA_DEBUG_DRAW_END_FRAME(collector) ((void)(collector).EndFrame())
 #    define NOVA_DEBUG_DRAW_LINE_2D(collector, a, b, color, space, worldKey, layer, durationSec)                       \
         ((void)(collector).Draw2D().Line((a), (b), (color), (space), (worldKey), (layer), (durationSec)))
 #    define NOVA_DEBUG_DRAW_RECT_2D(collector, rect, color, filled, space, worldKey, layer, durationSec)               \
@@ -198,6 +264,8 @@ private:
                                                     (durationSec)))
 
 #else // NOVA_DIAG_ENABLE_DEBUG_DRAW == 0 (Shipping)
+
+static_assert(NOVA_DIAG_IS_SHIPPING == 1, "NOVA_DIAG_ENABLE_DEBUG_DRAW == 0 must only occur in Shipping");
 
 // Compile-time complete removal in Shipping:
 // - ZERO DebugDraw types or functions declared or linked
