@@ -1,5 +1,6 @@
 #include "runtime_app_internal.hpp"
 
+#include "asset_manager.hpp"
 #include "presentation/sprites/sprite_types.hpp"
 #include "png_decoder_2d.hpp"
 
@@ -15,9 +16,29 @@ void DestroyRuntimeJobPipelineState(Runtime2DAppImpl& impl) noexcept;
 void UpdateRuntimeJobPipelineConfig(Runtime2DAppImpl& impl, int32_t configuredPolicy, uint32_t visibilityGrain,
                                     uint32_t transformGrain) noexcept;
 [[nodiscard]] RuntimeJobDiagnostics BuildRuntimeJobDiagnostics(const Runtime2DAppImpl& impl) noexcept;
+
+[[nodiscard]] Result<void> CreateRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept;
+void DestroyRuntimeAssetMemoryState(Runtime2DAppImpl& impl) noexcept;
+void ReleaseRuntimeDomainHookSlot(const void* implRaw) noexcept;
+[[nodiscard]] Result<void> TrackRuntimeCoreUiAsset(Runtime2DAppImpl& impl, uint64_t guid, asset::AssetType type,
+                                                   Span<const uint8_t> bytes,
+                                                   asset::AssetResidencyTier tier) noexcept;
+[[nodiscard]] Result<void> TrackRuntimeInitialProjectTexture(Runtime2DAppImpl& impl, uint64_t assetId, uint32_t width,
+                                                             uint32_t height, Span<const uint8_t> rgbaPixels) noexcept;
 } // namespace internal
 
 namespace {
+
+inline constexpr uint64_t kCoreHudRmlAssetGuid = UINT64_C(0xF001000000000001);
+inline constexpr uint64_t kCoreHudRcssAssetGuid = UINT64_C(0xF001000000000002);
+inline constexpr uint64_t kCoreUiFontAtlasAssetGuid = UINT64_C(0xF001000000000003);
+
+[[nodiscard]] uint64_t ProjectUiFileAssetGuid(StringView path) noexcept {
+    const uint64_t hash =
+        (!path.IsEmpty() && path.Data() != nullptr) ? Fnv1a64(path.Data(), path.Size()) : UINT64_C(1);
+    const uint64_t masked = hash & UINT64_C(0x0000FFFFFFFFFFFF);
+    return UINT64_C(0xF002000000000000) | (masked != 0u ? masked : UINT64_C(1));
+}
 
 std::atomic<uint64_t> gNextRuntimeSessionId{1u};
 
@@ -134,6 +155,11 @@ std::atomic<uint64_t> gNextRuntimeSessionId{1u};
             image.assetId, image.width, image.height, decoded.Value().rgba.AsSpan(), image.premultiplied);
         if (uploaded.IsErr()) {
             return MakeRuntimeError(uploaded.Code(), "initial project texture upload failed", position);
+        }
+        const auto tracked = TrackRuntimeInitialProjectTexture(app, image.assetId, image.width, image.height,
+                                                               decoded.Value().rgba.AsSpan());
+        if (tracked.IsErr()) {
+            return MakeRuntimeError(tracked.Code(), "initial project texture residency tracking failed", position);
         }
     }
     return Result<void>::Success();
@@ -1411,6 +1437,9 @@ Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, Packa
         }
     }
     if (step.IsOk()) {
+        step = CreateRuntimeAssetMemoryState(*m_impl);
+    }
+    if (step.IsOk()) {
         m_impl->loc = MakeUnique<i18n::LocalizationServer>(m_impl->allocator, m_impl->allocator);
         if (!m_impl->loc) {
             step = Result<void>::Failure(
@@ -1792,6 +1821,43 @@ Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, Packa
                 m_impl->windowStackLocaleAttached = true;
             }
         }
+        if (step.IsOk()) {
+            // Pin core UI font atlas descriptor & core HUD/project UI documents in C12 AssetManager (0 B overshoot).
+            const uint8_t kCoreFontAtlasDescriptor[] = {
+                'N', 'B', 'L', '1',
+                0x00u, 0x02u, // pageWidth = 512
+                0x00u, 0x02u, // pageHeight = 512
+                0x02u, 0x01u, // maxPages = 2, paddingPx = 1
+            };
+            step = TrackRuntimeCoreUiAsset(*m_impl, kCoreUiFontAtlasAssetGuid, asset::AssetType::Blob,
+                                           Span<const uint8_t>(kCoreFontAtlasDescriptor, sizeof(kCoreFontAtlasDescriptor)),
+                                           asset::AssetResidencyTier::Pinned);
+        }
+        if (step.IsOk() && !config.rmlOverrideUtf8.IsEmpty() && config.rmlOverrideUtf8.Data() != nullptr) {
+            step = TrackRuntimeCoreUiAsset(
+                *m_impl, kCoreHudRmlAssetGuid, asset::AssetType::UIDocument,
+                Span<const uint8_t>(reinterpret_cast<const uint8_t*>(config.rmlOverrideUtf8.Data()),
+                                    config.rmlOverrideUtf8.Size()),
+                asset::AssetResidencyTier::Pinned);
+        }
+        if (step.IsOk() && !config.rcssOverrideUtf8.IsEmpty() && config.rcssOverrideUtf8.Data() != nullptr) {
+            step = TrackRuntimeCoreUiAsset(
+                *m_impl, kCoreHudRcssAssetGuid, asset::AssetType::UIStyle,
+                Span<const uint8_t>(reinterpret_cast<const uint8_t*>(config.rcssOverrideUtf8.Data()),
+                                    config.rcssOverrideUtf8.Size()),
+                asset::AssetResidencyTier::Pinned);
+        }
+        for (size_t i = 0u; step.IsOk() && i < config.initialProjectUiFiles.Size(); ++i) {
+            const auto& f = config.initialProjectUiFiles.Data()[i];
+            if (!f.contentUtf8.IsEmpty() && f.contentUtf8.Data() != nullptr) {
+                const asset::AssetType uiType =
+                    f.path.EndsWith(".rml") ? asset::AssetType::UIDocument : asset::AssetType::UIStyle;
+                step = TrackRuntimeCoreUiAsset(
+                    *m_impl, ProjectUiFileAssetGuid(f.path), uiType,
+                    Span<const uint8_t>(reinterpret_cast<const uint8_t*>(f.contentUtf8.Data()), f.contentUtf8.Size()),
+                    asset::AssetResidencyTier::Pinned);
+            }
+        }
     }
 #endif
     if (step.IsOk() && !m_impl->uiEnabled && !config.initialProjectUiFiles.IsEmpty()) {
@@ -1997,6 +2063,12 @@ Result<void> Runtime2DApp::RegisterProjectUiFile(StringView path, StringView con
         // on_reset has already registered typed fields. Only add missing bindings.
         step = AutoBindInlineRmlDeclarations(m_impl->uiWindowStack, contentUtf8);
     }
+    if (step.IsOk() && !contentUtf8.IsEmpty() && contentUtf8.Data() != nullptr) {
+        step = TrackRuntimeCoreUiAsset(
+            *m_impl, ProjectUiFileAssetGuid(path), rml ? asset::AssetType::UIDocument : asset::AssetType::UIStyle,
+            Span<const uint8_t>(reinterpret_cast<const uint8_t*>(contentUtf8.Data()), contentUtf8.Size()),
+            asset::AssetResidencyTier::Pinned);
+    }
     return step;
 #else
     (void)path;
@@ -2158,7 +2230,9 @@ void Runtime2DApp::Shutdown() noexcept {
             m_impl->visibleBindingsScratch.Reset();
             DestroyRuntimeJobPipelineState(*m_impl);
 
+            m_impl->scriptLevels.Reset();
             m_impl->hostServices.Reset();
+            DestroyRuntimeAssetMemoryState(*m_impl);
             m_impl->subsystemsShutDown = true;
         }
 
@@ -2183,6 +2257,7 @@ void Runtime2DApp::Shutdown() noexcept {
         void* rawImpl = m_impl;
         m_impl->~Runtime2DAppImpl();
         m_impl = nullptr;
+        ReleaseRuntimeDomainHookSlot(rawImpl);
         if (!m_finalReleases.DrainDetached(m_allocator) ||
             !m_allocator.DeallocateRaw(rawImpl, sizeof(Runtime2DAppImpl), alignof(Runtime2DAppImpl))) {
             m_retainedImplStorage = rawImpl;

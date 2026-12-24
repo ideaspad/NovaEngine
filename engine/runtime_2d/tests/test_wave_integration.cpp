@@ -24,13 +24,20 @@
 #include <string.h>
 #include <utility>
 
+#include "accounting/host_memory_trim.hpp"
+#include "accounting/memory_residency.hpp"
+#include "action_map.hpp"
 #include "ai_probe.hpp"
 #include "backends/null/null_device.hpp"
 #include "batcher2d.hpp"
+#include "camera2d_controller.hpp"
+#include "camera2d_system.hpp"
 #include "complex_text.hpp"
 #include "data/nef1_compiler.hpp"
 #include "diagnostics.hpp"
+#include "geometry/painter_2d.hpp"
 #include "graphics2d.hpp"
+#include "input_router.hpp"
 #include "memory/allocator.hpp"
 #include "presentation/vfx/live_vfx_multi_node.hpp"
 #include "registry/schema_evolution.hpp"
@@ -40,6 +47,10 @@
 #include "ui_dom.hpp"
 #include "ui_system.hpp"
 #include "ui_window_stack.hpp"
+
+#include "../../asset/asset_manager.hpp"
+#include "../../presentation/tween/tween.hpp"
+#include "../../scene/prefab/prefab.hpp"
 
 namespace nova::runtime2d {
 // Runtime2D UI component & Wave 5 rich-text/chat facade functions (runtime_app_ui_assets.cpp / runtime_ui_transaction.cpp).
@@ -60,6 +71,32 @@ namespace nova::runtime2d {
 [[nodiscard]] Result<ui::UiChatLogStats> QueryScriptUiChatLogStats(const Runtime2DApp& app, StringView chatId) noexcept;
 [[nodiscard]] Result<ui::UiChatMessage> QueryScriptUiChatMessage(const Runtime2DApp& app, StringView chatId,
                                                                  uint32_t filteredIndex) noexcept;
+
+// Wave 10 C02/C12 Asset Residency, Transactional Hot-Reload & Host Memory Trim facade functions (runtime_project_textures.cpp).
+[[nodiscard]] MemoryTrimResult TrimRuntime2DHostMemory(Runtime2DApp& app, uint64_t targetBytes = UINT64_MAX) noexcept;
+[[nodiscard]] asset::AssetManager::ResidencyBreakdown QueryRuntime2DAssetResidencyBreakdown(
+    const Runtime2DApp& app) noexcept;
+[[nodiscard]] bool QueryRuntime2DMemoryResidencyReport(const Runtime2DApp& app,
+                                                       MemoryDomainResidencyReport& outReport) noexcept;
+[[nodiscard]] Result<void> ConfigureRuntime2DAssetBudget(Runtime2DApp& app, uint64_t totalBudgetBytes,
+                                                         uint64_t maxPinnedBytes) noexcept;
+[[nodiscard]] Result<void> SetRuntime2DProjectTextureResidencyTier(Runtime2DApp& app, uint64_t assetId,
+                                                                   asset::AssetResidencyTier tier) noexcept;
+[[nodiscard]] Result<asset::AssetResidencyTier> GetRuntime2DProjectTextureResidencyTier(
+    const Runtime2DApp& app, uint64_t assetId) noexcept;
+[[nodiscard]] Result<asset::ReadLease> AcquireRuntime2DProjectTextureLease(Runtime2DApp& app,
+                                                                           uint64_t assetId) noexcept;
+[[nodiscard]] Result<asset::ReloadTransaction> BeginRuntime2DProjectTextureReload(
+    Runtime2DApp& app, uint64_t assetId, uint32_t width, uint32_t height, Span<const uint8_t> rgbaPixels,
+    bool premultiplied = false) noexcept;
+[[nodiscard]] Result<asset::AssetVersion> CommitRuntime2DProjectTextureReload(
+    Runtime2DApp& app, const asset::ReloadTransaction& tx) noexcept;
+[[nodiscard]] Result<void> RollbackRuntime2DProjectTextureReload(Runtime2DApp& app,
+                                                                 const asset::ReloadTransaction& tx) noexcept;
+[[nodiscard]] Result<void> RegisterRuntime2DCacheAsset(
+    Runtime2DApp& app, asset::AssetKey key, Span<const uint8_t> payloadBytes,
+    asset::AssetResidencyTier tier = asset::AssetResidencyTier::Evictable) noexcept;
+[[nodiscard]] Result<void> SetRuntime2DAssetPoolPinned(Runtime2DApp& app, bool pinned) noexcept;
 } // namespace nova::runtime2d
 
 namespace {
@@ -1112,6 +1149,683 @@ bool VerifyC19SchemaEvolutionAndMigration(AllocatorContext alloc) noexcept {
     return true;
 }
 
+// ============================================================================
+// Wave 9 & Wave 10 Full-Stack Subsystem Verifiers (strictly zero-STL)
+// ============================================================================
+
+bool VerifyWave9SceneSpatialAndPrefabBatchRollback(AllocatorContext alloc) noexcept {
+    WorldManager wm(alloc, UINT64_C(0x9001), 1u);
+    auto wkRes = wm.Create(64u);
+    OK(wkRes);
+    SceneWorld* world = wm.Find(wkRes.Value());
+    CHECK(world != nullptr);
+    OK(world->Reserve2DComponents(64u));
+
+    // Spawn 5 entities at known world positions with layer/flag metadata & bounds.
+    struct Spec {
+        uint64_t uuidLow;
+        float x;
+        float y;
+        uint32_t layer;
+        uint32_t flags;
+        bool active;
+    };
+    const Spec specs[5] = {
+        {50u, 100.0f, 100.0f, 0x1u, 0x01u, true},
+        {20u, 120.0f, 105.0f, 0x1u, 0x02u, true},
+        {30u, 150.0f, 110.0f, 0x2u, 0x01u, true},
+        {40u, 500.0f, 500.0f, 0x1u, 0x01u, true},
+        {10u, 110.0f, 102.0f, 0x1u, 0x01u, false}, // inactive
+    };
+    EntityHandle handles[5]{};
+    for (size_t i = 0u; i < 5u; ++i) {
+        Transform2D tr = Transform2D::Identity();
+        tr.m02 = specs[i].x;
+        tr.m12 = specs[i].y;
+        auto hRes = world->Spawn(EntityUUID{UINT64_C(0x9000), specs[i].uuidLow}, Attributes{}, tr);
+        OK(hRes);
+        handles[i] = hRes.Value();
+        MetaComponent meta{};
+        meta.layerMask = specs[i].layer;
+        meta.flags = specs[i].flags;
+        meta.active = specs[i].active;
+        OK(world->SetMeta(handles[i], meta));
+        EntityPropsComponent props{};
+        props.width = 16.0f;
+        props.height = 16.0f;
+        OK(world->SetEntityProps(handles[i], props));
+    }
+    OK(world->Refresh());
+
+    // 1. QueryEntitiesInRect: canonical EntityUUID ordering + activeOnly + truncation.
+    EntityHandle rectHits[4]{};
+    SpatialQueryFilter filter{};
+    filter.layerMask = 0x3u;
+    filter.activeOnly = true;
+    auto rectRes = world->QueryEntitiesInRect(Rect2(Vec2(80.0f, 80.0f), Vec2(90.0f, 60.0f)),
+                                              Span<EntityHandle>(rectHits, 4u), filter);
+    OK(rectRes);
+    CHECK(rectRes.Value().totalMatched == 3u && rectRes.Value().written == 3u && !rectRes.Value().truncated);
+    // Canonical UUID order: low=20, 30, 50 (inactive low=10 excluded, far low=40 excluded).
+    CHECK(world->Id(rectHits[0]).low == 20u);
+    CHECK(world->Id(rectHits[1]).low == 30u);
+    CHECK(world->Id(rectHits[2]).low == 50u);
+
+    // Bounded output buffer truncates cleanly while reporting exact totalMatched.
+    EntityHandle smallBuf[2]{};
+    auto truncRes = world->QueryEntitiesInRect(Rect2(Vec2(80.0f, 80.0f), Vec2(90.0f, 60.0f)),
+                                               Span<EntityHandle>(smallBuf, 2u), filter);
+    OK(truncRes);
+    CHECK(truncRes.Value().written == 2u && truncRes.Value().totalMatched == 3u && truncRes.Value().truncated);
+
+    // 2. QueryEntitiesInRadius with layer mask & self-exclusion.
+    SpatialQueryFilter radFilter{};
+    radFilter.layerMask = 0x1u;
+    radFilter.activeOnly = true;
+    radFilter.exclude = handles[0]; // exclude low=50 at (100,100)
+    EntityHandle radHits[4]{};
+    auto radRes = world->QueryEntitiesInRadius(Vec2(100.0f, 100.0f), 40.0f, Span<EntityHandle>(radHits, 4u), radFilter);
+    OK(radRes);
+    CHECK(radRes.Value().totalMatched == 1u && radRes.Value().written == 1u);
+    CHECK(world->Id(radHits[0]).low == 20u);
+
+    // 3. FindNearestEntity within maxRadius.
+    SpatialQueryFilter nearFilter{};
+    nearFilter.layerMask = 0x3u;
+    nearFilter.activeOnly = true;
+    auto nearRes = world->FindNearestEntity(Vec2(118.0f, 104.0f), 100.0f, nearFilter);
+    OK(nearRes);
+    CHECK(nearRes.Value().HasValue());
+    CHECK(nearRes.Value().Value().id.low == 20u);
+    CHECK(nearRes.Value().Value().distanceSquared < 10.0f);
+
+    // 4. Transactional SpawnPrefabBatch: success + atomic rollback on mid-batch failure.
+    scene::PrefabLibrary lib(alloc);
+    {
+        scene::PrefabAsset asset(alloc, 901u, 1u);
+        CHECK(asset.name.TryAssign("squad_unit"));
+        scene::PrefabNode root(alloc);
+        root.nodeId = 1u;
+        CHECK(root.name.TryAssign("unit_root"));
+        root.local = Transform2D::Identity();
+        OK(asset.AddNode(std::move(root)));
+
+        scene::PrefabNode child(alloc);
+        child.nodeId = 2u;
+        child.parentNodeId = 1u;
+        CHECK(child.name.TryAssign("unit_weapon"));
+        child.local = Transform2D::Identity();
+        child.local.m02 = 12.0f;
+        OK(asset.AddNode(std::move(child)));
+        OK(lib.Register(std::move(asset)));
+    }
+
+    const uint32_t aliveBeforeBatch = world->Entities().AliveCount();
+    Transform2D posA = Transform2D::Identity();
+    posA.m02 = 220.0f;
+    posA.m12 = 100.0f;
+    Transform2D posB = Transform2D::Identity();
+    posB.m02 = 260.0f;
+    posB.m12 = 100.0f;
+
+    scene::PrefabBatchSpawnItem okItems[2]{};
+    okItems[0].prefabId = 901u;
+    okItems[0].instanceId = 1u;
+    okItems[0].uuidSalt = 101u;
+    okItems[0].rootTransform = Optional<Transform2D>(posA);
+    okItems[1].prefabId = 901u;
+    okItems[1].instanceId = 2u;
+    okItems[1].uuidSalt = 102u;
+    okItems[1].rootTransform = Optional<Transform2D>(posB);
+
+    scene::PrefabReport okReport(alloc);
+    auto batchOk = scene::SpawnPrefabBatch(*world, lib, Span<const scene::PrefabBatchSpawnItem>(okItems, 2u), &okReport);
+    OK(batchOk);
+    CHECK(batchOk.Value().Size() == 2u && !okReport.rolledBack);
+    CHECK(world->Entities().AliveCount() == aliveBeforeBatch + 4u);
+
+    // 4a. Pre-validation rejection (2nd item references nonexistent prefab 9999) leaves world untouched.
+    const uint32_t aliveBeforeFail = world->Entities().AliveCount();
+    scene::PrefabBatchSpawnItem badItems[2]{};
+    badItems[0].prefabId = 901u;
+    badItems[0].instanceId = 3u;
+    badItems[0].uuidSalt = 103u;
+    badItems[1].prefabId = 9999u; // missing!
+    badItems[1].instanceId = 4u;
+    badItems[1].uuidSalt = 104u;
+
+    scene::PrefabReport failReport(alloc);
+    auto batchFail =
+        scene::SpawnPrefabBatch(*world, lib, Span<const scene::PrefabBatchSpawnItem>(badItems, 2u), &failReport);
+    CHECK(batchFail.IsErr() && !failReport.conflicts.IsEmpty() &&
+          failReport.conflicts[0].reason == scene::PrefabConflictReason::MissingPrefab);
+    CHECK(world->Entities().AliveCount() == aliveBeforeFail);
+
+    // 4b. Mid-commit Refresh() transform overflow on 2nd item rolls back ALL spawned entities atomically!
+    Transform2D overflowRoot = Transform2D::Identity();
+    overflowRoot.m00 = 1.0e38f;
+    overflowRoot.m11 = 1.0e38f;
+    scene::PrefabBatchSpawnItem overflowItems[2]{};
+    overflowItems[0].prefabId = 901u;
+    overflowItems[0].instanceId = 5u;
+    overflowItems[0].uuidSalt = 105u;
+    overflowItems[0].rootTransform = Optional<Transform2D>(posA);
+    overflowItems[1].prefabId = 901u;
+    overflowItems[1].instanceId = 6u;
+    overflowItems[1].uuidSalt = 106u;
+    overflowItems[1].rootTransform = Optional<Transform2D>(overflowRoot);
+
+    scene::PrefabReport overflowReport(alloc);
+    auto batchOverflow = scene::SpawnPrefabBatch(
+        *world, lib, Span<const scene::PrefabBatchSpawnItem>(overflowItems, 2u), &overflowReport);
+    CHECK(batchOverflow.IsErr() && overflowReport.rolledBack && overflowReport.rolledBackEntities == 4u);
+    CHECK(world->Entities().AliveCount() == aliveBeforeFail);
+
+    OK(wm.Stop(wkRes.Value()));
+    return true;
+}
+
+bool VerifyWave9Camera2DTraumaBoundsAndPixelSnap() noexcept {
+    camera::Camera2DSystem camSys;
+    camera::ScreenAdapterConfig adapterCfg{};
+    adapterCfg.designWidth = 320.0f;
+    adapterCfg.designHeight = 180.0f;
+    adapterCfg.scaleMode = camera::ScaleMode::Expand;
+    OK(camSys.RegisterViewport(1u, adapterCfg));
+    camera::SurfaceMetrics metrics{};
+    metrics.logicalWidth = 640u;
+    metrics.logicalHeight = 360u;
+    metrics.rawDpr = 2.0f;
+    OK(camSys.CommitSurfaceMetrics(1u, metrics));
+
+    camera::Follow2DConfig followCfg{};
+    followCfg.dampingTauSeconds = 0.1f;
+    followCfg.SetDeadzoneRect(Rect2(Vec2(-16.0f, -12.0f), Vec2(32.0f, 24.0f)));
+    camera::Shake2DConfig shakeCfg{};
+    shakeCfg.maxOffsetX = 18.0f;
+    shakeCfg.maxOffsetY = 14.0f;
+    shakeCfg.maxRotationRadians = 0.08f;
+    shakeCfg.traumaDecayPerSecond = 1.0f;
+    shakeCfg.frequencyHz = 20.0f;
+    shakeCfg.traumaCurve = camera::TraumaCurve::Cubic;
+    shakeCfg.reducedMotion = false;
+    OK(camSys.ConfigureController(1u, followCfg, shakeCfg));
+
+    // World bounds [0..1000] x [0..600] + pixel-perfect snap at 16 PPU.
+    const Rect2 worldBounds(Vec2(0.0f, 0.0f), Vec2(1000.0f, 600.0f));
+    OK(camSys.SetWorldBounds(1u, worldBounds, true));
+    OK(camSys.SetPixelSnap(1u, true, 16.0f));
+
+    // Teleport near left/top edge: bounds clamping keeps camera view strictly inside worldBounds.
+    OK(camSys.TeleportCamera(1u, Vec2(20.0f, 15.0f)));
+    OK(camSys.AddTrauma(1u, 0.8f, 42u));
+    OK(camSys.StepControllerFixedTick(1u, 1.0f / 60.0f));
+    OK(camSys.StepVisualFrame(1u, 0.5f, 1.0f / 60.0f));
+
+    auto snapRes = camSys.GetSnapshot(1u);
+    OK(snapRes);
+    const camera::Camera2DSnapshot& s = snapRes.Value();
+    CHECK(s.valid && s.fixedState.clampToBounds && s.fixedState.pixelSnap);
+    // Half-view at zoom=1 for 320x180 is (160, 90), so clamped center >= (160, 90).
+    CHECK(s.fixedState.position.x >= 160.0f - 1e-3f && s.fixedState.position.y >= 90.0f - 1e-3f);
+    // Cubic trauma curve: intensity == trauma^3.
+    const float expectedCubic = s.shake.trauma * s.shake.trauma * s.shake.trauma;
+    CHECK(s.shake.trauma > 0.7f && fabsf(s.shake.intensity - expectedCubic) < 1e-5f);
+    CHECK(fabsf(s.shake.offset.x) > 0.0f || fabsf(s.shake.offset.y) > 0.0f);
+    // Shake-safe bounds: visual camera center MUST NOT cross outside [160..840] x [90..510].
+    CHECK(s.visualState.position.x >= 160.0f - 1e-2f && s.visualState.position.x <= 840.0f + 1e-2f);
+    CHECK(s.visualState.position.y >= 90.0f - 1e-2f && s.visualState.position.y <= 510.0f + 1e-2f);
+
+    // Pixel grid snap check (16 PPU -> step 0.0625).
+    auto snappedRes = camera::SnapPositionToPixelGrid(Vec2(10.03f, 20.09f), 16.0f);
+    OK(snappedRes);
+    CHECK(fabsf(snappedRes.Value().x - 10.0f) < 1e-5f);
+    CHECK(fabsf(snappedRes.Value().y - 20.0625f) < 1e-5f);
+
+    // Pause-safety (visual dt == 0 -> zero trauma decay) & ReducedMotion accessibility guardrail.
+    const float traumaBeforePause = s.shake.trauma;
+    OK(camSys.StepVisualFrame(1u, 0.5f, 0.0f));
+    CHECK(fabsf(camSys.GetSnapshot(1u).Value().shake.trauma - traumaBeforePause) < 1e-6f);
+
+    OK(camSys.SetReducedMotion(1u, true));
+    OK(camSys.StepVisualFrame(1u, 0.5f, 1.0f / 60.0f));
+    const camera::Camera2DSnapshot sReduced = camSys.GetSnapshot(1u).Value();
+    CHECK(sReduced.shake.intensity == 0.0f && sReduced.shake.offset.x == 0.0f && sReduced.shake.offset.y == 0.0f);
+    return true;
+}
+
+bool VerifyWave9TweenSequenceCubicBezierAndYoyo(AllocatorContext alloc) noexcept {
+    // 1. Direct cubic-bezier evaluator + fail-closed invalid control points.
+    const tween::CubicBezierEaseParams easeBezier{0.25, 0.1, 0.25, 1.0};
+    auto midRes = tween::EvaluateCubicBezierEase(easeBezier, 0.5);
+    OK(midRes);
+    CHECK(midRes.Value() > 0.75 && midRes.Value() < 0.85);
+    CHECK(tween::EvaluateCubicBezierEase(-0.1, 0.0, 0.5, 1.0, 0.5).IsErr());
+
+    // 2. Composed TweenSequencePlan (CubicBezier + Join + Interval + Append + Marker) + Yoyo/PingPong in TweenEngine.
+    struct MockBridge final : tween::IPropertyBridge {
+        float x = 0.0f;
+        float alpha = 1.0f;
+        ErrorCode ValidateTarget(const tween::PropertyBindingKey&) const noexcept override { return ErrorCode::Ok; }
+        ErrorCode ReadAbsolute(const tween::PropertyBindingKey& b, tween::PropertyValue& out) const noexcept override {
+            out = tween::PropertyValue::Scalar(b.fieldId == 1u ? x : alpha);
+            return ErrorCode::Ok;
+        }
+        ErrorCode ApplyWrites(Span<const tween::PropertyWriteItem> writes) noexcept override {
+            for (size_t i = 0u; i < writes.Size(); ++i) {
+                if (writes[i].binding.fieldId == 1u) x = writes[i].value.c[0];
+                if (writes[i].binding.fieldId == 2u) alpha = writes[i].value.c[0];
+            }
+            return ErrorCode::Ok;
+        }
+    };
+    struct MockSink final : tween::INotificationSink {
+        uint32_t markerHits = 0u;
+        uint32_t lapHits = 0u;
+        uint32_t completeHits = 0u;
+        ErrorCode OnTweenNotification(const tween::NotificationEvent& ev) noexcept override {
+            if (ev.kind == tween::NotificationKind::OnMarker && ev.callbackTag == 777u) ++markerHits;
+            if (ev.kind == tween::NotificationKind::OnLapComplete) ++lapHits;
+            if (ev.kind == tween::NotificationKind::OnComplete) ++completeHits;
+            return ErrorCode::Ok;
+        }
+    };
+
+    tween::TweenEngine engine;
+    tween::TweenEngineConfig ecfg{};
+    ecfg.sessionId = 99u;
+    ecfg.worldKey = 99u;
+    ecfg.maxRoots = 32u;
+    ecfg.maxSegments = 64u;
+    ecfg.maxBindings = 64u;
+    OK(engine.Initialize(ecfg, alloc));
+
+    const tween::TargetKey target{UINT64_C(0x1234), 1u, 1u};
+    const tween::PropertyBindingKey bindX{target, 1u, 1u, 0x1u, tween::PropertyValueType::Scalar, 0u};
+    const tween::PropertyBindingKey bindAlpha{target, 2u, 1u, 0x1u, tween::PropertyValueType::Scalar, 0u};
+
+    tween::TweenSequencePlan seq(alloc, tween::TimeDomain::WorldVisual);
+    OK(seq.Reserve(8u, 4u));
+    OK(seq.Append(tween::TweenSegmentSpec::FromToCubicBezier(
+        bindX, tween::PropertyValue::Scalar(0.0f), tween::PropertyValue::Scalar(100.0f),
+        tween::MillisecondsToNs(200), easeBezier)));
+    OK(seq.Join(tween::TweenSegmentSpec::FromTo(
+        bindAlpha, tween::PropertyValue::Scalar(1.0f), tween::PropertyValue::Scalar(0.2f),
+        tween::MillisecondsToNs(200), tween::EaseType::Linear)));
+    OK(seq.At(tween::MillisecondsToNs(100), 777u));
+    OK(seq.AppendInterval(tween::MillisecondsToNs(100)));
+    OK(seq.SetRepeat(tween::RepeatConfig::PingPong(2u))); // 2 cycles = 600ms total (forward then reverse)
+    OK(seq.Seal());
+
+    MockBridge bridge{};
+    MockSink sink{};
+    tween::SubmitOptions sopts{};
+    sopts.scopeId = 10u;
+    sopts.ownerTarget = target;
+    sopts.onCompleteTag = 778u;
+    auto ticketRes = engine.SubmitSequence(seq, sopts);
+    OK(ticketRes);
+
+    tween::StepClock clk{};
+    clk.sessionId = 99u;
+    clk.worldKey = 99u;
+    // Activate newly submitted sequence at seq=1, dt=0.
+    clk.updateSequence = 1u;
+    clk.visualDtNs = 0;
+    CHECK(engine.Step(clk, bridge, &sink).error.IsOk());
+    const tween::TweenHandle seqHandle = engine.Resolve(ticketRes.Value()).handle;
+    CHECK(seqHandle.IsValid());
+
+    // Step 2 (t=100ms): CubicBezier > 75.0, alpha == 0.6, marker 777 fired!
+    clk.updateSequence = 2u;
+    clk.visualDtNs = tween::MillisecondsToNs(100);
+    auto rep1 = engine.Step(clk, bridge, &sink);
+    CHECK(rep1.error.IsOk() && bridge.x > 75.0f && bridge.x < 85.0f && fabsf(bridge.alpha - 0.6f) < 1e-4f);
+    CHECK(sink.markerHits == 1u);
+
+    // Step 3..4 (t=300ms): end of forward lap 0 -> x == 100.0, alpha == 0.2.
+    clk.updateSequence = 3u;
+    CHECK(engine.Step(clk, bridge, &sink).error.IsOk());
+    clk.updateSequence = 4u;
+    CHECK(engine.Step(clk, bridge, &sink).error.IsOk());
+    CHECK(fabsf(bridge.x - 100.0f) < 1e-4f && fabsf(bridge.alpha - 0.2f) < 1e-4f);
+
+    // Step 5 (t=400ms): inside ping-pong reverse lap 1 (lapIndex == 1).
+    clk.updateSequence = 5u;
+    CHECK(engine.Step(clk, bridge, &sink).error.IsOk());
+    CHECK(engine.Inspect(seqHandle).Value().lapIndex == 1u);
+
+    // Step 6..7 (t=600ms): ping-pong reverse lap 1 completes back at origin x == 0.0, alpha == 1.0!
+    for (uint64_t s = 6u; s <= 7u; ++s) {
+        clk.updateSequence = s;
+        CHECK(engine.Step(clk, bridge, &sink).error.IsOk());
+    }
+    CHECK(fabsf(bridge.x - 0.0f) < 1e-4f && fabsf(bridge.alpha - 1.0f) < 1e-4f);
+    CHECK(sink.completeHits == 1u && engine.Stats().liveRoots == 0u);
+
+    engine.Shutdown();
+    return true;
+}
+
+bool VerifyWave9InputRebindBufferAndCombo(AllocatorContext alloc) noexcept {
+    constexpr input::ActionId kActLight = 101u;
+    constexpr input::ActionId kActHeavy = 102u;
+    constexpr input::ActionId kActJump = 103u;
+    constexpr uint32_t kKeyJ = 74u;
+    constexpr uint32_t kKeyK = 75u;
+    constexpr uint32_t kKeySpace = 32u;
+
+    input::ActionDef defs[3]{};
+    defs[0] = input::ActionDef{kActLight, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 4u, 0u};
+    defs[1] = input::ActionDef{kActHeavy, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 4u, 0u};
+    defs[2] = input::ActionDef{kActJump, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 6u, 0u};
+
+    input::InputBinding binds[3]{};
+    binds[0].stableBindingId = 1u;
+    binds[0].actionId = kActLight;
+    binds[0].device = input::DeviceKind::Keyboard;
+    binds[0].primaryCode = kKeyJ;
+    binds[1].stableBindingId = 2u;
+    binds[1].actionId = kActHeavy;
+    binds[1].device = input::DeviceKind::Keyboard;
+    binds[1].primaryCode = kKeyK;
+    binds[2].stableBindingId = 3u;
+    binds[2].actionId = kActJump;
+    binds[2].device = input::DeviceKind::Keyboard;
+    binds[2].primaryCode = kKeySpace;
+
+    input::ActionMap amap;
+    OK(amap.Load(alloc, Span<const input::ActionDef>(defs, 3u), Span<const input::InputBinding>(binds, 3u)));
+
+    input::InputRouter router;
+    OK(router.Initialize(alloc, input::InputScope{1u, 1u, 0u}, amap));
+    auto kbRes = router.Connect(input::DeviceKind::Keyboard, 1000u);
+    OK(kbRes);
+
+    // 1. Transactional Rebind: Swap + Rollback leaves original intact; Swap + Commit applies atomically!
+    OK(router.BeginRebind());
+    input::RebindChange swapLightToK{};
+    swapLightToK.stableBindingId = 1u;
+    swapLightToK.primaryCode = kKeyK;
+    auto conflictRes = router.StageRebind(swapLightToK, input::RebindConflictPolicy::Swap);
+    OK(conflictRes);
+    CHECK(conflictRes.Value().swapped && conflictRes.Value().conflictingBindingId == 2u);
+    router.RollbackRebind();
+    CHECK(!router.IsRebindTransactionActive());
+    CHECK(router.BindingCode(1u) == kKeyJ && router.BindingCode(2u) == kKeyK);
+
+    OK(router.BeginRebind());
+    OK(router.StageRebind(swapLightToK, input::RebindConflictPolicy::Swap));
+    OK(router.CommitRebind());
+    CHECK(router.BindingCode(1u) == kKeyK && router.BindingCode(2u) == kKeyJ);
+
+    // Analog stick shaping (deadzone + saturation + NaN fail-closed).
+    input::AnalogStickConfig stickCfg{};
+    stickCfg.innerDeadzone = 0.2f;
+    stickCfg.outerThreshold = 0.9f;
+    stickCfg.responseGamma = 1.5f;
+    CHECK(!input::ShapeAnalogStick2D(Vec2(0.1f, 0.0f), stickCfg).active);
+    const auto shaped = input::ShapeAnalogStick2D(Vec2(0.6f, 0.0f), stickCfg);
+    CHECK(shaped.valid && shaped.active && shaped.value.x > 0.0f && shaped.value.x < 1.0f);
+    CHECK(!input::ShapeAnalogStick2D(Vec2(NAN, 0.0f), stickCfg).valid);
+
+    // 2. ActionInputBuffer + coyote window + one-shot consumption.
+    input::ActionInputBuffer buf(input::ActionInputBufferConfig{150000000ULL, 9u});
+    CHECK(buf.RecordPress(kActJump, 1000000000ULL, 10u));
+    CHECK(buf.HasBufferedAction(kActJump, 1100000000ULL));
+    input::BufferedActionEntry consumed{};
+    CHECK(buf.ConsumeWithCoyoteWindow(kActJump, 1100000000ULL, 150000000ULL, 1050000000ULL, 100000000ULL, &consumed));
+    CHECK(consumed.valid && consumed.actionId == kActJump);
+    // Second consume MUST fail (one-shot!).
+    CHECK(!buf.ConsumeBufferedAction(kActJump, 1100000000ULL));
+
+    // 3. InputSequenceMatcher ordered timed combo (Light -> Light -> Heavy).
+    input::InputSequenceMatcher matcher;
+    input::ComboPattern combo{};
+    combo.comboId = 9001u;
+    combo.kind = input::ComboKind::Sequence;
+    combo.stepCount = 3u;
+    combo.steps[0] = kActLight;
+    combo.steps[1] = kActLight;
+    combo.steps[2] = kActHeavy;
+    combo.maxStepGapNs = 300000000ULL;
+    combo.maxTotalWindowNs = 900000000ULL;
+    OK(matcher.RegisterPattern(combo));
+
+    input::ComboMatch matches[4]{};
+    CHECK(matcher.RecordActionPress(kActLight, input::kModNone, 100000000ULL, 1u, Span<input::ComboMatch>(matches, 4u)) == 0u);
+    CHECK(matcher.RecordActionPress(kActLight, input::kModNone, 250000000ULL, 2u, Span<input::ComboMatch>(matches, 4u)) == 0u);
+    const uint32_t hitCount =
+        matcher.RecordActionPress(kActHeavy, input::kModNone, 400000000ULL, 3u, Span<input::ComboMatch>(matches, 4u));
+    CHECK(hitCount == 1u && matches[0].comboId == 9001u && matches[0].kind == input::ComboKind::Sequence);
+
+    // Expired gap resets sequence cleanly (no false trigger).
+    CHECK(matcher.RecordActionPress(kActLight, input::kModNone, 1000000000ULL, 10u, Span<input::ComboMatch>(matches, 4u)) == 0u);
+    CHECK(matcher.RecordActionPress(kActLight, input::kModNone, 1600000000ULL, 15u, Span<input::ComboMatch>(matches, 4u)) == 0u);
+    CHECK(matcher.RecordActionPress(kActHeavy, input::kModNone, 1700000000ULL, 16u, Span<input::ComboMatch>(matches, 4u)) == 0u);
+
+    router.Shutdown();
+    return true;
+}
+
+bool VerifyWave9Painter2DProceduralShapesAndNineSlice(AllocatorContext alloc) noexcept {
+    render::geometry::Painter2D painter;
+    OK(painter.Initialize(alloc));
+    render::geometry::MemoryGeometrySink sink;
+    OK(sink.Initialize(alloc));
+
+    render::geometry::FillStyle2D fill{};
+    fill.colorRGBA = 0x33AAEEFFu;
+    fill.aaMode = render::geometry::AAMode2D::Fringe1Px;
+
+    // 1. Radial cooldown sweep (progress = 65%, annular ring 16..32px).
+    OK(painter.FillRadialCooldown(Vec2(100.0f, 100.0f), 16.0f, 32.0f, 0.65f, fill));
+
+    // 2. 9-slice panel mesh (exact 16 vertices, 54 indices).
+    render::geometry::NineSliceDesc nine{};
+    nine.targetRect = Rect2(Vec2(160.0f, 40.0f), Vec2(200.0f, 120.0f));
+    nine.margins = render::geometry::NineSliceMargins{16.0f, 16.0f, 16.0f, 16.0f};
+    nine.sourceSize = Vec2(64.0f, 64.0f);
+    nine.colorRGBA = 0xFFFFFFFFu;
+    OK(painter.DrawNineSlice(nine));
+
+    // 3. AA filled rounded rectangle & AA stroked rounded rectangle.
+    OK(painter.FillRoundedRectAA(Rect2(Vec2(20.0f, 180.0f), Vec2(140.0f, 64.0f)), 12.0f, fill, 1.0f));
+    OK(painter.StrokeRoundedRectAA(Rect2(Vec2(180.0f, 180.0f), Vec2(140.0f, 64.0f)), 12.0f, 3.0f, fill, 1.0f));
+
+    // Invalid NaN radius fails closed without corrupting recorded commands.
+    CHECK(painter.FillRoundedRectAA(Rect2(Vec2(0.0f, 0.0f), Vec2(40.0f, 40.0f)), NAN, fill, 1.0f).IsErr());
+    CHECK(painter.RecordedCommandCount() == 4u);
+
+    render::geometry::GeometrySubmitMeta meta{};
+    meta.deviceGeneration = 1u;
+    auto statsRes = painter.Submit(sink, meta);
+    OK(statsRes);
+    const render::geometry::PainterStats& stats = statsRes.Value();
+    CHECK(stats.commandCount == 4u && stats.batchCount >= 1u);
+    CHECK(stats.totalVertices >= 16u + 32u && stats.totalIndices >= 54u + 60u);
+    CHECK(stats.bounds.size.x > 0.0f && stats.bounds.size.y > 0.0f);
+
+    // Direct 9-slice mesh verification (exact 16 vertices / 54 indices).
+    FixedArray<render::Vertex2D, 16> nsVerts{};
+    FixedArray<uint16_t, 54> nsIdx{};
+    OK(render::geometry::BuildNineSliceMesh(nine, nsVerts, nsIdx));
+    for (size_t i = 0u; i < 54u; ++i) {
+        CHECK(nsIdx[i] < 16u);
+    }
+    return true;
+}
+
+bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, AllocatorContext alloc) noexcept {
+    // 1. Core UI/font assets MUST already be pinned at startup with 0 B budget overshoot.
+    const auto initBd = QueryRuntime2DAssetResidencyBreakdown(app);
+    CHECK(initBd.totalLiveCount >= 3u);
+    CHECK(initBd.totalTierPinnedBytes > 0u);
+    CHECK(initBd.totalBudgetBytes > 0u && initBd.totalResidentBytes <= initBd.totalBudgetBytes);
+    CHECK(initBd.Category(asset::AssetType::UIDocument).liveCount >= 1u);
+    CHECK(initBd.Category(asset::AssetType::UIStyle).liveCount >= 1u);
+    CHECK(initBd.Category(asset::AssetType::Blob).liveCount >= 1u);
+    CHECK(initBd.Category(asset::AssetType::UIDocument).tierPinnedBytes > 0u);
+    CHECK(initBd.Category(asset::AssetType::UIStyle).tierPinnedBytes > 0u);
+
+    // 2. Register a persistent project texture (8x8 = 256B RGBA8 -> 264B NRG1) and pin it!
+    constexpr uint64_t kTexGuid = 7701u;
+    uint8_t pixelsV1[8u * 8u * 4u]{};
+    uint8_t pixelsV2[8u * 8u * 4u]{};
+    for (size_t i = 0u; i < sizeof(pixelsV1); ++i) {
+        pixelsV1[i] = static_cast<uint8_t>((i * 3u + 11u) & 0xFFu);
+        pixelsV2[i] = static_cast<uint8_t>((i * 5u + 97u) & 0xFFu);
+    }
+    OK(app.RegisterProjectTextureRGBA8(kTexGuid, 8u, 8u, Span<const uint8_t>(pixelsV1, sizeof(pixelsV1))));
+    CHECK(GetRuntime2DProjectTextureResidencyTier(app, kTexGuid).Value() == asset::AssetResidencyTier::HighPriority);
+    OK(SetRuntime2DProjectTextureResidencyTier(app, kTexGuid, asset::AssetResidencyTier::Pinned));
+    CHECK(GetRuntime2DProjectTextureResidencyTier(app, kTexGuid).Value() == asset::AssetResidencyTier::Pinned);
+
+    // 3. Register evictable (8 KiB) and high-priority (4 KiB) cache blobs.
+    Array<uint8_t> evictBlob(alloc);
+    CHECK(evictBlob.Reserve(8192u));
+    const char kNblMagic[4] = {'N', 'B', 'L', '1'};
+    for (size_t i = 0u; i < 8192u; ++i) {
+        CHECK(evictBlob.TryPushBack(i < 4u ? static_cast<uint8_t>(kNblMagic[i]) : static_cast<uint8_t>(i & 0xFFu)));
+    }
+    Array<uint8_t> hiPrioBlob(alloc);
+    CHECK(hiPrioBlob.Reserve(4096u));
+    for (size_t i = 0u; i < 4096u; ++i) {
+        CHECK(hiPrioBlob.TryPushBack(i < 4u ? static_cast<uint8_t>(kNblMagic[i]) : static_cast<uint8_t>((i + 7u) & 0xFFu)));
+    }
+    OK(RegisterRuntime2DCacheAsset(app, asset::AssetKey{7702u, asset::AssetType::Blob, 0u}, evictBlob.AsSpan(),
+                                   asset::AssetResidencyTier::Evictable));
+    OK(RegisterRuntime2DCacheAsset(app, asset::AssetKey{7703u, asset::AssetType::Blob, 0u}, hiPrioBlob.AsSpan(),
+                                   asset::AssetResidencyTier::HighPriority));
+
+    // 4. Fail-closed budget enforcement (0 B overshoot!).
+    const auto beforeTight = QueryRuntime2DAssetResidencyBreakdown(app);
+    const uint64_t tightTotal = beforeTight.totalResidentBytes + 1024u;
+    const uint64_t tightPinned = beforeTight.totalTierPinnedBytes + 512u;
+    OK(ConfigureRuntime2DAssetBudget(app, tightTotal, tightPinned));
+    // Oversized blob (8 KiB > 1024 B headroom) MUST fail closed with OutOfCapacity!
+    CHECK(RegisterRuntime2DCacheAsset(app, asset::AssetKey{7704u, asset::AssetType::Blob, 0u}, evictBlob.AsSpan(),
+                                      asset::AssetResidencyTier::Evictable)
+              .Code() == ErrorCode::OutOfCapacity);
+    const auto afterRejected = QueryRuntime2DAssetResidencyBreakdown(app);
+    CHECK(afterRejected.totalResidentBytes == beforeTight.totalResidentBytes);
+    CHECK(afterRejected.totalResidentBytes <= tightTotal);
+
+    // Restore comfortable budget for transactional hot-reload verification.
+    OK(ConfigureRuntime2DAssetBudget(app, UINT64_C(32) * 1024u * 1024u, UINT64_C(16) * 1024u * 1024u));
+
+    // 5. Transactional project texture hot-reload preserving live old ReadLease!
+    {
+        auto oldLeaseRes = AcquireRuntime2DProjectTextureLease(app, kTexGuid);
+        OK(oldLeaseRes);
+        asset::ReadLease oldLease = std::move(oldLeaseRes.Value());
+        CHECK(oldLease.Bytes().Size() == sizeof(pixelsV1) + 8u);
+        CHECK(memcmp(oldLease.Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
+        const asset::AssetVersion v1 = oldLease.Ticket().version;
+        CHECK(v1 >= 1u);
+
+        // 5a. Begin reload -> in-flight trim skips BOTH CoreUiFontPinnedPool and in-flight AssetCachePool -> Rollback!
+        auto tx1Res = BeginRuntime2DProjectTextureReload(app, kTexGuid, 8u, 8u,
+                                                         Span<const uint8_t>(pixelsV2, sizeof(pixelsV2)));
+        OK(tx1Res);
+        CHECK(QueryRuntime2DAssetResidencyBreakdown(app).pendingStagingBytes == sizeof(pixelsV2) + 8u);
+        const MemoryTrimResult inFlightTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
+        CHECK(inFlightTrim.skippedPinnedPools >= 2u && inFlightTrim.failedPools == 0u);
+        OK(RollbackRuntime2DProjectTextureReload(app, tx1Res.Value()));
+        CHECK(QueryRuntime2DAssetResidencyBreakdown(app).pendingStagingBytes == 0u);
+
+        // Live lease still sees v1 untouched after rollback.
+        auto stillV1 = AcquireRuntime2DProjectTextureLease(app, kTexGuid);
+        OK(stillV1);
+        CHECK(stillV1.Value().Ticket().version == v1);
+        CHECK(memcmp(stillV1.Value().Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
+
+        // 5b. Begin reload + Commit -> new lease sees v2; OLD lease stays valid on v1 until dropped!
+        auto tx2Res = BeginRuntime2DProjectTextureReload(app, kTexGuid, 8u, 8u,
+                                                         Span<const uint8_t>(pixelsV2, sizeof(pixelsV2)));
+        OK(tx2Res);
+        auto committedVer = CommitRuntime2DProjectTextureReload(app, tx2Res.Value());
+        OK(committedVer);
+        CHECK(committedVer.Value() > v1);
+
+        // Old lease STILL holds exact v1 pixels and is honestly charged to retiredLeaseBytes!
+        CHECK(memcmp(oldLease.Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
+        CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == sizeof(pixelsV1) + 8u);
+
+        auto newLeaseRes = AcquireRuntime2DProjectTextureLease(app, kTexGuid);
+        OK(newLeaseRes);
+        CHECK(newLeaseRes.Value().Ticket().version == committedVer.Value());
+        CHECK(memcmp(newLeaseRes.Value().Bytes().Data() + 8u, pixelsV2, sizeof(pixelsV2)) == 0);
+
+        // Drop old lease -> retiredLeaseBytes returns to 0!
+        oldLease = asset::ReadLease{};
+        stillV1.Value() = asset::ReadLease{};
+        CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == 0u);
+    }
+
+    // 6. Explicit HostMemoryTrimCoordinator passes when idle:
+    //    (a) Bounded target (8192B) reclaims Evictable cache & idle scratch in priority order and stops early!
+    //    (b) Full trim (UINT64_MAX) sweeps remaining non-pinned caches, visits & skips CoreUiFontPinnedPool,
+    //        and preserves pinned core UI/font & pinned project texture 7701 untouched!
+    const uint64_t pinnedBytesBeforeTrim = QueryRuntime2DAssetResidencyBreakdown(app).totalTierPinnedBytes;
+    const MemoryTrimResult partialTrim = TrimRuntime2DHostMemory(app, 8192u);
+    CHECK(partialTrim.failedPools == 0u);
+    CHECK(partialTrim.trimmedPools >= 1u);
+    CHECK(partialTrim.reclaimedBytes >= 8192u);
+
+    const MemoryTrimResult fullTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
+    CHECK(fullTrim.failedPools == 0u);
+    CHECK(fullTrim.skippedPinnedPools >= 1u);
+
+    const auto afterTrimBd = QueryRuntime2DAssetResidencyBreakdown(app);
+    CHECK(afterTrimBd.totalEvictionCount >= 2u && afterTrimBd.totalEvictedBytes >= 8192u + 4096u);
+    CHECK(afterTrimBd.totalTierPinnedBytes == pinnedBytesBeforeTrim);
+    // Pinned project texture 7701 MUST still be live and readable after trim!
+    auto pinnedLeaseAfterTrim = AcquireRuntime2DProjectTextureLease(app, kTexGuid);
+    OK(pinnedLeaseAfterTrim);
+    CHECK(memcmp(pinnedLeaseAfterTrim.Value().Bytes().Data() + 8u, pixelsV2, sizeof(pixelsV2)) == 0);
+    pinnedLeaseAfterTrim.Value() = asset::ReadLease{};
+
+    // Explicitly pinning the asset cache pool causes coordinator to skip it as well.
+    OK(SetRuntime2DAssetPoolPinned(app, true));
+    const MemoryTrimResult pinnedPoolTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
+    CHECK(pinnedPoolTrim.skippedPinnedPools >= 2u && pinnedPoolTrim.failedPools == 0u);
+    OK(SetRuntime2DAssetPoolPinned(app, false));
+
+    // 7. QueryRuntime2DMemoryResidencyReport: real 5-domain hierarchy + 8-bucket AllocationSizeHistogram!
+    auto memReport = MakeUnique<MemoryDomainResidencyReport>(alloc);
+    CHECK(static_cast<bool>(memReport));
+    CHECK(QueryRuntime2DMemoryResidencyReport(app, *memReport));
+    CHECK(memReport->DomainCount() == 5u);
+    CHECK(memReport->GlobalTrusted());
+    CHECK(memReport->GlobalActiveBytes() > 0u);
+    CHECK(memReport->GlobalPeakHighWatermarkBytes() >= memReport->GlobalActiveBytes());
+    CHECK(memReport->GlobalLiveAllocationCount() > 0u);
+    CHECK(memReport->GlobalTotalAllocOps() >= memReport->GlobalLiveAllocationCount());
+
+    const AllocationSizeHistogram& hist = memReport->GlobalHistogram();
+    CHECK(hist.TotalActiveBytes() == memReport->GlobalActiveBytes());
+    CHECK(hist.TotalLiveAllocations() == memReport->GlobalLiveAllocationCount());
+    uint32_t nonEmptyBuckets = 0u;
+    for (size_t b = 0u; b < AllocationSizeHistogram::kBucketCount; ++b) {
+        if (hist.Bucket(b).totalAllocOps > 0u) {
+            ++nonEmptyBuckets;
+        }
+    }
+    CHECK(nonEmptyBuckets >= 3u);
+
+    // Parent domain rollup verification (runtime2d_root >= render2d + ui2d).
+    const MemoryDomainResidencyEntry rootEntry = memReport->DomainEntry(0u);
+    const MemoryDomainResidencyEntry renderEntry = memReport->DomainEntry(2u);
+    const MemoryDomainResidencyEntry uiEntry = memReport->DomainEntry(3u);
+    CHECK(rootEntry.valid && renderEntry.valid && uiEntry.valid);
+    CHECK(renderEntry.activeBytes > 0u && uiEntry.activeBytes > 0u);
+    CHECK(rootEntry.activeBytes >= renderEntry.activeBytes + uiEntry.activeBytes);
+    CHECK(rootEntry.peakHighWatermarkBytes >= rootEntry.activeBytes);
+
+    return true;
+}
+
 bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     AllocatorContext alloc = heap.Context();
 
@@ -1522,13 +2236,29 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     CHECK(Contains(devJsonRes.Value().View(), "\"scripting\":{"));
 
     // ------------------------------------------------------------------------
+    // 7b. Wave 9 + Wave 10 Full-Stack Capabilities in the Live Session:
+    //     Scene spatial queries + SpawnPrefabBatch rollback, Camera2D trauma/
+    //     bounds/pixel-snap, Tween composed sequence + cubic-bezier + yoyo,
+    //     Input transactional rebind + input buffer + combo, Painter2D radial
+    //     cooldown + 9-slice + AA rounded rect, and live Asset residency tiers
+    //     + transactional hot-reload + HostMemoryTrimCoordinator + histogram!
+    // ------------------------------------------------------------------------
+    CHECK(VerifyWave9SceneSpatialAndPrefabBatchRollback(alloc));
+    CHECK(VerifyWave9Camera2DTraumaBoundsAndPixelSnap());
+    CHECK(VerifyWave9TweenSequenceCubicBezierAndYoyo(alloc));
+    CHECK(VerifyWave9InputRebindBufferAndCombo(alloc));
+    CHECK(VerifyWave9Painter2DProceduralShapesAndNineSlice(alloc));
+    CHECK(VerifyWave10LiveAssetResidencyReloadAndHostTrim(app, alloc));
+
+    // ------------------------------------------------------------------------
     // 8. Clean Restart() + Shutdown() -> 0 GPU liveResources & 0 HeapAllocator Leaks
     // ------------------------------------------------------------------------
     OK(app.Restart());
     dev.CompleteAllSubmissions();
 
-    // Theme persists across Restart; transient toasts, tabs, vlist, and chat cleanly reset while HUD stays live!
+    // Theme & pinned core UI/font assets persist across Restart; transient toasts, tabs, vlist, and chat cleanly reset while HUD stays live!
     CHECK(QueryRuntimeUiThemeState(app).activeThemeId.Equals(StringView("high_contrast")));
+    CHECK(QueryRuntime2DAssetResidencyBreakdown(app).totalTierPinnedBytes > 0u);
     CHECK(QueryRuntimeUiToastStats(app).activeVisibleCount == 0u);
     CHECK(QueryRuntimeUiTabGroupState(app, StringView("tabs_win"), StringView("main_tabs")).Code() ==
           ErrorCode::NotFound);
