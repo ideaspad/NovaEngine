@@ -432,6 +432,15 @@ if(NOVA_BUILD_RUNTIME_2D_TESTS)
         if(NOVA_RUNTIME_2D_ENABLE_UI)
             target_compile_definitions(nova_runtime_telemetry_tests PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
             target_link_libraries(nova_runtime_telemetry_tests PRIVATE nova_ui nova_localization)
+            if(NOT TARGET nova_reflection)
+                set(NOVA_BUILD_REFLECTION_TESTS OFF)
+                add_subdirectory("${NOVA_REPO_ROOT}/engine/reflection"
+                    "${CMAKE_CURRENT_BINARY_DIR}/engine/reflection" EXCLUDE_FROM_ALL)
+            endif()
+            nova_add_runtime_test(nova_wave_integration_tests tests/test_wave_integration.cpp
+                nova_ai_probe nova_ui nova_localization nova_reflection nova_vfx_host_cook)
+            target_compile_definitions(nova_wave_integration_tests PRIVATE
+                NOVA_RUNTIME2D_HAS_UI=1 NOVA_RUNTIME2D_HAS_AI_PROBE=1)
         endif()
     endif()
     if(NOT NOVA_SHIPPING)
