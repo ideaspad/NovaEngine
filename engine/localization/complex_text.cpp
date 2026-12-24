@@ -90,6 +90,9 @@ constexpr T MaxVal(T a, T b) noexcept {
     if (cp >= 0x093Au && cp <= 0x094Fu) return true;   // Devanagari dependent vowels & Virama
     if (cp >= 0x0951u && cp <= 0x0957u) return true;   // Devanagari stress/accent signs
     if (cp == 0x0962u || cp == 0x0963u) return true;   // Devanagari vowel signs
+    if (cp == 0x09CDu || cp == 0x0ACDu || cp == 0x0B4Du || cp == 0x0C4Du || cp == 0x0D4Du) {
+        return true;                                   // Bengali/Gujarati/Oriya/Telugu/Malayalam Virama
+    }
     if (cp == 0x0E31u || (cp >= 0x0E34u && cp <= 0x0E3Au) || (cp >= 0x0E47u && cp <= 0x0E4Eu)) {
         return true;                                   // Thai combining vowels & tone marks
     }
@@ -111,7 +114,31 @@ constexpr T MaxVal(T a, T b) noexcept {
 }
 
 [[nodiscard]] constexpr bool IsGraphemePrepend(uint32_t cp) noexcept {
-    return (cp >= 0x0600u && cp <= 0x0605u) || cp == 0x06DDu || cp == 0x070Fu || cp == 0x08E2u;
+    return (cp >= 0x0600u && cp <= 0x0605u) || cp == 0x06DDu || cp == 0x070Fu ||
+           cp == 0x0890u || cp == 0x0891u || cp == 0x08E2u || cp == 0x110BDu || cp == 0x110CDu;
+}
+
+[[nodiscard]] constexpr bool IsIndicConjunctConsonant(uint32_t cp) noexcept {
+    if ((cp >= 0x0915u && cp <= 0x0939u) || (cp >= 0x0958u && cp <= 0x095Fu)) return true; // Devanagari
+    if ((cp >= 0x0995u && cp <= 0x09B9u) || cp == 0x09DCu || cp == 0x09DDu || cp == 0x09DFu ||
+        cp == 0x09F0u || cp == 0x09F1u) {
+        return true; // Bengali
+    }
+    if (cp >= 0x0A95u && cp <= 0x0AB9u) return true; // Gujarati
+    if ((cp >= 0x0B15u && cp <= 0x0B39u) || cp == 0x0B5Cu || cp == 0x0B5Du || cp == 0x0B5Fu || cp == 0x0B71u) {
+        return true; // Oriya
+    }
+    if (cp >= 0x0C15u && cp <= 0x0C39u) return true; // Telugu
+    if (cp >= 0x0D15u && cp <= 0x0D3Au) return true; // Malayalam
+    return false;
+}
+
+[[nodiscard]] constexpr bool IsIndicConjunctLinker(uint32_t cp) noexcept {
+    return cp == 0x094Du || cp == 0x09CDu || cp == 0x0ACDu || cp == 0x0B4Du || cp == 0x0C4Du || cp == 0x0D4Du;
+}
+
+[[nodiscard]] constexpr bool IsIndicConjunctExtend(uint32_t cp) noexcept {
+    return IsCombiningMark(cp) || cp == 0x200Cu || cp == 0x200Du;
 }
 
 [[nodiscard]] constexpr bool IsHangulL(uint32_t cp) noexcept {
@@ -139,12 +166,16 @@ constexpr T MaxVal(T a, T b) noexcept {
 }
 
 [[nodiscard]] constexpr bool IsExtendedPictographic(uint32_t cp) noexcept {
+    if (IsRegionalIndicator(cp) || IsEmojiModifier(cp)) {
+        return false;
+    }
     if (cp == 0x00A9u || cp == 0x00AEu || cp == 0x203Cu || cp == 0x2049u || cp == 0x2122u || cp == 0x2139u) {
         return true;
     }
     if ((cp >= 0x2194u && cp <= 0x2199u) || cp == 0x21A9u || cp == 0x21AAu) return true;
     if ((cp >= 0x231Au && cp <= 0x231Bu) || cp == 0x2328u || cp == 0x23CFu || (cp >= 0x23E9u && cp <= 0x23F3u) ||
-        (cp >= 0x23F8u && cp <= 0x23FAu)) {
+        (cp >= 0x23F8u && cp <= 0x23FAu) || cp == 0x24C2u || cp == 0x25AAu || cp == 0x25ABu || cp == 0x25B6u ||
+        cp == 0x25C0u || (cp >= 0x25FBu && cp <= 0x25FEu)) {
         return true;
     }
     if (cp >= 0x2600u && cp <= 0x27BFu) return true;   // Misc Symbols & Dingbats (incl. ❤️ U+2764)
@@ -175,10 +206,22 @@ constexpr T MaxVal(T a, T b) noexcept {
     return false;
 }
 
+[[nodiscard]] constexpr bool IsNoBreakGlueCodePoint(uint32_t cp) noexcept {
+    return cp == 0x00A0u || cp == 0x2007u || cp == 0x2011u || cp == 0x202Fu;
+}
+
+[[nodiscard]] constexpr bool IsWordJoinerCodePoint(uint32_t cp) noexcept {
+    return cp == 0x2060u || cp == 0xFEFFu;
+}
+
 [[nodiscard]] constexpr bool IsWhitespaceCodePoint(uint32_t cp) noexcept {
     return cp == 0x0020u || cp == 0x0009u || cp == 0x000Bu || cp == 0x000Cu ||
            cp == 0x00A0u || cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200Au) ||
            cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+[[nodiscard]] constexpr bool IsBreakableWhitespaceCodePoint(uint32_t cp) noexcept {
+    return IsWhitespaceCodePoint(cp) && !IsNoBreakGlueCodePoint(cp);
 }
 
 [[nodiscard]] constexpr bool IsCjkCodePoint(uint32_t cp) noexcept {
@@ -288,14 +331,16 @@ enum class BidiClass : uint8_t {
     if (cp == 0x200Eu) return BidiClass::L;
     if (cp == 0x200Fu || cp == 0x061Cu) return BidiClass::R;
     if (IsControlOrLineBreak(cp)) return BidiClass::B;
+    if (cp == 0x00A0u || cp == 0x202Fu || cp == 0x060Cu || cp == 0x066Cu) return BidiClass::CS;
     if (IsWhitespaceCodePoint(cp)) return BidiClass::WS;
-    if (cp >= '0' && cp <= '9') return BidiClass::EN;
-    if ((cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u)) return BidiClass::AN;
+    if ((cp >= '0' && cp <= '9') || (cp >= 0x06F0u && cp <= 0x06F9u)) return BidiClass::EN;
+    if ((cp >= 0x0660u && cp <= 0x0669u) || cp == 0x066Bu || (cp >= 0x0600u && cp <= 0x0605u)) return BidiClass::AN;
     if (cp == '+' || cp == '-') return BidiClass::ES;
-    if (cp == '%' || cp == '$' || cp == '#' || cp == 0x20ACu || cp == 0x00A3u || cp == 0x00A5u) {
+    if (cp == '%' || cp == '$' || cp == '#' || cp == 0x066Au || cp == 0x20ACu || cp == 0x00A3u || cp == 0x00A5u) {
         return BidiClass::ET;
     }
     if (cp == '.' || cp == ',' || cp == ':' || cp == '/') return BidiClass::CS;
+    if (IsCombiningMark(cp)) return BidiClass::ON;
     if (IsArabicCodePoint(cp)) return BidiClass::AL;
     if (IsHebrewCodePoint(cp) || (cp >= 0x0700u && cp <= 0x074Fu) || (cp >= 0x0780u && cp <= 0x07BFu)) {
         return BidiClass::R;
@@ -428,11 +473,23 @@ void ReverseU32Range(uint32_t* data, size_t start, size_t endExclusive) noexcept
         if (next.IsLineBreak()) {
             continue;
         }
-        // Word break after a whitespace run (only at the last whitespace before non-whitespace).
-        if (cur.IsWhitespace() && !next.IsWhitespace()) {
+        // UAX #14 LB11: Never break before or after Word Joiner (WJ).
+        if (IsWordJoinerCodePoint(cur.baseCodePoint) || IsWordJoinerCodePoint(next.baseCodePoint)) {
+            continue;
+        }
+        // UAX #14 LB12: Never break after non-breaking glue (NBSP U+00A0, NNBSP U+202F, Figure Space, NB Hyphen).
+        if (IsNoBreakGlueCodePoint(cur.baseCodePoint)) {
+            continue;
+        }
+        // Word break after a breakable whitespace run (only at the last breakable whitespace before non-breakable).
+        if (IsBreakableWhitespaceCodePoint(cur.baseCodePoint) && !IsBreakableWhitespaceCodePoint(next.baseCodePoint)) {
             if (!outOpportunities.TryPushBack(LineBreakOpportunity{nextByte, nextIdx, LineBreakKind::WordSpace})) {
                 return ComplexError(ErrorCode::OutOfMemory, "line-break push");
             }
+            continue;
+        }
+        // UAX #14 LB12a: Do not break before non-breaking glue unless preceded by breakable whitespace.
+        if (IsNoBreakGlueCodePoint(next.baseCodePoint)) {
             continue;
         }
         // Hyphen break after hyphen/dash when followed by non-space, non-closing punctuation.
@@ -646,7 +703,11 @@ bool GraphemeClusterIterator::Next(GraphemeClusterSpan& outCluster) noexcept {
         flags |= ClusterFlagBits(ClusterFlags::RegionalIndicator);
     }
 
-    bool extPictChain = IsExtendedPictographic(first.codePoint);
+    enum class Gb11State : uint8_t { None = 0, ExtPict, ExtPictZwj };
+    enum class Gb9cState : uint8_t { None = 0, Consonant, ConsonantLinker };
+
+    Gb11State gb11State = IsExtendedPictographic(first.codePoint) ? Gb11State::ExtPict : Gb11State::None;
+    Gb9cState gb9cState = IsIndicConjunctConsonant(first.codePoint) ? Gb9cState::Consonant : Gb9cState::None;
     bool colorEmoji = IsDefaultEmojiPresentation(first.codePoint);
     bool sawTextVs15 = false;
     bool sawEmojiVs16 = false;
@@ -721,15 +782,18 @@ bool GraphemeClusterIterator::Next(GraphemeClusterSpan& outCluster) noexcept {
         else if (IsGraphemeExtend(cp) || cp == 0x200Du) {
             join = true;
         }
+        // GB9c: Indic conjunct break (Consonant [Extend Linker]* Linker [Extend Linker]* x Consonant).
+        else if (gb9cState == Gb9cState::ConsonantLinker && IsIndicConjunctConsonant(cp)) {
+            join = true;
+        }
         // GB11: ExtPict Extend* ZWJ x ExtPict.
-        else if (prevCp == 0x200Du && extPictChain && IsExtendedPictographic(cp)) {
+        else if (gb11State == Gb11State::ExtPictZwj && IsExtendedPictographic(cp)) {
             join = true;
             colorEmoji = true;
         }
-        // GB12/GB13: Regional Indicator pair (exactly 2 RIs per flag cluster).
-        else if (riCount == 1u && IsRegionalIndicator(cp)) {
+        // GB12/GB13: Regional Indicator pair (exactly 2 adjacent RIs per flag cluster).
+        else if (riCount == 1u && IsRegionalIndicator(prevCp) && IsRegionalIndicator(cp)) {
             join = true;
-            riCount = 2u;
             colorEmoji = true;
         }
 
@@ -772,8 +836,31 @@ bool GraphemeClusterIterator::Next(GraphemeClusterSpan& outCluster) noexcept {
         if (cp == 0x200Du) {
             flags |= ClusterFlagBits(ClusterFlags::HasZwj);
         }
+        // Advance UAX #29 GB11 state machine.
         if (IsExtendedPictographic(cp)) {
-            extPictChain = true;
+            gb11State = Gb11State::ExtPict;
+        } else if (cp == 0x200Du) {
+            gb11State = (gb11State == Gb11State::ExtPict) ? Gb11State::ExtPictZwj : Gb11State::None;
+        } else if (IsGraphemeExtend(cp)) {
+            gb11State = (gb11State == Gb11State::ExtPict) ? Gb11State::ExtPict : Gb11State::None;
+        } else {
+            gb11State = Gb11State::None;
+        }
+        // Advance UAX #29 GB9c state machine.
+        if (IsIndicConjunctConsonant(cp)) {
+            gb9cState = Gb9cState::Consonant;
+        } else if (IsIndicConjunctLinker(cp)) {
+            gb9cState = (gb9cState != Gb9cState::None) ? Gb9cState::ConsonantLinker : Gb9cState::None;
+        } else if (IsIndicConjunctExtend(cp)) {
+            // Preserve Consonant / ConsonantLinker across InCB=Extend (combining marks, ZWNJ, ZWJ).
+        } else {
+            gb9cState = Gb9cState::None;
+        }
+        // Advance UAX #29 GB12/GB13 regional indicator pairing counter.
+        if (IsRegionalIndicator(cp)) {
+            riCount = (riCount == 1u && IsRegionalIndicator(prevCp)) ? 2u : 1u;
+        } else {
+            riCount = 0u;
         }
         prevCp = cp;
     }
@@ -1027,6 +1114,11 @@ Result<void> ResolveBidiLevels(Span<const GraphemeClusterSpan> clusters, TextDir
     // Pass 2: Weak & Neutral resolution per contiguous embedding-level run (W2..W7, N1..N2, I1..I2).
     size_t runStart = 0;
     while (runStart < count) {
+        if (types[runStart] == BidiClass::B) {
+            // Paragraph / hard line separators stay at paragraphLevel and never bleed into the next line's run.
+            ++runStart;
+            continue;
+        }
         const uint8_t runLevel = outLevels[runStart];
         const BidiClass embedDir = (runLevel & 1u) != 0 ? BidiClass::R : BidiClass::L;
         size_t runEnd = runStart + 1u;
@@ -1169,12 +1261,12 @@ Result<void> OrderVisualClusters(Span<const uint8_t> levels, Span<const Grapheme
         }
     }
 
-    // UAX #9 L1: Reset trailing whitespace, line breaks, and explicit isolate/format controls
-    // at the end of the line back to the paragraph embedding level.
+    // UAX #9 L1: Reset trailing whitespace (WS), line breaks (B), and explicit isolate/format controls
+    // at the end of the line back to the paragraph embedding level (CS like NBSP/NNBSP is preserved).
     for (uint32_t i = clusterCount; i > 0; --i) {
         const GraphemeClusterSpan& cl = clusters[startCluster + i - 1u];
         const BidiClass cls = ClassifyBidi(cl.baseCodePoint);
-        if (cl.IsLineBreak() || cl.IsWhitespace() || IsExplicitBidiFormat(cls)) {
+        if (cl.IsLineBreak() || cls == BidiClass::WS || IsExplicitBidiFormat(cls)) {
             lineLevels[i - 1u] = paragraphLevel;
         } else {
             break;
@@ -1387,13 +1479,35 @@ CaretPosition ParagraphLayoutResult::MoveCaretVisual(const CaretPosition& curren
     const uint32_t lineCount = static_cast<uint32_t>(lines.Size());
     uint32_t lineIdx = current.lineIndex < lineCount ? current.lineIndex : lineCount - 1u;
 
+    auto isVisibleCluster = [](const GraphemeClusterSpan& cl) noexcept -> bool {
+        return !cl.IsLineBreak() && !(cl.HasFlag(ClusterFlags::BidiControl) && cl.advance <= 0.0f);
+    };
+
     auto visibleCountForLine = [&](uint32_t li) noexcept -> uint32_t {
         const ParagraphLine& ln = lines[li];
-        uint32_t visCount = ln.visualClusterCount;
-        while (visCount > 0 && clusters[visualToLogicalClusters[ln.visualClusterStart + visCount - 1u]].IsLineBreak()) {
-            --visCount;
+        uint32_t visCount = 0;
+        for (uint32_t v = 0; v < ln.visualClusterCount; ++v) {
+            if (isVisibleCluster(clusters[visualToLogicalClusters[ln.visualClusterStart + v]])) {
+                ++visCount;
+            }
         }
         return visCount;
+    };
+
+    auto nthVisibleCluster = [&](uint32_t li, uint32_t targetIdx) noexcept -> const GraphemeClusterSpan* {
+        const ParagraphLine& ln = lines[li];
+        uint32_t seen = 0;
+        for (uint32_t v = 0; v < ln.visualClusterCount; ++v) {
+            const GraphemeClusterSpan& cl = clusters[visualToLogicalClusters[ln.visualClusterStart + v]];
+            if (!isVisibleCluster(cl)) {
+                continue;
+            }
+            if (seen == targetIdx) {
+                return &cl;
+            }
+            ++seen;
+        }
+        return nullptr;
     };
 
     auto caretForLineStop = [&](uint32_t li, uint32_t stopIdx) noexcept -> CaretPosition {
@@ -1403,35 +1517,41 @@ CaretPosition ParagraphLayoutResult::MoveCaretVisual(const CaretPosition& curren
             return ResolveCaret(ln.byteOffset, CaretAffinity::Leading);
         }
         if (stopIdx < visCount) {
-            const GraphemeClusterSpan& cl = clusters[visualToLogicalClusters[ln.visualClusterStart + stopIdx]];
-            if (cl.IsRtl()) {
-                return ResolveCaret(cl.ByteEnd(), CaretAffinity::Trailing);
+            const GraphemeClusterSpan* cl = nthVisibleCluster(li, stopIdx);
+            if (cl == nullptr) {
+                return ResolveCaret(ln.byteOffset, CaretAffinity::Leading);
             }
-            return ResolveCaret(cl.byteOffset, CaretAffinity::Leading);
+            if (cl->IsRtl()) {
+                return ResolveCaret(cl->ByteEnd(), CaretAffinity::Trailing);
+            }
+            return ResolveCaret(cl->byteOffset, CaretAffinity::Leading);
         }
-        const GraphemeClusterSpan& rightMost =
-            clusters[visualToLogicalClusters[ln.visualClusterStart + visCount - 1u]];
-        if (rightMost.IsRtl()) {
-            return ResolveCaret(rightMost.byteOffset, CaretAffinity::Leading);
+        const GraphemeClusterSpan* rightMost = nthVisibleCluster(li, visCount - 1u);
+        if (rightMost == nullptr) {
+            return ResolveCaret(ln.byteOffset, CaretAffinity::Leading);
         }
-        return ResolveCaret(rightMost.ByteEnd(), CaretAffinity::Trailing);
+        if (rightMost->IsRtl()) {
+            return ResolveCaret(rightMost->byteOffset, CaretAffinity::Leading);
+        }
+        return ResolveCaret(rightMost->ByteEnd(), CaretAffinity::Trailing);
     };
 
-    // Locate the closest visual stop [0..visCount] on current line to current.x.
+    // Locate the closest visual stop [0..visCount] on current line to current.x,
+    // breaking equal-X ties by exact (byteOffset, affinity) so zero-advance clusters never stall.
     uint32_t curVisCount = visibleCountForLine(lineIdx);
     uint32_t stopIdx = 0;
     if (curVisCount > 0) {
-        const ParagraphLine& ln = lines[lineIdx];
         float bestDist = 1.0e30f;
         for (uint32_t s = 0; s <= curVisCount; ++s) {
-            float stopX = 0.0f;
-            if (s < curVisCount) {
-                stopX = clusters[visualToLogicalClusters[ln.visualClusterStart + s]].VisualMinX();
-            } else {
-                stopX = clusters[visualToLogicalClusters[ln.visualClusterStart + curVisCount - 1u]].VisualMaxX();
+            const CaretPosition cand = caretForLineStop(lineIdx, s);
+            const float dist = fabsf(cand.x - current.x);
+            if (cand.byteOffset == current.byteOffset && cand.affinity == current.affinity && dist <= 1.0e-3f) {
+                stopIdx = s;
+                break;
             }
-            const float dist = fabsf(stopX - current.x);
-            if (dist < bestDist) {
+            const bool better = (dist + 1.0e-4f < bestDist) ||
+                                (fabsf(dist - bestDist) <= 1.0e-4f && cand.byteOffset == current.byteOffset);
+            if (better) {
                 bestDist = dist;
                 stopIdx = s;
             }
@@ -1500,10 +1620,17 @@ CaretPosition ParagraphLayoutResult::HitTestPoint(float x, float y) const noexce
         return ResolveCaret(line.byteOffset, CaretAffinity::Leading);
     }
 
-    // Identify visible (non-hard-break) clusters in visual order on this line.
+    // Identify visible (non-hard-break, non-zero-width BidiControl) clusters in visual order on this line.
+    // Strip from BOTH ends because RTL lines place hard line breaks at visual slot 0 (leftmost).
+    auto isNonVisual = [](const GraphemeClusterSpan& cl) noexcept -> bool {
+        return cl.IsLineBreak() || (cl.HasFlag(ClusterFlags::BidiControl) && cl.advance <= 0.0f);
+    };
     uint32_t firstVis = line.visualClusterStart;
     uint32_t lastVis = line.visualClusterStart + line.visualClusterCount;
-    while (lastVis > firstVis && clusters[visualToLogicalClusters[lastVis - 1u]].IsLineBreak()) {
+    while (firstVis < lastVis && isNonVisual(clusters[visualToLogicalClusters[firstVis]])) {
+        ++firstVis;
+    }
+    while (lastVis > firstVis && isNonVisual(clusters[visualToLogicalClusters[lastVis - 1u]])) {
         --lastVis;
     }
     if (firstVis == lastVis) {
@@ -1528,6 +1655,9 @@ CaretPosition ParagraphLayoutResult::HitTestPoint(float x, float y) const noexce
 
     for (uint32_t v = firstVis; v < lastVis; ++v) {
         const GraphemeClusterSpan& cl = clusters[visualToLogicalClusters[v]];
+        if (isNonVisual(cl)) {
+            continue;
+        }
         const float minX = cl.VisualMinX();
         const float maxX = cl.VisualMaxX();
         if (x >= minX && x <= maxX) {
@@ -1564,6 +1694,10 @@ Result<void> ParagraphLayoutResult::ComputeSelectionRects(SelectionRange range,
     const uint32_t selEnd = clamped.EndByteOffset();
 
     // Count required merged visual selection rects first to allocate exact capacity.
+    auto isSelectableVisual = [&](const GraphemeClusterSpan& cl) noexcept -> bool {
+        return cl.byteOffset >= selStart && cl.ByteEnd() <= selEnd && !cl.IsLineBreak() &&
+               !(cl.HasFlag(ClusterFlags::BidiControl) && cl.advance <= 0.0f);
+    };
     uint32_t rectCount = 0;
     for (uint32_t li = 0; li < lines.Size(); ++li) {
         const ParagraphLine& line = lines[li];
@@ -1571,7 +1705,7 @@ Result<void> ParagraphLayoutResult::ComputeSelectionRects(SelectionRange range,
         uint8_t openLevel = 0;
         for (uint32_t v = 0; v < line.visualClusterCount; ++v) {
             const GraphemeClusterSpan& cl = clusters[visualToLogicalClusters[line.visualClusterStart + v]];
-            const bool selected = cl.byteOffset >= selStart && cl.ByteEnd() <= selEnd && !cl.IsLineBreak();
+            const bool selected = isSelectableVisual(cl);
             if (!selected) {
                 open = false;
                 continue;
@@ -1596,7 +1730,7 @@ Result<void> ParagraphLayoutResult::ComputeSelectionRects(SelectionRange range,
         SelectionRect current{};
         for (uint32_t v = 0; v < line.visualClusterCount; ++v) {
             const GraphemeClusterSpan& cl = clusters[visualToLogicalClusters[line.visualClusterStart + v]];
-            const bool selected = cl.byteOffset >= selStart && cl.ByteEnd() <= selEnd && !cl.IsLineBreak();
+            const bool selected = isSelectableVisual(cl);
             if (!selected) {
                 if (open) {
                     if (!outRects.TryPushBack(current)) {
@@ -1779,7 +1913,8 @@ Result<ParagraphLayoutResult> LayoutParagraph(AllocatorContext allocator, String
                 break;
             }
             const float nextWidth = width + cl.advance;
-            if (wrapping && cursor > lineStart && !cl.IsWhitespace() && nextWidth > options.maxWidth) {
+            if (wrapping && cursor > lineStart && !IsBreakableWhitespaceCodePoint(cl.baseCodePoint) &&
+                nextWidth > options.maxWidth) {
                 if (lastOpportunityEnd > lineStart) {
                     cursor = lastOpportunityEnd;
                 }
@@ -1825,6 +1960,24 @@ Result<ParagraphLayoutResult> LayoutParagraph(AllocatorContext allocator, String
                                             layout.resolvedDirection, lineVisualOrder);
         if (!orderRes) {
             return orderRes.GetError();
+        }
+
+        // Sync UAX #9 L1 reset onto trailing B/WS/explicit-format clusters of this line so
+        // cluster bidiLevel / IsRtl / leadingX / trailingX match the visual order emitted above.
+        const uint8_t paragraphLevel = layout.resolvedDirection == TextDirection::Rtl ? 1u : 0u;
+        for (uint32_t i = range.count; i > 0; --i) {
+            GraphemeClusterSpan& trailCl = layout.clusters[range.start + i - 1u];
+            const BidiClass trailCls = ClassifyBidi(trailCl.baseCodePoint);
+            if (trailCl.IsLineBreak() || trailCls == BidiClass::WS || IsExplicitBidiFormat(trailCls)) {
+                trailCl.bidiLevel = paragraphLevel;
+                if ((paragraphLevel & 1u) != 0u) {
+                    trailCl.flags |= ClusterFlagBits(ClusterFlags::IsRtl);
+                } else {
+                    trailCl.flags &= static_cast<uint16_t>(~ClusterFlagBits(ClusterFlags::IsRtl));
+                }
+            } else {
+                break;
+            }
         }
 
         ParagraphLine line{};

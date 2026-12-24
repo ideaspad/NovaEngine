@@ -1996,6 +1996,87 @@ void Case05ComplexTextLayoutContract(AllocatorContext allocator, DigestRecorder&
         LOC_CHECK(reachedSuccess && oomCount >= 3);
         digest.RecordU64(StringView("oom_sweep_passed"), reachedSuccess ? 1u : 0u);
     }
+
+    // 5. CORE-42 (UAX #29 GB9c/GB11/RI+ZWJ, UAX #14 NBSP/NNBSP/WJ) & CORE-43 (Arabic-Indic digits,
+    //    NBSP/NNBSP CS W4, multi-line B isolation, RTL hard-break hit-test, zero-width isolate caret).
+    {
+        Array<GraphemeClusterSpan> clusters(allocator);
+        // G-02a: RI + ZWJ + Emoji must split into 2 clusters.
+        LOC_OK(nova::i18n::SegmentGraphemeClusters(
+            StringView("\xF0\x9F\x87\xBA\xE2\x80\x8D\xF0\x9F\x98\x80"), clusters));
+        LOC_CHECK(clusters.Size() == 2);
+        digest.RecordU64(StringView("core42_ri_zwj_clusters"), clusters.Size());
+
+        // G-02b: Devanagari GB9c conjuncts क्ष and क्त्र stay 1 cluster; कत splits into 2.
+        LOC_OK(nova::i18n::SegmentGraphemeClusters(StringView("\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7"), clusters));
+        LOC_CHECK(clusters.Size() == 1 && clusters[0].codePointCount == 3);
+        LOC_OK(nova::i18n::SegmentGraphemeClusters(
+            StringView("\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x8D\xE0\xA4\xB0"), clusters));
+        LOC_CHECK(clusters.Size() == 1 && clusters[0].codePointCount == 5);
+        LOC_OK(nova::i18n::SegmentGraphemeClusters(StringView("\xE0\xA4\x95\xE0\xA4\xA4"), clusters));
+        LOC_CHECK(clusters.Size() == 2);
+        digest.RecordU64(StringView("core42_gb9c_ok"), 1u);
+
+        // G-03: NBSP (U+00A0), NNBSP (U+202F), and Word Joiner (U+2060) emit 0 line breaks.
+        Array<LineBreakOpportunity> ops(allocator);
+        LOC_OK(ScanLineBreakOpportunities(StringView("100\xC2\xA0km"), ops));
+        LOC_CHECK(ops.IsEmpty());
+        LOC_OK(ScanLineBreakOpportunities(StringView("100\xE2\x80\xAF%"), ops));
+        LOC_CHECK(ops.IsEmpty());
+        LOC_OK(ScanLineBreakOpportunities(StringView("\xE4\xBD\xA0\xE2\x81\xA0\xE5\xA5\xBD"), ops));
+        LOC_CHECK(ops.IsEmpty());
+        digest.RecordU64(StringView("core42_nbsp_breaks"), ops.Size());
+
+        // CORE-43: Arabic-Indic digits LTR inside RTL paragraph, NBSP CS W4 grouping, multi-line BiDi & caret.
+        ParagraphLayoutOptions opts{};
+        opts.baseDirection = TextDirection::Auto;
+        opts.lineHeight = 20.0f;
+        opts.defaultClusterAdvance = 10.0f;
+        opts.spaceAdvance = 6.0f;
+
+        LOC_CHECK(ResolveParagraphDirection(StringView("\xD9\xA1\xD9\xA2 ABC \xD7\x90\xD7\x91\xD7\x92"),
+                                            TextDirection::Auto) == TextDirection::Ltr);
+
+        auto arIndic = LOC_GET(LayoutParagraph(
+            allocator, StringView("\xD8\xB3\xD8\xB9\xD8\xB1 \xD9\xA1\xD9\xA2\xD9\xA3 ABC"), opts));
+        LOC_CHECK(!arIndic.certified && arIndic.resolvedDirection == TextDirection::Rtl && arIndic.ClusterCount() == 11);
+        LOC_CHECK(!arIndic.clusters[4].IsRtl() && arIndic.clusters[4].bidiLevel == 2);
+        LOC_CHECK(arIndic.clusters[4].VisualMinX() < arIndic.clusters[5].VisualMinX() &&
+                  arIndic.clusters[5].VisualMinX() < arIndic.clusters[6].VisualMinX());
+        LOC_CHECK(arIndic.clusters[10].VisualMaxX() < arIndic.clusters[4].VisualMinX());
+        LOC_CHECK(arIndic.clusters[6].VisualMaxX() < arIndic.clusters[2].VisualMinX());
+
+        auto arNbsp = LOC_GET(LayoutParagraph(allocator, StringView("\xD8\xB3\xD8\xB9\xD8\xB1 1\xC2\xA0" "000"), opts));
+        LOC_CHECK(!arNbsp.clusters[4].IsRtl() && !arNbsp.clusters[5].IsRtl() && !arNbsp.clusters[6].IsRtl());
+        LOC_CHECK(arNbsp.clusters[4].VisualMinX() < arNbsp.clusters[5].VisualMinX() &&
+                  arNbsp.clusters[5].VisualMinX() < arNbsp.clusters[6].VisualMinX());
+
+        // Multi-line RTL hard break hit-test stays on line 0; zero-width isolate caret never stalls.
+        auto rtlLines = LOC_GET(LayoutParagraph(
+            allocator, StringView("\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\nNova"), opts));
+        const CaretPosition hitLeft = rtlLines.HitTestPoint(-5.0f, 10.0f);
+        LOC_CHECK(hitLeft.lineIndex == 0 && hitLeft.x <= 0.01f && hitLeft.byteOffset == 10u);
+
+        const StringView isoLine(
+            "\xD8\xB3\xD8\xB9\xD8\xB1 \xE2\x81\xA6Nova 2026\xE2\x81\xA9 \xD8\xB4\xD9\x84\xD9\x88\xD9\x85");
+        auto isoLay = LOC_GET(LayoutParagraph(allocator, isoLine, opts));
+        CaretPosition c = isoLay.HitTestPoint(-10.0f, 10.0f);
+        uint32_t visSteps = 0;
+        while (c.x < isoLay.totalWidth - 0.01f && visSteps < 40u) {
+            const CaretPosition nxt = isoLay.MoveCaretVisual(c, +1);
+            LOC_CHECK(nxt.x > c.x);
+            c = nxt;
+            ++visSteps;
+        }
+        LOC_CHECK(visSteps == 18u && c.x >= isoLay.totalWidth - 0.01f);
+        Array<SelectionRect> isoRects(allocator);
+        LOC_OK(isoLay.ComputeSelectionRects(SelectionRange{0, static_cast<uint32_t>(isoLine.Size())}, isoRects));
+        for (size_t i = 0; i < isoRects.Size(); ++i) {
+            LOC_CHECK(isoRects[i].width > 0.0f);
+        }
+        digest.RecordU64(StringView("core43_iso_vis_steps"), visSteps);
+        digest.RecordU64(StringView("core43_iso_rects"), isoRects.Size());
+    }
 }
 
 } // namespace

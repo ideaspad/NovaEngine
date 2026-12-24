@@ -1168,6 +1168,333 @@ void TestLoc04(AllocatorContext allocator) {
 #include "transaction_cases.hpp"
 #include "cost_cases.hpp"
 #include "complex_text_cases.hpp"
+
+void TestCore42ComplexTextRegressions(AllocatorContext allocator) {
+    // 1. UAX #29 G-02a: Regional Indicator + ZWJ + Emoji must NOT merge (2 clusters, not 1);
+    //    double ZWJ and isolated skin-tone modifier + ZWJ also break cleanly.
+    {
+        Array<GraphemeClusterSpan> clusters(allocator);
+        // 🇺 + ZWJ + 😀 (11 B) -> 2 clusters: [🇺\u200D] (7 B) and [😀] (4 B)
+        const StringView riZwj("\xF0\x9F\x87\xBA\xE2\x80\x8D\xF0\x9F\x98\x80");
+        NOVA_OK(SegmentGraphemeClusters(riZwj, clusters));
+        NOVA_CHECK(clusters.Size() == 2);
+        NOVA_CHECK(clusters[0].byteOffset == 0 && clusters[0].byteLength == 7);
+        NOVA_CHECK(clusters[1].byteOffset == 7 && clusters[1].byteLength == 4);
+
+        // Double ZWJ: 😀 + ZWJ + ZWJ + 😀 -> 2 clusters (GB11 forbids ZWJ between ExtPict and ZWJ)
+        const StringView dblZwj("\xF0\x9F\x98\x80\xE2\x80\x8D\xE2\x80\x8D\xF0\x9F\x98\x80");
+        NOVA_OK(SegmentGraphemeClusters(dblZwj, clusters));
+        NOVA_CHECK(clusters.Size() == 2);
+        NOVA_CHECK(clusters[0].byteLength == 10 && clusters[1].byteLength == 4);
+
+        // Isolated skin-tone modifier + ZWJ + 😀 -> 2 clusters (modifier is Extend, not ExtPict)
+        const StringView modZwj("\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x98\x80");
+        NOVA_OK(SegmentGraphemeClusters(modZwj, clusters));
+        NOVA_CHECK(clusters.Size() == 2);
+
+        // Valid complex emoji clusters remain strictly atomic (1 cluster each)
+        const char* singleClusters[] = {
+            "\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xE2\x9A\x95\xEF\xB8\x8F", // 👩🏽‍⚕️
+            "\xE2\x9D\xA4\xEF\xB8\x8F\xE2\x80\x8D\xF0\x9F\x94\xA5",                 // ❤️‍🔥
+            "1\xEF\xB8\x8F\xE2\x83\xA3",                                             // 1️⃣
+            "\xF0\x9F\x8F\xB4\xF3\xA0\x81\xA7\xF3\xA0\x81\xA2\xF3\xA0\x81\xA5\xF3\xA0\x81\xAE\xF3\xA0\x81\xA7\xF3\xA0\x81\xBF", // 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+            "\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xA8",                                 // Hangul Jamo L+V+T
+        };
+        for (const char* s : singleClusters) {
+            NOVA_OK(SegmentGraphemeClusters(StringView(s), clusters));
+            NOVA_CHECK(clusters.Size() == 1);
+        }
+        // Three regional indicators: 🇺🇸🇯 -> 2 clusters [🇺🇸][🇯]
+        NOVA_OK(SegmentGraphemeClusters(StringView("\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8\xF0\x9F\x87\xAF"), clusters));
+        NOVA_CHECK(clusters.Size() == 2 && clusters[0].codePointCount == 2 && clusters[1].codePointCount == 1);
+    }
+
+    // 2. UAX #29 G-02b: GB9c Indic Conjunct Break (Devanagari & Bengali conjuncts).
+    {
+        Array<GraphemeClusterSpan> clusters(allocator);
+        // क्ष = U+0915 U+094D U+0937 -> 1 cluster (9 B, 3 code points, 3 UTF-16 units)
+        const StringView kssa("\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7");
+        NOVA_OK(SegmentGraphemeClusters(kssa, clusters));
+        NOVA_CHECK(clusters.Size() == 1);
+        NOVA_CHECK(clusters[0].byteLength == 9 && clusters[0].codePointCount == 3 && clusters[0].utf16Length == 3);
+        NOVA_CHECK(clusters[0].script == ScriptRunKind::Devanagari && !clusters[0].IsColorEmoji());
+
+        // Chained conjunct क्त्र = क + ् + त + ् + र -> 1 cluster (15 B, 5 code points)
+        const StringView ktra("\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x8D\xE0\xA4\xB0");
+        NOVA_OK(SegmentGraphemeClusters(ktra, clusters));
+        NOVA_CHECK(clusters.Size() == 1 && clusters[0].codePointCount == 5);
+
+        // Nukta + Virama क़्श = क + U+093C + ् + श -> 1 cluster
+        const StringView nuktaConj("\xE0\xA4\x95\xE0\xA4\xBC\xE0\xA5\x8D\xE0\xA4\xB6");
+        NOVA_OK(SegmentGraphemeClusters(nuktaConj, clusters));
+        NOVA_CHECK(clusters.Size() == 1 && clusters[0].codePointCount == 4);
+
+        // Conjunct with ZWJ: क + ् + ZWJ + ष -> 1 cluster, NOT ColorEmoji
+        const StringView zwjConj("\xE0\xA4\x95\xE0\xA5\x8D\xE2\x80\x8D\xE0\xA4\xB7");
+        NOVA_OK(SegmentGraphemeClusters(zwjConj, clusters));
+        NOVA_CHECK(clusters.Size() == 1 && !clusters[0].IsColorEmoji() && clusters[0].HasFlag(ClusterFlags::HasZwj));
+
+        // Conjunct + dependent vowel क्षा -> 1 cluster
+        const StringView kssaa("\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7\xE0\xA4\xBE");
+        NOVA_OK(SegmentGraphemeClusters(kssaa, clusters));
+        NOVA_CHECK(clusters.Size() == 1 && clusters[0].codePointCount == 4);
+
+        // Non-conjunct कत (no Virama) -> 2 clusters
+        const StringView nonConj("\xE0\xA4\x95\xE0\xA4\xA4");
+        NOVA_OK(SegmentGraphemeClusters(nonConj, clusters));
+        NOVA_CHECK(clusters.Size() == 2);
+
+        // Bengali conjunct ক্ষ = U+0995 U+09CD U+09B7 -> 1 cluster
+        const StringView bnConj("\xE0\xA6\x95\xE0\xA7\x8D\xE0\xA6\xB7");
+        NOVA_OK(SegmentGraphemeClusters(bnConj, clusters));
+        NOVA_CHECK(clusters.Size() == 1 && clusters[0].codePointCount == 3);
+    }
+
+    // 3. UAX #14 G-03: Non-breaking glue (NBSP U+00A0, NNBSP U+202F, Figure Space U+2007,
+    //    Non-Breaking Hyphen U+2011) and Word Joiner (U+2060) must NEVER emit break opportunities.
+    {
+        Array<LineBreakOpportunity> ops(allocator);
+        NOVA_OK(ScanLineBreakOpportunities(StringView("100\xC2\xA0km"), ops));
+        NOVA_CHECK(ops.IsEmpty());
+        NOVA_OK(ScanLineBreakOpportunities(StringView("100\xE2\x80\xAF%"), ops));
+        NOVA_CHECK(ops.IsEmpty());
+        NOVA_OK(ScanLineBreakOpportunities(StringView("100\xE2\x80\x87km"), ops));
+        NOVA_CHECK(ops.IsEmpty());
+        NOVA_OK(ScanLineBreakOpportunities(StringView("non\xE2\x80\x91" "breaking"), ops));
+        NOVA_CHECK(ops.IsEmpty());
+        NOVA_OK(ScanLineBreakOpportunities(StringView("\xE4\xBD\xA0\xE2\x81\xA0\xE5\xA5\xBD"), ops)); // 你\u2060好
+        NOVA_CHECK(ops.IsEmpty());
+        NOVA_OK(ScanLineBreakOpportunities(StringView("\xE4\xBD\xA0\xC2\xA0\xE5\xA5\xBD"), ops)); // 你\u00A0好
+        NOVA_CHECK(ops.IsEmpty());
+
+        // Break IS allowed at regular space before glued token, keeping "100\u00A0km" intact on line 1.
+        const StringView glued("Hello 100\xC2\xA0km");
+        NOVA_OK(ScanLineBreakOpportunities(glued, ops));
+        NOVA_CHECK(ops.Size() == 1 && ops[0].kind == LineBreakKind::WordSpace && ops[0].byteOffset == 6);
+
+        ParagraphLayoutOptions opts{};
+        opts.baseDirection = TextDirection::Ltr;
+        opts.maxWidth = 95.0f; // "Hello " = 56px, "100\u00A0km" = 56px -> wraps cleanly at byte 6
+        opts.defaultClusterAdvance = 10.0f;
+        opts.spaceAdvance = 6.0f;
+        auto wrapped = NOVA_GET(LayoutParagraph(allocator, glued, opts));
+        NOVA_CHECK(!wrapped.certified);
+        NOVA_CHECK(wrapped.LineCount() == 2);
+        NOVA_CHECK(wrapped.lines[0].byteOffset == 0 && wrapped.lines[0].byteLength == 6);
+        NOVA_CHECK(wrapped.lines[1].byteOffset == 6 && wrapped.lines[1].byteLength == glued.Size() - 6u);
+    }
+
+    // 4. Narrow-width wrapping sweep never splits any grapheme cluster or produces invalid UTF-8.
+    {
+        const StringView complexLine(
+            "e\xCC\x81 \xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7 "
+            "\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xE2\x9A\x95\xEF\xB8\x8F "
+            "100\xC2\xA0km \xE4\xBD\xA0\xE5\xA5\xBD");
+        for (uint32_t w = 1u; w <= 160u; w += 5u) {
+            ParagraphLayoutOptions opts{};
+            opts.maxWidth = static_cast<float>(w);
+            auto lay = NOVA_GET(LayoutParagraph(allocator, complexLine, opts));
+            NOVA_CHECK(!lay.certified);
+            for (size_t li = 0; li < lay.lines.Size(); ++li) {
+                const ParagraphLine& ln = lay.lines[li];
+                NOVA_CHECK(lay.ClampToClusterBoundary(ln.byteOffset, false) == ln.byteOffset);
+                NOVA_CHECK(lay.ClampToClusterBoundary(ln.byteOffset + ln.byteLength, false) ==
+                           ln.byteOffset + ln.byteLength);
+                NOVA_CHECK(ValidateUtf8(complexLine.Data() + ln.byteOffset, ln.byteLength).IsValid());
+            }
+        }
+    }
+
+    // 5. Invalid UTF-8 fail-closed & immediate recovery across complex_text APIs.
+    {
+        const char bad1[] = {'e', '\xCC'};                                      // truncated combining mark
+        const char bad2[] = {'\xF0', '\x9F', '\x91', '\xA8', '\xE2', '\x80'};   // truncated ZWJ
+        const char bad3[] = {'A', '\xC0', '\xAF', 'B'};                         // overlong slash
+        const char bad4[] = {'A', '\xF4', '\x90', '\x80', '\x80'};              // > U+10FFFF
+        const char bad5[] = {'\x80', 'A'};                                      // lone continuation
+        const char bad6[] = {'A', '\xFE'};                                      // 0xFE byte
+        const StringView bads[] = {
+            StringView(bad1, sizeof(bad1)), StringView(bad2, sizeof(bad2)), StringView(bad3, sizeof(bad3)),
+            StringView(bad4, sizeof(bad4)), StringView(bad5, sizeof(bad5)), StringView(bad6, sizeof(bad6)),
+        };
+        const uint32_t expectedOffsets[] = {1u, 4u, 1u, 1u, 0u, 1u};
+        Array<GraphemeClusterSpan> clusters(allocator);
+        Array<LineBreakOpportunity> ops(allocator);
+        for (size_t i = 0; i < 6; ++i) {
+            auto sRes = SegmentGraphemeClusters(bads[i], clusters);
+            NOVA_CHECK(sRes.IsErr() && sRes.Code() == ErrorCode::InvalidEncoding &&
+                       sRes.GetError().position == expectedOffsets[i] && clusters.IsEmpty());
+            auto bRes = ScanLineBreakOpportunities(bads[i], ops);
+            NOVA_CHECK(bRes.IsErr() && bRes.Code() == ErrorCode::InvalidEncoding && ops.IsEmpty());
+            auto lRes = LayoutParagraph(allocator, bads[i]);
+            NOVA_CHECK(lRes.IsErr() && lRes.Code() == ErrorCode::InvalidEncoding &&
+                       lRes.GetError().position == expectedOffsets[i]);
+        }
+        // Immediate recovery on valid input after repeated malformed inputs
+        auto okLay = NOVA_GET(LayoutParagraph(allocator, StringView("e\xCC\x81 \xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7")));
+        NOVA_CHECK(okLay.ClusterCount() == 3 && !okLay.certified);
+    }
+
+    Pass("CORE-42-regression");
+}
+
+void TestCore43BidiAndCaretRegressions(AllocatorContext allocator) {
+    ParagraphLayoutOptions opts{};
+    opts.baseDirection = TextDirection::Auto;
+    opts.lineHeight = 20.0f;
+    opts.defaultClusterAdvance = 10.0f;
+    opts.spaceAdvance = 6.0f;
+
+    // 1. Arabic-Indic digits & standalone combining marks must NOT force RTL base direction.
+    NOVA_CHECK(ResolveParagraphDirection(StringView("\xD9\xA1\xD9\xA2 ABC \xD7\x90\xD7\x91\xD7\x92"),
+                                         TextDirection::Auto) == TextDirection::Ltr);
+    NOVA_CHECK(ResolveParagraphDirection(StringView("\xD9\x8E ABC"), TextDirection::Auto) == TextDirection::Ltr);
+
+    // 2. RTL paragraph "سعر 123 ABC" and "سعر ١٢٣ ABC":
+    //    UAX #9 W2/N1 places ABC (left) -> digits (middle, LTR) -> سعر (right, RTL); digits NEVER reversed.
+    {
+        const StringView arLatin("\xD8\xB3\xD8\xB9\xD8\xB1 123 ABC");
+        auto lay = NOVA_GET(LayoutParagraph(allocator, arLatin, opts));
+        NOVA_CHECK(!lay.certified && lay.resolvedDirection == TextDirection::Rtl);
+        // Logical clusters: 0..2 سعر, 3 ' ', 4..6 123, 7 ' ', 8..10 ABC
+        NOVA_CHECK(lay.ClusterCount() == 11);
+        NOVA_CHECK(lay.clusters[0].IsRtl() && lay.clusters[0].bidiLevel == 1);
+        NOVA_CHECK(!lay.clusters[4].IsRtl() && lay.clusters[4].bidiLevel == 2); // '1'
+        NOVA_CHECK(!lay.clusters[8].IsRtl() && lay.clusters[8].bidiLevel == 2); // 'A'
+        // Digits 1 < 2 < 3 and Latin A < B < C remain strictly LTR, with ABC left of 123 left of سعر.
+        NOVA_CHECK(lay.clusters[8].VisualMinX() < lay.clusters[9].VisualMinX() &&
+                   lay.clusters[9].VisualMinX() < lay.clusters[10].VisualMinX());
+        NOVA_CHECK(lay.clusters[4].VisualMinX() < lay.clusters[5].VisualMinX() &&
+                   lay.clusters[5].VisualMinX() < lay.clusters[6].VisualMinX());
+        NOVA_CHECK(lay.clusters[10].VisualMaxX() < lay.clusters[4].VisualMinX());
+        NOVA_CHECK(lay.clusters[6].VisualMaxX() < lay.clusters[2].VisualMinX());
+    }
+    {
+        const StringView arIndic("\xD8\xB3\xD8\xB9\xD8\xB1 \xD9\xA1\xD9\xA2\xD9\xA3 ABC");
+        auto lay = NOVA_GET(LayoutParagraph(allocator, arIndic, opts));
+        NOVA_CHECK(!lay.certified && lay.resolvedDirection == TextDirection::Rtl);
+        NOVA_CHECK(lay.ClusterCount() == 11);
+        // Arabic-Indic ١(4), ٢(5), ٣(6) are even level 2 (LTR, NEVER reversed!).
+        NOVA_CHECK(!lay.clusters[4].IsRtl() && lay.clusters[4].bidiLevel == 2);
+        NOVA_CHECK(lay.clusters[4].VisualMinX() < lay.clusters[5].VisualMinX() &&
+                   lay.clusters[5].VisualMinX() < lay.clusters[6].VisualMinX());
+        NOVA_CHECK(lay.clusters[10].VisualMaxX() < lay.clusters[4].VisualMinX());
+        NOVA_CHECK(lay.clusters[6].VisualMaxX() < lay.clusters[2].VisualMinX());
+    }
+
+    // 3. NBSP / NNBSP as UAX #9 CS keeps grouped numbers contiguous LTR inside RTL paragraphs.
+    {
+        const StringView arNbspNum("\xD8\xB3\xD8\xB9\xD8\xB1 1\xC2\xA0" "000");
+        auto lay = NOVA_GET(LayoutParagraph(allocator, arNbspNum, opts));
+        NOVA_CHECK(lay.resolvedDirection == TextDirection::Rtl && lay.ClusterCount() == 9);
+        // Clusters: 0..2 سعر, 3 ' ', 4 '1', 5 NBSP(CS->AN), 6..8 '000' -> 1 < NBSP < 0 < 0 < 0!
+        NOVA_CHECK(!lay.clusters[4].IsRtl() && !lay.clusters[5].IsRtl() && !lay.clusters[6].IsRtl());
+        NOVA_CHECK(lay.clusters[4].VisualMinX() < lay.clusters[5].VisualMinX() &&
+                   lay.clusters[5].VisualMinX() < lay.clusters[6].VisualMinX());
+
+        const StringView arNnbspNum("\xD8\xB3\xD8\xB9\xD8\xB1 1\xE2\x80\xAF" "000");
+        auto lay2 = NOVA_GET(LayoutParagraph(allocator, arNnbspNum, opts));
+        NOVA_CHECK(!lay2.clusters[4].IsRtl() && !lay2.clusters[5].IsRtl() && !lay2.clusters[6].IsRtl());
+        NOVA_CHECK(lay2.clusters[4].VisualMinX() < lay2.clusters[5].VisualMinX() &&
+                   lay2.clusters[5].VisualMinX() < lay2.clusters[6].VisualMinX());
+    }
+
+    // 4. Multi-line BidiClass::B isolation: leading space on line 1 in LTR paragraph must NOT turn RTL!
+    {
+        ParagraphLayoutOptions ltrOpts = opts;
+        ltrOpts.baseDirection = TextDirection::Ltr;
+        const StringView multiLtr("Hi\n \xD8\xB3\xD8\xB9\xD8\xB1");
+        auto lay = NOVA_GET(LayoutParagraph(allocator, multiLtr, ltrOpts));
+        NOVA_CHECK(lay.LineCount() == 2);
+        // Cluster 3 is leading ' ' on line 1; must stay LTR (level 0) to the LEFT of Arabic سعر!
+        NOVA_CHECK(!lay.clusters[3].IsRtl() && lay.clusters[3].bidiLevel == 0);
+        NOVA_CHECK(lay.clusters[3].VisualMaxX() <= lay.clusters[6].VisualMinX());
+    }
+
+    // 5. RTL hard-break line HitTestPoint & MoveCaretVisual never jump to line 1 on left-edge hit.
+    {
+        const StringView rtlTwoLines("\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\nNova");
+        auto lay = NOVA_GET(LayoutParagraph(allocator, rtlTwoLines, opts));
+        NOVA_CHECK(lay.resolvedDirection == TextDirection::Rtl && lay.LineCount() == 2);
+        const CaretPosition leftHit = lay.HitTestPoint(-5.0f, 10.0f);
+        NOVA_CHECK(leftHit.lineIndex == 0 && leftHit.x <= 0.01f && leftHit.byteOffset == 10u);
+        const CaretPosition rightHit = lay.HitTestPoint(200.0f, 10.0f);
+        NOVA_CHECK(rightHit.lineIndex == 0 && rightHit.x >= 49.99f && rightHit.byteOffset == 0u);
+
+        // Sweep visual caret across line 0 (5 visible clusters -> 5 steps to x=50, 6th step enters line 1).
+        CaretPosition cur = leftHit;
+        for (uint32_t s = 0; s < 5u; ++s) {
+            const CaretPosition nxt = lay.MoveCaretVisual(cur, +1);
+            NOVA_CHECK(nxt.lineIndex == 0 && nxt.x > cur.x);
+            cur = nxt;
+        }
+        NOVA_CHECK(cur.x >= 49.99f);
+        const CaretPosition line1Start = lay.MoveCaretVisual(cur, +1);
+        NOVA_CHECK(line1Start.lineIndex == 1 && line1Start.x <= 0.01f);
+        const CaretPosition backToLine0 = lay.MoveCaretVisual(line1Start, -1);
+        NOVA_CHECK(backToLine0.lineIndex == 0 && backToLine0.x >= 49.99f);
+    }
+
+    // 6. Zero-width BiDi isolate controls (LRI/PDI): MoveCaretVisual sweeps monotonically without stalling
+    //    and ComputeSelectionRects emits zero 0-width ghost rects.
+    {
+        const StringView isoStr(
+            "\xD8\xB3\xD8\xB9\xD8\xB1 \xE2\x81\xA6Nova 2026\xE2\x81\xA9 \xD8\xB4\xD9\x84\xD9\x88\xD9\x85");
+        auto lay = NOVA_GET(LayoutParagraph(allocator, isoStr, opts));
+        NOVA_CHECK(lay.resolvedDirection == TextDirection::Rtl && lay.LineCount() == 1);
+        CaretPosition cur = lay.HitTestPoint(-10.0f, 10.0f);
+        NOVA_CHECK(cur.x <= 0.01f);
+        uint32_t steps = 0;
+        while (cur.x < lay.totalWidth - 0.01f && steps < 64u) {
+            const CaretPosition nxt = lay.MoveCaretVisual(cur, +1);
+            NOVA_CHECK(nxt.x > cur.x);
+            cur = nxt;
+            ++steps;
+        }
+        NOVA_CHECK(steps == 18u && cur.x >= lay.totalWidth - 0.01f); // 18 visible clusters (excluding LRI & PDI)
+        while (cur.x > 0.01f && steps > 0u) {
+            const CaretPosition prv = lay.MoveCaretVisual(cur, -1);
+            NOVA_CHECK(prv.x < cur.x);
+            cur = prv;
+            --steps;
+        }
+        NOVA_CHECK(steps == 0u && cur.x <= 0.01f);
+
+        Array<SelectionRect> rects(allocator);
+        NOVA_OK(lay.ComputeSelectionRects(SelectionRange{0, static_cast<uint32_t>(isoStr.Size())}, rects));
+        NOVA_CHECK(rects.Size() >= 2);
+        float rectSum = 0.0f;
+        for (size_t i = 0; i < rects.Size(); ++i) {
+            NOVA_CHECK(rects[i].width > 0.0f);
+            rectSum += rects[i].width;
+        }
+        NOVA_CHECK(rectSum >= lay.totalWidth - 0.01f && rectSum <= lay.totalWidth + 0.01f);
+    }
+
+    // 7. Wrapped RTL trailing space L1 sync keeps trailing space RTL at visual left edge of line 0.
+    {
+        ParagraphLayoutOptions wrapOpts = opts;
+        wrapOpts.maxWidth = 110.0f; // "مرحبا Nova " = 50 + 6 + 40 + 6 = 102px; "world" wraps to line 1
+        const StringView rtlWrap("\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 Nova world");
+        auto lay = NOVA_GET(LayoutParagraph(allocator, rtlWrap, wrapOpts));
+        NOVA_CHECK(lay.resolvedDirection == TextDirection::Rtl && lay.LineCount() == 2);
+        // Trailing space of line 0 is logical cluster 10 (' ').
+        NOVA_CHECK(lay.clusters[10].lineIndex == 0 && lay.clusters[10].IsRtl() && lay.clusters[10].bidiLevel == 1);
+        NOVA_CHECK(lay.clusters[10].VisualMinX() <= 0.01f);
+        const CaretPosition hit = lay.HitTestPoint(-5.0f, 10.0f);
+        NOVA_CHECK(hit.lineIndex == 0 && hit.x <= 0.01f && hit.byteOffset == lay.clusters[10].ByteEnd());
+    }
+
+    // 8. Honesty invariant: uncertified layout & ShapeText always refuse spoofing.
+    {
+        const ComplexTextCapabilities caps = ProbeComplexTextCapabilities(nullptr);
+        NOVA_CHECK(!caps.certified && caps.rtlMirroring == CapabilityStatus::Unsupported);
+        NOVA_CHECK(ShapeText(allocator, StringView("\xD8\xB3\xD8\xB9\xD8\xB1 123 ABC"), caps).Code() ==
+                   ErrorCode::UnsupportedPlatform);
+    }
+
+    Pass("CORE-43-regression");
+}
 } // namespace
 
 int main() {
@@ -1183,6 +1510,7 @@ int main() {
             TestLoc01, TestLoc02, TestLoc03, TestLoc04,
             [](AllocatorContext) { TestC13Graph(); }, TestC13Index, TestTransactions,
             [](AllocatorContext) { TestLocaleCosts(); }, TestC13ComplexText,
+            TestCore42ComplexTextRegressions, TestCore43BidiAndCaretRegressions,
         };
         for (Test test : cases) {
             test(allocator);

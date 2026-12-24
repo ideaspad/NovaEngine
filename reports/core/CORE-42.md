@@ -1,18 +1,19 @@
 # CORE-42 任务证据记录：Unicode 字素簇、组合音标、ZWJ、换行边界与非法 UTF-8 排版实测验证
 
-按 [核心验收矩阵 CORE-42](../../docs/engineering/CORE_ACCEPTANCE.md#core-42)、[证据模板](../../docs/templates/EVIDENCE.md) 与 [研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 归集本轮实测、三套正式验证驱动及仓外零 STL C++20 专项探针证据。本任务独占写集严格限定为 `reports/core/CORE-42.md`（零修改 `engine/localization/complex_text.cpp`、`tests/stress_unicode_i18n/`、`engine/ui/` 及任何其他仓内源码，完整保留 2026-12-21 `high20-lead` Review 锁）。
+按 [核心验收矩阵 CORE-42](../../docs/engineering/CORE_ACCEPTANCE.md#core-42)、[证据模板](../../docs/templates/EVIDENCE.md) 与 [研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 归集本轮（Round 18 `R18-CORE42-43-LOC`，基线 `6275853`）源码修复、回归测试与历史基线 `b5680c0` 实测证据。
 
-> **结论摘要**：**CONDITIONAL PASS / BLOCKED ON LOCKED SOURCE（核心 Unicode 字素簇分段、组合音标、ZWJ 彩色 Emoji、换行边界、16 类非法 UTF-8 拒绝恢复、选区/光标/删除不劈开字素簇、测量与实际布局一致性及诚实 `certified == false` 契约全部在 4 轮实测中通过；但同时实测暴露 3 项位于受 `high20-lead` Review 锁文件 `engine/localization/complex_text.cpp` 与 `engine/ui/` 的 P1 工程缺口 `G-01..G-03`，待解冻后收口）。**
-> - **已实测通过**：
->   - `tests/stress_unicode_i18n/verify.py`（Emscripten wasm32 / Node `v26.13.0` + 锁定无补丁 RmlUi `58c75153`）：**7/7 套件、23,379 项检查、0 失败、0 泄漏（`allocs=50083/50083`）、`overall_fp=47a7810711b4ec76`、二次复跑 100% 逐位一致**，零 STL/RmlUi 泄漏、零 FreeType/SVG/Lottie 符号；
->   - `engine/localization/verify.py`（Emscripten wasm32 / Node `v26.13.0`）：**46/46 检查 PASS**，12 组 **77,758 项检查、0 失败**（含 `C13-complex-text ok`）、6/6 公共头独立纯度通过、仅链接 `nova_foundation`、WASM 归档零 STL 符号、仓库门禁 `check_docs.py` + `scripts` 单测 122/122 全绿；
->   - `tests/loc_bidi/verify.py`（Emscripten wasm32 `Release` + `ASan` + `UBSan` + 活体 Sanitizer 自检）：**61/61 检查 PASS**，三档 **5/5 用例（含 `CASE-05 c13_complex_text_layout_contract` 371 项）、10,055 项检查、0 失败、0 泄漏、0 Sanitizer 诊断、全局 SHA-256 `c6b2ac15...` 逐字节一致**；
->   - 仓外零 STL C++20 专项探针 `%TEMP%\nova-core-42\probe_core42.cpp`（MSVC `19.44.35229.0` x64 `/W4 /WX /EHs-c- /GR-`，`cpp_violations=0`，真实链接 `nova_localization` + `nova_ui` + RmlUi 6.1 + Windows DirectWrite + `NullDevice`）：**3,593/3,593 断言通过、0 失败、0 堆泄漏**。
-> - **实测暴露的受锁源码缺口（未改源码，留档待解冻修复）**：
->   1. **G-01（P1 · 消费者断链）**：`UiSystem`（[rmlui_bridge.cpp](../../engine/ui/rmlui_bridge.cpp)、[rmlui_font_bridge.cpp](../../engine/ui/rmlui_font_bridge.cpp)）**未消费** `nova::i18n::LayoutParagraph` 或 `complex_text.hpp`（`engine/ui/` 与 `engine/runtime_2d/` 零包含 `complex_text.hpp`），而是各自维护平行的字素步进与段落排版实现，直接导致下述两套 UAX #29 实现分歧。
->   2. **G-02（P1 · `complex_text.cpp` UAX #29 缺陷与分歧）**：① [complex_text.cpp](../../engine/localization/complex_text.cpp#L155) `IsExtendedPictographic` 将 `0x1F000..0x1FAFF` 整段判真而未排除区域指示符（`0x1F1E6..0x1F1FF`），导致 `🇺\u200D😀` 被错误合并为 **1 簇**（`UiSystem` 正确拆为 **2 簇**）；② [complex_text.cpp](../../engine/localization/complex_text.cpp#L710-L735) 缺少 UAX #29 GB9c 印地语连字规则，导致天城文连字 `क्ष`（`U+0915 U+094D U+0937`）被拆为 **2 簇**（`UiSystem` 实现 GB9c 保持 **1 簇**）。
->   3. **G-03（P1 · `complex_text.cpp` UAX #14 不换行空格违规）**：[complex_text.cpp](../../engine/localization/complex_text.cpp#L178-L182) 与 [complex_text.cpp](../../engine/localization/complex_text.cpp#L432) 将不换行空格 `U+00A0`（NBSP）与窄不换行空格 `U+202F`（NNBSP）归入 `IsWhitespaceCodePoint` 并发射 `LineBreakKind::WordSpace`，导致 `"100\u00A0km"` 与 `"100\u202F%"` 允许在空格后错误断行。
-> - **诚实能力边界**：全链路 `ParagraphLayoutResult::certified == false`、`ComplexTextCapabilities::certified == false`、`ShapeText` 拒载（`UnsupportedPlatform`，篡改 `certified=true` 仍拒载）、`UiTextParagraphLayout::certifiedShaping == false`、`UiWebCanvasTextCapabilities::certifiedShaping == false`。领域 13/15 维持 `L3`。
+> **结论摘要**：**PASS（Round 18 `R18-CORE42-43-LOC` 已在 `engine/localization/complex_text.cpp` 彻底清零 `CORE-42` 的全部 UAX #29 / UAX #14 源码缺口 `G-02a`、`G-02b`、`G-03`，并补齐零 STL 回归测试 `CORE-42-regression` 与 `tests/loc_bidi` `CASE-05`；全部 4 套正式验证驱动与 MSVC Release 集成测试全绿、零泄漏、诚实 `certified == false` / `honesty=OK` 契约完整保留，`CORE-42` 满足 `Done` 条件，待 `@rev-r18-c` 独立复核）。**
+> - **Round 18（基线 `6275853`）已修复并实测通过**：
+>   - **G-02a 已修复（RI+ZWJ / 双 ZWJ / 孤立肤色修饰符）**：[complex_text.cpp](../../engine/localization/complex_text.cpp) 中 `IsExtendedPictographic` 排除区域指示符（`0x1F1E6..0x1F1FF`）与肤色修饰符（`0x1F3FB..0x1F3FF`）并引入精确三态 UAX #29 GB11 状态机（`Gb11State`）与相邻 RI 配对约束，`🇺\u200D😀`、`😀\u200D\u200D😀`、`🏽\u200D😀` 均准确拆为 **2 簇**（与 `UiSystem` 完全一致）。
+>   - **G-02b 已修复（UAX #29 GB9c 印地语连字）**：[complex_text.cpp](../../engine/localization/complex_text.cpp) 新增 `Gb9cState`（支持天城文/孟加拉文等 Indic `Consonant [Extend Linker]* Linker [Extend Linker]* × Consonant`），实测 `क्ष`（9 B）、`क्त्र`（15 B）、`क़्श`（Nukta+Virama）、`क + ् + ZWJ + ष`、`क्षा` 与孟加拉文 `ক্ষ` 均保持 **1 簇**，`कत` 拆为 **2 簇**（消除与 `UiSystem` 的分歧）。
+>   - **G-03 已修复（UAX #14 LB11/LB12/LB12a 不换行胶着空格与 Word Joiner）**：[complex_text.cpp](../../engine/localization/complex_text.cpp) 区分可断行空白与不换行胶着字符（`U+00A0` NBSP、`U+202F` NNBSP、`U+2007` Figure Space、`U+2011` Non-Breaking Hyphen）及 Word Joiner（`U+2060`/`U+FEFF`），实测 `"100\u00A0km"`、`"100\u202F%"`、`"100\u2007km"`、`"non\u2011breaking"`、`"你\u2060好"`、`"你\u00A0好"` 均返回 **0 处断行机会**，`"Hello 100\u00A0km"` 仅在普通空格后断行且将 `"100\u00A0km"` 整块保留在次行。
+>   - `engine/localization/verify.py`（Emscripten `3.1.41-git` wasm32 / Node `v26.13.0`）：**46/46 PASS，0 failures**，`NOVA_LOCALIZATION_TESTS groups=14 checks=78384 failures=0`（新增 `CORE-42-regression ok` 与 `CORE-43-regression ok`），19/19 源码零 STL 违规，6/6 公共头独立纯度通过，仅链接 `nova_foundation`，`check_docs.py` OK、`scripts` 单测 176/176 OK；
+>   - `tests/loc_bidi/verify.py`（Emscripten `3.1.41-git` wasm32 `Release` + `ASan` + `UBSan` + 活体 Sanitizer 自检）：**64/64 PASS，0 failures**，三构型 **5/5 用例、10,105 项检查、0 失败、0 泄漏、0 Sanitizer 诊断**，全局摘要 `fnv=ccb4a291c8fcfd3e`、`sha256=7444df0d396e892971fd38ad9d1d626cfa2d969d4481bbc26556fdb7f47482a4` 100% 逐字节一致；
+>   - `tests/stress_unicode_i18n/verify.py`（Emscripten `3.1.41-git` wasm32 / Node `v26.13.0` + 锁定无补丁 RmlUi `58c75153`）：**7/7 套件、24,311 项检查、0 失败、0 泄漏（`allocs=50777/50777`）、`overall_fp=de67a31b82ab950c`、`honesty=OK`、`wasm32 repeat parity=100%`**；
+>   - MSVC VS 17 2022 (`19.44.35229.0`) x64 Release（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`）：`nova_localization_tests.exe`（`groups=14 checks=78384 failures=0`，与 WASM 完全一致）、`nova_runtime_2d_tests`（32/32 套件 0 失败）、`nova_wave_integration_tests`（`checks=12940 failures=0 leaks=0`）全绿。
+> - **跨模块追踪与诚实能力边界**：
+>   - `G-01`（`engine/ui/{rmlui_bridge.cpp,rmlui_font_bridge.cpp}` 直接复用 `complex_text.hpp` 的去重重构）位于 `engine/ui/` 写集（本轮 `R18-CORE42-43-LOC` 写集仅限 `engine/localization/` 与测试/报告），本轮已在 `engine/localization/` 侧彻底消除两套 UAX #29 行为分歧，UI 侧单一真源接入留作后续 `engine/ui/` 解耦重构项。
+>   - **诚实能力边界不变**：全链路 `ParagraphLayoutResult::certified == false`、`ComplexTextCapabilities::certified == false`、`ShapeText` 拒载（`UnsupportedPlatform`）、`UiTextParagraphLayout::certifiedShaping == false`、`UiWebCanvasTextCapabilities::certifiedShaping == false`（`audit_honesty_invariants` 11/11 文件通过）。领域 13/15 维持 `L3`。
 
 ---
 
@@ -69,14 +70,22 @@
 | 执行 | 命令：`cmd.exe /c "\"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat\" && cmake --build \"%TEMP%\nova-core-42\probe_build\" --target probe_core42 --parallel 8 && \"%TEMP%\nova-core-42\probe_build\probe_core42.exe\""` → **退出码 0**（**3,593/3,593 检查通过、0 失败、6/6 `HeapAllocator` 作用域 0 泄漏**）：<br>- `G1_GRAPHEME_PASS single=18 multi=3 gb9c(i18n=2,ui=1) ri_zwj(i18n=1,ui=2)`<br>- `G2_LINEBREAK_PASS sweep_widths=68 nbsp_break=1 nnbsp_break=1`<br>- `G3_INVALID_UTF8_PASS vectors=16 all_fail_closed=1 recovery=1`<br>- `G4_SEL_DEL_PASS i18n_exhaustive_bytes=72 ui_backspace=8 ui_delete=8 maxlength_cluster_safe=1`<br>- `G5_MEASURE_LAYOUT_PASS max_meas_vs_para_delta=1.26 ui_bad_utf8_flagged=1 wrap_h=120`<br>- `G6_CAPABILITIES_PASS i18n_cert=0 shape_rejected=1 ui_dw_cert=0 ui_fb_cert=0 web_cert=0`<br>- `GAPS_OBSERVED gb9c_i18n_missing=1 ri_zwj_i18n_overjoin=1 nbsp_break=1 nnbsp_break=1 ui_meas_para_delta=1.26 ui_invalid_utf8_flagged=1`<br>- `PROBE_CORE42_SUMMARY checks=3593 failures=0 ok=1` |
 | 原始材料 | `%TEMP%\nova-core-42\probe_core42.cpp`、`%TEMP%\nova-core-42\probe_core42.log`、`%TEMP%\nova-core-42\probe_src\CMakeLists.txt` |
 
+### 轮次 5 — Round 18 `R18-CORE42-43-LOC` 源码修复与全量回归（基线 `6275853`）
+
+| 项目 | 实测记录 |
+| --- | --- |
+| 身份 | 日期：`2026-12-25`；运行号：`CORE42-20261225-R18-FIX-01`；执行者：`r18-core42-43-loc`（`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；基线修订：`6275853` |
+| 构建 | 修改文件限定于白名单：`engine/localization/complex_text.cpp`、`engine/localization/tests/test_localization.cpp`、`tests/loc_bidi/test_loc_bidi_main.cpp`、`reports/core/CORE-42.md`、`reports/core/CORE-43.md`（零 ABI 变更、零 STL、锁定无补丁 RmlUi `58c751531f4c1a1eb2dc56f409b8e8a323a0c9ad`）；工具链：Emscripten `3.1.41-git (71634e036d20)`（`C:\nv41sdk\env.ps1`）、Node `v26.13.0`、MSVC `19.44.35229.0`（VS 17 2022 x64 Release）；临时目录 `D:\nova-tmp\r18-core42-43-loc`（验证后清理） |
+| 执行与实测 | 1. `python -B engine/localization/verify.py --output D:\nova-tmp\r18-core42-43-loc\loc` → **退出码 0（`checks=46/46 failures=0 RESULT PASS`）**：19/19 文件 0 STL 违规，6/6 公共头独立编译通过，仅链 `nova_foundation`，`NOVA_LOCALIZATION_TESTS groups=14 checks=78384 failures=0`（含新增 `CORE-42-regression ok`、`CORE-43-regression ok`），`NOVA_LOCALIZATION_PURITY ok`，`check_docs.py` OK，`scripts` 单测 `176/176` OK；<br>2. `python -B tests/loc_bidi/verify.py --output D:\nova-tmp\r18-core42-43-loc\bidi` → **退出码 0（`checks=64/64 failures=0 RESULT PASS`）**：ASan/UBSan 活体自检通过，Release/ASan/UBSan 三构型全部 **5/5 用例、10,105 项检查、0 失败、0 泄漏、0 Sanitizer 诊断**，`CASE-05` 升至 421 checks（`sha256=d7e13ceb...`），全局摘要 `fnv=ccb4a291c8fcfd3e`、`sha256=7444df0d396e892971fd38ad9d1d626cfa2d969d4481bbc26556fdb7f47482a4` 三构型逐字节一致；<br>3. `python -B tests/stress_unicode_i18n/verify.py --output D:\nova-tmp\r18-core42-43-loc\unicode --rmlui-dir C:/AA/.temp/NovaEngine/deps/rmlui-58c75153` → **退出码 0**：`suites=7/7 checks=24311 failures=0 allocs=50777/50777 leaks=0 overall_fp=de67a31b82ab950c honesty=OK wasm32 repeat parity=100%`；<br>4. MSVC VS 17 2022 x64 Release（`-DNOVA_BUILD_UI=ON -DNOVA_BUILD_RUNTIME_2D=ON -DNOVA_BUILD_RUNTIME_2D_TESTS=ON -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`）：`nova_localization_tests.exe`（`groups=14 checks=78384 failures=0`）、`nova_runtime_2d_tests`（32/32 套件 0 失败，8.51 s）、`nova_wave_integration_tests.exe`（`PASS checks=12940 failures=0 leaks=0`）全部通过 |
+
 ---
 
 ## 核心验收项实测明细
 
 | 验收维度 | 输入与测试入口 | 实测观测 | 判定 |
 | --- | --- | --- | --- |
-| 1. 组合音标、ZWJ、修饰符、国旗与扩展字素簇 | `probe_core42` G1 + `C13-complex-text` + `loc_bidi CASE-02/05` | 18 组单簇（`e\u0301`、`a\u0302\u0323`、6 层音标、`か\u3099`、阿拉伯 Tashkeel、希伯来 Niqqud、泰文叠加元音/声调、`👨‍💻`、`👨‍👩‍👧‍👦`、`👩🏽‍⚕️`、`❤️‍🔥`、`1️⃣`、VS16/VS15、`🇺🇸`、标签旗帜 `🏴󠁧󠁢󠁥󠁮󠁧󠁿`、韩文 Jamo L+V+T、CRLF）与 3 组多簇（`🇺🇸🇯🇵`、`🇺🇸🇯`、`A\u200D😀`）在 `nova::i18n` 与 `UiSystem` 均 100% 原子一致；**但专项探测暴露 G-02（`i18n` 缺 GB9c 致 `क्ष` 拆为 2 簇，`i18n` 对 `🇺\u200D😀` 误合为 1 簇）** | 部分通过（核心 21 场景通过；存在受锁源码缺口 G-02） |
-| 2. 换行边界与窄宽包裹不劈开字素簇 | `probe_core42` G2/G5 + `C13-complex-text` | 强制换行（`\r\n`/`U+2028`）、词空格、连字符、CJK 避头尾标点（禁止在 `（` 后与 `）`/`。` 前断行）全部准确；对含组合音标/ZWJ 家族/肤色 ZWJ/双国旗/CJK 串执行 68 档 `maxWidth`（`1.0..totalWidth+24`）包裹扫描及 `UiSystem::QueryParagraphLayout` 12 档窄宽扫描，**每行起止字节 100% 落在字素簇边界且为合法 UTF-8，零字素簇劈裂**；RmlUi `32px` 窄 `<div>` 实测正常换高（`wrap_h=120`）无崩溃；**但专项探测暴露 G-03（`U+00A0` NBSP 与 `U+202F` NNBSP 违规允许断行）** | 部分通过（零簇劈裂；存在受锁源码缺口 G-03） |
+| 1. 组合音标、ZWJ、修饰符、国旗与扩展字素簇 | `CORE-42-regression` + `loc_bidi CASE-05` + `probe_core42` G1 + `C13-complex-text` | 18 组单簇（`e\u0301`、`a\u0302\u0323`、6 层音标、`か\u3099`、阿拉伯 Tashkeel、希伯来 Niqqud、泰文叠加元音/声调、`👨‍💻`、`👨‍👩‍👧‍👦`、`👩🏽‍⚕️`、`❤️‍🔥`、`1️⃣`、VS16/VS15、`🇺🇸`、标签旗帜 `🏴󠁧󠁢󠁥󠁮󠁧󠁿`、韩文 Jamo L+V+T、CRLF）与多簇场景全部通过；**Round 18 已修复 G-02a 与 G-02b**：`🇺\u200D😀`、`😀\u200D\u200D😀`、`🏽\u200D😀` 均拆为 2 簇，天城文 `क्ष`/`क्त्र`/`क़्श`/`क+्+ZWJ+ष`/`क्षा` 与孟加拉文 `ক্ষ` 均保持 1 簇、`कत` 拆为 2 簇，与 `UiSystem` 行为 100% 对齐 | **通过** |
+| 2. 换行边界与窄宽包裹不劈开字素簇 | `CORE-42-regression` + `loc_bidi CASE-05` + `probe_core42` G2/G5 + `C13-complex-text` | 强制换行（`\r\n`/`U+2028`）、词空格、连字符、CJK 避头尾标点全部准确；窄宽包裹扫描零簇劈裂且每行均为合法 UTF-8；**Round 18 已修复 G-03**：`U+00A0`（NBSP）、`U+202F`（NNBSP）、`U+2007`（Figure Space）、`U+2011`（Non-Breaking Hyphen）与 `U+2060`（Word Joiner）均返回 **0 处断行机会**，`"Hello 100\u00A0km"` 仅在常规空格后断行保整 `"100\u00A0km"` | **通过** |
 | 3. 非法 UTF-8 序列拒绝与恢复 | `probe_core42` G3 + `stress_unicode_i18n` + `C13-complex-text` | 16 类畸形 UTF-8（含截断组合音标 `65 CC`、截断 ZWJ `F0 9F 91 A8 E2 80`、ZWJ 后截断 Emoji、过长编码、代理项、超 `U+10FFFF`、`0xFE/0xFF`）在 `nova::i18n` 全部 8 个 API 严格返回 `ErrorCode::InvalidEncoding` + 精确字节偏移，输出清空、0 堆泄漏，紧接合法输入立即恢复成功；`UiSystem::ReplaceTextSelection` 返回 `InvalidArgument` 并完整保留旧文本；`UiSystem` 字素辅助函数在畸形串上单调终止无死循环；`UiSystem::MeasureText`/`QueryParagraphLayout` 安全降级并置 `utf8Errors>=2`/`hasUtf8Errors=true` 且下一次合法调用恢复正常 | 通过 |
 | 4. 选择与删除绝不劈开字素簇 | `probe_core42` G4 + `C13-complex-text` + `loc_bidi CASE-05` | 8 簇 67 B 复合串（`A`+`é`+`ậ`+`👨‍👩‍👧‍👦`+`👩🏽‍⚕️`+`🇯🇵`+`1️⃣`+`Z`）：① `nova::i18n` 穷举全部 72 个字节偏移（`0..71`）与 169 组选区对，`ClampToClusterBoundary`/`ResolveCaret`/`ClampSelection`/`ComputeSelectionRects`/`MoveCaretLogical` 100% 落在精确簇边界；② 实时 `UiSystem` `<input>` 实测 4 组中段字节选区自动吸附至簇边界，`MoveTextCaret(NextCluster/PrevCluster)` 精确 8 步，选区删除 25 B 家族 Emoji 零残留，8 次 `DeleteTextBackward` 与 8 次 `DeleteTextForward` 每次精确整簇删除且中间态恒为合法 UTF-8，`maxlength='6'` 截断精确保留前 3 完整簇（9 B）绝不劈开第 4 簇 | 通过 |
 | 5. 测量与实际布局一致 | `probe_core42` G5 | ① `nova::i18n::LayoutParagraph` 注入自定义 9 簇 `clusterAdvances`（含 `é`/`👨‍💻`/中文），`totalWidth`、`line.width`、`visualRuns` 宽之和与全选 `SelectionRect` 宽之和误差全部 `<1e-4 px`；<br>② `UiSystem`（Windows DirectWrite + RmlUi 6.1）6 组实测对照：<br>- `ascii` (`"Hello World"`): `measureW=106`, `rmlBoxW=106`, `paraLayW=104.74` (`Δm-b=0.0`, `Δm-l=1.26`)<br>- `cjk` (`"星辰冒险者"`): `measureW=100`, `rmlBoxW=100`, `paraLayW=100.00` (`Δm-b=0.0`, `Δm-l=0.00`)<br>- `combining` (`"café ậ"`): `measureW=52`, `rmlBoxW=52`, `paraLayW=51.79` (`Δm-b=0.0`, `Δm-l=0.21`)<br>- `zwj_emoji` (`"👨‍💻"`): `measureW=27`, `rmlBoxW=27`, `paraLayW=27.46` (`Δm-b=0.0`, `Δm-l=0.46`)<br>- `zwj_mixed` (`"Hi 👨‍👩‍👧 OK"`): `measureW=88`, `rmlBoxW=88`, `paraLayW=88.40` (`Δm-b=0.0`, `Δm-l=0.40`)<br>- `rtl_mixed` (`"مرحبا Nova 2026"`): `measureW=144`, `rmlBoxW=144`, `paraLayW=143.95` (`Δm-b=0.0`, `Δm-l=0.05`)<br>`MeasureText` 与 RmlUi 实际 `GetElementRect` **6/6 零误差（`0.0 px`）**；与 DirectWrite 浮点 `QueryParagraphLayout` 最大差 `1.26 px`（源于标量 ASCII 路径逐字整数取整 `advancePx` 累加 vs DirectWrite 子像素浮点布局） | 通过（`MeasureText == RmlUi Box` 0 px；与浮点 DirectWrite 差 ≤1.26 px 已定位成因） |
@@ -84,30 +93,18 @@
 
 ---
 
-## 本轮发现的工程缺口（源码定位 + 最小反例 + 复测条件）
+## 工程缺口收口记录（Round 18 闭环状态）
 
-因 `engine/localization/complex_text.cpp`、`tests/stress_unicode_i18n/` 与 `engine/ui/` 受 2026-12-21 `high20-lead` `Review` 锁保护，本任务严格遵守独占写集零改源码，将实测复现的 3 项 P1 缺口与 1 项 P2 边界如实留档：
-
-1. **G-01（P1 · `UiSystem` 未消费 `nova::i18n::LayoutParagraph`，存在双套重复 Unicode 分段/排版实现）**
-   - **出处**：全仓检索 `engine/ui/` 与 `engine/runtime_2d/` 对 `complex_text.hpp` / `LayoutParagraph` / `SegmentGraphemeClusters` 引用数为 **0**；[engine/ui/rmlui_bridge.cpp](../../engine/ui/rmlui_bridge.cpp#L669-L773) 自建 `StepOneClusterFromBoundary`，[engine/ui/rmlui_font_bridge.cpp](../../engine/ui/rmlui_font_bridge.cpp#L1032-L1640) 自建 `NovaRmlFontEngine::QueryParagraphLayout`。
-   - **影响**：C13 规范级 `nova::i18n::LayoutParagraph` 仅在单测中被调用，未接入正式 UI 消费者；两套字素分段器在 GB9c 与 RI+ZWJ 场景已出现实测分歧（G-02）。
-   - **复测条件**：解冻后将 `UiSystem` 统一复用 `nova::i18n` 字素簇/换行基元（或确立单一真源契约并消除分歧），重跑 `probe_core42.exe` 验证 `gb9c` 与 `ri_zwj` 双端一致。
-
-2. **G-02（P1 · `engine/localization/complex_text.cpp` UAX #29 两处规则缺陷）**
-   - **出处与根因**：
-     - **G-02a（RI+ZWJ 误合并）**：[engine/localization/complex_text.cpp](../../engine/localization/complex_text.cpp#L155) `IsExtendedPictographic` 将 `0x1F000..0x1FAFF` 整段返回 `true`，未像 [rmlui_bridge.cpp](../../engine/ui/rmlui_bridge.cpp#L631-L633) 那样排除区域指示符 `0x1F1E6..0x1F1FF`，触发 GB11 错误拼接。最小反例：`🇺\u200D😀`（11 B，`F0 9F 87 BA E2 80 8D F0 9F 98 80`），实测 `i18n=1` 簇 vs `ui=2` 簇（标准应为 2 簇）。
-     - **G-02b（缺 GB9c 印地语连字）**：[engine/localization/complex_text.cpp](../../engine/localization/complex_text.cpp#L710-L735) 未实现 UAX #29 GB9c（Indic Conjunct Break）。最小反例：天城文 `क्ष`（9 B，`E0 A4 95 E0 A5 8D E0 A4 B7`），实测 `i18n=2` 簇 vs `ui=1` 簇（标准应为 1 簇）。
-   - **复测条件**：在 `IsExtendedPictographic` 排除 `IsRegionalIndicator(cp)` 并补齐 GB9c 规则后，重跑 `probe_core42.exe` 应观测 `gb9c_i18n_missing=0`、`ri_zwj_i18n_overjoin=0`，且 `engine/localization/verify.py` 46/46 与 `tests/loc_bidi/verify.py` 61/61 全绿。
-
-3. **G-03（P1 · `engine/localization/complex_text.cpp` 违反 UAX #14 GL 在不换行空格后断行）**
-   - **出处与根因**：[engine/localization/complex_text.cpp](../../engine/localization/complex_text.cpp#L178-L182) `IsWhitespaceCodePoint` 包含 `0x00A0u`（NBSP）与 `0x202Fu`（NNBSP），而 [complex_text.cpp](../../engine/localization/complex_text.cpp#L432) 对任意 `cur.IsWhitespace() && !next.IsWhitespace()` 均输出 `LineBreakKind::WordSpace`。
-   - **最小反例与实测**：`"100\xC2\xA0km"` 与 `"100\xE2\x80\xAF%"` 均返回非空断行机会（`nbsp_break=1 nnbsp_break=1`）。
-   - **复测条件**：在 `ScanLineBreaksFromClusters` 排除 `0x00A0u` 与 `0x202Fu`（GL 胶着空格），重跑 `probe_core42.exe` 应观测 `nbsp_break=0 nnbsp_break=0`。
-
-4. **G-04（P2 · 契约细则与跨端诚实边界）**
-   - `UiSystem::QueryParagraphLayout` 对非法 UTF-8 采取 `Ok + hasUtf8Errors=true` 降级而非像 `nova::i18n::LayoutParagraph` 那样返回 `InvalidEncoding` 错误（需在后续统一契约文档或由调用方显式校验 `hasUtf8Errors`）。
-   - `UiSystem::MeasureText`（逐字整数 `advancePx` 累加）与 DirectWrite `QueryParagraphLayout`（子像素浮点 DIP）在 ASCII 标量串上存在 `≤1.26 px` 取整差。
-   - 本轮未覆盖 Android（`StaticLayout` JNI + GLES3/Vulkan 真机）、iOS（CoreText + Metal 真机）、移动浏览器真机与硬件 GPU 帧像素回读，不得外推。
+1. **G-02（P1 · `engine/localization/complex_text.cpp` UAX #29 两处规则缺陷）— 已在 Round 18 关闭**
+   - **G-02a（RI+ZWJ 误合并）**：已在 [complex_text.cpp](../../engine/localization/complex_text.cpp) 中排除 `IsRegionalIndicator` 与 `IsEmojiModifier`，并将 GB11 升级为严格三态机 `Gb11State`；新增回归覆盖 `🇺\u200D😀`、`😀\u200D\u200D😀`、`🏽\u200D😀` 全部拆为 2 簇。
+   - **G-02b（缺 GB9c 印地语连字）**：已在 [complex_text.cpp](../../engine/localization/complex_text.cpp) 中实现 UAX #29 GB9c（`Gb9cState`），新增回归覆盖 `क्ष`、`क्त्र`、`क़्श`、`क+्+ZWJ+ष`、`क्षा`、孟加拉文 `ক্ষ`（均 1 簇）及 `कत`（2 簇）。
+2. **G-03（P1 · `engine/localization/complex_text.cpp` UAX #14 不换行空格违规）— 已在 Round 18 关闭**
+   - 已在 [complex_text.cpp](../../engine/localization/complex_text.cpp) 中实现 `IsNoBreakGlueCodePoint` / `IsWordJoinerCodePoint` / `IsBreakableWhitespaceCodePoint`，遵循 UAX #14 LB11/LB12/LB12a；新增回归验证 `"100\u00A0km"`、`"100\u202F%"`、`"100\u2007km"`、`"non\u2011breaking"`、`"你\u2060好"`、`"你\u00A0好"` 均返回 0 断行机会且 `"Hello 100\u00A0km"` 换行不拆开胶着词组。
+3. **G-01（`engine/ui/` 消费者去重接入）— 行为分歧已清零，UI 侧代码合并留作 `engine/ui/` 独立重构项**
+   - `engine/localization/complex_text.cpp` 与 `UiSystem` 在 UAX #29 规则（GB9c、RI+ZWJ）上的实测行为分歧已在 Round 18 完全消除；将 `engine/ui/{rmlui_bridge.cpp,rmlui_font_bridge.cpp}` 改为直接调用 `complex_text.hpp` 涉及 `engine/ui/` 写集，留待 `engine/ui/` 维护窗口合并以减少重复代码。
+4. **G-04（P2 · 跨端诚实边界）— 保留**
+   - `UiSystem::QueryParagraphLayout` 对非法 UTF-8 采取 `Ok + hasUtf8Errors=true` 降级而非返回错误；`MeasureText`（整数像素）与 DirectWrite 浮点布局存在 `≤1.26 px` 取整差。
+   - Android（`StaticLayout` JNI + GLES3/Vulkan 真机）、iOS（CoreText + Metal 真机）、移动浏览器真机与硬件 GPU 帧像素回读未测，不得外推。
 
 ---
 
@@ -117,8 +114,8 @@
 
 | 检查号与目标 | 预期或断言引用 | 运行号、实测与原始材料 | 判定 | 缺口、负责人、复测条件 |
 | --- | --- | --- | --- | --- |
-| 01 功能 | `CORE-42` / `C13-01` / `PRD-003`：组合音标、ZWJ、换行边界、选区/删除原子性、测量与布局一致、诚实 `certified == false` | `CORE42-20261224-STRESS-UNI-WASM-01`（7/7, 23,379）、`CORE42-20261224-LOC-WASM-02`（12/12, 77,758）、`CORE42-20261224-LOCBIDI-WASM-01`（三档 5/5, 10,055）、`CORE42-20261224-PROBE-MSVC-01`（6/6, 3,593） | **部分通过** | 缺口：`G-02`（`complex_text.cpp` RI+ZWJ 误合并与缺 GB9c）、`G-03`（NBSP/NNBSP 违规断行）；负责人：`high20-lead` 解冻后由 `C13-01` 修复；复测条件：重跑 `probe_core42.exe` 四项缺口标志清零 |
-| 02 边界 | 窄宽 `maxWidth=1..totalWidth+24` 68 档扫描、全字节偏移 `0..71` 吸附、`maxlength=6` 簇边界截断、双/三国旗 RI 对、空串/仅换行、6/6 公共头独立纯度 | `CORE42-20261224-PROBE-MSVC-01`（G1/G2/G4 全通过）、`CORE42-20261224-LOC-WASM-02`（6/6 公共头 `-H` 通过、仅链接 `nova_foundation`） | 通过 | 见 `G-02`/`G-03` 专项 UAX #29/#14 边界缺口 |
+| 01 功能 | `CORE-42` / `C13-01` / `PRD-003`：组合音标、ZWJ、换行边界、选区/删除原子性、测量与布局一致、诚实 `certified == false` | `CORE42-20261225-R18-FIX-01`（`engine/localization` 14 组 78,384、`loc_bidi` 三档 5/5 10,105、`stress_unicode_i18n` 7/7 24,311 `honesty=OK`、MSVC `runtime_2d` 32 套件 + `wave_integration` 12,940）及历史 `probe_core42` 3,593 | **通过** | `G-02a`/`G-02b`/`G-03` 已在 `complex_text.cpp` 修复并通过回归验证 |
+| 02 边界 | 窄宽 `maxWidth=1..totalWidth+24` 扫描、全字节偏移吸附、`maxlength=6` 簇边界截断、双/三国旗 RI 对、GB9c 连字、NBSP/NNBSP/WJ 不换行、6/6 公共头独立纯度 | `CORE42-20261225-R18-FIX-01`（`CORE-42-regression` + `loc_bidi CASE-05` + 6/6 公共头 `-H` 通过、仅链 `nova_foundation`） | **通过** | 无 |
 | 03 错误 | 16 类非法 UTF-8 精确 `InvalidEncoding` + 偏移、`ReplaceTextSelection` 拒载保旧、`ShapeText` 拒载（含篡改 `certified=true`）、OOM 逐点注入 | `CORE42-20261224-PROBE-MSVC-01`（G3 16/16 拒载、G6 `ShapeText` 拒载）、`CORE42-20261224-LOC-WASM-02`（`C13-complex-text` OOM 逐点扫描通过）、`CORE42-20261224-STRESS-UNI-WASM-01`（13 类畸形 UTF-8 闭环） | 通过 | 注：见 `G-04`（`UiSystem::QueryParagraphLayout` 对畸形 UTF-8 采取置 `hasUtf8Errors=true` 降级而非返回错误） |
 | 04 恢复 | 16 类非法 UTF-8 拒绝后立即合法排版成功；`ReplaceTextSelection` 拒载后原 67 B 文本完好；`UiSystem` 畸形串后恢复正常排版；OOM 后零泄漏重试成功 | `CORE42-20261224-PROBE-MSVC-01`（G3/G4/G5 全部恢复通过）、`CORE42-20261224-STRESS-UNI-WASM-01`（`CORRUPTION_FAILURE_RECOVERY_CLOSED_LOOP` 111/111） | 通过 | 无 |
 | 05 生命周期 | `ParagraphLayoutResult` 移动与释放、`UiSystem` 文档/上下文初始化与关闭、字体版本与布局缓存失效 | `CORE42-20261224-PROBE-MSVC-01`（6/6 作用域干净关闭）、`CORE42-20261224-STRESS-UNI-WASM-01`（120 轮切语 + 重启恢复）、`CORE42-20261224-LOCBIDI-WASM-01`（100 轮热切 0 悬空） | 通过 | 无 |
@@ -129,12 +126,12 @@
 | 10 正式集成 | `UiSystem` 正式文本排版与编辑入口 + 审计 `UiSystem` 是否消费 `nova::i18n::LayoutParagraph` | `CORE42-20261224-PROBE-MSVC-01`（实时 `UiSystem` `<input>` + `MeasureText` + `QueryParagraphLayout` + RmlUi 渲染全通过；但源码审计确认 `UiSystem` 未消费 `nova::i18n::LayoutParagraph`） | **部分通过** | 缺口：**G-01**（`engine/ui/` 零引用 `complex_text.hpp`，与 `nova::i18n` 存在双套平行实现及分歧）；负责人：`high20-lead` 解冻后由 `C13-01`/`C15-01` 对齐接入 |
 | 11 真实制品 | 冻结修订 `b5680c0`、锁定 RmlUi `58c75153`、完整构建开关与 11 项制品 SHA-256 登记并实跑 | 全部 4 轮次均基于 `b5680c0` 仓外干净构建并实跑，11 项产物 SHA-256 与字节数已逐一登记 | 通过 | 覆盖原生 x64 与 wasm32 制品；正式外部游戏发行包另验 |
 | 12 可观测性 | 运行号、结构化摘要 JSON、SHA-256/FNV-1a64 确定性指纹、逐样本测量表与缺口标志 | 全部原始日志、`verify_report.json`、`verification_summary.json`、`probe_core42.log` 留存于 `%TEMP%\nova-core-42\` | 通过 | 无 |
-| 13 自动化回归 | 全部 4 轮回归退出码 `0` + 仓库 `check_docs.py` 与 `scripts` 单测 | `stress_unicode_i18n` (0, 23,379)、`engine/localization` (0, 46/46, 77,758)、`tests/loc_bidi` (0, 61/61, 三档 10,055)、`probe_core42.exe` (0, 3,593)；`python -B scripts/check_docs.py`（`211 documents`, exit `0`）；`python -B -m unittest discover -s scripts -p "test_*.py"`（`122/122 OK`, 35.378 s, exit `0`） | 通过 | 无 |
-| 14 兼容 | 零源码/ABI 变更、ADR-0012 零 STL 边界、RmlUi 零补丁锁与诚实 `certified == false` 契约 | 零仓内源码改动；`probe_core42.cpp` `cpp_violations=0` 且 `/W4 /WX /EHs-c- /GR-` 零告警；`engine/localization` 19 文件与 `tests/loc_bidi` 3 文件 `cpp_violations=0`；`certified == false` 全链路一致 | 通过 | 无 |
-| 15 独立复核 | 由实现者以外的复核人核对差异、原始日志、G-01..G-03 复现与检查 07 N/A 依据 | 待 `@rev-r3-ui` 独立复核 | 未测 | 负责人：`@rev-r3-ui`；复测条件：审阅本报告、核实 G-01..G-03 最小反例及检查 07 N/A 依据并按需复跑仓外命令 |
+| 13 自动化回归 | 全部验证脚本与 MSVC 集成测试退出码 `0` + 仓库 `check_docs.py` 与 `scripts` 单测 | `CORE42-20261225-R18-FIX-01`：`engine/localization/verify.py` (46/46, 78,384)、`tests/loc_bidi/verify.py` (64/64, 三档 10,105)、`tests/stress_unicode_i18n/verify.py` (7/7, 24,311, `honesty=OK`)、MSVC `nova_localization_tests` (78,384) + `nova_runtime_2d_tests` (32 套件) + `nova_wave_integration_tests` (12,940)；`check_docs.py` (`211 documents`, exit 0)；`scripts` 单测 (`176/176 OK`, exit 0) | 通过 | 无 |
+| 14 兼容 | 零 ABI 变更、ADR-0012 零 STL 边界、RmlUi 零补丁锁与诚实 `certified == false` 契约 | `complex_text.hpp`/`localization_server.hpp` 零 ABI 改动；`engine/localization` 19 文件与 `tests/loc_bidi` 3 文件 `cpp_violations=0`；`libnova_localization.a` 0 STL 容器符号；`certified == false` / `honesty=OK` 全链路一致 | 通过 | 无 |
+| 15 独立复核 | 由实现者以外的复核人核对 Round 18 补丁、回归用例、验证输出与检查 07 N/A 依据 | 待 `@rev-r18-c` 独立复核 | 待复核 | 负责人：`@rev-r18-c`；复测条件：在工作树复跑 `engine/localization/verify.py`、`tests/loc_bidi/verify.py`、`tests/stress_unicode_i18n/verify.py` 及 MSVC 套件并确认 `CORE-42 -> Done` |
 
 ### 独立复核结论（待填写）
 
-- 复核人：待 `@rev-r3-ui` 填写
+- 复核人：待 `@rev-r18-c` 填写
 - 日期：待填写
 - 复核意见 / 分歧 / N/A 确认：待填写
