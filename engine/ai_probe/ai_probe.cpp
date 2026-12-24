@@ -501,6 +501,70 @@ struct Json {
         }
         Add("}");
     }
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    void JobPoolTelemetryJson(uint64_t seq, const diag::JobPoolTelemetry& t) {
+        Add("{\"sequence\":");
+        Id(seq);
+        Add(",\"requestedPolicy\":");
+        Number(static_cast<int>(t.requestedPolicy));
+        Add(",\"activeWorkers\":");
+        UInt32(t.activeWorkers);
+        Add(",\"waves\":");
+        Id(t.waves);
+        Add(",\"claimed\":");
+        Id(t.claimed);
+        Add(",\"returned\":");
+        Id(t.returned);
+        Add(",\"stolen\":");
+        Id(t.stolen);
+        Add(",\"queuePeak\":");
+        UInt32(t.queuePeak);
+        Add("}");
+    }
+    void UiSubsystemTelemetryJson(uint64_t seq, const diag::UiSubsystemTelemetry& t) {
+        Add("{\"sequence\":");
+        Id(seq);
+        Add(",\"activeThemeId\":");
+        Text(StringView(t.activeThemeId));
+        Add(",\"textLayoutEpoch\":");
+        Id(t.textLayoutEpoch);
+        Add(",\"colorEmojiGlyphCount\":");
+        UInt32(t.colorEmojiGlyphCount);
+        Add(",\"virtualListActiveCount\":");
+        UInt32(t.virtualListActiveCount);
+        Add(",\"activeToastCount\":");
+        UInt32(t.activeToastCount);
+        Add("}");
+    }
+    void VfxSubsystemTelemetryJson(uint64_t seq, const diag::VfxSubsystemTelemetry& t) {
+        Add("{\"sequence\":");
+        Id(seq);
+        Add(",\"activeInstances\":");
+        UInt32(t.activeInstances);
+        Add(",\"activeGpuGroups\":");
+        UInt32(t.activeGpuGroups);
+        Add(",\"activeCpuGroups\":");
+        UInt32(t.activeCpuGroups);
+        Add(",\"droppedSpawns\":");
+        Id(t.droppedSpawns);
+        Add(",\"fallbackCount\":");
+        Id(t.fallbackCount);
+        Add("}");
+    }
+    void ScriptHotReloadTelemetryJson(uint64_t seq, const diag::ScriptHotReloadTelemetry& t) {
+        Add("{\"sequence\":");
+        Id(seq);
+        Add(",\"reloadGeneration\":");
+        Id(t.reloadGeneration);
+        Add(",\"lastReloadDurationUs\":");
+        Id(t.lastReloadDurationUs);
+        Add(",\"structuredErrorCount\":");
+        UInt32(t.structuredErrorCount);
+        Add(",\"activeAliasCount\":");
+        UInt32(t.activeAliasCount);
+        Add("}");
+    }
+#endif
 };
 void ResetPatch(detail::Patch& p) noexcept {
     p.id = 0;
@@ -849,6 +913,11 @@ ObservationStats LocalProbe::Stats() const {
 }
 EntityRef LocalProbe::Player() const {
     return m_state ? m_state->player : EntityRef{};
+}
+void LocalProbe::SetTelemetryCollector(const diag::TelemetryCollector* collector) noexcept {
+    if (!m_busy) {
+        m_config.diagnostics.telemetryCollector = collector;
+    }
 }
 Result<Session> LocalProbe::Open(AllocatorContext alloc, Config cfg, uint64_t seed) {
     auto gate = Negotiate(cfg);
@@ -1246,6 +1315,27 @@ Result<String> LocalProbe::InspectSceneImpl(Request r, const uint64_t* presented
                           diagFrameId, snapshot.tick, ds, s.scratchLogRecord,
                           Span<diag::MetricSnapshotEntry>(s.scratchMetrics, diag::DiagnosticsServer::kMaxMetrics));
     }
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    if (ds.telemetryCollector != nullptr) {
+        const diag::SubsystemTelemetrySnapshot telemetry = ds.telemetryCollector->CaptureSnapshot();
+        if (telemetry.HasJobs()) {
+            j.Add(",\"jobs\":");
+            j.JobPoolTelemetryJson(telemetry.jobsSequence, telemetry.jobs);
+        }
+        if (telemetry.HasUi()) {
+            j.Add(",\"uiTheme\":");
+            j.UiSubsystemTelemetryJson(telemetry.uiSequence, telemetry.ui);
+        }
+        if (telemetry.HasVfx()) {
+            j.Add(",\"vfx\":");
+            j.VfxSubsystemTelemetryJson(telemetry.vfxSequence, telemetry.vfx);
+        }
+        if (telemetry.HasScripting()) {
+            j.Add(",\"scripting\":");
+            j.ScriptHotReloadTelemetryJson(telemetry.scriptingSequence, telemetry.scripting);
+        }
+    }
+#endif
     j.Add("}");
     if (!j.ok) {
         return Fail(ErrorCode::OutOfMemory, "snapshot");

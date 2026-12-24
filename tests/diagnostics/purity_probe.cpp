@@ -18,6 +18,7 @@ int main() {
     using namespace nova::diag;
 
     int debugDrawSideEffect = 0;
+    int telemetrySideEffect = 0;
     int verifySideEffect = 0;
     uint64_t clockCounter = 0;
     (void)clockCounter;
@@ -31,6 +32,11 @@ int main() {
     server.Reset();
     cpuProfiler.Reset();
     failureBuffer.Reset();
+
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    static TelemetryCollector telemetryCollector;
+    telemetryCollector.Reset();
+#endif
 
 #if NOVA_DIAG_ENABLE_DEBUG_DRAW
     DebugDrawCollector collector;
@@ -54,6 +60,11 @@ int main() {
         NOVA_PROFILE_SCOPE(cpuProfiler, "PurityScope", 1u, 1u, &MockClockNs, &clockCounter);
     }
 
+    NOVA_TELEMETRY_UPDATE_JOBS(telemetryCollector, (++telemetrySideEffect, JobPoolTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_UI(telemetryCollector, (++telemetrySideEffect, UiSubsystemTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_VFX(telemetryCollector, (++telemetrySideEffect, VfxSubsystemTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_SCRIPTING(telemetryCollector, (++telemetrySideEffect, ScriptHotReloadTelemetry{}));
+
     const ErrorCode verifyResult = NOVA_VERIFY((++verifySideEffect, true), ErrorCode::InvalidState, "purity verify");
     if (verifyResult != ErrorCode::Ok || verifySideEffect != 1) {
         return 2;
@@ -65,12 +76,12 @@ int main() {
     }
 
 #if NOVA_DIAG_ENABLE_DEBUG_DRAW
-    if (debugDrawSideEffect != 1) {
+    if (debugDrawSideEffect != 1 || telemetrySideEffect != 4) {
         return 4;
     }
     collector.Shutdown();
 #else
-    if (debugDrawSideEffect != 0) {
+    if (debugDrawSideEffect != 0 || telemetrySideEffect != 0) {
         return 5;
     }
 #endif

@@ -198,8 +198,9 @@ def main():
         with ThreadPoolExecutor(max_workers=6) as pool:
             list(pool.map(compile_header, header_jobs))
 
-        # Verify -DNOVA_SHIPPING=1 alone (without NOVA_DIAG_SHIPPING) strips DebugDraw, ScopedCpuZone & WebDevConsole.
-        for tu_name in ("debug_draw.cpp", "log_crash.cpp"):
+        # Verify -DNOVA_SHIPPING=1 alone (without NOVA_DIAG_SHIPPING) strips DebugDraw, ScopedCpuZone,
+        # WebDevConsole, FrameProfiler & TelemetryCollector.
+        for tu_name in ("debug_draw.cpp", "log_crash.cpp", "telemetry.cpp"):
             ship_obj = out / f"global_shipping_{Path(tu_name).stem}.o"
             run(
                 f"global_shipping_{Path(tu_name).stem}",
@@ -213,8 +214,31 @@ def main():
                 ship_obj,
             )
             ship_syms = extract_symbol_lines(run(f"global_shipping_{Path(tu_name).stem}_nm", "llvm-nm", "-C", ship_obj))
-            bad = [s for s in ship_syms if re.search(r"DebugDraw|ScopedCpuZone|WebDevConsole", s, re.I)]
+            bad = [
+                s
+                for s in ship_syms
+                if re.search(
+                    r"DebugDraw|ScopedCpuZone|WebDevConsole|FrameProfiler|TelemetryCollector|"
+                    r"JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry",
+                    s,
+                    re.I,
+                )
+            ]
             require(not bad, f"-DNOVA_SHIPPING=1 alone leaked symbols in {tu_name}: {bad}")
+
+        # Negative-compile check: TelemetryCollector MUST NOT exist under NOVA_DIAG_SHIPPING=1 or NOVA_SHIPPING=1.
+        neg_tc = out / "shipping_telemetry_collector_neg.cpp"
+        neg_tc.write_text('#include "telemetry.hpp"\nnova::diag::TelemetryCollector forbidden;\n', encoding="utf-8")
+        for neg_flag in ("-DNOVA_DIAG_SHIPPING=1", "-DNOVA_SHIPPING=1"):
+            neg_cmd = [shutil.which(compiler, path=full_path) or compiler, *FLAGS, neg_flag, *include, "-fsyntax-only", str(neg_tc)]
+            if neg_cmd[0].lower().endswith((".bat", ".cmd")):
+                neg_cmd = ["cmd", "/c", *neg_cmd]
+            neg_res = subprocess.run(neg_cmd, cwd=out, env=env, timeout=120, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            neg_out = neg_res.stdout.decode(errors="replace")
+            require(
+                neg_res.returncode != 0 and "TelemetryCollector" in neg_out,
+                f"{neg_flag} failed to reject TelemetryCollector instantiation",
+            )
 
     det_results = {profile: {} for profile in PROFILES}
     bench_checksums = set()
@@ -355,14 +379,26 @@ def main():
             bad_dd_lib = [s for s in lib_syms if re.search(r"DebugDraw", s, re.I)]
             bad_sc_lib = [s for s in lib_syms if re.search(r"ScopedCpuZone", s, re.I)]
             bad_wc_lib = [s for s in lib_syms if re.search(r"WebDevConsole", s, re.I)]
+            bad_tc_lib = [
+                s
+                for s in lib_syms
+                if re.search(
+                    r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry",
+                    s,
+                    re.I,
+                )
+            ]
             require(not bad_dd_lib, f"Shipping {tag}/libnova_diagnostics.a leaked DebugDraw symbols: {bad_dd_lib}")
             require(not bad_sc_lib, f"Shipping {tag}/libnova_diagnostics.a leaked ScopedCpuZone symbols: {bad_sc_lib}")
             require(not bad_wc_lib, f"Shipping {tag}/libnova_diagnostics.a leaked WebDevConsole symbols: {bad_wc_lib}")
+            require(not bad_tc_lib, f"Shipping {tag}/libnova_diagnostics.a leaked TelemetryCollector symbols: {bad_tc_lib}")
         else:
             has_dd_lib = any(re.search(r"DebugDrawCollector", s) for s in lib_syms)
             has_wc_lib = any(re.search(r"WebDevConsoleLogSink", s) for s in lib_syms)
+            has_tc_lib = any(re.search(r"TelemetryCollector", s) for s in lib_syms)
             require(has_dd_lib, f"{tag}/libnova_diagnostics.a missing expected DebugDrawCollector symbols")
             require(has_wc_lib, f"{tag}/libnova_diagnostics.a missing expected WebDevConsoleLogSink symbols")
+            require(has_tc_lib, f"{tag}/libnova_diagnostics.a missing expected TelemetryCollector symbols")
 
         det_results[profile][abi] = []
         for target in TARGETS:
@@ -393,9 +429,19 @@ def main():
                     bad_dd_obj = [s for s in obj_syms if re.search(r"DebugDraw", s, re.I)]
                     bad_sc_obj = [s for s in obj_syms if re.search(r"ScopedCpuZone", s, re.I)]
                     bad_wc_obj = [s for s in obj_syms if re.search(r"WebDevConsole", s, re.I)]
+                    bad_tc_obj = [
+                        s
+                        for s in obj_syms
+                        if re.search(
+                            r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry",
+                            s,
+                            re.I,
+                        )
+                    ]
                     require(not bad_dd_obj, f"Shipping {obj} leaked DebugDraw symbols: {bad_dd_obj}")
                     require(not bad_sc_obj, f"Shipping {obj} leaked ScopedCpuZone symbols: {bad_sc_obj}")
                     require(not bad_wc_obj, f"Shipping {obj} leaked WebDevConsole symbols: {bad_wc_obj}")
+                    require(not bad_tc_obj, f"Shipping {obj} leaked TelemetryCollector symbols: {bad_tc_obj}")
 
             # WASM import purity check.
             script = (

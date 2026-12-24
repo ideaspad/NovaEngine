@@ -8,6 +8,7 @@ struct CrashMarkerRecord;
 struct PlatformExitEvidence;
 class DiagnosticsServer;
 class FrameProfiler;
+class TelemetryCollector;
 } // namespace nova::diag
 
 namespace nova::probe {
@@ -128,6 +129,7 @@ struct DiagnosticsSources {
     const diag::PlatformExitEvidence* exitEvidence = nullptr;
     const diag::DiagnosticsServer* metricsServer = nullptr;
     const diag::FrameProfiler* frameProfiler = nullptr;
+    const diag::TelemetryCollector* telemetryCollector = nullptr;
 };
 enum class CaptureSource : uint8_t {
     None = 0,
@@ -390,6 +392,7 @@ public:
     Result<ReloadReport> HotReload(Request, uint64_t baseline, Span<const FileUpdate>) override;
     Result<ReloadReport> CommitBoundary(Request ticket);
     Result<void> ResetWithSeed(Request, uint64_t seed) override;
+    void SetTelemetryCollector(const diag::TelemetryCollector* collector) noexcept;
     EntityRef Player() const;
     Result<void> Destroy(Request, EntityRef);
 

@@ -839,6 +839,336 @@ ErrorCode FrameProfiler::CompleteGpuPass(const FrameIdentity& submission, GpuRea
     }
     return ErrorCode::NotFound;
 }
+
+namespace {
+
+void SanitizeThemeId(char (&dst)[UiSubsystemTelemetry::kMaxThemeIdBytes], StringView src) noexcept {
+    memset(dst, 0, sizeof(dst));
+    if (src.Data() == nullptr || src.Size() == 0u) {
+        return;
+    }
+    const size_t limit = sizeof(dst) - 1u;
+    size_t n = 0u;
+    while (n < src.Size() && n < limit && src.Data()[n] != '\0') {
+        dst[n] = src.Data()[n];
+        ++n;
+    }
+    dst[n] = '\0';
+}
+
+struct JsonBufferWriter {
+    char* buffer = nullptr;
+    size_t capacity = 0u;
+    size_t written = 0u;
+    bool truncated = false;
+
+    void PutChar(char c) noexcept {
+        if (buffer == nullptr || capacity == 0u || written + 1u >= capacity) {
+            truncated = true;
+            return;
+        }
+        buffer[written++] = c;
+    }
+
+    void AppendLiteral(const char* text) noexcept {
+        if (text == nullptr) {
+            return;
+        }
+        for (size_t i = 0u; text[i] != '\0'; ++i) {
+            PutChar(text[i]);
+        }
+    }
+
+    void AppendUInt64Raw(uint64_t value) noexcept {
+        char digits[24]{};
+        size_t count = 0u;
+        do {
+            digits[count++] = static_cast<char>('0' + (value % 10u));
+            value /= 10u;
+        } while (value != 0u);
+        while (count > 0u) {
+            PutChar(digits[--count]);
+        }
+    }
+
+    void AppendUInt32(uint32_t value) noexcept { AppendUInt64Raw(static_cast<uint64_t>(value)); }
+
+    void AppendInt32(int32_t value) noexcept {
+        if (value < 0) {
+            PutChar('-');
+            const uint64_t mag = UINT64_C(0) - static_cast<uint64_t>(static_cast<int64_t>(value));
+            AppendUInt64Raw(mag);
+            return;
+        }
+        AppendUInt64Raw(static_cast<uint64_t>(value));
+    }
+
+    void AppendUInt64Quoted(uint64_t value) noexcept {
+        PutChar('"');
+        AppendUInt64Raw(value);
+        PutChar('"');
+    }
+
+    void AppendJsonString(StringView s) noexcept {
+        static constexpr char kHex[] = "0123456789abcdef";
+        PutChar('"');
+        if (s.Data() != nullptr) {
+            for (size_t i = 0u; i < s.Size(); ++i) {
+                const uint8_t c = static_cast<uint8_t>(s.Data()[i]);
+                if (c == '"' || c == '\\' || c < 32u) {
+                    AppendLiteral("\\u00");
+                    PutChar(kHex[(c >> 4u) & 0x0Fu]);
+                    PutChar(kHex[c & 0x0Fu]);
+                } else {
+                    PutChar(static_cast<char>(c));
+                }
+            }
+        }
+        PutChar('"');
+    }
+
+    void Finish() noexcept {
+        if (buffer != nullptr && capacity > 0u) {
+            buffer[written < capacity ? written : (capacity - 1u)] = '\0';
+        }
+    }
+};
+
+} // namespace
+
+uint64_t TelemetryCollector::NextSequence() noexcept {
+    uint64_t current = m_sequence.load(std::memory_order_relaxed);
+    while (current != UINT64_MAX) {
+        if (m_sequence.compare_exchange_weak(current, current + 1u, std::memory_order_relaxed)) {
+            return current + 1u;
+        }
+    }
+    return UINT64_MAX;
+}
+
+void TelemetryCollector::Reset() noexcept {
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = m_sequence.load(std::memory_order_relaxed);
+    m_snapshot = SubsystemTelemetrySnapshot{};
+    m_snapshot.sequence = seq;
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+void TelemetryCollector::ClearSubsystem(SubsystemTelemetryMask mask) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(mask) & static_cast<uint32_t>(SubsystemTelemetryMask::All);
+    if (bits == 0u) {
+        return;
+    }
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint32_t cleared = m_snapshot.presentMask & bits;
+    if (cleared != 0u) {
+        const uint64_t seq = NextSequence();
+        m_snapshot.sequence = seq;
+        m_snapshot.presentMask &= ~bits;
+        if ((bits & static_cast<uint32_t>(SubsystemTelemetryMask::Jobs)) != 0u) {
+            m_snapshot.jobs = JobPoolTelemetry{};
+            m_snapshot.jobsSequence = 0u;
+        }
+        if ((bits & static_cast<uint32_t>(SubsystemTelemetryMask::Ui)) != 0u) {
+            m_snapshot.ui = UiSubsystemTelemetry{};
+            m_snapshot.uiSequence = 0u;
+        }
+        if ((bits & static_cast<uint32_t>(SubsystemTelemetryMask::Vfx)) != 0u) {
+            m_snapshot.vfx = VfxSubsystemTelemetry{};
+            m_snapshot.vfxSequence = 0u;
+        }
+        if ((bits & static_cast<uint32_t>(SubsystemTelemetryMask::Scripting)) != 0u) {
+            m_snapshot.scripting = ScriptHotReloadTelemetry{};
+            m_snapshot.scriptingSequence = 0u;
+        }
+    }
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+uint64_t TelemetryCollector::UpdateJobs(const JobPoolTelemetry& snapshot) noexcept {
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = NextSequence();
+    m_snapshot.jobs = snapshot;
+    m_snapshot.jobsSequence = seq;
+    m_snapshot.sequence = seq;
+    m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::Jobs);
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return seq;
+}
+
+uint64_t TelemetryCollector::UpdateUi(const UiSubsystemTelemetry& snapshot) noexcept {
+    UiSubsystemTelemetry sanitized{};
+    size_t rawLen = 0u;
+    while (rawLen < UiSubsystemTelemetry::kMaxThemeIdBytes && snapshot.activeThemeId[rawLen] != '\0') {
+        ++rawLen;
+    }
+    SanitizeThemeId(sanitized.activeThemeId, StringView(snapshot.activeThemeId, rawLen));
+    sanitized.textLayoutEpoch = snapshot.textLayoutEpoch;
+    sanitized.colorEmojiGlyphCount = snapshot.colorEmojiGlyphCount;
+    sanitized.virtualListActiveCount = snapshot.virtualListActiveCount;
+    sanitized.activeToastCount = snapshot.activeToastCount;
+
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = NextSequence();
+    m_snapshot.ui = sanitized;
+    m_snapshot.uiSequence = seq;
+    m_snapshot.sequence = seq;
+    m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::Ui);
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return seq;
+}
+
+uint64_t TelemetryCollector::UpdateUi(StringView activeThemeId, uint64_t textLayoutEpoch, uint32_t colorEmojiGlyphCount,
+                                      uint32_t virtualListActiveCount, uint32_t activeToastCount) noexcept {
+    UiSubsystemTelemetry snapshot{};
+    SanitizeThemeId(snapshot.activeThemeId, activeThemeId);
+    snapshot.textLayoutEpoch = textLayoutEpoch;
+    snapshot.colorEmojiGlyphCount = colorEmojiGlyphCount;
+    snapshot.virtualListActiveCount = virtualListActiveCount;
+    snapshot.activeToastCount = activeToastCount;
+    return UpdateUi(snapshot);
+}
+
+uint64_t TelemetryCollector::UpdateVfx(const VfxSubsystemTelemetry& snapshot) noexcept {
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = NextSequence();
+    m_snapshot.vfx = snapshot;
+    m_snapshot.vfxSequence = seq;
+    m_snapshot.sequence = seq;
+    m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::Vfx);
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return seq;
+}
+
+uint64_t TelemetryCollector::UpdateScripting(const ScriptHotReloadTelemetry& snapshot) noexcept {
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = NextSequence();
+    m_snapshot.scripting = snapshot;
+    m_snapshot.scriptingSequence = seq;
+    m_snapshot.sequence = seq;
+    m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::Scripting);
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return seq;
+}
+
+SubsystemTelemetrySnapshot TelemetryCollector::CaptureSnapshot() const noexcept {
+    SubsystemTelemetrySnapshot copy{};
+    for (uint32_t attempt = 0u; attempt < 64u; ++attempt) {
+        const uint64_t v0 = m_writeEpoch.load(std::memory_order_acquire);
+        if ((v0 & 1u) != 0u) {
+            continue;
+        }
+        copy = m_snapshot;
+        const uint64_t v1 = m_writeEpoch.load(std::memory_order_acquire);
+        if (v0 == v1) {
+            return copy;
+        }
+    }
+    return m_snapshot;
+}
+
+uint64_t TelemetryCollector::Sequence() const noexcept { return m_sequence.load(std::memory_order_acquire); }
+
+uint32_t TelemetryCollector::PresentMask() const noexcept { return CaptureSnapshot().presentMask; }
+
+size_t TelemetryCollector::ExportJson(char* outBuffer, size_t capacity, bool* outTruncated) const noexcept {
+    if (outBuffer == nullptr || capacity == 0u) {
+        if (outTruncated != nullptr) {
+            *outTruncated = true;
+        }
+        return 0u;
+    }
+
+    const SubsystemTelemetrySnapshot snap = CaptureSnapshot();
+    JsonBufferWriter w{outBuffer, capacity, 0u, false};
+    w.AppendLiteral("{\"sequence\":");
+    w.AppendUInt64Quoted(snap.sequence);
+
+    w.AppendLiteral(",\"jobs\":");
+    if (snap.HasJobs()) {
+        w.AppendLiteral("{\"sequence\":");
+        w.AppendUInt64Quoted(snap.jobsSequence);
+        w.AppendLiteral(",\"requestedPolicy\":");
+        w.AppendInt32(snap.jobs.requestedPolicy);
+        w.AppendLiteral(",\"activeWorkers\":");
+        w.AppendUInt32(snap.jobs.activeWorkers);
+        w.AppendLiteral(",\"waves\":");
+        w.AppendUInt64Quoted(snap.jobs.waves);
+        w.AppendLiteral(",\"claimed\":");
+        w.AppendUInt64Quoted(snap.jobs.claimed);
+        w.AppendLiteral(",\"returned\":");
+        w.AppendUInt64Quoted(snap.jobs.returned);
+        w.AppendLiteral(",\"stolen\":");
+        w.AppendUInt64Quoted(snap.jobs.stolen);
+        w.AppendLiteral(",\"queuePeak\":");
+        w.AppendUInt32(snap.jobs.queuePeak);
+        w.PutChar('}');
+    } else {
+        w.AppendLiteral("null");
+    }
+
+    w.AppendLiteral(",\"uiTheme\":");
+    if (snap.HasUi()) {
+        w.AppendLiteral("{\"sequence\":");
+        w.AppendUInt64Quoted(snap.uiSequence);
+        w.AppendLiteral(",\"activeThemeId\":");
+        w.AppendJsonString(StringView(snap.ui.activeThemeId));
+        w.AppendLiteral(",\"textLayoutEpoch\":");
+        w.AppendUInt64Quoted(snap.ui.textLayoutEpoch);
+        w.AppendLiteral(",\"colorEmojiGlyphCount\":");
+        w.AppendUInt32(snap.ui.colorEmojiGlyphCount);
+        w.AppendLiteral(",\"virtualListActiveCount\":");
+        w.AppendUInt32(snap.ui.virtualListActiveCount);
+        w.AppendLiteral(",\"activeToastCount\":");
+        w.AppendUInt32(snap.ui.activeToastCount);
+        w.PutChar('}');
+    } else {
+        w.AppendLiteral("null");
+    }
+
+    w.AppendLiteral(",\"vfx\":");
+    if (snap.HasVfx()) {
+        w.AppendLiteral("{\"sequence\":");
+        w.AppendUInt64Quoted(snap.vfxSequence);
+        w.AppendLiteral(",\"activeInstances\":");
+        w.AppendUInt32(snap.vfx.activeInstances);
+        w.AppendLiteral(",\"activeGpuGroups\":");
+        w.AppendUInt32(snap.vfx.activeGpuGroups);
+        w.AppendLiteral(",\"activeCpuGroups\":");
+        w.AppendUInt32(snap.vfx.activeCpuGroups);
+        w.AppendLiteral(",\"droppedSpawns\":");
+        w.AppendUInt64Quoted(snap.vfx.droppedSpawns);
+        w.AppendLiteral(",\"fallbackCount\":");
+        w.AppendUInt64Quoted(snap.vfx.fallbackCount);
+        w.PutChar('}');
+    } else {
+        w.AppendLiteral("null");
+    }
+
+    w.AppendLiteral(",\"scripting\":");
+    if (snap.HasScripting()) {
+        w.AppendLiteral("{\"sequence\":");
+        w.AppendUInt64Quoted(snap.scriptingSequence);
+        w.AppendLiteral(",\"reloadGeneration\":");
+        w.AppendUInt64Quoted(snap.scripting.reloadGeneration);
+        w.AppendLiteral(",\"lastReloadDurationUs\":");
+        w.AppendUInt64Quoted(snap.scripting.lastReloadDurationUs);
+        w.AppendLiteral(",\"structuredErrorCount\":");
+        w.AppendUInt32(snap.scripting.structuredErrorCount);
+        w.AppendLiteral(",\"activeAliasCount\":");
+        w.AppendUInt32(snap.scripting.activeAliasCount);
+        w.PutChar('}');
+    } else {
+        w.AppendLiteral("null");
+    }
+
+    w.PutChar('}');
+    w.Finish();
+    if (outTruncated != nullptr) {
+        *outTruncated = w.truncated;
+    }
+    return w.written;
+}
 #endif
 
 } // namespace nova::diag

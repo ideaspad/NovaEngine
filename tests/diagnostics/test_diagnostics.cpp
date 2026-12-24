@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <type_traits>
 
 #include "diagnostics.hpp"
 #include "memory/allocator.hpp"
@@ -636,6 +637,170 @@ void TestDiag03TelemetryAndGpuCorrelation() {
     Check(gpu.CompletedSamples().Size() == GpuTimestampCorrelator::kMaxCompletedSamples &&
                   gpu.CompletedSamples().OverwrittenCount() == 3u,
           "DIAG-03 GPU 64-item completed ring overwrites oldest and counts overwrites");
+}
+
+void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
+    static_assert(std::is_trivially_copyable_v<JobPoolTelemetry>, "JobPoolTelemetry must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<UiSubsystemTelemetry>, "UiSubsystemTelemetry must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<VfxSubsystemTelemetry>, "VfxSubsystemTelemetry must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<ScriptHotReloadTelemetry>,
+                  "ScriptHotReloadTelemetry must be trivially copyable");
+
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    const uint64_t allocsBefore = allocator.TotalAllocationCount();
+    const uint64_t activeBefore = allocator.ActiveCount();
+    const uint64_t bytesBefore = allocator.ActiveBytes();
+
+    TelemetryCollector collector;
+    Check(collector.Sequence() == 0u && collector.PresentMask() == 0u && !collector.HasAnySubsystem(),
+          "C23-W3 fresh TelemetryCollector starts empty at sequence 0");
+
+    char emptyJson[256]{};
+    bool emptyTrunc = true;
+    const size_t emptyLen = collector.ExportJson(emptyJson, sizeof(emptyJson), &emptyTrunc);
+    Check(!emptyTrunc && emptyLen == strlen(emptyJson) &&
+              strcmp(emptyJson, "{\"sequence\":\"0\",\"jobs\":null,\"uiTheme\":null,\"vfx\":null,\"scripting\":null}") == 0,
+          "C23-W3 empty TelemetryCollector exports deterministic null sections");
+
+    JobPoolTelemetry jobs{};
+    jobs.requestedPolicy = -1;
+    jobs.activeWorkers = 4u;
+    jobs.waves = 12u;
+    jobs.claimed = UINT64_C(9007199254740995); // > 2^53 lossless check
+    jobs.returned = UINT64_C(9007199254740995);
+    jobs.stolen = 7u;
+    jobs.queuePeak = 18u;
+    const uint64_t seq1 = collector.UpdateJobs(jobs);
+    Check(seq1 == 1u && collector.Sequence() == 1u && collector.HasJobs() && !collector.HasUi(),
+          "C23-W3 UpdateJobs stamps monotonic sequence 1");
+
+    const uint64_t seq2 = collector.UpdateUi(StringView("dark_\"hc\"\\v1"), 5u, 14u, 2u, 1u);
+    Check(seq2 == 2u && collector.Sequence() == 2u && collector.HasUi(),
+          "C23-W3 UpdateUi stamps monotonic sequence 2");
+
+    VfxSubsystemTelemetry vfx{};
+    vfx.activeInstances = 32u;
+    vfx.activeGpuGroups = 3u;
+    vfx.activeCpuGroups = 1u;
+    vfx.droppedSpawns = 4u;
+    vfx.fallbackCount = 1u;
+    const uint64_t seq3 = collector.UpdateVfx(vfx);
+    Check(seq3 == 3u && collector.Sequence() == 3u && collector.HasVfx(),
+          "C23-W3 UpdateVfx stamps monotonic sequence 3");
+
+    ScriptHotReloadTelemetry script{};
+    script.reloadGeneration = 9u;
+    script.lastReloadDurationUs = 420u;
+    script.structuredErrorCount = 2u;
+    script.activeAliasCount = 6u;
+    const uint64_t seq4 = collector.UpdateScripting(script);
+    Check(seq4 == 4u && collector.Sequence() == 4u && collector.HasScripting(),
+          "C23-W3 UpdateScripting stamps monotonic sequence 4");
+
+    const SubsystemTelemetrySnapshot snap = collector.CaptureSnapshot();
+    Check(snap.sequence == 4u && snap.jobsSequence == 1u && snap.uiSequence == 2u && snap.vfxSequence == 3u &&
+              snap.scriptingSequence == 4u && snap.HasJobs() && snap.HasUi() && snap.HasVfx() && snap.HasScripting(),
+          "C23-W3 CaptureSnapshot preserves per-subsystem monotonic sequences and fields");
+    Check(snap.jobs.requestedPolicy == -1 && snap.jobs.activeWorkers == 4u &&
+              snap.jobs.claimed == UINT64_C(9007199254740995) && snap.jobs.queuePeak == 18u,
+          "C23-W3 JobPoolTelemetry snapshot values exact");
+    Check(strcmp(snap.ui.activeThemeId, "dark_\"hc\"\\v1") == 0 && snap.ui.textLayoutEpoch == 5u &&
+              snap.ui.colorEmojiGlyphCount == 14u && snap.ui.virtualListActiveCount == 2u &&
+              snap.ui.activeToastCount == 1u,
+          "C23-W3 UiSubsystemTelemetry snapshot values exact");
+    Check(snap.vfx.activeInstances == 32u && snap.vfx.activeGpuGroups == 3u && snap.vfx.activeCpuGroups == 1u &&
+              snap.vfx.droppedSpawns == 4u && snap.vfx.fallbackCount == 1u,
+          "C23-W3 VfxSubsystemTelemetry snapshot values exact");
+    Check(snap.scripting.reloadGeneration == 9u && snap.scripting.lastReloadDurationUs == 420u &&
+              snap.scripting.structuredErrorCount == 2u && snap.scripting.activeAliasCount == 6u,
+          "C23-W3 ScriptHotReloadTelemetry snapshot values exact");
+
+    // Deterministic JSON export + escaping + lossless 64-bit decimal strings.
+    char jsonA[1024]{};
+    char jsonB[1024]{};
+    bool truncA = true;
+    bool truncB = true;
+    const size_t lenA = collector.ExportJson(jsonA, sizeof(jsonA), &truncA);
+    const size_t lenB = collector.ExportJson(jsonB, sizeof(jsonB), &truncB);
+    Check(!truncA && !truncB && lenA == lenB && lenA == strlen(jsonA) && memcmp(jsonA, jsonB, lenA + 1u) == 0,
+          "C23-W3 repeated ExportJson is byte-for-byte deterministic");
+
+    const StringView jsonView(jsonA, lenA);
+    Check(ContainsSubstring(jsonView, "\"sequence\":\"4\"") &&
+              ContainsSubstring(jsonView, "\"requestedPolicy\":-1") &&
+              ContainsSubstring(jsonView, "\"claimed\":\"9007199254740995\"") &&
+              ContainsSubstring(jsonView, "\"activeThemeId\":\"dark_\\u0022hc\\u0022\\u005cv1\"") &&
+              ContainsSubstring(jsonView, "\"colorEmojiGlyphCount\":14") &&
+              ContainsSubstring(jsonView, "\"activeGpuGroups\":3") &&
+              ContainsSubstring(jsonView, "\"activeCpuGroups\":1") &&
+              ContainsSubstring(jsonView, "\"fallbackCount\":\"1\"") &&
+              ContainsSubstring(jsonView, "\"reloadGeneration\":\"9\"") &&
+              ContainsSubstring(jsonView, "\"lastReloadDurationUs\":\"420\"") &&
+              ContainsSubstring(jsonView, "\"structuredErrorCount\":2") &&
+              ContainsSubstring(jsonView, "\"activeAliasCount\":6"),
+          "C23-W3 ExportJson contains all canonical escaped fields and lossless 64-bit values");
+
+    // Second independent collector with identical sequence produces byte-identical JSON.
+    TelemetryCollector mirror;
+    (void)mirror.UpdateJobs(jobs);
+    (void)mirror.UpdateUi(StringView("dark_\"hc\"\\v1"), 5u, 14u, 2u, 1u);
+    (void)mirror.UpdateVfx(vfx);
+    (void)mirror.UpdateScripting(script);
+    char jsonMirror[1024]{};
+    bool truncMirror = true;
+    const size_t lenMirror = mirror.ExportJson(jsonMirror, sizeof(jsonMirror), &truncMirror);
+    Check(!truncMirror && lenMirror == lenA && memcmp(jsonMirror, jsonA, lenA + 1u) == 0,
+          "C23-W3 independent collectors produce identical JSON");
+
+    // Truncation safety & canary guard.
+    char canary[48]{};
+    memset(canary, 'Z', sizeof(canary));
+    bool truncSmall = false;
+    const size_t smallWritten = collector.ExportJson(canary, 32u, &truncSmall);
+    Check(truncSmall && smallWritten == 31u && canary[31] == '\0' && canary[32] == 'Z',
+          "C23-W3 ExportJson truncation bounds respected and canary untouched");
+    bool truncZero = false;
+    Check(collector.ExportJson(canary, 0u, &truncZero) == 0u && truncZero,
+          "C23-W3 ExportJson capacity=0 returns 0 and marks truncated");
+
+    // Unterminated 64-byte activeThemeId input is safely bounded to 63 bytes + NUL.
+    UiSubsystemTelemetry rawUi{};
+    memset(rawUi.activeThemeId, 'T', sizeof(rawUi.activeThemeId));
+    rawUi.textLayoutEpoch = 99u;
+    const uint64_t seq5 = collector.UpdateUi(rawUi);
+    const SubsystemTelemetrySnapshot boundedSnap = collector.CaptureSnapshot();
+    Check(seq5 == 5u && boundedSnap.ui.activeThemeId[63] == '\0' && strlen(boundedSnap.ui.activeThemeId) == 63u,
+          "C23-W3 unterminated activeThemeId safely bounded to 63 bytes + NUL");
+
+    // ClearSubsystem & Reset preserve strictly monotonic sequence.
+    collector.ClearSubsystem(SubsystemTelemetryMask::Vfx);
+    Check(!collector.HasVfx() && collector.HasJobs() && collector.Sequence() == 6u,
+          "C23-W3 ClearSubsystem clears only VFX and advances monotonic sequence");
+    collector.Reset();
+    Check(!collector.HasAnySubsystem() && collector.Sequence() == 6u,
+          "C23-W3 Reset clears all subsystems without regressing sequence");
+
+    // Hot-path zero-allocation loop (1000 updates + snapshot + JSON export).
+    for (uint32_t i = 0u; i < 250u; ++i) {
+        jobs.waves = i;
+        NOVA_TELEMETRY_UPDATE_JOBS(collector, jobs);
+        NOVA_TELEMETRY_UPDATE_UI(collector, rawUi);
+        NOVA_TELEMETRY_UPDATE_VFX(collector, vfx);
+        NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, script);
+    }
+    Check(collector.Sequence() == 1006u, "C23-W3 1000 hot-path macro updates strictly monotonic");
+    Check(allocator.TotalAllocationCount() == allocsBefore && allocator.ActiveCount() == activeBefore &&
+              allocator.ActiveBytes() == bytesBefore,
+          "C23-W3 zero heap allocations across hot-path updates, snapshots, and JSON export");
+#else
+    (void)allocator;
+    int sideEffects = 0;
+    NOVA_TELEMETRY_UPDATE_JOBS(dummyCollector, (++sideEffects, JobPoolTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_UI(dummyCollector, (++sideEffects, UiSubsystemTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_VFX(dummyCollector, (++sideEffects, VfxSubsystemTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_SCRIPTING(dummyCollector, (++sideEffects, ScriptHotReloadTelemetry{}));
+    Check(sideEffects == 0, "C23-W3 Shipping compiles out all NOVA_TELEMETRY_UPDATE_* macros with zero eval");
+#endif
 }
 
 struct ReclaimTestState {
@@ -1366,6 +1531,7 @@ int main() {
     TestDiag01ProfileAndAssertions();
     TestDiag02DebugDraw(allocator, memRegistry);
     TestDiag03TelemetryAndGpuCorrelation();
+    TestWave3SubsystemTelemetry(allocator);
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
     TestFrameProfiler();
 #endif

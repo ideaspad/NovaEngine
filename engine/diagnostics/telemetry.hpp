@@ -400,10 +400,130 @@ private:
     size_t m_histogramCount = 0;
 };
 
+// Structured, Shipping-safe subsystem telemetry snapshots (Wave 3 — C23).
+// Plain fixed-size POD structs with zero heap allocations and zero emitted symbols.
+struct JobPoolTelemetry {
+    int32_t requestedPolicy = 0;
+    uint32_t activeWorkers = 0u;
+    uint64_t waves = 0u;
+    uint64_t claimed = 0u;
+    uint64_t returned = 0u;
+    uint64_t stolen = 0u;
+    uint32_t queuePeak = 0u;
+};
+
+struct UiSubsystemTelemetry {
+    static constexpr size_t kMaxThemeIdBytes = 64u;
+    char activeThemeId[kMaxThemeIdBytes]{};
+    uint64_t textLayoutEpoch = 0u;
+    uint32_t colorEmojiGlyphCount = 0u;
+    uint32_t virtualListActiveCount = 0u;
+    uint32_t activeToastCount = 0u;
+};
+
+struct VfxSubsystemTelemetry {
+    uint32_t activeInstances = 0u;
+    uint32_t activeGpuGroups = 0u;
+    uint32_t activeCpuGroups = 0u;
+    uint64_t droppedSpawns = 0u;
+    uint64_t fallbackCount = 0u;
+};
+
+struct ScriptHotReloadTelemetry {
+    uint64_t reloadGeneration = 0u;
+    uint64_t lastReloadDurationUs = 0u;
+    uint32_t structuredErrorCount = 0u;
+    uint32_t activeAliasCount = 0u;
+};
+
 } // namespace nova::diag
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
 namespace nova::diag {
+
+enum class SubsystemTelemetryMask : uint32_t {
+    None = 0u,
+    Jobs = 1u << 0u,
+    Ui = 1u << 1u,
+    Vfx = 1u << 2u,
+    Scripting = 1u << 3u,
+    All = Jobs | Ui | Vfx | Scripting,
+};
+
+struct SubsystemTelemetrySnapshot {
+    uint64_t sequence = 0u;
+    uint64_t jobsSequence = 0u;
+    uint64_t uiSequence = 0u;
+    uint64_t vfxSequence = 0u;
+    uint64_t scriptingSequence = 0u;
+    uint32_t presentMask = 0u;
+    JobPoolTelemetry jobs{};
+    UiSubsystemTelemetry ui{};
+    VfxSubsystemTelemetry vfx{};
+    ScriptHotReloadTelemetry scripting{};
+
+    [[nodiscard]] constexpr bool HasJobs() const noexcept {
+        return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::Jobs)) != 0u;
+    }
+    [[nodiscard]] constexpr bool HasUi() const noexcept {
+        return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::Ui)) != 0u;
+    }
+    [[nodiscard]] constexpr bool HasVfx() const noexcept {
+        return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::Vfx)) != 0u;
+    }
+    [[nodiscard]] constexpr bool HasScripting() const noexcept {
+        return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::Scripting)) != 0u;
+    }
+    [[nodiscard]] constexpr bool HasAny() const noexcept { return presentMask != 0u; }
+};
+
+// Fixed-size, zero-allocation subsystem telemetry collector with monotonic sequence stamping
+// and deterministic JSON export. Strictly compiled out under NOVA_DIAG_SHIPPING / NOVA_SHIPPING.
+class TelemetryCollector {
+public:
+    TelemetryCollector() noexcept = default;
+    TelemetryCollector(const TelemetryCollector&) = delete;
+    TelemetryCollector& operator=(const TelemetryCollector&) = delete;
+
+    // Clears all subsystem telemetry while keeping sequence strictly monotonic.
+    void Reset() noexcept;
+    void ClearSubsystem(SubsystemTelemetryMask mask) noexcept;
+
+    uint64_t UpdateJobs(const JobPoolTelemetry& snapshot) noexcept;
+    uint64_t UpdateUi(const UiSubsystemTelemetry& snapshot) noexcept;
+    uint64_t UpdateUi(StringView activeThemeId, uint64_t textLayoutEpoch, uint32_t colorEmojiGlyphCount,
+                      uint32_t virtualListActiveCount, uint32_t activeToastCount) noexcept;
+    uint64_t UpdateVfx(const VfxSubsystemTelemetry& snapshot) noexcept;
+    uint64_t UpdateScripting(const ScriptHotReloadTelemetry& snapshot) noexcept;
+
+    [[nodiscard]] SubsystemTelemetrySnapshot CaptureSnapshot() const noexcept;
+    [[nodiscard]] uint64_t Sequence() const noexcept;
+    [[nodiscard]] uint32_t PresentMask() const noexcept;
+    [[nodiscard]] bool HasAnySubsystem() const noexcept { return PresentMask() != 0u; }
+    [[nodiscard]] bool HasJobs() const noexcept {
+        return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::Jobs)) != 0u;
+    }
+    [[nodiscard]] bool HasUi() const noexcept {
+        return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::Ui)) != 0u;
+    }
+    [[nodiscard]] bool HasVfx() const noexcept {
+        return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::Vfx)) != 0u;
+    }
+    [[nodiscard]] bool HasScripting() const noexcept {
+        return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::Scripting)) != 0u;
+    }
+
+    // Writes canonical, deterministic JSON into caller buffer with zero heap allocations.
+    // Always NUL-terminates when capacity > 0. Returns byte count written (excluding NUL).
+    [[nodiscard]] size_t ExportJson(char* outBuffer, size_t capacity, bool* outTruncated = nullptr) const noexcept;
+
+private:
+    [[nodiscard]] uint64_t NextSequence() noexcept;
+
+    std::atomic<uint64_t> m_writeEpoch{0u};
+    std::atomic<uint64_t> m_sequence{0u};
+    SubsystemTelemetrySnapshot m_snapshot{};
+};
 
 // Owned and called exclusively by the runtime thread. An advance may fail or skip
 // presentation, so attempts, presentation IDs and delayed GPU submissions are distinct.
@@ -514,7 +634,15 @@ private:
 #    define NOVA_PROFILE_SCOPE(profiler, name, frameId, threadId, clockFn, clockUserData)                              \
         ::nova::diag::ScopedCpuZone NOVA_DIAG_CONCAT(novaDiagScope_, __LINE__)(                                        \
                 &(profiler), (name), (frameId), (threadId), (clockFn), (clockUserData))
+#    define NOVA_TELEMETRY_UPDATE_JOBS(collector, snapshot) ((void)(collector).UpdateJobs((snapshot)))
+#    define NOVA_TELEMETRY_UPDATE_UI(collector, snapshot) ((void)(collector).UpdateUi((snapshot)))
+#    define NOVA_TELEMETRY_UPDATE_VFX(collector, snapshot) ((void)(collector).UpdateVfx((snapshot)))
+#    define NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, snapshot) ((void)(collector).UpdateScripting((snapshot)))
 #else
 #    define NOVA_PROFILE_FRAME(profiler, frameId, intervalMs) ((void)0)
 #    define NOVA_PROFILE_SCOPE(profiler, name, frameId, threadId, clockFn, clockUserData) ((void)0)
+#    define NOVA_TELEMETRY_UPDATE_JOBS(collector, snapshot) ((void)0)
+#    define NOVA_TELEMETRY_UPDATE_UI(collector, snapshot) ((void)0)
+#    define NOVA_TELEMETRY_UPDATE_VFX(collector, snapshot) ((void)0)
+#    define NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, snapshot) ((void)0)
 #endif
