@@ -23,6 +23,90 @@ double TicksToSeconds(uint64_t ticks) {
     return static_cast<double>(whole) + static_cast<double>(frac) / kTicksPerSecondF;
 }
 
+bool ScaleTicksExact(uint64_t unscaledTicks, double scale, uint64_t& outScaledTicks) noexcept {
+    if (unscaledTicks == 0 || scale == 0.0) {
+        outScaledTicks = 0;
+        return true;
+    }
+    if (scale == 1.0) {
+        outScaledTicks = unscaledTicks;
+        return true;
+    }
+    const uint64_t whole = unscaledTicks / kTicksPerSecond;
+    const uint64_t frac = unscaledTicks % kTicksPerSecond;
+    const double fracScaledF = static_cast<double>(frac) * scale;
+    if (!isfinite(fracScaledF) || fracScaledF < 0.0) {
+        return false;
+    }
+    const uint64_t fracScaled = static_cast<uint64_t>(floor(fracScaledF + 0.5));
+    if (whole == 0) {
+        outScaledTicks = fracScaled;
+        return true;
+    }
+    const double wholeScaledSec = static_cast<double>(whole) * scale;
+    if (!isfinite(wholeScaledSec) || wholeScaledSec < 0.0 || wholeScaledSec > kMaxExactDeltaSeconds) {
+        return false;
+    }
+    const uint64_t wholeScaledTicks = SecondsToTicks(wholeScaledSec);
+    if (fracScaled > UINT64_MAX - wholeScaledTicks) {
+        return false;
+    }
+    outScaledTicks = wholeScaledTicks + fracScaled;
+    return true;
+}
+
+uint64_t ElapsedMicros(double startSec, double endSec) noexcept {
+    if (!isfinite(startSec) || !isfinite(endSec) || endSec <= startSec) {
+        return 0;
+    }
+    const double deltaSec = endSec - startSec;
+    if (!isfinite(deltaSec) || deltaSec <= 0.0) {
+        return 0;
+    }
+    const double micros = deltaSec * 1000000.0;
+    if (!isfinite(micros) || micros >= static_cast<double>(UINT64_MAX)) {
+        return UINT64_MAX;
+    }
+    return static_cast<uint64_t>(floor(micros + 0.5));
+}
+
+uint64_t SelectTimingMetric(const FrameTimingSample& sample, FrameTimingMetric metric) noexcept {
+    switch (metric) {
+        case FrameTimingMetric::Sim:
+            return sample.simUs;
+        case FrameTimingMetric::Render:
+            return sample.renderUs;
+        case FrameTimingMetric::Total:
+        default:
+            return sample.totalUs;
+    }
+}
+
+uint64_t NearestRankPercentile(const uint64_t* sorted, uint32_t count, uint32_t percent) noexcept {
+    if (count == 0) {
+        return 0;
+    }
+    const uint32_t rank = (percent * count + 99u) / 100u;
+    const uint32_t idx = rank > 0u ? (rank - 1u) : 0u;
+    return sorted[idx < count ? idx : (count - 1u)];
+}
+
+void ShellSortU64(uint64_t* values, uint32_t count) noexcept {
+    static constexpr uint32_t kGaps[5] = {57u, 23u, 10u, 4u, 1u};
+    for (uint32_t g = 0; g < 5u; ++g) {
+        const uint32_t gap = kGaps[g];
+        for (uint32_t i = gap; i < count; ++i) {
+            const uint64_t key = values[i];
+            uint32_t j = i;
+            while (j >= gap && values[j - gap] > key) {
+                values[j] = values[j - gap];
+                j -= gap;
+            }
+            values[j] = key;
+        }
+    }
+}
+
 Error Fail(ErrorCode code, StringView message) {
     return {code, "Kernel", message};
 }
@@ -60,6 +144,214 @@ Result<void> ValidateBarriers(Span<StageSystemEntry> stages) {
     return {};
 }
 } // namespace
+
+KernelTimeScaleController::KernelTimeScaleController() noexcept
+    : m_timeScale(kDefaultTimeScale),
+      m_hitstopRemainingTicks(0),
+      m_maxHitstopTicks(SecondsToTicks(kDefaultMaxHitstopSeconds)),
+      m_hitstopTriggerCount(0) {}
+
+void KernelTimeScaleController::Reset() noexcept {
+    m_timeScale = kDefaultTimeScale;
+    m_hitstopRemainingTicks = 0;
+    m_maxHitstopTicks = SecondsToTicks(kDefaultMaxHitstopSeconds);
+    m_hitstopTriggerCount = 0;
+}
+
+void KernelTimeScaleController::ClearHitstop() noexcept {
+    m_hitstopRemainingTicks = 0;
+}
+
+Result<void> KernelTimeScaleController::SetTimeScale(double scale) noexcept {
+    if (!isfinite(scale) || scale < kMinTimeScale || scale > kMaxTimeScale) {
+        return Fail(ErrorCode::InvalidArgument, "time scale");
+    }
+    m_timeScale = (scale == 0.0) ? 0.0 : scale;
+    return {};
+}
+
+Result<void> KernelTimeScaleController::SetMaxHitstopSeconds(double maxSeconds) noexcept {
+    if (!isfinite(maxSeconds) || maxSeconds <= 0.0 || maxSeconds > kAbsoluteMaxHitstopSeconds) {
+        return Fail(ErrorCode::InvalidArgument, "max hitstop");
+    }
+    uint64_t capTicks = SecondsToTicks(maxSeconds);
+    if (capTicks == 0) {
+        capTicks = 1;
+    }
+    m_maxHitstopTicks = capTicks;
+    if (m_hitstopRemainingTicks > m_maxHitstopTicks) {
+        m_hitstopRemainingTicks = m_maxHitstopTicks;
+    }
+    return {};
+}
+
+Result<void> KernelTimeScaleController::TriggerHitstop(double unscaledDurationSec, HitstopPolicy policy) noexcept {
+    if (!isfinite(unscaledDurationSec) || unscaledDurationSec < 0.0) {
+        return Fail(ErrorCode::InvalidArgument, "hitstop duration");
+    }
+    if (policy != HitstopPolicy::ExtendMax && policy != HitstopPolicy::AccumulateClamped &&
+        policy != HitstopPolicy::Replace) {
+        return Fail(ErrorCode::InvalidArgument, "hitstop policy");
+    }
+    const double maxSec = TicksToSeconds(m_maxHitstopTicks);
+    const double clampedSec = unscaledDurationSec > maxSec ? maxSec : unscaledDurationSec;
+    uint64_t reqTicks = SecondsToTicks(clampedSec);
+    if (unscaledDurationSec > 0.0 && reqTicks == 0) {
+        reqTicks = 1;
+    }
+    if (reqTicks > m_maxHitstopTicks) {
+        reqTicks = m_maxHitstopTicks;
+    }
+    switch (policy) {
+        case HitstopPolicy::ExtendMax:
+            if (reqTicks > m_hitstopRemainingTicks) {
+                m_hitstopRemainingTicks = reqTicks;
+            }
+            break;
+        case HitstopPolicy::AccumulateClamped: {
+            const uint64_t headroom =
+                m_maxHitstopTicks > m_hitstopRemainingTicks ? (m_maxHitstopTicks - m_hitstopRemainingTicks) : 0;
+            const uint64_t add = reqTicks < headroom ? reqTicks : headroom;
+            m_hitstopRemainingTicks += add;
+            break;
+        }
+        case HitstopPolicy::Replace:
+            m_hitstopRemainingTicks = reqTicks;
+            break;
+    }
+    if (reqTicks > 0) {
+        ++m_hitstopTriggerCount;
+    }
+    return {};
+}
+
+Result<TimeScaleStep> KernelTimeScaleController::PreviewTicks(uint64_t unscaledTicks) const noexcept {
+    TimeScaleStep step{};
+    step.unscaledTicks = unscaledTicks;
+    step.unscaledDt = TicksToSeconds(unscaledTicks);
+    if (m_hitstopRemainingTicks > 0) {
+        step.wasHitstop = true;
+        step.hitstopJustEnded = (unscaledTicks >= m_hitstopRemainingTicks);
+        step.scaledTicks = 0;
+        step.scaledDt = 0.0;
+        step.effectiveTimeScale = 0.0;
+        return step;
+    }
+    uint64_t scaledTicks = 0;
+    if (!ScaleTicksExact(unscaledTicks, m_timeScale, scaledTicks)) {
+        return Fail(ErrorCode::Overflow, "time scale");
+    }
+    step.wasHitstop = false;
+    step.hitstopJustEnded = false;
+    step.scaledTicks = scaledTicks;
+    step.scaledDt = TicksToSeconds(scaledTicks);
+    step.effectiveTimeScale = m_timeScale;
+    return step;
+}
+
+Result<TimeScaleStep> KernelTimeScaleController::Advance(double unscaledDeltaSeconds) noexcept {
+    if (!isfinite(unscaledDeltaSeconds) || unscaledDeltaSeconds < 0.0) {
+        return Fail(ErrorCode::InvalidArgument, "delta");
+    }
+    if (unscaledDeltaSeconds > kMaxExactDeltaSeconds) {
+        return Fail(ErrorCode::Overflow, "delta");
+    }
+    return AdvanceTicks(SecondsToTicks(unscaledDeltaSeconds));
+}
+
+Result<TimeScaleStep> KernelTimeScaleController::AdvanceTicks(uint64_t unscaledTicks) noexcept {
+    Result<TimeScaleStep> preview = PreviewTicks(unscaledTicks);
+    if (!preview) {
+        return preview;
+    }
+    if (m_hitstopRemainingTicks > 0) {
+        if (unscaledTicks >= m_hitstopRemainingTicks) {
+            m_hitstopRemainingTicks = 0;
+        } else {
+            m_hitstopRemainingTicks -= unscaledTicks;
+        }
+    }
+    return preview;
+}
+
+double KernelTimeScaleController::MaxHitstopSeconds() const noexcept {
+    return TicksToSeconds(m_maxHitstopTicks);
+}
+
+double KernelTimeScaleController::HitstopRemainingSeconds() const noexcept {
+    return TicksToSeconds(m_hitstopRemainingTicks);
+}
+
+void FrameTimingRing::Reset() noexcept {
+    m_samples.Fill({});
+    m_writeIndex = 0;
+    m_count = 0;
+    m_totalRecorded = 0;
+}
+
+void FrameTimingRing::Record(const FrameTimingSample& sample) noexcept {
+    m_samples[m_writeIndex] = sample;
+    m_writeIndex = (m_writeIndex + 1u) % static_cast<uint32_t>(kCapacity);
+    if (m_count < static_cast<uint32_t>(kCapacity)) {
+        ++m_count;
+    }
+    ++m_totalRecorded;
+}
+
+void FrameTimingRing::Record(uint64_t simUs, uint64_t renderUs, uint64_t totalUs, uint32_t fixedStepsExecuted,
+                             bool wasHitstop) noexcept {
+    Record(FrameTimingSample{simUs, renderUs, totalUs, fixedStepsExecuted, wasHitstop});
+}
+
+FrameTimingSummary FrameTimingRing::ComputeSummary(FrameTimingMetric metric) const noexcept {
+    FrameTimingSummary summary{};
+    if (m_count == 0) {
+        return summary;
+    }
+    uint64_t sorted[kCapacity]{};
+    for (uint32_t i = 0; i < m_count; ++i) {
+        sorted[i] = SelectTimingMetric(m_samples[i], metric);
+    }
+    ShellSortU64(sorted, m_count);
+    double sum = 0.0;
+    for (uint32_t i = 0; i < m_count; ++i) {
+        sum += static_cast<double>(sorted[i]);
+    }
+    summary.p50Us = NearestRankPercentile(sorted, m_count, 50u);
+    summary.p95Us = NearestRankPercentile(sorted, m_count, 95u);
+    summary.p99Us = NearestRankPercentile(sorted, m_count, 99u);
+    summary.maxUs = sorted[m_count - 1u];
+    summary.meanUs = sum / static_cast<double>(m_count);
+    summary.sampleCount = m_count;
+    return summary;
+}
+
+uint32_t FrameTimingRing::HitstopFrameCount() const noexcept {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < m_count; ++i) {
+        if (m_samples[i].wasHitstop) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+const FrameTimingSample* FrameTimingRing::SampleAt(size_t chronologicalIndex) const noexcept {
+    if (chronologicalIndex >= static_cast<size_t>(m_count)) {
+        return nullptr;
+    }
+    const size_t oldest = (m_count < static_cast<uint32_t>(kCapacity)) ? 0u : static_cast<size_t>(m_writeIndex);
+    const size_t physical = (oldest + chronologicalIndex) % kCapacity;
+    return &m_samples[physical];
+}
+
+const FrameTimingSample* FrameTimingRing::Latest() const noexcept {
+    if (m_count == 0) {
+        return nullptr;
+    }
+    return SampleAt(static_cast<size_t>(m_count - 1u));
+}
+
 Result<void> EffectScope::Track(CleanupFn fn) {
     if (!fn) {
         return Fail(ErrorCode::InvalidArgument, "cleanup");
@@ -371,7 +663,9 @@ Result<void> EngineApp::Initialize() {
     m_droppedWholeSeconds = 0;
     m_droppedSubSecondTicks = 0;
     m_droppedOverflowSeconds = 0.0;
-    m_frameTime = {m_config.fixedDeltaSeconds, 0.0f, 0.0f, 0.0f};
+    m_timeScale.Reset();
+    m_runtime->frameTiming.Reset();
+    m_frameTime = {m_config.fixedDeltaSeconds, 0.0f, 0.0f, 0.0f, m_timeScale.TimeScale(), false};
     m_lastFrame = {};
     m_stepCommit = {};
     m_wasPaused = m_host.lifecycle->Paused();
@@ -592,6 +886,8 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     m_failedSystem = nullptr;
     m_inCommitBoundary = false;
 
+    const double frameStartSec = m_host.clock ? m_host.clock->NowMonotonicSeconds() : 0.0;
+
     m_host.lifecycle->PumpControl();
     if (Published() && m_frameError.IsOk()) {
         m_host.io->Pump();
@@ -606,6 +902,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     report.beginAccumulatorTicks = m_accumulatorTicks;
     report.endAccumulatorTicks = m_accumulatorTicks;
     report.realtime = realtime;
+    report.appliedTimeScale = m_timeScale.TimeScale();
 
     if (!Published() || !m_frameError.IsOk()) {
         const Error shutErr = m_frameError.IsOk() ? Fail(ErrorCode::Canceled, "shutdown") : m_frameError;
@@ -613,7 +910,8 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         report.failedStage = Stage::First;
         report.failedAttemptTick = m_tick;
         report.firstError = shutErr;
-        m_frameTime = {step, 0.0f, 0.0f, ComputeInterpolationAlpha()};
+        m_frameTime = {step, 0.0f, 0.0f, ComputeInterpolationAlpha(), m_timeScale.TimeScale(),
+                       m_timeScale.IsHitstopActive()};
         m_lastFrame = report;
         m_frameError = {};
         m_frame = false;
@@ -646,31 +944,50 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     uint64_t clampDropTicks = 0;
     double clampOverflowSec = 0.0;
     uint64_t inputTicks = 0;
+    uint64_t clampedTicks = 0;
     uint64_t addedTicks = 0;
     bool accOverflow = false;
+    bool wasHitstop = false;
+    double visualDeltaSec = dt < 0 ? 0.0 : dt;
     if (realtime && !suppressed) {
         if (dt > m_config.maxFrameDelta) {
             const uint64_t maxTicks = m_maxFrameTicks;
             if (dt <= kMaxExactDeltaSeconds) {
                 inputTicks = SecondsToTicks(dt);
                 clampDropTicks = inputTicks > maxTicks ? (inputTicks - maxTicks) : 0;
-                addedTicks = inputTicks - clampDropTicks;
+                clampedTicks = inputTicks - clampDropTicks;
             } else {
                 clampOverflowSec = dt - m_config.maxFrameDelta;
-                addedTicks = maxTicks;
+                clampedTicks = maxTicks;
                 inputTicks = maxTicks;
             }
             dt = m_config.maxFrameDelta;
         } else {
             inputTicks = SecondsToTicks(dt);
-            addedTicks = inputTicks;
+            clampedTicks = inputTicks;
         }
-        if (addedTicks > UINT64_MAX - m_accumulatorTicks) {
+        const Result<TimeScaleStep> scalePreview = m_timeScale.PreviewTicks(clampedTicks);
+        if (!scalePreview) {
             accOverflow = true;
         } else {
-            const uint64_t candidateAcc = m_accumulatorTicks + addedTicks;
-            const uint64_t available = candidateAcc / stepTicks;
-            count = available < m_config.maxSubSteps ? static_cast<uint32_t>(available) : m_config.maxSubSteps;
+            const TimeScaleStep scaleStep = scalePreview.Value();
+            wasHitstop = scaleStep.wasHitstop;
+            report.wasHitstop = wasHitstop;
+            report.appliedTimeScale = scaleStep.effectiveTimeScale;
+            visualDeltaSec = scaleStep.scaledDt;
+            if (wasHitstop || scaleStep.effectiveTimeScale == 0.0) {
+                addedTicks = 0;
+                count = 0;
+            } else {
+                addedTicks = scaleStep.scaledTicks;
+                if (addedTicks > UINT64_MAX - m_accumulatorTicks) {
+                    accOverflow = true;
+                } else {
+                    const uint64_t candidateAcc = m_accumulatorTicks + addedTicks;
+                    const uint64_t available = candidateAcc / stepTicks;
+                    count = available < m_config.maxSubSteps ? static_cast<uint32_t>(available) : m_config.maxSubSteps;
+                }
+            }
         }
     }
     const bool tickOverflow = !accOverflow && (count > UINT64_MAX - m_tick);
@@ -682,7 +999,8 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         report.failedStage = Stage::First;
         report.failedAttemptTick = m_tick;
         report.firstError = ovErr;
-        m_frameTime = {step, 0.0f, static_cast<float>(clampedUiDt), ComputeInterpolationAlpha()};
+        m_frameTime = {step, 0.0f, static_cast<float>(clampedUiDt), ComputeInterpolationAlpha(),
+                       m_timeScale.TimeScale(), m_timeScale.IsHitstopActive()};
         m_lastFrame = report;
         m_frameError = {};
         m_frame = false;
@@ -690,6 +1008,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         return ovErr;
     }
     if (realtime && !suppressed) {
+        (void)m_timeScale.AdvanceTicks(clampedTicks);
         if (clampDropTicks > 0) {
             AddDroppedTicks(clampDropTicks);
         }
@@ -703,12 +1022,15 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     report.clampDroppedTicks = clampDropTicks;
     report.droppedOverflowSeconds = clampOverflowSec;
 
-    const float frameDelta = dt < 0 ? 0.0f : static_cast<float>(dt);
+    const float frameDelta = visualDeltaSec <= 0.0 ? 0.0f : static_cast<float>(visualDeltaSec);
     m_frameTime.fixedDt = step;
     m_frameTime.visualDt = frameDelta;
     m_frameTime.uiUnscaledDt = static_cast<float>(clampedUiDt);
     m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
+    m_frameTime.timeScale = m_timeScale.TimeScale();
+    m_frameTime.hitstopActive = wasHitstop;
 
+    const double simStartSec = m_host.clock ? m_host.clock->NowMonotonicSeconds() : 0.0;
     for (uint32_t i = 0; i < count && Published() && m_frameError.IsOk(); ++i) {
         const uint64_t prevTick = m_tick;
         const uint64_t attemptTick = prevTick + 1;
@@ -768,8 +1090,21 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
                 Shutdown();
             }
         }
+        if (realtime && Published() && m_timeScale.IsHitstopActive()) {
+            // Hitstop triggered during this fixed step: halt remaining substeps
+            // in this frame and discard unexecuted whole-step backlog so resume has no catch-up spike.
+            m_accumulatorTicks %= stepTicks;
+            m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
+            m_frameTime.visualDt = 0.0f;
+            m_frameTime.hitstopActive = true;
+            wasHitstop = true;
+            report.wasHitstop = true;
+            break;
+        }
     }
-    if (realtime && !suppressed && Published() && m_frameError.IsOk() && m_accumulatorTicks >= stepTicks) {
+    const double simEndSec = m_host.clock ? m_host.clock->NowMonotonicSeconds() : 0.0;
+    if (realtime && !suppressed && !wasHitstop && m_timeScale.TimeScale() > 0.0 && !m_timeScale.IsHitstopActive() &&
+        Published() && m_frameError.IsOk() && m_accumulatorTicks >= stepTicks) {
         const uint64_t remainderTicks = m_accumulatorTicks % stepTicks;
         const uint64_t substepDropTicks = m_accumulatorTicks - remainderTicks;
         AddDroppedTicks(substepDropTicks);
@@ -777,21 +1112,34 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         m_accumulatorTicks = remainderTicks;
     }
     m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
+    m_frameTime.timeScale = m_timeScale.TimeScale();
+    const float displayDelta = (realtime && wasHitstop) ? 0.0f : frameDelta;
+    double renderStartSec = 0.0;
+    double renderEndSec = 0.0;
     if (m_frameError.IsOk() && Published()) {
         m_currentStage = Stage::Update;
-        Invoke(Stage::Update, frameDelta);
+        Invoke(Stage::Update, displayDelta);
         if (!m_config.headless && m_frameError.IsOk() && Published()) {
+            renderStartSec = m_host.clock ? m_host.clock->NowMonotonicSeconds() : 0.0;
             m_currentStage = Stage::Extract;
-            Invoke(Stage::Extract, frameDelta);
+            Invoke(Stage::Extract, displayDelta);
             if (m_frameError.IsOk() && Published()) {
                 m_currentStage = Stage::Render;
-                Invoke(Stage::Render, frameDelta);
+                Invoke(Stage::Render, displayDelta);
             }
+            renderEndSec = m_host.clock ? m_host.clock->NowMonotonicSeconds() : 0.0;
         }
         if (m_frameError.IsOk() && Published()) {
             m_currentStage = Stage::Last;
-            Invoke(Stage::Last, frameDelta);
+            Invoke(Stage::Last, displayDelta);
         }
+    }
+    if (m_runtime) {
+        const double frameEndSec = m_host.clock ? m_host.clock->NowMonotonicSeconds() : 0.0;
+        const uint64_t simUs = ElapsedMicros(simStartSec, simEndSec);
+        const uint64_t renderUs = ElapsedMicros(renderStartSec, renderEndSec);
+        const uint64_t totalUs = ElapsedMicros(frameStartSec, frameEndSec);
+        m_runtime->frameTiming.Record(simUs, renderUs, totalUs, report.committedSteps, report.wasHitstop);
     }
     report.endTick = m_tick;
     report.endAccumulatorTicks = m_accumulatorTicks;

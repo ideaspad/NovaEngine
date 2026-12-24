@@ -3256,6 +3256,627 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
     return true;
 }
 
+// ============================================================================
+// Suite 7: HITSTOP_AND_FRAME_TIMING (Wave 11 C04)
+//   7A. KernelTimeScaleController standalone: bounds, fail-closed NaN/Inf/neg,
+//       ExtendMax / AccumulateClamped / Replace policies, safe capping, zero-alloc.
+//   7B. EngineApp slow-motion (0.5x, 0.25x, 0.0x) & fast-forward (2.0x, 4.0x).
+//   7C. EngineApp hitstop freeze, unscaled UI/camera-shake dt continuity,
+//       spike-free resume (exact, non-multiple, mid-frame trigger, pause interaction).
+//   7D. FrameTimingRing 120-frame exact percentiles, wraparound, order-invariance,
+//       live EngineApp recording, and strictly zero heap allocations.
+// ============================================================================
+bool RunSuiteHitstopAndFrameTiming(TrackedAllocator& alloc, uint64_t& outHash, uint32_t& outCases) {
+    Hasher h;
+    outCases = 0;
+
+    const double kNan = std::numeric_limits<double>::quiet_NaN();
+    const double kInf = std::numeric_limits<double>::infinity();
+    const double kNegInf = -std::numeric_limits<double>::infinity();
+
+    // 7A. KernelTimeScaleController standalone contracts & fail-closed validation
+    {
+        const uint64_t allocsBefore = alloc.TotalAllocs();
+        KernelTimeScaleController ctrl;
+        CHECK(ctrl.TimeScale() == 1.0 && !ctrl.IsHitstopActive() && ctrl.HitstopRemainingTicks() == 0 &&
+                  ctrl.HitstopRemainingSeconds() == 0.0 &&
+                  fabs(ctrl.MaxHitstopSeconds() - KernelTimeScaleController::kDefaultMaxHitstopSeconds) < 1e-12,
+              "7A default controller state");
+
+        // Valid timeScale boundaries [0.0, 4.0] including -0.0 normalization
+        CHECK(ctrl.SetTimeScale(0.0).IsOk() && ctrl.TimeScale() == 0.0, "7A SetTimeScale(0.0)");
+        CHECK(ctrl.SetTimeScale(-0.0).IsOk() && ctrl.TimeScale() == 0.0 && !signbit(ctrl.TimeScale()),
+              "7A SetTimeScale(-0.0) normalized to +0.0");
+        CHECK(ctrl.SetTimeScale(0.25).IsOk() && ctrl.TimeScale() == 0.25, "7A SetTimeScale(0.25)");
+        CHECK(ctrl.SetTimeScale(4.0).IsOk() && ctrl.TimeScale() == 4.0, "7A SetTimeScale(4.0)");
+        CHECK(ctrl.SetTimeScale(1.5).IsOk() && ctrl.TimeScale() == 1.5, "7A SetTimeScale(1.5)");
+
+        // Fail-closed timeScale rejections must preserve prior valid value (1.5)
+        CHECK(ctrl.SetTimeScale(kNan).Code() == ErrorCode::InvalidArgument && ctrl.TimeScale() == 1.5,
+              "7A reject NaN timeScale");
+        CHECK(ctrl.SetTimeScale(kInf).Code() == ErrorCode::InvalidArgument && ctrl.TimeScale() == 1.5,
+              "7A reject +Inf timeScale");
+        CHECK(ctrl.SetTimeScale(kNegInf).Code() == ErrorCode::InvalidArgument && ctrl.TimeScale() == 1.5,
+              "7A reject -Inf timeScale");
+        CHECK(ctrl.SetTimeScale(-0.0001).Code() == ErrorCode::InvalidArgument && ctrl.TimeScale() == 1.5,
+              "7A reject negative timeScale");
+        CHECK(ctrl.SetTimeScale(4.0001).Code() == ErrorCode::InvalidArgument && ctrl.TimeScale() == 1.5,
+              "7A reject >4.0 timeScale");
+
+        // Fail-closed SetMaxHitstopSeconds
+        CHECK(ctrl.SetMaxHitstopSeconds(kNan).Code() == ErrorCode::InvalidArgument, "7A reject NaN max hitstop");
+        CHECK(ctrl.SetMaxHitstopSeconds(kInf).Code() == ErrorCode::InvalidArgument, "7A reject +Inf max hitstop");
+        CHECK(ctrl.SetMaxHitstopSeconds(0.0).Code() == ErrorCode::InvalidArgument, "7A reject 0 max hitstop");
+        CHECK(ctrl.SetMaxHitstopSeconds(-1.0).Code() == ErrorCode::InvalidArgument, "7A reject neg max hitstop");
+        CHECK(ctrl.SetMaxHitstopSeconds(60.001).Code() == ErrorCode::InvalidArgument, "7A reject >60s max hitstop");
+        CHECK(ctrl.SetMaxHitstopSeconds(0.5).IsOk() && fabs(ctrl.MaxHitstopSeconds() - 0.5) < 1e-12,
+              "7A SetMaxHitstopSeconds(0.5)");
+
+        // Fail-closed TriggerHitstop
+        CHECK(ctrl.TriggerHitstop(kNan).Code() == ErrorCode::InvalidArgument && !ctrl.IsHitstopActive(),
+              "7A reject NaN hitstop");
+        CHECK(ctrl.TriggerHitstop(kInf).Code() == ErrorCode::InvalidArgument && !ctrl.IsHitstopActive(),
+              "7A reject +Inf hitstop");
+        CHECK(ctrl.TriggerHitstop(kNegInf).Code() == ErrorCode::InvalidArgument && !ctrl.IsHitstopActive(),
+              "7A reject -Inf hitstop");
+        CHECK(ctrl.TriggerHitstop(-0.01).Code() == ErrorCode::InvalidArgument && !ctrl.IsHitstopActive(),
+              "7A reject neg hitstop");
+        CHECK(ctrl.TriggerHitstop(0.1, static_cast<HitstopPolicy>(99)).Code() == ErrorCode::InvalidArgument &&
+                  !ctrl.IsHitstopActive(),
+              "7A reject invalid hitstop policy");
+
+        // ExtendMax policy
+        CHECK(ctrl.TriggerHitstop(0.10, HitstopPolicy::ExtendMax).IsOk() && ctrl.IsHitstopActive() &&
+                  fabs(ctrl.HitstopRemainingSeconds() - 0.10) < 1e-12,
+              "7A ExtendMax 0.10");
+        CHECK(ctrl.TriggerHitstop(0.05, HitstopPolicy::ExtendMax).IsOk() &&
+                  fabs(ctrl.HitstopRemainingSeconds() - 0.10) < 1e-12,
+              "7A ExtendMax ignores shorter 0.05");
+        CHECK(ctrl.TriggerHitstop(0.20, HitstopPolicy::ExtendMax).IsOk() &&
+                  fabs(ctrl.HitstopRemainingSeconds() - 0.20) < 1e-12,
+              "7A ExtendMax extends to 0.20");
+
+        // AccumulateClamped policy (with safe cap at 0.50s and huge finite input 1e300)
+        CHECK(ctrl.TriggerHitstop(0.15, HitstopPolicy::AccumulateClamped).IsOk() &&
+                  fabs(ctrl.HitstopRemainingSeconds() - 0.35) < 1e-12,
+              "7A AccumulateClamped 0.20 + 0.15 = 0.35");
+        CHECK(ctrl.TriggerHitstop(1e300, HitstopPolicy::AccumulateClamped).IsOk() &&
+                  fabs(ctrl.HitstopRemainingSeconds() - 0.50) < 1e-12,
+              "7A AccumulateClamped safely capped at maxHitstopSeconds without overflow");
+
+        // Reducing max hitstop clamps active remaining time
+        CHECK(ctrl.SetMaxHitstopSeconds(0.25).IsOk() && fabs(ctrl.HitstopRemainingSeconds() - 0.25) < 1e-12,
+              "7A SetMaxHitstopSeconds clamps active hitstop");
+
+        // Replace policy (including 0.0 clear)
+        CHECK(ctrl.TriggerHitstop(0.08, HitstopPolicy::Replace).IsOk() &&
+                  fabs(ctrl.HitstopRemainingSeconds() - 0.08) < 1e-12,
+              "7A Replace shortens to 0.08");
+        CHECK(ctrl.TriggerHitstop(0.0, HitstopPolicy::Replace).IsOk() && !ctrl.IsHitstopActive() &&
+                  ctrl.HitstopRemainingTicks() == 0,
+              "7A Replace(0.0) clears active hitstop");
+
+        // Fail-closed Advance must reject bad deltas without altering state
+        CHECK(ctrl.TriggerHitstop(0.10, HitstopPolicy::Replace).IsOk(), "7A arm 0.10 hitstop");
+        const uint64_t remBefore = ctrl.HitstopRemainingTicks();
+        CHECK(ctrl.Advance(kNan).Code() == ErrorCode::InvalidArgument && ctrl.HitstopRemainingTicks() == remBefore,
+              "7A Advance rejects NaN fail-closed");
+        CHECK(ctrl.Advance(kInf).Code() == ErrorCode::InvalidArgument && ctrl.HitstopRemainingTicks() == remBefore,
+              "7A Advance rejects +Inf fail-closed");
+        CHECK(ctrl.Advance(kNegInf).Code() == ErrorCode::InvalidArgument && ctrl.HitstopRemainingTicks() == remBefore,
+              "7A Advance rejects -Inf fail-closed");
+        CHECK(ctrl.Advance(-0.01).Code() == ErrorCode::InvalidArgument && ctrl.HitstopRemainingTicks() == remBefore,
+              "7A Advance rejects negative fail-closed");
+        CHECK(ctrl.Advance(100000.0).Code() == ErrorCode::Overflow && ctrl.HitstopRemainingTicks() == remBefore,
+              "7A Advance rejects >86400s overflow fail-closed");
+
+        // Advance through hitstop and verify exact boundary & spike-free next step
+        const Result<TimeScaleStep> s1 = ctrl.Advance(0.06);
+        CHECK(s1.IsOk() && s1.Value().wasHitstop && !s1.Value().hitstopJustEnded && s1.Value().scaledTicks == 0 &&
+                  s1.Value().scaledDt == 0.0 && fabs(s1.Value().unscaledDt - 0.06) < 1e-12 &&
+                  s1.Value().effectiveTimeScale == 0.0 && fabs(ctrl.HitstopRemainingSeconds() - 0.04) < 1e-12,
+              "7A Advance mid-hitstop freezes scaledDt while preserving unscaledDt");
+        const Result<TimeScaleStep> s2 = ctrl.Advance(0.06);
+        CHECK(s2.IsOk() && s2.Value().wasHitstop && s2.Value().hitstopJustEnded && s2.Value().scaledTicks == 0 &&
+                  s2.Value().scaledDt == 0.0 && fabs(s2.Value().unscaledDt - 0.06) < 1e-12 &&
+                  !ctrl.IsHitstopActive() && ctrl.HitstopRemainingTicks() == 0,
+              "7A Advance hitstop expiry frame keeps scaledDt=0 (no partial-frame spike)");
+        const Result<TimeScaleStep> s3 = ctrl.Advance(0.02);
+        CHECK(s3.IsOk() && !s3.Value().wasHitstop && !s3.Value().hitstopJustEnded &&
+                  fabs(s3.Value().scaledDt - 0.03) < 1e-12 && fabs(s3.Value().unscaledDt - 0.02) < 1e-12 &&
+                  s3.Value().effectiveTimeScale == 1.5,
+              "7A Advance post-hitstop resumes cleanly at configured timeScale=1.5");
+
+        ctrl.ClearHitstop();
+        ctrl.Reset();
+        CHECK(ctrl.TimeScale() == 1.0 && !ctrl.IsHitstopActive() && ctrl.HitstopTriggerCount() == 0,
+              "7A Reset restores defaults");
+        CHECK(alloc.TotalAllocs() == allocsBefore, "7A standalone controller performs 0 heap allocations");
+        h.MixU64(0x7A01u);
+        ++outCases;
+    }
+
+    // 7B & 7C. EngineApp time-scale slow-mo/fast-forward, hitstop freeze, UI continuity, spike-free resume
+    {
+        struct FeelHarnessState {
+            EngineApp* app = nullptr;
+            pal::HeadlessHost* host = nullptr;
+            uint32_t fixedCalls = 0;
+            uint32_t updateCalls = 0;
+            uint32_t renderCalls = 0;
+            float lastUpdateDt = -1.0f;
+            float lastRenderDt = -1.0f;
+            double accumulatedUiUnscaledDt = 0.0;
+            double accumulatedVisualDt = 0.0;
+            bool triggerHitstopOnNextFixed = false;
+            double midFrameHitstopSec = 0.0;
+            double simWorkSec = 0.0;
+            double renderWorkSec = 0.0;
+        };
+
+        class FeelHarnessPlugin final : public IPlugin {
+        public:
+            explicit FeelHarnessPlugin(FeelHarnessState& state) noexcept : m_state(state) {}
+            StringView Name() const override { return "FeelHarness"; }
+            Result<void> Build(PluginContext& ctx) override {
+                Result<void> r = ctx.RegisterStageSystem(
+                    Stage::FixedUpdate, "FeelFixed",
+                    {[](void* p, float) {
+                         auto* s = static_cast<FeelHarnessState*>(p);
+                         ++s->fixedCalls;
+                         if (s->host && s->simWorkSec > 0.0) {
+                             s->host->now += s->simWorkSec;
+                         }
+                         if (s->triggerHitstopOnNextFixed) {
+                             s->triggerHitstopOnNextFixed = false;
+                             (void)s->app->TriggerHitstop(s->midFrameHitstopSec, HitstopPolicy::Replace);
+                         }
+                     },
+                     &m_state});
+                if (!r) {
+                    return r;
+                }
+                r = ctx.RegisterStageSystem(
+                    Stage::Update, "FeelUpdate",
+                    {[](void* p, float dt) {
+                         auto* s = static_cast<FeelHarnessState*>(p);
+                         ++s->updateCalls;
+                         s->lastUpdateDt = dt;
+                         const FrameTimeView ft = s->app->CurrentFrameTime();
+                         s->accumulatedUiUnscaledDt += static_cast<double>(ft.uiUnscaledDt);
+                         s->accumulatedVisualDt += static_cast<double>(ft.visualDt);
+                     },
+                     &m_state});
+                if (!r) {
+                    return r;
+                }
+                return ctx.RegisterStageSystem(
+                    Stage::Render, "FeelRender",
+                    {[](void* p, float dt) {
+                         auto* s = static_cast<FeelHarnessState*>(p);
+                         ++s->renderCalls;
+                         s->lastRenderDt = dt;
+                         if (s->host && s->renderWorkSec > 0.0) {
+                             s->host->now += s->renderWorkSec;
+                         }
+                     },
+                     &m_state});
+            }
+
+        private:
+            FeelHarnessState& m_state;
+        };
+
+        pal::HeadlessHost host;
+        pal::PlatformHostServices hs = host.Services();
+        hs.memory = &alloc;
+        EngineConfig cfg{};
+        cfg.fixedDeltaSeconds = 0.010; // 10ms fixed step
+        cfg.maxFrameDelta = 0.250;
+        cfg.maxSubSteps = 4;
+        cfg.headless = false;
+
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+        FeelHarnessState state{app.Get(), &host};
+        CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "7BC setup");
+        CHECK(app->AddPlugin(OwnPlugin<FeelHarnessPlugin>(alloc, state)).IsOk(), "7BC plugin");
+        CHECK(app->Initialize().IsOk(), "7BC Initialize");
+
+        const uint64_t allocsAfterInit = alloc.TotalAllocs();
+
+        // 7B-1: Slow-motion timeScale = 0.5 -> 10 frames of 10ms produce exactly 5 fixed steps
+        CHECK(app->SetTimeScale(0.5).IsOk() && app->TimeScale() == 0.5, "7B SetTimeScale(0.5)");
+        for (unsigned f = 0; f < 10; ++f) {
+            CHECK(app->Tick(0.010).IsOk(), "7B slow-mo 0.5x Tick");
+            const FrameReport& rep = app->LastFrameReport();
+            const FrameTimeView ft = app->CurrentFrameTime();
+            const uint32_t expectedSteps = (f % 2u == 1u) ? 1u : 0u;
+            const float expectedAlpha = (f % 2u == 1u) ? 0.0f : 0.5f;
+            CHECK(rep.committedSteps == expectedSteps && !rep.wasHitstop && rep.appliedTimeScale == 0.5,
+                  "7B slow-mo 0.5x step cadence");
+            CHECK(fabs(ft.visualDt - 0.005f) < 1e-6f && fabs(ft.uiUnscaledDt - 0.010f) < 1e-6f &&
+                      fabs(ft.interpolationAlpha - expectedAlpha) < 1e-5f && ft.timeScale == 0.5 && !ft.hitstopActive,
+                  "7B slow-mo 0.5x FrameTimeView domains");
+        }
+        CHECK(app->CurrentTick() == 5 && state.fixedCalls == 5 && app->PendingBacklogTicks() == 0 &&
+                  app->DroppedBacklogSeconds() == 0.0,
+              "7B slow-mo 0.5x exact total ticks");
+
+        // 7B-2: Slow-motion timeScale = 0.25 -> 4 frames of 10ms produce exactly 1 fixed step
+        CHECK(app->SetTimeScale(0.25).IsOk(), "7B SetTimeScale(0.25)");
+        for (unsigned f = 0; f < 4; ++f) {
+            CHECK(app->Tick(0.010).IsOk(), "7B slow-mo 0.25x Tick");
+            CHECK(app->LastFrameReport().committedSteps == (f == 3u ? 1u : 0u), "7B slow-mo 0.25x cadence");
+        }
+        CHECK(app->CurrentTick() == 6 && app->PendingBacklogTicks() == 0, "7B slow-mo 0.25x exact tick");
+
+        // 7B-3: timeScale = 0.0 freezes gameplay steps while uiUnscaledDt continues flowing
+        CHECK(app->SetTimeScale(0.0).IsOk(), "7B SetTimeScale(0.0)");
+        state.accumulatedUiUnscaledDt = 0.0;
+        for (unsigned f = 0; f < 5; ++f) {
+            CHECK(app->Tick(0.016).IsOk(), "7B timeScale=0 Tick");
+            const FrameTimeView ft = app->CurrentFrameTime();
+            CHECK(app->LastFrameReport().committedSteps == 0 && ft.visualDt == 0.0f &&
+                      fabs(ft.uiUnscaledDt - 0.016f) < 1e-6f && state.lastUpdateDt == 0.0f,
+                  "7B timeScale=0 freezes gameplay while keeping uiUnscaledDt flowing");
+        }
+        CHECK(app->CurrentTick() == 6 && fabs(state.accumulatedUiUnscaledDt - 0.080) < 1e-5,
+              "7B timeScale=0 total ticks unchanged and UI dt accumulated");
+
+        // 7B-4: Fast-forward timeScale = 2.0 and 4.0
+        CHECK(app->SetTimeScale(2.0).IsOk(), "7B SetTimeScale(2.0)");
+        for (unsigned f = 0; f < 3; ++f) {
+            CHECK(app->Tick(0.010).IsOk(), "7B fast-forward 2.0x Tick");
+            const FrameTimeView ft = app->CurrentFrameTime();
+            CHECK(app->LastFrameReport().committedSteps == 2 && fabs(ft.visualDt - 0.020f) < 1e-6f &&
+                      fabs(ft.uiUnscaledDt - 0.010f) < 1e-6f,
+                  "7B fast-forward 2.0x steps & FrameTimeView");
+        }
+        CHECK(app->CurrentTick() == 12, "7B fast-forward 2.0x total=12");
+
+        CHECK(app->SetTimeScale(4.0).IsOk(), "7B SetTimeScale(4.0)");
+        for (unsigned f = 0; f < 2; ++f) {
+            CHECK(app->Tick(0.010).IsOk(), "7B fast-forward 4.0x Tick");
+            const FrameTimeView ft = app->CurrentFrameTime();
+            CHECK(app->LastFrameReport().committedSteps == 4 && fabs(ft.visualDt - 0.040f) < 1e-6f &&
+                      fabs(ft.uiUnscaledDt - 0.010f) < 1e-6f,
+                  "7B fast-forward 4.0x steps & FrameTimeView");
+        }
+        CHECK(app->CurrentTick() == 20, "7B fast-forward 4.0x total=20");
+
+        // Fail-closed EngineApp::SetTimeScale & TriggerHitstop rejection
+        CHECK(app->SetTimeScale(kNan).Code() == ErrorCode::InvalidArgument && app->TimeScale() == 4.0,
+              "7B EngineApp reject NaN timeScale");
+        CHECK(app->SetTimeScale(kInf).Code() == ErrorCode::InvalidArgument && app->TimeScale() == 4.0,
+              "7B EngineApp reject Inf timeScale");
+        CHECK(app->SetTimeScale(-0.5).Code() == ErrorCode::InvalidArgument && app->TimeScale() == 4.0,
+              "7B EngineApp reject negative timeScale");
+        CHECK(app->SetTimeScale(4.5).Code() == ErrorCode::InvalidArgument && app->TimeScale() == 4.0,
+              "7B EngineApp reject >4.0 timeScale");
+        CHECK(app->TriggerHitstop(kNan).Code() == ErrorCode::InvalidArgument && !app->IsHitstopActive(),
+              "7B EngineApp reject NaN hitstop");
+        CHECK(app->TriggerHitstop(kInf).Code() == ErrorCode::InvalidArgument && !app->IsHitstopActive(),
+              "7B EngineApp reject Inf hitstop");
+        CHECK(app->TriggerHitstop(-0.1).Code() == ErrorCode::InvalidArgument && !app->IsHitstopActive(),
+              "7B EngineApp reject negative hitstop");
+
+        // 7C-1: Hitstop freeze with pre-existing fractional remainder, UI dt continuity, and spike-free resume
+        CHECK(app->SetTimeScale(1.0).IsOk(), "7C restore timeScale=1.0");
+        CHECK(app->Tick(0.005).IsOk() && app->CurrentTick() == 20 &&
+                  fabs(app->CurrentFrameTime().interpolationAlpha - 0.5f) < 1e-5f,
+              "7C seed 5ms fractional accumulator (alpha=0.5)");
+        const uint64_t preHitstopBacklog = app->PendingBacklogTicks();
+
+        CHECK(app->TriggerHitstop(0.050, HitstopPolicy::ExtendMax).IsOk() && app->IsHitstopActive(),
+              "7C TriggerHitstop(50ms)");
+        state.accumulatedUiUnscaledDt = 0.0;
+        state.accumulatedVisualDt = 0.0;
+        // Drain 50ms hitstop with 3 non-multiple frames of 20ms (60ms total unscaled)
+        for (unsigned f = 0; f < 3; ++f) {
+            CHECK(app->Tick(0.020).IsOk(), "7C hitstop freeze Tick(20ms)");
+            const FrameReport& rep = app->LastFrameReport();
+            const FrameTimeView ft = app->CurrentFrameTime();
+            CHECK(rep.committedSteps == 0 && rep.wasHitstop && rep.appliedTimeScale == 0.0,
+                  "7C hitstop frame executes 0 steps");
+            CHECK(ft.visualDt == 0.0f && state.lastUpdateDt == 0.0f && state.lastRenderDt == 0.0f &&
+                      fabs(ft.uiUnscaledDt - 0.020f) < 1e-6f && ft.hitstopActive &&
+                      fabs(ft.interpolationAlpha - 0.5f) < 1e-5f,
+                  "7C hitstop freezes visualDt & alpha while uiUnscaledDt flows cleanly");
+            CHECK(app->PendingBacklogTicks() == preHitstopBacklog && app->DroppedBacklogSeconds() == 0.0,
+                  "7C hitstop does not inflate or drop accumulator");
+        }
+        CHECK(!app->IsHitstopActive() && app->CurrentTick() == 20 &&
+                  fabs(state.accumulatedUiUnscaledDt - 0.060) < 1e-5 && state.accumulatedVisualDt == 0.0,
+              "7C hitstop expired after 60ms unscaled UI time with 0 gameplay steps");
+
+        // Resume frame: 5ms preserved remainder + 10ms new dt = 15ms -> EXACTLY 1 step (no catch-up spike!)
+        CHECK(app->Tick(0.010).IsOk(), "7C post-hitstop resume Tick(10ms)");
+        CHECK(app->LastFrameReport().committedSteps == 1 && !app->LastFrameReport().wasHitstop &&
+                  app->CurrentTick() == 21 && app->PendingBacklogTicks() == preHitstopBacklog &&
+                  fabs(app->CurrentFrameTime().visualDt - 0.010f) < 1e-6f &&
+                  fabs(app->CurrentFrameTime().uiUnscaledDt - 0.010f) < 1e-6f &&
+                  !app->CurrentFrameTime().hitstopActive,
+              "7C spike-free resume: 1 step executed, no burst");
+
+        // Clear remaining 5ms fractional remainder cleanly
+        CHECK(app->Tick(0.005).IsOk() && app->CurrentTick() == 22 && app->PendingBacklogTicks() == 0,
+              "7C drain 5ms remainder");
+
+        // 7C-2: Mid-frame hitstop triggered inside FixedUpdate during a 3-step (30ms) frame
+        state.triggerHitstopOnNextFixed = true;
+        state.midFrameHitstopSec = 0.040;
+        CHECK(app->Tick(0.030).IsOk(), "7C mid-frame hitstop Tick(30ms)");
+        CHECK(app->LastFrameReport().committedSteps == 1 && app->LastFrameReport().wasHitstop &&
+                  app->CurrentTick() == 23 && app->PendingBacklogTicks() == 0 && app->IsHitstopActive() &&
+                  state.lastUpdateDt == 0.0f && fabs(app->CurrentFrameTime().uiUnscaledDt - 0.030f) < 1e-6f,
+              "7C mid-frame hitstop stops remaining substeps, clears burst backlog, preserves uiUnscaledDt");
+        for (unsigned f = 0; f < 4; ++f) {
+            CHECK(app->Tick(0.010).IsOk() && app->LastFrameReport().committedSteps == 0 &&
+                      app->LastFrameReport().wasHitstop,
+                  "7C mid-frame hitstop 4x10ms frozen");
+        }
+        CHECK(!app->IsHitstopActive() && app->CurrentTick() == 23, "7C mid-frame hitstop ended");
+        CHECK(app->Tick(0.010).IsOk() && app->LastFrameReport().committedSteps == 1 &&
+                  !app->LastFrameReport().wasHitstop && app->CurrentTick() == 24,
+              "7C mid-frame hitstop resumes with exactly 1 step (0 burst)");
+
+        // 7C-3: Host Pause preserves hitstop timer while uiUnscaledDt still flows
+        CHECK(app->TriggerHitstop(0.030, HitstopPolicy::Replace).IsOk(), "7C arm 30ms hitstop before pause");
+        host.NotifyPause(true);
+        for (unsigned f = 0; f < 5; ++f) {
+            CHECK(app->Tick(0.010).IsOk() && app->LastFrameReport().suppressed &&
+                      app->LastFrameReport().committedSteps == 0 &&
+                      fabs(app->CurrentFrameTime().uiUnscaledDt - 0.010f) < 1e-6f,
+                  "7C paused frame suppressed with uiUnscaledDt flowing");
+        }
+        CHECK(fabs(app->HitstopRemainingSeconds() - 0.030) < 1e-12, "7C host pause did not drain hitstop timer");
+        host.NotifyPause(false);
+        // First realtime frame after unpause resets baseline (suppressed)
+        CHECK(app->Tick(0.010).IsOk() && app->LastFrameReport().suppressed &&
+                  fabs(app->HitstopRemainingSeconds() - 0.030) < 1e-12,
+              "7C resume baseline frame does not drain hitstop");
+        for (unsigned f = 0; f < 3; ++f) {
+            CHECK(app->Tick(0.010).IsOk() && app->LastFrameReport().wasHitstop &&
+                      app->LastFrameReport().committedSteps == 0,
+                  "7C post-unpause hitstop drains cleanly");
+        }
+        CHECK(!app->IsHitstopActive(), "7C hitstop drained after unpause");
+
+        CHECK(alloc.TotalAllocs() == allocsAfterInit, "7BC all time-scale & hitstop frames performed 0 heap allocs");
+
+        // Re-Initialize must reset timeScale to 1.0 and clear any active hitstop
+        CHECK(app->SetTimeScale(2.5).IsOk() && app->TriggerHitstop(1.0).IsOk(), "7C dirty state before re-init");
+        app->Shutdown();
+        CHECK(app->Stopped(), "7C Shutdown");
+        CHECK(app->Initialize().IsOk(), "7C re-Initialize");
+        CHECK(app->TimeScale() == 1.0 && !app->IsHitstopActive() && app->HitstopRemainingTicks() == 0 &&
+                  app->FrameTiming() != nullptr && app->FrameTiming()->IsEmpty(),
+              "7C re-Initialize resets timeScale, hitstop, and frameTiming cleanly");
+        app->Shutdown();
+        CHECK(app->Stopped(), "7BC final Shutdown");
+
+        h.MixU64(app->CurrentTick());
+        ++outCases;
+    }
+
+    // 7D. FrameTimingRing: 120-frame percentiles, wraparound, determinism, live EngineApp recording, 0 heap allocs
+    {
+        const uint64_t allocsBefore = alloc.TotalAllocs();
+
+        // 7D-1: Empty & single-sample edge cases
+        FrameTimingRing ring;
+        CHECK(ring.Capacity() == 120u && ring.Count() == 0u && ring.IsEmpty() && !ring.IsFull() &&
+                  ring.TotalRecorded() == 0u && ring.HitstopFrameCount() == 0u && ring.SampleAt(0) == nullptr &&
+                  ring.Latest() == nullptr,
+              "7D empty ring state");
+        const FrameTimingSummary emptySum = ring.ComputeSummary();
+        CHECK(emptySum.sampleCount == 0u && emptySum.p50Us == 0u && emptySum.p95Us == 0u && emptySum.p99Us == 0u &&
+                  emptySum.maxUs == 0u && emptySum.meanUs == 0.0,
+              "7D empty summary all zeros");
+
+        ring.Record(100u, 200u, 350u, 1u, false);
+        CHECK(ring.Count() == 1u && !ring.IsEmpty() && !ring.IsFull() && ring.TotalRecorded() == 1u &&
+                  ring.SampleAt(0) != nullptr && ring.Latest() == ring.SampleAt(0) &&
+                  ring.SampleAt(0)->simUs == 100u && ring.SampleAt(0)->renderUs == 200u &&
+                  ring.SampleAt(0)->totalUs == 350u && ring.SampleAt(0)->fixedStepsExecuted == 1u &&
+                  !ring.SampleAt(0)->wasHitstop && ring.SampleAt(1) == nullptr,
+              "7D single sample recorded accurately");
+        const FrameTimingSummary singleSum = ring.ComputeSummary();
+        CHECK(singleSum.sampleCount == 1u && singleSum.p50Us == 350u && singleSum.p95Us == 350u &&
+                  singleSum.p99Us == 350u && singleSum.maxUs == 350u && singleSum.meanUs == 350.0,
+              "7D single sample summary exact");
+
+        // 7D-2: Exact 120-sample scrambled distribution: k * 100 us for k = 1..120
+        // gcd(37, 120) == 1 so (i * 37) % 120 visits every index 0..119 exactly once in scrambled order.
+        ring.Reset();
+        FrameTimingRing reverseRing;
+        for (uint32_t i = 0; i < 120u; ++i) {
+            const uint32_t k = ((i * 37u) % 120u) + 1u;
+            const uint64_t totalUs = static_cast<uint64_t>(k) * 100u;
+            const uint64_t simUs = static_cast<uint64_t>(k) * 40u;
+            const uint64_t renderUs = static_cast<uint64_t>(k) * 50u;
+            ring.Record(simUs, renderUs, totalUs, k % 4u, (k % 10u) == 0u);
+
+            const uint32_t kr = 120u - i;
+            reverseRing.Record(static_cast<uint64_t>(kr) * 40u, static_cast<uint64_t>(kr) * 50u,
+                               static_cast<uint64_t>(kr) * 100u, kr % 4u, (kr % 10u) == 0u);
+        }
+        CHECK(ring.IsFull() && ring.Count() == 120u && ring.TotalRecorded() == 120u && ring.HitstopFrameCount() == 12u,
+              "7D 120-frame full ring metadata");
+
+        const FrameTimingSummary sTotal = ring.ComputeSummary(FrameTimingMetric::Total);
+        CHECK(sTotal.sampleCount == 120u && sTotal.p50Us == 6000u && sTotal.p95Us == 11400u &&
+                  sTotal.p99Us == 11900u && sTotal.maxUs == 12000u && fabs(sTotal.meanUs - 6050.0) < 1e-9,
+              "7D exact 120-frame Total percentiles (p50=6000, p95=11400, p99=11900, max=12000, mean=6050)");
+
+        const FrameTimingSummary sSim = ring.ComputeSummary(FrameTimingMetric::Sim);
+        CHECK(sSim.sampleCount == 120u && sSim.p50Us == 2400u && sSim.p95Us == 4560u && sSim.p99Us == 4760u &&
+                  sSim.maxUs == 4800u && fabs(sSim.meanUs - 2420.0) < 1e-9,
+              "7D exact 120-frame Sim percentiles");
+
+        const FrameTimingSummary sRender = ring.ComputeSummary(FrameTimingMetric::Render);
+        CHECK(sRender.sampleCount == 120u && sRender.p50Us == 3000u && sRender.p95Us == 5700u &&
+                  sRender.p99Us == 5950u && sRender.maxUs == 6000u && fabs(sRender.meanUs - 3025.0) < 1e-9,
+              "7D exact 120-frame Render percentiles");
+
+        // Order invariance: scrambled ring and reverse ring produce bit-identical summary
+        const FrameTimingSummary revSum = reverseRing.ComputeSummary();
+        CHECK(revSum.p50Us == sTotal.p50Us && revSum.p95Us == sTotal.p95Us && revSum.p99Us == sTotal.p99Us &&
+                  revSum.maxUs == sTotal.maxUs && revSum.meanUs == sTotal.meanUs &&
+                  revSum.sampleCount == sTotal.sampleCount,
+              "7D insertion-order-invariant bit-exact summary");
+
+        // 7D-3: Full wraparound evicts all 120 old high spikes cleanly
+        FrameTimingRing wrapRing;
+        for (uint32_t i = 0; i < 120u; ++i) {
+            wrapRing.Record(50000u + i, 50000u + i, 100000u + i * 1000u, 2u, true);
+        }
+        CHECK(wrapRing.HitstopFrameCount() == 120u && wrapRing.ComputeSummary().maxUs == 219000u,
+              "7D pre-wraparound high spikes present");
+        for (uint32_t i = 1; i <= 120u; ++i) {
+            wrapRing.Record(i * 4u, i * 5u, i * 10u, 1u, false);
+        }
+        CHECK(wrapRing.Count() == 120u && wrapRing.TotalRecorded() == 240u && wrapRing.HitstopFrameCount() == 0u,
+              "7D full wraparound evicted all old hitstop spikes");
+        CHECK(wrapRing.SampleAt(0)->totalUs == 10u && wrapRing.SampleAt(119)->totalUs == 1200u &&
+                  wrapRing.Latest()->totalUs == 1200u && wrapRing.SampleAt(120) == nullptr,
+              "7D full wraparound chronological indexing exact");
+        const FrameTimingSummary wrapSum = wrapRing.ComputeSummary();
+        CHECK(wrapSum.sampleCount == 120u && wrapSum.p50Us == 600u && wrapSum.p95Us == 1140u &&
+                  wrapSum.p99Us == 1190u && wrapSum.maxUs == 1200u && fabs(wrapSum.meanUs - 605.0) < 1e-9,
+              "7D full wraparound exact percentiles");
+
+        // Partial wraparound: push 37 more frames (values 1210..1570 in steps of 10)
+        // Retained set becomes {380, 390, ..., 1570} (120 values = (37 + k) * 10 for k=1..120)
+        for (uint32_t i = 121u; i <= 157u; ++i) {
+            wrapRing.Record(i * 4u, i * 5u, i * 10u, 1u, (i % 2u) == 0u);
+        }
+        CHECK(wrapRing.Count() == 120u && wrapRing.TotalRecorded() == 277u &&
+                  wrapRing.SampleAt(0)->totalUs == 380u && wrapRing.SampleAt(119)->totalUs == 1570u &&
+                  wrapRing.Latest()->totalUs == 1570u,
+              "7D partial wraparound chronological endpoints exact");
+        const FrameTimingSummary partSum = wrapRing.ComputeSummary();
+        CHECK(partSum.sampleCount == 120u && partSum.p50Us == 970u && partSum.p95Us == 1510u &&
+                  partSum.p99Us == 1560u && partSum.maxUs == 1570u && fabs(partSum.meanUs - 975.0) < 1e-9,
+              "7D partial wraparound exact percentiles");
+
+        CHECK(alloc.TotalAllocs() == allocsBefore, "7D standalone FrameTimingRing performs 0 heap allocations");
+
+        // 7D-4: Live EngineApp automatic recording over 150 frames (with deterministic clock + hitstop) and 0 allocs
+        struct TimingPluginState {
+            pal::HeadlessHost* host = nullptr;
+            double simStepSec = 0.0;
+            double renderSec = 0.0;
+        };
+        class TimingPlugin final : public IPlugin {
+        public:
+            explicit TimingPlugin(TimingPluginState& s) noexcept : m_s(s) {}
+            StringView Name() const override { return "TimingProbe"; }
+            Result<void> Build(PluginContext& ctx) override {
+                Result<void> r = ctx.RegisterStageSystem(
+                    Stage::FixedUpdate, "SimWork",
+                    {[](void* p, float) {
+                         auto* s = static_cast<TimingPluginState*>(p);
+                         s->host->now += s->simStepSec;
+                     },
+                     &m_s});
+                if (!r) {
+                    return r;
+                }
+                return ctx.RegisterStageSystem(
+                    Stage::Render, "RenderWork",
+                    {[](void* p, float) {
+                         auto* s = static_cast<TimingPluginState*>(p);
+                         s->host->now += s->renderSec;
+                     },
+                     &m_s});
+            }
+
+        private:
+            TimingPluginState& m_s;
+        };
+
+        pal::HeadlessHost tHost;
+        pal::PlatformHostServices tHs = tHost.Services();
+        tHs.memory = &alloc;
+        EngineConfig tCfg{};
+        tCfg.fixedDeltaSeconds = 0.010;
+        tCfg.maxFrameDelta = 0.250;
+        tCfg.maxSubSteps = 4;
+        tCfg.headless = false;
+
+        Unique<EngineApp> tApp = MakeUnique<EngineApp>(alloc.Context(), tCfg);
+        TimingPluginState ts{&tHost, 0.0, 0.0};
+        CHECK(static_cast<bool>(tApp) && tApp->Inject(tHs).IsOk(), "7D live setup");
+        CHECK(tApp->AddPlugin(OwnPlugin<TimingPlugin>(alloc, ts)).IsOk(), "7D live plugin");
+        CHECK(tApp->Initialize().IsOk(), "7D live Initialize");
+
+        const uint64_t liveAllocsAfterInit = alloc.TotalAllocs();
+        // Push 30 warmup frames (evicted by the next 120 frames)
+        for (uint32_t f = 0; f < 30u; ++f) {
+            ts.simStepSec = 0.020; // 20000 us
+            ts.renderSec = 0.010;  // 10000 us
+            CHECK(tApp->Tick(0.010).IsOk(), "7D warmup Tick");
+        }
+        // Trigger 10ms x 10 = 100ms hitstop for the first 10 frames of the retained 120-frame window
+        CHECK(tApp->TriggerHitstop(0.100, HitstopPolicy::Replace).IsOk(), "7D arm 100ms hitstop");
+        for (uint32_t k = 1u; k <= 120u; ++k) {
+            // During first 10 frames (hitstop), FixedUpdate does not run (simUs == 0), Render runs (k * 100 us).
+            // During frames 11..120, FixedUpdate runs once (k * 50 us) and Render runs (k * 50 us) -> total k * 100 us.
+            if (k <= 10u) {
+                ts.simStepSec = 0.005; // won't run during hitstop!
+                ts.renderSec = static_cast<double>(k) * 0.000100;
+            } else {
+                ts.simStepSec = static_cast<double>(k) * 0.000050;
+                ts.renderSec = static_cast<double>(k) * 0.000050;
+            }
+            CHECK(tApp->Tick(0.010).IsOk(), "7D retained window Tick");
+        }
+
+        const FrameTimingRing* liveRing = tApp->FrameTiming();
+        CHECK(liveRing != nullptr && liveRing->Count() == 120u && liveRing->TotalRecorded() == 150u &&
+                  liveRing->HitstopFrameCount() == 10u,
+              "7D live ring count=120 total=150 hitstop=10");
+        // Verify first 10 retained samples recorded wasHitstop=true, fixedStepsExecuted=0, simUs=0
+        for (size_t i = 0; i < 10u; ++i) {
+            const FrameTimingSample* smp = liveRing->SampleAt(i);
+            CHECK(smp != nullptr && smp->wasHitstop && smp->fixedStepsExecuted == 0u && smp->simUs == 0u &&
+                      smp->renderUs == (i + 1u) * 100u && smp->totalUs == (i + 1u) * 100u,
+                  "7D live hitstop sample fields exact");
+        }
+        // Verify frames 10..119 recorded wasHitstop=false, fixedStepsExecuted=1, simUs=renderUs=(i+1)*50, totalUs=(i+1)*100
+        for (size_t i = 10u; i < 120u; ++i) {
+            const FrameTimingSample* smp = liveRing->SampleAt(i);
+            const uint64_t k = static_cast<uint64_t>(i + 1u);
+            CHECK(smp != nullptr && !smp->wasHitstop && smp->fixedStepsExecuted == 1u && smp->simUs == k * 50u &&
+                      smp->renderUs == k * 50u && smp->totalUs == k * 100u,
+                  "7D live normal sample fields exact");
+        }
+        const FrameTimingSummary liveSum = tApp->FrameTimingStats(FrameTimingMetric::Total);
+        CHECK(liveSum.sampleCount == 120u && liveSum.p50Us == 6000u && liveSum.p95Us == 11400u &&
+                  liveSum.p99Us == 11900u && liveSum.maxUs == 12000u && fabs(liveSum.meanUs - 6050.0) < 1e-9,
+              "7D live EngineApp FrameTimingStats exact");
+        CHECK(alloc.TotalAllocs() == liveAllocsAfterInit,
+              "7D 150 live EngineApp frames + summary computation performed 0 heap allocations");
+
+        tApp->ResetFrameTiming();
+        CHECK(tApp->FrameTiming()->IsEmpty() && tApp->FrameTimingStats().sampleCount == 0u,
+              "7D ResetFrameTiming clears ring");
+        tApp->Shutdown();
+        CHECK(tApp->Stopped() && tApp->FrameTiming() == nullptr && tApp->FrameTimingStats().sampleCount == 0u,
+              "7D post-Shutdown FrameTiming null & empty summary");
+
+        h.MixU64(liveSum.p50Us);
+        h.MixU64(liveSum.p95Us);
+        h.MixU64(liveSum.p99Us);
+        h.MixU64(liveSum.maxUs);
+        ++outCases;
+    }
+
+    outHash = h.value;
+    return true;
+}
+
 } // namespace
 } // namespace nova::harden_kernel
 
@@ -3290,6 +3911,8 @@ int main() {
     uint64_t peakWin2 = 0;
     uint64_t fixedStepHash = 0;
     uint32_t fixedStepCases = 0;
+    uint64_t hitstopTimingHash = 0;
+    uint32_t hitstopTimingCases = 0;
 
     {
         StringInternTable internTable(alloc.Context());
@@ -3316,6 +3939,9 @@ int main() {
             return 1;
         }
         if (!RunSuiteFixedStepAccounting(alloc, fixedStepHash, fixedStepCases)) {
+            return 1;
+        }
+        if (!RunSuiteHitstopAndFrameTiming(alloc, hitstopTimingHash, hitstopTimingCases)) {
             return 1;
         }
     }
@@ -3353,6 +3979,7 @@ int main() {
     overall.MixU64(guardsHash);
     overall.MixU64(reloadHash);
     overall.MixU64(fixedStepHash);
+    overall.MixU64(hitstopTimingHash);
     overall.MixU64(g_runner.checks);
 
     printf("SUITE_DAG_TOPOLOGY cases=%u hash=%016llx\n", dagCases, static_cast<unsigned long long>(dagHash));
@@ -3365,6 +3992,8 @@ int main() {
            static_cast<unsigned long long>(reloadHash));
     printf("SUITE_FIXED_STEP_ACCOUNTING cases=%u hash=%016llx\n", fixedStepCases,
            static_cast<unsigned long long>(fixedStepHash));
+    printf("SUITE_HITSTOP_AND_FRAME_TIMING cases=%u hash=%016llx\n", hitstopTimingCases,
+           static_cast<unsigned long long>(hitstopTimingHash));
     printf("ALLOC_DETAIL total_allocs=%llu total_frees=%llu active_count=%llu active_bytes=%llu "
            "invalid_deallocs=%llu cross_deallocs=%llu injected_ooms=%llu global_peak_bytes=%llu\n",
            static_cast<unsigned long long>(alloc.TotalAllocs()), static_cast<unsigned long long>(alloc.TotalFrees()),

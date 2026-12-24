@@ -206,16 +206,164 @@ struct ControlEntry {
 
 inline constexpr uint64_t kTicksPerSecond = UINT64_C(144000000000000);
 
+// Policy controlling how overlapping hitstop requests combine (C04 Wave 11).
+enum class HitstopPolicy : uint8_t {
+    ExtendMax = 0,         // remaining = max(remaining, requested), clamped safely
+    AccumulateClamped = 1, // remaining = min(remaining + requested, maxHitstopSeconds)
+    Replace = 2,           // remaining = min(requested, maxHitstopSeconds)
+};
+
+// Result of advancing KernelTimeScaleController for one unscaled frame delta.
+struct TimeScaleStep {
+    double unscaledDt = 0.0;
+    double scaledDt = 0.0;
+    uint64_t unscaledTicks = 0;
+    uint64_t scaledTicks = 0;
+    double effectiveTimeScale = 1.0;
+    bool wasHitstop = false;
+    bool hitstopJustEnded = false;
+};
+
+// Deterministic hitstop and slow-motion / fast-forward gameplay time-scale controller.
+// Operates in exact kTicksPerSecond integer ticks with zero heap allocations.
+// Fail-closed: rejects NaN, +/-Inf, negative, and out-of-range inputs without mutating state.
+class KernelTimeScaleController {
+public:
+    static constexpr double kMinTimeScale = 0.0;
+    static constexpr double kMaxTimeScale = 4.0;
+    static constexpr double kDefaultTimeScale = 1.0;
+    static constexpr double kDefaultMaxHitstopSeconds = 5.0;
+    static constexpr double kAbsoluteMaxHitstopSeconds = 60.0;
+
+    KernelTimeScaleController() noexcept;
+
+    void Reset() noexcept;
+    void ClearHitstop() noexcept;
+
+    // Sets authoritative gameplay timeScale in [0.0, 4.0]. Rejects NaN/Inf/out-of-range fail-closed.
+    [[nodiscard]] Result<void> SetTimeScale(double scale) noexcept;
+
+    // Configures the safe upper bound for hitstop duration in (0.0, 60.0]. Clamps active remaining time.
+    [[nodiscard]] Result<void> SetMaxHitstopSeconds(double maxSeconds) noexcept;
+
+    // Triggers a transient hitstop freeze using unscaled duration in seconds (capped safely to MaxHitstopSeconds()).
+    // Rejects NaN/Inf/negative durations or invalid policy values fail-closed.
+    [[nodiscard]] Result<void> TriggerHitstop(double unscaledDurationSec,
+                                              HitstopPolicy policy = HitstopPolicy::ExtendMax) noexcept;
+
+    // Computes scaled gameplay delta without mutating hitstop state.
+    [[nodiscard]] Result<TimeScaleStep> PreviewTicks(uint64_t unscaledTicks) const noexcept;
+
+    // Advances the hitstop timer by unscaledDeltaSeconds and produces scaled gameplay delta.
+    // While hitstop is active: scaledDt == 0 while unscaledDt flows unchanged for UI/camera-shake.
+    // On the frame hitstop expires, scaledDt remains 0 so gameplay resumes cleanly without catch-up burst.
+    [[nodiscard]] Result<TimeScaleStep> Advance(double unscaledDeltaSeconds) noexcept;
+    [[nodiscard]] Result<TimeScaleStep> AdvanceTicks(uint64_t unscaledTicks) noexcept;
+
+    [[nodiscard]] double TimeScale() const noexcept {
+        return m_timeScale;
+    }
+    [[nodiscard]] double MaxHitstopSeconds() const noexcept;
+    [[nodiscard]] double HitstopRemainingSeconds() const noexcept;
+    [[nodiscard]] uint64_t HitstopRemainingTicks() const noexcept {
+        return m_hitstopRemainingTicks;
+    }
+    [[nodiscard]] bool IsHitstopActive() const noexcept {
+        return m_hitstopRemainingTicks > 0;
+    }
+    [[nodiscard]] uint64_t HitstopTriggerCount() const noexcept {
+        return m_hitstopTriggerCount;
+    }
+
+private:
+    double m_timeScale = kDefaultTimeScale;
+    uint64_t m_hitstopRemainingTicks = 0;
+    uint64_t m_maxHitstopTicks = 0;
+    uint64_t m_hitstopTriggerCount = 0;
+};
+
+// Per-frame timing sample recorded in FrameTimingRing.
+struct FrameTimingSample {
+    uint64_t simUs = 0;
+    uint64_t renderUs = 0;
+    uint64_t totalUs = 0;
+    uint32_t fixedStepsExecuted = 0;
+    bool wasHitstop = false;
+};
+
+// Metric selector for FrameTimingRing::ComputeSummary().
+enum class FrameTimingMetric : uint8_t {
+    Total = 0,
+    Sim = 1,
+    Render = 2,
+};
+
+// Deterministic rolling percentile summary computed in-place on the stack with zero heap allocations.
+struct FrameTimingSummary {
+    uint64_t p50Us = 0;
+    uint64_t p95Us = 0;
+    uint64_t p99Us = 0;
+    uint64_t maxUs = 0;
+    double meanUs = 0.0;
+    uint32_t sampleCount = 0;
+};
+
+// Fixed 120-frame rolling frame-timing ring buffer with exact stack-sorted percentile calculation.
+// Strictly zero heap allocations across construction, recording, wraparound, and summary computation.
+class FrameTimingRing {
+public:
+    static constexpr size_t kCapacity = 120;
+
+    FrameTimingRing() noexcept = default;
+
+    void Reset() noexcept;
+    void Record(const FrameTimingSample& sample) noexcept;
+    void Record(uint64_t simUs, uint64_t renderUs, uint64_t totalUs, uint32_t fixedStepsExecuted,
+                bool wasHitstop) noexcept;
+
+    [[nodiscard]] FrameTimingSummary ComputeSummary(
+        FrameTimingMetric metric = FrameTimingMetric::Total) const noexcept;
+
+    [[nodiscard]] uint32_t Count() const noexcept {
+        return m_count;
+    }
+    [[nodiscard]] constexpr uint32_t Capacity() const noexcept {
+        return static_cast<uint32_t>(kCapacity);
+    }
+    [[nodiscard]] bool IsEmpty() const noexcept {
+        return m_count == 0;
+    }
+    [[nodiscard]] bool IsFull() const noexcept {
+        return m_count == static_cast<uint32_t>(kCapacity);
+    }
+    [[nodiscard]] uint64_t TotalRecorded() const noexcept {
+        return m_totalRecorded;
+    }
+    [[nodiscard]] uint32_t HitstopFrameCount() const noexcept;
+
+    // Logical chronological access: index 0 is oldest retained sample, Count() - 1 is newest.
+    [[nodiscard]] const FrameTimingSample* SampleAt(size_t chronologicalIndex) const noexcept;
+    [[nodiscard]] const FrameTimingSample* Latest() const noexcept;
+
+private:
+    FixedArray<FrameTimingSample, kCapacity> m_samples{};
+    uint32_t m_writeIndex = 0;
+    uint32_t m_count = 0;
+    uint64_t m_totalRecorded = 0;
+};
+
 // Four clock domains (RFC-0012 Pillar 1 & docs/kernel.md §3.3):
 // - fixedDt: authoritative fixed simulation step in seconds.
-// - visualDt: clamped display frame delta for gameplay visuals (0 when paused/suppressed or StepFixedTicks).
-// - uiUnscaledDt: clamped real frame delta that remains > 0 while paused so UI animations never freeze.
+// - visualDt: clamped display frame delta for gameplay visuals (0 when paused/suppressed, hitstop, or StepFixedTicks).
+// - uiUnscaledDt: clamped real frame delta that remains > 0 while paused or in hitstop so UI/camera-shake never freeze.
 // - interpolationAlpha: normalized [0, 1] remainder ratio within the current fixed step for subframe rendering.
 struct FrameTimeView {
     double fixedDt = 0.0;
     float visualDt = 0.0f;
     float uiUnscaledDt = 0.0f;
     float interpolationAlpha = 0.0f;
+    double timeScale = 1.0;
+    bool hitstopActive = false;
 };
 
 struct FrameReport {
@@ -240,6 +388,8 @@ struct FrameReport {
     uint64_t failedRegistration = 0;
     FixedPhase failedPhase = FixedPhase::Decision;
     bool sealRejected = false;
+    bool wasHitstop = false;
+    double appliedTimeScale = 1.0;
 };
 
 // Owner-thread control plane. A token can cross threads only while the host retains this app.
@@ -293,6 +443,46 @@ public:
     const FrameReport& LastFrameReport() const {
         return m_lastFrame;
     }
+    [[nodiscard]] Result<void> SetTimeScale(double scale) noexcept {
+        return m_timeScale.SetTimeScale(scale);
+    }
+    [[nodiscard]] Result<void> SetMaxHitstopSeconds(double maxSeconds) noexcept {
+        return m_timeScale.SetMaxHitstopSeconds(maxSeconds);
+    }
+    [[nodiscard]] Result<void> TriggerHitstop(double unscaledDurationSec,
+                                              HitstopPolicy policy = HitstopPolicy::ExtendMax) noexcept {
+        return m_timeScale.TriggerHitstop(unscaledDurationSec, policy);
+    }
+    void ClearHitstop() noexcept {
+        m_timeScale.ClearHitstop();
+    }
+    [[nodiscard]] double TimeScale() const noexcept {
+        return m_timeScale.TimeScale();
+    }
+    [[nodiscard]] bool IsHitstopActive() const noexcept {
+        return m_timeScale.IsHitstopActive();
+    }
+    [[nodiscard]] double HitstopRemainingSeconds() const noexcept {
+        return m_timeScale.HitstopRemainingSeconds();
+    }
+    [[nodiscard]] uint64_t HitstopRemainingTicks() const noexcept {
+        return m_timeScale.HitstopRemainingTicks();
+    }
+    [[nodiscard]] const KernelTimeScaleController& TimeScaleController() const noexcept {
+        return m_timeScale;
+    }
+    [[nodiscard]] const FrameTimingRing* FrameTiming() const noexcept {
+        return m_runtime ? &m_runtime->frameTiming : nullptr;
+    }
+    [[nodiscard]] FrameTimingSummary FrameTimingStats(
+        FrameTimingMetric metric = FrameTimingMetric::Total) const noexcept {
+        return m_runtime ? m_runtime->frameTiming.ComputeSummary(metric) : FrameTimingSummary{};
+    }
+    void ResetFrameTiming() noexcept {
+        if (m_runtime) {
+            m_runtime->frameTiming.Reset();
+        }
+    }
     uint64_t Token() const {
         return m_epoch.load(std::memory_order_acquire);
     }
@@ -327,6 +517,7 @@ private:
         FixedArray<StageSystemEntry, kMaxStageSystems> stages;
         FixedArray<ControlEntry, kMaxControlEvents> events;
         FixedArray<StageSystemEntry*, kMaxStageSystems> schedule;
+        FrameTimingRing frameTiming;
     };
     enum class State : uint8_t { Idle, Building, Live, Draining, Disposing };
     static constexpr uint32_t kClosed = uint32_t{1} << 31;
@@ -357,6 +548,7 @@ private:
     uint64_t m_droppedWholeSeconds = 0;
     uint64_t m_droppedSubSecondTicks = 0;
     double m_droppedOverflowSeconds = 0.0;
+    KernelTimeScaleController m_timeScale{};
     FrameTimeView m_frameTime{};
     FrameReport m_lastFrame{};
     std::atomic<State> m_state{State::Idle};
