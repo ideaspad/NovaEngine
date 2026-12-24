@@ -1716,6 +1716,10 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
 
     // 5. Transactional project texture hot-reload preserving live old ReadLease!
     {
+        CHECK(app.Renderer() != nullptr);
+        const rhi::TextureHandle gpuTexV1 = app.Renderer()->ResolveProjectTexture(kTexGuid);
+        CHECK(gpuTexV1.IsValid());
+
         auto oldLeaseRes = AcquireRuntime2DProjectTextureLease(app, kTexGuid);
         OK(oldLeaseRes);
         asset::ReadLease oldLease = std::move(oldLeaseRes.Value());
@@ -1729,10 +1733,19 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
                                                          Span<const uint8_t>(pixelsV2, sizeof(pixelsV2)));
         OK(tx1Res);
         CHECK(QueryRuntime2DAssetResidencyBreakdown(app).pendingStagingBytes == sizeof(pixelsV2) + 8u);
+        // Old lease & live GPU handle stay intact while reload is staged in flight.
+        CHECK(memcmp(oldLease.Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
+        CHECK(app.Renderer()->ResolveProjectTexture(kTexGuid) == gpuTexV1);
         const MemoryTrimResult inFlightTrim = TrimRuntime2DHostMemory(app, UINT64_MAX);
         CHECK(inFlightTrim.skippedPinnedPools >= 2u && inFlightTrim.failedPools == 0u);
         OK(RollbackRuntime2DProjectTextureReload(app, tx1Res.Value()));
         CHECK(QueryRuntime2DAssetResidencyBreakdown(app).pendingStagingBytes == 0u);
+        CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == 0u);
+        CHECK(app.Renderer()->ResolveProjectTexture(kTexGuid) == gpuTexV1);
+        // Rolled-back transaction cannot be committed or rolled back again (single-publish guard).
+        CHECK(CommitRuntime2DProjectTextureReload(app, tx1Res.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(RollbackRuntime2DProjectTextureReload(app, tx1Res.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(memcmp(oldLease.Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
 
         // Live lease still sees v1 untouched after rollback.
         auto stillV1 = AcquireRuntime2DProjectTextureLease(app, kTexGuid);
@@ -1740,16 +1753,25 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
         CHECK(stillV1.Value().Ticket().version == v1);
         CHECK(memcmp(stillV1.Value().Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
 
-        // 5b. Begin reload + Commit -> new lease sees v2; OLD lease stays valid on v1 until dropped!
+        // 5b. Begin reload + Commit -> new lease sees v2 (published exactly once); OLD lease stays valid on v1 until dropped!
         auto tx2Res = BeginRuntime2DProjectTextureReload(app, kTexGuid, 8u, 8u,
                                                          Span<const uint8_t>(pixelsV2, sizeof(pixelsV2)));
         OK(tx2Res);
         auto committedVer = CommitRuntime2DProjectTextureReload(app, tx2Res.Value());
         OK(committedVer);
         CHECK(committedVer.Value() > v1);
+        CHECK(committedVer.Value() == v1 + 1u);
+        const rhi::TextureHandle gpuTexV2 = app.Renderer()->ResolveProjectTexture(kTexGuid);
+        CHECK(gpuTexV2.IsValid() && gpuTexV2 != gpuTexV1);
+
+        // Second commit or late rollback on the same transaction fails closed without republishing.
+        CHECK(CommitRuntime2DProjectTextureReload(app, tx2Res.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(RollbackRuntime2DProjectTextureReload(app, tx2Res.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(app.Renderer()->ResolveProjectTexture(kTexGuid) == gpuTexV2);
 
         // Old lease STILL holds exact v1 pixels and is honestly charged to retiredLeaseBytes!
         CHECK(memcmp(oldLease.Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
+        CHECK(memcmp(stillV1.Value().Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
         CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == sizeof(pixelsV1) + 8u);
 
         auto newLeaseRes = AcquireRuntime2DProjectTextureLease(app, kTexGuid);
@@ -1757,10 +1779,16 @@ bool VerifyWave10LiveAssetResidencyReloadAndHostTrim(Runtime2DApp& app, Allocato
         CHECK(newLeaseRes.Value().Ticket().version == committedVer.Value());
         CHECK(memcmp(newLeaseRes.Value().Bytes().Data() + 8u, pixelsV2, sizeof(pixelsV2)) == 0);
 
-        // Drop old lease -> retiredLeaseBytes returns to 0!
+        // Drop first old lease while second old lease (stillV1) stays alive -> retired charge persists until last old reader drops!
         oldLease = asset::ReadLease{};
+        CHECK(memcmp(stillV1.Value().Bytes().Data() + 8u, pixelsV1, sizeof(pixelsV1)) == 0);
+        CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == sizeof(pixelsV1) + 8u);
+
+        // Drop final old lease -> retiredLeaseBytes returns to 0 while new v2 lease remains readable!
         stillV1.Value() = asset::ReadLease{};
         CHECK(QueryRuntime2DAssetResidencyBreakdown(app).retiredLeaseBytes == 0u);
+        CHECK(newLeaseRes.Value().Ticket().version == committedVer.Value());
+        CHECK(memcmp(newLeaseRes.Value().Bytes().Data() + 8u, pixelsV2, sizeof(pixelsV2)) == 0);
     }
 
     // 6. Explicit HostMemoryTrimCoordinator passes when idle:
