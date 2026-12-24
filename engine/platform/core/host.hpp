@@ -1,5 +1,7 @@
 #pragma once
 #include <foundation.hpp>
+#include "display_metrics.hpp"
+#include "haptics.hpp"
 
 namespace nova::pal {
 enum class Capability { Image, Glyph, Storage, Workers };
@@ -203,6 +205,19 @@ private:
     uint64_t m_hostResumeTransitions = 0;
     uint64_t m_inputReleaseTransitions = 0;
 };
+
+// Synchronizes PAL haptics mute state directly from LifecycleCoordinator so FocusLost (Blur),
+// Paused (manual pause), Occluded (Hidden), and Background (PageSuspend/HostSuspend/DeviceLost/SurfaceLost)
+// atomically mute and cancel active gamepad rumble.
+inline void SyncHapticsWithLifecycle(PalHapticsController& haptics, const LifecycleCoordinator& lifecycle) noexcept {
+    const bool focusLost = lifecycle.HasReason(SuspendReason::Blur);
+    const bool paused = lifecycle.ManualPaused();
+    const bool occluded = lifecycle.HasReason(SuspendReason::Hidden);
+    const bool background =
+        lifecycle.HasReason(SuspendReason::PageSuspend) || lifecycle.HasReason(SuspendReason::HostSuspend) ||
+        lifecycle.HasReason(SuspendReason::DeviceLost) || lifecycle.HasReason(SuspendReason::SurfaceLost);
+    haptics.SyncSuspendState(focusLost, paused, occluded, background);
+}
 
 static constexpr size_t kAsyncReadSlots = 8u;
 

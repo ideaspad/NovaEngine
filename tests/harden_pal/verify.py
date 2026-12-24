@@ -164,6 +164,8 @@ def build_config_direct_emxx(out: Path, build_dir: Path, env: dict, name: str, s
     units = [
         (ROOT / "engine" / "foundation" / "nova_foundation.cpp", build_dir / "nova_foundation.o", []),
         (ROOT / "engine" / "platform" / "core" / "host.cpp", pal_dir / "host.o", []),
+        (ROOT / "engine" / "platform" / "core" / "haptics.cpp", pal_dir / "haptics.o", []),
+        (ROOT / "engine" / "platform" / "core" / "display_metrics.cpp", pal_dir / "display_metrics.o", []),
         (ROOT / "engine" / "kernel" / "jobs" / "graph.cpp", build_dir / "graph.o", ["-DNOVA_SINGLE_THREADED=1"]),
         (ROOT / "engine" / "kernel" / "jobs" / "jobs.cpp", build_dir / "jobs.o", ["-DNOVA_SINGLE_THREADED=1"]),
         (ROOT / "engine" / "kernel" / "core" / "kernel.cpp", build_dir / "kernel.o", []),
@@ -177,7 +179,16 @@ def build_config_direct_emxx(out: Path, build_dir: Path, env: dict, name: str, s
 
     (build_dir / "compile_commands.json").write_text(json.dumps(compile_db, indent=2), encoding="utf-8")
     ar_tool = "emar" if shutil.which("emar", path=env.get("PATH")) else "llvm-ar"
-    invoke(build_dir, env, ar_tool, "rcs", (pal_dir / "libnova_platform_core.a").as_posix(), (pal_dir / "host.o").as_posix())
+    invoke(
+        build_dir,
+        env,
+        ar_tool,
+        "rcs",
+        (pal_dir / "libnova_platform_core.a").as_posix(),
+        (pal_dir / "host.o").as_posix(),
+        (pal_dir / "haptics.o").as_posix(),
+        (pal_dir / "display_metrics.o").as_posix(),
+    )
 
     link_flags = [
         opt_flag,
@@ -276,13 +287,15 @@ def check_stl_purity():
 def check_standalone_pal_header(out: Path, env: dict):
     hdr_dir = out / "standalone_header"
     hdr_dir.mkdir(parents=True, exist_ok=True)
-    header = ROOT / "engine" / "platform" / "core" / "host.hpp"
-    unit = hdr_dir / "host_standalone.cpp"
-    unit.write_text(f'#include "{header.as_posix()}"\n', encoding="utf-8")
     inc = [f"-I{(ROOT / 'engine' / 'foundation').as_posix()}", f"-I{(ROOT / 'engine' / 'platform' / 'core').as_posix()}"]
-    obj = hdr_dir / "host_standalone_wasm.o"
-    invoke(hdr_dir, env, "em++", *STANDALONE_FLAGS, *inc, "-c", unit, "-o", obj)
-    print("[HEADER] engine/platform/core/host.hpp standalone compile: OK (wasm)", flush=True)
+    for hdr_name in ("host.hpp", "haptics.hpp", "display_metrics.hpp"):
+        header = ROOT / "engine" / "platform" / "core" / hdr_name
+        stem = hdr_name.replace(".hpp", "")
+        unit = hdr_dir / f"{stem}_standalone.cpp"
+        unit.write_text(f'#include "{header.as_posix()}"\n', encoding="utf-8")
+        obj = hdr_dir / f"{stem}_standalone_wasm.o"
+        invoke(hdr_dir, env, "em++", *STANDALONE_FLAGS, *inc, "-c", unit, "-o", obj)
+        print(f"[HEADER] engine/platform/core/{hdr_name} standalone compile: OK (wasm)", flush=True)
 
 
 def run_sanitizer_selfcheck(out: Path, env: dict) -> dict:
@@ -497,6 +510,8 @@ def main():
         "SUITE_FUZZ ",
         "SUITE_REASON_MERGE ",
         "SUITE_ASYNC_SLOTS ",
+        "SUITE_HAPTICS ",
+        "SUITE_DISPLAY_METRICS ",
         "ALLOC_DETAIL ",
         "NOVA_PAL_HARDEN_PASS ",
     )
@@ -539,6 +554,8 @@ def main():
             "fuzz_hash": found["SUITE_FUZZ"][1]["hash"],
             "reason_merge_hash": found["SUITE_REASON_MERGE"][1]["hash"],
             "async_slots_hash": found["SUITE_ASYNC_SLOTS"][1]["hash"],
+            "haptics_hash": found["SUITE_HAPTICS"][1]["hash"],
+            "display_metrics_hash": found["SUITE_DISPLAY_METRICS"][1]["hash"],
             "overall_hash": pass_kv["overall_hash"],
         }
         normalized = [found[pfx.strip()][0] for pfx in prefixes if pfx != "ALLOC_DETAIL "]
@@ -562,6 +579,8 @@ def main():
             "fuzz": found["SUITE_FUZZ"][1],
             "reason_merge": found["SUITE_REASON_MERGE"][1],
             "async_slots": found["SUITE_ASYNC_SLOTS"][1],
+            "haptics": found["SUITE_HAPTICS"][1],
+            "display_metrics": found["SUITE_DISPLAY_METRICS"][1],
             "summary": pass_kv,
             "alloc": alloc_kv,
         }

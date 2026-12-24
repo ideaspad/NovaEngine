@@ -2728,6 +2728,564 @@ PAL_NOINLINE AsyncSlotsSuiteResult RunAsyncSlotsSuite(TrackedAllocator& alloc) {
     return out;
 }
 
+// ============================================================================
+// Suite 9: Gamepad Connection Lifecycle & Bounded Haptics/Rumble Policy
+// ============================================================================
+struct SpyHapticsEvent {
+    uint32_t slotIndex = 0u;
+    uint64_t deviceGeneration = 0u;
+    pal::HapticsMotorState motors{};
+};
+
+class SpyHapticsSink final : public pal::IHapticsSink {
+public:
+    static constexpr size_t kMaxRecorded = 64u;
+    FixedArray<SpyHapticsEvent, kMaxRecorded> events{};
+    uint64_t totalWrites = 0u;
+    uint64_t zeroWrites = 0u;
+    uint32_t recorded = 0u;
+
+    void ApplyMotorState(uint32_t slotIndex, uint64_t deviceGeneration, pal::HapticsMotorState motors) override {
+        ++totalWrites;
+        if (!motors.IsActive()) {
+            ++zeroWrites;
+        }
+        if (recorded < kMaxRecorded) {
+            events[recorded++] = {slotIndex, deviceGeneration, motors};
+        }
+    }
+
+    [[nodiscard]] SpyHapticsEvent Last() const noexcept {
+        return recorded > 0u ? events[recorded - 1u] : SpyHapticsEvent{};
+    }
+};
+
+struct HapticsSuiteResult {
+    SuiteCounters counters;
+    uint64_t transitions = 0;
+    uint64_t pulses = 0;
+    uint64_t autoMutes = 0;
+};
+
+PAL_NOINLINE HapticsSuiteResult RunHapticsSuite(TrackedAllocator& alloc) {
+    HapticsSuiteResult out;
+    SuiteCounters& s = out.counters;
+    const uint64_t totalAllocsBefore = alloc.TotalAllocs();
+    const uint64_t activeBefore = alloc.ActiveCount();
+
+    const float kFNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kFNegNaN = -std::numeric_limits<float>::quiet_NaN();
+    const float kFPosInf = std::numeric_limits<float>::infinity();
+    const float kFNegInf = -std::numeric_limits<float>::infinity();
+    const double kDNaN = std::numeric_limits<double>::quiet_NaN();
+    const double kDPosInf = std::numeric_limits<double>::infinity();
+    const double kDNegInf = -std::numeric_limits<double>::infinity();
+
+    // 9A. Gamepad connect/disconnect lifecycle, 4-pad capacity & monotonic deviceGeneration.
+    {
+        SpyHapticsSink sink;
+        pal::PalHapticsController ctrl(&sink);
+
+        PAL_CHECK(s, ctrl.ConnectedCount() == 0u && ctrl.ActiveRumbleCount() == 0u && !ctrl.IsMuted(),
+                  "9A initial controller state empty and unmuted");
+        PAL_CHECK(s, ctrl.Slot(pal::kMaxGamepadSlots) == nullptr, "9A Slot(4) returns nullptr");
+        PAL_CHECK(s, !ctrl.CurrentMotors(pal::kMaxGamepadSlots).IsActive(), "9A CurrentMotors(4) zero");
+        PAL_CHECK(s, ctrl.ConnectGamepad(pal::kMaxGamepadSlots, 1u).Code() == ErrorCode::InvalidArgument,
+                  "9A ConnectGamepad slot 4 rejected");
+        PAL_CHECK(s, ctrl.DisconnectGamepad(pal::kMaxGamepadSlots).Code() == ErrorCode::InvalidArgument,
+                  "9A DisconnectGamepad slot 4 rejected");
+        PAL_CHECK(s, ctrl.CancelSlot(pal::kMaxGamepadSlots).Code() == ErrorCode::InvalidArgument,
+                  "9A CancelSlot slot 4 rejected");
+
+        for (uint32_t i = 0u; i < pal::kMaxGamepadSlots; ++i) {
+            const pal::GamepadSlotState* slot = ctrl.Slot(i);
+            PAL_CHECK(s, slot != nullptr && slot->slotIndex == i && !slot->connected && slot->deviceGeneration == 0u,
+                      "9A initial slot state");
+            const Result<uint64_t> gen = ctrl.ConnectGamepad(i, 100u + i, true);
+            PAL_CHECK(s, gen.IsOk() && gen.Value() == 1u, "9A first connect bumps generation to 1");
+            s.hash.MixU64(gen.Value());
+        }
+        PAL_CHECK(s, ctrl.ConnectedCount() == 4u && ctrl.Metrics().connectTransitions == 4u, "9A 4 pads connected");
+
+        // Idempotent duplicate connect with same hostDeviceId does not bump generation.
+        const Result<uint64_t> dupConn = ctrl.ConnectGamepad(0u, 100u, true);
+        PAL_CHECK(s, dupConn.IsOk() && dupConn.Value() == 1u && ctrl.Metrics().connectTransitions == 4u,
+                  "9A duplicate identical connect is idempotent");
+
+        // Disconnect & reconnect slot 1 strictly bumps generation 1 -> 2 -> 3.
+        const Result<uint64_t> disc1 = ctrl.DisconnectGamepad(1u);
+        PAL_CHECK(s, disc1.IsOk() && disc1.Value() == 2u && ctrl.ConnectedCount() == 3u,
+                  "9A disconnect bumps generation to 2");
+        const Result<uint64_t> dupDisc1 = ctrl.DisconnectGamepad(1u);
+        PAL_CHECK(s, dupDisc1.IsOk() && dupDisc1.Value() == 2u && ctrl.Metrics().disconnectTransitions == 1u,
+                  "9A duplicate disconnect is idempotent");
+        PAL_CHECK(s, ctrl.RequestPulse({1u, 0.5f, 0.5f, 200u, 0u}).Code() == ErrorCode::InvalidState,
+                  "9A pulse on disconnected slot rejected");
+        const Result<uint64_t> reconn1 = ctrl.ConnectGamepad(1u, 101u, true);
+        PAL_CHECK(s, reconn1.IsOk() && reconn1.Value() == 3u && ctrl.ConnectedCount() == 4u,
+                  "9A reconnect bumps generation to 3");
+
+        // Stale expectedGeneration rejected with StaleLease; current generation accepted.
+        PAL_CHECK(s, ctrl.RequestPulse({1u, 0.5f, 0.5f, 200u, 1u}).Code() == ErrorCode::StaleLease,
+                  "9A stale expectedGeneration rejected");
+        PAL_CHECK(s, ctrl.RequestPulse({1u, 0.5f, 0.5f, 200u, 2u}).Code() == ErrorCode::StaleLease,
+                  "9A disconnected expectedGeneration rejected");
+        PAL_CHECK(s, ctrl.RequestPulse({1u, 0.5f, 0.25f, 200u, 3u}).IsOk(), "9A current expectedGeneration accepted");
+
+        // Hot-swap on occupied slot 1 while rumbling zeroes old device and bumps generation 3 -> 4 -> 5.
+        const uint64_t zeroBeforeSwap = sink.zeroWrites;
+        const Result<uint64_t> swapGen = ctrl.ConnectGamepad(1u, 999u, true);
+        PAL_CHECK(s, swapGen.IsOk() && swapGen.Value() == 5u, "9A hot-swap bumps generation monotonically to 5");
+        PAL_CHECK(s, sink.zeroWrites == zeroBeforeSwap + 1u && sink.Last().deviceGeneration == 3u &&
+                         !sink.Last().motors.IsActive(),
+                  "9A hot-swap immediately zeroes old pad rumble on old generation");
+        PAL_CHECK(s, !ctrl.Slot(1u)->IsRumbleActive() && ctrl.Slot(1u)->hostDeviceId == 999u,
+                  "9A new hot-swapped pad starts idle");
+
+        // Unsupported haptics pad rejects pulse; revoking hapticsSupported mid-rumble zeroes motor.
+        PAL_CHECK(s, ctrl.RequestPulse({2u, 0.4f, 0.4f, 500u, 0u}).IsOk(), "9A slot 2 starts rumbling");
+        const uint64_t zeroBeforeUnsup = sink.zeroWrites;
+        PAL_CHECK(s, ctrl.ConnectGamepad(2u, 102u, false).IsOk(), "9A slot 2 marks haptics unsupported");
+        PAL_CHECK(s, sink.zeroWrites == zeroBeforeUnsup + 1u && !ctrl.Slot(2u)->IsRumbleActive(),
+                  "9A revoking hapticsSupported immediately stops active rumble");
+        PAL_CHECK(s, ctrl.RequestPulse({2u, 0.4f, 0.4f, 500u, 0u}).Code() == ErrorCode::UnsupportedPlatform,
+                  "9A unsupported haptics slot rejects pulse");
+
+        out.transitions += ctrl.Metrics().connectTransitions + ctrl.Metrics().disconnectTransitions;
+        out.pulses += ctrl.Metrics().pulsesAccepted;
+        s.hash.MixU64(swapGen.Value());
+        s.hash.MixU64(ctrl.Metrics().pulsesRejectedStaleGeneration);
+    }
+
+    // 9B. Clamping, zero-pulse cancel, deterministic unscaled-dt expiry & NaN/Inf/negative rejection.
+    {
+        SpyHapticsSink sink;
+        pal::PalHapticsController ctrl(&sink);
+        PAL_CHECK(s, ctrl.ConnectGamepad(0u, 10u, true).IsOk() && ctrl.ConnectGamepad(1u, 11u, true).IsOk(),
+                  "9B connect slots 0 & 1");
+
+        // Upper-bound clamping: motors > 1.0 clamped to 1.0, durationMs > 5000 clamped to 5000.
+        PAL_CHECK(s, ctrl.RequestPulse({0u, 1.75f, 99.0f, 12000u, 0u}).IsOk(), "9B oversized pulse clamped and accepted");
+        PAL_CHECK(s, ctrl.Metrics().pulsesClamped == 1u, "9B clamped metric incremented");
+        PAL_CHECK(s, ctrl.Slot(0u)->activeMotors.lowFreqMotor == 1.0f &&
+                         ctrl.Slot(0u)->activeMotors.highFreqMotor == 1.0f &&
+                         ctrl.Slot(0u)->activeDurationMs == pal::kMaxHapticsDurationMs &&
+                         ctrl.Slot(0u)->remainingMs == 5000.0,
+                  "9B active pulse clamped to [1,1] and 5000ms");
+        PAL_CHECK(s, sink.Last().motors.lowFreqMotor == 1.0f && sink.Last().motors.highFreqMotor == 1.0f,
+                  "9B sink received clamped [1,1]");
+
+        // Fail-closed NaN / Inf / negative motor rejection MUST NOT disturb active slot 0 pulse.
+        const float badMotors[] = {kFNaN, kFNegNaN, kFPosInf, kFNegInf, -0.0001f, -1.0f, -1000.0f};
+        for (float bad : badMotors) {
+            PAL_CHECK(s, ctrl.RequestPulse({0u, bad, 0.5f, 200u, 0u}).Code() == ErrorCode::InvalidArgument,
+                      "9B bad lowFreqMotor rejected fail-closed");
+            PAL_CHECK(s, ctrl.RequestPulse({0u, 0.5f, bad, 200u, 0u}).Code() == ErrorCode::InvalidArgument,
+                      "9B bad highFreqMotor rejected fail-closed");
+        }
+        PAL_CHECK(s, ctrl.Slot(0u)->IsRumbleActive() && ctrl.Slot(0u)->remainingMs == 5000.0,
+                  "9B rejected requests left active pulse untouched");
+
+        // Fail-closed NaN / Inf / negative Tick dt MUST NOT corrupt remainingMs.
+        const double badDts[] = {kDNaN, -kDNaN, kDPosInf, kDNegInf, -0.001, -10.0};
+        for (double badDt : badDts) {
+            PAL_CHECK(s, ctrl.Tick(badDt).Code() == ErrorCode::InvalidArgument, "9B bad Tick dt rejected fail-closed");
+        }
+        PAL_CHECK(s, ctrl.Slot(0u)->remainingMs == 5000.0 && ctrl.Slot(0u)->IsRumbleActive(),
+                  "9B rejected Tick left remainingMs exact");
+
+        // -0.0f normalized to +0.0f, and zero-intensity / zero-duration cancels active rumble cleanly.
+        const uint64_t zeroBeforeStop = sink.zeroWrites;
+        PAL_CHECK(s, ctrl.RequestPulse({0u, -0.0f, -0.0f, 300u, 0u}).IsOk(), "9B -0.0f accepted as clean stop");
+        PAL_CHECK(s, !ctrl.Slot(0u)->IsRumbleActive() && sink.zeroWrites == zeroBeforeStop + 1u,
+                  "9B zero motor pulse cancels active slot and emits zero");
+
+        // Deterministic unscaled-dt expiry across two pads with different durations.
+        PAL_CHECK(s, ctrl.RequestPulse({0u, 0.5f, 0.25f, 300u, 0u}).IsOk(), "9B slot 0 300ms pulse");
+        PAL_CHECK(s, ctrl.RequestPulse({1u, 0.8f, 0.6f, 1000u, 0u}).IsOk(), "9B slot 1 1000ms pulse");
+        PAL_CHECK(s, ctrl.Tick(0.0).IsOk() && ctrl.Slot(0u)->remainingMs == 300.0, "9B dt=0 no-op");
+        PAL_CHECK(s, ctrl.Tick(0.1).IsOk() && ctrl.Tick(0.1).IsOk(), "9B two 100ms ticks");
+        PAL_CHECK(s, ctrl.Slot(0u)->IsRumbleActive() && ctrl.Slot(0u)->remainingMs == 100.0 &&
+                         ctrl.Slot(1u)->remainingMs == 800.0,
+                  "9B remainingMs exact after 200ms");
+        const uint64_t writesBeforeExpiry0 = sink.totalWrites;
+        PAL_CHECK(s, ctrl.Tick(0.1).IsOk(), "9B third 100ms tick expires slot 0");
+        PAL_CHECK(s, !ctrl.Slot(0u)->IsRumbleActive() && !ctrl.CurrentMotors(0u).IsActive() &&
+                         ctrl.Slot(1u)->IsRumbleActive() && ctrl.Slot(1u)->remainingMs == 700.0 &&
+                         sink.totalWrites == writesBeforeExpiry0 + 1u && sink.Last().slotIndex == 0u &&
+                         !sink.Last().motors.IsActive(),
+                  "9B slot 0 expired cleanly and emitted single zero while slot 1 continues");
+        PAL_CHECK(s, ctrl.Tick(0.7).IsOk(), "9B 700ms tick expires slot 1");
+        PAL_CHECK(s, ctrl.ActiveRumbleCount() == 0u && ctrl.Metrics().pulsesExpired == 2u, "9B both slots expired");
+
+        // Repeated ticks after expiry emit ZERO extra sink writes.
+        const uint64_t writesAfterExpiry = sink.totalWrites;
+        PAL_CHECK(s, ctrl.Tick(0.5).IsOk() && ctrl.Tick(10.0).IsOk() && sink.totalWrites == writesAfterExpiry,
+                  "9B idle ticks emit zero redundant sink writes");
+
+        // Huge finite dt (1e300) expires bounded pulse safely without overflow/NaN.
+        PAL_CHECK(s, ctrl.RequestPulse({0u, 0.25f, 0.25f, 5000u, 0u}).IsOk(), "9B 5000ms pulse");
+        PAL_CHECK(s, ctrl.Tick(1e300).IsOk() && !ctrl.Slot(0u)->IsRumbleActive() && ctrl.Slot(0u)->remainingMs == 0.0,
+                  "9B huge finite dt expires safely");
+
+        out.pulses += ctrl.Metrics().pulsesAccepted;
+        s.hash.MixU64(ctrl.Metrics().pulsesRejectedInvalid);
+        s.hash.MixU64(ctrl.Metrics().pulsesExpired);
+    }
+
+    // 9C. Auto-mute & cancel on FocusLost, Paused, Occluded, Background, Disconnect & LifecycleCoordinator sync.
+    {
+        SpyHapticsSink sink;
+        pal::PalHapticsController ctrl(&sink);
+        PAL_CHECK(s, ctrl.ConnectGamepad(0u, 20u, true).IsOk() && ctrl.ConnectGamepad(1u, 21u, true).IsOk(),
+                  "9C connect slots 0 & 1");
+
+        // Invalid mute masks fail closed.
+        PAL_CHECK(s, ctrl.SetMuteReason(pal::HapticsMuteReason::None, true).Code() == ErrorCode::InvalidArgument,
+                  "9C HapticsMuteReason::None rejected");
+        PAL_CHECK(s, ctrl.SetMuteReason(static_cast<pal::HapticsMuteReason>(1u << 9u), true).Code() ==
+                         ErrorCode::InvalidArgument,
+                  "9C unknown mute bit rejected");
+
+        // Verify each of FocusLost, Paused, Occluded, Background independently cancels active rumble and never resumes it.
+        const pal::HapticsMuteReason reasons[] = {
+            pal::HapticsMuteReason::FocusLost,
+            pal::HapticsMuteReason::Paused,
+            pal::HapticsMuteReason::Occluded,
+            pal::HapticsMuteReason::Background,
+        };
+        for (pal::HapticsMuteReason reason : reasons) {
+            PAL_CHECK(s, ctrl.RequestPulse({0u, 0.9f, 0.7f, 2000u, 0u}).IsOk() &&
+                             ctrl.RequestPulse({1u, 0.3f, 0.6f, 2000u, 0u}).IsOk(),
+                      "9C start rumble on 2 slots");
+            const uint64_t zeroBeforeMute = sink.zeroWrites;
+            PAL_CHECK(s, ctrl.SetMuteReason(reason, true).IsOk(), "9C activate mute reason");
+            PAL_CHECK(s, ctrl.IsMuted() && ctrl.HasMuteReason(reason) && ctrl.ActiveRumbleCount() == 0u &&
+                             !ctrl.CurrentMotors(0u).IsActive() && !ctrl.CurrentMotors(1u).IsActive() &&
+                             sink.zeroWrites == zeroBeforeMute + 2u,
+                      "9C mute immediately cancels and zeroes all active pads");
+            PAL_CHECK(s, ctrl.RequestPulse({0u, 0.5f, 0.5f, 500u, 0u}).Code() == ErrorCode::InvalidState,
+                      "9C pulse rejected while muted");
+            PAL_CHECK(s, ctrl.Tick(0.25).IsOk() && ctrl.ActiveRumbleCount() == 0u, "9C tick while muted stays silent");
+            PAL_CHECK(s, ctrl.SetMuteReason(reason, false).IsOk() && !ctrl.IsMuted(), "9C clear mute reason");
+            PAL_CHECK(s, ctrl.ActiveRumbleCount() == 0u && !ctrl.Slot(0u)->IsRumbleActive() &&
+                             !ctrl.Slot(1u)->IsRumbleActive(),
+                      "9C unmuting must never resurrect cancelled rumble");
+            s.hash.MixU32(static_cast<uint32_t>(reason));
+        }
+
+        // Overlapping reasons stay muted until the last reason clears.
+        ctrl.OnFocusLost(true);
+        ctrl.OnPaused(true);
+        ctrl.OnOccluded(true);
+        ctrl.OnBackground(true);
+        ctrl.OnFocusLost(false);
+        ctrl.OnPaused(false);
+        ctrl.OnOccluded(false);
+        PAL_CHECK(s, ctrl.IsMuted() && ctrl.RequestPulse({0u, 0.4f, 0.4f, 200u, 0u}).Code() == ErrorCode::InvalidState,
+                  "9C still muted while Background remains active");
+        ctrl.OnBackground(false);
+        PAL_CHECK(s, !ctrl.IsMuted() && ctrl.RequestPulse({0u, 0.4f, 0.4f, 500u, 0u}).IsOk() &&
+                         ctrl.RequestPulse({1u, 0.6f, 0.2f, 500u, 0u}).IsOk(),
+                  "9C unmuted after final reason cleared; new pulses accepted");
+
+        // Disconnect slot 0 while both slots rumble: zeroes slot 0 only, leaves slot 1 running.
+        const uint64_t zeroBeforeDisc = sink.zeroWrites;
+        PAL_CHECK(s, ctrl.DisconnectGamepad(0u).IsOk(), "9C disconnect active slot 0");
+        PAL_CHECK(s, sink.zeroWrites == zeroBeforeDisc + 1u && sink.Last().slotIndex == 0u &&
+                         !sink.Last().motors.IsActive() && !ctrl.Slot(0u)->IsRumbleActive() &&
+                         ctrl.Slot(1u)->IsRumbleActive(),
+                  "9C disconnect auto-mutes only disconnected slot while other pad keeps rumbling");
+
+        // SyncHapticsWithLifecycle mirrors LifecycleCoordinator (Blur/Hidden/HostSuspend/ManualPause).
+        pal::LifecycleCoordinator lifecycle;
+        pal::SyncHapticsWithLifecycle(ctrl, lifecycle);
+        PAL_CHECK(s, !ctrl.IsMuted() && ctrl.Slot(1u)->IsRumbleActive(), "9C running lifecycle keeps slot 1 active");
+        (void)lifecycle.SetReason(pal::SuspendReason::Blur, true);
+        pal::SyncHapticsWithLifecycle(ctrl, lifecycle);
+        PAL_CHECK(s, ctrl.IsMuted() && ctrl.HasMuteReason(pal::HapticsMuteReason::FocusLost) &&
+                         ctrl.ActiveRumbleCount() == 0u,
+                  "9C SyncHapticsWithLifecycle Blur -> FocusLost cancels rumble");
+        (void)lifecycle.SetManualPaused(true);
+        (void)lifecycle.SetReason(pal::SuspendReason::Blur, false);
+        pal::SyncHapticsWithLifecycle(ctrl, lifecycle);
+        PAL_CHECK(s, ctrl.IsMuted() && !ctrl.HasMuteReason(pal::HapticsMuteReason::FocusLost) &&
+                         ctrl.HasMuteReason(pal::HapticsMuteReason::Paused),
+                  "9C SyncHapticsWithLifecycle preserves Paused after Blur clears");
+        (void)lifecycle.SetManualPaused(false);
+        pal::SyncHapticsWithLifecycle(ctrl, lifecycle);
+        PAL_CHECK(s, !ctrl.IsMuted() && ctrl.RequestPulse({1u, 0.2f, 0.2f, 100u, 0u}).IsOk(),
+                  "9C SyncHapticsWithLifecycle unmutes once lifecycle fully running");
+
+        out.autoMutes += ctrl.Metrics().pulsesCanceledByMute + ctrl.Metrics().pulsesCanceledByDisconnect;
+        out.pulses += ctrl.Metrics().pulsesAccepted;
+        s.hash.MixU64(ctrl.Metrics().pulsesCanceledByMute);
+        s.hash.MixU64(ctrl.Metrics().pulsesCanceledByDisconnect);
+        s.hash.MixU64(sink.zeroWrites);
+    }
+
+    PAL_CHECK(s, alloc.TotalAllocs() == totalAllocsBefore && alloc.ActiveCount() == activeBefore,
+              "Suite 9 strictly zero heap allocations");
+    return out;
+}
+
+// ============================================================================
+// Suite 10: Safe-Area & DPI Scale Change Transaction Queue
+// ============================================================================
+struct DisplayMetricsSuiteResult {
+    SuiteCounters counters;
+    uint64_t commits = 0;
+    uint64_t rollbacks = 0;
+    uint64_t rejections = 0;
+};
+
+PAL_NOINLINE DisplayMetricsSuiteResult RunDisplayMetricsSuite(TrackedAllocator& alloc) {
+    DisplayMetricsSuiteResult out;
+    SuiteCounters& s = out.counters;
+    const uint64_t totalAllocsBefore = alloc.TotalAllocs();
+    const uint64_t activeBefore = alloc.ActiveCount();
+
+    const float kFNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kFNegNaN = -std::numeric_limits<float>::quiet_NaN();
+    const float kFPosInf = std::numeric_limits<float>::infinity();
+    const float kFNegInf = -std::numeric_limits<float>::infinity();
+
+    pal::DisplayMetricsTransaction tx;
+
+    // 10A. Initial state & empty commit/rollback semantics.
+    PAL_CHECK(s, !tx.HasCommittedDisplayMetrics() && !tx.HasStagedDisplayMetrics() && tx.StagedCount() == 0u &&
+                     tx.MetricsGeneration() == 0u && tx.PendingDisplayMetrics() == nullptr &&
+                     tx.StagedAt(0u) == nullptr,
+              "10A initial transaction state");
+    PAL_CHECK(s, tx.CommitDisplayMetrics().Code() == ErrorCode::InvalidState && tx.MetricsGeneration() == 0u,
+              "10A empty CommitDisplayMetrics rejected without bumping generation");
+    PAL_CHECK(s, tx.CommitNextDisplayMetrics().Code() == ErrorCode::InvalidState && tx.MetricsGeneration() == 0u,
+              "10A empty CommitNextDisplayMetrics rejected");
+    PAL_CHECK(s, !tx.RollbackDisplayMetrics() && tx.Stats().rollbackCount == 0u,
+              "10A empty RollbackDisplayMetrics returns false");
+
+    // 10B. Stage -> Commit atomic publication with physical extent derivation.
+    pal::DisplayMetricsSnapshot desktop1080{};
+    desktop1080.logicalWidth = 1920u;
+    desktop1080.logicalHeight = 1080u;
+    desktop1080.dpiScale = 1.0f;
+    desktop1080.orientation = pal::DisplayOrientation::LandscapeLeft;
+    desktop1080.displayId = 1u;
+    desktop1080.metricsGeneration = 777u; // Transaction must ignore caller-provided generation.
+
+    const Result<uint64_t> tok1 = tx.StageDisplayMetrics(desktop1080);
+    PAL_CHECK(s, tok1.IsOk() && tok1.Value() == 1u && tx.HasStagedDisplayMetrics() && tx.StagedCount() == 1u &&
+                     !tx.HasCommittedDisplayMetrics() && tx.MetricsGeneration() == 0u,
+              "10B staged metrics do not mutate committed state before commit");
+    PAL_CHECK(s, tx.PendingDisplayMetrics() != nullptr && tx.PendingDisplayMetrics()->physicalWidth == 1920u &&
+                     tx.PendingDisplayMetrics()->physicalHeight == 1080u &&
+                     tx.PendingDisplayMetrics()->metricsGeneration == 0u,
+              "10B staged physical dimensions derived cleanly");
+
+    const Result<pal::DisplayMetricsSnapshot> commit1 = tx.CommitDisplayMetrics();
+    PAL_CHECK(s, commit1.IsOk() && commit1.Value().metricsGeneration == 1u && tx.HasCommittedDisplayMetrics() &&
+                     tx.MetricsGeneration() == 1u && !tx.HasStagedDisplayMetrics() &&
+                     tx.CommittedDisplayMetrics().physicalWidth == 1920u &&
+                     tx.CommittedDisplayMetrics().physicalHeight == 1080u &&
+                     tx.CommittedDisplayMetrics().dpiScale == 1.0f && tx.CommittedDisplayMetrics().displayId == 1u,
+              "10B first commit publishes atomically at generation 1");
+    s.hash.MixU64(commit1.Value().metricsGeneration);
+
+    // 10C. Multi-monitor DPI transition coalescing (never publish half-updated intermediate monitor move).
+    pal::DisplayMetricsSnapshot intermediateDpi = tx.CommittedDisplayMetrics();
+    intermediateDpi.dpiScale = 1.5f;
+    intermediateDpi.physicalWidth = 0u;
+    intermediateDpi.physicalHeight = 0u;
+    intermediateDpi.displayId = 2u;
+
+    pal::DisplayMetricsSnapshot finalMonitor2{};
+    finalMonitor2.logicalWidth = 2560u;
+    finalMonitor2.logicalHeight = 1440u;
+    finalMonitor2.dpiScale = 1.5f;
+    finalMonitor2.orientation = pal::DisplayOrientation::LandscapeLeft;
+    finalMonitor2.displayId = 2u;
+
+    PAL_CHECK(s, tx.StageDisplayMetrics(intermediateDpi).IsOk() && tx.StageDisplayMetrics(finalMonitor2).IsOk(),
+              "10C stage intermediate and final monitor-2 DPI snapshots");
+    PAL_CHECK(s, tx.StagedCount() == 2u && tx.CommittedDisplayMetrics().displayId == 1u &&
+                     tx.CommittedDisplayMetrics().dpiScale == 1.0f && tx.MetricsGeneration() == 1u,
+              "10C committed metrics stay coherent on monitor 1 until commit");
+
+    const Result<pal::DisplayMetricsSnapshot> commit2 = tx.CommitDisplayMetrics();
+    PAL_CHECK(s, commit2.IsOk() && commit2.Value().metricsGeneration == 2u && commit2.Value().displayId == 2u &&
+                     commit2.Value().dpiScale == 1.5f && commit2.Value().physicalWidth == 3840u &&
+                     commit2.Value().physicalHeight == 2160u && tx.Stats().coalescedCount == 1u &&
+                     !tx.HasStagedDisplayMetrics(),
+              "10C CommitDisplayMetrics coalesces intermediate move and publishes coherent monitor 2 at gen 2");
+
+    // 10D. Mobile notch rotation atomic transition (portrait -> landscape) + rollback test.
+    pal::DisplayMetricsSnapshot mobilePortrait{};
+    mobilePortrait.logicalWidth = 390u;
+    mobilePortrait.logicalHeight = 844u;
+    mobilePortrait.dpiScale = 3.0f;
+    mobilePortrait.safeArea = {59.0f, 34.0f, 0.0f, 0.0f};
+    mobilePortrait.orientation = pal::DisplayOrientation::Portrait;
+    mobilePortrait.displayId = 3u;
+
+    PAL_CHECK(s, tx.StageDisplayMetrics(mobilePortrait).IsOk(), "10D stage portrait notch metrics");
+    const Result<pal::DisplayMetricsSnapshot> commit3 = tx.CommitDisplayMetrics();
+    PAL_CHECK(s, commit3.IsOk() && commit3.Value().metricsGeneration == 3u &&
+                     commit3.Value().physicalWidth == 1170u && commit3.Value().physicalHeight == 2532u &&
+                     commit3.Value().SafeViewportWidth() == 390.0f && commit3.Value().SafeViewportHeight() == 751.0f,
+              "10D portrait commit gen 3 exact");
+
+    pal::DisplayMetricsSnapshot mobileLandscape{};
+    mobileLandscape.logicalWidth = 844u;
+    mobileLandscape.logicalHeight = 390u;
+    mobileLandscape.dpiScale = 3.0f;
+    mobileLandscape.safeArea = {-0.0f, 21.0f, 59.0f, 59.0f};
+    mobileLandscape.orientation = pal::DisplayOrientation::LandscapeLeft;
+    mobileLandscape.displayId = 3u;
+
+    PAL_CHECK(s, tx.StageDisplayMetrics(mobileLandscape).IsOk(), "10D stage rotated landscape notch metrics");
+    // Rollback simulates swapchain/surface rebuild failure: must preserve portrait gen 3 untouched!
+    PAL_CHECK(s, tx.RollbackDisplayMetrics(), "10D rollback staged rotation");
+    PAL_CHECK(s, !tx.HasStagedDisplayMetrics() && tx.MetricsGeneration() == 3u &&
+                     tx.CommittedDisplayMetrics().orientation == pal::DisplayOrientation::Portrait &&
+                     tx.CommittedDisplayMetrics().safeArea.top == 59.0f &&
+                     tx.CommittedDisplayMetrics().safeArea.left == 0.0f && tx.Stats().rollbackCount == 1u,
+              "10D rollback preserves previous committed geometry without advancing generation");
+    PAL_CHECK(s, !tx.RollbackDisplayMetrics(), "10D second rollback is idempotent false");
+
+    // Re-stage and commit rotation cleanly -> gen 4.
+    PAL_CHECK(s, tx.StageDisplayMetrics(mobileLandscape).IsOk(), "10D re-stage landscape notch metrics");
+    const Result<pal::DisplayMetricsSnapshot> commit4 = tx.CommitDisplayMetrics();
+    PAL_CHECK(s, commit4.IsOk() && commit4.Value().metricsGeneration == 4u &&
+                     commit4.Value().orientation == pal::DisplayOrientation::LandscapeLeft &&
+                     commit4.Value().safeArea.top == 0.0f && commit4.Value().safeArea.left == 59.0f &&
+                     commit4.Value().SafeViewportWidth() == 726.0f && commit4.Value().SafeViewportHeight() == 369.0f,
+              "10D landscape rotation published atomically at gen 4");
+
+    // 10E. FIFO CommitNextDisplayMetrics stepping.
+    {
+        pal::DisplayMetricsSnapshot stepA = mobilePortrait;
+        stepA.displayId = 10u;
+        pal::DisplayMetricsSnapshot stepB = mobileLandscape;
+        stepB.displayId = 11u;
+        PAL_CHECK(s, tx.StageDisplayMetrics(stepA).IsOk() && tx.StageDisplayMetrics(stepB).IsOk() &&
+                         tx.StagedCount() == 2u,
+                  "10E stage 2 FIFO entries");
+        const Result<pal::DisplayMetricsSnapshot> next1 = tx.CommitNextDisplayMetrics();
+        PAL_CHECK(s, next1.IsOk() && next1.Value().displayId == 10u && next1.Value().metricsGeneration == 5u &&
+                         tx.StagedCount() == 1u,
+                  "10E CommitNext commits front entry at gen 5");
+        const Result<pal::DisplayMetricsSnapshot> next2 = tx.CommitNextDisplayMetrics();
+        PAL_CHECK(s, next2.IsOk() && next2.Value().displayId == 11u && next2.Value().metricsGeneration == 6u &&
+                         tx.StagedCount() == 0u,
+                  "10E CommitNext commits second entry at gen 6");
+    }
+
+    // 10F. Exhaustive fail-closed validation (DPI, safe-area bounds, NaN/Inf, dimensions, overflow, queue full).
+    {
+        const pal::DisplayMetricsSnapshot savedCommitted = tx.CommittedDisplayMetrics();
+        const uint64_t savedGen = tx.MetricsGeneration();
+
+        // Stage one valid entry so we prove invalid stages never corrupt existing staged entries either!
+        PAL_CHECK(s, tx.StageDisplayMetrics(desktop1080).IsOk() && tx.StagedCount() == 1u,
+                  "10F pre-stage valid entry before negative tests");
+
+        // Bad dpiScale values.
+        const float badDpis[] = {0.0f, -0.0f, -1.0f, -0.001f, kFNaN, kFNegNaN, kFPosInf, kFNegInf};
+        for (float badDpi : badDpis) {
+            pal::DisplayMetricsSnapshot bad = desktop1080;
+            bad.dpiScale = badDpi;
+            PAL_CHECK(s, tx.StageDisplayMetrics(bad).Code() == ErrorCode::InvalidArgument,
+                      "10F invalid dpiScale rejected");
+        }
+        {
+            pal::DisplayMetricsSnapshot overflowDpi = desktop1080;
+            overflowDpi.dpiScale = 1e20f;
+            PAL_CHECK(s, tx.StageDisplayMetrics(overflowDpi).Code() == ErrorCode::Overflow,
+                      "10F overflowing dpiScale rejected");
+        }
+
+        // Bad viewport logical / partial physical dimensions.
+        {
+            pal::DisplayMetricsSnapshot badW = desktop1080;
+            badW.logicalWidth = 0u;
+            PAL_CHECK(s, tx.StageDisplayMetrics(badW).Code() == ErrorCode::InvalidArgument, "10F zero width rejected");
+
+            pal::DisplayMetricsSnapshot badH = desktop1080;
+            badH.logicalHeight = 0u;
+            PAL_CHECK(s, tx.StageDisplayMetrics(badH).Code() == ErrorCode::InvalidArgument, "10F zero height rejected");
+
+            pal::DisplayMetricsSnapshot partialPhys1 = desktop1080;
+            partialPhys1.physicalWidth = 1920u;
+            partialPhys1.physicalHeight = 0u;
+            PAL_CHECK(s, tx.StageDisplayMetrics(partialPhys1).Code() == ErrorCode::InvalidArgument,
+                      "10F partial physicalWidth rejected");
+
+            pal::DisplayMetricsSnapshot partialPhys2 = desktop1080;
+            partialPhys2.physicalWidth = 0u;
+            partialPhys2.physicalHeight = 1080u;
+            PAL_CHECK(s, tx.StageDisplayMetrics(partialPhys2).Code() == ErrorCode::InvalidArgument,
+                      "10F partial physicalHeight rejected");
+        }
+
+        // Bad safe-area insets: NaN, Inf, negative, or exceeding logical viewport bounds.
+        const pal::DisplaySafeAreaInsets badInsets[] = {
+            {kFNaN, 0.0f, 0.0f, 0.0f},
+            {0.0f, kFNegNaN, 0.0f, 0.0f},
+            {0.0f, 0.0f, kFPosInf, 0.0f},
+            {0.0f, 0.0f, 0.0f, kFNegInf},
+            {-1.0f, 0.0f, 0.0f, 0.0f},
+            {0.0f, -0.5f, 0.0f, 0.0f},
+            {0.0f, 0.0f, -0.01f, 0.0f},
+            {0.0f, 0.0f, 0.0f, -10.0f},
+            {540.0f, 540.0f, 0.0f, 0.0f},   // top + bottom == logicalHeight (0 usable height)
+            {1081.0f, 0.0f, 0.0f, 0.0f},    // top > logicalHeight
+            {0.0f, 0.0f, 960.0f, 960.0f},   // left + right == logicalWidth (0 usable width)
+            {0.0f, 0.0f, 1000.0f, 1000.0f}, // left + right > logicalWidth
+        };
+        for (const pal::DisplaySafeAreaInsets& inset : badInsets) {
+            pal::DisplayMetricsSnapshot bad = desktop1080;
+            bad.safeArea = inset;
+            PAL_CHECK(s, tx.StageDisplayMetrics(bad).Code() == ErrorCode::InvalidArgument,
+                      "10F invalid or out-of-bounds safe-area rejected");
+        }
+
+        // Verify committed state, generation, and previously staged entry all survived untouched!
+        PAL_CHECK(s, tx.StagedCount() == 1u && tx.MetricsGeneration() == savedGen &&
+                         tx.CommittedDisplayMetrics() == savedCommitted,
+                  "10F failed stages leave committed and existing staged state completely untouched");
+
+        // Fill remaining 7 slots to reach kMaxStagedDisplayMetrics (8), then verify 9th returns OutOfCapacity.
+        for (size_t k = 1u; k < pal::kMaxStagedDisplayMetrics; ++k) {
+            pal::DisplayMetricsSnapshot sItem = desktop1080;
+            sItem.displayId = static_cast<uint32_t>(100u + k);
+            PAL_CHECK(s, tx.StageDisplayMetrics(sItem).IsOk(), "10F stage up to capacity 8");
+        }
+        PAL_CHECK(s, tx.StagedCount() == pal::kMaxStagedDisplayMetrics &&
+                         tx.Stats().peakQueueDepth == pal::kMaxStagedDisplayMetrics,
+                  "10F queue at full capacity 8");
+        PAL_CHECK(s, tx.StageDisplayMetrics(desktop1080).Code() == ErrorCode::OutOfCapacity &&
+                         tx.Stats().rejectedCapacityCount == 1u && tx.StagedCount() == pal::kMaxStagedDisplayMetrics,
+                  "10F 9th stage fails closed with OutOfCapacity");
+        PAL_CHECK(s, tx.RollbackDisplayMetrics() && tx.StagedCount() == 0u && tx.MetricsGeneration() == savedGen,
+                  "10F rollback drains full queue without advancing generation");
+        PAL_CHECK(s, tx.StageDisplayMetrics(desktop1080).IsOk() && tx.CommitDisplayMetrics().IsOk() &&
+                         tx.MetricsGeneration() == savedGen + 1u,
+                  "10F queue usable again after rollback");
+    }
+
+    out.commits = tx.Stats().committedCount;
+    out.rollbacks = tx.Stats().rollbackCount;
+    out.rejections = tx.Stats().rejectedInvalidCount + tx.Stats().rejectedCapacityCount;
+    s.hash.MixU64(tx.MetricsGeneration());
+    s.hash.MixU64(out.commits);
+    s.hash.MixU64(out.rollbacks);
+    s.hash.MixU64(out.rejections);
+
+    PAL_CHECK(s, alloc.TotalAllocs() == totalAllocsBefore && alloc.ActiveCount() == activeBefore,
+              "Suite 10 strictly zero heap allocations");
+    return out;
+}
+
 bool ParseU64(const char* text, uint64_t& out) noexcept {
     if (!text || text[0] == '\0') {
         return false;
@@ -2786,6 +3344,8 @@ int main(int argc, char** argv) {
     const FuzzSuiteResult sFuzz = RunFuzzSuite(alloc, seed, iters);
     const ReasonMergeSuiteResult sReasonMerge = RunReasonMergeSuite(alloc);
     const AsyncSlotsSuiteResult sAsyncSlots = RunAsyncSlotsSuite(alloc);
+    const HapticsSuiteResult sHaptics = RunHapticsSuite(alloc);
+    const DisplayMetricsSuiteResult sDisplayMetrics = RunDisplayMetricsSuite(alloc);
 
     const MemoryGlobalStats globalStats = accounting.Global();
     const MemoryDomainStats domainStats = accounting.Stats(palDomain);
@@ -2799,10 +3359,12 @@ int main(int argc, char** argv) {
 
     const uint64_t totalChecks = sClock.counters.checks + sLifecycle.counters.checks + sInput.counters.checks +
                                  sVfs.counters.checks + sTicket.counters.checks + sFuzz.counters.checks +
-                                 sReasonMerge.counters.checks + sAsyncSlots.counters.checks;
+                                 sReasonMerge.counters.checks + sAsyncSlots.counters.checks + sHaptics.counters.checks +
+                                 sDisplayMetrics.counters.checks;
     uint64_t totalFailures = sClock.counters.failures + sLifecycle.counters.failures + sInput.counters.failures +
                              sVfs.counters.failures + sTicket.counters.failures + sFuzz.counters.failures +
-                             sReasonMerge.counters.failures + sAsyncSlots.counters.failures;
+                             sReasonMerge.counters.failures + sAsyncSlots.counters.failures +
+                             sHaptics.counters.failures + sDisplayMetrics.counters.failures;
     if (!allocBalanced) {
         ++totalFailures;
     }
@@ -2816,6 +3378,8 @@ int main(int argc, char** argv) {
     overall.MixU64(sFuzz.counters.hash.state);
     overall.MixU64(sReasonMerge.counters.hash.state);
     overall.MixU64(sAsyncSlots.counters.hash.state);
+    overall.MixU64(sHaptics.counters.hash.state);
+    overall.MixU64(sDisplayMetrics.counters.hash.state);
 
     printf("SUITE_CLOCK checks=%llu failures=%llu samples=%llu hash=%016llx\n",
            static_cast<unsigned long long>(sClock.counters.checks),
@@ -2865,6 +3429,19 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(sAsyncSlots.duplicateDrops),
            static_cast<unsigned long long>(sAsyncSlots.restarts),
            static_cast<unsigned long long>(sAsyncSlots.counters.hash.state));
+    printf("SUITE_HAPTICS checks=%llu failures=%llu transitions=%llu pulses=%llu auto_mutes=%llu hash=%016llx\n",
+           static_cast<unsigned long long>(sHaptics.counters.checks),
+           static_cast<unsigned long long>(sHaptics.counters.failures),
+           static_cast<unsigned long long>(sHaptics.transitions), static_cast<unsigned long long>(sHaptics.pulses),
+           static_cast<unsigned long long>(sHaptics.autoMutes),
+           static_cast<unsigned long long>(sHaptics.counters.hash.state));
+    printf("SUITE_DISPLAY_METRICS checks=%llu failures=%llu commits=%llu rollbacks=%llu rejections=%llu hash=%016llx\n",
+           static_cast<unsigned long long>(sDisplayMetrics.counters.checks),
+           static_cast<unsigned long long>(sDisplayMetrics.counters.failures),
+           static_cast<unsigned long long>(sDisplayMetrics.commits),
+           static_cast<unsigned long long>(sDisplayMetrics.rollbacks),
+           static_cast<unsigned long long>(sDisplayMetrics.rejections),
+           static_cast<unsigned long long>(sDisplayMetrics.counters.hash.state));
     printf("ALLOC_DETAIL total_allocs=%llu total_frees=%llu active_count=%llu active_bytes=%llu "
            "invalid_deallocs=%llu cross_deallocs=%llu oom_injected=%llu\n",
            static_cast<unsigned long long>(alloc.TotalAllocs()), static_cast<unsigned long long>(alloc.TotalFrees()),
