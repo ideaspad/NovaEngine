@@ -1,6 +1,5 @@
 #pragma once
 
-#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -372,22 +371,22 @@ struct Counted {
     int value = 0;
 
     Counted() noexcept {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
     }
     explicit Counted(int initial) noexcept : value(initial) {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
     }
     Counted(const Counted& other) noexcept : value(other.value) {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
     }
     Counted(Counted&& other) noexcept : value(other.value) {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
         other.value = -1;
@@ -404,7 +403,7 @@ struct Counted {
         return *this;
     }
     ~Counted() {
-        if (live > INT_MIN) {
+        if (live > INT32_MIN) {
             --live;
         }
     }
@@ -422,22 +421,22 @@ struct FragileElement {
     int value = 0;
 
     FragileElement() noexcept {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
     }
     explicit FragileElement(int initial) noexcept : value(initial) {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
     }
     FragileElement(const FragileElement& other) noexcept : value(other.value) {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
     }
     FragileElement(FragileElement&& other) noexcept : value(other.value) {
-        if (live < INT_MAX) {
+        if (live < INT32_MAX) {
             ++live;
         }
         other.value = -1;
@@ -454,7 +453,7 @@ struct FragileElement {
         return *this;
     }
     ~FragileElement() {
-        if (live > INT_MIN) {
+        if (live > INT32_MIN) {
             --live;
         }
     }
@@ -480,7 +479,7 @@ struct ArrayRelocator<test::FragileElement> {
         if (destination == nullptr) {
             return false;
         }
-        if (test::FragileElement::relocateCalls < INT_MAX) {
+        if (test::FragileElement::relocateCalls < INT32_MAX) {
             ++test::FragileElement::relocateCalls;
         }
         if (test::FragileElement::failAtCall > 0 &&
@@ -496,7 +495,7 @@ struct ArrayRelocator<test::FragileElement> {
         if (destination == nullptr) {
             return false;
         }
-        if (test::FragileElement::relocateCalls < INT_MAX) {
+        if (test::FragileElement::relocateCalls < INT32_MAX) {
             ++test::FragileElement::relocateCalls;
         }
         if (test::FragileElement::failAtCall > 0 &&

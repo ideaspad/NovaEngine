@@ -1,6 +1,5 @@
 #pragma once
 
-#include <assert.h>
 #include <stddef.h>
 #include <string.h>
 #include <type_traits>
@@ -34,11 +33,8 @@ public:
     [[nodiscard]] constexpr const char* begin() const noexcept { return m_data; }
     [[nodiscard]] constexpr const char* end() const noexcept { return m_data != nullptr ? m_data + m_size : nullptr; }
 
-    // Checked in Debug builds. Callers must ensure index < Size().
-    [[nodiscard]] constexpr char operator[](size_t index) const noexcept {
-        assert(m_data != nullptr && index < m_size && "StringView index out of bounds");
-        return m_data[index];
-    }
+    // Unchecked indexing. Callers must ensure index < Size(). Use TryAccess() for bounds-checked access.
+    [[nodiscard]] constexpr char operator[](size_t index) const noexcept { return m_data[index]; }
 
     [[nodiscard]] constexpr const char* TryAccess(size_t index) const noexcept {
         if (m_data == nullptr || index >= m_size) {

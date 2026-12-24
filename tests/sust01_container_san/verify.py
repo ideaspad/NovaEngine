@@ -285,6 +285,19 @@ def _is_writable_dir(path: Path) -> bool:
         return False
 
 
+def _format_emconfig_raw_path(path: Path, label: str) -> str:
+    text = str(path)
+    require(
+        text != ""
+        and "'" not in text
+        and '"' not in text
+        and not text.endswith("\\")
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in text),
+        f"{label} contains characters unsafe for Emscripten config raw string: {text!r}",
+    )
+    return f"r'{text}'"
+
+
 def resolve_toolchain(out: Path) -> tuple[dict[str, str], dict[str, str]]:
     tc_root = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", str(DEFAULT_TOOLCHAIN_ROOT)))
     env = dict(os.environ)
@@ -359,10 +372,10 @@ def resolve_toolchain(out: Path) -> tuple[dict[str, str], dict[str, str]]:
         em_cfg_path = out / "emconfig_san.py"
         binaryen_root = emxx_path.resolve().parent.parent
         em_cfg_path.write_text(
-            f"LLVM_ROOT = {json.dumps(str(llvm_root))}\n"
-            f"BINARYEN_ROOT = {json.dumps(str(binaryen_root))}\n"
-            f"NODE_JS = {json.dumps(str(Path(node_found)))}\n"
-            f"CACHE = {json.dumps(str(em_cache))}\n",
+            f"LLVM_ROOT = {_format_emconfig_raw_path(llvm_root, 'LLVM_ROOT')}\n"
+            f"BINARYEN_ROOT = {_format_emconfig_raw_path(binaryen_root, 'BINARYEN_ROOT')}\n"
+            f"NODE_JS = {_format_emconfig_raw_path(Path(node_found), 'NODE_JS')}\n"
+            f"CACHE = {_format_emconfig_raw_path(em_cache, 'CACHE')}\n",
             encoding="utf-8",
         )
         env["EM_CONFIG"] = str(em_cfg_path)
