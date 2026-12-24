@@ -1,0 +1,101 @@
+# CORE-01～CORE-50 同版工程复核汇总（C26-01 / C26-02）
+
+- **汇总日期**：2026-12-24
+- **起始基线**：`bc8b5af`（合并自 `ad91a17`）
+- **本轮收口提交**：`874b7af`（含 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、6 组未占用源码真实缺陷修复、5 组新增/强化回归套件）
+- **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
+- **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
+
+---
+
+## 一、50 项工作包总览
+
+| 指标 | 数量 | 说明 |
+| --- | --- | --- |
+| 总任务 | 50 | `CORE-01`～`CORE-50` 全覆盖 |
+| 已完成（`Done`） | **17** | 全部经独立复核人复跑确认（`CORE-10, 11, 12, 14, 17, 18, 19, 21, 23, 24, 26, 29, 31, 32, 33, 34, 45`） |
+| 正在开发（`Active`） | 0 | 全部 4 轮子代理已收口，本会话写权全部规范释放 |
+| 等待复核（`Review`） | 0 | 50/50 均由独立复核人完成复跑与逐锚点核对 |
+| 未开始（`Planned` / `Ready`） | 0 | 无遗漏项 |
+| 阻塞（`Blocked`） | **33** | 全部完成实跑验证并留存仓外最小可复现反例；**唯一共性阻塞源为 2026-12-21 基线 `d7763f4` 遗留的 `high20-*` `Review` 锁（207 条）占用需修源码/测试路径**（部分叠加真实硬件 GPU 后端缺测） |
+
+---
+
+## 二、本轮实际修复并合入主线的 16 个核心缺陷（未占用源码写权）
+
+全部严格满足 [ADR-0012](../../docs/adr/0012-stl-boundary.md) 零 STL 约束，经独立复核人重新编译/复跑并通过联合构建（`nova_runtime_gameplay_w10_tests`、`nova_runtime_ui_components_tests`、`nova_wave_integration_tests` 12,940 项、`nova_runtime_2d_purity_probe` 全过 0 泄漏）：
+
+1. **`CORE-11`（`2413196`）`engine/foundation/sequence/array.hpp`**：修复 `RollbackRelocatedElement` 在第 $k$ 次搬移失败时丢弃非 `noexcept` move-only 元素的缺陷（探针从 101 失败 → **978/978 PASS**，MSVC `/W4 /WX` + WASM Rel/ASan/UBSan/LSan 0 泄漏）。
+2. **`CORE-12`（`153b072`）`engine/foundation/memory/lease.hpp`**：修复 `LeaseSpace` 构造期第 1/2 次分配失败时半构造泄漏与允许对无效对象继续分配的问题（系统 N-th OOM 探针 64/64 点全覆盖，从 7 失败 → **22,627/22,627 PASS**）。
+3. **`CORE-14`（`03c5f5e`）`engine/foundation/memory/lease.hpp`**：修复 2 处 `LeaseSpace` 跨帧与同址重建 ABA 生命周期缺陷（新增 `m_crossEpoch` 与单调非零 32 位 `spaceId`，从 15 失败 → **11,430/11,430 PASS** 三端逐位一致）。
+4. **`CORE-09`（`975f4c6`）`engine/platform/core/display_metrics.cpp`**：修复 2 处 `ValidateDisplayMetrics` 缺陷（拒绝越界 `DisplayOrientation` 枚举 + 拒绝浮点精度抵消导致 `SafeViewportWidth()/Height() <= 0`），`tests/harden_pal/verify.py` **8,185 项** 3 档 WASM 0 泄漏通过。
+5. **`CORE-21`（`b915f2f`）`engine/scene/hierarchy/hierarchy.cpp`**：修复 `SetParent(..., keepWorld=true)` 有限输入组合溢出污染后续 `Refresh()` 的缺陷（探针 **1,160,447 项** 4 目标逐位一致 0 泄漏）。
+6. **`CORE-23`（`a081241`）`engine/scene/prefab/prefab.cpp`**：修复 5 处 Prefab/`SwitchScene` 缺陷（D1 未初始化世界校验、D2 `postUnloadCap` 漏算退休/属性上限、D3 `SwitchScene` 派生 UUID 冲突预检缺失导致误毁旧场景、D4 32 处 OOM 报告遗漏错误码、D5 `EncodeCookedPrefabFields` `UINT32_MAX` 溢出保护；从 39 失败 → **318/318 PASS** 4 目标逐位一致 0 泄漏）。
+7. **`CORE-30`（`55a0dc6`）`engine/runtime_2d/presentation/time/{time_types.hpp,clock_domains.hpp,clock_domains.cpp}`**：修复 6 处呈现/UI 时钟域缺陷（P05-D1 `HostBlocked` 恢复含手动暂停边界、P05-D2 暂停误计溢出、P05-D3/D6 `BeginRedrawOnly` 状态污染、P05-D4 非活跃根丢标记、P05-D5 Q16.16 截断 120 FPS 漂移改余数进位精确对齐；经独立复核二次打回修复，**114/114 PASS** 4 目标逐位一致 0 泄漏）。
+
+### 新增与强化自动化回归套件（已合入主线）
+
+- `CORE-07`（`f936c0e`）：`engine/runtime_2d/tests/test_runtime_gameplay_w10.cpp` 新增 `RunCore07TimeControlRegressionTests`。
+- `CORE-04`（`fc3d942`）：`engine/runtime_2d/tests/test_wave_integration.cpp` 新增 19 项旧租约/单次发布/退役内存归零断言（12,940 项通过）。
+- `CORE-19`（`158904d`）：新增 `tests/abi_compat/check_public_headers.py` 与 `test_check_public_headers.py`（214/214 单头独编 + 9/9 负例 STL 检出）。
+- `CORE-26`（`66982a3`）：`tests/stress_hot_reload/` 新增 Phase 0b CORE-26 坏表/版本错配/中断恢复矩阵（4,308 项 0 泄漏）。
+- `CORE-27`（`6c56e99`）：`tests/wire07_generated_bindings/` 新增 `audit_script_bindings.py`、`test_binding_audit.py` 与 `AuditGeneratedTableAgainstClassDb`（306 项 + 错布局/截断/漏项负例拦截）。
+- `CORE-39`（`69a394a`）：`tests/presentation/integration/test_tween_painter_w10.cpp` 补全光栅覆盖、128/129 容量边界与 `GeometryCache2D` 断言。
+- `CORE-47`（`f46cd03`）：`engine/runtime_2d/tests/test_runtime_ui_components.cpp` 新增 Section 8 万项虚拟列表滚动、嵌套滚动与指标回归。
+
+---
+
+## 三、33 项 `Blocked` 核心缺陷索引与解锁后修复清单
+
+> **解除条件**：由 2026-12-21 `high20-*` 原持有人（`high20-lead`、`high20-scene`、`high20-assets`、`high20-memory`、`high20-rhi`、`high20-renderer`、`high20-audio`）释放或交接历史 `Review` 锁后，即可按下方精准文件与最小反例顺序逐项修复并复跑回归。此前已在 `wave13/*` 独立复核暂存的 8 个分支（含 `wave13/rt-telemetry-feel` `e420c34` 直接覆盖 `CORE-07`/`CORE-09` 关键提交点）也可同步评审合入。
+
+| 分组 | 编号 | 已复现核心问题摘要 | 证据与复核 | 阻塞锁持有人 |
+| --- | --- | --- | --- | --- |
+| P0 优先 | CORE-01 | `action_map.py` 死区 `0.12->0.32` 产物不变（`same True`）、局部常量未接线、`dash_strike` 64 位 `comboId` 在 32 位桥截断丢弃 | [CORE-01](CORE-01.md) (`rev-core-p0`) | `high20-lead` |
+| P0 优先 | CORE-02 | 同步 `A↓A↑B↓` 误触发 Chord、`Edge` 丢时间戳、`consumeOnTrigger` 忽略 Chord/低优先级、`EvaluateFrame` 忽略 `EdgeKind::Cancel` | [CORE-02](CORE-02.md) (`rev-core-p0`) | `high20-lead` |
+| P0 优先 | CORE-03 | 构建器接受 `2048² RGBA8` 但运行时封装 `16,777,224 B > 16,777,216 B` 拒绝；`ConfigureRuntime2DAssetBudget` 仅改外层镜像；默认 4 MiB uploadRing 预拦截；失败残留 16 MiB scratch | [CORE-03](CORE-03.md) (`rev-core-p0`) | `high20-assets`, `high20-lead` |
+| P0 优先 | CORE-04 | 运行时热换/租约通过，但 12 个 Wave 10 资源管理函数无公开头文件声明，独立消费者编译失败（24 处 C2039/C3861） | [CORE-04](CORE-04.md) (`rev-r2-core`) | `high20-lead`, `high20-assets` |
+| P0 优先 | CORE-05 | 解释器与 NanoAOT 双端 `world_find_nearest_entity` 截断 128→64 位 UUID，`(1,0)` 与未命中混淆、`(1,7)` 与 `(2,7)` 误改错误实体 | [CORE-05](CORE-05.md) (`rev-core-p0`) | `high20-lead` |
+| P0 优先 | CORE-06 | 实测 `SceneWorld` vs daScript/NanoAOT 存在 6 处分歧（未激活实体、`layerMask=0`、偏心/旋转/剪切精灵、513 上限、溢出不对称） | [CORE-06](CORE-06.md) (`rev-r2-core`) | `high20-lead` |
+| P0 优先 | CORE-07 | `PostUpdate` 回滚未撤销 `KernelTimeScaleController` 的 `timeScale=0.5`/`hitstop=100ms` 泄漏（已暂存修复 `wave13/rt-telemetry-feel` `e420c34`） | [CORE-07](CORE-07.md) (`rev-core-p0`) | `high20-lead`, `high20-scene` |
+| P0 优先 | CORE-08 | Spine 4.2 组合换装/混合表/跨步目标/骨骼挂点与事件→VFX 均为测试助手，未接入 `Runtime2DApp::AdvanceFrame` 与双脚本正式入口 | [CORE-08](CORE-08.md) (`rev-core-p0`) | `high20-lead` |
+| P0 优先 | CORE-09 | PAL 已修 2 缺陷并通过，但脚本 `TriggerHapticsPulse` 落空至未读计数且 Windows/Web 宿主未接入 `AttachHapticsSink`/`DisplayMetrics` | [CORE-09](CORE-09.md) (`rev-r2-core`) | `high20-lead` |
+| 基础设施 | CORE-13 | 核心记账通过；`memory_residency.hpp` 复现 4 缺陷（非法域 `trusted=1`、未过滤未信零值、并发撕裂 88.3%、峰值误取现值） | [CORE-13](CORE-13.md) (`rev-r2-core`) | `high20-memory` |
+| 基础设施 | CORE-15 | 核心 JobSystem 取消/排空通过；`tests/job_stress` 存在 2 处测试套缺陷（`verify.py` 误报 `<windows.h>` 与 `LNK1120` 缺 `nova_extension`） | [CORE-15](CORE-15.md) (`rev-core-infra`) | `high20-lead` |
+| 基础设施 | CORE-16 | 核心多线程确定性归并通过；无栅栏多错批首错按线程数分歧（F1）且 `check04_job_gameplay` 仍残留历史 ADR-0021 禁 MSVC（F2） | [CORE-16](CORE-16.md) (`rev-r2-core`) | `high20-lead` |
+| 基础设施 | CORE-20 | 引擎稳态 0 分配通过（2,830 项）；`bud02_memory_attribution/verify.py` 白名单缺本机 Chrome `159.0.8154.113` | [CORE-20](CORE-20.md) (`rev-r3-sim`) | `high20-assets` |
+| 场景运行时 | CORE-22 | 动态空间查询对等 323k 项通过并给出统一网格分界结论；复现 `DEFECT-CORE22-01`（脏子节点溢出污染 `outHandles[0]`）+ 上游 `CORE-06` | [CORE-22](CORE-22.md) (`rev-r3-sim`) | `high20-lead` |
+| 场景运行时 | CORE-25 | 5/6 固定步事务段通过（35/35 + 86/90）；Time/Haptics 段复现 `CORE-07`/`CORE-09` | [CORE-25](CORE-25.md) (`rev-r3-sim`) | `high20-lead`, `high20-scene` |
+| 场景运行时 | CORE-27 | WIRE-07 + 新审计门禁通过；定位 23 项脚本绑定覆盖/截断/误差缺陷（P0=8, P1=11, P2=4） | [CORE-27](CORE-27.md) (`rev-r2-scene`) | `high20-memory`, `high20-lead` |
+| 场景运行时 | CORE-28 | 差分框架与单步注错捕获（Step 6）通过；现网复现 U1–U4（`entity_custom` 与 `CORE-06` 分歧） | [CORE-28](CORE-28.md) (`rev-r3-sim`) | `high20-lead` |
+| 场景运行时 | CORE-30 | `presentation/time/` 已修 6 缺陷并通过；`kernel.cpp:1090` K-D1（30 FPS 中帧停顿静默丢 1 步）与 `runtime_app_render.cpp:1335` K-D5 受锁阻塞 | [CORE-30](CORE-30.md) (`rev-r3-sim`) | `high20-scene`, `high20-lead` |
+| 图形表现 | CORE-35 | 目录纹理事务通过；复现 `renderer_2d.cpp` 3 项 P1 缺陷（失败重试双递增版本、未绘制旧租约被提前销毁、同步 `WaitIdle`） | [CORE-35](CORE-35.md) (`rev-r3-render`) | `high20-lead`, `high20-rhi` |
+| 图形表现 | CORE-36 | Camera2D/Targets/Null Runtime2DApp 全面通过；WASM WebGL2 链被 `runtime_project_textures.cpp:949` `-Wunused-but-set-variable` 阻断 | [CORE-36](CORE-36.md) (`rev-r3-render`) | `high20-lead` |
+| 图形表现 | CORE-37 | 官方 Spine 4.2 多视图与事件去重通过；复现 3 项内部缺陷（皮肤变更未废止异步姿态、旧 `advanceSeq` 覆盖新态、>64 事件静默截断） | [CORE-37](CORE-37.md) (`rev-r2-gfxui`) | `high20-lead` |
+| 图形表现 | CORE-38 | 7 套 VFX 测试全过；复现同批重复事件双触发（D1）与规则缺少 `expectedPlayGeneration` 触发同 ID 新实例（D2） | [CORE-38](CORE-38.md) (`rev-r2-gfxui`) | `high20-lead` |
+| 图形表现 | CORE-39 | 几何/裁剪/128-129 容量/零泄漏通过；稳态叠加层每帧 270 次分配（未接 `GeometryCache2D`）且无公开头 | [CORE-39](CORE-39.md) (`rev-core-gfx`) | `high20-lead` |
+| 图形表现 | CORE-40 | Null/CPU 组合帧 582 项 + 48 轮零增长通过；真 GPU 像素读回未测且回归文件受锁 | [CORE-40](CORE-40.md) (`rev-r3-render`) | `high20-lead` |
+| UI 与文字 | CORE-41 | 字形/中英/回退/COLR 彩色 Emoji 通过；`glyph_atlas.cpp:1243-1275` 紧预算彩色页失败未回滚 `colorMemoryBytesAllocated` 阻断重试 | [CORE-41](CORE-41.md) (`rev-r2-gfxui`) | `high20-lead` |
+| UI 与文字 | CORE-42 | Unicode/ZWJ/UTF-8 23k+77k+3.5k 项通过；`UiSystem` 未消费 `loc::LayoutParagraph` 且 `complex_text.cpp` 存在 G-02/G-03 分歧 | [CORE-42](CORE-42.md) (`rev-r3-ui`) | `high20-lead` |
+| UI 与文字 | CORE-43 | DirectWrite OpenType 阿拉伯文整形与 UAX #9 通过；`rmlui_bridge.cpp:584` 误判阿拉伯-印度数字为强 RTL、`rmlui_font_bridge.cpp:1244` 回退错序 | [CORE-43](CORE-43.md) (`rev-r3-ui`) | `high20-lead` |
+| UI 与文字 | CORE-44 | Win32 IMM32/Web/Android JNI/窗口栈通过；直调 `UiSystem` 合成事件存在 D-01..D-04（点击切焦残留 `composing`、合成删键劈开 ZWJ） | [CORE-44](CORE-44.md) (`rev-r3-ui`) | `high20-audio`, `high20-lead` |
+| UI 与文字 | CORE-46 | 窗口栈 21/21 5,410 项通过；缺手柄 UI 导航切换（GAP-46-01）且键盘 Enter 绕过确认框武装延迟且不自动关闭（GAP-46-02） | [CORE-46](CORE-46.md) (`rev-r3-ui`) | `high20-lead` |
+| UI 与文字 | CORE-47 | 万项 0 分配滚动 4,494 项通过；`FeedWheel` 未路由至 UI（G-01）且隐藏元素保留焦点（G-03） | [CORE-47](CORE-47.md) (`rev-r3-ui`) | `high20-audio`, `high20-lead` |
+| UI 与文字 | CORE-48 | 窗口栈 21/21 + 718 项通过；`<nova-view>` 命中/点击绕过 Modal 屏障（G-01 `runtime_app_render.cpp:3541-3635`） | [CORE-48](CORE-48.md) (`rev-r3-ui`) | `high20-lead` |
+| UI 与文字 | CORE-49 | DATA-03 Chrome WebGL2 103/103 + 344 项通过；复现 4 项 P1 UI 热换缺陷（主题失败泄漏重试、坏字体未拒、UI 纹理未原地热换/释放、缺原子协调器） | [CORE-49](CORE-49.md) (`rev-r4-final`) | `high20-lead`, `high20-audio` |
+| UI 与文字 | CORE-50 | Spine 4.2 + UI + VFX 1,043 项与同设备 25 轮零斜率通过；复现 P2 `DEFECT-CORE50-01`（`RenderPipeline::m_committedVersions` 随 `RebindDevice` 增长 +128 B/次，关停释放）及上游受锁项 | [CORE-50](CORE-50.md) (`rev-r4-final`) | `high20-lead` |
+
+---
+
+## 四、已通过独立复核但待解历史锁合入的本地暂存分支（`wave13/*`）
+
+以下 8 个分支已在启动 `CORE-01..50` 前完成双审独立验证，因遵守 `AGENTS.md` 不越权写入 `high20-*` 历史锁而保留于本地分支：
+
+- `wave13/rt-telemetry-feel`（`e420c34`）：C23/C24 实时 `FrameTiming`/`RenderBatchShader` 遥测 + `CommitStagedWave12FeelOps`（直接解决 `CORE-07` 与 `CORE-09` 的脚本提交点与回滚问题）
+- `wave13/wstack-scene-policy`（`ddcbcab`）：C16 跨场景窗口策略与系统中断恢复（`WSTACK-22..24`，24/24 6,027 项通过）
+- `wave13/rendergraph-diag`（`cb4b327`）：C09 RenderGraph 执行诊断、多视口安全区裁剪与设备代次重置恢复（`C09-05..07`）
+- `wave13/rhi-leak-attrib`（`6f4ff7e`）：C07 RHI 分类资源泄漏账本与延迟队列背压诊断（`GPU-09..12`，6,257 项）
+- `wave13/android-haptics`（`a7eaab6`）：Android 宿主 `DisplayMetricsTransaction` 与自动静音震动契约（Windows 主机 267 项）
+- `wave13/ios-haptics`（`74ca2a5`）：iOS/Metal 宿主 `DisplayMetricsTransaction`/ProMotion 与自动静音震动契约（Windows 主机 239 项，`MAC-HANDOFF-REQUIRED`）
+- `wave13/qa-shader-gate`（`a7ebf57`）：QA CLI `03_shader_audit` NVSH 校验门禁与仓外 E2E 串联（44/44 + 7/7）
+- `wave13/docs-w12-sync`（`29eb68e`）：Wave 12 同步文档

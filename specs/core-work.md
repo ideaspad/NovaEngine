@@ -1,6 +1,6 @@
 # 核心引擎研发与派工台账
 
-**2026-12-24 · 起始基线 `ad91a17` / 当前核验基线 `fd2e400` · 17 Done · 31 Blocked · 2 Planned（Round 1–3 共 48 项经独立复核合入，Round 4 收口 CORE-49/50 与同版工程复核）。** 本页接续 [Wave 11 交接](../docs/HANDOFF.md) 和 [运行链整改](maturity-work.md)。后续状态以各行登记为准。先把离线二维引擎的功能、基础设施和跨模块正确性做好，保留必要的性能、设备和异常验证。独立游戏、盲测、商业签名与渠道准备留给后续阶段，原验收责任和发布门禁不变。
+**2026-12-24 · 起始基线 `ad91a17` / 当前核验基线 `874b7af` · 17 Done · 33 Blocked · 0 Planned（全部 50 项经 4 轮 20 子代理并行实跑、最小反例复现/源码修复与独立复核；汇总见 [同版工程复核](../reports/core/CORE-FINAL-AUDIT.md)）。** 本页接续 [Wave 11 交接](../docs/HANDOFF.md) 和 [运行链整改](maturity-work.md)。后续状态以各行登记为准。先把离线二维引擎的功能、基础设施和跨模块正确性做好，保留必要的性能、设备和异常验证。独立游戏、盲测、商业签名与渠道准备留给后续阶段，原验收责任和发布门禁不变。
 
 [按编号查验收](../docs/engineering/CORE_ACCEPTANCE.md) · [原 C 组任务](009-industrial/work.md) · [候选范围](coverage.md) · [协作规程](../docs/engineering/COLLABORATION.md) · [测试指南](../docs/engineering/TESTING.md) · [完成标准](../docs/engineering/DEFINITION_OF_DONE.md)
 
@@ -122,12 +122,12 @@ CORE 是本批子项编号。原编号列给出主责，跨领域改动仍须与
 | [CORE-46](../docs/engineering/CORE_ACCEPTANCE.md#core-46) 焦点与事件分派 | C16-01 | 03 | 02,09 | `engine/ui/window_stack/` `engine/runtime_2d/runtime_app_input.cpp` | Blocked | `7ec40b9c` / `CORE-46@b5680c0`（`c0dbbca` 窗口栈通过，复现 GAP-46-01/02 被 `high20-lead` Review 占） / [CORE-46](../reports/core/CORE-46.md)（`rev-r3-ui` 复核） |
 | [CORE-47](../docs/engineering/CORE_ACCEPTANCE.md#core-47) 虚拟列表与滚动 | C15-01 | 03 | 45 | `engine/ui/` | Blocked | `7ec40b9c` / `CORE-47@b5680c0`（`f46cd03` 万项 0 分配滚动通过，复现 G-01/03 被 `high20-*` Review 占） / [CORE-47](../reports/core/CORE-47.md)（`rev-r3-ui` 复核） |
 | [CORE-48](../docs/engineering/CORE_ACCEPTANCE.md#core-48) 跨窗口生命周期 | C16-01 | 03,06 | 45,46 | `engine/ui/window_stack/` `engine/runtime_2d/runtime_ui_transaction.cpp` | Blocked | `7ec40b9c` / `CORE-48@b5680c0`（`fd2e400` 窗口栈通过，复现 `<nova-view>` 模态穿透 G-01 被 `high20-lead` 占） / [CORE-48](../reports/core/CORE-48.md)（`rev-r3-ui` 复核） |
-| [CORE-49](../docs/engineering/CORE_ACCEPTANCE.md#core-49) UI 热换与恢复 | C15-01 | 02,03 | 04,48 | `engine/runtime_2d/runtime_app_ui_assets.cpp` `engine/ui/` | Planned | — / — / — |
-| [CORE-50](../docs/engineering/CORE_ACCEPTANCE.md#core-50) UI 与表现综合回归 | C22-03 | 03,05,06 | 30,40,43,44,47,49 | `engine/runtime_2d/runtime_app_render.cpp` `engine/runtime_2d/runtime_ui_transaction.cpp` | Planned | — / — / — |
+| [CORE-49](../docs/engineering/CORE_ACCEPTANCE.md#core-49) UI 热换与恢复 | C15-01 | 02,03 | 04,48 | `engine/runtime_2d/runtime_app_ui_assets.cpp` `engine/ui/` | Blocked | `7ec40b9c` / `CORE-49@0209d43`（`85429f3` DATA-03 WebGL2 103/103+344 项通过；P1 G-01..04 被 `high20-*` Review 占） / [CORE-49](../reports/core/CORE-49.md)（`rev-r4-final` 复核） |
+| [CORE-50](../docs/engineering/CORE_ACCEPTANCE.md#core-50) UI 与表现综合回归 | C22-03 | 03,05,06 | 30,40,43,44,47,49 | `engine/runtime_2d/runtime_app_render.cpp` `engine/runtime_2d/runtime_ui_transaction.cpp` | Blocked | `7ec40b9c` / `CORE-50@0209d43`（`874b7af` Spine 4.2+UI+VFX 1,043 项通过；P2 DEFECT-CORE50-01 与上游锁阻塞） / [CORE-50](../reports/core/CORE-50.md)（`rev-r4-final` 复核） |
 
 ## 6 同版工程复核
 
-由 C26-01 冻结清单，C26-02 组织独立回读。按[验收矩阵末节](../docs/engineering/CORE_ACCEPTANCE.md#同版工程复核)核对全部 50 行，分列已验证、失败、未测、阻塞和经复核的 N/A。没有额外 CORE 编号。CORE-10 的早期审查可先交，最终复核引用更新后的证据，不把只读审查计成修复。
+由 C26-01 冻结清单，C26-02 组织独立回读。按[验收矩阵末节](../docs/engineering/CORE_ACCEPTANCE.md#同版工程复核)核对全部 50 行，分列已验证、失败、未测、阻塞和经复核的 N/A。没有额外 CORE 编号。CORE-10 的早期审查可先交，最终复核引用更新后的证据，不把只读审查计成修复。本轮 50/50 汇总与阻塞解除清单见 [CORE-FINAL-AUDIT](../reports/core/CORE-FINAL-AUDIT.md)。
 
 **交接消息模板**
 
