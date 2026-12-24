@@ -60,7 +60,7 @@ void ReleaseHandlerLock() noexcept { g_assertHandlerLock.store(0u, std::memory_o
 void SetAssertHandler(AssertHandlerFn handler, void* userData) noexcept {
     AcquireHandlerLock();
     g_assertHandler = handler;
-    g_assertUserData = userData;
+    g_assertUserData = (handler != nullptr) ? userData : nullptr;
     ReleaseHandlerLock();
 }
 
@@ -93,15 +93,27 @@ AssertAction ReportAssertFailure(const AssertEvent& event) noexcept {
         case AssertTier::Verify:
             g_verifyFailures.fetch_add(1, std::memory_order_relaxed);
             break;
+        default:
+            g_assertFailures.fetch_add(1, std::memory_order_relaxed);
+            break;
     }
 
-    AssertAction action = AssertAction::Continue;
 #if NOVA_DIAG_IS_DEBUG
-    action = AssertAction::Break;
+    constexpr AssertAction kDefaultAction = AssertAction::Break;
 #elif NOVA_DIAG_IS_SHIPPING
-    action = AssertAction::Degrade;
+    constexpr AssertAction kDefaultAction = AssertAction::Degrade;
 #else
-    action = AssertAction::Continue;
+    constexpr AssertAction kDefaultAction = AssertAction::Continue;
+#endif
+    AssertAction action = kDefaultAction;
+
+    AssertEvent effectiveEvent = event;
+#if NOVA_DIAG_IS_SHIPPING
+    effectiveEvent.expression = nullptr;
+    effectiveEvent.file = nullptr;
+    effectiveEvent.line = 0u;
+    effectiveEvent.message = nullptr;
+    effectiveEvent.redacted = true;
 #endif
 
     AssertHandlerFn handler = nullptr;
@@ -111,7 +123,10 @@ AssertAction ReportAssertFailure(const AssertEvent& event) noexcept {
     userData = g_assertUserData;
     ReleaseHandlerLock();
     if (handler != nullptr) {
-        action = handler(userData, event);
+        action = handler(userData, effectiveEvent);
+        if (action != AssertAction::Continue && action != AssertAction::Break && action != AssertAction::Degrade) {
+            action = kDefaultAction;
+        }
     }
 
     if (action == AssertAction::Break) {

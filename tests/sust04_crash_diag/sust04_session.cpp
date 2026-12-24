@@ -86,6 +86,415 @@ ReclaimCallbackResult ReclaimColdAssets(void* userData, const ReclaimRequest& re
     return res;
 }
 
+struct R7AssertCapture {
+    uint32_t count = 0;
+    AssertEvent last{};
+    AssertAction returnAction = AssertAction::Continue;
+};
+
+AssertAction R7AssertHandler(void* userData, const AssertEvent& event) noexcept {
+    auto* cap = static_cast<R7AssertCapture*>(userData);
+    ++cap->count;
+    cap->last = event;
+    return cap->returnAction;
+}
+
+ReclaimCallbackResult R7NoopReclaim(void*, const ReclaimRequest&, MemoryTagRegistry&) noexcept {
+    ReclaimCallbackResult res{};
+    res.status = ErrorCode::Ok;
+    return res;
+}
+
+void RunRound7HardeningChecks() noexcept {
+    // R7-1: CpuProfiler scope nesting depth overflow (64 open, 16 named), unbalanced Begin/End,
+    //       name pointer lifetime, thread-id collisions, timestamp monotonicity & overflow.
+    static CpuProfiler profA;
+    static CpuProfiler profB;
+    profA.Reset();
+    profB.Reset();
+    profA.SetOverflowPolicy(RingOverflowPolicy::DropNewest);
+
+    // Scope nesting depth exact capacity (64) + 65th overflow.
+    CpuScopeToken nested[CpuProfiler::kMaxOpenScopes]{};
+    bool all64Opened = true;
+    for (size_t i = 0u; i < CpuProfiler::kMaxOpenScopes; ++i) {
+        nested[i] = profA.BeginScope("Nest", 1u, 10u, 1000u + i * 10u, i);
+        if (!nested[i].active) {
+            all64Opened = false;
+        }
+    }
+    Check(all64Opened, "R7-DIAG CpuProfiler opens exact kMaxOpenScopes (64) nested scopes");
+    const CpuScopeToken overflowTok = profA.BeginScope("Nest", 1u, 10u, 5000u, 99u);
+    Check(!overflowTok.active, "R7-DIAG CpuProfiler rejects 65th concurrent open scope");
+
+    // Closing an inner slot frees capacity for a new open scope.
+    Check(profA.EndScope(nested[31], 10u, 6000u) == ErrorCode::Ok, "R7-DIAG CpuProfiler closes inner nested scope");
+    const CpuScopeToken reopened = profA.BeginScope("Nest", 1u, 10u, 6100u, 100u);
+    Check(reopened.active, "R7-DIAG CpuProfiler reuses freed open-scope slot");
+
+    // Double-End and default/invalid token rejection.
+    Check(profA.EndScope(nested[31], 10u, 6200u) == ErrorCode::InvalidHandle,
+          "R7-DIAG CpuProfiler rejects double EndScope on already-closed token");
+    Check(profA.EndScope(CpuScopeToken{}, 10u, 6200u) == ErrorCode::InvalidHandle,
+          "R7-DIAG CpuProfiler rejects EndScope on default inactive token");
+    Check(profB.EndScope(reopened, 10u, 6300u) == ErrorCode::InvalidHandle,
+          "R7-DIAG CpuProfiler rejects token owned by another profiler instance");
+
+    // Timestamp monotonicity: backward endNs rejected and leaves scope still open.
+    Check(profA.EndScope(reopened, 10u, 6099u) == ErrorCode::InvalidArgument,
+          "R7-DIAG CpuProfiler rejects backward endNs < startNs");
+    Check(profA.EndScope(reopened, 10u, 6100u) == ErrorCode::Ok,
+          "R7-DIAG CpuProfiler accepts zero-duration endNs == startNs after rejected backward close");
+
+    // Close remaining 63 open scopes cleanly (reverse order).
+    bool allClosed = true;
+    for (size_t i = CpuProfiler::kMaxOpenScopes; i > 0u; --i) {
+        if (i - 1u == 31u) {
+            continue;
+        }
+        if (profA.EndScope(nested[i - 1u], 10u, 7000u + i) != ErrorCode::Ok) {
+            allClosed = false;
+        }
+    }
+    Check(allClosed, "R7-DIAG CpuProfiler closes all remaining nested scopes cleanly");
+
+    // Named-scope exact capacity (16) + 17th overflow + invalid names + Reset stale-token protection.
+    profA.Reset();
+    bool named16Ok = true;
+    for (size_t i = 0u; i < CpuProfiler::kMaxNamedScopes; ++i) {
+        char nameBuf[32]{};
+        snprintf(nameBuf, sizeof(nameBuf), "Scope_%02zu", i);
+        const CpuScopeToken t = profA.BeginScope(StringView(nameBuf), 2u, 1u, 100u);
+        // Poison stack buffer immediately to verify zero dangling name pointers!
+        memset(nameBuf, 'Z', sizeof(nameBuf) - 1u);
+        if (!t.active || profA.EndScope(t, 1u, 200u) != ErrorCode::Ok) {
+            named16Ok = false;
+        }
+    }
+    Check(named16Ok && profA.ScopeCount() == CpuProfiler::kMaxNamedScopes,
+          "R7-DIAG CpuProfiler accepts exact kMaxNamedScopes (16) and copies name strings by value");
+    Check(profA.FindScopeHistogram("Scope_00") != nullptr && profA.FindScopeHistogram("Scope_15") != nullptr,
+          "R7-DIAG CpuProfiler stored scope names remain intact after caller stack buffer overwrite");
+    Check(!profA.BeginScope("Scope_16_Over", 2u, 1u, 300u).active,
+          "R7-DIAG CpuProfiler rejects 17th distinct scope name");
+
+    char exact32[33]{};
+    memset(exact32, 'a', 32u);
+    const char nulName[] = {'b', 'a', '\0', 'd'};
+    Check(!profA.BeginScope(StringView(), 2u, 1u, 300u).active &&
+                  !profA.BeginScope(StringView(exact32, 32u), 2u, 1u, 300u).active &&
+                  !profA.BeginScope(StringView(nulName, sizeof(nulName)), 2u, 1u, 300u).active,
+          "R7-DIAG CpuProfiler rejects empty, 32-byte (>=32), and embedded-NUL scope names");
+
+    // Stale token after Reset() (even when new scope reuses slot 0 with identical parameters).
+    profA.Reset();
+    const CpuScopeToken beforeReset = profA.BeginScope("Stale", 1u, 7u, 500u);
+    Check(beforeReset.active, "R7-DIAG CpuProfiler opens scope before Reset");
+    profA.Reset();
+    const CpuScopeToken afterReset = profA.BeginScope("Stale", 1u, 7u, 500u);
+    Check(afterReset.active && beforeReset.generation != afterReset.generation,
+          "R7-DIAG CpuProfiler preserves monotonic generation across Reset");
+    Check(profA.EndScope(beforeReset, 7u, 600u) == ErrorCode::InvalidHandle,
+          "R7-DIAG CpuProfiler rejects stale token from before Reset");
+    Check(profA.EndScope(afterReset, 7u, 600u) == ErrorCode::Ok,
+          "R7-DIAG CpuProfiler closes post-Reset scope cleanly");
+
+    // Thread-id collisions (0, 1, 2, UINT32_MAX) + near-UINT64_MAX & full-range timestamps.
+    profA.Reset();
+    const CpuScopeToken tid0 = profA.BeginScope("Collide", 3u, 0u, UINT64_MAX - 5000u);
+    const CpuScopeToken tid1 = profA.BeginScope("Collide", 3u, 1u, 0u);
+    const CpuScopeToken tid2 = profA.BeginScope("Collide", 3u, 2u, 100u);
+    const CpuScopeToken tidMax = profA.BeginScope("Collide", 3u, UINT32_MAX, 200u);
+    Check(tid0.active && tid1.active && tid2.active && tidMax.active,
+          "R7-DIAG CpuProfiler tracks identical scope names across boundary threadIds without collision");
+    Check(profA.EndScope(tid1, 2u, 500u) == ErrorCode::CrossContext && profA.CrossThreadRejectCount() == 1u,
+          "R7-DIAG CpuProfiler rejects cross-thread close and increments reject counter");
+    Check(profA.EndScope(tid0, 0u, UINT64_MAX) == ErrorCode::Ok &&
+                  profA.EndScope(tid1, 1u, UINT64_MAX) == ErrorCode::Ok &&
+                  profA.EndScope(tid2, 2u, 300u) == ErrorCode::Ok &&
+                  profA.EndScope(tidMax, UINT32_MAX, 400u) == ErrorCode::Ok,
+          "R7-DIAG CpuProfiler closes boundary threadId and UINT64_MAX timestamp scopes without overflow/UB");
+
+    // R7-2: TelemetryRingBuffer exact capacity, DropNewest vs OverwriteOldest, and wrap-around.
+    TelemetryRingBuffer<uint32_t, 4u> ring(RingOverflowPolicy::DropNewest);
+    Check(ring.Push(10u) && ring.Push(20u) && ring.Push(30u) && ring.Push(40u),
+          "R7-DIAG TelemetryRingBuffer fills exact capacity (4)");
+    Check(ring.IsFull() && ring.Size() == 4u && ring.DroppedCount() == 0u && !ring.Push(50u) &&
+                  ring.DroppedCount() == 1u && ring.TotalPushed() == 4u && ring.PeekAt(4u) == nullptr,
+          "R7-DIAG TelemetryRingBuffer DropNewest rejects 5th push and counts drop");
+    uint32_t popped = 0u;
+    Check(ring.Pop(popped) && popped == 10u && ring.Pop(popped) && popped == 20u && ring.Push(50u) && ring.Push(60u),
+          "R7-DIAG TelemetryRingBuffer wraps cleanly on Pop+Push");
+    Check(*ring.PeekAt(0u) == 30u && *ring.PeekAt(1u) == 40u && *ring.PeekAt(2u) == 50u && *ring.PeekAt(3u) == 60u,
+          "R7-DIAG TelemetryRingBuffer preserves exact FIFO order across wrap boundary");
+
+    ring.Reset();
+    ring.SetPolicy(RingOverflowPolicy::OverwriteOldest);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        Check(ring.Push(i), "R7-DIAG TelemetryRingBuffer OverwriteOldest push succeeds");
+    }
+    Check(ring.Size() == 4u && ring.OverwrittenCount() == 2u && ring.TotalPushed() == 6u && *ring.PeekAt(0u) == 2u &&
+                  *ring.PeekAt(3u) == 5u,
+          "R7-DIAG TelemetryRingBuffer OverwriteOldest evicts oldest and tracks overwrite count");
+    for (uint32_t expected = 2u; expected <= 5u; ++expected) {
+        Check(ring.Pop(popped) && popped == expected, "R7-DIAG TelemetryRingBuffer drains wrapped items in order");
+    }
+    Check(ring.IsEmpty() && !ring.Pop(popped), "R7-DIAG TelemetryRingBuffer Pop on empty returns false");
+
+    // CpuProfiler event ring capacity-exact (64) DropNewest vs OverwriteOldest.
+    profA.Reset();
+    profA.SetOverflowPolicy(RingOverflowPolicy::DropNewest);
+    for (uint64_t i = 0u; i < CpuProfiler::kEventRingCapacity + 2u; ++i) {
+        const CpuScopeToken t = profA.BeginScope("RingCap", i, 1u, i * 1000u);
+        (void)profA.EndScope(t, 1u, i * 1000u + 500u);
+    }
+    Check(profA.EventRing().Size() == CpuProfiler::kEventRingCapacity && profA.EventRing().DroppedCount() == 2u &&
+                  profA.EventRing().PeekAt(0u)->frameId == 0u &&
+                  profA.EventRing().PeekAt(CpuProfiler::kEventRingCapacity - 1u)->frameId ==
+                          CpuProfiler::kEventRingCapacity - 1u,
+          "R7-DIAG CpuProfiler EventRing capacity-exact DropNewest drops 65th/66th");
+
+    profA.Reset();
+    profA.SetOverflowPolicy(RingOverflowPolicy::OverwriteOldest);
+    for (uint64_t i = 0u; i < CpuProfiler::kEventRingCapacity + 3u; ++i) {
+        const CpuScopeToken t = profA.BeginScope("RingCap", i, 1u, i * 1000u);
+        (void)profA.EndScope(t, 1u, i * 1000u + 500u);
+    }
+    Check(profA.EventRing().Size() == CpuProfiler::kEventRingCapacity && profA.EventRing().OverwrittenCount() == 3u &&
+                  profA.EventRing().PeekAt(0u)->frameId == 3u &&
+                  profA.EventRing().PeekAt(CpuProfiler::kEventRingCapacity - 1u)->frameId ==
+                          CpuProfiler::kEventRingCapacity + 2u,
+          "R7-DIAG CpuProfiler EventRing capacity-exact OverwriteOldest wraps cleanly");
+
+    // R7-3: Histogram & GpuTimestampCorrelator non-finite / overflow / 64-bit wrap inputs.
+    Histogram hist;
+    Check(!hist.RecordMs(NAN) && !hist.RecordMs(INFINITY) && !hist.RecordMs(-INFINITY) && !hist.RecordMs(-0.01) &&
+                  hist.InvalidCount() == 4u && hist.Count() == 0u,
+          "R7-DIAG Histogram rejects NaN/Inf/negative samples");
+    Check(hist.RecordMs(0.0) && hist.RecordMs(1e20) && hist.Count() == 2u && hist.Min().value == 0.0,
+          "R7-DIAG Histogram handles zero and huge finite ms without UB");
+
+    static GpuTimestampCorrelator gpuEdge;
+    gpuEdge.Reset();
+    {
+        char passBuf[32] = "WrapPass64";
+        Check(gpuEdge.SubmitPass(10u, 701u, StringView(passBuf), 0u) == ErrorCode::Ok,
+              "R7-DIAG GpuTimestampCorrelator submit 64-bit wrap pass");
+        memset(passBuf, 'Q', sizeof(passBuf) - 1u);
+    }
+    GpuReadbackResult wrap64{};
+    wrap64.queryId = 701u;
+    wrap64.readbackFrameId = 12u;
+    wrap64.startTicks = UINT64_MAX - 99u;
+    wrap64.endTicks = 100u; // (100 - (MAX-99)) == 200 ticks
+    wrap64.timestampPeriodNs = 1000.0; // 200 us == 0.2 ms
+    wrap64.tickWrapMask = UINT64_MAX;
+    GpuPassSample wrapOut{};
+    Check(gpuEdge.CompleteReadback(wrap64, wrapOut) == ErrorCode::Ok && wrapOut.durationMs.IsAvailable() &&
+                  fabs(wrapOut.durationMs.value - 0.2) < 1e-6 && strcmp(wrapOut.passName, "WrapPass64") == 0,
+          "R7-DIAG GpuTimestampCorrelator 64-bit wrap & copied passName exact");
+
+    Check(gpuEdge.SubmitPass(11u, 702u, "BadPeriod", 0u) == ErrorCode::Ok,
+          "R7-DIAG GpuTimestampCorrelator submit bad-period pass");
+    GpuReadbackResult badPeriod{};
+    badPeriod.queryId = 702u;
+    badPeriod.readbackFrameId = 12u;
+    badPeriod.timestampPeriodNs = NAN;
+    GpuPassSample badOut{};
+    Check(gpuEdge.CompleteReadback(badPeriod, badOut) == ErrorCode::Ok &&
+                  badOut.durationMs.state == MetricState::Unavailable &&
+                  badOut.durationMs.reason == UnavailableReason::UnsupportedBackend,
+          "R7-DIAG GpuTimestampCorrelator NaN period reports Unavailable(UnsupportedBackend)");
+
+    // R7-4: Assert macro short-circuiting, Shipping redaction defense-in-depth, and invalid enum hardening.
+    ResetAssertStats();
+    R7AssertCapture cap{};
+    SetAssertHandler(&R7AssertHandler, &cap);
+
+    int msgEval = 0;
+    int errEval = 0;
+    int exprEval = 0;
+    NOVA_ASSERT(true, (++msgEval, "never_eval_on_pass"));
+    const ErrorCode vPass =
+            NOVA_VERIFY((++exprEval, true), (++errEval, ErrorCode::InvalidState), (++msgEval, "never_eval_on_pass"));
+    Check(vPass == ErrorCode::Ok && exprEval == 1 && errEval == 0 && msgEval == 0,
+          "R7-DIAG NOVA_ASSERT/NOVA_VERIFY short-circuit msg/errCode when condition is true");
+
+    int failMsgEval = 0;
+    const ErrorCode vFail = NOVA_VERIFY((++exprEval, false), ErrorCode::Ok, (++failMsgEval, "fail_msg"));
+    Check(vFail == ErrorCode::InternalError && exprEval == 2,
+          "R7-DIAG NOVA_VERIFY normalizes Ok errorCode to InternalError on failure");
+#if NOVA_DIAG_IS_SHIPPING
+    Check(failMsgEval == 0 && cap.last.redacted && cap.last.expression == nullptr && cap.last.file == nullptr &&
+                  cap.last.message == nullptr,
+          "R7-DIAG Shipping NOVA_VERIFY never evaluates msg and redacts metadata");
+#else
+    Check(failMsgEval == 1 && !cap.last.redacted && cap.last.expression != nullptr && cap.last.file != nullptr,
+          "R7-DIAG Development NOVA_VERIFY evaluates msg on failure and retains metadata");
+#endif
+
+    // Direct ReportAssertFailure with unredacted metadata + invalid AssertTier + invalid AssertAction return.
+    cap.returnAction = static_cast<AssertAction>(99u);
+    AssertEvent directEvt{};
+    directEvt.tier = static_cast<AssertTier>(77u);
+    directEvt.errorCode = ErrorCode::InvalidState;
+    directEvt.expression = "secret_expr";
+    directEvt.file = "secret_file.cpp";
+    directEvt.line = 42u;
+    directEvt.message = "secret_msg";
+    directEvt.redacted = false;
+    const AssertAction sanitizedAct = ReportAssertFailure(directEvt);
+#if NOVA_DIAG_IS_SHIPPING
+    Check(sanitizedAct == AssertAction::Degrade && cap.last.redacted && cap.last.expression == nullptr &&
+                  cap.last.file == nullptr && cap.last.line == 0u && cap.last.message == nullptr,
+          "R7-DIAG Shipping ReportAssertFailure enforces redaction and sanitizes invalid AssertAction to Degrade");
+#else
+    Check(sanitizedAct == AssertAction::Continue && !cap.last.redacted && cap.last.line == 42u,
+          "R7-DIAG Development ReportAssertFailure sanitizes invalid AssertAction to Continue");
+#endif
+    Check(GetAssertStats().assertFailures >= 1u, "R7-DIAG ReportAssertFailure counts unknown AssertTier safely");
+    int dummyUser = 0;
+    SetAssertHandler(nullptr, &dummyUser);
+    const uint32_t countAfterDetach = cap.count;
+    (void)ReportAssertFailure(directEvt);
+    Check(cap.count == countAfterDetach, "R7-DIAG SetAssertHandler(nullptr, ptr) detaches handler cleanly");
+    ResetAssertStats();
+
+    // Shipping compile-out zero-side-effect check for NOVA_PROFILE_SCOPE & NOVA_TELEMETRY_UPDATE_*.
+#if NOVA_DIAG_IS_SHIPPING
+    int shipSide = 0;
+    NOVA_PROFILE_SCOPE(profA, (++shipSide, "ShipScope"), (++shipSide, 1u), (++shipSide, 1u), nullptr, nullptr);
+    NOVA_TELEMETRY_UPDATE_JOBS(profA, (++shipSide, 0));
+    NOVA_TELEMETRY_UPDATE_UI(profA, (++shipSide, 0));
+    NOVA_TELEMETRY_UPDATE_VFX(profA, (++shipSide, 0));
+    NOVA_TELEMETRY_UPDATE_SCRIPTING(profA, (++shipSide, 0));
+    NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(profA, (++shipSide, 0));
+    NOVA_TELEMETRY_UPDATE_FRAME_TIMING(profA, (++shipSide, 0));
+    NOVA_TELEMETRY_UPDATE_RENDER_BATCH_SHADER(profA, (++shipSide, 0));
+    Check(shipSide == 0, "R7-DIAG Shipping profiling/telemetry macros evaluate zero arguments");
+#endif
+
+    // R7-5: MemoryTagStats balance hardening, MemoryPressureHysteresis transitions, and invalid inputs.
+    MemoryTagStats corruptStats{};
+    corruptStats.allocatedBytesTotal = 1000u;
+    corruptStats.freedBytesTotal = 0u;
+    corruptStats.liveBytes = 1000u;
+    corruptStats.highWaterBytes = 500u; // Impossible: highWater < live!
+    Check(!corruptStats.IsBalanced(), "R7-DIAG MemoryTagStats::IsBalanced rejects highWaterBytes < liveBytes");
+    corruptStats.highWaterBytes = 1000u;
+    Check(corruptStats.IsBalanced(), "R7-DIAG MemoryTagStats::IsBalanced accepts consistent highWater >= live");
+
+    Check(IsValidPressureLevel(PressureLevel::Normal) && IsValidPressureLevel(PressureLevel::Soft) &&
+                  IsValidPressureLevel(PressureLevel::Hard) &&
+                  !IsValidPressureLevel(static_cast<PressureLevel>(99u)) &&
+                  strcmp(PressureLevelName(static_cast<PressureLevel>(99u)), "Unknown") == 0,
+          "R7-DIAG PressureLevel validation and naming handle invalid enum casts safely");
+
+    MemoryPressureHysteresis hyst;
+    Check(!hyst.IsConfigured() && hyst.Update(10000u) == PressureLevel::Normal && hyst.TransitionCount() == 0u,
+          "R7-DIAG unconfigured MemoryPressureHysteresis fails closed to Normal");
+
+    // Reject invalid hysteresis configs (zeros, inverted enter/exit, inverted soft/hard).
+    const MemoryPressureHysteresisConfig badHystConfigs[5] = {
+            {1000u, 0u, 2000u, 1600u},    // zero softExit
+            {1000u, 1200u, 2000u, 1600u}, // softExit > softEnter
+            {1000u, 800u, 2000u, 2100u},  // hardExit > hardEnter
+            {2100u, 800u, 2000u, 1600u},  // softEnter > hardEnter
+            {1000u, 900u, 2000u, 850u},   // softExit > hardExit
+    };
+    bool allBadHystRejected = true;
+    for (const MemoryPressureHysteresisConfig& bc : badHystConfigs) {
+        if (IsValidPressureHysteresisConfig(bc) || hyst.Configure(bc) != ErrorCode::InvalidArgument) {
+            allBadHystRejected = false;
+        }
+    }
+    Check(allBadHystRejected && !hyst.IsConfigured(),
+          "R7-DIAG MemoryPressureHysteresis rejects all invalid threshold orderings and zeros");
+
+    // Valid config: softExit=800, softEnter=1000, hardExit=1600, hardEnter=2000.
+    const MemoryPressureHysteresisConfig goodHyst{1000u, 800u, 2000u, 1600u};
+    Check(hyst.Configure(goodHyst) == ErrorCode::Ok && hyst.IsConfigured(),
+          "R7-DIAG MemoryPressureHysteresis accepts valid monotonic hysteresis config");
+    // Re-configuring with invalid config must preserve existing valid config.
+    Check(hyst.Configure(badHystConfigs[1]) == ErrorCode::InvalidArgument &&
+                  hyst.Config().softEnterBytes == 1000u && hyst.Config().hardEnterBytes == 2000u,
+          "R7-DIAG MemoryPressureHysteresis preserves valid config on invalid Configure");
+
+    // Hysteresis deadband & anti-chatter transitions.
+    Check(hyst.Update(999u) == PressureLevel::Normal && hyst.TransitionCount() == 0u,
+          "R7-DIAG hysteresis stays Normal below softEnter");
+    Check(hyst.Update(1000u) == PressureLevel::Soft && hyst.TransitionCount() == 1u,
+          "R7-DIAG hysteresis enters Soft at softEnter");
+    // Oscillate inside [800, 1999]: must remain Soft with zero extra transitions!
+    Check(hyst.Update(950u) == PressureLevel::Soft && hyst.Update(800u) == PressureLevel::Soft &&
+                  hyst.Update(1999u) == PressureLevel::Soft && hyst.TransitionCount() == 1u,
+          "R7-DIAG hysteresis holds Soft across [softExit, hardEnter) deadband without chatter");
+    Check(hyst.Update(799u) == PressureLevel::Normal && hyst.TransitionCount() == 2u,
+          "R7-DIAG hysteresis exits Soft below softExit");
+    Check(hyst.Update(900u) == PressureLevel::Normal && hyst.TransitionCount() == 2u,
+          "R7-DIAG hysteresis stays Normal inside [softExit, softEnter) deadband");
+    // Direct jump Normal -> Hard, hold in [hardExit, hardEnter), step down to Soft, then direct drop Hard -> Normal.
+    Check(hyst.Update(2000u) == PressureLevel::Hard && hyst.TransitionCount() == 3u,
+          "R7-DIAG hysteresis escalates directly Normal -> Hard at hardEnter");
+    Check(hyst.Update(1999u) == PressureLevel::Hard && hyst.Update(1600u) == PressureLevel::Hard &&
+                  hyst.TransitionCount() == 3u,
+          "R7-DIAG hysteresis holds Hard across [hardExit, hardEnter) deadband");
+    Check(hyst.Update(1599u) == PressureLevel::Soft && hyst.TransitionCount() == 4u,
+          "R7-DIAG hysteresis steps down Hard -> Soft below hardExit");
+    Check(hyst.Update(2500u) == PressureLevel::Hard && hyst.TransitionCount() == 5u &&
+                  hyst.Update(500u) == PressureLevel::Normal && hyst.TransitionCount() == 6u,
+          "R7-DIAG hysteresis drops directly Hard -> Normal below softExit");
+    // Invalid currentLevel enum cast falls back cleanly to enter-threshold classification.
+    Check(ClassifyPressureWithHysteresis(static_cast<PressureLevel>(99u), 500u, goodHyst) == PressureLevel::Normal &&
+                  ClassifyPressureWithHysteresis(static_cast<PressureLevel>(99u), 1200u, goodHyst) ==
+                          PressureLevel::Soft &&
+                  ClassifyPressureWithHysteresis(static_cast<PressureLevel>(99u), 2000u, goodHyst) ==
+                          PressureLevel::Hard,
+          "R7-DIAG ClassifyPressureWithHysteresis handles invalid currentLevel enum safely");
+
+    // MemoryTagRegistry + MemoryPressureController invalid input & overflow hardening.
+    MemoryTagRegistry edgeReg;
+    Check(edgeReg.RecordAlloc(MemoryTag::Count, 64u) == ErrorCode::InvalidArgument &&
+                  edgeReg.RecordAlloc(static_cast<MemoryTag>(200u), 64u) == ErrorCode::InvalidArgument,
+          "R7-DIAG MemoryTagRegistry rejects invalid MemoryTag");
+    Check(edgeReg.RecordAlloc(MemoryTag::Asset, 1200u) == ErrorCode::Ok &&
+                  edgeReg.RecordAlloc(MemoryTag::Asset, UINT64_MAX) == ErrorCode::Overflow &&
+                  edgeReg.RecordAlloc(MemoryTag::RHI_GPU_Est, 100000u) == ErrorCode::Ok,
+          "R7-DIAG MemoryTagRegistry rejects uint64 overflow and isolates GPU estimate");
+    hyst.Reset();
+    Check(hyst.Update(edgeReg) == PressureLevel::Soft,
+          "R7-DIAG MemoryPressureHysteresis::Update(registry) uses CPU live bytes only (ignores GPU est)");
+
+    MemoryPressureController edgeCtrl;
+    Check(edgeCtrl.Configure(MemoryBudgetConfig{0u, 1000u}) == ErrorCode::InvalidArgument &&
+                  edgeCtrl.Configure(MemoryBudgetConfig{1000u, 0u}) == ErrorCode::InvalidArgument &&
+                  edgeCtrl.Configure(MemoryBudgetConfig{2000u, 1000u}) == ErrorCode::InvalidArgument &&
+                  edgeCtrl.Configure(MemoryBudgetConfig{1000u, 2000u}) == ErrorCode::Ok &&
+                  edgeCtrl.Configure(MemoryBudgetConfig{3000u, 1000u}) == ErrorCode::InvalidArgument &&
+                  edgeCtrl.Config().softThresholdBytes == 1000u && edgeCtrl.Config().hardThresholdBytes == 2000u,
+          "R7-DIAG MemoryPressureController::Configure rejects invalid configs and preserves valid config");
+    Check(!edgeCtrl.CanAdmitNonCriticalAllocation(edgeReg, UINT64_MAX),
+          "R7-DIAG CanAdmitNonCriticalAllocation rejects uint64 overflow request");
+    Check(edgeCtrl.RegisterCallback(MemoryTag::Asset, 1, "NullFn", nullptr, nullptr) == ErrorCode::InvalidArgument &&
+                  edgeCtrl.RegisterCallback(MemoryTag::Count, 1, "BadTag", &R7NoopReclaim, nullptr) ==
+                          ErrorCode::InvalidArgument,
+          "R7-DIAG RegisterCallback rejects null function and invalid tag");
+    bool cbCapOk = true;
+    for (size_t i = 0u; i < MemoryPressureController::kMaxCallbacks; ++i) {
+        char cbName[32]{};
+        snprintf(cbName, sizeof(cbName), "Cb_%02zu", i);
+        if (edgeCtrl.RegisterCallback(MemoryTag::Asset, static_cast<int32_t>(i), StringView(cbName), &R7NoopReclaim,
+                                      nullptr) != ErrorCode::Ok) {
+            cbCapOk = false;
+        }
+        memset(cbName, 'X', sizeof(cbName) - 1u);
+    }
+    Check(cbCapOk && edgeCtrl.CallbackCount() == MemoryPressureController::kMaxCallbacks &&
+                  edgeCtrl.RegisterCallback(MemoryTag::Asset, 99, "OverCap", &R7NoopReclaim, nullptr) ==
+                          ErrorCode::OutOfCapacity,
+          "R7-DIAG RegisterCallback enforces exact kMaxCallbacks (32) capacity");
+}
+
 } // namespace
 
 int main() {
@@ -560,6 +969,8 @@ int main() {
     const uint64_t heapLeaks = allocator.ActiveCount() + allocator.ActiveBytes() +
                                allocator.InvalidDeallocationCount() + allocator.CrossContextDeallocationCount();
     Check(heapLeaks == 0u, "SUST04-A HeapAllocator zero leaks");
+
+    RunRound7HardeningChecks();
 
     digest = MixDigestView(digest, summary);
     digest = MixDigestU64(digest, gpuCompletedAvailable);

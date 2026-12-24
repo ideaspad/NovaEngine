@@ -284,27 +284,38 @@ inline void HandleAssertShipping(bool condition) noexcept {
     return effectiveCode;
 }
 
+[[nodiscard]] constexpr ErrorCode PassThroughVerify(ErrorCode code) noexcept { return code; }
+
 } // namespace detail
 
 } // namespace nova::diag
 
 #if NOVA_DIAG_IS_DEBUG
 #    define NOVA_DEBUG_ASSERT(expr, msg)                                                                               \
-        ::nova::diag::detail::HandleAssert(::nova::diag::AssertTier::DebugAssert, static_cast<bool>(expr), #expr,      \
-                                           __FILE__, static_cast<uint32_t>(__LINE__), (msg))
+        (static_cast<bool>(expr)                                                                                       \
+                 ? ((void)0)                                                                                           \
+                 : ::nova::diag::detail::HandleAssert(::nova::diag::AssertTier::DebugAssert, false, #expr, __FILE__,   \
+                                                      static_cast<uint32_t>(__LINE__), (msg)))
 #else
 #    define NOVA_DEBUG_ASSERT(expr, msg) ((void)0)
 #endif
 
 #if NOVA_DIAG_IS_SHIPPING
-#    define NOVA_ASSERT(expr, msg) ::nova::diag::detail::HandleAssertShipping(static_cast<bool>(expr))
+#    define NOVA_ASSERT(expr, msg)                                                                                     \
+        (static_cast<bool>(expr) ? ((void)0) : ::nova::diag::detail::HandleAssertShipping(false))
 #    define NOVA_VERIFY(expr, errCode, msg)                                                                            \
-        ::nova::diag::detail::HandleVerifyShipping(static_cast<bool>(expr), (errCode))
+        ::nova::diag::detail::PassThroughVerify(                                                                       \
+                static_cast<bool>(expr) ? ::nova::ErrorCode::Ok                                                        \
+                                        : ::nova::diag::detail::HandleVerifyShipping(false, (errCode)))
 #else
 #    define NOVA_ASSERT(expr, msg)                                                                                     \
-        ::nova::diag::detail::HandleAssert(::nova::diag::AssertTier::Assert, static_cast<bool>(expr), #expr, __FILE__, \
-                                           static_cast<uint32_t>(__LINE__), (msg))
+        (static_cast<bool>(expr)                                                                                       \
+                 ? ((void)0)                                                                                           \
+                 : ::nova::diag::detail::HandleAssert(::nova::diag::AssertTier::Assert, false, #expr, __FILE__,        \
+                                                      static_cast<uint32_t>(__LINE__), (msg)))
 #    define NOVA_VERIFY(expr, errCode, msg)                                                                            \
-        ::nova::diag::detail::HandleVerify(static_cast<bool>(expr), (errCode), #expr, __FILE__,                        \
-                                           static_cast<uint32_t>(__LINE__), (msg))
+        ::nova::diag::detail::PassThroughVerify(                                                                       \
+                static_cast<bool>(expr) ? ::nova::ErrorCode::Ok                                                        \
+                                        : ::nova::diag::detail::HandleVerify(false, (errCode), #expr, __FILE__,        \
+                                                                             static_cast<uint32_t>(__LINE__), (msg)))
 #endif

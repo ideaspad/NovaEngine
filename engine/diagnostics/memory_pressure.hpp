@@ -48,7 +48,7 @@ struct MemoryTagStats {
 
     [[nodiscard]] constexpr bool IsBalanced() const noexcept {
         return allocatedBytesTotal >= freedBytesTotal && (allocatedBytesTotal - freedBytesTotal) == liveBytes &&
-               pendingFenceBytes <= liveBytes;
+               pendingFenceBytes <= liveBytes && highWaterBytes >= liveBytes;
     }
 };
 
@@ -119,9 +119,118 @@ enum class PressureLevel : uint8_t {
     Hard = 2,
 };
 
+[[nodiscard]] constexpr bool IsValidPressureLevel(PressureLevel level) noexcept {
+    return level == PressureLevel::Normal || level == PressureLevel::Soft || level == PressureLevel::Hard;
+}
+
+[[nodiscard]] constexpr const char* PressureLevelName(PressureLevel level) noexcept {
+    switch (level) {
+        case PressureLevel::Normal:
+            return "Normal";
+        case PressureLevel::Soft:
+            return "Soft";
+        case PressureLevel::Hard:
+            return "Hard";
+    }
+    return "Unknown";
+}
+
 struct MemoryBudgetConfig {
     uint64_t softThresholdBytes = 0;
     uint64_t hardThresholdBytes = 0;
+};
+
+// Dual-threshold hysteresis configuration preventing Soft/Hard chatter when occupancy
+// oscillates near budget boundaries. Valid invariant:
+//   0 < softExitBytes <= softEnterBytes <= hardEnterBytes
+//   0 < softExitBytes <= hardExitBytes <= hardEnterBytes
+struct MemoryPressureHysteresisConfig {
+    uint64_t softEnterBytes = 0;
+    uint64_t softExitBytes = 0;
+    uint64_t hardEnterBytes = 0;
+    uint64_t hardExitBytes = 0;
+};
+
+[[nodiscard]] constexpr bool IsValidPressureHysteresisConfig(const MemoryPressureHysteresisConfig& config) noexcept {
+    return config.softExitBytes > 0u && config.softEnterBytes > 0u && config.hardExitBytes > 0u &&
+           config.hardEnterBytes > 0u && config.softExitBytes <= config.softEnterBytes &&
+           config.hardExitBytes <= config.hardEnterBytes && config.softEnterBytes <= config.hardEnterBytes &&
+           config.softExitBytes <= config.hardExitBytes;
+}
+
+// Pure hysteresis transition function for memory pressure levels.
+// Invalid config fails closed to PressureLevel::Normal; invalid currentLevel falls back
+// to enter-threshold classification without UB.
+[[nodiscard]] constexpr PressureLevel ClassifyPressureWithHysteresis(
+        PressureLevel currentLevel, uint64_t occupiedBytes, const MemoryPressureHysteresisConfig& config) noexcept {
+    if (!IsValidPressureHysteresisConfig(config)) {
+        return PressureLevel::Normal;
+    }
+    if (occupiedBytes >= config.hardEnterBytes) {
+        return PressureLevel::Hard;
+    }
+    switch (currentLevel) {
+        case PressureLevel::Hard:
+            if (occupiedBytes >= config.hardExitBytes) {
+                return PressureLevel::Hard;
+            }
+            return (occupiedBytes >= config.softExitBytes) ? PressureLevel::Soft : PressureLevel::Normal;
+        case PressureLevel::Soft:
+            return (occupiedBytes >= config.softExitBytes) ? PressureLevel::Soft : PressureLevel::Normal;
+        case PressureLevel::Normal:
+            return (occupiedBytes >= config.softEnterBytes) ? PressureLevel::Soft : PressureLevel::Normal;
+    }
+    return (occupiedBytes >= config.softEnterBytes) ? PressureLevel::Soft : PressureLevel::Normal;
+}
+
+// Header-only stateful hysteresis tracker (zero allocation, ABI-neutral opt-in companion
+// to MemoryPressureController). Tracks CPU live occupancy only; GPU estimate bytes are never mixed.
+class MemoryPressureHysteresis {
+public:
+    constexpr MemoryPressureHysteresis() noexcept = default;
+
+    [[nodiscard]] constexpr ErrorCode Configure(const MemoryPressureHysteresisConfig& config) noexcept {
+        if (!IsValidPressureHysteresisConfig(config)) {
+            return ErrorCode::InvalidArgument;
+        }
+        m_config = config;
+        m_configured = true;
+        return ErrorCode::Ok;
+    }
+
+    constexpr void Reset() noexcept {
+        m_currentLevel = PressureLevel::Normal;
+        m_transitionCount = 0;
+    }
+
+    [[nodiscard]] constexpr PressureLevel Update(uint64_t occupiedBytes) noexcept {
+        if (!m_configured) {
+            return PressureLevel::Normal;
+        }
+        const PressureLevel next = ClassifyPressureWithHysteresis(m_currentLevel, occupiedBytes, m_config);
+        if (next != m_currentLevel) {
+            m_currentLevel = next;
+            if (m_transitionCount < UINT64_MAX) {
+                ++m_transitionCount;
+            }
+        }
+        return m_currentLevel;
+    }
+
+    [[nodiscard]] PressureLevel Update(const MemoryTagRegistry& registry) noexcept {
+        return Update(registry.GlobalSummary().cpuLiveBytes);
+    }
+
+    [[nodiscard]] constexpr PressureLevel CurrentLevel() const noexcept { return m_currentLevel; }
+    [[nodiscard]] constexpr uint64_t TransitionCount() const noexcept { return m_transitionCount; }
+    [[nodiscard]] constexpr bool IsConfigured() const noexcept { return m_configured; }
+    [[nodiscard]] constexpr MemoryPressureHysteresisConfig Config() const noexcept { return m_config; }
+
+private:
+    MemoryPressureHysteresisConfig m_config{};
+    PressureLevel m_currentLevel = PressureLevel::Normal;
+    bool m_configured = false;
+    uint64_t m_transitionCount = 0;
 };
 
 struct ReclaimRequest {
