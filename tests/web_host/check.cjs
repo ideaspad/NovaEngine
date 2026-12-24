@@ -202,6 +202,15 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
   const knownThemes = new Set(['default', 'dark', 'nova-dark', 'high_contrast']);
   let activeUiTheme = 'default';
   let uiThemeGeneration = 1;
+  const knownRichTextTargets = new Set(['hud:rich_msg', 'rich_preview:rich_msg']);
+  const richTextWrites = [];
+  const chatLogs = new Map();
+  const escapeRml = s => String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
   const keyEvents = [];
   const touchEvents = [];
   const wheelEvents = [];
@@ -350,6 +359,92 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
       return 1;
     },
     _nova_r2d_active_ui_theme: () => allocStr(activeUiTheme),
+    _nova_r2d_ui_rich_text_set: (winPtr, elemPtr, markupPtr) => {
+      const winId = readStr(winPtr);
+      const elemId = readStr(elemPtr);
+      const markup = readStr(markupPtr);
+      if (!knownRichTextTargets.has(`${winId}:${elemId}`)) {
+        lastError = `ui_rich_text: target not found ${winId}:${elemId}`;
+        return 0;
+      }
+      richTextWrites.push({ winId, elemId, raw: markup, sanitizedRml: escapeRml(markup) });
+      lastError = '';
+      return 1;
+    },
+    _nova_r2d_chat_create: (chatIdPtr, maxMessages, poolCapacity) => {
+      const chatId = readStr(chatIdPtr);
+      if (!chatId || maxMessages < 1 || maxMessages > 4096 || poolCapacity < 1 || poolCapacity > 64) {
+        lastError = 'chat_log: invalid create args';
+        return 0;
+      }
+      if (chatLogs.has(chatId)) {
+        lastError = 'chat_log: duplicate chatId';
+        return 0;
+      }
+      chatLogs.set(chatId, {
+        chatId,
+        maxMessages,
+        poolCapacity,
+        messages: [],
+        totalPushed: 0,
+        evictedCount: 0,
+        unreadCount: 0,
+        pinnedToBottom: true,
+      });
+      lastError = '';
+      return 1;
+    },
+    _nova_r2d_chat_push: (chatIdPtr, channelMask, senderPtr, markupPtr) => {
+      const chatId = readStr(chatIdPtr);
+      const sender = readStr(senderPtr);
+      const markup = readStr(markupPtr);
+      const slot = chatLogs.get(chatId);
+      if (!slot) {
+        lastError = 'chat_log: unknown chatId';
+        return 0;
+      }
+      if ((channelMask >>> 0) === 0 || !markup) {
+        lastError = 'chat_log: invalid push args';
+        return 0;
+      }
+      if (slot.messages.length >= slot.maxMessages) {
+        slot.messages.shift();
+        ++slot.evictedCount;
+      }
+      slot.messages.push({ channelMask: channelMask >>> 0, sender, raw: markup, sanitized: escapeRml(markup) });
+      ++slot.totalPushed;
+      if (!slot.pinnedToBottom) ++slot.unreadCount;
+      lastError = '';
+      return 1;
+    },
+    _nova_r2d_chat_stats_json: chatIdPtr => {
+      const chatId = readStr(chatIdPtr);
+      const slot = chatLogs.get(chatId);
+      if (!slot) {
+        return allocStr(JSON.stringify({
+          found: false,
+          chatId,
+          totalMessages: 0,
+          visibleCount: 0,
+          unreadCount: 0,
+          pinnedToBottom: false,
+        }));
+      }
+      const visibleCount = Math.min(slot.messages.length, slot.poolCapacity);
+      return allocStr(JSON.stringify({
+        found: true,
+        chatId: slot.chatId,
+        totalMessages: slot.messages.length,
+        visibleCount,
+        unreadCount: slot.unreadCount,
+        pinnedToBottom: slot.pinnedToBottom,
+        totalPushed: slot.totalPushed,
+        evictedCount: slot.evictedCount,
+        filteredMessages: slot.messages.length,
+        poolCapacity: slot.poolCapacity,
+        activeSlots: visibleCount,
+      }));
+    },
     _nova_r2d_snapshot_json: () => {
       ++snapshotCalls;
       return allocStr(JSON.stringify({
@@ -373,6 +468,7 @@ function makeMockWasmModule({ renderScript = [1], growHeapOnBeginWrite = false }
       get renderCalls() { return renderCalls; },
       keyEvents, touchEvents, wheelEvents, cancelEvents,
       asyncCommits, asyncFails,
+      richTextWrites, chatLogs,
       waitForCompletion,
     },
   };
@@ -694,6 +790,129 @@ async function checkHostPurificationAndAsyncVfs() {
     assert.equal(api.activeUiTheme(), 'high_contrast');
     assert.equal(api.snapshot().activeUiTheme, 'high_contrast');
     assert.equal(api.snapshot().uiTheme.themeGeneration, 3);
+
+    // Wave 7: Safe Rich-Text & Virtualized Chat Log Bridge
+    const rtOk = api.setRichText('hud', 'rich_msg', '[b]Quest[/b]: <script>alert(1)</script><button id="evil">X</button>');
+    assert.equal(rtOk.ok, true);
+    assert.equal(rtOk.lastError, '');
+    assert.equal(mock.stats.richTextWrites.length, 1);
+    assert.equal(mock.stats.richTextWrites[0].sanitizedRml.includes('<script>'), false,
+      'raw HTML/RML tags must never pass unescaped');
+    assert.equal(mock.stats.richTextWrites[0].sanitizedRml.includes('&lt;script&gt;'), true);
+    assert.equal(api.setRichText('../bad', 'rich_msg', '[b]No[/b]').reason, 'invalid_rich_text_args');
+    assert.equal(api.setRichText('hud', '', '[b]No[/b]').reason, 'invalid_rich_text_args');
+    assert.equal(api.setRichText('hud', 'rich_msg', 'bad\0nul').reason, 'invalid_rich_text_args');
+    assert.equal(api.setRichText('hud', 'rich_msg', 'x'.repeat(16385)).reason, 'invalid_rich_text_args');
+    assert.equal(api.setRichText('missing_win', 'rich_msg', '[b]Hi[/b]').ok, false);
+    assert.equal(mock.stats.richTextWrites.length, 1, 'invalid rich-text calls must not mutate mock state');
+
+    assert.equal(api.createChatLog('../evil', 16, 8).reason, 'invalid_chat_create_args');
+    assert.equal(api.createChatLog('party_chat', 0, 8).reason, 'invalid_chat_create_args');
+    assert.equal(api.createChatLog('party_chat', 4097, 8).reason, 'invalid_chat_create_args');
+    assert.equal(api.createChatLog('party_chat', 16, 0).reason, 'invalid_chat_create_args');
+    assert.equal(api.createChatLog('party_chat', 16, 65).reason, 'invalid_chat_create_args');
+    const chatCreated = api.createChatLog('party_chat', 4, 3);
+    assert.equal(chatCreated.ok, true);
+    assert.equal(chatCreated.chatId, 'party_chat');
+    assert.equal(api.createChatLog('party_chat', 4, 3).ok, false, 'duplicate chatId must fail');
+
+    assert.equal(api.pushChatMessage('../evil', 1, 'Alice', 'hi').reason, 'invalid_chat_push_args');
+    assert.equal(api.pushChatMessage('party_chat', 0, 'Alice', 'hi').reason, 'invalid_chat_push_args');
+    assert.equal(api.pushChatMessage('party_chat', 1, 'Bad\nSender', 'hi').reason, 'invalid_chat_push_args');
+    assert.equal(api.pushChatMessage('party_chat', 1, 'a'.repeat(64), 'hi').reason, 'invalid_chat_push_args');
+    assert.equal(api.pushChatMessage('party_chat', 1, 'Alice', '').reason, 'invalid_chat_push_args');
+    assert.equal(api.pushChatMessage('party_chat', 1, 'Alice', 'bad\0msg').reason, 'invalid_chat_push_args');
+    assert.equal(api.pushChatMessage('missing_chat', 1, 'Alice', 'hi').ok, false);
+
+    for (let i = 1; i <= 6; ++i) {
+      const pushed = api.pushChatMessage('party_chat', 1, 'P' + i, `[b]Msg ${i}[/b] <img src=x>`);
+      assert.equal(pushed.ok, true);
+    }
+    const stats = api.chatStats('party_chat');
+    assert.equal(stats.found, true);
+    assert.equal(stats.chatId, 'party_chat');
+    assert.equal(stats.totalMessages, 4, 'ring buffer must cap stored messages at maxMessages');
+    assert.equal(stats.visibleCount, 3, 'visibleCount must be bounded by poolCapacity');
+    assert.equal(stats.unreadCount, 0);
+    assert.equal(stats.pinnedToBottom, true);
+    assert.equal(stats.totalPushed, 6);
+    assert.equal(stats.evictedCount, 2);
+
+    // Unpinned unread tracking
+    mock.stats.chatLogs.get('party_chat').pinnedToBottom = false;
+    assert.equal(api.pushChatMessage('party_chat', 2, 'Sys', '[color=#ffaa00]Alert[/color]').ok, true);
+    const unreadStats = api.chatStats('party_chat');
+    assert.equal(unreadStats.pinnedToBottom, false);
+    assert.equal(unreadStats.unreadCount, 1);
+    assert.equal(unreadStats.totalMessages, 4);
+    assert.equal(unreadStats.visibleCount, 3);
+
+    const missingStats = api.chatStats('nonexistent_chat');
+    assert.equal(missingStats.found, false);
+    assert.equal(missingStats.totalMessages, 0);
+    assert.equal(missingStats.visibleCount, 0);
+    assert.equal(missingStats.unreadCount, 0);
+    assert.equal(missingStats.pinnedToBottom, false);
+    assert.equal(api.chatStats('../invalid').reason, 'invalid_chat_id');
+
+    // Older-mock graceful fallback when Wave 7 WASM exports are absent
+    {
+      const savedRt = mock.mod._nova_r2d_ui_rich_text_set;
+      const savedCreate = mock.mod._nova_r2d_chat_create;
+      const savedPush = mock.mod._nova_r2d_chat_push;
+      const savedStats = mock.mod._nova_r2d_chat_stats_json;
+      delete mock.mod._nova_r2d_ui_rich_text_set;
+      delete mock.mod._nova_r2d_chat_create;
+      delete mock.mod._nova_r2d_chat_push;
+      delete mock.mod._nova_r2d_chat_stats_json;
+      try {
+        assert.equal(api.setRichText('hud', 'rich_msg', '[b]Fallback[/b]').reason, 'ui_rich_text_unavailable');
+        assert.equal(api.createChatLog('legacy_chat', 16, 8).reason, 'chat_log_unavailable');
+        assert.equal(api.pushChatMessage('legacy_chat', 1, 'Sys', 'hi').reason, 'chat_log_unavailable');
+        const fallbackStats = api.chatStats('legacy_chat');
+        assert.equal(fallbackStats.found, false);
+        assert.equal(fallbackStats.reason, 'chat_log_unavailable');
+        assert.equal(fallbackStats.totalMessages, 0);
+        assert.equal(fallbackStats.visibleCount, 0);
+        assert.equal(fallbackStats.unreadCount, 0);
+        assert.equal(fallbackStats.pinnedToBottom, false);
+      } finally {
+        mock.mod._nova_r2d_ui_rich_text_set = savedRt;
+        mock.mod._nova_r2d_chat_create = savedCreate;
+        mock.mod._nova_r2d_chat_push = savedPush;
+        mock.mod._nova_r2d_chat_stats_json = savedStats;
+      }
+    }
+
+    // Zero-STL & Wave 7 template integrity guard on runtime2d_main.cpp.tmpl
+    {
+      const cppPath = path.resolve(__dirname, '../../templates/web/runtime2d_main.cpp.tmpl');
+      if (fs.existsSync(cppPath)) {
+        const cpp = fs.readFileSync(cppPath, 'utf8');
+        for (const sym of [
+          'workerThreads',
+          'nova_r2d_text_selection_json',
+          'nova_r2d_switch_ui_theme',
+          'nova_r2d_active_ui_theme',
+          'nova_r2d_ui_rich_text_set',
+          'nova_r2d_chat_create',
+          'nova_r2d_chat_push',
+          'nova_r2d_chat_stats_json',
+          'SetRuntimeUiRichText',
+          'CreateRuntimeUiChatLog',
+          'PushRuntimeUiChatMessage',
+          'QueryRuntimeUiChatLogStats',
+          'QueryRuntimeUiChatLogRange',
+        ]) {
+          assert.ok(cpp.includes(sym), `runtime2d_main.cpp.tmpl missing ${sym}`);
+        }
+        assert.doesNotMatch(cpp,
+          /#include\s*<(vector|string|unordered_map|map|set|algorithm|memory|functional|optional|iostream|sstream|list|deque)>/,
+          'runtime2d_main.cpp.tmpl must remain strictly zero-STL (ADR-0012)');
+        assert.doesNotMatch(cpp, /#include\s*["<](?:.*\/)?ui_dom\.hpp[">]/,
+          'runtime2d_main.cpp.tmpl must not include private nova_ui headers');
+      }
+    }
 
     // Physical Shift keys must reach the WASM action router independently of the modifier bits.
     for (const [code, key, value, mask] of [

@@ -23,9 +23,66 @@
 #include "text/string.hpp"
 #include "webgl2_device.hpp"
 
+namespace nova::ui {
+struct UiRichTextParseOptions;
+
+// Exact zero-STL ABI mirror of engine/ui/ui_dom.hpp (ADR-0012: main.cpp never includes private nova_ui headers).
+struct UiChatLogStats {
+    uint64_t totalPushed = 0u;
+    uint64_t evictedCount = 0u;
+    uint32_t storedMessageCount = 0u;
+    uint32_t filteredMessageCount = 0u;
+    uint32_t unreadCount = 0u;
+    uint32_t channelFilterMask = 0xFFFFFFFFu;
+    uint32_t inputHistoryCount = 0u;
+    int32_t inputHistoryCursor = -1;
+    bool pinnedToBottom = true;
+};
+
+struct UiVirtualListRange {
+    uint32_t totalItemCount = 0u;
+    uint32_t visibleStart = 0u;
+    uint32_t visibleEnd = 0u;
+    uint32_t renderStart = 0u;
+    uint32_t renderEnd = 0u;
+    uint32_t activeSlotCount = 0u;
+    uint32_t poolCapacity = 0u;
+    bool truncatedByPoolCap = false;
+    float viewportHeightPx = 0.0f;
+    float itemStridePx = 0.0f;
+    float scrollOffsetPx = 0.0f;
+    float maxScrollOffsetPx = 0.0f;
+    float totalHeightPx = 0.0f;
+    float topSpacerPx = 0.0f;
+    float bottomSpacerPx = 0.0f;
+    int32_t selectedItemIndex = -1;
+    uint64_t selectedItemKey = 0u;
+    uint64_t revision = 0u;
+};
+} // namespace nova::ui
+
 namespace nova::runtime2d {
 // Wave 2 Runtime2D UI theme facade defined in runtime_app_ui_assets.cpp (zero-STL ABI).
 [[nodiscard]] Result<void> SwitchRuntimeUiTheme(Runtime2DApp& app, StringView themeId) noexcept;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+// Wave 5 Runtime2D safe rich-text & virtualized chat log facade defined in runtime_app_ui_assets.cpp (zero-STL ABI).
+[[nodiscard]] Result<void> SetRuntimeUiRichText(Runtime2DApp& app, StringView windowId, StringView elementId,
+                                                StringView markupUtf8,
+                                                const ui::UiRichTextParseOptions* options = nullptr) noexcept;
+[[nodiscard]] Result<uint32_t> CreateRuntimeUiChatLog(Runtime2DApp& app, StringView modelName, uint32_t maxMessages,
+                                                      uint32_t maxInputHistory, float viewportHeightPx,
+                                                      float rowStridePx, uint32_t overscanRows, uint32_t maxPoolRows,
+                                                      uint32_t initialChannelMask = 0xFFFFFFFFu,
+                                                      bool worldScoped = true) noexcept;
+[[nodiscard]] Result<void> DestroyRuntimeUiChatLog(Runtime2DApp& app, uint32_t chatLogId) noexcept;
+[[nodiscard]] Result<uint64_t> PushRuntimeUiChatMessage(Runtime2DApp& app, uint32_t chatLogId, uint32_t channelBit,
+                                                        StringView sender, StringView rawText,
+                                                        uint64_t timestampMs = 0u) noexcept;
+[[nodiscard]] Result<ui::UiChatLogStats> QueryRuntimeUiChatLogStats(const Runtime2DApp& app,
+                                                                    uint32_t chatLogId) noexcept;
+[[nodiscard]] Result<ui::UiVirtualListRange> QueryRuntimeUiChatLogRange(const Runtime2DApp& app,
+                                                                        uint32_t chatLogId) noexcept;
+#endif
 } // namespace nova::runtime2d
 
 // Optional project manifest ui.defaultTheme reader for Emscripten/WASM startup.
@@ -361,10 +418,29 @@ bool gReadbackRequested = false;
 char gLastError[512]{};
 char gJsonBuf[32768]{};
 char gTextSelectionJsonBuf[4096]{};
+char gChatStatsJsonBuf[1024]{};
 char gActiveUiTheme[64]{};
 uint64_t gUiThemeGeneration = 0u;
 
-[[nodiscard]] bool IsValidUiThemeId(StringView id) noexcept {
+constexpr size_t kMaxRichTextInputBytes = 16384u;
+constexpr uint32_t kMaxHostChatMessages = 4096u;
+constexpr uint32_t kMaxHostChatPoolRows = 64u;
+constexpr size_t kMaxHostChatSenderBytes = 63u;
+constexpr size_t kMaxHostChatMarkupBytes = 4096u;
+constexpr size_t kMaxHostChatLogs = 8u;
+
+struct HostChatLogEntry {
+    bool active = false;
+    uint32_t runtimeChatId = 0u;
+    uint64_t worldKey = 0u;
+    uint32_t maxMessages = 0u;
+    uint32_t poolCapacity = 0u;
+    char chatId[64]{};
+};
+
+HostChatLogEntry gHostChatLogs[kMaxHostChatLogs]{};
+
+[[nodiscard]] bool IsValidUiIdentifier(StringView id) noexcept {
     if (id.IsEmpty() || id.Size() > 63u || id.Data() == nullptr) {
         return false;
     }
@@ -386,6 +462,48 @@ uint64_t gUiThemeGeneration = 0u;
         }
     }
     return true;
+}
+
+[[nodiscard]] bool IsValidUiThemeId(StringView id) noexcept {
+    return IsValidUiIdentifier(id);
+}
+
+[[nodiscard]] bool HasDisallowedLineControl(StringView text) noexcept {
+    if (text.Data() == nullptr) {
+        return false;
+    }
+    for (size_t i = 0u; i < text.Size(); ++i) {
+        const char c = text.Data()[i];
+        if (c == '\0' || c == '\r' || c == '\n') {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ResetHostChatLogs() noexcept {
+    for (size_t i = 0u; i < kMaxHostChatLogs; ++i) {
+        gHostChatLogs[i] = HostChatLogEntry{};
+    }
+    gChatStatsJsonBuf[0] = '\0';
+}
+
+void PruneStaleHostChatLogs() noexcept {
+    const uint64_t activeWorld = gInitialized ? gApp.ActiveWorldKey() : 0u;
+    for (size_t i = 0u; i < kMaxHostChatLogs; ++i) {
+        if (gHostChatLogs[i].active && (activeWorld == 0u || gHostChatLogs[i].worldKey != activeWorld)) {
+            gHostChatLogs[i] = HostChatLogEntry{};
+        }
+    }
+}
+
+[[nodiscard]] HostChatLogEntry* FindHostChatLog(StringView chatId) noexcept {
+    for (size_t i = 0u; i < kMaxHostChatLogs; ++i) {
+        if (gHostChatLogs[i].active && StringView(gHostChatLogs[i].chatId) == chatId) {
+            return &gHostChatLogs[i];
+        }
+    }
+    return nullptr;
 }
 
 void SetActiveUiThemeState(StringView themeId) noexcept {
@@ -1211,6 +1329,7 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
     gReadbackRgba.Reset();
     gTextSession.Reset();
     ResetHostPresentationState();
+    ResetHostChatLogs();
     gWorkerDiag = WebWorkerThreadDiagnostics{};
     gActiveUiTheme[0] = '\0';
     gUiThemeGeneration = 0u;
@@ -1710,6 +1829,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     gReadbackRequested = false;
     gReadbackRgba.Reset();
     gTextSession.Reset();
+    ResetHostChatLogs();
     SetActiveUiThemeState(StringView("default"));
     gUiThemeGeneration = 1u;
     {
@@ -2253,6 +2373,230 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_switch_ui_theme(const char* themeId) {
 
 EMSCRIPTEN_KEEPALIVE const char* nova_r2d_active_ui_theme() {
     return gInitialized ? gActiveUiTheme : "";
+}
+
+// Wave 7 Runtime UI Safe Rich-Text & Virtualized Chat Log Bridge forwarding to Wave 5 Runtime2D facades.
+// Always routes through SetRuntimeUiRichText (strict XML escaping) and never allows raw RML/HTML injection.
+EMSCRIPTEN_KEEPALIVE int nova_r2d_ui_rich_text_set(const char* windowId, const char* elementId, const char* markup) {
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost()) {
+        SetLastError("ui_rich_text: runtime unavailable");
+        return 0;
+    }
+    if (windowId == nullptr || elementId == nullptr || markup == nullptr) {
+        SetLastError("ui_rich_text: null argument");
+        return 0;
+    }
+    const StringView windowView(windowId);
+    const StringView elementView(elementId);
+    const StringView markupView(markup);
+    if (!IsValidUiIdentifier(windowView) || !IsValidUiIdentifier(elementView)) {
+        SetLastError("ui_rich_text: invalid windowId or elementId");
+        return 0;
+    }
+    if (markupView.Size() > kMaxRichTextInputBytes || markupView.ContainsEmbeddedNul() ||
+        !markupView.CheckUtf8().IsValid()) {
+        SetLastError("ui_rich_text: invalid or oversized UTF-8 markup");
+        return 0;
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    const Result<void> res = ::nova::runtime2d::SetRuntimeUiRichText(gApp, windowView, elementView, markupView, nullptr);
+    if (res.IsErr()) {
+        SetLastErrorView(res.GetError().message);
+        return 0;
+    }
+    SetLastError("");
+    return 1;
+#else
+    SetLastError("ui_rich_text: UI disabled at build time");
+    return 0;
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_chat_create(const char* chatId, uint32_t maxMessages, uint32_t poolCapacity) {
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost()) {
+        SetLastError("chat_log: runtime unavailable");
+        return 0;
+    }
+    if (chatId == nullptr) {
+        SetLastError("chat_log: null chatId");
+        return 0;
+    }
+    const StringView chatIdView(chatId);
+    if (!IsValidUiIdentifier(chatIdView)) {
+        SetLastError("chat_log: invalid chatId");
+        return 0;
+    }
+    if (maxMessages == 0u || maxMessages > kMaxHostChatMessages) {
+        SetLastError("chat_log: maxMessages out of bounds");
+        return 0;
+    }
+    if (poolCapacity == 0u || poolCapacity > kMaxHostChatPoolRows) {
+        SetLastError("chat_log: poolCapacity out of bounds");
+        return 0;
+    }
+    PruneStaleHostChatLogs();
+    if (FindHostChatLog(chatIdView) != nullptr) {
+        SetLastError("chat_log: duplicate chatId");
+        return 0;
+    }
+    size_t freeIdx = kMaxHostChatLogs;
+    for (size_t i = 0u; i < kMaxHostChatLogs; ++i) {
+        if (!gHostChatLogs[i].active) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx == kMaxHostChatLogs) {
+        SetLastError("chat_log: table full");
+        return 0;
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    constexpr float kDefaultRowStridePx = 24.0f;
+    const float viewportHeightPx = static_cast<float>(poolCapacity) * kDefaultRowStridePx;
+    const Result<uint32_t> created = ::nova::runtime2d::CreateRuntimeUiChatLog(
+        gApp, chatIdView, maxMessages, 32u, viewportHeightPx, kDefaultRowStridePx, 0u, poolCapacity, 0xFFFFFFFFu, true);
+    if (created.IsErr()) {
+        SetLastErrorView(created.GetError().message);
+        return 0;
+    }
+    HostChatLogEntry& entry = gHostChatLogs[freeIdx];
+    entry = HostChatLogEntry{};
+    entry.active = true;
+    entry.runtimeChatId = created.Value();
+    entry.worldKey = gApp.ActiveWorldKey();
+    entry.maxMessages = maxMessages;
+    entry.poolCapacity = poolCapacity;
+    const size_t copyLen =
+        chatIdView.Size() < (sizeof(entry.chatId) - 1u) ? chatIdView.Size() : (sizeof(entry.chatId) - 1u);
+    memcpy(entry.chatId, chatIdView.Data(), copyLen);
+    entry.chatId[copyLen] = '\0';
+    SetLastError("");
+    return 1;
+#else
+    SetLastError("chat_log: UI disabled at build time");
+    return 0;
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_chat_push(const char* chatId, uint32_t channelMask, const char* sender,
+                                            const char* markup) {
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost()) {
+        SetLastError("chat_log: runtime unavailable");
+        return 0;
+    }
+    if (chatId == nullptr || sender == nullptr || markup == nullptr) {
+        SetLastError("chat_log: null push argument");
+        return 0;
+    }
+    const StringView chatIdView(chatId);
+    const StringView senderView(sender);
+    const StringView markupView(markup);
+    if (!IsValidUiIdentifier(chatIdView)) {
+        SetLastError("chat_log: invalid chatId");
+        return 0;
+    }
+    if (channelMask == 0u) {
+        SetLastError("chat_log: channelMask must be non-zero");
+        return 0;
+    }
+    if (senderView.Size() > kMaxHostChatSenderBytes || HasDisallowedLineControl(senderView) ||
+        !senderView.CheckUtf8().IsValid()) {
+        SetLastError("chat_log: invalid sender");
+        return 0;
+    }
+    if (markupView.IsEmpty() || markupView.Size() > kMaxHostChatMarkupBytes || markupView.ContainsEmbeddedNul() ||
+        !markupView.CheckUtf8().IsValid()) {
+        SetLastError("chat_log: invalid or oversized markup");
+        return 0;
+    }
+    PruneStaleHostChatLogs();
+    HostChatLogEntry* entry = FindHostChatLog(chatIdView);
+    if (entry == nullptr) {
+        SetLastError("chat_log: unknown chatId");
+        return 0;
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    const uint64_t timestampMs = gLastInputHostUs / 1000u;
+    const Result<uint64_t> pushed =
+        ::nova::runtime2d::PushRuntimeUiChatMessage(gApp, entry->runtimeChatId, channelMask, senderView, markupView,
+                                                    timestampMs);
+    if (pushed.IsErr()) {
+        if (pushed.Code() == ErrorCode::NotFound) {
+            *entry = HostChatLogEntry{};
+        }
+        SetLastErrorView(pushed.GetError().message);
+        return 0;
+    }
+    SetLastError("");
+    return 1;
+#else
+    SetLastError("chat_log: UI disabled at build time");
+    return 0;
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE const char* nova_r2d_chat_stats_json(const char* chatId) {
+    JsonWriter w(gChatStatsJsonBuf, sizeof(gChatStatsJsonBuf));
+    auto emitNotFound = [&](const char* safeId) noexcept {
+        w.Raw("{\"found\":false,\"chatId\":");
+        w.Str(safeId ? safeId : "");
+        w.Raw(",\"totalMessages\":0,\"visibleCount\":0,\"unreadCount\":0,\"pinnedToBottom\":false}");
+        return gChatStatsJsonBuf;
+    };
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || chatId == nullptr) {
+        return emitNotFound("");
+    }
+    const StringView chatIdView(chatId);
+    if (!IsValidUiIdentifier(chatIdView)) {
+        return emitNotFound("");
+    }
+    PruneStaleHostChatLogs();
+    HostChatLogEntry* entry = FindHostChatLog(chatIdView);
+    if (entry == nullptr) {
+        return emitNotFound(chatId);
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    const Result<::nova::ui::UiChatLogStats> statsRes =
+        ::nova::runtime2d::QueryRuntimeUiChatLogStats(gApp, entry->runtimeChatId);
+    if (statsRes.IsErr()) {
+        if (statsRes.Code() == ErrorCode::NotFound) {
+            *entry = HostChatLogEntry{};
+        }
+        return emitNotFound(chatId);
+    }
+    const ::nova::ui::UiChatLogStats& st = statsRes.Value();
+    uint32_t visibleCount = st.filteredMessageCount;
+    uint32_t poolCapacity = entry->poolCapacity;
+    uint32_t activeSlots = visibleCount;
+    const Result<::nova::ui::UiVirtualListRange> rangeRes =
+        ::nova::runtime2d::QueryRuntimeUiChatLogRange(gApp, entry->runtimeChatId);
+    if (rangeRes.IsOk()) {
+        const ::nova::ui::UiVirtualListRange& range = rangeRes.Value();
+        visibleCount = range.visibleEnd >= range.visibleStart ? (range.visibleEnd - range.visibleStart) : 0u;
+        poolCapacity = range.poolCapacity;
+        activeSlots = range.activeSlotCount;
+    }
+    w.Raw("{\"found\":true,\"chatId\":");
+    w.Str(entry->chatId);
+    char tmp[384]{};
+    snprintf(tmp, sizeof(tmp),
+             ",\"totalMessages\":%u,\"visibleCount\":%u,\"unreadCount\":%u,\"pinnedToBottom\":%s,"
+             "\"totalPushed\":%" PRIu64 ",\"evictedCount\":%" PRIu64 ",\"filteredMessages\":%u,"
+             "\"poolCapacity\":%u,\"activeSlots\":%u}",
+             st.storedMessageCount,
+             visibleCount,
+             st.unreadCount,
+             st.pinnedToBottom ? "true" : "false",
+             st.totalPushed,
+             st.evictedCount,
+             st.filteredMessageCount,
+             poolCapacity,
+             activeSlots);
+    w.Raw(tmp);
+    return gChatStatsJsonBuf;
+#else
+    return emitNotFound(chatId);
+#endif
 }
 
 // Explicit opt-in on-demand readback trigger.

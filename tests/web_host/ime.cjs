@@ -362,7 +362,7 @@ function checkClusterSelectionAndShortcuts(host) {
     assert.equal(bridge.deleteText(-1, false), false);
     assert.equal(text, 'ovaWave3');
 
-    // 8. Theme ID validator & C++ template zero-STL/export sanity check
+    // 8. Theme/UI identifier validator & C++ template zero-STL/export sanity check
     assert.equal(host.isValidUiThemeId('default'), true);
     assert.equal(host.isValidUiThemeId('dark'), true);
     assert.equal(host.isValidUiThemeId('nova-dark'), true);
@@ -371,6 +371,10 @@ function checkClusterSelectionAndShortcuts(host) {
     assert.equal(host.isValidUiThemeId('../escape'), false);
     assert.equal(host.isValidUiThemeId('a'.repeat(64)), false);
     assert.equal(host.isValidUiThemeId('bad\0theme'), false);
+    assert.equal(host.isValidUiIdentifier('party_chat'), true);
+    assert.equal(host.isValidUiIdentifier('hud.rich_msg-1'), true);
+    assert.equal(host.isValidUiIdentifier('../bad'), false);
+    assert.equal(host.isValidUiIdentifier('<script>'), false);
 
     const cppPath = path.resolve(__dirname, '../../templates/web/runtime2d_main.cpp.tmpl');
     if (fs.existsSync(cppPath)) {
@@ -385,11 +389,21 @@ function checkClusterSelectionAndShortcuts(host) {
         'nova_r2d_switch_ui_theme',
         'nova_r2d_active_ui_theme',
         'SwitchRuntimeUiTheme',
+        'nova_r2d_ui_rich_text_set',
+        'nova_r2d_chat_create',
+        'nova_r2d_chat_push',
+        'nova_r2d_chat_stats_json',
+        'SetRuntimeUiRichText',
+        'CreateRuntimeUiChatLog',
+        'PushRuntimeUiChatMessage',
+        'QueryRuntimeUiChatLogStats',
       ]) {
         assert.ok(cpp.includes(exp), `runtime2d_main.cpp.tmpl missing ${exp}`);
       }
       assert.doesNotMatch(cpp, /#include\s*<(vector|string|unordered_map|map|set|algorithm|memory|functional|optional|iostream)>/,
         'runtime2d_main.cpp.tmpl must remain strictly zero-STL (ADR-0012)');
+      assert.doesNotMatch(cpp, /#include\s*["<](?:.*\/)?ui_dom\.hpp[">]/,
+        'runtime2d_main.cpp.tmpl must not leak private nova_ui headers');
     }
 
     lifecycle.abort();

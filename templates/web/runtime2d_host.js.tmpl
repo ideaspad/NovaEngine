@@ -1337,6 +1337,16 @@ function isValidUiThemeId(value) {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(value);
 }
 
+const MAX_RICH_TEXT_BYTES = 16384;
+const MAX_CHAT_MESSAGES = 4096;
+const MAX_CHAT_POOL_CAPACITY = 64;
+const MAX_CHAT_SENDER_BYTES = 63;
+const MAX_CHAT_MARKUP_BYTES = 4096;
+
+function isValidUiIdentifier(value) {
+  return isValidUiThemeId(value);
+}
+
 // One DOM editing connection per native focus generation. Retired nodes cannot
 // deliver a late compositionend, beforeinput or cancel to a new control.
 function createWebTextInput(mod, canvas, blocked, signal, heldKeys) {
@@ -3753,6 +3763,204 @@ async function prepareRuntime2D({
     };
   }
 
+  function emptyChatStats(chatId, reason) {
+    const out = {
+      found: false,
+      chatId: typeof chatId === 'string' ? chatId : '',
+      totalMessages: 0,
+      visibleCount: 0,
+      unreadCount: 0,
+      pinnedToBottom: false,
+    };
+    if (reason) out.reason = reason;
+    return out;
+  }
+
+  function setRichText(windowId, elementId, markup) {
+    const winId = typeof windowId === 'string' ? windowId.trim() : '';
+    const elemId = typeof elementId === 'string' ? elementId.trim() : '';
+    if (!isValidUiIdentifier(winId) || !isValidUiIdentifier(elemId) || typeof markup !== 'string' ||
+        markup.includes('\0')) {
+      return {
+        ok: false,
+        reason: 'invalid_rich_text_args',
+        lastError: 'invalid_rich_text_args',
+        snapshot: getSnapshot(),
+      };
+    }
+    const markupBytes = typeof mod.lengthBytesUTF8 === 'function'
+      ? mod.lengthBytesUTF8(markup)
+      : new TextEncoder().encode(markup).length;
+    if (!Number.isSafeInteger(markupBytes) || markupBytes > MAX_RICH_TEXT_BYTES) {
+      return {
+        ok: false,
+        reason: 'invalid_rich_text_args',
+        lastError: 'rich_text_markup_too_large',
+        snapshot: getSnapshot(),
+      };
+    }
+    if (typeof mod._nova_r2d_ui_rich_text_set !== 'function') {
+      return {
+        ok: false,
+        reason: 'ui_rich_text_unavailable',
+        lastError: 'ui_rich_text_unavailable',
+        snapshot: getSnapshot(),
+      };
+    }
+    let winA = null;
+    let elemA = null;
+    let markupA = null;
+    let ok = 0;
+    try {
+      winA = allocUtf8(mod, winId);
+      elemA = allocUtf8(mod, elemId);
+      markupA = allocUtf8(mod, markup);
+      ok = mod._nova_r2d_ui_rich_text_set(winA.ptr, elemA.ptr, markupA.ptr);
+    } finally {
+      if (markupA) mod._free(markupA.ptr);
+      if (elemA) mod._free(elemA.ptr);
+      if (winA) mod._free(winA.ptr);
+    }
+    const snap = ok && !loopRunning ? presentWhenStopped() : getSnapshot();
+    return {
+      ok: Boolean(ok),
+      lastError: ok ? '' : mod.UTF8ToString(mod._nova_r2d_last_error()),
+      snapshot: snap,
+    };
+  }
+
+  function createChatLog(chatId, maxMessages = 256, poolCapacity = 32) {
+    const id = typeof chatId === 'string' ? chatId.trim() : '';
+    if (!isValidUiIdentifier(id) ||
+        !Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > MAX_CHAT_MESSAGES ||
+        !Number.isInteger(poolCapacity) || poolCapacity < 1 || poolCapacity > MAX_CHAT_POOL_CAPACITY) {
+      return {
+        ok: false,
+        reason: 'invalid_chat_create_args',
+        chatId: id,
+        lastError: 'invalid_chat_create_args',
+      };
+    }
+    if (typeof mod._nova_r2d_chat_create !== 'function') {
+      return {
+        ok: false,
+        reason: 'chat_log_unavailable',
+        chatId: id,
+        lastError: 'chat_log_unavailable',
+      };
+    }
+    let idA = null;
+    let ok = 0;
+    try {
+      idA = allocUtf8(mod, id);
+      ok = mod._nova_r2d_chat_create(idA.ptr, maxMessages >>> 0, poolCapacity >>> 0);
+    } finally {
+      if (idA) mod._free(idA.ptr);
+    }
+    return {
+      ok: Boolean(ok),
+      chatId: id,
+      maxMessages,
+      poolCapacity,
+      lastError: ok ? '' : mod.UTF8ToString(mod._nova_r2d_last_error()),
+    };
+  }
+
+  function pushChatMessage(chatId, channelMask, sender, markup) {
+    const id = typeof chatId === 'string' ? chatId.trim() : '';
+    if (!isValidUiIdentifier(id) ||
+        !Number.isInteger(channelMask) || channelMask <= 0 || channelMask > 0xFFFFFFFF ||
+        typeof sender !== 'string' || sender.includes('\0') || sender.includes('\r') || sender.includes('\n') ||
+        typeof markup !== 'string' || markup.length === 0 || markup.includes('\0')) {
+      return {
+        ok: false,
+        reason: 'invalid_chat_push_args',
+        chatId: id,
+        lastError: 'invalid_chat_push_args',
+      };
+    }
+    const senderBytes = typeof mod.lengthBytesUTF8 === 'function'
+      ? mod.lengthBytesUTF8(sender)
+      : new TextEncoder().encode(sender).length;
+    const markupBytes = typeof mod.lengthBytesUTF8 === 'function'
+      ? mod.lengthBytesUTF8(markup)
+      : new TextEncoder().encode(markup).length;
+    if (!Number.isSafeInteger(senderBytes) || senderBytes > MAX_CHAT_SENDER_BYTES ||
+        !Number.isSafeInteger(markupBytes) || markupBytes > MAX_CHAT_MARKUP_BYTES) {
+      return {
+        ok: false,
+        reason: 'invalid_chat_push_args',
+        chatId: id,
+        lastError: 'chat_message_too_large',
+      };
+    }
+    if (typeof mod._nova_r2d_chat_push !== 'function') {
+      return {
+        ok: false,
+        reason: 'chat_log_unavailable',
+        chatId: id,
+        lastError: 'chat_log_unavailable',
+      };
+    }
+    let idA = null;
+    let senderA = null;
+    let markupA = null;
+    let ok = 0;
+    try {
+      idA = allocUtf8(mod, id);
+      senderA = allocUtf8(mod, sender);
+      markupA = allocUtf8(mod, markup);
+      ok = mod._nova_r2d_chat_push(idA.ptr, channelMask >>> 0, senderA.ptr, markupA.ptr);
+    } finally {
+      if (markupA) mod._free(markupA.ptr);
+      if (senderA) mod._free(senderA.ptr);
+      if (idA) mod._free(idA.ptr);
+    }
+    return {
+      ok: Boolean(ok),
+      chatId: id,
+      lastError: ok ? '' : mod.UTF8ToString(mod._nova_r2d_last_error()),
+    };
+  }
+
+  function chatStats(chatId) {
+    const id = typeof chatId === 'string' ? chatId.trim() : '';
+    if (!isValidUiIdentifier(id)) {
+      return emptyChatStats(id, 'invalid_chat_id');
+    }
+    if (typeof mod._nova_r2d_chat_stats_json !== 'function') {
+      return emptyChatStats(id, 'chat_log_unavailable');
+    }
+    let idA = null;
+    let ptr = 0;
+    try {
+      idA = allocUtf8(mod, id);
+      ptr = mod._nova_r2d_chat_stats_json(idA.ptr);
+    } finally {
+      if (idA) mod._free(idA.ptr);
+    }
+    if (!ptr) {
+      return emptyChatStats(id, 'invalid_chat_stats_json');
+    }
+    try {
+      const parsed = JSON.parse(mod.UTF8ToString(ptr));
+      if (!parsed || typeof parsed !== 'object') {
+        return emptyChatStats(id, 'invalid_chat_stats_json');
+      }
+      return {
+        ...parsed,
+        found: Boolean(parsed.found),
+        chatId: typeof parsed.chatId === 'string' ? parsed.chatId : id,
+        totalMessages: Number.isFinite(parsed.totalMessages) ? parsed.totalMessages : 0,
+        visibleCount: Number.isFinite(parsed.visibleCount) ? parsed.visibleCount : 0,
+        unreadCount: Number.isFinite(parsed.unreadCount) ? parsed.unreadCount : 0,
+        pinnedToBottom: Boolean(parsed.pinnedToBottom),
+      };
+    } catch {
+      return emptyChatStats(id, 'invalid_chat_stats_json');
+    }
+  }
+
   if (spritePngBytes && spritePngBytes.length > 0) {
     const initPngRes = loadSpritePngBytes(spritePngBytes);
     if (!initPngRes.ok) {
@@ -4881,6 +5089,10 @@ async function prepareRuntime2D({
     closeUiWindow,
     switchUiTheme,
     activeUiTheme,
+    setRichText,
+    createChatLog,
+    pushChatMessage,
+    chatStats,
     textSelection: () => (textInput ? textInput.getSelection() : { focused: false, composing: false }),
     textSelectAll: () => (textInput ? textInput.selectAll() : false),
     textMoveCaret: (moveOp, extendSelection = false) => (textInput ? textInput.moveCaret(moveOp, extendSelection) : false),
@@ -4940,6 +5152,7 @@ if (typeof module !== 'undefined' && module.exports) {
     ASYNC_VFS_ERR,
     SUSPEND_REASON,
     isValidUiThemeId,
+    isValidUiIdentifier,
     resolveKeyCode,
     resolveKeyModifiers,
     resolvePointerButtonCode,
