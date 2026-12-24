@@ -812,6 +812,744 @@ void TestRuntimePainterProceduralOverlaysAndGraphics2D(AllocatorContext alloc) n
     }
 }
 
+// ---- CORE-39 Helpers: Deterministic CPU triangle coverage rasterizer (zero-STL) ----
+
+[[nodiscard]] bool IsTopLeftEdge(const Vertex2D& p0, const Vertex2D& p1) noexcept {
+    const double dy = static_cast<double>(p1.y) - static_cast<double>(p0.y);
+    const double dx = static_cast<double>(p1.x) - static_cast<double>(p0.x);
+    return (dy < 0.0) || (dy == 0.0 && dx > 0.0);
+}
+
+[[nodiscard]] bool SampleTriangleHit(const Vertex2D& a, const Vertex2D& b, const Vertex2D& c, double px, double py,
+                                     double* outU = nullptr, double* outV = nullptr) noexcept {
+    const double area2 = (static_cast<double>(b.x) - a.x) * (static_cast<double>(c.y) - a.y) -
+                         (static_cast<double>(b.y) - a.y) * (static_cast<double>(c.x) - a.x);
+    if (!(area2 > 1e-9)) {
+        return false;
+    }
+    const double w0 = (static_cast<double>(b.x) - px) * (static_cast<double>(c.y) - py) -
+                      (static_cast<double>(b.y) - py) * (static_cast<double>(c.x) - px);
+    const double w1 = (static_cast<double>(c.x) - px) * (static_cast<double>(a.y) - py) -
+                      (static_cast<double>(c.y) - py) * (static_cast<double>(a.x) - px);
+    const double w2 = (static_cast<double>(a.x) - px) * (static_cast<double>(b.y) - py) -
+                      (static_cast<double>(a.y) - py) * (static_cast<double>(b.x) - px);
+    // Exact GPU top-left fill rule: every shared edge/diagonal belongs to exactly one triangle.
+    const bool ok0 = IsTopLeftEdge(b, c) ? (w0 >= 0.0) : (w0 > 0.0);
+    const bool ok1 = IsTopLeftEdge(c, a) ? (w1 >= 0.0) : (w1 > 0.0);
+    const bool ok2 = IsTopLeftEdge(a, b) ? (w2 >= 0.0) : (w2 > 0.0);
+    const bool inside = ok0 && ok1 && ok2;
+    if (inside && outU != nullptr && outV != nullptr) {
+        const double l0 = w0 / area2;
+        const double l1 = w1 / area2;
+        const double l2 = w2 / area2;
+        *outU = l0 * a.u + l1 * b.u + l2 * c.u;
+        *outV = l0 * a.v + l1 * b.v + l2 * c.v;
+    }
+    return inside;
+}
+
+[[nodiscard]] uint32_t CountSinkPixelHits(const MemoryGeometrySink& sink, double px, double py,
+                                          double* outLastU = nullptr, double* outLastV = nullptr) noexcept {
+    uint32_t hits = 0u;
+    const Span<const RecordedGeometrySegment> segs = sink.Segments();
+    const Span<const Vertex2D> verts = sink.Vertices();
+    const Span<const uint16_t> idx16 = sink.Indices16();
+    const Span<const uint32_t> idx32 = sink.Indices32();
+    for (size_t s = 0u; s < segs.Size(); ++s) {
+        const RecordedGeometrySegment& seg = segs[s];
+        for (uint32_t t = 0u; t + 2u < seg.indexCount; t += 3u) {
+            const uint32_t i0 = seg.indexFormat == rhi::IndexFormat::Uint16 ? idx16[seg.firstIndex + t + 0u]
+                                                                            : idx32[seg.firstIndex + t + 0u];
+            const uint32_t i1 = seg.indexFormat == rhi::IndexFormat::Uint16 ? idx16[seg.firstIndex + t + 1u]
+                                                                            : idx32[seg.firstIndex + t + 1u];
+            const uint32_t i2 = seg.indexFormat == rhi::IndexFormat::Uint16 ? idx16[seg.firstIndex + t + 2u]
+                                                                            : idx32[seg.firstIndex + t + 2u];
+            if (SampleTriangleHit(verts[seg.firstVertex + i0], verts[seg.firstVertex + i1],
+                                  verts[seg.firstVertex + i2], px, py, outLastU, outLastV)) {
+                ++hits;
+            }
+        }
+    }
+    return hits;
+}
+
+[[nodiscard]] uint32_t CountGraphics2DClippedPixelHits(const Graphics2D& gfx, double px, double py) noexcept {
+    uint32_t hits = 0u;
+    const Span<const DrawItem2D> items = gfx.Items();
+    const Span<const RecordedMeshPayload> payloads = gfx.MeshPayloads();
+    const Span<const Vertex2D> verts = gfx.MeshVertices();
+    const Span<const uint16_t> idx16 = gfx.MeshIndices16();
+    const Span<const uint32_t> idx32 = gfx.MeshIndices32();
+    for (size_t i = 0u; i < items.Size(); ++i) {
+        const DrawItem2D& item = items[i];
+        if (item.batchKey.vertexLayout != Draw2DKind::IndexedMesh20B) {
+            continue;
+        }
+        if (item.batchKey.clipStateId != 0u) {
+            const ClipState2D* clip = gfx.TryGetClipState(item.batchKey.clipStateId);
+            if (clip == nullptr || clip->empty) {
+                continue;
+            }
+            const double cx0 = static_cast<double>(clip->rect.x);
+            const double cy0 = static_cast<double>(clip->rect.y);
+            const double cx1 = cx0 + static_cast<double>(clip->rect.width);
+            const double cy1 = cy0 + static_cast<double>(clip->rect.height);
+            if (px < cx0 || px >= cx1 || py < cy0 || py >= cy1) {
+                continue;
+            }
+        }
+        const RecordedMeshPayload& mp = payloads[item.payloadIndex];
+        for (uint32_t t = 0u; t + 2u < mp.indexCount; t += 3u) {
+            const uint32_t i0 = mp.indexFormat == rhi::IndexFormat::Uint16 ? idx16[mp.firstIndex + t + 0u]
+                                                                           : idx32[mp.firstIndex + t + 0u];
+            const uint32_t i1 = mp.indexFormat == rhi::IndexFormat::Uint16 ? idx16[mp.firstIndex + t + 1u]
+                                                                           : idx32[mp.firstIndex + t + 1u];
+            const uint32_t i2 = mp.indexFormat == rhi::IndexFormat::Uint16 ? idx16[mp.firstIndex + t + 2u]
+                                                                           : idx32[mp.firstIndex + t + 2u];
+            if (SampleTriangleHit(verts[mp.firstVertex + i0], verts[mp.firstVertex + i1], verts[mp.firstVertex + i2],
+                                  px, py)) {
+                ++hits;
+            }
+        }
+    }
+    return hits;
+}
+
+// ---- CORE-39 Test A: Arc/Annular/Cooldown, Quad/Cubic Bezier, Dashed Polyline, 9-Slice & Clipped Raster Coverage ----
+void TestCore39GeometryCoverageAndClipping(AllocatorContext alloc) noexcept {
+    Painter2D painter;
+    W10_CHECK(painter.Initialize(alloc).IsOk());
+    MemoryGeometrySink sink;
+    W10_CHECK(sink.Initialize(alloc).IsOk());
+
+    FillStyle2D fill{};
+    fill.colorRGBA = PackRGBA8(220u, 180u, 90u, 255u);
+    StrokeStyle2D stroke{};
+    stroke.strip.widthStart = 6.0f;
+    stroke.strip.widthEnd = 6.0f;
+    stroke.strip.colorStartRGBA = PackRGBA8(80u, 210u, 255u, 255u);
+    stroke.strip.colorEndRGBA = PackRGBA8(80u, 210u, 255u, 255u);
+
+    // 1. Stroked Arc + Annular Sector + Radial Cooldown rasterized pixel coverage.
+    {
+        sink.ResetFrame();
+        W10_CHECK(painter.DrawArc(Vec2(60.0f, 60.0f), 40.0f, 0.0f, kHalfPiF, stroke).IsOk());
+        const Result<PainterStats> stArc = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stArc.IsOk() && stArc.Value().totalVertices > 0u && stArc.Value().totalIndices > 0u);
+        // Point at 45 deg on radius 40: (60 + 28.284, 60 + 28.284) must be covered; center & opposite quadrant must not.
+        W10_CHECK(CountSinkPixelHits(sink, 88.284, 88.284) >= 1u);
+        W10_CHECK(CountSinkPixelHits(sink, 60.5, 60.5) == 0u);
+        W10_CHECK(CountSinkPixelHits(sink, 31.7, 31.7) == 0u);
+
+        sink.ResetFrame();
+        W10_CHECK(painter.FillAnnularSector(Vec2(80.0f, 80.0f), 20.0f, 40.0f, 0.0f, kHalfPiF, fill, 16u).IsOk());
+        const Result<PainterStats> stRing = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stRing.IsOk() && stRing.Value().totalVertices == 34u && stRing.Value().totalIndices == 96u);
+        // Mid-ring at 45 deg (r=30): covered exactly once; inner hole (r=0, r=12), outer (r=45), and -45 deg: 0 hits.
+        W10_CHECK(CountSinkPixelHits(sink, 80.0 + 30.0 * 0.70710678, 80.0 + 30.0 * 0.70710678) == 1u);
+        W10_CHECK(CountSinkPixelHits(sink, 80.5, 80.5) == 0u);
+        W10_CHECK(CountSinkPixelHits(sink, 88.5, 88.5) == 0u);
+        W10_CHECK(CountSinkPixelHits(sink, 125.5, 80.5) == 0u);
+        W10_CHECK(CountSinkPixelHits(sink, 80.0 + 30.0 * 0.70710678, 80.0 - 30.0 * 0.70710678) == 0u);
+
+        sink.ResetFrame();
+        // 25% clockwise radial cooldown from 12 o'clock (-pi/2 -> 0, i.e., top-right quadrant only).
+        W10_CHECK(painter.FillRadialCooldown(Vec2(80.0f, 80.0f), 12.0f, 32.0f, 0.25f, fill, -kHalfPiF, true, 16u)
+                      .IsOk());
+        const Result<PainterStats> stCd = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stCd.IsOk() && stCd.Value().totalVertices == 34u && stCd.Value().totalIndices == 96u);
+        W10_CHECK(CountSinkPixelHits(sink, 80.0 + 22.0 * 0.70710678, 80.0 - 22.0 * 0.70710678) == 1u); // 1:30 o'clock
+        W10_CHECK(CountSinkPixelHits(sink, 80.0 - 22.0 * 0.70710678, 80.0 - 22.0 * 0.70710678) == 0u); // 10:30 o'clock
+        W10_CHECK(CountSinkPixelHits(sink, 80.5, 80.5) == 0u);                                          // hole
+    }
+
+    // 2. Quadratic & Cubic Bezier rasterized coverage along analytical curve points vs off-curve background.
+    {
+        sink.ResetFrame();
+        W10_CHECK(painter.StrokeQuadraticBezier(Vec2(10.0f, 50.0f), Vec2(50.0f, 10.0f), Vec2(90.0f, 50.0f), stroke)
+                      .IsOk());
+        const Result<PainterStats> stQ = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stQ.IsOk() && stQ.Value().curveSplits > 0u && stQ.Value().totalIndices > 0u);
+        // Quadratic B(0.5) = 0.25*(10,50) + 0.5*(50,10) + 0.25*(90,50) = (50, 30).
+        W10_CHECK(CountSinkPixelHits(sink, 50.0, 30.0) >= 1u);
+        W10_CHECK(CountSinkPixelHits(sink, 50.0, 10.0) == 0u); // control point is outside stroke
+        W10_CHECK(CountSinkPixelHits(sink, 50.0, 50.0) == 0u); // chord midpoint is outside stroke
+
+        sink.ResetFrame();
+        W10_CHECK(painter.StrokeCubicBezier(Vec2(10.0f, 60.0f), Vec2(30.0f, 10.0f), Vec2(70.0f, 10.0f),
+                                            Vec2(90.0f, 60.0f), stroke, 24u)
+                      .IsOk());
+        const Result<PainterStats> stC = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stC.IsOk() && stC.Value().totalVertices > 0u && stC.Value().totalIndices > 0u);
+        // Cubic B(0.5) = 0.125*(10,60) + 0.375*(30,10) + 0.375*(70,10) + 0.125*(90,60) = (50, 22.5).
+        W10_CHECK(CountSinkPixelHits(sink, 50.0, 22.5) >= 1u);
+        W10_CHECK(CountSinkPixelHits(sink, 50.0, 60.0) == 0u);
+        W10_CHECK(CountSinkPixelHits(sink, 50.0, 5.0) == 0u);
+    }
+
+    // 3. Dashed Polyline rasterized coverage: dash intervals hit, gap intervals empty, phase shift flips parity.
+    {
+        const Vec2 seg[2] = {Vec2(10.0f, 30.0f), Vec2(110.0f, 30.0f)};
+        StrokeStyle2D dashStroke = stroke;
+        dashStroke.strip.widthStart = 4.0f;
+        dashStroke.strip.widthEnd = 4.0f;
+
+        sink.ResetFrame();
+        W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(seg, 2u), false, 10.0f, 10.0f, 0.0f, dashStroke)
+                      .IsOk());
+        const Result<PainterStats> stD0 = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stD0.IsOk() && stD0.Value().totalVertices == 20u && stD0.Value().totalIndices == 30u);
+        for (int k = 0; k < 5; ++k) {
+            const double dashCenterX = 15.0 + static_cast<double>(k) * 20.0;
+            const double gapCenterX = 25.0 + static_cast<double>(k) * 20.0;
+            W10_CHECK(CountSinkPixelHits(sink, dashCenterX, 30.0) == 1u);
+            W10_CHECK(CountSinkPixelHits(sink, gapCenterX, 30.0) == 0u);
+        }
+
+        sink.ResetFrame();
+        W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(seg, 2u), false, 10.0f, 10.0f, 10.0f, dashStroke)
+                      .IsOk());
+        const Result<PainterStats> stD1 = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stD1.IsOk() && stD1.Value().totalVertices == 20u && stD1.Value().totalIndices == 30u);
+        for (int k = 0; k < 5; ++k) {
+            const double gapCenterX = 15.0 + static_cast<double>(k) * 20.0;
+            const double dashCenterX = 25.0 + static_cast<double>(k) * 20.0;
+            W10_CHECK(CountSinkPixelHits(sink, gapCenterX, 30.0) == 0u);
+            W10_CHECK(CountSinkPixelHits(sink, dashCenterX, 30.0) == 1u);
+        }
+    }
+
+    // 4. 9-Slice exact single-hit pixel coverage (zero cracks, zero overlaps) + UV verification.
+    {
+        sink.ResetFrame();
+        NineSliceDesc ns{};
+        ns.targetRect = Rect2(Vec2(10.0f, 20.0f), Vec2(100.0f, 60.0f));
+        ns.uvRect = Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f));
+        ns.margins = NineSliceMargins{12.0f, 8.0f, 16.0f, 10.0f};
+        ns.sourceSize = Vec2(64.0f, 64.0f);
+        W10_CHECK(painter.DrawNineSlice(ns).IsOk());
+        const Result<PainterStats> stNs = painter.Submit(sink, GeometrySubmitMeta{});
+        W10_CHECK(stNs.IsOk() && stNs.Value().totalVertices == 16u && stNs.Value().totalIndices == 54u);
+
+        uint32_t insideSingleHits = 0u;
+        uint32_t insideCracksOrOverlaps = 0u;
+        uint32_t outsideFalseHits = 0u;
+        for (int y = 15; y < 85; ++y) {
+            for (int x = 5; x < 115; ++x) {
+                const double px = static_cast<double>(x) + 0.5;
+                const double py = static_cast<double>(y) + 0.5;
+                const bool expectIn = (x >= 10 && x < 110 && y >= 20 && y < 80);
+                const uint32_t hits = CountSinkPixelHits(sink, px, py);
+                if (expectIn) {
+                    if (hits == 1u) {
+                        ++insideSingleHits;
+                    } else {
+                        ++insideCracksOrOverlaps;
+                    }
+                } else if (hits != 0u) {
+                    ++outsideFalseHits;
+                }
+            }
+        }
+        W10_CHECK(insideSingleHits == 6000u); // 100 * 60 pixels, every single pixel covered once!
+        W10_CHECK(insideCracksOrOverlaps == 0u);
+        W10_CHECK(outsideFalseHits == 0u);
+
+        // Verify exact corner UV vs center UV mapping:
+        // Top-left corner center (16, 24) -> local frac (6/12, 4/8) of margin (12/64, 8/64) -> UV = (6/64, 4/64).
+        double u = 0.0;
+        double v = 0.0;
+        W10_CHECK(CountSinkPixelHits(sink, 16.0, 24.0, &u, &v) == 1u);
+        W10_CHECK(fabs(u - (6.0 / 64.0)) < 1e-4 && fabs(v - (4.0 / 64.0)) < 1e-4);
+        // Center slice center (10+12 + 72/2 = 58, 20+8 + 42/2 = 49) -> UV = (0.5*(12/64 + 48/64)=30/64, 0.5*(8/64 + 54/64)=31/64).
+        W10_CHECK(CountSinkPixelHits(sink, 58.0, 49.0, &u, &v) == 1u);
+        W10_CHECK(fabs(u - (30.0 / 64.0)) < 1e-4 && fabs(v - (31.0 / 64.0)) < 1e-4);
+    }
+
+    // 5. Clipped Geometry via Graphics2D::PushClipRect (nested intersection + empty clip culling + clipped rasterization).
+    {
+        Graphics2D gfx;
+        W10_CHECK(gfx.Initialize(alloc, 64u, 512u, 1024u).IsOk());
+        gfx.BeginFrame();
+        gfx.SetActiveCanvas(1u, kWorldCanvasDefaultOrder, 0u, 1u);
+
+        GeometrySubmitMeta meta{};
+        meta.texture = rhi::TextureHandle{1u};
+        meta.sampler = rhi::SamplerHandle{1u};
+        meta.pipeline = rhi::RenderPipelineHandle{1u};
+
+        // Nested clip: [20..100) x [20..80) intersected with [50..130) x [30..100) => [50..100) x [30..80) (50x50 = 2500 px).
+        W10_CHECK(gfx.PushClipRect(rhi::Rect2D{20, 20, 80u, 60u}).IsOk());
+        W10_CHECK(gfx.PushClipRect(rhi::Rect2D{50, 30, 80u, 70u}).IsOk());
+        const ClipState2D curClip = gfx.CurrentClipState();
+        W10_CHECK(!curClip.empty && curClip.rect.x == 50 && curClip.rect.y == 30 && curClip.rect.width == 50u &&
+                  curClip.rect.height == 50u);
+
+        NineSliceDesc ns{};
+        ns.targetRect = Rect2(Vec2(10.0f, 20.0f), Vec2(100.0f, 60.0f));
+        ns.margins = NineSliceMargins{10.0f, 10.0f, 10.0f, 10.0f};
+        W10_CHECK(painter.DrawNineSlice(ns).IsOk());
+        const Result<PainterStats> stClipped = SubmitPainter2DToGraphics2D(painter, gfx, meta);
+        W10_CHECK(stClipped.IsOk() && gfx.Items().Size() == 1u);
+        W10_CHECK(gfx.Items()[0].batchKey.clipStateId == gfx.CurrentClipStateId());
+
+        uint32_t clippedCovered = 0u;
+        uint32_t clippedLeak = 0u;
+        for (int y = 15; y < 85; ++y) {
+            for (int x = 5; x < 115; ++x) {
+                const uint32_t hits =
+                    CountGraphics2DClippedPixelHits(gfx, static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5);
+                const bool inIntersection = (x >= 50 && x < 100 && y >= 30 && y < 80);
+                if (inIntersection) {
+                    if (hits == 1u) {
+                        ++clippedCovered;
+                    } else {
+                        ++clippedLeak;
+                    }
+                } else if (hits != 0u) {
+                    ++clippedLeak;
+                }
+            }
+        }
+        W10_CHECK(clippedCovered == 2500u);
+        W10_CHECK(clippedLeak == 0u);
+
+        // Disjoint nested clip => empty clip must cull Painter2D submission cleanly with 0 emitted items/vertices!
+        W10_CHECK(gfx.PushClipRect(rhi::Rect2D{200, 200, 20u, 20u}).IsOk());
+        W10_CHECK(gfx.CurrentClipState().empty);
+        const size_t itemsBeforeEmpty = gfx.Items().Size();
+        const size_t vertsBeforeEmpty = gfx.MeshVertices().Size();
+        const uint32_t culledBeforeEmpty = gfx.CulledCount();
+        W10_CHECK(painter.DrawNineSlice(ns).IsOk());
+        W10_CHECK(SubmitPainter2DToGraphics2D(painter, gfx, meta).IsOk());
+        W10_CHECK(gfx.Items().Size() == itemsBeforeEmpty && gfx.MeshVertices().Size() == vertsBeforeEmpty);
+        W10_CHECK(gfx.CulledCount() == culledBeforeEmpty + 1u);
+
+        W10_CHECK(gfx.PopClipRect().IsOk());
+        W10_CHECK(gfx.PopClipRect().IsOk());
+        W10_CHECK(gfx.PopClipRect().IsOk());
+        W10_CHECK(gfx.ClipStackDepth() == 0u);
+    }
+}
+
+// ---- CORE-39 Test B: Degenerate Inputs + Exact Capacity (kMaxProceduralOverlays == 128) & 129th Fail-Closed ----
+void TestCore39DegenerateInputsAndOverlayCapacity(AllocatorContext alloc) noexcept {
+    const float nanF = std::numeric_limits<float>::quiet_NaN();
+    const float posInfF = std::numeric_limits<float>::infinity();
+    const float negInfF = -std::numeric_limits<float>::infinity();
+
+    // 1. Direct Painter2D degenerate inputs (zero radius, NaN/Inf, negative dash, empty polyline).
+    {
+        Painter2D painter;
+        W10_CHECK(painter.Initialize(alloc).IsOk());
+        FillStyle2D fill{};
+        StrokeStyle2D stroke{};
+        stroke.strip.widthStart = 2.0f;
+        stroke.strip.widthEnd = 2.0f;
+        GeometryRejectInfo reject{};
+
+        // Zero radius
+        W10_CHECK(painter.DrawCircle(Vec2(10.0f, 10.0f), 0.0f, fill, &reject).IsErr());
+        W10_CHECK(painter.DrawArc(Vec2(10.0f, 10.0f), 0.0f, 0.0f, kHalfPiF, stroke, &reject).IsErr());
+        W10_CHECK(painter.FillAnnularSector(Vec2(10.0f, 10.0f), 0.0f, 0.0f, 0.0f, kHalfPiF, fill, 8u, &reject).IsErr());
+        W10_CHECK(painter.FillRadialCooldown(Vec2(10.0f, 10.0f), 0.0f, 0.0f, 0.5f, fill, -kHalfPiF, true, 8u, &reject)
+                      .IsErr());
+
+        // NaN & ±Inf
+        W10_CHECK(painter.FillAnnularSector(Vec2(posInfF, 0.0f), 0.0f, 10.0f, 0.0f, 1.0f, fill, 8u, &reject).IsErr());
+        W10_CHECK(painter.FillAnnularSector(Vec2(0.0f, 0.0f), 0.0f, posInfF, 0.0f, 1.0f, fill, 8u, &reject).IsErr());
+        W10_CHECK(painter.FillRadialCooldown(Vec2(0.0f, 0.0f), 5.0f, 10.0f, negInfF, fill, -kHalfPiF, true, 8u, &reject)
+                      .IsErr());
+        W10_CHECK(painter.StrokeQuadraticBezier(Vec2(0.0f, 0.0f), Vec2(posInfF, 0.0f), Vec2(10.0f, 0.0f), stroke, 0u,
+                                                &reject)
+                      .IsErr());
+        W10_CHECK(painter.StrokeCubicBezier(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f), Vec2(negInfF, 1.0f), Vec2(10.0f, 0.0f),
+                                            stroke, 0u, &reject)
+                      .IsErr());
+
+        // Empty polyline & negative dash
+        const Span<const Vec2> emptyPts{};
+        const Vec2 twoPts[2] = {Vec2(0.0f, 0.0f), Vec2(50.0f, 0.0f)};
+        W10_CHECK(painter.DrawPolyline(emptyPts, false, stroke, &reject).IsErr());
+        W10_CHECK(painter.StrokeDashedPolyline(emptyPts, false, 8.0f, 4.0f, 0.0f, stroke, &reject).IsErr());
+        W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(twoPts, 2u), false, -4.0f, 4.0f, 0.0f, stroke, &reject)
+                      .IsErr());
+        W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(twoPts, 2u), false, 4.0f, -4.0f, 0.0f, stroke, &reject)
+                      .IsErr());
+        W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(twoPts, 2u), false, posInfF, 4.0f, 0.0f, stroke,
+                                               &reject)
+                      .IsErr());
+        W10_CHECK(painter.RecordedCommandCount() == 0u);
+    }
+
+    // 2. Runtime2DApp degenerate enqueue checks + exact capacity 128 + 129th overflow fail-closed + recovery.
+    {
+        rhi::DeviceDesc desc{};
+        desc.backend = rhi::BackendType::Null;
+        desc.uploadRingBytes = 8u * 1024u * 1024u;
+        auto devRes = rhi::NullDevice::Create(alloc, desc);
+        W10_CHECK(devRes.IsOk());
+        if (devRes.IsErr()) return;
+        auto& dev = *devRes.Value();
+
+        W10ScriptHost host{};
+        Runtime2DApp app;
+        W10_CHECK(InitApp(alloc, dev, host, app));
+
+        // Degenerate Runtime2DApp overlay inputs must fail closed with 0 queued overlays.
+        const Span<const Vec2> emptyPts{};
+        const Vec2 twoPts[2] = {Vec2(0.0f, 0.0f), Vec2(40.0f, 0.0f)};
+        FixedArray<Vec2, 65u> tooManyPts{};
+        for (size_t i = 0u; i < 65u; ++i) {
+            tooManyPts[i] = Vec2(static_cast<float>(i) * 2.0f, 10.0f);
+        }
+        W10_CHECK(EnqueueRuntimeAnnularSector(app, false, Vec2(10.0f, 10.0f), 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeRadialCooldown(app, true, Vec2(10.0f, 10.0f), 0.0f, 0.0f, 0.5f, 0xFFFFFFFFu).IsErr());
+        W10_CHECK(EnqueueRuntimeRadialCooldown(app, true, Vec2(10.0f, 10.0f), 5.0f, 15.0f, posInfF, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeCubicBezier(app, false, Vec2(0.0f, 0.0f), Vec2(nanF, 0.0f), Vec2(10.0f, 10.0f),
+                                            Vec2(20.0f, 0.0f), 2.0f, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeCubicBezier(app, false, Vec2(0.0f, 0.0f), Vec2(5.0f, 5.0f), Vec2(10.0f, 10.0f),
+                                            Vec2(20.0f, 0.0f), posInfF, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, emptyPts, false, 8.0f, 4.0f, 0.0f, 2.0f, 0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, Span<const Vec2>(twoPts, 2u), false, -8.0f, 4.0f, 0.0f, 2.0f,
+                                               0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, Span<const Vec2>(twoPts, 2u), false, 8.0f, -4.0f, 0.0f, 2.0f,
+                                               0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, tooManyPts.AsSpan(), false, 8.0f, 4.0f, 0.0f, 2.0f,
+                                               0xFFFFFFFFu)
+                      .IsErr());
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == 0u);
+
+        // Fill to EXACT capacity (kMaxProceduralOverlays == 128) cycling all 7 procedural overlay shapes!
+        constexpr uint32_t kExpectedMaxOverlays = 128u;
+        for (uint32_t i = 0u; i < kExpectedMaxOverlays; ++i) {
+            const float ox = 20.0f + static_cast<float>(i % 16u) * 32.0f;
+            const float oy = 20.0f + static_cast<float>(i / 16u) * 32.0f;
+            const bool screenSpace = (i & 1u) != 0u;
+            Result<void> enq = Result<void>::Success();
+            switch (i % 7u) {
+                case 0u:
+                    enq = EnqueueRuntimeRoundedRectAA(app, screenSpace, Rect2(Vec2(ox, oy), Vec2(24.0f, 16.0f)), 4.0f,
+                                                      PackRGBA8(180u, 220u, 255u, 220u));
+                    break;
+                case 1u:
+                    enq = EnqueueRuntimeStrokeRoundedRectAA(app, screenSpace, Rect2(Vec2(ox, oy), Vec2(24.0f, 16.0f)),
+                                                            4.0f, 2.0f, PackRGBA8(255u, 200u, 80u, 255u));
+                    break;
+                case 2u:
+                    enq = EnqueueRuntimeAnnularSector(app, screenSpace, Vec2(ox + 12.0f, oy + 12.0f), 4.0f, 12.0f, 0.0f,
+                                                      kHalfPiF, PackRGBA8(255u, 90u, 90u, 200u), 8u);
+                    break;
+                case 3u:
+                    enq = EnqueueRuntimeRadialCooldown(app, screenSpace, Vec2(ox + 12.0f, oy + 12.0f), 4.0f, 12.0f,
+                                                       0.5f, PackRGBA8(80u, 160u, 255u, 220u), -kHalfPiF, true, 8u);
+                    break;
+                case 4u:
+                    enq = EnqueueRuntimeCubicBezier(app, screenSpace, Vec2(ox, oy), Vec2(ox + 8.0f, oy + 12.0f),
+                                                    Vec2(ox + 16.0f, oy - 4.0f), Vec2(ox + 24.0f, oy + 8.0f), 2.0f,
+                                                    PackRGBA8(120u, 255u, 140u, 255u), 8u);
+                    break;
+                case 5u: {
+                    const Vec2 pts[2] = {Vec2(ox, oy), Vec2(ox + 24.0f, oy)};
+                    enq = EnqueueRuntimeDashedPolyline(app, screenSpace, Span<const Vec2>(pts, 2u), false, 6.0f, 4.0f,
+                                                       0.0f, 2.0f, PackRGBA8(255u, 240u, 120u, 255u));
+                    break;
+                }
+                default: {
+                    NineSliceDesc ns{};
+                    ns.targetRect = Rect2(Vec2(ox, oy), Vec2(24.0f, 18.0f));
+                    ns.margins = NineSliceMargins{4.0f, 4.0f, 4.0f, 4.0f};
+                    ns.sourceSize = Vec2(16.0f, 16.0f);
+                    enq = EnqueueRuntimeNineSlice(app, screenSpace, ns, kPanelTexGuid, false);
+                    break;
+                }
+            }
+            W10_CHECK(enq.IsOk());
+        }
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == kExpectedMaxOverlays);
+
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.RenderFrame().IsOk());
+        W10_CHECK(app.LastFrameResult().code == RuntimeFrameResultCode::Presented);
+        const RenderFrameStats rf128 = app.Snapshot().lastRenderStats;
+        const PainterStats ps128 = QueryRuntimeProceduralOverlayStats(app);
+        W10_CHECK(ps128.commandCount == kExpectedMaxOverlays);
+        W10_CHECK(ps128.totalVertices > 0u && ps128.totalIndices > 0u && ps128.totalPayloadBytes > 0u);
+
+        // 129th overlay MUST fail cleanly with OutOfCapacity, zero partial geometry, unchanged count & frame stats!
+        NineSliceDesc overflowNs{};
+        overflowNs.targetRect = Rect2(Vec2(4.0f, 4.0f), Vec2(32.0f, 32.0f));
+        overflowNs.margins = NineSliceMargins{4.0f, 4.0f, 4.0f, 4.0f};
+        const Result<void> ovf1 = EnqueueRuntimeNineSlice(app, true, overflowNs, kPanelTexGuid, false);
+        W10_CHECK(ovf1.IsErr() && ovf1.Code() == ErrorCode::OutOfCapacity);
+        const Result<void> ovf2 =
+            EnqueueRuntimeRoundedRectAA(app, false, Rect2(Vec2(0.0f, 0.0f), Vec2(20.0f, 20.0f)), 4.0f, 0xFFFFFFFFu);
+        W10_CHECK(ovf2.IsErr() && ovf2.Code() == ErrorCode::OutOfCapacity);
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == kExpectedMaxOverlays);
+
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.RenderFrame().IsOk());
+        const RenderFrameStats rfAfterOvf = app.Snapshot().lastRenderStats;
+        const PainterStats psAfterOvf = QueryRuntimeProceduralOverlayStats(app);
+        W10_CHECK(rfAfterOvf.batchCount == rf128.batchCount && rfAfterOvf.drawCalls == rf128.drawCalls &&
+                  rfAfterOvf.meshDraws == rf128.meshDraws && rfAfterOvf.orderHash == rf128.orderHash);
+        W10_CHECK(psAfterOvf.commandCount == ps128.commandCount && psAfterOvf.totalVertices == ps128.totalVertices &&
+                  psAfterOvf.totalIndices == ps128.totalIndices &&
+                  psAfterOvf.totalPayloadBytes == ps128.totalPayloadBytes);
+
+        // Recovery after capacity failure: Clear -> next valid enqueue & RenderFrame succeeds cleanly!
+        ClearRuntimeProceduralOverlays(app);
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == 0u);
+        W10_CHECK(EnqueueRuntimeNineSlice(app, true, overflowNs, kPanelTexGuid, false).IsOk());
+        W10_CHECK(RuntimeProceduralOverlayCount(app) == 1u);
+        W10_CHECK(dev.WaitIdle().IsOk());
+        W10_CHECK(app.RenderFrame().IsOk());
+        const PainterStats psRecovered = QueryRuntimeProceduralOverlayStats(app);
+        W10_CHECK(psRecovered.commandCount == 1u && psRecovered.totalVertices == 16u &&
+                  psRecovered.totalIndices == 54u);
+
+        W10_CHECK(dev.WaitIdle().IsOk());
+        app.Shutdown();
+        W10_CHECK(dev.WaitIdle().IsOk());
+        devRes.Value().Reset();
+    }
+}
+
+// ---- CORE-39 Test C: GeometryCache2D Lifecycle + Repeated Draw Steady-State Allocation Measurement ----
+void TestCore39GeometryCacheAndSteadyStateAllocations() noexcept {
+    // 1. GeometryCache2D exact capacity, invalidation, key-dimension misses, and 0 steady-state allocations!
+    {
+        HeapAllocator cacheHeap;
+        const AllocatorContext cacheAlloc = cacheHeap.Context();
+        GeometryCache2D cache;
+        W10_CHECK(cache.Initialize(cacheAlloc, 4u).IsOk());
+        const uint64_t allocsAfterInit = cacheHeap.TotalAllocationCount();
+
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            GeometryCache2D::Entry e{};
+            e.key.sourceVersion = 100u + i;
+            e.key.styleVersion = 1u;
+            e.key.transformHash = HashTransform2D(Transform2D::Translation(Vec2(static_cast<float>(i), 0.0f)));
+            e.key.targetWidthPx = 640u;
+            e.key.targetHeightPx = 384u;
+            e.key.dprMilli = 1000u;
+            e.key.toleranceMicroPx = 250000u;
+            e.key.aaMode = AAMode2D::Fringe1Px;
+            e.key.deviceGeneration = 1u;
+            e.key.instanceGeneration = 10u + i;
+            e.targetLeaseToken = 42u;
+            e.vertexCount = 16u + i;
+            e.indexCount = 54u;
+            W10_CHECK(cache.Insert(e).IsOk());
+        }
+        W10_CHECK(cache.LiveCount() == 4u);
+
+        // 5th distinct entry must fail cleanly with OutOfCapacity (zero eviction corruption).
+        GeometryCache2D::Entry extra{};
+        extra.key.sourceVersion = 999u;
+        extra.key.deviceGeneration = 1u;
+        extra.targetLeaseToken = 42u;
+        const Result<void> ovf = cache.Insert(extra);
+        W10_CHECK(ovf.IsErr() && ovf.Code() == ErrorCode::OutOfCapacity);
+        W10_CHECK(cache.LiveCount() == 4u);
+
+        // Exact hit vs misses on lease, deviceGen, DPR, styleVersion, transformHash.
+        GeometryCacheKey probe{};
+        probe.sourceVersion = 100u;
+        probe.styleVersion = 1u;
+        probe.transformHash = HashTransform2D(Transform2D::Translation(Vec2(0.0f, 0.0f)));
+        probe.targetWidthPx = 640u;
+        probe.targetHeightPx = 384u;
+        probe.dprMilli = 1000u;
+        probe.toleranceMicroPx = 250000u;
+        probe.aaMode = AAMode2D::Fringe1Px;
+        probe.deviceGeneration = 1u;
+        probe.instanceGeneration = 10u;
+        const GeometryCache2D::Entry* hit = cache.Find(probe, 42u, 1u);
+        W10_CHECK(hit != nullptr && hit->vertexCount == 16u && hit->indexCount == 54u);
+        W10_CHECK(cache.Find(probe, 99u, 1u) == nullptr); // stale target lease
+        W10_CHECK(cache.Find(probe, 42u, 2u) == nullptr); // stale device generation
+        GeometryCacheKey dprChanged = probe;
+        dprChanged.dprMilli = 2000u;
+        W10_CHECK(cache.Find(dprChanged, 42u, 1u) == nullptr);
+        GeometryCacheKey styleChanged = probe;
+        styleChanged.styleVersion = 2u;
+        W10_CHECK(cache.Find(styleChanged, 42u, 1u) == nullptr);
+
+        // Instance invalidation frees exact slot, allowing next insert without reallocation.
+        cache.InvalidateInstanceGeneration(11u);
+        W10_CHECK(cache.LiveCount() == 3u);
+        W10_CHECK(cache.Insert(extra).IsOk());
+        W10_CHECK(cache.LiveCount() == 4u);
+
+        // Device generation invalidation clears stale device entries cleanly.
+        cache.InvalidateDeviceGeneration(2u);
+        W10_CHECK(cache.LiveCount() == 0u);
+
+        // Zero steady-state heap allocations across all Find/Insert/Invalidate operations!
+        W10_CHECK(cacheHeap.TotalAllocationCount() == allocsAfterInit);
+    }
+
+    // 2. Direct Painter2D repeated-draw steady-state allocation & zero-leak check.
+    {
+        HeapAllocator painterHeap;
+        const AllocatorContext pAlloc = painterHeap.Context();
+        Painter2D painter;
+        W10_CHECK(painter.Initialize(pAlloc).IsOk());
+        MemoryGeometrySink sink;
+        W10_CHECK(sink.Initialize(pAlloc).IsOk());
+
+        FillStyle2D fill{};
+        fill.colorRGBA = PackRGBA8(200u, 150u, 80u, 255u);
+        StrokeStyle2D stroke{};
+        stroke.strip.widthStart = 3.0f;
+        stroke.strip.widthEnd = 3.0f;
+        const Vec2 dashPts[2] = {Vec2(0.0f, 0.0f), Vec2(100.0f, 0.0f)};
+        NineSliceDesc ns{};
+        ns.targetRect = Rect2(Vec2(10.0f, 10.0f), Vec2(80.0f, 40.0f));
+        ns.margins = NineSliceMargins{8.0f, 8.0f, 8.0f, 8.0f};
+
+        auto runOnce = [&]() noexcept -> PainterStats {
+            sink.ResetFrame();
+            W10_CHECK(painter.FillAnnularSector(Vec2(50.0f, 50.0f), 10.0f, 30.0f, 0.0f, kHalfPiF, fill, 16u).IsOk());
+            W10_CHECK(painter.StrokeCubicBezier(Vec2(0.0f, 0.0f), Vec2(20.0f, 40.0f), Vec2(60.0f, 40.0f),
+                                                Vec2(80.0f, 0.0f), stroke, 16u)
+                          .IsOk());
+            W10_CHECK(painter.StrokeDashedPolyline(Span<const Vec2>(dashPts, 2u), false, 10.0f, 10.0f, 0.0f, stroke)
+                          .IsOk());
+            W10_CHECK(painter.DrawNineSlice(ns).IsOk());
+            const Result<PainterStats> st = painter.Submit(sink, GeometrySubmitMeta{});
+            W10_CHECK(st.IsOk());
+            return st.IsOk() ? st.Value() : PainterStats{};
+        };
+
+        const PainterStats warmStats = runOnce();
+        (void)runOnce();
+        const uint64_t activeBefore = painterHeap.ActiveCount();
+        const uint64_t bytesBefore = painterHeap.ActiveBytes();
+        const uint64_t allocsBefore = painterHeap.TotalAllocationCount();
+        const uint64_t freesBefore = painterHeap.TotalDeallocationCount();
+
+        constexpr uint32_t kRepeats = 10u;
+        for (uint32_t r = 0u; r < kRepeats; ++r) {
+            const PainterStats st = runOnce();
+            W10_CHECK(st.commandCount == warmStats.commandCount && st.totalVertices == warmStats.totalVertices &&
+                      st.totalIndices == warmStats.totalIndices && st.totalPayloadBytes == warmStats.totalPayloadBytes);
+        }
+        const uint64_t deltaAllocs = painterHeap.TotalAllocationCount() - allocsBefore;
+        const uint64_t deltaFrees = painterHeap.TotalDeallocationCount() - freesBefore;
+        W10_CHECK(painterHeap.ActiveCount() == activeBefore && painterHeap.ActiveBytes() == bytesBefore);
+        W10_CHECK(deltaAllocs == deltaFrees);
+
+        printf("CORE39_STEADY_STATE_PAINTER repeats=%u cmds=4 total_allocs=%llu allocs_per_submit=%.2f "
+               "active_blocks_delta=%lld active_bytes_delta=%lld\n",
+               kRepeats, static_cast<unsigned long long>(deltaAllocs),
+               static_cast<double>(deltaAllocs) / static_cast<double>(kRepeats),
+               static_cast<long long>(painterHeap.ActiveCount() - activeBefore),
+               static_cast<long long>(painterHeap.ActiveBytes() - bytesBefore));
+    }
+
+    // 3. Repeated draw steady-state allocation & zero-leak check across live Runtime2DApp (0 vs 4 overlays).
+    {
+        HeapAllocator runtimeHeap;
+        const AllocatorContext rAlloc = runtimeHeap.Context();
+        rhi::DeviceDesc desc{};
+        desc.backend = rhi::BackendType::Null;
+        desc.uploadRingBytes = 4u * 1024u * 1024u;
+        auto devRes = rhi::NullDevice::Create(rAlloc, desc);
+        W10_CHECK(devRes.IsOk());
+        if (devRes.IsErr()) return;
+        auto& dev = *devRes.Value();
+
+        W10ScriptHost host{};
+        Runtime2DApp app;
+        W10_CHECK(InitApp(rAlloc, dev, host, app));
+
+        // Baseline: 0 procedural overlays steady-state allocations over 10 frames.
+        for (uint32_t w = 0u; w < 3u; ++w) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.RenderFrame().IsOk());
+        }
+        const uint64_t baseAllocs0 = runtimeHeap.TotalAllocationCount();
+        for (uint32_t f = 0u; f < 10u; ++f) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.RenderFrame().IsOk());
+        }
+        const uint64_t zeroOverlayAllocs = runtimeHeap.TotalAllocationCount() - baseAllocs0;
+        printf("CORE39_STEADY_STATE_RUNTIME_BASE frames=10 overlays=0 total_allocs=%llu allocs_per_frame=%.2f\n",
+               static_cast<unsigned long long>(zeroOverlayAllocs), static_cast<double>(zeroOverlayAllocs) / 10.0);
+
+        // Enqueue representative set of 4 procedural overlays (AnnularSector, CubicBezier, DashedPolyline, NineSlice).
+        W10_CHECK(EnqueueRuntimeAnnularSector(app, false, Vec2(200.0f, 150.0f), 16.0f, 48.0f, 0.0f, kHalfPiF,
+                                              PackRGBA8(255u, 80u, 80u, 200u), 16u)
+                      .IsOk());
+        W10_CHECK(EnqueueRuntimeCubicBezier(app, false, Vec2(20.0f, 200.0f), Vec2(80.0f, 80.0f), Vec2(160.0f, 80.0f),
+                                            Vec2(220.0f, 200.0f), 3.0f, PackRGBA8(64u, 220u, 255u, 255u), 16u)
+                      .IsOk());
+        const Vec2 dashPts[2] = {Vec2(40.0f, 40.0f), Vec2(240.0f, 40.0f)};
+        W10_CHECK(EnqueueRuntimeDashedPolyline(app, false, Span<const Vec2>(dashPts, 2u), false, 12.0f, 6.0f, 0.0f,
+                                               2.0f, PackRGBA8(255u, 220u, 80u, 255u))
+                      .IsOk());
+        NineSliceDesc ns{};
+        ns.targetRect = Rect2(Vec2(300.0f, 40.0f), Vec2(140.0f, 80.0f));
+        ns.margins = NineSliceMargins{10.0f, 10.0f, 10.0f, 10.0f};
+        ns.sourceSize = Vec2(16.0f, 16.0f);
+        W10_CHECK(EnqueueRuntimeNineSlice(app, true, ns, kPanelTexGuid, false).IsOk());
+
+        // Warm-up frames (3 frames) so Graphics2D / Renderer2D / NullDevice ring buffers settle.
+        for (uint32_t w = 0u; w < 3u; ++w) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.RenderFrame().IsOk());
+        }
+        const RenderFrameStats rfWarm = app.Snapshot().lastRenderStats;
+        const PainterStats psWarm = QueryRuntimeProceduralOverlayStats(app);
+
+        const uint64_t activeBlocksBefore = runtimeHeap.ActiveCount();
+        const uint64_t activeBytesBefore = runtimeHeap.ActiveBytes();
+        const uint64_t totalAllocsBefore = runtimeHeap.TotalAllocationCount();
+        const uint64_t totalFreesBefore = runtimeHeap.TotalDeallocationCount();
+
+        constexpr uint32_t kSteadyFrames = 10u;
+        for (uint32_t f = 0u; f < kSteadyFrames; ++f) {
+            W10_CHECK(dev.WaitIdle().IsOk());
+            W10_CHECK(app.RenderFrame().IsOk());
+            const RenderFrameStats rf = app.Snapshot().lastRenderStats;
+            const PainterStats ps = QueryRuntimeProceduralOverlayStats(app);
+            W10_CHECK(rf.batchCount == rfWarm.batchCount && rf.drawCalls == rfWarm.drawCalls &&
+                      rf.meshDraws == rfWarm.meshDraws && rf.orderHash == rfWarm.orderHash);
+            W10_CHECK(ps.commandCount == psWarm.commandCount && ps.totalVertices == psWarm.totalVertices &&
+                      ps.totalIndices == psWarm.totalIndices && ps.totalPayloadBytes == psWarm.totalPayloadBytes);
+        }
+
+        const uint64_t steadyAllocs = runtimeHeap.TotalAllocationCount() - totalAllocsBefore;
+        const uint64_t steadyFrees = runtimeHeap.TotalDeallocationCount() - totalFreesBefore;
+        // Zero retained heap growth across repeated identical frames!
+        W10_CHECK(runtimeHeap.ActiveCount() == activeBlocksBefore);
+        W10_CHECK(runtimeHeap.ActiveBytes() == activeBytesBefore);
+        W10_CHECK(steadyAllocs == steadyFrees);
+
+        printf("CORE39_STEADY_STATE_RUNTIME frames=%u overlays=4 total_allocs=%llu allocs_per_frame=%.2f "
+               "active_blocks_delta=%lld active_bytes_delta=%lld\n",
+               kSteadyFrames, static_cast<unsigned long long>(steadyAllocs),
+               static_cast<double>(steadyAllocs) / static_cast<double>(kSteadyFrames),
+               static_cast<long long>(runtimeHeap.ActiveCount() - activeBlocksBefore),
+               static_cast<long long>(runtimeHeap.ActiveBytes() - activeBytesBefore));
+
+        W10_CHECK(dev.WaitIdle().IsOk());
+        app.Shutdown();
+        W10_CHECK(dev.WaitIdle().IsOk());
+        devRes.Value().Reset();
+        W10_CHECK(runtimeHeap.ActiveCount() == 0u && runtimeHeap.ActiveBytes() == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -820,6 +1558,9 @@ int main() {
 
     TestRuntimeTweenScriptAndComposedDispatch(alloc);
     TestRuntimePainterProceduralOverlaysAndGraphics2D(alloc);
+    TestCore39GeometryCoverageAndClipping(alloc);
+    TestCore39DegenerateInputsAndOverlayCapacity(alloc);
+    TestCore39GeometryCacheAndSteadyStateAllocations();
 
     W10_CHECK(heap.ActiveCount() == 0u);
     W10_CHECK(heap.ActiveBytes() == 0u);
@@ -831,6 +1572,6 @@ int main() {
                 static_cast<unsigned long long>(heap.ActiveBytes()));
         return 1;
     }
-    puts("PASS test_tween_painter_w10 (composed tween + cubic-bezier + yoyo/reverse + Painter2D overlays, 0 leaks)");
+    puts("PASS test_tween_painter_w10 (composed tween + cubic-bezier + yoyo/reverse + Painter2D overlays + CORE-39, 0 leaks)");
     return 0;
 }
