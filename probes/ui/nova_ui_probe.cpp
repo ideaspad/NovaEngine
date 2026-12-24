@@ -4,7 +4,9 @@
 #include "rml_render_bridge.hpp"
 
 #include <RmlUi/Core.h>
+#include <limits.h>
 #include <math.h>
+#include <new>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,11 +19,69 @@ constexpr int32_t kNotReady = -1;
 constexpr int32_t kBadTick = -2;
 constexpr int32_t kLimit = -3;
 constexpr int32_t kUnknownField = -4;
-constexpr int32_t kMaxTicks = 3600;
-constexpr int32_t kMaxClicksPerTick = 32;
-constexpr size_t kMaxFileBytes = 16384;
+constexpr int32_t kMaxTicks = NOVA_UI_MAX_TICKS;
+constexpr int32_t kMaxClicksPerTick = NOVA_UI_MAX_CLICKS_PER_TICK;
+constexpr size_t kMaxFileBytes = NOVA_UI_MAX_FILE_BYTES;
+constexpr size_t kMaxElementIdBytes = NOVA_UI_MAX_ELEMENT_ID_BYTES;
+constexpr int32_t kScorePerClick = 10;
+constexpr int32_t kDeltaXPerClick = 16;
 
 int32_t g_layoutCount = 0;
+
+void SaturatingInc(int32_t& value) noexcept {
+    if (value < INT32_MAX) {
+        ++value;
+    }
+}
+
+bool BoundedStrLen(const char* text, size_t maxBytes, size_t& outLen) noexcept {
+    outLen = 0;
+    if (!text) {
+        return false;
+    }
+    for (size_t i = 0; i <= maxBytes; ++i) {
+        if (text[i] == '\0') {
+            outLen = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t SafeRoundToInt32(float value) noexcept {
+    if (!isfinite(value)) {
+        return 0;
+    }
+    const double rounded = floor(static_cast<double>(value) + 0.5);
+    if (rounded <= static_cast<double>(INT32_MIN)) {
+        return INT32_MIN;
+    }
+    if (rounded >= static_cast<double>(INT32_MAX)) {
+        return INT32_MAX;
+    }
+    return static_cast<int32_t>(rounded);
+}
+
+bool MatchesHudRcssPath(const char* path) noexcept {
+    if (!path) {
+        return false;
+    }
+    constexpr char kTarget[] = "hud.rcss";
+    constexpr size_t kTargetLen = sizeof(kTarget) - 1u;
+    size_t len = 0;
+    if (!BoundedStrLen(path, 1024u, len) || len < kTargetLen) {
+        return false;
+    }
+    const size_t suffixOffset = len - kTargetLen;
+    if (memcmp(path + suffixOffset, kTarget, kTargetLen) != 0) {
+        return false;
+    }
+    if (suffixOffset == 0u) {
+        return true;
+    }
+    const char prev = path[suffixOffset - 1u];
+    return prev == '/' || prev == '\\';
+}
 
 class NovaTrackedDocument final : public Rml::ElementDocument {
 public:
@@ -32,7 +92,7 @@ public:
 
 protected:
     void OnLayout() override {
-        ++g_layoutCount;
+        SaturatingInc(g_layoutCount);
         Rml::ElementDocument::OnLayout();
     }
 };
@@ -45,12 +105,15 @@ public:
 
     bool LogMessage(Rml::Log::Type type, const Rml::String& /*message*/) override {
         if (type == Rml::Log::LT_ERROR || type == Rml::Log::LT_ASSERT) {
-            ++m_errorCount;
+            SaturatingInc(m_errorCount);
         }
         return true;
     }
 
     void AdvanceSeconds(double dt) noexcept {
+        if (!isfinite(dt) || dt < 0.0) {
+            return;
+        }
         m_elapsedSeconds += dt;
     }
 
@@ -66,26 +129,33 @@ private:
 
 class NovaMemoryFileInterface final : public Rml::FileInterface {
 public:
-    void SetRcssContent(const char* utf8) noexcept {
+    bool SetRcssContent(const char* utf8, size_t len) noexcept {
+        CloseAllHandles();
         m_rcssLen = 0;
-        if (!utf8) {
-            m_rcssBuf[0] = '\0';
-            return;
+        m_rcssBuf[0] = '\0';
+        if (!utf8 || len >= kMaxFileBytes) {
+            return false;
         }
-        const size_t len = strlen(utf8);
-        const size_t copyLen = len < (kMaxFileBytes - 1) ? len : (kMaxFileBytes - 1);
-        memcpy(m_rcssBuf, utf8, copyLen);
-        m_rcssBuf[copyLen] = '\0';
-        m_rcssLen = copyLen;
+        if (len > 0u) {
+            memcpy(m_rcssBuf, utf8, len);
+        }
+        m_rcssBuf[len] = '\0';
+        m_rcssLen = len;
+        return true;
+    }
+
+    void CloseAllHandles() noexcept {
+        for (int32_t i = 0; i < kMaxOpenHandles; ++i) {
+            m_handles[i].open = false;
+            m_handles[i].offset = 0;
+        }
     }
 
     Rml::FileHandle Open(const Rml::String& path) override {
-        if (m_rcssLen == 0) {
+        if (m_rcssLen == 0u) {
             return 0;
         }
-        // Match hud.rcss (with or without leading path prefix).
-        const char* raw = path.c_str();
-        if (!raw || strstr(raw, "hud.rcss") == nullptr) {
+        if (!MatchesHudRcssPath(path.c_str())) {
             return 0;
         }
         for (int32_t i = 0; i < kMaxOpenHandles; ++i) {
@@ -107,7 +177,7 @@ public:
     }
 
     size_t Read(void* buffer, size_t size, Rml::FileHandle file) override {
-        if (!buffer || file == 0 || file > static_cast<Rml::FileHandle>(kMaxOpenHandles)) {
+        if (!buffer || size == 0u || file == 0 || file > static_cast<Rml::FileHandle>(kMaxOpenHandles)) {
             return 0;
         }
         OpenHandle& handle = m_handles[file - 1];
@@ -126,24 +196,25 @@ public:
             return false;
         }
         OpenHandle& handle = m_handles[file - 1];
-        if (!handle.open) {
+        if (!handle.open || handle.offset > m_rcssLen) {
             return false;
         }
-        long base = 0;
+        int64_t base = 0;
         if (origin == SEEK_SET) {
             base = 0;
         } else if (origin == SEEK_CUR) {
-            base = static_cast<long>(handle.offset);
+            base = static_cast<int64_t>(handle.offset);
         } else if (origin == SEEK_END) {
-            base = static_cast<long>(m_rcssLen);
+            base = static_cast<int64_t>(m_rcssLen);
         } else {
             return false;
         }
-        const long next = base + offset;
-        if (next < 0 || static_cast<size_t>(next) > m_rcssLen) {
+        const int64_t off = static_cast<int64_t>(offset);
+        const int64_t maxLen = static_cast<int64_t>(m_rcssLen);
+        if (off < -base || off > maxLen - base) {
             return false;
         }
-        handle.offset = static_cast<size_t>(next);
+        handle.offset = static_cast<size_t>(base + off);
         return true;
     }
 
@@ -151,7 +222,8 @@ public:
         if (file == 0 || file > static_cast<Rml::FileHandle>(kMaxOpenHandles)) {
             return 0;
         }
-        return m_handles[file - 1].offset;
+        const OpenHandle& handle = m_handles[file - 1];
+        return handle.open ? handle.offset : 0;
     }
 
     size_t Length(Rml::FileHandle file) override {
@@ -184,14 +256,15 @@ struct HostState {
 
 struct ProbeRuntime {
     bool initialized = false;
+    bool rmlInitialized = false;
     bool sessionReady = false;
     int32_t viewportWidth = 720;
     int32_t viewportHeight = 1280;
 
     NovaSystemInterface systemInterface;
     NovaMemoryFileInterface fileInterface;
-    NovaRmlFontEngine fontEngine;
-    NovaRmlRenderInterface renderInterface;
+    NovaRmlFontBridge fontBridge;
+    NovaRmlRenderBridge renderBridge;
     Rml::ElementInstancerGeneric<NovaTrackedDocument> documentInstancer;
 
     Rml::Context* context = nullptr;
@@ -205,17 +278,57 @@ struct ProbeRuntime {
     size_t cachedRmlLen = 0;
 
     void OnAddScore(Rml::DataModelHandle handle, Rml::Event& /*event*/, const Rml::VariantList& /*args*/) {
+        if (host.sequence == INT32_MAX ||
+            host.score > INT32_MAX - kScorePerClick ||
+            host.x > INT32_MAX - kDeltaXPerClick ||
+            host.events == INT32_MAX) {
+            return;
+        }
         ++host.sequence;
-        host.score += 10;
-        host.x += 16;
+        host.score += kScorePerClick;
+        host.x += kDeltaXPerClick;
         ++host.events;
-        ++totalScoreEvents;
+        SaturatingInc(totalScoreEvents);
         handle.DirtyVariable("score");
         handle.DirtyVariable("sprite_x");
     }
 };
 
 ProbeRuntime* g_runtime = nullptr;
+
+void TeardownRuntime() noexcept {
+    if (!g_runtime) {
+        g_layoutCount = 0;
+        return;
+    }
+    if (g_runtime->document) {
+        g_runtime->document->Close();
+        g_runtime->document = nullptr;
+    }
+    g_runtime->fontBridge.ReleaseFontResources();
+    if (g_runtime->context) {
+        g_runtime->context->UnloadAllDocuments();
+        g_runtime->context->Update();
+        Rml::RemoveContext("nova_m0_ui");
+        g_runtime->context = nullptr;
+    }
+    if (g_runtime->rmlInitialized) {
+        Rml::Shutdown();
+        g_runtime->rmlInitialized = false;
+    }
+    g_runtime->fontBridge.Detach();
+    g_runtime->renderBridge.Detach();
+    Rml::SetFileInterface(nullptr);
+    Rml::SetSystemInterface(nullptr);
+    g_runtime->fileInterface.CloseAllHandles();
+    g_runtime->fontBridge.Shutdown();
+    g_runtime->renderBridge.Shutdown();
+    g_runtime->initialized = false;
+    g_runtime->sessionReady = false;
+    delete g_runtime;
+    g_runtime = nullptr;
+    g_layoutCount = 0;
+}
 
 NovaUiRect ReadElementRect(Rml::Element* element) noexcept {
     NovaUiRect rect = {};
@@ -224,10 +337,10 @@ NovaUiRect ReadElementRect(Rml::Element* element) noexcept {
     }
     const Rml::Vector2f pos = element->GetAbsoluteOffset(Rml::BoxArea::Border);
     const Rml::Vector2f size = element->GetBox().GetSize(Rml::BoxArea::Border);
-    rect.x = static_cast<int32_t>(floorf(pos.x + 0.5f));
-    rect.y = static_cast<int32_t>(floorf(pos.y + 0.5f));
-    rect.width = static_cast<int32_t>(floorf(size.x + 0.5f));
-    rect.height = static_cast<int32_t>(floorf(size.y + 0.5f));
+    rect.x = SafeRoundToInt32(pos.x);
+    rect.y = SafeRoundToInt32(pos.y);
+    rect.width = SafeRoundToInt32(size.x);
+    rect.height = SafeRoundToInt32(size.y);
     return rect;
 }
 
@@ -236,7 +349,7 @@ void UpdateAndRenderFrame() {
         return;
     }
     g_runtime->context->Update();
-    g_runtime->renderInterface.BeginFrame();
+    g_runtime->renderBridge.BeginFrame();
     g_runtime->context->Render();
 }
 
@@ -264,47 +377,56 @@ void ResetHostSnapshotOnly() {
 using namespace nova::ui_probe;
 
 NOVA_UI_API int32_t nova_ui_init(int32_t width, int32_t height) noexcept {
-    if (width <= 0 || height <= 0) {
+    if (width < NOVA_UI_MIN_VIEWPORT_DIM || width > NOVA_UI_MAX_VIEWPORT_DIM ||
+        height < NOVA_UI_MIN_VIEWPORT_DIM || height > NOVA_UI_MAX_VIEWPORT_DIM) {
         return -1;
     }
-    if (g_runtime && g_runtime->initialized) {
-        nova_ui_shutdown();
+    if (g_runtime) {
+        TeardownRuntime();
     }
 
-    g_runtime = new ProbeRuntime();
+    g_runtime = new (std::nothrow) ProbeRuntime();
+    if (!g_runtime) {
+        return -5;
+    }
     g_runtime->viewportWidth = width;
     g_runtime->viewportHeight = height;
     g_layoutCount = 0;
 
+    if (!g_runtime->fontBridge.Initialize() || !g_runtime->renderBridge.Initialize()) {
+        TeardownRuntime();
+        return -5;
+    }
+
     Rml::SetSystemInterface(&g_runtime->systemInterface);
     Rml::SetFileInterface(&g_runtime->fileInterface);
-    Rml::SetFontEngineInterface(&g_runtime->fontEngine);
-    Rml::SetRenderInterface(&g_runtime->renderInterface);
-
-    if (!Rml::Initialise()) {
-        delete g_runtime;
-        g_runtime = nullptr;
+    if (!g_runtime->fontBridge.Attach() || !g_runtime->renderBridge.Attach()) {
+        TeardownRuntime();
         return -2;
     }
 
+    if (!Rml::Initialise()) {
+        TeardownRuntime();
+        return -2;
+    }
+    g_runtime->rmlInitialized = true;
+
     // Track exact document-level layout passes without patching upstream RmlUi.
     Rml::Factory::RegisterElementInstancer("body", &g_runtime->documentInstancer);
-    Rml::LoadFontFace("NovaCJK", true);
+    if (!Rml::LoadFontFace("NovaCJK", true)) {
+        TeardownRuntime();
+        return -2;
+    }
 
     g_runtime->context = Rml::CreateContext("nova_m0_ui", Rml::Vector2i(width, height));
     if (!g_runtime->context) {
-        Rml::Shutdown();
-        delete g_runtime;
-        g_runtime = nullptr;
+        TeardownRuntime();
         return -3;
     }
 
     Rml::DataModelConstructor constructor = g_runtime->context->CreateDataModel("nova_hud");
     if (!constructor) {
-        Rml::RemoveContext("nova_m0_ui");
-        Rml::Shutdown();
-        delete g_runtime;
-        g_runtime = nullptr;
+        TeardownRuntime();
         return -4;
     }
 
@@ -318,55 +440,41 @@ NOVA_UI_API int32_t nova_ui_init(int32_t width, int32_t height) noexcept {
     return 0;
 }
 
-NOVA_UI_API int32_t nova_ui_shutdown() noexcept {
-    if (!g_runtime) {
-        return 0;
-    }
-    if (g_runtime->initialized) {
-        if (g_runtime->document) {
-            g_runtime->document->Close();
-            g_runtime->document = nullptr;
-        }
-        g_runtime->fontEngine.ReleaseFontResources();
-        if (g_runtime->context) {
-            g_runtime->context->UnloadAllDocuments();
-            g_runtime->context->Update();
-            Rml::RemoveContext("nova_m0_ui");
-            g_runtime->context = nullptr;
-        }
-        Rml::Shutdown();
-        Rml::SetFontEngineInterface(nullptr);
-        Rml::SetRenderInterface(nullptr);
-        Rml::SetFileInterface(nullptr);
-        Rml::SetSystemInterface(nullptr);
-        g_runtime->initialized = false;
-    }
-    delete g_runtime;
-    g_runtime = nullptr;
+NOVA_UI_API int32_t nova_ui_shutdown(void) noexcept {
+    TeardownRuntime();
     return 0;
 }
 
 NOVA_UI_API int32_t nova_ui_load_document(const char* rmlUtf8, const char* rcssUtf8) noexcept {
-    if (!g_runtime || !g_runtime->initialized || !rmlUtf8 || !rcssUtf8) {
+    if (!g_runtime || !g_runtime->initialized || !g_runtime->context || !rmlUtf8 || !rcssUtf8) {
         return -1;
     }
+
+    size_t rmlLen = 0;
+    size_t rcssLen = 0;
+    if (!BoundedStrLen(rmlUtf8, kMaxFileBytes - 1u, rmlLen) || rmlLen == 0u) {
+        return -2;
+    }
+    if (!BoundedStrLen(rcssUtf8, kMaxFileBytes - 1u, rcssLen)) {
+        return -2;
+    }
+
     if (g_runtime->document) {
         g_runtime->document->Close();
         g_runtime->document = nullptr;
         g_runtime->context->Update();
     }
+    g_runtime->sessionReady = false;
 
-    const size_t rmlLen = strlen(rmlUtf8);
-    if (rmlLen == 0 || rmlLen >= kMaxFileBytes) {
-        return -2;
-    }
-    memcpy(g_runtime->cachedRml, rmlUtf8, rmlLen + 1);
+    memcpy(g_runtime->cachedRml, rmlUtf8, rmlLen + 1u);
     g_runtime->cachedRmlLen = rmlLen;
 
-    g_runtime->fileInterface.SetRcssContent(rcssUtf8);
+    if (!g_runtime->fileInterface.SetRcssContent(rcssUtf8, rcssLen)) {
+        return -2;
+    }
     Rml::Factory::ClearStyleSheetCache();
 
-    g_runtime->document = g_runtime->context->LoadDocumentFromMemory(Rml::String(rmlUtf8), "hud.rml");
+    g_runtime->document = g_runtime->context->LoadDocumentFromMemory(Rml::String(rmlUtf8, rmlLen), "hud.rml");
     if (!g_runtime->document) {
         return -3;
     }
@@ -375,42 +483,63 @@ NOVA_UI_API int32_t nova_ui_load_document(const char* rmlUtf8, const char* rcssU
     return 0;
 }
 
-NOVA_UI_API int32_t nova_ui_measure_text(const char* utf8, int32_t sizePx, NovaUiTextMetrics* outMetrics) noexcept {
+NOVA_UI_API int32_t nova_ui_measure_text(
+    const char* utf8,
+    int32_t sizePx,
+    NovaUiTextMetrics* outMetrics) noexcept {
+    if (outMetrics) {
+        *outMetrics = {};
+    }
     if (!g_runtime || !g_runtime->initialized || !utf8 || !outMetrics) {
         return -1;
     }
-    return g_runtime->fontEngine.MeasureTextDetailed(utf8, sizePx, *outMetrics) ? 0 : -2;
+    return g_runtime->fontBridge.MeasureTextDetailed(utf8, sizePx, *outMetrics) ? 0 : -2;
 }
 
 NOVA_UI_API int32_t nova_ui_set_glyph_blocked(uint32_t codepoint, int32_t blocked) noexcept {
     if (!g_runtime || !g_runtime->initialized) {
         return -1;
     }
-    g_runtime->fontEngine.SetGlyphBlocked(codepoint, blocked != 0);
-    return 0;
+    if (codepoint > NOVA_UI_MAX_UNICODE_CODEPOINT) {
+        return -2;
+    }
+    return g_runtime->fontBridge.SetGlyphBlocked(codepoint, blocked != 0) ? 0 : -3;
 }
 
 NOVA_UI_API int32_t nova_ui_get_font_stats(NovaUiFontStats* outStats) noexcept {
+    if (outStats) {
+        *outStats = {};
+    }
     if (!g_runtime || !g_runtime->initialized || !outStats) {
         return -1;
     }
-    g_runtime->fontEngine.GetStats(*outStats);
+    g_runtime->fontBridge.GetStats(*outStats);
     return 0;
 }
 
 NOVA_UI_API int32_t nova_ui_get_render_stats(NovaUiRenderStats* outStats) noexcept {
+    if (outStats) {
+        *outStats = {};
+    }
     if (!g_runtime || !g_runtime->initialized || !outStats) {
         return -1;
     }
-    g_runtime->renderInterface.GetStats(*outStats);
+    g_runtime->renderBridge.GetStats(*outStats);
     return 0;
 }
 
 NOVA_UI_API int32_t nova_ui_get_element_box(const char* elementId, NovaUiRect* outRect) noexcept {
+    if (outRect) {
+        *outRect = {};
+    }
     if (!g_runtime || !g_runtime->initialized || !g_runtime->document || !elementId || !outRect) {
         return -1;
     }
-    Rml::Element* element = g_runtime->document->GetElementById(Rml::String(elementId));
+    size_t idLen = 0;
+    if (!BoundedStrLen(elementId, kMaxElementIdBytes, idLen) || idLen == 0u) {
+        return -2;
+    }
+    Rml::Element* element = g_runtime->document->GetElementById(Rml::String(elementId, idLen));
     if (!element) {
         return -2;
     }
@@ -419,57 +548,64 @@ NOVA_UI_API int32_t nova_ui_get_element_box(const char* elementId, NovaUiRect* o
 }
 
 NOVA_UI_API int32_t nova_ui_test_stale_texture(NovaUiStaleTextureResult* outResult) noexcept {
+    if (outResult) {
+        *outResult = {};
+    }
     if (!g_runtime || !g_runtime->initialized || !outResult) {
         return -1;
     }
-    return g_runtime->renderInterface.RunStaleTextureSelfTest(*outResult) ? 0 : -2;
+    return g_runtime->renderBridge.RunStaleTextureSelfTest(*outResult) ? 0 : -2;
 }
 
 NOVA_UI_API int32_t nova_ui_test_missing_glyph_recovery(NovaUiGlyphRecoveryResult* outResult) noexcept {
+    if (outResult) {
+        *outResult = {};
+    }
     if (!g_runtime || !g_runtime->initialized || !g_runtime->document || !outResult) {
         return -1;
     }
-    *outResult = {};
     // U+5206 ('分') appears directly in the live HUD ("得分 0" and button "加分").
     constexpr uint32_t kTestCodepoint = 0x5206u;
+    constexpr int32_t kHudFontSizePx = 20;
     outResult->codepoint = kTestCodepoint;
 
-    const Rml::FontFaceHandle faceHandle = g_runtime->fontEngine.GetFontFaceHandle(
-        "NovaCJK", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal, 20);
-
     // Phase 1: block '分', re-render live document so placeholder fallback is actively used by RmlUi.
-    g_runtime->fontEngine.SetGlyphBlocked(kTestCodepoint, true);
+    if (!g_runtime->fontBridge.SetGlyphBlocked(kTestCodepoint, true)) {
+        return -2;
+    }
     UpdateAndRenderFrame();
 
     NovaUiTextMetrics metricsBefore = {};
-    g_runtime->fontEngine.MeasureTextDetailed("\xE5\xBE\x97\xE5\x88\x86 0", 20, metricsBefore);
+    const bool measuredBefore =
+        g_runtime->fontBridge.MeasureTextDetailed("\xE5\xBE\x97\xE5\x88\x86 0", kHudFontSizePx, metricsBefore);
 
     NovaUiFontStats statsBefore = {};
-    g_runtime->fontEngine.GetStats(statsBefore);
+    g_runtime->fontBridge.GetStats(statsBefore);
     outResult->missingBefore = statsBefore.missingGlyphHits;
     outResult->placeholderBefore = statsBefore.placeholderRenders;
-    outResult->versionBefore = g_runtime->fontEngine.GetVersion(faceHandle);
+    outResult->versionBefore = g_runtime->fontBridge.GetFaceVersionForSize(kHudFontSizePx);
     outResult->widthBeforePx = metricsBefore.widthPx;
 
-    const int32_t genCallsBefore = g_runtime->fontEngine.GetGenerateStringCalls();
+    const int32_t genCallsBefore = g_runtime->fontBridge.GetGenerateStringCalls();
 
     // Phase 2: unblock '分' -> refills atlas with real CJK glyph and bumps GetVersion().
     // RmlUi ElementText::OnRender() must detect the version bump and regenerate geometry!
-    g_runtime->fontEngine.SetGlyphBlocked(kTestCodepoint, false);
+    const bool unblocked = g_runtime->fontBridge.SetGlyphBlocked(kTestCodepoint, false);
     UpdateAndRenderFrame();
 
     NovaUiTextMetrics metricsAfter = {};
-    g_runtime->fontEngine.MeasureTextDetailed("\xE5\xBE\x97\xE5\x88\x86 0", 20, metricsAfter);
+    const bool measuredAfter =
+        g_runtime->fontBridge.MeasureTextDetailed("\xE5\xBE\x97\xE5\x88\x86 0", kHudFontSizePx, metricsAfter);
 
     NovaUiFontStats statsAfter = {};
-    g_runtime->fontEngine.GetStats(statsAfter);
-    outResult->versionAfter = g_runtime->fontEngine.GetVersion(faceHandle);
+    g_runtime->fontBridge.GetStats(statsAfter);
+    outResult->versionAfter = g_runtime->fontBridge.GetFaceVersionForSize(kHudFontSizePx);
     outResult->refilledAfter = statsAfter.refilledGlyphs;
     outResult->widthAfterPx = metricsAfter.widthPx;
     outResult->geometryRegenerated =
-        (g_runtime->fontEngine.GetGenerateStringCalls() > genCallsBefore) ? 1 : 0;
+        (g_runtime->fontBridge.GetGenerateStringCalls() > genCallsBefore) ? 1 : 0;
 
-    return 0;
+    return (measuredBefore && unblocked && measuredAfter) ? 0 : -2;
 }
 
 NOVA_UI_API int32_t nova_ui_click(
@@ -477,11 +613,17 @@ NOVA_UI_API int32_t nova_ui_click(
     int32_t y,
     int32_t* outRelayoutDelta,
     int32_t* outScoreEventDelta) noexcept {
-    if (!g_runtime || !g_runtime->initialized || !g_runtime->document) {
+    if (outRelayoutDelta) {
+        *outRelayoutDelta = 0;
+    }
+    if (outScoreEventDelta) {
+        *outScoreEventDelta = 0;
+    }
+    if (!g_runtime || !g_runtime->initialized || !g_runtime->context || !g_runtime->document) {
         return -1;
     }
 
-    const int32_t layoutsBefore = g_runtime->context ? g_layoutCount : 0;
+    const int32_t layoutsBefore = g_layoutCount;
     const int32_t eventsBefore = g_runtime->totalScoreEvents;
 
     g_runtime->systemInterface.AdvanceSeconds(1.0 / 60.0);
@@ -504,13 +646,15 @@ NOVA_UI_API int32_t nova_ui_click(
 }
 
 NOVA_UI_API int32_t nova_ui_read_state(NovaUiState* outState) noexcept {
+    if (outState) {
+        *outState = {};
+    }
     if (!g_runtime || !g_runtime->initialized || !outState) {
         return -1;
     }
     NovaUiRenderStats renderStats = {};
-    g_runtime->renderInterface.GetStats(renderStats);
+    g_runtime->renderBridge.GetStats(renderStats);
 
-    *outState = {};
     outState->tick = g_runtime->host.tick;
     outState->score = g_runtime->host.score;
     outState->x = g_runtime->host.x;
@@ -538,16 +682,20 @@ NOVA_UI_API int32_t nova_ui_read_hud_text(char* buffer, int32_t capacity) noexce
         return -2;
     }
     const Rml::String text = scoreLabel->GetInnerRML();
+    const size_t cap = static_cast<size_t>(capacity);
     const size_t len = text.size();
-    if (static_cast<int32_t>(len + 1) > capacity) {
+    if (len >= cap || len > static_cast<size_t>(INT32_MAX)) {
         return -3;
     }
-    memcpy(buffer, text.c_str(), len + 1);
+    if (len > 0u) {
+        memcpy(buffer, text.c_str(), len);
+    }
+    buffer[len] = '\0';
     return static_cast<int32_t>(len);
 }
 
 // Common TASK-001-00 v1 replay exports driven through real RmlUi button clicks.
-NOVA_UI_API int32_t nova_reset() noexcept {
+NOVA_UI_API int32_t nova_reset(void) noexcept {
     if (!g_runtime || !g_runtime->initialized || !g_runtime->document) {
         return kNotReady;
     }
@@ -556,31 +704,50 @@ NOVA_UI_API int32_t nova_reset() noexcept {
 }
 
 NOVA_UI_API int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
-    if (!g_runtime || !g_runtime->initialized || !g_runtime->sessionReady || !g_runtime->document) {
+    if (!g_runtime || !g_runtime->initialized || !g_runtime->sessionReady ||
+        !g_runtime->context || !g_runtime->document) {
         return kNotReady;
     }
-    if (tick != g_runtime->host.tick + 1) {
+    if (g_runtime->host.tick < 0 || g_runtime->host.tick > kMaxTicks) {
+        return kNotReady;
+    }
+    const int64_t expectedTick = static_cast<int64_t>(g_runtime->host.tick) + 1;
+    if (static_cast<int64_t>(tick) != expectedTick) {
         return kBadTick;
     }
     if (tick > kMaxTicks || clicks < 0 || clicks > kMaxClicksPerTick) {
         return kLimit;
     }
 
-    g_runtime->host.tick = tick;
-    g_runtime->host.events = 0;
-
+    Rml::Element* button = nullptr;
+    int32_t clickX = 0;
+    int32_t clickY = 0;
     if (clicks > 0) {
-        Rml::Element* button = g_runtime->document->GetElementById("btn_add_score");
+        button = g_runtime->document->GetElementById("btn_add_score");
         if (!button) {
             return kNotReady;
         }
         const NovaUiRect btnRect = ReadElementRect(button);
-        const int32_t clickX = btnRect.x + btnRect.width / 2;
-        const int32_t clickY = btnRect.y + btnRect.height / 2;
-        for (int32_t i = 0; i < clicks; ++i) {
-            int32_t relayoutDelta = 0;
-            int32_t scoreDelta = 0;
-            nova_ui_click(clickX, clickY, &relayoutDelta, &scoreDelta);
+        if (btnRect.width <= 0 || btnRect.height <= 0) {
+            return kNotReady;
+        }
+        const int64_t cx = static_cast<int64_t>(btnRect.x) + static_cast<int64_t>(btnRect.width / 2);
+        const int64_t cy = static_cast<int64_t>(btnRect.y) + static_cast<int64_t>(btnRect.height / 2);
+        if (cx < INT32_MIN || cx > INT32_MAX || cy < INT32_MIN || cy > INT32_MAX) {
+            return kLimit;
+        }
+        clickX = static_cast<int32_t>(cx);
+        clickY = static_cast<int32_t>(cy);
+    }
+
+    g_runtime->host.tick = tick;
+    g_runtime->host.events = 0;
+
+    for (int32_t i = 0; i < clicks; ++i) {
+        int32_t relayoutDelta = 0;
+        int32_t scoreDelta = 0;
+        if (nova_ui_click(clickX, clickY, &relayoutDelta, &scoreDelta) != 0) {
+            return kNotReady;
         }
     }
     return 0;

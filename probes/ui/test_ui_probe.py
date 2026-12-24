@@ -1,12 +1,24 @@
-"""Unit and negative tests for TASK-001-02 (RML-01..05) audit, parity, and packaging checks."""
+"""Unit and negative tests for TASK-001-02 (RML-01..05) audit, parity, containment, and packaging checks."""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+import ast
 import copy
+import ctypes
 import json
 from pathlib import Path
-import sys
+import re
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_UI_DIR = Path(__file__).resolve().parent
+if str(_UI_DIR) not in sys.path:
+    sys.path.insert(0, str(_UI_DIR))
 import run as ui_run  # noqa: E402
 
 
@@ -118,6 +130,36 @@ def make_valid_probe_result(target: str) -> dict:
     }
 
 
+def _make_baseline_fixture(bdir: Path) -> str:
+    lock = {
+        "schema": 1,
+        "dependencies": {
+            "daScript": {"commit": "a" * 40, "patches": []},
+            "RmlUi": {"commit": "b" * 40, "patches": []},
+        },
+        "exports": ["nova_reset", "nova_step", "nova_read"],
+        "hz": 60,
+        "brotli": {"quality": 11, "lgwin": 22},
+    }
+    inp = {"schema": 1, "runs": [{"name": "single", "end": 2, "clicks": [2]}]}
+    (bdir / "baseline.lock.json").write_text(json.dumps(lock), encoding="utf-8")
+    (bdir / "input.json").write_text(json.dumps(inp), encoding="utf-8")
+    manifest = {
+        "schema": 1,
+        "test": "TEST-001-00",
+        "sources": {
+            "baseline.lock.json": ui_run.sha256_file(bdir / "baseline.lock.json"),
+            "input.json": ui_run.sha256_file(bdir / "input.json"),
+        },
+        "artifacts": {
+            "wasm/nova_m0.wasm": {"bytes": 578},
+            "wasm/nova_m0.wasm.br": {"bytes": 351},
+        },
+    }
+    (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return ui_run.sha256_file(bdir / "manifest.json")
+
+
 class UiProbeAuditTest(unittest.TestCase):
     def test_rml01_audit_accepts_locked_cache(self):
         cache = "\n".join(f"{k}={v}" for k, v in ui_run.REQUIRED_CMAKE_CACHE_ENTRIES.items())
@@ -138,6 +180,15 @@ class UiProbeAuditTest(unittest.TestCase):
             violations = ui_run.audit_cmake_cache(text)
             self.assertTrue(violations, f"expected violation for {key}={bad_val}")
 
+    def test_rml01_audit_rejects_duplicate_cache_keys_and_invalid_inputs(self):
+        base = "\n".join(f"{k}={v}" for k, v in ui_run.REQUIRED_CMAKE_CACHE_ENTRIES.items())
+        dup = "RMLUI_FONT_ENGINE:STRING=freetype\n" + base
+        self.assertTrue(ui_run.audit_cmake_cache(dup))
+        self.assertTrue(ui_run.audit_cmake_cache("RMLUI_FONT_ENGINE:STRING=none\x00"))
+        self.assertTrue(ui_run.audit_cmake_cache(None))
+        self.assertTrue(ui_run.audit_link_and_symbols("0x100 ok\x00", "nul.map"))
+        self.assertTrue(ui_run.audit_link_and_symbols(None, "none.map"))
+
     def test_rml01_audit_rejects_forbidden_symbols(self):
         self.assertEqual(ui_run.audit_link_and_symbols("0x100 Rml::Context::Update\n", "clean.map"), [])
         self.assertTrue(ui_run.audit_link_and_symbols("", "empty.map"))
@@ -153,33 +204,7 @@ class UiProbeAuditTest(unittest.TestCase):
     def test_rml05_deltas_reject_mismatched_baseline_fingerprint(self):
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
-            lock = {
-                "schema": 1,
-                "dependencies": {
-                    "daScript": {"commit": "a" * 40, "patches": []},
-                    "RmlUi": {"commit": "b" * 40, "patches": []},
-                },
-                "exports": ["nova_reset", "nova_step", "nova_read"],
-                "hz": 60,
-                "brotli": {"quality": 11, "lgwin": 22},
-            }
-            inp = {"schema": 1, "runs": [{"name": "single", "end": 2, "clicks": [2]}]}
-            (bdir / "baseline.lock.json").write_text(json.dumps(lock), encoding="utf-8")
-            (bdir / "input.json").write_text(json.dumps(inp), encoding="utf-8")
-            manifest = {
-                "schema": 1,
-                "test": "TEST-001-00",
-                "sources": {
-                    "baseline.lock.json": ui_run.sha256_file(bdir / "baseline.lock.json"),
-                    "input.json": ui_run.sha256_file(bdir / "input.json"),
-                },
-                "artifacts": {
-                    "wasm/nova_m0.wasm": {"bytes": 578},
-                    "wasm/nova_m0.wasm.br": {"bytes": 351},
-                },
-            }
-            (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            good_sha = ui_run.sha256_file(bdir / "manifest.json")
+            good_sha = _make_baseline_fixture(bdir)
 
             sizes = {
                 "wasmRawBytes": 400578,
@@ -197,6 +222,34 @@ class UiProbeAuditTest(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 ui_run.compute_packaging_deltas(bdir, "f" * 64, sizes)
+
+    def test_rml05_deltas_reject_invalid_sha_and_bad_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            good_sha = _make_baseline_fixture(bdir)
+            valid_sizes = {
+                "wasmRawBytes": 400578,
+                "wasmBrotliBytes": 120351,
+                "jsRawBytes": 15000,
+                "jsBrotliBytes": 4500,
+                "combinedRawBytes": 415578,
+                "combinedBrotliBytes": 124851,
+            }
+            for bad_sha in ("", "not-a-sha", "A" * 64, None):
+                with self.assertRaises(ValueError):
+                    ui_run.compute_packaging_deltas(bdir, bad_sha, valid_sizes)
+
+            bad_bool = dict(valid_sizes, jsRawBytes=True)
+            with self.assertRaises(ValueError):
+                ui_run.compute_packaging_deltas(bdir, good_sha, bad_bool)
+
+            bad_neg = dict(valid_sizes, wasmRawBytes=-1)
+            with self.assertRaises(ValueError):
+                ui_run.compute_packaging_deltas(bdir, good_sha, bad_neg)
+
+            bad_sum = dict(valid_sizes, combinedRawBytes=valid_sizes["combinedRawBytes"] + 1)
+            with self.assertRaises(ValueError):
+                ui_run.compute_packaging_deltas(bdir, good_sha, bad_sum)
 
     def test_assertions_and_parity_catch_regressions(self):
         sessions = {"single": [0, 1]}
@@ -236,6 +289,259 @@ class UiProbeAuditTest(unittest.TestCase):
         bad_wasm["boxes"]["btn_add_score"]["x"] += 1
         with self.assertRaises(AssertionError):
             ui_run.compare_dual_targets(native, bad_wasm)
+
+    def test_assertions_reject_bool_as_int_and_missing_samples_or_sessions(self):
+        sessions = {"single": [0, 1]}
+        base = make_valid_probe_result("win-x64")
+
+        bad_bool = copy.deepcopy(base)
+        bad_bool["textMeasurements"][0]["pixelAligned"] = True
+        with self.assertRaises(AssertionError):
+            ui_run.assert_probe_results(bad_bool, sessions)
+
+        bad_missing_sample = copy.deepcopy(base)
+        bad_missing_sample["textMeasurements"].pop()
+        with self.assertRaises(AssertionError):
+            ui_run.assert_probe_results(bad_missing_sample, sessions)
+
+        bad_dup_sample = copy.deepcopy(base)
+        bad_dup_sample["textMeasurements"][-1] = copy.deepcopy(bad_dup_sample["textMeasurements"][0])
+        with self.assertRaises(AssertionError):
+            ui_run.assert_probe_results(bad_dup_sample, sessions)
+
+        bad_extra_session = copy.deepcopy(base)
+        bad_extra_session["replayTrace"]["extra"] = []
+        with self.assertRaises(AssertionError):
+            ui_run.assert_probe_results(bad_extra_session, sessions)
+
+    def test_strict_json_rejects_nan_inf_duplicates_bom_nul(self):
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                ui_run.strict_json_dumps({"x": bad_val})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "out.json"
+            with self.assertRaises(ValueError):
+                ui_run.save_json(target, {"bad": float("nan")})
+            self.assertFalse(target.exists())
+
+            ui_run.save_json(target, {"ok": 1, "label": "得分"})
+            parsed = ui_run.strict_json_loads(target.read_bytes())
+            self.assertEqual(parsed, {"ok": 1, "label": "得分"})
+
+        for bad_raw in (
+            '{"a": NaN}',
+            '{"a": Infinity}',
+            '{"a": -Infinity}',
+            '{"a": 1e309}',
+            '{"a": 1, "a": 2}',
+            '\ufeff{"a": 1}',
+            '{"a": "x\x00y"}',
+            b'\xef\xbb\xbf{"a": 1}',
+            b'{"a": 1}\x00',
+        ):
+            with self.assertRaises(ValueError, msg=f"expected strict_json_loads to reject {bad_raw!r}"):
+                ui_run.strict_json_loads(bad_raw)
+
+        with self.assertRaises(TypeError):
+            ui_run.strict_json_loads(123)
+
+    def test_output_dir_validation_rejects_in_repo_ancestors_and_malformed_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_repo = base / "repo"
+            fake_repo.mkdir()
+            clean_out = base / "isolated_out"
+
+            self.assertEqual(ui_run.validate_output_dir(clean_out, forbidden_roots=(fake_repo,)), clean_out)
+
+            # In-repo and repo root
+            for bad in (fake_repo, fake_repo / "sub", fake_repo / "a" / "b"):
+                with self.assertRaises(ValueError, msg=f"should reject in-repo {bad}"):
+                    ui_run.validate_output_dir(bad, forbidden_roots=(fake_repo,))
+
+            # Lexical ancestors of repo (parent & filesystem root)
+            for bad in (fake_repo.parent, Path(fake_repo.anchor)):
+                with self.assertRaises(ValueError, msg=f"should reject ancestor {bad}"):
+                    ui_run.validate_output_dir(bad, forbidden_roots=(fake_repo,))
+
+            # Existing regular file
+            regular_file = base / "not_a_dir.txt"
+            regular_file.write_text("x", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                ui_run.validate_output_dir(regular_file, forbidden_roots=(fake_repo,))
+            with self.assertRaises(ValueError):
+                ui_run.validate_output_dir(regular_file / "child", forbidden_roots=(fake_repo,))
+
+            # Malformed paths (empty, NUL, control, UNC/device prefixes, drive-relative, ADS)
+            bad_strings = [
+                "",
+                "   ",
+                str(clean_out) + "\x00",
+                str(clean_out) + "\n",
+                "\\\\?\\" + str(clean_out),
+                "\\\\.\\" + str(clean_out),
+                "//?/" + str(clean_out),
+                "//./" + str(clean_out),
+                r"\\127.0.0.1\c$\temp\out",
+                "//127.0.0.1/c$/temp/out",
+                r"\/127.0.0.1/c$/temp/out",
+                r"/\127.0.0.1\c$\temp\out",
+                r"\\localhost\c$\NovaEngine\probes\ui\out",
+                str(clean_out) + ":stream",
+            ]
+            if os.name == "nt":
+                bad_strings.append("C:relative_out")
+                if fake_repo.drive:
+                    share_drive = fake_repo.drive[0].lower() + "$"
+                    rel_repo = "\\".join(fake_repo.parts[1:])
+                    bad_strings.append(f"\\\\127.0.0.1\\{share_drive}\\{rel_repo}\\out")
+                    bad_strings.append(f"//127.0.0.1/{share_drive}/{rel_repo.replace(chr(92), '/')}/out")
+            for bad_str in bad_strings:
+                with self.assertRaises(ValueError, msg=f"should reject malformed path {bad_str!r}"):
+                    ui_run.validate_output_dir(bad_str, forbidden_roots=(fake_repo,))
+
+    def test_output_dir_validation_rejects_ntfs_junction_and_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            fake_repo = base / "repo"
+            fake_repo.mkdir()
+            target_dir = base / "real_target"
+            target_dir.mkdir()
+            link_dir = base / "link_dir"
+
+            created_link = False
+            if os.name == "nt":
+                proc = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link_dir), str(target_dir)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                    shell=False,
+                )
+                created_link = proc.returncode == 0
+            else:
+                os.symlink(target_dir, link_dir)
+                created_link = True
+
+            self.assertTrue(created_link, "failed to create NTFS junction / symlink fixture")
+            try:
+                for candidate in (
+                    link_dir,
+                    link_dir / "nested",
+                    link_dir / ".." / "sibling",
+                ):
+                    with self.assertRaises(ValueError, msg=f"should reject link path {candidate}"):
+                        ui_run.validate_output_dir(candidate, forbidden_roots=(fake_repo,))
+
+                # Also reject a junction pointing directly into the repo
+                repo_link = base / "repo_escape_link"
+                if os.name == "nt":
+                    proc2 = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(repo_link), str(fake_repo)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=30,
+                        shell=False,
+                    )
+                    self.assertEqual(proc2.returncode, 0)
+                else:
+                    os.symlink(fake_repo, repo_link)
+                try:
+                    with self.assertRaises(ValueError):
+                        ui_run.validate_output_dir(repo_link / "build", forbidden_roots=(fake_repo,))
+                finally:
+                    if os.name == "nt":
+                        subprocess.run(["cmd", "/c", "rmdir", str(repo_link)], timeout=30, shell=False)
+                    elif repo_link.is_symlink():
+                        repo_link.unlink()
+            finally:
+                if os.name == "nt":
+                    subprocess.run(["cmd", "/c", "rmdir", str(link_dir)], timeout=30, shell=False)
+                elif link_dir.is_symlink():
+                    link_dir.unlink()
+
+    def test_subprocess_execute_enforces_shell_false_timeout_and_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            for bad_timeout in (0, -5, True, False, float("nan"), float("inf"), None, "10"):
+                with self.assertRaises(ValueError, msg=f"should reject timeout={bad_timeout!r}"):
+                    ui_run.execute(tdir, "cmake", "--version", timeout=bad_timeout)
+
+            for bad_cmd in ([], [""], ["ok", None], ["ok\x00bad"]):
+                with self.assertRaises(ValueError, msg=f"should reject cmd={bad_cmd!r}"):
+                    ui_run._validate_cmd(bad_cmd)
+
+            fake_proc = subprocess.CompletedProcess(args=["tool"], returncode=0, stdout="ok\n", stderr="")
+            with mock.patch("subprocess.run", return_value=fake_proc) as mocked_run:
+                ui_run.execute(tdir, "tool", "--flag", timeout=42)
+                self.assertEqual(mocked_run.call_count, 1)
+                kwargs = mocked_run.call_args.kwargs
+                self.assertIs(kwargs["shell"], False)
+                self.assertEqual(kwargs["timeout"], 42.0)
+                self.assertEqual(kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
+
+            commit = "a" * 40
+            with mock.patch(
+                "subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess(args=["git"], returncode=0, stdout=commit + "\n", stderr=""),
+                    subprocess.CompletedProcess(args=["git"], returncode=0, stdout="", stderr=""),
+                ],
+            ) as mocked_git:
+                meta = ui_run.verify_locked_rmlui_checkout(tdir, commit, timeout=30)
+                self.assertEqual(meta["commit"], commit)
+                self.assertFalse(meta["dirty"])
+                self.assertEqual(mocked_git.call_count, 2)
+                for call in mocked_git.call_args_list:
+                    self.assertIs(call.kwargs["shell"], False)
+                    self.assertEqual(call.kwargs["timeout"], 30.0)
+                    self.assertEqual(call.kwargs["env"]["PYTHONDONTWRITEBYTECODE"], "1")
+
+            with self.assertRaises(ValueError):
+                ui_run.verify_locked_rmlui_checkout(tdir, "not-a-commit", timeout=30)
+
+    def test_public_headers_zero_stl_zero_rmlui_and_abi_sizes(self):
+        expected_abi_sizes = {
+            ui_run.NovaUiRect: 16,
+            ui_run.NovaUiTextMetrics: 40,
+            ui_run.NovaUiFontStats: 44,
+            ui_run.NovaUiRenderStats: 80,
+            ui_run.NovaUiStaleTextureResult: 28,
+            ui_run.NovaUiGlyphRecoveryResult: 36,
+            ui_run.NovaUiState: 84,
+        }
+        for struct_cls, expected_size in expected_abi_sizes.items():
+            self.assertEqual(ctypes.sizeof(struct_cls), expected_size, f"{struct_cls.__name__} ABI size mismatch")
+
+        for hdr_name in ui_run.PUBLIC_HEADERS:
+            text = (_UI_DIR / hdr_name).read_text(encoding="utf-8")
+            self.assertNotIn("RmlUi", re.sub(r"//[^\n]*", "", text), f"{hdr_name} leaks RmlUi in code")
+            self.assertNotIn("Rml::", text, f"{hdr_name} leaks Rml:: symbol")
+            self.assertNotIn("std::", text, f"{hdr_name} leaks std:: symbol")
+            self.assertIn("static_assert(", text, f"{hdr_name} missing ABI/bounds static_assert")
+
+    def test_python_scripts_pure_stdlib_bytecode_disabled_and_no_shell_true(self):
+        self.assertTrue(sys.dont_write_bytecode)
+        self.assertEqual(os.environ.get("PYTHONDONTWRITEBYTECODE"), "1")
+        stdlib_names = set(sys.stdlib_module_names)
+        allowed_local = {"replay", "run"}
+        for script_name in ("run.py", "test_ui_probe.py"):
+            src = (_UI_DIR / script_name).read_text(encoding="utf-8")
+            self.assertIn("sys.dont_write_bytecode = True", src)
+            self.assertIn('os.environ["PYTHONDONTWRITEBYTECODE"] = "1"', src)
+            self.assertNotRegex(src, r"shell\s*=\s*True")
+            tree = ast.parse(src, filename=script_name)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertIn(top, stdlib_names | allowed_local, f"{script_name} non-stdlib import {top}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertIn(top, stdlib_names | allowed_local, f"{script_name} non-stdlib import {top}")
 
 
 if __name__ == "__main__":
