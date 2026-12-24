@@ -11,10 +11,14 @@
 #include <string.h>
 
 #include "backends/null/null_device.hpp"
+#include "graphics2d.hpp"
 #include "memory/allocator.hpp"
 #include "runtime_app.hpp"
 #include "script_world_api.hpp"
+#include "sequence/array.hpp"
+#include "text/string.hpp"
 #include "ui_dom.hpp"
+#include "ui_system.hpp"
 #include "ui_window_stack.hpp"
 
 namespace nova::runtime2d {
@@ -1490,6 +1494,472 @@ bool RunRuntimeUiComponentsTests(HeapAllocator& heap) noexcept {
         dev.CompleteAllSubmissions();
 
         app.Shutdown();
+        CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. CORE-47: 10,000-Item Fast Scroll, Nested Scroll, Delete+Reuse,
+    //    Stale Async Row Isolation, Focus Validity, & Peak Memory Metrics
+    // ------------------------------------------------------------------------
+    {
+        class Core47PeakAllocator final : public IAllocator {
+        public:
+            explicit Core47PeakAllocator(HeapAllocator& inner) noexcept
+                : m_id(NextAllocatorInstanceId()), m_inner(inner) {}
+
+            [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_id; }
+            [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+
+            [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+                void* ptr = m_inner.Allocate(sizeBytes, alignment);
+                if (ptr != nullptr) {
+                    const uint64_t cur = m_inner.ActiveBytes();
+                    if (cur > m_peakBytes) {
+                        m_peakBytes = cur;
+                    }
+                    ++m_allocCalls;
+                }
+                return ptr;
+            }
+
+            [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+                return m_inner.Deallocate(ptr, sizeBytes, alignment);
+            }
+
+            [[nodiscard]] uint64_t PeakBytes() const noexcept { return m_peakBytes; }
+            [[nodiscard]] uint64_t AllocCalls() const noexcept { return m_allocCalls; }
+
+        private:
+            uint64_t m_id = 0u;
+            HeapAllocator& m_inner;
+            uint64_t m_peakBytes = 0u;
+            uint64_t m_allocCalls = 0u;
+        };
+
+        struct Core47BackingRow {
+            uint64_t stableKey = 0u;
+            uint32_t originalId = 0u;
+            int32_t badge = 0;
+            ui::UiFixedText<64> asyncLabel{};
+        };
+
+        struct Core47BackingStore {
+            Array<Core47BackingRow> rows;
+            uint32_t providerCalls = 0u;
+            uint64_t nextKey = 200000u;
+
+            explicit Core47BackingStore(AllocatorContext alloc) noexcept : rows(alloc) {}
+
+            bool Populate(uint32_t count) noexcept {
+                rows.Clear();
+                if (!rows.Reserve(count)) {
+                    return false;
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    Core47BackingRow r{};
+                    r.stableKey = nextKey++;
+                    r.originalId = i;
+                    r.badge = static_cast<int32_t>(i % 100u);
+                    r.asyncLabel.Assign(StringView("init"));
+                    if (!rows.TryPushBack(r)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            bool RemoveRange(uint32_t index, uint32_t count) noexcept {
+                if (index > rows.Size() || count > (rows.Size() - index)) {
+                    return false;
+                }
+                const size_t newSize = rows.Size() - count;
+                for (size_t i = index; i < newSize; ++i) {
+                    rows.Data()[i] = rows.Data()[i + count];
+                }
+                while (rows.Size() > newSize) {
+                    rows.PopBack();
+                }
+                return true;
+            }
+
+            bool InsertRange(uint32_t index, uint32_t count) noexcept {
+                if (index > rows.Size()) {
+                    return false;
+                }
+                const size_t oldSize = rows.Size();
+                const size_t newSize = oldSize + count;
+                if (!rows.Reserve(newSize)) {
+                    return false;
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (!rows.TryPushBack(Core47BackingRow{})) {
+                        return false;
+                    }
+                }
+                for (size_t i = oldSize; i > index; --i) {
+                    rows.Data()[i - 1u + count] = rows.Data()[i - 1u];
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    Core47BackingRow r{};
+                    r.stableKey = nextKey++;
+                    r.originalId = 800000u + i;
+                    r.badge = static_cast<int32_t>(i);
+                    r.asyncLabel.Assign(StringView("reinserted"));
+                    rows.Data()[index + i] = r;
+                }
+                return true;
+            }
+
+            static bool Provide(void* ud, uint32_t itemIndex, ui::UiVirtualListItemData& outItem) noexcept {
+                auto* self = static_cast<Core47BackingStore*>(ud);
+                if (self == nullptr || itemIndex >= self->rows.Size()) {
+                    return false;
+                }
+                ++self->providerCalls;
+                const Core47BackingRow& r = self->rows.Data()[itemIndex];
+                outItem.stableKey = r.stableKey;
+                char buf[128]{};
+                const int n = snprintf(buf, sizeof(buf), "Row#%u[k=%llu]:%s", static_cast<unsigned>(r.originalId),
+                                       static_cast<unsigned long long>(r.stableKey), r.asyncLabel.CStr());
+                outItem.primaryText.Assign(StringView(buf, n > 0 ? static_cast<size_t>(n) : 0u));
+                outItem.secondaryText.Assign(r.asyncLabel.View());
+                outItem.badgeValue = r.badge;
+                outItem.enabled = true;
+                return true;
+            }
+        };
+
+        struct Core47AsyncTicket {
+            uint64_t listRevision = 0u;
+            uint32_t poolSlot = 0u;
+            uint32_t itemIndex = 0u;
+            uint64_t itemKey = 0u;
+        };
+
+        auto tryCommitAsyncRow = [](ui::UiVirtualizedListController& list, Core47BackingStore& store,
+                                    const Core47AsyncTicket& ticket, StringView label) noexcept -> bool {
+            const Span<const ui::UiVirtualListRowBinding> pool = list.GetPoolBindings();
+            if (ticket.poolSlot >= pool.Size()) {
+                return false;
+            }
+            const ui::UiVirtualListRowBinding& slotB = pool[ticket.poolSlot];
+            if (!slotB.active || slotB.itemIndex != ticket.itemIndex || slotB.itemKey != ticket.itemKey) {
+                return false;
+            }
+            const ui::UiVirtualListRowBinding* byItem = list.FindBindingForItem(ticket.itemIndex);
+            if (byItem == nullptr || byItem->poolSlot != ticket.poolSlot || byItem->itemKey != ticket.itemKey) {
+                return false;
+            }
+            if (ticket.itemIndex >= store.rows.Size() ||
+                store.rows.Data()[ticket.itemIndex].stableKey != ticket.itemKey) {
+                return false;
+            }
+            store.rows.Data()[ticket.itemIndex].asyncLabel.Assign(label);
+            list.InvalidateItem(ticket.itemIndex);
+            return list.SyncDataModel().IsOk();
+        };
+
+        Core47PeakAllocator peakAlloc(heap);
+        const AllocatorContext allocCtx = peakAlloc.Context();
+
+        render::Graphics2D g2d;
+        OK(g2d.Initialize(allocCtx, 1024u, 16384u, 32768u));
+
+        ui::UiSystem uiSys;
+        ui::UiSystemConfig uiCfg{};
+        uiCfg.allocator = allocCtx;
+        uiCfg.device = &dev;
+        uiCfg.graphics2D = &g2d;
+        OK(uiSys.Initialize(uiCfg));
+
+        const Result<ui::UiContextHandle> ctxRes = uiSys.CreateContext(StringView("core47_ctx"), 640, 480, 1.0f);
+        CHECK(ctxRes.IsOk());
+        const ui::UiContextHandle uiCtx = ctxRes.Value();
+
+        ui::UiWindowStack stack;
+        ui::UiWindowStackConfig stCfg{};
+        stCfg.allocator = allocCtx;
+        stCfg.uiSystem = &uiSys;
+        stCfg.context = uiCtx;
+        stCfg.initialLocaleTag = StringView("en-US");
+        OK(stack.Initialize(stCfg));
+
+        // 8a. 10,000-item virtualized list bound to real 16-row RmlUi DOM pool + fast scroll sweep
+        Core47BackingStore store(allocCtx);
+        CHECK(store.Populate(10000u));
+
+        ui::UiVirtualizedListController vlist;
+        ui::UiVirtualListConfig vCfg{};
+        vCfg.allocator = allocCtx;
+        vCfg.viewportHeightPx = 320.0f;
+        vCfg.itemStridePx = 32.0f;
+        vCfg.overscanRows = 2u;
+        vCfg.maxPoolRows = 16u;
+        vCfg.totalItemCount = 10000u;
+        OK(vlist.Initialize(vCfg));
+
+        ui::UiVirtualListModelBindingConfig bCfg{};
+        bCfg.uiSystem = &uiSys;
+        bCfg.context = uiCtx;
+        bCfg.modelName = StringView("core47_vl");
+        bCfg.itemProvider = &Core47BackingStore::Provide;
+        bCfg.itemProviderUserData = &store;
+        OK(vlist.BindToDataModel(bCfg));
+
+        String vlRml(allocCtx);
+        CHECK(vlRml.TryAppend(StringView(
+            "<rml><head><style>"
+            "body { font-family: NovaCJK; font-size: 16px; position: absolute; left: 0px; top: 0px; width: 640px; height: 480px; }"
+            "#vl_box { position: absolute; left: 16px; top: 16px; width: 320px; height: 360px; overflow: hidden; }"
+            ".vrow { display: block; width: 300px; height: 22px; }"
+            "</style></head><body data-model=\"core47_vl\"><div id=\"vl_box\">")));
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            char rowTag[128]{};
+            const int n = snprintf(rowTag, sizeof(rowTag),
+                                   "<button id=\"vl_row_%u\" class=\"vrow\">{{ slot_%u_text }}</button>",
+                                   static_cast<unsigned>(i), static_cast<unsigned>(i));
+            CHECK(n > 0 && vlRml.TryAppend(StringView(rowTag, static_cast<size_t>(n))));
+        }
+        CHECK(vlRml.TryAppend(StringView("</div></body></rml>")));
+
+        ui::UiWindowDesc vlWin{};
+        vlWin.windowId = StringView("core47_vlist_win");
+        vlWin.mode = ui::UiWindowMode::Overlay;
+        vlWin.rmlContent = vlRml.View();
+        vlWin.isInlineRml = true;
+        vlWin.defaultFocusElementId = StringView("vl_row_0");
+        OK(stack.PushWindow(vlWin));
+        OK(stack.Update(0.0));
+
+        uint32_t domNodeCount0 = 0u;
+        uint32_t domRowBtnCount0 = 0u;
+        {
+            ui::UiDomSnapshot snap{};
+            OK(stack.CaptureWindowDomSnapshot(StringView("core47_vlist_win"), allocCtx, snap));
+            domNodeCount0 = static_cast<uint32_t>(snap.nodes.Size());
+            for (size_t i = 0u; i < snap.nodes.Size(); ++i) {
+                if (snap.nodes[i].tag.Equals(StringView("button"))) {
+                    ++domRowBtnCount0;
+                }
+            }
+            CHECK(domRowBtnCount0 == 16u && domNodeCount0 <= 24u);
+        }
+
+        // Fail-closed checks on invalid scroll/select inputs
+        const uint64_t revBeforeInvalid = vlist.GetRange().revision;
+        CHECK(vlist.SetScrollOffset(NAN).Code() == ErrorCode::InvalidArgument);
+        CHECK(vlist.SetScrollOffset(INFINITY).Code() == ErrorCode::InvalidArgument);
+        CHECK(vlist.ScrollToIndex(10000u).Code() == ErrorCode::InvalidArgument);
+        CHECK(vlist.SelectIndex(10000).Code() == ErrorCode::InvalidArgument);
+        CHECK(vlist.GetRange().revision == revBeforeInvalid);
+
+        // 250 rapid fast-scroll jumps & 1-row step slides across 10,000 items
+        const ui::UiVirtualListStats stBefore = vlist.GetStats();
+        uint32_t rng = 0xC04E47u;
+        for (uint32_t step = 0u; step < 250u; ++step) {
+            if (step % 4u == 0u) {
+                OK(vlist.ScrollBy(32.0f));
+            } else if (step % 15u == 0u) {
+                OK(vlist.SetScrollOffset((step % 30u == 0u) ? 999999.0f : -250.0f));
+            } else {
+                rng = rng * 1664525u + 1013904223u;
+                OK(vlist.SetScrollOffset(static_cast<float>(rng % 10000u) * 32.0f));
+            }
+            const ui::UiVirtualListRange rg = vlist.GetRange();
+            CHECK(rg.activeSlotCount <= 16u && rg.poolCapacity == 16u);
+            if (step % 25u == 0u) {
+                CHECK(vlist.SyncDataModel().IsOk());
+                OK(stack.Update(0.0));
+            }
+        }
+        // Pure controller steady-state fast scroll MUST allocate 0 bytes
+        const uint64_t allocsBeforePure = peakAlloc.AllocCalls();
+        for (uint32_t i = 0u; i < 100u; ++i) {
+            OK(vlist.SetScrollOffset(static_cast<float>((i * 73u) % 9990u) * 32.0f));
+        }
+        CHECK(peakAlloc.AllocCalls() == allocsBeforePure);
+
+        // Verify DOM node count stayed constant after fast scrolling 10,000 items
+        {
+            ui::UiDomSnapshot snap{};
+            OK(stack.CaptureWindowDomSnapshot(StringView("core47_vlist_win"), allocCtx, snap));
+            CHECK(static_cast<uint32_t>(snap.nodes.Size()) == domNodeCount0);
+        }
+
+        // 8b. Stale async row isolation on fast-scroll slot reuse AND delete+shift same-index reuse
+        OK(vlist.ScrollToIndex(0u, ui::UiVirtualListScrollAlign::Top));
+        CHECK(vlist.SyncDataModel().IsOk());
+        const ui::UiVirtualListRowBinding* bind2 = vlist.FindBindingForItem(2u);
+        CHECK(bind2 != nullptr && bind2->poolSlot == 2u && bind2->itemKey == store.rows.Data()[2u].stableKey);
+        const Core47AsyncTicket staleFastTicket{vlist.GetRange().revision, bind2->poolSlot, bind2->itemIndex,
+                                                bind2->itemKey};
+
+        // Jump to 5000 -> item 5010 (5010 % 16 == 2) reuses poolSlot 2
+        OK(vlist.ScrollToIndex(5000u, ui::UiVirtualListScrollAlign::Top));
+        CHECK(vlist.SyncDataModel().IsOk());
+        const ui::UiVirtualListRowBinding* bind5010 = vlist.FindBindingForItem(5010u);
+        CHECK(bind5010 != nullptr && bind5010->poolSlot == 2u && bind5010->itemKey != staleFastTicket.itemKey);
+        CHECK(!tryCommitAsyncRow(vlist, store, staleFastTicket, StringView("STALE_CORRUPT_2")));
+        OK(stack.Update(0.0));
+        ui::UiFixedText<256> slot2Text{};
+        OK(stack.GetWindowElementText(StringView("core47_vlist_win"), StringView("vl_row_2"), slot2Text));
+        CHECK(strstr(slot2Text.CStr(), "Row#5010") != nullptr);
+        CHECK(strstr(slot2Text.CStr(), "STALE_CORRUPT_2") == nullptr);
+
+        // Delete item 5010 -> surviving item 5011 shifts into SAME index 5010 & SAME poolSlot 2!
+        const Core47AsyncTicket staleDeletedTicket{vlist.GetRange().revision, bind5010->poolSlot, bind5010->itemIndex,
+                                                   bind5010->itemKey};
+        const uint64_t key5011 = store.rows.Data()[5011u].stableKey;
+        CHECK(store.RemoveRange(5010u, 1u));
+        OK(vlist.NotifyItemsRemoved(5010u, 1u));
+        CHECK(vlist.SyncDataModel().IsOk());
+        const ui::UiVirtualListRowBinding* bindNew5010 = vlist.FindBindingForItem(5010u);
+        CHECK(bindNew5010 != nullptr && bindNew5010->poolSlot == 2u && bindNew5010->itemIndex == 5010u &&
+              bindNew5010->itemKey == key5011);
+        CHECK(!tryCommitAsyncRow(vlist, store, staleDeletedTicket, StringView("STALE_DELETED_5010")));
+        const Core47AsyncTicket freshTicket{vlist.GetRange().revision, bindNew5010->poolSlot, bindNew5010->itemIndex,
+                                            bindNew5010->itemKey};
+        CHECK(tryCommitAsyncRow(vlist, store, freshTicket, StringView("ASYNC_OK_5011")));
+        OK(stack.Update(0.0));
+        OK(stack.GetWindowElementText(StringView("core47_vlist_win"), StringView("vl_row_2"), slot2Text));
+        CHECK(strstr(slot2Text.CStr(), "Row#5011") != nullptr);
+        CHECK(strstr(slot2Text.CStr(), "ASYNC_OK_5011") != nullptr);
+
+        // 8c. Item deletion shifting selection, delete-all -> re-insert recovery, & focus fallback on row removal
+        const uint64_t selKey = store.rows.Data()[5005u].stableKey;
+        OK(vlist.SelectIndex(5005, selKey));
+        CHECK(store.RemoveRange(100u, 3u));
+        OK(vlist.NotifyItemsRemoved(100u, 3u));
+        CHECK(vlist.GetRange().selectedItemIndex == 5002 && vlist.GetRange().selectedItemKey == selKey);
+        // Deleting selected item clears selection cleanly, then neighbor is selectable
+        const uint64_t nextNeighborKey = store.rows.Data()[5003u].stableKey;
+        CHECK(store.RemoveRange(5002u, 1u));
+        OK(vlist.NotifyItemsRemoved(5002u, 1u));
+        CHECK(vlist.GetRange().selectedItemIndex == -1 && vlist.GetRange().selectedItemKey == 0u);
+        OK(vlist.SelectIndex(5002, nextNeighborKey));
+        CHECK(vlist.GetRange().selectedItemIndex == 5002 && vlist.GetRange().selectedItemKey == nextNeighborKey);
+
+        // Delete all items -> activeSlotCount == 0; re-insert 12 items -> clean recovery
+        const uint32_t remCount = static_cast<uint32_t>(store.rows.Size());
+        CHECK(store.RemoveRange(0u, remCount));
+        OK(vlist.NotifyItemsRemoved(0u, remCount));
+        CHECK(vlist.GetRange().totalItemCount == 0u && vlist.GetRange().activeSlotCount == 0u);
+        CHECK(store.InsertRange(0u, 12u));
+        OK(vlist.NotifyItemsInserted(0u, 12u));
+        CHECK(vlist.SyncDataModel().IsOk());
+        CHECK(vlist.GetRange().totalItemCount == 12u && vlist.GetRange().activeSlotCount == 12u);
+
+        // DOM focus validity when focused row element is removed
+        OK(stack.FocusWindowElement(StringView("core47_vlist_win"), StringView("vl_row_3")));
+        CHECK(stack.GetFocusedElementId() == StringView("vl_row_3"));
+        OK(stack.RemoveWindowElement(StringView("core47_vlist_win"), StringView("vl_row_3")));
+        const StringView focusAfterDel = stack.GetFocusedElementId();
+        CHECK(!focusAfterDel.IsEmpty() && focusAfterDel != StringView("vl_row_3"));
+        CHECK(stack.IsWindowElementHitTarget(StringView("core47_vlist_win"), focusAfterDel));
+
+        const ui::UiVirtualListStats stAfter = vlist.GetStats();
+        CHECK(stAfter.peakActiveSlots <= 16u);
+        CHECK(stAfter.slotRecycles > stBefore.slotRecycles);
+        CHECK(stAfter.slotPreservedHits > stBefore.slotPreservedHits);
+
+        vlist.Shutdown();
+        OK(stack.CloseWindow(StringView("core47_vlist_win")));
+
+        // 8d. Nested scroll containers: inner wheel isolation, outer wheel independence, & non-finite rejection
+        String nestedRml(allocCtx);
+        CHECK(nestedRml.TryAppend(StringView(
+            "<rml><head><style>"
+            "body { font-family: NovaCJK; font-size: 16px; position: absolute; left: 0px; top: 0px; width: 640px; height: 480px; }"
+            "scrollbarvertical { width: 12px; }"
+            "#outer_scroll { position: absolute; left: 20px; top: 20px; width: 320px; height: 220px; overflow: auto; }"
+            "#inner_scroll { display: block; width: 260px; height: 90px; overflow: auto; }"
+            ".oitem { display: block; width: 260px; height: 32px; }"
+            ".iitem { display: block; width: 220px; height: 28px; }"
+            "</style></head><body><div id=\"outer_scroll\">"
+            "<button id=\"outer_top\" class=\"oitem\">Top</button><div id=\"inner_scroll\">")));
+        for (int i = 0; i < 20; ++i) {
+            char b[96]{};
+            const int n = snprintf(b, sizeof(b), "<button id=\"in_%d\" class=\"iitem\">In %d</button>", i, i);
+            CHECK(n > 0 && nestedRml.TryAppend(StringView(b, static_cast<size_t>(n))));
+        }
+        CHECK(nestedRml.TryAppend(StringView("</div>")));
+        for (int i = 0; i < 20; ++i) {
+            char b[96]{};
+            const int n = snprintf(b, sizeof(b), "<button id=\"out_%d\" class=\"oitem\">Out %d</button>", i, i);
+            CHECK(n > 0 && nestedRml.TryAppend(StringView(b, static_cast<size_t>(n))));
+        }
+        CHECK(nestedRml.TryAppend(StringView("</div></body></rml>")));
+
+        ui::UiWindowDesc nestedWin{};
+        nestedWin.windowId = StringView("core47_nested_win");
+        nestedWin.mode = ui::UiWindowMode::Overlay;
+        nestedWin.rmlContent = nestedRml.View();
+        nestedWin.isInlineRml = true;
+        nestedWin.defaultFocusElementId = StringView("in_0");
+        OK(stack.PushWindow(nestedWin));
+        OK(stack.Update(0.0));
+
+        const ui::UiRectI innerRect =
+            stack.GetWindowElementRect(StringView("core47_nested_win"), StringView("inner_scroll")).Value();
+        const ui::UiRectI outerRect =
+            stack.GetWindowElementRect(StringView("core47_nested_win"), StringView("outer_scroll")).Value();
+        CHECK(!innerRect.IsEmpty() && !outerRect.IsEmpty());
+
+        // Wheel over inner_scroll scrolls ONLY inner_scroll (even past bottom clamp!)
+        CHECK(stack.ProcessPointerMove(innerRect.CenterX(), innerRect.CenterY()).IsOk());
+        CHECK(uiSys.ProcessPointerWheel(uiCtx, 0.0f, 3.0f).IsOk());
+        for (int t = 0; t < 20; ++t) {
+            OK(stack.Update(0.05));
+        }
+        float inL = 0.0f, inT = 0.0f, outL = 0.0f, outT = 0.0f;
+        OK(stack.GetWindowElementScroll(StringView("core47_nested_win"), StringView("inner_scroll"), inL, inT));
+        OK(stack.GetWindowElementScroll(StringView("core47_nested_win"), StringView("outer_scroll"), outL, outT));
+        CHECK(inT > 0.0f && outT == 0.0f);
+
+        for (int w = 0; w < 20; ++w) {
+            CHECK(uiSys.ProcessPointerWheel(uiCtx, 0.0f, 3.0f).IsOk());
+        }
+        for (int t = 0; t < 25; ++t) {
+            OK(stack.Update(0.05));
+        }
+        float inClamped = 0.0f, outAfterInnerBottom = 0.0f;
+        OK(stack.GetWindowElementScroll(StringView("core47_nested_win"), StringView("inner_scroll"), inL, inClamped));
+        OK(stack.GetWindowElementScroll(StringView("core47_nested_win"), StringView("outer_scroll"), outL,
+                                        outAfterInnerBottom));
+        CHECK(inClamped > inT && outAfterInnerBottom == 0.0f);
+
+        // Set both independently, then wheel outer area outside inner_scroll -> ONLY outer scrolls!
+        OK(stack.SetWindowElementScroll(StringView("core47_nested_win"), StringView("inner_scroll"), 0.0f, 40.0f));
+        OK(stack.SetWindowElementScroll(StringView("core47_nested_win"), StringView("outer_scroll"), 0.0f, 60.0f));
+        OK(stack.Update(0.0));
+        CHECK(stack.ProcessPointerMove(outerRect.CenterX(), outerRect.y + outerRect.height - 20).IsOk());
+        CHECK(uiSys.ProcessPointerWheel(uiCtx, 0.0f, 2.0f).IsOk());
+        for (int t = 0; t < 20; ++t) {
+            OK(stack.Update(0.05));
+        }
+        float inAfterOuter = 0.0f, outAfterOuter = 0.0f;
+        OK(stack.GetWindowElementScroll(StringView("core47_nested_win"), StringView("inner_scroll"), inL, inAfterOuter));
+        OK(stack.GetWindowElementScroll(StringView("core47_nested_win"), StringView("outer_scroll"), outL,
+                                        outAfterOuter));
+        CHECK(fabsf(inAfterOuter - 40.0f) < 1.0f && outAfterOuter > 60.0f);
+
+        // Reject non-finite wheel/scroll inputs
+        CHECK(uiSys.ProcessPointerWheel(uiCtx, 0.0f, NAN).Code() == ErrorCode::InvalidArgument);
+        CHECK(stack.SetWindowElementScroll(StringView("core47_nested_win"), StringView("inner_scroll"), 0.0f, INFINITY)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        printf("CORE47_METRICS domNodes=%u rowPool=%u peakActiveSlots=%u rebinds=%llu preserved=%llu "
+               "modelWrites=%llu peakHeapBytes=%llu nestedInnerMax=%.1f nestedOuter=%.1f\n",
+               static_cast<unsigned>(domNodeCount0), static_cast<unsigned>(domRowBtnCount0),
+               static_cast<unsigned>(stAfter.peakActiveSlots),
+               static_cast<unsigned long long>(stAfter.slotRecycles - stBefore.slotRecycles),
+               static_cast<unsigned long long>(stAfter.slotPreservedHits - stBefore.slotPreservedHits),
+               static_cast<unsigned long long>(stAfter.modelFieldWrites - stBefore.modelFieldWrites),
+               static_cast<unsigned long long>(peakAlloc.PeakBytes()), inClamped, outAfterOuter);
+
+        stack.Shutdown();
+        OK(uiSys.DestroyContext(uiCtx));
+        uiSys.Shutdown();
         CHECK(dev.WaitIdle().IsOk() && dev.Stats().liveResources == 0u);
     }
 
