@@ -2,6 +2,7 @@
 
 #if NOVA_DIAG_ENABLE_DEBUG_DRAW
 
+#include <limits>
 #include <math.h>
 #include <string.h>
 
@@ -27,6 +28,12 @@ inline void SaturatingIncU64(uint64_t& counter) noexcept {
 [[nodiscard]] inline bool IsFiniteCenterAndExtent(Vec2 center, float extent) noexcept {
     return center.IsFinite() && IsFiniteFloat(extent) && extent >= 0.0f && IsFiniteFloat(center.x + extent) &&
            IsFiniteFloat(center.x - extent) && IsFiniteFloat(center.y + extent) && IsFiniteFloat(center.y - extent);
+}
+
+[[nodiscard]] inline bool IsFiniteNonNegativeRect(Rect2 rect) noexcept {
+    const Vec2 end = rect.End();
+    return rect.position.IsFinite() && rect.size.IsFinite() && rect.size.x >= 0.0f && rect.size.y >= 0.0f &&
+           rect.IsFinite() && end.IsFinite();
 }
 
 template <typename T>
@@ -65,12 +72,16 @@ void ReleaseBuffer(const AllocatorContext& allocator, T*& ptr, uint32_t count) n
 
 template <typename T>
 void CompactExpired(T* items, uint32_t& count, float deltaSec) noexcept {
-    const float dt = (isfinite(deltaSec) && deltaSec > 0.0f) ? deltaSec : 0.0f;
+    if (items == nullptr) {
+        count = 0u;
+        return;
+    }
+    const float dt = (IsFiniteFloat(deltaSec) && deltaSec > 0.0f) ? deltaSec : 0.0f;
     uint32_t writeIdx = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (isfinite(items[i].remainingSec) && items[i].remainingSec > 0.0f) {
+        if (IsFiniteFloat(items[i].remainingSec) && items[i].remainingSec > 0.0f) {
             const float next = items[i].remainingSec - dt;
-            if (isfinite(next) && next > 0.0f) {
+            if (IsFiniteFloat(next) && next > 0.0f) {
                 items[i].remainingSec = next;
                 if (writeIdx != i) {
                     items[writeIdx] = items[i];
@@ -83,11 +94,15 @@ void CompactExpired(T* items, uint32_t& count, float deltaSec) noexcept {
 }
 
 float SanitizeDurationSec(float durationSec) noexcept {
-    return (isfinite(durationSec) && durationSec > 0.0f) ? durationSec : 0.0f;
+    return (IsFiniteFloat(durationSec) && durationSec > 0.0f) ? durationSec : 0.0f;
 }
 
 template <typename T>
 void CompactWorld(T* items, uint32_t& count, uint64_t worldKey) noexcept {
+    if (items == nullptr) {
+        count = 0u;
+        return;
+    }
     uint32_t writeIdx = 0;
     for (uint32_t i = 0; i < count; ++i) {
         if (items[i].worldKey != worldKey) {
@@ -174,6 +189,7 @@ void DebugDrawCollector::Shutdown() noexcept {
     m_frameDroppedPrimitives = 0;
     m_frameBudgetExceeded = false;
     m_allocatedBytes = 0;
+    m_allocator = AllocatorContext{};
     m_memoryRegistry = nullptr;
     m_initialized = false;
     m_inFrame = false;
@@ -235,7 +251,7 @@ bool DebugDrawCollector::PushLine2D(const DebugLine2D& line) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
-    if (!line.a.IsFinite() || !line.b.IsFinite()) {
+    if (!IsValidDebugDrawSpace(line.space) || !line.a.IsFinite() || !line.b.IsFinite()) {
         return false;
     }
     if (m_lines2DCount >= m_budget.maxLines2D) {
@@ -252,7 +268,7 @@ bool DebugDrawCollector::PushRect2D(const DebugRect2D& rect) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
-    if (!rect.rect.IsFinite() || rect.rect.size.x < 0.0f || rect.rect.size.y < 0.0f) {
+    if (!IsValidDebugDrawSpace(rect.space) || !IsFiniteNonNegativeRect(rect.rect)) {
         return false;
     }
     if (m_rects2DCount >= m_budget.maxRects2D) {
@@ -269,7 +285,7 @@ bool DebugDrawCollector::PushCircle2D(const DebugCircle2D& circle) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
-    if (!IsFiniteCenterAndExtent(circle.center, circle.radius)) {
+    if (!IsValidDebugDrawSpace(circle.space) || !IsFiniteCenterAndExtent(circle.center, circle.radius)) {
         return false;
     }
     if (m_circles2DCount >= m_budget.maxCircles2D) {
@@ -287,7 +303,7 @@ bool DebugDrawCollector::PushMarker2D(const DebugMarker2D& marker) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
-    if (!IsFiniteCenterAndExtent(marker.center, marker.halfExtent)) {
+    if (!IsValidDebugDrawSpace(marker.space) || !IsFiniteCenterAndExtent(marker.center, marker.halfExtent)) {
         return false;
     }
     if (m_markers2DCount >= m_budget.maxMarkers2D) {
@@ -317,7 +333,7 @@ DebugDrawFrameStats DebugDrawCollector::Stats() const noexcept {
 
 bool DebugDraw2D::Line(Vec2 a, Vec2 b, ColorRGBA8 color, DebugDrawSpace space, uint64_t worldKey, uint32_t layer,
                        float durationSec) noexcept {
-    if (m_collector == nullptr || !a.IsFinite() || !b.IsFinite()) {
+    if (m_collector == nullptr || !IsValidDebugDrawSpace(space) || !a.IsFinite() || !b.IsFinite()) {
         return false;
     }
     DebugLine2D item{};
@@ -333,7 +349,7 @@ bool DebugDraw2D::Line(Vec2 a, Vec2 b, ColorRGBA8 color, DebugDrawSpace space, u
 
 bool DebugDraw2D::Rect(Rect2 rect, ColorRGBA8 color, bool filled, DebugDrawSpace space, uint64_t worldKey,
                        uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || !rect.IsFinite() || rect.size.x < 0.0f || rect.size.y < 0.0f) {
+    if (m_collector == nullptr || !IsValidDebugDrawSpace(space) || !IsFiniteNonNegativeRect(rect)) {
         return false;
     }
     DebugRect2D item{};
@@ -349,7 +365,7 @@ bool DebugDraw2D::Rect(Rect2 rect, ColorRGBA8 color, bool filled, DebugDrawSpace
 
 bool DebugDraw2D::Circle(Vec2 center, float radius, ColorRGBA8 color, uint32_t segments, DebugDrawSpace space,
                          uint64_t worldKey, uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || !IsFiniteCenterAndExtent(center, radius)) {
+    if (m_collector == nullptr || !IsValidDebugDrawSpace(space) || !IsFiniteCenterAndExtent(center, radius)) {
         return false;
     }
     DebugCircle2D item{};
@@ -366,7 +382,7 @@ bool DebugDraw2D::Circle(Vec2 center, float radius, ColorRGBA8 color, uint32_t s
 
 bool DebugDraw2D::WireframeMarker(Vec2 center, float halfExtent, ColorRGBA8 color, DebugDrawSpace space,
                                   uint64_t worldKey, uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || !IsFiniteCenterAndExtent(center, halfExtent)) {
+    if (m_collector == nullptr || !IsValidDebugDrawSpace(space) || !IsFiniteCenterAndExtent(center, halfExtent)) {
         return false;
     }
     DebugMarker2D item{};
@@ -382,7 +398,8 @@ bool DebugDraw2D::WireframeMarker(Vec2 center, float halfExtent, ColorRGBA8 colo
 
 bool DebugDraw2D::Polyline(Span<const Vec2> points, ColorRGBA8 color, bool closed, DebugDrawSpace space,
                            uint64_t worldKey, uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || points.Data() == nullptr || points.Size() < 2u) {
+    if (m_collector == nullptr || !m_collector->IsInitialized() || !m_collector->IsEnabled() ||
+        !IsValidDebugDrawSpace(space) || points.Data() == nullptr || points.Size() < 2u) {
         return false;
     }
     for (size_t i = 0u; i < points.Size(); ++i) {
@@ -406,23 +423,42 @@ bool DebugDraw2D::Polyline(Span<const Vec2> points, ColorRGBA8 color, bool close
 
 bool DebugDraw2D::Grid(Rect2 bounds, float cellSize, ColorRGBA8 color, DebugDrawSpace space, uint64_t worldKey,
                        uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || bounds.IsEmpty() || !bounds.IsFinite() || !IsFiniteFloat(cellSize) ||
-        !(cellSize > 0.0f)) {
+    if (m_collector == nullptr || !m_collector->IsInitialized() || !m_collector->IsEnabled() ||
+        !IsValidDebugDrawSpace(space) || bounds.IsEmpty() || !IsFiniteNonNegativeRect(bounds) ||
+        !IsFiniteFloat(cellSize) || !(cellSize > 0.0f)) {
         return false;
     }
-    bool allOk = true;
     const Vec2 end = bounds.End();
+    if (!end.IsFinite()) {
+        return false;
+    }
     const double startX = static_cast<double>(bounds.position.x);
     const double startY = static_cast<double>(bounds.position.y);
     const double endX = static_cast<double>(end.x);
     const double endY = static_cast<double>(end.y);
     const double step = static_cast<double>(cellSize);
     const double eps = 1e-4;
+    const double maxFloat = static_cast<double>(std::numeric_limits<float>::max());
+    if (!isfinite(step) || !(step > 0.0) || !(startX + step > startX) || !(startY + step > startY)) {
+        return false;
+    }
+
+    bool allOk = true;
     const uint32_t maxSteps = 4096u;
 
+    double prevXD = startX;
     for (uint32_t steps = 0u; steps < maxSteps; ++steps) {
         const double xD = startX + static_cast<double>(steps) * step;
-        if (!(xD <= endX + eps)) {
+        if (!isfinite(xD) || !(xD <= endX + eps)) {
+            break;
+        }
+        if (steps > 0u && !(xD > prevXD)) {
+            allOk = false;
+            break;
+        }
+        prevXD = xD;
+        if (xD < -maxFloat || xD > maxFloat) {
+            allOk = false;
             break;
         }
         const float x = static_cast<float>(xD);
@@ -434,9 +470,20 @@ bool DebugDraw2D::Grid(Rect2 bounds, float cellSize, ColorRGBA8 color, DebugDraw
             allOk = false;
         }
     }
+
+    double prevYD = startY;
     for (uint32_t steps = 0u; steps < maxSteps; ++steps) {
         const double yD = startY + static_cast<double>(steps) * step;
-        if (!(yD <= endY + eps)) {
+        if (!isfinite(yD) || !(yD <= endY + eps)) {
+            break;
+        }
+        if (steps > 0u && !(yD > prevYD)) {
+            allOk = false;
+            break;
+        }
+        prevYD = yD;
+        if (yD < -maxFloat || yD > maxFloat) {
+            allOk = false;
             break;
         }
         const float y = static_cast<float>(yD);
