@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <limits>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -20,9 +21,12 @@ namespace nova {
 // modifying the existing value. Allocation failure preserves the old value.
 class String {
 public:
+    // Maximum payload byte length excluding the trailing NUL terminator.
+    static constexpr size_t kMaxCapacity = std::numeric_limits<size_t>::max() - 1u;
+
     String() noexcept = default;
     explicit String(AllocatorContext allocator) noexcept : m_allocator(allocator) {}
-    ~String() { Release(); }
+    ~String() noexcept { Release(); }
 
     String(const String&) = delete;
     String& operator=(const String&) = delete;
@@ -36,7 +40,7 @@ public:
         other.m_generation = 0;
     }
     String& operator=(String&& other) noexcept {
-        if (this != &other) {
+        if (this != __builtin_addressof(other)) {
             const AllocatorContext oldAllocator = m_allocator;
             char* const oldData = m_data;
             const size_t oldCapacity = m_capacity;
@@ -52,7 +56,7 @@ public:
             if (oldData != nullptr && oldAllocator.IsValid()) {
                 size_t oldBytes = 0;
                 if (CheckAddSize(oldCapacity, 1, oldBytes)) {
-                    oldAllocator.DeallocateRaw(oldData, oldBytes, 1);
+                    (void)oldAllocator.DeallocateRaw(oldData, oldBytes, 1);
                 }
             }
         }
@@ -67,15 +71,44 @@ public:
             }
             return true;
         }
-        size_t aliasOffset = 0;
-        const bool aliased = TryAliasOffset(view, aliasOffset);
-        if (!EnsureCapacity(view.Size())) {
+        if (view.Data() == nullptr) {
             return false;
         }
-        const char* src = aliased ? (m_data + aliasOffset) : view.Data();
-        memmove(m_data, src, view.Size());
+        if (m_data != nullptr && view.Size() <= m_capacity) {
+            memmove(m_data, view.Data(), view.Size());
+            m_size = view.Size();
+            m_data[m_size] = '\0';
+            return true;
+        }
+        if (!m_allocator.IsValid()) {
+            return false;
+        }
+        size_t newCapacity = 0;
+        size_t allocationBytes = 0;
+        if (!ComputeGrownCapacity(view.Size(), newCapacity) || !CheckAddSize(newCapacity, 1, allocationBytes)) {
+            return false;
+        }
+        void* candidate = m_allocator.AllocateRaw(allocationBytes, 1);
+        if (candidate == nullptr) {
+            return false;
+        }
+        char* const newData = static_cast<char*>(candidate);
+        // Copy while old m_data is still alive so any self-aliased view (including
+        // embedded NUL slices or views anywhere inside old capacity) remains valid.
+        memcpy(newData, view.Data(), view.Size());
+        newData[view.Size()] = '\0';
+        char* const oldData = m_data;
+        const size_t oldCapacity = m_capacity;
+        m_data = newData;
         m_size = view.Size();
-        m_data[m_size] = '\0';
+        m_capacity = newCapacity;
+        ++m_generation;
+        if (oldData != nullptr) {
+            size_t oldBytes = 0;
+            if (CheckAddSize(oldCapacity, 1, oldBytes)) {
+                (void)m_allocator.DeallocateRaw(oldData, oldBytes, 1);
+            }
+        }
         return true;
     }
 
@@ -83,19 +116,50 @@ public:
         if (view.Size() == 0) {
             return true;
         }
+        if (view.Data() == nullptr) {
+            return false;
+        }
         size_t newSize = 0;
         if (!CheckAddSize(m_size, view.Size(), newSize)) {
             return false;
         }
-        size_t aliasOffset = 0;
-        const bool aliased = TryAliasOffset(view, aliasOffset);
-        if (!EnsureCapacity(newSize)) {
+        if (m_data != nullptr && newSize <= m_capacity) {
+            memmove(m_data + m_size, view.Data(), view.Size());
+            m_size = newSize;
+            m_data[m_size] = '\0';
+            return true;
+        }
+        if (!m_allocator.IsValid()) {
             return false;
         }
-        const char* src = aliased ? (m_data + aliasOffset) : view.Data();
-        memmove(m_data + m_size, src, view.Size());
+        size_t newCapacity = 0;
+        size_t allocationBytes = 0;
+        if (!ComputeGrownCapacity(newSize, newCapacity) || !CheckAddSize(newCapacity, 1, allocationBytes)) {
+            return false;
+        }
+        void* candidate = m_allocator.AllocateRaw(allocationBytes, 1);
+        if (candidate == nullptr) {
+            return false;
+        }
+        char* const newData = static_cast<char*>(candidate);
+        if (m_size != 0 && m_data != nullptr) {
+            memcpy(newData, m_data, m_size);
+        }
+        // Copy appended slice before releasing old m_data to guarantee self-alias safety.
+        memcpy(newData + m_size, view.Data(), view.Size());
+        newData[newSize] = '\0';
+        char* const oldData = m_data;
+        const size_t oldCapacity = m_capacity;
+        m_data = newData;
         m_size = newSize;
-        m_data[m_size] = '\0';
+        m_capacity = newCapacity;
+        ++m_generation;
+        if (oldData != nullptr) {
+            size_t oldBytes = 0;
+            if (CheckAddSize(oldCapacity, 1, oldBytes)) {
+                (void)m_allocator.DeallocateRaw(oldData, oldBytes, 1);
+            }
+        }
         return true;
     }
 
@@ -168,37 +232,27 @@ public:
     }
 
     void Release() noexcept {
-        if (m_data != nullptr) {
-            if (m_allocator.IsValid()) {
-                size_t bytes = 0;
-                if (CheckAddSize(m_capacity, 1, bytes)) {
-                    m_allocator.DeallocateRaw(m_data, bytes, 1);
-                }
-            }
-        }
+        char* const oldData = m_data;
+        const size_t oldCapacity = m_capacity;
         m_data = nullptr;
         m_size = 0;
         m_capacity = 0;
         m_generation = 0;
+        if (oldData != nullptr && m_allocator.IsValid()) {
+            size_t bytes = 0;
+            if (CheckAddSize(oldCapacity, 1, bytes)) {
+                (void)m_allocator.DeallocateRaw(oldData, bytes, 1);
+            }
+        }
     }
 
 private:
-    [[nodiscard]] bool TryAliasOffset(StringView view, size_t& outOffset) const noexcept {
-        if (m_data == nullptr || view.Data() == nullptr || m_capacity == 0) {
-            return false;
-        }
-        const uintptr_t base = reinterpret_cast<uintptr_t>(m_data);
-        const uintptr_t end = base + m_capacity + 1;
-        const uintptr_t ptr = reinterpret_cast<uintptr_t>(view.Data());
-        if (ptr >= base && ptr < end) {
-            outOffset = static_cast<size_t>(ptr - base);
-            return true;
-        }
-        return false;
+    [[nodiscard]] bool ComputeGrownCapacity(size_t requiredBytes, size_t& outCapacity) const noexcept {
+        return GrowCapacity(m_capacity, requiredBytes, kMaxCapacity, outCapacity);
     }
 
     [[nodiscard]] bool ReallocateTo(size_t newCapacity) noexcept {
-        if (!m_allocator.IsValid()) {
+        if (!m_allocator.IsValid() || newCapacity > kMaxCapacity) {
             return false;
         }
         size_t allocationBytes = 0;
@@ -209,40 +263,23 @@ private:
         if (candidate == nullptr) {
             return false;
         }
-        char* newData = static_cast<char*>(candidate);
+        char* const newData = static_cast<char*>(candidate);
         if (m_size != 0 && m_data != nullptr) {
             memcpy(newData, m_data, m_size);
         }
         newData[m_size] = '\0';
-        if (m_data != nullptr) {
-            size_t oldBytes = 0;
-            if (CheckAddSize(m_capacity, 1, oldBytes)) {
-                m_allocator.DeallocateRaw(m_data, oldBytes, 1);
-            }
-        }
+        char* const oldData = m_data;
+        const size_t oldCapacity = m_capacity;
         m_data = newData;
         m_capacity = newCapacity;
         ++m_generation;
-        return true;
-    }
-
-    [[nodiscard]] bool EnsureCapacity(size_t requiredBytes) noexcept {
-        if (requiredBytes <= m_capacity) {
-            return true;
-        }
-        if (!m_allocator.IsValid()) {
-            return false;
-        }
-        size_t newCapacity = m_capacity == 0 ? requiredBytes : m_capacity;
-        while (newCapacity < requiredBytes) {
-            size_t doubled = 0;
-            if (!CheckAddSize(newCapacity, newCapacity, doubled)) {
-                newCapacity = requiredBytes;
-                break;
+        if (oldData != nullptr) {
+            size_t oldBytes = 0;
+            if (CheckAddSize(oldCapacity, 1, oldBytes)) {
+                (void)m_allocator.DeallocateRaw(oldData, oldBytes, 1);
             }
-            newCapacity = doubled;
         }
-        return ReallocateTo(newCapacity);
+        return true;
     }
 
     AllocatorContext m_allocator{};
@@ -253,5 +290,14 @@ private:
 };
 
 [[nodiscard]] inline uint64_t HashKey(const String& key) noexcept { return Fnv1a64(key.View()); }
+
+static_assert(!std::is_copy_constructible_v<String> && !std::is_copy_assignable_v<String>,
+              "String must be non-copyable");
+static_assert(std::is_nothrow_default_constructible_v<String>, "String must be nothrow default-constructible");
+static_assert(std::is_nothrow_move_constructible_v<String>, "String must be nothrow move-constructible");
+static_assert(std::is_nothrow_move_assignable_v<String>, "String must be nothrow move-assignable");
+static_assert(std::is_nothrow_destructible_v<String>, "String must be nothrow destructible");
+static_assert(String::kMaxCapacity == std::numeric_limits<size_t>::max() - 1u,
+              "String::kMaxCapacity must reserve 1 byte for NUL terminator");
 
 } // namespace nova
