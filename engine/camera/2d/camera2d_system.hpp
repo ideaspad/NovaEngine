@@ -30,6 +30,7 @@ struct Camera2DState {
     bool pixelSnap = false;     // Applies ONLY to visual matrix; never mutates authoritative position
     bool clampToBounds = false; // Auto-centers when worldBounds is smaller than visible view
     Rect2 worldBounds{};
+    float pixelsPerUnit = 0.0f; // Optional pixel-art grid density (> 0 snaps to 1/pixelsPerUnit; 0 = physical framebuffer grid)
 };
 
 // Precomputed 2D forward and inverse coordinate matrices (CAM-03).
@@ -82,10 +83,12 @@ struct Camera2DSnapshot {
     }
 };
 
-// Stateless 2D camera validation, bounds clamping, matrix construction and picking (CAM-03).
+// Stateless 2D camera validation, bounds clamping, pixel-grid snapping, matrix construction and picking (CAM-03).
 [[nodiscard]] Result<void> ValidateCamera2DState(const Camera2DState& state) noexcept;
 [[nodiscard]] Vec2 ClampCameraPositionToBounds(Vec2 position, float rotation, float zoom, Vec2 logicalCanvasSize,
                                                const Rect2& worldBounds) noexcept;
+[[nodiscard]] Result<Vec2> SnapPositionToPixelGrid(Vec2 position, float pixelsPerUnit,
+                                                   float rotationRadians = 0.0f) noexcept;
 [[nodiscard]] Result<ViewProj2D> BuildViewProj2D(const ScreenLayout& layout, const Camera2DState& state,
                                                  bool applyVisualPixelSnap) noexcept;
 // Target pixels are already physical. Use the same checked projection for drawing and picking.
@@ -126,14 +129,21 @@ public:
     [[nodiscard]] Result<void> StepFixedTick(uint16_t viewportId, const Camera2DState& nextFixedState) noexcept;
     [[nodiscard]] Result<void> StepVisualFrame(uint16_t viewportId, float alpha, float visualDtSeconds) noexcept;
 
-    // Integrated follow + trauma-squared shake controller per viewport (CAM-05).
+    // Integrated follow + trauma shake controller, bounds & pixel-snap controls per viewport (CAM-05).
     [[nodiscard]] Result<void> ConfigureController(uint16_t viewportId, const Follow2DConfig& followConfig,
                                                    const Shake2DConfig& shakeConfig) noexcept;
+    [[nodiscard]] Result<void> SetFollowConfig(uint16_t viewportId, const Follow2DConfig& followConfig) noexcept;
+    [[nodiscard]] Result<void> SetShakeConfig(uint16_t viewportId, const Shake2DConfig& shakeConfig) noexcept;
     [[nodiscard]] Result<void> SetFollowTarget(uint16_t viewportId, Vec2 targetWorldPos,
                                                Vec2 targetVelocity = Vec2{}) noexcept;
     [[nodiscard]] Result<void> TeleportCamera(uint16_t viewportId, Vec2 worldPos) noexcept;
+    [[nodiscard]] Result<void> AddTrauma(uint16_t viewportId, float traumaDelta, uint32_t seed = 0u) noexcept;
     [[nodiscard]] Result<void> AddShakeImpulse(uint16_t viewportId, float traumaDelta, uint32_t seed = 0u) noexcept;
+    [[nodiscard]] Result<void> ResetShake(uint16_t viewportId, uint32_t seed = 1u) noexcept;
     [[nodiscard]] Result<void> SetReducedMotion(uint16_t viewportId, bool enabled) noexcept;
+    [[nodiscard]] Result<void> SetWorldBounds(uint16_t viewportId, const Rect2& worldBounds,
+                                              bool enabled = true) noexcept;
+    [[nodiscard]] Result<void> SetPixelSnap(uint16_t viewportId, bool enabled, float pixelsPerUnit = 0.0f) noexcept;
     [[nodiscard]] Result<void> StepControllerFixedTick(uint16_t viewportId, float fixedDtSeconds) noexcept;
 
     // Immutable snapshot queries (double-buffered front snapshot).

@@ -12,7 +12,6 @@ constexpr const char* kControllerSource = "Camera2D.Controller";
 [[nodiscard]] inline bool IsFiniteFloat(float value) noexcept { return std::isfinite(value); }
 [[nodiscard]] inline bool IsFiniteVec2(Vec2 v) noexcept { return IsFiniteFloat(v.x) && IsFiniteFloat(v.y); }
 
-[[nodiscard]] inline constexpr float MaxFloat(float a, float b) noexcept { return a > b ? a : b; }
 [[nodiscard]] inline constexpr float ClampFloat(float value, float lo, float hi) noexcept {
     return value < lo ? lo : (value > hi ? hi : value);
 }
@@ -53,13 +52,19 @@ constexpr const char* kControllerSource = "Camera2D.Controller";
 
 Result<void> ValidateFollow2DConfig(const Follow2DConfig& config) noexcept {
     if (!IsFiniteFloat(config.dampingTauSeconds) || !IsFiniteVec2(config.deadzoneHalfSize) ||
-        !IsFiniteFloat(config.deadzoneSoftness) || !IsFiniteFloat(config.lookaheadTime) ||
-        !IsFiniteFloat(config.maxLookaheadDistance) || !IsFiniteFloat(config.lookaheadTauSeconds)) {
+        !IsFiniteVec2(config.deadzoneOffset) || !IsFiniteFloat(config.deadzoneSoftness) ||
+        !IsFiniteFloat(config.lookaheadTime) || !IsFiniteFloat(config.maxLookaheadDistance) ||
+        !IsFiniteFloat(config.lookaheadTauSeconds)) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "follow config contains non-finite values"));
     }
     if (config.deadzoneHalfSize.x < 0.0f || config.deadzoneHalfSize.y < 0.0f || config.deadzoneSoftness < 0.0f ||
         config.lookaheadTime < 0.0f || config.maxLookaheadDistance < 0.0f) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "follow config distances/times must be >= 0"));
+    }
+    const Vec2 dzMin = config.deadzoneOffset - config.deadzoneHalfSize;
+    const Vec2 dzMax = config.deadzoneOffset + config.deadzoneHalfSize;
+    if (!IsFiniteVec2(dzMin) || !IsFiniteVec2(dzMax)) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "follow deadzone rect overflowed finite range"));
     }
     return Result<void>::Success();
 }
@@ -73,6 +78,9 @@ Result<void> ValidateShake2DConfig(const Shake2DConfig& config) noexcept {
     if (config.maxOffsetX < 0.0f || config.maxOffsetY < 0.0f || config.maxRotationRadians < 0.0f ||
         config.traumaDecayPerSecond < 0.0f || !(config.frequencyHz > 0.0f)) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "shake config amplitudes/decay/frequency invalid"));
+    }
+    if (config.traumaCurve != TraumaCurve::Quadratic && config.traumaCurve != TraumaCurve::Cubic) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "shake config traumaCurve invalid"));
     }
     return Result<void>::Success();
 }
@@ -162,11 +170,20 @@ Result<Vec2> Camera2DController::StepFollow(float dtSeconds) noexcept {
         }
     }
     const float lookAlpha = ExpAlpha(dtSeconds, m_followConfig.lookaheadTauSeconds);
-    const Vec2 nextLookahead = m_lookaheadOffset + (desiredLookahead - m_lookaheadOffset) * lookAlpha;
+    const Vec2 lookDelta = desiredLookahead - m_lookaheadOffset;
+    if (!IsFiniteVec2(lookDelta)) {
+        return Result<Vec2>::Failure(MakeError(ErrorCode::InvalidArgument, "lookahead delta overflowed finite range"));
+    }
+    const Vec2 nextLookahead = m_lookaheadOffset + lookDelta * lookAlpha;
 
-    // 2. Apply soft deadzone relative to current follow position.
+    // 2. Apply soft deadzone rect (with optional center offset) relative to current follow position.
     const Vec2 aimPoint = m_targetPosition + nextLookahead;
-    const Vec2 delta = aimPoint - m_followPosition;
+    const Vec2 deadzoneCenter = m_followPosition + m_followConfig.deadzoneOffset;
+    const Vec2 delta = aimPoint - deadzoneCenter;
+    if (!IsFiniteVec2(nextLookahead) || !IsFiniteVec2(aimPoint) || !IsFiniteVec2(deadzoneCenter) ||
+        !IsFiniteVec2(delta)) {
+        return Result<Vec2>::Failure(MakeError(ErrorCode::InvalidArgument, "follow step overflowed finite range"));
+    }
     const float excessX =
         ComputeDeadzoneExcess(delta.x, m_followConfig.deadzoneHalfSize.x, m_followConfig.deadzoneSoftness);
     const float excessY =
@@ -176,7 +193,7 @@ Result<Vec2> Camera2DController::StepFollow(float dtSeconds) noexcept {
     // 3. Apply framerate-independent exponential smoothing: alpha = 1 - exp(-dt / tau).
     const float followAlpha = ExpAlpha(dtSeconds, m_followConfig.dampingTauSeconds);
     const Vec2 nextFollow = m_followPosition + (desiredPosition - m_followPosition) * followAlpha;
-    if (!IsFiniteVec2(nextLookahead) || !IsFiniteVec2(nextFollow)) {
+    if (!IsFiniteVec2(desiredPosition) || !IsFiniteVec2(nextFollow)) {
         return Result<Vec2>::Failure(MakeError(ErrorCode::InvalidArgument, "follow step overflowed finite range"));
     }
     m_lookaheadOffset = nextLookahead;
@@ -184,7 +201,7 @@ Result<Vec2> Camera2DController::StepFollow(float dtSeconds) noexcept {
     return Result<Vec2>::Success(m_followPosition);
 }
 
-Result<void> Camera2DController::AddShakeImpulse(float traumaDelta, uint32_t seed) noexcept {
+Result<void> Camera2DController::AddTrauma(float traumaDelta, uint32_t seed) noexcept {
     if (!IsFiniteFloat(traumaDelta) || traumaDelta < 0.0f) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "traumaDelta must be finite and >= 0"));
     }
@@ -197,6 +214,10 @@ Result<void> Camera2DController::AddShakeImpulse(float traumaDelta, uint32_t see
     return Result<void>::Success();
 }
 
+Result<void> Camera2DController::AddShakeImpulse(float traumaDelta, uint32_t seed) noexcept {
+    return AddTrauma(traumaDelta, seed);
+}
+
 Result<Shake2DSample> Camera2DController::StepVisualShake(float dtSeconds) noexcept {
     if (!IsFiniteFloat(dtSeconds) || dtSeconds < 0.0f) {
         return Result<Shake2DSample>::Failure(
@@ -207,15 +228,27 @@ Result<Shake2DSample> Camera2DController::StepVisualShake(float dtSeconds) noexc
         EvaluateCurrentShake();
         return Result<Shake2DSample>::Success(m_currentShake);
     }
-    m_noiseTime += dtSeconds;
+    const float nextNoiseTime = m_noiseTime + dtSeconds;
+    if (IsFiniteFloat(nextNoiseTime) && IsFiniteFloat(nextNoiseTime * m_shakeConfig.frequencyHz)) {
+        m_noiseTime = nextNoiseTime;
+    } else {
+        // Prevent float32 phase overflow after extreme elapsed durations while staying periodic.
+        const double period = static_cast<double>(kNoiseTableSize) / static_cast<double>(m_shakeConfig.frequencyHz);
+        const double sum = static_cast<double>(m_noiseTime) + static_cast<double>(dtSeconds);
+        const double wrapped = (period > 0.0 && std::isfinite(sum)) ? std::fmod(sum, period) : 0.0;
+        m_noiseTime = std::isfinite(wrapped) && wrapped >= 0.0 ? static_cast<float>(wrapped) : 0.0f;
+    }
     if (m_trauma > 0.0f) {
-        m_trauma = MaxFloat(0.0f, m_trauma - m_shakeConfig.traumaDecayPerSecond * dtSeconds);
+        const double decay = static_cast<double>(m_shakeConfig.traumaDecayPerSecond) * static_cast<double>(dtSeconds);
+        const double remaining = static_cast<double>(m_trauma) - decay;
+        m_trauma = (remaining > 0.0 && std::isfinite(remaining)) ? static_cast<float>(remaining) : 0.0f;
     }
     EvaluateCurrentShake();
     return Result<Shake2DSample>::Success(m_currentShake);
 }
 
 void Camera2DController::RebuildNoiseTables(uint32_t seed) noexcept {
+    m_shakeSeed = seed;
     m_rng.Seed(static_cast<uint64_t>(seed), kShakeStreamId);
     for (size_t i = 0; i < kNoiseTableSize; ++i) {
         m_noiseX[i] = m_rng.NextFloat01() * 2.0f - 1.0f;
@@ -258,7 +291,9 @@ void Camera2DController::EvaluateCurrentShake() noexcept {
         m_currentShake = sample;
         return;
     }
-    const float intensity = m_trauma * m_trauma;
+    const float intensity = (m_shakeConfig.traumaCurve == TraumaCurve::Cubic)
+                                ? (m_trauma * m_trauma * m_trauma)
+                                : (m_trauma * m_trauma);
     const float phase = m_noiseTime * m_shakeConfig.frequencyHz;
     sample.intensity = intensity;
     sample.offset = Vec2(SampleNoiseChannel(m_noiseX, phase) * m_shakeConfig.maxOffsetX * intensity,

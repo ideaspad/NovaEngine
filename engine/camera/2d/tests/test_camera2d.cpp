@@ -1698,6 +1698,484 @@ void TestC11RevisionAndLease(TestContext& ctx) {
     }
 }
 
+// ---- Wave 9: Trauma shake curves, dead-zone rect/look-ahead, zoom+shake bounds, pixel-perfect snap ----
+
+void TestW9TraumaShakeCurvesReplayZeroDtAndReset(TestContext& ctx) {
+    // 1. Quadratic vs Cubic trauma curves with deterministic seeded replay.
+    Shake2DConfig quadCfg{};
+    quadCfg.maxOffsetX = 24.0f;
+    quadCfg.maxOffsetY = 18.0f;
+    quadCfg.maxRotationRadians = 0.08f;
+    quadCfg.traumaDecayPerSecond = 0.8f;
+    quadCfg.frequencyHz = 14.0f;
+    quadCfg.traumaCurve = TraumaCurve::Quadratic;
+
+    Shake2DConfig cubicCfg = quadCfg;
+    cubicCfg.traumaCurve = TraumaCurve::Cubic;
+
+    Camera2DController qA;
+    Camera2DController qB;
+    Camera2DController cA;
+    Camera2DController diffSeed;
+    NOVA_CHECK(ctx, qA.SetShakeConfig(quadCfg).IsOk());
+    NOVA_CHECK(ctx, qB.SetShakeConfig(quadCfg).IsOk());
+    NOVA_CHECK(ctx, cA.SetShakeConfig(cubicCfg).IsOk());
+    NOVA_CHECK(ctx, diffSeed.SetShakeConfig(quadCfg).IsOk());
+
+    NOVA_CHECK(ctx, qA.AddTrauma(1.0f, 1337u).IsOk());
+    NOVA_CHECK(ctx, qB.AddTrauma(1.0f, 1337u).IsOk());
+    NOVA_CHECK(ctx, cA.AddTrauma(1.0f, 1337u).IsOk());
+    NOVA_CHECK(ctx, diffSeed.AddTrauma(1.0f, 7331u).IsOk());
+    NOVA_CHECK(ctx, qA.ShakeSeed() == 1337u);
+
+    const float dt = 1.0f / 60.0f;
+    bool sawSeedDiff = false;
+    bool sawCubicSmaller = false;
+    Shake2DSample prevSample = qA.CurrentShake();
+    for (int step = 1; step <= 60; ++step) {
+        const Shake2DSample sQA = qA.StepVisualShake(dt).Value();
+        const Shake2DSample sQB = qB.StepVisualShake(dt).Value();
+        const Shake2DSample sCA = cA.StepVisualShake(dt).Value();
+        const Shake2DSample sDiff = diffSeed.StepVisualShake(dt).Value();
+
+        // Bit-identical replay across independent instances with identical seed.
+        NOVA_CHECK(ctx, sQA.trauma == sQB.trauma && sQA.intensity == sQB.intensity);
+        NOVA_CHECK(ctx, sQA.offset.x == sQB.offset.x && sQA.offset.y == sQB.offset.y);
+        NOVA_CHECK(ctx, sQA.rotationRadians == sQB.rotationRadians);
+
+        // Quadratic vs Cubic curve law: intensity_quad == t^2, intensity_cubic == t^3.
+        NOVA_CHECK(ctx, ApproxFloat(sQA.intensity, sQA.trauma * sQA.trauma, 1e-5f));
+        NOVA_CHECK(ctx, ApproxFloat(sCA.intensity, sCA.trauma * sCA.trauma * sCA.trauma, 1e-5f));
+        if (sQA.trauma > 0.1f && sQA.trauma < 0.9f) {
+            NOVA_CHECK(ctx, sCA.intensity < sQA.intensity);
+            if (AbsFloat(sQA.offset.x) > 1e-3f) {
+                NOVA_CHECK(ctx, AbsFloat(sCA.offset.x) < AbsFloat(sQA.offset.x));
+                sawCubicSmaller = true;
+            }
+        }
+
+        // Strict amplitude envelope bounds.
+        NOVA_CHECK(ctx, AbsFloat(sQA.offset.x) <= quadCfg.maxOffsetX * sQA.intensity + 1e-4f);
+        NOVA_CHECK(ctx, AbsFloat(sQA.offset.y) <= quadCfg.maxOffsetY * sQA.intensity + 1e-4f);
+        NOVA_CHECK(ctx, AbsFloat(sQA.rotationRadians) <= quadCfg.maxRotationRadians * sQA.intensity + 1e-5f);
+
+        // Smooth value noise continuity: consecutive 1/60s step changes are bounded.
+        NOVA_CHECK(ctx, (sQA.offset - prevSample.offset).Length() < 40.0f);
+        prevSample = sQA;
+
+        if (!sQA.offset.ApproxEquals(sDiff.offset, 1e-3f)) {
+            sawSeedDiff = true;
+        }
+    }
+    NOVA_CHECK(ctx, sawSeedDiff && sawCubicSmaller);
+
+    // 2. Zero-dt invariance during active shake (zero drift in time, trauma, offset, rotation).
+    Camera2DController paused;
+    Camera2DController unpaused;
+    NOVA_CHECK(ctx, paused.SetShakeConfig(cubicCfg).IsOk());
+    NOVA_CHECK(ctx, unpaused.SetShakeConfig(cubicCfg).IsOk());
+    NOVA_CHECK(ctx, paused.AddTrauma(0.75f, 9001u).IsOk());
+    NOVA_CHECK(ctx, unpaused.AddTrauma(0.75f, 9001u).IsOk());
+    const Shake2DSample firstStepP = paused.StepVisualShake(dt).Value();
+    const Shake2DSample firstStepU = unpaused.StepVisualShake(dt).Value();
+    NOVA_CHECK(ctx, firstStepP.offset.x == firstStepU.offset.x && firstStepP.offset.y == firstStepU.offset.y);
+    const float frozenTime = paused.ShakeTime();
+    for (int i = 0; i < 100; ++i) {
+        const Shake2DSample z = paused.StepVisualShake(0.0f).Value();
+        NOVA_CHECK(ctx, paused.ShakeTime() == frozenTime);
+        NOVA_CHECK(ctx, z.trauma == firstStepP.trauma && z.intensity == firstStepP.intensity);
+        NOVA_CHECK(ctx, z.offset.x == firstStepP.offset.x && z.offset.y == firstStepP.offset.y);
+        NOVA_CHECK(ctx, z.rotationRadians == firstStepP.rotationRadians);
+    }
+    const Shake2DSample resumedP = paused.StepVisualShake(dt).Value();
+    const Shake2DSample resumedU = unpaused.StepVisualShake(dt).Value();
+    NOVA_CHECK(ctx, resumedP.offset.x == resumedU.offset.x && resumedP.offset.y == resumedU.offset.y);
+    NOVA_CHECK(ctx, resumedP.rotationRadians == resumedU.rotationRadians);
+
+    // 3. Clean ResetShake zeroes everything and reproduces exact seeded sequence on replay.
+    paused.ResetShake(9001u);
+    NOVA_CHECK(ctx, paused.Trauma() == 0.0f && paused.ShakeTime() == 0.0f);
+    NOVA_CHECK(ctx, paused.CurrentShake().intensity == 0.0f &&
+                        paused.CurrentShake().offset.ApproxEquals(Vec2(0.0f, 0.0f), 1e-6f) &&
+                        paused.CurrentShake().rotationRadians == 0.0f);
+    NOVA_CHECK(ctx, paused.AddTrauma(0.75f, 9001u).IsOk());
+    const Shake2DSample replayed = paused.StepVisualShake(dt).Value();
+    NOVA_CHECK(ctx, replayed.offset.x == firstStepU.offset.x && replayed.offset.y == firstStepU.offset.y);
+    NOVA_CHECK(ctx, replayed.rotationRadians == firstStepU.rotationRadians);
+
+    // 4. Extreme finite dt decays trauma cleanly to 0 with finite outputs (no NaN/Inf overflow).
+    const Shake2DSample hugeDtSample = paused.StepVisualShake(1e30f).Value();
+    NOVA_CHECK(ctx, std::isfinite(paused.ShakeTime()) && hugeDtSample.trauma == 0.0f &&
+                        hugeDtSample.intensity == 0.0f &&
+                        hugeDtSample.offset.ApproxEquals(Vec2(0.0f, 0.0f), 1e-6f));
+
+    // 5. Camera2DSystem SetShakeConfig / AddTrauma / ResetShake integration.
+    auto sysOwner = MakeUnique<Camera2DSystem>(ctx.heap.Context());
+    NOVA_CHECK(ctx, sysOwner);
+    if (!sysOwner) {
+        return;
+    }
+    Camera2DSystem& sys = *sysOwner;
+    ScreenAdapterConfig acfg{};
+    acfg.designWidth = 640.0f;
+    acfg.designHeight = 360.0f;
+    acfg.scaleMode = ScaleMode::Expand;
+    SurfaceMetrics sm{};
+    sm.logicalWidth = 640u;
+    sm.logicalHeight = 360u;
+    sm.rawDpr = 1.0f;
+    NOVA_CHECK(ctx, sys.RegisterViewport(1u, acfg).IsOk());
+    NOVA_CHECK(ctx, sys.CommitSurfaceMetrics(1u, sm).IsOk());
+    NOVA_CHECK(ctx, sys.SetShakeConfig(1u, cubicCfg).IsOk());
+    NOVA_CHECK(ctx, sys.AddTrauma(1u, 0.8f, 404u).IsOk());
+    NOVA_CHECK(ctx, sys.StepVisualFrame(1u, 1.0f, 0.05f).IsOk());
+    const Camera2DSnapshot activeSnap = sys.GetSnapshot(1u).Value();
+    NOVA_CHECK(ctx, activeSnap.shake.trauma > 0.7f &&
+                        ApproxFloat(activeSnap.shake.intensity,
+                                    activeSnap.shake.trauma * activeSnap.shake.trauma * activeSnap.shake.trauma, 1e-5f));
+    NOVA_CHECK(ctx, sys.ResetShake(1u, 404u).IsOk());
+    const Camera2DSnapshot resetSnap = sys.GetSnapshot(1u).Value();
+    NOVA_CHECK(ctx, resetSnap.shake.trauma == 0.0f && resetSnap.shake.intensity == 0.0f &&
+                        resetSnap.shake.offset.ApproxEquals(Vec2(0.0f, 0.0f), 1e-6f) &&
+                        resetSnap.shake.rotationRadians == 0.0f);
+}
+
+void TestW9DeadzoneRectLookaheadConvergenceAndFailClosed(TestContext& ctx) {
+    // 1. Asymmetric dead-zone rect via SetDeadzoneRect / DeadzoneRect().
+    Follow2DConfig cfg{};
+    cfg.dampingTauSeconds = 0.1f;
+    const Rect2 dzRect(Vec2(-30.0f, -10.0f), Vec2(50.0f, 30.0f)); // X in [-30, +20], Y in [-10, +20]
+    cfg.SetDeadzoneRect(dzRect);
+    NOVA_CHECK(ctx, cfg.DeadzoneRect().ApproxEquals(dzRect, 1e-5f));
+    NOVA_CHECK(ctx, cfg.deadzoneHalfSize.ApproxEquals(Vec2(25.0f, 15.0f), 1e-5f));
+    NOVA_CHECK(ctx, cfg.deadzoneOffset.ApproxEquals(Vec2(-5.0f, 5.0f), 1e-5f));
+
+    Camera2DController ctrl;
+    NOVA_CHECK(ctx, ctrl.SetFollowConfig(cfg).IsOk());
+    NOVA_CHECK(ctx, ctrl.Teleport(Vec2(100.0f, 200.0f)).IsOk());
+
+    // Target inside asymmetric rect [70, 120] x [190, 220]: zero movement!
+    const Vec2 insidePts[4] = {Vec2(70.5f, 190.5f), Vec2(119.5f, 219.5f), Vec2(95.0f, 205.0f), Vec2(70.0f, 220.0f)};
+    for (int i = 0; i < 4; ++i) {
+        NOVA_CHECK(ctx, ctrl.SetTarget(insidePts[i]).IsOk());
+        const Vec2 p = ctrl.StepFollow(0.05f).Value();
+        NOVA_CHECK(ctx, p.ApproxEquals(Vec2(100.0f, 200.0f), 1e-6f));
+    }
+
+    // Target exits right edge of asymmetric rect (+20 -> world X = 150, excess = +30).
+    // Converges smoothly so camera center approaches 130 (putting target on right deadzone edge 130 + 20 = 150).
+    NOVA_CHECK(ctx, ctrl.SetTarget(Vec2(150.0f, 205.0f)).IsOk());
+    float prevX = ctrl.FollowPosition().x;
+    for (int i = 0; i < 120; ++i) {
+        const Vec2 p = ctrl.StepFollow(1.0f / 60.0f).Value();
+        NOVA_CHECK(ctx, p.x >= prevX - 1e-6f && p.x <= 130.0f + 1e-4f);
+        NOVA_CHECK(ctx, ApproxFloat(p.y, 200.0f, 1e-5f));
+        prevX = p.x;
+    }
+    NOVA_CHECK(ctx, ctrl.FollowPosition().ApproxEquals(Vec2(130.0f, 200.0f), 1e-2f));
+
+    // 2. Look-ahead + exponential damping frame-rate independence across 15Hz / 60Hz / 120Hz.
+    Follow2DConfig laCfg{};
+    laCfg.dampingTauSeconds = 0.2f;
+    laCfg.lookaheadTime = 0.4f;
+    laCfg.maxLookaheadDistance = 60.0f;
+    laCfg.lookaheadTauSeconds = 0.15f;
+
+    const int rates[3] = {15, 60, 120};
+    Vec2 finalPos[3]{};
+    Vec2 finalLook[3]{};
+    for (int r = 0; r < 3; ++r) {
+        Camera2DController c;
+        NOVA_CHECK(ctx, c.SetFollowConfig(laCfg).IsOk());
+        NOVA_CHECK(ctx, c.Teleport(Vec2(0.0f, 0.0f)).IsOk());
+        NOVA_CHECK(ctx, c.SetTarget(Vec2(0.0f, 0.0f), Vec2(180.0f, 240.0f)).IsOk()); // norm = 300 -> clamped look = (36, 48)
+        const float stepDt = 0.5f / static_cast<float>(rates[r]);
+        for (int s = 0; s < rates[r]; ++s) {
+            NOVA_CHECK(ctx, c.StepFollow(stepDt).IsOk());
+        }
+        finalPos[r] = c.FollowPosition();
+        finalLook[r] = c.LookaheadOffset();
+        NOVA_CHECK(ctx, finalLook[r].Length() <= 60.0f + 1e-4f);
+    }
+    // Look-ahead itself is exact closed-form exponential damping -> matches across all framerates!
+    NOVA_CHECK(ctx, finalLook[0].ApproxEquals(finalLook[1], 1e-3f));
+    NOVA_CHECK(ctx, finalLook[1].ApproxEquals(finalLook[2], 1e-3f));
+    // Follow position converges closely across 60Hz and 120Hz.
+    NOVA_CHECK(ctx, finalPos[1].ApproxEquals(finalPos[2], 0.5f));
+
+    // 3. NaN / Inf / negative / invalid-enum fail-closed rejection (zero state mutation!).
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    const float kNegInf = -kInf;
+
+    const Vec2 savedPos = ctrl.FollowPosition();
+    const Vec2 savedTarget = ctrl.TargetPosition();
+    const Follow2DConfig savedFollow = ctrl.FollowConfig();
+    const Shake2DConfig savedShake = ctrl.ShakeConfig();
+
+    Follow2DConfig badFollow = savedFollow;
+    badFollow.dampingTauSeconds = kNan;
+    NOVA_CHECK(ctx, ctrl.SetFollowConfig(badFollow).Code() == ErrorCode::InvalidArgument);
+    badFollow = savedFollow;
+    badFollow.deadzoneOffset = Vec2(kInf, 0.0f);
+    NOVA_CHECK(ctx, ctrl.SetFollowConfig(badFollow).Code() == ErrorCode::InvalidArgument);
+    badFollow = savedFollow;
+    badFollow.deadzoneHalfSize = Vec2(-1.0f, 0.0f);
+    NOVA_CHECK(ctx, ctrl.SetFollowConfig(badFollow).Code() == ErrorCode::InvalidArgument);
+    badFollow = savedFollow;
+    badFollow.lookaheadTime = kNegInf;
+    NOVA_CHECK(ctx, ctrl.SetFollowConfig(badFollow).Code() == ErrorCode::InvalidArgument);
+    badFollow = savedFollow;
+    badFollow.maxLookaheadDistance = kNan;
+    NOVA_CHECK(ctx, ctrl.SetFollowConfig(badFollow).Code() == ErrorCode::InvalidArgument);
+
+    NOVA_CHECK(ctx, ctrl.SetTarget(Vec2(kNan, 0.0f), Vec2(0.0f, 0.0f)).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.SetTarget(Vec2(0.0f, 0.0f), Vec2(0.0f, kInf)).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.Teleport(Vec2(kNegInf, 1.0f)).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.StepFollow(kNan).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.StepFollow(kInf).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.StepFollow(-0.016f).Code() == ErrorCode::InvalidArgument);
+
+    Shake2DConfig badShake = savedShake;
+    badShake.maxOffsetX = kNan;
+    NOVA_CHECK(ctx, ctrl.SetShakeConfig(badShake).Code() == ErrorCode::InvalidArgument);
+    badShake = savedShake;
+    badShake.frequencyHz = 0.0f;
+    NOVA_CHECK(ctx, ctrl.SetShakeConfig(badShake).Code() == ErrorCode::InvalidArgument);
+    badShake = savedShake;
+    badShake.traumaDecayPerSecond = kInf;
+    NOVA_CHECK(ctx, ctrl.SetShakeConfig(badShake).Code() == ErrorCode::InvalidArgument);
+    badShake = savedShake;
+    badShake.traumaCurve = static_cast<TraumaCurve>(99u);
+    NOVA_CHECK(ctx, ctrl.SetShakeConfig(badShake).Code() == ErrorCode::InvalidArgument);
+
+    NOVA_CHECK(ctx, ctrl.AddTrauma(kNan).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.AddTrauma(kInf).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.AddTrauma(-0.2f).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.StepVisualShake(kNan).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.StepVisualShake(kInf).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, ctrl.StepVisualShake(-0.1f).Code() == ErrorCode::InvalidArgument);
+
+    // State must be completely unmutated after every rejected call.
+    NOVA_CHECK(ctx, ctrl.FollowPosition().ApproxEquals(savedPos, 1e-6f));
+    NOVA_CHECK(ctx, ctrl.TargetPosition().ApproxEquals(savedTarget, 1e-6f));
+    NOVA_CHECK(ctx, ctrl.FollowConfig().deadzoneOffset.ApproxEquals(savedFollow.deadzoneOffset, 1e-6f));
+    NOVA_CHECK(ctx, ctrl.Trauma() == 0.0f);
+}
+
+void TestW9WorldBoundsClampingUnderZoomAndShake(TestContext& ctx) {
+    auto sysOwner = MakeUnique<Camera2DSystem>(ctx.heap.Context());
+    NOVA_CHECK(ctx, sysOwner);
+    if (!sysOwner) {
+        return;
+    }
+    Camera2DSystem& sys = *sysOwner;
+
+    ScreenAdapterConfig cfg{};
+    cfg.designWidth = 320.0f;
+    cfg.designHeight = 180.0f;
+    cfg.scaleMode = ScaleMode::Letterbox;
+    SurfaceMetrics sm{};
+    sm.logicalWidth = 320u;
+    sm.logicalHeight = 180u;
+    sm.rawDpr = 1.0f;
+    NOVA_CHECK(ctx, sys.RegisterViewport(1u, cfg).IsOk());
+    NOVA_CHECK(ctx, sys.CommitSurfaceMetrics(1u, sm).IsOk());
+
+    const Rect2 worldBounds(Vec2(100.0f, 50.0f), Vec2(800.0f, 500.0f)); // X in [100, 900], Y in [50, 550]
+    Shake2DConfig scfg{};
+    scfg.maxOffsetX = 60.0f;
+    scfg.maxOffsetY = 50.0f;
+    scfg.maxRotationRadians = 0.25f;
+    scfg.traumaDecayPerSecond = 0.4f;
+    scfg.frequencyHz = 18.0f;
+    NOVA_CHECK(ctx, sys.SetShakeConfig(1u, scfg).IsOk());
+
+    // 1. Near every corner of worldBounds under multiple zooms + active translational & rotational shake,
+    //    ALL FOUR corners of the final visual viewport must stay inside worldBounds!
+    const float zooms[3] = {0.75f, 1.0f, 2.0f};
+    const Vec2 cornerTargets[4] = {
+        Vec2(110.0f, 60.0f),
+        Vec2(890.0f, 60.0f),
+        Vec2(110.0f, 540.0f),
+        Vec2(890.0f, 540.0f),
+    };
+    for (int z = 0; z < 3; ++z) {
+        for (int c = 0; c < 4; ++c) {
+            Camera2DState st{};
+            st.position = cornerTargets[c];
+            st.zoom = zooms[z];
+            st.clampToBounds = true;
+            st.worldBounds = worldBounds;
+            NOVA_CHECK(ctx, sys.SwitchCamera(1u, st).IsOk());
+            NOVA_CHECK(ctx, sys.AddTrauma(1u, 1.0f, static_cast<uint32_t>(100 + z * 10 + c)).IsOk());
+
+            for (int step = 0; step < 15; ++step) {
+                NOVA_CHECK(ctx, sys.StepVisualFrame(1u, 1.0f, 1.0f / 60.0f).IsOk());
+                const Camera2DSnapshot snap = sys.GetSnapshot(1u).Value();
+                const Rect2 er = snap.layout.effectiveRect;
+                const Vec2 screenCorners[4] = {
+                    er.position,
+                    Vec2(er.End().x, er.position.y),
+                    Vec2(er.position.x, er.End().y),
+                    er.End(),
+                };
+                for (int k = 0; k < 4; ++k) {
+                    const Vec2 w = snap.visualViewProj.screenToWorld.ApplyPoint(screenCorners[k]);
+                    NOVA_CHECK(ctx, w.x >= worldBounds.position.x - 1e-2f && w.x <= worldBounds.End().x + 1e-2f);
+                    NOVA_CHECK(ctx, w.y >= worldBounds.position.y - 1e-2f && w.y <= worldBounds.End().y + 1e-2f);
+                }
+                // Authoritative FixedTick rotation must stay completely unpolluted by shake!
+                NOVA_CHECK(ctx, ApproxFloat(snap.fixedState.rotation, 0.0f, 1e-6f));
+            }
+        }
+    }
+
+    // 2. Viewport exceeds bounds along X only, Y only, and BOTH axes (with active shake!) -> centers gracefully.
+    {
+        // Narrow X bounds (width 200 < 320 at zoom 1), tall Y bounds (height 600 > 180): center X=100, clamp Y.
+        const Rect2 narrowX(Vec2(0.0f, 0.0f), Vec2(200.0f, 600.0f));
+        Camera2DState st{};
+        st.position = Vec2(500.0f, 10.0f);
+        st.zoom = 1.0f;
+        st.clampToBounds = true;
+        st.worldBounds = narrowX;
+        NOVA_CHECK(ctx, sys.SwitchCamera(1u, st).IsOk());
+        NOVA_CHECK(ctx, sys.AddTrauma(1u, 1.0f, 555u).IsOk());
+        NOVA_CHECK(ctx, sys.StepVisualFrame(1u, 1.0f, 0.02f).IsOk());
+        const Camera2DSnapshot snap = sys.GetSnapshot(1u).Value();
+        NOVA_CHECK(ctx, ApproxFloat(snap.fixedState.position.x, 100.0f, 1e-4f));
+        NOVA_CHECK(ctx, ApproxFloat(snap.visualState.position.x, 100.0f, 1e-4f));
+        NOVA_CHECK(ctx, snap.visualState.position.y >= 90.0f - 1e-3f && snap.visualState.position.y <= 510.0f + 1e-3f);
+    }
+    {
+        // Zoomed far out (zoom 0.25 -> visible 1280x720 > 800x500): centers gracefully on BOTH axes even under shake!
+        Camera2DState st{};
+        st.position = Vec2(-999.0f, 999.0f);
+        st.zoom = 0.25f;
+        st.clampToBounds = true;
+        st.worldBounds = worldBounds; // center = (500, 300)
+        NOVA_CHECK(ctx, sys.SwitchCamera(1u, st).IsOk());
+        NOVA_CHECK(ctx, sys.AddTrauma(1u, 1.0f, 777u).IsOk());
+        for (int i = 0; i < 10; ++i) {
+            NOVA_CHECK(ctx, sys.StepVisualFrame(1u, 1.0f, 0.02f).IsOk());
+            const Camera2DSnapshot snap = sys.GetSnapshot(1u).Value();
+            NOVA_CHECK(ctx, snap.fixedState.position.ApproxEquals(Vec2(500.0f, 300.0f), 1e-4f));
+            NOVA_CHECK(ctx, snap.visualState.position.ApproxEquals(Vec2(500.0f, 300.0f), 1e-4f));
+        }
+    }
+
+    // 3. SetWorldBounds fail-closed rejection on NaN / Inf / negative size / overflowing End().
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    const SnapshotToken tokBefore = sys.GetSnapshotToken(1u).Value();
+    NOVA_CHECK(ctx, sys.SetWorldBounds(1u, Rect2(Vec2(kNan, 0.0f), Vec2(100.0f, 100.0f)), true).Code() ==
+                        ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, sys.SetWorldBounds(1u, Rect2(Vec2(0.0f, 0.0f), Vec2(-10.0f, 100.0f)), true).Code() ==
+                        ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, sys.SetWorldBounds(1u, Rect2(Vec2(0.0f, 0.0f), Vec2(kInf, 100.0f)), true).Code() ==
+                        ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, sys.SetWorldBounds(1u, Rect2(Vec2(3e38f, 0.0f), Vec2(3e38f, 100.0f)), true).Code() ==
+                        ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, sys.GetSnapshotToken(1u).Value() == tokBefore);
+}
+
+void TestW9PixelPerfectSnapPixelsPerUnitAndNoShimmer(TestContext& ctx) {
+    // 1. Pure SnapPositionToPixelGrid helper: exact integer texel grid & fail-closed validation.
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    const Result<Vec2> s16 = SnapPositionToPixelGrid(Vec2(1.03f, -2.04f), 16.0f);
+    NOVA_CHECK(ctx, s16.IsOk() && s16.Value().ApproxEquals(Vec2(1.0f, -2.0625f), 1e-5f));
+    const Result<Vec2> s8 = SnapPositionToPixelGrid(Vec2(10.31f, 20.69f), 8.0f);
+    NOVA_CHECK(ctx, s8.IsOk() && s8.Value().ApproxEquals(Vec2(10.25f, 20.75f), 1e-5f));
+
+    // Fail-closed on invalid pixelsPerUnit or non-finite inputs.
+    NOVA_CHECK(ctx, SnapPositionToPixelGrid(Vec2(1.0f, 2.0f), 0.0f).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, SnapPositionToPixelGrid(Vec2(1.0f, 2.0f), -16.0f).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, SnapPositionToPixelGrid(Vec2(1.0f, 2.0f), kNan).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, SnapPositionToPixelGrid(Vec2(1.0f, 2.0f), kInf).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, SnapPositionToPixelGrid(Vec2(kNan, 2.0f), 16.0f).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, SnapPositionToPixelGrid(Vec2(1.0f, 2.0f), 16.0f, kInf).Code() == ErrorCode::InvalidArgument);
+
+    // 2. Camera2DSystem pixel-art grid snapping with pixelsPerUnit = 16.0f across DPR changes and sub-texel motion.
+    auto sysOwner = MakeUnique<Camera2DSystem>(ctx.heap.Context());
+    NOVA_CHECK(ctx, sysOwner);
+    if (!sysOwner) {
+        return;
+    }
+    Camera2DSystem& sys = *sysOwner;
+
+    ScreenAdapterConfig cfg{};
+    cfg.designWidth = 320.0f;
+    cfg.designHeight = 180.0f;
+    cfg.scaleMode = ScaleMode::Expand;
+    cfg.maxDpr = 3.0f;
+    NOVA_CHECK(ctx, sys.RegisterViewport(1u, cfg).IsOk());
+
+    SurfaceMetrics sm{};
+    sm.logicalWidth = 640u;
+    sm.logicalHeight = 360u;
+    sm.rawDpr = 1.5f;
+    NOVA_CHECK(ctx, sys.CommitSurfaceMetrics(1u, sm).IsOk());
+
+    NOVA_CHECK(ctx, sys.SetPixelSnap(1u, true, 16.0f).IsOk());
+
+    // Sub-texel motion across 50 tiny steps (0.005 < 1/16 = 0.0625): visual center locks cleanly to exact
+    // 1/16 multiples with zero sub-pixel shimmering, while authoritative FixedTick stays exact!
+    for (int i = 0; i < 50; ++i) {
+        Camera2DState st{};
+        st.position = Vec2(10.0f + static_cast<float>(i) * 0.005f, -4.0f + static_cast<float>(i) * 0.003f);
+        st.zoom = 2.0f;
+        st.pixelSnap = true;
+        st.pixelsPerUnit = 16.0f;
+        NOVA_CHECK(ctx, sys.SwitchCamera(1u, st).IsOk());
+
+        const Camera2DSnapshot snap = sys.GetSnapshot(1u).Value();
+        const Vec2 screenCenter = snap.layout.effectiveRect.Center();
+        const Vec2 fixedCenter = sys.ScreenToWorld2D(snap.Token(), screenCenter, CameraSample::FixedTick).Value();
+        const Vec2 visualCenter =
+            sys.ScreenToWorld2D(snap.Token(), screenCenter, CameraSample::InterpolatedVisual).Value();
+
+        // Authoritative FixedTick is NEVER quantized.
+        NOVA_CHECK(ctx, fixedCenter.ApproxEquals(st.position, 1e-4f));
+
+        // Visual center is an exact integer multiple of 1/16 world units!
+        const float tx = visualCenter.x * 16.0f;
+        const float ty = visualCenter.y * 16.0f;
+        NOVA_CHECK(ctx, ApproxFloat(tx, std::floor(tx + 0.5f), 1e-3f));
+        NOVA_CHECK(ctx, ApproxFloat(ty, std::floor(ty + 0.5f), 1e-3f));
+        NOVA_CHECK(ctx, AbsFloat(visualCenter.x - st.position.x) <= (0.5f / 16.0f) + 1e-4f);
+        NOVA_CHECK(ctx, AbsFloat(visualCenter.y - st.position.y) <= (0.5f / 16.0f) + 1e-4f);
+    }
+
+    // Art-grid pixelsPerUnit = 16.0f stays invariant across DPR 1.0 / 1.5 / 2.0!
+    Camera2DState probeState{};
+    probeState.position = Vec2(5.03f, -3.09f); // 5.03*16=80.48 -> 80/16=5.0; -3.09*16=-49.44 -> -49/16=-3.0625
+    probeState.zoom = 1.75f;
+    probeState.pixelSnap = true;
+    probeState.pixelsPerUnit = 16.0f;
+    NOVA_CHECK(ctx, sys.SwitchCamera(1u, probeState).IsOk());
+    const float dprs[3] = {1.0f, 1.5f, 2.0f};
+    for (int d = 0; d < 3; ++d) {
+        SurfaceMetrics dm = sm;
+        dm.rawDpr = dprs[d];
+        NOVA_CHECK(ctx, sys.CommitSurfaceMetrics(1u, dm).IsOk());
+        const Camera2DSnapshot snap = sys.GetSnapshot(1u).Value();
+        const Vec2 visualCenter =
+            sys.ScreenToWorld2D(snap.Token(), snap.layout.effectiveRect.Center(), CameraSample::InterpolatedVisual)
+                .Value();
+        NOVA_CHECK(ctx, visualCenter.ApproxEquals(Vec2(5.0f, -3.0625f), 1e-4f));
+    }
+
+    // Fail-closed rejection of negative / NaN / Inf pixelsPerUnit with atomic rollback.
+    const SnapshotToken tokBefore = sys.GetSnapshotToken(1u).Value();
+    NOVA_CHECK(ctx, sys.SetPixelSnap(1u, true, -1.0f).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, sys.SetPixelSnap(1u, true, kNan).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, sys.SetPixelSnap(1u, true, kInf).Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(ctx, sys.GetSnapshotToken(1u).Value() == tokBefore);
+}
+
 } // namespace
 
 int main() {
@@ -1723,6 +2201,11 @@ int main() {
     RunCase(ctx, "HARDEN FiniteMappingOverflow", TestHardenFiniteMappingOverflow);
     RunCase(ctx, "HARDEN CardinalRotations 0-90-180-270 RoundTrip", TestHardenCardinalRotationsRoundTripConsistency);
     RunCase(ctx, "HARDEN AtomicRollback On InvalidAndSingularUpdates", TestHardenAtomicRollbackOnFailure);
+    RunCase(ctx, "W9 TraumaShake Curves Replay ZeroDt And Reset", TestW9TraumaShakeCurvesReplayZeroDtAndReset);
+    RunCase(ctx, "W9 DeadzoneRect Lookahead Convergence And FailClosed",
+            TestW9DeadzoneRectLookaheadConvergenceAndFailClosed);
+    RunCase(ctx, "W9 WorldBounds Clamping Under Zoom And Shake", TestW9WorldBoundsClampingUnderZoomAndShake);
+    RunCase(ctx, "W9 PixelPerfectSnap PixelsPerUnit And NoShimmer", TestW9PixelPerfectSnapPixelsPerUnitAndNoShimmer);
 
     std::printf("NOVA_CAMERA_2D_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
                 static_cast<unsigned long long>(ctx.cases), static_cast<unsigned long long>(ctx.checks),

@@ -48,25 +48,24 @@ constexpr float kTwoPi = 6.28318530717958647692f;
     return Error{code, StringView(kSystemSource), StringView(message), 0};
 }
 
-// Visual-only pixel snapping in camera-local basis so texels align to physical
-// pixels without mutating authoritative Camera2DState::position.
-[[nodiscard]] Vec2 SnapVisualPositionToPixelGrid(Vec2 position, float rotation, float zoom,
+// Visual-only pixel snapping in camera-local basis so texels align to the pixel
+// grid without mutating authoritative Camera2DState::position.
+[[nodiscard]] Vec2 SnapVisualPositionToPixelGrid(Vec2 position, float rotation, float zoom, float pixelsPerUnit,
                                                  const ScreenLayout& layout) noexcept {
-    const float pixelsPerWorld = layout.scaleFactor * layout.effectiveDpr * zoom;
-    if (!IsFiniteFloat(pixelsPerWorld) || !(pixelsPerWorld > 1e-6f)) {
+    const float gridDensity =
+        (pixelsPerUnit > 0.0f) ? pixelsPerUnit : (layout.scaleFactor * layout.effectiveDpr * zoom);
+    if (!IsFiniteFloat(gridDensity) || !(gridDensity > 1e-6f)) {
         return position;
     }
-    if (AbsFloat(rotation) <= 1e-7f) {
-        return Vec2(std::floor(position.x * pixelsPerWorld + 0.5f) / pixelsPerWorld,
-                    std::floor(position.y * pixelsPerWorld + 0.5f) / pixelsPerWorld);
+    const Result<Vec2> snapped = SnapPositionToPixelGrid(position, gridDensity, rotation);
+    return snapped.IsOk() ? snapped.Value() : position;
+}
+
+[[nodiscard]] inline Vec2 VisibleCanvasSizeForLayout(const ScreenLayout& layout) noexcept {
+    if (layout.scaleMode == ScaleMode::Cover && layout.scaleFactor > 1e-9f) {
+        return layout.effectiveRect.size / layout.scaleFactor;
     }
-    const float c = std::cos(rotation);
-    const float s = std::sin(rotation);
-    const float localX = position.x * c + position.y * s;
-    const float localY = -position.x * s + position.y * c;
-    const float snappedLocalX = std::floor(localX * pixelsPerWorld + 0.5f) / pixelsPerWorld;
-    const float snappedLocalY = std::floor(localY * pixelsPerWorld + 0.5f) / pixelsPerWorld;
-    return Vec2(snappedLocalX * c - snappedLocalY * s, snappedLocalX * s + snappedLocalY * c);
+    return layout.logicalCanvasSize;
 }
 
 [[nodiscard]] Camera2DState InterpolateCameraState(const Camera2DState& prev, const Camera2DState& curr,
@@ -104,18 +103,22 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 
 Result<void> ValidateCamera2DState(const Camera2DState& state) noexcept {
     if (!IsFiniteVec2(state.position) || !IsFiniteFloat(state.rotation) || !IsFiniteFloat(state.zoom) ||
-        !IsFiniteFloat(state.nearZ) || !IsFiniteFloat(state.farZ)) {
+        !IsFiniteFloat(state.nearZ) || !IsFiniteFloat(state.farZ) || !IsFiniteFloat(state.pixelsPerUnit)) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "camera state contains non-finite values"));
     }
     if (!(state.zoom > 0.0f)) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "camera zoom must be strictly positive"));
+    }
+    if (state.pixelsPerUnit < 0.0f) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "camera pixelsPerUnit must be >= 0"));
     }
     if (!(state.farZ > state.nearZ) || !IsFiniteFloat(state.farZ - state.nearZ)) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "camera farZ must be greater than nearZ"));
     }
     if (state.clampToBounds) {
         if (!IsFiniteVec2(state.worldBounds.position) || !IsFiniteVec2(state.worldBounds.size) ||
-            state.worldBounds.size.x < 0.0f || state.worldBounds.size.y < 0.0f) {
+            !IsFiniteVec2(state.worldBounds.End()) || state.worldBounds.size.x < 0.0f ||
+            state.worldBounds.size.y < 0.0f) {
             return Result<void>::Failure(
                 MakeError(ErrorCode::InvalidArgument, "worldBounds must have finite coordinates and non-negative size"));
         }
@@ -123,34 +126,75 @@ Result<void> ValidateCamera2DState(const Camera2DState& state) noexcept {
     return Result<void>::Success();
 }
 
+Result<Vec2> SnapPositionToPixelGrid(Vec2 position, float pixelsPerUnit, float rotationRadians) noexcept {
+    if (!IsFiniteVec2(position) || !IsFiniteFloat(pixelsPerUnit) || !(pixelsPerUnit > 0.0f) ||
+        !IsFiniteFloat(rotationRadians)) {
+        return Result<Vec2>::Failure(
+            MakeError(ErrorCode::InvalidArgument, "pixel snap requires finite inputs and pixelsPerUnit > 0"));
+    }
+    const double ppu = static_cast<double>(pixelsPerUnit);
+    if (AbsFloat(rotationRadians) <= 1e-7f) {
+        const double sx = std::floor(static_cast<double>(position.x) * ppu + 0.5) / ppu;
+        const double sy = std::floor(static_cast<double>(position.y) * ppu + 0.5) / ppu;
+        const Vec2 out(static_cast<float>(sx), static_cast<float>(sy));
+        if (!IsFiniteVec2(out)) {
+            return Result<Vec2>::Failure(MakeError(ErrorCode::Overflow, "pixel snap overflowed finite range"));
+        }
+        return Result<Vec2>::Success(out);
+    }
+    const double c = std::cos(static_cast<double>(rotationRadians));
+    const double s = std::sin(static_cast<double>(rotationRadians));
+    const double px = static_cast<double>(position.x);
+    const double py = static_cast<double>(position.y);
+    const double localX = px * c + py * s;
+    const double localY = -px * s + py * c;
+    const double snappedLocalX = std::floor(localX * ppu + 0.5) / ppu;
+    const double snappedLocalY = std::floor(localY * ppu + 0.5) / ppu;
+    const Vec2 out(static_cast<float>(snappedLocalX * c - snappedLocalY * s),
+                   static_cast<float>(snappedLocalX * s + snappedLocalY * c));
+    if (!IsFiniteVec2(out)) {
+        return Result<Vec2>::Failure(MakeError(ErrorCode::Overflow, "rotated pixel snap overflowed finite range"));
+    }
+    return Result<Vec2>::Success(out);
+}
+
 Vec2 ClampCameraPositionToBounds(Vec2 position, float rotation, float zoom, Vec2 logicalCanvasSize,
                                  const Rect2& worldBounds) noexcept {
     if (!IsFiniteVec2(position) || !IsFiniteFloat(rotation) || !IsFiniteFloat(zoom) ||
         !IsFiniteVec2(logicalCanvasSize) || !IsFiniteVec2(worldBounds.position) || !IsFiniteVec2(worldBounds.size) ||
-        worldBounds.IsEmpty() || !(zoom > 0.0f) || !(logicalCanvasSize.x > 0.0f) || !(logicalCanvasSize.y > 0.0f)) {
+        !IsFiniteVec2(worldBounds.End()) || worldBounds.IsEmpty() || !(zoom > 0.0f) ||
+        !(logicalCanvasSize.x > 0.0f) || !(logicalCanvasSize.y > 0.0f)) {
         return position;
     }
-    const float halfW = (logicalCanvasSize.x * 0.5f) / zoom;
-    const float halfH = (logicalCanvasSize.y * 0.5f) / zoom;
-    const float absCos = AbsFloat(std::cos(rotation));
-    const float absSin = AbsFloat(std::sin(rotation));
-    const float visibleHalfW = halfW * absCos + halfH * absSin;
-    const float visibleHalfH = halfW * absSin + halfH * absCos;
+    const double halfW = (static_cast<double>(logicalCanvasSize.x) * 0.5) / static_cast<double>(zoom);
+    const double halfH = (static_cast<double>(logicalCanvasSize.y) * 0.5) / static_cast<double>(zoom);
+    const double absCos = std::fabs(std::cos(static_cast<double>(rotation)));
+    const double absSin = std::fabs(std::sin(static_cast<double>(rotation)));
+    const double visibleHalfW = halfW * absCos + halfH * absSin;
+    const double visibleHalfH = halfW * absSin + halfH * absCos;
 
-    const float minX = worldBounds.position.x;
-    const float maxX = worldBounds.End().x;
-    const float minY = worldBounds.position.y;
-    const float maxY = worldBounds.End().y;
+    const double minX = static_cast<double>(worldBounds.position.x);
+    const double sizeX = static_cast<double>(worldBounds.size.x);
+    const double maxX = minX + sizeX;
+    const double minY = static_cast<double>(worldBounds.position.y);
+    const double sizeY = static_cast<double>(worldBounds.size.y);
+    const double maxY = minY + sizeY;
 
-    const float clampMinX = minX + visibleHalfW;
-    const float clampMaxX = maxX - visibleHalfW;
-    const float clampMinY = minY + visibleHalfH;
-    const float clampMaxY = maxY - visibleHalfH;
+    const double clampMinX = minX + visibleHalfW;
+    const double clampMaxX = maxX - visibleHalfW;
+    const double clampMinY = minY + visibleHalfH;
+    const double clampMaxY = maxY - visibleHalfH;
 
     // Auto-center when map bounds are smaller than or equal to visible view (zero jitter).
-    const float clampedX = (clampMinX >= clampMaxX) ? ((minX + maxX) * 0.5f) : ClampFloat(position.x, clampMinX, clampMaxX);
-    const float clampedY = (clampMinY >= clampMaxY) ? ((minY + maxY) * 0.5f) : ClampFloat(position.y, clampMinY, clampMaxY);
-    return Vec2(clampedX, clampedY);
+    const double px = static_cast<double>(position.x);
+    const double py = static_cast<double>(position.y);
+    const double clampedX = (clampMinX >= clampMaxX)
+                                ? (minX + sizeX * 0.5)
+                                : (px < clampMinX ? clampMinX : (px > clampMaxX ? clampMaxX : px));
+    const double clampedY = (clampMinY >= clampMaxY)
+                                ? (minY + sizeY * 0.5)
+                                : (py < clampMinY ? clampMinY : (py > clampMaxY ? clampMaxY : py));
+    return Vec2(static_cast<float>(clampedX), static_cast<float>(clampedY));
 }
 
 Result<ViewProj2D> BuildViewProj2D(const ScreenLayout& layout, const Camera2DState& state,
@@ -165,13 +209,21 @@ Result<ViewProj2D> BuildViewProj2D(const ScreenLayout& layout, const Camera2DSta
             MakeError(ErrorCode::InvalidState, "cannot build ViewProj2D for minimized/inactive screen layout"));
     }
 
+    // Cover crops the design canvas. Its visible span, not the entire design size,
+    // maps to the GPU viewport. Both rectangles are centered on canvasCenter.
+    const Vec2 visibleSize = VisibleCanvasSizeForLayout(layout);
+    if (!IsFiniteVec2(visibleSize) || visibleSize.x <= 0.0f || visibleSize.y <= 0.0f) {
+        return MakeError(ErrorCode::SingularMatrix, "invalid visible camera span");
+    }
+
     Vec2 effectivePos = state.position;
     if (state.clampToBounds && !state.worldBounds.IsEmpty()) {
         effectivePos =
-            ClampCameraPositionToBounds(effectivePos, state.rotation, state.zoom, layout.logicalCanvasSize, state.worldBounds);
+            ClampCameraPositionToBounds(effectivePos, state.rotation, state.zoom, visibleSize, state.worldBounds);
     }
     if (applyVisualPixelSnap && state.pixelSnap) {
-        effectivePos = SnapVisualPositionToPixelGrid(effectivePos, state.rotation, state.zoom, layout);
+        effectivePos =
+            SnapVisualPositionToPixelGrid(effectivePos, state.rotation, state.zoom, state.pixelsPerUnit, layout);
     }
 
     const Vec2 canvasCenter(layout.logicalCanvasSize.x * 0.5f, layout.logicalCanvasSize.y * 0.5f);
@@ -189,14 +241,6 @@ Result<ViewProj2D> BuildViewProj2D(const ScreenLayout& layout, const Camera2DSta
             .Compose(Transform2D::Scaling(Vec2(layout.scaleFactor, layout.scaleFactor)));
     const Transform2D worldToScreen2D = canvasToScreen2D.Compose(worldToCanvas2D);
 
-    // Cover crops the design canvas. Its visible span, not the entire design size,
-    // maps to the GPU viewport. Both rectangles are centered on canvasCenter.
-    const Vec2 visibleSize = layout.scaleMode == ScaleMode::Cover
-                                 ? layout.effectiveRect.size / layout.scaleFactor
-                                 : layout.logicalCanvasSize;
-    if (!IsFiniteVec2(visibleSize) || visibleSize.x <= 0.0f || visibleSize.y <= 0.0f) {
-        return MakeError(ErrorCode::SingularMatrix, "invalid visible camera span");
-    }
     const Transform2D canvasToNdc2D(2.0f / visibleSize.x, 0.0f, -layout.logicalCanvasSize.x / visibleSize.x,
                                     0.0f, -2.0f / visibleSize.y, layout.logicalCanvasSize.y / visibleSize.y);
     const Transform2D worldToNdc2D = canvasToNdc2D.Compose(worldToCanvas2D);
@@ -337,30 +381,41 @@ Result<void> Camera2DSystem::PublishSnapshot(ViewportSlot& slot, float visualAlp
     candidate.interpolationAlpha = ClampFloat(visualAlpha, 0.0f, 1.0f);
     candidate.shake = slot.controller.CurrentShake();
 
+    const Vec2 visibleCanvasSize = VisibleCanvasSizeForLayout(candidate.layout);
+
     // Authoritative FixedTick state (clamped to bounds if active, never touched by shake/pixelSnap).
     Camera2DState fixedEffective = slot.currentFixedState;
     if (candidate.layout.active && !candidate.layout.minimized && fixedEffective.clampToBounds &&
         !fixedEffective.worldBounds.IsEmpty()) {
         fixedEffective.position = ClampCameraPositionToBounds(fixedEffective.position, fixedEffective.rotation,
-                                                              fixedEffective.zoom, candidate.layout.logicalCanvasSize,
+                                                              fixedEffective.zoom, visibleCanvasSize,
                                                               fixedEffective.worldBounds);
     }
     candidate.fixedState = fixedEffective;
 
-    // Visual state = interpolated FixedTick + visual-only shake.
+    // Visual state = interpolated FixedTick + visual-only shake, clamped to worldBounds
+    // at the shaken pose & zoom so shake never exposes void outside worldBounds.
     Camera2DState visualBase =
         slot.hasCameraHistory ? InterpolateCameraState(slot.previousFixedState, slot.currentFixedState, candidate.interpolationAlpha)
                               : slot.currentFixedState;
     if (candidate.layout.active && !candidate.layout.minimized && visualBase.clampToBounds &&
         !visualBase.worldBounds.IsEmpty()) {
         visualBase.position = ClampCameraPositionToBounds(visualBase.position, visualBase.rotation, visualBase.zoom,
-                                                          candidate.layout.logicalCanvasSize, visualBase.worldBounds);
+                                                          visibleCanvasSize, visualBase.worldBounds);
     }
     Camera2DState visualShaken = visualBase;
     visualShaken.position = visualBase.position + candidate.shake.offset;
     visualShaken.rotation = visualBase.rotation + candidate.shake.rotationRadians;
-    // Shake offset is applied visually on top of clamped camera; disable re-clamp inside BuildViewProj2D so shake is visible
-    // while keeping pixelSnap active on the visual matrix only.
+    if (!IsFiniteVec2(visualShaken.position) || !IsFiniteFloat(visualShaken.rotation)) {
+        return Result<void>::Failure(MakeError(ErrorCode::SingularMatrix, "visual shaken camera state is non-finite"));
+    }
+    if (candidate.layout.active && !candidate.layout.minimized && visualShaken.clampToBounds &&
+        !visualShaken.worldBounds.IsEmpty()) {
+        visualShaken.position = ClampCameraPositionToBounds(visualShaken.position, visualShaken.rotation,
+                                                            visualShaken.zoom, visibleCanvasSize,
+                                                            visualShaken.worldBounds);
+    }
+    // Bounds clamping is already applied at the final shaken visual pose; keep pixelSnap active on visual matrix only.
     Camera2DState visualForMatrix = visualShaken;
     visualForMatrix.clampToBounds = false;
     candidate.visualState = visualShaken;
@@ -672,6 +727,34 @@ Result<void> Camera2DSystem::ConfigureController(uint16_t viewportId, const Foll
     return Result<void>::Success();
 }
 
+Result<void> Camera2DSystem::SetFollowConfig(uint16_t viewportId, const Follow2DConfig& followConfig) noexcept {
+    ViewportSlot* slot = FindSlot(viewportId);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::NotFound, "viewportId not found"));
+    }
+    return slot->controller.SetFollowConfig(followConfig);
+}
+
+Result<void> Camera2DSystem::SetShakeConfig(uint16_t viewportId, const Shake2DConfig& shakeConfig) noexcept {
+    ViewportSlot* slot = FindSlot(viewportId);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::NotFound, "viewportId not found"));
+    }
+    const Camera2DController prevController = slot->controller;
+    const Result<void> res = slot->controller.SetShakeConfig(shakeConfig);
+    if (res.IsErr()) {
+        return res;
+    }
+    if (slot->adapter.HasCommittedMetrics()) {
+        const Result<void> published = PublishSnapshot(*slot, slot->lastVisualAlpha, true);
+        if (published.IsErr()) {
+            slot->controller = prevController;
+            return published;
+        }
+    }
+    return Result<void>::Success();
+}
+
 Result<void> Camera2DSystem::SetFollowTarget(uint16_t viewportId, Vec2 targetWorldPos, Vec2 targetVelocity) noexcept {
     ViewportSlot* slot = FindSlot(viewportId);
     if (slot == nullptr) {
@@ -713,12 +796,33 @@ Result<void> Camera2DSystem::TeleportCamera(uint16_t viewportId, Vec2 worldPos) 
     return Result<void>::Success();
 }
 
-Result<void> Camera2DSystem::AddShakeImpulse(uint16_t viewportId, float traumaDelta, uint32_t seed) noexcept {
+Result<void> Camera2DSystem::AddTrauma(uint16_t viewportId, float traumaDelta, uint32_t seed) noexcept {
     ViewportSlot* slot = FindSlot(viewportId);
     if (slot == nullptr) {
         return Result<void>::Failure(MakeError(ErrorCode::NotFound, "viewportId not found"));
     }
-    return slot->controller.AddShakeImpulse(traumaDelta, seed);
+    return slot->controller.AddTrauma(traumaDelta, seed);
+}
+
+Result<void> Camera2DSystem::AddShakeImpulse(uint16_t viewportId, float traumaDelta, uint32_t seed) noexcept {
+    return AddTrauma(viewportId, traumaDelta, seed);
+}
+
+Result<void> Camera2DSystem::ResetShake(uint16_t viewportId, uint32_t seed) noexcept {
+    ViewportSlot* slot = FindSlot(viewportId);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::NotFound, "viewportId not found"));
+    }
+    const Camera2DController prevController = slot->controller;
+    slot->controller.ResetShake(seed);
+    if (slot->adapter.HasCommittedMetrics()) {
+        const Result<void> published = PublishSnapshot(*slot, slot->lastVisualAlpha, true);
+        if (published.IsErr()) {
+            slot->controller = prevController;
+            return published;
+        }
+    }
+    return Result<void>::Success();
 }
 
 Result<void> Camera2DSystem::SetReducedMotion(uint16_t viewportId, bool enabled) noexcept {
@@ -734,6 +838,66 @@ Result<void> Camera2DSystem::SetReducedMotion(uint16_t viewportId, bool enabled)
             slot->controller = prevController;
             return published;
         }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> Camera2DSystem::SetWorldBounds(uint16_t viewportId, const Rect2& worldBounds, bool enabled) noexcept {
+    ViewportSlot* slot = FindSlot(viewportId);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::NotFound, "viewportId not found"));
+    }
+    Camera2DState candidate = slot->currentFixedState;
+    candidate.clampToBounds = enabled;
+    candidate.worldBounds = worldBounds;
+    const Result<void> valid = ValidateCamera2DState(candidate);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    const Camera2DState prevFixed = slot->previousFixedState;
+    const Camera2DState currFixed = slot->currentFixedState;
+    slot->currentFixedState.clampToBounds = enabled;
+    slot->currentFixedState.worldBounds = worldBounds;
+    slot->previousFixedState.clampToBounds = enabled;
+    slot->previousFixedState.worldBounds = worldBounds;
+    if (!slot->adapter.HasCommittedMetrics()) {
+        return Result<void>::Success();
+    }
+    const Result<void> published = PublishSnapshot(*slot, slot->lastVisualAlpha, true);
+    if (published.IsErr()) {
+        slot->previousFixedState = prevFixed;
+        slot->currentFixedState = currFixed;
+        return published;
+    }
+    return Result<void>::Success();
+}
+
+Result<void> Camera2DSystem::SetPixelSnap(uint16_t viewportId, bool enabled, float pixelsPerUnit) noexcept {
+    ViewportSlot* slot = FindSlot(viewportId);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::NotFound, "viewportId not found"));
+    }
+    Camera2DState candidate = slot->currentFixedState;
+    candidate.pixelSnap = enabled;
+    candidate.pixelsPerUnit = pixelsPerUnit;
+    const Result<void> valid = ValidateCamera2DState(candidate);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    const Camera2DState prevFixed = slot->previousFixedState;
+    const Camera2DState currFixed = slot->currentFixedState;
+    slot->currentFixedState.pixelSnap = enabled;
+    slot->currentFixedState.pixelsPerUnit = pixelsPerUnit;
+    slot->previousFixedState.pixelSnap = enabled;
+    slot->previousFixedState.pixelsPerUnit = pixelsPerUnit;
+    if (!slot->adapter.HasCommittedMetrics()) {
+        return Result<void>::Success();
+    }
+    const Result<void> published = PublishSnapshot(*slot, slot->lastVisualAlpha, true);
+    if (published.IsErr()) {
+        slot->previousFixedState = prevFixed;
+        slot->currentFixedState = currFixed;
+        return published;
     }
     return Result<void>::Success();
 }
