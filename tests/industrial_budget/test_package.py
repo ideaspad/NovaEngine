@@ -79,3 +79,92 @@ class PackageBudgetTests(unittest.TestCase):
             del missing[key]
             with self.subTest(missing=key), self.assertRaises(ValueError):
                 analyze(self.data | {"files": [self.core, self.lazy, missing]})
+
+    def test_rejects_non_dict_unexpected_keys_and_invalid_sha256(self):
+        for bad in (None, [], "files", 0, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad)
+        for extra in ({"extra": 1}, {"mock": True}, {"passed": True}):
+            with self.subTest(top_extra=extra), self.assertRaises(ValueError):
+                analyze(self.data | extra)
+        for extra in ({"extra": 1}, {"leak_bytes": 1}, {"mock": False}):
+            with self.subTest(file_extra=extra), self.assertRaises(ValueError):
+                analyze({"required_wasm": ["core.wasm"], "files": [self.core | extra]})
+
+        good_sha = "0123456789abcdef" * 4
+        report = analyze({"required_wasm": ["core.wasm"], "files": [self.core | {"sha256": good_sha}]})
+        self.assertIs(report["passed"], True)
+        for bad_sha in ("", "a" * 63, "a" * 65, "A" * 64, "g" * 64, 123, None, True, "a" * 63 + "\x00"):
+            with self.subTest(bad_sha=bad_sha), self.assertRaises(ValueError):
+                analyze({"required_wasm": ["core.wasm"], "files": [self.core | {"sha256": bad_sha}]})
+
+    def test_rejects_u64_overflow_single_and_cumulative(self):
+        u64_max = (1 << 64) - 1
+        boundary = analyze({
+            "required_wasm": ["core.wasm"],
+            "files": [
+                {"name": "core.wasm", "br_bytes": 1_200_000, "first_screen": True},
+                {"name": "host.js", "br_bytes": u64_max - 1_200_000, "first_screen": False},
+            ],
+        })
+        self.assertEqual(boundary["total_bytes"], u64_max)
+        self.assertIs(boundary["passed"], True)
+
+        with self.assertRaises(ValueError):
+            analyze({"required_wasm": ["core.wasm"],
+                     "files": [{"name": "core.wasm", "br_bytes": 1 << 64, "first_screen": True}]})
+        with self.assertRaises(ValueError):
+            analyze({
+                "required_wasm": ["core.wasm"],
+                "files": [
+                    {"name": "core.wasm", "br_bytes": 1 << 63, "first_screen": True},
+                    {"name": "host.js", "br_bytes": 1 << 63, "first_screen": False},
+                ],
+            })
+
+    def test_rejects_unsafe_paths_and_case_collisions(self):
+        unsafe_wasm = (
+            "../core.wasm",
+            "levels/../logic.wasm",
+            "./core.wasm",
+            "levels/./logic.wasm",
+            "/core.wasm",
+            "C:/core.wasm",
+            "C:core.wasm",
+            "levels\\logic.wasm",
+            "levels//logic.wasm",
+            " core.wasm",
+            "core.wasm ",
+            "core.wasm\x00",
+            "core.wasm\n",
+            "//server/share/core.wasm",
+        )
+        for bad_name in unsafe_wasm:
+            with self.subTest(unsafe_wasm=bad_name), self.assertRaises(ValueError):
+                analyze({
+                    "required_wasm": [bad_name],
+                    "files": [{"name": bad_name, "br_bytes": 100, "first_screen": True}],
+                })
+        for bad_asset in ("../host.js", "assets/", "assets\\host.js", "assets/ host.js", "/host.js"):
+            with self.subTest(unsafe_asset=bad_asset), self.assertRaises(ValueError):
+                analyze({
+                    "required_wasm": ["core.wasm"],
+                    "files": [self.core, {"name": bad_asset, "br_bytes": 100, "first_screen": False}],
+                })
+        with self.assertRaises(ValueError):
+            analyze({
+                "required_wasm": ["core.wasm"],
+                "files": [
+                    self.core,
+                    {"name": "host.js", "br_bytes": 100, "first_screen": True},
+                    {"name": "HOST.JS", "br_bytes": 100, "first_screen": False},
+                ],
+            })
+        with self.assertRaises(ValueError):
+            analyze({
+                "required_wasm": ["core.wasm", "CORE.WASM"],
+                "files": [
+                    {"name": "core.wasm", "br_bytes": 100, "first_screen": True},
+                    {"name": "CORE.WASM", "br_bytes": 100, "first_screen": False},
+                ],
+            })

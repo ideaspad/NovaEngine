@@ -65,3 +65,30 @@ class DomainTests(unittest.TestCase):
         for second in (0.5, 1):
             with self.subTest(second=second), self.assertRaises(ValueError):
                 analyze({"samples": [sample(1, 10), sample(second, 20)]})
+
+    def test_rejects_non_dict_and_unexpected_schema_keys(self):
+        for bad in (None, [], "samples", 42, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad)
+        for extra in ({"extra": 1}, {"mock": True}, {"passed": True}):
+            with self.subTest(top_extra=extra), self.assertRaises(ValueError):
+                analyze({"samples": [sample(0, 10)]} | extra)
+        for extra in ({"leak_bytes": 1}, {"extra": 0}, {"unattributed_bytes": 0}):
+            with self.subTest(sample_extra=extra), self.assertRaises(ValueError):
+                analyze({"samples": [sample(0, 10) | extra]})
+
+    def test_rejects_u64_overflow_and_negative_zero_timestamps(self):
+        u64_max = (1 << 64) - 1
+        result = analyze({"samples": [sample(0.0, u64_max, cpu=u64_max)]})
+        self.assertIs(result["passed"], True)
+        self.assertEqual(result["peak_bytes"], u64_max)
+        self.assertEqual(result["unattributed_bytes"], 0)
+
+        overflow = 1 << 64
+        row = sample(0, 10)
+        for field in ("total_bytes", "cpu_bytes", "gpu_bytes", "third_party_bytes", "staging_bytes"):
+            with self.subTest(overflow_field=field), self.assertRaises(ValueError):
+                analyze({"samples": [row | {field: overflow}]})
+        for bad_t in (-0.0, overflow, float(1 << 64), 1e308, float("-inf")):
+            with self.subTest(bad_t=bad_t), self.assertRaises(ValueError):
+                analyze({"samples": [sample(bad_t, 10)]})

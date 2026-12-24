@@ -96,3 +96,46 @@ class ResidentTests(unittest.TestCase):
                 data["samples"][0]["t_ms"] = start
                 data["samples"][1]["t_ms"] = 30_100
                 analyze(data)
+
+    def test_rejects_non_dict_and_unexpected_schema_keys(self):
+        for bad in (None, [], "trace", 0, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad)
+        for extra in ({"extra": 1}, {"mock": True}, {"passed": True}):
+            with self.subTest(top_extra=extra), self.assertRaises(ValueError):
+                analyze(trace() | extra)
+        for extra in ({"leak_bytes": 1}, {"extra": 0}):
+            with self.subTest(sample_extra=extra), self.assertRaises(ValueError):
+                data = trace()
+                data["samples"][0] = data["samples"][0] | extra
+                analyze(data)
+
+    def test_rejects_u64_overflow_and_negative_zero_timestamps(self):
+        u64_max = (1 << 64) - 1
+        decimal_ok = analyze({
+            "baseline_bytes": u64_max,
+            "samples": [
+                sample(2768.02, "empty", u64_max),
+                sample(32768.02, "empty", u64_max),
+                sample(33000.0, "game", u64_max),
+            ],
+        })
+        self.assertIs(decimal_ok["passed"], True)
+        self.assertEqual(decimal_ok["empty_peak_bytes"], 0)
+        self.assertEqual(decimal_ok["game_peak_bytes"], 0)
+
+        overflow = 1 << 64
+        with self.assertRaises(ValueError):
+            analyze(trace() | {"baseline_bytes": overflow})
+        data = trace()
+        data["samples"][1]["resident_bytes"] = overflow
+        with self.assertRaises(ValueError):
+            analyze(data)
+        for bad_t in (-0.0, overflow, 10**5000, float(1 << 64), 1e308):
+            with self.subTest(bad_t=bad_t), self.assertRaises(ValueError):
+                bad_trace = trace()
+                if bad_t == -0.0:
+                    bad_trace["samples"][0]["t_ms"] = bad_t
+                else:
+                    bad_trace["samples"][-1]["t_ms"] = bad_t
+                analyze(bad_trace)
