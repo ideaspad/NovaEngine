@@ -1,6 +1,8 @@
 #ifndef NOVA_SUST03_PLUGINS_H
 #define NOVA_SUST03_PLUGINS_H
 
+#include <stdint.h>
+
 #include "nova_extension_reload.h"
 
 #ifdef __cplusplus
@@ -8,7 +10,13 @@ extern "C" {
 #endif
 
 #if defined(NOVA_SUST03_BUILD_DLL)
+#if defined(_WIN32)
+#define NOVA_SUST03_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
 #define NOVA_SUST03_EXPORT __attribute__((visibility("default")))
+#else
+#define NOVA_SUST03_EXPORT
+#endif
 #else
 #define NOVA_SUST03_EXPORT
 #endif
@@ -16,6 +24,15 @@ extern "C" {
 #define NOVA_SUST03_ENTRY_SYMBOL "nova_sust03_plugin_entry"
 #define NOVA_SUST03_DYN_LANG_NAME "sust03-dyn"
 #define NOVA_SUST03_REC06_LANG_NAME "sust03-rec06-a"
+
+typedef char nova_sust03_dyn_lang_len_check[(sizeof(NOVA_SUST03_DYN_LANG_NAME) > 1u &&
+                                             sizeof(NOVA_SUST03_DYN_LANG_NAME) - 1u <= NOVA_EXT_MAX_LANGUAGE_NAME)
+                                                ? 1
+                                                : -1];
+typedef char nova_sust03_rec06_lang_len_check[(sizeof(NOVA_SUST03_REC06_LANG_NAME) > 1u &&
+                                               sizeof(NOVA_SUST03_REC06_LANG_NAME) - 1u <= NOVA_EXT_MAX_LANGUAGE_NAME)
+                                                  ? 1
+                                                  : -1];
 
 /* Static C99 plugin entry points used on Emscripten WASM. */
 typedef struct NovaSust03Audit {
@@ -35,6 +52,10 @@ int32_t nova_sust03_bad_major_entry(const NovaExtensionInitInfo* init_info);
 int32_t nova_sust03_short_struct_entry(const NovaExtensionInitInfo* init_info);
 int32_t nova_sust03_partial_fail_entry(const NovaExtensionInitInfo* init_info);
 int32_t nova_sust03_rec06_ok_entry(const NovaExtensionInitInfo* init_info);
+
+#if defined(NOVA_SUST03_BUILD_DLL)
+NOVA_SUST03_EXPORT int32_t nova_sust03_plugin_entry(const NovaExtensionInitInfo* init_info);
+#endif
 
 #ifdef __cplusplus
 }

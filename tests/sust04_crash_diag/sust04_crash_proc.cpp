@@ -13,12 +13,23 @@ using namespace nova;
 using namespace nova::diag;
 using namespace nova::sust04;
 
+constexpr size_t kPathCapacity = 512u;
+constexpr size_t kTmpPathCapacity = 600u;
+constexpr size_t kLedgerCapacity = 8192u;
+constexpr size_t kSummaryCapacity = 2048u;
+
 bool AtomicReplaceFile(const char* tmpPath, const char* dstPath) noexcept {
+    if (tmpPath == nullptr || tmpPath[0] == '\0' || dstPath == nullptr || dstPath[0] == '\0') {
+        return false;
+    }
     return rename(tmpPath, dstPath) == 0;
 }
 
 bool AtomicWriteBytes(const char* dstPath, const void* data, size_t size) noexcept {
-    char tmpPath[600]{};
+    if (dstPath == nullptr || dstPath[0] == '\0' || (size > 0u && data == nullptr)) {
+        return false;
+    }
+    char tmpPath[kTmpPathCapacity]{};
     const int n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", dstPath);
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(tmpPath)) {
         return false;
@@ -34,7 +45,11 @@ bool AtomicWriteBytes(const char* dstPath, const void* data, size_t size) noexce
         (void)remove(tmpPath);
         return false;
     }
-    return AtomicReplaceFile(tmpPath, dstPath);
+    if (!AtomicReplaceFile(tmpPath, dstPath)) {
+        (void)remove(tmpPath);
+        return false;
+    }
+    return true;
 }
 
 enum class ReadFileStatus : uint8_t {
@@ -45,6 +60,9 @@ enum class ReadFileStatus : uint8_t {
 
 ReadFileStatus ReadAllBytesBounded(const char* path, uint8_t* outBuf, size_t maxCap, size_t& outSize) noexcept {
     outSize = 0u;
+    if (path == nullptr || path[0] == '\0' || outBuf == nullptr || maxCap == 0u) {
+        return ReadFileStatus::ReadError;
+    }
     FILE* f = fopen(path, "rb");
     if (f == nullptr) {
         return ReadFileStatus::NotFound;
@@ -62,30 +80,90 @@ ReadFileStatus ReadAllBytesBounded(const char* path, uint8_t* outBuf, size_t max
 }
 
 bool FormatPath(char* out, size_t cap, const char* dir, const char* fileName) noexcept {
+    if (out == nullptr || cap == 0u || dir == nullptr || dir[0] == '\0' || fileName == nullptr || fileName[0] == '\0') {
+        return false;
+    }
     const int n = snprintf(out, cap, "%s/%s", dir, fileName);
     return n > 0 && static_cast<size_t>(n) < cap;
 }
 
+void ArchiveOrRemoveFile(const char* srcPath, const char* stateDir, const char* archiveName) noexcept {
+    if (srcPath == nullptr || srcPath[0] == '\0') {
+        return;
+    }
+    char arcPath[kPathCapacity]{};
+    if (FormatPath(arcPath, sizeof(arcPath), stateDir, archiveName) && AtomicReplaceFile(srcPath, arcPath)) {
+        return;
+    }
+    (void)remove(srcPath);
+}
+
+bool HasLineBreaks(const char* text, size_t len) noexcept {
+    for (size_t i = 0u; i < len; ++i) {
+        if (text[i] == '\n' || text[i] == '\r') {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool LedgerContainsKey(const char* ledgerPath, const char* keyLine) noexcept {
-    uint8_t buf[8192]{};
+    if (ledgerPath == nullptr || keyLine == nullptr || keyLine[0] == '\0') {
+        return false;
+    }
+    const size_t keyLen = strlen(keyLine);
+    if (HasLineBreaks(keyLine, keyLen)) {
+        return false;
+    }
+    uint8_t buf[kLedgerCapacity]{};
     size_t len = 0u;
     if (ReadAllBytesBounded(ledgerPath, buf, sizeof(buf) - 1u, len) != ReadFileStatus::Ok) {
         return false;
     }
     buf[len] = '\0';
-    return ContainsSubstring(StringView(reinterpret_cast<const char*>(buf), len), keyLine);
+    const char* data = reinterpret_cast<const char*>(buf);
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t end = pos;
+        while (end < len && data[end] != '\n') {
+            ++end;
+        }
+        size_t lineLen = end - pos;
+        if (lineLen > 0u && data[pos + lineLen - 1u] == '\r') {
+            --lineLen;
+        }
+        if (lineLen == keyLen && memcmp(data + pos, keyLine, keyLen) == 0) {
+            return true;
+        }
+        pos = (end < len) ? (end + 1u) : len;
+    }
+    return false;
 }
 
 bool AppendLedgerKeyAtomic(const char* ledgerPath, const char* keyLine) noexcept {
-    uint8_t existing[8192]{};
+    if (ledgerPath == nullptr || keyLine == nullptr || keyLine[0] == '\0') {
+        return false;
+    }
+    const size_t keyLen = strlen(keyLine);
+    if (HasLineBreaks(keyLine, keyLen)) {
+        return false;
+    }
+    uint8_t existing[kLedgerCapacity]{};
     size_t existingLen = 0u;
     const ReadFileStatus st = ReadAllBytesBounded(ledgerPath, existing, sizeof(existing) - 256u, existingLen);
     if (st == ReadFileStatus::ReadError) {
         return false;
     }
-    const size_t keyLen = strlen(keyLine);
-    if (existingLen + keyLen + 2u >= sizeof(existing)) {
+    const size_t needSep = (existingLen > 0u && existing[existingLen - 1u] != '\n') ? 1u : 0u;
+    if (existingLen >= sizeof(existing)) {
         return false;
+    }
+    const size_t remaining = sizeof(existing) - existingLen;
+    if (remaining <= needSep + 1u || keyLen >= remaining - needSep - 1u) {
+        return false;
+    }
+    if (needSep != 0u) {
+        existing[existingLen++] = '\n';
     }
     memcpy(existing + existingLen, keyLine, keyLen);
     existingLen += keyLen;
@@ -103,13 +181,36 @@ bool ParseU64(const char* str, uint64_t& out) noexcept {
     if (str == nullptr || str[0] == '\0') {
         return false;
     }
-    char* end = nullptr;
-    const unsigned long long v = strtoull(str, &end, 10);
-    if (end == str || *end != '\0') {
-        return false;
+    uint64_t acc = 0u;
+    for (const char* p = str; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(*p - '0');
+        if (acc > (UINT64_MAX - digit) / 10u) {
+            return false;
+        }
+        acc = acc * 10u + digit;
     }
-    out = static_cast<uint64_t>(v);
+    out = acc;
     return true;
+}
+
+void CopyBoundedCString(char* dst, size_t dstCap, const char* src, size_t srcCap) noexcept {
+    if (dst == nullptr || dstCap == 0u) {
+        return;
+    }
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    const size_t maxCopy = (dstCap - 1u < srcCap) ? (dstCap - 1u) : srcCap;
+    size_t len = 0u;
+    while (len < maxCopy && src[len] != '\0') {
+        dst[len] = src[len];
+        ++len;
+    }
+    dst[len] = '\0';
 }
 
 } // namespace
@@ -122,26 +223,41 @@ int main(int argc, char** argv) {
     uint64_t worldKey = 100u;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--state-dir") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for --state-dir\n");
+                return 2;
+            }
             stateDir = argv[++i];
-        } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--mode") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for --mode\n");
+                return 2;
+            }
             mode = argv[++i];
-        } else if (strcmp(argv[i], "--build-id") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--build-id") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for --build-id\n");
+                return 2;
+            }
             buildId = argv[++i];
-        } else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc) {
-            if (!ParseU64(argv[++i], sessionId)) {
+        } else if (strcmp(argv[i], "--session-id") == 0) {
+            if (i + 1 >= argc || !ParseU64(argv[++i], sessionId)) {
                 fprintf(stderr, "invalid --session-id\n");
                 return 2;
             }
-        } else if (strcmp(argv[i], "--world-key") == 0 && i + 1 < argc) {
-            if (!ParseU64(argv[++i], worldKey)) {
+        } else if (strcmp(argv[i], "--world-key") == 0) {
+            if (i + 1 >= argc || !ParseU64(argv[++i], worldKey)) {
                 fprintf(stderr, "invalid --world-key\n");
                 return 2;
             }
+        } else {
+            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            return 2;
         }
     }
 
-    if (stateDir == nullptr || mode == nullptr) {
+    if (stateDir == nullptr || stateDir[0] == '\0' || mode == nullptr || mode[0] == '\0') {
         fprintf(stderr, "usage: nova_sust04_crash_proc --state-dir <dir> --mode <crash_confirmed|crash_unclean|restart_clean> [--session-id N] [--build-id S]\n");
         return 2;
     }
@@ -150,9 +266,9 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    char markerPath[512]{};
-    char summaryPath[512]{};
-    char ledgerPath[512]{};
+    char markerPath[kPathCapacity]{};
+    char summaryPath[kPathCapacity]{};
+    char ledgerPath[kPathCapacity]{};
     if (!FormatPath(markerPath, sizeof(markerPath), stateDir, "crash_marker.bin") ||
         !FormatPath(summaryPath, sizeof(summaryPath), stateDir, "failure_summary.txt") ||
         !FormatPath(ledgerPath, sizeof(ledgerPath), stateDir, "reported_ledger.txt")) {
@@ -170,6 +286,10 @@ int main(int argc, char** argv) {
 
     const MemoryDomainId domRoot = accounting.CreateDomain("Root");
     const MemoryDomainId domScene = accounting.CreateDomain("Scene", domRoot);
+    if (domRoot == kInvalidMemoryDomain || domScene == kInvalidMemoryDomain) {
+        fprintf(stderr, "failed to create memory accounting domains\n");
+        return 3;
+    }
 
     if (strcmp(mode, "crash_confirmed") == 0 || strcmp(mode, "crash_unclean") == 0) {
         const bool isConfirmed = (strcmp(mode, "crash_confirmed") == 0);
@@ -184,7 +304,10 @@ int main(int argc, char** argv) {
         }
 
         // Simulate active frames with correlated MemoryAccounting & StructuredLogger.
-        (void)accounting.OnAllocate(domScene, 65536u, 65536u);
+        if (!accounting.OnAllocate(domScene, 65536u, 65536u)) {
+            fprintf(stderr, "failed to record scene allocation\n");
+            return 3;
+        }
         for (uint64_t f = 1u; f <= 12u; ++f) {
             (void)logger.Log(LogLevel::Info, "Sim", ErrorCode::Ok, "loc.sim.step", "frame step ok",
                              Span<const LogField>{}, f * 16u, f, f * 20u);
@@ -217,13 +340,18 @@ int main(int argc, char** argv) {
             }
 
             const StringView redactedSummary = failureCapture.SerializedSummary();
+            if (redactedSummary.Data() == nullptr || redactedSummary.Size() == 0u ||
+                redactedSummary.Size() >= kSummaryCapacity) {
+                fprintf(stderr, "invalid or oversized failure summary\n");
+                return 6;
+            }
             if (!VerifyZeroSecretsPresent(redactedSummary)) {
                 fprintf(stderr, "redaction violation before crash persistence\n");
                 return 5;
             }
 
             // Persist redacted failure summary alongside session_id correlation header.
-            char persistedSummary[2048]{};
+            char persistedSummary[kSummaryCapacity]{};
             const int sLen = snprintf(persistedSummary, sizeof(persistedSummary), "session_id=%llu\n%.*s",
                                       static_cast<unsigned long long>(sessionId),
                                       static_cast<int>(redactedSummary.Size()), redactedSummary.Data());
@@ -293,19 +421,29 @@ int main(int argc, char** argv) {
                     CrashMarkerStateMachine::ClassifyResidualMarker(prev, PlatformExitEvidence{});
             outcomeName = CrashMarkerOutcomeName(outcome);
             // Quarantine corrupted marker file so subsequent restarts never re-hit or re-report it.
-            char quarantinePath[512]{};
             char qName[64]{};
-            snprintf(qName, sizeof(qName), "archive_corrupt_%llu.bin", static_cast<unsigned long long>(sessionId));
-            if (FormatPath(quarantinePath, sizeof(quarantinePath), stateDir, qName)) {
-                (void)AtomicReplaceFile(markerPath, quarantinePath);
+            const int qn = snprintf(qName, sizeof(qName), "archive_corrupt_%llu.bin",
+                                    static_cast<unsigned long long>(sessionId));
+            if (qn > 0 && static_cast<size_t>(qn) < sizeof(qName)) {
+                ArchiveOrRemoveFile(markerPath, stateDir, qName);
             } else {
                 (void)remove(markerPath);
             }
             char ledgerKey[160]{};
-            snprintf(ledgerKey, sizeof(ledgerKey), "corrupt|%s|%llu", buildId,
-                     static_cast<unsigned long long>(sessionId));
-            if (!LedgerContainsKey(ledgerPath, ledgerKey)) {
-                (void)AppendLedgerKeyAtomic(ledgerPath, ledgerKey);
+            const int kn = snprintf(ledgerKey, sizeof(ledgerKey), "corrupt|%s|%llu", buildId,
+                                    static_cast<unsigned long long>(sessionId));
+            if (kn <= 0 || static_cast<size_t>(kn) >= sizeof(ledgerKey)) {
+                fprintf(stderr, "corrupt ledger key overflow\n");
+                return 8;
+            }
+            if (LedgerContainsKey(ledgerPath, ledgerKey)) {
+                duplicateSuppressed = 1u;
+                reportedCount = 0u;
+            } else {
+                if (!AppendLedgerKeyAtomic(ledgerPath, ledgerKey)) {
+                    fprintf(stderr, "failed to update reported_ledger.txt for corrupt marker\n");
+                    return 8;
+                }
                 reportedCount = 1u;
             }
         } else {
@@ -314,35 +452,45 @@ int main(int argc, char** argv) {
             outcomeName = CrashMarkerOutcomeName(outcome);
             prevSessionId = prev.sessionId;
             if (prev.buildId[0] != '\0') {
-                strncpy(prevBuildId, prev.buildId, sizeof(prevBuildId) - 1u);
-                prevBuildId[sizeof(prevBuildId) - 1u] = '\0';
+                CopyBoundedCString(prevBuildId, sizeof(prevBuildId), prev.buildId, sizeof(prev.buildId));
             }
             prevFirstError = static_cast<uint32_t>(prev.firstErrorCode);
             prevLastTick = prev.lastTick;
 
             if (outcome != CrashMarkerOutcome::CleanSession) {
-                // Check persisted failure summary if present and verify zero secret leakage + sessionId match.
-                uint8_t sumBuf[2048]{};
+                // Check persisted failure summary if present and verify zero secret leakage + exact sessionId header.
+                uint8_t sumBuf[kSummaryCapacity]{};
                 size_t sumLen = 0u;
-                if (ReadAllBytesBounded(summaryPath, sumBuf, sizeof(sumBuf) - 1u, sumLen) == ReadFileStatus::Ok) {
+                const ReadFileStatus sumRead = ReadAllBytesBounded(summaryPath, sumBuf, sizeof(sumBuf) - 1u, sumLen);
+                if (sumRead == ReadFileStatus::Ok) {
                     sumBuf[sumLen] = '\0';
                     const StringView sumView(reinterpret_cast<const char*>(sumBuf), sumLen);
-                    char expectedSid[64]{};
-                    snprintf(expectedSid, sizeof(expectedSid), "session_id=%llu",
-                             static_cast<unsigned long long>(prev.sessionId));
-                    if (ContainsSubstring(sumView, expectedSid)) {
+                    char expectedSidLine[64]{};
+                    const int sidLen = snprintf(expectedSidLine, sizeof(expectedSidLine), "session_id=%llu\n",
+                                                static_cast<unsigned long long>(prev.sessionId));
+                    if (sidLen > 0 && static_cast<size_t>(sidLen) < sizeof(expectedSidLine) &&
+                        sumView.StartsWith(StringView(expectedSidLine, static_cast<size_t>(sidLen)))) {
                         summaryCorrelated = 1u;
                     }
                     if (!VerifyZeroSecretsPresent(sumView)) {
                         summarySecretsClean = 0u;
                     }
                     // Archive consumed failure summary.
-                    char arcSumPath[512]{};
                     char arcSumName[64]{};
-                    snprintf(arcSumName, sizeof(arcSumName), "archive_failure_%llu.txt",
-                             static_cast<unsigned long long>(prev.sessionId));
-                    if (FormatPath(arcSumPath, sizeof(arcSumPath), stateDir, arcSumName)) {
-                        (void)AtomicReplaceFile(summaryPath, arcSumPath);
+                    const int asn = snprintf(arcSumName, sizeof(arcSumName), "archive_failure_%llu.txt",
+                                             static_cast<unsigned long long>(prev.sessionId));
+                    if (asn > 0 && static_cast<size_t>(asn) < sizeof(arcSumName)) {
+                        ArchiveOrRemoveFile(summaryPath, stateDir, arcSumName);
+                    } else {
+                        (void)remove(summaryPath);
+                    }
+                } else if (sumRead == ReadFileStatus::ReadError) {
+                    summarySecretsClean = 0u;
+                    char arcBadSumName[64]{};
+                    const int abn = snprintf(arcBadSumName, sizeof(arcBadSumName), "archive_corrupt_failure_%llu.txt",
+                                             static_cast<unsigned long long>(prev.sessionId));
+                    if (abn > 0 && static_cast<size_t>(abn) < sizeof(arcBadSumName)) {
+                        ArchiveOrRemoveFile(summaryPath, stateDir, arcBadSumName);
                     } else {
                         (void)remove(summaryPath);
                     }
@@ -350,8 +498,12 @@ int main(int argc, char** argv) {
 
                 // Deduplicate against atomic reported ledger BEFORE emitting report.
                 char ledgerKey[192]{};
-                snprintf(ledgerKey, sizeof(ledgerKey), "%s|%llu|%s|%u", prevBuildId,
-                         static_cast<unsigned long long>(prevSessionId), outcomeName, prevFirstError);
+                const int lkn = snprintf(ledgerKey, sizeof(ledgerKey), "%s|%llu|%s|%u", prevBuildId,
+                                         static_cast<unsigned long long>(prevSessionId), outcomeName, prevFirstError);
+                if (lkn <= 0 || static_cast<size_t>(lkn) >= sizeof(ledgerKey)) {
+                    fprintf(stderr, "ledger key overflow\n");
+                    return 8;
+                }
                 if (LedgerContainsKey(ledgerPath, ledgerKey)) {
                     duplicateSuppressed = 1u;
                     reportedCount = 0u;
@@ -364,12 +516,11 @@ int main(int argc, char** argv) {
                 }
 
                 // Atomically archive residual marker so Process 3 sees only Process 2's clean marker.
-                char arcPath[512]{};
                 char arcName[64]{};
-                snprintf(arcName, sizeof(arcName), "archive_marker_%llu.bin",
-                         static_cast<unsigned long long>(prev.sessionId));
-                if (FormatPath(arcPath, sizeof(arcPath), stateDir, arcName)) {
-                    (void)AtomicReplaceFile(markerPath, arcPath);
+                const int an = snprintf(arcName, sizeof(arcName), "archive_marker_%llu.bin",
+                                        static_cast<unsigned long long>(prev.sessionId));
+                if (an > 0 && static_cast<size_t>(an) < sizeof(arcName)) {
+                    ArchiveOrRemoveFile(markerPath, stateDir, arcName);
                 } else {
                     (void)remove(markerPath);
                 }
@@ -388,21 +539,26 @@ int main(int argc, char** argv) {
         return 9;
     }
 
-    (void)accounting.OnAllocate(domScene, 32768u, 32768u);
-    (void)accounting.OnFree(domScene, 32768u, 32768u, false);
+    const bool allocOk = accounting.OnAllocate(domScene, 32768u, 32768u);
+    const bool freeOk = allocOk && accounting.OnFree(domScene, 32768u, 32768u, false);
+    const MemoryGlobalStats endAcc = accounting.Global();
+    const bool memClean = allocOk && freeOk && endAcc.activeBytes == 0u && endAcc.reservedBytes == 0u &&
+                          endAcc.pendingFreeBytes == 0u;
 
     CrashMarkerStateMachine::EndSessionCleanly(curMarker, 300u);
-    if (!PersistMarker(markerPath, curMarker)) {
+    if (!CrashMarkerStateMachine::VerifyIntegrity(curMarker) || !PersistMarker(markerPath, curMarker)) {
         fprintf(stderr, "failed to persist clean shutdown marker\n");
         return 10;
     }
 
+    const bool ok = (summarySecretsClean == 1u) && memClean;
     printf("SUST04_CRASH_PROC mode=restart_clean session_id=%llu build_id=%s outcome=%s integrity=%s "
            "prev_session_id=%llu prev_build_id=%s prev_first_error=%u prev_last_tick=%llu "
            "reported_count=%u corrupted=%u dup_suppressed=%u summary_correlated=%u summary_secrets_clean=%u ok=%d\n",
            static_cast<unsigned long long>(sessionId), buildId, outcomeName, integrityName,
            static_cast<unsigned long long>(prevSessionId), prevBuildId, prevFirstError,
            static_cast<unsigned long long>(prevLastTick), reportedCount, corruptedMarker, duplicateSuppressed,
-           summaryCorrelated, summarySecretsClean, summarySecretsClean == 1u ? 1 : 0);
-    return summarySecretsClean == 1u ? 0 : 1;
+           summaryCorrelated, summarySecretsClean, ok ? 1 : 0);
+    fflush(stdout);
+    return ok ? 0 : 1;
 }
