@@ -23,6 +23,16 @@ bool AddCheckedU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     return true;
 }
 
+uint64_t AddSaturatingU64(uint64_t a, uint64_t b) noexcept {
+    const uint64_t maxVal = std::numeric_limits<uint64_t>::max();
+    return (b > maxVal - a) ? maxVal : (a + b);
+}
+
+uint32_t AddSaturatingU32(uint32_t a, uint32_t b) noexcept {
+    const uint32_t maxVal = std::numeric_limits<uint32_t>::max();
+    return (b > maxVal - a) ? maxVal : (a + b);
+}
+
 void CopyBoundedName(char (&dst)[32], StringView src) noexcept {
     memset(dst, 0, sizeof(dst));
     const size_t n = src.Size() < (sizeof(dst) - 1) ? src.Size() : (sizeof(dst) - 1);
@@ -399,10 +409,14 @@ ErrorCode MemoryPressureController::EvaluateAndReclaim(MemoryTagRegistry& regist
 
         outSummary.entries[outSummary.callbacksInvoked] = res;
         ++outSummary.callbacksInvoked;
-        outSummary.totalRequestedReleaseBytes += res.requestedReleaseBytes;
-        outSummary.totalReclaimedNowBytes += res.reclaimedNowBytes;
-        outSummary.totalPendingFenceBytes += res.pendingFenceBytes;
-        outSummary.totalRefusedPinnedObjects += res.refusedPinnedObjects;
+        outSummary.totalRequestedReleaseBytes =
+                AddSaturatingU64(outSummary.totalRequestedReleaseBytes, res.requestedReleaseBytes);
+        outSummary.totalReclaimedNowBytes =
+                AddSaturatingU64(outSummary.totalReclaimedNowBytes, res.reclaimedNowBytes);
+        outSummary.totalPendingFenceBytes =
+                AddSaturatingU64(outSummary.totalPendingFenceBytes, res.pendingFenceBytes);
+        outSummary.totalRefusedPinnedObjects =
+                AddSaturatingU32(outSummary.totalRefusedPinnedObjects, res.refusedPinnedObjects);
         if (res.status != ErrorCode::Ok || res.refusedPinnedObjects > 0) {
             ++outSummary.callbacksFailedOrRefused;
         }

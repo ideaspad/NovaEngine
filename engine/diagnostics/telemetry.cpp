@@ -224,7 +224,7 @@ uint32_t CpuProfiler::FindOrCreateScopeSlot(StringView name) noexcept {
 CpuScopeToken CpuProfiler::BeginScope(StringView name, uint64_t frameId, uint32_t threadId, uint64_t startNs,
                                       uint64_t correlationId) noexcept {
     CpuScopeToken token{};
-    if (!m_enabled || name.IsEmpty() || name.Size() >= sizeof(ScopeSlot::name) ||
+    if (!m_enabled || name.Data() == nullptr || name.IsEmpty() || name.Size() >= sizeof(ScopeSlot::name) ||
         memchr(name.Data(), 0, name.Size()) != nullptr) {
         return token;
     }
@@ -316,7 +316,7 @@ void GpuTimestampCorrelator::Reset() noexcept {
 
 ErrorCode GpuTimestampCorrelator::SubmitPass(uint64_t submissionFrameId, uint32_t queryId, StringView passName,
                                              uint32_t queueIndex) noexcept {
-    if (passName.IsEmpty() || queueIndex >= kMaxQueues) {
+    if (passName.Data() == nullptr || passName.IsEmpty() || queueIndex >= kMaxQueues) {
         return ErrorCode::InvalidArgument;
     }
     size_t freeSlot = kMaxPendingQueries;
@@ -473,7 +473,7 @@ const DiagnosticsServer::MetricSlot* DiagnosticsServer::FindSlot(uint32_t metric
 }
 
 ErrorCode DiagnosticsServer::RegisterMetric(const MetricDesc& desc) noexcept {
-    if (desc.id == 0 || desc.name.IsEmpty() || desc.maxLabelCardinality == 0 ||
+    if (desc.id == 0 || desc.name.Data() == nullptr || desc.name.IsEmpty() || desc.maxLabelCardinality == 0 ||
         desc.maxLabelCardinality > kMaxAllowedLabelCardinality) {
         return ErrorCode::InvalidArgument;
     }
@@ -1104,7 +1104,7 @@ SubsystemTelemetrySnapshot TelemetryCollector::CaptureSnapshot() const noexcept 
             continue;
         }
         copy = m_snapshot;
-        const uint64_t v1 = m_writeEpoch.load(std::memory_order_acquire);
+        const uint64_t v1 = m_writeEpoch.load(std::memory_order_seq_cst);
         if (v0 == v1) {
             return copy;
         }

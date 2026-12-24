@@ -42,10 +42,15 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 from typing import TYPE_CHECKING
+import zlib
+
+sys.dont_write_bytecode = True
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -54,8 +59,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = Path("C:/AA/.temp/NovaEngine")
 DEFAULT_OUT = BASE / "spec009_bud02"
-RMLUI_DIR = BASE / "deps/rmlui-58c75153"
-CHROME = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+RMLUI_DIR = Path(os.environ.get("RMLUI_SOURCE_DIR") or (BASE / "deps/rmlui-58c75153"))
+CHROME = Path(os.environ.get("NOVA_CHROME") or "C:/Program Files/Google/Chrome/Application/chrome.exe")
 
 RHI = runpy.run_path(str(ROOT / "tests/rhi/verify.py"))
 
@@ -91,6 +96,213 @@ STL_CONTAINER_SYMBOL_PATTERN = re.compile(
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise RuntimeError(str(msg))
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"--output must be an out-of-tree directory outside {root}: {resolved}")
+
+    return resolved
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(cmd: list[str]) -> list[str]:
+    if not cmd or not isinstance(cmd[0], str) or not cmd[0] or "\x00" in cmd[0]:
+        raise ValueError(f"invalid subprocess executable: {cmd[0] if cmd else None!r}")
+    for item in cmd[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess command argument: {item!r}")
+    return cmd
+
+
+def try_import_pillow():
+    try:
+        from PIL import Image, ImageChops
+
+        return Image, ImageChops
+    except ImportError:
+        return None, None
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def encode_rgba_png(width: int, height: int, rgba: bytes) -> bytes:
+    require(width > 0 and height > 0, f"invalid PNG dimensions: {width}x{height}")
+    stride = width * 4
+    require(len(rgba) == stride * height, f"RGBA size mismatch for PNG encode: {len(rgba)} != {stride * height}")
+    scanlines = b"".join(b"\x00" + rgba[y * stride : (y + 1) * stride] for y in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(scanlines, level=6)) + _png_chunk(b"IEND", b"")
+
+
+def decode_rgba_png(data: bytes) -> tuple[int, int, bytes]:
+    require(data.startswith(b"\x89PNG\r\n\x1a\n"), "invalid PNG signature")
+    pos = 8
+    width = 0
+    height = 0
+    saw_ihdr = False
+    saw_iend = False
+    idat_parts: list[bytes] = []
+    while pos < len(data):
+        require(pos + 12 <= len(data), "truncated PNG chunk header")
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        tag = data[pos + 4 : pos + 8]
+        payload_start = pos + 8
+        payload_end = payload_start + length
+        require(payload_end + 4 <= len(data), f"truncated PNG chunk {tag!r}")
+        payload = data[payload_start:payload_end]
+        expected_crc = struct.unpack(">I", data[payload_end : payload_end + 4])[0]
+        actual_crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        require(actual_crc == expected_crc, f"PNG CRC mismatch in chunk {tag!r}")
+        pos = payload_end + 4
+        if tag == b"IHDR":
+            require(length == 13, f"invalid IHDR length: {length}")
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", payload)
+            require(
+                width > 0 and height > 0 and bit_depth == 8 and color_type == 6 and comp == 0 and filt == 0 and interlace == 0,
+                f"unsupported PNG format in IHDR: {(width, height, bit_depth, color_type, comp, filt, interlace)}",
+            )
+            saw_ihdr = True
+        elif tag == b"IDAT":
+            idat_parts.append(payload)
+        elif tag == b"IEND":
+            require(length == 0, "non-empty IEND chunk")
+            saw_iend = True
+            break
+    require(saw_ihdr and saw_iend and idat_parts, "incomplete PNG stream")
+    raw_scanlines = zlib.decompress(b"".join(idat_parts))
+    stride = width * 4
+    require(len(raw_scanlines) == height * (stride + 1), "PNG decompressed scanline size mismatch")
+    out = bytearray(height * stride)
+    prev_row = bytes(stride)
+    for y in range(height):
+        row_offset = y * (stride + 1)
+        ftype = raw_scanlines[row_offset]
+        src = raw_scanlines[row_offset + 1 : row_offset + 1 + stride]
+        cur = bytearray(stride)
+        if ftype == 0:
+            cur[:] = src
+        elif ftype == 1:
+            for i in range(stride):
+                left = cur[i - 4] if i >= 4 else 0
+                cur[i] = (src[i] + left) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (src[i] + prev_row[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - 4] if i >= 4 else 0
+                cur[i] = (src[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - 4] if i >= 4 else 0
+                b = prev_row[i]
+                c = prev_row[i - 4] if i >= 4 else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur[i] = (src[i] + pred) & 0xFF
+        else:
+            raise RuntimeError(f"unsupported PNG filter type: {ftype}")
+        out[y * stride : (y + 1) * stride] = cur
+        prev_row = bytes(cur)
+    return width, height, bytes(out)
+
+
+def difference_rgba(left: bytes, right: bytes, width: int = WIDTH, height: int = HEIGHT) -> dict[str, int]:
+    expected = width * height * 4
+    require(len(left) == expected and len(right) == expected,
+            f"RGBA buffer size mismatch: {len(left)} vs {len(right)} (expected {expected})")
+    if left == right:
+        return {"maxChannel": 0, "pixels": 0}
+    maximum = 0
+    count = 0
+    for i in range(0, expected, 4):
+        r = abs(left[i] - right[i])
+        g = abs(left[i + 1] - right[i + 1])
+        b = abs(left[i + 2] - right[i + 2])
+        a = abs(left[i + 3] - right[i + 3])
+        if r or g or b or a:
+            count += 1
+            m = max(r, g, b, a)
+            if m > maximum:
+                maximum = m
+    return {"maxChannel": maximum, "pixels": count}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -363,13 +575,18 @@ def validate_backend_report(report: dict, backend: str) -> dict:
     }
 
 
-def difference(left: Image.Image, right: Image.Image) -> dict[str, int]:
-    from PIL import ImageChops
-
-    delta = ImageChops.difference(left, right)
-    maximum = max(high for _, high in delta.getextrema())
-    count = sum(any(pixel) for pixel in delta.getdata())
-    return {"maxChannel": maximum, "pixels": count}
+def difference(left: Image.Image | bytes, right: Image.Image | bytes) -> dict[str, int]:
+    if isinstance(left, (bytes, bytearray, memoryview)) and isinstance(right, (bytes, bytearray, memoryview)):
+        return difference_rgba(bytes(left), bytes(right))
+    _, image_chops = try_import_pillow()
+    if image_chops is not None:
+        delta = image_chops.difference(left, right)
+        maximum = max(high for _, high in delta.getextrema())
+        count = sum(any(pixel) for pixel in delta.getdata())
+        return {"maxChannel": maximum, "pixels": count}
+    width, height = left.size
+    require(right.size == (width, height), f"image size mismatch: {left.size} vs {right.size}")
+    return difference_rgba(left.tobytes(), right.tobytes(), width, height)
 
 
 def attribution_host(chrome: str, gpu: str) -> str:
@@ -379,7 +596,7 @@ def attribution_host(chrome: str, gpu: str) -> str:
         return "chrome158-rtx2070"
     # The RTX 3060 Ti series registers full executable builds. Only the
     # browser user agent may be reduced to MAJOR.0.0.0 (checked below).
-    if chrome in ("159.0.8154.59", "159.0.8154.110") and model == "NVIDIA GeForce RTX 3060 Ti":
+    if chrome in ("159.0.8154.59", "159.0.8154.110", "159.0.8154.113") and model == "NVIDIA GeForce RTX 3060 Ti":
         return "chrome159-rtx3060ti"
     raise RuntimeError(f"Unregistered BUD-02 Chrome/GPU combination: {chrome!r}, {gpu!r}")
 
@@ -403,7 +620,9 @@ class Runner:
     def __init__(self, out_dir: Path) -> None:
         self.out = out_dir
         self.out.mkdir(parents=True, exist_ok=True)
+        require(not _is_reparse_point(self.out), f"--output must not be a symlink or NTFS junction: {self.out}")
         self.run = Path(tempfile.mkdtemp(prefix="run-", dir=out_dir))
+        require(not _is_reparse_point(self.run), f"run dir must not be a symlink or NTFS junction: {self.run}")
         self.tc = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or BASE / "TASK-008-03/toolchain")
         require(self.tc.drive.upper() == "C:" and self.tc.is_dir(), f"expected C: toolchain mirror at {self.tc}")
         require(RMLUI_DIR.is_dir(), f"RmlUi 6.1 checkout missing at {RMLUI_DIR}")
@@ -443,17 +662,19 @@ class Runner:
         print("Run:", self.run, flush=True)
 
     def execute(self, label: str, *args, cwd: Path | None = None, timeout: int = 420) -> str:
-        cmd = RHI["wrap_command"](args)
+        cmd = _validate_cmd(list(RHI["wrap_command"](args)))
+        valid_timeout = _validate_timeout(timeout)
         self.commands.append({"name": label, "command": cmd, "cwd": str(cwd or self.run)})
         save_json(self.run / "commands.json", self.commands)
         proc = subprocess.run(
             cmd,
             cwd=cwd or self.run,
             env=self.env,
+            shell=False,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=valid_timeout,
         )
         log = proc.stdout + proc.stderr
         (self.run / f"{label}.log").write_text(log, encoding="utf-8", newline="\n")
@@ -520,7 +741,7 @@ class Runner:
         (binary_dir / "harness.html").write_bytes((HERE / "harness.html").read_bytes())
         server = RHI["ResultServer"](binary_dir)
         server.start()
-        cmd = [
+        cmd = _validate_cmd([
             str(CHROME),
             "--headless=new",
             "--enable-webgl",
@@ -531,26 +752,27 @@ class Runner:
             "--disable-background-networking",
             f"--user-data-dir={self.run / 'chrome_profile'}",
             f"http://127.0.0.1:{server.port}/",
-        ]
+        ])
         save_json(self.run / "chrome-command.json", cmd)
         try:
             with (self.run / "chrome.log").open("wb") as log_file:
-                proc = subprocess.Popen(cmd, cwd=self.run, env=self.env, stdout=log_file, stderr=log_file)
+                proc = subprocess.Popen(cmd, cwd=self.run, env=self.env, shell=False, stdout=log_file, stderr=log_file)
                 try:
                     require(server.event.wait(120), f"Chrome timeout: {server.requests}")
                 finally:
                     if proc.poll() is None:
                         subprocess.run(
-                            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                            _validate_cmd(["taskkill", "/PID", str(proc.pid), "/T", "/F"]),
+                            shell=False,
                             capture_output=True,
-                            timeout=20,
+                            timeout=_validate_timeout(20),
                             env=self.env,
                         )
                     try:
-                        proc.wait(timeout=15)
+                        proc.wait(timeout=_validate_timeout(15))
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=5)
+                        proc.wait(timeout=_validate_timeout(5))
         finally:
             server.stop()
 
@@ -594,7 +816,7 @@ class Runner:
         return {"check_docs": docs_line, "scripts_unittest_ran": ran, "scripts_unittest_ok": True}
 
     def versions(self) -> dict:
-        from PIL import Image
+        pil_image, _ = try_import_pillow()
 
         commands = {
             "em++": (self.em / "em++.bat", "--version"),
@@ -606,7 +828,7 @@ class Runner:
         ver.update(
             chrome=RHI["file_version"](CHROME),
             python=sys.version.split()[0],
-            pillow=Image.__version__,
+            pillow=pil_image.__version__ if pil_image is not None else "stdlib-png-fallback",
             rmlui=RMLUI_DIR.name,
         )
         ver["attribution_host"] = attribution_host(ver["chrome"], ver["gpu"])
@@ -614,16 +836,20 @@ class Runner:
 
 
 def main() -> None:
-    from PIL import Image
+    pil_image, _ = try_import_pillow()
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--skip-repo-checks", action="store_true")
     args = parser.parse_args()
 
-    out_dir = args.output.resolve()
-    require(not out_dir.is_relative_to(ROOT), "--output must be outside GameEngine repo")
+    try:
+        out_dir = validate_output_dir(args.output, ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     out_dir.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out_dir):
+        parser.error(f"--output must not be a symlink or NTFS junction: {out_dir}")
 
     stl_sources = check_stl_purity()
     print(f"[STL] ADR-0012 static source scan clean: {stl_sources}", flush=True)
@@ -643,18 +869,32 @@ def main() -> None:
     print(f"[GUARD] Missing-counter-never-zero self-test PASS ({len(never_zero_selftest)} fault cases rejected)", flush=True)
 
     # Distinct bundle render & OOM recovery pixel parity checks
-    gl_imgs: dict[str, Image.Image] = {}
+    gl_captures: dict[str, object] = {}
     for i, name in enumerate(CAPTURE_NAMES):
-        gl_imgs[name] = Image.frombytes("RGBA", (WIDTH, HEIGHT), (runner.run / f"gl{i}.rgba").read_bytes())
-        gl_imgs[name].save(runner.run / f"gl-{name}.png")
+        raw = (runner.run / f"gl{i}.rgba").read_bytes()
+        require(len(raw) == WIDTH * HEIGHT * 4, f"capture {name} RGBA size mismatch: {len(raw)}")
+        png_path = runner.run / f"gl-{name}.png"
+        if pil_image is not None:
+            img = pil_image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
+            img.save(png_path)
+            gl_captures[name] = img
+        else:
+            png_bytes = encode_rgba_png(WIDTH, HEIGHT, raw)
+            png_path.write_bytes(png_bytes)
+            dec_w, dec_h, dec_rgba = decode_rgba_png(png_path.read_bytes())
+            require(
+                dec_w == WIDTH and dec_h == HEIGHT and dec_rgba == raw,
+                f"stdlib PNG round-trip mismatch for {name}",
+            )
+            gl_captures[name] = raw
 
     comparisons = {}
     # Bundle A and Bundle B MUST render visibly distinct scenes; OOM recovery MUST match Bundle A; retry MUST match Bundle B
-    diff_ab = difference(gl_imgs["bundle_a"], gl_imgs["bundle_b"])
+    diff_ab = difference(gl_captures["bundle_a"], gl_captures["bundle_b"])
     comparisons["gl_bundle_a_vs_bundle_b"] = diff_ab
     require(diff_ab["pixels"] >= 10000, f"Bundle A and Bundle B visuals not distinct enough: {diff_ab}")
-    comparisons["gl_a_vs_neg_a"] = difference(gl_imgs["bundle_a"], gl_imgs["neg_a_after_oom"])
-    comparisons["gl_b_vs_neg_b"] = difference(gl_imgs["bundle_b"], gl_imgs["neg_b_after_retry"])
+    comparisons["gl_a_vs_neg_a"] = difference(gl_captures["bundle_a"], gl_captures["neg_a_after_oom"])
+    comparisons["gl_b_vs_neg_b"] = difference(gl_captures["bundle_b"], gl_captures["neg_b_after_retry"])
     require(comparisons["gl_a_vs_neg_a"]["pixels"] == 0 and comparisons["gl_b_vs_neg_b"]["pixels"] == 0,
             f"Negative OOM/retry pixel parity mismatch: {comparisons}")
 

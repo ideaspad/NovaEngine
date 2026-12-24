@@ -2,7 +2,20 @@
 
 依据 [核心研发验收矩阵 CORE-20](../../docs/engineering/CORE_ACCEPTANCE.md#core-20)、[核心派工台账](../../specs/core-work.md)、[任务证据模板](../../docs/templates/EVIDENCE.md)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md)、[验证指南](../../docs/engineering/TESTING.md)、[内存所有权与记账规范](../../docs/memory.md) 与 [性能预算](../../docs/engineering/PERFORMANCE_BUDGET.md) 记录本次同版实跑与源码核查证据。
 
-**结论摘要（2026-12-24 · 基线 `b5680c0` · 结论：引擎核心稳态零分配 PASS / 官方 `bud02_memory_attribution/verify.py` CLI 门禁因 Chrome `159.0.8154.113` 白名单未登记 BLOCKED / 零源码修改）**
+**结论摘要（2026-12-25 · R19 闭环 · 基线 `09c7af2` · 结论：`CORE-20 -> Done` / 全部阻塞关闭：官方 LIVE Chrome `159.0.8154.113` `bud02_memory_attribution/verify.py` CLI 退出码 `0` PASS + `diagnostics` / `harden_diag` / `memory_domains` / `check_docs` 全绿）**
+
+- **R19 闭环修复（`09c7af2`）**：
+  - **[tests/bud02_memory_attribution/verify.py](../../tests/bud02_memory_attribution/verify.py)**：① 在 `attribution_host()` 为 RTX 3060 Ti 显式登记当前主测机 Chrome `159.0.8154.113`（保留 `159.0.8154.59`、`159.0.8154.110` 与 `chrome158-rtx2070` 既有档位及精确进程身份校验，`test_browser_host.py` 5/5、`test_heap_counters.py` 8/8 全部通过）；② 新增纯标准库（`struct`/`zlib`）8-bit RGBA PNG 编解码往返校验与逐像素差异比对回退（`PIL` 缺失时自动启用且不放宽任何像素/归因/内存断言，已实测无 `PIL` 回退路径与 `PIL 13.0.0` 逐位一致）；③ 补齐 `sys.dont_write_bytecode = True`、全部子进程 `shell=False` + 参数/超时校验、以及 `validate_output_dir()` NTFS Junction/符号链接/仓外路径收敛守卫。
+  - **[engine/diagnostics/telemetry.cpp](../../engine/diagnostics/telemetry.cpp) 与 [engine/diagnostics/memory_pressure.cpp](../../engine/diagnostics/memory_pressure.cpp)**：逐行审计并修复锁定区边界加固项——`CpuProfiler::BeginScope` / `GpuTimestampCorrelator::SubmitPass` / `DiagnosticsServer::RegisterMetric` 补充 `StringView::Data() == nullptr` 防御（防止空指针非零长度进入 `memchr` 或注册空名指标），`TelemetryCollector::CaptureSnapshot` 关闭纪元校验升级为 `std::memory_order_seq_cst`，`MemoryPressureController::EvaluateAndReclaim` 累计字节/计数改用饱和加法防无符号回绕。严格保持 `engine/diagnostics/` 精确 **7 个公共头**、严格 ADR-0012 零 STL、**0 Shipping 开发符号泄漏**。
+- **官方 LIVE Chrome `tests/bud02_memory_attribution/verify.py` CLI 全绿（PASS，退出码 `0`）**：在 `NVIDIA GeForce RTX 3060 Ti`（驱动 `560.94`）+ Headless Chrome `159.0.8154.113`（`WebGL 2.0` / `ANGLE D3D11`）原命令跑通：`bud02_memory_attribution.wasm`（`1,727,325 B`，SHA-256 `720f1cb6aea7b32b4b6790b089fceffaa168fc5ff6acd5f04c60898a77343486`，`llvm-nm` 零 STL 容器符号、链接图完整含引擎与 `librmlui.a`），**`185/185` 断言 PASS、`0` 失败、`0` 泄漏、`glError=0`、`8/8` 缺项拒填零故障注入全拒、同时点峰值证明 `Asset 6,010,896 B < 6,168,832 B`、OOM 保护旧包可玩且 `gl_a_vs_neg_a = 0 px`、回收 `524,288 B` 后同上限重试 `gl_b_vs_neg_b = 0 px`（`gl_bundle_a_vs_bundle_b = 14,696 px`）**，仓内门禁 `check_docs.py` + `scripts unittest 176/176` 同批通过。
+- **`tests/diagnostics/verify.py` + `tests/harden_diag/verify.py` + `tests/memory_domains/verify.py` 全绿（PASS，退出码均 `0`）**：
+  - `tests/diagnostics/verify.py`：7 公共头 × 3 模式（`Debug`/`Development`/`Shipping`）独编净检，`Debug` `1,060` / `Development` `1,058` / `Shipping` `817` 断言全部 `0` 失败 `0` 泄漏，`Shipping` 零 `DebugDraw`/`ScopedCpuZone`/`WebDevConsole`/`TelemetryCollector` 符号，确定性负载校验和 `053ce23e9a81c7e5` 一致，`Development` `delta_p95_ms=0.0160 ms`、`diag_self_bytes=491,776 B` vs `Shipping 0 B`。
+  - `tests/harden_diag/verify.py`：4 档（`wasm_dev`/`wasm_ship`/`wasm_dev_ubsan`/`wasm_dev_asan`）全绿，`dev_checks=2,357`、`ship_checks=2,312`、`failures=0`、`leaks=0`、`hot_allocs=0`、`dev_hash=13a993668cf91250`、`ship_hash=b402de9815efff61`。
+  - `tests/memory_domains/verify.py`：24 文件零 STL 静态审计 + 负例自检，`wasm_release` 与 `wasm_asan`（ASan+UBSan+LSan）23 用例 `4,272/4,272` 断言逐位一致（`digest=675909c5b507a583`、`leaks=0`），LSan 128 B 刻意泄漏负例捕获、`COST` `heap_calls=0`/`magic_zeroed=1`、`SHIPPING-DEMOTION` 及 2 线程并发快照探针全通。
+
+---
+
+### 历史基线记录（2026-12-24 · 基线 `b5680c0` · 引擎核心稳态零分配 PASS / 原 `bud02` CLI 白名单阻塞，已于 R19 `09c7af2` 闭环）
 
 - **真实 `Runtime2DApp` 仓外零 STL C++20 专项探针 `probe_core20.cpp` 全绿（PASS，`2,830/2,830` 断言、`0` 失败、`0` 泄漏）**：MSVC x64 Release（`19.44.35229`，`/W4 /WX /GR- /EHs-c-`，2 工作线程，覆盖 `HEADLESS_2W_DIAG_ON`、`HEADLESS_2W_DIAG_OFF`、`UI_2W_DIAG_ON` 三档及冷启、预热后稳态 120 帧、满载 64 实体 + 16 输入/帧 + VFX 60 帧、故障恢复后稳态 30 帧全部 4 阶段）：
   - **引擎受管 CPU 4 域（`runtime2d`/`render2d`/`ui2d`/`jobs2d`）与 RHI `NullDevice`**：在**预热后稳态（120 帧）**、**满载（60 帧，64 实体 = `kMaxActors`）**及**故障恢复后稳态（30 帧）**下，**Input、FixedStep、RenderExtractSubmit、AccountingTelemetry 全部 4 阶段严格实现 `0` 堆分配（`app_allocs=0`、`dev_allocs=0`、`ΔactiveBytes=0 B`）**，最终 `Shutdown()` 严格归零（`app_live=0/0`、`dev_live=0/0`、`gpu_live_res=0`）。
@@ -35,7 +48,7 @@
 
 | 项目 | 实测记录 |
 | --- | --- |
-| 身份 | 日期：`2026-12-24`；执行者：`core-20`（Claim owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；运行号：`CORE20-20261224-b5680c0`；设备：Windows 10 x64（32 逻辑核）、`NVIDIA GeForce RTX 3060 Ti`（驱动 `560.94`）、Chrome `159.0.8154.113` |
+| 身份 | **R19 闭环（2026-12-25）**：执行者 `r19-core20-mem`（Claim owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`），运行号 `CORE20-20261225-09c7af2`，基线 `09c7af28439eca099837c2a5840cf6afa3b682f1`，隔离构建目录 `D:\nova-tmp\r19-core20-mem`（交付前已清理）；设备：Windows 10 x64（32 逻辑核）、`NVIDIA GeForce RTX 3060 Ti`（驱动 `560.94`）、Chrome `159.0.8154.113`。<br>**历史首跑（2026-12-24）**：执行者 `core-20`，运行号 `CORE20-20261224-b5680c0`，基线 `b5680c0`。 |
 | 构建 | 源码基线：`b5680c0e1092a132e6ebf3dfdaf44946073f4f49`（`b5680c0`，零源码补丁）；工具链：MSVC `19.44.35229.0`（VS 2022 `D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat`）、Emscripten `3.1.41-git`（`C:\nv41sdk\env.ps1`）、CMake、Ninja、Node `v26.13.0`、Python `3.14.6`、RmlUi 6.1 锁定源 `C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`；编译开关：MSVC `/nologo /MD /std:c++20 /O2 /W4 /WX /permissive- /utf-8 /GR- /EHs-c-`（`NOVA_RUNTIME_2D_ENABLE_UI=ON`、`NOVA_RUNTIME_2D_ENABLE_AI_PROBE=ON`、`NOVA_RHI_ENABLE_TEST_HOOKS=1`）；WASM `-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -ffp-contract=off` |
 | 环境 | 离线本地 Windows 10 x64 开发机；`probe_core20.exe` 使用无头 CPU + 2 工作线程 + `NullDevice` + RmlUi 6.1；`diagnostics` 使用 Node WASM；`bud02_memory_attribution` 使用真 GPU Headless Chrome WebGL2（`ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Ti (0x000024C9) Direct3D11 vs_5_0 ps_5_0, D3D11)`） |
 | 执行 | 见下方 7 组实跑汇总表：`RUN-C20-01`、`02`、`04`、`05`、`06`、`07` 全部退出码 `0`；`RUN-C20-03`（未修改 `bud02_memory_attribution/verify.py`）退出码 `1`（仅因 Chrome 补丁号 `159.0.8154.113` 未登记在 `attribution_host()` 白名单内） |
@@ -52,6 +65,11 @@
 | `RUN-C20-05` | `nova_runtime_2d` MSVC x64 Release 静态库 | `vcvars64.bat >NUL && cmake -S engine/runtime_2d -B "%TEMP%\nova-core-20\msvc_r2d" -G Ninja -DCMAKE_BUILD_TYPE=Release -DNOVA_RUNTIME_2D_ENABLE_UI=ON -DNOVA_RUNTIME_2D_ENABLE_AI_PROBE=ON -DNOVA_BUILD_RUNTIME_2D_TESTS=OFF -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 && cmake --build ... --target nova_runtime_2d --parallel 8` | `0` | **PASS**：355/355 目标成功，产出 `nova_runtime_2d.lib` 与全部核心静态库及 `rmlui.lib` |
 | `RUN-C20-06` | 仓外零 STL C++20 探针 `probe_core20.cpp`（MSVC x64 Release，链接真实 `Runtime2DApp`） | `vcvars64.bat >NUL && cl /nologo /MD /std:c++20 /O2 /W4 /WX /permissive- /utf-8 /GR- /EHs-c- /DNOVA_RHI_ENABLE_TEST_HOOKS=1 /DNOVA_RUNTIME2D_HAS_UI=1 /DNOVA_RUNTIME2D_HAS_AI_PROBE=1 ... "%TEMP%\nova-core-20\probe_core20.cpp" /Fo:... /Fe:... /link <msvc_r2d\*.lib> user32.lib gdi32.lib advapi32.lib` + 运行 + `check_docs::cpp_violations` + `dumpbin /symbols` | `0` | **PASS**：`CORE20_PROBE_SUMMARY checks=2830 failures=0`；`STL_VIOLATIONS=0`、`dumpbin` STL 符号 `0`；3 档 × 4 阶段实测见下表，所有受管零分配断言全部通过，`Shutdown()` 严格归零 |
 | `RUN-C20-07` | 仓库文档与脚本门禁 | `python -B scripts/check_docs.py` 及 `python -B -m unittest discover -s scripts -p "test_*.py"` | `0` | **PASS**：`check_docs.py` `OK`（0 错误）；`scripts` 单测 `Ran 122 tests in 40.219s, OK` |
+| `RUN-C20-08` | **R19 LIVE Chrome `bud02_memory_attribution/verify.py` 官方 CLI（基线 `09c7af2`）** | `. C:\nv41sdk\env.ps1; python -B tests/bud02_memory_attribution/verify.py --output D:\nova-tmp\r19-core20-mem\bud02` | `0` | **PASS（阻塞关闭）**：`BUD-02 ALL PASS`，Chrome `159.0.8154.113` + RTX 3060 Ti WebGL2，`185/185` 断言 `0` 失败 `0` 泄漏、`glError=0`、`8/8` 缺项拒填零全拒、`Asset 6,010,896 < 6,168,832 B`、OOM 旧包 `0 px` 差、回收 `524,288 B` 重试 `0 px` 差、`gl_bundle_a_vs_bundle_b=14,696 px`、`check_docs` + `scripts unittest 176/176` 同批通过 |
+| `RUN-C20-09` | **R19 `bud02` Python 单测 + 无 PIL 回退/PIL 对等自检（基线 `09c7af2`）** | `python -B -m unittest tests/bud02_memory_attribution/test_heap_counters.py -v` + `test_browser_host.py -v` + stdlib PNG 往返自检 | `0` | **PASS**：`test_heap_counters.py` `8/8`、`test_browser_host.py` `5/5` 全通；无 `PIL` 纯标准库 PNG 编解码往返及像素比对与 `PIL 13.0.0` 逐位一致 |
+| `RUN-C20-10` | **R19 `tests/diagnostics/verify.py`（基线 `09c7af2`）** | `. C:\nv41sdk\env.ps1; python -B tests/diagnostics/verify.py --output D:\nova-tmp\r19-core20-mem\diag` | `0` | **PASS**：精确 7 公共头 × 3 模式独编净检，`Debug 1,060` / `Development 1,058` / `Shipping 817` 全 `0` 失败 `0` 泄漏，Shipping `0` 开发符号，校验和 `053ce23e9a81c7e5` 一致，`Development` `delta_p95_ms=0.0160 ms`、`diag_self_bytes=491,776 B` vs `Shipping 0 B` |
+| `RUN-C20-11` | **R19 `tests/harden_diag/verify.py`（基线 `09c7af2`）** | `. C:\nv41sdk\env.ps1; python -B tests/harden_diag/verify.py --output D:\nova-tmp\r19-core20-mem\hdiag` | `0` | **PASS**：4 档（`wasm_dev`/`wasm_ship`/`wasm_dev_ubsan`/`wasm_dev_asan`），`dev_checks=2,357`、`ship_checks=2,312`、`leaks=0`、`hot_allocs=0`、`dev_hash=13a993668cf91250`、`ship_hash=b402de9815efff61` |
+| `RUN-C20-12` | **R19 `tests/memory_domains/verify.py` + `check_docs.py`（基线 `09c7af2`）** | `. C:\nv41sdk\env.ps1; python -B tests/memory_domains/verify.py --output D:\nova-tmp\r19-core20-mem\md` + `python -B scripts/check_docs.py` | `0` | **PASS**：24 文件零 STL，`wasm_release` vs `wasm_asan`（ASan+UBSan+LSan）`23` 用例 `4,272` 断言逐位一致（`digest=675909c5b507a583`、`leaks=0`），LSan 负例/Cost/Shipping-Demotion/Threads 全通；`check_docs.py` `OK 211 documents` |
 
 ---
 
@@ -111,28 +129,29 @@
 
 - 分域最终峰值（`UI_2W`）：全局同时点峰值 `8,118,391 B`（`runtime2d` 峰 `2,695,992 B`、`render2d` 峰 `853,957 B`、`ui2d` 峰 `4,882,343 B`、`jobs2d` 峰 `383,072 B`，同时点峰值 `<` 分域峰值之和 `8,815,364 B`）；RHI `gpuResourceBytes = 1,271,712 B`（活对象 `63` → 退出 `0`）。
 
-### 2. `tests/bud02_memory_attribution` 真 GPU WebGL2 6 阶段实测（`RUN-C20-04`，Chrome `159.0.8154.113` + RTX 3060 Ti）
+### 2. `tests/bud02_memory_attribution` 真 GPU WebGL2 6 阶段实测（`RUN-C20-08` 官方 CLI，基线 `09c7af2`，Chrome `159.0.8154.113` + RTX 3060 Ti）
 
 | 阶段 | 受管 CPU 总活 (`B`) | Asset 域 (`B`) | RHI GPU 追踪 (`B`) | WASM 线性内存 (`B`) | WASM 未托管残差 (`B`) | Chrome JS Heap Used (`B`) | 驱动 VRAM / OS Private / 第三方实活 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `T0_Boot` | `0` | `0` | `0` | `67,108,864` | `67,108,864` | `1,776,527` | `null` (`unavailable_reason` 非空) |
-| `T1_EmptyScene` | `13,234,224` | `0` | `2,949,216` | `67,108,864` | `53,874,640` | `2,214,074` | `null` |
-| `T2_BundleALoaded` | `14,579,312` | `1,335,152` | `6,094,948` | `67,108,864` | `52,529,552` | `2,236,930` | `null` |
-| `T3_DualBundlePeak_AplusB` | `17,157,968`（全程峰 `19,334,224`） | `3,913,680`（同时点峰 `6,010,832 < 6,168,768`） | `12,386,408` | `67,108,864` | `49,950,896` | `2,248,826` | `null` |
-| `T4_BundleARetired` | `15,725,512` | `2,479,984` | `9,240,676` | `67,108,864` | `51,383,352` | `2,254,090` | `null` |
-| `T5_Shutdown` | `0` | `0` | `0` | `67,108,864` | `67,108,864` | `2,270,298` | `null` |
+| `T0_Boot` | `0` | `0` | `0` | `67,108,864` | `67,108,864` | `1,775,758` | `null` (`unavailable_reason` 非空) |
+| `T1_EmptyScene` | `13,241,824` | `0` | `2,949,216` | `67,108,864` | `53,867,040` | `2,215,797` | `null` |
+| `T2_BundleALoaded` | `14,586,944` | `1,335,184` | `6,094,948` | `67,108,864` | `52,521,920` | `2,239,713` | `null` |
+| `T3_DualBundlePeak_AplusB` | `17,165,632`（全程峰 `19,341,888`） | `3,913,744`（同时点峰 `6,010,896 < 6,168,832`） | `12,386,408` | `67,108,864` | `49,943,232` | `2,252,029` | `null` |
+| `T4_BundleARetired` | `15,733,144` | `2,480,016` | `9,240,676` | `67,108,864` | `51,375,720` | `2,257,573` | `null` |
+| `T5_Shutdown` | `0` | `0` | `0` | `67,108,864` | `67,108,864` | `2,274,025` | `null` |
 
 - WebGL2 硬件调用：`texImage2DCalls=46`、`bufferDataCalls=29`、`drawCalls=24`、`glError=0`、`lost=false`。
-- 反例一（低预算 OOM `4,077,688 B`）：Bundle B 拒载（`code=19`）并回滚至 `BundleB=0, Staging=0, gpu=3,735,652 B`；旧包 Bundle A 仍活跃可步进可点击且实绘 `a_vs_neg_a = 0 px`；`MemoryPressureController` 回收 `524,288 B`（`Hard 2 -> Normal 0`）后同预算重试 Bundle B 成功（峰 `3,992,784 B <= 4,077,688 B`、`b_vs_neg_b = 0 px`、`ab = 14,696 px`），退出 `0` 泄漏。
+- 反例一（低预算 OOM `4,077,752 B`）：Bundle B 拒载（`code=19`）并回滚至 `BundleB=0, Staging=0, gpu=3,735,652 B`；旧包 Bundle A 仍活跃可步进可点击且实绘 `gl_a_vs_neg_a = 0 px`；`MemoryPressureController` 回收 `524,288 B`（`Hard 2 -> Normal 0`）后同预算重试 Bundle B 成功（峰 `3,992,848 B <= 4,077,752 B`、`gl_b_vs_neg_b = 0 px`、`gl_bundle_a_vs_bundle_b = 14,696 px`），退出 `0` 泄漏。
 - 反例二（缺项拒填零）：`8/8` 故障注入用例全部被 `validate_missing_counter_never_zero_rules` 拒绝。
+- （历史记录：`b5680c0` 诊断复跑 `RUN-C20-04` 实测 `114/114` PASS、`Asset 6,010,832 < 6,168,768 B`，原 `RUN-C20-03` CLI 退出码 `1` 阻塞已由 `RUN-C20-08` 正式闭环。）
 
-### 3. `tests/diagnostics/verify.py` 三档 WASM 开销与纯净度（`RUN-C20-01`）
+### 3. `tests/diagnostics/verify.py` 三档 WASM 开销与纯净度（`RUN-C20-10`，基线 `09c7af2`）
 
 | 构建档 | 断言数 / 失败 / 泄漏 | 模式 | 样本数 (12×15) | P50 (`ms`) | P95 (`ms`) | P99 (`ms`) | `diag_self_bytes` (`B`) | 负载校验和 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `Debug` | `1,060 / 0 / 0` | `dev_diag_off` / `dev_diag_on` | `180` / `180` | `0.0670` / `0.0910` | `0.0910` / `0.1070` (`Δ+0.0160`) | `0.1050` / `0.6070` | `491,776` | `053ce23e9a81c7e5` |
-| `Development` | `1,058 / 0 / 0` | `dev_diag_off` / `dev_diag_on` | `180` / `180` | `0.0610` / `0.0990` | `0.1030` / `0.1430` (`Δ+0.0400`) | `0.2230` / `0.5430` | `491,776` | `053ce23e9a81c7e5` |
-| `Shipping` | `817 / 0 / 0` | `shipping_compiled_out` | `180` | `0.0030` | `0.0040` | `0.0290` | `0` | `053ce23e9a81c7e5` |
+| `Debug` | `1,060 / 0 / 0` | `dev_diag_off` / `dev_diag_on` | `180` / `180` | `0.1350` / `0.1750` | `0.1670` / `0.2150` (`Δ+0.0480`) | `0.2070` / `0.2550` | `491,776` | `053ce23e9a81c7e5` |
+| `Development` | `1,058 / 0 / 0` | `dev_diag_off` / `dev_diag_on` | `180` / `180` | `0.1510` / `0.1670` | `0.1750` / `0.1910` (`Δ+0.0160`) | `0.1990` / `0.5630` | `491,776` | `053ce23e9a81c7e5` |
+| `Shipping` | `817 / 0 / 0` | `shipping_compiled_out` | `180` | `0.0030` | `0.0040` | `0.0220` | `0` | `053ce23e9a81c7e5` |
 
 ---
 
@@ -149,7 +168,7 @@
 2. **两项非阻塞工程观察**：
    - **RmlUi 6.1 `Input` 路径的第三方 `operator new` 开销**：在 `UI_2W_DIAG_ON` 下，向 `Runtime2DApp` 喂入鼠标/按键事件会转发给 RmlUi 6.1，触发 RmlUi 内部 STL 每帧 `77` 次（4 输入/帧）至 `358.5` 次（16 输入/帧）全局 `operator new`；该路径符合 [ADR-0012](../../docs/adr/0012-stl-boundary.md) 第三方边界，引擎自有 4 域保持 `0` 分配，但高频指针移动场景下值得在后续 UI 性能优化时关注事件合批/节流。
    - **`RenderGraph` 稳态计划重编（零堆分配）**：`probe_core20.cpp` 观测到稳态每帧 `RenderGraphTelemetry::planRecompiles` 递增 `+2`（`planCacheHits=0`、`lastInvalidationMask=0x8100` = `ResourceHandleChanged (1<<8) | PlannedUploadsChanged (1<<15)`，见 [render_pipeline.hpp](../../engine/rendering/core/render_pipeline.hpp#L100-L120)），系每帧轮换上传环形缓冲句柄所致；重编复用既有容器容量（`CopyArrayPreserveCapacity`），**实测 `0` 堆分配**，不违反 CORE-20 零分配契约，但存在可优化的 CPU 图重编成本。
-3. **官方门禁阻塞项（`RUN-C20-03`）**：[tests/bud02_memory_attribution/verify.py](../../tests/bud02_memory_attribution/verify.py#L382) 硬编码仅允许 RTX 3060 Ti 配 Chrome `159.0.8154.59` 或 `159.0.8154.110`，导致本机 Chrome `159.0.8154.113` 直接拒绝执行。因该目录被遗留 `high20-*` `Review` 占领且不在本任务写集，需由对应负责人释放/更新白名单后再重跑原命令 `verify.py` 以闭环 CLI 退出码 `0`。
+3. **官方门禁阻塞项（历史 `RUN-C20-03`，已于 R19 `RUN-C20-08` 闭环）**：[tests/bud02_memory_attribution/verify.py](../../tests/bud02_memory_attribution/verify.py) 已在 R19 登记 Chrome `159.0.8154.113`（保留旧版与精确身份检查）、补齐无 `PIL` 纯标准库 PNG 往返与像素差回退以及 `sys.dont_write_bytecode` / `shell=False`+超时 / NTFS Junction 路径收敛守卫，官方原命令 `python -B tests/bud02_memory_attribution/verify.py --output D:\nova-tmp\r19-core20-mem\bud02` 实跑退出码 `0`（`BUD-02 ALL PASS`）。
 
 ---
 
@@ -171,10 +190,10 @@
 | 10 正式集成 | 直接通过正式消费者 `Runtime2DApp` 公开入口验证全部 4 阶段分配与 `TelemetryCollector` 挂载开关对照 | `RUN-C20-06`（`Runtime2DApp::InitializeWithWorkers/FeedKey/FeedPointer*/StepFixedTicks/RenderFrame/CopyMemorySnapshot/AttachTelemetryCollector/RebindDevice/Shutdown`） | 通过 | 外部正式游戏导出包整局内存归因归 `BUD-02` / 产品验证 |
 | 11 真实制品 | 锁定源码基线 `b5680c0`、工具链、编译开关、零 STL 静态与符号审计（`STL_VIOLATIONS=0`、`dumpbin` `0`、`llvm-nm` `0`）、`Shipping` 零泄漏符号与制品 SHA-256 | `RUN-C20-01`、`RUN-C20-04`、`RUN-C20-06` | 通过 | 无 |
 | 12 可观测性 | 每次实跑绑定运行号、退出码、原始日志与 JSON 摘要 SHA-256、分阶段分域实测表及未测路径清单 | `RUN-C20-01..07` 与 `%TEMP%\nova-core-20\` 完整留档 | 通过 | 无 |
-| 13 自动化回归 | `check_docs.py`、`scripts` 122 单测、`tests/diagnostics/verify.py`、`bud02` 8 单测全过；**未修改 `tests/bud02_memory_attribution/verify.py` 退出码 `1`** | `RUN-C20-01`（PASS）、`RUN-C20-02`（PASS）、`RUN-C20-03`（**FAIL/BLOCKED**：Chrome `159.0.8154.113` 未登记）、`RUN-C20-04`（CMake+Chrome 诊断复跑 PASS）、`RUN-C20-07`（PASS） | 阻塞 | 缺口：`tests/bud02_memory_attribution/verify.py:382` 白名单未含 Chrome `159.0.8154.113`；负责人：`high20-*` 认领释放后的 `BUD-02`/测试维护方；复测条件：登记 `159.0.8154.113`（或统一主测机浏览器版本）后原命令 `python -B tests/bud02_memory_attribution/verify.py` 退出码 `0` |
-| 14 兼容 | 零公共头/ABI/依赖方向变更，写集严格限定 `reports/core/CORE-20.md` | `git status --short` 仅含本报告，零源码改动 | 通过 | 无 |
-| 15 独立复核 | 待 `@rev-r3-sim` 独立复核本报告、实跑日志与 `bud02_memory_attribution/verify.py` 白名单阻塞裁决 | 待填 | 未测 | 负责人：`@rev-r3-sim`；复测条件：核对基线 `b5680c0`、写集唯一性、复跑 `tests/diagnostics/verify.py` 与 `probe_core20.cpp` 并裁决 `CORE-20` 状态 |
+| 13 自动化回归 | `bud02_memory_attribution/verify.py` LIVE Chrome CLI、`test_heap_counters.py` + `test_browser_host.py`、`tests/diagnostics/verify.py`、`tests/harden_diag/verify.py`、`tests/memory_domains/verify.py`、`check_docs.py` 与 `scripts` 176 单测全绿 | `RUN-C20-08`（LIVE Chrome `BUD-02 ALL PASS`，退出码 `0`）、`RUN-C20-09`（`13/13` PASS + 无 PIL 回退对等）、`RUN-C20-10`（`diagnostics` PASS）、`RUN-C20-11`（`harden_diag` 4 档 PASS）、`RUN-C20-12`（`memory_domains` 23/23 + `check_docs` PASS）；保留历史 `RUN-C20-03` 阻塞记录供追溯 | 通过 | 无（原 `RUN-C20-03` 白名单阻塞已闭环） |
+| 14 兼容 | 精确保持 `engine/diagnostics/` 7 个公共头、零 ABI/依赖方向变更、严格 ADR-0012 零 STL、0 Shipping 开发符号 | 写集严格限定 R19 授权文件；`tests/diagnostics/verify.py` 7 头 × 3 模式独编与 Shipping `llvm-nm` 净检通过 | 通过 | 无 |
+| 15 独立复核 | 待 `@rev-r19-b` 独立复核本报告、R19 提交与实跑证据并确认 `CORE-20 -> Done` | 待填 | 未测 | 负责人：`@rev-r19-b`；复测条件：核对基线 `09c7af2`、写集合规性、复跑 `bud02` / `diagnostics` / `harden_diag` / `memory_domains` / `check_docs` 并裁决 `CORE-20 -> Done` |
 
 ### 独立复核意见
 
-*待 `@rev-r3-sim` 填写复核日期、复现命令、分项意见与最终裁决。*
+*待 `@rev-r19-b` 填写复核日期、复现命令、分项意见与最终裁决。*
