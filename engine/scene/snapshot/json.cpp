@@ -22,22 +22,63 @@ struct Document {
 constexpr uint32_t kEmptyDocBucket = UINT32_MAX;
 uint32_t ComputeDocBucketCount(uint32_t capacity) noexcept {
     uint32_t buckets = 8u;
-    const uint32_t target = capacity * 2u;
-    while (buckets < target) {
+    const uint32_t target = capacity <= (UINT32_MAX / 2u) ? (capacity * 2u) : UINT32_MAX;
+    while (buckets < target && buckets < (1u << 30)) {
         buckets <<= 1u;
     }
     return buckets;
 }
+bool ValidateJsonUtf8NoNul(StringView json, uint32_t& errorPos) noexcept {
+    const auto* data = reinterpret_cast<const uint8_t*>(json.Data());
+    const size_t size = json.Size();
+    if (size != 0u && data == nullptr) {
+        errorPos = 0u;
+        return false;
+    }
+    size_t offset = 0u;
+    while (offset < size) {
+        if (data[offset] == 0u) {
+            errorPos = offset > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(offset);
+            return false;
+        }
+        const Utf8Decoded decoded = DecodeUtf8(data, size, offset);
+        if (decoded.error != Utf8Error::Ok) {
+            errorPos = offset > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(offset);
+            return false;
+        }
+        offset += decoded.byteLength;
+    }
+    return true;
+}
+// Non-recursive schema-1 parser (fixed max structural nesting depth 4: root -> entities -> entity -> local).
 class Reader {
 public:
     explicit Reader(StringView source) : m_source(source) {}
     Result<void> Parse(Document& doc) {
-        if (!Eat("{") || !Eat("\"schema\"") || !Eat(":") || !Eat("1") || !Eat(",") || !Eat("\"entities\"") ||
-            !Eat(":") || !Eat("[")) {
+        if (m_source.Size() > UINT32_MAX) {
+            return Bad();
+        }
+        if (!Eat("{") || !Eat("\"schema\"") || !Eat(":")) {
+            return Bad();
+        }
+        Eat("");
+        const uint32_t schemaOffset = m_pos;
+        int32_t schema = 0;
+        if (!Integer(schema)) {
+            return Bad();
+        }
+        if (schema != scene::kSnapshotSchemaVersion) {
+            return scene::Fail(ErrorCode::VersionMismatch, "schema", schemaOffset);
+        }
+        if (!Eat(",") || !Eat("\"entities\"") || !Eat(":") || !Eat("[")) {
             return Bad();
         }
         if (!Eat("]")) {
             do {
+                Eat("");
+                if (Peek() != '{') {
+                    return Bad();
+                }
                 if (doc.count == doc.entries.Size()) {
                     return scene::Fail(ErrorCode::OutOfCapacity, "entities", m_pos);
                 }
@@ -105,6 +146,7 @@ private:
         return true;
     }
     bool Uuid(EntityUUID& out, uint32_t& offset, bool nullable) {
+        out = {};
         if (nullable && Eat("null")) {
             return true;
         }
@@ -207,14 +249,20 @@ private:
                 ++m_pos;
             }
         }
-        char text[48]{};
+        char text[64]{};
         if (m_pos - start >= sizeof(text)) {
             return false;
         }
         memcpy(text, m_source.Data() + start, m_pos - start);
         char* end = nullptr;
         out = strtof(text, &end);
-        return end == text + (m_pos - start) && isfinite(out);
+        if (end != text + (m_pos - start) || !isfinite(out)) {
+            return false;
+        }
+        if (out == 0.0f) {
+            out = 0.0f;
+        }
+        return true;
     }
     StringView m_source;
     uint32_t m_pos = 0;
@@ -254,9 +302,19 @@ Result<String> scene::Encode(const SceneWorld& world, AllocatorContext allocator
     if (!json.TryAppend("{\"schema\":1,\"entities\":[")) {
         return oom;
     }
+    static_assert(sizeof(int) >= sizeof(int32_t));
     for (unsigned i = 0; i < rows.Size(); ++i) {
         const SnapshotRow& row = rows[i];
         const Transform2D& m = row.local;
+        if (!row.id.Valid()) {
+            return scene::Fail(ErrorCode::InvalidEncoding, "uuid", i);
+        }
+        if (!Hierarchy::Finite(m)) {
+            return scene::Fail(ErrorCode::InvalidEncoding, "transform", i);
+        }
+        if (row.parent.Valid() && !world.Resolve(row.parent).IsValid()) {
+            return scene::Fail(ErrorCode::MissingDependency, "parent", i);
+        }
         if (row.data.target.Valid() && !world.Resolve(row.data.target).IsValid()) {
             return scene::Fail(ErrorCode::MissingDependency, "target", i);
         }
@@ -287,9 +345,23 @@ Result<WorldKey> WorldManager::Restore(WorldKey current, StringView json) {
         return scene::Fail(ErrorCode::InvalidState, "restore barrier");
     }
     const uint32_t capacity = slot->instance->Entities().Capacity();
+    if (!capacity || capacity > kWorldEntityCapacityLimit) {
+        return scene::Fail(ErrorCode::InvalidState, "world capacity");
+    }
     const uint32_t jsonSlots = capacity > kMaxEntities ? capacity : kMaxEntities;
-    if (json.Size() > jsonSlots * kJsonBytesPerSlot) {
+    size_t maxJsonBytes = 0;
+    if (!CheckByteSize(jsonSlots, kJsonBytesPerSlot, maxJsonBytes) || maxJsonBytes > UINT32_MAX) {
+        return scene::Fail(ErrorCode::Overflow, "json");
+    }
+    if (json.Size() > maxJsonBytes) {
         return scene::Fail(ErrorCode::OutOfCapacity, "json");
+    }
+    if (json.IsEmpty()) {
+        return scene::Fail(ErrorCode::InvalidEncoding, "scene JSON", 0u);
+    }
+    uint32_t utf8ErrorPos = 0u;
+    if (!ValidateJsonUtf8NoNul(json, utf8ErrorPos)) {
+        return scene::Fail(ErrorCode::InvalidEncoding, "scene JSON", utf8ErrorPos);
     }
     const WorldKey next = PackWorld(static_cast<uint16_t>(current & 0xffff), slot->generation + 1);
     if (!next) {

@@ -33,15 +33,30 @@ struct Writer {
 struct Reader {
     Span<const uint8_t> bytes;
     size_t pos = 0;
-    uint64_t Read(unsigned width = 8) {
+    size_t Remaining() const noexcept {
+        return pos <= bytes.Size() ? (bytes.Size() - pos) : 0u;
+    }
+    bool Read(uint64_t& out, unsigned width = 8) noexcept {
+        if (!width || width > 8u || width > Remaining()) {
+            return false;
+        }
         uint64_t value = 0;
         for (unsigned i = 0; i < width; ++i) {
-            value |= uint64_t{bytes[pos++]} << (i * 8);
+            value |= uint64_t{bytes[pos++]} << (i * 8u);
         }
-        return value;
+        out = value;
+        return true;
     }
-    uint32_t U32() {
-        return static_cast<uint32_t>(Read(4));
+    bool U32(uint32_t& out) noexcept {
+        uint64_t value = 0;
+        if (!Read(value, 4u)) {
+            return false;
+        }
+        out = static_cast<uint32_t>(value);
+        return true;
+    }
+    bool U64(uint64_t& out) noexcept {
+        return Read(out, 8u);
     }
 };
 uint32_t Bits(float x) {
@@ -51,6 +66,211 @@ uint32_t Bits(float x) {
         memcpy(&bits, &x, 4);
     }
     return bits;
+}
+bool IsCanonicalFloatValue(uint64_t value) noexcept {
+    if (value > UINT32_MAX) {
+        return false;
+    }
+    const uint32_t bits = static_cast<uint32_t>(value);
+    // Reject NaN/Inf (exponent 0xFF) and non-canonical -0.0f.
+    if ((bits & 0x7F800000u) == 0x7F800000u || bits == 0x80000000u) {
+        return false;
+    }
+    return true;
+}
+uint64_t ReadU64At(Span<const uint8_t> bytes, size_t offset) noexcept {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8u; ++i) {
+        value |= uint64_t{bytes[offset + i]} << (i * 8u);
+    }
+    return value;
+}
+constexpr size_t kCanonicalEntityStride = 13u * kCanonicalRecordBytes;
+EntityUUID CanonicalEntityIdAt(Span<const uint8_t> bytes, size_t tableStart, uint32_t idx) noexcept {
+    const size_t base = tableStart + static_cast<size_t>(idx) * kCanonicalEntityStride;
+    return EntityUUID{ReadU64At(bytes, base + 3u), ReadU64At(bytes, base + 14u)};
+}
+EntityUUID CanonicalEntityParentAt(Span<const uint8_t> bytes, size_t tableStart, uint32_t idx) noexcept {
+    const size_t base = tableStart + static_cast<size_t>(idx) * kCanonicalEntityStride;
+    return EntityUUID{ReadU64At(bytes, base + 25u), ReadU64At(bytes, base + 36u)};
+}
+uint32_t FindCanonicalEntity(Span<const uint8_t> bytes, size_t tableStart, uint32_t count, EntityUUID target) noexcept {
+    uint32_t lo = 0;
+    uint32_t hi = count;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const EntityUUID id = CanonicalEntityIdAt(bytes, tableStart, mid);
+        if (id == target) {
+            return mid;
+        }
+        if (id.Before(target)) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return UINT32_MAX;
+}
+bool ValidateCanonicalParents(Span<const uint8_t> bytes, size_t tableStart, uint32_t count) noexcept {
+    constexpr uint32_t kStateWords = (kWorldEntityCapacityLimit + 31u) / 32u;
+    uint64_t states[kStateWords];
+    const uint32_t usedWords = (count + 31u) / 32u;
+    memset(states, 0, static_cast<size_t>(usedWords) * sizeof(uint64_t));
+    auto getState = [&](uint32_t idx) noexcept -> uint32_t {
+        return static_cast<uint32_t>((states[idx >> 5u] >> ((idx & 31u) * 2u)) & 3u);
+    };
+    auto setState = [&](uint32_t idx, uint32_t val) noexcept {
+        const uint32_t shift = (idx & 31u) * 2u;
+        states[idx >> 5u] = (states[idx >> 5u] & ~(UINT64_C(3) << shift)) | (uint64_t{val} << shift);
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        if (getState(i) == 2u) {
+            continue;
+        }
+        uint32_t cur = i;
+        while (cur != UINT32_MAX && getState(cur) == 0u) {
+            setState(cur, 1u);
+            const EntityUUID parent = CanonicalEntityParentAt(bytes, tableStart, cur);
+            if (!parent.Valid()) {
+                cur = UINT32_MAX;
+                break;
+            }
+            cur = FindCanonicalEntity(bytes, tableStart, count, parent);
+            if (cur == UINT32_MAX) {
+                return false;
+            }
+        }
+        if (cur != UINT32_MAX && getState(cur) == 1u) {
+            return false;
+        }
+        uint32_t mark = i;
+        while (mark != cur) {
+            setState(mark, 2u);
+            const EntityUUID parent = CanonicalEntityParentAt(bytes, tableStart, mark);
+            if (!parent.Valid()) {
+                break;
+            }
+            mark = FindCanonicalEntity(bytes, tableStart, count, parent);
+        }
+    }
+    return true;
+}
+bool ValidateCanonical(Span<const uint8_t> bytes) noexcept {
+    constexpr size_t kMinCanonicalBytes = 13u * kCanonicalRecordBytes;
+    if (bytes.Size() < kMinCanonicalBytes || (bytes.Size() % kCanonicalRecordBytes) != 0u) {
+        return false;
+    }
+    Reader in{bytes};
+    auto expectRecord = [&](Field field, uint16_t index, uint64_t& value) noexcept -> bool {
+        uint64_t rawField = 0;
+        uint64_t rawIndex = 0;
+        if (!in.Read(rawField, 1u) || !in.Read(rawIndex, 2u) || !in.Read(value, 8u)) {
+            return false;
+        }
+        return rawField == static_cast<uint64_t>(field) && rawIndex == static_cast<uint64_t>(index);
+    };
+    auto expectU32 = [&](Field field, uint16_t index, uint64_t& value) noexcept -> bool {
+        return expectRecord(field, index, value) && value <= UINT32_MAX;
+    };
+    auto expectFloat = [&](Field field, uint16_t index) noexcept -> bool {
+        uint64_t value = 0;
+        return expectRecord(field, index, value) && IsCanonicalFloatValue(value);
+    };
+    auto expectUuid = [&](Field field, uint32_t entityIndex, EntityUUID& out) noexcept -> bool {
+        const uint16_t hiIdx = static_cast<uint16_t>(entityIndex * 2u);
+        const uint16_t loIdx = static_cast<uint16_t>(entityIndex * 2u + 1u);
+        return expectRecord(field, hiIdx, out.high) && expectRecord(field, loIdx, out.low);
+    };
+
+    uint64_t v = 0;
+    if (!expectRecord(Field::Tick, 0u, v) || !expectU32(Field::Total, 0u, v) || !expectU32(Field::Random, 0u, v) ||
+        !expectU32(Field::Consumed, 0u, v) || !expectU32(Field::Delivered, 0u, v) ||
+        !expectU32(Field::Position, 0u, v) || !expectU32(Field::Remainder, 0u, v) ||
+        !expectU32(Field::Velocity, 0u, v) || !expectRecord(Field::RngState, 0u, v) ||
+        !expectRecord(Field::RngIncrement, 0u, v)) {
+        return false;
+    }
+
+    uint64_t entityCount64 = 0;
+    if (!expectRecord(Field::Entities, 0u, entityCount64) || entityCount64 > kWorldEntityCapacityLimit) {
+        return false;
+    }
+    const uint32_t entityCount = static_cast<uint32_t>(entityCount64);
+    size_t entityBytes = 0;
+    if (!CheckByteSize(entityCount, kCanonicalEntityStride, entityBytes) ||
+        in.Remaining() < 2u * kCanonicalRecordBytes || entityBytes > in.Remaining() - 2u * kCanonicalRecordBytes) {
+        return false;
+    }
+    const size_t entityTableStart = in.pos;
+    EntityUUID prevId{};
+    bool hasAnyParent = false;
+    for (uint32_t i = 0; i < entityCount; ++i) {
+        EntityUUID id{};
+        EntityUUID parent{};
+        EntityUUID target{};
+        if (!expectUuid(Field::Id, i, id) || !id.Valid() || (i > 0u && !prevId.Before(id))) {
+            return false;
+        }
+        prevId = id;
+        if (!expectUuid(Field::Parent, i, parent)) {
+            return false;
+        }
+        if (parent.Valid()) {
+            if (parent == id) {
+                return false;
+            }
+            hasAnyParent = true;
+        }
+        if (!expectUuid(Field::Target, i, target) || !expectU32(Field::Score, static_cast<uint16_t>(i), v) ||
+            !expectFloat(Field::M00, static_cast<uint16_t>(i)) || !expectFloat(Field::M01, static_cast<uint16_t>(i)) ||
+            !expectFloat(Field::M02, static_cast<uint16_t>(i)) || !expectFloat(Field::M10, static_cast<uint16_t>(i)) ||
+            !expectFloat(Field::M11, static_cast<uint16_t>(i)) || !expectFloat(Field::M12, static_cast<uint16_t>(i))) {
+            return false;
+        }
+    }
+    if (hasAnyParent && !ValidateCanonicalParents(bytes, entityTableStart, entityCount)) {
+        return false;
+    }
+
+    uint64_t eventCount64 = 0;
+    if (!expectRecord(Field::Events, 0u, eventCount64) || eventCount64 > static_cast<uint64_t>(UINT16_MAX) + 1u) {
+        return false;
+    }
+    const uint32_t eventCount = static_cast<uint32_t>(eventCount64);
+    size_t eventBytes = 0;
+    if (!CheckByteSize(eventCount, 6u * kCanonicalRecordBytes, eventBytes) ||
+        in.Remaining() < kCanonicalRecordBytes || eventBytes > in.Remaining() - kCanonicalRecordBytes) {
+        return false;
+    }
+    for (uint32_t i = 0; i < eventCount; ++i) {
+        const uint16_t idx = static_cast<uint16_t>(i);
+        if (!expectRecord(Field::EventTick, idx, v) || !expectU32(Field::Phase, idx, v) ||
+            !expectU32(Field::Producer, idx, v) || !expectRecord(Field::Source, idx, v) ||
+            !expectU32(Field::Ordinal, idx, v) || !expectU32(Field::Amount, idx, v)) {
+            return false;
+        }
+    }
+
+    uint64_t cmdCount64 = 0;
+    if (!expectRecord(Field::Commands, 0u, cmdCount64) || cmdCount64 > kWorldEntityCapacityLimit) {
+        return false;
+    }
+    const uint32_t cmdCount = static_cast<uint32_t>(cmdCount64);
+    size_t cmdBytes = 0;
+    if (!CheckByteSize(cmdCount, 6u * kCanonicalRecordBytes, cmdBytes) || cmdBytes != in.Remaining()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < cmdCount; ++i) {
+        const uint16_t idx = static_cast<uint16_t>(i);
+        EntityUUID subject{};
+        EntityUUID dest{};
+        if (!expectRecord(Field::Kind, idx, v) || v > static_cast<uint64_t>(EditKind::Reparent) ||
+            !expectUuid(Field::Subject, i, subject) || !expectUuid(Field::Destination, i, dest) ||
+            !expectRecord(Field::Sequence, idx, v)) {
+            return false;
+        }
+    }
+    return in.Remaining() == 0u;
 }
 } // namespace
 Result<Bytes> CanonicalImpl(const SceneWorld& world, const Timeline* timeline, AllocatorContext allocator) {
@@ -65,7 +285,40 @@ Result<Bytes> CanonicalImpl(const SceneWorld& world, const Timeline* timeline, A
     const auto rows = snapshot.Value().Rows();
     const Span<const SceneEvent> events = timeline ? timeline->Facts() : Span<const SceneEvent>{};
     const auto commands = world.Pending();
-    out.ok = out.bytes.Reserve(11 * (13 + rows.Size() * 13 + events.Size() * 6 + commands.Size() * 6));
+    if (rows.Size() > kWorldEntityCapacityLimit) {
+        return Fail(ErrorCode::OutOfCapacity, "canonical entities");
+    }
+    if (events.Size() > static_cast<size_t>(UINT16_MAX) + 1u) {
+        return Fail(ErrorCode::OutOfCapacity, "canonical events");
+    }
+    if (commands.Size() > kWorldEntityCapacityLimit) {
+        return Fail(ErrorCode::OutOfCapacity, "canonical commands");
+    }
+    for (unsigned i = 0; i < rows.Size(); ++i) {
+        const SnapshotRow& row = rows[i];
+        if (!row.id.Valid()) {
+            return Fail(ErrorCode::InvalidEncoding, "entity id", i);
+        }
+        if (!Hierarchy::Finite(row.local)) {
+            return Fail(ErrorCode::InvalidEncoding, "transform", i);
+        }
+    }
+    size_t rowRecords = 0;
+    size_t eventRecords = 0;
+    size_t cmdRecords = 0;
+    size_t totalRecords = 0;
+    size_t totalBytes = 0;
+    if (!CheckByteSize(rows.Size(), 13u, rowRecords) || !CheckByteSize(events.Size(), 6u, eventRecords) ||
+        !CheckByteSize(commands.Size(), 6u, cmdRecords) || !CheckAddSize(13u, rowRecords, totalRecords) ||
+        !CheckAddSize(totalRecords, eventRecords, totalRecords) ||
+        !CheckAddSize(totalRecords, cmdRecords, totalRecords) ||
+        !CheckByteSize(totalRecords, kCanonicalRecordBytes, totalBytes)) {
+        return Fail(ErrorCode::Overflow, "canonical length");
+    }
+    out.ok = out.bytes.Reserve(totalBytes);
+    if (!out.ok) {
+        return Fail(ErrorCode::OutOfMemory, "wire bytes");
+    }
     out.Value(Field::Tick, s.tick);
     out.Value(Field::Total, static_cast<uint32_t>(s.total));
     out.Value(Field::Random, s.random);
@@ -118,18 +371,25 @@ Result<Bytes> Canonical(const SceneWorld& world, AllocatorContext allocator) {
     return CanonicalImpl(world, nullptr, allocator);
 }
 Result<Optional<Difference>> Compare(Span<const uint8_t> expected, Span<const uint8_t> actual) {
-    if (expected.IsEmpty() || actual.IsEmpty() || expected.Size() % 11 || actual.Size() % 11 ||
-        expected[0] != static_cast<uint8_t>(Field::Tick) || actual[0] != expected[0]) {
+    if (!ValidateCanonical(expected) || !ValidateCanonical(actual)) {
         return Fail(ErrorCode::InvalidEncoding, "canonical record");
     }
     Reader left{expected}, right{actual};
     uint64_t tick = 0;
-    while (left.pos < expected.Size() && right.pos < actual.Size()) {
-        const auto field = static_cast<Field>(left.Read(1));
-        const auto index = static_cast<uint32_t>(left.Read(2));
-        const auto other = static_cast<Field>(right.Read(1));
-        const auto otherIndex = right.Read(2);
-        const uint64_t a = left.Read(), b = right.Read();
+    while (left.Remaining() >= kCanonicalRecordBytes && right.Remaining() >= kCanonicalRecordBytes) {
+        uint64_t fieldRaw = 0;
+        uint64_t indexRaw = 0;
+        uint64_t a = 0;
+        uint64_t otherRaw = 0;
+        uint64_t otherIndex = 0;
+        uint64_t b = 0;
+        if (!left.Read(fieldRaw, 1u) || !left.Read(indexRaw, 2u) || !left.Read(a, 8u) ||
+            !right.Read(otherRaw, 1u) || !right.Read(otherIndex, 2u) || !right.Read(b, 8u)) {
+            return Fail(ErrorCode::InvalidEncoding, "canonical record");
+        }
+        const auto field = static_cast<Field>(fieldRaw);
+        const auto index = static_cast<uint32_t>(indexRaw);
+        const auto other = static_cast<Field>(otherRaw);
         if (field == Field::Tick) {
             tick = a;
         }
@@ -154,10 +414,14 @@ Result<Bytes> RecordReplay(const InputLog& log, AllocatorContext allocator) {
     }
     size_t payloadBytes = 0;
     size_t totalBytes = 0;
-    if (!CheckByteSize(commands.Size(), 24u, payloadBytes) || !CheckAddSize(72u, payloadBytes, totalBytes)) {
+    if (!CheckByteSize(commands.Size(), kReplayCommandBytes, payloadBytes) ||
+        !CheckAddSize(kReplayHeaderBytes, payloadBytes, totalBytes)) {
         return Fail(ErrorCode::Overflow, "replay length");
     }
     out.ok = out.bytes.Reserve(totalBytes);
+    if (!out.ok) {
+        return Fail(ErrorCode::OutOfMemory, "wire bytes");
+    }
     out.Write(h.format, 4);
     out.Write(h.build, 4);
     out.Write(h.scriptMode, 4);
@@ -182,22 +446,26 @@ Result<Bytes> RecordReplay(const InputLog& log, AllocatorContext allocator) {
 }
 namespace {
 Result<InputLog> LoadReplayImpl(Span<const uint8_t> bytes, const ReplayHeader& expected, AllocatorContext allocator) {
-    if (bytes.Size() < 72) {
+    if (bytes.Size() < kReplayHeaderBytes) {
         return Fail(ErrorCode::InvalidEncoding, "replay header");
     }
     Reader in{bytes};
-    const ReplayHeader h{in.U32(),  in.U32(),  in.U32(),  in.U32(),  in.U32(),  in.U32(),
-                         in.Read(), in.Read(), in.Read(), in.Read(), in.Read(), in.U32()};
+    ReplayHeader h{};
+    uint32_t count = 0;
+    if (!in.U32(h.format) || !in.U32(h.build) || !in.U32(h.scriptMode) || !in.U32(h.inputMap) ||
+        !in.U32(h.algorithm) || !in.U32(h.hz) || !in.U64(h.seed) || !in.U64(h.stream) || !in.U64(h.api) ||
+        !in.U64(h.bundle) || !in.U64(h.sceneHash) || !in.U32(h.floatMode) || !in.U32(count)) {
+        return Fail(ErrorCode::InvalidEncoding, "replay header");
+    }
     if (h != expected || h.format != 1 || h.algorithm != Pcg32::kAlgorithmVersion || h.scriptMode || h.floatMode ||
         !h.hz || h.hz > 1000000) {
         return Fail(ErrorCode::VersionMismatch, "replay header");
     }
-    const uint32_t count = in.U32();
     const uint32_t limit = allocator.IsValid() ? InputLog::kMaxCommands : InputLog::kInlineCapacity;
     size_t payloadBytes = 0;
     size_t totalBytes = 0;
-    if (count > limit || !CheckByteSize(count, 24u, payloadBytes) || !CheckAddSize(72u, payloadBytes, totalBytes) ||
-        bytes.Size() != totalBytes) {
+    if (count > limit || !CheckByteSize(count, kReplayCommandBytes, payloadBytes) ||
+        !CheckAddSize(kReplayHeaderBytes, payloadBytes, totalBytes) || bytes.Size() != totalBytes) {
         return Fail(ErrorCode::InvalidEncoding, "replay length");
     }
     InputLog log(h, allocator);
@@ -208,7 +476,14 @@ Result<InputLog> LoadReplayImpl(Span<const uint8_t> bytes, const ReplayHeader& e
         }
     }
     for (uint32_t i = 0; i < count; ++i) {
-        const ExternalCommand cmd{in.Read(), in.U32(), in.Read(), static_cast<int32_t>(in.U32())};
+        uint64_t targetTick = 0;
+        uint32_t sourceOrder = 0;
+        uint64_t sequence = 0;
+        uint32_t amountBits = 0;
+        if (!in.U64(targetTick) || !in.U32(sourceOrder) || !in.U64(sequence) || !in.U32(amountBits)) {
+            return Fail(ErrorCode::InvalidEncoding, "replay command", i);
+        }
+        const ExternalCommand cmd{targetTick, sourceOrder, sequence, static_cast<int32_t>(amountBits)};
         auto added = log.Record(cmd);
         if (!added) {
             return added.GetError();

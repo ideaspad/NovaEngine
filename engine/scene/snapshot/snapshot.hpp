@@ -2,6 +2,11 @@
 #include "../tick/timeline.hpp"
 #include "../world/world.hpp"
 namespace nova::scene {
+inline constexpr int32_t kSnapshotSchemaVersion = 1;
+inline constexpr size_t kCanonicalRecordBytes = 11u;
+inline constexpr size_t kReplayHeaderBytes = 72u;
+inline constexpr size_t kReplayCommandBytes = 24u;
+
 // Schema 1 uses an ordered JSON subset. Error.position is a zero-based byte offset.
 [[nodiscard]] Result<String> Encode(const SceneWorld& world, AllocatorContext allocator);
 
