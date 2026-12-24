@@ -86,3 +86,33 @@ if(NOVA_BUILD_P23_LIVE_RUNTIME_E2E)
         )
     endif()
 endif()
+
+if(NOT TARGET nova_runtime_2d)
+    if(WIN32)
+        set(CMAKE_OBJECT_PATH_MAX 220)
+    endif()
+    set(NOVA_RUNTIME_2D_ENABLE_UI OFF CACHE BOOL "" FORCE)
+    set(NOVA_BUILD_RUNTIME_2D_TESTS OFF CACHE BOOL "" FORCE)
+    set(NOVA_BUILD_RUNTIME_2D_GPU_VERIFY OFF CACHE BOOL "" FORCE)
+    set(NOVA_BUILD_RUNTIME_2D_SHIPPING_PROBE OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${NOVA_REPO_ROOT}/engine/runtime_2d" "${CMAKE_BINARY_DIR}/_r2d" EXCLUDE_FROM_ALL)
+endif()
+if(NOT TARGET nova_renderer_2d_geometry)
+    add_subdirectory("${NOVA_REPO_ROOT}/engine/rendering/renderer_2d/geometry" "${CMAKE_BINARY_DIR}/_p/g" EXCLUDE_FROM_ALL)
+endif()
+add_executable(test_tween_painter_w10
+    "${CMAKE_CURRENT_LIST_DIR}/test_tween_painter_w10.cpp"
+)
+target_link_libraries(test_tween_painter_w10 PRIVATE
+    nova_runtime_2d
+    nova_presentation_tween
+    nova_renderer_2d_geometry
+)
+nova_apply_own_target_options(test_tween_painter_w10)
+if(EMSCRIPTEN)
+    set_target_properties(test_tween_painter_w10 PROPERTIES SUFFIX ".js")
+    target_link_options(test_tween_painter_w10 PRIVATE
+        -sENVIRONMENT=node -sNODERAWFS=1 -sWASM_ASYNC_COMPILATION=0
+        -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sEXIT_RUNTIME=1
+    )
+endif()

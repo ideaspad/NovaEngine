@@ -3,9 +3,233 @@
 #include "presentation/ui_slot/live_ui_slot.hpp"
 #include "presentation/material_override/live_material_override.hpp"
 
+namespace nova::runtime2d::internal {
+[[nodiscard]] Runtime2DAppImpl* LookupRuntimeImplByRenderer(const Renderer2D* key) noexcept;
+} // namespace nova::runtime2d::internal
+
 namespace nova::runtime2d {
 
 using namespace internal;
+
+namespace {
+
+inline constexpr uint16_t kTweenFlagLoopModeMask = 0x0007u;
+inline constexpr uint16_t kTweenFlagInfinite = 0x0008u;
+inline constexpr uint16_t kTweenFlagStartReversed = 0x0010u;
+inline constexpr uint16_t kTweenFlagExplicitSpeed = 0x0020u;
+inline constexpr uint16_t kTweenFlagAllowedMask = 0x003Fu;
+
+inline constexpr uint16_t kTweenCtrlFlagExtended = 0x0001u;
+
+[[nodiscard]] tween::CubicBezierEaseParams UnpackCubicBezierQ3_12(uint64_t packed) noexcept {
+    const auto unpackLane = [](uint64_t bits, unsigned shift) noexcept -> double {
+        const uint16_t raw = static_cast<uint16_t>((bits >> shift) & UINT64_C(0xFFFF));
+        const int16_t signedVal = static_cast<int16_t>(raw);
+        return static_cast<double>(signedVal) / 4096.0;
+    };
+    return tween::CubicBezierEaseParams{
+        unpackLane(packed, 0u),
+        unpackLane(packed, 16u),
+        unpackLane(packed, 32u),
+        unpackLane(packed, 48u),
+    };
+}
+
+[[nodiscard]] uint16_t PackCubicBezierLaneQ3_12(float v) noexcept {
+    if (!isfinite(v)) {
+        // Encode an out-of-range sentinel (-7.99975) so fail-closed x1/x2 validation rejects it.
+        return static_cast<uint16_t>(static_cast<int16_t>(-32767));
+    }
+    double scaled = static_cast<double>(v) * 4096.0;
+    if (scaled > 32767.0) scaled = 32767.0;
+    if (scaled < -32768.0) scaled = -32768.0;
+    const int32_t rounded = static_cast<int32_t>(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+    return static_cast<uint16_t>(static_cast<int16_t>(rounded));
+}
+
+void ReclaimDeadTweenRecords(internal::LivePresentationBundle& b) noexcept {
+    if (!b.tweenEngine) {
+        return;
+    }
+    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+        auto& rec = b.activeTweens[ti];
+        if (rec.active && !b.tweenEngine->IsAlive(rec.handle)) {
+            rec = internal::LiveTweenRecord{};
+        }
+    }
+}
+
+void ClearTweenRecordsForHandle(internal::LivePresentationBundle& b, tween::TweenHandle handle) noexcept {
+    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+        if (b.activeTweens[ti].active && b.activeTweens[ti].handle == handle) {
+            b.activeTweens[ti] = internal::LiveTweenRecord{};
+        }
+    }
+}
+
+void UpdateTweenRecordsHandle(internal::LivePresentationBundle& b, tween::TweenHandle oldHandle,
+                              tween::TweenHandle newHandle) noexcept {
+    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+        if (b.activeTweens[ti].active && b.activeTweens[ti].handle == oldHandle) {
+            b.activeTweens[ti].handle = newHandle;
+        }
+    }
+}
+
+[[nodiscard]] Result<tween::TweenHandle> SubmitComposedTweenPlan(
+    Runtime2DAppImpl& impl, const tween::TweenPlan& plan, const tween::SubmitOptions& options,
+    const tween::TweenSequencePlan* seqPtr, const tween::TweenGroup* groupPtr) noexcept {
+    Result<internal::LivePresentationBundle*> ready = impl.EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    auto& b = *ready.Value();
+    if (!b.presentationScene || !b.tweenEngine || b.presentationScene->World() != impl.activeWorldKey) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime not ready for active world", 150u);
+    }
+    if (!plan.IsSealed() || plan.SegmentCount() == 0u || plan.TrackCount() == 0u) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "composed tween plan must be sealed and non-empty", 151u);
+    }
+    uint64_t speedFixed = tween::kSpeedScale;
+    if (!tween::CheckedSpeedToFixed(options.speed, speedFixed)) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid composed tween playback rate", 152u);
+    }
+    if (b.nextPlaybackId == 0u || b.nextPlaybackId >= UINT32_MAX) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "tween playback id exhausted", 153u);
+    }
+
+    const uint64_t worldKey = impl.activeWorldKey != 0u ? impl.activeWorldKey : 1u;
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    ReclaimDeadTweenRecords(b);
+
+    // Preflight every track BEFORE submitting anything to TweenEngine so failure performs zero mutations.
+    const size_t trackCount = plan.tracks.Size();
+    if (trackCount > b.activeTweens.Size()) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "composed tween track count exceeds runtime capacity", 154u);
+    }
+    for (size_t i = 0u; i < trackCount; ++i) {
+        const tween::PropertyBindingKey& key = plan.tracks[i].binding;
+        if (key.target.leaseGeneration != worldKey) {
+            return MakeRuntimeError(ErrorCode::CrossContext, "composed tween target belongs to another world", 155u);
+        }
+        const ErrorCode bindErr = b.tweenPropertyBridge.ValidateTarget(key);
+        if (bindErr != ErrorCode::Ok) {
+            return MakeRuntimeError(bindErr, "composed tween target validation failed", static_cast<uint32_t>(i + 1u));
+        }
+        // Check intra-plan cross-component aliasing on the same physical channel.
+        for (size_t j = 0u; j < i; ++j) {
+            const tween::PropertyBindingKey& other = plan.tracks[j].binding;
+            if (other.target.entityHandleRaw == key.target.entityHandleRaw && other.fieldId == key.fieldId &&
+                other.target.componentStableKey != key.target.componentStableKey) {
+                return MakeRuntimeError(ErrorCode::InvalidArgument,
+                                        "composed tween aliases one property across different components",
+                                        static_cast<uint32_t>(i + 1u));
+            }
+        }
+        // Check active cross-component aliasing on the same physical channel.
+        if (options.conflictPolicy != tween::ConflictPolicy::Additive) {
+            for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+                const auto& rec = b.activeTweens[ti];
+                if (rec.active && rec.worldKey == worldKey && rec.binding.fieldId == key.fieldId &&
+                    rec.binding.target.entityHandleRaw == key.target.entityHandleRaw &&
+                    rec.binding.target.componentStableKey != key.target.componentStableKey) {
+                    return MakeRuntimeError(ErrorCode::InvalidArgument,
+                                            "composed tween aliases active writer with different component key",
+                                            static_cast<uint32_t>(i + 1u));
+                }
+            }
+        }
+    }
+
+    // Verify slot budget (counting free slots plus exact same-key slots that Replace will reclaim).
+    size_t availableSlots = 0u;
+    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+        const auto& rec = b.activeTweens[ti];
+        if (!rec.active) {
+            ++availableSlots;
+            continue;
+        }
+        if (options.conflictPolicy == tween::ConflictPolicy::Replace && rec.worldKey == worldKey) {
+            for (size_t i = 0u; i < trackCount; ++i) {
+                const auto& key = plan.tracks[i].binding;
+                if (rec.binding.target.entityHandleRaw == key.target.entityHandleRaw &&
+                    rec.binding.target.componentStableKey == key.target.componentStableKey &&
+                    rec.binding.fieldId == key.fieldId) {
+                    ++availableSlots;
+                    break;
+                }
+            }
+        }
+    }
+    if (availableSlots < trackCount) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "insufficient runtime tween tracking slots", 156u);
+    }
+
+    tween::SubmitOptions effOpts = options;
+    const bool assignedScope = (effOpts.scopeId == 0u);
+    if (assignedScope) {
+        effOpts.scopeId = b.nextTweenScopeId;
+    }
+    if (!effOpts.ownerTarget.IsValid()) {
+        effOpts.ownerTarget = plan.tracks[0].binding.target;
+    }
+
+    Result<tween::RequestTicket> submitRes = Result<tween::RequestTicket>::Failure(
+        MakeRuntimeError(ErrorCode::InvalidArgument, "missing composed tween source", 157u));
+    if (seqPtr != nullptr) {
+        submitRes = b.tweenEngine->SubmitSequence(*seqPtr, effOpts);
+    } else if (groupPtr != nullptr) {
+        submitRes = b.tweenEngine->SubmitGroup(*groupPtr, effOpts);
+    } else {
+        submitRes = b.tweenEngine->Submit(plan, effOpts);
+    }
+    if (submitRes.IsErr()) {
+        return submitRes.GetError();
+    }
+
+    const Result<void> committed = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    const tween::ResolveResult actual = b.tweenEngine->Resolve(submitRes.Value());
+    if (committed.IsErr() || actual.status != tween::ResolveStatus::Succeeded || !actual.handle.IsValid()) {
+        return committed.IsErr() ? committed.GetError()
+                                 : (!actual.error.IsOk() ? actual.error
+                                                         : MakeRuntimeError(ErrorCode::InternalError,
+                                                                            "composed tween commit failed", 158u));
+    }
+
+    if (assignedScope) {
+        ++b.nextTweenScopeId;
+    }
+    ReclaimDeadTweenRecords(b);
+
+    const uint64_t instId = b.nextPlaybackId++;
+    size_t placed = 0u;
+    for (size_t i = 0u; i < trackCount; ++i) {
+        for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+            if (!b.activeTweens[ti].active) {
+                internal::LiveTweenRecord& rec = b.activeTweens[ti];
+                rec = internal::LiveTweenRecord{};
+                rec.active = true;
+                rec.worldKey = worldKey;
+                rec.createdBatchTick = 0u;
+                rec.localRef = 0u;
+                rec.instanceId = instId;
+                rec.binding = plan.tracks[i].binding;
+                rec.handle = actual.handle;
+                ++placed;
+                break;
+            }
+        }
+    }
+    if (placed != trackCount) {
+        ClearTweenRecordsForHandle(b, actual.handle);
+        (void)b.tweenEngine->Stop(actual.handle);
+        (void)b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "runtime tween slot accounting mismatch", 159u);
+    }
+    return actual.handle;
+}
+
+} // namespace
 
 Result<Vec2> internal::SampleLiveVfxAnchor(LivePresentationBundle& b, const LiveVfxSlot& slot) noexcept {
     const auto* node = b.presentationScene ? b.presentationScene->GetNode(slot.anchorEntity) : nullptr;
@@ -416,14 +640,12 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
             }
             case ScriptUnifiedOpCode::PresTweenSequence: {
                 // Reclaim finished/failed tracked tween slots before checking capacity.
+                ReclaimDeadTweenRecords(b);
                 size_t freeTweenIdx = b.activeTweens.Size();
                 for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
-                    auto& rec = b.activeTweens[ti];
-                    if (rec.active && !b.tweenEngine->IsAlive(rec.handle)) {
-                        rec = internal::LiveTweenRecord{};
-                    }
-                    if (!rec.active && freeTweenIdx == b.activeTweens.Size()) {
+                    if (!b.activeTweens[ti].active) {
                         freeTweenIdx = ti;
+                        break;
                     }
                 }
                 if (freeTweenIdx >= b.activeTweens.Size()) {
@@ -436,13 +658,58 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                     rcpt.errorCode = mapNonOkContractError(ErrorCode::InvalidHandle);
                     break;
                 }
-                if (cmd.keyB > UINT32_MAX || cmd.keyA == 0u ||
-                    cmd.u32B >= static_cast<uint32_t>(tween::EaseType::CustomCurve) ||
+                const bool isCubicBezier = (cmd.u32B == static_cast<uint32_t>(tween::EaseType::CubicBezier));
+                const bool isStandardEase = (cmd.u32B < static_cast<uint32_t>(tween::EaseType::CustomCurve));
+                if (cmd.keyB > UINT32_MAX || cmd.keyA == 0u || (!isStandardEase && !isCubicBezier) ||
+                    (cmd.flags & static_cast<uint16_t>(~kTweenFlagAllowedMask)) != 0u ||
                     (cmd.u32A != static_cast<uint32_t>(pc::ClockDomain::VisualFrame) &&
                      cmd.u32A != static_cast<uint32_t>(pc::ClockDomain::UiUnscaled))) {
                     rcpt.errorCode = pc::ContractError::InvalidArgument;
                     break;
                 }
+
+                // Decode Wave 9 repeat/yoyo/ping-pong configuration (100% backward compatible when flags==0, u32C==0).
+                const uint16_t rawLoopMode = static_cast<uint16_t>(cmd.flags & kTweenFlagLoopModeMask);
+                if (rawLoopMode > static_cast<uint16_t>(tween::LoopMode::Incremental)) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                tween::RepeatConfig repeatCfg{};
+                repeatCfg.mode = static_cast<tween::LoopMode>(rawLoopMode);
+                repeatCfg.infinite = (cmd.flags & kTweenFlagInfinite) != 0u;
+                repeatCfg.repeatCount =
+                    (repeatCfg.mode == tween::LoopMode::Once && !repeatCfg.infinite && cmd.u32C == 0u) ? 1u : cmd.u32C;
+                const bool startReversed = (cmd.flags & kTweenFlagStartReversed) != 0u;
+                if (!repeatCfg.IsValid() || (startReversed && repeatCfg.infinite)) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+
+                // Decode Wave 9 playback rate (cmd.f3 == 0 without explicit speed flag defaults to 1.0x).
+                double playbackSpeed = 1.0;
+                const bool explicitSpeed = (cmd.flags & kTweenFlagExplicitSpeed) != 0u;
+                if (!isfinite(cmd.f3) || cmd.f3 < 0.0f) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                if (explicitSpeed || cmd.f3 > 0.0f) {
+                    uint64_t speedFixed = tween::kSpeedScale;
+                    if (!tween::CheckedSpeedToFixed(static_cast<double>(cmd.f3), speedFixed)) {
+                        rcpt.errorCode = pc::ContractError::InvalidArgument;
+                        break;
+                    }
+                    playbackSpeed = static_cast<double>(cmd.f3);
+                }
+
+                tween::CubicBezierEaseParams bezierParams{};
+                if (isCubicBezier) {
+                    bezierParams = UnpackCubicBezierQ3_12(cmd.valueBits);
+                    if (!bezierParams.IsValid()) {
+                        rcpt.errorCode = pc::ContractError::InvalidArgument;
+                        break;
+                    }
+                }
+
                 tween::PropertyBindingKey key{};
                 key.target.entityHandleRaw = target->entity.local.raw;
                 key.target.componentStableKey = cmd.keyA;
@@ -475,7 +742,6 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                     (cmd.u32A == static_cast<uint32_t>(pc::ClockDomain::UiUnscaled))
                         ? tween::TimeDomain::UiUnscaled
                         : tween::TimeDomain::WorldVisual;
-                tween::TweenPlanBuilder builder(allocator, dom, tween::LoopMode::Once, 1u);
                 tween::TimeNs durNs = tween::MillisecondsToNs(250);
                 if (cmd.f2 > 0.0f) {
                     if (!tween::CheckedSecondsToNs(static_cast<double>(cmd.f2), durNs)) {
@@ -483,26 +749,32 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                         break;
                     }
                 }
-                const tween::TweenSegmentSpec seg = tween::TweenSegmentSpec::FromTo(
-                    key, tween::PropertyValue::Scalar(cmd.f0), tween::PropertyValue::Scalar(cmd.f1), durNs,
-                    static_cast<tween::EaseType>(cmd.u32B), 0);
-                Result<void> appRes = builder.Append(seg);
+                const tween::TweenSegmentSpec seg = isCubicBezier
+                    ? tween::TweenSegmentSpec::FromToCubicBezier(
+                          key, tween::PropertyValue::Scalar(cmd.f0), tween::PropertyValue::Scalar(cmd.f1), durNs,
+                          bezierParams, 0)
+                    : tween::TweenSegmentSpec::FromTo(
+                          key, tween::PropertyValue::Scalar(cmd.f0), tween::PropertyValue::Scalar(cmd.f1), durNs,
+                          static_cast<tween::EaseType>(cmd.u32B), 0);
+
+                tween::PlanLimits pl{};
+                tween::TweenSequencePlan seqPlan(allocator, dom, repeatCfg, pl);
+                Result<void> appRes = seqPlan.Append(seg);
                 if (appRes.IsErr()) {
                     rcpt.errorCode = mapNonOkContractError(appRes.Code());
                     break;
                 }
-                tween::TweenPlan plan(allocator);
-                tween::PlanLimits pl{};
-                Result<void> sealRes = builder.Seal(pl, plan);
+                Result<void> sealRes = seqPlan.Seal();
                 if (sealRes.IsErr()) {
                     rcpt.errorCode = mapNonOkContractError(sealRes.Code());
                     break;
                 }
                 tween::SubmitOptions opts{};
                 opts.conflictPolicy = tween::ConflictPolicy::Replace;
-                opts.scopeId = b.nextTweenScopeId++;
+                opts.scopeId = b.nextTweenScopeId;
                 opts.ownerTarget = key.target;
-                Result<tween::RequestTicket> submitRes = b.tweenEngine->Submit(plan, opts);
+                opts.speed = playbackSpeed;
+                Result<tween::RequestTicket> submitRes = b.tweenEngine->SubmitSequence(seqPlan, opts);
                 if (submitRes.IsErr()) {
                     rcpt.errorCode = mapNonOkContractError(submitRes.Code());
                     break;
@@ -513,6 +785,22 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                     rcpt.errorCode = mapNonOkContractError(committed.IsErr() ? committed.Code() : actual.error.code);
                     break;
                 }
+                if (startReversed) {
+                    Result<void> revSetup = b.tweenEngine->Seek(actual.handle, seqPlan.Plan().totalDurationNs);
+                    if (revSetup.IsOk()) {
+                        revSetup = b.tweenEngine->Reverse(actual.handle);
+                    }
+                    if (revSetup.IsOk()) {
+                        revSetup = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+                    }
+                    if (revSetup.IsErr()) {
+                        (void)b.tweenEngine->Stop(actual.handle);
+                        (void)b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+                        rcpt.errorCode = mapNonOkContractError(revSetup.Code());
+                        break;
+                    }
+                }
+                ++b.nextTweenScopeId;
                 const uint64_t instId = b.nextPlaybackId++;
                 internal::LiveTweenRecord& rec = b.activeTweens[freeTweenIdx];
                 rec = internal::LiveTweenRecord{};
@@ -532,7 +820,13 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
             }
             case ScriptUnifiedOpCode::PresTweenControl: {
                 // Aligned with script_world_api.hpp & script_bridge_das.cpp:
-                // cmd.u32A = playGen, cmd.u32B = action (0=Pause, 1=Seek, 2=Stop, 3=Complete), cmd.f3 = seekSec.
+                // cmd.u32A = playGen, cmd.f3 = seekSec or playbackRate.
+                // cmd.flags == 0: 0=Pause, 1=Seek, 2=Stop, 3=Complete.
+                // cmd.flags == 1 (Wave 9 extended): 0=Resume, 1=SetPlaybackRate, 2=Reverse, 3=Restart.
+                if (cmd.flags > kTweenCtrlFlagExtended) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
                 internal::LiveTweenRecord* foundRec = nullptr;
                 if (cmd.keyA != 0u) {
                     for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
@@ -556,45 +850,86 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                     rcpt.errorCode = pc::ContractError::NotFound;
                     break;
                 }
-                if (!b.tweenEngine->IsAlive(foundRec->handle)) {
-                    foundRec->active = false;
+                const tween::TweenHandle targetHandle = foundRec->handle;
+                const uint64_t targetInstId = foundRec->instanceId;
+                if (!b.tweenEngine->IsAlive(targetHandle)) {
+                    ClearTweenRecordsForHandle(b, targetHandle);
                     rcpt.errorCode = pc::ContractError::StaleLease;
                     break;
                 }
-                if (cmd.u32A != 0u && cmd.u32A != foundRec->handle.playGeneration) {
+                if (cmd.u32A != 0u && cmd.u32A != targetHandle.playGeneration) {
                     rcpt.errorCode = pc::ContractError::StaleLease;
                     break;
                 }
                 Result<void> ctrlRes = Result<void>::Failure(
                     MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tween control action", op1));
-                switch (cmd.u32B) {
-                    case 0u: // SCRIPT_TWEEN_PAUSE
-                        ctrlRes = b.tweenEngine->Pause(foundRec->handle);
-                        break;
-                    case 1u: { // SCRIPT_TWEEN_SEEK
-                        tween::TimeNs seekNs = 0;
-                        if (!tween::CheckedSecondsToNs(static_cast<double>(cmd.f3), seekNs)) {
-                            ctrlRes = Result<void>::Failure(
-                                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tween seek time", op1));
-                        } else {
-                            ctrlRes = b.tweenEngine->Seek(foundRec->handle, seekNs);
+                bool stoppedHandle = false;
+                bool restartedHandle = false;
+                tween::TweenHandle nextRestartHandle{};
+                if (cmd.flags == 0u) {
+                    switch (cmd.u32B) {
+                        case 0u: // SCRIPT_TWEEN_PAUSE
+                            ctrlRes = b.tweenEngine->Pause(targetHandle);
+                            break;
+                        case 1u: { // SCRIPT_TWEEN_SEEK
+                            tween::TimeNs seekNs = 0;
+                            if (!tween::CheckedSecondsToNs(static_cast<double>(cmd.f3), seekNs)) {
+                                ctrlRes = Result<void>::Failure(
+                                    MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tween seek time", op1));
+                            } else {
+                                ctrlRes = b.tweenEngine->Seek(targetHandle, seekNs);
+                            }
+                            break;
                         }
-                        break;
+                        case 2u: // SCRIPT_TWEEN_STOP
+                            ctrlRes = b.tweenEngine->Stop(targetHandle);
+                            stoppedHandle = ctrlRes.IsOk();
+                            break;
+                        case 3u: // SCRIPT_TWEEN_COMPLETE
+                            ctrlRes = b.tweenEngine->Complete(targetHandle);
+                            break;
+                        default:
+                            break;
                     }
-                    case 2u: // SCRIPT_TWEEN_STOP
-                        ctrlRes = b.tweenEngine->Stop(foundRec->handle);
-                        if (ctrlRes.IsOk()) {
-                            foundRec->active = false;
+                } else {
+                    switch (cmd.u32B) {
+                        case 0u: // Wave 9 Resume
+                            ctrlRes = b.tweenEngine->Resume(targetHandle);
+                            break;
+                        case 1u: // Wave 9 SetPlaybackRate
+                            ctrlRes = b.tweenEngine->SetPlaybackRate(targetHandle, static_cast<double>(cmd.f3));
+                            break;
+                        case 2u: // Wave 9 Reverse
+                            ctrlRes = b.tweenEngine->Reverse(targetHandle);
+                            break;
+                        case 3u: { // Wave 9 Restart
+                            Result<tween::TweenHandle> rr = b.tweenEngine->Restart(targetHandle);
+                            if (rr.IsOk()) {
+                                nextRestartHandle = rr.Value();
+                                restartedHandle = true;
+                                ctrlRes = Result<void>::Success();
+                            } else {
+                                ctrlRes = rr.GetError();
+                            }
+                            break;
                         }
-                        break;
-                    case 3u: // SCRIPT_TWEEN_COMPLETE
-                        ctrlRes = b.tweenEngine->Complete(foundRec->handle);
-                        break;
-                    default:
-                        break;
+                        default:
+                            break;
+                    }
                 }
-                if (ctrlRes.IsOk()) ctrlRes = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
                 if (ctrlRes.IsOk()) {
+                    ctrlRes = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+                }
+                if (ctrlRes.IsOk()) {
+                    if (stoppedHandle) {
+                        ClearTweenRecordsForHandle(b, targetHandle);
+                    } else if (restartedHandle) {
+                        UpdateTweenRecordsHandle(b, targetHandle, nextRestartHandle);
+                        rcpt.resultHandle = pc::PresentationHandle{
+                            runtimeSessionId, pc::WorldKey{worldKey}, static_cast<uint32_t>(targetInstId), 1u,
+                            nextRestartHandle.playGeneration, pc::ObjectKind::TweenInstance, 0u};
+                    }
+                    b.RefreshBoundSprites();
                     rcpt.status = pc::ReceiptStatus::Published;
                     rcpt.errorCode = pc::ContractError::Ok;
                 } else {
@@ -923,5 +1258,244 @@ void Runtime2DAppImpl::RollbackStagedPresentationCommands() noexcept {
         b.stagedAssemblyCmds.Clear();
     }
 }
+
+namespace presentation {
+
+uint64_t PackRuntimeTweenCubicBezierQ3_12(float x1, float y1, float x2, float y2) noexcept {
+    return static_cast<uint64_t>(PackCubicBezierLaneQ3_12(x1)) |
+           (static_cast<uint64_t>(PackCubicBezierLaneQ3_12(y1)) << 16u) |
+           (static_cast<uint64_t>(PackCubicBezierLaneQ3_12(x2)) << 32u) |
+           (static_cast<uint64_t>(PackCubicBezierLaneQ3_12(y2)) << 48u);
+}
+
+Result<tween::PropertyBindingKey> ResolveRuntimePresentationPropertyKey(
+    const Runtime2DApp& app, uint64_t uuidHigh, uint64_t uuidLow, uint64_t componentStableKey,
+    uint32_t fieldId) noexcept {
+    if (!app.IsInitialized() || componentStableKey == 0u || fieldId == 0u) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid presentation property key arguments", 160u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation runtime unavailable", 160u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (!b.presentationScene || b.presentationScene->World() != impl->activeWorldKey) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation scene inactive", 160u);
+    }
+    const EntityRef entity = b.presentationScene->ResolveUuid(EntityUUID{uuidHigh, uuidLow});
+    if (!b.presentationScene->IsAlive(entity)) {
+        return MakeRuntimeError(ErrorCode::NotFound, "presentation entity not found in active world", 161u);
+    }
+    tween::PropertyBindingKey key{};
+    key.target.entityHandleRaw = entity.local.raw;
+    key.target.componentStableKey = componentStableKey;
+    key.target.leaseGeneration = entity.world;
+    key.fieldId = fieldId;
+    key.layoutGeneration = 1u;
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    const ErrorCode check = b.tweenPropertyBridge.ValidateTarget(key);
+    if (check != ErrorCode::Ok) {
+        return MakeRuntimeError(check, "presentation property key validation failed", 162u);
+    }
+    return key;
+}
+
+Result<tween::TweenHandle> SubmitRuntimeTweenSequence(
+    Runtime2DApp& app, const tween::TweenSequencePlan& sequence, const tween::SubmitOptions& options) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 163u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp coordinator unavailable", 163u);
+    }
+    if (!sequence.IsSealed()) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "TweenSequencePlan must be sealed before submission", 164u);
+    }
+    return SubmitComposedTweenPlan(*impl, sequence.Plan(), options, &sequence, nullptr);
+}
+
+Result<tween::TweenHandle> SubmitRuntimeTweenGroup(
+    Runtime2DApp& app, const tween::TweenGroup& group, const tween::SubmitOptions& options) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 165u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp coordinator unavailable", 165u);
+    }
+    if (!group.IsSealed()) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "TweenGroup must be sealed before submission", 166u);
+    }
+    return SubmitComposedTweenPlan(*impl, group.Plan(), options, nullptr, &group);
+}
+
+Result<void> SetRuntimeTweenPlaybackRate(Runtime2DApp& app, tween::TweenHandle handle, double playbackRate) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 167u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 167u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 167u);
+    }
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    Result<void> res = b.tweenEngine->SetPlaybackRate(handle, playbackRate);
+    if (res.IsOk()) {
+        res = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    }
+    return res;
+}
+
+Result<void> ReverseRuntimeTween(Runtime2DApp& app, tween::TweenHandle handle) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 168u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 168u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 168u);
+    }
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    Result<void> res = b.tweenEngine->Reverse(handle);
+    if (res.IsOk()) {
+        res = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    }
+    return res;
+}
+
+Result<void> PauseRuntimeTween(Runtime2DApp& app, tween::TweenHandle handle) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 169u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 169u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 169u);
+    }
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    Result<void> res = b.tweenEngine->Pause(handle);
+    if (res.IsOk()) {
+        res = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    }
+    return res;
+}
+
+Result<void> ResumeRuntimeTween(Runtime2DApp& app, tween::TweenHandle handle) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 170u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 170u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 170u);
+    }
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    Result<void> res = b.tweenEngine->Resume(handle);
+    if (res.IsOk()) {
+        res = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    }
+    return res;
+}
+
+Result<void> SeekRuntimeTween(Runtime2DApp& app, tween::TweenHandle handle, tween::TimeNs totalTimeNs) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 171u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 171u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 171u);
+    }
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    Result<void> res = b.tweenEngine->Seek(handle, totalTimeNs);
+    if (res.IsOk()) {
+        res = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    }
+    if (res.IsOk()) {
+        b.RefreshBoundSprites();
+    }
+    return res;
+}
+
+Result<void> StopRuntimeTween(Runtime2DApp& app, tween::TweenHandle handle) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 172u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 172u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 172u);
+    }
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    Result<void> res = b.tweenEngine->Stop(handle);
+    if (res.IsOk()) {
+        res = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    }
+    if (res.IsOk()) {
+        ClearTweenRecordsForHandle(b, handle);
+    }
+    return res;
+}
+
+Result<tween::TweenHandle> RestartRuntimeTween(Runtime2DApp& app, tween::TweenHandle handle) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 173u);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 173u);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 173u);
+    }
+    b.tweenPropertyBridge.Bind(*b.presentationScene);
+    Result<tween::TweenHandle> rr = b.tweenEngine->Restart(handle);
+    if (rr.IsErr()) {
+        return rr.GetError();
+    }
+    Result<void> committed = b.tweenEngine->CommitPending(b.tweenPropertyBridge);
+    if (committed.IsErr()) {
+        return committed.GetError();
+    }
+    UpdateTweenRecordsHandle(b, handle, rr.Value());
+    b.RefreshBoundSprites();
+    return rr.Value();
+}
+
+Result<tween::TweenInspectInfo> InspectRuntimeTween(const Runtime2DApp& app, tween::TweenHandle handle) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 174u);
+    }
+    const Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle || !impl->livePresentation.bundle->tweenEngine) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation tween runtime unavailable", 174u);
+    }
+    if (handle.worldKey != (impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u)) {
+        return MakeRuntimeError(ErrorCode::CrossContext, "tween handle belongs to retired world", 174u);
+    }
+    return impl->livePresentation.bundle->tweenEngine->Inspect(handle);
+}
+
+} // namespace presentation
 
 } // namespace nova::runtime2d

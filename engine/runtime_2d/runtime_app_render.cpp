@@ -2,6 +2,8 @@
 #include "presentation/ui_slot/live_ui_slot.hpp"
 #include "presentation/assembly/material_pipeline_registry.hpp"
 #include "presentation/targets/target_graph_preflight.hpp"
+#include "graphics2d_sink.hpp"
+#include "painter_2d.hpp"
 
 namespace nova::runtime2d {
 
@@ -131,6 +133,119 @@ struct OffscreenCandidateWork {
 #endif
 };
 
+inline constexpr size_t kMaxProceduralOverlays = 128u;
+inline constexpr size_t kMaxDashedOverlayPoints = 64u;
+
+enum class ProceduralOverlayKind : uint8_t {
+    RoundedRectAA = 0u,
+    StrokeRoundedRectAA = 1u,
+    AnnularSector = 2u,
+    RadialCooldown = 3u,
+    CubicBezier = 4u,
+    DashedPolyline = 5u,
+    NineSlice = 6u,
+};
+
+struct ProceduralOverlayEntry {
+    ProceduralOverlayKind kind = ProceduralOverlayKind::RoundedRectAA;
+    bool screenSpace = false;
+    int16_t sortingLayer = 4;
+    int16_t zIndex = 0;
+    float zDepth = 0.0f;
+    float opacity = 1.0f;
+    Transform2D transform = Transform2D::Identity();
+    uint64_t textureAssetId = 0u;
+    bool linearSampler = true;
+
+    Rect2 rect{};
+    FixedArray<float, 4> cornerRadii{};
+    float fringeWidthPx = 1.0f;
+    Vec2 center{};
+    float innerRadius = 0.0f;
+    float outerRadius = 0.0f;
+    float startAngleRad = 0.0f;
+    float sweepOrProgress = 0.0f;
+    bool clockwise = true;
+    uint32_t segmentCount = 0u;
+    Vec2 p0{};
+    Vec2 c1{};
+    Vec2 c2{};
+    Vec2 p1{};
+    render::geometry::FillStyle2D fillStyle{};
+    render::geometry::StrokeStyle2D strokeStyle{};
+    render::geometry::DashPattern2D dashPattern{};
+    bool closed = false;
+    uint32_t pointCount = 0u;
+    FixedArray<Vec2, kMaxDashedOverlayPoints> points{};
+    render::geometry::NineSliceDesc nineSlice{};
+};
+
+void AccumulatePainterStats(render::geometry::PainterStats& dst, const render::geometry::PainterStats& src,
+                            bool& ioHasBounds) noexcept {
+    dst.commandCount += src.commandCount;
+    dst.batchCount += src.batchCount;
+    dst.totalVertices += src.totalVertices;
+    dst.totalIndices += src.totalIndices;
+    dst.totalPayloadBytes += src.totalPayloadBytes;
+    dst.curveSplits += src.curveSplits;
+    dst.intersectionTests += src.intersectionTests;
+    dst.pointInTriangleTests += src.pointInTriangleTests;
+    dst.workQuotaUsed += src.workQuotaUsed;
+    if (src.actualToleranceTier > dst.actualToleranceTier) {
+        dst.actualToleranceTier = src.actualToleranceTier;
+    }
+    if (src.actualAAMode != render::geometry::AAMode2D::None) {
+        dst.actualAAMode = src.actualAAMode;
+    }
+    if (src.maxArcSagittaPx > dst.maxArcSagittaPx) {
+        dst.maxArcSagittaPx = src.maxArcSagittaPx;
+    }
+    if (src.totalVertices > 0u) {
+        if (!ioHasBounds) {
+            dst.bounds = src.bounds;
+            ioHasBounds = true;
+        } else {
+            const float minX = fminf(dst.bounds.position.x, src.bounds.position.x);
+            const float minY = fminf(dst.bounds.position.y, src.bounds.position.y);
+            const float maxX = fmaxf(dst.bounds.End().x, src.bounds.End().x);
+            const float maxY = fmaxf(dst.bounds.End().y, src.bounds.End().y);
+            dst.bounds = Rect2(Vec2(minX, minY), Vec2(maxX - minX, maxY - minY));
+        }
+    }
+}
+
+[[nodiscard]] Result<void> RecordProceduralOverlayIntoPainter(render::geometry::Painter2D& painter,
+                                                              const ProceduralOverlayEntry& entry,
+                                                              render::geometry::GeometryRejectInfo* outReject) noexcept {
+    painter.Cancel();
+    painter.SetTargetTransform(entry.transform);
+    painter.SetAncestorOpacity(entry.opacity);
+    switch (entry.kind) {
+        case ProceduralOverlayKind::RoundedRectAA:
+            return painter.FillRoundedRectAA(entry.rect, entry.cornerRadii, entry.fillStyle, entry.fringeWidthPx,
+                                             outReject);
+        case ProceduralOverlayKind::StrokeRoundedRectAA:
+            return painter.StrokeRoundedRectAA(entry.rect, entry.cornerRadii, entry.strokeStyle, entry.fringeWidthPx,
+                                               outReject);
+        case ProceduralOverlayKind::AnnularSector:
+            return painter.FillAnnularSector(entry.center, entry.innerRadius, entry.outerRadius, entry.startAngleRad,
+                                             entry.sweepOrProgress, entry.fillStyle, entry.segmentCount, outReject);
+        case ProceduralOverlayKind::RadialCooldown:
+            return painter.FillRadialCooldown(entry.center, entry.innerRadius, entry.outerRadius, entry.sweepOrProgress,
+                                              entry.fillStyle, entry.startAngleRad, entry.clockwise, entry.segmentCount,
+                                              outReject);
+        case ProceduralOverlayKind::CubicBezier:
+            return painter.StrokeCubicBezier(entry.p0, entry.c1, entry.c2, entry.p1, entry.strokeStyle,
+                                             entry.segmentCount, outReject);
+        case ProceduralOverlayKind::DashedPolyline:
+            return painter.StrokeDashedPolyline(Span<const Vec2>(entry.points.Data(), entry.pointCount), entry.closed,
+                                                entry.dashPattern, entry.strokeStyle, outReject);
+        case ProceduralOverlayKind::NineSlice:
+            return painter.DrawNineSlice(entry.nineSlice, outReject);
+    }
+    return MakeRuntimeError(ErrorCode::InvalidArgument, "unknown procedural overlay kind", 180u);
+}
+
 struct OffscreenCoordinator {
     bool active = false;
     const Renderer2D* rendererKey = nullptr;
@@ -143,6 +258,12 @@ struct OffscreenCoordinator {
     uint64_t prepareNs = 0u;
     render::Batcher2D offscreenBatcher{};
     OffscreenRecoveryReport lastRecoveryReport{};
+    Array<ProceduralOverlayEntry> proceduralOverlays{};
+    WorldKey proceduralOverlayWorldKey = 0u;
+    render::geometry::Painter2D proceduralPainter{};
+    render::geometry::PainterStats lastWorldOverlayStats{};
+    render::geometry::PainterStats lastScreenOverlayStats{};
+    render::geometry::PainterStats lastCombinedOverlayStats{};
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     uint32_t failRebuildOrdinalForTest = UINT32_MAX;
     uint32_t failPublishOrdinalForTest = UINT32_MAX;
@@ -158,9 +279,21 @@ struct OffscreenCoordinator {
         }
     }
 
+    void ClearProceduralOverlays() noexcept {
+        proceduralOverlays.Clear();
+        proceduralOverlayWorldKey = 0u;
+        if (proceduralPainter.IsInitialized()) {
+            proceduralPainter.Cancel();
+        }
+        lastWorldOverlayStats = {};
+        lastScreenOverlayStats = {};
+        lastCombinedOverlayStats = {};
+    }
+
     void RetireWorld() noexcept {
         ReleaseBackings();
         targetPasses.Clear();
+        ClearProceduralOverlays();
         for (size_t i = 0u; i < kMaxOffscreenCameraSlots; ++i) {
             cameras[i].candidateGraphics = render::Graphics2D{};
             cameras[i] = OffscreenTargetCameraState{};
@@ -178,6 +311,8 @@ struct OffscreenCoordinator {
     void ResetAll() noexcept {
         RetireWorld();
         targetPasses.Reset();
+        proceduralOverlays.Reset();
+        proceduralPainter = render::geometry::Painter2D{};
         active = false;
         rendererKey = nullptr;
         impl = nullptr;
@@ -698,6 +833,7 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
                 coord->rendererKey = &impl.renderer;
                 coord->impl = &impl;
                 coord->targetPasses = Array<targets::TargetPassDecl>(impl.renderAllocator);
+                coord->proceduralOverlays = Array<ProceduralOverlayEntry>(impl.renderAllocator);
                 break;
             }
         }
@@ -705,7 +841,164 @@ void OnCoordinatorShutdown(void* rawCtx) noexcept {
     return coord;
 }
 
+[[nodiscard]] Result<void> EnsureCoordinatorPainterReady(OffscreenCoordinator& coord) noexcept {
+    if (coord.impl == nullptr) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "procedural overlay coordinator unbound", 181u);
+    }
+    if (!coord.proceduralPainter.IsInitialized()) {
+        return coord.proceduralPainter.Initialize(coord.impl->renderAllocator);
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> EnqueueValidatedProceduralOverlay(Runtime2DApp& app,
+                                                             const ProceduralOverlayEntry& entry) noexcept {
+    OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());
+    if (coord == nullptr || coord->impl == nullptr || !app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 182u);
+    }
+    Runtime2DAppImpl& impl = *coord->impl;
+    if (coord->proceduralOverlayWorldKey != 0u && coord->proceduralOverlayWorldKey != impl.activeWorldKey) {
+        coord->ClearProceduralOverlays();
+    }
+    if (!isfinite(entry.opacity) || entry.opacity < 0.0f || entry.opacity > 1.0f || !isfinite(entry.zDepth) ||
+        !render::geometry::IsFiniteTransform2D(entry.transform)) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "invalid procedural overlay transform or opacity", 183u);
+    }
+    if (entry.textureAssetId != 0u && !impl.ResolveSpriteTexture(entry.textureAssetId).IsValid()) {
+        return MakeRuntimeError(ErrorCode::NotFound, "procedural overlay texture asset not registered", 184u);
+    }
+    if (coord->proceduralOverlays.Size() >= kMaxProceduralOverlays) {
+        return MakeRuntimeError(ErrorCode::OutOfCapacity, "procedural overlay queue full", 185u);
+    }
+    Result<void> pInit = EnsureCoordinatorPainterReady(*coord);
+    if (pInit.IsErr()) {
+        return pInit;
+    }
+    // Dry-record into Painter2D to enforce Wave 9 fail-closed validation BEFORE mutating the queue.
+    render::geometry::GeometryRejectInfo reject{};
+    Result<void> rec = RecordProceduralOverlayIntoPainter(coord->proceduralPainter, entry, &reject);
+    coord->proceduralPainter.Cancel();
+    if (rec.IsErr()) {
+        return rec;
+    }
+    if (coord->proceduralOverlays.Size() == coord->proceduralOverlays.Capacity()) {
+        const size_t nextCap =
+            coord->proceduralOverlays.Capacity() == 0u ? 16u : coord->proceduralOverlays.Capacity() * 2u;
+        if (!coord->proceduralOverlays.Reserve(nextCap > kMaxProceduralOverlays ? kMaxProceduralOverlays : nextCap)) {
+            return MakeRuntimeError(ErrorCode::OutOfMemory, "procedural overlay queue reserve failed", 186u);
+        }
+    }
+    if (!coord->proceduralOverlays.TryPushBack(entry)) {
+        return MakeRuntimeError(ErrorCode::OutOfMemory, "procedural overlay queue push failed", 187u);
+    }
+    coord->proceduralOverlayWorldKey = impl.activeWorldKey;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> EmitProceduralOverlaysForCanvas(OffscreenCoordinator& coord, Runtime2DAppImpl& impl,
+                                                           render::Graphics2D& graphics, bool screenSpace,
+                                                           render::geometry::PainterStats& outStats) noexcept {
+    outStats = render::geometry::PainterStats{};
+    if (coord.proceduralOverlays.IsEmpty()) {
+        return Result<void>::Success();
+    }
+    bool hasAny = false;
+    for (size_t i = 0u; i < coord.proceduralOverlays.Size(); ++i) {
+        if (coord.proceduralOverlays[i].screenSpace == screenSpace) {
+            hasAny = true;
+            break;
+        }
+    }
+    if (!hasAny) {
+        return Result<void>::Success();
+    }
+    Result<void> pInit = EnsureCoordinatorPainterReady(coord);
+    if (pInit.IsErr()) {
+        return pInit;
+    }
+
+    const render::Graphics2DWatermark wm = graphics.CaptureWatermark();
+    Result<void> act = impl.composer.ActivateCanvas(graphics, screenSpace ? kScreenCanvasId : kWorldCanvasId);
+    if (act.IsErr()) {
+        graphics.RollbackToWatermark(wm);
+        return act;
+    }
+
+    bool hasBounds = false;
+    for (size_t i = 0u; i < coord.proceduralOverlays.Size(); ++i) {
+        const ProceduralOverlayEntry& entry = coord.proceduralOverlays[i];
+        if (entry.screenSpace != screenSpace) {
+            continue;
+        }
+        rhi::TextureHandle tex = impl.renderer.WhiteTexture();
+        if (entry.textureAssetId != 0u) {
+            tex = impl.ResolveSpriteTexture(entry.textureAssetId);
+            if (!tex.IsValid()) {
+                graphics.RollbackToWatermark(wm);
+                return MakeRuntimeError(ErrorCode::NotFound, "procedural overlay texture unavailable during extract",
+                                        static_cast<uint32_t>(i + 1u));
+            }
+        }
+        coord.proceduralPainter.SetTargetLease(impl.activeWorldKey, impl.renderer.DeviceGeneration());
+        render::geometry::GeometryRejectInfo reject{};
+        Result<void> rec = RecordProceduralOverlayIntoPainter(coord.proceduralPainter, entry, &reject);
+        if (rec.IsErr()) {
+            coord.proceduralPainter.Cancel();
+            graphics.RollbackToWatermark(wm);
+            return rec;
+        }
+        if (coord.proceduralPainter.RecordedCommandCount() == 0u) {
+            continue;
+        }
+
+        const bool usesPremul =
+            entry.kind == ProceduralOverlayKind::RoundedRectAA ||
+            entry.kind == ProceduralOverlayKind::StrokeRoundedRectAA ||
+            ((entry.kind == ProceduralOverlayKind::AnnularSector ||
+              entry.kind == ProceduralOverlayKind::RadialCooldown) &&
+             (entry.fillStyle.premultipliedColor || entry.fillStyle.aaMode == render::geometry::AAMode2D::Fringe1Px)) ||
+            ((entry.kind == ProceduralOverlayKind::CubicBezier ||
+              entry.kind == ProceduralOverlayKind::DashedPolyline) &&
+             entry.strokeStyle.aaMode == render::geometry::AAMode2D::Fringe1Px);
+
+        render::geometry::GeometrySubmitMeta meta{};
+        meta.texture = tex;
+        meta.sampler = entry.linearSampler ? impl.renderer.LinearSampler() : impl.renderer.NearestSampler();
+        meta.pipeline = usesPremul ? impl.renderer.MeshPremulPipeline() : impl.renderer.MeshAlphaPipeline();
+        meta.blendMode = static_cast<uint8_t>(usesPremul ? render::BlendMode2D::PremultipliedAlpha
+                                                         : render::BlendMode2D::Alpha);
+        meta.sortingLayer = entry.sortingLayer;
+        meta.zIndex = entry.zIndex;
+        meta.zDepth = entry.zDepth;
+        meta.explicitStableOrder =
+            (screenSpace ? UINT64_C(900000) : UINT64_C(700000)) + static_cast<uint64_t>(i) * 16u;
+        meta.deviceGeneration = impl.renderer.DeviceGeneration();
+        meta.targetLeaseToken = impl.activeWorldKey;
+
+        render::geometry::Graphics2DGeometrySink sink(graphics);
+        Result<render::geometry::PainterStats> sub =
+            coord.proceduralPainter.Submit(sink, meta, render::geometry::GeometryBatchLimits{}, &reject);
+        if (sub.IsErr()) {
+            coord.proceduralPainter.Cancel();
+            graphics.RollbackToWatermark(wm);
+            return sub.GetError();
+        }
+        AccumulatePainterStats(outStats, sub.Value(), hasBounds);
+    }
+    return Result<void>::Success();
+}
+
 } // namespace
+
+namespace internal {
+
+Runtime2DAppImpl* LookupRuntimeImplByRenderer(const Renderer2D* key) noexcept {
+    OffscreenCoordinator* coord = FindCoordinatorByRenderer(key);
+    return coord != nullptr ? coord->impl : nullptr;
+}
+
+} // namespace internal
 
 // Claim physical capacity before creating a texture or submitting an initial clear.
 // A released image may already have a cached backing. Move that ownership exactly
@@ -1656,6 +1949,23 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
         return step;
     }
 
+    // 4b-ii. Wave 10: Emit world-space Painter2D procedural overlays (AoE telegraphs, Beziers, dashed paths, 9-slice)
+    //        through the unified Graphics2D canvas pipeline with zero-step redraw invariance.
+    if (OffscreenCoordinator* overlayCoord = FindCoordinatorByImpl(this); overlayCoord != nullptr) {
+        if (overlayCoord->proceduralOverlayWorldKey != 0u && overlayCoord->proceduralOverlayWorldKey != activeWorldKey) {
+            overlayCoord->ClearProceduralOverlays();
+        }
+        overlayCoord->lastWorldOverlayStats = {};
+        overlayCoord->lastScreenOverlayStats = {};
+        overlayCoord->lastCombinedOverlayStats = {};
+        step = EmitProceduralOverlaysForCanvas(*overlayCoord, *this, graphics, false,
+                                               overlayCoord->lastWorldOverlayStats);
+        if (step.IsErr()) {
+            DiscardExtractedCandidateFrame();
+            return step;
+        }
+    }
+
     // 4c. TD-030: Extract per-target dynamic camera-driven offscreen render streams and stage candidate
     //     CameraInverseTokens BEFORE uiBridge.PrepareFrame / uiWindowStack.Render so <nova-view> hit snapshots
     //     stay synchronized with each target's dynamic camera (and roll back atomically on failure).
@@ -2245,6 +2555,24 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
     if (step.IsErr()) {
         DiscardExtractedCandidateFrame();
         return step;
+    }
+
+    // 5b. Wave 10: Emit screen-space Painter2D procedural overlays (HUD radial cooldowns, AA rounded rects, 9-slice)
+    //     onto kScreenCanvasId through the unified Graphics2D pipeline.
+    if (OffscreenCoordinator* overlayCoord = FindCoordinatorByImpl(this); overlayCoord != nullptr) {
+        step = EmitProceduralOverlaysForCanvas(*overlayCoord, *this, graphics, true,
+                                               overlayCoord->lastScreenOverlayStats);
+        renderer.ConfigureGraphics(graphics);
+        if (step.IsErr()) {
+            DiscardExtractedCandidateFrame();
+            return step;
+        }
+        bool hasCombinedBounds = false;
+        overlayCoord->lastCombinedOverlayStats = {};
+        AccumulatePainterStats(overlayCoord->lastCombinedOverlayStats, overlayCoord->lastWorldOverlayStats,
+                               hasCombinedBounds);
+        AccumulatePainterStats(overlayCoord->lastCombinedOverlayStats, overlayCoord->lastScreenOverlayStats,
+                               hasCombinedBounds);
     }
 
     const uint64_t tExtractEndNs = SampleMonotonicNs();
@@ -3316,5 +3644,184 @@ void SetRuntimeOffscreenRebuildOrdinalFaultForTest(Runtime2DApp& app, uint32_t a
     coord->failRebuildOrdinalForTest = failNextRebuild ? activeTargetOrdinal : UINT32_MAX;
 }
 #endif
+
+// ---- Wave 10: Painter2D Procedural Game Shape & Overlay Facades -----------
+
+void ClearRuntimeProceduralOverlays(Runtime2DApp& app) noexcept {
+    if (OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer()); coord != nullptr) {
+        coord->ClearProceduralOverlays();
+    }
+}
+
+uint32_t RuntimeProceduralOverlayCount(const Runtime2DApp& app) noexcept {
+    const OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());
+    if (coord == nullptr || coord->impl == nullptr || !app.IsInitialized()) {
+        return 0u;
+    }
+    if (coord->proceduralOverlayWorldKey != 0u && coord->proceduralOverlayWorldKey != coord->impl->activeWorldKey) {
+        return 0u;
+    }
+    return static_cast<uint32_t>(coord->proceduralOverlays.Size());
+}
+
+render::geometry::PainterStats QueryRuntimeProceduralOverlayStats(const Runtime2DApp& app) noexcept {
+    const OffscreenCoordinator* coord = FindCoordinatorByRenderer(app.Renderer());
+    if (coord == nullptr || coord->impl == nullptr || !app.IsInitialized()) {
+        return render::geometry::PainterStats{};
+    }
+    return coord->lastCombinedOverlayStats;
+}
+
+Result<void> EnqueueRuntimeRoundedRectAA(Runtime2DApp& app, bool screenSpace, Rect2 rect, float cornerRadius,
+                                         uint32_t colorRgba, float fringeWidthPx, int16_t sortingLayer,
+                                         int16_t zIndex) noexcept {
+    ProceduralOverlayEntry entry{};
+    entry.kind = ProceduralOverlayKind::RoundedRectAA;
+    entry.screenSpace = screenSpace;
+    entry.sortingLayer = sortingLayer;
+    entry.zIndex = zIndex;
+    entry.rect = rect;
+    entry.cornerRadii = {cornerRadius, cornerRadius, cornerRadius, cornerRadius};
+    entry.fringeWidthPx = fringeWidthPx;
+    entry.fillStyle.colorRGBA = colorRgba;
+    entry.fillStyle.aaMode = render::geometry::AAMode2D::Fringe1Px;
+    return EnqueueValidatedProceduralOverlay(app, entry);
+}
+
+Result<void> EnqueueRuntimeStrokeRoundedRectAA(Runtime2DApp& app, bool screenSpace, Rect2 rect, float cornerRadius,
+                                               float strokeWidth, uint32_t colorRgba, float fringeWidthPx,
+                                               int16_t sortingLayer, int16_t zIndex) noexcept {
+    ProceduralOverlayEntry entry{};
+    entry.kind = ProceduralOverlayKind::StrokeRoundedRectAA;
+    entry.screenSpace = screenSpace;
+    entry.sortingLayer = sortingLayer;
+    entry.zIndex = zIndex;
+    entry.rect = rect;
+    entry.cornerRadii = {cornerRadius, cornerRadius, cornerRadius, cornerRadius};
+    entry.fringeWidthPx = fringeWidthPx;
+    entry.strokeStyle.strip.widthStart = strokeWidth;
+    entry.strokeStyle.strip.widthEnd = strokeWidth;
+    entry.strokeStyle.strip.colorStartRGBA = colorRgba;
+    entry.strokeStyle.strip.colorEndRGBA = colorRgba;
+    entry.strokeStyle.aaMode = render::geometry::AAMode2D::Fringe1Px;
+    return EnqueueValidatedProceduralOverlay(app, entry);
+}
+
+Result<void> EnqueueRuntimeAnnularSector(Runtime2DApp& app, bool screenSpace, Vec2 center, float innerRadius,
+                                         float outerRadius, float startAngleRad, float sweepAngleRad,
+                                         uint32_t colorRgba, uint32_t segmentCount, int16_t sortingLayer,
+                                         int16_t zIndex) noexcept {
+    ProceduralOverlayEntry entry{};
+    entry.kind = ProceduralOverlayKind::AnnularSector;
+    entry.screenSpace = screenSpace;
+    entry.sortingLayer = sortingLayer;
+    entry.zIndex = zIndex;
+    entry.center = center;
+    entry.innerRadius = innerRadius;
+    entry.outerRadius = outerRadius;
+    entry.startAngleRad = startAngleRad;
+    entry.sweepOrProgress = sweepAngleRad;
+    entry.segmentCount = segmentCount;
+    entry.fillStyle.colorRGBA = colorRgba;
+    return EnqueueValidatedProceduralOverlay(app, entry);
+}
+
+Result<void> EnqueueRuntimeRadialCooldown(Runtime2DApp& app, bool screenSpace, Vec2 center, float innerRadius,
+                                          float outerRadius, float progress01, uint32_t colorRgba,
+                                          float startAngleRad, bool clockwise, uint32_t segmentCount,
+                                          int16_t sortingLayer, int16_t zIndex) noexcept {
+    ProceduralOverlayEntry entry{};
+    entry.kind = ProceduralOverlayKind::RadialCooldown;
+    entry.screenSpace = screenSpace;
+    entry.sortingLayer = sortingLayer;
+    entry.zIndex = zIndex;
+    entry.center = center;
+    entry.innerRadius = innerRadius;
+    entry.outerRadius = outerRadius;
+    entry.startAngleRad = startAngleRad;
+    entry.sweepOrProgress = progress01;
+    entry.clockwise = clockwise;
+    entry.segmentCount = segmentCount;
+    entry.fillStyle.colorRGBA = colorRgba;
+    return EnqueueValidatedProceduralOverlay(app, entry);
+}
+
+Result<void> EnqueueRuntimeCubicBezier(Runtime2DApp& app, bool screenSpace, Vec2 p0, Vec2 control1, Vec2 control2,
+                                       Vec2 p1, float strokeWidth, uint32_t colorRgba, uint32_t fixedSegments,
+                                       int16_t sortingLayer, int16_t zIndex) noexcept {
+    if (!isfinite(strokeWidth) || strokeWidth <= 0.0f) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "cubic bezier overlay requires positive strokeWidth", 188u);
+    }
+    ProceduralOverlayEntry entry{};
+    entry.kind = ProceduralOverlayKind::CubicBezier;
+    entry.screenSpace = screenSpace;
+    entry.sortingLayer = sortingLayer;
+    entry.zIndex = zIndex;
+    entry.p0 = p0;
+    entry.c1 = control1;
+    entry.c2 = control2;
+    entry.p1 = p1;
+    entry.segmentCount = fixedSegments;
+    entry.strokeStyle.strip.widthStart = strokeWidth;
+    entry.strokeStyle.strip.widthEnd = strokeWidth;
+    entry.strokeStyle.strip.colorStartRGBA = colorRgba;
+    entry.strokeStyle.strip.colorEndRGBA = colorRgba;
+    return EnqueueValidatedProceduralOverlay(app, entry);
+}
+
+Result<void> EnqueueRuntimeDashedPolyline(Runtime2DApp& app, bool screenSpace, Span<const Vec2> points, bool closed,
+                                          float dashLength, float gapLength, float phaseOffset, float strokeWidth,
+                                          uint32_t colorRgba, int16_t sortingLayer, int16_t zIndex) noexcept {
+    if (!isfinite(strokeWidth) || strokeWidth <= 0.0f) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "dashed polyline overlay requires positive strokeWidth",
+                                188u);
+    }
+    if (points.Size() < 2u || points.Size() > kMaxDashedOverlayPoints) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "dashed polyline requires 2..64 points", 188u);
+    }
+    ProceduralOverlayEntry entry{};
+    entry.kind = ProceduralOverlayKind::DashedPolyline;
+    entry.screenSpace = screenSpace;
+    entry.sortingLayer = sortingLayer;
+    entry.zIndex = zIndex;
+    entry.closed = closed;
+    entry.pointCount = static_cast<uint32_t>(points.Size());
+    for (size_t i = 0u; i < points.Size(); ++i) {
+        entry.points[i] = points[i];
+    }
+    entry.dashPattern.lengths[0] = dashLength;
+    entry.dashPattern.lengths[1] = gapLength;
+    entry.dashPattern.count = 2u;
+    entry.dashPattern.phaseOffset = phaseOffset;
+    entry.strokeStyle.strip.widthStart = strokeWidth;
+    entry.strokeStyle.strip.widthEnd = strokeWidth;
+    entry.strokeStyle.strip.colorStartRGBA = colorRgba;
+    entry.strokeStyle.strip.colorEndRGBA = colorRgba;
+    return EnqueueValidatedProceduralOverlay(app, entry);
+}
+
+Result<void> EnqueueRuntimeNineSlice(Runtime2DApp& app, bool screenSpace, const render::geometry::NineSliceDesc& desc,
+                                     uint64_t textureAssetId, bool linearSampler, int16_t sortingLayer,
+                                     int16_t zIndex) noexcept {
+    ProceduralOverlayEntry entry{};
+    entry.kind = ProceduralOverlayKind::NineSlice;
+    entry.screenSpace = screenSpace;
+    entry.sortingLayer = sortingLayer;
+    entry.zIndex = zIndex;
+    entry.textureAssetId = textureAssetId;
+    entry.linearSampler = linearSampler;
+    entry.nineSlice = desc;
+    return EnqueueValidatedProceduralOverlay(app, entry);
+}
+
+Result<render::geometry::PainterStats> SubmitPainter2DToGraphics2D(
+    render::geometry::Painter2D& painter, render::Graphics2D& graphics, const render::geometry::GeometrySubmitMeta& meta,
+    const render::DrawSubmitOptions& baseOptions, render::geometry::GeometryRejectInfo* outReject) noexcept {
+    if (!graphics.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Graphics2D not initialized", 189u);
+    }
+    render::geometry::Graphics2DGeometrySink sink(graphics, baseOptions);
+    return painter.Submit(sink, meta, render::geometry::GeometryBatchLimits{}, outReject);
+}
 
 } // namespace nova::runtime2d
