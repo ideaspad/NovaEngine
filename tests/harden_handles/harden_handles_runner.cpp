@@ -106,6 +106,79 @@ private:
     bool m_failAll = false;
 };
 
+// Allocator wrapper returning misaligned (+1 byte) pointers after an optional aligned budget,
+// backed by HeapAllocator so all rejected allocations are verified freed with zero leaks.
+class MisalignedAllocator final : public IAllocator {
+public:
+    explicit MisalignedAllocator(HeapAllocator& backing, uint64_t alignedBudget = 0u) noexcept
+        : m_backing(backing), m_instanceId(NextAllocatorInstanceId()), m_alignedBudget(alignedBudget) {}
+    ~MisalignedAllocator() override = default;
+
+    MisalignedAllocator(const MisalignedAllocator&) = delete;
+    MisalignedAllocator& operator=(const MisalignedAllocator&) = delete;
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_instanceId; }
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+
+    [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        ++m_attempts;
+        if (m_alignedBudget > 0u) {
+            --m_alignedBudget;
+            void* aligned = m_backing.Allocate(sizeBytes, alignment);
+            if (aligned != nullptr) {
+                ++m_liveAligned;
+            }
+            return aligned;
+        }
+        size_t total = 0u;
+        if (!CheckAddSize(sizeBytes, 16u, total)) {
+            return nullptr;
+        }
+        const size_t backAlign = alignment > 16u ? alignment : 16u;
+        void* raw = m_backing.Allocate(total, backAlign);
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        ++m_liveMisaligned;
+        return static_cast<unsigned char*>(raw) + 1u;
+    }
+
+    [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        if (ptr == nullptr) {
+            return false;
+        }
+        const size_t backAlign = alignment > 16u ? alignment : 16u;
+        if ((reinterpret_cast<uintptr_t>(ptr) & 1u) != 0u) {
+            size_t total = 0u;
+            if (!CheckAddSize(sizeBytes, 16u, total)) {
+                return false;
+            }
+            void* raw = static_cast<unsigned char*>(ptr) - 1u;
+            const bool ok = m_backing.Deallocate(raw, total, backAlign);
+            if (ok && m_liveMisaligned > 0u) {
+                --m_liveMisaligned;
+            }
+            return ok;
+        }
+        const bool ok = m_backing.Deallocate(ptr, sizeBytes, alignment);
+        if (ok && m_liveAligned > 0u) {
+            --m_liveAligned;
+        }
+        return ok;
+    }
+
+    [[nodiscard]] bool IsBalanced() const noexcept { return m_liveAligned == 0u && m_liveMisaligned == 0u; }
+    [[nodiscard]] uint64_t Attempts() const noexcept { return m_attempts; }
+
+private:
+    HeapAllocator& m_backing;
+    uint64_t m_instanceId = 0;
+    uint64_t m_alignedBudget = 0;
+    uint64_t m_attempts = 0;
+    uint64_t m_liveAligned = 0;
+    uint64_t m_liveMisaligned = 0;
+};
+
 // Non-trivial payload tracking exact live count, ctor/dtor balance, and corruption guard.
 struct TrackedPayload {
     static constexpr uint64_t kAliveMagic = UINT64_C(0x4E4F5641484E444C);
@@ -532,8 +605,8 @@ void VerifyExactWrapLimit(HeapAllocator& heap, SuiteReport& report, WrapMetrics&
             HARDEN_CHECK(report, t.index == 0u && t.generation == g);
             HARDEN_CHECK(report, pool.QuarantinedSlotCount() == 0u);
 
-            // Immediately verify previous generation is stale.
-            Ticket prev{0u, g - 1u};
+            // Immediately verify previous generation is stale (with real poolId to test generation guard).
+            Ticket prev{0u, g - 1u, pool.PoolId()};
             HARDEN_CHECK(report, pool.Resolve(prev) == nullptr);
             HARDEN_CHECK(report, !pool.Release(prev));
             ++metrics.staleProbesRejected;
@@ -555,17 +628,20 @@ void VerifyExactWrapLimit(HeapAllocator& heap, SuiteReport& report, WrapMetrics&
         HARDEN_CHECK(report, pool.QuarantinedSlotCount() == 1u);
         ++metrics.quarantinedVerified;
 
-        // Exhaustive boundary generation sweep on quarantined slot 0.
+        // Exhaustive boundary generation sweep on quarantined slot 0 (with live poolId and zero poolId).
         const uint32_t probeGens[] = {
             0u, 1u, 2u, MaxGen > 1u ? MaxGen - 1u : 1u, MaxGen,
             MaxGen < 0xFFFFFFFFu ? MaxGen + 1u : 0xFFFFFFFFu,
             0x7FFFFFFFu, 0xFFFFFFFFu
         };
         for (size_t i = 0; i < sizeof(probeGens) / sizeof(probeGens[0]); ++i) {
-            Ticket forged{0u, probeGens[i]};
+            Ticket forged{0u, probeGens[i], pool.PoolId()};
             HARDEN_CHECK(report, pool.Resolve(forged) == nullptr);
             HARDEN_CHECK(report, constPool.Resolve(forged) == nullptr);
             HARDEN_CHECK(report, !pool.Release(forged));
+            Ticket forgedZeroPool{0u, probeGens[i]};
+            HARDEN_CHECK(report, pool.Resolve(forgedZeroPool) == nullptr);
+            HARDEN_CHECK(report, !pool.Release(forgedZeroPool));
             ++metrics.staleProbesRejected;
         }
 
@@ -631,11 +707,50 @@ void RunSuiteGenWrap(HeapAllocator& heap, SuiteReport& report, WrapMetrics& metr
     }
     HARDEN_CHECK(report, TrackedPayload::live == 0);
 
-    // 2B: Exact wrap limits for small, byte, and FULL default 16-bit (0xFFFFu = 65535) MaxGeneration!
+    // 2B: Exact wrap limits for small, byte, FULL 16-bit (0xFFFFu), and 32-bit-ticket (0x10000u) MaxGeneration!
     VerifyExactWrapLimit<2u>(heap, report, metrics);
     VerifyExactWrapLimit<3u>(heap, report, metrics);
     VerifyExactWrapLimit<255u>(heap, report, metrics);
     VerifyExactWrapLimit<0xFFFFu>(heap, report, metrics);
+    VerifyExactWrapLimit<0x10000u>(heap, report, metrics);
+
+    // 2B-2: Multi-page full retirement (2 full pages = 128 slots retired -> Page 3 opened cleanly).
+    TrackedPayload::ResetCounters();
+    {
+        using TwoGenPool = PagedPool<TrackedPayload, 2u>;
+        using Ticket = TwoGenPool::Ticket;
+        TwoGenPool pool(heap.Context());
+        FixedArray<Ticket, 128u> gen1{};
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            HARDEN_CHECK(report, pool.AcquireWith(gen1[i], i, Mix64(i)) != nullptr && gen1[i].generation == 1u);
+        }
+        HARDEN_CHECK(report, pool.PageCount() == 2u && pool.LiveCount() == 128u);
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            HARDEN_CHECK(report, pool.Release(gen1[i]));
+        }
+        FixedArray<Ticket, 128u> gen2{};
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            HARDEN_CHECK(report, pool.AcquireWith(gen2[i], 1000u + i, Mix64(1000u + i)) != nullptr &&
+                                     gen2[i].index == i && gen2[i].generation == 2u);
+        }
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            HARDEN_CHECK(report, pool.Release(gen2[i]));
+        }
+        HARDEN_CHECK(report, pool.QuarantinedSlotCount() == 128u && pool.LiveCount() == 0u);
+        Ticket page2First{};
+        HARDEN_CHECK(report, pool.AcquireWith(page2First, 9999u, UINT64_C(0x9999)) != nullptr &&
+                                 page2First.index == 128u && page2First.generation == 1u && pool.PageCount() == 3u);
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            HARDEN_CHECK(report, pool.Resolve(gen1[i]) == nullptr && pool.Resolve(gen2[i]) == nullptr);
+            Ticket forged{i, 3u, pool.PoolId()};
+            HARDEN_CHECK(report, pool.Resolve(forged) == nullptr && !pool.Release(forged));
+            metrics.staleProbesRejected += 2u;
+        }
+        metrics.quarantinedVerified += 128u;
+        report.digest.FeedU64(pool.PageCount());
+        report.digest.FeedU64(pool.QuarantinedSlotCount());
+    }
+    HARDEN_CHECK(report, TrackedPayload::live == 0);
 
     // 2C: MaxGeneration = UINT32_MAX (0xFFFFFFFFu) — verify no 32-bit overflow & forged max-gen rejection.
     TrackedPayload::ResetCounters();
@@ -943,9 +1058,126 @@ void RunSuiteAbaAndOom(HeapAllocator& heap, SuiteReport& report, AbaMetrics& met
             HARDEN_CHECK(report, fault.InjectedFailures() == 5u);
             report.digest.FeedU64(fault.InjectedFailures());
             report.digest.FeedU64(pool.PageCount());
+
+            // R7 failed AcquireWith must clear a pre-populated valid outTicket (both OOM and invalid pool).
+            Ticket preFilled = saved.Data()[0];
+            HARDEN_CHECK(report, preFilled.IsValid());
+            Ticket invalidOut = preFilled;
+            HARDEN_CHECK(report, invalidPool.AcquireWith(invalidOut, 7u, 8u) == nullptr && !invalidOut.IsValid());
+            // Fill remaining slots of page 9 (slots 513..575) then inject OOM on page 10.
+            for (uint32_t i = 513u; i < 576u; ++i) {
+                Ticket fillT{};
+                HARDEN_CHECK(report, pool.AcquireWith(fillT, i + 1u, Mix64(i + 1u)) != nullptr);
+            }
+            fault.FailNext();
+            Ticket oomCleared = preFilled;
+            HARDEN_CHECK(report, pool.AcquireWith(oomCleared, 600u, 600u) == nullptr && !oomCleared.IsValid());
+            fault.AllowAll();
+            HARDEN_CHECK(report, pool.Resolve(preFilled) != nullptr && pool.Resolve(preFilled)->id == 1u);
+            ++metrics.oomInjections;
         }
     }
     HARDEN_CHECK(report, TrackedPayload::live == 0);
+
+    // 3F: Same-address placement-new PagedPool ABA, re-entrant PagedPool destructor (Release & DestroyAll),
+    //     and misaligned allocator rejection on both page-table and page allocations (R7).
+    {
+        using Pool = PagedPool<TrackedPayload, 2u>;
+        using Ticket = Pool::Ticket;
+        alignas(Pool) unsigned char rawPoolBuf[sizeof(Pool)] = {};
+        Ticket tFirst{};
+        uint16_t firstPoolId = 0u;
+        {
+            Pool* p1 = ::new (static_cast<void*>(rawPoolBuf)) Pool(heap.Context());
+            firstPoolId = p1->PoolId();
+            TrackedPayload* obj1 = p1->AcquireWith(tFirst, 11u, UINT64_C(0x1111));
+            HARDEN_CHECK(report, obj1 != nullptr && tFirst.IsValid() && tFirst.index == 0u &&
+                                     tFirst.generation == 1u && tFirst.poolId == firstPoolId);
+            p1->~Pool();
+        }
+        {
+            Pool* p2 = ::new (static_cast<void*>(rawPoolBuf)) Pool(heap.Context());
+            Ticket tSecond{};
+            TrackedPayload* obj2 = p2->AcquireWith(tSecond, 22u, UINT64_C(0x2222));
+            HARDEN_CHECK(report, obj2 != nullptr && tSecond.index == 0u && tSecond.generation == 1u &&
+                                     p2->PoolId() != firstPoolId && tFirst != tSecond);
+            // Stale ticket from destroyed pool at identical address must be rejected!
+            HARDEN_CHECK(report, p2->Resolve(tFirst) == nullptr && !p2->Release(tFirst));
+            HARDEN_CHECK(report, p2->Resolve(tSecond) == obj2 && obj2->value == UINT64_C(0x2222));
+            p2->~Pool();
+        }
+        HARDEN_CHECK(report, TrackedPayload::live == 0);
+
+        // Re-entrant destructor during both Release() (including final-gen quarantine) and ~PagedPool() DestroyAll().
+        struct ReentrantItem;
+        using RePool = PagedPool<ReentrantItem, 1u>;
+        struct ReentrantItem {
+            RePool* owner = nullptr;
+            RePool::Ticket self{};
+            int* dtorCount = nullptr;
+            bool* sawResolveNull = nullptr;
+            bool* sawReleaseFalse = nullptr;
+            size_t* sawLive = nullptr;
+            ~ReentrantItem() noexcept {
+                if (dtorCount != nullptr) {
+                    ++(*dtorCount);
+                }
+                if (owner != nullptr && self.IsValid()) {
+                    if (sawLive != nullptr) {
+                        *sawLive = owner->LiveCount();
+                    }
+                    if (sawResolveNull != nullptr) {
+                        *sawResolveNull = (owner->Resolve(self) == nullptr);
+                    }
+                    if (sawReleaseFalse != nullptr) {
+                        *sawReleaseFalse = !owner->Release(self);
+                    }
+                }
+            }
+        };
+        int dtor1 = 0, dtor2 = 0;
+        bool resNull1 = false, relFalse1 = false, resNull2 = false, relFalse2 = false;
+        size_t live1 = 99u, live2 = 99u;
+        {
+            RePool rePool(heap.Context());
+            RePool::Ticket tk1{};
+            RePool::Ticket tk2{};
+            ReentrantItem* it1 = rePool.Acquire(tk1);
+            ReentrantItem* it2 = rePool.Acquire(tk2);
+            HARDEN_CHECK(report, it1 != nullptr && it2 != nullptr && rePool.LiveCount() == 2u);
+            it1->owner = &rePool;
+            it1->self = tk1;
+            it1->dtorCount = &dtor1;
+            it1->sawResolveNull = &resNull1;
+            it1->sawReleaseFalse = &relFalse1;
+            it1->sawLive = &live1;
+            HARDEN_CHECK(report, rePool.Release(tk1));
+            HARDEN_CHECK(report, dtor1 == 1 && resNull1 && relFalse1 && live1 == 1u &&
+                                     rePool.QuarantinedSlotCount() == 1u && rePool.LiveCount() == 1u);
+
+            it2->owner = &rePool;
+            it2->self = tk2;
+            it2->dtorCount = &dtor2;
+            it2->sawResolveNull = &resNull2;
+            it2->sawReleaseFalse = &relFalse2;
+            it2->sawLive = &live2;
+        }
+        HARDEN_CHECK(report, dtor2 == 1 && resNull2 && relFalse2 && live2 == 0u);
+
+        // Misaligned allocator rejected on both table alloc (budget=0) and page alloc (budget=1).
+        for (uint64_t budget = 0u; budget < 2u; ++budget) {
+            MisalignedAllocator misalign(heap, budget);
+            {
+                PagedPool<OverAlignedPayload, 2u> badPool(misalign.Context());
+                PagedPool<OverAlignedPayload, 2u>::Ticket bt{0u, 1u, badPool.PoolId()};
+                HARDEN_CHECK(report, badPool.AcquireWith(bt, UINT64_C(42)) == nullptr && !bt.IsValid() &&
+                                         badPool.PageCount() == 0u && badPool.LiveCount() == 0u);
+            }
+            HARDEN_CHECK(report, misalign.IsBalanced());
+        }
+        report.digest.FeedU64(static_cast<uint64_t>(dtor1 + dtor2));
+    }
+    HARDEN_CHECK(report, OverAlignedPayload::live == 0);
     HARDEN_CHECK(report, heap.ActiveCount() == activeBefore);
     HARDEN_CHECK(report, heap.ActiveBytes() == bytesBefore);
 }
@@ -1168,7 +1400,7 @@ void RunSuiteLeaseAndSlab(uint64_t seed, HeapAllocator& heap, SuiteReport& repor
             HARDEN_CHECK(report, tiny.FrameLeaseCount() == 0u && tiny.FrameUsedBytes() == 0u);
         }
 
-        // OOM during LeaseSpace construction (fail 1st arena, then fail 2nd arena).
+        // OOM during LeaseSpace construction (fail 1st arena, fail 2nd arena, and 0-capacity rollback).
         FaultAllocator fault(heap);
         {
             fault.FailNext();
@@ -1177,6 +1409,71 @@ void RunSuiteLeaseAndSlab(uint64_t seed, HeapAllocator& heap, SuiteReport& repor
             fault.FailAfter(1u);
             LeaseSpace bad2(fault.Context(), 256u, 256u);
             HARDEN_CHECK(report, !bad2.IsValid());
+            LeaseSpace zeroCross(fault.Context(), 256u, 0u);
+            HARDEN_CHECK(report, !zeroCross.IsValid());
+            LeaseSpace zeroFrame(fault.Context(), 0u, 256u);
+            HARDEN_CHECK(report, !zeroFrame.IsValid());
+        }
+
+        // Same-address placement-new LeaseSpace ABA (new space at exact same address rejects old leases).
+        {
+            alignas(LeaseSpace) unsigned char rawSpace[sizeof(LeaseSpace)] = {};
+            LeaseSpace::Lease oldFrame{};
+            LeaseSpace::Lease oldCross{};
+            {
+                LeaseSpace* s1 = ::new (static_cast<void*>(rawSpace)) LeaseSpace(heap.Context(), 512u, 512u);
+                HARDEN_CHECK(report, s1->IsValid() && s1->BeginFrame());
+                HARDEN_CHECK(report, s1->AllocateFrame(64u, 16u, oldFrame));
+                HARDEN_CHECK(report, s1->AllocateCrossFrame(64u, 16u, oldCross));
+                s1->~LeaseSpace();
+            }
+            {
+                LeaseSpace* s2 = ::new (static_cast<void*>(rawSpace)) LeaseSpace(heap.Context(), 512u, 512u);
+                HARDEN_CHECK(report, s2->IsValid() && s2->BeginFrame());
+                LeaseSpace::Lease newFrame{};
+                LeaseSpace::Lease newCross{};
+                HARDEN_CHECK(report, s2->AllocateFrame(64u, 16u, newFrame));
+                HARDEN_CHECK(report, s2->AllocateCrossFrame(64u, 16u, newCross));
+                HARDEN_CHECK(report, (oldFrame.token >> 32u) != (newFrame.token >> 32u));
+                HARDEN_CHECK(report, s2->Resolve(oldFrame) == nullptr && !s2->Release(oldFrame));
+                HARDEN_CHECK(report, s2->Resolve(oldCross) == nullptr && !s2->Release(oldCross));
+                HARDEN_CHECK(report, s2->Resolve(newFrame) != nullptr && s2->Resolve(newCross) != nullptr);
+                HARDEN_CHECK(report, s2->Release(newCross));
+                s2->~LeaseSpace();
+                metrics.leaseRejects += 4u;
+            }
+        }
+
+        // R7 LinearArena::Rewind(0) on invalid/default/moved-from arenas, valid Rewind(0), and MisalignedAllocator.
+        {
+            LinearArena defArena;
+            HARDEN_CHECK(report, !defArena.IsValid() && !defArena.Rewind(0u) && !defArena.Rewind(1u));
+            LinearArena badAlignArena(heap.Context(), 256u, 3u);
+            HARDEN_CHECK(report, !badAlignArena.IsValid() && !badAlignArena.Rewind(0u));
+            LinearArena zeroArena(heap.Context(), 0u, 64u);
+            HARDEN_CHECK(report, !zeroArena.IsValid() && !zeroArena.Rewind(0u));
+
+            MisalignedAllocator misalign(heap);
+            {
+                LinearArena misArena(misalign.Context(), 256u, 64u);
+                HARDEN_CHECK(report, !misArena.IsValid() && !misArena.Rewind(0u));
+            }
+            HARDEN_CHECK(report, misalign.IsBalanced());
+
+            LinearArena arena(heap.Context(), 512u, 256u);
+            HARDEN_CHECK(report, arena.IsValid() && (reinterpret_cast<uintptr_t>(arena.Base()) % 256u) == 0u);
+            HARDEN_CHECK(report, arena.Rewind(0u) && arena.UsedBytes() == 0u);
+            void* a1 = arena.Allocate(32u, 16u);
+            HARDEN_CHECK(report, a1 != nullptr && arena.UsedBytes() == 32u);
+            const size_t mk = arena.Mark();
+            void* a2 = arena.Allocate(64u, 64u);
+            HARDEN_CHECK(report, a2 != nullptr && (reinterpret_cast<uintptr_t>(a2) % 64u) == 0u);
+            HARDEN_CHECK(report, !arena.Rewind(arena.UsedBytes() + 1u));
+            HARDEN_CHECK(report, arena.Rewind(mk) && arena.UsedBytes() == mk);
+            HARDEN_CHECK(report, arena.Rewind(0u) && arena.UsedBytes() == 0u);
+            LinearArena moved(std::move(arena));
+            HARDEN_CHECK(report, !arena.IsValid() && !arena.Rewind(0u) && arena.Allocate(16u) == nullptr);
+            HARDEN_CHECK(report, moved.IsValid() && moved.Rewind(0u));
         }
     }
 
@@ -1289,7 +1586,7 @@ void RunSuiteLeaseAndSlab(uint64_t seed, HeapAllocator& heap, SuiteReport& repor
         HARDEN_CHECK(report, slab.ActiveCount() == 0u && slab.ActiveBytes() == 0u);
         HARDEN_CHECK(report, foreignSlab.Deallocate(foreignPtr, 64u));
 
-        // OOM during new slab page allocation & recovery.
+        // OOM during new slab page allocation, metadata/one-past-end rejection, and 2nd-page OOM recovery (R7).
         FaultAllocator fault(heap);
         {
             SlabAllocator oomSlab(fault.Context());
@@ -1299,7 +1596,27 @@ void RunSuiteLeaseAndSlab(uint64_t seed, HeapAllocator& heap, SuiteReport& repor
             fault.AllowAll();
             void* ok = oomSlab.Allocate(64u);
             HARDEN_CHECK(report, ok != nullptr && oomSlab.PageCount() == 1u && oomSlab.ActiveCount() == 1u);
+            unsigned char* okBytes = static_cast<unsigned char*>(ok);
+            HARDEN_CHECK(report, !oomSlab.Deallocate(okBytes - 16u, 64u));
+            HARDEN_CHECK(report, !oomSlab.Deallocate(okBytes + 64u * SlabAllocator::kChunksPerPage, 64u));
+            metrics.slabBadFreesRejected += 2u;
             HARDEN_CHECK(report, oomSlab.Deallocate(ok, 64u));
+
+            // Fill 1 full page (32 chunks of 32B), fail 2nd page expansion, then recover cleanly.
+            void* page1[32] = {};
+            for (int i = 0; i < 32; ++i) {
+                page1[i] = oomSlab.Allocate(32u);
+                HARDEN_CHECK(report, page1[i] != nullptr);
+            }
+            fault.FailNext();
+            HARDEN_CHECK(report, oomSlab.Allocate(32u) == nullptr && oomSlab.ClassPageCount(1u) == 1u);
+            fault.AllowAll();
+            void* p33 = oomSlab.Allocate(32u);
+            HARDEN_CHECK(report, p33 != nullptr && oomSlab.ClassPageCount(1u) == 2u && oomSlab.ActiveCount() == 33u);
+            for (int i = 0; i < 32; ++i) {
+                HARDEN_CHECK(report, oomSlab.Deallocate(page1[i], 32u));
+            }
+            HARDEN_CHECK(report, oomSlab.Deallocate(p33, 32u) && oomSlab.ActiveCount() == 0u);
         }
 
         report.digest.FeedU64(metrics.leaseFrames);
@@ -1420,6 +1737,53 @@ void RunSuiteOwnership(HeapAllocator& heap, SuiteReport& report, OwnershipMetric
         HARDEN_CHECK(report, !pub.TryPublish(writer));
         HARDEN_CHECK(report, pub.PublishedGeneration() == 32u);
         HARDEN_CHECK(report, pub.Current().Data()[0] == 3200u);
+
+        // R7 ownership hardening: same-control Shared move-assign, same-control Snapshot copy-assign,
+        // over-aligned MakeUnique/MakeShared, MisalignedAllocator rejection, and local HeapAllocator low-addr reject.
+        {
+            Shared<TrackedPayload> sh1 = MakeShared<TrackedPayload>(heap.Context(), 55u, 77u);
+            Shared<TrackedPayload> sh2 = sh1;
+            HARDEN_CHECK(report, sh1.UseCount() == 2u && sh2.UseCount() == 2u);
+            sh1 = std::move(sh2);
+            HARDEN_CHECK(report, sh1.IsValid() && sh1->id == 55u && sh1.UseCount() == 1u && !sh2.IsValid());
+
+            Snapshot<uint64_t> snapCopy = latest;
+            const uint32_t readersBefore = latest.ReaderCount();
+            latest = snapCopy;
+            HARDEN_CHECK(report, latest.IsValid() && latest.ReaderCount() == readersBefore);
+
+            OverAlignedPayload::live = 0;
+            {
+                Unique<OverAlignedPayload> okU = MakeUnique<OverAlignedPayload>(heap.Context(), UINT64_C(0xA1));
+                Shared<OverAlignedPayload> okS = MakeShared<OverAlignedPayload>(heap.Context(), UINT64_C(0xA2));
+                HARDEN_CHECK(report, static_cast<bool>(okU) &&
+                                         (reinterpret_cast<uintptr_t>(okU.Get()) % 64u) == 0u && okU->tag == 0xA1u);
+                HARDEN_CHECK(report, okS.IsValid() && (reinterpret_cast<uintptr_t>(okS.Get()) % 64u) == 0u &&
+                                         okS->tag == 0xA2u);
+            }
+            HARDEN_CHECK(report, OverAlignedPayload::live == 0);
+
+            MisalignedAllocator misalign(heap);
+            {
+                Unique<OverAlignedPayload> badU = MakeUnique<OverAlignedPayload>(misalign.Context(), UINT64_C(1));
+                Shared<OverAlignedPayload> badS = MakeShared<OverAlignedPayload>(misalign.Context(), UINT64_C(2));
+                HARDEN_CHECK(report, !badU && !badS.IsValid());
+            }
+            HARDEN_CHECK(report, misalign.IsBalanced() && OverAlignedPayload::live == 0);
+
+            // Local HeapAllocator misaligned low-address deallocation & partial AllocatorContext rejection.
+            HeapAllocator localHeap;
+            AllocatorContext localCtx = localHeap.Context();
+            const uint64_t invBefore = localHeap.InvalidDeallocationCount();
+            HARDEN_CHECK(report,
+                         !localCtx.DeallocateRaw(reinterpret_cast<void*>(static_cast<uintptr_t>(65)), 16u, 1u));
+            HARDEN_CHECK(report, localHeap.InvalidDeallocationCount() == invBefore + 1u);
+            AllocatorContext partialCtx = localCtx;
+            partialCtx.deallocate = nullptr;
+            HARDEN_CHECK(report, !partialCtx.IsValid() && partialCtx.AllocateRaw(32u, 16u) == nullptr);
+            HARDEN_CHECK(report, localHeap.ActiveCount() == 0u && localHeap.ActiveBytes() == 0u);
+        }
+
         report.digest.FeedU64(metrics.refCycles);
         report.digest.FeedU64(metrics.doubleReleaseBlocked);
         report.digest.FeedU64(metrics.resurrectionBlocked);

@@ -70,6 +70,188 @@ Result<MoveOnlyTracked> OkFactory(void* state) {
     return Result<MoveOnlyTracked>::Success(MoveOnlyTracked(val, 77));
 }
 
+struct AllocFactoryState {
+    FaultAllocator* alloc = nullptr;
+    int64_t value = 0;
+};
+
+Result<Unique<MoveOnlyTracked>> AllocUniqueFactory(void* state) {
+    AllocFactoryState* st = static_cast<AllocFactoryState*>(state);
+    Unique<MoveOnlyTracked> u = MakeUnique<MoveOnlyTracked>(st->alloc->Context(), st->value, 88u);
+    if (!u) {
+        return Result<Unique<MoveOnlyTracked>>::Failure(Error{ErrorCode::OutOfMemory, "Factory", "oom", 0});
+    }
+    return Result<Unique<MoveOnlyTracked>>::Success(std::move(u));
+}
+
+template <typename T>
+void SelfMoveAssign(T& dst, T& src) noexcept {
+    dst = std::move(src);
+}
+
+void TestSparseSetCapacityExactAbaSelfMoveAndOom(HardenContext& ctx) {
+    MoveOnlyTracked::ResetCounters();
+    FaultAllocator alloc;
+    {
+        // 1. Capacity-exact minimum pool (capacity == 1): 4-step OOM rollback, exact fill, overflow rejection,
+        //    swap-remove single element (no move-assign), and refill.
+        EntityRegistry regMin(4, PackWorld(5, 1));
+        EntityHandle m0 = regMin.Create(1).Value();
+        EntityHandle m1 = regMin.Create(1).Value();
+        for (int failStep = 1; failStep <= 4; ++failStep) {
+            ComponentPool<MoveOnlyTracked> cap1(regMin, alloc.Context());
+            alloc.FailOnAttempt(alloc.Attempts() + static_cast<uint64_t>(failStep));
+            const Result<void> r = cap1.Reserve(1u);
+            alloc.AllowAll();
+            HARDEN_CHECK(ctx, r.IsErr() && r.Code() == ErrorCode::OutOfMemory && cap1.Capacity() == 0u);
+            HARDEN_CHECK(ctx, cap1.Reserve(1u).IsOk() && cap1.Capacity() == 1u);
+            HARDEN_CHECK(ctx, cap1.Add(m0, MoveOnlyTracked(10 + failStep, 1)).IsOk() && cap1.Size() == 1u);
+            HARDEN_CHECK(ctx, cap1.Add(m1, MoveOnlyTracked(99, 2)).Code() == ErrorCode::OutOfCapacity &&
+                                  cap1.Size() == 1u && cap1.Get(m0)->value == 10 + failStep);
+            const uint64_t moveAssignBefore = MoveOnlyTracked::moveAssigned;
+            HARDEN_CHECK(ctx, cap1.Remove(m0).IsOk() && cap1.Size() == 0u &&
+                                  MoveOnlyTracked::moveAssigned == moveAssignBefore);
+            HARDEN_CHECK(ctx, cap1.Add(m1, MoveOnlyTracked(200 + failStep, 3)).IsOk() &&
+                                  cap1.Get(m1)->value == 200 + failStep);
+        }
+        HARDEN_CHECK(ctx, MoveOnlyTracked::live == 0);
+
+        // 2. Capacity-exact full pool (capacity == 8) + EntityRegistry capacity-exact (8/8) + deterministic reuse.
+        EntityRegistry regExact(8, PackWorld(6, 1));
+        EntityHandle ents[8] = {};
+        for (int i = 0; i < 8; ++i) {
+            Result<EntityHandle> created = regExact.Create(1);
+            HARDEN_CHECK(ctx, created.IsOk() && created.Value().Index() == static_cast<uint32_t>(i));
+            ents[i] = created.Value();
+        }
+        HARDEN_CHECK(ctx, regExact.AliveCount() == 8u && regExact.AvailableCount() == 0u);
+        HARDEN_CHECK(ctx, regExact.Create(1).Code() == ErrorCode::OutOfCapacity);
+
+        ComponentPool<MoveOnlyTracked> fullPool(regExact, alloc.Context());
+        HARDEN_CHECK(ctx, fullPool.Reserve(8u).IsOk() && fullPool.Capacity() == 8u);
+        for (int i = 0; i < 8; ++i) {
+            HARDEN_CHECK(ctx, fullPool.Add(ents[i], MoveOnlyTracked((i + 1) * 10, static_cast<uint64_t>(i))).IsOk());
+        }
+        HARDEN_CHECK(ctx, fullPool.Size() == 8u);
+        // Deferred net-zero edit at exact full capacity (Remove + Add while borrowed).
+        {
+            ComponentPool<MoveOnlyTracked>::Query q = fullPool.Borrow();
+            HARDEN_CHECK(ctx, fullPool.Remove(ents[3]).IsOk());
+            HARDEN_CHECK(ctx, fullPool.Add(ents[3], MoveOnlyTracked(333, 33)).IsOk());
+            HARDEN_CHECK(ctx, fullPool.Size() == 8u);
+        }
+        HARDEN_CHECK(ctx, fullPool.Size() == 8u && fullPool.Get(ents[3])->value == 333);
+
+        // Self-move on retrieved owning element in-place inside ComponentPool (SmallVector<MoveOnlyTracked, 2>).
+        {
+            ComponentPool<SmallVector<MoveOnlyTracked, 2>> svPool(regExact, alloc.Context());
+            HARDEN_CHECK(ctx, svPool.Reserve(4u).IsOk());
+            SmallVector<MoveOnlyTracked, 2> v0(alloc.Context());
+            SmallVector<MoveOnlyTracked, 2> v1(alloc.Context());
+            HARDEN_CHECK(ctx, v0.Reserve(4u) && v0.TryEmplaceBack(11, 1) && v0.TryEmplaceBack(22, 2));
+            HARDEN_CHECK(ctx, v1.TryEmplaceBack(33, 3));
+            HARDEN_CHECK(ctx, svPool.Add(ents[0], std::move(v0)).IsOk());
+            HARDEN_CHECK(ctx, svPool.Add(ents[1], std::move(v1)).IsOk());
+            SmallVector<MoveOnlyTracked, 2>* got0 = svPool.Get(ents[0]);
+            HARDEN_CHECK(ctx, got0 != nullptr && !got0->IsInline() && got0->Size() == 2u);
+            SelfMoveAssign(*got0, *got0);
+            HARDEN_CHECK(ctx, !got0->IsInline() && got0->Size() == 2u && (*got0)[0].value == 11 &&
+                                  (*got0)[1].value == 22);
+            SmallVector<MoveOnlyTracked, 2>* got1 = svPool.Get(ents[1]);
+            HARDEN_CHECK(ctx, got1 != nullptr && got1->IsInline() && got1->Size() == 1u);
+            SelfMoveAssign(*got1, *got1);
+            HARDEN_CHECK(ctx, got1->IsInline() && got1->Size() == 1u && (*got1)[0].value == 33);
+            HARDEN_CHECK(ctx, svPool.Remove(ents[0]).IsOk() && svPool.Get(ents[1])->Size() == 1u &&
+                                  (*svPool.Get(ents[1]))[0].value == 33);
+        }
+
+        // 3. Generation wrap, ABA across slot recycle, permanent retirement at kMaxGeneration,
+        //    forged type-tag rejection, and destructor unbind on non-empty pool.
+        EntityRegistry regWrap(4, PackWorld(7, 1), EntityHandle::kMaxGeneration - 1u);
+        UnbindRecord wrapUnbind{};
+        {
+            ComponentPool<MoveOnlyTracked>::Unbind cb(&OnUnbindTracked, &wrapUnbind, nullptr);
+            ComponentPool<MoveOnlyTracked> wrapPool(regWrap, alloc.Context(), std::move(cb));
+            HARDEN_CHECK(ctx, wrapPool.Reserve(4u).IsOk());
+
+            EntityHandle hPrev = regWrap.Create(2).Value();
+            HARDEN_CHECK(ctx, hPrev.Index() == 0u && hPrev.Generation() == EntityHandle::kMaxGeneration - 1u &&
+                                  hPrev.TypeTag() == 2u && !regWrap.WillRetireOnDestroy(hPrev));
+            HARDEN_CHECK(ctx, wrapPool.Add(hPrev, MoveOnlyTracked(701, 1)).IsOk());
+
+            // Forged handles with same index/gen but different typeTag or tag==0 must be rejected.
+            const EntityHandle wrongTag = EntityHandle::Pack(hPrev.Index(), hPrev.Generation(), 3u);
+            const EntityHandle invalidTag = EntityHandle::Pack(hPrev.Index(), hPrev.Generation(), 0u);
+            HARDEN_CHECK(ctx, !invalidTag.IsValid());
+            HARDEN_CHECK(ctx, wrapPool.Get(wrongTag) == nullptr &&
+                                  wrapPool.Find(wrongTag).Code() == ErrorCode::InvalidHandle &&
+                                  wrapPool.Remove(wrongTag).Code() == ErrorCode::InvalidHandle);
+
+            // Pending-destroy entity remains readable until CommitDestroyImmediate; cleanly remove before commit.
+            HARDEN_CHECK(ctx, regWrap.MarkPendingDestroy(hPrev).IsOk() && regWrap.Pending(hPrev));
+            HARDEN_CHECK(ctx, wrapPool.Get(hPrev) != nullptr && wrapPool.Get(hPrev)->value == 701);
+            HARDEN_CHECK(ctx, wrapPool.Remove(hPrev).IsOk());
+            HARDEN_CHECK(ctx, regWrap.CommitDestroyImmediate(hPrev).IsOk());
+            HARDEN_CHECK(ctx, !regWrap.IsAlive(hPrev) && regWrap.RetiredCount() == 0u);
+
+            // Recycle slot 0 at kMaxGeneration -> ABA check against stale hPrev while slot 0 is live!
+            EntityHandle hMax = regWrap.Create(2).Value();
+            HARDEN_CHECK(ctx, hMax.Index() == 0u && hMax.Generation() == EntityHandle::kMaxGeneration &&
+                                  regWrap.WillRetireOnDestroy(hMax));
+            HARDEN_CHECK(ctx, wrapPool.Add(hMax, MoveOnlyTracked(702, 2)).IsOk());
+            HARDEN_CHECK(ctx, wrapPool.Get(hPrev) == nullptr);
+            HARDEN_CHECK(ctx, wrapPool.Find(hPrev).Code() == ErrorCode::InvalidHandle);
+            HARDEN_CHECK(ctx, wrapPool.Add(hPrev, MoveOnlyTracked(999, 9)).Code() == ErrorCode::InvalidHandle);
+            HARDEN_CHECK(ctx, wrapPool.Remove(hPrev).Code() == ErrorCode::InvalidHandle);
+            HARDEN_CHECK(ctx, wrapPool.Get(hMax) != nullptr && wrapPool.Get(hMax)->value == 702);
+
+            // Cleanly retire slot 0 at kMaxGeneration: slot 0 permanently retired, next Create gets index 1!
+            HARDEN_CHECK(ctx, wrapPool.Remove(hMax).IsOk());
+            HARDEN_CHECK(ctx, regWrap.MarkPendingDestroy(hMax).IsOk() && regWrap.CommitDestroyImmediate(hMax).IsOk());
+            HARDEN_CHECK(ctx, regWrap.RetiredCount() == 1u && regWrap.AvailableCount() == 3u);
+            EntityHandle hSlot1 = regWrap.Create(2).Value();
+            HARDEN_CHECK(ctx, hSlot1.Index() == 1u && hSlot1.Generation() == EntityHandle::kMaxGeneration - 1u);
+            const EntityHandle forgedRetired[] = {
+                EntityHandle::Pack(0u, 1u, 2u),
+                EntityHandle::Pack(0u, EntityHandle::kMaxGeneration - 1u, 2u),
+                EntityHandle::Pack(0u, EntityHandle::kMaxGeneration, 2u),
+                EntityHandle{},
+            };
+            for (size_t i = 0; i < sizeof(forgedRetired) / sizeof(forgedRetired[0]); ++i) {
+                HARDEN_CHECK(ctx, !regWrap.IsAlive(forgedRetired[i]));
+                HARDEN_CHECK(ctx, wrapPool.Get(forgedRetired[i]) == nullptr);
+                HARDEN_CHECK(ctx, wrapPool.Find(forgedRetired[i]).Code() == ErrorCode::InvalidHandle);
+                HARDEN_CHECK(ctx, wrapPool.Add(forgedRetired[i], MoveOnlyTracked(1, 1)).Code() ==
+                                      ErrorCode::InvalidHandle);
+            }
+
+            // Leave 2 live components in wrapPool at scope exit to verify destructor unbinds all cleanly.
+            EntityHandle hSlot2 = regWrap.Create(2).Value();
+            HARDEN_CHECK(ctx, wrapPool.Add(hSlot1, MoveOnlyTracked(801, 1)).IsOk());
+            HARDEN_CHECK(ctx, wrapPool.Add(hSlot2, MoveOnlyTracked(802, 2)).IsOk());
+        }
+        HARDEN_CHECK(ctx, wrapUnbind.count == 4u && MoveOnlyTracked::live == 8); // 8 live in fullPool
+
+        // 4. Construct() factory OOM rollback & clean retry on ComponentPool<Unique<MoveOnlyTracked>>.
+        {
+            ComponentPool<Unique<MoveOnlyTracked>> uPool(regExact, alloc.Context());
+            HARDEN_CHECK(ctx, uPool.Reserve(4u).IsOk());
+            AllocFactoryState st{&alloc, 505};
+            alloc.FailNext();
+            const Result<void> oomRes = uPool.Construct(ents[0], &AllocUniqueFactory, &st);
+            alloc.AllowAll();
+            HARDEN_CHECK(ctx, oomRes.IsErr() && oomRes.Code() == ErrorCode::OutOfMemory && uPool.Size() == 0u &&
+                                  uPool.Get(ents[0]) == nullptr);
+            HARDEN_CHECK(ctx, uPool.Construct(ents[0], &AllocUniqueFactory, &st).IsOk() && uPool.Size() == 1u &&
+                                  (*uPool.Get(ents[0]))->value == 505);
+            ctx.MixU64(static_cast<uint64_t>((*uPool.Get(ents[0]))->value));
+        }
+        ctx.MixU64(wrapUnbind.count);
+    }
+    HARDEN_CHECK(ctx, MoveOnlyTracked::live == 0 && MoveOnlyTracked::corruptions == 0 && alloc.IsClean());
+    g_allocTotals.Record(alloc);
+}
+
 void TestSparseSetReserveOomBoundsAndMoveOnly(HardenContext& ctx) {
     MoveOnlyTracked::ResetCounters();
     AlignedMoveOnly64::Reset();
@@ -442,6 +624,8 @@ int main() {
             TestSparseSetReserveOomBoundsAndMoveOnly);
     RunCase(ctx, "SPARSESET nested borrows, deferred edit coalescing, capacity guards",
             TestSparseSetNestedBorrowsAndDeferredEdits);
+    RunCase(ctx, "SPARSESET capacity-exact, ABA/retire, self-move, factory OOM",
+            TestSparseSetCapacityExactAbaSelfMoveAndOom);
     RunCase(ctx, "SPARSESET 2000-op move-only differential fuzz with full bijection audit",
             TestSparseSetDifferentialFuzz);
 

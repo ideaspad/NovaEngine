@@ -10,6 +10,15 @@
 #include "foundation.hpp"
 #include "test_support.hpp"
 
+// Unowned engine defects found in engine/foundation/sequence/array.hpp during Round 8 hardening:
+//   1. array.hpp:225-228: Array::Reserve() does not reject misaligned allocator returns (unlike SmallVector/PagedPool/Snapshot).
+//   2. array.hpp:294-301: Array::Clear() resets m_size after destroying elements, allowing re-entrant Clear() double-destroy.
+//   3. array.hpp:229: Array::Reserve() memcpy-relocates immovable trivially-copyable types when populated.
+// Guarded disabled-by-default per Round 8 contract; enable with -DNOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS=1 to reproduce.
+#ifndef NOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS
+#define NOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS 0
+#endif
+
 namespace nova::harden {
 
 struct ConstHashKey {
@@ -604,9 +613,498 @@ void TestSpanFixedArrayAndSnapshotEdges(HardenContext& ctx) {
             ctx.MixU64(r3.View()[2].value);
         }
         HARDEN_CHECK(ctx, OwnedHeapValue::live == 0 && OwnedHeapValue::corruptions == 0);
+
+        // R7 Snapshot same-control copy assignment, self-copy/self-move, over-aligned 64B Snapshot,
+        // and trivially-copyable move-only SnapshotPublisher rejection.
+        {
+            struct TrivialMoveOnlySnap {
+                int value = 0;
+                explicit TrivialMoveOnlySnap(int v = 0) noexcept : value(v) {}
+                TrivialMoveOnlySnap(const TrivialMoveOnlySnap&) = delete;
+                TrivialMoveOnlySnap& operator=(const TrivialMoveOnlySnap&) = delete;
+                TrivialMoveOnlySnap(TrivialMoveOnlySnap&&) noexcept = default;
+                TrivialMoveOnlySnap& operator=(TrivialMoveOnlySnap&&) noexcept = default;
+            };
+            static_assert(std::is_trivially_copyable_v<TrivialMoveOnlySnap>);
+            static_assert(!std::is_copy_constructible_v<TrivialMoveOnlySnap>);
+
+            Array<TrivialMoveOnlySnap> tmoWriter(alloc.Context());
+            HARDEN_CHECK(ctx, tmoWriter.Reserve(2) && tmoWriter.TryPushBack(TrivialMoveOnlySnap(7)));
+            SnapshotPublisher<TrivialMoveOnlySnap> tmoPub(alloc.Context());
+            HARDEN_CHECK(ctx, !tmoPub.TryPublish(tmoWriter) && !tmoPub.HasPublished() &&
+                                  tmoPub.PublishedGeneration() == 0);
+
+            struct alignas(64) OverAlignedSnap {
+                uint64_t v = 0;
+                uint64_t pad[7] = {};
+                explicit OverAlignedSnap(uint64_t x = 0) noexcept : v(x) {}
+            };
+            Array<OverAlignedSnap> oaWriter(alloc.Context());
+            HARDEN_CHECK(ctx, oaWriter.Reserve(2) && oaWriter.TryEmplaceBack(11u) && oaWriter.TryEmplaceBack(22u));
+            SnapshotPublisher<OverAlignedSnap> oaPub(alloc.Context());
+            HARDEN_CHECK(ctx, oaPub.TryPublish(oaWriter));
+            Snapshot<OverAlignedSnap> s1 = oaPub.Current();
+            HARDEN_CHECK(ctx, s1.IsValid() && s1.Size() == 2 &&
+                                  (reinterpret_cast<uintptr_t>(s1.Data()) % 64u) == 0u && s1.Data()[1].v == 22u);
+            Snapshot<OverAlignedSnap> s2 = s1;
+            HARDEN_CHECK(ctx, s1.ReaderCount() == 3u);
+            s1 = s2; // same-control copy assignment
+            HARDEN_CHECK(ctx, s1.IsValid() && s1.ReaderCount() == 3u);
+            AssignThroughAlias(s1, s1);
+            HARDEN_CHECK(ctx, s1.IsValid() && s1.ReaderCount() == 3u);
+            Snapshot<OverAlignedSnap> s3(std::move(s2));
+            HARDEN_CHECK(ctx, !s2.IsValid() && s2.Size() == 0 && s2.Data() == nullptr && s3.ReaderCount() == 3u);
+            ctx.MixU64(s3.Data()[1].v);
+        }
     }
     HARDEN_CHECK(ctx, MoveOnlyTracked::live == 0 && MoveOnlyTracked::corruptions == 0 && alloc.IsClean());
     g_allocTotals.Record(alloc);
+}
+
+// Custom allocator that deliberately returns misaligned (+1 byte) pointers backed by HeapAllocator,
+// verifying containers/allocators reject misaligned storage and deallocate it cleanly with 0 leaks.
+class MisalignedAllocator final : public IAllocator {
+public:
+    MisalignedAllocator() noexcept : m_id(NextAllocatorInstanceId()) {}
+    ~MisalignedAllocator() override = default;
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_id; }
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+
+    void SetFailAfterAligned(uint64_t alignedCount) noexcept { m_alignedBudget = alignedCount; }
+
+    [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        ++m_attempts;
+        if (m_alignedBudget > 0) {
+            --m_alignedBudget;
+            void* aligned = m_backing.Allocate(sizeBytes, alignment);
+            if (aligned != nullptr) {
+                ++m_liveAligned;
+            }
+            return aligned;
+        }
+        size_t total = 0;
+        if (!CheckAddSize(sizeBytes, 16u, total)) {
+            return nullptr;
+        }
+        const size_t backAlign = alignment > 16u ? alignment : 16u;
+        void* raw = m_backing.Allocate(total, backAlign);
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        ++m_liveMisaligned;
+        return static_cast<unsigned char*>(raw) + 1;
+    }
+
+    [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        if (ptr == nullptr) {
+            return false;
+        }
+        const size_t backAlign = alignment > 16u ? alignment : 16u;
+        if ((reinterpret_cast<uintptr_t>(ptr) & 1u) != 0u) {
+            size_t total = 0;
+            if (!CheckAddSize(sizeBytes, 16u, total)) {
+                return false;
+            }
+            void* raw = static_cast<unsigned char*>(ptr) - 1;
+            const bool ok = m_backing.Deallocate(raw, total, backAlign);
+            if (ok && m_liveMisaligned > 0) {
+                --m_liveMisaligned;
+            }
+            return ok;
+        }
+        const bool ok = m_backing.Deallocate(ptr, sizeBytes, alignment);
+        if (ok && m_liveAligned > 0) {
+            --m_liveAligned;
+        }
+        return ok;
+    }
+
+    [[nodiscard]] bool IsClean() const noexcept {
+        return m_liveAligned == 0 && m_liveMisaligned == 0 && m_backing.ActiveCount() == 0 &&
+               m_backing.ActiveBytes() == 0 && m_backing.InvalidDeallocationCount() == 0 &&
+               m_backing.CrossContextDeallocationCount() == 0;
+    }
+
+    [[nodiscard]] uint64_t Attempts() const noexcept { return m_attempts; }
+
+private:
+    uint64_t m_id = 0;
+    HeapAllocator m_backing{};
+    uint64_t m_attempts = 0;
+    uint64_t m_alignedBudget = 0;
+    uint64_t m_liveAligned = 0;
+    uint64_t m_liveMisaligned = 0;
+};
+
+void TestR7OptionalResultChoiceArenaAndMisaligned(HardenContext& ctx) {
+    // 1. Overloaded operator& in Optional<T> and Result<T> (R7 __builtin_addressof fix).
+    {
+        struct AddressOfTrap {
+            int value = 0;
+            int* trapHits = nullptr;
+            explicit AddressOfTrap(int v, int* hits) noexcept : value(v), trapHits(hits) {}
+            AddressOfTrap* operator&() noexcept {
+                if (trapHits != nullptr) {
+                    ++(*trapHits);
+                }
+                return nullptr;
+            }
+            const AddressOfTrap* operator&() const noexcept {
+                if (trapHits != nullptr) {
+                    ++(*trapHits);
+                }
+                return nullptr;
+            }
+        };
+
+        int trapHits = 0;
+        {
+            Optional<AddressOfTrap> optA(AddressOfTrap(12, &trapHits));
+            const Optional<AddressOfTrap>& cOptA = optA;
+            HARDEN_CHECK(ctx, optA.HasValue() && optA.Value().value == 12 && optA.TryGet() != nullptr &&
+                                  cOptA.TryGet() != nullptr && cOptA.Value().value == 12 && (*optA).value == 12);
+            Optional<AddressOfTrap> optCopy(optA);
+            Optional<AddressOfTrap> optMoved(std::move(optCopy));
+            HARDEN_CHECK(ctx, !optCopy.HasValue() && optMoved.HasValue() && optMoved.Value().value == 12);
+            optA.Emplace(34, &trapHits);
+            HARDEN_CHECK(ctx, optA.Value().value == 34);
+            optCopy = optA;
+            HARDEN_CHECK(ctx, optCopy.HasValue() && optCopy.Value().value == 34);
+            optMoved = std::move(optCopy);
+            HARDEN_CHECK(ctx, !optCopy.HasValue() && optMoved.HasValue() && optMoved.Value().value == 34);
+            optA.Reset();
+            HARDEN_CHECK(ctx, !optA.HasValue() && optA.TryGet() == nullptr);
+
+            Result<AddressOfTrap> resA = Result<AddressOfTrap>::Success(AddressOfTrap(56, &trapHits));
+            const Result<AddressOfTrap>& cResA = resA;
+            HARDEN_CHECK(ctx, resA.IsOk() && resA.Value().value == 56 && resA.TryValue() != nullptr &&
+                                  cResA.TryValue() != nullptr && cResA.Value().value == 56);
+            Result<AddressOfTrap> resCopy(resA);
+            Result<AddressOfTrap> resMoved(std::move(resCopy));
+            HARDEN_CHECK(ctx, resMoved.IsOk() && resMoved.Value().value == 56);
+            resA = Result<AddressOfTrap>::Failure(Error{ErrorCode::NotFound, "Harden", "trap", 0});
+            HARDEN_CHECK(ctx, resA.IsErr() && resA.TryValue() == nullptr);
+            resA = resMoved;
+            HARDEN_CHECK(ctx, resA.IsOk() && resA.Value().value == 56);
+            resA = std::move(resMoved);
+            HARDEN_CHECK(ctx, resA.IsOk() && resA.Value().value == 56);
+        }
+        HARDEN_CHECK(ctx, trapHits == 0);
+        ctx.MixU64(static_cast<uint64_t>(trapHits));
+    }
+
+    // 2. Re-entrant Optional::Reset(), Choice::Reset(), and SmallVector::Clear() + self-assign + conditional noexcept.
+    {
+        struct ReentrantOptPayload {
+            Optional<ReentrantOptPayload>* owner = nullptr;
+            int* dtorCount = nullptr;
+            bool* sawEmpty = nullptr;
+            ~ReentrantOptPayload() {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    *sawEmpty = !owner->HasValue();
+                    owner->Reset();
+                }
+            }
+        };
+        int optDtors = 0;
+        bool optSawEmpty = false;
+        {
+            Optional<ReentrantOptPayload> reOpt;
+            reOpt.Emplace();
+            reOpt.Value().owner = &reOpt;
+            reOpt.Value().dtorCount = &optDtors;
+            reOpt.Value().sawEmpty = &optSawEmpty;
+            reOpt.Reset();
+            HARDEN_CHECK(ctx, optDtors == 1 && optSawEmpty && !reOpt.HasValue());
+        }
+
+        struct ReentrantChoicePayload {
+            Choice<int, ReentrantChoicePayload>* owner = nullptr;
+            int* dtorCount = nullptr;
+            bool* sawEmpty = nullptr;
+            ~ReentrantChoicePayload() {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    *sawEmpty = !owner->HasValue();
+                    owner->Reset();
+                }
+            }
+        };
+        int chDtors = 0;
+        bool chSawEmpty = false;
+        {
+            Choice<int, ReentrantChoicePayload> reCh;
+            reCh.Emplace<1>();
+            reCh.TryGet<1>()->owner = &reCh;
+            reCh.TryGet<1>()->dtorCount = &chDtors;
+            reCh.TryGet<1>()->sawEmpty = &chSawEmpty;
+            reCh.Reset();
+            HARDEN_CHECK(ctx, chDtors == 1 && chSawEmpty && !reCh.HasValue());
+        }
+
+        struct ReentrantSvPayload {
+            SmallVector<ReentrantSvPayload, 2>* owner = nullptr;
+            int* dtorCount = nullptr;
+            ~ReentrantSvPayload() {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    owner->Clear();
+                }
+            }
+        };
+        int svDtors = 0;
+        {
+            SmallVector<ReentrantSvPayload, 2> reSv;
+            HARDEN_CHECK(ctx, reSv.TryEmplaceBack() && reSv.TryEmplaceBack());
+            reSv[0].owner = &reSv;
+            reSv[0].dtorCount = &svDtors;
+            reSv[1].owner = &reSv;
+            reSv[1].dtorCount = &svDtors;
+            reSv.Clear();
+            HARDEN_CHECK(ctx, svDtors == 2 && reSv.IsEmpty());
+        }
+
+        // Conditional noexcept verification via noexcept(...) expressions (zero extra trait headers).
+        struct ThrowingCopyMove {
+            int value = 0;
+            explicit ThrowingCopyMove(int v = 0) noexcept : value(v) {}
+            ThrowingCopyMove(const ThrowingCopyMove& o) noexcept(false) : value(o.value) {}
+            ThrowingCopyMove(ThrowingCopyMove&& o) noexcept(false) : value(o.value) { o.value = -1; }
+        };
+        Optional<int> optI1(1), optI2(2);
+        Optional<ThrowingCopyMove> optT1(ThrowingCopyMove(1)), optT2(ThrowingCopyMove(2));
+        static_assert(noexcept(optI1 = optI2));
+        static_assert(!noexcept(optT1 = optT2));
+        Result<int> resI1 = Result<int>::Success(1), resI2 = Result<int>::Success(2);
+        Result<ThrowingCopyMove> resT1 = Result<ThrowingCopyMove>::Success(ThrowingCopyMove(1));
+        Result<ThrowingCopyMove> resT2 = Result<ThrowingCopyMove>::Success(ThrowingCopyMove(2));
+        static_assert(noexcept(resI1 = resI2));
+        static_assert(!noexcept(resT1 = resT2));
+        Choice<int, float> chI1, chI2;
+        static_assert(noexcept(chI1 = chI2));
+        (void)optI1;
+        (void)optI2;
+        (void)optT1;
+        (void)optT2;
+        (void)resI1;
+        (void)resI2;
+        (void)resT1;
+        (void)resT2;
+        (void)chI1;
+        (void)chI2;
+
+        // Self-copy and self-move on Optional, Result, Choice, Callback with owned heap values.
+        OwnedHeapValue::Reset();
+        FaultAllocator seqAlloc;
+        {
+            Optional<OwnedHeapValue> o(OwnedHeapValue(seqAlloc.Context(), 101u, 2));
+            Optional<OwnedHeapValue>& oAlias = o;
+            o = oAlias;
+            HARDEN_CHECK(ctx, o.HasValue() && o.Value().VerifyPayload() && o.Value().value == 101u &&
+                                  OwnedHeapValue::live == 1);
+            AssignThroughAlias(o, o);
+            HARDEN_CHECK(ctx, o.HasValue() && o.Value().VerifyPayload() && OwnedHeapValue::live == 1);
+
+            Result<OwnedHeapValue> r = Result<OwnedHeapValue>::Success(OwnedHeapValue(seqAlloc.Context(), 202u, 2));
+            Result<OwnedHeapValue>& rAlias = r;
+            r = rAlias;
+            HARDEN_CHECK(ctx, r.IsOk() && r.Value().VerifyPayload() && r.Value().value == 202u &&
+                                  OwnedHeapValue::live == 2);
+            AssignThroughAlias(r, r);
+            HARDEN_CHECK(ctx, r.IsOk() && r.Value().VerifyPayload() && OwnedHeapValue::live == 2);
+
+            auto c = Choice<int, OwnedHeapValue>::Make<1>(OwnedHeapValue(seqAlloc.Context(), 303u, 2));
+            auto& cAlias = c;
+            c = cAlias;
+            HARDEN_CHECK(ctx, c.Index() == 1 && c.TryGet<1>()->VerifyPayload() && OwnedHeapValue::live == 3);
+            AssignThroughAlias(c, c);
+            HARDEN_CHECK(ctx, c.Index() == 1 && c.TryGet<1>()->VerifyPayload() && OwnedHeapValue::live == 3);
+        }
+        HARDEN_CHECK(ctx, OwnedHeapValue::live == 0 && OwnedHeapValue::corruptions == 0 && seqAlloc.IsClean());
+        g_allocTotals.Record(seqAlloc);
+
+        // Callback self-move & null-fn deleter cleanup.
+        int cbDestroyed = 0;
+        auto cbDestroy = [](void* state) noexcept { ++(*static_cast<int*>(state)); };
+        auto cbAdd = [](void*, int a, int b) noexcept -> int { return a + b; };
+        {
+            Callback<int(int, int)> cb(cbAdd, &cbDestroyed, cbDestroy);
+            AssignThroughAlias(cb, cb);
+            HARDEN_CHECK(ctx, cb.IsValid() && cbDestroyed == 0 && cb.Invoke(4, 9) == 13);
+        }
+        HARDEN_CHECK(ctx, cbDestroyed == 1);
+        {
+            Callback<void()> nullCleanup(nullptr, &cbDestroyed, cbDestroy);
+            HARDEN_CHECK(ctx, !nullCleanup.IsValid());
+            nullCleanup.Reset();
+            HARDEN_CHECK(ctx, cbDestroyed == 2);
+        }
+        ctx.MixU64(static_cast<uint64_t>(optDtors + chDtors + svDtors + cbDestroyed));
+    }
+
+    // 3. Immovable trivially-copyable type must NOT be memcpy-relocated by SmallVector::Reserve.
+    {
+        struct AssignOnlyTrivial {
+            int value = 0;
+            AssignOnlyTrivial() = default;
+            explicit AssignOnlyTrivial(int v) noexcept : value(v) {}
+            AssignOnlyTrivial(const AssignOnlyTrivial&) = delete;
+            AssignOnlyTrivial(AssignOnlyTrivial&&) = delete;
+            AssignOnlyTrivial& operator=(const AssignOnlyTrivial&) = default;
+            AssignOnlyTrivial& operator=(AssignOnlyTrivial&&) = delete;
+            ~AssignOnlyTrivial() = default;
+        };
+        static_assert(std::is_trivially_copyable_v<AssignOnlyTrivial>);
+        static_assert(!std::is_copy_constructible_v<AssignOnlyTrivial> &&
+                      !std::is_move_constructible_v<AssignOnlyTrivial>);
+
+        FaultAllocator immAlloc;
+        SmallVector<AssignOnlyTrivial, 2> imm(immAlloc.Context());
+        HARDEN_CHECK(ctx, imm.TryEmplaceBack(11) && imm.TryEmplaceBack(22));
+        HARDEN_CHECK(ctx, !imm.Reserve(4) && imm.IsInline() && imm.Size() == 2 && immAlloc.Attempts() == 0);
+        HARDEN_CHECK(ctx, imm[0].value == 11 && imm[1].value == 22);
+    }
+
+    // 4. LinearArena::Rewind(0) on invalid/default/moved-from arenas & valid rewind/overflow hardening (R7).
+    {
+        FaultAllocator arenaAlloc;
+        {
+            LinearArena defArena;
+            HARDEN_CHECK(ctx, !defArena.IsValid() && !defArena.Rewind(0) && !defArena.Rewind(1));
+            LinearArena zeroArena(arenaAlloc.Context(), 0u, 64u);
+            HARDEN_CHECK(ctx, !zeroArena.IsValid() && !zeroArena.Rewind(0));
+            LinearArena badAlignArena(arenaAlloc.Context(), 256u, 3u);
+            HARDEN_CHECK(ctx, !badAlignArena.IsValid() && !badAlignArena.Rewind(0));
+
+            LinearArena arena(arenaAlloc.Context(), 512u, 256u);
+            HARDEN_CHECK(ctx, arena.IsValid() && (reinterpret_cast<uintptr_t>(arena.Base()) % 256u) == 0u);
+            HARDEN_CHECK(ctx, arena.Rewind(0) && arena.UsedBytes() == 0u);
+            void* p1 = arena.Allocate(48u, 16u);
+            HARDEN_CHECK(ctx, p1 != nullptr && arena.UsedBytes() == 48u);
+            const size_t mark1 = arena.Mark();
+            void* p2 = arena.Allocate(64u, 64u);
+            HARDEN_CHECK(ctx, p2 != nullptr && (reinterpret_cast<uintptr_t>(p2) % 64u) == 0u);
+            const size_t usedAfterP2 = arena.UsedBytes();
+            HARDEN_CHECK(ctx, !arena.Rewind(usedAfterP2 + 1u) && arena.UsedBytes() == usedAfterP2);
+            HARDEN_CHECK(ctx, arena.Rewind(mark1) && arena.UsedBytes() == mark1);
+            HARDEN_CHECK(ctx, arena.Rewind(0u) && arena.UsedBytes() == 0u);
+            void* sentinelPtr = reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFE));
+            HARDEN_CHECK(ctx, !arena.TryAllocate(SIZE_MAX, 1u, sentinelPtr) &&
+                                  sentinelPtr == reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFE)));
+            AssignThroughAlias(arena, arena);
+            HARDEN_CHECK(ctx, arena.IsValid() && arena.CapacityBytes() == 512u);
+            LinearArena movedArena(std::move(arena));
+            HARDEN_CHECK(ctx, !arena.IsValid() && !arena.Rewind(0u) && arena.Allocate(8u) == nullptr);
+            HARDEN_CHECK(ctx, movedArena.IsValid() && movedArena.Rewind(0u));
+            ctx.MixU64(static_cast<uint64_t>(usedAfterP2));
+        }
+        HARDEN_CHECK(ctx, arenaAlloc.IsClean());
+        g_allocTotals.Record(arenaAlloc);
+    }
+
+    // 5. Misaligned allocator rejection across SmallVector, SnapshotPublisher, LinearArena, Unique, Shared (R7).
+    {
+        struct alignas(64) OverAlignedPod64 {
+            uint64_t v = 0;
+            uint64_t pad[7] = {};
+            explicit OverAlignedPod64(uint64_t x = 0) noexcept : v(x) {}
+        };
+        MisalignedAllocator misalign;
+        FaultAllocator goodAlloc;
+        {
+            SmallVector<OverAlignedPod64, 1> badSv(misalign.Context());
+            HARDEN_CHECK(ctx, badSv.TryEmplaceBack(7u) && badSv.IsInline());
+            HARDEN_CHECK(ctx, !badSv.Reserve(4) && badSv.IsInline() && badSv.Size() == 1 && badSv[0].v == 7u);
+
+            Array<OverAlignedPod64> goodWriter(goodAlloc.Context());
+            HARDEN_CHECK(ctx, goodWriter.Reserve(2) && goodWriter.TryEmplaceBack(9u));
+            SnapshotPublisher<OverAlignedPod64> badSnap(misalign.Context());
+            HARDEN_CHECK(ctx, !badSnap.TryPublish(goodWriter) && !badSnap.HasPublished());
+
+            LinearArena badArena(misalign.Context(), 256u, 64u);
+            HARDEN_CHECK(ctx, !badArena.IsValid() && !badArena.Rewind(0));
+
+            Unique<OverAlignedPod64> badU = MakeUnique<OverAlignedPod64>(misalign.Context(), 11u);
+            Shared<OverAlignedPod64> badS = MakeShared<OverAlignedPod64>(misalign.Context(), 12u);
+            HARDEN_CHECK(ctx, !badU && !badS.IsValid());
+        }
+        HARDEN_CHECK(ctx, misalign.IsClean() && goodAlloc.IsClean());
+        ctx.MixU64(misalign.Attempts());
+        g_allocTotals.Record(goodAlloc);
+    }
+
+    // 6. Local HeapAllocator misaligned low-address free & partial AllocatorContext rejection (R7).
+    {
+        HeapAllocator localHeap;
+        AllocatorContext localCtx = localHeap.Context();
+        const uint64_t invalidBefore = localHeap.InvalidDeallocationCount();
+        HARDEN_CHECK(ctx, !localCtx.DeallocateRaw(reinterpret_cast<void*>(static_cast<uintptr_t>(65)), 16u, 1u));
+        HARDEN_CHECK(ctx, localHeap.InvalidDeallocationCount() == invalidBefore + 1u);
+        AllocatorContext missingDealloc = localCtx;
+        missingDealloc.deallocate = nullptr;
+        HARDEN_CHECK(ctx, !missingDealloc.IsValid() && missingDealloc.AllocateRaw(32u, 16u) == nullptr);
+        HARDEN_CHECK(ctx, localHeap.ActiveCount() == 0u && localHeap.ActiveBytes() == 0u);
+    }
+
+#if NOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS
+    // Unowned Defect #1 (engine/foundation/sequence/array.hpp:225-228): Array::Reserve accepts misaligned storage.
+    {
+        struct alignas(64) Align64Probe {
+            uint64_t v = 0;
+            uint64_t pad[7] = {};
+        };
+        MisalignedAllocator misalignArr;
+        Array<Align64Probe> arr(misalignArr.Context());
+        HARDEN_CHECK(ctx, !arr.Reserve(4) && arr.Capacity() == 0);
+        HARDEN_CHECK(ctx, misalignArr.IsClean());
+    }
+    // Unowned Defect #2 (engine/foundation/sequence/array.hpp:294-301): Array::Clear re-entrancy double-destroys.
+    {
+        struct ReentrantArrItem {
+            Array<ReentrantArrItem>* owner = nullptr;
+            int* dtorCount = nullptr;
+            ~ReentrantArrItem() {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    Array<ReentrantArrItem>* p = owner;
+                    owner = nullptr;
+                    p->Clear();
+                }
+            }
+        };
+        HeapAllocator reHeap;
+        int dtorCount = 0;
+        {
+            Array<ReentrantArrItem> arr(reHeap.Context());
+            HARDEN_CHECK(ctx, arr.Reserve(2) && arr.TryEmplaceBack() && arr.TryEmplaceBack());
+            arr[0].owner = &arr;
+            arr[0].dtorCount = &dtorCount;
+            arr[1].owner = &arr;
+            arr[1].dtorCount = &dtorCount;
+            arr.Clear();
+            HARDEN_CHECK(ctx, dtorCount == 2 && arr.IsEmpty());
+        }
+        HARDEN_CHECK(ctx, reHeap.ActiveCount() == 0);
+    }
+    // Unowned Defect #3 (engine/foundation/sequence/array.hpp:229): Array::Reserve memcpy-relocates immovable T.
+    {
+        struct ImmovableTrivialArr {
+            int value = 0;
+            ImmovableTrivialArr() = default;
+            explicit ImmovableTrivialArr(int v) noexcept : value(v) {}
+            ImmovableTrivialArr(const ImmovableTrivialArr&) = delete;
+            ImmovableTrivialArr(ImmovableTrivialArr&&) = delete;
+            ImmovableTrivialArr& operator=(const ImmovableTrivialArr&) = default;
+            ImmovableTrivialArr& operator=(ImmovableTrivialArr&&) = delete;
+        };
+        HeapAllocator immHeap;
+        Array<ImmovableTrivialArr> arr(immHeap.Context());
+        HARDEN_CHECK(ctx, arr.Reserve(2) && arr.TryEmplaceBack(1) && arr.TryEmplaceBack(2));
+        HARDEN_CHECK(ctx, !arr.Reserve(4) && arr.Capacity() == 2);
+    }
+#endif
 }
 
 // ============================================================================
@@ -1065,6 +1563,45 @@ void TestHashMapShrinkOwnedValuesAndDifferential(HardenContext& ctx) {
                                             [](uint64_t a, uint64_t b) noexcept { return (a / 2u) < (b / 2u); }));
         HARDEN_CHECK(ctx, dupOut == 0 && eFwd[0].key == nullptr && eFwd[kSortN - 1].value == nullptr);
         ctx.MixU64(static_cast<uint64_t>(nFwd));
+
+        // R6/R7 FlatHashMap mixed rvalue/lvalue overloads + move-only values + self-alias + Hash64/RotateLeft64.
+        {
+            MoveOnlyTracked::ResetCounters();
+            using MoveValMap = FlatHashMap<uint64_t, Unique<MoveOnlyTracked>>;
+            MoveValMap mvMap(sortAlloc.Context());
+            const uint64_t kConst = 10u;
+            HARDEN_CHECK(ctx, mvMap.TryInsert(kConst, MakeUnique<MoveOnlyTracked>(sortAlloc.Context(), 100, 1)) ==
+                                  MoveValMap::MapStatus::Ok);
+            HARDEN_CHECK(ctx, mvMap.TryInsert(uint64_t{20u}, MakeUnique<MoveOnlyTracked>(sortAlloc.Context(), 200, 2)) ==
+                                  MoveValMap::MapStatus::Ok);
+            HARDEN_CHECK(ctx, mvMap.TryInsertOrAssign(kConst, MakeUnique<MoveOnlyTracked>(sortAlloc.Context(), 101, 3)) ==
+                                  MoveValMap::MapStatus::Ok);
+            HARDEN_CHECK(ctx, mvMap.TryInsertOrAssign(uint64_t{30u}, MakeUnique<MoveOnlyTracked>(sortAlloc.Context(), 300, 4)) ==
+                                  MoveValMap::MapStatus::Ok);
+            HARDEN_CHECK(ctx, mvMap.Size() == 3 && (*mvMap.Find(10u))->value == 101 &&
+                                  (*mvMap.Find(20u))->value == 200 && (*mvMap.Find(30u))->value == 300);
+
+            using StrMap = FlatHashMap<String, uint64_t>;
+            StrMap sMap(sortAlloc.Context());
+            String sk1(sortAlloc.Context());
+            HARDEN_CHECK(ctx, sk1.TryAssign(StringView("rvalue_key")));
+            const uint64_t vConst = 42u;
+            HARDEN_CHECK(ctx, sMap.TryInsert(std::move(sk1), vConst) == StrMap::MapStatus::Ok);
+            String sk2(sortAlloc.Context());
+            HARDEN_CHECK(ctx, sk2.TryAssign(StringView("rvalue_key")));
+            HARDEN_CHECK(ctx, sMap.TryInsertOrAssign(std::move(sk2), uint64_t{84u}) == StrMap::MapStatus::Ok);
+            String skLookup(sortAlloc.Context());
+            HARDEN_CHECK(ctx, skLookup.TryAssign(StringView("rvalue_key")));
+            HARDEN_CHECK(ctx, sMap.Find(skLookup) != nullptr && *sMap.Find(skLookup) == 84u);
+
+            // R7 Hash64(nullptr, nonZero) and RotateLeft64 shift-64 UB regression.
+            HARDEN_CHECK(ctx, Hash64(nullptr, 128u, 7u) == Hash64("", 0u, 7u));
+            const uint64_t rotV = UINT64_C(0xFEDCBA9876543210);
+            HARDEN_CHECK(ctx, RotateLeft64(rotV, 0u) == rotV && RotateLeft64(rotV, 64u) == rotV &&
+                                  RotateLeft64(rotV, 65u) == RotateLeft64(rotV, 1u));
+            ctx.MixU64(Hash64(nullptr, 128u, 7u));
+        }
+        HARDEN_CHECK(ctx, MoveOnlyTracked::live == 0 && MoveOnlyTracked::corruptions == 0);
     }
     HARDEN_CHECK(ctx, sortAlloc.IsClean());
     g_allocTotals.Record(sortAlloc);
@@ -1240,6 +1777,80 @@ void TestRingBufferBoundariesAndOwnedPayloads(HardenContext& ctx) {
         HARDEN_CHECK(ctx, alignedQ.TryRead(got) && got.val == i + 1);
     }
     HARDEN_CHECK(ctx, (reinterpret_cast<uintptr_t>(&alignedQ) % 64u) == 0);
+
+    // R7 Queue re-entrant Clear() inside destructor & wraparound batch rollback across physical boundary.
+    {
+        struct ReentrantQItem {
+            Queue<ReentrantQItem, 4>* owner = nullptr;
+            int* dtorCount = nullptr;
+            bool* sawEmpty = nullptr;
+            ReentrantQItem() noexcept = default;
+            ReentrantQItem(Queue<ReentrantQItem, 4>* q, int* count, bool* empty) noexcept
+                : owner(q), dtorCount(count), sawEmpty(empty) {}
+            ReentrantQItem(const ReentrantQItem& o) noexcept
+                : owner(o.owner), dtorCount(o.dtorCount), sawEmpty(o.sawEmpty) {}
+            ReentrantQItem(ReentrantQItem&& o) noexcept
+                : owner(o.owner), dtorCount(o.dtorCount), sawEmpty(o.sawEmpty) {
+                o.owner = nullptr;
+                o.dtorCount = nullptr;
+                o.sawEmpty = nullptr;
+            }
+            ReentrantQItem& operator=(ReentrantQItem&& o) noexcept {
+                owner = o.owner;
+                dtorCount = o.dtorCount;
+                sawEmpty = o.sawEmpty;
+                o.owner = nullptr;
+                o.dtorCount = nullptr;
+                o.sawEmpty = nullptr;
+                return *this;
+            }
+            ~ReentrantQItem() noexcept {
+                if (dtorCount != nullptr) {
+                    ++(*dtorCount);
+                }
+                if (owner != nullptr) {
+                    Queue<ReentrantQItem, 4>* q = owner;
+                    owner = nullptr;
+                    if (sawEmpty != nullptr) {
+                        *sawEmpty = q->IsEmpty();
+                    }
+                    q->Clear();
+                }
+            }
+        };
+        int qDtors = 0;
+        bool qSawEmpty = false;
+        Queue<ReentrantQItem, 4> reQ;
+        HARDEN_CHECK(ctx, reQ.TryWrite(ReentrantQItem(&reQ, &qDtors, &qSawEmpty)));
+        HARDEN_CHECK(ctx, reQ.TryWrite(ReentrantQItem(&reQ, &qDtors, &qSawEmpty)));
+        reQ.Clear();
+        HARDEN_CHECK(ctx, qDtors == 2 && qSawEmpty && reQ.IsEmpty());
+        ctx.MixU64(static_cast<uint64_t>(qDtors));
+    }
+    FragilePayload::Reset();
+    {
+        Queue<FragilePayload, 5> fq;
+        FragilePayload tmp;
+        for (int i = 0; i < 6; ++i) {
+            HARDEN_CHECK(ctx, fq.TryWrite(FragilePayload(100 + i)));
+            HARDEN_CHECK(ctx, fq.TryRead(tmp));
+        }
+        // m_head == 6, m_count == 0 in physical-8 ring: 3-element batch wraps 6 -> 7 -> 0.
+        const FragilePayload batch[3] = {FragilePayload(10), FragilePayload(20), FragilePayload(30)};
+        FragilePayload::relocateCalls = 0;
+        FragilePayload::failAtCall = 3;
+        FragilePayload::destroyLogCount = 0;
+        HARDEN_CHECK(ctx, !fq.TryWrite(batch, 3));
+        HARDEN_CHECK(ctx, fq.IsEmpty() && FragilePayload::destroyLogCount == 2 &&
+                              FragilePayload::destroyLog[0] == 20 && FragilePayload::destroyLog[1] == 10);
+        FragilePayload::failAtCall = -1;
+        HARDEN_CHECK(ctx, fq.TryWrite(batch, 3) && fq.Size() == 3);
+        HARDEN_CHECK(ctx, fq.TryRead(tmp) && tmp.value == 10);
+        HARDEN_CHECK(ctx, fq.TryRead(tmp) && tmp.value == 20);
+        HARDEN_CHECK(ctx, fq.TryRead(tmp) && tmp.value == 30 && fq.IsEmpty());
+        ctx.MixU64(static_cast<uint64_t>(FragilePayload::destroyLogCount));
+    }
+    HARDEN_CHECK(ctx, FragilePayload::live == 0);
 }
 
 // ============================================================================
@@ -1340,6 +1951,91 @@ void TestPagedPoolMoveOnlyQuarantineAndFuzz(HardenContext& ctx) {
         PagedPool<AlignedMoveOnly64, 2>::Ticket at{};
         AlignedMoveOnly64* ap = alignedPool.AcquireWith(at, uint64_t{77});
         HARDEN_CHECK(ctx, ap != nullptr && ap->words[0] == 77 && AlignedMoveOnly64::misaligns == 0);
+
+        // R7 PagedPool: failed Acquire clears stale outTicket, re-entrant destructor (Release & DestroyAll),
+        // and misaligned allocator rejection (table alloc and page alloc).
+        {
+            Pool::Ticket staleOut = tickets[64];
+            HARDEN_CHECK(ctx, staleOut.IsValid());
+            Pool invalidPool;
+            HARDEN_CHECK(ctx, invalidPool.AcquireWith(staleOut, MakeUnique<MoveOnlyTracked>(alloc.Context(), 1, 1)) ==
+                                  nullptr);
+            HARDEN_CHECK(ctx, !staleOut.IsValid());
+
+            struct ReentrantPoolNode;
+            using RePool = PagedPool<ReentrantPoolNode, 2>;
+            struct ReentrantPoolNode {
+                RePool* owner = nullptr;
+                RePool::Ticket self{};
+                int* dtorCount = nullptr;
+                bool* sawResolveNull = nullptr;
+                bool* sawReleaseFalse = nullptr;
+                size_t* observedLive = nullptr;
+                ~ReentrantPoolNode() noexcept {
+                    if (dtorCount != nullptr) {
+                        ++(*dtorCount);
+                    }
+                    if (owner != nullptr && self.IsValid()) {
+                        if (observedLive != nullptr) {
+                            *observedLive = owner->LiveCount();
+                        }
+                        if (sawResolveNull != nullptr) {
+                            *sawResolveNull = (owner->Resolve(self) == nullptr);
+                        }
+                        if (sawReleaseFalse != nullptr) {
+                            *sawReleaseFalse = !owner->Release(self);
+                        }
+                    }
+                }
+            };
+            int relDtor = 0;
+            bool relResolveNull = false;
+            bool relReleaseFalse = false;
+            size_t relObservedLive = 999u;
+            int destroyAllDtor = 0;
+            bool destroyAllResolveNull = false;
+            bool destroyAllReleaseFalse = false;
+            size_t destroyAllObservedLive = 999u;
+            {
+                RePool rePool(alloc.Context());
+                RePool::Ticket t1{};
+                RePool::Ticket t2{};
+                ReentrantPoolNode* n1 = rePool.Acquire(t1);
+                ReentrantPoolNode* n2 = rePool.Acquire(t2);
+                HARDEN_CHECK(ctx, n1 != nullptr && n2 != nullptr && rePool.LiveCount() == 2u);
+                n1->owner = &rePool;
+                n1->self = t1;
+                n1->dtorCount = &relDtor;
+                n1->sawResolveNull = &relResolveNull;
+                n1->sawReleaseFalse = &relReleaseFalse;
+                n1->observedLive = &relObservedLive;
+                HARDEN_CHECK(ctx, rePool.Release(t1));
+                HARDEN_CHECK(ctx, relDtor == 1 && relResolveNull && relReleaseFalse && relObservedLive == 1u &&
+                                      rePool.LiveCount() == 1u);
+
+                n2->owner = &rePool;
+                n2->self = t2;
+                n2->dtorCount = &destroyAllDtor;
+                n2->sawResolveNull = &destroyAllResolveNull;
+                n2->sawReleaseFalse = &destroyAllReleaseFalse;
+                n2->observedLive = &destroyAllObservedLive;
+            }
+            HARDEN_CHECK(ctx, destroyAllDtor == 1 && destroyAllResolveNull && destroyAllReleaseFalse &&
+                                  destroyAllObservedLive == 0u);
+
+            // Misaligned allocator rejected on both table alloc (attempt 1) and page alloc (attempt 2).
+            for (uint64_t alignedBudget = 0u; alignedBudget < 2u; ++alignedBudget) {
+                MisalignedAllocator misalignPoolAlloc;
+                misalignPoolAlloc.SetFailAfterAligned(alignedBudget);
+                {
+                    PagedPool<AlignedMoveOnly64, 2> badPool(misalignPoolAlloc.Context());
+                    PagedPool<AlignedMoveOnly64, 2>::Ticket bt{};
+                    HARDEN_CHECK(ctx, badPool.AcquireWith(bt, uint64_t{55}) == nullptr && !bt.IsValid() &&
+                                          badPool.PageCount() == 0u && badPool.LiveCount() == 0u);
+                }
+                HARDEN_CHECK(ctx, misalignPoolAlloc.IsClean());
+            }
+        }
         ctx.MixU64(pool.QuarantinedSlotCount());
         ctx.MixU64(afterQuarantine.index);
     }
@@ -1453,6 +2149,8 @@ int main() {
     RunCase(ctx, "ARRAY exhaustive k-th rollback and 2000-op differential fuzz", TestArrayExhaustiveRollbackAndDifferential);
     RunCase(ctx, "SMALLVECTOR inline/heap move-only, reset-shrink, 2x2 move matrix", TestSmallVectorHardening);
     RunCase(ctx, "SPAN/FIXEDARRAY/SNAPSHOT bounds and non-copyable rollback", TestSpanFixedArrayAndSnapshotEdges);
+    RunCase(ctx, "R7 OPTIONAL/RESULT/CHOICE/CALLBACK/LINEARARENA & misaligned allocator rejection",
+            TestR7OptionalResultChoiceArenaAndMisaligned);
     const uint64_t arrHash = ctx.suiteHash;
     mixOverall(arrHash);
     printf("SUITE_ARRAY checks=%llu failures=%llu hash=%016llx\n",

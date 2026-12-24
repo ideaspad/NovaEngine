@@ -491,6 +491,58 @@ uint64_t RunSuiteUtf8Exhaustive(RunnerStats& stats) noexcept {
         fp.MixU64(d.codePoint);
     }
 
+    // R7 UTF-8 explicit boundary & null-output checks:
+    // max overlong 2/3/4-byte forms, exact surrogate neighbors U+D7FF/U+D800/U+DFFF/U+E000,
+    // U+10FFFF vs U+110000 vs 0xF5 lead, EncodeUtf8(cp, nullptr), and char* overload signed-byte safety.
+    {
+        const uint8_t overlong2Max[2] = {0xC1u, 0xBFu};
+        const uint8_t overlong3Max[3] = {0xE0u, 0x9Fu, 0xBFu};
+        const uint8_t overlong4Max[4] = {0xF0u, 0x8Fu, 0xBFu, 0xBFu};
+        HARDEN_CHECK(stats, ValidateUtf8(overlong2Max, 2).error == Utf8Error::OverlongEncoding &&
+                                ValidateUtf8(overlong2Max, 2).errorOffset == 0);
+        HARDEN_CHECK(stats, ValidateUtf8(overlong3Max, 3).error == Utf8Error::OverlongEncoding &&
+                                ValidateUtf8(overlong3Max, 3).errorOffset == 0);
+        HARDEN_CHECK(stats, ValidateUtf8(overlong4Max, 4).error == Utf8Error::OverlongEncoding &&
+                                ValidateUtf8(overlong4Max, 4).errorOffset == 0);
+
+        const uint8_t beforeSurr[3] = {0xEDu, 0x9Fu, 0xBFu};
+        const uint8_t firstSurr[3] = {0xEDu, 0xA0u, 0x80u};
+        const uint8_t lastSurr[3] = {0xEDu, 0xBFu, 0xBFu};
+        const uint8_t afterSurr[3] = {0xEEu, 0x80u, 0x80u};
+        const Utf8Decoded decBefore = DecodeUtf8(beforeSurr, 3, 0);
+        const Utf8Decoded decAfter = DecodeUtf8(afterSurr, 3, 0);
+        HARDEN_CHECK(stats, decBefore.error == Utf8Error::Ok && decBefore.codePoint == 0xD7FFu &&
+                                decBefore.byteLength == 3);
+        HARDEN_CHECK(stats, DecodeUtf8(firstSurr, 3, 0).error == Utf8Error::SurrogateCodePoint);
+        HARDEN_CHECK(stats, DecodeUtf8(lastSurr, 3, 0).error == Utf8Error::SurrogateCodePoint);
+        HARDEN_CHECK(stats, decAfter.error == Utf8Error::Ok && decAfter.codePoint == 0xE000u &&
+                                decAfter.byteLength == 3);
+
+        const uint8_t maxScalar[4] = {0xF4u, 0x8Fu, 0xBFu, 0xBFu};
+        const uint8_t pastMaxScalar[4] = {0xF4u, 0x90u, 0x80u, 0x80u};
+        const uint8_t leadF5[4] = {0xF5u, 0x80u, 0x80u, 0x80u};
+        HARDEN_CHECK(stats, DecodeUtf8(maxScalar, 4, 0).error == Utf8Error::Ok &&
+                                DecodeUtf8(maxScalar, 4, 0).codePoint == 0x10FFFFu);
+        HARDEN_CHECK(stats, ValidateUtf8(pastMaxScalar, 4).error == Utf8Error::CodePointOutOfRange);
+        HARDEN_CHECK(stats, ValidateUtf8(leadF5, 4).error == Utf8Error::InvalidLeadByte);
+
+        // EncodeUtf8 null output buffer must return 0 safely for valid and invalid code points.
+        HARDEN_CHECK(stats, EncodeUtf8(0x41u, nullptr) == 0);
+        HARDEN_CHECK(stats, EncodeUtf8(0x4E2Du, nullptr) == 0);
+        HARDEN_CHECK(stats, EncodeUtf8(0x1F600u, nullptr) == 0);
+        HARDEN_CHECK(stats, EncodeUtf8(0xD800u, nullptr) == 0);
+        HARDEN_CHECK(stats, EncodeUtf8(0x110000u, nullptr) == 0);
+
+        // ValidateUtf8(const char*, size_t) null and negative signed-char handling.
+        HARDEN_CHECK(stats, ValidateUtf8(static_cast<const char*>(nullptr), 0).IsValid());
+        HARDEN_CHECK(stats, ValidateUtf8(static_cast<const char*>(nullptr), 3).error == Utf8Error::InvalidLeadByte);
+        const char signedHighBytes[2] = {static_cast<char>(-1), static_cast<char>(-128)};
+        HARDEN_CHECK(stats, ValidateUtf8(signedHighBytes, 2).error == Utf8Error::InvalidLeadByte &&
+                                ValidateUtf8(signedHighBytes, 2).errorOffset == 0);
+        fp.MixU64(decBefore.codePoint);
+        fp.MixU64(decAfter.codePoint);
+    }
+
     return fp.state;
 }
 
@@ -809,6 +861,33 @@ uint64_t RunSuiteStringView(RunnerStats& stats) noexcept {
     fp.MixView(cjk.Substr(3, 3));
     fp.MixView(nulAB);
 
+    // 6. R7 self-aliasing TrySubstr, embedded-NUL multi-segment StartsWith/EndsWith,
+    //    and R7 Hash64(nullptr, nonZero) / RotateLeft64 shift-wrap invariants.
+    {
+        StringView selfSlice("abcdef");
+        HARDEN_CHECK(stats, !selfSlice.TrySubstr(1, SIZE_MAX, selfSlice) && selfSlice == StringView("abcdef"));
+        HARDEN_CHECK(stats, !selfSlice.TrySubstr(SIZE_MAX, 0, selfSlice) && selfSlice == StringView("abcdef"));
+        HARDEN_CHECK(stats, selfSlice.TrySubstr(2, 3, selfSlice) && selfSlice == StringView("cde"));
+        StringView selfNul("x\0yz\0w", 6);
+        HARDEN_CHECK(stats, selfNul.StartsWith(StringView("x\0y", 3)) && !selfNul.StartsWith(StringView("x\0z", 3)));
+        HARDEN_CHECK(stats, selfNul.EndsWith(StringView("z\0w", 3)) && !selfNul.EndsWith(StringView("z\0v", 3)));
+        HARDEN_CHECK(stats, selfNul.TrySubstr(1, 4, selfNul) && selfNul == StringView("\0yz\0", 4));
+        fp.MixView(selfSlice);
+        fp.MixView(selfNul);
+
+        // R7 Hash64(nullptr, nonZero, seed) must equal Hash64("", 0, seed) (effectiveSize == 0).
+        const uint64_t hNull100 = Hash64(static_cast<const void*>(nullptr), 100, 0x51525354u);
+        const uint64_t hEmpty = Hash64("", 0, 0x51525354u);
+        HARDEN_CHECK(stats, hNull100 == hEmpty);
+        const uint64_t rotBase = UINT64_C(0x0123456789ABCDEF);
+        HARDEN_CHECK(stats, nova::RotateLeft64(rotBase, 0u) == rotBase);
+        HARDEN_CHECK(stats, nova::RotateLeft64(rotBase, 64u) == rotBase);
+        HARDEN_CHECK(stats, nova::RotateLeft64(rotBase, 65u) == nova::RotateLeft64(rotBase, 1u));
+        HARDEN_CHECK(stats, nova::RotateLeft64(rotBase, 128u) == rotBase);
+        fp.MixU64(hNull100);
+        fp.MixU64(nova::RotateLeft64(rotBase, 65u));
+    }
+
     return fp.state;
 }
 
@@ -971,6 +1050,42 @@ uint64_t RunSuiteStringOwning(RunnerStats& stats, AllocTotals& totals) noexcept 
         SelfMoveAssignHelper(oomStr, oomStr);
         HARDEN_CHECK(stats, oomStr.View() == bigSrc.View() && oomStr.Data() == ptrSelf &&
                                 oomStr.StorageGeneration() == genSelf);
+
+        // R7 String self-copy, embedded-NUL self-alias append/assign, and self-append OOM rollback.
+        {
+            HARDEN_CHECK(stats, oomStr.TryCopyFrom(oomStr));
+            HARDEN_CHECK(stats, oomStr.View() == bigSrc.View() && oomStr.Data() == ptrSelf &&
+                                    oomStr.StorageGeneration() == genSelf);
+
+            String nulAlias(alloc.Context());
+            HARDEN_CHECK(stats, nulAlias.TryAssign(StringView("a\0bc", 4)));
+            HARDEN_CHECK(stats, nulAlias.TryCopyFrom(nulAlias));
+            HARDEN_CHECK(stats, nulAlias.View() == StringView("a\0bc", 4) && nulAlias.ContainsEmbeddedNul());
+            HARDEN_CHECK(stats, nulAlias.TryAppend(nulAlias.View()));
+            HARDEN_CHECK(stats, nulAlias.Size() == 8 && nulAlias.View() == StringView("a\0bca\0bc", 8));
+            HARDEN_CHECK(stats, nulAlias.ContainsEmbeddedNul() && nulAlias.TryCStr() == nullptr);
+            HARDEN_CHECK(stats, nulAlias.TryAssign(nulAlias.View().Substr(1, 4)));
+            HARDEN_CHECK(stats, nulAlias.Size() == 4 && nulAlias.View() == StringView("\0bca", 4));
+            const uint64_t cstrAtt = alloc.Attempts();
+            HARDEN_CHECK(stats, !nulAlias.TryAssignCString(nulAlias.View()) && alloc.Attempts() == cstrAtt);
+            HARDEN_CHECK(stats, !nulAlias.TryAppendCString(nulAlias.View()) && alloc.Attempts() == cstrAtt);
+            HARDEN_CHECK(stats, nulAlias.View() == StringView("\0bca", 4));
+            fp.MixView(nulAlias.View());
+
+            String oomSelf(alloc.Context());
+            HARDEN_CHECK(stats, oomSelf.TryAssign(StringView("exact4")));
+            const char* selfPtrBefore = oomSelf.Data();
+            const size_t selfCapBefore = oomSelf.Capacity();
+            const uint64_t selfGenBefore = oomSelf.StorageGeneration();
+            alloc.FailNext();
+            HARDEN_CHECK(stats, !oomSelf.TryAppend(oomSelf.View()));
+            alloc.AllowAll();
+            HARDEN_CHECK(stats, oomSelf.View() == StringView("exact4") && oomSelf.Data() == selfPtrBefore &&
+                                    oomSelf.Capacity() == selfCapBefore &&
+                                    oomSelf.StorageGeneration() == selfGenBefore);
+            HARDEN_CHECK(stats, oomSelf.TryAppend(oomSelf.View()) && oomSelf.View() == StringView("exact4exact4"));
+            fp.MixView(oomSelf.View());
+        }
 
         // Raw malformed UTF-8 stored in String accurately reports error & offset.
         const uint8_t badUtf8[] = {'O', 'K', 0xEDu, 0xA0u, 0x80u};
@@ -1282,22 +1397,43 @@ uint64_t RunSuiteStringIntern(RunnerStats& stats, AllocTotals& totals) noexcept 
         HARDEN_CHECK(stats, t.TryIntern(StringView("e8"), saved[8]) && t.Count() == 9);
         HARDEN_CHECK(stats, t.Find(StringView("e8")) == saved[8]);
 
-        // (c) Clear() & Release() lifecycle + reuse + idempotency.
+        // (c) Clear() & Release() lifecycle + reuse + idempotency + R7 post-Clear/Release invalidation
+        //     and post-Release GrowEntries OOM rollback preserving pre-initialized outName.
         const size_t bucketsBeforeClear = t.BucketCount();
+        const uint32_t genBeforeClear = t.Generation();
+        const StringName preClearHandle = saved[8];
         t.Clear();
         HARDEN_CHECK(stats, t.Count() == 0 && t.BucketCount() == bucketsBeforeClear);
+        HARDEN_CHECK(stats, t.Generation() == genBeforeClear + 1u);
+        HARDEN_CHECK(stats, preClearHandle.View().IsEmpty() && preClearHandle.Hash() == 0);
         HARDEN_CHECK(stats, !t.Find(StringView("e6")).IsValid() && t.EntryView(1).IsEmpty() && t.EntryHash(1) == 0);
         t.Clear(); // idempotent
         StringName afterClear;
         HARDEN_CHECK(stats, t.TryIntern(StringView("post-clear"), afterClear) && afterClear.Index() == 1 &&
                                 afterClear.View() == StringView("post-clear"));
+        HARDEN_CHECK(stats, afterClear != preClearHandle &&
+                                afterClear.TableGeneration() != preClearHandle.TableGeneration());
+        StringName emptyBeforeRelease;
+        HARDEN_CHECK(stats, t.TryIntern(StringView(), emptyBeforeRelease));
+        HARDEN_CHECK(stats, emptyBeforeRelease.Hash() == (Fnv1a64(nullptr, 0) ^ StringInternTable::kDefaultSeed));
         t.Release();
         HARDEN_CHECK(stats, t.Count() == 0 && t.BucketCount() == 0 && oomAlloc.ActiveCount() == 0 &&
                                 oomAlloc.ActiveBytes() == 0);
+        HARDEN_CHECK(stats, afterClear.View().IsEmpty() && afterClear.Hash() == 0);
+        HARDEN_CHECK(stats, emptyBeforeRelease.View().IsEmpty() && emptyBeforeRelease.Hash() == 0);
         t.Release(); // idempotent
-        StringName afterRelease;
+
+        // Fail GrowEntries (2nd alloc after GrowBuckets succeeds) on empty post-Release table:
+        // outName must remain untouched and Count()==0; retry succeeds cleanly with distinct handle.
+        oomAlloc.FailAfterN(1);
+        StringName afterRelease = emptyBeforeRelease;
+        HARDEN_CHECK(stats, !t.TryIntern(StringView("post-release"), afterRelease) &&
+                                afterRelease == emptyBeforeRelease && t.Count() == 0);
+        oomAlloc.AllowAll();
+        HARDEN_CHECK(stats, !t.Find(StringView("post-release")).IsValid());
         HARDEN_CHECK(stats, t.TryIntern(StringView("post-release"), afterRelease) && afterRelease.Index() == 1 &&
-                                afterRelease.View() == StringView("post-release") && t.BucketCount() == 8);
+                                afterRelease.View() == StringView("post-release") &&
+                                afterRelease != emptyBeforeRelease && t.BucketCount() == 8);
         fp.MixView(afterRelease.View());
     }
     HARDEN_CHECK(stats, oomAlloc.ActiveCount() == 0 && oomAlloc.ActiveBytes() == 0 &&

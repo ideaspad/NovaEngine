@@ -72,6 +72,46 @@ void AffineParity(TestContext& ctx) {
             }
         }
         NOVA_CHECK(ctx, transforms.Size() == 256u);
+
+        // R7 cross-profile bitwise parity addendum: subnormal-scale TryNormalize/Length,
+        // AbsFloat(-0.0f), degenerate Rect2::Area, +Inf ApproxEquals rejection, and Mat4::Ortho2D.
+        const float subScale = BitsToFloat(0x1A800000u); // exact 2^-74 (squares to ~2^-148 < FLT_MIN)
+        for (int s = 0; s < 16; ++s) {
+            const float sx = nextSigned() * subScale;
+            const float sy = nextSigned() * subScale;
+            const Vec2 sv(sx, sy);
+            const float sLen = sv.Length();
+            NOVA_CHECK(ctx, IsFiniteFloat(sLen) && sLen >= 0.0f);
+            ctx.bitwiseDigest.MixFloatBits(sLen);
+            Vec2 sUnit(0.0f, 0.0f);
+            const bool sOk = sv.TryNormalize(sUnit, 0.0f);
+            ctx.bitwiseDigest.MixBool(sOk);
+            ctx.bitwiseDigest.MixVec2Bits(sUnit);
+            if (sOk) {
+                NOVA_CHECK(ctx, IsFiniteFloat(sUnit.x) && IsFiniteFloat(sUnit.y));
+                NOVA_CHECK(ctx, AbsFloat(sUnit.Length() - 1.0f) <= 1e-5f);
+            }
+
+            const float w = AbsFloat(nextSigned()) + 1.0f;
+            const float h = AbsFloat(nextSigned()) + 1.0f;
+            const Rect2 negR(Vec2(sx, sy), Vec2(-w, -h));
+            NOVA_CHECK(ctx, FloatToBits(negR.Area()) == 0x00000000u);
+            ctx.bitwiseDigest.MixFloatBits(negR.Area());
+
+            Mat4 orthoM;
+            NOVA_CHECK(ctx, Mat4::TryOrtho2D(0.0f, w * 16.0f, h * 16.0f, 0.0f, orthoM) && orthoM.IsFinite());
+            float colBuf[16] = {};
+            orthoM.ToColumnMajor(colBuf);
+            for (int k = 0; k < 16; ++k) {
+                ctx.bitwiseDigest.MixFloatBits(colBuf[k]);
+            }
+        }
+        NOVA_CHECK(ctx, FloatToBits(AbsFloat(MakeNegZero())) == 0x00000000u);
+        NOVA_CHECK(ctx, !Vec2(1.0f, 2.0f).ApproxEquals(Vec2(1.0f, 2.0f), MakePosInf()));
+        NOVA_CHECK(ctx, !Transform2D::Identity().ApproxEquals(Transform2D::Identity(), MakePosInf()));
+        NOVA_CHECK(ctx, !Mat3::Identity().ApproxEquals(Mat3::Identity(), MakePosInf()));
+        NOVA_CHECK(ctx, !Mat4::Identity().ApproxEquals(Mat4::Identity(), MakePosInf()));
+        Mat4::Identity().ToColumnMajor(nullptr);
     }
     AssertHeapClean(ctx, heap);
 }

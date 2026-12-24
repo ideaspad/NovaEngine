@@ -19,15 +19,78 @@ void Vec2NaNInfAndAlgebraicHardening(TestContext& ctx) {
     const float sub = MakeSubnormal();
     const float nsub = MakeNegSubnormal();
 
-    // AbsFloat edge values
+    // AbsFloat edge values (including R7 -0.0f sign-bit clearing -> exact +0.0f)
     NOVA_CHECK(ctx, IsNaNFloat(AbsFloat(qnan)));
     NOVA_CHECK(ctx, IsNaNFloat(AbsFloat(nqnan)));
     NOVA_CHECK(ctx, IsInfFloat(AbsFloat(pinf)) && AbsFloat(pinf) > 0.0f);
     NOVA_CHECK(ctx, IsInfFloat(AbsFloat(ninf)) && AbsFloat(ninf) > 0.0f);
     NOVA_CHECK(ctx, AbsFloat(nzero) == 0.0f);
+    NOVA_CHECK(ctx, FloatToBits(AbsFloat(nzero)) == 0x00000000u);
+    NOVA_CHECK(ctx, FloatToBits(AbsFloat(0.0f)) == 0x00000000u);
+    NOVA_CHECK(ctx, FloatToBits(AbsFloat(-sub)) == FloatToBits(sub));
+    NOVA_CHECK(ctx, FloatToBits(AbsFloat(-FLT_MAX)) == FloatToBits(FLT_MAX));
     NOVA_CHECK(ctx, AbsFloat(-sub) == sub);
+    ctx.bitwiseDigest.MixFloatBits(AbsFloat(nzero));
     ctx.bitwiseDigest.MixFloatBits(AbsFloat(-3.5f));
     ctx.bitwiseDigest.MixFloatBits(AbsFloat(sub));
+
+    // R7 subnormal-squared Length() and TryNormalize() precision & rescaling regressions:
+    // lengthSquared < FLT_MIN (~1.175e-38f) must use maxAbs rescaling rather than sqrtf(subnormal).
+    {
+        const Vec2 subAxis(2.65e-23f, 0.0f);
+        const float subAxisLen = subAxis.Length();
+        NOVA_CHECK(ctx, IsFiniteFloat(subAxisLen) && AbsFloat(subAxisLen - 2.65e-23f) <= 1e-28f);
+        const Vec2 subPyth(3.0e-23f, 4.0e-23f);
+        const float subPythLen = subPyth.Length();
+        NOVA_CHECK(ctx, IsFiniteFloat(subPythLen) && AbsFloat(subPythLen - 5.0e-23f) <= 1e-28f);
+        NOVA_CHECK(ctx, FloatToBits(Vec2(sub, 0.0f).Length()) == FloatToBits(sub));
+        NOVA_CHECK(ctx, FloatToBits(Vec2(0.0f, nsub).Length()) == FloatToBits(sub));
+        const Vec2 hugePyth(3.0e30f, 4.0e30f);
+        const float hugeLen = hugePyth.Length();
+        NOVA_CHECK(ctx, IsFiniteFloat(hugeLen) && AbsFloat(hugeLen - 5.0e30f) <= 5.0e25f);
+        ctx.bitwiseDigest.MixFloatBits(subAxisLen);
+        ctx.bitwiseDigest.MixFloatBits(subPythLen);
+        ctx.bitwiseDigest.MixFloatBits(hugeLen);
+
+        Vec2 normOut = Vec2(13.25f, -7.75f);
+        NOVA_CHECK(ctx, subAxis.TryNormalize(normOut, 0.0f));
+        NOVA_CHECK(ctx, IsFiniteFloat(normOut.x) && IsFiniteFloat(normOut.y));
+        NOVA_CHECK(ctx, normOut.ApproxEquals(Vec2(1.0f, 0.0f), 1e-6f));
+        NOVA_CHECK(ctx, AbsFloat(normOut.Length() - 1.0f) <= 1e-5f);
+        ctx.bitwiseDigest.MixVec2Bits(normOut);
+
+        NOVA_CHECK(ctx, subPyth.TryNormalize(normOut, 0.0f));
+        NOVA_CHECK(ctx, IsFiniteFloat(normOut.x) && IsFiniteFloat(normOut.y));
+        NOVA_CHECK(ctx, normOut.ApproxEquals(Vec2(0.6f, 0.8f), 1e-5f));
+        NOVA_CHECK(ctx, AbsFloat(normOut.Length() - 1.0f) <= 1e-5f);
+        ctx.bitwiseDigest.MixVec2Bits(normOut);
+
+        // Direct length > epsilon comparison avoids epsSquared subnormal quantization.
+        NOVA_CHECK(ctx, Vec2(4.0e-23f, 0.0f).TryNormalize(normOut, 3.8e-23f));
+        NOVA_CHECK(ctx, normOut.ApproxEquals(Vec2(1.0f, 0.0f), 1e-6f));
+        ctx.bitwiseDigest.MixVec2Bits(normOut);
+
+        const Vec2 subSentinel(91.5f, -42.25f);
+        normOut = subSentinel;
+        NOVA_CHECK(ctx, !Vec2(3.8e-23f, 0.0f).TryNormalize(normOut, 4.0e-23f) && BitwiseEqual(normOut, subSentinel));
+        NOVA_CHECK(ctx, !Vec2(sub, 0.0f).TryNormalize(normOut, sub) && BitwiseEqual(normOut, subSentinel));
+        NOVA_CHECK(ctx, Vec2(sub, 0.0f).TryNormalize(normOut, 0.0f) && normOut.ApproxEquals(Vec2(1.0f, 0.0f), 0.0f));
+        NOVA_CHECK(ctx, Vec2(0.0f, nsub).TryNormalize(normOut, 0.0f) && normOut.ApproxEquals(Vec2(0.0f, -1.0f), 0.0f));
+        NOVA_CHECK(ctx, Vec2(sub, sub).TryNormalize(normOut, 0.0f) &&
+                            normOut.ApproxEquals(Vec2(0.70710678f, 0.70710678f), 1e-5f));
+        ctx.bitwiseDigest.MixVec2Bits(normOut);
+
+        // Self-aliasing TryNormalize (normal, subnormal-squared, overflow, and failure preservation).
+        Vec2 selfAlias(3.0e-23f, 4.0e-23f);
+        NOVA_CHECK(ctx, selfAlias.TryNormalize(selfAlias, 0.0f) && selfAlias.ApproxEquals(Vec2(0.6f, 0.8f), 1e-5f));
+        Vec2 selfHuge(3.0e30f, 4.0e30f);
+        NOVA_CHECK(ctx, selfHuge.TryNormalize(selfHuge) && selfHuge.ApproxEquals(Vec2(0.6f, 0.8f), 1e-5f));
+        Vec2 selfFail(1e-7f, -2e-7f);
+        const Vec2 selfFailOrig = selfFail;
+        NOVA_CHECK(ctx, !selfFail.TryNormalize(selfFail) && BitwiseEqual(selfFail, selfFailOrig));
+        ctx.bitwiseDigest.MixVec2Bits(selfAlias);
+        ctx.bitwiseDigest.MixVec2Bits(selfHuge);
+    }
 
     // TryNormalize rejects zero, -0, tiny, subnormal, NaN inputs and preserves sentinel bitwise.
     const Vec2 sentinel(13.25f, -7.75f);
@@ -107,9 +170,14 @@ void Vec2NaNInfAndAlgebraicHardening(TestContext& ctx) {
         ctx.bitwiseDigest.MixVec2Bits(unit);
     }
 
-    // Negative epsilon must reject any ApproxEquals comparison; NaN/Inf must never match.
+    // Negative, +Inf, -Inf, and NaN epsilons must reject any ApproxEquals comparison; NaN/Inf must never match.
     const Vec2 a(1.5f, -2.25f);
     NOVA_CHECK(ctx, !a.ApproxEquals(a, -1e-6f));
+    NOVA_CHECK(ctx, !a.ApproxEquals(a, pinf));
+    NOVA_CHECK(ctx, !a.ApproxEquals(a, ninf));
+    NOVA_CHECK(ctx, !a.ApproxEquals(a, qnan));
+    NOVA_CHECK(ctx, !Vec2(pinf, 0.0f).ApproxEquals(Vec2(0.0f, 0.0f), pinf));
+    NOVA_CHECK(ctx, !Vec2(1.0f, 2.0f).ApproxEquals(Vec2(99.0f, -99.0f), pinf));
     NOVA_CHECK(ctx, a.ApproxEquals(a, 0.0f));
     NOVA_CHECK(ctx, !Vec2(qnan, 0.0f).ApproxEquals(Vec2(qnan, 0.0f), 1.0f));
     NOVA_CHECK(ctx, !Vec2(pinf, 0.0f).ApproxEquals(Vec2(pinf, 0.0f), 1.0f));
@@ -235,6 +303,54 @@ void Rect2BoundaryAndDegeneracyHardening(TestContext& ctx) {
         ctx.bitwiseDigest.MixBool(rhsIntersects);
     }
 
+    // R7 degenerate Rect2::Area() / TryMerge() / TryIntersect() hardening:
+    // negative, inverted, zero, NaN, and 0*+Inf extents must report exact +0.0f Area().
+    {
+        const Rect2 zeroAreaCases[] = {
+            Rect2(Vec2(0.0f, 0.0f), Vec2(-5.0f, -4.0f)),
+            Rect2::FromMinMax(Vec2(10.0f, 10.0f), Vec2(2.0f, 4.0f)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(-5.0f, 4.0f)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(5.0f, -4.0f)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(0.0f, pinf)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(pinf, 0.0f)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(qnan, 4.0f)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(4.0f, qnan)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(nzero, 5.0f)),
+            Rect2(Vec2(0.0f, 0.0f), Vec2(5.0f, nzero)),
+        };
+        for (size_t i = 0; i < sizeof(zeroAreaCases) / sizeof(zeroAreaCases[0]); ++i) {
+            const float area = zeroAreaCases[i].Area();
+            NOVA_CHECK(ctx, zeroAreaCases[i].IsEmpty());
+            NOVA_CHECK(ctx, IsFiniteFloat(area) && FloatToBits(area) == 0x00000000u);
+            ctx.bitwiseDigest.MixFloatBits(area);
+        }
+        const Rect2 posRect(Vec2(-3.0f, 2.0f), Vec2(4.5f, 6.0f));
+        NOVA_CHECK(ctx, !posRect.IsEmpty() && posRect.Area() == 27.0f);
+        ctx.bitwiseDigest.MixFloatBits(posRect.Area());
+
+        // TryMerge overflow rejection and empty/non-finite handling.
+        const Rect2 farLeft(Vec2(-2e38f, 0.0f), Vec2(1e38f, 10.0f));
+        const Rect2 farRight(Vec2(2e38f, 0.0f), Vec2(1e38f, 10.0f));
+        Rect2 mergeOut = sentinel;
+        NOVA_CHECK(ctx, !farLeft.TryMerge(farRight, mergeOut) && BitwiseEqual(mergeOut, sentinel));
+        NOVA_CHECK(ctx, !emptyCases[0].TryMerge(emptyCases[3], mergeOut) && BitwiseEqual(mergeOut, sentinel));
+        NOVA_CHECK(ctx, !nonFiniteRects[0].TryMerge(nonFiniteRects[4], mergeOut) && BitwiseEqual(mergeOut, sentinel));
+        NOVA_CHECK(ctx, emptyCases[3].TryMerge(box, mergeOut) && BitwiseEqual(mergeOut, box));
+        NOVA_CHECK(ctx, box.TryMerge(nonFiniteRects[0], mergeOut) && BitwiseEqual(mergeOut, box));
+
+        // Self-aliasing TryIntersect and TryMerge.
+        Rect2 selfRect = a;
+        NOVA_CHECK(ctx, selfRect.TryIntersect(b, selfRect) && BitwiseEqual(selfRect, ab));
+        selfRect = a;
+        NOVA_CHECK(ctx, selfRect.TryMerge(b, selfRect) && BitwiseEqual(selfRect, mab));
+        // FromMinMax with NaN/Inf min/max must be rejected cleanly.
+        const Rect2 nanMinMax = Rect2::FromMinMax(Vec2(qnan, 0.0f), Vec2(5.0f, 5.0f));
+        const Rect2 infMinMax = Rect2::FromMinMax(Vec2(ninf, 0.0f), Vec2(5.0f, 5.0f));
+        NOVA_CHECK(ctx, !nanMinMax.IsFinite() && !nanMinMax.Intersects(box));
+        NOVA_CHECK(ctx, !infMinMax.IsFinite() && !infMinMax.Intersects(box));
+        ctx.bitwiseDigest.MixRect2Bits(selfRect);
+    }
+
     // ColorRGBA8 bitwise pack/unpack, premultiply, and float-clamp hardening.
     const ColorRGBA8 cSample(0x12u, 0x34u, 0x56u, 0x80u);
     NOVA_CHECK(ctx, cSample.PackRGBA() == 0x80563412u);
@@ -356,7 +472,8 @@ void Transform2DAndMat3Hardening(TestContext& ctx) {
     Mat4 largeOrtho;
     NOVA_CHECK(ctx, Mat4::TryOrtho2D(2e38f, 3e38f, 3e38f, 2e38f, largeOrtho) && largeOrtho.IsFinite());
 
-    // Transform2D/Mat3 non-finite / overflow TryInverse and NaN Mat3::ApproxEquals regressions.
+    // Transform2D/Mat3/Mat4 non-finite / overflow TryInverse, +Inf epsilon ApproxEquals,
+    // null ToColumnMajor guard, and self-aliasing TryInverse regressions (R7).
     Transform2D infTOut = sentinelT;
     NOVA_CHECK(ctx, !Transform2D(pinf, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f).TryInverse(infTOut) && BitwiseEqual(infTOut, sentinelT));
     NOVA_CHECK(ctx, !Transform2D(1e20f, 0.0f, 0.0f, 0.0f, 1e20f, 0.0f).TryInverse(infTOut) && BitwiseEqual(infTOut, sentinelT));
@@ -364,6 +481,41 @@ void Transform2DAndMat3Hardening(TestContext& ctx) {
     Mat3 nanMat = Mat3::Identity();
     nanMat.m[0][0] = qnan;
     NOVA_CHECK(ctx, !nanMat.ApproxEquals(Mat3::Identity()) && !Mat3::Identity().ApproxEquals(Mat3::Identity(), qnan));
+
+    // +Inf / -Inf / NaN / negative epsilon rejected on Transform2D, Mat3, Mat4.
+    const Transform2D infTransform(pinf, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    NOVA_CHECK(ctx, !infTransform.ApproxEquals(Transform2D::Identity(), pinf));
+    NOVA_CHECK(ctx, !Transform2D::Identity().ApproxEquals(Transform2D::Identity(), pinf));
+    NOVA_CHECK(ctx, !Transform2D::Identity().ApproxEquals(Transform2D::Identity(), ninf));
+    NOVA_CHECK(ctx, !Transform2D::Identity().ApproxEquals(Transform2D::Identity(), qnan));
+    NOVA_CHECK(ctx, !Transform2D::Identity().ApproxEquals(Transform2D::Identity(), -1e-5f));
+
+    Mat3 infMat3 = Mat3::Identity();
+    infMat3.m[0][0] = pinf;
+    NOVA_CHECK(ctx, !infMat3.ApproxEquals(Mat3::Identity(), pinf));
+    NOVA_CHECK(ctx, !Mat3::Identity().ApproxEquals(Mat3::Identity(), pinf));
+    NOVA_CHECK(ctx, !Mat3::Identity().ApproxEquals(Mat3::Identity(), ninf));
+    NOVA_CHECK(ctx, !Mat3::Identity().ApproxEquals(Mat3::Identity(), -1e-5f));
+
+    Mat4 infMat4 = Mat4::Identity();
+    infMat4.m[0][0] = pinf;
+    NOVA_CHECK(ctx, !infMat4.ApproxEquals(Mat4::Identity(), pinf));
+    NOVA_CHECK(ctx, !Mat4::Identity().ApproxEquals(Mat4::Identity(), pinf));
+    NOVA_CHECK(ctx, !Mat4::Identity().ApproxEquals(Mat4::Identity(), ninf));
+    NOVA_CHECK(ctx, !Mat4::Identity().ApproxEquals(Mat4::Identity(), qnan));
+    NOVA_CHECK(ctx, !Mat4::Identity().ApproxEquals(Mat4::Identity(), -1e-5f));
+
+    // Mat4::ToColumnMajor(nullptr) must be a safe no-op (no null dereference under ASan/UBSan).
+    Mat4::Identity().ToColumnMajor(nullptr);
+    ortho.ToColumnMajor(nullptr);
+
+    // Self-aliasing TryInverse on Transform2D and Mat3.
+    Transform2D selfInvT = reflect;
+    NOVA_CHECK(ctx, selfInvT.TryInverse(selfInvT) && selfInvT.ApproxEquals(reflectInv, 1e-5f));
+    Mat3 selfInvM = proj;
+    NOVA_CHECK(ctx, selfInvM.TryInverse(selfInvM) && selfInvM.ApproxEquals(projInv, 1e-5f));
+    ctx.bitwiseDigest.MixTransform2DBits(selfInvT);
+    ctx.bitwiseDigest.MixMat3Bits(selfInvM);
 }
 
 void IntegerMathAndPcg32Hardening(TestContext& ctx) {
