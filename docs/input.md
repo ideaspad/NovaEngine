@@ -46,10 +46,10 @@
 - 满队列沿用全局 `Resync`，计入积压和触发事件，返回 `OutOfCapacity`，清除歧义记录。按序取消捕获、按住、组合、未确认边沿及缓冲，等待实际释放或明确设备同步。边沿或捕获池耗尽也须显式报错并消除残留，禁止发布半批动作。单设备正常断连仅撤销该设备贡献。
 - 墙钟只量采样与延迟。按单调序号排序，同微秒事件不互换。回拨累计 `clockResets`，相对时间不倒退，失焦后重置采样基准。权威判定只用固定步，菜单交互用 UI 未缩放时间。系统重复键及 IME 组合、提交交给文本焦点，玩法不产生重复按下沿。焦点转移时撤销旧动作。
 
-### 3.2 绑定处理器、输入缓冲与 Coyote Time 边界
+### 3.2 绑定处理器、摇杆整形、输入缓冲与 Coyote Time 边界
 
-- 装载时拒绝重复标识、冲突绑定、非有限采样参数及无效区间，保留旧表和版本。校准后按径向或逐轴死区处理。径向模长不大于内阈值时输出零，其余按方向乘以钳在 0 到 1 的相对幅度 `(模长 − 内阈值) / (外阈值 − 内阈值)`。缩放、限幅和按下释放滞回顺序固定。按 MaxMagnitude、SumClamp 或 LastChanged 聚合，等值用较小绑定 ID 打破平局。
-- 缓冲步数为配置秒数乘固定频率后向上取整。零表示不缓冲，正数 N 从按下步起含该步共 N 步，末步仍可消费。消费写独立记录，取消立即清除。落地步、离地宽限和每次离地可起跳次数归调用方，输入层只交付动作。
+- 装载时拒绝重复标识、冲突绑定、非有限采样参数及无效区间，保留旧表和版本。校准后按径向或逐轴死区处理。径向模长不大于内阈值时输出零，其余按方向乘以钳在 0 到 1 的相对幅度 `(模长 − 内阈值) / (外阈值 − 内阈值)`。缩放、限幅和按下释放滞回顺序固定。按 MaxMagnitude、SumClamp 或 LastChanged 聚合，等值用较小绑定 ID 打破平局。Wave 9（`ad15939`）在 [action_map.hpp](../engine/input/action_map.hpp) 新增 `AnalogStickConfig` / `AnalogStickResult` / `IsValidAnalogStickConfig` / `ShapeAnalogStick2D`（支持径向内死区、外饱和、可选逐轴死区与轴向吸附、指数响应曲线 `responseGamma >= 1.0` 及单位圆钳位，遇到 NaN/Inf 失败关闭）及 `ComputeBufferTicks`。
+- 缓冲步数为配置秒数乘固定频率后向上取整（`ComputeBufferTicks`）。零表示不缓冲，正数 N 从按下步起含该步共 N 步，末步仍可消费。消费写独立记录，取消立即清除。落地步、离地宽限和每次离地可起跳次数归调用方，输入层只交付动作。Wave 9（`ad15939`）在 [input_router.hpp](../engine/input/input_router.hpp) 提供有界零分配 `ActionInputBuffer`（`RecordPress`、`RecordFromFrame`、`PruneExpiredNs`/`PruneExpiredTicks`、`HasBufferedAction`/`HasBufferedActionAtTick`、`ConsumeBufferedAction`/`ConsumeBufferedActionAtTick` 及结合土狼宽限窗口的一次性消费 `ConsumeWithCoyoteWindow`，防止提前跳跃/攻击重复触发）。
 
 ### 3.3 上下文栈、Pointer Capture 与 Release Latch
 
@@ -73,6 +73,7 @@
 - Press、Release 按序处理。Chord 只组合相同玩家、作用域与有效上下文中的控件，最后一个必要按键按下才触发，按声明决定是否消费成员动作。Hold、Repeat、MultiTap 的起点、间隔和超时使用所属时钟，取消清空计数，OS 重复不推动计数。宿主只可将重复按下标为 repeat。释放必须到达路由，即使原始事件带有重复次数。Android 将 ACTION_MULTIPLE 留给系统处理，禁止把它当作按键释放。左右修饰键、主键区和小键盘按不同物理键上报。
 - 单指先保留 Tap 候选。以目标坐标系的起点和声明阈值判断 Drag、LongPress，任一胜出即撤销互斥候选。第二指加入同一互斥组后取消单击，用两点距离和方向判断 Pinch、Rotate，初距为零时等待有效样本。多指中途退出不回退成点击。独立区域可并发，虚拟摇杆由 UI 处理锚点和死区，输出标准 Axis2D。
 - 手柄重连使用新代次，触觉通道按宿主能力检查强度、时长与取消。缺能力显式返回不支持，触控或键鼠替代由调用方选择。运行期改键须等原设备释放，取消、超时、断连、冲突均保留旧表。冲突解决和必需返回动作由调用方确认。只更新运行期副本，遵循 [ADR-0016](adr/0016-drop-save.md)。
+- **事务性改键、命名配置档与组合/连招匹配（Wave 9 `ad15939`）**：[action_map.hpp](../engine/input/action_map.hpp) 与 [input_router.hpp](../engine/input/input_router.hpp) 提供事务性运行期改键 `BeginRebind()` / `StageRebind(change, policy)` / `CommitRebind()` / `RollbackRebind()`（`RebindChange`、`RebindConflictPolicy`：`Reject` / `Swap` / `Overwrite`、`RebindConflictInfo`）及命名绑定配置档（`RegisterProfile` / `UnregisterProfile` / `SwitchProfile` / `ActiveProfile`，上限 `kMaxBindingProfiles = 8`），提交与切档均保持当前按住键边沿不损坏；另新增有界零分配 `InputSequenceMatcher`（`ComboPattern`、`ComboKind::Chord` / `ComboKind::Sequence`、`Evaluate` / `EvaluateFrame` / `RecordActionPress`，上限 `kMaxComboPatterns = 32`、`kMaxComboSteps = 8`），支持时间窗与严格顺序判定，覆盖回归见 [test_input.cpp](../engine/input/tests/test_input.cpp)。
 
 ## 6. 领域 14 的交付验收
 

@@ -46,7 +46,7 @@
 
 [屏幕适配头文件](../engine/camera/2d/screen_adapter.hpp)定义相机自有的 `SurfaceMetrics`、`SafeAreaInsets` 与 `ScreenLayout` 值类型。宿主在装配层转换数据，相机不依赖 PAL。配置中的设计宽高、DPR 上限和内部渲染比例均需正且有限。
 
-[Camera2DSystem](../engine/camera/2d/camera2d_system.hpp) 按视口发布 `Camera2DSnapshot`。每份快照保存固定步和视觉两组 `ViewProj2D`，使用二维 `Mat3`。投影与拾取分别调用 `WorldToScreen2D` 和 `ScreenToWorld2D`，传入该次展示的 `SnapshotToken` 和显式 `CameraSample`。视口编号相同不能证明两次展示可交换。
+[Camera2DSystem](../engine/camera/2d/camera2d_system.hpp) 按视口发布 `Camera2DSnapshot`。每份快照保存固定步和视觉两组 `ViewProj2D`，使用二维 `Mat3`。投影与拾取分别调用 `WorldToScreen2D` 和 `ScreenToWorld2D`，传入该次展示的 `SnapshotToken` 和显式 `CameraSample`。视口编号相同不能证明两次展示可交换。Wave 9（`33a745f`）在 [camera2d_system.hpp](../engine/camera/2d/camera2d_system.hpp) 落地 `ClampCameraPositionToBounds`、`SnapPositionToPixelGrid` 及 `Camera2DState::pixelsPerUnit` / `Camera2DSystem::SetWorldBounds` / `SetPixelSnap`：`pixelsPerUnit > 0` 按 `1 / pixelsPerUnit` 网格对齐像素艺术视觉坐标（`0` 沿用物理帧缓冲网格），严格仅作用于视觉矩阵而不修改权威 `FixedTick` 位置。
 
 **奇异点与边界保护**：
 - 遇到退化矩阵、无效缩放或空视口时，坐标转换返回错误。有效点落在视口外时保留投影坐标并置 `insideViewport = false`，便于血条隐藏或边缘指示。
@@ -55,12 +55,11 @@
 
 ## 3. 虚拟相机导演、多相机混合与边界约束
 
-本期每视口由 [Camera2DController](../engine/camera/2d/camera2d_controller.hpp) 驱动单一输出相机。下列目标组、多虚拟相机栈与可中断混合保留为扩展设计，当前验收只覆盖已接入路径。
+本期每视口由 [Camera2DController](../engine/camera/2d/camera2d_controller.hpp) 驱动单一输出相机（Wave 9 `33a745f` 回归覆盖见 [test_camera2d.cpp](../engine/camera/2d/tests/test_camera2d.cpp)）。下列目标组、多虚拟相机栈与可中断混合保留为扩展设计，当前验收只覆盖已接入路径。
 
-1. **帧率无关平滑跟随**：采用指数平滑 `alpha = 1 - exp(-dt / tau)` 或解析临界阻尼弹簧（`tau <= 0` 立即对齐，严禁帧率相关的常数 `lerp`）；使用单目标、软死区与前瞻，`TargetGroup` 留作扩展。Teleport、重生、切场景自动重置历史防相机飞越全图；
-2. **二维边界收缩**
-   - 2D 按当前缩放后的实际可见半宽高向内收缩 `worldBounds`，**场景范围小于视野时自动居中而非左右抖动**；
-3. **Trauma 屏幕震动与无障碍护栏**：基于 `trauma ∈ [0, 1]` 平方衰减 + 噪声驱动独立视觉通道，提供全局 **减少运动 / 关闭震动（Reduced Motion）** 选项；**严禁震动修改权威玩法朝向**（瞄准方向显式区分 `BaseCamera` 与 `RenderedCamera`）；
+1. **帧率无关平滑跟随、死区矩形与前瞻**：采用指数平滑 `alpha = 1 - exp(-dt / tau)` 或解析临界阻尼弹簧（`tau <= 0` 立即对齐，严禁帧率相关的常数 `lerp`）；`Follow2DConfig` 支持相对相机中心的死区矩形与软过渡（`deadzoneHalfSize`、`deadzoneOffset`、`SetDeadzoneRect`、`DeadzoneRect`、`deadzoneSoftness`）以及按目标速度指数平滑的前瞻偏移（`lookaheadTime`、`maxLookaheadDistance`、`lookaheadTauSeconds`），`TargetGroup` 留作扩展。Teleport、重生、切场景自动重置历史防相机飞越全图；
+2. **缩放与震动安全的二维边界收缩**：2D 通过 `ClampCameraPositionToBounds` 按当前旋转与缩放后的实际可见半宽高向内收缩 `worldBounds`（并在震动视觉叠加后保持边界安全），**场景范围小于视野时自动居中而非左右抖动**；
+3. **Trauma 屏幕震动曲线与无障碍护栏**：基于 `trauma ∈ [0, 1]` 线性衰减、确定性 `Pcg32` 晶格噪声与可配置响应曲线 `TraumaCurve`（`Quadratic` $t^2$ 默认 / `Cubic` $t^3$ 重击快速回落）及 `AddTrauma` / `AddShakeImpulse` 驱动独立视觉通道，提供全局 **减少运动 / 关闭震动（`reducedMotion`）** 选项；**严禁震动修改权威玩法朝向**（瞄准方向显式区分 `fixedState` 与 `visualState`）；
 4. **扩展设计中的多相机混合与防环依赖**：每 Viewport 维护按优先级和稳定 ID 排序的 `CameraStack`；支持可中断 Blend（连续切换从当前已混合态出发无跳变）；对位置、旋转和缩放分别插值后重建矩阵；离屏 RenderTexture 相机在提交前检查资源读写顺序，禁止相机同帧采样自身输出。
 
 ---

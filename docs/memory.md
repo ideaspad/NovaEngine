@@ -71,6 +71,12 @@ WASM 内存增长后宿主按当前 buffer 重建视图，回调返回时重验�
 
 这项适配增加独立头和宿主实例的固定存储，无额外全局队列，保持现有容器、`AllocatorContext`、正式域和游戏接口的布局。选用它的宿主按自身并发峰值选择 N 并重建。内存预算要包含适配器本体和微小块最小保留量。适配器内有独立账本，宜放在稳定宿主成员或保证归还的宿主堆上。WASM 的 64 KiB 栈上避免叠放多个账本和快照。未选择的分配路径行为不变。
 
+**尺寸分桶归因、分域驻留报告与显式宿主收缩策略（Wave 9 `50c8cf0`）**
+
+- 在 [memory_residency.hpp](../engine/foundation/accounting/memory_residency.hpp) 落地固定容量零分配的 `AllocationSizeHistogram`（8 档二次幂尺寸分桶 `<=64B`、`<=256B`、`<=1KB`、`<=4KB`、`<=16KB`、`<=64KB`、`<=256KB`、`>256KB`，所有算术检查先于状态修改，高水位在释放后保留直至显式 `Reset()`）与 `MemoryDomainResidencyReport`（支持最多 32 个域的父域汇总，按同一时点真峰值记录 `globalPeakHighWatermarkBytes` 而非各域独立峰值求和，避免在 WASM 64 KiB 栈上叠放）。
+- 在 [host_memory_trim.hpp](../engine/foundation/accounting/host_memory_trim.hpp) 落地显式宿主内存归还策略 `IReclaimableMemoryPool` 与 `HostMemoryTrimCoordinator`（最多注册 32 个带代际句柄 `TrimPoolHandle` 的池）：`TrimReclaimableMemory(targetBytes)` / `TrimAllReclaimableMemory()` 按优先级降序（同级按注册序 FIFO）收缩并在达到目标字节后即停；对标记固定或存在在途引用（`SetPoolPinned` / `BeginPoolInFlight` / `IsPinnedOrInFlight`）的池严格跳过而不调用 `TrimBytes()`；当宿主拒绝归还时返回 `MemoryPoolTrimStatus::RefusedHostReturn` 并将重试次数诚实记入 `MemoryTrimResult`、协调器与关联的 `MemoryDomainResidencyReport`。
+- 在 [tracked_memory_session.hpp](../engine/foundation/accounting/tracked_memory_session.hpp) 增补 `RefusedFreeRetryCount()`（全局及按域汇总），完整单元测试覆盖见 [test_accounting.cpp](../engine/foundation/tests/test_accounting.cpp)。**诚实边界**：上述组件提供引擎侧零分配驻留归因与显式收缩契约，不替代操作系统物理 RSS、WASM 线性堆驻留与多平台真实长稳实测。
+
 **实施顺序与验收**
 
 按 [RFC-0019](rfc/0019-runtime-transactions.md) 重建所有 Runtime2D 消费方。旧版调用方不得和新版库混用。公开内存报告保留原字段偏移，尾部增加 `globalTrusted` 和 `invalidDomains`。失效项仅显示最后可信样本，故障捕获同时传递可信位。详细失效时间、原始计数和最后可信值通过 `CopyMemorySnapshot` 获取。宿主应在销毁运行时前显式关闭并核对 `HasRetainedMemory`，若父持续拒绝则保留实例和父上下文，恢复后再排空。不得将未完成归还计为零泄漏。

@@ -107,6 +107,10 @@ public:
 - `NovaRmlRenderInterface::RenderGeometry(...)` -> `g.PushClipRect(...)` + `g.DrawMesh(...)`
 - `CanvasQuadOutput::Extract(ParticleBufferSoA&, Graphics2D& g)` -> `g.DrawInstances(...)`
 
+**程序化几何与九宫格网格构建（Wave 9 C10，`22aeb9c`）**：
+- 在 [painter_2d.hpp](../engine/rendering/renderer_2d/geometry/painter_2d.hpp) 扩展 `Painter2D` 高阶程序化图形入口，统一输出至 20 B `Vertex2D` 索引网格通道并遵守全包预检与零部分提交契约：抗锯齿圆角矩形填充与描边（`FillRoundedRectAA` / `StrokeRoundedRectAA`，1 px 羽化裙边、角半径自动钳位且非法值失败关闭）、统一饼图/环形扇区与径向冷却进度扫描（`FillAnnularSector` / `FillRadialCooldown`）、二次/三次贝塞尔曲线描边（`StrokeQuadraticBezier` / `StrokeCubicBezier`，支持自适应 de Casteljau 与定步细分）、带相位偏移与拐角连接保持的虚线折线（`DashPattern2D` / `StrokeDashedPolyline`）以及命令流直录九宫格（`DrawNineSlice`）。
+- 在 [dynamic_mesh.hpp](../engine/rendering/renderer_2d/geometry/dynamic_mesh.hpp) 新增精确九宫格网格构建器 `BuildNineSliceMesh`（`NineSliceMargins`、`NineSliceDesc`、`kNineSliceVertexCount = 16`、`kNineSliceIndexCount = 54`，目标尺寸小于边距之和时按比例安全缩放，同时支持独立调用与 `DynamicMesh2D::BuildNineSliceMesh` 原子填充），完整回归见 [test_painter2d_shapes.cpp](../engine/rendering/renderer_2d/geometry/tests/test_painter2d_shapes.cpp)。
+
 ---
 
 ## 3. 用 `Viewport` 和 `Canvas` 合成二维画面

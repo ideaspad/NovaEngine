@@ -359,10 +359,12 @@ Result<void> EngineApp::StepFixedTicks(uint32_t count) {
 
 ---
 
-## 5. 场景与 Prefab 序列化（含 Prefab Variant）
+## 5. 场景与 Prefab 序列化（含 Prefab Variant、空间查询与批量生成）
 
 - **基于 `ClassDB` 稳定 `TypeGUID` + `Schema version`**：绝不将组件原始内存直接 `memcpy` 落盘；跨实体引用使用持久 `EntityUUID`，资产引用使用 `AssetGUID`，`res://` 路径仅作定位提示，实例化时自动做内部 Entity ID 重映射。
 - **JSON 场景与基础 Prefab**：开发期人类可读 JSON 场景与基础 Prefab 实例化，同时完整支持 `.das` Code-First 构建场景。
 - **Prefab Variant 与二进制场景**：
   - Prefab Variant 基于 `{ targetEntityUUID, TypeGUID, stableFieldId, overrideValue }` 差量覆盖表实现。同代母 Prefab 修改后重验目标实体、组件和字段类型，失效覆盖项须报错并阻止候选发布。
   - 发布构建由离线资产烘焙器将 JSON 场景编译为紧凑二进制块以加快冷启动与降低包体。
+- **确定性零 STL 二维空间查询（Wave 9 `d416033`）**：[spatial_query.hpp](../engine/scene/world/spatial_query.hpp) 与 [world.hpp](../engine/scene/world/world.hpp) 提供零分配玩法空间查询 `SceneWorld::QueryEntitiesInRect`、`SceneWorld::QueryEntitiesInRadius` 与 `SceneWorld::FindNearestEntity`，支持 `SpatialBoundsMode`（`Auto`/`PositionOnly`/`EntityBounds`）与 `SpatialQueryFilter`（`layerMask`、`tagMask`、`requiredTag`、`activeOnly`、`exclude` 及零分配自定义谓词）。结果按规范 `EntityUUID` 升序稳定排序（`EntityHandle::Index()` 打破平局），输出缓冲区不足时返回有界截断摘要 `SpatialQueryResult`（`written`/`totalMatched`/`truncated`），报错时保持调用方输出区间不变。
+- **事务性批量预制体生成（Wave 9 `d416033`）**：[prefab.hpp](../engine/scene/prefab/prefab.hpp) 提供 `SpawnPrefabBatch(world, library, items, outReport)`（每项由非拥有描述符 `PrefabBatchSpawnItem` 指定 `prefabId`、`instanceId`、`uuidSalt`、`parentHandle`、`rootTransform` 与 `overrides`）。在修改 `SceneWorld` 前全量预检每项 Prefab 图、覆盖项、跨批及与现有世界的 UUID 唯一性、`EntityRegistry` 剩余槽位与组件池容量；提交或 `Refresh()` 任意阶段失败即原子回滚至精确原槽位、代次、空闲链、高水位与层级状态（零槽泄漏、零代次污染、零 `onDestroy` 误触发），覆盖回归见 [scene_tests.cpp](../engine/scene/tests/scene_tests.cpp)。
