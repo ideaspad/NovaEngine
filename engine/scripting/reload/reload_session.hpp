@@ -101,6 +101,7 @@ public:
     [[nodiscard]] const StateSchema* ActiveSchema(ProgramId program) const noexcept;
     [[nodiscard]] uint64_t ProgramVersion(ProgramId program) const noexcept;
     [[nodiscard]] uint32_t ActiveProgramCount() const noexcept;
+    [[nodiscard]] bool HasPrepared() const noexcept { return m_hasPrepared; }
     [[nodiscard]] uint32_t PreparedProgramCount() const noexcept;
     [[nodiscard]] uint32_t ActiveCallbackCount() const noexcept;
     [[nodiscard]] bool IsCallbackActive(uint64_t subscriptionId) const noexcept;
@@ -201,6 +202,74 @@ private:
     uint64_t m_tick = 0;
     uint64_t m_canceledBatches = 0;
     uint64_t m_failedCommits = 0;
+};
+
+// RAII rollback guard for a prepared reload batch. If a reload workflow is
+// interrupted or returns early before Commit(), the guard cancels the staged
+// batch on scope exit so live programs, instance states, and callback
+// subscriptions remain untouched with zero leaked staging allocations.
+class PreparedBatchGuard {
+public:
+    PreparedBatchGuard() noexcept = default;
+    explicit PreparedBatchGuard(ReloadSession& session) noexcept
+        : m_session(session.HasPrepared() ? &session : nullptr) {}
+    ~PreparedBatchGuard() { Cancel(); }
+    PreparedBatchGuard(const PreparedBatchGuard&) = delete;
+    PreparedBatchGuard& operator=(const PreparedBatchGuard&) = delete;
+    PreparedBatchGuard(PreparedBatchGuard&& other) noexcept : m_session(other.m_session) {
+        other.m_session = nullptr;
+    }
+    PreparedBatchGuard& operator=(PreparedBatchGuard&& other) noexcept {
+        if (this != &other) {
+            Cancel();
+            m_session = other.m_session;
+            other.m_session = nullptr;
+        }
+        return *this;
+    }
+
+    void Arm(ReloadSession& session) noexcept {
+        if (m_session == &session) {
+            if (!session.HasPrepared()) {
+                m_session = nullptr;
+            }
+            return;
+        }
+        Cancel();
+        m_session = session.HasPrepared() ? &session : nullptr;
+    }
+
+    [[nodiscard]] bool Active() const noexcept { return m_session != nullptr && m_session->HasPrepared(); }
+
+    [[nodiscard]] Result<void> Commit(uint64_t nextTick, ReloadDiagnostic* diagnostic = nullptr) noexcept {
+        if (m_session == nullptr) {
+            if (diagnostic != nullptr) {
+                SetDiagnostic(*diagnostic, ErrorCode::NotFound, ReloadPhase::Commit,
+                              StringView("no guarded prepared batch to commit"));
+                return Result<void>::Failure(diagnostic->error);
+            }
+            return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("Reload"),
+                                               StringView("no guarded prepared batch to commit"), 0});
+        }
+        Result<void> committed = m_session->CommitPrepared(nextTick, diagnostic);
+        if (committed) {
+            m_session = nullptr;
+        }
+        return committed;
+    }
+
+    void Cancel() noexcept {
+        if (m_session != nullptr) {
+            ReloadSession* session = m_session;
+            m_session = nullptr;
+            session->CancelPrepared();
+        }
+    }
+
+    void Release() noexcept { m_session = nullptr; }
+
+private:
+    ReloadSession* m_session = nullptr;
 };
 
 } // namespace nova::reload
