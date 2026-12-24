@@ -19,6 +19,22 @@ inline constexpr uint64_t kMaxWorldGeneration = UINT64_MAX >> 16u;
                : 0u;
 }
 
+[[nodiscard]] constexpr uint16_t WorldSlot(WorldKey world) noexcept {
+    return static_cast<uint16_t>(world & 0xFFFFu);
+}
+
+[[nodiscard]] constexpr uint64_t WorldGeneration(WorldKey world) noexcept {
+    return world >> 16u;
+}
+
+[[nodiscard]] constexpr bool IsValidWorldKey(WorldKey world) noexcept {
+    return WorldSlot(world) != 0u && WorldGeneration(world) != 0u;
+}
+
+[[nodiscard]] constexpr bool IsMalformedWorldKey(WorldKey world) noexcept {
+    return world != 0u && !IsValidWorldKey(world);
+}
+
 // Unified 64-bit generational handle layout:
 //   [63:56] 8-bit  typeTag    (valid: 1..255; 0 reserved for null/malformed)
 //   [55:32] 24-bit generation (valid: 1..0x00FFFFFF; 0 invalid, retires at max)
@@ -71,10 +87,40 @@ struct UnifiedEntityRef {
     UnifiedEntityHandle local{};
 
     [[nodiscard]] constexpr bool IsNull() const noexcept { return world == 0u && local.IsNull(); }
-    [[nodiscard]] constexpr bool IsValid() const noexcept { return world != 0u && local.IsValid(); }
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return IsValidWorldKey(world) && local.IsValid(); }
     [[nodiscard]] constexpr bool IsMalformed() const noexcept { return !IsNull() && !IsValid(); }
 
     [[nodiscard]] constexpr bool operator==(const UnifiedEntityRef&) const noexcept = default;
+};
+
+struct UnifiedEntityUuid {
+    uint64_t high = 0u;
+    uint64_t low = 0u;
+
+    [[nodiscard]] constexpr bool IsNull() const noexcept { return high == 0u && low == 0u; }
+    [[nodiscard]] constexpr bool IsValid() const noexcept { return high != 0u || low != 0u; }
+    [[nodiscard]] constexpr bool Before(UnifiedEntityUuid other) const noexcept {
+        return high != other.high ? high < other.high : low < other.low;
+    }
+
+    constexpr void ToBytesLe(uint8_t (&out)[16]) const noexcept {
+        for (unsigned b = 0u; b < 8u; ++b) {
+            out[b] = static_cast<uint8_t>((low >> (b * 8u)) & 0xFFu);
+            out[8u + b] = static_cast<uint8_t>((high >> (b * 8u)) & 0xFFu);
+        }
+    }
+
+    [[nodiscard]] static constexpr UnifiedEntityUuid FromBytesLe(const uint8_t (&in)[16]) noexcept {
+        uint64_t lo = 0u;
+        uint64_t hi = 0u;
+        for (unsigned b = 0u; b < 8u; ++b) {
+            lo |= static_cast<uint64_t>(in[b]) << (b * 8u);
+            hi |= static_cast<uint64_t>(in[8u + b]) << (b * 8u);
+        }
+        return UnifiedEntityUuid{hi, lo};
+    }
+
+    [[nodiscard]] constexpr bool operator==(const UnifiedEntityUuid&) const noexcept = default;
 };
 
 struct UnifiedCallableRef {
@@ -87,10 +133,14 @@ struct UnifiedCallableRef {
     [[nodiscard]] constexpr bool operator==(const UnifiedCallableRef&) const noexcept = default;
 };
 
+static_assert(sizeof(WorldKey) == 8u && alignof(WorldKey) == 8u);
 static_assert(sizeof(UnifiedEntityHandle) == 8u);
 static_assert(alignof(UnifiedEntityHandle) == 8u);
+static_assert(offsetof(UnifiedEntityHandle, raw) == 0u);
 static_assert(std::is_trivially_copyable_v<UnifiedEntityHandle>);
 static_assert(std::is_trivially_destructible_v<UnifiedEntityHandle>);
+static_assert(std::is_nothrow_copy_constructible_v<UnifiedEntityHandle>);
+static_assert(std::is_nothrow_move_constructible_v<UnifiedEntityHandle>);
 static_assert(std::is_standard_layout_v<UnifiedEntityHandle>);
 static_assert(std::is_aggregate_v<UnifiedEntityHandle>);
 
@@ -103,6 +153,15 @@ static_assert(std::is_trivially_destructible_v<UnifiedEntityRef>);
 static_assert(std::is_standard_layout_v<UnifiedEntityRef>);
 static_assert(std::is_aggregate_v<UnifiedEntityRef>);
 
+static_assert(sizeof(UnifiedEntityUuid) == 16u);
+static_assert(alignof(UnifiedEntityUuid) == 8u);
+static_assert(offsetof(UnifiedEntityUuid, high) == 0u);
+static_assert(offsetof(UnifiedEntityUuid, low) == 8u);
+static_assert(std::is_trivially_copyable_v<UnifiedEntityUuid>);
+static_assert(std::is_trivially_destructible_v<UnifiedEntityUuid>);
+static_assert(std::is_standard_layout_v<UnifiedEntityUuid>);
+static_assert(std::is_aggregate_v<UnifiedEntityUuid>);
+
 static_assert(sizeof(UnifiedCallableRef) == 24u);
 static_assert(alignof(UnifiedCallableRef) == 8u);
 static_assert(offsetof(UnifiedCallableRef, target) == 0u);
@@ -111,6 +170,7 @@ static_assert(offsetof(UnifiedCallableRef, scriptSlot) == 20u);
 static_assert(std::is_trivially_copyable_v<UnifiedCallableRef>);
 static_assert(std::is_trivially_destructible_v<UnifiedCallableRef>);
 static_assert(std::is_standard_layout_v<UnifiedCallableRef>);
+static_assert(std::is_aggregate_v<UnifiedCallableRef>);
 
 enum class CompatStatus : uint8_t {
     Ok = 0,
@@ -120,7 +180,10 @@ enum class CompatStatus : uint8_t {
     InvalidTypeTag,
     ZeroIndexIncompatible,
     PartialEntityRef,
+    MalformedWorldKey,
 };
+static_assert(sizeof(CompatStatus) == 1u && alignof(CompatStatus) == 1u);
+static_assert(std::is_same_v<std::underlying_type_t<CompatStatus>, uint8_t>);
 
 // Mirror of legacy scene/world/entity.hpp 64-bit layout.
 struct LegacySceneHandle {
@@ -129,6 +192,8 @@ struct LegacySceneHandle {
     [[nodiscard]] constexpr bool operator==(const LegacySceneHandle&) const noexcept = default;
 };
 static_assert(sizeof(LegacySceneHandle) == 8u && alignof(LegacySceneHandle) == 8u);
+static_assert(offsetof(LegacySceneHandle, raw) == 0u);
+static_assert(std::is_standard_layout_v<LegacySceneHandle> && std::is_trivially_copyable_v<LegacySceneHandle>);
 
 struct LegacySceneRef {
     WorldKey world = 0;
@@ -137,6 +202,8 @@ struct LegacySceneRef {
     [[nodiscard]] constexpr bool operator==(const LegacySceneRef&) const noexcept = default;
 };
 static_assert(sizeof(LegacySceneRef) == 16u && alignof(LegacySceneRef) == 8u);
+static_assert(offsetof(LegacySceneRef, world) == 0u && offsetof(LegacySceneRef, local) == 8u);
+static_assert(std::is_standard_layout_v<LegacySceneRef> && std::is_trivially_copyable_v<LegacySceneRef>);
 
 // Tier-1 lossless 64-bit wire view preserving index==0 and typeTag across
 // two-uint32 C ABI or serialization boundaries.
@@ -147,6 +214,8 @@ struct PackedHandleView {
     [[nodiscard]] constexpr bool operator==(const PackedHandleView&) const noexcept = default;
 };
 static_assert(sizeof(PackedHandleView) == 8u && alignof(PackedHandleView) == 4u);
+static_assert(offsetof(PackedHandleView, index) == 0u && offsetof(PackedHandleView, packedMeta) == 4u);
+static_assert(std::is_standard_layout_v<PackedHandleView> && std::is_trivially_copyable_v<PackedHandleView>);
 
 struct PackedRefView {
     uint64_t world = 0;
@@ -155,6 +224,8 @@ struct PackedRefView {
     [[nodiscard]] constexpr bool operator==(const PackedRefView&) const noexcept = default;
 };
 static_assert(sizeof(PackedRefView) == 16u && alignof(PackedRefView) == 8u);
+static_assert(offsetof(PackedRefView, world) == 0u && offsetof(PackedRefView, local) == 8u);
+static_assert(std::is_standard_layout_v<PackedRefView> && std::is_trivially_copyable_v<PackedRefView>);
 
 // Tier-2 mirror of legacy reflection/value/value_types.hpp two-uint32 view
 // where IsValid() requires index != 0 && generation != 0.
@@ -166,6 +237,9 @@ struct LegacyReflectionHandle {
     [[nodiscard]] constexpr bool operator==(const LegacyReflectionHandle&) const noexcept = default;
 };
 static_assert(sizeof(LegacyReflectionHandle) == 8u && alignof(LegacyReflectionHandle) == 4u);
+static_assert(offsetof(LegacyReflectionHandle, index) == 0u && offsetof(LegacyReflectionHandle, generation) == 4u);
+static_assert(std::is_standard_layout_v<LegacyReflectionHandle> &&
+              std::is_trivially_copyable_v<LegacyReflectionHandle>);
 
 struct LegacyReflectionRef {
     uint64_t worldKey = 0;
@@ -175,6 +249,8 @@ struct LegacyReflectionRef {
     [[nodiscard]] constexpr bool operator==(const LegacyReflectionRef&) const noexcept = default;
 };
 static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef) == 8u);
+static_assert(offsetof(LegacyReflectionRef, worldKey) == 0u && offsetof(LegacyReflectionRef, handle) == 8u);
+static_assert(std::is_standard_layout_v<LegacyReflectionRef> && std::is_trivially_copyable_v<LegacyReflectionRef>);
 
 // --- Unified <-> Legacy Scene 64-bit bridge ---
 
@@ -204,6 +280,10 @@ static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef)
         out = UnifiedEntityRef{};
         return status;
     }
+    if (IsMalformedWorldKey(legacy.world)) {
+        out = UnifiedEntityRef{};
+        return CompatStatus::MalformedWorldKey;
+    }
     if ((legacy.world == 0u) != local.IsNull()) {
         out = UnifiedEntityRef{};
         return CompatStatus::PartialEntityRef;
@@ -216,6 +296,10 @@ static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef)
     if (unified.local.IsMalformed()) {
         out = LegacySceneRef{};
         return CompatStatus::MalformedHandle;
+    }
+    if (IsMalformedWorldKey(unified.world)) {
+        out = LegacySceneRef{};
+        return CompatStatus::MalformedWorldKey;
     }
     if (unified.IsMalformed()) {
         out = LegacySceneRef{};
@@ -253,6 +337,10 @@ static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef)
         out = PackedRefView{};
         return CompatStatus::MalformedHandle;
     }
+    if (IsMalformedWorldKey(unified.world)) {
+        out = PackedRefView{};
+        return CompatStatus::MalformedWorldKey;
+    }
     if (unified.IsMalformed()) {
         out = PackedRefView{};
         return CompatStatus::PartialEntityRef;
@@ -269,6 +357,10 @@ static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef)
     if (status != CompatStatus::Ok) {
         out = UnifiedEntityRef{};
         return status;
+    }
+    if (IsMalformedWorldKey(view.world)) {
+        out = UnifiedEntityRef{};
+        return CompatStatus::MalformedWorldKey;
     }
     if ((view.world == 0u) != local.IsNull()) {
         out = UnifiedEntityRef{};
@@ -343,6 +435,10 @@ static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef)
         out = UnifiedEntityRef{};
         return status;
     }
+    if (IsMalformedWorldKey(legacy.worldKey)) {
+        out = UnifiedEntityRef{};
+        return CompatStatus::MalformedWorldKey;
+    }
     if ((legacy.worldKey == 0u) != local.IsNull()) {
         out = UnifiedEntityRef{};
         return CompatStatus::PartialEntityRef;
@@ -359,6 +455,13 @@ static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef)
             *outTypeTag = 0u;
         }
         return CompatStatus::MalformedHandle;
+    }
+    if (IsMalformedWorldKey(unified.world)) {
+        out = LegacyReflectionRef{};
+        if (outTypeTag != nullptr) {
+            *outTypeTag = 0u;
+        }
+        return CompatStatus::MalformedWorldKey;
     }
     if (unified.IsMalformed()) {
         out = LegacyReflectionRef{};
@@ -377,7 +480,8 @@ static_assert(sizeof(LegacyReflectionRef) == 16u && alignof(LegacyReflectionRef)
     return CompatStatus::Ok;
 }
 
-// Compile-time proofs for sentinel distinction, index==0, and bit packing.
+// Compile-time proofs for sentinel distinction, index==0, generation bounds,
+// cross-world WorldKey invariants, and 128-bit UUID wire bijection.
 static_assert(UnifiedEntityHandle::Null().IsNull());
 static_assert(!UnifiedEntityHandle::Null().IsValid());
 static_assert(!UnifiedEntityHandle::Null().IsMalformed());
@@ -394,10 +498,63 @@ static_assert(UnifiedEntityHandle::Pack(UnifiedEntityHandle::kMaxIndex, UnifiedE
                       .raw == UINT64_C(0xFFFFFFFFFFFFFFFF));
 static_assert(UnifiedEntityHandle::Pack(7u, 0u, 1u).IsNull());
 static_assert(UnifiedEntityHandle::Pack(7u, UnifiedEntityHandle::kMaxGeneration + 1u, 1u).IsNull());
+static_assert(UnifiedEntityHandle::Pack(7u, 0x01000001u, 1u).IsNull());
+static_assert(UnifiedEntityHandle::Pack(7u, 0xFFFFFFFFu, 1u).IsNull());
 static_assert(UnifiedEntityHandle::Pack(7u, 1u, 0u).IsNull());
 
 static_assert(UnifiedEntityHandle::FromRaw(UINT64_C(0x0000000000000007)).IsMalformed());
 static_assert(UnifiedEntityHandle::FromRaw(UINT64_C(0x0100000000000000)).IsMalformed());
 static_assert(UnifiedEntityHandle::FromRaw(UINT64_C(0x0000000100000000)).IsMalformed());
+static_assert(UnifiedEntityHandle::FromRaw(UINT64_C(0x0100000000000007)).IsMalformed());
+static_assert(UnifiedEntityHandle::FromRaw(UINT64_C(0x00FFFFFF00000007)).IsMalformed());
+
+// WorldKey & cross-world EntityRef compile-time proofs.
+static_assert(PackWorld(0u, 1u) == 0u && PackWorld(1u, 0u) == 0u);
+static_assert(PackWorld(1u, kMaxWorldGeneration + 1u) == 0u);
+static_assert(PackWorld(0xFFFFu, kMaxWorldGeneration) == UINT64_MAX);
+static_assert(IsValidWorldKey(PackWorld(1u, 1u)) && WorldSlot(PackWorld(1u, 1u)) == 1u &&
+              WorldGeneration(PackWorld(1u, 1u)) == 1u);
+static_assert(!IsValidWorldKey(0u) && !IsMalformedWorldKey(0u));
+static_assert(!IsValidWorldKey(UINT64_C(0x0000000000000001)) && IsMalformedWorldKey(UINT64_C(0x0000000000000001)));
+static_assert(!IsValidWorldKey(UINT64_C(0x0000000100000000)) && IsMalformedWorldKey(UINT64_C(0x0000000100000000)));
+static_assert(UnifiedEntityRef{PackWorld(1u, 1u), UnifiedEntityHandle::Pack(0u, 1u, 1u)} !=
+              UnifiedEntityRef{PackWorld(1u, 2u), UnifiedEntityHandle::Pack(0u, 1u, 1u)});
+static_assert(UnifiedEntityRef{UINT64_C(0x0000000000000001), UnifiedEntityHandle::Pack(0u, 1u, 1u)}.IsMalformed());
+static_assert(UnifiedEntityRef{UINT64_C(0x0000000100000000), UnifiedEntityHandle::Pack(0u, 1u, 1u)}.IsMalformed());
+
+// 128-bit UUID compile-time proofs.
+static_assert(UnifiedEntityUuid{}.IsNull() && !UnifiedEntityUuid{}.IsValid());
+static_assert(UnifiedEntityUuid{0u, 1u}.IsValid() && UnifiedEntityUuid{1u, 0u}.IsValid());
+static_assert(UnifiedEntityUuid{0u, 0u}.Before(UnifiedEntityUuid{0u, 1u}));
+static_assert(UnifiedEntityUuid{0u, UINT64_MAX}.Before(UnifiedEntityUuid{1u, 0u}));
+static_assert(!UnifiedEntityUuid{1u, 0u}.Before(UnifiedEntityUuid{1u, 0u}));
+
+constexpr bool VerifyHeaderConstexprInvariants() noexcept {
+    constexpr UnifiedEntityUuid kUuid{UINT64_C(0x0123456789ABCDEF), UINT64_C(0xFEDCBA9876543210)};
+    uint8_t wire[16]{};
+    kUuid.ToBytesLe(wire);
+    if (wire[0] != 0x10u || wire[7] != 0xFEu || wire[8] != 0xEFu || wire[15] != 0x01u) {
+        return false;
+    }
+    if (UnifiedEntityUuid::FromBytesLe(wire) != kUuid) {
+        return false;
+    }
+    UnifiedEntityRef outRef{};
+    if (FromLegacySceneRef(LegacySceneRef{UINT64_C(0x0000000000000001),
+                                          LegacySceneHandle{UnifiedEntityHandle::Pack(0u, 1u, 1u).raw}},
+                           outRef) != CompatStatus::MalformedWorldKey) {
+        return false;
+    }
+    if (FromPackedRefView(PackedRefView{UINT64_C(0x0000000100000000), PackedHandleView{0u, 0x01000001u}}, outRef) !=
+        CompatStatus::MalformedWorldKey) {
+        return false;
+    }
+    if (FromLegacyReflectionRef(LegacyReflectionRef{UINT64_C(0x0000000000000001), LegacyReflectionHandle{7u, 3u}},
+                                outRef) != CompatStatus::MalformedWorldKey) {
+        return false;
+    }
+    return true;
+}
+static_assert(VerifyHeaderConstexprInvariants());
 
 } // namespace nova::compat
