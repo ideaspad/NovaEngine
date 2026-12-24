@@ -47,12 +47,119 @@ struct SortAxis2D {
 // Computes finite dot(anchor, unitAxis) with -0.0f normalized to +0.0f.
 [[nodiscard]] Result<float> ComputeAxialProjection2D(Vec2 anchor, SortAxis2D unitAxis) noexcept;
 
+// Default and maximum bit widths for quantized monotonic sort keys.
+inline constexpr uint32_t kDefaultYSortQuantizationBits = 24u;
+inline constexpr uint32_t kMaxSortQuantizationBits = 32u;
+
+// Range and precision configuration for deterministic quantized Y-sorting.
+struct YSortRange2D {
+    float minY = -10000.0f;
+    float maxY = 10000.0f;
+    uint32_t quantizationBits = kDefaultYSortQuantizationBits;
+    bool invertY = false;
+};
+
+// Validates a YSortRange2D (finite minY/maxY, minY < maxY, quantizationBits in [1, 32]).
+[[nodiscard]] Result<void> ValidateYSortRange2D(const YSortRange2D& range) noexcept;
+
+// Maps a finite scalar monotonically into an unsigned quantized integer sort key in
+// [0, (1 << quantizationBits) - 1] (or [0, UINT32_MAX] when quantizationBits == 32).
+// Finite values outside [minValue, maxValue] clamp to the endpoints.
+// When invert is true, returns maxKey - key (exact order reversal).
+// Rejects NaN/Inf inputs, minValue >= maxValue, or quantizationBits outside [1, 32] fail-closed.
+[[nodiscard]] Result<uint32_t> ComputeQuantizedSortKey(
+    float value, float minValue, float maxValue,
+    uint32_t quantizationBits = kDefaultYSortQuantizationBits, bool invert = false) noexcept;
+
+// Maps finite worldY in [minY, maxY] monotonically into a deterministic quantized integer
+// sort key (default 24-bit precision) for isometric / top-down 2D depth sorting without
+// floating-point comparison instability. Rejects NaN/Inf or minY >= maxY fail-closed.
+[[nodiscard]] Result<uint32_t> ComputeYSortKey(float worldY, float minY, float maxY,
+                                               bool invertY = false) noexcept;
+
+// Deterministic total-order composite sort key combining SortingGroup2D layer/order,
+// quantized Y-sort key, and full SourceOrderKey2D submission/entity tie-breaking.
+// primaryKey bit layout (unsigned order-preserving):
+//   [63..48]: biased sortingLayer (int16_t ^ 0x8000)
+//   [47..32]: biased orderInLayer (int16_t ^ 0x8000)
+//   [31..0] : quantizedSortKey    (uint32_t)
+struct ComposedSortKey2D {
+    uint64_t primaryKey = 0u;
+    SourceOrderKey2D tieBreaker{};
+
+    [[nodiscard]] constexpr int16_t SortingLayer() const noexcept {
+        return static_cast<int16_t>(static_cast<uint16_t>((primaryKey >> 48u) & 0xFFFFu) ^ 0x8000u);
+    }
+    [[nodiscard]] constexpr int16_t OrderInLayer() const noexcept {
+        return static_cast<int16_t>(static_cast<uint16_t>((primaryKey >> 32u) & 0xFFFFu) ^ 0x8000u);
+    }
+    [[nodiscard]] constexpr uint32_t QuantizedKey() const noexcept {
+        return static_cast<uint32_t>(primaryKey & 0xFFFFFFFFu);
+    }
+
+    [[nodiscard]] constexpr bool operator==(const ComposedSortKey2D& other) const noexcept {
+        return primaryKey == other.primaryKey && tieBreaker == other.tieBreaker;
+    }
+    [[nodiscard]] constexpr bool operator!=(const ComposedSortKey2D& other) const noexcept {
+        return !(*this == other);
+    }
+    [[nodiscard]] constexpr bool operator<(const ComposedSortKey2D& other) const noexcept {
+        if (primaryKey != other.primaryKey) {
+            return primaryKey < other.primaryKey;
+        }
+        return tieBreaker < other.tieBreaker;
+    }
+    [[nodiscard]] constexpr bool operator<=(const ComposedSortKey2D& other) const noexcept {
+        return !(other < *this);
+    }
+    [[nodiscard]] constexpr bool operator>(const ComposedSortKey2D& other) const noexcept {
+        return other < *this;
+    }
+    [[nodiscard]] constexpr bool operator>=(const ComposedSortKey2D& other) const noexcept {
+        return !(*this < other);
+    }
+};
+
+// Packs signed sortingLayer (int16_t), signed orderInLayer (int16_t), and unsigned
+// quantizedSortKey (uint32_t) into a single order-preserving uint64_t primary sort key.
+[[nodiscard]] constexpr uint64_t PackSortingGroupPrimaryKey(int16_t sortingLayer, int16_t orderInLayer,
+                                                            uint32_t quantizedSortKey) noexcept {
+    const uint64_t biasedLayer = static_cast<uint64_t>(static_cast<uint16_t>(sortingLayer) ^ 0x8000u);
+    const uint64_t biasedOrder = static_cast<uint64_t>(static_cast<uint16_t>(orderInLayer) ^ 0x8000u);
+    return (biasedLayer << 48u) | (biasedOrder << 32u) | static_cast<uint64_t>(quantizedSortKey);
+}
+
+// Composes a deterministic ComposedSortKey2D from SortingGroup layer/order, quantized Y key,
+// and full SourceOrderKey2D tie-breaker so equal-Y sprites always order deterministically.
+[[nodiscard]] constexpr ComposedSortKey2D ComposeSortingGroupKey(int16_t sortingLayer, int16_t orderInLayer,
+                                                                 uint32_t quantizedSortKey,
+                                                                 SourceOrderKey2D tieBreaker) noexcept {
+    return ComposedSortKey2D{PackSortingGroupPrimaryKey(sortingLayer, orderInLayer, quantizedSortKey), tieBreaker};
+}
+
+// Overload accepting a flat submission/entity order (mapped to SourceOrderKey2D::creationOrder).
+[[nodiscard]] constexpr ComposedSortKey2D ComposeSortingGroupKey(int16_t sortingLayer, int16_t orderInLayer,
+                                                                 uint32_t quantizedSortKey,
+                                                                 uint64_t submissionOrder,
+                                                                 uint32_t componentLocalOrder = 0u,
+                                                                 uint32_t partOrder = 0u) noexcept {
+    return ComposedSortKey2D{PackSortingGroupPrimaryKey(sortingLayer, orderInLayer, quantizedSortKey),
+                             SourceOrderKey2D{submissionOrder, componentLocalOrder, partOrder}};
+}
+
+// Computes a quantized worldY key and composes it with SortingGroup layer/order and
+// deterministic SourceOrderKey2D tie-breaking (fail-closed on NaN/Inf/minY>=maxY).
+[[nodiscard]] Result<ComposedSortKey2D> ComposeYSortKey(
+    int16_t sortingLayer, int16_t orderInLayer, float worldY, float minY, float maxY, bool invertY,
+    SourceOrderKey2D tieBreaker, uint32_t quantizationBits = kDefaultYSortQuantizationBits) noexcept;
+
 enum class SortingMode2D : uint8_t {
     NormalPainterOrder = 0,
     LocalAxisProjection = 1,
     TransparentDepthBackToFront = 2,
     ExplicitDepthOpaqueFrontToBack = 3,
     ScreenCanvasPaintOrder = 4,
+    QuantizedYSort = 5,
 };
 
 struct SortingDomainDesc2D {
@@ -62,6 +169,7 @@ struct SortingDomainDesc2D {
     uint32_t canvasCreateOrder = 0u;
     SortingMode2D rootSortMode = SortingMode2D::NormalPainterOrder;
     SortAxis2D rootAxis{0.0f, 1.0f};
+    YSortRange2D rootYSortRange{};
     bool hasDepthAttachment = false;
     bool screenCanvasUI = false;
     uint32_t maxGroupDepth = 64u;
@@ -75,6 +183,7 @@ struct SortingGroupNode2D {
     int16_t orderInLayer = 0;
     SortingMode2D childSortMode = SortingMode2D::NormalPainterOrder;
     SortAxis2D childAxis{0.0f, 1.0f};
+    YSortRange2D childYSortRange{};
     Vec2 anchorPos{0.0f, 0.0f};
     float zDepth = 0.0f;
     SourceOrderKey2D sourceOrder{};
@@ -98,6 +207,16 @@ struct SortingLeafItem2D {
     bool visible = true;
 };
 
+// Composes a deterministic Y-sort key directly from a SortingGroupNode2D's layer/order and anchorPos.y.
+[[nodiscard]] Result<ComposedSortKey2D> ComposeSortingGroupYSortKey(
+    const SortingGroupNode2D& group, float minY, float maxY, bool invertY = false,
+    uint32_t quantizationBits = kDefaultYSortQuantizationBits) noexcept;
+
+// Composes a deterministic Y-sort key directly from a SortingLeafItem2D's layer/order and anchorPos.y.
+[[nodiscard]] Result<ComposedSortKey2D> ComposeSortingLeafYSortKey(
+    const SortingLeafItem2D& leaf, float minY, float maxY, bool invertY = false,
+    uint32_t quantizationBits = kDefaultYSortQuantizationBits) noexcept;
+
 // Single resolved ordered draw entry produced by SortingDomain2D::BuildPlan.
 struct OrderedDrawEntry2D {
     uint32_t orderedSeq = 0u; // Strictly increasing 1..N within domain
@@ -107,6 +226,7 @@ struct OrderedDrawEntry2D {
     int16_t effectiveLayer = 0;
     int16_t effectiveOrder = 0;
     float computedProjection = 0.0f;
+    uint32_t quantizedSortKey = 0u;
     SourceOrderKey2D sourceOrder{};
     uint8_t maskInteraction = 0u;
 };
@@ -171,6 +291,7 @@ private:
         int16_t orderInLayer = 0;
         SortingMode2D childSortMode = SortingMode2D::NormalPainterOrder;
         SortAxis2D unitChildAxis{0.0f, 1.0f};
+        YSortRange2D childYSortRange{};
         Vec2 anchorPos{0.0f, 0.0f};
         float zDepth = 0.0f;
         SourceOrderKey2D sourceOrder{};
@@ -186,6 +307,7 @@ private:
         int16_t sortingLayer = 0;
         int16_t orderInLayer = 0;
         float projection = 0.0f;
+        uint32_t quantizedKey = 0u;
         SourceOrderKey2D sourceOrder{};
         uint32_t effectiveClipChainId = 0u;
     };
@@ -195,7 +317,7 @@ private:
         uint32_t cursor = 0u;
     };
 
-    [[nodiscard]] static bool ChildBefore(const ChildRef& a, const ChildRef& b, bool screenCanvasUI) noexcept;
+    [[nodiscard]] static bool ChildBefore(const ChildRef& a, const ChildRef& b, SortingMode2D mode) noexcept;
 
     AllocatorContext m_allocator{};
     SortingDomainDesc2D m_domain{};

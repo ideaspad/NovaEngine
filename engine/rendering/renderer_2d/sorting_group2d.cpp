@@ -72,11 +72,98 @@ template <typename T>
                                      errPos);
             }
             return NormalizeZero(zDepth);
+        case SortingMode2D::QuantizedYSort:
+            return 0.0f;
     }
     return MakeSortError(ErrorCode::InvalidArgument, "invalid SortingMode2D", errPos);
 }
 
 } // namespace
+
+Result<void> ValidateYSortRange2D(const YSortRange2D& range) noexcept {
+    if (!IsFiniteFloat2D(range.minY) || !IsFiniteFloat2D(range.maxY)) {
+        return MakeSortError(ErrorCode::InvalidArgument, "Y-sort range bounds must be finite", 1u);
+    }
+    if (!(range.minY < range.maxY)) {
+        return MakeSortError(ErrorCode::InvalidArgument, "Y-sort range requires minY < maxY", 2u);
+    }
+    if (range.quantizationBits == 0u || range.quantizationBits > kMaxSortQuantizationBits) {
+        return MakeSortError(ErrorCode::InvalidArgument, "Y-sort quantizationBits must be in [1, 32]", 3u);
+    }
+    const double span = static_cast<double>(range.maxY) - static_cast<double>(range.minY);
+    if (!std::isfinite(span) || !(span > 0.0)) {
+        return MakeSortError(ErrorCode::InvalidArgument, "Y-sort range span must be finite and positive", 4u);
+    }
+    return Result<void>::Success();
+}
+
+Result<uint32_t> ComputeQuantizedSortKey(float value, float minValue, float maxValue, uint32_t quantizationBits,
+                                         bool invert) noexcept {
+    if (!IsFiniteFloat2D(value)) {
+        return MakeSortError(ErrorCode::InvalidArgument, "quantized sort value must be finite", 1u);
+    }
+    const YSortRange2D range{minValue, maxValue, quantizationBits, invert};
+    const Result<void> valid = ValidateYSortRange2D(range);
+    if (valid.IsErr()) {
+        return valid.GetError();
+    }
+    const uint32_t maxKey =
+        (quantizationBits == kMaxSortQuantizationBits) ? UINT32_MAX : ((uint32_t{1u} << quantizationBits) - 1u);
+
+    const double dMin = static_cast<double>(minValue);
+    const double dMax = static_cast<double>(maxValue);
+    const double span = dMax - dMin;
+    const double dVal = static_cast<double>(value);
+    if (dVal <= dMin) {
+        return invert ? maxKey : 0u;
+    }
+    if (dVal >= dMax) {
+        return invert ? 0u : maxKey;
+    }
+    double normalized = (dVal - dMin) / span;
+    if (normalized <= 0.0) {
+        normalized = 0.0;
+    } else if (normalized >= 1.0) {
+        normalized = 1.0;
+    }
+    const double scaled = normalized * static_cast<double>(maxKey);
+    const double rounded = std::floor(scaled + 0.5);
+    uint32_t quantized = 0u;
+    if (rounded <= 0.0) {
+        quantized = 0u;
+    } else if (rounded >= static_cast<double>(maxKey)) {
+        quantized = maxKey;
+    } else {
+        quantized = static_cast<uint32_t>(rounded);
+    }
+    return invert ? (maxKey - quantized) : quantized;
+}
+
+Result<uint32_t> ComputeYSortKey(float worldY, float minY, float maxY, bool invertY) noexcept {
+    return ComputeQuantizedSortKey(worldY, minY, maxY, kDefaultYSortQuantizationBits, invertY);
+}
+
+Result<ComposedSortKey2D> ComposeYSortKey(int16_t sortingLayer, int16_t orderInLayer, float worldY, float minY,
+                                          float maxY, bool invertY, SourceOrderKey2D tieBreaker,
+                                          uint32_t quantizationBits) noexcept {
+    const Result<uint32_t> yKey = ComputeQuantizedSortKey(worldY, minY, maxY, quantizationBits, invertY);
+    if (yKey.IsErr()) {
+        return yKey.GetError();
+    }
+    return ComposeSortingGroupKey(sortingLayer, orderInLayer, yKey.Value(), tieBreaker);
+}
+
+Result<ComposedSortKey2D> ComposeSortingGroupYSortKey(const SortingGroupNode2D& group, float minY, float maxY,
+                                                      bool invertY, uint32_t quantizationBits) noexcept {
+    return ComposeYSortKey(group.sortingLayer, group.orderInLayer, group.anchorPos.y, minY, maxY, invertY,
+                           group.sourceOrder, quantizationBits);
+}
+
+Result<ComposedSortKey2D> ComposeSortingLeafYSortKey(const SortingLeafItem2D& leaf, float minY, float maxY,
+                                                     bool invertY, uint32_t quantizationBits) noexcept {
+    return ComposeYSortKey(leaf.sortingLayer, leaf.orderInLayer, leaf.anchorPos.y, minY, maxY, invertY,
+                           leaf.sourceOrder, quantizationBits);
+}
 
 Result<SortAxis2D> NormalizeSortAxis2D(float x, float y) noexcept {
     if (!IsFiniteFloat2D(x) || !IsFiniteFloat2D(y)) {
@@ -207,9 +294,16 @@ void SortingDomain2D::Reset() noexcept {
     m_maxObservedDepth = 0u;
 }
 
-bool SortingDomain2D::ChildBefore(const ChildRef& a, const ChildRef& b, bool screenCanvasUI) noexcept {
-    if (screenCanvasUI) {
+bool SortingDomain2D::ChildBefore(const ChildRef& a, const ChildRef& b, SortingMode2D mode) noexcept {
+    if (mode == SortingMode2D::ScreenCanvasPaintOrder) {
         return a.sourceOrder < b.sourceOrder;
+    }
+    if (mode == SortingMode2D::QuantizedYSort) {
+        const ComposedSortKey2D keyA =
+            ComposeSortingGroupKey(a.sortingLayer, a.orderInLayer, a.quantizedKey, a.sourceOrder);
+        const ComposedSortKey2D keyB =
+            ComposeSortingGroupKey(b.sortingLayer, b.orderInLayer, b.quantizedKey, b.sourceOrder);
+        return keyA < keyB;
     }
     if (a.sortingLayer != b.sortingLayer) {
         return a.sortingLayer < b.sortingLayer;
@@ -232,12 +326,17 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
     m_domain = domain;
 
     SortAxis2D rootUnitAxis{0.0f, 1.0f};
-    if (domain.rootSortMode == SortingMode2D::LocalAxisProjection) {
+    if (!domain.screenCanvasUI && domain.rootSortMode == SortingMode2D::LocalAxisProjection) {
         const Result<SortAxis2D> ax = NormalizeSortAxis2D(domain.rootAxis.x, domain.rootAxis.y);
         if (ax.IsErr()) {
             return ax.GetError();
         }
         rootUnitAxis = ax.Value();
+    } else if (!domain.screenCanvasUI && domain.rootSortMode == SortingMode2D::QuantizedYSort) {
+        const Result<void> validRange = ValidateYSortRange2D(domain.rootYSortRange);
+        if (validRange.IsErr()) {
+            return validRange.GetError();
+        }
     }
 
     const size_t totalGroupSlots = groups.Size() + 1u;
@@ -255,13 +354,14 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
     root.effectiveParentIdx = 0u;
     root.childSortMode = domain.screenCanvasUI ? SortingMode2D::ScreenCanvasPaintOrder : domain.rootSortMode;
     root.unitChildAxis = rootUnitAxis;
+    root.childYSortRange = domain.rootYSortRange;
     root.enabled = true;
     (void)m_groups.TryPushBack(root);
     (void)m_visitState.TryPushBack(0u);
     (void)m_childCounts.TryPushBack(0u);
     (void)m_childWriteOffsets.TryPushBack(0u);
 
-    // Populate group slots 1..G and verify unique non-zero IDs and valid axes.
+    // Populate group slots 1..G and verify unique non-zero IDs and valid axes/ranges.
     for (size_t i = 0u; i < groups.Size(); ++i) {
         const SortingGroupNode2D& g = groups[i];
         if (g.groupId == 0u) {
@@ -275,13 +375,19 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
             }
         }
         SortAxis2D unitAxis{0.0f, 1.0f};
-        if (g.childSortMode == SortingMode2D::LocalAxisProjection) {
+        if (!domain.screenCanvasUI && g.childSortMode == SortingMode2D::LocalAxisProjection) {
             const Result<SortAxis2D> ax = NormalizeSortAxis2D(g.childAxis.x, g.childAxis.y);
             if (ax.IsErr()) {
                 return MakeSortError(ErrorCode::InvalidArgument, "invalid group child sort axis",
                                      static_cast<uint32_t>(i));
             }
             unitAxis = ax.Value();
+        } else if (!domain.screenCanvasUI && g.childSortMode == SortingMode2D::QuantizedYSort) {
+            const Result<void> validRange = ValidateYSortRange2D(g.childYSortRange);
+            if (validRange.IsErr()) {
+                return MakeSortError(ErrorCode::InvalidArgument, "invalid group child Y-sort range",
+                                     static_cast<uint32_t>(i));
+            }
         }
         ResolvedGroup rg{};
         rg.groupId = g.groupId;
@@ -289,6 +395,7 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
         rg.orderInLayer = g.orderInLayer;
         rg.childSortMode = domain.screenCanvasUI ? SortingMode2D::ScreenCanvasPaintOrder : g.childSortMode;
         rg.unitChildAxis = unitAxis;
+        rg.childYSortRange = g.childYSortRange;
         rg.anchorPos = g.anchorPos;
         rg.zDepth = g.zDepth;
         rg.sourceOrder = g.sourceOrder;
@@ -491,11 +598,24 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
             continue;
         }
         const ResolvedGroup& parent = *m_groups.TryGet(rg.effectiveParentIdx);
-        const Result<float> proj = ComputeSortProjectionForMode(
-            parent.childSortMode, parent.unitChildAxis, rg.anchorPos, rg.zDepth, true, domain.hasDepthAttachment,
-            static_cast<uint32_t>(slot));
-        if (proj.IsErr()) {
-            return proj.GetError();
+        float projVal = 0.0f;
+        uint32_t qKey = 0u;
+        if (parent.childSortMode == SortingMode2D::QuantizedYSort) {
+            const Result<uint32_t> qRes = ComputeQuantizedSortKey(
+                rg.anchorPos.y, parent.childYSortRange.minY, parent.childYSortRange.maxY,
+                parent.childYSortRange.quantizationBits, parent.childYSortRange.invertY);
+            if (qRes.IsErr()) {
+                return qRes.GetError();
+            }
+            qKey = qRes.Value();
+        } else {
+            const Result<float> proj = ComputeSortProjectionForMode(
+                parent.childSortMode, parent.unitChildAxis, rg.anchorPos, rg.zDepth, true, domain.hasDepthAttachment,
+                static_cast<uint32_t>(slot));
+            if (proj.IsErr()) {
+                return proj.GetError();
+            }
+            projVal = proj.Value();
         }
         uint32_t& dstPos = *m_childWriteOffsets.TryGet(rg.effectiveParentIdx);
         ChildRef ref{};
@@ -503,7 +623,8 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
         ref.targetIdx = static_cast<uint32_t>(slot);
         ref.sortingLayer = rg.sortingLayer;
         ref.orderInLayer = rg.orderInLayer;
-        ref.projection = proj.Value();
+        ref.projection = projVal;
+        ref.quantizedKey = qKey;
         ref.sourceOrder = rg.sourceOrder;
         ref.effectiveClipChainId = rg.effectiveClipChainId;
         *m_children.TryGet(dstPos++) = ref;
@@ -527,11 +648,24 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
             parentSlot = nextAnc;
         }
         const ResolvedGroup& parent = *m_groups.TryGet(parentSlot);
-        const Result<float> proj = ComputeSortProjectionForMode(
-            parent.childSortMode, parent.unitChildAxis, lf.anchorPos, lf.zDepth, lf.isOpaque,
-            domain.hasDepthAttachment, static_cast<uint32_t>(i));
-        if (proj.IsErr()) {
-            return proj.GetError();
+        float projVal = 0.0f;
+        uint32_t qKey = 0u;
+        if (parent.childSortMode == SortingMode2D::QuantizedYSort) {
+            const Result<uint32_t> qRes = ComputeQuantizedSortKey(
+                lf.anchorPos.y, parent.childYSortRange.minY, parent.childYSortRange.maxY,
+                parent.childYSortRange.quantizationBits, parent.childYSortRange.invertY);
+            if (qRes.IsErr()) {
+                return qRes.GetError();
+            }
+            qKey = qRes.Value();
+        } else {
+            const Result<float> proj = ComputeSortProjectionForMode(
+                parent.childSortMode, parent.unitChildAxis, lf.anchorPos, lf.zDepth, lf.isOpaque,
+                domain.hasDepthAttachment, static_cast<uint32_t>(i));
+            if (proj.IsErr()) {
+                return proj.GetError();
+            }
+            projVal = proj.Value();
         }
         uint32_t& dstPos = *m_childWriteOffsets.TryGet(parentSlot);
         ChildRef ref{};
@@ -539,7 +673,8 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
         ref.targetIdx = static_cast<uint32_t>(i);
         ref.sortingLayer = lf.sortingLayer;
         ref.orderInLayer = lf.orderInLayer;
-        ref.projection = proj.Value();
+        ref.projection = projVal;
+        ref.quantizedKey = qKey;
         ref.sourceOrder = lf.sourceOrder;
         ref.effectiveClipChainId = effectiveClip;
         *m_children.TryGet(dstPos++) = ref;
@@ -557,7 +692,7 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
         ChildRef* src = baseSrc;
         ChildRef* dst = baseDst;
         bool swapped = false;
-        const bool isUi = (rg.childSortMode == SortingMode2D::ScreenCanvasPaintOrder);
+        const SortingMode2D childMode = rg.childSortMode;
 
         for (size_t width = 1u; width < count;) {
             for (size_t left = 0u; left < count;) {
@@ -567,7 +702,7 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
                 size_t b = mid;
                 size_t out = left;
                 while (a < mid && b < right) {
-                    if (ChildBefore(src[b], src[a], isUi)) {
+                    if (ChildBefore(src[b], src[a], childMode)) {
                         dst[out++] = src[b++];
                     } else {
                         dst[out++] = src[a++];
@@ -639,6 +774,7 @@ Result<void> SortingDomain2D::BuildPlan(const SortingDomainDesc2D& domain, Span<
             entry.effectiveLayer = child.sortingLayer;
             entry.effectiveOrder = child.orderInLayer;
             entry.computedProjection = child.projection;
+            entry.quantizedSortKey = child.quantizedKey;
             entry.sourceOrder = lf.sourceOrder;
             entry.maskInteraction = lf.maskInteraction;
             const uint32_t entryPos = static_cast<uint32_t>(m_orderedEntries.Size());

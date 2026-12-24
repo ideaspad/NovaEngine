@@ -297,6 +297,7 @@ void Batcher2D::Reset() noexcept {
     m_mergedIndices32.Clear();
     m_breakRecords.Clear();
     m_stats = BatchStats{};
+    m_breakStats.Reset();
     m_lastOrderHash = 0u;
     m_uniqueSampledTextureCount = 0u;
 }
@@ -362,11 +363,73 @@ Result<void> Batcher2D::EnsureBatchCapacity(size_t extra) noexcept {
     return Result<void>::Success();
 }
 
+BatchBreakStats SummarizeBatchBreakStats(const BatchStats& stats) noexcept {
+    BatchBreakStats out{};
+    out.totalBatches = stats.batchCount;
+    out.breaksByPipeline = stats.BreakCount(BatchBreakReason::Pipeline);
+    out.breaksByTexture = stats.BreakCount(BatchBreakReason::Texture) +
+                          stats.BreakCount(BatchBreakReason::TextureSlotsFull) +
+                          stats.BreakCount(BatchBreakReason::Sampler);
+    out.breaksByBlend = stats.BreakCount(BatchBreakReason::Blend);
+    out.breaksByScissorClip = stats.BreakCount(BatchBreakReason::Clip) +
+                              stats.BreakCount(BatchBreakReason::StencilOrMask);
+    out.breaksByMaterialParams = stats.BreakCount(BatchBreakReason::Material) +
+                                 stats.BreakCount(BatchBreakReason::ParamPage);
+    out.breaksByCapacity = stats.BreakCount(BatchBreakReason::IndexCapacity) +
+                           stats.BreakCount(BatchBreakReason::UploadChunk);
+    out.breaksByOther = stats.BreakCount(BatchBreakReason::CanvasOrViewport) +
+                        stats.BreakCount(BatchBreakReason::GroupBoundary) +
+                        stats.BreakCount(BatchBreakReason::VertexLayout) +
+                        stats.BreakCount(BatchBreakReason::BirthStream) +
+                        stats.BreakCount(BatchBreakReason::CompositeSlot) +
+                        stats.BreakCount(BatchBreakReason::SegmentBoundary);
+    out.mergedDrawCalls =
+        stats.submittedItems >= stats.batchCount ? (stats.submittedItems - stats.batchCount) : 0u;
+    return out;
+}
+
 void Batcher2D::RecordBreak(uint32_t batchIndex, uint32_t sortedItemIndex, BatchBreakReason primary, uint32_t diffMask,
                             uint32_t maxRecords, const DrawItem2D& item) noexcept {
     const size_t reasonIdx = static_cast<size_t>(primary);
     if (reasonIdx < m_stats.breakHistogram.Size()) {
         m_stats.breakHistogram[reasonIdx] += 1u;
+    }
+    switch (primary) {
+        case BatchBreakReason::None:
+        case BatchBreakReason::FirstBatch:
+        case BatchBreakReason::Count:
+            break;
+        case BatchBreakReason::Pipeline:
+            m_breakStats.breaksByPipeline += 1u;
+            break;
+        case BatchBreakReason::Texture:
+        case BatchBreakReason::TextureSlotsFull:
+        case BatchBreakReason::Sampler:
+            m_breakStats.breaksByTexture += 1u;
+            break;
+        case BatchBreakReason::Blend:
+            m_breakStats.breaksByBlend += 1u;
+            break;
+        case BatchBreakReason::Clip:
+        case BatchBreakReason::StencilOrMask:
+            m_breakStats.breaksByScissorClip += 1u;
+            break;
+        case BatchBreakReason::Material:
+        case BatchBreakReason::ParamPage:
+            m_breakStats.breaksByMaterialParams += 1u;
+            break;
+        case BatchBreakReason::IndexCapacity:
+        case BatchBreakReason::UploadChunk:
+            m_breakStats.breaksByCapacity += 1u;
+            break;
+        case BatchBreakReason::CanvasOrViewport:
+        case BatchBreakReason::GroupBoundary:
+        case BatchBreakReason::VertexLayout:
+        case BatchBreakReason::BirthStream:
+        case BatchBreakReason::CompositeSlot:
+        case BatchBreakReason::SegmentBoundary:
+            m_breakStats.breaksByOther += 1u;
+            break;
     }
     if (m_breakRecords.Size() < maxRecords) {
         if (m_breakRecords.Size() == m_breakRecords.Capacity()) {
@@ -903,6 +966,8 @@ Result<void> Batcher2D::CompileCore(const Graphics2D& graphics, const OrderedDra
             (void)m_batches.TryPushBack(nb);
             RecordBreak(newBatchIndex, static_cast<uint32_t>(sIdx), primaryReason, diffMask,
                         config.maxDiagnosticBreakRecords, item);
+        } else {
+            m_breakStats.mergedDrawCalls += 1u;
         }
 
         DrawBatch2D& active = *m_batches.TryGet(m_batches.Size() - 1u);
@@ -987,6 +1052,7 @@ Result<void> Batcher2D::CompileCore(const Graphics2D& graphics, const OrderedDra
 
     m_stats.batchCount = static_cast<uint32_t>(m_batches.Size());
     m_stats.drawCalls = m_stats.batchCount;
+    m_breakStats.totalBatches = m_stats.batchCount;
     m_stats.uploadChunkCount = m_batches.IsEmpty() ? 0u : (currentChunkIndex + 1u);
     m_stats.inlineParamUploadBytes = static_cast<uint64_t>(m_uploadInlineParams.Size()) * sizeof(uint32_t);
     uint64_t totalUploadBytes = 0u;

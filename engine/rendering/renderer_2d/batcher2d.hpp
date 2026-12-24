@@ -168,6 +168,31 @@ struct BatchSubmitResult {
     uint32_t indexedDrawsEncoded = 0;
 };
 
+// Structured per-frame draw-call batch-break telemetry (C10).
+// Summarizes exact split causes recorded during Batcher2D::Compile / CompileOrdered
+// with zero per-frame heap allocations.
+struct BatchBreakStats {
+    uint32_t totalBatches = 0u;
+    uint32_t breaksByPipeline = 0u;
+    uint32_t breaksByTexture = 0u;
+    uint32_t breaksByBlend = 0u;
+    uint32_t breaksByScissorClip = 0u;
+    uint32_t breaksByMaterialParams = 0u;
+    uint32_t breaksByCapacity = 0u;
+    uint32_t breaksByOther = 0u;
+    uint32_t mergedDrawCalls = 0u;
+
+    [[nodiscard]] constexpr uint32_t TotalBreaks() const noexcept {
+        return breaksByPipeline + breaksByTexture + breaksByBlend + breaksByScissorClip +
+               breaksByMaterialParams + breaksByCapacity + breaksByOther;
+    }
+
+    void Reset() noexcept { *this = BatchBreakStats{}; }
+};
+
+// Pure projection helper deriving BatchBreakStats from a compiled BatchStats histogram.
+[[nodiscard]] BatchBreakStats SummarizeBatchBreakStats(const BatchStats& stats) noexcept;
+
 // Strict painter-order 2D batcher with index-only stable merge sort, multi-texture
 // slot assignment, mesh base-vertex relocation, bounded UploadRing chunking, and
 // per-break diagnostics (BATCH-01..07, BATCH-09).
@@ -242,6 +267,7 @@ public:
     [[nodiscard]] Span<const uint32_t> MergedIndices32() const noexcept { return m_mergedIndices32.AsSpan(); }
     [[nodiscard]] Span<const BatchBreakRecord> BreakRecords() const noexcept { return m_breakRecords.AsSpan(); }
     [[nodiscard]] const BatchStats& Stats() const noexcept { return m_stats; }
+    [[nodiscard]] const BatchBreakStats& BreakStats() const noexcept { return m_breakStats; }
     [[nodiscard]] uint64_t LastOrderHash() const noexcept { return m_lastOrderHash; }
 
 private:
@@ -302,6 +328,7 @@ private:
     rhi::CommandBuffer m_commandBuffer;
 
     BatchStats m_stats{};
+    BatchBreakStats m_breakStats{};
     uint64_t m_lastOrderHash = 0;
     uint32_t m_uniqueSampledTextureCount = 0;
 };

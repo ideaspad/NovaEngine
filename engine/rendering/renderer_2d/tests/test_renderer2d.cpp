@@ -1773,6 +1773,459 @@ void TestBatch09FourTierBenchmarkAndTailSample(TestContext& ctx) {
 #include "g09_cases.inl"
 #include "graph_cases.inl"
 
+[[nodiscard]] float FloatFromBits(uint32_t bits) noexcept {
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+// ---- SORT-01: Deterministic quantized Y-sort keys & SortingGroup2D tie-break ----
+void TestSort01QuantizedYSortAndTieBreaking(TestContext& ctx) {
+    TestAllocator alloc;
+    {
+        constexpr uint32_t kMax24 = (uint32_t{1u} << kDefaultYSortQuantizationBits) - 1u;
+        const float qNaN = FloatFromBits(0x7FC00000u);
+        const float posInf = FloatFromBits(0x7F800000u);
+        const float negInf = FloatFromBits(0xFF800000u);
+        const float negZero = FloatFromBits(0x80000000u);
+
+        // 1. Fail-closed validation: NaN / Inf / minY >= maxY / invalid quantizationBits.
+        NOVA_CHECK(ctx, ComputeYSortKey(qNaN, -100.0f, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(posInf, -100.0f, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(negInf, -100.0f, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, qNaN, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, -100.0f, qNaN, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, negInf, 100.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, -100.0f, posInf, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, 10.0f, 10.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, negZero, 0.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, 50.0f, -50.0f, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeYSortKey(0.0f, 50.0f, -50.0f, true).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeQuantizedSortKey(0.0f, -10.0f, 10.0f, 0u, false).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(ctx, ComputeQuantizedSortKey(0.0f, -10.0f, 10.0f, 33u, false).Code() == ErrorCode::InvalidArgument);
+
+        // 2. Boundary clamping, -0.0f/+0.0f invariance, monotonicity, and exact inversion symmetry.
+        const float samples[] = {-1200.0f, -500.0f, -499.5f, -125.25f, -1.0f, negZero,
+                                 0.0f,     1.0f,    125.25f, 499.5f,   500.0f, 9999.0f};
+        constexpr size_t kSampleCount = sizeof(samples) / sizeof(samples[0]);
+        uint32_t prevNorm = 0u;
+        uint32_t prevInv = kMax24;
+        for (size_t i = 0u; i < kSampleCount; ++i) {
+            const auto rNorm = ComputeYSortKey(samples[i], -500.0f, 500.0f, false);
+            const auto rInv = ComputeYSortKey(samples[i], -500.0f, 500.0f, true);
+            NOVA_CHECK(ctx, rNorm.IsOk() && rInv.IsOk());
+            if (rNorm.IsOk() && rInv.IsOk()) {
+                NOVA_CHECK(ctx, rNorm.Value() <= kMax24 && rInv.Value() <= kMax24);
+                NOVA_CHECK(ctx, rNorm.Value() + rInv.Value() == kMax24); // Exact inversion involution!
+                if (i > 0u) {
+                    NOVA_CHECK(ctx, prevNorm <= rNorm.Value());
+                    NOVA_CHECK(ctx, prevInv >= rInv.Value());
+                }
+                prevNorm = rNorm.Value();
+                prevInv = rInv.Value();
+            }
+        }
+        NOVA_CHECK(ctx, ComputeYSortKey(-1200.0f, -500.0f, 500.0f, false).Value() == 0u);
+        NOVA_CHECK(ctx, ComputeYSortKey(-500.0f, -500.0f, 500.0f, false).Value() == 0u);
+        NOVA_CHECK(ctx, ComputeYSortKey(500.0f, -500.0f, 500.0f, false).Value() == kMax24);
+        NOVA_CHECK(ctx, ComputeYSortKey(9999.0f, -500.0f, 500.0f, false).Value() == kMax24);
+        NOVA_CHECK(ctx, ComputeYSortKey(-500.0f, -500.0f, 500.0f, true).Value() == kMax24);
+        NOVA_CHECK(ctx, ComputeYSortKey(500.0f, -500.0f, 500.0f, true).Value() == 0u);
+        NOVA_CHECK(ctx, ComputeYSortKey(negZero, -500.0f, 500.0f, false).Value() ==
+                            ComputeYSortKey(0.0f, -500.0f, 500.0f, false).Value());
+        NOVA_CHECK(ctx, ComputeYSortKey(-10.0f, -500.0f, 500.0f, false).Value() <
+                            ComputeYSortKey(10.0f, -500.0f, 500.0f, false).Value());
+        NOVA_CHECK(ctx, ComputeYSortKey(-10.0f, -500.0f, 500.0f, true).Value() >
+                            ComputeYSortKey(10.0f, -500.0f, 500.0f, true).Value());
+
+        // 3. Configurable quantization bit widths (1, 8, 16, 24, 32 bits).
+        const uint32_t bitWidths[5] = {1u, 8u, 16u, 24u, 32u};
+        for (uint32_t bits : bitWidths) {
+            const uint32_t maxK = (bits == 32u) ? UINT32_MAX : ((uint32_t{1u} << bits) - 1u);
+            const auto lo = ComputeQuantizedSortKey(-100.0f, -100.0f, 100.0f, bits, false);
+            const auto hi = ComputeQuantizedSortKey(100.0f, -100.0f, 100.0f, bits, false);
+            const auto mid = ComputeQuantizedSortKey(0.0f, -100.0f, 100.0f, bits, false);
+            const auto midInv = ComputeQuantizedSortKey(0.0f, -100.0f, 100.0f, bits, true);
+            NOVA_CHECK(ctx, lo.IsOk() && lo.Value() == 0u);
+            NOVA_CHECK(ctx, hi.IsOk() && hi.Value() == maxK);
+            NOVA_CHECK(ctx, mid.IsOk() && midInv.IsOk() && (mid.Value() + midInv.Value() == maxK));
+        }
+
+        // 4. ComposedSortKey2D signed int16 layer/order roundtrip & deterministic tie-breaking.
+        const int16_t layers[5] = {static_cast<int16_t>(-32768), static_cast<int16_t>(-1), 0, 1, 32767};
+        for (int i = 0; i < 5; ++i) {
+            const ComposedSortKey2D k = ComposeSortingGroupKey(layers[i], layers[4 - i], 0x123456u, 77u, 3u, 9u);
+            NOVA_CHECK(ctx, k.SortingLayer() == layers[i]);
+            NOVA_CHECK(ctx, k.OrderInLayer() == layers[4 - i]);
+            NOVA_CHECK(ctx, k.QuantizedKey() == 0x123456u);
+            NOVA_CHECK(ctx, k.tieBreaker == (SourceOrderKey2D{77u, 3u, 9u}));
+            if (i > 0) {
+                const ComposedSortKey2D prev =
+                    ComposeSortingGroupKey(layers[i - 1], 32767, UINT32_MAX, UINT64_MAX, UINT32_MAX, UINT32_MAX);
+                NOVA_CHECK(ctx, prev < k);
+            }
+        }
+
+        // Equal layer/order/worldY -> tie-broken strictly by SourceOrderKey2D (creation, local, part).
+        const auto kEqualA = ComposeYSortKey(2, -5, 42.25f, -100.0f, 100.0f, false, SourceOrderKey2D{10u, 0u, 0u});
+        const auto kEqualB = ComposeYSortKey(2, -5, 42.25f, -100.0f, 100.0f, false, SourceOrderKey2D{10u, 1u, 0u});
+        const auto kEqualC = ComposeYSortKey(2, -5, 42.25f, -100.0f, 100.0f, false, SourceOrderKey2D{10u, 1u, 2u});
+        const auto kEqualD = ComposeYSortKey(2, -5, 42.25f, -100.0f, 100.0f, false, SourceOrderKey2D{11u, 0u, 0u});
+        NOVA_CHECK(ctx, kEqualA.IsOk() && kEqualB.IsOk() && kEqualC.IsOk() && kEqualD.IsOk());
+        NOVA_CHECK(ctx, kEqualA.Value().primaryKey == kEqualB.Value().primaryKey &&
+                            kEqualB.Value().primaryKey == kEqualC.Value().primaryKey &&
+                            kEqualC.Value().primaryKey == kEqualD.Value().primaryKey);
+        NOVA_CHECK(ctx, kEqualA.Value() < kEqualB.Value() && kEqualB.Value() < kEqualC.Value() &&
+                            kEqualC.Value() < kEqualD.Value());
+
+        // Direct group & leaf composition helpers reject NaN fail-closed.
+        SortingGroupNode2D badGrp{};
+        badGrp.anchorPos = Vec2(0.0f, qNaN);
+        NOVA_CHECK(ctx, ComposeSortingGroupYSortKey(badGrp, -100.0f, 100.0f, false).Code() ==
+                            ErrorCode::InvalidArgument);
+        SortingLeafItem2D badLeaf{};
+        badLeaf.anchorPos = Vec2(0.0f, posInf);
+        NOVA_CHECK(ctx, ComposeSortingLeafYSortKey(badLeaf, -100.0f, 100.0f, false).Code() ==
+                            ErrorCode::InvalidArgument);
+
+        // 5. End-to-end SortingDomain2D::BuildPlan (QuantizedYSort) + permutation invariance + Batcher2D::CompileOrdered.
+        SortingDomain2D domain;
+        NOVA_CHECK(ctx, domain.Initialize(alloc.Context(), 16u, 32u).IsOk());
+
+        // Invalid domain range rejected fail-closed.
+        SortingDomainDesc2D badDesc{};
+        badDesc.rootSortMode = SortingMode2D::QuantizedYSort;
+        badDesc.rootYSortRange = YSortRange2D{100.0f, 100.0f, 24u, false};
+        NOVA_CHECK(ctx, domain.BuildPlan(badDesc, {}, {}).Code() == ErrorCode::InvalidArgument);
+
+        // Build 5 leaves in a QuantizedYSort group:
+        //   item 0: layer 0, order 0, y=50.0,  creation=1
+        //   item 1: layer 0, order 0, y=50.0,  creation=2  (same Y as 0 -> tie-break by creationOrder!)
+        //   item 2: layer 0, order 0, y=-20.0, creation=3  (smaller Y)
+        //   item 3: layer 0, order 0, y=120.0, creation=4  (larger Y)
+        //   item 4: layer -1, order 10, y=999.0, creation=5 (lower sortingLayer always comes first!)
+        SortingGroupNode2D grp{};
+        grp.groupId = 1u;
+        grp.parentGroupId = 0u;
+        grp.childSortMode = SortingMode2D::QuantizedYSort;
+        grp.childYSortRange = YSortRange2D{-100.0f, 200.0f, 16u, false};
+        grp.sourceOrder = SourceOrderKey2D{100u, 0u, 0u};
+
+        SortingLeafItem2D baseLeaves[5];
+        const int16_t leafLayers[5] = {0, 0, 0, 0, -1};
+        const int16_t leafOrders[5] = {0, 0, 0, 0, 10};
+        const float leafYs[5] = {50.0f, 50.0f, -20.0f, 120.0f, 999.0f};
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            baseLeaves[i].itemIndex = i;
+            baseLeaves[i].parentGroupId = 1u;
+            baseLeaves[i].sortingLayer = leafLayers[i];
+            baseLeaves[i].orderInLayer = leafOrders[i];
+            baseLeaves[i].anchorPos = Vec2(0.0f, leafYs[i]);
+            baseLeaves[i].sourceOrder = SourceOrderKey2D{static_cast<uint64_t>(i + 1u), 0u, 0u};
+        }
+
+        // Submit in scrambled order -> non-inverted expected order: [4 (layer -1), 2 (y=-20), 0 (y=50,c=1), 1 (y=50,c=2), 3 (y=120)].
+        SortingDomainDesc2D desc{};
+        desc.rootSortMode = SortingMode2D::NormalPainterOrder;
+        const uint32_t expectedNorm[5] = {4u, 2u, 0u, 1u, 3u};
+        const size_t permA[5] = {3u, 1u, 4u, 0u, 2u};
+        const size_t permB[5] = {1u, 0u, 2u, 4u, 3u};
+        uint64_t hashA = 0u;
+        for (int p = 0; p < 2; ++p) {
+            SortingLeafItem2D permuted[5];
+            for (size_t i = 0u; i < 5u; ++i) {
+                permuted[i] = baseLeaves[p == 0 ? permA[i] : permB[i]];
+            }
+            NOVA_CHECK(ctx, domain.BuildPlan(desc, {&grp, 1u}, {permuted, 5u}).IsOk());
+            NOVA_CHECK(ctx, domain.Entries().Size() == 5u);
+            for (size_t i = 0u; i < 5u; ++i) {
+                NOVA_CHECK(ctx, domain.Entries()[i].itemIndex == expectedNorm[i]);
+            }
+            // Equal-Y items 0 & 1 share identical quantizedSortKey while strictly preserving creationOrder 1 < 2.
+            NOVA_CHECK(ctx, domain.Entries()[2].quantizedSortKey == domain.Entries()[3].quantizedSortKey);
+            NOVA_CHECK(ctx, domain.Entries()[1].quantizedSortKey < domain.Entries()[2].quantizedSortKey);
+            NOVA_CHECK(ctx, domain.Entries()[3].quantizedSortKey < domain.Entries()[4].quantizedSortKey);
+            if (p == 0) {
+                hashA = domain.OrderHash();
+            } else {
+                NOVA_CHECK(ctx, domain.OrderHash() == hashA);
+            }
+        }
+
+        // Inverted Y-sort: larger Y first, while layer -1 STILL first and equal-Y tie-break STILL 0 before 1!
+        grp.childYSortRange.invertY = true;
+        const uint32_t expectedInv[5] = {4u, 3u, 0u, 1u, 2u};
+        SortingLeafItem2D scrambledInv[5] = {baseLeaves[1], baseLeaves[2], baseLeaves[0], baseLeaves[4], baseLeaves[3]};
+        NOVA_CHECK(ctx, domain.BuildPlan(desc, {&grp, 1u}, {scrambledInv, 5u}).IsOk());
+        NOVA_CHECK(ctx, domain.Entries().Size() == 5u);
+        for (size_t i = 0u; i < 5u; ++i) {
+            NOVA_CHECK(ctx, domain.Entries()[i].itemIndex == expectedInv[i]);
+        }
+
+        // Leaf with NaN anchorPos.y in QuantizedYSort group is rejected fail-closed.
+        scrambledInv[2].anchorPos.y = qNaN;
+        NOVA_CHECK(ctx, domain.BuildPlan(desc, {&grp, 1u}, {scrambledInv, 5u}).Code() == ErrorCode::InvalidArgument);
+
+        // CompileOrdered consumes the valid QuantizedYSort plan cleanly into 1 merged batch.
+        scrambledInv[2].anchorPos.y = baseLeaves[0].anchorPos.y;
+        NOVA_CHECK(ctx, domain.BuildPlan(desc, {&grp, 1u}, {scrambledInv, 5u}).IsOk());
+
+        Graphics2D g;
+        Batcher2D batcher;
+        NOVA_CHECK(ctx, g.Initialize(alloc.Context(), 16u, 32u, 32u).IsOk());
+        NOVA_CHECK(ctx, batcher.Initialize(alloc.Context(), 16u, 32u, 32u).IsOk());
+        const rhi::RenderPipelineHandle pipe = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 1u, 1u);
+        const rhi::TextureHandle tex = rhi::MakeHandle<rhi::TextureTag>(1u, 1u, 1u);
+        g.SetDefaultPipelines(pipe, pipe);
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            DrawItem2D item{};
+            item.batchKey.pipeline = pipe;
+            item.batchKey.canvasId = 1u;
+            item.batchKey.viewportId = 1u;
+            item.batchKey.sortingGroupId = 1u;
+            item.sortingLayer = leafLayers[i];
+            item.zIndex = leafOrders[i];
+            item.sourceTexture = tex;
+            item.stableOrder = static_cast<uint64_t>(i + 1u);
+            Instance2D inst{};
+            inst.x = static_cast<float>(i);
+            inst.y = leafYs[i];
+            NOVA_CHECK(ctx, g.AppendRawItem(item, inst).IsOk());
+        }
+        NOVA_CHECK(ctx, batcher.CompileOrdered(g, domain.View(), BatcherConfig{}).IsOk());
+        NOVA_CHECK(ctx, batcher.UploadInstances().Size() == 5u);
+        for (size_t i = 0u; i < 5u; ++i) {
+            NOVA_CHECK(ctx, batcher.UploadInstances()[i].x == static_cast<float>(expectedInv[i]));
+        }
+        // Layer -1 (item 4) vs layer 0 (items 3, 0, 1, 2) -> 2 batches (1 GroupBoundary break, 3 merged draw calls).
+        const BatchBreakStats& bs = batcher.BreakStats();
+        NOVA_CHECK(ctx, bs.totalBatches == 2u && bs.breaksByOther == 1u && bs.mergedDrawCalls == 3u &&
+                            bs.TotalBreaks() == 1u);
+    }
+    NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u);
+}
+
+// ---- BATCH-10: Structured BatchBreakStats attribution for every break reason ----
+void TestBatch10StructuredBreakStatsTelemetry(TestContext& ctx) {
+    TestAllocator alloc;
+    TestAllocator batcherAlloc;
+    {
+        auto verifyInvariants = [&ctx](const Batcher2D& batcher) {
+            const BatchBreakStats& bs = batcher.BreakStats();
+            const BatchBreakStats projected = SummarizeBatchBreakStats(batcher.Stats());
+            NOVA_CHECK(ctx, bs.totalBatches == batcher.Batches().Size());
+            NOVA_CHECK(ctx, bs.totalBatches == projected.totalBatches);
+            NOVA_CHECK(ctx, bs.breaksByPipeline == projected.breaksByPipeline);
+            NOVA_CHECK(ctx, bs.breaksByTexture == projected.breaksByTexture);
+            NOVA_CHECK(ctx, bs.breaksByBlend == projected.breaksByBlend);
+            NOVA_CHECK(ctx, bs.breaksByScissorClip == projected.breaksByScissorClip);
+            NOVA_CHECK(ctx, bs.breaksByMaterialParams == projected.breaksByMaterialParams);
+            NOVA_CHECK(ctx, bs.breaksByCapacity == projected.breaksByCapacity);
+            NOVA_CHECK(ctx, bs.breaksByOther == projected.breaksByOther);
+            NOVA_CHECK(ctx, bs.mergedDrawCalls == projected.mergedDrawCalls);
+            const uint32_t expectedBreaks = bs.totalBatches > 0u ? (bs.totalBatches - 1u) : 0u;
+            NOVA_CHECK(ctx, bs.TotalBreaks() == expectedBreaks);
+            NOVA_CHECK(ctx, bs.totalBatches + bs.mergedDrawCalls == batcher.Stats().submittedItems);
+        };
+
+        Graphics2D g;
+        Batcher2D batcher;
+        NOVA_CHECK(ctx, g.Initialize(alloc.Context(), 64u, 128u, 256u).IsOk());
+        NOVA_CHECK(ctx, batcher.Initialize(batcherAlloc.Context(), 64u, 128u, 256u).IsOk());
+
+        const rhi::RenderPipelineHandle p1 = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 1u, 1u);
+        const rhi::RenderPipelineHandle p2 = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 2u, 1u);
+        const rhi::RenderPipelineHandle pMesh = rhi::MakeHandle<rhi::RenderPipelineTag>(1u, 3u, 1u);
+        const rhi::TextureHandle texA = rhi::MakeHandle<rhi::TextureTag>(1u, 10u, 1u);
+        const rhi::TextureHandle texB = rhi::MakeHandle<rhi::TextureTag>(1u, 11u, 1u);
+        const rhi::TextureHandle texC = rhi::MakeHandle<rhi::TextureTag>(1u, 12u, 1u);
+        const rhi::SamplerHandle samp1 = rhi::MakeHandle<rhi::SamplerTag>(1u, 1u, 1u);
+        const rhi::SamplerHandle samp2 = rhi::MakeHandle<rhi::SamplerTag>(1u, 2u, 1u);
+        g.SetDefaultPipelines(p1, pMesh);
+        g.SetDefaultSampler(samp1);
+
+        // 1. Empty frame -> all zeros.
+        NOVA_CHECK(ctx, batcher.Compile(g, BatcherConfig{}).IsOk());
+        verifyInvariants(batcher);
+        NOVA_CHECK(ctx, batcher.BreakStats().totalBatches == 0u && batcher.BreakStats().TotalBreaks() == 0u &&
+                            batcher.BreakStats().mergedDrawCalls == 0u);
+
+        // 2. Pure merge frame -> 6 items -> 1 batch, 0 breaks, 5 merged draw calls.
+        for (int i = 0; i < 6; ++i) {
+            NOVA_CHECK(ctx, g.DrawImage(texA, Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)),
+                                        Rect2(Vec2(static_cast<float>(i * 16), 0.0f), Vec2(16.0f, 16.0f)), 0.0f, 0.0f,
+                                        0xFFFFFFFFu)
+                                .IsOk());
+        }
+        NOVA_CHECK(ctx, batcher.Compile(g, BatcherConfig{}).IsOk());
+        verifyInvariants(batcher);
+        NOVA_CHECK(ctx, batcher.BreakStats().totalBatches == 1u && batcher.BreakStats().TotalBreaks() == 0u &&
+                            batcher.BreakStats().mergedDrawCalls == 5u);
+
+        // 3. Combined state-break attribution covering Pipeline, Texture (slots full + sampler),
+        //    Blend, ScissorClip (clip + mask), and MaterialParams (materialBindingId + paramPageId).
+        MaterialParamPagePool2D paramPool;
+        NOVA_CHECK(ctx, paramPool.Initialize(alloc.Context(), 4u).IsOk());
+        MaterialParamPageDesc2D pageDesc{};
+        pageDesc.deviceEpoch = 1u;
+        pageDesc.widthTexels = 2u;
+        pageDesc.heightRows = 8u;
+        pageDesc.texture = texA;
+        const auto page1 = paramPool.CreatePage(pageDesc);
+        const auto page2 = paramPool.CreatePage(pageDesc);
+        NOVA_CHECK(ctx, page1.IsOk() && page2.IsOk());
+        NOVA_CHECK(ctx, paramPool.BeginCandidateFrame(1u, 0u).IsOk());
+        const uint8_t rowData[32] = {};
+        const auto row1 = paramPool.ReserveRowOnPage(page1.Value(), {rowData, 32u});
+        const auto row2 = paramPool.ReserveRowOnPage(page2.Value(), {rowData, 32u});
+        NOVA_CHECK(ctx, row1.IsOk() && row2.IsOk());
+        NOVA_CHECK(ctx, paramPool.CommitCandidateFrame().IsOk());
+
+        g.BeginFrame();
+        uint64_t seq = 1u;
+        auto pushQuad = [&](const DrawItem2D& tpl) {
+            DrawItem2D item = tpl;
+            item.stableOrder = seq++;
+            item.entityStableId = item.stableOrder;
+            Instance2D inst{};
+            inst.x = static_cast<float>(item.stableOrder);
+            inst.sx = 8.0f;
+            inst.sy = 8.0f;
+            NOVA_CHECK(ctx, g.AppendRawItem(item, inst).IsOk());
+        };
+
+        DrawItem2D cur{};
+        cur.batchKey.pipeline = p1;
+        cur.batchKey.sampler = samp1;
+        cur.batchKey.blendMode = static_cast<uint8_t>(BlendMode2D::Alpha);
+        cur.batchKey.materialBindingId = 1u;
+        cur.batchKey.canvasId = 1u;
+        cur.batchKey.viewportId = 1u;
+        cur.sourceTexture = texA;
+
+        // Batch 0: 3 merged quads (texA, texA, texB within K=2) -> 2 merged draw calls.
+        pushQuad(cur);
+        pushQuad(cur);
+        cur.sourceTexture = texB;
+        pushQuad(cur);
+
+        // Break -> TextureSlotsFull (texC exceeds K=2): breaksByTexture = 1.
+        cur.sourceTexture = texC;
+        pushQuad(cur);
+
+        // Break -> Sampler (samp2): breaksByTexture = 2.
+        cur.batchKey.sampler = samp2;
+        pushQuad(cur);
+
+        // Break -> Pipeline (p2) + 1 merged quad: breaksByPipeline = 1, merged += 1.
+        cur.batchKey.pipeline = p2;
+        pushQuad(cur);
+        pushQuad(cur);
+
+        // Break -> Blend (Additive): breaksByBlend = 1.
+        cur.batchKey.blendMode = static_cast<uint8_t>(BlendMode2D::Additive);
+        pushQuad(cur);
+
+        // Break -> ScissorClip (Clip): breaksByScissorClip = 1.
+        NOVA_CHECK(ctx, g.PushClipRect(rhi::Rect2D{0, 0, 128, 128}).IsOk());
+        cur.batchKey.clipStateId = g.CurrentClipStateId();
+        NOVA_CHECK(ctx, g.PopClipRect().IsOk());
+        pushQuad(cur);
+
+        // Break -> ScissorClip (StencilOrMask): breaksByScissorClip = 2.
+        cur.batchKey.maskStateId = 7u;
+        pushQuad(cur);
+
+        // Break -> MaterialParams (Material): breaksByMaterialParams = 1.
+        cur.batchKey.materialBindingId = 42u;
+        pushQuad(cur);
+
+        // Break -> MaterialParams (ParamPage 1 -> ParamPage 2): breaksByMaterialParams = 3 (0->page1, page1->page2).
+        cur.usesParamPage = true;
+        cur.paramPageEpoch = 1u;
+        cur.batchKey.paramPageId = row1.Value().pageId;
+        cur.batchKey.paramPageGeneration = row1.Value().pageGeneration;
+        cur.paramRowIndex = row1.Value().rowIndex;
+        pushQuad(cur);
+
+        cur.batchKey.paramPageId = row2.Value().pageId;
+        cur.batchKey.paramPageGeneration = row2.Value().pageGeneration;
+        cur.paramRowIndex = row2.Value().rowIndex;
+        pushQuad(cur);
+
+        BatcherConfig stateCfg{};
+        stateCfg.maxTextureSlots = 2u;
+        stateCfg.paramPages = &paramPool;
+        stateCfg.expectedDeviceEpoch = 1u;
+        NOVA_CHECK(ctx, batcher.Compile(g, stateCfg).IsOk());
+        verifyInvariants(batcher);
+        {
+            const BatchBreakStats& bs = batcher.BreakStats();
+            NOVA_CHECK(ctx, bs.totalBatches == 10u);
+            NOVA_CHECK(ctx, bs.breaksByPipeline == 1u);
+            NOVA_CHECK(ctx, bs.breaksByTexture == 2u);
+            NOVA_CHECK(ctx, bs.breaksByBlend == 1u);
+            NOVA_CHECK(ctx, bs.breaksByScissorClip == 2u);
+            NOVA_CHECK(ctx, bs.breaksByMaterialParams == 3u);
+            NOVA_CHECK(ctx, bs.breaksByCapacity == 0u);
+            NOVA_CHECK(ctx, bs.breaksByOther == 0u);
+            NOVA_CHECK(ctx, bs.mergedDrawCalls == 3u);
+        }
+
+        // Steady-state re-compile MUST perform zero allocations and produce identical BreakStats.
+        const uint64_t allocBefore = batcherAlloc.Attempts();
+        NOVA_CHECK(ctx, batcher.Compile(g, stateCfg).IsOk());
+        NOVA_CHECK(ctx, batcherAlloc.Attempts() == allocBefore);
+        NOVA_CHECK(ctx, batcher.BreakStats().totalBatches == 10u && batcher.BreakStats().mergedDrawCalls == 3u);
+
+        // 4. Capacity break attribution: UploadChunk (instanced) & IndexCapacity + mesh Texture.
+        g.BeginFrame();
+        for (int i = 0; i < 5; ++i) {
+            NOVA_CHECK(ctx, g.DrawImage(texA, Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)),
+                                        Rect2(Vec2(static_cast<float>(i * 10), 0.0f), Vec2(10.0f, 10.0f)), 0.0f, 0.0f,
+                                        0xFFFFFFFFu)
+                                .IsOk());
+        }
+        BatcherConfig chunkCfg{};
+        chunkCfg.uploadChunkBytes = static_cast<uint32_t>(2u * sizeof(Instance2D)); // 2 + 2 + 1 -> 3 chunks, 2 cap breaks
+        NOVA_CHECK(ctx, batcher.Compile(g, chunkCfg).IsOk());
+        verifyInvariants(batcher);
+        NOVA_CHECK(ctx, batcher.BreakStats().totalBatches == 3u && batcher.BreakStats().breaksByCapacity == 2u &&
+                            batcher.BreakStats().mergedDrawCalls == 2u);
+
+        // Mesh IndexCapacity + Mesh Texture break attribution.
+        g.BeginFrame();
+        const Vertex2D triVerts[3] = {{0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f},
+                                      {10.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f},
+                                      {5.0f, 10.0f, 0xFFFFFFFFu, 0.5f, 1.0f}};
+        const uint16_t triIdx[3] = {0u, 1u, 2u};
+        Mesh2DData mesh{};
+        mesh.vertices = Span<const Vertex2D>(triVerts, 3u);
+        mesh.indices16 = Span<const uint16_t>(triIdx, 3u);
+        mesh.indexFormat = rhi::IndexFormat::Uint16;
+        mesh.pipeline = pMesh;
+        mesh.texture = texA;
+        NOVA_CHECK(ctx, g.DrawMesh(mesh).IsOk());
+        NOVA_CHECK(ctx, g.DrawMesh(mesh).IsOk()); // Merges with mesh 0 (6 verts)
+        NOVA_CHECK(ctx, g.DrawMesh(mesh).IsOk()); // Breaks by IndexCapacity (maxMeshVerticesPerBatch = 6)
+        mesh.texture = texB;
+        NOVA_CHECK(ctx, g.DrawMesh(mesh).IsOk()); // Breaks by Texture
+        BatcherConfig meshCapCfg{};
+        meshCapCfg.maxMeshVerticesPerBatch = 6u;
+        NOVA_CHECK(ctx, batcher.Compile(g, meshCapCfg).IsOk());
+        verifyInvariants(batcher);
+        NOVA_CHECK(ctx, batcher.BreakStats().totalBatches == 3u && batcher.BreakStats().breaksByCapacity == 1u &&
+                            batcher.BreakStats().breaksByTexture == 1u && batcher.BreakStats().mergedDrawCalls == 1u);
+
+        // 5. Reset clears BreakStats cleanly.
+        batcher.Reset();
+        NOVA_CHECK(ctx, batcher.BreakStats().totalBatches == 0u && batcher.BreakStats().TotalBreaks() == 0u &&
+                            batcher.BreakStats().mergedDrawCalls == 0u);
+    }
+    NOVA_CHECK(ctx, batcherAlloc.ActiveBlocks() == 0u);
+    NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u);
+}
+
 } // namespace
 
 } // namespace nova::render::test
@@ -1835,6 +2288,10 @@ int main() {
                     TestG0905MultiTextureLruViewCache);
     RunCaseIsolated(context, "G09-06 draw-only RecordDraws, dynamic sizing, and 64-tex pass cap",
                     TestG0906DrawOnlyRecordingDynamicSizingAnd64TexCap);
+    RunCaseIsolated(context, "SORT-01 deterministic quantized Y-sort keys and SortingGroup2D tie-breaking",
+                    TestSort01QuantizedYSortAndTieBreaking);
+    RunCaseIsolated(context, "BATCH-10 structured BatchBreakStats telemetry for every break reason",
+                    TestBatch10StructuredBreakStatsTelemetry);
     printf("NOVA_RENDERER_2D_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases), static_cast<unsigned long long>(context.checks),
            static_cast<unsigned long long>(context.failures), static_cast<unsigned long long>(context.failedCases));
