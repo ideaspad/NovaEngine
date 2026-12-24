@@ -985,6 +985,14 @@ void TelemetryCollector::ClearSubsystem(SubsystemTelemetryMask mask) noexcept {
             m_snapshot.memoryResidency = MemoryResidencyTelemetry{};
             m_snapshot.memoryResidencySequence = 0u;
         }
+        if ((bits & static_cast<uint32_t>(SubsystemTelemetryMask::FrameTiming)) != 0u) {
+            m_snapshot.frameTiming = FrameTimingTelemetry{};
+            m_snapshot.frameTimingSequence = 0u;
+        }
+        if ((bits & static_cast<uint32_t>(SubsystemTelemetryMask::RenderBatchShader)) != 0u) {
+            m_snapshot.renderBatchShader = RenderBatchShaderTelemetry{};
+            m_snapshot.renderBatchShaderSequence = 0u;
+        }
     }
     m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
 }
@@ -1062,6 +1070,28 @@ uint64_t TelemetryCollector::UpdateMemoryResidency(const MemoryResidencyTelemetr
     m_snapshot.memoryResidencySequence = seq;
     m_snapshot.sequence = seq;
     m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::MemoryResidency);
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return seq;
+}
+
+uint64_t TelemetryCollector::UpdateFrameTiming(const FrameTimingTelemetry& snapshot) noexcept {
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = NextSequence();
+    m_snapshot.frameTiming = snapshot;
+    m_snapshot.frameTimingSequence = seq;
+    m_snapshot.sequence = seq;
+    m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::FrameTiming);
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return seq;
+}
+
+uint64_t TelemetryCollector::UpdateRenderBatchShader(const RenderBatchShaderTelemetry& snapshot) noexcept {
+    m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    const uint64_t seq = NextSequence();
+    m_snapshot.renderBatchShader = snapshot;
+    m_snapshot.renderBatchShaderSequence = seq;
+    m_snapshot.sequence = seq;
+    m_snapshot.presentMask |= static_cast<uint32_t>(SubsystemTelemetryMask::RenderBatchShader);
     m_writeEpoch.fetch_add(1u, std::memory_order_acq_rel);
     return seq;
 }
@@ -1200,6 +1230,54 @@ size_t TelemetryCollector::ExportJson(char* outBuffer, size_t capacity, bool* ou
             w.AppendUInt64Quoted(snap.memoryResidency.sizeHistogram[i]);
         }
         w.AppendLiteral("]}");
+    }
+
+    if (snap.HasFrameTiming()) {
+        w.AppendLiteral(",\"frameTiming\":{\"sequence\":");
+        w.AppendUInt64Quoted(snap.frameTimingSequence);
+        w.AppendLiteral(",\"p50Us\":");
+        w.AppendUInt64Quoted(snap.frameTiming.p50Us);
+        w.AppendLiteral(",\"p95Us\":");
+        w.AppendUInt64Quoted(snap.frameTiming.p95Us);
+        w.AppendLiteral(",\"p99Us\":");
+        w.AppendUInt64Quoted(snap.frameTiming.p99Us);
+        w.AppendLiteral(",\"maxUs\":");
+        w.AppendUInt64Quoted(snap.frameTiming.maxUs);
+        w.AppendLiteral(",\"meanUs\":");
+        w.AppendUInt64Quoted(snap.frameTiming.meanUs);
+        w.AppendLiteral(",\"sampleCount\":");
+        w.AppendUInt32(snap.frameTiming.sampleCount);
+        w.AppendLiteral(",\"hitstopActive\":");
+        w.AppendLiteral(snap.frameTiming.hitstopActive ? "true" : "false");
+        w.AppendLiteral(",\"timeScaleMilli\":");
+        w.AppendUInt32(snap.frameTiming.timeScaleMilli);
+        w.PutChar('}');
+    }
+
+    if (snap.HasRenderBatchShader()) {
+        w.AppendLiteral(",\"renderBatchShader\":{\"sequence\":");
+        w.AppendUInt64Quoted(snap.renderBatchShaderSequence);
+        w.AppendLiteral(",\"totalBatches\":");
+        w.AppendUInt32(snap.renderBatchShader.totalBatches);
+        w.AppendLiteral(",\"mergedDrawCalls\":");
+        w.AppendUInt32(snap.renderBatchShader.mergedDrawCalls);
+        w.AppendLiteral(",\"breaksByTexture\":");
+        w.AppendUInt32(snap.renderBatchShader.breaksByTexture);
+        w.AppendLiteral(",\"breaksByPipeline\":");
+        w.AppendUInt32(snap.renderBatchShader.breaksByPipeline);
+        w.AppendLiteral(",\"breaksByBlend\":");
+        w.AppendUInt32(snap.renderBatchShader.breaksByBlend);
+        w.AppendLiteral(",\"breaksByScissorClip\":");
+        w.AppendUInt32(snap.renderBatchShader.breaksByScissorClip);
+        w.AppendLiteral(",\"psoCacheHits\":");
+        w.AppendUInt64Quoted(snap.renderBatchShader.psoCacheHits);
+        w.AppendLiteral(",\"psoPrewarmHits\":");
+        w.AppendUInt64Quoted(snap.renderBatchShader.psoPrewarmHits);
+        w.AppendLiteral(",\"psoColdCompiles\":");
+        w.AppendUInt64Quoted(snap.renderBatchShader.psoColdCompiles);
+        w.AppendLiteral(",\"psoMaxColdCompileUs\":");
+        w.AppendUInt64Quoted(snap.renderBatchShader.psoMaxColdCompileUs);
+        w.PutChar('}');
     }
 
     w.PutChar('}');

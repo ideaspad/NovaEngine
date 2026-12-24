@@ -588,6 +588,52 @@ struct Json {
         }
         Add("]}");
     }
+    void FrameTimingTelemetryJson(uint64_t seq, const diag::FrameTimingTelemetry& t) {
+        Add("{\"sequence\":");
+        Id(seq);
+        Add(",\"p50Us\":");
+        Id(t.p50Us);
+        Add(",\"p95Us\":");
+        Id(t.p95Us);
+        Add(",\"p99Us\":");
+        Id(t.p99Us);
+        Add(",\"maxUs\":");
+        Id(t.maxUs);
+        Add(",\"meanUs\":");
+        Id(t.meanUs);
+        Add(",\"sampleCount\":");
+        UInt32(t.sampleCount);
+        Add(",\"hitstopActive\":");
+        Add(t.hitstopActive ? "true" : "false");
+        Add(",\"timeScaleMilli\":");
+        UInt32(t.timeScaleMilli);
+        Add("}");
+    }
+    void RenderBatchShaderTelemetryJson(uint64_t seq, const diag::RenderBatchShaderTelemetry& t) {
+        Add("{\"sequence\":");
+        Id(seq);
+        Add(",\"totalBatches\":");
+        UInt32(t.totalBatches);
+        Add(",\"mergedDrawCalls\":");
+        UInt32(t.mergedDrawCalls);
+        Add(",\"breaksByTexture\":");
+        UInt32(t.breaksByTexture);
+        Add(",\"breaksByPipeline\":");
+        UInt32(t.breaksByPipeline);
+        Add(",\"breaksByBlend\":");
+        UInt32(t.breaksByBlend);
+        Add(",\"breaksByScissorClip\":");
+        UInt32(t.breaksByScissorClip);
+        Add(",\"psoCacheHits\":");
+        Id(t.psoCacheHits);
+        Add(",\"psoPrewarmHits\":");
+        Id(t.psoPrewarmHits);
+        Add(",\"psoColdCompiles\":");
+        Id(t.psoColdCompiles);
+        Add(",\"psoMaxColdCompileUs\":");
+        Id(t.psoMaxColdCompileUs);
+        Add("}");
+    }
 #endif
 };
 void ResetPatch(detail::Patch& p) noexcept {
@@ -1361,6 +1407,14 @@ Result<String> LocalProbe::InspectSceneImpl(Request r, const uint64_t* presented
         if (telemetry.HasMemoryResidency()) {
             j.Add(",\"memoryResidency\":");
             j.MemoryResidencyTelemetryJson(telemetry.memoryResidencySequence, telemetry.memoryResidency);
+        }
+        if (telemetry.HasFrameTiming()) {
+            j.Add(",\"frameTiming\":");
+            j.FrameTimingTelemetryJson(telemetry.frameTimingSequence, telemetry.frameTiming);
+        }
+        if (telemetry.HasRenderBatchShader()) {
+            j.Add(",\"renderBatchShader\":");
+            j.RenderBatchShaderTelemetryJson(telemetry.renderBatchShaderSequence, telemetry.renderBatchShader);
         }
     }
 #endif

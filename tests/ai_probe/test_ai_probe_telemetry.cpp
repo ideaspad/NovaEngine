@@ -70,8 +70,9 @@ int main() {
                       Contains(js, "\"capture\":"),
                   "C24-W3 baseline retains all existing InspectSceneJson fields");
             Check(!Contains(js, "\"jobs\":") && !Contains(js, "\"uiTheme\":") && !Contains(js, "\"vfx\":") &&
-                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":"),
-                  "C24-W3/W10 baseline omits optional telemetry sections when unregistered");
+                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":") &&
+                      !Contains(js, "\"frameTiming\":") && !Contains(js, "\"renderBatchShader\":"),
+                  "C24-W3/W10/W12 baseline omits optional telemetry sections when unregistered");
             printf("JSON_BASELINE %.*s\n", static_cast<int>(js.Size()), js.Data());
         }
         Check(probe.Close().IsOk(), "C24-W3 close baseline probe");
@@ -117,8 +118,9 @@ int main() {
             Check(Contains(js, "\"diagnostics\":") && Contains(js, "cpu.tick_ms"),
                   "C24-W3 existing diagnostics section intact with telemetryCollector attached");
             Check(!Contains(js, "\"jobs\":") && !Contains(js, "\"uiTheme\":") && !Contains(js, "\"vfx\":") &&
-                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":"),
-                  "C24-W3/W10 unpopulated telemetry sections omitted");
+                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":") &&
+                      !Contains(js, "\"frameTiming\":") && !Contains(js, "\"renderBatchShader\":"),
+                  "C24-W3/W10/W12 unpopulated telemetry sections omitted");
         }
 
         // Partial update: jobs + vfx only.
@@ -146,8 +148,9 @@ int main() {
             const StringView js = partialSnap.Value().View();
             Check(Contains(js, "\"jobs\":{") && Contains(js, "\"vfx\":{") &&
                       !Contains(js, "\"uiTheme\":") && !Contains(js, "\"scripting\":") &&
-                      !Contains(js, "\"memoryResidency\":"),
-                  "C24-W3/W10 partial registration exposes only populated jobs + vfx sections");
+                      !Contains(js, "\"memoryResidency\":") && !Contains(js, "\"frameTiming\":") &&
+                      !Contains(js, "\"renderBatchShader\":"),
+                  "C24-W3/W10/W12 partial registration exposes only populated jobs + vfx sections");
             printf("JSON_PARTIAL %.*s\n", static_cast<int>(js.Size()), js.Data());
         }
 
@@ -180,9 +183,31 @@ int main() {
             mem.sizeHistogram[6] = 262144u;
             mem.sizeHistogram[7] = 524288u;
             (void)telemetry.UpdateMemoryResidency(mem);
+            diag::FrameTimingTelemetry ft{};
+            ft.p50Us = 16667u;
+            ft.p95Us = 18400u;
+            ft.p99Us = 25100u;
+            ft.maxUs = UINT64_C(9007199254743000) + i;
+            ft.meanUs = 17050u;
+            ft.sampleCount = 120u;
+            ft.hitstopActive = (i % 2u) == 0u;
+            ft.timeScaleMilli = 500u;
+            (void)telemetry.UpdateFrameTiming(ft);
+            diag::RenderBatchShaderTelemetry rbs{};
+            rbs.totalBatches = 14u + (i % 4u);
+            rbs.mergedDrawCalls = 128u;
+            rbs.breaksByTexture = 6u;
+            rbs.breaksByPipeline = 2u;
+            rbs.breaksByBlend = 3u;
+            rbs.breaksByScissorClip = 1u;
+            rbs.psoCacheHits = UINT64_C(9007199254744000) + i;
+            rbs.psoPrewarmHits = 48u;
+            rbs.psoColdCompiles = 2u;
+            rbs.psoMaxColdCompileUs = 3750u;
+            (void)telemetry.UpdateRenderBatchShader(rbs);
         }
         Check(allocator.TotalAllocationCount() == allocsBefore,
-              "C24-W3/W10 625 hot telemetry updates perform zero heap allocations");
+              "C24-W3/W10/W12 875 hot telemetry updates perform zero heap allocations");
 
         auto fullSnapA = probe.InspectSceneJson(Request{session.sessionId, session.worldEpoch, ++reqId});
         auto fullSnapB = probe.InspectSceneJson(Request{session.sessionId, session.worldEpoch, ++reqId});
@@ -212,8 +237,20 @@ int main() {
                       Contains(jsA, "\"lastTrimReclaimedBytes\":\"1048576\"") &&
                       Contains(jsA, "\"lastTrimSkippedPinnedPools\":2") &&
                       Contains(jsA,
-                               "\"sizeHistogram\":[\"64\",\"256\",\"1024\",\"4096\",\"16384\",\"65536\",\"262144\",\"524288\"]"),
-                  "C24-W3/W10 full InspectSceneJson emits all 5 subsystem sections accurately");
+                               "\"sizeHistogram\":[\"64\",\"256\",\"1024\",\"4096\",\"16384\",\"65536\",\"262144\",\"524288\"]") &&
+                      Contains(jsA, "\"frameTiming\":{") && Contains(jsA, "\"p50Us\":\"16667\"") &&
+                      Contains(jsA, "\"p95Us\":\"18400\"") && Contains(jsA, "\"p99Us\":\"25100\"") &&
+                      Contains(jsA, "\"maxUs\":\"9007199254743124\"") && Contains(jsA, "\"meanUs\":\"17050\"") &&
+                      Contains(jsA, "\"sampleCount\":120") && Contains(jsA, "\"hitstopActive\":true") &&
+                      Contains(jsA, "\"timeScaleMilli\":500") &&
+                      Contains(jsA, "\"renderBatchShader\":{") && Contains(jsA, "\"totalBatches\":14") &&
+                      Contains(jsA, "\"mergedDrawCalls\":128") && Contains(jsA, "\"breaksByTexture\":6") &&
+                      Contains(jsA, "\"breaksByPipeline\":2") && Contains(jsA, "\"breaksByBlend\":3") &&
+                      Contains(jsA, "\"breaksByScissorClip\":1") &&
+                      Contains(jsA, "\"psoCacheHits\":\"9007199254744124\"") &&
+                      Contains(jsA, "\"psoPrewarmHits\":\"48\"") && Contains(jsA, "\"psoColdCompiles\":\"2\"") &&
+                      Contains(jsA, "\"psoMaxColdCompileUs\":\"3750\""),
+                  "C24-W3/W10/W12 full InspectSceneJson emits all 7 subsystem sections accurately");
             printf("JSON_FULL %.*s\n", static_cast<int>(jsA.Size()), jsA.Data());
         }
 
@@ -224,8 +261,9 @@ int main() {
         if (detachedSnap) {
             const StringView js = detachedSnap.Value().View();
             Check(!Contains(js, "\"jobs\":") && !Contains(js, "\"uiTheme\":") && !Contains(js, "\"vfx\":") &&
-                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":"),
-                  "C24-W3/W10 detached collector omits all 5 optional telemetry sections");
+                      !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":") &&
+                      !Contains(js, "\"frameTiming\":") && !Contains(js, "\"renderBatchShader\":"),
+                  "C24-W3/W10/W12 detached collector omits all 7 optional telemetry sections");
         }
 
         // Dynamic re-attach via SetTelemetryCollector(&telemetry).
@@ -249,11 +287,15 @@ int main() {
             diag::VfxSubsystemTelemetry v{8u, 1u, 1u, 0u, 0u};
             diag::ScriptHotReloadTelemetry sc{2u, 125u, 0u, 3u};
             diag::MemoryResidencyTelemetry mem{4096u, 8192u, 10u, 1u, 2048u, 1u, {32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 0u}};
+            diag::FrameTimingTelemetry ft{16600u, 17500u, 19000u, 21000u, 16800u, 60u, false, 1000u};
+            diag::RenderBatchShaderTelemetry rbs{6u, 32u, 2u, 1u, 1u, 0u, 100u, 20u, 0u, 0u};
             (void)mirrorTelemetry.UpdateJobs(j);
             (void)mirrorTelemetry.UpdateUi("default_light", 1u, 0u, 1u, 0u);
             (void)mirrorTelemetry.UpdateVfx(v);
             (void)mirrorTelemetry.UpdateScripting(sc);
             (void)mirrorTelemetry.UpdateMemoryResidency(mem);
+            (void)mirrorTelemetry.UpdateFrameTiming(ft);
+            (void)mirrorTelemetry.UpdateRenderBatchShader(rbs);
 
             LocalProbe p;
             Config cfg{};

@@ -65,6 +65,9 @@ int main() {
     NOVA_TELEMETRY_UPDATE_VFX(telemetryCollector, (++telemetrySideEffect, VfxSubsystemTelemetry{}));
     NOVA_TELEMETRY_UPDATE_SCRIPTING(telemetryCollector, (++telemetrySideEffect, ScriptHotReloadTelemetry{}));
     NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(telemetryCollector, (++telemetrySideEffect, MemoryResidencyTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_FRAME_TIMING(telemetryCollector, (++telemetrySideEffect, FrameTimingTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_RENDER_BATCH_SHADER(telemetryCollector,
+                                              (++telemetrySideEffect, RenderBatchShaderTelemetry{}));
 
     const ErrorCode verifyResult = NOVA_VERIFY((++verifySideEffect, true), ErrorCode::InvalidState, "purity verify");
     if (verifyResult != ErrorCode::Ok || verifySideEffect != 1) {
@@ -77,7 +80,7 @@ int main() {
     }
 
 #if NOVA_DIAG_ENABLE_DEBUG_DRAW
-    if (debugDrawSideEffect != 1 || telemetrySideEffect != 5) {
+    if (debugDrawSideEffect != 1 || telemetrySideEffect != 7) {
         return 4;
     }
     collector.Shutdown();

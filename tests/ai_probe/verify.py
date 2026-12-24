@@ -244,7 +244,9 @@ def main() -> None:
     leak_pattern = re.compile(
         r"LocalProbe|WorldStateSource|ObservedEntity|nova::probe::detail|"
         r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
-        r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+        r"MemoryResidencyTelemetry|FrameTimingTelemetry|RenderBatchShaderTelemetry|"
+        r"UpdateFrameTiming|UpdateRenderBatchShader|FrameTimingTelemetryJson|RenderBatchShaderTelemetryJson|"
+        r"MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
         r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
         r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
         re.I,
@@ -348,13 +350,17 @@ def main() -> None:
         parsed_payloads[prefix.strip()] = json.loads(line[len(prefix) :])
 
     baseline = parsed_payloads["JSON_BASELINE"]
-    for absent in ("jobs", "uiTheme", "vfx", "scripting", "memoryResidency"):
+    for absent in ("jobs", "uiTheme", "vfx", "scripting", "memoryResidency", "frameTiming", "renderBatchShader"):
         require(absent not in baseline, f"baseline InspectSceneJson unexpectedly contained {absent}")
 
     partial = parsed_payloads["JSON_PARTIAL"]
     require("jobs" in partial and "vfx" in partial, "partial InspectSceneJson missing jobs/vfx")
     require(
-        "uiTheme" not in partial and "scripting" not in partial and "memoryResidency" not in partial,
+        "uiTheme" not in partial
+        and "scripting" not in partial
+        and "memoryResidency" not in partial
+        and "frameTiming" not in partial
+        and "renderBatchShader" not in partial,
         "partial InspectSceneJson leaked unpopulated keys",
     )
 
@@ -387,6 +393,28 @@ def main() -> None:
         mem_res["sizeHistogram"] == ["64", "256", "1024", "4096", "16384", "65536", "262144", "524288"],
         "full memoryResidency.sizeHistogram mismatch",
     )
+    require("frameTiming" in full, "full InspectSceneJson missing frameTiming")
+    ft = full["frameTiming"]
+    require(ft["p50Us"] == "16667", "full frameTiming.p50Us mismatch")
+    require(ft["p95Us"] == "18400", "full frameTiming.p95Us mismatch")
+    require(ft["p99Us"] == "25100", "full frameTiming.p99Us mismatch")
+    require(ft["maxUs"] == "9007199254743124", "full frameTiming.maxUs lossless mismatch")
+    require(ft["meanUs"] == "17050", "full frameTiming.meanUs mismatch")
+    require(ft["sampleCount"] == 120, "full frameTiming.sampleCount mismatch")
+    require(ft["hitstopActive"] is True, "full frameTiming.hitstopActive mismatch")
+    require(ft["timeScaleMilli"] == 500, "full frameTiming.timeScaleMilli mismatch")
+    require("renderBatchShader" in full, "full InspectSceneJson missing renderBatchShader")
+    rbs = full["renderBatchShader"]
+    require(rbs["totalBatches"] == 14, "full renderBatchShader.totalBatches mismatch")
+    require(rbs["mergedDrawCalls"] == 128, "full renderBatchShader.mergedDrawCalls mismatch")
+    require(rbs["breaksByTexture"] == 6, "full renderBatchShader.breaksByTexture mismatch")
+    require(rbs["breaksByPipeline"] == 2, "full renderBatchShader.breaksByPipeline mismatch")
+    require(rbs["breaksByBlend"] == 3, "full renderBatchShader.breaksByBlend mismatch")
+    require(rbs["breaksByScissorClip"] == 1, "full renderBatchShader.breaksByScissorClip mismatch")
+    require(rbs["psoCacheHits"] == "9007199254744124", "full renderBatchShader.psoCacheHits lossless mismatch")
+    require(rbs["psoPrewarmHits"] == "48", "full renderBatchShader.psoPrewarmHits mismatch")
+    require(rbs["psoColdCompiles"] == "2", "full renderBatchShader.psoColdCompiles mismatch")
+    require(rbs["psoMaxColdCompileUs"] == "3750", "full renderBatchShader.psoMaxColdCompileUs mismatch")
 
     # 8. Run Shipping binary & verify WASM imports + link map purity.
     ship_js = build_dev / "nova_ai_probe_shipping_tests.js"
@@ -432,15 +460,23 @@ def main() -> None:
                 "shipping_negative_cases": len(neg_cases),
                 "shipping_leaked_symbols": leaked_total,
                 "deterministic": True,
-                "json_sections_verified": ["jobs", "uiTheme", "vfx", "scripting", "memoryResidency"],
+                "json_sections_verified": [
+                    "jobs",
+                    "uiTheme",
+                    "vfx",
+                    "scripting",
+                    "memoryResidency",
+                    "frameTiming",
+                    "renderBatchShader",
+                ],
             },
             indent=2,
         ),
         encoding="utf-8",
     )
     print(
-        f"PASS ai_probe_wave10_telemetry sources={len(own_sources)} shipping_leaked_symbols={leaked_total} "
-        "deterministic=true sections=jobs,uiTheme,vfx,scripting,memoryResidency"
+        f"PASS ai_probe_wave12_telemetry sources={len(own_sources)} shipping_leaked_symbols={leaked_total} "
+        "deterministic=true sections=jobs,uiTheme,vfx,scripting,memoryResidency,frameTiming,renderBatchShader"
     )
 
 

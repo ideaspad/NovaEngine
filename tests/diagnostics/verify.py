@@ -220,7 +220,8 @@ def main():
                 if re.search(
                     r"DebugDraw|ScopedCpuZone|WebDevConsole|FrameProfiler|TelemetryCollector|"
                     r"JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
-                    r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+                    r"MemoryResidencyTelemetry|FrameTimingTelemetry|RenderBatchShaderTelemetry|"
+                    r"UpdateFrameTiming|UpdateRenderBatchShader|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
                     r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
                     r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
                     s,
@@ -392,7 +393,8 @@ def main():
                 for s in lib_syms
                 if re.search(
                     r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
-                    r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+                    r"MemoryResidencyTelemetry|FrameTimingTelemetry|RenderBatchShaderTelemetry|"
+                    r"UpdateFrameTiming|UpdateRenderBatchShader|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
                     r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
                     r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
                     s,
@@ -445,7 +447,8 @@ def main():
                         for s in obj_syms
                         if re.search(
                             r"TelemetryCollector|JobPoolTelemetry|UiSubsystemTelemetry|VfxSubsystemTelemetry|ScriptHotReloadTelemetry|"
-                            r"MemoryResidencyTelemetry|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
+                            r"MemoryResidencyTelemetry|FrameTimingTelemetry|RenderBatchShaderTelemetry|"
+                            r"UpdateFrameTiming|UpdateRenderBatchShader|MemoryPressureTrimBridge|BuildMemoryResidencyTelemetry|"
                             r"PublishMemoryResidencyTelemetry|HostTrimReclaimCallback|RegisterHostTrimCallback|"
                             r"EvaluatePressureAndPublishResidency|HostMemoryTrimCoordinator|MemoryDomainResidencyReport",
                             s,

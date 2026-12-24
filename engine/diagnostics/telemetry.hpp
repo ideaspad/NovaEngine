@@ -447,6 +447,32 @@ struct MemoryResidencyTelemetry {
     uint64_t sizeHistogram[kSizeHistogramBuckets]{};
 };
 
+// Structured, Shipping-safe frame timing percentile & hitstop telemetry (Wave 12 — C23).
+struct FrameTimingTelemetry {
+    uint64_t p50Us = 0u;
+    uint64_t p95Us = 0u;
+    uint64_t p99Us = 0u;
+    uint64_t maxUs = 0u;
+    uint64_t meanUs = 0u;
+    uint32_t sampleCount = 0u;
+    bool hitstopActive = false;
+    uint32_t timeScaleMilli = 1000u;
+};
+
+// Structured, Shipping-safe 2D batch-break & PSO cold-compile hitch telemetry (Wave 12 — C23).
+struct RenderBatchShaderTelemetry {
+    uint32_t totalBatches = 0u;
+    uint32_t mergedDrawCalls = 0u;
+    uint32_t breaksByTexture = 0u;
+    uint32_t breaksByPipeline = 0u;
+    uint32_t breaksByBlend = 0u;
+    uint32_t breaksByScissorClip = 0u;
+    uint64_t psoCacheHits = 0u;
+    uint64_t psoPrewarmHits = 0u;
+    uint64_t psoColdCompiles = 0u;
+    uint64_t psoMaxColdCompileUs = 0u;
+};
+
 } // namespace nova::diag
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
@@ -465,7 +491,9 @@ enum class SubsystemTelemetryMask : uint32_t {
     Vfx = 1u << 2u,
     Scripting = 1u << 3u,
     MemoryResidency = 1u << 4u,
-    All = Jobs | Ui | Vfx | Scripting | MemoryResidency,
+    FrameTiming = 1u << 5u,
+    RenderBatchShader = 1u << 6u,
+    All = Jobs | Ui | Vfx | Scripting | MemoryResidency | FrameTiming | RenderBatchShader,
 };
 
 struct SubsystemTelemetrySnapshot {
@@ -475,12 +503,16 @@ struct SubsystemTelemetrySnapshot {
     uint64_t vfxSequence = 0u;
     uint64_t scriptingSequence = 0u;
     uint64_t memoryResidencySequence = 0u;
+    uint64_t frameTimingSequence = 0u;
+    uint64_t renderBatchShaderSequence = 0u;
     uint32_t presentMask = 0u;
     JobPoolTelemetry jobs{};
     UiSubsystemTelemetry ui{};
     VfxSubsystemTelemetry vfx{};
     ScriptHotReloadTelemetry scripting{};
     MemoryResidencyTelemetry memoryResidency{};
+    FrameTimingTelemetry frameTiming{};
+    RenderBatchShaderTelemetry renderBatchShader{};
 
     [[nodiscard]] constexpr bool HasJobs() const noexcept {
         return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::Jobs)) != 0u;
@@ -496,6 +528,12 @@ struct SubsystemTelemetrySnapshot {
     }
     [[nodiscard]] constexpr bool HasMemoryResidency() const noexcept {
         return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::MemoryResidency)) != 0u;
+    }
+    [[nodiscard]] constexpr bool HasFrameTiming() const noexcept {
+        return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::FrameTiming)) != 0u;
+    }
+    [[nodiscard]] constexpr bool HasRenderBatchShader() const noexcept {
+        return (presentMask & static_cast<uint32_t>(SubsystemTelemetryMask::RenderBatchShader)) != 0u;
     }
     [[nodiscard]] constexpr bool HasAny() const noexcept { return presentMask != 0u; }
 };
@@ -519,6 +557,8 @@ public:
     uint64_t UpdateVfx(const VfxSubsystemTelemetry& snapshot) noexcept;
     uint64_t UpdateScripting(const ScriptHotReloadTelemetry& snapshot) noexcept;
     uint64_t UpdateMemoryResidency(const MemoryResidencyTelemetry& snapshot) noexcept;
+    uint64_t UpdateFrameTiming(const FrameTimingTelemetry& snapshot) noexcept;
+    uint64_t UpdateRenderBatchShader(const RenderBatchShaderTelemetry& snapshot) noexcept;
 
     [[nodiscard]] SubsystemTelemetrySnapshot CaptureSnapshot() const noexcept;
     [[nodiscard]] uint64_t Sequence() const noexcept;
@@ -538,6 +578,12 @@ public:
     }
     [[nodiscard]] bool HasMemoryResidency() const noexcept {
         return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::MemoryResidency)) != 0u;
+    }
+    [[nodiscard]] bool HasFrameTiming() const noexcept {
+        return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::FrameTiming)) != 0u;
+    }
+    [[nodiscard]] bool HasRenderBatchShader() const noexcept {
+        return (PresentMask() & static_cast<uint32_t>(SubsystemTelemetryMask::RenderBatchShader)) != 0u;
     }
 
     // Writes canonical, deterministic JSON into caller buffer with zero heap allocations.
@@ -701,6 +747,10 @@ private:
 #    define NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, snapshot) ((void)(collector).UpdateScripting((snapshot)))
 #    define NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(collector, snapshot)                                                \
         ((void)(collector).UpdateMemoryResidency((snapshot)))
+#    define NOVA_TELEMETRY_UPDATE_FRAME_TIMING(collector, snapshot)                                                    \
+        ((void)(collector).UpdateFrameTiming((snapshot)))
+#    define NOVA_TELEMETRY_UPDATE_RENDER_BATCH_SHADER(collector, snapshot)                                             \
+        ((void)(collector).UpdateRenderBatchShader((snapshot)))
 #else
 #    define NOVA_PROFILE_FRAME(profiler, frameId, intervalMs) ((void)0)
 #    define NOVA_PROFILE_SCOPE(profiler, name, frameId, threadId, clockFn, clockUserData) ((void)0)
@@ -709,4 +759,6 @@ private:
 #    define NOVA_TELEMETRY_UPDATE_VFX(collector, snapshot) ((void)0)
 #    define NOVA_TELEMETRY_UPDATE_SCRIPTING(collector, snapshot) ((void)0)
 #    define NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(collector, snapshot) ((void)0)
+#    define NOVA_TELEMETRY_UPDATE_FRAME_TIMING(collector, snapshot) ((void)0)
+#    define NOVA_TELEMETRY_UPDATE_RENDER_BATCH_SHADER(collector, snapshot) ((void)0)
 #endif

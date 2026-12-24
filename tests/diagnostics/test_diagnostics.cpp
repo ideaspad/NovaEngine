@@ -651,6 +651,10 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
                   "ScriptHotReloadTelemetry must be trivially copyable");
     static_assert(std::is_trivially_copyable_v<MemoryResidencyTelemetry>,
                   "MemoryResidencyTelemetry must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<FrameTimingTelemetry>,
+                  "FrameTimingTelemetry must be trivially copyable");
+    static_assert(std::is_trivially_copyable_v<RenderBatchShaderTelemetry>,
+                  "RenderBatchShaderTelemetry must be trivially copyable");
 
 #if NOVA_DIAG_ENABLE_HEAVY_TRACE
     const uint64_t allocsBefore = allocator.TotalAllocationCount();
@@ -744,8 +748,10 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
               ContainsSubstring(jsonView, "\"lastReloadDurationUs\":\"420\"") &&
               ContainsSubstring(jsonView, "\"structuredErrorCount\":2") &&
               ContainsSubstring(jsonView, "\"activeAliasCount\":6") &&
-              !ContainsSubstring(jsonView, "\"memoryResidency\":"),
-          "C23-W3 ExportJson contains all canonical escaped fields and omits unpopulated memoryResidency");
+              !ContainsSubstring(jsonView, "\"memoryResidency\":") &&
+              !ContainsSubstring(jsonView, "\"frameTiming\":") &&
+              !ContainsSubstring(jsonView, "\"renderBatchShader\":"),
+          "C23-W3 ExportJson contains all canonical escaped fields and omits unpopulated optional sections");
 
     // Second independent collector with identical sequence produces byte-identical JSON.
     TelemetryCollector mirror;
@@ -1032,9 +1038,146 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
         trimCoordinator.AttachResidencyReport(nullptr);
     }
 
+    // Wave 12: FrameTimingTelemetry & RenderBatchShaderTelemetry direct updates, lossless 64-bit JSON export,
+    // ClearSubsystem omission, independent mirror determinism, and zero-alloc hot macro updates.
+    {
+        Check(!collector.HasFrameTiming() && !collector.HasRenderBatchShader(),
+              "C23-W12 frameTiming and renderBatchShader start unpopulated");
+
+        FrameTimingTelemetry ft{};
+        ft.p50Us = 16667u;
+        ft.p95Us = 18250u;
+        ft.p99Us = 24900u;
+        ft.maxUs = UINT64_C(9007199254741337); // > 2^53 lossless decimal check
+        ft.meanUs = 17120u;
+        ft.sampleCount = 120u;
+        ft.hitstopActive = true;
+        ft.timeScaleMilli = 500u;
+
+        const uint64_t ftSeq = collector.UpdateFrameTiming(ft);
+        Check(ftSeq == 1109u && collector.HasFrameTiming() && !collector.HasRenderBatchShader(),
+              "C23-W12 UpdateFrameTiming stamps monotonic sequence and sets FrameTiming mask");
+
+        RenderBatchShaderTelemetry rbs{};
+        rbs.totalBatches = 18u;
+        rbs.mergedDrawCalls = 142u;
+        rbs.breaksByTexture = 9u;
+        rbs.breaksByPipeline = 3u;
+        rbs.breaksByBlend = 4u;
+        rbs.breaksByScissorClip = 2u;
+        rbs.psoCacheHits = UINT64_C(9007199254742048); // > 2^53 lossless decimal check
+        rbs.psoPrewarmHits = 64u;
+        rbs.psoColdCompiles = 2u;
+        rbs.psoMaxColdCompileUs = 4850u;
+
+        const uint64_t rbsSeq = collector.UpdateRenderBatchShader(rbs);
+        Check(rbsSeq == 1110u && collector.HasFrameTiming() && collector.HasRenderBatchShader(),
+              "C23-W12 UpdateRenderBatchShader stamps monotonic sequence and sets RenderBatchShader mask");
+
+        const SubsystemTelemetrySnapshot w12Snap = collector.CaptureSnapshot();
+        Check(w12Snap.HasFrameTiming() && w12Snap.frameTimingSequence == 1109u &&
+                      w12Snap.frameTiming.p50Us == 16667u && w12Snap.frameTiming.p95Us == 18250u &&
+                      w12Snap.frameTiming.p99Us == 24900u &&
+                      w12Snap.frameTiming.maxUs == UINT64_C(9007199254741337) &&
+                      w12Snap.frameTiming.meanUs == 17120u && w12Snap.frameTiming.sampleCount == 120u &&
+                      w12Snap.frameTiming.hitstopActive && w12Snap.frameTiming.timeScaleMilli == 500u,
+              "C23-W12 CaptureSnapshot preserves all FrameTimingTelemetry fields");
+        Check(w12Snap.HasRenderBatchShader() && w12Snap.renderBatchShaderSequence == 1110u &&
+                      w12Snap.renderBatchShader.totalBatches == 18u &&
+                      w12Snap.renderBatchShader.mergedDrawCalls == 142u &&
+                      w12Snap.renderBatchShader.breaksByTexture == 9u &&
+                      w12Snap.renderBatchShader.breaksByPipeline == 3u &&
+                      w12Snap.renderBatchShader.breaksByBlend == 4u &&
+                      w12Snap.renderBatchShader.breaksByScissorClip == 2u &&
+                      w12Snap.renderBatchShader.psoCacheHits == UINT64_C(9007199254742048) &&
+                      w12Snap.renderBatchShader.psoPrewarmHits == 64u &&
+                      w12Snap.renderBatchShader.psoColdCompiles == 2u &&
+                      w12Snap.renderBatchShader.psoMaxColdCompileUs == 4850u,
+              "C23-W12 CaptureSnapshot preserves all RenderBatchShaderTelemetry fields");
+
+        char w12JsonA[2048]{};
+        char w12JsonB[2048]{};
+        bool w12TruncA = true;
+        bool w12TruncB = true;
+        const size_t w12LenA = collector.ExportJson(w12JsonA, sizeof(w12JsonA), &w12TruncA);
+        const size_t w12LenB = collector.ExportJson(w12JsonB, sizeof(w12JsonB), &w12TruncB);
+        Check(!w12TruncA && !w12TruncB && w12LenA == w12LenB && w12LenA == strlen(w12JsonA) &&
+                      memcmp(w12JsonA, w12JsonB, w12LenA + 1u) == 0,
+              "C23-W12 ExportJson with frameTiming and renderBatchShader is byte-for-byte deterministic");
+
+        const StringView w12View(w12JsonA, w12LenA);
+        Check(ContainsSubstring(w12View, "\"frameTiming\":{\"sequence\":\"1109\"") &&
+                      ContainsSubstring(w12View, "\"p50Us\":\"16667\"") &&
+                      ContainsSubstring(w12View, "\"p95Us\":\"18250\"") &&
+                      ContainsSubstring(w12View, "\"p99Us\":\"24900\"") &&
+                      ContainsSubstring(w12View, "\"maxUs\":\"9007199254741337\"") &&
+                      ContainsSubstring(w12View, "\"meanUs\":\"17120\"") &&
+                      ContainsSubstring(w12View, "\"sampleCount\":120") &&
+                      ContainsSubstring(w12View, "\"hitstopActive\":true") &&
+                      ContainsSubstring(w12View, "\"timeScaleMilli\":500}"),
+              "C23-W12 ExportJson emits canonical frameTiming JSON");
+        Check(ContainsSubstring(w12View, "\"renderBatchShader\":{\"sequence\":\"1110\"") &&
+                      ContainsSubstring(w12View, "\"totalBatches\":18") &&
+                      ContainsSubstring(w12View, "\"mergedDrawCalls\":142") &&
+                      ContainsSubstring(w12View, "\"breaksByTexture\":9") &&
+                      ContainsSubstring(w12View, "\"breaksByPipeline\":3") &&
+                      ContainsSubstring(w12View, "\"breaksByBlend\":4") &&
+                      ContainsSubstring(w12View, "\"breaksByScissorClip\":2") &&
+                      ContainsSubstring(w12View, "\"psoCacheHits\":\"9007199254742048\"") &&
+                      ContainsSubstring(w12View, "\"psoPrewarmHits\":\"64\"") &&
+                      ContainsSubstring(w12View, "\"psoColdCompiles\":\"2\"") &&
+                      ContainsSubstring(w12View, "\"psoMaxColdCompileUs\":\"4850\"}"),
+              "C23-W12 ExportJson emits canonical renderBatchShader JSON");
+
+        // Verify hitstopActive=false serialization and mirror determinism on a fresh pair.
+        TelemetryCollector w12MirrorA;
+        TelemetryCollector w12MirrorB;
+        ft.hitstopActive = false;
+        ft.timeScaleMilli = 1000u;
+        (void)w12MirrorA.UpdateFrameTiming(ft);
+        (void)w12MirrorA.UpdateRenderBatchShader(rbs);
+        (void)w12MirrorB.UpdateFrameTiming(ft);
+        (void)w12MirrorB.UpdateRenderBatchShader(rbs);
+        char mirrorBufA[1024]{};
+        char mirrorBufB[1024]{};
+        bool mTruncA = true;
+        bool mTruncB = true;
+        const size_t mLenA = w12MirrorA.ExportJson(mirrorBufA, sizeof(mirrorBufA), &mTruncA);
+        const size_t mLenB = w12MirrorB.ExportJson(mirrorBufB, sizeof(mirrorBufB), &mTruncB);
+        Check(!mTruncA && !mTruncB && mLenA == mLenB && memcmp(mirrorBufA, mirrorBufB, mLenA + 1u) == 0 &&
+                      ContainsSubstring(StringView(mirrorBufA, mLenA), "\"hitstopActive\":false") &&
+                      ContainsSubstring(StringView(mirrorBufA, mLenA), "\"timeScaleMilli\":1000"),
+              "C23-W12 independent collectors produce byte-identical frameTiming + renderBatchShader JSON");
+
+        // Clearing FrameTiming & RenderBatchShader restores omission of both keys.
+        collector.ClearSubsystem(SubsystemTelemetryMask::FrameTiming);
+        Check(!collector.HasFrameTiming() && collector.HasRenderBatchShader() && collector.Sequence() == 1111u,
+              "C23-W12 ClearSubsystem(FrameTiming) clears only FrameTiming and advances sequence");
+        collector.ClearSubsystem(SubsystemTelemetryMask::RenderBatchShader);
+        Check(!collector.HasFrameTiming() && !collector.HasRenderBatchShader() && collector.Sequence() == 1112u,
+              "C23-W12 ClearSubsystem(RenderBatchShader) clears RenderBatchShader and advances sequence");
+        char w12Cleared[2048]{};
+        bool w12ClearedTrunc = true;
+        const size_t w12ClearedLen = collector.ExportJson(w12Cleared, sizeof(w12Cleared), &w12ClearedTrunc);
+        Check(!w12ClearedTrunc &&
+                      !ContainsSubstring(StringView(w12Cleared, w12ClearedLen), "\"frameTiming\":") &&
+                      !ContainsSubstring(StringView(w12Cleared, w12ClearedLen), "\"renderBatchShader\":"),
+              "C23-W12 ExportJson omits frameTiming and renderBatchShader after ClearSubsystem");
+
+        // Hot-path zero-allocation macro updates for FrameTiming and RenderBatchShader.
+        for (uint32_t i = 0u; i < 100u; ++i) {
+            ft.sampleCount = 1u + i;
+            rbs.totalBatches = 10u + i;
+            NOVA_TELEMETRY_UPDATE_FRAME_TIMING(collector, ft);
+            NOVA_TELEMETRY_UPDATE_RENDER_BATCH_SHADER(collector, rbs);
+        }
+        Check(collector.Sequence() == 1312u && collector.HasFrameTiming() && collector.HasRenderBatchShader(),
+              "C23-W12 200 hot-path NOVA_TELEMETRY_UPDATE_FRAME_TIMING/RENDER_BATCH_SHADER updates succeed");
+    }
+
     Check(allocator.TotalAllocationCount() == allocsBefore && allocator.ActiveCount() == activeBefore &&
               allocator.ActiveBytes() == bytesBefore,
-          "C23-W3/W10 zero heap allocations across hot-path updates, pressure bridge, snapshots, and JSON export");
+          "C23-W3/W10/W12 zero heap allocations across hot-path updates, pressure bridge, snapshots, and JSON export");
 #else
     (void)allocator;
     int sideEffects = 0;
@@ -1043,7 +1186,9 @@ void TestWave3SubsystemTelemetry(HeapAllocator& allocator) {
     NOVA_TELEMETRY_UPDATE_VFX(dummyCollector, (++sideEffects, VfxSubsystemTelemetry{}));
     NOVA_TELEMETRY_UPDATE_SCRIPTING(dummyCollector, (++sideEffects, ScriptHotReloadTelemetry{}));
     NOVA_TELEMETRY_UPDATE_MEMORY_RESIDENCY(dummyCollector, (++sideEffects, MemoryResidencyTelemetry{}));
-    Check(sideEffects == 0, "C23-W3/W10 Shipping compiles out all NOVA_TELEMETRY_UPDATE_* macros with zero eval");
+    NOVA_TELEMETRY_UPDATE_FRAME_TIMING(dummyCollector, (++sideEffects, FrameTimingTelemetry{}));
+    NOVA_TELEMETRY_UPDATE_RENDER_BATCH_SHADER(dummyCollector, (++sideEffects, RenderBatchShaderTelemetry{}));
+    Check(sideEffects == 0, "C23-W3/W10/W12 Shipping compiles out all NOVA_TELEMETRY_UPDATE_* macros with zero eval");
 #endif
 }
 
