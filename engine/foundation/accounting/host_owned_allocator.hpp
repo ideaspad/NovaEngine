@@ -86,6 +86,8 @@ public:
 
     [[nodiscard]] bool DrainRetained() noexcept { return m_session.DrainRetained(); }
 
+    [[nodiscard]] uint64_t RefusedFreeRetryCount() const noexcept { return m_session.RefusedFreeRetryCount(); }
+
     // Terminal for new requests, including through previously copied contexts.
     // The caller can still return outstanding blocks and retry Close later.
     [[nodiscard]] bool Close() noexcept {

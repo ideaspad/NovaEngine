@@ -156,6 +156,7 @@ public:
             RecordFaultLocked(MemoryFault::OwnerReleaseRejected, domain, bytes, alignment, monotonicNs);
             m_ownerBacklog->Push(ptr, bytes, alignment, domain);
             ++m_ownedCount;
+            RecordRefusedFreeRetryLocked(domain);
         }
         return true;
     }
@@ -221,8 +222,13 @@ public:
     // intact. Never retry either success result, even when accounting failed.
     [[nodiscard]] TrackedRelease Release(MemoryDomainId domain, void* ptr, size_t bytes,
                                          size_t alignment, uint64_t monotonicNs) noexcept {
-        if (!m_ledger.IsValidDomain(domain) || !IsValidAlignment(alignment) ||
-            !m_parent.IsValid() || !m_parent.DeallocateRaw(ptr, bytes, alignment)) {
+        if (ptr == nullptr || !m_ledger.IsValidDomain(domain) || !IsValidAlignment(alignment) ||
+            !m_parent.IsValid()) {
+            return TrackedRelease::Rejected;
+        }
+        if (!m_parent.DeallocateRaw(ptr, bytes, alignment)) {
+            MemoryAccounting::Guard guard(m_ledger);
+            RecordRefusedFreeRetryLocked(domain);
             return TrackedRelease::Rejected;
         }
         MemoryAccounting::Guard guard(m_ledger);
@@ -266,6 +272,7 @@ public:
                 if (owned) {
                     m_ownerBacklog->Push(block.ptr, link.bytes, link.alignment, link.domain);
                 }
+                RecordRefusedFreeRetryLocked(block.domain);
                 return false;
             }
             if (owned) {
@@ -277,6 +284,19 @@ public:
                 m_retained[--m_retainedCount] = {};
             }
         }
+    }
+
+    [[nodiscard]] uint64_t RefusedFreeRetryCount() const noexcept {
+        MemoryAccounting::Guard guard(m_ledger);
+        return m_refusedFreeRetryCount;
+    }
+
+    [[nodiscard]] uint64_t RefusedFreeRetryCount(MemoryDomainId domain) const noexcept {
+        MemoryAccounting::Guard guard(m_ledger);
+        if (!m_ledger.IsValidDomain(domain)) {
+            return 0u;
+        }
+        return m_domainRefusedFreeRetries[domain];
     }
 
     // Use a caller-owned destination. Only entries below domainCount are valid.
@@ -327,10 +347,23 @@ private:
         }
     }
 
+    void RecordRefusedFreeRetryLocked(MemoryDomainId domain) noexcept {
+        if (m_refusedFreeRetryCount != UINT64_MAX) {
+            ++m_refusedFreeRetryCount;
+        }
+        for (MemoryDomainId id = domain; id != kInvalidMemoryDomain; id = m_ledger.ParentOf(id)) {
+            if (id < MemoryAccounting::kMaxDomains && m_domainRefusedFreeRetries[id] != UINT64_MAX) {
+                ++m_domainRefusedFreeRetries[id];
+            }
+        }
+    }
+
     MemoryAccounting& m_ledger;
     const AllocatorContext m_parent;
     MemoryTrust m_trust{};
     uint64_t m_faultSequence = 0;
+    uint64_t m_refusedFreeRetryCount = 0;
+    uint64_t m_domainRefusedFreeRetries[MemoryAccounting::kMaxDomains]{};
     Block m_retained[kMaxInFlight]{};
     size_t m_retainedCount = 0;
     TrackedOwnerBacklog m_localBacklog;

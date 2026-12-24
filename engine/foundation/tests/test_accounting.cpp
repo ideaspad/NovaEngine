@@ -1,10 +1,14 @@
+#include <new>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "test_harness.hpp"
 #include "../foundation.hpp"
+#include "../accounting/host_memory_trim.hpp"
+#include "../accounting/host_owned_allocator.hpp"
 #include "../accounting/memory_accounting.hpp"
+#include "../accounting/memory_residency.hpp"
 
 namespace nova::test {
 
@@ -267,6 +271,673 @@ void AccountingLockQuiescentCopyAndSession(TestContext& context) {
     NOVA_CHECK(context, sessionLedger.Global().activeBytes == 0 && heap.ActiveCount() == 0);
 }
 
+void SizeClassHistogramBoundariesAndPeakPersistence(TestContext& context) {
+    AllocationSizeHistogram hist;
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::UpTo64B), "<=64B") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::UpTo256B), "<=256B") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::UpTo1KB), "<=1KB") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::UpTo4KB), "<=4KB") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::UpTo16KB), "<=16KB") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::UpTo64KB), "<=64KB") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::UpTo256KB), "<=256KB") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(AllocationSizeBucket::Over256KB), ">256KB") == 0);
+    NOVA_CHECK(context, strcmp(AllocationSizeHistogram::BucketLabel(99u), "") == 0);
+
+    // One representative allocation at each exact upper boundary and lower boundary.
+    const uint64_t samples[] = {
+        0u, 64u,               // <=64B (bucket 0)
+        65u, 256u,             // <=256B (bucket 1)
+        257u, 1024u,           // <=1KB (bucket 2)
+        1025u, 4096u,          // <=4KB (bucket 3)
+        4097u, 16384u,         // <=16KB (bucket 4)
+        16385u, 65536u,        // <=64KB (bucket 5)
+        65537u, 262144u,       // <=256KB (bucket 6)
+        262145u, 1048576u,     // >256KB (bucket 7)
+    };
+    uint64_t expectedTotal = 0u;
+    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        NOVA_CHECK(context, hist.RecordAllocate(samples[i]));
+        expectedTotal += samples[i];
+    }
+
+    NOVA_CHECK(context, hist.TotalActiveBytes() == expectedTotal);
+    NOVA_CHECK(context, hist.TotalLiveAllocations() == 16u);
+    NOVA_CHECK(context, hist.TotalAllocOps() == 16u);
+    NOVA_CHECK(context, hist.TotalFreeOps() == 0u);
+    for (size_t b = 0; b < AllocationSizeHistogram::kBucketCount; ++b) {
+        const AllocationSizeBucketStats& st = hist.Bucket(b);
+        const uint64_t expectedBucketBytes = samples[b * 2] + samples[b * 2 + 1];
+        NOVA_CHECK(context, st.activeBytes == expectedBucketBytes);
+        NOVA_CHECK(context, st.peakActiveBytes == expectedBucketBytes);
+        NOVA_CHECK(context, st.liveAllocations == 2u);
+        NOVA_CHECK(context, st.peakLiveAllocations == 2u);
+        NOVA_CHECK(context, st.totalAllocOps == 2u);
+        NOVA_CHECK(context, st.totalFreeOps == 0u);
+    }
+
+    // Overflow & underflow rejection leaves state completely intact.
+    NOVA_CHECK(context, !hist.RecordAllocate(UINT64_MAX));
+    NOVA_CHECK(context, !hist.RecordFree(5000000u));
+    NOVA_CHECK(context, hist.Bucket(7u).activeBytes == 262145u + 1048576u);
+    NOVA_CHECK(context, hist.Bucket(99u).activeBytes == 0u && hist.Bucket(99u).peakActiveBytes == 0u);
+
+    // Free everything and verify high-watermarks persist after frees.
+    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        NOVA_CHECK(context, hist.RecordFree(samples[i]));
+        if (i == 1u) {
+            // Bucket 0 now has 0 active bytes and 0 live allocations; freeing 1B must fail cleanly.
+            NOVA_CHECK(context, !hist.RecordFree(1u));
+            NOVA_CHECK(context, hist.Bucket(0u).activeBytes == 0u && hist.Bucket(0u).liveAllocations == 0u);
+        }
+    }
+    NOVA_CHECK(context, hist.TotalActiveBytes() == 0u);
+    NOVA_CHECK(context, hist.TotalLiveAllocations() == 0u);
+    NOVA_CHECK(context, hist.TotalAllocOps() == 16u);
+    NOVA_CHECK(context, hist.TotalFreeOps() == 16u);
+    NOVA_CHECK(context, !hist.RecordFree(16u)); // Empty bucket underflow rejected.
+    for (size_t b = 0; b < AllocationSizeHistogram::kBucketCount; ++b) {
+        const AllocationSizeBucketStats& st = hist.Bucket(b);
+        const uint64_t expectedPeak = samples[b * 2] + samples[b * 2 + 1];
+        NOVA_CHECK(context, st.activeBytes == 0u);
+        NOVA_CHECK(context, st.liveAllocations == 0u);
+        NOVA_CHECK(context, st.peakActiveBytes == expectedPeak);
+        NOVA_CHECK(context, st.peakLiveAllocations == 2u);
+        NOVA_CHECK(context, st.totalAllocOps == 2u && st.totalFreeOps == 2u);
+    }
+}
+
+void DomainResidencyAttributionAndSameInstantPeak(TestContext& context) {
+    HeapAllocator heap;
+    auto report = MakeUnique<MemoryDomainResidencyReport>(heap.Context());
+    NOVA_CHECK(context, static_cast<bool>(report));
+    if (!report) {
+        return;
+    }
+
+    const MemoryDomainId root = report->RegisterDomain("runtime2d_root");
+    const MemoryDomainId render = report->RegisterDomain("render2d", root);
+    const MemoryDomainId world = report->RegisterDomain("world", root);
+    const MemoryDomainId audio = report->RegisterDomain("audio");
+    NOVA_CHECK(context, root == 0u && render == 1u && world == 2u && audio == 3u);
+    NOVA_CHECK(context, report->DomainCount() == 4u);
+    NOVA_CHECK(context, report->RegisterDomain("bad_parent", 99u) == kInvalidMemoryDomain);
+
+    // Disjoint peaks in render and world: global peak must be same-instant (4096), not 8192.
+    NOVA_CHECK(context, report->RecordAllocate(render, 4096u));
+    NOVA_CHECK(context, report->RecordFree(render, 4096u));
+    NOVA_CHECK(context, report->RecordAllocate(world, 4096u));
+    NOVA_CHECK(context, report->RecordFree(world, 4096u));
+    NOVA_CHECK(context, report->DomainEntry(render).peakHighWatermarkBytes == 4096u);
+    NOVA_CHECK(context, report->DomainEntry(world).peakHighWatermarkBytes == 4096u);
+    NOVA_CHECK(context, report->DomainEntry(root).peakHighWatermarkBytes == 4096u);
+    NOVA_CHECK(context, report->GlobalPeakHighWatermarkBytes() == 4096u);
+    NOVA_CHECK(context, report->GlobalActiveBytes() == 0u);
+
+    // Simultaneous allocations across render, world, and audio push same-instant global peak.
+    NOVA_CHECK(context, report->RecordAllocate(render, 512u));     // <=1KB
+    NOVA_CHECK(context, report->RecordAllocate(world, 2048u));     // <=4KB
+    NOVA_CHECK(context, report->RecordAllocate(audio, 65536u));    // <=64KB
+    NOVA_CHECK(context, report->RecordAllocate(render, 300000u));  // >256KB
+    const uint64_t expectedPeak = 512u + 2048u + 65536u + 300000u;
+    NOVA_CHECK(context, report->GlobalActiveBytes() == expectedPeak);
+    NOVA_CHECK(context, report->GlobalPeakHighWatermarkBytes() == expectedPeak);
+    NOVA_CHECK(context, report->GlobalLiveAllocationCount() == 4u);
+    NOVA_CHECK(context, report->GlobalPeakLiveAllocationCount() == 4u);
+
+    const MemoryDomainResidencyEntry* rootEntry = report->FindDomain(root);
+    const MemoryDomainResidencyEntry* renderEntry = report->FindDomain(render);
+    NOVA_CHECK(context, rootEntry != nullptr && renderEntry != nullptr);
+    if (rootEntry != nullptr && renderEntry != nullptr) {
+        NOVA_CHECK(context, rootEntry->activeBytes == 512u + 2048u + 300000u);
+        NOVA_CHECK(context, rootEntry->liveAllocationCount == 3u);
+        NOVA_CHECK(context, renderEntry->activeBytes == 512u + 300000u);
+        NOVA_CHECK(context, renderEntry->histogram.Bucket(AllocationSizeBucket::UpTo1KB).activeBytes == 512u);
+        NOVA_CHECK(context, renderEntry->histogram.Bucket(AllocationSizeBucket::Over256KB).activeBytes == 300000u);
+        NOVA_CHECK(context, rootEntry->histogram.Bucket(AllocationSizeBucket::UpTo4KB).activeBytes == 2048u);
+    }
+
+    // Deferred free and refused-free retry attribution roll up to parent and global.
+    NOVA_CHECK(context, report->RecordDeferredFree(render, 300000u));
+    NOVA_CHECK(context, report->DomainEntry(render).activeBytes == 512u);
+    NOVA_CHECK(context, report->DomainEntry(render).pendingFreeBytes == 300000u);
+    NOVA_CHECK(context, report->DomainEntry(root).pendingFreeBytes == 300000u);
+    NOVA_CHECK(context, report->GlobalPendingFreeBytes() == 300000u);
+    NOVA_CHECK(context, !report->IsAllClean());
+    NOVA_CHECK(context, !report->RecordDeferredFreeCompleted(render, 300001u));
+    NOVA_CHECK(context, report->RecordDeferredFreeCompleted(render, 300000u));
+    NOVA_CHECK(context, report->GlobalPendingFreeBytes() == 0u);
+
+    NOVA_CHECK(context, report->RecordRefusedFreeRetry(render, 2u));
+    NOVA_CHECK(context, report->RecordRefusedFreeRetry(audio, 1u));
+    NOVA_CHECK(context, report->RecordAllocationFailure(world, 3u));
+    NOVA_CHECK(context, report->DomainEntry(render).refusedFreeRetryCount == 2u);
+    NOVA_CHECK(context, report->DomainEntry(root).refusedFreeRetryCount == 2u);
+    NOVA_CHECK(context, report->DomainEntry(audio).refusedFreeRetryCount == 1u);
+    NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 3u);
+    NOVA_CHECK(context, report->DomainEntry(world).allocationFailureCount == 3u);
+    NOVA_CHECK(context, report->DomainEntry(root).allocationFailureCount == 3u);
+    NOVA_CHECK(context, report->GlobalAllocationFailureCount() == 3u);
+
+    // Overflow/underflow rejection must not mutate any domain or global counter.
+    NOVA_CHECK(context, !report->RecordAllocate(render, UINT64_MAX));
+    NOVA_CHECK(context, !report->RecordFree(render, 1024u));
+    NOVA_CHECK(context, !report->RecordRefusedFreeRetry(kInvalidMemoryDomain, 1u));
+    NOVA_CHECK(context, report->DomainEntry(render).activeBytes == 512u);
+
+    // Free all remaining allocations: active drops to 0, high-watermarks persist!
+    NOVA_CHECK(context, report->RecordFree(render, 512u));
+    NOVA_CHECK(context, report->RecordFree(world, 2048u));
+    NOVA_CHECK(context, report->RecordFree(audio, 65536u));
+    NOVA_CHECK(context, report->IsAllClean());
+    NOVA_CHECK(context, report->GlobalPeakHighWatermarkBytes() == expectedPeak);
+    NOVA_CHECK(context, report->DomainEntry(render).peakHighWatermarkBytes == 512u + 300000u);
+    NOVA_CHECK(context, report->DomainEntry(render).totalAllocOps == 3u);
+    NOVA_CHECK(context, report->DomainEntry(render).totalFreeOps == 3u);
+    NOVA_CHECK(context, report->GlobalTotalAllocOps() == 6u && report->GlobalTotalFreeOps() == 6u);
+    NOVA_CHECK(context, report->GlobalHistogram().TotalActiveBytes() == 0u);
+    NOVA_CHECK(context, report->GlobalHistogram().Bucket(AllocationSizeBucket::Over256KB).peakActiveBytes == 300000u);
+
+    // Domain capacity boundary (kMaxDomains = 32).
+    report->Reset();
+    bool registeredAll = true;
+    for (size_t i = 0; i < MemoryDomainResidencyReport::kMaxDomains; ++i) {
+        if (report->RegisterDomain("d") == kInvalidMemoryDomain) {
+            registeredAll = false;
+        }
+    }
+    NOVA_CHECK(context, registeredAll);
+    NOVA_CHECK(context, report->RegisterDomain("overflow") == kInvalidMemoryDomain);
+
+    report.Reset();
+    NOVA_CHECK(context, heap.ActiveCount() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
+struct RefusingParentAllocator final : public IAllocator {
+    HeapAllocator heap;
+    bool refuseRelease = false;
+    uint64_t refusedReleaseAttempts = 0u;
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override { return heap.InstanceId(); }
+
+    [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        return heap.Allocate(sizeBytes, alignment);
+    }
+
+    [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        if (refuseRelease) {
+            ++refusedReleaseAttempts;
+            return false;
+        }
+        return heap.Deallocate(ptr, sizeBytes, alignment);
+    }
+
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+};
+
+void ResidencySyncFromTrackedSessionAndHostOwnedAllocator(TestContext& context) {
+    HeapAllocator storage;
+    RefusingParentAllocator parent;
+
+    auto ledger = MakeUnique<MemoryAccounting>(storage.Context());
+    auto report = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
+    auto snap = MakeUnique<TrackedMemorySnapshot>(storage.Context());
+    NOVA_CHECK(context, ledger && report && snap);
+    if (!ledger || !report || !snap) {
+        return;
+    }
+
+    const MemoryDomainId root = ledger->CreateDomain("root");
+    const MemoryDomainId leaf = ledger->CreateDomain("leaf", root);
+    auto session = MakeUnique<TrackedMemorySession>(storage.Context(), *ledger, parent.Context());
+    NOVA_CHECK(context, static_cast<bool>(session));
+    if (!session) {
+        return;
+    }
+
+    void* bareBlock = session->Allocate(leaf, 128u, 16u, 10u);
+    void* ownedBlock = session->AllocateOwned(leaf, 64u, 16u, 20u);
+    NOVA_CHECK(context, bareBlock != nullptr && ownedBlock != nullptr);
+
+    // Refuse both raw Release and ReleaseOwned, plus a refused DrainRetained retry.
+    parent.refuseRelease = true;
+    NOVA_CHECK(context, session->Release(leaf, bareBlock, 128u, 16u, 30u) == TrackedRelease::Rejected);
+    NOVA_CHECK(context, session->ReleaseOwned(leaf, ownedBlock, 64u, 16u, 40u));
+    NOVA_CHECK(context, !session->DrainRetained(50u));
+    NOVA_CHECK(context, session->RefusedFreeRetryCount() == 3u);
+    NOVA_CHECK(context, session->RefusedFreeRetryCount(leaf) == 3u);
+    NOVA_CHECK(context, session->RefusedFreeRetryCount(root) == 3u);
+    NOVA_CHECK(context, session->RefusedFreeRetryCount(kInvalidMemoryDomain) == 0u);
+
+    report->SyncFromSession(*ledger, *session, *snap);
+    NOVA_CHECK(context, report->DomainCount() == 2u);
+    NOVA_CHECK(context, report->GlobalTrusted());
+    NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 3u);
+    NOVA_CHECK(context, report->DomainEntry(leaf).refusedFreeRetryCount == 3u);
+    NOVA_CHECK(context, report->DomainEntry(root).refusedFreeRetryCount == 3u);
+    NOVA_CHECK(context, report->GlobalActiveBytes() == 128u + 64u);
+    NOVA_CHECK(context, report->GlobalPeakHighWatermarkBytes() == 128u + 64u);
+
+    // Recover parent and drain completely -> active drops to 0, high-watermark & retries persist.
+    parent.refuseRelease = false;
+    NOVA_CHECK(context, session->DrainRetained(60u));
+    NOVA_CHECK(context, session->Release(leaf, bareBlock, 128u, 16u, 70u) == TrackedRelease::Released);
+    report->SyncFromSession(*ledger, *session, *snap);
+    NOVA_CHECK(context, report->GlobalActiveBytes() == 0u);
+    NOVA_CHECK(context, report->GlobalPeakHighWatermarkBytes() == 128u + 64u);
+    NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 3u);
+    NOVA_CHECK(context, parent.heap.ActiveCount() == 0u);
+
+    // Verify HostOwnedAllocator::RefusedFreeRetryCount() without regressing lifecycle.
+    auto hostOwned = MakeUnique<HostOwnedAllocator<4>>(storage.Context(), parent.Context());
+    NOVA_CHECK(context, static_cast<bool>(hostOwned));
+    if (hostOwned) {
+        const AllocatorContext ctx = hostOwned->Context();
+        void* p = ctx.AllocateRaw(256u, 16u);
+        NOVA_CHECK(context, p != nullptr);
+        parent.refuseRelease = true;
+        NOVA_CHECK(context, ctx.DeallocateRaw(p, 256u, 16u));
+        NOVA_CHECK(context, !hostOwned->DrainRetained());
+        NOVA_CHECK(context, hostOwned->RefusedFreeRetryCount() == 2u);
+        parent.refuseRelease = false;
+        NOVA_CHECK(context, hostOwned->Close());
+        NOVA_CHECK(context, hostOwned->RefusedFreeRetryCount() == 2u);
+        NOVA_CHECK(context, parent.heap.ActiveCount() == 0u);
+    }
+
+    hostOwned.Reset();
+    session.Reset();
+    snap.Reset();
+    report.Reset();
+    ledger.Reset();
+    NOVA_CHECK(context, storage.ActiveCount() == 0u && parent.heap.ActiveCount() == 0u);
+}
+
+// Concrete heap-backed reclaimable page pool for testing HostMemoryTrimCoordinator.
+class TestReclaimablePagePool final : public IReclaimableMemoryPool {
+public:
+    static constexpr size_t kMaxPages = 16;
+
+    TestReclaimablePagePool(const char* name, MemoryDomainId domain, AllocatorContext alloc, size_t pageBytes) noexcept
+        : m_name(name), m_domain(domain), m_alloc(alloc), m_pageBytes(pageBytes) {}
+
+    ~TestReclaimablePagePool() override { ForceReleaseAll(); }
+
+    [[nodiscard]] bool AddPage(bool reclaimable) noexcept {
+        if (m_pageCount >= kMaxPages) {
+            return false;
+        }
+        void* mem = m_alloc.AllocateRaw(m_pageBytes, 16u);
+        if (mem == nullptr) {
+            return false;
+        }
+        m_pages[m_pageCount++] = Page{mem, reclaimable};
+        return true;
+    }
+
+    void SetIntrinsicPinned(bool pinned) noexcept { m_intrinsicPinned = pinned; }
+    void SetDynamicPinnedOnTrim(bool value) noexcept { m_dynamicPinnedOnTrim = value; }
+    void SetFailOnTrim(bool value) noexcept { m_failOnTrim = value; }
+    void SetRecordOrderLog(uint32_t* log, size_t* count, uint32_t tag) noexcept {
+        m_orderLog = log;
+        m_orderCount = count;
+        m_orderTag = tag;
+    }
+    void SetReentrantCoordinator(HostMemoryTrimCoordinator* coord, TrimPoolHandle selfHandle) noexcept {
+        m_reentrantCoord = coord;
+        m_selfHandle = selfHandle;
+    }
+
+    [[nodiscard]] uint32_t TrimCallCount() const noexcept { return m_trimCalls; }
+    [[nodiscard]] bool SawReentrantTrimRejected() const noexcept { return m_reentrantTrimRejected; }
+    [[nodiscard]] bool SawReentrantUnregisterRejected() const noexcept { return m_reentrantUnregisterRejected; }
+
+    [[nodiscard]] const char* PoolName() const noexcept override { return m_name; }
+    [[nodiscard]] MemoryDomainId Domain() const noexcept override { return m_domain; }
+
+    [[nodiscard]] uint64_t ResidentBytes() const noexcept override {
+        return static_cast<uint64_t>(m_pageCount) * static_cast<uint64_t>(m_pageBytes);
+    }
+
+    [[nodiscard]] uint64_t ReclaimableBytes() const noexcept override {
+        uint64_t total = 0u;
+        for (size_t i = 0; i < m_pageCount; ++i) {
+            if (m_pages[i].reclaimable) {
+                total += static_cast<uint64_t>(m_pageBytes);
+            }
+        }
+        return total;
+    }
+
+    [[nodiscard]] bool IsPinnedOrInFlight() const noexcept override { return m_intrinsicPinned; }
+
+    [[nodiscard]] MemoryPoolTrimOutcome TrimBytes(uint64_t targetBytes) noexcept override {
+        ++m_trimCalls;
+        if (m_orderLog != nullptr && m_orderCount != nullptr && *m_orderCount < 16u) {
+            m_orderLog[(*m_orderCount)++] = m_orderTag;
+        }
+        if (m_reentrantCoord != nullptr) {
+            const MemoryTrimResult nested = m_reentrantCoord->TrimReclaimableMemory(4096u);
+            m_reentrantTrimRejected = (nested.reclaimedBytes == 0u && nested.failedPools == 1u);
+            m_reentrantUnregisterRejected = !m_reentrantCoord->UnregisterPool(m_selfHandle);
+        }
+
+        MemoryPoolTrimOutcome out{};
+        if (m_intrinsicPinned || m_dynamicPinnedOnTrim) {
+            out.status = MemoryPoolTrimStatus::PinnedOrInFlight;
+            out.residentBytesAfter = ResidentBytes();
+            return out;
+        }
+        if (m_failOnTrim) {
+            out.status = MemoryPoolTrimStatus::Failed;
+            out.residentBytesAfter = ResidentBytes();
+            return out;
+        }
+
+        size_t i = 0u;
+        while (i < m_pageCount && out.reclaimedBytes < targetBytes) {
+            if (!m_pages[i].reclaimable) {
+                ++i;
+                continue;
+            }
+            if (!m_alloc.DeallocateRaw(m_pages[i].ptr, m_pageBytes, 16u)) {
+                out.status = MemoryPoolTrimStatus::RefusedHostReturn;
+                ++out.refusedHostReturnRetries;
+                out.residentBytesAfter = ResidentBytes();
+                return out;
+            }
+            m_pages[i] = m_pages[m_pageCount - 1u];
+            m_pages[--m_pageCount] = Page{};
+            out.reclaimedBytes += static_cast<uint64_t>(m_pageBytes);
+        }
+        out.status = MemoryPoolTrimStatus::Trimmed;
+        out.residentBytesAfter = ResidentBytes();
+        return out;
+    }
+
+    void ForceReleaseAll() noexcept {
+        for (size_t i = 0; i < m_pageCount; ++i) {
+            (void)m_alloc.DeallocateRaw(m_pages[i].ptr, m_pageBytes, 16u);
+        }
+        m_pageCount = 0u;
+    }
+
+private:
+    struct Page {
+        void* ptr = nullptr;
+        bool reclaimable = false;
+    };
+
+    const char* m_name = "";
+    MemoryDomainId m_domain = kInvalidMemoryDomain;
+    AllocatorContext m_alloc{};
+    size_t m_pageBytes = 0u;
+    Page m_pages[kMaxPages]{};
+    size_t m_pageCount = 0u;
+    bool m_intrinsicPinned = false;
+    bool m_dynamicPinnedOnTrim = false;
+    bool m_failOnTrim = false;
+    uint32_t m_trimCalls = 0u;
+    uint32_t* m_orderLog = nullptr;
+    size_t* m_orderCount = nullptr;
+    uint32_t m_orderTag = 0u;
+    HostMemoryTrimCoordinator* m_reentrantCoord = nullptr;
+    TrimPoolHandle m_selfHandle{};
+    bool m_reentrantTrimRejected = false;
+    bool m_reentrantUnregisterRejected = false;
+};
+
+void HostMemoryTrimPriorityPinnedAndPartialReclaim(TestContext& context) {
+    HeapAllocator heap;
+    HostMemoryTrimCoordinator coord;
+
+    // 4 pools with distinct priorities & FIFO tie-breaking.
+    TestReclaimablePagePool pinnedIntrinsic("pinned_critical", 0u, heap.Context(), 4096u);
+    TestReclaimablePagePool pinnedCoord("pinned_high", 1u, heap.Context(), 4096u);
+    TestReclaimablePagePool partialPool("partial_normal_first", 2u, heap.Context(), 4096u);
+    TestReclaimablePagePool spillPool("spill_normal_second", 3u, heap.Context(), 4096u);
+    TestReclaimablePagePool lowPool("low_untouched", 4u, heap.Context(), 4096u);
+
+    NOVA_CHECK(context, pinnedIntrinsic.AddPage(true) && pinnedIntrinsic.AddPage(true)); // 8 KB
+    NOVA_CHECK(context, pinnedCoord.AddPage(true));                                       // 4 KB
+    NOVA_CHECK(context, partialPool.AddPage(false) && partialPool.AddPage(true));         // 8 KB (4 KB reclaimable)
+    NOVA_CHECK(context, spillPool.AddPage(true) && spillPool.AddPage(true));              // 8 KB (8 KB reclaimable)
+    NOVA_CHECK(context, lowPool.AddPage(true));                                           // 4 KB
+
+    pinnedIntrinsic.SetIntrinsicPinned(true);
+
+    uint32_t orderLog[16]{};
+    size_t orderCount = 0u;
+    pinnedIntrinsic.SetRecordOrderLog(orderLog, &orderCount, 1u);
+    pinnedCoord.SetRecordOrderLog(orderLog, &orderCount, 2u);
+    partialPool.SetRecordOrderLog(orderLog, &orderCount, 3u);
+    spillPool.SetRecordOrderLog(orderLog, &orderCount, 4u);
+    lowPool.SetRecordOrderLog(orderLog, &orderCount, 5u);
+
+    const TrimPoolHandle hIntrinsic = coord.RegisterPool(&pinnedIntrinsic, kTrimPriorityCritical);
+    const TrimPoolHandle hCoord = coord.RegisterPool(&pinnedCoord, kTrimPriorityHigh, true);
+    const TrimPoolHandle hPartial = coord.RegisterPool(&partialPool, kTrimPriorityNormal);
+    const TrimPoolHandle hSpill = coord.RegisterPool(&spillPool, kTrimPriorityNormal);
+    const TrimPoolHandle hLow = coord.RegisterPool(&lowPool, kTrimPriorityLow);
+    NOVA_CHECK(context, hIntrinsic.IsValid() && hCoord.IsValid() && hPartial.IsValid() &&
+                            hSpill.IsValid() && hLow.IsValid());
+    NOVA_CHECK(context, coord.RegisteredPoolCount() == 5u);
+    NOVA_CHECK(context, coord.TotalResidentBytes() == 32768u);
+    NOVA_CHECK(context, coord.TotalReclaimableBytes() == 16384u); // excludes pinned pools + non-reclaimable page
+
+    // Zero-target trim is a safe no-op that still reports exact remainingResidentBytes.
+    const MemoryTrimResult zeroRes = coord.TrimReclaimableMemory(0u);
+    NOVA_CHECK(context, zeroRes.reclaimedBytes == 0u && zeroRes.remainingResidentBytes == 32768u &&
+                            zeroRes.skippedPinnedPools == 0u && zeroRes.failedPools == 0u && orderCount == 0u);
+
+    // Request 10 KB trim:
+    // - pinnedIntrinsic (critical) skipped (intrinsic pinned)
+    // - pinnedCoord (high) skipped (coordinator pinned)
+    // - partialPool (normal #1) reclaims 4 KB (keeps 4 KB active non-reclaimable)
+    // - spillPool (normal #2, FIFO tie-break) reclaims 8 KB (2 pages >= remaining 6 KB target)
+    // - lowPool (low) is NOT touched because target is already satisfied!
+    const MemoryTrimResult trimRes = coord.TrimReclaimableMemory(10000u);
+    NOVA_CHECK(context, trimRes.reclaimedBytes == 12288u);
+    NOVA_CHECK(context, trimRes.remainingResidentBytes == 32768u - 12288u);
+    NOVA_CHECK(context, trimRes.skippedPinnedPools == 2u);
+    NOVA_CHECK(context, trimRes.failedPools == 0u);
+    NOVA_CHECK(context, trimRes.trimmedPools == 2u);
+    NOVA_CHECK(context, pinnedIntrinsic.TrimCallCount() == 0u && pinnedCoord.TrimCallCount() == 0u);
+    NOVA_CHECK(context, lowPool.TrimCallCount() == 0u);
+    NOVA_CHECK(context, orderCount == 2u && orderLog[0] == 3u && orderLog[1] == 4u);
+
+    // Protect pinnedCoord via in-flight refcount even after unpinning.
+    NOVA_CHECK(context, coord.SetPoolPinned(hCoord, false));
+    NOVA_CHECK(context, coord.BeginPoolInFlight(hCoord));
+    NOVA_CHECK(context, coord.IsPoolPinnedOrInFlight(hCoord));
+    pinnedIntrinsic.SetIntrinsicPinned(false);
+
+    const MemoryTrimResult secondRes = coord.TrimAllReclaimableMemory();
+    // Reclaims pinnedIntrinsic (8 KB) and lowPool (4 KB); skips in-flight pinnedCoord (4 KB).
+    NOVA_CHECK(context, secondRes.reclaimedBytes == 12288u);
+    NOVA_CHECK(context, secondRes.skippedPinnedPools == 1u);
+    NOVA_CHECK(context, secondRes.remainingResidentBytes == 8192u); // 4 KB non-reclaimable + 4 KB in-flight
+
+    // End in-flight protection and reclaim final pool.
+    NOVA_CHECK(context, coord.EndPoolInFlight(hCoord));
+    NOVA_CHECK(context, !coord.EndPoolInFlight(hCoord)); // Underflow rejected.
+    const MemoryTrimResult thirdRes = coord.TrimAllReclaimableMemory();
+    NOVA_CHECK(context, thirdRes.reclaimedBytes == 4096u);
+    NOVA_CHECK(context, thirdRes.skippedPinnedPools == 0u);
+    NOVA_CHECK(context, thirdRes.remainingResidentBytes == 4096u); // Only non-reclaimable page remains.
+
+    NOVA_CHECK(context, coord.UnregisterPool(hIntrinsic));
+    NOVA_CHECK(context, coord.UnregisterPool(hCoord));
+    NOVA_CHECK(context, coord.UnregisterPool(hPartial));
+    NOVA_CHECK(context, coord.UnregisterPool(hSpill));
+    NOVA_CHECK(context, coord.UnregisterPool(hLow));
+    NOVA_CHECK(context, coord.RegisteredPoolCount() == 0u);
+
+    partialPool.ForceReleaseAll();
+    NOVA_CHECK(context, heap.ActiveCount() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
+void HostMemoryTrimRefusedHostReturnHonestyAndRecovery(TestContext& context) {
+    HeapAllocator storage;
+    RefusingParentAllocator refusingParent;
+
+    auto report = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
+    NOVA_CHECK(context, static_cast<bool>(report));
+    if (!report) {
+        return;
+    }
+    const MemoryDomainId root = report->RegisterDomain("root");
+    const MemoryDomainId poolDomain = report->RegisterDomain("slab_cache", root);
+    const MemoryDomainId fallbackDomain = report->RegisterDomain("fallback_cache", root);
+
+    // Custom allocator that permits the first Deallocate then refuses subsequent ones.
+    struct PartialRefusingAllocator final : public IAllocator {
+        RefusingParentAllocator& inner;
+        uint32_t allowedDeallocs = 0u;
+
+        explicit PartialRefusingAllocator(RefusingParentAllocator& parent) noexcept : inner(parent) {}
+        [[nodiscard]] uint64_t InstanceId() const noexcept override { return inner.InstanceId(); }
+        [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+            return inner.Allocate(sizeBytes, alignment);
+        }
+        [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+            if (allowedDeallocs == 0u) {
+                ++inner.refusedReleaseAttempts;
+                return false;
+            }
+            --allowedDeallocs;
+            return inner.Deallocate(ptr, sizeBytes, alignment);
+        }
+        [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+    };
+
+    PartialRefusingAllocator partialHost(refusingParent);
+    TestReclaimablePagePool primaryPool("primary_refusing", poolDomain, partialHost.Context(), 4096u);
+    TestReclaimablePagePool secondaryPool("secondary_ok", fallbackDomain, storage.Context(), 4096u);
+    TestReclaimablePagePool dynamicPinnedPool("dynamic_pin", fallbackDomain, storage.Context(), 4096u);
+    TestReclaimablePagePool failingPool("failing_pool", fallbackDomain, storage.Context(), 4096u);
+
+    NOVA_CHECK(context, primaryPool.AddPage(true) && primaryPool.AddPage(true)); // 8 KB
+    NOVA_CHECK(context, secondaryPool.AddPage(true));                             // 4 KB
+    NOVA_CHECK(context, dynamicPinnedPool.AddPage(true));                         // 4 KB
+    NOVA_CHECK(context, failingPool.AddPage(true));                               // 4 KB
+    dynamicPinnedPool.SetDynamicPinnedOnTrim(true);
+    failingPool.SetFailOnTrim(true);
+
+    HostMemoryTrimCoordinator coord;
+    coord.AttachResidencyReport(report.Get());
+    const TrimPoolHandle hPrimary = coord.RegisterPool(&primaryPool, kTrimPriorityCritical);
+    const TrimPoolHandle hDynPin = coord.RegisterPool(&dynamicPinnedPool, kTrimPriorityHigh);
+    const TrimPoolHandle hFail = coord.RegisterPool(&failingPool, kTrimPriorityNormal);
+    const TrimPoolHandle hSecondary = coord.RegisterPool(&secondaryPool, kTrimPriorityLow);
+    NOVA_CHECK(context, hPrimary.IsValid() && hDynPin.IsValid() && hFail.IsValid() && hSecondary.IsValid());
+
+    // Allow exactly 1 page dealloc on primaryPool, then host refuses the 2nd page!
+    partialHost.allowedDeallocs = 1u;
+    const MemoryTrimResult pass1 = coord.TrimAllReclaimableMemory();
+    // primaryPool partially reclaims 4 KB then refuses 2nd page -> failedPools += 1, retries += 1.
+    // dynamicPinnedPool returns PinnedOrInFlight -> skippedPinnedPools += 1.
+    // failingPool returns Failed -> failedPools += 1.
+    // secondaryPool reclaims 4 KB -> trimmedPools += 1.
+    NOVA_CHECK(context, pass1.reclaimedBytes == 8192u);
+    NOVA_CHECK(context, pass1.remainingResidentBytes == 12288u); // 4 KB primary + 4 KB dynPin + 4 KB failing
+    NOVA_CHECK(context, pass1.skippedPinnedPools == 1u);
+    NOVA_CHECK(context, pass1.failedPools == 2u);
+    NOVA_CHECK(context, pass1.refusedHostReturnRetries == 1u);
+    NOVA_CHECK(context, coord.PoolRefusedHostReturnRetries(hPrimary) == 1u);
+    NOVA_CHECK(context, coord.TotalRefusedHostReturnRetries() == 1u);
+    NOVA_CHECK(context, report->DomainEntry(poolDomain).refusedFreeRetryCount == 1u);
+    NOVA_CHECK(context, report->DomainEntry(root).refusedFreeRetryCount == 1u);
+    NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 1u);
+
+    // Retry while host still refuses -> honestly records a second refused retry, no false reclaim.
+    dynamicPinnedPool.SetDynamicPinnedOnTrim(false);
+    failingPool.SetFailOnTrim(false);
+    const MemoryTrimResult pass2 = coord.TrimAllReclaimableMemory();
+    NOVA_CHECK(context, pass2.reclaimedBytes == 8192u); // dynPin (4 KB) + failingPool (4 KB)
+    NOVA_CHECK(context, pass2.remainingResidentBytes == 4096u); // primary still stuck!
+    NOVA_CHECK(context, pass2.failedPools == 1u);
+    NOVA_CHECK(context, pass2.refusedHostReturnRetries == 1u);
+    NOVA_CHECK(context, coord.PoolRefusedHostReturnRetries(hPrimary) == 2u);
+    NOVA_CHECK(context, report->DomainEntry(poolDomain).refusedFreeRetryCount == 2u);
+
+    // Host recovers -> final trim succeeds with 0 remaining resident bytes and 0 leaks.
+    partialHost.allowedDeallocs = 4u;
+    const MemoryTrimResult pass3 = coord.TrimAllReclaimableMemory();
+    NOVA_CHECK(context, pass3.reclaimedBytes == 4096u);
+    NOVA_CHECK(context, pass3.remainingResidentBytes == 0u);
+    NOVA_CHECK(context, pass3.failedPools == 0u);
+    NOVA_CHECK(context, pass3.refusedHostReturnRetries == 0u);
+    NOVA_CHECK(context, coord.TotalRefusedHostReturnRetries() == 2u);
+    NOVA_CHECK(context, coord.TotalReclaimedBytes() == 20480u);
+
+    NOVA_CHECK(context, coord.UnregisterPool(hPrimary) && coord.UnregisterPool(hDynPin) &&
+                            coord.UnregisterPool(hFail) && coord.UnregisterPool(hSecondary));
+    report.Reset();
+    NOVA_CHECK(context, refusingParent.heap.ActiveCount() == 0u && storage.ActiveCount() == 0u);
+}
+
+void HostMemoryTrimLifecycleCapacityAndReentrancy(TestContext& context) {
+    HeapAllocator heap;
+    HostMemoryTrimCoordinator coord;
+
+    // Invalid / duplicate registration checks.
+    NOVA_CHECK(context, !coord.RegisterPool(nullptr).IsValid());
+    TestReclaimablePagePool reentrantPool("reentrant", 0u, heap.Context(), 1024u);
+    NOVA_CHECK(context, reentrantPool.AddPage(true));
+    const TrimPoolHandle h0 = coord.RegisterPool(&reentrantPool, kTrimPriorityHigh);
+    NOVA_CHECK(context, h0.IsValid());
+    NOVA_CHECK(context, !coord.RegisterPool(&reentrantPool, kTrimPriorityLow).IsValid()); // Duplicate rejected.
+
+    // Reentrancy guard: nested TrimReclaimableMemory and UnregisterPool are safely rejected.
+    reentrantPool.SetReentrantCoordinator(&coord, h0);
+    const MemoryTrimResult rRes = coord.TrimAllReclaimableMemory();
+    NOVA_CHECK(context, rRes.reclaimedBytes == 1024u && rRes.failedPools == 0u);
+    NOVA_CHECK(context, reentrantPool.SawReentrantTrimRejected());
+    NOVA_CHECK(context, reentrantPool.SawReentrantUnregisterRejected());
+    reentrantPool.SetReentrantCoordinator(nullptr, TrimPoolHandle{});
+
+    // In-flight protection prevents premature UnregisterPool; generational handle blocks stale reuse.
+    NOVA_CHECK(context, coord.BeginPoolInFlight(h0));
+    NOVA_CHECK(context, !coord.UnregisterPool(h0));
+    NOVA_CHECK(context, coord.EndPoolInFlight(h0));
+    NOVA_CHECK(context, coord.UnregisterPool(h0));
+    NOVA_CHECK(context, !coord.IsPoolRegistered(h0));
+    NOVA_CHECK(context, !coord.UnregisterPool(h0)); // Stale handle rejected.
+    NOVA_CHECK(context, !coord.SetPoolPinned(h0, true));
+
+    const TrimPoolHandle h0Reused = coord.RegisterPool(&reentrantPool, kTrimPriorityNormal);
+    NOVA_CHECK(context, h0Reused.IsValid() && h0Reused.index == h0.index && h0Reused.generation != h0.generation);
+    NOVA_CHECK(context, !coord.UnregisterPool(h0)); // Old generation rejected even though slot is active!
+    NOVA_CHECK(context, coord.UnregisterPool(h0Reused));
+
+    // Fixed capacity kMaxPools (32) boundary.
+    alignas(TestReclaimablePagePool) unsigned char poolStorage[HostMemoryTrimCoordinator::kMaxPools + 1]
+                                                              [sizeof(TestReclaimablePagePool)]{};
+    TestReclaimablePagePool* pools[HostMemoryTrimCoordinator::kMaxPools + 1]{};
+    TrimPoolHandle handles[HostMemoryTrimCoordinator::kMaxPools]{};
+    bool allRegistered = true;
+    for (size_t i = 0; i < HostMemoryTrimCoordinator::kMaxPools + 1; ++i) {
+        pools[i] = ::new (static_cast<void*>(poolStorage[i]))
+            TestReclaimablePagePool("cap", 0u, heap.Context(), 64u);
+    }
+    for (size_t i = 0; i < HostMemoryTrimCoordinator::kMaxPools; ++i) {
+        handles[i] = coord.RegisterPool(pools[i], static_cast<uint32_t>(i));
+        if (!handles[i].IsValid()) {
+            allRegistered = false;
+        }
+    }
+    NOVA_CHECK(context, allRegistered && coord.RegisteredPoolCount() == HostMemoryTrimCoordinator::kMaxPools);
+    NOVA_CHECK(context, !coord.RegisterPool(pools[HostMemoryTrimCoordinator::kMaxPools]).IsValid());
+
+    for (size_t i = 0; i < HostMemoryTrimCoordinator::kMaxPools; ++i) {
+        NOVA_CHECK(context, coord.UnregisterPool(handles[i]));
+    }
+    for (size_t i = 0; i < HostMemoryTrimCoordinator::kMaxPools + 1; ++i) {
+        pools[i]->~TestReclaimablePagePool();
+    }
+    NOVA_CHECK(context, coord.RegisteredPoolCount() == 0u && heap.ActiveCount() == 0u);
+}
+
 } // namespace
 
 void RunAccountingTests(TestContext& context) {
@@ -275,6 +946,18 @@ void RunAccountingTests(TestContext& context) {
     RunCase(context, "STAT-02 overflow/underflow rejection leaves state intact", AccountingOverflowUnderflowNoMutation);
     RunCase(context, "STAT-03 preallocated failure diagnostics", FailureDiagnosticsPreallocated);
     RunCase(context, "STAT-04 atomic backoff lock quiescent copy and tracked session", AccountingLockQuiescentCopyAndSession);
+    RunCase(context, "C02-HIST-01 size-class histogram boundaries and high-watermark persistence",
+            SizeClassHistogramBoundariesAndPeakPersistence);
+    RunCase(context, "C02-RES-02 per-domain residency attribution and same-instant peak",
+            DomainResidencyAttributionAndSameInstantPeak);
+    RunCase(context, "C02-RES-03 tracked session and host-owned refused-free retry sync",
+            ResidencySyncFromTrackedSessionAndHostOwnedAllocator);
+    RunCase(context, "C02-TRIM-01 multi-pool priority trim, pinned skip and partial reclaim",
+            HostMemoryTrimPriorityPinnedAndPartialReclaim);
+    RunCase(context, "C02-TRIM-02 refused host-return retry honesty and recovery",
+            HostMemoryTrimRefusedHostReturnHonestyAndRecovery);
+    RunCase(context, "C02-TRIM-03 coordinator capacity, generational handles and reentrancy",
+            HostMemoryTrimLifecycleCapacityAndReentrancy);
 }
 
 } // namespace nova::test
