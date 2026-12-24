@@ -1,5 +1,7 @@
 #include "instance_pool.hpp"
 
+#include <math.h>
+
 namespace nova::scene {
 namespace {
 
@@ -27,6 +29,15 @@ PrefabInstancePool::PrefabInstancePool(uint64_t session, WorldKey worldKey, Allo
     : m_alloc(allocator), m_session(session), m_worldKey(worldKey), m_maxPendingTickets(maxPendingTickets),
       m_maxSlotGeneration(maxSlotGeneration ? maxSlotGeneration : 1u), m_buckets(allocator), m_tickets(allocator) {}
 
+void PrefabInstancePool::Reset() noexcept {
+    m_buckets.Reset();
+    m_tickets.Reset();
+    m_completedFenceToken = 0u;
+    if (m_catalogEpoch < UINT64_MAX) {
+        ++m_catalogEpoch;
+    }
+}
+
 uint32_t PrefabInstancePool::FindBucketIndex(const PoolBucketKey& key) const noexcept {
     for (uint32_t i = 0; i < static_cast<uint32_t>(m_buckets.Size()); ++i) {
         if (m_buckets.Data()[i].key == key) {
@@ -36,11 +47,76 @@ uint32_t PrefabInstancePool::FindBucketIndex(const PoolBucketKey& key) const noe
     return UINT32_MAX;
 }
 
+Result<PrefabInstancePool::PoolSlot*> PrefabInstancePool::ResolveSlotMutable(PoolInstanceRef ref) noexcept {
+    if (m_worldKey == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world key");
+    }
+    if (ref.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
+    if (ref.world != m_worldKey) {
+        return Fail(ErrorCode::CrossContext, "cross-world pool instance");
+    }
+    if (ref.bucketIndex >= m_buckets.Size()) {
+        return Fail(ErrorCode::InvalidHandle, "invalid bucket");
+    }
+    Bucket& bucket = m_buckets.Data()[ref.bucketIndex];
+    if (ref.slotIndex >= bucket.slots.Size()) {
+        return Fail(ErrorCode::InvalidHandle, "invalid slot");
+    }
+    if (ref.generation == 0u || ref.generation > m_maxSlotGeneration || ref.instanceId == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid instance generation or id");
+    }
+    PoolSlot& slot = bucket.slots.Data()[ref.slotIndex];
+    if (slot.state != PoolSlotState::Active || slot.generation == 0u || slot.generation != ref.generation ||
+        slot.activeInstanceId == 0u || slot.activeInstanceId != ref.instanceId) {
+        return Fail(ErrorCode::StaleLease, "stale pool instance");
+    }
+    return &slot;
+}
+
+Result<const PrefabInstancePool::PoolSlot*> PrefabInstancePool::ResolveSlotConst(PoolInstanceRef ref) const noexcept {
+    if (m_worldKey == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world key");
+    }
+    if (ref.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
+    if (ref.world != m_worldKey) {
+        return Fail(ErrorCode::CrossContext, "cross-world pool instance");
+    }
+    if (ref.bucketIndex >= m_buckets.Size()) {
+        return Fail(ErrorCode::InvalidHandle, "invalid bucket");
+    }
+    const Bucket& bucket = m_buckets.Data()[ref.bucketIndex];
+    if (ref.slotIndex >= bucket.slots.Size()) {
+        return Fail(ErrorCode::InvalidHandle, "invalid slot");
+    }
+    if (ref.generation == 0u || ref.generation > m_maxSlotGeneration || ref.instanceId == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid instance generation or id");
+    }
+    const PoolSlot& slot = bucket.slots.Data()[ref.slotIndex];
+    if (slot.state != PoolSlotState::Active || slot.generation == 0u || slot.generation != ref.generation ||
+        slot.activeInstanceId == 0u || slot.activeInstanceId != ref.instanceId) {
+        return Fail(ErrorCode::StaleLease, "stale pool instance");
+    }
+    return &slot;
+}
+
 void PrefabInstancePool::TryRecycleSlot(PoolSlot& slot) noexcept {
     if (slot.state == PoolSlotState::Retired) {
         return;
     }
     if (slot.state == PoolSlotState::DrainingTail) {
+        return;
+    }
+    if (slot.retireAfterTail || slot.generation == 0u || slot.generation > m_maxSlotGeneration) {
+        slot.retireAfterTail = false;
+        slot.waitFenceToken = 0u;
+        slot.runtimeState = {};
+        slot.activeInstanceId = 0u;
+        slot.instance = PrefabTreeInstance(m_alloc);
+        slot.state = PoolSlotState::Retired;
         return;
     }
     if (slot.waitFenceToken > m_completedFenceToken) {
@@ -59,10 +135,17 @@ Result<PoolBucketKey> PrefabInstancePool::PrepareAndPrewarm(const PresentationSc
                                                             const PrefabTree& tree, uint32_t prewarmCount,
                                                             uint32_t maxSlots,
                                                             PrefabTreeDiagnostic* outDiag) noexcept {
+    if (m_worldKey == 0u || !m_alloc.IsValid()) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world or allocator");
+    }
+    if (scene.World() == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid scene world key");
+    }
     if (scene.World() != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "pool world mismatch");
     }
-    if (!IsValidAssetGuid(assetGuid) || !maxSlots || prewarmCount > maxSlots) {
+    if (!IsValidAssetGuid(assetGuid) || layoutVersion == 0u || !maxSlots || maxSlots == UINT32_MAX ||
+        prewarmCount > maxSlots) {
         return Fail(ErrorCode::InvalidArgument, "pool bucket params");
     }
     Result<void> valid = ValidatePrefabTree(tree, scene.Registry(), outDiag);
@@ -74,6 +157,13 @@ Result<PoolBucketKey> PrefabInstancePool::PrepareAndPrewarm(const PresentationSc
     const uint32_t existing = FindBucketIndex(key);
     if (existing != UINT32_MAX) {
         return Fail(ErrorCode::AlreadyExists, "pool bucket already prepared");
+    }
+    if (m_buckets.Size() >= static_cast<size_t>(UINT32_MAX)) {
+        return Fail(ErrorCode::OutOfCapacity, "pool bucket limit");
+    }
+    size_t neededBuckets = 0u;
+    if (!CheckAddSize(m_buckets.Size(), 1u, neededBuckets)) {
+        return Fail(ErrorCode::SizeOverflow, "pool bucket size overflow");
     }
 
     Result<PrefabTree> clonedPlan = tree.Clone(m_alloc);
@@ -94,10 +184,12 @@ Result<PoolBucketKey> PrefabInstancePool::PrepareAndPrewarm(const PresentationSc
         slot.state = PoolSlotState::Available;
         slot.generation = 1u;
         slot.tailGeneration = 1u;
-        (void)bucket.slots.TryPushBack(std::move(slot));
+        if (!bucket.slots.TryPushBack(std::move(slot))) {
+            return Fail(ErrorCode::OutOfMemory, "pool prewarm slots");
+        }
     }
 
-    if (!GrowArrayChecked(m_buckets, m_buckets.Size() + 1u) || !m_buckets.TryPushBack(std::move(bucket))) {
+    if (!GrowArrayChecked(m_buckets, neededBuckets) || !m_buckets.TryPushBack(std::move(bucket))) {
         return Fail(ErrorCode::OutOfMemory, "pool buckets");
     }
     return key;
@@ -106,6 +198,12 @@ Result<PoolBucketKey> PrefabInstancePool::PrepareAndPrewarm(const PresentationSc
 Result<PoolInstanceRef> PrefabInstancePool::AcquireFromBucket(PresentationScene& scene, uint32_t bucketIdx,
                                                               const PrefabTreeInstantiateOptions& options,
                                                               PrefabTreeDiagnostic* outDiag) noexcept {
+    if (m_worldKey == 0u || !m_alloc.IsValid()) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world or allocator");
+    }
+    if (scene.World() == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid scene world key");
+    }
     if (scene.World() != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "world mismatch");
     }
@@ -116,7 +214,9 @@ Result<PoolInstanceRef> PrefabInstancePool::AcquireFromBucket(PresentationScene&
 
     uint32_t chosenSlot = UINT32_MAX;
     for (uint32_t i = 0; i < static_cast<uint32_t>(bucket.slots.Size()); ++i) {
-        if (bucket.slots.Data()[i].state == PoolSlotState::Available) {
+        const PoolSlot& candidate = bucket.slots.Data()[i];
+        if (candidate.state == PoolSlotState::Available && candidate.generation != 0u &&
+            candidate.generation <= m_maxSlotGeneration) {
             chosenSlot = i;
             break;
         }
@@ -137,6 +237,14 @@ Result<PoolInstanceRef> PrefabInstancePool::AcquireFromBucket(PresentationScene&
     if (!inst) {
         return inst.GetError();
     }
+    if (inst.Value().instanceId == 0u) {
+        const EntityRef rootEntity = inst.Value().RootEntity();
+        if (scene.IsAlive(rootEntity)) {
+            SceneCommand destroyCmd = SceneCommand::MakeDestroy(m_alloc, rootEntity);
+            (void)scene.CommitBatch(Span<const SceneCommand>(&destroyCmd, 1u));
+        }
+        return Fail(ErrorCode::InternalError, "invalid instance id");
+    }
 
     if (needNewSlot) {
         chosenSlot = static_cast<uint32_t>(bucket.slots.Size());
@@ -144,19 +252,29 @@ Result<PoolInstanceRef> PrefabInstancePool::AcquireFromBucket(PresentationScene&
         slot.state = PoolSlotState::Available;
         slot.generation = 1u;
         slot.tailGeneration = 1u;
-        (void)bucket.slots.TryPushBack(std::move(slot));
+        if (!bucket.slots.TryPushBack(std::move(slot))) {
+            const EntityRef rootEntity = inst.Value().RootEntity();
+            if (scene.IsAlive(rootEntity)) {
+                SceneCommand destroyCmd = SceneCommand::MakeDestroy(m_alloc, rootEntity);
+                (void)scene.CommitBatch(Span<const SceneCommand>(&destroyCmd, 1u));
+            }
+            return Fail(ErrorCode::OutOfMemory, "pool slots");
+        }
     }
 
     PoolSlot& slot = bucket.slots.Data()[chosenSlot];
     const bool reused = slot.hasBeenUsed;
     slot.hasBeenUsed = true;
+    slot.retireAfterTail = false;
     slot.state = PoolSlotState::Active;
     slot.runtimeState = {};
     slot.activeInstanceId = inst.Value().instanceId;
     slot.instance = std::move(inst.Value());
 
-    ++bucket.totalAcquisitions;
-    if (reused) {
+    if (bucket.totalAcquisitions < UINT32_MAX) {
+        ++bucket.totalAcquisitions;
+    }
+    if (reused && bucket.totalReuses < UINT32_MAX) {
         ++bucket.totalReuses;
     }
     uint32_t activeNow = 0u;
@@ -175,8 +293,17 @@ Result<PoolInstanceRef> PrefabInstancePool::AcquireFromBucket(PresentationScene&
 Result<PoolInstanceRef> PrefabInstancePool::Acquire(PresentationScene& scene, const PoolBucketKey& key,
                                                     const PrefabTreeInstantiateOptions& options,
                                                     PrefabTreeDiagnostic* outDiag) noexcept {
+    if (m_worldKey == 0u || !m_alloc.IsValid()) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world or allocator");
+    }
+    if (key.world == 0u || scene.World() == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
     if (key.world != m_worldKey || scene.World() != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "cross-world pool acquire");
+    }
+    if (!key.IsValid()) {
+        return Fail(ErrorCode::InvalidArgument, "invalid pool bucket key");
     }
     const uint32_t bucketIdx = FindBucketIndex(key);
     if (bucketIdx == UINT32_MAX) {
@@ -188,8 +315,17 @@ Result<PoolInstanceRef> PrefabInstancePool::Acquire(PresentationScene& scene, co
 Result<AsyncInstantiateTicket> PrefabInstancePool::RequestAsync(const PresentationScene& scene,
                                                                 const PoolBucketKey& key, EntityRef parent,
                                                                 bool parentIsRoot) noexcept {
-    if (!m_session || key.world != m_worldKey || scene.World() != m_worldKey) {
+    if (m_session == 0u || m_worldKey == 0u || !m_alloc.IsValid()) {
+        return Fail(ErrorCode::InvalidState, "invalid pool session or world");
+    }
+    if (key.world == 0u || scene.World() == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
+    if (key.world != m_worldKey || scene.World() != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "async request world mismatch");
+    }
+    if (!key.IsValid()) {
+        return Fail(ErrorCode::InvalidArgument, "invalid pool bucket key");
     }
     if (key.catalogEpoch != m_catalogEpoch) {
         return Fail(ErrorCode::StaleLease, "stale catalog epoch");
@@ -199,6 +335,10 @@ Result<AsyncInstantiateTicket> PrefabInstancePool::RequestAsync(const Presentati
         return Fail(ErrorCode::NotFound, "pool bucket not found");
     }
     if (!parentIsRoot) {
+        if (parent.world == 0u || !parent.local.IsValid() || parent.local.Generation() == 0u ||
+            parent.local.TypeTag() == 0u) {
+            return Fail(ErrorCode::InvalidHandle, "invalid async parent");
+        }
         if (parent.world != m_worldKey) {
             return Fail(ErrorCode::CrossContext, "async parent world mismatch");
         }
@@ -212,7 +352,11 @@ Result<AsyncInstantiateTicket> PrefabInstancePool::RequestAsync(const Presentati
     if (m_nextRequestId == UINT64_MAX) {
         return Fail(ErrorCode::Overflow, "async request id overflow");
     }
-    if (!GrowArrayChecked(m_tickets, m_tickets.Size() + 1u)) {
+    size_t neededTickets = 0u;
+    if (!CheckAddSize(m_tickets.Size(), 1u, neededTickets)) {
+        return Fail(ErrorCode::SizeOverflow, "async ticket size overflow");
+    }
+    if (!GrowArrayChecked(m_tickets, neededTickets)) {
         return Fail(ErrorCode::OutOfMemory, "async tickets");
     }
 
@@ -227,12 +371,20 @@ Result<AsyncInstantiateTicket> PrefabInstancePool::RequestAsync(const Presentati
     ticket.parent = parent;
     ticket.parentIsRoot = parentIsRoot;
 
-    (void)m_tickets.TryPushBack(TicketRecord{ticket, AsyncTicketState::Pending});
+    if (!m_tickets.TryPushBack(TicketRecord{ticket, AsyncTicketState::Pending})) {
+        return Fail(ErrorCode::OutOfMemory, "async tickets");
+    }
     ++m_nextRequestId;
     return ticket;
 }
 
 Result<void> PrefabInstancePool::CancelAsync(const AsyncInstantiateTicket& ticket) noexcept {
+    if (m_session == 0u || m_worldKey == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid pool session or world");
+    }
+    if (ticket.session == 0u || ticket.world == 0u || !ticket.IsValid()) {
+        return Fail(ErrorCode::InvalidHandle, "invalid async ticket");
+    }
     if (ticket.session != m_session || ticket.world != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "cancel ticket cross context");
     }
@@ -257,6 +409,12 @@ Result<PoolInstanceRef> PrefabInstancePool::CompleteAsync(const AsyncInstantiate
                                                           PresentationScene& scene,
                                                           const PrefabTreeInstantiateOptions& options,
                                                           PrefabTreeDiagnostic* outDiag) noexcept {
+    if (m_session == 0u || m_worldKey == 0u || !m_alloc.IsValid()) {
+        return Fail(ErrorCode::InvalidState, "invalid pool session or world");
+    }
+    if (ticket.session == 0u || ticket.world == 0u || !ticket.IsValid() || scene.World() == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid async ticket or scene world");
+    }
     if (ticket.session != m_session || ticket.world != m_worldKey || scene.World() != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "complete ticket cross context");
     }
@@ -298,6 +456,12 @@ Result<PoolInstanceRef> PrefabInstancePool::CompleteAsync(const AsyncInstantiate
 }
 
 Result<AsyncTicketState> PrefabInstancePool::TicketState(const AsyncInstantiateTicket& ticket) const noexcept {
+    if (m_session == 0u || m_worldKey == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid pool session or world");
+    }
+    if (ticket.session == 0u || ticket.world == 0u || !ticket.IsValid()) {
+        return Fail(ErrorCode::InvalidHandle, "invalid async ticket");
+    }
     if (ticket.session != m_session || ticket.world != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "ticket cross context");
     }
@@ -314,21 +478,26 @@ Result<void> PrefabInstancePool::Release(PresentationScene& scene, PoolInstanceR
     if (outTailLease) {
         *outTailLease = {};
     }
+    if (m_worldKey == 0u || !m_alloc.IsValid()) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world or allocator");
+    }
+    if (ref.world == 0u || scene.World() == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid world key");
+    }
     if (ref.world != m_worldKey || scene.World() != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "cross-world pool release");
     }
-    if (ref.bucketIndex >= m_buckets.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid bucket index");
+    if (!IsValidReleaseTailPolicy(tailPolicy)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid release tail policy");
     }
-    Bucket& bucket = m_buckets.Data()[ref.bucketIndex];
-    if (ref.slotIndex >= bucket.slots.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid slot index");
+    if (tailPolicy == ReleaseTailPolicy::DetachTail && outTailLease == nullptr) {
+        return Fail(ErrorCode::InvalidArgument, "detach tail requires outTailLease");
     }
-    PoolSlot& slot = bucket.slots.Data()[ref.slotIndex];
-    if (slot.state != PoolSlotState::Active || slot.generation != ref.generation ||
-        slot.activeInstanceId != ref.instanceId) {
-        return Fail(ErrorCode::StaleLease, "stale pool instance release");
+    Result<PoolSlot*> resolved = ResolveSlotMutable(ref);
+    if (!resolved) {
+        return resolved.GetError();
     }
+    PoolSlot& slot = *resolved.Value();
 
     // Capture detached world transform before destroying entities if tail policy requests it.
     Transform2D detachedTransform = Transform2D::Identity();
@@ -349,35 +518,44 @@ Result<void> PrefabInstancePool::Release(PresentationScene& scene, PoolInstanceR
     }
 
     // Invalidate visible handle generation & release slot instance ownership.
-    if (slot.generation >= m_maxSlotGeneration) {
-        slot.state = PoolSlotState::Retired;
-    } else {
+    const bool retireSlot = (slot.generation >= m_maxSlotGeneration || slot.generation == UINT32_MAX);
+    if (!retireSlot) {
         ++slot.generation;
     }
     slot.activeInstanceId = 0u;
     slot.runtimeState = {};
     slot.instance = PrefabTreeInstance(m_alloc);
 
-    if (slot.state == PoolSlotState::Retired) {
-        return {};
-    }
-
-    slot.waitFenceToken = pendingFenceToken;
     if (tailPolicy == ReleaseTailPolicy::DetachTail) {
+        slot.retireAfterTail = retireSlot;
+        slot.waitFenceToken = retireSlot ? 0u : pendingFenceToken;
         slot.state = PoolSlotState::DrainingTail;
-        if (outTailLease) {
-            *outTailLease = TailLeaseRef{m_worldKey, ref.bucketIndex, ref.slotIndex, slot.tailGeneration,
-                                         detachedTransform};
-        }
+        *outTailLease =
+            TailLeaseRef{m_worldKey, ref.bucketIndex, ref.slotIndex, slot.tailGeneration, detachedTransform};
         return {};
     }
 
+    if (retireSlot) {
+        slot.retireAfterTail = false;
+        slot.waitFenceToken = 0u;
+        slot.state = PoolSlotState::Retired;
+        return {};
+    }
+
+    slot.retireAfterTail = false;
+    slot.waitFenceToken = pendingFenceToken;
     slot.state = PoolSlotState::WaitingFence;
     TryRecycleSlot(slot);
     return {};
 }
 
 Result<void> PrefabInstancePool::CompleteTail(TailLeaseRef lease) noexcept {
+    if (m_worldKey == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world key");
+    }
+    if (lease.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid tail world key");
+    }
     if (lease.world != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "tail lease world mismatch");
     }
@@ -388,15 +566,25 @@ Result<void> PrefabInstancePool::CompleteTail(TailLeaseRef lease) noexcept {
     if (lease.slotIndex >= bucket.slots.Size()) {
         return Fail(ErrorCode::InvalidHandle, "invalid tail slot");
     }
+    if (lease.tailGeneration == 0u || lease.tailGeneration > m_maxSlotGeneration) {
+        return Fail(ErrorCode::InvalidHandle, "invalid tail generation");
+    }
     PoolSlot& slot = bucket.slots.Data()[lease.slotIndex];
-    if (slot.state != PoolSlotState::DrainingTail || slot.tailGeneration != lease.tailGeneration) {
+    if (slot.state != PoolSlotState::DrainingTail || slot.tailGeneration == 0u ||
+        slot.tailGeneration != lease.tailGeneration) {
         return Fail(ErrorCode::StaleLease, "stale tail lease");
     }
-    if (slot.tailGeneration == UINT32_MAX) {
-        slot.tailGeneration = 1u;
-    } else {
-        ++slot.tailGeneration;
+    // Fail-closed retirement at max generation (or when slot generation exhausted): never wrap tailGeneration.
+    if (slot.retireAfterTail || slot.tailGeneration >= m_maxSlotGeneration || slot.tailGeneration == UINT32_MAX) {
+        slot.retireAfterTail = false;
+        slot.waitFenceToken = 0u;
+        slot.runtimeState = {};
+        slot.activeInstanceId = 0u;
+        slot.instance = PrefabTreeInstance(m_alloc);
+        slot.state = PoolSlotState::Retired;
+        return {};
     }
+    ++slot.tailGeneration;
     slot.state = PoolSlotState::WaitingFence;
     TryRecycleSlot(slot);
     return {};
@@ -419,69 +607,46 @@ void PrefabInstancePool::NotifyFenceComplete(uint64_t completedFenceToken) noexc
 }
 
 Result<const PrefabTreeInstance*> PrefabInstancePool::ResolveInstance(PoolInstanceRef ref) const noexcept {
-    if (ref.world != m_worldKey) {
-        return Fail(ErrorCode::CrossContext, "cross-world instance resolve");
+    Result<const PoolSlot*> resolved = ResolveSlotConst(ref);
+    if (!resolved) {
+        return resolved.GetError();
     }
-    if (ref.bucketIndex >= m_buckets.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid bucket");
-    }
-    const Bucket& bucket = m_buckets.Data()[ref.bucketIndex];
-    if (ref.slotIndex >= bucket.slots.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid slot");
-    }
-    const PoolSlot& slot = bucket.slots.Data()[ref.slotIndex];
-    if (slot.state != PoolSlotState::Active || slot.generation != ref.generation ||
-        slot.activeInstanceId != ref.instanceId) {
-        return Fail(ErrorCode::StaleLease, "stale pool instance");
-    }
-    return &slot.instance;
+    return &resolved.Value()->instance;
 }
 
 Result<PoolInstanceState*> PrefabInstancePool::ResolveStateMutable(PoolInstanceRef ref) noexcept {
-    if (ref.world != m_worldKey) {
-        return Fail(ErrorCode::CrossContext, "cross-world state resolve");
+    Result<PoolSlot*> resolved = ResolveSlotMutable(ref);
+    if (!resolved) {
+        return resolved.GetError();
     }
-    if (ref.bucketIndex >= m_buckets.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid bucket");
-    }
-    Bucket& bucket = m_buckets.Data()[ref.bucketIndex];
-    if (ref.slotIndex >= bucket.slots.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid slot");
-    }
-    PoolSlot& slot = bucket.slots.Data()[ref.slotIndex];
-    if (slot.state != PoolSlotState::Active || slot.generation != ref.generation ||
-        slot.activeInstanceId != ref.instanceId) {
-        return Fail(ErrorCode::StaleLease, "stale pool instance");
-    }
-    return &slot.runtimeState;
+    return &resolved.Value()->runtimeState;
 }
 
 Result<PoolInstanceState> PrefabInstancePool::ReadState(PoolInstanceRef ref) const noexcept {
-    if (ref.world != m_worldKey) {
-        return Fail(ErrorCode::CrossContext, "cross-world state read");
+    Result<const PoolSlot*> resolved = ResolveSlotConst(ref);
+    if (!resolved) {
+        return resolved.GetError();
     }
-    if (ref.bucketIndex >= m_buckets.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid bucket");
-    }
-    const Bucket& bucket = m_buckets.Data()[ref.bucketIndex];
-    if (ref.slotIndex >= bucket.slots.Size()) {
-        return Fail(ErrorCode::InvalidHandle, "invalid slot");
-    }
-    const PoolSlot& slot = bucket.slots.Data()[ref.slotIndex];
-    if (slot.state != PoolSlotState::Active || slot.generation != ref.generation ||
-        slot.activeInstanceId != ref.instanceId) {
-        return Fail(ErrorCode::StaleLease, "stale pool instance");
-    }
-    return slot.runtimeState;
+    return resolved.Value()->runtimeState;
 }
 
 Result<void> PrefabInstancePool::DeliverCallback(PoolInstanceRef ref, double deltaTime,
                                                  uint32_t materialTag) noexcept {
+    if (!isfinite(deltaTime) || deltaTime < 0.0) {
+        return Fail(ErrorCode::InvalidArgument, "invalid callback deltaTime");
+    }
     Result<PoolInstanceState*> st = ResolveStateMutable(ref);
     if (!st) {
         return st.GetError();
     }
-    st.Value()->playbackTime += deltaTime;
+    const double nextPlaybackTime = st.Value()->playbackTime + deltaTime;
+    if (!isfinite(nextPlaybackTime)) {
+        return Fail(ErrorCode::Overflow, "callback playbackTime overflow");
+    }
+    if (st.Value()->callbackCount == UINT32_MAX) {
+        return Fail(ErrorCode::Overflow, "callback count overflow");
+    }
+    st.Value()->playbackTime = nextPlaybackTime;
     st.Value()->materialOverrideTag = materialTag;
     ++st.Value()->callbackCount;
     return {};
@@ -491,10 +656,17 @@ Result<PoolBucketKey> PrefabInstancePool::HotReplace(const PresentationScene& sc
                                                      uint64_t newContentDigest, uint32_t layoutVersion,
                                                      const PrefabTree& candidateTree, uint32_t prewarmCount,
                                                      uint32_t maxSlots, PrefabTreeDiagnostic* outDiag) noexcept {
+    if (m_worldKey == 0u || !m_alloc.IsValid()) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world or allocator");
+    }
+    if (scene.World() == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid scene world key");
+    }
     if (scene.World() != m_worldKey) {
         return Fail(ErrorCode::CrossContext, "hot replace world mismatch");
     }
-    if (!IsValidAssetGuid(assetGuid) || !maxSlots || prewarmCount > maxSlots) {
+    if (!IsValidAssetGuid(assetGuid) || layoutVersion == 0u || !maxSlots || maxSlots == UINT32_MAX ||
+        prewarmCount > maxSlots) {
         return Fail(ErrorCode::InvalidArgument, "hot replace params");
     }
     // Validate candidate BEFORE advancing catalogEpoch or modifying any active bucket.
@@ -502,15 +674,23 @@ Result<PoolBucketKey> PrefabInstancePool::HotReplace(const PresentationScene& sc
     if (!valid) {
         return valid.GetError();
     }
+    if (m_catalogEpoch == UINT64_MAX) {
+        return Fail(ErrorCode::Overflow, "catalog epoch overflow");
+    }
+    if (m_buckets.Size() >= static_cast<size_t>(UINT32_MAX)) {
+        return Fail(ErrorCode::OutOfCapacity, "hot replace bucket limit");
+    }
+    size_t neededBuckets = 0u;
+    if (!CheckAddSize(m_buckets.Size(), 1u, neededBuckets)) {
+        return Fail(ErrorCode::SizeOverflow, "hot replace bucket size overflow");
+    }
+
     Result<PrefabTree> clonedPlan = candidateTree.Clone(m_alloc);
     if (!clonedPlan) {
         return clonedPlan.GetError();
     }
     clonedPlan.Value().rootAssetGuid = assetGuid;
 
-    if (m_catalogEpoch == UINT64_MAX) {
-        return Fail(ErrorCode::Overflow, "catalog epoch overflow");
-    }
     const uint64_t nextEpoch = m_catalogEpoch + 1u;
     const PoolBucketKey newKey{m_worldKey, nextEpoch, assetGuid, newContentDigest, layoutVersion};
 
@@ -526,9 +706,11 @@ Result<PoolBucketKey> PrefabInstancePool::HotReplace(const PresentationScene& sc
         slot.state = PoolSlotState::Available;
         slot.generation = 1u;
         slot.tailGeneration = 1u;
-        (void)bucket.slots.TryPushBack(std::move(slot));
+        if (!bucket.slots.TryPushBack(std::move(slot))) {
+            return Fail(ErrorCode::OutOfMemory, "hot replace prewarm slots");
+        }
     }
-    if (!GrowArrayChecked(m_buckets, m_buckets.Size() + 1u) || !m_buckets.TryPushBack(std::move(bucket))) {
+    if (!GrowArrayChecked(m_buckets, neededBuckets) || !m_buckets.TryPushBack(std::move(bucket))) {
         return Fail(ErrorCode::OutOfMemory, "hot replace bucket");
     }
 
@@ -538,6 +720,18 @@ Result<PoolBucketKey> PrefabInstancePool::HotReplace(const PresentationScene& sc
 }
 
 Result<PoolBucketStats> PrefabInstancePool::BucketStats(const PoolBucketKey& key) const noexcept {
+    if (m_worldKey == 0u) {
+        return Fail(ErrorCode::InvalidState, "invalid pool world key");
+    }
+    if (key.world == 0u) {
+        return Fail(ErrorCode::InvalidHandle, "invalid bucket world key");
+    }
+    if (key.world != m_worldKey) {
+        return Fail(ErrorCode::CrossContext, "cross-world bucket stats");
+    }
+    if (!key.IsValid()) {
+        return Fail(ErrorCode::InvalidArgument, "invalid bucket key");
+    }
     const uint32_t idx = FindBucketIndex(key);
     if (idx == UINT32_MAX) {
         return Fail(ErrorCode::NotFound, "pool bucket");

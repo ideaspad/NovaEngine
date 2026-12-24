@@ -155,6 +155,15 @@ public:
     [[nodiscard]] uint64_t CatalogEpoch() const noexcept {
         return m_catalogEpoch;
     }
+    [[nodiscard]] uint32_t MaxSlotGeneration() const noexcept {
+        return m_maxSlotGeneration;
+    }
+
+    // Releases 100% of pool-owned bucket/slot/ticket allocations and invalidates prior bucket keys & handles.
+    void Reset() noexcept;
+    void Shutdown() noexcept {
+        Reset();
+    }
 
     // Prepares an immutable PrefabTree bucket and prewarms `prewarmCount` slots (without spawning visible entities).
     [[nodiscard]] Result<PoolBucketKey> PrepareAndPrewarm(const PresentationScene& scene, AssetGUID assetGuid,
@@ -209,6 +218,7 @@ private:
         uint64_t activeInstanceId = 0u;
         uint64_t waitFenceToken = 0u;
         bool hasBeenUsed = false;
+        bool retireAfterTail = false;
         PoolInstanceState runtimeState{};
         PrefabTreeInstance instance;
 
@@ -241,6 +251,8 @@ private:
     };
 
     [[nodiscard]] uint32_t FindBucketIndex(const PoolBucketKey& key) const noexcept;
+    [[nodiscard]] Result<PoolSlot*> ResolveSlotMutable(PoolInstanceRef ref) noexcept;
+    [[nodiscard]] Result<const PoolSlot*> ResolveSlotConst(PoolInstanceRef ref) const noexcept;
     [[nodiscard]] Result<PoolInstanceRef> AcquireFromBucket(PresentationScene& scene, uint32_t bucketIdx,
                                                             const PrefabTreeInstantiateOptions& options,
                                                             PrefabTreeDiagnostic* outDiag) noexcept;
