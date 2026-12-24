@@ -1,4 +1,4 @@
-"""Wave 3-11 End-to-End Developer Journey Harness for external `starter-2d` & plugin projects.
+"""Wave 3-13 End-to-End Developer Journey Harness for external `starter-2d` & plugin projects.
 
 Exercises the complete NovaEngine developer workflow strictly outside the repo (ADR-0022):
   1. `nova_build.py init <tmp>/my_game --name my_game --template starter-2d --json`
@@ -8,13 +8,14 @@ Exercises the complete NovaEngine developer workflow strictly outside the repo (
   5. `nova_build.py dev --project <tmp>/my_game --once --json` + incremental watch mutations
   6. `nova_build.py export --project <tmp>/my_game --target web --profile release-2d-web-source --out <tmp>/dist_web`
      + `nova_build.py validate --manifest <tmp>/dist_web/build-manifest.json`
+     + `nova_build.py shader-inspect <exported.nvsh> --json` (Wave 12-13 NVSH v1/v2 integrity & QA shader gate)
   7. `nova_build.py sdk pack --out <tmp>/sdk` -> `sdk verify` -> `sdk upgrade-check --project <tmp>/my_game`
   8. Wave 4-5: `nova_build.py vfx-init` (all 4 Schema-2 presets) -> `vfx-preflight` -> `check` -> `export --target web`
      + `nova_build.py plugin-init` (external C99 native plugin manifest & symbol check + ADR-0022 guard)
-  9. Wave 6-11: Full Waves 1-10 integration pipeline adding `i18n audit/pseudo/export-pack/import-pack`,
+  9. Wave 6-13: Full Waves 1-13 integration pipeline adding `i18n audit/pseudo/export-pack/import-pack`,
      `nova_qa.py preflight` (`localeAudit` + `vfxPreflight` + `projectCheck`), incremental `ui/themes.json`
-     + VFX watch validation, multi-profile input combos (`input/actions.json`), and 9-slice/flipbook atlas
-     (`assets/atlas.json`) with fail-closed negative tests.
+     + VFX watch validation, multi-profile input combos (`input/actions.json`), 9-slice/flipbook atlas
+     (`assets/atlas.json`), and post-export `shader-inspect --json` + QA `shaderAudit` gate with fail-closed tests.
 """
 from __future__ import annotations
 
@@ -1077,6 +1078,48 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             for k, expected_val in updated_targets.items():
                 self.assertEqual(exported_zh[k]["text"], expected_val)
 
+            # ---- 7b. Wave 12-13: shader-inspect --json on exported .nvsh packages ----
+            exported_nvsh = sorted(dist_web.rglob("*.nvsh"))
+            self.assertGreaterEqual(len(exported_nvsh), 1, "Expected at least one exported .nvsh shader package")
+            cli_script = HERE / "nova_build.py"
+            for nvsh_path in exported_nvsh:
+                raw_nvsh = nvsh_path.read_bytes()
+                self.assertEqual(raw_nvsh[:4], b"NVSH", f"Invalid NVSH magic in {nvsh_path}")
+                rel_nvsh = nvsh_path.relative_to(dist_web).as_posix()
+                self.assertIn(rel_nvsh, by_art_path)
+                sh_proc = subprocess.run(
+                    [sys.executable, "-B", str(cli_script), "shader-inspect", str(nvsh_path), "--json"],
+                    cwd=str(REPO_ROOT),
+                    env=qa_env,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(
+                    sh_proc.returncode,
+                    0,
+                    f"shader-inspect failed for {rel_nvsh}: {sh_proc.stdout}\n{sh_proc.stderr}",
+                )
+                sh_res = json.loads(sh_proc.stdout)
+                self.assertTrue(sh_res["ok"], sh_res)
+                self.assertEqual(sh_res["integrityStatus"], "ok")
+                self.assertEqual(sh_res["cppIntegrityStatus"], "Valid")
+                self.assertEqual(sh_res["formatVersion"], 1)
+                self.assertEqual(sh_res["bundleBackend"], "WebGL2")
+                self.assertRegex(sh_res["bundleSha256"], _HEX64_RE)
+                self.assertEqual(sh_res["fileSha256"], sha256_hex(raw_nvsh))
+                self.assertEqual(sh_res["fileSha256"], by_art_path[rel_nvsh]["sha256"])
+                self.assertEqual(sh_res["payloadFormats"], ["GlslEs300"])
+                self.assertEqual(sh_res["stageMask"], ["VS", "PS"])
+                self.assertGreaterEqual(sh_res["variantCount"], 4)
+                self.assertEqual(sh_res["compiledVariantCount"], sh_res["variantCount"])
+                self.assertEqual(sh_res["uncompiledVariantCount"], 0)
+                self.assertGreater(sh_res["totalPayloadBytes"], 0)
+
             rc_pack, out_pack, err_pack = _run_cli([
                 "sdk", "pack",
                 "--out", str(sdk_dir),
@@ -1302,6 +1345,162 @@ class E2EScaffoldGameJourneyTests(unittest.TestCase):
             self.assertEqual(p1["archiveSha256"], p2["archiveSha256"])
             ver = verify_sdk_archive(arch_1)
             self.assertTrue(ver["ok"], ver["errors"])
+
+    def test_wave13_shader_inspect_cli_and_qa_gate_e2e_outside_repo(self) -> None:
+        """Wave 13 E2E: export web/android shader packages, run `shader-inspect --json` + QA `shaderAudit` gate."""
+        qa_dir = str(QA_CLI.parent)
+        if qa_dir not in sys.path:
+            sys.path.insert(0, qa_dir)
+        from qa_core.pipeline import QaBuildError, validate_exported_shaders
+
+        cli_script = HERE / "nova_build.py"
+        sub_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        sub_env.pop("NOVA_VFX_COOK_CLI", None)
+
+        with tempfile.TemporaryDirectory(prefix="nova-e2e-w13-shader-") as tmp:
+            tmp_root = Path(tmp).resolve()
+            self.assertFalse(
+                tmp_root.is_relative_to(REPO_ROOT.resolve()),
+                "Temp workspace must stay strictly outside NovaEngine repo (ADR-0022)",
+            )
+            game_dir = tmp_root / "shader_gate_game"
+            rc, out, err = _run_cli([
+                "init", str(game_dir), "--name", "shader_gate_game", "--template", "starter-2d", "--json",
+            ])
+            self.assertEqual(rc, 0, f"init failed: {err}")
+            self.assertTrue(json.loads(out)["ok"])
+
+            export_matrix = (
+                ("web", "release-2d-web-source", None, "WebGL2", "GlslEs300"),
+                ("android", "release-2d-mobile", "Vulkan", "Vulkan", "Spirv13"),
+                ("android", "release-2d-mobile", "GLES3", "WebGL2", "GlslEs300"),
+            )
+            first_dist: Path | None = None
+            first_manifest: dict | None = None
+            first_nvsh: Path | None = None
+
+            for target, profile, backend_arg, exp_nvsh_backend, exp_payload_fmt in export_matrix:
+                tag = f"{target}_{backend_arg or 'default'}"
+                dist_dir = tmp_root / f"dist_{tag}"
+                exp_argv = [
+                    "export",
+                    "--project", str(game_dir),
+                    "--target", target,
+                    "--profile", profile,
+                    "--out", str(dist_dir),
+                ]
+                if backend_arg is not None:
+                    exp_argv.extend(["--backend", backend_arg])
+                rc_exp, out_exp, err_exp = _run_cli(exp_argv)
+                self.assertEqual(rc_exp, 0, f"export {tag} failed: {err_exp}")
+                self.assertTrue(json.loads(out_exp)["ok"])
+
+                manifest = json.loads((dist_dir / "build-manifest.json").read_text(encoding="utf-8"))
+                by_art = {a["path"]: a for a in manifest["artifacts"]}
+                nvsh_files = sorted(dist_dir.rglob("*.nvsh"))
+                self.assertGreaterEqual(len(nvsh_files), 1, f"Expected .nvsh package(s) in {tag}")
+
+                for nvsh_path in nvsh_files:
+                    raw = nvsh_path.read_bytes()
+                    rel = nvsh_path.relative_to(dist_dir).as_posix()
+                    self.assertEqual(raw[:4], b"NVSH")
+                    proc = subprocess.run(
+                        [sys.executable, "-B", str(cli_script), "shader-inspect", str(nvsh_path), "--json"],
+                        cwd=str(REPO_ROOT),
+                        env=sub_env,
+                        shell=False,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"shader-inspect {tag} failed: {proc.stdout}\n{proc.stderr}")
+                    res = json.loads(proc.stdout)
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(res["integrityStatus"], "ok")
+                    self.assertEqual(res["cppIntegrityStatus"], "Valid")
+                    self.assertEqual(res["formatVersion"], 1)
+                    self.assertEqual(res["bundleBackend"], exp_nvsh_backend)
+                    self.assertEqual(res["payloadFormats"], [exp_payload_fmt])
+                    self.assertEqual(res["stageMask"], ["VS", "PS"])
+                    self.assertRegex(res["bundleSha256"], _HEX64_RE)
+                    self.assertEqual(res["fileSha256"], sha256_hex(raw))
+                    self.assertEqual(res["fileSha256"], by_art[rel]["sha256"])
+                    self.assertGreaterEqual(res["variantCount"], 4)
+                    self.assertEqual(res["compiledVariantCount"], res["variantCount"])
+                    self.assertEqual(res["uncompiledVariantCount"], 0)
+
+                # Chain QA pipeline shaderAudit gate directly on the real exported package.
+                audit = validate_exported_shaders(dist_dir, manifest["capabilityTable"], manifest=manifest)
+                self.assertTrue(audit["ok"])
+                self.assertEqual(audit["packageCount"], len(nvsh_files))
+                self.assertEqual(audit["validCount"], len(nvsh_files))
+                self.assertEqual(audit["backends"], [exp_nvsh_backend])
+                self.assertEqual(audit["payloadFormats"], [exp_payload_fmt])
+                self.assertEqual(audit["errors"], [])
+
+                if first_dist is None:
+                    first_dist = dist_dir
+                    first_manifest = manifest
+                    first_nvsh = nvsh_files[0]
+
+            # Fail-closed tamper verification (corrupt checksum + truncated file) strictly in out-of-tree temp dir.
+            assert first_dist is not None and first_manifest is not None and first_nvsh is not None
+            orig_bytes = first_nvsh.read_bytes()
+            corrupt_path = tmp_root / "corrupt.nvsh"
+            corrupt_buf = bytearray(orig_bytes)
+            corrupt_buf[-1] ^= 0xFF
+            corrupt_path.write_bytes(bytes(corrupt_buf))
+
+            p_bad = subprocess.run(
+                [sys.executable, "-B", str(cli_script), "shader-inspect", str(corrupt_path), "--json"],
+                cwd=str(REPO_ROOT),
+                env=sub_env,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(p_bad.returncode, 1)
+            bad_res = json.loads(p_bad.stdout)
+            self.assertFalse(bad_res["ok"])
+            self.assertEqual(bad_res["integrityStatus"], "corrupt_table")
+            self.assertEqual(bad_res["cppIntegrityStatus"], "ChecksumMismatch")
+            self.assertEqual(bad_res["payloadFormats"], [])
+            self.assertEqual(bad_res["variantCount"], 0)
+
+            trunc_path = tmp_root / "truncated.nvsh"
+            trunc_path.write_bytes(orig_bytes[:-16])
+            p_trunc = subprocess.run(
+                [sys.executable, "-B", str(cli_script), "shader-inspect", str(trunc_path), "--json"],
+                cwd=str(REPO_ROOT),
+                env=sub_env,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(p_trunc.returncode, 1)
+            trunc_res = json.loads(p_trunc.stdout)
+            self.assertFalse(trunc_res["ok"])
+            self.assertEqual(trunc_res["integrityStatus"], "truncated")
+            self.assertEqual(trunc_res["cppIntegrityStatus"], "SizeMismatch")
+
+            # Tampering exported .nvsh in dist_dir must fail closed in QA shader gate.
+            first_nvsh.write_bytes(bytes(corrupt_buf))
+            with self.assertRaises(QaBuildError) as ctx:
+                validate_exported_shaders(first_dist, first_manifest["capabilityTable"], manifest=first_manifest)
+            self.assertEqual(ctx.exception.step, "03_shader_audit")
+            self.assertEqual(ctx.exception.code, "shader_package_invalid")
+            self.assertFalse(ctx.exception.details["shaderAudit"]["ok"])
 
 
 if __name__ == "__main__":

@@ -90,6 +90,10 @@ void DeleteQaProgram(IReloadProgram* ptr, void* rawCtx) noexcept {
 Result<Unique<IReloadProgram>> PrepareQaProgram(void* rawCtx, ProgramId program, uint64_t,
                                                 ReloadDiagnostic& diag) noexcept {
     auto* ctx = static_cast<QaFactoryCtx*>(rawCtx);
+    if (ctx == nullptr || !ctx->alloc.IsValid()) {
+        SetDiagnostic(diag, ErrorCode::InvalidArgument, ReloadPhase::Prepare, "invalid allocator", program);
+        return diag.error;
+    }
     const ClassDB& db = ctx->useV2 ? *ctx->dbV2 : *ctx->dbV1;
     const TypeGUID typeGuid = (program == 100u) ? 1001u : 1002u;
     auto schema = BuildStateSchemaFromType(ctx->alloc, db, typeGuid, &diag);
@@ -189,12 +193,18 @@ bool RegisterSchemas(ClassDB& dbV1, ClassDB& dbV2) noexcept {
 } // namespace
 
 bool RunReloadPurityCheck(AllocatorContext alloc) noexcept {
+    if (!alloc.IsValid()) {
+        return false;
+    }
     ReloadSession session(alloc);
     return session.AtTickBoundary();
 }
 
 QaReloadResult RunReloadQa02Flow(AllocatorContext alloc) noexcept {
     QaReloadResult out{};
+    if (!alloc.IsValid()) {
+        return out;
+    }
     ClassDB dbV1(alloc);
     ClassDB dbV2(alloc);
     if (!RegisterSchemas(dbV1, dbV2)) {

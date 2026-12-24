@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -19,6 +20,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
+
+sys.dont_write_bytecode = True
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import export_ios as ios
@@ -765,7 +768,9 @@ class ArchiveContract(unittest.TestCase):
                 lines.append("endif()")
         harness = self.root / "run_ios_baseline_matrix.cmake"
         harness.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        batch = subprocess.run([cmake, "-P", str(harness)], capture_output=True, text=True, check=False)
+        batch = subprocess.run(
+            [cmake, "-P", str(harness)], capture_output=True, text=True, check=False, shell=False, timeout=60,
+        )
         self.assertEqual(batch.returncode, 0, batch.stderr + batch.stdout)
 
         # Also verify nova_validate_ios_baseline() exits non-zero with FATAL_ERROR on iOS 14.0.
@@ -773,10 +778,658 @@ class ArchiveContract(unittest.TestCase):
             [cmake, "-DNOVA_RUN_IOS_BASELINE_CHECK=ON",
              *(f"-D{k}={v}" for k, v in (valid | {"CMAKE_OSX_DEPLOYMENT_TARGET": "14.0", "NOVA_IOS_MIN_VERSION": "0x000e0000"}).items()),
              "-P", script],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, shell=False, timeout=60,
         )
         self.assertNotEqual(fatal.returncode, 0)
         self.assertIn("below 15.0", fatal.stderr)
+
+    def test_host_only_ios_display_haptics_zero_stl_adr0012(self):
+        """HOST-ONLY: Enforce strict ADR-0012 zero-STL boundary in ios_display_haptics.hpp and ios_host.hpp."""
+        ios_dir = Path(__file__).resolve().parent
+        forbidden_headers = (
+            "vector", "string", "string_view", "map", "unordered_map", "set", "unordered_set",
+            "list", "deque", "queue", "stack", "array", "functional", "algorithm", "memory",
+            "mutex", "shared_mutex", "thread", "future", "condition_variable", "iostream",
+            "sstream", "fstream", "optional", "variant", "any", "tuple", "regex", "chrono",
+        )
+        forbidden_tokens = (
+            "std::vector", "std::string", "std::function", "std::unique_ptr",
+            "std::shared_ptr", "std::map", "std::unordered_map", "std::optional",
+            "std::variant", "std::mutex", "std::thread", "std::cout", "std::cerr",
+        )
+        include_re = re.compile(r'^\s*#\s*include\s*<([^>]+)>', re.MULTILINE)
+        for name in ("ios_display_haptics.hpp", "ios_host.hpp"):
+            src = (ios_dir / name).read_text(encoding="utf-8")
+            includes = set(include_re.findall(src))
+            for bad_hdr in forbidden_headers:
+                self.assertNotIn(bad_hdr, includes, f"ADR-0012 violation: <{bad_hdr}> included in {name}")
+            for bad_tok in forbidden_tokens:
+                self.assertNotIn(bad_tok, src, f"ADR-0012 violation: {bad_tok} found in {name}")
+
+    def test_host_only_ios_host_objc_wiring_and_frameworks(self):
+        """HOST-ONLY: Verify Objective-C++ wiring in ios_host.mm, ios_host.hpp, and CMakeLists.txt."""
+        ios_dir = Path(__file__).resolve().parent
+        host_hpp = (ios_dir / "ios_host.hpp").read_text(encoding="utf-8")
+        host_mm = (ios_dir / "ios_host.mm").read_text(encoding="utf-8")
+        cmake_txt = (ios_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+
+        for symbol in (
+            "WillResignActive", "DidBecomeActive", "AudioSessionInterrupted", "AudioSessionResumed",
+            "ControllerConnected", "ControllerDisconnected",
+            "RequestHapticsPulse", "CancelAllHaptics", "IsHapticsMuted",
+            "DisplayMetricsGeneration", "ActiveRefreshRateHz", "QueryDisplayHapticsDiagnostics",
+        ):
+            self.assertIn(symbol, host_hpp, f"Missing {symbol} in ios_host.hpp")
+
+        for marker in (
+            '#include "ios_display_haptics.hpp"',
+            "#import <AVFoundation/AVFoundation.h>",
+            "#import <CoreHaptics/CoreHaptics.h>",
+            "#import <GameController/GameController.h>",
+            "#import <Metal/Metal.h>",
+            "NovaCoreHapticsDriver",
+            "GCHapticsLocalityLeftHandle",
+            "GCHapticsLocalityRightHandle",
+            "CHHapticEventTypeHapticContinuous",
+            "IosCoreHapticsSink",
+            "IosDisplayHapticsBridge",
+            "StageIosDisplayMetrics",
+            "RollbackDisplayMetrics",
+            "CommitDisplayMetrics",
+            "ScaleSafeAreaToDrawablePixels",
+            "CAFrameRateRangeMake",
+            "maximumFramesPerSecond",
+            "AVAudioSessionInterruptionNotification",
+            "GCControllerDidConnectNotification",
+            "GCControllerDidDisconnectNotification",
+            "NSProcessInfoPowerStateDidChangeNotification",
+            "OnWillResignActive",
+            "OnDidBecomeActive",
+            "OnDidEnterBackground",
+            "OnWillEnterForeground",
+            "OnAudioSessionInterrupted",
+            "OnControllerDisconnected",
+            "m_displayHaptics.Shutdown()",
+            "m_displayHaptics.TickHaptics(dt)",
+            "CoreText m_glyph;",
+            "MetalDevice",
+        ):
+            self.assertIn(marker, host_mm, f"Missing Objective-C++ wiring marker {marker!r} in ios_host.mm")
+
+        # Verify balanced Objective-C @interface/@implementation vs @end blocks and no ObjC exceptions (-fno-exceptions).
+        starts = len(re.findall(r"^\s*@(?:interface|implementation)\b", host_mm, re.MULTILINE))
+        ends = len(re.findall(r"^\s*@end\b", host_mm, re.MULTILINE))
+        self.assertGreaterEqual(starts, 10)
+        self.assertEqual(starts, ends, f"Unbalanced ObjC blocks in ios_host.mm: {starts} starts vs {ends} @end")
+        self.assertNotIn("@try", host_mm)
+        self.assertNotIn("@catch", host_mm)
+        self.assertNotIn("@throw", host_mm)
+
+        for fw in (
+            "nova_platform_core",
+            '"-framework CoreHaptics"',
+            '"-framework GameController"',
+            '"-framework AVFoundation"',
+            '"-framework Metal"',
+            '"-framework CoreText"',
+        ):
+            self.assertIn(fw, cmake_txt, f"Missing {fw} in shells/ios/CMakeLists.txt")
+
+    def test_host_only_ios_display_haptics_cpp_contract(self):
+        """HOST-ONLY (Windows/Linux/macOS): Build & run real C++20 zero-STL host contract tests for
+        shells/ios/ios_display_haptics.hpp against engine/platform/core/{display_metrics,haptics}.cpp.
+        Note: Real Mac/Xcode 27/iPhone Metal & CHHapticEngine hardware remains MAC-HANDOFF-REQUIRED.
+        """
+        cmake = shutil.which("cmake")
+        if not cmake:
+            self.skipTest("cmake not available on host PATH")
+
+        ios_dir = Path(__file__).resolve().parent
+        repo_root = ios_dir.parent.parent
+        override_root = os.environ.get("NOVA_IOS_TEST_BUILD_DIR", "").strip()
+        if override_root:
+            work_root = Path(override_root) / "ios_display_haptics_contract"
+            work_root.mkdir(parents=True, exist_ok=True)
+        else:
+            work_root = self.root / "ios_display_haptics_contract"
+            work_root.mkdir(parents=True, exist_ok=True)
+
+        src_dir = work_root / "src"
+        build_dir = work_root / "build"
+        src_dir.mkdir(parents=True, exist_ok=True)
+
+        test_cpp = r'''// Windows-portable C++20 zero-STL host contract tests for shells/ios/ios_display_haptics.hpp.
+// HOST CONTRACT ONLY: Mac / Xcode 27 / physical iPhone Metal & CHHapticEngine remain MAC-HANDOFF-REQUIRED.
+
+#include "ios_display_haptics.hpp"
+#include "ios_host.hpp"
+
+#include <foundation.hpp>
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace {
+
+using namespace nova;
+using namespace nova::pal;
+using namespace nova::ios_host;
+
+int gChecks = 0;
+int gFailures = 0;
+
+void Check(bool cond, const char* expr, int line) noexcept {
+    ++gChecks;
+    if (!cond) {
+        ++gFailures;
+        fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+    }
+}
+
+#define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
+
+bool ApproxEq(float a, float b, float eps = 1e-4f) noexcept {
+    return fabsf(a - b) <= eps;
+}
+
+struct FakeCoreHapticsBackend {
+    uint32_t dispatchCalls = 0u;
+    uint32_t stopAllCalls = 0u;
+    IosHapticsSinkStatus nextStatus = IosHapticsSinkStatus::Ok;
+    IosDualMotorCommand lastCommand{};
+    FixedArray<IosDualMotorCommand, kMaxGamepadSlots> slotCommands{};
+};
+
+IosHapticsSinkStatus FakeDispatch(void* ctx, const IosDualMotorCommand& cmd) noexcept {
+    auto* state = static_cast<FakeCoreHapticsBackend*>(ctx);
+    ++state->dispatchCalls;
+    state->lastCommand = cmd;
+    if (cmd.slotIndex < kMaxGamepadSlots) {
+        state->slotCommands[cmd.slotIndex] = cmd;
+    }
+    return state->nextStatus;
+}
+
+void FakeStopAll(void* ctx) noexcept {
+    auto* state = static_cast<FakeCoreHapticsBackend*>(ctx);
+    ++state->stopAllCalls;
+    for (uint32_t i = 0u; i < kMaxGamepadSlots; ++i) {
+        state->slotCommands[i] = {};
+    }
+}
+
+void TestDisplayMetricsSafeAreaProMotionCommitRollback() noexcept {
+    IosDisplayHapticsBridge bridge{};
+    CHECK(!bridge.HasCommittedDisplayMetrics());
+    CHECK(bridge.MetricsGeneration() == 0u);
+    CHECK(ApproxEq(bridge.ActiveDpiScale(), 1.0f));
+    CHECK(bridge.ActiveRefreshRateHz() == 60u);
+
+    // Pre-commit safe-area / ProMotion updates fail closed.
+    const auto preSafe = bridge.StageSafeAreaUpdate({59.0f, 34.0f, 0.0f, 0.0f});
+    CHECK(!preSafe && preSafe.GetError().code == ErrorCode::InvalidState);
+    const auto prePro = bridge.StageProMotionUpdate({});
+    CHECK(!prePro && prePro.GetError().code == ErrorCode::InvalidState);
+
+    // Orientation mapping check.
+    CHECK(MapUiKitInterfaceOrientation(kUiKitOrientationUnknown) == DisplayOrientation::Unknown);
+    CHECK(MapUiKitInterfaceOrientation(kUiKitOrientationPortrait) == DisplayOrientation::Portrait);
+    CHECK(MapUiKitInterfaceOrientation(kUiKitOrientationPortraitUpsideDown) == DisplayOrientation::PortraitUpsideDown);
+    CHECK(MapUiKitInterfaceOrientation(kUiKitOrientationLandscapeRight) == DisplayOrientation::LandscapeRight);
+    CHECK(MapUiKitInterfaceOrientation(kUiKitOrientationLandscapeLeft) == DisplayOrientation::LandscapeLeft);
+    CHECK(MapUiKitInterfaceOrientation(99u) == DisplayOrientation::Unknown);
+
+    // 1. iPhone 15 Pro portrait (393x852 pts @ 3x nativeScale, Dynamic Island top=59, Home Indicator bottom=34, ProMotion 120Hz).
+    const auto pro120 = BuildIosProMotionMetrics(120u, false);
+    CHECK(pro120 && pro120.Value().isProMotion && pro120.Value().EffectivePreferredHz() == 120u);
+    CHECK(pro120.Value().EffectivePreferredMinHz() == 30u && pro120.Value().EffectivePreferredMaxHz() == 120u);
+
+    const DisplaySafeAreaInsets dynamicIslandPortrait{59.0f, 34.0f, 0.0f, 0.0f};
+    const auto s1 = bridge.StageIosDisplayMetrics(
+        393.0, 852.0, 3.0f, dynamicIslandPortrait, pro120.Value(), 1u, DisplayOrientation::Portrait);
+    CHECK(s1 && s1.Value() == 1u);
+    CHECK(bridge.HasStagedDisplayMetrics() && bridge.StagedDisplayMetricsCount() == 1u);
+    CHECK(!bridge.HasCommittedDisplayMetrics() && bridge.MetricsGeneration() == 0u);
+    CHECK(bridge.PendingProMotion() != nullptr && bridge.PendingProMotion()->maximumFramesPerSecond == 120u);
+
+    const auto c1 = bridge.CommitDisplayMetrics();
+    CHECK(c1);
+    CHECK(c1.Value().metricsGeneration == 1u);
+    CHECK(c1.Value().logicalWidth == 393u && c1.Value().logicalHeight == 852u);
+    CHECK(c1.Value().physicalWidth == 1179u && c1.Value().physicalHeight == 2556u);
+    CHECK(ApproxEq(c1.Value().dpiScale, 3.0f));
+    CHECK(c1.Value().safeArea == dynamicIslandPortrait);
+    CHECK(c1.Value().orientation == DisplayOrientation::Portrait);
+    CHECK(bridge.ActiveProMotion().isProMotion && bridge.ActiveRefreshRateHz() == 120u);
+
+    const DisplaySafeAreaInsets scaledPixels = ScaleSafeAreaToDrawablePixels(c1.Value());
+    CHECK(ApproxEq(scaledPixels.top, 177.0f) && ApproxEq(scaledPixels.bottom, 102.0f));
+    CHECK(ApproxEq(scaledPixels.left, 0.0f) && ApproxEq(scaledPixels.right, 0.0f));
+
+    // 2. Rapid portrait -> landscape rotation transitions coalesced into one atomic commit.
+    const DisplaySafeAreaInsets dynamicIslandLandscape{0.0f, 21.0f, 59.0f, 59.0f};
+    const auto proLowPower = BuildIosProMotionMetrics(120u, true);
+    CHECK(proLowPower && proLowPower.Value().isProMotion && proLowPower.Value().lowPowerMode);
+    CHECK(proLowPower.Value().EffectivePreferredMaxHz() == 60u);
+    CHECK(proLowPower.Value().EffectivePreferredHz() == 60u);
+
+    CHECK(bridge.StageIosDisplayMetrics(600.0, 600.0, 3.0f, {20.0f, 20.0f, 20.0f, 20.0f}, pro120.Value(), 1u));
+    CHECK(bridge.StageIosDisplayMetrics(852.0, 393.0, 3.0f, dynamicIslandLandscape, proLowPower.Value(), 1u,
+                                        DisplayOrientation::LandscapeRight));
+    CHECK(bridge.StagedDisplayMetricsCount() == 2u);
+    CHECK(bridge.MetricsGeneration() == 1u); // Unchanged until commit.
+
+    const auto c2 = bridge.CommitDisplayMetrics();
+    CHECK(c2 && c2.Value().metricsGeneration == 2u);
+    CHECK(c2.Value().logicalWidth == 852u && c2.Value().logicalHeight == 393u);
+    CHECK(c2.Value().physicalWidth == 2556u && c2.Value().physicalHeight == 1179u);
+    CHECK(c2.Value().safeArea == dynamicIslandLandscape);
+    CHECK(c2.Value().orientation == DisplayOrientation::LandscapeRight);
+    CHECK(bridge.DisplayStats().coalescedCount == 1u);
+    CHECK(bridge.ActiveProMotion().lowPowerMode && bridge.ActiveRefreshRateHz() == 60u);
+
+    // 3. Explicit rollback preserves committed landscape metrics & ProMotion state.
+    const auto pro60 = BuildIosProMotionMetrics(60u, false);
+    CHECK(pro60 && !pro60.Value().isProMotion && pro60.Value().EffectivePreferredHz() == 60u);
+    CHECK(bridge.StageIosDisplayMetrics(1024.0, 1366.0, 2.0f, {24.0f, 20.0f, 0.0f, 0.0f}, pro60.Value(), 2u));
+    CHECK(bridge.HasStagedDisplayMetrics());
+    CHECK(bridge.RollbackDisplayMetrics());
+    CHECK(!bridge.HasStagedDisplayMetrics());
+    CHECK(!bridge.RollbackDisplayMetrics()); // Idempotent.
+    CHECK(bridge.MetricsGeneration() == 2u);
+    CHECK(bridge.CommittedDisplayMetrics().logicalWidth == 852u);
+    CHECK(bridge.ActiveProMotion().maximumFramesPerSecond == 120u);
+    CHECK(bridge.DisplayStats().rollbackCount == 1u);
+
+    // 4. Atomic ApplyAndCommitDisplayMetrics: failure rolls back, success commits monotonically.
+    const auto ipadSnap = BuildIosDisplayMetricsFromPixels(2048u, 2732u, 2.0f, {24.0f, 20.0f, 0.0f, 0.0f}, 2u,
+                                                           DisplayOrientation::Portrait);
+    CHECK(ipadSnap && ipadSnap.Value().logicalWidth == 1024u && ipadSnap.Value().logicalHeight == 1366u);
+    const auto failedApply = bridge.ApplyAndCommitDisplayMetrics(
+        ipadSnap.Value(), pro120.Value(), [](const DisplayMetricsSnapshot&) noexcept -> Result<void> {
+            return Error{ErrorCode::SurfaceLost, "Test", "Metal swapchain reconfigure deferred"};
+        });
+    CHECK(!failedApply && failedApply.GetError().code == ErrorCode::SurfaceLost);
+    CHECK(bridge.MetricsGeneration() == 2u);
+    CHECK(bridge.CommittedDisplayMetrics().logicalWidth == 852u);
+    CHECK(!bridge.HasStagedDisplayMetrics());
+
+    const auto okApply = bridge.ApplyAndCommitDisplayMetrics(
+        ipadSnap.Value(), pro120.Value(), [&](const DisplayMetricsSnapshot& pending) noexcept -> Result<void> {
+            if (bridge.MetricsGeneration() != 2u || pending.physicalWidth != 2048u) {
+                return Error{ErrorCode::InvalidState, "Test", "unexpected premature commit"};
+            }
+            return {};
+        });
+    CHECK(okApply && okApply.Value().metricsGeneration == 3u);
+    CHECK(bridge.CommittedDisplayMetrics().physicalWidth == 2048u);
+    CHECK(bridge.ActiveRefreshRateHz() == 120u);
+
+    // 5. FIFO CommitNextDisplayMetrics + StageSafeAreaUpdate + StageProMotionUpdate.
+    CHECK(bridge.StageSafeAreaUpdate({28.0f, 24.0f, 8.0f, 8.0f}));
+    CHECK(bridge.StageProMotionUpdate(pro60.Value()));
+    CHECK(bridge.StagedDisplayMetricsCount() == 2u);
+    const auto fifo1 = bridge.CommitNextDisplayMetrics();
+    CHECK(fifo1 && fifo1.Value().metricsGeneration == 4u && ApproxEq(bridge.ActiveSafeArea().top, 28.0f));
+    CHECK(bridge.ActiveProMotion().maximumFramesPerSecond == 120u);
+    const auto fifo2 = bridge.CommitNextDisplayMetrics();
+    CHECK(fifo2 && fifo2.Value().metricsGeneration == 5u && bridge.ActiveProMotion().maximumFramesPerSecond == 60u);
+}
+
+void TestDisplayMetricsFailClosedInvalidInputs() noexcept {
+    IosDisplayHapticsBridge bridge{};
+    const auto pro120 = BuildIosProMotionMetrics(120u, false);
+    CHECK(pro120);
+    CHECK(bridge.StageIosDisplayMetrics(393.0, 852.0, 3.0f, {59.0f, 34.0f, 0.0f, 0.0f}, pro120.Value(), 1u,
+                                        DisplayOrientation::Portrait));
+    CHECK(bridge.CommitDisplayMetrics());
+    const DisplayMetricsSnapshot preserved = bridge.CommittedDisplayMetrics();
+    const IosProMotionMetrics preservedPro = bridge.ActiveProMotion();
+    const uint64_t preservedGen = bridge.MetricsGeneration();
+
+    // Bad scales / bounds.
+    const float badScales[] = {0.0f, -1.0f, -3.0f, NAN, INFINITY, -INFINITY};
+    for (float s : badScales) {
+        const auto r = bridge.StageIosDisplayMetrics(393.0, 852.0, s, {0, 0, 0, 0}, pro120.Value());
+        CHECK(!r && r.GetError().code == ErrorCode::InvalidArgument);
+    }
+    CHECK(!bridge.StageIosDisplayMetrics(0.0, 852.0, 3.0f, {}, pro120.Value()));
+    CHECK(!bridge.StageIosDisplayMetrics(393.0, -10.0, 3.0f, {}, pro120.Value()));
+    CHECK(!bridge.StageIosDisplayMetrics(NAN, 852.0, 3.0f, {}, pro120.Value()));
+    CHECK(!bridge.StageIosDisplayMetrics(393.0, INFINITY, 3.0f, {}, pro120.Value()));
+
+    // Bad safe-area insets: NaN, +/-Inf, negative, out-of-bounds (logical 393x852).
+    const DisplaySafeAreaInsets badInsets[] = {
+        {-1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, -0.5f, 0.0f, 0.0f},
+        {0.0f, 0.0f, -2.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, -3.0f},
+        {NAN, 0.0f, 0.0f, 0.0f},
+        {0.0f, INFINITY, 0.0f, 0.0f},
+        {0.0f, 0.0f, -INFINITY, 0.0f},
+        {426.0f, 426.0f, 0.0f, 0.0f},  // top + bottom == 852 (zero usable height)
+        {500.0f, 400.0f, 0.0f, 0.0f},  // top + bottom > 852
+        {0.0f, 0.0f, 200.0f, 193.0f},  // left + right == 393 (zero usable width)
+        {0.0f, 0.0f, 250.0f, 200.0f},  // left + right > 393
+    };
+    for (const DisplaySafeAreaInsets& bad : badInsets) {
+        const auto direct = bridge.StageIosDisplayMetrics(393.0, 852.0, 3.0f, bad, pro120.Value());
+        CHECK(!direct && direct.GetError().code == ErrorCode::InvalidArgument);
+        const auto safeOnly = bridge.StageSafeAreaUpdate(bad);
+        CHECK(!safeOnly && safeOnly.GetError().code == ErrorCode::InvalidArgument);
+    }
+
+    // Bad ProMotion metrics.
+    CHECK(!BuildIosProMotionMetrics(0u, false));
+    CHECK(!BuildIosProMotionMetrics(241u, false));
+    CHECK(!BuildIosProMotionMetrics(120u, false, 80u, 60u, 70u));   // min > max
+    CHECK(!BuildIosProMotionMetrics(60u, false, 30u, 120u, 60u));   // max > screen max
+    CHECK(!BuildIosProMotionMetrics(120u, false, 30u, 120u, 20u));  // preferred < min
+    CHECK(!BuildIosProMotionMetrics(120u, false, 30u, 120u, 125u)); // preferred > max
+    IosProMotionMetrics badPro{};
+    badPro.maximumFramesPerSecond = 0u;
+    CHECK(!bridge.StageProMotionUpdate(badPro));
+
+    // Committed state must remain 100% untouched.
+    CHECK(!bridge.HasStagedDisplayMetrics());
+    CHECK(bridge.MetricsGeneration() == preservedGen);
+    CHECK(bridge.CommittedDisplayMetrics() == preserved);
+    CHECK(bridge.ActiveProMotion() == preservedPro);
+
+    // Queue capacity saturation (> 8 staged items fails closed without corrupting queue).
+    for (size_t i = 0u; i < kMaxStagedDisplayMetrics; ++i) {
+        CHECK(bridge.StageSafeAreaUpdate({static_cast<float>(i), 34.0f, 0.0f, 0.0f}));
+    }
+    const auto overflow = bridge.StageSafeAreaUpdate({10.0f, 34.0f, 0.0f, 0.0f});
+    CHECK(!overflow && overflow.GetError().code == ErrorCode::OutOfCapacity);
+    CHECK(bridge.StagedDisplayMetricsCount() == kMaxStagedDisplayMetrics);
+    CHECK(bridge.RollbackDisplayMetrics());
+    CHECK(bridge.CommittedDisplayMetrics() == preserved);
+}
+
+void TestHapticsClampingAndCoreHapticsSinkContract() noexcept {
+    // Direct intensity & duration clamping helpers.
+    CHECK(ApproxEq(ClampIosHapticsIntensity(-2.0f), 0.0f));
+    CHECK(ApproxEq(ClampIosHapticsIntensity(NAN), 0.0f));
+    CHECK(ApproxEq(ClampIosHapticsIntensity(INFINITY), 0.0f));
+    CHECK(ApproxEq(ClampIosHapticsIntensity(-INFINITY), 0.0f));
+    CHECK(ApproxEq(ClampIosHapticsIntensity(0.0f), 0.0f));
+    CHECK(ApproxEq(ClampIosHapticsIntensity(0.5f), 0.5f));
+    CHECK(ApproxEq(ClampIosHapticsIntensity(1.0f), 1.0f));
+    CHECK(ApproxEq(ClampIosHapticsIntensity(4.5f), 1.0f));
+    CHECK(ClampIosHapticsDurationMs(0u) == 0u);
+    CHECK(ClampIosHapticsDurationMs(250u) == 250u);
+    CHECK(ClampIosHapticsDurationMs(5000u) == 5000u);
+    CHECK(ClampIosHapticsDurationMs(15000u) == 5000u);
+
+    FakeCoreHapticsBackend backend{};
+    IosCoreHapticsSink sink{};
+    sink.SetBackend(&FakeDispatch, &FakeStopAll, &backend, IosHapticsBackendKind::GameControllerDualMotor);
+    CHECK(sink.IsAvailable());
+    CHECK(sink.BackendKind() == IosHapticsBackendKind::GameControllerDualMotor);
+
+    // Direct out-of-range slot rejection on sink (pad index >= 4).
+    sink.ApplyMotorState(kMaxGamepadSlots, 1u, {0.5f, 0.5f});
+    CHECK(sink.RejectedSlotCount() == 1u && backend.dispatchCalls == 0u);
+
+    IosDisplayHapticsBridge bridge(&sink);
+    const auto g0 = bridge.OnControllerConnected(0u, 0xCA01u, true);
+    const auto g3 = bridge.OnControllerConnected(3u, 0xCA04u, false); // unsupported haptics
+    CHECK(g0 && g0.Value() == 1u);
+    CHECK(g3 && g3.Value() == 1u);
+    CHECK(!bridge.OnControllerConnected(4u, 0xCA05u, true)); // pad index >= 4 rejected
+
+    // Fail-closed invalid pulse requests produce zero sink calls.
+    CHECK(!bridge.RequestPulse({0u, -0.1f, 0.5f, 200u, g0.Value()}));
+    CHECK(!bridge.RequestPulse({0u, NAN, 0.5f, 200u, g0.Value()}));
+    CHECK(!bridge.RequestPulse({0u, 0.5f, INFINITY, 200u, g0.Value()}));
+    CHECK(!bridge.RequestPulse({4u, 0.5f, 0.5f, 200u, 0u})); // pad index >= 4
+    CHECK(!bridge.RequestPulse({1u, 0.5f, 0.5f, 200u, 0u})); // disconnected
+    const auto stale = bridge.RequestPulse({0u, 0.5f, 0.5f, 200u, g0.Value() + 1u});
+    CHECK(!stale && stale.GetError().code == ErrorCode::StaleLease);
+    const auto unsup = bridge.RequestPulse({3u, 0.5f, 0.5f, 200u, g3.Value()});
+    CHECK(!unsup && unsup.GetError().code == ErrorCode::UnsupportedPlatform);
+    CHECK(backend.dispatchCalls == 0u);
+
+    // Clamping: motors > 1.0f clamp to 1.0f, duration > 5000ms clamps to 5000ms.
+    CHECK(bridge.RequestPulse({0u, 2.5f, 1.8f, 20000u, g0.Value()}));
+    const GamepadSlotState* slot0 = bridge.Haptics().Slot(0u);
+    CHECK(slot0 != nullptr && slot0->IsRumbleActive());
+    CHECK(ApproxEq(slot0->activeMotors.lowFreqMotor, 1.0f));
+    CHECK(ApproxEq(slot0->activeMotors.highFreqMotor, 1.0f));
+    CHECK(slot0->activeDurationMs == 5000u);
+    CHECK(bridge.Haptics().Metrics().pulsesClamped == 1u);
+    CHECK(backend.dispatchCalls == 1u);
+    CHECK(!backend.lastCommand.stopMotors && backend.lastCommand.IsActive());
+    CHECK(ApproxEq(backend.lastCommand.lowFreqIntensity, 1.0f));
+    CHECK(ApproxEq(backend.lastCommand.highFreqIntensity, 1.0f));
+    CHECK(ApproxEq(backend.lastCommand.highFreqSharpness, 1.0f));
+    CHECK(backend.lastCommand.durationMs == 5000u);
+
+    // Deterministic unscaled-dt expiry zeroes hardware motors at 5.0s.
+    CHECK(!bridge.TickHaptics(-0.1));
+    CHECK(!bridge.TickHaptics(NAN));
+    CHECK(bridge.TickHaptics(2.5));
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 1u && backend.dispatchCalls == 1u);
+    CHECK(bridge.TickHaptics(2.5));
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 0u);
+    CHECK(bridge.Haptics().Metrics().pulsesExpired == 1u);
+    CHECK(backend.dispatchCalls == 2u);
+    CHECK(backend.lastCommand.stopMotors && !backend.lastCommand.IsActive());
+    CHECK(ApproxEq(backend.lastCommand.lowFreqIntensity, 0.0f));
+    CHECK(ApproxEq(backend.lastCommand.highFreqIntensity, 0.0f));
+    CHECK(backend.lastCommand.durationMs == 0u);
+
+    // Backend disconnect status reconciled cleanly.
+    backend.nextStatus = IosHapticsSinkStatus::ControllerDisconnected;
+    CHECK(bridge.RequestPulse({0u, 0.4f, 0.6f, 600u, g0.Value()}));
+    CHECK(sink.DisconnectErrorCount() == 1u);
+    bridge.ReconcileSinkSignals(sink);
+    CHECK(bridge.Haptics().Slot(0u) != nullptr && !bridge.Haptics().Slot(0u)->connected);
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 0u);
+    CHECK(bridge.Haptics().Metrics().pulsesCanceledByDisconnect == 1u);
+
+    // Backend audio interruption / engine-not-running status reconciled cleanly.
+    backend.nextStatus = IosHapticsSinkStatus::Ok;
+    const auto g1 = bridge.OnControllerConnected(1u, 0xCA02u, true);
+    CHECK(g1);
+    backend.nextStatus = IosHapticsSinkStatus::AudioSessionInterrupted;
+    CHECK(bridge.RequestPulse({1u, 0.5f, 0.5f, 500u, g1.Value()}));
+    CHECK(sink.InterruptionErrorCount() == 1u);
+    bridge.ReconcileSinkSignals(sink);
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 0u);
+
+    sink.Shutdown();
+    CHECK(!sink.IsAvailable() && backend.stopAllCalls == 1u);
+}
+
+void TestMandatoryAutoMuteLifecycleAndShutdown() noexcept {
+    FakeCoreHapticsBackend backend{};
+    IosCoreHapticsSink sink{};
+    sink.SetBackend(&FakeDispatch, &FakeStopAll, &backend, IosHapticsBackendKind::GameControllerDualMotor);
+    IosDisplayHapticsBridge bridge(&sink);
+
+    const auto g0 = bridge.OnControllerConnected(0u, 0x101u, true);
+    const auto g1 = bridge.OnControllerConnected(1u, 0x202u, true);
+    CHECK(g0 && g1);
+
+    // 1. OnWillResignActive auto-mutes all active slots and writes zero-motor commands.
+    CHECK(bridge.RequestPulse({0u, 0.8f, 0.3f, 1000u, g0.Value()}));
+    CHECK(bridge.RequestPulse({1u, 0.2f, 0.9f, 1000u, g1.Value()}));
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 2u);
+
+    bridge.OnWillResignActive();
+    CHECK(bridge.IsHapticsMuted() && bridge.IsResignedActive());
+    CHECK(bridge.HasHapticsMuteReason(HapticsMuteReason::FocusLost));
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 0u);
+    CHECK(backend.slotCommands[0u].stopMotors && backend.slotCommands[1u].stopMotors);
+    CHECK(bridge.Haptics().Metrics().pulsesCanceledByMute == 2u);
+    CHECK(!bridge.RequestPulse({0u, 0.5f, 0.5f, 200u, g0.Value()})); // rejected while muted
+
+    // 2. Overlapping OnDidEnterBackground: OnWillEnterForeground MUST keep muted while still resignedActive.
+    bridge.OnDidEnterBackground();
+    CHECK(bridge.IsInBackground() && bridge.HasHapticsMuteReason(HapticsMuteReason::Background));
+    bridge.OnWillEnterForeground();
+    CHECK(!bridge.IsInBackground() && bridge.IsResignedActive() && bridge.IsHapticsMuted());
+    CHECK(!bridge.RequestPulse({0u, 0.5f, 0.5f, 200u, g0.Value()}));
+    bridge.OnDidBecomeActive();
+    CHECK(!bridge.IsHapticsMuted() && !bridge.IsResignedActive());
+
+    // Standalone OnDidEnterBackground auto-mutes active rumble.
+    CHECK(bridge.RequestPulse({0u, 0.7f, 0.7f, 1000u, g0.Value()}));
+    bridge.OnDidEnterBackground();
+    CHECK(bridge.IsHapticsMuted() && bridge.HasHapticsMuteReason(HapticsMuteReason::Background));
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 0u && backend.slotCommands[0u].stopMotors);
+    bridge.OnWillEnterForeground();
+    CHECK(!bridge.IsHapticsMuted());
+
+    // 3. OnAudioSessionInterrupted auto-mutes active rumble and survives unrelated OnPaused(false).
+    CHECK(bridge.RequestPulse({0u, 0.6f, 0.5f, 1000u, g0.Value()}));
+    bridge.OnAudioSessionInterrupted(true);
+    CHECK(bridge.IsHapticsMuted() && bridge.IsAudioSessionInterrupted());
+    CHECK(bridge.HasHapticsMuteReason(HapticsMuteReason::Paused));
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 0u && backend.slotCommands[0u].stopMotors);
+    bridge.OnPaused(false);
+    CHECK(bridge.IsHapticsMuted() && bridge.IsAudioSessionInterrupted()); // still muted!
+    CHECK(!bridge.RequestPulse({0u, 0.5f, 0.5f, 200u, g0.Value()}));
+    bridge.OnAudioSessionInterruptionEnded();
+    CHECK(!bridge.IsHapticsMuted() && !bridge.IsAudioSessionInterrupted());
+
+    // 4. OnControllerDisconnected cancels only the disconnected slot, bumps gen, preserves other slot.
+    CHECK(bridge.RequestPulse({0u, 0.5f, 0.5f, 1000u, g0.Value()}));
+    CHECK(bridge.RequestPulse({1u, 0.9f, 0.2f, 1000u, g1.Value()}));
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 2u);
+    const auto disc1 = bridge.OnControllerDisconnected(1u);
+    CHECK(disc1 && disc1.Value() > g1.Value());
+    CHECK(backend.slotCommands[1u].stopMotors);
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 1u); // slot 0 still active
+    CHECK(!backend.slotCommands[0u].stopMotors);
+    CHECK(bridge.Haptics().Metrics().pulsesCanceledByDisconnect == 1u);
+
+    // 5. Shutdown immediately mutes, zeroes remaining motors, disconnects all slots, and latches fail-closed.
+    const uint64_t zerosBeforeShutdown = sink.ZeroWriteCount();
+    bridge.Shutdown();
+    CHECK(bridge.IsShutDown() && bridge.IsHapticsMuted());
+    CHECK(bridge.Haptics().ActiveRumbleCount() == 0u);
+    CHECK(bridge.Haptics().ConnectedCount() == 0u);
+    CHECK(backend.slotCommands[0u].stopMotors);
+    CHECK(sink.ZeroWriteCount() > zerosBeforeShutdown);
+
+    // Late lifecycle resumes / connects / pulses after Shutdown MUST stay muted and fail-closed.
+    bridge.OnDidBecomeActive();
+    bridge.OnWillEnterForeground();
+    bridge.OnAudioSessionInterruptionEnded();
+    bridge.OnPaused(false);
+    bridge.OnOccluded(false);
+    CHECK(bridge.IsHapticsMuted());
+    CHECK(!bridge.OnControllerConnected(0u, 0x999u, true));
+    CHECK(!bridge.RequestPulse({0u, 0.5f, 0.5f, 100u, 0u}));
+
+    // Diagnostics formatting check.
+    const IosDisplayHapticsDiagnostics diag = bridge.SnapshotDiagnostics();
+    CHECK(diag.shutDown && diag.hapticsMuted && diag.connectedGamepads == 0u && diag.activeRumbles == 0u);
+    CHECK(diag.pulsesCanceledByMute >= 5u && diag.pulsesCanceledByDisconnect == 1u);
+    char line[320]{};
+    const size_t len = FormatIosDisplayHapticsDiagnostics(line, sizeof(line), diag);
+    CHECK(len > 0u);
+    CHECK(strstr(line, "hapticsMuted=1") != nullptr);
+    CHECK(strstr(line, "muteCancels=") != nullptr);
+    CHECK(strstr(line, "disconnectCancels=1") != nullptr);
+
+    sink.Shutdown();
+    CHECK(backend.stopAllCalls == 1u);
+}
+
+void TestHeapAllocatorZeroLeaks() noexcept {
+    HeapAllocator heap;
+    {
+        auto sink = MakeUnique<IosCoreHapticsSink>(heap.Context());
+        auto bridge = MakeUnique<IosDisplayHapticsBridge>(heap.Context(), sink.Get());
+        CHECK(sink && bridge);
+        const auto pro = BuildIosProMotionMetrics(120u, false);
+        CHECK(pro);
+        CHECK(bridge->StageIosDisplayMetrics(393.0, 852.0, 3.0f, {59.0f, 34.0f, 0.0f, 0.0f}, pro.Value()));
+        CHECK(bridge->CommitDisplayMetrics());
+        const auto g0 = bridge->OnControllerConnected(0u, 0xBEEFu, true);
+        CHECK(g0);
+        CHECK(bridge->RequestPulse({0u, 0.75f, 0.5f, 400u, g0.Value()}));
+        bridge->OnWillResignActive();
+        bridge->Shutdown();
+        sink->Shutdown();
+    }
+    CHECK(heap.ActiveBytes() == 0u && heap.ActiveCount() == 0u);
+}
+
+} // namespace
+
+int main() {
+    TestDisplayMetricsSafeAreaProMotionCommitRollback();
+    TestDisplayMetricsFailClosedInvalidInputs();
+    TestHapticsClampingAndCoreHapticsSinkContract();
+    TestMandatoryAutoMuteLifecycleAndShutdown();
+    TestHeapAllocatorZeroLeaks();
+
+    printf("IOS_DISPLAY_HAPTICS %s checks=%d failures=%d leaks=0 (WINDOWS HOST CONTRACT ONLY)\n",
+           gFailures == 0 ? "PASS" : "FAIL", gChecks, gFailures);
+    return gFailures == 0 ? 0 : 1;
+}
+'''
+        (src_dir / "test_ios_display_haptics.cpp").write_text(test_cpp, encoding="utf-8")
+
+        cmake_lists = f'''cmake_minimum_required(VERSION 3.22)
+project(NovaIosDisplayHapticsHostContract LANGUAGES CXX)
+if(MSVC)
+    string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${{CMAKE_CXX_FLAGS}}")
+endif()
+add_executable(nova_ios_display_haptics_host_test
+    "${{(CMAKE_CURRENT_SOURCE_DIR)}}/test_ios_display_haptics.cpp"
+    "{(repo_root / "engine/foundation/nova_foundation.cpp").as_posix()}"
+    "{(repo_root / "engine/platform/core/display_metrics.cpp").as_posix()}"
+    "{(repo_root / "engine/platform/core/haptics.cpp").as_posix()}"
+)
+target_compile_features(nova_ios_display_haptics_host_test PRIVATE cxx_std_20)
+set_target_properties(nova_ios_display_haptics_host_test PROPERTIES CXX_EXTENSIONS OFF)
+target_include_directories(nova_ios_display_haptics_host_test PRIVATE
+    "{ios_dir.as_posix()}"
+    "{(repo_root / "engine/foundation").as_posix()}"
+    "{(repo_root / "engine/platform/core").as_posix()}"
+)
+if(MSVC)
+    target_compile_options(nova_ios_display_haptics_host_test PRIVATE /W4 /WX /permissive- /utf-8 /GR- /EHs-c-)
+else()
+    target_compile_options(nova_ios_display_haptics_host_test PRIVATE -Wall -Wextra -Werror -fno-rtti -fno-exceptions)
+endif()
+'''
+        cmake_lists = cmake_lists.replace("${(CMAKE_CURRENT_SOURCE_DIR)}", "${CMAKE_CURRENT_SOURCE_DIR}")
+        (src_dir / "CMakeLists.txt").write_text(cmake_lists, encoding="utf-8")
+
+        configure = subprocess.run(
+            [cmake, "-S", str(src_dir), "-B", str(build_dir)],
+            capture_output=True, text=True, check=False, shell=False, timeout=120,
+        )
+        self.assertEqual(configure.returncode, 0, configure.stdout + configure.stderr)
+
+        build = subprocess.run(
+            [cmake, "--build", str(build_dir), "--config", "Release", "--target", "nova_ios_display_haptics_host_test"],
+            capture_output=True, text=True, check=False, shell=False, timeout=180,
+        )
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+
+        candidates = [
+            build_dir / "Release" / "nova_ios_display_haptics_host_test.exe",
+            build_dir / "nova_ios_display_haptics_host_test.exe",
+            build_dir / "Release" / "nova_ios_display_haptics_host_test",
+            build_dir / "nova_ios_display_haptics_host_test",
+        ]
+        exe = next((p for p in candidates if p.is_file()), None)
+        self.assertIsNotNone(exe, f"Compiled test binary not found under {build_dir}")
+
+        run = subprocess.run([str(exe)], capture_output=True, text=True, check=False, shell=False, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("IOS_DISPLAY_HAPTICS PASS", run.stdout)
+        self.assertIn("failures=0 leaks=0", run.stdout)
 
 
 if __name__ == "__main__":

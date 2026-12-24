@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import tempfile
 import unittest
 from unittest import mock
 import zlib
+
+sys.dont_write_bytecode = True
 
 CLI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CLI_DIR.parents[1]
@@ -25,8 +28,10 @@ from qa_core.pipeline import (
     _install_qa,
     _qa_output_identity,
     _resolve_export,
+    audit_exported_shaders,
     run_headless_build,
     run_project_preflight,
+    validate_exported_shaders,
 )
 from nova_qa import main as qa_main
 from qa_core.runner import audit_link_map, audit_native_pe_imports, audit_wasm_imports, validate_png_bytes
@@ -1358,6 +1363,471 @@ class TestQaCli(unittest.TestCase):
         warn_codes = {w["code"] for w in loc_audit["missingKeyWarnings"]}
         self.assertIn("locale_missing_keys", warn_codes)
         self.assertIn("locale_empty_translation", warn_codes)
+
+    @staticmethod
+    def _reseal_nvsh(blob: bytearray) -> bytes:
+        blob[56:88] = bytes(32)
+        blob[56:88] = hashlib.sha256(blob).digest()
+        return bytes(blob)
+
+    @classmethod
+    def _make_valid_dxil_nvsh_v1(cls) -> bytes:
+        from nova_builder.shader_inspect import (
+            BACKEND_D3D12,
+            NVSH_HEADER_SIZE,
+            NVSH_MAGIC,
+            NVSH_V1_ENTRY_SIZE,
+            NVSH_V1_VERSION,
+            PAYLOAD_FMT_DXIL,
+            STAGE_VERTEX,
+            SURFACE_DIRECT,
+        )
+
+        profile = (1 << 16) | 0x0060  # VS 6.0
+        dxil_payload = struct.pack(
+            "<4s16s5I4sIc4sIII4sIII4s",
+            b"DXBC",
+            b"\x22" * 16,
+            1,
+            85,
+            2,
+            40,
+            49,
+            b"TEST",
+            1,
+            b"x",
+            b"DXIL",
+            28,
+            profile,
+            7,
+            b"DXIL",
+            0x100,
+            16,
+            4,
+            b"BC\xc0\xde",
+        )
+        sid, vk, ep = b"Dx.VS", b"dx_vs_01", b"VSMain"
+        strings = bytearray()
+        sid_off = len(strings)
+        strings.extend(sid + b"\x00")
+        vk_off = len(strings)
+        strings.extend(vk + b"\x00")
+        ep_off = len(strings)
+        strings.extend(ep + b"\x00")
+
+        payload_sha = hashlib.sha256(dxil_payload).digest()
+        layout_sha = b"\x33" * 32
+        refl_sha = b"\x44" * 32
+
+        vh = hashlib.sha256()
+        vh.update(b"NVSHVAR1")
+        for part in (sid, vk, ep):
+            vh.update(struct.pack("<Q", len(part)))
+            vh.update(part)
+        vh.update(struct.pack("<IBBBB", STAGE_VERTEX, BACKEND_D3D12, PAYLOAD_FMT_DXIL, SURFACE_DIRECT, 1))
+        vh.update(layout_sha)
+        vh.update(payload_sha)
+        vhash64 = struct.unpack_from("<Q", vh.digest(), 0)[0] or 1
+
+        entry_off = NVSH_HEADER_SIZE
+        string_off = entry_off + NVSH_V1_ENTRY_SIZE
+        payload_off = (string_off + len(strings) + 3) & ~3
+        total_size = payload_off + len(dxil_payload)
+
+        buf = bytearray(total_size)
+        struct.pack_into(
+            "<IHHIBxxx10I",
+            buf,
+            0,
+            NVSH_MAGIC,
+            NVSH_V1_VERSION,
+            0,
+            NVSH_HEADER_SIZE,
+            BACKEND_D3D12,
+            total_size,
+            1,
+            entry_off,
+            0,
+            string_off,
+            0,
+            string_off,
+            string_off,
+            len(strings),
+            payload_off,
+        )
+        struct.pack_into(
+            "<7I4BI4H7IQ",
+            buf,
+            entry_off,
+            sid_off, len(sid),
+            vk_off, len(vk),
+            ep_off, len(ep),
+            STAGE_VERTEX,
+            BACKEND_D3D12,
+            PAYLOAD_FMT_DXIL,
+            SURFACE_DIRECT,
+            0,
+            1,  # compiled
+            0, 1, 2, 0,
+            payload_off, len(dxil_payload),
+            0, 0, 0, 0,
+            0,
+            vhash64,
+        )
+        buf[entry_off + 80 : entry_off + 112] = payload_sha
+        buf[entry_off + 112 : entry_off + 144] = refl_sha
+        buf[entry_off + 144 : entry_off + 176] = layout_sha
+        buf[string_off : string_off + len(strings)] = strings
+        buf[payload_off : payload_off + len(dxil_payload)] = dxil_payload
+        return cls._reseal_nvsh(buf)
+
+    @classmethod
+    def _make_valid_metal_nvsh_v2(cls) -> bytes:
+        from nova_builder.shader_inspect import STAGE_FRAGMENT, STAGE_VERTEX, SURFACE_DIRECT
+
+        min_ios = 15 << 16
+        msl_ver = (2 << 16) | (4 << 8)
+        funcs = [(0, b"vsMain"), (1, b"fsMain")]
+        records = b"".join(
+            struct.pack("<I4s5H4sH7s4sHB4s", 42, b"VERS", 8, 2, 4, 2, 4, b"NAME", 7, name + b"\x00", b"TYPE", 1, kind, b"ENDT")
+            for kind, name in funcs
+        )
+        mtlb = bytearray(92) + records + bytes(4)
+        struct.pack_into("<4s5HBBQQQ", mtlb, 0, b"MTLB", 1, 2, 6, 0x8200, 15, 0, 0, len(mtlb), 88, len(records))
+        struct.pack_into("<QQI", mtlb, 72, 92 + len(records), 4, len(funcs))
+        mtlb_bytes = bytes(mtlb)
+        mtlb_sha = hashlib.sha256(mtlb_bytes).digest()
+
+        stage_specs = [
+            (b"\x11" * 32, STAGE_VERTEX, b"vsMain", [(0, 0, 0, 1, 2)]),
+            (b"\x22" * 32, STAGE_FRAGMENT, b"fsMain", [(0, 0, 0, 2, 0), (0, 1, 0, 3, 0)]),
+        ]
+        all_maps = [row for _, _, _, bnds in stage_specs for row in bnds]
+        names_blob = b"".join(ep for _, _, ep, _ in stage_specs)
+        lib_off = 88 + 128 * len(stage_specs)
+        map_off = lib_off + 48
+        names_off = map_off + 20 * len(all_maps)
+        payload_off = (names_off + len(names_blob) + 7) & ~7
+        total_size = payload_off + len(mtlb_bytes)
+
+        buf = bytearray(total_size)
+        struct.pack_into(
+            "<4sHHI4B10I",
+            buf,
+            0,
+            b"NVSH", 2, 0, 88, 5, 1, 1, 0,
+            total_size, len(stage_specs), 88, 1, lib_off, len(all_maps), map_off, names_off, len(names_blob), payload_off,
+        )
+        name_cursor = names_off
+        map_cursor = 0
+        for idx, (key, stage_bit, ep_bytes, bnds) in enumerate(stage_specs):
+            row_off = 88 + idx * 128
+            struct.pack_into(
+                "<32s32s32sBBH5IQ",
+                buf,
+                row_off,
+                key, b"\xaa" * 32, b"\xbb" * 32,
+                stage_bit, SURFACE_DIRECT, 0, 0,
+                name_cursor, len(ep_bytes), map_cursor, len(bnds), 0,
+            )
+            buf[name_cursor : name_cursor + len(ep_bytes)] = ep_bytes
+            name_cursor += len(ep_bytes)
+            map_cursor += len(bnds)
+
+        struct.pack_into("<32s4I", buf, lib_off, mtlb_sha, payload_off, len(mtlb_bytes), min_ios, msl_ver)
+        for idx, row in enumerate(all_maps):
+            struct.pack_into("<5I", buf, map_off + idx * 20, *row)
+        buf[payload_off : payload_off + len(mtlb_bytes)] = mtlb_bytes
+        return cls._reseal_nvsh(buf)
+
+    def test_shader_audit_passes_valid_exported_nvsh_across_all_backends(self) -> None:
+        from nova_builder.prewarm_v2 import build_default_builtin_prewarm_v2
+
+        # 1. Production builtin bundles via prewarm_v2 (WebGL2, GLES3, Vulkan).
+        for target, gpu_backend, exp_nvsh_backend, exp_format in (
+            ("web", "WebGL2", "WebGL2", "GlslEs300"),
+            ("android", "GLES3", "WebGL2", "GlslEs300"),
+            ("android", "Vulkan", "Vulkan", "Spirv13"),
+        ):
+            with self.subTest(target=target, backend=gpu_backend):
+                exp_dir = self.tmp / f"exp_{target}_{gpu_backend}"
+                prewarm_obj, nvsh_files = build_default_builtin_prewarm_v2(
+                    target=target, backend_type=gpu_backend, build_id="qa-shader-test-01",
+                )
+                artifacts = []
+                for rel, raw in sorted(nvsh_files.items()):
+                    dst = exp_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(raw)
+                    artifacts.append({"path": rel, "sha256": hashlib.sha256(raw).hexdigest()})
+                manifest = {
+                    "prewarmManifest": {"schemaVersion": 2, "path": f"shaders/{target}/{gpu_backend}/pso_prewarm.json"},
+                    "artifacts": artifacts,
+                }
+                caps = {"target": target, "gpuBackend": gpu_backend}
+
+                audit1 = validate_exported_shaders(exp_dir, caps, manifest=manifest)
+                audit2 = validate_exported_shaders(exp_dir, caps, manifest=manifest)
+                self.assertEqual(audit1, audit2)
+                self.assertTrue(audit1["ok"])
+                self.assertEqual(audit1["packageCount"], len(nvsh_files))
+                self.assertEqual(audit1["validCount"], len(nvsh_files))
+                self.assertEqual(audit1["backends"], [exp_nvsh_backend])
+                self.assertEqual(audit1["payloadFormats"], [exp_format])
+                self.assertEqual(audit1["errors"], [])
+                self.assertEqual(prewarm_obj["backendType"], gpu_backend)
+
+        # 2. Windows D3D12 (NVSH v1 DXIL) and iOS Metal (NVSH v2 MTLB).
+        for target, gpu_backend, exp_ver, exp_fmt, blob in (
+            ("windows", "D3D12", 1, "Dxil", self._make_valid_dxil_nvsh_v1()),
+            ("ios", "Metal", 2, "MetalLibrary", self._make_valid_metal_nvsh_v2()),
+        ):
+            with self.subTest(target=target, backend=gpu_backend):
+                exp_dir = self.tmp / f"exp_{target}_{gpu_backend}"
+                rel = f"shaders/{target}/{gpu_backend}/builtin.nvsh"
+                dst = exp_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(blob)
+                manifest = {
+                    "prewarmManifest": {"schemaVersion": 2},
+                    "artifacts": [{"path": rel, "sha256": hashlib.sha256(blob).hexdigest()}],
+                }
+                audit = validate_exported_shaders(
+                    exp_dir, {"target": target, "gpuBackend": gpu_backend}, manifest=manifest,
+                )
+                self.assertTrue(audit["ok"])
+                self.assertEqual(audit["packageCount"], 1)
+                self.assertEqual(audit["validCount"], 1)
+                self.assertEqual(audit["backends"], [gpu_backend])
+                self.assertEqual(audit["payloadFormats"], [exp_fmt])
+                self.assertEqual(audit["packages"][0]["formatVersion"], exp_ver)
+                self.assertEqual(audit["errors"], [])
+
+    def test_run_headless_build_records_shader_audit_for_valid_exported_nvsh(self) -> None:
+        from nova_builder.prewarm_v2 import build_default_builtin_prewarm_v2
+
+        out = self.tmp / "out_valid_nvsh"
+        caps, _ = _resolve_export(FIXTURE_DIR, "web", "release-2d-web-static", None, None)
+        identity = {"target": caps["target"], "profile": caps["profile"], "buildId": "nova-qa-shader-valid-01"}
+        _, nvsh_files = build_default_builtin_prewarm_v2(
+            target="web", backend_type="WebGL2", build_id=identity["buildId"],
+        )
+        self.assertGreaterEqual(len(nvsh_files), 1)
+
+        def invoke(argv, **kwargs):
+            if "cook" in argv:
+                return 0, json.dumps({"tree": "d" * 64}), ""
+            if "export" in argv:
+                dest = Path(argv[argv.index("--out") + 1])
+                dest.mkdir()
+                artifacts = []
+                for rel, raw in sorted(nvsh_files.items()):
+                    dst = dest / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(raw)
+                    artifacts.append({"path": rel, "sha256": hashlib.sha256(raw).hexdigest()})
+                (dest / "build-manifest.json").write_text(
+                    json.dumps({
+                        **identity,
+                        "capabilityTable": caps,
+                        "prewarmManifest": {"schemaVersion": 2, "path": "shaders/web/WebGL2/pso_prewarm.json"},
+                        "artifacts": artifacts,
+                    }),
+                    encoding="utf-8",
+                )
+                return 0, json.dumps({**identity, "ok": True, "backend": caps["gpuBackend"]}), ""
+            if "validate" in argv:
+                return 0, '{"ok": true}', ""
+            if "--build" in argv:
+                build = Path(argv[argv.index("--build") + 1])
+                (build / "bin").mkdir(parents=True)
+                (build / "nova_qa_runner.map").write_text("libnova_test.a(test.o)", encoding="utf-8")
+                for name in ("nova_qa_runner", "nova_qa_purity_probe"):
+                    for ext in (".js", ".wasm"):
+                        (build / "bin" / (name + ext)).write_bytes(b"artifact")
+                return 0, "", ""
+            if argv[0] == "node":
+                return 0, "NOVA_QA_PURITY ok leaks=0", ""
+            return 0, "", ""
+
+        with mock.patch("qa_core.pipeline.run_argv", side_effect=invoke), \
+                mock.patch("qa_core.pipeline.verify_cooked_bundle_dir"), \
+                mock.patch("qa_core.pipeline.audit_wasm_imports", return_value={"ok": True}):
+            result = run_headless_build(project_dir=FIXTURE_DIR, out_dir=out)
+
+        shader_audit = result["shaderAudit"]
+        self.assertTrue(shader_audit["ok"])
+        self.assertEqual(shader_audit["packageCount"], len(nvsh_files))
+        self.assertEqual(shader_audit["validCount"], len(nvsh_files))
+        self.assertEqual(shader_audit["backends"], ["WebGL2"])
+        self.assertEqual(shader_audit["payloadFormats"], ["GlslEs300"])
+        self.assertEqual(shader_audit["errors"], [])
+        persisted = json.loads((out / "qa-build-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["shaderAudit"], shader_audit)
+
+    def test_shader_audit_fails_closed_on_corrupt_truncated_and_wrong_backend_nvsh(self) -> None:
+        from nova_builder.prewarm_v2 import build_default_builtin_prewarm_v2
+
+        _, web_nvsh = build_default_builtin_prewarm_v2(target="web", backend_type="WebGL2", build_id="neg-web")
+        _, vk_nvsh = build_default_builtin_prewarm_v2(target="android", backend_type="Vulkan", build_id="neg-vk")
+        valid_web_bytes = next(iter(web_nvsh.values()))
+        valid_vk_bytes = next(iter(vk_nvsh.values()))
+
+        corrupt_checksum = bytearray(valid_web_bytes)
+        corrupt_checksum[-1] ^= 0xFF
+
+        cases = [
+            ("corrupt_checksum", {"target": "web", "gpuBackend": "WebGL2"}, bytes(corrupt_checksum), "nvsh_corrupt_table"),
+            ("truncated_body", {"target": "web", "gpuBackend": "WebGL2"}, valid_web_bytes[:-16], "nvsh_truncated"),
+            ("empty_file", {"target": "web", "gpuBackend": "WebGL2"}, b"", "nvsh_truncated"),
+            ("bad_magic", {"target": "web", "gpuBackend": "WebGL2"}, b"NOPE" + valid_web_bytes[4:], "nvsh_bad_magic"),
+            ("wrong_backend", {"target": "web", "gpuBackend": "WebGL2"}, valid_vk_bytes, "shader_backend_mismatch"),
+            ("wrong_version_for_metal", {"target": "ios", "gpuBackend": "Metal"}, valid_web_bytes, "shader_version_mismatch"),
+        ]
+
+        for name, caps, blob, expected_err_code in cases:
+            with self.subTest(case=name):
+                exp_dir = self.tmp / f"bad_{name}"
+                nvsh_path = exp_dir / "shaders" / "builtin.nvsh"
+                nvsh_path.parent.mkdir(parents=True, exist_ok=True)
+                nvsh_path.write_bytes(blob)
+
+                with self.assertRaises(QaBuildError) as ctx:
+                    validate_exported_shaders(exp_dir, caps)
+                self.assertEqual(ctx.exception.step, "03_shader_audit")
+                self.assertEqual(ctx.exception.code, "shader_package_invalid")
+                audit = ctx.exception.details["shaderAudit"]
+                self.assertFalse(audit["ok"])
+                self.assertEqual(audit["packageCount"], 1)
+                self.assertEqual(audit["validCount"], 0)
+                self.assertTrue(
+                    any(e["code"] == expected_err_code for e in audit["errors"]),
+                    f"Expected error code {expected_err_code!r}, got {audit['errors']}",
+                )
+
+        # Manifest SHA-256 mismatch also fails closed.
+        exp_sha = self.tmp / "bad_manifest_sha"
+        rel = "shaders/web/WebGL2/builtin.nvsh"
+        (exp_sha / rel).parent.mkdir(parents=True, exist_ok=True)
+        (exp_sha / rel).write_bytes(valid_web_bytes)
+        with self.assertRaises(QaBuildError) as ctx:
+            validate_exported_shaders(
+                exp_sha,
+                {"target": "web", "gpuBackend": "WebGL2"},
+                manifest={"artifacts": [{"path": rel, "sha256": "0" * 64}]},
+            )
+        self.assertEqual(ctx.exception.code, "shader_package_invalid")
+        self.assertEqual(ctx.exception.details["shaderAudit"]["errors"][0]["code"], "manifest_sha256_mismatch")
+
+    def test_run_headless_build_blocks_publication_on_corrupt_or_truncated_nvsh(self) -> None:
+        from nova_builder.prewarm_v2 import build_default_builtin_prewarm_v2
+
+        out = self.tmp / "out"
+        self._qa_tree(out, "keep-previous")
+        caps, _ = _resolve_export(FIXTURE_DIR, "web", "release-2d-web-static", None, None)
+        identity = {"target": caps["target"], "profile": caps["profile"], "buildId": "nova-qa-shader-corrupt-01"}
+        _, web_nvsh = build_default_builtin_prewarm_v2(
+            target="web", backend_type="WebGL2", build_id=identity["buildId"],
+        )
+        rel, raw = next(iter(web_nvsh.items()))
+        truncated = raw[:-12]
+
+        def invoke(argv, **kwargs):
+            if "cook" in argv:
+                return 0, json.dumps({"tree": "f" * 64}), ""
+            if "export" in argv:
+                dest = Path(argv[argv.index("--out") + 1])
+                dest.mkdir()
+                dst = dest / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(truncated)
+                (dest / "build-manifest.json").write_text(
+                    json.dumps({
+                        **identity,
+                        "capabilityTable": caps,
+                        "prewarmManifest": {"schemaVersion": 2},
+                        "artifacts": [{"path": rel, "sha256": hashlib.sha256(truncated).hexdigest()}],
+                    }),
+                    encoding="utf-8",
+                )
+                return 0, json.dumps({**identity, "ok": True, "backend": caps["gpuBackend"]}), ""
+            if "validate" in argv:
+                return 0, '{"ok": true}', ""
+            raise AssertionError(f"Pipeline must fail before runner build: {argv}")
+
+        with mock.patch("qa_core.pipeline.run_argv", side_effect=invoke), \
+                mock.patch("qa_core.pipeline.verify_cooked_bundle_dir"), \
+                mock.patch("nova_qa._emit") as emit:
+            rc = qa_main(["build", "--project", str(FIXTURE_DIR), "--out", str(out)])
+
+        self.assertEqual(rc, 2)
+        payload = emit.call_args.args[0]
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["step"], "03_shader_audit")
+        self.assertEqual(payload["code"], "shader_package_invalid")
+        audit = payload["details"]["shaderAudit"]
+        self.assertFalse(audit["ok"])
+        self.assertEqual(audit["packageCount"], 1)
+        self.assertEqual(audit["validCount"], 0)
+        self.assertEqual(audit["errors"][0]["integrityStatus"], "truncated")
+        # Previous live QA output must remain completely intact.
+        self.assertEqual((out / "proof").read_text(encoding="utf-8"), "keep-previous")
+
+    def test_shader_audit_empty_and_missing_shader_behavior_per_contract(self) -> None:
+        # 1. Deferred native metadata-only export / headless export with 0 .nvsh and no prewarmManifest passes cleanly.
+        empty_dir = self.tmp / "empty_export"
+        empty_dir.mkdir()
+        for caps in (
+            {"target": "windows", "gpuBackend": "D3D12"},
+            {"target": "ios", "gpuBackend": "Metal"},
+            {"target": "headless", "gpuBackend": "None"},
+        ):
+            with self.subTest(deferred_caps=caps):
+                audit = validate_exported_shaders(empty_dir, caps, manifest={"artifacts": []})
+                self.assertTrue(audit["ok"])
+                self.assertEqual(audit["packageCount"], 0)
+                self.assertEqual(audit["validCount"], 0)
+                self.assertEqual(audit["backends"], [])
+                self.assertEqual(audit["errors"], [])
+
+        # 2. Missing .nvsh when prewarmManifest is declared in build-manifest.json fails closed.
+        with self.assertRaises(QaBuildError) as ctx:
+            validate_exported_shaders(
+                empty_dir,
+                {"target": "web", "gpuBackend": "WebGL2"},
+                manifest={"prewarmManifest": {"schemaVersion": 2, "path": "shaders/web/WebGL2/pso_prewarm.json"}},
+            )
+        self.assertEqual(ctx.exception.code, "shader_package_invalid")
+        self.assertEqual(ctx.exception.details["shaderAudit"]["errors"][0]["code"], "missing_shader_packages")
+
+        # 3. Missing .nvsh when pso_prewarm.json exists on disk fails closed.
+        prewarm_only_dir = self.tmp / "prewarm_only"
+        (prewarm_only_dir / "shaders" / "web" / "WebGL2").mkdir(parents=True)
+        (prewarm_only_dir / "shaders" / "web" / "WebGL2" / "pso_prewarm.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(QaBuildError) as ctx:
+            validate_exported_shaders(prewarm_only_dir, {"target": "web", "gpuBackend": "WebGL2"})
+        self.assertEqual(ctx.exception.code, "shader_package_invalid")
+        self.assertEqual(ctx.exception.details["shaderAudit"]["errors"][0]["code"], "missing_shader_packages")
+
+        # 4. Missing manifest-declared .nvsh artifact on disk fails closed.
+        with self.assertRaises(QaBuildError) as ctx:
+            validate_exported_shaders(
+                empty_dir,
+                {"target": "web", "gpuBackend": "WebGL2"},
+                manifest={"artifacts": [{"path": "shaders/web/WebGL2/deleted.nvsh", "sha256": "a" * 64}]},
+            )
+        self.assertEqual(ctx.exception.code, "shader_package_invalid")
+        audit = ctx.exception.details["shaderAudit"]
+        self.assertEqual(audit["packageCount"], 1)
+        self.assertEqual(audit["validCount"], 0)
+        self.assertEqual(audit["errors"][0]["code"], "missing_shader_package")
+
+        # 5. Explicit require_shaders=True on empty export fails closed.
+        direct_audit = audit_exported_shaders(
+            empty_dir, {"target": "web", "gpuBackend": "WebGL2"}, require_shaders=True,
+        )
+        self.assertFalse(direct_audit["ok"])
+        self.assertEqual(direct_audit["errors"][0]["code"], "missing_shader_packages")
 
 
 if __name__ == "__main__":

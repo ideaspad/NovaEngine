@@ -1,6 +1,8 @@
 #include "ios_host.hpp"
+#include "ios_display_haptics.hpp"
 
 #include <math.h>
+#include <stdint.h>
 #include <time.h>
 #include <utility>
 
@@ -23,9 +25,256 @@
 #include "device/arena_tick.hpp"
 #endif
 
+#import <AVFoundation/AVFoundation.h>
+#import <CoreHaptics/CoreHaptics.h>
+#import <GameController/GameController.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+
+@interface NovaCoreHapticsDriver : NSObject
+- (int32_t)attachController:(GCController*)controller
+            outHostDeviceId:(uint64_t*)outHostId
+         outSupportsHaptics:(BOOL*)outSupportsHaptics;
+- (int32_t)detachController:(GCController*)controller;
+- (nova::ios_host::IosHapticsSinkStatus)dispatchCommand:(const nova::ios_host::IosDualMotorCommand&)command;
+- (void)stopAll;
+- (void)shutdown;
+@end
+
+@implementation NovaCoreHapticsDriver {
+    GCController* __strong _controllers[nova::ios_host::kIosMaxGamepadSlots];
+    CHHapticEngine* __strong _leftEngines[nova::ios_host::kIosMaxGamepadSlots];
+    CHHapticEngine* __strong _rightEngines[nova::ios_host::kIosMaxGamepadSlots];
+    id<CHHapticPatternPlayer> __strong _leftPlayers[nova::ios_host::kIosMaxGamepadSlots];
+    id<CHHapticPatternPlayer> __strong _rightPlayers[nova::ios_host::kIosMaxGamepadSlots];
+    BOOL _leftRunning[nova::ios_host::kIosMaxGamepadSlots];
+    BOOL _rightRunning[nova::ios_host::kIosMaxGamepadSlots];
+}
+
+- (void)stopSlot:(uint32_t)slot stopEngines:(BOOL)stopEngines {
+    if (slot >= nova::ios_host::kIosMaxGamepadSlots) {
+        return;
+    }
+    NSError* error = nil;
+    if (_leftPlayers[slot]) {
+        [_leftPlayers[slot] stopAtTime:CHHapticTimeImmediate error:&error];
+        _leftPlayers[slot] = nil;
+    }
+    if (_rightPlayers[slot]) {
+        [_rightPlayers[slot] stopAtTime:CHHapticTimeImmediate error:&error];
+        _rightPlayers[slot] = nil;
+    }
+    if (stopEngines) {
+        if (_leftEngines[slot]) {
+            [_leftEngines[slot] stopWithCompletionHandler:nil];
+            _leftRunning[slot] = NO;
+        }
+        if (_rightEngines[slot]) {
+            [_rightEngines[slot] stopWithCompletionHandler:nil];
+            _rightRunning[slot] = NO;
+        }
+    }
+}
+
+- (void)configureEngine:(CHHapticEngine*)engine slot:(uint32_t)slot isLeft:(BOOL)isLeft {
+    if (!engine) {
+        return;
+    }
+    __weak NovaCoreHapticsDriver* weakSelf = self;
+    engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+        (void)reason;
+        NovaCoreHapticsDriver* strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (isLeft) {
+            strongSelf->_leftRunning[slot] = NO;
+        } else {
+            strongSelf->_rightRunning[slot] = NO;
+        }
+    };
+    engine.resetHandler = ^{
+        NovaCoreHapticsDriver* strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (isLeft) {
+            strongSelf->_leftRunning[slot] = NO;
+            strongSelf->_leftPlayers[slot] = nil;
+        } else {
+            strongSelf->_rightRunning[slot] = NO;
+            strongSelf->_rightPlayers[slot] = nil;
+        }
+    };
+}
+
+- (int32_t)attachController:(GCController*)controller
+            outHostDeviceId:(uint64_t*)outHostId
+         outSupportsHaptics:(BOOL*)outSupportsHaptics {
+    if (!controller) {
+        return -1;
+    }
+    const uint64_t hostId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>((__bridge void*)controller));
+    int32_t freeSlot = -1;
+    for (uint32_t i = 0u; i < nova::ios_host::kIosMaxGamepadSlots; ++i) {
+        if (_controllers[i] == controller) {
+            if (outHostId) *outHostId = hostId;
+            if (outSupportsHaptics) *outSupportsHaptics = (_leftEngines[i] != nil || _rightEngines[i] != nil);
+            return static_cast<int32_t>(i);
+        }
+        if (freeSlot < 0 && _controllers[i] == nil) {
+            freeSlot = static_cast<int32_t>(i);
+        }
+    }
+    if (freeSlot < 0) {
+        return -1;
+    }
+    const uint32_t slot = static_cast<uint32_t>(freeSlot);
+    _controllers[slot] = controller;
+    _leftEngines[slot] = nil;
+    _rightEngines[slot] = nil;
+    _leftPlayers[slot] = nil;
+    _rightPlayers[slot] = nil;
+    _leftRunning[slot] = NO;
+    _rightRunning[slot] = NO;
+
+    GCDeviceHaptics* haptics = controller.haptics;
+    if (haptics) {
+        _leftEngines[slot] = [haptics createEngineWithLocality:GCHapticsLocalityLeftHandle];
+        _rightEngines[slot] = [haptics createEngineWithLocality:GCHapticsLocalityRightHandle];
+        if (!_leftEngines[slot] && !_rightEngines[slot]) {
+            _leftEngines[slot] = [haptics createEngineWithLocality:GCHapticsLocalityDefault];
+        }
+        [self configureEngine:_leftEngines[slot] slot:slot isLeft:YES];
+        [self configureEngine:_rightEngines[slot] slot:slot isLeft:NO];
+    }
+    if (outHostId) *outHostId = hostId;
+    if (outSupportsHaptics) *outSupportsHaptics = (_leftEngines[slot] != nil || _rightEngines[slot] != nil);
+    return freeSlot;
+}
+
+- (int32_t)detachController:(GCController*)controller {
+    if (!controller) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < nova::ios_host::kIosMaxGamepadSlots; ++i) {
+        if (_controllers[i] == controller) {
+            [self stopSlot:i stopEngines:YES];
+            _leftEngines[i] = nil;
+            _rightEngines[i] = nil;
+            _controllers[i] = nil;
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
+}
+
+- (BOOL)playContinuousOnEngine:(CHHapticEngine*)engine
+                       running:(BOOL*)running
+                     outPlayer:(id<CHHapticPatternPlayer> __strong*)outPlayer
+                     intensity:(float)intensity
+                     sharpness:(float)sharpness
+                      duration:(NSTimeInterval)duration {
+    if (!engine || intensity <= 0.0f) {
+        return YES;
+    }
+    NSError* error = nil;
+    if (running && !(*running)) {
+        if (![engine startAndReturnError:&error]) {
+            return NO;
+        }
+        *running = YES;
+    }
+    CHHapticEventParameter* intensityParam =
+        [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity
+                                                      value:intensity];
+    CHHapticEventParameter* sharpnessParam =
+        [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness
+                                                      value:sharpness];
+    CHHapticEvent* event =
+        [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                      parameters:@[intensityParam, sharpnessParam]
+                                    relativeTime:0.0
+                                        duration:duration];
+    CHHapticPattern* pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:&error];
+    if (!pattern) {
+        return NO;
+    }
+    id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pattern error:&error];
+    if (!player) {
+        return NO;
+    }
+    if (![player startAtTime:CHHapticTimeImmediate error:&error]) {
+        return NO;
+    }
+    if (outPlayer) {
+        *outPlayer = player;
+    }
+    return YES;
+}
+
+- (nova::ios_host::IosHapticsSinkStatus)dispatchCommand:(const nova::ios_host::IosDualMotorCommand&)command {
+    using Status = nova::ios_host::IosHapticsSinkStatus;
+    if (command.slotIndex >= nova::ios_host::kIosMaxGamepadSlots) {
+        return Status::HardwareError;
+    }
+    const uint32_t slot = command.slotIndex;
+    [self stopSlot:slot stopEngines:NO];
+    if (command.stopMotors || !command.IsActive()) {
+        return Status::Ok;
+    }
+    if (!_controllers[slot]) {
+        return Status::ControllerDisconnected;
+    }
+    const uint32_t clampedMs = nova::ios_host::ClampIosHapticsDurationMs(command.durationMs);
+    const NSTimeInterval durationSec = static_cast<NSTimeInterval>(clampedMs > 0u ? clampedMs : 1u) * 0.001;
+    const float low = nova::ios_host::ClampIosHapticsIntensity(command.lowFreqIntensity);
+    const float high = nova::ios_host::ClampIosHapticsIntensity(command.highFreqIntensity);
+    const float sharp = nova::ios_host::ClampIosHapticsIntensity(command.highFreqSharpness);
+
+    BOOL ok = YES;
+    if (_leftEngines[slot] && low > 0.0f) {
+        ok = [self playContinuousOnEngine:_leftEngines[slot]
+                                  running:&_leftRunning[slot]
+                                outPlayer:&_leftPlayers[slot]
+                                intensity:low
+                                sharpness:0.25f
+                                 duration:durationSec];
+    }
+    if (ok && _rightEngines[slot] && high > 0.0f) {
+        ok = [self playContinuousOnEngine:_rightEngines[slot]
+                                  running:&_rightRunning[slot]
+                                outPlayer:&_rightPlayers[slot]
+                                intensity:high
+                                sharpness:sharp
+                                 duration:durationSec];
+    } else if (ok && !_rightEngines[slot] && _leftEngines[slot] && high > 0.0f && low <= 0.0f) {
+        ok = [self playContinuousOnEngine:_leftEngines[slot]
+                                  running:&_leftRunning[slot]
+                                outPlayer:&_leftPlayers[slot]
+                                intensity:high
+                                sharpness:sharp
+                                 duration:durationSec];
+    }
+    return ok ? Status::Ok : Status::EngineNotRunning;
+}
+
+- (void)stopAll {
+    for (uint32_t i = 0u; i < nova::ios_host::kIosMaxGamepadSlots; ++i) {
+        [self stopSlot:i stopEngines:YES];
+    }
+}
+
+- (void)shutdown {
+    [self stopAll];
+    for (uint32_t i = 0u; i < nova::ios_host::kIosMaxGamepadSlots; ++i) {
+        _leftEngines[i] = nil;
+        _rightEngines[i] = nil;
+        _controllers[i] = nil;
+    }
+}
+@end
 
 namespace nova::ios_host {
 namespace {
@@ -77,7 +326,26 @@ namespace {
 #endif
 #endif
 
+class Session;
+Session* activeSession = nullptr;
 LifecycleHook lifecycle = nullptr;
+
+IosHapticsSinkStatus DispatchIosCoreHaptics(void* userContext,
+                                            const IosDualMotorCommand& command) noexcept {
+    if (userContext == nullptr) {
+        return IosHapticsSinkStatus::EngineNotRunning;
+    }
+    NovaCoreHapticsDriver* driver = (__bridge NovaCoreHapticsDriver*)userContext;
+    return [driver dispatchCommand:command];
+}
+
+void StopAllIosCoreHaptics(void* userContext) noexcept {
+    if (userContext == nullptr) {
+        return;
+    }
+    NovaCoreHapticsDriver* driver = (__bridge NovaCoreHapticsDriver*)userContext;
+    [driver stopAll];
+}
 
 void Notify(Lifecycle event) {
     if (lifecycle) {
@@ -138,9 +406,97 @@ public:
     runtime2d::Runtime2DApp app;
     Surface surface;
 
+    Session() { activeSession = this; }
     ~Session() { Stop(); }
 
+    void InitHaptics() {
+        if (!m_hapticsDriver) {
+            m_hapticsDriver = [[NovaCoreHapticsDriver alloc] init];
+            m_hapticsSink.SetBackend(&DispatchIosCoreHaptics, &StopAllIosCoreHaptics,
+                                     (__bridge void*)m_hapticsDriver,
+                                     IosHapticsBackendKind::GameControllerDualMotor);
+            m_displayHaptics.SetIosHapticsSink(&m_hapticsSink);
+        }
+        SyncConnectedControllers();
+    }
+
+    void SyncConnectedControllers() {
+        if (!m_hapticsDriver || m_displayHaptics.IsShutDown()) {
+            return;
+        }
+        for (GCController* controller in [GCController controllers]) {
+            OnControllerConnected(controller);
+        }
+    }
+
+    void OnControllerConnected(GCController* controller) {
+        if (!m_hapticsDriver || !controller || m_displayHaptics.IsShutDown()) {
+            return;
+        }
+        uint64_t hostId = 0u;
+        BOOL supportsHaptics = NO;
+        const int32_t slot = [m_hapticsDriver attachController:controller
+                                               outHostDeviceId:&hostId
+                                            outSupportsHaptics:&supportsHaptics];
+        if (slot >= 0) {
+            if (m_displayHaptics.OnControllerConnected(static_cast<uint32_t>(slot), hostId,
+                                                       supportsHaptics ? true : false)) {
+                Notify(Lifecycle::ControllerConnected);
+            }
+        }
+    }
+
+    void OnControllerDisconnected(GCController* controller) {
+        if (!m_hapticsDriver || !controller) {
+            return;
+        }
+        const int32_t slot = [m_hapticsDriver detachController:controller];
+        if (slot >= 0) {
+            (void)m_displayHaptics.OnControllerDisconnected(static_cast<uint32_t>(slot));
+            Notify(Lifecycle::ControllerDisconnected);
+        }
+    }
+
+    void OnWillResignActive() {
+        m_displayHaptics.OnWillResignActive();
+        Notify(Lifecycle::WillResignActive);
+    }
+
+    void OnDidBecomeActive() {
+        m_displayHaptics.OnDidBecomeActive();
+        Notify(Lifecycle::DidBecomeActive);
+    }
+
+    void OnDidEnterBackground() {
+        m_displayHaptics.OnDidEnterBackground();
+        Notify(Lifecycle::Background);
+    }
+
+    void OnWillEnterForeground() {
+        m_displayHaptics.OnWillEnterForeground();
+        Notify(Lifecycle::Foreground);
+    }
+
+    void OnAudioSessionInterrupted(bool interrupted) {
+        m_displayHaptics.OnAudioSessionInterrupted(interrupted);
+        Notify(interrupted ? Lifecycle::AudioSessionInterrupted : Lifecycle::AudioSessionResumed);
+    }
+
+    void MarkProMotionRefreshNeeded() { m_resetSurface = true; }
+
+    IosDisplayHapticsBridge& DisplayHaptics() noexcept { return m_displayHaptics; }
+    const IosDisplayHapticsBridge& DisplayHaptics() const noexcept { return m_displayHaptics; }
+
     void Stop() {
+        if (activeSession == this) {
+            activeSession = nullptr;
+        }
+        m_displayHaptics.Shutdown();
+        m_hapticsSink.Shutdown();
+        if (m_hapticsDriver) {
+            [m_hapticsDriver shutdown];
+            m_hapticsDriver = nil;
+        }
         app.Shutdown();
 #ifdef NOVA_NATIVE_PACKAGE
         if (m_prepared) {
@@ -195,7 +551,7 @@ public:
         }
     }
 
-    bool Frame(UIView* view, double time) {
+    bool Frame(UIView* view, double time, CADisplayLink* link) {
         if (m_failed || m_suspended) {
             return !m_failed;
         }
@@ -229,8 +585,33 @@ public:
         if (m_layer && m_layer != layer) {
             Lose();
         }
-        const bool changed = !surface.metrics.Same(next);
+        UIScreen* screen = view.window.windowScene.screen;
+        const uint32_t maxFps = (screen && screen.maximumFramesPerSecond > 0)
+                                    ? static_cast<uint32_t>(screen.maximumFramesPerSecond)
+                                    : kIosStandardRefreshRateHz;
+        const bool lowPowerMode = NSProcessInfo.processInfo.isLowPowerModeEnabled ? true : false;
+        const auto proResult = BuildIosProMotionMetrics(maxFps, lowPowerMode);
+        const IosProMotionMetrics nextProMotion = proResult ? proResult.Value() : IosProMotionMetrics{};
+        const bool proChanged = !m_displayHaptics.HasCommittedDisplayMetrics() ||
+                                !(m_displayHaptics.ActiveProMotion() == nextProMotion);
+        const bool changed = !surface.metrics.Same(next) || proChanged;
         if (changed || !m_device || m_resetSurface) {
+            const pal::DisplaySafeAreaInsets safePts{
+                static_cast<float>(next.insets.top), static_cast<float>(next.insets.bottom),
+                static_cast<float>(next.insets.left), static_cast<float>(next.insets.right)};
+            const pal::DisplayOrientation palOrient =
+                MapUiKitInterfaceOrientation(static_cast<uint32_t>(next.orientation));
+            const auto staged = m_displayHaptics.StageIosDisplayMetrics(
+                static_cast<double>(points.width), static_cast<double>(points.height),
+                static_cast<float>(scale), safePts, nextProMotion, 0u, palOrient, next.width, next.height);
+            if (!staged) {
+                // Fail-closed: preserve last committed display metrics and retry on next valid layout.
+                m_resetSurface = true;
+                m_visibleFrame = false;
+                m_lastTime = 0;
+                return true;
+            }
+            const pal::DisplayMetricsSnapshot* pendingMetrics = m_displayHaptics.PendingDisplayMetrics();
             m_waitingForDisplay = false;
             m_visibleFrame = false;
             const Metrics previous = surface.metrics;
@@ -243,9 +624,13 @@ public:
             if (!m_device) {
                 // Count the whole transaction. A replacement can open and still fail its first draw.
                 if (m_recovering && ++m_attempts > 3) {
+                    (void)m_displayHaptics.RollbackDisplayMetrics();
+                    surface.metrics = previous;
                     return false;
                 }
                 if (!Open()) {
+                    (void)m_displayHaptics.RollbackDisplayMetrics();
+                    surface.metrics = previous;
                     CloseDevice();
                     return m_recovering && m_attempts < 3;
                 }
@@ -253,6 +638,7 @@ public:
                 m_image = {};
                 const auto result = m_device->ReconfigureSwapchain(m_chain, next.width, next.height);
                 if (result.IsErr()) {
+                    (void)m_displayHaptics.RollbackDisplayMetrics();
                     // DropImage already invalidated the drawable. Do not acquire, deliver input or
                     // advance simulation until Poll/Collect has freed enough retirement slots.
                     if (m_resizeRetry.WaitForDrain(*m_device.Get(), m_imageCount, result.Code(), time)) {
@@ -262,18 +648,41 @@ public:
                         m_lastTime = 0;
                         return true;
                     }
+                    surface.metrics = previous;
                     return Handle(result.GetError());
                 }
                 m_resizeRetry.Reset();
             }
             // Runtime2D currently uses one width for both its viewport and input. Express all
             // coordinates in drawable pixels and apply the UIKit point scale exactly once.
-            const camera::SafeAreaInsets safe{static_cast<float>(next.insets.top * scale),
-                                               static_cast<float>(next.insets.bottom * scale),
-                                               static_cast<float>(next.insets.left * scale),
-                                               static_cast<float>(next.insets.right * scale)};
+            const pal::DisplaySafeAreaInsets scaledSafe =
+                pendingMetrics ? ScaleSafeAreaToDrawablePixels(*pendingMetrics)
+                               : pal::DisplaySafeAreaInsets{
+                                     static_cast<float>(next.insets.top * scale),
+                                     static_cast<float>(next.insets.bottom * scale),
+                                     static_cast<float>(next.insets.left * scale),
+                                     static_cast<float>(next.insets.right * scale)};
+            const camera::SafeAreaInsets safe{scaledSafe.top, scaledSafe.bottom, scaledSafe.left,
+                                              scaledSafe.right};
             if (app.UpdateSurface(next.width, next.height, 1.0f, safe).IsErr()) {
+                (void)m_displayHaptics.RollbackDisplayMetrics();
+                surface.metrics = previous;
                 return false;
+            }
+            const auto committed = m_displayHaptics.CommitDisplayMetrics();
+            if (!committed) {
+                (void)m_displayHaptics.RollbackDisplayMetrics();
+                surface.metrics = previous;
+                return false;
+            }
+            if (link) {
+                if (@available(iOS 15.0, *)) {
+                    const IosProMotionMetrics& activePro = m_displayHaptics.ActiveProMotion();
+                    link.preferredFrameRateRange = CAFrameRateRangeMake(
+                        static_cast<float>(activePro.EffectivePreferredMinHz()),
+                        static_cast<float>(activePro.EffectivePreferredMaxHz()),
+                        static_cast<float>(activePro.EffectivePreferredHz()));
+                }
             }
             if (rotated) {
                 Notify(Lifecycle::Orientation);
@@ -308,6 +717,8 @@ public:
         }
         const double dt = m_lastTime && time > m_lastTime ? time - m_lastTime : 0.0;
         m_lastTime = time;
+        (void)m_displayHaptics.TickHaptics(dt);
+        m_displayHaptics.ReconcileSinkSignals(m_hapticsSink);
         if (!m_image.valid) {
             const auto acquired = m_device->AcquireNextImage(m_chain);
             if (acquired.IsErr()) {
@@ -351,6 +762,9 @@ public:
 private:
     HeapAllocator m_heap;
     CoreText m_glyph;
+    IosCoreHapticsSink m_hapticsSink;
+    IosDisplayHapticsBridge m_displayHaptics{&m_hapticsSink};
+    NovaCoreHapticsDriver* __strong m_hapticsDriver = nil;
     CAMetalLayer* __strong m_layer = nil;
     rhi::MetalDiagnostics m_diagnostics{};
     Unique<rhi::MetalDevice> m_device;
@@ -704,6 +1118,10 @@ private:
 @end
 
 @interface NovaViewController : UIViewController
+- (void)willResignActive;
+- (void)didEnterBackground;
+- (void)willEnterForeground;
+- (void)didBecomeActive;
 - (void)suspend:(BOOL)pause;
 - (void)stop;
 @end
@@ -718,9 +1136,14 @@ private:
     bool _scrolling;
 }
 
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
 - (void)loadView {
     self.view = [[NovaMetalView alloc] initWithFrame:CGRectZero];
     self.view.multipleTouchEnabled = YES;
+    _session.InitHaptics();
     UIHoverGestureRecognizer* hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)];
     hover.cancelsTouchesInView = NO;
     [self.view addGestureRecognizer:hover];
@@ -731,6 +1154,45 @@ private:
     [self.view addGestureRecognizer:wheel];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidResignKey:)
                                                name:UIWindowDidResignKeyNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(audioSessionInterrupted:)
+                                               name:AVAudioSessionInterruptionNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(controllerDidConnect:)
+                                               name:GCControllerDidConnectNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(controllerDidDisconnect:)
+                                               name:GCControllerDidDisconnectNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(powerStateDidChange:)
+                                               name:NSProcessInfoPowerStateDidChangeNotification object:nil];
+}
+
+- (void)audioSessionInterrupted:(NSNotification*)note {
+    NSNumber* typeValue = note.userInfo[AVAudioSessionInterruptionTypeKey];
+    if (![typeValue isKindOfClass:[NSNumber class]]) {
+        return;
+    }
+    const AVAudioSessionInterruptionType type =
+        static_cast<AVAudioSessionInterruptionType>(typeValue.unsignedIntegerValue);
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        _session.OnAudioSessionInterrupted(true);
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        _session.OnAudioSessionInterrupted(false);
+    }
+}
+
+- (void)controllerDidConnect:(NSNotification*)note {
+    if ([note.object isKindOfClass:[GCController class]]) {
+        _session.OnControllerConnected((GCController*)note.object);
+    }
+}
+
+- (void)controllerDidDisconnect:(NSNotification*)note {
+    if ([note.object isKindOfClass:[GCController class]]) {
+        _session.OnControllerDisconnected((GCController*)note.object);
+    }
+}
+
+- (void)powerStateDidChange:(NSNotification*)note {
+    (void)note;
+    _session.MarkProMotionRefreshNeeded();
 }
 
 - (BOOL)canBecomeFirstResponder {
@@ -891,7 +1353,7 @@ private:
 - (void)frame:(CADisplayLink*)link {
     @autoreleasepool {
         if (_session.CanInput()) _hardware.Retry(_session.app, nova::ios_host::Now());
-        if (!_session.Frame(self.view, link.timestamp)) {
+        if (!_session.Frame(self.view, link.timestamp, link)) {
             NSLog(@"Nova stopped after an unrecoverable iOS frame or package error");
             [self stop];
             return;
@@ -926,11 +1388,30 @@ private:
 }
 
 - (void)stop {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [_link invalidate];
     _link = nil;
     [self removeEditor];
     [self cancelTouches];
     _session.Stop();
+}
+
+- (void)willResignActive {
+    _session.OnWillResignActive();
+    [self suspend:YES];
+}
+
+- (void)didEnterBackground {
+    _session.OnDidEnterBackground();
+}
+
+- (void)willEnterForeground {
+    _session.OnWillEnterForeground();
+}
+
+- (void)didBecomeActive {
+    _session.OnDidBecomeActive();
+    [self suspend:NO];
 }
 
 - (void)suspend:(BOOL)pause {
@@ -1004,23 +1485,30 @@ private:
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
     self.window.rootViewController = self.controller;
     [self.window makeKeyAndVisible];
-    [self.controller suspend:scene.activationState != UISceneActivationStateForegroundActive];
+    if (scene.activationState == UISceneActivationStateBackground) {
+        [self.controller willResignActive];
+        [self.controller didEnterBackground];
+    } else if (scene.activationState != UISceneActivationStateForegroundActive) {
+        [self.controller willResignActive];
+    } else {
+        [self.controller suspend:NO];
+    }
 }
 - (void)sceneWillResignActive:(UIScene*)scene {
     (void)scene;
-    [self.controller suspend:YES];
+    [self.controller willResignActive];
 }
 - (void)sceneDidEnterBackground:(UIScene*)scene {
     (void)scene;
-    nova::ios_host::Notify(nova::ios_host::Lifecycle::Background);
+    [self.controller didEnterBackground];
 }
 - (void)sceneWillEnterForeground:(UIScene*)scene {
     (void)scene;
-    nova::ios_host::Notify(nova::ios_host::Lifecycle::Foreground);
+    [self.controller willEnterForeground];
 }
 - (void)sceneDidBecomeActive:(UIScene*)scene {
     (void)scene;
-    [self.controller suspend:NO];
+    [self.controller didBecomeActive];
 }
 - (void)sceneDidDisconnect:(UIScene*)scene {
     (void)scene;
@@ -1050,4 +1538,41 @@ int nova::ios_host::Run(int argc, char** argv, LifecycleHook hook) {
         lifecycle = hook;
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([NovaAppDelegate class]));
     }
+}
+
+bool nova::ios_host::RequestHapticsPulse(uint32_t slotIndex, float lowFreqMotor, float highFreqMotor,
+                                         uint32_t durationMs, uint64_t expectedGeneration) noexcept {
+    if (activeSession == nullptr) {
+        return false;
+    }
+    const pal::HapticsPulseRequest req{slotIndex, lowFreqMotor, highFreqMotor, durationMs, expectedGeneration};
+    return activeSession->DisplayHaptics().RequestPulse(req).IsOk();
+}
+
+void nova::ios_host::CancelAllHaptics() noexcept {
+    if (activeSession != nullptr) {
+        activeSession->DisplayHaptics().CancelAllHaptics();
+    }
+}
+
+bool nova::ios_host::IsHapticsMuted() noexcept {
+    return activeSession == nullptr || activeSession->DisplayHaptics().IsHapticsMuted();
+}
+
+uint64_t nova::ios_host::DisplayMetricsGeneration() noexcept {
+    return activeSession != nullptr ? activeSession->DisplayHaptics().MetricsGeneration() : 0u;
+}
+
+uint32_t nova::ios_host::ActiveRefreshRateHz() noexcept {
+    return activeSession != nullptr ? activeSession->DisplayHaptics().ActiveRefreshRateHz()
+                                    : kIosStandardRefreshRateHz;
+}
+
+bool nova::ios_host::QueryDisplayHapticsDiagnostics(IosDisplayHapticsDiagnostics& outDiag) noexcept {
+    if (activeSession == nullptr) {
+        outDiag = {};
+        return false;
+    }
+    outDiag = activeSession->DisplayHaptics().SnapshotDiagnostics();
+    return true;
 }

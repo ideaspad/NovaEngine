@@ -14,10 +14,14 @@ foreach(lib IN LISTS driver)
         message(FATAL_ERROR "Missing Android backend ${lib}. Enable NOVA_BUILD_RHI_BACKENDS at the root.")
     endif()
 endforeach()
-add_library(nova_android_shell SHARED game_device.cpp startup_diagnostics.cpp)
+add_library(nova_android_shell SHARED
+    game_device.cpp
+    startup_diagnostics.cpp
+    android_display_haptics.cpp
+    android_display_haptics.hpp)
 nova_apply_own_target_options(nova_android_shell)
 target_compile_options(nova_android_shell PRIVATE -fvisibility=hidden -ffp-contract=off)
-target_link_libraries(nova_android_shell PRIVATE ${driver} android log)
+target_link_libraries(nova_android_shell PRIVATE ${driver} nova_platform_core android log)
 target_link_options(nova_android_shell PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL
     "-Wl,-Map,${CMAKE_BINARY_DIR}/shell.map")
 if(NOVA_BACKEND STREQUAL "Vulkan")

@@ -11,6 +11,8 @@ import tempfile
 from contextlib import suppress
 from typing import Any
 
+sys.dont_write_bytecode = True
+
 from .runner import (
     audit_link_map,
     audit_wasm_imports,
@@ -36,6 +38,19 @@ from nova_builder.locale_graph import (
 from nova_builder.path_safety import PathTraversalError, safe_join
 from nova_builder.pipeline import install_staged_directory
 from nova_builder.profiles import ResolveError, resolve_feature_profile
+from nova_builder.shader_inspect import (
+    ShaderInspectError,
+    inspect_shader_package_file,
+)
+
+
+_EXPECTED_SHADER_POLICY: dict[str, dict[str, Any]] = {
+    "WebGL2": {"formatVersion": 1, "nvshBackend": "WebGL2", "payloadFormat": "GlslEs300"},
+    "GLES3": {"formatVersion": 1, "nvshBackend": "WebGL2", "payloadFormat": "GlslEs300"},
+    "Vulkan": {"formatVersion": 1, "nvshBackend": "Vulkan", "payloadFormat": "Spirv13"},
+    "D3D12": {"formatVersion": 1, "nvshBackend": "D3D12", "payloadFormat": "Dxil"},
+    "Metal": {"formatVersion": 2, "nvshBackend": "Metal", "payloadFormat": "MetalLibrary"},
+}
 
 
 class QaBuildError(RuntimeError):
@@ -84,6 +99,353 @@ def _check_export_identity(manifest: dict[str, Any], report: dict[str, Any], cap
             {"expected": caps, "actual": manifest.get("capabilityTable"), "buildId": build_id,
              "reportedBuildId": report.get("buildId"), "reportedBackend": report.get("backend")},
         )
+
+
+def _failed_shader_package_record(
+    rel_path: str,
+    integrity_status: str,
+    cpp_status: str,
+) -> dict[str, Any]:
+    return {
+        "path": rel_path,
+        "ok": False,
+        "integrityStatus": integrity_status,
+        "cppIntegrityStatus": cpp_status,
+        "formatVersion": 0,
+        "bundleBackend": "Null",
+        "payloadFormats": [],
+        "stageMask": [],
+        "variantCount": 0,
+        "compiledVariantCount": 0,
+        "totalBytes": 0,
+        "totalPayloadBytes": 0,
+        "fileSha256": "",
+        "bundleSha256": "",
+    }
+
+
+def audit_exported_shaders(
+    export_dir: Path,
+    capability_table: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
+    require_shaders: bool = False,
+) -> dict[str, Any]:
+    """Discover and inspect exported .nvsh shader packages via Wave 12 shader_inspect.
+
+    Returns a deterministic shaderAudit report (`ok`, `packageCount`, `validCount`,
+    `backends`, `payloadFormats`, `packages`, `errors`). Never follows symlinks.
+    """
+    export_root = Path(export_dir)
+    target = str(capability_table.get("target", ""))
+    gpu_backend = str(capability_table.get("gpuBackend", ""))
+    expected_policy = _EXPECTED_SHADER_POLICY.get(gpu_backend)
+
+    discovered_nvsh: dict[str, Path] = {}
+    prewarm_files_found: list[str] = []
+    errors: list[dict[str, Any]] = []
+
+    if gpu_backend and gpu_backend != "None" and expected_policy is None:
+        errors.append({
+            "path": "",
+            "code": "unsupported_shader_backend",
+            "integrityStatus": "corrupt_table",
+            "cppIntegrityStatus": "InvalidBackend",
+            "failedIndex": 0,
+            "message": f"Unsupported target GPU backend '{gpu_backend}' for shader audit",
+        })
+
+    if export_root.is_dir():
+        def _on_walk_error(exc: OSError) -> None:
+            raise exc
+
+        try:
+            for dirpath, dirnames, filenames in os.walk(export_root, followlinks=False, onerror=_on_walk_error):
+                dirnames.sort()
+                filenames.sort()
+                base = Path(dirpath)
+                for fname in filenames:
+                    full = base / fname
+                    rel = full.relative_to(export_root).as_posix()
+                    low = fname.lower()
+                    if low.endswith(".nvsh"):
+                        discovered_nvsh[rel] = full
+                    elif low == "pso_prewarm.json":
+                        prewarm_files_found.append(rel)
+        except OSError as exc:
+            errors.append({
+                "path": "",
+                "code": "export_dir_unreadable",
+                "integrityStatus": "corrupt_table",
+                "cppIntegrityStatus": "IoError",
+                "failedIndex": 0,
+                "message": f"Failed to scan exported package for .nvsh files: {exc}",
+            })
+    else:
+        errors.append({
+            "path": "",
+            "code": "missing_export_dir",
+            "integrityStatus": "truncated",
+            "cppIntegrityStatus": "MissingDirectory",
+            "failedIndex": 0,
+            "message": f"Export directory does not exist: {export_root}",
+        })
+
+    manifest_nvsh_sha: dict[str, str | None] = {}
+    manifest_prewarm_declared = False
+    if isinstance(manifest, dict):
+        if isinstance(manifest.get("prewarmManifest"), dict) and manifest["prewarmManifest"]:
+            manifest_prewarm_declared = True
+        artifacts = manifest.get("artifacts")
+        if isinstance(artifacts, list):
+            for entry in artifacts:
+                if not isinstance(entry, dict):
+                    continue
+                art_path = entry.get("path")
+                if isinstance(art_path, str) and art_path.lower().endswith(".nvsh"):
+                    sha_val = entry.get("sha256")
+                    manifest_nvsh_sha[art_path] = sha_val if isinstance(sha_val, str) else None
+
+    all_rel_paths = sorted(set(discovered_nvsh) | set(manifest_nvsh_sha))
+    shaders_expected = require_shaders or manifest_prewarm_declared or bool(prewarm_files_found)
+
+    packages: list[dict[str, Any]] = []
+    valid_count = 0
+    seen_backends: set[str] = set()
+    seen_payload_formats: set[str] = set()
+
+    if not all_rel_paths and not errors and shaders_expected:
+        errors.append({
+            "path": "",
+            "code": "missing_shader_packages",
+            "integrityStatus": "truncated",
+            "cppIntegrityStatus": "EmptyInput",
+            "failedIndex": 0,
+            "message": (
+                f"Export for target={target}/{gpu_backend} declares shader prewarm "
+                "metadata but contains no .nvsh shader packages"
+            ),
+        })
+
+    for rel_path in all_rel_paths:
+        if rel_path in discovered_nvsh:
+            nvsh_path = discovered_nvsh[rel_path]
+        else:
+            try:
+                nvsh_path = safe_join(export_root, rel_path, label="shader package artifact")
+            except PathTraversalError as exc:
+                errors.append({
+                    "path": rel_path,
+                    "code": "unsafe_shader_path",
+                    "integrityStatus": "corrupt_table",
+                    "cppIntegrityStatus": "InvalidPath",
+                    "failedIndex": 0,
+                    "message": str(exc),
+                })
+                packages.append(_failed_shader_package_record(rel_path, "corrupt_table", "InvalidPath"))
+                continue
+            if not nvsh_path.exists():
+                errors.append({
+                    "path": rel_path,
+                    "code": "missing_shader_package",
+                    "integrityStatus": "truncated",
+                    "cppIntegrityStatus": "MissingFile",
+                    "failedIndex": 0,
+                    "message": f"Manifest-declared shader package '{rel_path}' is missing on disk",
+                })
+                packages.append(_failed_shader_package_record(rel_path, "truncated", "MissingFile"))
+                continue
+
+        if nvsh_path.is_symlink() or not nvsh_path.is_file():
+            code = "symlink_rejected" if nvsh_path.is_symlink() else "not_a_file"
+            errors.append({
+                "path": rel_path,
+                "code": code,
+                "integrityStatus": "corrupt_table",
+                "cppIntegrityStatus": "InvalidFile",
+                "failedIndex": 0,
+                "message": f"Shader package '{rel_path}' must be an ordinary regular file",
+            })
+            packages.append(_failed_shader_package_record(rel_path, "corrupt_table", "InvalidFile"))
+            continue
+
+        try:
+            report = inspect_shader_package_file(
+                nvsh_path,
+                verify_checksums=True,
+                validate_payloads=True,
+                allow_legacy_auto_backend=True,
+            )
+        except ShaderInspectError as exc:
+            errors.append({
+                "path": rel_path,
+                "code": exc.code,
+                "integrityStatus": "corrupt_table",
+                "cppIntegrityStatus": "InspectError",
+                "failedIndex": 0,
+                "message": exc.message,
+            })
+            packages.append(_failed_shader_package_record(rel_path, "corrupt_table", "InspectError"))
+            continue
+
+        pkg_errors: list[dict[str, Any]] = []
+        if not report.get("ok") or report.get("integrityStatus") != "ok":
+            pkg_errors.append({
+                "path": rel_path,
+                "code": f"nvsh_{report.get('integrityStatus', 'invalid')}",
+                "integrityStatus": str(report.get("integrityStatus", "corrupt_table")),
+                "cppIntegrityStatus": str(report.get("cppIntegrityStatus", "Invalid")),
+                "failedIndex": int(report.get("failedIndex", 0)),
+                "message": str(report.get("error") or "NVSH package failed integrity inspection"),
+            })
+        else:
+            if report["variantCount"] <= 0 or report["compiledVariantCount"] <= 0:
+                pkg_errors.append({
+                    "path": rel_path,
+                    "code": "empty_shader_variants",
+                    "integrityStatus": "corrupt_table",
+                    "cppIntegrityStatus": "EmptyVariants",
+                    "failedIndex": 0,
+                    "message": (
+                        f"Shader package '{rel_path}' contains no compiled shader variants "
+                        f"(variants={report['variantCount']}, compiled={report['compiledVariantCount']})"
+                    ),
+                })
+            elif report["uncompiledVariantCount"] > 0:
+                pkg_errors.append({
+                    "path": rel_path,
+                    "code": "uncompiled_shader_variants",
+                    "integrityStatus": "corrupt_table",
+                    "cppIntegrityStatus": "UncompiledVariants",
+                    "failedIndex": 0,
+                    "message": (
+                        f"Shader package '{rel_path}' contains {report['uncompiledVariantCount']} "
+                        "uncompiled variant(s)"
+                    ),
+                })
+
+            if expected_policy is not None:
+                exp_ver = expected_policy["formatVersion"]
+                exp_backend = expected_policy["nvshBackend"]
+                exp_fmt = expected_policy["payloadFormat"]
+                if report["formatVersion"] != exp_ver:
+                    pkg_errors.append({
+                        "path": rel_path,
+                        "code": "shader_version_mismatch",
+                        "integrityStatus": "unsupported_version",
+                        "cppIntegrityStatus": "VersionMismatch",
+                        "failedIndex": 0,
+                        "message": (
+                            f"Shader package '{rel_path}' has NVSH v{report['formatVersion']} "
+                            f"but target {target}/{gpu_backend} requires NVSH v{exp_ver}"
+                        ),
+                    })
+                allowed_backends = {exp_backend}
+                if exp_ver == 1:
+                    allowed_backends.add("Auto")
+                if report["bundleBackend"] not in allowed_backends:
+                    pkg_errors.append({
+                        "path": rel_path,
+                        "code": "shader_backend_mismatch",
+                        "integrityStatus": "corrupt_table",
+                        "cppIntegrityStatus": "InvalidBackend",
+                        "failedIndex": 0,
+                        "message": (
+                            f"Shader package '{rel_path}' has backend '{report['bundleBackend']}' "
+                            f"but target {target}/{gpu_backend} requires '{exp_backend}'"
+                        ),
+                    })
+                if exp_fmt not in report["payloadFormats"]:
+                    pkg_errors.append({
+                        "path": rel_path,
+                        "code": "shader_payload_format_mismatch",
+                        "integrityStatus": "corrupt_table",
+                        "cppIntegrityStatus": "InvalidPayloadFormat",
+                        "failedIndex": 0,
+                        "message": (
+                            f"Shader package '{rel_path}' is missing expected payload format "
+                            f"'{exp_fmt}' for target {target}/{gpu_backend} "
+                            f"(found: {report['payloadFormats']})"
+                        ),
+                    })
+
+            expected_sha = manifest_nvsh_sha.get(rel_path)
+            if expected_sha is not None and report["fileSha256"] != expected_sha:
+                pkg_errors.append({
+                    "path": rel_path,
+                    "code": "manifest_sha256_mismatch",
+                    "integrityStatus": "corrupt_table",
+                    "cppIntegrityStatus": "ChecksumMismatch",
+                    "failedIndex": 0,
+                    "message": (
+                        f"Shader package '{rel_path}' SHA-256 '{report['fileSha256']}' "
+                        f"disagrees with build-manifest.json '{expected_sha}'"
+                    ),
+                })
+
+        pkg_ok = len(pkg_errors) == 0
+        if pkg_ok:
+            valid_count += 1
+            seen_backends.add(str(report["bundleBackend"]))
+            for fmt in report["payloadFormats"]:
+                seen_payload_formats.add(str(fmt))
+        else:
+            errors.extend(pkg_errors)
+
+        packages.append({
+            "path": rel_path,
+            "ok": pkg_ok,
+            "integrityStatus": str(report.get("integrityStatus", "corrupt_table")),
+            "cppIntegrityStatus": str(report.get("cppIntegrityStatus", "Invalid")),
+            "formatVersion": int(report.get("formatVersion", 0)),
+            "bundleBackend": str(report.get("bundleBackend", "Null")),
+            "payloadFormats": list(report.get("payloadFormats", [])),
+            "stageMask": list(report.get("stageMask", [])),
+            "variantCount": int(report.get("variantCount", 0)),
+            "compiledVariantCount": int(report.get("compiledVariantCount", 0)),
+            "totalBytes": int(report.get("totalBytes", 0)),
+            "totalPayloadBytes": int(report.get("totalPayloadBytes", 0)),
+            "fileSha256": str(report.get("fileSha256", "")),
+            "bundleSha256": str(report.get("bundleSha256", "")),
+        })
+
+    return {
+        "ok": len(errors) == 0,
+        "expectedTarget": target,
+        "expectedBackend": gpu_backend,
+        "expectedPayloadFormat": expected_policy["payloadFormat"] if expected_policy is not None else None,
+        "packageCount": len(packages),
+        "validCount": valid_count,
+        "backends": sorted(seen_backends),
+        "payloadFormats": sorted(seen_payload_formats),
+        "packages": packages,
+        "errors": errors,
+    }
+
+
+def validate_exported_shaders(
+    export_dir: Path,
+    capability_table: dict[str, Any],
+    *,
+    manifest: dict[str, Any] | None = None,
+    require_shaders: bool = False,
+) -> dict[str, Any]:
+    """Run fail-closed post-export shader package audit, raising QaBuildError on any violation."""
+    audit = audit_exported_shaders(
+        export_dir,
+        capability_table,
+        manifest=manifest,
+        require_shaders=require_shaders,
+    )
+    if not audit["ok"]:
+        first_err = audit["errors"][0]["message"] if audit["errors"] else "shader package audit failed"
+        raise QaBuildError(
+            "03_shader_audit",
+            "shader_package_invalid",
+            f"Exported shader package validation failed ({len(audit['errors'])} error(s)): {first_err}",
+            {"shaderAudit": audit},
+        )
+    return audit
 
 
 def _qa_paths_overlap(out: Path, source: Path) -> bool:
@@ -897,7 +1259,23 @@ def run_headless_build(
         validate_report = json.loads(out_txt)
         if validate_report.get("ok") is not True:
             raise QaBuildError("03_project_validate", "manifest_validate_failed", "Missing validation success")
-        _check_export_identity(json.loads(manifest_path.read_text(encoding="utf-8")), export_report, caps)
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        _check_export_identity(manifest_data, export_report, caps)
+
+        shader_audit = audit_exported_shaders(export_dir, caps, manifest=manifest_data)
+        (logs_dir / "03_shader_audit.log").write_text(
+            json.dumps(shader_audit, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        if not shader_audit["ok"]:
+            first_err = shader_audit["errors"][0]["message"] if shader_audit["errors"] else "shader audit failed"
+            raise QaBuildError(
+                "03_shader_audit",
+                "shader_package_invalid",
+                f"Exported shader package validation failed ({len(shader_audit['errors'])} error(s)): {first_err}",
+                {"shaderAudit": shader_audit},
+            )
 
         export_dir.rename(staging / "exported_package")
 
@@ -999,6 +1377,7 @@ def run_headless_build(
                 "buildId": export_report.get("buildId"),
             },
             "validateReport": {"ok": validate_report.get("ok"), "warningCount": len(validate_report.get("warnings", []))},
+            "shaderAudit": shader_audit,
             "runners": runner_results,
             "publishedDir": str(out),
         }

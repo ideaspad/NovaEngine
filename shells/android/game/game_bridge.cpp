@@ -1,4 +1,5 @@
 #include "game_device.hpp"
+#include "android_display_haptics.hpp"
 #include "android_font.hpp"
 #include "native_package.hpp"
 #include "internal/host_frame_wait.hpp"
@@ -149,6 +150,9 @@ struct Session {
     bool retryRender = false;
     runtime2d::detail::HostFrameWait frameWait{};
     bool refreshSurface = false;
+    AndroidVibratorHapticsSink hapticsSink{};
+    AndroidDisplayHapticsBridge displayHaptics{};
+    jlong lastHapticsTickNs = 0;
 
     void Detach() noexcept {
         interactive = false;
@@ -167,6 +171,8 @@ struct Session {
     }
 
     ~Session() {
+        displayHaptics.Shutdown();
+        hapticsSink.Shutdown();
         if (graphics.device && !graphics.device->IsLost()) Check(graphics.device->WaitIdle());
 #if defined(NOVA_ANDROID_VULKAN)
         if (app.IsInitialized() && graphics.device) Check(app.SetPresentationVfxBackend({}));
@@ -174,6 +180,24 @@ struct Session {
         app.Shutdown();
         UnloadHostPlugins();
         native::Shutdown();
+    }
+
+    void LogDisplayHapticsDiagnostics(const char* event) noexcept {
+        char diagBuf[256]{};
+        if (FormatAndroidDisplayHapticsDiagnostics(diagBuf, sizeof(diagBuf),
+                                                   displayHaptics.SnapshotDiagnostics()) > 0u) {
+            __android_log_print(ANDROID_LOG_INFO, "NovaGame", "DisplayHaptics event=%s %s",
+                                event != nullptr ? event : "sync", diagBuf);
+        }
+    }
+
+    void TickDisplayHaptics(jlong now) noexcept {
+        displayHaptics.ReconcileSinkDisconnects(hapticsSink);
+        if (lastHapticsTickNs > 0 && now >= lastHapticsTickNs) {
+            const double dtSeconds = static_cast<double>(now - lastHapticsTickNs) * 1e-9;
+            (void)displayHaptics.TickHaptics(dtSeconds);
+        }
+        lastHapticsTickNs = now;
     }
 
     void UnloadHostPlugins() noexcept {
@@ -470,6 +494,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_boot
         !state->font.Bind(env, owner)) return false;
     state->profile = rhi::ResolveGraphicsProfile(native::Target(), native::Backend());
     state->id = id;
+    state->displayHaptics.SetHapticsSink(&state->hapticsSink);
     current = std::move(state);
     __android_log_write(ANDROID_LOG_INFO, "NovaGame", "Native package SHA256=" NOVA_ANDROID_PACKAGE_SHA);
     return true;
@@ -481,6 +506,15 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSu
     JNIEnv* env, jclass, jlong id, jobject surface, jint w, jint h, jfloat density,
     jint top, jint bottom, jint left, jint right) {
     if (!Live(id) || !surface || w <= 0 || h <= 0 || !(density > 0)) return 0;
+    const AndroidSafeAreaInsetsPx cutoutPx{
+        static_cast<float>(top), static_cast<float>(bottom),
+        static_cast<float>(left), static_cast<float>(right)};
+    const auto stagedMetrics = current->displayHaptics.StageAndroidPhysicalInsets(
+        static_cast<uint32_t>(w), static_cast<uint32_t>(h), density, cutoutPx);
+    if (!stagedMetrics) {
+        Report(stagedMetrics.GetError());
+        return 0;
+    }
     const auto insets = camera::SafeAreaInsets{static_cast<float>(top), static_cast<float>(bottom),
                                                static_cast<float>(left), static_cast<float>(right)};
     ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
@@ -491,17 +525,35 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSu
         ANativeWindow_release(window);
         current->interactive = false;
         current->previous = 0;
-        if (resized == GameDevice::ResizeResult::Pending) return current->PendingResize();
+        current->lastHapticsTickNs = 0;
+        if (resized == GameDevice::ResizeResult::Pending) {
+            (void)current->displayHaptics.RollbackDisplayMetrics();
+            return current->PendingResize();
+        }
         current->frameWait.SetExtent(w, h);
-        if (Check(current->app.UpdateSurface(w, h, density, insets))) return 1;
+        if (Check(current->app.UpdateSurface(w, h, density, insets))) {
+            (void)current->displayHaptics.CommitDisplayMetrics();
+            current->displayHaptics.OnStop(false);
+            current->displayHaptics.OnSurfaceAttached();
+            current->LogDisplayHapticsDiagnostics("resize");
+            return 1;
+        }
+        (void)current->displayHaptics.RollbackDisplayMetrics();
+        current->displayHaptics.CancelAllHaptics();
         current->Detach();
         return 0;
     }
+    current->lastHapticsTickNs = 0;
+    current->displayHaptics.CancelAllHaptics();
     current->Detach();
     const auto result = current->graphics.Open(heap.Context(), current->profile, window, w, h,
                                                static_cast<uint64_t>(id));
-    if (result == GameDevice::OpenResult::RetrySurface) return 2;
+    if (result == GameDevice::OpenResult::RetrySurface) {
+        (void)current->displayHaptics.RollbackDisplayMetrics();
+        return 2;
+    }
     if (result != GameDevice::OpenResult::Ready) {
+        (void)current->displayHaptics.RollbackDisplayMetrics();
         __android_log_write(ANDROID_LOG_ERROR, "NovaGame", "device or swapchain unavailable");
         return 0;
     }
@@ -509,16 +561,22 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSu
     current->frameWait.SetExtent(w, h);
     if (!current->Start(heap.Context(), w, h, density)) {
         current->Detach();
+        (void)current->displayHaptics.RollbackDisplayMetrics();
         return 0;
     }
     if (!Check(current->app.UpdateSurface(w, h, density, insets))) {
         current->Detach();
+        (void)current->displayHaptics.RollbackDisplayMetrics();
         return 0;
     }
+    (void)current->displayHaptics.CommitDisplayMetrics();
+    current->displayHaptics.OnStop(false);
+    current->displayHaptics.OnSurfaceAttached();
     if (!current->ApplyHostManifestPostStart(heap.Context())) {
         current->Detach();
         return 0;
     }
+    current->LogDisplayHapticsDiagnostics("attach");
     return 1;
 }
 
@@ -530,10 +588,24 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_updateIn
     if (!Live(id) || !current->graphics.device || w <= 0 || h <= 0 || !(density > 0)) return 0;
     const auto size = current->graphics.Extent();
     if (size.width != static_cast<uint32_t>(w) || size.height != static_cast<uint32_t>(h)) return 0;
+    const AndroidSafeAreaInsetsPx cutoutPx{
+        static_cast<float>(top), static_cast<float>(bottom),
+        static_cast<float>(left), static_cast<float>(right)};
+    const auto stagedMetrics = current->displayHaptics.StageAndroidPhysicalInsets(
+        size.width, size.height, density, cutoutPx);
+    if (!stagedMetrics) {
+        Report(stagedMetrics.GetError());
+        return 0;
+    }
     const auto insets = camera::SafeAreaInsets{static_cast<float>(top), static_cast<float>(bottom),
                                                static_cast<float>(left), static_cast<float>(right)};
     const auto updated = current->app.UpdateSurface(size.width, size.height, density, insets);
-    if (updated.IsOk()) return 1;
+    if (updated.IsOk()) {
+        (void)current->displayHaptics.CommitDisplayMetrics();
+        current->LogDisplayHapticsDiagnostics("insets");
+        return 1;
+    }
+    (void)current->displayHaptics.RollbackDisplayMetrics();
     const auto code = updated.GetError().code;
     if (code == ErrorCode::OutOfCapacity || code == ErrorCode::InvalidState) return 4;
     Report(updated.GetError());
@@ -541,11 +613,20 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_updateIn
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_novaengine_game_GameActivity_detach(JNIEnv*, jclass, jlong id) {
-    if (Live(id)) current->Detach();
+    if (Live(id)) {
+        current->lastHapticsTickNs = 0;
+        current->displayHaptics.OnStop(true);
+        current->displayHaptics.OnSurfaceDestroyed();
+        current->Detach();
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_novaengine_game_GameActivity_shutdown(JNIEnv*, jclass, jlong id) {
-    if (Live(id)) current.Reset();
+    if (Live(id)) {
+        current->displayHaptics.Shutdown();
+        current->hapticsSink.Shutdown();
+        current.Reset();
+    }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_lifecycle(
@@ -554,6 +635,14 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_life
     if (paused || !focused) {
         current->frameWait.Reset();
         current->previous = 0;
+        current->lastHapticsTickNs = 0;
+    }
+    if (!focused) {
+        current->displayHaptics.OnWindowFocusLost(true);
+        current->displayHaptics.OnPause(paused != JNI_FALSE);
+    } else {
+        current->displayHaptics.OnPause(paused != JNI_FALSE);
+        current->displayHaptics.OnWindowFocusLost(false);
     }
     auto& app = current->app;
     using Reason = runtime2d::HostSuspendReason;
@@ -569,6 +658,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_life
 
 extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_frame(JNIEnv*, jclass, jlong id, jlong now) {
     if (!Live(id) || !current->graphics.device) return 0;
+    current->TickDisplayHaptics(now);
     const auto result = current->Frame(now);
     return current->refreshSurface ? 4 : static_cast<jint>(result);
 }

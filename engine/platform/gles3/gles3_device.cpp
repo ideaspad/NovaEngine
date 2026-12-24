@@ -86,7 +86,7 @@ void CopyCString(char* dst, size_t dstSize, const char* src) noexcept {
     dst[n] = '\0';
 }
 
-[[nodiscard]] u32 ComputeUnpackAlignment(u32 bytesPerRow) noexcept {
+[[nodiscard]] u32 ComputeUnpackAlignment(u64 bytesPerRow) noexcept {
     if ((bytesPerRow % 8u) == 0u) {
         return 8u;
     }
@@ -693,6 +693,11 @@ Result<Unique<Gles3Device>> Gles3Device::Create(AllocatorContext allocator, cons
         return Result<Unique<Gles3Device>>::Failure(
                 MakeGles3Error(ErrorCode::InvalidArgument, "allocator context is invalid"));
     }
+    constexpr u32 kMaxEglInt = static_cast<u32>(INT32_MAX);
+    if (desc.width > kMaxEglInt || desc.height > kMaxEglInt || desc.swapInterval > kMaxEglInt) {
+        return Result<Unique<Gles3Device>>::Failure(
+                MakeGles3Error(ErrorCode::InvalidArgument, "GLES3 surface extent or swapInterval exceeds EGLint bounds"));
+    }
 
 #if !defined(__ANDROID__)
     if (!desc.enableMockDriverForTests) {
@@ -996,6 +1001,11 @@ Result<void> Gles3Device::ResumeSurface(void* nativeWindow, u32 width, u32 heigh
     if (IsLost()) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::DeviceLost, "device is lost"));
     }
+    constexpr u32 kMaxEglInt = static_cast<u32>(INT32_MAX);
+    if (width > kMaxEglInt || height > kMaxEglInt) {
+        return Result<void>::Failure(
+                MakeGles3Error(ErrorCode::InvalidArgument, "GLES3 surface extent exceeds EGLint bounds"));
+    }
 #if defined(__ANDROID__)
     if (!m_impl->mockMode) {
         if (m_impl->eglDisplay == EGL_NO_DISPLAY || m_impl->eglContext == EGL_NO_CONTEXT) {
@@ -1064,6 +1074,11 @@ Result<void> Gles3Device::ResizeSurface(u32 width, u32 height) noexcept {
     }
     if (IsLost()) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::DeviceLost, "device is lost"));
+    }
+    constexpr u32 kMaxEglInt = static_cast<u32>(INT32_MAX);
+    if (width > kMaxEglInt || height > kMaxEglInt) {
+        return Result<void>::Failure(
+                MakeGles3Error(ErrorCode::InvalidArgument, "GLES3 surface extent exceeds EGLint bounds"));
     }
     if (width == 0 || height == 0) {
         m_contextInfo.surfaceWidth = 0;
@@ -1273,18 +1288,33 @@ Result<void> Gles3Device::WriteTexturePixels(const Gles3TextureUpload& upload, S
     const u32 extentH = mipH != 0 ? mipH : 1;
     const u32 w = upload.width > 0 ? upload.width : extentW;
     const u32 h = upload.height > 0 ? upload.height : extentH;
+    constexpr u32 kMaxGlInt = static_cast<u32>(INT32_MAX);
     if (upload.originX >= extentW || upload.originY >= extentH ||
+        upload.originX > kMaxGlInt || upload.originY > kMaxGlInt ||
+        w > kMaxGlInt || h > kMaxGlInt ||
         w > extentW - upload.originX || h > extentH - upload.originY) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "texture upload exceeds bounds"));
     }
     const FormatInfo fi = GetFormatInfo(entry->desc.format);
     const u32 bpp = fi.bytesPerBlock > 0 ? static_cast<u32>(fi.bytesPerBlock) : 4u;
-    const u32 rowBytes = upload.bytesPerRow > 0 ? upload.bytesPerRow : (w * bpp);
-    const u64 needed = static_cast<u64>(rowBytes) * (h - 1u) + static_cast<u64>(w) * bpp;
-    if (rowBytes % bpp != 0u || rowBytes / bpp > INT32_MAX || data.Data() == nullptr) {
+    const u64 tightRowBytes = static_cast<u64>(w) * static_cast<u64>(bpp);
+    if (upload.bytesPerRow == 0u && tightRowBytes > static_cast<u64>(UINT32_MAX)) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "invalid texture row layout"));
     }
-    if (rowBytes < w * bpp || data.Size() < needed) {
+    const u64 rowBytes = upload.bytesPerRow > 0u ? static_cast<u64>(upload.bytesPerRow) : tightRowBytes;
+    if (rowBytes == 0u || (rowBytes % static_cast<u64>(bpp)) != 0u ||
+        (rowBytes / static_cast<u64>(bpp)) > static_cast<u64>(INT32_MAX) || data.Data() == nullptr) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "invalid texture row layout"));
+    }
+    if (rowBytes < tightRowBytes) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::BufferTooSmall, "texture upload data too small"));
+    }
+    const u64 precedingRows = static_cast<u64>(h - 1u);
+    if (precedingRows > 0u && rowBytes > (UINT64_MAX - tightRowBytes) / precedingRows) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "texture upload size overflow"));
+    }
+    const u64 needed = rowBytes * precedingRows + tightRowBytes;
+    if (static_cast<u64>(data.Size()) < needed) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::BufferTooSmall, "texture upload data too small"));
     }
     const u32 align = ComputeUnpackAlignment(rowBytes);
@@ -1294,7 +1324,7 @@ Result<void> Gles3Device::WriteTexturePixels(const Gles3TextureUpload& upload, S
     if (!m_impl->mockMode) {
         const GlFormatSpec fmt = TranslateFormat(entry->desc.format);
         glPixelStorei(GL_UNPACK_ALIGNMENT, static_cast<GLint>(align));
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(rowBytes / bpp));
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(rowBytes / static_cast<u64>(bpp)));
         glBindTexture(GL_TEXTURE_2D, entry->glId);
         glTexSubImage2D(GL_TEXTURE_2D, static_cast<GLint>(upload.mipLevel), static_cast<GLint>(upload.originX),
                         static_cast<GLint>(upload.originY), static_cast<GLsizei>(w), static_cast<GLsizei>(h),
@@ -1309,14 +1339,16 @@ Result<void> Gles3Device::WriteTexturePixels(const Gles3TextureUpload& upload, S
     } else
 #endif
     {
-        if (upload.mipLevel == 0 && entry->mockPixels.Size() >= static_cast<size_t>(entry->desc.extent.width) *
-                                                                        entry->desc.extent.height * bpp) {
-            const u32 dstStride = entry->desc.extent.width * bpp;
-            for (u32 y = 0; y < h; ++y) {
-                const size_t dstOff = static_cast<size_t>(upload.originY + y) * dstStride +
-                                      static_cast<size_t>(upload.originX) * bpp;
-                const size_t srcOff = static_cast<size_t>(y) * rowBytes;
-                memcpy(entry->mockPixels.Data() + dstOff, data.Data() + srcOff, static_cast<size_t>(w) * bpp);
+        const u64 fullTextureBytes = static_cast<u64>(entry->desc.extent.width) *
+                                     static_cast<u64>(entry->desc.extent.height) * static_cast<u64>(bpp);
+        if (upload.mipLevel == 0u && static_cast<u64>(entry->mockPixels.Size()) >= fullTextureBytes) {
+            const u64 dstStride = static_cast<u64>(entry->desc.extent.width) * static_cast<u64>(bpp);
+            for (u32 y = 0u; y < h; ++y) {
+                const u64 dstOff = static_cast<u64>(upload.originY + y) * dstStride +
+                                   static_cast<u64>(upload.originX) * static_cast<u64>(bpp);
+                const u64 srcOff = static_cast<u64>(y) * rowBytes;
+                memcpy(entry->mockPixels.Data() + static_cast<size_t>(dstOff),
+                       data.Data() + static_cast<size_t>(srcOff), static_cast<size_t>(tightRowBytes));
             }
         }
     }
@@ -1340,12 +1372,25 @@ Result<void> Gles3Device::ReadTextureRGBA8TopLeft(TextureHandle texture, u32 mip
     if (entry->desc.format != Format::RGBA8Unorm && entry->desc.format != Format::RGBA8Srgb) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "readback requires RGBA8 texture"));
     }
-    const u32 w = entry->desc.extent.width;
-    const u32 h = entry->desc.extent.height;
-    const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-    if (outRGBA8.Size() < expected) {
+    if (mipLevel >= entry->desc.mipLevels || mipLevel >= kGles3MaxTextureMipLevels) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "invalid readback mip level"));
+    }
+    const u32 mipW = entry->desc.extent.width >> mipLevel;
+    const u32 mipH = entry->desc.extent.height >> mipLevel;
+    const u32 w = mipW != 0u ? mipW : 1u;
+    const u32 h = mipH != 0u ? mipH : 1u;
+    constexpr u32 kMaxGlInt = static_cast<u32>(INT32_MAX);
+    if (w > kMaxGlInt || h > kMaxGlInt) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "readback extent exceeds GL bounds"));
+    }
+    const u64 expected64 = static_cast<u64>(w) * static_cast<u64>(h) * 4u;
+    if (expected64 > static_cast<u64>(SIZE_MAX) || static_cast<u64>(outRGBA8.Size()) < expected64) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::BufferTooSmall, "readback buffer too small"));
     }
+    if (outRGBA8.Data() == nullptr) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "readback buffer is null"));
+    }
+    const size_t expected = static_cast<size_t>(expected64);
 
 #if defined(__ANDROID__)
     if (!m_impl->mockMode) {
@@ -1385,9 +1430,11 @@ Result<void> Gles3Device::ReadTextureRGBA8TopLeft(TextureHandle texture, u32 mip
         }
         return Result<void>::Success();
     }
-#else
-    (void)mipLevel;
 #endif
+    if (mipLevel != 0u) {
+        return Result<void>::Failure(
+                MakeGles3Error(ErrorCode::UnsupportedPlatform, "mock GLES3 readback supports mip level 0 only"));
+    }
     if (entry->mockPixels.Size() >= expected) {
         memcpy(outRGBA8.Data(), entry->mockPixels.Data(), expected);
     }

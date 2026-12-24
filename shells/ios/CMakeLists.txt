@@ -1,6 +1,6 @@
 include("${CMAKE_CURRENT_LIST_DIR}/ios_baseline.cmake")
 nova_validate_ios_baseline()
-foreach(component nova_runtime_2d nova_ui nova_rhi_metal)
+foreach(component nova_platform_core nova_runtime_2d nova_ui nova_rhi_metal)
     if(NOT TARGET ${component})
         message(FATAL_ERROR "nova_ios_shell requires ${component}")
     endif()
@@ -12,9 +12,10 @@ target_compile_options(nova_ios_shell PRIVATE -fobjc-arc -fno-exceptions -fno-rt
 set_target_properties(nova_ios_shell PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES
     OBJCXX_EXTENSIONS NO XCODE_ATTRIBUTE_SKIP_INSTALL YES
     XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-target_link_libraries(nova_ios_shell PRIVATE nova_runtime_2d nova_rhi_metal nova_ui
+target_link_libraries(nova_ios_shell PUBLIC nova_platform_core PRIVATE nova_runtime_2d nova_rhi_metal nova_ui
     "-framework UIKit" "-framework Foundation" "-framework CoreGraphics" "-framework CoreText"
-    "-framework QuartzCore" "-framework Metal")
+    "-framework QuartzCore" "-framework Metal" "-framework CoreHaptics" "-framework GameController"
+    "-framework AVFoundation")
 if(NOVA_IOS_BURST_DIR)
     if(NOT EXISTS "${NOVA_IOS_BURST_DIR}/ios_burst.inc"
        OR NOT "${NOVA_IOS_BURST_REQUIRED}" MATCHES "^[01]$"
