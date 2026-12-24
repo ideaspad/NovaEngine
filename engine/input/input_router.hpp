@@ -11,6 +11,13 @@ enum class StepPhase : uint8_t { Idle, CandidateOpen, RollbackPendingRetry };
 inline constexpr uint32_t kMaxCaptures = 32;
 inline constexpr uint32_t kMaxContexts = 16;
 inline constexpr uint32_t kMaxUiCommands = 64;
+inline constexpr uint32_t kMaxBindingProfiles = 8;
+inline constexpr uint32_t kMaxProfileNameLength = 32;
+inline constexpr uint32_t kDefaultInputBufferCapacity = 32;
+using ComboId = uint64_t;
+inline constexpr uint32_t kMaxComboPatterns = 32;
+inline constexpr uint32_t kMaxComboSteps = 8;
+inline constexpr uint32_t kMaxComboMatchesPerStep = 16;
 struct Edge {
     ActionId action = 0;
     uint64_t sequence = 0;
@@ -292,6 +299,21 @@ public:
     [[nodiscard]] const ActionFrame* PublishedFrame() const;
     [[nodiscard]] StepPhase Phase() const;
     [[nodiscard]] Result<void> BeginRebind(BindingId id, uint32_t escapeCode = 27, uint32_t timeoutTicks = 300);
+    // Transactional runtime action rebinding without corrupting active held-key edges.
+    [[nodiscard]] Result<void> BeginRebind();
+    [[nodiscard]] Result<RebindConflictInfo> StageRebind(
+        const RebindChange& change, RebindConflictPolicy policy = RebindConflictPolicy::Reject);
+    [[nodiscard]] Result<void> CommitRebind();
+    void RollbackRebind() noexcept;
+    [[nodiscard]] bool IsRebindTransactionActive() const noexcept;
+    // Named binding profile registry and runtime profile switching (edge-preserving).
+    [[nodiscard]] Result<void> RegisterProfile(StringView name, Span<const InputBinding> bindings);
+    [[nodiscard]] Result<void> UnregisterProfile(StringView name);
+    [[nodiscard]] Result<void> SwitchProfile(StringView name);
+    [[nodiscard]] StringView ActiveProfile() const noexcept;
+    [[nodiscard]] bool HasProfile(StringView name) const noexcept;
+    [[nodiscard]] uint32_t ProfileCount() const noexcept;
+    [[nodiscard]] Span<const InputBinding> Bindings() const noexcept;
     RebindState Rebinding() const;
     uint32_t BindingCode(BindingId id) const;
     uint32_t CaptureCount() const;
@@ -305,5 +327,150 @@ public:
 private:
     Unique<RouterState> m_state;
     Shared<TokenOwner> m_owner;
+};
+
+struct BufferedActionEntry {
+    ActionId actionId = 0;
+    uint64_t timestampNs = 0;
+    uint64_t tick = 0;
+    uint64_t sequence = 0;
+    bool consumed = false;
+    bool valid = false;
+};
+
+struct ActionInputBufferConfig {
+    uint64_t defaultWindowNs = 150000000ULL;
+    uint32_t defaultWindowTicks = 9u;
+};
+
+// Bounded zero-allocation input buffer (coyote / action lookback window) with
+// one-shot consumption so early jump/attack inputs never double-trigger.
+class ActionInputBuffer {
+public:
+    static constexpr uint32_t kCapacity = kDefaultInputBufferCapacity;
+
+    explicit ActionInputBuffer(ActionInputBufferConfig config = {}) noexcept;
+
+    void Clear() noexcept;
+    void ClearAction(ActionId actionId) noexcept;
+    void SetDefaultWindowNs(uint64_t windowNs) noexcept;
+    void SetDefaultWindowTicks(uint32_t windowTicks) noexcept;
+    [[nodiscard]] uint64_t DefaultWindowNs() const noexcept {
+        return m_config.defaultWindowNs;
+    }
+    [[nodiscard]] uint32_t DefaultWindowTicks() const noexcept {
+        return m_config.defaultWindowTicks;
+    }
+
+    [[nodiscard]] bool RecordPress(ActionId actionId, uint64_t timestampNs, uint64_t tick = 0) noexcept;
+    uint32_t RecordFromFrame(const ActionFrame& frame, uint64_t frameTimestampNs) noexcept;
+    void PruneExpiredNs(uint64_t nowNs, uint64_t maxAgeNs) noexcept;
+    void PruneExpiredTicks(uint64_t currentTick, uint32_t maxAgeTicks) noexcept;
+
+    [[nodiscard]] bool HasBufferedAction(ActionId actionId, uint64_t nowNs, uint64_t windowNs) const noexcept;
+    [[nodiscard]] bool HasBufferedAction(ActionId actionId, uint64_t nowNs) const noexcept;
+    [[nodiscard]] bool HasBufferedActionAtTick(ActionId actionId, uint64_t currentTick,
+                                               uint32_t windowTicks) const noexcept;
+    [[nodiscard]] bool HasBufferedActionAtTick(ActionId actionId, uint64_t currentTick) const noexcept;
+
+    [[nodiscard]] bool ConsumeBufferedAction(ActionId actionId, uint64_t nowNs, uint64_t windowNs,
+                                             BufferedActionEntry* outEntry = nullptr) noexcept;
+    [[nodiscard]] bool ConsumeBufferedAction(ActionId actionId, uint64_t nowNs,
+                                             BufferedActionEntry* outEntry = nullptr) noexcept;
+    [[nodiscard]] bool ConsumeBufferedActionAtTick(ActionId actionId, uint64_t currentTick, uint32_t windowTicks,
+                                                   BufferedActionEntry* outEntry = nullptr) noexcept;
+    [[nodiscard]] bool ConsumeBufferedActionAtTick(ActionId actionId, uint64_t currentTick,
+                                                   BufferedActionEntry* outEntry = nullptr) noexcept;
+
+    [[nodiscard]] bool ConsumeWithCoyoteWindow(ActionId actionId, uint64_t nowNs, uint64_t bufferWindowNs,
+                                               uint64_t lastEligibleNs, uint64_t coyoteWindowNs,
+                                               BufferedActionEntry* outEntry = nullptr) noexcept;
+
+    [[nodiscard]] uint32_t ActiveCount() const noexcept;
+    [[nodiscard]] uint64_t DroppedCount() const noexcept {
+        return m_dropped;
+    }
+    [[nodiscard]] uint64_t Sequence() const noexcept {
+        return m_sequence;
+    }
+
+private:
+    ActionInputBufferConfig m_config{};
+    BufferedActionEntry m_entries[kCapacity]{};
+    uint64_t m_sequence = 0;
+    uint64_t m_dropped = 0;
+};
+
+enum class ComboKind : uint8_t { Chord, Sequence };
+
+struct ComboPattern {
+    ComboId comboId = 0;
+    ComboKind kind = ComboKind::Sequence;
+    uint32_t stepCount = 0;
+    ActionId steps[kMaxComboSteps]{};
+    uint8_t requiredModifiers = kModNone;
+    uint64_t maxStepGapNs = 300000000ULL;
+    uint64_t maxTotalWindowNs = 1000000000ULL;
+    bool strictOrder = false;
+    bool consumeOnTrigger = true;
+    int32_t priority = 0;
+};
+
+struct ComboMatch {
+    ComboId comboId = 0;
+    ComboKind kind = ComboKind::Sequence;
+    uint64_t triggeredAtNs = 0;
+    uint64_t tick = 0;
+    uint64_t triggerSequence = 0;
+    bool operator==(const ComboMatch&) const = default;
+};
+
+struct ComboActionInput {
+    ActionId actionId = 0;
+    bool held = false;
+    bool justPressed = false;
+    bool justReleased = false;
+};
+
+// Bounded zero-allocation deterministic chord and ordered timed sequence matcher.
+class InputSequenceMatcher {
+public:
+    static constexpr uint32_t kMaxPatterns = kMaxComboPatterns;
+    static constexpr uint32_t kMaxSteps = kMaxComboSteps;
+    static constexpr uint32_t kMaxMatches = kMaxComboMatchesPerStep;
+
+    InputSequenceMatcher() noexcept = default;
+
+    void Clear() noexcept;
+    void ResetState() noexcept;
+
+    [[nodiscard]] Result<void> RegisterPattern(const ComboPattern& pattern) noexcept;
+    [[nodiscard]] bool UnregisterPattern(ComboId comboId) noexcept;
+    [[nodiscard]] bool HasPattern(ComboId comboId) const noexcept;
+    [[nodiscard]] uint32_t PatternCount() const noexcept;
+
+    [[nodiscard]] uint32_t Evaluate(Span<const ComboActionInput> inputs, uint8_t activeModifiers, uint64_t timestampNs,
+                                    uint64_t tick, Span<ComboMatch> outMatches) noexcept;
+    [[nodiscard]] uint32_t EvaluateFrame(const ActionFrame& frame, uint64_t timestampNs,
+                                         Span<ComboMatch> outMatches) noexcept;
+    [[nodiscard]] uint32_t RecordActionPress(ActionId actionId, uint8_t activeModifiers, uint64_t timestampNs,
+                                             uint64_t tick, Span<ComboMatch> outMatches) noexcept;
+
+private:
+    struct PatternSlot {
+        ComboPattern pattern{};
+        bool active = false;
+        // Sequence runtime state
+        uint32_t progress = 0;
+        uint64_t stepTimesNs[kMaxComboSteps]{};
+        // Chord runtime state
+        bool chordActive = false;
+        bool prevModsSatisfied = false;
+        uint64_t modSatisfiedNs = 0;
+        uint64_t memberPressNs[kMaxComboSteps]{};
+    };
+
+    PatternSlot m_slots[kMaxPatterns]{};
+    uint64_t m_triggerSequence = 0;
 };
 } // namespace nova::input

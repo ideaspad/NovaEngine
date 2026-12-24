@@ -14,7 +14,7 @@ FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -ffp-con
 TARGETS = ("nova_input_tests", "nova_input_purity_probe")
 INPUT_SOURCES = ("key_codes.cpp", "raw_events.cpp", "action_map.cpp", "input_router.cpp")
 CAMERA_SOURCES = ("screen_adapter.cpp", "camera2d_controller.cpp", "camera2d_system.cpp")
-EXPECTED_GROUPS = 11
+EXPECTED_GROUPS = 12
 ALLOWED_WASM_IMPORTS = {
     "exit",
     "__assert_fail",

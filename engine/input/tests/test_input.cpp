@@ -1209,6 +1209,545 @@ void Wp05FullInput(AllocatorContext a) {
     }
     Pass("WP05-01");
 }
+
+void Wave9InputUpgrades(AllocatorContext a) {
+    constexpr ActionId kActMove = 10;
+    constexpr ActionId kActJump = 11;
+    constexpr ActionId kActAttack = 12;
+    constexpr ActionId kActDash = 13;
+    constexpr ActionId kActUp = 14;
+    constexpr ActionId kActMenuConfirm = 15;
+
+    // 1. Transactional ActionMap rebinding (Reject / Swap / Overwrite / Rollback / ContextGroup).
+    {
+        ActionDef actions[] = {
+            {kActMove, ActionValueType::Axis2D, AggregateMode::MaxMagnitude, 0, 1u},
+            {kActJump, ActionValueType::Button, AggregateMode::MaxMagnitude, 3, 1u},
+            {kActAttack, ActionValueType::Button, AggregateMode::MaxMagnitude, 2, 1u},
+            {kActDash, ActionValueType::Button, AggregateMode::MaxMagnitude, 0, 1u},
+            {kActMenuConfirm, ActionValueType::Button, AggregateMode::MaxMagnitude, 0, 2u},
+        };
+        InputBinding bindings[] = {
+            {100, kActMove, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyD), ControlCode(PhysicalKey::KeyA),
+             ControlCode(PhysicalKey::KeyW), ControlCode(PhysicalKey::KeyS)},
+            {101, kActJump, DeviceKind::Keyboard, ControlCode(PhysicalKey::Space)},
+            {102, kActAttack, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyJ)},
+            {103, kActDash, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyK)},
+            {104, kActMenuConfirm, DeviceKind::Keyboard, ControlCode(PhysicalKey::Enter)},
+        };
+        ActionMap map;
+        NOVA_CHECK(map.Load(a, {actions, 5}, {bindings, 5}));
+        const uint64_t rev0 = map.Revision();
+
+        // Guardrails: cannot stage or commit before BeginRebind.
+        NOVA_CHECK(!map.IsRebindTransactionActive());
+        NOVA_CHECK(map.StageRebind({101, ControlCode(PhysicalKey::KeyF)}).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(map.CommitRebind().Code() == ErrorCode::InvalidState);
+
+        // Begin -> Stage -> Rollback leaves committed bindings & revision untouched.
+        NOVA_CHECK(map.BeginRebind());
+        NOVA_CHECK(map.IsRebindTransactionActive());
+        NOVA_CHECK(map.BeginRebind().Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(map.Override({101, ControlCode(PhysicalKey::KeyF)}).Code() == ErrorCode::InvalidState);
+        auto stagedOk = NOVA_GET(map.StageRebind({101, ControlCode(PhysicalKey::KeyF)}));
+        NOVA_CHECK(!stagedOk.swapped && !stagedOk.overwritten && stagedOk.conflictingBindingId == 0u);
+        NOVA_CHECK(map.StagedBindings()[map.BindingIndex(101)].primaryCode == ControlCode(PhysicalKey::KeyF));
+        NOVA_CHECK(map.Bindings()[map.BindingIndex(101)].primaryCode == ControlCode(PhysicalKey::Space));
+        NOVA_CHECK(map.Revision() == rev0);
+        map.RollbackRebind();
+        NOVA_CHECK(!map.IsRebindTransactionActive());
+        NOVA_CHECK(map.Bindings()[map.BindingIndex(101)].primaryCode == ControlCode(PhysicalKey::Space));
+        NOVA_CHECK(map.Revision() == rev0);
+
+        // Conflict policy: Reject -> leaves staged state unchanged; Swap -> exchanges keys atomically.
+        NOVA_CHECK(map.BeginRebind());
+        NOVA_CHECK(map.StageRebind({101, ControlCode(PhysicalKey::KeyJ)}, RebindConflictPolicy::Reject).Code() ==
+                   ErrorCode::AlreadyExists);
+        NOVA_CHECK(map.StagedBindings()[map.BindingIndex(101)].primaryCode == ControlCode(PhysicalKey::Space));
+        NOVA_CHECK(map.StagedBindings()[map.BindingIndex(102)].primaryCode == ControlCode(PhysicalKey::KeyJ));
+
+        // Incompatible composite-vs-single swap rejected cleanly without corruption.
+        NOVA_CHECK(map.StageRebind({101, ControlCode(PhysicalKey::KeyW)}, RebindConflictPolicy::Swap).Code() ==
+                   ErrorCode::AlreadyExists);
+
+        // Valid Swap between Jump (Space) and Attack (KeyJ).
+        const RebindConflictInfo swapInfo =
+            NOVA_GET(map.StageRebind({101, ControlCode(PhysicalKey::KeyJ)}, RebindConflictPolicy::Swap));
+        NOVA_CHECK(swapInfo.swapped && !swapInfo.overwritten && swapInfo.targetBindingId == 101u &&
+                   swapInfo.conflictingBindingId == 102u && swapInfo.conflictingActionId == kActAttack &&
+                   swapInfo.conflictingCode == ControlCode(PhysicalKey::KeyJ));
+        NOVA_CHECK(map.StagedBindings()[map.BindingIndex(101)].primaryCode == ControlCode(PhysicalKey::KeyJ));
+        NOVA_CHECK(map.StagedBindings()[map.BindingIndex(102)].primaryCode == ControlCode(PhysicalKey::Space));
+
+        // Distinct non-zero context groups (Menu=2 vs Gameplay=1) allow reusing Space with zero conflict.
+        const RebindConflictInfo crossGroup =
+            NOVA_GET(map.StageRebind({104, ControlCode(PhysicalKey::Space)}, RebindConflictPolicy::Reject));
+        NOVA_CHECK(!crossGroup.swapped && !crossGroup.overwritten && crossGroup.conflictingBindingId == 0u);
+
+        // Overwrite policy: rebinding Dash to Space clears Attack's binding (unbound primaryCode == 0).
+        const RebindConflictInfo owInfo =
+            NOVA_GET(map.StageRebind({103, ControlCode(PhysicalKey::Space)}, RebindConflictPolicy::Overwrite));
+        NOVA_CHECK(owInfo.overwritten && !owInfo.swapped && owInfo.conflictingBindingId == 102u);
+        NOVA_CHECK(map.StagedBindings()[map.BindingIndex(103)].primaryCode == ControlCode(PhysicalKey::Space));
+        NOVA_CHECK(map.StagedBindings()[map.BindingIndex(102)].primaryCode == 0u);
+
+        // Commit atomically applies staged table and increments revision.
+        NOVA_CHECK(map.CommitRebind());
+        NOVA_CHECK(!map.IsRebindTransactionActive());
+        NOVA_CHECK(map.Revision() == rev0 + 1u);
+        NOVA_CHECK(map.Bindings()[map.BindingIndex(101)].primaryCode == ControlCode(PhysicalKey::KeyJ));
+        NOVA_CHECK(map.Bindings()[map.BindingIndex(102)].primaryCode == 0u);
+        NOVA_CHECK(map.Bindings()[map.BindingIndex(103)].primaryCode == ControlCode(PhysicalKey::Space));
+        NOVA_CHECK(map.Bindings()[map.BindingIndex(104)].primaryCode == ControlCode(PhysicalKey::Space));
+    }
+
+    // 2. InputRouter transactional rebinding + named profile switching without corrupting held-key edges.
+    {
+        ActionDef actions[] = {
+            {kActMove, ActionValueType::Axis2D},
+            {kActJump, ActionValueType::Button},
+            {kActAttack, ActionValueType::Button},
+            {kActDash, ActionValueType::Button},
+        };
+        InputBinding defaultBindings[] = {
+            {200, kActMove, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyD), ControlCode(PhysicalKey::KeyA),
+             ControlCode(PhysicalKey::KeyW), ControlCode(PhysicalKey::KeyS)},
+            {201, kActJump, DeviceKind::Keyboard, ControlCode(PhysicalKey::Space)},
+            {202, kActAttack, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyJ)},
+            {203, kActDash, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyK)},
+        };
+        InputBinding altBindings[] = {
+            {300, kActMove, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyD), ControlCode(PhysicalKey::KeyA),
+             ControlCode(PhysicalKey::KeyW), ControlCode(PhysicalKey::KeyS)},
+            {301, kActJump, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyF)},
+            {302, kActAttack, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyG)},
+            {303, kActDash, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyH)},
+        };
+        InputBinding gamepadBindings[] = {
+            {400, kActMove, DeviceKind::Gamepad, 1u},
+            {401, kActJump, DeviceKind::Gamepad, 2u},
+            {402, kActAttack, DeviceKind::Gamepad, 3u},
+            {403, kActDash, DeviceKind::Gamepad, 4u},
+        };
+
+        ActionMap map;
+        NOVA_CHECK(map.Load(a, {actions, 4}, {defaultBindings, 4}));
+        InputRouter router;
+        NOVA_CHECK(router.Initialize(a, kScope, map));
+        const DeviceId kb = NOVA_GET(router.Connect(DeviceKind::Keyboard, 10));
+        const DeviceId pad = NOVA_GET(router.Connect(DeviceKind::Gamepad, 11));
+
+        // Register named profiles & validate fail-closed error handling.
+        NOVA_CHECK(router.RegisterProfile("", {defaultBindings, 4}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(router.RegisterProfile("default", {defaultBindings, 4}));
+        NOVA_CHECK(router.RegisterProfile("default", {defaultBindings, 4}).Code() == ErrorCode::DuplicateKey);
+        NOVA_CHECK(router.RegisterProfile("alternate", {altBindings, 4}));
+        NOVA_CHECK(router.RegisterProfile("gamepad", {gamepadBindings, 4}));
+        NOVA_CHECK(router.ProfileCount() == 3u && router.HasProfile("default") && router.HasProfile("alternate") &&
+                   router.HasProfile("gamepad"));
+        NOVA_CHECK(router.SwitchProfile("nonexistent").Code() == ErrorCode::NotFound);
+
+        // Hold Move (KeyW) and Jump (Space) and physically hold unbound KeyL.
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyW)}, 20));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::Space)}, 21));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyL)}, 22));
+        const ActionFrame* f1 = NOVA_GET(router.Step(1));
+        NOVA_CHECK(Get(f1, kActMove).held && Get(f1, kActMove).heldTicks == 1u);
+        NOVA_CHECK(Get(f1, kActJump).held && Get(f1, kActJump).heldTicks == 1u);
+        NOVA_CHECK(!Get(f1, kActAttack).held);
+
+        // Transactionally rebind Attack from KeyJ -> KeyL (currently physically held!) and commit.
+        // Active held Move (KeyW) and Jump (Space) must keep heldTicks without spurious edges,
+        // and KeyL must latch until released so Attack does NOT phantom-press!
+        NOVA_CHECK(router.BeginRebind());
+        NOVA_CHECK(router.IsRebindTransactionActive());
+        NOVA_CHECK(router.StageRebind({202, ControlCode(PhysicalKey::KeyL)}));
+        NOVA_CHECK(router.CommitRebind());
+        NOVA_CHECK(!router.IsRebindTransactionActive());
+        const ActionFrame* f2 = NOVA_GET(router.Step(2));
+        NOVA_CHECK(Get(f2, kActMove).held && Get(f2, kActMove).heldTicks == 2u && !Get(f2, kActMove).justPressed &&
+                   !Get(f2, kActMove).justReleased);
+        NOVA_CHECK(Get(f2, kActJump).held && Get(f2, kActJump).heldTicks == 2u && !Get(f2, kActJump).justPressed &&
+                   !Get(f2, kActJump).justReleased);
+        NOVA_CHECK(!Get(f2, kActAttack).held && f2->Edges().IsEmpty());
+
+        // Release KeyL and press fresh -> Attack now fires cleanly.
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyL)}, 30));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyL)}, 31));
+        const ActionFrame* f3 = NOVA_GET(router.Step(3));
+        NOVA_CHECK(Get(f3, kActAttack).held && Get(f3, kActAttack).justPressed);
+        NOVA_CHECK(Get(f3, kActMove).heldTicks == 3u && Get(f3, kActJump).heldTicks == 3u);
+
+        // Rebind Jump (Space -> KeyE) while Space is STILL held: Jump cancels cleanly, Move stays intact!
+        NOVA_CHECK(router.BeginRebind());
+        NOVA_CHECK(router.StageRebind({201, ControlCode(PhysicalKey::KeyE)}));
+        NOVA_CHECK(router.CommitRebind());
+        const ActionFrame* f4 = NOVA_GET(router.Step(4));
+        NOVA_CHECK(!Get(f4, kActJump).held && Get(f4, kActJump).justReleased);
+        NOVA_CHECK(f4->Edges().Size() == 1u && f4->Edges()[0].action == kActJump &&
+                   f4->Edges()[0].kind == EdgeKind::Cancel);
+        NOVA_CHECK(Get(f4, kActMove).held && Get(f4, kActMove).heldTicks == 4u);
+        NOVA_CHECK(Get(f4, kActAttack).held && Get(f4, kActAttack).heldTicks == 2u);
+
+        // Switch profile to "alternate" (WASD Move preserved even with new binding ID 300; Attack changed to KeyG).
+        NOVA_CHECK(router.SwitchProfile("alternate"));
+        NOVA_CHECK(router.ActiveProfile() == StringView("alternate"));
+        const ActionFrame* f5 = NOVA_GET(router.Step(5));
+        NOVA_CHECK(Get(f5, kActMove).held && Get(f5, kActMove).heldTicks == 5u && !Get(f5, kActMove).justPressed &&
+                   !Get(f5, kActMove).justReleased);
+        NOVA_CHECK(!Get(f5, kActAttack).held && Get(f5, kActAttack).justReleased);
+        NOVA_CHECK(f5->Edges().Size() == 1u && f5->Edges()[0].action == kActAttack &&
+                   f5->Edges()[0].kind == EdgeKind::Cancel);
+
+        // Verify alternate Jump key (KeyF) works.
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyF)}, 40));
+        const ActionFrame* f6 = NOVA_GET(router.Step(6));
+        NOVA_CHECK(Get(f6, kActJump).held && Get(f6, kActJump).justPressed && Get(f6, kActMove).heldTicks == 6u);
+
+        // Switch to "gamepad" preset: keyboard Move & Jump cancel cleanly; gamepad inputs work!
+        NOVA_CHECK(router.SwitchProfile("gamepad"));
+        NOVA_CHECK(router.ActiveProfile() == StringView("gamepad"));
+        NOVA_CHECK(router.Collect({pad, EventKind::Down, 2u}, 50));
+        const ActionFrame* f7 = NOVA_GET(router.Step(7));
+        NOVA_CHECK(!Get(f7, kActMove).held && Get(f7, kActJump).held);
+
+        // Switch back to "default" restores original Space jump binding.
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::Space)}, 55));
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyW)}, 56));
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyF)}, 57));
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyL)}, 58));
+        NOVA_CHECK(router.SwitchProfile("default"));
+        NOVA_CHECK(router.BindingCode(201) == ControlCode(PhysicalKey::Space));
+        NOVA_CHECK(router.UnregisterProfile("gamepad"));
+        NOVA_CHECK(router.ProfileCount() == 2u && !router.HasProfile("gamepad"));
+    }
+
+    // 3. Radial & axial analog stick shaping (ShapeAnalogStick2D + Calibration::responseGamma).
+    {
+        AnalogStickConfig radialCfg{};
+        radialCfg.innerDeadzone = 0.2f;
+        radialCfg.outerThreshold = 0.8f;
+        radialCfg.axialDeadzone = 0.0f;
+        radialCfg.responseGamma = 1.0f;
+        radialCfg.axialSnap = false;
+        NOVA_CHECK(IsValidAnalogStickConfig(radialCfg));
+
+        // Inside radial deadzone -> zero.
+        const auto dead = ShapeAnalogStick2D({0.12f, 0.16f}, radialCfg); // mag = 0.2
+        NOVA_CHECK(dead.valid && !dead.active && dead.value.x == 0.0f && dead.value.y == 0.0f);
+
+        // Midpoint (mag = 0.5 -> norm = (0.5 - 0.2) / 0.6 = 0.5).
+        const auto midLinear = ShapeAnalogStick2D({0.3f, 0.4f}, radialCfg);
+        NOVA_CHECK(midLinear.valid && midLinear.active && AbsFloat(midLinear.shapedMagnitude - 0.5f) < 1e-5f);
+        NOVA_CHECK(midLinear.value.ApproxEquals({0.3f, 0.4f}, 1e-5f));
+
+        // Gamma curve (gamma = 2.0 -> norm 0.5^2 = 0.25; gamma = 3.0 -> 0.125).
+        radialCfg.responseGamma = 2.0f;
+        const auto midQuad = ShapeAnalogStick2D({0.3f, 0.4f}, radialCfg);
+        NOVA_CHECK(midQuad.valid && midQuad.active && AbsFloat(midQuad.shapedMagnitude - 0.25f) < 1e-5f);
+        NOVA_CHECK(midQuad.value.ApproxEquals({0.15f, 0.2f}, 1e-5f));
+
+        radialCfg.responseGamma = 3.0f;
+        const auto midCubic = ShapeAnalogStick2D({0.3f, 0.4f}, radialCfg);
+        NOVA_CHECK(midCubic.valid && midCubic.active && AbsFloat(midCubic.shapedMagnitude - 0.125f) < 1e-5f);
+
+        // Outer saturation & huge finite input clamped to unit circle.
+        const auto sat = ShapeAnalogStick2D({0.9f, 0.0f}, radialCfg);
+        NOVA_CHECK(sat.valid && sat.active && AbsFloat(sat.value.x - 1.0f) < 1e-5f && AbsFloat(sat.value.y) < 1e-6f);
+        const auto huge = ShapeAnalogStick2D({1e30f, 1e30f}, radialCfg);
+        NOVA_CHECK(huge.valid && huge.active && isfinite(huge.value.x) && isfinite(huge.value.y) &&
+                   AbsFloat(huge.shapedMagnitude - 1.0f) < 1e-4f);
+
+        // Axial snap: near-cardinal snaps cleanly to pure axis; diagonal transitions smoothly.
+        AnalogStickConfig snapCfg{};
+        snapCfg.innerDeadzone = 0.15f;
+        snapCfg.outerThreshold = 0.95f;
+        snapCfg.axialDeadzone = 0.2f;
+        snapCfg.responseGamma = 1.0f;
+        snapCfg.axialSnap = true;
+        const auto snapX = ShapeAnalogStick2D({0.55f, 0.1f}, snapCfg);
+        NOVA_CHECK(snapX.valid && snapX.active && snapX.value.x > 0.0f && snapX.value.y == 0.0f);
+        const auto snapY = ShapeAnalogStick2D({-0.15f, -0.75f}, snapCfg);
+        NOVA_CHECK(snapY.valid && snapY.active && snapY.value.x == 0.0f && snapY.value.y < 0.0f);
+        const auto snapDiag = ShapeAnalogStick2D({0.6f, 0.6f}, snapCfg);
+        NOVA_CHECK(snapDiag.valid && snapDiag.active && AbsFloat(snapDiag.value.x - snapDiag.value.y) < 1e-5f &&
+                   snapDiag.value.x > 0.0f);
+
+        // Pure axial deadzone (axialSnap = false, axialDeadzone > 0) with unit-circle clamp.
+        AnalogStickConfig axialCfg{};
+        axialCfg.innerDeadzone = 0.0f;
+        axialCfg.outerThreshold = 0.9f;
+        axialCfg.axialDeadzone = 0.2f;
+        axialCfg.responseGamma = 2.0f;
+        axialCfg.axialSnap = false;
+        axialCfg.clampToUnitCircle = true;
+        const auto axialOnly = ShapeAnalogStick2D({0.15f, 0.55f}, axialCfg); // X dead, Y norm = 0.35/0.7 = 0.5 -> 0.25
+        NOVA_CHECK(axialOnly.valid && axialOnly.active && axialOnly.value.x == 0.0f &&
+                   AbsFloat(axialOnly.value.y - 0.25f) < 1e-5f);
+        const auto axialCorner = ShapeAnalogStick2D({1.0f, 1.0f}, axialCfg);
+        NOVA_CHECK(axialCorner.valid && axialCorner.active && axialCorner.shapedMagnitude <= 1.00001f);
+
+        // Fail-closed NaN / Inf inputs and invalid configs.
+        NOVA_CHECK(!ShapeAnalogStick2D({NAN, 0.5f}, radialCfg).valid);
+        NOVA_CHECK(!ShapeAnalogStick2D({0.5f, INFINITY}, radialCfg).valid);
+        NOVA_CHECK(!ShapeAnalogStick2D({-INFINITY, 0.0f}, radialCfg).valid);
+        const auto badNan = ShapeAnalogStick2D({NAN, INFINITY}, radialCfg);
+        NOVA_CHECK(!badNan.valid && !badNan.active && badNan.value.x == 0.0f && badNan.value.y == 0.0f);
+
+        AnalogStickConfig badCfg = radialCfg;
+        badCfg.responseGamma = 0.5f;
+        NOVA_CHECK(!IsValidAnalogStickConfig(badCfg) && !ShapeAnalogStick2D({0.5f, 0.0f}, badCfg).valid);
+        badCfg = radialCfg;
+        badCfg.responseGamma = NAN;
+        NOVA_CHECK(!IsValidAnalogStickConfig(badCfg));
+        badCfg = radialCfg;
+        badCfg.innerDeadzone = 0.9f;
+        badCfg.outerThreshold = 0.8f;
+        NOVA_CHECK(!IsValidAnalogStickConfig(badCfg));
+        badCfg = radialCfg;
+        badCfg.outerThreshold = 1.2f;
+        NOVA_CHECK(!IsValidAnalogStickConfig(badCfg));
+
+        // Calibration::responseGamma in Process() + JSON support.
+        InputBinding gammaBind{9, 1, DeviceKind::Gamepad, 4};
+        gammaBind.calibration = {0.2f, 0.8f, 1.0f, 0.2f, 0.1f, Deadzone::Radial, 2.0f};
+        const Sample gammaSample = Process(gammaBind, ActionValueType::Axis2D, {0.3f, 0.4f}, false, 1);
+        NOVA_CHECK(gammaSample.held && gammaSample.value.ApproxEquals({0.15f, 0.2f}, 1e-5f));
+        ActionMap jsonGammaMap;
+        NOVA_CHECK(jsonGammaMap.LoadFromJson(
+            a,
+            R"({"version":1,"actions":[{"id":1,"type":"Axis2D"}],"bindings":[{"id":1,"actionId":1,"device":"Gamepad","primary":1,"calibration":{"inner":0.2,"outer":0.8,"responseGamma":2.0}}]})"));
+        NOVA_CHECK(AbsFloat(jsonGammaMap.Bindings()[0].calibration.responseGamma - 2.0f) < 1e-6f);
+    }
+
+    // 4. Bounded zero-alloc ActionInputBuffer (one-shot consumption, dedup, expiry, coyote window, overflow).
+    {
+        constexpr uint64_t kMs = 1000000ULL;
+        ActionInputBuffer buf({150u * kMs, 3u});
+        NOVA_CHECK(!buf.RecordPress(0u, 100u * kMs, 1u));
+        NOVA_CHECK(buf.RecordPress(kActJump, 100u * kMs, 10u));
+        NOVA_CHECK(buf.RecordPress(kActJump, 120u * kMs, 11u));
+        NOVA_CHECK(buf.RecordPress(kActAttack, 130u * kMs, 12u));
+        NOVA_CHECK(buf.ActiveCount() == 3u);
+
+        // Future timestamp rejected fail-closed.
+        NOVA_CHECK(!buf.HasBufferedAction(kActJump, 50u * kMs, 150u * kMs));
+        NOVA_CHECK(!buf.ConsumeBufferedAction(kActJump, 50u * kMs, 150u * kMs));
+
+        // Zero window disables buffering.
+        NOVA_CHECK(!buf.HasBufferedAction(kActJump, 120u * kMs, 0u));
+
+        // One-shot consumption consumes newest Jump (120ms) and clears older duplicate (100ms) -> zero double-trigger!
+        BufferedActionEntry consumed{};
+        NOVA_CHECK(buf.HasBufferedAction(kActJump, 200u * kMs));
+        NOVA_CHECK(buf.ConsumeBufferedAction(kActJump, 200u * kMs, &consumed));
+        NOVA_CHECK(consumed.actionId == kActJump && consumed.timestampNs == 120u * kMs && consumed.tick == 11u &&
+                   consumed.consumed);
+        NOVA_CHECK(!buf.HasBufferedAction(kActJump, 200u * kMs));
+        NOVA_CHECK(!buf.ConsumeBufferedAction(kActJump, 200u * kMs));
+        // Unrelated Attack remains buffered!
+        NOVA_CHECK(buf.HasBufferedAction(kActAttack, 280u * kMs, 150u * kMs)); // exact boundary: 280 - 130 == 150
+        NOVA_CHECK(!buf.HasBufferedAction(kActAttack, 281u * kMs, 150u * kMs)); // expired by 1ms
+        NOVA_CHECK(!buf.ConsumeBufferedAction(kActAttack, 281u * kMs, 150u * kMs));
+
+        // Tick-based lookback window: pressed at tick 20 with windowTicks = 3 -> valid on ticks 20, 21, 22; expired 23.
+        buf.Clear();
+        NOVA_CHECK(buf.RecordPress(kActJump, 1000u * kMs, 20u));
+        NOVA_CHECK(buf.HasBufferedActionAtTick(kActJump, 20u, 3u));
+        NOVA_CHECK(buf.HasBufferedActionAtTick(kActJump, 22u, 3u));
+        NOVA_CHECK(!buf.HasBufferedActionAtTick(kActJump, 23u, 3u));
+        NOVA_CHECK(buf.ConsumeBufferedActionAtTick(kActJump, 22u, 3u));
+        NOVA_CHECK(!buf.ConsumeBufferedActionAtTick(kActJump, 22u, 3u));
+
+        // Coyote window: grounded at 500ms, coyote 80ms, jump buffered at 550ms.
+        buf.Clear();
+        NOVA_CHECK(buf.RecordPress(kActJump, 550u * kMs, 30u));
+        // Outside coyote window (600ms - 500ms = 100ms > 80ms): fails WITHOUT consuming the buffered jump!
+        NOVA_CHECK(!buf.ConsumeWithCoyoteWindow(kActJump, 600u * kMs, 150u * kMs, 500u * kMs, 80u * kMs));
+        NOVA_CHECK(buf.HasBufferedAction(kActJump, 570u * kMs, 150u * kMs));
+        // Inside coyote window (570ms - 500ms = 70ms <= 80ms): succeeds in one shot!
+        NOVA_CHECK(buf.ConsumeWithCoyoteWindow(kActJump, 570u * kMs, 150u * kMs, 500u * kMs, 80u * kMs));
+        NOVA_CHECK(!buf.ConsumeWithCoyoteWindow(kActJump, 570u * kMs, 150u * kMs, 500u * kMs, 80u * kMs));
+
+        // Bounded capacity ring eviction: pushing 40 presses into 32-slot buffer drops oldest 8, zero alloc.
+        buf.Clear();
+        for (uint32_t i = 0; i < 40u; ++i) {
+            NOVA_CHECK(buf.RecordPress(kActAttack, (1000u + i) * kMs, 100u + i));
+        }
+        NOVA_CHECK(buf.ActiveCount() == ActionInputBuffer::kCapacity && buf.DroppedCount() == 8u);
+        buf.PruneExpiredNs(1050u * kMs, 20u * kMs);
+        NOVA_CHECK(buf.ActiveCount() == 10u); // entries 1030..1039 remain within 20ms of 1050ms
+    }
+
+    // 5. Bounded zero-alloc InputSequenceMatcher (simultaneous chords + ordered timed sequences + ActionFrame).
+    {
+        constexpr uint64_t kMs = 1000000ULL;
+        constexpr ComboId kComboShiftDash = 1001u;
+        constexpr ComboId kComboDualAttack = 1002u;
+        constexpr ComboId kComboUpUpAttack = 1003u;
+        constexpr ComboId kComboStrictUpUpAttack = 1004u;
+
+        InputSequenceMatcher matcher;
+
+        // Pattern validation checks.
+        ComboPattern bad{};
+        NOVA_CHECK(matcher.RegisterPattern(bad).Code() == ErrorCode::InvalidArgument);
+        bad.comboId = 1u;
+        bad.kind = ComboKind::Sequence;
+        bad.stepCount = 1u;
+        bad.steps[0] = kActUp;
+        NOVA_CHECK(matcher.RegisterPattern(bad).Code() == ErrorCode::InvalidArgument);
+        bad.kind = ComboKind::Chord;
+        bad.stepCount = 2u;
+        bad.steps[0] = kActDash;
+        bad.steps[1] = kActDash;
+        NOVA_CHECK(matcher.RegisterPattern(bad).Code() == ErrorCode::InvalidArgument);
+
+        // Register Shift+Dash chord (modifier + action, held chord with maxStepGapNs = 0).
+        ComboPattern shiftDash{};
+        shiftDash.comboId = kComboShiftDash;
+        shiftDash.kind = ComboKind::Chord;
+        shiftDash.stepCount = 1u;
+        shiftDash.steps[0] = kActDash;
+        shiftDash.requiredModifiers = kModShift;
+        shiftDash.maxStepGapNs = 0u;
+        shiftDash.priority = 20;
+        NOVA_CHECK(matcher.RegisterPattern(shiftDash));
+        NOVA_CHECK(matcher.RegisterPattern(shiftDash).Code() == ErrorCode::DuplicateKey);
+
+        // Register Jump+Attack simultaneous chord (within 50ms gap).
+        ComboPattern dualChord{};
+        dualChord.comboId = kComboDualAttack;
+        dualChord.kind = ComboKind::Chord;
+        dualChord.stepCount = 2u;
+        dualChord.steps[0] = kActJump;
+        dualChord.steps[1] = kActAttack;
+        dualChord.maxStepGapNs = 50u * kMs;
+        dualChord.priority = 10;
+        NOVA_CHECK(matcher.RegisterPattern(dualChord));
+
+        // Register Up, Up, Attack sequence (non-strict, maxStepGap=250ms, maxTotal=600ms).
+        ComboPattern upUpAttack{};
+        upUpAttack.comboId = kComboUpUpAttack;
+        upUpAttack.kind = ComboKind::Sequence;
+        upUpAttack.stepCount = 3u;
+        upUpAttack.steps[0] = kActUp;
+        upUpAttack.steps[1] = kActUp;
+        upUpAttack.steps[2] = kActAttack;
+        upUpAttack.maxStepGapNs = 250u * kMs;
+        upUpAttack.maxTotalWindowNs = 600u * kMs;
+        upUpAttack.strictOrder = false;
+        upUpAttack.priority = 15;
+        NOVA_CHECK(matcher.RegisterPattern(upUpAttack));
+
+        // Register strict Up, Up, Attack sequence (higher priority 30, cancelled by intervening unrelated action).
+        ComboPattern strictSeq = upUpAttack;
+        strictSeq.comboId = kComboStrictUpUpAttack;
+        strictSeq.strictOrder = true;
+        strictSeq.priority = 30;
+        NOVA_CHECK(matcher.RegisterPattern(strictSeq));
+        NOVA_CHECK(matcher.PatternCount() == 4u && matcher.HasPattern(kComboShiftDash));
+
+        ComboMatch matches[8]{};
+
+        // Test Shift+Dash chord: Dash alone fails; Shift+Dash fires once; holding doesn't re-fire; re-tap fires again.
+        const ComboActionInput dashPress[] = {{kActDash, true, true, false}};
+        const ComboActionInput dashHeld[] = {{kActDash, true, false, false}};
+        const ComboActionInput dashReleased[] = {{kActDash, false, false, true}};
+        NOVA_CHECK(matcher.Evaluate({dashPress, 1}, kModNone, 100u * kMs, 1u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.Evaluate({dashReleased, 1}, kModShift, 110u * kMs, 2u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.Evaluate({dashPress, 1}, kModShift, 120u * kMs, 3u, {matches, 8}) == 1u);
+        NOVA_CHECK(matches[0].comboId == kComboShiftDash && matches[0].kind == ComboKind::Chord &&
+                   matches[0].tick == 3u);
+        NOVA_CHECK(matcher.Evaluate({dashHeld, 1}, kModShift, 136u * kMs, 4u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.Evaluate({dashReleased, 1}, kModShift, 152u * kMs, 5u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.Evaluate({dashPress, 1}, kModShift, 168u * kMs, 6u, {matches, 8}) == 1u);
+        NOVA_CHECK(matches[0].comboId == kComboShiftDash);
+
+        // Test Jump+Attack tight simultaneity chord (50ms max gap).
+        const ComboActionInput jumpOnly[] = {{kActJump, true, true, false}, {kActAttack, false, false, false}};
+        const ComboActionInput bothLate[] = {{kActJump, true, false, false}, {kActAttack, true, true, false}};
+        const ComboActionInput bothNone[] = {{kActJump, false, false, true}, {kActAttack, false, false, true}};
+        NOVA_CHECK(matcher.Evaluate({jumpOnly, 2}, kModNone, 200u * kMs, 10u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.Evaluate({bothLate, 2}, kModNone, 280u * kMs, 11u, {matches, 8}) == 0u); // 80ms > 50ms
+        NOVA_CHECK(matcher.Evaluate({bothNone, 2}, kModNone, 300u * kMs, 12u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.Evaluate({jumpOnly, 2}, kModNone, 400u * kMs, 13u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.Evaluate({bothLate, 2}, kModNone, 430u * kMs, 14u, {matches, 8}) == 1u); // 30ms <= 50ms
+        NOVA_CHECK(matches[0].comboId == kComboDualAttack);
+
+        // Test Up, Up, Attack ordered sequence + deterministic priority sort (strict=30 before non-strict=15).
+        matcher.ResetState();
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 1000u * kMs, 20u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 1150u * kMs, 21u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActAttack, kModNone, 1300u * kMs, 22u, {matches, 8}) == 2u);
+        NOVA_CHECK(matches[0].comboId == kComboStrictUpUpAttack && matches[1].comboId == kComboUpUpAttack);
+
+        // Test prefix overlap (Up, Up, Up, Attack still matches both!).
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 2000u * kMs, 30u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 2100u * kMs, 31u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 2200u * kMs, 32u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActAttack, kModNone, 2300u * kMs, 33u, {matches, 8}) == 2u);
+        NOVA_CHECK(matches[0].comboId == kComboStrictUpUpAttack && matches[1].comboId == kComboUpUpAttack);
+
+        // Test strictOrder vs non-strict with intervening unrelated Jump press.
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 3000u * kMs, 40u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActJump, kModNone, 3050u * kMs, 41u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 3100u * kMs, 42u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActAttack, kModNone, 3200u * kMs, 43u, {matches, 8}) == 1u);
+        NOVA_CHECK(matches[0].comboId == kComboUpUpAttack);
+
+        // Test timeout expiry (gap > 250ms).
+        matcher.ResetState();
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 4000u * kMs, 50u, {matches, 8}) == 0u);
+        NOVA_CHECK(matcher.RecordActionPress(kActUp, kModNone, 4300u * kMs, 51u, {matches, 8}) == 0u); // 300ms > 250ms
+        NOVA_CHECK(matcher.RecordActionPress(kActAttack, kModNone, 4400u * kMs, 52u, {matches, 8}) == 0u);
+
+        // End-to-end InputRouter -> ActionFrame -> ActionInputBuffer + InputSequenceMatcher integration.
+        ActionDef comboActions[] = {
+            {kActUp, ActionValueType::Button},
+            {kActAttack, ActionValueType::Button},
+            {kActDash, ActionValueType::Button},
+        };
+        InputBinding comboBindings[] = {
+            {500, kActUp, DeviceKind::Keyboard, ControlCode(PhysicalKey::ArrowUp)},
+            {501, kActAttack, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyZ)},
+            {502, kActDash, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyX)},
+        };
+        ActionMap comboMap;
+        NOVA_CHECK(comboMap.Load(a, {comboActions, 3}, {comboBindings, 3}));
+        InputRouter comboRouter;
+        NOVA_CHECK(comboRouter.Initialize(a, kScope, comboMap));
+        const DeviceId kb = NOVA_GET(comboRouter.Connect(DeviceKind::Keyboard, 1));
+        ActionInputBuffer frameBuf({200u * kMs, 5u});
+        matcher.ResetState();
+
+        // Real Shift+Dash via InputRouter physical ShiftLeft + KeyX.
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ShiftLeft)}, 10));
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyX)}, 11));
+        const ActionFrame* cf1 = NOVA_GET(comboRouter.Step(1));
+        NOVA_CHECK(frameBuf.RecordFromFrame(*cf1, 100u * kMs) == 1u);
+        NOVA_CHECK(frameBuf.ConsumeBufferedAction(kActDash, 150u * kMs));
+        NOVA_CHECK(matcher.EvaluateFrame(*cf1, 100u * kMs, {matches, 8}) == 1u);
+        NOVA_CHECK(matches[0].comboId == kComboShiftDash);
+
+        // Real intra-tick + cross-tick Up, Up, Attack sequence via InputRouter edges.
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::ShiftLeft)}, 20));
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyX)}, 21));
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ArrowUp)}, 22));
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::ArrowUp)}, 23));
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ArrowUp)}, 24));
+        const ActionFrame* cf2 = NOVA_GET(comboRouter.Step(2));
+        NOVA_CHECK(matcher.EvaluateFrame(*cf2, 200u * kMs, {matches, 8}) == 0u);
+        NOVA_CHECK(comboRouter.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyZ)}, 30));
+        const ActionFrame* cf3 = NOVA_GET(comboRouter.Step(3));
+        NOVA_CHECK(matcher.EvaluateFrame(*cf3, 300u * kMs, {matches, 8}) == 2u);
+        NOVA_CHECK(matches[0].comboId == kComboStrictUpUpAttack && matches[1].comboId == kComboUpUpAttack);
+
+        NOVA_CHECK(matcher.UnregisterPattern(kComboShiftDash) && matcher.PatternCount() == 3u);
+    }
+
+    Pass("W9-C14");
+}
 } // namespace
 int main() {
     HeapAllocator heap;
@@ -1226,9 +1765,10 @@ int main() {
         Pads(a, map);
         C14Contract(a, map);
         Wp05FullInput(a);
+        Wave9InputUpgrades(a);
     }
     NOVA_CHECK(!heap.ActiveBytes() && !heap.ActiveCount() && !heap.InvalidDeallocationCount() &&
                !heap.CrossContextDeallocationCount());
     printf("NOVA_INPUT_TESTS groups=%u checks=%u leaks=0\n", groups, checks);
-    return groups == 11 ? 0 : 1;
+    return groups == 12 ? 0 : 1;
 }

@@ -34,6 +34,44 @@ struct Calibration {
     float press = 0.5f;
     float release = 0.4f;
     Deadzone deadzone = Deadzone::Radial;
+    float responseGamma = 1.0f;
+};
+struct AnalogStickConfig {
+    float innerDeadzone = 0.15f;
+    float outerThreshold = 0.95f;
+    float axialDeadzone = 0.0f;
+    float responseGamma = 1.0f;
+    bool axialSnap = false;
+    bool clampToUnitCircle = true;
+};
+struct AnalogStickResult {
+    Vec2 value{};
+    float rawMagnitude = 0.0f;
+    float shapedMagnitude = 0.0f;
+    bool active = false;
+    bool valid = true;
+};
+enum class RebindConflictPolicy : uint8_t { Reject, Swap, Overwrite };
+struct RebindChange {
+    BindingId stableBindingId = 0;
+    uint32_t primaryCode = 0;
+    uint32_t negativeCode = 0;
+    uint32_t upCode = 0;
+    uint32_t downCode = 0;
+    uint8_t requiredModifiers = kModNone;
+    bool updateDevice = false;
+    DeviceKind device = DeviceKind::Keyboard;
+    uint32_t padSlot = kNoSlot;
+    bool updateSecondaryCodes = false;
+    bool updateModifiers = false;
+};
+struct RebindConflictInfo {
+    BindingId targetBindingId = 0;
+    BindingId conflictingBindingId = 0;
+    ActionId conflictingActionId = 0;
+    uint32_t conflictingCode = 0;
+    bool swapped = false;
+    bool overwritten = false;
 };
 struct InputBinding {
     BindingId stableBindingId = 0;
@@ -80,6 +118,19 @@ public:
     [[nodiscard]] Result<void> LoadFromJson(AllocatorContext allocator, StringView jsonText);
     void Clear() noexcept;
     [[nodiscard]] Result<void> Override(BindingOverride change);
+    // Transactional runtime rebinding with conflict resolution (Reject, Swap, or Overwrite).
+    // Staged edits remain isolated until CommitRebind() or discarded cleanly on RollbackRebind().
+    [[nodiscard]] Result<void> BeginRebind();
+    [[nodiscard]] Result<RebindConflictInfo> StageRebind(
+        const RebindChange& change, RebindConflictPolicy policy = RebindConflictPolicy::Reject);
+    [[nodiscard]] Result<void> CommitRebind();
+    void RollbackRebind() noexcept;
+    [[nodiscard]] bool IsRebindTransactionActive() const noexcept {
+        return m_rebindActive;
+    }
+    [[nodiscard]] Span<const InputBinding> StagedBindings() const noexcept {
+        return m_rebindActive ? m_stagedBindings.AsSpan() : Span<const InputBinding>{};
+    }
     Span<const ActionDef> Actions() const {
         return m_actions.AsSpan();
     }
@@ -97,14 +148,23 @@ public:
 
 private:
     friend class InputRouter;
+    friend struct RouterState;
+    [[nodiscard]] Result<void> CopyFromValidated(AllocatorContext allocator, const ActionMap& source);
     Array<ActionDef> m_actions;
     Array<InputBinding> m_bindings;
+    Array<InputBinding> m_stagedBindings;
     uint64_t m_revision = 0;
     bool m_explicitEmpty = false;
+    bool m_rebindActive = false;
 };
 
 // Computes input buffer length in ticks: ceil(bufferSeconds * fixedHz); 0 disables buffering (docs/input.md §3.2).
 [[nodiscard]] uint32_t ComputeBufferTicks(float bufferSeconds, uint32_t fixedHz) noexcept;
+
+// Radial & axial 2D analog stick shaping with inner deadzone, outer saturation,
+// optional axial snap, and response exponent (gamma >= 1.0). Rejects NaN/Inf fail-closed.
+[[nodiscard]] bool IsValidAnalogStickConfig(const AnalogStickConfig& config) noexcept;
+[[nodiscard]] AnalogStickResult ShapeAnalogStick2D(Vec2 rawInput, const AnalogStickConfig& config) noexcept;
 
 // Calibrate -> scale -> unit cap -> hysteresis. Input is normalized by RawQueue.
 // Binding order is canonical, independent of registry declaration order.

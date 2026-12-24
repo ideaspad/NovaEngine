@@ -287,6 +287,14 @@ struct RouterState {
     bool modalChangePending = false;
     Capture captures[kCaptureCount]{};
     Rebind rebind{};
+    struct BindingProfile {
+        char name[kMaxProfileNameLength]{};
+        uint32_t nameLength = 0;
+        Array<InputBinding> bindings;
+        bool used = false;
+    };
+    BindingProfile profiles[kMaxBindingProfiles]{};
+    int32_t activeProfileIndex = -1;
     RouterMetrics metrics{};
     uint32_t activeDevices = 0;
     uint32_t peakDeviceCount = 0;
@@ -355,7 +363,205 @@ struct RouterState {
         }
         frame.m_touchCount = count;
     }
+    void ClearProfiles() noexcept {
+        for (auto& p : profiles) {
+            p.bindings.Reset();
+            p.nameLength = 0;
+            p.name[0] = '\0';
+            p.used = false;
+        }
+        activeProfileIndex = -1;
+    }
+    int32_t FindProfile(StringView name) const noexcept {
+        if (name.IsEmpty() || name.Size() >= kMaxProfileNameLength) {
+            return -1;
+        }
+        for (uint32_t i = 0; i < kMaxBindingProfiles; ++i) {
+            if (profiles[i].used && profiles[i].nameLength == name.Size()) {
+                bool eq = true;
+                for (uint32_t k = 0; k < profiles[i].nameLength; ++k) {
+                    if (profiles[i].name[k] != name.Data()[k]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq) {
+                    return static_cast<int32_t>(i);
+                }
+            }
+        }
+        return -1;
+    }
+    bool IsPhysicalKeyDown(uint32_t deviceIndex, uint32_t code) const noexcept {
+        if (deviceIndex >= kDeviceLimit || code == 0u || code >= kTrackedKeyCount) {
+            return false;
+        }
+        return ((physicalKeys[deviceIndex][code >> 6u] >> (code & 63u)) & UINT64_C(1)) != 0u;
+    }
+    void LatchPhysicalBinding(uint32_t bindingIdx) noexcept {
+        const auto& b = map.Bindings()[bindingIdx];
+        if (b.device != DeviceKind::Keyboard || b.primaryCode == 0u) {
+            return;
+        }
+        for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+            uint8_t heldBits = 0u;
+            if (IsPhysicalKeyDown(d, b.primaryCode)) {
+                heldBits |= 1u;
+            }
+            if (IsPhysicalKeyDown(d, b.negativeCode)) {
+                heldBits |= 2u;
+            }
+            if (IsPhysicalKeyDown(d, b.upCode)) {
+                heldBits |= 4u;
+            }
+            if (IsPhysicalKeyDown(d, b.downCode)) {
+                heldBits |= 8u;
+            }
+            if (heldBits != 0u) {
+                controls[bindingIdx][d].physical = heldBits;
+                controls[bindingIdx][d].latch = heldBits;
+            }
+        }
+    }
+    static bool SameBindingControl(const InputBinding& a, const InputBinding& b) noexcept {
+        return a.actionId == b.actionId && a.device == b.device && a.primaryCode == b.primaryCode &&
+               a.negativeCode == b.negativeCode && a.upCode == b.upCode && a.downCode == b.downCode &&
+               a.padSlot == b.padSlot && a.requiredModifiers == b.requiredModifiers;
+    }
+    void ReconcileBindingsAndUpdate(Span<const InputBinding> oldBindings, Span<const InputBinding> newBindings,
+                                    bool commitFromStaged, uint64_t seq) {
+        constexpr uint16_t kUnmatched = UINT16_MAX;
+        const uint32_t oldCount = static_cast<uint32_t>(oldBindings.Size());
+        const uint32_t newCount = static_cast<uint32_t>(newBindings.Size());
+        uint16_t newFromOld[kMaxBindings];
+        uint16_t oldToNew[kMaxBindings];
+        bool oldKept[kMaxBindings]{};
+        bool actionTouched[kMaxActions]{};
+        for (uint32_t i = 0; i < kMaxBindings; ++i) {
+            newFromOld[i] = kUnmatched;
+            oldToNew[i] = kUnmatched;
+        }
+        for (uint32_t ni = 0; ni < newCount; ++ni) {
+            if (newBindings[ni].primaryCode == 0u) {
+                continue;
+            }
+            for (uint32_t oi = 0; oi < oldCount; ++oi) {
+                if (oldKept[oi] || oldBindings[oi].primaryCode == 0u) {
+                    continue;
+                }
+                if (SameBindingControl(oldBindings[oi], newBindings[ni])) {
+                    newFromOld[ni] = static_cast<uint16_t>(oi);
+                    oldToNew[oi] = static_cast<uint16_t>(ni);
+                    oldKept[oi] = true;
+                    break;
+                }
+            }
+        }
+        for (uint32_t oi = 0; oi < oldCount; ++oi) {
+            if (!oldKept[oi]) {
+                const uint32_t aIdx = map.ActionIndex(oldBindings[oi].actionId);
+                if (aIdx != UINT32_MAX && aIdx < kMaxActions) {
+                    actionTouched[aIdx] = true;
+                }
+                for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                    controls[oi][d] = {};
+                }
+            }
+        }
+        bool placed[kMaxBindings]{};
+        for (uint32_t i = 0; i < newCount; ++i) {
+            if (newFromOld[i] == i) {
+                placed[i] = true;
+                oldToNew[i] = kUnmatched;
+            }
+        }
+        bool progressed = true;
+        while (progressed) {
+            progressed = false;
+            for (uint32_t dst = 0; dst < newCount; ++dst) {
+                if (placed[dst] || newFromOld[dst] == kUnmatched) {
+                    continue;
+                }
+                if (oldToNew[dst] == kUnmatched) {
+                    const uint32_t src = newFromOld[dst];
+                    for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                        controls[dst][d] = controls[src][d];
+                    }
+                    oldToNew[src] = kUnmatched;
+                    placed[dst] = true;
+                    progressed = true;
+                }
+            }
+        }
+        for (uint32_t start = 0; start < newCount; ++start) {
+            if (placed[start] || newFromOld[start] == kUnmatched) {
+                continue;
+            }
+            Control saved[kDeviceLimit];
+            for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                saved[d] = controls[start][d];
+            }
+            uint32_t cur = start;
+            for (;;) {
+                const uint32_t src = newFromOld[cur];
+                placed[cur] = true;
+                oldToNew[src] = kUnmatched;
+                if (src == start) {
+                    for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                        controls[cur][d] = saved[d];
+                    }
+                    break;
+                }
+                for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                    controls[cur][d] = controls[src][d];
+                }
+                cur = src;
+            }
+        }
+        if (commitFromStaged) {
+            (void)map.CommitRebind();
+        } else {
+            map.m_bindings.Clear();
+            for (uint32_t i = 0; i < newCount; ++i) {
+                (void)map.m_bindings.TryPushBack(newBindings[i]);
+            }
+            ++map.m_revision;
+        }
+        const auto updated = map.Bindings();
+        for (uint32_t i = 0; i < updated.Size(); ++i) {
+            actionIndex[i] = map.ActionIndex(updated[i].actionId);
+            if (newFromOld[i] != kUnmatched) {
+                for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                    if (controls[i][d].sample.binding != 0u) {
+                        controls[i][d].sample.binding = updated[i].stableBindingId;
+                    }
+                }
+            } else {
+                for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                    controls[i][d] = {};
+                }
+                LatchPhysicalBinding(i);
+                if (actionIndex[i] < kMaxActions) {
+                    actionTouched[actionIndex[i]] = true;
+                }
+            }
+        }
+        for (uint32_t i = static_cast<uint32_t>(updated.Size()); i < kMaxBindings; ++i) {
+            actionIndex[i] = 0u;
+            for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                controls[i][d] = {};
+            }
+        }
+        IndexPointerChannels();
+        ++contextRevision;
+        for (uint32_t aIdx = 0; aIdx < next.m_count; ++aIdx) {
+            if (actionTouched[aIdx]) {
+                Update(aIdx, seq, true);
+            }
+        }
+    }
     void ApplyActionMap(ActionMap nextMap) {
+        ClearProfiles();
         for (uint32_t i = 0; i < kMaxBindings; ++i) {
             actionIndex[i] = 0;
             for (uint32_t d = 0; d < kDeviceLimit; ++d) {
@@ -1777,16 +1983,10 @@ Result<void> InputRouter::Initialize(AllocatorContext allocator, InputScope scop
         return Bad(ErrorCode::OutOfMemory, "router");
     }
     state->allocator = allocator;
-    Result<void> r{};
-    if (mapping.IsExplicitEmpty()) {
-        r = state->map.LoadEmpty(allocator);
-    } else {
-        r = state->map.Load(allocator, mapping.Actions(), mapping.Bindings());
-    }
+    Result<void> r = state->map.CopyFromValidated(allocator, mapping);
     if (!r) {
         return r;
     }
-    state->map.m_revision = mapping.Revision();
     r = state->queue.Initialize(allocator, capacity);
     if (!r) {
         return r;
@@ -1852,12 +2052,7 @@ Result<void> InputRouter::SetActionMap(const ActionMap& mapping) {
         }
     }
     ActionMap nextMap;
-    Result<void> r{};
-    if (mapping.IsExplicitEmpty()) {
-        r = nextMap.LoadEmpty(s.allocator);
-    } else {
-        r = nextMap.Load(s.allocator, mapping.Actions(), mapping.Bindings());
-    }
+    Result<void> r = nextMap.CopyFromValidated(s.allocator, mapping);
     if (!r) {
         return r;
     }
@@ -2561,7 +2756,7 @@ Result<void> InputRouter::BeginRebind(BindingId id, uint32_t escape, uint32_t ti
     if (index == UINT32_MAX || !timeout || Tick() > UINT64_MAX - timeout) {
         return Bad(ErrorCode::InvalidArgument, "rebind");
     }
-    if (s.rebind.Active()) {
+    if (s.rebind.Active() || s.map.IsRebindTransactionActive()) {
         return Bad(ErrorCode::InvalidState, "already rebinding");
     }
     auto r = s.Pump();
@@ -2572,6 +2767,210 @@ Result<void> InputRouter::BeginRebind(BindingId id, uint32_t escape, uint32_t ti
     s.rebind = {RebindState::WaitingDown, index, escape, Tick() + timeout};
     ++s.contextRevision;
     return {};
+}
+Result<void> InputRouter::BeginRebind() {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot begin rebind during pending step");
+    }
+    if (s.rebind.Active()) {
+        return Bad(ErrorCode::InvalidState, "interactive rebind active");
+    }
+    return s.map.BeginRebind();
+}
+Result<RebindConflictInfo> InputRouter::StageRebind(const RebindChange& change, RebindConflictPolicy policy) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot stage rebind during pending step");
+    }
+    return s.map.StageRebind(change, policy);
+}
+Result<void> InputRouter::CommitRebind() {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot commit rebind during pending step");
+    }
+    if (!s.map.IsRebindTransactionActive()) {
+        return Bad(ErrorCode::InvalidState, "rebind transaction not active");
+    }
+    if (s.map.Revision() == UINT64_MAX) {
+        return Bad(ErrorCode::OutOfCapacity, "map revision");
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    s.ReconcileBindingsAndUpdate(s.map.Bindings(), s.map.StagedBindings(), true, s.queue.Sequence());
+    return {};
+}
+void InputRouter::RollbackRebind() noexcept {
+    if (!m_state || m_state->inCallback) {
+        return;
+    }
+    m_state->map.RollbackRebind();
+}
+bool InputRouter::IsRebindTransactionActive() const noexcept {
+    return m_state && m_state->map.IsRebindTransactionActive();
+}
+Result<void> InputRouter::RegisterProfile(StringView name, Span<const InputBinding> bindings) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot register profile during pending step");
+    }
+    if (name.IsEmpty() || name.Size() >= kMaxProfileNameLength) {
+        return Bad(ErrorCode::InvalidArgument, "profile name");
+    }
+    for (size_t i = 0; i < name.Size(); ++i) {
+        if (name.Data()[i] == '\0') {
+            return Bad(ErrorCode::InvalidArgument, "profile name NUL");
+        }
+    }
+    if (s.FindProfile(name) >= 0) {
+        return Bad(ErrorCode::DuplicateKey, "profile already exists");
+    }
+    int32_t freeSlot = -1;
+    for (uint32_t i = 0; i < kMaxBindingProfiles; ++i) {
+        if (!s.profiles[i].used) {
+            freeSlot = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    if (freeSlot < 0) {
+        return Bad(ErrorCode::OutOfCapacity, "profile capacity");
+    }
+    if (s.map.Actions().IsEmpty()) {
+        return Bad(ErrorCode::InvalidState, "cannot register profile on empty action map");
+    }
+    ActionMap validator;
+    auto valid = validator.Load(s.allocator, s.map.Actions(), bindings);
+    if (!valid) {
+        return valid;
+    }
+    if (!s.map.m_bindings.Reserve(validator.m_bindings.Size())) {
+        return Bad(ErrorCode::OutOfMemory, "profile binding reserve");
+    }
+    auto& slot = s.profiles[freeSlot];
+    slot.nameLength = static_cast<uint32_t>(name.Size());
+    for (uint32_t i = 0; i < slot.nameLength; ++i) {
+        slot.name[i] = name.Data()[i];
+    }
+    slot.name[slot.nameLength] = '\0';
+    slot.bindings = std::move(validator.m_bindings);
+    slot.used = true;
+    return {};
+}
+Result<void> InputRouter::UnregisterProfile(StringView name) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot unregister profile during pending step");
+    }
+    const int32_t idx = s.FindProfile(name);
+    if (idx < 0) {
+        return Bad(ErrorCode::NotFound, "profile not found");
+    }
+    auto& slot = s.profiles[idx];
+    slot.bindings.Reset();
+    slot.nameLength = 0;
+    slot.name[0] = '\0';
+    slot.used = false;
+    if (s.activeProfileIndex == idx) {
+        s.activeProfileIndex = -1;
+    }
+    return {};
+}
+Result<void> InputRouter::SwitchProfile(StringView name) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot switch profile during pending step");
+    }
+    if (s.rebind.Active() || s.map.IsRebindTransactionActive()) {
+        return Bad(ErrorCode::InvalidState, "cannot switch profile while rebinding");
+    }
+    const int32_t idx = s.FindProfile(name);
+    if (idx < 0) {
+        return Bad(ErrorCode::NotFound, "profile not found");
+    }
+    if (s.map.Revision() == UINT64_MAX) {
+        return Bad(ErrorCode::OutOfCapacity, "map revision");
+    }
+    const auto newBindings = s.profiles[idx].bindings.AsSpan();
+    if (newBindings.Size() > s.map.m_bindings.Capacity()) {
+        if (!s.map.m_bindings.Reserve(newBindings.Size())) {
+            return Bad(ErrorCode::OutOfMemory, "switch profile reserve");
+        }
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    s.ReconcileBindingsAndUpdate(s.map.Bindings(), newBindings, false, s.queue.Sequence());
+    s.activeProfileIndex = idx;
+    return {};
+}
+StringView InputRouter::ActiveProfile() const noexcept {
+    if (!m_state || m_state->activeProfileIndex < 0 ||
+        m_state->activeProfileIndex >= static_cast<int32_t>(kMaxBindingProfiles)) {
+        return {};
+    }
+    const auto& slot = m_state->profiles[m_state->activeProfileIndex];
+    if (!slot.used) {
+        return {};
+    }
+    return StringView(slot.name, slot.nameLength);
+}
+bool InputRouter::HasProfile(StringView name) const noexcept {
+    return m_state && m_state->FindProfile(name) >= 0;
+}
+uint32_t InputRouter::ProfileCount() const noexcept {
+    if (!m_state) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (const auto& p : m_state->profiles) {
+        if (p.used) {
+            ++count;
+        }
+    }
+    return count;
+}
+Span<const InputBinding> InputRouter::Bindings() const noexcept {
+    return m_state ? m_state->map.Bindings() : Span<const InputBinding>{};
 }
 RebindState InputRouter::Rebinding() const {
     return m_state ? m_state->rebind.state : RebindState::Idle;
@@ -2657,5 +3056,672 @@ RouterMemoryReport InputRouter::MemoryReport() const {
 }
 uint64_t InputRouter::Tick() const {
     return m_state ? m_state->published.Tick() : 0;
+}
+
+ActionInputBuffer::ActionInputBuffer(ActionInputBufferConfig config) noexcept : m_config(config) {}
+
+void ActionInputBuffer::Clear() noexcept {
+    for (auto& e : m_entries) {
+        e = {};
+    }
+}
+
+void ActionInputBuffer::ClearAction(ActionId actionId) noexcept {
+    if (actionId == 0u) {
+        return;
+    }
+    for (auto& e : m_entries) {
+        if (e.valid && e.actionId == actionId) {
+            e = {};
+        }
+    }
+}
+
+void ActionInputBuffer::SetDefaultWindowNs(uint64_t windowNs) noexcept {
+    m_config.defaultWindowNs = windowNs;
+}
+
+void ActionInputBuffer::SetDefaultWindowTicks(uint32_t windowTicks) noexcept {
+    m_config.defaultWindowTicks = windowTicks;
+}
+
+bool ActionInputBuffer::RecordPress(ActionId actionId, uint64_t timestampNs, uint64_t tick) noexcept {
+    if (actionId == 0u) {
+        return false;
+    }
+    uint32_t slot = kCapacity;
+    for (uint32_t i = 0; i < kCapacity; ++i) {
+        if (!m_entries[i].valid) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kCapacity) {
+        slot = 0u;
+        for (uint32_t i = 1; i < kCapacity; ++i) {
+            if (m_entries[i].sequence < m_entries[slot].sequence) {
+                slot = i;
+            }
+        }
+        ++m_dropped;
+    }
+    m_entries[slot] = {actionId, timestampNs, tick, ++m_sequence, false, true};
+    return true;
+}
+
+uint32_t ActionInputBuffer::RecordFromFrame(const ActionFrame& frame, uint64_t frameTimestampNs) noexcept {
+    uint32_t recorded = 0u;
+    const auto edges = frame.Edges();
+    const uint64_t tick = frame.Tick();
+    for (size_t i = 0; i < edges.Size(); ++i) {
+        if (edges[i].kind == EdgeKind::Press && RecordPress(edges[i].action, frameTimestampNs, tick)) {
+            ++recorded;
+        }
+    }
+    return recorded;
+}
+
+void ActionInputBuffer::PruneExpiredNs(uint64_t nowNs, uint64_t maxAgeNs) noexcept {
+    for (auto& e : m_entries) {
+        if (e.valid && e.timestampNs <= nowNs && (nowNs - e.timestampNs) > maxAgeNs) {
+            e = {};
+        }
+    }
+}
+
+void ActionInputBuffer::PruneExpiredTicks(uint64_t currentTick, uint32_t maxAgeTicks) noexcept {
+    for (auto& e : m_entries) {
+        if (e.valid && e.tick <= currentTick && (currentTick - e.tick) >= maxAgeTicks) {
+            e = {};
+        }
+    }
+}
+
+bool ActionInputBuffer::HasBufferedAction(ActionId actionId, uint64_t nowNs, uint64_t windowNs) const noexcept {
+    if (actionId == 0u || windowNs == 0u) {
+        return false;
+    }
+    for (const auto& e : m_entries) {
+        if (e.valid && !e.consumed && e.actionId == actionId && e.timestampNs <= nowNs &&
+            (nowNs - e.timestampNs) <= windowNs) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ActionInputBuffer::HasBufferedAction(ActionId actionId, uint64_t nowNs) const noexcept {
+    return HasBufferedAction(actionId, nowNs, m_config.defaultWindowNs);
+}
+
+bool ActionInputBuffer::HasBufferedActionAtTick(ActionId actionId, uint64_t currentTick,
+                                                uint32_t windowTicks) const noexcept {
+    if (actionId == 0u || windowTicks == 0u) {
+        return false;
+    }
+    for (const auto& e : m_entries) {
+        if (e.valid && !e.consumed && e.actionId == actionId && e.tick <= currentTick &&
+            (currentTick - e.tick) < windowTicks) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ActionInputBuffer::HasBufferedActionAtTick(ActionId actionId, uint64_t currentTick) const noexcept {
+    return HasBufferedActionAtTick(actionId, currentTick, m_config.defaultWindowTicks);
+}
+
+bool ActionInputBuffer::ConsumeBufferedAction(ActionId actionId, uint64_t nowNs, uint64_t windowNs,
+                                              BufferedActionEntry* outEntry) noexcept {
+    if (actionId == 0u || windowNs == 0u) {
+        return false;
+    }
+    uint32_t best = kCapacity;
+    for (uint32_t i = 0; i < kCapacity; ++i) {
+        const auto& e = m_entries[i];
+        if (e.valid && !e.consumed && e.actionId == actionId && e.timestampNs <= nowNs &&
+            (nowNs - e.timestampNs) <= windowNs) {
+            if (best == kCapacity || e.sequence > m_entries[best].sequence) {
+                best = i;
+            }
+        }
+    }
+    if (best == kCapacity) {
+        return false;
+    }
+    if (outEntry != nullptr) {
+        *outEntry = m_entries[best];
+        outEntry->consumed = true;
+    }
+    for (auto& e : m_entries) {
+        if (e.valid && e.actionId == actionId && e.timestampNs <= nowNs) {
+            e.consumed = true;
+            e.valid = false;
+        }
+    }
+    return true;
+}
+
+bool ActionInputBuffer::ConsumeBufferedAction(ActionId actionId, uint64_t nowNs,
+                                              BufferedActionEntry* outEntry) noexcept {
+    return ConsumeBufferedAction(actionId, nowNs, m_config.defaultWindowNs, outEntry);
+}
+
+bool ActionInputBuffer::ConsumeBufferedActionAtTick(ActionId actionId, uint64_t currentTick, uint32_t windowTicks,
+                                                    BufferedActionEntry* outEntry) noexcept {
+    if (actionId == 0u || windowTicks == 0u) {
+        return false;
+    }
+    uint32_t best = kCapacity;
+    for (uint32_t i = 0; i < kCapacity; ++i) {
+        const auto& e = m_entries[i];
+        if (e.valid && !e.consumed && e.actionId == actionId && e.tick <= currentTick &&
+            (currentTick - e.tick) < windowTicks) {
+            if (best == kCapacity || e.sequence > m_entries[best].sequence) {
+                best = i;
+            }
+        }
+    }
+    if (best == kCapacity) {
+        return false;
+    }
+    if (outEntry != nullptr) {
+        *outEntry = m_entries[best];
+        outEntry->consumed = true;
+    }
+    for (auto& e : m_entries) {
+        if (e.valid && e.actionId == actionId && e.tick <= currentTick) {
+            e.consumed = true;
+            e.valid = false;
+        }
+    }
+    return true;
+}
+
+bool ActionInputBuffer::ConsumeBufferedActionAtTick(ActionId actionId, uint64_t currentTick,
+                                                    BufferedActionEntry* outEntry) noexcept {
+    return ConsumeBufferedActionAtTick(actionId, currentTick, m_config.defaultWindowTicks, outEntry);
+}
+
+bool ActionInputBuffer::ConsumeWithCoyoteWindow(ActionId actionId, uint64_t nowNs, uint64_t bufferWindowNs,
+                                                uint64_t lastEligibleNs, uint64_t coyoteWindowNs,
+                                                BufferedActionEntry* outEntry) noexcept {
+    if (lastEligibleNs > nowNs || (nowNs - lastEligibleNs) > coyoteWindowNs) {
+        return false;
+    }
+    return ConsumeBufferedAction(actionId, nowNs, bufferWindowNs, outEntry);
+}
+
+uint32_t ActionInputBuffer::ActiveCount() const noexcept {
+    uint32_t count = 0u;
+    for (const auto& e : m_entries) {
+        if (e.valid && !e.consumed) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+namespace {
+struct RankedComboMatch {
+    ComboMatch match{};
+    int32_t priority = 0;
+};
+
+void InsertRankedMatch(RankedComboMatch* list, uint32_t& count, uint32_t capacity, const ComboMatch& match,
+                       int32_t priority) noexcept {
+    if (count >= capacity) {
+        return;
+    }
+    uint32_t pos = count;
+    while (pos > 0u) {
+        const auto& prev = list[pos - 1u];
+        const bool higher = (priority > prev.priority) ||
+                            (priority == prev.priority && match.comboId < prev.match.comboId);
+        if (!higher) {
+            break;
+        }
+        list[pos] = prev;
+        --pos;
+    }
+    list[pos] = {match, priority};
+    ++count;
+}
+
+bool PatternContainsAction(const ComboPattern& pattern, ActionId actionId) noexcept {
+    for (uint32_t i = 0; i < pattern.stepCount; ++i) {
+        if (pattern.steps[i] == actionId) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+void InputSequenceMatcher::Clear() noexcept {
+    for (auto& slot : m_slots) {
+        slot = {};
+    }
+    m_triggerSequence = 0u;
+}
+
+void InputSequenceMatcher::ResetState() noexcept {
+    for (auto& slot : m_slots) {
+        if (!slot.active) {
+            continue;
+        }
+        slot.progress = 0u;
+        for (uint32_t i = 0; i < kMaxComboSteps; ++i) {
+            slot.stepTimesNs[i] = 0u;
+            slot.memberPressNs[i] = 0u;
+        }
+        slot.chordActive = false;
+        slot.prevModsSatisfied = false;
+        slot.modSatisfiedNs = 0u;
+    }
+}
+
+Result<void> InputSequenceMatcher::RegisterPattern(const ComboPattern& pattern) noexcept {
+    if (pattern.comboId == 0u || pattern.kind > ComboKind::Sequence || pattern.stepCount == 0u ||
+        pattern.stepCount > kMaxComboSteps || (pattern.requiredModifiers & ~kModAll) != 0u) {
+        return Bad(ErrorCode::InvalidArgument, "combo pattern definition");
+    }
+    for (uint32_t i = 0; i < pattern.stepCount; ++i) {
+        if (pattern.steps[i] == 0u) {
+            return Bad(ErrorCode::InvalidArgument, "combo step action ID", i + 1u);
+        }
+    }
+    if (pattern.kind == ComboKind::Chord) {
+        if (pattern.stepCount < 2u && pattern.requiredModifiers == kModNone) {
+            return Bad(ErrorCode::InvalidArgument, "chord requires 2+ actions or modifier");
+        }
+        for (uint32_t i = 0; i < pattern.stepCount; ++i) {
+            for (uint32_t j = 0; j < i; ++j) {
+                if (pattern.steps[i] == pattern.steps[j]) {
+                    return Bad(ErrorCode::InvalidArgument, "duplicate chord action", i + 1u);
+                }
+            }
+        }
+    } else if (pattern.stepCount < 2u) {
+        return Bad(ErrorCode::InvalidArgument, "sequence requires 2+ steps");
+    }
+    uint32_t freeIdx = kMaxPatterns;
+    for (uint32_t i = 0; i < kMaxPatterns; ++i) {
+        if (m_slots[i].active) {
+            if (m_slots[i].pattern.comboId == pattern.comboId) {
+                return Bad(ErrorCode::DuplicateKey, "combo ID already registered");
+            }
+        } else if (freeIdx == kMaxPatterns) {
+            freeIdx = i;
+        }
+    }
+    if (freeIdx == kMaxPatterns) {
+        return Bad(ErrorCode::OutOfCapacity, "combo pattern capacity");
+    }
+    m_slots[freeIdx] = {};
+    m_slots[freeIdx].pattern = pattern;
+    m_slots[freeIdx].active = true;
+    return {};
+}
+
+bool InputSequenceMatcher::UnregisterPattern(ComboId comboId) noexcept {
+    if (comboId == 0u) {
+        return false;
+    }
+    for (auto& slot : m_slots) {
+        if (slot.active && slot.pattern.comboId == comboId) {
+            slot = {};
+            return true;
+        }
+    }
+    return false;
+}
+
+bool InputSequenceMatcher::HasPattern(ComboId comboId) const noexcept {
+    if (comboId == 0u) {
+        return false;
+    }
+    for (const auto& slot : m_slots) {
+        if (slot.active && slot.pattern.comboId == comboId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t InputSequenceMatcher::PatternCount() const noexcept {
+    uint32_t count = 0u;
+    for (const auto& slot : m_slots) {
+        if (slot.active) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t InputSequenceMatcher::RecordActionPress(ActionId actionId, uint8_t activeModifiers, uint64_t timestampNs,
+                                                 uint64_t tick, Span<ComboMatch> outMatches) noexcept {
+    if (actionId == 0u) {
+        return 0u;
+    }
+    RankedComboMatch ranked[kMaxMatches]{};
+    uint32_t matchCount = 0u;
+
+    for (auto& slot : m_slots) {
+        if (!slot.active || slot.pattern.kind != ComboKind::Sequence) {
+            continue;
+        }
+        const auto& p = slot.pattern;
+        if (slot.progress > 0u) {
+            const uint64_t startNs = slot.stepTimesNs[0];
+            const uint64_t lastNs = slot.stepTimesNs[slot.progress - 1u];
+            if (timestampNs < lastNs || (p.maxStepGapNs > 0u && (timestampNs - lastNs) > p.maxStepGapNs) ||
+                (p.maxTotalWindowNs > 0u && (timestampNs - startNs) > p.maxTotalWindowNs)) {
+                slot.progress = 0u;
+            }
+        }
+        const bool modsOk = (activeModifiers & p.requiredModifiers) == p.requiredModifiers;
+        if (modsOk && actionId == p.steps[slot.progress]) {
+            slot.stepTimesNs[slot.progress] = timestampNs;
+            ++slot.progress;
+            if (slot.progress == p.stepCount) {
+                const ComboMatch match{p.comboId, ComboKind::Sequence, timestampNs, tick, ++m_triggerSequence};
+                InsertRankedMatch(ranked, matchCount, kMaxMatches, match, p.priority);
+                if (p.consumeOnTrigger) {
+                    slot.progress = 0u;
+                } else {
+                    // Find longest proper suffix of completed pattern that is also a prefix.
+                    uint32_t nextProgress = 0u;
+                    for (uint32_t cand = p.stepCount - 1u; cand > 0u; --cand) {
+                        const uint32_t offset = p.stepCount - cand;
+                        bool prefixMatch = true;
+                        for (uint32_t k = 0; k < cand; ++k) {
+                            if (p.steps[offset + k] != p.steps[k]) {
+                                prefixMatch = false;
+                                break;
+                            }
+                        }
+                        if (prefixMatch) {
+                            for (uint32_t k = 0; k < cand; ++k) {
+                                slot.stepTimesNs[k] = slot.stepTimesNs[offset + k];
+                            }
+                            nextProgress = cand;
+                            break;
+                        }
+                    }
+                    slot.progress = nextProgress;
+                }
+            }
+            continue;
+        }
+
+        if (!p.strictOrder && !PatternContainsAction(p, actionId)) {
+            continue;
+        }
+
+        // Prefix-suffix overlap fallback (e.g. Up, Up, Up, Attack matches Up, Up, Attack).
+        uint32_t nextProgress = 0u;
+        if (modsOk) {
+            ActionId seq[kMaxComboSteps + 1u]{};
+            uint64_t times[kMaxComboSteps + 1u]{};
+            const uint32_t len = slot.progress + 1u;
+            for (uint32_t i = 0; i < slot.progress; ++i) {
+                seq[i] = p.steps[i];
+                times[i] = slot.stepTimesNs[i];
+            }
+            seq[slot.progress] = actionId;
+            times[slot.progress] = timestampNs;
+            const uint32_t maxCand = (slot.progress < p.stepCount - 1u) ? slot.progress : (p.stepCount - 1u);
+            for (uint32_t cand = maxCand; cand > 0u; --cand) {
+                const uint32_t offset = len - cand;
+                bool ok = true;
+                for (uint32_t k = 0; k < cand; ++k) {
+                    if (seq[offset + k] != p.steps[k]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && cand >= 2u && p.maxTotalWindowNs > 0u &&
+                    (times[len - 1u] - times[offset]) > p.maxTotalWindowNs) {
+                    ok = false;
+                }
+                if (ok) {
+                    for (uint32_t k = 0; k < cand; ++k) {
+                        slot.stepTimesNs[k] = times[offset + k];
+                    }
+                    nextProgress = cand;
+                    break;
+                }
+            }
+        }
+        slot.progress = nextProgress;
+    }
+
+    const uint32_t outCount =
+        (outMatches.Data() == nullptr) ? 0u : (matchCount < outMatches.Size() ? matchCount : uint32_t(outMatches.Size()));
+    for (uint32_t i = 0; i < outCount; ++i) {
+        outMatches[i] = ranked[i].match;
+    }
+    return outCount;
+}
+
+uint32_t InputSequenceMatcher::Evaluate(Span<const ComboActionInput> inputs, uint8_t activeModifiers,
+                                        uint64_t timestampNs, uint64_t tick, Span<ComboMatch> outMatches) noexcept {
+    RankedComboMatch ranked[kMaxMatches]{};
+    uint32_t matchCount = 0u;
+
+    // 1. Evaluate simultaneous Chord patterns.
+    for (auto& slot : m_slots) {
+        if (!slot.active || slot.pattern.kind != ComboKind::Chord) {
+            continue;
+        }
+        const auto& p = slot.pattern;
+        const bool modsOk = (activeModifiers & p.requiredModifiers) == p.requiredModifiers;
+        if (modsOk && !slot.prevModsSatisfied) {
+            slot.modSatisfiedNs = timestampNs;
+        }
+        slot.prevModsSatisfied = modsOk;
+
+        bool allActiveNow = true;
+        bool allHeldEnd = true;
+        for (uint32_t k = 0; k < p.stepCount; ++k) {
+            bool found = false;
+            bool held = false;
+            bool pressed = false;
+            for (size_t i = 0; i < inputs.Size(); ++i) {
+                if (inputs[i].actionId == p.steps[k]) {
+                    found = true;
+                    held = inputs[i].held;
+                    pressed = inputs[i].justPressed;
+                    break;
+                }
+            }
+            if (found && pressed) {
+                slot.memberPressNs[k] = timestampNs;
+            }
+            if (!found || (!held && !pressed)) {
+                allActiveNow = false;
+            }
+            if (!found || !held) {
+                allHeldEnd = false;
+            }
+        }
+
+        const bool satisfied = modsOk && allActiveNow;
+        if (satisfied && !slot.chordActive) {
+            bool withinGap = true;
+            if (p.maxStepGapNs > 0u) {
+                uint64_t minNs = slot.memberPressNs[0];
+                uint64_t maxNs = slot.memberPressNs[0];
+                for (uint32_t k = 1; k < p.stepCount; ++k) {
+                    if (slot.memberPressNs[k] < minNs) {
+                        minNs = slot.memberPressNs[k];
+                    }
+                    if (slot.memberPressNs[k] > maxNs) {
+                        maxNs = slot.memberPressNs[k];
+                    }
+                }
+                if (p.requiredModifiers != kModNone) {
+                    if (slot.modSatisfiedNs < minNs) {
+                        minNs = slot.modSatisfiedNs;
+                    }
+                    if (slot.modSatisfiedNs > maxNs) {
+                        maxNs = slot.modSatisfiedNs;
+                    }
+                }
+                withinGap = (maxNs >= minNs) && ((maxNs - minNs) <= p.maxStepGapNs);
+            }
+            if (withinGap) {
+                const ComboMatch match{p.comboId, ComboKind::Chord, timestampNs, tick, ++m_triggerSequence};
+                InsertRankedMatch(ranked, matchCount, kMaxMatches, match, p.priority);
+            }
+            slot.chordActive = modsOk && allHeldEnd;
+        } else if (!modsOk || !allHeldEnd) {
+            slot.chordActive = false;
+        }
+    }
+
+    // 2. Feed justPressed actions in deterministic span order into Sequence patterns.
+    for (size_t i = 0; i < inputs.Size(); ++i) {
+        if (!inputs[i].justPressed || inputs[i].actionId == 0u) {
+            continue;
+        }
+        ComboMatch seqMatches[kMaxMatches]{};
+        const uint32_t n =
+            RecordActionPress(inputs[i].actionId, activeModifiers, timestampNs, tick, {seqMatches, kMaxMatches});
+        for (uint32_t m = 0; m < n; ++m) {
+            int32_t prio = 0;
+            for (const auto& slot : m_slots) {
+                if (slot.active && slot.pattern.comboId == seqMatches[m].comboId) {
+                    prio = slot.pattern.priority;
+                    break;
+                }
+            }
+            InsertRankedMatch(ranked, matchCount, kMaxMatches, seqMatches[m], prio);
+        }
+    }
+
+    const uint32_t outCount =
+        (outMatches.Data() == nullptr) ? 0u : (matchCount < outMatches.Size() ? matchCount : uint32_t(outMatches.Size()));
+    for (uint32_t i = 0; i < outCount; ++i) {
+        outMatches[i] = ranked[i].match;
+    }
+    return outCount;
+}
+
+uint32_t InputSequenceMatcher::EvaluateFrame(const ActionFrame& frame, uint64_t timestampNs,
+                                             Span<ComboMatch> outMatches) noexcept {
+    ComboActionInput snapshotInputs[kMaxActions]{};
+    const auto actions = frame.Actions();
+    const uint32_t actionCount =
+        actions.Size() < kMaxActions ? static_cast<uint32_t>(actions.Size()) : kMaxActions;
+    for (uint32_t i = 0; i < actionCount; ++i) {
+        snapshotInputs[i] = {actions[i].action, actions[i].held, actions[i].justPressed, actions[i].justReleased};
+    }
+
+    RankedComboMatch ranked[kMaxMatches]{};
+    uint32_t matchCount = 0u;
+    const uint8_t mods = frame.Modifiers();
+    const uint64_t tick = frame.Tick();
+
+    // 1. Evaluate Chord patterns using snapshot states (pass inputs with justPressed intact,
+    //    and skip sequence step here so we feed sequences in exact Edge order below).
+    for (auto& slot : m_slots) {
+        if (!slot.active || slot.pattern.kind != ComboKind::Chord) {
+            continue;
+        }
+        const auto& p = slot.pattern;
+        const bool modsOk = (mods & p.requiredModifiers) == p.requiredModifiers;
+        if (modsOk && !slot.prevModsSatisfied) {
+            slot.modSatisfiedNs = timestampNs;
+        }
+        slot.prevModsSatisfied = modsOk;
+
+        bool allActiveNow = true;
+        bool allHeldEnd = true;
+        for (uint32_t k = 0; k < p.stepCount; ++k) {
+            bool found = false;
+            bool held = false;
+            bool pressed = false;
+            for (uint32_t i = 0; i < actionCount; ++i) {
+                if (snapshotInputs[i].actionId == p.steps[k]) {
+                    found = true;
+                    held = snapshotInputs[i].held;
+                    pressed = snapshotInputs[i].justPressed;
+                    break;
+                }
+            }
+            if (found && pressed) {
+                slot.memberPressNs[k] = timestampNs;
+            }
+            if (!found || (!held && !pressed)) {
+                allActiveNow = false;
+            }
+            if (!found || !held) {
+                allHeldEnd = false;
+            }
+        }
+
+        const bool satisfied = modsOk && allActiveNow;
+        if (satisfied && !slot.chordActive) {
+            bool withinGap = true;
+            if (p.maxStepGapNs > 0u) {
+                uint64_t minNs = slot.memberPressNs[0];
+                uint64_t maxNs = slot.memberPressNs[0];
+                for (uint32_t k = 1; k < p.stepCount; ++k) {
+                    if (slot.memberPressNs[k] < minNs) {
+                        minNs = slot.memberPressNs[k];
+                    }
+                    if (slot.memberPressNs[k] > maxNs) {
+                        maxNs = slot.memberPressNs[k];
+                    }
+                }
+                if (p.requiredModifiers != kModNone) {
+                    if (slot.modSatisfiedNs < minNs) {
+                        minNs = slot.modSatisfiedNs;
+                    }
+                    if (slot.modSatisfiedNs > maxNs) {
+                        maxNs = slot.modSatisfiedNs;
+                    }
+                }
+                withinGap = (maxNs >= minNs) && ((maxNs - minNs) <= p.maxStepGapNs);
+            }
+            if (withinGap) {
+                const ComboMatch match{p.comboId, ComboKind::Chord, timestampNs, tick, ++m_triggerSequence};
+                InsertRankedMatch(ranked, matchCount, kMaxMatches, match, p.priority);
+            }
+            slot.chordActive = modsOk && allHeldEnd;
+        } else if (!modsOk || !allHeldEnd) {
+            slot.chordActive = false;
+        }
+    }
+
+    // 2. Feed ordered EdgeKind::Press events from frame.Edges() to preserve exact intra-tick sequence order.
+    const auto edges = frame.Edges();
+    for (size_t i = 0; i < edges.Size(); ++i) {
+        if (edges[i].kind != EdgeKind::Press || edges[i].action == 0u) {
+            continue;
+        }
+        ComboMatch seqMatches[kMaxMatches]{};
+        const uint32_t n = RecordActionPress(edges[i].action, mods, timestampNs, tick, {seqMatches, kMaxMatches});
+        for (uint32_t m = 0; m < n; ++m) {
+            int32_t prio = 0;
+            for (const auto& slot : m_slots) {
+                if (slot.active && slot.pattern.comboId == seqMatches[m].comboId) {
+                    prio = slot.pattern.priority;
+                    break;
+                }
+            }
+            InsertRankedMatch(ranked, matchCount, kMaxMatches, seqMatches[m], prio);
+        }
+    }
+
+    const uint32_t outCount =
+        (outMatches.Data() == nullptr) ? 0u : (matchCount < outMatches.Size() ? matchCount : uint32_t(outMatches.Size()));
+    for (uint32_t i = 0; i < outCount; ++i) {
+        outMatches[i] = ranked[i].match;
+    }
+    return outCount;
 }
 } // namespace nova::input

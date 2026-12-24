@@ -9,11 +9,27 @@ Error Invalid(ErrorCode code, const char* why, uint32_t index = 0) {
 }
 bool Valid(const Calibration& p) {
     return isfinite(p.inner) && isfinite(p.outer) && isfinite(p.scale) && isfinite(p.press) && isfinite(p.release) &&
-           p.inner >= 0 && p.inner < p.outer && p.outer <= 1 && p.scale != 0 && AbsFloat(p.scale) <= 1024 &&
-           p.release >= 0 && p.release < p.press && p.press <= 1 && p.deadzone <= Deadzone::Axial;
+           isfinite(p.responseGamma) && p.inner >= 0 && p.inner < p.outer && p.outer <= 1 && p.scale != 0 &&
+           AbsFloat(p.scale) <= 1024 && p.release >= 0 && p.release < p.press && p.press <= 1 &&
+           p.deadzone <= Deadzone::Axial && p.responseGamma >= 1.0f && p.responseGamma <= 16.0f;
 }
 bool Uses(const InputBinding& b, uint32_t code) {
     return code && (b.primaryCode == code || b.negativeCode == code || b.upCode == code || b.downCode == code);
+}
+uint32_t FirstConflictingCode(const InputBinding& a, const InputBinding& b) noexcept {
+    if (Uses(b, a.primaryCode)) {
+        return a.primaryCode;
+    }
+    if (Uses(b, a.negativeCode)) {
+        return a.negativeCode;
+    }
+    if (Uses(b, a.upCode)) {
+        return a.upCode;
+    }
+    if (Uses(b, a.downCode)) {
+        return a.downCode;
+    }
+    return 0u;
 }
 bool Conflict(const InputBinding& a, ContextGroupId groupA, const InputBinding& b, ContextGroupId groupB) {
     // Bindings in two distinct non-zero context groups may reuse the same physical control.
@@ -573,6 +589,11 @@ private:
             } else {
                 return false;
             }
+        } else if (key == StringView("responseGamma")) {
+            fieldBit = 1u << 6u;
+            if ((seen & fieldBit) != 0u || !r.ReadFloat(out.responseGamma)) {
+                return false;
+            }
         } else {
             return false;
         }
@@ -946,8 +967,50 @@ Result<void> ActionMap::LoadFromJson(AllocatorContext allocator, StringView json
 void ActionMap::Clear() noexcept {
     m_actions = Array<ActionDef>{};
     m_bindings = Array<InputBinding>{};
+    m_stagedBindings = Array<InputBinding>{};
     m_revision = 0;
     m_explicitEmpty = false;
+    m_rebindActive = false;
+}
+Result<void> ActionMap::CopyFromValidated(AllocatorContext allocator, const ActionMap& source) {
+    if (!allocator.IsValid()) {
+        return Invalid(ErrorCode::InvalidArgument, "empty allocator");
+    }
+    if (source.m_explicitEmpty) {
+        auto r = LoadEmpty(allocator);
+        if (!r) {
+            return r;
+        }
+        m_revision = source.m_revision;
+        return {};
+    }
+    if (source.m_actions.IsEmpty() || source.m_bindings.IsEmpty()) {
+        return Invalid(ErrorCode::InvalidArgument, "empty map");
+    }
+    if (source.m_actions.Size() > kMaxActions || source.m_bindings.Size() > kMaxBindings) {
+        return Invalid(ErrorCode::OutOfCapacity, "map capacity");
+    }
+    ActionMap next;
+    next.m_actions = Array<ActionDef>(allocator);
+    next.m_bindings = Array<InputBinding>(allocator);
+    if (!next.m_actions.Reserve(source.m_actions.Size()) || !next.m_bindings.Reserve(source.m_bindings.Size())) {
+        return Invalid(ErrorCode::OutOfMemory, "map copy");
+    }
+    for (size_t i = 0; i < source.m_actions.Size(); ++i) {
+        if (!next.m_actions.TryPushBack(source.m_actions.Data()[i])) {
+            return Invalid(ErrorCode::OutOfMemory, "action copy", static_cast<uint32_t>(i + 1u));
+        }
+    }
+    for (size_t i = 0; i < source.m_bindings.Size(); ++i) {
+        if (!next.m_bindings.TryPushBack(source.m_bindings.Data()[i])) {
+            return Invalid(ErrorCode::OutOfMemory, "binding copy", static_cast<uint32_t>(i + 1u));
+        }
+    }
+    next.m_revision = source.m_revision;
+    next.m_explicitEmpty = false;
+    next.m_rebindActive = false;
+    *this = std::move(next);
+    return {};
 }
 uint32_t ComputeBufferTicks(float bufferSeconds, uint32_t fixedHz) noexcept {
     if (!isfinite(bufferSeconds) || bufferSeconds <= 0.0f || fixedHz == 0u) {
@@ -971,6 +1034,9 @@ uint32_t ComputeBufferTicks(float bufferSeconds, uint32_t fixedHz) noexcept {
     return static_cast<uint32_t>(ticks);
 }
 Result<void> ActionMap::Override(BindingOverride change) {
+    if (m_rebindActive) {
+        return Invalid(ErrorCode::InvalidState, "rebind transaction active");
+    }
     const uint32_t i = BindingIndex(change.stableBindingId);
     if (i == UINT32_MAX) {
         return Invalid(ErrorCode::NotFound, "binding ID");
@@ -998,6 +1064,310 @@ Result<void> ActionMap::Override(BindingOverride change) {
     ++m_revision;
     return {};
 }
+Result<void> ActionMap::BeginRebind() {
+    if (m_rebindActive) {
+        return Invalid(ErrorCode::InvalidState, "rebind transaction already active");
+    }
+    if (m_bindings.IsEmpty()) {
+        return Invalid(ErrorCode::InvalidState, "no bindings to rebind");
+    }
+    const AllocatorContext alloc = m_bindings.GetAllocator();
+    if (!alloc.IsValid()) {
+        return Invalid(ErrorCode::InvalidState, "invalid map allocator");
+    }
+    if (!m_stagedBindings.GetAllocator().IsValid()) {
+        m_stagedBindings = Array<InputBinding>(alloc);
+    }
+    m_stagedBindings.Clear();
+    if (!m_stagedBindings.Reserve(m_bindings.Size())) {
+        return Invalid(ErrorCode::OutOfMemory, "rebind staging");
+    }
+    for (size_t i = 0; i < m_bindings.Size(); ++i) {
+        if (!m_stagedBindings.TryPushBack(m_bindings.Data()[i])) {
+            m_stagedBindings.Clear();
+            return Invalid(ErrorCode::OutOfMemory, "rebind staging copy");
+        }
+    }
+    m_rebindActive = true;
+    return {};
+}
+Result<RebindConflictInfo> ActionMap::StageRebind(const RebindChange& change, RebindConflictPolicy policy) {
+    if (!m_rebindActive) {
+        return Invalid(ErrorCode::InvalidState, "rebind transaction not active");
+    }
+    if (policy > RebindConflictPolicy::Overwrite) {
+        return Invalid(ErrorCode::InvalidArgument, "rebind conflict policy");
+    }
+    const uint32_t idx = BindingIndex(change.stableBindingId);
+    if (idx == UINT32_MAX || idx >= m_stagedBindings.Size()) {
+        return Invalid(ErrorCode::NotFound, "binding ID");
+    }
+    auto* staged = m_stagedBindings.Data();
+    const uint32_t count = static_cast<uint32_t>(m_stagedBindings.Size());
+    const InputBinding oldTarget = staged[idx];
+    InputBinding candidate = oldTarget;
+    candidate.primaryCode = change.primaryCode;
+    if (change.updateSecondaryCodes) {
+        candidate.negativeCode = change.negativeCode;
+        candidate.upCode = change.upCode;
+        candidate.downCode = change.downCode;
+    }
+    if (change.updateModifiers) {
+        candidate.requiredModifiers = change.requiredModifiers;
+    }
+    if (change.updateDevice) {
+        candidate.device = change.device;
+        candidate.padSlot = change.padSlot;
+    }
+    const uint32_t actionIdx = ActionIndex(candidate.actionId);
+    if (actionIdx == UINT32_MAX) {
+        return Invalid(ErrorCode::MissingDependency, "action ID", idx + 1u);
+    }
+    const ActionValueType actionType = m_actions.Data()[actionIdx].type;
+    const ContextGroupId groupI = m_actions.Data()[actionIdx].contextGroup;
+    if (!candidate.primaryCode || candidate.device > DeviceKind::Virtual || !Valid(candidate.calibration) ||
+        !Composite(candidate, actionType) || (candidate.requiredModifiers & ~kModAll) != 0u ||
+        (candidate.padSlot != kNoSlot && (candidate.device != DeviceKind::Gamepad || candidate.padSlot >= kPadLimit)) ||
+        (actionType == ActionValueType::Pointer && candidate.device != DeviceKind::Mouse &&
+         candidate.device != DeviceKind::Touch)) {
+        return Invalid(ErrorCode::InvalidArgument, "staged rebind definition", idx + 1u);
+    }
+
+    uint32_t conflictIndices[kMaxBindings]{};
+    uint32_t conflictCount = 0u;
+    for (uint32_t j = 0; j < count; ++j) {
+        if (j == idx || staged[j].primaryCode == 0u) {
+            continue;
+        }
+        const uint32_t otherActionIdx = ActionIndex(staged[j].actionId);
+        const ContextGroupId groupJ =
+            otherActionIdx != UINT32_MAX ? m_actions.Data()[otherActionIdx].contextGroup : kGlobalContextGroup;
+        if (Conflict(candidate, groupI, staged[j], groupJ)) {
+            conflictIndices[conflictCount++] = j;
+        }
+    }
+
+    RebindConflictInfo info{};
+    info.targetBindingId = change.stableBindingId;
+    if (conflictCount == 0u) {
+        staged[idx] = candidate;
+        return info;
+    }
+
+    const uint32_t firstConflictIdx = conflictIndices[0];
+    const InputBinding firstOther = staged[firstConflictIdx];
+    info.conflictingBindingId = firstOther.stableBindingId;
+    info.conflictingActionId = firstOther.actionId;
+    info.conflictingCode = FirstConflictingCode(candidate, firstOther);
+
+    if (policy == RebindConflictPolicy::Reject) {
+        return Invalid(ErrorCode::AlreadyExists, "rebind control collision", firstConflictIdx + 1u);
+    }
+
+    if (policy == RebindConflictPolicy::Swap) {
+        if (conflictCount != 1u || oldTarget.primaryCode == 0u) {
+            return Invalid(ErrorCode::AlreadyExists, "cannot swap multi-conflict or unbound binding",
+                           firstConflictIdx + 1u);
+        }
+        const bool targetWasComposite =
+            (oldTarget.negativeCode != 0u || oldTarget.upCode != 0u || oldTarget.downCode != 0u);
+        const bool otherWasComposite =
+            (firstOther.negativeCode != 0u || firstOther.upCode != 0u || firstOther.downCode != 0u);
+        if (targetWasComposite != otherWasComposite) {
+            return Invalid(ErrorCode::AlreadyExists, "incompatible composite swap", firstConflictIdx + 1u);
+        }
+        InputBinding swappedOther = firstOther;
+        swappedOther.primaryCode = oldTarget.primaryCode;
+        if (targetWasComposite) {
+            swappedOther.negativeCode = oldTarget.negativeCode;
+            swappedOther.upCode = oldTarget.upCode;
+            swappedOther.downCode = oldTarget.downCode;
+        }
+        if (change.updateModifiers || oldTarget.requiredModifiers != firstOther.requiredModifiers) {
+            swappedOther.requiredModifiers = oldTarget.requiredModifiers;
+        }
+        if (change.updateDevice) {
+            swappedOther.device = oldTarget.device;
+            swappedOther.padSlot = oldTarget.padSlot;
+        }
+        const uint32_t otherActionIdx = ActionIndex(swappedOther.actionId);
+        if (otherActionIdx == UINT32_MAX) {
+            return Invalid(ErrorCode::MissingDependency, "swap action ID", firstConflictIdx + 1u);
+        }
+        const ActionValueType otherType = m_actions.Data()[otherActionIdx].type;
+        const ContextGroupId groupOther = m_actions.Data()[otherActionIdx].contextGroup;
+        if (!swappedOther.primaryCode || swappedOther.device > DeviceKind::Virtual || !Valid(swappedOther.calibration) ||
+            !Composite(swappedOther, otherType) || (swappedOther.requiredModifiers & ~kModAll) != 0u ||
+            (swappedOther.padSlot != kNoSlot &&
+             (swappedOther.device != DeviceKind::Gamepad || swappedOther.padSlot >= kPadLimit)) ||
+            (otherType == ActionValueType::Pointer && swappedOther.device != DeviceKind::Mouse &&
+             swappedOther.device != DeviceKind::Touch)) {
+            return Invalid(ErrorCode::AlreadyExists, "invalid swapped binding", firstConflictIdx + 1u);
+        }
+        if (Conflict(candidate, groupI, swappedOther, groupOther)) {
+            return Invalid(ErrorCode::AlreadyExists, "swap still conflicts", firstConflictIdx + 1u);
+        }
+        for (uint32_t k = 0; k < count; ++k) {
+            if (k == idx || k == firstConflictIdx || staged[k].primaryCode == 0u) {
+                continue;
+            }
+            const uint32_t kActionIdx = ActionIndex(staged[k].actionId);
+            const ContextGroupId groupK =
+                kActionIdx != UINT32_MAX ? m_actions.Data()[kActionIdx].contextGroup : kGlobalContextGroup;
+            if (Conflict(swappedOther, groupOther, staged[k], groupK)) {
+                return Invalid(ErrorCode::AlreadyExists, "swapped binding collision", k + 1u);
+            }
+        }
+        staged[idx] = candidate;
+        staged[firstConflictIdx] = swappedOther;
+        info.swapped = true;
+        return info;
+    }
+
+    // RebindConflictPolicy::Overwrite: clear conflicting binding(s) and apply candidate.
+    for (uint32_t c = 0; c < conflictCount; ++c) {
+        auto& victim = staged[conflictIndices[c]];
+        victim.primaryCode = 0u;
+        victim.negativeCode = 0u;
+        victim.upCode = 0u;
+        victim.downCode = 0u;
+    }
+    staged[idx] = candidate;
+    info.overwritten = true;
+    return info;
+}
+Result<void> ActionMap::CommitRebind() {
+    if (!m_rebindActive) {
+        return Invalid(ErrorCode::InvalidState, "rebind transaction not active");
+    }
+    if (m_stagedBindings.Size() != m_bindings.Size()) {
+        return Invalid(ErrorCode::InvalidState, "rebind staging mismatch");
+    }
+    if (m_revision == UINT64_MAX) {
+        return Invalid(ErrorCode::OutOfCapacity, "map revision");
+    }
+    for (size_t i = 0; i < m_bindings.Size(); ++i) {
+        m_bindings.Data()[i] = m_stagedBindings.Data()[i];
+    }
+    m_stagedBindings.Clear();
+    m_rebindActive = false;
+    ++m_revision;
+    return {};
+}
+void ActionMap::RollbackRebind() noexcept {
+    m_stagedBindings.Clear();
+    m_rebindActive = false;
+}
+bool IsValidAnalogStickConfig(const AnalogStickConfig& config) noexcept {
+    return isfinite(config.innerDeadzone) && isfinite(config.outerThreshold) && isfinite(config.axialDeadzone) &&
+           isfinite(config.responseGamma) && config.innerDeadzone >= 0.0f &&
+           config.innerDeadzone < config.outerThreshold && config.outerThreshold <= 1.0f &&
+           config.axialDeadzone >= 0.0f && config.axialDeadzone < config.outerThreshold &&
+           config.responseGamma >= 1.0f && config.responseGamma <= 16.0f;
+}
+namespace {
+double ApplyGamma(double normalized, double gamma) noexcept {
+    if (normalized <= 0.0) {
+        return 0.0;
+    }
+    if (normalized >= 1.0) {
+        return 1.0;
+    }
+    if (gamma == 1.0) {
+        return normalized;
+    }
+    if (gamma == 2.0) {
+        return normalized * normalized;
+    }
+    return pow(normalized, gamma);
+}
+double ClampUnit(double value) noexcept {
+    if (value <= 0.0) {
+        return 0.0;
+    }
+    if (value >= 1.0) {
+        return 1.0;
+    }
+    return value;
+}
+} // namespace
+AnalogStickResult ShapeAnalogStick2D(Vec2 rawInput, const AnalogStickConfig& config) noexcept {
+    AnalogStickResult out{};
+    if (!isfinite(rawInput.x) || !isfinite(rawInput.y) || !IsValidAnalogStickConfig(config)) {
+        out.valid = false;
+        return out;
+    }
+    const double dx = static_cast<double>(rawInput.x);
+    const double dy = static_cast<double>(rawInput.y);
+    const double rawMag = sqrt(dx * dx + dy * dy);
+    if (!isfinite(rawMag)) {
+        out.valid = false;
+        return out;
+    }
+    out.rawMagnitude = static_cast<float>(rawMag);
+    if (!isfinite(out.rawMagnitude)) {
+        out.valid = false;
+        return out;
+    }
+    const double inner = static_cast<double>(config.innerDeadzone);
+    const double outer = static_cast<double>(config.outerThreshold);
+    const double axial = static_cast<double>(config.axialDeadzone);
+    const double gamma = static_cast<double>(config.responseGamma);
+
+    if (rawMag <= inner) {
+        return out;
+    }
+
+    double outX = 0.0;
+    double outY = 0.0;
+    if (config.axialSnap) {
+        const double absX = dx < 0.0 ? -dx : dx;
+        const double absY = dy < 0.0 ? -dy : dy;
+        const double ax = (absX <= axial) ? 0.0 : ((absX - axial) / (outer - axial)) * (dx < 0.0 ? -1.0 : 1.0);
+        const double ay = (absY <= axial) ? 0.0 : ((absY - axial) / (outer - axial)) * (dy < 0.0 ? -1.0 : 1.0);
+        const double aMag = sqrt(ax * ax + ay * ay);
+        if (!isfinite(aMag) || aMag <= 0.0) {
+            return out;
+        }
+        const double normMag = ClampUnit((rawMag - inner) / (outer - inner));
+        const double shapedMag = ApplyGamma(normMag, gamma);
+        outX = (ax / aMag) * shapedMag;
+        outY = (ay / aMag) * shapedMag;
+    } else if (axial > 0.0) {
+        const double absX = dx < 0.0 ? -dx : dx;
+        const double absY = dy < 0.0 ? -dy : dy;
+        const double normX = (absX <= axial) ? 0.0 : ClampUnit((absX - axial) / (outer - axial));
+        const double normY = (absY <= axial) ? 0.0 : ClampUnit((absY - axial) / (outer - axial));
+        outX = ApplyGamma(normX, gamma) * (dx < 0.0 ? -1.0 : 1.0);
+        outY = ApplyGamma(normY, gamma) * (dy < 0.0 ? -1.0 : 1.0);
+        if (config.clampToUnitCircle) {
+            const double mag = sqrt(outX * outX + outY * outY);
+            if (!isfinite(mag)) {
+                out.valid = false;
+                return out;
+            }
+            if (mag > 1.0) {
+                outX /= mag;
+                outY /= mag;
+            }
+        }
+    } else {
+        const double normMag = ClampUnit((rawMag - inner) / (outer - inner));
+        const double shapedMag = ApplyGamma(normMag, gamma);
+        outX = (dx / rawMag) * shapedMag;
+        outY = (dy / rawMag) * shapedMag;
+    }
+
+    const double finalMag = sqrt(outX * outX + outY * outY);
+    if (!isfinite(outX) || !isfinite(outY) || !isfinite(finalMag)) {
+        out.valid = false;
+        return out;
+    }
+    out.value = {static_cast<float>(outX), static_cast<float>(outY)};
+    out.shapedMagnitude = static_cast<float>(finalMag);
+    out.active = finalMag > 0.0;
+    return out;
+}
 Vec2 LimitMagnitude(Vec2 v) {
     if (!isfinite(v.x) || !isfinite(v.y)) {
         return {};
@@ -1022,9 +1392,26 @@ Sample Process(const InputBinding& b, ActionValueType type, Vec2 v, bool held, u
         const double dx = static_cast<double>(v.x);
         const double dy = static_cast<double>(v.y);
         const float length = static_cast<float>(sqrt(dx * dx + dy * dy));
-        v = (isfinite(length) && length > p.inner) ? (v / length) * Remap(length, p) : Vec2{};
+        if (isfinite(length) && length > p.inner) {
+            float remapped = Remap(length, p);
+            if (p.responseGamma > 1.0f) {
+                remapped = static_cast<float>(ApplyGamma(static_cast<double>(remapped),
+                                                         static_cast<double>(p.responseGamma)));
+            }
+            v = (v / length) * remapped;
+        } else {
+            v = Vec2{};
+        }
     } else {
-        v = {Remap(v.x, p), Remap(v.y, p)};
+        float rx = Remap(v.x, p);
+        float ry = Remap(v.y, p);
+        if (p.responseGamma > 1.0f) {
+            const double gx = ApplyGamma(static_cast<double>(AbsFloat(rx)), static_cast<double>(p.responseGamma));
+            const double gy = ApplyGamma(static_cast<double>(AbsFloat(ry)), static_cast<double>(p.responseGamma));
+            rx = rx < 0.0f ? -static_cast<float>(gx) : static_cast<float>(gx);
+            ry = ry < 0.0f ? -static_cast<float>(gy) : static_cast<float>(gy);
+        }
+        v = {rx, ry};
     }
     v = LimitMagnitude(v * p.scale);
     float magnitude = v.Length();
