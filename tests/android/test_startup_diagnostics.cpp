@@ -1,6 +1,9 @@
+// Host-only zero-STL (ADR-0012) regression & hardening suite for Android RFC-0017 §3 startup
+// diagnostics and Wave 5 native host manifest validators/SHA-256/formatting.
 #define NOVA_STARTUP_DIAGNOSTICS_WITH_VULKAN_REQUIREMENTS 1
 #include "startup_diagnostics.hpp"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,9 +18,9 @@ int gFailures = 0;
 int gChecks = 0;
 
 void Expect(bool condition, const char* message, int line) {
-    ++gChecks;
+    if (gChecks < INT_MAX) ++gChecks;
     if (!condition) {
-        ++gFailures;
+        if (gFailures < INT_MAX) ++gFailures;
         fprintf(stderr, "FAIL line %d: %s\n", line, message);
     }
 }
@@ -205,6 +208,18 @@ void TestBoundaryTruncationAndUnqueried13MissingMaint() {
     char tiny[24]{};
     const size_t req = FormatStartupDiagnosticLine(rec, tiny, sizeof(tiny));
     EXPECT(req == fullLen && strlen(tiny) == sizeof(tiny) - 1u, "tiny buffer truncated safely");
+
+    // Exact-fit (fullLen + 1) vs off-by-one (fullLen) boundary checks with sentinel guard byte.
+    char exactBuf[640]{};
+    memset(exactBuf, 'Z', sizeof(exactBuf));
+    EXPECT(fullLen + 2u < sizeof(exactBuf), "fullLen fits in test buffer");
+    EXPECT(FormatStartupDiagnosticLine(rec, exactBuf, fullLen + 1u) == fullLen &&
+               strlen(exactBuf) == fullLen && exactBuf[fullLen] == '\0' && exactBuf[fullLen + 1u] == 'Z',
+           "exact-fit capacity writes full string without touching guard byte");
+    memset(exactBuf, 'Z', sizeof(exactBuf));
+    EXPECT(FormatStartupDiagnosticLine(rec, exactBuf, fullLen) == fullLen &&
+               strlen(exactBuf) == fullLen - 1u && exactBuf[fullLen - 1u] == '\0' && exactBuf[fullLen] == 'Z',
+           "off-by-one capacity truncates by 1 without touching guard byte");
 }
 
 void TestFailureCandidatePreservedAndStages() {
@@ -258,6 +273,9 @@ void TestFailureCandidatePreservedAndStages() {
         EXPECT(rec.firstFailedStage == StartupFailureStage::Window, "window failure stage");
         EXPECT(rec.finalPolicy == StartupPolicy::Unready, "window failure unready");
         EXPECT(rec.vulkanRaw.loader11 == FeatureSupport::Unqueried, "window fail leaves loader Q");
+        EXPECT((rec.restrictions & (kRestrictInvalidWindow | kRestrictInvalidExtent)) ==
+                   (kRestrictInvalidWindow | kRestrictInvalidExtent),
+               "window fail records both invalid_window and invalid_extent");
     }
 
     // 4. GLES3 device failure -> candidate=gles3 preserved, enabled=none, policy=unready, stage=gles3_device.
@@ -277,6 +295,333 @@ void TestFailureCandidatePreservedAndStages() {
         EXPECT(rec.finalPolicy == StartupPolicy::Unready, "gles3 fail policy unready");
         EXPECT(rec.firstFailedStage == StartupFailureStage::Gles3Device, "gles3 fail stage gles3_device");
     }
+}
+
+void TestAllVulkanFailureStagesAndRestrictions() {
+    // 1. Valid window but 0 extent -> only invalid_extent (not invalid_window).
+    {
+        VulkanStartupInput in{};
+        in.runId = 600ull;
+        in.deviceGeneration = 1u;
+        in.width = 1080u;
+        in.height = 0u;
+        in.windowValid = true;
+        in.outcome = StartupOutcome::RetrySurface;
+        const auto rec = BuildVulkanStartupRecord(in);
+        EXPECT(rec.firstFailedStage == StartupFailureStage::Window, "0-height stage=window");
+        EXPECT((rec.restrictions & kRestrictInvalidExtent) != 0u &&
+                   (rec.restrictions & kRestrictInvalidWindow) == 0u,
+               "0-height sets invalid_extent without invalid_window");
+    }
+
+    // 2. Profile mismatch -> Profile stage + kRestrictProfileMismatch.
+    {
+        VulkanStartupInput in{};
+        in.runId = 601ull;
+        in.deviceGeneration = 1u;
+        in.width = 1080u;
+        in.height = 1920u;
+        in.windowValid = true;
+        in.profileMismatch = true;
+        in.outcome = StartupOutcome::Failed;
+        const auto rec = BuildVulkanStartupRecord(in);
+        EXPECT(rec.firstFailedStage == StartupFailureStage::Profile, "vk profile mismatch stage");
+        EXPECT((rec.restrictions & kRestrictProfileMismatch) != 0u, "vk profile mismatch bit");
+    }
+
+    // 3. Loader version 0 -> QueryFailed ('F') for loader11 and loader13.
+    {
+        VulkanStartupInput in{};
+        in.runId = 602ull;
+        in.deviceGeneration = 1u;
+        in.width = 1280u;
+        in.height = 720u;
+        in.windowValid = true;
+        in.stage = static_cast<uint8_t>(Stage::Loader);
+        in.loaderVersion = 0u;
+        in.outcome = StartupOutcome::Failed;
+        const auto rec = BuildVulkanStartupRecord(in);
+        EXPECT(rec.vulkanRaw.loader11 == FeatureSupport::QueryFailed &&
+                   rec.vulkanRaw.loader13 == FeatureSupport::QueryFailed,
+               "loaderVersion==0 marks l11/l13 QueryFailed");
+        char line[640]{};
+        (void)FormatStartupDiagnosticLine(rec, line, sizeof(line));
+        EXPECT(Contains(line, "raw=l11:F,l13:F,"), "QueryFailed formatted as F");
+    }
+
+    // 4. Instance stage with unqueried instance -> surf/asurf/sc2/sm1 QueryFailed ('F').
+    {
+        VulkanStartupInput in{};
+        in.runId = 603ull;
+        in.deviceGeneration = 1u;
+        in.width = 1280u;
+        in.height = 720u;
+        in.windowValid = true;
+        in.stage = static_cast<uint8_t>(Stage::Instance);
+        in.loaderVersion = kVersion11;
+        in.outcome = StartupOutcome::Failed;
+        const auto rec = BuildVulkanStartupRecord(in);
+        EXPECT(rec.firstFailedStage == StartupFailureStage::Instance, "instance failure stage");
+        EXPECT(rec.vulkanRaw.surface == FeatureSupport::QueryFailed &&
+                   rec.vulkanRaw.androidSurface == FeatureSupport::QueryFailed,
+               "unqueried instance reports QueryFailed");
+    }
+
+    // 5. Missing instance core ext + validation layer.
+    {
+        VulkanStartupInput in{};
+        in.runId = 604ull;
+        in.deviceGeneration = 1u;
+        in.width = 1280u;
+        in.height = 720u;
+        in.windowValid = true;
+        in.stage = static_cast<uint8_t>(Stage::Validation);
+        in.loaderVersion = kVersion13;
+        in.instanceVersion = kVersion13;
+        in.availableInstance = Loader11 | Loader13 | Surface;
+        in.missingInstance = AndroidSurface | ValidationLayer;
+        in.outcome = StartupOutcome::Failed;
+        const auto rec = BuildVulkanStartupRecord(in);
+        EXPECT(rec.firstFailedStage == StartupFailureStage::Validation, "validation failure stage");
+        EXPECT((rec.restrictions & kRestrictMissingInstanceExt) != 0u &&
+                   (rec.restrictions & kRestrictMissingValidation) != 0u,
+               "missing instance ext and validation bits recorded");
+    }
+
+    // 6. Adapters stage with no eligible adapter -> kRestrictNoEligibleAdapter.
+    {
+        VulkanStartupInput in{};
+        in.runId = 605ull;
+        in.deviceGeneration = 1u;
+        in.width = 1280u;
+        in.height = 720u;
+        in.windowValid = true;
+        in.stage = static_cast<uint8_t>(Stage::Adapters);
+        in.loaderVersion = kVersion13;
+        in.instanceVersion = kVersion13;
+        in.availableInstance = Loader11 | Loader13 | Surface | AndroidSurface;
+        in.adapterCount = 1u;
+        in.examined = 1u;
+        in.selected = UINT32_MAX;
+        in.hasAdapter = true;
+        in.adapterApiVersion = kVersion11;
+        in.adapterAvailable = Swapchain;
+        in.outcome = StartupOutcome::Failed;
+        const auto rec = BuildVulkanStartupRecord(in);
+        EXPECT(rec.firstFailedStage == StartupFailureStage::Adapters, "adapters failure stage");
+        EXPECT((rec.restrictions & kRestrictNoEligibleAdapter) != 0u, "no_eligible_adapter bit recorded");
+    }
+
+    // 7. Enhanced chain queried on 1.3 adapter missing sync2/timeline/presentFences + driver restriction.
+    {
+        VulkanStartupInput in{};
+        in.runId = 606ull;
+        in.deviceGeneration = 1u;
+        in.width = 1920u;
+        in.height = 1080u;
+        in.windowValid = true;
+        in.deviceCreated = true;
+        in.swapchainCreated = false;
+        in.outcome = StartupOutcome::RetrySurface;
+        in.stage = static_cast<uint8_t>(Stage::Allocator);
+        in.loaderVersion = kVersion13;
+        in.instanceVersion = kVersion13;
+        in.enabledVersion = kVersion13;
+        in.availableInstance = Loader11 | Loader13 | Surface | AndroidSurface | SurfaceCapabilities2 | SurfaceMaintenance;
+        in.adapterCount = 1u;
+        in.examined = 1u;
+        in.selected = 0u;
+        in.enhanced = false;
+        in.hasAdapter = true;
+        in.adapterApiVersion = kVersion13;
+        in.adapterAvailable = Swapchain | SwapchainMaintenance | DynamicRendering | GraphicsPresent | Depth32 |
+                              SurfaceColor | Rgba8 | R8;
+        in.extraRestrictions = kRestrictDriverRestriction;
+        const auto rec = BuildVulkanStartupRecord(in);
+        EXPECT(rec.firstFailedStage == StartupFailureStage::Swapchain, "device created without swapchain -> swapchain");
+        EXPECT(rec.enabledPolicy == StartupPolicy::Classic && !rec.swapchainEnabled, "enabled without swapchain");
+        EXPECT(rec.vulkanRaw.dynamicRendering == FeatureSupport::Supported &&
+                   rec.vulkanRaw.sync2 == FeatureSupport::Unsupported &&
+                   rec.vulkanRaw.timeline == FeatureSupport::Unsupported &&
+                   rec.vulkanRaw.presentFences == FeatureSupport::Unsupported,
+               "enhanced chain queried reports exact S/U bits");
+        EXPECT((rec.restrictions & (kRestrictMissingSync2 | kRestrictMissingTimeline |
+                                    kRestrictMissingPresentFences | kRestrictDriverRestriction |
+                                    kRestrictSwapchainUnavailable)) ==
+                   (kRestrictMissingSync2 | kRestrictMissingTimeline | kRestrictMissingPresentFences |
+                    kRestrictDriverRestriction | kRestrictSwapchainUnavailable),
+               "all observed unsupported feature + driver + swapchain restrictions recorded");
+        char line[640]{};
+        (void)FormatStartupDiagnosticLine(rec, line, sizeof(line));
+        EXPECT(Contains(line, "driver_restriction") && Contains(line, "swapchain_unavailable") &&
+                   Contains(line, "enabled=vk11+swapchain "),
+               "device-only enabled set and driver_restriction formatted");
+    }
+
+    // 8. GLES3 window invalid & profile mismatch failure stages.
+    {
+        Gles3StartupInput g{};
+        g.runId = 607ull;
+        g.deviceGeneration = 1u;
+        g.width = 0u;
+        g.height = 0u;
+        g.windowValid = false;
+        g.outcome = StartupOutcome::RetrySurface;
+        const auto rec = BuildGles3StartupRecord(g);
+        EXPECT(rec.firstFailedStage == StartupFailureStage::Window &&
+                   rec.gles3Raw.window == FeatureSupport::Unsupported,
+               "gles3 invalid window recorded");
+
+        g.windowValid = true;
+        g.width = 1080u;
+        g.height = 1920u;
+        g.profileMismatch = true;
+        g.outcome = StartupOutcome::Failed;
+        const auto recProf = BuildGles3StartupRecord(g);
+        EXPECT(recProf.firstFailedStage == StartupFailureStage::Profile &&
+                   (recProf.restrictions & kRestrictProfileMismatch) != 0u,
+               "gles3 profile mismatch recorded");
+    }
+}
+
+void TestEnumNamesAndExtremeIds() {
+    EXPECT(FeatureSupportChar(FeatureSupport::Unqueried) == 'Q', "Unqueried -> Q");
+    EXPECT(FeatureSupportChar(FeatureSupport::Supported) == 'S', "Supported -> S");
+    EXPECT(FeatureSupportChar(FeatureSupport::Unsupported) == 'U', "Unsupported -> U");
+    EXPECT(FeatureSupportChar(FeatureSupport::QueryFailed) == 'F', "QueryFailed -> F");
+    EXPECT(strcmp(StartupBackendName(StartupBackend::GLES3), "GLES3") == 0, "GLES3 backend name");
+    EXPECT(strcmp(StartupBackendName(StartupBackend::Vulkan), "Vulkan") == 0, "Vulkan backend name");
+    EXPECT(strcmp(StartupCandidateName(StartupPolicy::Unready), "none") == 0, "Unready candidate -> none");
+    EXPECT(strcmp(StartupFinalPolicyName(StartupPolicy::Unready), "unready") == 0, "Unready policy -> unready");
+    EXPECT(strcmp(StartupEnabledSetName(StartupBackend::GLES3, StartupPolicy::GLES3, false), "egl+gles3") == 0,
+           "GLES3 device-only enabled set");
+    EXPECT(strcmp(StartupEnabledSetName(StartupBackend::Vulkan, StartupPolicy::Modern, false),
+                  "vk13+swapchain+dynamic_rendering+sync2+timeline") == 0,
+           "Vulkan modern enabled set");
+    EXPECT(strcmp(StartupEnabledSetName(StartupBackend::Vulkan, StartupPolicy::Enhanced, false),
+                  "vk13+swapchain+swapchain_maint1+dynamic_rendering+sync2+timeline+present_fences") == 0,
+           "Vulkan enhanced enabled set");
+    EXPECT(strcmp(StartupFailureStageName(StartupFailureStage::Surface), "surface") == 0 &&
+               strcmp(StartupFailureStageName(StartupFailureStage::Dispatch), "dispatch") == 0 &&
+               strcmp(StartupFailureStageName(StartupFailureStage::Allocator), "allocator") == 0,
+           "failure stage names cover surface/dispatch/allocator");
+    EXPECT(strcmp(StartupOutcomeName(StartupOutcome::RetrySurface), "retry_surface") == 0, "retry_surface name");
+
+    // Extreme UINT64_MAX runId, UINT32_MAX gen, and unrecognized high restriction bit fallback to "none".
+    StartupDiagnosticRecord extreme{};
+    extreme.runId = UINT64_MAX;
+    extreme.deviceGeneration = UINT32_MAX;
+    extreme.width = 4096u;
+    extreme.height = 2160u;
+    extreme.backend = StartupBackend::GLES3;
+    extreme.restrictions = 1u << 31; // unknown high bit
+    extreme.outcome = StartupOutcome::Failed;
+    char line[640]{};
+    const size_t len = FormatStartupDiagnosticLine(extreme, line, sizeof(line));
+    EXPECT(len > 0u && len < sizeof(line), "extreme record formats within buffer");
+    EXPECT(Contains(line, "run=18446744073709551615 gen=4294967295 "), "UINT64_MAX/UINT32_MAX formatted cleanly");
+    EXPECT(Contains(line, "restrictions=none "), "unrecognized high restriction bit falls back to none");
+}
+
+void TestHostManifestValidatorsSha256AndFormatting() {
+    // FIPS 180-4 known SHA-256 vectors: "" and "abc".
+    AndroidPluginSha256 emptyHash{};
+    AndroidPluginSha256 expectedEmpty{};
+    ComputeAndroidSha256(nullptr, 0u, emptyHash);
+    EXPECT(ParseAndroidSha256Hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", 64u,
+                                 expectedEmpty),
+           "parse empty SHA-256 hex");
+    EXPECT(emptyHash.Equals(expectedEmpty), "ComputeAndroidSha256 matches FIPS 180-4 empty vector");
+
+    const uint8_t abc[3] = {'a', 'b', 'c'};
+    AndroidPluginSha256 abcHash{};
+    AndroidPluginSha256 expectedAbc{};
+    ComputeAndroidSha256(abc, 3u, abcHash);
+    EXPECT(ParseAndroidSha256Hex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD", 64u,
+                                 expectedAbc),
+           "parse uppercase SHA-256 hex");
+    EXPECT(abcHash.Equals(expectedAbc), "ComputeAndroidSha256 matches FIPS 180-4 'abc' vector");
+
+    // Reject all-zero, wrong-length, null, and non-hex SHA-256 strings.
+    AndroidPluginSha256 badHash{};
+    EXPECT(!ParseAndroidSha256Hex("0000000000000000000000000000000000000000000000000000000000000000", 64u, badHash),
+           "all-zero SHA-256 rejected");
+    EXPECT(!ParseAndroidSha256Hex("abc", 3u, badHash), "short SHA-256 rejected");
+    EXPECT(!ParseAndroidSha256Hex(nullptr, 64u, badHash), "null SHA-256 rejected");
+    EXPECT(!ParseAndroidSha256Hex("g3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", 64u, badHash),
+           "non-hex SHA-256 rejected");
+
+    // Theme ID, safe relative path, plugin ID, symbol, and relative `.so` path validators.
+    EXPECT(ValidateAndroidUiThemeId("dark.v2_main-1", 14u), "valid theme ID accepted");
+    EXPECT(!ValidateAndroidUiThemeId("", 0u) && !ValidateAndroidUiThemeId("-bad", 4u) &&
+               !ValidateAndroidUiThemeId("a..b", 4u) && !ValidateAndroidUiThemeId("a/b", 3u),
+           "invalid theme IDs rejected");
+
+    EXPECT(ValidateAndroidSafeRelativePath("ui/themes/default.json", 22u), "safe relative path accepted");
+    EXPECT(!ValidateAndroidSafeRelativePath("/abs/path.json", 14u) &&
+               !ValidateAndroidSafeRelativePath("../escape.json", 14u) &&
+               !ValidateAndroidSafeRelativePath("a//b.json", 9u) &&
+               !ValidateAndroidSafeRelativePath("a\\b.json", 8u) &&
+               !ValidateAndroidSafeRelativePath("C:drive.json", 12u),
+           "unsafe relative paths rejected");
+
+    EXPECT(ValidateAndroidPluginId("plugin.core_1-a", 15u), "valid plugin ID accepted");
+    EXPECT(!ValidateAndroidPluginId("..bad", 5u) && !ValidateAndroidPluginId("bad id", 6u),
+           "invalid plugin IDs rejected");
+    EXPECT(ValidateAndroidPluginSymbol("_nova_entry_1", 13u), "valid C symbol accepted");
+    EXPECT(!ValidateAndroidPluginSymbol("1bad", 4u) && !ValidateAndroidPluginSymbol("a-b", 3u),
+           "invalid C symbols rejected");
+
+    EXPECT(ValidateAndroidPluginRelativeSoPath("plugins/libfoo.so", 17u), "valid relative .so accepted");
+    EXPECT(!ValidateAndroidPluginRelativeSoPath(".so", 3u) &&
+               !ValidateAndroidPluginRelativeSoPath("/lib/libfoo.so", 14u) &&
+               !ValidateAndroidPluginRelativeSoPath("../libfoo.so", 12u) &&
+               !ValidateAndroidPluginRelativeSoPath("plugins/libfoo.SO", 17u) &&
+               !ValidateAndroidPluginRelativeSoPath("plugins/libfoo.dll", 18u) &&
+               !ValidateAndroidPluginRelativeSoPath("plugins/lib foo.so", 18u),
+           "invalid or non-.so plugin paths rejected");
+
+    // Worker thread policy parsing and resolution boundaries.
+    int32_t policy = 99;
+    EXPECT(ParseAndroidWorkerThreadsValue("0", 1u, policy) && policy == 0, "workerThreads=0");
+    EXPECT(ParseAndroidWorkerThreadsValue("8", 1u, policy) && policy == 8, "workerThreads=8");
+    EXPECT(ParseAndroidWorkerThreadsValue("\"auto\"", 6u, policy) && policy == kAndroidWorkerPolicyAuto,
+           "workerThreads=\"auto\"");
+    EXPECT(!ParseAndroidWorkerThreadsValue("-1", 2u, policy) &&
+               !ParseAndroidWorkerThreadsValue("9", 1u, policy) &&
+               !ParseAndroidWorkerThreadsValue("01", 2u, policy) &&
+               !ParseAndroidWorkerThreadsValue("2.0", 3u, policy) &&
+               !ParseAndroidWorkerThreadsValue("\"manual\"", 8u, policy),
+           "invalid workerThreads values rejected");
+
+    AndroidWorkerThreadManifest resolved{};
+    EXPECT(ResolveAndroidWorkerPolicy(kAndroidWorkerPolicyAuto, 16u, resolved) &&
+               resolved.effectiveWorkers == 8u && resolved.clampedForPlatform,
+           "auto policy caps at 8 workers");
+    EXPECT(ResolveAndroidWorkerPolicy(4, 2u, resolved) && resolved.effectiveWorkers == 1u &&
+               resolved.clampedForPlatform,
+           "explicit policy clamps to hwConcurrency-1");
+    EXPECT(ResolveAndroidWorkerPolicy(0, 1u, resolved) && resolved.effectiveWorkers == 0u &&
+               !resolved.clampedForPlatform,
+           "inline zero never marks clamped");
+    EXPECT(!ResolveAndroidWorkerPolicy(9, 8u, resolved) && !resolved.valid, "out-of-range policy rejected");
+
+    // FormatHostManifestDiagnosticLine truncation & invalid/unterminated defaultTheme sanitization.
+    AndroidHostManifestDiagnostics hdiag{};
+    hdiag.manifestParsed = true;
+    hdiag.requestedWorkerPolicy = kAndroidWorkerPolicyAuto;
+    hdiag.activeWorkers = 3u;
+    hdiag.hardwareConcurrency = 4u;
+    hdiag.workerFromManifest = true;
+    memset(hdiag.defaultTheme, 'X', sizeof(hdiag.defaultTheme)); // deliberately unterminated!
+    char hbuf[320]{};
+    const size_t hlen = FormatHostManifestDiagnosticLine(hdiag, hbuf, sizeof(hbuf));
+    EXPECT(hlen > 0u && hlen < sizeof(hbuf), "host manifest diagnostic fits");
+    EXPECT(Contains(hbuf, "workerPolicy=auto ") && Contains(hbuf, "uiTheme=invalid "),
+           "unterminated defaultTheme sanitized to uiTheme=invalid");
+    char htiny[16]{};
+    EXPECT(FormatHostManifestDiagnosticLine(hdiag, htiny, sizeof(htiny)) == hlen && strlen(htiny) == 15u,
+           "host manifest diagnostic truncates safely");
 }
 
 void TestRecoveryMultiGenerationSameRun() {
@@ -346,6 +691,9 @@ int main() {
     TestNormalGles3();
     TestBoundaryTruncationAndUnqueried13MissingMaint();
     TestFailureCandidatePreservedAndStages();
+    TestAllVulkanFailureStagesAndRestrictions();
+    TestEnumNamesAndExtremeIds();
+    TestHostManifestValidatorsSha256AndFormatting();
     TestRecoveryMultiGenerationSameRun();
     TestPerfFormattingThroughput();
     printf("STARTUP_DIAGNOSTICS %s checks=%d failures=%d\n",
