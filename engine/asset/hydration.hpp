@@ -57,6 +57,22 @@ public:
         return m_hydrator.Finish(ticket);
     }
 
+    [[nodiscard]] Result<void> Finish(UploadTicket ticket, rhi::SubmissionToken retireAfterFence) {
+        return m_hydrator.Finish(ticket, retireAfterFence);
+    }
+
+    void AcquireReaderLease() noexcept {
+        m_hydrator.AcquireReaderLease();
+    }
+
+    void ReleaseReaderLease() noexcept {
+        m_hydrator.ReleaseReaderLease();
+    }
+
+    [[nodiscard]] uint32_t ActiveReaderLeaseCount() const noexcept {
+        return m_hydrator.ActiveReaderLeaseCount();
+    }
+
     [[nodiscard]] Result<void> DrainRetired() noexcept {
         return m_hydrator.DrainRetired();
     }
@@ -95,6 +111,10 @@ public:
 
     [[nodiscard]] size_t PendingRetiredCount() const noexcept {
         return m_hydrator.PendingRetiredCount();
+    }
+
+    [[nodiscard]] uint64_t PendingRetiredBytes() const noexcept {
+        return m_hydrator.PendingRetiredBytes();
     }
 
     [[nodiscard]] uint64_t DestroyErrorCount() const noexcept {

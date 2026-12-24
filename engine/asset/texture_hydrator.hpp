@@ -218,6 +218,10 @@ public:
         if (m_device == &device && HasLiveDevice()) {
             return {};
         }
+        // Do not detach a healthy device while active reader leases hold live/retired textures.
+        if (HasLiveDevice() && m_activeReaderLeases > 0u) {
+            return Failure(ErrorCode::InvalidState, "active reader lease");
+        }
         // Do not detach a healthy device that still owns a blocked retirement.
         if (auto drained = DrainRetired(); !drained) {
             return drained;
@@ -315,6 +319,7 @@ public:
         slot.pin = {};
         slot.displayed = {};
         slot.committedCpu = {};
+        slot.displayedExternalCpuLease = false;
         slot.width = 0u;
         slot.height = 0u;
         slot.active = false;
@@ -404,7 +409,18 @@ public:
             }
             return transfer.GetError();
         }
+        const bool droppingDisplayedCpu =
+            slot.visual.IsValid() && bool(slot.cpu) && slot.cpu.Ticket() == slot.displayed &&
+            slot.cpu.Ticket() != ticket;
+        const uint64_t oldCpuBytes = droppingDisplayedCpu ? uint64_t(slot.cpu.Bytes().Size()) : 0u;
+        const uint64_t retiredBefore =
+            droppingDisplayedCpu && oldCpuBytes > 0u ? m_assets.InspectMemory().retiredLeaseBytes : 0u;
         slot.cpu = std::move(lease.Value());
+        if (droppingDisplayedCpu && oldCpuBytes > 0u) {
+            const uint64_t retiredAfter = m_assets.InspectMemory().retiredLeaseBytes;
+            slot.displayedExternalCpuLease =
+                retiredBefore < oldCpuBytes || retiredAfter != retiredBefore - oldCpuBytes;
+        }
         m_lastShortfallBytes = 0u;
         slot.pending = transfer.Value().pair;
         slot.pendingBytes = pixelBytes;
@@ -421,6 +437,11 @@ public:
     }
 
     [[nodiscard]] NOVA_ASSET_NOINLINE Result<void> Finish(UploadTicket ticket) {
+        return Finish(ticket, rhi::SubmissionToken{});
+    }
+
+    [[nodiscard]] NOVA_ASSET_NOINLINE Result<void> Finish(UploadTicket ticket,
+                                                          rhi::SubmissionToken retireAfterFence) {
         if (!HasLiveDevice() || ticket.gpu.epoch != m_epoch) {
             return Failure(ErrorCode::StaleLease, "upload identity");
         }
@@ -442,12 +463,14 @@ public:
         }
         GpuTexturePair oldVisual = slot.visual;
         const uint64_t oldDisplayedBytes = slot.displayedBytes;
+        const bool oldWaitForCpuLease = slot.displayedExternalCpuLease;
         slot.visual = slot.pending;
         slot.width = slot.pendingWidth;
         slot.height = slot.pendingHeight;
         slot.displayed = ticket.cpu;
         slot.committedCpu = ticket.cpu;
         slot.displayedBytes = slot.pendingBytes;
+        slot.displayedExternalCpuLease = false;
         m_displayedGpuBytes = m_displayedGpuBytes - oldDisplayedBytes + slot.pendingBytes;
         m_pendingGpuBytes -= slot.pendingBytes;
         slot.pending = {};
@@ -458,13 +481,37 @@ public:
         slot.queued = false;
         ++m_visualEpoch;
         slot.visualEpoch = m_visualEpoch;
-        RetirePair(oldVisual, oldDisplayedBytes);
+        RetirePair(oldVisual, oldDisplayedBytes, retireAfterFence, oldWaitForCpuLease);
         (void)DrainRetired();
         return {};
     }
 
-    // Retries destruction of any GPU (TextureView + Texture) pairs that were blocked
-    // by a live bind group or external view during retirement. Never swallows errors.
+    // Explicit reader-lease gate: while any reader lease is active, retired GPU
+    // (TextureView + Texture) pairs stay alive and accounted in PendingRetiredCount/Bytes
+    // until all reader leases release AND their GPU fence completes.
+    void AcquireReaderLease() noexcept {
+        if (m_activeReaderLeases < UINT32_MAX) {
+            ++m_activeReaderLeases;
+        }
+    }
+
+    void ReleaseReaderLease() noexcept {
+        if (m_activeReaderLeases > 0u) {
+            --m_activeReaderLeases;
+            if (m_activeReaderLeases == 0u) {
+                (void)DrainRetired();
+            }
+        }
+    }
+
+    [[nodiscard]] uint32_t ActiveReaderLeaseCount() const noexcept {
+        return m_activeReaderLeases;
+    }
+
+    // Retries destruction of any GPU (TextureView + Texture) pairs that were deferred
+    // by an active reader lease, pending GPU fence, live bind group, or external view.
+    // Never destroys a pair while held by a reader lease or incomplete fence, and never
+    // swallows RHI destroy errors.
     [[nodiscard]] NOVA_ASSET_NOINLINE Result<void> DrainRetired() noexcept {
         if (m_retiredPairs.IsEmpty()) {
             return {};
@@ -474,15 +521,21 @@ public:
             m_retiredGpuBytes = 0u;
             return {};
         }
+        const bool retiredCpuLeaseActive = HasActiveRetiredCpuLease();
         Result<void> lastErr = Result<void>::Success();
         size_t writeIdx = 0u;
         for (size_t i = 0u; i < m_retiredPairs.Size(); ++i) {
             RetiredPair item = m_retiredPairs.Data()[i];
+            const bool blockedByReader =
+                m_activeReaderLeases > 0u || (item.waitForCpuLease && retiredCpuLeaseActive);
+            const bool blockedByFence = IsFencePending(item.fence);
+            if (blockedByReader || blockedByFence) {
+                m_retiredPairs.Data()[writeIdx++] = item;
+                continue;
+            }
             Result<void> res = TryDestroyPairNow(item.pair);
             if (!res) {
                 lastErr = res;
-            }
-            if (!res || (item.upload.IsValid() && !m_device->IsComplete(item.upload))) {
                 m_retiredPairs.Data()[writeIdx++] = item;
             } else {
                 m_retiredGpuBytes -= item.bytes;
@@ -566,6 +619,10 @@ public:
         return m_retiredPairs.Size();
     }
 
+    [[nodiscard]] uint64_t PendingRetiredBytes() const noexcept {
+        return m_retiredGpuBytes;
+    }
+
     [[nodiscard]] uint64_t DestroyErrorCount() const noexcept {
         return m_destroyErrors;
     }
@@ -597,6 +654,7 @@ private:
         uint16_t pendingHeight = 0u;
         bool queued = false;
         bool active = false;
+        bool displayedExternalCpuLease = false;
         uint32_t nextFree = kInvalidSlot;
 
         NOVA_ASSET_NOINLINE void Reset() noexcept {
@@ -619,6 +677,7 @@ private:
             pendingHeight = 0u;
             queued = false;
             active = false;
+            displayedExternalCpuLease = false;
             nextFree = kInvalidSlot;
         }
     };
@@ -631,7 +690,8 @@ private:
     struct RetiredPair {
         GpuTexturePair pair{};
         uint64_t bytes = 0u;
-        rhi::SubmissionToken upload{};
+        rhi::SubmissionToken fence{};
+        bool waitForCpuLease = false;
     };
 
     uint64_t ResidentBytes() const noexcept {
@@ -780,23 +840,53 @@ private:
         return DestroyPairOn(*m_device, pair);
     }
 
+    bool HasActiveRetiredCpuLease() const noexcept {
+        return m_assets.InspectMemory().retiredLeaseBytes > 0u;
+    }
+
+    bool IsFencePending(rhi::SubmissionToken token) const noexcept {
+        return token.IsValid() && HasLiveDevice() && token.epoch == m_epoch && !m_device->IsComplete(token);
+    }
+
+    bool CanDestroyRetired(const RetiredPair& item) const noexcept {
+        if (m_activeReaderLeases > 0u) {
+            return false;
+        }
+        if (item.waitForCpuLease && HasActiveRetiredCpuLease()) {
+            return false;
+        }
+        if (IsFencePending(item.fence)) {
+            return false;
+        }
+        return true;
+    }
+
     NOVA_ASSET_NOINLINE void RetirePair(GpuTexturePair& pair, uint64_t bytes,
-                                        rhi::SubmissionToken upload = {}) noexcept {
+                                        rhi::SubmissionToken fence = {},
+                                        bool waitForCpuLease = false) noexcept {
         if (!pair.texture && !pair.view) {
             return;
         }
-        // Destroy transfers ownership to RHI. The in-flight copy still consumes
-        // this device's residency budget until its completion token is signalled.
+        RetiredPair item{pair, bytes, fence, waitForCpuLease};
+        if (!CanDestroyRetired(item)) {
+            // Keep the GPU pair live while an active reader lease, live retired CPU
+            // lease, or incomplete GPU fence still references it.
+            (void)m_retiredPairs.TryPushBack(item);
+            m_retiredGpuBytes += bytes;
+            pair = {};
+            return;
+        }
         const auto destroyed = TryDestroyPairNow(pair);
-        if (!destroyed || (upload.IsValid() && HasLiveDevice() && !m_device->IsComplete(upload))) {
-            (void)m_retiredPairs.TryPushBack(RetiredPair{pair, bytes, upload});
+        if (!destroyed) {
+            item.pair = pair;
+            (void)m_retiredPairs.TryPushBack(item);
             m_retiredGpuBytes += bytes;
             pair = {};
         }
     }
 
     NOVA_ASSET_NOINLINE void DropSlotPending(Slot& slot) noexcept {
-        RetirePair(slot.pending, slot.pendingBytes, slot.ticket.gpu);
+        RetirePair(slot.pending, slot.pendingBytes, slot.ticket.gpu, false);
         m_pendingGpuBytes -= slot.pendingBytes;
         slot.pendingBytes = 0u;
         slot.pendingWidth = 0u;
@@ -805,12 +895,40 @@ private:
     }
 
     NOVA_ASSET_NOINLINE void DropSlotVisual(Slot& slot) noexcept {
-        RetirePair(slot.visual, slot.displayedBytes);
+        RetirePair(slot.visual, slot.displayedBytes, rhi::SubmissionToken{}, slot.displayedExternalCpuLease);
         m_displayedGpuBytes -= slot.displayedBytes;
         slot.displayedBytes = 0u;
         slot.width = 0u;
         slot.height = 0u;
         slot.displayed = {};
+        slot.displayedExternalCpuLease = false;
+    }
+
+    NOVA_ASSET_NOINLINE Result<void> ForceDrainRetiredForRelease() noexcept {
+        if (m_retiredPairs.IsEmpty()) {
+            return {};
+        }
+        if (!m_device || m_device->IsLost() || m_device->GetEpoch() != m_epoch) {
+            m_retiredPairs.Clear();
+            m_retiredGpuBytes = 0u;
+            return {};
+        }
+        Result<void> lastErr = Result<void>::Success();
+        size_t writeIdx = 0u;
+        for (size_t i = 0u; i < m_retiredPairs.Size(); ++i) {
+            RetiredPair item = m_retiredPairs.Data()[i];
+            Result<void> res = TryDestroyPairNow(item.pair);
+            if (!res) {
+                lastErr = res;
+                m_retiredPairs.Data()[writeIdx++] = item;
+            } else {
+                m_retiredGpuBytes -= item.bytes;
+            }
+        }
+        while (m_retiredPairs.Size() > writeIdx) {
+            m_retiredPairs.PopBack();
+        }
+        return lastErr;
     }
 
     NOVA_ASSET_NOINLINE Result<void> ReleaseDevice() noexcept {
@@ -823,7 +941,7 @@ private:
             DropSlotVisual(slot);
             slot.queued = slot.request.handle.IsValid();
         }
-        if (auto drained = DrainRetired(); !drained) {
+        if (auto drained = ForceDrainRetiredForRelease(); !drained) {
             return drained;
         }
         if (auto released = TryDestroyPairNow(m_placeholder); !released) {
@@ -937,6 +1055,7 @@ private:
     Array<Slot> m_slots;
     Array<RetiredPair> m_retiredPairs;
     uint64_t m_retiredGpuBytes = 0u;
+    uint32_t m_activeReaderLeases = 0u;
     uint32_t m_firstFreeSlot = kInvalidSlot;
     uint32_t m_activeSlotCount = 0u;
     HydrationBudget m_budget{};
