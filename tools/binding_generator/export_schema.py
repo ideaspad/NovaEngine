@@ -10,12 +10,15 @@ Normalizes an exported/fixture schema into a deterministic representation:
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
 import json
 import math
 import re
-import sys
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -571,6 +574,23 @@ def check_schema_compatibility(baseline_raw, candidate_raw):
         if cur_type["name"] != base_type["name"]:
             errors.append(
                 f"renamed type guid={base_type['guid']} from '{base_type['name']}' to '{cur_type['name']}'"
+            )
+        if cur_type["size"] != 0 and cur_type["alignment"] != 0 and (cur_type["size"] % cur_type["alignment"]) != 0:
+            errors.append(
+                f"type '{base_type['name']}' (guid={base_type['guid']}) size={cur_type['size']} "
+                f"is not a multiple of alignment={cur_type['alignment']}"
+            )
+        if (
+            cur_type["size"] != base_type["size"]
+            or cur_type["alignment"] != base_type["alignment"]
+            or cur_type["triviallyRelocatable"] != base_type["triviallyRelocatable"]
+        ):
+            errors.append(
+                f"type '{base_type['name']}' (guid={base_type['guid']}) layout changed: "
+                f"size={base_type['size']} alignment={base_type['alignment']} "
+                f"triviallyRelocatable={base_type['triviallyRelocatable']} -> "
+                f"size={cur_type['size']} alignment={cur_type['alignment']} "
+                f"triviallyRelocatable={cur_type['triviallyRelocatable']}"
             )
 
         cur_props = {p["stableFieldId"]: p for p in cur_type["properties"]}

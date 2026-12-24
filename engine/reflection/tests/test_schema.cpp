@@ -4,6 +4,7 @@
 #include <string.h>
 #include <utility>
 
+#include "registry/schema_evolution.hpp"
 #include "test_harness.hpp"
 
 namespace nova::test {
@@ -686,12 +687,261 @@ NOVA_TEST_NOINLINE void Gen02CrossVersionAbiAndCompatibilityGuards(TestContext& 
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+NOVA_TEST_NOINLINE void Gen03Core27LayoutNarrowingAndImportGuards(TestContext& context) {
+    TestAllocator allocator;
+    {
+        // 1. Compatibility & layout gates reject concrete TypeInfo with size % alignment != 0
+        //    (e.g. WIRE-07 corruptTypeLayout size=72, alignment=16) with InvalidAlignment + TypeLayoutIncompatible.
+        {
+            ClassDB baseAlign(allocator.Context());
+            TypeInfo good{};
+            good.typeGuid = 9501;
+            good.name = Name(baseAlign, "AlignedType");
+            good.schemaVersion = 1;
+            good.size = 64;
+            good.alignment = 8;
+            good.isTriviallyRelocatable = true;
+            good.properties = Array<PropertyInfo>(baseAlign.Allocator());
+            good.methods = Array<MethodInfo>(baseAlign.Allocator());
+            good.signals = Array<SignalInfo>(baseAlign.Allocator());
+            NOVA_CHECK(context, baseAlign.RegisterType(good).IsOk() && baseAlign.Freeze().IsOk());
+
+            ClassDB candMisaligned(allocator.Context());
+            TypeInfo misaligned{};
+            misaligned.typeGuid = 9501;
+            misaligned.name = Name(candMisaligned, "AlignedType");
+            misaligned.schemaVersion = 1;
+            misaligned.size = 72;
+            misaligned.alignment = 16;
+            misaligned.isTriviallyRelocatable = true;
+            misaligned.properties = Array<PropertyInfo>(candMisaligned.Allocator());
+            misaligned.methods = Array<MethodInfo>(candMisaligned.Allocator());
+            misaligned.signals = Array<SignalInfo>(candMisaligned.Allocator());
+            NOVA_CHECK(context, candMisaligned.RegisterType(misaligned).IsOk());
+
+            CompatibilityIssue compatIssue{};
+            const Result<void> rCompat = candMisaligned.CheckCompatibilityDetailed(baseAlign, compatIssue);
+            NOVA_CHECK(context, rCompat.IsErr() && rCompat.Code() == ErrorCode::InvalidAlignment &&
+                                        compatIssue.kind == CompatibilityIssue::Kind::TypeLayoutIncompatible &&
+                                        compatIssue.ownerGuid == 9501);
+            CompatibilityIssue strictIssue{};
+            const Result<void> rStrict = candMisaligned.CheckLayoutCompatibilityWith(baseAlign, strictIssue);
+            NOVA_CHECK(context, rStrict.IsErr() && rStrict.Code() == ErrorCode::InvalidAlignment &&
+                                        strictIssue.kind == CompatibilityIssue::Kind::TypeLayoutIncompatible);
+        }
+
+        // 2. CheckCompatibilityDetailed & CheckLayoutCompatibilityWith enforce layout stability.
+        auto buildLayoutDb = [](ClassDB& db, uint32_t ver, SchemaSemVer semVer, uint32_t size, uint32_t align,
+                                bool reloc, VariantType scoreType, TypeGUID scoreExact,
+                                bool addExtraField) -> bool {
+            TypeInfo t{};
+            t.typeGuid = 9502;
+            t.name = Name(db, "LayoutTarget");
+            t.schemaVersion = ver;
+            t.semanticVersion = semVer;
+            t.size = size;
+            t.alignment = align;
+            t.isTriviallyRelocatable = reloc;
+            t.properties = Array<PropertyInfo>(db.Allocator());
+            t.methods = Array<MethodInfo>(db.Allocator());
+            t.signals = Array<SignalInfo>(db.Allocator());
+            const Variant defVal = (scoreType == VariantType::Bool)
+                                           ? Variant::FromBool(false)
+                                           : ((scoreType == VariantType::Float64) ? Variant::FromFloat64(0.0)
+                                                                                  : Variant::FromInt64(0));
+            PropertyInfo score = SchemaProperty(db, 10, "score", scoreType,
+                                                PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Save,
+                                                defVal);
+            score.exactTypeGuid = scoreExact;
+            (void)AddSchemaProperty(t, score);
+            if (addExtraField) {
+                (void)AddSchemaProperty(t, SchemaProperty(db, 11, "extra", VariantType::Int64,
+                                                          PropertyFlags::Readable | PropertyFlags::Save,
+                                                          Variant::FromInt64(0)));
+            }
+            return db.RegisterType(t).IsOk() && db.Freeze().IsOk();
+        };
+
+        ClassDB baseDb(allocator.Context());
+        NOVA_CHECK(context, buildLayoutDb(baseDb, 1, SchemaSemVer{1, 0, 0}, 64, 8, true, VariantType::Int64,
+                                          kExactTypeGuidUInt64, false));
+
+        // 2a. Identical candidate passes both CheckCompatibilityDetailed and CheckLayoutCompatibilityWith.
+        {
+            ClassDB same(allocator.Context());
+            NOVA_CHECK(context, buildLayoutDb(same, 1, SchemaSemVer{1, 0, 0}, 64, 8, true, VariantType::Int64,
+                                              kExactTypeGuidUInt64, false));
+            CompatibilityIssue issue{};
+            NOVA_CHECK(context, same.CheckCompatibilityDetailed(baseDb, issue).IsOk() &&
+                                        issue.kind == CompatibilityIssue::Kind::None);
+            NOVA_CHECK(context, same.CheckLayoutCompatibilityWith(baseDb, issue).IsOk() &&
+                                        issue.kind == CompatibilityIssue::Kind::None);
+        }
+
+        // 2b. Same-version size growth (64->72), size shrink (64->56), alignment drift (8->16), reloc flip (true->false)
+        //     ALL rejected by CheckCompatibilityDetailed with TypeLayoutIncompatible.
+        const struct {
+            uint32_t size;
+            uint32_t align;
+            bool reloc;
+        } sameVerDrifts[] = {
+            {72, 8, true},
+            {56, 8, true},
+            {64, 16, true},
+            {64, 8, false},
+        };
+        for (const auto& d : sameVerDrifts) {
+            ClassDB cand(allocator.Context());
+            NOVA_CHECK(context, buildLayoutDb(cand, 1, SchemaSemVer{1, 0, 0}, d.size, d.align, d.reloc,
+                                              VariantType::Int64, kExactTypeGuidUInt64, false));
+            CompatibilityIssue issue{};
+            const Result<void> compat = cand.CheckCompatibilityDetailed(baseDb, issue);
+            NOVA_CHECK(context, compat.IsErr() && compat.Code() == ErrorCode::IncompatibleContent &&
+                                        issue.kind == CompatibilityIssue::Kind::TypeLayoutIncompatible &&
+                                        issue.ownerGuid == 9502);
+            CompatibilityIssue strictIssue{};
+            const Result<void> strictRes = cand.CheckLayoutCompatibilityWith(baseDb, strictIssue);
+            NOVA_CHECK(context, strictRes.IsErr() && strictRes.Code() == ErrorCode::IncompatibleContent &&
+                                        strictIssue.kind == CompatibilityIssue::Kind::TypeLayoutIncompatible);
+        }
+
+        // 2c. Bumped-version alignment drift (8->16), size shrink (64->48), and reloc loss (true->false) rejected.
+        const struct {
+            uint32_t size;
+            uint32_t align;
+            bool reloc;
+        } bumpedBad[] = {
+            {64, 16, true},
+            {48, 8, true},
+            {64, 8, false},
+        };
+        for (const auto& d : bumpedBad) {
+            ClassDB cand(allocator.Context());
+            NOVA_CHECK(context, buildLayoutDb(cand, 2, SchemaSemVer{1, 1, 0}, d.size, d.align, d.reloc,
+                                              VariantType::Int64, kExactTypeGuidUInt64, false));
+            CompatibilityIssue issue{};
+            const Result<void> compat = cand.CheckCompatibilityDetailed(baseDb, issue);
+            NOVA_CHECK(context, compat.IsErr() && compat.Code() == ErrorCode::IncompatibleContent &&
+                                        issue.kind == CompatibilityIssue::Kind::TypeLayoutIncompatible);
+        }
+
+        // 2d. Bumped-version additive size growth (64->80, same align=8, reloc=true):
+        //     CheckCompatibilityDetailed allows additive growth, while strict CheckLayoutCompatibilityWith rejects ABI drift.
+        {
+            ClassDB additive(allocator.Context());
+            NOVA_CHECK(context, buildLayoutDb(additive, 2, SchemaSemVer{1, 1, 0}, 80, 8, true, VariantType::Int64,
+                                              kExactTypeGuidUInt64, true));
+            CompatibilityIssue compatIssue{};
+            NOVA_CHECK(context, additive.CheckCompatibilityDetailed(baseDb, compatIssue).IsOk() &&
+                                        compatIssue.kind == CompatibilityIssue::Kind::None);
+            CompatibilityIssue layoutIssue{};
+            const Result<void> strictRes = additive.CheckLayoutCompatibilityWith(baseDb, layoutIssue);
+            NOVA_CHECK(context, strictRes.IsErr() && strictRes.Code() == ErrorCode::IncompatibleContent &&
+                                        layoutIssue.kind == CompatibilityIssue::Kind::TypeLayoutIncompatible &&
+                                        layoutIssue.detailPosition == 80u);
+        }
+
+        // 3. CheckCompatibilityDetailed reports PropertyTypeNarrowed for scalar/variant width narrowing.
+        {
+            ClassDB narrowU32(allocator.Context());
+            NOVA_CHECK(context, buildLayoutDb(narrowU32, 1, SchemaSemVer{1, 0, 0}, 64, 8, true, VariantType::Int64,
+                                              kExactTypeGuidUInt32, false));
+            CompatibilityIssue issue{};
+            const Result<void> r = narrowU32.CheckCompatibilityDetailed(baseDb, issue);
+            NOVA_CHECK(context, r.IsErr() && r.Code() == ErrorCode::IncompatibleContent &&
+                                        issue.kind == CompatibilityIssue::Kind::PropertyTypeNarrowed &&
+                                        issue.stableFieldId == 10);
+        }
+        {
+            ClassDB narrowBool(allocator.Context());
+            NOVA_CHECK(context, buildLayoutDb(narrowBool, 1, SchemaSemVer{1, 0, 0}, 64, 8, true, VariantType::Bool,
+                                              kInvalidTypeGuid, false));
+            CompatibilityIssue issue{};
+            const Result<void> r = narrowBool.CheckCompatibilityDetailed(baseDb, issue);
+            NOVA_CHECK(context, r.IsErr() && r.Code() == ErrorCode::IncompatibleContent &&
+                                        issue.kind == CompatibilityIssue::Kind::PropertyTypeNarrowed &&
+                                        issue.stableFieldId == 10);
+        }
+        {
+            ClassDB baseF64(allocator.Context());
+            ClassDB narrowF32(allocator.Context());
+            NOVA_CHECK(context, buildLayoutDb(baseF64, 1, SchemaSemVer{1, 0, 0}, 64, 8, true, VariantType::Float64,
+                                              kExactTypeGuidFloat64, false));
+            NOVA_CHECK(context, buildLayoutDb(narrowF32, 1, SchemaSemVer{1, 0, 0}, 64, 8, true, VariantType::Float64,
+                                              kExactTypeGuidFloat32, false));
+            CompatibilityIssue issue{};
+            const Result<void> r = narrowF32.CheckCompatibilityDetailed(baseF64, issue);
+            NOVA_CHECK(context, r.IsErr() && r.Code() == ErrorCode::IncompatibleContent &&
+                                        issue.kind == CompatibilityIssue::Kind::PropertyTypeNarrowed &&
+                                        issue.stableFieldId == 10);
+        }
+
+        // 4. ImportApiSchemaJson rejects \u0000, lone UTF-16 surrogates, and non-multiple size%alignment,
+        //    while properly decoding valid UTF-16 surrogate pairs (e.g. \uD83D\uDE80 -> U+1F680).
+        {
+            ClassDB scratch(allocator.Context());
+            const char* nulEscJson =
+                    "{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],\"types\":[{"
+                    "\"guid\":\"9510\",\"name\":\"NulEsc\",\"schemaVersion\":1,\"size\":8,\"alignment\":8,"
+                    "\"triviallyRelocatable\":true,\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"s\","
+                    "\"type\":\"String\",\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                    "\"defaultValue\":{\"type\":\"String\",\"value\":\"a\\u0000b\"}}],"
+                    "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}";
+            NOVA_CHECK(context, scratch.ImportApiSchemaJson(StringView(nulEscJson)).Code() == ErrorCode::InvalidEncoding);
+
+            const char* loneHighJson =
+                    "{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],\"types\":[{"
+                    "\"guid\":\"9511\",\"name\":\"LoneHigh\",\"schemaVersion\":1,\"size\":8,\"alignment\":8,"
+                    "\"triviallyRelocatable\":true,\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"s\","
+                    "\"type\":\"String\",\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                    "\"defaultValue\":{\"type\":\"String\",\"value\":\"\\uD800\"}}],"
+                    "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}";
+            NOVA_CHECK(context,
+                       scratch.ImportApiSchemaJson(StringView(loneHighJson)).Code() == ErrorCode::InvalidEncoding);
+
+            const char* loneLowJson =
+                    "{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],\"types\":[{"
+                    "\"guid\":\"9512\",\"name\":\"LoneLow\",\"schemaVersion\":1,\"size\":8,\"alignment\":8,"
+                    "\"triviallyRelocatable\":true,\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"s\","
+                    "\"type\":\"String\",\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                    "\"defaultValue\":{\"type\":\"String\",\"value\":\"\\uDC00\"}}],"
+                    "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}";
+            NOVA_CHECK(context,
+                       scratch.ImportApiSchemaJson(StringView(loneLowJson)).Code() == ErrorCode::InvalidEncoding);
+
+            const char* badAlignJson =
+                    "{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],\"types\":[{"
+                    "\"guid\":\"9513\",\"name\":\"BadAlignJson\",\"schemaVersion\":1,\"size\":12,\"alignment\":6,"
+                    "\"triviallyRelocatable\":true,\"properties\":[],"
+                    "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}";
+            NOVA_CHECK(context,
+                       scratch.ImportApiSchemaJson(StringView(badAlignJson)).Code() == ErrorCode::InvalidAlignment);
+            NOVA_CHECK(context, scratch.TypeCount() == 0);
+
+            const char* validPairJson =
+                    "{\"schemaVersion\":1,\"abi\":{\"major\":1,\"minor\":0},\"enums\":[],\"types\":[{"
+                    "\"guid\":\"9514\",\"name\":\"ValidPair\",\"schemaVersion\":1,\"size\":16,\"alignment\":8,"
+                    "\"triviallyRelocatable\":true,\"properties\":[{\"stableFieldId\":\"1\",\"name\":\"s\","
+                    "\"type\":\"String\",\"exactTypeGuid\":\"0\",\"flags\":[\"Save\"],"
+                    "\"defaultValue\":{\"type\":\"String\",\"value\":\"\\uD83D\\uDE80\"}}],"
+                    "\"methods\":[],\"signals\":[],\"tombstoneFieldIds\":[]}]}";
+            NOVA_CHECK(context, scratch.ImportApiSchemaJson(StringView(validPairJson)).IsOk());
+            const TypeInfo* pairType = scratch.FindByGuid(9514);
+            const PropertyInfo* pairProp = pairType != nullptr ? scratch.FindProperty(pairType->typeId, 1) : nullptr;
+            NOVA_CHECK(context, pairProp != nullptr && pairProp->defaultValue.AsStringView() == StringView("\xF0\x9F\x9A\x80"));
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunSchemaTests(TestContext& context) {
     RunCase(context, "GEN-01 canonical schema export determinism and ordering", Gen01SchemaExportDeterminism);
     RunCase(context, "GEN-02 cross-version ABI and schema compatibility guards",
             Gen02CrossVersionAbiAndCompatibilityGuards);
+    RunCase(context, "GEN-03 CORE-27 layout invariants, narrowing diagnostics, and JSON escape guards",
+            Gen03Core27LayoutNarrowingAndImportGuards);
 }
 
 int EmitSampleSchemaToStdout() {

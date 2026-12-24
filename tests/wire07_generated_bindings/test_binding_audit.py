@@ -20,6 +20,7 @@ for _p in (str(HERE), str(GEN_DIR)):
         sys.path.insert(0, _p)
 
 import audit_script_bindings as asb  # noqa: E402
+import export_schema as bg_exp  # noqa: E402
 import generate as bg_gen  # noqa: E402
 from export_schema import SchemaError  # noqa: E402
 
@@ -161,7 +162,14 @@ class Core27BindingAuditTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             bg_gen.validate_type_layouts(_make_schema(size=10, alignment=8))
 
-        # Size/alignment/relocatable drift and removed persisted field all rejected
+        # Size/alignment/relocatable drift, misaligned size%alignment, and removed persisted field all rejected
+        # BOTH via generate.py wrapper AND directly in export_schema.check_schema_compatibility!
+        misaligned_errs = bg_exp.check_schema_compatibility(base, _make_schema(size=72, alignment=16))
+        self.assertTrue(
+            any("not a multiple of alignment" in e for e in misaligned_errs)
+            and any("layout changed" in e for e in misaligned_errs),
+            misaligned_errs,
+        )
         for label, cand in (
             ("size", _make_schema(size=72, alignment=8)),
             ("alignment", _make_schema(size=64, alignment=16)),
@@ -170,6 +178,8 @@ class Core27BindingAuditTests(unittest.TestCase):
         ):
             errs = bg_gen.check_schema_layout_and_compatibility(base, cand)
             self.assertTrue(errs, f"expected compatibility failure for {label}")
+            exp_errs = bg_exp.check_schema_compatibility(base, cand)
+            self.assertTrue(exp_errs, f"expected export_schema compatibility failure for {label}")
 
     def test_bridge_parity_detects_missing_fn_on_either_side(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wire07_parity_miss_") as tmp:
@@ -348,12 +358,30 @@ class Core27BindingAuditTests(unittest.TestCase):
             self.assertIn("PresEffectBurst", joined_err)
             self.assertIn("TriggerHapticsPulse", joined_err)
 
+    def test_reflection_cpp_layout_guards_audited_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wire07_refl_layout_") as tmp:
+            base = Path(tmp)
+            for label, rel, token in (
+                ("schema_export_compat", "engine/reflection/registry/schema_export.cpp", "TypeLayoutIncompatible"),
+                ("schema_export_strict", "engine/reflection/registry/schema_export.cpp", "CheckLayoutCompatibilityWith"),
+                ("schema_evolution", "engine/reflection/registry/schema_evolution.cpp", "TypeLayoutChanged"),
+                ("export_schema", "tools/binding_generator/export_schema.py", '"triviallyRelocatable"'),
+            ):
+                d = base / label
+                asb._write_clean_synthetic_repo(d)
+                p = d / rel
+                p.write_text(p.read_text(encoding="utf-8").replace(token, "REMOVED_GUARD"), encoding="utf-8")
+                rep = asb.audit_repository(d)
+                layout_findings = [f for f in rep["findings"] if f["category"] == "LAYOUT_MISMATCH"]
+                self.assertTrue(layout_findings, f"expected LAYOUT_MISMATCH when {label} guard removed")
+
     def test_live_repo_audit_enumerates_full_surface_and_pinpoints_known_defects(self) -> None:
         report = asb.audit_repository(REPO_ROOT)
         c = report["counts"]
         self.assertEqual(c["iscriptWorldPublicMethods"], 86)
-        self.assertEqual(c["interpAddExternCount"], 190)
-        self.assertEqual(c["nanoDefPublicCount"], 190)
+        # Wave A CORE-05 (42fc2c3) added 7 full 128-bit nearest-entity functions (190 -> 197) with 1:1 parity.
+        self.assertEqual(c["interpAddExternCount"], 197)
+        self.assertEqual(c["nanoDefPublicCount"], 197)
         self.assertEqual(c["interpConstantCount"], 32)
         self.assertEqual(c["nanoConstantCount"], 32)
         self.assertTrue(c["errorEnumsAligned"])
@@ -363,19 +391,21 @@ class Core27BindingAuditTests(unittest.TestCase):
         for f in report["findings"]:
             by_cat.setdefault(f["category"], []).append(f)
 
-        # Known P0 width truncations & optional collapse
-        width_syms = {f["symbol"] for f in by_cat.get("WIDTH_TRUNCATION", [])}
-        self.assertTrue(any("HasComboMatch" in s for s in width_syms))
-        self.assertTrue(any("ConsumeBufferedAction" in s for s in width_syms))
-        self.assertIn("world_find_nearest_entity", width_syms)
-        self.assertIn("world_fixed_dt", width_syms)
-        self.assertTrue(any("PresSpineSetSkin" in s for s in width_syms))
+        # Known width truncations & optional collapse (CORE-05 legacy wrapper downgraded P0 -> P2 once 128-bit APIs exist)
+        width_by_sym = {f["symbol"]: f for f in by_cat.get("WIDTH_TRUNCATION", [])}
+        self.assertTrue(any("HasComboMatch" in s and width_by_sym[s]["severity"] == "P0" for s in width_by_sym))
+        self.assertTrue(any("ConsumeBufferedAction" in s and width_by_sym[s]["severity"] == "P0" for s in width_by_sym))
+        self.assertTrue(any("world_find_nearest_entity" in s and width_by_sym[s]["severity"] == "P2" for s in width_by_sym))
+        self.assertIn("world_fixed_dt", width_by_sym)
+        self.assertTrue(any("PresSpineSetSkin" in s and width_by_sym[s]["severity"] == "P0" for s in width_by_sym))
 
-        opt_syms = {f["symbol"] for f in by_cat.get("OPTIONAL_AMBIGUITY", [])}
-        self.assertIn("world_find_nearest_entity", opt_syms)
+        opt_by_sym = {f["symbol"]: f for f in by_cat.get("OPTIONAL_AMBIGUITY", [])}
+        self.assertTrue(any("world_find_nearest_entity" in s and opt_by_sym[s]["severity"] == "P2" for s in opt_by_sym))
 
-        # Layout & missing APIs & error-code / parity findings
-        self.assertTrue(by_cat.get("LAYOUT_MISMATCH"))
+        # Reflection C++ & export_schema.py layout guards are CLOSED on live repo (0 LAYOUT_MISMATCH findings!)
+        self.assertEqual(by_cat.get("LAYOUT_MISMATCH", []), [])
+
+        # Remaining runtime_2d / script bridge findings (owned by r19-core01/06/08/09/28) stay honestly tracked
         self.assertTrue(by_cat.get("MISSING_API"))
         self.assertTrue(by_cat.get("ERROR_CODE_GAP"))
         parity_syms = {f["symbol"] for f in by_cat.get("BRIDGE_PARITY_DRIFT", [])}

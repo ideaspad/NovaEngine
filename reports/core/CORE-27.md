@@ -255,3 +255,45 @@ exit=0
 - `engine/runtime_2d/{script_world_api.hpp,script_bridge_das.cpp,runtime_script_world.cpp}`、`templates/web/{runtime2d_nano_aot_module.das,runtime2d_nano_aot_host.cpp.tmpl}`（`high20-lead` 遗留 `Review` 锁）：16 项缺失 `IScriptWorldContext` 绑定、0 个 `SCRIPT_ERR_*` 常量、双桥标量宽度截断（`comboId`/`ActionId` 64→32、`EntityUUID` 128→64、`fixedDt` f64→f32）及 `entity_custom` / 空间过滤双桥行为分歧仍待解阻按 `05→06→01→07→09→08→27→28` 顺序合入。
 - `tools/binding_generator/export_schema.py`、`engine/reflection/registry/{class_db.hpp,schema_export.cpp}`（`high20-memory` 遗留 `Review` 锁）：`export_schema.py::check_schema_compatibility` 本体布局检查待解阻同步合入（已先由 `generate.py::check_schema_layout_and_compatibility` / `--baseline` 与 `tests/wire07_generated_bindings/binding_gate.py` 闭合）。
 
+---
+
+## 10. Round 19 增量闭合交付（`R19-CORE27-BIND`：Reflection / Schema / `export_schema.py` / Audit 全量闭合，基线 `09c7af2`）
+
+> **Round 19 结论：`Reflection / Schema / Export / WIRE-07 / Audit 范围全部闭合（PASS，LAYOUT_MISMATCH=0）；跨任务 Runtime2D/脚本桥剩余项已按 R19 归属精确拆分标注`**
+> 在基线 `09c7af2`（Wave A 合并后，含 `CORE-05` `42fc2c3` 与 `CORE-07` `7be5d56`/`be0f9b9`）下，严守批准的 11 文件独占写集（`engine/reflection/registry/{class_db.hpp,schema_export.cpp,schema_evolution.hpp,schema_evolution.cpp}`、`engine/reflection/tests/{test_schema.cpp,test_schema_evolution.cpp}`、`tools/binding_generator/export_schema.py`、`tests/wire07_generated_bindings/{audit_script_bindings.py,test_binding_audit.py}`、`reports/core/CORE-27.md`），彻底闭合原 `CORE27-L02`（Reflection C++ + `export_schema.py` 布局门禁）、启用 `CompatibilityIssue::Kind::PropertyTypeNarrowed` 窄化诊断、修复 `ImportApiSchemaJson` `\u0000`/孤立代理项漏洞，并在不削弱任何实测检查的前提下将 `audit_script_bindings.py` / `test_binding_audit.py` 与 Wave A 基线（197/197 双桥函数、CORE-05 128 位 UUID、CORE-07 回滚）精确对齐。实仓 `LAYOUT_MISMATCH` 归 **`0`**，总缺陷数由原 `23`（`P0=8, P1=11, P2=4`）降至 **`20`（`P0=6, P1=8, P2=6`）**，且全部剩余 20 项均位于其它 R19 任务或跨领域脚本桥/生成器扩展范围，无一遗漏。
+
+### 10.1 落地改动摘要（严格 ADR-0012 零 STL、零 ABI 破坏）
+
+1. **Reflection C++ 布局与类型窄化门禁闭合**（[class_db.hpp](../../engine/reflection/registry/class_db.hpp)、[schema_export.cpp](../../engine/reflection/registry/schema_export.cpp)、[schema_evolution.hpp](../../engine/reflection/registry/schema_evolution.hpp)、[schema_evolution.cpp](../../engine/reflection/registry/schema_evolution.cpp)）：
+   - `CompatibilityIssue::Kind` 末尾追加 `TypeLayoutIncompatible`（`uint8_t` 枚举值追加，零 ABI 破坏）；`ClassDB` 新增非虚成员 `CheckLayoutCompatibilityWith(const ClassDB& baseline, CompatibilityIssue& outFirstIssue)`（零数据成员变更，严格拦截任何 `size`/`alignment`/`isTriviallyRelocatable` 漂移与 `size % alignment != 0`）。
+   - `ClassDB::CheckCompatibilityDetailed` 补齐具体布局检查（同版本 `size`/`alignment`/`isTriviallyRelocatable` 变更、跨版本 `alignment` 变更/`size` 缩减/`isTriviallyRelocatable` 退化及 `size % alignment != 0` 全部 fail-closed 拒载，同时兼容带版本号递增的合法增补扩容），并接入 `IsNarrowingPropertyTypeChange` 真实发出 `CompatibilityIssue::Kind::PropertyTypeNarrowed`（区分 `u64->u32`、`f64->f32`、`Int64->Bool` 等宽度窄化与普通类型变更）。
+   - `ClassDB::ImportApiSchemaJson` 的 `JsonCursor::ParseString` 加固 Unicode 转义解析：拒绝 `\u0000` 嵌入 NUL 及未配对高/低 UTF-16 代理项（`0xD800..0xDFFF`），并正确解码合法代理对（如 `\uD83D\uDE80` -> `U+1F680`）。
+   - `SchemaChangeKind` 末尾追加 `TypeLayoutChanged`，`CompareSingleType` 同步检出 `size % alignment != 0`（`InvalidAlignment` / 始终 `Breaking`）与具体布局漂移（同版本变更始终 `Breaking`；跨大版本变更在 `StrictBackward`/`StrictAliasRequired` 下 `Breaking`，在 `AllowMajorBreaking` + 主版本递增下判 `CompatibleWithMigration`）。
+2. **`export_schema.py` 本体布局门禁闭合**（[export_schema.py](../../tools/binding_generator/export_schema.py)）：
+   - 设置 `sys.dont_write_bytecode = True`（0 `__pycache__`）。
+   - `check_schema_compatibility` 补齐 `size % alignment != 0` 与基线→候选 `size` / `alignment` / `triviallyRelocatable` 布局一致性检查，彻底关闭原 `CORE27-L01`/`CORE27-L02` 缺陷（零残留 `LAYOUT_MISMATCH`）。
+3. **测试扩展与审计器对齐**（[test_schema.cpp](../../engine/reflection/tests/test_schema.cpp)、[test_schema_evolution.cpp](../../engine/reflection/tests/test_schema_evolution.cpp)、[audit_script_bindings.py](../../tests/wire07_generated_bindings/audit_script_bindings.py)、[test_binding_audit.py](../../tests/wire07_generated_bindings/test_binding_audit.py)）：
+   - `test_schema.cpp` 新增 `GEN-03`：覆盖 `size % alignment != 0`、同版本/跨版本四轴布局漂移、合法增补扩容与严格 `CheckLayoutCompatibilityWith` 分流、`PropertyTypeNarrowed` 标量/变体窄化诊断、`\u0000`/孤立代理项拒载与合法代理对往返解码，0 堆泄漏。
+   - `test_schema_evolution.cpp` 新增 `C19-EVOL-10`：覆盖 `TypeLayoutChanged` 在三种 `CompatibilityPolicy` 下的分类、`size % alignment != 0` 拒载、`FormatSchemaDiffJson` 确定性及 `BuildMigrationDescriptor` 拦截，0 堆泄漏。
+   - `audit_script_bindings.py` 新增对 C++ `schema_export.cpp`（`CheckCompatibilityDetailed` + `CheckLayoutCompatibilityWith`）与 `schema_evolution.cpp`（`CompareSingleType`）布局门禁的静态审计（`--self-test` 扩至 4 组布局负例），并按实仓代码精确对齐 Wave A `CORE-05`（197/197 函数、128 位 `world_find_nearest_entity_uuid` + 6 个访问器闭合 P0，遗留 `world_find_nearest_entity` 包装器诚实保留为 P2）与 `CORE-07`（`kernel.cpp` `prevTimeScale` 回滚）；`test_binding_audit.py` 扩至 **11/11 OK**。
+
+### 10.2 Round 19 仓外实测记录（`D:\nova-tmp\r19-core27-bind`，验收后已清理）
+
+| 运行号 | 目标 | 实际命令 | 退出码 | 实测结果 |
+| --- | --- | --- | :---: | --- |
+| `CORE27-R19-1` | Reflection 双端（MSVC x64 Release + Emscripten wasm32）+ C99 扩展 + `verify_generated` + `binding_generator` 单测 + `check_docs` | `. C:\nv41sdk\env.ps1; cmd /c '"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat" >nul && python -B engine/reflection/verify.py --output D:\nova-tmp\r19-core27-bind\refl'` | `0` | **`RESULT PASS`**：`nova_reflection_tests` MSVC x64 与 wasm32 逐字节一致 **`cases=30 checks=1715 failures=0`**（含新增 `GEN-03` 与 `C19-EVOL-10`，0 泄漏）；`nova_extension_tests` 双端一致 `cases=12 checks=1005 failures=0`；`verify_generated` 4 编译器（`clang`/`emcc`/`clang++`/`em++`）全 PASS；`binding_generator/tests` **`18/18 OK`**；`check_docs.py` exit `0` |
+| `CORE27-R19-2` | WIRE-07 端到端实跑（wasm32 + daScript `0.6.6` + RmlUi `6.1` + ASan + UBSan + 错布局门禁 + 审计自测） | `. C:\nv41sdk\env.ps1; if (-not (Test-Path "$env:RMLUI_SOURCE_DIR\CMakeLists.txt")) { $env:RMLUI_SOURCE_DIR = "C:\AA\.temp\NovaEngine\deps\rmlui-58c75153" }; cmd /c '"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat" >nul && python -B tests/wire07_generated_bindings/verify.py --output D:\nova-tmp\r19-core27-bind\w07'` | `0` | **`PASS`** `wasm deterministic=1 checks=376 failures=0 leaks=0 overall_hash=2f122ad286c378af schema_sha256=71482505058517ab`；`binding_gate_reject_wrong_layout` 与 `core27_binding_audit_selftest` PASS；ASan/UBSan 双目标全 PASS；`binding_generator` 18/18 OK |
+| `CORE27-R19-3` | Reflection 属性与压力回归（WASM Release + UBSan + ASan，64 次随机置乱） | `. C:\nv41sdk\env.ps1; cmd /c '"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat" >nul && python -B tests/harden_reflection/verify.py --output D:\nova-tmp\r19-core27-bind\hr'` | `0` | **`PASS`** `targets=3 checks=9831 shuffles=64 overall_hash=8fcea4ce79348f7f schema_sha256=d9a35a904f5e4050ecf0784df7aa6a19631663928d5483b236240da233d21aa7 leaks=0 identical across all targets`（ASan/UBSan 探针均为 LIVE） |
+| `CORE27-R19-4` | CORE-27 审计单测 + 仓级文档检查 | `python -B -m unittest tests/wire07_generated_bindings/test_binding_audit.py -v` 与 `python -B scripts/check_docs.py` | `0` | `test_binding_audit.py` **`11/11 OK`**；`audit_script_bindings.py --self-test` PASS（`positive=1 negative_layout=4 negative_trunc=3 negative_missing=1 negative_err=2 negative_strict_json=6 negative_path=2`）；`check_docs.py` `OK 211 documents ...` |
+
+### 10.3 `09c7af2` 实仓 20 项剩余发现精确责任拆分（零遗漏、零美化）
+
+经 `audit_script_bindings.py --repo .` 复测：`IScriptWorldContext=86`、`interp=197 / nano=197`、`consts=32/32`、`errorEnumsAligned=True (29)`、`coverage(ok=47, defect=14, missing=16, cppHandle=6, plumbing=3)`、`LAYOUT_MISMATCH=0`、`findings=20 (P0=6, P1=8, P2=6)`。全部 20 项均位于其它 R19 任务或跨领域脚本桥/生成器写集内：
+
+| 归属任务 / 路径 | 对应发现编号与严重度 | 摘要 |
+| --- | --- | --- |
+| `r19-core01-e2e` / `CORE-01` (`script_world_api.hpp`, `runtime_script_world.cpp`, 双桥) | `W01` (P0), `W02` (P0), `M01` (P1) | `ConsumeBufferedAction` / `HasComboMatch` 64→32 位 `ActionId`/`ComboId` 截断及 6 项输入/组合枚举缺失 |
+| `r19-core06-22-spat` + `r19-core08-28-scr` / `CORE-06` (`runtime2d_nano_aot_*`) | `P01` (P0) | NanoAOT `WorldEntitySnapshot` 缺 `active` / `layerMask` 过滤 |
+| `r19-core08-28-scr` / `CORE-08` & `CORE-28` (`script_world_api.hpp`, `script_bridge_das.cpp`, `runtime2d_nano_aot_*`, `runtime_presentation_commands.cpp`) | `E01` (P0), `W03` (P0), `P02` (P1), `W04` (P1), `E04` (P2) | `PresEffectBurst`/`PresTimeSubscribe` 提交返回 `UnsupportedPlatform(12)`、`PresSpine*` 阶段预检缺 `>UINT32_MAX`、`entity_custom(slot>=4)` 锁错分歧、`world_fixed_dt` `f64→f32`、`faultCode` 7 桶压缩 |
+| `r19-core09-haptics` / `CORE-09` (`runtime_script_world.cpp`, `runtime_app.cpp`) | `E02` (P0) | `TriggerHapticsPulse` 提交计数未转发 `TriggerGamepadHaptics` |
+| 跨领域待排期脚本桥与 `generate.py` 扩展（非本任务写集） | `E03` (P1), `G01` (P1), `M02`–`M04` (P1), `O01`/`O02`/`W05`/`W06`/`W07` (P2) | 双桥缺 29 项 `SCRIPT_ERR_*` 命名常量、`generate.py` 缺 `NOVA_ERR_*`/`EntityUUID`/`Optional<T>`、UI 反馈/Camera2D/回执计数/票据校验等 10 项 `IScriptWorldContext` 绑定缺失，以及 5 项 P2 遗留兼容包装器（含 `CORE-05` 遗留 `world_find_nearest_entity`、遗留 `Runtime2DStepCtx`、回执 `NotFound`/`slot`） |

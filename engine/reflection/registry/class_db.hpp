@@ -41,6 +41,7 @@ struct CompatibilityIssue {
         PropertyRemovedWithoutTombstone,
         PropertyRenamedWithoutAlias,
         PropertyTypeNarrowed,
+        TypeLayoutIncompatible,
     };
 
     Kind kind = Kind::None;
@@ -126,12 +127,20 @@ public:
 
     // Checks backwards compatibility of this registry against an earlier baseline
     // in canonical sorted order. Rejects removed TypeGUID/EnumGUID, schemaVersion
-    // downgrade, renamed GUIDs, removed/renumbered enum values, removed/retyped
+    // downgrade, renamed GUIDs, incompatible concrete type layout changes
+    // (alignment change, size shrink, lost trivial relocatability, or same-version
+    // layout mutation), removed/renumbered enum values, removed/retyped/narrowed
     // stableFieldId properties (including exactTypeGuid changes), lost contract
     // flags, tombstoned field ID reuse or drop, or incompatible methods/signals.
     [[nodiscard]] Result<void> CheckCompatibilityWith(const ClassDB& baseline) const noexcept;
     [[nodiscard]] Result<void> CheckCompatibilityDetailed(const ClassDB& baseline,
                                                           CompatibilityIssue& outFirstIssue) const noexcept;
+
+    // Strict ABI layout check: rejects any change in size, alignment, or
+    // isTriviallyRelocatable for existing baseline TypeGUIDs in canonical order
+    // (including additive size growth across schemaVersion bumps).
+    [[nodiscard]] Result<void> CheckLayoutCompatibilityWith(const ClassDB& baseline,
+                                                            CompatibilityIssue& outFirstIssue) const noexcept;
 
 private:
     friend struct ClassDBValidationAccess;

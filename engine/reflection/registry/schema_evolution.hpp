@@ -81,6 +81,7 @@ enum class SchemaChangeKind : uint8_t {
     SignalIncompatible,
     PropertyAliasCycle,
     PropertyInvalidName,
+    TypeLayoutChanged,
 };
 
 [[nodiscard]] constexpr const char* SchemaChangeKindName(SchemaChangeKind kind) noexcept {
@@ -119,6 +120,7 @@ enum class SchemaChangeKind : uint8_t {
         case SchemaChangeKind::SignalIncompatible: return "SignalIncompatible";
         case SchemaChangeKind::PropertyAliasCycle: return "PropertyAliasCycle";
         case SchemaChangeKind::PropertyInvalidName: return "PropertyInvalidName";
+        case SchemaChangeKind::TypeLayoutChanged: return "TypeLayoutChanged";
     }
     return "Unknown";
 }

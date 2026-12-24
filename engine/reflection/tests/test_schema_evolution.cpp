@@ -1334,6 +1334,124 @@ void C19Evol09TruncatedAndCorruptJsonSchemaImport(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void C19Evol10TypeLayoutCompatibilityGuards(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto buildLayoutType = [](ClassDB& db, uint32_t ver, SchemaSemVer semVer, uint32_t size, uint32_t align,
+                                  bool reloc, bool addField) -> bool {
+            TypeInfo t{};
+            t.typeGuid = 9601;
+            t.name = Name(db, "LayoutEvolType");
+            t.schemaVersion = ver;
+            t.semanticVersion = semVer;
+            t.size = size;
+            t.alignment = align;
+            t.isTriviallyRelocatable = reloc;
+            t.properties = Array<PropertyInfo>(db.Allocator());
+            t.methods = Array<MethodInfo>(db.Allocator());
+            t.signals = Array<SignalInfo>(db.Allocator());
+            (void)PushProp(t, MakeEvolProperty(db, 10, "score", VariantType::Int64,
+                                               PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Save,
+                                               Variant::FromInt64(0)));
+            if (addField) {
+                (void)PushProp(t, MakeEvolProperty(db, 20, "bonus", VariantType::Int64,
+                                                   PropertyFlags::Readable | PropertyFlags::Save,
+                                                   Variant::FromInt64(0)));
+            }
+            return db.RegisterType(t).IsOk() && db.Freeze().IsOk();
+        };
+
+        ClassDB baseDb(allocator.Context());
+        NOVA_CHECK(context, buildLayoutType(baseDb, 1, SchemaSemVer{1, 0, 0}, 64, 8, true, false));
+
+        // 1. Same-version size/alignment/relocatable mutation is ALWAYS Breaking (even under AllowMajorBreaking).
+        {
+            ClassDB sameVerDrift(allocator.Context());
+            NOVA_CHECK(context, buildLayoutType(sameVerDrift, 1, SchemaSemVer{1, 0, 0}, 80, 16, true, false));
+            const Result<SchemaDiffReport> dStrict =
+                    CompareSchemas(baseDb, sameVerDrift, CompatibilityPolicy::StrictBackward, allocator.Context());
+            const Result<SchemaDiffReport> dMajor =
+                    CompareSchemas(baseDb, sameVerDrift, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, dStrict.IsOk() && !dStrict.Value().isCompatible);
+            NOVA_CHECK(context, dMajor.IsOk() && !dMajor.Value().isCompatible);
+            bool sawLayout = false;
+            for (size_t i = 0; dStrict.IsOk() && i < dStrict.Value().entries.Size(); ++i) {
+                if (dStrict.Value().entries.TryGet(i)->kind == SchemaChangeKind::TypeLayoutChanged &&
+                    dStrict.Value().entries.TryGet(i)->errorCode == ErrorCode::IncompatibleContent) {
+                    sawLayout = true;
+                }
+            }
+            NOVA_CHECK(context, sawLayout);
+            const Result<String> json = FormatSchemaDiffJson(dStrict.Value(), allocator.Context());
+            NOVA_CHECK(context, json.IsOk() && HasSubstr(json.Value().View(), "\"TypeLayoutChanged\""));
+            const Result<MigrationDescriptor> desc = BuildMigrationDescriptor(
+                    baseDb, sameVerDrift, 9601, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, desc.IsErr() && desc.Code() == ErrorCode::IncompatibleContent);
+        }
+
+        // 1b. Non-multiple size % alignment (72 % 16 != 0) is ALWAYS Breaking (InvalidAlignment) even under AllowMajorBreaking.
+        {
+            ClassDB misalignedCand(allocator.Context());
+            NOVA_CHECK(context, buildLayoutType(misalignedCand, 2, SchemaSemVer{2, 0, 0}, 72, 16, true, false));
+            const Result<SchemaDiffReport> dMis =
+                    CompareSchemas(baseDb, misalignedCand, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, dMis.IsOk() && !dMis.Value().isCompatible);
+            const Result<MigrationDescriptor> descMis = BuildMigrationDescriptor(
+                    baseDb, misalignedCand, 9601, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, descMis.IsErr() && descMis.Code() == ErrorCode::InvalidAlignment);
+        }
+
+        // 2. Bumped-version alignment drift (8->16) / size shrink (64->48) / reloc loss (true->false):
+        //    Breaking under StrictBackward, CompatibleWithMigration under AllowMajorBreaking + major bump.
+        const struct {
+            uint32_t size;
+            uint32_t align;
+            bool reloc;
+        } majorCases[] = {
+            {64, 16, true},
+            {48, 8, true},
+            {64, 8, false},
+        };
+        for (const auto& mc : majorCases) {
+            ClassDB majorCand(allocator.Context());
+            NOVA_CHECK(context,
+                       buildLayoutType(majorCand, 2, SchemaSemVer{2, 0, 0}, mc.size, mc.align, mc.reloc, false));
+            const Result<SchemaDiffReport> dStrict =
+                    CompareSchemas(baseDb, majorCand, CompatibilityPolicy::StrictBackward, allocator.Context());
+            NOVA_CHECK(context, dStrict.IsOk() && !dStrict.Value().isCompatible && dStrict.Value().breakingCount >= 1);
+            const Result<SchemaDiffReport> dMajor =
+                    CompareSchemas(baseDb, majorCand, CompatibilityPolicy::AllowMajorBreaking, allocator.Context());
+            NOVA_CHECK(context, dMajor.IsOk() && dMajor.Value().isCompatible && dMajor.Value().requiresMigration);
+            bool sawMigLayout = false;
+            for (size_t i = 0; dMajor.IsOk() && i < dMajor.Value().entries.Size(); ++i) {
+                const SchemaDiffEntry& e = *dMajor.Value().entries.TryGet(i);
+                if (e.kind == SchemaChangeKind::TypeLayoutChanged &&
+                    e.severity == SchemaChangeSeverity::CompatibleWithMigration) {
+                    sawMigLayout = true;
+                }
+            }
+            NOVA_CHECK(context, sawMigLayout);
+        }
+
+        // 3. Bumped-version additive size growth (64->80, same align=8, reloc=true) stays compatible with 0 TypeLayoutChanged.
+        {
+            ClassDB additive(allocator.Context());
+            NOVA_CHECK(context, buildLayoutType(additive, 2, SchemaSemVer{1, 1, 0}, 80, 8, true, true));
+            const Result<SchemaDiffReport> dAdd =
+                    CompareSchemas(baseDb, additive, CompatibilityPolicy::StrictAliasRequired, allocator.Context());
+            NOVA_CHECK(context, dAdd.IsOk() && dAdd.Value().isCompatible && dAdd.Value().breakingCount == 0);
+            bool sawLayout = false;
+            for (size_t i = 0; dAdd.IsOk() && i < dAdd.Value().entries.Size(); ++i) {
+                if (dAdd.Value().entries.TryGet(i)->kind == SchemaChangeKind::TypeLayoutChanged) {
+                    sawLayout = true;
+                }
+            }
+            NOVA_CHECK(context, !sawLayout);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunSchemaEvolutionTests(TestContext& context) {
@@ -1350,6 +1468,8 @@ void RunSchemaEvolutionTests(TestContext& context) {
             C19Evol08VersionDowngradeAndScalarNarrowing);
     RunCase(context, "C19-EVOL-09 truncated and corrupt JSON schema import",
             C19Evol09TruncatedAndCorruptJsonSchemaImport);
+    RunCase(context, "C19-EVOL-10 type layout compatibility across evolution policies",
+            C19Evol10TypeLayoutCompatibilityGuards);
 }
 
 } // namespace nova::test

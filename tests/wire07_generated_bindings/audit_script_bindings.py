@@ -782,7 +782,20 @@ _METHOD_META: dict[str, tuple[str, list[str], str]] = {
     # Group 8: Wave 10 Spatial Queries & Camera2D Feel (Non-virtual)
     "QueryEntitiesInRect": ("Group 8: Spatial/Camera2D", ["world_query_count_in_rect"], "BOUND"),
     "QueryEntitiesInRadius": ("Group 8: Spatial/Camera2D", ["world_query_count_in_radius"], "BOUND"),
-    "FindNearestEntity": ("Group 8: Spatial/Camera2D", ["world_find_nearest_entity"], "BOUND"),
+    "FindNearestEntity": (
+        "Group 8: Spatial/Camera2D",
+        [
+            "world_find_nearest_entity",
+            "world_find_nearest_entity_uuid",
+            "world_nearest_entity_hit",
+            "world_nearest_entity_uuid_hi",
+            "world_nearest_entity_uuid_lo",
+            "world_nearest_entity_world_key",
+            "world_nearest_entity_index",
+            "world_nearest_entity_dist_sq",
+        ],
+        "BOUND",
+    ),
     "AddCameraTrauma": ("Group 8: Spatial/Camera2D", ["camera_add_trauma"], "BOUND"),
     "ConfigureCameraShake": ("Group 8: Spatial/Camera2D", [], "MISSING"),
     "ConfigureCameraFollowDeadzone": ("Group 8: Spatial/Camera2D", [], "MISSING"),
@@ -829,6 +842,9 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     gen_rel = "tools/binding_generator/generate.py"
     exp_rel = "tools/binding_generator/export_schema.py"
     pops_rel = "tools/binding_generator/presentation_ops.py"
+    schema_exp_rel = "engine/reflection/registry/schema_export.cpp"
+    schema_evol_rel = "engine/reflection/registry/schema_evolution.cpp"
+    kernel_rel = "engine/kernel/core/kernel.cpp"
 
     api_txt = _read_text(repo_root, api_rel)
     bridge_txt = _read_text(repo_root, bridge_rel)
@@ -843,6 +859,9 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     gen_txt = _read_text(repo_root, gen_rel)
     exp_txt = _read_text(repo_root, exp_rel)
     pops_txt = _read_text(repo_root, pops_rel)
+    schema_exp_txt = _read_text(repo_root, schema_exp_rel)
+    schema_evol_txt = _read_text(repo_root, schema_evol_rel)
+    kernel_txt = _read_text(repo_root, kernel_rel)
 
     interp_fns, interp_consts, interp_dup_fns, interp_dup_consts = _parse_interp_bridge_with_dups(bridge_txt)
     nano_fns, nano_consts, nano_dup_fns, nano_dup_consts = _parse_nano_module_with_dups(nano_das_txt)
@@ -1081,6 +1100,19 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     # W03 + O01: EntityUUID 128 -> 64 truncation & Optional<ScriptNearestEntityMatch> collapse
     near_interp = interp_fns.get("world_find_nearest_entity", {})
     near_nano = nano_fns.get("world_find_nearest_entity", {})
+    full_nearest_specs = (
+        ("world_find_nearest_entity_uuid", "bool"),
+        ("world_nearest_entity_hit", "bool"),
+        ("world_nearest_entity_uuid_hi", "uint64"),
+        ("world_nearest_entity_uuid_lo", "uint64"),
+        ("world_nearest_entity_world_key", "uint64"),
+        ("world_nearest_entity_index", "int"),
+        ("world_nearest_entity_dist_sq", "float"),
+    )
+    has_full_128bit_nearest = all(
+        interp_fns.get(fn, {}).get("returnDas") == ret and nano_fns.get(fn, {}).get("returnDas") == ret
+        for fn, ret in full_nearest_specs
+    )
     if near_interp.get("returnDas") == "uint64" or near_nano.get("returnDas") == "uint64":
         locs = []
         ln = _find_line(api_txt, r"FindNearestEntity\s*\(")
@@ -1090,28 +1122,52 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
             locs.append(f"{bridge_rel}:{near_interp['line']}")
         if near_nano.get("line"):
             locs.append(f"{nano_das_rel}:{near_nano['line']}")
-        add_finding(
-            "W",
-            "WIDTH_TRUNCATION",
-            "P0",
-            "CORE-05",
-            "world_find_nearest_entity",
-            "128-bit EntityUUID (uuidHigh: uint64, uuidLow: uint64) + worldKey: uint64 + explicit hit: bool",
-            "single uint64 (uuid.low only; high 64 bits dropped)",
-            locs,
-            "128->64 truncation collides entities (1, 7) and (2, 7) on low=7, causing scripts to mutate the wrong target.",
-        )
-        add_finding(
-            "O",
-            "OPTIONAL_AMBIGUITY",
-            "P0",
-            "CORE-05",
-            "world_find_nearest_entity",
-            "Result<Optional<ScriptNearestEntityMatch>> (3-way distinct: hit / miss / error)",
-            "uint64 sentinel 0ul conflates valid hit EntityUUID(1, 0), normal miss, and error latch",
-            locs,
-            "Optional<T> absence collapses into valid entity UUID low-word 0 ((high=1, low=0) satisfies IsValid()).",
-        )
+        if has_full_128bit_nearest:
+            add_finding(
+                "W",
+                "WIDTH_TRUNCATION",
+                "P2",
+                "CORE-05/CORE-27",
+                "world_find_nearest_entity (legacy wrapper)",
+                "128-bit EntityUUID (provided by world_find_nearest_entity_uuid + world_nearest_entity_*)",
+                "legacy wrapper still returns uint64 uuid.low only (high 64 bits dropped for backwards compat)",
+                locs,
+                "CORE-05 closed P0 via world_find_nearest_entity_uuid + world_nearest_entity_uuid_hi/lo/hit/world_key; legacy world_find_nearest_entity remains 64-bit low-word only.",
+            )
+            add_finding(
+                "O",
+                "OPTIONAL_AMBIGUITY",
+                "P2",
+                "CORE-05/CORE-27",
+                "world_find_nearest_entity (legacy wrapper)",
+                "Explicit hit/miss/error separation (provided by world_find_nearest_entity_uuid / world_nearest_entity_hit)",
+                "legacy wrapper returns 0ul sentinel for EntityUUID(1, 0), miss, and error latch",
+                locs,
+                "CORE-05 closed P0 via explicit bool hit in world_find_nearest_entity_uuid; legacy world_find_nearest_entity keeps 0ul sentinel for backwards compat.",
+            )
+        else:
+            add_finding(
+                "W",
+                "WIDTH_TRUNCATION",
+                "P0",
+                "CORE-05",
+                "world_find_nearest_entity",
+                "128-bit EntityUUID (uuidHigh: uint64, uuidLow: uint64) + worldKey: uint64 + explicit hit: bool",
+                "single uint64 (uuid.low only; high 64 bits dropped)",
+                locs,
+                "128->64 truncation collides entities (1, 7) and (2, 7) on low=7, causing scripts to mutate the wrong target.",
+            )
+            add_finding(
+                "O",
+                "OPTIONAL_AMBIGUITY",
+                "P0",
+                "CORE-05",
+                "world_find_nearest_entity",
+                "Result<Optional<ScriptNearestEntityMatch>> (3-way distinct: hit / miss / error)",
+                "uint64 sentinel 0ul conflates valid hit EntityUUID(1, 0), normal miss, and error latch",
+                locs,
+                "Optional<T> absence collapses into valid entity UUID low-word 0 ((high=1, low=0) satisfies IsValid()).",
+            )
 
     # W04: ScriptStepInfo::fixedDt double (f64) -> float (f32) truncation
     fixed_dt_f64 = bool(re.search(r"double\s+fixedDt\s*=", api_txt))
@@ -1367,7 +1423,7 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
     chk_compat_m = re.search(r"def\s+check_schema_compatibility\b(.*?)(?=\ndef\s|\Z)", exp_txt, re.S)
     if chk_compat_m:
         body = chk_compat_m.group(1)
-        if '"size"' not in body and '"alignment"' not in body:
+        if '"size"' not in body or '"alignment"' not in body or '"triviallyRelocatable"' not in body:
             add_finding(
                 "L",
                 "LAYOUT_MISMATCH",
@@ -1378,6 +1434,59 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
                 "Does not inspect cur_type['size'], cur_type['alignment'], or cur_type['triviallyRelocatable']",
                 [f"{exp_rel}:{_line_of_offset(exp_txt, chk_compat_m.start())}"],
                 "A baseline->candidate layout mutation (e.g. size 64->72, align 8->16) passes export_schema.py compatibility gate silently unless caught by binding_gate.py / ClassDB audit.",
+            )
+
+    # L03: Reflection C++ registry & schema_evolution layout compatibility guards
+    if schema_exp_txt:
+        chk_db_m = re.search(
+            r"ClassDB::CheckCompatibilityDetailed\b(.*?)(?=\nResult<void>\s+ClassDB::CheckCompatibilityWith|\Z)",
+            schema_exp_txt,
+            re.S,
+        )
+        if chk_db_m and (
+            "TypeLayoutIncompatible" not in chk_db_m.group(1)
+            or "curType->size % curType->alignment" not in chk_db_m.group(1)
+        ):
+            add_finding(
+                "L",
+                "LAYOUT_MISMATCH",
+                "P1",
+                "CORE-27",
+                "ClassDB::CheckCompatibilityDetailed (type layout)",
+                "Rejects incompatible type layout (size / alignment / size%alignment / isTriviallyRelocatable) changes",
+                "CheckCompatibilityDetailed omits TypeLayoutIncompatible or size%alignment layout checks",
+                [f"{schema_exp_rel}:{_line_of_offset(schema_exp_txt, chk_db_m.start())}"],
+                "ClassDB compatibility gate misses concrete struct layout drift or non-multiple size%alignment.",
+            )
+        if "ClassDB::CheckLayoutCompatibilityWith" not in schema_exp_txt:
+            add_finding(
+                "L",
+                "LAYOUT_MISMATCH",
+                "P1",
+                "CORE-27",
+                "ClassDB::CheckLayoutCompatibilityWith",
+                "Provides strict ABI layout compatibility gate across baseline types",
+                "CheckLayoutCompatibilityWith is missing from engine/reflection/registry/schema_export.cpp",
+                [schema_exp_rel],
+                "ClassDB lacks a dedicated strict ABI layout gate matching binding_gate.py / export_schema.py.",
+            )
+    if schema_evol_txt:
+        cmp_single_m = re.search(
+            r"bool\s+CompareSingleType\b(.*?)(?=\nvoid\s+AppendQuotedJson|\Z)",
+            schema_evol_txt,
+            re.S,
+        )
+        if cmp_single_m and "TypeLayoutChanged" not in cmp_single_m.group(1):
+            add_finding(
+                "L",
+                "LAYOUT_MISMATCH",
+                "P1",
+                "CORE-27",
+                "CompareSchemas / CompareSingleType (type layout)",
+                "Reports SchemaChangeKind::TypeLayoutChanged on incompatible layout drift",
+                "CompareSingleType does not inspect TypeInfo size, alignment, or isTriviallyRelocatable",
+                [f"{schema_evol_rel}:{_line_of_offset(schema_evol_txt, cmp_single_m.start())}"],
+                "Schema evolution diff misses concrete type layout drift across schema versions.",
             )
 
     # G01: generate.py lacks NOVA_ERR_* error enum, EntityUUID(128-bit), Optional<T>, and distinct scalar C widths
@@ -1472,14 +1581,26 @@ def audit_repository(repo_root: Path) -> dict[str, Any]:
                 defect_routed = "CORE-06"
                 defect_note = "Count-only with hardcoded filter; drops outRefs, truncated flag, and ScriptSpatialQueryFilter; NanoAOT omits active/layerMask."
             elif name == "FindNearestEntity":
-                defect_routed = "CORE-05"
-                defect_note = "128->64 EntityUUID truncation & Optional collapse to 0ul; drops filter/worldKey/distSq."
+                if has_full_128bit_nearest:
+                    if wq_nano and "layerMask" not in nano_das_txt:
+                        defect_routed = "CORE-06"
+                        defect_note = "CORE-05 128-bit world_find_nearest_entity_uuid + world_nearest_entity_* bound 1:1 (legacy wrapper retained); NanoAOT spatial filter omits active/layerMask (CORE-06)."
+                    else:
+                        defect_routed = "—"
+                        defect_note = "Full 128-bit EntityUUID + explicit hit bound 1:1 across Interpreter and NanoAOT."
+                else:
+                    defect_routed = "CORE-05"
+                    defect_note = "128->64 EntityUUID truncation & Optional collapse to 0ul; drops filter/worldKey/distSq."
             elif name in ("AddCameraTrauma", "ResetCameraShake", "SetCameraWorldBounds"):
                 defect_routed = "CORE-27"
                 defect_note = "Omits optional seed (AddCameraTrauma/ResetCameraShake) or enabled=false (SetCameraWorldBounds)."
             elif name in ("TriggerHitstop", "SetTimeScale"):
-                defect_routed = "CORE-07"
-                defect_note = "Bound 1:1, but PostUpdate rollback leaks kernel timeScale/hitstop (CORE-07)."
+                if kernel_txt and "prevTimeScale" in kernel_txt and "m_timeScale = prevTimeScale" in kernel_txt:
+                    defect_routed = "—"
+                    defect_note = "Bound 1:1 across Interpreter and NanoAOT; Kernel TimeScale/Hitstop PostUpdate rollback verified (CORE-07)."
+                else:
+                    defect_routed = "CORE-07"
+                    defect_note = "Bound 1:1, but PostUpdate rollback leaks kernel timeScale/hitstop (CORE-07)."
             elif name == "TriggerHapticsPulse":
                 defect_routed = "CORE-09"
                 defect_note = "Bound 1:1, but commit increments unread counter instead of forwarding to PAL haptics (CORE-09)."
@@ -1751,8 +1872,26 @@ def _write_clean_synthetic_repo(root: Path) -> None:
         ),
         "tools/binding_generator/export_schema.py": (
             'def check_schema_compatibility(b, c):\n'
-            '    if c["size"] != b["size"] or c["alignment"] != b["alignment"]: return ["layout"]\n'
+            '    if c["size"] != b["size"] or c["alignment"] != b["alignment"] or c["triviallyRelocatable"] != b["triviallyRelocatable"]: return ["layout"]\n'
             '    return []\n'
+        ),
+        "engine/reflection/registry/schema_export.cpp": (
+            "Result<void> ClassDB::CheckCompatibilityDetailed(const ClassDB& b, CompatibilityIssue& o) const noexcept {\n"
+            "  if ((curType->size % curType->alignment) != 0) return fail(CompatibilityIssue::Kind::TypeLayoutIncompatible);\n"
+            "  return Result<void>::Success();\n"
+            "}\n"
+            "Result<void> ClassDB::CheckCompatibilityWith(const ClassDB& b) const noexcept { return Result<void>::Success(); }\n"
+            "Result<void> ClassDB::CheckLayoutCompatibilityWith(const ClassDB& b, CompatibilityIssue& o) const noexcept { return Result<void>::Success(); }\n"
+        ),
+        "engine/reflection/registry/schema_evolution.cpp": (
+            "bool CompareSingleType() {\n"
+            "  return SchemaChangeKind::TypeLayoutChanged != SchemaChangeKind::None;\n"
+            "}\n"
+            "void AppendQuotedJson() {}\n"
+        ),
+        "engine/kernel/core/kernel.cpp": (
+            "const KernelTimeScaleController prevTimeScale = m_timeScale;\n"
+            "m_timeScale = prevTimeScale;\n"
         ),
     }
     for rel, content in files.items():
@@ -1891,11 +2030,26 @@ def run_self_test() -> int:
         bool_errs = check_layout_compatibility(base_schema, bool_size_cand)
         expect(len(bool_errs) == 1 and "invalid layout metadata" in bool_errs[0], f"bool size not rejected: {bool_errs}")
 
+        # Negative 8: Reflection C++ layout guard regression detected fail-closed
+        refl_dir = base / "refl_layout_miss"
+        _write_clean_synthetic_repo(refl_dir)
+        p_se = refl_dir / "engine/reflection/registry/schema_export.cpp"
+        p_se.write_text(
+            p_se.read_text(encoding="utf-8").replace("TypeLayoutIncompatible", "None"),
+            encoding="utf-8",
+        )
+        res_refl = audit_repository(refl_dir)
+        refl_layout_syms = {f["symbol"] for f in res_refl["findings"] if f["category"] == "LAYOUT_MISMATCH"}
+        expect(
+            any("CheckCompatibilityDetailed" in s for s in refl_layout_syms),
+            f"failed to pinpoint missing C++ ClassDB layout guard: {refl_layout_syms}",
+        )
+
     if failures:
         for msg in sorted(failures):
             print(f"FAIL: {msg}", file=sys.stderr)
         return 1
-    print("PASS audit_script_bindings --self-test (positive=1 negative_layout=3 negative_trunc=3 negative_missing=1 negative_err=2 negative_strict_json=6 negative_path=2)")
+    print("PASS audit_script_bindings --self-test (positive=1 negative_layout=4 negative_trunc=3 negative_missing=1 negative_err=2 negative_strict_json=6 negative_path=2)")
     return 0
 
 

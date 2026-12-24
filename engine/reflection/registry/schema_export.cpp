@@ -1,4 +1,5 @@
 #include "registry/class_db.hpp"
+#include "registry/schema_evolution.hpp"
 
 #include <limits.h>
 #include <math.h>
@@ -928,6 +929,44 @@ Result<void> ClassDB::CheckCompatibilityDetailed(const ClassDB& baseline,
                         baseType->name.View(), curType->name.View(), "type name changed for existing GUID");
         }
 
+        // Concrete layout stability check (size, alignment, isTriviallyRelocatable).
+        // Schema-only types with size==0 / alignment==0 are not falsely flagged.
+        if (curType->size != 0 && curType->alignment != 0 && (curType->size % curType->alignment) != 0) {
+            return fail(CompatibilityIssue::Kind::TypeLayoutIncompatible, ErrorCode::InvalidAlignment,
+                        baseType->typeGuid, 0, curType->size, baseType->name.View(), StringView(),
+                        "type size is not a multiple of alignment");
+        }
+        const bool bothHaveSize = (baseType->size != 0 && curType->size != 0);
+        const bool bothHaveAlign = (baseType->alignment != 0 && curType->alignment != 0);
+        const bool versionUnchanged =
+                (curType->schemaVersion == baseType->schemaVersion &&
+                 curType->semanticVersion == baseType->semanticVersion);
+        if (bothHaveAlign && curType->alignment != baseType->alignment) {
+            return fail(CompatibilityIssue::Kind::TypeLayoutIncompatible, ErrorCode::IncompatibleContent,
+                        baseType->typeGuid, 0, curType->alignment, baseType->name.View(), StringView(),
+                        "type layout alignment changed for existing GUID");
+        }
+        if (bothHaveSize && curType->size < baseType->size) {
+            return fail(CompatibilityIssue::Kind::TypeLayoutIncompatible, ErrorCode::IncompatibleContent,
+                        baseType->typeGuid, 0, curType->size, baseType->name.View(), StringView(),
+                        "type layout size shrunk for existing GUID");
+        }
+        if (bothHaveSize && versionUnchanged && curType->size != baseType->size) {
+            return fail(CompatibilityIssue::Kind::TypeLayoutIncompatible, ErrorCode::IncompatibleContent,
+                        baseType->typeGuid, 0, curType->size, baseType->name.View(), StringView(),
+                        "type layout size changed without schema version bump");
+        }
+        if (bothHaveSize && baseType->isTriviallyRelocatable && !curType->isTriviallyRelocatable) {
+            return fail(CompatibilityIssue::Kind::TypeLayoutIncompatible, ErrorCode::IncompatibleContent,
+                        baseType->typeGuid, 0, 0, baseType->name.View(), StringView(),
+                        "type lost trivial relocatability for existing GUID");
+        }
+        if (bothHaveSize && versionUnchanged && curType->isTriviallyRelocatable != baseType->isTriviallyRelocatable) {
+            return fail(CompatibilityIssue::Kind::TypeLayoutIncompatible, ErrorCode::IncompatibleContent,
+                        baseType->typeGuid, 0, 0, baseType->name.View(), StringView(),
+                        "type trivial relocatability changed without schema version bump");
+        }
+
         // Properties: matched by stableFieldId in ascending stableFieldId order.
         uint64_t prevFieldId = 0;
         for (size_t pStep = 0; pStep < baseType->properties.Size(); ++pStep) {
@@ -951,10 +990,14 @@ Result<void> ClassDB::CheckCompatibilityDetailed(const ClassDB& baseline,
                             baseType->name.View(), baseProp->name.View(), "baseline property stableFieldId removed");
             }
             if (curProp->variantType != baseProp->variantType || curProp->exactTypeGuid != baseProp->exactTypeGuid) {
-                return fail(CompatibilityIssue::Kind::PropertyTypeChanged, ErrorCode::IncompatibleContent,
-                            baseType->typeGuid, baseProp->stableFieldId, static_cast<uint32_t>(pStep),
-                            baseType->name.View(), baseProp->name.View(),
-                            "property type changed for existing stableFieldId");
+                const bool narrowed = IsNarrowingPropertyTypeChange(baseProp->variantType, baseProp->exactTypeGuid,
+                                                                    curProp->variantType, curProp->exactTypeGuid);
+                return fail(narrowed ? CompatibilityIssue::Kind::PropertyTypeNarrowed
+                                     : CompatibilityIssue::Kind::PropertyTypeChanged,
+                            ErrorCode::IncompatibleContent, baseType->typeGuid, baseProp->stableFieldId,
+                            static_cast<uint32_t>(pStep), baseType->name.View(), baseProp->name.View(),
+                            narrowed ? "property type narrowed for existing stableFieldId"
+                                     : "property type changed for existing stableFieldId");
             }
             if (HasFlag(baseProp->flags, PropertyFlags::Save) && !HasFlag(curProp->flags, PropertyFlags::Save)) {
                 return fail(CompatibilityIssue::Kind::PropertySaveFlagLost, ErrorCode::IncompatibleContent,
@@ -1152,6 +1195,59 @@ Result<void> ClassDB::CheckCompatibilityWith(const ClassDB& baseline) const noex
     return CheckCompatibilityDetailed(baseline, firstIssue);
 }
 
+Result<void> ClassDB::CheckLayoutCompatibilityWith(const ClassDB& baseline,
+                                                   CompatibilityIssue& outFirstIssue) const noexcept {
+    outFirstIssue = CompatibilityIssue{};
+
+    auto fail = [&](ErrorCode code, TypeGUID ownerGuid, uint32_t detailPosition, StringView ownerName,
+                    const char* reason) noexcept -> Result<void> {
+        outFirstIssue.kind = CompatibilityIssue::Kind::TypeLayoutIncompatible;
+        outFirstIssue.code = code;
+        outFirstIssue.ownerGuid = ownerGuid;
+        outFirstIssue.stableFieldId = 0;
+        outFirstIssue.detailPosition = detailPosition;
+        outFirstIssue.ownerName = ownerName;
+        outFirstIssue.memberName = StringView();
+        outFirstIssue.reason = StringView(reason);
+        return Result<void>::Failure(
+                Error{code, StringView("Reflection.ClassDB"), StringView(reason), detailPosition});
+    };
+
+    uint64_t prevTypeGuid = 0;
+    for (size_t tStep = 0; tStep < baseline.TypeCount(); ++tStep) {
+        const TypeInfo* baseType = nullptr;
+        for (size_t i = 0; i < baseline.TypeCount(); ++i) {
+            const TypeInfo* cand = baseline.TypeAt(i);
+            if (cand->typeGuid > prevTypeGuid && (baseType == nullptr || cand->typeGuid < baseType->typeGuid)) {
+                baseType = cand;
+            }
+        }
+        if (baseType == nullptr) {
+            break;
+        }
+        prevTypeGuid = baseType->typeGuid;
+
+        const TypeInfo* curType = FindByGuid(baseType->typeGuid);
+        if (curType == nullptr) {
+            continue;
+        }
+        if (curType->alignment != 0 && !IsPowerOfTwo(curType->alignment)) {
+            return fail(ErrorCode::InvalidAlignment, baseType->typeGuid, curType->alignment, baseType->name.View(),
+                        "candidate type alignment is not a power of two");
+        }
+        if (curType->size != 0 && curType->alignment != 0 && (curType->size % curType->alignment) != 0) {
+            return fail(ErrorCode::InvalidAlignment, baseType->typeGuid, curType->size, baseType->name.View(),
+                        "candidate type size is not a multiple of alignment");
+        }
+        if (curType->size != baseType->size || curType->alignment != baseType->alignment ||
+            curType->isTriviallyRelocatable != baseType->isTriviallyRelocatable) {
+            return fail(ErrorCode::IncompatibleContent, baseType->typeGuid, curType->size, baseType->name.View(),
+                        "type ABI layout (size/alignment/triviallyRelocatable) diverged from baseline");
+        }
+    }
+    return Result<void>::Success();
+}
+
 namespace {
 
 constexpr uint32_t kMaxJsonDepth = 32;
@@ -1311,6 +1407,30 @@ struct JsonCursor {
                                 return Fail(ErrorCode::InvalidEncoding, "invalid hex digit in \\u escape");
                             }
                             cp = (cp << 4) | static_cast<uint32_t>(d);
+                        }
+                        if (cp == 0u) {
+                            return Fail(ErrorCode::InvalidEncoding, "embedded NUL \\u0000 escape rejected");
+                        }
+                        if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            return Fail(ErrorCode::InvalidEncoding, "unpaired low UTF-16 surrogate in JSON string");
+                        }
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos + 6 > size || data[pos] != '\\' || data[pos + 1] != 'u') {
+                                return Fail(ErrorCode::InvalidEncoding, "unpaired high UTF-16 surrogate in JSON string");
+                            }
+                            pos += 2;
+                            uint32_t low = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                const int d = HexDigit(data[pos++]);
+                                if (d < 0) {
+                                    return Fail(ErrorCode::InvalidEncoding, "invalid hex digit in low surrogate");
+                                }
+                                low = (low << 4) | static_cast<uint32_t>(d);
+                            }
+                            if (low < 0xDC00u || low > 0xDFFFu) {
+                                return Fail(ErrorCode::InvalidEncoding, "invalid low UTF-16 surrogate in JSON string");
+                            }
+                            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
                         }
                         if (!AppendUtf8(out, cp)) {
                             return Fail(ErrorCode::OutOfMemory, "string escape allocation failed");

@@ -381,6 +381,51 @@ constexpr const char* kSource = "Reflection.SchemaEvolution";
         }
     }
 
+    // Concrete type layout compatibility (size, alignment, isTriviallyRelocatable).
+    if (curType.size != 0 && curType.alignment != 0 && (curType.size % curType.alignment) != 0) {
+        if (!PushDiffEntry(report, allocator, SchemaChangeKind::TypeLayoutChanged, SchemaChangeSeverity::Breaking,
+                           ErrorCode::InvalidAlignment, baseType.typeGuid, 0, baseType.schemaVersion,
+                           curType.schemaVersion, VariantType::Nil, VariantType::Nil, PropertyFlags::None,
+                           PropertyFlags::None, baseType.name.View(), StringView(), StringView(),
+                           "candidate type size is not a multiple of alignment")) {
+            return false;
+        }
+    }
+    const bool bothHaveSize = (baseType.size != 0 && curType.size != 0);
+    const bool bothHaveAlign = (baseType.alignment != 0 && curType.alignment != 0);
+    const bool versionUnchanged =
+            (curType.schemaVersion == baseType.schemaVersion && curType.semanticVersion == baseType.semanticVersion);
+    const char* layoutReason = nullptr;
+    bool layoutAlwaysBreaking = false;
+    if (bothHaveAlign && curType.alignment != baseType.alignment) {
+        layoutReason = "type layout alignment changed for existing GUID";
+        layoutAlwaysBreaking = versionUnchanged;
+    } else if (bothHaveSize && curType.size < baseType.size) {
+        layoutReason = "type layout size shrunk for existing GUID";
+        layoutAlwaysBreaking = versionUnchanged;
+    } else if (bothHaveSize && versionUnchanged && curType.size != baseType.size) {
+        layoutReason = "type layout size changed without schema version bump";
+        layoutAlwaysBreaking = true;
+    } else if (bothHaveSize && baseType.isTriviallyRelocatable && !curType.isTriviallyRelocatable) {
+        layoutReason = "type lost trivial relocatability for existing GUID";
+        layoutAlwaysBreaking = versionUnchanged;
+    } else if (bothHaveSize && versionUnchanged && curType.isTriviallyRelocatable != baseType.isTriviallyRelocatable) {
+        layoutReason = "type trivial relocatability changed without schema version bump";
+        layoutAlwaysBreaking = true;
+    }
+    if (layoutReason != nullptr) {
+        const bool permitWithMigration = !layoutAlwaysBreaking && allowMajorBreak;
+        const SchemaChangeSeverity sev =
+                permitWithMigration ? SchemaChangeSeverity::CompatibleWithMigration : SchemaChangeSeverity::Breaking;
+        const ErrorCode code = permitWithMigration ? ErrorCode::Ok : ErrorCode::IncompatibleContent;
+        if (!PushDiffEntry(report, allocator, SchemaChangeKind::TypeLayoutChanged, sev, code, baseType.typeGuid, 0,
+                           baseType.schemaVersion, curType.schemaVersion, VariantType::Nil, VariantType::Nil,
+                           PropertyFlags::None, PropertyFlags::None, baseType.name.View(), StringView(), StringView(),
+                           layoutReason)) {
+            return false;
+        }
+    }
+
     // Baseline properties in ascending stableFieldId order.
     uint64_t prevFieldId = 0;
     for (size_t pStep = 0; pStep < baseType.properties.Size(); ++pStep) {
