@@ -106,17 +106,19 @@ Result<void> ScriptStepStaging::Stage(const ScriptStagedVfxInput& input,
 // ============================================================================
 
 uint64_t ZeroDeltaTransferBatch::ComputeTrajectoryDigest() const noexcept {
+    const size_t clampedSteps = stepCount <= kMaxSteps ? stepCount : kMaxSteps;
+    const size_t clampedRecords = recordCount <= kMaxRecords ? recordCount : kMaxRecords;
     uint64_t h = kFnvOffsetBasis64;
-    h = HashU64(h, static_cast<uint64_t>(stepCount));
-    for (size_t i = 0u; i < stepCount; ++i) {
+    h = HashU64(h, static_cast<uint64_t>(clampedSteps));
+    for (size_t i = 0u; i < clampedSteps; ++i) {
         h = HashU64(h, steps[i].session);
         h = HashU64(h, steps[i].worldKey);
         h = HashU64(h, steps[i].tick);
         h = HashU64(h, static_cast<uint64_t>(steps[i].recordCount));
         h = HashU64(h, steps[i].stepDigest);
     }
-    h = HashU64(h, static_cast<uint64_t>(recordCount));
-    for (size_t i = 0u; i < recordCount; ++i) {
+    h = HashU64(h, static_cast<uint64_t>(clampedRecords));
+    for (size_t i = 0u; i < clampedRecords; ++i) {
         h = HashU64(h, records[i].key.Digest());
         h = HashU64(h, records[i].assetGuid);
         h = HashU64(h, records[i].requestId);

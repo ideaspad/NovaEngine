@@ -507,8 +507,26 @@ Result<void> DeviceAdvanceLedger::RecordAccepted(const DeviceAdvanceKey& key, ui
 }
 
 Result<void> DeviceAdvanceLedger::RecordPresentFailed(const DeviceAdvanceKey& key) noexcept {
+    if (!key.IsValid()) {
+        return MakeTimeError(ErrorCode::InvalidArgument, "invalid DeviceAdvanceKey");
+    }
+    const GroupState* existingGs = FindGroup(key.group);
+    if (existingGs != nullptr) {
+        if (existingGs->isolated) {
+            return MakeTimeError(ErrorCode::DeviceLost, "group is isolated; rebuild required");
+        }
+        if (existingGs->activeDeviceEpoch > 0u && key.deviceEpoch < existingGs->activeDeviceEpoch) {
+            return MakeTimeError(ErrorCode::VersionMismatch, "stale deviceEpoch");
+        }
+    }
     Entry* existing = FindEntry(key);
-    if (existing == nullptr || existing->status != DeviceAdvanceStatus::Accepted) {
+    if (existing == nullptr) {
+        return MakeTimeError(ErrorCode::InvalidState, "present failure requires accepted submission");
+    }
+    if (existing->status == DeviceAdvanceStatus::InvalidatedByLoss) {
+        return MakeTimeError(ErrorCode::DeviceLost, "advance key invalidated by device loss");
+    }
+    if (existing->status != DeviceAdvanceStatus::Accepted) {
         return MakeTimeError(ErrorCode::InvalidState, "present failure requires accepted submission");
     }
     // Keep status == Accepted so redraw reuses output without re-dispatching.

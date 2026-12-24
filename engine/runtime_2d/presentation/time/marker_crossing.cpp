@@ -295,6 +295,9 @@ Result<void> EvaluateMarkerCrossings(const MarkerEvalRequest& req, Span<MarkerCr
     outCount = 0u;
     outRequiredCount = 0u;
 
+    if (!IsValidLoopMode(req.loopMode)) {
+        return MakeTimeError(ErrorCode::InvalidArgument, "invalid loop mode");
+    }
     if (req.durationUnits < 0) {
         return MakeTimeError(ErrorCode::InvalidArgument, "negative duration");
     }
