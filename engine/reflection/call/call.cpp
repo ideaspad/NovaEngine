@@ -94,16 +94,81 @@ constexpr RawLayoutEntry kVariantRawLayouts[kVariantTypeCount] = {
 }
 
 [[nodiscard]] const MethodInfo* FindMethodById(const TypeInfo* type, MethodID methodId) noexcept {
-    if (type == nullptr) {
+    if (type == nullptr || methodId == kInvalidMethodId) {
         return nullptr;
     }
     for (size_t i = 0; i < type->methods.Size(); ++i) {
         const MethodInfo* method = type->methods.TryGet(i);
-        if (method->id == methodId) {
+        if (method != nullptr && method->id == methodId) {
             return method;
         }
     }
     return nullptr;
+}
+
+[[nodiscard]] Result<void> ValidateMethodReturnType(VariantType returnType) noexcept {
+    if (!IsSupportedVariantType(returnType)) {
+        const ErrorCode code =
+                IsKnownVariantType(returnType) ? ErrorCode::UnsupportedPlatform : ErrorCode::InvalidState;
+        return Result<void>::Failure(MakeError(code, "method has unsupported or invalid return type"));
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> ValidateMethodParameterType(const ParameterInfo& parameter, size_t index) noexcept {
+    if (parameter.variantType == VariantType::Nil || !IsSupportedVariantType(parameter.variantType)) {
+        const ErrorCode code = (parameter.variantType == VariantType::Array ||
+                                parameter.variantType == VariantType::Dictionary)
+                                       ? ErrorCode::UnsupportedPlatform
+                                       : ErrorCode::InvalidState;
+        return Result<void>::Failure(
+                MakeError(code, "method has invalid parameter type", static_cast<uint32_t>(index)));
+    }
+    if (parameter.enumTypeGuid != kInvalidTypeGuid && parameter.variantType != VariantType::Int64) {
+        return Result<void>::Failure(
+                MakeError(ErrorCode::InvalidState, "enum parameter must use Int64", static_cast<uint32_t>(index)));
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> ValidatePtrArgPayload(VariantType type, const void* data, size_t index) noexcept {
+    switch (type) {
+        case VariantType::StringName: {
+            const StringName* name = static_cast<const StringName*>(data);
+            if (!name->IsValid()) {
+                return Result<void>::Failure(
+                        MakeError(ErrorCode::InvalidArgument, "PtrCall invalid StringName slot",
+                                  static_cast<uint32_t>(index)));
+            }
+            if (name->View().Data() == nullptr) {
+                return Result<void>::Failure(
+                        MakeError(ErrorCode::InvalidHandle, "PtrCall stale StringName slot",
+                                  static_cast<uint32_t>(index)));
+            }
+            break;
+        }
+        case VariantType::String: {
+            const StringView* view = static_cast<const StringView*>(data);
+            if ((view->Size() > 0 && view->Data() == nullptr) || !view->CheckUtf8().IsValid()) {
+                return Result<void>::Failure(
+                        MakeError(ErrorCode::InvalidEncoding, "PtrCall invalid UTF-8 String slot",
+                                  static_cast<uint32_t>(index)));
+            }
+            break;
+        }
+        case VariantType::Callable: {
+            const CallableRef* callable = static_cast<const CallableRef*>(data);
+            if (!callable->target.IsValid() || callable->methodId == kInvalidMethodId) {
+                return Result<void>::Failure(
+                        MakeError(ErrorCode::InvalidArgument, "PtrCall invalid Callable slot",
+                                  static_cast<uint32_t>(index)));
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return Result<void>::Success();
 }
 
 struct ScopedVariantBuffer {
@@ -164,10 +229,17 @@ struct ScopedVariantBuffer {
     if (argCount > 0 && args.Data() == nullptr) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "VariantCall null arguments buffer"));
     }
+    for (size_t i = 0; i < total; ++i) {
+        const Result<void> paramValid = ValidateMethodParameterType(params[i], i);
+        if (paramValid.IsErr()) {
+            return paramValid;
+        }
+    }
     for (size_t i = 0; i < argCount; ++i) {
-        if (args[i].Validate().IsErr()) {
+        const Result<void> valid = args[i].Validate();
+        if (valid.IsErr()) {
             return Result<void>::Failure(
-                    MakeError(ErrorCode::InvalidArgument, "invalid argument value", static_cast<uint32_t>(i)));
+                    MakeError(valid.Code(), "invalid argument value", static_cast<uint32_t>(i)));
         }
     }
     for (size_t i = argCount; i < total; ++i) {
@@ -260,6 +332,9 @@ Result<void> InvokePtrCall(const MethodInfo& method, void* instance, Span<const 
     if (parameterCount > kMaxMethodParameters) {
         return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "method has too many parameters"));
     }
+    if (parameterCount > 0 && method.parameters.Data() == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "method has null parameter metadata"));
+    }
     if (args.Size() != parameterCount) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "PtrCall argument count mismatch"));
     }
@@ -272,9 +347,10 @@ Result<void> InvokePtrCall(const MethodInfo& method, void* instance, Span<const 
     for (size_t i = 0; i < parameterCount; ++i) {
         const ParameterInfo& parameter = params[i];
         const PtrArgSlot& slot = argSlots[i];
-        if (slot.type != parameter.variantType) {
+        if (!IsKnownVariantType(parameter.variantType)) {
             return Result<void>::Failure(
-                    MakeError(ErrorCode::InvalidArgument, "PtrCall slot type mismatch", static_cast<uint32_t>(i)));
+                    MakeError(ErrorCode::InvalidState, "PtrCall parameter has invalid type",
+                              static_cast<uint32_t>(i)));
         }
         size_t expectedSize = 0;
         size_t expectedAlignment = 0;
@@ -282,32 +358,50 @@ Result<void> InvokePtrCall(const MethodInfo& method, void* instance, Span<const 
             return Result<void>::Failure(MakeError(ErrorCode::UnsupportedPlatform,
                                                    "PtrCall type has no raw layout", static_cast<uint32_t>(i)));
         }
-        if (slot.data == nullptr || slot.sizeBytes != expectedSize || slot.alignment < expectedAlignment ||
+        if (slot.type != parameter.variantType) {
+            return Result<void>::Failure(
+                    MakeError(ErrorCode::InvalidArgument, "PtrCall slot type mismatch", static_cast<uint32_t>(i)));
+        }
+        if (slot.data == nullptr) {
+            return Result<void>::Failure(
+                    MakeError(ErrorCode::InvalidArgument, "PtrCall slot pointer is null", static_cast<uint32_t>(i)));
+        }
+        if (slot.sizeBytes != expectedSize || slot.alignment < expectedAlignment ||
             (slot.alignment & (slot.alignment - 1)) != 0) {
             return Result<void>::Failure(
                     MakeError(ErrorCode::InvalidAlignment, "PtrCall slot size/alignment mismatch",
                               static_cast<uint32_t>(i)));
         }
-        if (!IsPointerAligned(slot.data, expectedAlignment)) {
+        if (!IsPointerAligned(slot.data, slot.alignment)) {
             return Result<void>::Failure(MakeError(ErrorCode::InvalidAlignment, "PtrCall slot pointer misaligned",
                                                    static_cast<uint32_t>(i)));
+        }
+        const Result<void> payloadValid = ValidatePtrArgPayload(parameter.variantType, slot.data, i);
+        if (payloadValid.IsErr()) {
+            return payloadValid;
         }
         rawPointers[i] = slot.data;
     }
     void* rawReturn = nullptr;
     if (method.returnType != VariantType::Nil) {
+        if (!IsKnownVariantType(method.returnType)) {
+            return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "PtrCall return type is invalid"));
+        }
         size_t expectedSize = 0;
         size_t expectedAlignment = 0;
         if (!VariantRawLayout(method.returnType, expectedSize, expectedAlignment)) {
             return Result<void>::Failure(MakeError(ErrorCode::UnsupportedPlatform,
                                                    "PtrCall return type has no raw layout"));
         }
-        if (returnSlot.data == nullptr || returnSlot.sizeBytes < expectedSize ||
-            returnSlot.alignment < expectedAlignment || (returnSlot.alignment & (returnSlot.alignment - 1)) != 0) {
+        if (returnSlot.data == nullptr) {
+            return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "PtrCall return buffer is null"));
+        }
+        if (returnSlot.sizeBytes < expectedSize || returnSlot.alignment < expectedAlignment ||
+            (returnSlot.alignment & (returnSlot.alignment - 1)) != 0) {
             return Result<void>::Failure(
                     MakeError(ErrorCode::InvalidAlignment, "PtrCall return slot size/alignment mismatch"));
         }
-        if (!IsPointerAligned(returnSlot.data, expectedAlignment)) {
+        if (!IsPointerAligned(returnSlot.data, returnSlot.alignment)) {
             return Result<void>::Failure(MakeError(ErrorCode::InvalidAlignment, "PtrCall return pointer misaligned"));
         }
         rawReturn = returnSlot.data;
@@ -327,9 +421,16 @@ Result<void> InvokeVariantCall(const ClassDB& db, const MethodInfo& method, void
     if (instance == nullptr) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "VariantCall instance is null"));
     }
+    const Result<void> returnTypeValid = ValidateMethodReturnType(method.returnType);
+    if (returnTypeValid.IsErr()) {
+        return returnTypeValid;
+    }
     const size_t total = method.parameters.Size();
     if (total > kMaxMethodParameters) {
         return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "method has too many parameters"));
+    }
+    if (total > 0 && method.parameters.Data() == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "method has null parameter metadata"));
     }
     const size_t argCount = args.Size();
     if (argCount > total) {
@@ -345,9 +446,16 @@ Result<void> InvokeVariantCall(const ClassDB& db, const MethodInfo& method, void
     const ParameterInfo* params = method.parameters.Data();
     const Variant* argData = args.Data();
     for (size_t i = 0; i < total; ++i) {
-        if (argData[i].Validate().IsErr()) {
+        const Result<void> paramValid = ValidateMethodParameterType(params[i], i);
+        if (paramValid.IsErr()) {
+            return paramValid;
+        }
+    }
+    for (size_t i = 0; i < total; ++i) {
+        const Result<void> valid = argData[i].Validate();
+        if (valid.IsErr()) {
             return Result<void>::Failure(
-                    MakeError(ErrorCode::InvalidArgument, "invalid argument value", static_cast<uint32_t>(i)));
+                    MakeError(valid.Code(), "invalid argument value", static_cast<uint32_t>(i)));
         }
     }
     for (size_t i = 0; i < total; ++i) {
@@ -382,6 +490,12 @@ Result<void> CallVariant(const ClassDB& db, TypeID typeId, MethodID methodId, vo
 
 Result<Variant> CallVariantByName(const ClassDB& db, TypeID typeId, StringName methodName, void* instance,
                                   Span<const Variant> args) noexcept {
+    if (!methodName.IsValid()) {
+        return Result<Variant>::Failure(MakeError(ErrorCode::InvalidArgument, "method name is invalid"));
+    }
+    if (methodName.View().Data() == nullptr) {
+        return Result<Variant>::Failure(MakeError(ErrorCode::InvalidHandle, "stale method name"));
+    }
     if (args.Size() > kMaxMethodParameters) {
         return Result<Variant>::Failure(MakeError(ErrorCode::OutOfCapacity, "too many call arguments"));
     }

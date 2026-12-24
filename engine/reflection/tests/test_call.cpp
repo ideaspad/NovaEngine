@@ -130,6 +130,45 @@ Result<Variant> WrongReturnVariantCall(void* /*instance*/, Span<const Variant> /
     return Result<Variant>::Success(Variant::FromBool(true));
 }
 
+Result<Variant> InvalidReturnTagVariantCall(void* instance, Span<const Variant> /*args*/) {
+    ActorState* state = static_cast<ActorState*>(instance);
+    state->calls += 1;
+    Variant bad = Variant::FromInt64(1);
+    reinterpret_cast<unsigned char*>(&bad)[0] = 250u;
+    return Result<Variant>::Success(std::move(bad));
+}
+
+void IncrementVoidDirect(void* instance, int64_t delta) {
+    ActorState* state = static_cast<ActorState*>(instance);
+    state->score += delta;
+    state->calls += 1;
+}
+
+void VoidPtrCall(void* instance, const void* const* rawArgs, void* rawRet) {
+    ActorState* state = static_cast<ActorState*>(instance);
+    if (rawRet != nullptr) {
+        state->dirtyFlags |= 0x8000u;
+    }
+    state->score += *static_cast<const int64_t*>(rawArgs[0]);
+    state->calls += 1;
+}
+
+void RichPtrCall(void* instance, const void* const* rawArgs, void* rawRet) {
+    ActorState* state = static_cast<ActorState*>(instance);
+    const StringView* text = static_cast<const StringView*>(rawArgs[0]);
+    const StringName* name = static_cast<const StringName*>(rawArgs[1]);
+    const CallableRef* callable = static_cast<const CallableRef*>(rawArgs[2]);
+    state->score = static_cast<int64_t>(text->Size() + name->View().Size() + callable->methodId);
+    state->calls += 1;
+    *static_cast<int64_t*>(rawRet) = state->score;
+}
+
+Result<Variant> CountCallsVariantCall(void* instance, Span<const Variant> /*args*/) {
+    ActorState* state = static_cast<ActorState*>(instance);
+    state->calls += 1;
+    return Result<Variant>::Success(Variant::FromInt64(state->calls));
+}
+
 ParameterInfo MakeCallParameter(ClassDB& db, const char* name, VariantType type) {
     ParameterInfo parameter;
     parameter.name = Name(db, name);
@@ -721,6 +760,414 @@ void Call04HardeningBoundaryGuards(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+#define NOVA_CALL_TEST_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_CALL_TEST_NOINLINE __declspec(noinline)
+#else
+#define NOVA_CALL_TEST_NOINLINE
+#endif
+
+NOVA_CALL_TEST_NOINLINE void Call05Part1DirectAndPtrBoundaries(TestContext& context, ClassDB& db,
+                                                               const MethodInfo* addScore) {
+    // CallDirect<void> positive + exact error codes on invalid target/fn.
+    {
+        const ReflectionEntityRef expected{0x0000000000010001ULL, ReflectionEntityHandle{9, 2}};
+        ActorState state;
+        const Result<void> ok = CallDirect(CallTarget{&state, expected}, expected, &IncrementVoidDirect, int64_t(7));
+        NOVA_CHECK(context, ok.IsOk() && state.score == 7 && state.calls == 1);
+        const Result<void> nullRecv =
+                CallDirect(CallTarget{nullptr, expected}, expected, &IncrementVoidDirect, int64_t(1));
+        NOVA_CHECK(context, nullRecv.IsErr() && nullRecv.Code() == ErrorCode::InvalidArgument && state.calls == 1);
+        const Result<void> stale = CallDirect(CallTarget{&state, ReflectionEntityRef{expected.worldKey, {9, 3}}},
+                                              expected, &IncrementVoidDirect, int64_t(1));
+        NOVA_CHECK(context, stale.IsErr() && stale.Code() == ErrorCode::InvalidHandle && state.calls == 1);
+        void (*nullFn)(void*, int64_t) = nullptr;
+        const Result<void> missingFn = CallDirect(CallTarget{&state, expected}, expected, nullFn, int64_t(1));
+        NOVA_CHECK(context, missingFn.IsErr() && missingFn.Code() == ErrorCode::InvalidArgument && state.calls == 1);
+    }
+
+    // InvokePtrCall: arity (too few & too many), null receiver, type/null mismatch on EVERY slot, return buffer,
+    // alignment lie, void return, malformed MethodInfo, and non-trivial String/StringName/Callable slots.
+    {
+        ActorState state;
+        int64_t a = 1;
+        int64_t b = 2;
+        int64_t c = 3;
+        int64_t d = 4;
+        int64_t ret = 777;
+        PtrArgSlot fourSlots[4] = {
+                {&a, sizeof(a), alignof(int64_t), VariantType::Int64},
+                {&b, sizeof(b), alignof(int64_t), VariantType::Int64},
+                {&c, sizeof(c), alignof(int64_t), VariantType::Int64},
+                {&d, sizeof(d), alignof(int64_t), VariantType::Int64},
+        };
+        const PtrReturnSlot okRet{&ret, sizeof(ret), alignof(int64_t)};
+
+        // Too few (0, 1, 2) and too many (4) arguments.
+        for (size_t count = 0; count <= 4; ++count) {
+            if (count == 3) {
+                continue;
+            }
+            const Result<void> arity =
+                    InvokePtrCall(*addScore, &state, Span<const PtrArgSlot>(fourSlots, count), okRet);
+            NOVA_CHECK(context, arity.IsErr() && arity.Code() == ErrorCode::InvalidArgument);
+        }
+        // Null receiver on instance method.
+        const Result<void> nullRecv =
+                InvokePtrCall(*addScore, nullptr, Span<const PtrArgSlot>(fourSlots, 3), okRet);
+        NOVA_CHECK(context, nullRecv.IsErr() && nullRecv.Code() == ErrorCode::InvalidArgument);
+
+        // Type mismatch and null slot data on EVERY argument slot (0, 1, 2).
+        for (size_t slotIndex = 0; slotIndex < 3; ++slotIndex) {
+            PtrArgSlot badType[3] = {fourSlots[0], fourSlots[1], fourSlots[2]};
+            badType[slotIndex].type = VariantType::Bool;
+            const Result<void> typeRes =
+                    InvokePtrCall(*addScore, &state, Span<const PtrArgSlot>(badType, 3), okRet);
+            NOVA_CHECK(context, typeRes.IsErr() && typeRes.Code() == ErrorCode::InvalidArgument &&
+                                   typeRes.GetError().position == static_cast<uint32_t>(slotIndex));
+
+            PtrArgSlot nullData[3] = {fourSlots[0], fourSlots[1], fourSlots[2]};
+            nullData[slotIndex].data = nullptr;
+            const Result<void> nullRes =
+                    InvokePtrCall(*addScore, &state, Span<const PtrArgSlot>(nullData, 3), okRet);
+            NOVA_CHECK(context, nullRes.IsErr() && nullRes.Code() == ErrorCode::InvalidArgument &&
+                                   nullRes.GetError().position == static_cast<uint32_t>(slotIndex));
+        }
+
+        // Null return buffer returns InvalidArgument.
+        const Result<void> nullRetRes =
+                InvokePtrCall(*addScore, &state, Span<const PtrArgSlot>(fourSlots, 3),
+                              PtrReturnSlot{nullptr, sizeof(ret), alignof(int64_t)});
+        NOVA_CHECK(context, nullRetRes.IsErr() && nullRetRes.Code() == ErrorCode::InvalidArgument);
+
+        // Alignment lie: pointer is 8-byte aligned but NOT 16-byte aligned, descriptor claims alignment=16.
+        alignas(16) unsigned char buf16[32] = {};
+        void* eightAlignedOnly = buf16 + 8;
+        memcpy(eightAlignedOnly, &a, sizeof(a));
+        PtrArgSlot lieSlots[3] = {
+                {eightAlignedOnly, sizeof(int64_t), 16u, VariantType::Int64},
+                fourSlots[1],
+                fourSlots[2],
+        };
+        const Result<void> argLie = InvokePtrCall(*addScore, &state, Span<const PtrArgSlot>(lieSlots, 3), okRet);
+        NOVA_CHECK(context, argLie.IsErr() && argLie.Code() == ErrorCode::InvalidAlignment &&
+                               argLie.GetError().position == 0u);
+        const Result<void> retLie = InvokePtrCall(*addScore, &state, Span<const PtrArgSlot>(fourSlots, 3),
+                                                  PtrReturnSlot{eightAlignedOnly, sizeof(int64_t), 16u});
+        NOVA_CHECK(context, retLie.IsErr() && retLie.Code() == ErrorCode::InvalidAlignment);
+        NOVA_CHECK(context, state.calls == 0 && ret == 777);
+
+        // Void (Nil) return method via InvokePtrCall.
+        MethodInfo voidMethod = MakeCallMethod(db, "void_ptr", VariantType::Nil);
+        (void)AddCallParameter(voidMethod, MakeCallParameter(db, "delta", VariantType::Int64));
+        voidMethod.ptrCall = &VoidPtrCall;
+        const Result<void> voidOk = InvokePtrCall(voidMethod, &state, Span<const PtrArgSlot>(fourSlots, 1),
+                                                  PtrReturnSlot{});
+        NOVA_CHECK(context, voidOk.IsOk() && state.score == 1 && state.calls == 1 && state.dirtyFlags == 0u);
+
+        // Malformed MethodInfo: >16 params, invalid tag, unsupported Array return/param.
+        ActorState malformedState;
+        MethodInfo tooManyParams = MakeCallMethod(db, "too_many", VariantType::Nil);
+        for (int p = 0; p < 17; ++p) {
+            (void)AddCallParameter(tooManyParams, MakeCallParameter(db, "p", VariantType::Int64));
+        }
+        tooManyParams.ptrCall = &VoidPtrCall;
+        const Result<void> capRes =
+                InvokePtrCall(tooManyParams, &malformedState, Span<const PtrArgSlot>(), PtrReturnSlot{});
+        NOVA_CHECK(context, capRes.IsErr() && capRes.Code() == ErrorCode::OutOfCapacity);
+
+        MethodInfo badParamMethod = MakeCallMethod(db, "bad_param", VariantType::Nil);
+        (void)AddCallParameter(badParamMethod, MakeCallParameter(db, "p", static_cast<VariantType>(250)));
+        badParamMethod.ptrCall = &VoidPtrCall;
+        PtrArgSlot badParamSlot{&a, sizeof(a), alignof(int64_t), static_cast<VariantType>(250)};
+        const Result<void> badParamRes =
+                InvokePtrCall(badParamMethod, &malformedState, Span<const PtrArgSlot>(&badParamSlot, 1),
+                              PtrReturnSlot{});
+        NOVA_CHECK(context, badParamRes.IsErr() && badParamRes.Code() == ErrorCode::InvalidState);
+
+        MethodInfo badRetMethod = MakeCallMethod(db, "bad_ret", static_cast<VariantType>(250));
+        badRetMethod.ptrCall = &VoidPtrCall;
+        const Result<void> badRetTagRes =
+                InvokePtrCall(badRetMethod, &malformedState, Span<const PtrArgSlot>(), okRet);
+        NOVA_CHECK(context, badRetTagRes.IsErr() && badRetTagRes.Code() == ErrorCode::InvalidState);
+
+        MethodInfo arrayRetMethod = MakeCallMethod(db, "arr_ret", VariantType::Array);
+        arrayRetMethod.ptrCall = &VoidPtrCall;
+        const Result<void> arrRetRes =
+                InvokePtrCall(arrayRetMethod, &malformedState, Span<const PtrArgSlot>(), okRet);
+        NOVA_CHECK(context, arrRetRes.IsErr() && arrRetRes.Code() == ErrorCode::UnsupportedPlatform);
+        NOVA_CHECK(context, malformedState.calls == 0);
+
+        // Non-trivial raw PtrCall slots: UTF-8 StringView, live/stale StringName, valid/invalid CallableRef.
+        MethodInfo richMethod = MakeCallMethod(db, "rich_ptr", VariantType::Int64);
+        (void)AddCallParameter(richMethod, MakeCallParameter(db, "text", VariantType::String));
+        (void)AddCallParameter(richMethod, MakeCallParameter(db, "name", VariantType::StringName));
+        (void)AddCallParameter(richMethod, MakeCallParameter(db, "cb", VariantType::Callable));
+        richMethod.ptrCall = &RichPtrCall;
+
+        TestAllocator internAlloc;
+        StringInternTable internTable(internAlloc.Context());
+        StringName liveName;
+        NOVA_CHECK(context, internTable.TryIntern(StringView("Hero"), liveName));
+        StringView okText("abc");
+        const ReflectionEntityRef entRef{0x0000000000010001ULL, ReflectionEntityHandle{3, 1}};
+        CallableRef okCb{entRef, 10, 0};
+        int64_t richOut = 0;
+        PtrArgSlot richSlots[3] = {
+                {&okText, sizeof(StringView), alignof(StringView), VariantType::String},
+                {&liveName, sizeof(StringName), alignof(StringName), VariantType::StringName},
+                {&okCb, sizeof(CallableRef), alignof(CallableRef), VariantType::Callable},
+        };
+        ActorState richState;
+        NOVA_CHECK(context, InvokePtrCall(richMethod, &richState, Span<const PtrArgSlot>(richSlots, 3),
+                                          PtrReturnSlot{&richOut, sizeof(richOut), alignof(int64_t)})
+                                    .IsOk());
+        NOVA_CHECK(context, richOut == 17 && richState.calls == 1);
+
+        // Invalid UTF-8 in StringView slot -> InvalidEncoding at position 0.
+        const unsigned char badUtf8[2] = {0x41u, 0xFFu};
+        StringView badText(reinterpret_cast<const char*>(badUtf8), 2);
+        richSlots[0].data = &badText;
+        const Result<void> badUtf8Ptr = InvokePtrCall(richMethod, &richState, Span<const PtrArgSlot>(richSlots, 3),
+                                                      PtrReturnSlot{&richOut, sizeof(richOut), alignof(int64_t)});
+        NOVA_CHECK(context, badUtf8Ptr.IsErr() && badUtf8Ptr.Code() == ErrorCode::InvalidEncoding &&
+                               badUtf8Ptr.GetError().position == 0u && richState.calls == 1);
+        richSlots[0].data = &okText;
+
+        // Default invalid StringName slot -> InvalidArgument at position 1.
+        StringName emptySn;
+        richSlots[1].data = &emptySn;
+        const Result<void> badSnPtr = InvokePtrCall(richMethod, &richState, Span<const PtrArgSlot>(richSlots, 3),
+                                                    PtrReturnSlot{&richOut, sizeof(richOut), alignof(int64_t)});
+        NOVA_CHECK(context, badSnPtr.IsErr() && badSnPtr.Code() == ErrorCode::InvalidArgument &&
+                               badSnPtr.GetError().position == 1u && richState.calls == 1);
+
+        // Stale StringName slot after table clear -> InvalidHandle at position 1.
+        internTable.Clear();
+        richSlots[1].data = &liveName;
+        const Result<void> staleSnPtr = InvokePtrCall(richMethod, &richState, Span<const PtrArgSlot>(richSlots, 3),
+                                                      PtrReturnSlot{&richOut, sizeof(richOut), alignof(int64_t)});
+        NOVA_CHECK(context, staleSnPtr.IsErr() && staleSnPtr.Code() == ErrorCode::InvalidHandle &&
+                               staleSnPtr.GetError().position == 1u && richState.calls == 1);
+
+        // Invalid CallableRef slot -> InvalidArgument at position 2.
+        StringName freshName;
+        NOVA_CHECK(context, internTable.TryIntern(StringView("Hero"), freshName));
+        richSlots[1].data = &freshName;
+        CallableRef badCb{entRef, 0, 0};
+        richSlots[2].data = &badCb;
+        const Result<void> badCbPtr = InvokePtrCall(richMethod, &richState, Span<const PtrArgSlot>(richSlots, 3),
+                                                    PtrReturnSlot{&richOut, sizeof(richOut), alignof(int64_t)});
+        NOVA_CHECK(context, badCbPtr.IsErr() && badCbPtr.Code() == ErrorCode::InvalidArgument &&
+                               badCbPtr.GetError().position == 2u && richState.calls == 1);
+    }
+}
+
+NOVA_CALL_TEST_NOINLINE void Call05Part2VariantSlotsAndStaleClassDB(TestContext& context, TestAllocator& allocator,
+                                                                    ClassDB& db, TypeID actorTypeId,
+                                                                    const MethodInfo* addScore,
+                                                                    const MethodInfo* setKind) {
+    // Type mismatch on EVERY argument slot (0, 1, 2) of InvokeVariantCall.
+    {
+        ActorState state;
+        Variant out = Variant::FromInt64(555);
+        int64_t sentinel = 0;
+        for (size_t slotIndex = 0; slotIndex < 3; ++slotIndex) {
+            Variant args[3] = {Variant::FromInt64(1), Variant::FromInt64(2), Variant::FromInt64(3)};
+            args[slotIndex] = Variant::FromBool(true);
+            const Result<void> res = InvokeVariantCall(db, *addScore, &state, Span<const Variant>(args, 3), out);
+            NOVA_CHECK(context, res.IsErr() && res.Code() == ErrorCode::InvalidArgument &&
+                                   res.GetError().position == static_cast<uint32_t>(slotIndex));
+            NOVA_CHECK(context, state.calls == 0 && out.TryGetInt64(sentinel) && sentinel == 555);
+        }
+
+        // Unsupported Array/Dictionary argument in InvokeVariantCall propagates UnsupportedPlatform + exact position.
+        Variant arrArgs[3] = {Variant::FromInt64(1), Variant::FromInt64(2), Variant::FromInt64(3)};
+        reinterpret_cast<unsigned char*>(&arrArgs[1])[0] = static_cast<uint8_t>(VariantType::Array);
+        const Result<void> arrRes = InvokeVariantCall(db, *addScore, &state, Span<const Variant>(arrArgs, 3), out);
+        NOVA_CHECK(context, arrRes.IsErr() && arrRes.Code() == ErrorCode::UnsupportedPlatform &&
+                               arrRes.GetError().position == 1u && state.calls == 0);
+        arrArgs[1].SetNil();
+
+        // Malformed MethodInfo: unsupported return type, invalid return tag, Nil param, Array param,
+        // non-Int64 enum param, >16 params all rejected BEFORE callee runs.
+        MethodInfo arrRet = MakeCallMethod(db, "arr_ret_v", VariantType::Array);
+        arrRet.variantCall = &CountCallsVariantCall;
+        const Result<void> arrRetRes = InvokeVariantCall(db, arrRet, &state, Span<const Variant>(), out);
+        NOVA_CHECK(context, arrRetRes.IsErr() && arrRetRes.Code() == ErrorCode::UnsupportedPlatform &&
+                               state.calls == 0 && out.TryGetInt64(sentinel) && sentinel == 555);
+
+        MethodInfo badRetTag = MakeCallMethod(db, "bad_ret_v", static_cast<VariantType>(250));
+        badRetTag.variantCall = &CountCallsVariantCall;
+        const Result<void> badRetTagRes = InvokeVariantCall(db, badRetTag, &state, Span<const Variant>(), out);
+        NOVA_CHECK(context, badRetTagRes.IsErr() && badRetTagRes.Code() == ErrorCode::InvalidState &&
+                               state.calls == 0);
+
+        MethodInfo nilParam = MakeCallMethod(db, "nil_param_v", VariantType::Int64);
+        (void)AddCallParameter(nilParam, MakeCallParameter(db, "n", VariantType::Nil));
+        nilParam.variantCall = &CountCallsVariantCall;
+        Variant nilArg[1] = {Variant()};
+        const Result<void> nilParamRes = InvokeVariantCall(db, nilParam, &state, Span<const Variant>(nilArg, 1), out);
+        NOVA_CHECK(context, nilParamRes.IsErr() && nilParamRes.Code() == ErrorCode::InvalidState && state.calls == 0);
+
+        MethodInfo badEnumType = MakeCallMethod(db, "bad_enum_type", VariantType::Int64);
+        ParameterInfo badEnumParam = MakeCallParameter(db, "k", VariantType::Float64);
+        badEnumParam.enumTypeGuid = 101;
+        (void)AddCallParameter(badEnumType, badEnumParam);
+        badEnumType.variantCall = &CountCallsVariantCall;
+        Variant fArg[1] = {Variant::FromFloat64(1.0)};
+        const Result<void> badEnumRes =
+                InvokeVariantCall(db, badEnumType, &state, Span<const Variant>(fArg, 1), out);
+        NOVA_CHECK(context, badEnumRes.IsErr() && badEnumRes.Code() == ErrorCode::InvalidState && state.calls == 0);
+
+        MethodInfo tooManyV = MakeCallMethod(db, "too_many_v", VariantType::Int64);
+        for (int p = 0; p < 17; ++p) {
+            (void)AddCallParameter(tooManyV, MakeCallParameter(db, "p", VariantType::Int64));
+        }
+        tooManyV.variantCall = &CountCallsVariantCall;
+        const Result<void> tooManyVRes = InvokeVariantCall(db, tooManyV, &state, Span<const Variant>(), out);
+        NOVA_CHECK(context, tooManyVRes.IsErr() && tooManyVRes.Code() == ErrorCode::OutOfCapacity && state.calls == 0);
+
+        // Thunk returning invalid poked-tag Variant rejected with InvalidState, out untouched.
+        MethodInfo invalidRetThunk = MakeCallMethod(db, "invalid_ret_thunk", VariantType::Int64);
+        invalidRetThunk.variantCall = &InvalidReturnTagVariantCall;
+        const Result<void> invRetRes = InvokeVariantCall(db, invalidRetThunk, &state, Span<const Variant>(), out);
+        NOVA_CHECK(context, invRetRes.IsErr() && invRetRes.Code() == ErrorCode::InvalidState &&
+                               out.TryGetInt64(sentinel) && sentinel == 555);
+
+        // Aliasing args[0] with outResult succeeds cleanly.
+        ActorState aliasState;
+        Variant aliased = Variant::FromInt64(10);
+        const Result<void> aliasRes =
+                InvokeVariantCall(db, *addScore, &aliasState, Span<const Variant>(&aliased, 1), aliased);
+        NOVA_CHECK(context, aliasRes.IsOk() && aliased.TryGetInt64(sentinel) && sentinel == 15 &&
+                               aliasState.score == 15);
+    }
+
+    // Invalid method handle (kInvalidMethodId=0, kInvalidTypeId=0, cross-type MethodID), null receiver in
+    // CallVariantByName, invalid/stale StringName, >16 args, and stale ClassDB after Reset().
+    {
+        // Register a second type so we can test cross-type MethodID rejection.
+        TypeInfo other;
+        other.typeGuid = 6002;
+        other.name = Name(db, "Other");
+        other.size = 16;
+        other.alignment = 8;
+        other.properties = Array<PropertyInfo>(db.Allocator());
+        other.methods = Array<MethodInfo>(db.Allocator());
+        other.signals = Array<SignalInfo>(db.Allocator());
+        MethodInfo ping = MakeCallMethod(db, "ping", VariantType::Int64);
+        ping.variantCall = &CountCallsVariantCall;
+        (void)AddCallMethod(other, std::move(ping));
+        const Result<TypeID> otherReg = db.RegisterType(other);
+        NOVA_CHECK(context, otherReg.IsOk());
+        if (otherReg.IsErr()) {
+            return;
+        }
+        const MethodInfo* otherPing = FindMethodByName(db.FindById(otherReg.Value()), "ping", 0, VariantType::Nil, false);
+        NOVA_CHECK(context, otherPing != nullptr);
+        if (otherPing == nullptr) {
+            return;
+        }
+
+        ActorState state;
+        Variant out = Variant::FromInt64(444);
+        int64_t sentinel = 0;
+        Variant arg1[1] = {Variant::FromInt64(5)};
+
+        // kInvalidTypeId (0), kInvalidMethodId (0), and cross-type MethodID.
+        const Result<void> zeroType =
+                CallVariant(db, kInvalidTypeId, addScore->id, &state, Span<const Variant>(arg1, 1), out);
+        NOVA_CHECK(context, zeroType.IsErr() && zeroType.Code() == ErrorCode::NotFound);
+        const Result<void> zeroMethod =
+                CallVariant(db, actorTypeId, kInvalidMethodId, &state, Span<const Variant>(arg1, 1), out);
+        NOVA_CHECK(context, zeroMethod.IsErr() && zeroMethod.Code() == ErrorCode::NotFound);
+        const Result<void> crossTypeMethod =
+                CallVariant(db, actorTypeId, otherPing->id, &state, Span<const Variant>(), out);
+        NOVA_CHECK(context, crossTypeMethod.IsErr() && crossTypeMethod.Code() == ErrorCode::NotFound);
+        NOVA_CHECK(context, state.calls == 0 && out.TryGetInt64(sentinel) && sentinel == 444);
+
+        // CallVariantByName: invalid StringName(), null receiver, >16 arguments.
+        const Result<Variant> invalidName =
+                CallVariantByName(db, actorTypeId, StringName(), &state, Span<const Variant>(arg1, 1));
+        NOVA_CHECK(context, invalidName.IsErr() && invalidName.Code() == ErrorCode::InvalidArgument);
+        const StringName addScoreName = Name(db, "add_score");
+        const Result<Variant> nullRecvByName =
+                CallVariantByName(db, actorTypeId, addScoreName, nullptr, Span<const Variant>(arg1, 1));
+        NOVA_CHECK(context, nullRecvByName.IsErr() && nullRecvByName.Code() == ErrorCode::InvalidArgument);
+        Variant seventeenArgs[17];
+        for (size_t i = 0; i < 17; ++i) {
+            seventeenArgs[i] = Variant::FromInt64(1);
+        }
+        const Result<Variant> tooManyByName =
+                CallVariantByName(db, actorTypeId, addScoreName, &state, Span<const Variant>(seventeenArgs, 17));
+        NOVA_CHECK(context, tooManyByName.IsErr() && tooManyByName.Code() == ErrorCode::OutOfCapacity);
+
+        // Wrong/empty ClassDB passed to InvokeVariantCall for enum-parameter method fails with InvalidState.
+        ClassDB emptyDb(allocator.Context());
+        Variant kindArg[1] = {Variant::FromInt64(1)};
+        const Result<void> missingEnumDb =
+                InvokeVariantCall(emptyDb, *setKind, &state, Span<const Variant>(kindArg, 1), out);
+        NOVA_CHECK(context, missingEnumDb.IsErr() && missingEnumDb.Code() == ErrorCode::InvalidState &&
+                               state.calls == 0 && out.TryGetInt64(sentinel) && sentinel == 444);
+
+        // Stale ClassDB after Reset(): cached typeId/methodId/StringName all fail closed!
+        const MethodID oldAddScoreId = addScore->id;
+        db.Reset();
+        const Result<void> staleAfterReset =
+                CallVariant(db, actorTypeId, oldAddScoreId, &state, Span<const Variant>(arg1, 1), out);
+        NOVA_CHECK(context, staleAfterReset.IsErr() && staleAfterReset.Code() == ErrorCode::NotFound);
+        const Result<Variant> staleNameWhileEmpty =
+                CallVariantByName(db, actorTypeId, addScoreName, &state, Span<const Variant>(arg1, 1));
+        NOVA_CHECK(context, staleNameWhileEmpty.IsErr() && staleNameWhileEmpty.Code() == ErrorCode::InvalidHandle);
+
+        // Even after rebuilding the same schema in db, the pre-Reset StringName remains rejected (InvalidHandle).
+        TypeID rebuiltTypeId = 0;
+        NOVA_CHECK(context, RegisterActorSchema(db, rebuiltTypeId));
+        const Result<Variant> staleNameAfterRebuild =
+                CallVariantByName(db, rebuiltTypeId, addScoreName, &state, Span<const Variant>(arg1, 1));
+        NOVA_CHECK(context, staleNameAfterRebuild.IsErr() &&
+                               staleNameAfterRebuild.Code() == ErrorCode::InvalidHandle && state.calls == 0);
+
+        // Fresh StringName on rebuilt db succeeds cleanly.
+        const Result<Variant> freshAfterRebuild =
+                CallVariantByName(db, rebuiltTypeId, Name(db, "add_score"), &state, Span<const Variant>(arg1, 1));
+        NOVA_CHECK(context, freshAfterRebuild.IsOk() && freshAfterRebuild.Value().TryGetInt64(sentinel) &&
+                               sentinel == 10 && state.calls == 1);
+
+        // Stale StringName from a destroyed ClassDB also fails closed with InvalidHandle.
+        StringName destroyedDbName;
+        {
+            ClassDB ephemeralDb(allocator.Context());
+            destroyedDbName = Name(ephemeralDb, "add_score");
+            NOVA_CHECK(context, destroyedDbName.IsValid());
+        }
+        const Result<Variant> destroyedNameCall =
+                CallVariantByName(db, rebuiltTypeId, destroyedDbName, &state, Span<const Variant>(arg1, 1));
+        NOVA_CHECK(context, destroyedNameCall.IsErr() && destroyedNameCall.Code() == ErrorCode::InvalidHandle &&
+                               state.calls == 1);
+    }
+}
+
+NOVA_CALL_TEST_NOINLINE void Call05ExhaustiveBoundaryMatrix(TestContext& context) {
+    TestAllocator allocator;
+    {
+        ClassDB db(allocator.Context());
+        TypeID typeId = 0;
+        NOVA_CHECK(context, RegisterActorSchema(db, typeId));
+        const TypeInfo* type = db.FindById(typeId);
+        const MethodInfo* addScore = FindMethodByName(type, "add_score", 3, VariantType::Nil, false);
+        const MethodInfo* setKind = FindMethodByName(type, "set_kind", 1, VariantType::Nil, false);
+        NOVA_CHECK(context, addScore != nullptr && setKind != nullptr);
+        if (addScore != nullptr && setKind != nullptr) {
+            Call05Part1DirectAndPtrBoundaries(context, db, addScore);
+            Call05Part2VariantSlotsAndStaleClassDB(context, allocator, db, typeId, addScore, setKind);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
+}
+
 } // namespace
 
 void RunCallTests(TestContext& context) {
@@ -729,6 +1176,8 @@ void RunCallTests(TestContext& context) {
     RunCase(context, "CALL-03 VariantCall defaults, enums and result isolation", Call03VariantCallAndDefaults);
     RunCase(context, "CALL-04 hardening guards for malformed defaults, alignment and reserved tags",
             Call04HardeningBoundaryGuards);
+    RunCase(context, "CALL-05 exhaustive boundary matrix: arity, slots, return buffers & stale ClassDB",
+            Call05ExhaustiveBoundaryMatrix);
 }
 
 } // namespace nova::test

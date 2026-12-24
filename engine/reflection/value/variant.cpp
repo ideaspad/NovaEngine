@@ -1,5 +1,6 @@
 #include "variant.hpp"
 
+#include <math.h>
 #include <string.h>
 #include <new>
 #include <utility>
@@ -25,6 +26,10 @@ namespace {
     return Error{code, StringView("Reflection.Variant"), StringView(message), position};
 }
 
+[[nodiscard]] uint32_t SaturatePosition(size_t offset) noexcept {
+    return offset > static_cast<size_t>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(offset);
+}
+
 } // namespace
 
 void Variant::CopyConstructNonTrivial(const Variant& other) noexcept {
@@ -41,6 +46,11 @@ Variant& Variant::operator=(const Variant& other) noexcept {
             }
             m_type = other.m_type;
             m_data = other.m_data;
+        } else if (m_type == VariantType::String && other.m_type == VariantType::String &&
+                   m_data.refCountedPtr != nullptr && m_data.refCountedPtr == other.m_data.refCountedPtr) {
+            if (other.Validate().IsErr()) {
+                Reset();
+            }
         } else if (other.m_type == VariantType::StringName || other.m_type == VariantType::Callable ||
                    other.Validate().IsOk()) {
             Variant temporary;
@@ -62,6 +72,7 @@ Variant& Variant::operator=(const Variant& other) noexcept {
 
 void Variant::ReleaseStringPayload() noexcept {
     VariantStringPayload* payload = static_cast<VariantStringPayload*>(m_data.refCountedPtr);
+    m_data.refCountedPtr = nullptr;
     if (payload != nullptr) {
         if (payload->count.TryRelease() == RefReleaseResult::DroppedToZero) {
             const AllocatorContext allocator = payload->allocator;
@@ -171,11 +182,19 @@ Result<void> Variant::ValidateNonTrivial() const noexcept {
             if (!StringNamePtr()->IsValid()) {
                 return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "invalid StringName payload"));
             }
+            if (StringNamePtr()->View().Data() == nullptr) {
+                return Result<void>::Failure(MakeError(ErrorCode::InvalidHandle, "stale StringName payload"));
+            }
             return Result<void>::Success();
         case VariantType::String: {
             const VariantStringPayload* payload = static_cast<const VariantStringPayload*>(m_data.refCountedPtr);
             if (payload == nullptr || payload->count.Count() == 0) {
                 return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "invalid String payload"));
+            }
+            const Utf8Validation utf8 = payload->value.CheckUtf8();
+            if (!utf8.IsValid()) {
+                return Result<void>::Failure(MakeError(ErrorCode::InvalidEncoding, "invalid UTF-8 String payload",
+                                                       SaturatePosition(utf8.errorOffset)));
             }
             return Result<void>::Success();
         }
@@ -274,7 +293,7 @@ void Variant::SetCallable(const CallableRef& value) noexcept {
 }
 
 bool Variant::TrySetString(AllocatorContext allocator, StringView value) noexcept {
-    if (!allocator.IsValid() || (value.Size() > 0 && value.Data() == nullptr)) {
+    if (!allocator.IsValid() || (value.Size() > 0 && value.Data() == nullptr) || !value.CheckUtf8().IsValid()) {
         return false;
     }
     void* memory = allocator.AllocateRaw(sizeof(VariantStringPayload), alignof(VariantStringPayload));
@@ -294,6 +313,17 @@ bool Variant::TrySetString(AllocatorContext allocator, StringView value) noexcep
 }
 
 Result<Variant> Variant::TryFromString(AllocatorContext allocator, StringView value) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<Variant>::Failure(MakeError(ErrorCode::InvalidArgument, "invalid string allocator"));
+    }
+    if (value.Size() > 0 && value.Data() == nullptr) {
+        return Result<Variant>::Failure(MakeError(ErrorCode::InvalidArgument, "null string data"));
+    }
+    const Utf8Validation utf8 = value.CheckUtf8();
+    if (!utf8.IsValid()) {
+        return Result<Variant>::Failure(MakeError(ErrorCode::InvalidEncoding, "invalid UTF-8 string",
+                                                  SaturatePosition(utf8.errorOffset)));
+    }
     Variant result;
     if (!result.TrySetString(allocator, value)) {
         return Result<Variant>::Failure(MakeError(ErrorCode::OutOfMemory, "string payload allocation failed"));
@@ -307,6 +337,10 @@ Result<void> Variant::TryCopyFrom(const Variant& other) noexcept {
         return Result<void>::Failure(validation.GetError());
     }
     if (this == &other) {
+        return Result<void>::Success();
+    }
+    if (m_type == VariantType::String && other.m_type == VariantType::String &&
+        m_data.refCountedPtr != nullptr && m_data.refCountedPtr == other.m_data.refCountedPtr) {
         return Result<void>::Success();
     }
     if (static_cast<uint8_t>(other.m_type) <= static_cast<uint8_t>(VariantType::AssetHandle)) [[likely]] {
@@ -454,7 +488,8 @@ bool Variant::TryGetAssetHandle(AssetHandle& out) const noexcept {
 }
 
 bool Variant::TryGetStringName(StringName& out) const noexcept {
-    if (m_type != VariantType::StringName || !StringNamePtr()->IsValid()) {
+    if (m_type != VariantType::StringName || !StringNamePtr()->IsValid() ||
+        StringNamePtr()->View().Data() == nullptr) {
         return false;
     }
     out = *StringNamePtr();
@@ -533,7 +568,7 @@ Result<void> Variant::TryConvertTo(VariantType target, AllocatorContext allocato
                 const double converted = static_cast<double>(value);
                 constexpr double kMinInt64 = -9223372036854775808.0;
                 constexpr double kLimitInt64 = 9223372036854775808.0;
-                if (!(converted >= kMinInt64 && converted < kLimitInt64) ||
+                if (!isfinite(converted) || !(converted >= kMinInt64 && converted < kLimitInt64) ||
                     static_cast<int64_t>(converted) != value) {
                     return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument,
                                                            "lossy Int64->Float64 conversion rejected"));
@@ -548,7 +583,7 @@ Result<void> Variant::TryConvertTo(VariantType target, AllocatorContext allocato
             if (target == VariantType::Int64) {
                 constexpr double kMinInt64 = -9223372036854775808.0;
                 constexpr double kLimitInt64 = 9223372036854775808.0;
-                if (!(value >= kMinInt64 && value < kLimitInt64)) {
+                if (!isfinite(value) || !(value >= kMinInt64 && value < kLimitInt64)) {
                     return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument,
                                                            "Float64->Int64 conversion out of range or non-finite"));
                 }
@@ -561,7 +596,7 @@ Result<void> Variant::TryConvertTo(VariantType target, AllocatorContext allocato
                 return Result<void>::Success();
             }
             if (target == VariantType::Bool) {
-                if (value != 0.0 && value != 1.0) {
+                if (!isfinite(value) || (value != 0.0 && value != 1.0)) {
                     return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument,
                                                            "lossy Float64->Bool conversion rejected"));
                 }
@@ -572,12 +607,11 @@ Result<void> Variant::TryConvertTo(VariantType target, AllocatorContext allocato
         }
         case VariantType::StringName: {
             if (target == VariantType::String) {
-                Variant temporary;
-                if (!temporary.TrySetString(allocator, StringNamePtr()->View())) {
-                    return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory,
-                                                           "String conversion allocation failed"));
+                Result<Variant> temporary = Variant::TryFromString(allocator, StringNamePtr()->View());
+                if (temporary.IsErr()) {
+                    return Result<void>::Failure(temporary.GetError());
                 }
-                out = std::move(temporary);
+                out = std::move(temporary.Value());
                 return Result<void>::Success();
             }
             break;

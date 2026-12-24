@@ -1,4 +1,5 @@
 #include <limits>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <utility>
@@ -475,12 +476,425 @@ NOVA_TEST_NOINLINE void Val03ConversionMatrix(TestContext& context) {
     NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0 && stringAllocator.ActiveBytes() == 0);
 }
 
+class CountingAllocator final : public IAllocator {
+public:
+    CountingAllocator() noexcept : m_instanceId(NextAllocatorInstanceId()) {}
+    ~CountingAllocator() override = default;
+
+    CountingAllocator(const CountingAllocator&) = delete;
+    CountingAllocator& operator=(const CountingAllocator&) = delete;
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_instanceId; }
+
+    [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        ++m_attempts;
+        if (m_failOnAttempt > 0 && static_cast<int64_t>(m_attempts) == m_failOnAttempt) {
+            ++m_failures;
+            return nullptr;
+        }
+        if (!IsValidAlignment(alignment)) {
+            ++m_failures;
+            return nullptr;
+        }
+        const size_t effective = alignment > alignof(Header) ? alignment : alignof(Header);
+        size_t total = 0;
+        if (!CheckAddSize(sizeof(Header), effective - 1, total) || !CheckAddSize(total, sizeBytes, total)) {
+            ++m_failures;
+            return nullptr;
+        }
+        void* base = malloc(total);
+        if (base == nullptr) {
+            ++m_failures;
+            return nullptr;
+        }
+        const uintptr_t start = reinterpret_cast<uintptr_t>(base) + sizeof(Header);
+        const uintptr_t aligned = (start + (effective - 1)) & ~(static_cast<uintptr_t>(effective) - 1);
+        Header header{kMagic, m_instanceId, sizeBytes, alignment, base};
+        memcpy(reinterpret_cast<void*>(aligned - sizeof(Header)), &header, sizeof(Header));
+        ++m_allocations;
+        ++m_activeBlocks;
+        m_activeBytes += sizeBytes;
+        return reinterpret_cast<void*>(aligned);
+    }
+
+    [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+            ++m_badDeallocs;
+            return false;
+        }
+        Header header{};
+        memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(Header)),
+               sizeof(Header));
+        if (header.magic != kMagic || header.owner != m_instanceId || header.size != sizeBytes ||
+            header.alignment != alignment) {
+            ++m_badDeallocs;
+            return false;
+        }
+        free(header.base);
+        ++m_deallocations;
+        --m_activeBlocks;
+        m_activeBytes -= sizeBytes;
+        return true;
+    }
+
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+    void FailAtOffset(uint64_t offsetFromNext) noexcept {
+        m_failOnAttempt = static_cast<int64_t>(m_attempts + offsetFromNext);
+    }
+    void AllowAll() noexcept { m_failOnAttempt = -1; }
+    [[nodiscard]] uint64_t Allocations() const noexcept { return m_allocations; }
+    [[nodiscard]] uint64_t Deallocations() const noexcept { return m_deallocations; }
+    [[nodiscard]] uint64_t BadDeallocs() const noexcept { return m_badDeallocs; }
+    [[nodiscard]] uint64_t ActiveBlocks() const noexcept { return m_activeBlocks; }
+    [[nodiscard]] uint64_t ActiveBytes() const noexcept { return m_activeBytes; }
+
+private:
+    struct Header {
+        uint64_t magic;
+        uint64_t owner;
+        size_t size;
+        size_t alignment;
+        void* base;
+    };
+    static constexpr uint64_t kMagic = UINT64_C(0x56414C434F554E54);
+
+    uint64_t m_instanceId = 0;
+    uint64_t m_attempts = 0;
+    uint64_t m_failures = 0;
+    uint64_t m_allocations = 0;
+    uint64_t m_deallocations = 0;
+    uint64_t m_badDeallocs = 0;
+    uint64_t m_activeBlocks = 0;
+    uint64_t m_activeBytes = 0;
+    int64_t m_failOnAttempt = -1;
+};
+
+NOVA_TEST_NOINLINE void AssignCopyAlias(Variant& dst, const Variant& src) noexcept { dst = src; }
+NOVA_TEST_NOINLINE void AssignMoveAlias(Variant& dst, Variant& src) noexcept { dst = std::move(src); }
+
+NOVA_TEST_NOINLINE void Val04Part1SelfAssignAndExactLifetimes(TestContext& context) {
+    CountingAllocator allocator;
+    {
+        // Trivial self-assignment.
+        Variant num = Variant::FromInt64(-123456789LL);
+        AssignCopyAlias(num, num);
+        int64_t i64 = 0;
+        NOVA_CHECK(context, num.TryGetInt64(i64) && i64 == -123456789LL);
+        AssignMoveAlias(num, num);
+        NOVA_CHECK(context, num.TryGetInt64(i64) && i64 == -123456789LL);
+
+        // String self-assignment (copy, move, TryCopyFrom) with exact alloc/dealloc tracking.
+        Variant str;
+        NOVA_CHECK(context, str.TrySetString(allocator.Context(), StringView("self-assign")));
+        NOVA_CHECK(context, allocator.Allocations() == 2 && allocator.Deallocations() == 0 &&
+                               allocator.ActiveBlocks() == 2 && str.StringUseCount() == 1);
+        AssignCopyAlias(str, str);
+        NOVA_CHECK(context, str.Type() == VariantType::String && str.AsStringView() == StringView("self-assign") &&
+                               str.StringUseCount() == 1 && allocator.Allocations() == 2 &&
+                               allocator.Deallocations() == 0);
+        AssignMoveAlias(str, str);
+        NOVA_CHECK(context, str.Type() == VariantType::String && str.AsStringView() == StringView("self-assign") &&
+                               str.StringUseCount() == 1 && allocator.Allocations() == 2 &&
+                               allocator.Deallocations() == 0);
+        NOVA_CHECK(context, str.TryCopyFrom(str).IsOk() && str.StringUseCount() == 1);
+
+        // Shared-payload copy-assign, TryCopyFrom, and move-assign between two distinct Variants.
+        Variant shared(str);
+        NOVA_CHECK(context, str.StringUseCount() == 2 && shared.StringUseCount() == 2 &&
+                               allocator.Allocations() == 2 && allocator.Deallocations() == 0);
+        AssignCopyAlias(shared, str);
+        NOVA_CHECK(context, str.StringUseCount() == 2 && shared.StringUseCount() == 2 &&
+                               shared.AsStringView() == StringView("self-assign"));
+        NOVA_CHECK(context, shared.TryCopyFrom(str).IsOk() && str.StringUseCount() == 2);
+        AssignMoveAlias(shared, str);
+        NOVA_CHECK(context, str.Type() == VariantType::Nil && str.StringUseCount() == 0 &&
+                               shared.Type() == VariantType::String && shared.StringUseCount() == 1 &&
+                               shared.AsStringView() == StringView("self-assign") &&
+                               allocator.Deallocations() == 0 && allocator.ActiveBlocks() == 2);
+
+        // Self-assignment on invalid tag does not crash; TryCopyFrom rejects.
+        Variant bad = Variant::FromInt64(1);
+        PokeTag(bad, 250);
+        AssignCopyAlias(bad, bad);
+        AssignMoveAlias(bad, bad);
+        NOVA_CHECK(context, ReadTag(bad) == 250);
+        const Result<void> badSelfCopy = bad.TryCopyFrom(bad);
+        NOVA_CHECK(context, badSelfCopy.IsErr() && badSelfCopy.Code() == ErrorCode::InvalidArgument);
+        bad.SetNil();
+
+        // Exact destructor/deallocation count across multiple copies, COW detach, and OOM on 1st AND 2nd allocation.
+        Variant keep;
+        NOVA_CHECK(context, keep.TrySetString(allocator.Context(), StringView("prior-value")));
+        const uint64_t allocsBeforeOom = allocator.Allocations();
+        const uint64_t deallocsBeforeOom = allocator.Deallocations();
+        // Fail on 1st allocation (VariantStringPayload control block).
+        allocator.FailAtOffset(1);
+        NOVA_CHECK(context, !keep.TrySetString(allocator.Context(), StringView("oom-control-block")));
+        NOVA_CHECK(context, keep.Type() == VariantType::String && keep.AsStringView() == StringView("prior-value") &&
+                               keep.StringUseCount() == 1 && allocator.Allocations() == allocsBeforeOom &&
+                               allocator.Deallocations() == deallocsBeforeOom);
+        allocator.FailAtOffset(1);
+        const Result<Variant> oom1 = Variant::TryFromString(allocator.Context(), StringView("oom-control-block"));
+        NOVA_CHECK(context, oom1.IsErr() && oom1.Code() == ErrorCode::OutOfMemory);
+
+        // Fail on 2nd allocation (inner String byte buffer after VariantStringPayload succeeded).
+        allocator.FailAtOffset(2);
+        NOVA_CHECK(context, !keep.TrySetString(allocator.Context(), StringView("oom-string-buffer")));
+        NOVA_CHECK(context, keep.Type() == VariantType::String && keep.AsStringView() == StringView("prior-value") &&
+                               keep.StringUseCount() == 1 && allocator.Allocations() == allocsBeforeOom + 1 &&
+                               allocator.Deallocations() == deallocsBeforeOom + 1);
+        allocator.FailAtOffset(2);
+        const Result<Variant> oom2 = Variant::TryFromString(allocator.Context(), StringView("oom-string-buffer"));
+        NOVA_CHECK(context, oom2.IsErr() && oom2.Code() == ErrorCode::OutOfMemory &&
+                               allocator.Allocations() == allocsBeforeOom + 2 &&
+                               allocator.Deallocations() == deallocsBeforeOom + 2);
+        allocator.AllowAll();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0 &&
+                           allocator.Allocations() == allocator.Deallocations() && allocator.BadDeallocs() == 0);
+}
+
+NOVA_TEST_NOINLINE void Val04Part2Utf8EmptyAndStaleStringName(TestContext& context) {
+    CountingAllocator allocator;
+    {
+        // Empty / null StringView variants succeed and allocate only the control block.
+        const Result<Variant> emptyDefault = Variant::TryFromString(allocator.Context(), StringView());
+        NOVA_CHECK(context, emptyDefault.IsOk() && emptyDefault.Value().Validate().IsOk() &&
+                               emptyDefault.Value().AsStringView().IsEmpty() && allocator.ActiveBlocks() == 1);
+        const Result<Variant> emptyLit = Variant::TryFromString(allocator.Context(), StringView(""));
+        NOVA_CHECK(context, emptyLit.IsOk() && emptyLit.Value().AsStringView().IsEmpty() &&
+                               allocator.ActiveBlocks() == 2);
+        const Result<Variant> nullNorm = Variant::TryFromString(allocator.Context(), StringView(nullptr, 16));
+        NOVA_CHECK(context, nullNorm.IsOk() && nullNorm.Value().AsStringView().IsEmpty() &&
+                               allocator.ActiveBlocks() == 3);
+
+        // Valid multi-byte UTF-8 and embedded NUL (valid per TEXT-01/TEXT-02).
+        const char utf8Bytes[] = "hi-\xE4\xB8\xAD\xE6\x96\x87-\xF0\x9F\x98\x80";
+        const Result<Variant> utf8Ok = Variant::TryFromString(allocator.Context(), StringView(utf8Bytes));
+        NOVA_CHECK(context, utf8Ok.IsOk() && utf8Ok.Value().Validate().IsOk() &&
+                               utf8Ok.Value().AsStringView() == StringView(utf8Bytes));
+        const char withNul[3] = {'a', '\0', 'b'};
+        const Result<Variant> nulOk = Variant::TryFromString(allocator.Context(), StringView(withNul, 3));
+        NOVA_CHECK(context, nulOk.IsOk() && nulOk.Value().Validate().IsOk() &&
+                               nulOk.Value().AsStringView() == StringView(withNul, 3));
+
+        // Invalid allocator rejected cleanly without touching prior value.
+        Variant guarded = Variant::FromInt64(77);
+        NOVA_CHECK(context, !guarded.TrySetString(AllocatorContext{}, StringView("no-alloc")));
+        int64_t sentinel = 0;
+        NOVA_CHECK(context, guarded.TryGetInt64(sentinel) && sentinel == 77);
+        const Result<Variant> badAlloc = Variant::TryFromString(AllocatorContext{}, StringView("no-alloc"));
+        NOVA_CHECK(context, badAlloc.IsErr() && badAlloc.Code() == ErrorCode::InvalidArgument);
+
+        // Invalid UTF-8 rejected by both TrySetString and TryFromString with zero allocations.
+        const uint64_t allocsBeforeInvalid = allocator.Allocations();
+        struct BadUtf8Case {
+            const unsigned char bytes[4];
+            size_t len;
+            uint32_t expectedOffset;
+        };
+        const BadUtf8Case badCases[] = {
+                {{0x41u, 0xFFu, 0u, 0u}, 2, 1u},              // invalid lead byte
+                {{0x80u, 0u, 0u, 0u}, 1, 0u},                 // stray continuation
+                {{0x41u, 0xE4u, 0x41u, 0xADu}, 4, 1u},        // invalid continuation
+                {{0xE4u, 0xB8u, 0u, 0u}, 2, 0u},              // truncated 3-byte sequence
+                {{0xC0u, 0x80u, 0u, 0u}, 2, 0u},              // overlong encoding
+                {{0xEDu, 0xA0u, 0x80u, 0u}, 3, 0u},           // UTF-16 surrogate
+                {{0xF4u, 0x90u, 0x80u, 0x80u}, 4, 0u},        // > U+10FFFF
+        };
+        NOVA_CHECK(context, guarded.TrySetString(allocator.Context(), StringView("preserved")));
+        const uint64_t allocsAfterPreserved = allocator.Allocations();
+        for (size_t i = 0; i < sizeof(badCases) / sizeof(badCases[0]); ++i) {
+            const StringView badView(reinterpret_cast<const char*>(badCases[i].bytes), badCases[i].len);
+            NOVA_CHECK(context, !guarded.TrySetString(allocator.Context(), badView));
+            NOVA_CHECK(context, guarded.AsStringView() == StringView("preserved"));
+            const Result<Variant> res = Variant::TryFromString(allocator.Context(), badView);
+            NOVA_CHECK(context, res.IsErr() && res.Code() == ErrorCode::InvalidEncoding &&
+                                   res.GetError().position == badCases[i].expectedOffset);
+        }
+        NOVA_CHECK(context, allocator.Allocations() == allocsAfterPreserved &&
+                               allocsAfterPreserved == allocsBeforeInvalid + 2);
+
+        // Stale StringName (after Clear() and after table destruction) fails closed.
+        Variant staleAfterDestroy;
+        {
+            TestAllocator internAlloc;
+            StringInternTable table(internAlloc.Context());
+            StringName emptySn;
+            NOVA_CHECK(context, table.TryIntern(StringView(""), emptySn));
+            Variant emptySnVar = Variant::FromStringName(emptySn);
+            NOVA_CHECK(context, emptySnVar.Validate().IsOk());
+            StringName gotEmpty;
+            NOVA_CHECK(context, emptySnVar.TryGetStringName(gotEmpty) && gotEmpty == emptySn);
+            Variant convertedEmpty;
+            NOVA_CHECK(context,
+                       emptySnVar.TryConvertTo(VariantType::String, allocator.Context(), convertedEmpty).IsOk() &&
+                               convertedEmpty.AsStringView().IsEmpty());
+
+            // Invalid allocator on StringName -> String returns InvalidArgument.
+            Variant outSentinel = Variant::FromInt64(88);
+            const Result<void> badAllocConv =
+                    emptySnVar.TryConvertTo(VariantType::String, AllocatorContext{}, outSentinel);
+            NOVA_CHECK(context, badAllocConv.IsErr() && badAllocConv.Code() == ErrorCode::InvalidArgument &&
+                                   outSentinel.TryGetInt64(sentinel) && sentinel == 88);
+
+            // Invalid UTF-8 interned in StringName -> String returns InvalidEncoding.
+            const unsigned char rawBad[2] = {0x41u, 0xFFu};
+            StringName badUtf8Sn;
+            NOVA_CHECK(context,
+                       table.TryIntern(StringView(reinterpret_cast<const char*>(rawBad), 2), badUtf8Sn));
+            const Result<void> badUtf8Conv =
+                    Variant::FromStringName(badUtf8Sn).TryConvertTo(VariantType::String, allocator.Context(),
+                                                                    outSentinel);
+            NOVA_CHECK(context, badUtf8Conv.IsErr() && badUtf8Conv.Code() == ErrorCode::InvalidEncoding &&
+                                   badUtf8Conv.GetError().position == 1u &&
+                                   outSentinel.TryGetInt64(sentinel) && sentinel == 88);
+
+            // Clear invalidates existing StringName handles.
+            StringName liveSn;
+            NOVA_CHECK(context, table.TryIntern(StringView("LiveName"), liveSn));
+            Variant clearedVar = Variant::FromStringName(liveSn);
+            NOVA_CHECK(context, clearedVar.Validate().IsOk());
+            table.Clear();
+            const Result<void> clearedVal = clearedVar.Validate();
+            NOVA_CHECK(context, clearedVal.IsErr() && clearedVal.Code() == ErrorCode::InvalidHandle);
+            StringName untouchedSn;
+            NOVA_CHECK(context, !clearedVar.TryGetStringName(untouchedSn) && !untouchedSn.IsValid());
+            const Result<void> clearedCopy = outSentinel.TryCopyFrom(clearedVar);
+            NOVA_CHECK(context, clearedCopy.IsErr() && clearedCopy.Code() == ErrorCode::InvalidHandle &&
+                                   outSentinel.TryGetInt64(sentinel) && sentinel == 88);
+            const Result<void> clearedConv =
+                    clearedVar.TryConvertTo(VariantType::String, allocator.Context(), outSentinel);
+            NOVA_CHECK(context, clearedConv.IsErr() && clearedConv.Code() == ErrorCode::InvalidHandle);
+
+            StringName doomedSn;
+            NOVA_CHECK(context, table.TryIntern(StringView("Doomed"), doomedSn));
+            staleAfterDestroy = Variant::FromStringName(doomedSn);
+            NOVA_CHECK(context, staleAfterDestroy.Validate().IsOk());
+        }
+        const Result<void> destroyedVal = staleAfterDestroy.Validate();
+        NOVA_CHECK(context, destroyedVal.IsErr() && destroyedVal.Code() == ErrorCode::InvalidHandle);
+        StringName outDestroyed;
+        NOVA_CHECK(context, !staleAfterDestroy.TryGetStringName(outDestroyed));
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0 &&
+                           allocator.Allocations() == allocator.Deallocations() && allocator.BadDeallocs() == 0);
+}
+
+NOVA_TEST_NOINLINE void Val04Part3NumericOverflowAndNanBoundaries(TestContext& context) {
+    TestAllocator allocator;
+    Variant out;
+    double d = 0.0;
+    int64_t i = 0;
+    bool b = false;
+
+    // Int64 -> Float64 exact boundaries vs lossy/overflowing boundaries (no UB on INT64_MAX rounding to 2^63).
+    const int64_t exactInt64s[] = {
+            std::numeric_limits<int64_t>::min(),
+            -(1LL << 53),
+            0LL,
+            (1LL << 53),
+            9223372036854774784LL, // 2^63 - 1024: largest IEEE-754 double < 2^63
+    };
+    for (size_t idx = 0; idx < sizeof(exactInt64s) / sizeof(exactInt64s[0]); ++idx) {
+        const Result<void> res = Variant::FromInt64(exactInt64s[idx])
+                                         .TryConvertTo(VariantType::Float64, allocator.Context(), out);
+        NOVA_CHECK(context, res.IsOk() && out.TryGetFloat64(d) && isfinite(d) &&
+                               d == static_cast<double>(exactInt64s[idx]));
+    }
+    const int64_t lossyInt64s[] = {
+            std::numeric_limits<int64_t>::min() + 1LL,
+            -(1LL << 53) - 1LL,
+            (1LL << 53) + 1LL,
+            9223372036854774785LL, // 2^63 - 1023
+            9223372036854775295LL, // INT64_MAX - 512 (rounds down)
+            9223372036854775296LL, // INT64_MAX - 511 (rounds up to +2^63!)
+            std::numeric_limits<int64_t>::max(),
+    };
+    for (size_t idx = 0; idx < sizeof(lossyInt64s) / sizeof(lossyInt64s[0]); ++idx) {
+        ExpectRejected(context, Variant::FromInt64(lossyInt64s[idx]), VariantType::Float64, allocator.Context());
+    }
+
+    // Float64 -> Int64 exact boundaries vs +2^63, below -2^63, NaN, -NaN, +/-Inf, subnormals.
+    const double exactFloats[] = {
+            -9223372036854775808.0, // -2^63 == INT64_MIN
+            9223372036854774784.0,  // 2^63 - 1024
+            -9007199254740992.0,
+            -0.0,
+            0.0,
+    };
+    const int64_t expectedFromFloats[] = {
+            std::numeric_limits<int64_t>::min(),
+            9223372036854774784LL,
+            -(1LL << 53),
+            0LL,
+            0LL,
+    };
+    for (size_t idx = 0; idx < sizeof(exactFloats) / sizeof(exactFloats[0]); ++idx) {
+        const Result<void> res = Variant::FromFloat64(exactFloats[idx])
+                                         .TryConvertTo(VariantType::Int64, allocator.Context(), out);
+        NOVA_CHECK(context, res.IsOk() && out.TryGetInt64(i) && i == expectedFromFloats[idx]);
+    }
+    const double badFloatsToInt[] = {
+            9223372036854775808.0,  // +2^63: exact out-of-range upper boundary
+            -9223372036854777856.0, // -2^63 - 2048: one ULP below INT64_MIN
+            std::numeric_limits<double>::quiet_NaN(),
+            -std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::denorm_min(),
+            -std::numeric_limits<double>::denorm_min(),
+            std::numeric_limits<double>::max(),
+            -std::numeric_limits<double>::max(),
+            -0.5,
+            0.9999999999999999,
+    };
+    for (size_t idx = 0; idx < sizeof(badFloatsToInt) / sizeof(badFloatsToInt[0]); ++idx) {
+        ExpectRejected(context, Variant::FromFloat64(badFloatsToInt[idx]), VariantType::Int64, allocator.Context());
+    }
+
+    // Float64 -> Bool: -0.0 succeeds (false); NaN/-NaN/+Inf/-Inf/subnormal/near-1 rejected.
+    NOVA_CHECK(context, Variant::FromFloat64(-0.0).TryConvertTo(VariantType::Bool, allocator.Context(), out).IsOk() &&
+                           out.TryGetBool(b) && !b);
+    const double badFloatsToBool[] = {
+            std::numeric_limits<double>::quiet_NaN(),
+            -std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+            std::numeric_limits<double>::denorm_min(),
+            -std::numeric_limits<double>::denorm_min(),
+            0.9999999999999999,
+            1.0000000000000002,
+    };
+    for (size_t idx = 0; idx < sizeof(badFloatsToBool) / sizeof(badFloatsToBool[0]); ++idx) {
+        ExpectRejected(context, Variant::FromFloat64(badFloatsToBool[idx]), VariantType::Bool, allocator.Context());
+    }
+
+    // Int64 -> Bool extreme bounds rejected; failed in-place conversion preserves source.
+    ExpectRejected(context, Variant::FromInt64(std::numeric_limits<int64_t>::min()), VariantType::Bool,
+                   allocator.Context());
+    ExpectRejected(context, Variant::FromInt64(std::numeric_limits<int64_t>::max()), VariantType::Bool,
+                   allocator.Context());
+    Variant inPlace = Variant::FromFloat64(std::numeric_limits<double>::infinity());
+    NOVA_CHECK(context, inPlace.TryConvertTo(VariantType::Int64, allocator.Context(), inPlace).IsErr());
+    NOVA_CHECK(context, inPlace.TryGetFloat64(d) && isinf(d) && d > 0.0);
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+NOVA_TEST_NOINLINE void Val04HardeningBoundaries(TestContext& context) {
+    Val04Part1SelfAssignAndExactLifetimes(context);
+    Val04Part2Utf8EmptyAndStaleStringName(context);
+    Val04Part3NumericOverflowAndNanBoundaries(context);
+}
+
 } // namespace
 
 void RunValueTests(TestContext& context) {
     RunCase(context, "VAL-01 fixed 32B Variant layout and invalid tag rejection", Val01FixedLayoutAndTagValidation);
     RunCase(context, "VAL-02 non-trivial String ownership/failure preservation", Val02NonTrivialOwnershipAndFailurePreservation);
     RunCase(context, "VAL-03 explicit conversion matrix", Val03ConversionMatrix);
+    RunCase(context, "VAL-04 hardening: self-assign, NaN/overflow, UTF-8, OOM rollback & lifetimes",
+            Val04HardeningBoundaries);
 }
 
 } // namespace nova::test

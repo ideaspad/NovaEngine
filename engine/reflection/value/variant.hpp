@@ -41,13 +41,15 @@ struct alignas(8) Variant {
     Variant& operator=(const Variant& other) noexcept;
     Variant& operator=(Variant&& other) noexcept {
         if (this != &other) {
+            const VariantType nextType = other.m_type;
+            const Payload nextData = other.m_data;
+            other.m_type = VariantType::Nil;
+            other.m_data = Payload{};
             if (m_type == VariantType::String) [[unlikely]] {
                 ReleaseStringPayload();
             }
-            m_type = other.m_type;
-            m_data = other.m_data;
-            other.m_type = VariantType::Nil;
-            other.m_data = Payload{};
+            m_type = nextType;
+            m_data = nextData;
         }
         return *this;
     }
