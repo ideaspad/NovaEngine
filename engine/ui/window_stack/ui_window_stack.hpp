@@ -654,6 +654,9 @@ public:
                                                     UiFixedText<256>& outText) const noexcept;
     [[nodiscard]] Result<void> SetWindowElementText(StringView windowId, StringView elementId,
                                                     StringView utf8Text) noexcept;
+    [[nodiscard]] Result<void> SetWindowElementRichText(StringView windowId, StringView elementId,
+                                                        StringView markupUtf8,
+                                                        const UiRichTextParseOptions* options = nullptr) noexcept;
     [[nodiscard]] Result<void> SetWindowElementVisible(StringView windowId, StringView elementId,
                                                        bool visible) noexcept;
     [[nodiscard]] Result<UiRectI> GetWindowElementRect(StringView windowId, StringView elementId) const noexcept;

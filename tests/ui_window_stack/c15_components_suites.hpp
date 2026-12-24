@@ -1,6 +1,6 @@
 #pragma once
 
-// C15/C16 Game UI Component Verification Suites (WSTACK-18..20):
+// C15/C16 Game UI Component Verification Suites (WSTACK-18..21):
 // - WSTACK-18: Theme token registry & transactional theme switching (Prepare/Commit/Rollback,
 //              layout invalidation, failure preservation, mid-prepare invalidation)
 // - WSTACK-19: Virtualized list / recycled viewport-window DataModel controller
@@ -9,6 +9,9 @@
 // - WSTACK-20: Standard game UI component helpers in UiWindowStack
 //              (toast/banner queue policy, tabbed panel state & focus restoration,
 //              modal confirm-dialog routing guard)
+// - WSTACK-21: Zero-STL safe rich-text inline span parser & RML sanitizer,
+//              virtualized chat log ring buffer (1,000-msg eviction, sticky bottom/unread,
+//              channel filter), and bounded input-history recall with draft preservation
 //
 // Zero-STL and zero-RmlUi per ADR-0012.
 
@@ -853,6 +856,389 @@ inline uint64_t RunSuite20() noexcept {
     if (g_failures == failBefore) {
         ++g_passedSuites;
         printf("PASS %s toast_policy=1 tab_focus_restore=1 confirm_routing_guard=1 fp=%016" PRIx64 "\n", kSuite, fp);
+    }
+    return fp;
+}
+
+inline bool ContainsSubstring(StringView haystack, StringView needle) noexcept {
+    if (needle.IsEmpty()) {
+        return true;
+    }
+    if (haystack.Size() < needle.Size() || haystack.Data() == nullptr || needle.Data() == nullptr) {
+        return false;
+    }
+    const size_t limit = haystack.Size() - needle.Size();
+    for (size_t i = 0u; i <= limit; ++i) {
+        if (memcmp(haystack.Data() + i, needle.Data(), needle.Size()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- WSTACK-21: Safe Rich-Text Parser/Sanitizer + Virtualized Chat Log + Input History Ring ----
+inline uint64_t RunSuite21() noexcept {
+    const char* kSuite = "WSTACK-21";
+    const uint64_t failBefore = g_failures;
+    uint64_t fp = kFnvOffset;
+
+    HeapAllocator heap{};
+    HeapAllocator chatHeap{};
+    {
+        const AllocatorContext alloc = MakeAllocatorContext(heap);
+        const AllocatorContext chatAlloc = MakeAllocatorContext(chatHeap);
+
+        // ==== Part A: Safe Rich-Text Inline Span Parser & RML Sanitizer ====
+        {
+            UiRichTextDocument doc(alloc);
+            const StringView richInput(
+                "Hello [b]Hero[/b] [i]of [color=#FF8800]Nova \xF0\x9F\x94\xA5[/color][/i] "
+                "[icon=sword_01] [link=item:excalibur_01][b]Excalibur[/b][/link]!");
+            CHECK(kSuite, ParseSafeRichText(richInput, alloc, doc).IsOk());
+            CHECK(kSuite, doc.unclosedTagCount == 0u && doc.malformedTagCount == 0u);
+            CHECK(kSuite, !doc.spanCapReached && !doc.depthCapReached && !doc.inputTruncated);
+            CHECK(kSuite, doc.maxObservedDepth == 2u);
+            CHECK(kSuite, doc.SpanCount() == 10u);
+
+            // Verify span styles, colors, icons, links, and UTF-8 emoji preservation.
+            CHECK(kSuite, doc.spans[0].style == UiRichTextStyleFlags::None &&
+                              doc.spans[0].text.Equals(StringView("Hello ")));
+            CHECK(kSuite, doc.spans[1].IsBold() && !doc.spans[1].IsItalic() &&
+                              doc.spans[1].text.Equals(StringView("Hero")));
+            CHECK(kSuite, doc.spans[3].IsItalic() && !doc.spans[3].HasColor() &&
+                              doc.spans[3].text.Equals(StringView("of ")));
+            const UiThemeColor orange{0xFFu, 0x88u, 0x00u, 0xFFu};
+            CHECK(kSuite, doc.spans[4].IsItalic() && doc.spans[4].HasColor() && doc.spans[4].color == orange &&
+                              doc.spans[4].text.Equals(StringView("Nova \xF0\x9F\x94\xA5")));
+            CHECK(kSuite, doc.spans[6].IsIcon() && doc.spans[6].iconId.Equals(StringView("sword_01")));
+            CHECK(kSuite, doc.spans[8].HasLink() && doc.spans[8].IsBold() &&
+                              doc.spans[8].linkId.Equals(StringView("item:excalibur_01")) &&
+                              doc.spans[8].text.Equals(StringView("Excalibur")));
+            CHECK(kSuite, doc.spans[9].style == UiRichTextStyleFlags::None &&
+                              doc.spans[9].text.Equals(StringView("!")));
+        }
+
+        // Re-verify exact rendered RML on clean markup + emoji + CJK.
+        {
+            UiRichTextDocument doc(alloc);
+            const StringView cleanMarkup(
+                "[b]Bold[/b] [color=#1A2B3C]CJK:\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x94\xA5[/color] "
+                "[icon=potion_hp] [link=item:42]Sword[/link]");
+            CHECK(kSuite, ParseSafeRichText(cleanMarkup, alloc, doc).IsOk());
+            CHECK(kSuite, doc.unclosedTagCount == 0u && doc.malformedTagCount == 0u);
+            String rml(alloc);
+            CHECK(kSuite, RenderRichTextToSafeRml(doc, rml).IsOk());
+            CHECK(kSuite, ContainsSubstring(rml.View(), StringView("font-weight: bold;")));
+            CHECK(kSuite, ContainsSubstring(rml.View(), StringView("color: #1a2b3c;")));
+            CHECK(kSuite, ContainsSubstring(rml.View(), StringView("data-icon-id=\"potion_hp\"")));
+            CHECK(kSuite, ContainsSubstring(rml.View(), StringView("data-link-id=\"item:42\"")));
+            CHECK(kSuite, ContainsSubstring(rml.View(), StringView("\xE4\xB8\xAD\xE6\x96\x87\xF0\x9F\x94\xA5")));
+            fp = FoldStr(fp, rml.View());
+        }
+
+        // Adversarial RML/HTML injection, unclosed tags, mismatched tags, malformed hex colors & IDs.
+        {
+            const StringView evilInput(
+                "<script>alert(1)</script>"
+                "<button onclick=\"steal()\">Click & 'win'</button>"
+                "[color=#123]short[/color]"
+                "[color=#GGGGGG]nonhex[/color]"
+                "[color=red]named[/color]"
+                "[color=#ff0000;onclick=evil()]cssinj[/color]"
+                "[icon=bad\"><script>]"
+                "[link=javascript:alert(1)]badjs[/link]"
+                "[b][i]overlap[/b]still_i[/i]"
+                "[/b]"
+                "[b][color=#00FF00]unclosed_tail");
+
+            UiRichTextDocument evilDoc(alloc);
+            CHECK(kSuite, ParseSafeRichText(evilInput, alloc, evilDoc).IsOk());
+            CHECK(kSuite, evilDoc.unclosedTagCount == 2u);
+            CHECK(kSuite, evilDoc.malformedTagCount >= 8u);
+
+            String safeRml(alloc);
+            CHECK(kSuite, RenderRichTextToSafeRml(evilDoc, safeRml).IsOk());
+            // ZERO raw dangerous tags or unescaped attributes may exist!
+            CHECK(kSuite, !ContainsSubstring(safeRml.View(), StringView("<script")));
+            CHECK(kSuite, !ContainsSubstring(safeRml.View(), StringView("<button")));
+            CHECK(kSuite, !ContainsSubstring(safeRml.View(), StringView("onclick=\"steal")));
+            CHECK(kSuite, !ContainsSubstring(safeRml.View(), StringView("data-link-id=\"javascript:")));
+            CHECK(kSuite, !ContainsSubstring(safeRml.View(), StringView("data-icon-id=\"bad")));
+            // Escaped entities MUST be present!
+            CHECK(kSuite, ContainsSubstring(safeRml.View(), StringView("&lt;script&gt;alert(1)&lt;/script&gt;")));
+            CHECK(kSuite, ContainsSubstring(safeRml.View(), StringView("&lt;button onclick=&quot;steal()&quot;&gt;")));
+            CHECK(kSuite, ContainsSubstring(safeRml.View(), StringView("&amp; &#39;win&#39;")));
+            // Unclosed [b][color=#00FF00] still emitted valid closed <span>!
+            CHECK(kSuite, ContainsSubstring(safeRml.View(), StringView("color: #00ff00;")));
+            CHECK(kSuite, ContainsSubstring(safeRml.View(), StringView("unclosed_tail</span>")));
+            fp = FoldStr(fp, safeRml.View());
+        }
+
+        // Deterministic span cap & nesting depth cap.
+        {
+            UiRichTextParseOptions capOpts{};
+            capOpts.maxSpans = 4u;
+            capOpts.maxDepth = 2u;
+            capOpts.maxInputBytes = 512u;
+
+            UiRichTextDocument capDoc(alloc);
+            const StringView deepInput(
+                "[b][i][color=#112233][link=p1]deep[/link][/color][/i][/b]"
+                "[b]s1[/b][i]s2[/i][b]s3[/b][i]s4[/i][b]s5[/b]");
+            CHECK(kSuite, ParseSafeRichText(deepInput, alloc, capDoc, &capOpts).IsOk());
+            CHECK(kSuite, capDoc.depthCapReached && capDoc.maxObservedDepth == 2u);
+            CHECK(kSuite, capDoc.spanCapReached && capDoc.SpanCount() == 4u && capDoc.droppedSpanCount > 0u);
+            fp = FoldU64(fp, capDoc.SpanCount());
+            fp = FoldU64(fp, capDoc.droppedSpanCount);
+        }
+
+        // ==== Part B: Live RmlUi DOM Verification + Virtualized Chat Log + Input History ====
+        RhiFixture fx;
+        CHECK(kSuite, fx.Init(alloc));
+
+        UiSystem ui;
+        UiSystemConfig uiCfg{};
+        uiCfg.allocator = alloc;
+        uiCfg.device = fx.device.Get();
+        uiCfg.graphics2D = &fx.g2d;
+        CHECK(kSuite, ui.Initialize(uiCfg).IsOk());
+        RegisterBaseVirtualFiles(kSuite, ui);
+
+        const UiContextHandle ctx = ui.CreateContext(StringView("ws21_chat_ctx"), 1280, 720, 1.0f).Value();
+
+        // Live RmlUi injection test via UiWindowStack::SetWindowElementRichText.
+        {
+            static const char* kChatPreviewRml =
+                "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head>"
+                "<body><div id=\"chat_box\" class=\"detail-panel\">"
+                "<div id=\"rich_msg\" class=\"title\">Initial</div>"
+                "</div></body></rml>";
+            CHECK(kSuite, ui.SetMemoryFile(StringView("chat_preview.rml"), StringView(kChatPreviewRml)).IsOk());
+
+            UiWindowStack stack;
+            UiWindowStackConfig sCfg{};
+            sCfg.allocator = alloc;
+            sCfg.uiSystem = &ui;
+            sCfg.context = ctx;
+            CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+
+            UiWindowDesc wDesc{};
+            wDesc.windowId = StringView("chat_preview");
+            wDesc.mode = UiWindowMode::Overlay;
+            wDesc.rmlPath = StringView("chat_preview.rml");
+            CHECK(kSuite, stack.PushWindow(wDesc).IsOk());
+
+            const StringView livePayload(
+                "Hi <script>boom()</script><button id=\"evil_btn\" onclick=\"x()\">Bad</button> "
+                "[b][color=#FFAA00]Safe[/color][/b] [icon=gem_blue]");
+            CHECK(kSuite, stack.SetWindowElementRichText(StringView("chat_preview"), StringView("rich_msg"),
+                                                         livePayload).IsOk());
+
+            UiDomSnapshot snap{};
+            CHECK(kSuite, stack.CaptureWindowDomSnapshot(StringView("chat_preview"), alloc, snap).IsOk());
+            // Injected <button id="evil_btn"> or <script> MUST NOT exist as DOM nodes!
+            CHECK(kSuite, snap.FindById(StringView("evil_btn")) == nullptr);
+            uint32_t spanCount = 0u;
+            for (size_t i = 0u; i < snap.nodes.Size(); ++i) {
+                CHECK(kSuite, !snap.nodes[i].tag.Equals(StringView("script")));
+                CHECK(kSuite, !snap.nodes[i].tag.Equals(StringView("button")));
+                if (snap.nodes[i].tag.Equals(StringView("span"))) {
+                    ++spanCount;
+                }
+            }
+            CHECK(kSuite, spanCount >= 2u);
+            fp = FoldU64(fp, spanCount);
+
+            stack.Shutdown();
+        }
+
+        // Virtualized Chat Log: 1,000-message ring eviction (cap 200) + 16-slot recycled DOM pool!
+        constexpr uint32_t kChanWorld = 1u << 0u;
+        constexpr uint32_t kChanParty = 1u << 1u;
+        constexpr uint32_t kChanSystem = 1u << 2u;
+
+        UiChatLogController chat;
+        // Negative config checks.
+        {
+            UiChatLogConfig bad{};
+            bad.allocator = chatAlloc;
+            bad.maxMessages = 0u;
+            CHECK(kSuite, chat.Initialize(bad).Code() == ErrorCode::InvalidArgument);
+            bad.maxMessages = 99999u;
+            CHECK(kSuite, chat.Initialize(bad).Code() == ErrorCode::InvalidArgument);
+        }
+
+        UiChatLogConfig chatCfg{};
+        chatCfg.allocator = chatAlloc;
+        chatCfg.maxMessages = 200u;
+        chatCfg.maxInputHistory = 4u;
+        chatCfg.viewportHeightPx = 192.0f; // 8 visible rows at 24px stride
+        chatCfg.rowStridePx = 24.0f;
+        chatCfg.overscanRows = 2u;
+        chatCfg.maxPoolRows = 16u;
+        chatCfg.initialChannelMask = 0xFFFFFFFFu;
+        CHECK(kSuite, chat.Initialize(chatCfg).IsOk());
+        CHECK(kSuite, chat.IsInitialized() && chat.IsPinnedToBottom() && chat.GetUnreadCount() == 0u);
+
+        CHECK(kSuite, chat.BindToDataModel(&ui, ctx, StringView("chat_vlist")).IsOk());
+        CHECK(kSuite, chat.IsBoundToDataModel());
+
+        String chatRml(alloc);
+        CHECK(kSuite, chatRml.TryAssign(StringView(
+            "<rml><head><style>"
+            "body { font-family: NovaCJK; font-size: 16px; width: 1280px; height: 720px; }"
+            ".chat-vp { position: relative; width: 420px; height: 192px; overflow: hidden; }"
+            ".chat-row { display: block; width: 400px; height: 24px; }"
+            "</style></head><body data-model=\"chat_vlist\">"
+            "<div id=\"chat_meta\">{{ total_count }}:{{ render_start }}..{{ render_end }}</div>"
+            "<div id=\"chat_vp\" class=\"chat-vp\">")));
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            char rowBuf[192]{};
+            const int n = snprintf(rowBuf, sizeof(rowBuf),
+                                   "<div id=\"crow_%u\" class=\"chat-row\" data-if=\"slot_%u_active\">{{ slot_%u_text }}</div>",
+                                   static_cast<unsigned>(s), static_cast<unsigned>(s), static_cast<unsigned>(s));
+            CHECK(kSuite, chatRml.TryAppend(StringView(rowBuf, static_cast<size_t>(n))));
+        }
+        CHECK(kSuite, chatRml.TryAppend(StringView("</div></body></rml>")));
+
+        const Result<UiDocumentHandle> chatDoc =
+            ui.LoadDocumentFromMemory(ctx, chatRml.View(), StringView("chat_vlist.rml"));
+        CHECK(kSuite, chatDoc.IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+
+        // Steady-state 1,000-message flood into 200-message ring: ZERO heap allocations in chatHeap!
+        const uint64_t chatAllocsBeforeFlood = chatHeap.TotalAllocationCount();
+        for (uint32_t m = 1u; m <= 1000u; ++m) {
+            const uint32_t chan = (m % 5u == 0u) ? kChanSystem : ((m % 2u == 0u) ? kChanParty : kChanWorld);
+            char msgBuf[96]{};
+            const int len = snprintf(msgBuf, sizeof(msgBuf), "Msg #%u [b]hello[/b]", static_cast<unsigned>(m));
+            const Result<uint64_t> idRes =
+                chat.PushMessage(chan, StringView("Player"), StringView(msgBuf, static_cast<size_t>(len)),
+                                 static_cast<uint64_t>(m) * 100u);
+            CHECK(kSuite, idRes.IsOk() && idRes.Value() == static_cast<uint64_t>(m));
+        }
+        CHECK(kSuite, chatHeap.TotalAllocationCount() == chatAllocsBeforeFlood);
+        CHECK(kSuite, chat.GetStoredMessageCount() == 200u);
+        CHECK(kSuite, chat.GetFilteredMessageCount() == 200u);
+        CHECK(kSuite, chat.GetStats().evictedCount == 800u);
+        CHECK(kSuite, chat.IsPinnedToBottom());
+        CHECK(kSuite, chat.GetUnreadCount() == 0u);
+        CHECK(kSuite, chat.GetFilteredMessage(0u) != nullptr && chat.GetFilteredMessage(0u)->messageId == 801u);
+        CHECK(kSuite, chat.GetFilteredMessage(199u) != nullptr && chat.GetFilteredMessage(199u)->messageId == 1000u);
+        CHECK(kSuite, chat.FindMessageById(800u) == nullptr);
+        CHECK(kSuite, chat.FindMessageById(801u) != nullptr);
+
+        // Sync to DataModel and verify bounded DOM (< 32 nodes) at bottom of 200-entry virtualized window!
+        CHECK(kSuite, chat.SyncDataModel().IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx).IsOk());
+        const UiVirtualListRange bottomRg = chat.GetVirtualListRange();
+        CHECK(kSuite, bottomRg.totalItemCount == 200u && bottomRg.visibleStart == 192u && bottomRg.visibleEnd == 200u);
+        CHECK(kSuite, bottomRg.activeSlotCount <= 16u);
+        UiDomSnapshot chatSnap{};
+        CHECK(kSuite, ui.CaptureDomSnapshot(ctx, chatDoc.Value(), alloc, chatSnap).IsOk());
+        CHECK(kSuite, chatSnap.nodes.Size() < 32u);
+        const UiDomNodeSnapshot* chatMeta = chatSnap.FindById(StringView("chat_meta"));
+        CHECK(kSuite, chatMeta != nullptr && chatMeta->text.Equals(StringView("200:190..200")));
+
+        // Sticky bottom vs unread counter when scrolled up!
+        CHECK(kSuite, chat.SetScrollOffset(480.0f).IsOk()); // Row 20 -> unpinned from bottom
+        CHECK(kSuite, !chat.IsPinnedToBottom());
+        CHECK(kSuite, chat.GetUnreadCount() == 0u);
+        const float scrollBeforeUnread = chat.GetVirtualListRange().scrollOffsetPx;
+
+        // Restrict filter to World|Party so System messages don't inflate unread count.
+        CHECK(kSuite, chat.SetChannelFilterMask(kChanWorld | kChanParty).IsOk());
+        // Still scrolled up; push 3 Party messages and 2 System (filtered-out) messages!
+        CHECK(kSuite, chat.SetScrollOffset(240.0f).IsOk());
+        CHECK(kSuite, !chat.IsPinnedToBottom());
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            CHECK(kSuite, chat.PushMessage(kChanParty, StringView("Ally"), StringView("Ready!"), 200000u + k).IsOk());
+        }
+        CHECK(kSuite, chat.GetUnreadCount() == 3u);
+        CHECK(kSuite, !chat.IsPinnedToBottom());
+        // Filtered-out channel MUST NOT increment unreadCount!
+        CHECK(kSuite, chat.PushMessage(kChanSystem, StringView("Sys"), StringView("Maintenance"), 200010u).IsOk());
+        CHECK(kSuite, chat.PushMessage(kChanSystem, StringView("Sys"), StringView("Ping"), 200011u).IsOk());
+        CHECK(kSuite, chat.GetUnreadCount() == 3u);
+        CHECK(kSuite, scrollBeforeUnread > 0.0f);
+
+        // ScrollToBottom re-pins and clears unreadCount!
+        CHECK(kSuite, chat.ScrollToBottom().IsOk());
+        CHECK(kSuite, chat.IsPinnedToBottom() && chat.GetUnreadCount() == 0u);
+        CHECK(kSuite, chat.PushMessage(kChanParty, StringView("Ally"), StringView("Go!"), 200012u).IsOk());
+        CHECK(kSuite, chat.IsPinnedToBottom() && chat.GetUnreadCount() == 0u);
+
+        // Channel filter mask checks (zero heap allocations!).
+        CHECK(kSuite, chat.SetChannelFilterMask(kChanSystem).IsOk());
+        const uint32_t sysCount = chat.GetFilteredMessageCount();
+        CHECK(kSuite, sysCount > 0u && sysCount < 200u);
+        for (uint32_t idx = 0u; idx < sysCount; ++idx) {
+            const UiChatMessage* mPtr = chat.GetFilteredMessage(idx);
+            CHECK(kSuite, mPtr != nullptr && (mPtr->channelBit & kChanSystem) != 0u);
+        }
+        CHECK(kSuite, chat.SetChannelFilterMask(kChanParty | kChanSystem).IsOk());
+        const uint32_t partySysCount = chat.GetFilteredMessageCount();
+        CHECK(kSuite, partySysCount > sysCount);
+        CHECK(kSuite, chat.SetChannelFilterMask(0xFFFFFFFFu).IsOk());
+        CHECK(kSuite, chat.GetFilteredMessageCount() == 200u);
+        CHECK(kSuite, chatHeap.TotalAllocationCount() == chatAllocsBeforeFlood);
+
+        // Bounded input-history recall (cap 4) + draft preservation (zero heap allocations!).
+        CHECK(kSuite, chat.PushInputHistory(StringView("/cmd1")).IsOk());
+        CHECK(kSuite, chat.PushInputHistory(StringView("/cmd2")).IsOk());
+        CHECK(kSuite, chat.PushInputHistory(StringView("/cmd3")).IsOk());
+        CHECK(kSuite, chat.PushInputHistory(StringView("/cmd4")).IsOk());
+        CHECK(kSuite, chat.PushInputHistory(StringView("/cmd5")).IsOk());
+        CHECK(kSuite, chat.PushInputHistory(StringView("/cmd6")).IsOk());
+        CHECK(kSuite, chat.GetInputHistoryCount() == 4u && chat.GetInputHistoryCursor() == -1);
+        CHECK(kSuite, chatHeap.TotalAllocationCount() == chatAllocsBeforeFlood);
+
+        UiFixedText<256> recalled{};
+        // Pressing DOWN while at draft does nothing.
+        CHECK(kSuite, !chat.RecallNextHistory(recalled));
+
+        // Pressing UP saves draft "my unsent draft" and walks newest -> oldest (/cmd6 -> /cmd3).
+        CHECK(kSuite, chat.RecallPrevHistory(StringView("my unsent draft"), recalled) &&
+                          recalled.Equals(StringView("/cmd6")));
+        CHECK(kSuite, chat.GetSavedDraft() == StringView("my unsent draft") && chat.GetInputHistoryCursor() == 0);
+        CHECK(kSuite, chat.RecallPrevHistory(recalled.View(), recalled) && recalled.Equals(StringView("/cmd5")));
+        CHECK(kSuite, chat.RecallPrevHistory(recalled.View(), recalled) && recalled.Equals(StringView("/cmd4")));
+        CHECK(kSuite, chat.RecallPrevHistory(recalled.View(), recalled) && recalled.Equals(StringView("/cmd3")));
+        // At oldest entry: further UP clamps and returns false.
+        CHECK(kSuite, !chat.RecallPrevHistory(recalled.View(), recalled) && recalled.Equals(StringView("/cmd3")));
+
+        // Pressing DOWN walks oldest -> newest -> restores exact saved draft!
+        CHECK(kSuite, chat.RecallNextHistory(recalled) && recalled.Equals(StringView("/cmd4")));
+        CHECK(kSuite, chat.RecallNextHistory(recalled) && recalled.Equals(StringView("/cmd5")));
+        CHECK(kSuite, chat.RecallNextHistory(recalled) && recalled.Equals(StringView("/cmd6")));
+        CHECK(kSuite, chat.RecallNextHistory(recalled) && recalled.Equals(StringView("my unsent draft")));
+        CHECK(kSuite, chat.GetInputHistoryCursor() == -1);
+        CHECK(kSuite, !chat.RecallNextHistory(recalled));
+
+        // Verify zero allocations across entire flood + filter + history lifecycle!
+        CHECK(kSuite, chatHeap.TotalAllocationCount() == chatAllocsBeforeFlood);
+
+        const UiChatLogStats cSt = chat.GetStats();
+        fp = FoldU64(fp, cSt.totalPushed);
+        fp = FoldU64(fp, cSt.evictedCount);
+        fp = FoldU64(fp, cSt.storedMessageCount);
+        fp = FoldU64(fp, cSt.inputHistoryCount);
+        fp = FoldU64(fp, sysCount);
+        fp = FoldU64(fp, partySysCount);
+
+        chat.Shutdown();
+        CHECK(kSuite, ui.CloseDocument(ctx, chatDoc.Value()).IsOk());
+        CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        ui.Shutdown();
+    }
+    VerifyZeroLeaks(kSuite, chatHeap);
+    VerifyZeroLeaks(kSuite, heap);
+
+    if (g_failures == failBefore) {
+        ++g_passedSuites;
+        printf("PASS %s richtext_sanitized=1 chat_ring_1000=1 sticky_unread_filter=1 history_draft=1 "
+               "fp=%016" PRIx64 "\n",
+               kSuite, fp);
     }
     return fp;
 }

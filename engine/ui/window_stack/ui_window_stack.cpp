@@ -7383,6 +7383,38 @@ Result<void> UiWindowStack::SetWindowElementText(StringView windowId, StringView
     return Result<void>::Success();
 }
 
+Result<void> UiWindowStack::SetWindowElementRichText(StringView windowId, StringView elementId, StringView markupUtf8,
+                                                     const UiRichTextParseOptions* options) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (!IsValidUtf8NoNul(markupUtf8)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid UTF-8 rich text", 5));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    const int32_t orderIdx = m_impl->FindOrderIndexById(windowId);
+    if (orderIdx < 0) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
+    }
+    WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    Rml::Element* el = FindElementByIdSafe(ws.document, elementId);
+    if (el == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "elementId not found", 4));
+    }
+    String safeRml(m_impl->allocator);
+    Result<void> renderRes = RenderRichTextToSafeRml(markupUtf8, m_impl->allocator, safeRml, options);
+    if (renderRes.IsErr()) {
+        return renderRes;
+    }
+    el->SetInnerRML(MakeRmlString(safeRml.View()));
+    ws.document->UpdateDocument();
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    return Result<void>::Success();
+}
+
 Result<void> UiWindowStack::SetWindowElementVisible(StringView windowId, StringView elementId, bool visible) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));

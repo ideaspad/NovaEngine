@@ -1674,4 +1674,1190 @@ UiVirtualListStats UiVirtualizedListController::GetStats() const noexcept {
     return IsInitialized() ? m_impl->stats : UiVirtualListStats{};
 }
 
+// ---- Safe Rich-Text Inline Span Parser & RML Sanitizer (C15) ----
+
+namespace {
+
+enum class RichTextTagKind : uint8_t {
+    Bold = 0,
+    Italic = 1,
+    Color = 2,
+    Link = 3,
+};
+
+struct RichTextStyleFrame {
+    RichTextTagKind kind = RichTextTagKind::Bold;
+    UiThemeColor color{255u, 255u, 255u, 255u};
+    UiFixedText<64> linkId{};
+};
+
+[[nodiscard]] bool IsAsciiHexDigit(char c, uint8_t& outNibble) noexcept {
+    if (c >= '0' && c <= '9') {
+        outNibble = static_cast<uint8_t>(c - '0');
+        return true;
+    }
+    if (c >= 'a' && c <= 'f') {
+        outNibble = static_cast<uint8_t>(10 + (c - 'a'));
+        return true;
+    }
+    if (c >= 'A' && c <= 'F') {
+        outNibble = static_cast<uint8_t>(10 + (c - 'A'));
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool ParseStrictHexRgb(StringView value, UiThemeColor& outColor) noexcept {
+    if (value.Size() != 7u || value.Data() == nullptr || value.Data()[0] != '#') {
+        return false;
+    }
+    uint8_t nib[6]{};
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (!IsAsciiHexDigit(value.Data()[i + 1u], nib[i])) {
+            return false;
+        }
+    }
+    outColor.r = static_cast<uint8_t>((nib[0] << 4u) | nib[1]);
+    outColor.g = static_cast<uint8_t>((nib[2] << 4u) | nib[3]);
+    outColor.b = static_cast<uint8_t>((nib[4] << 4u) | nib[5]);
+    outColor.a = 255u;
+    return true;
+}
+
+[[nodiscard]] bool StartsWithCaseInsensitive(StringView text, const char* prefix, size_t prefixLen) noexcept {
+    if (text.Size() < prefixLen || text.Data() == nullptr) {
+        return false;
+    }
+    for (size_t i = 0u; i < prefixLen; ++i) {
+        char c = text.Data()[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (c != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsSafeRichTextIdentifier(StringView id) noexcept {
+    if (id.IsEmpty() || id.Size() >= 64u || id.Data() == nullptr) {
+        return false;
+    }
+    if (StartsWithCaseInsensitive(id, "javascript:", 11u) || StartsWithCaseInsensitive(id, "vbscript:", 9u) ||
+        StartsWithCaseInsensitive(id, "data:", 5u)) {
+        return false;
+    }
+    for (size_t i = 0u; i < id.Size(); ++i) {
+        const char c = id.Data()[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+                        c == '-' || c == '.' || c == ':';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] size_t FloorUtf8Boundary(StringView text, size_t maxBytes) noexcept {
+    if (maxBytes >= text.Size()) {
+        return text.Size();
+    }
+    size_t pos = maxBytes;
+    while (pos > 0u && (static_cast<uint8_t>(text.Data()[pos]) & 0xC0u) == 0x80u) {
+        --pos;
+    }
+    return pos;
+}
+
+[[nodiscard]] bool AppendXmlEscaped(String& out, StringView text) noexcept {
+    if (text.IsEmpty() || text.Data() == nullptr) {
+        return true;
+    }
+    const char* data = text.Data();
+    const size_t len = text.Size();
+    size_t chunkStart = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        const char* replacement = nullptr;
+        size_t repLen = 0u;
+        switch (data[i]) {
+            case '&':
+                replacement = "&amp;";
+                repLen = 5u;
+                break;
+            case '<':
+                replacement = "&lt;";
+                repLen = 4u;
+                break;
+            case '>':
+                replacement = "&gt;";
+                repLen = 4u;
+                break;
+            case '"':
+                replacement = "&quot;";
+                repLen = 6u;
+                break;
+            case '\'':
+                replacement = "&#39;";
+                repLen = 5u;
+                break;
+            default:
+                break;
+        }
+        if (replacement != nullptr) {
+            if (i > chunkStart && !out.TryAppend(StringView(data + chunkStart, i - chunkStart))) {
+                return false;
+            }
+            if (!out.TryAppend(StringView(replacement, repLen))) {
+                return false;
+            }
+            chunkStart = i + 1u;
+        }
+    }
+    if (chunkStart < len && !out.TryAppend(StringView(data + chunkStart, len - chunkStart))) {
+        return false;
+    }
+    return true;
+}
+
+void RecomputeActiveStyle(const RichTextStyleFrame* stack, uint32_t depth, UiRichTextStyleFlags& outFlags,
+                          UiThemeColor& outColor, UiFixedText<64>& outLinkId) noexcept {
+    outFlags = UiRichTextStyleFlags::None;
+    outColor = UiThemeColor{255u, 255u, 255u, 255u};
+    outLinkId.Clear();
+    for (uint32_t i = 0u; i < depth; ++i) {
+        switch (stack[i].kind) {
+            case RichTextTagKind::Bold:
+                outFlags = outFlags | UiRichTextStyleFlags::Bold;
+                break;
+            case RichTextTagKind::Italic:
+                outFlags = outFlags | UiRichTextStyleFlags::Italic;
+                break;
+            case RichTextTagKind::Color:
+                outFlags = outFlags | UiRichTextStyleFlags::HasColor;
+                outColor = stack[i].color;
+                break;
+            case RichTextTagKind::Link:
+                outFlags = outFlags | UiRichTextStyleFlags::HasLink;
+                outLinkId = stack[i].linkId;
+                break;
+        }
+    }
+}
+
+} // namespace
+
+Result<void> ParseSafeRichText(StringView markupUtf8, AllocatorContext allocator, UiRichTextDocument& outDoc,
+                               const UiRichTextParseOptions* options) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "valid allocator required", 1));
+    }
+    if (!markupUtf8.IsEmpty() && markupUtf8.Data() == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "null markup buffer", 2));
+    }
+    if (!ValidateUtf8(markupUtf8.Data(), markupUtf8.Size()).IsValid() ||
+        (!markupUtf8.IsEmpty() && memchr(markupUtf8.Data(), 0, markupUtf8.Size()) != nullptr)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid UTF-8 rich text", 3));
+    }
+
+    UiRichTextParseOptions opts{};
+    if (options != nullptr) {
+        opts = *options;
+    }
+    if (opts.maxSpans == 0u) {
+        opts.maxSpans = UiRichTextParseOptions::kDefaultMaxSpans;
+    } else if (opts.maxSpans > UiRichTextParseOptions::kHardMaxSpans) {
+        opts.maxSpans = UiRichTextParseOptions::kHardMaxSpans;
+    }
+    if (opts.maxDepth == 0u) {
+        opts.maxDepth = UiRichTextParseOptions::kDefaultMaxDepth;
+    } else if (opts.maxDepth > UiRichTextParseOptions::kHardMaxDepth) {
+        opts.maxDepth = UiRichTextParseOptions::kHardMaxDepth;
+    }
+    if (opts.maxInputBytes == 0u) {
+        opts.maxInputBytes = UiRichTextParseOptions::kDefaultMaxInputBytes;
+    } else if (opts.maxInputBytes > UiRichTextParseOptions::kHardMaxInputBytes) {
+        opts.maxInputBytes = UiRichTextParseOptions::kHardMaxInputBytes;
+    }
+
+    outDoc = UiRichTextDocument(allocator);
+    if (markupUtf8.IsEmpty()) {
+        return Result<void>::Success();
+    }
+
+    size_t parseLen = markupUtf8.Size();
+    if (parseLen > opts.maxInputBytes) {
+        parseLen = FloorUtf8Boundary(markupUtf8, opts.maxInputBytes);
+        outDoc.inputTruncated = true;
+    }
+    const StringView input(markupUtf8.Data(), parseLen);
+
+    RichTextStyleFrame styleStack[UiRichTextParseOptions::kHardMaxDepth]{};
+    uint32_t stackDepth = 0u;
+    UiRichTextStyleFlags curStyle = UiRichTextStyleFlags::None;
+    UiThemeColor curColor{255u, 255u, 255u, 255u};
+    UiFixedText<64> curLinkId{};
+
+    UiRichTextSpan pending{};
+    bool hasPending = false;
+
+    auto pushCompletedSpan = [&](const UiRichTextSpan& span) noexcept -> Result<void> {
+        if (outDoc.spans.Size() >= opts.maxSpans) {
+            outDoc.spanCapReached = true;
+            ++outDoc.droppedSpanCount;
+            return Result<void>::Success();
+        }
+        if (outDoc.spans.Size() == outDoc.spans.Capacity()) {
+            const size_t nextCap = outDoc.spans.Capacity() == 0u
+                                       ? (opts.maxSpans < 16u ? opts.maxSpans : 16u)
+                                       : (outDoc.spans.Capacity() * 2u < opts.maxSpans ? outDoc.spans.Capacity() * 2u
+                                                                                        : opts.maxSpans);
+            if (!outDoc.spans.Reserve(nextCap)) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text span allocation failed", 4));
+            }
+        }
+        if (!outDoc.spans.TryPushBack(span)) {
+            return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text span push failed", 5));
+        }
+        return Result<void>::Success();
+    };
+
+    auto flushPending = [&]() noexcept -> Result<void> {
+        if (!hasPending || pending.text.IsEmpty()) {
+            hasPending = false;
+            pending = UiRichTextSpan{};
+            return Result<void>::Success();
+        }
+        Result<void> r = pushCompletedSpan(pending);
+        hasPending = false;
+        pending = UiRichTextSpan{};
+        return r;
+    };
+
+    auto appendTextSlice = [&](size_t srcOffset, StringView slice) noexcept -> Result<void> {
+        size_t pos = 0u;
+        while (pos < slice.Size()) {
+            if (!hasPending) {
+                pending = UiRichTextSpan{};
+                pending.style = curStyle;
+                pending.color = curColor;
+                pending.linkId = curLinkId;
+                pending.sourceOffset = static_cast<uint32_t>(srcOffset + pos);
+                pending.sourceLength = 0u;
+                hasPending = true;
+            }
+            const size_t avail = (sizeof(pending.text.data) - 1u) - static_cast<size_t>(pending.text.length);
+            if (avail == 0u) {
+                Result<void> r = flushPending();
+                if (r.IsErr()) return r;
+                continue;
+            }
+            const StringView rem(slice.Data() + pos, slice.Size() - pos);
+            size_t chunkLen = rem.Size() <= avail ? rem.Size() : FloorUtf8Boundary(rem, avail);
+            if (chunkLen == 0u) {
+                // Current pending span cannot fit the next multi-byte UTF-8 sequence; flush and start fresh.
+                Result<void> r = flushPending();
+                if (r.IsErr()) return r;
+                continue;
+            }
+            pending.text.Append(StringView(rem.Data(), chunkLen));
+            pending.sourceLength += static_cast<uint32_t>(chunkLen);
+            pos += chunkLen;
+        }
+        return Result<void>::Success();
+    };
+
+    auto closeTagKind = [&](RichTextTagKind kind) noexcept -> bool {
+        for (int32_t idx = static_cast<int32_t>(stackDepth) - 1; idx >= 0; --idx) {
+            if (styleStack[idx].kind == kind) {
+                if (static_cast<uint32_t>(idx) + 1u != stackDepth) {
+                    ++outDoc.malformedTagCount;
+                }
+                for (uint32_t shift = static_cast<uint32_t>(idx); shift + 1u < stackDepth; ++shift) {
+                    styleStack[shift] = styleStack[shift + 1u];
+                }
+                --stackDepth;
+                RecomputeActiveStyle(styleStack, stackDepth, curStyle, curColor, curLinkId);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    size_t i = 0u;
+    while (i < input.Size()) {
+        if (input.Data()[i] != '[') {
+            const size_t start = i;
+            while (i < input.Size() && input.Data()[i] != '[') {
+                ++i;
+            }
+            Result<void> r = appendTextSlice(start, StringView(input.Data() + start, i - start));
+            if (r.IsErr()) return r;
+            continue;
+        }
+
+        // Scan for a matching ']' within a reasonable tag bound; abort early on nested '[' or newline.
+        constexpr size_t kMaxTagScanBytes = 96u;
+        size_t closeBracket = input.Size();
+        const size_t scanLimit = (i + kMaxTagScanBytes) < input.Size() ? (i + kMaxTagScanBytes) : input.Size();
+        for (size_t j = i + 1u; j < scanLimit; ++j) {
+            const char c = input.Data()[j];
+            if (c == ']') {
+                closeBracket = j;
+                break;
+            }
+            if (c == '[' || c == '\n' || c == '\r') {
+                break;
+            }
+        }
+
+        if (closeBracket >= input.Size()) {
+            // Unclosed '[' bracket -> treat '[' literally as plain text.
+            ++outDoc.malformedTagCount;
+            Result<void> r = appendTextSlice(i, StringView(input.Data() + i, 1u));
+            if (r.IsErr()) return r;
+            ++i;
+            continue;
+        }
+
+        const StringView tagBody(input.Data() + i + 1u, closeBracket - (i + 1u));
+        const StringView rawTag(input.Data() + i, (closeBracket - i) + 1u);
+
+        bool handledTag = false;
+        bool emitLiterally = false;
+
+        if (tagBody == StringView("b")) {
+            handledTag = true;
+            Result<void> r = flushPending();
+            if (r.IsErr()) return r;
+            if (stackDepth < opts.maxDepth) {
+                styleStack[stackDepth] = RichTextStyleFrame{RichTextTagKind::Bold, UiThemeColor{}, UiFixedText<64>{}};
+                ++stackDepth;
+                if (stackDepth > outDoc.maxObservedDepth) {
+                    outDoc.maxObservedDepth = stackDepth;
+                }
+                RecomputeActiveStyle(styleStack, stackDepth, curStyle, curColor, curLinkId);
+            } else {
+                outDoc.depthCapReached = true;
+                ++outDoc.malformedTagCount;
+            }
+        } else if (tagBody == StringView("/b")) {
+            Result<void> r = flushPending();
+            if (r.IsErr()) return r;
+            if (closeTagKind(RichTextTagKind::Bold)) {
+                handledTag = true;
+            } else {
+                ++outDoc.malformedTagCount;
+                emitLiterally = true;
+            }
+        } else if (tagBody == StringView("i")) {
+            handledTag = true;
+            Result<void> r = flushPending();
+            if (r.IsErr()) return r;
+            if (stackDepth < opts.maxDepth) {
+                styleStack[stackDepth] = RichTextStyleFrame{RichTextTagKind::Italic, UiThemeColor{}, UiFixedText<64>{}};
+                ++stackDepth;
+                if (stackDepth > outDoc.maxObservedDepth) {
+                    outDoc.maxObservedDepth = stackDepth;
+                }
+                RecomputeActiveStyle(styleStack, stackDepth, curStyle, curColor, curLinkId);
+            } else {
+                outDoc.depthCapReached = true;
+                ++outDoc.malformedTagCount;
+            }
+        } else if (tagBody == StringView("/i")) {
+            Result<void> r = flushPending();
+            if (r.IsErr()) return r;
+            if (closeTagKind(RichTextTagKind::Italic)) {
+                handledTag = true;
+            } else {
+                ++outDoc.malformedTagCount;
+                emitLiterally = true;
+            }
+        } else if (tagBody.Size() > 6u && memcmp(tagBody.Data(), "color=", 6u) == 0) {
+            const StringView colorVal(tagBody.Data() + 6u, tagBody.Size() - 6u);
+            UiThemeColor parsedColor{};
+            if (ParseStrictHexRgb(colorVal, parsedColor)) {
+                handledTag = true;
+                Result<void> r = flushPending();
+                if (r.IsErr()) return r;
+                if (stackDepth < opts.maxDepth) {
+                    styleStack[stackDepth] = RichTextStyleFrame{RichTextTagKind::Color, parsedColor, UiFixedText<64>{}};
+                    ++stackDepth;
+                    if (stackDepth > outDoc.maxObservedDepth) {
+                        outDoc.maxObservedDepth = stackDepth;
+                    }
+                    RecomputeActiveStyle(styleStack, stackDepth, curStyle, curColor, curLinkId);
+                } else {
+                    outDoc.depthCapReached = true;
+                    ++outDoc.malformedTagCount;
+                }
+            } else {
+                ++outDoc.malformedTagCount;
+                emitLiterally = true;
+            }
+        } else if (tagBody == StringView("/color")) {
+            Result<void> r = flushPending();
+            if (r.IsErr()) return r;
+            if (closeTagKind(RichTextTagKind::Color)) {
+                handledTag = true;
+            } else {
+                ++outDoc.malformedTagCount;
+                emitLiterally = true;
+            }
+        } else if (tagBody.Size() > 5u && memcmp(tagBody.Data(), "link=", 5u) == 0) {
+            const StringView linkVal(tagBody.Data() + 5u, tagBody.Size() - 5u);
+            if (IsSafeRichTextIdentifier(linkVal)) {
+                handledTag = true;
+                Result<void> r = flushPending();
+                if (r.IsErr()) return r;
+                if (stackDepth < opts.maxDepth) {
+                    RichTextStyleFrame frame{};
+                    frame.kind = RichTextTagKind::Link;
+                    frame.linkId.Assign(linkVal);
+                    styleStack[stackDepth] = frame;
+                    ++stackDepth;
+                    if (stackDepth > outDoc.maxObservedDepth) {
+                        outDoc.maxObservedDepth = stackDepth;
+                    }
+                    RecomputeActiveStyle(styleStack, stackDepth, curStyle, curColor, curLinkId);
+                } else {
+                    outDoc.depthCapReached = true;
+                    ++outDoc.malformedTagCount;
+                }
+            } else {
+                ++outDoc.malformedTagCount;
+                emitLiterally = true;
+            }
+        } else if (tagBody == StringView("/link")) {
+            Result<void> r = flushPending();
+            if (r.IsErr()) return r;
+            if (closeTagKind(RichTextTagKind::Link)) {
+                handledTag = true;
+            } else {
+                ++outDoc.malformedTagCount;
+                emitLiterally = true;
+            }
+        } else if (tagBody.Size() > 5u && memcmp(tagBody.Data(), "icon=", 5u) == 0) {
+            const StringView iconVal(tagBody.Data() + 5u, tagBody.Size() - 5u);
+            if (IsSafeRichTextIdentifier(iconVal)) {
+                handledTag = true;
+                Result<void> r = flushPending();
+                if (r.IsErr()) return r;
+                UiRichTextSpan iconSpan{};
+                iconSpan.style = UiRichTextStyleFlags::IsIcon;
+                if (HasRichTextStyle(curStyle, UiRichTextStyleFlags::HasLink)) {
+                    iconSpan.style = iconSpan.style | UiRichTextStyleFlags::HasLink;
+                    iconSpan.linkId = curLinkId;
+                }
+                iconSpan.iconId.Assign(iconVal);
+                iconSpan.sourceOffset = static_cast<uint32_t>(i);
+                iconSpan.sourceLength = static_cast<uint32_t>(rawTag.Size());
+                r = pushCompletedSpan(iconSpan);
+                if (r.IsErr()) return r;
+            } else {
+                ++outDoc.malformedTagCount;
+                emitLiterally = true;
+            }
+        } else {
+            ++outDoc.malformedTagCount;
+            emitLiterally = true;
+        }
+
+        if (!handledTag || emitLiterally) {
+            Result<void> r = appendTextSlice(i, rawTag);
+            if (r.IsErr()) return r;
+        }
+        i = closeBracket + 1u;
+    }
+
+    Result<void> flushRes = flushPending();
+    if (flushRes.IsErr()) {
+        return flushRes;
+    }
+    outDoc.unclosedTagCount = stackDepth;
+    return Result<void>::Success();
+}
+
+Result<void> RenderRichTextToSafeRml(const UiRichTextDocument& doc, String& outRml) noexcept {
+    outRml.Clear();
+    for (size_t i = 0u; i < doc.spans.Size(); ++i) {
+        const UiRichTextSpan& span = doc.spans.Data()[i];
+        if (span.IsIcon()) {
+            if (!IsSafeRichTextIdentifier(span.iconId.View())) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "unsafe rich-text iconId", 1));
+            }
+            const bool hasLink = span.HasLink() && IsSafeRichTextIdentifier(span.linkId.View());
+            if (!outRml.TryAppend(StringView(hasLink ? "<span class=\"rt-icon rt-link\" data-icon-id=\""
+                                                     : "<span class=\"rt-icon\" data-icon-id=\"")) ||
+                !outRml.TryAppend(span.iconId.View()) || !outRml.TryAppend(StringView("\""))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 2));
+            }
+            if (hasLink) {
+                if (!outRml.TryAppend(StringView(" data-link-id=\"")) || !outRml.TryAppend(span.linkId.View()) ||
+                    !outRml.TryAppend(StringView("\""))) {
+                    return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 3));
+                }
+            }
+            if (!outRml.TryAppend(StringView("></span>"))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 4));
+            }
+            continue;
+        }
+
+        const bool isBold = span.IsBold();
+        const bool isItalic = span.IsItalic();
+        const bool hasColor = span.HasColor();
+        const bool hasLink = span.HasLink();
+        if (hasLink && !IsSafeRichTextIdentifier(span.linkId.View())) {
+            return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "unsafe rich-text linkId", 5));
+        }
+
+        if (!isBold && !isItalic && !hasColor && !hasLink) {
+            if (!AppendXmlEscaped(outRml, span.text.View())) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML escape OOM", 6));
+            }
+            continue;
+        }
+
+        if (!outRml.TryAppend(StringView("<span"))) {
+            return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 7));
+        }
+
+        if (isBold || isItalic || hasLink) {
+            if (!outRml.TryAppend(StringView(" class=\""))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 8));
+            }
+            bool needSpace = false;
+            if (isBold) {
+                if (!outRml.TryAppend(StringView("rt-b"))) {
+                    return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 9));
+                }
+                needSpace = true;
+            }
+            if (isItalic) {
+                if (!outRml.TryAppend(StringView(needSpace ? " rt-i" : "rt-i"))) {
+                    return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 10));
+                }
+                needSpace = true;
+            }
+            if (hasLink) {
+                if (!outRml.TryAppend(StringView(needSpace ? " rt-link" : "rt-link"))) {
+                    return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 11));
+                }
+            }
+            if (!outRml.TryAppend(StringView("\""))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 12));
+            }
+        }
+
+        if (isBold || isItalic || hasColor) {
+            if (!outRml.TryAppend(StringView(" style=\""))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 13));
+            }
+            if (isBold && !outRml.TryAppend(StringView("font-weight: bold;"))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 14));
+            }
+            if (isItalic && !outRml.TryAppend(StringView("font-style: italic;"))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 15));
+            }
+            if (hasColor) {
+                char colorCss[32]{};
+                const int n = snprintf(colorCss, sizeof(colorCss), "color: #%02x%02x%02x;",
+                                       static_cast<unsigned>(span.color.r), static_cast<unsigned>(span.color.g),
+                                       static_cast<unsigned>(span.color.b));
+                if (!outRml.TryAppend(StringView(colorCss, static_cast<size_t>(n)))) {
+                    return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 16));
+                }
+            }
+            if (!outRml.TryAppend(StringView("\""))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 17));
+            }
+        }
+
+        if (hasLink) {
+            if (!outRml.TryAppend(StringView(" data-link-id=\"")) || !outRml.TryAppend(span.linkId.View()) ||
+                !outRml.TryAppend(StringView("\""))) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 18));
+            }
+        }
+
+        if (!outRml.TryAppend(StringView(">")) || !AppendXmlEscaped(outRml, span.text.View()) ||
+            !outRml.TryAppend(StringView("</span>"))) {
+            return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "rich-text RML append OOM", 19));
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> RenderRichTextToSafeRml(StringView markupUtf8, AllocatorContext allocator, String& outRml,
+                                     const UiRichTextParseOptions* options) noexcept {
+    UiRichTextDocument doc(allocator);
+    Result<void> parseRes = ParseSafeRichText(markupUtf8, allocator, doc, options);
+    if (parseRes.IsErr()) {
+        return parseRes;
+    }
+    return RenderRichTextToSafeRml(doc, outRml);
+}
+
+// ---- Virtualized Chat Log & Input History Controller (C15) ----
+
+struct UiChatLogImpl {
+    AllocatorContext allocator{};
+    bool initialized = false;
+
+    uint32_t maxMessages = 0u;
+    uint32_t maxInputHistory = 0u;
+    float bottomStickyEpsilonPx = 2.0f;
+
+    // Pre-allocated bounded ring buffer for chat messages (zero steady-state allocs).
+    Array<UiChatMessage> ring;
+    uint32_t ringHead = 0u;
+    uint32_t ringCount = 0u;
+    uint64_t nextMessageId = 1u;
+    uint64_t totalPushed = 0u;
+    uint64_t evictedCount = 0u;
+
+    // Pre-allocated O(1) chronological ring buffer of filtered slot indices into `ring`.
+    Array<uint32_t> filteredRing;
+    uint32_t filteredHead = 0u;
+    uint32_t filteredCount = 0u;
+    uint32_t channelFilterMask = 0xFFFFFFFFu;
+
+    bool pinnedToBottom = true;
+    uint32_t unreadCount = 0u;
+
+    UiVirtualizedListController virtualList{};
+
+    // Pre-allocated bounded ring buffer for input history + draft preservation.
+    Array<UiFixedText<256>> historyRing;
+    uint32_t historyHead = 0u;
+    uint32_t historyCount = 0u;
+    int32_t historyCursor = -1;
+    UiFixedText<256> savedDraft{};
+
+    explicit UiChatLogImpl(AllocatorContext alloc) noexcept
+        : allocator(alloc), ring(alloc), filteredRing(alloc), historyRing(alloc) {}
+
+    [[nodiscard]] const UiChatMessage* GetFilteredMessageAt(uint32_t filteredIdx) const noexcept {
+        if (filteredIdx >= filteredCount || maxMessages == 0u) {
+            return nullptr;
+        }
+        const uint32_t fPos = (filteredHead + filteredIdx) % maxMessages;
+        const uint32_t slot = filteredRing.Data()[fPos];
+        return &ring.Data()[slot];
+    }
+
+    [[nodiscard]] const UiFixedText<256>& GetHistoryFromNewest(uint32_t offsetFromNewest) const noexcept {
+        const uint32_t chronologicalOffset = (historyCount - 1u) - offsetFromNewest;
+        const uint32_t slot = (historyHead + chronologicalOffset) % maxInputHistory;
+        return historyRing.Data()[slot];
+    }
+
+    void RebuildFilteredRing() noexcept {
+        filteredHead = 0u;
+        filteredCount = 0u;
+        for (uint32_t i = 0u; i < ringCount; ++i) {
+            const uint32_t slot = (ringHead + i) % maxMessages;
+            if ((ring.Data()[slot].channelBit & channelFilterMask) != 0u) {
+                filteredRing.Data()[filteredCount++] = slot;
+            }
+        }
+    }
+
+    void RefreshPinStateFromScroll() noexcept {
+        const UiVirtualListRange rg = virtualList.GetRange();
+        const bool atBottom = (rg.maxScrollOffsetPx <= 0.0f) ||
+                              (rg.scrollOffsetPx >= (rg.maxScrollOffsetPx - bottomStickyEpsilonPx));
+        pinnedToBottom = atBottom;
+        if (pinnedToBottom) {
+            unreadCount = 0u;
+        }
+    }
+
+    static bool ProvideChatVirtualItem(void* userData, uint32_t itemIndex, UiVirtualListItemData& outItem) noexcept {
+        const UiChatLogImpl* self = static_cast<const UiChatLogImpl*>(userData);
+        if (self == nullptr) {
+            return false;
+        }
+        const UiChatMessage* msg = self->GetFilteredMessageAt(itemIndex);
+        if (msg == nullptr) {
+            return false;
+        }
+        outItem.stableKey = msg->messageId;
+        outItem.primaryText.Clear();
+        if (!msg->sender.IsEmpty()) {
+            outItem.primaryText.Append(msg->sender.View());
+            outItem.primaryText.Append(StringView(": "));
+        }
+        outItem.primaryText.Append(msg->rawText.View());
+        outItem.secondaryText.Assign(msg->sender.View());
+        outItem.badgeValue = static_cast<int32_t>(msg->channelBit);
+        outItem.enabled = true;
+        return true;
+    }
+};
+
+UiChatLogController::~UiChatLogController() { Shutdown(); }
+
+Result<void> UiChatLogController::Initialize(const UiChatLogConfig& config) noexcept {
+    Shutdown();
+    if (!config.allocator.IsValid()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "valid allocator required", 1));
+    }
+    if (config.maxMessages == 0u || config.maxMessages > kMaxMessagesHardLimit) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "maxMessages out of bounds", 2));
+    }
+    if (config.maxInputHistory > kMaxInputHistoryHardLimit) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "maxInputHistory exceeds limit", 3));
+    }
+    if (!std::isfinite(config.bottomStickyEpsilonPx) || config.bottomStickyEpsilonPx < 0.0f) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "bottomStickyEpsilonPx must be >= 0", 4));
+    }
+
+    void* mem = config.allocator.AllocateRaw(sizeof(UiChatLogImpl), alignof(UiChatLogImpl));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "UiChatLogImpl OOM", 5));
+    }
+    UiChatLogImpl* impl = ::new (mem) UiChatLogImpl(config.allocator);
+
+    auto cleanup = [&]() noexcept {
+        impl->~UiChatLogImpl();
+        config.allocator.DeallocateRaw(impl, sizeof(UiChatLogImpl), alignof(UiChatLogImpl));
+    };
+
+    if (!impl->ring.Reserve(config.maxMessages) || !impl->filteredRing.Reserve(config.maxMessages)) {
+        cleanup();
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "chat ring allocation failed", 6));
+    }
+    for (uint32_t i = 0u; i < config.maxMessages; ++i) {
+        (void)impl->ring.TryPushBack(UiChatMessage{});
+        (void)impl->filteredRing.TryPushBack(0u);
+    }
+
+    if (config.maxInputHistory > 0u) {
+        if (!impl->historyRing.Reserve(config.maxInputHistory)) {
+            cleanup();
+            return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "chat history ring OOM", 7));
+        }
+        for (uint32_t i = 0u; i < config.maxInputHistory; ++i) {
+            (void)impl->historyRing.TryPushBack(UiFixedText<256>{});
+        }
+    }
+
+    UiVirtualListConfig vCfg{};
+    vCfg.allocator = config.allocator;
+    vCfg.viewportHeightPx = config.viewportHeightPx;
+    vCfg.itemStridePx = config.rowStridePx;
+    vCfg.overscanRows = config.overscanRows;
+    vCfg.maxPoolRows = config.maxPoolRows;
+    vCfg.totalItemCount = 0u;
+    Result<void> vRes = impl->virtualList.Initialize(vCfg);
+    if (vRes.IsErr()) {
+        cleanup();
+        return vRes;
+    }
+    impl->virtualList.SetItemProvider(&UiChatLogImpl::ProvideChatVirtualItem, impl);
+
+    impl->initialized = true;
+    impl->maxMessages = config.maxMessages;
+    impl->maxInputHistory = config.maxInputHistory;
+    impl->bottomStickyEpsilonPx = config.bottomStickyEpsilonPx;
+    impl->channelFilterMask = config.initialChannelMask;
+    impl->pinnedToBottom = true;
+    impl->unreadCount = 0u;
+    impl->historyCursor = -1;
+    m_impl = impl;
+    return Result<void>::Success();
+}
+
+void UiChatLogController::Shutdown() noexcept {
+    if (m_impl == nullptr) {
+        return;
+    }
+    UiChatLogImpl* impl = m_impl;
+    m_impl = nullptr;
+    const AllocatorContext alloc = impl->allocator;
+    impl->~UiChatLogImpl();
+    alloc.DeallocateRaw(impl, sizeof(UiChatLogImpl), alignof(UiChatLogImpl));
+}
+
+bool UiChatLogController::IsInitialized() const noexcept { return m_impl != nullptr && m_impl->initialized; }
+
+Result<void> UiChatLogController::BindToDataModel(UiSystem* uiSystem, UiContextHandle context,
+                                                  StringView modelName) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    UiVirtualListModelBindingConfig cfg{};
+    cfg.uiSystem = uiSystem;
+    cfg.context = context;
+    cfg.modelName = modelName;
+    cfg.itemProvider = &UiChatLogImpl::ProvideChatVirtualItem;
+    cfg.itemProviderUserData = m_impl;
+    return m_impl->virtualList.BindToDataModel(cfg);
+}
+
+void UiChatLogController::UnbindDataModel() noexcept {
+    if (IsInitialized()) {
+        m_impl->virtualList.UnbindDataModel();
+    }
+}
+
+bool UiChatLogController::IsBoundToDataModel() const noexcept {
+    return IsInitialized() && m_impl->virtualList.IsBoundToDataModel();
+}
+
+Result<uint32_t> UiChatLogController::SyncDataModel() noexcept {
+    if (!IsInitialized()) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    return m_impl->virtualList.SyncDataModel();
+}
+
+Result<uint64_t> UiChatLogController::PushMessage(uint32_t channelBit, StringView sender, StringView rawText,
+                                                  uint64_t timestampMs) noexcept {
+    if (!IsInitialized()) {
+        return Result<uint64_t>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    if (channelBit == 0u) {
+        return Result<uint64_t>::Failure(MakeUiError(ErrorCode::InvalidArgument, "channelBit must be non-zero", 2));
+    }
+    if (!ValidFieldText(sender) || !ValidFieldText(rawText)) {
+        return Result<uint64_t>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid UTF-8 chat text", 3));
+    }
+
+    bool evictedFromFiltered = false;
+    uint32_t writeSlot = 0u;
+    if (m_impl->ringCount == m_impl->maxMessages) {
+        writeSlot = m_impl->ringHead;
+        if (m_impl->filteredCount > 0u && m_impl->filteredRing.Data()[m_impl->filteredHead] == writeSlot) {
+            m_impl->filteredHead = (m_impl->filteredHead + 1u) % m_impl->maxMessages;
+            --m_impl->filteredCount;
+            evictedFromFiltered = true;
+        }
+        m_impl->ringHead = (m_impl->ringHead + 1u) % m_impl->maxMessages;
+        ++m_impl->evictedCount;
+    } else {
+        writeSlot = (m_impl->ringHead + m_impl->ringCount) % m_impl->maxMessages;
+        ++m_impl->ringCount;
+    }
+
+    const uint64_t assignedId = m_impl->nextMessageId++;
+    UiChatMessage& dst = m_impl->ring.Data()[writeSlot];
+    dst.messageId = assignedId;
+    dst.timestampMs = timestampMs;
+    dst.channelBit = channelBit;
+    dst.sender.Assign(sender);
+    dst.rawText.Assign(rawText);
+    ++m_impl->totalPushed;
+
+    const bool matchesFilter = (channelBit & m_impl->channelFilterMask) != 0u;
+    if (matchesFilter) {
+        const uint32_t insertPos = (m_impl->filteredHead + m_impl->filteredCount) % m_impl->maxMessages;
+        m_impl->filteredRing.Data()[insertPos] = writeSlot;
+        ++m_impl->filteredCount;
+    }
+
+    if (evictedFromFiltered) {
+        const UiVirtualListRange rgBefore = m_impl->virtualList.GetRange();
+        Result<void> remRes = m_impl->virtualList.NotifyItemsRemoved(0u, 1u);
+        if (remRes.IsErr()) {
+            return Result<uint64_t>::Failure(remRes.GetError());
+        }
+        if (!m_impl->pinnedToBottom) {
+            const float shifted = rgBefore.scrollOffsetPx > rgBefore.itemStridePx
+                                      ? (rgBefore.scrollOffsetPx - rgBefore.itemStridePx)
+                                      : 0.0f;
+            Result<void> scRes = m_impl->virtualList.SetScrollOffset(shifted);
+            if (scRes.IsErr()) {
+                return Result<uint64_t>::Failure(scRes.GetError());
+            }
+        }
+    }
+
+    if (matchesFilter) {
+        const uint32_t prevVirtualCount = m_impl->virtualList.GetRange().totalItemCount;
+        Result<void> insRes = m_impl->virtualList.NotifyItemsInserted(prevVirtualCount, 1u);
+        if (insRes.IsErr()) {
+            return Result<uint64_t>::Failure(insRes.GetError());
+        }
+        if (m_impl->pinnedToBottom) {
+            const float bottomOff = m_impl->virtualList.GetRange().maxScrollOffsetPx;
+            Result<void> scRes = m_impl->virtualList.SetScrollOffset(bottomOff);
+            if (scRes.IsErr()) {
+                return Result<uint64_t>::Failure(scRes.GetError());
+            }
+            m_impl->unreadCount = 0u;
+        } else {
+            ++m_impl->unreadCount;
+        }
+    }
+
+    return Result<uint64_t>::Success(assignedId);
+}
+
+void UiChatLogController::ClearMessages() noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    m_impl->ringHead = 0u;
+    m_impl->ringCount = 0u;
+    m_impl->filteredHead = 0u;
+    m_impl->filteredCount = 0u;
+    m_impl->unreadCount = 0u;
+    m_impl->pinnedToBottom = true;
+    (void)m_impl->virtualList.SetTotalItemCount(0u);
+    m_impl->virtualList.InvalidateAllItems();
+}
+
+Result<void> UiChatLogController::SetChannelFilterMask(uint32_t channelMask) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    if (m_impl->channelFilterMask == channelMask) {
+        return Result<void>::Success();
+    }
+    m_impl->channelFilterMask = channelMask;
+    m_impl->RebuildFilteredRing();
+    Result<void> cntRes = m_impl->virtualList.SetTotalItemCount(m_impl->filteredCount);
+    if (cntRes.IsErr()) {
+        return cntRes;
+    }
+    m_impl->virtualList.InvalidateAllItems();
+    if (m_impl->pinnedToBottom) {
+        const float bottomOff = m_impl->virtualList.GetRange().maxScrollOffsetPx;
+        Result<void> scRes = m_impl->virtualList.SetScrollOffset(bottomOff);
+        if (scRes.IsErr()) {
+            return scRes;
+        }
+        m_impl->unreadCount = 0u;
+    } else {
+        m_impl->RefreshPinStateFromScroll();
+    }
+    return Result<void>::Success();
+}
+
+uint32_t UiChatLogController::GetChannelFilterMask() const noexcept {
+    return IsInitialized() ? m_impl->channelFilterMask : 0u;
+}
+
+Result<void> UiChatLogController::SetScrollOffset(float scrollOffsetPx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    Result<void> r = m_impl->virtualList.SetScrollOffset(scrollOffsetPx);
+    if (r.IsErr()) {
+        return r;
+    }
+    m_impl->RefreshPinStateFromScroll();
+    return Result<void>::Success();
+}
+
+Result<void> UiChatLogController::ScrollBy(float deltaPx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    Result<void> r = m_impl->virtualList.ScrollBy(deltaPx);
+    if (r.IsErr()) {
+        return r;
+    }
+    m_impl->RefreshPinStateFromScroll();
+    return Result<void>::Success();
+}
+
+Result<void> UiChatLogController::ScrollToBottom() noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    const float bottomOff = m_impl->virtualList.GetRange().maxScrollOffsetPx;
+    Result<void> r = m_impl->virtualList.SetScrollOffset(bottomOff);
+    if (r.IsErr()) {
+        return r;
+    }
+    m_impl->pinnedToBottom = true;
+    m_impl->unreadCount = 0u;
+    return Result<void>::Success();
+}
+
+Result<void> UiChatLogController::SetViewportHeight(float viewportHeightPx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    Result<void> r = m_impl->virtualList.SetViewportHeight(viewportHeightPx);
+    if (r.IsErr()) {
+        return r;
+    }
+    if (m_impl->pinnedToBottom) {
+        return ScrollToBottom();
+    }
+    m_impl->RefreshPinStateFromScroll();
+    return Result<void>::Success();
+}
+
+Result<void> UiChatLogController::SetRowStride(float rowStridePx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    Result<void> r = m_impl->virtualList.SetItemStride(rowStridePx);
+    if (r.IsErr()) {
+        return r;
+    }
+    if (m_impl->pinnedToBottom) {
+        return ScrollToBottom();
+    }
+    m_impl->RefreshPinStateFromScroll();
+    return Result<void>::Success();
+}
+
+void UiChatLogController::MarkAllRead() noexcept {
+    if (IsInitialized()) {
+        m_impl->unreadCount = 0u;
+    }
+}
+
+bool UiChatLogController::IsPinnedToBottom() const noexcept { return IsInitialized() && m_impl->pinnedToBottom; }
+
+uint32_t UiChatLogController::GetUnreadCount() const noexcept { return IsInitialized() ? m_impl->unreadCount : 0u; }
+
+uint32_t UiChatLogController::GetStoredMessageCount() const noexcept {
+    return IsInitialized() ? m_impl->ringCount : 0u;
+}
+
+uint32_t UiChatLogController::GetFilteredMessageCount() const noexcept {
+    return IsInitialized() ? m_impl->filteredCount : 0u;
+}
+
+const UiChatMessage* UiChatLogController::GetFilteredMessage(uint32_t filteredIndex) const noexcept {
+    return IsInitialized() ? m_impl->GetFilteredMessageAt(filteredIndex) : nullptr;
+}
+
+const UiChatMessage* UiChatLogController::FindMessageById(uint64_t messageId) const noexcept {
+    if (!IsInitialized() || messageId == 0u || m_impl->ringCount == 0u) {
+        return nullptr;
+    }
+    for (uint32_t i = 0u; i < m_impl->ringCount; ++i) {
+        const uint32_t slot = (m_impl->ringHead + i) % m_impl->maxMessages;
+        if (m_impl->ring.Data()[slot].messageId == messageId) {
+            return &m_impl->ring.Data()[slot];
+        }
+    }
+    return nullptr;
+}
+
+UiVirtualListRange UiChatLogController::GetVirtualListRange() const noexcept {
+    return IsInitialized() ? m_impl->virtualList.GetRange() : UiVirtualListRange{};
+}
+
+Span<const UiVirtualListRowBinding> UiChatLogController::GetPoolBindings() const noexcept {
+    return IsInitialized() ? m_impl->virtualList.GetPoolBindings() : Span<const UiVirtualListRowBinding>{};
+}
+
+const UiVirtualizedListController* UiChatLogController::GetVirtualList() const noexcept {
+    return IsInitialized() ? &m_impl->virtualList : nullptr;
+}
+
+UiChatLogStats UiChatLogController::GetStats() const noexcept {
+    if (!IsInitialized()) {
+        return UiChatLogStats{};
+    }
+    UiChatLogStats st{};
+    st.totalPushed = m_impl->totalPushed;
+    st.evictedCount = m_impl->evictedCount;
+    st.storedMessageCount = m_impl->ringCount;
+    st.filteredMessageCount = m_impl->filteredCount;
+    st.unreadCount = m_impl->unreadCount;
+    st.channelFilterMask = m_impl->channelFilterMask;
+    st.inputHistoryCount = m_impl->historyCount;
+    st.inputHistoryCursor = m_impl->historyCursor;
+    st.pinnedToBottom = m_impl->pinnedToBottom;
+    return st;
+}
+
+Result<void> UiChatLogController::PushInputHistory(StringView utf8Text) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "chat log not initialized", 1));
+    }
+    if (!ValidFieldText(utf8Text)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid UTF-8 input history text", 2));
+    }
+    m_impl->historyCursor = -1;
+    m_impl->savedDraft.Clear();
+    if (utf8Text.IsEmpty() || m_impl->maxInputHistory == 0u) {
+        return Result<void>::Success();
+    }
+    uint32_t writeSlot = 0u;
+    if (m_impl->historyCount == m_impl->maxInputHistory) {
+        writeSlot = m_impl->historyHead;
+        m_impl->historyHead = (m_impl->historyHead + 1u) % m_impl->maxInputHistory;
+    } else {
+        writeSlot = (m_impl->historyHead + m_impl->historyCount) % m_impl->maxInputHistory;
+        ++m_impl->historyCount;
+    }
+    m_impl->historyRing.Data()[writeSlot].Assign(utf8Text);
+    return Result<void>::Success();
+}
+
+bool UiChatLogController::RecallPrevHistory(StringView currentInput, UiFixedText<256>& outText) noexcept {
+    if (!IsInitialized() || m_impl->historyCount == 0u) {
+        return false;
+    }
+    if (m_impl->historyCursor < 0) {
+        m_impl->savedDraft.Assign(currentInput);
+        m_impl->historyCursor = 0;
+        outText = m_impl->GetHistoryFromNewest(0u);
+        return true;
+    }
+    const uint32_t nextIdx = static_cast<uint32_t>(m_impl->historyCursor) + 1u;
+    if (nextIdx >= m_impl->historyCount) {
+        outText = m_impl->GetHistoryFromNewest(static_cast<uint32_t>(m_impl->historyCursor));
+        return false;
+    }
+    m_impl->historyCursor = static_cast<int32_t>(nextIdx);
+    outText = m_impl->GetHistoryFromNewest(nextIdx);
+    return true;
+}
+
+bool UiChatLogController::RecallNextHistory(UiFixedText<256>& outText) noexcept {
+    if (!IsInitialized() || m_impl->historyCursor < 0) {
+        return false;
+    }
+    if (m_impl->historyCursor > 0) {
+        --m_impl->historyCursor;
+        outText = m_impl->GetHistoryFromNewest(static_cast<uint32_t>(m_impl->historyCursor));
+        return true;
+    }
+    m_impl->historyCursor = -1;
+    outText = m_impl->savedDraft;
+    return true;
+}
+
+void UiChatLogController::ResetInputHistoryCursor() noexcept {
+    if (IsInitialized()) {
+        m_impl->historyCursor = -1;
+        m_impl->savedDraft.Clear();
+    }
+}
+
+void UiChatLogController::ClearInputHistory() noexcept {
+    if (IsInitialized()) {
+        m_impl->historyHead = 0u;
+        m_impl->historyCount = 0u;
+        m_impl->historyCursor = -1;
+        m_impl->savedDraft.Clear();
+    }
+}
+
+uint32_t UiChatLogController::GetInputHistoryCount() const noexcept {
+    return IsInitialized() ? m_impl->historyCount : 0u;
+}
+
+int32_t UiChatLogController::GetInputHistoryCursor() const noexcept {
+    return IsInitialized() ? m_impl->historyCursor : -1;
+}
+
+StringView UiChatLogController::GetSavedDraft() const noexcept {
+    return IsInitialized() ? m_impl->savedDraft.View() : StringView();
+}
+
 } // namespace nova::ui

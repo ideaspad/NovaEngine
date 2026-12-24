@@ -11,6 +11,7 @@
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
 #include "sequence/span.hpp"
+#include "text/string.hpp"
 #include "text/string_view.hpp"
 
 namespace nova::ui {
@@ -591,6 +592,208 @@ public:
 
 private:
     UiVirtualizedListImpl* m_impl = nullptr;
+};
+
+// ---- Safe Rich-Text Inline Span Parser & RML Sanitizer (C15) ----
+
+enum class UiRichTextStyleFlags : uint32_t {
+    None = 0u,
+    Bold = 1u << 0u,
+    Italic = 1u << 1u,
+    HasColor = 1u << 2u,
+    HasLink = 1u << 3u,
+    IsIcon = 1u << 4u,
+};
+
+[[nodiscard]] constexpr UiRichTextStyleFlags operator|(UiRichTextStyleFlags a, UiRichTextStyleFlags b) noexcept {
+    return static_cast<UiRichTextStyleFlags>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+[[nodiscard]] constexpr UiRichTextStyleFlags operator&(UiRichTextStyleFlags a, UiRichTextStyleFlags b) noexcept {
+    return static_cast<UiRichTextStyleFlags>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+}
+
+[[nodiscard]] constexpr bool HasRichTextStyle(UiRichTextStyleFlags mask, UiRichTextStyleFlags flag) noexcept {
+    return (static_cast<uint32_t>(mask) & static_cast<uint32_t>(flag)) != 0u;
+}
+
+struct UiRichTextParseOptions {
+    static constexpr uint32_t kDefaultMaxSpans = 64u;
+    static constexpr uint32_t kHardMaxSpans = 256u;
+    static constexpr uint32_t kDefaultMaxDepth = 8u;
+    static constexpr uint32_t kHardMaxDepth = 16u;
+    static constexpr uint32_t kDefaultMaxInputBytes = 4096u;
+    static constexpr uint32_t kHardMaxInputBytes = 16384u;
+
+    uint32_t maxSpans = kDefaultMaxSpans;
+    uint32_t maxDepth = kDefaultMaxDepth;
+    uint32_t maxInputBytes = kDefaultMaxInputBytes;
+};
+
+struct UiRichTextSpan {
+    UiRichTextStyleFlags style = UiRichTextStyleFlags::None;
+    UiThemeColor color{255u, 255u, 255u, 255u};
+    UiFixedText<64> linkId{};
+    UiFixedText<64> iconId{};
+    UiFixedText<256> text{};
+    uint32_t sourceOffset = 0u;
+    uint32_t sourceLength = 0u;
+
+    [[nodiscard]] bool IsIcon() const noexcept {
+        return HasRichTextStyle(style, UiRichTextStyleFlags::IsIcon);
+    }
+    [[nodiscard]] bool IsBold() const noexcept {
+        return HasRichTextStyle(style, UiRichTextStyleFlags::Bold);
+    }
+    [[nodiscard]] bool IsItalic() const noexcept {
+        return HasRichTextStyle(style, UiRichTextStyleFlags::Italic);
+    }
+    [[nodiscard]] bool HasColor() const noexcept {
+        return HasRichTextStyle(style, UiRichTextStyleFlags::HasColor);
+    }
+    [[nodiscard]] bool HasLink() const noexcept {
+        return HasRichTextStyle(style, UiRichTextStyleFlags::HasLink);
+    }
+};
+
+struct UiRichTextDocument {
+    Array<UiRichTextSpan> spans;
+    uint32_t maxObservedDepth = 0u;
+    uint32_t unclosedTagCount = 0u;
+    uint32_t malformedTagCount = 0u;
+    uint32_t droppedSpanCount = 0u;
+    bool spanCapReached = false;
+    bool depthCapReached = false;
+    bool inputTruncated = false;
+
+    UiRichTextDocument() noexcept = default;
+    explicit UiRichTextDocument(AllocatorContext allocator) noexcept : spans(allocator) {}
+
+    void Clear() noexcept {
+        spans.Clear();
+        maxObservedDepth = 0u;
+        unclosedTagCount = 0u;
+        malformedTagCount = 0u;
+        droppedSpanCount = 0u;
+        spanCapReached = false;
+        depthCapReached = false;
+        inputTruncated = false;
+    }
+
+    [[nodiscard]] size_t SpanCount() const noexcept { return spans.Size(); }
+    [[nodiscard]] bool IsEmpty() const noexcept { return spans.IsEmpty(); }
+};
+
+// Parses safe inline game markup ([b], [i], [color=#RRGGBB], [icon=id], [link=id], plain UTF-8 & emoji)
+// into flat bounded spans without crashing on unclosed/malformed tags.
+[[nodiscard]] Result<void> ParseSafeRichText(StringView markupUtf8, AllocatorContext allocator,
+                                             UiRichTextDocument& outDoc,
+                                             const UiRichTextParseOptions* options = nullptr) noexcept;
+
+// Renders a parsed rich-text document to strictly XML-escaped RML (escapes < > & " ' so user text can
+// never inject raw RML/HTML tags or attributes).
+[[nodiscard]] Result<void> RenderRichTextToSafeRml(const UiRichTextDocument& doc, String& outRml) noexcept;
+
+// Convenience helper: parses markup and renders directly to strictly sanitized RML.
+[[nodiscard]] Result<void> RenderRichTextToSafeRml(StringView markupUtf8, AllocatorContext allocator, String& outRml,
+                                                   const UiRichTextParseOptions* options = nullptr) noexcept;
+
+// ---- Virtualized Chat Log & Input History Controller (C15) ----
+
+struct UiChatLogConfig {
+    AllocatorContext allocator{};
+    uint32_t maxMessages = 256u;
+    uint32_t maxInputHistory = 32u;
+    float viewportHeightPx = 240.0f;
+    float rowStridePx = 24.0f;
+    uint32_t overscanRows = 2u;
+    uint32_t maxPoolRows = 32u;
+    uint32_t initialChannelMask = 0xFFFFFFFFu;
+    float bottomStickyEpsilonPx = 2.0f;
+};
+
+struct UiChatMessage {
+    uint64_t messageId = 0u;
+    uint64_t timestampMs = 0u;
+    uint32_t channelBit = 1u;
+    UiFixedText<64> sender{};
+    UiFixedText<256> rawText{};
+};
+
+struct UiChatLogStats {
+    uint64_t totalPushed = 0u;
+    uint64_t evictedCount = 0u;
+    uint32_t storedMessageCount = 0u;
+    uint32_t filteredMessageCount = 0u;
+    uint32_t unreadCount = 0u;
+    uint32_t channelFilterMask = 0xFFFFFFFFu;
+    uint32_t inputHistoryCount = 0u;
+    int32_t inputHistoryCursor = -1;
+    bool pinnedToBottom = true;
+};
+
+struct UiChatLogImpl;
+
+// Bounded ring-buffer chat log composed with UiVirtualizedListController + bounded input-history recall.
+// Steady-state message pushes, ring eviction, channel filtering, and scrolling perform zero heap allocations.
+class UiChatLogController {
+public:
+    static constexpr uint32_t kMaxMessagesHardLimit = 4096u;
+    static constexpr uint32_t kMaxInputHistoryHardLimit = 256u;
+
+    UiChatLogController() noexcept = default;
+    ~UiChatLogController();
+    UiChatLogController(const UiChatLogController&) = delete;
+    UiChatLogController& operator=(const UiChatLogController&) = delete;
+
+    [[nodiscard]] Result<void> Initialize(const UiChatLogConfig& config) noexcept;
+    void Shutdown() noexcept;
+    [[nodiscard]] bool IsInitialized() const noexcept;
+
+    [[nodiscard]] Result<void> BindToDataModel(UiSystem* uiSystem, UiContextHandle context,
+                                               StringView modelName) noexcept;
+    void UnbindDataModel() noexcept;
+    [[nodiscard]] bool IsBoundToDataModel() const noexcept;
+    [[nodiscard]] Result<uint32_t> SyncDataModel() noexcept;
+
+    [[nodiscard]] Result<uint64_t> PushMessage(uint32_t channelBit, StringView sender, StringView rawText,
+                                               uint64_t timestampMs = 0u) noexcept;
+    void ClearMessages() noexcept;
+
+    [[nodiscard]] Result<void> SetChannelFilterMask(uint32_t channelMask) noexcept;
+    [[nodiscard]] uint32_t GetChannelFilterMask() const noexcept;
+
+    [[nodiscard]] Result<void> SetScrollOffset(float scrollOffsetPx) noexcept;
+    [[nodiscard]] Result<void> ScrollBy(float deltaPx) noexcept;
+    [[nodiscard]] Result<void> ScrollToBottom() noexcept;
+    [[nodiscard]] Result<void> SetViewportHeight(float viewportHeightPx) noexcept;
+    [[nodiscard]] Result<void> SetRowStride(float rowStridePx) noexcept;
+    void MarkAllRead() noexcept;
+
+    [[nodiscard]] bool IsPinnedToBottom() const noexcept;
+    [[nodiscard]] uint32_t GetUnreadCount() const noexcept;
+    [[nodiscard]] uint32_t GetStoredMessageCount() const noexcept;
+    [[nodiscard]] uint32_t GetFilteredMessageCount() const noexcept;
+    [[nodiscard]] const UiChatMessage* GetFilteredMessage(uint32_t filteredIndex) const noexcept;
+    [[nodiscard]] const UiChatMessage* FindMessageById(uint64_t messageId) const noexcept;
+
+    [[nodiscard]] UiVirtualListRange GetVirtualListRange() const noexcept;
+    [[nodiscard]] Span<const UiVirtualListRowBinding> GetPoolBindings() const noexcept;
+    [[nodiscard]] const UiVirtualizedListController* GetVirtualList() const noexcept;
+    [[nodiscard]] UiChatLogStats GetStats() const noexcept;
+
+    // Bounded input-history recall with live draft preservation.
+    [[nodiscard]] Result<void> PushInputHistory(StringView utf8Text) noexcept;
+    [[nodiscard]] bool RecallPrevHistory(StringView currentInput, UiFixedText<256>& outText) noexcept;
+    [[nodiscard]] bool RecallNextHistory(UiFixedText<256>& outText) noexcept;
+    void ResetInputHistoryCursor() noexcept;
+    void ClearInputHistory() noexcept;
+    [[nodiscard]] uint32_t GetInputHistoryCount() const noexcept;
+    [[nodiscard]] int32_t GetInputHistoryCursor() const noexcept;
+    [[nodiscard]] StringView GetSavedDraft() const noexcept;
+
+private:
+    UiChatLogImpl* m_impl = nullptr;
 };
 
 } // namespace nova::ui
