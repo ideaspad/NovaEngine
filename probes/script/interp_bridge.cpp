@@ -64,8 +64,6 @@ public:
     }
 };
 
-SilentTextWriter g_silentOut;
-
 void DefaultScoreEventSink(uint64_t worldKey,
                            uint64_t entityHandle,
                            int32_t /*tick*/,
@@ -73,21 +71,45 @@ void DefaultScoreEventSink(uint64_t worldKey,
                            int32_t x,
                            void* userData) noexcept {
     auto* collector = static_cast<EventCollector*>(userData);
-    if (!collector) {
+    if (collector == nullptr) {
         return;
     }
-    ++collector->count;
+    if (collector->count < INT32_MAX) {
+        ++collector->count;
+    }
     collector->lastScore = score;
     collector->lastX = x;
     collector->lastWorldKey = worldKey;
     collector->lastEntityHandle = entityHandle;
 }
 
-int32_t ValidateBindings(const HostBindings& bindings) noexcept {
-    if (!bindings.onScoreEvent) {
-        return kMissingBinding;
+void ResetCompiledState() noexcept {
+    try {
+        g_fnStep = nullptr;
+        g_fnPanic = nullptr;
+        delete g_context;
+        g_context = nullptr;
+        g_program = nullptr;
+        delete g_moduleGroup;
+        g_moduleGroup = nullptr;
+    } catch (...) {
+        g_fnStep = nullptr;
+        g_fnPanic = nullptr;
+        g_context = nullptr;
+        g_program = nullptr;
+        g_moduleGroup = nullptr;
     }
-    return kOk;
+    g_runtimeInit = false;
+}
+
+void SafeRestartContext(das::Context* ctx) noexcept {
+    if (ctx == nullptr) {
+        return;
+    }
+    try {
+        ctx->restart();
+    } catch (...) {
+    }
 }
 
 bool NovaHostValidateEntity(uint64_t worldKey, uint64_t entityHandle) {
@@ -194,16 +216,29 @@ das::CodeOfPolicies MakeNovaPolicies() {
 }
 
 das::FileAccessPtr MakeInMemoryFileAccess(const char* scriptName, const char* scriptSource) {
+    if (scriptName == nullptr || scriptSource == nullptr || kNovaBuiltinDasLen == 0u) {
+        return nullptr;
+    }
+    const size_t srcLen = strlen(scriptSource);
+    if (srcLen == 0u || srcLen > UINT32_MAX) {
+        return nullptr;
+    }
     auto fAccess = das::make_smart<das::FsFileAccess>();
+    if (!fAccess) {
+        return nullptr;
+    }
     char builtinPath[512];
-    snprintf(builtinPath, sizeof(builtinPath), "%s/daslib/builtin.das", das::getDasRoot().c_str());
+    const int written = snprintf(builtinPath, sizeof(builtinPath), "%s/daslib/builtin.das", das::getDasRoot().c_str());
+    if (written < 0 || static_cast<size_t>(written) >= sizeof(builtinPath)) {
+        return nullptr;
+    }
     fAccess->setFileInfo(
         builtinPath,
         das::FileInfoPtr(new das::TextFileInfo(
             reinterpret_cast<const char*>(kNovaBuiltinDasBytes), kNovaBuiltinDasLen, false)));
     fAccess->setFileInfo(
         scriptName,
-        das::FileInfoPtr(new das::TextFileInfo(scriptSource, static_cast<uint32_t>(strlen(scriptSource)), false)));
+        das::FileInfoPtr(new das::TextFileInfo(scriptSource, static_cast<uint32_t>(srcLen), false)));
     return fAccess;
 }
 
@@ -217,11 +252,12 @@ int32_t EnsureRuntime() noexcept {
     }
     g_bindings.onScoreEvent = &DefaultScoreEventSink;
     g_bindings.userData = &g_events;
-    if (ValidateBindings(g_bindings) != kOk) {
+    if (ValidateHostBindings(g_bindings) != kOk) {
         return kMissingBinding;
     }
 
     try {
+        ResetCompiledState();
         if (!g_modulesInit) {
             das::setDasRoot(".");
             NEED_MODULE(Module_BuiltIn);
@@ -231,10 +267,12 @@ int32_t EnsureRuntime() noexcept {
             g_modulesInit = true;
         }
 
-        if (!g_moduleGroup) {
-            g_moduleGroup = new das::ModuleGroup();
-        }
+        g_moduleGroup = new das::ModuleGroup();
         auto fAccess = MakeInMemoryFileAccess("host_a.das", kHostAScript);
+        if (!fAccess) {
+            ResetCompiledState();
+            return kScriptCompileFailed;
+        }
 
         das::TextWriter errLog;
         const das::CodeOfPolicies policies = MakeNovaPolicies();
@@ -248,25 +286,33 @@ int32_t EnsureRuntime() noexcept {
             }
             fprintf(stderr, "[interp errLog]\n%s\n", errLog.str().c_str());
             fflush(stderr);
+            ResetCompiledState();
             return kScriptCompileFailed;
         }
 
-        g_context = new das::Context(g_program->getContextStackSize());
+        const uint32_t stackSize = g_program->getContextStackSize();
+        if (stackSize == 0u) {
+            ResetCompiledState();
+            return kScriptCompileFailed;
+        }
+        g_context = new das::Context(stackSize);
         if (!das::simulateProgram(g_program, *g_context, errLog)) {
             for (const auto& err : g_program->errors) {
                 fprintf(stderr, "[interp sim err] %d: %s\n", static_cast<int>(err.cerr), err.what.c_str());
             }
             fprintf(stderr, "[interp simLog]\n%s\n", errLog.str().c_str());
             fflush(stderr);
+            ResetCompiledState();
             return kScriptCompileFailed;
         }
 
         g_fnStep = g_context->findFunction("step_host_a");
         g_fnPanic = g_context->findFunction("trigger_panic");
-        if (!g_fnStep || !g_fnPanic) {
+        if (g_fnStep == nullptr || g_fnPanic == nullptr) {
             fprintf(stderr, "[interp missing fn] step=%p panic=%p\n",
                     static_cast<void*>(g_fnStep), static_cast<void*>(g_fnPanic));
             fflush(stderr);
+            ResetCompiledState();
             return kScriptCompileFailed;
         }
         g_runtimeInit = true;
@@ -274,30 +320,29 @@ int32_t EnsureRuntime() noexcept {
     } catch (const das::exception& ex) {
         fprintf(stderr, "[interp das::exception] %s\n", ex.what());
         fflush(stderr);
+        ResetCompiledState();
         return kScriptCompileFailed;
     } catch (...) {
         fprintf(stderr, "[interp unknown exception]\n");
         fflush(stderr);
+        ResetCompiledState();
         return kScriptCompileFailed;
     }
 }
 
 void ShutdownRuntime() noexcept {
+    ResetCompiledState();
     try {
-        g_fnStep = nullptr;
-        g_fnPanic = nullptr;
-        delete g_context;
-        g_context = nullptr;
-        g_program = nullptr;
-        delete g_moduleGroup;
-        g_moduleGroup = nullptr;
         if (g_modulesInit) {
             das::Module::Shutdown();
             g_modulesInit = false;
         }
     } catch (...) {
+        g_modulesInit = false;
     }
-    g_runtimeInit = false;
+    g_state = HostState{};
+    g_events = EventCollector{};
+    g_bindings = HostBindings{};
     g_ready = false;
 }
 
@@ -315,16 +360,14 @@ NOVA_SCRIPT_EXPORT int32_t nova_reset() noexcept {
 }
 
 NOVA_SCRIPT_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
-    if (!g_ready || !g_runtimeInit || !g_context || !g_fnStep) {
+    if (!g_ready || !g_runtimeInit || g_context == nullptr || g_fnStep == nullptr) {
         return kNotReady;
     }
-    if (tick != g_state.tick + 1) {
-        return kBadTick;
+    const int32_t inputRc = ValidateStepInput(g_state, tick, clicks, g_events.count);
+    if (inputRc != kOk) {
+        return inputRc;
     }
-    if (tick > kMaxTicks || clicks < 0 || clicks > kMaxClicksPerTick) {
-        return kLimit;
-    }
-    if (ValidateBindings(g_bindings) != kOk) {
+    if (ValidateHostBindings(g_bindings) != kOk) {
         return kMissingBinding;
     }
 
@@ -337,15 +380,22 @@ NOVA_SCRIPT_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
         args[2] = das::cast<int32_t>::from(clicks);
         const vec4f result = g_context->evalWithCatch(g_fnStep, args);
         if (g_context->getException() != nullptr) {
-            g_context->restart();
+            SafeRestartContext(g_context);
             g_state = rollbackState;
             g_events = rollbackEvents;
             g_state.lastError = kScriptPanic;
             return kScriptPanic;
         }
-        return das::cast<int32_t>::to(result);
+        const int32_t rc = das::cast<int32_t>::to(result);
+        if (rc != kOk) {
+            g_state = rollbackState;
+            g_events = rollbackEvents;
+            g_state.lastError = rc;
+            return rc;
+        }
+        return kOk;
     } catch (...) {
-        g_context->restart();
+        SafeRestartContext(g_context);
         g_state = rollbackState;
         g_events = rollbackEvents;
         g_state.lastError = kScriptPanic;
@@ -421,7 +471,7 @@ NOVA_SCRIPT_EXPORT int32_t nova_select_program(int32_t programId) noexcept {
 }
 
 NOVA_SCRIPT_EXPORT int32_t nova_inject_panic() noexcept {
-    if (!g_ready || !g_runtimeInit || !g_context || !g_fnPanic) {
+    if (!g_ready || !g_runtimeInit || g_context == nullptr || g_fnPanic == nullptr) {
         return kNotReady;
     }
     const HostState rollbackState = g_state;
@@ -431,7 +481,7 @@ NOVA_SCRIPT_EXPORT int32_t nova_inject_panic() noexcept {
         args[0] = das::cast<HostState*>::from(&g_state);
         (void)g_context->evalWithCatch(g_fnPanic, args);
         if (g_context->getException() != nullptr) {
-            g_context->restart();
+            SafeRestartContext(g_context);
             g_state = rollbackState;
             g_events = rollbackEvents;
             g_state.lastError = kScriptPanic;
@@ -439,7 +489,7 @@ NOVA_SCRIPT_EXPORT int32_t nova_inject_panic() noexcept {
         }
         return kOk;
     } catch (...) {
-        g_context->restart();
+        SafeRestartContext(g_context);
         g_state = rollbackState;
         g_events = rollbackEvents;
         g_state.lastError = kScriptPanic;
@@ -449,7 +499,7 @@ NOVA_SCRIPT_EXPORT int32_t nova_inject_panic() noexcept {
 
 NOVA_SCRIPT_EXPORT int32_t nova_test_missing_binding() noexcept {
     const HostBindings empty{};
-    return ValidateBindings(empty);
+    return ValidateHostBindings(empty);
 }
 
 NOVA_SCRIPT_EXPORT int32_t nova_test_policy(int32_t policyCase) noexcept {
@@ -474,8 +524,12 @@ NOVA_SCRIPT_EXPORT int32_t nova_test_policy(int32_t policyCase) noexcept {
     try {
         das::ModuleGroup group;
         auto fAccess = MakeInMemoryFileAccess(name, src);
+        if (!fAccess) {
+            return kScriptPolicyRejected;
+        }
+        SilentTextWriter silentOut;
         const das::CodeOfPolicies policies = MakeNovaPolicies();
-        auto prog = das::compileDaScript(name, fAccess, g_silentOut, group, policies);
+        auto prog = das::compileDaScript(name, fAccess, silentOut, group, policies);
         if (!prog || prog->failed()) {
             return kScriptPolicyRejected;
         }

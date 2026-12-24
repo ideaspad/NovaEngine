@@ -3,10 +3,12 @@
 #include "daScript/nano_print.h"
 #include "host_a_nano.das.h"
 
+#include <new>
 #include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <type_traits>
 
 // Mechanically prove nano/include shadowed das_config.h (DAS_ENABLE_EXCEPTIONS == 0).
 static_assert(DAS_ENABLE_EXCEPTIONS == 0, "libDaScriptNano shadow das_config.h was not selected");
@@ -19,6 +21,9 @@ using GenHostState = das::ctx_host_a_nano::HostState;
 using GenScoreEvent = das::ctx_host_a_nano::ScoreEventRecord;
 using GenEventBatch = das::ctx_host_a_nano::StepEventBatch;
 
+static_assert(std::is_standard_layout_v<GenHostState>);
+static_assert(std::is_trivially_copyable_v<GenHostState>);
+static_assert(std::is_trivially_copyable_v<GenEventBatch>);
 static_assert(sizeof(GenHostState) == sizeof(HostState));
 static_assert(alignof(GenHostState) == alignof(HostState));
 static_assert(offsetof(GenHostState, tick) == offsetof(HostState, tick));
@@ -31,6 +36,9 @@ static_assert(offsetof(GenHostState, worldKey) == offsetof(HostState, worldKey))
 static_assert(offsetof(GenHostState, entityHandle) == offsetof(HostState, entityHandle));
 static_assert(offsetof(GenHostState, lastError) == offsetof(HostState, lastError));
 static_assert(offsetof(GenHostState, reserved) == offsetof(HostState, reserved));
+static_assert(sizeof(GenScoreEvent) == 32u);
+static_assert(sizeof(GenEventBatch) == 1032u);
+static_assert(sizeof(GenEventBatch::items) / sizeof(GenScoreEvent) == static_cast<size_t>(kMaxClicksPerTick));
 
 } // namespace nova::script_probe
 
@@ -63,21 +71,16 @@ void DefaultScoreEventSink(uint64_t worldKey,
                            int32_t x,
                            void* userData) noexcept {
     auto* collector = static_cast<EventCollector*>(userData);
-    if (!collector) {
+    if (collector == nullptr) {
         return;
     }
-    ++collector->count;
+    if (collector->count < INT32_MAX) {
+        ++collector->count;
+    }
     collector->lastScore = score;
     collector->lastX = x;
     collector->lastWorldKey = worldKey;
     collector->lastEntityHandle = entityHandle;
-}
-
-int32_t ValidateBindings(const HostBindings& bindings) noexcept {
-    if (!bindings.onScoreEvent) {
-        return kMissingBinding;
-    }
-    return kOk;
 }
 
 int32_t EnsureRuntime() noexcept {
@@ -90,11 +93,14 @@ int32_t EnsureRuntime() noexcept {
     }
     g_bindings.onScoreEvent = &DefaultScoreEventSink;
     g_bindings.userData = &g_events;
-    if (ValidateBindings(g_bindings) != kOk) {
+    if (ValidateHostBindings(g_bindings) != kOk) {
         return kMissingBinding;
     }
     das::das_nano_set_print(&QuietNanoPrint);
-    g_ctx = new das::ctx_host_a_nano::Standalone();
+    g_ctx = new (std::nothrow) das::ctx_host_a_nano::Standalone();
+    if (g_ctx == nullptr) {
+        return kNotReady;
+    }
     g_activeProgramId = 0;
     return kOk;
 }
@@ -116,13 +122,11 @@ NOVA_SCRIPT_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
     if (!g_ready || g_ctx == nullptr) {
         return kNotReady;
     }
-    if (tick != g_state.tick + 1) {
-        return kBadTick;
+    const int32_t inputRc = ValidateStepInput(g_state, tick, clicks, g_events.count);
+    if (inputRc != kOk) {
+        return inputRc;
     }
-    if (tick > kMaxTicks || clicks < 0 || clicks > kMaxClicksPerTick) {
-        return kLimit;
-    }
-    if (ValidateBindings(g_bindings) != kOk) {
+    if (ValidateHostBindings(g_bindings) != kOk) {
         return kMissingBinding;
     }
 
@@ -136,7 +140,7 @@ NOVA_SCRIPT_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
     g_ctx->throwBuf = &env;
     g_ctx->exception = nullptr;
 
-    int32_t rc = kOk;
+    volatile int32_t rc = kOk;
     if (setjmp(env) == 0) {
         rc = g_ctx->step_host_a(dasState, tick, clicks, batch);
     } else {
@@ -144,15 +148,21 @@ NOVA_SCRIPT_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
     }
     g_ctx->throwBuf = prev;
 
-    if (rc != kOk || g_ctx->exception != nullptr) {
+    const int32_t stepRc = rc;
+    if (stepRc != kOk || g_ctx->exception != nullptr) {
         g_ctx->exception = nullptr;
-        g_state.lastError = (rc == kOk) ? kScriptPanic : rc;
-        return (rc == kOk) ? kScriptPanic : rc;
+        const int32_t failRc = (stepRc == kOk) ? kScriptPanic : stepRc;
+        g_state.lastError = failRc;
+        return failRc;
+    }
+
+    if (batch.count < 0 || batch.count > kMaxClicksPerTick || g_events.count > INT32_MAX - batch.count) {
+        g_state.lastError = kLimit;
+        return kLimit;
     }
 
     memcpy(&g_state, &dasState, sizeof(HostState));
-    const int32_t count = (batch.count >= 0 && batch.count <= kMaxClicksPerTick) ? batch.count : 0;
-    for (int32_t i = 0; i < count; ++i) {
+    for (int32_t i = 0; i < batch.count; ++i) {
         const GenScoreEvent& ev = batch.items[i];
         g_bindings.onScoreEvent(ev.worldKey, ev.entityHandle, ev.tick, ev.score, ev.x, g_bindings.userData);
     }
@@ -241,7 +251,7 @@ NOVA_SCRIPT_EXPORT int32_t nova_inject_panic() noexcept {
     g_ctx->throwBuf = &env;
     g_ctx->exception = nullptr;
 
-    bool panicked = false;
+    volatile bool panicked = false;
     if (setjmp(env) == 0) {
         (void)g_ctx->trigger_panic(dasState);
         panicked = (g_ctx->exception != nullptr);
@@ -260,7 +270,7 @@ NOVA_SCRIPT_EXPORT int32_t nova_inject_panic() noexcept {
 
 NOVA_SCRIPT_EXPORT int32_t nova_test_missing_binding() noexcept {
     const HostBindings empty{};
-    return ValidateBindings(empty);
+    return ValidateHostBindings(empty);
 }
 
 NOVA_SCRIPT_EXPORT int32_t nova_test_policy(int32_t /*policyCase*/) noexcept {
@@ -279,6 +289,10 @@ NOVA_SCRIPT_EXPORT int32_t nova_last_event_score() noexcept {
 NOVA_SCRIPT_EXPORT int32_t nova_shutdown() noexcept {
     delete g_ctx;
     g_ctx = nullptr;
+    g_state = HostState{};
+    g_events = EventCollector{};
+    g_bindings = HostBindings{};
+    g_activeProgramId = 0;
     g_ready = false;
     return kOk;
 }

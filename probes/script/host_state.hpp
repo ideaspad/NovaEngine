@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace nova::script_probe {
 
@@ -20,10 +21,23 @@ constexpr int32_t kUnsupported = -50;
 
 constexpr int32_t kMaxTicks = 3600;
 constexpr int32_t kMaxClicksPerTick = 32;
+constexpr int32_t kScorePerClick = 10;
+constexpr int32_t kStepXPerClick = 16;
 constexpr int32_t kInitialX = 360;
 constexpr int32_t kInitialY = 640;
 constexpr uint64_t kDefaultWorldKey = 0x0000000100000001ULL;
 constexpr uint64_t kDefaultEntityHandle = 0x000000020000002AULL;
+
+static_assert(sizeof(void*) == 4u || sizeof(void*) == 8u);
+static_assert(kMaxTicks > 0 && kMaxClicksPerTick > 0);
+static_assert(static_cast<int64_t>(kMaxTicks) * static_cast<int64_t>(kMaxClicksPerTick) <= INT32_MAX);
+static_assert(static_cast<int64_t>(kMaxTicks) * static_cast<int64_t>(kMaxClicksPerTick) *
+                  static_cast<int64_t>(kScorePerClick) <=
+              INT32_MAX);
+static_assert(static_cast<int64_t>(kMaxTicks) * static_cast<int64_t>(kMaxClicksPerTick) *
+                      static_cast<int64_t>(kStepXPerClick) +
+                  static_cast<int64_t>(kInitialX) <=
+              INT32_MAX);
 
 struct alignas(8) HostState {
     int32_t tick = 0;
@@ -38,6 +52,8 @@ struct alignas(8) HostState {
     int32_t reserved = 0;
 };
 
+static_assert(std::is_standard_layout_v<HostState>);
+static_assert(std::is_trivially_copyable_v<HostState>);
 static_assert(sizeof(HostState) == 48);
 static_assert(alignof(HostState) == 8);
 static_assert(offsetof(HostState, tick) == 0);
@@ -52,6 +68,7 @@ static_assert(offsetof(HostState, lastError) == 40);
 static_assert(offsetof(HostState, reserved) == 44);
 
 constexpr uint32_t kHostStateFieldCount = 10;
+constexpr size_t kMaxFieldNameBytes = 64u;
 
 struct FieldLayout {
     const char* name = nullptr;
@@ -69,7 +86,22 @@ struct HostStateLayout {
 };
 
 [[nodiscard]] constexpr bool IsPowerOfTwo(uint32_t value) noexcept {
-    return value != 0 && (value & (value - 1u)) == 0;
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+[[nodiscard]] constexpr bool FieldNameEquals(const char* lhs, const char* rhs) noexcept {
+    if (lhs == nullptr || rhs == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < kMaxFieldNameBytes; ++i) {
+        if (lhs[i] != rhs[i]) {
+            return false;
+        }
+        if (lhs[i] == '\0') {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] constexpr HostStateLayout ExpectedHostStateLayout() noexcept {
@@ -96,26 +128,38 @@ struct HostStateLayout {
     if (!IsPowerOfTwo(candidate.structAlign) || candidate.structAlign != expected.structAlign) {
         return kBadLayout;
     }
+    if (candidate.structSize == 0u || (candidate.structSize & (candidate.structAlign - 1u)) != 0u) {
+        return kBadLayout;
+    }
     if (candidate.structSize != expected.structSize || candidate.fieldCount != expected.fieldCount) {
         return kBadLayout;
     }
-    uint32_t prevEnd = 0;
+    if (candidate.pointerSize != 4u && candidate.pointerSize != 8u) {
+        return kBadLayout;
+    }
+    uint32_t prevEnd = 0u;
     for (uint32_t i = 0; i < expected.fieldCount; ++i) {
         const FieldLayout& got = candidate.fields[i];
         const FieldLayout& want = expected.fields[i];
-        if (!IsPowerOfTwo(got.align) || got.align != want.align) {
+        if (!FieldNameEquals(got.name, want.name)) {
             return kBadLayout;
         }
-        if (got.offset > candidate.structSize || got.size > candidate.structSize - got.offset) {
+        if (!IsPowerOfTwo(got.align) || got.align > candidate.structAlign || got.align != want.align) {
             return kBadLayout;
         }
-        if ((got.offset & (got.align - 1u)) != 0 || got.offset < prevEnd) {
+        if (got.size == 0u || got.offset > candidate.structSize || got.size > candidate.structSize - got.offset) {
+            return kBadLayout;
+        }
+        if ((got.offset & (got.align - 1u)) != 0u || got.offset < prevEnd) {
             return kBadLayout;
         }
         if (got.offset != want.offset || got.size != want.size) {
             return kBadLayout;
         }
         prevEnd = got.offset + got.size;
+    }
+    if (prevEnd != candidate.structSize) {
+        return kBadLayout;
     }
     return kOk;
 }
@@ -133,5 +177,42 @@ struct HostBindings {
     ScoreEventFn onScoreEvent = nullptr;
     void* userData = nullptr;
 };
+
+[[nodiscard]] constexpr int32_t ValidateHostBindings(const HostBindings& bindings) noexcept {
+    if (bindings.onScoreEvent == nullptr) {
+        return kMissingBinding;
+    }
+    return kOk;
+}
+
+[[nodiscard]] constexpr int32_t ValidateStepInput(const HostState& state,
+                                                  int32_t tick,
+                                                  int32_t clicks,
+                                                  int32_t currentEventCount) noexcept {
+    if (state.tick < 0 || state.tick == INT32_MAX) {
+        return kLimit;
+    }
+    if (tick != state.tick + 1) {
+        return kBadTick;
+    }
+    if (tick > kMaxTicks || clicks < 0 || clicks > kMaxClicksPerTick) {
+        return kLimit;
+    }
+    if (state.actionSeq < 0 || state.actionSeq > INT32_MAX - clicks) {
+        return kLimit;
+    }
+    const int32_t scoreDelta = clicks * kScorePerClick;
+    if (state.score < 0 || state.score > INT32_MAX - scoreDelta) {
+        return kLimit;
+    }
+    const int32_t xDelta = clicks * kStepXPerClick;
+    if (state.x < 0 || state.x > INT32_MAX - xDelta) {
+        return kLimit;
+    }
+    if (currentEventCount < 0 || currentEventCount > INT32_MAX - clicks) {
+        return kLimit;
+    }
+    return kOk;
+}
 
 } // namespace nova::script_probe

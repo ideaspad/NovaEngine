@@ -6,8 +6,19 @@
 # is not Clang, passing /MP /W4 /arch:AVX2 /Z7 -bigobj to MinGW g++ 15.1.0.
 # All source lists below mirror upstream CMakeLists.txt and nano/sources.cmake verbatim.
 
+include_guard(GLOBAL)
+
 if(NOT DEFINED DASCRIPT_DIR OR NOT EXISTS "${DASCRIPT_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Set -DDASCRIPT_DIR=/path/to/dascript-886801f9")
+endif()
+if(NOT EXISTS "${DASCRIPT_DIR}/daslib/builtin.das")
+    message(FATAL_ERROR "Missing locked daScript builtin script: ${DASCRIPT_DIR}/daslib/builtin.das")
+endif()
+if(NOT EXISTS "${DASCRIPT_DIR}/nano/sources.cmake")
+    message(FATAL_ERROR "Missing locked daScript nano sources list: ${DASCRIPT_DIR}/nano/sources.cmake")
+endif()
+if(NOT EMSCRIPTEN AND NOT (MINGW AND CMAKE_SIZEOF_VOID_P EQUAL 8))
+    message(FATAL_ERROR "dascript_targets.cmake requires Emscripten (wasm32) or MinGW x64")
 endif()
 
 # Generate empty external module hooks in our out-of-source build directory.
@@ -18,15 +29,20 @@ foreach(_inc external_resolve.inc external_need.inc external_declare.inc externa
         file(WRITE "${NOVA_DAS_GEN_INC}/modules/${_inc}" "")
     endif()
 endforeach()
+unset(_inc)
 
 # Embed locked daslib/builtin.das (required at runtime by interpreter in commit 886801f9)
 # into a C byte array in our out-of-source build dir, so both Native and WASM interpreter
 # shells are self-contained and account for builtin.das honestly in binary size.
 set(NOVA_EMBEDDED_BUILTIN_H "${NOVA_DAS_GEN_INC}/nova_embedded_builtin_das.h")
-if(NOT EXISTS "${NOVA_EMBEDDED_BUILTIN_H}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DASCRIPT_DIR}/daslib/builtin.das")
+if(NOT EXISTS "${NOVA_EMBEDDED_BUILTIN_H}" OR "${DASCRIPT_DIR}/daslib/builtin.das" IS_NEWER_THAN "${NOVA_EMBEDDED_BUILTIN_H}")
     file(READ "${DASCRIPT_DIR}/daslib/builtin.das" _builtin_hex HEX)
     string(LENGTH "${_builtin_hex}" _builtin_hex_len)
     math(EXPR _builtin_byte_len "${_builtin_hex_len} / 2")
+    if(_builtin_byte_len EQUAL 0)
+        message(FATAL_ERROR "Empty builtin.das at ${DASCRIPT_DIR}/daslib/builtin.das")
+    endif()
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _builtin_csv "${_builtin_hex}")
     file(WRITE "${NOVA_EMBEDDED_BUILTIN_H}"
         "#pragma once\n"
@@ -34,6 +50,10 @@ if(NOT EXISTS "${NOVA_EMBEDDED_BUILTIN_H}")
         "static const unsigned char kNovaBuiltinDasBytes[] = {${_builtin_csv}0x00};\n"
         "static const uint32_t kNovaBuiltinDasLen = ${_builtin_byte_len}u;\n"
     )
+    unset(_builtin_hex)
+    unset(_builtin_hex_len)
+    unset(_builtin_byte_len)
+    unset(_builtin_csv)
 endif()
 
 # Common vendor compiler flags (upstream C++ code only; never applied to Nova own headers).
@@ -96,9 +116,10 @@ set(NOVA_URIPARSER_SRCS
     ${DASCRIPT_DIR}/3rdparty/uriparser/src/UriMemory.c
 )
 add_library(nova_das_uriparser STATIC ${NOVA_URIPARSER_SRCS})
+set_target_properties(nova_das_uriparser PROPERTIES C_EXTENSIONS OFF)
 target_compile_definitions(nova_das_uriparser PUBLIC URIPARSER_BUILD_CHAR URI_STATIC_BUILD)
-target_include_directories(nova_das_uriparser PUBLIC ${DASCRIPT_DIR}/3rdparty/uriparser/include)
-target_compile_options(nova_das_uriparser PRIVATE -O2 -w)
+target_include_directories(nova_das_uriparser PUBLIC "${DASCRIPT_DIR}/3rdparty/uriparser/include")
+target_compile_options(nova_das_uriparser PRIVATE -O2 -w -ffunction-sections -fdata-sections)
 
 # ---------------------------------------------------------------------------
 # 2. Full libDaScript (runtime + compiler/interpreter)
@@ -282,23 +303,24 @@ set(NOVA_DAS_COMPILER_SRCS
 )
 
 set_source_files_properties(
-    ${DASCRIPT_DIR}/src/parser/ds_parser.cpp
-    ${DASCRIPT_DIR}/src/parser/ds_lexer.cpp
-    ${DASCRIPT_DIR}/src/parser/ds2_parser.cpp
-    ${DASCRIPT_DIR}/src/parser/ds2_lexer.cpp
+    "${DASCRIPT_DIR}/src/parser/ds_parser.cpp"
+    "${DASCRIPT_DIR}/src/parser/ds_lexer.cpp"
+    "${DASCRIPT_DIR}/src/parser/ds2_parser.cpp"
+    "${DASCRIPT_DIR}/src/parser/ds2_lexer.cpp"
     PROPERTIES COMPILE_OPTIONS "-w"
 )
 
 add_library(nova_das_full STATIC ${NOVA_DAS_RUNTIME_SRCS} ${NOVA_DAS_COMPILER_SRCS})
+set_target_properties(nova_das_full PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_features(nova_das_full PUBLIC cxx_std_17)
 target_include_directories(nova_das_full PUBLIC
-    ${DASCRIPT_DIR}/include
-    ${DASCRIPT_DIR}/3rdparty/fmt/include
-    ${NOVA_DAS_GEN_INC}
+    "${DASCRIPT_DIR}/include"
+    "${DASCRIPT_DIR}/3rdparty/fmt/include"
+    "${NOVA_DAS_GEN_INC}"
 )
 target_include_directories(nova_das_full PRIVATE
-    ${DASCRIPT_DIR}/3rdparty/uriparser/include
-    ${DASCRIPT_DIR}/3rdparty/fast_float/include
+    "${DASCRIPT_DIR}/3rdparty/uriparser/include"
+    "${DASCRIPT_DIR}/3rdparty/fast_float/include"
 )
 target_compile_definitions(nova_das_full PUBLIC
     DAS_ENABLE_EXCEPTIONS=1
@@ -313,35 +335,52 @@ if(EMSCRIPTEN)
     target_compile_definitions(nova_das_full PUBLIC _EMSCRIPTEN_VER=1)
     # Use native Wasm EH (-fwasm-exceptions): Emscripten JS -fexceptions invoke_* trampolines
     # cannot pass v128 (vec4f from -msimd128) across the Wasm<->JS boundary.
-    target_compile_options(nova_das_full PUBLIC -fwasm-exceptions)
+    target_compile_options(nova_das_full PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-fwasm-exceptions>)
 elseif(MINGW)
     target_compile_definitions(nova_das_full PUBLIC _CRT_SECURE_NO_WARNINGS=1 _USE_MATH_DEFINES=1)
-    target_compile_options(nova_das_full PUBLIC -fexceptions -include "${CMAKE_CURRENT_SOURCE_DIR}/mingw_aligned_alloc.hpp")
+    target_compile_options(nova_das_full PUBLIC
+        $<$<COMPILE_LANGUAGE:CXX>:-fexceptions>
+        "SHELL:-include \"${CMAKE_CURRENT_LIST_DIR}/mingw_aligned_alloc.hpp\""
+    )
 endif()
 target_compile_options(nova_das_full PRIVATE
     -O2
-    -fno-rtti
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
     -ffunction-sections
     -fdata-sections
-    ${NOVA_DAS_VENDOR_CXX_FLAGS}
+    $<$<COMPILE_LANGUAGE:CXX>:${NOVA_DAS_VENDOR_CXX_FLAGS}>
 )
-target_link_libraries(nova_das_full PUBLIC nova_das_uriparser)
+target_link_libraries(nova_das_full PRIVATE nova_das_uriparser)
 if(MINGW)
-    target_link_libraries(nova_das_full PUBLIC dbghelp ws2_32 mswsock advapi32 rpcrt4)
+    target_link_libraries(nova_das_full PRIVATE dbghelp ws2_32 mswsock advapi32 rpcrt4)
 endif()
 
 # ---------------------------------------------------------------------------
 # 3. Host daslang CLI (MinGW x64 only, used to run utils/aot/main.das -- -ctx)
 # ---------------------------------------------------------------------------
 if(NOT EMSCRIPTEN)
-    add_executable(nova_daslang_host ${DASCRIPT_DIR}/utils/daslang/main.cpp)
+    add_executable(nova_daslang_host "${DASCRIPT_DIR}/utils/daslang/main.cpp")
+    set_target_properties(nova_daslang_host PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_features(nova_daslang_host PRIVATE cxx_std_17)
     target_include_directories(nova_daslang_host PRIVATE
-        ${DASCRIPT_DIR}/utils/daslang
-        ${NOVA_DAS_GEN_INC}
+        "${DASCRIPT_DIR}/utils/daslang"
+        "${NOVA_DAS_GEN_INC}"
     )
     target_link_libraries(nova_daslang_host PRIVATE nova_das_full)
-    target_compile_options(nova_daslang_host PRIVATE -O2 ${NOVA_DAS_VENDOR_CXX_FLAGS})
-    target_link_options(nova_daslang_host PRIVATE -Wl,--stack,8388608 -static-libgcc -static-libstdc++)
+    target_compile_options(nova_daslang_host PRIVATE
+        -O2
+        -fno-rtti
+        -ffunction-sections
+        -fdata-sections
+        ${NOVA_DAS_VENDOR_CXX_FLAGS}
+    )
+    target_link_options(nova_daslang_host PRIVATE
+        -Wl,--stack,8388608
+        -Wl,--gc-sections
+        -Wl,--no-insert-timestamp
+        -static-libgcc
+        -static-libstdc++
+    )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -349,13 +388,17 @@ endif()
 # ---------------------------------------------------------------------------
 set(DASLANG_NANO_ROOT "${DASCRIPT_DIR}")
 set(NANO_SOURCES_DIR "${DASCRIPT_DIR}/nano")
-include(${DASCRIPT_DIR}/nano/sources.cmake)
+include("${DASCRIPT_DIR}/nano/sources.cmake")
+if(NOT NANO_OWN_SRC OR NOT NANO_SHARED_SRC)
+    message(FATAL_ERROR "daScript nano/sources.cmake did not populate NANO_OWN_SRC and NANO_SHARED_SRC")
+endif()
 
 add_library(nova_das_nano STATIC ${NANO_OWN_SRC} ${NANO_SHARED_SRC})
+set_target_properties(nova_das_nano PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_features(nova_das_nano PUBLIC cxx_std_17)
 target_include_directories(nova_das_nano BEFORE PUBLIC
-    ${DASCRIPT_DIR}/nano/include
-    ${DASCRIPT_DIR}/include
+    "${DASCRIPT_DIR}/nano/include"
+    "${DASCRIPT_DIR}/include"
 )
 target_compile_definitions(nova_das_nano PUBLIC
     DAS_NO_ASSERTIONS=1
@@ -364,13 +407,15 @@ target_compile_definitions(nova_das_nano PUBLIC
 if(EMSCRIPTEN)
     target_compile_definitions(nova_das_nano PUBLIC _EMSCRIPTEN_VER=1)
 elseif(MINGW)
-    target_compile_options(nova_das_nano PUBLIC -include "${CMAKE_CURRENT_SOURCE_DIR}/mingw_aligned_alloc.hpp")
+    target_compile_options(nova_das_nano PUBLIC
+        "SHELL:-include \"${CMAKE_CURRENT_LIST_DIR}/mingw_aligned_alloc.hpp\""
+    )
 endif()
 target_compile_options(nova_das_nano PRIVATE
     -O2
-    -fno-exceptions
-    -fno-rtti
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
     -ffunction-sections
     -fdata-sections
-    ${NOVA_DAS_VENDOR_CXX_FLAGS}
+    $<$<COMPILE_LANGUAGE:CXX>:${NOVA_DAS_VENDOR_CXX_FLAGS}>
 )
