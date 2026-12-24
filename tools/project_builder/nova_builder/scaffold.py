@@ -824,6 +824,7 @@ def _render_actions_json() -> dict[str, Any]:
                             "negY": ["KeyW", "ArrowUp"],
                             "posY": ["KeyS", "ArrowDown"],
                         },
+                        "gamepadSticks": ["LeftStick"],
                         "analogCalibration": {
                             "innerDeadzone": 0.12,
                             "outerThreshold": 0.94,
@@ -903,15 +904,23 @@ def _render_actions_json() -> dict[str, Any]:
                     {
                         "actionId": 2,
                         "keys": ["KeyK", "ShiftRight"],
+                        "gamepadButtons": ["East", "RightShoulder"],
                     },
                     {
                         "actionId": 3,
                         "keys": ["KeyL", "Numpad0"],
                         "mouseButtons": ["MouseRight"],
+                        "gamepadButtons": ["South", "West"],
                     },
                     {
                         "actionId": 101,
                         "keys": ["Enter", "NumpadEnter"],
+                        "gamepadButtons": ["South"],
+                    },
+                    {
+                        "actionId": 102,
+                        "keys": ["Escape"],
+                        "gamepadButtons": ["East"],
                     },
                 ],
             },

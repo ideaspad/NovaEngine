@@ -3460,5 +3460,214 @@ int main() {
             self.assertIn("NANO_AOT_SCHEMA_WASM_OK", text)
 
 
+class Core01BuilderPipelineTests(unittest.TestCase):
+    """CORE-01 end-to-end builder pipeline counterexample & fail-closed validation tests."""
+
+    def test_core01_starter_2d_dual_export_012_vs_032_produces_distinct_deterministic_artifacts(self):
+        from nova_builder.action_map import project_input_code
+        from nova_builder.scaffold import scaffold_project
+
+        with tempfile.TemporaryDirectory(prefix="nova_core01_builder_") as tmp:
+            root = Path(tmp).resolve()
+            self.assertFalse(root.is_relative_to(REPO_ROOT.resolve()))
+
+            proj_012 = root / "game_dz012"
+            proj_032 = root / "game_dz032"
+            scaffold_project(proj_012, game_id="game_dz012", template="starter-2d")
+            scaffold_project(proj_032, game_id="game_dz032", template="starter-2d")
+
+            # Mutate ONLY move.analogCalibration.innerDeadzone from 0.12 to 0.32 in proj_032.
+            actions_032_path = proj_032 / "input/actions.json"
+            actions_032 = json.loads(actions_032_path.read_text(encoding="utf-8"))
+            self.assertEqual(actions_032["contexts"][0]["actions"][0]["name"], "move")
+            self.assertEqual(actions_032["contexts"][0]["actions"][0]["analogCalibration"]["innerDeadzone"], 0.12)
+            actions_032["contexts"][0]["actions"][0]["analogCalibration"]["innerDeadzone"] = 0.32
+            actions_032_path.write_text(json.dumps(actions_032, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+            dist_012_a = root / "dist_012_a"
+            dist_012_b = root / "dist_012_b"
+            dist_032 = root / "dist_032"
+
+            def export_web(proj: Path, out_dir: Path) -> dict:
+                with patch("nova_builder.pipeline._probe_compiler_version", return_value="mocked"):
+                    return run_export_pipeline(
+                        project_dir=proj,
+                        target="web",
+                        profile="release-2d-web-source",
+                        out_dir=out_dir,
+                        templates_root=REPO_ROOT / "templates",
+                    )
+
+            res_012_a = export_web(proj_012, dist_012_a)
+            res_012_b = export_web(proj_012, dist_012_b)
+            res_032 = export_web(proj_032, dist_032)
+
+            self.assertTrue(res_012_a["ok"])
+            self.assertTrue(res_012_b["ok"])
+            self.assertTrue(res_032["ok"])
+
+            # Validate manifests on disk.
+            for out_dir in (dist_012_a, dist_012_b, dist_032):
+                val = validate_manifest(out_dir / "build-manifest.json", strict_licenses=False)
+                self.assertTrue(val["ok"], val["errors"])
+
+            boot_012_a = json.loads((dist_012_a / "content/bootstrap.pak").read_text(encoding="utf-8"))
+            boot_012_b = json.loads((dist_012_b / "content/bootstrap.pak").read_text(encoding="utf-8"))
+            boot_032 = json.loads((dist_032 / "content/bootstrap.pak").read_text(encoding="utf-8"))
+            man_012 = json.loads((dist_012_a / "build-manifest.json").read_text(encoding="utf-8"))
+            man_032 = json.loads((dist_032 / "build-manifest.json").read_text(encoding="utf-8"))
+
+            # Determinism: exporting 0.12 twice produces identical inputConfig & compiled C++ digest.
+            self.assertEqual(boot_012_a["runtime2d"]["inputConfig"], boot_012_b["runtime2d"]["inputConfig"])
+            self.assertEqual(
+                boot_012_a["runtime2d"]["actionMapCompiledSha256"],
+                boot_012_b["runtime2d"]["actionMapCompiledSha256"],
+            )
+
+            # Distinctness: 0.12 vs 0.32 MUST differ across bootstrap.pak, build-manifest.json, and digests.
+            ic_012 = boot_012_a["runtime2d"]["inputConfig"]
+            ic_032 = boot_032["runtime2d"]["inputConfig"]
+            self.assertEqual(ic_012["actionAnalogCalibrations"][0]["config"]["innerDeadzone"], 0.12)
+            self.assertEqual(ic_032["actionAnalogCalibrations"][0]["config"]["innerDeadzone"], 0.32)
+            self.assertNotEqual(ic_012["compiledCppSha256"], ic_032["compiledCppSha256"])
+            self.assertEqual(boot_012_a["runtime2d"]["actionMapCompiledSha256"], ic_012["compiledCppSha256"])
+            self.assertEqual(boot_032["runtime2d"]["actionMapCompiledSha256"], ic_032["compiledCppSha256"])
+            self.assertEqual(man_012["inputConfig"], ic_012)
+            self.assertEqual(man_032["inputConfig"], ic_032)
+            self.assertNotEqual(man_012["logicContentDigest"], man_032["logicContentDigest"])
+            self.assertNotEqual(man_012["shellDigest"], man_032["shellDigest"])
+
+            # Verify full profiles, global analogCalibration, and 64-bit dash_strike combo are exported losslessly.
+            self.assertEqual([p["name"] for p in ic_012["profiles"]], ["default", "gamepad"])
+            self.assertEqual(ic_012["analogCalibration"]["innerDeadzone"], 0.15)
+            self.assertEqual(ic_012["combos"][0]["name"], "dash_strike")
+            self.assertEqual(ic_012["combos"][0]["comboId"], "9337575035492887576")
+            self.assertEqual(ic_012["combos"][0]["comboIdHex"], "0x8195bb05ae1bec18")
+            self.assertTrue(ic_012["combos"][0]["consumeOnTrigger"])
+            self.assertEqual(ic_012["combos"][0]["maxStepGapMs"], 120)
+
+            # Render main.cpp for both exported packages and confirm 0.12f vs 0.32f land in C++ without silent drops.
+            def render_main_cpp(out_dir: Path, boot: dict, manifest: dict, tag: str) -> str:
+                assets = {
+                    f"json:{boot['runtime2d']['actionMapJson']}": next(
+                        a for a in manifest["artifacts"] if a["path"] == f"content/{boot['runtime2d']['actionMapJson']}"
+                    )
+                }
+                input_cpp = project_input_code(out_dir, assets, boot["runtime2d"], "cfg")
+                src_dir = root / f"cpp_{tag}"
+                tpl_vars = {
+                    "BUILD_ID": manifest["buildId"],
+                    "GAME_ID": manifest["gameId"],
+                    "PROFILE": manifest["profile"],
+                    "SIMULATION_MODE_ENUM": "SimulationMode::ScriptDriven",
+                    "API_SCHEMA_SHA256": manifest["apiSchemaSha256"],
+                    "AOT_PROGRAM_ID": "",
+                    "AOT_PROGRAM_HASH": "",
+                    "APPLY_SCRIPT_LEVEL_ASSETS": "",
+                    "APPLY_PROJECT_INPUT_MAP": input_cpp,
+                    "PROJECT_INPUT_MAP_SHA256": boot["runtime2d"]["actionMapSha256"],
+                    "PRESENTATION_SPINE_ENABLED": "0",
+                    "PRESENTATION_SPINE_REQUIRED": "0",
+                    "PRESENTATION_SPINE_OFFICIAL": "0",
+                    **build_frozen_field_schema_template_vars({"hasSchema": False}),
+                }
+                render_runtime2d_cpp_templates(
+                    REPO_ROOT / "templates/web", src_dir, tpl_vars, web_script_profile="interpreter"
+                )
+                return (src_dir / "main.cpp").read_text(encoding="utf-8")
+
+            main_012 = render_main_cpp(dist_012_a, boot_012_a, man_012, "012")
+            main_032 = render_main_cpp(dist_032, boot_032, man_032, "032")
+            self.assertNotEqual(main_012, main_032)
+            self.assertIn("{1ull, {0.12f, 0.94f, 0.0f, 1.5f, false, true}}", main_012)
+            self.assertIn("{1ull, {0.32f, 0.94f, 0.0f, 1.5f, false, true}}", main_032)
+            self.assertIn("9337575035492887576ull", main_012)
+            self.assertIn("ProjectInputConfigDef projectInputConfig", main_012)
+            self.assertNotIn("(void)projectAnalogCalibration;", main_012)
+
+            # Guard: web_runtime.render_runtime2d_cpp_templates fails closed if input map code is dropped.
+            with self.assertRaisesRegex(RuntimeError, "APPLY_PROJECT_INPUT_MAP"):
+                render_runtime2d_cpp_templates(
+                    REPO_ROOT / "templates/web",
+                    root / "cpp_dropped",
+                    {
+                        "BUILD_ID": man_012["buildId"],
+                        "GAME_ID": man_012["gameId"],
+                        "PROFILE": man_012["profile"],
+                        "SIMULATION_MODE_ENUM": "SimulationMode::ScriptDriven",
+                        "API_SCHEMA_SHA256": man_012["apiSchemaSha256"],
+                        "APPLY_SCRIPT_LEVEL_ASSETS": "",
+                        "APPLY_PROJECT_INPUT_MAP": "",
+                        "PROJECT_INPUT_MAP_SHA256": boot_012_a["runtime2d"]["actionMapSha256"],
+                        "PRESENTATION_SPINE_ENABLED": "0",
+                        "PRESENTATION_SPINE_REQUIRED": "0",
+                        "PRESENTATION_SPINE_OFFICIAL": "0",
+                        **build_frozen_field_schema_template_vars({"hasSchema": False}),
+                    },
+                    web_script_profile="interpreter",
+                )
+
+    def test_core01_invalid_deadzone_and_combo_fail_closed_in_check_and_export(self):
+        from nova_builder.pipeline import run_project_check
+        from nova_builder.scaffold import scaffold_project
+
+        with tempfile.TemporaryDirectory(prefix="nova_core01_neg_") as tmp:
+            root = Path(tmp).resolve()
+            proj = root / "neg_input_game"
+            scaffold_project(proj, game_id="neg_input_game", template="starter-2d")
+            actions_path = proj / "input/actions.json"
+            orig_text = actions_path.read_text(encoding="utf-8")
+
+            bad_cases = [
+                ("inner_ge_outer", lambda d: d["contexts"][0]["actions"][0]["analogCalibration"].update(innerDeadzone=0.96), "outerThreshold"),
+                ("bad_outer_deadzone", lambda d: (
+                    d["contexts"][0]["actions"][0]["analogCalibration"].pop("outerThreshold"),
+                    d["contexts"][0]["actions"][0]["analogCalibration"].update(outerDeadzone=1.25),
+                ), "outerDeadzone"),
+                ("combo_gap_exceeds_total", lambda d: d["combos"][0].update(maxStepGapMs=500, maxTotalWindowMs=180), "maxStepGapMs"),
+                ("combo_consume_non_bool", lambda d: d["combos"][0].update(consumeOnTrigger="yes"), "consumeOnTrigger"),
+            ]
+
+            for label, mutate, expected_hint in bad_cases:
+                with self.subTest(case=label):
+                    doc = json.loads(orig_text)
+                    mutate(doc)
+                    actions_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+                    chk = run_project_check(proj)
+                    self.assertFalse(chk["ok"])
+                    diags = [d for d in chk["diagnostics"] if d["code"] == "invalid_action_map"]
+                    self.assertEqual(len(diags), 1, chk["diagnostics"])
+                    self.assertEqual(diags[0]["file"], "input/actions.json")
+                    self.assertGreater(diags[0]["line"], 1)
+                    self.assertIn(expected_hint, diags[0]["message"])
+
+                    with self.assertRaises(PipelineError) as exc:
+                        with patch("nova_builder.pipeline._probe_compiler_version", return_value="mocked"):
+                            run_export_pipeline(
+                                project_dir=proj,
+                                target="web",
+                                profile="release-2d-web-source",
+                                out_dir=root / f"dist_{label}",
+                                templates_root=REPO_ROOT / "templates",
+                            )
+                    self.assertEqual(exc.exception.stage, "04_cook_assets")
+                    self.assertEqual(exc.exception.code, "invalid_runtime2d_assets")
+                    self.assertIn(expected_hint, exc.exception.message)
+
+            # Restoring valid actions.json recovers both check and export cleanly.
+            actions_path.write_text(orig_text, encoding="utf-8", newline="\n")
+            self.assertTrue(run_project_check(proj)["ok"])
+            with patch("nova_builder.pipeline._probe_compiler_version", return_value="mocked"):
+                ok_res = run_export_pipeline(
+                    project_dir=proj,
+                    target="web",
+                    profile="release-2d-web-source",
+                    out_dir=root / "dist_recovered",
+                    templates_root=REPO_ROOT / "templates",
+                )
+            self.assertTrue(ok_res["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

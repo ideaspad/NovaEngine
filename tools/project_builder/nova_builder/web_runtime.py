@@ -210,6 +210,13 @@ def render_runtime2d_cpp_templates(
             ("runtime2d_nano_aot_host.cpp.tmpl", "runtime2d_nano_aot_host.cpp"),
         ])
     written: list[Path] = []
+    expected_input_sha = template_vars.get("PROJECT_INPUT_MAP_SHA256", "")
+    expected_input_code = template_vars.get("APPLY_PROJECT_INPUT_MAP", "")
+    if expected_input_sha:
+        if not expected_input_code.strip() or "RuntimeInputMappingPolicy::ExplicitRequired" not in expected_input_code:
+            raise RuntimeError(
+                "Web runtime-2d template vars declare PROJECT_INPUT_MAP_SHA256 without compiled APPLY_PROJECT_INPUT_MAP"
+            )
     for src_name, dst_name in render_pairs:
         src_file = tpl_web / src_name
         if not src_file.is_file():
@@ -220,6 +227,9 @@ def render_runtime2d_cpp_templates(
         unresolved = sorted(set(re.findall(r"\{\{[A-Z0-9_]+\}\}", rendered)))
         if unresolved:
             raise RuntimeError(f"Unresolved template placeholders in {src_name}: {unresolved}")
+        if dst_name == "main.cpp" and expected_input_sha:
+            if expected_input_code not in rendered:
+                raise RuntimeError("Rendered Web main.cpp silently dropped APPLY_PROJECT_INPUT_MAP")
         out_path = dst_dir / dst_name
         out_path.write_text(rendered, encoding="utf-8", newline="\n")
         written.append(out_path)
@@ -378,6 +388,13 @@ def compile_runtime2d_game(
             "generatedCppBytes": aot_info["generatedCppBytes"],
             "generatedCppSha256": aot_info["generatedCppSha256"],
         }
+    if template_vars.get("PROJECT_INPUT_MAP_SHA256"):
+        meta["inputMap"] = {
+            "actionMapSha256": template_vars["PROJECT_INPUT_MAP_SHA256"],
+            "compiledCppSha256": hashlib.sha256(
+                template_vars.get("APPLY_PROJECT_INPUT_MAP", "").encode("utf-8")
+            ).hexdigest(),
+        }
     return meta
 
 
@@ -401,6 +418,12 @@ for (const field of ['gameId', 'buildId', 'apiSchemaSha256']) {
   }
 }
 const { gameId, buildId, apiSchemaSha256 } = manifest;
+if (boot.runtime2d && boot.runtime2d.actionMapJson) {
+  const cfg = boot.runtime2d.inputConfig;
+  if (!cfg || typeof cfg !== 'object' || cfg.compiledCppSha256 !== boot.runtime2d.actionMapCompiledSha256) {
+    throw Error('bootstrap_input_config_mismatch');
+  }
+}
 const host = require('./nova_web_host.js');
 const agreement = host.verifyCapabilityAgreement(manifest);
 if (!agreement || !agreement.ok) throw Error('host_capability_mismatch:' + JSON.stringify(agreement));

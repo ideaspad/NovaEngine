@@ -279,9 +279,19 @@ def generate_native_package(stage_parent, package, script_bytes, dep_paths, temp
     info.update(generatedCppBytes=len(stable), generatedCppSha256=_digest(stable))
     for name in ("runtime2d_nano_aot_host.hpp", "runtime2d_nano_aot_host.cpp", "native_package.cpp"):
         src = templates_root / ("native" if name == "native_package.cpp" else "web") / (name + ".tmpl")
-        (out / name).write_bytes(_render(src, v).encode("utf-8"))
+        rendered_text = _render(src, v)
+        if name == "native_package.cpp" and runtime2d_meta.get("actionMapJson"):
+            if "RuntimeInputMappingPolicy::ExplicitRequired" not in rendered_text:
+                raise ValueError("Rendered native_package.cpp silently dropped compiled project input map")
+        (out / name).write_bytes(rendered_text.encode("utf-8"))
     record = {"target": v["TARGET"], "backend": v["GPU_BACKEND"], "buildId": v["BUILD_ID"],
               "prewarm": _digest(manifest), "nvsh": _digest(bundle), "program": _digest(script_bytes),
               "files": {p.name: _digest(p.read_bytes()) for p in sorted(out.iterdir()) if p.is_file()}}
+    if runtime2d_meta.get("actionMapJson"):
+        record["actionMapSha256"] = runtime2d_meta["actionMapSha256"]
+        if runtime2d_meta.get("actionMapCompiledSha256"):
+            record["actionMapCompiledSha256"] = runtime2d_meta["actionMapCompiledSha256"]
+        if runtime2d_meta.get("inputConfig") is not None:
+            record["inputConfig"] = runtime2d_meta["inputConfig"]
     (out / "native_package.json").write_text(json.dumps(record, sort_keys=True, separators=(",", ":")), "utf-8")
     return info

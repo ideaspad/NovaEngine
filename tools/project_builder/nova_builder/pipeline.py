@@ -24,7 +24,13 @@ try:
 except ModuleNotFoundError:
     _brotli_mod = None
 
-from .action_map import check_input_templates, compile_project_map, project_input_code, validate_project_map
+from .action_map import (
+    check_input_templates,
+    compile_project_map,
+    export_project_input_config,
+    project_input_code,
+    validate_project_map,
+)
 from .atlas_tiles import parse_atlas_tiles
 from .baker_bridge import (
     BakerBridgeError,
@@ -1840,6 +1846,7 @@ def _cook_runtime2d_assets(
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets",
                             "runtime2d.localeFallbackGraphJson must reference a JSON file in requiredProjectFiles")
     locale_graph = None
+    exported_input_config: dict[str, Any] | None = None
 
     # Validate any declared JSON data/level files in requiredProjectFiles (reject empty/corrupt JSON).
     for dep_name in sorted(deps):
@@ -1857,7 +1864,7 @@ def _cook_runtime2d_assets(
                 if dep_name == graph_rel:
                     locale_graph = parsed
                 if dep_name == map_rel:
-                    compile_project_map(parsed, "cfg")
+                    exported_input_config = export_project_input_config(parsed)
             except (ValueError, RecursionError) as exc:
                 raise PipelineError(
                     "04_cook_assets", "invalid_runtime2d_assets", f"Malformed JSON asset '{dep_name}': {exc}"
@@ -2137,7 +2144,14 @@ def _cook_runtime2d_assets(
     if standalone_vfx_effects:
         r2d_meta["vfxEffects"] = standalone_vfx_effects
     if map_rel is not None:
-        r2d_meta.update(actionMapJson=map_rel, actionMapSha256=hashes[map_rel])
+        if exported_input_config is None:
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "Failed to export project input configuration")
+        r2d_meta.update(
+            actionMapJson=map_rel,
+            actionMapSha256=hashes[map_rel],
+            actionMapCompiledSha256=exported_input_config["compiledCppSha256"],
+            inputConfig=exported_input_config,
+        )
     if web_script_profile == "nano-aot" and script_bytes is not None and script_rel is not None:
         r2d_meta["webScriptProfile"] = "nano-aot"
         r2d_meta["aotScriptSource"] = {
@@ -3499,6 +3513,8 @@ def run_export_pipeline(
             **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
             **({"runtime": runtime_cfg} if runtime_cfg else {}),
             **({"ui": ui_cfg} if ui_cfg else {}),
+            **({"inputConfig": runtime2d_meta["inputConfig"]}
+               if runtime_mode == "runtime-2d" and runtime2d_meta.get("inputConfig") is not None else {}),
             **({"scriptBackend": runtime2d_script_backend} if runtime_mode == "runtime-2d" else {}),
             **({"webScriptProfile": web_script_profile} if target == "web" and runtime_mode == "runtime-2d" else {}),
             "strippedModules": resolved["strippedModules"],
@@ -3550,6 +3566,8 @@ def run_export_pipeline(
                 manifest["webLinkMapAudit"] = web_compile_meta["linkerMapAudit"]
             if web_compile_meta.get("aotCodegen"):
                 manifest["webAotCodegen"] = web_compile_meta["aotCodegen"]
+            if web_compile_meta.get("inputMap"):
+                manifest["webInputMap"] = web_compile_meta["inputMap"]
 
         if target in ("macos", "ios"):
             manifest["appleCapabilities"] = {
@@ -5348,7 +5366,7 @@ def run_project_check(
                     parse_constant=_reject_json_constant,
                     object_pairs_hook=_reject_duplicate_json_keys,
                 )
-                validate_project_map(action_map_obj)
+                compile_project_map(action_map_obj, "cfg")
             except UnicodeDecodeError as exc:
                 diagnostics.append(_make_diagnostic(
                     severity="error",
@@ -5372,7 +5390,13 @@ def run_project_check(
                 err_msg = str(exc)
                 err_line = 1
                 if action_map_text:
-                    for key_hint in ("combos", "profiles", "analogCalibration", "contexts", "schemaVersion"):
+                    for key_hint in (
+                        "innerDeadzone", "outerThreshold", "outerDeadzone", "outerSaturation",
+                        "axialDeadzone", "responseGamma", "axialSnap", "clampToUnitCircle",
+                        "maxStepGapMs", "maxTotalWindowMs", "consumeOnTrigger", "requiredModifiers",
+                        "gamepadSticks", "gamepadButtons", "gamepadAxes",
+                        "combos", "profiles", "analogCalibration", "contexts", "schemaVersion",
+                    ):
                         if key_hint in err_msg:
                             err_line = _find_json_key_line(action_map_text, key_hint) or 1
                             break

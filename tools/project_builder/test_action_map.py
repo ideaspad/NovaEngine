@@ -4,12 +4,18 @@ import hashlib
 import json
 import re
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+_BUILDER_DIR = str(Path(__file__).resolve().parent)
+if _BUILDER_DIR not in sys.path:
+    sys.path.insert(0, _BUILDER_DIR)
 
 from nova_builder.action_map import (
     check_input_templates,
     compile_project_map,
+    export_project_input_config,
     project_input_code,
     validate_analog_calibration,
     validate_project_map,
@@ -22,6 +28,7 @@ from nova_builder.atlas_tiles import (
 )
 from nova_builder.native_runtime import _content
 from nova_builder.pipeline import PipelineError, _cook_runtime2d_assets, _validate_atlas_manifest
+from nova_builder.scaffold import _render_actions_json
 
 
 def button(action_id=2, keys=("ShiftLeft", "Space")):
@@ -613,3 +620,149 @@ class AtlasMetadataTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, r"tiles\[0\].*unknown field"):
             parse_atlas_tiles(dict(base_tex, tiles=[{"index": 0, "x": 0, "y": 0, "w": 16, "h": 16, "nine_slice": [1, 1, 1, 1]}]))
+
+
+class Core01InputExportTests(unittest.TestCase):
+    """CORE-01 regression coverage: per-action calibration, 64-bit combos, profiles, gamepad & fail-closed checks."""
+
+    def test_core01_counterexample_move_inner_deadzone_012_vs_032(self):
+        doc_012 = _render_actions_json()
+        validated_012 = validate_project_map(doc_012)
+        self.assertEqual(len(validated_012["combos"]), 1)
+        combo = validated_012["combos"][0]
+        self.assertEqual(combo["name"], "dash_strike")
+        self.assertEqual(combo["comboId"], 9337575035492887576)
+        self.assertEqual(hex(combo["comboId"]), "0x8195bb05ae1bec18")
+        self.assertGreater(combo["comboId"], 0xFFFFFFFF)
+        self.assertTrue(combo["consumeOnTrigger"])
+        self.assertEqual(combo["maxStepGapMs"], 120)
+        self.assertEqual(combo["maxTotalWindowMs"], 180)
+
+        cpp_012 = compile_project_map(doc_012, "cfg")
+        self.assertEqual(cpp_012, compile_project_map(doc_012, "cfg"))
+        exported_012 = export_project_input_config(doc_012)
+
+        doc_032 = copy.deepcopy(doc_012)
+        doc_032["contexts"][0]["actions"][0]["analogCalibration"]["innerDeadzone"] = 0.32
+        cpp_032 = compile_project_map(doc_032, "cfg")
+        self.assertEqual(cpp_032, compile_project_map(doc_032, "cfg"))
+        exported_032 = export_project_input_config(doc_032)
+
+        # Exact CORE-01 counterexample: 0.12 vs 0.32 MUST produce distinct generated artifacts.
+        self.assertNotEqual(cpp_012, cpp_032)
+        self.assertNotEqual(exported_012["compiledCppSha256"], exported_032["compiledCppSha256"])
+
+        # Never silently discard via legacy (void) dead-constant suppressions.
+        for dead_drop in ("(void)projectAnalogCalibration;", "(void)projectInputProfiles;", "(void)projectCombos;"):
+            self.assertNotIn(dead_drop, cpp_012)
+            self.assertNotIn(dead_drop, cpp_032)
+
+        # Per-action analogCalibration reflected in both InputBinding::calibration and projectActionAnalogCalibrations.
+        self.assertIn("{1ull, {0.12f, 0.94f, 0.0f, 1.5f, false, true}}", cpp_012)
+        self.assertIn("{0.12f, 0.94f, 1.0f, 0.5f, 0.4f, nova::input::Deadzone::Radial, 1.5f}", cpp_012)
+        self.assertNotIn("{1ull, {0.32f, 0.94f, 0.0f, 1.5f, false, true}}", cpp_012)
+
+        self.assertIn("{1ull, {0.32f, 0.94f, 0.0f, 1.5f, false, true}}", cpp_032)
+        self.assertIn("{0.32f, 0.94f, 1.0f, 0.5f, 0.4f, nova::input::Deadzone::Radial, 1.5f}", cpp_032)
+        self.assertNotIn("{1ull, {0.12f, 0.94f, 0.0f, 1.5f, false, true}}", cpp_032)
+
+        # Full 64-bit combo ID, global calibration, profiles, gamepad controls, and unified ProjectInputConfigDef.
+        for snippet in (
+            "nova::input::DeviceKind::Gamepad, 201u",
+            "nova::input::AnalogStickConfig projectAnalogCalibration = {0.15f, 0.95f, 0.08f, 1.6f, true, true};",
+            "projectActionAnalogCalibrations[]",
+            "projectInputProfiles[]",
+            '"default"',
+            '"gamepad"',
+            "9337575035492887576ull, nova::input::ComboKind::Chord, 2u, {2ull, 3ull}, nova::input::kModNone, 120000000ull, 180000000ull, false, true, 10",
+            "ProjectInputConfigDef projectInputConfig",
+        ):
+            self.assertIn(snippet, cpp_012)
+            self.assertIn(snippet, cpp_032)
+
+        # Exported JSON preserves lossless 64-bit comboId strings and per-action deadzone values.
+        self.assertEqual(exported_012["actionAnalogCalibrations"][0]["config"]["innerDeadzone"], 0.12)
+        self.assertEqual(exported_032["actionAnalogCalibrations"][0]["config"]["innerDeadzone"], 0.32)
+        self.assertEqual(exported_012["combos"][0]["comboId"], "9337575035492887576")
+        self.assertEqual(exported_012["combos"][0]["comboIdHex"], "0x8195bb05ae1bec18")
+        self.assertTrue(exported_012["combos"][0]["consumeOnTrigger"])
+        self.assertEqual(exported_012["combos"][0]["maxStepGapMs"], 120)
+
+    def test_outer_deadzone_alias_and_gamepad_controls_and_precedence(self):
+        norm = validate_analog_calibration({"innerDeadzone": 0.14, "outerDeadzone": 0.92, "responseGamma": 1.8})
+        self.assertEqual(norm["innerDeadzone"], 0.14)
+        self.assertEqual(norm["outerThreshold"], 0.92)
+        self.assertEqual(norm["responseGamma"], 1.8)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            validate_analog_calibration({"innerDeadzone": 0.1, "outerThreshold": 0.9, "outerDeadzone": 0.9})
+        with self.assertRaisesRegex(ValueError, "outerDeadzone"):
+            validate_analog_calibration({"innerDeadzone": 0.4, "outerDeadzone": 0.4})
+
+        doc = project()
+        doc["contexts"][0]["actions"][0]["gamepadSticks"] = ["LeftStick"]
+        doc["contexts"][0]["actions"][1]["gamepadButtons"] = ["South", "RightShoulder"]
+        doc["contexts"][0]["actions"][4]["gamepadAxes"] = ["RightTrigger"]
+        doc["analogCalibration"] = {"innerDeadzone": 0.18, "outerDeadzone": 0.96, "responseGamma": 2.0}
+        code = compile_project_map(doc, "cfg")
+        self.assertIn("DeviceKind::Gamepad, 201u, 0u, 0u, 0u, nova::input::kNoSlot, {0.18f, 0.96f, 1.0f, 0.5f, 0.4f, nova::input::Deadzone::Radial, 2.0f}", code)
+        self.assertIn("DeviceKind::Gamepad, 1u", code)
+        self.assertIn("DeviceKind::Gamepad, 6u", code)
+        self.assertIn("DeviceKind::Gamepad, 102u, 0u, 0u, 0u, nova::input::kNoSlot, {0.18f, 0.96f, 1.0f, 0.5f, 0.4f, nova::input::Deadzone::Radial, 2.0f}", code)
+        # MouseWheelY should not inherit global stick deadzone unless explicitly calibrated on the action.
+        wheel_lines = [line for line in code.splitlines() if "kMouseWheelY" in line]
+        self.assertEqual(len(wheel_lines), 1)
+        self.assertNotIn("0.18f", wheel_lines[0])
+
+        # Unknown gamepad controls and same-context gamepad conflicts fail closed.
+        bad_stick = copy.deepcopy(doc)
+        bad_stick["contexts"][0]["actions"][0]["gamepadSticks"] = ["UnknownStick"]
+        with self.assertRaises(ValueError):
+            compile_project_map(bad_stick, "cfg")
+
+        bad_conflict = copy.deepcopy(doc)
+        bad_conflict["contexts"][0]["actions"][2]["gamepadButtons"] = ["South"]
+        with self.assertRaisesRegex(ValueError, "conflicting control"):
+            compile_project_map(bad_conflict, "cfg")
+
+    def test_native_runtime_content_reflects_deadzone_and_rejects_compiled_digest_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "content").mkdir()
+
+            def build_native_prepare(inner_dz: float):
+                doc = _render_actions_json()
+                doc["contexts"][0]["actions"][0]["analogCalibration"]["innerDeadzone"] = inner_dz
+                raw = json.dumps(doc).encode("utf-8")
+                exported = export_project_input_config(doc)
+                (root / "content/actions.json").write_bytes(raw)
+                (root / "a.rml").write_bytes(b"<rml/>")
+                (root / "a.rcss").write_bytes(b"body {}")
+                assets = {
+                    "uiRml": {"path": "a.rml", "sha256": hashlib.sha256(b"<rml/>").hexdigest(), "sizeBytes": 6},
+                    "uiRcss": {"path": "a.rcss", "sha256": hashlib.sha256(b"body {}").hexdigest(), "sizeBytes": 7},
+                    "json:actions.json": {
+                        "path": "content/actions.json",
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "sizeBytes": len(raw),
+                    },
+                }
+                meta = {
+                    "initialLevelId": 1,
+                    "initialSceneName": "stage_01",
+                    "initialLocale": "zh-Hans",
+                    "actionMapJson": "actions.json",
+                    "actionMapSha256": assets["json:actions.json"]["sha256"],
+                    "actionMapCompiledSha256": exported["compiledCppSha256"],
+                }
+                return _content(root, assets, meta, b"manifest", b"bundle")["PREPARE_CONTENT"], assets, meta
+
+            prep_012, _, _ = build_native_prepare(0.12)
+            prep_032, assets, meta = build_native_prepare(0.32)
+            self.assertNotEqual(prep_012, prep_032)
+            self.assertIn("{1ull, {0.12f, 0.94f, 0.0f, 1.5f, false, true}}", prep_012)
+            self.assertIn("{1ull, {0.32f, 0.94f, 0.0f, 1.5f, false, true}}", prep_032)
+
+            # Tampering actionMapCompiledSha256 fails closed.
+            bad_meta = dict(meta, actionMapCompiledSha256="0" * 64)
+            with self.assertRaisesRegex(ValueError, "compiled input map digest mismatch"):
+                project_input_code(root, assets, bad_meta, "config")

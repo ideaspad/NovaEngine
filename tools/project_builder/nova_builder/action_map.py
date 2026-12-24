@@ -20,10 +20,46 @@ _MAX_RESPONSE_GAMMA = 16.0
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,30}$")
 
 _ACTION_CONTROL_FIELDS = {
-    "Button": {"keys", "mouseButtons"},
+    "Button": {"keys", "mouseButtons", "gamepadButtons"},
     "Pointer": {"mouse", "touchSlot"},
-    "Axis1D": {"keys", "axes"},
-    "Axis2D": {"keys"},
+    "Axis1D": {"keys", "axes", "gamepadAxes"},
+    "Axis2D": {"keys", "gamepadSticks"},
+}
+
+_GAMEPAD_BUTTONS = {
+    "South": 1,
+    "East": 2,
+    "West": 3,
+    "North": 4,
+    "LeftShoulder": 5,
+    "RightShoulder": 6,
+    "LeftTriggerButton": 7,
+    "RightTriggerButton": 8,
+    "Select": 9,
+    "Start": 10,
+    "LeftStickPress": 11,
+    "RightStickPress": 12,
+    "DpadUp": 13,
+    "DpadDown": 14,
+    "DpadLeft": 15,
+    "DpadRight": 16,
+    "Guide": 17,
+}
+
+_GAMEPAD_AXES_1D = {
+    "LeftTrigger": 101,
+    "RightTrigger": 102,
+}
+
+_GAMEPAD_STICKS_2D = {
+    "LeftStick": 201,
+    "RightStick": 202,
+}
+
+_GAMEPAD_CONTROL_CODES = {
+    **_GAMEPAD_BUTTONS,
+    **_GAMEPAD_AXES_1D,
+    **_GAMEPAD_STICKS_2D,
 }
 
 _MODIFIER_MAP = {
@@ -48,6 +84,10 @@ def _unique(pairs):
         _require(name not in result, f"duplicate field {name}")
         result[name] = value
     return result
+
+
+def _reject_constant(token):
+    raise ValueError(f"actionMapJson: non-finite JSON constant {token!r} is forbidden")
 
 
 def _keyboard():
@@ -103,6 +143,9 @@ def _bindings(row, kind, keyboard):
             buttons = {"MouseLeft", "MouseRight", "MouseMiddle", "MouseBack", "MouseForward"}
             for key in _controls(row["mouseButtons"], buttons):
                 yield "Mouse", (key,)
+        if "gamepadButtons" in row:
+            for btn in _controls(row["gamepadButtons"], _GAMEPAD_BUTTONS):
+                yield "Gamepad", (f"gamepad:{btn}",)
         return
     if "keys" in row:
         keys = row["keys"]
@@ -115,6 +158,12 @@ def _bindings(row, kind, keyboard):
     if "axes" in row:
         _require(row["axes"] == ["MouseWheelY"], "invalid axes")
         yield "Mouse", ("kMouseWheelY",)
+    if "gamepadAxes" in row:
+        for axis in _controls(row["gamepadAxes"], _GAMEPAD_AXES_1D):
+            yield "Gamepad", (f"gamepad:{axis}",)
+    if "gamepadSticks" in row:
+        for stick in _controls(row["gamepadSticks"], _GAMEPAD_STICKS_2D):
+            yield "Gamepad", (f"gamepad:{stick}",)
 
 
 def _stable_binding_id(aid: int, device: str, controls: tuple[str, ...]) -> int:
@@ -123,12 +172,69 @@ def _stable_binding_id(aid: int, device: str, controls: tuple[str, ...]) -> int:
     return int.from_bytes(hashlib.sha256(identity).digest()[:8], "little")
 
 
-def _format_binding_cpp(binding_id: int, aid: int, device: str, controls: tuple[str, ...]) -> str:
-    codes = ", ".join(
-        "nova::input::" + key if key.startswith("k") else f"nova::input::ControlCode(nova::input::PhysicalKey::{key})"
-        for key in controls
+def _format_control_cpp(key: str) -> str:
+    if key.startswith("k"):
+        return "nova::input::" + key
+    if key.startswith("gamepad:"):
+        name = key.split(":", 1)[1]
+        return f"{_GAMEPAD_CONTROL_CODES[name]}u"
+    return f"nova::input::ControlCode(nova::input::PhysicalKey::{key})"
+
+
+def _format_calibration_cpp(cal: dict) -> str:
+    deadzone_cpp = (
+        "nova::input::Deadzone::Axial"
+        if (cal["axialSnap"] or cal["axialDeadzone"] > 0.0)
+        else "nova::input::Deadzone::Radial"
     )
-    return f"{{{binding_id}ull, {aid}ull, nova::input::DeviceKind::{device}, {codes}}}"
+    return (
+        f"{{{_format_float_cpp(cal['innerDeadzone'])}, "
+        f"{_format_float_cpp(cal['outerThreshold'])}, "
+        f"1.0f, 0.5f, 0.4f, {deadzone_cpp}, "
+        f"{_format_float_cpp(cal['responseGamma'])}}}"
+    )
+
+
+def _format_analog_stick_config_cpp(cal: dict) -> str:
+    return (
+        f"{{{_format_float_cpp(cal['innerDeadzone'])}, "
+        f"{_format_float_cpp(cal['outerThreshold'])}, "
+        f"{_format_float_cpp(cal['axialDeadzone'])}, "
+        f"{_format_float_cpp(cal['responseGamma'])}, "
+        f"{str(cal['axialSnap']).lower()}, "
+        f"{str(cal['clampToUnitCircle']).lower()}}}"
+    )
+
+
+def _effective_binding_calibration(action_meta: dict, global_cal: dict | None, device: str) -> dict | None:
+    """Precedence: per-action analogCalibration > global analogCalibration (Axis2D or Gamepad Axis1D) > default."""
+    if action_meta["analogCalibration"] is not None:
+        return action_meta["analogCalibration"]
+    if global_cal is None:
+        return None
+    kind = action_meta["valueType"]
+    if kind == "Axis2D" or (kind == "Axis1D" and device == "Gamepad"):
+        return global_cal
+    return None
+
+
+def _format_binding_cpp(
+    binding_id: int,
+    aid: int,
+    device: str,
+    controls: tuple[str, ...],
+    calibration: dict | None = None,
+) -> str:
+    formatted = [_format_control_cpp(key) for key in controls]
+    if calibration is None:
+        codes = ", ".join(formatted)
+        return f"{{{binding_id}ull, {aid}ull, nova::input::DeviceKind::{device}, {codes}}}"
+    padded = formatted + ["0u"] * (4 - len(formatted))
+    codes = ", ".join(padded)
+    return (
+        f"{{{binding_id}ull, {aid}ull, nova::input::DeviceKind::{device}, {codes}, "
+        f"nova::input::kNoSlot, {_format_calibration_cpp(calibration)}, nova::input::kModNone}}"
+    )
 
 
 def validate_analog_calibration(raw, *, label: str = "analogCalibration") -> dict:
@@ -140,6 +246,7 @@ def validate_analog_calibration(raw, *, label: str = "analogCalibration") -> dic
         "outerThreshold",
         "outer",
         "outerSaturation",
+        "outerDeadzone",
         "responseGamma",
         "axialSnap",
         "axialDeadzone",
@@ -153,8 +260,8 @@ def validate_analog_calibration(raw, *, label: str = "analogCalibration") -> dic
     inner = _finite_number(raw[inner_keys[0]], f"{label}.{inner_keys[0]}")
     _require(0.0 <= inner < 1.0, f"{label}.{inner_keys[0]} must be in [0, 1)")
 
-    outer_keys = [k for k in ("outerThreshold", "outer", "outerSaturation") if k in raw]
-    _require(len(outer_keys) == 1, f"{label} requires exactly one of outerThreshold, outer, or outerSaturation")
+    outer_keys = [k for k in ("outerThreshold", "outer", "outerSaturation", "outerDeadzone") if k in raw]
+    _require(len(outer_keys) == 1, f"{label} requires exactly one of outerThreshold, outer, outerSaturation, or outerDeadzone")
     outer = _finite_number(raw[outer_keys[0]], f"{label}.{outer_keys[0]}")
     _require(inner < outer <= 1.0, f"{label}.{outer_keys[0]} must be in (inner, 1]")
 
@@ -461,13 +568,40 @@ def validate_project_map(obj) -> dict:
     if "analogCalibration" in obj:
         analog_calibration = validate_analog_calibration(obj["analogCalibration"], label="analogCalibration")
 
+    for meta_entry in actions_norm:
+        kind = meta_entry["valueType"]
+        if meta_entry["analogCalibration"] is not None:
+            meta_entry["effectiveAnalogCalibration"] = dict(meta_entry["analogCalibration"])
+        elif analog_calibration is not None and kind == "Axis2D":
+            meta_entry["effectiveAnalogCalibration"] = dict(analog_calibration)
+        else:
+            meta_entry["effectiveAnalogCalibration"] = None
+
+    for b in bindings_norm:
+        b_cal = _effective_binding_calibration(action_meta[b["actionId"]], analog_calibration, b["device"])
+        b["calibration"] = dict(b_cal) if b_cal is not None else None
+
     profiles = []
     if "profiles" in obj:
         profiles = _validate_profiles(obj["profiles"], action_order, action_meta, base_bindings_by_action, keyboard)
+        for prof in profiles:
+            for b in prof["bindings"]:
+                b_cal = _effective_binding_calibration(action_meta[b["actionId"]], analog_calibration, b["device"])
+                b["calibration"] = dict(b_cal) if b_cal is not None else None
 
     combos = []
     if "combos" in obj:
         combos = _validate_combos(obj["combos"], action_meta)
+
+    action_calibrations = [
+        {
+            "actionId": a["actionId"],
+            "name": a["name"],
+            "config": dict(a["analogCalibration"]),
+        }
+        for a in actions_norm
+        if a["analogCalibration"] is not None
+    ]
 
     return {
         "schemaVersion": 1,
@@ -475,6 +609,7 @@ def validate_project_map(obj) -> dict:
         "actions": actions_norm,
         "bindings": bindings_norm,
         "analogCalibration": analog_calibration,
+        "actionAnalogCalibrations": action_calibrations,
         "profiles": profiles,
         "combos": combos,
     }
@@ -488,7 +623,7 @@ def compile_project_map(obj, variable: str) -> str:
         for a in validated["actions"]
     ]
     bindings = [
-        _format_binding_cpp(b["bindingId"], b["actionId"], b["device"], tuple(b["controls"]))
+        _format_binding_cpp(b["bindingId"], b["actionId"], b["device"], tuple(b["controls"]), b.get("calibration"))
         for b in validated["bindings"]
     ]
     lines = [
@@ -505,25 +640,47 @@ def compile_project_map(obj, variable: str) -> str:
     ]
 
     cal = validated["analogCalibration"]
+    action_cals = validated["actionAnalogCalibrations"]
+    profiles = validated["profiles"]
+    combos = validated["combos"]
+    has_extended = (cal is not None) or bool(action_cals) or bool(profiles) or bool(combos)
+
     if cal is not None:
+        lines.append(
+            f"static constexpr nova::input::AnalogStickConfig projectAnalogCalibration = "
+            f"{_format_analog_stick_config_cpp(cal)};"
+        )
+
+    if has_extended:
+        lines.append(
+            "struct ProjectActionAnalogCalibration { nova::input::ActionId actionId; "
+            "nova::input::AnalogStickConfig config; };"
+        )
+
+    if action_cals:
+        action_cal_entries = [
+            f"{{{entry['actionId']}ull, {_format_analog_stick_config_cpp(entry['config'])}}}"
+            for entry in action_cals
+        ]
         lines.extend([
-            "static constexpr nova::input::AnalogStickConfig projectAnalogCalibration = {"
-            f"{_format_float_cpp(cal['innerDeadzone'])}, "
-            f"{_format_float_cpp(cal['outerThreshold'])}, "
-            f"{_format_float_cpp(cal['axialDeadzone'])}, "
-            f"{_format_float_cpp(cal['responseGamma'])}, "
-            f"{str(cal['axialSnap']).lower()}, "
-            f"{str(cal['clampToUnitCircle']).lower()}"
+            "static constexpr ProjectActionAnalogCalibration projectActionAnalogCalibrations[] = {",
+            "    " + ",\n        ".join(action_cal_entries),
             "};",
-            "(void)projectAnalogCalibration;",
         ])
 
-    profiles = validated["profiles"]
+    if has_extended:
+        lines.append(
+            "struct ProjectInputProfileDef { const char* name; "
+            "nova::Span<const nova::input::InputBinding> bindings; };"
+        )
+
     if profiles:
         profile_entries = []
         for idx, prof in enumerate(profiles):
             p_bindings = [
-                _format_binding_cpp(b["bindingId"], b["actionId"], b["device"], tuple(b["controls"]))
+                _format_binding_cpp(
+                    b["bindingId"], b["actionId"], b["device"], tuple(b["controls"]), b.get("calibration")
+                )
                 for b in prof["bindings"]
             ]
             lines.extend([
@@ -535,14 +692,11 @@ def compile_project_map(obj, variable: str) -> str:
                 f"{{\"{prof['name']}\", {{projectProfileBindings{idx}, {len(p_bindings)}u}}}}"
             )
         lines.extend([
-            "struct ProjectInputProfileDef { const char* name; nova::Span<const nova::input::InputBinding> bindings; };",
             "static constexpr ProjectInputProfileDef projectInputProfiles[] = {",
             "    " + ",\n        ".join(profile_entries),
             "};",
-            "(void)projectInputProfiles;",
         ])
 
-    combos = validated["combos"]
     if combos:
         combo_entries = []
         for combo in combos:
@@ -563,10 +717,107 @@ def compile_project_map(obj, variable: str) -> str:
             "static constexpr nova::input::ComboPattern projectCombos[] = {",
             "    " + ",\n        ".join(combo_entries),
             "};",
-            "(void)projectCombos;",
+        ])
+
+    if has_extended:
+        global_cal_expr = "projectAnalogCalibration" if cal is not None else "nova::input::AnalogStickConfig{}"
+        action_cal_span = (
+            f"{{projectActionAnalogCalibrations, {len(action_cals)}u}}" if action_cals else "{}"
+        )
+        profiles_span = f"{{projectInputProfiles, {len(profiles)}u}}" if profiles else "{}"
+        combos_span = f"{{projectCombos, {len(combos)}u}}" if combos else "{}"
+        lines.extend([
+            "struct ProjectInputConfigDef {",
+            "    bool hasGlobalAnalogCalibration;",
+            "    nova::input::AnalogStickConfig globalAnalogCalibration;",
+            "    nova::Span<const ProjectActionAnalogCalibration> actionAnalogCalibrations;",
+            "    nova::Span<const ProjectInputProfileDef> profiles;",
+            "    nova::Span<const nova::input::ComboPattern> combos;",
+            "};",
+            "[[maybe_unused]] static constexpr ProjectInputConfigDef projectInputConfig = {",
+            f"    {str(cal is not None).lower()},",
+            f"    {global_cal_expr},",
+            f"    {action_cal_span},",
+            f"    {profiles_span},",
+            f"    {combos_span}",
+            "};",
         ])
 
     return "\n    ".join(lines)
+
+
+def export_project_input_config(obj) -> dict:
+    """Export canonical, lossless JSON representation of the full validated input configuration."""
+    validated = validate_project_map(obj)
+    compiled_cpp = compile_project_map(obj, "cfg")
+    compiled_sha = hashlib.sha256(compiled_cpp.encode("utf-8")).hexdigest()
+
+    def _export_binding(b: dict) -> dict:
+        return {
+            "bindingId": str(b["bindingId"]),
+            "actionId": b["actionId"],
+            "device": b["device"],
+            "controls": list(b["controls"]),
+            "calibration": dict(b["calibration"]) if b.get("calibration") is not None else None,
+        }
+
+    return {
+        "schemaVersion": 1,
+        "modalInputGroup": validated["modalInputGroup"],
+        "compiledCppSha256": compiled_sha,
+        "analogCalibration": (
+            dict(validated["analogCalibration"]) if validated["analogCalibration"] is not None else None
+        ),
+        "actionAnalogCalibrations": [
+            {
+                "actionId": entry["actionId"],
+                "name": entry["name"],
+                "config": dict(entry["config"]),
+            }
+            for entry in validated["actionAnalogCalibrations"]
+        ],
+        "actions": [
+            {
+                "actionId": a["actionId"],
+                "name": a["name"],
+                "valueType": a["valueType"],
+                "aggregate": a["aggregate"],
+                "bufferTicks": a["bufferTicks"],
+                "contextGroup": a["contextGroup"],
+                "contextName": a["contextName"],
+                "analogCalibration": dict(a["analogCalibration"]) if a["analogCalibration"] is not None else None,
+                "effectiveAnalogCalibration": (
+                    dict(a["effectiveAnalogCalibration"]) if a["effectiveAnalogCalibration"] is not None else None
+                ),
+            }
+            for a in validated["actions"]
+        ],
+        "bindings": [_export_binding(b) for b in validated["bindings"]],
+        "profiles": [
+            {
+                "name": p["name"],
+                "overriddenActionIds": list(p["overriddenActionIds"]),
+                "bindings": [_export_binding(b) for b in p["bindings"]],
+            }
+            for p in validated["profiles"]
+        ],
+        "combos": [
+            {
+                "comboId": str(c["comboId"]),
+                "comboIdHex": f"0x{c['comboId']:016x}",
+                "name": c["name"],
+                "kind": c["kind"],
+                "steps": list(c["steps"]),
+                "requiredModifiers": list(c["requiredModifiers"]),
+                "maxStepGapMs": c["maxStepGapMs"],
+                "maxTotalWindowMs": c["maxTotalWindowMs"],
+                "strictOrder": c["strictOrder"],
+                "consumeOnTrigger": c["consumeOnTrigger"],
+                "priority": c["priority"],
+            }
+            for c in validated["combos"]
+        ],
+    }
 
 
 def check_input_templates(templates_root, target):
@@ -590,4 +841,12 @@ def project_input_code(package, assets, meta, variable):
     data = safe_join(package, entry["path"], label="project action map").read_bytes()
     _require(len(data) == entry["sizeBytes"] and hashlib.sha256(data).hexdigest() == entry["sha256"],
              "map content mismatch")
-    return compile_project_map(json.loads(data.decode("utf-8"), object_pairs_hook=_unique), variable)
+    parsed = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_reject_constant)
+    expected_compiled_sha = meta.get("actionMapCompiledSha256")
+    if expected_compiled_sha is not None:
+        canonical_cpp = compile_project_map(parsed, "cfg")
+        actual_sha = hashlib.sha256(canonical_cpp.encode("utf-8")).hexdigest()
+        _require(actual_sha == expected_compiled_sha, "compiled input map digest mismatch")
+        if variable == "cfg":
+            return canonical_cpp
+    return compile_project_map(parsed, variable)
