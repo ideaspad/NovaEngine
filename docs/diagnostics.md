@@ -80,6 +80,7 @@
 - [Windows 开发壳](../shells/windows_dx12/windows_frame_timing.hpp) 以最后提交的令牌登记 `D3D12.Direct`。在后续呈现时检查[原命令槽的围栏](../engine/rendering/rhi/backends/d3d12/d3d12_timestamps.inc)，槽已复用则标记 `Dropped`。时间范围为该命令列表内的 `Record`，不计前置上传、额外命令列表、重绘和显示等待。独立[硬件用例](../tests/rhi_d3d12/test_d3d12.cpp)检查回读、过期、丢设备和换代。
 - 开启 `EnableDevObservation` 后，Probe 从实际世界读取实体与时钟。检查 `entitiesComplete` 后再使用实体列表。`diagnostics.metrics.cpuFrame` 标明最近的内核帧，`gpuSubmission` 标明最新完成的 GPU Pass 所属原帧，两者可能分属不同世界。单个 `gpu.pass_ms` 不可用作整帧 GPU 时间。
 - [运行时集成用例](../tests/diagnostics/test_frame_probe.cpp)使用 NullDevice、可控时钟与合成延迟查询，覆盖真实运行时到 Probe 的数据传递。硬件计时、设备长稳、正式 Web 重启与发行成本需要按下列条件另验。
+- **Wave 3 四子系统结构化遥测快照（`3130eaf`）**：在既有 [telemetry.hpp](../engine/diagnostics/telemetry.hpp) / [telemetry.cpp](../engine/diagnostics/telemetry.cpp)（保持 `engine/diagnostics/` 精确 **7 个公共头**不变，不新增公共头）内定义四类固定大小零堆分配 POD 快照结构（`JobPoolTelemetry`、`UiSubsystemTelemetry`、`VfxSubsystemTelemetry`、`ScriptHotReloadTelemetry`），并在 `NOVA_DIAG_ENABLE_HEAVY_TRACE` 下提供单调序号戳记的零分配 `TelemetryCollector`（`UpdateJobs` / `UpdateUi` / `UpdateVfx` / `UpdateScripting`、`CaptureSnapshot` 返回 `SubsystemTelemetrySnapshot`、`ClearSubsystem` / `Reset` 与确定性 `ExportJson`）。`NOVA_DIAG_SHIPPING` / `NOVA_SHIPPING` 下 `TelemetryCollector` 及其导出实现严格编译剔除，纯 POD 类型零发射符号；回归覆盖 [test_diagnostics.cpp](../tests/diagnostics/test_diagnostics.cpp)、[purity_probe.cpp](../tests/diagnostics/purity_probe.cpp) 与 [tests/diagnostics/verify.py](../tests/diagnostics/verify.py)。
 
 ### 23 实施决定
 

@@ -179,14 +179,14 @@ python -B tools/project_builder/nova_build.py validate --manifest ./dist/web-pla
 
 `validate` 检查清单和文件。对同一目标的两次独立构建，可用 `diff-build --base <旧清单> --new <新清单>` 比较。正式游戏验收另见 [GAME-01 与 GAME-02](../specs/006-m5/work.md)。
 
-**C25 开发者工作流、统一 CLI、SDK 打包与 QA 预检入口（Wave 1 `b70c059`/`bbf657b` + Wave 2 `e64e338` + Wave 3 QA）**：
-- **统一 DX 工作流与快速预检**（[nova_build.py](../tools/project_builder/nova_build.py)）：
-  - `init <out_dir> --name <game_id>`（[scaffold.py](../tools/project_builder/nova_builder/scaffold.py)）：在仓外目录生成自包含外部 2D 工程脚手架（遵守 [ADR-0022](adr/0022-showcase-regression.md) 与安全 `gameId` 规则）；
+**C25 开发者工作流、统一 CLI、SDK 打包与 QA 预检入口（Wave 1 `b70c059`/`bbf657b` + Wave 2 `e64e338` + Wave 3 `fb3dd7b`/`9ccd9ea`）**：
+- **统一 DX 工作流、丰富 `starter-2d` E2E 旅程与快速预检**（[nova_build.py](../tools/project_builder/nova_build.py)）：
+  - `init <out_dir> --name <game_id> [--template minimal|starter-2d]`（[scaffold.py](../tools/project_builder/nova_builder/scaffold.py)）：在仓外目录生成自包含外部 2D 工程脚手架（遵守 [ADR-0022](adr/0022-showcase-regression.md) 与安全 `gameId` 规则）；Wave 3（`fb3dd7b`）丰富 `starter-2d` 模板（多主题令牌 `theme_tokens.rcss` / `themes.json`、别名字段元数据、VFX 与多语言表），并新增完整仓外开发者旅程端到端测试 [test_e2e_scaffold_game.py](../tools/project_builder/test_e2e_scaffold_game.py)（覆盖 `init` → `check` → `vfx-preflight` → `export` → `validate` 及损坏主题/循环 VFX 拒载）；
   - `doctor [--json]`（[doctor.py](../tools/project_builder/nova_builder/doctor.py)）：检测本机 Python、CMake、Ninja、Node、MSVC、Clang、Emscripten、Slang、DXC、Android SDK/NDK 与 Xcode 工具链状态，并分目标输出就绪摘要；
   - `check --project <dir> [--json]`（[pipeline.py](../tools/project_builder/nova_builder/pipeline.py)）：导出前快速预检工程清单、资产路径安全、脚本语法/入口、语言表、VFX 与运行时/UI 配置 Schema；
   - `dev --project <dir> [--interval 0.5] [--once] [--json]`（Wave 2 `e64e338`，[dev_watch.py](../tools/project_builder/nova_builder/dev_watch.py)）：面向 `nova.project.json`、`scripts/`、`ui/`、`locales/`、`vfx/` 的增量轮询监视与结构化 NDJSON 事件流；
   - `vfx-preflight --project <dir> [--effect <path>] [--tier 0..3] [--json]`（Wave 2 `e64e338`，[dev_watch.py](../tools/project_builder/nova_builder/dev_watch.py)）：Schema-1/Schema-2 VFX 验证与各质量档预算预检（本地缺 `nova_vfx_cook_cli` 时自动回退确定性纯 Python 分析器）；对应回归见 [test_dx_workflow.py](../tools/project_builder/test_dx_workflow.py)；
-  - **QA CLI 预检门禁**（[nova_qa.py](../tools/qa_cli/nova_qa.py) / [qa_core/pipeline.py](../tools/qa_cli/qa_core/pipeline.py)）：新增 `preflight` 子命令以及 `build`、`run`、`replay`、`session-qa02` 的可选 `--preflight` 开关，在运行期 QA 执行前统一调用 `nova_build check` 与 `vfx-preflight` 输出结构化预检报告并在失败时阻断发布/运行（[test_qa_cli.py](../tools/qa_cli/test_qa_cli.py)）。
+  - **QA CLI 预检门禁**（Wave 3 `9ccd9ea`，[nova_qa.py](../tools/qa_cli/nova_qa.py) / [qa_core/pipeline.py](../tools/qa_cli/qa_core/pipeline.py)）：新增 `preflight` 子命令以及 `build`、`run`、`replay`、`session-qa02` 的可选 `--preflight` 开关，在运行期 QA 执行前统一调用 `nova_build check` 与 `vfx-preflight` 输出结构化预检报告并在失败时阻断发布/运行（[test_qa_cli.py](../tools/qa_cli/test_qa_cli.py)）。
 - **正式 SDK 打包、SemVer 兼容策略与升级检查**（`nova_build.py sdk pack|verify|upgrade-check`，[sdk_pack.py](../tools/project_builder/nova_builder/sdk_pack.py) 与 [release_checklist.hpp](../engine/packaging/release_checklist.hpp)）：
   - `nova_build.py sdk` 统一收口 `pack`、`verify`、`upgrade-check` 子命令，分别用于仓外可复现 SDK 打包、`sdk_manifest.json` 完整性与校验和验证，以及将外部工程 `nova.project.json` 与目标 SDK 清单做升级兼容性比对；
   - [release_checklist.hpp](../engine/packaging/release_checklist.hpp) / `release_checklist.cpp` 补充运行时 `SemVer` / `SemVerRange`、`SdkReleaseChannel`、`CompatibilityClassification`、`SdkCompatibilityPolicy`、`ConsumerSdkRequest` / `SdkCompatibilityResult` 与 `ExternalConsumerManifest` 校验契约；回归覆盖 [test_sdk_pack.py](../tools/project_builder/test_sdk_pack.py)、[test_packaging_runtime.cpp](../tests/export/test_packaging_runtime.cpp) 与 [purity_probe.cpp](../tests/export/purity_probe.cpp)。工具与运行时兼容校验通过不替代正式签名、工具链锁与人工发布审批（`product_release_gate` 仍为 `BLOCKED`）。
@@ -368,6 +368,7 @@ public:
 } // namespace nova::ext
 ```
 
+- **跨平台 C99 动态原生插件加载器与事务热升级（Wave 3 `551cd75`）**：在 [nova_extension_loader.h](../engine/extension/nova_extension_loader.h) / [nova_extension_loader.c](../engine/extension/nova_extension_loader.c)（[engine/extension/CMakeLists.txt](../engine/extension/CMakeLists.txt)）提供零 STL 的纯 ISO C99 动态库加载契约：Win32 使用 `LoadLibraryW` / `GetProcAddress` / `FreeLibrary`，POSIX（Linux / macOS / Android）使用 `dlopen(RTLD_NOW | RTLD_LOCAL)` / `dlsym` / `dlclose`，而 **Emscripten/WASM 与 iOS 静态目标一律失败关闭返回 `NOVA_EXT_ERR_UNSUPPORTED`**（严守 §6.2 商店与静态链接红线）。支持加载前校验钩子 `NovaDynamicPluginValidateFn`（可用于摘要/签名门禁）及 `NovaDynamicPlugin_LoadIntoHost` / `LoadIntoSlot` / `UpgradeInHost` 事务性热升级（仅在提交成功后释放旧库句柄，任何失败或回滚均立即关闭候选句柄，保障零 OS 句柄泄漏）；实测覆盖真实 Windows DLL 热升级回归 [test_dynamic_plugin_loader.cpp](../engine/extension/tests/test_dynamic_plugin_loader.cpp)（[test_plugin_v1.c](../engine/extension/tests/test_plugin_v1.c)、[test_plugin_v2.c](../engine/extension/tests/test_plugin_v2.c)）。
 - **跨语言桥接安全**：Web JS Bridge 与原生候选桥（JNI / ObjC++ / ArkTS） 一律使用类型化消息，携带 **`requestId + sessionGeneration + cancel/timeout`**，保证单次回调完成；异步数据按 [PAL §4.1.1](./platform.md) 申请短期写入票据，扩容后重新取得视图。构建清单注明内存参数，固定容量和可增长档分别报告。
 - **缺省与 Mock 治理**：目标平台未安装对应 Provider 时明确返回 `Unsupported`；桌面开发与 Headless 自动挂接 `MockPlatformSDKPlugin` 供开发者和 `AI Probe` 本地闭环测试，且 **Mock 标记必须在导出清单与真机测试报告中显式可见**，严禁误入生产发行包。
 - **支付、广告与隐私合规红线**：

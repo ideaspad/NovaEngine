@@ -119,7 +119,7 @@ InjectInput 与 [Input §4](./input.md) 使用同一规则。显式 tick 不接�
 
 ## 3. `InspectSceneJson()` 输出示意
 
-以下数值为协议样例，未做性能测量。矩形为逻辑坐标 `[left, top, right, bottom]`，64 位字段以字符串传输。
+以下数值为协议样例，未做性能测量。矩形为逻辑坐标 `[left, top, right, bottom]`，64 位字段以字符串传输。Wave 3（`3130eaf`）在 [ai_probe.hpp](../engine/ai_probe/ai_probe.hpp) / [ai_probe.cpp](../engine/ai_probe/ai_probe.cpp) 通过 `DiagnosticsSources::telemetryCollector` 与 `LocalProbe::SetTelemetryCollector` 接入 C23 [TelemetryCollector](../engine/diagnostics/telemetry.hpp)：当开发档采集器非空且对应子系统存在样本时，`InspectSceneJson()` 额外附带确定性 `"jobs"`、`"uiTheme"`、`"vfx"`、`"scripting"` 快照字段（带单调序号）；未采集的子系统省略不伪填 0，Shipping 下与 Probe 一起严格编译剔除（回归见 [test_ai_probe_telemetry.cpp](../tests/ai_probe/test_ai_probe_telemetry.cpp)、[test_ai_probe_shipping.cpp](../tests/ai_probe/test_ai_probe_shipping.cpp) 与 [tests/ai_probe/verify.py](../tests/ai_probe/verify.py)）。
 
 ```json
 {
@@ -170,7 +170,7 @@ InjectInput 与 [Input §4](./input.md) 使用同一规则。显式 tick 不接�
 
 ### 4.2 诚实可复现的本地 AI 盲测闭环（对应 E08）
 
-实际项目的脚本先按[构建器的开发入口](packaging.md)运行 `nova_build.py check-script`。QA 的 `compile-check` 使用特定夹具与接口，不能据此确认其他项目的 `entryScript` 已通过。
+实际项目的脚本先按[构建器的开发入口](packaging.md)运行 `nova_build.py check-script`。QA 的 `compile-check` 使用特定夹具与接口，不能据此确认其他项目的 `entryScript` 已通过。Wave 3（`9ccd9ea`）在 [nova_qa.py](../tools/qa_cli/nova_qa.py) 与 [qa_core/pipeline.py](../tools/qa_cli/qa_core/pipeline.py) 新增 `preflight` 子命令以及 `build`、`run`、`replay`、`session-qa02` 的可选 `--preflight` 预检门禁，在运行期 QA 前统一调用 `nova_build check` 与 `vfx-preflight` 输出结构化预检报告并在校验失败时阻断后续步骤（回归见 [test_qa_cli.py](../tools/qa_cli/test_qa_cli.py)）。
 
 下图描述目标流程。可用子命令以 [QA CLI 入口](../tools/qa_cli/nova_qa.py) 为准。
 
