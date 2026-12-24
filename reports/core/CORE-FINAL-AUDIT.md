@@ -266,3 +266,25 @@
 ### 11.3 Round 12 新暴露的未占用引擎缺陷（排入 Round 13 直接修复）
 - `engine/ui/presentation_rmlui_element.cpp:269-275, 353-394`（未占用）：`NovaViewElement::OnRender()` 在 `RenderSlotInPlace()` 返回后未重新校验 `g_activeScope.bridge != nullptr`（重入注销可触发空指针解引用）；`UnregisterNovaViewRmlUiElementScope()` 直接清零 `g_scopeDepth` 缺少作用域代次令牌导致活跃 `ScopedRmlUiPresentationRenderFrame` 错弹；`bindings.Size() > kMaxDocuments` 静默截断且空 `bridge` 压栈会遮蔽外层作用域。
 - `engine/diagnostics/debug_draw.cpp:252, 326, 395`（未占用）：`PushRect2D` / `DebugDraw2D::Rect` / `DebugDraw2D::Grid` 仅校验 `rect.IsFinite()` 未校验 `rect.End().IsFinite()`（`FLT_MAX + FLT_MAX` 溢出）；`Push*2D` 未拒绝越界 `DebugDrawSpace` 枚举值。
+
+---
+
+## 十二、Round 13 缺陷清零、全部剩余未占用引擎头/CI/验证器闭环与 Post-R12 双真机联合验证（`f07d8d2..a75e753`，15/15 + 32/32 全过）
+
+### 12.1 Post-R12 主线 `f07d8d2` 整仓联合构建与双真机 GPU + 像素一致验证（`r13-main-verify`，4 大组 32 项全过，0 失败 0 泄漏）
+- **MSVC VS 17 2022 x64 Release（11/11 PASS，0 `LNK4044`）**：`nova_verify_foundation_links`（36/36 单头）、`nova_foundation_tests`（68/9,136）、`nova_runtime_2d_tests`、`nova_runtime_ui_components_tests`、`nova_runtime_gameplay_w10_tests`、`nova_wave_integration_tests`（12,940）、`nova_runtime_telemetry_tests`、`nova_runtime_2d_purity_probe`、`nova_headless_tests`（18 组）、Win32 `win32_*` 5/5、`tests/authoring`（0 `LNK4044`，0 泄漏）。
+- **真机双 GPU（RTX 3060 Ti D3D12 + Chrome ANGLE WebGL 2.0）与跨后端像素一致（3/3 PASS）**：`run_d3d12_hardening.py`（`passed_hardware_d3d12`，Debug+GBV+DRED 0 错 0 警 0 泄漏，epochs 1→3 恢复）、`webgl2/verify.py`（22/22 `GL-01..18` / 982 项 0 失败 + `WEBGL_lose_context` 恢复 + 0 Shipping 符号）、**`gpu_pixel_parity/run_pixel_parity.py` 12/12 场景全过**（7 正常/边界 PASS + 3 负例拦截 + 2 重建零差恢复）。
+- **Post-R12 专项套件与工具链（18/18 PASS）**：`cmake/test_nova_platform.py`（12/12）、`ci/test_nova_das_nano.py`、`abi_compat`（377x3）、`wire07`（376）、`sust04`（4 档）、`sust03`（55/55）、真机 Chrome `dascript_aot`（80 步 0 像素差）/`data03_ui_autobind`/`bundle`（49/49）、`asset_stress`（165,470x3）、`memory_domains`（4,272）、`vfx2d`、`harden_input`（139,158x3）、`diagnostics`（7 公共头 0 Shipping 符号）、`stress_wasm_oom`（2,730x2）、`scripts/test_*.py`（176/176）、`check_docs.py`（211 文档）。
+
+### 12.2 Round 13 15 组独立复核通过合入主线（66 文件，`+11,700 / -1,415` 行）
+- **A 组（`rev-r13-a` 5/5 PASS）**：
+  - `3aba9a4`（`r13-fix-rmlui-elem`）：修复 `engine/ui/presentation_rmlui_element.cpp` 重入注销空指针解引用、单调作用域代次令牌与 `bindings.Size() > kMaxDocuments` / 空桥静默遮蔽问题（MSVC 套件 + 真机 Chrome `data03` + 117+41 项重入对抗探针全过，保持 `sizeof == sizeof(bool)` 零 ABI 变化）。
+  - `24ccd00`（`r13-fix-debug-draw`）：修复 `engine/diagnostics/debug_draw.cpp` `PushRect2D`/`Rect`/`Grid` 缺失 `rect.End().IsFinite()`、`FLT_MAX` 网格步进停滞与越界 `DebugDrawSpace` 枚举校验（`diagnostics`/`harden_diag`/`sust04` + 101+50 项 ASan/UBSan 探针全过，保持 7 公共头与 0 Shipping 符号）。
+  - `741c674`、`8165564`、`75438b4`：完成全部最后未改核心头文件与实现加固——Foundation 文本/UTF-8（Table 3-7 截断前缀/代理项/编码溢出/自别名回滚，36/36 + 68/9,136 + 16,783 探针）、Asset 聚合头/`hydration.cpp` 契约单元/`verify.py`（96,382 + 165,470x3）、Scene 剩余 3 公共头与 `legacy_hud_locale.hpp`（16/16 单头 + 43/43 + 12,940）。
+- **B 组（`rev-r13-b` 5/5 PASS）**：`4c8fa03`（`presentation/time/*.hpp` 4 公共头）、`225caa1`（`presentation` contract/quality/sprites/targets 5 公共头）、`58a1fe0`（Reflection/RHI binding/Scripting 5 公共头）、`6bd5d18`（8 份引擎 `test_harness`/`test_main` 溢出饱和/非空验证/真机 Chrome WebGL2 22/22）、`d5dd7b5`（`ci/*.py` 6 份 CI 门禁与单测 `45 -> 60` 全过，复核拦下并彻底修复词法祖先 NTFS 联接绕过漏洞）。
+- **C 组（`rev-r13-c` 5/5 PASS）**：`5df85d5`（`webgl2`/`input`/`dascript` 3 份模块 `verify.py`，真机 Chrome 22/22）、`ef20a19`（`asset_baker`/`shader_compiler` 2 份工具 `verify.py`，诚实保留缺 `glslangValidator.exe` 退出码 2 边界）、`4fba5c6`（`harden_containers`/`harden_math`/`sust01_container_san` 7 份探针与验证器，ASan/UBSan/LSan 实爆全过）、`c25ff96`（`harden_ai_probe`/`harden_ui_layout`/`stress_unicode_i18n` 5 份文件，强制守住 `certified=false`/`certifiedShaping=false` 诚实不变量）、`a75e753`（6 份核心套件 `verify.py` 严格 JSON/NTFS 联接/子进程超时/7 诊断头 0 Shipping 符号加固全过）。
+
+### 12.3 Round 13 新暴露的未占用引擎缺陷（排入 Round 14 直接修复）
+- `engine/runtime_2d/presentation/time/marker_crossing.cpp`（未占用）：`EvaluateMarkerCrossings` 未校验 `req.loopMode`（`>= 3` 越界枚举导致 Pass 1 与 Pass 2 分支分歧）。
+- `engine/runtime_2d/presentation/time/confirmation_queue.cpp`（未占用）：`ZeroDeltaTransferBatch::ComputeTrajectoryDigest()` 直接按公有可变 `stepCount`/`recordCount` 索引未按 `kMaxSteps`/`kMaxRecords` 截断（越界读风险）。
+- `engine/runtime_2d/presentation/time/presentation_scheduler.cpp`（未占用）：`DeviceAdvanceLedger::RecordPresentFailed` 未校验 `key.IsValid()`，且未在 `gs->isolated` 或旧 `activeDeviceEpoch` 下阻断状态写污染。
