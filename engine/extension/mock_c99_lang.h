@@ -14,6 +14,8 @@ extern "C" {
 
 int32_t nova_mock_extension_entry(const NovaExtensionInitInfo* init_info);
 int32_t nova_mock_v2_extension_entry(const NovaExtensionInitInfo* init_info);
+void nova_mock_extension_shutdown(void);
+void nova_mock_v2_extension_shutdown(void);
 
 #ifdef __cplusplus
 }

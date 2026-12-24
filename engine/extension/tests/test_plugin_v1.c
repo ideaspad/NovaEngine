@@ -14,8 +14,11 @@
 #define DYN_SNAP_VERSION_V1 1u
 #define DYN_SNAP_HEADER_SIZE 28u
 #define DYN_NAME_CAPACITY 32u
+#define DYN_STATE_ALIGN 8u
 
 typedef struct DynV1Runtime {
+    uint32_t initialized;
+    uint32_t reserved0;
     void* library_token;
     NovaAllocFn alloc_fn;
     NovaFreeFn free_fn;
@@ -34,8 +37,27 @@ typedef struct DynV1State {
     char name[DYN_NAME_CAPACITY];
 } DynV1State;
 
+typedef struct DynV1AlignProbe {
+    char pad;
+    DynV1State state;
+} DynV1AlignProbe;
+
+typedef char nova_dyn_v1_align_ok[(offsetof(DynV1AlignProbe, state) <= DYN_STATE_ALIGN) ? 1 : -1];
+
 static DynV1Runtime g_v1_runtime;
 static NovaLanguageTableV1 g_v1_table;
+
+static int is_aligned_ptr(const void* ptr, uintptr_t align) {
+    return ptr != NULL && (((uintptr_t)ptr) & (align - (uintptr_t)1u)) == (uintptr_t)0u;
+}
+
+static int64_t add_i64_wrap(int64_t left, int64_t right) {
+    uint64_t sum = (uint64_t)left + (uint64_t)right;
+    if (sum <= (uint64_t)INT64_MAX) {
+        return (int64_t)sum;
+    }
+    return -(int64_t)(~sum) - 1;
+}
 
 static void write_u32le(uint8_t* dst, uint32_t v) {
     dst[0] = (uint8_t)(v & 0xFFu);
@@ -66,20 +88,29 @@ static uint64_t read_u64le(const uint8_t* src) {
 }
 
 static int name_eq(const char* a, uint32_t a_len, const char* b) {
-    size_t b_len = strlen(b);
-    return a != NULL && a_len == (uint32_t)b_len && memcmp(a, b, b_len) == 0;
+    size_t b_len;
+    if (a == NULL || b == NULL || a_len == 0u) {
+        return 0;
+    }
+    b_len = strlen(b);
+    return a_len == (uint32_t)b_len && memcmp(a, b, b_len) == 0;
 }
 
 static void* v1_create(void* user_data) {
     DynV1Runtime* rt = (DynV1Runtime*)user_data;
     void* mem = NULL;
     DynV1State* st;
-    if (rt == NULL || rt->alloc_fn == NULL || rt->library_token == NULL) {
+    if (rt == NULL || rt->initialized == 0u || rt->alloc_fn == NULL || rt->library_token == NULL) {
         return NULL;
     }
-    if (rt->alloc_fn(rt->library_token, DYN_V1_OWNER_DOMAIN, (uint32_t)sizeof(DynV1State), 8u, &mem) !=
-            NOVA_EXT_OK ||
-        mem == NULL) {
+    if (rt->alloc_fn(rt->library_token, DYN_V1_OWNER_DOMAIN, (uint32_t)sizeof(DynV1State), DYN_STATE_ALIGN,
+                     &mem) != NOVA_EXT_OK) {
+        return NULL;
+    }
+    if (!is_aligned_ptr(mem, (uintptr_t)DYN_STATE_ALIGN)) {
+        if (mem != NULL && rt->free_fn != NULL) {
+            (void)rt->free_fn(rt->library_token, DYN_V1_OWNER_DOMAIN, mem);
+        }
         return NULL;
     }
     st = (DynV1State*)mem;
@@ -94,8 +125,13 @@ static void* v1_create(void* user_data) {
 
 static void v1_destroy(void* instance, void* user_data) {
     DynV1Runtime* rt = (DynV1Runtime*)user_data;
-    DynV1State* st = (DynV1State*)instance;
-    if (rt == NULL || rt->free_fn == NULL || st == NULL || st->magic != DYN_V1_STATE_MAGIC) {
+    DynV1State* st;
+    if (rt == NULL || rt->initialized == 0u || rt->free_fn == NULL || rt->library_token == NULL ||
+        !is_aligned_ptr(instance, (uintptr_t)DYN_STATE_ALIGN)) {
+        return;
+    }
+    st = (DynV1State*)instance;
+    if (st->magic != DYN_V1_STATE_MAGIC) {
         return;
     }
     st->magic = 0u;
@@ -105,17 +141,27 @@ static void v1_destroy(void* instance, void* user_data) {
 static int32_t v1_call(void* instance, void* user_data, const char* method_name, uint32_t method_len,
                        const NovaValue* args, uint32_t arg_count, NovaValue* out_result) {
     DynV1Runtime* rt = (DynV1Runtime*)user_data;
-    DynV1State* st = (DynV1State*)instance;
-    if (rt == NULL || st == NULL || st->magic != DYN_V1_STATE_MAGIC || method_name == NULL ||
-        out_result == NULL) {
+    DynV1State* st;
+    if (rt == NULL || rt->initialized == 0u || !is_aligned_ptr(instance, (uintptr_t)DYN_STATE_ALIGN) ||
+        method_name == NULL || method_len == 0u || out_result == NULL ||
+        (arg_count > 0u && args == NULL)) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    st = (DynV1State*)instance;
+    if (st->magic != DYN_V1_STATE_MAGIC) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
     memset(out_result, 0, sizeof(*out_result));
     if (name_eq(method_name, method_len, "add_score")) {
-        if (arg_count != 1u || args == NULL || args[0].kind != NOVA_VALUE_KIND_INT64) {
+        int64_t updated;
+        if (arg_count != 1u || args[0].kind != NOVA_VALUE_KIND_INT64) {
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
-        st->score += args[0].int_value;
+        if (st->counter == INT64_MAX) {
+            return NOVA_EXT_ERR_OUT_OF_CAPACITY;
+        }
+        updated = add_i64_wrap(st->score, args[0].int_value);
+        st->score = updated;
         st->counter += 1;
         if (rt->trace_fn != NULL) {
             rt->trace_fn(rt->library_token, "v1.add_score", 12u);
@@ -125,14 +171,17 @@ static int32_t v1_call(void* instance, void* user_data, const char* method_name,
         return NOVA_EXT_OK;
     }
     if (name_eq(method_name, method_len, "compute")) {
-        if (arg_count != 1u || args == NULL || args[0].kind != NOVA_VALUE_KIND_INT64) {
+        if (arg_count != 1u || args[0].kind != NOVA_VALUE_KIND_INT64) {
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
         out_result->kind = NOVA_VALUE_KIND_INT64;
-        out_result->int_value = st->score + args[0].int_value;
+        out_result->int_value = add_i64_wrap(st->score, args[0].int_value);
         return NOVA_EXT_OK;
     }
     if (name_eq(method_name, method_len, "plugin_version")) {
+        if (arg_count != 0u) {
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
         out_result->kind = NOVA_VALUE_KIND_INT64;
         out_result->int_value = 1;
         return NOVA_EXT_OK;
@@ -143,9 +192,13 @@ static int32_t v1_call(void* instance, void* user_data, const char* method_name,
 static int32_t v1_get(void* instance, void* user_data, const char* prop_name, uint32_t prop_len,
                       NovaValue* out_value) {
     DynV1Runtime* rt = (DynV1Runtime*)user_data;
-    DynV1State* st = (DynV1State*)instance;
-    if (rt == NULL || st == NULL || st->magic != DYN_V1_STATE_MAGIC || prop_name == NULL ||
-        out_value == NULL) {
+    DynV1State* st;
+    if (rt == NULL || rt->initialized == 0u || !is_aligned_ptr(instance, (uintptr_t)DYN_STATE_ALIGN) ||
+        prop_name == NULL || prop_len == 0u || out_value == NULL) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    st = (DynV1State*)instance;
+    if (st->magic != DYN_V1_STATE_MAGIC) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
     memset(out_value, 0, sizeof(*out_value));
@@ -175,6 +228,9 @@ static int32_t v1_get(void* instance, void* user_data, const char* prop_name, ui
         return NOVA_EXT_OK;
     }
     if (name_eq(prop_name, prop_len, "name")) {
+        if (st->name_length > DYN_NAME_CAPACITY) {
+            return NOVA_EXT_ERR_INVALID_STATE;
+        }
         out_value->kind = NOVA_VALUE_KIND_STRING;
         out_value->string_data = st->name;
         out_value->string_length = st->name_length;
@@ -185,23 +241,40 @@ static int32_t v1_get(void* instance, void* user_data, const char* prop_name, ui
 
 static int32_t v1_set(void* instance, void* user_data, const char* prop_name, uint32_t prop_len,
                       const NovaValue* value) {
-    DynV1State* st = (DynV1State*)instance;
-    (void)user_data;
-    if (st == NULL || st->magic != DYN_V1_STATE_MAGIC || prop_name == NULL || value == NULL) {
+    DynV1Runtime* rt = (DynV1Runtime*)user_data;
+    DynV1State* st;
+    if (rt == NULL || rt->initialized == 0u || !is_aligned_ptr(instance, (uintptr_t)DYN_STATE_ALIGN) ||
+        prop_name == NULL || prop_len == 0u || value == NULL) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
-    if (name_eq(prop_name, prop_len, "score") && value->kind == NOVA_VALUE_KIND_INT64) {
+    st = (DynV1State*)instance;
+    if (st->magic != DYN_V1_STATE_MAGIC) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if (name_eq(prop_name, prop_len, "score")) {
+        if (value->kind != NOVA_VALUE_KIND_INT64) {
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
         st->score = value->int_value;
         return NOVA_EXT_OK;
     }
-    if (name_eq(prop_name, prop_len, "name") && value->kind == NOVA_VALUE_KIND_STRING) {
-        if (value->string_length > DYN_NAME_CAPACITY ||
+    if (name_eq(prop_name, prop_len, "counter")) {
+        if (value->kind != NOVA_VALUE_KIND_INT64) {
+            return NOVA_EXT_ERR_INVALID_ARGUMENT;
+        }
+        st->counter = value->int_value;
+        return NOVA_EXT_OK;
+    }
+    if (name_eq(prop_name, prop_len, "name")) {
+        if (value->kind != NOVA_VALUE_KIND_STRING || value->string_length > DYN_NAME_CAPACITY ||
             (value->string_length > 0u && value->string_data == NULL)) {
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
-        memset(st->name, 0, sizeof(st->name));
         if (value->string_length > 0u) {
-            memcpy(st->name, value->string_data, value->string_length);
+            memmove(st->name, value->string_data, value->string_length);
+        }
+        if (value->string_length < DYN_NAME_CAPACITY) {
+            memset(st->name + value->string_length, 0, DYN_NAME_CAPACITY - value->string_length);
         }
         st->name_length = value->string_length;
         return NOVA_EXT_OK;
@@ -211,14 +284,26 @@ static int32_t v1_set(void* instance, void* user_data, const char* prop_name, ui
 
 static int32_t v1_snapshot(void* instance, void* user_data, uint8_t* out_bytes, uint32_t out_capacity,
                            uint32_t* out_written) {
-    DynV1State* st = (DynV1State*)instance;
+    DynV1Runtime* rt = (DynV1Runtime*)user_data;
+    DynV1State* st;
     uint32_t needed;
-    (void)user_data;
-    if (st == NULL || st->magic != DYN_V1_STATE_MAGIC || out_written == NULL) {
+    if (rt == NULL || rt->initialized == 0u || !is_aligned_ptr(instance, (uintptr_t)DYN_STATE_ALIGN)) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
+    st = (DynV1State*)instance;
+    if (st->magic != DYN_V1_STATE_MAGIC) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if ((out_bytes == NULL && out_written == NULL) || (out_bytes == NULL && out_capacity != 0u)) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if (st->name_length > DYN_NAME_CAPACITY) {
+        return NOVA_EXT_ERR_INVALID_STATE;
+    }
     needed = DYN_SNAP_HEADER_SIZE + st->name_length;
-    *out_written = needed;
+    if (out_written != NULL) {
+        *out_written = needed;
+    }
     if (out_bytes == NULL || out_capacity < needed) {
         return NOVA_EXT_ERR_BUFFER_TOO_SMALL;
     }
@@ -234,13 +319,19 @@ static int32_t v1_snapshot(void* instance, void* user_data, uint8_t* out_bytes, 
 }
 
 static int32_t v1_restore(void* instance, void* user_data, const uint8_t* bytes, uint32_t byte_count) {
-    DynV1State* st = (DynV1State*)instance;
+    DynV1Runtime* rt = (DynV1Runtime*)user_data;
+    DynV1State* st;
     uint32_t magic;
     uint32_t version;
     uint32_t name_len;
-    (void)user_data;
-    if (st == NULL || st->magic != DYN_V1_STATE_MAGIC || bytes == NULL ||
-        byte_count < DYN_SNAP_HEADER_SIZE) {
+    if (rt == NULL || rt->initialized == 0u || !is_aligned_ptr(instance, (uintptr_t)DYN_STATE_ALIGN)) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    st = (DynV1State*)instance;
+    if (st->magic != DYN_V1_STATE_MAGIC) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+    if (bytes == NULL || byte_count < DYN_SNAP_HEADER_SIZE) {
         return NOVA_EXT_ERR_INVALID_ENCODING;
     }
     magic = read_u32le(bytes + 0u);
@@ -252,9 +343,11 @@ static int32_t v1_restore(void* instance, void* user_data, const uint8_t* bytes,
     }
     st->score = (int64_t)read_u64le(bytes + 8u);
     st->counter = (int64_t)read_u64le(bytes + 16u);
-    memset(st->name, 0, sizeof(st->name));
     if (name_len > 0u) {
-        memcpy(st->name, bytes + DYN_SNAP_HEADER_SIZE, name_len);
+        memmove(st->name, bytes + DYN_SNAP_HEADER_SIZE, name_len);
+    }
+    if (name_len < DYN_NAME_CAPACITY) {
+        memset(st->name + name_len, 0, DYN_NAME_CAPACITY - name_len);
     }
     st->name_length = name_len;
     return NOVA_EXT_OK;
@@ -263,20 +356,30 @@ static int32_t v1_restore(void* instance, void* user_data, const uint8_t* bytes,
 static int32_t v1_entry_impl(const NovaExtensionInitInfo* init_info) {
     NovaLanguageRegisterFn register_fn;
     NovaProcFn raw_proc;
-    if (init_info == NULL || init_info->get_proc_address == NULL) {
+    DynV1Runtime next_runtime;
+    NovaLanguageTableV1 next_table;
+    int32_t status;
+
+    if (init_info == NULL) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
+    /* Check struct_size BEFORE reading any field past struct_size. */
     if (init_info->struct_size < NOVA_EXT_INIT_INFO_REQUIRED_SIZE) {
         return NOVA_EXT_ERR_SHORT_STRUCT;
     }
     if (init_info->abi_major != NOVA_EXT_ABI_MAJOR) {
         return NOVA_EXT_ERR_ABI_MISMATCH;
     }
-    memset(&g_v1_runtime, 0, sizeof(g_v1_runtime));
-    g_v1_runtime.library_token = init_info->library_token;
-    g_v1_runtime.observed_abi_minor = init_info->abi_minor;
+    if (init_info->get_proc_address == NULL || init_info->library_token == NULL) {
+        return NOVA_EXT_ERR_INVALID_ARGUMENT;
+    }
+
+    memset(&next_runtime, 0, sizeof(next_runtime));
+    next_runtime.initialized = 1u;
+    next_runtime.library_token = init_info->library_token;
+    next_runtime.observed_abi_minor = init_info->abi_minor;
     if (init_info->struct_size >= (uint32_t)sizeof(NovaExtensionInitInfo)) {
-        g_v1_runtime.observed_host_features = init_info->host_features;
+        next_runtime.observed_host_features = init_info->host_features;
     }
 
     raw_proc = init_info->get_proc_address("nova_language_register_v1");
@@ -289,42 +392,51 @@ static int32_t v1_entry_impl(const NovaExtensionInitInfo* init_info) {
     if (raw_proc == NULL) {
         return NOVA_EXT_ERR_MISSING_SYMBOL;
     }
-    memcpy(&g_v1_runtime.alloc_fn, &raw_proc, sizeof(g_v1_runtime.alloc_fn));
+    memcpy(&next_runtime.alloc_fn, &raw_proc, sizeof(next_runtime.alloc_fn));
 
     raw_proc = init_info->get_proc_address("nova_free_v1");
     if (raw_proc == NULL) {
         return NOVA_EXT_ERR_MISSING_SYMBOL;
     }
-    memcpy(&g_v1_runtime.free_fn, &raw_proc, sizeof(g_v1_runtime.free_fn));
+    memcpy(&next_runtime.free_fn, &raw_proc, sizeof(next_runtime.free_fn));
 
     raw_proc = init_info->get_proc_address("nova_report_error_v1");
     if (raw_proc != NULL) {
-        memcpy(&g_v1_runtime.report_fn, &raw_proc, sizeof(g_v1_runtime.report_fn));
+        memcpy(&next_runtime.report_fn, &raw_proc, sizeof(next_runtime.report_fn));
     }
     raw_proc = init_info->get_proc_address("nova_debug_trace_v1");
     if (raw_proc != NULL) {
-        memcpy(&g_v1_runtime.trace_fn, &raw_proc, sizeof(g_v1_runtime.trace_fn));
+        memcpy(&next_runtime.trace_fn, &raw_proc, sizeof(next_runtime.trace_fn));
     }
 
-    memset(&g_v1_table, 0, sizeof(g_v1_table));
-    g_v1_table.struct_size = (uint32_t)sizeof(g_v1_table);
-    g_v1_table.abi_major = NOVA_EXT_ABI_MAJOR;
-    g_v1_table.abi_minor = init_info->abi_minor;
-    g_v1_table.capabilities = NOVA_LANG_CAP_HOT_RELOAD | NOVA_LANG_CAP_STATE_MIGRATION;
-    g_v1_table.language_name = DYN_V1_LANGUAGE_NAME;
-    g_v1_table.language_name_len = (uint32_t)(sizeof(DYN_V1_LANGUAGE_NAME) - 1u);
-    g_v1_table.extension = DYN_V1_EXTENSION_NAME;
-    g_v1_table.extension_len = (uint32_t)(sizeof(DYN_V1_EXTENSION_NAME) - 1u);
-    g_v1_table.user_data = &g_v1_runtime;
-    g_v1_table.create = v1_create;
-    g_v1_table.destroy = v1_destroy;
-    g_v1_table.call = v1_call;
-    g_v1_table.get = v1_get;
-    g_v1_table.set = v1_set;
-    g_v1_table.snapshot = v1_snapshot;
-    g_v1_table.restore = v1_restore;
+    memset(&next_table, 0, sizeof(next_table));
+    next_table.struct_size = (uint32_t)sizeof(next_table);
+    next_table.abi_major = NOVA_EXT_ABI_MAJOR;
+    next_table.abi_minor = init_info->abi_minor;
+    next_table.capabilities = NOVA_LANG_CAP_HOT_RELOAD | NOVA_LANG_CAP_STATE_MIGRATION;
+    if (next_runtime.trace_fn != NULL) {
+        next_table.capabilities |= NOVA_LANG_CAP_DEBUG_TRACE;
+    }
+    next_table.language_name = DYN_V1_LANGUAGE_NAME;
+    next_table.language_name_len = (uint32_t)(sizeof(DYN_V1_LANGUAGE_NAME) - 1u);
+    next_table.extension = DYN_V1_EXTENSION_NAME;
+    next_table.extension_len = (uint32_t)(sizeof(DYN_V1_EXTENSION_NAME) - 1u);
+    next_table.user_data = &g_v1_runtime;
+    next_table.create = v1_create;
+    next_table.destroy = v1_destroy;
+    next_table.call = v1_call;
+    next_table.get = v1_get;
+    next_table.set = v1_set;
+    next_table.snapshot = v1_snapshot;
+    next_table.restore = v1_restore;
 
-    return register_fn(init_info->library_token, &g_v1_table);
+    status = register_fn(init_info->library_token, &next_table);
+    if (status != NOVA_EXT_OK) {
+        return status;
+    }
+    g_v1_runtime = next_runtime;
+    g_v1_table = next_table;
+    return NOVA_EXT_OK;
 }
 
 NOVA_EXTENSION_EXPORT int32_t nova_extension_get_entry(const NovaExtensionInitInfo* init_info) {
