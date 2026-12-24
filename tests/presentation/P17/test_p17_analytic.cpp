@@ -1311,6 +1311,1047 @@ void TestNode10CpuReferenceComparison(AllocatorContext alloc) noexcept {
     rhiFix.Destroy();
 }
 
+[[nodiscard]] uint32_t FloatBits(float v) noexcept {
+    uint32_t bits = 0u;
+    memcpy(&bits, &v, sizeof(uint32_t));
+    return bits;
+}
+
+[[nodiscard]] bool EvaluatedParticlesBitEqual(const AnalyticEvaluatedParticle& a,
+                                              const AnalyticEvaluatedParticle& b) noexcept {
+    return a.stepDelta == b.stepDelta && FloatBits(a.ageSec) == FloatBits(b.ageSec) &&
+           FloatBits(a.normalizedAge) == FloatBits(b.normalizedAge) &&
+           FloatBits(a.simCenter.x) == FloatBits(b.simCenter.x) &&
+           FloatBits(a.simCenter.y) == FloatBits(b.simCenter.y) &&
+           FloatBits(a.viewportCenter.x) == FloatBits(b.viewportCenter.x) &&
+           FloatBits(a.viewportCenter.y) == FloatBits(b.viewportCenter.y) &&
+           FloatBits(a.velocity.x) == FloatBits(b.velocity.x) &&
+           FloatBits(a.velocity.y) == FloatBits(b.velocity.y) &&
+           FloatBits(a.effectiveSize.x) == FloatBits(b.effectiveSize.x) &&
+           FloatBits(a.effectiveSize.y) == FloatBits(b.effectiveSize.y) &&
+           FloatBits(a.rotationRad) == FloatBits(b.rotationRad) &&
+           FloatBits(a.angularVelocity) == FloatBits(b.angularVelocity) &&
+           FloatBits(a.axisCos) == FloatBits(b.axisCos) && FloatBits(a.axisSin) == FloatBits(b.axisSin) &&
+           FloatBits(a.stretchFactor) == FloatBits(b.stretchFactor) && a.velocityAligned == b.velocityAligned &&
+           FloatBits(a.alphaMultiplier) == FloatBits(b.alphaMultiplier) &&
+           FloatBits(a.colorMultiplierRGB[0]) == FloatBits(b.colorMultiplierRGB[0]) &&
+           FloatBits(a.colorMultiplierRGB[1]) == FloatBits(b.colorMultiplierRGB[1]) &&
+           FloatBits(a.colorMultiplierRGB[2]) == FloatBits(b.colorMultiplierRGB[2]) &&
+           FloatBits(a.sizeMultiplier) == FloatBits(b.sizeMultiplier) &&
+           FloatBits(a.sizeMultiplierY) == FloatBits(b.sizeMultiplierY) &&
+           FloatBits(a.sizeRandomWeight) == FloatBits(b.sizeRandomWeight) &&
+           FloatBits(a.sizeRandomWeightY) == FloatBits(b.sizeRandomWeightY) &&
+           a.flipbook.active == b.flipbook.active && a.flipbook.frameIndex == b.flipbook.frameIndex &&
+           a.flipbook.cellIndex == b.flipbook.cellIndex &&
+           FloatBits(a.flipbook.uvMin.x) == FloatBits(b.flipbook.uvMin.x) &&
+           FloatBits(a.flipbook.uvMin.y) == FloatBits(b.flipbook.uvMin.y) &&
+           FloatBits(a.flipbook.uvMax.x) == FloatBits(b.flipbook.uvMax.x) &&
+           FloatBits(a.flipbook.uvMax.y) == FloatBits(b.flipbook.uvMax.y) &&
+           FloatBits(a.linearRGBA[0]) == FloatBits(b.linearRGBA[0]) &&
+           FloatBits(a.linearRGBA[1]) == FloatBits(b.linearRGBA[1]) &&
+           FloatBits(a.linearRGBA[2]) == FloatBits(b.linearRGBA[2]) &&
+           FloatBits(a.linearRGBA[3]) == FloatBits(b.linearRGBA[3]) && a.encodedRGBA8 == b.encodedRGBA8 &&
+           FloatBits(a.depth) == FloatBits(b.depth);
+}
+
+[[nodiscard]] bool EvaluatedVerticesBitEqual(const AnalyticEvaluatedVertex& a,
+                                             const AnalyticEvaluatedVertex& b) noexcept {
+    return FloatBits(a.viewportPos.x) == FloatBits(b.viewportPos.x) &&
+           FloatBits(a.viewportPos.y) == FloatBits(b.viewportPos.y) && FloatBits(a.depth) == FloatBits(b.depth) &&
+           FloatBits(a.u) == FloatBits(b.u) && FloatBits(a.v) == FloatBits(b.v) &&
+           FloatBits(a.linearRGBA[0]) == FloatBits(b.linearRGBA[0]) &&
+           FloatBits(a.linearRGBA[1]) == FloatBits(b.linearRGBA[1]) &&
+           FloatBits(a.linearRGBA[2]) == FloatBits(b.linearRGBA[2]) &&
+           FloatBits(a.linearRGBA[3]) == FloatBits(b.linearRGBA[3]);
+}
+
+// Test 10: Analytic particle determinism, bit-exact repeatability, step-jump invariance,
+// redraw idempotence, 7-word RNG sensitivity, and curve digest canonicalization.
+void TestDeterminismAndBitParity(AllocatorContext alloc) noexcept {
+    // 10a. 7-word RNG hash sensitivity & [0, 1) range bounds.
+    const uint32_t baseHash = AnalyticHashChannel(11u, 22u, 33u, 44u, 55u, 66u, 7u);
+    EXPECT(baseHash == AnalyticHashChannel(11u, 22u, 33u, 44u, 55u, 66u, 7u));
+    EXPECT(AnalyticHashChannel(12u, 22u, 33u, 44u, 55u, 66u, 7u) != baseHash);
+    EXPECT(AnalyticHashChannel(11u, 23u, 33u, 44u, 55u, 66u, 7u) != baseHash);
+    EXPECT(AnalyticHashChannel(11u, 22u, 34u, 44u, 55u, 66u, 7u) != baseHash);
+    EXPECT(AnalyticHashChannel(11u, 22u, 33u, 45u, 55u, 66u, 7u) != baseHash);
+    EXPECT(AnalyticHashChannel(11u, 22u, 33u, 44u, 56u, 66u, 7u) != baseHash);
+    EXPECT(AnalyticHashChannel(11u, 22u, 33u, 44u, 55u, 67u, 7u) != baseHash);
+    EXPECT(AnalyticHashChannel(11u, 22u, 33u, 44u, 55u, 66u, 8u) != baseHash);
+    for (uint32_t seq = 0u; seq < 64u; ++seq) {
+        const float r = AnalyticRandom01(1u, 2u, 3u, 4u, seq, seq + 100u, kRngChannelSizeCurveWeightX);
+        EXPECT(r >= 0.0f && r < 1.0f);
+    }
+
+    // 10b. Two independent emitters with full feature set (curves, color gradient, angular velocity,
+    // stretch billboard, flipbook randomStart, separate XY size weights) produce bit-identical state
+    // AND step-by-step advancing vs direct step jump produces bit-identical output.
+    auto configureEmitter = [&](AnalyticParticleEmitter& em, uint8_t blendMode) {
+        AnalyticEmitterConfig cfg{};
+        cfg.emitterId = UINT64_C(0x0000000200000077);
+        cfg.instanceSeed = UINT64_C(0x123456789ABCDEF0);
+        cfg.maxParticles = 8u;
+        cfg.stepHz = 60u;
+        cfg.acceleration = Vec2(-4.0f, 9.8f);
+        cfg.orbitAngularVel = 1.5f;
+        cfg.tintRGBA[0] = 0.9f;
+        cfg.tintRGBA[1] = 0.8f;
+        cfg.tintRGBA[2] = 0.7f;
+        cfg.tintRGBA[3] = 0.85f;
+        cfg.blendMode = blendMode;
+        cfg.useSeparateSizeXYWeight = true;
+        cfg.stretch.enabled = true;
+        cfg.stretch.lengthScale = 1.25f;
+        cfg.stretch.velocityScale = 0.05f;
+        cfg.stretch.maxStretch = 4.0f;
+        cfg.flipbook.columns = 4u;
+        cfg.flipbook.rows = 2u;
+        cfg.flipbook.frameCount = 6u;
+        cfg.flipbook.startFrame = 1u;
+        cfg.flipbook.fps = 12.0f;
+        cfg.flipbook.loop = true;
+        cfg.flipbook.randomStartFrame = true;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsOk());
+
+        const AnalyticCurveKey velX[3] = {{0.0f, 1.0f, false}, {0.4f, 6.0f, false}, {1.0f, -2.0f, false}};
+        const AnalyticCurveKey velY[2] = {{0.0f, -3.0f, false}, {1.0f, 5.0f, false}};
+        const AnalyticCurveKey szMin[2] = {{0.0f, 0.5f, false}, {1.0f, 1.2f, false}};
+        const AnalyticCurveKey szMax[2] = {{0.0f, 1.5f, false}, {1.0f, 2.4f, false}};
+        const AnalyticCurveKey angVel[3] = {{0.0f, 0.5f, false}, {0.5f, -1.5f, true}, {1.0f, -1.5f, false}};
+        const AnalyticColorGradientKey grad[3] = {
+            {0.0f, 1.0f, 0.2f, 0.1f, 0.3f, false},
+            {0.5f, 0.2f, 1.0f, 0.5f, 1.0f, false},
+            {1.0f, 0.1f, 0.3f, 1.0f, 0.0f, false},
+        };
+        EXPECT(em.CurvePage().BakeVelocityOverLifeSlice(em.CurveSlice(), Span<const AnalyticCurveKey>(velX, 3u),
+                                                        Span<const AnalyticCurveKey>(velY, 2u))
+                   .IsOk());
+        EXPECT(em.CurvePage().BakeSizeOverLifeSlice(em.CurveSlice(), Span<const AnalyticCurveKey>(szMin, 2u),
+                                                    Span<const AnalyticCurveKey>(szMax, 2u))
+                   .IsOk());
+        EXPECT(em.CurvePage().BakeColorGradientSlice(em.CurveSlice(), Span<const AnalyticColorGradientKey>(grad, 3u))
+                   .IsOk());
+        EXPECT(em.CurvePage().BakeAngularVelocitySlice(em.CurveSlice(), Span<const AnalyticCurveKey>(angVel, 3u))
+                   .IsOk());
+        em.CurvePage().FinalizeDigest();
+    };
+
+    const uint8_t blendModes[5] = {
+        static_cast<uint8_t>(BlendMode::Alpha),
+        static_cast<uint8_t>(BlendMode::Additive),
+        static_cast<uint8_t>(BlendMode::PremultipliedAlpha),
+        static_cast<uint8_t>(BlendMode::Multiply),
+        static_cast<uint8_t>(BlendMode::Opaque),
+    };
+    const AnalyticUnitQuadData unitQuad = MakeAnalyticUnitQuad();
+    Mat3 affine = Mat3::Identity();
+    affine.m[0][0] = 1.5f;
+    affine.m[0][2] = 32.0f;
+    affine.m[1][1] = -1.25f;
+    affine.m[1][2] = 128.0f;
+
+    for (uint32_t bmIdx = 0u; bmIdx < 5u; ++bmIdx) {
+        AnalyticParticleEmitter emStepByStep;
+        AnalyticParticleEmitter emDirectJump;
+        configureEmitter(emStepByStep, blendModes[bmIdx]);
+        configureEmitter(emDirectJump, blendModes[bmIdx]);
+
+        EXPECT(emStepByStep.CurvePage().ContentDigest() == emDirectJump.CurvePage().ContentDigest());
+
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            AnalyticBirthRecord rec{};
+            rec.posX = static_cast<float>(k) * 5.0f;
+            rec.posY = static_cast<float>(k) * -3.0f;
+            rec.velX = 12.0f + static_cast<float>(k);
+            rec.velY = -8.0f + static_cast<float>(k) * 2.0f;
+            rec.sizeX = 10.0f;
+            rec.sizeY = 6.0f;
+            rec.initAngle = 0.25f * static_cast<float>(k);
+            rec.baseAngularVel = 0.5f;
+            rec.lifetimeSec = 2.0f;
+            rec.depth = 0.1f * static_cast<float>(k);
+            rec.orbitRadius = 3.0f;
+            rec.orbitPhase = 0.4f * static_cast<float>(k);
+            rec.initialColorRGBA = PackRGBA8(200u, 150u, 100u, 220u);
+
+            uint32_t s1 = 0u, s2 = 0u;
+            uint64_t q1 = 0u, q2 = 0u;
+            EXPECT(emStepByStep.TrySpawnParticle(rec, 120u, s1, q1).Value());
+            EXPECT(emDirectJump.TrySpawnParticle(rec, 120u, s2, q2).Value());
+            EXPECT(s1 == s2 && q1 == q2);
+        }
+
+        // Advance emStepByStep one step at a time up to step 45; jump emDirectJump directly to 45.
+        for (uint64_t step = 1u; step <= 45u; ++step) {
+            EXPECT(emStepByStep.AdvanceToStep(step).IsOk());
+        }
+        EXPECT(emDirectJump.AdvanceToStep(45u).IsOk());
+
+        // Redraw idempotence: re-advancing to step 45 must be a pure no-op.
+        const auto redrawRes = emDirectJump.AdvanceToStep(45u);
+        EXPECT(redrawRes.IsOk() && redrawRes.Value() == 0u);
+
+        const AnalyticFrameUniforms u1 = emStepByStep.BuildFrameUniforms(affine);
+        const AnalyticFrameUniforms u2 = emDirectJump.BuildFrameUniforms(affine);
+        EXPECT(memcmp(&u1, &u2, sizeof(AnalyticFrameUniforms)) == 0);
+
+        Array<AnalyticEvaluatedParticle> eval1(alloc);
+        Array<AnalyticEvaluatedParticle> eval2(alloc);
+        EXPECT(emStepByStep.EvaluateLiveParticles(affine, eval1).IsOk());
+        EXPECT(emDirectJump.EvaluateLiveParticles(affine, eval2).IsOk());
+        EXPECT(eval1.Size() == 4u && eval2.Size() == 4u);
+
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            EXPECT(EvaluatedParticlesBitEqual(eval1[i], eval2[i]));
+            EXPECT(eval1[i].velocityAligned);
+            EXPECT(eval1[i].flipbook.active);
+            EXPECT(eval1[i].flipbook.uvMin.x >= 0.0f && eval1[i].flipbook.uvMax.x <= 1.0f);
+            EXPECT(eval1[i].flipbook.uvMin.y >= 0.0f && eval1[i].flipbook.uvMax.y <= 1.0f);
+            if (blendModes[bmIdx] == static_cast<uint8_t>(BlendMode::Opaque)) {
+                EXPECT_NEAR(eval1[i].linearRGBA[3], 1.0f, 1e-6f);
+            }
+            const AnalyticBirthRecord& rec1 = emStepByStep.BirthPool().LogicalSlots()[i].record;
+            const AnalyticBirthRecord& rec2 = emDirectJump.BirthPool().LogicalSlots()[i].record;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const AnalyticEvaluatedVertex v1 =
+                    EvaluateAnalyticVertex(unitQuad.vertices[c], rec1, u1, emStepByStep.CurvePage(), blendModes[bmIdx]);
+                const AnalyticEvaluatedVertex v2 =
+                    EvaluateAnalyticVertex(unitQuad.vertices[c], rec2, u2, emDirectJump.CurvePage(), blendModes[bmIdx]);
+                EXPECT(EvaluatedVerticesBitEqual(v1, v2));
+            }
+        }
+    }
+
+    // 10c. CurvePage digest canonicalizes -0.0f and +0.0f identically and detects any row change.
+    {
+        AnalyticCurvePage pA;
+        AnalyticCurvePage pB;
+        EXPECT(pA.Initialize(alloc, kAnalyticCurveSliceRowCount).IsOk());
+        EXPECT(pB.Initialize(alloc, kAnalyticCurveSliceRowCount).IsOk());
+        EXPECT(pA.SetConstantRow(kCurveRowVelX, +0.0f).IsOk());
+        EXPECT(pB.SetConstantRow(kCurveRowVelX, -0.0f).IsOk());
+        pA.FinalizeDigest();
+        pB.FinalizeDigest();
+        EXPECT(pA.ContentDigest() == pB.ContentDigest());
+        EXPECT(pB.SetConstantRow(kCurveRowVelX, 0.25f).IsOk());
+        pB.FinalizeDigest();
+        EXPECT(pA.ContentDigest() != pB.ContentDigest());
+    }
+}
+
+// Test 11: NaN / +/-Inf / degenerate / negative input guards across curves, emitter config,
+// stretch/flipbook validation, evaluation safety, bounds fallback, and geometry validation.
+void TestNanInfAndInvalidInputGuards(AllocatorContext alloc) noexcept {
+    // 11a. Emitter config rejections (zero, invalid blend, NaN/Inf motion/tint, invalid stretch/flipbook).
+    {
+        AnalyticParticleEmitter em;
+        AnalyticEmitterConfig cfg{};
+        EXPECT(em.Initialize(AllocatorContext{}, cfg, 1u).IsErr());
+        EXPECT(em.Initialize(alloc, cfg, 0u).IsErr());
+
+        cfg.maxParticles = 0u;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+        cfg.maxParticles = 4u;
+
+        cfg.stepHz = 0u;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+        cfg.stepHz = 60u;
+
+        cfg.blendMode = static_cast<uint8_t>(BlendMode::Count);
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+        cfg.blendMode = static_cast<uint8_t>(BlendMode::Alpha);
+
+        cfg.acceleration.x = NAN;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+        cfg.acceleration.x = INFINITY;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+        cfg.acceleration.x = 0.0f;
+        cfg.acceleration.y = -INFINITY;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+        cfg.acceleration.y = 0.0f;
+        cfg.orbitAngularVel = NAN;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+        cfg.orbitAngularVel = 0.0f;
+
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            cfg.tintRGBA[c] = (c & 1u) ? INFINITY : NAN;
+            EXPECT(em.Initialize(alloc, cfg, 1u).IsErr());
+            cfg.tintRGBA[c] = 1.0f;
+        }
+    }
+
+    // 11b. Stretch & flipbook config validation boundaries.
+    {
+        AnalyticStretchConfig badStretch{};
+        badStretch.enabled = true;
+        badStretch.lengthScale = NAN;
+        EXPECT(!ValidateAnalyticStretchConfig(badStretch));
+        badStretch.lengthScale = -0.1f;
+        EXPECT(!ValidateAnalyticStretchConfig(badStretch));
+        badStretch.lengthScale = 1.0f;
+        badStretch.velocityScale = INFINITY;
+        EXPECT(!ValidateAnalyticStretchConfig(badStretch));
+        badStretch.velocityScale = -1.0f;
+        EXPECT(!ValidateAnalyticStretchConfig(badStretch));
+        badStretch.velocityScale = 1.0f;
+        badStretch.maxStretch = 256.0f; // > 255.99f
+        EXPECT(!ValidateAnalyticStretchConfig(badStretch));
+        badStretch.maxStretch = -0.01f;
+        EXPECT(!ValidateAnalyticStretchConfig(badStretch));
+        badStretch.maxStretch = 255.99f;
+        EXPECT(ValidateAnalyticStretchConfig(badStretch));
+
+        AnalyticFlipbookConfig badFb{};
+        badFb.columns = 0u;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.columns = 256u;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.columns = 2u;
+        badFb.rows = 0u;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.rows = 256u;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.rows = 2u;
+        badFb.frameCount = 0u;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.frameCount = 5u; // > 2*2
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.frameCount = 4u;
+        badFb.startFrame = 4u; // >= totalCells
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.startFrame = 0u;
+        badFb.fps = -1.0f;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.fps = NAN;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.fps = INFINITY;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.fps = 256.0f;
+        EXPECT(!ValidateAnalyticFlipbookConfig(badFb));
+        badFb.fps = 255.99f;
+        EXPECT(ValidateAnalyticFlipbookConfig(badFb));
+    }
+
+    // 11c. Curve baking & page atomic preflight against NaN/Inf/collapse/overflow.
+    {
+        EXPECT(BakeAnalyticCurveRow(Span<const AnalyticCurveKey>{}).IsErr());
+        EXPECT(EvaluateSourceCurveReference(Span<const AnalyticCurveKey>{}, 0.5).IsErr());
+
+        const AnalyticCurveKey validKeys[2] = {{0.0f, 1.0f, false}, {1.0f, 2.0f, false}};
+        EXPECT(EvaluateSourceCurveReference(Span<const AnalyticCurveKey>(validKeys, 2u), NAN).IsErr());
+        EXPECT(EvaluateSourceCurveReference(Span<const AnalyticCurveKey>(validKeys, 2u), INFINITY).IsErr());
+
+        const AnalyticCurveKey infKey[2] = {{0.0f, 0.0f, false}, {1.0f, INFINITY, false}};
+        EXPECT(BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(infKey, 2u)).IsErr());
+        const AnalyticCurveKey nanUKey[2] = {{NAN, 0.0f, false}, {1.0f, 1.0f, false}};
+        EXPECT(BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(nanUKey, 2u)).IsErr());
+        const AnalyticCurveKey dupNoStep[2] = {{0.5f, 1.0f, false}, {0.5f, 2.0f, false}};
+        EXPECT(BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(dupNoStep, 2u)).IsErr());
+        // Steep slope causing f32 infinity in slope m.
+        const AnalyticCurveKey steepKeys[2] = {{0.0f, 0.0f, false}, {1e-30f, 1e30f, false}};
+        EXPECT(BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(steepKeys, 2u)).IsErr());
+
+        AnalyticCurvePage page;
+        EXPECT(page.Initialize(AllocatorContext{}, 8u).IsErr());
+        EXPECT(page.Initialize(alloc, 0u).IsErr());
+        EXPECT(page.Initialize(alloc, 4097u).IsErr());
+        EXPECT(page.Initialize(alloc, kAnalyticCurveSliceRowCount).IsOk());
+
+        // SetConstantRow with NaN/Inf must fail and preserve existing row value.
+        EXPECT(page.SetConstantRow(kCurveRowAlpha, 0.75f).IsOk());
+        EXPECT(page.SetConstantRow(kCurveRowAlpha, NAN).IsErr());
+        EXPECT(page.SetConstantRow(kCurveRowAlpha, INFINITY).IsErr());
+        EXPECT(page.SetConstantRow(kCurveRowAlpha, -INFINITY).IsErr());
+        EXPECT_NEAR(page.SampleRow(kCurveRowAlpha, 0.5f).value, 0.75f, 1e-6f);
+
+        // SetRowRecords rejects out-of-range row, empty, >64, non-increasing u0, Inf.
+        const AnalyticCurveRecord goodRec[2] = {{0.0f, 1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f, 1.0f}};
+        EXPECT(page.SetRowRecords(page.Height(), Span<const AnalyticCurveRecord>(goodRec, 2u)).IsErr());
+        EXPECT(page.SetRowRecords(0u, Span<const AnalyticCurveRecord>{}).IsErr());
+        const AnalyticCurveRecord nonInc[2] = {{0.5f, 1.0f, 0.0f, 0.0f}, {0.5f, 1.0f, 0.0f, 0.0f}};
+        EXPECT(page.SetRowRecords(kCurveRowAlpha, Span<const AnalyticCurveRecord>(nonInc, 2u)).IsErr());
+        const AnalyticCurveRecord infRec[2] = {{0.0f, 1.0f, INFINITY, 0.0f}, {1.0f, 1.0f, 0.0f, 1.0f}};
+        EXPECT(page.SetRowRecords(kCurveRowAlpha, Span<const AnalyticCurveRecord>(infRec, 2u)).IsErr());
+        EXPECT_NEAR(page.SampleRow(kCurveRowAlpha, 0.5f).value, 0.75f, 1e-6f);
+
+        // BakeColorGradientSlice atomic preflight: NaN in B channel must NOT corrupt R/G/B/A!
+        const auto sliceRes = page.AllocateEmitterSlice(kAnalyticCurveSliceRowCount);
+        EXPECT(sliceRes.IsOk());
+        AnalyticCurveSlice slice = sliceRes.Value();
+        const AnalyticColorGradientKey okGrad[2] = {
+            {0.0f, 0.2f, 0.4f, 0.6f, 0.8f, false},
+            {1.0f, 0.2f, 0.4f, 0.6f, 0.8f, false},
+        };
+        EXPECT(page.BakeColorGradientSlice(slice, Span<const AnalyticColorGradientKey>(okGrad, 2u)).IsOk());
+        const AnalyticColorGradientKey badGrad[2] = {
+            {0.0f, 0.9f, 0.9f, NAN, 0.9f, false},
+            {1.0f, 0.9f, 0.9f, 0.1f, 0.9f, false},
+        };
+        EXPECT(page.BakeColorGradientSlice(slice, Span<const AnalyticColorGradientKey>(badGrad, 2u)).IsErr());
+        EXPECT_NEAR(page.SampleRow(slice.colorRRow, 0.5f).value, 0.2f, 1e-5f);
+        EXPECT_NEAR(page.SampleRow(slice.colorGRow, 0.5f).value, 0.4f, 1e-5f);
+        EXPECT_NEAR(page.SampleRow(slice.colorBRow, 0.5f).value, 0.6f, 1e-5f);
+        EXPECT_NEAR(page.SampleRow(slice.alphaRow, 0.5f).value, 0.8f, 1e-5f);
+    }
+
+    // 11d. Evaluation safety on degenerate lifetimes + conservative bounds on NaN affine + backward AdvanceToStep.
+    {
+        AnalyticEmitterConfig cfg{};
+        cfg.maxParticles = 2u;
+        cfg.stepHz = 60u;
+        AnalyticParticleEmitter em;
+        EXPECT(em.Initialize(alloc, cfg, 1u).IsOk());
+
+        AnalyticBirthRecord deg{};
+        deg.lifetimeSec = 0.0f;
+        deg.sizeX = 4.0f;
+        deg.sizeY = 4.0f;
+        const AnalyticFrameUniforms u = em.BuildFrameUniforms(Mat3::Identity());
+        const AnalyticEvaluatedParticle pZero = EvaluateAnalyticParticle(deg, u, em.CurvePage());
+        EXPECT(pZero.normalizedAge == 0.0f && isfinite(pZero.linearRGBA[3]) != 0);
+
+        deg.lifetimeSec = -5.0f;
+        const AnalyticEvaluatedParticle pNeg = EvaluateAnalyticParticle(deg, u, em.CurvePage());
+        EXPECT(pNeg.normalizedAge == 0.0f && isfinite(pNeg.linearRGBA[3]) != 0);
+
+        deg.lifetimeSec = NAN;
+        const AnalyticEvaluatedParticle pNan = EvaluateAnalyticParticle(deg, u, em.CurvePage());
+        EXPECT(pNan.normalizedAge == 0.0f && isfinite(pNan.linearRGBA[3]) != 0);
+
+        // Spawn 1 particle and verify NaN affine yields conservative bounds (never false-culled).
+        deg.lifetimeSec = 1.0f;
+        uint32_t slot = 0u;
+        uint64_t seq = 0u;
+        EXPECT(em.TrySpawnParticle(deg, 60u, slot, seq).Value());
+        Mat3 nanAffine = Mat3::Identity();
+        nanAffine.m[0][0] = NAN;
+        const EmitterBounds2D b = em.ComputeCurrentBounds(nanAffine);
+        EXPECT(b.hasGeometry && b.conservative);
+
+        // Advance forward to 10, then reject backward step 9 without mutating completedStep.
+        EXPECT(em.AdvanceToStep(10u).IsOk());
+        EXPECT(em.AdvanceToStep(9u).IsErr());
+        EXPECT(em.CompletedStep() == 10u);
+    }
+
+    // 11e. ValidateAnalyticGeometrySlice negative checks.
+    {
+        AnalyticGeometrySlice g{};
+        EXPECT(ValidateAnalyticGeometrySlice(g).IsErr());
+        g.vertexBuffer = rhi::BufferHandle{1u};
+        g.indexBuffer = rhi::BufferHandle{2u};
+        g.vertexCount = 0u;
+        g.indexCount = 6u;
+        EXPECT(ValidateAnalyticGeometrySlice(g).IsErr());
+        g.vertexCount = 4u;
+        g.indexCount = 0u;
+        EXPECT(ValidateAnalyticGeometrySlice(g).IsErr());
+        g.indexCount = 6u;
+        g.maxIndexValue = 4u; // == vertexCount (out of bounds!)
+        EXPECT(ValidateAnalyticGeometrySlice(g).IsErr());
+        g.vertexCount = 70000u;
+        g.maxIndexValue = 65536u;
+        g.indexFormat = rhi::IndexFormat::Uint16;
+        EXPECT(ValidateAnalyticGeometrySlice(g).IsErr());
+        g.indexFormat = rhi::IndexFormat::Uint32;
+        EXPECT(ValidateAnalyticGeometrySlice(g).IsOk());
+    }
+}
+
+// Test 12: Integer overflow, 64-bit step wraparound, 24-bit live-age ceiling, byte-range overflow,
+// and exhaustive dual-stream layout rejection checks.
+void TestOverflowAndWraparoundBounds(AllocatorContext alloc) noexcept {
+    // 12a. ComputeQuantizedLifetimeSteps exact ceiling, 2^24 boundary, and uint64 overflow guards.
+    EXPECT(ComputeQuantizedLifetimeSteps(0u, 60u).IsErr());
+    EXPECT(ComputeQuantizedLifetimeSteps(1000000000u, 0u).IsErr());
+    {
+        const auto s1 = ComputeQuantizedLifetimeSteps(1u, 60u);
+        EXPECT(s1.IsOk() && s1.Value() == 1u);
+        const auto s2 = ComputeQuantizedLifetimeSteps(UINT64_C(16666667), 60u);
+        EXPECT(s2.IsOk() && s2.Value() == 2u);
+        const auto sExactMax =
+            ComputeQuantizedLifetimeSteps(static_cast<uint64_t>(kAnalyticMaxLiveAgeSteps) * UINT64_C(1000000000), 1u);
+        EXPECT(sExactMax.IsOk() && sExactMax.Value() == kAnalyticMaxLiveAgeSteps);
+        const auto sOverMax = ComputeQuantizedLifetimeSteps(
+            static_cast<uint64_t>(kAnalyticMaxLiveAgeSteps + 1u) * UINT64_C(1000000000), 1u);
+        EXPECT(sOverMax.IsErr());
+        // uint64 multiplication overflow must be caught cleanly.
+        EXPECT(ComputeQuantizedLifetimeSteps(UINT64_MAX, 60u).IsErr());
+        EXPECT(ComputeQuantizedLifetimeSteps(UINT64_MAX / 2u, 3u).IsErr());
+    }
+
+    // 12b. BirthPool TrySpawn / ExpireAtStep / RegisterPhysicalPage / Rebind overflow & wraparound guards.
+    {
+        AnalyticCurvePage curvePage;
+        EXPECT(curvePage.Initialize(alloc).IsOk());
+        NullRhiFixture rhiFix;
+        EXPECT(rhiFix.Init(alloc, curvePage));
+
+        AnalyticBirthPagePool pool;
+        EXPECT(pool.Initialize(AllocatorContext{}, 4u, 1u).IsErr());
+        EXPECT(pool.Initialize(alloc, 0u, 1u).IsErr());
+        EXPECT(pool.Initialize(alloc, 4u, 0u).IsErr());
+        EXPECT(pool.Initialize(alloc, 4u, 1u).IsOk());
+
+        rhi::BufferDesc bDesc{};
+        bDesc.size = 4u * kAnalyticBirthRecordBytes; // 256 B
+        bDesc.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        const auto bufRes = rhiFix.device->CreateBuffer(bDesc);
+        EXPECT(bufRes.IsOk());
+
+        // Reject invalid handle, 1-byte short buffer, baseOffset > size, and UINT64 overflow slice.
+        EXPECT(pool.RegisterPhysicalPage(rhi::BufferHandle{}, 256u, 0u, false).IsErr());
+        EXPECT(pool.RegisterPhysicalPage(bufRes.Value(), 255u, 0u, false).IsErr());
+        EXPECT(pool.RegisterPhysicalPage(bufRes.Value(), 256u, 257u, false).IsErr());
+        EXPECT(pool.RegisterPhysicalPage(bufRes.Value(), UINT64_MAX, UINT64_MAX - 32u, false).IsErr());
+        const auto regOk = pool.RegisterPhysicalPage(bufRes.Value(), 256u, 0u, false);
+        EXPECT(regOk.IsOk());
+        EXPECT(pool.RebindPhysicalPageBuffer(regOk.Value(), bufRes.Value(), 255u, 0u).IsErr());
+        EXPECT(pool.RebindPhysicalPageBuffer(regOk.Value(), rhi::BufferHandle{}, 256u, 0u).IsErr());
+
+        // TrySpawn lifetime & expiryStep uint64 overflow guards.
+        uint32_t slot = 0u;
+        uint64_t seq = 0u;
+        EXPECT(pool.TrySpawn(AnalyticBirthRecord{}, 0u, 0u, slot, seq).IsErr());
+        EXPECT(pool.TrySpawn(AnalyticBirthRecord{}, 0u, static_cast<uint64_t>(kAnalyticMaxLiveAgeSteps) + 1u, slot, seq)
+                   .IsErr());
+        EXPECT(pool.TrySpawn(AnalyticBirthRecord{}, UINT64_MAX - 5u, 10u, slot, seq).IsErr());
+
+        // Valid spawn at exact kAnalyticMaxLiveAgeSteps across 32-bit low-word wraparound.
+        const uint64_t wrapBirth = UINT64_C(0x1FFFFFFFF); // low32 = 0xFFFFFFFF
+        EXPECT(pool.TrySpawn(AnalyticBirthRecord{}, wrapBirth, kAnalyticMaxLiveAgeSteps, slot, seq).Value());
+        EXPECT(pool.LogicalSlots()[slot].record.birthStepLo == 0xFFFFFFFFu);
+        // Step just before expiry stays alive; exact expiryStep reclaims.
+        EXPECT(pool.ExpireAtStep(wrapBirth + kAnalyticMaxLiveAgeSteps - 1u) == 0u);
+        EXPECT(pool.AliveCount() == 1u);
+        EXPECT(pool.ExpireAtStep(wrapBirth + kAnalyticMaxLiveAgeSteps) == 1u);
+        EXPECT(pool.AliveCount() == 0u);
+
+        // RecordAnalyticDraws multi-segment preflight: valid seg 0 + overflowing seg 1 must reject with 0 draws.
+        rhi::CommandEncoder encoder;
+        EXPECT(encoder.Initialize(*rhiFix.device, alloc,
+                                  rhi::CommandEncoderDescriptor{StringView("P17.Test12"), 64u * 1024u, 256u})
+                   .IsOk());
+        // Outside render pass -> rejected!
+        AnalyticDrawSegment segs[2]{};
+        segs[0].birthBuffer = bufRes.Value();
+        segs[0].byteOffset = 0u;
+        segs[0].instanceCount = 1u;
+        segs[1].birthBuffer = bufRes.Value();
+        segs[1].byteOffset = UINT64_MAX - 32u;
+        segs[1].instanceCount = 2u;
+
+        rhi::BindGroupHandle bgs[2] = {rhiFix.bg0, rhiFix.bg1};
+        AnalyticRecordDrawParams params{};
+        params.pipeline = rhiFix.pipeline;
+        params.bindGroups = Span<const rhi::BindGroupHandle>(bgs, 2u);
+        params.geometry = rhiFix.QuadSlice();
+        params.segments = Span<const AnalyticDrawSegment>(segs, 2u);
+        params.birthPageBufferByteSize = 256u;
+        EXPECT(RecordAnalyticDraws(encoder, params).IsErr());
+
+        rhi::RenderPassColorAttachment colorAtt{};
+        colorAtt.view = rhiFix.colorView;
+        colorAtt.loadOp = rhi::LoadOp::Clear;
+        colorAtt.storeOp = rhi::StoreOp::Store;
+        rhi::RenderPassDesc rp{};
+        rp.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&colorAtt, 1u);
+        EXPECT(encoder.BeginRenderPass(rp).IsOk());
+        EXPECT(RecordAnalyticDraws(encoder, params).IsErr()); // Segment 1 overflows!
+        EXPECT(encoder.EndRenderPass().IsOk());
+
+        (void)rhiFix.device->DestroyBuffer(bufRes.Value());
+        rhiFix.Destroy();
+    }
+
+    // 12c. Exhaustive ValidateAnalyticDualStreamLayout negative cases.
+    {
+        const AnalyticDualStreamLayoutSpec valid = MakeAnalyticDualStreamLayout(true);
+
+        // Slot 0 stride 19 B and perInstance = true.
+        AnalyticDualStreamLayoutSpec s = valid;
+        s.buffers[0].stride = 19u;
+        EXPECT(ValidateAnalyticDualStreamLayout(s.Desc(), true).reason == AnalyticRejectReason::InvalidLayoutStride);
+        s = valid;
+        s.buffers[0].perInstance = true;
+        EXPECT(ValidateAnalyticDualStreamLayout(s.Desc(), true).reason == AnalyticRejectReason::InvalidLayoutStepRate);
+
+        // Duplicate location.
+        s = valid;
+        s.attributes[5].location = s.attributes[4].location;
+        EXPECT(ValidateAnalyticDualStreamLayout(s.Desc(), true).reason ==
+               AnalyticRejectReason::DuplicateAttributeLocation);
+
+        // Attribute offset overflowing stride (offset 62 + 4 > 64).
+        s = valid;
+        s.attributes[9].offset = 62u;
+        EXPECT(ValidateAnalyticDualStreamLayout(s.Desc(), true).reason == AnalyticRejectReason::AttributeOutOfStride);
+
+        // Wrong buffer slot on attribute (loc 3 bound to slot 0).
+        s = valid;
+        s.attributes[3].bufferSlot = 0u;
+        EXPECT(ValidateAnalyticDualStreamLayout(s.Desc(), true).reason == AnalyticRejectReason::InvalidLayoutStepRate);
+
+        // Wrong byte offset on loc 6 (44 instead of 48).
+        s = valid;
+        s.attributes[6].offset = 44u;
+        EXPECT(ValidateAnalyticDualStreamLayout(s.Desc(), true).reason == AnalyticRejectReason::InvalidLayoutStride);
+
+        // Wrong integer interpretation on every integer location (6, 7, 8, 9).
+        for (uint32_t loc = 6u; loc <= 9u; ++loc) {
+            s = valid;
+            s.attributes[loc].format = (loc & 1u) ? rhi::VertexFormat::Unorm8x4 : rhi::VertexFormat::Float32;
+            const AnalyticLayoutDiagnostic d = ValidateAnalyticDualStreamLayout(s.Desc(), true);
+            EXPECT(!d.valid && d.reason == AnalyticRejectReason::WrongIntegerInterpretation && d.location == loc);
+        }
+    }
+}
+
+// Test 13: Capacity bounds, strict stateful-module rejection, AnalyticMultiEmitterBatch
+// disjoint curve/birth partitioning, off-screen culling + unconditional host slot reclamation,
+// and device-loss recovery with zero leaks.
+void TestCapacityBoundsMultiEmitterAndStatefulRejection(AllocatorContext alloc) noexcept {
+    // 13a. Every stateful module flag must be deterministically rejected with exact AnalyticRejectReason.
+    struct StatefulCase {
+        uint32_t bit;
+        AnalyticRejectReason expectedReason;
+    };
+    const StatefulCase cases[8] = {
+        {AnalyticStateful_SpeedLimit, AnalyticRejectReason::StatefulSpeedLimit},
+        {AnalyticStateful_DynamicForces, AnalyticRejectReason::StatefulDynamicForces},
+        {AnalyticStateful_NoiseCurl, AnalyticRejectReason::StatefulNoiseCurl},
+        {AnalyticStateful_Collision, AnalyticRejectReason::StatefulCollision},
+        {AnalyticStateful_DeathCascade, AnalyticRejectReason::StatefulDeathCascade},
+        {AnalyticStateful_TrailHistory, AnalyticRejectReason::StatefulTrailHistory},
+        {AnalyticStateful_Drag, AnalyticRejectReason::StatefulDrag},
+        {AnalyticStateful_CustomFeedback, AnalyticRejectReason::StatefulCustomFeedback},
+    };
+
+    const AnalyticDeviceCapabilities fullCaps{};
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        AnalyticEligibilityDesc ed{};
+        ed.emitterId = 100u + i;
+        ed.statefulModuleMask = cases[i].bit;
+        const AnalyticEligibilityResult er = ClassifyAnalyticEligibility(ed);
+        EXPECT(!er.eligible);
+        EXPECT(er.firstRejectReason == cases[i].expectedReason);
+        EXPECT(er.rejectedStatefulMask == cases[i].bit);
+        EXPECT(er.recommendedFallback == AnalyticFallbackTarget::ComputeOrCpu);
+
+        // ForceGpu without compute path -> UnsupportedPlatform.
+        AnalyticRouteRequest rq{};
+        rq.requestedMode = SimMode::ForceGpu;
+        rq.statefulModuleMask = cases[i].bit;
+        rq.hasEquivalentComputePath = false;
+        const AnalyticRoutingResult rrNoComp = EvaluateAnalyticRouting(fullCaps, rq);
+        EXPECT(!rrNoComp.ok && rrNoComp.errorCode == ErrorCode::UnsupportedPlatform &&
+               rrNoComp.firstRejectReason == cases[i].expectedReason);
+
+        // ForceGpu WITH verified equivalent compute path -> ComputeGpu!
+        rq.hasEquivalentComputePath = true;
+        const AnalyticRoutingResult rrComp = EvaluateAnalyticRouting(fullCaps, rq);
+        EXPECT(rrComp.ok && rrComp.resolvedPath == AnalyticResolvedPath::ComputeGpu &&
+               rrComp.firstRejectReason == cases[i].expectedReason);
+    }
+
+    // 13b. ClassifyEmitterDescForAnalytic & device capability ceiling checks.
+    {
+        EmitterDesc d{};
+        d.emitterId = 50u;
+        d.lifetimeMin = 1.0f;
+        d.lifetimeMax = 1.0f;
+        d.outputs[0].type = OutputType::CanvasQuad;
+        d.outputCount = 1u;
+        EXPECT(ClassifyEmitterDescForAnalytic(d, 60u).eligible);
+
+        d.drag = 0.25f;
+        EXPECT(ClassifyEmitterDescForAnalytic(d, 60u).firstRejectReason == AnalyticRejectReason::StatefulDrag);
+        d.drag = 0.0f;
+
+        d.deathSubEmitterKey = 99u;
+        EXPECT(ClassifyEmitterDescForAnalytic(d, 60u).firstRejectReason == AnalyticRejectReason::StatefulDeathCascade);
+        d.deathSubEmitterKey = 0u;
+
+        d.ribbon.enabled = true;
+        EXPECT(ClassifyEmitterDescForAnalytic(d, 60u).firstRejectReason == AnalyticRejectReason::StatefulTrailHistory);
+        d.ribbon.enabled = false;
+
+        d.lifetimeMax = 300000.0f; // 300000 * 60 = 18,000,000 > 2^24
+        EXPECT(ClassifyEmitterDescForAnalytic(d, 60u).firstRejectReason ==
+               AnalyticRejectReason::LiveAgeExceeds24BitBound);
+        d.lifetimeMax = 1.0f;
+
+        // Device capability ceilings in EvaluateAnalyticRouting.
+        AnalyticRouteRequest baseReq{};
+        baseReq.requestedMode = SimMode::ForceGpu;
+
+        AnalyticDeviceCapabilities c = fullCaps;
+        c.deviceLost = true;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).errorCode == ErrorCode::DeviceLost);
+
+        c = fullCaps;
+        c.supportsIntegerVertexAttributes = false;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason ==
+               AnalyticRejectReason::IntegerVertexInputUnsupported);
+
+        c = fullCaps;
+        c.maxVertexBuffers = 1u;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason ==
+               AnalyticRejectReason::VertexBufferOrAttrLimitExceeded);
+
+        c = fullCaps;
+        c.maxVertexAttributes = 9u;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason ==
+               AnalyticRejectReason::VertexBufferOrAttrLimitExceeded);
+        baseReq.requireRngSeqAttributes = false;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).ok); // 8 attrs sufficient when no-RNG!
+        baseReq.requireRngSeqAttributes = true;
+
+        c = fullCaps;
+        c.maxUniformBufferBindingSize = 64u;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason ==
+               AnalyticRejectReason::UniformBlockBudgetExceeded);
+
+        c = fullCaps;
+        c.maxFragmentTextureUnits = 0u;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason ==
+               AnalyticRejectReason::MissingFragmentTextureUnits);
+
+        c = fullCaps;
+        c.maxCombinedTextureUnits = 1u;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason ==
+               AnalyticRejectReason::MissingCombinedTextureUnits);
+
+        c = fullCaps;
+        c.r32FloatSampleable = false;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason == AnalyticRejectReason::R32FloatNotSampleable);
+
+        c = fullCaps;
+        c.maxTextureDimension2D = 128u;
+        EXPECT(EvaluateAnalyticRouting(c, baseReq).firstRejectReason ==
+               AnalyticRejectReason::CurveTextureDimensionExceeded);
+    }
+
+    // 13c. AnalyticCurvePage slice capacity bounds (height=32 holds 3 * 9 = 27 rows, rejects 4th).
+    {
+        AnalyticCurvePage page;
+        EXPECT(page.Initialize(alloc, 18u).IsOk());
+        EXPECT(page.Height() == 32u);
+        EXPECT(page.AllocateEmitterSlice(8u).IsErr()); // < 9 rows rejected!
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            const auto sl = page.AllocateEmitterSlice(kAnalyticCurveSliceRowCount);
+            EXPECT(sl.IsOk() && sl.Value().baseRow == i * kAnalyticCurveSliceRowCount);
+        }
+        EXPECT(page.AllocatedRows() == 27u && page.RemainingRows() == 5u);
+        EXPECT(page.AllocateEmitterSlice(kAnalyticCurveSliceRowCount).Code() == ErrorCode::OutOfCapacity);
+    }
+
+    // 13d. AnalyticMultiEmitterBatch capacity, stateful rejection, culling vs unconditional host expiry,
+    // and device-loss recovery with zero leaks.
+    {
+        AnalyticMultiEmitterBatch batch;
+        EXPECT(batch.Initialize(alloc, 0u, 1u).IsErr());
+        EXPECT(batch.Initialize(alloc, kAnalyticMaxBatchEmitters + 1u, 1u).IsErr());
+        EXPECT(batch.Initialize(alloc, 3u, 1u).IsOk());
+
+        // Reject stateful emitter cleanly.
+        AnalyticEmitterConfig statefulCfg{};
+        statefulCfg.emitterId = 999u;
+        statefulCfg.statefulModuleMask = AnalyticStateful_NoiseCurl;
+        AnalyticEligibilityResult eligOut{};
+        const auto badAdd = batch.AddEmitter(statefulCfg, &eligOut);
+        EXPECT(badAdd.IsErr() && badAdd.Code() == ErrorCode::UnsupportedPlatform);
+        EXPECT(!eligOut.eligible && eligOut.firstRejectReason == AnalyticRejectReason::StatefulNoiseCurl);
+        EXPECT(batch.EmitterCount() == 0u);
+
+        // Add 3 valid emitters (4 + 6 + 4 = 14 slots => 896 B shared birth buffer).
+        AnalyticEmitterConfig c0{};
+        c0.emitterId = 10u;
+        c0.maxParticles = 4u;
+        c0.stepHz = 60u;
+        AnalyticEmitterConfig c1{};
+        c1.emitterId = 20u;
+        c1.maxParticles = 6u;
+        c1.stepHz = 60u;
+        AnalyticEmitterConfig c2{};
+        c2.emitterId = 30u;
+        c2.maxParticles = 4u;
+        c2.stepHz = 60u;
+        c2.stretch.enabled = true;
+        c2.stretch.lengthScale = 1.0f;
+        c2.stretch.velocityScale = 0.02f;
+        c2.flipbook.columns = 2u;
+        c2.flipbook.rows = 2u;
+        c2.flipbook.frameCount = 4u;
+
+        EXPECT(batch.AddEmitter(c0).Value() == 0u);
+        EXPECT(batch.AddEmitter(c1).Value() == 1u);
+        EXPECT(batch.AddEmitter(c2).Value() == 2u);
+        // 4th emitter exceeds maxEmitters(3) -> OutOfCapacity.
+        EXPECT(batch.AddEmitter(c0).Code() == ErrorCode::OutOfCapacity);
+        EXPECT(batch.TotalSlotCapacity() == 14u);
+        EXPECT(batch.RequiredBirthBufferBytes() == 14u * kAnalyticBirthRecordBytes);
+        EXPECT(batch.EmitterSlotOffset(0u) == 0u && batch.EmitterSlotOffset(1u) == 4u &&
+               batch.EmitterSlotOffset(2u) == 10u);
+
+        NullRhiFixture rhiFix;
+        EXPECT(rhiFix.Init(alloc, batch.SharedCurvePage()));
+
+        rhi::BufferDesc sharedDesc{};
+        sharedDesc.size = batch.RequiredBirthBufferBytes();
+        sharedDesc.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        const auto sharedBuf = rhiFix.device->CreateBuffer(sharedDesc);
+        EXPECT(sharedBuf.IsOk());
+
+        // Undersized shared buffer rejected; exact size succeeds.
+        EXPECT(batch.RegisterSharedBirthPage(sharedBuf.Value(), sharedDesc.size - 1u).IsErr());
+        const auto pageIdxRes = batch.RegisterSharedBirthPage(sharedBuf.Value(), sharedDesc.size);
+        EXPECT(pageIdxRes.IsOk());
+        const uint32_t pageIdx = pageIdxRes.Value();
+
+        // Spawn: emitter 0 visible at (20,20) life 20 steps; emitter 1 OFF-SCREEN at (900,900) life 5 steps;
+        // emitter 2 visible at (40,40) life 20 steps.
+        uint32_t slot = 0u;
+        uint64_t seq = 0u;
+        AnalyticBirthRecord rVis0{};
+        rVis0.posX = 20.0f;
+        rVis0.posY = 20.0f;
+        rVis0.sizeX = 8.0f;
+        rVis0.sizeY = 8.0f;
+        rVis0.lifetimeSec = 1.0f;
+        EXPECT(batch.TryGetEmitter(0u)->TrySpawnParticle(rVis0, 20u, slot, seq).Value());
+        EXPECT(batch.TryGetEmitter(0u)->TrySpawnParticle(rVis0, 20u, slot, seq).Value());
+
+        AnalyticBirthRecord rOff1{};
+        rOff1.posX = 900.0f;
+        rOff1.posY = 900.0f;
+        rOff1.sizeX = 8.0f;
+        rOff1.sizeY = 8.0f;
+        rOff1.lifetimeSec = 0.5f;
+        for (uint32_t k = 0u; k < 6u; ++k) {
+            EXPECT(batch.TryGetEmitter(1u)->TrySpawnParticle(rOff1, 5u, slot, seq).Value());
+        }
+        EXPECT(batch.TryGetEmitter(1u)->BirthPool().FreeSlotCount() == 0u);
+        batch.TryGetEmitter(1u)->SetEmissionComplete(true);
+
+        AnalyticBirthRecord rVis2{};
+        rVis2.posX = 40.0f;
+        rVis2.posY = 40.0f;
+        rVis2.velX = 10.0f;
+        rVis2.sizeX = 8.0f;
+        rVis2.sizeY = 8.0f;
+        rVis2.lifetimeSec = 1.0f;
+        EXPECT(batch.TryGetEmitter(2u)->TrySpawnParticle(rVis2, 20u, slot, seq).Value());
+
+        const Rect2 vpRect(Vec2(0.0f, 0.0f), Vec2(200.0f, 200.0f));
+        AnalyticMultiEmitterViewportBatch vpBatch(alloc);
+        EXPECT(batch.ExtractViewportBatch(1u, &vpRect, Mat3::Identity(), Mat3::Identity(), pageIdx, 0u, 0u, vpBatch)
+                   .IsOk());
+        EXPECT(vpBatch.visibleEmitterCount == 2u && vpBatch.culledEmitterCount == 1u);
+        EXPECT(vpBatch.totalInstances == 3u); // 2 from emitter 0 + 1 from emitter 2; 0 from culled emitter 1!
+
+        // Upload dirty slots: ONLY visible emitters (3 * 64 = 192 B), 0 B for off-screen emitter 1!
+        const auto up1 = batch.UploadVisibleDirtySlots(*rhiFix.device, pageIdx, vpBatch, 0u, 1u);
+        EXPECT(up1.IsOk() && up1.Value().emittersUploaded == 2u && up1.Value().totalUploadBytes == 192u);
+
+        // Advance past off-screen emitter 1's expiry (step 5): host MUST reclaim all 6 off-screen slots!
+        const auto adv5 = batch.AdvanceAllToStep(5u);
+        EXPECT(adv5.IsOk());
+        EXPECT(adv5.Value().totalExpired == 6u);
+        EXPECT(adv5.Value().totalAlive == 3u);
+        EXPECT(batch.TryGetEmitter(1u)->BirthPool().AliveCount() == 0u);
+        EXPECT(batch.TryGetEmitter(1u)->BirthPool().FreeSlotCount() == 6u);
+        EXPECT(batch.TryGetEmitter(1u)->IsDrained() && batch.TryGetEmitter(1u)->DrainStep() == 5u);
+
+        // Device loss & recovery: invalidate generation 2, rebind new buffer, re-upload remaining 3 live slots (192 B).
+        batch.InvalidateDeviceGeneration(2u);
+        EXPECT(batch.DeviceGeneration() == 2u);
+        const auto sharedBuf2 = rhiFix.device->CreateBuffer(sharedDesc);
+        EXPECT(sharedBuf2.IsOk());
+        EXPECT(batch.RebindSharedBirthPage(pageIdx, sharedBuf2.Value(), sharedDesc.size - 1u).IsErr());
+        EXPECT(batch.RebindSharedBirthPage(pageIdx, sharedBuf2.Value(), sharedDesc.size).IsOk());
+
+        EXPECT(batch.ExtractViewportBatch(1u, &vpRect, Mat3::Identity(), Mat3::Identity(), pageIdx, 0u, 0u, vpBatch)
+                   .IsOk());
+        const auto upAfterLoss = batch.UploadVisibleDirtySlots(*rhiFix.device, pageIdx, vpBatch, 0u, 1u);
+        EXPECT(upAfterLoss.IsOk() && upAfterLoss.Value().totalUploadBytes == 192u);
+
+        (void)rhiFix.device->DestroyBuffer(sharedBuf2.Value());
+        (void)rhiFix.device->DestroyBuffer(sharedBuf.Value());
+        rhiFix.Destroy();
+    }
+}
+
+// Test 14: VfxRuntimeOverrideTable transactional stage/rollback/commit/overflow &
+// EvaluateVfxFlipbook vs EvaluateAnalyticFlipbook bit-exact parity.
+void TestVfxRuntimeOverrideTableAndFlipbookParity(AllocatorContext alloc) noexcept {
+    // 14a. VfxRuntimeOverrideTable transactional semantics & burst overflow guard.
+    {
+        VfxRuntimeOverrideTable table;
+        EXPECT(table.Initialize(AllocatorContext{}, 4u).IsErr());
+        EXPECT(table.Initialize(alloc, 4u).IsOk());
+
+        VfxRuntimeParamOverride ov{};
+        ov.instanceId = 10u;
+        ov.playGeneration = 1u;
+        ov.emitterIndex = 0u;
+        ov.uniformScale = 2.0f;
+        ov.emissionRateScale = 1.5f;
+        EXPECT(table.StageOverride(ov).IsOk());
+        EXPECT(table.HasStagedChanges() && table.StagedCount() == 1u && table.CommittedCount() == 0u);
+
+        // Rollback discards staged changes cleanly without bumping revision.
+        table.RollbackStaged();
+        EXPECT(!table.HasStagedChanges() && table.CommitRevision() == 0u && table.CommittedCount() == 0u);
+
+        // Invalid overrides (NaN scale, negative rate, zero instanceId) rejected cleanly.
+        VfxRuntimeParamOverride bad = ov;
+        bad.uniformScale = NAN;
+        EXPECT(table.StageOverride(bad).IsErr());
+        bad = ov;
+        bad.emissionRateScale = -0.1f;
+        EXPECT(table.StageOverride(bad).IsErr());
+        bad = ov;
+        bad.instanceId = 0u;
+        EXPECT(table.StageOverride(bad).IsErr());
+        EXPECT(!table.HasStagedChanges());
+
+        // Commit valid override + explicit burst + overflow rejection.
+        EXPECT(table.StageOverride(ov).IsOk());
+        EXPECT(table.StageExplicitBurst(10u, 1u, 0u, 12u).IsOk());
+        EXPECT(table.StageExplicitBurst(10u, 1u, 0u, UINT32_MAX).Code() == ErrorCode::Overflow);
+        const auto committed = table.CommitStaged();
+        EXPECT(committed.IsOk() && committed.Value() == 1u && table.CommitRevision() == 1u);
+
+        const VfxRuntimeParamOverride* found = table.FindCommitted(10u, 1u, 0u);
+        EXPECT(found != nullptr && FloatBits(found->uniformScale) == FloatBits(2.0f));
+        EXPECT(table.ConsumeExplicitBurst(10u, 1u, 0u) == 12u);
+        EXPECT(table.ConsumeExplicitBurst(10u, 1u, 0u) == 0u);
+
+        // RemoveInstance purges matching (instanceId, playGeneration) only.
+        table.RemoveInstance(10u, 2u); // Different generation -> untouched
+        EXPECT(table.CommittedCount() == 1u);
+        table.RemoveInstance(10u, 1u);
+        EXPECT(table.CommittedCount() == 0u);
+    }
+
+    // 14b. VfxFlipbookParams & VfxStretchedBillboardParams -> Analytic config conversion,
+    // EvaluateAnalyticFlipbook (normalized-age, FPS, loop/clamp, randomStart, fail-closed zero grid),
+    // ApplyAnalyticFlipbookUv clamping, and VfxOutputResourceSet device-loss/rebuild transaction.
+    {
+        VfxFlipbookParams invalidFb{};
+        invalidFb.cols = 0u;
+        invalidFb.rows = 2u;
+        EXPECT(!invalidFb.IsValid() && !invalidFb.IsActive());
+
+        VfxFlipbookParams fb{};
+        fb.cols = 4u;
+        fb.rows = 3u;
+        fb.frameCount = 10u;
+        fb.startFrame = 1u;
+        fb.fps = 15.0f;
+        fb.useFps = true;
+        fb.loop = true;
+        fb.randomStart = true;
+        EXPECT(fb.IsValid() && fb.IsActive());
+
+        const AnalyticFlipbookConfig aFb = fb.ToAnalyticConfig();
+        EXPECT(ValidateAnalyticFlipbookConfig(aFb));
+        EXPECT(aFb.columns == 4u && aFb.rows == 3u && aFb.frameCount == 10u && aFb.startFrame == 1u);
+
+        AnalyticFrameUniforms u{};
+        u.instanceSeedLo = 0xCAFEBABEu;
+        u.instanceSeedHi = 0x11223344u;
+        u.emitterIdLo = 77u;
+        u.emitterIdHi = 0u;
+        SetAnalyticFlipbookUniforms(u, aFb);
+
+        AnalyticBirthRecord rec{};
+        rec.birthSeqLo = 9u;
+        rec.birthSeqHi = 2u;
+
+        // Deterministic looping FPS evaluation & strict [0,1] UV bounds.
+        const AnalyticFlipbookEval e0 = EvaluateAnalyticFlipbook(rec, u, 0.0f, 0.0f);
+        const AnalyticFlipbookEval e0Repeat = EvaluateAnalyticFlipbook(rec, u, 0.0f, 0.0f);
+        EXPECT(e0.active && e0.frameIndex == e0Repeat.frameIndex && e0.cellIndex == e0Repeat.cellIndex);
+        EXPECT(e0.cellIndex >= 1u && e0.cellIndex <= 10u);
+
+        // ApplyAnalyticFlipbookUv clamps out-of-range & NaN local UVs cleanly inside [uvMin, uvMax].
+        const Vec2 uvLow = ApplyAnalyticFlipbookUv(e0, Vec2(-2.0f, NAN));
+        const Vec2 uvHigh = ApplyAnalyticFlipbookUv(e0, Vec2(5.0f, 1.5f));
+        EXPECT(FloatBits(uvLow.x) == FloatBits(e0.uvMin.x) && FloatBits(uvLow.y) == FloatBits(e0.uvMin.y));
+        EXPECT(FloatBits(uvHigh.x) == FloatBits(e0.uvMax.x) && FloatBits(uvHigh.y) == FloatBits(e0.uvMax.y));
+
+        // Non-looping flipbook clamps cleanly to last frame (frameIndex == frameCount - 1).
+        AnalyticFlipbookConfig clampFb = aFb;
+        clampFb.loop = false;
+        clampFb.randomStartFrame = false;
+        SetAnalyticFlipbookUniforms(u, clampFb);
+        const AnalyticFlipbookEval eEnd = EvaluateAnalyticFlipbook(rec, u, 100.0f, 1.0f);
+        EXPECT(eEnd.active && eEnd.frameIndex == 9u && eEnd.cellIndex == 10u);
+
+        // Zero-grid uniforms fail closed (inactive, full [0,1]x[0,1] rect).
+        const AnalyticFlipbookEval eDisabled = EvaluateAnalyticFlipbook(rec, AnalyticFrameUniforms{}, 0.5f, 0.5f);
+        EXPECT(!eDisabled.active);
+        EXPECT(FloatBits(eDisabled.uvMin.x) == FloatBits(0.0f) && FloatBits(eDisabled.uvMax.x) == FloatBits(1.0f));
+
+        // VfxStretchedBillboardParams -> AnalyticStretchConfig validation.
+        VfxStretchedBillboardParams sp{};
+        sp.mode = VfxQuadAlignmentMode::VelocityStretched;
+        sp.velocityStretchScale = 0.25f;
+        sp.lengthScale = 1.5f;
+        sp.minStretchRatio = 1.0f;
+        sp.maxStretchRatio = 8.0f;
+        EXPECT(sp.IsValid() && sp.IsEnabled());
+        const AnalyticStretchConfig aSp = sp.ToAnalyticConfig(1.0f);
+        EXPECT(aSp.enabled && ValidateAnalyticStretchConfig(aSp));
+    }
+
+    // 14c. VfxOutputResourceSet transactional device-loss -> failed rebuild stays DeviceLost -> valid rebuild commits.
+    {
+        VfxOutputResourceSet resSet;
+        EXPECT(resSet.Initialize(AllocatorContext{}, 1u).IsErr());
+        EXPECT(resSet.Initialize(alloc, 0u).IsErr());
+        EXPECT(resSet.Initialize(alloc, 1u).IsOk());
+        EXPECT(!resSet.IsDeviceLost() && resSet.ActiveDeviceGeneration() == 1u);
+
+        resSet.MarkDeviceLost(nullptr);
+        EXPECT(resSet.IsDeviceLost() && resSet.State() == VfxDeviceOutputState::DeviceLost);
+
+        // Failed rebuild (null resolver callbacks) must keep DeviceLost state.
+        VfxOutputFallbackKeys fbKeys{};
+        VfxOutputDeviceResolver badResolver{};
+        EXPECT(resSet.StageRebuild(2u, fbKeys, Span<const VfxOutputBindingSpec>{}, badResolver).IsErr());
+        EXPECT(resSet.State() == VfxDeviceOutputState::DeviceLost && !resSet.HasStagedRebuild());
+
+        // Valid resolver stages rebuild and commits atomically at frame boundary.
+        VfxOutputDeviceResolver okResolver{};
+        okResolver.resolveTexture = [](void*, StringView, OutputType) noexcept -> Result<rhi::TextureHandle> {
+            return Result<rhi::TextureHandle>::Success(rhi::TextureHandle{10u});
+        };
+        okResolver.resolveSampler = [](void*, StringView, OutputType) noexcept -> Result<rhi::SamplerHandle> {
+            return Result<rhi::SamplerHandle>::Success(rhi::SamplerHandle{20u});
+        };
+        okResolver.resolvePipeline = [](void*, StringView, OutputType) noexcept -> Result<rhi::RenderPipelineHandle> {
+            return Result<rhi::RenderPipelineHandle>::Success(rhi::RenderPipelineHandle{30u});
+        };
+
+        VfxOutputBindingSpec spec{};
+        spec.instanceGeneration = 7u;
+        spec.emitterIndex = 0u;
+        spec.outputIndex = 0u;
+        spec.baseConfig.type = OutputType::CanvasQuad;
+        EXPECT(resSet.StageRebuild(2u, fbKeys, Span<const VfxOutputBindingSpec>(&spec, 1u), okResolver).IsOk());
+        EXPECT(resSet.HasStagedRebuild());
+        EXPECT(resSet.CommitRebuildAtFrameBoundary(nullptr).IsOk());
+        EXPECT(!resSet.IsDeviceLost() && resSet.ActiveDeviceGeneration() == 2u);
+        EXPECT(resSet.FindBinding(7u, 0u, 0u, OutputType::CanvasQuad) != nullptr);
+
+        resSet.ClearBindingsForGeneration(7u);
+        EXPECT(resSet.FindBinding(7u, 0u, 0u, OutputType::CanvasQuad) == nullptr);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1323,6 +2364,11 @@ int main() {
     TestEightSlotFragmentationAndFenceReuse(alloc);
     TestQuadMeshAndViewport2Cull(alloc);
     TestNode10CpuReferenceComparison(alloc);
+    TestDeterminismAndBitParity(alloc);
+    TestNanInfAndInvalidInputGuards(alloc);
+    TestOverflowAndWraparoundBounds(alloc);
+    TestCapacityBoundsMultiEmitterAndStatefulRejection(alloc);
+    TestVfxRuntimeOverrideTableAndFlipbookParity(alloc);
 
     EXPECT(tracker.ActiveBytes() == 0u);
     EXPECT(tracker.ActiveCount() == 0u);
@@ -1334,7 +2380,7 @@ int main() {
                 static_cast<unsigned long long>(tracker.ActiveBytes()));
         return 1;
     }
-    printf("PASS: P17 analytic GPU particle tests passed (allocs=%llu, activeBytes=%llu)\n",
+    printf("PASS: P17 analytic GPU particle tests passed (11 suites, allocs=%llu, activeBytes=%llu)\n",
            static_cast<unsigned long long>(tracker.TotalAllocationCount()),
            static_cast<unsigned long long>(tracker.ActiveBytes()));
     return 0;
