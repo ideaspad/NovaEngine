@@ -19,28 +19,80 @@ namespace nova::multiworld {
 
 inline constexpr float kFixedDt = 1.0f / 60.0f;
 inline constexpr uint32_t kFixedHz = 60u;
+inline constexpr uint32_t kCanonicalQuietNaN32 = UINT32_C(0x7FC00000);
+inline constexpr uint64_t kCanonicalQuietNaN64 = UINT64_C(0x7FF8000000000000);
+
+[[nodiscard]] constexpr bool CheckedAddU32(uint32_t a, uint32_t b, uint32_t& out) noexcept {
+    if (b > UINT32_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > UINT64_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] constexpr uint64_t SaturatingIncU64(uint64_t value, bool* overflowed = nullptr) noexcept {
+    if (value == UINT64_MAX) {
+        if (overflowed != nullptr) {
+            *overflowed = true;
+        }
+        return UINT64_MAX;
+    }
+    return value + UINT64_C(1);
+}
 
 struct CheckCounter {
     uint64_t checks = 0u;
     uint64_t failures = 0u;
+    bool overflowed = false;
 
     void Record(bool cond, const char* expr, int line) noexcept {
-        ++checks;
+        bool checkWrap = false;
+        checks = SaturatingIncU64(checks, &checkWrap);
+        if (checkWrap) {
+            overflowed = true;
+            failures = SaturatingIncU64(failures);
+            printf("FAIL line=%d expr=CheckCounter overflow\n", line);
+        }
         if (!cond) {
-            ++failures;
-            printf("FAIL line=%d expr=%s\n", line, expr);
+            failures = SaturatingIncU64(failures, &overflowed);
+            printf("FAIL line=%d expr=%s\n", line, expr != nullptr ? expr : "<null>");
         }
     }
+
+    [[nodiscard]] bool AllPassed() const noexcept { return checks > 0u && failures == 0u && !overflowed; }
 };
 
-#define MW_CHECK(counter, cond) (counter).Record((cond), #cond, __LINE__)
+#define MW_CHECK(counter, cond)                                           \
+    do {                                                                  \
+        (counter).Record(static_cast<bool>(cond), #cond, __LINE__);       \
+    } while (0)
 
 struct Sha256Digest {
     uint8_t bytes[32]{};
 
     bool operator==(const Sha256Digest&) const noexcept = default;
 
+    [[nodiscard]] bool IsZero() const noexcept {
+        for (size_t i = 0u; i < 32u; ++i) {
+            if (bytes[i] != 0u) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void ToHex(char out[65]) const noexcept {
+        if (out == nullptr) {
+            return;
+        }
         static constexpr char kHex[] = "0123456789abcdef";
         for (size_t i = 0; i < 32u; ++i) {
             out[i * 2u] = kHex[(bytes[i] >> 4u) & 0x0Fu];
@@ -51,8 +103,11 @@ struct Sha256Digest {
 };
 
 // Pure RFC 6234 SHA-256 incremental hasher (zero STL, zero heap allocation).
+// Finalize() is const and idempotent (operates on a local copy without mutating stream state).
 class Sha256 {
 public:
+    static constexpr uint64_t kMaxHashBytes = UINT64_MAX / UINT64_C(8);
+
     Sha256() noexcept { Reset(); }
 
     void Reset() noexcept {
@@ -66,13 +121,25 @@ public:
         m_state[7] = 0x5be0cd19u;
         m_totalBytes = 0u;
         m_bufferSize = 0u;
+        m_overflowed = false;
+        m_nullSliceViolations = 0u;
     }
 
     void Update(const uint8_t* data, size_t size) noexcept {
-        if (data == nullptr || size == 0u) {
+        if (size == 0u) {
             return;
         }
-        m_totalBytes += static_cast<uint64_t>(size);
+        if (data == nullptr) {
+            m_nullSliceViolations = SaturatingIncU64(m_nullSliceViolations);
+            return;
+        }
+        const uint64_t sizeU64 = static_cast<uint64_t>(size);
+        uint64_t nextTotal = 0u;
+        if (sizeU64 > kMaxHashBytes || !CheckedAddU64(m_totalBytes, sizeU64, nextTotal) || nextTotal > kMaxHashBytes) {
+            m_overflowed = true;
+            return;
+        }
+        m_totalBytes = nextTotal;
         size_t offset = 0u;
         if (m_bufferSize > 0u) {
             const size_t space = 64u - m_bufferSize;
@@ -81,12 +148,12 @@ public:
             m_bufferSize += take;
             offset += take;
             if (m_bufferSize == 64u) {
-                Compress(m_buffer);
+                Compress(m_state, m_buffer);
                 m_bufferSize = 0u;
             }
         }
         while (offset + 64u <= size) {
-            Compress(data + offset);
+            Compress(m_state, data + offset);
             offset += 64u;
         }
         const size_t remain = size - offset;
@@ -108,40 +175,104 @@ public:
         Update(le, sizeof(le));
     }
 
+    void UpdateI32(int32_t v) noexcept { UpdateU32(static_cast<uint32_t>(v)); }
+
     void UpdateU64(uint64_t v) noexcept {
         UpdateU32(static_cast<uint32_t>(v & 0xFFFFFFFFu));
         UpdateU32(static_cast<uint32_t>((v >> 32u) & 0xFFFFFFFFu));
     }
 
-    void UpdateFloat(float value) noexcept { UpdateU32(vfx::CanonicalFloatBits(value)); }
+    void UpdateFloat(float value) noexcept {
+        uint32_t bits = vfx::CanonicalFloatBits(value);
+        if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000) && (bits & UINT32_C(0x007FFFFF)) != 0u) {
+            bits = kCanonicalQuietNaN32;
+        }
+        UpdateU32(bits);
+    }
 
-    [[nodiscard]] Sha256Digest Finalize() noexcept {
+    void UpdateDouble(double value) noexcept {
+        uint64_t bits = 0u;
+        memcpy(&bits, &value, sizeof(bits));
+        if ((bits & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) {
+            bits = 0u;
+        } else if ((bits & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000) &&
+                   (bits & UINT64_C(0x000FFFFFFFFFFFFF)) != 0u) {
+            bits = kCanonicalQuietNaN64;
+        }
+        UpdateU64(bits);
+    }
+
+    void UpdateString(StringView sv) noexcept {
+        UpdateU64(static_cast<uint64_t>(sv.Size()));
+        if (sv.Size() > 0u) {
+            Update(reinterpret_cast<const uint8_t*>(sv.Data()), sv.Size());
+        }
+    }
+
+    [[nodiscard]] uint64_t BytesHashed() const noexcept { return m_totalBytes; }
+    [[nodiscard]] bool Overflowed() const noexcept { return m_overflowed; }
+    [[nodiscard]] uint64_t NullSliceViolations() const noexcept { return m_nullSliceViolations; }
+    [[nodiscard]] bool IsValid() const noexcept { return !m_overflowed && m_nullSliceViolations == 0u; }
+
+    [[nodiscard]] Sha256Digest Finalize() const noexcept {
+        uint32_t state[8]{};
+        memcpy(state, m_state, sizeof(state));
+        uint8_t block[64]{};
+        if (m_bufferSize > 0u) {
+            memcpy(block, m_buffer, m_bufferSize);
+        }
+        size_t bufSize = m_bufferSize;
         const uint64_t bitLen = m_totalBytes * UINT64_C(8);
-        m_buffer[m_bufferSize++] = 0x80u;
-        if (m_bufferSize > 56u) {
-            memset(m_buffer + m_bufferSize, 0, 64u - m_bufferSize);
-            Compress(m_buffer);
-            m_bufferSize = 0u;
+        block[bufSize++] = 0x80u;
+        if (bufSize > 56u) {
+            memset(block + bufSize, 0, 64u - bufSize);
+            Compress(state, block);
+            bufSize = 0u;
         }
-        memset(m_buffer + m_bufferSize, 0, 56u - m_bufferSize);
+        memset(block + bufSize, 0, 56u - bufSize);
         for (int i = 0; i < 8; ++i) {
-            m_buffer[56 + i] = static_cast<uint8_t>((bitLen >> ((7 - i) * 8)) & 0xFFu);
+            block[56 + i] = static_cast<uint8_t>((bitLen >> ((7 - i) * 8)) & 0xFFu);
         }
-        Compress(m_buffer);
+        Compress(state, block);
         Sha256Digest out;
         for (size_t i = 0u; i < 8u; ++i) {
-            out.bytes[i * 4u] = static_cast<uint8_t>((m_state[i] >> 24u) & 0xFFu);
-            out.bytes[i * 4u + 1u] = static_cast<uint8_t>((m_state[i] >> 16u) & 0xFFu);
-            out.bytes[i * 4u + 2u] = static_cast<uint8_t>((m_state[i] >> 8u) & 0xFFu);
-            out.bytes[i * 4u + 3u] = static_cast<uint8_t>(m_state[i] & 0xFFu);
+            out.bytes[i * 4u] = static_cast<uint8_t>((state[i] >> 24u) & 0xFFu);
+            out.bytes[i * 4u + 1u] = static_cast<uint8_t>((state[i] >> 16u) & 0xFFu);
+            out.bytes[i * 4u + 2u] = static_cast<uint8_t>((state[i] >> 8u) & 0xFFu);
+            out.bytes[i * 4u + 3u] = static_cast<uint8_t>(state[i] & 0xFFu);
         }
         return out;
     }
 
-private:
-    static constexpr uint32_t RotR(uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32u - n)); }
+    [[nodiscard]] static bool VerifySelfTest() noexcept {
+        auto checkVec = [](const char* msg, const char* expectedHex) noexcept -> bool {
+            Sha256 s;
+            const size_t len = strlen(msg);
+            if (len > 0u) {
+                s.Update(reinterpret_cast<const uint8_t*>(msg), len);
+            }
+            const Sha256Digest d1 = s.Finalize();
+            const Sha256Digest d2 = s.Finalize();
+            if (!(d1 == d2) || !s.IsValid()) {
+                return false;
+            }
+            char hex[65]{};
+            d1.ToHex(hex);
+            return strcmp(hex, expectedHex) == 0;
+        };
+        return checkVec("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") &&
+               checkVec("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") &&
+               checkVec("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    }
 
-    void Compress(const uint8_t block[64]) noexcept {
+private:
+    static constexpr uint32_t RotR(uint32_t x, uint32_t n) noexcept {
+        const uint32_t shift = n & 31u;
+        return (shift == 0u) ? x : ((x >> shift) | (x << (32u - shift)));
+    }
+
+    static void Compress(uint32_t state[8], const uint8_t block[64]) noexcept {
         static constexpr uint32_t kK[64] = {
             0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
             0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -164,14 +295,14 @@ private:
             const uint32_t s1 = RotR(w[i - 2u], 17u) ^ RotR(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
             w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
         }
-        uint32_t a = m_state[0];
-        uint32_t b = m_state[1];
-        uint32_t c = m_state[2];
-        uint32_t d = m_state[3];
-        uint32_t e = m_state[4];
-        uint32_t f = m_state[5];
-        uint32_t g = m_state[6];
-        uint32_t h = m_state[7];
+        uint32_t a = state[0];
+        uint32_t b = state[1];
+        uint32_t c = state[2];
+        uint32_t d = state[3];
+        uint32_t e = state[4];
+        uint32_t f = state[5];
+        uint32_t g = state[6];
+        uint32_t h = state[7];
         for (size_t i = 0u; i < 64u; ++i) {
             const uint32_t S1 = RotR(e, 6u) ^ RotR(e, 11u) ^ RotR(e, 25u);
             const uint32_t ch = (e & f) ^ ((~e) & g);
@@ -188,20 +319,22 @@ private:
             b = a;
             a = temp1 + temp2;
         }
-        m_state[0] += a;
-        m_state[1] += b;
-        m_state[2] += c;
-        m_state[3] += d;
-        m_state[4] += e;
-        m_state[5] += f;
-        m_state[6] += g;
-        m_state[7] += h;
+        state[0] += a;
+        state[1] += b;
+        state[2] += c;
+        state[3] += d;
+        state[4] += e;
+        state[5] += f;
+        state[6] += g;
+        state[7] += h;
     }
 
     uint32_t m_state[8]{};
     uint64_t m_totalBytes = 0u;
     uint8_t m_buffer[64]{};
     size_t m_bufferSize = 0u;
+    bool m_overflowed = false;
+    uint64_t m_nullSliceViolations = 0u;
 };
 
 // Pluggable VFX extraction sink asserting zero cross-world particle/ribbon leakage.
@@ -217,23 +350,47 @@ public:
         m_extractedParticles = 0u;
         m_extractedRibbonPoints = 0u;
         m_crossWorldViolations = 0u;
+        m_counterOverflow = false;
         m_frameDigest = kFnvOffsetBasis64;
     }
 
     [[nodiscard]] Result<void> ExtractCPU(const vfx::ParticleBufferSoA& particles,
                                           const vfx::EffectInstanceState& inst,
                                           vfx::RenderExtractionContext& ctx) noexcept override {
-        if (inst.worldKey != m_expectedWorld || ctx.worldKey != m_expectedWorld) {
-            ++m_crossWorldViolations;
+        if (m_expectedWorld == 0u || inst.worldKey != m_expectedWorld || ctx.worldKey != m_expectedWorld) {
+            if (m_crossWorldViolations < UINT32_MAX) {
+                ++m_crossWorldViolations;
+            }
+            m_totalCrossWorldViolations = SaturatingIncU64(m_totalCrossWorldViolations);
             return Result<void>::Failure(
                 Error{ErrorCode::CrossContext, "MultiWorldVfx", "cross-world VFX extraction detected", 1u});
         }
-        ++m_extractedInstances;
-        m_extractedParticles += particles.aliveCount;
+        if (particles.aliveCount > particles.capacity) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidState, "MultiWorldVfx", "particle aliveCount exceeds capacity", 2u});
+        }
+        uint32_t nextInstances = 0u;
+        uint32_t nextParticles = 0u;
+        if (!CheckedAddU32(m_extractedInstances, 1u, nextInstances) ||
+            !CheckedAddU32(m_extractedParticles, particles.aliveCount, nextParticles)) {
+            m_counterOverflow = true;
+            return Result<void>::Failure(
+                Error{ErrorCode::SizeOverflow, "MultiWorldVfx", "extracted counter overflow", 3u});
+        }
+        m_extractedInstances = nextInstances;
+        m_extractedParticles = nextParticles;
         const uint64_t pFp = particles.ComputeFingerprint(inst.emitterIndex + 1u);
         m_frameDigest = Mix64(m_frameDigest ^ pFp);
         if (inst.ribbonTrail != nullptr) {
-            m_extractedRibbonPoints += static_cast<uint32_t>(inst.ribbonTrail->points.Size());
+            const size_t ptCount = inst.ribbonTrail->points.Size();
+            uint32_t nextRibbonPts = 0u;
+            if (ptCount > static_cast<size_t>(UINT32_MAX) ||
+                !CheckedAddU32(m_extractedRibbonPoints, static_cast<uint32_t>(ptCount), nextRibbonPts)) {
+                m_counterOverflow = true;
+                return Result<void>::Failure(
+                    Error{ErrorCode::SizeOverflow, "MultiWorldVfx", "ribbon point counter overflow", 4u});
+            }
+            m_extractedRibbonPoints = nextRibbonPts;
             const uint64_t rFp = inst.ribbonTrail->ComputeFingerprint(inst.emitterIndex + 17u);
             m_frameDigest = Mix64(m_frameDigest ^ rFp);
         }
@@ -244,6 +401,8 @@ public:
     [[nodiscard]] uint32_t ExtractedParticles() const noexcept { return m_extractedParticles; }
     [[nodiscard]] uint32_t ExtractedRibbonPoints() const noexcept { return m_extractedRibbonPoints; }
     [[nodiscard]] uint32_t CrossWorldViolations() const noexcept { return m_crossWorldViolations; }
+    [[nodiscard]] uint64_t TotalCrossWorldViolations() const noexcept { return m_totalCrossWorldViolations; }
+    [[nodiscard]] bool CounterOverflowed() const noexcept { return m_counterOverflow; }
     [[nodiscard]] uint64_t FrameDigest() const noexcept { return m_frameDigest; }
 
 private:
@@ -253,6 +412,8 @@ private:
     uint32_t m_extractedParticles = 0u;
     uint32_t m_extractedRibbonPoints = 0u;
     uint32_t m_crossWorldViolations = 0u;
+    uint64_t m_totalCrossWorldViolations = 0u;
+    bool m_counterOverflow = false;
     uint64_t m_frameDigest = kFnvOffsetBasis64;
 };
 
@@ -326,6 +487,7 @@ struct FullWorld {
 [[nodiscard]] inline bool IsAllocatorZeroClean(const HeapAllocator& alloc) noexcept {
     return alloc.ActiveCount() == 0u && alloc.ActiveBytes() == 0u &&
            alloc.TotalAllocationCount() == alloc.TotalDeallocationCount() &&
+           alloc.FailureCount() == 0u &&
            alloc.CrossContextDeallocationCount() == 0u && alloc.InvalidDeallocationCount() == 0u;
 }
 

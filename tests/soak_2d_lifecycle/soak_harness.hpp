@@ -27,18 +27,42 @@
 namespace nova::soak {
 
 // ============================================================================
-// Verification Counters & Strict Assertions
+// Verification Counters, Overflow-Safe Arithmetic & Strict Assertions
 // ============================================================================
 
 inline uint64_t gCheckCount = 0;
 
 [[noreturn]] inline void FailHard(const char* expr, int line) noexcept {
-    fprintf(stderr, "SOAK_FAIL line=%d expr=%s\n", line, expr);
+    fprintf(stderr, "SOAK_FAIL line=%d expr=%s\n", line, expr != nullptr ? expr : "<null>");
+    fflush(stderr);
     exit(1);
 }
 
-inline void CheckCond(bool ok, const char* expr, int line) noexcept {
+[[nodiscard]] constexpr bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > UINT64_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] inline uint64_t CheckedAddU64OrFail(uint64_t a, uint64_t b, const char* expr, int line) noexcept {
+    uint64_t sum = 0u;
+    if (!CheckedAddU64(a, b, sum)) {
+        FailHard(expr, line);
+    }
+    return sum;
+}
+
+inline void IncrementCheckCount(int line) noexcept {
+    if (gCheckCount == UINT64_MAX) {
+        FailHard("gCheckCount overflow", line);
+    }
     ++gCheckCount;
+}
+
+inline void CheckCond(bool ok, const char* expr, int line) noexcept {
+    IncrementCheckCount(line);
     if (!ok) {
         FailHard(expr, line);
     }
@@ -46,13 +70,18 @@ inline void CheckCond(bool ok, const char* expr, int line) noexcept {
 
 template <class T>
 inline void CheckResultOk(const Result<T>& res, const char* expr, int line) noexcept {
-    ++gCheckCount;
+    IncrementCheckCount(line);
     if (!res) {
         const Error e = res.GetError();
-        fprintf(stderr, "SOAK_FAIL line=%d expr=%s code=%u tag=%.*s msg=%.*s pos=%u\n", line, expr,
-                static_cast<unsigned>(e.code), static_cast<int>(e.sourceTag.Size()),
-                e.sourceTag.Data() ? e.sourceTag.Data() : "", static_cast<int>(e.message.Size()),
-                e.message.Data() ? e.message.Data() : "", e.position);
+        const int tagLen = e.sourceTag.Size() > static_cast<size_t>(INT_MAX) ? INT_MAX
+                                                                             : static_cast<int>(e.sourceTag.Size());
+        const int msgLen =
+            e.message.Size() > static_cast<size_t>(INT_MAX) ? INT_MAX : static_cast<int>(e.message.Size());
+        fprintf(stderr, "SOAK_FAIL line=%d expr=%s code=%u tag=%.*s msg=%.*s pos=%u\n", line,
+                expr != nullptr ? expr : "<null>", static_cast<unsigned>(e.code), tagLen,
+                e.sourceTag.Data() ? e.sourceTag.Data() : "", msgLen, e.message.Data() ? e.message.Data() : "",
+                e.position);
+        fflush(stderr);
         exit(1);
     }
 }
@@ -63,8 +92,14 @@ inline T TakeResult(Result<T>&& res, const char* expr, int line) noexcept {
     return std::move(res.Value());
 }
 
-#define SOAK_CHECK(expr) ::nova::soak::CheckCond(static_cast<bool>(expr), #expr, __LINE__)
-#define SOAK_OK(expr) ::nova::soak::CheckResultOk((expr), #expr, __LINE__)
+#define SOAK_CHECK(expr)                                                  \
+    do {                                                                  \
+        ::nova::soak::CheckCond(static_cast<bool>(expr), #expr, __LINE__); \
+    } while (0)
+#define SOAK_OK(expr)                                            \
+    do {                                                         \
+        ::nova::soak::CheckResultOk((expr), #expr, __LINE__);    \
+    } while (0)
 #define SOAK_TAKE(expr) ::nova::soak::TakeResult((expr), #expr, __LINE__)
 
 // ============================================================================
@@ -73,6 +108,10 @@ inline T TakeResult(Result<T>&& res, const char* expr, int line) noexcept {
 
 class Sha256Stream {
 public:
+    static constexpr uint32_t kCanonicalQuietNaN32 = UINT32_C(0x7FC00000);
+    static constexpr uint64_t kCanonicalQuietNaN64 = UINT64_C(0x7FF8000000000000);
+    static constexpr uint64_t kMaxHashBytes = UINT64_MAX / UINT64_C(8);
+
     Sha256Stream() noexcept { Reset(); }
 
     void Reset() noexcept {
@@ -89,10 +128,17 @@ public:
     }
 
     void UpdateBytes(const uint8_t* data, size_t len) noexcept {
-        if (data == nullptr || len == 0) {
+        if (len == 0) {
             return;
         }
-        m_bitCount += static_cast<uint64_t>(len) * 8u;
+        if (data == nullptr) {
+            FailHard("Sha256Stream::UpdateBytes null data with non-zero len", __LINE__);
+        }
+        const uint64_t lenU64 = static_cast<uint64_t>(len);
+        if (lenU64 > kMaxHashBytes) {
+            FailHard("Sha256Stream::UpdateBytes len bit-count overflow", __LINE__);
+        }
+        m_bitCount = CheckedAddU64OrFail(m_bitCount, lenU64 * UINT64_C(8), "Sha256Stream bit-count overflow", __LINE__);
         size_t offset = 0;
         if (m_bufferLen > 0) {
             const size_t need = 64u - m_bufferLen;
@@ -138,38 +184,93 @@ public:
     }
 
     void UpdateFloatBits(float v) noexcept {
-        const float clean = (v == 0.0f) ? 0.0f : v;
         uint32_t bits = 0;
-        memcpy(&bits, &clean, sizeof(bits));
+        memcpy(&bits, &v, sizeof(bits));
+        if ((bits & UINT32_C(0x7FFFFFFF)) == 0u) {
+            bits = 0u;
+        } else if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000) && (bits & UINT32_C(0x007FFFFF)) != 0u) {
+            bits = kCanonicalQuietNaN32;
+        }
         UpdateU32(bits);
     }
 
     void UpdateDoubleBits(double v) noexcept {
-        const double clean = (v == 0.0) ? 0.0 : v;
         uint64_t bits = 0;
-        memcpy(&bits, &clean, sizeof(bits));
+        memcpy(&bits, &v, sizeof(bits));
+        if ((bits & UINT64_C(0x7FFFFFFFFFFFFFFF)) == 0u) {
+            bits = 0u;
+        } else if ((bits & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000) &&
+                   (bits & UINT64_C(0x000FFFFFFFFFFFFF)) != 0u) {
+            bits = kCanonicalQuietNaN64;
+        }
         UpdateU64(bits);
     }
 
     void UpdateString(StringView sv) noexcept {
+        if (sv.Size() > static_cast<size_t>(UINT32_MAX)) {
+            FailHard("Sha256Stream::UpdateString length exceeds uint32_t", __LINE__);
+        }
+        if (sv.Size() > 0u && sv.Data() == nullptr) {
+            FailHard("Sha256Stream::UpdateString null data with non-zero size", __LINE__);
+        }
         UpdateU32(static_cast<uint32_t>(sv.Size()));
-        if (sv.Size() > 0 && sv.Data() != nullptr) {
+        if (sv.Size() > 0u) {
             UpdateBytes(reinterpret_cast<const uint8_t*>(sv.Data()), sv.Size());
         }
     }
 
+    [[nodiscard]] uint64_t BitCount() const noexcept { return m_bitCount; }
+
     void FinalHex(char outHex[65]) const noexcept {
-        Sha256Stream copy = *this;
-        uint8_t pad[64]{};
-        pad[0] = 0x80u;
-        const size_t padLen = (copy.m_bufferLen < 56u) ? (56u - copy.m_bufferLen) : (120u - copy.m_bufferLen);
-        const uint64_t totalBits = copy.m_bitCount;
-        copy.UpdateBytes(pad, padLen);
-        uint8_t lenBe[8]{};
-        for (unsigned i = 0; i < 8u; ++i) {
-            lenBe[i] = static_cast<uint8_t>((totalBits >> (56u - 8u * i)) & 0xFFu);
+        if (outHex == nullptr) {
+            FailHard("Sha256Stream::FinalHex null output buffer", __LINE__);
         }
-        copy.UpdateBytes(lenBe, sizeof(lenBe));
+        VerifySelfTestOnce();
+        FinalHexUnchecked(outHex);
+    }
+
+    [[nodiscard]] static bool VerifySelfTest() noexcept {
+        auto checkVec = [](const char* msg, const char* expectedHex) noexcept -> bool {
+            Sha256Stream s;
+            const size_t len = strlen(msg);
+            if (len > 0u) {
+                s.UpdateBytes(reinterpret_cast<const uint8_t*>(msg), len);
+            }
+            char hex[65]{};
+            s.FinalHexUnchecked(hex);
+            return strcmp(hex, expectedHex) == 0;
+        };
+        return checkVec("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") &&
+               checkVec("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") &&
+               checkVec("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    }
+
+private:
+    static void VerifySelfTestOnce() noexcept {
+        static bool verified = false;
+        if (!verified) {
+            if (!VerifySelfTest()) {
+                FailHard("Sha256Stream RFC 6234 self-test failed", __LINE__);
+            }
+            verified = true;
+        }
+    }
+
+    void FinalHexUnchecked(char outHex[65]) const noexcept {
+        Sha256Stream copy = *this;
+        const uint64_t totalBits = copy.m_bitCount;
+        copy.m_buffer[copy.m_bufferLen++] = 0x80u;
+        if (copy.m_bufferLen > 56u) {
+            memset(copy.m_buffer + copy.m_bufferLen, 0, 64u - copy.m_bufferLen);
+            copy.Transform(copy.m_buffer);
+            copy.m_bufferLen = 0u;
+        }
+        memset(copy.m_buffer + copy.m_bufferLen, 0, 56u - copy.m_bufferLen);
+        for (unsigned i = 0; i < 8u; ++i) {
+            copy.m_buffer[56u + i] = static_cast<uint8_t>((totalBits >> (56u - 8u * i)) & 0xFFu);
+        }
+        copy.Transform(copy.m_buffer);
         static constexpr char kHex[] = "0123456789abcdef";
         for (unsigned i = 0; i < 8u; ++i) {
             const uint32_t word = copy.m_state[i];
@@ -180,8 +281,10 @@ public:
         outHex[64] = '\0';
     }
 
-private:
-    static constexpr uint32_t RotR(uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32u - n)); }
+    static constexpr uint32_t RotR(uint32_t x, uint32_t n) noexcept {
+        const uint32_t shift = n & 31u;
+        return (shift == 0u) ? x : ((x >> shift) | (x << (32u - shift)));
+    }
 
     void Transform(const uint8_t block[64]) noexcept {
         static constexpr uint32_t kRound[64] = {
@@ -287,7 +390,14 @@ public:
           m_vfx(m_accounting, m_ids[2]),
           m_loc(m_accounting, m_ids[3]),
           m_input(m_accounting, m_ids[4]),
-          m_rhi(m_accounting, m_ids[5]) {}
+          m_rhi(m_accounting, m_ids[5]) {
+        SOAK_CHECK(m_root != kInvalidMemoryDomain);
+        for (size_t i = 0; i < kDomainCount; ++i) {
+            SOAK_CHECK(m_ids[i] != kInvalidMemoryDomain);
+            const SoakDomain d = static_cast<SoakDomain>(i);
+            SOAK_CHECK(Allocator(d).InstanceId() != 0u);
+        }
+    }
 
     SoakMemoryLedger(const SoakMemoryLedger&) = delete;
     SoakMemoryLedger& operator=(const SoakMemoryLedger&) = delete;
@@ -305,7 +415,7 @@ public:
             case SoakDomain::Rhi: return m_rhi;
             case SoakDomain::Count: break;
         }
-        return m_scene;
+        FailHard("SoakMemoryLedger::Allocator invalid SoakDomain", __LINE__);
     }
 
     [[nodiscard]] const DomainBoundAllocator& Allocator(SoakDomain d) const noexcept {
@@ -318,25 +428,61 @@ public:
             case SoakDomain::Rhi: return m_rhi;
             case SoakDomain::Count: break;
         }
-        return m_scene;
+        FailHard("SoakMemoryLedger::Allocator invalid SoakDomain", __LINE__);
     }
 
     [[nodiscard]] AllocatorContext Context(SoakDomain d) noexcept { return Allocator(d).Context(); }
 
     [[nodiscard]] MemoryDomainId DomainId(SoakDomain d) const noexcept {
-        return m_ids[static_cast<size_t>(d)];
+        const size_t idx = static_cast<size_t>(d);
+        if (idx >= kDomainCount) {
+            FailHard("SoakMemoryLedger::DomainId out of range", __LINE__);
+        }
+        return m_ids[idx];
     }
 
     [[nodiscard]] DomainSnapshot Capture() const noexcept {
         DomainSnapshot snap{};
+        uint64_t sumActiveBytes = 0u;
+        uint64_t sumRequestedBytes = 0u;
+        uint64_t sumReservedBytes = 0u;
+        uint64_t sumPendingBytes = 0u;
         for (size_t i = 0; i < kDomainCount; ++i) {
             const SoakDomain d = static_cast<SoakDomain>(i);
+            const DomainBoundAllocator& alloc = Allocator(d);
             const MemoryDomainStats st = m_accounting.Stats(m_ids[i]);
+            SOAK_CHECK(alloc.CrossDomainFreeCount() == 0u);
+            SOAK_CHECK(alloc.InvalidFreeCount() == 0u);
+            SOAK_CHECK(alloc.ActiveReservedBytes() == st.activeBytes);
+            SOAK_CHECK(alloc.ActiveRequestedBytes() == st.requestedBytes);
+            SOAK_CHECK(alloc.PendingFreeBytes() == st.pendingFreeBytes);
+            const uint64_t domainExpectedReserved =
+                CheckedAddU64OrFail(st.activeBytes, st.pendingFreeBytes, "domain reserved sum overflow", __LINE__);
+            SOAK_CHECK(st.reservedBytes == domainExpectedReserved);
+            SOAK_CHECK(st.allocationCount >= st.releaseCount);
+
             snap.activeBytes[i] = st.activeBytes;
-            snap.activeBlocks[i] = Allocator(d).ActiveBlocks();
-            snap.totalActiveBlocks += snap.activeBlocks[i];
+            snap.activeBlocks[i] = alloc.ActiveBlocks();
+            snap.totalActiveBlocks =
+                CheckedAddU64OrFail(snap.totalActiveBlocks, snap.activeBlocks[i], "totalActiveBlocks overflow", __LINE__);
+            sumActiveBytes = CheckedAddU64OrFail(sumActiveBytes, st.activeBytes, "sumActiveBytes overflow", __LINE__);
+            sumRequestedBytes =
+                CheckedAddU64OrFail(sumRequestedBytes, st.requestedBytes, "sumRequestedBytes overflow", __LINE__);
+            sumReservedBytes =
+                CheckedAddU64OrFail(sumReservedBytes, st.reservedBytes, "sumReservedBytes overflow", __LINE__);
+            sumPendingBytes =
+                CheckedAddU64OrFail(sumPendingBytes, st.pendingFreeBytes, "sumPendingBytes overflow", __LINE__);
         }
         const MemoryGlobalStats g = m_accounting.Global();
+        const MemoryDomainStats root = m_accounting.Stats(m_root);
+        SOAK_CHECK(sumActiveBytes == g.activeBytes && sumActiveBytes == root.activeBytes);
+        SOAK_CHECK(sumRequestedBytes == g.requestedBytes && sumRequestedBytes == root.requestedBytes);
+        SOAK_CHECK(sumReservedBytes == g.reservedBytes && sumReservedBytes == root.reservedBytes);
+        SOAK_CHECK(sumPendingBytes == g.pendingFreeBytes && sumPendingBytes == root.pendingFreeBytes);
+        const uint64_t globalExpectedReserved =
+            CheckedAddU64OrFail(g.activeBytes, g.pendingFreeBytes, "global reserved sum overflow", __LINE__);
+        SOAK_CHECK(g.reservedBytes == globalExpectedReserved);
+
         snap.globalActiveBytes = g.activeBytes;
         snap.globalReservedBytes = g.reservedBytes;
         snap.globalPendingBytes = g.pendingFreeBytes;
@@ -349,20 +495,36 @@ public:
             const SoakDomain d = static_cast<SoakDomain>(i);
             const DomainBoundAllocator& alloc = Allocator(d);
             SOAK_CHECK(alloc.IsClean());
-            SOAK_CHECK(alloc.CrossDomainFreeCount() == 0);
-            SOAK_CHECK(alloc.InvalidFreeCount() == 0);
+            SOAK_CHECK(alloc.ActiveBlocks() == 0u);
+            SOAK_CHECK(alloc.PendingFreeBlocks() == 0u);
+            SOAK_CHECK(alloc.ActiveRequestedBytes() == 0u);
+            SOAK_CHECK(alloc.ActiveReservedBytes() == 0u);
+            SOAK_CHECK(alloc.PendingFreeBytes() == 0u);
+            SOAK_CHECK(alloc.TotalAllocations() == alloc.TotalDeallocations());
+            SOAK_CHECK(alloc.CrossDomainFreeCount() == 0u);
+            SOAK_CHECK(alloc.InvalidFreeCount() == 0u);
+            SOAK_CHECK(alloc.Failures() == 0u);
             const MemoryDomainStats st = m_accounting.Stats(m_ids[i]);
-            SOAK_CHECK(st.activeBytes == 0);
-            SOAK_CHECK(st.reservedBytes == 0);
-            SOAK_CHECK(st.pendingFreeBytes == 0);
+            SOAK_CHECK(st.activeBytes == 0u);
+            SOAK_CHECK(st.requestedBytes == 0u);
+            SOAK_CHECK(st.reservedBytes == 0u);
+            SOAK_CHECK(st.pendingFreeBytes == 0u);
+            SOAK_CHECK(st.allocationCount == st.releaseCount);
+            SOAK_CHECK(st.failureCount == 0u);
         }
         const MemoryGlobalStats g = m_accounting.Global();
-        SOAK_CHECK(g.activeBytes == 0);
-        SOAK_CHECK(g.reservedBytes == 0);
-        SOAK_CHECK(g.pendingFreeBytes == 0);
+        SOAK_CHECK(g.activeBytes == 0u);
+        SOAK_CHECK(g.requestedBytes == 0u);
+        SOAK_CHECK(g.reservedBytes == 0u);
+        SOAK_CHECK(g.pendingFreeBytes == 0u);
+        SOAK_CHECK(g.failureCount == 0u);
         const MemoryDomainStats root = m_accounting.Stats(m_root);
-        SOAK_CHECK(root.activeBytes == 0);
-        SOAK_CHECK(root.reservedBytes == 0);
+        SOAK_CHECK(root.activeBytes == 0u);
+        SOAK_CHECK(root.requestedBytes == 0u);
+        SOAK_CHECK(root.reservedBytes == 0u);
+        SOAK_CHECK(root.pendingFreeBytes == 0u);
+        SOAK_CHECK(root.allocationCount == root.releaseCount);
+        SOAK_CHECK(root.failureCount == 0u);
     }
 
     void AssertPerRoundDomainsClean() const noexcept { AssertAllClean(); }
@@ -404,6 +566,8 @@ inline Span<const uint8_t> ByteSpan(const uint8_t (&arr)[N]) noexcept {
 }
 
 inline asset::Content MakeAssetContent(asset::AssetVersion version, Span<const uint8_t> bytes) noexcept {
+    SOAK_CHECK(bytes.Size() <= static_cast<size_t>(UINT32_MAX));
+    SOAK_CHECK(bytes.Size() == 0u || bytes.Data() != nullptr);
     return asset::Content{version, static_cast<uint32_t>(bytes.Size()), Fnv1a64(bytes.Data(), bytes.Size())};
 }
 
@@ -458,12 +622,18 @@ public:
     [[nodiscard]] Result<void> ExtractCPU(const vfx::ParticleBufferSoA& particles,
                                           const vfx::EffectInstanceState& inst,
                                           vfx::RenderExtractionContext& ctx) noexcept override {
-        (void)ctx;
-        ++m_extractCalls;
-        m_totalParticlesSeen += particles.aliveCount;
+        SOAK_CHECK(particles.aliveCount <= particles.capacity);
+        if (ctx.worldKey != 0u) {
+            SOAK_CHECK(inst.worldKey == ctx.worldKey);
+        }
+        m_extractCalls = CheckedAddU64OrFail(m_extractCalls, 1u, "SoakVfxCollector extractCalls overflow", __LINE__);
+        m_totalParticlesSeen = CheckedAddU64OrFail(m_totalParticlesSeen, static_cast<uint64_t>(particles.aliveCount),
+                                                   "SoakVfxCollector totalParticlesSeen overflow", __LINE__);
         m_digest = Mix64(m_digest ^ inst.instanceId ^ Mix64(particles.ComputeFingerprint(inst.simulationTick)));
         if (inst.ribbonTrail != nullptr) {
-            m_totalRibbonPointsSeen += inst.ribbonTrail->points.Size();
+            m_totalRibbonPointsSeen =
+                CheckedAddU64OrFail(m_totalRibbonPointsSeen, static_cast<uint64_t>(inst.ribbonTrail->points.Size()),
+                                    "SoakVfxCollector totalRibbonPointsSeen overflow", __LINE__);
             m_digest = Mix64(m_digest ^ inst.ribbonTrail->ComputeFingerprint(inst.simulationTick));
         }
         return Result<void>::Success();
@@ -490,21 +660,27 @@ public:
         (void)current;
         if (m_rejectNext) {
             m_rejectNext = false;
+            m_hasStaged = false;
             return Result<void>::Failure(Error{ErrorCode::InvalidState, "SoakLocaleConsumer", "injected_reject"});
         }
         m_stagedGeneration = candidate.generation;
+        m_hasStaged = true;
         return Result<void>::Success();
     }
 
     void CommitLocale(const i18n::LocaleSnapshot& candidate) noexcept override {
+        SOAK_CHECK(m_hasStaged && m_stagedGeneration == candidate.generation);
         m_appliedGeneration = candidate.generation;
         m_stagedGeneration = candidate.generation;
-        ++m_commitCount;
+        m_hasStaged = false;
+        m_commitCount = CheckedAddU64OrFail(m_commitCount, 1u, "SoakLocaleConsumer commitCount overflow", __LINE__);
     }
 
     void RollbackLocale(const i18n::LocaleSnapshot& previous) noexcept override {
         m_stagedGeneration = previous.generation;
-        ++m_rollbackCount;
+        m_hasStaged = false;
+        m_rollbackCount =
+            CheckedAddU64OrFail(m_rollbackCount, 1u, "SoakLocaleConsumer rollbackCount overflow", __LINE__);
     }
 
     [[nodiscard]] uint64_t AppliedGeneration() const noexcept override { return m_appliedGeneration; }
@@ -517,6 +693,7 @@ private:
     uint64_t m_stagedGeneration = 0;
     uint64_t m_commitCount = 0;
     uint64_t m_rollbackCount = 0;
+    bool m_hasStaged = false;
     bool m_rejectNext = false;
 };
 
