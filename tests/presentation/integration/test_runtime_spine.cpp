@@ -1,10 +1,15 @@
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 #include "../../../engine/foundation/memory/ownership.hpp"
 #include "../../../engine/runtime_2d/presentation/spine/runtime_spine.hpp"
+#include "backends/null/null_device.hpp"
+#include "presentation/assembly/runtime_presentation_bridge.hpp"
+#include "runtime_app.hpp"
 #include "runtime_spine_fixture.hpp"
+#include "script_world_api.hpp"
 #if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
 #include "../../../engine/runtime_2d/presentation/spine/runtime_spine_host.hpp"
 #include "ui_presentation_bridge.hpp"
@@ -1433,11 +1438,829 @@ bool CheckMovingPreview(AllocatorContext alloc) noexcept {
     return true;
 }
 #endif
+
+#if NOVA_SPINE_VENDOR_RUNTIME
+// Helper: builds a valid Spine 4.2.43 JSON skeleton firing exactly `eventCount` "tick" events in one step.
+bool BuildManyEventsSpn1(AllocatorContext alloc, uint32_t eventCount, Array<uint8_t>& outSpn1) noexcept {
+    static constexpr char kOnePageAtlas[] =
+        "\npage0.png\n"
+        "size: 256, 256\n"
+        "format: RGBA8888\n"
+        "filter: Linear, Linear\n"
+        "repeat: none\n"
+        "pma: true\n"
+        "body_tex\n"
+        "  bounds: 0, 0, 64, 64\n";
+
+    Array<char> json(alloc);
+    auto appendStr = [&](const char* s) noexcept -> bool {
+        const size_t n = std::strlen(s);
+        if (json.Size() + n > json.Capacity() && !json.Reserve((json.Size() + n) * 2u + 256u)) {
+            return false;
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            if (!json.TryPushBack(s[i])) return false;
+        }
+        return true;
+    };
+
+    if (!appendStr("{\"skeleton\":{\"spine\":\"4.2.43\"},"
+                   "\"bones\":[{\"name\":\"root\"}],"
+                   "\"slots\":[{\"name\":\"body\",\"bone\":\"root\",\"attachment\":\"body_att\"}],"
+                   "\"skins\":[{\"name\":\"default\",\"attachments\":{"
+                   "\"body\":{\"body_att\":{\"path\":\"body_tex\",\"width\":16,\"height\":16}}}}],"
+                   "\"events\":{\"tick\":{\"int\":0,\"string\":\"t\"}},"
+                   "\"animations\":{\"run\":{"
+                   "\"bones\":{\"root\":{\"translate\":[{\"time\":0},{\"time\":0.50}]}},"
+                   "\"events\":[")) {
+        return false;
+    }
+    char entry[96]{};
+    for (uint32_t i = 0u; i < eventCount; ++i) {
+        const float t = 0.001f * static_cast<float>(i + 1u);
+        const int n = std::snprintf(entry, sizeof(entry), "%s{\"time\":%.4f,\"name\":\"tick\",\"int\":%u}",
+                                    i == 0u ? "" : ",", static_cast<double>(t), i);
+        if (n <= 0 || !appendStr(entry)) return false;
+    }
+    if (!appendStr("]}}}")) return false;
+
+    spine::Spn1PageEntry page{};
+    page.textureGuid = 0x51u;
+    page.width = page.height = 256u;
+    page.srcEncoding = spine::Spn1ColorEncoding::Straight;
+    page.uploadEncoding = spine::Spn1ColorEncoding::Premultiplied;
+    page.filter = spine::Spn1FilterMode::Linear;
+    page.wrapU = page.wrapV = spine::Spn1WrapMode::Clamp;
+
+    spine::Spn1BuildSpec spec{};
+    spec.format = spine::Spn1Format::Json;
+    spec.exportMajor = 4u;
+    spec.exportMinor = 2u;
+    spec.exportPatch = 43u;
+    spec.scale = 1.0f;
+    spec.requiredCapabilities = 0u;
+    spec.skeletonBytes = {reinterpret_cast<const uint8_t*>(json.Data()), json.Size()};
+    spec.atlasBytes = {reinterpret_cast<const uint8_t*>(kOnePageAtlas), sizeof(kOnePageAtlas) - 1u};
+    spec.pages = {&page, 1u};
+    spec.capacity = {1u, 1u, 64u, 192u, 8u, 512u, 1024u, eventCount > 16u ? eventCount : 16u};
+
+    const auto encSize = spine::ComputeSpn1EncodedSize(spec);
+    if (encSize.IsErr()) return false;
+    outSpn1.Clear();
+    if (!outSpn1.Reserve(encSize.Value())) return false;
+    for (size_t i = 0u; i < encSize.Value(); ++i) {
+        if (!outSpn1.TryPushBack(0u)) return false;
+    }
+    const auto built = spine::EncodeSpn1Payload(spec, outSpn1.AsSpan());
+    return built.IsOk() && built.Value() == encSize.Value();
+}
+
+// CORE-37 D1/D2/D3 + Round 10 JSON nullptr crash & >64/>256 event overflow regression suite.
+bool CheckCore37SemanticsAndVendor42Hardening(AllocatorContext alloc) noexcept {
+    using namespace nova::spine_2d;
+
+    static constexpr char kRichAtlas[] =
+        "\npage0.png\n"
+        "size: 256, 256\n"
+        "format: RGBA8888\n"
+        "filter: Linear, Linear\n"
+        "repeat: none\n"
+        "pma: true\n"
+        "body_tex\n"
+        "  bounds: 0, 0, 64, 64\n"
+        "blade_tex\n"
+        "  bounds: 64, 0, 64, 64\n"
+        "\npage1.png\n"
+        "size: 256, 256\n"
+        "format: RGBA8888\n"
+        "filter: Linear, Linear\n"
+        "repeat: none\n"
+        "pma: true\n"
+        "armor_tex\n"
+        "  bounds: 0, 0, 64, 64\n";
+
+    static constexpr char kRichJson[] = R"json({
+        "skeleton":{"spine":"4.2.43"},
+        "bones":[
+            {"name":"root"},
+            {"name":"hand","parent":"root","x":20,"y":10,"rotation":90}
+        ],
+        "slots":[
+            {"name":"body","bone":"root","attachment":"body_att"},
+            {"name":"armor","bone":"root","attachment":"armor_att"},
+            {"name":"weapon","bone":"hand","attachment":"weapon_att"}
+        ],
+        "skins":[
+            {"name":"default","attachments":{}},
+            {"name":"base","attachments":{}},
+            {"name":"armor.red","attachments":{}},
+            {"name":"weapon.iron","attachments":{}},
+            {"name":"base_body","attachments":{
+                "body":{"body_att":{"path":"body_tex","width":20,"height":20}}}},
+            {"name":"armor_gold","attachments":{
+                "armor":{"armor_att":{"path":"armor_tex","width":24,"height":24}}}},
+            {"name":"weapon_blade","attachments":{
+                "weapon":{"weapon_att":{"path":"blade_tex","width":32,"height":8}}}}
+        ],
+        "events":{
+            "footstep":{"int":0,"float":0.0,"string":""}
+        },
+        "animations":{
+            "attack":{"bones":{"root":{"translate":[{"time":0,"x":0,"y":0},{"time":0.4,"x":0,"y":0}]}}},
+            "idle":{"bones":{"root":{"translate":[{"time":0,"x":0,"y":0},{"time":1.0,"x":0,"y":0}]}}},
+            "run":{
+                "bones":{"root":{"translate":[{"time":0,"x":40,"y":0},{"time":0.5,"x":40,"y":0}]}},
+                "events":[
+                    {"time":0.10,"name":"footstep","int":1,"string":"step_a"}
+                ]
+            },
+            "sequence_cycle":{
+                "bones":{"root":{"translate":[{"time":0,"x":0,"y":0},{"time":0.4,"x":0,"y":0}]}}
+            },
+            "double_step":{
+                "bones":{"root":{"translate":[{"time":0,"x":0,"y":0},{"time":0.3,"x":0,"y":0}]}},
+                "events":[
+                    {"time":0.05,"name":"footstep","int":101,"string":"left_boot"},
+                    {"time":0.15,"name":"footstep","int":102,"string":"right_boot"}
+                ]
+            },
+            "track1_step":{
+                "bones":{"hand":{"translate":[{"time":0,"x":0,"y":0},{"time":0.3,"x":0,"y":0}]}},
+                "events":[
+                    {"time":0.10,"name":"footstep","int":201,"string":"track1_boot"}
+                ]
+            }
+        }
+    })json";
+
+    // --- 1. Round 10 JSON nullptr crash hardening (valid atlas + malformed/incomplete JSON) ---
+    {
+        spine::SpinePrivateBridge vendor;
+        VERIFY(vendor.Initialize(alloc).IsOk());
+        static constexpr char kOnePageAtlas[] =
+            "\npage0.png\n"
+            "size: 256, 256\n"
+            "format: RGBA8888\n"
+            "filter: Linear, Linear\n"
+            "repeat: none\n"
+            "pma: true\n"
+            "body_tex\n"
+            "  bounds: 0, 0, 64, 64\n";
+        spine::Spn1PageEntry p{};
+        p.textureGuid = 0x61u;
+        p.width = p.height = 256u;
+        p.srcEncoding = spine::Spn1ColorEncoding::Straight;
+        p.uploadEncoding = spine::Spn1ColorEncoding::Premultiplied;
+        p.filter = spine::Spn1FilterMode::Linear;
+        p.wrapU = p.wrapV = spine::Spn1WrapMode::Clamp;
+        const spine::Spn1DeclaredDependency dep = {0x61u, 1u};
+
+        struct BadJsonCase {
+            const char* json;
+            size_t len;
+            ErrorCode expected;
+        };
+        static constexpr char kNullByteJson[] = "{\"skeleton\":{\"spine\":\"4.2.43\"},\0\"bones\":[{\"name\":\"root\"}]}";
+        static constexpr char kBadSyntax[] = "{not valid json";
+        static constexpr char kEmptyObj[] = "{}";
+        static constexpr char kMissingBones[] = "{\"skeleton\":{\"spine\":\"4.2.43\"}}";
+        static constexpr char kMissingBoneName[] = "{\"skeleton\":{\"spine\":\"4.2.43\"},\"bones\":[{}]}";
+        static constexpr char kWrongVersion[] = "{\"skeleton\":{\"spine\":\"4.1.24\"},\"bones\":[{\"name\":\"root\"}]}";
+        static constexpr char kBadBlend[] =
+            "{\"skeleton\":{\"spine\":\"4.2.43\"},\"bones\":[{\"name\":\"root\"}],"
+            "\"slots\":[{\"name\":\"s\",\"bone\":\"root\",\"blend\":123}]}";
+        const BadJsonCase cases[] = {
+            {kBadSyntax, sizeof(kBadSyntax) - 1u, ErrorCode::InvalidEncoding},
+            {kEmptyObj, sizeof(kEmptyObj) - 1u, ErrorCode::InvalidEncoding},
+            {kMissingBones, sizeof(kMissingBones) - 1u, ErrorCode::InvalidEncoding},
+            {kMissingBoneName, sizeof(kMissingBoneName) - 1u, ErrorCode::InvalidEncoding},
+            {kWrongVersion, sizeof(kWrongVersion) - 1u, ErrorCode::VersionMismatch},
+            {kNullByteJson, sizeof(kNullByteJson) - 1u, ErrorCode::InvalidEncoding},
+            {kBadBlend, sizeof(kBadBlend) - 1u, ErrorCode::InvalidEncoding},
+        };
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            spine::Spn1BuildSpec s{};
+            s.format = spine::Spn1Format::Json;
+            s.exportMajor = 4u;
+            s.exportMinor = 2u;
+            s.exportPatch = 43u;
+            s.scale = 1.0f;
+            s.skeletonBytes = {reinterpret_cast<const uint8_t*>(cases[i].json), cases[i].len};
+            s.atlasBytes = {reinterpret_cast<const uint8_t*>(kOnePageAtlas), sizeof(kOnePageAtlas) - 1u};
+            s.pages = {&p, 1u};
+            s.capacity = {1u, 1u, 64u, 192u, 8u, 512u, 1024u, 16u};
+            Array<uint8_t> buf(alloc);
+            const auto sz = spine::ComputeSpn1EncodedSize(s);
+            VERIFY(sz.IsOk() && buf.Reserve(sz.Value()));
+            for (size_t k = 0u; k < sz.Value(); ++k) VERIFY(buf.TryPushBack(0u));
+            const auto enc = spine::EncodeSpn1Payload(s, buf.AsSpan());
+            VERIFY(enc.IsOk());
+            const auto res = vendor.LoadAssetFromSpn1(0x70u + i, 1u, buf.AsSpan(), {&dep, 1u});
+            VERIFY(res.IsErr() && res.Code() == cases[i].expected);
+        }
+        vendor.Shutdown();
+    }
+
+    // --- 2. CORE-37 P1 (D1/D2), P2 (multi-view once), P3 (same name distinct sourceOrder) ---
+    {
+        spine::Spn1PageEntry pages[2]{};
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            pages[i].textureGuid = 0x51u + i;
+            pages[i].width = pages[i].height = 256u;
+            pages[i].srcEncoding = spine::Spn1ColorEncoding::Straight;
+            pages[i].uploadEncoding = spine::Spn1ColorEncoding::Premultiplied;
+            pages[i].filter = spine::Spn1FilterMode::Linear;
+            pages[i].wrapU = pages[i].wrapV = spine::Spn1WrapMode::Clamp;
+        }
+        spine::Spn1BuildSpec spec{};
+        spec.format = spine::Spn1Format::Json;
+        spec.exportMajor = 4u;
+        spec.exportMinor = 2u;
+        spec.exportPatch = 43u;
+        spec.scale = 1.0f;
+        spec.skeletonBytes = {reinterpret_cast<const uint8_t*>(kRichJson), sizeof(kRichJson) - 1u};
+        spec.atlasBytes = {reinterpret_cast<const uint8_t*>(kRichAtlas), sizeof(kRichAtlas) - 1u};
+        spec.pages = {pages, 2u};
+        spec.capacity = {2u, 3u, 64u, 192u, 8u, 512u, 1024u, 16u};
+        Array<uint8_t> spn1(alloc);
+        const auto sz = spine::ComputeSpn1EncodedSize(spec);
+        VERIFY(sz.IsOk() && spn1.Reserve(sz.Value()));
+        for (size_t k = 0u; k < sz.Value(); ++k) VERIFY(spn1.TryPushBack(0u));
+        VERIFY(spine::EncodeSpn1Payload(spec, spn1.AsSpan()).IsOk());
+
+        spine::SpinePrivateBridge vendor;
+        spine::SpineBridgeConfig vCfg{};
+        vCfg.maxWorkingDomains = 2u;
+        vCfg.isolationPolicy = spine::SpineSequenceIsolationPolicy::IsolatedWorkingCopies;
+        VERIFY(vendor.Initialize(alloc, vCfg).IsOk());
+        P03SpinePrivateAdapter adapter(&vendor);
+        SpineBridge2D bridge;
+        VERIFY(bridge.Initialize(alloc, &adapter).IsOk());
+
+        const spine::Spn1DeclaredDependency deps[] = {{0x51u, 1u}, {0x52u, 1u}};
+        const rhi::TextureHandle textures[] = {rhi::MakeHandle<rhi::TextureTag>(1u, 1u, 1u),
+                                               rhi::MakeHandle<rhi::TextureTag>(1u, 2u, 1u)};
+        SpineAssetLoadRequest load{};
+        load.assetGuid = 0x53u;
+        load.spn1Bytes = spn1.AsSpan();
+        load.declaredDependencies = {deps, 2u};
+        load.pageTextures = {textures, 2u};
+        VERIFY(bridge.LoadAsset(load).IsOk());
+
+        SpineInstanceCreateDesc desc{};
+        desc.worldKey = 1u;
+        desc.assetGuid = load.assetGuid;
+        desc.creationOrder = 1u;
+        const auto heroRes = bridge.CreateInstance(desc);
+        VERIFY(heroRes.IsOk());
+        const SpineInstanceHandle hero = heroRes.Value();
+
+        // Setup initial 1-layer skin + idle animation + mix rule idle -> run (0.25s).
+        SpineCompositeSkinSpec baseOnly{};
+        VERIFY(baseOnly.AddLayer(StringView("base_body")).IsOk());
+        VERIFY(bridge.ApplyCompositeSkin(hero, baseOnly).IsOk());
+        VERIFY(bridge.SetMixDuration(hero, StringView("idle"), StringView("run"), 0.25f).IsOk());
+        VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("idle"), true).IsOk());
+        VERIFY(bridge.AdvanceInstance(hero, 1u, 0.05f).IsOk());
+        VERIFY(bridge.TryGetPublishedSnapshot(hero)->skinVersion == 1u);
+        VERIFY(bridge.TryGetPublishedSnapshot(hero)->segments.Size() == 1u);
+
+        // P1b (D1): Prepare & execute async job BEFORE mix + 3-layer composite skin swap;
+        // verify sync Advance succeeds, then late stale async commit is DROPPED without overwriting!
+        const auto jobOld = bridge.PrepareAsyncEvalJob(hero, 2u, 0.05f);
+        VERIFY(jobOld.IsOk());
+        SpineAsyncEvalResult resOld(alloc);
+        VERIFY(bridge.ExecuteAsyncEvalJob(jobOld.Value(), resOld).IsOk());
+        VERIFY(vendor.WorkingDomainStats().activeDomainLeases == 0u);
+
+        VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("run"), true).IsOk());
+        VERIFY(fabsf(bridge.QueryLastAppliedMixDuration(hero, 0u).Value() - 0.25f) < 1e-5f);
+        SpineCompositeSkinSpec fullEquip{};
+        VERIFY(fullEquip.AddLayer(StringView("base_body")).IsOk());
+        VERIFY(fullEquip.AddLayer(StringView("armor_gold")).IsOk());
+        VERIFY(fullEquip.AddLayer(StringView("weapon_blade")).IsOk());
+        VERIFY(bridge.ApplyCompositeSkin(hero, fullEquip).IsOk());
+        VERIFY(bridge.QuerySkinVersion(hero).Value() == 2u);
+
+        // Sync advance MUST succeed immediately (not deadlocked with InvalidState) and publish 3-layer mixed pose!
+        VERIFY(bridge.AdvanceInstance(hero, 2u, 0.125f).IsOk());
+        const auto* snapNew = bridge.TryGetPublishedSnapshot(hero);
+        VERIFY(snapNew != nullptr && snapNew->skinVersion == 2u && snapNew->segments.Size() == 3u &&
+               snapNew->advanceSeq == 2u);
+        const uint64_t poseNew = snapNew->poseVersion;
+        SpineBoneSocketTransform rootMid{};
+        VERIFY(bridge.QueryBoneSocketTransform(hero, StringView("root"), rootMid).IsOk());
+        VERIFY(rootMid.x > 15.0f && rootMid.x < 25.0f);
+
+        // Deliver late resOld -> MUST drop cleanly (Ok(false)), bump staleAsyncResultsDropped, keep snapNew!
+        const uint32_t droppedBefore = bridge.QueryDiagnostics().staleAsyncResultsDropped;
+        const auto lateCommit = bridge.CommitAsyncEvalResult(std::move(resOld));
+        VERIFY(lateCommit.IsOk() && lateCommit.Value() == false);
+        VERIFY(bridge.QueryDiagnostics().staleAsyncResultsDropped == droppedBefore + 1u);
+        VERIFY(bridge.QueryDiagnostics().workingDomainActiveCount == 0u);
+        const auto* snapAfterLate = bridge.TryGetPublishedSnapshot(hero);
+        VERIFY(snapAfterLate != nullptr && snapAfterLate->poseVersion == poseNew &&
+               snapAfterLate->skinVersion == 2u && snapAfterLate->segments.Size() == 3u);
+
+        // P1b-2 (D1 without intervening sync Advance): Prepare + Execute, swap skin, commit old -> still dropped!
+        const auto jobOld2 = bridge.PrepareAsyncEvalJob(hero, 3u, 0.05f);
+        VERIFY(jobOld2.IsOk());
+        SpineAsyncEvalResult resOld2(alloc);
+        VERIFY(bridge.ExecuteAsyncEvalJob(jobOld2.Value(), resOld2).IsOk());
+        VERIFY(bridge.ApplyCompositeSkin(hero, baseOnly).IsOk());
+        const auto lateCommit2 = bridge.CommitAsyncEvalResult(std::move(resOld2));
+        VERIFY(lateCommit2.IsOk() && lateCommit2.Value() == false);
+        VERIFY(bridge.QueryDiagnostics().staleAsyncResultsDropped == droppedBefore + 2u);
+        VERIFY(bridge.TryGetPublishedSnapshot(hero)->poseVersion == poseNew);
+
+        // P1c (D2): Advance to advanceSeq=10, then reject non-monotonic lower advanceSeq=5 in sync & async!
+        VERIFY(bridge.AdvanceInstance(hero, 10u, 0.05f).IsOk());
+        const uint64_t poseAt10 = bridge.TryGetPublishedSnapshot(hero)->poseVersion;
+        VERIFY(bridge.AdvanceInstance(hero, 5u, 0.05f).Code() == ErrorCode::StaleLease);
+        VERIFY(bridge.PrepareAsyncEvalJob(hero, 5u, 0.05f).Code() == ErrorCode::StaleLease);
+        VERIFY(vendor.WorkingDomainStats().activeDomainLeases == 0u);
+        // Also verify CommitAsyncEvalResult rejects a downgraded advanceSeq directly.
+        const auto jobAt11 = bridge.PrepareAsyncEvalJob(hero, 11u, 0.05f);
+        VERIFY(jobAt11.IsOk());
+        SpineAsyncEvalResult resDowngraded(alloc);
+        VERIFY(bridge.ExecuteAsyncEvalJob(jobAt11.Value(), resDowngraded).IsOk());
+        resDowngraded.advanceSeq = 5u;
+        const auto commitDowngraded = bridge.CommitAsyncEvalResult(std::move(resDowngraded));
+        VERIFY(commitDowngraded.IsOk() && commitDowngraded.Value() == false);
+        VERIFY(bridge.TryGetPublishedSnapshot(hero)->advanceSeq == 10u &&
+               bridge.TryGetPublishedSnapshot(hero)->poseVersion == poseAt10);
+
+        // P2: Multi-view same event delivers ONCE across 3 viewports.
+        VERIFY(bridge.FullReset(hero).IsOk());
+        VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("run"), true, 0.0f).IsOk());
+        VERIFY(bridge.AdvanceInstance(hero, 20u, 0.15f).IsOk());
+        const uint64_t evalsAt20 = bridge.QueryDiagnostics().totalPoseEvaluations;
+        SpineViewportDrawList v1(alloc), v2(alloc), v3(alloc);
+        SpineViewportExtractParams vp{};
+        vp.viewportId = 1u;
+        VERIFY(bridge.ExtractForViewport(hero, vp, v1).IsOk());
+        vp.viewportId = 2u;
+        VERIFY(bridge.ExtractForViewport(hero, vp, v2).IsOk());
+        vp.viewportId = 3u;
+        vp.hostToTarget = Transform2D(-1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        VERIFY(bridge.ExtractForViewport(hero, vp, v3).IsOk());
+        VERIFY(bridge.QueryDiagnostics().totalPoseEvaluations == evalsAt20 && v3.windingFlipped);
+        FixedArray<SpineAnimationEvent, 8u> drained{};
+        VERIFY(bridge.DrainAnimationEvents(hero, drained.AsSpan()) == 1u);
+        VERIFY(bridge.DrainAnimationEvents(hero, drained.AsSpan()) == 0u);
+
+        // P3: Same event name "footstep" with distinct sourceOrder / loopIndex / trackIndex delivers separately.
+        VERIFY(bridge.FullReset(hero).IsOk());
+        VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("double_step"), true, 0.0f).IsOk());
+        VERIFY(bridge.AdvanceInstance(hero, 21u, 0.20f).IsOk());
+        const auto* qSameStep = bridge.AnimationEventQueue(hero);
+        VERIFY(qSameStep != nullptr && qSameStep->Count() == 2u);
+        VERIFY((*qSameStep)[0u].name.Equals(StringView("footstep")) && (*qSameStep)[0u].intValue == 101 &&
+               (*qSameStep)[1u].name.Equals(StringView("footstep")) && (*qSameStep)[1u].intValue == 102 &&
+               (*qSameStep)[0u].sourceOrder < (*qSameStep)[1u].sourceOrder);
+
+        // Multi-loop crossing (2 loops -> 4 footsteps with distinct loopIndex & sourceOrder).
+        VERIFY(bridge.FullReset(hero).IsOk());
+        VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("double_step"), true, 0.0f).IsOk());
+        VERIFY(bridge.AdvanceInstance(hero, 22u, 0.65f).IsOk());
+        const auto* qMultiLoop = bridge.AnimationEventQueue(hero);
+        VERIFY(qMultiLoop != nullptr && qMultiLoop->Count() == 4u);
+        VERIFY((*qMultiLoop)[0u].loopIndex == 0u && (*qMultiLoop)[1u].loopIndex == 0u &&
+               (*qMultiLoop)[2u].loopIndex == 1u && (*qMultiLoop)[3u].loopIndex == 1u);
+        VERIFY((*qMultiLoop)[0u].sourceOrder < (*qMultiLoop)[1u].sourceOrder &&
+               (*qMultiLoop)[1u].sourceOrder < (*qMultiLoop)[2u].sourceOrder &&
+               (*qMultiLoop)[2u].sourceOrder < (*qMultiLoop)[3u].sourceOrder);
+
+        // Dual-track concurrent footsteps (track 0 + track 1 -> 3 events, strict order).
+        VERIFY(bridge.FullReset(hero).IsOk());
+        VERIFY(bridge.SetAnimationByName(hero, 0u, StringView("double_step"), false, 0.0f).IsOk());
+        VERIFY(bridge.SetAnimationByName(hero, 1u, StringView("track1_step"), false, 0.0f).IsOk());
+        VERIFY(bridge.AdvanceInstance(hero, 23u, 0.20f).IsOk());
+        const auto* qDualTrack = bridge.AnimationEventQueue(hero);
+        VERIFY(qDualTrack != nullptr && qDualTrack->Count() == 3u);
+        uint32_t t0Count = 0u, t1Count = 0u;
+        for (uint32_t i = 0u; i < qDualTrack->Count(); ++i) {
+            VERIFY((*qDualTrack)[i].name.Equals(StringView("footstep")));
+            if ((*qDualTrack)[i].trackIndex == 0u) ++t0Count;
+            if ((*qDualTrack)[i].trackIndex == 1u) ++t1Count;
+            if (i > 0u) VERIFY((*qDualTrack)[i - 1u].sourceOrder < (*qDualTrack)[i].sourceOrder);
+        }
+        VERIFY(t0Count == 2u && t1Count == 1u);
+
+        VERIFY(bridge.DestroyInstance(hero).IsOk());
+        VERIFY(bridge.UnloadAsset(load.assetGuid).IsOk());
+        bridge.Shutdown();
+        vendor.Shutdown();
+    }
+
+    // --- 3. CORE-37 P4 (D3 + Round 10 >64 and >256 event overflow tracking & recovery) ---
+    {
+        Array<uint8_t> spn64(alloc), spn66(alloc), spn260(alloc);
+        VERIFY(BuildManyEventsSpn1(alloc, 64u, spn64));
+        VERIFY(BuildManyEventsSpn1(alloc, 66u, spn66));
+        VERIFY(BuildManyEventsSpn1(alloc, 260u, spn260));
+
+        const spine::Spn1DeclaredDependency dep = {0x51u, 1u};
+        const rhi::TextureHandle tex = rhi::MakeHandle<rhi::TextureTag>(1u, 1u, 1u);
+
+        // 3a. Exact 64 events & 66 events under maxEventBufferPerEval=128 (0 silent drops; queue tracks dropped==2).
+        {
+            spine::SpinePrivateBridge vendor;
+            VERIFY(vendor.Initialize(alloc).IsOk());
+            P03SpinePrivateAdapter adapter(&vendor);
+            SpineBridge2D bridge;
+            SpineBridge2DConfig cfg{};
+            cfg.maxEventBufferPerEval = 128u;
+            VERIFY(bridge.Initialize(alloc, &adapter, cfg).IsOk());
+
+            SpineAssetLoadRequest req{};
+            req.assetGuid = 0x81u;
+            req.spn1Bytes = spn64.AsSpan();
+            req.declaredDependencies = {&dep, 1u};
+            req.pageTextures = {&tex, 1u};
+            VERIFY(bridge.LoadAsset(req).IsOk());
+            req.assetGuid = 0x82u;
+            req.spn1Bytes = spn66.AsSpan();
+            VERIFY(bridge.LoadAsset(req).IsOk());
+
+            SpineInstanceCreateDesc desc{};
+            desc.worldKey = 1u;
+            desc.assetGuid = 0x81u;
+            const auto h64 = bridge.CreateInstance(desc).Value();
+            VERIFY(bridge.SetAnimation(h64, 0u, 3u, false, 0.0f).IsOk());
+            // Clear Start event from SetAnimation so pending counts only step events.
+            VERIFY(bridge.DispatchPendingEvents(h64, nullptr, nullptr).IsOk());
+            VERIFY(bridge.AdvanceInstance(h64, 1u, 0.08f, 64u).IsOk());
+            VERIFY(bridge.AnimationEventQueue(h64)->Count() == 64u &&
+                   bridge.AnimationEventQueue(h64)->DroppedCount() == 0u);
+            VERIFY(bridge.PendingEvents(h64).Size() == 64u);
+
+            // Short by 1 (63) fails cleanly with BufferTooSmall, preserves pose & releases domain, FullReset recovers.
+            const uint64_t poseBeforeShort = bridge.TryGetPublishedSnapshot(h64)->poseVersion;
+            VERIFY(bridge.FullReset(h64).IsOk());
+            VERIFY(bridge.SetAnimation(h64, 0u, 3u, false, 0.0f).IsOk());
+            VERIFY(bridge.DispatchPendingEvents(h64, nullptr, nullptr).IsOk());
+            const auto shortRes = bridge.AdvanceInstance(h64, 2u, 0.08f, 63u);
+            VERIFY(shortRes.IsErr() && shortRes.Code() == ErrorCode::BufferTooSmall && shortRes.GetError().position == 64u);
+            VERIFY(bridge.TryGetPublishedSnapshot(h64)->poseVersion == poseBeforeShort);
+            VERIFY(vendor.WorkingDomainStats().activeDomainLeases == 0u);
+            VERIFY(bridge.FullReset(h64).IsOk());
+            VERIFY(bridge.SetAnimation(h64, 0u, 3u, false, 0.0f).IsOk());
+            VERIFY(bridge.DispatchPendingEvents(h64, nullptr, nullptr).IsOk());
+            VERIFY(bridge.AdvanceInstance(h64, 3u, 0.08f, 64u).IsOk());
+            VERIFY(bridge.AnimationEventQueue(h64)->Count() == 64u &&
+                   bridge.AnimationEventQueue(h64)->DroppedCount() == 0u);
+
+            // 66 events with maxEventBufferPerEval=128: pending gets ALL 66 (last int=65), queue gets 64 + DroppedCount()==2!
+            desc.assetGuid = 0x82u;
+            const auto h66 = bridge.CreateInstance(desc).Value();
+            VERIFY(bridge.SetAnimation(h66, 0u, 3u, false, 0.0f).IsOk());
+            VERIFY(bridge.DispatchPendingEvents(h66, nullptr, nullptr).IsOk());
+            VERIFY(bridge.AdvanceInstance(h66, 1u, 0.08f).IsOk());
+            const auto pending66 = bridge.PendingEvents(h66);
+            VERIFY(pending66.Size() == 66u && pending66[65u].intValue == 65);
+            const auto* q66 = bridge.AnimationEventQueue(h66);
+            VERIFY(q66 != nullptr && q66->Count() == 64u && q66->DroppedCount() == 2u);
+
+            // 66 events with cap=64: fails closed with BufferTooSmall(position=66), ZERO silent drop!
+            VERIFY(bridge.FullReset(h66).IsOk());
+            VERIFY(bridge.SetAnimation(h66, 0u, 3u, false, 0.0f).IsOk());
+            VERIFY(bridge.DispatchPendingEvents(h66, nullptr, nullptr).IsOk());
+            const auto over64 = bridge.AdvanceInstance(h66, 2u, 0.08f, 64u);
+            VERIFY(over64.IsErr() && over64.Code() == ErrorCode::BufferTooSmall && over64.GetError().position == 66u);
+            VERIFY(vendor.WorkingDomainStats().activeDomainLeases == 0u);
+
+            VERIFY(bridge.DestroyInstance(h64).IsOk());
+            VERIFY(bridge.DestroyInstance(h66).IsOk());
+            VERIFY(bridge.UnloadAsset(0x81u).IsOk());
+            VERIFY(bridge.UnloadAsset(0x82u).IsOk());
+            bridge.Shutdown();
+            vendor.Shutdown();
+        }
+
+        // 3b. >256 events (260) exceeding vendor staging capacity: MUST fail with BufferTooSmall(position=260), ZERO silent drop!
+        {
+            spine::SpinePrivateBridge vendor;
+            spine::SpineBridgeConfig vCfg{};
+            vCfg.spn1Limits.maxEventsPerLoop = 512u;
+            VERIFY(vendor.Initialize(alloc, vCfg).IsOk());
+            P03SpinePrivateAdapter adapter(&vendor);
+            SpineBridge2D bridge;
+            SpineBridge2DConfig cfg{};
+            cfg.maxEventBufferPerEval = 512u;
+            cfg.spn1Limits.maxEventsPerLoop = 512u;
+            VERIFY(bridge.Initialize(alloc, &adapter, cfg).IsOk());
+
+            SpineAssetLoadRequest req{};
+            req.assetGuid = 0x83u;
+            req.spn1Bytes = spn260.AsSpan();
+            req.declaredDependencies = {&dep, 1u};
+            req.pageTextures = {&tex, 1u};
+            VERIFY(bridge.LoadAsset(req).IsOk());
+
+            SpineInstanceCreateDesc desc{};
+            desc.worldKey = 1u;
+            desc.assetGuid = 0x83u;
+            const auto h260 = bridge.CreateInstance(desc).Value();
+            VERIFY(bridge.SetAnimation(h260, 0u, 3u, false, 0.0f).IsOk());
+            VERIFY(bridge.DispatchPendingEvents(h260, nullptr, nullptr).IsOk());
+            const auto over256 = bridge.AdvanceInstance(h260, 1u, 0.30f);
+            VERIFY(over256.IsErr() && over256.Code() == ErrorCode::BufferTooSmall &&
+                   over256.GetError().position == 260u);
+            VERIFY(vendor.WorkingDomainStats().activeDomainLeases == 0u);
+
+            VERIFY(bridge.DestroyInstance(h260).IsOk());
+            VERIFY(bridge.UnloadAsset(0x83u).IsOk());
+            bridge.Shutdown();
+            vendor.Shutdown();
+        }
+    }
+
+    std::puts("PASS CORE-37 D1/D2/D3 + Round 10 JSON nullptr & >64/>256 event overflow tracking");
+    return true;
+}
+
+// CORE-08 formal Runtime2DApp Spine entrypoints & preflight key rejection test.
+bool CheckCore08RuntimeSpineFormalEntrypoints(AllocatorContext alloc) noexcept {
+    using namespace nova::runtime2d;
+    using namespace nova::runtime2d::presentation;
+    namespace pc = nova::presentation::contract;
+
+    struct FormalHost final : IScriptHost2D {
+        enum class Mode : uint8_t { Idle, BadOobSkin, BadMisplacedSkin, SpawnAndComposite };
+        Mode mode = Mode::Idle;
+        EntityUUID heroUuid{0xC08u, 1u};
+        FixedArray<pc::CommandReceipt, 8u> receipts{};
+        uint32_t receiptCount = 0u;
+
+        Result<void> LoadSource(StringView, StringView) noexcept override { return {}; }
+        Result<void> TryReload(StringView, StringView) noexcept override { return {}; }
+        Result<void> Step(const ScriptTickInput&, ScriptTickOutput&) noexcept override { return {}; }
+        Result<void> ExportState(Span<ScriptFieldKV>, uint32_t& n) const noexcept override {
+            n = 0u;
+            return {};
+        }
+        Result<void> ImportState(Span<const ScriptFieldKV>) noexcept override { return {}; }
+        Result<void> Reset() noexcept override { return {}; }
+        uint32_t CurrentVersion() const noexcept override { return 1u; }
+        uint32_t BindingFailureCount() const noexcept override { return 0u; }
+        uint64_t BoundTypeGuid() const noexcept override { return UINT64_C(0x434F524530385350); }
+        bool SupportsWorldContext() const noexcept override { return true; }
+        Result<void> ResetWorld(IScriptWorldContext&) noexcept override { return {}; }
+        Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+            receiptCount = 0u;
+            while (world.ActivePresentationReceiptCount() > 0u && receiptCount < 8u) {
+                IScriptWorldContext::PresentationReceiptSummary sum{};
+                if (!world.ReadActivePresentationReceiptAt(0u, sum)) break;
+                const auto q = world.QueryPresentationReceipt(sum.requestId);
+                if (q.IsErr()) break;
+                receipts[receiptCount++] = q.Value();
+                (void)world.AcknowledgePresentationReceipt(sum.requestId);
+            }
+            if (mode == Mode::Idle) return Result<void>::Success();
+
+            ScriptPresentationCmd spawn{};
+            spawn.opcode = ScriptUnifiedOpCode::PresPrefabInstantiate;
+            spawn.assetGuid = 0x23u;
+            spawn.uuidHigh = heroUuid.high;
+            spawn.uuidLow = heroUuid.low;
+            spawn.f0 = 100.0f;
+            spawn.f1 = 50.0f;
+            spawn.f2 = 1.0f;
+            spawn.f3 = 1.0f;
+            const auto ref = world.StagePresentationCommand(spawn);
+            if (ref.IsErr()) return ref.GetError();
+
+            if (mode == Mode::BadOobSkin) {
+                ScriptPresentationCmd skin{};
+                skin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+                skin.targetLocalRef = ref.Value();
+                skin.keyB = UINT64_C(0x100000001); // > UINT32_MAX, must fail preflight!
+                const auto r = world.StagePresentationCommand(skin);
+                return r.IsOk() ? Result<void>::Success() : Result<void>::Failure(r.GetError());
+            }
+            if (mode == Mode::BadMisplacedSkin) {
+                ScriptPresentationCmd skin{};
+                skin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+                skin.targetLocalRef = ref.Value();
+                skin.keyA = 1u;
+                skin.keyB = 0u; // misplaced keyA when flags==0, must fail preflight!
+                const auto r = world.StagePresentationCommand(skin);
+                return r.IsOk() ? Result<void>::Success() : Result<void>::Failure(r.GetError());
+            }
+            if (mode == Mode::SpawnAndComposite) {
+                ScriptPresentationCmd play{};
+                play.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+                play.targetLocalRef = ref.Value();
+                play.keyB = 2u; // idle
+                play.flags = 1u; // loop
+                auto r = world.StagePresentationCommand(play);
+                if (r.IsErr()) return r.GetError();
+
+                // 2-layer composite skin packed into keyB (base=1 | armor.red=2 << 32) with flags=2!
+                ScriptPresentationCmd skin{};
+                skin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+                skin.targetLocalRef = ref.Value();
+                skin.flags = 2u;
+                skin.keyB = UINT64_C(1) | (UINT64_C(2) << 32u);
+                r = world.StagePresentationCommand(skin);
+                if (r.IsErr()) return r.GetError();
+
+                // Bad last layer (base=1 | missing=999 << 32) -> rejected atomically, keeping 2-layer skin!
+                ScriptPresentationCmd badSkin{};
+                badSkin.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+                badSkin.targetLocalRef = ref.Value();
+                badSkin.flags = 2u;
+                badSkin.keyB = UINT64_C(1) | (UINT64_C(999) << 32u);
+                r = world.StagePresentationCommand(badSkin);
+                if (r.IsErr()) return r.GetError();
+            }
+            mode = Mode::Idle;
+            return Result<void>::Success();
+        }
+    };
+
+    rhi::DeviceDesc devDesc{};
+    devDesc.backend = rhi::BackendType::Null;
+    devDesc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(alloc, devDesc);
+    VERIFY(devRes.IsOk());
+    rhi::IDevice* device = devRes.Value().Get();
+
+    FormalHost host{};
+    Runtime2DApp app{};
+    ProjectConfig cfg{};
+    cfg.allocator = alloc;
+    cfg.device = device;
+    cfg.scriptHost = &host;
+    cfg.gameId = StringView("core08_formal");
+    cfg.initialSceneName = StringView("stage_01");
+    cfg.initialLocale = StringView("en-US");
+    cfg.width = 640u;
+    cfg.height = 384u;
+    cfg.enableUi = false;
+    cfg.headless = false;
+    cfg.workerThreadCount = 0u;
+    cfg.simulationMode = SimulationMode::ScriptDriven;
+    cfg.simulationModeExplicit = true;
+    cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+    cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+
+    Array<uint8_t> npac(alloc), payload(alloc);
+    VERIFY(runtime_spine_fixture::Build(alloc, npac, payload));
+    PresentationAutoMountRequest mountReq{};
+    mountReq.catalogBytes = npac.AsSpan();
+    mountReq.payloadBytes = payload.AsSpan();
+    mountReq.enableSpine = true;
+    mountReq.requireOfficialSpineVendor = true;
+    mountReq.autoDiscoverProjectMaterials = false;
+    const auto mountFn = [](void* context, Runtime2DApp& target) noexcept {
+        return target.AutoMountPresentationPackage(*static_cast<const PresentationAutoMountRequest*>(context));
+    };
+    VERIFY(app.InitializeWithPackage(cfg, mountFn, &mountReq).IsOk());
+
+    // 1. Out-of-range skinKey (>UINT32_MAX) and misplaced keyA MUST fail preflight & roll back fixed step!
+    host.mode = FormalHost::Mode::BadOobSkin;
+    VERIFY(app.StepFixedTicks(1u).IsErr());
+    VERIFY(app.CommittedStepCount() == 0u && QueryRuntimePresentationTelemetry(app).activeReceipts == 0u);
+
+    host.mode = FormalHost::Mode::BadMisplacedSkin;
+    VERIFY(app.StepFixedTicks(1u).IsErr());
+    VERIFY(app.CommittedStepCount() == 0u && QueryRuntimePresentationTelemetry(app).activeReceipts == 0u);
+
+    // 2. Formal 2-layer composite skin + bad last layer rollback via PresSpineSetSkin!
+    host.mode = FormalHost::Mode::SpawnAndComposite;
+    VERIFY(app.StepFixedTicks(1u).IsOk());
+    VERIFY(app.CommittedStepCount() == 1u);
+    host.mode = FormalHost::Mode::Idle;
+    VERIFY(app.StepFixedTicks(1u).IsOk());
+    VERIFY(host.receiptCount == 4u);
+    VERIFY(host.receipts[0u].status == pc::ReceiptStatus::Published);
+    VERIFY(host.receipts[1u].status == pc::ReceiptStatus::Published);
+    VERIFY(host.receipts[2u].status == pc::ReceiptStatus::Published);
+    VERIFY(host.receipts[3u].status == pc::ReceiptStatus::Failed &&
+           host.receipts[3u].errorCode == pc::ContractError::NotFound);
+
+    // 3. Formal Runtime2DApp Spine entrypoints (mix rules, composite skin query, bone socket, events, diagnostics).
+    const auto activeSkin = QueryRuntimeSpineActiveCompositeSkin(app, host.heroUuid);
+    VERIFY(activeSkin.IsOk() && activeSkin.Value().LayerCount() == 2u &&
+           activeSkin.Value().Layer(0u) == StringView("base") &&
+           activeSkin.Value().Layer(1u) == StringView("armor.red"));
+
+    VERIFY(SetRuntimeSpineDefaultMixDuration(app, host.heroUuid, 0.10f).IsOk());
+    VERIFY(SetRuntimeSpineMixDuration(app, host.heroUuid, StringView("idle"), StringView("run"), 0.20f).IsOk());
+    VERIFY(PlayRuntimeSpineAnimationByName(app, host.heroUuid, 0u, StringView("run"), true).IsOk());
+    const auto appliedMix = QueryRuntimeSpineLastAppliedMixDuration(app, host.heroUuid, 0u);
+    VERIFY(appliedMix.IsOk() && fabsf(appliedMix.Value() - 0.20f) < 1e-5f);
+
+    // Advance normal frames until run crosses its 0.25s footstep event (18 frames * 1/60s = 0.30s).
+    uint32_t totalFootsteps = 0u;
+    FixedArray<spine_2d::SpineAnimationEvent, 8u> drainedEv{};
+    for (uint32_t f = 0u; f < 18u; ++f) {
+        VERIFY(device->WaitIdle().IsOk());
+        VERIFY(app.AdvanceFrame(1.0 / 60.0).IsOk());
+        const auto n = DrainRuntimeSpineAnimationEvents(app, host.heroUuid, drainedEv.AsSpan());
+        VERIFY(n.IsOk());
+        for (uint32_t k = 0u; k < n.Value(); ++k) {
+            if (drainedEv[k].name.Equals(StringView("footstep"))) ++totalFootsteps;
+        }
+    }
+    VERIFY(totalFootsteps == 1u);
+
+    // Zero-step redraw (RenderFrame) emits 0 events and 0 extra pose evaluations.
+    const auto diagBeforeRedraw = QueryRuntimeSpineDiagnostics(app);
+    VERIFY(diagBeforeRedraw.IsOk() && diagBeforeRedraw.Value().totalPoseEvaluations > 0u);
+    VERIFY(device->WaitIdle().IsOk());
+    VERIFY(app.RenderFrame().IsOk());
+    const auto diagAfterRedraw = QueryRuntimeSpineDiagnostics(app);
+    VERIFY(diagAfterRedraw.IsOk() &&
+           diagAfterRedraw.Value().totalPoseEvaluations == diagBeforeRedraw.Value().totalPoseEvaluations);
+    const auto redrawEv = DrainRuntimeSpineAnimationEvents(app, host.heroUuid, drainedEv.AsSpan());
+    VERIFY(redrawEv.IsOk() && redrawEv.Value() == 0u);
+
+    // Formal bone socket query through Runtime2DApp reflects live world transform (100, 50) + hand offset (20, -10).
+    spine_2d::SpineBoneSocketTransform handSock{};
+    VERIFY(QueryRuntimeSpineBoneSocketTransform(app, host.heroUuid, StringView("hand"), handSock).IsOk());
+    VERIFY(handSock.active && fabsf(handSock.x - 120.0f) < 0.05f && fabsf(handSock.y - 40.0f) < 0.05f);
+
+    // Unknown UUID fails cleanly with NotFound.
+    VERIFY(QueryRuntimeSpineBoneSocketTransform(app, EntityUUID{99u, 99u}, StringView("hand"), handSock).Code() ==
+           ErrorCode::NotFound);
+
+    app.Shutdown();
+    VERIFY(!app.HasRetainedMemory());
+
+    // 4. RuntimeSpine::SetStepEventObserver & SpineAction::MixRule unit verification on NPAC-mounted RuntimeSpine.
+    {
+        auto catalog = asset::PresentationCatalog::Parse(alloc, npac.AsSpan(), true, payload.Size());
+        VERIFY(catalog.IsOk());
+        Pages pages{};
+        const SpinePageStore store{&pages, &Pages::Upload, &Pages::Resolve, &Pages::Release};
+        RuntimeSpine rs(alloc);
+        VERIFY(rs.Mount(catalog.Value(), payload.AsSpan(), store, 1u, 1u).IsOk());
+        scene::ComponentRegistry registry(alloc);
+        scene::PresentationScene presScene(PackWorld(1u, 1u), 8u, registry, alloc);
+        VERIFY(presScene.Initialize().IsOk());
+        const auto ent = presScene.SpawnEntity({2u, 1u}, Transform2D::Translation(Vec2(10.0f, 20.0f)));
+        VERIFY(ent.IsOk());
+
+        SpineActionRequest req{};
+        req.action = SpineAction::Play;
+        req.entity = ent.Value();
+        req.uuid = {2u, 1u};
+        req.assetGuid = 0x23u;
+        req.key = 2u; // idle
+        req.loop = true;
+        VERIFY(rs.Execute(presScene, req).IsOk());
+
+        // Set mix rule idle(2) -> run(3) = 0.24s via formal SpineAction::MixRule, then play run with useMixRuleTable!
+        req.action = SpineAction::MixRule;
+        req.key = 2u;
+        req.secondaryKey = 3u;
+        req.mixSeconds = 0.24f;
+        VERIFY(rs.Execute(presScene, req).IsOk());
+        req.action = SpineAction::Play;
+        req.key = 3u;
+        req.secondaryKey = 0u;
+        req.useMixRuleTable = true;
+        VERIFY(rs.Execute(presScene, req).IsOk());
+        VERIFY(fabsf(rs.QueryLastAppliedMixDuration(presScene, ent.Value(), 0u).Value() - 0.24f) < 1e-5f);
+
+        struct ObsState {
+            uint32_t calls = 0u;
+            uint32_t events = 0u;
+        } obs{};
+        rs.SetStepEventObserver(&obs, [](void* ctx, const scene::PresentationScene&, EntityRef, uint64_t,
+                                         Span<const spine_2d::SpineAnimationEvent> evs) noexcept {
+            auto& s = *static_cast<ObsState*>(ctx);
+            ++s.calls;
+            s.events += static_cast<uint32_t>(evs.Size());
+        });
+        VERIFY(rs.Advance(presScene, 1u, 0.30f).IsOk());
+        VERIFY(obs.calls == 1u && obs.events == 1u);
+        // Zero-step redraw must NEVER invoke observer!
+        VERIFY(rs.Advance(presScene, 2u, 0.0f).IsOk());
+        VERIFY(obs.calls == 1u && obs.events == 1u);
+
+        spine_2d::SpineBoneSocketTransform keySock{};
+        VERIFY(rs.QueryBoneSocketTransformByKey(presScene, ent.Value(), 2u, keySock).IsOk());
+        VERIFY(keySock.active && fabsf(keySock.x - 30.0f) < 0.05f && fabsf(keySock.y - 10.0f) < 0.05f);
+        VERIFY(rs.ActorAssetGuid(presScene, ent.Value()) == 0x23u);
+    }
+
+    std::puts("PASS CORE-08 formal Runtime2DApp Spine entrypoints, preflight rejection & composite skin");
+    return true;
+}
+#endif
 } // namespace
 
 int main() {
     nova::HeapAllocator heap;
     if (!CheckWave11ErgonomicsUnitAndBridge(heap.Context())) return 1;
+#if NOVA_SPINE_VENDOR_RUNTIME
+    if (!CheckCore37SemanticsAndVendor42Hardening(heap.Context())) return 1;
+    if (!CheckCore08RuntimeSpineFormalEntrypoints(heap.Context())) return 1;
+#endif
 #if NOVA_SPINE_VENDOR_RUNTIME && defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
     if (!CheckMovingPreview(heap.Context())) return 1;
 #endif

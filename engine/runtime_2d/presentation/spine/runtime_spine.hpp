@@ -24,7 +24,7 @@ struct SpineDrawState {
     rhi::SamplerHandle nearest{};
 };
 
-enum class SpineAction : uint8_t { Play, Skin, Socket, Split };
+enum class SpineAction : uint8_t { Play, Skin, Socket, Split, MixRule };
 
 struct SpineActionRequest {
     SpineAction action{};
@@ -32,10 +32,14 @@ struct SpineActionRequest {
     EntityUUID uuid{};
     uint64_t assetGuid = 0u;
     uint64_t key = 0u;
+    uint32_t secondaryKey = 0u;
     uint32_t track = 0u;
     int32_t splitOrder = 0;
     float mixSeconds = 0.0f;
     bool loop = false;
+    bool useMixRuleTable = false;
+    FixedArray<uint32_t, spine_2d::kMaxSkinsInCombination> skinKeys{};
+    uint32_t skinKeyCount = 0u;
 };
 
 class RuntimeSpine final {
@@ -64,6 +68,9 @@ public:
                                                const spine_2d::SpineMixRuleTable& table) noexcept;
     [[nodiscard]] Result<void> SetMixDuration(const scene::PresentationScene& scene, EntityRef entity,
                                               StringView fromAnim, StringView toAnim, float durationSec) noexcept;
+    [[nodiscard]] Result<void> SetMixDurationByKey(const scene::PresentationScene& scene, EntityRef entity,
+                                                   uint32_t fromAnimKey, uint32_t toAnimKey,
+                                                   float durationSec) noexcept;
     [[nodiscard]] Result<void> SetDefaultMixDuration(const scene::PresentationScene& scene, EntityRef entity,
                                                      float durationSec) noexcept;
     [[nodiscard]] Result<float> QueryMixDuration(const scene::PresentationScene& scene, EntityRef entity,
@@ -75,6 +82,8 @@ public:
                                                        float mixDurationOverride = -1.0f) noexcept;
     [[nodiscard]] Result<void> ApplyCompositeSkin(const scene::PresentationScene& scene, EntityRef entity,
                                                   const spine_2d::SpineCompositeSkinSpec& spec) noexcept;
+    [[nodiscard]] Result<void> ApplyCompositeSkinByKeys(const scene::PresentationScene& scene, EntityRef entity,
+                                                        Span<const uint32_t> skinKeys) noexcept;
     [[nodiscard]] Result<spine_2d::SpineCompositeSkinSpec> QueryActiveCompositeSkin(
         const scene::PresentationScene& scene, EntityRef entity) const noexcept;
     [[nodiscard]] const spine_2d::SpineAnimationEventQueue* AnimationEvents(const scene::PresentationScene& scene,
@@ -84,6 +93,20 @@ public:
     [[nodiscard]] Result<void> QueryBoneSocketTransform(const scene::PresentationScene& scene, EntityRef entity,
                                                         StringView boneName,
                                                         spine_2d::SpineBoneSocketTransform& outSocket) const noexcept;
+    [[nodiscard]] Result<void> QueryBoneSocketTransformByKey(
+        const scene::PresentationScene& scene, EntityRef entity, uint32_t boneKey,
+        spine_2d::SpineBoneSocketTransform& outSocket) const noexcept;
+    [[nodiscard]] uint64_t ActorAssetGuid(const scene::PresentationScene& scene, EntityRef entity) const noexcept {
+        const auto* actor = FindLive(scene, entity);
+        return actor ? actor->assetGuid : 0u;
+    }
+    [[nodiscard]] spine_2d::SpineDiagnostics Diagnostics() const noexcept { return m_bridge.QueryDiagnostics(); }
+    using StepEventObserver = void (*)(void* context, const scene::PresentationScene& scene, EntityRef entity,
+                                       uint64_t sequence, Span<const spine_2d::SpineAnimationEvent> events) noexcept;
+    void SetStepEventObserver(void* context, StepEventObserver observer) noexcept {
+        m_stepEventContext = context;
+        m_stepEventObserver = observer;
+    }
     // A window can bind the actor in the same command batch as Play, before
     // the first visual Update publishes a pose. Drawing still needs Snapshot.
     [[nodiscard]] bool HasActor(EntityRef entity) const noexcept { return Find(entity) != nullptr; }
@@ -182,8 +205,43 @@ private:
     bool m_mounted = false;
     void* m_interleaveContext = nullptr;
     InterleaveDraw m_interleaveDraw = nullptr;
+    void* m_stepEventContext = nullptr;
+    StepEventObserver m_stepEventObserver = nullptr;
 };
 
 } // namespace nova::runtime2d::internal
+
+namespace nova::runtime2d {
+class Runtime2DApp;
+
+namespace presentation {
+
+// Formal Runtime2DApp-level Spine runtime entrypoints (CORE-08 / C22-03).
+// All calls validate Runtime2DApp ownership, active world, and live Spine actor identity.
+[[nodiscard]] Result<void> SetRuntimeSpineMixRuleTable(
+    Runtime2DApp& app, EntityUUID actorUuid, const spine_2d::SpineMixRuleTable& table) noexcept;
+[[nodiscard]] Result<void> SetRuntimeSpineMixDuration(
+    Runtime2DApp& app, EntityUUID actorUuid, StringView fromAnim, StringView toAnim, float durationSec) noexcept;
+[[nodiscard]] Result<void> SetRuntimeSpineDefaultMixDuration(
+    Runtime2DApp& app, EntityUUID actorUuid, float durationSec) noexcept;
+[[nodiscard]] Result<float> QueryRuntimeSpineLastAppliedMixDuration(
+    const Runtime2DApp& app, EntityUUID actorUuid, uint32_t trackIndex = 0u) noexcept;
+[[nodiscard]] Result<uint64_t> PlayRuntimeSpineAnimationByName(
+    Runtime2DApp& app, EntityUUID actorUuid, uint32_t trackIndex, StringView animName, bool loop,
+    float mixDurationOverride = -1.0f) noexcept;
+[[nodiscard]] Result<void> ApplyRuntimeSpineCompositeSkin(
+    Runtime2DApp& app, EntityUUID actorUuid, const spine_2d::SpineCompositeSkinSpec& spec) noexcept;
+[[nodiscard]] Result<spine_2d::SpineCompositeSkinSpec> QueryRuntimeSpineActiveCompositeSkin(
+    const Runtime2DApp& app, EntityUUID actorUuid) noexcept;
+[[nodiscard]] Result<void> QueryRuntimeSpineBoneSocketTransform(
+    const Runtime2DApp& app, EntityUUID actorUuid, StringView boneName,
+    spine_2d::SpineBoneSocketTransform& outSocket) noexcept;
+[[nodiscard]] Result<uint32_t> DrainRuntimeSpineAnimationEvents(
+    Runtime2DApp& app, EntityUUID actorUuid, Span<spine_2d::SpineAnimationEvent> outEvents) noexcept;
+[[nodiscard]] Result<spine_2d::SpineDiagnostics> QueryRuntimeSpineDiagnostics(
+    const Runtime2DApp& app) noexcept;
+
+} // namespace presentation
+} // namespace nova::runtime2d
 
 #endif

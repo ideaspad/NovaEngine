@@ -270,9 +270,30 @@ Result<uint32_t> RuntimeSpine::Execute(const scene::PresentationScene& scene, co
     if (!m_mounted || !m_bridge.HasAsset(req.assetGuid)) {
         return Failure(ErrorCode::MissingDependency, "no mounted SPN1 for actor");
     }
-    if (req.key == 0u || req.key > UINT32_MAX)
-        return Failure(ErrorCode::InvalidArgument, "invalid Spine key");
-    const auto key = static_cast<uint32_t>(req.key);
+    const bool multiLayerSkin = (req.action == SpineAction::Skin && req.skinKeyCount > 0u);
+    const bool mixRuleAction = (req.action == SpineAction::MixRule);
+    uint32_t key = 0u;
+    if (multiLayerSkin) {
+        if (req.skinKeyCount > spine_2d::kMaxSkinsInCombination) {
+            return Failure(ErrorCode::OutOfCapacity, "too many Spine skin layers");
+        }
+        for (uint32_t i = 0u; i < req.skinKeyCount; ++i) {
+            if (req.skinKeys[i] == 0u) {
+                return Failure(ErrorCode::InvalidArgument, "invalid Spine skin layer key");
+            }
+        }
+        key = req.skinKeys[0u];
+    } else if (mixRuleAction) {
+        if (req.key > UINT32_MAX) {
+            return Failure(ErrorCode::InvalidArgument, "invalid Spine mix rule key");
+        }
+        key = static_cast<uint32_t>(req.key);
+    } else {
+        if (req.key == 0u || req.key > UINT32_MAX) {
+            return Failure(ErrorCode::InvalidArgument, "invalid Spine key");
+        }
+        key = static_cast<uint32_t>(req.key);
+    }
     const Actor* actor = Find(req.entity);
     const bool create = actor == nullptr;
     if (create) {
@@ -297,12 +318,17 @@ Result<uint32_t> RuntimeSpine::Execute(const scene::PresentationScene& scene, co
     const auto apply = [&]() noexcept -> Result<void> {
         switch (req.action) {
             case SpineAction::Play: {
-                const auto played = m_bridge.SetAnimation(handle, req.track, key, req.loop, req.mixSeconds);
+                const float mixOverride = req.useMixRuleTable ? -1.0f : req.mixSeconds;
+                const auto played = m_bridge.SetAnimation(handle, req.track, key, req.loop, mixOverride);
                 if (played.IsErr())
                     return played.GetError();
                 return Result<void>::Success();
             }
             case SpineAction::Skin:
+                if (multiLayerSkin) {
+                    return m_bridge.ApplyOutfit(handle, Span<const uint32_t>(req.skinKeys.Data(), req.skinKeyCount),
+                                                {});
+                }
                 return m_bridge.ApplyOutfit(handle, Span<const uint32_t>(&key, 1u), {});
             case SpineAction::Socket: {
                 spine_2d::SpineAttachmentBinding bind{};
@@ -320,6 +346,8 @@ Result<uint32_t> RuntimeSpine::Execute(const scene::PresentationScene& scene, co
                 split.externalPayloadTag = req.entity.local.raw;
                 return m_bridge.BindSlotInterleave(handle, split);
             }
+            case SpineAction::MixRule:
+                return m_bridge.SetMixDurationByKey(handle, key, req.secondaryKey, req.mixSeconds);
         }
         return Failure(ErrorCode::InvalidArgument, "unknown Spine action");
     };
@@ -333,7 +361,7 @@ Result<uint32_t> RuntimeSpine::Execute(const scene::PresentationScene& scene, co
     }
     if (create)
         ++m_creationOrder;
-    return key;
+    return mixRuleAction ? 1u : key;
 }
 
 Result<Transform2D> RuntimeSpine::Socket(const scene::PresentationScene& scene, EntityRef entity,
@@ -373,6 +401,14 @@ Result<void> RuntimeSpine::SetMixDuration(const scene::PresentationScene& scene,
     if (!actor)
         return Failure(ErrorCode::StaleLease, "stale Spine mix rule host");
     return m_bridge.SetMixDuration(actor->handle, fromAnim, toAnim, durationSec);
+}
+
+Result<void> RuntimeSpine::SetMixDurationByKey(const scene::PresentationScene& scene, EntityRef entity,
+                                               uint32_t fromAnimKey, uint32_t toAnimKey, float durationSec) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine mix rule host");
+    return m_bridge.SetMixDurationByKey(actor->handle, fromAnimKey, toAnimKey, durationSec);
 }
 
 Result<void> RuntimeSpine::SetDefaultMixDuration(const scene::PresentationScene& scene, EntityRef entity,
@@ -416,6 +452,20 @@ Result<void> RuntimeSpine::ApplyCompositeSkin(const scene::PresentationScene& sc
     return m_bridge.ApplyCompositeSkin(actor->handle, spec);
 }
 
+Result<void> RuntimeSpine::ApplyCompositeSkinByKeys(const scene::PresentationScene& scene, EntityRef entity,
+                                                    Span<const uint32_t> skinKeys) noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine skin host");
+    if (skinKeys.IsEmpty())
+        return Failure(ErrorCode::InvalidArgument, "composite skin keys must not be empty");
+    for (size_t i = 0u; i < skinKeys.Size(); ++i) {
+        if (skinKeys[i] == 0u)
+            return Failure(ErrorCode::InvalidArgument, "composite skin layer key must be non-zero");
+    }
+    return m_bridge.ApplyOutfit(actor->handle, skinKeys, {});
+}
+
 Result<spine_2d::SpineCompositeSkinSpec> RuntimeSpine::QueryActiveCompositeSkin(const scene::PresentationScene& scene,
                                                                                 EntityRef entity) const noexcept {
     const auto* actor = FindLive(scene, entity);
@@ -446,6 +496,16 @@ Result<void> RuntimeSpine::QueryBoneSocketTransform(const scene::PresentationSce
     return m_bridge.QueryBoneSocketTransform(actor->handle, boneName, outSocket, node->worldMatrix);
 }
 
+Result<void> RuntimeSpine::QueryBoneSocketTransformByKey(const scene::PresentationScene& scene, EntityRef entity,
+                                                         uint32_t boneKey,
+                                                         spine_2d::SpineBoneSocketTransform& outSocket) const noexcept {
+    const auto* actor = FindLive(scene, entity);
+    if (!actor)
+        return Failure(ErrorCode::StaleLease, "stale Spine bone socket host");
+    const auto* node = scene.GetNode(entity);
+    return m_bridge.QueryBoneSocketTransformByKey(actor->handle, boneKey, outSocket, node->worldMatrix);
+}
+
 Result<void> RuntimeSpine::Advance(const scene::PresentationScene& scene, uint64_t sequence,
                                    float visualDeltaSeconds) noexcept {
     Error first{};
@@ -470,6 +530,12 @@ Result<void> RuntimeSpine::Advance(const scene::PresentationScene& scene, uint64
                     }
                 }
                 (void)m_bridge.DispatchPendingEvents(actor.handle, nullptr, nullptr);
+                if (visualDeltaSeconds > 0.0f && m_stepEventObserver != nullptr) {
+                    const auto* q = m_bridge.AnimationEventQueue(actor.handle);
+                    if (q != nullptr && !q->IsEmpty()) {
+                        m_stepEventObserver(m_stepEventContext, scene, actor.entity, sequence, q->Events());
+                    }
+                }
             }
         } else {
             // Zero-step redraw tick or inactive node: clear per-step animation events (zero-step redraw invariance).

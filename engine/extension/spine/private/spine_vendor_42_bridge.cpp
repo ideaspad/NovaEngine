@@ -90,7 +90,7 @@ inline constexpr uint32_t kMaxOverridesPerInstance = 16u;
 inline constexpr uint32_t kMaxSlotsPerInstance = 64u;
 inline constexpr uint32_t kMaxTrackPlayMappings = 64u;
 inline constexpr uint32_t kMaxWorkingDomainsHard = 16u;
-inline constexpr uint32_t kMaxStagedEventsPerStep = 64u;
+inline constexpr uint32_t kMaxStagedEventsPerStep = 256u;
 inline constexpr uint32_t kMaxStagedVerticesPerSlot = 2048u;
 
 inline constexpr uint32_t kBoneRootKey = 1u;
@@ -334,6 +334,7 @@ public:
     InstanceSlot* owner = nullptr;
     Span<SpineTrackEvent> activeSink{};
     uint32_t* activeSinkCount = nullptr;
+    uint32_t* activeOverflowCount = nullptr;
     uint64_t pendingStartPlayId = 0u;
 
     void callback(::spine::AnimationState* state, ::spine::EventType type, ::spine::TrackEntry* entry,
@@ -358,6 +359,7 @@ struct WorkingDomainSlot {
     SpineInstanceHandle boundInstance{};
     ::spine::SkeletonClipping clipper{};
     uint32_t stagedEventCount = 0u;
+    uint32_t stagedEventOverflowCount = 0u;
     SpineTrackEvent stagedEvents[kMaxStagedEventsPerStep]{};
     uint32_t stagedSlotCount = 0u;
     StagedSlotGeometry stagedSlots[kMaxSlotsPerInstance]{};
@@ -532,34 +534,41 @@ void NovaAnimListener::callback(::spine::AnimationState* /*state*/, ::spine::Eve
     const uint64_t playId = binding != nullptr ? binding->playId : 0u;
     const uint32_t loopIdx = binding != nullptr ? binding->completedLoops : 0u;
 
-    if (activeSinkCount != nullptr && *activeSinkCount < activeSink.Size()) {
-        SpineTrackEvent& out = activeSink[(*activeSinkCount)++];
-        out = SpineTrackEvent{};
-        out.instanceGeneration = owner->generation;
-        out.playId = playId;
-        out.trackIndex = entry != nullptr ? static_cast<uint32_t>(entry->getTrackIndex()) : 0u;
-        out.loopIndex = loopIdx;
-        out.localTime = entry != nullptr ? entry->getTrackTime() : 0.0f;
-        out.sourceOrder = owner->nextEventSourceOrder++;
+    if (activeSinkCount != nullptr) {
+        if (*activeSinkCount < activeSink.Size()) {
+            SpineTrackEvent& out = activeSink[(*activeSinkCount)++];
+            out = SpineTrackEvent{};
+            out.instanceGeneration = owner->generation;
+            out.playId = playId;
+            out.trackIndex = entry != nullptr ? static_cast<uint32_t>(entry->getTrackIndex()) : 0u;
+            out.loopIndex = loopIdx;
+            out.localTime = entry != nullptr ? entry->getTrackTime() : 0.0f;
+            out.sourceOrder = owner->nextEventSourceOrder++;
 
-        switch (type) {
-            case ::spine::EventType_Start: out.kind = SpineTrackEventKind::Start; break;
-            case ::spine::EventType_Interrupt: out.kind = SpineTrackEventKind::Interrupt; break;
-            case ::spine::EventType_End: out.kind = SpineTrackEventKind::End; break;
-            case ::spine::EventType_Complete: out.kind = SpineTrackEventKind::Complete; break;
-            case ::spine::EventType_Dispose: out.kind = SpineTrackEventKind::Dispose; break;
-            case ::spine::EventType_Event:
-                out.kind = SpineTrackEventKind::UserEvent;
-                if (event != nullptr) {
-                    out.localTime = event->getTime();
-                    out.intValue = event->getIntValue();
-                    out.floatValue = event->getFloatValue();
-                    const auto& name = event->getData().getName();
-                    const auto& value = event->getStringValue();
-                    out.AssignText(StringView(name.buffer(), name.length()),
-                                   StringView(value.buffer(), value.length()));
-                }
-                break;
+            switch (type) {
+                case ::spine::EventType_Start: out.kind = SpineTrackEventKind::Start; break;
+                case ::spine::EventType_Interrupt: out.kind = SpineTrackEventKind::Interrupt; break;
+                case ::spine::EventType_End: out.kind = SpineTrackEventKind::End; break;
+                case ::spine::EventType_Complete: out.kind = SpineTrackEventKind::Complete; break;
+                case ::spine::EventType_Dispose: out.kind = SpineTrackEventKind::Dispose; break;
+                case ::spine::EventType_Event:
+                    out.kind = SpineTrackEventKind::UserEvent;
+                    if (event != nullptr) {
+                        out.localTime = event->getTime();
+                        out.intValue = event->getIntValue();
+                        out.floatValue = event->getFloatValue();
+                        const auto& name = event->getData().getName();
+                        const auto& value = event->getStringValue();
+                        out.AssignText(StringView(name.buffer(), name.length()),
+                                       StringView(value.buffer(), value.length()));
+                    }
+                    break;
+            }
+        } else {
+            ++owner->nextEventSourceOrder;
+            if (activeOverflowCount != nullptr) {
+                ++(*activeOverflowCount);
+            }
         }
     }
 
@@ -570,9 +579,550 @@ void NovaAnimListener::callback(::spine::AnimationState* /*state*/, ::spine::Eve
     }
 }
 
+// Strict bounded JSON preflight before calling official spine::SkeletonJson::readSkeletonData().
+// Official spine-cpp 4.2 SkeletonJson dereferences Json::getItem(root, "bones")->_size and
+// slot/bone strings without nullptr guards; pre-validating here prevents crashes on malformed JSON.
+struct SpineJsonPreflight {
+    const char* p = nullptr;
+    const char* end = nullptr;
+    static constexpr uint32_t kMaxDepth = 64u;
+
+    void SkipWs() noexcept {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+            ++p;
+        }
+    }
+
+    [[nodiscard]] static bool StrEq(const char* s, size_t len, const char* lit) noexcept {
+        const size_t litLen = strlen(lit);
+        return len == litLen && (len == 0u || memcmp(s, lit, len) == 0);
+    }
+
+    [[nodiscard]] bool ParseString(const char*& outStart, size_t& outLen) noexcept {
+        if (p >= end || *p != '"') {
+            return false;
+        }
+        ++p;
+        outStart = p;
+        while (p < end) {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if (c == '"') {
+                outLen = static_cast<size_t>(p - outStart);
+                ++p;
+                return true;
+            }
+            if (c < 0x20u) {
+                return false;
+            }
+            if (c == '\\') {
+                ++p;
+                if (p >= end) {
+                    return false;
+                }
+                const char esc = *p++;
+                switch (esc) {
+                    case '"':
+                    case '\\':
+                    case '/':
+                    case 'b':
+                    case 'f':
+                    case 'n':
+                    case 'r':
+                    case 't':
+                        break;
+                    case 'u':
+                        for (int k = 0; k < 4; ++k) {
+                            if (p >= end) {
+                                return false;
+                            }
+                            const char h = *p++;
+                            const bool hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                                             (h >= 'A' && h <= 'F');
+                            if (!hex) {
+                                return false;
+                            }
+                        }
+                        break;
+                    default:
+                        return false;
+                }
+            } else {
+                ++p;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ParseNumber() noexcept {
+        if (p >= end) {
+            return false;
+        }
+        if (*p == '-') {
+            ++p;
+        }
+        if (p >= end) {
+            return false;
+        }
+        if (*p == '0') {
+            ++p;
+        } else if (*p >= '1' && *p <= '9') {
+            while (p < end && *p >= '0' && *p <= '9') {
+                ++p;
+            }
+        } else {
+            return false;
+        }
+        if (p < end && *p == '.') {
+            ++p;
+            if (p >= end || *p < '0' || *p > '9') {
+                return false;
+            }
+            while (p < end && *p >= '0' && *p <= '9') {
+                ++p;
+            }
+        }
+        if (p < end && (*p == 'e' || *p == 'E')) {
+            ++p;
+            if (p < end && (*p == '+' || *p == '-')) {
+                ++p;
+            }
+            if (p >= end || *p < '0' || *p > '9') {
+                return false;
+            }
+            while (p < end && *p >= '0' && *p <= '9') {
+                ++p;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool ParseValue(uint32_t depth) noexcept {
+        if (depth > kMaxDepth) {
+            return false;
+        }
+        SkipWs();
+        if (p >= end) {
+            return false;
+        }
+        const char c = *p;
+        if (c == '"') {
+            const char* s = nullptr;
+            size_t len = 0u;
+            return ParseString(s, len);
+        }
+        if (c == '{') {
+            ++p;
+            SkipWs();
+            if (p < end && *p == '}') {
+                ++p;
+                return true;
+            }
+            for (;;) {
+                SkipWs();
+                const char* k = nullptr;
+                size_t kLen = 0u;
+                if (!ParseString(k, kLen)) {
+                    return false;
+                }
+                SkipWs();
+                if (p >= end || *p != ':') {
+                    return false;
+                }
+                ++p;
+                if (!ParseValue(depth + 1u)) {
+                    return false;
+                }
+                SkipWs();
+                if (p >= end) {
+                    return false;
+                }
+                if (*p == '}') {
+                    ++p;
+                    return true;
+                }
+                if (*p != ',') {
+                    return false;
+                }
+                ++p;
+            }
+        }
+        if (c == '[') {
+            ++p;
+            SkipWs();
+            if (p < end && *p == ']') {
+                ++p;
+                return true;
+            }
+            for (;;) {
+                if (!ParseValue(depth + 1u)) {
+                    return false;
+                }
+                SkipWs();
+                if (p >= end) {
+                    return false;
+                }
+                if (*p == ']') {
+                    ++p;
+                    return true;
+                }
+                if (*p != ',') {
+                    return false;
+                }
+                ++p;
+            }
+        }
+        if (c == 't') {
+            if (static_cast<size_t>(end - p) < 4u || memcmp(p, "true", 4u) != 0) {
+                return false;
+            }
+            p += 4u;
+            return true;
+        }
+        if (c == 'f') {
+            if (static_cast<size_t>(end - p) < 5u || memcmp(p, "false", 5u) != 0) {
+                return false;
+            }
+            p += 5u;
+            return true;
+        }
+        if (c == 'n') {
+            if (static_cast<size_t>(end - p) < 4u || memcmp(p, "null", 4u) != 0) {
+                return false;
+            }
+            p += 4u;
+            return true;
+        }
+        return ParseNumber();
+    }
+
+    [[nodiscard]] bool ValidateSkeletonObject(bool& outHasVersion, bool& outVersionMatches42) noexcept {
+        SkipWs();
+        if (p >= end || *p != '{') {
+            return false;
+        }
+        ++p;
+        SkipWs();
+        if (p < end && *p == '}') {
+            ++p;
+            return true;
+        }
+        for (;;) {
+            SkipWs();
+            const char* k = nullptr;
+            size_t kLen = 0u;
+            if (!ParseString(k, kLen)) {
+                return false;
+            }
+            SkipWs();
+            if (p >= end || *p != ':') {
+                return false;
+            }
+            ++p;
+            SkipWs();
+            if (StrEq(k, kLen, "spine")) {
+                const char* v = nullptr;
+                size_t vLen = 0u;
+                if (!ParseString(v, vLen)) {
+                    return false;
+                }
+                outHasVersion = true;
+                outVersionMatches42 = (vLen >= 4u && memcmp(v, "4.2.", 4u) == 0);
+            } else if (!ParseValue(2u)) {
+                return false;
+            }
+            SkipWs();
+            if (p >= end) {
+                return false;
+            }
+            if (*p == '}') {
+                ++p;
+                return true;
+            }
+            if (*p != ',') {
+                return false;
+            }
+            ++p;
+        }
+    }
+
+    [[nodiscard]] bool ValidateBonesArray(uint32_t& outBoneCount) noexcept {
+        SkipWs();
+        if (p >= end || *p != '[') {
+            return false;
+        }
+        ++p;
+        SkipWs();
+        if (p < end && *p == ']') {
+            ++p;
+            return true;
+        }
+        for (;;) {
+            SkipWs();
+            if (p >= end || *p != '{') {
+                return false;
+            }
+            ++p;
+            SkipWs();
+            bool hasName = false;
+            if (p < end && *p == '}') {
+                ++p;
+            } else {
+                for (;;) {
+                    SkipWs();
+                    const char* k = nullptr;
+                    size_t kLen = 0u;
+                    if (!ParseString(k, kLen)) {
+                        return false;
+                    }
+                    SkipWs();
+                    if (p >= end || *p != ':') {
+                        return false;
+                    }
+                    ++p;
+                    SkipWs();
+                    if (StrEq(k, kLen, "name")) {
+                        const char* v = nullptr;
+                        size_t vLen = 0u;
+                        if (!ParseString(v, vLen) || vLen == 0u) {
+                            return false;
+                        }
+                        hasName = true;
+                    } else if (!ParseValue(3u)) {
+                        return false;
+                    }
+                    SkipWs();
+                    if (p >= end) {
+                        return false;
+                    }
+                    if (*p == '}') {
+                        ++p;
+                        break;
+                    }
+                    if (*p != ',') {
+                        return false;
+                    }
+                    ++p;
+                }
+            }
+            if (!hasName) {
+                return false;
+            }
+            ++outBoneCount;
+            SkipWs();
+            if (p >= end) {
+                return false;
+            }
+            if (*p == ']') {
+                ++p;
+                return true;
+            }
+            if (*p != ',') {
+                return false;
+            }
+            ++p;
+        }
+    }
+
+    [[nodiscard]] bool ValidateSlotsArray() noexcept {
+        SkipWs();
+        if (p >= end || *p != '[') {
+            return false;
+        }
+        ++p;
+        SkipWs();
+        if (p < end && *p == ']') {
+            ++p;
+            return true;
+        }
+        for (;;) {
+            SkipWs();
+            if (p >= end || *p != '{') {
+                return false;
+            }
+            ++p;
+            SkipWs();
+            bool hasName = false;
+            bool hasBone = false;
+            if (p < end && *p == '}') {
+                ++p;
+            } else {
+                for (;;) {
+                    SkipWs();
+                    const char* k = nullptr;
+                    size_t kLen = 0u;
+                    if (!ParseString(k, kLen)) {
+                        return false;
+                    }
+                    SkipWs();
+                    if (p >= end || *p != ':') {
+                        return false;
+                    }
+                    ++p;
+                    SkipWs();
+                    if (StrEq(k, kLen, "name")) {
+                        const char* v = nullptr;
+                        size_t vLen = 0u;
+                        if (!ParseString(v, vLen) || vLen == 0u) {
+                            return false;
+                        }
+                        hasName = true;
+                    } else if (StrEq(k, kLen, "bone")) {
+                        const char* v = nullptr;
+                        size_t vLen = 0u;
+                        if (!ParseString(v, vLen) || vLen == 0u) {
+                            return false;
+                        }
+                        hasBone = true;
+                    } else if (StrEq(k, kLen, "blend")) {
+                        const char* v = nullptr;
+                        size_t vLen = 0u;
+                        if (!ParseString(v, vLen)) {
+                            return false;
+                        }
+                    } else if (!ParseValue(3u)) {
+                        return false;
+                    }
+                    SkipWs();
+                    if (p >= end) {
+                        return false;
+                    }
+                    if (*p == '}') {
+                        ++p;
+                        break;
+                    }
+                    if (*p != ',') {
+                        return false;
+                    }
+                    ++p;
+                }
+            }
+            if (!hasName || !hasBone) {
+                return false;
+            }
+            SkipWs();
+            if (p >= end) {
+                return false;
+            }
+            if (*p == ']') {
+                ++p;
+                return true;
+            }
+            if (*p != ',') {
+                return false;
+            }
+            ++p;
+        }
+    }
+
+    [[nodiscard]] bool ValidateRoot(Error& outErr) noexcept {
+        SkipWs();
+        if (p >= end || *p != '{') {
+            outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "Spine skeleton JSON must be a root object");
+            return false;
+        }
+        ++p;
+        SkipWs();
+        bool hasSkeletonObj = false;
+        bool hasVersion = false;
+        bool versionMatches42 = false;
+        bool hasBonesArray = false;
+        uint32_t boneCount = 0u;
+        if (p < end && *p == '}') {
+            ++p;
+        } else {
+            for (;;) {
+                SkipWs();
+                const char* k = nullptr;
+                size_t kLen = 0u;
+                if (!ParseString(k, kLen)) {
+                    outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "malformed Spine skeleton JSON key");
+                    return false;
+                }
+                SkipWs();
+                if (p >= end || *p != ':') {
+                    outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "malformed Spine skeleton JSON colon");
+                    return false;
+                }
+                ++p;
+                SkipWs();
+                if (StrEq(k, kLen, "skeleton")) {
+                    if (!ValidateSkeletonObject(hasVersion, versionMatches42)) {
+                        outErr = MakeBridgeError(ErrorCode::InvalidEncoding,
+                                                 "malformed Spine skeleton metadata object in JSON");
+                        return false;
+                    }
+                    hasSkeletonObj = true;
+                } else if (StrEq(k, kLen, "bones")) {
+                    if (!ValidateBonesArray(boneCount)) {
+                        outErr = MakeBridgeError(ErrorCode::InvalidEncoding,
+                                                 "malformed Spine bones array in JSON");
+                        return false;
+                    }
+                    hasBonesArray = true;
+                } else if (StrEq(k, kLen, "slots")) {
+                    if (!ValidateSlotsArray()) {
+                        outErr = MakeBridgeError(ErrorCode::InvalidEncoding,
+                                                 "malformed Spine slots array in JSON");
+                        return false;
+                    }
+                } else if (!ParseValue(1u)) {
+                    outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "malformed Spine skeleton JSON value");
+                    return false;
+                }
+                SkipWs();
+                if (p >= end) {
+                    outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "truncated Spine skeleton JSON object");
+                    return false;
+                }
+                if (*p == '}') {
+                    ++p;
+                    break;
+                }
+                if (*p != ',') {
+                    outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "expected comma in Spine skeleton JSON");
+                    return false;
+                }
+                ++p;
+            }
+        }
+        SkipWs();
+        if (p != end) {
+            outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "trailing tokens after Spine skeleton JSON");
+            return false;
+        }
+        if (hasVersion && !versionMatches42) {
+            outErr = MakeBridgeError(ErrorCode::VersionMismatch,
+                                     "parsed Spine skeleton version does not match locked 4.2 runtime");
+            return false;
+        }
+        if (!hasSkeletonObj || !hasVersion) {
+            outErr = MakeBridgeError(ErrorCode::InvalidEncoding,
+                                     "Spine skeleton JSON missing required skeleton.spine header");
+            return false;
+        }
+        if (!hasBonesArray || boneCount == 0u) {
+            outErr = MakeBridgeError(ErrorCode::InvalidEncoding,
+                                     "Spine skeleton JSON missing required non-empty bones array");
+            return false;
+        }
+        return true;
+    }
+};
+
 [[nodiscard]] bool ParseVendorAssetCopy(VendorDomainAssetCopy& outCopy, const Spn1ParsedView& parsed,
                                         AllocatorContext alloc, Error& outErr) noexcept {
     outCopy.Destroy();
+
+    if (parsed.atlasBytes.Data() == nullptr || parsed.atlasBytes.Size() == 0u ||
+        parsed.atlasBytes.Size() > static_cast<size_t>(INT32_MAX)) {
+        outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "invalid or empty SPN1 atlas payload");
+        return false;
+    }
+    if (parsed.skeletonBytes.Data() == nullptr || parsed.skeletonBytes.Size() == 0u ||
+        parsed.skeletonBytes.Size() > static_cast<size_t>(INT32_MAX)) {
+        outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "invalid or empty SPN1 skeleton payload");
+        return false;
+    }
 
     // Parse Atlas strictly from memory view (no file system I/O).
     outCopy.atlas = new ::spine::Atlas(reinterpret_cast<const char*>(parsed.atlasBytes.Data()),
@@ -587,8 +1137,22 @@ void NovaAnimListener::callback(::spine::AnimationState* /*state*/, ::spine::Eve
 
     ::spine::SkeletonData* skelData = nullptr;
     if (parsed.header.format == Spn1Format::Json) {
-        // SPN1 skeleton bytes are not required to be NUL-terminated; copy into temporary NUL-terminated buffer.
+        // SPN1 skeleton bytes are not required to be NUL-terminated; reject embedded NULs and
+        // strictly pre-validate JSON structure before calling vendor SkeletonJson::readSkeletonData().
         const size_t rawLen = parsed.skeletonBytes.Size();
+        if (memchr(parsed.skeletonBytes.Data(), '\0', rawLen) != nullptr) {
+            outCopy.Destroy();
+            outErr = MakeBridgeError(ErrorCode::InvalidEncoding, "SPN1 JSON skeleton contains embedded NUL byte");
+            return false;
+        }
+        SpineJsonPreflight preflight{};
+        preflight.p = reinterpret_cast<const char*>(parsed.skeletonBytes.Data());
+        preflight.end = preflight.p + rawLen;
+        if (!preflight.ValidateRoot(outErr)) {
+            outCopy.Destroy();
+            return false;
+        }
+
         size_t allocBytes = 0u;
         if (!CheckAddSize(rawLen, 1u, allocBytes)) {
             outCopy.Destroy();
@@ -638,6 +1202,11 @@ void NovaAnimListener::callback(::spine::AnimationState* /*state*/, ::spine::Eve
 
     outCopy.skeletonData = skelData;
     outCopy.animStateData = new ::spine::AnimationStateData(skelData);
+    if (outCopy.animStateData == nullptr) {
+        outCopy.Destroy();
+        outErr = MakeBridgeError(ErrorCode::OutOfMemory, "failed to allocate Spine AnimationStateData");
+        return false;
+    }
     outCopy.animStateData->setDefaultMix(0.10f);
     if (skelData->findAnimation("attack") != nullptr && skelData->findAnimation("idle") != nullptr) {
         outCopy.animStateData->setMix("attack", "idle", 0.15f);
@@ -982,6 +1551,12 @@ Result<SpineInstanceHandle> SpinePrivateBridge::CreateInstance(SpineAssetHandle 
 
     inst.skeleton = new ::spine::Skeleton(assetSlot->canonicalCopy.skeletonData);
     inst.animState = new ::spine::AnimationState(assetSlot->canonicalCopy.animStateData);
+    if (inst.skeleton == nullptr || inst.animState == nullptr) {
+        inst.ReleaseVendorObjects();
+        inst.occupied = false;
+        return Result<SpineInstanceHandle>::Failure(
+            MakeBridgeError(ErrorCode::OutOfMemory, "failed to allocate Spine Skeleton or AnimationState"));
+    }
     inst.listener.owner = &inst;
     inst.animState->setListener(&inst.listener);
     inst.skeleton->setToSetupPose();
@@ -1031,6 +1606,7 @@ Result<void> SpinePrivateBridge::ResetInstanceForPool(SpineInstanceHandle instan
 
     inst->listener.activeSink = Span<SpineTrackEvent>{};
     inst->listener.activeSinkCount = nullptr;
+    inst->listener.activeOverflowCount = nullptr;
     inst->animState->clearTracks();
     for (uint32_t i = 0u; i < kMaxTrackPlayMappings; ++i) {
         inst->playBindings[i] = PlayIdBinding{};
@@ -1087,9 +1663,11 @@ Result<uint64_t> SpinePrivateBridge::SubmitTrackCommand(SpineInstanceHandle inst
         }
     }
 
+    uint32_t immOverflow = 0u;
     const uint64_t newPlayId = inst->nextPlayId++;
     inst->listener.activeSink = outImmediateEvents;
     inst->listener.activeSinkCount = &outImmediateEventCount;
+    inst->listener.activeOverflowCount = &immOverflow;
     inst->listener.pendingStartPlayId = newPlayId;
 
     ::spine::TrackEntry* entry = nullptr;
@@ -1134,6 +1712,7 @@ Result<uint64_t> SpinePrivateBridge::SubmitTrackCommand(SpineInstanceHandle inst
     inst->listener.pendingStartPlayId = 0u;
     inst->listener.activeSink = Span<SpineTrackEvent>{};
     inst->listener.activeSinkCount = nullptr;
+    inst->listener.activeOverflowCount = nullptr;
     return Result<uint64_t>::Success(newPlayId);
 }
 
@@ -1152,11 +1731,14 @@ Result<void> SpinePrivateBridge::ClearTrack(SpineInstanceHandle instance, uint32
         return Result<void>::Failure(MakeBridgeError(ErrorCode::InvalidArgument, "trackIndex out of range"));
     }
 
+    uint32_t immOverflow = 0u;
     inst->listener.activeSink = outImmediateEvents;
     inst->listener.activeSinkCount = &outImmediateEventCount;
+    inst->listener.activeOverflowCount = &immOverflow;
     inst->animState->clearTrack(static_cast<size_t>(trackIndex));
     inst->listener.activeSink = Span<SpineTrackEvent>{};
     inst->listener.activeSinkCount = nullptr;
+    inst->listener.activeOverflowCount = nullptr;
     return Result<void>::Success();
 }
 
@@ -1199,6 +1781,9 @@ Result<void> SpinePrivateBridge::SetSkinCombination(SpineInstanceHandle instance
     }
 
     ::spine::Skin* nextSkin = new ::spine::Skin("nova_combined_skin");
+    if (nextSkin == nullptr) {
+        return Result<void>::Failure(MakeBridgeError(ErrorCode::OutOfMemory, "failed to allocate Spine combined skin"));
+    }
     if (skelData->getDefaultSkin() != nullptr) {
         nextSkin->addSkin(skelData->getDefaultSkin());
     }
@@ -1410,6 +1995,7 @@ Result<SpineWorkingDomainHandle> SpinePrivateBridge::BeginWorkingDomainEvaluatio
     dom->leaseGeneration = (dom->leaseGeneration + 1u == 0u) ? 1u : (dom->leaseGeneration + 1u);
     dom->boundInstance = instance;
     dom->stagedEventCount = 0u;
+    dom->stagedEventOverflowCount = 0u;
     dom->stagedSlotCount = 0u;
     dom->primarySequenceAttachmentTag = 0u;
     dom->clipper.clipEnd();
@@ -1423,6 +2009,7 @@ Result<SpineWorkingDomainHandle> SpinePrivateBridge::BeginWorkingDomainEvaluatio
     const float dt = deltaSeconds * inst->timeScale;
     inst->listener.activeSink = Span<SpineTrackEvent>(dom->stagedEvents, kMaxStagedEventsPerStep);
     inst->listener.activeSinkCount = &dom->stagedEventCount;
+    inst->listener.activeOverflowCount = &dom->stagedEventOverflowCount;
 
     float minLoopStep = 0.0f;
     if (dt > 0.0f) {
@@ -1462,6 +2049,7 @@ Result<SpineWorkingDomainHandle> SpinePrivateBridge::BeginWorkingDomainEvaluatio
 
     inst->listener.activeSink = Span<SpineTrackEvent>{};
     inst->listener.activeSinkCount = nullptr;
+    inst->listener.activeOverflowCount = nullptr;
 
     // Stage world vertices using THIS working domain's isolated spine::Atlas + spine::SkeletonData copy.
     // Real official spine::Sequence::apply() runs inside RegionAttachment/MeshAttachment::computeWorldVertices()
@@ -1625,11 +2213,24 @@ Result<SpineEvaluationOutput> SpinePrivateBridge::FinishWorkingDomainEvaluation(
     ::spine::Vector<::spine::Slot*>& allSlots = inst->skeleton->getSlots();
     const uint32_t reqBones = static_cast<uint32_t>(bones.size());
     const uint32_t reqEvents = dom->stagedEventCount;
+    const uint32_t overflowEvents = dom->stagedEventOverflowCount;
+    const uint32_t totalReqEvents =
+        (overflowEvents <= UINT32_MAX - reqEvents) ? (reqEvents + overflowEvents) : UINT32_MAX;
 
-    if (outBuffers.bonePoses.Size() < reqBones || outBuffers.events.Size() < reqEvents) {
+    if (outBuffers.bonePoses.Size() < reqBones) {
         AbortWorkingDomainEvaluation(domain);
         return Result<SpineEvaluationOutput>::Failure(
-            MakeBridgeError(ErrorCode::BufferTooSmall, "bone or event output buffer too small", reqBones));
+            MakeBridgeError(ErrorCode::BufferTooSmall, "bone output buffer too small", reqBones));
+    }
+    if (overflowEvents > 0u) {
+        AbortWorkingDomainEvaluation(domain);
+        return Result<SpineEvaluationOutput>::Failure(
+            MakeBridgeError(ErrorCode::BufferTooSmall, "staged Spine event buffer overflow", totalReqEvents));
+    }
+    if (outBuffers.events.Size() < totalReqEvents) {
+        AbortWorkingDomainEvaluation(domain);
+        return Result<SpineEvaluationOutput>::Failure(
+            MakeBridgeError(ErrorCode::BufferTooSmall, "event output buffer too small", totalReqEvents));
     }
 
     // Traverse staged drawOrder slots, running REAL spine::SkeletonClipping + interleave markers.

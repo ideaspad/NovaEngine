@@ -594,6 +594,7 @@ Result<SpineInstanceHandle> SpineBridge2D::CreateInstance(const SpineInstanceCre
     slot.paused = false;
     slot.timeScale = 1.0f;
     slot.skinVersion = 0u;
+    slot.stateMutationVersion = 0u;
     slot.isolatedAfterError = false;
     slot.hasPublishedSnapshot = false;
     slot.lastAdvanceSeq = 0u;
@@ -684,6 +685,7 @@ Result<void> SpineBridge2D::DestroyInstance(SpineInstanceHandle handle) noexcept
     slot->paused = false;
     slot->timeScale = 1.0f;
     slot->skinVersion = 0u;
+    slot->stateMutationVersion = 0u;
     slot->isolatedAfterError = false;
     slot->hasPublishedSnapshot = false;
     slot->lastAdvanceSeq = 0u;
@@ -896,6 +898,7 @@ Result<uint64_t> SpineBridge2D::SetAnimation(SpineInstanceHandle handle,
     slot->trackLastAnimKey[trackIndex] = animationKey;
     slot->trackLastAnimName[trackIndex].Assign(slot->boundAsset.nameTable.FindAnimationName(animationKey));
     slot->trackLastAppliedMix[trackIndex] = (effectiveMix >= 0.0f) ? effectiveMix : 0.0f;
+    InvalidateInFlightAsyncState(*slot);
     const Result<void> evRes = AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
     if (evRes.IsErr()) {
@@ -965,6 +968,7 @@ Result<uint64_t> SpineBridge2D::AddAnimation(SpineInstanceHandle handle,
     slot->trackLastAnimKey[trackIndex] = animationKey;
     slot->trackLastAnimName[trackIndex].Assign(slot->boundAsset.nameTable.FindAnimationName(animationKey));
     slot->trackLastAppliedMix[trackIndex] = (effectiveMix >= 0.0f) ? effectiveMix : 0.0f;
+    InvalidateInFlightAsyncState(*slot);
     const Result<void> evRes = AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
     if (evRes.IsErr()) {
@@ -1020,6 +1024,7 @@ Result<uint64_t> SpineBridge2D::SetEmptyAnimation(SpineInstanceHandle handle,
     slot->trackLastAnimKey[trackIndex] = 0u;
     slot->trackLastAnimName[trackIndex].Clear();
     slot->trackLastAppliedMix[trackIndex] = mixDuration;
+    InvalidateInFlightAsyncState(*slot);
     const Result<void> evRes = AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
     if (evRes.IsErr()) {
@@ -1058,6 +1063,7 @@ Result<void> SpineBridge2D::ClearTrack(SpineInstanceHandle handle, uint32_t trac
     slot->trackLastAnimKey[trackIndex] = 0u;
     slot->trackLastAnimName[trackIndex].Clear();
     slot->trackLastAppliedMix[trackIndex] = 0.0f;
+    InvalidateInFlightAsyncState(*slot);
     return AppendBackendEvents(
         *slot, Span<const nova::spine::SpineTrackEvent>(m_scratchEvents.Data(), immCount), slot->pendingEvents);
 }
@@ -1095,6 +1101,7 @@ Result<void> SpineBridge2D::ClearTracks(SpineInstanceHandle handle) noexcept {
             return evRes;
         }
     }
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1125,6 +1132,7 @@ Result<void> SpineBridge2D::FullReset(SpineInstanceHandle handle) noexcept {
     slot->isolatedAfterError = false;
     slot->pendingEvents.Clear();
     slot->stepEventQueue.Clear();
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1135,6 +1143,7 @@ Result<void> SpineBridge2D::SetMixRuleTable(SpineInstanceHandle handle, const Sp
     }
     slot->mixRuleTable = table;
     slot->hasCustomMixTable = true;
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1149,8 +1158,34 @@ Result<void> SpineBridge2D::SetMixDuration(SpineInstanceHandle handle,
     const Result<void> res = slot->mixRuleTable.SetMixDuration(fromAnim, toAnim, durationSec);
     if (res.IsOk()) {
         slot->hasCustomMixTable = true;
+        InvalidateInFlightAsyncState(*slot);
     }
     return res;
+}
+
+Result<void> SpineBridge2D::SetMixDurationByKey(SpineInstanceHandle handle,
+                                                uint32_t fromAnimKey,
+                                                uint32_t toAnimKey,
+                                                float durationSec) noexcept {
+    InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    if (fromAnimKey == 0u && toAnimKey == 0u) {
+        return SetDefaultMixDuration(handle, durationSec);
+    }
+    if (fromAnimKey == 0u || toAnimKey == 0u) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("both fromAnimKey and toAnimKey must be non-zero"), 2));
+    }
+    const StringView fromName = slot->boundAsset.nameTable.FindAnimationName(fromAnimKey);
+    const StringView toName = slot->boundAsset.nameTable.FindAnimationName(toAnimKey);
+    if (fromName.IsEmpty() || toName.IsEmpty()) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::NotFound, StringView("unknown or ambiguous Spine animation key for mix rule"), 3));
+    }
+    return SetMixDuration(handle, fromName, toName, durationSec);
 }
 
 Result<void> SpineBridge2D::SetDefaultMixDuration(SpineInstanceHandle handle, float durationSec) noexcept {
@@ -1161,6 +1196,7 @@ Result<void> SpineBridge2D::SetDefaultMixDuration(SpineInstanceHandle handle, fl
     const Result<void> res = slot->mixRuleTable.SetDefaultMixDuration(durationSec);
     if (res.IsOk()) {
         slot->hasCustomMixTable = true;
+        InvalidateInFlightAsyncState(*slot);
     }
     return res;
 }
@@ -1278,6 +1314,7 @@ Result<void> SpineBridge2D::SetTimeScale(SpineInstanceHandle handle, float timeS
         return res;
     }
     slot->timeScale = timeScale;
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1385,6 +1422,7 @@ Result<void> SpineBridge2D::ApplyOutfit(SpineInstanceHandle handle,
         slot->activeOverrides[i] = convertedOverrides[i];
     }
     ++slot->skinVersion;
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1456,6 +1494,7 @@ Result<void> SpineBridge2D::ApplyCompositeSkin(SpineInstanceHandle handle,
     }
     slot->activeCompositeSkin = spec;
     ++slot->skinVersion;
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1503,6 +1542,7 @@ Result<void> SpineBridge2D::SetSlotAttachmentOverride(SpineInstanceHandle handle
         slot->activeOverrides[slot->activeOverrideCount++] = ov;
     }
     ++slot->skinVersion;
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1533,6 +1573,7 @@ Result<void> SpineBridge2D::ClearSlotAttachmentOverride(SpineInstanceHandle hand
         }
     }
     ++slot->skinVersion;
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1550,7 +1591,11 @@ Result<void> SpineBridge2D::SetSlotDrawOrder(SpineInstanceHandle handle, Span<co
     if (slot == nullptr) {
         return Result<void>::Failure(MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
     }
-    return m_privateRuntime->SetSlotDrawOrder(slot->privateInstance, slotKeys);
+    const Result<void> res = m_privateRuntime->SetSlotDrawOrder(slot->privateInstance, slotKeys);
+    if (res.IsOk()) {
+        InvalidateInFlightAsyncState(*slot);
+    }
+    return res;
 }
 
 Result<void> SpineBridge2D::SetSlotVisible(SpineInstanceHandle handle, uint32_t slotKey, bool visible) noexcept {
@@ -1558,7 +1603,11 @@ Result<void> SpineBridge2D::SetSlotVisible(SpineInstanceHandle handle, uint32_t 
     if (slot == nullptr) {
         return Result<void>::Failure(MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
     }
-    return m_privateRuntime->SetSlotVisible(slot->privateInstance, slotKey, visible);
+    const Result<void> res = m_privateRuntime->SetSlotVisible(slot->privateInstance, slotKey, visible);
+    if (res.IsOk()) {
+        InvalidateInFlightAsyncState(*slot);
+    }
+    return res;
 }
 
 Result<void> SpineBridge2D::SetClipState(SpineInstanceHandle handle,
@@ -1570,8 +1619,12 @@ Result<void> SpineBridge2D::SetClipState(SpineInstanceHandle handle,
     if (slot == nullptr) {
         return Result<void>::Failure(MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
     }
-    return m_privateRuntime->SetClipState(slot->privateInstance, enabled, contourVertices, endSlotKey,
-                                          forceOverflowForTest);
+    const Result<void> res = m_privateRuntime->SetClipState(slot->privateInstance, enabled, contourVertices, endSlotKey,
+                                                            forceOverflowForTest);
+    if (res.IsOk()) {
+        InvalidateInFlightAsyncState(*slot);
+    }
+    return res;
 }
 
 Result<void> SpineBridge2D::BindBoneAttachment(SpineInstanceHandle handle,
@@ -1720,6 +1773,58 @@ Result<void> SpineBridge2D::QueryBoneSocketTransform(SpineInstanceHandle handle,
     return DecomposeBoneSocketTransform(hostToTarget, slot->boundAsset.coordMapping.ToTransform2D(),
                                         foundBone->skeletonTransform, slot->boundAsset.coordMapping.flipYToDown,
                                         foundBone->active, outSocket);
+}
+
+Result<void> SpineBridge2D::QueryBoneSocketTransformByKey(SpineInstanceHandle handle,
+                                                          uint32_t boneKey,
+                                                          SpineBoneSocketTransform& outSocket,
+                                                          const Transform2D& hostToTarget) const noexcept {
+    const InstanceSlot* slot = ResolveInstance(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidHandle, StringView("invalid SpineInstanceHandle"), 1));
+    }
+    if (boneKey == 0u) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid bone socket key"), 2));
+    }
+    if (!IsTransformFinite(hostToTarget)) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidArgument, StringView("non-finite hostToTarget in bone socket query"), 3));
+    }
+    if (!slot->boundAsset.privateHandle.IsValid()) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::MissingDependency, StringView("Spine asset missing"), 4));
+    }
+    if (!slot->hasPublishedSnapshot || !slot->publishedSnapshot.valid) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::InvalidState, StringView("instance has no published pose snapshot"), 5));
+    }
+    const SpineBonePose* foundBone = nullptr;
+    for (size_t i = 0u; i < slot->publishedSnapshot.bonePoses.Size(); ++i) {
+        if (slot->publishedSnapshot.bonePoses[i].boneKey == boneKey) {
+            if (foundBone != nullptr) {
+                return Result<void>::Failure(
+                    MakeSpineError(ErrorCode::NotFound, StringView("ambiguous bone key in published pose"), boneKey));
+            }
+            foundBone = &slot->publishedSnapshot.bonePoses[i];
+        }
+    }
+    if (foundBone == nullptr) {
+        return Result<void>::Failure(
+            MakeSpineError(ErrorCode::NotFound, StringView("bone socket not found in published pose"), boneKey));
+    }
+    return DecomposeBoneSocketTransform(hostToTarget, slot->boundAsset.coordMapping.ToTransform2D(),
+                                        foundBone->skeletonTransform, slot->boundAsset.coordMapping.flipYToDown,
+                                        foundBone->active, outSocket);
+}
+
+void SpineBridge2D::InvalidateInFlightAsyncState(InstanceSlot& slot) noexcept {
+    ++slot.stateMutationVersion;
+    if (slot.asyncInFlight) {
+        slot.asyncInFlight = false;
+        slot.inFlightRequestSeq = 0u;
+    }
 }
 
 nova::spine::SpineEvaluationBuffers SpineBridge2D::ScratchBuffers(uint32_t effectiveEventCap) noexcept {
@@ -1901,6 +2006,7 @@ Result<void> SpineBridge2D::BindSlotInterleave(SpineInstanceHandle handle,
         slot->interleaveBindings[pos] = tmp;
         --pos;
     }
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -1924,6 +2030,7 @@ Result<void> SpineBridge2D::UnbindSlotInterleave(SpineInstanceHandle handle, uin
         slot->interleaveBindings[i] = slot->interleaveBindings[i + 1u];
     }
     --slot->interleaveBindingCount;
+    InvalidateInFlightAsyncState(*slot);
     return Result<void>::Success();
 }
 
@@ -2220,6 +2327,11 @@ Result<void> SpineBridge2D::AdvanceInstance(SpineInstanceHandle handle,
     if (slot->hasPublishedSnapshot && slot->lastAdvanceSeq == advanceSeq) {
         return Result<void>::Success();
     }
+    // Reject non-monotonic lower advanceSeq so stale frames can never roll back a newer pose (CORE-37 D2).
+    if (slot->hasPublishedSnapshot && advanceSeq < slot->lastAdvanceSeq) {
+        return Result<void>::Failure(MakeSpineError(
+            ErrorCode::StaleLease, StringView("non-monotonic lower advanceSeq rejected"), 5));
+    }
 
     const AssetBinding& asset = slot->boundAsset;
     if (!asset.privateHandle.IsValid()) {
@@ -2431,6 +2543,10 @@ Result<SpineAsyncEvalJob> SpineBridge2D::PrepareAsyncEvalJob(SpineInstanceHandle
         return Result<SpineAsyncEvalJob>::Failure(
             MakeSpineError(ErrorCode::InvalidArgument, StringView("invalid advanceSeq or deltaSeconds"), 5));
     }
+    if (slot->hasPublishedSnapshot && advanceSeq < slot->lastAdvanceSeq) {
+        return Result<SpineAsyncEvalJob>::Failure(
+            MakeSpineError(ErrorCode::StaleLease, StringView("non-monotonic lower advanceSeq rejected"), 5));
+    }
 
     const AssetBinding& asset = slot->boundAsset;
     if (!asset.privateHandle.IsValid()) {
@@ -2470,6 +2586,7 @@ Result<SpineAsyncEvalJob> SpineBridge2D::PrepareAsyncEvalJob(SpineInstanceHandle
     job.advanceSeq = advanceSeq;
     job.requestSeq = requestSeq;
     job.skinVersion = slot->skinVersion;
+    job.stateMutationVersion = slot->stateMutationVersion;
     job.privateInstance = slot->privateInstance;
     job.workingDomain = domainRes.Value();
     job.workingAttachmentAddressTag = addrTag;
@@ -2499,6 +2616,7 @@ Result<void> SpineBridge2D::ExecuteAsyncEvalJob(const SpineAsyncEvalJob& job,
     outResult.advanceSeq = job.advanceSeq;
     outResult.requestSeq = job.requestSeq;
     outResult.skinVersion = job.skinVersion;
+    outResult.stateMutationVersion = job.stateMutationVersion;
     outResult.workingDomain = job.workingDomain;
     outResult.workingDomainReleased = false;
     outResult.status = Error{};
@@ -2669,10 +2787,18 @@ Result<bool> SpineBridge2D::CommitAsyncEvalResult(SpineAsyncEvalResult&& result)
         }
     }
 
-    // Validate session, world, slot, generation, and requestSeq (spine.md §7.1).
+    // Validate session, world, slot, generation, requestSeq, skinVersion, stateMutationVersion,
+    // and monotonic advanceSeq (spine.md §7.1, CORE-37 D1/D2).
     InstanceSlot* slot = ResolveInstance(result.instance);
     if (slot == nullptr || slot->session != result.session || slot->worldKey != result.worldKey ||
-        !slot->asyncInFlight || slot->inFlightRequestSeq != result.requestSeq) {
+        !slot->asyncInFlight || slot->inFlightRequestSeq != result.requestSeq ||
+        slot->skinVersion != result.skinVersion ||
+        slot->stateMutationVersion != result.stateMutationVersion ||
+        (slot->hasPublishedSnapshot && result.advanceSeq < slot->lastAdvanceSeq)) {
+        if (slot != nullptr && slot->asyncInFlight && slot->inFlightRequestSeq == result.requestSeq) {
+            slot->asyncInFlight = false;
+            slot->inFlightRequestSeq = 0u;
+        }
         ++m_diagnostics.staleAsyncResultsDropped;
         return Result<bool>::Success(false);
     }

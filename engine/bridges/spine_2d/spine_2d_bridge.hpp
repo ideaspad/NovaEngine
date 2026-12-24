@@ -147,6 +147,7 @@ struct SpineAsyncEvalJob {
     uint64_t advanceSeq = 0u;
     uint64_t requestSeq = 0u;
     uint32_t skinVersion = 0u;
+    uint64_t stateMutationVersion = 0u;
     nova::spine::SpineInstanceHandle privateInstance{};
     nova::spine::SpineWorkingDomainHandle workingDomain{};
     uintptr_t workingAttachmentAddressTag = 0u;
@@ -170,6 +171,7 @@ struct SpineAsyncEvalResult {
     uint64_t advanceSeq = 0u;
     uint64_t requestSeq = 0u;
     uint32_t skinVersion = 0u;
+    uint64_t stateMutationVersion = 0u;
     nova::spine::SpineWorkingDomainHandle workingDomain{};
     bool workingDomainReleased = false;
     Error status{};
@@ -261,6 +263,10 @@ public:
                                               StringView fromAnim,
                                               StringView toAnim,
                                               float durationSec) noexcept;
+    [[nodiscard]] Result<void> SetMixDurationByKey(SpineInstanceHandle handle,
+                                                   uint32_t fromAnimKey,
+                                                   uint32_t toAnimKey,
+                                                   float durationSec) noexcept;
     [[nodiscard]] Result<void> SetDefaultMixDuration(SpineInstanceHandle handle, float durationSec) noexcept;
     [[nodiscard]] Result<float> QueryMixDuration(SpineInstanceHandle handle,
                                                  StringView fromAnim,
@@ -328,6 +334,11 @@ public:
     [[nodiscard]] Result<void> QueryBoneSocketTransform(
         SpineInstanceHandle handle,
         StringView boneName,
+        SpineBoneSocketTransform& outSocket,
+        const Transform2D& hostToTarget = Transform2D::Identity()) const noexcept;
+    [[nodiscard]] Result<void> QueryBoneSocketTransformByKey(
+        SpineInstanceHandle handle,
+        uint32_t boneKey,
         SpineBoneSocketTransform& outSocket,
         const Transform2D& hostToTarget = Transform2D::Identity()) const noexcept;
 
@@ -480,6 +491,7 @@ private:
         bool paused = false;
         float timeScale = 1.0f;
         uint32_t skinVersion = 0u;
+        uint64_t stateMutationVersion = 0u;
         bool isolatedAfterError = false;
         bool hasPublishedSnapshot = false;
         uint64_t lastAdvanceSeq = 0u;
@@ -525,6 +537,7 @@ private:
                                                        const Transform2D& hostToTarget,
                                                        uint32_t currentHostGeneration, bool allowInitial) noexcept;
     [[nodiscard]] Result<void> CacheInitialBones(InstanceSlot& slot) noexcept;
+    void InvalidateInFlightAsyncState(InstanceSlot& slot) noexcept;
     [[nodiscard]] nova::spine::SpineEvaluationBuffers ScratchBuffers(uint32_t eventCapacity) noexcept;
     [[nodiscard]] Result<void> FlushDeferredCommandsForInstance(InstanceSlot& slot) noexcept;
     [[nodiscard]] Result<void> AppendBackendEvents(const InstanceSlot& inst,

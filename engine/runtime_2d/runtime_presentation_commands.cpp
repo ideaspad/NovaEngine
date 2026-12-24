@@ -314,6 +314,77 @@ Result<void> Runtime2DAppImpl::PreflightStagedPresentationCommands(
             }
         }
 
+        // Strict Spine & slot-insertion key preflight (CORE-08): reject >UINT32_MAX keys,
+        // misplaced key lanes, invalid composite skin counts, and mixed localRef/UUID addressing
+        // BEFORE committing the fixed step so gameplay and receipts roll back atomically.
+        auto rejectPreflight = [&](ErrorCode code, const char* msg) noexcept -> Result<void> {
+            b.stagedStepCmds.Clear();
+            b.stagedAssemblyCmds.Clear();
+            b.batchEntities.Clear();
+            return Result<void>::Failure(MakeRuntimeError(code, msg, op1));
+        };
+        const bool hasExplicitUuid = (cmd.uuidHigh != 0u || cmd.uuidLow != 0u);
+        switch (cmd.opcode) {
+            case ScriptUnifiedOpCode::PresSpinePlayTrack:
+                if (hasExplicitUuid && cmd.targetLocalRef != 0u) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpinePlayTrack mixed localRef and UUID");
+                }
+                if (cmd.keyB == 0u || cmd.keyB > UINT32_MAX || cmd.keyA != 0u || cmd.u32A >= 16u ||
+                    (cmd.flags & static_cast<uint16_t>(~3u)) != 0u) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpinePlayTrack key/track/flags out of range");
+                }
+                break;
+            case ScriptUnifiedOpCode::PresSpineSetSkin:
+                if (hasExplicitUuid && cmd.targetLocalRef != 0u) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineSetSkin mixed localRef and UUID");
+                }
+                if (cmd.flags == 0u) {
+                    if (cmd.keyB == 0u || cmd.keyB > UINT32_MAX || cmd.keyA != 0u) {
+                        return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineSetSkin key out of 32-bit range or misplaced");
+                    }
+                } else if (cmd.flags <= 4u) {
+                    const uint32_t k0 = static_cast<uint32_t>(cmd.keyB & UINT64_C(0xFFFFFFFF));
+                    const uint32_t k1 = static_cast<uint32_t>((cmd.keyB >> 32u) & UINT64_C(0xFFFFFFFF));
+                    const uint32_t k2 = static_cast<uint32_t>(cmd.keyA & UINT64_C(0xFFFFFFFF));
+                    const uint32_t k3 = static_cast<uint32_t>((cmd.keyA >> 32u) & UINT64_C(0xFFFFFFFF));
+                    const uint32_t layers[4] = {k0, k1, k2, k3};
+                    for (uint32_t l = 0u; l < 4u; ++l) {
+                        if (l < cmd.flags && layers[l] == 0u) {
+                            return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineSetSkin composite layer key is zero");
+                        }
+                        if (l >= cmd.flags && layers[l] != 0u) {
+                            return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineSetSkin unused composite lane is non-zero");
+                        }
+                    }
+                } else {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineSetSkin invalid composite layer count");
+                }
+                break;
+            case ScriptUnifiedOpCode::PresSpineBindSocket:
+                if (hasExplicitUuid && cmd.targetLocalRef != 0u) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineBindSocket mixed localRef and UUID");
+                }
+                if (cmd.keyA == 0u || cmd.keyA > UINT32_MAX || cmd.keyB != 0u) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineBindSocket key out of 32-bit range or misplaced");
+                }
+                break;
+            case ScriptUnifiedOpCode::PresSpineSplitSlot:
+                if (hasExplicitUuid && cmd.targetLocalRef != 0u) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineSplitSlot mixed localRef and UUID");
+                }
+                if (cmd.keyA == 0u || cmd.keyA > UINT32_MAX || cmd.keyB != 0u) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresSpineSplitSlot key out of 32-bit range or misplaced");
+                }
+                break;
+            case ScriptUnifiedOpCode::PresOrderInsertAtSlot:
+                if (cmd.keyA == 0u || cmd.keyA > UINT32_MAX) {
+                    return rejectPreflight(ErrorCode::InvalidArgument, "PresOrderInsertAtSlot slot key out of 32-bit range");
+                }
+                break;
+            default:
+                break;
+        }
+
         presentation::StagedPresentationCommand ac{};
         const ScriptOpBudgetDomain dom = GetUnifiedOpBudgetDomain(cmd.opcode);
         if (dom == ScriptOpBudgetDomain::Scene) {
@@ -581,22 +652,53 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
             case ScriptUnifiedOpCode::PresSpineBindSocket:
             case ScriptUnifiedOpCode::PresSpineSplitSlot: {
                 if (!b.spineActors || !b.presentationScene || !b.activeProfileConfig.enableSpine) break;
-                const auto* host = b.FindBatchEntity(cmd.targetLocalRef);
-                if (!host) {
+                EntityRef hostEntity{};
+                EntityUUID hostUuid{};
+                uint64_t hostAssetGuid = 0u;
+                if (cmd.targetLocalRef != 0u) {
+                    const auto* host = b.FindBatchEntity(cmd.targetLocalRef);
+                    if (!host) {
+                        rcpt.errorCode = mapNonOkContractError(ErrorCode::InvalidHandle);
+                        break;
+                    }
+                    hostEntity = host->entity;
+                    hostUuid = host->uuid;
+                    hostAssetGuid = host->assetGuid;
+                } else if (cmd.uuidHigh != 0u || cmd.uuidLow != 0u) {
+                    hostUuid = EntityUUID{cmd.uuidHigh, cmd.uuidLow};
+                    hostEntity = b.presentationScene->ResolveUuid(hostUuid);
+                    if (!b.presentationScene->IsAlive(hostEntity)) {
+                        rcpt.errorCode = mapNonOkContractError(ErrorCode::InvalidHandle);
+                        break;
+                    }
+                    hostAssetGuid = b.spineActors->ActorAssetGuid(*b.presentationScene, hostEntity);
+                    if (hostAssetGuid == 0u) {
+                        hostAssetGuid = cmd.assetGuid;
+                    }
+                } else {
                     rcpt.errorCode = mapNonOkContractError(ErrorCode::InvalidHandle);
                     break;
                 }
                 internal::SpineActionRequest action{};
-                action.entity = host->entity;
-                action.uuid = host->uuid;
-                action.assetGuid = host->assetGuid;
+                action.entity = hostEntity;
+                action.uuid = hostUuid;
+                action.assetGuid = hostAssetGuid;
                 action.track = cmd.u32A;
                 action.mixSeconds = cmd.f2;
                 action.loop = (cmd.flags & 1u) != 0u;
+                action.useMixRuleTable = (cmd.opcode == ScriptUnifiedOpCode::PresSpinePlayTrack) && ((cmd.flags & 2u) != 0u);
                 action.splitOrder = cmd.i32A;
                 action.key = cmd.keyB;
                 if (cmd.opcode == ScriptUnifiedOpCode::PresSpineSetSkin) {
                     action.action = internal::SpineAction::Skin;
+                    if (cmd.flags >= 1u && cmd.flags <= 4u) {
+                        action.skinKeyCount = cmd.flags;
+                        action.skinKeys[0u] = static_cast<uint32_t>(cmd.keyB & UINT64_C(0xFFFFFFFF));
+                        action.skinKeys[1u] = static_cast<uint32_t>((cmd.keyB >> 32u) & UINT64_C(0xFFFFFFFF));
+                        action.skinKeys[2u] = static_cast<uint32_t>(cmd.keyA & UINT64_C(0xFFFFFFFF));
+                        action.skinKeys[3u] = static_cast<uint32_t>((cmd.keyA >> 32u) & UINT64_C(0xFFFFFFFF));
+                        action.key = action.skinKeys[0u];
+                    }
                 } else if (cmd.opcode == ScriptUnifiedOpCode::PresSpineBindSocket) {
                     action.action = internal::SpineAction::Socket;
                     action.key = cmd.keyA;
@@ -1495,6 +1597,123 @@ Result<tween::TweenInspectInfo> InspectRuntimeTween(const Runtime2DApp& app, twe
     }
     return impl->livePresentation.bundle->tweenEngine->Inspect(handle);
 }
+
+#if defined(NOVA_ENABLE_SPINE) && NOVA_ENABLE_SPINE
+namespace {
+
+struct ResolvedLiveSpineActor {
+    internal::RuntimeSpine* spine = nullptr;
+    const scene::PresentationScene* scene = nullptr;
+    EntityRef entity{};
+};
+
+[[nodiscard]] Result<ResolvedLiveSpineActor> ResolveLiveSpineActor(const Runtime2DApp& app, EntityUUID actorUuid,
+                                                                   uint32_t diagPos) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", diagPos);
+    }
+    if (!actorUuid.Valid()) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument, "Spine actor UUID must be non-zero", diagPos);
+    }
+    Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation runtime unavailable", diagPos);
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (!b.activeProfileConfig.enableSpine || !b.spineActors || !b.presentationScene ||
+        b.presentationScene->World() != impl->activeWorldKey) {
+        return MakeRuntimeError(ErrorCode::UnsupportedPlatform, "Spine runtime unavailable for active world", diagPos);
+    }
+    const EntityRef entity = b.presentationScene->ResolveUuid(actorUuid);
+    if (!b.presentationScene->IsAlive(entity) || !b.spineActors->HasLiveActor(*b.presentationScene, entity)) {
+        return MakeRuntimeError(ErrorCode::NotFound, "live Spine actor not found in active world", diagPos);
+    }
+    return ResolvedLiveSpineActor{b.spineActors.Get(), b.presentationScene.Get(), entity};
+}
+
+} // namespace
+
+Result<void> SetRuntimeSpineMixRuleTable(Runtime2DApp& app, EntityUUID actorUuid,
+                                         const spine_2d::SpineMixRuleTable& table) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 180u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->SetMixRuleTable(*resolved.Value().scene, resolved.Value().entity, table);
+}
+
+Result<void> SetRuntimeSpineMixDuration(Runtime2DApp& app, EntityUUID actorUuid, StringView fromAnim,
+                                        StringView toAnim, float durationSec) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 181u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->SetMixDuration(*resolved.Value().scene, resolved.Value().entity, fromAnim, toAnim,
+                                                  durationSec);
+}
+
+Result<void> SetRuntimeSpineDefaultMixDuration(Runtime2DApp& app, EntityUUID actorUuid, float durationSec) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 182u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->SetDefaultMixDuration(*resolved.Value().scene, resolved.Value().entity, durationSec);
+}
+
+Result<float> QueryRuntimeSpineLastAppliedMixDuration(const Runtime2DApp& app, EntityUUID actorUuid,
+                                                      uint32_t trackIndex) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 183u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->QueryLastAppliedMixDuration(*resolved.Value().scene, resolved.Value().entity,
+                                                               trackIndex);
+}
+
+Result<uint64_t> PlayRuntimeSpineAnimationByName(Runtime2DApp& app, EntityUUID actorUuid, uint32_t trackIndex,
+                                                 StringView animName, bool loop, float mixDurationOverride) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 184u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->PlayAnimationByName(*resolved.Value().scene, resolved.Value().entity, trackIndex,
+                                                       animName, loop, mixDurationOverride);
+}
+
+Result<void> ApplyRuntimeSpineCompositeSkin(Runtime2DApp& app, EntityUUID actorUuid,
+                                            const spine_2d::SpineCompositeSkinSpec& spec) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 185u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->ApplyCompositeSkin(*resolved.Value().scene, resolved.Value().entity, spec);
+}
+
+Result<spine_2d::SpineCompositeSkinSpec> QueryRuntimeSpineActiveCompositeSkin(const Runtime2DApp& app,
+                                                                              EntityUUID actorUuid) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 186u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->QueryActiveCompositeSkin(*resolved.Value().scene, resolved.Value().entity);
+}
+
+Result<void> QueryRuntimeSpineBoneSocketTransform(const Runtime2DApp& app, EntityUUID actorUuid, StringView boneName,
+                                                  spine_2d::SpineBoneSocketTransform& outSocket) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 187u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->QueryBoneSocketTransform(*resolved.Value().scene, resolved.Value().entity, boneName,
+                                                            outSocket);
+}
+
+Result<uint32_t> DrainRuntimeSpineAnimationEvents(Runtime2DApp& app, EntityUUID actorUuid,
+                                                  Span<spine_2d::SpineAnimationEvent> outEvents) noexcept {
+    const auto resolved = ResolveLiveSpineActor(app, actorUuid, 188u);
+    if (resolved.IsErr()) return resolved.GetError();
+    return resolved.Value().spine->DrainAnimationEvents(*resolved.Value().scene, resolved.Value().entity, outEvents);
+}
+
+Result<spine_2d::SpineDiagnostics> QueryRuntimeSpineDiagnostics(const Runtime2DApp& app) noexcept {
+    if (!app.IsInitialized()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 189u);
+    }
+    const Runtime2DAppImpl* impl = internal::LookupRuntimeImplByRenderer(app.Renderer());
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "presentation runtime unavailable", 189u);
+    }
+    const auto& b = *impl->livePresentation.bundle;
+    if (!b.activeProfileConfig.enableSpine || !b.spineActors) {
+        return MakeRuntimeError(ErrorCode::UnsupportedPlatform, "Spine runtime unavailable", 189u);
+    }
+    return b.spineActors->Diagnostics();
+}
+#endif
 
 } // namespace presentation
 

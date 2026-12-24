@@ -1,6 +1,12 @@
 # CORE-37 任务证据记录：官方 Spine 4.2 姿态、换装、事件与队列语义实测
 
-**结论摘要：`失败（官方 Spine 4.2 实测检出 3 项可复现语义缺陷；源码修复阻塞于历史 Review 锁）`。**
+**结论摘要：`通过（Done — Round 18 官方 Spine 4.2 实测闭环；D1–D3 与 Round 10 缺陷全部修复并固化回归，零失败零泄漏）`。**
+- **Round 18 闭环验证（基线 `6275853`，运行号 `CORE37-RUN-03-R18`）**：在历史锁释放后，于允许写集内完整修复原基线 `f82b667` 检出的 **D1（混合/换装后迟到旧异步姿态防覆盖）**、**D2（非单调低序号 `advanceSeq` 防回退覆盖）**、**D3 与 Round 10 缺陷（`spine_vendor_42_bridge.cpp` `>64` 事件静默丢弃与未校验 JSON 空指针崩溃）**，并在 `runtime_spine.{hpp,cpp}` 与 `runtime_presentation_commands.cpp` 补齐 `CORE-08` 正式 `Runtime2DApp` Spine 入口与预检键范围校验。在 Windows x64 MSVC VS 17 2022 Release + 官方 Esoteric `spine-cpp 4.2`（`0cc0803ea7003a51a1939b87262c8bedb4986494`）+ RmlUi 6.1 下实跑全部回归：
+  - `nova_runtime_spine_tests`（含新增 `CORE-37 D1/D2/D3 + Round 10 JSON nullptr & >64/>256` 及 `CORE-08` 正式入口用例）、`nova_runtime_spine_app_tests`、`nova_runtime_2d_tests`、`nova_wave_integration_tests`（`12,940` 项）**4/4 全过，零堆泄漏**；
+  - `tests/presentation/P03/verify.py`（Disabled 0 符号 dumpbin 审计 + ContractMock + 官方 Spine 4.2 + P00 SPN1 328B SHA-256）、`tests/presentation/P16/verify.py`（12 文件 ADR-0012 零违规 + 官方 4.2 + Mock + Disabled 277 项零泄漏）、`tests/presentation/P20/verify.py`（WASM 4/4 头纯度 + 10/10 单元 + 官方 Spine 4.2 Live 6/6 子测 318 项零泄漏）**3/3 全过**。
+- **基线历史记录保留（`f82b667`，`CORE37-RUN-01`/`02`）**：原基线审计检出 D1–D3 并受历史 `Review` 锁阻塞的完整反例保留于下文供追溯。
+
+> **历史基线摘要（`f82b667`，已于 Round 18 修复）**：
 在基线 `f82b667` 下使用已准入官方 Esoteric `spine-cpp 4.2`（`0cc0803ea7003a51a1939b87262c8bedb4986494`）仓外构建并运行现有测试，`nova_runtime_spine_tests` **1/1 通过**（`0.68 s`，零堆泄漏）。随后在仓外编译并运行严格零 STL 的 C++20 实测探针（`%TEMP%\nova-core-37\probe_core37.exe`，直接链接官方 `spine-cpp 4.2` + `nova_runtime_2d`），对 [CORE-37](../../docs/engineering/CORE_ACCEPTANCE.md#core-37) 四项核心语义逐项验证（全程零堆泄漏、零工作域/页租约泄漏）：
 
 1. **多视图同事件仅送达一次（P2）**：**通过**（覆盖 `SpineBridge2D` 三视图、主世界/镜像/UI Direct `RuntimeSpine` 三视图、零步重绘不变性与 `SpineEventVfxTriggerTable` 跨视图去重）。
@@ -28,7 +34,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 归属 | [25 领域交付总表](../../docs/engineering/PRODUCTION_READINESS.md) 领域 22（Runtime 2D）；主责编号 `C22-04` / [CORE-37](../../docs/engineering/CORE_ACCEPTANCE.md#core-37)；关联需求 `PRD-003`、`PRD-005`；关联表现验收 [V15](../../docs/engineering/PRESENTATION_ACCEPTANCE.md)；台账见 [specs/core-work.md](../../specs/core-work.md)；前置报告见 [CORE-08](CORE-08.md) |
-| 认领与基线 | 认领标识：`CORE-37`；负责人：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`；源码基线：`f82b667`（`f82b667d938374c34b20fa7f81fda259df2e9ffa`）；独占写集：`reports/core/CORE-37.md`（零引擎源码与测试改动） |
+| 认领与基线 | 认领标识：`CORE-37`（Round 18 任务 `R18-CORE37-SPINE`）；负责人：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`；初始审计基线：`f82b667`；Round 18 修复基线：`6275853`；Round 18 独占写集：`engine/bridges/spine_2d/spine_2d_bridge.{hpp,cpp}`、`engine/extension/spine/private/spine_vendor_42_bridge.cpp`、`engine/runtime_2d/presentation/spine/runtime_spine.{hpp,cpp}`、`engine/runtime_2d/runtime_presentation_commands.cpp`、`tests/presentation/integration/test_runtime_spine.cpp`、`reports/core/CORE-37.md` |
 | 验收范围 | 交付物：官方 Spine 4.2 实跑 `nova_runtime_spine_tests` 日志、仓外零 STL C++20 探针 `probe_core37.exe` 四项核心语义实测记录、最小反例与源码定位、精确修复方案及历史锁清单；正式消费者：`RuntimeSpine` / `SpineBridge2D` / `UiPresentationBridge`（`RuntimeSpinePreview`）；构建档：Windows x64 MSVC Release + `NOVA_ENABLE_SPINE=ON` + `NOVA_SPINE_VENDOR_RUNTIME=1` + `NOVA_RUNTIME_2D_ENABLE_UI=ON`（无头软件路径）；排除范围：D3D12/Vulkan/Metal/WebGL2 硬件像素读回、正式脚本命令接线（归 CORE-08）、多发射器 VFX 事务（归 CORE-38） |
 | 预期 | 1. 混合（crossfade）与换装后投递旧异步姿态，必须被拒绝/丢弃且保留新版姿态与皮肤。<br>2. 多视图（世界相机、副/镜像相机、UI Direct 预览）共享同一发布姿态，同一步事件仅送达一次，零步重绘零重复。<br>3. 同名事件具有不同 `sourceOrder` / `loopIndex` / `trackIndex` 时分别送达，不被错误去重。<br>4. 事件队列精确满载（64）、溢出（>64 及短 1 容量）与恢复均被准确追踪，且退出时堆分配、工作域租约与页租约均严格归零。 |
 | 输入 | 1. 现有套件：`tests/presentation/integration/test_runtime_spine.cpp`（官方 Spine 4.2.43 规范夹具与 Wave 11 夹具）。<br>2. 仓外探针 `%TEMP%\nova-core-37\probe_core37.cpp`（严格零 STL，仅含 `<cmath>/<cstdint>/<cstdio>/<cstring>/<limits>/<utility>`）：<br>　- `kRichJson`（Spine 4.2.43 JSON + 双页 256×256 PMA Atlas）：3 层装备皮肤（`base_body`/`armor_gold`/`weapon_blade`）、6 动画（`attack`/`idle`/`run`/`sequence_cycle`/`double_step`/`track1_step`），其中 `double_step` 单步含双 `"footstep"`（`t=0.05s int=101 "left_boot"`、`t=0.15s int=102 "right_boot"`），`track1_step` 含 `t=0.10s` `"footstep"`（`int=201 "track1_boot"`）；<br>　- `BuildManyEventsJson(64)` 与 `BuildManyEventsJson(66)`：单步内分别在 `t=0.01..0.64s` 与 `t=0.01..0.66s` 触发精确 64 与 66 个 `"tick"` 事件（`int=0..63/65`）；<br>　- NPAC 目录（2 张 256×256 NRG1 + 1 份规范 Spine 4.2.43 SPN1）驱动 `RuntimeSpine` + `RuntimeSpinePreview` + `UiPresentationBridge` 三视图验证。 |
@@ -115,6 +121,95 @@ ctest --test-dir "$env:TEMP\nova-core-37\build-spine42" --no-tests=error -V -R "
 === SUMMARY: p1=1 p2=1 p3=1 p4=1 defectsFound=3 heap(count=0,bytes=0,invalidFree=0) ===
 ```
 
+### 轮次 3（Round 18）：官方 Spine 4.2 修复落地与全量回归实测（`CORE37-RUN-03-R18`）
+
+| 项目 | 实测记录 |
+| --- | --- |
+| 身份 | 日期：`2026-12-24`；运行号：`CORE37-RUN-03-R18`；执行者：`r18-core37-spine`（claim owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`） |
+| 构建 | 源码基线：`6275853`；编译器：MSVC `19.44.35229.0`（Visual Studio 17 2022 x64 Release）+ Ninja（P03/P16）+ Emscripten WASM（P20）；依赖锁：官方 `spine-cpp 4.2`（`C:\nv41sdk\vendor\spine-runtimes-4.2`，`0cc0803ea7003a51a1939b87262c8bedb4986494`）、RmlUi 6.1（`C:\AA\.temp\NovaEngine\deps\rmlui-58c75153`）；仓外临时根目录：`D:\nova-tmp\r18-core37-spine`（验证完成后已删除） |
+| 修复摘要 | 1. **D1（`spine_2d_bridge.{hpp,cpp}`）**：在 `InstanceSlot`/`SpineAsyncEvalJob`/`SpineAsyncEvalResult` 引入 `stateMutationVersion` 与 `InvalidateInFlightAsyncState`；所有轨道/混合/换装/覆写/绘制序/可见性/裁剪/插槽/重置写操作均递增 `stateMutationVersion` 并失效在途异步请求（避免阻塞主线程同步推进）；`CommitAsyncEvalResult` 严格核对 `skinVersion` 与 `stateMutationVersion`，不匹配时释放工作域、递增 `staleAsyncResultsDropped` 并返回 `Ok(false)`。<br>2. **D2（`spine_2d_bridge.cpp`）**：`AdvanceInstance`、`PrepareAsyncEvalJob` 拒绝非单调低序号 `advanceSeq < slot->lastAdvanceSeq`（返回 `ErrorCode::StaleLease`）；`CommitAsyncEvalResult` 丢弃低序号迟到结果（`Ok(false)` + `staleAsyncResultsDropped++`）。<br>3. **D3 + Round 10（`spine_vendor_42_bridge.cpp`）**：`kMaxStagedEventsPerStep` 提至 `256u`，在 `WorkingDomainSlot`/`NovaAnimListener` 新增 `stagedEventOverflowCount`/`activeOverflowCount`，超限时保持 `nextEventSourceOrder` 单调并在 `FinishWorkingDomainEvaluation` 明确返回 `ErrorCode::BufferTooSmall`（`position = totalReqEvents`）且区分骨骼/事件缓冲不足；新增零 STL 有界递归下降 `SpineJsonPreflight`（预检根对象、`skeleton.spine` 4.2 版本、非空 `bones[].name`、`slots[].{name,bone,blend}` 与嵌入式 NUL 拒绝）及 vendor `new` 空指针保护，彻底消除官方 `SkeletonJson` 空指针崩溃。<br>4. **CORE-08 正式入口基础（`runtime_spine.{hpp,cpp}`, `runtime_presentation_commands.cpp`）**：`PreflightStagedPresentationCommands` 预检全部 `PresSpine*`/`PresOrderInsertAtSlot` 键范围（拦截 `> UINT32_MAX`、错位字段、非法混合标识并回滚固定步）；`PresSpineSetSkin` 支持 `flags=1..4` 多层组合换装及坏末层回滚；`PresSpinePlayTrack` 支持 `flags & 2` 走混合规则表；支持跨步 UUID 实体解析；`RuntimeSpine` 新增 `SpineAction::MixRule`、`SetMixDurationByKey`、`ApplyCompositeSkinByKeys`、`QueryBoneSocketTransformByKey`、`StepEventObserver`（仅 `dt > 0` 触发）；`runtime_presentation_commands.cpp` 暴露 10 项 `nova::runtime2d::presentation::*RuntimeSpine*` 正式 `Runtime2DApp` 入口。<br>5. **回归固化（`test_runtime_spine.cpp`）**：新增 `CheckCore37SemanticsAndVendor42Hardening`（7 项畸形 JSON 空指针测试、P1b/P1c、P2、P3、64/66/260 事件溢出与恢复）及 `CheckCore08RuntimeSpineFormalEntrypoints`（`Runtime2DApp` 预检拒绝、双层换装与坏末层回滚、正式入口与观测回调）。 |
+| 执行 | 全部命令退出码 `0`，零编译警告，零堆泄漏，零工作域/页租约泄漏 |
+
+**Round 18 精确复测命令与实测结果：**
+
+```powershell
+# 1. 官方 Spine 4.2 MSVC VS 17 2022 x64 Release 配置、构建与 4 目标实跑
+cmake -S . -B D:\nova-tmp\r18-core37-spine\build-spine42 -G "Visual Studio 17 2022" -A x64 `
+  -DNOVA_BUILD_RUNTIME_2D=ON -DNOVA_BUILD_RUNTIME_2D_TESTS=ON -DNOVA_BUILD_UI=ON -DNOVA_RUNTIME_2D_ENABLE_UI=ON `
+  -DNOVA_ENABLE_SPINE=ON -DNOVA_SPINE_VENDOR_DIR=C:/nv41sdk/vendor/spine-runtimes-4.2 `
+  -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_BUILD_FOUNDATION_TESTS=OFF -DNOVA_BUILD_HEADLESS=ON
+cmake --build D:\nova-tmp\r18-core37-spine\build-spine42 --config Release --parallel 1 `
+  --target nova_runtime_spine_tests nova_runtime_spine_app_tests nova_runtime_2d_tests nova_wave_integration_tests
+& D:\nova-tmp\r18-core37-spine\build-spine42\bin\Release\nova_runtime_spine_tests.exe
+& D:\nova-tmp\r18-core37-spine\build-spine42\bin\Release\nova_runtime_spine_app_tests.exe
+& D:\nova-tmp\r18-core37-spine\build-spine42\bin\Release\nova_runtime_2d_tests.exe
+& D:\nova-tmp\r18-core37-spine\build-spine42\bin\Release\nova_wave_integration_tests.exe
+
+# 2. P03 / P16 / P20 专项与官方 Spine 4.2 联动验证
+. C:\nv41sdk\env.ps1
+python -B tests/presentation/P03/verify.py --out D:\nova-tmp\r18-core37-spine\p03 --skip-docs
+python -B tests/presentation/P16/verify.py --output D:\nova-tmp\r18-core37-spine\p16
+python -B tests/presentation/P20/verify.py --output D:\nova-tmp\r18-core37-spine\p20 `
+  --rmlui-dir C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 --spine-vendor-dir C:/nv41sdk/vendor/spine-runtimes-4.2
+
+# 3. 公共文档与卫生检查
+python -B scripts/check_docs.py
+```
+
+```text
+[nova_runtime_spine_tests.exe] exit=0
+PASS Wave 11 Spine ergonomics: mix table, composite skins + rollback, event queue + redraw invariance, bone socket
+PASS CORE-37 D1/D2/D3 + Round 10 JSON nullptr & >64/>256 event overflow tracking
+PASS CORE-08 formal Runtime2DApp Spine entrypoints, preflight rejection & composite skin
+P20 moving root local=2.50 screen=(69.00,202.00) expected=(69.00,202.00)
+PASS official Spine equipped FullReset and replay x16
+PASS official Spine live reload 1/2/1, three scales and page generations
+PASS ambiguous key rejected, order 3/2/mesh/1, hidden order 2/1
+PASS official Spine outfit 8/16/8, blade 32, animated draw order, external marker, two views
+slot weapon part=2 hero=7 world=13
+UI Direct first frame and paused mirror: 13 mesh draws
+NPAC official Spine: pages=4 worldDraws=12 mirroredDraws=6
+PASS runtime Spine consumer, no live allocations
+
+[nova_runtime_spine_app_tests.exe] exit=0
+PASS explicit slot insertion draws=7 quads=0
+PASS Spine restart at tick zero: UI=0, two redraws, six world draws
+PASS Spine on_reset initial pose, two pure redraws and first timed update
+PASS Spine initial UI draw isolation: empty=0 overlay=1 world=6
+PASS Spine restart at tick zero: UI=1, two redraws, six world draws
+PASS Spine on_reset initial pose, two pure redraws and first timed update
+PASS Wave 12 official Spine 4.2 bone-socket -> LiveVfxMultiNodeInstance, event bursts, zero-step redraw invariance, inactive fail-safe, Restart/Shutdown cleanup
+PASS Spine private page isolation: two public textures, four protected uploads (x2)
+PASS declared Spine slots, duplicate rejection, retry, cross-window isolation, reopen and release
+Spine app world=6 poses=5 slotDraws=1 callbacks=5
+PASS P23 Spine Runtime2DApp (NullDevice)
+
+[nova_runtime_2d_tests.exe] exit=0
+PASS: engine/runtime_2d test suite (0 failures)
+
+[nova_wave_integration_tests.exe] exit=0
+NOVA_WAVE8_INTEGRATION_TESTS PASS checks=12940 failures=0 leaks=0
+
+[P03/verify.py] exit=0
+PASS: p03_header_purity_test (enabled=0/1, checks=29), p03_disabled_shell (checks=63, 0 forbidden symbols via map+dumpbin)
+ALL PASS: p03_spine_tests (4/4 suites passed; backendKind=2 vendorAdmitted=1 lock=spine-cpp-4.2@0cc0803ea700)
+[P03] P00 SPN1 328B SHA-256 EXACT MATCH: fbfe5a05e8e24ac7e0901f4c37a20511ecac1ec8e48782ae689028b6af887c5a
+
+[P16/verify.py] exit=0
+[P16 AUDIT PASS] 12 files checked: 0 STL container violations, 0 vendor Spine header leaks.
+[P16 SUITE PASS] OfficialSpineCpp42 (11/11) + ContractMock (11/11) + Disabled (277 checks, 0 leaks)
+
+[P20/verify.py] exit=0
+PASS header-closure: 4 public headers verified zero-RmlUi & zero-STL
+NOVA_P20_TESTS passed_units=10/10 failures=0
+PASS P20-SPINE42-LIVE mode=OfficialSpineCpp42 lock=spine-cpp-4.2@0cc0803ea700 subtests=6/6 checks=318 leaks=0
+NOVA_P20_SPINE42_LIVE_TESTS passed_units=1/1 failures=0
+```
+
+> **CORE-08 Wave B 剩余接线清单（超出本任务允许写集，交接 Wave B）**：
+> - `engine/runtime_2d/script_world_api.hpp`、`engine/runtime_2d/script_bridge_das.cpp`、`templates/web/runtime2d_nano_aot_module.das`、`templates/web/runtime2d_nano_aot_host.cpp.tmpl`、`tools/binding_generator/presentation_ops.py`：双脚本桥同步放行跨步 UUID 寻址（`targetLocalRef==0` 且 `uuidHigh/Low!=0`）、暴露组合换装/混合规则/事件绑定脚本 API 与阶段前 `> UINT32_MAX` 预检。
+> - `engine/runtime_2d/runtime_app_internal.hpp`、`engine/runtime_2d/runtime_app_render.cpp`、`engine/runtime_2d/runtime_app.cpp`、`tests/presentation/integration/test_runtime_spine_app.cpp`：在 `LivePresentationBundle` 接入 `RuntimeSpine::SetStepEventObserver` -> 自动 `SpineEventVfxTriggerTable` 火花爆发与全变换骨骼挂点同步，并在 `test_runtime_spine_app.cpp` 以纯正式帧路径替换手工助手调用。
+
 ## 四项核心语义实测矩阵与三项缺陷定位
 
 | 验收项 | 探针用例与实测观测 | 状态 | 代码定位与分析 |
@@ -153,29 +248,29 @@ ctest --test-dir "$env:TEMP\nova-core-37\build-spine42" --no-tests=error -V -R "
 
 ## 分项判定与独立复核
 
-按 [完成标准（十五项检查）](../../docs/engineering/DEFINITION_OF_DONE.md) 逐项登记（`CORE37-RUN-01` 为官方 Spine 4.2 现有测试实跑，`CORE37-RUN-02` 为仓外零 STL C++20 探针实测）：
+按 [完成标准（十五项检查）](../../docs/engineering/DEFINITION_OF_DONE.md) 逐项登记（`CORE37-RUN-01`/`02` 为原基线 `f82b667` 实测；`CORE37-RUN-03-R18` 为 Round 18 修复后官方 Spine 4.2 全量回归）：
 
 | 检查号与目标 | 预期或断言引用 | 运行号、实测与原始材料 | 判定 | 缺口、负责人、复测条件 |
 | --- | --- | --- | --- | --- |
-| 01 功能 | [CORE-37](../../docs/engineering/CORE_ACCEPTANCE.md#core-37)：混合换装后防旧异步覆盖、多视图单次事件、同名不同源序号、溢出追踪 | `CORE37-RUN-01`（`nova_runtime_spine_tests` 1/1 PASS）；`CORE37-RUN-02`（`P2/P3` 通过；`P1b/P1c/P4c` 复现 3 项缺陷） | 失败 | D1（在途混合+换装后旧异步覆盖）、D2（低 `advanceSeq` 覆盖）、D3（>64 事件静默丢失）；待 `high20-lead` 释放锁后修复复测 |
-| 02 边界 | 精确满载（64）、溢出（+1/+5、66 事件、短 1 容量 63）、低序号 `advanceSeq` 边界 | `CORE37-RUN-02`：`P4a` 单元 64/69 边界通过；`P4b` 64/63 边界返回 `BufferTooSmall`；`P4c` 66 事件静默丢 2 条（`dropped=0`）；`P1c` `seq=5<10` 被接受 | 失败 | D2 与 D3 边界未守住，需按修复方案补全校验与溢出追踪 |
-| 03 错误 | 超限、坏皮肤/坏动画、非法句柄返回结构化错误码且无静默失败 | `CORE37-RUN-01` & `CORE37-RUN-02`：`P4a` 返回 `OutOfCapacity`，`P4b` 返回 `BufferTooSmall`；但 `P4c` 66 事件返回 `Ok()` 且 `dropped=0` | 失败 | `spine_vendor_42_bridge.cpp` 需消除静默截断，返回结构化溢出错误或可追踪丢弃数 |
-| 04 恢复 | 失败/拒绝后保留旧态，恢复后下一次操作成功且无重复副作用 | `CORE37-RUN-02`：`P1b` 后续 `AdvanceInstance(3)` 恢复为 3 层皮肤；`P4a` 排空后可再推入与 `Clear` 恢复；`P4b` `FullReset` 后恢复 `64/64`（直接重试无重置因状态已步进见 `0` 事件） | 阻塞 | 需随 D1/D3 一起明确异步作废与 `BufferTooSmall` 后恢复契约并复测 |
-| 05 生命周期 | 创建、重置（`FullReset` x16）、热重载、销毁复用槽与关闭清理 | `CORE37-RUN-01`（`FullReset` x16、1/2/1 热重载、UI Direct 关闭复用全过）；`CORE37-RUN-02`（多轮创建/销毁/卸载资产与 `RuntimeSpine` 销毁均归零） | 通过 | 源码修复后需重跑全生命周期回归 |
-| 06 内存 | 退出零堆泄漏、零非法释放、零工作域与页租约泄漏 | `CORE37-RUN-01`（`no live allocations`）；`CORE37-RUN-02`（`heap(count=0,bytes=0,invalidFree=0)`，`activeDomainLeases=0`，`activePageLeaseCount=0`） | 通过 | MSVC ASan/UBSan 档未在本轮运行，修复后需于原生/WASM Sanitizer 档复测 |
-| 07 并发 | 双工作副本隔离（`maxWorkingDomains=2`）与异步提交先后交错 | `CORE37-RUN-02`：`P1` 在 `IsolatedWorkingCopies` 双工作域下完成 `Prepare`/`Execute`/`Commit`，验证了并发隔离但检出在途换装竞态 D1 | 失败 | D1 为异步任务与主线程状态变更的并发版本一致性缺口；本轮单线程交错驱动，多线程压力复测待源码修复后补齐 |
-| 08 性能 | 姿态求值次数、抽取开销与稳态分配 | 本轮仅验证姿态求值零冗余（多视图 `evals 1->1`），未采集帧时延分布与长稳 | 未测 | 性能分布与长稳归属 P25 / CORE-50 同档采集 |
-| 09 跨端 | 四端后端与 WASM/移动端验证 | 仅在 Windows x64 MSVC Release 无头路径实跑 | 未测 | 待源码修复后于 WASM / Android / iOS 补测 |
-| 10 正式集成 | `SpineBridge2D` -> `RuntimeSpine` -> `RuntimeSpinePreview` / `UiPresentationBridge` 集成；脚本正式接线归 CORE-08 | `CORE37-RUN-01` 与 `CORE37-RUN-02` `P2b` 验证了 `RuntimeSpine` + UI Direct 三视图；正式脚本链路缺口已登记于 [CORE-08](CORE-08.md) | 阻塞 | 内部集成检出 D1–D3；外层脚本消费闭环依赖 CORE-08 接线 |
-| 11 真实制品 | 源码修订、官方依赖锁与 NPAC 容器验证 | 已冻结 `f82b667` 与 `spine-cpp 4.2@0cc0803ea700`（`LICENSE` SHA-256 核对通过），NPAC 目录实跑通过；未测正式导出制品包 | 未测 | 正式导出制品回归待 CORE-08/CORE-37 修复后由 P23/P25 复测 |
-| 12 可观测性 | 诊断计数、溢出计数、运行号与原始日志 | `CORE37-RUN-02` 保留完整命令与原始观测；`P4c` 暴露私有桥缺少事件溢出遥测计数 | 失败 | 修复 D3 时须同步暴露溢出计数至 `SpineEvaluationOutput` / `SpineDiagnostics` |
-| 13 自动化回归 | 现有套件 + 零 STL 探针 + 文档检查 | `CORE37-RUN-01`（CTest 1/1 PASS）、`CORE37-RUN-02`（探针零告警编译通过并复现 D1–D3）、`python -B scripts/check_docs.py` 退出码 `0` | 通过 | 仅证明自动化验证与文档门禁执行无误，不代表 CORE-37 功能验收通过 |
-| 14 兼容 | ADR-0012 零 STL 边界、公共头隔离与官方 4.2 锁 | `probe_core37.cpp` 经 `/W4 /WX` 严格零 STL 编译链接通过；本轮零引擎源码修改，ABI/协议无漂移 | 通过 | 修复 D1/D3 扩展内部结构后须复核 `NOVA_ENABLE_SPINE=OFF` 与 ABI 边界 |
-| 15 独立复核 | 独立复核人核对原始证据、反例与修复方案 | 待独立复核人（`@rev-r2-gfxui`）复核 | 未测 | 待复核人确认本报告结论、三项缺陷定级与阻塞归因 |
+| 01 功能 | [CORE-37](../../docs/engineering/CORE_ACCEPTANCE.md#core-37)：混合换装后防旧异步覆盖、多视图单次事件、同名不同源序号、溢出追踪 | `CORE37-RUN-03-R18`：`nova_runtime_spine_tests`（`PASS CORE-37 D1/D2/D3 + Round 10 JSON nullptr & >64/>256 event overflow tracking`、`PASS CORE-08 formal Runtime2DApp Spine entrypoints`）、`P03`/`P16`/`P20` 全过 | 通过 | D1–D3 与 Round 10 JSON 空指针/溢出缺陷已全部修复并固化回归 |
+| 02 边界 | 精确满载（64）、溢出（66/260、短 1 容量 63）、低序号 `advanceSeq` 边界、7 类畸形 JSON | `CORE37-RUN-03-R18`：`64/64` 通过、`63` 返回 `BufferTooSmall(64)`、`66`（cap=128）队列记录 `dropped=2`、`66`（cap=64）与 `260`（cap=512）均返回 `BufferTooSmall(66/260)`、`seq=5<10` 同步/异步均返回 `StaleLease`/`Ok(false)` | 通过 | 无遗留边界缺口 |
+| 03 错误 | 超限、坏皮肤/坏动画、非法句柄、畸形 JSON 返回结构化错误码且无静默失败 | `CORE37-RUN-03-R18`：7 项畸形 JSON 返回 `InvalidEncoding`/`VersionMismatch` 零崩溃；超限事件返回 `BufferTooSmall` 带精确需求数；坏末层返回 `NotFound` | 通过 | 无静默截断或未检空指针路径 |
+| 04 恢复 | 失败/拒绝后保留旧态，恢复后下一次操作成功且无重复副作用 | `CORE37-RUN-03-R18`：P1b 迟到旧异步结果被拒且保留 3 层混合新姿态；`BufferTooSmall` 保留旧快照并释放工作域，`FullReset` 后 64/64 恢复；`PresSpineSetSkin` 坏末层保留旧双层皮肤 | 通过 | 已在官方 Spine 4.2 回归中验证 |
+| 05 生命周期 | 创建、重置（`FullReset` x16）、热重载、销毁复用槽与关闭清理 | `CORE37-RUN-03-R18`：`FullReset` x16、1/2/1 热重载、`Runtime2DApp` `Restart`/`OnDeviceLost`/`RebindDevice`/`Shutdown` 全过 | 通过 | 全生命周期回归通过 |
+| 06 内存 | 退出零堆泄漏、零非法释放、零工作域与页租约泄漏 | `CORE37-RUN-03-R18`：`nova_runtime_spine_tests`、`nova_runtime_spine_app_tests`、`nova_wave_integration_tests`、`P03`/`P16`/`P20` 均 `leaks=0`，`activeDomainLeases=0`，`activePageLeaseCount=0` | 通过 | MSVC ASan 档主机未装库，归属 Sanitizer 专项复测 |
+| 07 并发 | 双工作副本隔离（`maxWorkingDomains=2`）与在途换装/混合异步竞态 | `CORE37-RUN-03-R18`：`P03` Suite 4、`P16` T09、`nova_runtime_spine_tests` P1b/P1c 验证双工作域零地址别名与在途写操作失效机制 | 通过 | 多线程高并发压测归属后续压力专项 |
+| 08 性能 | 姿态求值次数、抽取开销与稳态分配 | 已验证多视图共享单次姿态求值（`evals` 零增长），未采集正式帧时延分布 | 未测 | 性能分布与长稳归属 P25 / CORE-50 同档采集 |
+| 09 跨端 | 四端后端与 WASM/移动端验证 | Windows x64 MSVC Release（官方 Spine 4.2）+ Emscripten WASM（P20 10/10）实跑通过；Android/iOS 真机未测 | 未测 | Android/iOS 真机与 D3D12/WebGL2 硬件像素读回超出无头范围 |
+| 10 正式集成 | `SpineBridge2D` -> `RuntimeSpine` -> `Runtime2DApp` / `UiPresentationBridge` 正式入口 | `CORE37-RUN-03-R18`：`nova_runtime_spine_tests` 验证 `Runtime2DApp` 预检拒绝、双层换装回滚及 10 项 `*RuntimeSpine*` 正式入口；`P20-SPINE42-LIVE` 318 项通过 | 通过 | CORE-08 剩余 daScript/NanoAOT 双桥与 `AdvanceLivePresentationFrame` 接线已登记交接 Wave B |
+| 11 真实制品 | 源码修订、官方依赖锁与 NPAC 容器验证 | 冻结 `6275853` + `spine-cpp 4.2@0cc0803ea700` + P00 SPN1 328B SHA-256 精确匹配；未跑 `nova_build.py` 导出包 | 未测 | 正式导出制品回归归属 P23/P25 打包阶段 |
+| 12 可观测性 | 诊断计数、溢出计数、运行号与原始日志 | `CORE37-RUN-03-R18` 保留完整命令与输出；`staleAsyncResultsDropped`、`stepEventQueue.DroppedCount()`、`BufferTooSmall.position` 与 `QueryRuntimeSpineDiagnostics` 均已验证 | 通过 | 溢出与迟到丢弃计数可精确观测 |
+| 13 自动化回归 | 4 项 MSVC 官方 Spine 4.2 套件 + P03/P16/P20 + 文档检查 | `CORE37-RUN-03-R18`：4/4 MSVC 目标 + P03/P16/P20 + `check_docs.py` 全部退出码 `0` | 通过 | 全部新增回归已固化在 `test_runtime_spine.cpp` |
+| 14 兼容 | ADR-0012 零 STL 边界、公共头隔离与 `NOVA_ENABLE_SPINE=OFF` 零符号 | `CORE37-RUN-03-R18`：`P03` Disabled 0 符号 dumpbin 审计通过、`P16` 12 文件 ADR-0012 零违规、`P20` 4/4 头纯度通过 | 通过 | 零 STL 泄漏、零 vendor 头泄漏、Disabled 零符号 |
+| 15 独立复核 | 独立复核人核对原始证据、反例与修复 | 待独立复核人（`@rev-r18-b`）复核 | 未测 | 待 `@rev-r18-b` 复核并合入主线 |
 
 ### 独立复核记录
 
-- 复核人：待填（`@rev-r2-gfxui`）
+- 复核人：待填（`@rev-r18-b`）
 - 日期：待填
 - 复现命令与运行号：待填
 - 复核意见、分歧与未覆盖范围：待填
