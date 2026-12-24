@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <type_traits>
 
 extern "C" {
 
@@ -75,58 +76,171 @@ uint64_t nova_vk_compute_last_gpu_ns(void* ctx) noexcept;
 
 } // extern "C"
 
+static_assert(std::is_standard_layout_v<VkComputeDeviceInfo>, "VkComputeDeviceInfo must be standard-layout");
+static_assert(std::is_standard_layout_v<VkComputeBindingSpec>, "VkComputeBindingSpec must be standard-layout");
+static_assert(std::is_standard_layout_v<VkComputeBufferBindArg>, "VkComputeBufferBindArg must be standard-layout");
+static_assert(std::is_standard_layout_v<VkComputeDispatchStep>, "VkComputeDispatchStep must be standard-layout");
+static_assert(std::is_standard_layout_v<VkComputeWriteSyncMetrics>,
+              "VkComputeWriteSyncMetrics must be standard-layout");
+
 namespace {
 
-uint64_t NowNs() noexcept {
+constexpr uint64_t kNsPerSecond = 1000000000ull;
+constexpr size_t kMinSpirvBytes = 20u; // 5-word SPIR-V header
+constexpr size_t kMaxSpirvBytes = 16u * 1024u * 1024u;
+constexpr uint32_t kSpirvMagic = 0x07230203u;
+
+[[nodiscard]] uint64_t NowNs() noexcept {
     struct timespec ts {};
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#if defined(CLOCK_MONOTONIC)
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        const uint64_t sec = static_cast<uint64_t>(ts.tv_sec);
+        const uint64_t nsec = static_cast<uint64_t>(ts.tv_nsec);
+        if (nsec < kNsPerSecond && sec <= (UINT64_MAX - nsec) / kNsPerSecond) {
+            return sec * kNsPerSecond + nsec;
+        }
     }
+#elif defined(TIME_UTC)
+    if (timespec_get(&ts, TIME_UTC) == TIME_UTC && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
+        const uint64_t sec = static_cast<uint64_t>(ts.tv_sec);
+        const uint64_t nsec = static_cast<uint64_t>(ts.tv_nsec);
+        if (nsec < kNsPerSecond && sec <= (UINT64_MAX - nsec) / kNsPerSecond) {
+            return sec * kNsPerSecond + nsec;
+        }
+    }
+#endif
     return 0u;
 }
 
-uint32_t* LoadSpirvFile(const char* dir, const char* filename, uint32_t& outWordCount) noexcept {
+[[nodiscard]] FILE* OpenBinaryRead(const char* path) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return nullptr;
+    }
+#if defined(_MSC_VER)
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, path, "rb") != 0) {
+        return nullptr;
+    }
+    return fp;
+#else
+    return fopen(path, "rb");
+#endif
+}
+
+[[nodiscard]] bool IsSafeFilename(const char* filename) noexcept {
+    if (filename == nullptr || filename[0] == '\0') {
+        return false;
+    }
+    if (strchr(filename, '/') != nullptr || strchr(filename, '\\') != nullptr) {
+        return false;
+    }
+    if (strstr(filename, "..") != nullptr) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] uint32_t* LoadSpirvFile(const char* dir, const char* filename, uint32_t& outWordCount) noexcept {
     outWordCount = 0u;
+    if (dir == nullptr || dir[0] == '\0' || !IsSafeFilename(filename)) {
+        fprintf(stderr, "ERROR: invalid SPIR-V directory or filename\n");
+        return nullptr;
+    }
     char path[512]{};
     const int n = snprintf(path, sizeof(path), "%s/%s", dir, filename);
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(path)) {
+        fprintf(stderr, "ERROR: SPIR-V path too long\n");
         return nullptr;
     }
-    FILE* fp = fopen(path, "rb");
-    if (!fp) {
+    FILE* fp = OpenBinaryRead(path);
+    if (fp == nullptr) {
         fprintf(stderr, "ERROR: cannot open SPIR-V file %s\n", path);
         return nullptr;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    if (fseek(fp, 0L, SEEK_END) != 0) {
         fclose(fp);
         return nullptr;
     }
     const long sz = ftell(fp);
-    if (sz <= 0 || (sz % 4) != 0) {
+    if (sz < static_cast<long>(kMinSpirvBytes) || static_cast<uint64_t>(sz) > static_cast<uint64_t>(kMaxSpirvBytes) ||
+        (sz % 4L) != 0L) {
         fclose(fp);
         fprintf(stderr, "ERROR: invalid SPIR-V size %ld for %s\n", sz, path);
         return nullptr;
     }
-    rewind(fp);
-    auto* words = static_cast<uint32_t*>(malloc(static_cast<size_t>(sz)));
-    if (!words) {
+    if (fseek(fp, 0L, SEEK_SET) != 0) {
         fclose(fp);
         return nullptr;
     }
-    const size_t got = fread(words, 1u, static_cast<size_t>(sz), fp);
-    fclose(fp);
-    if (got != static_cast<size_t>(sz)) {
-        free(words);
+    const size_t byteCount = static_cast<size_t>(sz);
+    auto* words = static_cast<uint32_t*>(malloc(byteCount));
+    if (words == nullptr) {
+        fclose(fp);
         return nullptr;
     }
-    outWordCount = static_cast<uint32_t>(sz / 4);
+    const size_t got = fread(words, 1u, byteCount, fp);
+    const int readErr = ferror(fp);
+    fclose(fp);
+    if (got != byteCount || readErr != 0) {
+        free(words);
+        fprintf(stderr, "ERROR: short read on SPIR-V file %s\n", path);
+        return nullptr;
+    }
+    if (words[0] != kSpirvMagic) {
+        free(words);
+        fprintf(stderr, "ERROR: invalid SPIR-V magic in %s\n", path);
+        return nullptr;
+    }
+    outWordCount = static_cast<uint32_t>(byteCount / sizeof(uint32_t));
     return words;
 }
 
-int CompareU64(const void* a, const void* b) noexcept {
-    const uint64_t va = *static_cast<const uint64_t*>(a);
-    const uint64_t vb = *static_cast<const uint64_t*>(b);
-    return (va < vb) ? -1 : (va > vb ? 1 : 0);
+void SiftDownU64(uint64_t* values, uint32_t start, uint32_t end) noexcept {
+    uint32_t root = start;
+    while (root <= (end - 1u) / 2u) {
+        const uint32_t left = root * 2u + 1u;
+        uint32_t swapIdx = root;
+        if (values[swapIdx] < values[left]) {
+            swapIdx = left;
+        }
+        if (left + 1u <= end && values[swapIdx] < values[left + 1u]) {
+            swapIdx = left + 1u;
+        }
+        if (swapIdx == root) {
+            return;
+        }
+        const uint64_t tmp = values[root];
+        values[root] = values[swapIdx];
+        values[swapIdx] = tmp;
+        root = swapIdx;
+    }
+}
+
+void SortU64(uint64_t* values, uint32_t count) noexcept {
+    if (values == nullptr || count < 2u) {
+        return;
+    }
+    for (uint32_t i = count / 2u; i > 0u; --i) {
+        SiftDownU64(values, i - 1u, count - 1u);
+    }
+    for (uint32_t end = count - 1u; end > 0u; --end) {
+        const uint64_t tmp = values[end];
+        values[end] = values[0];
+        values[0] = tmp;
+        SiftDownU64(values, 0u, end - 1u);
+    }
+}
+
+[[nodiscard]] double PercentileUs(const uint64_t* sorted, uint32_t count, double p) noexcept {
+    if (sorted == nullptr || count == 0u) {
+        return 0.0;
+    }
+    const double idxD = p * static_cast<double>(count - 1u);
+    uint32_t idx = static_cast<uint32_t>(idxD + 0.5);
+    if (idx >= count) {
+        idx = count - 1u;
+    }
+    return static_cast<double>(sorted[idx]) / 1000.0;
 }
 
 struct LatencyStats {
@@ -137,13 +251,13 @@ struct LatencyStats {
     double meanUs = 0.0;
 };
 
-LatencyStats ComputeStats(const uint64_t* samplesNs, uint32_t count) noexcept {
+[[nodiscard]] LatencyStats ComputeStats(const uint64_t* samplesNs, uint32_t count) noexcept {
     LatencyStats out{};
-    if (!samplesNs || count == 0u) {
+    if (samplesNs == nullptr || count == 0u || static_cast<size_t>(count) > SIZE_MAX / sizeof(uint64_t)) {
         return out;
     }
     auto* sorted = static_cast<uint64_t*>(malloc(static_cast<size_t>(count) * sizeof(uint64_t)));
-    if (!sorted) {
+    if (sorted == nullptr) {
         return out;
     }
     double sum = 0.0;
@@ -151,29 +265,36 @@ LatencyStats ComputeStats(const uint64_t* samplesNs, uint32_t count) noexcept {
         sorted[i] = samplesNs[i];
         sum += static_cast<double>(samplesNs[i]);
     }
-    qsort(sorted, count, sizeof(uint64_t), CompareU64);
-    auto pct = [&](double p) -> double {
-        const double idxD = p * static_cast<double>(count - 1u);
-        uint32_t idx = static_cast<uint32_t>(idxD + 0.5);
-        if (idx >= count) {
-            idx = count - 1u;
-        }
-        return static_cast<double>(sorted[idx]) / 1000.0;
-    };
-    out.p50Us = pct(0.50);
-    out.p95Us = pct(0.95);
-    out.p99Us = pct(0.99);
+    SortU64(sorted, count);
+    out.p50Us = PercentileUs(sorted, count, 0.50);
+    out.p95Us = PercentileUs(sorted, count, 0.95);
+    out.p99Us = PercentileUs(sorted, count, 0.99);
     out.maxUs = static_cast<double>(sorted[count - 1u]) / 1000.0;
     out.meanUs = (sum / static_cast<double>(count)) / 1000.0;
     free(sorted);
     return out;
 }
 
+void DestroyBufferIfValid(void* ctx, uint32_t bufferId) noexcept {
+    if (ctx != nullptr && bufferId != 0u) {
+        nova_vk_compute_destroy_buffer(ctx, bufferId);
+    }
+}
+
+void DestroyPipelineIfValid(void* ctx, uint32_t pipelineId) noexcept {
+    if (ctx != nullptr && pipelineId != 0u) {
+        nova_vk_compute_destroy_pipeline(ctx, pipelineId);
+    }
+}
+
 // --- Test 1: Live P18 65-item / wg64 sentinel dispatch & VRAM readback ---
-bool RunSentinel65Test(void* ctx, const char* spvDir) noexcept {
+[[nodiscard]] bool RunSentinel65Test(void* ctx, const char* spvDir) noexcept {
+    if (ctx == nullptr || spvDir == nullptr) {
+        return false;
+    }
     uint32_t wordCount = 0u;
     uint32_t* words = LoadSpirvFile(spvDir, "p18_sentinel65.spv", wordCount);
-    if (!words) {
+    if (words == nullptr) {
         return false;
     }
     const VkComputeBindingSpec specs[2] = {
@@ -193,15 +314,20 @@ bool RunSentinel65Test(void* ctx, const char* spvDir) noexcept {
     constexpr uint32_t kTotalU32 = kLead + kCount + kTrail;
     constexpr uint32_t kLeadMagic = 0xDEADBEEFu;
     constexpr uint32_t kTrailMagic = 0xCAFEBABEu;
+    const uint32_t params[4] = {kCount, kLead, 0u, 0u};
+    static_assert(sizeof(params) == 16u, "sentinel params UBO must be 16 bytes");
 
-    const uint32_t ubo = nova_vk_compute_create_buffer(ctx, 16u);
+    const uint32_t ubo = nova_vk_compute_create_buffer(ctx, sizeof(params));
     const uint32_t ssbo = nova_vk_compute_create_buffer(ctx, static_cast<uint64_t>(kTotalU32) * sizeof(uint32_t));
     if (ubo == 0u || ssbo == 0u) {
-        fprintf(stderr, "FAIL P18_SENTINEL65: create buffers failed\n");
+        fprintf(stderr, "FAIL P18_SENTINEL65: create buffers failed (ubo=%u ssbo=%u)\n",
+                static_cast<unsigned int>(ubo), static_cast<unsigned int>(ssbo));
+        DestroyBufferIfValid(ctx, ssbo);
+        DestroyBufferIfValid(ctx, ubo);
+        DestroyPipelineIfValid(ctx, pipe);
         return false;
     }
 
-    const uint32_t params[4] = {kCount, kLead, 0u, 0u};
     uint32_t initBuf[kTotalU32]{};
     for (uint32_t i = 0u; i < kLead; ++i) {
         initBuf[i] = kLeadMagic;
@@ -222,7 +348,11 @@ bool RunSentinel65Test(void* ctx, const char* spvDir) noexcept {
     };
     const VkComputeDispatchStep step = {pipe, 2u, 1u, 1u, 2u, bindArgs}; // 2 * 64 = 128 invocations for 65 items
     const uint64_t sub = ok ? nova_vk_compute_submit_chain(ctx, &step, 1u) : 0u;
-    ok = ok && sub != 0u && nova_vk_compute_wait(ctx, sub) != 0;
+    const bool waitOk = (sub != 0u) && (nova_vk_compute_wait(ctx, sub) != 0);
+    if (sub != 0u && !waitOk) {
+        (void)nova_vk_compute_wait_idle(ctx);
+    }
+    ok = ok && waitOk;
 
     uint32_t readback[kTotalU32]{};
     ok = ok && nova_vk_compute_read_buffer(ctx, ssbo, 0u, readback, sizeof(readback)) != 0;
@@ -257,12 +387,15 @@ bool RunSentinel65Test(void* ctx, const char* spvDir) noexcept {
     ok = ok && leadOk == kLead && payloadOk == kCount && trailOk == kTrail && elem64 == 6507u;
     printf("P18_SENTINEL65 status=%s dispatch=(2,1,1) wg=64 count=65 lead_ok=%u/%u payload_ok=%u/%u trail_ok=%u/%u "
            "elem0=%u elem63=%u elem64=%u gpu_us=%.3f\n",
-           ok ? "PASS" : "FAIL", leadOk, kLead, payloadOk, kCount, trailOk, kTrail, elem0, elem63, elem64,
-           static_cast<double>(gpuNs) / 1000.0);
+           ok ? "PASS" : "FAIL", static_cast<unsigned int>(leadOk), static_cast<unsigned int>(kLead),
+           static_cast<unsigned int>(payloadOk), static_cast<unsigned int>(kCount),
+           static_cast<unsigned int>(trailOk), static_cast<unsigned int>(kTrail),
+           static_cast<unsigned int>(elem0), static_cast<unsigned int>(elem63),
+           static_cast<unsigned int>(elem64), static_cast<double>(gpuNs) / 1000.0);
 
-    nova_vk_compute_destroy_buffer(ctx, ssbo);
-    nova_vk_compute_destroy_buffer(ctx, ubo);
-    nova_vk_compute_destroy_pipeline(ctx, pipe);
+    DestroyBufferIfValid(ctx, ssbo);
+    DestroyBufferIfValid(ctx, ubo);
+    DestroyPipelineIfValid(ctx, pipe);
     return ok;
 }
 
@@ -297,30 +430,53 @@ struct P19IndirectArgs {
 };
 static_assert(sizeof(P19IndirectArgs) == 20u, "DrawIndexedIndirectArgsGpu must be 20 bytes");
 
-void StoreU32(uint8_t* base, uint32_t offset, uint32_t v) noexcept {
+[[nodiscard]] bool StoreU32(uint8_t* base, size_t cap, size_t offset, uint32_t v) noexcept {
+    if (base == nullptr || offset > cap || sizeof(v) > cap - offset) {
+        return false;
+    }
     memcpy(base + offset, &v, sizeof(v));
-}
-void StoreF32(uint8_t* base, uint32_t offset, float v) noexcept {
-    memcpy(base + offset, &v, sizeof(v));
-}
-uint32_t LoadU32(const uint8_t* base, uint32_t offset) noexcept {
-    uint32_t v = 0u;
-    memcpy(&v, base + offset, sizeof(v));
-    return v;
-}
-float LoadF32(const uint8_t* base, uint32_t offset) noexcept {
-    float v = 0.0f;
-    memcpy(&v, base + offset, sizeof(v));
-    return v;
+    return true;
 }
 
-bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
-    uint32_t scanWc = 0u, compactWc = 0u, emitWc = 0u, indirectWc = 0u;
+[[nodiscard]] bool StoreF32(uint8_t* base, size_t cap, size_t offset, float v) noexcept {
+    if (base == nullptr || offset > cap || sizeof(v) > cap - offset) {
+        return false;
+    }
+    memcpy(base + offset, &v, sizeof(v));
+    return true;
+}
+
+[[nodiscard]] bool LoadU32(const uint8_t* base, size_t cap, size_t offset, uint32_t& outValue) noexcept {
+    outValue = 0u;
+    if (base == nullptr || offset > cap || sizeof(outValue) > cap - offset) {
+        return false;
+    }
+    memcpy(&outValue, base + offset, sizeof(outValue));
+    return true;
+}
+
+[[nodiscard]] bool LoadF32(const uint8_t* base, size_t cap, size_t offset, float& outValue) noexcept {
+    outValue = 0.0f;
+    if (base == nullptr || offset > cap || sizeof(outValue) > cap - offset) {
+        return false;
+    }
+    memcpy(&outValue, base + offset, sizeof(outValue));
+    return true;
+}
+
+[[nodiscard]] bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
+    if (ctx == nullptr || spvDir == nullptr) {
+        return false;
+    }
+    uint32_t scanWc = 0u;
+    uint32_t compactWc = 0u;
+    uint32_t emitWc = 0u;
+    uint32_t indirectWc = 0u;
     uint32_t* scanW = LoadSpirvFile(spvDir, "p19_cs_prefix_scan_local.spv", scanWc);
     uint32_t* compactW = LoadSpirvFile(spvDir, "p19_cs_stable_compact.spv", compactWc);
     uint32_t* emitW = LoadSpirvFile(spvDir, "p19_cs_normal_emit.spv", emitWc);
     uint32_t* indirectW = LoadSpirvFile(spvDir, "p19_cs_write_indirect_args.spv", indirectWc);
-    if (!scanW || !compactW || !emitW || !indirectW) {
+    if (scanW == nullptr || compactW == nullptr || emitW == nullptr || indirectW == nullptr) {
         free(scanW);
         free(compactW);
         free(emitW);
@@ -341,14 +497,21 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
     free(compactW);
     free(emitW);
     free(indirectW);
-    if (!pScan || !pCompact || !pEmit || !pIndirect) {
-        fprintf(stderr, "FAIL P19_COMPACT: pipeline creation failed (%u,%u,%u,%u)\n", pScan, pCompact, pEmit, pIndirect);
+    if (pScan == 0u || pCompact == 0u || pEmit == 0u || pIndirect == 0u) {
+        fprintf(stderr, "FAIL P19_COMPACT: pipeline creation failed (%u,%u,%u,%u)\n",
+                static_cast<unsigned int>(pScan), static_cast<unsigned int>(pCompact),
+                static_cast<unsigned int>(pEmit), static_cast<unsigned int>(pIndirect));
+        DestroyPipelineIfValid(ctx, pIndirect);
+        DestroyPipelineIfValid(ctx, pEmit);
+        DestroyPipelineIfValid(ctx, pCompact);
+        DestroyPipelineIfValid(ctx, pScan);
         return false;
     }
 
     constexpr uint32_t kCap = 4u;
     constexpr uint32_t kPageBytes = 64u + 60u * kCap; // 304 B
     constexpr uint32_t kSpawnBytes = 3u * 64u;        // 192 B
+    static_assert(kPageBytes == 304u && kSpawnBytes == 192u, "P19 buffer byte layout mismatch");
 
     const uint32_t bSim = nova_vk_compute_create_buffer(ctx, sizeof(P19SimUniforms));
     const uint32_t bReadPage = nova_vk_compute_create_buffer(ctx, kPageBytes);
@@ -371,21 +534,27 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
     sim.playGeneration = 1u;
     sim.spawnRequestCount = 3u;
 
+    bool ok = (bSim != 0u && bReadPage != 0u && bWritePage != 0u && bAliveFlags != 0u && bPrefixSums != 0u &&
+               bBlockSums != 0u && bIndirectArgs != 0u && bSpawnReqs != 0u);
+
     uint8_t readPage[kPageBytes]{};
-    StoreU32(readPage, 0u, 4u);  // aliveCount = 4
-    StoreU32(readPage, 4u, 4u);  // capacity = 4
-    StoreU32(readPage, 8u, 4u);  // nextBirthSeqLow = 4
-    StoreU32(readPage, 12u, 0u); // nextBirthSeqHigh = 0
-    StoreU32(readPage, 24u, 10u);
-    StoreU32(readPage, 32u, 1u); // layoutRevision = 1
+    ok = ok && StoreU32(readPage, sizeof(readPage), 0u, 4u);  // aliveCount = 4
+    ok = ok && StoreU32(readPage, sizeof(readPage), 4u, 4u);  // capacity = 4
+    ok = ok && StoreU32(readPage, sizeof(readPage), 8u, 4u);  // nextBirthSeqLow = 4
+    ok = ok && StoreU32(readPage, sizeof(readPage), 12u, 0u); // nextBirthSeqHigh = 0
+    ok = ok && StoreU32(readPage, sizeof(readPage), 24u, 10u);
+    ok = ok && StoreU32(readPage, sizeof(readPage), 32u, 1u); // layoutRevision = 1
     for (uint32_t i = 0u; i < kCap; ++i) {
-        StoreF32(readPage, 64u + i * 8u, 100.0f + static_cast<float>(i));
-        StoreF32(readPage, 64u + i * 8u + 4u, 200.0f + static_cast<float>(i));
-        StoreU32(readPage, 64u + kCap * 24u + i * 8u, i);      // birthSeqLow = 0,1,2,3
-        StoreU32(readPage, 64u + kCap * 24u + i * 8u + 4u, 0u);
-        StoreU32(readPage, 64u + kCap * 48u + i * 4u, 0xAA000000u | i);
-        StoreU32(readPage, 64u + kCap * 52u + i * 8u, 5u);     // birthStepLow = 5
-        StoreU32(readPage, 64u + kCap * 52u + i * 8u + 4u, 0u);
+        ok = ok && StoreF32(readPage, sizeof(readPage), 64u + static_cast<size_t>(i) * 8u,
+                            100.0f + static_cast<float>(i));
+        ok = ok && StoreF32(readPage, sizeof(readPage), 64u + static_cast<size_t>(i) * 8u + 4u,
+                            200.0f + static_cast<float>(i));
+        ok = ok && StoreU32(readPage, sizeof(readPage), 64u + kCap * 24u + static_cast<size_t>(i) * 8u, i);
+        ok = ok && StoreU32(readPage, sizeof(readPage), 64u + kCap * 24u + static_cast<size_t>(i) * 8u + 4u, 0u);
+        ok = ok && StoreU32(readPage, sizeof(readPage), 64u + kCap * 48u + static_cast<size_t>(i) * 4u,
+                            0xAA000000u | i);
+        ok = ok && StoreU32(readPage, sizeof(readPage), 64u + kCap * 52u + static_cast<size_t>(i) * 8u, 5u);
+        ok = ok && StoreU32(readPage, sizeof(readPage), 64u + kCap * 52u + static_cast<size_t>(i) * 8u + 4u, 0u);
     }
 
     uint8_t zeroPage[kPageBytes]{};
@@ -394,19 +563,18 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
     uint8_t zeroIndirect[32]{};
     uint8_t spawnReqs[kSpawnBytes]{};
     for (uint32_t k = 0u; k < 3u; ++k) {
-        const uint32_t off = k * 64u;
-        StoreF32(spawnReqs, off + 0u, 500.0f + static_cast<float>(k));
-        StoreF32(spawnReqs, off + 4u, 600.0f + static_cast<float>(k));
-        StoreF32(spawnReqs, off + 8u, 1.0f);
-        StoreF32(spawnReqs, off + 12u, 2.0f);
-        StoreF32(spawnReqs, off + 16u, 2.0f);
-        StoreU32(spawnReqs, off + 20u, 120u);
-        StoreF32(spawnReqs, off + 32u, 8.0f);
-        StoreF32(spawnReqs, off + 36u, 8.0f);
-        StoreU32(spawnReqs, off + 40u, 0xBB000000u | k);
+        const size_t off = static_cast<size_t>(k) * 64u;
+        ok = ok && StoreF32(spawnReqs, sizeof(spawnReqs), off + 0u, 500.0f + static_cast<float>(k));
+        ok = ok && StoreF32(spawnReqs, sizeof(spawnReqs), off + 4u, 600.0f + static_cast<float>(k));
+        ok = ok && StoreF32(spawnReqs, sizeof(spawnReqs), off + 8u, 1.0f);
+        ok = ok && StoreF32(spawnReqs, sizeof(spawnReqs), off + 12u, 2.0f);
+        ok = ok && StoreF32(spawnReqs, sizeof(spawnReqs), off + 16u, 2.0f);
+        ok = ok && StoreU32(spawnReqs, sizeof(spawnReqs), off + 20u, 120u);
+        ok = ok && StoreF32(spawnReqs, sizeof(spawnReqs), off + 32u, 8.0f);
+        ok = ok && StoreF32(spawnReqs, sizeof(spawnReqs), off + 36u, 8.0f);
+        ok = ok && StoreU32(spawnReqs, sizeof(spawnReqs), off + 40u, 0xBB000000u | k);
     }
 
-    bool ok = bSim && bReadPage && bWritePage && bAliveFlags && bPrefixSums && bBlockSums && bIndirectArgs && bSpawnReqs;
     ok = ok && nova_vk_compute_write_buffer(ctx, bSim, 0u, &sim, sizeof(sim), 1, nullptr) != 0;
     ok = ok && nova_vk_compute_write_buffer(ctx, bReadPage, 0u, readPage, sizeof(readPage), 1, nullptr) != 0;
     ok = ok && nova_vk_compute_write_buffer(ctx, bWritePage, 0u, zeroPage, sizeof(zeroPage), 1, nullptr) != 0;
@@ -452,7 +620,11 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
         {pIndirect, 1u, 1u, 1u, 4u, indirectBind},
     };
     const uint64_t sub = ok ? nova_vk_compute_submit_chain(ctx, chain, 4u) : 0u;
-    ok = ok && sub != 0u && nova_vk_compute_wait(ctx, sub) != 0;
+    const bool waitOk = (sub != 0u) && (nova_vk_compute_wait(ctx, sub) != 0);
+    if (sub != 0u && !waitOk) {
+        (void)nova_vk_compute_wait_idle(ctx);
+    }
+    ok = ok && waitOk;
 
     uint32_t outPrefix[4]{};
     uint32_t outBlock[4]{};
@@ -463,20 +635,26 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
     ok = ok && nova_vk_compute_read_buffer(ctx, bWritePage, 0u, outPage, sizeof(outPage)) != 0;
     ok = ok && nova_vk_compute_read_buffer(ctx, bIndirectArgs, 0u, &outIndirect, sizeof(outIndirect)) != 0;
 
-    const uint32_t outAlive = LoadU32(outPage, 0u);
-    const uint32_t outCap = LoadU32(outPage, 4u);
-    const uint32_t outNextSeq = LoadU32(outPage, 8u);
-    const uint32_t outDropped = LoadU32(outPage, 16u);
-    const uint32_t outSubstep = LoadU32(outPage, 24u);
+    uint32_t outAlive = 0u;
+    uint32_t outCap = 0u;
+    uint32_t outNextSeq = 0u;
+    uint32_t outDropped = 0u;
+    uint32_t outSubstep = 0u;
+    ok = ok && LoadU32(outPage, sizeof(outPage), 0u, outAlive);
+    ok = ok && LoadU32(outPage, sizeof(outPage), 4u, outCap);
+    ok = ok && LoadU32(outPage, sizeof(outPage), 8u, outNextSeq);
+    ok = ok && LoadU32(outPage, sizeof(outPage), 16u, outDropped);
+    ok = ok && LoadU32(outPage, sizeof(outPage), 24u, outSubstep);
+
     uint32_t bseq[4]{};
     uint32_t bstep[4]{};
     uint32_t col[4]{};
     float posX[4]{};
     for (uint32_t i = 0u; i < 4u; ++i) {
-        posX[i] = LoadF32(outPage, 64u + i * 8u);
-        bseq[i] = LoadU32(outPage, 64u + kCap * 24u + i * 8u);
-        col[i] = LoadU32(outPage, 64u + kCap * 48u + i * 4u);
-        bstep[i] = LoadU32(outPage, 64u + kCap * 52u + i * 8u);
+        ok = ok && LoadF32(outPage, sizeof(outPage), 64u + static_cast<size_t>(i) * 8u, posX[i]);
+        ok = ok && LoadU32(outPage, sizeof(outPage), 64u + kCap * 24u + static_cast<size_t>(i) * 8u, bseq[i]);
+        ok = ok && LoadU32(outPage, sizeof(outPage), 64u + kCap * 48u + static_cast<size_t>(i) * 4u, col[i]);
+        ok = ok && LoadU32(outPage, sizeof(outPage), 64u + kCap * 52u + static_cast<size_t>(i) * 8u, bstep[i]);
     }
 
     const bool prefixOk = (outPrefix[0] == 0u && outPrefix[1] == 1u && outPrefix[2] == 1u && outPrefix[3] == 2u &&
@@ -494,28 +672,38 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
     printf("P19_COMPACT status=%s prefix=[%u,%u,%u,%u] surviving=%u alive=%u cap=%u nextSeq=%u dropped=%u substep=%u "
            "birthSeq=[%u,%u,%u,%u] birthStep=[%u,%u,%u,%u] colors=[0x%08X,0x%08X,0x%08X,0x%08X] "
            "indirect=(idx=%u,inst=%u) gpu_us=%.3f\n",
-           ok ? "PASS" : "FAIL", outPrefix[0], outPrefix[1], outPrefix[2], outPrefix[3], outBlock[0], outAlive, outCap,
-           outNextSeq, outDropped, outSubstep, bseq[0], bseq[1], bseq[2], bseq[3], bstep[0], bstep[1], bstep[2],
-           bstep[3], col[0], col[1], col[2], col[3], outIndirect.indexCount, outIndirect.instanceCount,
+           ok ? "PASS" : "FAIL",
+           static_cast<unsigned int>(outPrefix[0]), static_cast<unsigned int>(outPrefix[1]),
+           static_cast<unsigned int>(outPrefix[2]), static_cast<unsigned int>(outPrefix[3]),
+           static_cast<unsigned int>(outBlock[0]), static_cast<unsigned int>(outAlive),
+           static_cast<unsigned int>(outCap), static_cast<unsigned int>(outNextSeq),
+           static_cast<unsigned int>(outDropped), static_cast<unsigned int>(outSubstep),
+           static_cast<unsigned int>(bseq[0]), static_cast<unsigned int>(bseq[1]),
+           static_cast<unsigned int>(bseq[2]), static_cast<unsigned int>(bseq[3]),
+           static_cast<unsigned int>(bstep[0]), static_cast<unsigned int>(bstep[1]),
+           static_cast<unsigned int>(bstep[2]), static_cast<unsigned int>(bstep[3]),
+           static_cast<unsigned int>(col[0]), static_cast<unsigned int>(col[1]),
+           static_cast<unsigned int>(col[2]), static_cast<unsigned int>(col[3]),
+           static_cast<unsigned int>(outIndirect.indexCount), static_cast<unsigned int>(outIndirect.instanceCount),
            static_cast<double>(gpuNs) / 1000.0);
 
-    nova_vk_compute_destroy_buffer(ctx, bSpawnReqs);
-    nova_vk_compute_destroy_buffer(ctx, bIndirectArgs);
-    nova_vk_compute_destroy_buffer(ctx, bBlockSums);
-    nova_vk_compute_destroy_buffer(ctx, bPrefixSums);
-    nova_vk_compute_destroy_buffer(ctx, bAliveFlags);
-    nova_vk_compute_destroy_buffer(ctx, bWritePage);
-    nova_vk_compute_destroy_buffer(ctx, bReadPage);
-    nova_vk_compute_destroy_buffer(ctx, bSim);
-    nova_vk_compute_destroy_pipeline(ctx, pIndirect);
-    nova_vk_compute_destroy_pipeline(ctx, pEmit);
-    nova_vk_compute_destroy_pipeline(ctx, pCompact);
-    nova_vk_compute_destroy_pipeline(ctx, pScan);
+    DestroyBufferIfValid(ctx, bSpawnReqs);
+    DestroyBufferIfValid(ctx, bIndirectArgs);
+    DestroyBufferIfValid(ctx, bBlockSums);
+    DestroyBufferIfValid(ctx, bPrefixSums);
+    DestroyBufferIfValid(ctx, bAliveFlags);
+    DestroyBufferIfValid(ctx, bWritePage);
+    DestroyBufferIfValid(ctx, bReadPage);
+    DestroyBufferIfValid(ctx, bSim);
+    DestroyPipelineIfValid(ctx, pIndirect);
+    DestroyPipelineIfValid(ctx, pEmit);
+    DestroyPipelineIfValid(ctx, pCompact);
+    DestroyPipelineIfValid(ctx, pScan);
     return ok;
 }
 
-// --- Test 3: Live TD-021 Hardware Benchmark on Adreno 640 ---
-uint32_t ExpectedAlu(uint32_t inputWord, uint32_t frameTag, uint32_t iterations) noexcept {
+// --- Test 3: Live TD-021 Hardware Benchmark ---
+[[nodiscard]] uint32_t ExpectedAlu(uint32_t inputWord, uint32_t frameTag, uint32_t iterations) noexcept {
     const uint32_t v = inputWord ^ (frameTag * 0x9e3779b9u);
     uint32_t acc = v;
     for (uint32_t it = 0u; it < iterations; ++it) {
@@ -525,30 +713,50 @@ uint32_t ExpectedAlu(uint32_t inputWord, uint32_t frameTag, uint32_t iterations)
     return acc;
 }
 
-bool VerifySamples(void* ctx, uint32_t outBuf, uint64_t outOffset, uint32_t seedTag, uint32_t frameTag,
-                   uint32_t elementCount, uint32_t iterations) noexcept {
+[[nodiscard]] bool VerifySamples(void* ctx, uint32_t outBuf, uint64_t outOffset, uint32_t seedTag, uint32_t frameTag,
+                                 uint32_t elementCount, uint32_t iterations) noexcept {
+    if (ctx == nullptr || outBuf == 0u || elementCount < 128u) {
+        return false;
+    }
     const uint32_t sampleIdx[5] = {0u, 1u, 127u, elementCount / 2u, elementCount - 1u};
     for (uint32_t s = 0u; s < 5u; ++s) {
         const uint32_t idx = sampleIdx[s];
+        const uint64_t byteOff = static_cast<uint64_t>(idx) * sizeof(uint32_t);
+        if (byteOff > UINT64_MAX - outOffset) {
+            return false;
+        }
         uint32_t got = 0u;
-        if (nova_vk_compute_read_buffer(ctx, outBuf, outOffset + static_cast<uint64_t>(idx) * 4u, &got, 4u) == 0) {
+        if (nova_vk_compute_read_buffer(ctx, outBuf, outOffset + byteOff, &got, sizeof(got)) == 0) {
             return false;
         }
         const uint32_t inWord = seedTag * 0x10001u + idx;
         const uint32_t want = ExpectedAlu(inWord, frameTag, iterations);
         if (got != want) {
-            fprintf(stderr, "CORRUPTION idx=%u got=0x%08X want=0x%08X (seed=%u tag=%u)\n", idx, got, want, seedTag,
-                    frameTag);
+            fprintf(stderr, "CORRUPTION idx=%u got=0x%08X want=0x%08X (seed=%u tag=%u)\n",
+                    static_cast<unsigned int>(idx), static_cast<unsigned int>(got), static_cast<unsigned int>(want),
+                    static_cast<unsigned int>(seedTag), static_cast<unsigned int>(frameTag));
             return false;
         }
     }
     return true;
 }
 
-bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
+void FillPayload(uint32_t* dst, uint32_t count, uint32_t seedTag) noexcept {
+    if (dst == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        dst[i] = seedTag * 0x10001u + i;
+    }
+}
+
+[[nodiscard]] bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
+    if (ctx == nullptr || spvDir == nullptr) {
+        return false;
+    }
     uint32_t wc = 0u;
     uint32_t* words = LoadSpirvFile(spvDir, "td021_heavy_alu.spv", wc);
-    if (!words) {
+    if (words == nullptr) {
         return false;
     }
     const VkComputeBindingSpec specs[3] = {
@@ -572,34 +780,55 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
     constexpr uint32_t kFramesPerRound = 40u;
     constexpr uint32_t kTotalSamples = kRounds * kFramesPerRound; // 120 timed frames per mode
 
+    static_assert(kElements >= 128u && (kElements % 64u) == 0u, "TD-021 element count must be a multiple of 64 >= 128");
+    static_assert(kSliceBytes <= UINT64_MAX / 3u, "TD-021 ring buffer size overflow");
+    static_assert(static_cast<size_t>(kTotalSamples) <= SIZE_MAX / sizeof(uint64_t), "sample allocation overflow");
+
     auto* hostPayload = static_cast<uint32_t*>(malloc(static_cast<size_t>(kSliceBytes)));
     auto* waitSamples = static_cast<uint64_t*>(malloc(static_cast<size_t>(kTotalSamples) * sizeof(uint64_t)));
     auto* wallSamples = static_cast<uint64_t*>(malloc(static_cast<size_t>(kTotalSamples) * sizeof(uint64_t)));
     auto* gpuSamples = static_cast<uint64_t*>(malloc(static_cast<size_t>(kTotalSamples) * sizeof(uint64_t)));
-    if (!hostPayload || !waitSamples || !wallSamples || !gpuSamples) {
+    if (hostPayload == nullptr || waitSamples == nullptr || wallSamples == nullptr || gpuSamples == nullptr) {
         free(hostPayload);
         free(waitSamples);
         free(wallSamples);
         free(gpuSamples);
-        nova_vk_compute_destroy_pipeline(ctx, pipe);
+        DestroyPipelineIfValid(ctx, pipe);
         return false;
     }
 
     uint32_t uBuf[3]{};
     uint32_t inBuf[3]{};
     uint32_t outBuf[3]{};
+    bool buffersOk = true;
     for (uint32_t i = 0u; i < 3u; ++i) {
         uBuf[i] = nova_vk_compute_create_buffer(ctx, 16u);
         inBuf[i] = nova_vk_compute_create_buffer(ctx, kSliceBytes);
         outBuf[i] = nova_vk_compute_create_buffer(ctx, kSliceBytes);
+        if (uBuf[i] == 0u || inBuf[i] == 0u || outBuf[i] == 0u) {
+            buffersOk = false;
+        }
     }
     const uint32_t ringBuf = nova_vk_compute_create_buffer(ctx, kSliceBytes * 3u);
+    if (ringBuf == 0u) {
+        buffersOk = false;
+    }
 
-    auto fillPayload = [&](uint32_t seedTag) {
-        for (uint32_t i = 0u; i < kElements; ++i) {
-            hostPayload[i] = seedTag * 0x10001u + i;
+    if (!buffersOk) {
+        fprintf(stderr, "FAIL TD021_BENCH: create buffers failed\n");
+        DestroyBufferIfValid(ctx, ringBuf);
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            DestroyBufferIfValid(ctx, outBuf[i]);
+            DestroyBufferIfValid(ctx, inBuf[i]);
+            DestroyBufferIfValid(ctx, uBuf[i]);
         }
-    };
+        free(gpuSamples);
+        free(wallSamples);
+        free(waitSamples);
+        free(hostPayload);
+        DestroyPipelineIfValid(ctx, pipe);
+        return false;
+    }
 
     bool allOk = true;
 
@@ -622,6 +851,7 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
         uint32_t blockingWaits = 0u;
         uint32_t polledDones = 0u;
         uint32_t corruptions = 0u;
+        bool modeRunOk = true;
 
         // Seed slot 0 before starting.
         uint32_t seedCounter = 100u + mode * 1000u;
@@ -631,14 +861,21 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
         uint64_t outSubmit[3] = {0u, 0u, 0u};
 
         for (uint32_t r = 0u; r < kRounds; ++r) {
-            nova_vk_compute_wait_idle(ctx);
+            if (nova_vk_compute_wait_idle(ctx) == 0) {
+                modeRunOk = false;
+                break;
+            }
             outSubmit[0] = outSubmit[1] = outSubmit[2] = 0u;
-            fillPayload(++seedCounter);
+            FillPayload(hostPayload, kElements, ++seedCounter);
             inSeed[0] = seedCounter;
-            if (mode == 2u) {
-                nova_vk_compute_write_buffer(ctx, ringBuf, 0u, hostPayload, kSliceBytes, 1, nullptr);
-            } else {
-                nova_vk_compute_write_buffer(ctx, inBuf[0], 0u, hostPayload, kSliceBytes, 1, nullptr);
+            const int seedWriteOk = (mode == 2u)
+                                        ? nova_vk_compute_write_buffer(ctx, ringBuf, 0u, hostPayload, kSliceBytes, 1,
+                                                                       nullptr)
+                                        : nova_vk_compute_write_buffer(ctx, inBuf[0], 0u, hostPayload, kSliceBytes, 1,
+                                                                       nullptr);
+            if (seedWriteOk == 0) {
+                modeRunOk = false;
+                break;
             }
 
             const uint32_t totalIters = kWarmup + kFramesPerRound;
@@ -651,8 +888,8 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
                 const uint32_t uSlot = f % 3u;
                 const uint32_t oSlot = f % 3u;
                 if (outSubmit[oSlot] != 0u) {
-                    if (!nova_vk_compute_wait(ctx, outSubmit[oSlot])) {
-                        allOk = false;
+                    if (nova_vk_compute_wait(ctx, outSubmit[oSlot]) == 0) {
+                        modeRunOk = false;
                     }
                     if (!VerifySamples(ctx, outBuf[oSlot], 0u, outExpectedSeed[oSlot], outExpectedTag[oSlot], kElements,
                                        kIterations)) {
@@ -662,8 +899,9 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
                 }
 
                 const uint32_t params[4] = {kElements, kIterations, frameTag, 0u};
-                if (!nova_vk_compute_write_buffer(ctx, uBuf[uSlot], 0u, params, sizeof(params), 1, nullptr)) {
-                    allOk = false;
+                if (nova_vk_compute_write_buffer(ctx, uBuf[uSlot], 0u, params, sizeof(params), 1, nullptr) == 0) {
+                    modeRunOk = false;
+                    break;
                 }
 
                 const uint32_t srcBuf = (mode == 2u) ? ringBuf : inBuf[curSlot];
@@ -676,16 +914,16 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
                 const VkComputeDispatchStep step = {pipe, kGroupsX, 1u, 1u, 3u, bindArgs};
                 const uint64_t sub = nova_vk_compute_submit_chain(ctx, &step, 1u);
                 if (sub == 0u) {
-                    allOk = false;
+                    modeRunOk = false;
                     break;
                 }
                 outSubmit[oSlot] = sub;
                 outExpectedTag[oSlot] = frameTag;
                 outExpectedSeed[oSlot] = inSeed[curSlot];
 
-                // Now immediately write the NEXT frame's input payload while `sub` is in-flight on Adreno 640!
+                // Immediately write the NEXT frame's input payload while `sub` is in-flight.
                 const uint32_t nextSeed = ++seedCounter;
-                fillPayload(nextSeed);
+                FillPayload(hostPayload, kElements, nextSeed);
                 const uint32_t dstBuf = (mode == 2u) ? ringBuf : inBuf[nextSlot];
                 const uint64_t dstOff = (mode == 2u) ? (static_cast<uint64_t>(nextSlot) * kSliceBytes) : 0u;
 
@@ -693,26 +931,29 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
                 const uint64_t t0 = NowNs();
                 const int wOk = nova_vk_compute_write_buffer(ctx, dstBuf, dstOff, hostPayload, kSliceBytes, perRes, &m);
                 const uint64_t t1 = NowNs();
-                if (!wOk) {
-                    allOk = false;
+                if (wOk == 0) {
+                    modeRunOk = false;
+                    break;
                 }
                 inSeed[nextSlot] = nextSeed;
 
-                if (f >= kWarmup) {
+                if (f >= kWarmup && sampleCount < kTotalSamples) {
                     waitSamples[sampleCount] = m.waitNs;
                     wallSamples[sampleCount] = t1 >= t0 ? (t1 - t0) : 0u;
                     ++sampleCount;
                     blockingWaits += m.didBlockingWait;
                     polledDones += m.polledCompleted;
                     const uint64_t gpuNs = nova_vk_compute_last_gpu_ns(ctx);
-                    if (gpuNs > 0u) {
+                    if (gpuNs > 0u && gpuCount < kTotalSamples) {
                         gpuSamples[gpuCount++] = gpuNs;
                     }
                 }
             }
 
             // Drain and verify all remaining in-flight outputs for this round.
-            nova_vk_compute_wait_idle(ctx);
+            if (nova_vk_compute_wait_idle(ctx) == 0) {
+                modeRunOk = false;
+            }
             for (uint32_t s = 0u; s < 3u; ++s) {
                 if (outSubmit[s] != 0u) {
                     if (!VerifySamples(ctx, outBuf[s], 0u, outExpectedSeed[s], outExpectedTag[s], kElements,
@@ -728,7 +969,7 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
         const LatencyStats wallSt = ComputeStats(wallSamples, sampleCount);
         const LatencyStats gpuSt = ComputeStats(gpuSamples, gpuCount);
 
-        bool modeOk = (corruptions == 0u && sampleCount == kTotalSamples);
+        bool modeOk = (modeRunOk && corruptions == 0u && sampleCount == kTotalSamples);
         if (mode == 0u) {
             modeOk = modeOk && (blockingWaits == kTotalSamples);
         } else if (mode == 1u || mode == 2u) {
@@ -742,50 +983,62 @@ bool RunTd021Bench(void* ctx, const char* spvDir) noexcept {
                "wait_us(p50=%.1f,p95=%.1f,p99=%.1f,max=%.1f,mean=%.1f) "
                "wall_us(p50=%.1f,p95=%.1f,p99=%.1f,max=%.1f,mean=%.1f) "
                "gpu_ts_samples=%u gpu_us(p50=%.1f,p95=%.1f,max=%.1f)\n",
-               modeNames[mode], modeOk ? "PASS" : "FAIL", kRounds, sampleCount, blockingWaits, polledDones, corruptions,
+               modeNames[mode], modeOk ? "PASS" : "FAIL", static_cast<unsigned int>(kRounds),
+               static_cast<unsigned int>(sampleCount), static_cast<unsigned int>(blockingWaits),
+               static_cast<unsigned int>(polledDones), static_cast<unsigned int>(corruptions),
                waitSt.p50Us, waitSt.p95Us, waitSt.p99Us, waitSt.maxUs, waitSt.meanUs, wallSt.p50Us, wallSt.p95Us,
-               wallSt.p99Us, wallSt.maxUs, wallSt.meanUs, gpuCount, gpuSt.p50Us, gpuSt.p95Us, gpuSt.maxUs);
+               wallSt.p99Us, wallSt.maxUs, wallSt.meanUs, static_cast<unsigned int>(gpuCount), gpuSt.p50Us,
+               gpuSt.p95Us, gpuSt.maxUs);
     }
 
-    nova_vk_compute_destroy_buffer(ctx, ringBuf);
+    (void)nova_vk_compute_wait_idle(ctx);
+    DestroyBufferIfValid(ctx, ringBuf);
     for (uint32_t i = 0u; i < 3u; ++i) {
-        nova_vk_compute_destroy_buffer(ctx, outBuf[i]);
-        nova_vk_compute_destroy_buffer(ctx, inBuf[i]);
-        nova_vk_compute_destroy_buffer(ctx, uBuf[i]);
+        DestroyBufferIfValid(ctx, outBuf[i]);
+        DestroyBufferIfValid(ctx, inBuf[i]);
+        DestroyBufferIfValid(ctx, uBuf[i]);
     }
     free(gpuSamples);
     free(wallSamples);
     free(waitSamples);
     free(hostPayload);
-    nova_vk_compute_destroy_pipeline(ctx, pipe);
+    DestroyPipelineIfValid(ctx, pipe);
     return allOk;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    const char* spvDir = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : ".";
+    const char* spvDir = (argc > 1 && argv != nullptr && argv[1] != nullptr && argv[1][0] != '\0') ? argv[1] : ".";
     VkComputeDeviceInfo info{};
     void* ctx = nova_vk_compute_create(&info);
-    if (!ctx) {
+    if (ctx == nullptr) {
         fprintf(stderr, "FATAL: nova_vk_compute_create failed\n");
         return 1;
     }
+    info.deviceName[sizeof(info.deviceName) - 1u] = '\0';
 
     const uint32_t apiMaj = (info.apiVersion >> 22u) & 0x7Fu;
     const uint32_t apiMin = (info.apiVersion >> 12u) & 0x3FFu;
     const uint32_t apiPatch = info.apiVersion & 0xFFFu;
     printf("VK_DEVICE name=\"%s\" api=%u.%u.%u driver=0x%08X vendor=0x%04X device=0x%04X queueFamily=%u "
            "nonCoherentAtom=%llu maxWgX=%u maxWgInv=%u maxShared=%u tsValidBits=%u tsPeriodNs=%.3f\n",
-           info.deviceName, apiMaj, apiMin, apiPatch, info.driverVersion, info.vendorId, info.deviceId,
-           info.computeQueueFamily, static_cast<unsigned long long>(info.nonCoherentAtomSize), info.maxWorkGroupCountX,
-           info.maxWorkGroupInvocations, info.maxSharedMemoryBytes, info.timestampValidBits,
+           info.deviceName, static_cast<unsigned int>(apiMaj), static_cast<unsigned int>(apiMin),
+           static_cast<unsigned int>(apiPatch), static_cast<unsigned int>(info.driverVersion),
+           static_cast<unsigned int>(info.vendorId), static_cast<unsigned int>(info.deviceId),
+           static_cast<unsigned int>(info.computeQueueFamily),
+           static_cast<unsigned long long>(info.nonCoherentAtomSize),
+           static_cast<unsigned int>(info.maxWorkGroupCountX),
+           static_cast<unsigned int>(info.maxWorkGroupInvocations),
+           static_cast<unsigned int>(info.maxSharedMemoryBytes),
+           static_cast<unsigned int>(info.timestampValidBits),
            static_cast<double>(info.timestampPeriodNs));
 
     const bool t1 = RunSentinel65Test(ctx, spvDir);
     const bool t2 = RunP19CompactionTest(ctx, spvDir);
     const bool t3 = RunTd021Bench(ctx, spvDir);
 
+    (void)nova_vk_compute_wait_idle(ctx);
     nova_vk_compute_destroy(ctx);
     const bool allPass = t1 && t2 && t3;
     printf("VK_COMPUTE_DEVICE_PROBE result=%s sentinel65=%s p19_compact=%s td021_bench=%s\n",

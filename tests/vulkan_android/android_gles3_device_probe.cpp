@@ -5,39 +5,86 @@
 #include <GLES3/gl3.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
 namespace {
 
-GLuint CompileShader(GLenum type, const char* src) noexcept {
-    GLuint s = glCreateShader(type);
-    if (!s) {
-        return 0u;
+constexpr EGLint kPbufferWidth = 64;
+constexpr EGLint kPbufferHeight = 64;
+constexpr GLint kReadPixelX = 32;
+constexpr GLint kReadPixelY = 32;
+constexpr uint32_t kMaxGlErrorDrain = 16u;
+
+static_assert(kPbufferWidth > 0 && kPbufferHeight > 0, "pbuffer extent must be positive");
+static_assert(kReadPixelX >= 0 && kReadPixelX < kPbufferWidth, "readback X must be inside pbuffer");
+static_assert(kReadPixelY >= 0 && kReadPixelY < kPbufferHeight, "readback Y must be inside pbuffer");
+
+[[nodiscard]] GLenum DrainGlErrors() noexcept {
+    GLenum firstErr = GL_NO_ERROR;
+    for (uint32_t i = 0u; i < kMaxGlErrorDrain; ++i) {
+        const GLenum err = glGetError();
+        if (err == GL_NO_ERROR) {
+            break;
+        }
+        if (firstErr == GL_NO_ERROR) {
+            firstErr = err;
+        }
     }
-    glShaderSource(s, 1, &src, nullptr);
-    glCompileShader(s);
-    GLint ok = GL_FALSE;
-    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char log[512]{};
-        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
-        fprintf(stderr, "GLES3 shader compile error: %s\n", log);
-        glDeleteShader(s);
-        return 0u;
-    }
-    return s;
+    return firstErr;
 }
 
-bool RenderAndReadbackPass(EGLDisplay dpy, EGLConfig cfg, uint32_t passIndex, uint8_t rByte, uint8_t gByte,
-                           uint8_t bByte, bool printDriverInfo) noexcept {
+[[nodiscard]] GLuint CompileShader(GLenum type, const char* src) noexcept {
+    if (src == nullptr || src[0] == '\0') {
+        fprintf(stderr, "GLES3 shader compile error: null or empty source\n");
+        return 0u;
+    }
+    const GLuint shader = glCreateShader(type);
+    if (shader == 0u) {
+        fprintf(stderr, "GLES3 glCreateShader failed err=0x%04X\n", static_cast<unsigned int>(DrainGlErrors()));
+        return 0u;
+    }
+    glShaderSource(shader, 1, &src, nullptr);
+    glCompileShader(shader);
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (compiled == GL_FALSE) {
+        char log[512]{};
+        glGetShaderInfoLog(shader, static_cast<GLsizei>(sizeof(log) - 1u), nullptr, log);
+        log[sizeof(log) - 1u] = '\0';
+        fprintf(stderr, "GLES3 shader compile error: %s\n", log);
+        glDeleteShader(shader);
+        return 0u;
+    }
+    return shader;
+}
+
+[[nodiscard]] bool RenderAndReadbackPass(EGLDisplay dpy, EGLConfig cfg, uint32_t passIndex, uint8_t rByte,
+                                         uint8_t gByte, uint8_t bByte, bool printDriverInfo) noexcept {
+    if (dpy == EGL_NO_DISPLAY || cfg == nullptr) {
+        fprintf(stderr, "FAIL pass=%u invalid EGLDisplay or EGLConfig\n", static_cast<unsigned int>(passIndex));
+        return false;
+    }
+
     const EGLint pbufAttribs[] = {
-        EGL_WIDTH, 64,
-        EGL_HEIGHT, 64,
+        EGL_WIDTH, kPbufferWidth,
+        EGL_HEIGHT, kPbufferHeight,
         EGL_NONE,
     };
     EGLSurface surf = eglCreatePbufferSurface(dpy, cfg, pbufAttribs);
     if (surf == EGL_NO_SURFACE) {
-        fprintf(stderr, "FAIL pass=%u eglCreatePbufferSurface err=0x%04X\n", passIndex, eglGetError());
+        fprintf(stderr, "FAIL pass=%u eglCreatePbufferSurface err=0x%04X\n",
+                static_cast<unsigned int>(passIndex), static_cast<unsigned int>(eglGetError()));
+        return false;
+    }
+
+    EGLint actualWidth = 0;
+    EGLint actualHeight = 0;
+    if (eglQuerySurface(dpy, surf, EGL_WIDTH, &actualWidth) == EGL_FALSE ||
+        eglQuerySurface(dpy, surf, EGL_HEIGHT, &actualHeight) == EGL_FALSE ||
+        actualWidth < kPbufferWidth || actualHeight < kPbufferHeight) {
+        fprintf(stderr, "FAIL pass=%u invalid pbuffer extent (%d x %d) err=0x%04X\n",
+                static_cast<unsigned int>(passIndex), static_cast<int>(actualWidth), static_cast<int>(actualHeight),
+                static_cast<unsigned int>(eglGetError()));
+        (void)eglDestroySurface(dpy, surf);
         return false;
     }
 
@@ -47,15 +94,17 @@ bool RenderAndReadbackPass(EGLDisplay dpy, EGLConfig cfg, uint32_t passIndex, ui
     };
     EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctxAttribs);
     if (ctx == EGL_NO_CONTEXT) {
-        fprintf(stderr, "FAIL pass=%u eglCreateContext err=0x%04X\n", passIndex, eglGetError());
-        eglDestroySurface(dpy, surf);
+        fprintf(stderr, "FAIL pass=%u eglCreateContext err=0x%04X\n",
+                static_cast<unsigned int>(passIndex), static_cast<unsigned int>(eglGetError()));
+        (void)eglDestroySurface(dpy, surf);
         return false;
     }
 
-    if (!eglMakeCurrent(dpy, surf, surf, ctx)) {
-        fprintf(stderr, "FAIL pass=%u eglMakeCurrent err=0x%04X\n", passIndex, eglGetError());
-        eglDestroyContext(dpy, ctx);
-        eglDestroySurface(dpy, surf);
+    if (eglMakeCurrent(dpy, surf, surf, ctx) == EGL_FALSE) {
+        fprintf(stderr, "FAIL pass=%u eglMakeCurrent err=0x%04X\n",
+                static_cast<unsigned int>(passIndex), static_cast<unsigned int>(eglGetError()));
+        (void)eglDestroyContext(dpy, ctx);
+        (void)eglDestroySurface(dpy, surf);
         return false;
     }
 
@@ -65,8 +114,12 @@ bool RenderAndReadbackPass(EGLDisplay dpy, EGLConfig cfg, uint32_t passIndex, ui
         const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
         const char* glsl = reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION));
         printf("GLES3_DEVICE vendor=\"%s\" renderer=\"%s\" version=\"%s\" glsl=\"%s\"\n",
-               vendor ? vendor : "", renderer ? renderer : "", version ? version : "", glsl ? glsl : "");
+               vendor != nullptr ? vendor : "", renderer != nullptr ? renderer : "",
+               version != nullptr ? version : "", glsl != nullptr ? glsl : "");
     }
+
+    // Drain any pre-existing errors before recording pass errors.
+    (void)DrainGlErrors();
 
     const char* vsSrc =
         "#version 300 es\n"
@@ -79,22 +132,28 @@ bool RenderAndReadbackPass(EGLDisplay dpy, EGLConfig cfg, uint32_t passIndex, ui
         "out vec4 oColor;\n"
         "void main() { oColor = uColor; }\n";
 
-    GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSrc);
-    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSrc);
+    const GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSrc);
+    const GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSrc);
     GLuint prog = 0u;
     bool ok = (vs != 0u && fs != 0u);
     if (ok) {
         prog = glCreateProgram();
-        glAttachShader(prog, vs);
-        glAttachShader(prog, fs);
-        glLinkProgram(prog);
-        GLint linked = GL_FALSE;
-        glGetProgramiv(prog, GL_LINK_STATUS, &linked);
-        if (!linked) {
-            char log[512]{};
-            glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
-            fprintf(stderr, "GLES3 link error: %s\n", log);
+        if (prog == 0u) {
+            fprintf(stderr, "GLES3 glCreateProgram failed err=0x%04X\n", static_cast<unsigned int>(DrainGlErrors()));
             ok = false;
+        } else {
+            glAttachShader(prog, vs);
+            glAttachShader(prog, fs);
+            glLinkProgram(prog);
+            GLint linked = GL_FALSE;
+            glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+            if (linked == GL_FALSE) {
+                char log[512]{};
+                glGetProgramInfoLog(prog, static_cast<GLsizei>(sizeof(log) - 1u), nullptr, log);
+                log[sizeof(log) - 1u] = '\0';
+                fprintf(stderr, "GLES3 link error: %s\n", log);
+                ok = false;
+            }
         }
     }
 
@@ -105,52 +164,90 @@ bool RenderAndReadbackPass(EGLDisplay dpy, EGLConfig cfg, uint32_t passIndex, ui
     if (ok) {
         const float tri[6] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
         glGenVertexArrays(1, &vao);
-        glBindVertexArray(vao);
         glGenBuffers(1, &vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(tri), tri, GL_STATIC_DRAW);
-        glEnableVertexAttribArray(0u);
-        glVertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+        if (vao == 0u || vbo == 0u) {
+            glErr = DrainGlErrors();
+            fprintf(stderr, "FAIL pass=%u glGenVertexArrays/glGenBuffers failed (vao=%u vbo=%u err=0x%04X)\n",
+                    static_cast<unsigned int>(passIndex), static_cast<unsigned int>(vao),
+                    static_cast<unsigned int>(vbo), static_cast<unsigned int>(glErr));
+            ok = false;
+        } else {
+            glBindVertexArray(vao);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(tri)), tri, GL_STATIC_DRAW);
+            glEnableVertexAttribArray(0u);
+            glVertexAttribPointer(0u, 2, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(2u * sizeof(float)), nullptr);
 
-        glViewport(0, 0, 64, 64);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+            glViewport(0, 0, static_cast<GLsizei>(kPbufferWidth), static_cast<GLsizei>(kPbufferHeight));
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
 
-        glUseProgram(prog);
-        const GLint loc = glGetUniformLocation(prog, "uColor");
-        glUniform4f(loc, static_cast<float>(rByte) / 255.0f, static_cast<float>(gByte) / 255.0f,
-                    static_cast<float>(bByte) / 255.0f, 1.0f);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glFinish();
-        glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        glErr = glGetError();
+            glUseProgram(prog);
+            const GLint loc = glGetUniformLocation(prog, "uColor");
+            if (loc < 0) {
+                glErr = DrainGlErrors();
+                fprintf(stderr, "FAIL pass=%u uniform uColor not found\n", static_cast<unsigned int>(passIndex));
+                ok = false;
+            } else {
+                glUniform4f(loc, static_cast<float>(rByte) / 255.0f, static_cast<float>(gByte) / 255.0f,
+                            static_cast<float>(bByte) / 255.0f, 1.0f);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glFinish();
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(kReadPixelX, kReadPixelY, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+                glErr = DrainGlErrors();
 
-        const int dr = static_cast<int>(pixels[0]) - static_cast<int>(rByte);
-        const int dg = static_cast<int>(pixels[1]) - static_cast<int>(gByte);
-        const int db = static_cast<int>(pixels[2]) - static_cast<int>(bByte);
-        const bool colorMatch = (dr >= -1 && dr <= 1 && dg >= -1 && dg <= 1 && db >= -1 && db <= 1 && pixels[3] == 255u);
-        ok = (glErr == GL_NO_ERROR) && colorMatch;
+                const int dr = static_cast<int>(pixels[0]) - static_cast<int>(rByte);
+                const int dg = static_cast<int>(pixels[1]) - static_cast<int>(gByte);
+                const int db = static_cast<int>(pixels[2]) - static_cast<int>(bByte);
+                const bool colorMatch =
+                    (dr >= -1 && dr <= 1 && dg >= -1 && dg <= 1 && db >= -1 && db <= 1 && pixels[3] == 255u);
+                ok = (glErr == GL_NO_ERROR) && colorMatch;
+            }
+        }
+    }
 
+    glUseProgram(0u);
+    if (vbo != 0u) {
+        glBindBuffer(GL_ARRAY_BUFFER, 0u);
         glDeleteBuffers(1, &vbo);
+    }
+    if (vao != 0u) {
+        glBindVertexArray(0u);
         glDeleteVertexArrays(1, &vao);
     }
-
-    if (prog) {
+    if (prog != 0u) {
+        if (vs != 0u) {
+            glDetachShader(prog, vs);
+        }
+        if (fs != 0u) {
+            glDetachShader(prog, fs);
+        }
         glDeleteProgram(prog);
     }
-    if (vs) {
+    if (vs != 0u) {
         glDeleteShader(vs);
     }
-    if (fs) {
+    if (fs != 0u) {
         glDeleteShader(fs);
     }
 
-    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroyContext(dpy, ctx);
-    eglDestroySurface(dpy, surf);
+    const EGLBoolean unbindOk = eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    const EGLBoolean destroyCtxOk = eglDestroyContext(dpy, ctx);
+    const EGLBoolean destroySurfOk = eglDestroySurface(dpy, surf);
+    if (unbindOk == EGL_FALSE || destroyCtxOk == EGL_FALSE || destroySurfOk == EGL_FALSE) {
+        fprintf(stderr, "FAIL pass=%u EGL teardown failed (unbind=%d ctx=%d surf=%d err=0x%04X)\n",
+                static_cast<unsigned int>(passIndex), static_cast<int>(unbindOk), static_cast<int>(destroyCtxOk),
+                static_cast<int>(destroySurfOk), static_cast<unsigned int>(eglGetError()));
+        ok = false;
+    }
 
     printf("GLES3_PASS index=%u status=%s rgba=(%u,%u,%u,%u) expect=(%u,%u,%u,255) gl_err=0x%04X\n",
-           passIndex, ok ? "PASS" : "FAIL", pixels[0], pixels[1], pixels[2], pixels[3], rByte, gByte, bByte, glErr);
+           static_cast<unsigned int>(passIndex), ok ? "PASS" : "FAIL",
+           static_cast<unsigned int>(pixels[0]), static_cast<unsigned int>(pixels[1]),
+           static_cast<unsigned int>(pixels[2]), static_cast<unsigned int>(pixels[3]),
+           static_cast<unsigned int>(rByte), static_cast<unsigned int>(gByte),
+           static_cast<unsigned int>(bByte), static_cast<unsigned int>(glErr));
     return ok;
 }
 
@@ -164,11 +261,22 @@ int main() {
     }
     EGLint major = 0;
     EGLint minor = 0;
-    if (!eglInitialize(dpy, &major, &minor)) {
-        fprintf(stderr, "FATAL: eglInitialize failed err=0x%04X\n", eglGetError());
+    if (eglInitialize(dpy, &major, &minor) == EGL_FALSE) {
+        fprintf(stderr, "FATAL: eglInitialize failed err=0x%04X\n", static_cast<unsigned int>(eglGetError()));
         return 1;
     }
-    printf("GLES3_EGL version=%d.%d\n", major, minor);
+    printf("GLES3_EGL version=%d.%d\n", static_cast<int>(major), static_cast<int>(minor));
+    if (major < 1 || (major == 1 && minor < 4)) {
+        fprintf(stderr, "FATAL: EGL 1.4+ required, got %d.%d\n", static_cast<int>(major), static_cast<int>(minor));
+        (void)eglTerminate(dpy);
+        return 1;
+    }
+    if (eglBindAPI(EGL_OPENGL_ES_API) == EGL_FALSE) {
+        fprintf(stderr, "FATAL: eglBindAPI(EGL_OPENGL_ES_API) failed err=0x%04X\n",
+                static_cast<unsigned int>(eglGetError()));
+        (void)eglTerminate(dpy);
+        return 1;
+    }
 
     const EGLint cfgAttribs[] = {
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
@@ -181,18 +289,22 @@ int main() {
     };
     EGLConfig cfg = nullptr;
     EGLint numCfg = 0;
-    if (!eglChooseConfig(dpy, cfgAttribs, &cfg, 1, &numCfg) || numCfg < 1) {
-        fprintf(stderr, "FATAL: eglChooseConfig failed err=0x%04X num=%d\n", eglGetError(), numCfg);
-        eglTerminate(dpy);
+    if (eglChooseConfig(dpy, cfgAttribs, &cfg, 1, &numCfg) == EGL_FALSE || numCfg < 1 || cfg == nullptr) {
+        fprintf(stderr, "FATAL: eglChooseConfig failed err=0x%04X num=%d\n",
+                static_cast<unsigned int>(eglGetError()), static_cast<int>(numCfg));
+        (void)eglTerminate(dpy);
         return 1;
     }
 
     // Pass 1: cold render; Pass 2: destroy & recreate EGL context/surface recovery check.
     const bool p1 = RenderAndReadbackPass(dpy, cfg, 1u, 64u, 192u, 128u, true);
     const bool p2 = RenderAndReadbackPass(dpy, cfg, 2u, 224u, 96u, 48u, false);
-    eglTerminate(dpy);
+    const bool termOk = (eglTerminate(dpy) != EGL_FALSE);
+    if (!termOk) {
+        fprintf(stderr, "FAIL: eglTerminate failed err=0x%04X\n", static_cast<unsigned int>(eglGetError()));
+    }
 
-    const bool ok = p1 && p2;
+    const bool ok = p1 && p2 && termOk;
     printf("GLES3_DEVICE_PROBE result=%s cold_pass=%s recovery_pass=%s\n",
            ok ? "PASS" : "FAIL", p1 ? "PASS" : "FAIL", p2 ? "PASS" : "FAIL");
     return ok ? 0 : 2;
