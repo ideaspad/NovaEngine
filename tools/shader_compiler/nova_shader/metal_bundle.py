@@ -51,9 +51,10 @@ def validate_device_library(data, min_ios, msl_version):
     Every function must identify both its entry point and its stage.
     """
     _lock(min_ios, msl_version)
+    _require(isinstance(data, (bytes, bytearray, memoryview)), "expected bytes for Metal library", "shader_artifact")
     # The executable platform byte combines the 64-bit flag with platform
     # 2 (iOS). An iOS simulator library has 0x87 instead of 0x82.
-    _require(len(data) >= 92 and data[:6] == b"MTLB\x01\x00" and data[10:12] == b"\x00\x82",
+    _require(92 <= len(data) <= _LIMIT and bytes(data[:6]) == b"MTLB\x01\x00" and bytes(data[10:12]) == b"\x00\x82",
              "expected a 64-bit iPhoneOS executable library", "shader_target")
     major, minor, patch, size, start, length = struct.unpack_from("<HBBQQQ", data, 12)
     _require((major << 16 | minor << 8 | patch) == min_ios, "Metal deployment target mismatch", "shader_target")
@@ -69,7 +70,7 @@ def validate_device_library(data, min_ios, msl_version):
         _require(cursor + 4 <= end, "truncated Metal function")
         rec_length, = struct.unpack_from("<I", data, cursor)
         stop = cursor + rec_length
-        _require(rec_length >= 8 and stop <= end and data[stop - 4:stop] == b"ENDT", "invalid Metal function")
+        _require(rec_length >= 8 and stop <= end and bytes(data[stop - 4:stop]) == b"ENDT", "invalid Metal function")
         cursor += 4
         found_vers = False
         func_name = None
@@ -130,7 +131,7 @@ def metal_bindings(resources, stage):
 
 def _digest(value):
     _require(isinstance(value, str) and len(value) == 64 and
-             all(c in "0123456789abcdef" for c in value), "invalid digest")
+             all(c in "0123456789abcdef" for c in value) and value != "0" * 64, "invalid digest")
     return bytes.fromhex(value)
 
 
@@ -143,7 +144,11 @@ def _checksum(data):
 
 def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
     _lock(min_ios, msl_version)
+    _require(isinstance(stages, (list, tuple)) and isinstance(payloads_by_key, dict), "invalid stages or payload map")
     _require(1 <= len(stages) <= 4096, "invalid stage count")
+    for st in stages:
+        _require(isinstance(st, dict), "invalid stage record")
+        _digest(st.get("variantKey"))
     stages = sorted(stages, key=lambda st: st["variantKey"])
     libraries = {}
     library_functions = {}
@@ -153,21 +158,22 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
     aliases = {}
     for st in stages:
         key = st["variantKey"]
-        _require(st["nvshVersion"] == 2, "expected Metal stage", "shader_target")
+        _require(type(st.get("nvshVersion")) is int and st.get("nvshVersion") == 2,
+                 "expected Metal stage", "shader_target")
         _require(not records or records[-1][0] < _digest(key), "duplicate stage")
         data = payloads_by_key.get(key)
         _require(isinstance(data, bytes) and 0 < len(data) <= _LIMIT, "missing or invalid device library")
-        digest = _digest(st["payloadSha256"])
+        digest = _digest(st.get("payloadSha256"))
         if digest not in libraries:
             _require(sha256(data).digest() == digest, "library digest mismatch")
             library_functions[digest] = validate_device_library(data, min_ios, msl_version)
             libraries[digest] = data
         else:
             _require(libraries[digest] == data, "library digest collision")
-        stage, orientation = st["stage"], st["outputOrientation"]
+        stage, orientation = st.get("stage"), st.get("outputOrientation")
         _require(stage in _STAGES and orientation in _ORIENTATIONS
                  and (stage == "vertex" or orientation == "Direct"), "invalid stage or orientation")
-        name_str = st["entryPoint"]
+        name_str = st.get("entryPoint")
         _require(isinstance(name_str, str) and name_str and "\0" not in name_str, "invalid entry point")
         lib_funcs = library_functions[digest]
         _require(name_str in lib_funcs, "entry point missing from Metal library")
@@ -177,14 +183,22 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
         except UnicodeEncodeError as exc:
             raise ShaderError("shader_stage", "invalid UTF-8 entry point") from exc
         _require(len(name) <= 127, "entry point exceeds 127 UTF-8 bytes")
-        mapping = st["reflection"]["metalBindings"]
-        _require(mapping == metal_bindings(st["reflection"]["layout"]["resources"], stage),
+        refl = st.get("reflection")
+        _require(isinstance(refl, dict) and isinstance(refl.get("layout"), dict)
+                 and isinstance(refl["layout"].get("resources"), list)
+                 and isinstance(refl.get("metalBindings"), list), "invalid stage reflection")
+        mapping = refl["metalBindings"]
+        _require(mapping == metal_bindings(refl["layout"]["resources"], stage),
                  "bindings do not match reflection")
         _require(len(bindings) // 20 + len(mapping) <= 16384 and len(names) + len(name) <= _LIMIT,
                  "mapping or name table too large")
-        identity = (stage, st["layoutSha256"], st["reflectionSha256"], mapping)
+        layout_sha_hex = st.get("layoutSha256")
+        refl_sha_hex = st.get("reflectionSha256")
+        layout_digest = _digest(layout_sha_hex)
+        refl_digest = _digest(refl_sha_hex)
+        identity = (stage, layout_sha_hex, refl_sha_hex, mapping)
         _require(aliases.setdefault((digest, name), identity) == identity, "conflicting library entry")
-        records.append((_digest(key), _digest(st["layoutSha256"]), _digest(st["reflectionSha256"]),
+        records.append((_digest(key), layout_digest, refl_digest,
                         _STAGE_CODE[stage], _ORIENTATIONS.index(orientation), digest,
                         len(names), len(name), len(bindings) // 20, len(mapping)))
         names.extend(name)
@@ -218,22 +232,26 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
 
 def parse_nvsh_v2(raw, *, min_ios, msl_version):
     _lock(min_ios, msl_version)
+    _require(isinstance(raw, (bytes, bytearray, memoryview)), "expected bytes for NVSH v2 bundle", "shader_artifact")
     _require(88 <= len(raw) <= _LIMIT, "invalid bundle size")
+    raw = bytes(raw)
     head = _HEADER.unpack_from(raw)
     _require(head[:8] == (b"NVSH", 2, 0, 88, 5, 1, 1, 0), "expected iPhoneOS arm64 Metal", "shader_target")
     size, ns, so, nl, lo, nm, mo, names, name_size, payload, checksum = head[8:]
     _require(size == len(raw) and 1 <= nl <= ns <= 4096 and nm <= 16384, "invalid counts")
     _require(so == 88 and lo == so + ns * 128 and mo == lo + nl * 48 and names == mo + nm * 20
-             and payload == (names + name_size + 7) & ~7 and payload < size, "invalid table ranges")
+             and payload == ((names + name_size + 7) & ~7) and payload < size, "invalid table ranges")
     _require(checksum == _checksum(raw), "checksum mismatch")
     libraries = []
     library_functions = []
     cursor = names + name_size
+    prev_lib = bytes(32)
     for i in range(nl):
         digest, offset, length, ios, msl = _LIBRARY.unpack_from(raw, lo + i * 48)
         _require((ios, msl) == (min_ios, msl_version), "target version mismatch", "shader_target")
-        _require(not libraries or libraries[-1] < digest, "unordered or duplicate library")
-        _require(offset == (cursor + 7) & ~7 and length and offset + length <= size
+        _require(digest > prev_lib, "unordered, duplicate or zero library digest")
+        prev_lib = digest
+        _require(offset == ((cursor + 7) & ~7) and length and offset + length <= size
                  and not any(raw[cursor:offset]), "invalid library range or padding")
         cursor = offset + length
         _require(sha256(memoryview(raw)[offset:cursor]).digest() == digest, "library digest mismatch")
@@ -242,11 +260,12 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
         library_functions.append(funcs)
     _require(cursor == size, "trailing content")
     result, aliases, used = {}, {}, set()
-    cursor, first, prev = names, 0, b""
+    cursor, first, prev = names, 0, bytes(32)
     for i in range(ns):
         key, layout, reflection, sid, direction, pad, lib, off, length, start, count, tail = _STAGE.unpack_from(raw, so + i * 128)
-        _require(key > prev and sid in _STAGE_BY_CODE and direction in (0, 1) and not (sid != 1 and direction)
-                 and pad == 0 and not any(tail), "invalid stage, order or reserved bytes")
+        _require(key > prev and any(layout) and any(reflection) and sid in _STAGE_BY_CODE and direction in (0, 1)
+                 and not (sid != 1 and direction) and pad == 0 and not any(tail),
+                 "invalid stage, digest, order or reserved bytes")
         _require(lib < nl and start == first and start + count <= nm and off == cursor
                  and 0 < length <= 127 and off + length <= names + name_size, "invalid stage ranges")
         try:

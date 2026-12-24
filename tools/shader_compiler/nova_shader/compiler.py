@@ -8,11 +8,12 @@ from tempfile import TemporaryDirectory
 
 from .cross import Cross, export_es
 from .reflection import reflect
-from .request import ROOT, ShaderError, canonical, digest, normalize, parse_strict_json, relative, Request
+from .request import ROOT, ShaderError, canonical, digest, normalize, parse_strict_json, relative, Request, validate_rel_path
 from .toolchain import Toolchain
 
 SCHEMA = 1
 INDEX = "variant_index.json"
+MAX_INDEX_BYTES = 16 * 1024 * 1024
 ARTIFACTS = {"spirvSha256": "module.spv", "glslEs300Sha256": "module.es", "reflectionSha256": "reflection.json"}
 POLICY = dict(schema=SCHEMA, layout="nova-interleaved-location-v1", descriptorLimits=[4, 16],
               slang=["spirv_1_3", "column-major", "-fvk-use-entrypoint-name", "O1"], glsl=["450", "vulkan1.1"],
@@ -28,13 +29,26 @@ class Product:
     cache_hit: bool
 
 
+def _validate_cache_key(value, error_code="index"):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ShaderError(error_code, "malformed cacheKey in variant record")
+    return value
+
+
 def _read_index(output):
     path = output / INDEX
+    if path.is_symlink():
+        raise ShaderError("index", f"{INDEX} must not be a symlink")
     if not path.exists():
         return {"schema": SCHEMA, "variants": {}}
+    if not path.is_file():
+        raise ShaderError("index", f"{INDEX} is not a regular file")
     try:
+        if path.stat().st_size > MAX_INDEX_BYTES:
+            raise ShaderError("index", f"{INDEX} exceeds {MAX_INDEX_BYTES} byte limit")
         index = parse_strict_json(path.read_bytes(), require_canonical=False, error_code="index")
-        if not isinstance(index, dict) or index["schema"] != SCHEMA or not isinstance(index["variants"], dict):
+        if (not isinstance(index, dict) or type(index.get("schema")) is not int
+                or index["schema"] != SCHEMA or not isinstance(index.get("variants"), dict)):
             raise ValueError("unknown variant index schema")
         for variants in index["variants"].values():
             if not isinstance(variants, dict) or not all(isinstance(r, dict) for r in variants.values()):
@@ -68,7 +82,10 @@ def _reverse_dependencies(index):
     reverse = {}
     for shader_id, variants in sorted(index.items()):
         for slot, record in sorted(variants.items()):
-            for name in record["depDigests"]:
+            deps = record.get("depDigests") if isinstance(record, dict) else None
+            if not isinstance(deps, dict) or not all(isinstance(k, str) for k in deps):
+                raise ShaderError("index", "malformed depDigests in variant index")
+            for name in deps:
                 reverse.setdefault(name, []).append([shader_id, slot])
     return reverse
 
@@ -78,37 +95,56 @@ def _key(record):
 
 
 def _load(folder, record, shader_id, variant, expected=None, root=None):
-    if not isinstance(record, dict) or not re.fullmatch("[0-9a-f]{64}", str(record.get("cacheKey"))):
+    if not isinstance(record, dict):
         raise ShaderError("index", "malformed variant record")
+    _validate_cache_key(record.get("cacheKey"), "index")
     if expected is not None and record.get("reflectionSha256") != expected:
         raise ShaderError("stale", "expected reflection digest differs from indexed digest")
     if record["cacheKey"] != _key(record) or (record.get("shaderId"), record.get("variantKey")) != (shader_id, variant):
         raise ShaderError("stale", "index identity or digest mismatch")
+    if "glslEs300Sha256" not in record:
+        raise ShaderError("stale", "missing glslEs300Sha256 field in variant record")
+    if folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        raise ShaderError("stale", "artifact object directory missing or symlinked")
     blobs = {}
     for kind, name in ARTIFACTS.items():
-        if kind == "glslEs300Sha256" and record[kind] is None:
+        if kind == "glslEs300Sha256" and record.get(kind) is None:
             continue
-        if not (folder / name).is_file():
-            raise ShaderError("stale", f"missing artifact {name}")
-        blob = (folder / name).read_bytes()
+        artifact_path = folder / name
+        if artifact_path.is_symlink() or not artifact_path.is_file():
+            raise ShaderError("stale", f"missing or symlinked artifact {name}")
+        blob = artifact_path.read_bytes()
         if digest(blob) != record.get(kind):
             raise ShaderError("stale", f"{kind} mismatch for {name}")
         blobs[name] = blob
     if not isinstance(record.get("depDigests"), dict):
         raise ShaderError("stale", "malformed depDigests in variant record")
     manifest = parse_strict_json(blobs["reflection.json"], require_canonical=False, error_code="stale")
-    if (not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA
+    try:
+        identities = _variant_identities(manifest) if isinstance(manifest, dict) else None
+    except (KeyError, TypeError) as exc:
+        raise ShaderError("stale", f"malformed reflection metadata: {exc}") from exc
+    if (not isinstance(manifest, dict) or type(manifest.get("schema")) is not int
+            or manifest.get("schema") != SCHEMA
             or manifest.get("inputDigest") != record.get("inputDigest")
             or manifest.get("layoutSha256") != record.get("layoutSha256")
             or not isinstance(manifest.get("request"), dict)
             or manifest["request"].get("depDigests") != record["depDigests"]
-            or _variant_identities(manifest) != record.get("variantIdentities")):
+            or identities != record.get("variantIdentities")):
         raise ShaderError("stale", "reflection does not describe this variant")
+    profiles = manifest["request"].get("profiles")
+    if not isinstance(profiles, list):
+        raise ShaderError("stale", "malformed profiles in reflection")
+    if ("glsl_es300" in profiles) != (record.get("glslEs300Sha256") is not None):
+        raise ShaderError("stale", "ES artifact presence disagrees with reflection profiles")
     if root is not None:
         root = Path(root).resolve()
         for name, sha in record["depDigests"].items():
+            validate_rel_path(name, "depDigests", error_code="stale")
             dep = root / relative(root, name)
-            if not dep.is_file() or digest(dep.read_bytes()) != sha:
+            if dep.is_symlink() or not dep.is_file() or not dep.resolve().is_relative_to(root):
+                raise ShaderError("stale", "dependency missing or symlinked", name)
+            if digest(dep.read_bytes()) != sha:
                 raise ShaderError("stale", "dependency digest changed", name)
     return Product(record, manifest, blobs["module.spv"], blobs.get("module.es"), True)
 
@@ -118,7 +154,10 @@ def load_variant(output, shader_id, variant, *, expected_reflection=None, root=N
     output = Path(output)
     try:
         record = _read_index(output)["variants"][shader_id][variant]
-        return _load(output / "objects" / record["cacheKey"], record, shader_id, variant, expected_reflection, root)
+        cache_key = _validate_cache_key(record.get("cacheKey"), "index")
+        return _load(output / "objects" / cache_key, record, shader_id, variant, expected_reflection, root)
+    except ShaderError:
+        raise
     except (KeyError, TypeError, OSError, json.JSONDecodeError) as exc:
         raise ShaderError("index", f"unavailable or malformed variant {shader_id}/{variant}") from exc
 
@@ -212,7 +251,10 @@ def _pair_key(spec):
 class Compiler:
     """One writer per output package. Readers always resolve the last complete index."""
     def __init__(self, output, root=ROOT, tools=None):
-        self.output = Path(output).resolve()
+        raw_out = Path(output)
+        if raw_out.is_symlink():
+            raise ShaderError("output", "output directory must not be a symlink")
+        self.output = raw_out.resolve()
         self.root = Path(root).resolve()
         if self.output.is_relative_to(ROOT):
             raise ShaderError("output", "build outside the repository")
@@ -228,7 +270,8 @@ class Compiler:
         requests = []
         for shader_id, slot in sorted(affected):
             record = index["variants"][shader_id][slot]
-            product = _load(self.output / "objects" / record["cacheKey"], record, shader_id, slot)
+            cache_key = _validate_cache_key(record.get("cacheKey"), "index")
+            product = _load(self.output / "objects" / cache_key, record, shader_id, slot)
             spec = product.reflection["request"]
             requests.append(Request(shader_id, spec["source"], spec["entry"], spec["stage"],
                                     tuple(f"{k}={v}" for k, v in spec["defines"].items()),
@@ -240,6 +283,8 @@ class Compiler:
         if not normalized:
             raise ShaderError("request", "empty build")
         objects = self.output / "objects"
+        if objects.is_symlink() or (objects.exists() and not objects.is_dir()):
+            raise ShaderError("output", "objects cache path must be a regular directory")
         objects.mkdir(parents=True, exist_ok=True)
         old = _read_index(self.output)["variants"]
         index = {} if replace else {key: dict(value) for key, value in old.items()}
@@ -253,7 +298,8 @@ class Compiler:
                 input_digest = digest(canonical([req.spec, POLICY, self.tools.identity]))
                 record = old.get(req.shader_id, {}).get(req.variant)
                 if record and record.get("inputDigest") == input_digest:
-                    product = _load(objects / record["cacheKey"], record, *identity)
+                    cache_key = _validate_cache_key(record.get("cacheKey"), "index")
+                    product = _load(objects / cache_key, record, *identity)
                 else:
                     folder = temp / str(i)
                     folder.mkdir()
@@ -269,7 +315,8 @@ class Compiler:
                     for variant in old.get(shader_id, {}):
                         if (shader_id, variant) not in results:
                             peer = old[shader_id][variant]
-                            retained = _load(objects / peer["cacheKey"], peer, shader_id, variant)
+                            cache_key = _validate_cache_key(peer.get("cacheKey"), "index")
+                            retained = _load(objects / cache_key, peer, shader_id, variant)
                             spec = retained.reflection["request"]
                             key = _pair_key(spec)
                             if key in pairs:
@@ -281,6 +328,8 @@ class Compiler:
                             _link(self.tools, temp, vert, frag)
             for folder, record in staged:
                 dest = objects / record["cacheKey"]
+                if dest.is_symlink():
+                    raise ShaderError("stale", "cache object path is a symlink")
                 if dest.exists():
                     _load(dest, record, record["shaderId"], record["variantKey"])
                 else:

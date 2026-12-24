@@ -14,8 +14,24 @@ import unittest
 from unittest.mock import patch
 
 from nova_shader.catalog import BASE, catalog
-from nova_shader.compiler import (Compiler, INDEX, _variant_identities, bind_variant, load_variant,
+from nova_shader.compiler import (Compiler, INDEX, _key, _variant_identities, bind_variant, load_variant,
                                   pipeline_layout, pipeline_remap)
+from nova_shader.container import (
+    assemble_unified_v3,
+    build_pipeline_record_v3,
+    build_program_record_v3,
+    build_stage_record_v3,
+    emit_unified_v3_container,
+    validate_unified_v3,
+)
+from nova_shader.metal_bundle import (
+    MIN_IOS_BASELINE,
+    MIN_MSL_BASELINE,
+    metal_bindings,
+    parse_nvsh_v2,
+    serialize_nvsh_v2,
+    validate_device_library,
+)
 from nova_shader.nvsh import (
     BACKEND_ENUM,
     NvshSamplerRemap,
@@ -575,9 +591,12 @@ class PackageV2AndNvshTests(Sandbox):
                 reflection_sha256="11" * 32,
                 layout_sha256="22" * 32,
             ))
-        rt = parse_nvsh_v1(serialize_nvsh_v1("D3D12", dx_entries))
-        self.assertEqual([len(e.payload) for e in rt.entries], [4717, 4394])
-        for src, dst in zip(dx_entries, rt.entries, strict=True):
+        dx_bytes = serialize_nvsh_v1("D3D12", dx_entries)
+        self.assertEqual(dx_bytes, serialize_nvsh_v1("D3D12", list(reversed(dx_entries))))
+        rt = parse_nvsh_v1(dx_bytes)
+        expected_dx = sorted(dx_entries, key=lambda e: e.variant_key.encode("utf-8"))
+        self.assertEqual([len(e.payload) for e in rt.entries], [4394, 4717])
+        for src, dst in zip(expected_dx, rt.entries, strict=True):
             self.assertEqual(dst.payload, src.payload)
 
         # 7. GLSL ES 300 #extension\t and multi-line layout(\nbinding=0) rejected (#236)
@@ -953,3 +972,522 @@ void main() { color = frame.tint[1]; }
         bound = invoke("bind", "sprite", record["variantKey"], record["reflectionSha256"])
         self.assertEqual(bound.returncode, 0, bound.stderr)
         self.assertTrue(json.loads(bound.stdout)[0]["cacheHit"])
+
+
+def _rehash_nvsh_buf(buf: bytearray) -> bytes:
+    from hashlib import sha256 as _sha256
+
+    buf[56:88] = b"\x00" * 32
+    buf[56:88] = _sha256(buf).digest()
+    return bytes(buf)
+
+
+def _minimal_mtlb(*, min_ios: int = MIN_IOS_BASELINE, msl_version: int = MIN_MSL_BASELINE,
+                  functions: list[tuple[str, int]] | None = None) -> bytes:
+    ios_maj, ios_min, ios_pat = min_ios >> 16, (min_ios >> 8) & 0xFF, min_ios & 0xFF
+    msl_maj, msl_min = msl_version >> 16, (msl_version >> 8) & 0xFF
+    if functions is None:
+        functions = [("vertexMain", 0), ("fragmentMain", 1)]
+    records = bytearray()
+    for fname, ftype in functions:
+        raw_name = fname.encode("utf-8") + b"\x00"
+        body = bytearray()
+        body.extend(struct.pack("<4sH", b"NAME", len(raw_name)))
+        body.extend(raw_name)
+        body.extend(struct.pack("<4sHB", b"TYPE", 1, ftype))
+        body.extend(struct.pack("<4s5H", b"VERS", 8, 2, 4, msl_maj, msl_min))
+        body.extend(b"ENDT")
+        records.extend(struct.pack("<I", 4 + len(body)))
+        records.extend(body)
+    func_list_offset = 88
+    func_list_bytes = len(records)
+    module_offset = func_list_offset + 4 + func_list_bytes
+    module_bytes = b"\x00\x00\x00\x00"
+    total_size = module_offset + len(module_bytes)
+    data = bytearray(total_size)
+    struct.pack_into("<4s3HBBHBBQQQ", data, 0, b"MTLB", 1, 2, 6, 0, 0x82,
+                     ios_maj, ios_min, ios_pat, total_size, func_list_offset, func_list_bytes)
+    struct.pack_into("<QQ", data, 72, module_offset, len(module_bytes))
+    struct.pack_into("<I", data, func_list_offset, len(functions))
+    data[func_list_offset + 4 : func_list_offset + 4 + func_list_bytes] = records
+    data[module_offset:total_size] = module_bytes
+    return bytes(data)
+
+
+class HardeningAndParityTests(Sandbox):
+    @classmethod
+    def setUpClass(cls):
+        pb_dir = str(ROOT / "tools/project_builder")
+        if pb_dir not in sys.path:
+            sys.path.insert(0, pb_dir)
+        from nova_builder.shader_inspect import inspect_shader_package_bytes
+        cls.inspect_bytes = staticmethod(inspect_shader_package_bytes)
+
+    def _make_glsl_entry(self, variant_key: str, *, stage: str = "fragment",
+                         surface_kind: str = "Direct", fixup: bool = False, flip_y: bool = False,
+                         uniforms: tuple[NvshUniformRemap, ...] = (),
+                         samplers: tuple[NvshSamplerRemap, ...] = (),
+                         ubo_count: int | None = None, sampler_count: int | None = None) -> NvshStageEntry:
+        payload = f"#version 300 es\n// {variant_key}\nvoid main(){{}}\n".encode("utf-8")
+        return NvshStageEntry(
+            shader_id="hardening.test",
+            variant_key=variant_key,
+            entry_point="main",
+            stage=stage,
+            target_backend="WebGL2",
+            payload_format="GlslEs300",
+            surface_kind=surface_kind,
+            compiled=True,
+            fixup_clipspace=fixup,
+            flip_vert_y=flip_y,
+            sampler_slot_count=len(samplers) if sampler_count is None else sampler_count,
+            uniform_block_count=len(uniforms) if ubo_count is None else ubo_count,
+            vertex_attribute_count=0,
+            payload=payload,
+            payload_sha256=digest(payload),
+            reflection_sha256="11" * 32,
+            layout_sha256="22" * 32,
+            uniform_blocks=uniforms,
+            combined_samplers=samplers,
+        )
+
+    def _make_spirv_entry(self, variant_key: str, *, stage: str = "vertex",
+                          surface_kind: str = "Direct", fixup: bool = False, flip_y: bool = False,
+                          uniforms: tuple[NvshUniformRemap, ...] = (),
+                          samplers: tuple[NvshSamplerRemap, ...] = ()) -> NvshStageEntry:
+        # Valid minimal SPIR-V 1.3 header + unique OpNop-like word for distinct payload digests.
+        tag = int.from_bytes(digest(variant_key.encode()).encode()[:4], "little")
+        payload = struct.pack("<6I", 0x07230203, 0x00010300, tag, 1, 0, 0x00010000)
+        return NvshStageEntry(
+            shader_id="hardening.vk",
+            variant_key=variant_key,
+            entry_point="main",
+            stage=stage,
+            target_backend="Vulkan",
+            payload_format="Spirv13",
+            surface_kind=surface_kind,
+            compiled=True,
+            fixup_clipspace=fixup,
+            flip_vert_y=flip_y,
+            sampler_slot_count=0,
+            uniform_block_count=0,
+            vertex_attribute_count=0,
+            payload=payload,
+            payload_sha256=digest(payload),
+            reflection_sha256="33" * 32,
+            layout_sha256="44" * 32,
+            uniform_blocks=uniforms,
+            combined_samplers=samplers,
+        )
+
+    def test_nvsh_v1_deterministic_sorted_emission_and_inspector_parity(self):
+        u0 = NvshUniformRemap(0, 0, 0, "Frame")
+        u1 = NvshUniformRemap(1, 2, 1, "Material")
+        s0 = NvshSamplerRemap(2, 0, 2, 1, 0, "texA")
+        s1 = NvshSamplerRemap(2, 0, 2, 2, 1, "texB")
+        e_a = self._make_glsl_entry("aa" * 32, stage="vertex", fixup=True, uniforms=(u0, u1), samplers=(s0, s1))
+        e_b = self._make_glsl_entry("bb" * 32, stage="fragment", uniforms=(u1, u0), samplers=(s1, s0))
+        e_b_sorted = self._make_glsl_entry("bb" * 32, stage="fragment", uniforms=(u0, u1), samplers=(s0, s1))
+
+        raw_1 = serialize_nvsh_v1("WebGL2", [e_b, e_a])
+        raw_2 = serialize_nvsh_v1("WebGL2", [e_a, e_b_sorted])
+        self.assertEqual(raw_1, raw_2)
+        self.assertNotIn(str(self.root).encode("utf-8"), raw_1)
+
+        parsed = parse_nvsh_v1(memoryview(raw_1))
+        self.assertEqual([e.variant_key for e in parsed.entries], ["aa" * 32, "bb" * 32])
+        inspected = self.inspect_bytes(raw_1)
+        self.assertTrue(inspected["ok"], inspected)
+        self.assertEqual(inspected["bundleSha256"], parsed.bundle_sha256)
+        self.assertEqual(inspected["variantCount"], 2)
+        self.assertEqual(inspected["uniformBlockCount"], 4)
+        self.assertEqual(inspected["samplerBindingCount"], 4)
+        self.assertEqual(inspected["stageMask"], ["VS", "PS"])
+
+        # Vulkan compute + vertex determinism and inspector parity
+        vk_v = self._make_spirv_entry("cc" * 32, stage="vertex")
+        vk_c = self._make_spirv_entry("11" * 32, stage="compute")
+        vk_1 = serialize_nvsh_v1("Vulkan", [vk_v, vk_c])
+        vk_2 = serialize_nvsh_v1("Vulkan", [vk_c, vk_v])
+        self.assertEqual(vk_1, vk_2)
+        vk_insp = self.inspect_bytes(vk_1)
+        self.assertTrue(vk_insp["ok"], vk_insp)
+        self.assertEqual(vk_insp["stageMask"], ["VS", "CS"])
+
+    def test_nvsh_v1_fail_closed_alignment_with_inspector_and_cpp(self):
+        # 1. Empty D3D12 bundle rejected on both serialize and parse
+        self.expect("shader_stage", serialize_nvsh_v1, "D3D12", [])
+        empty_vk = serialize_nvsh_v1("Vulkan", [])
+        empty_d3d = bytearray(empty_vk)
+        empty_d3d[12] = BACKEND_ENUM["D3D12"]
+        empty_d3d_bytes = _rehash_nvsh_buf(empty_d3d)
+        self.expect("shader_stage", parse_nvsh_v1, empty_d3d_bytes)
+        self.assertFalse(self.inspect_bytes(empty_d3d_bytes)["ok"])
+
+        # 2. Truncated, bad magic, unsupported version, checksum mismatch, non-bytes, count overflow
+        self.expect("shader_artifact", parse_nvsh_v1, "not-bytes")
+        self.expect("shader_stage", parse_nvsh_v1, b"NVSH")
+        valid_gl = serialize_nvsh_v1("WebGL2", [self._make_glsl_entry("aa" * 32)])
+        bad_magic = bytearray(valid_gl)
+        bad_magic[0] = 0x58
+        self.expect("shader_stage", parse_nvsh_v1, bytes(bad_magic))
+        bad_ver = bytearray(valid_gl)
+        struct.pack_into("<H", bad_ver, 4, 99)
+        self.expect("shader_target", parse_nvsh_v1, _rehash_nvsh_buf(bad_ver))
+        bad_sha = bytearray(valid_gl)
+        bad_sha[-1] ^= 0x01
+        self.expect("shader_stage", parse_nvsh_v1, bytes(bad_sha))
+        bad_cnt = bytearray(valid_gl)
+        struct.pack_into("<I", bad_cnt, 20, 0xFFFFFFFF)
+        self.expect("shader_stage", parse_nvsh_v1, _rehash_nvsh_buf(bad_cnt))
+
+        # 3. Compute stage with OffscreenFbo or fixup/flip flags rejected
+        self.expect("shader_stage", serialize_nvsh_v1, "Vulkan",
+                    [self._make_spirv_entry("aa" * 32, stage="compute", surface_kind="OffscreenFbo")])
+        self.expect("shader_stage", serialize_nvsh_v1, "Vulkan",
+                    [self._make_spirv_entry("aa" * 32, stage="compute", fixup=True)])
+        # Wire-level compute flag tamper rejected by both parse_nvsh_v1 and inspector
+        valid_cs = bytearray(serialize_nvsh_v1("Vulkan", [self._make_spirv_entry("aa" * 32, stage="compute")]))
+        struct.pack_into("<I", valid_cs, 88 + 32, 0x03)  # FLAG_COMPILED | FLAG_FIXUP_CLIPSPACE
+        tampered_cs = _rehash_nvsh_buf(valid_cs)
+        self.expect("shader_stage", parse_nvsh_v1, tampered_cs)
+        self.assertFalse(self.inspect_bytes(tampered_cs)["ok"])
+
+        # 4. WebGL2 remap invariant enforcement (counts, bounds, duplicates, name collisions)
+        u_ok = NvshUniformRemap(0, 0, 0, "Frame")
+        s_ok = NvshSamplerRemap(2, 0, 2, 1, 0, "tex0")
+        bad_gl_entries = [
+            self._make_glsl_entry("11" * 32, uniforms=(u_ok,), ubo_count=0),  # count mismatch
+            self._make_glsl_entry("12" * 32, samplers=(s_ok,), sampler_count=2),  # count mismatch
+            self._make_glsl_entry("13" * 32, uniforms=(NvshUniformRemap(4, 0, 0, "BadGrp"),)),  # group >= 4
+            self._make_glsl_entry("14" * 32, uniforms=(NvshUniformRemap(0, 16, 0, "BadBnd"),)),  # binding >= 16
+            self._make_glsl_entry("15" * 32, uniforms=(u_ok, NvshUniformRemap(0, 0, 1, "DupSlot"))),
+            self._make_glsl_entry("16" * 32, uniforms=(u_ok, NvshUniformRemap(0, 1, 0, "DupIdx"))),
+            self._make_glsl_entry("17" * 32, uniforms=(u_ok, NvshUniformRemap(0, 1, 1, "Frame"))),  # dup name
+            self._make_glsl_entry("18" * 32, samplers=(NvshSamplerRemap(4, 0, 0, 1, 0, "BadImgGrp"),)),
+            self._make_glsl_entry("19" * 32, samplers=(s_ok, NvshSamplerRemap(2, 1, 2, 2, 0, "DupUnit"))),
+            self._make_glsl_entry("1a" * 32, samplers=(s_ok, NvshSamplerRemap(2, 0, 2, 1, 1, "DupPair"))),
+            self._make_glsl_entry("1b" * 32, samplers=(s_ok, NvshSamplerRemap(2, 1, 2, 2, 1, "tex0"))),  # dup name
+            self._make_glsl_entry("1c" * 32, uniforms=(u_ok,), samplers=(NvshSamplerRemap(2, 0, 2, 1, 0, "Frame"),)),
+        ]
+        for entry in bad_gl_entries:
+            with self.subTest(vk=entry.variant_key):
+                self.expect("shader_stage", serialize_nvsh_v1, "WebGL2", [entry])
+
+        # Wire-level tamper: WebGL2 uniform remap group mutated to 4 -> both parser & inspector reject
+        raw_u = bytearray(serialize_nvsh_v1("WebGL2", [self._make_glsl_entry("20" * 32, uniforms=(u_ok,))]))
+        u_off = struct.unpack_from("<I", raw_u, 32)[0]
+        struct.pack_into("<I", raw_u, u_off, 4)
+        bad_u_wire = _rehash_nvsh_buf(raw_u)
+        self.expect("shader_stage", parse_nvsh_v1, bad_u_wire)
+        self.assertFalse(self.inspect_bytes(bad_u_wire)["ok"])
+
+        # Wire-level tamper: Vulkan entry claiming non-zero uniform_count -> rejected
+        raw_vk = bytearray(serialize_nvsh_v1("Vulkan", [self._make_spirv_entry("21" * 32)]))
+        struct.pack_into("<I", raw_vk, 28, 1)  # uniform_count = 1
+        self.expect("shader_stage", parse_nvsh_v1, _rehash_nvsh_buf(raw_vk))
+
+        # Wire-level tamper: format mismatch rejected even with validate_payloads=False
+        raw_vk2 = bytearray(serialize_nvsh_v1("Vulkan", [self._make_spirv_entry("22" * 32)]))
+        raw_vk2[88 + 29] = 2  # payloadFormat = GlslEs300 on Vulkan entry
+        bad_fmt = _rehash_nvsh_buf(raw_vk2)
+        self.expect("shader_target", parse_nvsh_v1, bad_fmt, validate_payloads=False)
+        self.assertFalse(self.inspect_bytes(bad_fmt, validate_payloads=False)["ok"])
+
+    def test_nvsh_v2_zero_digest_memoryview_and_inspector_parity(self):
+        lock = dict(min_ios=MIN_IOS_BASELINE, msl_version=MIN_MSL_BASELINE)
+        blob = _minimal_mtlb(**lock)
+        blob_sha = digest(blob)
+        stages = [
+            dict(
+                variantKey="bb" * 32, nvshVersion=2, stage="fragment", outputOrientation="Direct",
+                layoutSha256="22" * 32, reflectionSha256="33" * 32, payloadSha256=blob_sha,
+                entryPoint="fragmentMain",
+                reflection=dict(layout=dict(resources=[[1, 0, "buffer", 32, []]]),
+                                metalBindings=[[1, 0, 0, "buffer", 0]]),
+            ),
+            dict(
+                variantKey="aa" * 32, nvshVersion=2, stage="vertex", outputOrientation="Direct",
+                layoutSha256="44" * 32, reflectionSha256="55" * 32, payloadSha256=blob_sha,
+                entryPoint="vertexMain",
+                reflection=dict(layout=dict(resources=[[1, 0, "buffer", 32, []]]),
+                                metalBindings=[[1, 0, 0, "buffer", 2]]),
+            ),
+        ]
+        payloads = {st["variantKey"]: blob for st in stages}
+        raw_a = serialize_nvsh_v2(stages, payloads, **lock)
+        raw_b = serialize_nvsh_v2(list(reversed(stages)), payloads, **lock)
+        self.assertEqual(raw_a, raw_b)
+
+        # memoryview input works cleanly for both parse_nvsh_v2 and validate_device_library
+        validate_device_library(memoryview(blob), **lock)
+        parsed = parse_nvsh_v2(memoryview(raw_a), **lock)
+        self.assertEqual(list(parsed.keys()), ["aa" * 32, "bb" * 32])
+        inspected = self.inspect_bytes(raw_a)
+        self.assertTrue(inspected["ok"], inspected)
+        self.assertEqual(inspected["formatVersion"], 2)
+        self.assertEqual(inspected["variantCount"], 2)
+        self.assertEqual(inspected["metalLibraryCount"], 1)
+
+        # Non-bytes rejected cleanly
+        self.expect("shader_artifact", parse_nvsh_v2, "not-bytes", **lock)
+        self.expect("shader_artifact", validate_device_library, "not-bytes", **lock)
+        # Malformed stage dict fails closed with ShaderError (no KeyError/TypeError)
+        self.expect("shader_target", serialize_nvsh_v2, [{"variantKey": "aa" * 32}], payloads, **lock)
+        self.expect("shader_stage", serialize_nvsh_v2, [{"variantKey": "aa" * 32, "nvshVersion": 2}], payloads, **lock)
+        self.expect("shader_stage", serialize_nvsh_v2, ["not-a-dict"], payloads, **lock)
+
+        # Zero digests rejected by serialize_nvsh_v2 AND wire-tampered parse_nvsh_v2 AND inspector
+        for field in ("variantKey", "layoutSha256", "reflectionSha256"):
+            bad_stages = deepcopy(stages)
+            bad_stages[0][field] = "0" * 64
+            bad_payloads = {st["variantKey"]: blob for st in bad_stages}
+            with self.subTest(serialize_zero=field):
+                self.expect("shader_stage", serialize_nvsh_v2, bad_stages, bad_payloads, **lock)
+
+        for label, byte_off in (("zero_variantKey", 88), ("zero_layoutSha", 88 + 32), ("zero_reflectionSha", 88 + 64)):
+            with self.subTest(wire_zero=label):
+                tampered = bytearray(raw_a)
+                tampered[byte_off : byte_off + 32] = bytes(32)
+                sealed = _rehash_nvsh_buf(tampered)
+                self.expect("shader_stage", parse_nvsh_v2, sealed, **lock)
+                self.assertFalse(self.inspect_bytes(sealed)["ok"])
+
+    def test_container_v3_hardening_determinism_and_symlink_rejection(self):
+        base_req = {
+            "shaderId": "v3.quad",
+            "source": ["shaders/quad.slang", "11" * 32],
+            "sourceEntry": "main",
+            "dependencies": [],
+            "defines": [],
+            "tools": [["slangc", "2025", "22" * 32]],
+            "options": [],
+        }
+        empty_refl = {"layout": {"inputs": [], "resources": []}, "blocks": [], "pairs": [], "metalBindings": []}
+        vs_payload = b"#version 300 es\nvoid main(){gl_Position=vec4(0.0);}\n"
+        fs_payload = b"#version 300 es\nprecision highp float;out vec4 o;void main(){o=vec4(1.0);}\n"
+        bpath = "shaders/web/WebGL2/shaders.nvsh"
+
+        # Entry point > 127 bytes and non-bytes payload rejected
+        self.expect(
+            "shader_stage", build_stage_record_v3,
+            target="android", backend_type="Vulkan", stage="vertex",
+            entry_point="a" * 128, output_orientation="Direct",
+            bundle_path="shaders/android/Vulkan/shaders.nvsh",
+            payload=struct.pack("<5I", 0x07230203, 0x00010300, 0, 1, 0),
+            request=base_req, reflection=empty_refl,
+        )
+        self.expect(
+            "shader_stage", build_stage_record_v3,
+            target="web", backend_type="WebGL2", stage="vertex",
+            entry_point="main", output_orientation="Direct",
+            bundle_path=bpath, payload="not-bytes", request=base_req, reflection=empty_refl,
+        )
+        self.expect(
+            "shader_artifact", build_stage_record_v3,
+            target="web", backend_type="WebGL2", stage="vertex",
+            entry_point="main", output_orientation="Direct",
+            bundle_path="../escape.nvsh", payload=vs_payload, request=base_req, reflection=empty_refl,
+        )
+
+        vs = build_stage_record_v3(
+            target="web", backend_type="WebGL2", stage="vertex", entry_point="main",
+            output_orientation="Direct", bundle_path=bpath, payload=vs_payload,
+            request=base_req, reflection=empty_refl,
+        )
+        fs = build_stage_record_v3(
+            target="web", backend_type="WebGL2", stage="fragment", entry_point="main",
+            output_orientation="Direct", bundle_path=bpath, payload=fs_payload,
+            request=base_req, reflection=empty_refl,
+        )
+        prog = build_program_record_v3(vs, fs, target="web", backend_type="WebGL2")
+        state = {
+            "vertexLayout": {"buffers": [], "attributes": []},
+            "primitive": ["TriangleList", "None", "CounterClockwise"],
+            "depthStencil": ["Undefined", False, "Always", False],
+            "colorTargets": [["RGBA8Unorm", 15, False, ["One", "Zero", "Add"], ["One", "Zero", "Add"]]],
+            "sampleCount": 1,
+        }
+        pipe = build_pipeline_record_v3(prog, state)
+        use = ["builtin", "Runtime2D.QuadAlpha", "alpha", "", "bootstrap", 0, pipe["pipelineKey"]]
+
+        # Bool masquerading as int slot count rejected in assemble_unified_v3
+        bad_use = ["builtin", "Runtime2D.QuadAlpha", "alpha", "", "bootstrap", False, pipe["pipelineKey"]]
+        self.expect(
+            "shader_schema", assemble_unified_v3,
+            target="web", backend_type="WebGL2", build_id="v3-test",
+            stages=[vs, fs], programs=[prog], pipelines=[pipe], uses=[bad_use],
+        )
+
+        # Deterministic emission across reversed dict orders + inspector parity
+        out_a = self.root / "v3_a"
+        out_b = self.root / "v3_b"
+        res_a = emit_unified_v3_container(
+            output_dir=out_a, target="web", backend_type="WebGL2", build_id="v3-det",
+            stages_by_key={vs["variantKey"]: vs, fs["variantKey"]: fs},
+            payloads_by_key={vs["variantKey"]: vs_payload, fs["variantKey"]: fs_payload},
+            programs_by_key={prog["programKey"]: prog},
+            pipelines_by_key={pipe["pipelineKey"]: pipe},
+            uses=[use],
+        )
+        res_b = emit_unified_v3_container(
+            output_dir=out_b, target="web", backend_type="WebGL2", build_id="v3-det",
+            stages_by_key={fs["variantKey"]: fs, vs["variantKey"]: vs},
+            payloads_by_key={fs["variantKey"]: fs_payload, vs["variantKey"]: vs_payload},
+            programs_by_key={prog["programKey"]: prog},
+            pipelines_by_key={pipe["pipelineKey"]: pipe},
+            uses=[use],
+        )
+        self.assertEqual(res_a["manifestRaw"], res_b["manifestRaw"])
+        self.assertEqual(res_a["bundleRaw"], res_b["bundleRaw"])
+        self.assertEqual(tree(out_a), tree(out_b))
+        self.assertTrue(self.inspect_bytes(res_a["bundleRaw"])["ok"])
+
+        # Missing payload and mismatched map keys fail closed with PackageError (no KeyError)
+        self.expect(
+            "shader_stage", emit_unified_v3_container,
+            output_dir=None, target="web", backend_type="WebGL2", build_id="v3-miss",
+            stages_by_key={vs["variantKey"]: vs, fs["variantKey"]: fs},
+            payloads_by_key={vs["variantKey"]: vs_payload},
+            programs_by_key={prog["programKey"]: prog},
+            pipelines_by_key={pipe["pipelineKey"]: pipe},
+            uses=[use],
+        )
+        self.expect(
+            "shader_stage", emit_unified_v3_container,
+            output_dir=None, target="web", backend_type="WebGL2", build_id="v3-mismatch",
+            stages_by_key={"ff" * 32: vs, fs["variantKey"]: fs},
+            payloads_by_key={"ff" * 32: vs_payload, fs["variantKey"]: fs_payload},
+            programs_by_key={prog["programKey"]: prog},
+            pipelines_by_key={pipe["pipelineKey"]: pipe},
+            uses=[use],
+        )
+        # Path traversal bundle_name rejected
+        self.expect(
+            "shader_artifact", emit_unified_v3_container,
+            output_dir=None, target="web", backend_type="WebGL2", build_id="v3-trav",
+            stages_by_key={vs["variantKey"]: vs, fs["variantKey"]: fs},
+            payloads_by_key={vs["variantKey"]: vs_payload, fs["variantKey"]: fs_payload},
+            programs_by_key={prog["programKey"]: prog},
+            pipelines_by_key={pipe["pipelineKey"]: pipe},
+            uses=[use], bundle_name="../evil.nvsh",
+        )
+        # Symlinked output_dir rejected fail-closed
+        with patch.object(Path, "is_symlink", lambda p: p == out_a):
+            self.expect(
+                "shader_artifact", emit_unified_v3_container,
+                output_dir=out_a, target="web", backend_type="WebGL2", build_id="v3-sym",
+                stages_by_key={vs["variantKey"]: vs, fs["variantKey"]: fs},
+                payloads_by_key={vs["variantKey"]: vs_payload, fs["variantKey"]: fs_payload},
+                programs_by_key={prog["programKey"]: prog},
+                pipelines_by_key={pipe["pipelineKey"]: pipe},
+                uses=[use],
+            )
+        # validate_unified_v3 rejects non-dict bundle_bytes_by_path
+        self.expect("shader_artifact", validate_unified_v3, res_a["manifestRaw"], bundle_bytes_by_path=[])
+
+    def test_compiler_cache_fail_closed_on_tampered_index_forged_null_es_and_symlinks(self):
+        cache_dir = self.root / "cache_pkg"
+        cache_dir.mkdir()
+        src_root = self.root / "src_root"
+        src_root.mkdir()
+        (src_root / "a.slang").write_bytes(b"void main() {}\n")
+        dep_sha = digest(b"void main() {}\n")
+
+        spv_bytes = struct.pack("<5I", 0x07230203, 0x00010300, 0, 1, 0)
+        es_bytes = b"#version 300 es\nvoid main(){}\n"
+        manifest = {
+            "schema": 1,
+            "inputDigest": "aa" * 32,
+            "layoutSha256": "bb" * 32,
+            "policy": {"schema": 1},
+            "toolchain": {"versions": {}},
+            "request": {
+                "shaderId": "demo",
+                "source": "a.slang",
+                "entry": "main",
+                "stage": "vertex",
+                "frontend": "slang",
+                "profiles": ["glsl_es300", "spirv13"],
+                "defines": {},
+                "surface": "direct",
+                "depDigests": {"a.slang": dep_sha},
+            },
+            "backendBindingRemap": {"uniformBlocks": [], "combinedSamplers": []},
+        }
+        refl_bytes = canonical(manifest)
+        record = {
+            "shaderId": "demo",
+            "variantKey": "cc" * 32,
+            "inputDigest": "aa" * 32,
+            "variantIdentities": _variant_identities(manifest),
+            "depDigests": {"a.slang": dep_sha},
+            "layoutSha256": "bb" * 32,
+            "spirvSha256": digest(spv_bytes),
+            "glslEs300Sha256": digest(es_bytes),
+            "reflectionSha256": digest(refl_bytes),
+        }
+        record["cacheKey"] = _key(record)
+
+        def write_cache(rec, *, schema_val=1, refl_data=refl_bytes):
+            obj_dir = cache_dir / "objects" / rec["cacheKey"]
+            obj_dir.mkdir(parents=True, exist_ok=True)
+            (obj_dir / "module.spv").write_bytes(spv_bytes)
+            (obj_dir / "module.es").write_bytes(es_bytes)
+            (obj_dir / "reflection.json").write_bytes(refl_data)
+            (cache_dir / INDEX).write_bytes(canonical({
+                "schema": schema_val,
+                "variants": {"demo": {"cc" * 32: rec}},
+                "reverseDependencies": {"a.slang": [["demo", "cc" * 32]]},
+            }))
+
+        # Baseline valid cache loads cleanly
+        write_cache(record)
+        loaded = load_variant(cache_dir, "demo", "cc" * 32, root=src_root)
+        self.assertEqual(loaded.spirv, spv_bytes)
+        self.assertEqual(loaded.es, es_bytes)
+
+        # 1. schema: true (bool == 1) rejected
+        write_cache(record, schema_val=True)
+        self.expect("index", load_variant, cache_dir, "demo", "cc" * 32)
+
+        # 2. Traversal cacheKey and numeric cacheKey rejected before path lookup
+        for bad_ck in ("../../escape", 10**63):
+            bad_rec = dict(record, cacheKey=bad_ck)
+            (cache_dir / INDEX).write_bytes(canonical({"schema": 1, "variants": {"demo": {"cc" * 32: bad_rec}}}))
+            self.expect("index", load_variant, cache_dir, "demo", "cc" * 32)
+
+        # 3. Forged glslEs300Sha256=None (with recomputed cacheKey!) rejected because profiles include glsl_es300
+        forged_null_es = dict(record, glslEs300Sha256=None)
+        forged_null_es["cacheKey"] = _key(forged_null_es)
+        write_cache(forged_null_es)
+        self.expect("stale", load_variant, cache_dir, "demo", "cc" * 32)
+
+        # 4. Missing glslEs300Sha256 key (with recomputed cacheKey!) rejected cleanly (no KeyError)
+        missing_es = {k: v for k, v in record.items() if k != "glslEs300Sha256"}
+        missing_es["cacheKey"] = _key(missing_es)
+        write_cache(missing_es)
+        self.expect("stale", load_variant, cache_dir, "demo", "cc" * 32)
+
+        # 5. Path traversal in depDigests rejected when root is verified
+        trav_manifest = deepcopy(manifest)
+        trav_manifest["request"]["depDigests"] = {"../escape.slang": dep_sha}
+        trav_refl = canonical(trav_manifest)
+        trav_rec = dict(
+            record,
+            depDigests={"../escape.slang": dep_sha},
+            variantIdentities=_variant_identities(trav_manifest),
+            reflectionSha256=digest(trav_refl),
+        )
+        trav_rec["cacheKey"] = _key(trav_rec)
+        write_cache(trav_rec, refl_data=trav_refl)
+        self.expect("stale", load_variant, cache_dir, "demo", "cc" * 32, root=src_root)
+
+        # 6. Symlinked index, object dir, artifact file, and Compiler output rejected fail-closed
+        write_cache(record)
+        with patch.object(Path, "is_symlink", lambda p: p.name == INDEX):
+            self.expect("index", load_variant, cache_dir, "demo", "cc" * 32)
+        with patch.object(Path, "is_symlink", lambda p: p.name == "module.spv"):
+            self.expect("stale", load_variant, cache_dir, "demo", "cc" * 32)
+        with patch.object(Path, "is_symlink", lambda p: p == cache_dir):
+            self.expect("output", Compiler, cache_dir, src_root, tools=object())

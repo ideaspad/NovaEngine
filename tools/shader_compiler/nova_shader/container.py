@@ -319,8 +319,14 @@ def build_stage_record_v3(
         raise PackageError("shader_target", f"invalid outputOrientation {output_orientation!r}")
     if stage != "vertex" and output_orientation != "Direct":
         raise PackageError("shader_stage", f"{stage} stage outputOrientation must be 'Direct'")
+    validate_utf8_name(entry_point, "entryPoint", error_code="shader_stage")
+    if len(entry_point.encode("utf-8")) > 127:
+        raise PackageError("shader_stage", f"entryPoint exceeds 127 UTF-8 bytes: {entry_point!r}")
     if spec.is_essl and entry_point != "main":
         raise PackageError("shader_stage", f"ESSL entryPoint must be 'main', got {entry_point!r}")
+    if not isinstance(payload, (bytes, bytearray)):
+        raise PackageError("shader_stage", "payload must be bytes")
+    payload = bytes(payload)
     validate_rel_path(bundle_path, "bundlePath", error_code="shader_artifact")
     validate_stage_request(request)
     validate_reflection_v3(reflection, stage=stage, target=target, backend_type=backend_type)
@@ -777,29 +783,37 @@ def assemble_unified_v3(
 
     stages_map: dict[str, dict[str, Any]] = {}
     for st in stages:
+        if not isinstance(st, dict) or not isinstance(st.get("variantKey"), str):
+            raise PackageError("shader_schema", "stage entry must be an object with string variantKey", field="stages")
         vk = st["variantKey"]
-        if vk in stages_map and stages_map[vk] != st:
+        if vk in stages_map and canonical_v2(stages_map[vk]) != canonical_v2(st):
             raise PackageError("shader_stage", f"conflicting duplicate stage {vk!r}", key=vk)
         stages_map[vk] = st
 
     programs_map: dict[str, dict[str, Any]] = {}
     for pr in programs:
+        if not isinstance(pr, dict) or not isinstance(pr.get("programKey"), str):
+            raise PackageError("shader_schema", "program entry must be an object with string programKey", field="programs")
         pk = pr["programKey"]
-        if pk in programs_map and programs_map[pk] != pr:
+        if pk in programs_map and canonical_v2(programs_map[pk]) != canonical_v2(pr):
             raise PackageError("shader_program", f"conflicting duplicate program {pk!r}", key=pk)
         programs_map[pk] = pr
 
     pipelines_map: dict[str, dict[str, Any]] = {}
     for pl in pipelines:
+        if not isinstance(pl, dict) or not isinstance(pl.get("pipelineKey"), str):
+            raise PackageError("shader_schema", "pipeline entry must be an object with string pipelineKey", field="pipelines")
         pk = pl["pipelineKey"]
-        if pk in pipelines_map and pipelines_map[pk] != pl:
+        if pk in pipelines_map and canonical_v2(pipelines_map[pk]) != canonical_v2(pl):
             raise PackageError("shader_pipeline", f"conflicting duplicate pipeline {pk!r}", key=pk)
         pipelines_map[pk] = pl
 
     compute_pipes_map: dict[str, dict[str, Any]] = {}
     for cp in compute_pipelines:
+        if not isinstance(cp, dict) or not isinstance(cp.get("computePipelineKey"), str):
+            raise PackageError("shader_schema", "computePipeline entry must be an object with string computePipelineKey", field="computePipelines")
         cpk = cp["computePipelineKey"]
-        if cpk in compute_pipes_map and compute_pipes_map[cpk] != cp:
+        if cpk in compute_pipes_map and canonical_v2(compute_pipes_map[cpk]) != canonical_v2(cp):
             raise PackageError("shader_pipeline", f"conflicting duplicate computePipeline {cpk!r}", key=cpk)
         compute_pipes_map[cpk] = cp
 
@@ -812,10 +826,22 @@ def assemble_unified_v3(
         if len(tbl) > MAX_TABLE_ENTRIES:
             raise PackageError("shader_schema", f"{name} exceeds {MAX_TABLE_ENTRIES} entry limit", field=name)
 
-    dedup_uses_map = {tuple(u): list(u) for u in uses}
+    dedup_uses_map: dict[tuple, list] = {}
+    for idx, u in enumerate(uses):
+        if not isinstance(u, (list, tuple)) or len(u) != 7:
+            raise PackageError("shader_schema", f"uses[{idx}] must be a 7-tuple", field=f"uses[{idx}]")
+        if any(not isinstance(u[i], str) for i in (0, 1, 2, 3, 4, 6)) or type(u[5]) is not int:
+            raise PackageError("shader_schema", f"uses[{idx}] has invalid element type", field=f"uses[{idx}]")
+        dedup_uses_map[tuple(u)] = list(u)
     sorted_uses = sorted(dedup_uses_map.values(), key=_use_sort_key)
 
-    dedup_cuses_map = {tuple(cu): list(cu) for cu in compute_uses}
+    dedup_cuses_map: dict[tuple, list] = {}
+    for idx, cu in enumerate(compute_uses):
+        if not isinstance(cu, (list, tuple)) or len(cu) != 8:
+            raise PackageError("shader_schema", f"computeUses[{idx}] must be an 8-tuple", field=f"computeUses[{idx}]")
+        if any(not isinstance(item, str) for item in cu):
+            raise PackageError("shader_schema", f"computeUses[{idx}] elements must be strings", field=f"computeUses[{idx}]")
+        dedup_cuses_map[tuple(cu)] = list(cu)
     sorted_cuses = sorted(dedup_cuses_map.values(), key=_compute_use_sort_key)
 
     if require_builtin and not any(u[0] == "builtin" for u in sorted_uses):
@@ -958,6 +984,8 @@ def validate_unified_v3(
 
     parsed_bundles: dict[str, Any] = {}
     if bundle_bytes_by_path is not None:
+        if not isinstance(bundle_bytes_by_path, dict):
+            raise PackageError("shader_artifact", "bundle_bytes_by_path must be a dict")
         for bpath, bdata in bundle_bytes_by_path.items():
             validate_rel_path(bpath, "bundlePath", error_code="shader_artifact")
             if spec.nvsh_version == 1:
@@ -981,6 +1009,8 @@ def validate_unified_v3(
         if stage == "compute" and not spec.supports_compute:
             raise PackageError("shader_target", f"compute stage forbidden on ({target}, {backend_type})", field=f"{f}.stage", key=vkey)
         ep = validate_utf8_name(st["entryPoint"], f"{f}.entryPoint", error_code="shader_stage")
+        if len(ep.encode("utf-8")) > 127:
+            raise PackageError("shader_stage", f"entryPoint exceeds 127 UTF-8 bytes: {ep!r}", field=f"{f}.entryPoint", key=vkey)
         orient = st["outputOrientation"]
         if orient not in VALID_ORIENTATIONS:
             raise PackageError("shader_target", f"invalid outputOrientation {orient!r}", field=f"{f}.outputOrientation", key=vkey)
@@ -1332,6 +1362,23 @@ def emit_unified_v3_container(
             all_cuses.extend(list(cu) for cu in contrib.compute_uses)
 
     sorted_stage_keys = sorted(all_stages, key=_utf8_key)
+    for vk in sorted_stage_keys:
+        st = all_stages[vk]
+        if not isinstance(st, dict) or st.get("variantKey") != vk:
+            raise PackageError("shader_stage", f"stage map key {vk!r} disagrees with variantKey", key=vk)
+        if vk not in all_payloads or not isinstance(all_payloads[vk], (bytes, bytearray)):
+            raise PackageError("shader_stage", f"missing or invalid payload bytes for stage {vk!r}", key=vk)
+        all_payloads[vk] = bytes(all_payloads[vk])
+    for pk, pr in programs_by_key.items():
+        if not isinstance(pr, dict) or pr.get("programKey") != pk:
+            raise PackageError("shader_program", f"program map key {pk!r} disagrees with programKey", key=pk)
+    for pk, pl in pipelines_by_key.items():
+        if not isinstance(pl, dict) or pl.get("pipelineKey") != pk:
+            raise PackageError("shader_pipeline", f"pipeline map key {pk!r} disagrees with pipelineKey", key=pk)
+    for cpk, cp in all_cpipes.items():
+        if not isinstance(cp, dict) or cp.get("computePipelineKey") != cpk:
+            raise PackageError("shader_pipeline", f"computePipeline map key {cpk!r} disagrees with computePipelineKey", key=cpk)
+
     if spec.nvsh_version == 2:
         if metal_versions is None:
             raise PackageError("shader_target", "ios/Metal requires explicit metal_versions=(min_ios, msl_version)")
@@ -1371,7 +1418,17 @@ def emit_unified_v3_container(
     )
 
     if output_dir is not None:
-        out_root = Path(output_dir).resolve()
+        raw_out = Path(output_dir)
+        if raw_out.is_symlink():
+            raise PackageError("shader_artifact", "output_dir must not be a symlink", path=str(raw_out))
+        out_root = raw_out.resolve()
+        for part_dir in (out_root / "shaders", out_root / "shaders" / target, out_root / "shaders" / target / backend_type):
+            if part_dir.is_symlink() or (part_dir.exists() and not part_dir.is_dir()):
+                raise PackageError(
+                    "shader_artifact",
+                    "shader output directory component is a symlink or non-directory",
+                    path=str(part_dir),
+                )
         target_dir = out_root / "shaders" / target / backend_type
         _publish_pair(out_root, target_dir, bundle_name, nvsh_bytes, manifest_bytes)
 

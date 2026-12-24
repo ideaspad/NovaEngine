@@ -23,6 +23,8 @@ NVSH_SAMPLER_REMAP_SIZE = 28
 NVSH_MAX_VARIANTS = 4096
 NVSH_MAX_REMAPS = 16384
 NVSH_MAX_BYTES = 64 * 1024 * 1024
+NVSH_MAX_BIND_GROUPS = 4
+NVSH_MAX_BINDINGS_PER_GROUP = 16
 SPIRV_MAGIC = 0x07230203
 SPIRV_MIN_VERSION = 0x00010000
 SPIRV_MAX_VERSION = 0x00010300  # Spirv13 on Vulkan 1.1 (ADR-0028)
@@ -55,6 +57,11 @@ FORMAT_ENUM: dict[str, int] = {
     "Dxil": 3,
 }
 FORMAT_NAME_BY_CODE: dict[int, str] = {v: k for k, v in FORMAT_ENUM.items()}
+_EXPECTED_FORMAT_BY_BACKEND: dict[str, str] = {
+    "Vulkan": "Spirv13",
+    "WebGL2": "GlslEs300",
+    "D3D12": "Dxil",
+}
 
 SURFACE_ENUM: dict[str, int] = {
     "Direct": 0,
@@ -242,13 +249,15 @@ def validate_payload_for_target(
         raise ShaderError("shader_target", f"unknown NVSH v1 payload format {payload_format!r}")
     if stage not in STAGE_ENUM:
         raise ShaderError("shader_stage", f"invalid shader stage {stage!r}")
+    if not isinstance(entry_point, str):
+        raise ShaderError("shader_stage", f"invalid entryPoint {entry_point!r}")
     ep_bytes = entry_point.encode("utf-8")
     if not ep_bytes or len(ep_bytes) > MAX_ENTRY_POINT_BYTES or b"\x00" in ep_bytes:
         raise ShaderError("shader_stage", f"invalid entryPoint {entry_point!r}")
-    if not payload:
-        raise ShaderError("shader_stage", "empty shader payload")
+    if not isinstance(payload, (bytes, bytearray)) or not payload:
+        raise ShaderError("shader_stage", "empty or invalid shader payload")
 
-    expected_format = {"Vulkan": "Spirv13", "WebGL2": "GlslEs300", "D3D12": "Dxil"}[target_backend]
+    expected_format = _EXPECTED_FORMAT_BY_BACKEND[target_backend]
     if payload_format != expected_format:
         raise ShaderError(
             "shader_target",
@@ -315,12 +324,99 @@ def _align4(value: int) -> int:
     return (value + 3) & ~3
 
 
+def _validate_v1_stage_flags(
+    *,
+    target_backend: str,
+    stage: str,
+    surface_kind: str,
+    fixup_clipspace: bool,
+    flip_vert_y: bool,
+    context: str = "",
+) -> None:
+    prefix = f"{context}: " if context else ""
+    if stage == "compute" and (surface_kind != "Direct" or fixup_clipspace or flip_vert_y):
+        raise ShaderError("shader_stage", f"{prefix}compute stage has invalid orientation or flags")
+    if target_backend == "D3D12" and (
+        fixup_clipspace or flip_vert_y or (stage != "vertex" and surface_kind != "Direct")
+    ):
+        raise ShaderError("shader_stage", f"{prefix}D3D12 stage has invalid orientation or flags")
+
+
+def _validate_v1_remaps(
+    *,
+    target_backend: str,
+    uniform_blocks: tuple[NvshUniformRemap, ...] | list[NvshUniformRemap],
+    combined_samplers: tuple[NvshSamplerRemap, ...] | list[NvshSamplerRemap],
+    uniform_block_count: int,
+    sampler_slot_count: int,
+    context: str = "",
+) -> None:
+    prefix = f"{context}: " if context else ""
+    if target_backend != "WebGL2":
+        if uniform_blocks or combined_samplers:
+            raise ShaderError("shader_stage", f"{prefix}{target_backend} NVSH v1 must not carry ESSL remap tables")
+        return
+    if len(uniform_blocks) != uniform_block_count or len(combined_samplers) != sampler_slot_count:
+        raise ShaderError("shader_stage", f"{prefix}WebGL2 remap counts disagree with uniformBlockCount/samplerSlotCount")
+
+    seen_u_gb: set[tuple[int, int]] = set()
+    seen_u_idx: set[int] = set()
+    seen_u_names: set[str] = set()
+    for u in uniform_blocks:
+        grp = validate_u32(u.group, "uniform.group", error_code="shader_stage")
+        bnd = validate_u32(u.binding, "uniform.binding", error_code="shader_stage")
+        idx = validate_u32(u.uniform_block_index, "uniform.uniformBlockIndex", error_code="shader_stage")
+        if grp >= NVSH_MAX_BIND_GROUPS or bnd >= NVSH_MAX_BINDINGS_PER_GROUP:
+            raise ShaderError("shader_stage", f"{prefix}uniform remap binding ({grp},{bnd}) out of range")
+        if (grp, bnd) in seen_u_gb or idx in seen_u_idx or u.block_name in seen_u_names:
+            raise ShaderError("shader_stage", f"{prefix}duplicate WebGL2 uniform block remap entry or name")
+        seen_u_gb.add((grp, bnd))
+        seen_u_idx.add(idx)
+        seen_u_names.add(u.block_name)
+
+    seen_s_units: set[int] = set()
+    seen_s_pairs: set[tuple[int, int, int, int]] = set()
+    seen_s_names: set[str] = set()
+    for s in combined_samplers:
+        ig = validate_u32(s.image_group, "sampler.imageGroup", error_code="shader_stage")
+        ib = validate_u32(s.image_binding, "sampler.imageBinding", error_code="shader_stage")
+        sg = validate_u32(s.sampler_group, "sampler.samplerGroup", error_code="shader_stage")
+        sb = validate_u32(s.sampler_binding, "sampler.samplerBinding", error_code="shader_stage")
+        unit = validate_u32(s.texture_unit, "sampler.textureUnit", error_code="shader_stage")
+        if (
+            ig >= NVSH_MAX_BIND_GROUPS
+            or ib >= NVSH_MAX_BINDINGS_PER_GROUP
+            or sg >= NVSH_MAX_BIND_GROUPS
+            or sb >= NVSH_MAX_BINDINGS_PER_GROUP
+        ):
+            raise ShaderError("shader_stage", f"{prefix}sampler remap binding out of range")
+        pair = (ig, ib, sg, sb)
+        if unit in seen_s_units or pair in seen_s_pairs or s.uniform_name in seen_s_names or s.uniform_name in seen_u_names:
+            raise ShaderError("shader_stage", f"{prefix}duplicate or colliding WebGL2 sampler remap")
+        seen_s_units.add(unit)
+        seen_s_pairs.add(pair)
+        seen_s_names.add(s.uniform_name)
+
+
 def serialize_nvsh_v1(bundle_backend: str, entries: list[NvshStageEntry] | tuple[NvshStageEntry, ...]) -> bytes:
     """Serialize deterministic NVSH v1 bytes matching shader_artifact.cpp + ADR-0026 D3D12/DXIL."""
     if bundle_backend not in ("Vulkan", "WebGL2", "D3D12"):
         raise ShaderError("shader_target", f"NVSH v1 requires explicit WebGL2, Vulkan, or D3D12 backend (got {bundle_backend!r})")
+    if not isinstance(entries, (list, tuple)):
+        raise ShaderError("shader_artifact", "NVSH entries must be a list or tuple")
     if len(entries) > NVSH_MAX_VARIANTS:
         raise ShaderError("shader_artifact", f"too many NVSH variants: {len(entries)} > {NVSH_MAX_VARIANTS}")
+    if bundle_backend == "D3D12" and len(entries) == 0:
+        raise ShaderError("shader_stage", "D3D12 NVSH v1 bundle must contain at least one variant")
+
+    for item in entries:
+        if not isinstance(item, NvshStageEntry):
+            raise ShaderError("shader_stage", "NVSH entry must be an NvshStageEntry")
+        validate_utf8_name(item.variant_key, "variantKey", error_code="shader_stage")
+        if not isinstance(item.target_backend, str):
+            raise ShaderError("shader_target", f"invalid entry target_backend {item.target_backend!r}")
+
+    ordered_entries = sorted(entries, key=lambda e: (e.variant_key.encode("utf-8"), e.target_backend))
 
     str_table = bytearray()
     wire_entries: list[dict[str, Any]] = []
@@ -329,12 +425,14 @@ def serialize_nvsh_v1(bundle_backend: str, entries: list[NvshStageEntry] | tuple
     seen_keys: set[tuple[str, str]] = set()
     payload_cursor = 0
 
-    for item in entries:
+    for item in ordered_entries:
         if item.target_backend != bundle_backend:
             raise ShaderError(
                 "shader_target",
                 f"entry backend {item.target_backend!r} disagrees with bundle backend {bundle_backend!r}",
             )
+        if type(item.compiled) is not bool or type(item.fixup_clipspace) is not bool or type(item.flip_vert_y) is not bool:
+            raise ShaderError("shader_stage", f"entry flags must be booleans for {item.variant_key!r}")
         if not item.compiled:
             raise ShaderError("shader_stage", f"uncompiled entry {item.variant_key!r} cannot be serialized")
         dedup_key = (item.variant_key, item.target_backend)
@@ -345,31 +443,70 @@ def serialize_nvsh_v1(bundle_backend: str, entries: list[NvshStageEntry] | tuple
         validate_utf8_name(item.shader_id, "shaderId", error_code="shader_stage")
         validate_utf8_name(item.variant_key, "variantKey", error_code="shader_stage")
         validate_utf8_name(item.entry_point, "entryPoint", error_code="shader_stage")
+        if not isinstance(item.payload, (bytes, bytearray)):
+            raise ShaderError("shader_stage", f"payload must be bytes for {item.variant_key!r}")
+        payload_bytes = bytes(item.payload)
         validate_payload_for_target(
             target_backend=item.target_backend,
             payload_format=item.payload_format,
             stage=item.stage,
-            payload=item.payload,
+            payload=payload_bytes,
             entry_point=item.entry_point,
         )
         if item.surface_kind not in SURFACE_ENUM:
             raise ShaderError("shader_stage", f"invalid surfaceKind {item.surface_kind!r}")
-        actual_payload_sha = sha256(item.payload).hexdigest()
+        _validate_v1_stage_flags(
+            target_backend=item.target_backend,
+            stage=item.stage,
+            surface_kind=item.surface_kind,
+            fixup_clipspace=item.fixup_clipspace,
+            flip_vert_y=item.flip_vert_y,
+            context=item.variant_key,
+        )
+        for count_name, count_val in (
+            ("samplerSlotCount", item.sampler_slot_count),
+            ("uniformBlockCount", item.uniform_block_count),
+            ("vertexAttributeCount", item.vertex_attribute_count),
+        ):
+            if type(count_val) is not int or not (0 <= count_val <= 0xFFFF):
+                raise ShaderError("shader_stage", f"{count_name} out of u16 range: {count_val!r}")
+        actual_payload_sha = sha256(payload_bytes).hexdigest()
         payload_sha = validate_hex64(item.payload_sha256 or actual_payload_sha, "payloadSha256", error_code="shader_stage")
         if payload_sha != actual_payload_sha:
             raise ShaderError("shader_stage", "payloadSha256 does not match payload bytes")
         refl_sha = validate_hex64(item.reflection_sha256, "reflectionSha256", error_code="shader_stage")
         layout_sha = validate_hex64(item.layout_sha256, "layoutSha256", error_code="shader_stage")
 
-        if bundle_backend in ("Vulkan", "D3D12") and (item.uniform_blocks or item.combined_samplers):
-            raise ShaderError("shader_stage", f"{bundle_backend} NVSH v1 must not write ESSL remap tables")
+        _validate_v1_remaps(
+            target_backend=item.target_backend,
+            uniform_blocks=item.uniform_blocks,
+            combined_samplers=item.combined_samplers,
+            uniform_block_count=item.uniform_block_count,
+            sampler_slot_count=item.sampler_slot_count,
+            context=item.variant_key,
+        )
+        ordered_uniforms = sorted(
+            item.uniform_blocks,
+            key=lambda u: (u.group, u.binding, u.uniform_block_index, u.block_name.encode("utf-8")),
+        )
+        ordered_samplers = sorted(
+            item.combined_samplers,
+            key=lambda s: (
+                s.image_group,
+                s.image_binding,
+                s.sampler_group,
+                s.sampler_binding,
+                s.texture_unit,
+                s.uniform_name.encode("utf-8"),
+            ),
+        )
 
         sid_off, sid_len = _append_string(str_table, item.shader_id)
         vk_off, vk_len = _append_string(str_table, item.variant_key)
         ep_off, ep_len = _append_string(str_table, item.entry_point)
 
         u_start = len(wire_uniforms)
-        for u in item.uniform_blocks:
+        for u in ordered_uniforms:
             name_off, name_len = _append_string(str_table, u.block_name)
             wire_uniforms.append((
                 validate_u32(u.group, "uniform.group", error_code="shader_stage"),
@@ -378,10 +515,10 @@ def serialize_nvsh_v1(bundle_backend: str, entries: list[NvshStageEntry] | tuple
                 name_off,
                 name_len,
             ))
-        u_len = len(item.uniform_blocks)
+        u_len = len(ordered_uniforms)
 
         s_start = len(wire_samplers)
-        for s in item.combined_samplers:
+        for s in ordered_samplers:
             name_off, name_len = _append_string(str_table, s.uniform_name)
             wire_samplers.append((
                 validate_u32(s.image_group, "sampler.imageGroup", error_code="shader_stage"),
@@ -392,14 +529,14 @@ def serialize_nvsh_v1(bundle_backend: str, entries: list[NvshStageEntry] | tuple
                 name_off,
                 name_len,
             ))
-        s_len = len(item.combined_samplers)
+        s_len = len(ordered_samplers)
 
         if len(wire_uniforms) > NVSH_MAX_REMAPS or len(wire_samplers) > NVSH_MAX_REMAPS:
             raise ShaderError("shader_artifact", "NVSH remap table exceeds maximum entries")
 
         payload_cursor = _align4(payload_cursor)
         payload_rel_off = payload_cursor
-        payload_cursor += len(item.payload)
+        payload_cursor += len(payload_bytes)
 
         flags = FLAG_COMPILED if item.compiled else 0
         if item.fixup_clipspace:
@@ -418,13 +555,6 @@ def serialize_nvsh_v1(bundle_backend: str, entries: list[NvshStageEntry] | tuple
             layout_sha256=layout_sha,
             payload_sha256=payload_sha,
         )
-        for count_name, count_val in (
-            ("samplerSlotCount", item.sampler_slot_count),
-            ("uniformBlockCount", item.uniform_block_count),
-            ("vertexAttributeCount", item.vertex_attribute_count),
-        ):
-            if type(count_val) is not int or not (0 <= count_val <= 0xFFFF):
-                raise ShaderError("shader_stage", f"{count_name} out of u16 range: {count_val!r}")
 
         wire_entries.append({
             "sid_off": sid_off,
@@ -442,7 +572,7 @@ def serialize_nvsh_v1(bundle_backend: str, entries: list[NvshStageEntry] | tuple
             "ubo_count": item.uniform_block_count,
             "vattr_count": item.vertex_attribute_count,
             "payload_rel_off": payload_rel_off,
-            "payload": item.payload,
+            "payload": payload_bytes,
             "u_start": u_start,
             "u_len": u_len,
             "s_start": s_start,
@@ -557,13 +687,13 @@ def parse_nvsh_v1(
     reject_auto_backend: bool = True,
 ) -> NvshBundle:
     """Strict NVSH v1 reader mirroring ShaderArtifactBundle::LoadFromBytes."""
-    if not isinstance(data, (bytes, bytearray)):
+    if not isinstance(data, (bytes, bytearray, memoryview)):
         raise ShaderError("shader_artifact", "expected bytes for NVSH bundle")
-    raw = bytes(data)
-    if len(raw) < NVSH_HEADER_SIZE:
+    if len(data) < NVSH_HEADER_SIZE:
         raise ShaderError("shader_stage", "truncated NVSH bundle header")
-    if len(raw) > NVSH_MAX_BYTES:
+    if len(data) > NVSH_MAX_BYTES:
         raise ShaderError("shader_artifact", "NVSH bundle exceeds 64 MiB limit")
+    raw = bytes(data)
 
     (
         magic,
@@ -600,6 +730,10 @@ def parse_nvsh_v1(
         raise ShaderError("shader_stage", f"NVSH totalSize {total_size} != actual {len(raw)}")
     if variant_count > NVSH_MAX_VARIANTS or uniform_count > NVSH_MAX_REMAPS or sampler_count > NVSH_MAX_REMAPS:
         raise ShaderError("shader_stage", "NVSH table counts exceed limits")
+    if bundle_backend == "D3D12" and (variant_count == 0 or uniform_count != 0 or sampler_count != 0):
+        raise ShaderError("shader_stage", "D3D12 NVSH v1 bundle must have >=1 variant and zero ESSL remap tables")
+    if bundle_backend == "Vulkan" and (uniform_count != 0 or sampler_count != 0):
+        raise ShaderError("shader_stage", "Vulkan NVSH v1 bundle must have zero ESSL remap tables")
 
     entry_bytes = variant_count * NVSH_ENTRY_SIZE
     uniform_bytes = uniform_count * NVSH_UNIFORM_REMAP_SIZE
@@ -675,6 +809,8 @@ def parse_nvsh_v1(
         shader_id = _read_string_ref(raw, string_offset, string_size, sid_off, sid_len)
         variant_key = _read_string_ref(raw, string_offset, string_size, vk_off, vk_len)
         entry_point = _read_string_ref(raw, string_offset, string_size, ep_off, ep_len)
+        if ep_len > MAX_ENTRY_POINT_BYTES:
+            raise ShaderError("shader_stage", f"NVSH entryPoint exceeds {MAX_ENTRY_POINT_BYTES} bytes at index {i}")
         stage = STAGE_NAME_BY_CODE.get(stage_code)
         target_backend = BACKEND_NAME_BY_CODE.get(backend_code)
         payload_format = FORMAT_NAME_BY_CODE.get(format_code)
@@ -683,6 +819,8 @@ def parse_nvsh_v1(
             raise ShaderError("shader_stage", f"invalid NVSH entry metadata at index {i}")
         if bundle_backend != "Auto" and target_backend != bundle_backend:
             raise ShaderError("shader_target", "NVSH entry backend disagrees with bundle backend")
+        if payload_format != _EXPECTED_FORMAT_BY_BACKEND[target_backend]:
+            raise ShaderError("shader_target", f"NVSH entry payload format {payload_format!r} disagrees with backend {target_backend!r} at index {i}")
 
         if _pad0 != 0 or _pad1 != 0 or _pad2 != 0:
             raise ShaderError("shader_stage", f"non-zero reserved/padding fields in NVSH entry {i}")
@@ -693,6 +831,14 @@ def parse_nvsh_v1(
         flip_y = bool(flags & FLAG_FLIP_VERT_Y)
         if not compiled and reject_uncompiled:
             raise ShaderError("shader_stage", f"uncompiled NVSH variant at index {i}")
+        _validate_v1_stage_flags(
+            target_backend=target_backend,
+            stage=stage,
+            surface_kind=surface_kind,
+            fixup_clipspace=fixup,
+            flip_vert_y=flip_y,
+            context=f"entry[{i}]",
+        )
 
         if payload_off < payload_region_offset or not _check_range(len(raw), payload_off, payload_size):
             raise ShaderError("shader_stage", f"NVSH payload slice out of bounds at index {i}")
@@ -704,6 +850,14 @@ def parse_nvsh_v1(
             raise ShaderError("shader_stage", f"NVSH remap slice out of bounds at index {i}")
         u_slice = tuple(uniforms[u_start : u_start + u_len])
         s_slice = tuple(samplers[s_start : s_start + s_len])
+        _validate_v1_remaps(
+            target_backend=target_backend,
+            uniform_blocks=u_slice,
+            combined_samplers=s_slice,
+            uniform_block_count=ubo_count,
+            sampler_slot_count=sampler_slots,
+            context=f"entry[{i}]",
+        )
 
         payload_sha = raw[off + 80 : off + 112].hex()
         refl_sha = raw[off + 112 : off + 144].hex()
