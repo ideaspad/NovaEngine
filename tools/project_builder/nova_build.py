@@ -8,6 +8,7 @@ Subcommands:
   nova_build.py check         --project <dir> [--json]
   nova_build.py dev           --project <dir> [--interval 0.5] [--once] [--json]
   nova_build.py vfx-preflight --project <dir> [--effect <path>] [--json]
+  nova_build.py shader-inspect <file.nvsh> [--json]
   nova_build.py i18n          audit|pseudo|export-pack|import-pack ...
   nova_build.py sdk           pack|verify|upgrade-check ...
   nova_build.py export        --project <dir> --target <target> --profile <profile> --out <dir>
@@ -76,6 +77,11 @@ from nova_builder.sdk_pack import (
     check_project_upgrade,
     pack_sdk,
     verify_sdk_package,
+)
+from nova_builder.shader_inspect import (
+    ShaderInspectError,
+    format_shader_inspect_report,
+    inspect_shader_package_file,
 )
 
 _LOCALE_TAG_RE = re.compile(r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?")
@@ -676,6 +682,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional local nova_vfx_cook_cli (falls back to deterministic pure-Python analyzer when absent)",
     )
 
+    p_sh_ins = sub.add_parser(
+        "shader-inspect",
+        help="Inspect an NVSH v1 (SPIR-V/GLSL/DXIL/Auto) or NVSH v2 (Metal/MTLB) binary shader package",
+    )
+    p_sh_ins.add_argument("nvsh_file", type=Path, help="Path to the .nvsh shader package binary")
+    p_sh_ins.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON summary")
+
     p_i18n = sub.add_parser(
         "i18n",
         help="Localization authoring audit, deterministic pseudo-locale CSV, and translator pack export/import",
@@ -914,6 +927,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(format_vfx_preflight_report(res))
             return 0 if res["ok"] else 1
+        if args.command == "shader-inspect":
+            res = inspect_shader_package_file(args.nvsh_file)
+            if args.as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                print(format_shader_inspect_report(res))
+            return 0 if res["ok"] else 1
         if args.command == "i18n":
             if args.i18n_command == "audit":
                 rc, res = _run_i18n_audit(args.project, base_locale=args.base_locale)
@@ -1062,6 +1082,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2, sort_keys=True))
             return 0
         return 1
+    except ShaderInspectError as exc:
+        err = {"ok": False, "stage": "shader-inspect", "code": exc.code, "message": exc.message, "details": exc.details}
+        print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)
+        return 2
     except I18nCliError as exc:
         err = {"ok": False, "stage": "i18n", "code": exc.code, "message": exc.message, "details": exc.details}
         print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)

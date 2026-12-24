@@ -1,9 +1,11 @@
 """C25 Developer Experience unit tests: init, doctor, fast check, and runtime/ui config schema."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -42,6 +44,30 @@ from nova_builder.profiles import (
     validate_ui_config,
 )
 from nova_builder.scaffold import ScaffoldError, scaffold_project, validate_game_id
+from nova_builder.shader_inspect import (
+    BACKEND_AUTO,
+    BACKEND_D3D12,
+    BACKEND_VULKAN,
+    BACKEND_WEBGL2,
+    NVSH_BUNDLE_CHECKSUM_OFFSET,
+    NVSH_HEADER_SIZE,
+    NVSH_MAGIC,
+    NVSH_V1_ENTRY_SIZE,
+    NVSH_V1_SAMPLER_REMAP_SIZE,
+    NVSH_V1_UNIFORM_REMAP_SIZE,
+    NVSH_V1_VERSION,
+    PAYLOAD_FMT_DXIL,
+    PAYLOAD_FMT_GLSL_ES300,
+    PAYLOAD_FMT_SPIRV13,
+    STAGE_COMPUTE,
+    STAGE_FRAGMENT,
+    STAGE_VERTEX,
+    SURFACE_DIRECT,
+    ShaderInspectError,
+    format_shader_inspect_report,
+    inspect_shader_package_bytes,
+    inspect_shader_package_file,
+)
 
 TEMPLATES_ROOT = REPO_ROOT / "templates"
 
@@ -1626,6 +1652,624 @@ class VfxInitCliTests(unittest.TestCase):
             self.assertEqual(res["assetGuid"], "c300000000000002")
             self.assertEqual(res["emitterCount"], 1)
             mock_run.assert_called_once()
+
+
+def _make_spirv13_payload() -> bytes:
+    # Minimal valid SPIR-V 1.3 header (magic, version=1.3, gen=0, bound=4, schema=0) + 1 word.
+    return struct.pack("<6I", 0x07230203, 0x00010300, 0, 4, 0, 0x00010000)
+
+
+def _make_dxil_payload(stage_bit: int) -> bytes:
+    # Minimal valid DXBC container with a signed-shaped digest and DXIL program part.
+    stage_kind = 1 if stage_bit == STAGE_VERTEX else (0 if stage_bit == STAGE_FRAGMENT else 5)
+    profile = (stage_kind << 16) | 0x0060
+    return struct.pack(
+        "<4s16s5I4sIc4sIII4sIII4s",
+        b"DXBC",
+        b"\x22" * 16,
+        1,
+        85,
+        2,
+        40,
+        49,
+        b"TEST",
+        1,
+        b"x",
+        b"DXIL",
+        28,
+        profile,
+        7,
+        b"DXIL",
+        0x100,
+        16,
+        4,
+        b"BC\xc0\xde",
+    )
+
+
+def _make_glsl_es300_payload(stage_bit: int) -> bytes:
+    if stage_bit == STAGE_VERTEX:
+        return b"#version 300 es\nprecision highp float;\nvoid main() { gl_Position = vec4(0.0); }\n"
+    return b"#version 300 es\nprecision mediump float;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(1.0); }\n"
+
+
+def _reseal_nvsh(blob: bytearray) -> bytes:
+    blob[NVSH_BUNDLE_CHECKSUM_OFFSET : NVSH_BUNDLE_CHECKSUM_OFFSET + 32] = bytes(32)
+    blob[NVSH_BUNDLE_CHECKSUM_OFFSET : NVSH_BUNDLE_CHECKSUM_OFFSET + 32] = hashlib.sha256(blob).digest()
+    return bytes(blob)
+
+
+def _build_nvsh_v1_fixture(bundle_backend: int, variants: list[dict[str, object]]) -> bytes:
+    """Pure test helper producing valid NVSH v1 wire bytes (including Auto & Compute)."""
+    string_table = bytearray()
+
+    def _add_str(text: str) -> tuple[int, int]:
+        raw = text.encode("utf-8")
+        off = len(string_table)
+        string_table.extend(raw)
+        string_table.append(0)
+        return off, len(raw)
+
+    entry_metas: list[dict[str, object]] = []
+    uniform_metas: list[tuple[int, int, int, int, int]] = []
+    sampler_metas: list[tuple[int, int, int, int, int, int, int]] = []
+    payload_cursor = 0
+
+    for v in variants:
+        sid = str(v["shaderId"])
+        vk = str(v["variantKey"])
+        ep = str(v["entryPoint"])
+        sid_off, sid_len = _add_str(sid)
+        vk_off, vk_len = _add_str(vk)
+        ep_off, ep_len = _add_str(ep)
+
+        u_start = len(uniform_metas)
+        u_list = list(v.get("uniformBlocks", ()))  # type: ignore[arg-type]
+        for grp, bnd, bidx, bname in u_list:
+            noff, nlen = _add_str(str(bname))
+            uniform_metas.append((int(grp), int(bnd), int(bidx), noff, nlen))
+
+        s_start = len(sampler_metas)
+        s_list = list(v.get("combinedSamplers", ()))  # type: ignore[arg-type]
+        for ig, ib, sg, sb, unit, uname in s_list:
+            noff, nlen = _add_str(str(uname))
+            sampler_metas.append((int(ig), int(ib), int(sg), int(sb), int(unit), noff, nlen))
+
+        payload = bytes(v["payload"])  # type: ignore[arg-type]
+        payload_cursor = (payload_cursor + 3) & ~3
+        payload_rel_off = payload_cursor
+        payload_cursor += len(payload)
+
+        payload_sha = hashlib.sha256(payload).digest()
+        layout_sha = bytes.fromhex(str(v.get("layoutSha256", "33" * 32)))
+        refl_sha = bytes.fromhex(str(v.get("reflectionSha256", "44" * 32)))
+        stage_bit = int(v["stageBit"])  # type: ignore[arg-type]
+        t_backend = int(v["targetBackend"])  # type: ignore[arg-type]
+        p_fmt = int(v["payloadFormat"])  # type: ignore[arg-type]
+        surf = int(v.get("surfaceKind", SURFACE_DIRECT))  # type: ignore[arg-type]
+
+        vh = hashlib.sha256()
+        vh.update(b"NVSHVAR1")
+        for s in (sid, vk, ep):
+            sb = s.encode("utf-8")
+            vh.update(struct.pack("<Q", len(sb)))
+            if sb:
+                vh.update(sb)
+        vh.update(struct.pack("<IBBBB", stage_bit, t_backend, p_fmt, surf, 1))
+        vh.update(layout_sha)
+        vh.update(payload_sha)
+        vhash64 = struct.unpack_from("<Q", vh.digest(), 0)[0] or 1
+
+        entry_metas.append({
+            "sid_off": sid_off, "sid_len": sid_len,
+            "vk_off": vk_off, "vk_len": vk_len,
+            "ep_off": ep_off, "ep_len": ep_len,
+            "stage_bit": stage_bit, "target_backend": t_backend,
+            "payload_format": p_fmt, "surface_kind": surf,
+            "compiled": bool(v.get("compiled", True)),
+            "sampler_slots": int(v.get("samplerSlotCount", len(s_list))),  # type: ignore[arg-type]
+            "uniform_blocks": int(v.get("uniformBlockCount", len(u_list))),  # type: ignore[arg-type]
+            "vertex_attrs": int(v.get("vertexAttributeCount", 0)),  # type: ignore[arg-type]
+            "payload_rel_off": payload_rel_off,
+            "payload": payload,
+            "u_start": u_start, "u_len": len(u_list),
+            "s_start": s_start, "s_len": len(s_list),
+            "vhash64": vhash64,
+            "payload_sha": payload_sha, "refl_sha": refl_sha, "layout_sha": layout_sha,
+        })
+
+    entry_off = NVSH_HEADER_SIZE
+    uniform_off = entry_off + len(entry_metas) * NVSH_V1_ENTRY_SIZE
+    sampler_off = uniform_off + len(uniform_metas) * NVSH_V1_UNIFORM_REMAP_SIZE
+    string_off = sampler_off + len(sampler_metas) * NVSH_V1_SAMPLER_REMAP_SIZE
+    payload_region_off = (string_off + len(string_table) + 3) & ~3
+    total_size = payload_region_off + payload_cursor
+
+    buf = bytearray(total_size)
+    struct.pack_into(
+        "<IHHIBxxx10I",
+        buf,
+        0,
+        NVSH_MAGIC,
+        NVSH_V1_VERSION,
+        0,
+        NVSH_HEADER_SIZE,
+        bundle_backend,
+        total_size,
+        len(entry_metas),
+        entry_off,
+        len(uniform_metas),
+        uniform_off,
+        len(sampler_metas),
+        sampler_off,
+        string_off,
+        len(string_table),
+        payload_region_off,
+    )
+    for idx, m in enumerate(entry_metas):
+        e_off = entry_off + idx * NVSH_V1_ENTRY_SIZE
+        flags = 1 if m["compiled"] else 0
+        abs_payload = payload_region_off + int(m["payload_rel_off"])  # type: ignore[arg-type]
+        payload = bytes(m["payload"])  # type: ignore[arg-type]
+        struct.pack_into(
+            "<7I4BI4H7IQ",
+            buf,
+            e_off,
+            m["sid_off"], m["sid_len"],
+            m["vk_off"], m["vk_len"],
+            m["ep_off"], m["ep_len"],
+            m["stage_bit"],
+            m["target_backend"], m["payload_format"], m["surface_kind"], 0,
+            flags,
+            m["sampler_slots"], m["uniform_blocks"], m["vertex_attrs"], 0,
+            abs_payload, len(payload),
+            m["u_start"], m["u_len"],
+            m["s_start"], m["s_len"],
+            0,
+            m["vhash64"],
+        )
+        buf[e_off + 80 : e_off + 112] = bytes(m["payload_sha"])  # type: ignore[arg-type]
+        buf[e_off + 112 : e_off + 144] = bytes(m["refl_sha"])  # type: ignore[arg-type]
+        buf[e_off + 144 : e_off + 176] = bytes(m["layout_sha"])  # type: ignore[arg-type]
+        buf[abs_payload : abs_payload + len(payload)] = payload
+
+    for idx, um in enumerate(uniform_metas):
+        struct.pack_into("<5I", buf, uniform_off + idx * NVSH_V1_UNIFORM_REMAP_SIZE, *um)
+    for idx, sm in enumerate(sampler_metas):
+        struct.pack_into("<7I", buf, sampler_off + idx * NVSH_V1_SAMPLER_REMAP_SIZE, *sm)
+    buf[string_off : string_off + len(string_table)] = string_table
+    return _reseal_nvsh(buf)
+
+
+def _build_nvsh_v2_metal_fixture(*, include_compute: bool = True) -> bytes:
+    """Build a valid RFC-0014 §6.1 NVSH v2 Metal bundle with VS/PS/(CS) stages and MTLB payload."""
+    min_ios = 15 << 16  # 15.0.0
+    msl_ver = (2 << 16) | (4 << 8)  # 2.4.0
+
+    funcs = [(0, b"vsMain"), (1, b"fsMain")]
+    if include_compute:
+        funcs.append((2, b"csMain"))
+
+    records = b"".join(
+        struct.pack("<I4s5H4sH7s4sHB4s", 42, b"VERS", 8, 2, 4, 2, 4, b"NAME", 7, name + b"\x00", b"TYPE", 1, kind, b"ENDT")
+        for kind, name in funcs
+    )
+    mtlb = bytearray(92) + records + bytes(4)
+    struct.pack_into("<4s5HBBQQQ", mtlb, 0, b"MTLB", 1, 2, 6, 0x8200, 15, 0, 0, len(mtlb), 88, len(records))
+    struct.pack_into("<QQI", mtlb, 72, 92 + len(records), 4, len(funcs))
+    mtlb_bytes = bytes(mtlb)
+    mtlb_sha = hashlib.sha256(mtlb_bytes).digest()
+
+    # Stages: VS (1 buffer binding at slot 2), PS (1 texture@0 + 1 sampler@0), optional CS (1 buffer@0)
+    stage_specs: list[tuple[bytes, int, bytes, list[tuple[int, int, int, int, int]]]] = [
+        (b"\x11" * 32, STAGE_VERTEX, b"vsMain", [(0, 0, 0, 1, 2)]),
+        (b"\x22" * 32, STAGE_FRAGMENT, b"fsMain", [(0, 0, 0, 2, 0), (0, 1, 0, 3, 0)]),
+    ]
+    if include_compute:
+        stage_specs.append((b"\x33" * 32, STAGE_COMPUTE, b"csMain", [(0, 0, 0, 1, 0)]))
+
+    stages = len(stage_specs)
+    libraries = 1
+    all_maps: list[tuple[int, int, int, int, int]] = []
+    for _, _, _, bnds in stage_specs:
+        all_maps.extend(bnds)
+    mappings = len(all_maps)
+
+    names_blob = b"".join(ep for _, _, ep, _ in stage_specs)
+    lib_off = 88 + 128 * stages
+    map_off = lib_off + 48 * libraries
+    names_off = map_off + 20 * mappings
+    payload_off = (names_off + len(names_blob) + 7) & ~7
+    total_size = payload_off + len(mtlb_bytes)
+
+    buf = bytearray(total_size)
+    struct.pack_into(
+        "<4sHHI4B10I",
+        buf,
+        0,
+        b"NVSH",
+        2,
+        0,
+        88,
+        5,
+        1,
+        1,
+        0,
+        total_size,
+        stages,
+        88,
+        libraries,
+        lib_off,
+        mappings,
+        map_off,
+        names_off,
+        len(names_blob),
+        payload_off,
+    )
+    name_cursor = names_off
+    map_cursor = 0
+    for idx, (key, stage_bit, ep_bytes, bnds) in enumerate(stage_specs):
+        row_off = 88 + idx * 128
+        struct.pack_into(
+            "<32s32s32sBBH5IQ",
+            buf,
+            row_off,
+            key,
+            b"\xaa" * 32,
+            b"\xbb" * 32,
+            stage_bit,
+            SURFACE_DIRECT,
+            0,
+            0,
+            name_cursor,
+            len(ep_bytes),
+            map_cursor,
+            len(bnds),
+            0,
+        )
+        buf[name_cursor : name_cursor + len(ep_bytes)] = ep_bytes
+        name_cursor += len(ep_bytes)
+        map_cursor += len(bnds)
+
+    struct.pack_into("<32s4I", buf, lib_off, mtlb_sha, payload_off, len(mtlb_bytes), min_ios, msl_ver)
+    for idx, row in enumerate(all_maps):
+        struct.pack_into("<5I", buf, map_off + idx * 20, *row)
+    buf[payload_off : payload_off + len(mtlb_bytes)] = mtlb_bytes
+    return _reseal_nvsh(buf)
+
+
+class ShaderInspectCliTests(unittest.TestCase):
+    def test_nvsh_v1_spirv_dxil_glsl_and_auto_bundles(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-nvsh-v1-") as tmp:
+            root = Path(tmp)
+
+            # 1. NVSH v1 Vulkan SPIR-V 1.3 (VS + PS + CS)
+            spv_blob = _build_nvsh_v1_fixture(BACKEND_VULKAN, [
+                {
+                    "shaderId": "Sprite.VS", "variantKey": "vk_vs_01", "entryPoint": "vsMain",
+                    "stageBit": STAGE_VERTEX, "targetBackend": BACKEND_VULKAN,
+                    "payloadFormat": PAYLOAD_FMT_SPIRV13, "payload": _make_spirv13_payload(),
+                    "uniformBlockCount": 1, "samplerSlotCount": 0, "vertexAttributeCount": 3,
+                },
+                {
+                    "shaderId": "Sprite.PS", "variantKey": "vk_ps_01", "entryPoint": "psMain",
+                    "stageBit": STAGE_FRAGMENT, "targetBackend": BACKEND_VULKAN,
+                    "payloadFormat": PAYLOAD_FMT_SPIRV13, "payload": _make_spirv13_payload(),
+                    "uniformBlockCount": 1, "samplerSlotCount": 2, "vertexAttributeCount": 0,
+                },
+                {
+                    "shaderId": "Particles.CS", "variantKey": "vk_cs_01", "entryPoint": "csSimulate",
+                    "stageBit": STAGE_COMPUTE, "targetBackend": BACKEND_VULKAN,
+                    "payloadFormat": PAYLOAD_FMT_SPIRV13, "payload": _make_spirv13_payload(),
+                    "uniformBlockCount": 2, "samplerSlotCount": 0, "vertexAttributeCount": 0,
+                },
+            ])
+            spv_path = root / "vulkan_spirv.nvsh"
+            spv_path.write_bytes(spv_blob)
+
+            rc, out, err = _run_cli(["shader-inspect", str(spv_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            res = json.loads(out)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["integrityStatus"], "ok")
+            self.assertEqual(res["cppIntegrityStatus"], "Valid")
+            self.assertEqual(res["formatVersion"], 1)
+            self.assertEqual(res["bundleBackend"], "Vulkan")
+            self.assertEqual(res["totalBytes"], len(spv_blob))
+            self.assertEqual(res["fileSha256"], hashlib.sha256(spv_blob).hexdigest())
+            self.assertEqual(res["stageMask"], ["VS", "PS", "CS"])
+            self.assertEqual(res["stageMaskBits"], 7)
+            self.assertEqual(res["payloadFormats"], ["Spirv13"])
+            self.assertEqual(res["entryPoints"], ["vsMain", "psMain", "csSimulate"])
+            self.assertEqual(res["variantCount"], 3)
+            self.assertEqual(res["compiledVariantCount"], 3)
+            self.assertEqual(res["uniformBlockCount"], 4)
+            self.assertEqual(res["samplerBindingCount"], 2)
+            self.assertEqual(res["totalBindingCount"], 6)
+            self.assertEqual(res["vertexAttributeCount"], 3)
+
+            # Human-readable output
+            rc_txt, out_txt, err_txt = _run_cli(["shader-inspect", str(spv_path)])
+            self.assertEqual(rc_txt, 0, err_txt)
+            self.assertIn("OK (NVSH v1)", out_txt)
+            self.assertIn("Backend: Vulkan", out_txt)
+            self.assertIn("Stages: VS, PS, CS", out_txt)
+            self.assertIn("Payload Formats: Spirv13", out_txt)
+            self.assertIn("csSimulate [CS/Spirv13]", out_txt)
+
+            # 2. NVSH v1 D3D12 DXIL (VS + PS + CS)
+            dxil_blob = _build_nvsh_v1_fixture(BACKEND_D3D12, [
+                {
+                    "shaderId": "Dx.VS", "variantKey": "dx_vs", "entryPoint": "VSMain",
+                    "stageBit": STAGE_VERTEX, "targetBackend": BACKEND_D3D12,
+                    "payloadFormat": PAYLOAD_FMT_DXIL, "payload": _make_dxil_payload(STAGE_VERTEX),
+                    "uniformBlockCount": 1, "vertexAttributeCount": 4,
+                },
+                {
+                    "shaderId": "Dx.PS", "variantKey": "dx_ps", "entryPoint": "PSMain",
+                    "stageBit": STAGE_FRAGMENT, "targetBackend": BACKEND_D3D12,
+                    "payloadFormat": PAYLOAD_FMT_DXIL, "payload": _make_dxil_payload(STAGE_FRAGMENT),
+                    "samplerSlotCount": 3,
+                },
+                {
+                    "shaderId": "Dx.CS", "variantKey": "dx_cs", "entryPoint": "CSMain",
+                    "stageBit": STAGE_COMPUTE, "targetBackend": BACKEND_D3D12,
+                    "payloadFormat": PAYLOAD_FMT_DXIL, "payload": _make_dxil_payload(STAGE_COMPUTE),
+                    "uniformBlockCount": 1,
+                },
+            ])
+            dxil_path = root / "windows_dxil.nvsh"
+            dxil_path.write_bytes(dxil_blob)
+            rc_dx, out_dx, err_dx = _run_cli(["shader-inspect", str(dxil_path), "--json"])
+            self.assertEqual(rc_dx, 0, err_dx)
+            res_dx = json.loads(out_dx)
+            self.assertTrue(res_dx["ok"])
+            self.assertEqual(res_dx["integrityStatus"], "ok")
+            self.assertEqual(res_dx["bundleBackend"], "D3D12")
+            self.assertEqual(res_dx["stageMask"], ["VS", "PS", "CS"])
+            self.assertEqual(res_dx["payloadFormats"], ["Dxil"])
+            self.assertEqual(res_dx["entryPoints"], ["VSMain", "PSMain", "CSMain"])
+            self.assertEqual(res_dx["totalBindingCount"], 5)
+
+            # 3. NVSH v1 WebGL2 GLSL ES 3.00 with uniform & sampler remap tables
+            glsl_blob = _build_nvsh_v1_fixture(BACKEND_WEBGL2, [
+                {
+                    "shaderId": "Gl.VS", "variantKey": "gl_vs", "entryPoint": "main",
+                    "stageBit": STAGE_VERTEX, "targetBackend": BACKEND_WEBGL2,
+                    "payloadFormat": PAYLOAD_FMT_GLSL_ES300, "payload": _make_glsl_es300_payload(STAGE_VERTEX),
+                    "uniformBlocks": [(0, 0, 0, "FrameUBO")],
+                    "vertexAttributeCount": 2,
+                },
+                {
+                    "shaderId": "Gl.PS", "variantKey": "gl_ps", "entryPoint": "main",
+                    "stageBit": STAGE_FRAGMENT, "targetBackend": BACKEND_WEBGL2,
+                    "payloadFormat": PAYLOAD_FMT_GLSL_ES300, "payload": _make_glsl_es300_payload(STAGE_FRAGMENT),
+                    "combinedSamplers": [(0, 0, 0, 1, 0, "uAlbedoTex")],
+                },
+            ])
+            res_gl = inspect_shader_package_bytes(glsl_blob)
+            self.assertTrue(res_gl["ok"])
+            self.assertEqual(res_gl["bundleBackend"], "WebGL2")
+            self.assertEqual(res_gl["stageMask"], ["VS", "PS"])
+            self.assertEqual(res_gl["payloadFormats"], ["GlslEs300"])
+            self.assertEqual(res_gl["entryPoints"], ["main"])
+            self.assertEqual(len(res_gl["entryPointDetails"]), 2)
+            self.assertEqual(res_gl["uniformBlockCount"], 1)
+            self.assertEqual(res_gl["uniformRemapCount"], 1)
+            self.assertEqual(res_gl["samplerBindingCount"], 1)
+            self.assertEqual(res_gl["samplerRemapCount"], 1)
+            self.assertEqual(res_gl["totalBindingCount"], 2)
+
+            # 4. NVSH v1 Legacy Auto multi-backend bundle (SPIR-V + GLSL ES 3.00 + DXIL)
+            auto_blob = _build_nvsh_v1_fixture(BACKEND_AUTO, [
+                {
+                    "shaderId": "Multi.VS", "variantKey": "k_shared", "entryPoint": "vsMain",
+                    "stageBit": STAGE_VERTEX, "targetBackend": BACKEND_VULKAN,
+                    "payloadFormat": PAYLOAD_FMT_SPIRV13, "payload": _make_spirv13_payload(),
+                },
+                {
+                    "shaderId": "Multi.PS", "variantKey": "k_shared", "entryPoint": "main",
+                    "stageBit": STAGE_FRAGMENT, "targetBackend": BACKEND_WEBGL2,
+                    "payloadFormat": PAYLOAD_FMT_GLSL_ES300, "payload": _make_glsl_es300_payload(STAGE_FRAGMENT),
+                },
+                {
+                    "shaderId": "Multi.CS", "variantKey": "k_cs", "entryPoint": "csMain",
+                    "stageBit": STAGE_COMPUTE, "targetBackend": BACKEND_D3D12,
+                    "payloadFormat": PAYLOAD_FMT_DXIL, "payload": _make_dxil_payload(STAGE_COMPUTE),
+                },
+            ])
+            res_auto = inspect_shader_package_bytes(auto_blob)
+            self.assertTrue(res_auto["ok"])
+            self.assertEqual(res_auto["bundleBackend"], "Auto")
+            self.assertEqual(res_auto["stageMask"], ["VS", "PS", "CS"])
+            self.assertEqual(res_auto["payloadFormats"], ["Spirv13", "GlslEs300", "Dxil"])
+            self.assertEqual(res_auto["entryPoints"], ["vsMain", "main", "csMain"])
+
+    def test_nvsh_v2_metal_mtlb_inspection_json_and_text(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-nvsh-v2-") as tmp:
+            metal_blob = _build_nvsh_v2_metal_fixture(include_compute=True)
+            metal_path = Path(tmp) / "ios_metal.nvsh"
+            metal_path.write_bytes(metal_blob)
+
+            rc, out, err = _run_cli(["shader-inspect", str(metal_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            res = json.loads(out)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["integrityStatus"], "ok")
+            self.assertEqual(res["cppIntegrityStatus"], "Valid")
+            self.assertEqual(res["formatVersion"], 2)
+            self.assertEqual(res["bundleBackend"], "Metal")
+            self.assertEqual(res["totalBytes"], len(metal_blob))
+            self.assertEqual(res["fileSha256"], hashlib.sha256(metal_blob).hexdigest())
+            self.assertEqual(res["stageMask"], ["VS", "PS", "CS"])
+            self.assertEqual(res["stageMaskBits"], 7)
+            self.assertEqual(res["payloadFormats"], ["MetalLibrary"])
+            self.assertEqual(res["entryPoints"], ["vsMain", "fsMain", "csMain"])
+            self.assertEqual(res["variantCount"], 3)
+            self.assertEqual(res["compiledVariantCount"], 3)
+            self.assertEqual(res["metalLibraryCount"], 1)
+            self.assertEqual(res["metalMinIosVersion"], "15.0.0")
+            self.assertEqual(res["metalMslVersion"], "2.4.0")
+            self.assertEqual(res["uniformBlockCount"], 2)  # VS buffer + CS buffer
+            self.assertEqual(res["samplerBindingCount"], 2)  # PS texture + PS sampler
+            self.assertEqual(res["metalBindingCount"], 4)
+            self.assertEqual(res["totalBindingCount"], 4)
+
+            rc_txt, out_txt, err_txt = _run_cli(["shader-inspect", str(metal_path)])
+            self.assertEqual(rc_txt, 0, err_txt)
+            self.assertIn("OK (NVSH v2)", out_txt)
+            self.assertIn("Backend: Metal", out_txt)
+            self.assertIn("Metal: libraries=1, minIOS=15.0.0, MSL=2.4.0", out_txt)
+            self.assertIn("Payload Formats: MetalLibrary", out_txt)
+
+    def test_shader_inspect_on_real_web_export_nvsh(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-nvsh-web-") as tmp:
+            root = Path(tmp)
+            proj_dir = root / "web_game"
+            dist_dir = root / "web_dist"
+            scaffold_project(proj_dir, game_id="shader_web_demo", template="minimal")
+
+            exp_rc, _exp_out, exp_err = _run_cli([
+                "export",
+                "--project", str(proj_dir),
+                "--target", "web",
+                "--profile", "release-2d-web-source",
+                "--out", str(dist_dir),
+            ])
+            self.assertEqual(exp_rc, 0, exp_err)
+
+            nvsh_files = sorted(dist_dir.rglob("*.nvsh"))
+            self.assertGreaterEqual(len(nvsh_files), 1, "Expected at least one .nvsh bundle in Web export")
+            nvsh_path = nvsh_files[0]
+
+            rc, out, err = _run_cli(["shader-inspect", str(nvsh_path), "--json"])
+            self.assertEqual(rc, 0, err)
+            res = json.loads(out)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["integrityStatus"], "ok")
+            self.assertEqual(res["formatVersion"], 1)
+            self.assertEqual(res["bundleBackend"], "WebGL2")
+            self.assertEqual(res["stageMask"], ["VS", "PS"])
+            self.assertEqual(res["payloadFormats"], ["GlslEs300"])
+            self.assertEqual(res["variantCount"], 4)
+            self.assertEqual(res["compiledVariantCount"], 4)
+            self.assertEqual(res["uncompiledVariantCount"], 0)
+            self.assertEqual(res["fileSha256"], hashlib.sha256(nvsh_path.read_bytes()).hexdigest())
+            self.assertGreater(res["uniformBlockCount"], 0)
+            self.assertGreater(res["samplerBindingCount"], 0)
+            self.assertEqual(res["entryPoints"], ["main"])
+
+            # Verify human-readable CLI output on the real exported .nvsh
+            rc_txt, out_txt, err_txt = _run_cli(["shader-inspect", str(nvsh_path)])
+            self.assertEqual(rc_txt, 0, err_txt)
+            self.assertIn("OK (NVSH v1)", out_txt)
+            self.assertIn("Backend: WebGL2", out_txt)
+            self.assertIn("GlslEs300", out_txt)
+
+    def test_fail_closed_rejection_for_corrupt_and_truncated_packages(self) -> None:
+        valid_v1 = _build_nvsh_v1_fixture(BACKEND_VULKAN, [{
+            "shaderId": "S.VS", "variantKey": "vk_vs", "entryPoint": "vsMain",
+            "stageBit": STAGE_VERTEX, "targetBackend": BACKEND_VULKAN,
+            "payloadFormat": PAYLOAD_FMT_SPIRV13, "payload": _make_spirv13_payload(),
+            "uniformBlockCount": 2, "samplerSlotCount": 1,
+        }])
+        valid_v2 = _build_nvsh_v2_metal_fixture(include_compute=False)
+
+        # Build bad cases covering every required fail-closed integrityStatus.
+        bad_magic = b"NOPE" + valid_v1[4:]
+
+        unsupported_ver = bytearray(valid_v1)
+        struct.pack_into("<H", unsupported_ver, 4, 99)
+
+        truncated_empty = b""
+        truncated_hdr = valid_v1[:16]
+        truncated_body = valid_v1[:-8]
+
+        # Corrupted bundle checksum (bit flip in payload without resealing)
+        bad_checksum = bytearray(valid_v1)
+        bad_checksum[-1] ^= 0xFF
+
+        # Resealed bounds overflow in entryTableOffset (points past EOF)
+        bounds_table = bytearray(valid_v1)
+        struct.pack_into("<I", bounds_table, 24, len(valid_v1) + 64)
+        bounds_table_bytes = _reseal_nvsh(bounds_table)
+
+        # Resealed bounds overflow in entry payload size (past EOF)
+        bounds_payload = bytearray(valid_v1)
+        struct.pack_into("<I", bounds_payload, 88 + 48, 999999)
+        bounds_payload_bytes = _reseal_nvsh(bounds_payload)
+
+        # Resealed corrupt NVSH v2 table (corrupt MTLB magic & rehash library + bundle)
+        corrupt_v2 = bytearray(valid_v2)
+        payload_off_v2 = struct.unpack_from("<I", corrupt_v2, 52)[0]
+        lib_off_v2 = struct.unpack_from("<I", corrupt_v2, 32)[0]
+        corrupt_v2[payload_off_v2] ^= 0x55
+        corrupt_v2[lib_off_v2 : lib_off_v2 + 32] = hashlib.sha256(corrupt_v2[payload_off_v2:]).digest()
+        corrupt_v2_bytes = _reseal_nvsh(corrupt_v2)
+
+        # Resealed NVSH v2 trailing byte overflow (size matches header but exceeds library cursor)
+        trailing_v2 = bytearray(valid_v2) + b"\x00\x00\x00\x00"
+        struct.pack_into("<I", trailing_v2, 16, len(trailing_v2))
+        trailing_v2_bytes = _reseal_nvsh(trailing_v2)
+
+        cases = [
+            ("empty.nvsh", truncated_empty, "truncated", "EmptyInput"),
+            ("short_hdr.nvsh", truncated_hdr, "truncated", "TruncatedHeader"),
+            ("trunc_body.nvsh", truncated_body, "truncated", "SizeMismatch"),
+            ("bad_magic.nvsh", bad_magic, "bad_magic", "InvalidMagic"),
+            ("bad_ver.nvsh", bytes(unsupported_ver), "unsupported_version", "UnsupportedVersion"),
+            ("bad_sha.nvsh", bytes(bad_checksum), "corrupt_table", "ChecksumMismatch"),
+            ("bounds_tbl.nvsh", bounds_table_bytes, "bounds_overflow", "TableOutOfBounds"),
+            ("bounds_pay.nvsh", bounds_payload_bytes, "bounds_overflow", "InvalidPayloadRange"),
+            ("corrupt_v2.nvsh", corrupt_v2_bytes, "corrupt_table", "InvalidMetalLibrary"),
+            ("trailing_v2.nvsh", trailing_v2_bytes, "bounds_overflow", "SizeMismatch"),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="nova-dx-nvsh-bad-") as tmp:
+            root = Path(tmp)
+            for fname, blob, expected_status, expected_cpp in cases:
+                with self.subTest(case=fname):
+                    fpath = root / fname
+                    fpath.write_bytes(blob)
+
+                    # JSON CLI mode: non-zero rc, structured fail-closed JSON with cleared untrusted aggregates
+                    rc_json, out_json, err_json = _run_cli(["shader-inspect", str(fpath), "--json"])
+                    self.assertEqual(rc_json, 1, f"{fname} should fail closed: {out_json}\n{err_json}")
+                    res = json.loads(out_json)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["integrityStatus"], expected_status)
+                    self.assertEqual(res["cppIntegrityStatus"], expected_cpp)
+                    self.assertEqual(res["fileSha256"], hashlib.sha256(blob).hexdigest())
+                    self.assertEqual(res["bundleSha256"], "")
+                    self.assertEqual(res["stageMask"], [])
+                    self.assertEqual(res["payloadFormats"], [])
+                    self.assertEqual(res["entryPoints"], [])
+                    self.assertEqual(res["totalBindingCount"], 0)
+                    self.assertEqual(res["uniformBlockCount"], 0)
+                    self.assertEqual(res["variantCount"], 0)
+
+                    # Human-readable CLI mode: non-zero rc and clear FAIL banner
+                    rc_txt, out_txt, _err_txt = _run_cli(["shader-inspect", str(fpath)])
+                    self.assertEqual(rc_txt, 1)
+                    self.assertIn(f"FAIL ({expected_status})", out_txt)
+                    self.assertIn(expected_cpp, out_txt)
+
+            # Missing file & directory paths fail cleanly with rc=2 and stderr JSON error
+            rc_miss, _out_miss, err_miss = _run_cli(["shader-inspect", str(root / "does_not_exist.nvsh"), "--json"])
+            self.assertEqual(rc_miss, 2)
+            self.assertEqual(json.loads(err_miss)["code"], "missing_shader_package")
+
+            rc_dir, _out_dir, err_dir = _run_cli(["shader-inspect", str(root), "--json"])
+            self.assertEqual(rc_dir, 2)
+            self.assertEqual(json.loads(err_dir)["code"], "not_a_file")
+
+            with self.assertRaises(ShaderInspectError) as ctx:
+                inspect_shader_package_file(root / "nope.nvsh")
+            self.assertEqual(ctx.exception.code, "missing_shader_package")
+
+            # Direct formatting check
+            formatted = format_shader_inspect_report(inspect_shader_package_bytes(bad_magic))
+            self.assertIn("FAIL (bad_magic)", formatted)
 
 
 if __name__ == "__main__":
