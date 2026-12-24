@@ -400,6 +400,9 @@ static_assert(kCommandProtocolDigest64 != 0u);
             kCommandOpTable[i].family == CommandFamily::Invalid) {
             return false;
         }
+        if (kCommandOpTable[i].requiresAssetGuid != 0u && kCommandOpTable[i].minParamBytes < 8u) {
+            return false;
+        }
         if (i > 0u && static_cast<uint16_t>(kCommandOpTable[i].opCode) <=
                           static_cast<uint16_t>(kCommandOpTable[i - 1u].opCode)) {
             return false;
@@ -489,6 +492,23 @@ struct CommandBatchHeader {
 };
 
 static_assert(sizeof(CommandBatchHeader) == kCommandBatchHeaderBytes);
+static_assert(alignof(CommandBatchHeader) == 8u);
+static_assert(offsetof(CommandBatchHeader, magic) == 0u);
+static_assert(offsetof(CommandBatchHeader, major) == 4u);
+static_assert(offsetof(CommandBatchHeader, minor) == 6u);
+static_assert(offsetof(CommandBatchHeader, protocolDigest) == 8u);
+static_assert(offsetof(CommandBatchHeader, totalBytes) == 16u);
+static_assert(offsetof(CommandBatchHeader, recordCount) == 20u);
+static_assert(offsetof(CommandBatchHeader, domain) == 24u);
+static_assert(offsetof(CommandBatchHeader, flags) == 25u);
+static_assert(offsetof(CommandBatchHeader, reserved0) == 26u);
+static_assert(offsetof(CommandBatchHeader, programVersion) == 28u);
+static_assert(offsetof(CommandBatchHeader, session) == 32u);
+static_assert(offsetof(CommandBatchHeader, world) == 40u);
+static_assert(offsetof(CommandBatchHeader, stepOrRoundSeq) == 48u);
+static_assert(offsetof(CommandBatchHeader, batchSeq) == 56u);
+static_assert(offsetof(CommandBatchHeader, sourceEventKey) == 64u);
+static_assert(offsetof(CommandBatchHeader, reserved1) == 72u);
 static_assert(std::is_trivially_copyable_v<CommandBatchHeader>);
 static_assert(std::is_standard_layout_v<CommandBatchHeader>);
 
@@ -508,6 +528,19 @@ struct CommandRecordHeader {
 };
 
 static_assert(sizeof(CommandRecordHeader) == kCommandRecordHeaderBytes);
+static_assert(alignof(CommandRecordHeader) == 8u);
+static_assert(offsetof(CommandRecordHeader, recordBytes) == 0u);
+static_assert(offsetof(CommandRecordHeader, family) == 4u);
+static_assert(offsetof(CommandRecordHeader, opCode) == 6u);
+static_assert(offsetof(CommandRecordHeader, targetTag) == 8u);
+static_assert(offsetof(CommandRecordHeader, flags) == 9u);
+static_assert(offsetof(CommandRecordHeader, paramLayoutId) == 10u);
+static_assert(offsetof(CommandRecordHeader, batchOrdinal) == 12u);
+static_assert(offsetof(CommandRecordHeader, requestId) == 16u);
+static_assert(offsetof(CommandRecordHeader, targetLocalOrdinal) == 24u);
+static_assert(offsetof(CommandRecordHeader, paramOffset) == 28u);
+static_assert(offsetof(CommandRecordHeader, paramBytes) == 32u);
+static_assert(offsetof(CommandRecordHeader, reserved) == 36u);
 static_assert(std::is_trivially_copyable_v<CommandRecordHeader>);
 static_assert(std::is_standard_layout_v<CommandRecordHeader>);
 
@@ -522,6 +555,14 @@ struct ParamSliceHeader {
 };
 
 static_assert(sizeof(ParamSliceHeader) == kParamSliceHeaderBytes);
+static_assert(alignof(ParamSliceHeader) == 4u);
+static_assert(offsetof(ParamSliceHeader, scalarType) == 0u);
+static_assert(offsetof(ParamSliceHeader, flags) == 1u);
+static_assert(offsetof(ParamSliceHeader, elementWidth) == 2u);
+static_assert(offsetof(ParamSliceHeader, elementCount) == 4u);
+static_assert(offsetof(ParamSliceHeader, strideBytes) == 8u);
+static_assert(offsetof(ParamSliceHeader, byteOffset) == 12u);
+static_assert(offsetof(ParamSliceHeader, byteLength) == 16u);
 static_assert(std::is_trivially_copyable_v<ParamSliceHeader>);
 static_assert(std::is_standard_layout_v<ParamSliceHeader>);
 
@@ -644,7 +685,10 @@ inline void EncodeParamSliceHeader(const ParamSliceHeader& s, uint8_t out[kParam
                                   slice.byteOffset);
         return false;
     }
-    if (slice.elementCount > 0u && paramData == nullptr) {
+    if (slice.elementCount == 0u) {
+        return true;
+    }
+    if (paramData == nullptr) {
         outErr = FirstError::Make(ContractError::InvalidArgument, ErrorStage::WireDecode);
         return false;
     }
@@ -825,7 +869,7 @@ struct BatchQuotaCounters {
                                   h.recordCount, kMaxTotalOpsPerBatch);
         return false;
     }
-    if (h.session != expectedCtx.session || h.world != expectedCtx.world) {
+    if (!expectedCtx.IsValid() || h.session != expectedCtx.session || h.world != expectedCtx.world) {
         outErr = FirstError::Make(ContractError::CrossContext, ErrorStage::FixedStepPreflight, 0u, UINT32_MAX, 32u);
         return false;
     }
@@ -854,7 +898,7 @@ struct BatchQuotaCounters {
             return false;
         }
         const CommandRecordHeader rec = DecodeCommandRecordHeader(data + cursor);
-        if (rec.reserved != 0u || rec.batchOrdinal != i || rec.requestId == 0u ||
+        if (rec.flags != 0u || rec.reserved != 0u || rec.batchOrdinal != i || rec.requestId == 0u ||
             rec.recordBytes < kCommandRecordHeaderBytes ||
             CheckByteRange(size, cursor, rec.recordBytes) != RangeCheckStatus::Ok) {
             outErr = FirstError::Make(ContractError::InvalidEncoding, ErrorStage::WireDecode, opIndex1, i,
@@ -949,8 +993,9 @@ public:
         m_header.reserved0 = 0u;
         m_header.reserved1 = 0u;
         if (m_buf == nullptr || m_cap < kCommandBatchHeaderBytes) {
+            const uint32_t cap32 = m_cap > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(m_cap);
             m_latch.TryLatch(FirstError::Make(ContractError::BufferTooSmall, ErrorStage::BatchEncode, 0u, UINT32_MAX,
-                                              0u, 0u, 0u, kCommandBatchHeaderBytes, static_cast<uint32_t>(m_cap)));
+                                              0u, 0u, 0u, kCommandBatchHeaderBytes, cap32));
         } else {
             m_cursor = kCommandBatchHeaderBytes;
             m_counters.payloadBytes = kCommandBatchHeaderBytes;

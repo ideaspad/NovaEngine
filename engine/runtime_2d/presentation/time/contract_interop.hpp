@@ -25,26 +25,56 @@ static_assert(kDefaultCorrectionWindowTicks == contract::kDefaultCorrectionWindo
 static_assert(static_cast<uint16_t>(ErrorCode::Ok) == static_cast<uint16_t>(contract::ContractError::Ok));
 static_assert(static_cast<uint16_t>(ErrorCode::InvalidArgument) ==
               static_cast<uint16_t>(contract::ContractError::InvalidArgument));
+static_assert(static_cast<uint16_t>(ErrorCode::NotFound) ==
+              static_cast<uint16_t>(contract::ContractError::NotFound));
+static_assert(static_cast<uint16_t>(ErrorCode::AlreadyExists) ==
+              static_cast<uint16_t>(contract::ContractError::AlreadyExists));
 static_assert(static_cast<uint16_t>(ErrorCode::OutOfCapacity) ==
               static_cast<uint16_t>(contract::ContractError::OutOfCapacity));
+static_assert(static_cast<uint16_t>(ErrorCode::CyclicDependency) ==
+              static_cast<uint16_t>(contract::ContractError::CyclicDependency));
+static_assert(static_cast<uint16_t>(ErrorCode::MissingDependency) ==
+              static_cast<uint16_t>(contract::ContractError::MissingDependency));
 static_assert(static_cast<uint16_t>(ErrorCode::InvalidHandle) ==
               static_cast<uint16_t>(contract::ContractError::InvalidHandle));
 static_assert(static_cast<uint16_t>(ErrorCode::InvalidState) ==
               static_cast<uint16_t>(contract::ContractError::InvalidState));
 static_assert(static_cast<uint16_t>(ErrorCode::VersionMismatch) ==
               static_cast<uint16_t>(contract::ContractError::VersionMismatch));
+static_assert(static_cast<uint16_t>(ErrorCode::CompileFailed) ==
+              static_cast<uint16_t>(contract::ContractError::CompileFailed));
+static_assert(static_cast<uint16_t>(ErrorCode::IOError) ==
+              static_cast<uint16_t>(contract::ContractError::IOError));
+static_assert(static_cast<uint16_t>(ErrorCode::UnsupportedPlatform) ==
+              static_cast<uint16_t>(contract::ContractError::UnsupportedPlatform));
 static_assert(static_cast<uint16_t>(ErrorCode::DeviceLost) ==
               static_cast<uint16_t>(contract::ContractError::DeviceLost));
+static_assert(static_cast<uint16_t>(ErrorCode::SurfaceLost) ==
+              static_cast<uint16_t>(contract::ContractError::SurfaceLost));
+static_assert(static_cast<uint16_t>(ErrorCode::InternalError) ==
+              static_cast<uint16_t>(contract::ContractError::InternalError));
 static_assert(static_cast<uint16_t>(ErrorCode::Canceled) ==
               static_cast<uint16_t>(contract::ContractError::Canceled));
 static_assert(static_cast<uint16_t>(ErrorCode::QuotaExceeded) ==
               static_cast<uint16_t>(contract::ContractError::QuotaExceeded));
+static_assert(static_cast<uint16_t>(ErrorCode::IncompatibleContent) ==
+              static_cast<uint16_t>(contract::ContractError::IncompatibleContent));
+static_assert(static_cast<uint16_t>(ErrorCode::OutOfMemory) ==
+              static_cast<uint16_t>(contract::ContractError::OutOfMemory));
+static_assert(static_cast<uint16_t>(ErrorCode::SizeOverflow) ==
+              static_cast<uint16_t>(contract::ContractError::SizeOverflow));
+static_assert(static_cast<uint16_t>(ErrorCode::InvalidAlignment) ==
+              static_cast<uint16_t>(contract::ContractError::InvalidAlignment));
 static_assert(static_cast<uint16_t>(ErrorCode::CrossContext) ==
               static_cast<uint16_t>(contract::ContractError::CrossContext));
 static_assert(static_cast<uint16_t>(ErrorCode::DuplicateKey) ==
               static_cast<uint16_t>(contract::ContractError::DuplicateKey));
+static_assert(static_cast<uint16_t>(ErrorCode::InvalidEncoding) ==
+              static_cast<uint16_t>(contract::ContractError::InvalidEncoding));
 static_assert(static_cast<uint16_t>(ErrorCode::Overflow) ==
               static_cast<uint16_t>(contract::ContractError::Overflow));
+static_assert(static_cast<uint16_t>(ErrorCode::SingularMatrix) ==
+              static_cast<uint16_t>(contract::ContractError::SingularMatrix));
 static_assert(static_cast<uint16_t>(ErrorCode::StaleLease) ==
               static_cast<uint16_t>(contract::ContractError::StaleLease));
 static_assert(static_cast<uint16_t>(ErrorCode::BufferTooSmall) ==
@@ -126,6 +156,9 @@ static_assert(static_cast<uint16_t>(ErrorCode::BufferTooSmall) ==
 }
 
 [[nodiscard]] constexpr contract::FactKey ToContractFactKey(const FactKey& key) noexcept {
+    if (key.phase > UINT16_MAX) {
+        return contract::FactKey{};
+    }
     contract::FactKey out{};
     out.session = key.session;
     out.world = contract::WorldKey{key.worldKey};
@@ -133,13 +166,16 @@ static_assert(static_cast<uint16_t>(ErrorCode::BufferTooSmall) ==
     out.sourceKey = key.sourceKey;
     out.producerOrder = key.producerOrder;
     out.ordinal = key.ordinal;
-    out.phase = static_cast<uint16_t>(key.phase & 0xFFFFu);
+    out.phase = static_cast<uint16_t>(key.phase);
     out.channel = key.channel;
     out.subIndex = static_cast<uint32_t>(key.subIndex);
     return out;
 }
 
 [[nodiscard]] constexpr FactKey FromContractFactKey(const contract::FactKey& key) noexcept {
+    if (key.subIndex > UINT16_MAX) {
+        return FactKey{};
+    }
     FactKey out{};
     out.session = key.session;
     out.worldKey = key.world.raw;
@@ -149,7 +185,7 @@ static_assert(static_cast<uint16_t>(ErrorCode::BufferTooSmall) ==
     out.sourceKey = key.sourceKey;
     out.ordinal = key.ordinal;
     out.channel = key.channel;
-    out.subIndex = static_cast<uint16_t>(key.subIndex & 0xFFFFu);
+    out.subIndex = static_cast<uint16_t>(key.subIndex);
     return out;
 }
 
@@ -180,12 +216,15 @@ static_assert(static_cast<uint16_t>(ErrorCode::BufferTooSmall) ==
 
 [[nodiscard]] constexpr contract::PresentationHandle ToContractPresentationHandle(const PlaybackRootId& id,
                                                                                   contract::ObjectKind kind) noexcept {
+    if (id.playGeneration > UINT32_MAX) {
+        return contract::PresentationHandle{};
+    }
     contract::PresentationHandle out{};
     out.session = id.session;
     out.world = contract::WorldKey{id.worldKey};
     out.slot = id.slot;
     out.generation = id.slotGeneration;
-    out.playGeneration = static_cast<uint32_t>(id.playGeneration & 0xFFFFFFFFu);
+    out.playGeneration = static_cast<uint32_t>(id.playGeneration);
     out.kind = kind;
     out.reserved = 0u;
     return out;
@@ -202,12 +241,15 @@ static_assert(static_cast<uint16_t>(ErrorCode::BufferTooSmall) ==
 }
 
 [[nodiscard]] constexpr contract::DeviceAdvanceKey ToContractDeviceAdvanceKey(const DeviceAdvanceKey& key) noexcept {
+    if (key.group.playGeneration > UINT32_MAX) {
+        return contract::DeviceAdvanceKey{};
+    }
     contract::DeviceAdvanceKey out{};
     out.deviceGeneration = key.deviceEpoch;
     out.world = contract::WorldKey{key.group.worldKey};
     out.instanceSlot = key.group.instanceSlot;
     out.instanceGeneration = key.group.instanceGeneration;
-    out.playGeneration = static_cast<uint32_t>(key.group.playGeneration & 0xFFFFFFFFu);
+    out.playGeneration = static_cast<uint32_t>(key.group.playGeneration);
     out.emitterGroup = key.group.emitterGroupId;
     out.firstStep = key.firstStep;
     out.lastStep = key.lastStep;

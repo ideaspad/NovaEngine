@@ -123,6 +123,8 @@ static_assert(offsetof(FirstError, requiredCapacity) == 32u);
 static_assert(offsetof(FirstError, availableCapacity) == 36u);
 static_assert(std::is_trivially_copyable_v<FirstError>);
 static_assert(std::is_standard_layout_v<FirstError>);
+static_assert(FirstError{}.IsOk() && !FirstError{}.HasError());
+static_assert(FirstError{}.recordIndex == UINT32_MAX);
 
 // Enforces script-bridge.md §4: once the first error is latched, subsequent
 // errors (such as tail capacity overflow) MUST NOT overwrite it.
@@ -175,8 +177,17 @@ struct ExecutionContextIdentity {
 };
 
 static_assert(sizeof(ExecutionContextIdentity) == 48u);
+static_assert(alignof(ExecutionContextIdentity) == 8u);
+static_assert(offsetof(ExecutionContextIdentity, session) == 0u);
+static_assert(offsetof(ExecutionContextIdentity, world) == 8u);
+static_assert(offsetof(ExecutionContextIdentity, programVersion) == 16u);
+static_assert(offsetof(ExecutionContextIdentity, reserved) == 20u);
+static_assert(offsetof(ExecutionContextIdentity, catalogVersion) == 24u);
+static_assert(offsetof(ExecutionContextIdentity, leaseVersion) == 32u);
+static_assert(offsetof(ExecutionContextIdentity, deviceGeneration) == 40u);
 static_assert(std::is_trivially_copyable_v<ExecutionContextIdentity>);
 static_assert(std::is_standard_layout_v<ExecutionContextIdentity>);
+static_assert(!ExecutionContextIdentity{}.IsValid());
 
 // Async request ticket (RFC-0016 §4, script-bridge.md §2, components.md §09).
 // requestId is monotonically allocated per domain and never wraps or reuses.
@@ -196,9 +207,19 @@ struct AsyncTicket {
 
     static constexpr uint8_t kFlagRequiresDeviceGen = 0x01u;
     static constexpr uint8_t kFlagCanceled = 0x02u;
+    static constexpr uint8_t kKnownFlagsMask = kFlagRequiresDeviceGen | kFlagCanceled;
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
         if (requestId == 0u || session == 0u || !world.IsValid() || programVersion == 0u || reserved != 0u) {
+            return false;
+        }
+        if (static_cast<uint8_t>(domain) > static_cast<uint8_t>(RequestDomain::ReadbackAsync)) {
+            return false;
+        }
+        if ((flags & static_cast<uint8_t>(~kKnownFlagsMask)) != 0u) {
+            return false;
+        }
+        if (targetSlot != UINT32_MAX && targetGeneration == 0u) {
             return false;
         }
         if ((flags & kFlagRequiresDeviceGen) != 0u && deviceGeneration == 0u) {
@@ -262,6 +283,8 @@ static_assert(offsetof(AsyncTicket, targetLeaseVersion) == 48u);
 static_assert(offsetof(AsyncTicket, deviceGeneration) == 56u);
 static_assert(std::is_trivially_copyable_v<AsyncTicket>);
 static_assert(std::is_standard_layout_v<AsyncTicket>);
+static_assert(!AsyncTicket{}.IsValid());
+static_assert(AsyncTicket{}.targetSlot == UINT32_MAX);
 
 // Monotonic per-domain request sequence allocator that never wraps or reuses.
 class MonotonicRequestAllocator {
@@ -321,6 +344,15 @@ struct CommandReceipt {
     }
 
     [[nodiscard]] constexpr bool IsConsistent() const noexcept {
+        if (reserved != 0u) {
+            return false;
+        }
+        if (static_cast<uint8_t>(status) > static_cast<uint8_t>(ReceiptStatus::Published)) {
+            return false;
+        }
+        if (static_cast<uint8_t>(domain) > static_cast<uint8_t>(RequestDomain::ReadbackAsync)) {
+            return false;
+        }
         if (status == ReceiptStatus::None) {
             return requestId == 0u && !resultHandle.IsValid();
         }
@@ -337,9 +369,13 @@ struct CommandReceipt {
         if (status == ReceiptStatus::Failed && errorCode == ContractError::Ok) {
             return false;
         }
-        if ((status == ReceiptStatus::Ready || status == ReceiptStatus::Published) &&
-            errorCode != ContractError::Ok) {
-            return false;
+        if (status == ReceiptStatus::Ready || status == ReceiptStatus::Published) {
+            if (errorCode != ContractError::Ok) {
+                return false;
+            }
+            if (resultHandle.IsValid() && !resultHandle.MatchesSessionAndWorld(session, world)) {
+                return false;
+            }
         }
         return true;
     }
@@ -364,5 +400,7 @@ static_assert(offsetof(CommandReceipt, leaseVersion) == 48u);
 static_assert(offsetof(CommandReceipt, resultHandle) == 56u);
 static_assert(std::is_trivially_copyable_v<CommandReceipt>);
 static_assert(std::is_standard_layout_v<CommandReceipt>);
+static_assert(CommandReceipt{}.IsConsistent() && !CommandReceipt{}.HasLiveResultHandle() &&
+              !CommandReceipt{}.IsTerminal());
 
 } // namespace nova::presentation::contract

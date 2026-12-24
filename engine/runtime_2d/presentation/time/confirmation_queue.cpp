@@ -21,6 +21,9 @@ namespace {
     h = HashU64(h, in.key.Digest());
     h = HashU64(h, in.assetGuid);
     auto mixF32 = [&h](float f) noexcept {
+        if (f == 0.0f) {
+            f = 0.0f; // Canonicalize -0.0f -> +0.0f for deterministic hashing
+        }
         uint32_t bits = 0u;
         memcpy(&bits, &f, sizeof(bits));
         h = HashU64(h, static_cast<uint64_t>(bits));
@@ -58,7 +61,9 @@ void ScriptStepStaging::Clear() noexcept {
 
 Result<void> ScriptStepStaging::Stage(const ScriptStagedVfxInput& input,
                                       QueueOverflowDetail* outOverflow) noexcept {
-    ++m_attemptedOps;
+    if (m_attemptedOps < UINT32_MAX) {
+        ++m_attemptedOps;
+    }
     const uint32_t opIndex = m_attemptedOps;
 
     auto recordFirstErr = [this, opIndex](Error err) noexcept -> Result<void> {
@@ -163,6 +168,9 @@ Result<void> FactConfirmationQueue::Initialize(const ConfirmationQueueConfig& co
 void FactConfirmationQueue::ResetForNewWorld(uint64_t newSession, uint64_t newWorldKey) noexcept {
     m_session = newSession;
     m_worldKey = newWorldKey;
+    if (newSession == 0u || newWorldKey == 0u) {
+        m_initialized = false;
+    }
     m_recordReadHead = 0u;
     m_confirmedRecords = 0u;
     m_stepReadHead = 0u;
@@ -314,7 +322,14 @@ Result<void> FactConfirmationQueue::StageFromScriptBuffer(const ScriptStepStagin
         rec.key = in.key;
         rec.opCode = 1u;
         rec.assetGuid = in.assetGuid;
-        rec.requestId = (attemptTick << 16u) | static_cast<uint64_t>(i + 1u);
+        if (attemptTick <= (UINT64_MAX >> 16u)) {
+            rec.requestId = (attemptTick << 16u) | static_cast<uint64_t>(i + 1u);
+        } else {
+            uint64_t reqHash = kFnvOffsetBasis64;
+            reqHash = HashU64(reqHash, attemptTick);
+            reqHash = HashU64(reqHash, static_cast<uint64_t>(i + 1u));
+            rec.requestId = reqHash != 0u ? reqHash : UINT64_C(1);
+        }
         rec.payloadDigest = HashStagedVfxInput(in);
         const Result<void> st = StageFact(rec, {}, outOverflow);
         if (st.IsErr()) {
@@ -401,7 +416,14 @@ bool FactConfirmationQueue::TryReadConfirmedPayload(const FactRecord& record, Sp
     if (record.payloadSize == 0u) {
         return true;
     }
-    if (m_payloadCapacity == 0u || record.payloadOffset >= m_payloadCapacity) {
+    if (m_payloadCapacity == 0u || record.payloadSize > m_confirmedPayloadBytes ||
+        record.payloadOffset >= m_payloadCapacity) {
+        return false;
+    }
+    const size_t relOffset = record.payloadOffset >= m_payloadReadHead
+                                 ? (record.payloadOffset - m_payloadReadHead)
+                                 : (m_payloadCapacity - m_payloadReadHead + record.payloadOffset);
+    if (relOffset > m_confirmedPayloadBytes || record.payloadSize > m_confirmedPayloadBytes - relOffset) {
         return false;
     }
     const size_t firstChunk = record.payloadSize < (m_payloadCapacity - record.payloadOffset)
@@ -521,6 +543,9 @@ Result<void> FactReconciler::Initialize(uint64_t session, uint64_t worldKey, uin
 void FactReconciler::ResetForNewWorld(uint64_t newSession, uint64_t newWorldKey) noexcept {
     m_session = newSession;
     m_worldKey = newWorldKey;
+    if (newSession == 0u || newWorldKey == 0u) {
+        m_initialized = false;
+    }
     m_acceptedTickHighWater = 0u;
     m_hasAcceptedAnyTick = false;
     m_deduplicatedCount = 0u;
@@ -573,13 +598,7 @@ Result<ReconcileAction> FactReconciler::AcceptNormalFact(const FactRecord& fact)
         return MakeTimeError(ErrorCode::CrossContext, "fact belongs to another session or world");
     }
 
-    const uint64_t expectedNextTick = m_hasAcceptedAnyTick ? (m_acceptedTickHighWater + 1u) : 1u;
-    // Detect tick gap — never guess missing ticks (particle-runtime.md §2).
-    if (fact.key.tick > expectedNextTick) {
-        return MakeTimeError(ErrorCode::InvalidState, "fact tick gap detected; missing prior step end");
-    }
-
-    // Check if inside or older than already accepted ticks.
+    // Check if inside or older than already accepted ticks BEFORE computing next tick (avoids UINT64_MAX wraparound).
     if (m_hasAcceptedAnyTick && fact.key.tick <= m_acceptedTickHighWater) {
         const uint64_t minWindowTick =
             m_acceptedTickHighWater >= m_windowTicks ? (m_acceptedTickHighWater - m_windowTicks + 1u) : 1u;
@@ -599,6 +618,12 @@ Result<ReconcileAction> FactReconciler::AcceptNormalFact(const FactRecord& fact)
         // Previously accepted step did not have this key -> requires explicit correction batch.
         return MakeTimeError(ErrorCode::InvalidState,
                              "new fact for already-accepted tick requires explicit correction batch");
+    }
+
+    const uint64_t expectedNextTick = m_hasAcceptedAnyTick ? (m_acceptedTickHighWater + 1u) : 1u;
+    // Detect tick gap — never guess missing ticks (particle-runtime.md §2).
+    if (fact.key.tick > expectedNextTick) {
+        return MakeTimeError(ErrorCode::InvalidState, "fact tick gap detected; missing prior step end");
     }
 
     // Current pending tick (tick == expectedNextTick): check duplicate within same tick.
@@ -630,11 +655,11 @@ Result<void> FactReconciler::AdvanceStepEnd(uint64_t tick) noexcept {
     if (tick == 0u) {
         return MakeTimeError(ErrorCode::InvalidArgument, "step end tick must be >= 1");
     }
-    const uint64_t expectedTick = m_hasAcceptedAnyTick ? (m_acceptedTickHighWater + 1u) : 1u;
-    if (tick <= m_acceptedTickHighWater && m_hasAcceptedAnyTick) {
-        // Redelivered step end inside accepted range: idempotent dedup.
+    if (m_hasAcceptedAnyTick && tick <= m_acceptedTickHighWater) {
+        // Redelivered step end inside accepted range: idempotent dedup (checked before +1 to avoid UINT64_MAX wrap).
         return Result<void>::Success();
     }
+    const uint64_t expectedTick = m_hasAcceptedAnyTick ? (m_acceptedTickHighWater + 1u) : 1u;
     if (tick != expectedTick) {
         return MakeTimeError(ErrorCode::InvalidState, "step end tick gap detected");
     }
@@ -724,7 +749,7 @@ Result<void> FactReconciler::ApplyCorrectionBatch(uint64_t startTick, uint64_t e
     if (requiredDiffs > outDiffs.Size()) {
         return MakeTimeError(ErrorCode::OutOfCapacity, "correction diff output buffer too small");
     }
-    if (m_entryCount - removedEntries + netNewEntries > m_maxEntries) {
+    if (!CheckQueueCapacity(m_maxEntries, m_entryCount - removedEntries, 0u, netNewEntries)) {
         return MakeTimeError(ErrorCode::OutOfCapacity, "correction batch exceeds window entry capacity");
     }
 

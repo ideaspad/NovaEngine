@@ -40,6 +40,9 @@ static_assert(sizeof(AssetGUID) == 8u);
 static_assert(alignof(AssetGUID) == 8u);
 static_assert(std::is_trivially_copyable_v<AssetGUID>);
 static_assert(std::is_standard_layout_v<AssetGUID>);
+static_assert(!AssetGUID{}.IsValid());
+static_assert(AssetGUID::FromHiLo(0x12345678u, 0x9ABCDEF0u).HighWord() == 0x12345678u);
+static_assert(AssetGUID::FromHiLo(0x12345678u, 0x9ABCDEF0u).LowWord() == 0x9ABCDEF0u);
 
 // Strictly parses 16 lowercase hexadecimal characters into a non-zero AssetGUID.
 // Rejects uppercase ('A'-'F'), wrong length, prefixes ("0x"), and all-zeros.
@@ -84,11 +87,13 @@ struct AssetKey {
 };
 
 static_assert(sizeof(AssetKey) == 16u);
+static_assert(alignof(AssetKey) == 8u);
 static_assert(offsetof(AssetKey, guid) == 0u);
 static_assert(offsetof(AssetKey, variant) == 8u);
 static_assert(offsetof(AssetKey, reserved) == 12u);
 static_assert(std::is_trivially_copyable_v<AssetKey>);
 static_assert(std::is_standard_layout_v<AssetKey>);
+static_assert(!AssetKey{}.IsValid());
 
 // ============================================================================
 // EntityUUID (128-bit Non-Zero Identity + PrefabTree Mix64 v1 Derivation)
@@ -108,10 +113,12 @@ struct EntityUUID {
 };
 
 static_assert(sizeof(EntityUUID) == 16u);
+static_assert(alignof(EntityUUID) == 8u);
 static_assert(offsetof(EntityUUID, high) == 0u);
 static_assert(offsetof(EntityUUID, low) == 8u);
 static_assert(std::is_trivially_copyable_v<EntityUUID>);
 static_assert(std::is_standard_layout_v<EntityUUID>);
+static_assert(!EntityUUID{}.IsValid());
 
 // Parses canonical lowercase 8-4-4-4-12 UUID text into a non-zero EntityUUID.
 [[nodiscard]] constexpr bool ParseEntityUuidText(const char* text, size_t len, EntityUUID& out) noexcept {
@@ -189,6 +196,9 @@ inline constexpr uint64_t kPrefabUuidSeedLow = UINT64_C(0x4e4f5641);  // "NOVA"
     }
     absorb(templateNodeUuid.high);
     absorb(templateNodeUuid.low);
+    if (h == 0u && l == 0u) {
+        l = 1u; // Never emit null sentinel UUID
+    }
     return EntityUUID{h, l};
 }
 
@@ -216,8 +226,16 @@ struct WorldKey {
 };
 
 static_assert(sizeof(WorldKey) == 8u);
+static_assert(alignof(WorldKey) == 8u);
 static_assert(std::is_trivially_copyable_v<WorldKey>);
 static_assert(std::is_standard_layout_v<WorldKey>);
+static_assert(!WorldKey{}.IsValid());
+static_assert(WorldKey::Pack(0u, 1u) == WorldKey{0u} && !WorldKey::Pack(0u, 1u).IsValid());
+static_assert(WorldKey::Pack(1u, 0u) == WorldKey{0u} && !WorldKey::Pack(1u, 0u).IsValid());
+static_assert(WorldKey::Pack(1u, kMaxWorldGeneration + 1u) == WorldKey{0u});
+static_assert(WorldKey::Pack(0xFFFFu, kMaxWorldGeneration).IsValid());
+static_assert(WorldKey::Pack(0xFFFFu, kMaxWorldGeneration).Slot() == 0xFFFFu);
+static_assert(WorldKey::Pack(0xFFFFu, kMaxWorldGeneration).Generation() == kMaxWorldGeneration);
 
 // Matches engine/scene/world/entity.hpp EntityHandle bit layout:
 // [63..56]: 8-bit non-zero type tag, [55..32]: 24-bit non-zero generation, [31..0]: 32-bit slot index.
@@ -248,8 +266,18 @@ struct EntityHandle {
 };
 
 static_assert(sizeof(EntityHandle) == 8u);
+static_assert(alignof(EntityHandle) == 8u);
 static_assert(std::is_trivially_copyable_v<EntityHandle>);
 static_assert(std::is_standard_layout_v<EntityHandle>);
+static_assert(!EntityHandle{}.IsValid());
+static_assert(EntityHandle::Pack(0u, 0u, 1u) == EntityHandle{0u});
+static_assert(EntityHandle::Pack(0u, 1u, 0u) == EntityHandle{0u});
+static_assert(EntityHandle::Pack(0u, EntityHandle::kMaxGeneration + 1u, 1u) == EntityHandle{0u});
+static_assert(EntityHandle::Pack(UINT32_MAX, EntityHandle::kMaxGeneration, 0xFFu).IsValid());
+static_assert(EntityHandle::Pack(UINT32_MAX, EntityHandle::kMaxGeneration, 0xFFu).Index() == UINT32_MAX);
+static_assert(EntityHandle::Pack(UINT32_MAX, EntityHandle::kMaxGeneration, 0xFFu).Generation() ==
+              EntityHandle::kMaxGeneration);
+static_assert(EntityHandle::Pack(UINT32_MAX, EntityHandle::kMaxGeneration, 0xFFu).TypeTag() == 0xFFu);
 
 struct EntityRef {
     WorldKey world{};
@@ -263,10 +291,12 @@ struct EntityRef {
 };
 
 static_assert(sizeof(EntityRef) == 16u);
+static_assert(alignof(EntityRef) == 8u);
 static_assert(offsetof(EntityRef, world) == 0u);
 static_assert(offsetof(EntityRef, local) == 8u);
 static_assert(std::is_trivially_copyable_v<EntityRef>);
 static_assert(std::is_standard_layout_v<EntityRef>);
+static_assert(!EntityRef{}.IsValid());
 
 // Component stable identifiers & generation-checked slot reference (components.md §04).
 using ComponentStableKey = uint64_t;
@@ -289,12 +319,15 @@ struct ComponentRef {
 };
 
 static_assert(sizeof(ComponentRef) == 32u);
+static_assert(alignof(ComponentRef) == 8u);
 static_assert(offsetof(ComponentRef, entity) == 0u);
 static_assert(offsetof(ComponentRef, typeGuid) == 16u);
 static_assert(offsetof(ComponentRef, slot) == 24u);
 static_assert(offsetof(ComponentRef, slotGeneration) == 28u);
 static_assert(std::is_trivially_copyable_v<ComponentRef>);
 static_assert(std::is_standard_layout_v<ComponentRef>);
+static_assert(!ComponentRef{}.IsValid());
+static_assert(ComponentRef{}.slot == UINT32_MAX);
 
 enum class ObjectKind : uint16_t {
     Invalid = 0u,
@@ -342,6 +375,7 @@ struct PresentationHandle {
 };
 
 static_assert(sizeof(PresentationHandle) == 32u);
+static_assert(alignof(PresentationHandle) == 8u);
 static_assert(offsetof(PresentationHandle, session) == 0u);
 static_assert(offsetof(PresentationHandle, world) == 8u);
 static_assert(offsetof(PresentationHandle, slot) == 16u);
@@ -351,6 +385,8 @@ static_assert(offsetof(PresentationHandle, kind) == 28u);
 static_assert(offsetof(PresentationHandle, reserved) == 30u);
 static_assert(std::is_trivially_copyable_v<PresentationHandle>);
 static_assert(std::is_standard_layout_v<PresentationHandle>);
+static_assert(!PresentationHandle{}.IsValid());
+static_assert(PresentationHandle{}.slot == UINT32_MAX);
 
 // Intra-batch temporary reference referring to an earlier creator command in the same batch.
 // Must never be stored across frames or resolved across batches.
@@ -363,8 +399,13 @@ struct LocalTempRef {
 };
 
 static_assert(sizeof(LocalTempRef) == 8u);
+static_assert(alignof(LocalTempRef) == 4u);
+static_assert(offsetof(LocalTempRef, batchOrdinal) == 0u);
+static_assert(offsetof(LocalTempRef, reserved) == 4u);
 static_assert(std::is_trivially_copyable_v<LocalTempRef>);
 static_assert(std::is_standard_layout_v<LocalTempRef>);
+static_assert(!LocalTempRef{}.IsValid());
+static_assert(LocalTempRef{}.batchOrdinal == UINT32_MAX);
 
 // ============================================================================
 // Four Time Domains, Integer Substep Quantization & Fact Identity Keys
@@ -454,20 +495,20 @@ struct SubstepPlanResult {
         out.overflow = true;
         return out;
     }
-    out.newRemainderNs = totalNs - consumedNs;
-    out.executedSteps = static_cast<uint32_t>(exec64);
-    out.pendingBacklogSteps = backlog64 > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(backlog64);
+    uint64_t nextFirst = 0u;
+    uint64_t nextLast = 0u;
     if (exec64 > 0u) {
-        uint64_t nextFirst = 0u;
-        uint64_t nextLast = 0u;
         if (!CheckedAddU64(lastCompletedStep, 1u, nextFirst) ||
             !CheckedAddU64(lastCompletedStep, exec64, nextLast)) {
             out.overflow = true;
             return out;
         }
-        out.firstStep = nextFirst;
-        out.lastStep = nextLast;
     }
+    out.newRemainderNs = totalNs - consumedNs;
+    out.executedSteps = static_cast<uint32_t>(exec64);
+    out.pendingBacklogSteps = backlog64 > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(backlog64);
+    out.firstStep = nextFirst;
+    out.lastStep = nextLast;
     return out;
 }
 
@@ -501,6 +542,7 @@ struct FactKey {
 };
 
 static_assert(sizeof(FactKey) == 48u);
+static_assert(alignof(FactKey) == 8u);
 static_assert(offsetof(FactKey, session) == 0u);
 static_assert(offsetof(FactKey, world) == 8u);
 static_assert(offsetof(FactKey, tick) == 16u);
@@ -512,6 +554,7 @@ static_assert(offsetof(FactKey, channel) == 42u);
 static_assert(offsetof(FactKey, subIndex) == 44u);
 static_assert(std::is_trivially_copyable_v<FactKey>);
 static_assert(std::is_standard_layout_v<FactKey>);
+static_assert(!FactKey{}.IsValid());
 
 // World observation snapshot for presentation update rounds (time-events.md §2).
 struct WorldObservation {
@@ -529,6 +572,18 @@ struct WorldObservation {
 };
 
 static_assert(sizeof(WorldObservation) == 80u);
+static_assert(alignof(WorldObservation) == 8u);
+static_assert(offsetof(WorldObservation, session) == 0u);
+static_assert(offsetof(WorldObservation, world) == 8u);
+static_assert(offsetof(WorldObservation, lastCommittedTick) == 16u);
+static_assert(offsetof(WorldObservation, kernelLifecycleGen) == 24u);
+static_assert(offsetof(WorldObservation, presentationUpdateSeq) == 32u);
+static_assert(offsetof(WorldObservation, monotonicWallDtNs) == 40u);
+static_assert(offsetof(WorldObservation, fixedDtNs) == 48u);
+static_assert(offsetof(WorldObservation, visualDtNs) == 56u);
+static_assert(offsetof(WorldObservation, uiUnscaledDtNs) == 64u);
+static_assert(offsetof(WorldObservation, flags) == 72u);
+static_assert(offsetof(WorldObservation, reserved) == 76u);
 static_assert(std::is_trivially_copyable_v<WorldObservation>);
 static_assert(std::is_standard_layout_v<WorldObservation>);
 
@@ -551,7 +606,18 @@ struct DeviceAdvanceKey {
 };
 
 static_assert(sizeof(DeviceAdvanceKey) == 48u);
+static_assert(alignof(DeviceAdvanceKey) == 8u);
+static_assert(offsetof(DeviceAdvanceKey, deviceGeneration) == 0u);
+static_assert(offsetof(DeviceAdvanceKey, world) == 8u);
+static_assert(offsetof(DeviceAdvanceKey, instanceSlot) == 16u);
+static_assert(offsetof(DeviceAdvanceKey, instanceGeneration) == 20u);
+static_assert(offsetof(DeviceAdvanceKey, playGeneration) == 24u);
+static_assert(offsetof(DeviceAdvanceKey, emitterGroup) == 28u);
+static_assert(offsetof(DeviceAdvanceKey, firstStep) == 32u);
+static_assert(offsetof(DeviceAdvanceKey, lastStep) == 40u);
 static_assert(std::is_trivially_copyable_v<DeviceAdvanceKey>);
 static_assert(std::is_standard_layout_v<DeviceAdvanceKey>);
+static_assert(!DeviceAdvanceKey{}.IsValid());
+static_assert(DeviceAdvanceKey{}.instanceSlot == UINT32_MAX);
 
 } // namespace nova::presentation::contract

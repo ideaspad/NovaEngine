@@ -33,7 +33,8 @@ Result<void> ControlCommandDoubleBuffer::EnqueueForNextTurn(const ControlCommand
     if (!m_initialized) {
         return MakeTimeError(ErrorCode::InvalidState, "ControlCommandDoubleBuffer not initialized");
     }
-    if (cmd.kind == ControlCommandKind::None || !cmd.target.IsValid()) {
+    if (cmd.kind == ControlCommandKind::None ||
+        static_cast<uint8_t>(cmd.kind) > static_cast<uint8_t>(ControlCommandKind::Release) || !cmd.target.IsValid()) {
         return MakeTimeError(ErrorCode::InvalidArgument, "invalid control command or target");
     }
     if (cmd.kind == ControlCommandKind::SetRate && cmd.rateFixed > kMaxPlaybackRateFixed) {
@@ -46,6 +47,7 @@ Result<void> ControlCommandDoubleBuffer::EnqueueForNextTurn(const ControlCommand
             outOverflow->queueId = QueueId::NextTurnControlCommands;
             outOverflow->requiredCount = 1u;
             outOverflow->availableCount = AvailableQueueCapacity(m_commandCapacity, next.count, 0u);
+            outOverflow->firstFailingKey = {};
             outOverflow->firstFailingOpIndex = static_cast<uint32_t>(next.count + 1u);
         }
         return MakeTimeError(ErrorCode::OutOfCapacity, "next-turn control command page full");
@@ -56,6 +58,7 @@ Result<void> ControlCommandDoubleBuffer::EnqueueForNextTurn(const ControlCommand
             outOverflow->queueId = QueueId::ControlPayload;
             outOverflow->requiredCount = payloadBytes;
             outOverflow->availableCount = AvailableQueueCapacity(m_payloadCapacity, next.payloadBytes, 0u);
+            outOverflow->firstFailingKey = {};
             outOverflow->firstFailingOpIndex = static_cast<uint32_t>(next.count + 1u);
         }
         return MakeTimeError(ErrorCode::OutOfCapacity, "next-turn control payload page full");
@@ -113,6 +116,9 @@ Span<const uint8_t> ControlCommandDoubleBuffer::ActiveTurnPayload(const ControlC
 // ============================================================================
 
 Result<void> PresentationTurnCoordinator::Initialize(const PresentationTurnConfig& config) noexcept {
+    if (m_inUpdate || m_inDispatch) {
+        return MakeTimeError(ErrorCode::InvalidState, "cannot re-initialize during active update or dispatch");
+    }
     if (config.notificationCapacity == 0u || config.notificationCapacity > kMaxNotifications) {
         return MakeTimeError(ErrorCode::InvalidArgument, "invalid notification capacity");
     }
@@ -131,6 +137,9 @@ Result<void> PresentationTurnCoordinator::Initialize(const PresentationTurnConfi
 }
 
 void PresentationTurnCoordinator::Reset() noexcept {
+    if (m_inDispatch) {
+        return;
+    }
     m_inUpdate = false;
     m_inDispatch = false;
     m_published = false;
@@ -397,19 +406,22 @@ Result<void> DeviceAdvanceLedger::RecordPreflightRejected(const DeviceAdvanceKey
     if (!key.IsValid()) {
         return MakeTimeError(ErrorCode::InvalidArgument, "invalid DeviceAdvanceKey");
     }
-    GroupState* gs = FindOrCreateGroup(key.group);
-    if (gs == nullptr) {
-        return MakeTimeError(ErrorCode::OutOfCapacity, "device group ledger full");
-    }
-    if (gs->isolated) {
-        return MakeTimeError(ErrorCode::DeviceLost, "group is isolated; rebuild required");
-    }
-    if (gs->activeDeviceEpoch == 0u) {
-        gs->activeDeviceEpoch = key.deviceEpoch;
+    // Preflight group state and capacity BEFORE creating any new group entry (zero side effects on failure).
+    const GroupState* existingGs = FindGroup(key.group);
+    if (existingGs != nullptr) {
+        if (existingGs->isolated) {
+            return MakeTimeError(ErrorCode::DeviceLost, "group is isolated; rebuild required");
+        }
+        if (existingGs->activeDeviceEpoch > 0u && key.deviceEpoch < existingGs->activeDeviceEpoch) {
+            return MakeTimeError(ErrorCode::VersionMismatch, "stale deviceEpoch");
+        }
     }
 
     Entry* existing = FindEntry(key);
     if (existing != nullptr) {
+        if (existing->status == DeviceAdvanceStatus::InvalidatedByLoss) {
+            return MakeTimeError(ErrorCode::DeviceLost, "advance key invalidated by device loss");
+        }
         if (existing->status == DeviceAdvanceStatus::Accepted) {
             return MakeTimeError(ErrorCode::InvalidState, "cannot mark already-accepted key as preflight rejected");
         }
@@ -422,6 +434,13 @@ Result<void> DeviceAdvanceLedger::RecordPreflightRejected(const DeviceAdvanceKey
     }
     if (m_entryCount >= kMaxEntries) {
         return MakeTimeError(ErrorCode::OutOfCapacity, "device advance ledger full");
+    }
+    GroupState* gs = FindOrCreateGroup(key.group);
+    if (gs == nullptr) {
+        return MakeTimeError(ErrorCode::OutOfCapacity, "device group ledger full");
+    }
+    if (gs->activeDeviceEpoch == 0u) {
+        gs->activeDeviceEpoch = key.deviceEpoch;
     }
     Entry& e = m_entries[m_entryCount++];
     e.key = key;
@@ -438,21 +457,22 @@ Result<void> DeviceAdvanceLedger::RecordAccepted(const DeviceAdvanceKey& key, ui
     if (!key.IsValid()) {
         return MakeTimeError(ErrorCode::InvalidArgument, "invalid DeviceAdvanceKey");
     }
-    GroupState* gs = FindOrCreateGroup(key.group);
-    if (gs == nullptr) {
-        return MakeTimeError(ErrorCode::OutOfCapacity, "device group ledger full");
-    }
-    if (gs->isolated) {
-        return MakeTimeError(ErrorCode::DeviceLost, "group is isolated; rebuild required");
-    }
-    if (gs->activeDeviceEpoch == 0u) {
-        gs->activeDeviceEpoch = key.deviceEpoch;
-    } else if (key.deviceEpoch < gs->activeDeviceEpoch) {
-        return MakeTimeError(ErrorCode::VersionMismatch, "stale deviceEpoch");
+    // Preflight group state and capacity BEFORE creating any new group entry (zero side effects on failure).
+    const GroupState* existingGs = FindGroup(key.group);
+    if (existingGs != nullptr) {
+        if (existingGs->isolated) {
+            return MakeTimeError(ErrorCode::DeviceLost, "group is isolated; rebuild required");
+        }
+        if (existingGs->activeDeviceEpoch > 0u && key.deviceEpoch < existingGs->activeDeviceEpoch) {
+            return MakeTimeError(ErrorCode::VersionMismatch, "stale deviceEpoch");
+        }
     }
 
     Entry* existing = FindEntry(key);
     if (existing != nullptr) {
+        if (existing->status == DeviceAdvanceStatus::InvalidatedByLoss) {
+            return MakeTimeError(ErrorCode::DeviceLost, "advance key invalidated by device loss");
+        }
         if (existing->inputDigest != inputDigest) {
             return MakeTimeError(ErrorCode::DuplicateKey, "DeviceAdvanceKey digest conflict");
         }
@@ -468,6 +488,13 @@ Result<void> DeviceAdvanceLedger::RecordAccepted(const DeviceAdvanceKey& key, ui
     }
     if (m_entryCount >= kMaxEntries) {
         return MakeTimeError(ErrorCode::OutOfCapacity, "device advance ledger full");
+    }
+    GroupState* gs = FindOrCreateGroup(key.group);
+    if (gs == nullptr) {
+        return MakeTimeError(ErrorCode::OutOfCapacity, "device group ledger full");
+    }
+    if (gs->activeDeviceEpoch == 0u) {
+        gs->activeDeviceEpoch = key.deviceEpoch;
     }
     Entry& e = m_entries[m_entryCount++];
     e.key = key;
@@ -513,12 +540,16 @@ Result<void> DeviceAdvanceLedger::RecordUnknownOrDeviceLost(const DeviceGroupKey
 
 Result<void> DeviceAdvanceLedger::TryRebuildGroup(const DeviceGroupKey& group, uint64_t newDeviceEpoch,
                                                   bool rebuildSucceeded) noexcept {
+    if (!group.IsValid() || newDeviceEpoch == 0u) {
+        return MakeTimeError(ErrorCode::InvalidArgument, "invalid group or newDeviceEpoch");
+    }
+    const GroupState* existingGs = FindGroup(group);
+    if (existingGs != nullptr && newDeviceEpoch <= existingGs->activeDeviceEpoch) {
+        return MakeTimeError(ErrorCode::VersionMismatch, "rebuild requires strictly newer deviceEpoch");
+    }
     GroupState* gs = FindOrCreateGroup(group);
     if (gs == nullptr) {
         return MakeTimeError(ErrorCode::OutOfCapacity, "device group ledger full");
-    }
-    if (newDeviceEpoch <= gs->activeDeviceEpoch) {
-        return MakeTimeError(ErrorCode::VersionMismatch, "rebuild requires strictly newer deviceEpoch");
     }
     if (!rebuildSucceeded) {
         // First rebuild failure keeps group isolated (time-events.md §5).
@@ -604,8 +635,8 @@ Result<void> DrainCompletionTracker::LatchDrainStep(const PlaybackRootId& id, ui
         r->drained = true;
         r->firstDrainStep = drainStep;
     } else {
-        // Keep earliest drain step; never clear completionDispatched.
-        if (drainStep < r->firstDrainStep) {
+        // Keep earliest drain step before completion dispatch; once dispatched, firstDrainStep is immutable.
+        if (!r->completionDispatched && drainStep < r->firstDrainStep) {
             r->firstDrainStep = drainStep;
         }
     }
@@ -613,7 +644,16 @@ Result<void> DrainCompletionTracker::LatchDrainStep(const PlaybackRootId& id, ui
 }
 
 void DrainCompletionTracker::CancelInstance(const PlaybackRootId& id) noexcept {
+    if (!id.IsValid()) {
+        return;
+    }
     Record* r = FindRecord(id);
+    if (r == nullptr) {
+        if (RegisterInstance(id).IsErr()) {
+            return;
+        }
+        r = FindRecord(id);
+    }
     if (r != nullptr) {
         r->canceled = true;
     }
@@ -621,6 +661,7 @@ void DrainCompletionTracker::CancelInstance(const PlaybackRootId& id) noexcept {
 
 bool DrainCompletionTracker::TryConsumeCompletion(const PlaybackRootId& id, uint32_t liveSlotGeneration,
                                                   uint64_t livePlayGeneration, uint64_t& outFirstDrainStep) noexcept {
+    outFirstDrainStep = 0u;
     Record* r = FindRecord(id);
     if (r == nullptr || !r->drained) {
         ++m_ignoredCount;

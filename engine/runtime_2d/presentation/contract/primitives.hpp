@@ -292,14 +292,16 @@ static_assert(std::is_standard_layout_v<Sha256Digest>);
     if (hex == nullptr || len != kSha256HexChars) {
         return false;
     }
+    Sha256Digest tmp{};
     for (size_t i = 0u; i < kSha256Bytes; ++i) {
         const int hi = HexNibbleLower(hex[i * 2u]);
         const int lo = HexNibbleLower(hex[i * 2u + 1u]);
         if (hi < 0 || lo < 0) {
             return false;
         }
-        out.bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+        tmp.bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
     }
+    out = tmp;
     return true;
 }
 
