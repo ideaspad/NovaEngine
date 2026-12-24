@@ -1,4 +1,5 @@
 #include "dascript_reload.hpp"
+#include "../dascript_runtime_lease.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -368,7 +369,8 @@ public:
     TrackedDaScriptFactory(AllocatorContext allocator, ReloadSession& session, Span<const DaScriptSource> sources,
                            ContextLedger& ledger, uint64_t* invokeCounter = nullptr,
                            uint64_t* destroyedCounter = nullptr, TrackingAllocator* oomTracker = nullptr,
-                           ProgramId oomAfterProgram = 0u, uint32_t oomAfterAllocs = 0u) noexcept
+                           ProgramId oomAfterProgram = 0u, uint32_t oomAfterAllocs = 0u,
+                           uint64_t maxLiveContexts = 0u, uint64_t* prepareCallCounter = nullptr) noexcept
         : m_allocator(allocator),
           m_session(session),
           m_inner(allocator, session, sources),
@@ -377,7 +379,9 @@ public:
           m_destroyedCounter(destroyedCounter),
           m_oomTracker(oomTracker),
           m_oomAfterProgram(oomAfterProgram),
-          m_oomAfterAllocs(oomAfterAllocs) {}
+          m_oomAfterAllocs(oomAfterAllocs),
+          m_maxLiveContexts(maxLiveContexts),
+          m_prepareCallCounter(prepareCallCounter) {}
 
     [[nodiscard]] Result<void> Register(ProgramId program, ReloadDiagnostic& diagnostic) noexcept {
         auto initial = Prepare(this, program, 1u, diagnostic);
@@ -388,12 +392,24 @@ public:
     }
 
     [[nodiscard]] ProgramFactory Factory() noexcept { return {this, Prepare}; }
+    [[nodiscard]] const nova::dascript::StructuredScriptDiagnostic& LastDiagnostic() const noexcept {
+        return m_inner.LastDiagnostic();
+    }
 
 private:
     static Result<Unique<IReloadProgram>> Prepare(void* context, ProgramId program, uint64_t version,
                                                   ReloadDiagnostic& diagnostic) noexcept {
         auto* self = static_cast<TrackedDaScriptFactory*>(context);
+        if (self->m_prepareCallCounter != nullptr) {
+            ++(*self->m_prepareCallCounter);
+        }
         ++self->m_ledger.prepareAttempts;
+        if (self->m_maxLiveContexts != 0u && self->m_ledger.live >= self->m_maxLiveContexts) {
+            ++self->m_ledger.prepareFailures;
+            SetDiagnostic(diagnostic, ErrorCode::OutOfCapacity, ReloadPhase::Prepare,
+                          "bounded active context ceiling reached", program);
+            return diagnostic.error;
+        }
         ProgramFactory innerFactory = self->m_inner.Factory();
         auto prepared = innerFactory.prepare(innerFactory.context, program, version, diagnostic);
         if (!prepared) {
@@ -424,7 +440,78 @@ private:
     TrackingAllocator* m_oomTracker = nullptr;
     ProgramId m_oomAfterProgram = 0u;
     uint32_t m_oomAfterAllocs = 0u;
+    uint64_t m_maxLiveContexts = 0u;
+    uint64_t* m_prepareCallCounter = nullptr;
 };
+
+struct SyntheticLeaseCounters {
+    uint32_t initCore = 0u;
+    uint32_t regModA = 0u;
+    uint32_t regModB = 0u;
+    uint32_t finalize = 0u;
+    uint32_t shutdown = 0u;
+};
+
+SyntheticLeaseCounters g_synLease{};
+
+void SyntheticInitCore() { ++g_synLease.initCore; }
+void SyntheticRegModA() { ++g_synLease.regModA; }
+void SyntheticRegModB() { ++g_synLease.regModB; }
+void SyntheticFinalize() { ++g_synLease.finalize; }
+void SyntheticShutdown() { ++g_synLease.shutdown; }
+
+#if NOVA_DASCRIPT_DEV_INSPECT
+struct R67DevHarness {
+    uint64_t clockNs = 1000u;
+    uint32_t eventCount = 0u;
+    uint32_t runtimeErrorEvents = 0u;
+    uint32_t reloadRejectedEvents = 0u;
+    nova::dascript::DevWatchEventKind events[64]{};
+
+    static uint64_t Clock(void* user) noexcept {
+        auto* self = static_cast<R67DevHarness*>(user);
+        self->clockNs += 125u;
+        return self->clockNs;
+    }
+
+    static void Watch(void* user, const nova::dascript::DevWatchEvent& ev) noexcept {
+        auto* self = static_cast<R67DevHarness*>(user);
+        if (self->eventCount < 64u) {
+            self->events[self->eventCount] = ev.kind;
+        }
+        ++self->eventCount;
+        if (ev.kind == nova::dascript::DevWatchEventKind::RuntimeError) {
+            ++self->runtimeErrorEvents;
+        } else if (ev.kind == nova::dascript::DevWatchEventKind::ReloadRejected) {
+            ++self->reloadRejectedEvents;
+        }
+    }
+};
+#endif
+
+bool ModulesEqual(Span<const ModuleId> actual, const ModuleId* expected, size_t count) noexcept {
+    if (actual.Size() != count) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (actual[i] != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ProgramsEqual(Span<const ProgramId> actual, const ProgramId* expected, size_t count) noexcept {
+    if (actual.Size() != count) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (actual[i] != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct ScriptFixture {
     char templateSource[4096]{};
@@ -487,6 +574,610 @@ bool HasBool(const ReloadSession& session, InstanceHandle handle, uint64_t field
 bool HasField(const ReloadSession& session, InstanceHandle handle, uint64_t fieldId) noexcept {
     const StateInstance* state = session.InstanceState(handle);
     return state != nullptr && state->Find(fieldId) != nullptr;
+}
+
+bool RunRound67Hardening(TrackingAllocator& tracker, const ScriptFixture& fV1, const ScriptFixture& fV2,
+                         uint64_t& outLastRealEpoch) noexcept {
+    using nova::dascript::DasRuntimeLease;
+    using nova::dascript::DasRuntimeLifecycle;
+    using nova::dascript::DiagnosticCategory;
+    using nova::dascript::FormatStructuredDiagnostic;
+    using nova::dascript::StructuredScriptDiagnostic;
+
+    ReloadDiagnostic diag{};
+    AllocatorContext allocator = tracker.Context();
+    outLastRealEpoch = 0u;
+
+    // 1. Round 7 runtime-lease lifecycle, epoch monotonicity, move ownership, module deduplication,
+    //    and stale-epoch release rejection while runtime is idle (ActiveLeaseCount == 0).
+    CHECK(!DasRuntimeLifecycle::IsInitialized() && DasRuntimeLifecycle::ActiveLeaseCount() == 0u &&
+          DasRuntimeLifecycle::CurrentEpoch() == 0u);
+    uint32_t epochChecks = 0u;
+    {
+        g_synLease = SyntheticLeaseCounters{};
+        DasRuntimeLease leaseA(&SyntheticInitCore, &SyntheticRegModA, &SyntheticFinalize, &SyntheticShutdown);
+        const uint64_t epoch1 = leaseA.Epoch();
+        CHECK(leaseA.IsActive() && epoch1 > 0u && DasRuntimeLifecycle::IsInitialized() &&
+              DasRuntimeLifecycle::ActiveLeaseCount() == 1u && DasRuntimeLifecycle::CurrentEpoch() == epoch1 &&
+              DasRuntimeLifecycle::IsEpochActive(epoch1) && !DasRuntimeLifecycle::IsEpochActive(0u) &&
+              !DasRuntimeLifecycle::IsEpochActive(epoch1 + 1u));
+        CHECK(g_synLease.initCore == 1u && g_synLease.regModA == 1u && g_synLease.finalize == 1u &&
+              g_synLease.shutdown == 0u);
+
+        // Re-acquiring on an already active lease is idempotent (no refcount bump or duplicate init).
+        leaseA.Acquire(&SyntheticInitCore, &SyntheticRegModA, &SyntheticFinalize, &SyntheticShutdown);
+        CHECK(DasRuntimeLifecycle::ActiveLeaseCount() == 1u && g_synLease.initCore == 1u &&
+              g_synLease.regModA == 1u && leaseA.Epoch() == epoch1);
+
+        // Second lease with same module callback deduplicates module registration within the epoch.
+        DasRuntimeLease leaseB(&SyntheticInitCore, &SyntheticRegModA, &SyntheticFinalize, &SyntheticShutdown);
+        CHECK(leaseB.IsActive() && leaseB.Epoch() == epoch1 && DasRuntimeLifecycle::ActiveLeaseCount() == 2u &&
+              g_synLease.initCore == 1u && g_synLease.regModA == 1u);
+
+        // Third lease with distinct module callback registers that module once on the same epoch.
+        DasRuntimeLease leaseC(&SyntheticInitCore, &SyntheticRegModB, &SyntheticFinalize, &SyntheticShutdown);
+        CHECK(leaseC.IsActive() && leaseC.Epoch() == epoch1 && DasRuntimeLifecycle::ActiveLeaseCount() == 3u &&
+              g_synLease.regModB == 1u);
+
+        // Move construction & move assignment transfer ownership cleanly without double-release.
+        DasRuntimeLease leaseD(static_cast<DasRuntimeLease&&>(leaseC));
+        CHECK(!leaseC.IsActive() && leaseC.Epoch() == 0u && leaseD.IsActive() && leaseD.Epoch() == epoch1 &&
+              DasRuntimeLifecycle::ActiveLeaseCount() == 3u);
+        DasRuntimeLease leaseE;
+        leaseE = static_cast<DasRuntimeLease&&>(leaseD);
+        CHECK(!leaseD.IsActive() && leaseD.Epoch() == 0u && leaseE.IsActive() && leaseE.Epoch() == epoch1 &&
+              DasRuntimeLifecycle::ActiveLeaseCount() == 3u);
+
+        // Stale/wrong-epoch releases are rejected without touching active refcount or triggering shutdown.
+        CHECK(!DasRuntimeLifecycle::ReleaseEpoch(epoch1 + 1u));
+        if (epoch1 > 1u) {
+            CHECK(!DasRuntimeLifecycle::ReleaseEpoch(epoch1 - 1u));
+        }
+        CHECK(DasRuntimeLifecycle::ActiveLeaseCount() == 3u && g_synLease.shutdown == 0u);
+
+        leaseE.Release();
+        CHECK(DasRuntimeLifecycle::ActiveLeaseCount() == 2u && g_synLease.shutdown == 0u);
+        leaseB.Release();
+        CHECK(DasRuntimeLifecycle::ActiveLeaseCount() == 1u && g_synLease.shutdown == 0u);
+        leaseA.Release();
+        CHECK(DasRuntimeLifecycle::ActiveLeaseCount() == 0u && !DasRuntimeLifecycle::IsInitialized() &&
+              DasRuntimeLifecycle::CurrentEpoch() == 0u && !DasRuntimeLifecycle::IsEpochActive(epoch1) &&
+              g_synLease.shutdown == 1u);
+
+        // Stale release after shutdown is rejected cleanly.
+        CHECK(!DasRuntimeLifecycle::ReleaseEpoch(epoch1) && !DasRuntimeLifecycle::ReleaseEpoch(0u) &&
+              g_synLease.shutdown == 1u);
+
+        // Re-acquiring after clean shutdown opens a strictly newer epoch and re-registers modules.
+        DasRuntimeLease leaseF(&SyntheticInitCore, &SyntheticRegModA, &SyntheticFinalize, &SyntheticShutdown);
+        const uint64_t epoch2 = leaseF.Epoch();
+        CHECK(leaseF.IsActive() && epoch2 > epoch1 && DasRuntimeLifecycle::ActiveLeaseCount() == 1u &&
+              g_synLease.initCore == 2u && g_synLease.regModA == 2u && g_synLease.finalize == 2u);
+        leaseF.Release();
+        CHECK(DasRuntimeLifecycle::ActiveLeaseCount() == 0u && !DasRuntimeLifecycle::IsInitialized() &&
+              g_synLease.shutdown == 2u);
+        epochChecks = 2u;
+    }
+
+    // 2. Round 6 corrupt dependency graph validation, diamond DAG topological determinism,
+    //    and zero-leak OOM sweeps on DependencyGraph.
+    uint32_t corruptGraphChecks = 0u;
+    {
+        // Self-cycle, 3-node cycle, unresolved imported symbol, and malformed AddModule inputs.
+        DependencyGraph gSelf(allocator);
+        const ModuleId selfImp[] = {10u};
+        CHECK(gSelf.AddModule(10u, kPlayer, "res://self.das", {selfImp, 1}, {}, {}, &diag));
+        CHECK(gSelf.Validate(&diag).Code() == ErrorCode::CyclicDependency && diag.phase == ReloadPhase::Graph &&
+              diag.module == 10u);
+        ++corruptGraphChecks;
+
+        DependencyGraph gTri(allocator);
+        const ModuleId i20[] = {20u};
+        const ModuleId i30[] = {30u};
+        const ModuleId i10[] = {10u};
+        CHECK(gTri.AddModule(10u, kPlayer, "res://m10.das", {i20, 1}, {}, {}, &diag));
+        CHECK(gTri.AddModule(20u, kPeer, "res://m20.das", {i30, 1}, {}, {}, &diag));
+        CHECK(gTri.AddModule(30u, 33u, "res://m30.das", {i10, 1}, {}, {}, &diag));
+        CHECK(gTri.Validate(&diag).Code() == ErrorCode::CyclicDependency && diag.phase == ReloadPhase::Graph);
+        ++corruptGraphChecks;
+
+        DependencyGraph gUnres(allocator);
+        const StringView provBase[] = {StringView("base_sym")};
+        const StringView reqMissing[] = {StringView("missing_sym")};
+        CHECK(gUnres.AddModule(10u, kPlayer, "res://base.das", {}, {provBase, 1}, {}, &diag));
+        CHECK(gUnres.AddModule(20u, kPeer, "res://dep.das", {i10, 1}, {}, {reqMissing, 1}, &diag));
+        CHECK(gUnres.Validate(&diag).Code() == ErrorCode::MissingDependency && diag.phase == ReloadPhase::Graph &&
+              diag.module == 20u);
+        ++corruptGraphChecks;
+
+        DependencyGraph gBadInput(allocator);
+        const ModuleId zeroImp[] = {0u};
+        const ModuleId dupImp[] = {10u, 10u};
+        const StringView dupSym[] = {StringView("dup_sym"), StringView("dup_sym")};
+        char overlongSym[70]{};
+        memset(overlongSym, 'x', 65u);
+        const StringView longSym[] = {StringView(overlongSym, 65u)};
+        CHECK(gBadInput.AddModule(0u, kPlayer, "res://z.das", {}, {}, {}, &diag).Code() == ErrorCode::InvalidArgument);
+        CHECK(gBadInput.AddModule(1u, 0u, "res://z.das", {}, {}, {}, &diag).Code() == ErrorCode::InvalidArgument);
+        CHECK(gBadInput.AddModule(1u, kPlayer, "", {}, {}, {}, &diag).Code() == ErrorCode::InvalidArgument);
+        CHECK(gBadInput.AddModule(1u, kPlayer, "res://z.das", {zeroImp, 1}, {}, {}, &diag).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(gBadInput.AddModule(1u, kPlayer, "res://z.das", {dupImp, 2}, {}, {}, &diag).Code() ==
+              ErrorCode::DuplicateKey);
+        CHECK(gBadInput.AddModule(1u, kPlayer, "res://z.das", {}, {dupSym, 2}, {}, &diag).Code() ==
+              ErrorCode::DuplicateKey);
+        CHECK(gBadInput.AddModule(1u, kPlayer, "res://z.das", {}, {}, {longSym, 1}, &diag).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(gBadInput.ModuleCount() == 0u);
+        CHECK(gBadInput.AddModule(1u, kPlayer, "res://ok.das", {}, {}, {}, &diag));
+        CHECK(gBadInput.AddModule(1u, kPeer, "res://dup.das", {}, {}, {}, &diag).Code() == ErrorCode::AlreadyExists);
+        CHECK(gBadInput.ModuleCount() == 1u);
+        ++corruptGraphChecks;
+
+        // Diamond DAG topological ordering invariant across 3 distinct insertion permutations.
+        const ModuleId impD[] = {100u};
+        const ModuleId impBC[] = {20u, 30u};
+        const ModuleId impCB[] = {30u, 20u};
+        const StringView symD[] = {StringView("base_sym")};
+        const StringView symB[] = {StringView("left_sym")};
+        const StringView symC[] = {StringView("right_sym")};
+        const StringView reqBC[] = {StringView("left_sym"), StringView("right_sym")};
+        const ModuleId expectedMods[] = {100u, 20u, 30u, 10u};
+        const ProgramId expectedProgs[] = {400u, 200u, 300u, 100u};
+        const ModuleId expectedTopo[] = {50u, 100u, 20u, 30u, 10u};
+        for (uint32_t perm = 0u; perm < 3u; ++perm) {
+            DependencyGraph gDia(allocator);
+            if (perm == 0u) {
+                CHECK(gDia.AddModule(10u, 100u, "res://top.das", {impBC, 2}, {}, {reqBC, 2}, &diag));
+                CHECK(gDia.AddModule(20u, 200u, "res://left.das", {impD, 1}, {symB, 1}, {symD, 1}, &diag));
+                CHECK(gDia.AddModule(30u, 300u, "res://right.das", {impD, 1}, {symC, 1}, {symD, 1}, &diag));
+                CHECK(gDia.AddModule(100u, 400u, "res://base.das", {}, {symD, 1}, {}, &diag));
+                CHECK(gDia.AddModule(50u, 500u, "res://other.das", {}, {}, {}, &diag));
+            } else if (perm == 1u) {
+                CHECK(gDia.AddModule(100u, 400u, "res://base.das", {}, {symD, 1}, {}, &diag));
+                CHECK(gDia.AddModule(30u, 300u, "res://right.das", {impD, 1}, {symC, 1}, {symD, 1}, &diag));
+                CHECK(gDia.AddModule(20u, 200u, "res://left.das", {impD, 1}, {symB, 1}, {symD, 1}, &diag));
+                CHECK(gDia.AddModule(10u, 100u, "res://top.das", {impCB, 2}, {}, {reqBC, 2}, &diag));
+                CHECK(gDia.AddModule(50u, 500u, "res://other.das", {}, {}, {}, &diag));
+            } else {
+                CHECK(gDia.AddModule(50u, 500u, "res://other.das", {}, {}, {}, &diag));
+                CHECK(gDia.AddModule(30u, 300u, "res://right.das", {impD, 1}, {symC, 1}, {symD, 1}, &diag));
+                CHECK(gDia.AddModule(10u, 100u, "res://top.das", {impCB, 2}, {}, {reqBC, 2}, &diag));
+                CHECK(gDia.AddModule(100u, 400u, "res://base.das", {}, {symD, 1}, {}, &diag));
+                CHECK(gDia.AddModule(20u, 200u, "res://left.das", {impD, 1}, {symB, 1}, {symD, 1}, &diag));
+            }
+            const ModuleId changedBase[] = {100u};
+            auto cl = gDia.ComputeChangeClosure({changedBase, 1}, &diag);
+            CHECK(cl && ModulesEqual(cl.Value().modules.AsSpan(), expectedMods, 4u) &&
+                  ProgramsEqual(cl.Value().programs.AsSpan(), expectedProgs, 4u));
+            const ModuleId dupSeed[] = {20u, 20u};
+            auto clDup = gDia.ComputeChangeClosure({dupSeed, 2}, &diag);
+            const ModuleId expDupMods[] = {20u, 10u};
+            const ProgramId expDupProgs[] = {200u, 100u};
+            CHECK(clDup && ModulesEqual(clDup.Value().modules.AsSpan(), expDupMods, 2u) &&
+                  ProgramsEqual(clDup.Value().programs.AsSpan(), expDupProgs, 2u));
+            auto topo = gDia.ComputeTopologicalOrder(&diag);
+            CHECK(topo && ModulesEqual(topo.Value().AsSpan(), expectedTopo, 5u));
+        }
+
+        // OOM sweep over DependencyGraph::AddModule / ComputeTopologicalOrder / ComputeChangeClosure.
+        DependencyGraph gOom(allocator);
+        uint32_t addOomHits = 0u;
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            tracker.ArmFailAfter(k);
+            auto res = gOom.AddModule(100u, 400u, "res://oom_base.das", {}, {symD, 1}, {}, &diag);
+            tracker.Disarm();
+            if (res) {
+                break;
+            }
+            CHECK(res.Code() == ErrorCode::OutOfMemory && diag.phase == ReloadPhase::Graph && gOom.ModuleCount() == 0u);
+            ++addOomHits;
+        }
+        CHECK(addOomHits >= 2u && gOom.ModuleCount() == 1u);
+        CHECK(gOom.AddModule(20u, 200u, "res://oom_dep.das", {impD, 1}, {symB, 1}, {symD, 1}, &diag));
+        uint32_t closureOomHits = 0u;
+        const ModuleId chg[] = {100u};
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            tracker.ArmFailAfter(k);
+            auto res = gOom.ComputeChangeClosure({chg, 1}, &diag);
+            tracker.Disarm();
+            if (res) {
+                break;
+            }
+            CHECK(res.Code() == ErrorCode::OutOfMemory && diag.phase == ReloadPhase::Graph);
+            ++closureOomHits;
+        }
+        CHECK(closureOomHits >= 2u);
+    }
+    CHECK(tracker.ActiveCount() == 0u && tracker.ActiveBytes() == 0u);
+
+    // 3. Real daScript 0.6.6 ReloadSession hardening:
+    //    - Real runtime-lease epoch tracking + stale-epoch protection while programs are live
+    //    - Input/path-127-vs-128/oversize/policy boundary rejections
+    //    - Bounded active context cap (OutOfCapacity) + atomic rollback
+    //    - Corrupt dependency graph rejection on live ReloadSession (0 factory calls, live intact)
+    //    - Full OOM allocation-point sweep across PrepareFromClosure + PreparedBatchGuard rollback/commit
+    //    - Dev-inspect ring-buffer wraparound (> 16 errors) + deterministic clock/watch
+    ContextLedger r67Ledger{};
+    uint32_t boundaryChecks = 0u;
+    uint32_t sessionOomHits = 0u;
+    {
+        ReloadSession session(allocator);
+#if NOVA_DASCRIPT_DEV_INSPECT
+        R67DevHarness devHarness{};
+        CHECK(nova::dascript::SetReloadDevClock(session, &R67DevHarness::Clock, &devHarness));
+        CHECK(nova::dascript::RegisterReloadDevWatch(session, &R67DevHarness::Watch, &devHarness));
+#endif
+        DependencyGraph graph(allocator);
+        const ModuleId rootMod = 1u;
+        CHECK(graph.AddModule(rootMod, kPlayer, "res://r67_player.das", {}, {}, {}, &diag));
+        CHECK(graph.AddModule(2u, kPeer, "res://r67_peer.das", {&rootMod, 1}, {}, {}, &diag));
+        CHECK(graph.Validate(&diag));
+
+        const DaScriptSource initSources[] = {fV1.For(kPlayer, kPlayerGuid), fV1.For(kPeer, kPeerGuid)};
+        TrackedDaScriptFactory initFactory(allocator, session, {initSources, 2}, r67Ledger);
+        CHECK(initFactory.Register(kPlayer, diag));
+        CHECK(initFactory.Register(kPeer, diag));
+        CHECK(r67Ledger.live == 2u && DasRuntimeLifecycle::IsInitialized() &&
+              DasRuntimeLifecycle::ActiveLeaseCount() == 2u);
+        const uint64_t realEpoch = DasRuntimeLifecycle::CurrentEpoch();
+        CHECK(realEpoch > 0u && DasRuntimeLifecycle::IsEpochActive(realEpoch));
+        // Stale-epoch release against live daScript runtime must fail closed and leave leases intact.
+        CHECK(!DasRuntimeLifecycle::ReleaseEpoch(realEpoch + 99u));
+        CHECK(DasRuntimeLifecycle::ActiveLeaseCount() == 2u && DasRuntimeLifecycle::CurrentEpoch() == realEpoch);
+        outLastRealEpoch = realEpoch;
+
+        auto hPRes = session.CreateInstance(kPlayer, &diag);
+        auto hQRes = session.CreateInstance(kPeer, &diag);
+        CHECK(hPRes && hQRes);
+        const InstanceHandle hP = hPRes.Value();
+        const InstanceHandle hQ = hQRes.Value();
+        auto subPRes = session.ConnectCallback(kEventPlayer, hP, kDaScriptClick, &diag);
+        auto subQRes = session.ConnectCallback(kEventPeer, hQ, kDaScriptClick, &diag);
+        CHECK(subPRes && subQRes);
+        const uint64_t subP = subPRes.Value();
+        const uint64_t subQ = subQRes.Value();
+
+        auto seedP = session.Call(hP, kDaScriptClick, 3, &diag);
+        auto seedQ = session.Call(hQ, kDaScriptClick, 2, &diag);
+        CHECK(seedP && seedP.Value() == 30 && seedQ && seedQ.Value() == 20);
+
+        // 3a. Corrupt dependency graphs & bad changedModules rejected in Graph phase with 0 factory calls.
+        {
+            uint64_t facCalls = 0u;
+            const DaScriptSource validBatch[] = {fV2.For(kPlayer, kPlayerGuid), fV2.For(kPeer, kPeerGuid)};
+            TrackedDaScriptFactory spyFac(allocator, session, {validBatch, 2}, r67Ledger, nullptr, nullptr, nullptr,
+                                          0u, 0u, 0u, &facCalls);
+
+            DependencyGraph badCycle(allocator);
+            const ModuleId m1 = 1u;
+            const ModuleId m2 = 2u;
+            CHECK(badCycle.AddModule(m1, kPlayer, "res://c1.das", {&m2, 1}, {}, {}, &diag));
+            CHECK(badCycle.AddModule(m2, kPeer, "res://c2.das", {&m1, 1}, {}, {}, &diag));
+            CHECK(session.PrepareFromClosure(badCycle, {&m1, 1}, spyFac.Factory(), &diag).Code() ==
+                  ErrorCode::CyclicDependency);
+            CHECK(diag.phase == ReloadPhase::Graph);
+
+            DependencyGraph badMissing(allocator);
+            const ModuleId ghost = 777u;
+            CHECK(badMissing.AddModule(m1, kPlayer, "res://miss.das", {&ghost, 1}, {}, {}, &diag));
+            CHECK(session.PrepareFromClosure(badMissing, {&m1, 1}, spyFac.Factory(), &diag).Code() ==
+                  ErrorCode::MissingDependency);
+            CHECK(diag.phase == ReloadPhase::Graph);
+
+            // Empty / zero / unknown changedModules on valid graph also fail in Graph phase with 0 factory calls.
+            const ModuleId zeroMod = 0u;
+            const ModuleId unknownMod = 404u;
+            CHECK(session.PrepareFromClosure(graph, {}, spyFac.Factory(), &diag).Code() == ErrorCode::InvalidArgument &&
+                  diag.phase == ReloadPhase::Graph);
+            CHECK(session.PrepareFromClosure(graph, {&zeroMod, 1}, spyFac.Factory(), &diag).Code() ==
+                      ErrorCode::InvalidArgument &&
+                  diag.phase == ReloadPhase::Graph);
+            CHECK(session.PrepareFromClosure(graph, {&unknownMod, 1}, spyFac.Factory(), &diag).Code() ==
+                      ErrorCode::MissingDependency &&
+                  diag.phase == ReloadPhase::Graph);
+
+            CHECK(facCalls == 0u && !session.HasPrepared() && r67Ledger.live == 2u &&
+                  DasRuntimeLifecycle::ActiveLeaseCount() == 2u && session.ProgramVersion(kPlayer) == 1u &&
+                  session.ProgramVersion(kPeer) == 1u && HasInt(session, hP, kFieldScore, 30) &&
+                  session.IsCallbackActive(subP) && session.IsCallbackActive(subQ));
+            ++corruptGraphChecks;
+        }
+
+        // 3b. Input validation boundaries: bad paths, exact 127 vs 128 path length, embedded NUL,
+        //     oversize source (> 1 MiB), zero typeGuid, missing/duplicate candidate, unapproved options.
+        {
+            auto checkBadPeer = [&](DaScriptSource badPeer, ErrorCode expectedCode,
+                                    DiagnosticCategory expectedCat) noexcept -> bool {
+                const DaScriptSource batch[] = {fV2.For(kPlayer, kPlayerGuid), badPeer};
+                TrackedDaScriptFactory fac(allocator, session, {batch, 2}, r67Ledger);
+                auto res = session.PrepareFromClosure(graph, {&rootMod, 1}, fac.Factory(), &diag);
+                CHECK(res.Code() == expectedCode && diag.phase == ReloadPhase::Prepare);
+                CHECK(fac.LastDiagnostic().category == expectedCat);
+                CHECK(!session.HasPrepared() && r67Ledger.live == 2u &&
+                      DasRuntimeLifecycle::ActiveLeaseCount() == 2u);
+                ++boundaryChecks;
+                return true;
+            };
+
+            const StringView v2Text(fV2.stampedSource, fV2.length);
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("peer.das"), v2Text},
+                               ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("res://peer.txt"), v2Text},
+                               ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("res://a\0b.das", 13u), v2Text},
+                               ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("res://empty.das"), StringView("")},
+                               ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("res://nul.das"), StringView("options gen2\0\n", 14u)},
+                               ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+            CHECK(checkBadPeer({kPeer, kInvalidTypeGuid, StringView("res://guid0.das"), v2Text},
+                               ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+
+            // Exact 127-byte path succeeds (then canceled); exact 128-byte path fails closed.
+            char path127[128]{};
+            memcpy(path127, "res://", 6u);
+            memset(path127 + 6u, 'p', 117u);
+            memcpy(path127 + 123u, ".das", 4u);
+            path127[127] = '\0';
+            {
+                const DaScriptSource ok127[] = {
+                    fV2.For(kPlayer, kPlayerGuid),
+                    {kPeer, kPeerGuid, StringView(path127, 127u), v2Text},
+                };
+                TrackedDaScriptFactory fac127(allocator, session, {ok127, 2}, r67Ledger);
+                CHECK(session.PrepareFromClosure(graph, {&rootMod, 1}, fac127.Factory(), &diag));
+                CHECK(session.PreparedProgramCount() == 2u && r67Ledger.live == 4u &&
+                      DasRuntimeLifecycle::ActiveLeaseCount() == 4u &&
+                      DasRuntimeLifecycle::CurrentEpoch() == realEpoch);
+                session.CancelPrepared();
+                CHECK(!session.HasPrepared() && r67Ledger.live == 2u &&
+                      DasRuntimeLifecycle::ActiveLeaseCount() == 2u);
+                ++boundaryChecks;
+            }
+            char path128[129]{};
+            memcpy(path128, "res://", 6u);
+            memset(path128 + 6u, 'p', 118u);
+            memcpy(path128 + 124u, ".das", 4u);
+            path128[128] = '\0';
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView(path128, 128u), v2Text},
+                               ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+
+            // Oversize source (> 1 MiB) rejected before compiler invocation with zero leaks.
+            {
+                constexpr size_t kOversize = 1024u * 1024u + 1u;
+                Array<char> huge(allocator);
+                CHECK(huge.Reserve(kOversize));
+                bool filled = true;
+                for (size_t i = 0u; i < kOversize; ++i) {
+                    if (!huge.TryPushBack(' ')) {
+                        filled = false;
+                        break;
+                    }
+                }
+                CHECK(filled && huge.Size() == kOversize);
+                CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("res://huge.das"),
+                                    StringView(huge.Data(), huge.Size())},
+                                   ErrorCode::InvalidArgument, DiagnosticCategory::InputValidation));
+            }
+
+            // Missing candidate and duplicate candidate in DaScriptSource span.
+            {
+                const DaScriptSource missingBatch[] = {fV2.For(kPlayer, kPlayerGuid)};
+                TrackedDaScriptFactory facMiss(allocator, session, {missingBatch, 1}, r67Ledger);
+                CHECK(session.PrepareFromClosure(graph, {&rootMod, 1}, facMiss.Factory(), &diag).Code() ==
+                          ErrorCode::MissingDependency &&
+                      diag.phase == ReloadPhase::Prepare &&
+                      facMiss.LastDiagnostic().category == DiagnosticCategory::InputValidation);
+                CHECK(!session.HasPrepared() && r67Ledger.live == 2u);
+                ++boundaryChecks;
+
+                const DaScriptSource dupBatch[] = {
+                    fV2.For(kPlayer, kPlayerGuid),
+                    fV2.For(kPeer, kPeerGuid),
+                    fV2.For(kPeer, kPeerGuid),
+                };
+                TrackedDaScriptFactory facDup(allocator, session, {dupBatch, 3}, r67Ledger);
+                CHECK(session.PrepareFromClosure(graph, {&rootMod, 1}, facDup.Factory(), &diag).Code() ==
+                          ErrorCode::AlreadyExists &&
+                      diag.phase == ReloadPhase::Prepare &&
+                      facDup.LastDiagnostic().category == DiagnosticCategory::InputValidation);
+                CHECK(!session.HasPrepared() && r67Ledger.live == 2u);
+                ++boundaryChecks;
+            }
+
+            // Unapproved compiler options rejected under Policy category.
+            static constexpr const char kOptPersistentHeap[] =
+                "options gen2\noptions persistent_heap = true\nrequire nova_reload\n"
+                "[export]\ndef describe(var layout : ReloadLayout) { define_int(layout, 7ul, 0l) }\n"
+                "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+            static constexpr const char kOptStack[] =
+                "options gen2\noptions stack = 1048576\nrequire nova_reload\n"
+                "[export]\ndef describe(var layout : ReloadLayout) { define_int(layout, 7ul, 0l) }\n"
+                "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("res://opt_heap.das"), StringView(kOptPersistentHeap)},
+                               ErrorCode::CompileFailed, DiagnosticCategory::Policy));
+            CHECK(checkBadPeer({kPeer, kPeerGuid, StringView("res://opt_stack.das"), StringView(kOptStack)},
+                               ErrorCode::CompileFailed, DiagnosticCategory::Policy));
+        }
+
+        // 3c. Bounded active context cap (maxLiveContexts=3 with 2 live -> 2nd staged candidate hits cap,
+        //     1st staged candidate rolls back cleanly, live programs & leases stay at 2).
+        {
+            const DaScriptSource batch[] = {fV2.For(kPlayer, kPlayerGuid), fV2.For(kPeer, kPeerGuid)};
+            TrackedDaScriptFactory cappedFac(allocator, session, {batch, 2}, r67Ledger, nullptr, nullptr, nullptr,
+                                             0u, 0u, 3u);
+            CHECK(session.PrepareFromClosure(graph, {&rootMod, 1}, cappedFac.Factory(), &diag).Code() ==
+                      ErrorCode::OutOfCapacity &&
+                  diag.phase == ReloadPhase::Prepare && diag.program == kPeer);
+            CHECK(!session.HasPrepared() && r67Ledger.live == 2u && r67Ledger.peakLive <= 4u &&
+                  DasRuntimeLifecycle::ActiveLeaseCount() == 2u && DasRuntimeLifecycle::CurrentEpoch() == realEpoch);
+            CHECK(session.ProgramVersion(kPlayer) == 1u && session.ProgramVersion(kPeer) == 1u &&
+                  HasInt(session, hP, kFieldScore, 30) && HasInt(session, hQ, kFieldScore, 20));
+            ++boundaryChecks;
+        }
+
+        // 3d. Full OOM allocation-point sweep across real daScript PrepareFromClosure staging +
+        //     PreparedBatchGuard scope-exit rollback, concurrent-prepare rejection, and clean commit retry.
+        {
+            const DaScriptSource v2Batch[] = {fV2.For(kPlayer, kPlayerGuid), fV2.For(kPeer, kPeerGuid)};
+            bool sweepSucceeded = false;
+            uint32_t oomGraph = 0u;
+            uint32_t oomPrepare = 0u;
+            uint32_t oomMigOrCb = 0u;
+            for (uint32_t k = 0u; k < 160u; ++k) {
+                TrackedDaScriptFactory oomFac(allocator, session, {v2Batch, 2}, r67Ledger);
+                tracker.ArmFailAfter(k);
+                auto prep = session.PrepareFromClosure(graph, {&rootMod, 1}, oomFac.Factory(), &diag);
+                tracker.Disarm();
+                if (prep) {
+                    sweepSucceeded = true;
+                    // Verify PreparedBatchGuard rejects concurrent prepare, stays armed on failed
+                    // in-flight commit, and rolls back automatically on scope exit.
+                    PreparedBatchGuard guard(session);
+                    CHECK(guard.Active() && session.PreparedProgramCount() == 2u && r67Ledger.live == 4u &&
+                          DasRuntimeLifecycle::ActiveLeaseCount() == 4u);
+                    CHECK(session.PrepareFromClosure(graph, {&rootMod, 1}, oomFac.Factory(), &diag).Code() ==
+                          ErrorCode::InvalidState);
+                    CallLease lease;
+                    CHECK(session.BeginCall(hP, lease, &diag));
+                    CHECK(guard.Commit(1u, &diag).Code() == ErrorCode::InvalidState &&
+                          diag.phase == ReloadPhase::Drain && guard.Active());
+                    lease.End();
+                    break;
+                }
+                CHECK(prep.Code() == ErrorCode::OutOfMemory);
+                if (diag.phase == ReloadPhase::Graph) {
+                    ++oomGraph;
+                } else if (diag.phase == ReloadPhase::Prepare) {
+                    ++oomPrepare;
+                } else if (diag.phase == ReloadPhase::Migration || diag.phase == ReloadPhase::Callback) {
+                    ++oomMigOrCb;
+                }
+                CHECK(!session.HasPrepared() && session.PreparedProgramCount() == 0u && r67Ledger.live == 2u &&
+                      DasRuntimeLifecycle::ActiveLeaseCount() == 2u &&
+                      DasRuntimeLifecycle::CurrentEpoch() == realEpoch);
+                CHECK(session.ProgramVersion(kPlayer) == 1u && session.ProgramVersion(kPeer) == 1u &&
+                      HasInt(session, hP, kFieldScore, 30) && HasInt(session, hQ, kFieldScore, 20) &&
+                      session.IsCallbackActive(subP) && session.IsCallbackActive(subQ));
+                ++sessionOomHits;
+            }
+            CHECK(sweepSucceeded && sessionOomHits >= 8u && oomGraph >= 1u && oomPrepare >= 1u && oomMigOrCb >= 1u);
+            // PreparedBatchGuard left scope without Commit -> automatic cancellation.
+            CHECK(!session.HasPrepared() && r67Ledger.live == 2u && DasRuntimeLifecycle::ActiveLeaseCount() == 2u &&
+                  session.ProgramVersion(kPlayer) == 1u);
+
+            // Clean commit via PreparedBatchGuard::Commit disarms guard and activates V2 on same epoch.
+            const uint64_t cancelsBefore = session.CanceledBatchCount();
+            {
+                TrackedDaScriptFactory okFac(allocator, session, {v2Batch, 2}, r67Ledger);
+                CHECK(session.PrepareFromClosure(graph, {&rootMod, 1}, okFac.Factory(), &diag));
+                PreparedBatchGuard guard(session);
+                CHECK(guard.Active());
+                CHECK(guard.Commit(1u, &diag));
+                CHECK(!guard.Active() && !session.HasPrepared());
+            }
+            CHECK(session.CanceledBatchCount() == cancelsBefore && session.ProgramVersion(kPlayer) == 2u &&
+                  session.ProgramVersion(kPeer) == 2u && r67Ledger.live == 2u &&
+                  DasRuntimeLifecycle::ActiveLeaseCount() == 2u && DasRuntimeLifecycle::CurrentEpoch() == realEpoch);
+            auto afterCommit = session.Call(hP, kDaScriptClick, 1, &diag);
+            CHECK(afterCommit && afterCommit.Value() == 55 && HasInt(session, hP, kFieldScore, 55) &&
+                  HasInt(session, hP, kFieldBonus, 6));
+        }
+
+        // 3e. Dev-inspect error-history ring wraparound (> 16 panics), snapshot parity, and diagnostic formatting.
+        {
+            for (uint32_t i = 0u; i < 18u; ++i) {
+                CHECK(session.Call(hP, kDaScriptClick, -1, &diag).Code() == ErrorCode::InvalidState);
+                CHECK(HasInt(session, hP, kFieldScore, 55) && HasInt(session, hP, kFieldBonus, 6));
+            }
+            StructuredScriptDiagnostic lastDiag{};
+            CHECK(nova::dascript::QueryReloadSessionDiagnostic(session, lastDiag));
+            CHECK(lastDiag.category == DiagnosticCategory::RuntimeException && lastDiag.line > 0u &&
+                  lastDiag.lastKnownGoodGeneration == 2u);
+#if NOVA_DASCRIPT_DEV_INSPECT
+            nova::dascript::DevScriptInspectSnapshot snap{};
+            CHECK(InspectReloadInstanceDevSnapshot(session, hP, kPlayer, snap));
+            CHECK(snap.activeGeneration == 2u && snap.errorHistoryCount == nova::dascript::kMaxDevErrorHistory &&
+                  snap.totalErrorCount >= 18u && snap.boundFieldCount == 3u);
+            StructuredScriptDiagnostic smallHist[4]{};
+            uint32_t histCount = 99u;
+            CHECK(!nova::dascript::QueryReloadDevErrorHistory(session, {smallHist, 4u}, histCount) &&
+                  histCount == 0u);
+            StructuredScriptDiagnostic fullHist[nova::dascript::kMaxDevErrorHistory]{};
+            CHECK(nova::dascript::QueryReloadDevErrorHistory(
+                session, {fullHist, nova::dascript::kMaxDevErrorHistory}, histCount));
+            CHECK(histCount == nova::dascript::kMaxDevErrorHistory &&
+                  fullHist[histCount - 1u].category == DiagnosticCategory::RuntimeException);
+            nova::dascript::ResetReloadDevErrorHistory(session);
+            CHECK(nova::dascript::QueryReloadDevErrorHistory(
+                      session, {fullHist, nova::dascript::kMaxDevErrorHistory}, histCount) &&
+                  histCount == 0u);
+            CHECK(devHarness.runtimeErrorEvents == 18u && devHarness.reloadRejectedEvents >= 10u);
+            nova::dascript::UnregisterReloadDevWatch(session);
+#endif
+        }
+    }
+    CHECK(r67Ledger.live == 0u && r67Ledger.created == r67Ledger.destroyed && r67Ledger.created > 0u);
+    CHECK(!DasRuntimeLifecycle::IsInitialized() && DasRuntimeLifecycle::ActiveLeaseCount() == 0u &&
+          DasRuntimeLifecycle::CurrentEpoch() == 0u && !DasRuntimeLifecycle::IsEpochActive(outLastRealEpoch));
+
+    // 4. Round 6/7 diagnostic invariants: ReloadDiagnostic copy/move pointer rebind & FormatStructuredDiagnostic.
+    {
+        ReloadDiagnostic copied{};
+        ReloadDiagnostic moved{};
+        {
+            ReloadDiagnostic src{};
+            SetDiagnostic(src, ErrorCode::VersionMismatch, ReloadPhase::Migration,
+                          StringView("schema version regression"), kPlayer, 1u, kFieldScore,
+                          StringView("res://r67.das"), 23u);
+            CHECK(!src.IsOk() && src.error.message.Data() == src.detail);
+            ReloadDiagnostic tmp(src);
+            copied = tmp;
+            moved = static_cast<ReloadDiagnostic&&>(tmp);
+            memset(src.detail, 'Z', sizeof(src.detail) - 1u);
+            src.detail[sizeof(src.detail) - 1u] = '\0';
+        }
+        CHECK(copied.error.message.Data() == copied.detail &&
+              copied.error.message == StringView("schema version regression"));
+        CHECK(moved.error.message.Data() == moved.detail &&
+              moved.error.message == StringView("schema version regression"));
+
+        // Self-aliasing SetDiagnostic preserves detail and file cleanly.
+        SetDiagnostic(copied, ErrorCode::CompileFailed, ReloadPhase::Prepare, StringView(copied.detail), kPlayer, 1u,
+                      kFieldScore, StringView(copied.file), 24u);
+        CHECK(copied.error.message.Data() == copied.detail &&
+              copied.error.message == StringView("schema version regression") &&
+              strcmp(copied.file, "res://r67.das") == 0);
+
+        // StructuredScriptDiagnostic sanitization (overflow line, embedded newline, null/zero/tiny buffers).
+        StructuredScriptDiagnostic raw{};
+        raw.code = ErrorCode::CompileFailed;
+        raw.category = DiagnosticCategory::Syntax;
+        raw.line = UINT32_MAX;
+        raw.column = 77u;
+        raw.fieldId = kFieldScore;
+        raw.lastKnownGoodGeneration = 4u;
+        nova::dascript::detail::CopyUtf8Bounded(raw.sourceFile, sizeof(raw.sourceFile), "res://san.das");
+        nova::dascript::detail::CopyUtf8Bounded(raw.message, sizeof(raw.message), "first\nsecond");
+        char fmt[256]{};
+        const size_t n = FormatStructuredDiagnostic(raw, fmt, sizeof(fmt));
+        CHECK(n > 0u && strstr(fmt, "4294967295") == nullptr && strchr(fmt, '\n') == nullptr &&
+              strstr(fmt, "field=7") != nullptr && strstr(fmt, "lkg_gen=4") != nullptr);
+        CHECK(FormatStructuredDiagnostic(raw, nullptr, 16u) == 0u &&
+              FormatStructuredDiagnostic(raw, fmt, 0u) == 0u);
+        char tiny[8]{};
+        const size_t tinyN = FormatStructuredDiagnostic(raw, tiny, sizeof(tiny));
+        CHECK(tinyN < sizeof(tiny) && tiny[tinyN] == '\0');
+    }
+
+    CHECK(tracker.ActiveCount() == 0u && tracker.ActiveBytes() == 0u &&
+          tracker.InvalidDeallocationCount() == 0u && tracker.CrossContextDeallocationCount() == 0u);
+    printf("PASS R67_HARDENING epochs=%u corrupt_graphs=%u boundaries=%u oom_sweep=%u dev_ring=16 diag_rebind=1 "
+           "leaks=0\n",
+           static_cast<unsigned>(epochChecks), static_cast<unsigned>(corruptGraphChecks),
+           static_cast<unsigned>(boundaryChecks), static_cast<unsigned>(sessionOomHits));
+    return true;
 }
 
 bool DroppedIdsContain(const MigrationStats& stats, uint64_t id) noexcept {
@@ -1046,11 +1737,18 @@ bool RunTorture(TrackingAllocator& tracker, ContextLedger& ledger, TortureReport
     printf("PASS CORE26_CONTRACT bad_tables=6 ver_mismatch=3 interrupted=4 retry_publish_once=1 only_new_active=1 "
            "dup_subs=0 leaks=0\n");
 
+    // Phase 0c (Round 6/7 Hardening): runtime-lease epoch lifecycle, bounded-context cap,
+    // corrupt dependency graphs, diamond DAG topological order, full OOM staging sweep,
+    // PreparedBatchGuard rollback, dev-inspect error ring wrap, and diagnostic invariants.
+    uint64_t lastRealEpoch = 0u;
+    CHECK(RunRound67Hardening(tracker, fV1, fV2, lastRealEpoch));
+
     // Reset ledger counters for the 50-cycle torture measurement.
     ledger = ContextLedger{};
 
     // Phase 1: 50 consecutive real daScript 0.6.6 hot-reload torture cycles.
     const uint64_t tStartNs = NowNanoseconds();
+    uint64_t tortureEpoch = 0u;
     {
         ReloadSession session(allocator);
         DependencyGraph graph(allocator);
@@ -1065,6 +1763,8 @@ bool RunTorture(TrackingAllocator& tracker, ContextLedger& ledger, TortureReport
         CHECK(initFactory.Register(kPlayer, diag));
         CHECK(initFactory.Register(kPeer, diag));
         CHECK(ledger.live == 2u && session.ActiveProgramCount() == 2u);
+        tortureEpoch = nova::dascript::DasRuntimeLifecycle::CurrentEpoch();
+        CHECK(tortureEpoch > lastRealEpoch && nova::dascript::DasRuntimeLifecycle::ActiveLeaseCount() == 2u);
 
         auto rActorA = session.CreateInstance(kPlayer, &diag);
         auto rActorB = session.CreateInstance(kPlayer, &diag);
@@ -1375,6 +2075,8 @@ bool RunTorture(TrackingAllocator& tracker, ContextLedger& ledger, TortureReport
             CHECK(domainStats.activeBytes == endBytes);
             CHECK(tracker.GlobalStats().peakActiveBytes == tracker.GlobalPeakActiveBytes());
             CHECK(ledger.live == 2u && ledger.cyclePeakLive == 4u);
+            CHECK(nova::dascript::DasRuntimeLifecycle::ActiveLeaseCount() == 2u &&
+                  nova::dascript::DasRuntimeLifecycle::CurrentEpoch() == tortureEpoch);
 
             if (cycle == 1u) {
                 report.w1Bytes = cyclePeakBytes;
@@ -1461,6 +2163,10 @@ bool RunTorture(TrackingAllocator& tracker, ContextLedger& ledger, TortureReport
     CHECK(ledger.live == 0u && ledger.created == ledger.destroyed && ledger.created > 0u);
     CHECK(ledger.peakLive == 4u);
     CHECK(tracker.DomainStats().activeBytes == 0u);
+    CHECK(!nova::dascript::DasRuntimeLifecycle::IsInitialized() &&
+          nova::dascript::DasRuntimeLifecycle::ActiveLeaseCount() == 0u &&
+          nova::dascript::DasRuntimeLifecycle::CurrentEpoch() == 0u &&
+          !nova::dascript::DasRuntimeLifecycle::IsEpochActive(tortureEpoch));
 
     printf("PASS BOUNDED_PEAK w50_le_w1=%d max_le_w1=%d steady_eq=1 peak_live_ctx=%llu created_ctx=%llu "
            "destroyed_ctx=%llu end_live_ctx=%llu leaked_ctx=%llu\n",
