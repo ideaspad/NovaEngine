@@ -1,5 +1,7 @@
 # 功能覆盖与写入分工
 
+**核心研发写入范围 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。CORE-01 至 CORE-50 关联下方原 C 组。源码定位供拆分任务，实际写权按协作规程逐文件登记。跨组共享文件由集成负责人串行交接。
+
 **新增表现能力**　[01–16 技术对照](../docs/rfc/0016-presentation.md)由[P00–P25](presentation-work.md)分派。[V00–V17](../docs/engineering/PRESENTATION_ACCEPTANCE.md)关联原需求并增加反例，沿用现有领域与统计口径。
 
 当前范围按 [ADR-0020](../docs/adr/0020-core-scope.md)、[ADR-0022](../docs/adr/0022-showcase-regression.md)、[ADR-0023](../docs/adr/0023-drop-remote-ci-repro.md) 与 [ADR-0024](../docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../docs/adr/0021-drop-native-windows.md)）执行。C01–C26 是[当前核心实施包](009-industrial/tasks.md)的实际分工，17 保留空位。只在对应行列出的范围内写入。原有路径若已退役仅供追溯。C26 具体判据见 [Testing 与 CI](../docs/engineering/TESTING.md)。

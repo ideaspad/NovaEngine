@@ -1,5 +1,7 @@
 # 交付规格索引
 
+**核心研发子项 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。本批沿用 TASK-009-08 至 11 的原需求和验收编号，按 CORE 编号配对交付与用例。
+
 **未发布期**　按 [ADR-0030](../docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](../docs/vfx.md) · [粒子实施拆解](vfx-plan.md) · [专项验收](../docs/engineering/VFX_ACCEPTANCE.md)。
 
 [二维表现设计](../docs/rfc/0016-presentation.md)按[实施计划](presentation-plan.md)分阶段交付。[P00–P25 台账](presentation-work.md)记录依赖和写者，[V00–V17](../docs/engineering/PRESENTATION_ACCEPTANCE.md)记录复测要求。

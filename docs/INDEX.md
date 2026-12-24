@@ -1,5 +1,7 @@
 # NovaEngine 文档地图
 
+**核心引擎研发 · 2026-12-24**　[核心研发派工台账](../specs/core-work.md) · [逐项验收](engineering/CORE_ACCEPTANCE.md)。领取 CORE-01 至 CORE-50、查看依赖和回传证据。旧交接与各领域历史等级保留。
+
 **未发布期**　按 [ADR-0030](adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](vfx.md) · [粒子实施拆解](../specs/vfx-plan.md) · [专项验收](engineering/VFX_ACCEPTANCE.md)。
 
 **2026-12-20 运行链整改**　[实施与交接](../specs/maturity-work.md) · [提交与恢复](rfc/0019-runtime-transactions.md) · [设备缓存身份](../specs/c08-cache-identity.md) · [25 个领域复核](../reports/maturity-audit.md)。本批基于 `d7763f4`。RHI、脚本桥与运行时结构已变更，宿主、工具、脚本制品与测试需同版重建。
