@@ -14,11 +14,13 @@
 //   (5) Real Timing & Memory Metrics: wall-clock timings, exact RHI live resource counts == 0,
 //       exact HeapAllocator activeCount == 0 & activeBytes == 0 (zero leaks).
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <utility>
 
 #include "backends/null/null_device.hpp"
 #include "memory/allocator.hpp"
@@ -41,19 +43,28 @@ using namespace nova::runtime2d::presentation;
 
 namespace {
 
-int g_failures = 0;
+uint64_t g_checks = 0u;
+uint32_t g_failures = 0u;
 
-#define TD025_CHECK(expr)                                                                     \
-    do {                                                                                      \
-        if (!(expr)) {                                                                        \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);                   \
-            ++g_failures;                                                                     \
-        }                                                                                     \
-    } while (0)
+void Td025CheckImpl(bool cond, const char* file, int line, const char* expr) noexcept {
+    if (g_checks < UINT64_MAX) {
+        ++g_checks;
+    }
+    if (!cond) {
+        fprintf(stderr, "FAIL %s:%d: %s\n", file, line, expr);
+        if (g_failures < UINT32_MAX) {
+            ++g_failures;
+        }
+    }
+}
+
+#define TD025_CHECK(expr) Td025CheckImpl(static_cast<bool>(expr), __FILE__, __LINE__, #expr)
+
+constexpr size_t kMaxTestFileBytes = 64u * 1024u * 1024u;
 
 [[nodiscard]] double NowUs() noexcept {
     struct timespec ts{};
-    if (timespec_get(&ts, TIME_UTC) == 0) {
+    if (timespec_get(&ts, TIME_UTC) == 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
         return 0.0;
     }
     return static_cast<double>(ts.tv_sec) * 1000000.0 + static_cast<double>(ts.tv_nsec) / 1000.0;
@@ -80,7 +91,8 @@ int g_failures = 0;
         return false;
     }
     const long sz = ftell(f);
-    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+    if (sz < 0 || static_cast<uint64_t>(sz) > static_cast<uint64_t>(kMaxTestFileBytes) ||
+        fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         return false;
     }
@@ -89,80 +101,104 @@ int g_failures = 0;
         fclose(f);
         return false;
     }
-    for (size_t i = 0u; i < n; ++i) {
-        const int ch = fgetc(f);
-        if (ch == EOF || !out.TryPushBack(static_cast<uint8_t>(ch))) {
+    uint8_t chunk[4096]{};
+    size_t remaining = n;
+    while (remaining > 0u) {
+        const size_t want = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+        const size_t got = fread(chunk, 1u, want, f);
+        if (got != want) {
             fclose(f);
+            out.Clear();
+            return false;
+        }
+        for (size_t i = 0u; i < got; ++i) {
+            if (!out.TryPushBack(chunk[i])) {
+                fclose(f);
+                out.Clear();
+                return false;
+            }
+        }
+        remaining -= got;
+    }
+    fclose(f);
+    return out.Size() == n;
+}
+
+[[nodiscard]] bool AppendU16LE(Array<uint8_t>& out, uint16_t v) noexcept {
+    return out.TryPushBack(static_cast<uint8_t>(v & 0xFFu)) &&
+           out.TryPushBack(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+}
+
+[[nodiscard]] bool AppendU32LE(Array<uint8_t>& out, uint32_t v) noexcept {
+    return out.TryPushBack(static_cast<uint8_t>(v & 0xFFu)) &&
+           out.TryPushBack(static_cast<uint8_t>((v >> 8u) & 0xFFu)) &&
+           out.TryPushBack(static_cast<uint8_t>((v >> 16u) & 0xFFu)) &&
+           out.TryPushBack(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+}
+
+[[nodiscard]] bool AppendU64LE(Array<uint8_t>& out, uint64_t v) noexcept {
+    return AppendU32LE(out, static_cast<uint32_t>(v & UINT64_C(0xFFFFFFFF))) &&
+           AppendU32LE(out, static_cast<uint32_t>(v >> 32u));
+}
+
+[[nodiscard]] bool AppendF32LE(Array<uint8_t>& out, float f) noexcept {
+    uint32_t bits = 0u;
+    memcpy(&bits, &f, sizeof(bits));
+    return AppendU32LE(out, bits);
+}
+
+[[nodiscard]] bool AppendBytes(Array<uint8_t>& out, const void* data, size_t n) noexcept {
+    if (n > 0u && data == nullptr) {
+        return false;
+    }
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0u; i < n; ++i) {
+        if (!out.TryPushBack(p[i])) {
             return false;
         }
     }
-    fclose(f);
     return true;
 }
 
-void AppendU16LE(Array<uint8_t>& out, uint16_t v) noexcept {
-    (void)out.TryPushBack(static_cast<uint8_t>(v & 0xFFu));
-    (void)out.TryPushBack(static_cast<uint8_t>((v >> 8u) & 0xFFu));
-}
-
-void AppendU32LE(Array<uint8_t>& out, uint32_t v) noexcept {
-    (void)out.TryPushBack(static_cast<uint8_t>(v & 0xFFu));
-    (void)out.TryPushBack(static_cast<uint8_t>((v >> 8u) & 0xFFu));
-    (void)out.TryPushBack(static_cast<uint8_t>((v >> 16u) & 0xFFu));
-    (void)out.TryPushBack(static_cast<uint8_t>((v >> 24u) & 0xFFu));
-}
-
-void AppendU64LE(Array<uint8_t>& out, uint64_t v) noexcept {
-    AppendU32LE(out, static_cast<uint32_t>(v & UINT64_C(0xFFFFFFFF)));
-    AppendU32LE(out, static_cast<uint32_t>(v >> 32u));
-}
-
-void AppendF32LE(Array<uint8_t>& out, float f) noexcept {
-    uint32_t bits = 0u;
-    memcpy(&bits, &f, sizeof(bits));
-    AppendU32LE(out, bits);
-}
-
-void AppendBytes(Array<uint8_t>& out, const void* data, size_t n) noexcept {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0u; i < n; ++i) {
-        (void)out.TryPushBack(p[i]);
-    }
-}
-
-void BuildEmptyNpac32(Array<uint8_t>& out) noexcept {
+[[nodiscard]] bool BuildEmptyNpac32(Array<uint8_t>& out) noexcept {
     out.Clear();
-    (void)out.Reserve(32u);
-    AppendBytes(out, "NPAC", 4u);
-    AppendU16LE(out, 1u); // major
-    AppendU16LE(out, 0u); // minor
-    AppendU32LE(out, 0u); // features
-    AppendU32LE(out, 0u); // recordCount
-    AppendU32LE(out, 0u); // edgeCount
-    AppendU32LE(out, 0u); // rootCount
-    AppendU32LE(out, 0u); // reserved0
-    AppendU32LE(out, 0u); // reserved1
+    if (!out.Reserve(32u)) {
+        return false;
+    }
+    return AppendBytes(out, "NPAC", 4u) &&
+           AppendU16LE(out, 1u) && // major
+           AppendU16LE(out, 0u) && // minor
+           AppendU32LE(out, 0u) && // features
+           AppendU32LE(out, 0u) && // recordCount
+           AppendU32LE(out, 0u) && // edgeCount
+           AppendU32LE(out, 0u) && // rootCount
+           AppendU32LE(out, 0u) && // reserved0
+           AppendU32LE(out, 0u) && // reserved1
+           out.Size() == 32u;
 }
 
 // Builds a valid 2-record NPAC v1 catalog containing:
 //   record 0: TextureNrg1 (guid = 0x5010000000000001) 4x4 RGBA8 page
 //   record 1: Spine SPN1  (guid = 0x5010000000000002) referencing record 0 as page 0 (edge 0 -> record 0)
 // Root: record 1.
-void BuildSpineNpacCatalog(AllocatorContext alloc, Array<uint8_t>& outCatalog, Array<uint8_t>& outPayload) noexcept {
+[[nodiscard]] bool BuildSpineNpacCatalog(AllocatorContext alloc, Array<uint8_t>& outCatalog,
+                                         Array<uint8_t>& outPayload) noexcept {
     outCatalog.Clear();
     outPayload.Clear();
 
     // 1. NRG1 4x4 RGBA8 payload
     Array<uint8_t> nrg1(alloc);
-    (void)nrg1.Reserve(8u + 4u * 4u * 4u);
-    AppendBytes(nrg1, "NRG1", 4u);
-    AppendU16LE(nrg1, 4u);
-    AppendU16LE(nrg1, 4u);
+    if (!nrg1.Reserve(8u + 4u * 4u * 4u)) {
+        return false;
+    }
+    if (!AppendBytes(nrg1, "NRG1", 4u) || !AppendU16LE(nrg1, 4u) || !AppendU16LE(nrg1, 4u)) {
+        return false;
+    }
     for (uint32_t i = 0u; i < 4u * 4u; ++i) {
-        (void)nrg1.TryPushBack(255u);
-        (void)nrg1.TryPushBack(128u);
-        (void)nrg1.TryPushBack(64u);
-        (void)nrg1.TryPushBack(255u);
+        if (!nrg1.TryPushBack(255u) || !nrg1.TryPushBack(128u) || !nrg1.TryPushBack(64u) ||
+            !nrg1.TryPushBack(255u)) {
+            return false;
+        }
     }
 
     // 2. NBL1 + SPN1 payload (64B header + 24B page record + 32B capacity table + 8B skel + 8B atlas)
@@ -182,107 +218,109 @@ void BuildSpineNpacCatalog(AllocatorContext alloc, Array<uint8_t>& outCatalog, A
     const uint32_t capOff = pagesOff + pagesLen;
     const uint32_t capLen = 32u;
     const uint32_t totalSpnBody = capOff + capLen;
-    (void)spnWire.Reserve(4u + totalSpnBody);
-    AppendBytes(spnWire, "NBL1", 4u);
-    // SPN1 64-byte header matching SpineManifestView::Parse:
-    //  0..4: "SPN1", 4..6: version(1), 6: format(1), 7: res0(0), 8..12: totalBytes,
-    // 12..16: scale(1.0f), 16..22: exporter meta(0), 22..24: expRes(0),
-    // 24..28: capBits(0), 28..32: res1(0), 32..64: 4 contiguous section (start,len) pairs.
-    AppendBytes(spnWire, "SPN1", 4u);
-    AppendU16LE(spnWire, 1u);
-    (void)spnWire.TryPushBack(1u); // format = 1
-    (void)spnWire.TryPushBack(0u); // res0
-    AppendU32LE(spnWire, totalSpnBody);
-    AppendF32LE(spnWire, 1.0f);
-    for (uint32_t z = 0u; z < 6u; ++z) {
-        (void)spnWire.TryPushBack(0u);
+    if (!spnWire.Reserve(4u + totalSpnBody)) {
+        return false;
     }
-    AppendU16LE(spnWire, 0u); // expRes
-    AppendU32LE(spnWire, 0u); // capBits
-    AppendU32LE(spnWire, 0u); // res1
-    AppendU32LE(spnWire, skelOff);
-    AppendU32LE(spnWire, skelLen);
-    AppendU32LE(spnWire, atlasOff);
-    AppendU32LE(spnWire, atlasLen);
-    AppendU32LE(spnWire, pagesOff);
-    AppendU32LE(spnWire, pagesLen);
-    AppendU32LE(spnWire, capOff);
-    AppendU32LE(spnWire, capLen);
-    // Section 0: Skeleton bytes
-    AppendBytes(spnWire, skelData, skelLen);
-    // Section 1: Atlas bytes
-    AppendBytes(spnWire, atlasData, atlasLen);
-    // Section 2: Page record (24 bytes): textureGuid(8), width(4), height(4), 5 flags(<=1), 3 zero pad
-    AppendU64LE(spnWire, texGuid);
-    AppendU32LE(spnWire, 4u);
-    AppendU32LE(spnWire, 4u);
-    for (uint32_t z = 0u; z < 8u; ++z) {
-        (void)spnWire.TryPushBack(0u);
+    bool ok = AppendBytes(spnWire, "NBL1", 4u) &&
+              // SPN1 64-byte header matching SpineManifestView::Parse:
+              //  0..4: "SPN1", 4..6: version(1), 6: format(1), 7: res0(0), 8..12: totalBytes,
+              // 12..16: scale(1.0f), 16..22: exporter meta(0), 22..24: expRes(0),
+              // 24..28: capBits(0), 28..32: res1(0), 32..64: 4 contiguous section (start,len) pairs.
+              AppendBytes(spnWire, "SPN1", 4u) &&
+              AppendU16LE(spnWire, 1u) &&
+              spnWire.TryPushBack(1u) && // format = 1
+              spnWire.TryPushBack(0u) && // res0
+              AppendU32LE(spnWire, totalSpnBody) &&
+              AppendF32LE(spnWire, 1.0f);
+    for (uint32_t z = 0u; ok && z < 6u; ++z) {
+        ok = spnWire.TryPushBack(0u);
+    }
+    ok = ok && AppendU16LE(spnWire, 0u) && // expRes
+         AppendU32LE(spnWire, 0u) &&       // capBits
+         AppendU32LE(spnWire, 0u) &&       // res1
+         AppendU32LE(spnWire, skelOff) &&
+         AppendU32LE(spnWire, skelLen) &&
+         AppendU32LE(spnWire, atlasOff) &&
+         AppendU32LE(spnWire, atlasLen) &&
+         AppendU32LE(spnWire, pagesOff) &&
+         AppendU32LE(spnWire, pagesLen) &&
+         AppendU32LE(spnWire, capOff) &&
+         AppendU32LE(spnWire, capLen) &&
+         // Section 0: Skeleton bytes
+         AppendBytes(spnWire, skelData, skelLen) &&
+         // Section 1: Atlas bytes
+         AppendBytes(spnWire, atlasData, atlasLen) &&
+         // Section 2: Page record (24 bytes): textureGuid(8), width(4), height(4), 5 flags(<=1), 3 zero pad
+         AppendU64LE(spnWire, texGuid) &&
+         AppendU32LE(spnWire, 4u) &&
+         AppendU32LE(spnWire, 4u);
+    for (uint32_t z = 0u; ok && z < 8u; ++z) {
+        ok = spnWire.TryPushBack(0u);
     }
     // Section 3: Capacity table (32 bytes)
-    AppendU32LE(spnWire, 32u);
-    AppendU32LE(spnWire, 32u);
-    AppendU32LE(spnWire, 256u);
-    AppendU32LE(spnWire, 512u);
-    AppendU32LE(spnWire, 16u);
-    AppendU32LE(spnWire, 8u);
-    AppendU32LE(spnWire, 4u);
-    AppendU32LE(spnWire, 0u);
+    ok = ok && AppendU32LE(spnWire, 32u) && AppendU32LE(spnWire, 32u) && AppendU32LE(spnWire, 256u) &&
+         AppendU32LE(spnWire, 512u) && AppendU32LE(spnWire, 16u) && AppendU32LE(spnWire, 8u) &&
+         AppendU32LE(spnWire, 4u) && AppendU32LE(spnWire, 0u);
+    if (!ok) {
+        return false;
+    }
 
     // Build combined payload blob
     const uint64_t nrgOff = 0u;
     const uint32_t nrgLen = static_cast<uint32_t>(nrg1.Size());
     const uint64_t spnOff = nrgLen;
     const uint32_t spnLen = static_cast<uint32_t>(spnWire.Size());
-    (void)outPayload.Reserve(nrg1.Size() + spnWire.Size());
-    AppendBytes(outPayload, nrg1.Data(), nrg1.Size());
-    AppendBytes(outPayload, spnWire.Data(), spnWire.Size());
+    if (!outPayload.Reserve(nrg1.Size() + spnWire.Size()) ||
+        !AppendBytes(outPayload, nrg1.Data(), nrg1.Size()) ||
+        !AppendBytes(outPayload, spnWire.Data(), spnWire.Size())) {
+        return false;
+    }
 
     const LayoutDigest32 nrgSha = ComputeSha256(nrg1.AsSpan());
     const LayoutDigest32 spnSha = ComputeSha256(spnWire.AsSpan());
 
     // NPAC header (32B) + 2 records (160B) + 1 edge (4B) + 1 root (4B) = 200B
-    (void)outCatalog.Reserve(200u);
-    AppendBytes(outCatalog, "NPAC", 4u);
-    AppendU16LE(outCatalog, 1u); // major
-    AppendU16LE(outCatalog, 0u); // minor
-    AppendU32LE(outCatalog, 0u); // features
-    AppendU32LE(outCatalog, 2u); // recordCount
-    AppendU32LE(outCatalog, 1u); // edgeCount
-    AppendU32LE(outCatalog, 1u); // rootCount
-    AppendU32LE(outCatalog, 0u);
-    AppendU32LE(outCatalog, 0u);
-
-    // Record 0: TextureNrg1 (kind=1, bodyVer=1)
-    AppendU64LE(outCatalog, texGuid);
-    AppendU32LE(outCatalog, 0u);
-    AppendU16LE(outCatalog, static_cast<uint16_t>(PresentationAssetKind::Nrg1Texture));
-    AppendU16LE(outCatalog, 1u);
-    AppendU64LE(outCatalog, 1u);
-    AppendU64LE(outCatalog, nrgOff);
-    AppendU32LE(outCatalog, nrgLen);
-    AppendU32LE(outCatalog, 0u); // edgeStart
-    AppendU32LE(outCatalog, 0u); // edgeCount
-    AppendU32LE(outCatalog, 0u); // reserved
-    AppendBytes(outCatalog, nrgSha.bytes.Data(), 32u);
-
-    // Record 1: Spine SPN1 (kind=8, bodyVer=1)
-    AppendU64LE(outCatalog, spnGuid);
-    AppendU32LE(outCatalog, 0u);
-    AppendU16LE(outCatalog, static_cast<uint16_t>(PresentationAssetKind::Spn1Spine));
-    AppendU16LE(outCatalog, 1u);
-    AppendU64LE(outCatalog, 1u);
-    AppendU64LE(outCatalog, spnOff);
-    AppendU32LE(outCatalog, spnLen);
-    AppendU32LE(outCatalog, 0u); // edgeStart
-    AppendU32LE(outCatalog, 1u); // edgeCount
-    AppendU32LE(outCatalog, 0u); // reserved
-    AppendBytes(outCatalog, spnSha.bytes.Data(), 32u);
-
-    // Edge 0 -> Record 0
-    AppendU32LE(outCatalog, 0u);
-    // Root 0 -> Record 1
-    AppendU32LE(outCatalog, 1u);
+    if (!outCatalog.Reserve(200u)) {
+        return false;
+    }
+    ok = AppendBytes(outCatalog, "NPAC", 4u) &&
+         AppendU16LE(outCatalog, 1u) && // major
+         AppendU16LE(outCatalog, 0u) && // minor
+         AppendU32LE(outCatalog, 0u) && // features
+         AppendU32LE(outCatalog, 2u) && // recordCount
+         AppendU32LE(outCatalog, 1u) && // edgeCount
+         AppendU32LE(outCatalog, 1u) && // rootCount
+         AppendU32LE(outCatalog, 0u) &&
+         AppendU32LE(outCatalog, 0u) &&
+         // Record 0: TextureNrg1 (kind=1, bodyVer=1)
+         AppendU64LE(outCatalog, texGuid) &&
+         AppendU32LE(outCatalog, 0u) &&
+         AppendU16LE(outCatalog, static_cast<uint16_t>(PresentationAssetKind::Nrg1Texture)) &&
+         AppendU16LE(outCatalog, 1u) &&
+         AppendU64LE(outCatalog, 1u) &&
+         AppendU64LE(outCatalog, nrgOff) &&
+         AppendU32LE(outCatalog, nrgLen) &&
+         AppendU32LE(outCatalog, 0u) && // edgeStart
+         AppendU32LE(outCatalog, 0u) && // edgeCount
+         AppendU32LE(outCatalog, 0u) && // reserved
+         AppendBytes(outCatalog, nrgSha.bytes.Data(), 32u) &&
+         // Record 1: Spine SPN1 (kind=8, bodyVer=1)
+         AppendU64LE(outCatalog, spnGuid) &&
+         AppendU32LE(outCatalog, 0u) &&
+         AppendU16LE(outCatalog, static_cast<uint16_t>(PresentationAssetKind::Spn1Spine)) &&
+         AppendU16LE(outCatalog, 1u) &&
+         AppendU64LE(outCatalog, 1u) &&
+         AppendU64LE(outCatalog, spnOff) &&
+         AppendU32LE(outCatalog, spnLen) &&
+         AppendU32LE(outCatalog, 0u) && // edgeStart
+         AppendU32LE(outCatalog, 1u) && // edgeCount
+         AppendU32LE(outCatalog, 0u) && // reserved
+         AppendBytes(outCatalog, spnSha.bytes.Data(), 32u) &&
+         // Edge 0 -> Record 0
+         AppendU32LE(outCatalog, 0u) &&
+         // Root 0 -> Record 1
+         AppendU32LE(outCatalog, 1u);
+    return ok && outCatalog.Size() == 200u;
 }
 
 // Script host that spawns two sprites sharing identical BlendMode2D::Alpha and texture,
@@ -396,7 +434,9 @@ Result<void> TestSpineValidator(void* ctx, uint16_t bodyVersion, Span<const uint
     if (c == nullptr) {
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("TD025.Test"), StringView("null ctx")});
     }
-    ++c->calls;
+    if (c->calls < UINT32_MAX) {
+        ++c->calls;
+    }
     if (bodyVersion != 1u || spn1Body.Size() < 64u || memcmp(spn1Body.Data(), "SPN1", 4u) != 0) {
         return Result<void>::Failure(
             Error{ErrorCode::IncompatibleContent, StringView("TD025.Test"), StringView("bad SPN1 header in hook")});
@@ -410,7 +450,7 @@ Result<void> TestSpineValidator(void* ctx, uint16_t bodyVersion, Span<const uint
 
 Result<void> TestMaterialBodyValidator(void* ctx, uint16_t, Span<const uint8_t>) noexcept {
     auto* c = static_cast<SpineHookCounter*>(ctx);
-    if (c != nullptr) {
+    if (c != nullptr && c->materialHookCalls < UINT32_MAX) {
         ++c->materialHookCalls;
     }
     return Result<void>::Success();
@@ -418,10 +458,24 @@ Result<void> TestMaterialBodyValidator(void* ctx, uint16_t, Span<const uint8_t>)
 
 Result<void> TestEffectBodyValidator(void* ctx, uint16_t, Span<const uint8_t>) noexcept {
     auto* c = static_cast<SpineHookCounter*>(ctx);
-    if (c != nullptr) {
+    if (c != nullptr && c->effectHookCalls < UINT32_MAX) {
         ++c->effectHookCalls;
     }
     return Result<void>::Success();
+}
+
+[[nodiscard]] bool IsHex64(const char* s) noexcept {
+    if (s == nullptr || strlen(s) != 64u) {
+        return false;
+    }
+    for (size_t i = 0u; i < 64u; ++i) {
+        const char ch = s[i];
+        const bool isHex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+        if (!isHex) {
+            return false;
+        }
+    }
+    return true;
 }
 
 struct MaterialDigestInputs {
@@ -443,6 +497,9 @@ struct MaterialDigestInputs {
 };
 
 [[nodiscard]] bool ReadMaterialDigestMetaFile(const char* path, MaterialDigestInputs& out) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
 #if defined(_MSC_VER)
     FILE* f = nullptr;
     if (fopen_s(&f, path, "rb") != 0 || f == nullptr) {
@@ -461,34 +518,48 @@ struct MaterialDigestInputs {
             return false;
         }
         size_t len = strlen(lines[i]);
+        if (len == sizeof(lines[i]) - 1u && lines[i][len - 1u] != '\n') {
+            fclose(f);
+            return false;
+        }
         while (len > 0u && (lines[i][len - 1u] == '\n' || lines[i][len - 1u] == '\r')) {
             lines[i][--len] = '\0';
+        }
+        if (len == 0u) {
+            fclose(f);
+            return false;
         }
     }
     fclose(f);
 
-    auto copyStr = [](char* dst, size_t cap, const char* src) noexcept {
+    auto copyStr = [](char* dst, size_t cap, const char* src) noexcept -> bool {
         const size_t n = strlen(src);
-        const size_t m = n < (cap - 1u) ? n : (cap - 1u);
-        memcpy(dst, src, m);
-        dst[m] = '\0';
+        if (n >= cap) {
+            return false;
+        }
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+        return true;
     };
-    copyStr(out.matIdA, sizeof(out.matIdA), lines[0]);
-    copyStr(out.passIdA, sizeof(out.passIdA), lines[1]);
-    copyStr(out.vsHexA, sizeof(out.vsHexA), lines[2]);
-    copyStr(out.fsHexA, sizeof(out.fsHexA), lines[3]);
-    copyStr(out.matHexA, sizeof(out.matHexA), lines[4]);
-    copyStr(out.mapHexA, sizeof(out.mapHexA), lines[5]);
-    copyStr(out.vertHexA, sizeof(out.vertHexA), lines[6]);
-
-    copyStr(out.matIdB, sizeof(out.matIdB), lines[7]);
-    copyStr(out.passIdB, sizeof(out.passIdB), lines[8]);
-    copyStr(out.vsHexB, sizeof(out.vsHexB), lines[9]);
-    copyStr(out.fsHexB, sizeof(out.fsHexB), lines[10]);
-    copyStr(out.matHexB, sizeof(out.matHexB), lines[11]);
-    copyStr(out.mapHexB, sizeof(out.mapHexB), lines[12]);
-    copyStr(out.vertHexB, sizeof(out.vertHexB), lines[13]);
-    return true;
+    if (!copyStr(out.matIdA, sizeof(out.matIdA), lines[0]) ||
+        !copyStr(out.passIdA, sizeof(out.passIdA), lines[1]) ||
+        !copyStr(out.vsHexA, sizeof(out.vsHexA), lines[2]) ||
+        !copyStr(out.fsHexA, sizeof(out.fsHexA), lines[3]) ||
+        !copyStr(out.matHexA, sizeof(out.matHexA), lines[4]) ||
+        !copyStr(out.mapHexA, sizeof(out.mapHexA), lines[5]) ||
+        !copyStr(out.vertHexA, sizeof(out.vertHexA), lines[6]) ||
+        !copyStr(out.matIdB, sizeof(out.matIdB), lines[7]) ||
+        !copyStr(out.passIdB, sizeof(out.passIdB), lines[8]) ||
+        !copyStr(out.vsHexB, sizeof(out.vsHexB), lines[9]) ||
+        !copyStr(out.fsHexB, sizeof(out.fsHexB), lines[10]) ||
+        !copyStr(out.matHexB, sizeof(out.matHexB), lines[11]) ||
+        !copyStr(out.mapHexB, sizeof(out.mapHexB), lines[12]) ||
+        !copyStr(out.vertHexB, sizeof(out.vertHexB), lines[13])) {
+        return false;
+    }
+    return IsHex64(out.vsHexA) && IsHex64(out.fsHexA) && IsHex64(out.matHexA) && IsHex64(out.mapHexA) &&
+           IsHex64(out.vertHexA) && IsHex64(out.vsHexB) && IsHex64(out.fsHexB) && IsHex64(out.matHexB) &&
+           IsHex64(out.mapHexB) && IsHex64(out.vertHexB);
 }
 
 [[nodiscard]] bool AuditLogContainsCreatedPipeline(const NullDevice& dev, uint64_t pipelineRawHandle) noexcept {
@@ -506,7 +577,7 @@ struct MaterialDigestInputs {
     const Span<const NullAuditEvent> log = dev.AuditLog();
     uint32_t count = 0u;
     for (size_t i = 0u; i < log.Size(); ++i) {
-        if (log[i].op == NullAuditOp::Command && log[i].a == static_cast<u64>(op)) {
+        if (log[i].op == NullAuditOp::Command && log[i].a == static_cast<u64>(op) && count < UINT32_MAX) {
             ++count;
         }
     }
@@ -543,10 +614,10 @@ int main(int argc, char** argv) {
     }
 
     Array<uint8_t> emptyNpac32(alloc);
-    BuildEmptyNpac32(emptyNpac32);
+    TD025_CHECK(BuildEmptyNpac32(emptyNpac32));
     Array<uint8_t> spineCat(alloc);
     Array<uint8_t> spinePayload(alloc);
-    BuildSpineNpacCatalog(alloc, spineCat, spinePayload);
+    TD025_CHECK(BuildSpineNpacCatalog(alloc, spineCat, spinePayload));
 
     DeviceDesc devDesc{};
     devDesc.backend = BackendType::Null;
@@ -627,7 +698,8 @@ int main(int argc, char** argv) {
     coldReq.validation.validateEffect = &TestEffectBodyValidator;
 
     Result<void> coldRes = app.AutoMountPresentationPackage(coldReq);
-    const double tNormalMountUs = NowUs() - tNormalStartUs;
+    const double tNormalMountEndUs = NowUs();
+    const double tNormalMountUs = tNormalMountEndUs >= tNormalStartUs ? (tNormalMountEndUs - tNormalStartUs) : 0.0;
     if (coldRes.IsErr()) {
         fprintf(stderr, "DIAG coldRes err code=%u pos=%u msg=%.*s\n", static_cast<unsigned>(coldRes.Code()),
                 coldRes.GetError().position, static_cast<int>(coldRes.GetError().message.Size()),
@@ -843,21 +915,91 @@ int main(int argc, char** argv) {
     // ========================================================================
     // DIMENSION 3: FAILURE — Reject Before Activation, Active Set Preserved, Zero GPU/Heap Leaks
     // ========================================================================
-    // 3a. Malformed NPAC catalog (corrupted magic)
+    // 3a. Malformed / truncated NPAC catalog, truncated payload, corrupt shader manifest & .nvsh, ABI guards
     {
         Array<uint8_t> badCat(alloc);
         TD025_CHECK(badCat.Reserve(npacCatalogBytes.Size()));
-        AppendBytes(badCat, npacCatalogBytes.Data(), npacCatalogBytes.Size());
+        TD025_CHECK(AppendBytes(badCat, npacCatalogBytes.Data(), npacCatalogBytes.Size()));
         badCat.Data()[0] ^= 0xFFu;
         PresentationAutoMountRequest badReq = coldReq;
         badReq.catalogBytes = badCat.AsSpan();
         badReq.shaderManifestV2Bytes = {};
+        badReq.singleShaderBundleBytes = {};
         badReq.projectMaterials = {};
         Result<void> r = app.AutoMountPresentationPackage(badReq);
         TD025_CHECK(r.IsErr() && r.Code() == ErrorCode::IncompatibleContent);
+
+        // Truncated NPAC header (< 32B) fails closed
+        if (npacCatalogBytes.Size() >= 16u) {
+            PresentationAutoMountRequest truncCat = badReq;
+            truncCat.catalogBytes = Span<const uint8_t>(npacCatalogBytes.Data(), 16u);
+            Result<void> rTrunc = app.AutoMountPresentationPackage(truncCat);
+            TD025_CHECK(rTrunc.IsErr());
+        }
+
+        // Truncated NPAC payload (1 byte short) fails closed
+        if (npacPayloadBytes.Size() > 1u) {
+            PresentationAutoMountRequest truncPay = badReq;
+            truncPay.catalogBytes = npacCatalogBytes.AsSpan();
+            truncPay.payloadBytes = Span<const uint8_t>(npacPayloadBytes.Data(), npacPayloadBytes.Size() - 1u);
+            Result<void> rPay = app.AutoMountPresentationPackage(truncPay);
+            TD025_CHECK(rPay.IsErr());
+        }
+
+        // Corrupt shader manifest v2 JSON fails closed
+        static constexpr uint8_t kCorruptManifestJson[] = {'{', '"', 's', 't', 'a', 'g', 'e', 's'};
+        Result<void> rCorruptJson = app.RegisterProjectMaterialsFromPackage(
+            Span<const uint8_t>(kCorruptManifestJson, sizeof(kCorruptManifestJson)), nvshBytes.AsSpan(), {},
+            Span<const ProjectMaterialMountSpec>(twoMats, 2u), false, StringView("arena"));
+        TD025_CHECK(rCorruptJson.IsErr());
+
+        // Corrupt .nvsh shader bundle (flipped magic bytes) fails closed
+        Array<uint8_t> badNvsh(alloc);
+        TD025_CHECK(badNvsh.Reserve(nvshBytes.Size()));
+        TD025_CHECK(AppendBytes(badNvsh, nvshBytes.Data(), nvshBytes.Size()));
+        if (badNvsh.Size() >= 4u) {
+            badNvsh.Data()[0] ^= 0xFFu;
+            badNvsh.Data()[1] ^= 0xFFu;
+        }
+        Result<void> rBadNvsh = app.RegisterProjectMaterialsFromPackage(
+            prewarmBytes.AsSpan(), badNvsh.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(twoMats, 2u),
+            false, StringView("arena"));
+        TD025_CHECK(rBadNvsh.IsErr());
+
+        // ABI contract guards: shader package digest mismatch, malformed hex, materials without manifest,
+        // official Spine requirement when disabled, and out-of-range effect execution mode.
+        PresentationAutoMountRequest digestMismatch = coldReq;
+        digestMismatch.mountCatalog = false;
+        digestMismatch.expectedShaderPackageSha256Hex =
+            StringView("1111111111111111111111111111111111111111111111111111111111111111");
+        Result<void> rSha = app.AutoMountPresentationPackage(digestMismatch);
+        TD025_CHECK(rSha.IsErr() && rSha.Code() == ErrorCode::VersionMismatch);
+
+        PresentationAutoMountRequest badHexReq = coldReq;
+        badHexReq.mountCatalog = false;
+        badHexReq.expectedApiSchemaSha256Hex = StringView("deadbeef");
+        Result<void> rHex = app.AutoMountPresentationPackage(badHexReq);
+        TD025_CHECK(rHex.IsErr() && rHex.Code() == ErrorCode::InvalidArgument);
+
+        PresentationAutoMountRequest noManifestReq{};
+        noManifestReq.mountCatalog = false;
+        noManifestReq.projectMaterials = Span<const ProjectMaterialMountSpec>(twoMats, 1u);
+        Result<void> rNoMan = app.AutoMountPresentationPackage(noManifestReq);
+        TD025_CHECK(rNoMan.IsErr() && rNoMan.Code() == ErrorCode::InvalidArgument);
+
+        PresentationAutoMountRequest offSpineReq{};
+        offSpineReq.requireOfficialSpineVendor = true;
+        offSpineReq.enableSpine = false;
+        Result<void> rOffSpine = app.AutoMountPresentationPackage(offSpineReq);
+        TD025_CHECK(rOffSpine.IsErr() && rOffSpine.Code() == ErrorCode::UnsupportedPlatform);
+
+        PresentationAutoMountRequest badModeReq{};
+        badModeReq.defaultEffectMode = static_cast<PresentationEffectMode>(99u);
+        Result<void> rBadMode = app.AutoMountPresentationPackage(badModeReq);
+        TD025_CHECK(rBadMode.IsErr() && rBadMode.Code() == ErrorCode::InvalidArgument);
     }
 
-    // 3b. Layout-digest mismatch (tamper single hex nibble in materialLayoutSha256 & fsLayoutSha256)
+    // 3b. Layout-digest mismatch (materialLayout, fsLayout, vsLayout, mapping, vertexLayout & malformed hex)
     {
         ProjectMaterialMountSpec badDigestMats[2] = {twoMats[0], twoMats[1]};
         char tamperedHex[65]{};
@@ -879,9 +1021,49 @@ int main(int argc, char** argv) {
             prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(badDigestMats, 2u),
             false, StringView("arena"));
         TD025_CHECK(r.IsErr() && r.Code() == ErrorCode::IncompatibleContent);
+
+        // Also test vsLayoutSha256, mappingSha256, vertexLayoutSha256 mismatch & malformed hex length
+        char tamperedVs[65]{};
+        memcpy(tamperedVs, matDigests.vsHexA, 65u);
+        tamperedVs[0] = (tamperedVs[0] == '0') ? '1' : '0';
+        badDigestMats[0] = twoMats[0];
+        badDigestMats[1] = twoMats[1];
+        badDigestMats[0].expectedVsLayoutSha256Hex = StringView(tamperedVs);
+        r = app.RegisterProjectMaterialsFromPackage(
+            prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(badDigestMats, 2u),
+            false, StringView("arena"));
+        TD025_CHECK(r.IsErr() && r.Code() == ErrorCode::IncompatibleContent);
+
+        char tamperedMap[65]{};
+        memcpy(tamperedMap, matDigests.mapHexA, 65u);
+        tamperedMap[0] = (tamperedMap[0] == '0') ? '1' : '0';
+        badDigestMats[0] = twoMats[0];
+        badDigestMats[0].expectedMappingSha256Hex = StringView(tamperedMap);
+        r = app.RegisterProjectMaterialsFromPackage(
+            prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(badDigestMats, 2u),
+            false, StringView("arena"));
+        TD025_CHECK(r.IsErr() && r.Code() == ErrorCode::IncompatibleContent);
+
+        char tamperedVert[65]{};
+        memcpy(tamperedVert, matDigests.vertHexB, 65u);
+        tamperedVert[63] = (tamperedVert[63] == 'f') ? 'e' : 'f';
+        badDigestMats[0] = twoMats[0];
+        badDigestMats[1].expectedVertexLayoutSha256Hex = StringView(tamperedVert);
+        r = app.RegisterProjectMaterialsFromPackage(
+            prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(badDigestMats, 2u),
+            false, StringView("arena"));
+        TD025_CHECK(r.IsErr() && r.Code() == ErrorCode::IncompatibleContent);
+
+        badDigestMats[0] = twoMats[0];
+        badDigestMats[1] = twoMats[1];
+        badDigestMats[0].expectedMaterialLayoutSha256Hex = StringView(matDigests.matHexA, 63u);
+        r = app.RegisterProjectMaterialsFromPackage(
+            prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(badDigestMats, 2u),
+            false, StringView("arena"));
+        TD025_CHECK(r.IsErr());
     }
 
-    // 3c. Missing shader pass
+    // 3c. Missing shader pass, duplicate slotId, slotId==0, and stale/invalid ResolvePipeline bounds
     {
         ProjectMaterialMountSpec missingPass[2] = {twoMats[0], twoMats[1]};
         missingPass[1].materialId = StringView("project.does_not_exist");
@@ -889,6 +1071,24 @@ int main(int argc, char** argv) {
             prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(missingPass, 2u),
             false, StringView("arena"));
         TD025_CHECK(r.IsErr() && r.Code() == ErrorCode::NotFound);
+
+        ProjectMaterialMountSpec dupSlot[2] = {twoMats[0], twoMats[1]};
+        dupSlot[1].materialSlotId = dupSlot[0].materialSlotId;
+        Result<void> rDup = app.RegisterProjectMaterialsFromPackage(
+            prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(dupSlot, 2u),
+            false, StringView("arena"));
+        TD025_CHECK(rDup.IsErr());
+
+        ProjectMaterialMountSpec emptyPass = twoMats[0];
+        emptyPass.passId = StringView();
+        Result<void> rEmptyPass = app.RegisterProjectMaterialsFromPackage(
+            prewarmBytes.AsSpan(), nvshBytes.AsSpan(), {}, Span<const ProjectMaterialMountSpec>(&emptyPass, 1u),
+            false, StringView("arena"));
+        TD025_CHECK(rEmptyPass.IsErr());
+
+        TD025_CHECK(matReg->ResolvePipeline(0u, app.ActiveDeviceGeneration(), false).IsErr());
+        TD025_CHECK(matReg->ResolvePipeline(999u, app.ActiveDeviceGeneration(), false).IsErr());
+        TD025_CHECK(matReg->ResolvePipeline(1u, app.ActiveDeviceGeneration() + 1u, false).IsErr());
     }
 
     // 3d. Reserved Runtime2D. prefix rejected
@@ -958,9 +1158,11 @@ int main(int argc, char** argv) {
     rep = app.QueryPresentationAutoMountReport();
     TD025_CHECK(rep.activeMaterialCount == 0u);
     TD025_CHECK(rep.staleMaterialCount == 2u);
-    // Drawing while lost MUST fail closed with DeviceLost.
+    // Drawing while lost MUST fail closed with DeviceLost; null RebindDevice MUST fail closed preserving lost state.
     Result<void> lostDraw = app.RenderFrame();
     TD025_CHECK(lostDraw.IsErr() && lostDraw.Code() == ErrorCode::DeviceLost);
+    TD025_CHECK(app.RebindDevice(nullptr).IsErr());
+    TD025_CHECK(app.IsDeviceLost());
 
     // 4c. Rebind onto brand-new NullDevice #2 WITHOUT any manual RebindRuntimeMaterialPipeline call!
     const double tRebindStartUs = NowUs();
@@ -971,7 +1173,8 @@ int main(int argc, char** argv) {
     Unique<NullDevice> device2 = std::move(dev2Res.Value());
 
     Result<void> rebind1 = app.RebindDevice(device2.Get());
-    const double tRebind1Us = NowUs() - tRebindStartUs;
+    const double tRebindEndUs = NowUs();
+    const double tRebind1Us = tRebindEndUs >= tRebindStartUs ? (tRebindEndUs - tRebindStartUs) : 0.0;
     TD025_CHECK(rebind1.IsOk());
     TD025_CHECK(!app.IsDeviceLost());
     TD025_CHECK(device1->Stats().liveResources == 0u);
@@ -1050,19 +1253,25 @@ int main(int argc, char** argv) {
 
     const uint64_t finalAllocCount = heapAlloc.ActiveCount();
     const uint64_t finalAllocBytes = heapAlloc.ActiveBytes();
+    const uint64_t finalInvalidDeallocs = heapAlloc.InvalidDeallocationCount();
     TD025_CHECK(finalAllocCount == 0u);
     TD025_CHECK(finalAllocBytes == 0u);
+    TD025_CHECK(finalInvalidDeallocs == 0u);
 
-    if (g_failures == 0) {
+    if (g_failures == 0u) {
         printf("PASS nova_td025_auto_mount_tests [HOST_NULL_DEVICE] "
-               "coldMountUs=%.1f rebindUs=%.1f activeHeapBytes=%llu totalAllocs=%llu "
-               "dev2Pipelines=%llu dev3Pipelines=%llu finalAllocCount=%llu finalAllocBytes=%llu\n",
-               tNormalMountUs, tRebind1Us, static_cast<unsigned long long>(activeHeapBytesBeforeShutdown),
+               "checks=%llu coldMountUs=%.1f rebindUs=%.1f activeHeapBytes=%llu totalAllocs=%llu "
+               "dev2Pipelines=%llu dev3Pipelines=%llu finalAllocCount=%llu finalAllocBytes=%llu "
+               "invalidDeallocs=%llu\n",
+               static_cast<unsigned long long>(g_checks), tNormalMountUs, tRebind1Us,
+               static_cast<unsigned long long>(activeHeapBytesBeforeShutdown),
                static_cast<unsigned long long>(totalAllocs),
                static_cast<unsigned long long>(peakLiveGpuDev2), static_cast<unsigned long long>(peakLiveGpuDev3),
-               static_cast<unsigned long long>(finalAllocCount), static_cast<unsigned long long>(finalAllocBytes));
+               static_cast<unsigned long long>(finalAllocCount), static_cast<unsigned long long>(finalAllocBytes),
+               static_cast<unsigned long long>(finalInvalidDeallocs));
         return 0;
     }
-    fprintf(stderr, "FAIL nova_td025_auto_mount_tests (%d failures)\n", g_failures);
+    fprintf(stderr, "FAIL nova_td025_auto_mount_tests (%u failures, %llu checks)\n", g_failures,
+            static_cast<unsigned long long>(g_checks));
     return 1;
 }

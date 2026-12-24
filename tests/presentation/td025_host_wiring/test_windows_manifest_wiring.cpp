@@ -3,9 +3,11 @@
 // Windows D3D12 packages (Normal, Boundary, Failure, Recovery, Real host timing).
 // Strictly zero-STL (ADR-0012).
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <utility>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -27,12 +29,18 @@ using namespace nova::runtime2d;
 using namespace nova::runtime2d::presentation;
 using namespace nova::windows;
 
-int g_failures = 0;
+uint64_t g_checks = 0u;
+uint32_t g_failures = 0u;
 
 void CheckImpl(bool cond, const char* expr, int line) noexcept {
+    if (g_checks < UINT64_MAX) {
+        ++g_checks;
+    }
     if (!cond) {
         fprintf(stderr, "FAIL [line %d]: %s\n", line, expr);
-        ++g_failures;
+        if (g_failures < UINT32_MAX) {
+            ++g_failures;
+        }
     }
 }
 
@@ -41,14 +49,19 @@ void CheckImpl(bool cond, const char* expr, int line) noexcept {
 uint64_t NowUs() noexcept {
 #if defined(_WIN32)
     LARGE_INTEGER freq{}, counter{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&counter);
-    if (freq.QuadPart <= 0) {
+    if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&counter) || freq.QuadPart <= 0 ||
+        counter.QuadPart < 0) {
         return 0u;
     }
     const uint64_t q = static_cast<uint64_t>(counter.QuadPart);
     const uint64_t f = static_cast<uint64_t>(freq.QuadPart);
-    return (q / f) * 1000000u + ((q % f) * 1000000u) / f;
+    const uint64_t whole = q / f;
+    if (whole > UINT64_MAX / 1000000u) {
+        return UINT64_MAX;
+    }
+    const uint64_t remUs = ((q % f) * 1000000u) / f;
+    const uint64_t wholeUs = whole * 1000000u;
+    return (remUs > UINT64_MAX - wholeUs) ? UINT64_MAX : (wholeUs + remUs);
 #else
     return 0u;
 #endif
@@ -176,7 +189,28 @@ int main(int argc, char** argv) {
             TD025_CHECK(tel.materialActiveCount == 2u);
             TD025_CHECK(tel.materialStaleCount == 0u);
 
-            // First frame succeeds cleanly after cold-start wiring.
+            // Active-state rollback preservation: corrupt/tampered/bad-material reload attempts MUST fail closed
+            // without corrupting the already-mounted catalog or active custom materials.
+            const StringView activeRollbackDirs[] = {corruptManifestDir, tamperedNpacDir, badMatDir};
+            for (size_t ri = 0u; ri < sizeof(activeRollbackDirs) / sizeof(activeRollbackDirs[0]); ++ri) {
+                WindowsColdStartState rollbackState{};
+                Result<void> badReload =
+                    LoadAndWireWindowsPackagePresentation(app, activeRollbackDirs[ri], rollbackState, heap.Context(), true);
+                TD025_CHECK(badReload.IsErr());
+                TD025_CHECK(!rollbackState.manifestLoaded);
+                TD025_CHECK(!rollbackState.catalogMounted);
+                const RuntimePresentationTelemetry postTel = QueryRuntimePresentationTelemetry(app);
+                TD025_CHECK(postTel.catalogMounted);
+                TD025_CHECK(postTel.catalogRecordCount == state.catalogRecordCount);
+                TD025_CHECK(postTel.materialActiveCount == 2u);
+                TD025_CHECK(postTel.materialStaleCount == 0u);
+            }
+
+            // Worker config pre-read parity: populated package succeeds, corrupt manifest fails closed.
+            TD025_CHECK(LoadWindowsManifestWorkerConfig(populatedDir, heap.Context()).IsOk());
+            TD025_CHECK(LoadWindowsManifestWorkerConfig(corruptManifestDir, heap.Context()).IsErr());
+
+            // First frame succeeds cleanly after cold-start wiring & rejected reload attempts.
             (void)dev1->WaitIdle();
             TD025_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
             const uint64_t committedTick = app.Snapshot().simTick;
@@ -184,6 +218,8 @@ int main(int argc, char** argv) {
 
             // RECOVERY: Device lost -> materials marked stale -> RebindDevice + RebindWindowsColdStartPresentation.
             app.OnDeviceLost();
+            TD025_CHECK(app.IsDeviceLost());
+            TD025_CHECK(app.RebindDevice(nullptr).IsErr());
             TD025_CHECK(app.IsDeviceLost());
             tel = QueryRuntimePresentationTelemetry(app);
             TD025_CHECK(tel.materialActiveCount == 0u);
@@ -202,6 +238,7 @@ int main(int argc, char** argv) {
             rebindUs = (r1 >= r0) ? (r1 - r0) : 0u;
             TD025_CHECK(rbPres.IsOk());
             TD025_CHECK(state.rebindCount == 1u);
+            TD025_CHECK(dev1->Stats().liveResources == 0u);
 
             tel = QueryRuntimePresentationTelemetry(app);
             TD025_CHECK(tel.materialActiveCount == 2u);
@@ -216,7 +253,26 @@ int main(int argc, char** argv) {
             TD025_CHECK(app.StepFixedTicks(1u).IsOk());
             TD025_CHECK(app.Snapshot().simTick == committedTick + 1u);
 
+            // Second consecutive device loss + rebind onto dev3 proves repeatable clean recovery.
+            app.OnDeviceLost();
+            TD025_CHECK(app.IsDeviceLost());
+            Result<Unique<NullDevice>> dev3Res = NullDevice::Create(heap.Context(), devDesc);
+            TD025_CHECK(dev3Res.IsOk() && static_cast<bool>(dev3Res.Value()));
+            Unique<NullDevice> dev3 = std::move(dev3Res.Value());
+            TD025_CHECK(app.RebindDevice(dev3.Get()).IsOk());
+            TD025_CHECK(RebindWindowsColdStartPresentation(app, state, dev3.Get()).IsOk());
+            TD025_CHECK(state.rebindCount == 2u);
+            TD025_CHECK(dev2->Stats().liveResources == 0u);
+            tel = QueryRuntimePresentationTelemetry(app);
+            TD025_CHECK(tel.materialActiveCount == 2u);
+            TD025_CHECK(tel.materialStaleCount == 0u);
+            (void)dev3->WaitIdle();
+            TD025_CHECK(app.RenderFrame().IsOk());
+
             app.Shutdown();
+            TD025_CHECK(dev1->Stats().liveResources == 0u);
+            TD025_CHECK(dev2->Stats().liveResources == 0u);
+            TD025_CHECK(dev3->Stats().liveResources == 0u);
         }
         TD025_CHECK(heap.ActiveCount() == 0u);
         TD025_CHECK(heap.ActiveBytes() == 0u);
@@ -225,7 +281,7 @@ int main(int argc, char** argv) {
 
     // ------------------------------------------------------------------------
     // 2. BOUNDARY: Explicit empty catalog (32B NPAC, 0B payload), optional missing manifest,
-    //              and enhanced Windows D3D12 profile (Spine + Compute enabled)
+    //              enhanced Windows D3D12 profile (Spine + Compute), and ABI/theme/state bounds
     // ------------------------------------------------------------------------
     {
         HeapAllocator heap;
@@ -251,8 +307,9 @@ int main(int argc, char** argv) {
             TD025_CHECK(tel.explicitEmptyCatalog);
             TD025_CHECK(tel.catalogRecordCount == 0u);
             app.Shutdown();
+            TD025_CHECK(dev->Stats().liveResources == 0u);
         }
-        TD025_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+        TD025_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
     }
 
     {
@@ -275,8 +332,9 @@ int main(int argc, char** argv) {
             TD025_CHECK(state.computeEnabled);
             TD025_CHECK(state.computeDrawMode == EnhancedComputeDrawMode::DirectInstanced);
             app.Shutdown();
+            TD025_CHECK(dev->Stats().liveResources == 0u);
         }
-        TD025_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+        TD025_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
     }
 
     // Legacy standalone mode without manifest when requireManifest=false and no explicitPackageDir.
@@ -294,14 +352,67 @@ int main(int argc, char** argv) {
             TD025_CHECK(!state.manifestLoaded);
             TD025_CHECK(!state.catalogMounted);
             app.Shutdown();
+            TD025_CHECK(dev->Stats().liveResources == 0u);
         }
-        TD025_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+        TD025_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+    }
+
+    // ABI & parser boundary checks: UI theme ID validation, corrupt/traversal theme JSON, and state Reset/Unload.
+    {
+        TD025_CHECK(IsValidWindowsUiThemeId(StringView("default")));
+        TD025_CHECK(IsValidWindowsUiThemeId(StringView("dark_v2.1-a")));
+        char maxTheme63[64]{};
+        memset(maxTheme63, 'a', 63u);
+        maxTheme63[63] = '\0';
+        TD025_CHECK(IsValidWindowsUiThemeId(StringView(maxTheme63, 63u)));
+        char overTheme64[65]{};
+        memset(overTheme64, 'a', 64u);
+        overTheme64[64] = '\0';
+        TD025_CHECK(!IsValidWindowsUiThemeId(StringView(overTheme64, 64u)));
+        TD025_CHECK(!IsValidWindowsUiThemeId(StringView()));
+        TD025_CHECK(!IsValidWindowsUiThemeId(StringView(".hidden")));
+        TD025_CHECK(!IsValidWindowsUiThemeId(StringView("-leading-dash")));
+        TD025_CHECK(!IsValidWindowsUiThemeId(StringView("a..b")));
+        TD025_CHECK(!IsValidWindowsUiThemeId(StringView("dir/theme")));
+        TD025_CHECK(!IsValidWindowsUiThemeId(StringView("bad\x01id", 6u)));
+
+        Result<WindowsManifestUiThemeConfig> emptyUi = ParseWindowsManifestUiThemeConfig(StringView("{}"));
+        TD025_CHECK(emptyUi.IsOk() && !emptyUi.Value().hasUiBlock && !emptyUi.Value().hasDefaultTheme);
+        Result<WindowsManifestUiThemeConfig> validUi = ParseWindowsManifestUiThemeConfig(
+            StringView("{\"ui\":{\"defaultTheme\":\"dark_v1\",\"themesJson\":\"ui/themes.json\"}}"));
+        TD025_CHECK(validUi.IsOk() && validUi.Value().hasUiBlock && validUi.Value().hasDefaultTheme &&
+                    validUi.Value().hasThemesJson && strcmp(validUi.Value().defaultTheme, "dark_v1") == 0 &&
+                    strcmp(validUi.Value().themesJsonPath, "ui/themes.json") == 0);
+        TD025_CHECK(ParseWindowsManifestUiThemeConfig(StringView("{corrupt_json")).IsErr());
+        TD025_CHECK(ParseWindowsManifestUiThemeConfig(
+                        StringView("{\"ui\":{\"defaultTheme\":\"../escape\"}}"))
+                        .IsErr());
+        TD025_CHECK(ParseWindowsManifestUiThemeConfig(
+                        StringView("{\"ui\":{\"themesJson\":\"../escape.json\"}}"))
+                        .IsErr());
+
+        WindowsColdStartState resetState{};
+        resetState.manifestLoaded = true;
+        resetState.rebindCount = 7u;
+        WindowsPluginUnloadReport unloadRep{};
+        UnloadWindowsManifestPlugins(resetState, &unloadRep);
+        TD025_CHECK(unloadRep.unloadedCount == 0u && unloadRep.failedCount == 0u);
+        resetState.Reset();
+        TD025_CHECK(!resetState.manifestLoaded && resetState.rebindCount == 0u && !resetState.HasLoadedPlugins());
     }
 
     // ------------------------------------------------------------------------
     // 3. FAILURE: Corrupt manifest, tampered NPAC, missing NPAC, manifest/bootstrap mismatch,
-    //             reserved Runtime2D. material prefix, illegal Compute/Spine profile, missing explicit dir
+    //             reserved Runtime2D. material prefix, illegal Compute/Spine profile,
+    //             missing explicit dir, and overlong (>512B) explicit dir
     // ------------------------------------------------------------------------
+    char overlongDirBuf[600]{};
+    overlongDirBuf[0] = 'F';
+    overlongDirBuf[1] = ':';
+    overlongDirBuf[2] = '/';
+    memset(overlongDirBuf + 3, 'x', sizeof(overlongDirBuf) - 4u);
+    overlongDirBuf[sizeof(overlongDirBuf) - 1u] = '\0';
+
     const StringView failureDirs[] = {
         corruptManifestDir,
         tamperedNpacDir,
@@ -310,6 +421,7 @@ int main(int argc, char** argv) {
         badMatDir,
         badProfileDir,
         StringView("F:/NovaChecks/nonexistent_td025_dir_xyz"),
+        StringView(overlongDirBuf),
     };
     for (size_t i = 0u; i < sizeof(failureDirs) / sizeof(failureDirs[0]); ++i) {
         HeapAllocator heap;
@@ -328,14 +440,16 @@ int main(int argc, char** argv) {
             TD025_CHECK(!tel.catalogMounted);
             TD025_CHECK(tel.materialActiveCount == 0u);
             app.Shutdown();
+            TD025_CHECK(dev->Stats().liveResources == 0u);
         }
         TD025_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
     }
 
-    printf("TD025_WIN_METRICS {\"coldStartUs\":%llu,\"rebindUs\":%llu,\"failures\":%d}\n",
-           static_cast<unsigned long long>(coldStartUs), static_cast<unsigned long long>(rebindUs), g_failures);
-    if (g_failures != 0) {
-        printf("FAIL TD025_WINDOWS_MANIFEST_WIRING failures=%d\n", g_failures);
+    printf("TD025_WIN_METRICS {\"coldStartUs\":%llu,\"rebindUs\":%llu,\"checks\":%llu,\"failures\":%u}\n",
+           static_cast<unsigned long long>(coldStartUs), static_cast<unsigned long long>(rebindUs),
+           static_cast<unsigned long long>(g_checks), g_failures);
+    if (g_failures != 0u) {
+        printf("FAIL TD025_WINDOWS_MANIFEST_WIRING failures=%u\n", g_failures);
         return 1;
     }
     printf("PASS TD025_WINDOWS_MANIFEST_WIRING\n");
