@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,28 @@
 
 namespace nova::memtest {
 
+inline void SaturatingIncU64(uint64_t& value) noexcept {
+    if (value != UINT64_MAX) {
+        ++value;
+    }
+}
+
+inline void SaturatingIncInt(int& value) noexcept {
+    if (value < INT_MAX) {
+        ++value;
+    }
+}
+
+inline void SaturatingDecInt(int& value) noexcept {
+    if (value > INT_MIN) {
+        --value;
+    }
+}
+
+[[nodiscard]] inline const char* SafeLabel(const char* text, const char* fallback) noexcept {
+    return (text != nullptr) ? text : fallback;
+}
+
 struct TestContext {
     uint64_t cases = 0;
     uint64_t failedCases = 0;
@@ -31,7 +54,7 @@ struct TestContext {
     uint64_t digest = kFnvOffsetBasis64;
 
     void BeginCase(const char* name) noexcept {
-        currentCase = name;
+        currentCase = SafeLabel(name, "<unnamed>");
         caseChecks = 0;
         caseFailures = 0;
     }
@@ -41,30 +64,41 @@ struct TestContext {
     }
 
     void Check(bool condition, const char* expression, const char* file, int line) noexcept {
-        ++checks;
-        ++caseChecks;
+        SaturatingIncU64(checks);
+        SaturatingIncU64(caseChecks);
         if (!condition) {
-            ++failures;
-            ++caseFailures;
-            printf("FAIL %s: %s (%s:%d)\n", currentCase, expression, file, line);
+            SaturatingIncU64(failures);
+            SaturatingIncU64(caseFailures);
+            printf("FAIL %s: %s (%s:%d)\n",
+                   SafeLabel(currentCase, "<unnamed>"),
+                   SafeLabel(expression, "<null>"),
+                   SafeLabel(file, "<unknown>"),
+                   line);
+            fflush(stdout);
         }
     }
 
     void EndCase() noexcept {
-        ++cases;
+        SaturatingIncU64(cases);
         if (caseFailures != 0) {
-            ++failedCases;
+            SaturatingIncU64(failedCases);
         }
         MixDigest(caseChecks);
         MixDigest(caseFailures);
-        printf("%s %s (%llu checks)\n", caseFailures == 0 ? "PASS" : "FAIL", currentCase,
+        printf("%s %s (%llu checks)\n", caseFailures == 0 ? "PASS" : "FAIL",
+               SafeLabel(currentCase, "<unnamed>"),
                static_cast<unsigned long long>(caseChecks));
+        fflush(stdout);
     }
 };
 
 inline void RunCase(TestContext& context, const char* name, void (*function)(TestContext&)) noexcept {
     context.BeginCase(name);
-    function(context);
+    if (function != nullptr) {
+        function(context);
+    } else {
+        context.Check(false, "RunCase: null function pointer", __FILE__, __LINE__);
+    }
     context.EndCase();
 }
 
@@ -75,7 +109,7 @@ public:
     using DomainBoundAllocator::DomainBoundAllocator;
 
     [[nodiscard]] void* Allocate(size_t bytes, size_t alignment) noexcept override {
-        ++m_attempts;
+        SaturatingIncU64(m_attempts);
         if (m_failAll || (m_failOnAttempt != 0 && m_attempts == m_failOnAttempt)) {
             RecordFailure(bytes, alignment, ErrorCode::OutOfMemory);
             return nullptr;
@@ -84,7 +118,13 @@ public:
     }
 
     void FailOnAttempt(uint64_t attempt) noexcept { m_failOnAttempt = attempt; }
-    void FailNext() noexcept { FailOnAttempt(m_attempts + 1); }
+    void FailNext() noexcept {
+        if (m_attempts == UINT64_MAX) {
+            m_failAll = true;
+            return;
+        }
+        FailOnAttempt(m_attempts + 1u);
+    }
     void FailAll() noexcept { m_failAll = true; }
     void AllowAll() noexcept {
         m_failAll = false;
@@ -112,13 +152,15 @@ struct TrackedElement {
     int value = 0;
     uint32_t tag = 0;
 
-    TrackedElement() noexcept { ++live; }
+    TrackedElement() noexcept { SaturatingIncInt(live); }
     explicit TrackedElement(int initial, uint32_t initialTag = 0) noexcept : value(initial), tag(initialTag) {
-        ++live;
+        SaturatingIncInt(live);
     }
-    TrackedElement(const TrackedElement& other) noexcept : value(other.value), tag(other.tag) { ++live; }
+    TrackedElement(const TrackedElement& other) noexcept : value(other.value), tag(other.tag) {
+        SaturatingIncInt(live);
+    }
     TrackedElement(TrackedElement&& other) noexcept : value(other.value), tag(other.tag) {
-        ++live;
+        SaturatingIncInt(live);
         other.value = -1;
         other.tag = 0;
     }
@@ -134,19 +176,21 @@ struct TrackedElement {
         other.tag = 0;
         return *this;
     }
-    ~TrackedElement() { --live; }
+    ~TrackedElement() { SaturatingDecInt(live); }
 
     static void ResetAll() noexcept {
         live = 0;
         relocateCalls = 0;
         failAtCall = -1;
         destroyLogCount = 0;
+        memset(destroyLog, 0, sizeof(destroyLog));
     }
 
     static void ResetFaultLog() noexcept {
         relocateCalls = 0;
         failAtCall = -1;
         destroyLogCount = 0;
+        memset(destroyLog, 0, sizeof(destroyLog));
     }
 };
 
@@ -176,27 +220,45 @@ public:
             return false;
         }
         const size_t targetDenseCap = newDenseCap > m_values.Capacity() ? newDenseCap : m_values.Capacity();
-        const size_t targetSparseCap = newSparseCap > m_sparse.Capacity() ? newSparseCap : m_sparse.Capacity();
-        if (targetDenseCap == m_values.Capacity() && targetSparseCap == m_sparse.Capacity()) {
+        const size_t targetSparseCap = newSparseCap > m_sparse.Size() ? newSparseCap : m_sparse.Size();
+        if (targetDenseCap == m_values.Capacity() && targetSparseCap == m_sparse.Size()) {
             return true;
         }
         return CommitGrowth(targetDenseCap, targetSparseCap);
     }
 
     [[nodiscard]] bool TryInsert(uint32_t key, const T& value) noexcept {
-        if (Contains(key)) {
+        if (!m_allocator.IsValid() || key == kInvalidSlot || Contains(key)) {
             return false;
         }
-        const size_t neededDense = m_values.Size() + 1;
-        const size_t neededSparse = static_cast<size_t>(key) + 1;
+        if (m_values.Size() == SIZE_MAX || m_values.Size() >= static_cast<size_t>(kInvalidSlot) ||
+            static_cast<size_t>(key) == SIZE_MAX) {
+            return false;
+        }
+        const size_t neededDense = m_values.Size() + 1u;
+        const size_t neededSparse = static_cast<size_t>(key) + 1u;
         if (neededDense > m_values.Capacity() || neededSparse > m_sparse.Size()) {
-            size_t nextDense = m_values.Capacity() == 0 ? 4 : m_values.Capacity() * 2;
-            while (nextDense < neededDense) {
-                nextDense *= 2;
+            size_t nextDense = 4u;
+            if (m_values.Capacity() != 0u) {
+                nextDense = (m_values.Capacity() <= (SIZE_MAX / 2u)) ? (m_values.Capacity() * 2u) : neededDense;
             }
-            size_t nextSparse = m_sparse.Size() == 0 ? 8 : m_sparse.Size() * 2;
+            while (nextDense < neededDense) {
+                if (nextDense > (SIZE_MAX / 2u)) {
+                    nextDense = neededDense;
+                    break;
+                }
+                nextDense *= 2u;
+            }
+            size_t nextSparse = 8u;
+            if (m_sparse.Size() != 0u) {
+                nextSparse = (m_sparse.Size() <= (SIZE_MAX / 2u)) ? (m_sparse.Size() * 2u) : neededSparse;
+            }
             while (nextSparse < neededSparse) {
-                nextSparse *= 2;
+                if (nextSparse > (SIZE_MAX / 2u)) {
+                    nextSparse = neededSparse;
+                    break;
+                }
+                nextSparse *= 2u;
             }
             if (!Grow(nextDense, nextSparse)) {
                 return false;
@@ -215,11 +277,11 @@ public:
     }
 
     [[nodiscard]] bool TrySwapRemove(uint32_t key) noexcept {
-        if (!Contains(key)) {
+        if (!Contains(key) || m_values.Size() == 0u || m_values.Size() != m_denseKeys.Size()) {
             return false;
         }
         const uint32_t denseIndex = m_sparse.Data()[key];
-        const uint32_t lastIndex = static_cast<uint32_t>(m_values.Size() - 1);
+        const uint32_t lastIndex = static_cast<uint32_t>(m_values.Size() - 1u);
         const uint32_t movedKey = m_denseKeys.Data()[lastIndex];
 
         SwapRemoveResult keyMove{};
@@ -334,7 +396,7 @@ private:
         if (growSparse) {
             m_sparse = std::move(candidateSparse);
         }
-        ++m_generation;
+        SaturatingIncU64(m_generation);
         return true;
     }
 
@@ -361,7 +423,10 @@ template <>
 struct ArrayRelocator<memtest::TrackedElement> {
     [[nodiscard]] static bool MoveConstruct(memtest::TrackedElement* destination,
                                             memtest::TrackedElement& source) noexcept {
-        ++memtest::TrackedElement::relocateCalls;
+        if (destination == nullptr) {
+            return false;
+        }
+        memtest::SaturatingIncInt(memtest::TrackedElement::relocateCalls);
         if (memtest::TrackedElement::failAtCall > 0 &&
             memtest::TrackedElement::relocateCalls == memtest::TrackedElement::failAtCall) {
             return false;
@@ -372,7 +437,10 @@ struct ArrayRelocator<memtest::TrackedElement> {
 
     [[nodiscard]] static bool CopyConstruct(memtest::TrackedElement* destination,
                                             const memtest::TrackedElement& source) noexcept {
-        ++memtest::TrackedElement::relocateCalls;
+        if (destination == nullptr) {
+            return false;
+        }
+        memtest::SaturatingIncInt(memtest::TrackedElement::relocateCalls);
         if (memtest::TrackedElement::failAtCall > 0 &&
             memtest::TrackedElement::relocateCalls == memtest::TrackedElement::failAtCall) {
             return false;
@@ -382,7 +450,11 @@ struct ArrayRelocator<memtest::TrackedElement> {
     }
 
     static void Destroy(memtest::TrackedElement* object) noexcept {
-        if (memtest::TrackedElement::destroyLogCount < memtest::TrackedElement::kMaxDestroyLog) {
+        if (object == nullptr) {
+            return;
+        }
+        if (memtest::TrackedElement::destroyLogCount >= 0 &&
+            memtest::TrackedElement::destroyLogCount < memtest::TrackedElement::kMaxDestroyLog) {
             memtest::TrackedElement::destroyLog[memtest::TrackedElement::destroyLogCount++] = object->value;
         }
         object->~TrackedElement();
@@ -392,4 +464,6 @@ struct ArrayRelocator<memtest::TrackedElement> {
 } // namespace nova
 
 #define NOVA_MCHECK(context, ...) \
-    (context).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
+    do { \
+        (context).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__); \
+    } while (0)

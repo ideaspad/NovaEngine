@@ -37,7 +37,11 @@ int main() {
     nova::memtest::RunDeferredFenceSuite(context);
     nova::memtest::RunOomContainerSuite(context);
 
-    const uint64_t liveElements = static_cast<uint64_t>(nova::memtest::TrackedElement::live);
+    const int rawLive = nova::memtest::TrackedElement::live;
+    const uint64_t liveElements =
+        (rawLive < 0) ? static_cast<uint64_t>(-static_cast<int64_t>(rawLive)) : static_cast<uint64_t>(rawLive);
+
+    fflush(stdout);
 
 #if defined(NOVA_MEMTEST_HAS_LSAN)
     __lsan_do_leak_check();
@@ -54,7 +58,8 @@ int main() {
            static_cast<unsigned long long>(liveElements),
            static_cast<unsigned>(sizeof(size_t) * 8u),
            static_cast<unsigned long long>(context.digest),
-           sanitizerTag);
+           nova::memtest::SafeLabel(sanitizerTag, "unknown"));
+    fflush(stdout);
 
-    return (context.failures == 0 && context.failedCases == 0 && liveElements == 0) ? 0 : 1;
+    return (context.failures == 0 && context.failedCases == 0 && rawLive == 0) ? 0 : 1;
 }

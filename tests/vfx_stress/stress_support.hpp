@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 
 #include "backends/null/null_device.hpp"
@@ -14,6 +15,32 @@
 
 namespace nova::vfx::stress {
 
+inline void SaturatingIncU32(uint32_t& value) noexcept {
+    if (value != UINT32_MAX) {
+        ++value;
+    }
+}
+
+inline void SaturatingIncU64(uint64_t& value) noexcept {
+    if (value != UINT64_MAX) {
+        ++value;
+    }
+}
+
+// Canonical IEEE-754 binary32 bits: normalizes -0.0f to +0.0f and all NaN
+// payloads/sign-bits to canonical quiet NaN (0x7FC00000) for cross-platform hashing.
+[[nodiscard]] inline uint32_t CanonicalStressFloatBits(float v) noexcept {
+    uint32_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    if (bits == 0x80000000u) {
+        return 0u;
+    }
+    if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u) {
+        return 0x7FC00000u;
+    }
+    return bits;
+}
+
 // High-resolution monotonic clock with zero STL and POSIX/WASI CLOCK_MONOTONIC.
 struct HostClock {
     uint64_t freq = UINT64_C(1000000000);
@@ -22,8 +49,17 @@ struct HostClock {
 
     [[nodiscard]] uint64_t NowNs() const noexcept {
         struct timespec ts{};
-        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) + static_cast<uint64_t>(ts.tv_nsec);
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
+            return 0u;
+        }
+        constexpr uint64_t kNsPerSec = UINT64_C(1000000000);
+        const uint64_t sec = static_cast<uint64_t>(ts.tv_sec);
+        const uint64_t nsec = static_cast<uint64_t>(ts.tv_nsec);
+        if (sec > UINT64_MAX / kNsPerSec) {
+            return UINT64_MAX;
+        }
+        const uint64_t base = sec * kNsPerSec;
+        return (nsec > UINT64_MAX - base) ? UINT64_MAX : (base + nsec);
     }
 };
 
@@ -43,7 +79,7 @@ struct Hasher64 {
         MixU32(static_cast<uint32_t>((v >> 32u) & 0xFFFFFFFFu));
     }
 
-    void MixFloat(float v) noexcept { MixU32(CanonicalFloatBits(v)); }
+    void MixFloat(float v) noexcept { MixU32(CanonicalStressFloatBits(v)); }
 
     void MixVec3(Vec3 v) noexcept {
         MixFloat(v.x);
@@ -54,6 +90,9 @@ struct Hasher64 {
 
 // Zero-STL in-place insertion sort for small benchmark sample arrays.
 inline void SortU64Ascending(uint64_t* data, size_t count) noexcept {
+    if (data == nullptr || count < 2u) {
+        return;
+    }
     for (size_t i = 1u; i < count; ++i) {
         const uint64_t key = data[i];
         size_t j = i;
@@ -87,31 +126,32 @@ public:
     }
 
     [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        const uint64_t reqBytes = static_cast<uint64_t>(sizeBytes);
         if (m_allocCalls >= m_maxAllocCalls) {
-            ++m_rejectedCalls;
+            SaturatingIncU64(m_rejectedCalls);
             return nullptr;
         }
-        if (sizeBytes > m_maxActiveBytes || m_activeBytes > m_maxActiveBytes - sizeBytes) {
-            ++m_rejectedCalls;
+        if (reqBytes > m_maxActiveBytes || m_activeBytes > m_maxActiveBytes - reqBytes ||
+            m_activeBytes > UINT64_MAX - reqBytes) {
+            SaturatingIncU64(m_rejectedCalls);
             return nullptr;
         }
         void* ptr = m_backing.Allocate(sizeBytes, alignment);
         if (ptr == nullptr) {
-            ++m_rejectedCalls;
+            SaturatingIncU64(m_rejectedCalls);
             return nullptr;
         }
-        m_activeBytes += static_cast<uint64_t>(sizeBytes);
-        ++m_activeCount;
-        ++m_allocCalls;
+        m_activeBytes += reqBytes;
+        SaturatingIncU64(m_activeCount);
+        SaturatingIncU64(m_allocCalls);
         return ptr;
     }
 
     [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
         const bool ok = m_backing.Deallocate(ptr, sizeBytes, alignment);
         if (ok) {
-            if (m_activeBytes >= static_cast<uint64_t>(sizeBytes)) {
-                m_activeBytes -= static_cast<uint64_t>(sizeBytes);
-            }
+            const uint64_t freedBytes = static_cast<uint64_t>(sizeBytes);
+            m_activeBytes = (m_activeBytes >= freedBytes) ? (m_activeBytes - freedBytes) : 0u;
             if (m_activeCount > 0u) {
                 --m_activeCount;
             }
@@ -177,11 +217,16 @@ public:
         if (out == nullptr) {
             return Result<void>::Success();
         }
-        ++out->quadExtractCalls;
-        if (!particles.HasAttr(Attr_Position)) {
+        SaturatingIncU32(out->quadExtractCalls);
+        if (!particles.HasAttr(Attr_Position) || particles.positions.Data() == nullptr) {
             return Result<void>::Success();
         }
-        for (uint32_t i = 0u; i < particles.aliveCount; ++i) {
+        const size_t posCount = particles.positions.Size();
+        const size_t alive = static_cast<size_t>(particles.aliveCount);
+        const size_t limit = (alive < posCount) ? alive : posCount;
+        const bool hasColor = particles.HasAttr(Attr_Color) && particles.colorsRGBA.Data() != nullptr;
+        const size_t colorCount = particles.colorsRGBA.Size();
+        for (size_t i = 0u; i < limit; ++i) {
             if (out->particleCount >= Capture2DUserData::kMaxCapturedParticles) {
                 break;
             }
@@ -195,7 +240,7 @@ public:
             entry.instanceId = inst.instanceId;
             entry.resolvedWorldPos = p;
             entry.localSpace = inst.localSpace;
-            entry.colorRGBA = particles.HasAttr(Attr_Color) ? particles.colorsRGBA.Data()[i] : 0xFFFFFFFFu;
+            entry.colorRGBA = (hasColor && i < colorCount) ? particles.colorsRGBA.Data()[i] : 0xFFFFFFFFu;
             out->particles[out->particleCount++] = entry;
         }
         return Result<void>::Success();
@@ -212,8 +257,11 @@ public:
         if (out == nullptr || inst.ribbonTrail == nullptr) {
             return Result<void>::Success();
         }
-        ++out->trailExtractCalls;
+        SaturatingIncU32(out->trailExtractCalls);
         const RibbonTrailBuffer& trail = *inst.ribbonTrail;
+        if (trail.points.Data() == nullptr) {
+            return Result<void>::Success();
+        }
         for (size_t i = 0u; i < trail.points.Size(); ++i) {
             if (out->trailPointCount >= Capture2DUserData::kMaxCapturedTrails) {
                 break;
@@ -267,6 +315,9 @@ public:
         : m_maxEventsPerStep(maxEventsPerStep), m_worldKey(worldKey) {}
 
     [[nodiscard]] bool Track(EffectInstanceHandle handle, uint8_t depth) noexcept {
+        if (!handle.IsValid()) {
+            return false;
+        }
         for (size_t i = 0u; i < kMaxTracked; ++i) {
             if (!m_entries[i].active) {
                 m_entries[i] = CascadeEntry{handle, depth, true};
@@ -280,6 +331,9 @@ public:
     // and dispatching depth-capped & rate-capped child burst sub-emitters.
     [[nodiscard]] bool StepOneTick(VfxSystem& sys, float dt, const EmitterDesc& depth1Template,
                                    const EmitterDesc& depth2Template) noexcept {
+        if (!IsFiniteFloat(dt) || dt < 0.0f) {
+            return false;
+        }
         FixedArray<PendingDeathEvent, kMaxPendingEvents> pending{};
         size_t pendingCount = 0u;
 
@@ -291,18 +345,29 @@ public:
             }
             const ParticleBufferSoA* buf = sys.TryGetParticleBuffer(entry.handle, 0u);
             if (buf == nullptr || !buf->HasAttr(Attr_Age) || !buf->HasAttr(Attr_Lifetime) ||
-                !buf->HasAttr(Attr_Position)) {
+                !buf->HasAttr(Attr_Position) || buf->ages.Data() == nullptr || buf->lifetimes.Data() == nullptr ||
+                buf->positions.Data() == nullptr) {
                 continue;
             }
-            for (uint32_t p = 0u; p < buf->aliveCount; ++p) {
+            size_t count = static_cast<size_t>(buf->aliveCount);
+            if (buf->ages.Size() < count) {
+                count = buf->ages.Size();
+            }
+            if (buf->lifetimes.Size() < count) {
+                count = buf->lifetimes.Size();
+            }
+            if (buf->positions.Size() < count) {
+                count = buf->positions.Size();
+            }
+            for (size_t p = 0u; p < count; ++p) {
                 const float nextAge = buf->ages.Data()[p] + dt;
                 if (nextAge >= buf->lifetimes.Data()[p]) {
                     if (entry.depth >= kMaxCascadeDepth) {
-                        ++m_stats.droppedByDepthCap;
+                        SaturatingIncU32(m_stats.droppedByDepthCap);
                         continue;
                     }
                     if (pendingCount >= m_maxEventsPerStep || pendingCount >= kMaxPendingEvents) {
-                        ++m_stats.droppedByStepEventCap;
+                        SaturatingIncU32(m_stats.droppedByStepEventCap);
                         continue;
                     }
                     PendingDeathEvent ev;
@@ -331,7 +396,7 @@ public:
             if (buf != nullptr && buf->aliveCount == 0u && buf->totalSpawned > 0u) {
                 (void)sys.DestroyEffect(entry.handle);
                 entry.active = false;
-                ++m_stats.retiredChildren;
+                SaturatingIncU32(m_stats.retiredChildren);
             }
         }
 
@@ -347,20 +412,20 @@ public:
             Result<EffectInstanceHandle> spawned = sys.SpawnEmitter(compiled.Value(), m_worldKey, ev.position);
             if (spawned.IsErr()) {
                 if (spawned.Code() == ErrorCode::OutOfCapacity) {
-                    ++m_stats.droppedByInstancePoolCap;
+                    SaturatingIncU32(m_stats.droppedByInstancePoolCap);
                     continue;
                 }
                 return false;
             }
             if (!Track(spawned.Value(), ev.childDepth)) {
                 (void)sys.DestroyEffect(spawned.Value());
-                ++m_stats.droppedByInstancePoolCap;
+                SaturatingIncU32(m_stats.droppedByInstancePoolCap);
                 continue;
             }
             if (ev.childDepth == 1u) {
-                ++m_stats.depth1Spawned;
+                SaturatingIncU32(m_stats.depth1Spawned);
             } else {
-                ++m_stats.depth2Spawned;
+                SaturatingIncU32(m_stats.depth2Spawned);
             }
         }
         return true;

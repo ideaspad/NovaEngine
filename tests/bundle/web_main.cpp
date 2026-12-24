@@ -5,12 +5,26 @@
 #include <emscripten.h>
 #include "webgl2_device.hpp"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 namespace {
 using namespace nova;
 using namespace nova::bundle_test;
+
+[[nodiscard]] uint64_t SaturatingAddU64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+[[nodiscard]] int ClampU32ToInt(uint32_t value) noexcept {
+    return (value > static_cast<uint32_t>(INT_MAX)) ? INT_MAX : static_cast<int>(value);
+}
+
+[[nodiscard]] int ClampU64ToInt(uint64_t value) noexcept {
+    return (value > static_cast<uint64_t>(INT_MAX)) ? INT_MAX : static_cast<int>(value);
+}
 
 struct WebRuntime {
     AllocatorContext allocator;
@@ -19,7 +33,7 @@ struct WebRuntime {
     Array<uint8_t> readback;
     uint8_t pixel[4] = {0, 0, 0, 0};
 
-    explicit WebRuntime(AllocatorContext value) : allocator(value), readback(value) {}
+    explicit WebRuntime(AllocatorContext value) noexcept : allocator(value), readback(value) {}
 };
 
 char g_stage[131072]{};
@@ -56,26 +70,52 @@ Result<void> WebClear(void* context, uint8_t r, uint8_t g, uint8_t b) noexcept {
         return Result<void>::Failure(
             Error{ErrorCode::InvalidState, StringView("BundleHost"), StringView("web renderer unavailable"), 0});
     }
+    if (runtime->device->IsContextLost()) {
+        return Result<void>::Failure(
+            Error{ErrorCode::DeviceLost, StringView("BundleHost"), StringView("webgl2 context lost"), 0});
+    }
     const rhi::ColorF color{static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f,
                             static_cast<float>(b) / 255.0f, 1.0f};
     auto cleared = runtime->device->ClearDefaultFramebuffer(color, 1.0f);
     if (!cleared) {
         return cleared;
     }
+    if (runtime->device->PollGlError() != 0u) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InternalError, StringView("BundleHost"), StringView("webgl2 error after clear"), 0});
+    }
     const rhi::webgl2::WebGL2ContextInfo& info = runtime->device->GetContextInfo();
-    const size_t required = static_cast<size_t>(info.drawingBufferWidth) * info.drawingBufferHeight * 4u;
-    if (required == 0) {
+    const uint64_t width = static_cast<uint64_t>(info.drawingBufferWidth);
+    const uint64_t height = static_cast<uint64_t>(info.drawingBufferHeight);
+    if (width == 0u || height == 0u) {
         return Result<void>::Failure(
             Error{ErrorCode::InvalidState, StringView("BundleHost"), StringView("empty web drawing buffer"), 0});
+    }
+    if (width > (static_cast<uint64_t>(SIZE_MAX) / 4u) / height) {
+        return Result<void>::Failure(
+            Error{ErrorCode::SizeOverflow, StringView("BundleHost"), StringView("web drawing buffer overflow"), 0});
+    }
+    const size_t required = static_cast<size_t>(width * height * 4u);
+    if (required < 4u) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("BundleHost"), StringView("undersized web drawing buffer"), 0});
     }
     if (runtime->readback.Capacity() < required && !runtime->readback.Reserve(required)) {
         return Result<void>::Failure(
             Error{ErrorCode::OutOfMemory, StringView("BundleHost"), StringView("readback allocation"), 0});
     }
+    if (runtime->readback.Data() == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("BundleHost"), StringView("readback buffer null"), 0});
+    }
     auto read = runtime->device->ReadDefaultFramebufferRGBA8TopLeft(
         Span<uint8_t>(runtime->readback.Data(), required));
     if (!read) {
         return read;
+    }
+    if (runtime->device->PollGlError() != 0u || runtime->device->IsContextLost()) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InternalError, StringView("BundleHost"), StringView("webgl2 error after readback"), 0});
     }
     runtime->pixel[0] = runtime->readback.Data()[0];
     runtime->pixel[1] = runtime->readback.Data()[1];
@@ -98,6 +138,10 @@ EMSCRIPTEN_KEEPALIVE int nova_bundle_host_reset() {
         return -1;
     }
     const AllocatorContext allocator = g_ioHeap->Context();
+    if (!allocator.IsValid()) {
+        ReleaseRuntime();
+        return -1;
+    }
     g_runtime = new WebRuntime(allocator);
     if (g_runtime == nullptr) {
         ReleaseRuntime();
@@ -119,9 +163,25 @@ EMSCRIPTEN_KEEPALIVE int nova_bundle_host_reset() {
     desc.preserveDrawingBuffer = true;
     String diagnostic(allocator);
     auto created = rhi::webgl2::WebGL2Device::Create(allocator, desc, &diagnostic);
-    if (!created) {
-        printf("HOST web device error code=%s message=%.*s\n", ErrorCodeText(created.Code()),
-               static_cast<int>(diagnostic.View().Size()), diagnostic.View().Data());
+    if (!created || !created.Value()) {
+        const StringView diagView = diagnostic.View();
+        const int diagLen =
+            (diagView.Data() != nullptr)
+                ? (diagView.Size() > static_cast<size_t>(INT_MAX) ? INT_MAX : static_cast<int>(diagView.Size()))
+                : 0;
+        const char* diagPtr = (diagView.Data() != nullptr) ? diagView.Data() : "";
+        printf("HOST web device error code=%s message=%.*s\n",
+               created ? "NULL" : ErrorCodeText(created.Code()), diagLen, diagPtr);
+        fflush(stdout);
+        ReleaseRuntime();
+        return -1;
+    }
+    const rhi::u32 initGlError = created.Value()->PollGlError();
+    if (initGlError != 0u || created.Value()->IsContextLost()) {
+        printf("HOST web device post-init error gl_error=0x%x context_lost=%d\n",
+               static_cast<unsigned>(initGlError), created.Value()->IsContextLost() ? 1 : 0);
+        fflush(stdout);
+        created.Value().Reset();
         ReleaseRuntime();
         return -1;
     }
@@ -137,24 +197,29 @@ EMSCRIPTEN_KEEPALIVE int nova_bundle_host_stage_capacity() {
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_bundle_host_register_file(int bundleLength, int pathLength, int dataLength) {
-    if (g_runtime == nullptr || g_runtime->fs == nullptr) {
+    if (g_runtime == nullptr || g_runtime->fs == nullptr || !g_runtime->device) {
         return static_cast<int>(ErrorCode::InvalidState);
     }
-    if (bundleLength <= 0 || pathLength <= 0 || dataLength < 0 ||
-        static_cast<size_t>(bundleLength) + static_cast<size_t>(pathLength) + static_cast<size_t>(dataLength) >
-            sizeof(g_stage)) {
+    if (bundleLength <= 0 || pathLength <= 0 || dataLength < 0) {
         return static_cast<int>(ErrorCode::InvalidArgument);
     }
-    const StringView bundle(g_stage, static_cast<size_t>(bundleLength));
-    const StringView path(g_stage + bundleLength, static_cast<size_t>(pathLength));
-    const Span<const uint8_t> data(reinterpret_cast<const uint8_t*>(g_stage + bundleLength + pathLength),
-                                   static_cast<size_t>(dataLength));
+    const size_t bLen = static_cast<size_t>(bundleLength);
+    const size_t pLen = static_cast<size_t>(pathLength);
+    const size_t dLen = static_cast<size_t>(dataLength);
+    if (bLen > sizeof(g_stage) || pLen > sizeof(g_stage) - bLen || dLen > sizeof(g_stage) - bLen - pLen) {
+        return static_cast<int>(ErrorCode::InvalidArgument);
+    }
+    const StringView bundle(g_stage, bLen);
+    const StringView path(g_stage + bLen, pLen);
+    const Span<const uint8_t> data(reinterpret_cast<const uint8_t*>(g_stage + bLen + pLen), dLen);
     auto registered = g_runtime->fs->RegisterFile(bundle, path, data);
     return registered.IsOk() ? 0 : static_cast<int>(registered.Code());
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_bundle_host_run() {
-    if (g_runtime == nullptr) {
+    if (g_runtime == nullptr || g_runtime->fs == nullptr || !g_runtime->device || g_ioHeap == nullptr) {
+        ReleaseRuntime();
+        g_runResult = -1;
         return -1;
     }
     RenderAdapter renderer{};
@@ -163,8 +228,20 @@ EMSCRIPTEN_KEEPALIVE int nova_bundle_host_run() {
     renderer.clear = &WebClear;
     HeapAllocator runHeap;
     HostResult result = RunCrossScenario(runHeap.Context(), *g_runtime->fs, renderer);
+    const rhi::u32 finalGlError = g_runtime->device->PollGlError();
+    const bool contextLost = g_runtime->device->IsContextLost();
+    if (finalGlError != 0u || contextLost) {
+        printf("HOST web post-run gl_error=0x%x context_lost=%d\n",
+               static_cast<unsigned>(finalGlError), contextLost ? 1 : 0);
+        result.ok = false;
+        if (result.failures != UINT32_MAX) {
+            ++result.failures;
+        }
+    }
     uint64_t blocks = runHeap.ActiveCount();
     uint64_t bytes = runHeap.ActiveBytes();
+    uint64_t allocErrors = SaturatingAddU64(runHeap.InvalidDeallocationCount(),
+                                            runHeap.CrossContextDeallocationCount());
     g_checks = result.checks;
     g_failures = result.failures;
     g_renderFrames = result.renderFrames;
@@ -177,21 +254,28 @@ EMSCRIPTEN_KEEPALIVE int nova_bundle_host_run() {
         delete g_runtime->fs;
         g_runtime->fs = nullptr;
     }
-    blocks += g_ioHeap != nullptr ? g_ioHeap->ActiveCount() : 0;
-    bytes += g_ioHeap != nullptr ? g_ioHeap->ActiveBytes() : 0;
+    blocks = SaturatingAddU64(blocks, g_ioHeap->ActiveCount());
+    bytes = SaturatingAddU64(bytes, g_ioHeap->ActiveBytes());
+    allocErrors = SaturatingAddU64(allocErrors, g_ioHeap->InvalidDeallocationCount());
+    allocErrors = SaturatingAddU64(allocErrors, g_ioHeap->CrossContextDeallocationCount());
     delete g_runtime;
     g_runtime = nullptr;
     delete g_ioHeap;
     g_ioHeap = nullptr;
+    if (allocErrors != 0u) {
+        printf("HOST web allocator_errors=%llu\n", static_cast<unsigned long long>(allocErrors));
+        result.ok = false;
+    }
     PrintHostSummary(result, blocks, bytes);
-    g_runResult = (result.ok && blocks == 0 && bytes == 0) ? 0 : 1;
+    fflush(stdout);
+    g_runResult = (result.ok && blocks == 0u && bytes == 0u && allocErrors == 0u) ? 0 : 1;
     return g_runResult;
 }
 
-EMSCRIPTEN_KEEPALIVE int nova_bundle_host_checks() { return static_cast<int>(g_checks); }
-EMSCRIPTEN_KEEPALIVE int nova_bundle_host_failures() { return static_cast<int>(g_failures); }
-EMSCRIPTEN_KEEPALIVE int nova_bundle_host_render_frames() { return static_cast<int>(g_renderFrames); }
-EMSCRIPTEN_KEEPALIVE int nova_bundle_host_render_bytes() { return static_cast<int>(g_renderBytes); }
+EMSCRIPTEN_KEEPALIVE int nova_bundle_host_checks() { return ClampU32ToInt(g_checks); }
+EMSCRIPTEN_KEEPALIVE int nova_bundle_host_failures() { return ClampU32ToInt(g_failures); }
+EMSCRIPTEN_KEEPALIVE int nova_bundle_host_render_frames() { return ClampU64ToInt(g_renderFrames); }
+EMSCRIPTEN_KEEPALIVE int nova_bundle_host_render_bytes() { return ClampU64ToInt(g_renderBytes); }
 EMSCRIPTEN_KEEPALIVE int nova_bundle_host_pixel_r() { return g_pixel[0]; }
 EMSCRIPTEN_KEEPALIVE int nova_bundle_host_pixel_g() { return g_pixel[1]; }
 EMSCRIPTEN_KEEPALIVE int nova_bundle_host_pixel_b() { return g_pixel[2]; }
