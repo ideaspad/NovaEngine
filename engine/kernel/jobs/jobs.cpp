@@ -36,14 +36,52 @@ struct Deque {
     void Push(unsigned node) {
         ids[(first + size++) % kMaxNodes] = node;
     }
-    unsigned Pop(bool steal) {
-        --size;
-        if (!steal) {
-            return ids[(first + size) % kMaxNodes];
+    unsigned PopMinOrder(const unsigned* orderPos) {
+        unsigned bestOffset = 0;
+        unsigned bestNode = ids[first];
+        unsigned bestPos = orderPos[bestNode];
+        for (unsigned i = 1; i < size; ++i) {
+            const unsigned node = ids[(first + i) % kMaxNodes];
+            const unsigned pos = orderPos[node];
+            if (pos < bestPos) {
+                bestPos = pos;
+                bestNode = node;
+                bestOffset = i;
+            }
         }
-        const unsigned id = ids[first];
-        first = (first + 1) % kMaxNodes;
-        return id;
+        if (bestOffset == 0) {
+            --size;
+            first = (first + 1) % kMaxNodes;
+            return bestNode;
+        }
+        for (unsigned i = bestOffset; i + 1 < size; ++i) {
+            ids[(first + i) % kMaxNodes] = ids[(first + i + 1) % kMaxNodes];
+        }
+        --size;
+        return bestNode;
+    }
+    unsigned PurgeAtOrAfter(const unsigned* orderPos, unsigned limitPos) {
+        unsigned kept = 0;
+        unsigned removed = 0;
+        unsigned temp[kMaxNodes]{};
+        for (unsigned i = 0; i < size; ++i) {
+            const unsigned node = ids[(first + i) % kMaxNodes];
+            if (orderPos[node] < limitPos) {
+                temp[kept++] = node;
+            } else {
+                ++removed;
+            }
+        }
+        first = 0;
+        size = kept;
+        for (unsigned i = 0; i < kept; ++i) {
+            ids[i] = temp[i];
+        }
+        return removed;
+    }
+    void ClearAll() {
+        first = 0;
+        size = 0;
     }
 };
 } // namespace
@@ -58,6 +96,8 @@ void FailLaunchAt(unsigned index) {
 #endif
 struct JobSystem::Pool {
     Deque queues[kMaxWorkers];
+    unsigned orderPos[kMaxNodes]{};
+    unsigned minFailedOrderPos = kMaxNodes;
 #if NOVA_NATIVE_WORKERS
     std::mutex lock;
     std::condition_variable wake;
@@ -311,6 +351,10 @@ void JobSystem::Close() {
         m_closed = true;
         m_cancel = true;
         m_abortRequested.store(true, std::memory_order_release);
+        for (Deque& queue : m_pool->queues) {
+            queue.ClearAll();
+        }
+        m_ready = 0;
         if (!m_running) {
             m_remaining = 0;
             notifyDrained = true;
@@ -323,6 +367,10 @@ void JobSystem::Close() {
     m_closed = true;
     m_cancel = true;
     m_abortRequested.store(true, std::memory_order_release);
+    for (Deque& queue : m_pool->queues) {
+        queue.ClearAll();
+    }
+    m_ready = 0;
     if (!m_running) {
         m_remaining = 0;
     }
@@ -393,14 +441,20 @@ Result<void> JobSystem::SubmitPlan(const Plan& plan, Identity ticket, Work work,
         ++m_total.waves;
         m_errors.Fill({});
         m_remaining = plan.count;
+        m_pool->minFailedOrderPos = plan.count;
+        for (unsigned i = 0; i < kMaxNodes; ++i) {
+            m_pool->orderPos[i] = kMaxNodes;
+        }
         for (unsigned i = 0; i < plan.count; ++i) {
+            m_pool->orderPos[plan.order[i]] = i;
             unsigned count = 0;
             for (uint32_t bits = plan.requiresMask[i]; bits; bits &= bits - 1) {
                 ++count;
             }
             m_dependencies[i] = count;
         }
-        // Initial work is placed on one deque. Peers steal from the opposite end.
+        // Initial work is placed on queue 0 in canonical topological order so
+        // inline and multi-worker claims preserve deterministic first-error parity.
         unsigned newlyReady = 0;
         for (unsigned i = 0; i < plan.count; ++i) {
             const unsigned node = plan.order[i];
@@ -439,7 +493,7 @@ unsigned JobSystem::Claim(unsigned worker) {
             ++m_current.stolen;
             ++m_total.stolen;
         }
-        return queue.Pop(offset || !m_workers);
+        return queue.PopMinOrder(m_pool->orderPos);
     }
     return kMaxNodes;
 }
@@ -448,12 +502,21 @@ void JobSystem::Execute(unsigned node) {
     const Result<void> result = m_work(m_context, node);
     m_errors[node] = result.GetError();
     if (!result.IsOk()) {
-        // Stop new claims before a potentially slow release callback. Complete
-        // still accounts for the failed claim only once its release has returned.
+        // Stop new claims at or after this node in canonical topological order before
+        // a potentially slow release callback. Complete still accounts for the failed
+        // claim only once its release has returned.
 #if NOVA_NATIVE_WORKERS
         std::lock_guard<std::mutex> guard(m_pool->lock);
 #endif
         m_failed = true;
+        const unsigned pos = m_pool->orderPos[node];
+        if (pos < m_pool->minFailedOrderPos) {
+            m_pool->minFailedOrderPos = pos;
+            const unsigned qCount = m_workers ? m_workers : 1u;
+            for (unsigned q = 0; q < qCount; ++q) {
+                m_ready -= m_pool->queues[q].PurgeAtOrAfter(m_pool->orderPos, pos);
+            }
+        }
         m_abortRequested.store(true, std::memory_order_release);
     }
     if (m_release) {
@@ -470,33 +533,43 @@ unsigned JobSystem::Complete(unsigned node, unsigned worker) {
     }
     ++m_current.returned;
     ++m_total.returned;
-    if (m_failed || m_cancel) {
+    if (m_cancel) {
         if (!m_running) {
             m_remaining = 0;
         }
         return 0;
     }
     unsigned newlyReady = 0;
-    for (unsigned i = 0; i < m_plan.count; ++i) {
-        const unsigned next = m_plan.order[i];
-        if ((m_plan.requiresMask[next] & (uint32_t{1} << node)) && --m_dependencies[next] == 0) {
-            Enqueue(next, worker);
-            ++newlyReady;
+    if (m_errors[node].IsOk()) {
+        for (unsigned i = 0; i < m_plan.count; ++i) {
+            const unsigned next = m_plan.order[i];
+            if ((m_plan.requiresMask[next] & (uint32_t{1} << node)) && --m_dependencies[next] == 0) {
+                if (!m_failed || i < m_pool->minFailedOrderPos) {
+                    Enqueue(next, worker);
+                    ++newlyReady;
+                }
+            }
         }
     }
-    --m_remaining;
+    if (m_failed) {
+        if (!m_running && !m_ready) {
+            m_remaining = 0;
+        }
+    } else {
+        --m_remaining;
+    }
     return newlyReady;
 }
 #if NOVA_NATIVE_WORKERS
 void JobSystem::Worker(unsigned index) {
     std::unique_lock<std::mutex> guard(m_pool->lock);
     for (;;) {
-        while (!m_pool->stop && (!m_ready || m_cancel || m_failed)) {
+        while (!m_pool->stop && (!m_ready || m_cancel)) {
             ++m_pool->sleeps;
             ++m_pool->sleeping;
             m_pool->wake.wait(guard);
             --m_pool->sleeping;
-            if (!m_pool->stop && (!m_ready || m_cancel || m_failed)) {
+            if (!m_pool->stop && (!m_ready || m_cancel)) {
                 ++m_pool->emptyWakes;
             }
         }
@@ -512,7 +585,7 @@ void JobSystem::Worker(unsigned index) {
         guard.lock();
         const unsigned newlyReady = Complete(node, index);
         unsigned toWake = 0;
-        if (newlyReady && m_ready > 1 && !m_cancel && !m_failed && !m_pool->stop) {
+        if (newlyReady && m_ready > 1 && !m_cancel && !m_pool->stop) {
             const unsigned othersNeeded = m_ready - 1;
             toWake = newlyReady < othersNeeded ? newlyReady : othersNeeded;
             if (toWake > m_pool->sleeping) {
@@ -542,7 +615,7 @@ Result<bool> JobSystem::Pump(unsigned budget) {
     // A native owner may run inline while another thread closes the pool.
     std::unique_lock<std::mutex> guard(m_pool->lock);
 #endif
-    while (budget && m_ready && !m_failed && !m_cancel) {
+    while (budget && m_ready && !m_cancel) {
         --budget;
         const unsigned node = Claim(0);
         if (node >= kMaxNodes) {
@@ -587,14 +660,9 @@ Result<void> JobSystem::Wait(Identity expected) {
     if (m_cancel || expected != m_ticket) {
         return Fail(ErrorCode::Canceled, "revoked ticket");
     }
-    for (unsigned i = 0; i < m_plan.count; ++i) {
-        if (!m_errors[i].IsOk()) {
-            Error error = m_errors[i];
-            if (error.position == 0) {
-                error.position = i;
-            }
-            return error;
-        }
+    const Error firstError = m_plan.SelectFirstError(m_errors.AsSpan(), true);
+    if (!firstError.IsOk()) {
+        return firstError;
     }
     return {};
 }
@@ -611,6 +679,10 @@ Result<void> JobSystem::CancelAndDrain() {
 #endif
         m_cancel = true;
         m_abortRequested.store(true, std::memory_order_release);
+        for (Deque& queue : m_pool->queues) {
+            queue.ClearAll();
+        }
+        m_ready = 0;
         if (!m_running) {
             m_remaining = 0;
         }

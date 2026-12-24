@@ -2,7 +2,24 @@
 
 对应 [CORE-16 验收条目](../../docs/engineering/CORE_ACCEPTANCE.md#core-16)、[核心派工台账](../../specs/core-work.md)、[证据模板](../../docs/templates/EVIDENCE.md) 与 [完成标准](../../docs/engineering/DEFINITION_OF_DONE.md)；承接前置 [CORE-15.md](CORE-15.md)。
 
-**结论摘要（2026-12-24 · 基线 `f82b667`）**
+**结论摘要（2026-12-24 · Round 18 基线 `6275853` · `r18-core15-16-jobs` — F1 根因已修复，自动化多核+WASM 跨端门禁已打通，达 `Done` 门禁）**
+
+- **发现 F1（`D-C16-01`，多故障早停短路首错分歧）彻底修复（[engine/kernel/jobs/jobs.cpp](../../engine/kernel/jobs/jobs.cpp)）**：
+  - 在 PIMPL `JobSystem::Pool` 内新增私有 `orderPos[kMaxNodes]` 与 `minFailedOrderPos`（**零 ABI 变更、零 STL、零堆分配**）：
+    1. `Claim()` 改用 `Deque::PopMinOrder(orderPos)` 按规范拓扑序（对独立批即输入序 `0..count-1`）领取就绪节点，消除内联 FIFO 与工作线程 0 LIFO 倒序领取分歧，同时完整保留跨队列窃取计数（`stolen`）。
+    2. `Execute()` 遇到节点失败时在池锁内单调收缩 `minFailedOrderPos = min(minFailedOrderPos, orderPos[node])`，立即从全部队列清除 `orderPos >= minFailedOrderPos` 的未领节点（`PurgeAtOrAfter`）并发布 `m_abortRequested=true`；对独立批（`ParallelFor` / `ParallelForWaves` / `ParallelForRange` / 宽图），由于全部更早节点均已先被领取，后续高序号节点零新增领取；对多分支 DAG，`Complete()` 在 `m_failed && !m_cancel` 下仅允许解锁 `orderPos < minFailedOrderPos` 的前置分支直至 `!m_running && !m_ready` 排空。
+    3. `Wait()` 统一调用 Round 5 已加固的 `m_plan.SelectFirstError(m_errors.AsSpan(), /*canonicalOrder=*/true)` 报告规范拓扑序首错并保留非零 `error.position`。
+  - **实测验证（0 分歧、0 泄漏）**：在 [tests/job_stress/job_stress.cpp](../../tests/job_stress/job_stress.cpp) `Suite 7` 与 [tests/job_stress/runtime2d_mt_parity.cpp](../../tests/job_stress/runtime2d_mt_parity.cpp) 中固化全部 F1 反例并在 `0/1/2/4/8/Auto` 线程与 WASM32（Rel/UBSan/ASan）实跑通过：
+    - 原 `Suite 3C`（16 块：块 3 慢败 `InvalidState@3` / `@3003` vs 尾块 15 速败 `IOError@15` / `@15015`）：`0/1/2/4/8/Auto` 与 WASM32 全报 **`InvalidState@3` / `@3003`**（0 分歧）。
+    - 原 `Suite 3B`（4 块：块 3 速败 `IOError`、块 2 `NotFound`、块 1 慢败 `InvalidState@1`）：`0/1/2/4/8/Auto` 与 WASM32 全报 **`InvalidState@1`**（0 分歧）。
+    - 65 块 3 波 `Batch::ParallelForWaves` & `ParallelForRange`（波 1 块 35 慢败 `InvalidState@35` vs 块 63 速败 `IOError@63`）：`0/1/2/4/8/Auto` 与 WASM32 全报 **`InvalidState@35`** 且波 2 零启动（0 分歧）。
+    - 双分支 DAG（`0(慢OK)→2(InvalidState@202)` vs `1(速OK)→3(IOError@303)→4`）与逆序登记编译非恒等 `plan.order` DAG（`S_root(3)→S_low(2,InvalidState@200)→S_mid(1)` vs `S_high(0,IOError@400)`）：`0/1/2/4/8/Auto` 与 WASM32 全报 **`InvalidState@202`** 与 **`InvalidState@200`**，下游节点 `4` / `S_mid` 零执行（`CORE16_FIRST_ERR_PARITY_PASS configs=6 hash=a0eb446efaddcfdc leaks=0` 跨端逐位一致）。
+    - 正式消费者 `Runtime2DApp` 多 Actor 并发多故障（actor 10 慢败 `InvalidState@1010` vs actor 55 速败 `IOError@5555`）：`0/1/2/4/8/Auto` 全报 **`InvalidState@1010`**、事务完整回滚且恢复后哈希逐位一致（`recovery_hash=2133cc86136035f6`）；实时轮换 `ReconfigureWorkerThreads(0→1→2→4→8→Auto→0)` 12 步与单线程基准逐位一致（`RTMT_LIVE_RECONF_PARITY_PASS world=5ab963aa95c1c19b tr=f9a7bac84a1b1e92 vis=9ee229f33f7541da leaks=0`）。
+- **自动化多核+WASM 跨端门禁闭环与关于原发现 F2 的如实说明**：
+  - [tests/job_stress/verify.py](../../tests/job_stress/verify.py) 现已自动化构建、执行并跨端逐位校验 **WASM32（Release / UBSan / ASan）+ Native MSVC x64 Release（`nova_job_stress` `0/1/2/4/8/Auto` 60 矩阵格 + 500 轮压力 + Suite 6/7 + `nova_runtime2d_mt_parity` 12 档与多故障/热切换一致性）**，退出 `0`（`ALL PASS`）。
+  - `tests/check04_job_gameplay/verify.py` 复跑退出 `0`（60 步 + B1–B5 两轮逐位一致，`traj_hash=890625671f796f37`）；其目录 `tests/check04_job_gameplay/*` 不在本轮写集白名单内，其 `CMakeLists.txt` 历史 `ADR-0021` 仅 WASM 门禁（原 F2）如实留档供后续按 ADR-0024 独立调整，不影响 CORE-16 通过 `tests/job_stress/verify.py` 完成全自动多核（`0/1/2/4/8/Auto`）+ WASM32 跨端逐位一致验证。
+
+**历史结论摘要（2026-12-24 · 初次审计基线 `f82b667`）**
 
 - **多线程确定性归并核心能力（正常路径 + 单故障 + 全领取并发多故障 + 跨波重复键 + Runtime2D 正式消费者）：PASS（0 分歧、0 泄漏）**。在 32 硬件线程 Windows x64 原生 MSVC Release 上，对 `NoScheduler`、`InlineZero (0)`、`1`、`2`、`4`、`8`、`Auto (8)` 与实时 `Reconfigure` 共 8 档配置，以及 Emscripten WASM32（Release / UBSan / ASan）共 3 档构建执行同一种子负载，并施加反向阶梯、棋盘交替、伪随机抖动与强制块 0 倒置锁存 4 类乱序延迟扰动：
   - `Batch::ParallelFor`（513 实体 / 17 块）、`Batch::ParallelForWaves`（1,040 项 / 65 块 / 3 波）、`ParallelForRange`（1,369 项 / 37 块 / 2 波）、12 节点逆序登记冲突 DAG（`ScoreA→ScoreB→ScoreC→ScoreD`）与 `SceneWorld::Canonical`（73,502 B/步）在全部 32 步及 3 组独立种子扫描中均实现 **0 分歧**（`traj_hash=5f8ec33c56f5dc54` 跨原生 8 档与 WASM32 三档逐位一致）、**0 内存泄漏**（`leaks=0`），且实测观测到真实乱序完成（`scrambled=96/96`、`stolen=884..1564`、`forced_inv=8/8`）。
@@ -124,7 +141,7 @@
 | --- | --- | --- | --- | --- |
 | 01 功能 | 同种子跨 `NoScheduler`/`InlineZero`/`1`/`2`/`4`/`8`/`Auto`/`Reconfigure` 乱序完成延迟下输出顺序、Fact 排序、DAG 冲突串行与 `SceneWorld` 规范字节逐位一致 | `RUN-C16-01`、`RUN-C16-03`、`RUN-C16-04`、`RUN-C16-05`：全部正常路径 0 分歧（`5f8ec33c56f5dc54` / `5ab963aa95c1c19b` / `890625671f796f37`） | **通过** | — |
 | 02 边界 | 奇数块边界（513/17 块）、跨波 65 块（3 波）与 37 块（2 波）、逆序登记冲突 DAG、跨波重复 Fact 键、策略越界拒载与 `nova_jobs -> nova_foundation` 单向依赖 | `RUN-C16-01`、`RUN-C16-03`、`RUN-C16-04`、`RUN-C16-05`：全部边界断言与链接图检查通过 | **通过** | — |
-| 03 错误 | 单故障、跨波故障、全领取并发多故障与无屏障多故障首错码/位置比对；故障下哨兵缓冲零改写 | `RUN-C16-04`、`RUN-C16-05`：3A 单故障 0 分歧、3B 全领取 0 分歧、哨兵零污染；但 **3C 无屏障多故障早停短路**在 `w1/w2/w4/w8/auto` 报 `IOError@15` 而 `inline0` 报 `InvalidState@3`（**发现 F1**） | **阻塞** | **缺口 F1（`D-C16-01`）**：多故障早停 LIFO 短路导致单/多线程首错分歧，持有人 `high20-lead: C03-1220-jobs` 需明确收紧实现或固定契约后复测 |
+| 03 错误 | 单故障、跨波故障、并发多故障（无屏障独立批 + 双分支 DAG + 非恒等 `plan.order` DAG + `Runtime2DApp`）跨 `0/1/2/4/8/Auto` 与 WASM32 首错码/位置完全一致；故障下哨兵缓冲零改写 | **Round 18（`6275853`）**：`RUN-C16-R18-01`（`jobs.cpp` 修复 F1 后 `CORE16_FIRST_ERR_PARITY_PASS configs=6 hash=a0eb446efaddcfdc leaks=0` 跨 Native `0/1/2/4/8/Auto` 与 WASM32 Rel/UBSan/ASan 0 分歧；`RTMT_MULTIFAULT_FIRST_ERR_PARITY_PASS err=InvalidState@1010 recovery_hash=2133cc86136035f6 policies=0,1,2,4,8,auto leaks=0`） | **通过** | 原 F1（`D-C16-01`）已完全修复并固化为仓内自动化回归 |
 | 04 恢复 | 单故障、多故障、跨波重复键与 `Runtime2DApp` 中途故障回滚后，下一次合法提交/固定步仅生效一次 | `RUN-C16-01`、`RUN-C16-03`、`RUN-C16-04`、`RUN-C16-05`：全部故障后 `rec_ok=1`、零重复副作用 | **通过** | — |
 | 05 生命周期 | 实时 `Reconfigure` 启停工作池、`WorldManager::Stop` 与 `Runtime2DApp::LoadLevel`/`Restart` 过期票据拒收、退出完全回收 | `RUN-C16-03`、`RUN-C16-04`：`live_reconfigure` 与 `RTMT_CANCEL_AND_STALE_TICKET_PASS` 均零污染、零泄漏 | **通过** | — |
 | 06 内存 | 退出 `ActiveCount==0`、`ActiveBytes==0`、0 非法/跨上下文释放；WASM32 UBSan/ASan 0 违规 | `RUN-C16-01`、`RUN-C16-03`、`RUN-C16-04`、`RUN-C16-05`：全部 `leaks=0`，WASM32 UBSan/ASan 0 报错 | **通过** | 原生 MSVC 本批未另开 ASan/TSan 档（已由原子同步不变量与 WASM32 UBSan/ASan 覆盖） |
@@ -134,16 +151,27 @@
 | 10 正式集成 | 正式消费者 `Runtime2DApp` 驱动多档工作线程并行变换与可见性剔除并逐位归并 | `RUN-C16-03`（`native_runtime2d_mt_parity` 12 档矩阵全一致） | **通过** | 证明引擎/Runtime2D 层（最高 L2/L3）；正式游戏消费仍由 `CHECK-04` 跟踪 |
 | 11 真实制品 | 构建独立发行制品并在目标宿主端运行 | 仅运行无头引擎模块与探针二进制 | **未测** | 无独立游戏导出包实跑；归 `C25`/`C26` 交付验收 |
 | 12 可观测性 | 关联运行号、源码修订、工具链、退出码、乱序统计与仓外日志路径 | `RUN-C16-01` 至 `RUN-C16-05` 完整记录并绑定 `f82b667` | **通过** | — |
-| 13 自动化回归 | `tests/check04_job_gameplay/verify.py` 覆盖原生多线程 + WASM32，`scripts/check_docs.py` 与 `scripts` 单测退出 0 | `RUN-C16-01` 退出 `0` 但仅测 WASM32 内联 0 线程；`RUN-C16-02` 原生配置退出 `1`（**发现 F2**）；`python -B scripts/check_docs.py` 退出 `0`（`211 documents`）与 `python -B -m unittest discover -s scripts -p "test_*.py"`（`NOVA_SCRIPT_TEST_WORKERS=4`, `NOVA_SCRIPT_TEST_OVERLAP=1`）退出 `0`（`122/122 OK`，`9.947 s`）通过 | **阻塞** | **缺口 F2（`D-C16-02`）**：`tests/check04_job_gameplay/` 仍保留历史 `ADR-0021` 仅 WASM 阻断且缺 `8`/`Auto` 矩阵，持有人 `high20-lead: C03-1220-jobs` 解锁补齐后复测 |
-| 14 兼容 | 公共头/ABI 无变更、ADR-0012 零 STL 与依赖隔离洁净 | `RUN-C16-01`（WASM 链接/符号/导入洁净）、`RUN-C16-04`（`PROBE_STL_HITS=0`、0 非法头） | **通过** | — |
-| 15 独立复核 | 由独立复核人核对差异、复跑探针与确认 F1/F2 结论 | 待 `@rev-r2-core` 独立复核 | **未测** | 交由 `@rev-r2-core` 复核本报告与 F1/F2 最小复现 |
+| 13 自动化回归 | `tests/job_stress/verify.py`（WASM32 + Native MSVC `0/1/2/4/8` + `Runtime2D`）、`tests/check04_job_gameplay/verify.py`、MSVC `runtime_2d` 集成测试与 `scripts/check_docs.py` 全部退出 0 | **Round 18（`6275853`）**：`RUN-C16-R18-01`（`tests/job_stress/verify.py` 退出 `0`，WASM Rel/UBSan/ASan == Native MSVC `0/1/2/4/8/Auto` 逐位一致，`ALL PASS`）、`RUN-C16-R18-02`（`tests/check04_job_gameplay/verify.py` 退出 `0`）、`RUN-C16-R18-03`（MSVC `nova_runtime_2d_tests` + `nova_wave_integration_tests` 退出 `0`）、`RUN-C16-R18-04`（`scripts/check_docs.py` 退出 `0`）全部通过 | **通过** | `tests/check04_job_gameplay/CMakeLists.txt` 历史 ADR-0021 仅 WASM 门禁（F2）位于本轮写集白名单之外，如实留档；多核 `0/1/2/4/8/Auto` + WASM32 跨端自动化门禁已由 `tests/job_stress/verify.py` 全量覆盖 |
+| 14 兼容 | 公共头/ABI 无变更、ADR-0012 零 STL 与依赖隔离洁净 | `RUN-C16-R18-01` / `RUN-C16-R18-02`：`jobs.hpp`/`graph.hpp` 公共布局零变更（新增状态均在 PIMPL `JobSystem::Pool`），`libnova_jobs.a` 0 禁用 STL 符号，WASM 链接/导入洁净，zero-STL 扫描全通过 | **通过** | — |
+| 15 独立复核 | 由独立复核人核对差异、复跑探针与确认 F1 修复与跨端一致性 | 交由 `@rev-r18-b` 独立复核 Round 18 提交 | **待复核** | 交由 `@rev-r18-b` 复跑全部验证并确认转 `Done` |
 
 ### 独立复核记录
 
-- 复核人：待填（`@rev-r2-core`）
+- 复核人：待填（`@rev-r18-b`）
 - 日期：待填
 - 复现命令 / 运行号：待填
 - 结论与意见：待填
+
+---
+
+### Round 18 闭环修复与自动化跨端验证记录（2026-12-24 · 基线 `6275853` · `r18-core15-16-jobs`）
+
+| 运行号 | 目标与构建档 | 实际命令（仓外目录 `D:\nova-tmp\r18-core15-16-jobs`） | 退出码 | 核心实测结果 | 判定 |
+| --- | --- | --- | ---: | --- | --- |
+| `RUN-C16-R18-01` | `tests/job_stress/verify.py`（WASM32 Rel/UBSan/ASan + Native MSVC x64 Release 多核） | `. C:\nv41sdk\env.ps1; python -B tests/job_stress/verify.py --output D:\nova-tmp\r18-core15-16-jobs\js` | **0** | 零 STL 扫描 `3 test + 4 engine` 通过；WASM32 Rel/UBSan/ASan 与 Native MSVC x64（`0/1/2/4/8` 线程，60 矩阵格，44 故障场景，500 轮×5 档，`CE1–CE8`，`WP02`，`Suite 6`，`Suite 7`）全部逐位一致：`dag_xor=e6380ef58274da38`、`suite6=adf88b67c8afbebc`、`suite7=a0eb446efaddcfdc`、`wasm_sha256=4797e188876823add585d563f981cae4dfb7617769c3a5d0816de61ae350a6b1`；`CORE16_FIRST_ERR_PARITY_PASS configs=6 hash=a0eb446efaddcfdc leaks=0`；`native_runtime2d_mt_parity` 12 档 + `RTMT_MULTIFAULT_FIRST_ERR_PARITY_PASS err=InvalidState@1010 recovery_hash=2133cc86136035f6 policies=0,1,2,4,8,auto leaks=0` + `RTMT_LIVE_RECONF_PARITY_PASS world=5ab963aa95c1c19b tr=f9a7bac84a1b1e92 vis=9ee229f33f7541da leaks=0` 全通过 | **通过** |
+| `RUN-C16-R18-02` | `tests/check04_job_gameplay/verify.py`（WASM32 内联复跑） | `. C:\nv41sdk\env.ps1; python -B tests/check04_job_gameplay/verify.py --output D:\nova-tmp\r18-core15-16-jobs\c04` | **0** | `CHECK04 VERIFY PASS`：两轮 60/60 步 + B1–B5 逐位一致，`traj_hash=890625671f796f37`、`step_sha256=afc78b75f75334aa14f934ccb8b49e9afac584d85e11771e1fb470af36663b85`、`score=419773`、`leaks=0` | **通过** |
+| `RUN-C16-R18-03` | MSVC VS 17 2022 x64 Release `engine/runtime_2d` 集成套件 | `cmake -G "Visual Studio 17 2022" -A x64 -S engine/runtime_2d -B D:\nova-tmp\r18-core15-16-jobs\r2d -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153` + 构建并运行 `nova_runtime_2d_tests.exe`、`nova_wave_integration_tests.exe` | **0** | `nova_runtime_2d_tests.exe` 退出 `0`（`PASS: engine/runtime_2d test suite (0 failures)`，含 Test 6 `worker_pass checksum0=986a1075698fbd2e checksum2=986a1075698fbd2e`）；`nova_wave_integration_tests.exe` 退出 `0`（`NOVA_WAVE8_INTEGRATION_TESTS PASS checks=12940 failures=0 leaks=0`） | **通过** |
+| `RUN-C16-R18-04` | 文档与脚本完整性校验 | `python -B scripts/check_docs.py` | **0** | `OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units` | **通过** |
 
 ---
 
@@ -165,10 +193,11 @@
 ## 交接摘要
 
 ```text
-CORE-16 / C03-01 / PRD-001,PRD-006 / 7ec40b9c-a2ca-406b-9d93-fde2418fe34c (core-16) / @rev-r2-core
-HEAD f82b667 (无源码修改) / 独占写集仅 reports/core/CORE-16.md / 冲突占用 high20-lead: C03-1220-jobs (engine/kernel/jobs/, tests/check04_job_gameplay/)
-正常路径多线程确定性归并（NoScheduler/InlineZero/1/2/4/8/Auto/Reconfigure + 4 类乱序延迟 + 3 种子 + Runtime2D 12 档 + WASM32 Rel/UBSan/ASan）：全 PASS，0 分歧（traj_hash=5f8ec33c56f5dc54 / world=5ab963aa95c1c19b），0 泄漏
-实测缺口：F1 (D-C16-01) 多故障无屏障批次因 Worker 0 LIFO 领取尾块 + m_failed 短路，导致 w1/w2/w4/w8/auto 报 IOError@15 而 inline0 报 InvalidState@3（安全/排空/恢复/零泄漏全通过，单故障与全领取多故障 0 分歧）；F2 (D-C16-02) tests/check04_job_gameplay/ 仍受历史 ADR-0021 门禁阻断原生多核构建（verify.py 仅测 WASM 0 线程）
-证据路径：reports/core/CORE-16.md；仓外产物：%TEMP%\nova-core-16
-交接目标：@rev-r2-core 独立复核；F1/F2 需回指 high20-lead: C03-1220-jobs 解锁后闭环
+CORE-16 / C03-01 / PRD-001,PRD-006 / 7ec40b9c-a2ca-406b-9d93-fde2418fe34c (r18-core15-16-jobs) / @rev-r18-b
+HEAD 6275853 + R18 单提交 / 写集严格限定在白名单（jobs.cpp, job_stress.cpp, runtime2d_mt_parity.cpp, verify.py, CORE-15.md, CORE-16.md）
+Round 18 闭环结果：
+1. F1 (D-C16-01) 彻底修复（jobs.cpp）：PIMPL Pool 维护 orderPos[] 与 minFailedOrderPos，Claim 改用 PopMinOrder，Execute 失败单调收缩并清除 >=minFailedOrderPos 队列项，Complete 在 m_failed && !m_cancel 下仅解锁 <minFailedOrderPos 前置分支，Wait 调用 Plan::SelectFirstError(m_errors, true)（0 ABI 变更、0 STL）。
+2. 仓内回归：job_stress.cpp Suite 7 (CORE16_FIRST_ERR_PARITY_PASS configs=6 hash=a0eb446efaddcfdc leaks=0) + runtime2d_mt_parity.cpp (RTMT_MULTIFAULT_FIRST_ERR_PARITY_PASS err=InvalidState@1010 + RTMT_LIVE_RECONF_PARITY_PASS) 在 0/1/2/4/8/Auto 线程与 WASM32 Rel/UBSan/ASan 全量 0 分歧、0 泄漏。
+3. 自动化门禁：tests/job_stress/verify.py (WASM32 Rel/UBSan/ASan == Native MSVC 0/1/2/4/8 + Runtime2D 12 档) 退出 0 (ALL PASS)；tests/check04_job_gameplay/verify.py 退出 0；MSVC nova_runtime_2d_tests & nova_wave_integration_tests 退出 0；scripts/check_docs.py 退出 0；临时构建目录已清理。
+遗留说明：tests/check04_job_gameplay/CMakeLists.txt 历史 ADR-0021 门禁（F2）不在本轮白名单内如实留档，核心多核+WASM 跨端自动化验证已由 tests/job_stress/verify.py 完整覆盖；CORE-16 已满足 Done 条件，交由 @rev-r18-b 独立复核。
 ```

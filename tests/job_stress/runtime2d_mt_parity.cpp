@@ -506,6 +506,232 @@ struct ParityRunResult {
     return true;
 }
 
+[[nodiscard]] bool TestShutdownSameSessionRebuildIsolation() noexcept {
+    // CORE-15: Destroy world via Shutdown() and rebuild a new Runtime2DApp with the EXACT SAME sessionId.
+    // Late tickets/results captured from the destroyed world MUST be rejected with zero mutation to the new world.
+    const int32_t policies[] = {0, 1, 2, 4, 8, static_cast<int32_t>(WorkerThreadPolicy::Auto)};
+    for (size_t pi = 0u; pi < sizeof(policies) / sizeof(policies[0]); ++pi) {
+        const int32_t policy = policies[pi];
+        HeapAllocator heap;
+        AllocatorContext alloc = heap.Context();
+        {
+            auto devRes = MakeNullDevice(alloc);
+            RTMT_CHECK(devRes.IsOk());
+            rhi::NullDevice& dev = *devRes.Value();
+
+            ParityArenaSimulation sim;
+            ProjectConfig cfg = MakeBaseConfig(alloc, &dev, &sim);
+            cfg.sessionId = UINT64_C(0xC0155E550001) + static_cast<uint64_t>(pi);
+            WorkerThreadConfig wcfg{policy, 7u, 7u};
+
+            RuntimeWorldTicket staleTicket{};
+            Array<ActorTransformCandidate> staleTr(alloc);
+            Array<ActorVisibilityResult> staleVis(alloc);
+            {
+                Runtime2DApp appOld;
+                RTMT_CHECK(appOld.InitializeWithWorkers(cfg, wcfg).IsOk());
+                RTMT_CHECK(appOld.StepFixedTicks(3u).IsOk());
+                RTMT_CHECK(appOld.RenderFrame().IsOk());
+
+                Result<RuntimeWorldTicket> tRes = appOld.BeginWorldJobTicket();
+                RTMT_CHECK(tRes.IsOk() && tRes.Value().IsValid());
+                staleTicket = tRes.Value();
+
+                const Span<const ActorTransformCandidate> trSpan = appOld.LastActorTransformCandidates();
+                const Span<const ActorVisibilityResult> visSpan = appOld.LastActorVisibility();
+                RTMT_CHECK(staleTr.Reserve(trSpan.Size()) && staleVis.Reserve(visSpan.Size()));
+                for (size_t i = 0u; i < trSpan.Size(); ++i) {
+                    RTMT_CHECK(staleTr.TryPushBack(trSpan[i]) && staleVis.TryPushBack(visSpan[i]));
+                }
+                appOld.Shutdown();
+            }
+
+            {
+                Runtime2DApp appNew;
+                RTMT_CHECK(appNew.InitializeWithWorkers(cfg, wcfg).IsOk());
+                RTMT_CHECK(appNew.StepFixedTicks(1u).IsOk());
+                RTMT_CHECK(appNew.RenderFrame().IsOk());
+
+                const uint64_t newWorldHash = appNew.ComputeWorldStateHash();
+                const uint64_t newVisHash = appNew.LastFixedStepVisibilityStats().visibilityHash;
+                const uint64_t newTrHash = appNew.QueryJobDiagnostics().lastTransformHash;
+
+                // Late callback from destroyed world (same sessionId, reused slot!) must fail with zero writes.
+                RTMT_CHECK(appNew.CompleteWorldJobTicket(staleTicket).IsErr());
+                RTMT_CHECK(appNew.CommitWorldJobResults(staleTicket, staleTr.AsSpan(), staleVis.AsSpan()).IsErr());
+
+                RTMT_CHECK(appNew.ComputeWorldStateHash() == newWorldHash);
+                RTMT_CHECK(appNew.LastFixedStepVisibilityStats().visibilityHash == newVisHash);
+                RTMT_CHECK(appNew.QueryJobDiagnostics().lastTransformHash == newTrHash);
+
+                // Subsequent valid fixed step and render succeed cleanly.
+                RTMT_CHECK(appNew.StepFixedTicks(2u).IsOk());
+                RTMT_CHECK(appNew.RenderFrame().IsOk());
+                RTMT_CHECK(appNew.CommittedStepCount() == 3u);
+                appNew.Shutdown();
+            }
+
+            staleTr.Reset();
+            staleVis.Reset();
+            RTMT_CHECK(dev.WaitIdle().IsOk());
+            RTMT_CHECK(dev.Stats().liveResources == 0u);
+        }
+        RTMT_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+    }
+    printf("RTMT_SAME_SESSION_REBUILD_ISOLATION_PASS policies=0,1,2,4,8,auto leaks=0\n");
+    return true;
+}
+
+[[nodiscard]] bool TestRuntime2DMultiFaultFirstErrorParity() noexcept {
+    // CORE-16 (F1 formal consumer check): Multi-actor fault in Runtime2DApp visibility pass where
+    // an earlier chunk (actor 10) fails slowly with InvalidState@1010 while a tail chunk (actor 55)
+    // fails immediately with IOError@5555 -> EVERY worker policy (0/1/2/4/8/Auto) MUST report the
+    // exact same first error (InvalidState@1010), roll back cleanly, and recover on retry.
+    const int32_t policies[] = {0, 1, 2, 4, 8, static_cast<int32_t>(WorkerThreadPolicy::Auto)};
+    uint64_t refRecoveryHash = 0u;
+
+    for (size_t pi = 0u; pi < sizeof(policies) / sizeof(policies[0]); ++pi) {
+        const int32_t policy = policies[pi];
+        HeapAllocator heap;
+        AllocatorContext alloc = heap.Context();
+        {
+            auto devRes = MakeNullDevice(alloc);
+            RTMT_CHECK(devRes.IsOk());
+            rhi::NullDevice& dev = *devRes.Value();
+
+            ParityArenaSimulation sim;
+            struct MultiFaultCtx {
+                uint64_t failTick = 0u;
+            } mfctx{};
+
+            ProjectConfig cfg = MakeBaseConfig(alloc, &dev, &sim);
+            cfg.visibilityJobHookContext = &mfctx;
+            cfg.visibilityJobHook = [](void* raw, uint64_t attemptTick, uint32_t actorIdx) noexcept -> Result<void> {
+                const auto* f = static_cast<const MultiFaultCtx*>(raw);
+                if (f->failTick != 0u && attemptTick == f->failTick) {
+                    if (actorIdx == 55u) {
+                        return Result<void>::Failure(Error{ErrorCode::IOError, "RTMT_F1", "tail fast fail", 5555u});
+                    }
+                    if (actorIdx == 10u) {
+                        volatile uint32_t sink = actorIdx;
+                        for (unsigned s = 0u; s < 12000u; ++s) {
+                            sink = sink * UINT32_C(1664525) + UINT32_C(1013904223);
+                        }
+                        (void)sink;
+                        return Result<void>::Failure(
+                            Error{ErrorCode::InvalidState, "RTMT_F1", "earlier slow fail", 1010u});
+                    }
+                }
+                return Result<void>::Success();
+            };
+
+            Runtime2DApp app;
+            RTMT_CHECK(app.InitializeWithWorkers(cfg, WorkerThreadConfig{policy, 7u, 7u}).IsOk());
+            RTMT_CHECK(app.StepFixedTicks(3u).IsOk());
+            RTMT_CHECK(app.RenderFrame().IsOk());
+
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const uint64_t visBefore = app.LastFixedStepVisibilityStats().visibilityHash;
+            const uint64_t trBefore = app.QueryJobDiagnostics().lastTransformHash;
+
+            mfctx.failTick = 4u;
+            Result<void> failStep = app.StepFixedTicks(1u);
+            RTMT_CHECK(failStep.IsErr());
+            RTMT_CHECK(failStep.Code() == ErrorCode::InvalidState);
+            RTMT_CHECK(failStep.GetError().position == 1010u);
+            RTMT_CHECK(app.CommittedStepCount() == 3u);
+            RTMT_CHECK(app.RolledBackStepCount() == 1u);
+            RTMT_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            RTMT_CHECK(app.LastFixedStepVisibilityStats().visibilityHash == visBefore);
+            RTMT_CHECK(app.QueryJobDiagnostics().lastTransformHash == trBefore);
+
+            mfctx.failTick = 0u;
+            RTMT_CHECK(app.StepFixedTicks(2u).IsOk());
+            RTMT_CHECK(app.RenderFrame().IsOk());
+            RTMT_CHECK(app.CommittedStepCount() == 5u);
+
+            const uint64_t recHash = app.ComputeWorldStateHash();
+            if (pi == 0u) {
+                refRecoveryHash = recHash;
+                RTMT_CHECK(refRecoveryHash != 0u);
+            } else {
+                RTMT_CHECK(recHash == refRecoveryHash);
+            }
+
+            app.Shutdown();
+            RTMT_CHECK(dev.WaitIdle().IsOk());
+            RTMT_CHECK(dev.Stats().liveResources == 0u);
+        }
+        RTMT_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+    }
+    printf("RTMT_MULTIFAULT_FIRST_ERR_PARITY_PASS err=InvalidState@1010 recovery_hash=%016llx policies=0,1,2,4,8,auto "
+           "leaks=0\n",
+           static_cast<unsigned long long>(refRecoveryHash));
+    return true;
+}
+
+[[nodiscard]] bool TestLiveReconfigureBitParity(const ParityRunResult& baseline) noexcept {
+    // CORE-16: Rotate worker policy live across ticks (0 -> 1 -> 2 -> 4 -> 8 -> Auto -> 0) and verify
+    // bit-identical world, transform, visibility, and render outputs against the single-thread baseline.
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    {
+        auto devRes = MakeNullDevice(alloc);
+        RTMT_CHECK(devRes.IsOk());
+        rhi::NullDevice& dev = *devRes.Value();
+
+        ParityArenaSimulation sim;
+        ProjectConfig cfg = MakeBaseConfig(alloc, &dev, &sim);
+        Runtime2DApp app;
+        RTMT_CHECK(app.InitializeWithWorkers(cfg, WorkerThreadConfig{0, 16u, 16u}).IsOk());
+        RTMT_CHECK(app.FeedKey(KeyD, true, false, 1000u).IsOk());
+
+        const int32_t schedule[12] = {
+            0, 1, 2, 4, 8, static_cast<int32_t>(WorkerThreadPolicy::Auto),
+            4, 2, 1, 0, 8, static_cast<int32_t>(WorkerThreadPolicy::Auto),
+        };
+        const uint32_t chunkSchedule[4] = {1u, 7u, 16u, 64u};
+        for (unsigned step = 0u; step < 12u; ++step) {
+            const uint32_t chunk = chunkSchedule[step % 4u];
+            RTMT_CHECK(app.ReconfigureWorkerThreads(WorkerThreadConfig{schedule[step], chunk, chunk}).IsOk());
+            RTMT_CHECK(app.StepFixedTicks(1u).IsOk());
+        }
+        RTMT_CHECK(app.RenderFrame().IsOk());
+
+        const RuntimeSnapshot snap = app.Snapshot();
+        const RuntimeJobDiagnostics diag = app.QueryJobDiagnostics();
+        RTMT_CHECK(app.ComputeWorldStateHash() == baseline.worldHash);
+        RTMT_CHECK(app.LastFixedStepVisibilityStats().visibilityHash == baseline.fixedVisHash);
+        RTMT_CHECK(app.LastVisualVisibilityStats().visibilityHash == baseline.visualVisHash);
+        RTMT_CHECK(snap.lastRenderStats.visibilityHash == baseline.renderVisHash);
+        RTMT_CHECK(snap.lastRenderStats.orderHash == baseline.renderOrderHash);
+        RTMT_CHECK(diag.lastTransformHash == baseline.transformHash);
+        RTMT_CHECK(snap.lastRenderStats.jobVisibleSprites == baseline.visibleSprites);
+        RTMT_CHECK(snap.lastRenderStats.jobCulledSprites == baseline.culledSprites);
+
+        const Span<const ActorTransformCandidate> fTr = app.LastActorTransformCandidates();
+        const Span<const ActorTransformCandidate> vTr = app.LastVisualActorTransformCandidates();
+        const Span<const ActorVisibilityResult> fVis = app.LastActorVisibility();
+        const Span<const ActorVisibilityResult> vVis = app.LastVisualActorVisibility();
+        RTMT_CHECK(fTr.Size() == baseline.fixedTransforms.Size());
+        for (size_t i = 0u; i < baseline.fixedTransforms.Size(); ++i) {
+            RTMT_CHECK(TransformCandidateEqual(fTr[i], baseline.fixedTransforms[i]));
+            RTMT_CHECK(TransformCandidateEqual(vTr[i], baseline.visualTransforms[i]));
+            RTMT_CHECK(VisibilityResultEqual(fVis[i], baseline.fixedVis[i]));
+            RTMT_CHECK(VisibilityResultEqual(vVis[i], baseline.visualVis[i]));
+        }
+
+        app.Shutdown();
+        RTMT_CHECK(dev.WaitIdle().IsOk());
+        RTMT_CHECK(dev.Stats().liveResources == 0u);
+    }
+    RTMT_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+    printf("RTMT_LIVE_RECONF_PARITY_PASS world=%016llx tr=%016llx vis=%016llx leaks=0\n",
+           static_cast<unsigned long long>(baseline.worldHash), static_cast<unsigned long long>(baseline.transformHash),
+           static_cast<unsigned long long>(baseline.fixedVisHash));
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -574,6 +800,15 @@ int main() {
     }
 
     if (!TestMidFlightCancelAndWorldSwitchStaleTickets()) {
+        return 1;
+    }
+    if (!TestShutdownSameSessionRebuildIsolation()) {
+        return 1;
+    }
+    if (!TestRuntime2DMultiFaultFirstErrorParity()) {
+        return 1;
+    }
+    if (!TestLiveReconfigureBitParity(baseline)) {
         return 1;
     }
 

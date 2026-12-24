@@ -3942,6 +3942,696 @@ struct WaveConsumer {
     return true;
 }
 
+    // 1) CORE-15A: Queued cancel (inline before Pump + multi-worker dependency-gated queue)
+    // 2) CORE-15B: Completed-before-Wait/Finish cancel + idempotent second cancel + stale ticket zero-write
+    // 3) CORE-15C: Multi-wave Batch::ParallelForWaves mid-flight cancel (65 chunks = 3 waves)
+    // 4) CORE-16A: F1 regression — unbarriered multi-fail first-error parity across 0/1/2/4/8/Auto workers
+    //    (16-chunk slow@3 vs fast@15, 4-chunk slow@1 vs fast@2/3, 65-chunk multi-wave Batch & ParallelForRange)
+    // 5) CORE-16B: F1 regression — two-branch DAG & non-identity plan.order compiled DAG multi-fail parity
+[[nodiscard]] bool RunSuite7Core15AndCore16Regressions() {
+    auto busySpin = [](unsigned iters) noexcept {
+        volatile uint32_t sink = iters ^ UINT32_C(0x9E3779B9);
+        for (unsigned i = 0u; i < iters; ++i) {
+            sink = sink * UINT32_C(1664525) + UINT32_C(1013904223);
+        }
+        (void)sink;
+    };
+
+#if NOVA_JOB_STRESS_MT
+    const int32_t policies[] = {0, 1, 2, 4, 8, static_cast<int32_t>(WorkerPolicy::Auto)};
+    constexpr size_t kPolicyCount = 6u;
+#else
+    const int32_t policies[] = {0};
+    constexpr size_t kPolicyCount = 1u;
+#endif
+
+    // --- CORE-15A: Queued cancel (inline before Pump) ---
+    {
+        HeapAllocator heap;
+        {
+            JobSystem jobs;
+            NOVA_CHECK(jobs.Start(heap.Context(), 0u).IsOk());
+
+            Plan plan{};
+            plan.count = 16u;
+            for (unsigned i = 0u; i < 16u; ++i) {
+                plan.order[i] = i;
+            }
+            struct QueuedCtx {
+                std::atomic<unsigned> exec{0u};
+                std::atomic<unsigned> rel{0u};
+                static Result<void> Work(void* raw, unsigned) {
+                    static_cast<QueuedCtx*>(raw)->exec.fetch_add(1u, std::memory_order_acq_rel);
+                    return {};
+                }
+                static void Release(void* raw, unsigned) {
+                    static_cast<QueuedCtx*>(raw)->rel.fetch_add(1u, std::memory_order_acq_rel);
+                }
+            } qctx{};
+
+            Identity ticket = kBaseTicket;
+            ticket.request = 99001u;
+            NOVA_CHECK(jobs.Submit(plan, ticket, QueuedCtx::Work, &qctx, QueuedCtx::Release).IsOk());
+            NOVA_CHECK(jobs.Busy());
+            NOVA_CHECK(jobs.CancelAndDrain().Code() == ErrorCode::Canceled);
+            NOVA_CHECK(!jobs.Busy());
+            NOVA_CHECK(qctx.exec.load(std::memory_order_acquire) == 0u);
+            NOVA_CHECK(qctx.rel.load(std::memory_order_acquire) == 0u);
+            NOVA_CHECK(jobs.Last().claimed == 0u && jobs.Last().returned == 0u);
+            // Idempotent second CancelAndDrain returns Ok.
+            NOVA_CHECK(jobs.CancelAndDrain().IsOk());
+
+            // Queued Batch::ParallelFor cancel before Pump: zero exec, sentinels untouched, recovery succeeds.
+            constexpr unsigned kN = 1024u;
+            Array<uint32_t> input(heap.Context());
+            Array<uint32_t> outVal(heap.Context());
+            Array<Fact> outFact(heap.Context());
+            NOVA_CHECK(input.Reserve(kN) && outVal.Reserve(kN) && outFact.Reserve(kN));
+            for (unsigned i = 0u; i < kN; ++i) {
+                NOVA_CHECK(input.TryPushBack(i + 1u) && outVal.TryPushBack(kSentinelValue) &&
+                           outFact.TryPushBack(kSentinelFact));
+            }
+            struct BatchQueuedCtx {
+                std::atomic<unsigned> calls{0u};
+                static Result<void> Transform(void* raw, unsigned, Chunk range, Span<const uint32_t> in,
+                                              Span<Output> out) {
+                    static_cast<BatchQueuedCtx*>(raw)->calls.fetch_add(1u, std::memory_order_acq_rel);
+                    for (unsigned i = 0u; i < range.count; ++i) {
+                        const unsigned idx = range.start + i;
+                        out[i] = Output{in[i] * 3u, Fact{15u, 0u, 0u, static_cast<uint64_t>(idx), 0u}};
+                    }
+                    return {};
+                }
+            } bqctx{};
+            Batch batch(heap.Context());
+            ticket.request = 99002u;
+            NOVA_CHECK(batch.ParallelFor(jobs, ticket, input.AsSpan(), 16u, BatchQueuedCtx::Transform, &bqctx, 64u)
+                           .IsOk());
+            NOVA_CHECK(batch.Cancel().Code() == ErrorCode::Canceled);
+            NOVA_CHECK(batch.Cancel().IsOk());
+            NOVA_CHECK(batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan()).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(bqctx.calls.load(std::memory_order_acquire) == 0u);
+            for (unsigned i = 0u; i < kN; ++i) {
+                NOVA_CHECK(outVal.Data()[i] == kSentinelValue && outFact.Data()[i] == kSentinelFact);
+            }
+            // Next batch executes cleanly.
+            ticket.request = 99003u;
+            NOVA_CHECK(batch.ParallelFor(jobs, ticket, input.AsSpan(), 16u, BatchQueuedCtx::Transform, &bqctx, 64u)
+                           .IsOk());
+            NOVA_CHECK(batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan()).IsOk());
+            NOVA_CHECK(bqctx.calls.load(std::memory_order_acquire) == 16u);
+            for (unsigned i = 0u; i < kN; ++i) {
+                NOVA_CHECK(outVal.Data()[i] == (i + 1u) * 3u && outFact.Data()[i].sourceKey == i);
+            }
+            NOVA_CHECK(jobs.Stop());
+        }
+        NOVA_CHECK(CheckHeapClean(heap));
+    }
+
+#if NOVA_JOB_STRESS_MT
+    // --- CORE-15A (MT): 2-layer dependency-gated queued cancel (roots 0..3 gated, dependents 4..15 queued) ---
+    {
+        HeapAllocator heap;
+        {
+            JobSystem jobs;
+            NOVA_CHECK(jobs.Start(heap.Context(), 4u).IsOk());
+            const unsigned workers = jobs.Workers();
+            if (workers >= 2u) {
+                Plan dag{};
+                dag.count = 16u;
+                for (unsigned i = 0u; i < 16u; ++i) {
+                    dag.order[i] = i;
+                    if (i >= 4u) {
+                        dag.requiresMask[i] = 0xFu; // Depends on all 4 roots 0..3.
+                    }
+                }
+                NOVA_CHECK(dag.Valid());
+                struct GatedDagCtx {
+                    JobSystem* jobs = nullptr;
+                    std::atomic<unsigned> rootsEntered{0u};
+                    std::atomic<unsigned> inFlight{0u};
+                    std::atomic<unsigned> exec[16]{};
+                    std::atomic<unsigned> rel[16]{};
+                    static Result<void> Work(void* raw, unsigned node) {
+                        auto& c = *static_cast<GatedDagCtx*>(raw);
+                        c.inFlight.fetch_add(1u, std::memory_order_acq_rel);
+                        c.exec[node].fetch_add(1u, std::memory_order_acq_rel);
+                        if (node < 4u) {
+                            c.rootsEntered.fetch_add(1u, std::memory_order_acq_rel);
+                            while (!c.jobs->CancellationRequested()) {
+                                YieldThread();
+                            }
+                        }
+                        return {};
+                    }
+                    static void Release(void* raw, unsigned node) {
+                        auto& c = *static_cast<GatedDagCtx*>(raw);
+                        c.rel[node].fetch_add(1u, std::memory_order_acq_rel);
+                        c.inFlight.fetch_sub(1u, std::memory_order_acq_rel);
+                    }
+                } gdctx{};
+                gdctx.jobs = &jobs;
+                Identity ticket = kBaseTicket;
+                ticket.request = 99010u;
+                NOVA_CHECK(jobs.Submit(dag, ticket, GatedDagCtx::Work, &gdctx, GatedDagCtx::Release).IsOk());
+                const unsigned waitRoots = workers < 4u ? workers : 4u;
+                while (gdctx.rootsEntered.load(std::memory_order_acquire) < waitRoots) {
+                    YieldThread();
+                }
+                NOVA_CHECK(jobs.CancelAndDrain().Code() == ErrorCode::Canceled);
+                NOVA_CHECK(gdctx.inFlight.load(std::memory_order_acquire) == 0u);
+                const Metrics m = jobs.Last();
+                NOVA_CHECK(m.claimed == m.returned && m.claimed >= waitRoots && m.claimed <= 4u);
+                for (unsigned i = 0u; i < 4u; ++i) {
+                    const unsigned e = gdctx.exec[i].load(std::memory_order_acquire);
+                    NOVA_CHECK(e <= 1u && e == gdctx.rel[i].load(std::memory_order_acquire));
+                }
+                for (unsigned i = 4u; i < 16u; ++i) {
+                    NOVA_CHECK(gdctx.exec[i].load(std::memory_order_acquire) == 0u);
+                    NOVA_CHECK(gdctx.rel[i].load(std::memory_order_acquire) == 0u);
+                }
+                // Next valid batch on the same pool succeeds completely.
+                Plan okPlan{};
+                okPlan.count = 16u;
+                for (unsigned i = 0u; i < 16u; ++i) {
+                    okPlan.order[i] = i;
+                }
+                std::atomic<unsigned> okSum{0u};
+                auto sumWork = [](void* raw, unsigned node) -> Result<void> {
+                    static_cast<std::atomic<unsigned>*>(raw)->fetch_add(node + 1u, std::memory_order_relaxed);
+                    return {};
+                };
+                ticket.request = 99011u;
+                NOVA_CHECK(jobs.Submit(okPlan, ticket, sumWork, &okSum).IsOk());
+                NOVA_CHECK(jobs.Wait(ticket).IsOk());
+                NOVA_CHECK(okSum.load(std::memory_order_acquire) == 136u);
+            }
+            NOVA_CHECK(jobs.Stop());
+        }
+        NOVA_CHECK(CheckHeapClean(heap));
+    }
+#endif
+
+    // --- CORE-15B & CORE-15C: Completed-before-Wait/Finish cancel + multi-wave mid-flight cancel ---
+    for (size_t pi = 0u; pi < kPolicyCount; ++pi) {
+        if (pi > 0u && policies[pi] != 4) {
+            continue; // Cover inline (0) and multi-worker (4).
+        }
+        HeapAllocator heap;
+        {
+            JobSystem jobs;
+            NOVA_CHECK(jobs.Start(heap.Context(), ResolveWorkerCount(policies[pi])).IsOk());
+            const unsigned workers = jobs.Workers();
+
+            // 15B-1: Raw JobSystem completed-before-Wait cancel.
+            Plan plan8{};
+            plan8.count = 8u;
+            for (unsigned i = 0u; i < 8u; ++i) {
+                plan8.order[i] = i;
+            }
+            struct DoneCtx {
+                std::atomic<unsigned> exec{0u};
+                std::atomic<unsigned> rel{0u};
+                static Result<void> Work(void* raw, unsigned) {
+                    static_cast<DoneCtx*>(raw)->exec.fetch_add(1u, std::memory_order_acq_rel);
+                    return {};
+                }
+                static void Release(void* raw, unsigned) {
+                    static_cast<DoneCtx*>(raw)->rel.fetch_add(1u, std::memory_order_acq_rel);
+                }
+            } dctx{};
+            Identity ticket = kBaseTicket;
+            ticket.request = 99020u + pi * 10u;
+            NOVA_CHECK(jobs.Submit(plan8, ticket, DoneCtx::Work, &dctx, DoneCtx::Release).IsOk());
+            if (workers == 0u) {
+                Result<bool> done = jobs.Pump(8u);
+                NOVA_CHECK(done.IsOk() && done.Value());
+            } else {
+                while (jobs.Progress().returned < 8u) {
+                    YieldThread();
+                }
+            }
+            NOVA_CHECK(jobs.Busy() && dctx.exec.load(std::memory_order_acquire) == 8u &&
+                       dctx.rel.load(std::memory_order_acquire) == 8u);
+            NOVA_CHECK(jobs.CancelAndDrain().Code() == ErrorCode::Canceled);
+            NOVA_CHECK(!jobs.Busy() && jobs.CancelAndDrain().IsOk());
+
+            // 15B-2: Batch::ParallelFor completed-before-Finish cancel + stale ticket on completed batch.
+            constexpr unsigned kN = 1024u;
+            Array<uint32_t> input(heap.Context());
+            Array<uint32_t> outVal(heap.Context());
+            Array<Fact> outFact(heap.Context());
+            NOVA_CHECK(input.Reserve(kN) && outVal.Reserve(kN) && outFact.Reserve(kN));
+            for (unsigned i = 0u; i < kN; ++i) {
+                NOVA_CHECK(input.TryPushBack(i + 7u) && outVal.TryPushBack(kSentinelValue) &&
+                           outFact.TryPushBack(kSentinelFact));
+            }
+            auto simpleTransform = [](void*, unsigned, Chunk range, Span<const uint32_t> in,
+                                      Span<Output> out) -> Result<void> {
+                for (unsigned i = 0u; i < range.count; ++i) {
+                    const unsigned idx = range.start + i;
+                    out[i] = Output{in[i] ^ UINT32_C(0x15151515), Fact{15u, 1u, 1u, static_cast<uint64_t>(idx), 0u}};
+                }
+                return {};
+            };
+            Batch batch(heap.Context());
+            ticket.request = 99021u + pi * 10u;
+            NOVA_CHECK(batch.ParallelFor(jobs, ticket, input.AsSpan(), 4u, simpleTransform, nullptr, 256u).IsOk());
+            if (workers == 0u) {
+                Result<bool> done = jobs.Pump(4u);
+                NOVA_CHECK(done.IsOk() && done.Value());
+            } else {
+                while (jobs.Progress().returned < 4u) {
+                    YieldThread();
+                }
+            }
+            NOVA_CHECK(batch.Cancel().Code() == ErrorCode::Canceled);
+            NOVA_CHECK(batch.Cancel().IsOk());
+            for (unsigned i = 0u; i < kN; ++i) {
+                NOVA_CHECK(outVal.Data()[i] == kSentinelValue && outFact.Data()[i] == kSentinelFact);
+            }
+
+            // Completed batch finished with a newer world ticket must cancel with zero writes.
+            ticket.request = 99022u + pi * 10u;
+            NOVA_CHECK(batch.ParallelFor(jobs, ticket, input.AsSpan(), 4u, simpleTransform, nullptr, 256u).IsOk());
+            if (workers == 0u) {
+                Result<bool> done = jobs.Pump(4u);
+                NOVA_CHECK(done.IsOk() && done.Value());
+            } else {
+                while (jobs.Progress().returned < 4u) {
+                    YieldThread();
+                }
+            }
+            Identity newWorldTicket = ticket;
+            newWorldTicket.world += UINT64_C(0x100000000);
+            NOVA_CHECK(batch.Finish(newWorldTicket, outVal.AsSpan(), outFact.AsSpan()).Code() == ErrorCode::Canceled);
+            for (unsigned i = 0u; i < kN; ++i) {
+                NOVA_CHECK(outVal.Data()[i] == kSentinelValue && outFact.Data()[i] == kSentinelFact);
+            }
+
+            // 15C: Multi-wave Batch::ParallelForWaves (65 chunks = 3 waves, grain=64, slots=32) mid-flight cancel.
+            constexpr unsigned kWaveN = 65u * 64u;
+            Array<uint32_t> wIn(heap.Context());
+            Array<uint32_t> wOutVal(heap.Context());
+            Array<Fact> wOutFact(heap.Context());
+            NOVA_CHECK(wIn.Reserve(kWaveN) && wOutVal.Reserve(kWaveN) && wOutFact.Reserve(kWaveN));
+            for (unsigned i = 0u; i < kWaveN; ++i) {
+                NOVA_CHECK(wIn.TryPushBack(i + 1u) && wOutVal.TryPushBack(kSentinelValue) &&
+                           wOutFact.TryPushBack(kSentinelFact));
+            }
+            struct WaveCancelCtx {
+                JobSystem* jobs = nullptr;
+                bool holdOnCancel = false;
+                std::atomic<unsigned> entered{0u};
+                std::atomic<unsigned> maxChunk{0u};
+                static Result<void> Transform(void* raw, unsigned node, Chunk range, Span<const uint32_t> in,
+                                              Span<Output> out) {
+                    auto& c = *static_cast<WaveCancelCtx*>(raw);
+                    c.entered.fetch_add(1u, std::memory_order_acq_rel);
+                    unsigned prev = c.maxChunk.load(std::memory_order_relaxed);
+                    while (node > prev && !c.maxChunk.compare_exchange_weak(prev, node, std::memory_order_acq_rel)) {
+                    }
+                    if (c.holdOnCancel && c.jobs->Workers() > 0u) {
+                        while (!c.jobs->CancellationRequested()) {
+                            YieldThread();
+                        }
+                    }
+                    for (unsigned i = 0u; i < range.count; ++i) {
+                        const unsigned idx = range.start + i;
+                        out[i] = Output{in[i] + 100u, Fact{15u, 2u, 1u, static_cast<uint64_t>(idx), 0u}};
+                    }
+                    return {};
+                }
+            } wcctx{};
+            wcctx.jobs = &jobs;
+            wcctx.holdOnCancel = true;
+            ticket.request = 99023u + pi * 10u;
+            NOVA_CHECK(
+                batch.ParallelForWaves(jobs, ticket, wIn.AsSpan(), 32u, WaveCancelCtx::Transform, &wcctx, 64u).IsOk());
+            if (workers == 0u) {
+                Result<bool> partial = jobs.Pump(2u);
+                NOVA_CHECK(partial.IsOk() && !partial.Value());
+            } else {
+                while (wcctx.entered.load(std::memory_order_acquire) < workers) {
+                    YieldThread();
+                }
+            }
+            NOVA_CHECK(batch.Cancel().Code() == ErrorCode::Canceled);
+            NOVA_CHECK(batch.Cancel().IsOk());
+            NOVA_CHECK(batch.Finish(ticket, wOutVal.AsSpan(), wOutFact.AsSpan()).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(wcctx.maxChunk.load(std::memory_order_acquire) < 32u);
+            for (unsigned i = 0u; i < kWaveN; ++i) {
+                NOVA_CHECK(wOutVal.Data()[i] == kSentinelValue && wOutFact.Data()[i] == kSentinelFact);
+            }
+            // Reuse the same Batch for full 3-wave 65-chunk completion.
+            wcctx.holdOnCancel = false;
+            wcctx.entered.store(0u, std::memory_order_relaxed);
+            wcctx.maxChunk.store(0u, std::memory_order_relaxed);
+            ticket.request = 99024u + pi * 10u;
+            NOVA_CHECK(
+                batch.ParallelForWaves(jobs, ticket, wIn.AsSpan(), 32u, WaveCancelCtx::Transform, &wcctx, 64u).IsOk());
+            NOVA_CHECK(batch.Finish(ticket, wOutVal.AsSpan(), wOutFact.AsSpan()).IsOk());
+            NOVA_CHECK(wcctx.entered.load(std::memory_order_acquire) == 65u);
+            NOVA_CHECK(wcctx.maxChunk.load(std::memory_order_acquire) == 64u);
+            for (unsigned i = 0u; i < kWaveN; ++i) {
+                NOVA_CHECK(wOutVal.Data()[i] == i + 101u && wOutFact.Data()[i].sourceKey == i);
+            }
+            NOVA_CHECK(jobs.Stop());
+        }
+        NOVA_CHECK(CheckHeapClean(heap));
+    }
+
+    printf("CORE15_CANCEL_DRAIN_PASS configs=%zu leaks=0\n", kPolicyCount);
+
+    // --- CORE-16A & CORE-16B: F1 Regression — Strict First-Error Parity across 0/1/2/4/8/Auto ---
+    uint64_t refCore16Hash = 0u;
+    for (size_t pi = 0u; pi < kPolicyCount; ++pi) {
+        const int32_t policy = policies[pi];
+        HeapAllocator heap;
+        uint64_t caseHash = kFnvOffsetBasis64;
+        {
+            JobSystem jobs;
+            NOVA_CHECK(jobs.Start(heap.Context(), ResolveWorkerCount(policy)).IsOk());
+            NOVA_CHECK(jobs.Workers() == ResolveWorkerCount(policy));
+            Identity ticket = kBaseTicket;
+            ticket.request = 99100u + static_cast<uint64_t>(pi * 100u);
+
+            // 16A-1: Exact CORE-16 Suite 3C repro (16 chunks: chunk 3 slow InvalidState vs chunk 15 fast IOError).
+            {
+                constexpr unsigned kN = 16u * 64u;
+                Array<uint32_t> input(heap.Context());
+                Array<uint32_t> outVal(heap.Context());
+                Array<Fact> outFact(heap.Context());
+                NOVA_CHECK(input.Reserve(kN) && outVal.Reserve(kN) && outFact.Reserve(kN));
+                for (unsigned i = 0u; i < kN; ++i) {
+                    NOVA_CHECK(input.TryPushBack(i + 1u) && outVal.TryPushBack(kSentinelValue) &&
+                               outFact.TryPushBack(kSentinelFact));
+                }
+                struct F1BatchCtx {
+                    void (*spinFn)(unsigned) = nullptr;
+                    uint32_t pos3 = 0u;
+                    uint32_t pos15 = 0u;
+                    bool inject = true;
+                    static Result<void> Transform(void* raw, unsigned node, Chunk range, Span<const uint32_t> in,
+                                                  Span<Output> out) {
+                        const auto& c = *static_cast<const F1BatchCtx*>(raw);
+                        if (c.inject) {
+                            if (node == 15u) {
+                                return Error{ErrorCode::IOError, "F1", "fast tail fail", c.pos15};
+                            }
+                            if (node == 3u) {
+                                c.spinFn(8000u);
+                                return Error{ErrorCode::InvalidState, "F1", "slow earlier fail", c.pos3};
+                            }
+                        }
+                        for (unsigned i = 0u; i < range.count; ++i) {
+                            const unsigned idx = range.start + i;
+                            out[i] = Output{in[i] * 5u, Fact{16u, 0u, 1u, static_cast<uint64_t>(idx), 0u}};
+                        }
+                        return {};
+                    }
+                } f1ctx{busySpin, 0u, 0u, true};
+
+                Batch batch(heap.Context());
+                // Default position (0 -> chunk index 3).
+                ticket.request += 1u;
+                NOVA_CHECK(
+                    batch.ParallelFor(jobs, ticket, input.AsSpan(), 16u, F1BatchCtx::Transform, &f1ctx, 64u).IsOk());
+                Result<void> r1 = batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan());
+                NOVA_CHECK(r1.Code() == ErrorCode::InvalidState && r1.GetError().position == 3u);
+                NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned);
+                for (unsigned i = 0u; i < kN; ++i) {
+                    NOVA_CHECK(outVal.Data()[i] == kSentinelValue && outFact.Data()[i] == kSentinelFact);
+                }
+                HashFeedU32(caseHash, static_cast<uint32_t>(r1.Code()));
+                HashFeedU32(caseHash, r1.GetError().position);
+
+                // Explicit position (3003 preserved verbatim).
+                f1ctx.pos3 = 3003u;
+                f1ctx.pos15 = 15015u;
+                ticket.request += 1u;
+                NOVA_CHECK(
+                    batch.ParallelFor(jobs, ticket, input.AsSpan(), 16u, F1BatchCtx::Transform, &f1ctx, 64u).IsOk());
+                Result<void> r2 = batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan());
+                NOVA_CHECK(r2.Code() == ErrorCode::InvalidState && r2.GetError().position == 3003u);
+                NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned);
+                HashFeedU32(caseHash, static_cast<uint32_t>(r2.Code()));
+                HashFeedU32(caseHash, r2.GetError().position);
+
+                // Clean recovery publishes exact output.
+                f1ctx.inject = false;
+                ticket.request += 1u;
+                NOVA_CHECK(
+                    batch.ParallelFor(jobs, ticket, input.AsSpan(), 16u, F1BatchCtx::Transform, &f1ctx, 64u).IsOk());
+                NOVA_CHECK(batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan()).IsOk());
+                HashFeedU64(caseHash, HashU32Le(outVal.AsSpan()));
+            }
+
+            // 16A-2: Exact CORE-16 Suite 3B repro (4 chunks: chunk 3 IOError fast, chunk 2 NotFound, chunk 1 slow InvalidState).
+            {
+                constexpr unsigned kN = 4u * 64u;
+                Array<uint32_t> input(heap.Context());
+                Array<uint32_t> outVal(heap.Context());
+                Array<Fact> outFact(heap.Context());
+                NOVA_CHECK(input.Reserve(kN) && outVal.Reserve(kN) && outFact.Reserve(kN));
+                for (unsigned i = 0u; i < kN; ++i) {
+                    NOVA_CHECK(input.TryPushBack(i + 1u) && outVal.TryPushBack(kSentinelValue) &&
+                               outFact.TryPushBack(kSentinelFact));
+                }
+                struct F1FourCtx {
+                    void (*spinFn)(unsigned) = nullptr;
+                    static Result<void> Transform(void* raw, unsigned node, Chunk range, Span<const uint32_t> in,
+                                                  Span<Output> out) {
+                        const auto& c = *static_cast<const F1FourCtx*>(raw);
+                        if (node == 3u) {
+                            return Error{ErrorCode::IOError, "F1B", "chunk3 fast"};
+                        }
+                        if (node == 2u) {
+                            c.spinFn(2000u);
+                            return Error{ErrorCode::NotFound, "F1B", "chunk2 mid"};
+                        }
+                        if (node == 1u) {
+                            c.spinFn(8000u);
+                            return Error{ErrorCode::InvalidState, "F1B", "chunk1 slow"};
+                        }
+                        for (unsigned i = 0u; i < range.count; ++i) {
+                            const unsigned idx = range.start + i;
+                            out[i] = Output{in[i], Fact{16u, 1u, 1u, static_cast<uint64_t>(idx), 0u}};
+                        }
+                        return {};
+                    }
+                } f4ctx{busySpin};
+                Batch batch(heap.Context());
+                ticket.request += 1u;
+                NOVA_CHECK(
+                    batch.ParallelFor(jobs, ticket, input.AsSpan(), 4u, F1FourCtx::Transform, &f4ctx, 64u).IsOk());
+                Result<void> r = batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan());
+                NOVA_CHECK(r.Code() == ErrorCode::InvalidState && r.GetError().position == 1u);
+                NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned);
+                for (unsigned i = 0u; i < kN; ++i) {
+                    NOVA_CHECK(outVal.Data()[i] == kSentinelValue && outFact.Data()[i] == kSentinelFact);
+                }
+                HashFeedU32(caseHash, static_cast<uint32_t>(r.Code()));
+                HashFeedU32(caseHash, r.GetError().position);
+            }
+
+            // 16A-3: Multi-wave Batch::ParallelForWaves & ParallelForRange (65 chunks = 3 waves):
+            //        Wave 1 chunk 35 slow InvalidState vs chunk 63 fast IOError -> ALWAYS InvalidState@35, wave 2 skipped!
+            {
+                constexpr unsigned kN = 65u * 64u;
+                Array<uint32_t> input(heap.Context());
+                Array<uint32_t> outVal(heap.Context());
+                Array<Fact> outFact(heap.Context());
+                NOVA_CHECK(input.Reserve(kN) && outVal.Reserve(kN) && outFact.Reserve(kN));
+                for (unsigned i = 0u; i < kN; ++i) {
+                    NOVA_CHECK(input.TryPushBack(i + 3u) && outVal.TryPushBack(kSentinelValue) &&
+                               outFact.TryPushBack(kSentinelFact));
+                }
+                struct MultiWaveF1Ctx {
+                    void (*spinFn)(unsigned) = nullptr;
+                    std::atomic<unsigned> wave2Hits{0u};
+                    static Result<void> BatchFn(void* raw, unsigned node, Chunk range, Span<const uint32_t> in,
+                                                Span<Output> out) {
+                        auto& c = *static_cast<MultiWaveF1Ctx*>(raw);
+                        if (node >= 64u) {
+                            c.wave2Hits.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        if (node == 63u) {
+                            return Error{ErrorCode::IOError, "MWF1", "chunk63 fast"};
+                        }
+                        if (node == 35u) {
+                            c.spinFn(8000u);
+                            return Error{ErrorCode::InvalidState, "MWF1", "chunk35 slow"};
+                        }
+                        for (unsigned i = 0u; i < range.count; ++i) {
+                            const unsigned idx = range.start + i;
+                            out[i] = Output{in[i] + 1u, Fact{16u, 2u, 1u, static_cast<uint64_t>(idx), 0u}};
+                        }
+                        return {};
+                    }
+                    static Result<void> RangeFn(void* raw, Chunk range) {
+                        auto& c = *static_cast<MultiWaveF1Ctx*>(raw);
+                        const unsigned node = range.start / 64u;
+                        if (node >= 64u) {
+                            c.wave2Hits.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        if (node == 63u) {
+                            return Error{ErrorCode::IOError, "MWF1R", "chunk63 fast"};
+                        }
+                        if (node == 35u) {
+                            c.spinFn(8000u);
+                            return Error{ErrorCode::InvalidState, "MWF1R", "chunk35 slow"};
+                        }
+                        return {};
+                    }
+                } mwf1{busySpin, {0u}};
+
+                Batch batch(heap.Context());
+                ticket.request += 1u;
+                NOVA_CHECK(
+                    batch.ParallelForWaves(jobs, ticket, input.AsSpan(), 32u, MultiWaveF1Ctx::BatchFn, &mwf1, 64u)
+                        .IsOk());
+                Result<void> rb = batch.Finish(ticket, outVal.AsSpan(), outFact.AsSpan());
+                NOVA_CHECK(rb.Code() == ErrorCode::InvalidState && rb.GetError().position == 35u);
+                NOVA_CHECK(mwf1.wave2Hits.load(std::memory_order_acquire) == 0u);
+                for (unsigned i = 0u; i < kN; ++i) {
+                    NOVA_CHECK(outVal.Data()[i] == kSentinelValue && outFact.Data()[i] == kSentinelFact);
+                }
+                HashFeedU32(caseHash, static_cast<uint32_t>(rb.Code()));
+                HashFeedU32(caseHash, rb.GetError().position);
+
+                ticket.request += 1u;
+                Result<void> rr = ParallelForRange(jobs, ticket, kN, MultiWaveF1Ctx::RangeFn, &mwf1, 64u);
+                NOVA_CHECK(rr.Code() == ErrorCode::InvalidState && rr.GetError().position == 35u);
+                NOVA_CHECK(mwf1.wave2Hits.load(std::memory_order_acquire) == 0u);
+                NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned);
+                HashFeedU32(caseHash, static_cast<uint32_t>(rr.Code()));
+                HashFeedU32(caseHash, rr.GetError().position);
+            }
+
+            // 16B-1: Two-branch DAG multi-fail:
+            //        Branch A: 0 (slow OK) -> 2 (FAIL InvalidState@202)
+            //        Branch B: 1 (fast OK) -> 3 (FAIL IOError@303)
+            //        Tail:     4 (depends on 3, must never run)
+            //        MUST report InvalidState@202 across ALL 0/1/2/4/8/Auto workers!
+            {
+                Plan dag{};
+                dag.count = 5u;
+                for (unsigned i = 0u; i < 5u; ++i) {
+                    dag.order[i] = i;
+                }
+                dag.requiresMask[2] = uint32_t{1} << 0u;
+                dag.requiresMask[3] = uint32_t{1} << 1u;
+                dag.requiresMask[4] = uint32_t{1} << 3u;
+                NOVA_CHECK(dag.Valid());
+
+                struct Dag2BranchCtx {
+                    void (*spinFn)(unsigned) = nullptr;
+                    std::atomic<unsigned> exec[5]{};
+                    std::atomic<unsigned> rel[5]{};
+                    static Result<void> Work(void* raw, unsigned node) {
+                        auto& c = *static_cast<Dag2BranchCtx*>(raw);
+                        c.exec[node].fetch_add(1u, std::memory_order_acq_rel);
+                        if (node == 0u) {
+                            c.spinFn(10000u);
+                            return {};
+                        }
+                        if (node == 2u) {
+                            return Error{ErrorCode::InvalidState, "Dag2B", "branch A fail", 202u};
+                        }
+                        if (node == 3u) {
+                            return Error{ErrorCode::IOError, "Dag2B", "branch B fast fail", 303u};
+                        }
+                        return {};
+                    }
+                    static void Release(void* raw, unsigned node) {
+                        static_cast<Dag2BranchCtx*>(raw)->rel[node].fetch_add(1u, std::memory_order_acq_rel);
+                    }
+                } d2ctx{};
+                d2ctx.spinFn = busySpin;
+
+                ticket.request += 1u;
+                NOVA_CHECK(jobs.Submit(dag, ticket, Dag2BranchCtx::Work, &d2ctx, Dag2BranchCtx::Release).IsOk());
+                Result<void> rd = jobs.Wait(ticket);
+                NOVA_CHECK(rd.Code() == ErrorCode::InvalidState && rd.GetError().position == 202u);
+                NOVA_CHECK(d2ctx.exec[4].load(std::memory_order_acquire) == 0u);
+                NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned);
+                for (unsigned i = 0u; i < 5u; ++i) {
+                    const unsigned e = d2ctx.exec[i].load(std::memory_order_acquire);
+                    NOVA_CHECK(e <= 1u && e == d2ctx.rel[i].load(std::memory_order_acquire));
+                }
+                HashFeedU32(caseHash, static_cast<uint32_t>(rd.Code()));
+                HashFeedU32(caseHash, rd.GetError().position);
+            }
+
+            // 16B-2: Compiled non-identity plan.order DAG (reverse registration vs stableId):
+            //        Systems: [0: S_high(id=40, fast IOError@400), 1: S_mid(id=30, depends on S_low),
+            //                  2: S_low(id=20, depends on S_root, InvalidState@200), 3: S_root(id=10, slow OK)]
+            //        Canonical order: S_root(3) -> S_low(2) -> S_mid(1) -> S_high(0).
+            //        MUST report InvalidState@200 and NEVER run S_mid(1) across ALL 0/1/2/4/8/Auto workers!
+            {
+                const StringView afterRoot[1] = {"S_root"};
+                const StringView afterLow[1] = {"S_low"};
+                const System systems[4] = {
+                    {"S_high", 40u, Stage::FixedUpdate, 0u, {}, {}},
+                    {"S_mid", 30u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(afterLow, 1u)},
+                    {"S_low", 20u, Stage::FixedUpdate, 0u, {}, Span<const StringView>(afterRoot, 1u)},
+                    {"S_root", 10u, Stage::FixedUpdate, 0u, {}, {}},
+                };
+                Chain diag{};
+                Result<Plan> compiled = Compile(Span<const System>(systems, 4u), diag);
+                NOVA_CHECK(compiled.IsOk() && compiled.Value().Valid());
+                const Plan& p = compiled.Value();
+                NOVA_CHECK(p.order[0] == 3u && p.order[1] == 2u && p.order[2] == 1u && p.order[3] == 0u);
+
+                struct NonIdCtx {
+                    void (*spinFn)(unsigned) = nullptr;
+                    std::atomic<unsigned> exec[4]{};
+                    static Result<void> Work(void* raw, unsigned node) {
+                        auto& c = *static_cast<NonIdCtx*>(raw);
+                        c.exec[node].fetch_add(1u, std::memory_order_acq_rel);
+                        if (node == 3u) {
+                            c.spinFn(10000u);
+                            return {};
+                        }
+                        if (node == 2u) {
+                            return Error{ErrorCode::InvalidState, "NonId", "canonical earlier fail", 200u};
+                        }
+                        if (node == 0u) {
+                            return Error{ErrorCode::IOError, "NonId", "canonical later fast fail", 400u};
+                        }
+                        return {};
+                    }
+                } nctx{};
+                nctx.spinFn = busySpin;
+
+                ticket.request += 1u;
+                NOVA_CHECK(jobs.Submit(p, ticket, NonIdCtx::Work, &nctx).IsOk());
+                Result<void> rn = jobs.Wait(ticket);
+                NOVA_CHECK(rn.Code() == ErrorCode::InvalidState && rn.GetError().position == 200u);
+                NOVA_CHECK(nctx.exec[1].load(std::memory_order_acquire) == 0u);
+                NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned);
+                HashFeedU32(caseHash, static_cast<uint32_t>(rn.Code()));
+                HashFeedU32(caseHash, rn.GetError().position);
+            }
+
+            NOVA_CHECK(jobs.Stop());
+        }
+        NOVA_CHECK(CheckHeapClean(heap));
+        if (pi == 0u) {
+            refCore16Hash = caseHash;
+            NOVA_CHECK(refCore16Hash != 0u);
+        } else {
+            NOVA_CHECK(caseHash == refCore16Hash);
+        }
+    }
+
+    printf("CORE16_FIRST_ERR_PARITY_PASS configs=%zu hash=%016llx leaks=0\n", kPolicyCount,
+           static_cast<unsigned long long>(refCore16Hash));
+    printf("SUITE7_CORE15_16_PASS hash=%016llx leaks=0\n", static_cast<unsigned long long>(refCore16Hash));
+    return true;
+}
+
 [[nodiscard]] bool RunSuite5Wp02Regressions() {
 #if NOVA_JOB_STRESS_MT && defined(NOVA_JOB_TEST_HOOKS)
     NOVA_CHECK(TestPartialStartup());
@@ -3986,6 +4676,10 @@ int main() {
     }
     if (!RunSuite6WorkerPolicyAndGameplayParity()) {
         fprintf(stderr, "JOB_STRESS_FAIL suite=6\n");
+        return 1;
+    }
+    if (!RunSuite7Core15AndCore16Regressions()) {
+        fprintf(stderr, "JOB_STRESS_FAIL suite=7\n");
         return 1;
     }
     printf("JOB_STRESS_ALL_PASS leaks=0\n");

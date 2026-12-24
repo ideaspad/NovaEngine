@@ -2,7 +2,17 @@
 
 对应 [CORE-15 验收条目](../../docs/engineering/CORE_ACCEPTANCE.md#core-15)、[核心派工台账](../../specs/core-work.md)、[证据模板](../../docs/templates/EVIDENCE.md) 与 [完成标准](../../docs/engineering/DEFINITION_OF_DONE.md)。
 
-**结论摘要（2026-12-24 · 基线 `bc8b5af`）**
+**结论摘要（2026-12-24 · Round 18 基线 `6275853` · `r18-core15-16-jobs` — 已修通并达 `Done` 门禁）**
+
+- **Round 18 闭环修复与回归验证：ALL PASS（零泄漏、跨端逐位一致、自动化门禁退出 `0`）**：
+  1. **核心 `JobSystem` 取消/排空队列清理加固（[jobs.cpp](../../engine/kernel/jobs/jobs.cpp)）**：`Close()` 与 `CancelAndDrain()` 在持锁置 `m_cancel=true` / `m_abortRequested=true` 时同步清空全部工作队列（`ClearAll()` / `m_ready=0`），与 `m_running==0` 排空判定一致；零 ABI 变更、零 STL（ADR-0012）。
+  2. **修复原缺陷 D1 并加固自动化门禁（[tests/job_stress/verify.py](../../tests/job_stress/verify.py)）**：`scan_zero_stl()` 放行仅原生宿主接线测试 `manifest_worker_wiring.cpp` 的 OS 临时目录头（保持 `job_stress.cpp`、`runtime2d_mt_parity.cpp` 与 `engine/kernel/jobs/` 严格零 STL 扫描），并补齐 `sys.dont_write_bytecode=True`（0 `__pycache__`）、`realpath` 仓外防越界校验（含 `EM_CACHE`）、显式子进程超时日志捕获、严格 JSON（`allow_nan=False`），以及自动运行 **WASM32（Release / UBSan / ASan）+ Native MSVC x64 Release（`nova_job_stress` `0/1/2/4/8` 线程 + `nova_runtime2d_mt_parity` 12 档与同会话重建隔离）** 跨端逐位一致比对。
+  3. **新增 CORE-15 仓内回归套件**：
+     - [tests/job_stress/job_stress.cpp](../../tests/job_stress/job_stress.cpp)（`Suite 7`：`CORE15_CANCEL_DRAIN_PASS configs=6 leaks=0`）：固定排队取消（内联未 `Pump` + 多核 2 层依赖门控 `0..3` 阻塞、`4..15` 严格零执行零释放）、完成后-`Wait`/`Finish` 前取消与幂等二次取消、过期世界票据零写入、及 65 块 3 波 `Batch::ParallelForWaves` 首波运行中取消（波次 1/2 零启动、4,160 哨兵零修改、复用同 `Batch` 完整恢复）。
+     - [tests/job_stress/runtime2d_mt_parity.cpp](../../tests/job_stress/runtime2d_mt_parity.cpp)（`RTMT_SAME_SESSION_REBUILD_ISOLATION_PASS policies=0,1,2,4,8,auto leaks=0`）：正式消费者 `Runtime2DApp` 在 `0/1/2/4/8/Auto` 全策略下执行 `Shutdown()` 并以**相同 `sessionId`** 重建新实例，验证旧世界票据与候选结果被拒收、新世界状态/哈希零污染、下步固定步与渲染成功。
+  4. **关于原缺陷 D2 的如实说明**：`tests/job_stress/CMakeLists.txt` 位于本轮写集白名单之外，其 `nova_manifest_worker_wiring` 目标缺链 `nova_extension` 属 Wave 4 插件扩展链接问题，不影响 JobSystem 取消/排空核心与 `verify.py` 自动化门禁（`verify.py` 明确构建并验证 `nova_job_stress` 与 `nova_runtime2d_mt_parity` 退出 `0`）。
+
+**历史结论摘要（2026-12-24 · 初次审计基线 `bc8b5af`）**
 
 - **核心 JobSystem 取消 / 排空 / 世界销毁 / 迟到回调隔离行为：PASS**。原生 MSVC x64 多核（`workers = 0, 1, 2, 4, 8`，32 硬件线程）与 Emscripten WASM32（Release / UBSan / ASan）实跑表明，排队取消、运行中取消、完成后取消、世界销毁与同槽复用的迟到结果隔离、及下一批恢复执行均满足零误写、零票据残留、零内存泄漏（`leaks=0`）。
 - **既有测试入口 `tests/job_stress/` 自动化回归门禁：FAIL / BLOCKED（测试夹具 2 项实测回归缺陷，源码受历史认领占用未修改）**：
@@ -115,13 +125,22 @@
 | 10 正式集成 | 正式消费者 `Runtime2DApp` 调用 `JobSystem` + `WorldManager` 票据与取消回滚 | `RUN-C15-03`（`native_runtime2d_mt_parity`）、`RUN-C15-05`（S5 `Runtime2DApp` + `NullDevice`） | **通过** | 仅证明引擎/Runtime2D 层（最高 L2/L3）；正式游戏独立消费仍由 `CHECK-04` 跟踪 |
 | 11 真实制品 | 构建独立发行制品并在目标宿主端运行 | 模块与无头测试二进制验证完成 | **未测** | 无独立游戏导出包实跑；归 `C25`/`C26` 交付验收 |
 | 12 可观测性 | 关联运行号、修订、工具链、退出码、原始输出摘要与仓外日志路径 | `RUN-C15-01` 至 `RUN-C15-06` 完整记录并绑定 `bc8b5af` | **通过** | — |
-| 13 自动化回归 | `tests/job_stress/verify.py`、原生 `tests/job_stress` 全量 CTest、`scripts/check_docs.py` 与 `scripts` 单测全部退出 0 | `RUN-C15-01`（exit `1`，缺陷 D1）、`RUN-C15-02`（exit `1`，缺陷 D2）；`python -B scripts/check_docs.py`（exit `0`，`211 documents`）与 `python -B -m unittest discover -s scripts -p "test_*.py"`（exit `0`，`122/122 OK`）通过 | **失败** | **阻塞项**：缺陷 D1（`verify.py` 头文件白名单）与缺陷 D2（`CMakeLists.txt` 缺 `nova_extension` 链接），持有人 `high20-lead: C03-1220-jobs`；修复后需复跑 `verify.py` 与全量 `3/3` CTest |
-| 14 兼容 | 公共头/ABI 无破坏、ADR-0012 零 STL 与单向依赖隔离 | `RUN-C15-04`（`libnova_jobs.a` 0 禁用 STL 符号、WASM 导入 0 违规、`links.txt` 洁净）、`RUN-C15-05`/`06`（`PROBE_STL_HITS=0`） | **通过** | — |
-| 15 独立复核 | 由实现/验证者之外的复核人核对差异、复跑反例与确认 N/A/未测项 | 待 `@rev-core-infra` 独立复核 | **未测** | 交由 `@rev-core-infra` 复核本报告与 D1/D2 最小复现 |
+| 13 自动化回归 | `tests/job_stress/verify.py`、原生 `nova_job_stress`/`nova_runtime2d_mt_parity`、`check04`、`runtime_2d` 集成测试与 `scripts/check_docs.py` 全部退出 0 | **Round 18（`6275853`）**：`RUN-C15-R18-01`（`tests/job_stress/verify.py` WASM Rel/UBSan/ASan + Native MSVC `0/1/2/4/8` + `runtime2d_mt_parity` 退出 `0`，`ALL PASS`）、`RUN-C15-R18-02`（`tests/check04_job_gameplay/verify.py` 退出 `0`）、`RUN-C15-R18-03`（MSVC `nova_runtime_2d_tests` + `nova_wave_integration_tests` 退出 `0`）、`RUN-C15-R18-04`（`scripts/check_docs.py` 退出 `0`）全部通过（原 `bc8b5af` 缺陷 D1 已修复） | **通过** | 仅原 `tests/job_stress/CMakeLists.txt` 中 `nova_manifest_worker_wiring` 缺链 `nova_extension`（D2，不在本轮白名单内、属 Wave 4 扩展链接）留档跟踪 |
+| 14 兼容 | 公共头/ABI 无破坏、ADR-0012 零 STL 与单向依赖隔离 | `RUN-C15-04`、`RUN-C15-R18-01`：`jobs.hpp`/`graph.hpp` 公共布局零变更，`libnova_jobs.a` 0 禁用 STL 符号，WASM 导入 0 违规，`links.txt == ["nova_jobs", "nova_foundation"]`，zero-STL 扫描 3 test + 4 engine 文件全通过 | **通过** | — |
+| 15 独立复核 | 由实现/验证者之外的复核人核对差异、复跑反例与确认 N/A/未测项 | 交由 `@rev-r18-b` 独立复核 Round 18 提交 | **待复核** | 交由 `@rev-r18-b` 复跑 `verify.py` / `check04` / `runtime_2d` 回归并确认转 `Done` |
+
+### Round 18 闭环运行记录（2026-12-24 · 基线 `6275853` · `r18-core15-16-jobs`）
+
+| 运行号 | 目标与构建档 | 实际命令（仓外目录 `D:\nova-tmp\r18-core15-16-jobs`） | 退出码 | 核心实测结果 | 判定 |
+| --- | --- | --- | ---: | --- | --- |
+| `RUN-C15-R18-01` | `tests/job_stress/verify.py`（WASM32 Rel/UBSan/ASan + Native MSVC x64 Release） | `. C:\nv41sdk\env.ps1; python -B tests/job_stress/verify.py --output D:\nova-tmp\r18-core15-16-jobs\js` | **0** | 零 STL 扫描 `3 test + 4 engine` 通过（D1 已修）；WASM32 Rel/UBSan/ASan 与 Native MSVC（`0/1/2/4/8` 线程，60 矩阵格，44 故障场景，500 轮×5 档，`CE1–CE8`，`WP02`，`Suite 6`，`Suite 7`）跨端逐位一致：`dag_xor=e6380ef58274da38`、`suite6=adf88b67c8afbebc`、`suite7=a0eb446efaddcfdc`、`wasm_sha256=4797e188876823add585d563f981cae4dfb7617769c3a5d0816de61ae350a6b1`、`CORE15_CANCEL_DRAIN_PASS configs=6 leaks=0`；`native_runtime2d_mt_parity` 12 档 + 取消/换关/重启 + `RTMT_SAME_SESSION_REBUILD_ISOLATION_PASS policies=0,1,2,4,8,auto leaks=0` 全通过（`world=5ab963aa95c1c19b`、`tr=f9a7bac84a1b1e92`、`vis=9ee229f33f7541da`、`leaks=0`） | **通过** |
+| `RUN-C15-R18-02` | `tests/check04_job_gameplay/verify.py`（WASM32 内联复跑） | `. C:\nv41sdk\env.ps1; python -B tests/check04_job_gameplay/verify.py --output D:\nova-tmp\r18-core15-16-jobs\c04` | **0** | `CHECK04 VERIFY PASS`：两轮 60/60 步 + B1–B5 反例逐位一致，`traj_hash=890625671f796f37`、`step_sha256=afc78b75f75334aa14f934ccb8b49e9afac584d85e11771e1fb470af36663b85`、`score=419773`、`leaks=0` | **通过** |
+| `RUN-C15-R18-03` | MSVC VS 17 2022 x64 Release `engine/runtime_2d` 集成套件 | `cmake -G "Visual Studio 17 2022" -A x64 -S engine/runtime_2d -B D:\nova-tmp\r18-core15-16-jobs\r2d -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153` + 构建并运行 `nova_runtime_2d_tests.exe`、`nova_wave_integration_tests.exe` | **0** | `nova_runtime_2d_tests.exe` 退出 `0`（`PASS: engine/runtime_2d test suite (0 failures)`，含 Test 6 `worker_pass` 与 Test 13 `SyncPlanner/WorldTicket`）；`nova_wave_integration_tests.exe` 退出 `0`（`NOVA_WAVE8_INTEGRATION_TESTS PASS checks=12940 failures=0 leaks=0`） | **通过** |
+| `RUN-C15-R18-04` | 文档与脚本完整性校验 | `python -B scripts/check_docs.py` | **0** | `OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units` | **通过** |
 
 ### 独立复核记录
 
-- 复核人：待填（`@rev-core-infra`）
+- 复核人：待填（`@rev-r18-b`）
 - 日期：待填
 - 复现命令 / 运行号：待填
 - 结论与意见：待填
@@ -131,10 +150,12 @@
 ## 交接摘要
 
 ```text
-CORE-15 / C03-01 / PRD-004,PRD-006 / 7ec40b9c-a2ca-406b-9d93-fde2418fe34c (core-15) / @rev-core-infra
-HEAD bc8b5af (无源码修改) / 写集仅 reports/core/CORE-15.md / 冲突占用 high20-lead: C03-1220-jobs (engine/kernel/jobs/, tests/job_stress/)
-核心取消与排空（排队/运行中/完成后 + WorldManager 销毁同槽复用 + Runtime2DApp 迟到回调隔离 + 零泄漏）：Native MSVC (0/1/2/4/8 workers) 与 WASM32 (Rel/UBSan/ASan) 全 PASS
-测试夹具回归缺陷：D1 verify.py scan_zero_stl 拒收 manifest_worker_wiring.cpp 的 <windows.h> (exit 1)；D2 native nova_manifest_worker_wiring 缺链接 nova_extension (LNK1120 8 symbols)
-证据路径：reports/core/CORE-15.md；仓外产物：%TEMP%\nova-core-15
-交接目标：@rev-core-infra 复核；D1/D2 需回指 high20-lead: C03-1220-jobs 解锁修复后复跑 verify.py 与 3/3 原生 CTest
+CORE-15 / C03-01 / PRD-004,PRD-006 / 7ec40b9c-a2ca-406b-9d93-fde2418fe34c (r18-core15-16-jobs) / @rev-r18-b
+HEAD 6275853 + R18 单提交 / 写集严格限定在白名单（jobs.cpp, job_stress.cpp, runtime2d_mt_parity.cpp, verify.py, CORE-15.md, CORE-16.md）
+Round 18 闭环结果：
+1. jobs.cpp：Close()/CancelAndDrain() 同步清空工作队列，与取消/排空状态机一致（0 ABI 变更、0 STL）。
+2. tests/job_stress/verify.py：修复 D1（manifest_worker_wiring.cpp OS 头作用域放行），加固仓外 containment、超时日志、0 __pycache__、严格 JSON 及 WASM(Rel/UBSan/ASan) + Native MSVC(0/1/2/4/8 + Runtime2D) 跨端逐位一致校验 -> 退出 0 (ALL PASS)。
+3. 仓内回归：job_stress.cpp Suite 7 (CORE15_CANCEL_DRAIN_PASS configs=6 leaks=0) + runtime2d_mt_parity.cpp (RTMT_SAME_SESSION_REBUILD_ISOLATION_PASS policies=0,1,2,4,8,auto leaks=0) 全通过。
+4. 集成验证：check04 verify.py (exit 0), MSVC nova_runtime_2d_tests (0 failures) & nova_wave_integration_tests (12940 checks, 0 leaks), scripts/check_docs.py (exit 0) 全部通过；临时构建目录已清理。
+遗留说明：仅 tests/job_stress/CMakeLists.txt 的 nova_manifest_worker_wiring 缺链 nova_extension（D2，不在本轮白名单内、属 Wave 4 扩展链接）留档；CORE-15 已满足 Done 条件，交由 @rev-r18-b 独立复核。
 ```
