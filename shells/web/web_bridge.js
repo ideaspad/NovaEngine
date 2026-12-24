@@ -194,11 +194,48 @@
     TouchPrimary: 272,
   });
 
+  const MAX_KEY_CODE_LENGTH = 32;
+  const MAX_BRIDGE_STRING_LENGTH = 65536;
+  const MAX_PATTERN_BYTES = 64 * 1024 * 1024;
+  const MAX_SURFACE_DIMENSION = 16384;
+  const MAX_SURFACE_DPR = 16;
+  const MAX_POINTER_ID = 0x7fffffff;
+  const MAX_UINT64_BIGINT = 0xffffffffffffffffn;
+
   function resolveW3cKeyCode(code) {
-    if (typeof code !== 'string' || code.length === 0) {
+    if (typeof code !== 'string' || code.length === 0 || code.length > MAX_KEY_CODE_LENGTH) {
       return 0;
     }
     return Object.prototype.hasOwnProperty.call(W3C_KEY_MAP, code) ? W3C_KEY_MAP[code] : 0;
+  }
+
+  function validateBridgeString(value, maxLength = MAX_BRIDGE_STRING_LENGTH) {
+    if (typeof value !== 'string') {
+      return false;
+    }
+    const limit = Number.isSafeInteger(maxLength) && maxLength >= 0 ? maxLength : MAX_BRIDGE_STRING_LENGTH;
+    if (value.length > limit) {
+      return false;
+    }
+    for (let i = 0; i < value.length; ++i) {
+      const cu = value.charCodeAt(i);
+      if (cu === 0) {
+        return false;
+      }
+      if (cu >= 0xd800 && cu <= 0xdbff) {
+        if (i + 1 >= value.length) {
+          return false;
+        }
+        const next = value.charCodeAt(i + 1);
+        if (next < 0xdc00 || next > 0xdfff) {
+          return false;
+        }
+        ++i;
+      } else if (cu >= 0xdc00 && cu <= 0xdfff) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function resolveModifiers(ev) {
@@ -211,8 +248,12 @@
     if (ev.altKey) bits |= MODIFIER_BITS.ALT;
     if (ev.metaKey) bits |= MODIFIER_BITS.META;
     if (typeof ev.getModifierState === 'function') {
-      if (ev.getModifierState('CapsLock')) bits |= MODIFIER_BITS.CAPS_LOCK;
-      if (ev.getModifierState('NumLock')) bits |= MODIFIER_BITS.NUM_LOCK;
+      try {
+        if (ev.getModifierState('CapsLock')) bits |= MODIFIER_BITS.CAPS_LOCK;
+        if (ev.getModifierState('NumLock')) bits |= MODIFIER_BITS.NUM_LOCK;
+      } catch (_) {
+        // Synthetic or detached event objects may throw on getModifierState.
+      }
     }
     return bits & MODIFIER_BITS.ALL;
   }
@@ -234,40 +275,243 @@
     }
   }
 
+  function validateKeyInput(ev) {
+    if (!ev || typeof ev !== 'object') {
+      return { ok: false, keyCode: 0, repeat: false, modifiers: MODIFIER_BITS.NONE };
+    }
+    const keyCode = resolveW3cKeyCode(ev.code);
+    if (keyCode === 0) {
+      return { ok: false, keyCode: 0, repeat: false, modifiers: MODIFIER_BITS.NONE };
+    }
+    return {
+      ok: true,
+      keyCode,
+      repeat: Boolean(ev.repeat),
+      modifiers: resolveModifiers(ev),
+    };
+  }
+
+  function validatePointerInput(ev) {
+    if (!ev || typeof ev !== 'object') {
+      return { ok: false, x: 0, y: 0, pointerId: -1, buttonCode: 0 };
+    }
+    const x = ev.x;
+    const y = ev.y;
+    const pointerId = ev.pointerId;
+    if (
+      typeof x !== 'number' ||
+      typeof y !== 'number' ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isSafeInteger(pointerId) ||
+      pointerId < 0 ||
+      pointerId > MAX_POINTER_ID
+    ) {
+      return { ok: false, x: 0, y: 0, pointerId: -1, buttonCode: 0 };
+    }
+    const buttonCode = ev.button === undefined ? 0 : resolvePointerButtonCode(ev.button);
+    return { ok: true, x, y, pointerId, buttonCode };
+  }
+
+  function validateWheelInput(ev) {
+    if (!ev || typeof ev !== 'object') {
+      return { ok: false, deltaX: 0, deltaY: 0, x: 0, y: 0, modifiers: MODIFIER_BITS.NONE };
+    }
+    const { deltaX, deltaY, x, y } = ev;
+    if (
+      typeof deltaX !== 'number' ||
+      typeof deltaY !== 'number' ||
+      typeof x !== 'number' ||
+      typeof y !== 'number' ||
+      !Number.isFinite(deltaX) ||
+      !Number.isFinite(deltaY) ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y)
+    ) {
+      return { ok: false, deltaX: 0, deltaY: 0, x: 0, y: 0, modifiers: MODIFIER_BITS.NONE };
+    }
+    return {
+      ok: true,
+      deltaX,
+      deltaY,
+      x,
+      y,
+      modifiers: resolveModifiers(ev),
+    };
+  }
+
+  // Deterministic backing-store sizing matching WebShell::CommitSurfaceWithSafeArea.
+  function computeBackingStoreSize(
+    logicalWidth,
+    logicalHeight,
+    dpr,
+    maxDim = MAX_SURFACE_DIMENSION,
+    maxDpr = MAX_SURFACE_DPR
+  ) {
+    if (
+      typeof logicalWidth !== 'number' ||
+      typeof logicalHeight !== 'number' ||
+      typeof dpr !== 'number' ||
+      !Number.isFinite(logicalWidth) ||
+      !Number.isFinite(logicalHeight) ||
+      !Number.isFinite(dpr) ||
+      !Number.isSafeInteger(maxDim) ||
+      maxDim < 1 ||
+      !Number.isFinite(maxDpr) ||
+      !(maxDpr > 0)
+    ) {
+      return null;
+    }
+    const lw = Math.round(logicalWidth);
+    const lh = Math.round(logicalHeight);
+    if (lw < 1 || lh < 1 || lw > maxDim || lh > maxDim || !(dpr > 0) || dpr > maxDpr) {
+      return null;
+    }
+    const maxPhys = maxDim * Math.ceil(maxDpr);
+    const pw = Math.max(1, Math.min(maxPhys, Math.floor(lw * dpr + 0.5)));
+    const ph = Math.max(1, Math.min(maxPhys, Math.floor(lh * dpr + 0.5)));
+    return {
+      logicalWidth: lw,
+      logicalHeight: lh,
+      physicalWidth: pw,
+      physicalHeight: ph,
+      dpr,
+    };
+  }
+
+  function createLifecycleState() {
+    return {
+      suspendMask: SUSPEND_REASON.NONE,
+      contextLost: false,
+      awaitingFirstFrame: true,
+      deviceGeneration: 1,
+    };
+  }
+
+  function reduceLifecycleEvent(state, event) {
+    const base = state && typeof state === 'object' ? state : createLifecycleState();
+    let suspendMask = (base.suspendMask >>> 0) & 0x3f;
+    let contextLost = Boolean(base.contextLost);
+    let awaitingFirstFrame = Boolean(base.awaitingFirstFrame);
+    let deviceGeneration =
+      Number.isSafeInteger(base.deviceGeneration) && base.deviceGeneration >= 1 ? base.deviceGeneration : 1;
+
+    if (!event || typeof event !== 'object' || typeof event.type !== 'string') {
+      return { suspendMask, contextLost, awaitingFirstFrame, deviceGeneration };
+    }
+
+    switch (event.type) {
+      case 'visibilitychange':
+        if (event.hidden) {
+          suspendMask |= SUSPEND_REASON.HIDDEN;
+        } else {
+          suspendMask &= ~SUSPEND_REASON.HIDDEN;
+        }
+        break;
+      case 'blur':
+        suspendMask |= SUSPEND_REASON.BLUR;
+        break;
+      case 'focus':
+        suspendMask &= ~SUSPEND_REASON.BLUR;
+        break;
+      case 'surface_zero':
+        suspendMask |= SUSPEND_REASON.SURFACE_LOST;
+        break;
+      case 'surface_restored':
+        suspendMask &= ~SUSPEND_REASON.SURFACE_LOST;
+        break;
+      case 'webglcontextlost':
+        suspendMask |= SUSPEND_REASON.DEVICE_LOST;
+        contextLost = true;
+        awaitingFirstFrame = true;
+        break;
+      case 'webglcontextrestored':
+        if (contextLost) {
+          contextLost = false;
+          suspendMask &= ~SUSPEND_REASON.DEVICE_LOST;
+          awaitingFirstFrame = true;
+          ++deviceGeneration;
+        }
+        break;
+      case 'firstframe':
+        if (!contextLost && suspendMask === SUSPEND_REASON.NONE) {
+          awaitingFirstFrame = false;
+        }
+        break;
+      default:
+        break;
+    }
+
+    return {
+      suspendMask: suspendMask >>> 0,
+      contextLost,
+      awaitingFirstFrame,
+      deviceGeneration,
+    };
+  }
+
   // Lossless 64-bit unsigned microsecond split matching nova::input::ComposeHostUs.
   function splitHostTimestampUs(rawUs) {
     if (typeof rawUs === 'bigint') {
-      const clamped = rawUs < 0n ? 0n : rawUs;
+      const clamped = rawUs < 0n ? 0n : rawUs > MAX_UINT64_BIGINT ? MAX_UINT64_BIGINT : rawUs;
       return {
         hi: Number((clamped >> 32n) & 0xffffffffn) >>> 0,
         lo: Number(clamped & 0xffffffffn) >>> 0,
       };
     }
-    const us =
-      Number.isFinite(rawUs) && rawUs >= 0
-        ? Math.floor(rawUs)
-        : Math.floor((globalThis.performance ? globalThis.performance.now() : Date.now()) * 1000);
-    return {
-      hi: Math.floor(us / 4294967296) >>> 0,
-      lo: us >>> 0,
-    };
+    let us;
+    if (typeof rawUs === 'number' && Number.isFinite(rawUs) && rawUs >= 0) {
+      us = Math.floor(Math.min(rawUs, Number.MAX_SAFE_INTEGER));
+    } else {
+      const nowMs =
+        globalThis.performance && typeof globalThis.performance.now === 'function'
+          ? globalThis.performance.now()
+          : Date.now();
+      us = Number.isFinite(nowMs) && nowMs >= 0 ? Math.floor(Math.min(nowMs * 1000, Number.MAX_SAFE_INTEGER)) : 0;
+    }
+    const hi = Math.floor(us / 4294967296) >>> 0;
+    const lo = (us - hi * 4294967296) >>> 0;
+    return { hi, lo };
   }
 
   function fnv1a32(bytes) {
+    if (!bytes || typeof bytes.length !== 'number' || !Number.isSafeInteger(bytes.length) || bytes.length < 0) {
+      throw new TypeError('bytes must be a Uint8Array or array-like');
+    }
     let hash = 2166136261 >>> 0;
     for (let i = 0; i < bytes.length; ++i) {
-      hash ^= bytes[i];
+      hash ^= bytes[i] & 0xff;
       hash = Math.imul(hash, 16777619) >>> 0;
     }
     return hash >>> 0;
   }
 
   function patternBytes(length, seed) {
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_PATTERN_BYTES) {
+      throw new RangeError('patternBytes length out of range');
+    }
     const out = new Uint8Array(length);
+    const s = seed | 0;
     for (let i = 0; i < length; ++i) {
-      out[i] = (Math.imul(i + 1, seed) + 11) & 0xff;
+      out[i] = (Math.imul(i + 1, s) + 11) & 0xff;
     }
     return out;
+  }
+
+  function toByteView(bytes) {
+    if (bytes instanceof Uint8Array) {
+      if (bytes.buffer && bytes.buffer.detached) {
+        throw new TypeError('source buffer is detached');
+      }
+      return bytes;
+    }
+    if (ArrayBuffer.isView(bytes)) {
+      if (bytes.buffer && bytes.buffer.detached) {
+        throw new TypeError('source buffer is detached');
+      }
+      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    }
+    return null;
   }
 
   class LinearMemoryView {
@@ -282,7 +526,7 @@
     }
     refresh() {
       const view = this.module && this.module.HEAPU8 ? this.module.HEAPU8 : null;
-      if (!view) {
+      if (!(view instanceof Uint8Array) || (view.buffer && view.buffer.detached)) {
         throw new Error('Emscripten HEAPU8 is unavailable');
       }
       this._view = view;
@@ -308,12 +552,7 @@
       }
     }
     write(offset, bytes) {
-      const src =
-        bytes instanceof Uint8Array
-          ? bytes
-          : ArrayBuffer.isView(bytes)
-            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-            : null;
+      const src = toByteView(bytes);
       if (!src) {
         throw new TypeError('bytes must be a Uint8Array or ArrayBufferView');
       }
@@ -331,12 +570,19 @@
     // staging allocation, checks offset & capacity bounds, copies without await or
     // WASM re-entry, commits once, and guarantees release on failure.
     writeWithTicket(ticket, bytes, getOffset, getCapacity, commit, release) {
-      const src =
-        bytes instanceof Uint8Array
-          ? bytes
-          : ArrayBuffer.isView(bytes)
-            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-            : null;
+      let src = null;
+      try {
+        src = toByteView(bytes);
+      } catch (err) {
+        if (typeof release === 'function') {
+          try {
+            release(ticket);
+          } catch (_) {
+            // Release failure must not mask the original bridge error.
+          }
+        }
+        throw err;
+      }
       if (!src) {
         if (typeof release === 'function') release(ticket);
         throw new TypeError('bytes must be a Uint8Array or ArrayBufferView');
@@ -345,7 +591,7 @@
       try {
         const offset = getOffset(ticket);
         const capacity = getCapacity(ticket);
-        if (!Number.isSafeInteger(capacity) || capacity > 0xffffffff || src.byteLength > capacity) {
+        if (!Number.isSafeInteger(capacity) || capacity < 0 || capacity > 0xffffffff || src.byteLength > capacity) {
           throw new RangeError('payload exceeds ticket staging capacity');
         }
         const view = this.refresh();
@@ -370,14 +616,26 @@
 
   return {
     LinearMemoryView,
+    MAX_BRIDGE_STRING_LENGTH,
+    MAX_KEY_CODE_LENGTH,
+    MAX_PATTERN_BYTES,
+    MAX_SURFACE_DIMENSION,
+    MAX_SURFACE_DPR,
     MODIFIER_BITS,
     SUSPEND_REASON,
     W3C_KEY_MAP,
+    computeBackingStoreSize,
+    createLifecycleState,
     fnv1a32,
     patternBytes,
+    reduceLifecycleEvent,
     resolveModifiers,
     resolvePointerButtonCode,
     resolveW3cKeyCode,
     splitHostTimestampUs,
+    validateBridgeString,
+    validateKeyInput,
+    validatePointerInput,
+    validateWheelInput,
   };
 });

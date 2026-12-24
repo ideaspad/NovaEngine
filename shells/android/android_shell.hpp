@@ -60,10 +60,17 @@ struct ProbeState {
 // Owner thread only. Instances are borrowed until the next mutation.
 class AndroidShell {
 public:
+    static constexpr uint32_t kMaxSurfaceDimension = 32768u;
+    static constexpr float kMinSurfaceDensity = 0.5f;
+    static constexpr float kMaxSurfaceDensity = 16.0f;
+    static constexpr uint32_t kMaxStepsPerFrame = 8u;
+
     explicit AndroidShell(AllocatorContext allocator) : m_allocator(allocator) {}
     ~AndroidShell();
     AndroidShell(const AndroidShell&) = delete;
     AndroidShell& operator=(const AndroidShell&) = delete;
+    AndroidShell(AndroidShell&&) = delete;
+    AndroidShell& operator=(AndroidShell&&) = delete;
 
     [[nodiscard]] Result<void> Create();
     [[nodiscard]] bool Start();

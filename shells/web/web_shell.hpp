@@ -7,12 +7,72 @@
 
 namespace nova::shell {
 
+// Pure header-level boundary contracts shared between JS/WASM callers and WebShell.
+struct WebShellContracts {
+    static constexpr uint32_t kMaxSurfaceDimension = 16384u;
+    static constexpr float kMaxSurfaceDpr = 16.0f;
+    static constexpr uint32_t kMaxBridgeCapacity = 64u * 1024u * 1024u;
+    static constexpr uint32_t kMaxHeldKeys = 64u;
+    static constexpr uint32_t kMaxActiveTouches = 16u;
+    static constexpr uint32_t kMaxCanvasSelectorLength = 256u;
+    static constexpr uint32_t kValidSuspendMask = 0x3Fu;
+    static constexpr double kMaxSafeJsRevision = 9007199254740991.0;
+
+    [[nodiscard]] static constexpr bool IsValidSurfaceExtent(uint32_t logicalWidth, uint32_t logicalHeight,
+                                                             float dpr) noexcept {
+        return logicalWidth >= 1u && logicalWidth <= kMaxSurfaceDimension && logicalHeight >= 1u &&
+               logicalHeight <= kMaxSurfaceDimension && dpr > 0.0f && dpr <= kMaxSurfaceDpr;
+    }
+
+    [[nodiscard]] static constexpr bool IsValidSafeArea(float top, float bottom, float left, float right) noexcept {
+        const float limit = static_cast<float>(kMaxSurfaceDimension);
+        return top >= 0.0f && top <= limit && bottom >= 0.0f && bottom <= limit && left >= 0.0f && left <= limit &&
+               right >= 0.0f && right <= limit;
+    }
+
+    [[nodiscard]] static constexpr uint32_t RoundPhysicalDimension(uint32_t logicalSize, float dpr) noexcept {
+        if (logicalSize == 0u || logicalSize > kMaxSurfaceDimension || !(dpr > 0.0f && dpr <= kMaxSurfaceDpr)) {
+            return 0u;
+        }
+        const double scaled = static_cast<double>(logicalSize) * static_cast<double>(dpr) + 0.5;
+        const uint32_t rounded = static_cast<uint32_t>(scaled);
+        return rounded == 0u ? 1u : rounded;
+    }
+
+    [[nodiscard]] static constexpr bool IsSingleSuspendReason(uint32_t bit) noexcept {
+        return bit != 0u && (bit & (bit - 1u)) == 0u && (bit & kValidSuspendMask) == bit;
+    }
+
+    [[nodiscard]] static constexpr bool IsValidCanvasSelector(StringView selector) noexcept {
+        if (selector.IsEmpty() || selector.Size() > kMaxCanvasSelectorLength || selector.Data() == nullptr) {
+            return false;
+        }
+        for (size_t i = 0; i < selector.Size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(selector[i]);
+            if (c < 0x20u || c == 0x7Fu) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] static constexpr bool IsValidBridgeCapacity(uint32_t capacity) noexcept {
+        return capacity > 0u && capacity <= kMaxBridgeCapacity;
+    }
+
+    [[nodiscard]] static constexpr bool IsValidRevision(double raw) noexcept {
+        return raw >= 0.0 && raw <= kMaxSafeJsRevision;
+    }
+};
+
 class WebShell {
 public:
     WebShell() noexcept;
     ~WebShell();
     WebShell(const WebShell&) = delete;
     WebShell& operator=(const WebShell&) = delete;
+    WebShell(WebShell&&) = delete;
+    WebShell& operator=(WebShell&&) = delete;
 
     [[nodiscard]] Result<void> Initialize(StringView canvasSelector, uint32_t logicalWidth, uint32_t logicalHeight,
                                           float dpr, bool preserveDrawingBuffer = false) noexcept;
@@ -123,5 +183,17 @@ private:
     struct Impl;
     Impl* m_impl = nullptr;
 };
+
+static_assert(WebShell::StatusFromError(ErrorCode::Ok) == 0);
+static_assert(WebShell::StatusFromError(ErrorCode::InvalidArgument) < 0);
+static_assert(WebShellContracts::IsValidSurfaceExtent(640u, 480u, 2.0f));
+static_assert(!WebShellContracts::IsValidSurfaceExtent(0u, 480u, 1.0f));
+static_assert(!WebShellContracts::IsValidSurfaceExtent(640u, 480u, 0.0f));
+static_assert(WebShellContracts::RoundPhysicalDimension(333u, 1.5f) == 500u);
+static_assert(WebShellContracts::IsSingleSuspendReason(1u << 4));
+static_assert(!WebShellContracts::IsSingleSuspendReason(0u));
+static_assert(!WebShellContracts::IsSingleSuspendReason(3u));
+static_assert(WebShellContracts::IsValidBridgeCapacity(4096u));
+static_assert(!WebShellContracts::IsValidBridgeCapacity(0u));
 
 } // namespace nova::shell

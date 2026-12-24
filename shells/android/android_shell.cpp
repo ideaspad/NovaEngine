@@ -1,5 +1,6 @@
 #include "android_shell.hpp"
 #include "host.hpp"
+#include <math.h>
 #include <string.h>
 
 namespace nova::mobile {
@@ -37,7 +38,11 @@ Result<size_t> Resources::Read(AllocatorContext allocator, StringView path, Span
         !read || !buffer.Data() || !buffer.Size()) {
         return Failure(ErrorCode::InvalidArgument, "invalid asset request");
     }
-    auto count = read(context, clean.Value().name.TryCStr() + 6, buffer);
+    const char* normalized = clean.Value().name.TryCStr();
+    if (!normalized || clean.Value().name.View().Size() <= 6 || memcmp(normalized, "res://", 6) != 0) {
+        return Failure(ErrorCode::InvalidArgument, "invalid asset request");
+    }
+    auto count = read(context, normalized + 6, buffer);
     if (count && count.Value() > buffer.Size()) {
         return Failure(ErrorCode::BufferTooSmall, "short asset buffer");
     }
@@ -59,6 +64,9 @@ Result<void> Resources::VerifyAssets(AllocatorContext allocator) const {
 Result<void> AndroidShell::Create() {
     if (m_phase != Phase::New) {
         return Failure(ErrorCode::InvalidState, "create");
+    }
+    if (!m_allocator.IsValid()) {
+        return Failure(ErrorCode::InvalidArgument, "allocator");
     }
     camera::ScreenAdapterConfig config{};
     config.designWidth = kWidth;
@@ -167,13 +175,18 @@ void AndroidShell::Sync() {
 }
 
 void AndroidShell::WindowFocus(bool focused) {
+    if (m_phase == Phase::Destroyed) {
+        m_focus = false;
+        return;
+    }
     m_focus = focused;
     Sync();
 }
 
 bool AndroidShell::SetSurface(uint32_t width, uint32_t height, float density) {
     if (m_phase == Phase::New || m_phase == Phase::Destroyed || !width || !height ||
-        width > 32768 || height > 32768 || !(density >= 0.5f && density <= 16)) {
+        width > kMaxSurfaceDimension || height > kMaxSurfaceDimension ||
+        !isfinite(density) || !(density >= kMinSurfaceDensity && density <= kMaxSurfaceDensity)) {
         return false;
     }
     camera::SurfaceMetrics metrics{};
@@ -199,6 +212,7 @@ bool AndroidShell::SetSurface(uint32_t width, uint32_t height, float density) {
         TrimMemory();
         if (m_gles3Device) {
             if (!m_gles3Device->ResizeSurface(width, height)) {
+                LoseSurface();
                 return false;
             }
             ++m_gles3ResizeCount;
@@ -291,6 +305,10 @@ bool AndroidShell::Key(uint32_t key, bool down) {
 }
 
 bool AndroidShell::Touch(Pointer event, int32_t id, float x, float y) {
+    if (event != Pointer::Down && event != Pointer::Move && event != Pointer::Up &&
+        event != Pointer::Cancel) {
+        return false;
+    }
     if (!Running() || id < 0 || (event != Pointer::Down && m_pointer != id) ||
         (event == Pointer::Down && m_pointer != -1)) {
         if (event == Pointer::Up || event == Pointer::Move || event == Pointer::Cancel) {
@@ -308,11 +326,20 @@ bool AndroidShell::Touch(Pointer event, int32_t id, float x, float y) {
         }
         return true;
     }
+    if (!isfinite(x) || !isfinite(y)) {
+        return false;
+    }
     const auto& s = m_screen.CommittedMetrics();
-    const auto point = m_screen.HostToDesign({x * s.logicalWidth / s.physicalWidth,
-                                              y * s.logicalHeight / s.physicalHeight});
+    if (s.physicalWidth == 0u || s.physicalHeight == 0u) {
+        return false;
+    }
+    const float logicalX = static_cast<float>(static_cast<double>(x) * static_cast<double>(s.logicalWidth) /
+                                              static_cast<double>(s.physicalWidth));
+    const float logicalY = static_cast<float>(static_cast<double>(y) * static_cast<double>(s.logicalHeight) /
+                                              static_cast<double>(s.physicalHeight));
+    const auto point = m_screen.HostToDesign({logicalX, logicalY});
     if (!point.IsInside()) {
-        if (event == Pointer::Move) {
+        if (event == Pointer::Move && point.status == camera::HostToDesignStatus::OutsideViewport) {
             m_touch = 0;
             return true;
         }

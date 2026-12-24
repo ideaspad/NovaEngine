@@ -22,13 +22,22 @@ struct Gles3SurfaceInfo {
 };
 
 // All GL operations belong to the Activity UI thread. Attach takes ownership
-// of one ANativeWindow reference, including on failure.
+// of one ANativeWindow reference, including on failure. Detach is idempotent.
+// Present detaches automatically on EGL_CONTEXT_LOST or lost window surfaces.
 class Gles3Surface {
 public:
+    static constexpr uint32_t kMaxSurfaceDimension = 32768u;
+
+    [[nodiscard]] static constexpr bool IsValidExtent(uint32_t width, uint32_t height) noexcept {
+        return width >= 1u && height >= 1u && width <= kMaxSurfaceDimension && height <= kMaxSurfaceDimension;
+    }
+
     Gles3Surface();
     ~Gles3Surface();
     Gles3Surface(const Gles3Surface&) = delete;
     Gles3Surface& operator=(const Gles3Surface&) = delete;
+    Gles3Surface(Gles3Surface&&) = delete;
+    Gles3Surface& operator=(Gles3Surface&&) = delete;
     [[nodiscard]] bool Attach(AllocatorContext allocator, void* nativeWindow);
     void Detach();
     [[nodiscard]] bool Present(const AndroidShell& shell);
