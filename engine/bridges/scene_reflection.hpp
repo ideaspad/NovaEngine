@@ -1,9 +1,26 @@
 #pragma once
 
+#include <stddef.h>
+#include <type_traits>
+
 #include <world/entity.hpp>
 #include <value/value_types.hpp>
 
 namespace nova::scene_reflection {
+
+static_assert(std::is_standard_layout_v<EntityHandle> && std::is_trivially_copyable_v<EntityHandle>);
+static_assert(sizeof(EntityHandle) == 8u && alignof(EntityHandle) == 8u);
+static_assert(std::is_standard_layout_v<EntityRef> && std::is_trivially_copyable_v<EntityRef>);
+static_assert(sizeof(EntityRef) == 16u && alignof(EntityRef) == 8u);
+static_assert(offsetof(EntityRef, world) == 0u && offsetof(EntityRef, local) == 8u);
+static_assert(std::is_standard_layout_v<ReflectionEntityHandle> &&
+              std::is_trivially_copyable_v<ReflectionEntityHandle>);
+static_assert(sizeof(ReflectionEntityHandle) == 8u && alignof(ReflectionEntityHandle) == 4u);
+static_assert(offsetof(ReflectionEntityHandle, index) == 0u && offsetof(ReflectionEntityHandle, generation) == 4u);
+static_assert(std::is_standard_layout_v<ReflectionEntityRef> && std::is_trivially_copyable_v<ReflectionEntityRef>);
+static_assert(sizeof(ReflectionEntityRef) == 16u && alignof(ReflectionEntityRef) == 8u);
+static_assert(offsetof(ReflectionEntityRef, worldKey) == 0u && offsetof(ReflectionEntityRef, handle) == 8u);
+static_assert(EntityHandle::kMaxGeneration <= UINT32_MAX);
 
 // Opt-in, one-based transport for a single session. Never reinterpret a saved
 // handle or an arbitrary C ABI handle as a reference encoded by this bridge.

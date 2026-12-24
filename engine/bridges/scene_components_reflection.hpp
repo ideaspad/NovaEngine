@@ -82,6 +82,137 @@ struct Scene2DTypeIds {
 
 namespace detail {
 
+template <typename StructT, typename FieldT>
+[[nodiscard]] constexpr bool VerifyFieldLayout(size_t byteOffset) noexcept {
+    return std::is_standard_layout_v<StructT> && std::is_trivially_copyable_v<StructT> &&
+           sizeof(StructT) > 0u && sizeof(StructT) <= static_cast<size_t>(UINT32_MAX) &&
+           alignof(StructT) > 0u && (alignof(StructT) & (alignof(StructT) - 1u)) == 0u &&
+           alignof(StructT) <= static_cast<size_t>(UINT32_MAX) &&
+           byteOffset <= static_cast<size_t>(UINT32_MAX) &&
+           sizeof(FieldT) <= sizeof(StructT) &&
+           byteOffset <= sizeof(StructT) - sizeof(FieldT) &&
+           (byteOffset % alignof(FieldT)) == 0u;
+}
+
+// Compile-time layout verification for all reflected Scene 2D component descriptors.
+static_assert(VerifyFieldLayout<MetaComponent, decltype(MetaComponent::name)>(offsetof(MetaComponent, name)));
+static_assert(VerifyFieldLayout<MetaComponent, decltype(MetaComponent::tag)>(offsetof(MetaComponent, tag)));
+static_assert(VerifyFieldLayout<MetaComponent, decltype(MetaComponent::kind)>(offsetof(MetaComponent, kind)));
+static_assert(VerifyFieldLayout<MetaComponent, decltype(MetaComponent::flags)>(offsetof(MetaComponent, flags)));
+static_assert(VerifyFieldLayout<MetaComponent, decltype(MetaComponent::layerMask)>(offsetof(MetaComponent, layerMask)));
+static_assert(VerifyFieldLayout<MetaComponent, decltype(MetaComponent::active)>(offsetof(MetaComponent, active)));
+
+static_assert(VerifyFieldLayout<PrevTransform2DComponent, decltype(PrevTransform2DComponent::position)>(
+    offsetof(PrevTransform2DComponent, position)));
+static_assert(VerifyFieldLayout<PrevTransform2DComponent, decltype(PrevTransform2DComponent::rotation)>(
+    offsetof(PrevTransform2DComponent, rotation)));
+static_assert(VerifyFieldLayout<PrevTransform2DComponent, decltype(PrevTransform2DComponent::scale)>(
+    offsetof(PrevTransform2DComponent, scale)));
+static_assert(VerifyFieldLayout<PrevTransform2DComponent, decltype(PrevTransform2DComponent::valid)>(
+    offsetof(PrevTransform2DComponent, valid)));
+
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::textureAssetId)>(
+    offsetof(Sprite2DComponent, textureAssetId)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::materialSlotId)>(
+    offsetof(Sprite2DComponent, materialSlotId)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::atlasTileIndex)>(
+    offsetof(Sprite2DComponent, atlasTileIndex)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::u0)>(offsetof(Sprite2DComponent, u0)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::v0)>(offsetof(Sprite2DComponent, v0)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::u1)>(offsetof(Sprite2DComponent, u1)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::v1)>(offsetof(Sprite2DComponent, v1)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::size)>(offsetof(Sprite2DComponent, size)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::pivot)>(offsetof(Sprite2DComponent, pivot)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::colorRgba)>(
+    offsetof(Sprite2DComponent, colorRgba)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::cornerRadius)>(
+    offsetof(Sprite2DComponent, cornerRadius)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::zOrder)>(
+    offsetof(Sprite2DComponent, zOrder)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::canvasId)>(
+    offsetof(Sprite2DComponent, canvasId)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::sortingLayer)>(
+    offsetof(Sprite2DComponent, sortingLayer)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::zIndex)>(
+    offsetof(Sprite2DComponent, zIndex)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::shape)>(
+    offsetof(Sprite2DComponent, shape)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::blend)>(
+    offsetof(Sprite2DComponent, blend)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::sampler)>(
+    offsetof(Sprite2DComponent, sampler)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::useExplicitUv)>(
+    offsetof(Sprite2DComponent, useExplicitUv)));
+static_assert(VerifyFieldLayout<Sprite2DComponent, decltype(Sprite2DComponent::visible)>(
+    offsetof(Sprite2DComponent, visible)));
+
+static_assert(VerifyFieldLayout<EntityPropsComponent, decltype(EntityPropsComponent::velocity)>(
+    offsetof(EntityPropsComponent, velocity)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, decltype(EntityPropsComponent::angularVelocity)>(
+    offsetof(EntityPropsComponent, angularVelocity)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, decltype(EntityPropsComponent::width)>(
+    offsetof(EntityPropsComponent, width)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, decltype(EntityPropsComponent::height)>(
+    offsetof(EntityPropsComponent, height)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, decltype(EntityPropsComponent::rotation)>(
+    offsetof(EntityPropsComponent, rotation)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, decltype(EntityPropsComponent::hp)>(
+    offsetof(EntityPropsComponent, hp)));
+static_assert(std::is_same_v<decltype(EntityPropsComponent::custom), int64_t[4]>);
+static_assert(sizeof(EntityPropsComponent::custom) == 4u * sizeof(int64_t));
+static_assert(VerifyFieldLayout<EntityPropsComponent, int64_t>(offsetof(EntityPropsComponent, custom)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, int64_t>(offsetof(EntityPropsComponent, custom) +
+                                                               sizeof(int64_t)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, int64_t>(offsetof(EntityPropsComponent, custom) +
+                                                               2u * sizeof(int64_t)));
+static_assert(VerifyFieldLayout<EntityPropsComponent, int64_t>(offsetof(EntityPropsComponent, custom) +
+                                                               3u * sizeof(int64_t)));
+
+static_assert(std::is_same_v<std::underlying_type_t<SpriteShape2D>, uint8_t>);
+static_assert(static_cast<int64_t>(SpriteShape2D::Sprite) == 0 && static_cast<int64_t>(SpriteShape2D::SdfRect) == 1);
+static_assert(std::is_same_v<std::underlying_type_t<SpriteBlendMode2D>, uint8_t>);
+static_assert(static_cast<int64_t>(SpriteBlendMode2D::Alpha) == 0 &&
+              static_cast<int64_t>(SpriteBlendMode2D::Opaque) == 1 &&
+              static_cast<int64_t>(SpriteBlendMode2D::Additive) == 2 &&
+              static_cast<int64_t>(SpriteBlendMode2D::PremultipliedAlpha) == 3 &&
+              static_cast<int64_t>(SpriteBlendMode2D::Multiply) == 4);
+static_assert(std::is_same_v<std::underlying_type_t<SpriteSamplerMode2D>, uint8_t>);
+static_assert(static_cast<int64_t>(SpriteSamplerMode2D::Linear) == 0 &&
+              static_cast<int64_t>(SpriteSamplerMode2D::Nearest) == 1);
+
+[[nodiscard]] constexpr bool IsValidSpriteShape2D(int64_t raw) noexcept {
+    switch (raw) {
+        case static_cast<int64_t>(SpriteShape2D::Sprite):
+        case static_cast<int64_t>(SpriteShape2D::SdfRect):
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] constexpr bool IsValidSpriteBlendMode2D(int64_t raw) noexcept {
+    switch (raw) {
+        case static_cast<int64_t>(SpriteBlendMode2D::Alpha):
+        case static_cast<int64_t>(SpriteBlendMode2D::Opaque):
+        case static_cast<int64_t>(SpriteBlendMode2D::Additive):
+        case static_cast<int64_t>(SpriteBlendMode2D::PremultipliedAlpha):
+        case static_cast<int64_t>(SpriteBlendMode2D::Multiply):
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] constexpr bool IsValidSpriteSamplerMode2D(int64_t raw) noexcept {
+    switch (raw) {
+        case static_cast<int64_t>(SpriteSamplerMode2D::Linear):
+        case static_cast<int64_t>(SpriteSamplerMode2D::Nearest):
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] inline Error BridgeErr(ErrorCode code, const char* msg) noexcept {
     return Error{code, StringView("Bridge.SceneReflection"), StringView(msg), 0};
 }
@@ -405,11 +536,13 @@ inline Result<void> SetSpriteZIndex(void* p, const Variant& v) noexcept {
 }
 inline Result<Variant> GetSpriteShape(const void* p) noexcept {
     if (p == nullptr) return Result<Variant>::Failure(BridgeErr(ErrorCode::InvalidArgument, "null Sprite2DComponent"));
-    return Result<Variant>::Success(Variant::FromInt64(static_cast<int64_t>(static_cast<const Sprite2DComponent*>(p)->shape)));
+    const int64_t raw = static_cast<int64_t>(static_cast<const Sprite2DComponent*>(p)->shape);
+    if (!IsValidSpriteShape2D(raw)) return Result<Variant>::Failure(BridgeErr(ErrorCode::InvalidArgument, "out-of-range SpriteShape2D"));
+    return Result<Variant>::Success(Variant::FromInt64(raw));
 }
 inline Result<void> SetSpriteShape(void* p, const Variant& v) noexcept {
     int64_t raw = 0;
-    if (p == nullptr || !v.TryGetInt64(raw) || raw < 0 || raw > static_cast<int64_t>(SpriteShape2D::SdfRect)) {
+    if (p == nullptr || !v.TryGetInt64(raw) || !IsValidSpriteShape2D(raw)) {
         return Result<void>::Failure(BridgeErr(ErrorCode::InvalidArgument, "invalid SpriteShape2D"));
     }
     static_cast<Sprite2DComponent*>(p)->shape = static_cast<SpriteShape2D>(raw);
@@ -417,11 +550,13 @@ inline Result<void> SetSpriteShape(void* p, const Variant& v) noexcept {
 }
 inline Result<Variant> GetSpriteBlend(const void* p) noexcept {
     if (p == nullptr) return Result<Variant>::Failure(BridgeErr(ErrorCode::InvalidArgument, "null Sprite2DComponent"));
-    return Result<Variant>::Success(Variant::FromInt64(static_cast<int64_t>(static_cast<const Sprite2DComponent*>(p)->blend)));
+    const int64_t raw = static_cast<int64_t>(static_cast<const Sprite2DComponent*>(p)->blend);
+    if (!IsValidSpriteBlendMode2D(raw)) return Result<Variant>::Failure(BridgeErr(ErrorCode::InvalidArgument, "out-of-range SpriteBlendMode2D"));
+    return Result<Variant>::Success(Variant::FromInt64(raw));
 }
 inline Result<void> SetSpriteBlend(void* p, const Variant& v) noexcept {
     int64_t raw = 0;
-    if (p == nullptr || !v.TryGetInt64(raw) || raw < 0 || raw > static_cast<int64_t>(SpriteBlendMode2D::Multiply)) {
+    if (p == nullptr || !v.TryGetInt64(raw) || !IsValidSpriteBlendMode2D(raw)) {
         return Result<void>::Failure(BridgeErr(ErrorCode::InvalidArgument, "invalid SpriteBlendMode2D"));
     }
     static_cast<Sprite2DComponent*>(p)->blend = static_cast<SpriteBlendMode2D>(raw);
@@ -429,11 +564,13 @@ inline Result<void> SetSpriteBlend(void* p, const Variant& v) noexcept {
 }
 inline Result<Variant> GetSpriteSampler(const void* p) noexcept {
     if (p == nullptr) return Result<Variant>::Failure(BridgeErr(ErrorCode::InvalidArgument, "null Sprite2DComponent"));
-    return Result<Variant>::Success(Variant::FromInt64(static_cast<int64_t>(static_cast<const Sprite2DComponent*>(p)->sampler)));
+    const int64_t raw = static_cast<int64_t>(static_cast<const Sprite2DComponent*>(p)->sampler);
+    if (!IsValidSpriteSamplerMode2D(raw)) return Result<Variant>::Failure(BridgeErr(ErrorCode::InvalidArgument, "out-of-range SpriteSamplerMode2D"));
+    return Result<Variant>::Success(Variant::FromInt64(raw));
 }
 inline Result<void> SetSpriteSampler(void* p, const Variant& v) noexcept {
     int64_t raw = 0;
-    if (p == nullptr || !v.TryGetInt64(raw) || raw < 0 || raw > static_cast<int64_t>(SpriteSamplerMode2D::Nearest)) {
+    if (p == nullptr || !v.TryGetInt64(raw) || !IsValidSpriteSamplerMode2D(raw)) {
         return Result<void>::Failure(BridgeErr(ErrorCode::InvalidArgument, "invalid SpriteSamplerMode2D"));
     }
     static_cast<Sprite2DComponent*>(p)->sampler = static_cast<SpriteSamplerMode2D>(raw);
@@ -540,6 +677,9 @@ inline Result<void> SetPropsCustom(void* p, const Variant& v) noexcept {
                                            VariantType type, PropertyFlags flags, Variant defaultVal,
                                            uint32_t byteOffset, PropertyGetterFn getter, PropertySetterFn setter,
                                            TypeGUID exactGuid = kInvalidTypeGuid) noexcept {
+    if (stableId == 0u || name == nullptr || getter == nullptr || setter == nullptr) {
+        return Result<void>::Failure(BridgeErr(ErrorCode::InvalidArgument, "invalid property descriptor"));
+    }
     Result<StringName> interned = db.InternName(StringView(name));
     if (interned.IsErr()) {
         return Result<void>::Failure(interned.GetError());
@@ -567,6 +707,9 @@ struct EnumEntrySpec {
 
 [[nodiscard]] inline Result<void> RegisterEnumIfMissing(ClassDB& db, AllocatorContext alloc, TypeGUID guid,
                                                         const char* name, Span<const EnumEntrySpec> entries) noexcept {
+    if (guid == kInvalidTypeGuid || name == nullptr || (entries.Size() > 0u && entries.Data() == nullptr)) {
+        return Result<void>::Failure(BridgeErr(ErrorCode::InvalidArgument, "invalid enum descriptor"));
+    }
     if (db.FindEnumByGuid(guid) != nullptr) {
         return Result<void>::Success();
     }
@@ -582,6 +725,9 @@ struct EnumEntrySpec {
         return Result<void>::Failure(BridgeErr(ErrorCode::OutOfMemory, "enum reserve failed"));
     }
     for (size_t i = 0u; i < entries.Size(); ++i) {
+        if (entries[i].name == nullptr) {
+            return Result<void>::Failure(BridgeErr(ErrorCode::InvalidArgument, "null enum value name"));
+        }
         Result<StringName> vn = db.InternName(StringView(entries[i].name));
         if (vn.IsErr()) {
             return Result<void>::Failure(vn.GetError());
@@ -598,6 +744,9 @@ struct EnumEntrySpec {
 // Registers the 3 Scene 2D enums and 4 lightweight 2D component types into ClassDB.
 // Does not freeze ClassDB so callers may register additional game-specific types afterward.
 [[nodiscard]] inline Result<Scene2DTypeIds> RegisterScene2DComponents(ClassDB& db, AllocatorContext alloc) noexcept {
+    if (!alloc.IsValid()) {
+        return Result<Scene2DTypeIds>::Failure(detail::BridgeErr(ErrorCode::InvalidArgument, "invalid allocator"));
+    }
     const detail::EnumEntrySpec kShapes[] = {
         {"Sprite", static_cast<int64_t>(SpriteShape2D::Sprite)},
         {"SdfRect", static_cast<int64_t>(SpriteShape2D::SdfRect)},
