@@ -17,10 +17,17 @@ enum class RulesetKind : uint8_t { AxisQuota = 0, ZoneCapture = 1 };
 enum class Outcome : uint8_t { Playing = 0, Won, Lost };
 enum class EndReason : uint8_t { None = 0, QuotaReached, MoveLimit, TargetReached, TimerExpired };
 
+inline constexpr size_t kRenderPacketBytes = 32u;
+inline constexpr uint32_t kMaxZones = 8u;
+
+static_assert(sizeof(RulesetKind) == 1u && sizeof(Outcome) == 1u && sizeof(EndReason) == 1u,
+              "game_sim ABI enums must remain 1 byte");
+
 struct Vec2i {
     int32_t x = 0;
     int32_t y = 0;
 };
+static_assert(sizeof(Vec2i) == 8u, "Vec2i must be tightly packed 8-byte layout");
 
 struct GameRules {
     RulesetKind kind = RulesetKind::AxisQuota;
@@ -30,7 +37,7 @@ struct GameRules {
     int32_t height = 96;
     int32_t speed = 8;
     Vec2i player{20, 48};
-    FixedArray<Vec2i, 8> zones{};
+    FixedArray<Vec2i, kMaxZones> zones{};
     uint32_t zoneCount = 0;
     uint32_t moveLimit = 0;
     uint32_t timeLimitTicks = 40;
@@ -58,7 +65,7 @@ struct GameState {
 [[nodiscard]] Result<void> ParseGameRules(AllocatorContext allocator, StringView ruleset, StringView payload,
                                           GameRules& out) noexcept;
 // Explicit 32-byte deterministic render packet for both backends.
-void EncodeRenderPacket(const GameRules& rules, const GameState& state, uint8_t (&out)[32]) noexcept;
+void EncodeRenderPacket(const GameRules& rules, const GameState& state, uint8_t (&out)[kRenderPacketBytes]) noexcept;
 
 class GameSession {
 public:
@@ -66,6 +73,8 @@ public:
     ~GameSession();
     GameSession(const GameSession&) = delete;
     GameSession& operator=(const GameSession&) = delete;
+    GameSession(GameSession&&) = delete;
+    GameSession& operator=(GameSession&&) = delete;
 
     [[nodiscard]] Result<void> Initialize() noexcept;
     [[nodiscard]] Result<void> Key(uint32_t code, bool down) noexcept;
@@ -79,6 +88,8 @@ public:
 
 private:
     static void OnStage(void* context, SceneStage stage) noexcept;
+    void ResetPartialInit() noexcept;
+    [[nodiscard]] bool IsInitialized() const noexcept;
     void FixedUpdate() noexcept;
     void UpdatePlayerTransform() noexcept;
 

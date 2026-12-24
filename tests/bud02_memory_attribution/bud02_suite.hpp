@@ -27,6 +27,49 @@ inline constexpr uint32_t kTargetWidth = 256u;
 inline constexpr uint32_t kTargetHeight = 256u;
 inline constexpr uint32_t kImageBytes = kTargetWidth * kTargetHeight * 4u;
 inline constexpr uint32_t kCaptureCount = 4u; // 0=bundle_a, 1=bundle_b, 2=neg_a_after_oom, 3=neg_b_after_retry
+static_assert(kTargetWidth > 0u && kTargetHeight > 0u && kImageBytes == 262144u,
+              "BUD-02 target dimensions and RGBA8 image byte size mismatch");
+
+[[nodiscard]] inline bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > UINT64_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] inline bool CheckedMulSize(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > SIZE_MAX / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] inline bool CheckedSubU64ToI64(uint64_t lhs, uint64_t rhs, int64_t& out) noexcept {
+    if (lhs >= rhs) {
+        const uint64_t diff = lhs - rhs;
+        if (diff > static_cast<uint64_t>(INT64_MAX)) {
+            return false;
+        }
+        out = static_cast<int64_t>(diff);
+        return true;
+    }
+    const uint64_t diff = rhs - lhs;
+    if (diff > static_cast<uint64_t>(INT64_MAX)) {
+        return false;
+    }
+    out = -static_cast<int64_t>(diff);
+    return true;
+}
+
+[[nodiscard]] inline bool CheckedSubI64(int64_t lhs, int64_t rhs, int64_t& out) noexcept {
+    if ((rhs > 0 && lhs < INT64_MIN + rhs) || (rhs < 0 && lhs > INT64_MAX + rhs)) {
+        return false;
+    }
+    out = lhs - rhs;
+    return true;
+}
 
 inline constexpr size_t kCfgBytesA = 16384u;
 inline constexpr size_t kLargeBlobBytesA = 131072u;     // 128 KiB
@@ -179,7 +222,12 @@ struct BackendHostHooks {
 // Simple zero-STL growing JSON writer backed by malloc/realloc (isolated from MemoryAccounting).
 class JsonBuffer {
 public:
+    JsonBuffer() noexcept = default;
     ~JsonBuffer() { Reset(); }
+    JsonBuffer(const JsonBuffer&) = delete;
+    JsonBuffer& operator=(const JsonBuffer&) = delete;
+    JsonBuffer(JsonBuffer&&) = delete;
+    JsonBuffer& operator=(JsonBuffer&&) = delete;
 
     void Reset() noexcept {
         if (m_data != nullptr) {
@@ -198,9 +246,22 @@ public:
         if (len == 0u) {
             return true;
         }
-        if (m_size + len + 1u > m_cap) {
-            size_t nextCap = m_cap > 0u ? m_cap * 2u : 16384u;
-            while (nextCap < m_size + len + 1u) {
+        if (text == nullptr) {
+            m_failed = true;
+            return false;
+        }
+        size_t required = 0u;
+        if (!CheckAddSize(m_size, len, required) || !CheckAddSize(required, 1u, required)) {
+            m_failed = true;
+            return false;
+        }
+        if (required > m_cap) {
+            size_t nextCap = m_cap > 0u ? m_cap : 16384u;
+            while (nextCap < required) {
+                if (nextCap > SIZE_MAX / 2u) {
+                    nextCap = required;
+                    break;
+                }
                 nextCap *= 2u;
             }
             char* next = static_cast<char*>(realloc(m_data, nextCap));
@@ -217,7 +278,13 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool Append(const char* text) noexcept { return AppendRaw(text, strlen(text)); }
+    [[nodiscard]] bool Append(const char* text) noexcept {
+        if (text == nullptr) {
+            m_failed = true;
+            return false;
+        }
+        return AppendRaw(text, strlen(text));
+    }
 
     [[nodiscard]] bool AppendEscapedString(const char* text) noexcept {
         if (text == nullptr) {
@@ -266,20 +333,36 @@ public:
 
     [[nodiscard]] bool AppendU64(uint64_t v) noexcept {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%" PRIu64, v);
-        return Append(buf);
+        const int written = snprintf(buf, sizeof(buf), "%" PRIu64, v);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf)) {
+            m_failed = true;
+            return false;
+        }
+        return AppendRaw(buf, static_cast<size_t>(written));
     }
 
     [[nodiscard]] bool AppendI64(int64_t v) noexcept {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%" PRId64, v);
-        return Append(buf);
+        const int written = snprintf(buf, sizeof(buf), "%" PRId64, v);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf)) {
+            m_failed = true;
+            return false;
+        }
+        return AppendRaw(buf, static_cast<size_t>(written));
     }
 
     [[nodiscard]] bool AppendDouble(double v) noexcept {
+        if (!isfinite(v)) {
+            m_failed = true;
+            return false;
+        }
         char buf[64];
-        snprintf(buf, sizeof(buf), "%.3f", v);
-        return Append(buf);
+        const int written = snprintf(buf, sizeof(buf), "%.3f", v);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf)) {
+            m_failed = true;
+            return false;
+        }
+        return AppendRaw(buf, static_cast<size_t>(written));
     }
 
     [[nodiscard]] bool AppendBool(bool v) noexcept { return Append(v ? "true" : "false"); }
@@ -471,6 +554,12 @@ static_assert(sizeof(ViewportUboData) == 32u);
 // and engine/ui (UiSystem / RmlUi) on WebGL2.
 class Bud02GpuRenderer {
 public:
+    Bud02GpuRenderer() noexcept = default;
+    Bud02GpuRenderer(const Bud02GpuRenderer&) = delete;
+    Bud02GpuRenderer& operator=(const Bud02GpuRenderer&) = delete;
+    Bud02GpuRenderer(Bud02GpuRenderer&&) = delete;
+    Bud02GpuRenderer& operator=(Bud02GpuRenderer&&) = delete;
+
     [[nodiscard]] Result<void> Initialize(AllocatorContext renderAlloc, rhi::IDevice& device,
                                           const ShaderPack& shaders) noexcept {
         m_alloc = renderAlloc;
@@ -797,6 +886,17 @@ public:
 
     [[nodiscard]] Result<void> UploadTextureRgba8(rhi::TextureHandle tex, uint32_t w, uint32_t h,
                                                   Span<const uint8_t> pixels) noexcept {
+        if (m_device == nullptr || !tex.IsValid() || w == 0u || h == 0u) {
+            return Error{ErrorCode::InvalidArgument, "Bud02", "invalid texture upload arguments"};
+        }
+        size_t rowBytes = 0u;
+        size_t expectedBytes = 0u;
+        if (!CheckedMulSize(static_cast<size_t>(w), 4u, rowBytes) ||
+            !CheckedMulSize(rowBytes, static_cast<size_t>(h), expectedBytes) ||
+            rowBytes > UINT32_MAX || pixels.Size() != expectedBytes ||
+            (expectedBytes != 0u && pixels.Data() == nullptr)) {
+            return Error{ErrorCode::InvalidArgument, "Bud02", "texture upload buffer size mismatch"};
+        }
         rhi::BufferDesc bd{};
         bd.label = StringView("Bud02.TexUpload");
         bd.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
@@ -938,8 +1038,10 @@ public:
                                   texBg);
             }
             if (step.IsOk()) {
-                if (!frameBgs.TryPushBack(texBg) ||
-                    !pairs.TryPushBack(GroupPair{{texBg, m_viewportBg}})) {
+                if (!frameBgs.TryPushBack(texBg)) {
+                    (void)m_device->DestroyBindGroup(texBg);
+                    step = Error{ErrorCode::OutOfMemory, "Bud02", "bg list push"};
+                } else if (!pairs.TryPushBack(GroupPair{{texBg, m_viewportBg}})) {
                     step = Error{ErrorCode::OutOfMemory, "Bud02", "bg list push"};
                 }
             }
@@ -1177,10 +1279,10 @@ struct BundleGpuExtra {
             return Error{ErrorCode::OutOfMemory, "Bud02", "extra tex staging oom"};
         }
         for (size_t i = 0; i < static_cast<size_t>(kExtraTexWidth) * static_cast<size_t>(kExtraTexHeight); ++i) {
-            (void)pixels.TryPushBack(r);
-            (void)pixels.TryPushBack(g);
-            (void)pixels.TryPushBack(b);
-            (void)pixels.TryPushBack(255u);
+            if (!pixels.TryPushBack(r) || !pixels.TryPushBack(g) || !pixels.TryPushBack(b) ||
+                !pixels.TryPushBack(255u)) {
+                return Error{ErrorCode::OutOfMemory, "Bud02", "extra tex pixel fill oom"};
+            }
         }
         for (uint32_t i = 0; i < texCount && i < 4u; ++i) {
             rhi::TextureDesc td{};
@@ -1265,13 +1367,18 @@ struct Bud02BinderContext {
         if (!req) {
             return req.GetError();
         }
-        const asset::LoadTicket ticket = req.Value().subscription.ticket;
+        const asset::Subscription subscription = req.Value().subscription;
+        const asset::LoadTicket ticket = subscription.ticket;
         auto comp = mount.Assets().Complete(ticket, bytes);
         if (!comp) {
+            (void)mount.Assets().Cancel(subscription);
+            (void)mount.Assets().RetryPendingReleases();
             return comp.GetError();
         }
         auto pub = mount.Assets().Publish(ticket);
         if (!pub) {
+            (void)mount.Assets().Cancel(subscription);
+            (void)mount.Assets().RetryPendingReleases();
             return pub.GetError();
         }
         return mount.Assets().Acquire(req.Value().handle);
@@ -1390,6 +1497,9 @@ public:
         if (!manifest) {
             return manifest.GetError();
         }
+        if (m_epoch == UINT16_MAX) {
+            return Error{ErrorCode::Overflow, "Bud02", "bundle switch epoch overflow"};
+        }
         const uint16_t slot = ++m_epoch;
         const asset::Domain domain{m_session, slot, PackWorld(slot, 1u)};
         auto candidate = MakeUnique<BundleMount>(m_allocator, m_allocator, domain, std::move(manifest.Value()));
@@ -1455,8 +1565,12 @@ inline void CaptureTimelineSample(SuiteState& st, SuiteReport& report, const Bac
     TimelineSample& s = report.timeline[seq];
     s = TimelineSample{};
     s.sampleSeq = seq;
-    snprintf(s.phase, sizeof(s.phase), "%s", phaseName);
-    s.timestampUs = hooks.nowUs(hooks.user);
+    snprintf(s.phase, sizeof(s.phase), "%s", phaseName != nullptr ? phaseName : "");
+    s.timestampUs = hooks.nowUs != nullptr ? hooks.nowUs(hooks.user) : -1.0;
+    BUD02_CHECK(st, isfinite(s.timestampUs) && s.timestampUs >= 0.0);
+    if (seq > 0u) {
+        BUD02_CHECK(st, s.timestampUs >= report.timeline[seq - 1u].timestampUs);
+    }
 
     s.hierarchyValid = rig.VerifyHierarchyInvariants();
     BUD02_CHECK(st, s.hierarchyValid);
@@ -1471,17 +1585,34 @@ inline void CaptureTimelineSample(SuiteState& st, SuiteReport& report, const Bac
     s.domBundleB = rig.accounting.Stats(rig.bundleB);
     s.domStaging = rig.accounting.Stats(rig.staging);
 
+    // Explicit overflow-checked rollup & counter-balance assertions.
+    uint64_t assetSum = 0u;
+    const bool assetSumOk = CheckedAddU64(s.domBundleA.activeBytes, s.domBundleB.activeBytes, assetSum) &&
+                            CheckedAddU64(assetSum, s.domStaging.activeBytes, assetSum);
+    BUD02_CHECK(st, assetSumOk && s.domAsset.activeBytes == assetSum);
+    uint64_t rootSum = 0u;
+    const bool rootSumOk = CheckedAddU64(s.domCore.activeBytes, s.domScene.activeBytes, rootSum) &&
+                           CheckedAddU64(rootSum, s.domRender.activeBytes, rootSum) &&
+                           CheckedAddU64(rootSum, s.domUi.activeBytes, rootSum) &&
+                           CheckedAddU64(rootSum, s.domAsset.activeBytes, rootSum);
+    BUD02_CHECK(st, rootSumOk && s.globalCpu.activeBytes == rootSum);
+
     s.oracleLiveA = rig.oracle.liveA;
     s.oracleLiveB = rig.oracle.liveB;
     s.oracleLiveStaging = rig.oracle.liveStaging;
     s.oraclePeakSimultaneous = rig.oracle.peakAssetSimultaneous;
-    s.oracleIndepPeakSum = rig.oracle.peakA + rig.oracle.peakB + rig.oracle.peakStaging;
+    uint64_t oracleIndepSum = 0u;
+    const bool oracleIndepOk = CheckedAddU64(rig.oracle.peakA, rig.oracle.peakB, oracleIndepSum) &&
+                               CheckedAddU64(oracleIndepSum, rig.oracle.peakStaging, oracleIndepSum);
+    BUD02_CHECK(st, oracleIndepOk);
+    s.oracleIndepPeakSum = oracleIndepOk ? oracleIndepSum : UINT64_MAX;
     s.oracleAAtPeak = rig.oracle.aAtSimultaneousPeak;
     s.oracleBAtPeak = rig.oracle.bAtSimultaneousPeak;
     s.oracleStagingAtPeak = rig.oracle.stagingAtSimultaneousPeak;
 
     s.tagSummary = rig.tagRegistry.GlobalSummary();
     s.tagsBalanced = rig.tagRegistry.VerifyAllBalances();
+    BUD02_CHECK(st, s.tagsBalanced && s.tagSummary.cpuLiveBytes == s.globalCpu.activeBytes);
 
     if (proxy != nullptr) {
         s.gpu = proxy->Snapshot();
@@ -1489,22 +1620,49 @@ inline void CaptureTimelineSample(SuiteState& st, SuiteReport& report, const Bac
         s.gpu = GpuTrackedSnapshot{};
     }
 
-    hooks.samplePlatform(hooks.user, phaseName, seq, deviceOpen, s.platform);
+    if (hooks.samplePlatform != nullptr) {
+        hooks.samplePlatform(hooks.user, phaseName, seq, deviceOpen, s.platform);
+    }
+
+    // Never-zero invariant on available browser/WASM counters.
+    if (s.platform.wasmLinearMemoryBytes.available) {
+        BUD02_CHECK(st, s.platform.wasmLinearMemoryBytes.value > 0u);
+    }
+    if (s.platform.jsHeapUsedBytes.available) {
+        BUD02_CHECK(st, s.platform.jsHeapUsedBytes.value > 0u);
+    }
+    if (s.platform.jsHeapTotalBytes.available) {
+        BUD02_CHECK(st, s.platform.jsHeapTotalBytes.value > 0u);
+    }
+    if (s.platform.jsHeapLimitBytes.available) {
+        BUD02_CHECK(st, s.platform.jsHeapLimitBytes.value > 0u);
+    }
 
     // Preserve legacy residuals. Process-private bytes include runtime overhead,
     // and unused WASM capacity is part of the linear memory residual.
     if (s.platform.privateUsageBytes.available) {
-        const int64_t priv = static_cast<int64_t>(s.platform.privateUsageBytes.value);
-        const int64_t managed = static_cast<int64_t>(s.globalCpu.activeBytes);
-        s.thirdPartyUnmanagedOsPrivateBytes = OptionalI64::Some(priv - managed);
+        int64_t unmanaged = 0;
+        const bool unmanagedOk =
+            CheckedSubU64ToI64(s.platform.privateUsageBytes.value, s.globalCpu.activeBytes, unmanaged);
+        BUD02_CHECK(st, unmanagedOk);
+        s.thirdPartyUnmanagedOsPrivateBytes =
+            unmanagedOk ? OptionalI64::Some(unmanaged)
+                        : OptionalI64::Unavailable("signed 64-bit overflow computing OS private residual");
         if (!hasT0Baseline) {
             hasT0Baseline = true;
             t0PrivateUsage = s.platform.privateUsageBytes.value;
             t0ManagedCpu = s.globalCpu.activeBytes;
         }
-        const int64_t deltaPriv = priv - static_cast<int64_t>(t0PrivateUsage);
-        const int64_t deltaManaged = managed - static_cast<int64_t>(t0ManagedCpu);
-        s.thirdPartyUnmanagedOsPrivateDeltaFromT0Bytes = OptionalI64::Some(deltaPriv - deltaManaged);
+        int64_t deltaPriv = 0;
+        int64_t deltaManaged = 0;
+        int64_t deltaUnmanaged = 0;
+        const bool deltaOk = CheckedSubU64ToI64(s.platform.privateUsageBytes.value, t0PrivateUsage, deltaPriv) &&
+                             CheckedSubU64ToI64(s.globalCpu.activeBytes, t0ManagedCpu, deltaManaged) &&
+                             CheckedSubI64(deltaPriv, deltaManaged, deltaUnmanaged);
+        BUD02_CHECK(st, deltaOk);
+        s.thirdPartyUnmanagedOsPrivateDeltaFromT0Bytes =
+            deltaOk ? OptionalI64::Some(deltaUnmanaged)
+                    : OptionalI64::Unavailable("signed 64-bit overflow computing OS private delta residual");
     } else {
         s.thirdPartyUnmanagedOsPrivateBytes = OptionalI64::Unavailable(
             "Derived from OS process private_usage_bytes which is unavailable in browser sandbox");
@@ -1513,9 +1671,13 @@ inline void CaptureTimelineSample(SuiteState& st, SuiteReport& report, const Bac
     }
 
     if (s.platform.wasmLinearMemoryBytes.available) {
-        const int64_t wasmMem = static_cast<int64_t>(s.platform.wasmLinearMemoryBytes.value);
-        const int64_t managed = static_cast<int64_t>(s.globalCpu.activeBytes);
-        s.wasmLinearMemoryUnmanagedBytes = OptionalI64::Some(wasmMem - managed);
+        int64_t wasmUnmanaged = 0;
+        const bool wasmOk =
+            CheckedSubU64ToI64(s.platform.wasmLinearMemoryBytes.value, s.globalCpu.activeBytes, wasmUnmanaged);
+        BUD02_CHECK(st, wasmOk && wasmUnmanaged > 0);
+        s.wasmLinearMemoryUnmanagedBytes =
+            wasmOk ? OptionalI64::Some(wasmUnmanaged)
+                   : OptionalI64::Unavailable("signed 64-bit overflow computing WASM unmanaged residual");
     } else {
         s.wasmLinearMemoryUnmanagedBytes = OptionalI64::Unavailable(
             "Native Windows x64 process has no WASM linear memory; see third_party_unmanaged_os_private_bytes");
@@ -1973,8 +2135,17 @@ inline void SerializeReportToJson(const SuiteReport& r, JsonBuffer& jb) noexcept
 inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
     SuiteState st{};
     SuiteReport report{};
-    snprintf(report.backend, sizeof(report.backend), "%s", hooks.backendName);
-    snprintf(report.platform, sizeof(report.platform), "%s", hooks.platformName);
+    snprintf(report.backend, sizeof(report.backend), "%s", hooks.backendName != nullptr ? hooks.backendName : "");
+    snprintf(report.platform, sizeof(report.platform), "%s", hooks.platformName != nullptr ? hooks.platformName : "");
+
+    if (!BUD02_CHECK(st, hooks.nowUs != nullptr && hooks.openDevice != nullptr && hooks.closeDevice != nullptr &&
+                             hooks.samplePlatform != nullptr && hooks.readback != nullptr)) {
+        report.checks = st.checks;
+        report.failures = st.failures;
+        report.ok = false;
+        SerializeReportToJson(report, gReportJson);
+        return false;
+    }
 
     uint64_t measuredBPlusSwitchStagingPeak = 0u;
 
@@ -2080,10 +2251,13 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                     BUD02_CHECK(st, rig.accounting.Stats(rig.staging).activeBytes == 0u);
 
                     // Hold cross-commit ReadLease + SnapshotReader on A while preparing & binding Bundle B + Staging
-                    asset::ReadLease leaseALarge = *mountA->Binding(kGuidLargeBlob);
-                    asset::ReadLease leaseATex = *mountA->Binding(kGuidTexture);
+                    const asset::ReadLease* leaseALargePtr = mountA != nullptr ? mountA->Binding(kGuidLargeBlob) : nullptr;
+                    const asset::ReadLease* leaseATexPtr = mountA != nullptr ? mountA->Binding(kGuidTexture) : nullptr;
+                    BUD02_CHECK(st, leaseALargePtr != nullptr && leaseATexPtr != nullptr);
+                    asset::ReadLease leaseALarge = leaseALargePtr != nullptr ? *leaseALargePtr : asset::ReadLease{};
+                    asset::ReadLease leaseATex = leaseATexPtr != nullptr ? *leaseATexPtr : asset::ReadLease{};
                     SnapshotReader snapA;
-                    {
+                    if (mountA != nullptr) {
                         DomainScope scopeA(rig.bundleAlloc, rig.bundleA);
                         auto sr = mountA->World().ReadSnapshot();
                         BUD02_CHECK(st, sr.IsOk());
@@ -2116,14 +2290,18 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                         const uint64_t liveB = rig.accounting.Stats(rig.bundleB).activeBytes;
                         const uint64_t liveSt = rig.accounting.Stats(rig.staging).activeBytes;
                         const uint64_t peakAsset = rig.accounting.Stats(rig.asset).peakActiveBytes;
-                        const uint64_t indepSum = rig.accounting.Stats(rig.bundleA).peakActiveBytes +
-                                                  rig.accounting.Stats(rig.bundleB).peakActiveBytes +
-                                                  rig.accounting.Stats(rig.staging).peakActiveBytes;
+                        uint64_t indepSum = 0u;
+                        const bool indepSumOk =
+                            CheckedAddU64(rig.accounting.Stats(rig.bundleA).peakActiveBytes,
+                                          rig.accounting.Stats(rig.bundleB).peakActiveBytes, indepSum) &&
+                            CheckedAddU64(indepSum, rig.accounting.Stats(rig.staging).peakActiveBytes, indepSum);
 
                         BUD02_CHECK(st, liveA > 0u && liveB > 0u && liveSt >= kSwitchStagingBytes);
                         BUD02_CHECK(st, peakAsset == rig.oracle.peakAssetSimultaneous);
-                        BUD02_CHECK(st, peakAsset < indepSum);
-                        measuredBPlusSwitchStagingPeak = liveB + liveSt;
+                        BUD02_CHECK(st, indepSumOk && peakAsset < indepSum);
+                        uint64_t bPlusStaging = 0u;
+                        BUD02_CHECK(st, CheckedAddU64(liveB, liveSt, bPlusStaging));
+                        measuredBPlusSwitchStagingPeak = bPlusStaging;
 
                         switchStaging.Reset();
                         BUD02_CHECK(st, rig.accounting.Stats(rig.staging).activeBytes == 0u);
@@ -2249,14 +2427,20 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                     BUD02_CHECK(st, hud.UpdateHud(StringView("game.alpha"), 42).IsOk());
 
                     const uint64_t aWithCache = rig.accounting.Stats(rig.bundleA).reservedBytes;
-                    const uint64_t aCoreOnly = aWithCache - kOptionalCacheBytesA;
+                    BUD02_CHECK(st, aWithCache >= kOptionalCacheBytesA);
+                    const uint64_t aCoreOnly =
+                        (aWithCache >= kOptionalCacheBytesA) ? (aWithCache - kOptionalCacheBytesA) : 0u;
                     // Tight cap: fits (aCoreOnly + B + Staging + 128 KiB headroom), but TOO SMALL for
                     // (aWithCache + B + Staging) since kOptionalCacheBytesA = 512 KiB!
                     const uint64_t bNeed = measuredBPlusSwitchStagingPeak > 0u ? measuredBPlusSwitchStagingPeak
                                                                                : 2500000u;
-                    const uint64_t fixedCap = aCoreOnly + bNeed + 163840u;
+                    uint64_t fixedCap = 0u;
+                    uint64_t aWithCachePlusB = 0u;
+                    BUD02_CHECK(st, CheckedAddU64(aCoreOnly, bNeed, fixedCap) &&
+                                        CheckedAddU64(fixedCap, 163840u, fixedCap) &&
+                                        CheckedAddU64(aWithCache, bNeed, aWithCachePlusB));
                     BUD02_CHECK(st, fixedCap > aWithCache);
-                    BUD02_CHECK(st, fixedCap < aWithCache + bNeed);
+                    BUD02_CHECK(st, fixedCap < aWithCachePlusB);
 
                     neg.fixedBudgetCapBytes = fixedCap;
                     neg.bundleABeforeOomBytes = aWithCache;
@@ -2313,13 +2497,17 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                             const bool moved =
                                 mountA->World().SetLocal(player, Transform2D::Translation({140.0f, 128.0f})).IsOk() &&
                                 mountA->World().Refresh().IsOk();
-                            const Vec2 fw = mountA->World().Tree().Get(follower)->worldMatrix.Apply({0.0f, 0.0f});
+                            const auto* followerNode = mountA->World().Tree().Get(follower);
+                            const Vec2 fw = followerNode != nullptr
+                                                ? followerNode->worldMatrix.Apply({0.0f, 0.0f})
+                                                : Vec2{0.0f, 0.0f};
                             const asset::ReadLease* largeLease = mountA->Binding(kGuidLargeBlob);
                             const bool leaseIntact =
                                 largeLease != nullptr && largeLease->Bytes().Size() == kLargeBlobBytesA &&
                                 Fnv1a64(largeLease->Bytes().Data(), largeLease->Bytes().Size()) ==
                                     payloadsA.largeDigest;
-                            stepOk = moved && fw.x == 156.0f && fw.y == 140.0f && leaseIntact;
+                            stepOk = moved && followerNode != nullptr && fw.x == 156.0f && fw.y == 140.0f &&
+                                     leaseIntact;
                         }
                     }
                     neg.oldBundleAPlayableStepOk = stepOk;
@@ -2339,9 +2527,11 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                     // 4) Reclaim idle optional cache via engine/diagnostics MemoryPressureController!
                     diag::MemoryPressureController pressure{};
                     const uint64_t liveCpuBefore = rig.tagRegistry.GlobalSummary().cpuLiveBytes;
+                    BUD02_CHECK(st, liveCpuBefore > 409600u);
                     diag::MemoryBudgetConfig pcfg{};
-                    pcfg.softThresholdBytes = liveCpuBefore - 409600u;
-                    pcfg.hardThresholdBytes = liveCpuBefore - 131072u;
+                    pcfg.softThresholdBytes = (liveCpuBefore > 409600u) ? (liveCpuBefore - 409600u) : 1u;
+                    pcfg.hardThresholdBytes =
+                        (liveCpuBefore > 131072u) ? (liveCpuBefore - 131072u) : pcfg.softThresholdBytes;
                     BUD02_CHECK(st, pressure.Configure(pcfg) == ErrorCode::Ok);
 
                     OptionalCacheReclaimCtx rctx{mountA, optHandle, kOptionalCacheBytesA, false};
@@ -2358,7 +2548,9 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                     BUD02_CHECK(st, psum.levelBefore == diag::PressureLevel::Hard);
                     BUD02_CHECK(st, psum.levelAfter == diag::PressureLevel::Normal);
                     BUD02_CHECK(st, neg.reclaimedNowBytes >= kOptionalCacheBytesA);
-                    BUD02_CHECK(st, neg.bundleABeforeOomBytes - neg.bundleAAfterReclaimBytes >= kOptionalCacheBytesA);
+                    BUD02_CHECK(st, neg.bundleABeforeOomBytes >= neg.bundleAAfterReclaimBytes &&
+                                        (neg.bundleABeforeOomBytes - neg.bundleAAfterReclaimBytes) >=
+                                            kOptionalCacheBytesA);
 
                     // 5) Retry Bundle B under the EXACT SAME fixedCap -> MUST SUCCEED!
                     {

@@ -35,6 +35,8 @@ public:
     ~BundleHost();
     BundleHost(const BundleHost&) = delete;
     BundleHost& operator=(const BundleHost&) = delete;
+    BundleHost(BundleHost&&) = delete;
+    BundleHost& operator=(BundleHost&&) = delete;
 
     // Transactional candidate activation: package validation (path traversal,
     // missing dynamic dependencies, SHA-256), engine Manifest + AssetManager
@@ -51,6 +53,8 @@ public:
 
     [[nodiscard]] const GameSession* Session() const noexcept { return m_session.Get(); }
     [[nodiscard]] GameSession* Session() noexcept { return m_session.Get(); }
+    [[nodiscard]] bool HasActiveBundle() const noexcept { return static_cast<bool>(m_active); }
+    [[nodiscard]] bool IsSwitching() const noexcept { return m_switching; }
     [[nodiscard]] StringView ActiveBundle() const noexcept { return m_activeName.View(); }
     [[nodiscard]] StringView ActiveGameId() const noexcept;
     [[nodiscard]] uint32_t SuccessfulSwaps() const noexcept { return m_successfulSwaps; }
@@ -62,9 +66,15 @@ private:
     struct Loaded {
         BundlePackage package;
         GameRules rules;
+        // Destruction order invariant: bindings (ReadLeases) MUST be declared after
+        // assets so leases are released before AssetManager is destroyed.
         Unique<asset::AssetManager> assets;
         Array<asset::ReadLease> bindings;
         explicit Loaded(AllocatorContext allocator) noexcept : package(allocator), bindings(allocator) {}
+        Loaded(const Loaded&) = delete;
+        Loaded& operator=(const Loaded&) = delete;
+        Loaded(Loaded&&) = delete;
+        Loaded& operator=(Loaded&&) = delete;
         [[nodiscard]] const asset::ReadLease* Binding(asset::AssetGUID guid) const noexcept;
     };
 

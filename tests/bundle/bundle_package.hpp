@@ -10,6 +10,7 @@ namespace nova::bundle_test {
 struct Sha256Digest {
     uint8_t bytes[32]{};
 };
+static_assert(sizeof(Sha256Digest) == 32u, "Sha256Digest must be exactly 32 bytes");
 
 [[nodiscard]] Sha256Digest Sha256(Span<const uint8_t> data) noexcept;
 // Returns 64 lowercase hexadecimal characters, or empty String on OOM.
@@ -21,9 +22,12 @@ struct Sha256Digest {
 class VirtualFs {
 public:
     static constexpr uint32_t kMaxFiles = 96;
+    static_assert(kMaxFiles > 0u, "VirtualFs::kMaxFiles must be non-zero");
     explicit VirtualFs(AllocatorContext allocator) noexcept : m_allocator(allocator) {}
     VirtualFs(const VirtualFs&) = delete;
     VirtualFs& operator=(const VirtualFs&) = delete;
+    VirtualFs(VirtualFs&&) = delete;
+    VirtualFs& operator=(VirtualFs&&) = delete;
 
     [[nodiscard]] Result<void> RegisterFile(StringView bundle, StringView virtualPath,
                                             Span<const uint8_t> bytes) noexcept;
@@ -45,10 +49,12 @@ private:
 };
 
 struct PackageFileDecl {
+    static constexpr size_t kSha256HexLength = 64u;
     String path;
-    char sha256[65]{};
+    char sha256[kSha256HexLength + 1u]{};
     uint32_t size = 0;
     bool used = false;
+    static_assert(sizeof(sha256) == 65u, "PackageFileDecl::sha256 must hold 64 hex chars plus NUL");
 
     PackageFileDecl() noexcept = default;
     explicit PackageFileDecl(AllocatorContext allocator) noexcept : path(allocator) {}
@@ -61,6 +67,7 @@ struct PackageFileDecl {
 struct BundlePackage {
     static constexpr uint32_t kMaxFiles = 16;
     static constexpr uint32_t kMaxDynamicDependencies = 8;
+    static_assert(kMaxFiles > 0u && kMaxDynamicDependencies > 0u, "BundlePackage capacities must be non-zero");
     uint32_t packageFormat = 0;
     uint32_t version = 0;
     String bundleId;

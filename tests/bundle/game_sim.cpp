@@ -9,45 +9,42 @@ Error GameError(ErrorCode code, const char* message, uint32_t position = 0) {
     return Error{code, StringView("GameRules"), StringView(message), position};
 }
 
-int32_t AbsInt(int32_t value) noexcept {
-    return value < 0 ? -value : value;
+uint32_t AbsDiffI32(int32_t a, int32_t b) noexcept {
+    const int64_t diff = static_cast<int64_t>(a) - static_cast<int64_t>(b);
+    return static_cast<uint32_t>(diff < 0 ? -diff : diff);
 }
-int32_t ClampInt(int32_t value, int32_t low, int32_t high) noexcept {
-    return value < low ? low : value > high ? high : value;
+int32_t ClampI64ToI32(int64_t value, int32_t low, int32_t high) noexcept {
+    if (value < static_cast<int64_t>(low)) {
+        return low;
+    }
+    if (value > static_cast<int64_t>(high)) {
+        return high;
+    }
+    return static_cast<int32_t>(value);
+}
+bool IsSpace(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 void SkipSpace(StringView text, size_t& pos) noexcept {
-    while (pos < text.Size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+    while (pos < text.Size() && IsSpace(text[pos])) {
         ++pos;
     }
 }
 bool ParseU32(StringView text, uint32_t& out) noexcept {
-    if (text.IsEmpty()) return false;
-    uint64_t value = 0;
+    if (text.Data() == nullptr || text.IsEmpty()) return false;
+    if (text.Size() > 1u && text[0] == '0') return false;
+    uint32_t value = 0;
     for (size_t i = 0; i < text.Size(); ++i) {
         if (text[i] < '0' || text[i] > '9') return false;
-        value = value * 10u + static_cast<uint64_t>(text[i] - '0');
-        if (value > 0xFFFFFFFFu) return false;
+        const uint32_t digit = static_cast<uint32_t>(text[i] - '0');
+        if (value > (0xFFFFFFFFu - digit) / 10u) return false;
+        value = value * 10u + digit;
     }
-    out = static_cast<uint32_t>(value);
+    out = value;
     return true;
 }
-bool ParseI32(StringView text, int32_t& out) noexcept {
-    if (text.IsEmpty()) return false;
-    bool negative = false;
-    size_t start = 0;
-    if (text[0] == '-') {
-        negative = true;
-        start = 1;
-    }
-    if (start >= text.Size()) return false;
-    uint32_t magnitude = 0;
-    if (!ParseU32(text.Substr(start, text.Size() - start), magnitude) || magnitude > 0x7FFFFFFFu) {
-        return false;
-    }
-    out = negative ? -static_cast<int32_t>(magnitude) : static_cast<int32_t>(magnitude);
-    return true;
-}
-bool ParsePos(StringView text, int32_t width, int32_t height, Vec2i& out) noexcept {
+bool ParsePosRaw(StringView text, Vec2i& out) noexcept {
+    if (text.Data() == nullptr || text.IsEmpty()) return false;
     size_t comma = text.Size();
     for (size_t i = 0; i < text.Size(); ++i) {
         if (text[i] == ',') {
@@ -55,30 +52,82 @@ bool ParsePos(StringView text, int32_t width, int32_t height, Vec2i& out) noexce
             break;
         }
     }
-    if (comma == text.Size()) return false;
-    int32_t x = 0;
-    int32_t y = 0;
-    if (!ParseI32(text.Substr(0, comma), x) || !ParseI32(text.Substr(comma + 1, text.Size() - comma - 1), y)) {
+    if (comma == 0u || comma + 1u >= text.Size()) return false;
+    uint32_t ux = 0;
+    uint32_t uy = 0;
+    if (!ParseU32(text.Substr(0, comma), ux) || !ParseU32(text.Substr(comma + 1, text.Size() - comma - 1), uy)) {
         return false;
     }
-    if (x < 0 || y < 0 || x > width || y > height) return false;
-    out = Vec2i{x, y};
+    if (ux > 0x7FFFFFFFu || uy > 0x7FFFFFFFu) return false;
+    out = Vec2i{static_cast<int32_t>(ux), static_cast<int32_t>(uy)};
     return true;
 }
-bool ParsePosList(StringView text, int32_t width, int32_t height, FixedArray<Vec2i, 8>& out,
-                  uint32_t& count) noexcept {
+bool ParsePosListRaw(StringView text, FixedArray<Vec2i, kMaxZones>& out, uint32_t& count) noexcept {
+    if (text.Data() == nullptr || text.IsEmpty()) return false;
     count = 0;
     size_t start = 0;
     for (size_t i = 0; i <= text.Size(); ++i) {
         if (i == text.Size() || text[i] == ';') {
             if (count >= out.Size()) return false;
             const StringView item = text.Substr(start, i - start);
-            if (!ParsePos(item, width, height, out[count])) return false;
+            if (!ParsePosRaw(item, out[count])) return false;
             ++count;
             start = i + 1;
         }
     }
     return count != 0;
+}
+Result<void> ValidateRules(const GameRules& rules) noexcept {
+    if (rules.kind != RulesetKind::AxisQuota && rules.kind != RulesetKind::ZoneCapture) {
+        return GameError(ErrorCode::UnsupportedPlatform, "unknown ruleset kind");
+    }
+    if (rules.width < 64 || rules.width > 4096 || rules.height < 64 || rules.height > 4096) {
+        return GameError(ErrorCode::InvalidArgument, "arena dimensions out of bounds");
+    }
+    if (rules.speed < 1 || rules.speed > 128) {
+        return GameError(ErrorCode::InvalidArgument, "speed out of bounds");
+    }
+    if (rules.player.x < 6 || rules.player.x > rules.width - 6 || rules.player.y < 6 ||
+        rules.player.y > rules.height - 6) {
+        return GameError(ErrorCode::InvalidArgument, "player outside arena bounds");
+    }
+    if (rules.targetScore == 0u || rules.targetScore > 100000u) {
+        return GameError(ErrorCode::InvalidArgument, "targetScore out of bounds");
+    }
+    if (rules.kind == RulesetKind::AxisQuota) {
+        if (rules.moveLimit == 0u || rules.moveLimit > 10000u) {
+            return GameError(ErrorCode::InvalidArgument, "moveLimit out of bounds");
+        }
+        const auto maxSteps = static_cast<uint32_t>((rules.width - 6 - rules.player.x) / rules.speed);
+        if (rules.targetScore > rules.moveLimit || rules.targetScore > maxSteps) {
+            return GameError(ErrorCode::InvalidArgument, "unreachable axis quota");
+        }
+    } else {
+        if (rules.zoneCount == 0u || rules.zoneCount > kMaxZones) {
+            return GameError(ErrorCode::InvalidArgument, "zoneCount out of bounds");
+        }
+        for (uint32_t i = 0; i < rules.zoneCount; ++i) {
+            const Vec2i z = rules.zones[i];
+            if (z.x < 0 || z.y < 0 || z.x > rules.width || z.y > rules.height) {
+                return GameError(ErrorCode::InvalidArgument, "zone outside arena bounds", i);
+            }
+        }
+        if (rules.targetZones == 0u || rules.targetZones > rules.zoneCount) {
+            return GameError(ErrorCode::InvalidArgument, "targetZones exceeds zone count");
+        }
+        if (rules.timeLimitTicks == 0u || rules.timeLimitTicks > 100000u) {
+            return GameError(ErrorCode::InvalidArgument, "timeLimitTicks out of bounds");
+        }
+        if (rules.zoneScore == 0u || rules.zoneScore > 10000u) {
+            return GameError(ErrorCode::InvalidArgument, "zoneScore out of bounds");
+        }
+        const uint64_t maxPossibleScore =
+            static_cast<uint64_t>(rules.zoneCount) * static_cast<uint64_t>(rules.zoneScore);
+        if (maxPossibleScore < static_cast<uint64_t>(rules.targetScore)) {
+            return GameError(ErrorCode::InvalidArgument, "unreachable zone targetScore");
+        }
+    }
+    return Result<void>::Success();
 }
 
 } // namespace
@@ -105,99 +154,120 @@ const char* EndReasonName(EndReason reason) noexcept {
 Result<void> ParseGameRules(AllocatorContext allocator, StringView ruleset, StringView payload,
                             GameRules& out) noexcept {
     (void)allocator;
-    if (payload.Size() <= 4 || payload.Size() > 512 || memcmp(payload.Data(), "NSC1", 4) != 0) {
+    if (ruleset.Data() == nullptr || ruleset.IsEmpty() || ruleset.ContainsEmbeddedNul()) {
+        return GameError(ErrorCode::InvalidArgument, "invalid ruleset name");
+    }
+    if (payload.Data() == nullptr || payload.Size() <= 4 || payload.Size() > 512 ||
+        payload.ContainsEmbeddedNul() || memcmp(payload.Data(), "NSC1", 4) != 0 || !IsSpace(payload[4])) {
         return GameError(ErrorCode::IncompatibleContent, "invalid NSC1 rules payload");
     }
-    out = GameRules{};
+    GameRules parsed{};
     if (ruleset == StringView("axis_quota")) {
-        out.kind = RulesetKind::AxisQuota;
+        parsed.kind = RulesetKind::AxisQuota;
     } else if (ruleset == StringView("zone_capture")) {
-        out.kind = RulesetKind::ZoneCapture;
+        parsed.kind = RulesetKind::ZoneCapture;
     } else {
         return GameError(ErrorCode::UnsupportedPlatform, "unknown ruleset");
     }
     uint32_t seen = 0;
     size_t pos = 4;
+    auto markSeen = [&](uint32_t bit, size_t keyPos) -> Result<void> {
+        if ((seen & bit) != 0u) {
+            return GameError(ErrorCode::DuplicateKey, "duplicate rules key", static_cast<uint32_t>(keyPos));
+        }
+        seen |= bit;
+        return Result<void>::Success();
+    };
     while (true) {
         SkipSpace(payload, pos);
         if (pos >= payload.Size()) break;
         const size_t keyStart = pos;
-        while (pos < payload.Size() && payload[pos] != '=' && payload[pos] != ' ' && payload[pos] != '\t' &&
-               payload[pos] != '\r' && payload[pos] != '\n') {
+        while (pos < payload.Size() && payload[pos] != '=' && !IsSpace(payload[pos])) {
             ++pos;
         }
-        if (pos >= payload.Size() || payload[pos] != '=') {
+        if (pos >= payload.Size() || payload[pos] != '=' || pos == keyStart) {
             return GameError(ErrorCode::InvalidEncoding, "expected key=value in rules", static_cast<uint32_t>(keyStart));
         }
         const StringView key = payload.Substr(keyStart, pos - keyStart);
         ++pos;
         const size_t valueStart = pos;
-        while (pos < payload.Size() && payload[pos] != ' ' && payload[pos] != '\t' && payload[pos] != '\r' &&
-               payload[pos] != '\n') {
+        while (pos < payload.Size() && !IsSpace(payload[pos])) {
             ++pos;
         }
         const StringView value = payload.Substr(valueStart, pos - valueStart);
         uint32_t number = 0;
         if (key == StringView("ruleset")) {
+            auto dup = markSeen(1u << 0, keyStart);
+            if (!dup) return dup;
             if (value != ruleset) {
                 return GameError(ErrorCode::IncompatibleContent, "ruleset payload mismatch");
             }
-            seen |= 1u << 0;
         } else if (key == StringView("seed")) {
-            if (!ParseU32(value, out.seed)) return GameError(ErrorCode::InvalidArgument, "invalid seed");
-            seen |= 1u << 1;
+            auto dup = markSeen(1u << 1, keyStart);
+            if (!dup) return dup;
+            if (!ParseU32(value, parsed.seed)) return GameError(ErrorCode::InvalidArgument, "invalid seed");
         } else if (key == StringView("stream")) {
-            if (!ParseU32(value, out.stream)) return GameError(ErrorCode::InvalidArgument, "invalid stream");
-            seen |= 1u << 2;
+            auto dup = markSeen(1u << 2, keyStart);
+            if (!dup) return dup;
+            if (!ParseU32(value, parsed.stream)) return GameError(ErrorCode::InvalidArgument, "invalid stream");
         } else if (key == StringView("width")) {
+            auto dup = markSeen(1u << 3, keyStart);
+            if (!dup) return dup;
             if (!ParseU32(value, number) || number < 64 || number > 4096)
                 return GameError(ErrorCode::InvalidArgument, "invalid width");
-            out.width = static_cast<int32_t>(number);
-            seen |= 1u << 3;
+            parsed.width = static_cast<int32_t>(number);
         } else if (key == StringView("height")) {
+            auto dup = markSeen(1u << 4, keyStart);
+            if (!dup) return dup;
             if (!ParseU32(value, number) || number < 64 || number > 4096)
                 return GameError(ErrorCode::InvalidArgument, "invalid height");
-            out.height = static_cast<int32_t>(number);
-            seen |= 1u << 4;
+            parsed.height = static_cast<int32_t>(number);
         } else if (key == StringView("speed")) {
+            auto dup = markSeen(1u << 5, keyStart);
+            if (!dup) return dup;
             if (!ParseU32(value, number) || number < 1 || number > 128)
                 return GameError(ErrorCode::InvalidArgument, "invalid speed");
-            out.speed = static_cast<int32_t>(number);
-            seen |= 1u << 5;
+            parsed.speed = static_cast<int32_t>(number);
         } else if (key == StringView("player")) {
-            if (out.width <= 0 || out.height <= 0 || !ParsePos(value, out.width, out.height, out.player))
+            auto dup = markSeen(1u << 6, keyStart);
+            if (!dup) return dup;
+            if (!ParsePosRaw(value, parsed.player))
                 return GameError(ErrorCode::InvalidArgument, "invalid player");
-            seen |= 1u << 6;
         } else if (key == StringView("moveLimit")) {
+            auto dup = markSeen(1u << 7, keyStart);
+            if (!dup) return dup;
             if (!ParseU32(value, number) || number == 0 || number > 10000)
                 return GameError(ErrorCode::InvalidArgument, "invalid moveLimit");
-            out.moveLimit = number;
-            seen |= 1u << 7;
+            parsed.moveLimit = number;
         } else if (key == StringView("zones")) {
-            if (out.width <= 0 || out.height <= 0 ||
-                !ParsePosList(value, out.width, out.height, out.zones, out.zoneCount))
+            auto dup = markSeen(1u << 8, keyStart);
+            if (!dup) return dup;
+            if (!ParsePosListRaw(value, parsed.zones, parsed.zoneCount))
                 return GameError(ErrorCode::InvalidArgument, "invalid zones");
-            seen |= 1u << 8;
         } else if (key == StringView("targetScore")) {
+            auto dup = markSeen(1u << 9, keyStart);
+            if (!dup) return dup;
             if (!ParseU32(value, number) || number == 0 || number > 100000)
                 return GameError(ErrorCode::InvalidArgument, "invalid targetScore");
-            out.targetScore = number;
-            seen |= 1u << 9;
+            parsed.targetScore = number;
         } else if (key == StringView("targetZones")) {
-            if (!ParseU32(value, number) || number == 0 || number > 8)
+            auto dup = markSeen(1u << 10, keyStart);
+            if (!dup) return dup;
+            if (!ParseU32(value, number) || number == 0 || number > kMaxZones)
                 return GameError(ErrorCode::InvalidArgument, "invalid targetZones");
-            out.targetZones = number;
-            seen |= 1u << 10;
+            parsed.targetZones = number;
         } else if (key == StringView("timeLimitTicks")) {
+            auto dup = markSeen(1u << 11, keyStart);
+            if (!dup) return dup;
             if (!ParseU32(value, number) || number == 0 || number > 100000)
                 return GameError(ErrorCode::InvalidArgument, "invalid timeLimitTicks");
-            out.timeLimitTicks = number;
-            seen |= 1u << 11;
+            parsed.timeLimitTicks = number;
         } else if (key == StringView("zoneScore")) {
+            auto dup = markSeen(1u << 12, keyStart);
+            if (!dup) return dup;
             if (!ParseU32(value, number) || number == 0 || number > 10000)
                 return GameError(ErrorCode::InvalidArgument, "invalid zoneScore");
-            out.zoneScore = number;
-            seen |= 1u << 12;
+            parsed.zoneScore = number;
         } else {
             return GameError(ErrorCode::InvalidArgument, "unknown rules key", static_cast<uint32_t>(keyStart));
         }
@@ -206,25 +276,19 @@ Result<void> ParseGameRules(AllocatorContext allocator, StringView ruleset, Stri
     constexpr uint32_t common = 0x7Fu | (1u << 9);
     constexpr uint32_t axis = common | (1u << 7);
     constexpr uint32_t capture = common | (1u << 8) | (1u << 10) | (1u << 11) | (1u << 12);
-    if (seen != (out.kind == RulesetKind::AxisQuota ? axis : capture)) {
+    if (seen != (parsed.kind == RulesetKind::AxisQuota ? axis : capture)) {
         return GameError(ErrorCode::MissingDependency, "ruleset fields do not match");
     }
-    if (out.player.x < 6 || out.player.x > out.width - 6 || out.player.y < 6 || out.player.y > out.height - 6) {
-        return GameError(ErrorCode::InvalidArgument, "player outside arena bounds");
+    auto validated = ValidateRules(parsed);
+    if (!validated) {
+        return validated;
     }
-    if (out.kind == RulesetKind::AxisQuota) {
-        const auto maxSteps = static_cast<uint32_t>((out.width - 6 - out.player.x) / out.speed);
-        if (out.targetScore > out.moveLimit || out.targetScore > maxSteps) {
-            return GameError(ErrorCode::InvalidArgument, "unreachable axis quota");
-        }
-    } else if (out.targetZones > out.zoneCount) {
-        return GameError(ErrorCode::InvalidArgument, "targetZones exceeds zone count");
-    }
+    out = parsed;
     return Result<void>::Success();
 }
 
-void EncodeRenderPacket(const GameRules& rules, const GameState& state, uint8_t (&out)[32]) noexcept {
-    memset(out, 0, 32);
+void EncodeRenderPacket(const GameRules& rules, const GameState& state, uint8_t (&out)[kRenderPacketBytes]) noexcept {
+    memset(out, 0, kRenderPacketBytes);
     memcpy(out, "NBR1", 4);
     out[4] = static_cast<uint8_t>(rules.kind);
     out[5] = static_cast<uint8_t>(state.outcome);
@@ -248,16 +312,39 @@ GameSession::GameSession(AllocatorContext allocator, const GameRules& rules, Wor
 
 GameSession::~GameSession() = default;
 
+void GameSession::ResetPartialInit() noexcept {
+    m_timeline.Reset();
+    m_world.Reset();
+    m_router.Shutdown();
+    m_player = {};
+    m_keys = {};
+    m_hostUs = 0;
+    m_state = GameState{};
+    m_failure = Error{};
+    m_running = false;
+}
+
+bool GameSession::IsInitialized() const noexcept {
+    return static_cast<bool>(m_world) && static_cast<bool>(m_timeline) && m_player.raw != 0 &&
+           m_keys.index != UINT32_MAX;
+}
+
 Result<void> GameSession::Initialize() noexcept {
-    if (!m_allocator.IsValid() || m_worldKey == 0) {
+    if (!m_allocator.IsValid() || m_worldKey == 0 || m_running || m_world || m_timeline) {
         return GameError(ErrorCode::InvalidState, "invalid session initialization");
+    }
+    auto rulesValid = ValidateRules(m_rules);
+    if (!rulesValid) {
+        return rulesValid;
     }
     m_world = MakeUnique<SceneWorld>(m_allocator, m_worldKey, m_allocator);
     if (!m_world) {
+        ResetPartialInit();
         return GameError(ErrorCode::OutOfMemory, "scene world allocation");
     }
     auto initialized = m_world->Initialize();
     if (!initialized) {
+        ResetPartialInit();
         return initialized;
     }
     input::ActionDef move{};
@@ -275,10 +362,12 @@ Result<void> GameSession::Initialize() noexcept {
     auto loaded = map.Load(m_allocator, Span<const input::ActionDef>(&move, 1),
                            Span<const input::InputBinding>(&wasd, 1));
     if (!loaded) {
+        ResetPartialInit();
         return loaded;
     }
     auto routed = m_router.Initialize(m_allocator, input::InputScope{1, m_worldKey, 0}, map);
     if (!routed) {
+        ResetPartialInit();
         return routed;
     }
     camera::ScreenAdapter screen;
@@ -292,15 +381,18 @@ Result<void> GameSession::Initialize() noexcept {
     metrics.revision = 1;
     metrics.rawDpr = 1.0f;
     if (!screen.Configure(cfg) || !screen.CommitMetrics(metrics) || !m_router.SetSurface(screen)) {
+        ResetPartialInit();
         return GameError(ErrorCode::InvalidState, "screen adapter setup");
     }
     auto connected = m_router.Connect(input::DeviceKind::Keyboard, m_hostUs);
     if (!connected) {
+        ResetPartialInit();
         return connected.GetError();
     }
     m_keys = connected.Value();
     m_timeline = MakeUnique<Timeline>(m_allocator, m_allocator);
     if (!m_timeline) {
+        ResetPartialInit();
         return GameError(ErrorCode::OutOfMemory, "timeline allocation");
     }
     ReplayHeader header{};
@@ -309,17 +401,20 @@ Result<void> GameSession::Initialize() noexcept {
     header.stream = m_rules.stream;
     auto configured = m_timeline->Configure(header, InputLog(header), false);
     if (!configured) {
+        ResetPartialInit();
         return configured;
     }
     m_timeline->SetVelocity(0);
     auto spawned = m_world->Spawn(EntityUUID{1, 1}, {},
                                   Transform2D::Translation({float(m_rules.player.x), float(m_rules.player.y)}));
     if (!spawned) {
+        ResetPartialInit();
         return spawned.GetError();
     }
     m_player = spawned.Value();
     auto refreshed = m_world->Refresh();
     if (!refreshed) {
+        ResetPartialInit();
         return refreshed.GetError();
     }
     m_timeline->onStage = {&GameSession::OnStage, this};
@@ -331,6 +426,9 @@ Result<void> GameSession::Initialize() noexcept {
 }
 
 void GameSession::OnStage(void* context, SceneStage stage) noexcept {
+    if (context == nullptr) {
+        return;
+    }
     auto& self = *static_cast<GameSession*>(context);
     if (stage == SceneStage::FixedUpdate && self.m_failure.IsOk()) {
         self.FixedUpdate();
@@ -339,11 +437,18 @@ void GameSession::OnStage(void* context, SceneStage stage) noexcept {
 
 void GameSession::UpdatePlayerTransform() noexcept {
     if (m_world && m_player.raw != 0) {
-        (void)m_world->SetLocal(m_player, Transform2D::Translation({float(m_state.x), float(m_state.y)}));
+        auto updated = m_world->SetLocal(m_player, Transform2D::Translation({float(m_state.x), float(m_state.y)}));
+        if (!updated && m_failure.IsOk()) {
+            m_failure = updated.GetError();
+        }
     }
 }
 
 void GameSession::FixedUpdate() noexcept {
+    if (m_state.tick == UINT64_MAX) {
+        m_failure = GameError(ErrorCode::Overflow, "simulation tick counter overflow");
+        return;
+    }
     ++m_state.tick;
     auto frame = m_router.Step(m_state.tick);
     if (!frame) {
@@ -359,13 +464,21 @@ void GameSession::FixedUpdate() noexcept {
     const int32_t dx = rawX > 0 ? m_rules.speed : (rawX < 0 ? -m_rules.speed : 0);
     const int32_t dy = rawY > 0 ? m_rules.speed : (rawY < 0 ? -m_rules.speed : 0);
     if (dx != 0 || dy != 0) {
+        if (m_state.moves == UINT32_MAX) {
+            m_failure = GameError(ErrorCode::Overflow, "move counter overflow");
+            return;
+        }
         ++m_state.moves;
     }
-    m_state.x = ClampInt(m_state.x + dx, 6, m_rules.width - 6);
-    m_state.y = ClampInt(m_state.y + dy, 6, m_rules.height - 6);
+    m_state.x = ClampI64ToI32(static_cast<int64_t>(m_state.x) + static_cast<int64_t>(dx), 6, m_rules.width - 6);
+    m_state.y = ClampI64ToI32(static_cast<int64_t>(m_state.y) + static_cast<int64_t>(dy), 6, m_rules.height - 6);
     UpdatePlayerTransform();
+    if (!m_failure.IsOk()) {
+        return;
+    }
     if (m_rules.kind == RulesetKind::AxisQuota) {
-        const int32_t steps = (m_state.x - m_rules.player.x) / m_rules.speed;
+        const int64_t deltaX = static_cast<int64_t>(m_state.x) - static_cast<int64_t>(m_rules.player.x);
+        const int64_t steps = deltaX / static_cast<int64_t>(m_rules.speed);
         m_state.score = steps > 0 ? static_cast<uint32_t>(steps) : 0u;
         if (m_state.score >= m_rules.targetScore) {
             m_state.outcome = Outcome::Won;
@@ -375,10 +488,18 @@ void GameSession::FixedUpdate() noexcept {
             m_state.reason = EndReason::MoveLimit;
         }
     } else {
-        for (uint32_t i = 0; i < m_rules.zoneCount; ++i) {
+        const uint32_t zoneLimit =
+            m_rules.zoneCount < static_cast<uint32_t>(m_rules.zones.Size())
+                ? m_rules.zoneCount
+                : static_cast<uint32_t>(m_rules.zones.Size());
+        for (uint32_t i = 0; i < zoneLimit; ++i) {
             if ((m_state.zonesMask & (1u << i)) != 0) continue;
             const Vec2i z = m_rules.zones[i];
-            if (AbsInt(m_state.x - z.x) <= 14 && AbsInt(m_state.y - z.y) <= 14) {
+            if (AbsDiffI32(m_state.x, z.x) <= 14u && AbsDiffI32(m_state.y, z.y) <= 14u) {
+                if (m_rules.zoneScore > UINT32_MAX - m_state.score) {
+                    m_failure = GameError(ErrorCode::Overflow, "zone score overflow");
+                    return;
+                }
                 m_state.zonesMask |= 1u << i;
                 ++m_state.zonesCaptured;
                 m_state.score += m_rules.zoneScore;
@@ -395,8 +516,11 @@ void GameSession::FixedUpdate() noexcept {
 }
 
 Result<void> GameSession::Key(uint32_t code, bool down) noexcept {
-    if (!m_world || m_keys.index == UINT32_MAX) {
+    if (!IsInitialized() || m_running) {
         return GameError(ErrorCode::InvalidState, "session not initialized");
+    }
+    if (m_hostUs == UINT64_MAX) {
+        return GameError(ErrorCode::Overflow, "input timestamp overflow");
     }
     input::HostEvent event{};
     event.device = m_keys;
@@ -407,11 +531,14 @@ Result<void> GameSession::Key(uint32_t code, bool down) noexcept {
 }
 
 Result<void> GameSession::Step(uint32_t ticks) noexcept {
-    if (!m_world || !m_timeline || m_running) {
+    if (!IsInitialized() || m_running) {
         return GameError(ErrorCode::InvalidState, "session step state");
     }
     if (!m_failure.IsOk()) {
         return m_failure;
+    }
+    if (static_cast<uint64_t>(ticks) > UINT64_MAX - m_state.tick) {
+        return GameError(ErrorCode::Overflow, "simulation tick step overflow");
     }
     m_running = true;
     for (uint32_t i = 0; i < ticks; ++i) {
@@ -432,7 +559,9 @@ Result<void> GameSession::Step(uint32_t ticks) noexcept {
 }
 
 uint64_t GameSession::Fingerprint() const noexcept {
+    constexpr size_t kFingerprintBytes = 35u;
     uint8_t buffer[80]{};
+    static_assert(kFingerprintBytes <= sizeof(buffer), "fingerprint buffer too small");
     size_t offset = 0;
     auto put = [&](uint64_t value, size_t bytes) noexcept {
         for (size_t i = 0; i < bytes; ++i) {
@@ -453,6 +582,9 @@ uint64_t GameSession::Fingerprint() const noexcept {
 }
 
 Result<void> RunScript(GameSession& session, StringView script) noexcept {
+    if ((script.Size() != 0u && script.Data() == nullptr) || script.ContainsEmbeddedNul()) {
+        return GameError(ErrorCode::InvalidArgument, "invalid script buffer");
+    }
     for (size_t i = 0; i < script.Size();) {
         const char c = script[i];
         if (c == ' ') {
@@ -475,11 +607,18 @@ Result<void> RunScript(GameSession& session, StringView script) noexcept {
             uint32_t run = 0;
             size_t j = i;
             while (j < script.Size() && script[j] == c) {
+                if (run == UINT32_MAX) {
+                    (void)session.Key(code, false);
+                    return GameError(ErrorCode::Overflow, "script run length overflow");
+                }
                 ++run;
                 ++j;
             }
             auto step = session.Step(run);
-            if (!step) return step;
+            if (!step) {
+                (void)session.Key(code, false);
+                return step;
+            }
             auto up = session.Key(code, false);
             if (!up) return up;
             i = j;

@@ -1,6 +1,7 @@
 #include <emscripten/emscripten.h>
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,28 +12,40 @@
 
 EM_JS(double, bud02_js_wasm_linear_memory_bytes, (), {
     if (typeof HEAPU8 !== 'undefined' && HEAPU8.buffer) {
-        return HEAPU8.buffer.byteLength;
+        const v = HEAPU8.buffer.byteLength;
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v < 18446744073709551616 && Math.floor(v) === v) {
+            return v;
+        }
     }
     return -1.0;
 });
 
 EM_JS(double, bud02_js_heap_used_bytes, (), {
-    if (typeof performance !== 'undefined' && performance.memory && performance.memory.usedJSHeapSize > 0) {
-        return performance.memory.usedJSHeapSize;
+    if (typeof performance !== 'undefined' && performance.memory) {
+        const v = performance.memory.usedJSHeapSize;
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v < 18446744073709551616 && Math.floor(v) === v) {
+            return v;
+        }
     }
     return -1.0;
 });
 
 EM_JS(double, bud02_js_heap_total_bytes, (), {
-    if (typeof performance !== 'undefined' && performance.memory && performance.memory.totalJSHeapSize > 0) {
-        return performance.memory.totalJSHeapSize;
+    if (typeof performance !== 'undefined' && performance.memory) {
+        const v = performance.memory.totalJSHeapSize;
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v < 18446744073709551616 && Math.floor(v) === v) {
+            return v;
+        }
     }
     return -1.0;
 });
 
 EM_JS(double, bud02_js_heap_limit_bytes, (), {
-    if (typeof performance !== 'undefined' && performance.memory && performance.memory.jsHeapSizeLimit > 0) {
-        return performance.memory.jsHeapSizeLimit;
+    if (typeof performance !== 'undefined' && performance.memory) {
+        const v = performance.memory.jsHeapSizeLimit;
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 1 && v < 18446744073709551616 && Math.floor(v) === v) {
+            return v;
+        }
     }
     return -1.0;
 });
@@ -49,10 +62,31 @@ struct WebGL2HostState {
 };
 
 double GlNowUs(void*) noexcept {
-    return emscripten_get_now() * 1000.0;
+    const double ms = emscripten_get_now();
+    if (!isfinite(ms) || ms < 0.0) {
+        return 0.0;
+    }
+    const double us = ms * 1000.0;
+    return isfinite(us) ? us : 0.0;
+}
+
+OptionalU64 PositiveDoubleToU64(double raw, const char* unavailableReason) noexcept {
+    // Reject NaN, Inf, negative, fractional (<1.0 truncates to 0!), non-integer,
+    // and >= 2^64 (UB on double-to-uint64_t conversion).
+    if (!isfinite(raw) || raw < 1.0 || raw >= 18446744073709551616.0 || floor(raw) != raw) {
+        return OptionalU64::Unavailable(unavailableReason);
+    }
+    const uint64_t val = static_cast<uint64_t>(raw);
+    if (val == 0u) {
+        return OptionalU64::Unavailable(unavailableReason);
+    }
+    return OptionalU64::Some(val);
 }
 
 Result<DeviceBase*> GlOpenDevice(void* user, AllocatorContext renderAlloc, uint32_t sessionIndex) noexcept {
+    if (user == nullptr) {
+        return Result<DeviceBase*>::Failure(Error{ErrorCode::InvalidArgument, "Bud02.Gl", "null host state"});
+    }
     auto* st = static_cast<WebGL2HostState*>(user);
     st->device.Reset();
     WebGL2DeviceDesc desc{};
@@ -72,6 +106,12 @@ Result<DeviceBase*> GlOpenDevice(void* user, AllocatorContext renderAlloc, uint3
 }
 
 Result<void> GlCloseDevice(void* user, uint32_t sessionIndex, bool* outClean) noexcept {
+    if (user == nullptr) {
+        if (outClean != nullptr) {
+            *outClean = false;
+        }
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, "Bud02.Gl", "null host state"});
+    }
     auto* st = static_cast<WebGL2HostState*>(user);
     bool clean = false;
     if (st->device.Get() != nullptr) {
@@ -97,24 +137,14 @@ void GlSamplePlatform(void*, const char*, uint32_t, bool, PlatformSample& out) n
     out.peakWorkingSetBytes = OptionalU64::Unavailable(sandboxReason);
 
     // 2) WASM linear memory bytes (real HEAPU8.buffer.byteLength)
-    const double wasmMem = bud02_js_wasm_linear_memory_bytes();
-    if (wasmMem > 0.0) {
-        out.wasmLinearMemoryBytes = OptionalU64::Some(static_cast<uint64_t>(wasmMem));
-    } else {
-        out.wasmLinearMemoryBytes = OptionalU64::Unavailable("HEAPU8.buffer unavailable");
-    }
+    out.wasmLinearMemoryBytes =
+        PositiveDoubleToU64(bud02_js_wasm_linear_memory_bytes(), "HEAPU8.buffer unavailable");
 
     // 3) Chrome JS Heap (performance.memory, or explicit null if unavailable - NEVER 0!)
-    const double jsUsed = bud02_js_heap_used_bytes();
-    const double jsTotal = bud02_js_heap_total_bytes();
-    const double jsLimit = bud02_js_heap_limit_bytes();
     const char* jsHeapReason = "performance.memory API not exposed in this browser context";
-    out.jsHeapUsedBytes = jsUsed > 0.0 ? OptionalU64::Some(static_cast<uint64_t>(jsUsed))
-                                       : OptionalU64::Unavailable(jsHeapReason);
-    out.jsHeapTotalBytes = jsTotal > 0.0 ? OptionalU64::Some(static_cast<uint64_t>(jsTotal))
-                                         : OptionalU64::Unavailable(jsHeapReason);
-    out.jsHeapLimitBytes = jsLimit > 0.0 ? OptionalU64::Some(static_cast<uint64_t>(jsLimit))
-                                         : OptionalU64::Unavailable(jsHeapReason);
+    out.jsHeapUsedBytes = PositiveDoubleToU64(bud02_js_heap_used_bytes(), jsHeapReason);
+    out.jsHeapTotalBytes = PositiveDoubleToU64(bud02_js_heap_total_bytes(), jsHeapReason);
+    out.jsHeapLimitBytes = PositiveDoubleToU64(bud02_js_heap_limit_bytes(), jsHeapReason);
 
     // 4) Driver-private VRAM & VMA are NEVER readable in WebGL2 -> explicit null + reason (NEVER 0!)
     const char* vmaReason = "WebGL2 backend does not use Vulkan VMA";
@@ -131,6 +161,9 @@ void GlSamplePlatform(void*, const char*, uint32_t, bool, PlatformSample& out) n
 }
 
 Result<void> GlReadback(void* user, TextureHandle target, Span<uint8_t> outRgba) noexcept {
+    if (user == nullptr || outRgba.Data() == nullptr || outRgba.Size() == 0u) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, "Bud02.Gl", "invalid readback arguments"});
+    }
     auto* st = static_cast<WebGL2HostState*>(user);
     if (st->device.Get() == nullptr) {
         return Result<void>::Failure(Error{ErrorCode::InvalidState, "Bud02.Gl", "no active WebGL2Device"});
@@ -173,9 +206,15 @@ extern "C" const unsigned char* bud02_image(unsigned index) {
 }
 
 extern "C" const char* bud02_json_ptr() {
+    if (gReportJson.Failed() || gReportJson.Size() > 0xFFFFFFFFu) {
+        return "";
+    }
     return gReportJson.Data();
 }
 
 extern "C" unsigned bud02_json_len() {
+    if (gReportJson.Failed() || gReportJson.Size() > 0xFFFFFFFFu) {
+        return 0u;
+    }
     return static_cast<unsigned>(gReportJson.Size());
 }
