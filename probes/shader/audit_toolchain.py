@@ -8,6 +8,12 @@ the repository (never writing into the repository by default).
 
 from __future__ import annotations
 
+import os
+import sys
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
 import argparse
 from dataclasses import dataclass
 import datetime
@@ -15,13 +21,13 @@ import hashlib
 import html
 import importlib.util
 import json
-import os
+import math
 from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
-import sys
 import tempfile
 from typing import Any, Callable
 
@@ -30,6 +36,20 @@ REQUIRED_TOOLS = ("slangc", "spirv-cross", "spirv-val")
 OPTIONAL_TOOLS = ("glslangValidator", "glslc")
 VALIDATION_LAYER_NAME = "VK_LAYER_KHRONOS_validation"
 REQUIRED_ITEMS = (*REQUIRED_TOOLS, VALIDATION_LAYER_NAME)
+
+DEFAULT_COMMAND_TIMEOUT_S = 20
+TOOL_VERSION_TIMEOUT_S = 15
+VULKANINFO_TIMEOUT_S = 25
+BROWSER_PROBE_TIMEOUT_S = 25
+OFF_PATH_PROBE_TIMEOUT_S = 10
+MAX_MANIFEST_JSON_BYTES = 1024 * 1024
+
+REPARSE_LINK_TAGS = frozenset(
+    (
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+    )
+)
 
 TOOL_VERSION_ARGS: dict[str, tuple[tuple[str, ...], ...]] = {
     "slangc": (("-v",), ("--version",), ("-version",)),
@@ -62,17 +82,200 @@ WhichFn = Callable[[str], str | None]
 RunCmdFn = Callable[[list[str], int], CommandResult]
 
 
-def default_run_cmd(command: list[str], timeout: int = 20) -> CommandResult:
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid non-finite JSON constant: {token!r}")
+
+
+def _parse_strict_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Invalid non-finite JSON float: {token!r}")
+    return value
+
+
+def loads_strict_json(text: str) -> Any:
+    if not isinstance(text, str):
+        raise ValueError("JSON payload must be a string")
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_strict_float,
+    )
+
+
+def dumps_strict_json(data: Any) -> str:
+    return (
+        json.dumps(
+            data,
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
+def _validate_timeout(timeout: int | float) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
+def _validate_command(command: list[str] | tuple[str, ...]) -> list[str]:
+    if not isinstance(command, (list, tuple)) or not command:
+        raise ValueError("command must be a non-empty list or tuple of strings")
+    validated: list[str] = []
+    for idx, arg in enumerate(command):
+        if not isinstance(arg, str) or "\x00" in arg:
+            raise ValueError(f"Invalid command argument at index {idx}: {arg!r}")
+        if idx == 0 and not arg.strip():
+            raise ValueError("Command executable must be a non-empty string")
+        validated.append(arg)
+    return validated
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None:
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in REPARSE_LINK_TAGS
+
+
+def _lexical_abs_path(raw: str | os.PathLike[str], label: str) -> Path:
+    try:
+        text = os.fspath(raw)
+    except TypeError as exc:
+        raise ValueError(f"Invalid {label} path: {raw!r}") from exc
+    if not isinstance(text, str) or not text.strip() or "\x00" in text:
+        raise ValueError(f"Invalid {label} path: {raw!r}")
+    if text.startswith(("\\\\", "//")):
+        raise ValueError(f"UNC or device path not allowed in {label} path: {text!r}")
+    candidate = Path(text).expanduser()
+    if str(candidate).startswith(("\\\\", "//")):
+        raise ValueError(f"UNC or device path not allowed in {label} path: {text!r}")
+    if candidate.drive and not candidate.root:
+        raise ValueError(f"Drive-relative path not allowed in {label} path: {text!r}")
+    if ".." in candidate.parts:
+        raise ValueError(f"Path traversal not allowed in {label} path: {text!r}")
+    non_anchor_parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+    if any(":" in part for part in non_anchor_parts):
+        raise ValueError(f"Alternate data stream or colon not allowed in {label} path: {text!r}")
+    return Path(os.path.normpath(os.path.abspath(str(candidate))))
+
+
+def _assert_no_link_ancestors(lexical: Path, label: str) -> None:
+    for ancestor in reversed((lexical, *lexical.parents)):
+        if ancestor == ancestor.parent:
+            continue
+        if _is_link_or_reparse(ancestor):
+            raise ValueError(
+                f"Symlink or NTFS junction not allowed in {label} path: {ancestor}"
+            )
+
+
+def _assert_outside_repo(lexical: Path, resolved: Path) -> None:
+    repo_lexical = Path(os.path.normpath(os.path.abspath(str(REPO_ROOT))))
+    repo_resolved = REPO_ROOT.resolve()
+    if (
+        lexical.is_relative_to(repo_lexical)
+        or resolved.is_relative_to(repo_resolved)
+        or lexical.is_relative_to(repo_resolved)
+        or resolved.is_relative_to(repo_lexical)
+    ):
+        raise ValueError(
+            f"Refusing to write audit output inside repository root: {lexical}"
+        )
+    if repo_lexical.is_relative_to(lexical) or repo_resolved.is_relative_to(resolved):
+        raise ValueError(
+            f"Refusing to use repository ancestor as audit output directory: {lexical}"
+        )
+
+
+def _validate_existing_output_dir(out_dir: str | os.PathLike[str]) -> tuple[Path, Path]:
+    lexical = _lexical_abs_path(out_dir, "output")
+    _assert_no_link_ancestors(lexical, "output")
+    try:
+        st = os.lstat(lexical)
+    except OSError as exc:
+        raise ValueError(f"Output directory does not exist or is unreadable: {lexical}") from exc
+    if _is_link_or_reparse(lexical):
+        raise ValueError(f"Symlink or NTFS junction not allowed in output path: {lexical}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Output path is not a directory: {lexical}")
+    resolved = lexical.resolve(strict=True)
+    _assert_outside_repo(lexical, resolved)
+    return lexical, resolved
+
+
+def _write_contained_bytes(out_dir: Path, resolved_out: Path, filename: str, data: bytes) -> Path:
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or ":" in filename
+        or "\x00" in filename
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Invalid artifact filename: {filename!r}")
+    target = out_dir / filename
+    if _is_link_or_reparse(target):
+        raise ValueError(f"Symlink or NTFS junction not allowed for artifact: {target}")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Artifact path exists and is not a regular file: {target}")
+    resolved_target = target.resolve(strict=False)
+    if not resolved_target.is_relative_to(resolved_out):
+        raise ValueError(f"Artifact path escapes output directory: {target}")
+    target.write_bytes(data)
+    return target
+
+
+def default_run_cmd(command: list[str], timeout: int = DEFAULT_COMMAND_TIMEOUT_S) -> CommandResult:
+    validated_cmd = _validate_command(command)
+    validated_timeout = _validate_timeout(timeout)
+    child_env = dict(os.environ)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
         proc = subprocess.run(
-            command,
+            validated_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=validated_timeout,
             check=False,
+            shell=False,
+            env=child_env,
         )
         return CommandResult(proc.returncode, proc.stdout, proc.stderr)
     except FileNotFoundError as exc:
@@ -80,7 +283,7 @@ def default_run_cmd(command: list[str], timeout: int = 20) -> CommandResult:
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout if isinstance(exc.stdout, str) else ""
         err = exc.stderr if isinstance(exc.stderr, str) else ""
-        return CommandResult(124, out, f"Timed out after {timeout}s. {err}".strip())
+        return CommandResult(124, out, f"Timed out after {validated_timeout:g}s. {err}".strip())
     except OSError as exc:
         return CommandResult(126, "", str(exc))
 
@@ -116,7 +319,7 @@ def probe_cli_tool(
     log_lines: list[str],
 ) -> dict[str, Any]:
     resolved = which_fn(name)
-    if not resolved:
+    if not isinstance(resolved, str) or not resolved.strip() or "\x00" in resolved:
         return {
             "name": name,
             "required": required,
@@ -131,10 +334,11 @@ def probe_cli_tool(
     used_cmd: list[str] | None = None
     raw_output = ""
     last_rc: int | None = None
+    usable = False
 
     for args in TOOL_VERSION_ARGS.get(name, (("--version",),)):
         cmd = [resolved, *args]
-        res = run_fn(cmd, 15)
+        res = run_fn(cmd, TOOL_VERSION_TIMEOUT_S)
         log_command(log_lines, cmd, res)
         last_rc = res.returncode
         combined = "\n".join(part for part in (res.stdout.strip(), res.stderr.strip()) if part)
@@ -143,21 +347,33 @@ def probe_cli_tool(
         raw_output = combined
         # Some shader CLIs (notably spirv-cross --version) print version/commit and exit 0,
         # while slangc -v may write to stderr or exit 0. Accept first clean version line on rc==0.
-        if res.returncode == 0 and line:
-            version_text = line
-            break
-        if line and version_text is None:
-            version_text = line
+        if res.returncode == 0:
+            usable = True
+            if line:
+                version_text = line
+                break
+        elif res.returncode not in (124, 126, 127) and line:
+            usable = True
+            if version_text is None:
+                version_text = line
 
     return {
         "name": name,
         "required": required,
-        "status": "Present",
+        "status": "Present" if usable else "Error",
         "path": resolved,
         "version": version_text or f"Unknown (exit={last_rc})",
         "version_command": used_cmd,
         "raw_output": raw_output[:2000] if raw_output else None,
     }
+
+
+def _gpu_sort_key(device: dict[str, str]) -> tuple[int, str]:
+    gpu_id = device.get("gpu_id", "")
+    match = re.fullmatch(r"GPU(\d+)", gpu_id)
+    if match:
+        return (int(match.group(1)), gpu_id)
+    return (10**9, gpu_id)
 
 
 def parse_vulkaninfo_summary(text: str) -> dict[str, Any]:
@@ -239,6 +455,16 @@ def parse_vulkaninfo_summary(text: str) -> dict[str, Any]:
                 if kv:
                     current_gpu[kv.group(1)] = kv.group(2)
 
+    instance_layers.sort(
+        key=lambda layer: (
+            layer["name"],
+            layer["vulkan_version"],
+            layer["layer_version"],
+            layer["description"],
+        )
+    )
+    devices.sort(key=_gpu_sort_key)
+
     matched_validation = next(
         (layer for layer in instance_layers if layer["name"] == VALIDATION_LAYER_NAME),
         None,
@@ -279,9 +505,9 @@ def probe_vulkan_sdk(env: dict[str, str], is_windows: bool | None = None) -> dic
     if windows:
         for drive in ("C:", "D:", "E:", "F:"):
             base = Path(f"{drive}\\VulkanSDK")
-            if base.is_dir():
+            if base.is_dir() and not _is_link_or_reparse(base):
                 for child in sorted(base.iterdir()):
-                    if child.is_dir():
+                    if child.is_dir() and not _is_link_or_reparse(child):
                         header_candidates.append(child / "Include" / "vulkan" / "vulkan.h")
                         lib_candidates.append(child / "Lib" / "vulkan-1.lib")
         loader_path = Path(r"C:\Windows\System32\vulkan-1.dll")
@@ -291,9 +517,13 @@ def probe_vulkan_sdk(env: dict[str, str], is_windows: bool | None = None) -> dic
         )
         loader_path = Path("/usr/lib/x86_64-linux-gnu/libvulkan.so.1")
 
-    found_headers = [str(p) for p in dict.fromkeys(header_candidates) if p.is_file()]
-    found_libs = [str(p) for p in dict.fromkeys(lib_candidates) if p.is_file()]
-    loader_exists = loader_path.is_file()
+    found_headers = sorted(
+        {str(p) for p in header_candidates if p.is_file() and not _is_link_or_reparse(p)}
+    )
+    found_libs = sorted(
+        {str(p) for p in lib_candidates if p.is_file() and not _is_link_or_reparse(p)}
+    )
+    loader_exists = loader_path.is_file() and not _is_link_or_reparse(loader_path)
     loader_info = {
         "available": loader_exists,
         "path": str(loader_path) if loader_exists else None,
@@ -333,7 +563,11 @@ def probe_vulkan(
     vulkaninfo_path = which_fn("vulkaninfo")
     sdk = (sdk_probe_fn or probe_vulkan_sdk)(env)
 
-    if not vulkaninfo_path:
+    if (
+        not isinstance(vulkaninfo_path, str)
+        or not vulkaninfo_path.strip()
+        or "\x00" in vulkaninfo_path
+    ):
         return (
             {
                 "vulkaninfo": {
@@ -357,7 +591,7 @@ def probe_vulkan(
         )
 
     cmd = [vulkaninfo_path, "--summary"]
-    res = run_fn(cmd, 25)
+    res = run_fn(cmd, VULKANINFO_TIMEOUT_S)
     log_command(log_lines, cmd, res)
     combined = "\n".join(part for part in (res.stderr.strip(), res.stdout.strip()) if part)
     parsed = parse_vulkaninfo_summary(combined)
@@ -401,7 +635,8 @@ def _probe_chromium_webgl2(
         "</script></body></html>"
     )
     with tempfile.TemporaryDirectory(prefix="nova-webgl2-") as tmpdir:
-        html_path = Path(tmpdir) / "webgl2_probe.html"
+        tmp_path = Path(tmpdir)
+        html_path = tmp_path / "webgl2_probe.html"
         html_path.write_text(probe_html, encoding="utf-8")
         uri = html_path.resolve().as_uri()
         cmd = [
@@ -412,7 +647,7 @@ def _probe_chromium_webgl2(
             "--dump-dom",
             uri,
         ]
-        res = run_fn(cmd, 25)
+        res = run_fn(cmd, BROWSER_PROBE_TIMEOUT_S)
         log_command(log_lines, cmd, res)
 
     title_match = re.search(r"<title>(.*?)</title>", res.stdout, re.DOTALL | re.IGNORECASE)
@@ -425,12 +660,19 @@ def _probe_chromium_webgl2(
 
     payload_text = html.unescape(title_match.group(1)).strip()
     try:
-        payload = json.loads(payload_text)
-    except json.JSONDecodeError as exc:
+        payload = loads_strict_json(payload_text)
+    except (json.JSONDecodeError, ValueError) as exc:
         return {
             "ok": False,
             "returncode": res.returncode,
             "reason": f"Failed to parse WebGL2 probe JSON: {exc}",
+            "raw_title": payload_text[:500],
+        }
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "returncode": res.returncode,
+            "reason": "WebGL2 probe JSON payload must be an object",
             "raw_title": payload_text[:500],
         }
     payload["returncode"] = res.returncode
@@ -458,9 +700,12 @@ def probe_browser_webgl2(
     browsers: dict[str, dict[str, Any]] = {}
     for name in ("chrome", "msedge"):
         found = which_fn(name)
+        if not isinstance(found, str) or not found.strip() or "\x00" in found:
+            found = None
         if not found:
             for candidate in extra_candidates[name]:
-                if Path(candidate).is_file():
+                candidate_path = Path(candidate)
+                if candidate_path.is_file() and not _is_link_or_reparse(candidate_path):
                     found = candidate
                     break
         browsers[name] = {
@@ -481,11 +726,12 @@ def probe_browser_webgl2(
     if skip_probe:
         probe_status = "Skipped"
     else:
-        for name, info in browsers.items():
+        for name in sorted(browsers):
+            info = browsers[name]
             if info["path"]:
                 result = _probe_chromium_webgl2(info["path"], run_fn=run_fn, log_lines=log_lines)
                 probe_results[name] = result
-                if result.get("ok"):
+                if result.get("ok") is True:
                     webgl2_available = True
         probe_status = "Available" if webgl2_available else "Unavailable"
 
@@ -496,6 +742,20 @@ def probe_browser_webgl2(
         "playwright": playwright_info,
         "headless_probes": probe_results,
     }
+
+
+def _read_strict_json_file(path: Path, max_bytes: int = MAX_MANIFEST_JSON_BYTES) -> Any:
+    if _is_link_or_reparse(path):
+        raise ValueError(f"Symlink or NTFS junction not allowed for JSON file: {path}")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"JSON path is not a regular file: {path}")
+    if st.st_size <= 0 or st.st_size > max_bytes:
+        raise ValueError(f"JSON file size out of bounds ({st.st_size} bytes): {path}")
+    raw = path.read_bytes()
+    if len(raw) > max_bytes or b"\x00" in raw:
+        raise ValueError(f"Invalid JSON file bytes: {path}")
+    return loads_strict_json(raw.decode("utf-8"))
 
 
 def probe_off_path_environment(
@@ -509,15 +769,15 @@ def probe_off_path_environment(
             "status": "Present" if (path := which_fn(name)) else "Missing",
             "path": path,
         }
-        for name in ("winget", "scoop", "choco")
+        for name in ("choco", "scoop", "winget")
     }
 
     discoveries: list[dict[str, Any]] = []
 
     def inspect_exe(path: Path, category: str, origin: str, version_args: tuple[str, ...]) -> None:
-        if not path.is_file():
+        if not path.is_file() or _is_link_or_reparse(path):
             return
-        res = run_fn([str(path), *version_args], 10)
+        res = run_fn([str(path), *version_args], OFF_PATH_PROBE_TIMEOUT_S)
         log_command(log_lines, [str(path), *version_args], res)
         combined = "\n".join(part for part in (res.stdout.strip(), res.stderr.strip()) if part)
         discoveries.append(
@@ -536,8 +796,11 @@ def probe_off_path_environment(
     inspect_exe(renderdoc_spirv / "glslangValidator.exe", "glsl_baseline", "RenderDoc bundled plugin", ("--version",))
 
     ndk_root = Path(r"D:\Android\Sdk\ndk")
-    if ndk_root.is_dir():
-        ndk_versions = sorted((p for p in ndk_root.iterdir() if p.is_dir()), reverse=True)
+    if ndk_root.is_dir() and not _is_link_or_reparse(ndk_root):
+        ndk_versions = sorted(
+            (p for p in ndk_root.iterdir() if p.is_dir() and not _is_link_or_reparse(p)),
+            reverse=True,
+        )
         for ndk_dir in ndk_versions[:1]:
             st = ndk_dir / "shader-tools" / "windows-x86_64"
             inspect_exe(st / "spirv-val.exe", "spirv_validator", f"Android NDK {ndk_dir.name}", ("--version",))
@@ -546,12 +809,20 @@ def probe_off_path_environment(
     ue_vk_dir = Path(r"D:\UE_5.7\Engine\Binaries\ThirdParty\Vulkan\Win64")
     ue_layer_json = ue_vk_dir / "VkLayer_khronos_validation.json"
     ue_layer_dll = ue_vk_dir / "VkLayer_khronos_validation.dll"
-    if ue_layer_json.is_file() and ue_layer_dll.is_file():
+    if (
+        ue_layer_json.is_file()
+        and not _is_link_or_reparse(ue_layer_json)
+        and ue_layer_dll.is_file()
+        and not _is_link_or_reparse(ue_layer_dll)
+    ):
         api_ver = None
         try:
-            layer_doc = json.loads(ue_layer_json.read_text(encoding="utf-8"))
-            api_ver = layer_doc.get("layer", {}).get("api_version")
-        except (OSError, json.JSONDecodeError):
+            layer_doc = _read_strict_json_file(ue_layer_json)
+            if isinstance(layer_doc, dict) and isinstance(layer_doc.get("layer"), dict):
+                raw_api = layer_doc["layer"].get("api_version")
+                if isinstance(raw_api, str) and raw_api.strip():
+                    api_ver = raw_api.strip()
+        except (OSError, UnicodeDecodeError, ValueError):
             api_ver = None
         discoveries.append(
             {
@@ -564,7 +835,7 @@ def probe_off_path_environment(
         )
 
     ue_vk_header = Path(r"D:\UE_5.7\Engine\Source\ThirdParty\Vulkan\Include\vulkan\vulkan.h")
-    if ue_vk_header.is_file():
+    if ue_vk_header.is_file() and not _is_link_or_reparse(ue_vk_header):
         discoveries.append(
             {
                 "tool": "vulkan.h",
@@ -574,6 +845,8 @@ def probe_off_path_environment(
                 "version": None,
             }
         )
+
+    discoveries.sort(key=lambda item: (item["category"], item["tool"], item["path"]))
 
     return {
         "counts_toward_required_gate": False,
@@ -683,22 +956,29 @@ def evaluate_audit(
 
 
 def resolve_output_dir(output_arg: str | None) -> Path:
-    if output_arg:
-        out_dir = Path(output_arg).expanduser().resolve()
-    else:
-        out_dir = Path(tempfile.mkdtemp(prefix="nova-sh01-")).resolve()
+    if output_arg is not None:
+        lexical = _lexical_abs_path(output_arg, "output")
+        _assert_no_link_ancestors(lexical, "output")
+        resolved = lexical.resolve(strict=False)
+        _assert_outside_repo(lexical, resolved)
+        try:
+            st = os.lstat(lexical)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Output path exists and is not a directory: {lexical}")
+        lexical.mkdir(parents=True, exist_ok=True)
+        _assert_no_link_ancestors(lexical, "output")
+        final_resolved = lexical.resolve(strict=True)
+        _assert_outside_repo(lexical, final_resolved)
+        return final_resolved
 
-    try:
-        out_dir.relative_to(REPO_ROOT.resolve())
-    except ValueError:
-        pass
-    else:
-        raise ValueError(
-            f"Refusing to write audit output inside repository root: {out_dir}"
-        )
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    return out_dir
+    created = Path(tempfile.mkdtemp(prefix="nova-sh01-"))
+    lexical = _lexical_abs_path(created, "output")
+    _assert_no_link_ancestors(lexical, "output")
+    final_resolved = lexical.resolve(strict=True)
+    _assert_outside_repo(lexical, final_resolved)
+    return final_resolved
 
 
 def write_outputs(
@@ -707,35 +987,36 @@ def write_outputs(
     raw_vulkaninfo: str | None,
     log_lines: list[str],
 ) -> dict[str, Any]:
+    lexical_dir, resolved_dir = _validate_existing_output_dir(out_dir)
     artifacts: dict[str, dict[str, Any]] = {}
 
     if raw_vulkaninfo is not None:
-        vk_path = out_dir / "vulkaninfo_summary.txt"
         vk_bytes = (raw_vulkaninfo.rstrip() + "\n").encode("utf-8")
-        vk_path.write_bytes(vk_bytes)
+        _write_contained_bytes(lexical_dir, resolved_dir, "vulkaninfo_summary.txt", vk_bytes)
         artifacts["vulkaninfo_summary.txt"] = {
             "bytes": len(vk_bytes),
             "sha256": sha256_bytes(vk_bytes),
         }
 
-    log_path = out_dir / "commands.log"
     log_bytes = ("\n".join(log_lines).rstrip() + "\n").encode("utf-8")
-    log_path.write_bytes(log_bytes)
+    _write_contained_bytes(lexical_dir, resolved_dir, "commands.log", log_bytes)
     artifacts["commands.log"] = {
         "bytes": len(log_bytes),
         "sha256": sha256_bytes(log_bytes),
     }
 
-    report["output_dir"] = str(out_dir)
-    report["artifacts"] = artifacts
+    sorted_artifacts = {key: artifacts[key] for key in sorted(artifacts)}
+    report["output_dir"] = str(resolved_dir)
+    report["artifacts"] = sorted_artifacts
 
-    report_path = out_dir / "toolchain_audit.json"
-    report_bytes = (json.dumps(report, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    report_path.write_bytes(report_bytes)
+    report_bytes = dumps_strict_json(report).encode("utf-8")
+    report_path = _write_contained_bytes(
+        lexical_dir, resolved_dir, "toolchain_audit.json", report_bytes
+    )
     return {
         "report_path": str(report_path),
         "report_sha256": sha256_bytes(report_bytes),
-        "artifacts": artifacts,
+        "artifacts": sorted_artifacts,
     }
 
 

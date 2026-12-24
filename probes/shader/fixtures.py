@@ -1,5 +1,27 @@
 """Frozen RHI §5.2 frames. Coordinates and RGBA arrays are top row first."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+import math
+from pathlib import Path
+import re
+import stat
 import struct
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REPARSE_LINK_TAGS = frozenset(
+    (
+        getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+        getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+    )
+)
+SAFE_CASE_NAME_RE = re.compile(r"[A-Za-z0-9_]+", re.ASCII)
 
 DOMAINS = ("sprite", "sdf", "rmlui")
 BLACK, RED, GREEN, BLUE, WHITE, YELLOW = (
@@ -14,11 +36,116 @@ UBOS = [[0] * 16 + [-1] * 4 + [7, 4, .5, 1],
         [M[i % 4 * 4 + i // 4] for i in range(16)] + [-1] * 4 + [7, 4, .5, 1]]
 
 
+def _require_finite_number(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if is_junction is not None:
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in REPARSE_LINK_TAGS
+
+
+def _validate_output_dir(path: str | os.PathLike[str]) -> tuple[Path, Path]:
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError(f"Invalid fixtures output path: {path!r}") from exc
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError(f"Invalid fixtures output path: {path!r}")
+    if raw.startswith(("\\\\", "//")):
+        raise ValueError(f"UNC or device path not allowed in fixtures output path: {raw!r}")
+    candidate = Path(raw).expanduser()
+    if str(candidate).startswith(("\\\\", "//")):
+        raise ValueError(f"UNC or device path not allowed in fixtures output path: {raw!r}")
+    if candidate.drive and not candidate.root:
+        raise ValueError(f"Drive-relative path not allowed in fixtures output path: {raw!r}")
+    if ".." in candidate.parts:
+        raise ValueError(f"Path traversal not allowed in fixtures output path: {raw!r}")
+    non_anchor_parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+    if any(":" in part for part in non_anchor_parts):
+        raise ValueError(
+            f"Alternate data stream or colon not allowed in fixtures output path: {raw!r}"
+        )
+    lexical = Path(os.path.normpath(os.path.abspath(str(candidate))))
+
+    for ancestor in reversed((lexical, *lexical.parents)):
+        if ancestor == ancestor.parent:
+            continue
+        if _is_link_or_reparse(ancestor):
+            raise ValueError(
+                f"Symlink or NTFS junction not allowed in fixtures output path: {ancestor}"
+            )
+
+    try:
+        st = os.lstat(lexical)
+    except OSError as exc:
+        raise ValueError(f"Fixtures output directory missing or unreadable: {lexical}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Fixtures output path is not a directory: {lexical}")
+
+    resolved = lexical.resolve(strict=True)
+    repo_lexical = Path(os.path.normpath(os.path.abspath(str(REPO_ROOT))))
+    repo_resolved = REPO_ROOT.resolve()
+    if (
+        lexical.is_relative_to(repo_lexical)
+        or resolved.is_relative_to(repo_resolved)
+        or lexical.is_relative_to(repo_resolved)
+        or resolved.is_relative_to(repo_lexical)
+    ):
+        raise ValueError(f"Refusing to write fixtures inside repository root: {lexical}")
+    if repo_lexical.is_relative_to(lexical) or repo_resolved.is_relative_to(resolved):
+        raise ValueError(f"Refusing to write fixtures into repository ancestor: {lexical}")
+    return lexical, resolved
+
+
+def _write_contained_bytes(out_dir: Path, resolved_out: Path, filename: str, data: bytes) -> Path:
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or ":" in filename
+        or "\x00" in filename
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Invalid fixture filename: {filename!r}")
+    target = out_dir / filename
+    if _is_link_or_reparse(target):
+        raise ValueError(f"Symlink or NTFS junction not allowed for fixture file: {target}")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Fixture target exists and is not a regular file: {target}")
+    if not target.resolve(strict=False).is_relative_to(resolved_out):
+        raise ValueError(f"Fixture target escapes output directory: {target}")
+    target.write_bytes(data)
+    return target
+
+
 def quadrant(x, y):
     return (RED, GREEN, BLUE, YELLOW)[(x >= 32) + 2 * (y >= 18)]
 
 
 def raster(fn, h=H):
+    if isinstance(h, bool) or not isinstance(h, int) or h <= 0:
+        raise ValueError(f"raster height must be a positive integer, got {h!r}")
     return bytes(c for y in range(h) for x in range(W) for c in fn(x, y))
 
 
@@ -30,6 +157,18 @@ TEXTURES = [(1, 1, 4, bytes(WHITE)), (2, 1, 4, bytes(BLACK + WHITE)),
 
 
 def triangle(color, z=.5, *, small=False, reverse=False, uv=None, flip=False, mode=0):
+    _require_finite_number(z, "z")
+    _require_finite_number(mode, "mode")
+    if len(color) != 4:
+        raise ValueError(f"color must have 4 channels, got {len(color)}")
+    for idx, ch in enumerate(color):
+        _require_finite_number(ch, f"color[{idx}]")
+    if uv is not None:
+        if len(uv) != 2:
+            raise ValueError(f"uv must have 2 components, got {len(uv)}")
+        _require_finite_number(uv[0], "uv[0]")
+        _require_finite_number(uv[1], "uv[1]")
+
     points = [(-1, -1), (3, -1), (-1, 3)] if not small else [(-.5, -.5), (.5, -.5), (0, .5)]
     if reverse:
         points[1], points[2] = points[2], points[1]
@@ -45,6 +184,8 @@ def fixtures():
 
     def add(name, domain, data, target, tex=0, block=1, swap=False, depth=1,
             clip=False, h=H, clear=BLACK, tolerance=0, rejects=None):
+        if not SAFE_CASE_NAME_RE.fullmatch(name):
+            raise ValueError(f"Invalid fixture case name: {name!r}")
         cases.append(dict(name=name, domain=DOMAINS.index(domain), start=len(vertices)//11,
                           count=len(data)//11, tex=tex, block=block, swap=int(swap), depth=depth,
                           clip=int(clip), h=h, clear=list(clear), tolerance=tolerance, rejects=rejects))
@@ -73,6 +214,7 @@ def fixtures():
     add("glyph", "rmlui", triangle(red), (64, 0, 191, 255), 3, clear=BLUE, tolerance=1)
     add("transparent", "rmlui", triangle(red), red, clear=(0,)*4, tolerance=1)
     add("composite", "sprite", triangle(WHITE), (128, 0, 127, 255), 5, clear=BLUE, tolerance=1)
+
     def edge(x, y):
         value = round(255*min(1, max(0, 1.5-2*(x+.5)/W)))
         return value, 0, 0, value
@@ -99,15 +241,41 @@ def fixtures():
 
 
 def write_inputs(path):
+    lexical_dir, resolved_dir = _validate_output_dir(path)
     cases, vertices, expected = fixtures()
-    (path/"vertices.bin").write_bytes(struct.pack(f"<{len(vertices)}f", *vertices))
-    (path/"ubo.bin").write_bytes(b"".join(struct.pack("<24f", *block) for block in UBOS))
-    with (path/"cases.txt").open("w", encoding="ascii") as f:
-        for case in cases:
-            print(*(case[k] for k in ("domain", "start", "count", "tex", "block", "swap",
-                                      "depth", "clip", "h")), *case["clear"], file=f)
+    for idx, val in enumerate(vertices):
+        _require_finite_number(val, f"vertices[{idx}]")
+    for b_idx, block in enumerate(UBOS):
+        for v_idx, val in enumerate(block):
+            _require_finite_number(val, f"UBOS[{b_idx}][{v_idx}]")
+
+    _write_contained_bytes(
+        lexical_dir, resolved_dir, "vertices.bin", struct.pack(f"<{len(vertices)}f", *vertices)
+    )
+    _write_contained_bytes(
+        lexical_dir,
+        resolved_dir,
+        "ubo.bin",
+        b"".join(struct.pack("<24f", *block) for block in UBOS),
+    )
+    case_lines = []
+    for case in cases:
+        fields = [
+            *(case[k] for k in ("domain", "start", "count", "tex", "block", "swap",
+                                "depth", "clip", "h")),
+            *case["clear"],
+        ]
+        case_lines.append(" ".join(str(v) for v in fields))
+    _write_contained_bytes(
+        lexical_dir,
+        resolved_dir,
+        "cases.txt",
+        ("\n".join(case_lines) + "\n").encode("ascii"),
+    )
     for i, (_, _, _, pixels) in enumerate(TEXTURES):
-        (path/f"texture{i}.bin").write_bytes(pixels)
-    for name, pixels in expected.items():
-        (path/f"{name}.expected.rgba").write_bytes(pixels)
+        _write_contained_bytes(lexical_dir, resolved_dir, f"texture{i}.bin", pixels)
+    for name in sorted(expected):
+        if not SAFE_CASE_NAME_RE.fullmatch(name):
+            raise ValueError(f"Invalid fixture case name: {name!r}")
+        _write_contained_bytes(lexical_dir, resolved_dir, f"{name}.expected.rgba", expected[name])
     return cases, vertices, expected
