@@ -227,7 +227,7 @@ struct MemoryDomainResidencyEntry {
     uint64_t allocationFailureCount = 0;
     AllocationSizeHistogram histogram{};
     bool valid = false;
-    bool trusted = true;
+    bool trusted = false;
 };
 
 // Fixed-capacity, zero-allocation per-domain residency and histogram report.
@@ -261,6 +261,7 @@ public:
         entry.trusted = true;
         CopyName(entry.name, name);
         ++m_domainCount;
+        m_lastSyncedLedger = nullptr;
         return id;
     }
 
@@ -422,64 +423,188 @@ public:
     // Populates domain definitions and aggregate byte/op/failure counters from
     // an existing MemoryAccounting ledger (zero-allocation). Existing histogram
     // data is cleared because MemoryAccounting does not track size buckets.
+    // Preserves monotonic peakLiveAllocationCount high-watermarks across repeated
+    // syncs from the same ledger and enforces peakLive >= 1 whenever
+    // totalAllocOps > 0 so freed allocations never report peakLive == 0.
     void SyncFromLedger(const MemoryAccounting& ledger) noexcept {
-        Reset();
         const size_t count = ledger.DomainCount() < kMaxDomains ? ledger.DomainCount() : kMaxDomains;
         const MemoryGlobalStats global = ledger.Global();
+
+        const bool sameLedger = (m_lastSyncedLedger == &ledger) && (count >= static_cast<size_t>(m_domainCount));
+        bool canPreserveGlobalPeak = sameLedger;
+        const uint64_t prevGlobalPeakLive = m_globalPeakLiveAllocationCount;
+        const uint64_t prevGlobalAllocs = m_globalTotalAllocOps;
+        const uint64_t prevGlobalFrees = m_globalTotalFreeOps;
+        const uint32_t prevDomainCount = m_domainCount;
+
+        m_globalHistogram.Reset();
         m_globalActiveBytes = global.activeBytes;
         m_globalPeakHighWatermarkBytes = global.peakActiveBytes;
         m_globalPendingFreeBytes = global.pendingFreeBytes;
         m_globalAllocationFailureCount = global.failureCount;
+        m_globalRefusedFreeRetryCount = 0u;
+        m_globalRetainedBlockCount = 0u;
+        m_globalInFlightCount = 0u;
         m_globalTrusted = true;
 
-        uint64_t totalAllocs = 0;
-        uint64_t totalFrees = 0;
+        uint64_t totalAllocs = 0u;
+        uint64_t totalFrees = 0u;
+        uint64_t maxDomainPeakLive = 0u;
         for (size_t i = 0; i < count; ++i) {
             const MemoryDomainId id = static_cast<MemoryDomainId>(i);
             const MemoryDomainStats stats = ledger.Stats(id);
+            const MemoryDomainId parent = ledger.ParentOf(id);
+            const char* name = ledger.NameOf(id);
+
+            uint64_t prevPeakLive = 0u;
+            if (sameLedger && i < prevDomainCount && m_domains[i].valid && m_domains[i].parent == parent &&
+                NamesEqual(m_domains[i].name, name) && stats.allocationCount >= m_domains[i].totalAllocOps &&
+                stats.releaseCount >= m_domains[i].totalFreeOps) {
+                prevPeakLive = m_domains[i].peakLiveAllocationCount;
+            } else if (i < prevDomainCount) {
+                canPreserveGlobalPeak = false;
+            }
+
+            const uint64_t live = stats.allocationCount >= stats.releaseCount
+                                      ? (stats.allocationCount - stats.releaseCount)
+                                      : 0u;
+            const uint64_t minPeakLive = (stats.allocationCount > 0u && live == 0u) ? UINT64_C(1) : live;
+            const uint64_t peakLive = prevPeakLive > minPeakLive ? prevPeakLive : minPeakLive;
+
             MemoryDomainResidencyEntry& entry = m_domains[i];
             entry = MemoryDomainResidencyEntry{};
             entry.domain = id;
-            entry.parent = ledger.ParentOf(id);
-            CopyName(entry.name, ledger.NameOf(id));
+            entry.parent = parent;
+            CopyName(entry.name, name);
             entry.activeBytes = stats.activeBytes;
             entry.peakHighWatermarkBytes = stats.peakActiveBytes;
             entry.pendingFreeBytes = stats.pendingFreeBytes;
             entry.totalAllocOps = stats.allocationCount;
             entry.totalFreeOps = stats.releaseCount;
-            entry.liveAllocationCount = stats.allocationCount >= stats.releaseCount
-                                            ? (stats.allocationCount - stats.releaseCount)
-                                            : 0u;
-            entry.peakLiveAllocationCount = entry.liveAllocationCount;
+            entry.liveAllocationCount = live;
+            entry.peakLiveAllocationCount = peakLive;
             entry.allocationFailureCount = stats.failureCount;
             entry.valid = true;
             entry.trusted = true;
+            UpdatePeak(maxDomainPeakLive, peakLive);
             if (entry.parent == kInvalidMemoryDomain) {
                 totalAllocs += stats.allocationCount;
                 totalFrees += stats.releaseCount;
             }
         }
+        for (size_t i = count; i < kMaxDomains; ++i) {
+            m_domains[i] = MemoryDomainResidencyEntry{};
+        }
         m_domainCount = static_cast<uint32_t>(count);
         m_globalTotalAllocOps = totalAllocs;
         m_globalTotalFreeOps = totalFrees;
         m_globalLiveAllocationCount = totalAllocs >= totalFrees ? (totalAllocs - totalFrees) : 0u;
-        m_globalPeakLiveAllocationCount = m_globalLiveAllocationCount;
+        const uint64_t minGlobalPeakLive =
+            (totalAllocs > 0u && m_globalLiveAllocationCount == 0u) ? UINT64_C(1) : m_globalLiveAllocationCount;
+        uint64_t globalPeakLive = minGlobalPeakLive > maxDomainPeakLive ? minGlobalPeakLive : maxDomainPeakLive;
+        if (canPreserveGlobalPeak && totalAllocs >= prevGlobalAllocs && totalFrees >= prevGlobalFrees) {
+            UpdatePeak(globalPeakLive, prevGlobalPeakLive);
+        }
+        m_globalPeakLiveAllocationCount = globalPeakLive;
+        m_lastSyncedLedger = &ledger;
     }
 
-    // Populates domain residency, trust flags, and refused-free retry counts
-    // from a MemoryAccounting ledger paired with a TrackedMemorySession.
+    // Populates domain residency, trust flags, retained/in-flight counts, and
+    // refused-free retry counts from a single atomic TrackedMemorySession
+    // snapshot (zero tears under concurrency). Uses ReportGlobal()/ReportDomain()
+    // so untrusted/faulted domains expose their last trusted frozen sample rather
+    // than raw post-fault zeros, and preserves monotonic peakLiveAllocationCount
+    // high-watermarks across repeated syncs from the same ledger.
     // Caller provides scratch snapshot storage to avoid large stack frames.
     void SyncFromSession(const MemoryAccounting& ledger, const TrackedMemorySession& session,
                          TrackedMemorySnapshot& scratchSnapshot) noexcept {
-        SyncFromLedger(ledger);
         session.CopySnapshot(scratchSnapshot);
+        const size_t count = scratchSnapshot.domainCount < kMaxDomains ? scratchSnapshot.domainCount : kMaxDomains;
+        const MemoryGlobalStats& global = scratchSnapshot.ReportGlobal();
+
+        const bool sameLedger = (m_lastSyncedLedger == &ledger) && (count >= static_cast<size_t>(m_domainCount));
+        bool canPreserveGlobalPeak = sameLedger;
+        const uint64_t prevGlobalPeakLive = m_globalPeakLiveAllocationCount;
+        const uint64_t prevGlobalAllocs = m_globalTotalAllocOps;
+        const uint64_t prevGlobalFrees = m_globalTotalFreeOps;
+        const uint32_t prevDomainCount = m_domainCount;
+
+        m_globalHistogram.Reset();
+        m_globalActiveBytes = global.activeBytes;
+        m_globalPeakHighWatermarkBytes = global.peakActiveBytes;
+        m_globalPendingFreeBytes = global.pendingFreeBytes;
+        m_globalAllocationFailureCount = global.failureCount;
         m_globalTrusted = scratchSnapshot.trust.GlobalTrusted();
+        m_globalRetainedBlockCount = static_cast<uint64_t>(scratchSnapshot.retained);
+        m_globalInFlightCount = static_cast<uint64_t>(scratchSnapshot.inFlight);
         m_globalRefusedFreeRetryCount = session.RefusedFreeRetryCount();
-        for (size_t i = 0; i < m_domainCount; ++i) {
+
+        uint64_t totalAllocs = 0u;
+        uint64_t totalFrees = 0u;
+        uint64_t maxDomainPeakLive = 0u;
+        for (size_t i = 0; i < count; ++i) {
             const MemoryDomainId id = static_cast<MemoryDomainId>(i);
-            m_domains[i].trusted = scratchSnapshot.DomainTrusted(id);
-            m_domains[i].refusedFreeRetryCount = session.RefusedFreeRetryCount(id);
+            const MemoryDomainStats& stats = scratchSnapshot.ReportDomain(id);
+            const MemoryDomainId parent = ledger.ParentOf(id);
+            const char* name = ledger.NameOf(id);
+
+            uint64_t prevPeakLive = 0u;
+            if (sameLedger && i < prevDomainCount && m_domains[i].valid && m_domains[i].parent == parent &&
+                NamesEqual(m_domains[i].name, name) && stats.allocationCount >= m_domains[i].totalAllocOps &&
+                stats.releaseCount >= m_domains[i].totalFreeOps) {
+                prevPeakLive = m_domains[i].peakLiveAllocationCount;
+            } else if (i < prevDomainCount) {
+                canPreserveGlobalPeak = false;
+            }
+
+            const uint64_t live = stats.allocationCount >= stats.releaseCount
+                                      ? (stats.allocationCount - stats.releaseCount)
+                                      : 0u;
+            const uint64_t minPeakLive = (stats.allocationCount > 0u && live == 0u) ? UINT64_C(1) : live;
+            const uint64_t peakLive = prevPeakLive > minPeakLive ? prevPeakLive : minPeakLive;
+
+            MemoryDomainResidencyEntry& entry = m_domains[i];
+            entry = MemoryDomainResidencyEntry{};
+            entry.domain = id;
+            entry.parent = parent;
+            CopyName(entry.name, name);
+            entry.activeBytes = stats.activeBytes;
+            entry.peakHighWatermarkBytes = stats.peakActiveBytes;
+            entry.pendingFreeBytes = stats.pendingFreeBytes;
+            entry.totalAllocOps = stats.allocationCount;
+            entry.totalFreeOps = stats.releaseCount;
+            entry.liveAllocationCount = live;
+            entry.peakLiveAllocationCount = peakLive;
+            entry.allocationFailureCount = stats.failureCount;
+            entry.valid = true;
+            entry.trusted = scratchSnapshot.DomainTrusted(id);
+            if (m_globalRefusedFreeRetryCount > 0u) {
+                entry.refusedFreeRetryCount = session.RefusedFreeRetryCount(id);
+                if (entry.refusedFreeRetryCount > m_globalRefusedFreeRetryCount) {
+                    m_globalRefusedFreeRetryCount = entry.refusedFreeRetryCount;
+                }
+            }
+            UpdatePeak(maxDomainPeakLive, peakLive);
+            if (entry.parent == kInvalidMemoryDomain) {
+                totalAllocs += stats.allocationCount;
+                totalFrees += stats.releaseCount;
+            }
         }
+        for (size_t i = count; i < kMaxDomains; ++i) {
+            m_domains[i] = MemoryDomainResidencyEntry{};
+        }
+        m_domainCount = static_cast<uint32_t>(count);
+        m_globalTotalAllocOps = totalAllocs;
+        m_globalTotalFreeOps = totalFrees;
+        m_globalLiveAllocationCount = totalAllocs >= totalFrees ? (totalAllocs - totalFrees) : 0u;
+        const uint64_t minGlobalPeakLive =
+            (totalAllocs > 0u && m_globalLiveAllocationCount == 0u) ? UINT64_C(1) : m_globalLiveAllocationCount;
+        uint64_t globalPeakLive = minGlobalPeakLive > maxDomainPeakLive ? minGlobalPeakLive : maxDomainPeakLive;
+        if (canPreserveGlobalPeak && totalAllocs >= prevGlobalAllocs && totalFrees >= prevGlobalFrees) {
+            UpdatePeak(globalPeakLive, prevGlobalPeakLive);
+        }
+        m_globalPeakLiveAllocationCount = globalPeakLive;
+        m_lastSyncedLedger = &ledger;
     }
 
     void Reset() noexcept {
@@ -498,6 +623,9 @@ public:
         m_globalAllocationFailureCount = 0;
         m_globalHistogram.Reset();
         m_globalTrusted = true;
+        m_globalRetainedBlockCount = 0;
+        m_globalInFlightCount = 0;
+        m_lastSyncedLedger = nullptr;
     }
 
     [[nodiscard]] size_t DomainCount() const noexcept { return static_cast<size_t>(m_domainCount); }
@@ -532,10 +660,23 @@ public:
     [[nodiscard]] uint64_t GlobalAllocationFailureCount() const noexcept { return m_globalAllocationFailureCount; }
     [[nodiscard]] const AllocationSizeHistogram& GlobalHistogram() const noexcept { return m_globalHistogram; }
     [[nodiscard]] bool GlobalTrusted() const noexcept { return m_globalTrusted; }
+    [[nodiscard]] uint64_t GlobalRetainedBlockCount() const noexcept { return m_globalRetainedBlockCount; }
+    [[nodiscard]] uint64_t GlobalInFlightCount() const noexcept { return m_globalInFlightCount; }
 
     [[nodiscard]] bool IsAllClean() const noexcept {
-        return m_globalActiveBytes == 0u && m_globalPendingFreeBytes == 0u && m_globalLiveAllocationCount == 0u &&
-               m_globalHistogram.TotalActiveBytes() == 0u && m_globalHistogram.TotalLiveAllocations() == 0u;
+        if (!m_globalTrusted || m_globalActiveBytes != 0u || m_globalPendingFreeBytes != 0u ||
+            m_globalLiveAllocationCount != 0u || m_globalRetainedBlockCount != 0u || m_globalInFlightCount != 0u ||
+            m_globalHistogram.TotalActiveBytes() != 0u || m_globalHistogram.TotalLiveAllocations() != 0u) {
+            return false;
+        }
+        for (size_t i = 0; i < m_domainCount; ++i) {
+            const MemoryDomainResidencyEntry& entry = m_domains[i];
+            if (!entry.valid || !entry.trusted || entry.activeBytes != 0u || entry.pendingFreeBytes != 0u ||
+                entry.liveAllocationCount != 0u) {
+                return false;
+            }
+        }
+        return true;
     }
 
 private:
@@ -600,6 +741,25 @@ private:
         dst[i] = '\0';
     }
 
+    [[nodiscard]] static bool NamesEqual(const char* a, const char* b) noexcept {
+        if (a == nullptr) {
+            a = "";
+        }
+        if (b == nullptr) {
+            b = "";
+        }
+        size_t i = 0;
+        for (; i < kMaxNameLength; ++i) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+            if (a[i] == '\0') {
+                return true;
+            }
+        }
+        return a[i] == b[i];
+    }
+
     [[nodiscard]] static bool AddChecked(uint64_t a, uint64_t b, uint64_t& out) noexcept {
         if (b > kMaxU64 - a) {
             return false;
@@ -635,6 +795,9 @@ private:
     uint64_t m_globalAllocationFailureCount = 0;
     AllocationSizeHistogram m_globalHistogram{};
     bool m_globalTrusted = true;
+    uint64_t m_globalRetainedBlockCount = 0;
+    uint64_t m_globalInFlightCount = 0;
+    const MemoryAccounting* m_lastSyncedLedger = nullptr;
 };
 
 } // namespace nova

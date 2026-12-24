@@ -11,10 +11,10 @@
 | 预期 | **正常输入**：1) 多线程并发在多级域树上分配/释放并由独立观察线程持续采样 `CopySnapshot`，全局/父域/叶域字节与计数时刻守恒、0 撕裂、排空后 0 泄漏；2) 分域当前活跃量与峰值严格对齐，交错峰值不相加，同一时点全局峰值等于真实并发最大值且 `<= sum(leaf_peaks)`，延迟释放满足 `reserved == active + pendingFree`。<br>**失败输入**：1) 域创建超 32 上限、非法父域、登记拒绝（`RegistrationRejected`）与撤销被拒（`RollbackRejected`）、不可逆扣账失败（`DebitRejected`）下，未测/失效域不得被伪报为可信零值；2) 宿主拒绝归还时（`Release` / `ReleaseOwned` / `HostOwnedAllocator` / `HostMemoryTrimCoordinator`），物理归还完成前严禁提前扣账，保留载荷完整并如实累计重试计数。<br>**恢复后首次操作**：解除拒绝或故障后，部分/全量重试归还每块恰好释放一次（0 二次释放），重复排空为空操作，随后新分配与归还立即成功并归零无泄漏。 |
 | 输入 | 1) [tests/memory_domains/verify.py](../../tests/memory_domains/verify.py)（23 用例 + LSan 128 B 负控 + 成本零堆分配探针 + `NOVA_SHIPPING=1` 降级探针 + 2 线程 pthread 并发探针）；<br>2) MSVC x64 Release `nova_foundation_tests`（含 [test_accounting.cpp](../../engine/foundation/tests/test_accounting.cpp) 全部 11 项分域/直方图/驻留/收缩用例）；<br>3) 仓外探针 `C:\Users\admin\AppData\Local\Temp\nova-core-13\probe_core13.cpp`（SHA-256: `2B5053E9FFE680EFC144434793C6C9033098B3827009D16890B6E00A9BAFD068`，固定确定性种子 `0xC0130001` / `0x51AA0001`，覆盖 4 大场景 + 5 项针对 `MemoryDomainResidencyReport` 的缺陷探针）；<br>4) 被测只读头文件 SHA-256（基线 `f82b667`）：`memory_accounting.hpp`=`D518A2B1CF9B...`、`tracked_memory_session.hpp`=`73FD29C82482...`、`host_owned_allocator.hpp`=`5D55BB9AC4CA...`、`domain_bound_allocator.hpp`=`2F82C250E6B2...`、`memory_residency.hpp`=`8BE989C09C42...`、`host_memory_trim.hpp`=`8C3B751201A0...`。 |
 
-## 核心判定汇总（Pass 与 Blocked 分列）
+## 核心判定汇总（Pass 与历史 Blocked 记录）
 
-- **核心记账与会话边界（PASS）**：[memory_accounting.hpp](../../engine/foundation/accounting/memory_accounting.hpp)、[tracked_memory_session.hpp](../../engine/foundation/accounting/tracked_memory_session.hpp)、[host_owned_allocator.hpp](../../engine/foundation/accounting/host_owned_allocator.hpp)、[domain_bound_allocator.hpp](../../engine/foundation/accounting/domain_bound_allocator.hpp) 与 [host_memory_trim.hpp](../../engine/foundation/accounting/host_memory_trim.hpp) 在 WASM Release、WASM ASan/UBSan/LSan、WASM pthread、MSVC x64 Release `nova_foundation_tests`（55 用例 / 7,496 断言）以及 MSVC x64 Release 8 线程专项探针 `probe_core13`（570 断言 / 656,819 次并发快照）中 **全部通过、0 失败、0 泄漏、0 二次释放、0 快照撕裂**。
-- **驻留报告边界已复现缺陷（BLOCKED）**：在 [memory_residency.hpp](../../engine/foundation/accounting/memory_residency.hpp)（`MemoryDomainResidencyReport`，Wave 9 `50c8cf0`）中复现 **4 项真实缺陷（D-01..D-04，5 项探针全部触发）**，涉及无效/未测域 `trusted` 默认为 `true`、失效后 `SyncFromSession()` 覆盖冻结样本并使 `IsAllClean()` 在仍有真实留存块时误报 `true`、并发同步快照撕裂（88.3% 撕裂率）以及 `SyncFromLedger()` 将未测的 `peakLiveAllocationCount` 伪报为 0。因本次只读范围与 `high20-memory` 历史 `Review` 预约（`C02-1220-memory-host`、`C02-1220-memory-concurrency`、`C02-1220-memory`）限制，**CORE-13 整项结论为 `Blocked`（核心通过，4 项 `MemoryDomainResidencyReport` 缺陷待释放/移交源码写权后修复并复验）**。
+- **Round 5 修复后最终判定（PASS / Done，待 `@rev-r5-a` 独立复核）**：基于 `670cb16` 基线，在 [memory_residency.hpp](../../engine/foundation/accounting/memory_residency.hpp) 修复全部 4 项 `MemoryDomainResidencyReport` 缺陷（**D-01..D-04**，严格零 STL / 零 ABI 破坏），在 [test_accounting.cpp](../../engine/foundation/tests/test_accounting.cpp) 固化 4 项永久回归用例（`CORE13-D01`..`CORE13-D04`）。复验结果：MSVC x64 Release `nova_foundation_tests` **59 用例 / 7,614 断言 0 失败**（含 15 项记账用例 / 651 断言）、Emscripten `wasm32` Release `nova_foundation_tests` **59 用例 / 7,612 断言 0 失败**、`tests/memory_domains/verify.py`（WASM Release + ASan/UBSan/LSan + pthread + Cost + Shipping）**23 用例 / 2,964 断言 0 失败 / 0 泄漏**、MSVC x64 Release 8 线程专项探针 `probe_core13` **570 断言 0 失败 / `defect_probes_triggered=0` / `syncFromSessionTears=0/20000`**（2,344,806 次并发快照 0 撕裂）、`DUMPBIN_STL_HITS=0`、6/6 头文件独编通过、`check_docs.py` 与 122 项脚本单测全过。详见文末 [Round 5 修复与复验记录](#round-5-修复与复验记录d-01d-04-全部关闭)。
+- **历史基线 `f82b667`（修复前反例留存）**：[memory_accounting.hpp](../../engine/foundation/accounting/memory_accounting.hpp)、[tracked_memory_session.hpp](../../engine/foundation/accounting/tracked_memory_session.hpp)、[host_owned_allocator.hpp](../../engine/foundation/accounting/host_owned_allocator.hpp)、[domain_bound_allocator.hpp](../../engine/foundation/accounting/domain_bound_allocator.hpp) 与 [host_memory_trim.hpp](../../engine/foundation/accounting/host_memory_trim.hpp) 在 WASM Release、WASM ASan/UBSan/LSan、WASM pthread、MSVC x64 Release `nova_foundation_tests`（55 用例 / 7,496 断言）以及 MSVC x64 Release 8 线程专项探针 `probe_core13`（570 断言 / 656,819 次并发快照）中全部通过；但 [memory_residency.hpp](../../engine/foundation/accounting/memory_residency.hpp)（Wave 9 `50c8cf0`）在修复前复现 **4 项真实缺陷（D-01..D-04，5 项探针全部触发）**，原报告以只读取证模式标记为 `Blocked`（下表完整保留修复前最小反例与实测观测）。
 
 ## 已复现缺陷明细（Blocked on 源码写权 / `high20-memory` 交接）
 
@@ -81,4 +81,40 @@
 
 ### 独立复核意见
 
-*待 `@rev-r2-core` 填写复核日期、复现命令、分项意见与结论。*
+*历史只读基线 `f82b667` 已于 Round 5 转入源码修复并复验；以下为 Round 5 修复与全量复验记录，待 `@rev-r5-a` 填写独立复核意见与结论。*
+
+## Round 5 修复与复验记录（D-01..D-04 全部关闭）
+
+### 修复范围与改动说明（基线 `670cb16` / 认领 `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）
+
+- **独占写集**：`engine/foundation/accounting/memory_residency.hpp`、`engine/foundation/tests/test_accounting.cpp`、`reports/core/CORE-13.md`。`memory_accounting.hpp` 与 `tracked_memory_session.hpp` 保持零改动（零 ABI / 布局变更）。
+- **修复后文件 SHA-256**：
+  - `engine/foundation/accounting/memory_residency.hpp`：`2DBC4BD6B65CDC7941A67C66930BB009FC5654FB447B76CD9CCB3E057B2F6F2E`
+  - `engine/foundation/tests/test_accounting.cpp`：`7107C7BDFA6D6AB9262223F9A0C89A6502872E73E0177B180163BA340E108068`
+  - 仓外复验探针 `%TEMP%\nova-r5-core13\probe_core13.cpp`：`2B5053E9FFE680EFC144434793C6C9033098B3827009D16890B6E00A9BAFD068`（与修复前完全一致）
+
+| 缺陷编号 | 修复实现摘要 | 修复前实测反例（`f82b667`） | 修复后复验结果（`RUN-CORE13-R5-*`） | 状态 |
+| --- | --- | --- | --- | :---: |
+| **D-01** | `MemoryDomainResidencyEntry::trusted` 默认值改为 `false`（仅 `RegisterDomain()`/`SyncFromLedger()` 有效域置 `true`，`SyncFromSession()` 按 `scratchSnapshot.DomainTrusted(id)` 赋值） | `DEFECT_PROBE_1_INVALID_ENTRY valid=0 trusted=1 activeBytes=0 findDomainNull=1` | `DEFECT_PROBE_1_INVALID_ENTRY valid=0 trusted=0 activeBytes=0 findDomainNull=1`；永久回归 `CORE13-D01`（13 checks）PASS | **已关闭** |
+| **D-02** | `SyncFromSession()` 改用 `scratchSnapshot.ReportGlobal()` / `ReportDomain(id)` 并记录 `m_globalRetainedBlockCount` / `m_globalInFlightCount`；`IsAllClean()` 严格校验全局与全部有效域 `trusted == true`、无留存块（`retained == 0`）、无在途操作（`inFlight == 0`）且各活跃/待释放计数为 0 | `DEFECT_PROBE_2A_ROLLBACK_SYNC isAllClean=1 retained=1`；`DEFECT_PROBE_2B_DEBIT_SYNC reportGlobalActive=0 reportLeafActive=0 reportIsAllClean=1`（偏离 `snapReportGlobal=95 / Leaf=63`） | `DEFECT_PROBE_2A_ROLLBACK_SYNC globalTrusted=0 globalActive=0 isAllClean=0 actualParentActive=64 retained=1`；`DEFECT_PROBE_2B_DEBIT_SYNC snapReportGlobal=95 snapReportLeaf=63 reportGlobalActive=95 reportLeafActive=63 reportGlobalTrusted=0 reportLeafTrusted=0 reportIsAllClean=0`；永久回归 `CORE13-D02`（49 checks）PASS | **已关闭** |
+| **D-03** | `SyncFromSession()` 移除对 `SyncFromLedger(ledger)` 的多次独立加锁读取，先单次调用 `session.CopySnapshot(scratchSnapshot)` 获取原子一致快照并完全基于该快照填充全局与各域统计 | `DEFECT_PROBE_3_CONCURRENT_SYNC iters=20000 copySnapshotTears=0 syncFromSessionTears=17668`（88.3% 撕裂率） | `DEFECT_PROBE_3_CONCURRENT_SYNC iters=20000 copySnapshotTears=0 syncFromSessionTears=0`（**0/20,000 撕裂**）；永久回归 `CORE13-D03`（8 checks，4 线程 × 20,000 并发同步）PASS | **已关闭** |
+| **D-04** | `SyncFromLedger()` 与 `SyncFromSession()` 跨同账本连续同步保留单调高水位 `peakLiveAllocationCount`（不随释放归零），且当新报告在全量释放后首次同步且 `totalAllocOps > 0` 时维持数学下界 `>= 1`（绝不将历史有分配的峰值伪报为 0） | `DEFECT_PROBE_4_PEAK_LIVE_SYNC totalAllocOps=2 peakHighWatermarkBytes=96 peakLiveAllocationCount=0` | `DEFECT_PROBE_4_PEAK_LIVE_SYNC totalAllocOps=2 peakHighWatermarkBytes=96 peakLiveAllocationCount=1`；永久回归 `CORE13-D04`（48 checks，覆盖重复同步高水位保持 + 释放后新报告下界 + 切账本复位）PASS | **已关闭** |
+
+### Round 5 复验实测记录（2026-12-24，仓外隔离目录 `%TEMP%\nova-r5-core13`）
+
+| 运行号 | 目标与构建档 | 实际命令与关键开关 | 退出码 | 实测结果摘要 |
+| --- | --- | --- | ---: | --- |
+| `RUN-CORE13-R5-FOUNDATION-MSVC` | MSVC x64 Release `nova_foundation_tests`（`cl 19.44.35229`，`/W4 /WX /permissive- /GR- /EHs-c-`） | `vcvarsall x64 && cmake -S . -B %TEMP%\nova-r5-core13\msvc-foundation -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build ... --target nova_foundation_tests && ...\bin\nova_foundation_tests.exe` | `0` | **PASS**：`cases=59 checks=7614 failures=0 failed_cases=0`（记账模块 15 项用例 / 651 checks 全过，含新增 `CORE13-D01` 13 checks、`CORE13-D02` 49 checks、`CORE13-D03` 8 checks、`CORE13-D04` 48 checks，0 泄漏） |
+| `RUN-CORE13-R5-FOUNDATION-WASM` | Emscripten `wasm32` Release `nova_foundation_tests`（`em++ 3.1.41`，`-O2 -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti`） | `. C:\nv41sdk\env.ps1; em++ ... engine/foundation/tests/*.cpp -o %TEMP%\nova-r5-core13\wasm-foundation\nova_foundation_tests.js && node ...` | `0` | **PASS**：`cases=59 checks=7612 failures=0 failed_cases=0`（0 警告、0 失败） |
+| `RUN-CORE13-R5-MD-WASM` | `tests/memory_domains/verify.py`（WASM Release + ASan/UBSan/LSan + pthread + Cost + Shipping） | `. C:\nv41sdk\env.ps1; python -B tests/memory_domains/verify.py --output "$env:TEMP\nova-r5-core13\md"` | `0` | **PASS**：`STL-CHECK PASS (24 files clean, negative self-test verified)`；WASM Release 与 ASan/UBSan/LSan 双档一致 `cases=23 checks=2964 failures=0 leaks=0 digest=ddd49e3f06e44610`；`LSAN-SELFTEST PASS`；`COST PASS heap_calls=0 ledger_bytes=4296 session_bytes=3784 snapshot_bytes=5312`；`SHIPPING-DEMOTION PASS`；`THREADS PASS workers=2 blocks=8192 concurrent_debits=2 lock_ops=16384 copies=7987` |
+| `RUN-CORE13-R5-PROBE-MSVC` | 仓外 8 线程专项探针 `probe_core13.cpp`（与修复前相同 SHA-256，MSVC x64 Release） | `cl /nologo /utf-8 /std:c++20 /O2 /W4 /WX /GR- /EHs-c- /D_HAS_EXCEPTIONS=0 /Iengine\foundation %TEMP%\nova-r5-core13\probe_core13.cpp engine\foundation\nova_foundation.cpp /Fe%TEMP%\nova-r5-core13\probe_core13.exe && probe_core13.exe` | `0` | **PASS（0 缺陷触发）**：`S1_SESSION workers=8 ops=16000 snapshots=2344806 invariant_errors=0`；`DEFECT_PROBE_3_CONCURRENT_SYNC iters=20000 copySnapshotTears=0 syncFromSessionTears=0`；`S3_OWNED_RETRY double_frees=0`；`PROBE_CORE13 SUMMARY checks=570 failures=0 defect_probes_triggered=0` |
+| `RUN-CORE13-R5-STL-HDR-MSVC` | 零 STL 源码/符号/链接图审计 + 6 头文件独编 | 正则扫描 `memory_residency.hpp` & `test_accounting.cpp` + `dumpbin /symbols probe_core13.obj` + 检查 `nova_foundation_tests.map` + 6 头 `cl /std:c++20 /W4 /WX /GR- /EHs-c- /D_HAS_EXCEPTIONS=0 /TP /Zs` | `0` | **PASS**：`DUMPBIN_STL_HITS=0`、`MAP_FORBIDDEN_HITS=0`、`HDR_STL_HITS=0`、`TEST_STL_HITS=0`；6/6 头文件 `HDR_OK` |
+| `RUN-CORE13-R5-DOCS-SCRIPTS` | 文档门禁与仓库脚本单元测试 | `python -B scripts/check_docs.py` 与 `python -B -m unittest discover -s scripts -p "test_*.py"` | `0` | **PASS**：`check_docs.py` `OK 211 documents`；`unittest` `Ran 122 tests ... OK` |
+
+### Round 5 分项检查更新（原 3 项失败项均已转通过）
+
+- **检查 02 边界**：**通过**（`D-01` 已关闭，`DomainEntry(kInvalidMemoryDomain)` 及越界/复位后域均返回 `valid=false, trusted=false`）。
+- **检查 03 错误**：**通过**（`D-02` / `D-04` 已关闭，`SyncFromSession()` 遵循 `ReportGlobal()` / `ReportDomain()` 冻结样本并传递 `retained` / `inFlight`，`IsAllClean()` 在失效或存在留存块时严格返回 `false`，`peakLiveAllocationCount` 单调保持且不将历史有分配的峰值伪报为 0）。
+- **检查 07 并发**：**通过**（`D-03` 已关闭，`SyncFromSession()` 单快照原子构造，4 线程 × 20,000 次并发压测 `syncFromSessionTears=0`）。
+- **检查 09 跨端**：Windows MSVC x64 Release 与 Emscripten `wasm32`（Release / ASan+UBSan+LSan / pthread）双端全通过；Android / iOS 原生实机仍诚实标为未测（归属原生四端集成）。
+- **检查 15 独立复核**：待 `@rev-r5-a` 复核本提交并最终确认 CORE-13 `Done`。

@@ -1,7 +1,20 @@
+#include <atomic>
 #include <new>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+#include <pthread.h>
+#endif
 
 #include "test_harness.hpp"
 #include "../foundation.hpp"
@@ -938,6 +951,475 @@ void HostMemoryTrimLifecycleCapacityAndReentrancy(TestContext& context) {
     NOVA_CHECK(context, coord.RegisteredPoolCount() == 0u && heap.ActiveCount() == 0u);
 }
 
+void ResidencyInvalidDomainUntrustedD01(TestContext& context) {
+    // D-01: default and invalid/unregistered MemoryDomainResidencyEntry must be untrusted.
+    const MemoryDomainResidencyEntry defaultEntry{};
+    NOVA_CHECK(context, !defaultEntry.valid && !defaultEntry.trusted && defaultEntry.activeBytes == 0u);
+
+    HeapAllocator storage;
+    auto report = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
+    NOVA_CHECK(context, static_cast<bool>(report));
+    if (!report) {
+        return;
+    }
+
+    const MemoryDomainResidencyEntry emptyInvalid = report->DomainEntry(kInvalidMemoryDomain);
+    NOVA_CHECK(context, !emptyInvalid.valid && !emptyInvalid.trusted && emptyInvalid.activeBytes == 0u);
+    NOVA_CHECK(context, report->FindDomain(kInvalidMemoryDomain) == nullptr);
+    const MemoryDomainResidencyEntry emptyZero = report->DomainEntry(0u);
+    NOVA_CHECK(context, !emptyZero.valid && !emptyZero.trusted && emptyZero.activeBytes == 0u);
+
+    const MemoryDomainId root = report->RegisterDomain("root");
+    const MemoryDomainId leaf = report->RegisterDomain("leaf", root);
+    NOVA_CHECK(context, root == 0u && leaf == 1u);
+    NOVA_CHECK(context, report->DomainEntry(root).valid && report->DomainEntry(root).trusted);
+    NOVA_CHECK(context, report->DomainEntry(leaf).valid && report->DomainEntry(leaf).trusted);
+
+    const MemoryDomainResidencyEntry outOfRange = report->DomainEntry(2u);
+    const MemoryDomainResidencyEntry atMax =
+        report->DomainEntry(static_cast<MemoryDomainId>(MemoryDomainResidencyReport::kMaxDomains));
+    const MemoryDomainResidencyEntry sentinel = report->DomainEntry(kInvalidMemoryDomain);
+    NOVA_CHECK(context, !outOfRange.valid && !outOfRange.trusted && outOfRange.activeBytes == 0u);
+    NOVA_CHECK(context, !atMax.valid && !atMax.trusted && atMax.activeBytes == 0u);
+    NOVA_CHECK(context, !sentinel.valid && !sentinel.trusted && sentinel.activeBytes == 0u);
+
+    // After Reset(), previously valid domain slots return valid=false, trusted=false.
+    report->Reset();
+    const MemoryDomainResidencyEntry afterReset = report->DomainEntry(root);
+    NOVA_CHECK(context, !afterReset.valid && !afterReset.trusted && afterReset.activeBytes == 0u);
+
+    report.Reset();
+    NOVA_CHECK(context, storage.ActiveCount() == 0u);
+}
+
+void ResidencySyncTrustFrozenAndCleanlinessD02(TestContext& context) {
+    HeapAllocator storage;
+    auto report = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
+    auto snap = MakeUnique<TrackedMemorySnapshot>(storage.Context());
+    NOVA_CHECK(context, report && snap);
+    if (!report || !snap) {
+        return;
+    }
+
+    // D-02A: RollbackRejected leaves a retained block and permanently untrusted global/subtree.
+    // SyncFromSession must propagate untrusted + retained status and IsAllClean() MUST be false.
+    {
+        RefusingParentAllocator parent;
+        auto ledger = MakeUnique<MemoryAccounting>(storage.Context());
+        NOVA_CHECK(context, static_cast<bool>(ledger));
+        if (!ledger) {
+            return;
+        }
+        const MemoryDomainId root = ledger->CreateDomain("root");
+        const MemoryDomainId leaf = ledger->CreateDomain("leaf", root);
+        const MemoryDomainId sibling = ledger->CreateDomain("sibling", root);
+        auto session = MakeUnique<TrackedMemorySession>(storage.Context(), *ledger, parent.Context());
+        NOVA_CHECK(context, static_cast<bool>(session));
+        if (!session) {
+            return;
+        }
+
+        NOVA_CHECK(context, ledger->OnAllocate(sibling, UINT64_MAX, UINT64_MAX));
+        NOVA_CHECK(context, ledger->OnFree(sibling, UINT64_MAX, UINT64_MAX));
+        parent.refuseRelease = true;
+
+        NOVA_CHECK(context, session->Allocate(leaf, 64u, 16u, 1000u) == nullptr);
+        NOVA_CHECK(context, parent.heap.ActiveCount() == 1u && parent.heap.ActiveBytes() == 64u);
+
+        report->SyncFromSession(*ledger, *session, *snap);
+        NOVA_CHECK(context, !report->GlobalTrusted());
+        NOVA_CHECK(context, !report->DomainEntry(root).trusted && !report->DomainEntry(leaf).trusted);
+        NOVA_CHECK(context, report->DomainEntry(sibling).trusted);
+        NOVA_CHECK(context, report->GlobalRetainedBlockCount() == 1u);
+        NOVA_CHECK(context, !report->IsAllClean());
+
+        // Even after recovering parent and draining the retained block, trust stays permanently lost.
+        parent.refuseRelease = false;
+        NOVA_CHECK(context, session->DrainRetained(1200u));
+        NOVA_CHECK(context, parent.heap.ActiveCount() == 0u);
+        report->SyncFromSession(*ledger, *session, *snap);
+        NOVA_CHECK(context, report->GlobalRetainedBlockCount() == 0u);
+        NOVA_CHECK(context, !report->GlobalTrusted());
+        NOVA_CHECK(context, !report->IsAllClean());
+
+        session.Reset();
+        ledger.Reset();
+    }
+
+    // D-02B: DebitRejected freezes ReportGlobal()/ReportDomain() last trusted samples (95 / 63).
+    // Even after raw ledger drops to 0, SyncFromSession must expose frozen samples, NOT 0,
+    // and IsAllClean() MUST be false.
+    {
+        HeapAllocator parent;
+        auto ledger = MakeUnique<MemoryAccounting>(storage.Context());
+        NOVA_CHECK(context, static_cast<bool>(ledger));
+        if (!ledger) {
+            return;
+        }
+        const MemoryDomainId root = ledger->CreateDomain("root");
+        const MemoryDomainId leaf = ledger->CreateDomain("leaf", root);
+        const MemoryDomainId sibling = ledger->CreateDomain("sibling", root);
+        auto session = MakeUnique<TrackedMemorySession>(storage.Context(), *ledger, parent.Context());
+        NOVA_CHECK(context, static_cast<bool>(session));
+        if (!session) {
+            return;
+        }
+
+        void* p1 = session->Allocate(leaf, 64u, 16u, 10u);
+        void* p2 = session->Allocate(sibling, 32u, 16u, 20u);
+        NOVA_CHECK(context, p1 != nullptr && p2 != nullptr);
+        NOVA_CHECK(context, ledger->OnFree(leaf, 1u, 1u)); // Corrupt balance by 1B -> leaf=63, global=95
+        NOVA_CHECK(context, session->Release(leaf, p1, 64u, 16u, 333u) == TrackedRelease::ReleasedUnaccounted);
+
+        // Drain raw ledger to 0.
+        NOVA_CHECK(context, ledger->OnFree(leaf, 63u, 63u));
+        NOVA_CHECK(context, session->Release(sibling, p2, 32u, 16u, 444u) == TrackedRelease::Released);
+        NOVA_CHECK(context, ledger->Global().activeBytes == 0u);
+
+        report->Reset();
+        report->SyncFromSession(*ledger, *session, *snap);
+        NOVA_CHECK(context, !report->GlobalTrusted());
+        NOVA_CHECK(context, !report->DomainEntry(root).trusted && !report->DomainEntry(leaf).trusted);
+        NOVA_CHECK(context, report->DomainEntry(sibling).trusted);
+        NOVA_CHECK(context, report->GlobalActiveBytes() == 95u);
+        NOVA_CHECK(context, report->DomainEntry(root).activeBytes == 95u);
+        NOVA_CHECK(context, report->DomainEntry(leaf).activeBytes == 63u);
+        NOVA_CHECK(context, report->DomainEntry(sibling).activeBytes == 0u);
+        NOVA_CHECK(context, !report->IsAllClean());
+
+        session.Reset();
+        ledger.Reset();
+        NOVA_CHECK(context, parent.ActiveCount() == 0u);
+    }
+
+    // D-02C: Trusted ReleaseOwned refusal sets retained > 0 -> IsAllClean() false until drained;
+    // direct MarkDomainUntrusted() also forces IsAllClean() false.
+    {
+        RefusingParentAllocator parent;
+        auto ledger = MakeUnique<MemoryAccounting>(storage.Context());
+        NOVA_CHECK(context, static_cast<bool>(ledger));
+        if (!ledger) {
+            return;
+        }
+        const MemoryDomainId root = ledger->CreateDomain("root");
+        const MemoryDomainId leaf = ledger->CreateDomain("leaf", root);
+        auto session = MakeUnique<TrackedMemorySession>(storage.Context(), *ledger, parent.Context());
+        NOVA_CHECK(context, static_cast<bool>(session));
+        if (!session) {
+            return;
+        }
+
+        void* owned = session->AllocateOwned(leaf, 64u, 16u, 10u);
+        NOVA_CHECK(context, owned != nullptr);
+        parent.refuseRelease = true;
+        NOVA_CHECK(context, session->ReleaseOwned(leaf, owned, 64u, 16u, 20u));
+        report->Reset();
+        report->SyncFromSession(*ledger, *session, *snap);
+        NOVA_CHECK(context, report->GlobalTrusted() && report->GlobalRetainedBlockCount() == 1u);
+        NOVA_CHECK(context, report->GlobalRefusedFreeRetryCount() == 1u);
+        NOVA_CHECK(context, !report->IsAllClean());
+
+        parent.refuseRelease = false;
+        NOVA_CHECK(context, session->DrainRetained(30u));
+        report->SyncFromSession(*ledger, *session, *snap);
+        NOVA_CHECK(context, report->GlobalTrusted() && report->GlobalRetainedBlockCount() == 0u);
+        NOVA_CHECK(context, report->GlobalActiveBytes() == 0u && report->IsAllClean());
+
+        NOVA_CHECK(context, report->MarkDomainUntrusted(leaf));
+        NOVA_CHECK(context, !report->GlobalTrusted() && !report->DomainEntry(leaf).trusted);
+        NOVA_CHECK(context, !report->IsAllClean());
+
+        session.Reset();
+        ledger.Reset();
+        NOVA_CHECK(context, parent.heap.ActiveCount() == 0u);
+    }
+
+    snap.Reset();
+    report.Reset();
+    NOVA_CHECK(context, storage.ActiveCount() == 0u);
+}
+
+struct ConcurrentSyncSharedState {
+    MemoryAccounting ledger{};
+    HeapAllocator parent{};
+    TrackedMemorySession* session = nullptr;
+    MemoryDomainId root = kInvalidMemoryDomain;
+    MemoryDomainId left = kInvalidMemoryDomain;
+    MemoryDomainId right = kInvalidMemoryDomain;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> workerOps{0};
+};
+
+#if defined(_WIN32)
+DWORD WINAPI ConcurrentSyncWorkerProc(LPVOID param) noexcept {
+    auto* state = static_cast<ConcurrentSyncSharedState*>(param);
+    while (!state->stop.load(std::memory_order_acquire)) {
+        void* a = state->session->Allocate(state->left, 64u, 16u, 1u);
+        void* b = state->session->Allocate(state->right, 128u, 16u, 2u);
+        if (a != nullptr) {
+            (void)state->session->Release(state->left, a, 64u, 16u, 3u);
+        }
+        if (b != nullptr) {
+            (void)state->session->Release(state->right, b, 128u, 16u, 4u);
+        }
+        state->workerOps.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return 0;
+}
+#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+void* ConcurrentSyncWorkerProc(void* param) noexcept {
+    auto* state = static_cast<ConcurrentSyncSharedState*>(param);
+    while (!state->stop.load(std::memory_order_acquire)) {
+        void* a = state->session->Allocate(state->left, 64u, 16u, 1u);
+        void* b = state->session->Allocate(state->right, 128u, 16u, 2u);
+        if (a != nullptr) {
+            (void)state->session->Release(state->left, a, 64u, 16u, 3u);
+        }
+        if (b != nullptr) {
+            (void)state->session->Release(state->right, b, 128u, 16u, 4u);
+        }
+        state->workerOps.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return nullptr;
+}
+#endif
+
+void ResidencyConcurrentSyncZeroTearsD03(TestContext& context) {
+    // D-03: SyncFromSession must derive all counters from one atomic CopySnapshot()
+    // so concurrent readers observe 0/20,000 tears across global/root/children.
+    HeapAllocator storage;
+    auto shared = MakeUnique<ConcurrentSyncSharedState>(storage.Context());
+    auto report = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
+    auto snap = MakeUnique<TrackedMemorySnapshot>(storage.Context());
+    NOVA_CHECK(context, shared && report && snap);
+    if (!shared || !report || !snap) {
+        return;
+    }
+
+    shared->root = shared->ledger.CreateDomain("root");
+    shared->left = shared->ledger.CreateDomain("left", shared->root);
+    shared->right = shared->ledger.CreateDomain("right", shared->root);
+    auto session = MakeUnique<TrackedMemorySession>(storage.Context(), shared->ledger, shared->parent.Context());
+    NOVA_CHECK(context, static_cast<bool>(session));
+    if (!session) {
+        return;
+    }
+    shared->session = session.Get();
+
+    uint64_t tears = 0u;
+
+#if defined(_WIN32)
+    constexpr uint32_t kSyncIterations = 20000u;
+    HANDLE workers[4]{};
+    bool allStarted = true;
+    for (size_t i = 0; i < 4u; ++i) {
+        workers[i] = CreateThread(nullptr, 0, ConcurrentSyncWorkerProc, shared.Get(), 0, nullptr);
+        if (workers[i] == nullptr) {
+            allStarted = false;
+        }
+    }
+    NOVA_CHECK(context, allStarted);
+    for (uint32_t i = 0; i < kSyncIterations; ++i) {
+        report->SyncFromSession(shared->ledger, *session, *snap);
+        const uint64_t ga = report->GlobalActiveBytes();
+        const MemoryDomainResidencyEntry rEntry = report->DomainEntry(shared->root);
+        const MemoryDomainResidencyEntry lEntry = report->DomainEntry(shared->left);
+        const MemoryDomainResidencyEntry riEntry = report->DomainEntry(shared->right);
+        if (ga != rEntry.activeBytes || rEntry.activeBytes != lEntry.activeBytes + riEntry.activeBytes ||
+            report->GlobalLiveAllocationCount() != rEntry.liveAllocationCount ||
+            rEntry.liveAllocationCount != lEntry.liveAllocationCount + riEntry.liveAllocationCount ||
+            report->GlobalPeakHighWatermarkBytes() < ga) {
+            ++tears;
+        }
+    }
+    shared->stop.store(true, std::memory_order_release);
+    for (size_t i = 0; i < 4u; ++i) {
+        if (workers[i] != nullptr) {
+            WaitForSingleObject(workers[i], INFINITE);
+            CloseHandle(workers[i]);
+        }
+    }
+    NOVA_CHECK(context, shared->workerOps.load(std::memory_order_acquire) > 0u);
+#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+    constexpr uint32_t kSyncIterations = 20000u;
+    pthread_t workers[4]{};
+    bool started[4]{};
+    bool allStarted = true;
+    for (size_t i = 0; i < 4u; ++i) {
+        if (pthread_create(&workers[i], nullptr, ConcurrentSyncWorkerProc, shared.Get()) == 0) {
+            started[i] = true;
+        } else {
+            allStarted = false;
+        }
+    }
+    NOVA_CHECK(context, allStarted);
+    for (uint32_t i = 0; i < kSyncIterations; ++i) {
+        report->SyncFromSession(shared->ledger, *session, *snap);
+        const uint64_t ga = report->GlobalActiveBytes();
+        const MemoryDomainResidencyEntry rEntry = report->DomainEntry(shared->root);
+        const MemoryDomainResidencyEntry lEntry = report->DomainEntry(shared->left);
+        const MemoryDomainResidencyEntry riEntry = report->DomainEntry(shared->right);
+        if (ga != rEntry.activeBytes || rEntry.activeBytes != lEntry.activeBytes + riEntry.activeBytes ||
+            report->GlobalLiveAllocationCount() != rEntry.liveAllocationCount ||
+            rEntry.liveAllocationCount != lEntry.liveAllocationCount + riEntry.liveAllocationCount ||
+            report->GlobalPeakHighWatermarkBytes() < ga) {
+            ++tears;
+        }
+    }
+    shared->stop.store(true, std::memory_order_release);
+    for (size_t i = 0; i < 4u; ++i) {
+        if (started[i]) {
+            (void)pthread_join(workers[i], nullptr);
+        }
+    }
+    NOVA_CHECK(context, shared->workerOps.load(std::memory_order_acquire) > 0u);
+#else
+    for (uint32_t i = 0; i < 256u; ++i) {
+        void* a = session->Allocate(shared->left, 64u, 16u, 1u);
+        void* b = session->Allocate(shared->right, 128u, 16u, 2u);
+        report->SyncFromSession(shared->ledger, *session, *snap);
+        const uint64_t ga = report->GlobalActiveBytes();
+        const MemoryDomainResidencyEntry rEntry = report->DomainEntry(shared->root);
+        const MemoryDomainResidencyEntry lEntry = report->DomainEntry(shared->left);
+        const MemoryDomainResidencyEntry riEntry = report->DomainEntry(shared->right);
+        if (ga != rEntry.activeBytes || rEntry.activeBytes != lEntry.activeBytes + riEntry.activeBytes ||
+            report->GlobalLiveAllocationCount() != rEntry.liveAllocationCount ||
+            rEntry.liveAllocationCount != lEntry.liveAllocationCount + riEntry.liveAllocationCount) {
+            ++tears;
+        }
+        if (a != nullptr) {
+            (void)session->Release(shared->left, a, 64u, 16u, 3u);
+        }
+        if (b != nullptr) {
+            (void)session->Release(shared->right, b, 128u, 16u, 4u);
+        }
+    }
+#endif
+
+    NOVA_CHECK(context, tears == 0u);
+    report->SyncFromSession(shared->ledger, *session, *snap);
+    NOVA_CHECK(context, report->GlobalActiveBytes() == 0u && report->IsAllClean());
+    NOVA_CHECK(context, shared->parent.ActiveCount() == 0u && shared->parent.InvalidDeallocationCount() == 0u);
+
+    session.Reset();
+    snap.Reset();
+    report.Reset();
+    shared.Reset();
+    NOVA_CHECK(context, storage.ActiveCount() == 0u);
+}
+
+void ResidencySyncPeakLiveHighWatermarkD04(TestContext& context) {
+    // D-04: SyncFromLedger() and SyncFromSession() must track/preserve monotonic
+    // peakLiveAllocationCount high-watermarks and never report 0 after frees when allocs occurred.
+    HeapAllocator storage;
+    auto ledger = MakeUnique<MemoryAccounting>(storage.Context());
+    auto report = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
+    auto freshReport = MakeUnique<MemoryDomainResidencyReport>(storage.Context());
+    auto snap = MakeUnique<TrackedMemorySnapshot>(storage.Context());
+    NOVA_CHECK(context, ledger && report && freshReport && snap);
+    if (!ledger || !report || !freshReport || !snap) {
+        return;
+    }
+
+    const MemoryDomainId root = ledger->CreateDomain("root");
+    const MemoryDomainId leaf = ledger->CreateDomain("leaf", root);
+    const MemoryDomainId audio = ledger->CreateDomain("audio");
+
+    // Empty ledger: peakLiveAllocationCount is 0.
+    report->SyncFromLedger(*ledger);
+    NOVA_CHECK(context, report->GlobalTotalAllocOps() == 0u);
+    NOVA_CHECK(context, report->GlobalPeakLiveAllocationCount() == 0u);
+    NOVA_CHECK(context, report->DomainEntry(leaf).peakLiveAllocationCount == 0u);
+
+    // Allocate 3 in leaf + 2 in audio (5 simultaneous live allocations).
+    NOVA_CHECK(context, ledger->OnAllocate(leaf, 64u, 64u));
+    NOVA_CHECK(context, ledger->OnAllocate(leaf, 64u, 64u));
+    NOVA_CHECK(context, ledger->OnAllocate(leaf, 32u, 32u));
+    NOVA_CHECK(context, ledger->OnAllocate(audio, 128u, 128u));
+    NOVA_CHECK(context, ledger->OnAllocate(audio, 128u, 128u));
+    report->SyncFromLedger(*ledger);
+    NOVA_CHECK(context, report->GlobalLiveAllocationCount() == 5u);
+    NOVA_CHECK(context, report->GlobalPeakLiveAllocationCount() == 5u);
+    NOVA_CHECK(context, report->DomainEntry(leaf).peakLiveAllocationCount == 3u);
+    NOVA_CHECK(context, report->DomainEntry(root).peakLiveAllocationCount == 3u);
+    NOVA_CHECK(context, report->DomainEntry(audio).peakLiveAllocationCount == 2u);
+
+    // Free all 5 allocations -> live drops to 0, monotonic peak high-watermarks MUST persist!
+    NOVA_CHECK(context, ledger->OnFree(leaf, 64u, 64u));
+    NOVA_CHECK(context, ledger->OnFree(leaf, 64u, 64u));
+    NOVA_CHECK(context, ledger->OnFree(leaf, 32u, 32u));
+    NOVA_CHECK(context, ledger->OnFree(audio, 128u, 128u));
+    NOVA_CHECK(context, ledger->OnFree(audio, 128u, 128u));
+    report->SyncFromLedger(*ledger);
+    NOVA_CHECK(context, report->GlobalActiveBytes() == 0u && report->GlobalLiveAllocationCount() == 0u);
+    NOVA_CHECK(context, report->GlobalTotalAllocOps() == 5u);
+    NOVA_CHECK(context, report->GlobalPeakLiveAllocationCount() == 5u);
+    NOVA_CHECK(context, report->DomainEntry(leaf).peakLiveAllocationCount == 3u);
+    NOVA_CHECK(context, report->DomainEntry(root).peakLiveAllocationCount == 3u);
+    NOVA_CHECK(context, report->DomainEntry(audio).peakLiveAllocationCount == 2u);
+
+    // A brand-new report syncing AFTER all allocations are freed must never report peakLive == 0
+    // when totalAllocOps > 0 (enforces exact mathematical lower bound >= 1).
+    freshReport->SyncFromLedger(*ledger);
+    NOVA_CHECK(context, freshReport->GlobalTotalAllocOps() == 5u);
+    NOVA_CHECK(context, freshReport->GlobalPeakHighWatermarkBytes() == 416u);
+    NOVA_CHECK(context, freshReport->GlobalLiveAllocationCount() == 0u);
+    NOVA_CHECK(context, freshReport->GlobalPeakLiveAllocationCount() >= 1u);
+    NOVA_CHECK(context, freshReport->DomainEntry(leaf).peakLiveAllocationCount >= 1u);
+    NOVA_CHECK(context, freshReport->DomainEntry(audio).peakLiveAllocationCount >= 1u);
+
+    // Verify SyncFromSession preserves monotonic peakLiveAllocationCount across live -> drained.
+    HeapAllocator parent;
+    auto sessionLedger = MakeUnique<MemoryAccounting>(storage.Context());
+    NOVA_CHECK(context, static_cast<bool>(sessionLedger));
+    if (!sessionLedger) {
+        return;
+    }
+    const MemoryDomainId sRoot = sessionLedger->CreateDomain("s_root");
+    const MemoryDomainId sLeaf = sessionLedger->CreateDomain("s_leaf", sRoot);
+    auto session = MakeUnique<TrackedMemorySession>(storage.Context(), *sessionLedger, parent.Context());
+    NOVA_CHECK(context, static_cast<bool>(session));
+    if (!session) {
+        return;
+    }
+
+    // Switching report to a different empty ledger resets stale peak cleanly.
+    report->SyncFromSession(*sessionLedger, *session, *snap);
+    NOVA_CHECK(context, report->GlobalPeakLiveAllocationCount() == 0u);
+
+    void* b1 = session->Allocate(sLeaf, 64u, 16u, 1u);
+    void* b2 = session->Allocate(sLeaf, 32u, 16u, 2u);
+    void* b3 = session->Allocate(sLeaf, 16u, 16u, 3u);
+    NOVA_CHECK(context, b1 != nullptr && b2 != nullptr && b3 != nullptr);
+    report->SyncFromSession(*sessionLedger, *session, *snap);
+    NOVA_CHECK(context, report->GlobalLiveAllocationCount() == 3u);
+    NOVA_CHECK(context, report->GlobalPeakLiveAllocationCount() == 3u);
+
+    NOVA_CHECK(context, session->Release(sLeaf, b1, 64u, 16u, 4u) == TrackedRelease::Released);
+    NOVA_CHECK(context, session->Release(sLeaf, b2, 32u, 16u, 5u) == TrackedRelease::Released);
+    NOVA_CHECK(context, session->Release(sLeaf, b3, 16u, 16u, 6u) == TrackedRelease::Released);
+    report->SyncFromSession(*sessionLedger, *session, *snap);
+    NOVA_CHECK(context, report->GlobalLiveAllocationCount() == 0u);
+    NOVA_CHECK(context, report->GlobalPeakLiveAllocationCount() == 3u);
+    NOVA_CHECK(context, report->DomainEntry(sLeaf).peakLiveAllocationCount == 3u);
+    NOVA_CHECK(context, report->IsAllClean());
+
+    // Fresh report syncing after session drain also never reports peakLive == 0.
+    freshReport->Reset();
+    freshReport->SyncFromSession(*sessionLedger, *session, *snap);
+    NOVA_CHECK(context, freshReport->GlobalTotalAllocOps() == 3u);
+    NOVA_CHECK(context, freshReport->GlobalPeakHighWatermarkBytes() == 112u);
+    NOVA_CHECK(context, freshReport->GlobalPeakLiveAllocationCount() >= 1u);
+
+    session.Reset();
+    sessionLedger.Reset();
+    snap.Reset();
+    freshReport.Reset();
+    report.Reset();
+    ledger.Reset();
+    NOVA_CHECK(context, parent.ActiveCount() == 0u && storage.ActiveCount() == 0u);
+}
+
 } // namespace
 
 void RunAccountingTests(TestContext& context) {
@@ -958,6 +1440,14 @@ void RunAccountingTests(TestContext& context) {
             HostMemoryTrimRefusedHostReturnHonestyAndRecovery);
     RunCase(context, "C02-TRIM-03 coordinator capacity, generational handles and reentrancy",
             HostMemoryTrimLifecycleCapacityAndReentrancy);
+    RunCase(context, "CORE13-D01 invalid and unregistered domain residency entry is untrusted",
+            ResidencyInvalidDomainUntrustedD01);
+    RunCase(context, "CORE13-D02 SyncFromSession respects frozen trust samples and IsAllClean",
+            ResidencySyncTrustFrozenAndCleanlinessD02);
+    RunCase(context, "CORE13-D03 concurrent multi-thread SyncFromSession zero-tear consistency",
+            ResidencyConcurrentSyncZeroTearsD03);
+    RunCase(context, "CORE13-D04 SyncFromLedger and SyncFromSession monotonic peakLiveAllocationCount",
+            ResidencySyncPeakLiveHighWatermarkD04);
 }
 
 } // namespace nova::test
