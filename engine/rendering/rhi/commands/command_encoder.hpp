@@ -230,7 +230,9 @@ private:
     void RecordReference(ResourceKind kind, u64 handle) noexcept;
     void RecordBindGroupUsages(BindGroupHandle bindGroup) noexcept;
     void ResetPassState() noexcept;
-    [[nodiscard]] u32 NextPosition() const noexcept { return m_stream.CommandCount() + 1u; }
+    [[nodiscard]] u32 NextPosition() const noexcept {
+        return m_stream.CommandCount() < UINT32_MAX ? m_stream.CommandCount() + 1u : UINT32_MAX;
+    }
     [[nodiscard]] static Result<void> Fail(ErrorCode code, const char* message, u32 position) noexcept;
 
     IDevice* m_device = nullptr;

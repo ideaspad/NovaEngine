@@ -1,5 +1,7 @@
 #include "commands/command_stream.hpp"
 
+#include <utility>
+
 namespace nova::rhi {
 
 namespace {
@@ -93,6 +95,14 @@ static_assert(sizeof(kCommandOpSpecs) / sizeof(kCommandOpSpecs[0]) == static_cas
     return (bits & 0x7F800000u) != 0x7F800000u;
 }
 
+[[nodiscard]] bool IsValidLoadOp(LoadOp op) noexcept {
+    return static_cast<u8>(op) <= static_cast<u8>(LoadOp::Discard);
+}
+
+[[nodiscard]] bool IsValidStoreOp(StoreOp op) noexcept {
+    return static_cast<u8>(op) <= static_cast<u8>(StoreOp::Discard);
+}
+
 [[nodiscard]] NOVA_RHI_NOINLINE bool ValidateStructuralPayload(const CommandRecordView& view, ErrorCode& outCode,
                                                                const char*& outMessage) noexcept {
     switch (view.op) {
@@ -110,7 +120,13 @@ static_assert(sizeof(kCommandOpSpecs) / sizeof(kCommandOpSpecs[0]) == static_cas
                 return false;
             }
             for (u32 i = 0; i < p.colorCount; ++i) {
-                const ColorF& c = p.colorAttachments[i].clearValue;
+                const RenderPassColorAttachment& att = p.colorAttachments[i];
+                if (!IsValidLoadOp(att.loadOp) || !IsValidStoreOp(att.storeOp)) {
+                    outCode = ErrorCode::UnsupportedPlatform;
+                    outMessage = NOVA_RHI_CMD_MSG("BeginRenderPass attachment load/store op invalid");
+                    return false;
+                }
+                const ColorF& c = att.clearValue;
                 if (!IsFiniteF32(c.r) || !IsFiniteF32(c.g) || !IsFiniteF32(c.b) || !IsFiniteF32(c.a)) {
                     outCode = ErrorCode::InvalidArgument;
                     outMessage = NOVA_RHI_CMD_MSG("BeginRenderPass clear color is non-finite");
@@ -118,6 +134,14 @@ static_assert(sizeof(kCommandOpSpecs) / sizeof(kCommandOpSpecs[0]) == static_cas
                 }
             }
             if (p.hasDepth != 0u) {
+                if (!IsValidLoadOp(p.depthAttachment.depthLoadOp) ||
+                    !IsValidStoreOp(p.depthAttachment.depthStoreOp) ||
+                    !IsValidLoadOp(p.depthAttachment.stencilLoadOp) ||
+                    !IsValidStoreOp(p.depthAttachment.stencilStoreOp)) {
+                    outCode = ErrorCode::UnsupportedPlatform;
+                    outMessage = NOVA_RHI_CMD_MSG("BeginRenderPass depth/stencil load/store op invalid");
+                    return false;
+                }
                 const float d = p.depthAttachment.depthClearValue;
                 if (!IsFiniteF32(d) || d < 0.0f || d > 1.0f) {
                     outCode = ErrorCode::InvalidArgument;
@@ -136,13 +160,22 @@ static_assert(sizeof(kCommandOpSpecs) / sizeof(kCommandOpSpecs[0]) == static_cas
             }
             return true;
         }
+        case CommandOp::SetIndexBuffer: {
+            CommandSetIndexBufferPayload p{};
+            if (!view.ReadPayload(p) || static_cast<u8>(p.format) > static_cast<u8>(IndexFormat::Uint32)) {
+                outCode = ErrorCode::UnsupportedPlatform;
+                outMessage = NOVA_RHI_CMD_MSG("SetIndexBuffer format is invalid");
+                return false;
+            }
+            return true;
+        }
         case CommandOp::SetViewport: {
             CommandSetViewportPayload p{};
             if (!view.ReadPayload(p) || !IsFiniteF32(p.viewport.x) || !IsFiniteF32(p.viewport.y) ||
                 !IsFiniteF32(p.viewport.width) || !IsFiniteF32(p.viewport.height) ||
-                !IsFiniteF32(p.viewport.minDepth) || !IsFiniteF32(p.viewport.maxDepth) || p.viewport.width <= 0.0f ||
-                p.viewport.height <= 0.0f || p.viewport.minDepth < 0.0f || p.viewport.maxDepth > 1.0f ||
-                p.viewport.minDepth > p.viewport.maxDepth) {
+                !IsFiniteF32(p.viewport.minDepth) || !IsFiniteF32(p.viewport.maxDepth) || p.viewport.x < 0.0f ||
+                p.viewport.y < 0.0f || p.viewport.width <= 0.0f || p.viewport.height <= 0.0f ||
+                p.viewport.minDepth < 0.0f || p.viewport.maxDepth > 1.0f || p.viewport.minDepth > p.viewport.maxDepth) {
                 outCode = ErrorCode::InvalidArgument;
                 outMessage = NOVA_RHI_CMD_MSG("SetViewport payload is invalid or non-finite");
                 return false;
@@ -151,9 +184,44 @@ static_assert(sizeof(kCommandOpSpecs) / sizeof(kCommandOpSpecs[0]) == static_cas
         }
         case CommandOp::SetScissor: {
             CommandSetScissorPayload p{};
-            if (!view.ReadPayload(p) || p.scissor.x < 0 || p.scissor.y < 0) {
+            if (!view.ReadPayload(p) || p.scissor.x < 0 || p.scissor.y < 0 || p.scissor.width == 0u ||
+                p.scissor.height == 0u) {
                 outCode = ErrorCode::InvalidArgument;
-                outMessage = NOVA_RHI_CMD_MSG("SetScissor origin is negative");
+                outMessage = NOVA_RHI_CMD_MSG("SetScissor rect is empty or negative");
+                return false;
+            }
+            return true;
+        }
+        case CommandOp::Draw: {
+            CommandDrawPayload p{};
+            if (!view.ReadPayload(p) || p.firstVertex > UINT32_MAX - p.vertexCount ||
+                p.firstInstance > UINT32_MAX - p.instanceCount) {
+                outCode = ErrorCode::SizeOverflow;
+                outMessage = NOVA_RHI_CMD_MSG("Draw vertex or instance range overflow");
+                return false;
+            }
+            return true;
+        }
+        case CommandOp::DrawIndexed: {
+            CommandDrawIndexedPayload p{};
+            if (!view.ReadPayload(p) || p.firstIndex > UINT32_MAX - p.indexCount ||
+                p.firstInstance > UINT32_MAX - p.instanceCount) {
+                outCode = ErrorCode::SizeOverflow;
+                outMessage = NOVA_RHI_CMD_MSG("DrawIndexed index or instance range overflow");
+                return false;
+            }
+            return true;
+        }
+        case CommandOp::CopyBufferToBuffer: {
+            CommandCopyBufferToBufferPayload p{};
+            if (!view.ReadPayload(p) || p.size == 0u) {
+                outCode = ErrorCode::InvalidArgument;
+                outMessage = NOVA_RHI_CMD_MSG("CopyBufferToBuffer size is zero");
+                return false;
+            }
+            if (p.sourceOffset > UINT64_MAX - p.size || p.destinationOffset > UINT64_MAX - p.size) {
+                outCode = ErrorCode::SizeOverflow;
+                outMessage = NOVA_RHI_CMD_MSG("CopyBufferToBuffer range overflow");
                 return false;
             }
             return true;
@@ -174,14 +242,19 @@ const CommandOpSpec* FindCommandOpSpec(u16 rawOp) noexcept {
 
 Result<void> CommandStream::Initialize(AllocatorContext allocator, size_t capacityBytes,
                                        u32 commandLimit) noexcept {
-    m_arena = LinearArena(allocator, capacityBytes, kCommandRecordAlignment);
-    m_commandCount = 0;
-    m_commandLimit = commandLimit;
-    m_failureCount = 0;
-    if (!m_arena.IsValid()) {
+    if (!allocator.IsValid() || capacityBytes < kCommandRecordAlignment || commandLimit == 0u) {
+        return Result<void>::Failure(MakeStreamError(
+                ErrorCode::InvalidArgument, NOVA_RHI_CMD_MSG("invalid command stream parameters"), 1));
+    }
+    LinearArena candidate(allocator, capacityBytes, kCommandRecordAlignment);
+    if (!candidate.IsValid()) {
         return Result<void>::Failure(
                 MakeStreamError(ErrorCode::OutOfMemory, NOVA_RHI_CMD_MSG("command arena allocation failed"), 1));
     }
+    m_arena = std::move(candidate);
+    m_commandCount = 0;
+    m_commandLimit = commandLimit;
+    m_failureCount = 0;
     return Result<void>::Success();
 }
 

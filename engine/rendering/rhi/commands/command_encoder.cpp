@@ -46,7 +46,9 @@ namespace {
 std::atomic<u64> g_commandBufferIdCounter{0};
 
 [[nodiscard]] bool IsFinite(float value) noexcept {
-    return value == value && value > -1.0e30f && value < 1.0e30f;
+    u32 bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7F800000u) != 0x7F800000u;
 }
 
 [[nodiscard]] bool IsLoadOpValid(LoadOp op) noexcept {
@@ -111,7 +113,7 @@ struct PendingAttachmentRecords {
 [[nodiscard]] size_t NextGrowthCapacity(size_t current, size_t needed, size_t minCapacity) noexcept {
     size_t next = current >= minCapacity ? current : minCapacity;
     while (next < needed) {
-        if (next > (static_cast<size_t>(-1) / 2u)) {
+        if (next > (static_cast<size_t>(UINT32_MAX) / 2u)) {
             return needed;
         }
         next *= 2u;
@@ -189,16 +191,10 @@ Result<void> CommandEncoder::Initialize(IDevice& device, AllocatorContext alloca
         return Fail(ErrorCode::InvalidArgument, "invalid command encoder descriptor or allocator", 0);
     }
     const bool reuse = m_initialized && SameAllocator(m_allocator, allocator);
-    m_device = &device;
-    m_allocator = allocator;
     if (reuse) {
-        m_usage.Clear();
-        m_barriers.Clear();
-        m_references.Clear();
         if ((m_usage.Capacity() < 128u && !m_usage.Reserve(128u)) ||
             (m_barriers.Capacity() < 64u && !m_barriers.Reserve(64u)) ||
             (m_references.Capacity() < 128u && !m_references.Reserve(128u))) {
-            m_initialized = false;
             return Fail(ErrorCode::OutOfMemory, "command encoder metadata allocation failed", 0);
         }
         if (m_stream.IsValid() && m_stream.CapacityBytes() >= desc.arenaCapacityBytes) {
@@ -207,24 +203,31 @@ Result<void> CommandEncoder::Initialize(IDevice& device, AllocatorContext alloca
         } else {
             const Result<void> streamResult = m_stream.Initialize(allocator, desc.arenaCapacityBytes, desc.commandLimit);
             if (streamResult.IsErr()) {
-                m_initialized = false;
                 return streamResult;
             }
         }
+        m_usage.Clear();
+        m_barriers.Clear();
+        m_references.Clear();
     } else {
-        m_usage = detail::PodVec<CommandUsageRecord>(allocator);
-        m_barriers = detail::PodVec<Barrier>(allocator);
-        m_references = detail::PodVec<CommandReference>(allocator);
-        if (!m_usage.Reserve(128u) || !m_barriers.Reserve(64u) || !m_references.Reserve(128u)) {
-            m_initialized = false;
+        detail::PodVec<CommandUsageRecord> usage(allocator);
+        detail::PodVec<Barrier> barriers(allocator);
+        detail::PodVec<CommandReference> references(allocator);
+        if (!usage.Reserve(128u) || !barriers.Reserve(64u) || !references.Reserve(128u)) {
             return Fail(ErrorCode::OutOfMemory, "command encoder metadata allocation failed", 0);
         }
-        const Result<void> streamResult = m_stream.Initialize(allocator, desc.arenaCapacityBytes, desc.commandLimit);
+        CommandStream stream;
+        const Result<void> streamResult = stream.Initialize(allocator, desc.arenaCapacityBytes, desc.commandLimit);
         if (streamResult.IsErr()) {
-            m_initialized = false;
             return streamResult;
         }
+        m_usage = std::move(usage);
+        m_barriers = std::move(barriers);
+        m_references = std::move(references);
+        m_stream = std::move(stream);
     }
+    m_device = &device;
+    m_allocator = allocator;
     m_initialized = true;
     m_finished = false;
     m_inPass = false;
@@ -342,6 +345,7 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
         return Fail(ErrorCode::InvalidArgument, "render pass requires at least one attachment", position);
     }
     CommandBeginRenderPassPayload payload;
+    memset(&payload, 0, sizeof(payload));
     payload.colorCount = static_cast<u32>(desc.colorAttachments.Size());
     payload.hasDepth = desc.depthStencil != nullptr ? 1u : 0u;
     PendingAttachmentRecords pending;
@@ -350,11 +354,12 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
     u32 sampleCount = 1;
     Format colorFormats[kMaxRenderPassColorAttachments]{};
     Format depthFormat = Format::Undefined;
-    u64 attachmentTextures[kMaxRenderPassColorAttachments + 1] = {};
-    u32 attachmentBaseMips[kMaxRenderPassColorAttachments + 1] = {};
-    u32 attachmentMipCounts[kMaxRenderPassColorAttachments + 1] = {};
-    u32 attachmentBaseLayers[kMaxRenderPassColorAttachments + 1] = {};
-    u32 attachmentLayerCounts[kMaxRenderPassColorAttachments + 1] = {};
+    constexpr u32 kMaxTrackedAttachments = kMaxRenderPassColorAttachments * 2u + 1u;
+    u64 attachmentTextures[kMaxTrackedAttachments] = {};
+    u32 attachmentBaseMips[kMaxTrackedAttachments] = {};
+    u32 attachmentMipCounts[kMaxTrackedAttachments] = {};
+    u32 attachmentBaseLayers[kMaxTrackedAttachments] = {};
+    u32 attachmentLayerCounts[kMaxTrackedAttachments] = {};
     u32 attachmentCount = 0;
     auto overlapsAttachment = [&](u64 texture, u32 baseMip, u32 mipCount, u32 baseLayer, u32 layerCount) {
         const u64 mipEnd = static_cast<u64>(baseMip) + static_cast<u64>(mipCount);
@@ -435,6 +440,41 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
             if (resolveTexture.IsErr()) {
                 return Fail(resolveTexture.Code(), "resolve target view is invalid", position);
             }
+            const Result<NormalizedTextureDesc> resolveTexDesc = m_device->GetTextureDesc(resolveTexture.Value());
+            const Result<NormalizedTextureViewDesc> resolveViewDesc =
+                    m_device->GetTextureViewDesc(attachment.resolveTarget);
+            if (resolveTexDesc.IsErr() || resolveViewDesc.IsErr()) {
+                return Fail(ErrorCode::InvalidHandle, "resolve target view or texture is invalid", position);
+            }
+            if (textureDesc.Value().sampleCount <= 1u || resolveTexDesc.Value().sampleCount != 1u) {
+                return Fail(ErrorCode::InvalidArgument,
+                            "resolve target requires multisampled color attachment and single-sampled target",
+                            position);
+            }
+            if (!HasUsage(resolveTexDesc.Value().usage, TextureUsage::ColorAttachment) ||
+                resolveTexDesc.Value().format != textureDesc.Value().format) {
+                return Fail(ErrorCode::InvalidArgument,
+                            "resolve target format or usage does not match color attachment", position);
+            }
+            Extent3D resolveMipExtent{};
+            if (ComputeMipExtent(resolveTexDesc.Value(), resolveViewDesc.Value().range.baseMipLevel, resolveMipExtent)
+                        .IsErr() ||
+                resolveMipExtent.width != targetExtent.width || resolveMipExtent.height != targetExtent.height) {
+                return Fail(ErrorCode::InvalidArgument, "resolve target extent does not match render pass", position);
+            }
+            if (overlapsAttachment(resolveTexture.Value().value, resolveViewDesc.Value().range.baseMipLevel,
+                                   resolveViewDesc.Value().range.mipLevelCount,
+                                   resolveViewDesc.Value().range.baseArrayLayer,
+                                   resolveViewDesc.Value().range.layerCount)) {
+                return Fail(ErrorCode::InvalidArgument,
+                            "resolve target subresource overlaps another render pass attachment", position);
+            }
+            attachmentTextures[attachmentCount] = resolveTexture.Value().value;
+            attachmentBaseMips[attachmentCount] = resolveViewDesc.Value().range.baseMipLevel;
+            attachmentMipCounts[attachmentCount] = resolveViewDesc.Value().range.mipLevelCount;
+            attachmentBaseLayers[attachmentCount] = resolveViewDesc.Value().range.baseArrayLayer;
+            attachmentLayerCounts[attachmentCount] = resolveViewDesc.Value().range.layerCount;
+            ++attachmentCount;
             pending.AddReference(ResourceKind::TextureView, attachment.resolveTarget.value);
             pending.AddUsage(ResourceKind::Texture, resolveTexture.Value().value, false, true);
         }
@@ -559,6 +599,7 @@ Result<void> CommandEncoder::EndRenderPass() noexcept {
         return Fail(ErrorCode::InvalidState, "EndRenderPass without active BeginRenderPass", position);
     }
     CommandEndRenderPassPayload payload;
+    memset(&payload, 0, sizeof(payload));
     payload.passIndex = m_activePassIndex;
     const Result<size_t> appendResult = m_stream.Append(CommandOp::EndRenderPass, &payload, sizeof(payload));
     if (appendResult.IsErr()) {
@@ -627,7 +668,11 @@ Result<void> CommandEncoder::SetBindGroup(u32 group, BindGroupHandle bindGroup,
     if (dynamicOffsets.Size() > kMaxDynamicOffsets) {
         return Fail(ErrorCode::OutOfCapacity, "dynamic offset count exceeds limit", position);
     }
+    if (!dynamicOffsets.IsEmpty() && dynamicOffsets.Data() == nullptr) {
+        return Fail(ErrorCode::InvalidArgument, "dynamic offset span has null data", position);
+    }
     CommandSetBindGroupPayload payload;
+    memset(&payload, 0, sizeof(payload));
     payload.group = group;
     payload.bindGroup = bindGroup;
     payload.dynamicOffsetCount = static_cast<u32>(dynamicOffsets.Size());
@@ -682,6 +727,7 @@ Result<void> CommandEncoder::SetVertexBuffer(u32 slot, BufferHandle buffer, u64 
         return Fail(ErrorCode::InvalidArgument, "vertex buffer bound size exceeds remaining buffer size", position);
     }
     CommandSetVertexBufferPayload payload;
+    memset(&payload, 0, sizeof(payload));
     payload.slot = slot;
     payload.buffer = buffer;
     payload.offset = offset;
@@ -725,6 +771,7 @@ Result<void> CommandEncoder::SetIndexBuffer(BufferHandle buffer, IndexFormat for
         return Fail(ErrorCode::InvalidAlignment, "index buffer offset is not aligned to index size", position);
     }
     CommandSetIndexBufferPayload payload;
+    memset(&payload, 0, sizeof(payload));
     payload.buffer = buffer;
     payload.offset = offset;
     payload.format = format;
@@ -759,8 +806,10 @@ Result<void> CommandEncoder::SetViewport(const ViewportRect& viewport) noexcept 
         return Fail(ErrorCode::InvalidArgument, "viewport size or depth range is invalid", position);
     }
     if (viewport.x < 0.0f || viewport.y < 0.0f ||
-        viewport.x + viewport.width > static_cast<float>(m_targetExtent.width) ||
-        viewport.y + viewport.height > static_cast<float>(m_targetExtent.height)) {
+        static_cast<double>(viewport.x) + static_cast<double>(viewport.width) >
+                static_cast<double>(m_targetExtent.width) ||
+        static_cast<double>(viewport.y) + static_cast<double>(viewport.height) >
+                static_cast<double>(m_targetExtent.height)) {
         return Fail(ErrorCode::InvalidArgument, "viewport exceeds render target bounds", position);
     }
     CommandSetViewportPayload payload;
@@ -876,6 +925,13 @@ Result<void> CommandEncoder::DrawCommon(bool indexed, u32 vertexOrIndexCount, u3
         return Fail(ErrorCode::UnsupportedPlatform, "baseVertex/firstInstance requires BaseVertexFirstInst feature",
                     position);
     }
+    if (firstVertexOrIndex > UINT32_MAX - vertexOrIndexCount) {
+        return Fail(ErrorCode::SizeOverflow,
+                    indexed ? "index range calculation overflow" : "vertex range calculation overflow", position);
+    }
+    if (firstInstance > UINT32_MAX - instanceCount) {
+        return Fail(ErrorCode::SizeOverflow, "instance range calculation overflow", position);
+    }
     u64 indexStart = 0;
     u64 indexBytes = 0;
     if (indexed) {
@@ -901,9 +957,11 @@ Result<void> CommandEncoder::DrawCommon(bool indexed, u32 vertexOrIndexCount, u3
         if (vertexCheck.IsErr()) {
             return vertexCheck;
         }
-    } else if (vertexOrIndexCount != 0 && instanceCount != 0) {
-        const Result<void> vertexCheck =
-                ValidateVertexInputForDraw(info, firstVertexOrIndex, firstInstance, vertexOrIndexCount, instanceCount);
+    } else {
+        const u32 effectiveVertexCount = (vertexOrIndexCount != 0 && instanceCount != 0) ? vertexOrIndexCount : 0u;
+        const u32 effectiveInstanceCount = (vertexOrIndexCount != 0 && instanceCount != 0) ? instanceCount : 0u;
+        const Result<void> vertexCheck = ValidateVertexInputForDraw(info, firstVertexOrIndex, firstInstance,
+                                                                    effectiveVertexCount, effectiveInstanceCount);
         if (vertexCheck.IsErr()) {
             return vertexCheck;
         }
@@ -986,9 +1044,12 @@ Result<void> CommandEncoder::CopyBufferToBuffer(BufferHandle source, u64 sourceO
         return Fail(ErrorCode::InvalidArgument, "copy size is zero", position);
     }
     const Result<NormalizedBufferDesc> sourceDesc = m_device->GetBufferDesc(source);
+    if (sourceDesc.IsErr()) {
+        return Fail(sourceDesc.Code(), "copy source buffer handle is stale or invalid", position);
+    }
     const Result<NormalizedBufferDesc> destinationDesc = m_device->GetBufferDesc(destination);
-    if (sourceDesc.IsErr() || destinationDesc.IsErr()) {
-        return Fail(ErrorCode::InvalidHandle, "copy buffer handle is stale or invalid", position);
+    if (destinationDesc.IsErr()) {
+        return Fail(destinationDesc.Code(), "copy destination buffer handle is stale or invalid", position);
     }
     if (!HasUsage(sourceDesc.Value().usage, BufferUsage::CopySrc) ||
         !HasUsage(destinationDesc.Value().usage, BufferUsage::CopyDst)) {
@@ -1003,7 +1064,11 @@ Result<void> CommandEncoder::CopyBufferToBuffer(BufferHandle source, u64 sourceO
     if (sourceEnd > sourceDesc.Value().size || destinationEnd > destinationDesc.Value().size) {
         return Fail(ErrorCode::InvalidArgument, "copy range exceeds buffer size", position);
     }
+    if (source == destination && sourceOffset < destinationEnd && destinationOffset < sourceEnd) {
+        return Fail(ErrorCode::InvalidArgument, "copy source and destination ranges overlap", position);
+    }
     CommandCopyBufferToBufferPayload payload;
+    memset(&payload, 0, sizeof(payload));
     payload.source = source;
     payload.destination = destination;
     payload.sourceOffset = sourceOffset;
@@ -1033,9 +1098,12 @@ Result<void> CommandEncoder::CopyBufferToTexture(const BufferTextureCopy& copy) 
         return Fail(ErrorCode::InvalidState, "copy cannot be recorded inside render pass", position);
     }
     const Result<NormalizedBufferDesc> bufferDesc = m_device->GetBufferDesc(copy.buffer);
+    if (bufferDesc.IsErr()) {
+        return Fail(bufferDesc.Code(), "copy source buffer handle is stale or invalid", position);
+    }
     const Result<NormalizedTextureDesc> textureDesc = m_device->GetTextureDesc(copy.texture);
-    if (bufferDesc.IsErr() || textureDesc.IsErr()) {
-        return Fail(ErrorCode::InvalidHandle, "copy buffer or texture handle is stale or invalid", position);
+    if (textureDesc.IsErr()) {
+        return Fail(textureDesc.Code(), "copy destination texture handle is stale or invalid", position);
     }
     if (!HasUsage(bufferDesc.Value().usage, BufferUsage::CopySrc)) {
         return Fail(ErrorCode::InvalidArgument, "copy source buffer lacks CopySrc usage", position);
@@ -1067,6 +1135,7 @@ Result<void> CommandEncoder::CopyBufferToTexture(const BufferTextureCopy& copy) 
         return Fail(ErrorCode::InvalidArgument, "copy buffer range exceeds buffer size", position);
     }
     CommandCopyBufferToTexturePayload payload;
+    memset(&payload, 0, sizeof(payload));
     payload.buffer = copy.buffer;
     payload.bufferOffset = copy.bufferOffset;
     payload.bytesPerRow = bytesPerRow;
@@ -1163,13 +1232,29 @@ Result<void> CommandEncoder::FinishInto(CommandBuffer& out) noexcept {
         out.m_usage = detail::TrivialSlab<CommandUsageRecord>(m_allocator);
         out.m_references = detail::TrivialSlab<CommandReference>(m_allocator);
     }
+    auto cleanupFailedOut = [&]() noexcept {
+        if (reuse) {
+            out.m_bytes.Clear();
+            out.m_barriers.Clear();
+            out.m_usage.Clear();
+            out.m_references.Clear();
+        } else {
+            out.m_bytes.Reset();
+            out.m_barriers.Reset();
+            out.m_usage.Reset();
+            out.m_references.Reset();
+            out.m_allocator = AllocatorContext{};
+        }
+    };
     const Span<const u8> bytes = m_stream.Bytes();
     if (!out.m_bytes.AssignCopy(bytes.Data(), bytes.Size())) {
+        cleanupFailedOut();
         return Fail(ErrorCode::OutOfMemory, "command buffer byte allocation failed", position);
     }
     if (!out.m_barriers.AssignCopy(m_barriers.Data(), m_barriers.Size()) ||
         !out.m_usage.AssignCopy(m_usage.Data(), m_usage.Size()) ||
         !out.m_references.AssignCopy(m_references.Data(), m_references.Size())) {
+        cleanupFailedOut();
         return Fail(ErrorCode::OutOfMemory, "command buffer metadata allocation failed", position);
     }
     out.m_commandCount = m_stream.CommandCount();
@@ -1215,6 +1300,11 @@ Result<CommandBuffer> CommandBuffer::CreateSyntheticForTest(
         return Result<CommandBuffer>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.CommandBuffer"),
                                                     StringView("invalid allocator for synthetic command buffer"), 0});
     }
+    if ((!rawBytes.IsEmpty() && rawBytes.Data() == nullptr) || (!barriers.IsEmpty() && barriers.Data() == nullptr) ||
+        (!usage.IsEmpty() && usage.Data() == nullptr) || (!references.IsEmpty() && references.Data() == nullptr)) {
+        return Result<CommandBuffer>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.CommandBuffer"),
+                                                    StringView("synthetic command buffer span has null data"), 0});
+    }
     CommandBuffer out;
     out.m_allocator = allocator;
     out.m_bytes = detail::TrivialSlab<u8, kCommandRecordAlignment>(allocator);
@@ -1245,6 +1335,16 @@ SegmentedSubmitResult SubmitCommandSegments(
 #endif
         ) noexcept {
     SegmentedSubmitResult result{};
+    if (segments.Size() > UINT32_MAX) {
+        result.error = MakeEncoderError(ErrorCode::OutOfCapacity, NOVA_RHI_ENC_MSG("RHI.SubmitSegments"),
+                                        NOVA_RHI_ENC_MSG("segment count exceeds 32-bit limit"), 0);
+        return result;
+    }
+    if (!segments.IsEmpty() && segments.Data() == nullptr) {
+        result.error = MakeEncoderError(ErrorCode::InvalidArgument, NOVA_RHI_ENC_MSG("RHI.SubmitSegments"),
+                                        NOVA_RHI_ENC_MSG("segments span has null data"), 0);
+        return result;
+    }
     if (outPublishedTokens.Size() < segments.Size()) {
         result.error = MakeEncoderError(ErrorCode::BufferTooSmall, NOVA_RHI_ENC_MSG("RHI.SubmitSegments"),
                                         NOVA_RHI_ENC_MSG("output token buffer smaller than segment count"), 0);

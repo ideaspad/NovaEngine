@@ -39,7 +39,9 @@ public:
     [[nodiscard]] u32 DeviceEpoch() const noexcept { return m_epoch; }
     [[nodiscard]] size_t CapacityBytes() const noexcept { return m_capacity; }
     [[nodiscard]] size_t UsedBytes() const noexcept { return m_usedBytes; }
-    [[nodiscard]] size_t FreeBytes() const noexcept { return m_capacity - m_usedBytes; }
+    [[nodiscard]] size_t FreeBytes() const noexcept {
+        return m_capacity >= m_usedBytes ? m_capacity - m_usedBytes : 0u;
+    }
     [[nodiscard]] size_t InFlightCount() const noexcept { return m_segments.Size(); }
     [[nodiscard]] size_t MaxSegments() const noexcept { return m_segments.Capacity(); }
     [[nodiscard]] size_t RemainingSegments() const noexcept {

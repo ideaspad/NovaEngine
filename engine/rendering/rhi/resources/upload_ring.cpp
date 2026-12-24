@@ -1,5 +1,7 @@
 #include "resources/upload_ring.hpp"
 
+#include <utility>
+
 #include "memory/capacity.hpp"
 
 namespace nova::rhi {
@@ -8,7 +10,6 @@ UploadRing::~UploadRing() { Release(); }
 
 Result<void> UploadRing::Initialize(AllocatorContext allocator, size_t capacityBytes, uint32_t deviceEpoch,
                                     size_t maxSegments) noexcept {
-    Release();
     if (!allocator.IsValid() || capacityBytes == 0 || maxSegments == 0 || deviceEpoch == 0 ||
         deviceEpoch > kHandleEpochMask) {
         return Result<void>::Failure(
@@ -19,13 +20,13 @@ Result<void> UploadRing::Initialize(AllocatorContext allocator, size_t capacityB
         return Result<void>::Failure(
                 NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.UploadRing", "ring allocation failed", 2));
     }
-    m_segments = Array<Segment>(allocator);
-    if (!m_segments.Reserve(maxSegments)) {
+    Array<Segment> segments(allocator);
+    if (!segments.Reserve(maxSegments)) {
         allocator.DeallocateRaw(buffer, capacityBytes, 64);
-        m_segments = Array<Segment>();
         return Result<void>::Failure(
                 NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.UploadRing", "segment table allocation failed", 3));
     }
+    Release();
     m_allocator = allocator;
     m_buffer = buffer;
     m_capacity = capacityBytes;
@@ -34,6 +35,7 @@ Result<void> UploadRing::Initialize(AllocatorContext allocator, size_t capacityB
     m_usedBytes = 0;
     m_wrapCount = 0;
     m_failureCount = 0;
+    m_segments = std::move(segments);
     return Result<void>::Success();
 }
 
@@ -47,12 +49,17 @@ void UploadRing::Release() noexcept {
     m_capacity = 0;
     m_cursor = 0;
     m_usedBytes = 0;
+    m_wrapCount = 0;
+    m_failureCount = 0;
     m_epoch = 0;
     m_segments.Reset();
     m_allocator = AllocatorContext{};
 }
 
 bool UploadRing::OverlapsActive(u64 offset, u64 sizeBytes) const noexcept {
+    if (sizeBytes > UINT64_MAX - offset) {
+        return true;
+    }
     const u64 end = offset + sizeBytes;
     for (size_t i = 0; i < m_segments.Size(); ++i) {
         const Segment* segment = m_segments.TryGet(i);
@@ -66,6 +73,7 @@ bool UploadRing::OverlapsActive(u64 offset, u64 sizeBytes) const noexcept {
 
 Result<void> UploadRing::Allocate(size_t sizeBytes, size_t alignment, SubmissionToken retireAfter,
                                   UploadAllocation& out) noexcept {
+    out = UploadAllocation{};
     if (m_buffer == nullptr) {
         ++m_failureCount;
         return Result<void>::Failure(
@@ -90,13 +98,16 @@ Result<void> UploadRing::Allocate(size_t sizeBytes, size_t alignment, Submission
                 NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.UploadRing", "upload ring capacity exceeded", 4));
     }
     const u64 mask = static_cast<u64>(alignment) - 1u;
-    const u64 alignedCursor = (static_cast<u64>(m_cursor) + mask) & ~mask;
     bool wrapped = false;
-    u64 candidateOffset = alignedCursor;
+    u64 candidateOffset = 0;
     bool candidateOk = false;
-    if (alignedCursor <= m_capacity && sizeBytes <= m_capacity - alignedCursor) {
-        if (!OverlapsActive(alignedCursor, sizeBytes)) {
-            candidateOk = true;
+    if (static_cast<u64>(m_cursor) <= UINT64_MAX - mask) {
+        const u64 alignedCursor = (static_cast<u64>(m_cursor) + mask) & ~mask;
+        if (alignedCursor <= m_capacity && sizeBytes <= m_capacity - alignedCursor) {
+            if (!OverlapsActive(alignedCursor, sizeBytes)) {
+                candidateOffset = alignedCursor;
+                candidateOk = true;
+            }
         }
     }
     if (!candidateOk) {
@@ -139,7 +150,15 @@ Result<void> UploadRing::Retire(u64 offset, SubmissionToken token) noexcept {
         return Result<void>::Failure(
                 NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.UploadRing", "ring not initialized", 1));
     }
-    if (token.value == 0 || token.epoch != m_epoch) {
+    if (token.value == 0) {
+        if (token.epoch != 0 && token.epoch != m_epoch) {
+            return Result<void>::Failure(
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "RHI.UploadRing", "invalid retire token", 2));
+        }
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.UploadRing", "retire token value is zero", 2));
+    }
+    if (token.epoch != m_epoch) {
         return Result<void>::Failure(
                 NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "RHI.UploadRing", "invalid retire token", 2));
     }
@@ -159,7 +178,7 @@ Result<void> UploadRing::Retire(u64 offset, SubmissionToken token) noexcept {
 }
 
 size_t UploadRing::CollectCompleted(SubmissionToken completed) noexcept {
-    if (m_buffer == nullptr || completed.value == 0) {
+    if (m_buffer == nullptr || completed.value == 0 || completed.epoch != m_epoch) {
         return 0;
     }
     size_t kept = 0;
