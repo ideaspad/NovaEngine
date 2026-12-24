@@ -1836,7 +1836,7 @@ Result<void> Runtime2DAppImpl::PrepareStagedRestartInStep(uint32_t levelId, Stri
     if (prep.IsErr()) {
         return prep;
     }
-    stepScriptMutated = stagedTransition.scriptMutated;
+    stepScriptMutated = stepScriptMutated || stagedTransition.scriptMutated;
     candidateMeta = stagedTransition.meta;
     stepWasRestart = true;
     return Result<void>::Success();
@@ -1924,6 +1924,9 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
             stepInputBegun = false;
         }
         CommitCandidateWorldTransitionNoFail(stagedTransition);
+        if (scriptWorldCtx) {
+            scriptWorldCtx->Bind(nullptr, nullptr, nullptr, ScriptCallPhase::FixedStep);
+        }
         ++committedStepCount;
         stepActive = false;
         stepWasRestart = false;
@@ -1932,6 +1935,7 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
         stepSceneSynced = false;
         stepCameraStepped = false;
         stepVfxPrepared = false;
+        stepBurstCount = 0u;
         stepLocaleChanged = false;
         candidateVisibilityValid = false;
         return;
@@ -1944,6 +1948,7 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
         }
         stepVfxPrepared = false;
     }
+    stepBurstCount = 0u;
 
     if (stepInputBegun) {
         [[maybe_unused]] const auto committed = input.CommitStep(stepInputTick);
@@ -1997,7 +2002,11 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
         vfxSystem.DiscardPreparedStep();
         stepVfxPrepared = false;
     }
+    stepBurstCount = 0u;
     RollbackStagedPresentationCommands();
+    if (livePresentation.bundle) {
+        livePresentation.bundle->batchEntities.Clear();
+    }
 
     if (stagedTransition.active || stagedTransition.pendingVfxGeneration != 0u || stagedTransition.scene) {
         AbortCandidateWorldTransition(stagedTransition, lastStepError);
@@ -2027,6 +2036,11 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
 
     if (scriptWorldCtx && scriptWorldCtx->PreparedUiTx().active) {
         CancelStagedUiTransaction(scriptWorldCtx->PreparedUiTx());
+    }
+    if (scriptWorldCtx) {
+        // Clear pending presentation receipt acks & staged buffers so a rolled-back
+        // step can never leak acks into a subsequent commit.
+        scriptWorldCtx->Bind(nullptr, nullptr, nullptr, ScriptCallPhase::FixedStep);
     }
 
     if (stepLocaleChanged && loc) {
@@ -2064,6 +2078,7 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
 
     meta = stepBackupMeta;
     candidateMeta = stepBackupMeta;
+    currentStepInput = SimulationInput{};
     lastScriptOut = ScriptTickOutput{};
     candidateScriptOut = ScriptTickOutput{};
 
@@ -2153,6 +2168,7 @@ Result<void> Runtime2DAppImpl::DispatchPausedScriptUi() noexcept {
     if (!result) {
         ClearStagedGameplayCameraOps(this);
         ctx.Unbind();
+        ctx.Bind(nullptr, nullptr, nullptr, ScriptCallPhase::FixedStep);
         return result;
     }
 
@@ -2161,6 +2177,7 @@ Result<void> Runtime2DAppImpl::DispatchPausedScriptUi() noexcept {
     const bool replaceWorld = ctx.HasRestartRequest() || ctx.HasLevelSwitchRequest();
     if (ctx.StagedUiOps().Size() > (replaceWorld ? 0u : 1u)) {
         ctx.Unbind();
+        ctx.Bind(nullptr, nullptr, nullptr, ScriptCallPhase::FixedStep);
         return MakeRuntimeError(ErrorCode::InvalidState, "paused UI requires a single atomic operation", 23u);
     }
     if (replaceWorld) {
@@ -2195,6 +2212,9 @@ Result<void> Runtime2DAppImpl::DispatchPausedScriptUi() noexcept {
         pendingPauseValue = ctx.RequestedPaused();
     }
     ctx.Unbind();
+    if (!result) {
+        ctx.Bind(nullptr, nullptr, nullptr, ScriptCallPhase::FixedStep);
+    }
     return result;
 }
 #endif
@@ -2259,12 +2279,12 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
             AbortStepInStage(bk.GetError(), StringView("Runtime2D.Scene"), StringView("rt.scene_backup_error"));
             return;
         }
+        stepSceneSynced = true;
         const Result<void> captured = sw->CapturePrevTransforms();
         if (captured.IsErr()) {
             AbortStepInStage(captured.GetError(), StringView("Runtime2D.Scene"), StringView("rt.prev_capture_error"));
             return;
         }
-        stepSceneSynced = true;
     }
 
     [[maybe_unused]] const bool retryingInput = input.StepPhase() == input::StepPhase::RollbackPendingRetry;

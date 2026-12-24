@@ -368,6 +368,7 @@ struct FullStackScriptHost final : IScriptHost2D {
         TriggerFeelCommit,
         TriggerFeelThenScriptFault,
         TriggerFeelThenPostSimUiFail,
+        Core25FullStackCrossModuleMutate,
     };
 
     Action nextAction = Action::Idle;
@@ -509,6 +510,29 @@ struct FullStackScriptHost final : IScriptHost2D {
                 badClose.kind = ScriptUiWindowCommandKind::Close;
                 badClose.windowId = StringView("nonexistent_feel_rollback_win");
                 return world.StageUiWindowCommand(badClose);
+            }
+            case Action::Core25FullStackCrossModuleMutate: {
+                // Mutate Scene + Script persistent field + UI toast + TimeScale + Hitstop + Haptics in ONE step.
+                const Result<int64_t> curScore = world.ReadFieldI64(BoundTypeGuid(), 201u, fieldScore);
+                const int64_t baseScore = curScore.IsOk() ? curScore.Value() : fieldScore;
+                Result<void> r = world.WriteFieldI64(BoundTypeGuid(), 201u, baseScore + 50);
+                if (r.IsErr()) return r;
+                ScriptSpawnEntityDesc tmp{};
+                tmp.uuid = ScriptEntityUuid{UINT64_C(0x8825), 1u};
+                tmp.local.x = 200.0f;
+                tmp.local.y = 140.0f;
+                tmp.width = 16.0f;
+                tmp.height = 16.0f;
+                r = world.QueueSpawnEntity(tmp);
+                if (r.IsErr()) return r;
+                r = world.StageUiBindText(StringView("__nova_ui"), StringView("toast.enqueue"),
+                                          StringView("Core25|CORE-25 TX Toast|2.0|high|core25_tx"));
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.50f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHitstop(0.125f);
+                if (r.IsErr()) return r;
+                return world.TriggerHapticsPulse(0u, 0.60f, 0.30f, 120u);
             }
         }
         return Result<void>::Success();
@@ -2131,6 +2155,19 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
     cfg.rmlOverrideUtf8 = StringView(kIntegrationHudRml);
     cfg.rcssOverrideUtf8 = StringView(kIntegrationHudRcss);
     cfg.configureHud = &ConfigureIntegrationHud;
+    struct Wave8VisFault {
+        std::atomic<bool> failNext{false};
+    } visFault{};
+
+    cfg.visibilityJobHookContext = &visFault;
+    cfg.visibilityJobHook = [](void* p, uint64_t, uint32_t) noexcept -> Result<void> {
+        auto* vf = static_cast<Wave8VisFault*>(p);
+        if (vf != nullptr && vf->failNext.exchange(false, std::memory_order_acq_rel)) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InternalError, StringView("Wave8VisFault"), StringView("CORE-25 PostUpdate fault")});
+        }
+        return Result<void>::Success();
+    };
     cfg.monotonicClockContext = &clockNs;
     cfg.monotonicClockNs = [](void* p) noexcept -> uint64_t {
         return static_cast<std::atomic<uint64_t>*>(p)->fetch_add(250000u, std::memory_order_relaxed);
@@ -2734,6 +2771,55 @@ bool RunWave8FullStackIntegration(HeapAllocator& heap) noexcept {
         const diag::SubsystemTelemetrySnapshot snapPostHitstop = collector.CaptureSnapshot();
         CHECK(!snapPostHitstop.frameTiming.hitstopActive);
         CHECK(snapPostHitstop.frameTiming.timeScaleMilli == 500u);
+    }
+
+    // Re-trigger live feel state right before Section 8 Restart() to verify clean Restart reset!
+    // Also exercise CORE-25 full-stack 2-worker Stage::PostUpdate rollback (Scene + Script + UI + Time + Haptics)
+    // followed by clean retry and next-valid-step with live C23/C24 telemetry verification!
+    {
+        OK(app.SetGameplayTimeScale(0.75));
+        OK(app.TriggerGameplayHitstop(0.0625));
+        const uint64_t hashBeforeTx = app.ComputeWorldStateHash();
+        const uint64_t stepsBeforeTx = app.CommittedStepCount();
+        const int64_t scoreBeforeTx = host.fieldScore;
+        const uint32_t sinkBeforeTx = feelSink.writeCount;
+        const uint32_t toastsBeforeTx = QueryRuntimeUiToastStats(app).activeVisibleCount;
+
+        host.nextAction = FullStackScriptHost::Action::Core25FullStackCrossModuleMutate;
+        visFault.failNext.store(true, std::memory_order_release);
+        const Result<void> txFailRes = app.StepFixedTicks(1u);
+        CHECK(txFailRes.IsErr() && txFailRes.Code() == ErrorCode::InternalError);
+        CHECK(!visFault.failNext.load(std::memory_order_acquire));
+        dev.CompleteAllSubmissions();
+        CHECK(app.CommittedStepCount() == stepsBeforeTx);
+        CHECK(app.ComputeWorldStateHash() == hashBeforeTx);
+        CHECK(host.fieldScore == scoreBeforeTx);
+        CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.0625) < 1e-4);
+        CHECK(feelSink.writeCount == sinkBeforeTx);
+        CHECK(app.ActiveGamepadRumbleCount() == 0u);
+        CHECK(QueryRuntimeUiToastStats(app).activeVisibleCount == toastsBeforeTx);
+
+        // Next idle step proves zero leaked ops after 2-worker PostUpdate rollback.
+        host.nextAction = FullStackScriptHost::Action::Idle;
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(app.CommittedStepCount() == stepsBeforeTx + 1u);
+        CHECK(host.fieldScore == scoreBeforeTx);
+        CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.0625) < 1e-4);
+        CHECK(feelSink.writeCount == sinkBeforeTx);
+
+        // Retry with fault cleared commits all 6 modules atomically once!
+        host.nextAction = FullStackScriptHost::Action::Core25FullStackCrossModuleMutate;
+        OK(app.StepFixedTicks(1u));
+        dev.CompleteAllSubmissions();
+        CHECK(app.CommittedStepCount() == stepsBeforeTx + 2u);
+        CHECK(host.fieldScore == scoreBeforeTx + 50);
+        CHECK(fabs(app.GameplayTimeScale() - 0.50) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.125) < 1e-4);
+        CHECK(app.ActiveGamepadRumbleCount() == 1u);
+        CHECK(feelSink.writeCount == sinkBeforeTx + 1u);
     }
 
     // Re-trigger live feel state right before Section 8 Restart() to verify clean Restart reset!

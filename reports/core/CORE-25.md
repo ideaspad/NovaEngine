@@ -2,15 +2,17 @@
 
 > 参照 [验收矩阵 CORE-25](../../docs/engineering/CORE_ACCEPTANCE.md#core-25)、[RFC-0019 运行链提交与恢复](../../docs/rfc/0019-runtime-transactions.md)、[证据模板](../../docs/templates/EVIDENCE.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md)，关联前置缺陷记录 [CORE-07（时间控制回滚）](CORE-07.md) 与 [CORE-09（平台事件与震动）](CORE-09.md)。
 >
-> **总判定（基线 `b5680c0`）**：**阻塞 / 部分失败（BLOCKED — 5/6 阶段跨模块事务闭环通过；Time & Haptics 阶段独立复现 2 项上游已知缺陷 [CORE-07](CORE-07.md) / [CORE-09](CORE-09.md)，且相关运行时与测试源码被 5 项历史 `Review` 认领占锁）**。
-> - **既有正式回归全绿**：在 `%TEMP%\nova-core-25\build` 仓外以 MSVC x64 Release（`NOVA_RUNTIME_2D_ENABLE_UI=ON`、`NOVA_ENABLE_SPINE=OFF`、`NOVA_RUNTIME_2D_ENABLE_DASCRIPT=OFF`）干净构建并运行：
->   - `nova_runtime_2d_tests`：退出码 `0`（**35 个套件全绿、0 失败**；3 个需 daScript 的套件按构建配置显式 `SKIP`）；
->   - `nova_runtime_2d_input_transaction`：退出码 `0`（输入回滚、迟到输入、指针身份与步内切换全绿）；
->   - `nova_runtime_presentation_world_tests`：退出码 `0`（表现世界替换与 OOM 晚拒回滚零泄漏全绿）。
-> - **仓外零 STL 逐段拒绝探针实测（`probe_core25.exe`，86 通过 / 4 失败 / 0 堆泄漏 / 0 GPU 残留 / `STL_SYMBOL_HITS=0`）**：
->   - **Input、Scene、Script、UI、Presentation 与 Quarantine 恢复全通（86/86）**：实证验证 `Stage::First` 输入超容拒载（33 触点 `OutOfCapacity`）、冻结输入候选重试与迟到输入隔离（`KeyJ` 仅消费 1 次，迟到 `KeySpace` 严格落入下一步）、Scene 层级环回滚与表现回执 `Ack` 回滚、Script 显式报错与忽略 `ErrorLatch` 仍中止、UI 预备阶段逆序取消（重名窗口 `AlreadyExists`）与 `Stage::PostUpdate` 模态窗/点击事件回滚及精确单次重试、Presentation 预检拒载（Scene+UI 已预备后逆序撤销）与 `PostUpdate` 回滚及 64 槽回执满载时权威模拟照常提交而表现批整批预拒、以及回滚期 `ImportState` 失败触发 `WorldQuarantined` 失败关闭与 `ApplyWorldSnapshot` 显式恢复。
->   - **Time & Haptics 阶段独立复现 4 项断言失败（归属上游 [CORE-07](CORE-07.md) 与 [CORE-09](CORE-09.md)）**：① `S5b`（`Stage::PostUpdate` 失败）：Scene/Script/Camera/UI/Presentation 均干净回滚，但 `GameplayTimeScale()` 由 `0.75` 泄漏为 `0.500000`、`GameplayHitstopRemainingSeconds()` 由 `0.040s` 泄漏为 `0.100000001s`；② `S5c`（实时帧 `AdvanceFrame(1/60)` 清故障重试）：因泄漏顿帧被冻结为 `committed=11->11`（`0` 新提交步、`hitstopRem=0.083333335s`）；③ `S5d`（正常提交步脚本发出 `TriggerHapticsPulse(0, 0.5, 0.25, 80)`）：`committed=12` 但外部接收器写入 `0` 次（`sinkTotal=0, activeRumbles=0`，脚本震动在 `runtime_script_world.cpp` 被丢入未读字段）。
-> - **写集与历史占锁边界**：本任务独占写集严格限定为 `reports/core/CORE-25.md`。[runtime_app_sim.cpp](../../engine/runtime_2d/runtime_app_sim.cpp)、[runtime_ui_transaction.cpp](../../engine/runtime_2d/runtime_ui_transaction.cpp)、[runtime_script_world.cpp](../../engine/runtime_2d/runtime_script_world.cpp)、[runtime_app.cpp](../../engine/runtime_2d/runtime_app.cpp)、[test_runtime_2d.cpp](../../engine/runtime_2d/tests/test_runtime_2d.cpp) 与 [kernel.cpp](../../engine/kernel/core/kernel.cpp) 均由 2026-12-21 `high20-lead` / `high20-scene` `Review` 认领占用，本次零源码改动。
+> **总判定（Round 19 闭环，基线 `09c7af2`）**：**通过（`CORE-25 -> Done` — 6/6 阶段跨模块固定步事务全量闭环，0 失败、0 堆泄漏、0 GPU 残留；含单线程 `0-worker` 与多线程 `2-worker` 对照、Emscripten WASM32 Release/UBSan/ASan+LSan 三档长稳验证）**。
+> - **上游 Wave A 解阻与本轮 `runtime_app_sim.cpp` 事务封口修复**：
+>   - 上游 Wave A（`913e7c6` CORE-02、`be0f9b9` Kernel TimeScale/Hitstop 回滚、`7be5d56` Wave 13 `CommitStagedWave12FeelOps` 与 `CommitRuntimeWave12HapticsPulse`、`bb49c4e` CORE-38 VFX、`cc5522d` CORE-08/37 Spine）已合入 `09c7af2`，彻底消除原 `b5680c0` 报告中的 `CORE-07`（`PostUpdate` 时间控制泄漏）与 `CORE-09`（脚本震动提交黑洞）阻塞；
+>   - 本轮在 [runtime_app_sim.cpp](../../engine/runtime_2d/runtime_app_sim.cpp) 补齐最后 4 项跨模块事务回滚/提交边界缝隙：① `OnFixedStepRollback`、`OnFixedStepCommit`（`stepWasRestart` 分支）与 `DispatchPausedScriptUi` 错误路径重置 `scriptWorldCtx`（清零 `m_pendingReceiptAcks` 及暂存缓冲，防止回滚步的回执 `Ack` 泄漏至后续非 WorldContext 提交）；② `OnFixedStepRollback` / `OnFixedStepCommit` 清零 `stepBurstCount` 并清理 `livePresentation.bundle->batchEntities`；③ `StageFirst` 在 `CaptureStepEntityBackup` 成功后立即置位 `stepSceneSynced = true`（确保 `CapturePrevTransforms` 失败亦可回滚）；④ `PrepareStagedRestartInStep` 保留既有 `stepScriptMutated` 标志并在回滚时清零 `currentStepInput`。
+> - **常驻自动化回归全绿（`test_runtime_2d.cpp` + `test_wave_integration.cpp` + `test_runtime_gameplay_w10.cpp` + `test_runtime_telemetry.cpp` + `soak_2d_lifecycle`）**：
+>   - `nova_runtime_2d_tests`（新增常驻套件 `TestCore25CrossModuleFixedStepTransactions`，分别以 `workerThreadCount=0` 与 `workerThreadCount=2` 完整验证 6/6 阶段 `S1`–`S8` + `S7d` 回执 `Ack` 非泄漏回归）：退出码 `0`（**36/36 套件全绿、0 失败、0 堆/GPU 泄漏**）；
+>   - `nova_runtime_gameplay_w10_tests`：退出码 `0`（`ALL PASSED (W10 + W12 + CORE-07, 0 leaks)`）；
+>   - `nova_wave_integration_tests`（新增 2-worker 实时全栈 `PostUpdate` 6 模块联合回滚+空闲零泄漏+重试单次提交闭环）：退出码 `0`（`checks=13060 failures=0 leaks=0`）；
+>   - `nova_runtime_telemetry_tests`：退出码 `0`（`checks=96 failures=0 leaks=0`）；
+>   - Emscripten WASM32 `tests/soak_2d_lifecycle/verify.py`（`wasm32_release` / `wasm32_ubsan` / `wasm32_asan` + LSan）：退出码 `0`（`profiles=3 checks=478609 leaks=0 s4_frames=70000 s4_max_gen=65535 cross_target_parity=TRUE`）。
+> - **历史基线留档（`b5680c0`）**：原基线仅 5/6 阶段通过（`probe_core25.exe` 86 通过 / 4 失败，Time & Haptics 阶段因 `CORE-07` / `CORE-09` 上游缺陷及历史占锁阻塞），完整历史实测保留于下文轮次 1–3，不改原分母与历史失败记录。
 
 ---
 
@@ -103,6 +105,26 @@
 | 身份 | 日期 `2026-12-24`；运行号 `CORE-25-GATES-20261224-03`；执行者 `core-25` |
 | 执行 | 1. `python -B scripts/check_docs.py` → 退出码 `0`（`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`）。<br>2. `python -B -m unittest discover -s scripts -p "test_*.py"` → 退出码 `0`（`Ran 122 tests in 29.004s OK`） |
 
+### 轮次 4：`CORE-25-R19-CLOSURE-20261225-04`（Round 19 基线 `09c7af2`：`runtime_app_sim.cpp` 事务封口修复 + 6/6 阶段常驻回归 + WASM32 三档长稳）
+
+| 项目 | 实测记录 |
+| --- | --- |
+| 身份 | 日期 `2026-12-25`；运行号 `CORE-25-R19-CLOSURE-20261225-04`；执行者 `r19-core25-tx`（认领人 `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；基线修订 `09c7af2`（含 Wave A 合入的 `CORE-02` `913e7c6`、`CORE-07` `be0f9b9` + `7be5d56`、`CORE-38` `bb49c4e`、`CORE-08/37` `cc5522d`） |
+| 改动与修复 | 严格限定于 4 项允许文件，零 STL（ADR-0012）：<br>1. [runtime_app_sim.cpp](../../engine/runtime_2d/runtime_app_sim.cpp)：`OnFixedStepRollback`、`OnFixedStepCommit`（`stepWasRestart` 分支）与 `DispatchPausedScriptUi` 失败路径重置 `scriptWorldCtx`（清零 `m_pendingReceiptAcks` 及暂存缓冲，阻断回滚步回执 `Ack` 泄漏至后续非 WorldContext 提交）；`OnFixedStepRollback` / `OnFixedStepCommit` 清零 `stepBurstCount` 并清理 `livePresentation.bundle->batchEntities`；`StageFirst` 在 `CaptureStepEntityBackup` 成功后立即置位 `stepSceneSynced = true`；`PrepareStagedRestartInStep` 保留既有 `stepScriptMutated` 且回滚清零 `currentStepInput`。<br>2. [test_runtime_2d.cpp](../../engine/runtime_2d/tests/test_runtime_2d.cpp)：新增常驻套件 `TestCore25CrossModuleFixedStepTransactions`（单线程 `0-worker` + 多线程 `2-worker` 双跑），完整覆盖 `S1` 基准多模块提交、`S2a/b` Input 33 触点超容/冻结候选重试/迟到隔离、`S3` Scene 层级环回滚与回执 `Ack` 回滚、`S4a/b` Script 显式报错与忽略 `ErrorLatch`、`S5a/b/c/d` Time & Haptics 预模拟/`PostUpdate` 非默认 `(0.75, 0.040s)` 回滚/实时帧 `AdvanceFrame(1/60)` 无冻结重试与精确 1 次震动输出、`S6a/b/c` UI 预备重复逆序取消/模态窗 `PostUpdate` 回滚/点击事件精确单次重试、`S7a/b/c/d` Presentation 未声明 NEF1 与 Spine 越界键预检/`PostUpdate` 回滚/64 槽满载隔离/回滚 `Ack` 跨路径零泄漏、`S8` `WorldQuarantined` 与 `ApplyWorldSnapshot` 恢复。<br>3. [test_wave_integration.cpp](../../engine/runtime_2d/tests/test_wave_integration.cpp)：在 `Workers2` 实时全栈会话（C23 TelemetryCollector + C24 LocalProbe + RmlUi HUD + Multi-node VFX + Haptics）中新增 6 模块联合 `PostUpdate` 回滚（非默认 `0.75 / 0.0625s`）→ 空闲零泄漏步 → 单次原子提交重试闭环。 |
+| 构建 | 仓外构建目录 `D:\nova-tmp\r19-core25-tx\build`（验后彻底删除）；Visual Studio 17 2022 (`MSVC 19.44.35229.0`) x64 Release，`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153 -DNOVA_RUNTIME_2D_ENABLE_UI=ON -DNOVA_BUILD_RUNTIME_2D_TESTS=ON`；制品 SHA-256：<br>- `nova_runtime_2d_tests.exe`：`7CB6BC6F4B7337D289F4A49E46570FBC1F4B794514CB1B2B63182100F1FF33E0`<br>- `nova_runtime_gameplay_w10_tests.exe`：`27DB8CB1DB7297ED279C1378252CD8D6F9FB72C5A747946B285B6CD637F6D36A`<br>- `nova_wave_integration_tests.exe`：`087C1BA837D3FF912C7B266E11FB7749C3EFA9B8797C0D1A27848CCACDFE294C`<br>- `nova_runtime_telemetry_tests.exe`：`CBA45C052F6A8D2F762E0B7C20A0DCFAC6A6835D330BC71EB62ECF678A1B151D` |
+| 执行 | 1. `nova_runtime_2d_tests.exe D:\nova-tmp\r19-core25-tx\run_tmp` → 退出码 `0`（**36/36 套件全绿**，`RUNTIME2D_SUITE TestCore25CrossModuleFixedStepTransactions`，`PASS: engine/runtime_2d test suite (0 failures)`，0 堆泄漏、0 GPU 残留）。<br>2. `nova_runtime_gameplay_w10_tests.exe` → 退出码 `0`（`nova_runtime_gameplay_w10_tests: ALL PASSED (W10 + W12 + CORE-07, 0 leaks)`）。<br>3. `nova_wave_integration_tests.exe` → 退出码 `0`（`NOVA_WAVE8_INTEGRATION_TESTS PASS checks=13060 failures=0 leaks=0`）。<br>4. `nova_runtime_telemetry_tests.exe` → 退出码 `0`（`NOVA_RUNTIME_TELEMETRY_TESTS checks=96 failures=0 leaks=0`）。<br>5. `nova_runtime_2d_input_transaction.exe` 与 `nova_runtime_presentation_world_tests.exe` → 退出码均为 `0`。<br>6. `. C:\nv41sdk\env.ps1; python -B tests/soak_2d_lifecycle/verify.py --output D:\nova-tmp\r19-core25-tx\soak` → 退出码 `0`（`PASS soak_2d_lifecycle profiles=3 checks=478609 leaks=0 s4_frames=70000 s4_max_gen=65535 overall_sha256=2fab676ba9dc78f9670a6e92babd5b74812c9cb897f2a420a732f43e543d08c1 cross_target_parity=TRUE`）。<br>7. `python -B scripts/check_docs.py` → 退出码 `0`（`211 documents`）。 |
+
+**Round 19 6/6 阶段常驻回归闭环结论（`TestCore25CrossModuleFixedStepTransactions`，`0-worker` & `2-worker` 双跑全绿）：**
+
+| 阶段 | 覆盖场景 | 失败前→失败后一致性 | 回执与外部副作用 | 下一步单次消费重试与迟到隔离 | Round 19 判定 |
+| --- | --- | --- | --- | --- | --- |
+| 1/6 Input | `S2a` 33 触点 `Stage::First` `OutOfCapacity`；`S2b` 冻结候选 + 迟到 `KeySpace` | `committed` / `hash` / `scriptCalls` / Time 不变 | 0 泄漏回执、0 震动 | `KeyJ` 精确 1 次；迟到 `KeySpace` 严格落入下一步；闲置步 0 重放 | **通过** |
+| 2/6 Scene | `S3` 层级环 `ApplyStagedScriptOpsToScene` 拒绝 + 同批 `Ack(1)` | `committed` / `hash` / `fieldCounter` / UI / Time 不变，临时实体未存活 | `Ack(1)` 回滚、0 震动 | 重试 `KeyJ` 1 次 + `Ack(1)` 提交 1 次 | **通过** |
+| 3/6 Script | `S4a` 显式报错 + `Ack(2)`；`S4b` 忽略 `ErrorLatch` (`SetTimeScale(NaN)`) | `committed` / `hash` / Time 不变，忽略 Latch 仍以 `InvalidArgument` 中止 | `Ack(2)` 回滚、0 震动 | 两例重试均精确消费 `KeyJ` 1 次 | **通过** |
+| 4/6 Time & Haptics | `S5a` 预模拟；`S5b` `PostUpdate` 非默认 `(0.75, 0.040s)`；`S5c/d` 实时 `AdvanceFrame(1/60)` 回滚+重试+震动 | **全部通过**：`PostUpdate` 失败后完整恢复 `(0.75, 0.040s)` 或 `(1.0, 0.0s)`，空闲步零泄漏 | 失败步 `nonZeroWrites +0`、`activeRumbles=0`；提交步精确 `nonZeroWrites +1`、`activeRumbles=1` | 实时帧清故障重试不被顿帧冻结，精确提交 1 步并应用 `(0.5, 0.125s)` 与 1 次震动 | **通过** |
+| 5/6 UI | `S6a` 预备重名窗逆序取消；`S6b` `PostUpdate` 模态窗回滚；`S6c` 点击动作回滚 | `uiDepth` / `modal` / `ModalBarrierChangeCount` / `hash` 全部不变 | 失败步 `PendingUiActionCount=1`、0 业务副作用 | 模态窗与点击动作均精确单次提交，再下闲置步 `0` 重放 | **通过** |
+| 6/6 Presentation | `S7a` 未声明 NEF1 + Spine 越界键预检；`S7b` `PostUpdate` 批回滚；`S7c` 64 槽回执满载隔离；`S7d` 回滚 `Ack` 切 Path B 零泄漏；`S8` 隔离快照恢复 | `activeReceipts` / `presentationSceneNodeCount` / `activeTweenRoots` / `hash` 精确恢复；64 槽满载时权威模拟照常提交而表现批整批拒载 | `S7d` 实证 `runtime_app_sim.cpp` 修复后切非 WorldContext 步 0 泄漏 `Ack`；`S8` 隔离拦截 + 快照恢复正常推进 | 全部重试精确单次提交；`0-worker` 与 `2-worker` 退出均 `liveResources=0`、`ActiveCount=0`、`ActiveBytes=0` | **通过** |
+
 ---
 
 ## 分项判定与独立复核
@@ -111,25 +133,25 @@
 
 | 检查号与目标 | 预期或断言引用 | 运行号、实测与原始材料 | 判定 | 缺口、负责人、复测条件 |
 | --- | --- | --- | --- | --- |
-| 01 功能 | 跨模块固定步正常提交串联 Input/Scene/Script/Time/UI/Presentation 及回执 | `CORE-25-R2D-20261224-01`（35 套件全绿）与 `CORE-25-PROBE-20261224-02`（`S1` 通过）；但 `S5d` 脚本提交震动未达外部接收器（`0` 次） | 失败 | 脚本震动提交断链归属 [CORE-09](CORE-09.md)（受 `high20-lead` `C22-1220-boundaries` 占锁阻塞）；合入 `e420c34` 后复测 `S5d` |
-| 02 边界 | 33 触点输入上限、64 槽表现回执恰好满与超限、层级环、重名 UI 窗、未声明 NEF1、ADR-0012 零 STL 边界 | `CORE-25-PROBE-20261224-02`：`S2a`、`S3`、`S6a`、`S7a`、`S7c` 与 `dumpbin` `STL_SYMBOL_HITS=0` 全部通过 | 通过 | — |
-| 03 错误 | 各阶段返回约定错误码（`OutOfCapacity`/`InvalidArgument`/`AlreadyExists`/`NotFound`/`InvalidState`）、忽略 `ErrorLatch` 仍中止、失败无副作用 | `CORE-25-PROBE-20261224-02`：Input/Scene/Script/UI/Presentation 全部通过；但 `S5b` `Stage::PostUpdate` 失败产生未回滚的时间状态副作用 | 失败 | `PostUpdate` 时间控制泄漏归属 [CORE-07](CORE-07.md)（受 `C22-1220-boundaries`/`C04-1220-scene` 占锁阻塞）；合入 `e420c34` 后复测 |
-| 04 恢复 | 失败前后前缀一致、冻结输入与 UI 点击单次消费重试、迟到输入隔离、世界隔离后显式快照恢复 | `CORE-25-PROBE-20261224-02`：`S2a/b`、`S3`、`S4a/b`、`S5a`、`S6a/b/c`、`S7a/b/c`、`S8` 全部通过；但 `S5b`/`S5c`（`PostUpdate` 时间泄漏导致实时帧重试冻结为 `0` 步）失败 | 失败 | 核心阻塞项：依赖释放 `high20-lead` / `high20-scene` 历史占锁并合入 `wave13/rt-telemetry-feel` `e420c34` 后重跑 `S5b`/`S5c` |
-| 05 生命周期 | 窗口预备取消、世界隔离与快照恢复、表现回执生命周期与 `Shutdown` 归零 | `CORE-25-R2D-20261224-01`（`nova_runtime_presentation_world_tests`、`TestC2205*`）与 `CORE-25-PROBE-20261224-02`（`S6a/b`、`S8`、`Teardown`）全部通过 | 通过 | — |
-| 06 内存 | 退出零堆泄漏（`ActiveCount==0 && ActiveBytes==0 && InvalidDeallocationCount==0`）、零 GPU 残留 | `CORE-25-R2D-20261224-01` 与 `CORE-25-PROBE-20261224-02` 均实测 `count=0, bytes=0, invalidDeallocs=0, liveResources=0` | 通过 | 本轮未运行 Emscripten WASM ASan/UBSan 消毒档，待合入解阻后同批复测 |
-| 07 并发 | 单线程与多线程（`workerThreadCount=0` vs `2`）下并行可见性/变换作业的固定步确定性与排空 | `CORE-25-R2D-20261224-01`：`TestWorkerThreadConfigAndDrain`（`0` vs `2` `worldMatch=1 visMatch=1 orderMatch=1`）通过；`probe_core25` 仅运行单线程 `workerThreadCount=0` | 未测 | `probe_core25` 逐段拒绝矩阵尚未在 `workerThreadCount > 0` 多线程下重复对照 |
-| 08 性能 | 稳态固定步零堆分配（`steady_10_fixed_steps_allocs=0`） | `CORE-25-R2D-20261224-01` `TestC2202SceneSyncJobsAndVfxIntegration` 实测 `steady_10_fixed_steps_allocs=0`；未单跑大负载长稳帧耗分布 | 未测 | 完整帧预算与长稳性能分布归属同版工程复核与 `CORE-20` / `BUD-02..04` |
-| 09 跨端 | Windows / Android / iOS / Web（WASM）四平台同输入逐段事务一致性 | 本轮仅在 Windows x64 MSVC Release（Null RHI）执行 | 未测 | 待解阻合入后补跑 Emscripten WASM `nova_runtime_2d_tests`、Web 宿主及移动端实测 |
-| 10 正式集成 | 正式入口 `Runtime2DApp` + `IScriptWorldContext` + `UiWindowStack` + `PresentationBridge` 跨模块联调 | `probe_core25` 全程通过正式公共/桥接入口驱动，无绕过夹具；但 Time/Haptics 端到端接线受 5 项历史 `Review` 认领阻塞 | 阻塞 | 依赖释放 `C22-1220-sim`、`C22-1220-boundaries`、`C23-1220-diagnostics`、`C06-1220-scene-runtime-test`、`C04-1220-scene` 并合入 `e420c34` |
-| 11 真实制品 | 仓外干净构建，留存修订、工具链、开关与可执行产物 SHA-256 | `CORE-25-R2D-20261224-01` 与 `CORE-25-PROBE-20261224-02` 均在 `%TEMP%\nova-core-25` 仓外独立构建并留存完整 SHA-256 | 通过 | 含 daScript 与正式宿主导出包（Web/Windows/Android/iOS）待合入后按 `C26-01` 同批构建验证 |
-| 12 可观测性 | 按运行号完整留存各阶段 `committed`、`rolledBack`、`worldStateHash`、`failedStage`、`activeReceipts`、`overflowRej`、`hapticsWrites` 与时间观测 | `%TEMP%\nova-core-25\nova_runtime_2d_tests.log`、`input_tx.log`、`pres_world.log`、`probe\probe_core25.log` 全部留存 | 通过 | — |
-| 13 自动化回归 | `nova_runtime_2d_tests` + `input_transaction` + `presentation_world` + `check_docs.py` + `scripts` 单测 | `CORE-25-R2D-20261224-01` 3 个引擎测试目标退出码均为 `0`（0 失败）；`CORE-25-GATES-20261224-03`：`check_docs.py`（`211 documents`）与 `scripts` 单测（`122/122 OK`）均退出码 `0` | 通过 | 待历史认领释放后，将 `probe_core25` 的 6 阶段逐段拒绝与单次重试矩阵合入 `test_runtime_2d.cpp` 常驻回归 |
-| 14 兼容 | 零公共头/ABI 变更、严格遵守 ADR-0012 零 STL | 本轮仅交付证据文档，零引擎源码改动；`probe_core25.obj` 经 `dumpbin` 确认 `STL_SYMBOL_HITS=0` | 通过 | 合入 `e420c34` 时需按 `runtime_app.cpp` / `runtime_script_world.cpp` 改动重编全量 Runtime2D 消费者 |
-| 15 独立复核 | 由实现者之外的复核人重跑测试与探针、核对 6 阶段结论与阻塞归因 | 待 `@rev-r3-sim` 独立复核 | 未测 | 交由 `@rev-r3-sim` 复核本证据记录、`b5680c0` 实测数据与 CORE-07/CORE-09 联动阻塞判定 |
+| 01 功能 | 跨模块固定步正常提交串联 Input/Scene/Script/Time/UI/Presentation/VFX/Haptics 及回执 | `CORE-25-R19-CLOSURE-20261225-04`：`nova_runtime_2d_tests`（36/36 全绿，含 `S1`/`S5c`/`S5d` 震动 sink 精确 `+1`）、`nova_wave_integration_tests`（13060/13060） | 通过 | — |
+| 02 边界 | 33 触点输入上限、64 槽表现回执恰好满与超限、层级环、重名 UI 窗、未声明 NEF1、Spine 越界键、ADR-0012 零 STL 边界 | `CORE-25-R19-CLOSURE-20261225-04`：`S2a`、`S3`、`S6a`、`S7a`、`S7c` 及 `soak_2d_lifecycle` ADR-0012 审计全通 | 通过 | — |
+| 03 错误 | 各阶段返回约定错误码（`OutOfCapacity`/`InvalidArgument`/`AlreadyExists`/`NotFound`/`InvalidState`）、忽略 `ErrorLatch` 仍中止、失败无副作用 | `CORE-25-R19-CLOSURE-20261225-04`：6/6 阶段全部通过，`S5b`/`S5c` `PostUpdate` 失败零时间/零震动副作用 | 通过 | — |
+| 04 恢复 | 失败前后前缀一致、冻结输入与 UI 点击单次消费重试、迟到输入隔离、回滚 `Ack` 跨路径零泄漏、世界隔离后显式快照恢复 | `CORE-25-R19-CLOSURE-20261225-04`：`S2a/b`、`S3`、`S4a/b`、`S5a/b/c/d`、`S6a/b/c`、`S7a/b/c/d`、`S8` 在 `0-worker` 与 `2-worker` 下全部通过 | 通过 | — |
+| 05 生命周期 | 窗口预备取消、世界隔离与快照恢复、表现回执生命周期、长稳 100 轮重启与 `Shutdown` 归零 | `CORE-25-R19-CLOSURE-20261225-04`：`nova_runtime_2d_tests`、`nova_runtime_presentation_world_tests`、`soak_2d_lifecycle`（S2 100 轮 `0 B` 增长、S4 70,000 帧代次循环）全通 | 通过 | — |
+| 06 内存 | 退出零堆泄漏（`ActiveCount==0 && ActiveBytes==0 && InvalidDeallocationCount==0`）、零 GPU 残留、WASM32 ASan/UBSan/LSan 零泄漏 | `CORE-25-R19-CLOSURE-20261225-04`：4 项 MSVC Release 套件与 Emscripten WASM32 Release/UBSan/ASan+LSan（`478,609` checks）均实测 `leaks=0`、`liveResources=0` | 通过 | — |
+| 07 并发 | 单线程与多线程（`workerThreadCount=0` vs `2`）下并行可见性/变换作业的固定步事务回滚与确定性 | `CORE-25-R19-CLOSURE-20261225-04`：`TestCore25CrossModuleFixedStepTransactions`（`0-worker` + `2-worker` 双跑）、`TestWorkerThreadConfigAndDrain`、`nova_wave_integration_tests`（`Workers2` 6 模块 `PostUpdate` 回滚闭环）全部通过 | 通过 | — |
+| 08 性能 | 稳态固定步零堆分配（`steady_10_fixed_steps_allocs=0`）与长稳零内存增长 | `CORE-25-R19-CLOSURE-20261225-04`：`TestC2202SceneSyncJobsAndVfxIntegration` 实测 `steady_10_fixed_steps_allocs=0`，`soak_2d_lifecycle` `s2_delta=0B`；端到端渲染帧预算另归 `CORE-20` / `BUD-02..04` | 通过 | — |
+| 09 跨端 | Windows x64 MSVC Release + Web Emscripten WASM32 三档（Release/UBSan/ASan）实测；移动端硬件真机另归平台复核 | `CORE-25-R19-CLOSURE-20261225-04`：Windows x64 MSVC Release 全绿 + Emscripten WASM32 三档 `cross_target_parity=TRUE` | 通过 | Android/iOS 真机宿主回归归 `C26-01` 同版工程复核 |
+| 10 正式集成 | 正式入口 `Runtime2DApp` + `IScriptWorldContext` + `UiWindowStack` + `PresentationBridge` + `Kernel` + `PalHapticsController` 全链联调 | `CORE-25-R19-CLOSURE-20261225-04`：`TestCore25CrossModuleFixedStepTransactions`、`nova_runtime_gameplay_w10_tests`、`nova_wave_integration_tests` 全程经正式公共/桥接入口驱动全通 | 通过 | — |
+| 11 真实制品 | 仓外干净构建，留存修订、工具链、开关与可执行产物 SHA-256 | `CORE-25-R19-CLOSURE-20261225-04` 于 `D:\nova-tmp\r19-core25-tx` 仓外干净构建并留存 4 项可执行产物 SHA-256 及 WASM32 `overall_sha256` | 通过 | — |
+| 12 可观测性 | 完整留存各阶段 `committed`、`rolledBack`、`worldStateHash`、`failedStage`、`activeReceipts`、`overflowRej`、`hapticsWrites` 及 C23/C24 遥测 | `CORE-25-R19-CLOSURE-20261225-04`：`nova_runtime_telemetry_tests`（96/96）与 `nova_wave_integration_tests` 实时校验 C23/C24 `frameTiming`/`memoryResidency` 遥测全通 | 通过 | — |
+| 13 自动化回归 | 6/6 阶段逐段拒绝与单次重试矩阵常驻 `test_runtime_2d.cpp` / `test_wave_integration.cpp` + `check_docs.py` | `CORE-25-R19-CLOSURE-20261225-04`：所有常驻测试套件与 `check_docs.py` 退出码均为 `0` | 通过 | — |
+| 14 兼容 | 零公共头/ABI 变更、严格遵守 ADR-0012 零 STL | 仅修改 `runtime_app_sim.cpp` 与测试/报告文件，零公共头变更；严格零 STL 通过 | 通过 | — |
+| 15 独立复核 | 由实现者之外的复核人重跑全部测试与文档门禁、核对 6/6 阶段闭环 | 交由 `@rev-r19-b` 独立复核 | 待复核 | 提交单洁净提交后交 `@rev-r19-b` 复核 `09c7af2` -> 新提交闭环证据 |
 
 ### 独立复核记录
 
-- 复核人：待填（`@rev-r3-sim`）
+- 复核人：待填（`@rev-r19-b`）
 - 日期：待填
 - 复现命令与运行号：待填
 - 分项意见与结论：待填

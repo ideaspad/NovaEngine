@@ -1,3 +1,4 @@
+#include <atomic>
 #include <inttypes.h>
 #include <math.h>
 #include <stddef.h>
@@ -14,6 +15,7 @@
 #include "runtime_app.hpp"
 #include "script_world_api.hpp"
 #include "arena_simulation.hpp"
+#include "presentation/assembly/runtime_presentation_bridge.hpp"
 #include "shader/shader_digest.hpp"
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
@@ -9248,6 +9250,1245 @@ void TestTd020PhysicalPassMergingAndBoundaries() {
     R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
 }
 
+// ============================================================================
+// Test 39 (CORE-25): Full 6/6-Stage Cross-Module Fixed-Step Transaction Closure
+// Proves Input / Scene / Script / Time & Haptics / UI / Presentation (+ Spine
+// preflight + 64-slot receipt overflow isolation + Quarantine snapshot recovery
+// + rolled-back receipt ack non-leak + multi-worker parity) with before-fail,
+// after-fail, exact-once retry, late-input isolation, and next-valid-step checks
+// with zero heap/GPU leaks.
+// ============================================================================
+namespace {
+
+struct Core25HapticsSink final : IRuntimeHapticsSink {
+    uint32_t writeCount = 0u;
+    uint32_t nonZeroWrites = 0u;
+    uint32_t zeroWrites = 0u;
+    uint32_t lastSlot = UINT32_MAX;
+    uint64_t lastGen = 0u;
+    RuntimeHapticsMotorState lastMotors{};
+
+    void ApplyMotorState(uint32_t slotIndex, uint64_t deviceGeneration,
+                         RuntimeHapticsMotorState motors) noexcept override {
+        ++writeCount;
+        if (motors.IsActive()) {
+            ++nonZeroWrites;
+        } else {
+            ++zeroWrites;
+        }
+        lastSlot = slotIndex;
+        lastGen = deviceGeneration;
+        lastMotors = motors;
+    }
+};
+
+struct Core25FaultHooks {
+    std::atomic<bool> failVisibilityNext{false};
+    bool failPostUpdateNext = false;
+    uint32_t postUpdateHits = 0u;
+};
+
+Result<void> Core25VisibilityHook(void* ctx, uint64_t, uint32_t) noexcept {
+    auto* hooks = static_cast<Core25FaultHooks*>(ctx);
+    if (hooks != nullptr && hooks->failVisibilityNext.exchange(false, std::memory_order_acq_rel)) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InternalError, StringView("Core25VisHook"), StringView("injected visibility failure")});
+    }
+    return Result<void>::Success();
+}
+
+Result<void> Core25PostUpdateHook(void* ctx, uint64_t) noexcept {
+    auto* hooks = static_cast<Core25FaultHooks*>(ctx);
+    if (hooks != nullptr) {
+        ++hooks->postUpdateHits;
+        if (hooks->failPostUpdateNext) {
+            hooks->failPostUpdateNext = false;
+            return Result<void>::Failure(
+                Error{ErrorCode::InternalError, StringView("Core25PostHook"), StringView("injected postUpdate failure")});
+        }
+    }
+    return Result<void>::Success();
+}
+
+void BuildCore25EmptyNpacV1(uint8_t outBytes[32]) noexcept {
+    memset(outBytes, 0, 32u);
+    outBytes[0] = 'N';
+    outBytes[1] = 'P';
+    outBytes[2] = 'A';
+    outBytes[3] = 'C';
+    outBytes[4] = 1u; // major = 1
+    outBytes[6] = 0u; // minor = 0
+}
+
+struct Core25ScriptHost final : public IScriptHost2D {
+    static constexpr uint64_t kTypeGuid = UINT64_C(0xC025C02500000001);
+    static constexpr uint64_t kFieldCounter = 1u;
+    static constexpr uint64_t kProjectTexGuid = UINT64_C(0x2500000000000001);
+    static constexpr ScriptEntityUuid kUuidBase{UINT64_C(0x2500), 1u};
+    static constexpr ScriptEntityUuid kUuidParentB{UINT64_C(0x2500), 2u};
+    static constexpr ScriptEntityUuid kUuidTmp{UINT64_C(0x2500), 99u};
+
+    enum class Mode : uint8_t {
+        Idle = 0,
+        BaselineCommit,
+        InputTrackOnly,
+        SceneCycleRollback,
+        SceneRetryCommit,
+        ScriptExplicitFail,
+        ScriptIgnoredNanLatch,
+        TimePreSimFail,
+        TimeAndAllModulesMutate,
+        UiPrepareDuplicateFail,
+        UiPushPrefixOk,
+        UiModalWithAllModules,
+        UiActionTrack,
+        PresPreflightBadNef1Fail,
+        PresPreflightBadSpineKeyFail,
+        PresGoodBatch,
+        PresFillTwoReceipts,
+        PresAckRange,
+        QuarantineRollbackFail,
+        AckReceiptThenFail,
+    };
+
+    Mode mode = Mode::Idle;
+    uint32_t version = 1u;
+    int64_t fieldCounter = 0;
+    uint32_t stepCalls = 0u;
+    uint32_t lastPrimaryCount = 0u;
+    uint32_t lastJumpCount = 0u;
+    uint32_t lastUiActionCount = 0u;
+    uint64_t ackRequestId = 0u;
+    uint32_t ackBatchCount = 0u;
+    uint64_t presUuidCounter = 100u;
+    bool failNextImport = false;
+    bool useWorldContext = true;
+
+    Result<void> LoadSource(StringView, StringView) noexcept override {
+        ++version;
+        return Result<void>::Success();
+    }
+    Result<void> TryReload(StringView, StringView) noexcept override {
+        ++version;
+        return Result<void>::Success();
+    }
+    Result<void> Step(const ScriptTickInput&, ScriptTickOutput& out) noexcept override {
+        out.scriptVersion = version;
+        return Result<void>::Success();
+    }
+    Result<void> ExportState(Span<ScriptFieldKV> outFields, uint32_t& outCount) const noexcept override {
+        if (outFields.Size() < 1u) {
+            return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("Core25"), StringView("small")});
+        }
+        outFields[0] = ScriptFieldKV{kFieldCounter, fieldCounter};
+        outCount = 1u;
+        return Result<void>::Success();
+    }
+    Result<void> ImportState(Span<const ScriptFieldKV> fields) noexcept override {
+        if (failNextImport) {
+            failNextImport = false;
+            return Result<void>::Failure(
+                Error{ErrorCode::InternalError, StringView("Core25"), StringView("injected ImportState rollback failure")});
+        }
+        for (size_t i = 0u; i < fields.Size(); ++i) {
+            if (fields[i].fieldId == kFieldCounter) {
+                fieldCounter = fields[i].value;
+            }
+        }
+        return Result<void>::Success();
+    }
+    Result<void> Reset() noexcept override {
+        fieldCounter = 0;
+        return Result<void>::Success();
+    }
+    uint32_t CurrentVersion() const noexcept override { return version; }
+    uint32_t BindingFailureCount() const noexcept override { return 0u; }
+    uint64_t BoundTypeGuid() const noexcept override { return kTypeGuid; }
+    bool SupportsWorldContext() const noexcept override { return useWorldContext; }
+
+    Result<void> ResetWorld(IScriptWorldContext& world) noexcept override {
+        fieldCounter = 0;
+        Result<void> r = world.WriteFieldI64(kTypeGuid, kFieldCounter, 0);
+        if (r.IsErr()) return r;
+        ScriptSpawnEntityDesc base{};
+        base.uuid = kUuidBase;
+        base.local.x = 120.0f;
+        base.local.y = 120.0f;
+        base.width = 24.0f;
+        base.height = 24.0f;
+        r = world.QueueSpawnEntity(base);
+        if (r.IsErr()) return r;
+        ScriptSpawnEntityDesc second{};
+        second.uuid = kUuidParentB;
+        second.local.x = 220.0f;
+        second.local.y = 120.0f;
+        second.width = 24.0f;
+        second.height = 24.0f;
+        return world.QueueSpawnEntity(second);
+    }
+
+    Result<void> StageThreePresOps(IScriptWorldContext& world, uint64_t lowId) noexcept {
+        ScriptPresentationCmd inst{};
+        inst.opcode = ScriptUnifiedOpCode::PresPrefabInstantiate;
+        inst.assetGuid = UINT64_C(0x2500000000000010);
+        inst.uuidHigh = UINT64_C(0x2501);
+        inst.uuidLow = lowId;
+        inst.f0 = 160.0f;
+        inst.f1 = 160.0f;
+        inst.f2 = 1.0f;
+        inst.f3 = 1.0f;
+        Result<uint32_t> ref = world.StagePresentationCommand(inst);
+        if (ref.IsErr()) return ref.GetError();
+
+        ScriptPresentationCmd spr{};
+        spr.opcode = ScriptUnifiedOpCode::PresSpriteBind;
+        spr.targetLocalRef = ref.Value();
+        spr.assetGuid = kProjectTexGuid;
+        spr.keyA = 1u;
+        spr.f2 = 1.0f;
+        spr.f3 = 1.0f;
+        Result<uint32_t> r2 = world.StagePresentationCommand(spr);
+        if (r2.IsErr()) return r2.GetError();
+
+        ScriptPresentationCmd tw{};
+        tw.opcode = ScriptUnifiedOpCode::PresTweenSequence;
+        tw.targetLocalRef = ref.Value();
+        tw.keyA = 1u;
+        tw.keyB = 1u;
+        tw.u32A = static_cast<uint32_t>(nova::presentation::contract::ClockDomain::VisualFrame);
+        tw.u32B = 0u;
+        tw.f0 = 0.0f;
+        tw.f1 = 100.0f;
+        tw.f2 = 0.25f;
+        Result<uint32_t> r3 = world.StagePresentationCommand(tw);
+        return r3.IsErr() ? r3.GetError() : Result<void>::Success();
+    }
+
+    Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+        ++stepCalls;
+        lastPrimaryCount = 0u;
+        lastJumpCount = 0u;
+        lastUiActionCount = world.UiActionEventCount();
+
+        if (Result<ScriptActionState> p = world.ReadAction(kActionPrimary); p.IsOk() && p.Value().justPressed) {
+            lastPrimaryCount = 1u;
+        }
+        if (Result<ScriptActionState> j = world.ReadAction(kActionJump); j.IsOk() && j.Value().justPressed) {
+            lastJumpCount = 1u;
+        }
+
+        const Result<int64_t> curRes = world.ReadFieldI64(kTypeGuid, kFieldCounter, 0);
+        const int64_t cur = curRes.IsOk() ? curRes.Value() : 0;
+        auto writeCounter = [&](int64_t v) noexcept -> Result<void> {
+            return world.WriteFieldI64(kTypeGuid, kFieldCounter, v);
+        };
+        auto spawnTmp = [&]() noexcept -> Result<void> {
+            ScriptSpawnEntityDesc tmp{};
+            tmp.uuid = kUuidTmp;
+            tmp.local.x = 300.0f;
+            tmp.local.y = 180.0f;
+            tmp.width = 16.0f;
+            tmp.height = 16.0f;
+            return world.QueueSpawnEntity(tmp);
+        };
+
+        switch (mode) {
+            case Mode::Idle:
+                return Result<void>::Success();
+
+            case Mode::BaselineCommit: {
+                Result<void> r = writeCounter(10);
+                if (r.IsErr()) return r;
+                if (lastPrimaryCount > 0u) {
+                    r = writeCounter(11);
+                    if (r.IsErr()) return r;
+                }
+                ScriptCameraRequest cam{};
+                cam.setPosition = true;
+                cam.x = 320.0f;
+                cam.y = 192.0f;
+                r = world.StageCameraRequest(cam);
+                if (r.IsErr()) return r;
+                ScriptVfxEventRequest vfx{};
+                vfx.x = 120.0f;
+                vfx.y = 120.0f;
+                vfx.burstCount = 2u;
+                vfx.scale = 1.0f;
+                vfx.tintRgba = 0xFFFFFFFFu;
+                r = world.StageVfxEvent(vfx);
+                if (r.IsErr()) return r;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+                ScriptUiWindowCommand pushBase{};
+                pushBase.kind = ScriptUiWindowCommandKind::Push;
+                pushBase.windowId = StringView("win_core25_base");
+                pushBase.rmlAssetOrContent = StringView("ui/core25_base.rml");
+                pushBase.isInlineRml = false;
+                r = world.StageUiWindowCommand(pushBase);
+                if (r.IsErr()) return r;
+#endif
+                r = StageThreePresOps(world, ++presUuidCounter);
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.75f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHitstop(0.040f);
+                if (r.IsErr()) return r;
+                return world.TriggerHapticsPulse(0u, 0.40f, 0.20f, 60u);
+            }
+
+            case Mode::InputTrackOnly: {
+                int64_t next = cur;
+                if (lastPrimaryCount > 0u) next += 1;
+                if (lastJumpCount > 0u) next += 10;
+                return writeCounter(next);
+            }
+
+            case Mode::SceneCycleRollback: {
+                Result<void> r = writeCounter(cur + 77);
+                if (r.IsErr()) return r;
+                r = spawnTmp();
+                if (r.IsErr()) return r;
+                if (ackRequestId != 0u) {
+                    r = world.AcknowledgePresentationReceipt(ackRequestId);
+                    if (r.IsErr()) return r;
+                }
+                r = StageThreePresOps(world, ++presUuidCounter);
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.50f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHitstop(0.100f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHapticsPulse(0u, 0.50f, 0.25f, 80u);
+                if (r.IsErr()) return r;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+                ScriptUiWindowCommand pushCand{};
+                pushCand.kind = ScriptUiWindowCommandKind::Push;
+                pushCand.windowId = StringView("win_core25_scene_tmp");
+                pushCand.rmlAssetOrContent = StringView("ui/core25_cand.rml");
+                pushCand.isInlineRml = false;
+                r = world.StageUiWindowCommand(pushCand);
+                if (r.IsErr()) return r;
+#endif
+                // Inject hierarchy cycle A -> B -> A so ApplyStagedScriptOpsToScene rejects cleanly.
+                r = world.QueueSetParentByUuid(kUuidBase, kUuidParentB);
+                if (r.IsErr()) return r;
+                return world.QueueSetParentByUuid(kUuidParentB, kUuidBase);
+            }
+
+            case Mode::SceneRetryCommit: {
+                Result<void> r = writeCounter(cur + (lastPrimaryCount > 0u ? 1 : 0));
+                if (r.IsErr()) return r;
+                if (ackRequestId != 0u) {
+                    r = world.AcknowledgePresentationReceipt(ackRequestId);
+                    if (r.IsErr()) return r;
+                }
+                return Result<void>::Success();
+            }
+
+            case Mode::ScriptExplicitFail: {
+                Result<void> r = writeCounter(cur + 55);
+                if (r.IsErr()) return r;
+                r = spawnTmp();
+                if (r.IsErr()) return r;
+                if (ackRequestId != 0u) {
+                    r = world.AcknowledgePresentationReceipt(ackRequestId);
+                    if (r.IsErr()) return r;
+                }
+                r = world.SetTimeScale(0.50f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHitstop(0.100f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHapticsPulse(0u, 0.50f, 0.25f, 80u);
+                if (r.IsErr()) return r;
+                return Result<void>::Failure(
+                    Error{ErrorCode::InvalidState, StringView("Core25Script"), StringView("explicit script abort")});
+            }
+
+            case Mode::ScriptIgnoredNanLatch: {
+                Result<void> r = writeCounter(cur + 66);
+                if (r.IsErr()) return r;
+                // Intentionally ignore NaN error to verify runtime enforces ErrorLatch!
+                const float nanVal = nanf("");
+                (void)world.SetTimeScale(nanVal);
+                return Result<void>::Success();
+            }
+
+            case Mode::TimePreSimFail: {
+                Result<void> r = writeCounter(cur + 33);
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.50f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHitstop(0.100f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHapticsPulse(0u, 0.50f, 0.25f, 80u);
+                if (r.IsErr()) return r;
+                return Result<void>::Failure(
+                    Error{ErrorCode::InvalidState, StringView("Core25Time"), StringView("pre-sim time fail")});
+            }
+
+            case Mode::TimeAndAllModulesMutate: {
+                Result<void> r = writeCounter(cur + 1 + (lastPrimaryCount > 0u ? 1 : 0));
+                if (r.IsErr()) return r;
+                ScriptTransform2D tr{};
+                tr.x = 144.0f;
+                tr.y = 144.0f;
+                r = world.QueueSetLocalTransformByUuid(kUuidBase, tr);
+                if (r.IsErr()) return r;
+                ScriptCameraRequest cam{};
+                cam.setPosition = true;
+                cam.x = 400.0f;
+                cam.y = 240.0f;
+                r = world.StageCameraRequest(cam);
+                if (r.IsErr()) return r;
+                ScriptVfxEventRequest vfx{};
+                vfx.x = 144.0f;
+                vfx.y = 144.0f;
+                vfx.burstCount = 3u;
+                vfx.scale = 1.0f;
+                vfx.tintRgba = 0xFFFFFFFFu;
+                r = world.StageVfxEvent(vfx);
+                if (r.IsErr()) return r;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+                ScriptUiWindowCommand pushCand{};
+                pushCand.kind = ScriptUiWindowCommandKind::Push;
+                pushCand.windowId = StringView("win_core25_post_tmp");
+                pushCand.rmlAssetOrContent = StringView("ui/core25_cand.rml");
+                pushCand.isInlineRml = false;
+                r = world.StageUiWindowCommand(pushCand);
+                if (r.IsErr()) return r;
+#endif
+                r = StageThreePresOps(world, ++presUuidCounter);
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.50f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHitstop(0.125f);
+                if (r.IsErr()) return r;
+                return world.TriggerHapticsPulse(0u, 0.50f, 0.25f, 80u);
+            }
+
+            case Mode::UiPrepareDuplicateFail: {
+                Result<void> r = writeCounter(cur + 88);
+                if (r.IsErr()) return r;
+                r = spawnTmp();
+                if (r.IsErr()) return r;
+                r = world.SetTimeScale(0.50f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHapticsPulse(0u, 0.50f, 0.25f, 80u);
+                if (r.IsErr()) return r;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+                ScriptUiWindowCommand push1{};
+                push1.kind = ScriptUiWindowCommandKind::Push;
+                push1.windowId = StringView("win_core25_prefix");
+                push1.rmlAssetOrContent = StringView("ui/core25_cand.rml");
+                push1.isInlineRml = false;
+                r = world.StageUiWindowCommand(push1);
+                if (r.IsErr()) return r;
+                ScriptUiWindowCommand pushDup{};
+                pushDup.kind = ScriptUiWindowCommandKind::Push;
+                pushDup.windowId = StringView("win_core25_prefix");
+                pushDup.rmlAssetOrContent = StringView("ui/core25_cand.rml");
+                pushDup.isInlineRml = false;
+                return world.StageUiWindowCommand(pushDup);
+#else
+                return Result<void>::Failure(
+                    Error{ErrorCode::AlreadyExists, StringView("Core25Ui"), StringView("ui disabled")});
+#endif
+            }
+
+            case Mode::UiPushPrefixOk: {
+                Result<void> r = writeCounter(cur + (lastPrimaryCount > 0u ? 1 : 0));
+                if (r.IsErr()) return r;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+                ScriptUiWindowCommand push1{};
+                push1.kind = ScriptUiWindowCommandKind::Push;
+                push1.windowId = StringView("win_core25_prefix");
+                push1.rmlAssetOrContent = StringView("ui/core25_cand.rml");
+                push1.isInlineRml = false;
+                return world.StageUiWindowCommand(push1);
+#else
+                return Result<void>::Success();
+#endif
+            }
+
+            case Mode::UiModalWithAllModules: {
+                Result<void> r = writeCounter(cur + (lastPrimaryCount > 0u ? 1 : 0));
+                if (r.IsErr()) return r;
+                r = StageThreePresOps(world, ++presUuidCounter);
+                if (r.IsErr()) return r;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+                ScriptUiWindowCommand pushModal{};
+                pushModal.kind = ScriptUiWindowCommandKind::Push;
+                pushModal.windowId = StringView("win_core25_modal");
+                pushModal.rmlAssetOrContent = StringView("ui/core25_modal.rml");
+                pushModal.isInlineRml = false;
+                pushModal.layerMode = UiLayerMode::Modal;
+                return world.StageUiWindowCommand(pushModal);
+#else
+                return Result<void>::Success();
+#endif
+            }
+
+            case Mode::UiActionTrack: {
+                return writeCounter(cur + static_cast<int64_t>(lastUiActionCount));
+            }
+
+            case Mode::PresPreflightBadNef1Fail: {
+                Result<void> r = writeCounter(cur + 44);
+                if (r.IsErr()) return r;
+                r = spawnTmp();
+                if (r.IsErr()) return r;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+                ScriptUiWindowCommand pushCand{};
+                pushCand.kind = ScriptUiWindowCommandKind::Push;
+                pushCand.windowId = StringView("win_core25_pres_pf");
+                pushCand.rmlAssetOrContent = StringView("ui/core25_cand.rml");
+                pushCand.isInlineRml = false;
+                r = world.StageUiWindowCommand(pushCand);
+                if (r.IsErr()) return r;
+#endif
+                r = world.SetTimeScale(0.50f);
+                if (r.IsErr()) return r;
+                r = world.TriggerHapticsPulse(0u, 0.50f, 0.25f, 80u);
+                if (r.IsErr()) return r;
+                r = StageThreePresOps(world, ++presUuidCounter);
+                if (r.IsErr()) return r;
+                // StageVfxEvent with undeclared NEF1 assetGuid MUST reject at PreflightStagedPresentationCommands!
+                ScriptVfxEventRequest badEv{};
+                badEv.effectAssetId = UINT64_C(0xDEAD0025);
+                badEv.x = 64.0f;
+                badEv.y = 64.0f;
+                badEv.burstCount = 2u;
+                badEv.scale = 1.0f;
+                badEv.tintRgba = 0xFFFFFFFFu;
+                return world.StageVfxEvent(badEv);
+            }
+
+            case Mode::PresPreflightBadSpineKeyFail: {
+                Result<void> r = writeCounter(cur + 45);
+                if (r.IsErr()) return r;
+                r = StageThreePresOps(world, ++presUuidCounter);
+                if (r.IsErr()) return r;
+                // Out-of-range 64-bit Spine skin key MUST reject at PreflightStagedPresentationCommands!
+                ScriptPresentationCmd badSpine{};
+                badSpine.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+                badSpine.uuidHigh = UINT64_C(0x2501);
+                badSpine.uuidLow = presUuidCounter;
+                badSpine.keyB = UINT64_C(0x100000001);
+                Result<uint32_t> sr = world.StagePresentationCommand(badSpine);
+                return sr.IsErr() ? sr.GetError() : Result<void>::Success();
+            }
+
+            case Mode::PresGoodBatch: {
+                Result<void> r = writeCounter(cur + (lastPrimaryCount > 0u ? 1 : 0));
+                if (r.IsErr()) return r;
+                return StageThreePresOps(world, ++presUuidCounter);
+            }
+
+            case Mode::PresFillTwoReceipts: {
+                Result<void> r = writeCounter(cur + 1);
+                if (r.IsErr()) return r;
+                ScriptPresentationCmd inst{};
+                inst.opcode = ScriptUnifiedOpCode::PresPrefabInstantiate;
+                inst.assetGuid = UINT64_C(0x2500000000000010);
+                inst.uuidHigh = UINT64_C(0x2502);
+                inst.uuidLow = ++presUuidCounter;
+                inst.f0 = 80.0f;
+                inst.f1 = 80.0f;
+                inst.f2 = 1.0f;
+                inst.f3 = 1.0f;
+                Result<uint32_t> ref = world.StagePresentationCommand(inst);
+                if (ref.IsErr()) return ref.GetError();
+                ScriptPresentationCmd spr{};
+                spr.opcode = ScriptUnifiedOpCode::PresSpriteBind;
+                spr.targetLocalRef = ref.Value();
+                spr.assetGuid = kProjectTexGuid;
+                spr.keyA = 1u;
+                spr.f2 = 1.0f;
+                spr.f3 = 1.0f;
+                Result<uint32_t> r2 = world.StagePresentationCommand(spr);
+                return r2.IsErr() ? r2.GetError() : Result<void>::Success();
+            }
+
+            case Mode::PresAckRange: {
+                const uint32_t active = world.ActivePresentationReceiptCount();
+                uint32_t acked = 0u;
+                for (uint32_t i = 0u; i < active && acked < ackBatchCount; ++i) {
+                    IScriptWorldContext::PresentationReceiptSummary sum{};
+                    if (world.ReadActivePresentationReceiptAt(0u, sum)) {
+                        Result<void> ar = world.AcknowledgePresentationReceipt(sum.requestId);
+                        if (ar.IsErr()) return ar;
+                        ++acked;
+                    }
+                }
+                return Result<void>::Success();
+            }
+
+            case Mode::QuarantineRollbackFail: {
+                Result<void> r = writeCounter(cur + 999);
+                if (r.IsErr()) return r;
+                failNextImport = true;
+                return Result<void>::Failure(
+                    Error{ErrorCode::InternalError, StringView("Core25Quarantine"), StringView("trigger rollback")});
+            }
+
+            case Mode::AckReceiptThenFail: {
+                const uint32_t active = world.ActivePresentationReceiptCount();
+                if (active > 0u) {
+                    IScriptWorldContext::PresentationReceiptSummary sum{};
+                    if (world.ReadActivePresentationReceiptAt(0u, sum)) {
+                        Result<void> ar = world.AcknowledgePresentationReceipt(sum.requestId);
+                        if (ar.IsErr()) return ar;
+                    }
+                }
+                return Result<void>::Failure(
+                    Error{ErrorCode::InternalError, StringView("Core25AckRollback"), StringView("fail after ack")});
+            }
+        }
+        return Result<void>::Success();
+    }
+};
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+Result<void> Core25ConfigureHud(ui::UiWindowStack& stack) noexcept {
+    Result<void> r = stack.EnsureDataModel(StringView("hud"));
+    if (r.IsOk()) {
+        r = stack.BindModelAction(StringView("hud"), StringView("ui_action"), kUiActionPrimary);
+    }
+    return r;
+}
+#endif
+
+void RunCore25CrossModuleSuite(uint32_t workerThreads) noexcept {
+    namespace rpres = nova::runtime2d::presentation;
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    {
+        Result<Unique<NullDevice>> devRes = MakeNullDevice(alloc);
+        R2D_CHECK(devRes.IsOk());
+        Unique<NullDevice> dev = std::move(devRes.Value());
+
+        Core25ScriptHost host{};
+        Core25FaultHooks hooks{};
+        Core25HapticsSink hapticsSink{};
+
+        const input::ActionDef customActions[2]{
+            {kActionPrimary, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 0u},
+            {kActionJump, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 0u},
+        };
+        const input::InputBinding customBindings[2]{
+            {1u, kActionPrimary, input::DeviceKind::Keyboard, KeyJ, 0u, 0u, 0u, input::kNoSlot, {}},
+            {2u, kActionJump, input::DeviceKind::Keyboard, KeySpace, 0u, 0u, 0u, input::kNoSlot, {}},
+        };
+
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = alloc;
+        cfg.device = dev.Get();
+        cfg.scriptHost = &host;
+        cfg.gameId = StringView("core25_tx_suite");
+        cfg.buildId = StringView("core25-tx-r19");
+        cfg.sessionId = UINT64_C(0xC025000000000001) + static_cast<uint64_t>(workerThreads);
+        cfg.requireExplicitSessionIdentity = true;
+        cfg.initialSceneName = StringView("stage_core25");
+        cfg.initialLocale = StringView("en-US");
+        cfg.width = 640u;
+        cfg.height = 384u;
+        cfg.enableUi = kTestUiBuilt;
+        cfg.enableCompatibilityEmitter = true;
+        cfg.headless = false;
+        cfg.workerThreadCount = workerThreads;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitRequired;
+        cfg.customActions = Span<const input::ActionDef>(customActions, 2u);
+        cfg.customBindings = Span<const input::InputBinding>(customBindings, 2u);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        cfg.configureHud = &Core25ConfigureHud;
+#endif
+        cfg.visibilityJobHookContext = &hooks;
+        cfg.visibilityJobHook = &Core25VisibilityHook;
+        cfg.postUpdatePluginContext = &hooks;
+        cfg.postUpdatePluginHook = &Core25PostUpdateHook;
+
+        R2D_CHECK(app.Initialize(cfg).IsOk());
+        app.AttachHapticsSink(&hapticsSink);
+        Result<uint64_t> padGen = app.SyncGamepadConnection(0u, true, UINT64_C(0xC0250001), true);
+        R2D_CHECK(padGen.IsOk());
+
+        // Register project UI RML files, 8x8 RGBA8 project texture, and explicit empty NPAC v1 catalog.
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        R2D_CHECK(app.RegisterProjectUiFile(
+            StringView("ui/core25_base.rml"),
+            StringView("<rml><head><style>body{width:640px;height:384px;}"
+                       "#btn_core25{position:absolute;left:40px;top:20px;width:120px;height:40px;display:block;}"
+                       "</style></head><body data-model=\"hud\">"
+                       "<button id=\"btn_core25\" data-event-click=\"ui_action(1)\">Go</button></body></rml>")).IsOk());
+        R2D_CHECK(app.RegisterProjectUiFile(
+            StringView("ui/core25_cand.rml"),
+            StringView("<rml><body><div>Candidate</div></body></rml>")).IsOk());
+        R2D_CHECK(app.RegisterProjectUiFile(
+            StringView("ui/core25_modal.rml"),
+            StringView("<rml><body><div>Modal</div></body></rml>")).IsOk());
+#endif
+        uint8_t texPixels[8u * 8u * 4u]{};
+        for (size_t i = 0u; i < sizeof(texPixels); ++i) texPixels[i] = 255u;
+        R2D_CHECK(app.RegisterProjectTextureRGBA8(Core25ScriptHost::kProjectTexGuid, 8u, 8u,
+                                                  Span<const uint8_t>(texPixels, sizeof(texPixels)), false).IsOk());
+        uint8_t emptyNpac[32]{};
+        BuildCore25EmptyNpacV1(emptyNpac);
+        R2D_CHECK(rpres::MountRuntimePresentationCatalog(
+            app, Span<const uint8_t>(emptyNpac, sizeof(emptyNpac)), Span<const uint8_t>{}).IsOk());
+
+        auto drain = [&]() noexcept { dev->CompleteAllSubmissions(); };
+        uint64_t keyTs = 1000u;
+        auto pressTapKey = [&](uint32_t key) noexcept {
+            keyTs += 100u;
+            R2D_CHECK(app.FeedKey(key, true, false, keyTs).IsOk());
+            keyTs += 50u;
+            R2D_CHECK(app.FeedKey(key, false, false, keyTs).IsOk());
+        };
+        auto isUuidAlive = [&](ScriptEntityUuid target) noexcept -> bool {
+            ActiveSceneEntityInfo ents[64]{};
+            const uint32_t cnt = app.QueryActiveSceneEntities(Span<ActiveSceneEntityInfo>(ents, 64u));
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (ents[i].uuidHigh == target.high && ents[i].uuidLow == target.low) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // --------------------------------------------------------------------
+        // S1: Baseline multi-module normal commit (Input+Scene+Script+Time+UI+Pres+VFX+Haptics)
+        // --------------------------------------------------------------------
+        pressTapKey(KeyJ);
+        host.mode = Core25ScriptHost::Mode::BaselineCommit;
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        drain();
+        R2D_CHECK(app.CommittedStepCount() == 1u);
+        R2D_CHECK(host.fieldCounter == 11);
+        R2D_CHECK(host.lastPrimaryCount == 1u);
+        R2D_CHECK(isUuidAlive(Core25ScriptHost::kUuidBase));
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        R2D_CHECK(app.UiWindowStackDepth() == 1u);
+#endif
+        {
+            const rpres::RuntimePresentationTelemetry pt = rpres::QueryRuntimePresentationTelemetry(app);
+            R2D_CHECK(pt.committedPresentationBatches == 1u);
+            R2D_CHECK(pt.committedPresentationOps == 3u);
+            R2D_CHECK(pt.activeReceipts == 3u);
+        }
+        R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        R2D_CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+        R2D_CHECK(hapticsSink.nonZeroWrites == 1u);
+        R2D_CHECK(app.ActiveGamepadRumbleCount() == 1u);
+
+        // Cancel baseline haptics so later failure steps assert 0 active rumbles & 0 new non-zero writes.
+        app.CancelAllGamepadHaptics();
+        R2D_CHECK(app.ActiveGamepadRumbleCount() == 0u);
+
+        // --------------------------------------------------------------------
+        // S2a: Input stage rejection (Stage::First 33 active touches OutOfCapacity)
+        // --------------------------------------------------------------------
+        {
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const uint64_t commBefore = app.CommittedStepCount();
+            const uint64_t rollBefore = app.RolledBackStepCount();
+            const uint32_t callsBefore = host.stepCalls;
+            const uint32_t hapBefore = hapticsSink.nonZeroWrites;
+            for (uint64_t pid = 1u; pid <= 33u; ++pid) {
+                R2D_CHECK(app.FeedTouch(input::EventKind::Down, 20.0f + static_cast<float>(pid), 260.0f, pid).IsOk());
+            }
+            host.mode = Core25ScriptHost::Mode::InputTrackOnly;
+            const Result<void> ovRes = app.StepFixedTicks(1u);
+            drain();
+            R2D_CHECK(ovRes.IsErr() && ovRes.Code() == ErrorCode::OutOfCapacity);
+            R2D_CHECK(app.LastFrameReport().failedStage == static_cast<uint8_t>(Stage::First));
+            R2D_CHECK(host.stepCalls == callsBefore);
+            R2D_CHECK(app.CommittedStepCount() == commBefore);
+            R2D_CHECK(app.RolledBackStepCount() == rollBefore + 1u);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+            R2D_CHECK(fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+
+            // Recovery next valid step with fresh KeyJ consumes exactly once.
+            pressTapKey(KeyJ);
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBefore + 1u);
+            R2D_CHECK(host.lastPrimaryCount == 1u && host.fieldCounter == 12);
+        }
+
+        // --------------------------------------------------------------------
+        // S2b: Frozen input candidate retry + late input isolation
+        // --------------------------------------------------------------------
+        {
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const uint64_t commBefore = app.CommittedStepCount();
+            pressTapKey(KeyJ);
+            host.mode = Core25ScriptHost::Mode::InputTrackOnly;
+            hooks.failPostUpdateNext = true;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBefore);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(host.fieldCounter == 12);
+
+            // Feed late KeySpace AFTER rollback -> must NOT pollute retry step!
+            pressTapKey(KeySpace);
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBefore + 1u);
+            R2D_CHECK(host.lastPrimaryCount == 1u && host.lastJumpCount == 0u);
+            R2D_CHECK(host.fieldCounter == 13);
+
+            // Next valid step receives late KeySpace cleanly.
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastPrimaryCount == 0u && host.lastJumpCount == 1u);
+            R2D_CHECK(host.fieldCounter == 23);
+
+            // Idle step replays neither key.
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastPrimaryCount == 0u && host.lastJumpCount == 0u);
+            R2D_CHECK(host.fieldCounter == 23);
+        }
+
+        // --------------------------------------------------------------------
+        // S3: Scene stage rejection (hierarchy cycle) + receipt Ack rollback + exact-once retry
+        // --------------------------------------------------------------------
+        {
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const uint64_t commBefore = app.CommittedStepCount();
+            const uint32_t rcptsBefore = rpres::QueryRuntimePresentationTelemetry(app).activeReceipts;
+            const uint32_t hapBefore = hapticsSink.nonZeroWrites;
+            pressTapKey(KeyJ);
+            host.ackRequestId = 1u;
+            host.mode = Core25ScriptHost::Mode::SceneCycleRollback;
+            const Result<void> cycRes = app.StepFixedTicks(1u);
+            drain();
+            R2D_CHECK(cycRes.IsErr());
+            R2D_CHECK(app.CommittedStepCount() == commBefore);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(host.fieldCounter == 23);
+            R2D_CHECK(!isUuidAlive(Core25ScriptHost::kUuidTmp));
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == rcptsBefore);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+            R2D_CHECK(fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+#endif
+
+            // Retry consumes frozen KeyJ once and commits Ack(1) (activeReceipts - 1).
+            host.mode = Core25ScriptHost::Mode::SceneRetryCommit;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBefore + 1u);
+            R2D_CHECK(host.lastPrimaryCount == 1u && host.fieldCounter == 24);
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == rcptsBefore - 1u);
+            host.ackRequestId = 0u;
+        }
+
+        // --------------------------------------------------------------------
+        // S4a & S4b: Script stage rejection (explicit fail & ignored ErrorLatch NaN)
+        // --------------------------------------------------------------------
+        {
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const uint64_t commBefore = app.CommittedStepCount();
+            const uint32_t rcptsBefore = rpres::QueryRuntimePresentationTelemetry(app).activeReceipts;
+            const uint32_t hapBefore = hapticsSink.nonZeroWrites;
+
+            pressTapKey(KeyJ);
+            host.ackRequestId = 2u;
+            host.mode = Core25ScriptHost::Mode::ScriptExplicitFail;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBefore);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(!isUuidAlive(Core25ScriptHost::kUuidTmp));
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == rcptsBefore);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+
+            // Retry frozen KeyJ cleanly.
+            host.ackRequestId = 0u;
+            host.mode = Core25ScriptHost::Mode::InputTrackOnly;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastPrimaryCount == 1u && host.fieldCounter == 25);
+
+            // S4b: Script ignores ErrorLatch (SetTimeScale(NaN)) and returns Ok -> MUST still abort!
+            const uint64_t hashBeforeNan = app.ComputeWorldStateHash();
+            pressTapKey(KeyJ);
+            host.mode = Core25ScriptHost::Mode::ScriptIgnoredNanLatch;
+            const Result<void> nanRes = app.StepFixedTicks(1u);
+            drain();
+            R2D_CHECK(nanRes.IsErr() && nanRes.Code() == ErrorCode::InvalidArgument);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBeforeNan);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+
+            host.mode = Core25ScriptHost::Mode::InputTrackOnly;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastPrimaryCount == 1u && host.fieldCounter == 26);
+        }
+
+        // --------------------------------------------------------------------
+        // S5a/b/c/d: Time & Haptics stage rejection (pre-Sim, PostUpdate non-default,
+        //            realtime AdvanceFrame(1/60) PostUpdate rollback + unblocked retry + committed haptics!)
+        // --------------------------------------------------------------------
+        {
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const uint64_t commBefore = app.CommittedStepCount();
+            const uint32_t hapBefore = hapticsSink.nonZeroWrites;
+
+            // S5a: pre-FixedSimulate failure preserves non-default (0.75, 0.040s).
+            host.mode = Core25ScriptHost::Mode::TimePreSimFail;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBefore);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+            R2D_CHECK(fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+
+            // Drain S5a's frozen retry candidate cleanly before feeding S5b's KeyJ.
+            host.mode = Core25ScriptHost::Mode::Idle;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            const uint64_t hashBeforeS5b = app.ComputeWorldStateHash();
+            const uint64_t commBeforeS5b = app.CommittedStepCount();
+
+            // S5b: Stage::PostUpdate visibilityJobHook failure with ALL modules mutated!
+            const uint64_t presRollBefore =
+                rpres::QueryRuntimePresentationTelemetry(app).rolledBackPresentationBatches;
+            pressTapKey(KeyJ);
+            host.mode = Core25ScriptHost::Mode::TimeAndAllModulesMutate;
+            hooks.failVisibilityNext.store(true, std::memory_order_release);
+            const Result<void> postFail = app.StepFixedTicks(1u);
+            drain();
+            R2D_CHECK(postFail.IsErr());
+            R2D_CHECK(app.CommittedStepCount() == commBeforeS5b);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBeforeS5b);
+            R2D_CHECK(host.fieldCounter == 26);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+            R2D_CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+            R2D_CHECK(app.ActiveGamepadRumbleCount() == 0u);
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).rolledBackPresentationBatches ==
+                      presRollBefore + 1u);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+#endif
+
+            // Retry step consumes frozen KeyJ once & proves 0 leaked timeScale/hitstop/haptics/presentation/UI ops!
+            host.mode = Core25ScriptHost::Mode::InputTrackOnly;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBeforeS5b + 1u);
+            R2D_CHECK(host.lastPrimaryCount == 1u && host.fieldCounter == 27);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+            R2D_CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+
+            // S5c & S5d: Realtime AdvanceFrame(1/60) PostUpdate rollback -> clear fault -> unblocked retry
+            //            commits EXACTLY 1 step, applies TimeScale(0.5) + Hitstop(0.125s), and writes Haptics 1x!
+            R2D_CHECK(app.SetGameplayTimeScale(1.0).IsOk());
+            app.ClearGameplayHitstop();
+            app.CancelAllGamepadHaptics();
+            const uint64_t rtCommBefore = app.CommittedStepCount();
+            const uint32_t rtHapBefore = hapticsSink.nonZeroWrites;
+
+            host.mode = Core25ScriptHost::Mode::TimeAndAllModulesMutate;
+            hooks.failVisibilityNext.store(true, std::memory_order_release);
+            R2D_CHECK(app.AdvanceFrame(1.0 / 60.0).IsErr());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == rtCommBefore);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            R2D_CHECK(!app.IsGameplayHitstopActive());
+            R2D_CHECK(app.ActiveGamepadRumbleCount() == 0u);
+            R2D_CHECK(hapticsSink.nonZeroWrites == rtHapBefore);
+
+            // Retry AdvanceFrame(1/60) with fault cleared -> NOT frozen by leaked hitstop!
+            R2D_CHECK(app.AdvanceFrame(1.0 / 60.0).IsOk());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == rtCommBefore + 1u);
+            R2D_CHECK(app.LastFrameReport().committedSteps == 1u);
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
+            R2D_CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.125) < 1e-4);
+            R2D_CHECK(app.ActiveGamepadRumbleCount() == 1u);
+            R2D_CHECK(hapticsSink.nonZeroWrites == rtHapBefore + 1u);
+
+            // Clean up post_tmp window and reset time/haptics for S6-S8.
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+            R2D_CHECK(app.CloseUiWindow(StringView("win_core25_post_tmp")).IsOk());
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+#endif
+            R2D_CHECK(app.SetGameplayTimeScale(1.0).IsOk());
+            app.ClearGameplayHitstop();
+            app.CancelAllGamepadHaptics();
+        }
+
+        // --------------------------------------------------------------------
+        // S6a/b/c: UI stage rejection (Prepare duplicate reverse-cancel, PostUpdate
+        //          modal rollback, UI click action rollback + exact-once retry)
+        // --------------------------------------------------------------------
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+        {
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const uint64_t commBefore = app.CommittedStepCount();
+            const uint32_t hapBefore = hapticsSink.nonZeroWrites;
+
+            // S6a: Prepare-stage duplicate window rejects with AlreadyExists & reverse-cancels prefix!
+            pressTapKey(KeyJ);
+            host.mode = Core25ScriptHost::Mode::UiPrepareDuplicateFail;
+            const Result<void> uiPrepRes = app.StepFixedTicks(1u);
+            drain();
+            R2D_CHECK(uiPrepRes.IsErr() && uiPrepRes.Code() == ErrorCode::AlreadyExists);
+            R2D_CHECK(app.CommittedStepCount() == commBefore);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+            R2D_CHECK(!isUuidAlive(Core25ScriptHost::kUuidTmp));
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+
+            // Retry commits win_core25_prefix once & consumes KeyJ once.
+            host.mode = Core25ScriptHost::Mode::UiPushPrefixOk;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.UiWindowStackDepth() == 2u && host.lastPrimaryCount == 1u);
+            R2D_CHECK(app.CloseUiWindow(StringView("win_core25_prefix")).IsOk());
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+
+            // S6b: PostUpdate rollback of prepared modal window -> modal barrier untouched!
+            const uint64_t barrierBefore = app.ModalBarrierChangeCount();
+            const uint64_t hashBeforeModal = app.ComputeWorldStateHash();
+            pressTapKey(KeyJ);
+            host.mode = Core25ScriptHost::Mode::UiModalWithAllModules;
+            hooks.failPostUpdateNext = true;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            R2D_CHECK(!app.HasActiveModalUiWindow());
+            R2D_CHECK(app.ModalBarrierChangeCount() == barrierBefore);
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBeforeModal);
+
+            // Retry opens modal once and consumes KeyJ once.
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 2u && host.lastPrimaryCount == 1u);
+            R2D_CHECK(app.CloseUiWindow(StringView("win_core25_modal")).IsOk());
+            R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 1u);
+
+            // S6c: UI button click action PostUpdate rollback -> exact-once delivery on retry -> 0 on idle!
+            R2D_CHECK(app.RenderFrame().IsOk());
+            drain();
+            const Result<bool> clickRes = app.ClickPointer(80, 36, 1u, 1000u);
+            R2D_CHECK(clickRes.IsOk() && clickRes.Value());
+            const int64_t counterBeforeClick = host.fieldCounter;
+            host.mode = Core25ScriptHost::Mode::UiActionTrack;
+            hooks.failPostUpdateNext = true;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            R2D_CHECK(app.PendingUiActionCount() == 1u);
+            R2D_CHECK(host.fieldCounter == counterBeforeClick);
+
+            // Retry delivers UI action EXACTLY ONCE!
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastUiActionCount == 1u);
+            R2D_CHECK(host.fieldCounter == counterBeforeClick + 1);
+            R2D_CHECK(app.PendingUiActionCount() == 0u);
+
+            // Next idle step delivers 0 UI actions.
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastUiActionCount == 0u);
+            R2D_CHECK(host.fieldCounter == counterBeforeClick + 1);
+        }
+#endif
+
+        // --------------------------------------------------------------------
+        // S7a/b/c: Presentation stage rejection (Preflight undeclared NEF1 + bad Spine key,
+        //          PostUpdate rollback of presentation batch, 64-slot receipt ring exact-full + overflow isolation)
+        // --------------------------------------------------------------------
+        {
+            const uint64_t hashBefore = app.ComputeWorldStateHash();
+            const rpres::RuntimePresentationTelemetry ptBefore = rpres::QueryRuntimePresentationTelemetry(app);
+            const uint32_t hapBefore = hapticsSink.nonZeroWrites;
+
+            // S7a-1: Undeclared NEF1 rejected in PreflightStagedPresentationCommands after Scene+UI prepared!
+            pressTapKey(KeyJ);
+            host.mode = Core25ScriptHost::Mode::PresPreflightBadNef1Fail;
+            const Result<void> pfNef = app.StepFixedTicks(1u);
+            drain();
+            R2D_CHECK(pfNef.IsErr() && pfNef.Code() == ErrorCode::NotFound);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(!isUuidAlive(Core25ScriptHost::kUuidTmp));
+            R2D_CHECK(fabs(app.GameplayTimeScale() - 1.0) < 1e-6);
+            R2D_CHECK(hapticsSink.nonZeroWrites == hapBefore);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+#endif
+            {
+                const rpres::RuntimePresentationTelemetry ptAfter = rpres::QueryRuntimePresentationTelemetry(app);
+                R2D_CHECK(ptAfter.activeReceipts == ptBefore.activeReceipts);
+                R2D_CHECK(ptAfter.presentationSceneNodeCount == ptBefore.presentationSceneNodeCount);
+            }
+
+            // S7a-2: Bad Spine skin key (>UINT32_MAX) rejected in PreflightStagedPresentationCommands!
+            host.mode = Core25ScriptHost::Mode::PresPreflightBadSpineKeyFail;
+            const Result<void> pfSpine = app.StepFixedTicks(1u);
+            drain();
+            R2D_CHECK(pfSpine.IsErr() && pfSpine.Code() == ErrorCode::InvalidArgument);
+            R2D_CHECK(app.ComputeWorldStateHash() == hashBefore);
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == ptBefore.activeReceipts);
+
+            // Retry good presentation batch -> consumes frozen KeyJ once & commits 3 receipts!
+            host.mode = Core25ScriptHost::Mode::PresGoodBatch;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastPrimaryCount == 1u);
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == ptBefore.activeReceipts + 3u);
+
+            // S7b: PostUpdate rollback of staged presentation batch!
+            const rpres::RuntimePresentationTelemetry ptBeforePost = rpres::QueryRuntimePresentationTelemetry(app);
+            pressTapKey(KeyJ);
+            host.mode = Core25ScriptHost::Mode::PresGoodBatch;
+            hooks.failPostUpdateNext = true;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            {
+                const rpres::RuntimePresentationTelemetry ptAfterPost = rpres::QueryRuntimePresentationTelemetry(app);
+                R2D_CHECK(ptAfterPost.rolledBackPresentationBatches == ptBeforePost.rolledBackPresentationBatches + 1u);
+                R2D_CHECK(ptAfterPost.committedPresentationBatches == ptBeforePost.committedPresentationBatches);
+                R2D_CHECK(ptAfterPost.activeReceipts == ptBeforePost.activeReceipts);
+                R2D_CHECK(ptAfterPost.presentationSceneNodeCount == ptBeforePost.presentationSceneNodeCount);
+                R2D_CHECK(ptAfterPost.activeTweenRoots == ptBeforePost.activeTweenRoots);
+            }
+            // Retry commits cleanly.
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(host.lastPrimaryCount == 1u);
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts ==
+                      ptBeforePost.activeReceipts + 3u);
+
+            // S7c: Fill receipt ring to exact 64 slots -> overflow rejects presentation batch as a whole
+            //      WITHOUT blocking authoritative simulation commit!
+            uint32_t curRcpts = rpres::QueryRuntimePresentationTelemetry(app).activeReceipts;
+            if ((curRcpts % 2u) != 0u) {
+                host.ackBatchCount = 1u;
+                host.mode = Core25ScriptHost::Mode::PresAckRange;
+                R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+                drain();
+                curRcpts = rpres::QueryRuntimePresentationTelemetry(app).activeReceipts;
+            }
+            host.mode = Core25ScriptHost::Mode::PresFillTwoReceipts;
+            while (curRcpts < 64u) {
+                R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+                drain();
+                curRcpts = rpres::QueryRuntimePresentationTelemetry(app).activeReceipts;
+            }
+            R2D_CHECK(curRcpts == 64u);
+
+            const uint64_t commAtFull = app.CommittedStepCount();
+            const int64_t counterAtFull = host.fieldCounter;
+            const rpres::RuntimePresentationTelemetry ptAtFull = rpres::QueryRuntimePresentationTelemetry(app);
+            // Overflow step: authoritative simulation commits (+1), presentation batch rejected atomically (+2)!
+            host.mode = Core25ScriptHost::Mode::PresFillTwoReceipts;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commAtFull + 1u);
+            R2D_CHECK(host.fieldCounter == counterAtFull + 1);
+            {
+                const rpres::RuntimePresentationTelemetry ptOver = rpres::QueryRuntimePresentationTelemetry(app);
+                R2D_CHECK(ptOver.activeReceipts == 64u);
+                R2D_CHECK(ptOver.receiptOverflowRejected == ptAtFull.receiptOverflowRejected + 2u);
+                R2D_CHECK(ptOver.presentationSceneNodeCount == ptAtFull.presentationSceneNodeCount);
+            }
+
+            // Acknowledge 4 receipts (64 -> 60) -> next presentation batch commits cleanly (60 -> 62)!
+            host.ackBatchCount = 4u;
+            host.mode = Core25ScriptHost::Mode::PresAckRange;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == 60u);
+
+            host.mode = Core25ScriptHost::Mode::PresFillTwoReceipts;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == 62u);
+        }
+
+        // --------------------------------------------------------------------
+        // S7d: Rolled-back receipt Ack MUST NOT leak into a subsequent non-WorldContext commit!
+        // --------------------------------------------------------------------
+        {
+            const uint32_t rcptsBefore = rpres::QueryRuntimePresentationTelemetry(app).activeReceipts;
+            R2D_CHECK(rcptsBefore > 0u);
+            host.mode = Core25ScriptHost::Mode::AckReceiptThenFail;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == rcptsBefore);
+
+            // Next step runs Path B (legacy Step, bypassing scriptWorldCtx->Bind) -> stale ack MUST NOT commit!
+            host.useWorldContext = false;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(rpres::QueryRuntimePresentationTelemetry(app).activeReceipts == rcptsBefore);
+            host.useWorldContext = true;
+        }
+
+        // --------------------------------------------------------------------
+        // S8: Irrecoverable Rollback -> WorldQuarantined -> Explicit ApplyWorldSnapshot Recovery
+        // --------------------------------------------------------------------
+        {
+            Result<WorldSnapshotData> snapRes = app.TryExportWorldSnapshot();
+            R2D_CHECK(snapRes.IsOk());
+            const WorldSnapshotData savedSnap = snapRes.Value();
+            const uint64_t commBeforeQ = app.CommittedStepCount();
+
+            host.mode = Core25ScriptHost::Mode::QuarantineRollbackFail;
+            R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+            drain();
+            R2D_CHECK(app.IsWorldQuarantined());
+            R2D_CHECK(!app.LastRecoveryError().IsOk());
+
+            // Quarantined world rejects subsequent steps with InvalidState.
+            host.mode = Core25ScriptHost::Mode::Idle;
+            const Result<void> blocked = app.StepFixedTicks(1u);
+            R2D_CHECK(blocked.IsErr() && blocked.Code() == ErrorCode::InvalidState);
+            R2D_CHECK(app.CommittedStepCount() == commBeforeQ);
+
+            // Explicit ApplyWorldSnapshot clears quarantine and restores normal stepping!
+            R2D_CHECK(app.ApplyWorldSnapshot(savedSnap).IsOk());
+            drain();
+            R2D_CHECK(!app.IsWorldQuarantined());
+            host.mode = Core25ScriptHost::Mode::InputTrackOnly;
+            pressTapKey(KeyJ);
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            drain();
+            R2D_CHECK(app.CommittedStepCount() == commBeforeQ + 1u);
+            R2D_CHECK(host.lastPrimaryCount == 1u);
+        }
+
+        app.Shutdown();
+        R2D_CHECK(dev->WaitIdle().IsOk() && dev->Stats().liveResources == 0u && dev->PendingDeferredCount() == 0u);
+    }
+    R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
+} // namespace
+
+void TestCore25CrossModuleFixedStepTransactions() {
+    printf("[39] CORE-25: Full 6/6-stage cross-module fixed-step transactions (0-worker & 2-worker)\n");
+    RunCore25CrossModuleSuite(0u);
+    RunCore25CrossModuleSuite(2u);
+}
+
 void ReportSuite(const char* name, int failuresBefore) noexcept {
     if (gFailures == failuresBefore) {
         printf("RUNTIME2D_SUITE %s\n", name);
@@ -9339,6 +10580,7 @@ int main(int argc, char** argv) {
     puts("RUNTIME2D_SKIP TestTd016TransactionalWindowStackOperations requires=ui");
 #endif
     R2D_RUN_CASE(TestTd020PhysicalPassMergingAndBoundaries);
+    R2D_RUN_CASE(TestCore25CrossModuleFixedStepTransactions);
 #undef R2D_RUN_CASE_ARG
 #undef R2D_RUN_CASE
 
