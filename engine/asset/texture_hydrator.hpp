@@ -205,7 +205,7 @@ public:
                 slot.request.subscription.reader = 0u;
             }
         }
-        (void)ReleaseDevice();
+        ReleaseDeviceForShutdown();
     }
 
     TextureHydrator(const TextureHydrator&) = delete;
@@ -218,13 +218,24 @@ public:
         if (m_device == &device && HasLiveDevice()) {
             return {};
         }
-        // Do not detach a healthy device while active reader leases hold live/retired textures.
-        if (HasLiveDevice() && m_activeReaderLeases > 0u) {
-            return Failure(ErrorCode::InvalidState, "active reader lease");
-        }
-        // Do not detach a healthy device that still owns a blocked retirement.
-        if (auto drained = DrainRetired(); !drained) {
-            return drained;
+        if (HasLiveDevice()) {
+            // Do not detach a healthy device while active reader leases hold live/retired textures.
+            if (m_activeReaderLeases > 0u) {
+                return Failure(ErrorCode::InvalidState, "active reader lease");
+            }
+            // Do not detach a healthy device that still owns any blocked retirement
+            // (external TextureView/BindGroup, retired CPU ReadLease, or pending GPU fence).
+            if (auto drained = DrainRetired(); !drained) {
+                return drained;
+            }
+            if (!m_retiredPairs.IsEmpty()) {
+                return Failure(ErrorCode::InvalidState, "pending retired texture");
+            }
+            // Do not detach a healthy device while any live slot's displayed visual is
+            // still pinned by an external retired CPU ReadLease.
+            if (HasLiveSlotRetiredCpuLease()) {
+                return Failure(ErrorCode::InvalidState, "active retired cpu lease");
+            }
         }
         if (m_budget.gpuResidencyBytes < 4u) {
             return Failure(ErrorCode::OutOfCapacity, "placeholder residency budget");
@@ -237,7 +248,7 @@ public:
         if (!placeholder) {
             return placeholder.GetError();
         }
-        if (auto released = ReleaseDevice(); !released) {
+        if (auto released = ReleaseDeviceForRebuild(); !released) {
             (void)DestroyPairOn(device, placeholder.Value().pair);
             return released;
         }
@@ -311,6 +322,7 @@ public:
         if (slot.request.subscription.reader) {
             (void)m_assets.Cancel(slot.request.subscription);
         }
+        (void)DetectSupersededSlotExternalCpuLease(slot);
         DropSlotPending(slot);
         DropSlotVisual(slot);
         slot.queued = false;
@@ -516,7 +528,7 @@ public:
         if (m_retiredPairs.IsEmpty()) {
             return {};
         }
-        if (!m_device || m_device->IsLost() || m_device->GetEpoch() != m_epoch) {
+        if (!IsAttachedDeviceLive()) {
             m_retiredPairs.Clear();
             m_retiredGpuBytes = 0u;
             return {};
@@ -526,6 +538,12 @@ public:
         size_t writeIdx = 0u;
         for (size_t i = 0u; i < m_retiredPairs.Size(); ++i) {
             RetiredPair item = m_retiredPairs.Data()[i];
+            if (item.waitForCpuLease && !retiredCpuLeaseActive) {
+                item.waitForCpuLease = false;
+            }
+            if (item.fence.IsValid() && !IsFencePending(item.fence)) {
+                item.fence = {};
+            }
             const bool blockedByReader =
                 m_activeReaderLeases > 0u || (item.waitForCpuLease && retiredCpuLeaseActive);
             const bool blockedByFence = IsFencePending(item.fence);
@@ -725,8 +743,12 @@ private:
         return kInvalidSlot;
     }
 
+    bool IsAttachedDeviceLive() const noexcept {
+        return m_device && !m_device->IsLost() && m_epoch == m_device->GetEpoch();
+    }
+
     bool HasLiveDevice() const noexcept {
-        return m_device && !m_device->IsLost() && m_epoch == m_device->GetEpoch() && m_placeholder.IsValid();
+        return IsAttachedDeviceLive() && m_placeholder.IsValid();
     }
 
     TextureVisual BuildVisual(const Slot& slot) const noexcept {
@@ -845,7 +867,51 @@ private:
     }
 
     bool IsFencePending(rhi::SubmissionToken token) const noexcept {
-        return token.IsValid() && HasLiveDevice() && token.epoch == m_epoch && !m_device->IsComplete(token);
+        return token.IsValid() && IsAttachedDeviceLive() && token.epoch == m_epoch && !m_device->IsComplete(token);
+    }
+
+    NOVA_ASSET_NOINLINE bool DetectSupersededSlotExternalCpuLease(Slot& slot) noexcept {
+        if (!slot.visual.IsValid() || !bool(slot.cpu) || slot.cpu.Ticket() != slot.displayed ||
+            !slot.request.handle.IsValid()) {
+            return false;
+        }
+        auto current = m_assets.Acquire(slot.request.handle);
+        if (!current || current.Value().Ticket() == slot.cpu.Ticket()) {
+            return false;
+        }
+        const uint64_t oldCpuBytes = uint64_t(slot.cpu.Bytes().Size());
+        if (oldCpuBytes == 0u) {
+            slot.cpu = {};
+            return false;
+        }
+        const uint64_t retiredBefore = m_assets.InspectMemory().retiredLeaseBytes;
+        slot.cpu = {};
+        const uint64_t retiredAfter = m_assets.InspectMemory().retiredLeaseBytes;
+        if (retiredBefore < oldCpuBytes || retiredAfter != retiredBefore - oldCpuBytes) {
+            slot.displayedExternalCpuLease = true;
+            return true;
+        }
+        return false;
+    }
+
+    NOVA_ASSET_NOINLINE bool HasLiveSlotRetiredCpuLease() noexcept {
+        const bool retiredCpuLeaseActive = HasActiveRetiredCpuLease();
+        for (size_t i = 0u; i < m_slots.Size(); ++i) {
+            Slot& slot = m_slots.Data()[i];
+            if (!slot.active || !slot.visual.IsValid()) {
+                continue;
+            }
+            if (slot.displayedExternalCpuLease) {
+                if (retiredCpuLeaseActive) {
+                    return true;
+                }
+                slot.displayedExternalCpuLease = false;
+            }
+            if (DetectSupersededSlotExternalCpuLease(slot)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     bool CanDestroyRetired(const RetiredPair& item) const noexcept {
@@ -865,6 +931,10 @@ private:
                                         rhi::SubmissionToken fence = {},
                                         bool waitForCpuLease = false) noexcept {
         if (!pair.texture && !pair.view) {
+            return;
+        }
+        if (!IsAttachedDeviceLive()) {
+            pair = {};
             return;
         }
         RetiredPair item{pair, bytes, fence, waitForCpuLease};
@@ -904,51 +974,122 @@ private:
         slot.displayedExternalCpuLease = false;
     }
 
-    NOVA_ASSET_NOINLINE Result<void> ForceDrainRetiredForRelease() noexcept {
-        if (m_retiredPairs.IsEmpty()) {
+    NOVA_ASSET_NOINLINE Result<void> ReleasePairForRebuild(GpuTexturePair& pair) noexcept {
+        if (!pair.texture && !pair.view) {
             return {};
         }
-        if (!m_device || m_device->IsLost() || m_device->GetEpoch() != m_epoch) {
-            m_retiredPairs.Clear();
-            m_retiredGpuBytes = 0u;
+        if (!IsAttachedDeviceLive()) {
+            pair = {};
             return {};
         }
-        Result<void> lastErr = Result<void>::Success();
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < m_retiredPairs.Size(); ++i) {
-            RetiredPair item = m_retiredPairs.Data()[i];
-            Result<void> res = TryDestroyPairNow(item.pair);
-            if (!res) {
-                lastErr = res;
-                m_retiredPairs.Data()[writeIdx++] = item;
-            } else {
-                m_retiredGpuBytes -= item.bytes;
+        if (pair.texture.IsValid()) {
+            // Transfer ownership to the healthy device so any active external TextureView
+            // or BindGroup keeps the GPU resource alive until released, with zero leaks.
+            auto transferred = m_device->RetireTexture(pair.texture, pair.view);
+            if (transferred.IsOk()) {
+                pair = {};
+                return {};
+            }
+            if (m_device->IsLost()) {
+                pair = {};
+                return {};
             }
         }
-        while (m_retiredPairs.Size() > writeIdx) {
-            m_retiredPairs.PopBack();
-        }
-        return lastErr;
+        return TryDestroyPairNow(pair);
     }
 
-    NOVA_ASSET_NOINLINE Result<void> ReleaseDevice() noexcept {
+    NOVA_ASSET_NOINLINE void ReleasePairForShutdown(GpuTexturePair& pair) noexcept {
+        if (!pair.texture && !pair.view) {
+            return;
+        }
+        if (!IsAttachedDeviceLive()) {
+            pair = {};
+            return;
+        }
+        Result<void> res = TryDestroyPairNow(pair);
+        if (!res && IsAttachedDeviceLive() && pair.texture.IsValid()) {
+            (void)m_device->RetireTexture(pair.texture, pair.view);
+        }
+        pair = {};
+    }
+
+    NOVA_ASSET_NOINLINE Result<void> ReleaseDeviceForRebuild() noexcept {
+        if (!IsAttachedDeviceLive()) {
+            for (size_t i = 0u; i < m_slots.Size(); ++i) {
+                Slot& slot = m_slots.Data()[i];
+                if (!slot.active) {
+                    continue;
+                }
+                slot.pending = {};
+                slot.pendingBytes = 0u;
+                slot.pendingWidth = 0u;
+                slot.pendingHeight = 0u;
+                slot.ticket = {};
+                slot.visual = {};
+                slot.displayedBytes = 0u;
+                slot.width = 0u;
+                slot.height = 0u;
+                slot.displayed = {};
+                slot.displayedExternalCpuLease = false;
+                slot.queued = slot.request.handle.IsValid();
+            }
+            m_retiredPairs.Clear();
+            m_retiredGpuBytes = 0u;
+            m_placeholder = {};
+            m_placeholderBytes = 0u;
+            m_displayedGpuBytes = 0u;
+            m_pendingGpuBytes = 0u;
+            m_device = nullptr;
+            return {};
+        }
+        Result<void> firstErr = Result<void>::Success();
         for (size_t i = 0u; i < m_slots.Size(); ++i) {
             Slot& slot = m_slots.Data()[i];
             if (!slot.active) {
                 continue;
             }
-            DropSlotPending(slot);
-            DropSlotVisual(slot);
+            if (slot.pending.texture || slot.pending.view) {
+                Result<void> res = ReleasePairForRebuild(slot.pending);
+                if (!res) {
+                    if (firstErr.IsOk()) {
+                        firstErr = res;
+                    }
+                    (void)m_retiredPairs.TryPushBack(RetiredPair{slot.pending, slot.pendingBytes, slot.ticket.gpu, false});
+                    m_retiredGpuBytes += slot.pendingBytes;
+                    slot.pending = {};
+                }
+                m_pendingGpuBytes -= slot.pendingBytes;
+                slot.pendingBytes = 0u;
+                slot.pendingWidth = 0u;
+                slot.pendingHeight = 0u;
+                slot.ticket = {};
+            }
+            if (slot.visual.texture || slot.visual.view) {
+                Result<void> res = ReleasePairForRebuild(slot.visual);
+                if (!res) {
+                    if (firstErr.IsOk()) {
+                        firstErr = res;
+                    }
+                    (void)m_retiredPairs.TryPushBack(
+                        RetiredPair{slot.visual, slot.displayedBytes, rhi::SubmissionToken{}, slot.displayedExternalCpuLease});
+                    m_retiredGpuBytes += slot.displayedBytes;
+                    slot.visual = {};
+                }
+                m_displayedGpuBytes -= slot.displayedBytes;
+                slot.displayedBytes = 0u;
+                slot.width = 0u;
+                slot.height = 0u;
+                slot.displayed = {};
+                slot.displayedExternalCpuLease = false;
+            }
             slot.queued = slot.request.handle.IsValid();
         }
-        if (auto drained = ForceDrainRetiredForRelease(); !drained) {
-            return drained;
+        if (!firstErr) {
+            return firstErr;
         }
-        if (auto released = TryDestroyPairNow(m_placeholder); !released) {
+        if (auto released = ReleasePairForRebuild(m_placeholder); !released) {
             return released;
         }
-        // Any remaining submissions have already handed their handles to the
-        // old device's deferred queue. Their bytes belong to that device only.
         m_retiredPairs.Clear();
         m_retiredGpuBytes = 0u;
         m_displayedGpuBytes = 0u;
@@ -956,6 +1097,37 @@ private:
         m_placeholderBytes = 0u;
         m_device = nullptr;
         return {};
+    }
+
+    NOVA_ASSET_NOINLINE void ReleaseDeviceForShutdown() noexcept {
+        for (size_t i = 0u; i < m_slots.Size(); ++i) {
+            Slot& slot = m_slots.Data()[i];
+            if (!slot.active) {
+                continue;
+            }
+            ReleasePairForShutdown(slot.pending);
+            slot.pendingBytes = 0u;
+            slot.pendingWidth = 0u;
+            slot.pendingHeight = 0u;
+            slot.ticket = {};
+            ReleasePairForShutdown(slot.visual);
+            slot.displayedBytes = 0u;
+            slot.width = 0u;
+            slot.height = 0u;
+            slot.displayed = {};
+            slot.displayedExternalCpuLease = false;
+            slot.queued = slot.request.handle.IsValid();
+        }
+        for (size_t i = 0u; i < m_retiredPairs.Size(); ++i) {
+            ReleasePairForShutdown(m_retiredPairs.Data()[i].pair);
+        }
+        ReleasePairForShutdown(m_placeholder);
+        m_retiredPairs.Clear();
+        m_retiredGpuBytes = 0u;
+        m_displayedGpuBytes = 0u;
+        m_pendingGpuBytes = 0u;
+        m_placeholderBytes = 0u;
+        m_device = nullptr;
     }
 
     NOVA_ASSET_NOINLINE Result<rhi::SubmissionToken> SubmitCopy(rhi::IDevice& device, rhi::BufferHandle buffer,
