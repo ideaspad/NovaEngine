@@ -603,6 +603,222 @@ void ArrayReserveAppendFailurePreserves(TestContext& context) {
         NOVA_CHECK(context, countedAllocator.ActiveBlocks() == 0);
     }
     NOVA_CHECK(context, Counted::live == 0);
+
+    // R9-FIX-ARRAY regression 1: Array::Reserve must reject misaligned allocator returns on both initial
+    // allocation and growth, freeing the misaligned block cleanly and preserving existing state.
+    {
+        struct alignas(64) OverAlignedArr64 {
+            uint64_t value = 0;
+            uint64_t pad[7]{};
+            explicit OverAlignedArr64(uint64_t v = 0) noexcept : value(v) {}
+        };
+        class MisalignedArrAllocator final : public IAllocator {
+        public:
+            MisalignedArrAllocator() noexcept : m_id(NextAllocatorInstanceId()) {}
+            ~MisalignedArrAllocator() override = default;
+
+            [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_id; }
+            [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+
+            void SetAlignedBudget(uint64_t budget) noexcept { m_alignedBudget = budget; }
+
+            [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+                if (m_alignedBudget > 0) {
+                    --m_alignedBudget;
+                    void* p = m_backing.Allocate(sizeBytes, alignment);
+                    if (p != nullptr) {
+                        ++m_liveAligned;
+                    }
+                    return p;
+                }
+                size_t total = 0;
+                if (!CheckAddSize(sizeBytes, 16u, total)) {
+                    return nullptr;
+                }
+                const size_t backAlign = alignment > 16u ? alignment : 16u;
+                void* raw = m_backing.Allocate(total, backAlign);
+                if (raw == nullptr) {
+                    return nullptr;
+                }
+                ++m_liveMisaligned;
+                return static_cast<unsigned char*>(raw) + 1;
+            }
+
+            [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+                if (ptr == nullptr) {
+                    return false;
+                }
+                const size_t backAlign = alignment > 16u ? alignment : 16u;
+                if ((reinterpret_cast<uintptr_t>(ptr) & 1u) != 0u) {
+                    size_t total = 0;
+                    if (!CheckAddSize(sizeBytes, 16u, total)) {
+                        return false;
+                    }
+                    void* raw = static_cast<unsigned char*>(ptr) - 1;
+                    const bool ok = m_backing.Deallocate(raw, total, backAlign);
+                    if (ok && m_liveMisaligned > 0) {
+                        --m_liveMisaligned;
+                    }
+                    return ok;
+                }
+                const bool ok = m_backing.Deallocate(ptr, sizeBytes, alignment);
+                if (ok && m_liveAligned > 0) {
+                    --m_liveAligned;
+                }
+                return ok;
+            }
+
+            [[nodiscard]] bool IsClean() const noexcept {
+                return m_liveAligned == 0 && m_liveMisaligned == 0 && m_backing.ActiveCount() == 0 &&
+                       m_backing.ActiveBytes() == 0 && m_backing.InvalidDeallocationCount() == 0 &&
+                       m_backing.CrossContextDeallocationCount() == 0;
+            }
+
+            [[nodiscard]] uint64_t LiveMisaligned() const noexcept { return m_liveMisaligned; }
+
+        private:
+            uint64_t m_id = 0;
+            HeapAllocator m_backing{};
+            uint64_t m_alignedBudget = 0;
+            uint64_t m_liveAligned = 0;
+            uint64_t m_liveMisaligned = 0;
+        };
+
+        MisalignedArrAllocator misalignAlloc;
+        {
+            Array<OverAlignedArr64> emptyArr(misalignAlloc.Context());
+            NOVA_CHECK(context, !emptyArr.Reserve(4) && emptyArr.Capacity() == 0 && emptyArr.Data() == nullptr &&
+                                    emptyArr.StorageGeneration() == 0);
+            NOVA_CHECK(context, misalignAlloc.IsClean());
+
+            misalignAlloc.SetAlignedBudget(1);
+            Array<OverAlignedArr64> growArr(misalignAlloc.Context());
+            NOVA_CHECK(context, growArr.Reserve(2) && growArr.TryEmplaceBack(111u) && growArr.TryEmplaceBack(222u));
+            OverAlignedArr64* origPtr = growArr.Data();
+            NOVA_CHECK(context, !growArr.Reserve(8));
+            NOVA_CHECK(context, growArr.Data() == origPtr && growArr.Capacity() == 2 && growArr.Size() == 2 &&
+                                    growArr.StorageGeneration() == 1 && misalignAlloc.LiveMisaligned() == 0);
+            NOVA_CHECK(context, growArr[0].value == 111u && growArr[1].value == 222u);
+        }
+        NOVA_CHECK(context, misalignAlloc.IsClean());
+    }
+
+    // R9-FIX-ARRAY regression 2: Re-entrant Array::Clear() / Array::Reset() / Array::TrySwapRemove()
+    // inside element destructor must destroy each element exactly once without double-destroy or UAF.
+    {
+        struct ReentrantArrItem {
+            Array<ReentrantArrItem>* owner = nullptr;
+            int* dtorCount = nullptr;
+            uint64_t* postReentrySum = nullptr;
+            uint64_t sentinel = UINT64_C(0xA5A55A5A);
+            bool callReset = false;
+            bool callPopBack = false;
+            ~ReentrantArrItem() noexcept {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    Array<ReentrantArrItem>* target = owner;
+                    owner = nullptr;
+                    if (callReset) {
+                        target->Reset();
+                    } else if (callPopBack) {
+                        target->PopBack();
+                    } else {
+                        target->Clear();
+                    }
+                    // Accessing member storage after re-entrant Reset/Clear/PopBack must not UAF.
+                    sentinel ^= UINT64_C(0x11111111);
+                    if (postReentrySum != nullptr) {
+                        *postReentrySum += sentinel;
+                    }
+                }
+            }
+        };
+
+        TestAllocator reAlloc;
+        int clearDtors = 0;
+        int resetDtors = 0;
+        uint64_t resetPostSum = 0;
+        int swapRemoveDtors = 0;
+        uint64_t swapRemovePostSum = 0;
+        {
+            Array<ReentrantArrItem> arrClear(reAlloc.Context());
+            NOVA_CHECK(context, arrClear.Reserve(2) && arrClear.TryEmplaceBack() && arrClear.TryEmplaceBack());
+            arrClear[0].owner = &arrClear;
+            arrClear[0].dtorCount = &clearDtors;
+            arrClear[1].owner = &arrClear;
+            arrClear[1].dtorCount = &clearDtors;
+            arrClear.Clear();
+            NOVA_CHECK(context, clearDtors == 2 && arrClear.IsEmpty() && arrClear.Capacity() == 2);
+
+            Array<ReentrantArrItem> arrReset(reAlloc.Context());
+            NOVA_CHECK(context, arrReset.Reserve(2) && arrReset.TryEmplaceBack() && arrReset.TryEmplaceBack());
+            arrReset[0].owner = &arrReset;
+            arrReset[0].dtorCount = &resetDtors;
+            arrReset[0].postReentrySum = &resetPostSum;
+            arrReset[0].callReset = true;
+            arrReset[1].owner = &arrReset;
+            arrReset[1].dtorCount = &resetDtors;
+            arrReset[1].postReentrySum = &resetPostSum;
+            arrReset[1].callReset = true;
+            arrReset.Reset();
+            NOVA_CHECK(context, resetDtors == 2 && arrReset.IsEmpty() && arrReset.Capacity() == 0 &&
+                                    arrReset.Data() == nullptr &&
+                                    resetPostSum == 2u * (UINT64_C(0xA5A55A5A) ^ UINT64_C(0x11111111)));
+
+            Array<ReentrantArrItem> arrSwap(reAlloc.Context());
+            NOVA_CHECK(context, arrSwap.Reserve(3) && arrSwap.TryEmplaceBack() && arrSwap.TryEmplaceBack() &&
+                                    arrSwap.TryEmplaceBack());
+            for (size_t i = 0; i < 3; ++i) {
+                arrSwap[i].dtorCount = &swapRemoveDtors;
+            }
+            // Moved-from tail element's destructor calls PopBack() during non-tail TrySwapRemove(0).
+            // Because m_size is decremented before destroying m_data[last], PopBack() destroys index 1
+            // rather than double-destroying index 2.
+            arrSwap[2].owner = &arrSwap;
+            arrSwap[2].postReentrySum = &swapRemovePostSum;
+            arrSwap[2].callPopBack = true;
+            SwapRemoveResult sr{};
+            NOVA_CHECK(context, arrSwap.TrySwapRemove(0, sr) && sr.moved && sr.movedFrom == 2 && sr.movedTo == 0);
+            // Note: arrSwap[0] received arrSwap[2]'s fields via default move-assign (which still had owner=&arrSwap),
+            // so clear arrSwap[0].owner before teardown and verify exactly 2 dtors ran (tail [2] + popped [1]).
+            NOVA_CHECK(context, swapRemoveDtors == 2 && arrSwap.Size() == 1 &&
+                                    swapRemovePostSum == (UINT64_C(0xA5A55A5A) ^ UINT64_C(0x11111111)));
+            arrSwap[0].owner = nullptr;
+        }
+        NOVA_CHECK(context, swapRemoveDtors == 3 && reAlloc.ActiveBlocks() == 0);
+    }
+
+    // R9-FIX-ARRAY regression 3: Immovable trivially-copyable type must NOT be memcpy-relocated on
+    // Array::Reserve when populated, and must perform zero allocation attempts when rejected.
+    {
+        struct AssignOnlyTrivialArr {
+            int value = 0;
+            AssignOnlyTrivialArr() = default;
+            explicit AssignOnlyTrivialArr(int v) noexcept : value(v) {}
+            AssignOnlyTrivialArr(const AssignOnlyTrivialArr&) = delete;
+            AssignOnlyTrivialArr(AssignOnlyTrivialArr&&) = delete;
+            AssignOnlyTrivialArr& operator=(const AssignOnlyTrivialArr&) = default;
+            AssignOnlyTrivialArr& operator=(AssignOnlyTrivialArr&&) = delete;
+            ~AssignOnlyTrivialArr() = default;
+        };
+        static_assert(std::is_trivially_copyable_v<AssignOnlyTrivialArr>);
+        static_assert(!std::is_move_constructible_v<AssignOnlyTrivialArr> &&
+                      !std::is_copy_constructible_v<AssignOnlyTrivialArr>);
+
+        TestAllocator immAlloc;
+        {
+            Array<AssignOnlyTrivialArr> imm(immAlloc.Context());
+            NOVA_CHECK(context, imm.Reserve(2) && imm.TryEmplaceBack(11) && imm.TryEmplaceBack(22));
+            AssignOnlyTrivialArr* origPtr = imm.Data();
+            const uint64_t attemptsAfterInit = immAlloc.Attempts();
+            NOVA_CHECK(context, !imm.Reserve(4) && imm.Data() == origPtr && imm.Capacity() == 2 && imm.Size() == 2 &&
+                                    imm.StorageGeneration() == 1 && immAlloc.Attempts() == attemptsAfterInit);
+            NOVA_CHECK(context, imm[0].value == 11 && imm[1].value == 22);
+            imm.Clear();
+            NOVA_CHECK(context, imm.Reserve(4) && imm.Capacity() == 4 && imm.StorageGeneration() == 2);
+        }
+        NOVA_CHECK(context, immAlloc.ActiveBlocks() == 0);
+    }
 }
 
 void ArrayFallibleRelocationReverseRollback(TestContext& context) {

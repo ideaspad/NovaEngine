@@ -10,15 +10,6 @@
 #include "foundation.hpp"
 #include "test_support.hpp"
 
-// Unowned engine defects found in engine/foundation/sequence/array.hpp during Round 8 hardening:
-//   1. array.hpp:225-228: Array::Reserve() does not reject misaligned allocator returns (unlike SmallVector/PagedPool/Snapshot).
-//   2. array.hpp:294-301: Array::Clear() resets m_size after destroying elements, allowing re-entrant Clear() double-destroy.
-//   3. array.hpp:229: Array::Reserve() memcpy-relocates immovable trivially-copyable types when populated.
-// Guarded disabled-by-default per Round 8 contract; enable with -DNOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS=1 to reproduce.
-#ifndef NOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS
-#define NOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS 0
-#endif
-
 namespace nova::harden {
 
 struct ConstHashKey {
@@ -1048,8 +1039,8 @@ void TestR7OptionalResultChoiceArenaAndMisaligned(HardenContext& ctx) {
         HARDEN_CHECK(ctx, localHeap.ActiveCount() == 0u && localHeap.ActiveBytes() == 0u);
     }
 
-#if NOVA_R8_ENABLE_UNOWNED_ARRAY_DEFECT_CHECKS
-    // Unowned Defect #1 (engine/foundation/sequence/array.hpp:225-228): Array::Reserve accepts misaligned storage.
+    // 7. Array Round 9 fixes (misaligned allocator rejection, re-entrant Clear, immovable trivial Reserve).
+    // 7a. Array::Reserve rejects misaligned allocator returns and frees the block cleanly.
     {
         struct alignas(64) Align64Probe {
             uint64_t v = 0;
@@ -1060,7 +1051,7 @@ void TestR7OptionalResultChoiceArenaAndMisaligned(HardenContext& ctx) {
         HARDEN_CHECK(ctx, !arr.Reserve(4) && arr.Capacity() == 0);
         HARDEN_CHECK(ctx, misalignArr.IsClean());
     }
-    // Unowned Defect #2 (engine/foundation/sequence/array.hpp:294-301): Array::Clear re-entrancy double-destroys.
+    // 7b. Array::Clear decrements m_size before destroying each element, preventing re-entrant double-destroy.
     {
         struct ReentrantArrItem {
             Array<ReentrantArrItem>* owner = nullptr;
@@ -1088,7 +1079,7 @@ void TestR7OptionalResultChoiceArenaAndMisaligned(HardenContext& ctx) {
         }
         HARDEN_CHECK(ctx, reHeap.ActiveCount() == 0);
     }
-    // Unowned Defect #3 (engine/foundation/sequence/array.hpp:229): Array::Reserve memcpy-relocates immovable T.
+    // 7c. Array::Reserve rejects growth of populated immovable trivially-copyable types without memcpy relocation.
     {
         struct ImmovableTrivialArr {
             int value = 0;
@@ -1104,7 +1095,6 @@ void TestR7OptionalResultChoiceArenaAndMisaligned(HardenContext& ctx) {
         HARDEN_CHECK(ctx, arr.Reserve(2) && arr.TryEmplaceBack(1) && arr.TryEmplaceBack(2));
         HARDEN_CHECK(ctx, !arr.Reserve(4) && arr.Capacity() == 2);
     }
-#endif
 }
 
 // ============================================================================

@@ -215,6 +215,12 @@ public:
         if (newCapacity > UINT32_MAX || !m_allocator.IsValid()) {
             return false;
         }
+        if constexpr (!(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T> ||
+                        !detail::HasPrimaryRelocator<T>::value)) {
+            if (m_size != 0) {
+                return false;
+            }
+        }
         size_t candidateBytes = 0;
         if (!CheckByteSize(newCapacity, sizeof(T), candidateBytes)) {
             return false;
@@ -223,8 +229,13 @@ public:
         if (candidateStorage == nullptr) {
             return false;
         }
+        if ((reinterpret_cast<uintptr_t>(candidateStorage) & (alignof(T) - 1)) != 0) {
+            (void)m_allocator.DeallocateRaw(candidateStorage, candidateBytes, alignof(T));
+            return false;
+        }
         T* candidate = static_cast<T*>(candidateStorage);
-        if constexpr (detail::kCanTriviallyRelocate<T>) {
+        if constexpr (detail::kCanTriviallyRelocate<T> &&
+                      (std::is_trivially_move_constructible_v<T> || std::is_trivially_copy_constructible_v<T>)) {
             if (m_size != 0) {
                 memcpy(candidateStorage, m_data, static_cast<size_t>(m_size) * sizeof(T));
             }
@@ -311,11 +322,13 @@ public:
 
     void Clear() noexcept {
         if constexpr (!detail::kCanSkipDestroy<T>) {
-            for (size_t i = m_size; i > 0; --i) {
-                ArrayRelocator<T>::Destroy(m_data + (i - 1));
+            while (m_size != 0) {
+                --m_size;
+                ArrayRelocator<T>::Destroy(m_data + m_size);
             }
+        } else {
+            m_size = 0;
         }
-        m_size = 0;
     }
 
     [[nodiscard]] bool TrySwapRemove(size_t index, SwapRemoveResult& outResult) noexcept {
@@ -333,10 +346,10 @@ public:
         }
         const size_t last = static_cast<size_t>(m_size) - 1;
         detail::TransferAssignElement(m_data + index, m_data[last]);
+        --m_size;
         if constexpr (!detail::kCanSkipDestroy<T>) {
             ArrayRelocator<T>::Destroy(m_data + last);
         }
-        --m_size;
         outResult.movedFrom = last;
         outResult.movedTo = index;
         outResult.moved = true;
@@ -344,16 +357,24 @@ public:
     }
 
     void Reset() noexcept {
-        Clear();
-        if (m_data != nullptr) {
-            size_t bytes = 0;
-            if (m_allocator.IsValid() && CheckByteSize(m_capacity, sizeof(T), bytes)) {
-                m_allocator.DeallocateRaw(m_data, bytes, alignof(T));
-            }
-        }
+        T* oldData = m_data;
+        const uint32_t oldSize = m_size;
+        const uint32_t oldCapacity = m_capacity;
         m_data = nullptr;
+        m_size = 0;
         m_capacity = 0;
         m_generation = 0;
+        if constexpr (!detail::kCanSkipDestroy<T>) {
+            for (size_t i = oldSize; i > 0; --i) {
+                ArrayRelocator<T>::Destroy(oldData + (i - 1));
+            }
+        }
+        if (oldData != nullptr) {
+            size_t bytes = 0;
+            if (m_allocator.IsValid() && CheckByteSize(oldCapacity, sizeof(T), bytes)) {
+                m_allocator.DeallocateRaw(oldData, bytes, alignof(T));
+            }
+        }
     }
 
     [[nodiscard]] size_t Size() const noexcept { return m_size; }
