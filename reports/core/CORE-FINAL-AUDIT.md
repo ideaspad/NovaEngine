@@ -371,3 +371,14 @@
 - **全部剩余 6 个 Wave 13 代码分支合入主线（7/7 代码分支全部落地）**：`wave13/rt-telemetry-feel`（`7be5d56`）、`wave13/rhi-leak-attrib`（`9bf19a9`）、`wave13/android-haptics` + `wave13/ios-haptics` + `wave13/qa-shader-gate`（`6377fcf`）、`wave13/wstack-scene-policy`（`c421795`）。
 - **历轮锁内引擎缺陷集中清零**：`runtime_project_textures.cpp:949`（`c1567e7`）、`runtime_app.cpp:45-57`（`7be5d56`）、`device_base.cpp:3408` OOM（`9bf19a9`）、`spine_vendor_42_bridge.cpp:378,:441`（`cc5522d`）、`gles3_device.cpp` & `qa_reload_bridge.cpp`（`6377fcf`）。
 - **Wave B 待收口剩余 22 项（其中 9 项核心已在 Wave A 落地）**：`CORE-01`/`03`/`04`/`06`/`08`/`09`/`20`/`22`/`25`/`27`/`28`/`30`/`35`/`36`/`39`/`40`/`42`/`43`/`46`/`47`/`49`/`50`。
+
+---
+
+## 十七、Round 19（Wave B）20 Agent 总攻与 Post-R18 双 GPU 验证（`09c7af2..6d271d1`，15/15 独立复核全过，28 → 49 Done）
+
+- **Post-R18 主线联合复验（`r19-main-verify` @ `09c7af2`）**：**34/35 PASS**（MSVC 11/11、真机 RTX 3060 Ti D3D12 + Chrome 159.0.8154.113 ANGLE WebGL2 5/5、`td025_auto_mount --with-wasm` 解阻通过、CI 60/60、CMake 12/12、Builder 308/308、`qa_cli` 44/44、`scripts` 176/176、`check_docs` 211 份全过）。唯一 1 项阻塞为 `tests/e2e_asset_bake/verify.py` Stage 4 `[348/348]` `templates/web/runtime2d_main.cpp.tmpl:809` 缺 `SetLastErrorView` 前向声明，已在同轮 `4ffbc2d` 修复并通过 8/8 真实模板 Emscripten 编译与 9 阶段 Web Shipping NanoAOT 编译链接及 Node WASM 冒烟。
+- **Wave B 15/15 独立复核全过（零合并冲突、零 `git diff --check` 警告）**：
+  - **A 组（`rev-r19-a` 6/6 PASS）**：`4ffbc2d`（`CORE-01` 输入贯通+`SetLastError*` 前向声明）、`3246a75`（`CORE-06` 6 处空间对等+`CORE-22` 零分配空间索引与溢出防线）、`ee53211`（`CORE-08` 20 项双桥 Spine 正式入口+`CORE-28` U1–U4 双 VM 差分 222/222）、`878492b`（`CORE-09` 震动/显示闭环+Spine 事件→VFX 观察者+`FeedGamepad*`+`ForwardExtendedInputConfig`）、`de516fd`（`CORE-03` 4 MiB 环分带上传 2048²+`CORE-35` `DEF-35-01/02/03`）、`b9350ac`（`CORE-04` `runtime_asset_api.hpp` 215/215 公共头+`nova_asset` PUBLIC）。
+  - **B 组（`rev-r19-b` 5/5 PASS）**：`e32bde1`（`CORE-20` `bud02` Chrome 159+stdlib PNG+诊断 7 头加固）、`5667d3d`（`CORE-25` 6/6 段跨模块固定步事务）、`255fee8`（`CORE-27` Reflection/Schema/`export_schema.py`/WIRE-07 布局门禁 `LAYOUT_MISMATCH=0`）、`07f1d68`（`CORE-30` K-D5+`CORE-36` LIVE WebGL2+`CORE-39` `Painter2D` 零稳态分配与 `GeometryCache2D`）、`5cc5a89`（`CORE-40`+`CORE-50` `DEFECT-CORE50-01` `+0 B` 重绑与真机双 GPU）。
+  - **C 组（`rev-r19-c` 4/4 PASS）**：`00d60e5`（`CORE-42`/`CORE-43` UAX #29/#14/#9 接入 UI/Win32/WebCanvas，严守 `certified=false`/`certifiedShaping=false`）、`56dcd2c`（`CORE-46`/`CORE-47` 手柄 UI 导航与 `FeedWheel` 嵌套滚动）、`cfe4eb2`（`CORE-49` 活动主题原地 `ReplaceTheme` 联合热换）、`6d271d1`（全部 5 项遗留小缺陷清零：`android/verify.py`、`android_font.cpp` 64 KB 栈+`ExceptionCheck()`、`final-review`、`P24`、`qa_core`）。
+- **核心研发最新总盘（`6d271d1`）**：**49 / 50 Done（98%） · 1 Blocked（仅 `CORE-27` 剩余 17 项跨模块脚本桥/生成器：`P0=4, P1=7, P2=6`，立即进入 Round 20 Wave C 冲击 50/50 并开展合并后全量同版跨提交+双 GPU 总验） · 0 Planned**。全部 **9/9 P0（`CORE-01..09`）已正式闭环**。正式模块成熟度诚实维持 25/25 L3（0 L4/L5）、`product_release_gate = BLOCKED`。
