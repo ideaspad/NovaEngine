@@ -820,6 +820,832 @@ void Gpu08DeferredDeletion(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+class LedgerProbeDevice final : public DeviceBase {
+public:
+    LedgerProbeDevice(AllocatorContext allocator, const DeviceDesc& desc) noexcept
+        : DeviceBase(allocator, NullDevice::NullCaps(), desc) {}
+
+    void AddComputePipeline(u64 bytes = 0) noexcept {
+        TrackExternalResourceCreated(RhiResourceCategory::ComputePipeline, bytes);
+    }
+    void RemoveComputePipeline(u64 bytes = 0) noexcept {
+        TrackExternalResourceDestroyed(RhiResourceCategory::ComputePipeline, bytes);
+    }
+    void DiscardBufferUnpublished(BufferHandle h) noexcept { DiscardUnpublished(h); }
+    [[nodiscard]] bool ResetEpochForTest(u32 newEpoch) noexcept { return ResetResourceTablesForNewEpoch(newEpoch); }
+    [[nodiscard]] static u32 NextEpochForTest() noexcept { return AllocateNextDeviceEpoch(); }
+};
+
+void Gpu09ResourceLedgerLifecycleAndPeaks(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+
+        // Zero-allocation query on fresh device.
+        const uint64_t allocBeforeQuery = allocator.Attempts();
+        const RhiResourceLedgerSnapshot initial = device->QueryResourceLedger();
+        NOVA_CHECK(context, allocator.Attempts() == allocBeforeQuery);
+        NOVA_CHECK(context, initial.deviceEpoch == device->GetEpoch());
+        NOVA_CHECK(context, initial.totalLiveCount == 0 && initial.totalLiveBytes == 0 &&
+                                   initial.totalPendingDeferredCount == 0 &&
+                                   initial.totalPendingDeferredBytes == 0 &&
+                                   initial.peakDeferredQueueDepth == 0 && initial.forcedDrainCount == 0 &&
+                                   !initial.HasLeaks());
+
+        // Buffers (100B + 256B = 356B).
+        BufferDesc bDesc{};
+        bDesc.usage = BufferUsage::Uniform | BufferUsage::CopyDst;
+        bDesc.size = 100;
+        const Result<BufferHandle> bufA = device->CreateBuffer(bDesc);
+        bDesc.size = 256;
+        const Result<BufferHandle> bufB = device->CreateBuffer(bDesc);
+        NOVA_CHECK(context, bufA.IsOk() && bufB.IsOk());
+
+        // Failed creation must not mutate ledger or peaks.
+        BufferDesc badBuf{};
+        badBuf.usage = BufferUsage::Vertex;
+        badBuf.size = 0;
+        NOVA_CHECK(context, device->CreateBuffer(badBuf).IsErr());
+
+        // Texture (16x16 RGBA8 = 1024B) + TextureView (does not inflate Texture count).
+        TextureDesc tDesc = ColorTextureDesc(16, 16, Format::RGBA8Unorm);
+        const Result<TextureHandle> tex = device->CreateTexture(tDesc);
+        NOVA_CHECK(context, tex.IsOk());
+        TextureViewDesc tvDesc{};
+        const Result<TextureViewHandle> view = device->CreateTextureView(tex.Value(), tvDesc);
+        NOVA_CHECK(context, view.IsOk());
+
+        // Samplers: deduplicated pair counts as 1 unique sampler; distinct adds a 2nd.
+        SamplerDesc sDescA{};
+        sDescA.minFilter = FilterMode::Linear;
+        sDescA.magFilter = FilterMode::Linear;
+        const Result<SamplerHandle> sampA1 = device->CreateSampler(sDescA);
+        const Result<SamplerHandle> sampA2 = device->CreateSampler(sDescA);
+        SamplerDesc sDescB{};
+        sDescB.minFilter = FilterMode::Nearest;
+        sDescB.magFilter = FilterMode::Nearest;
+        const Result<SamplerHandle> sampB = device->CreateSampler(sDescB);
+        NOVA_CHECK(context, sampA1.IsOk() && sampA2.IsOk() && sampA1.Value() == sampA2.Value() && sampB.IsOk());
+
+        // BindGroupLayout + BindGroup.
+        BindingLayoutEntry layoutEntries[3]{};
+        layoutEntries[0].binding = 0;
+        layoutEntries[0].type = BindingType::UniformBuffer;
+        layoutEntries[0].visibility = ShaderStage::Vertex;
+        layoutEntries[1].binding = 1;
+        layoutEntries[1].type = BindingType::SampledTexture;
+        layoutEntries[1].visibility = ShaderStage::Fragment;
+        layoutEntries[2].binding = 2;
+        layoutEntries[2].type = BindingType::Sampler;
+        layoutEntries[2].visibility = ShaderStage::Fragment;
+        BindGroupLayoutDesc bglDesc{};
+        bglDesc.group = 0;
+        bglDesc.entries = Span<const BindingLayoutEntry>(layoutEntries, 3);
+        const Result<BindGroupLayoutHandle> bgl = device->CreateBindGroupLayout(bglDesc);
+        NOVA_CHECK(context, bgl.IsOk());
+
+        BindGroupEntry bgEntries[3]{};
+        bgEntries[0].binding = 0;
+        bgEntries[0].resource = BindGroupResource::FromBuffer(bufA.Value(), 0, 100);
+        bgEntries[1].binding = 1;
+        bgEntries[1].resource = BindGroupResource::FromTextureView(view.Value());
+        bgEntries[2].binding = 2;
+        bgEntries[2].resource = BindGroupResource::FromSampler(sampA1.Value());
+        BindGroupDesc bgDesc{};
+        bgDesc.layout = bgl.Value();
+        bgDesc.entries = Span<const BindGroupEntry>(bgEntries, 3);
+        const Result<BindGroupHandle> bg = device->CreateBindGroup(bgDesc);
+        NOVA_CHECK(context, bg.IsOk());
+
+        // Shaders + PipelineLayout + RenderPipeline.
+        ShaderModuleDesc vsDesc = ShaderDesc(ShaderStage::Vertex);
+        ShaderModuleDesc fsDesc = ShaderDesc(ShaderStage::Fragment);
+        const u64 expectedShaderBytes =
+                static_cast<u64>(vsDesc.source.Size()) + static_cast<u64>(fsDesc.source.Size());
+        const Result<ShaderModuleHandle> vs = device->CreateShaderModule(vsDesc);
+        const Result<ShaderModuleHandle> fs = device->CreateShaderModule(fsDesc);
+        NOVA_CHECK(context, vs.IsOk() && fs.IsOk());
+
+        BindGroupLayoutHandle bglList[1] = {bgl.Value()};
+        PipelineLayoutDesc plDesc{};
+        plDesc.layouts = Span<const BindGroupLayoutHandle>(bglList, 1);
+        const Result<PipelineLayoutHandle> pl = device->CreatePipelineLayout(plDesc);
+        NOVA_CHECK(context, pl.IsOk());
+
+        ColorTargetState colorTarget{};
+        colorTarget.format = Format::RGBA8Unorm;
+        RenderPipelineDesc rpDesc{};
+        rpDesc.layout = pl.Value();
+        rpDesc.vertexShader = vs.Value();
+        rpDesc.fragmentShader = fs.Value();
+        rpDesc.colorTargets = Span<const ColorTargetState>(&colorTarget, 1);
+        const Result<RenderPipelineHandle> rp = device->CreateRenderPipeline(rpDesc);
+        NOVA_CHECK(context, rp.IsOk());
+
+        // Swapchain (2 x 32x32 BGRA8 = 2 x 4096 = 8192 bytes of swapchain textures).
+        NullSurface surface(Extent2D{32, 32}, Format::BGRA8Unorm);
+        SwapchainDesc scDesc{};
+        scDesc.surface = &surface;
+        scDesc.imageCount = 2;
+        scDesc.format = Format::BGRA8Unorm;
+        scDesc.width = 32;
+        scDesc.height = 32;
+        const Result<SwapchainHandle> sc = device->CreateSwapchain(scDesc);
+        NOVA_CHECK(context, sc.IsOk());
+
+        const RhiResourceLedgerSnapshot peak = device->QueryResourceLedger();
+        NOVA_CHECK(context, peak.HasLeaks());
+        NOVA_CHECK(context, peak.At(RhiResourceCategory::Buffer).liveCount == 2 &&
+                                   peak.At(RhiResourceCategory::Buffer).liveBytes == 356 &&
+                                   peak.At(RhiResourceCategory::Buffer).peakCount == 2 &&
+                                   peak.At(RhiResourceCategory::Buffer).peakBytes == 356 &&
+                                   peak.At(RhiResourceCategory::Buffer).totalCreated == 2 &&
+                                   peak.At(RhiResourceCategory::Buffer).totalDestroyed == 0);
+        NOVA_CHECK(context, peak.At(RhiResourceCategory::Texture).liveCount == 3 &&
+                                   peak.At(RhiResourceCategory::Texture).liveBytes == 1024 + 8192 &&
+                                   peak.At(RhiResourceCategory::Texture).peakCount == 3 &&
+                                   peak.At(RhiResourceCategory::Texture).peakBytes == 1024 + 8192);
+        NOVA_CHECK(context, peak.At(RhiResourceCategory::Sampler).liveCount == 2 &&
+                                   peak.At(RhiResourceCategory::Sampler).peakCount == 2 &&
+                                   peak.At(RhiResourceCategory::Sampler).totalCreated == 2);
+        NOVA_CHECK(context, peak.At(RhiResourceCategory::BindGroupLayout).liveCount == 1 &&
+                                   peak.At(RhiResourceCategory::BindGroup).liveCount == 1 &&
+                                   peak.At(RhiResourceCategory::ShaderModule).liveCount == 2 &&
+                                   peak.At(RhiResourceCategory::ShaderModule).liveBytes == expectedShaderBytes &&
+                                   peak.At(RhiResourceCategory::RenderPipeline).liveCount == 1 &&
+                                   peak.At(RhiResourceCategory::Swapchain).liveCount == 1);
+        NOVA_CHECK(context, peak.totalLiveCount == 13 &&
+                                   peak.totalLiveBytes == 356 + 1024 + 8192 + expectedShaderBytes);
+
+        // Release one reference of the deduplicated sampler: unique sampler stays live.
+        NOVA_CHECK(context, device->DestroySampler(sampA2.Value()).IsOk());
+        NOVA_CHECK(context, device->QueryResourceLedger().At(RhiResourceCategory::Sampler).liveCount == 2);
+
+        // Destroy everything in reverse dependency order (device is idle -> immediate destroy).
+        NOVA_CHECK(context, device->DestroySwapchain(sc.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyRenderPipeline(rp.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyPipelineLayout(pl.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyShaderModule(fs.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyShaderModule(vs.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyBindGroup(bg.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyBindGroupLayout(bgl.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroySampler(sampA1.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroySampler(sampB.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTextureView(view.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTexture(tex.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(bufB.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(bufA.Value()).IsOk());
+
+        const RhiResourceLedgerSnapshot clean = device->QueryResourceLedger();
+        NOVA_CHECK(context, !clean.HasLeaks());
+        NOVA_CHECK(context, clean.totalLiveCount == 0 && clean.totalLiveBytes == 0 &&
+                                   clean.totalPendingDeferredCount == 0 &&
+                                   clean.totalPendingDeferredBytes == 0);
+        // High-water marks persist after destruction.
+        NOVA_CHECK(context, clean.At(RhiResourceCategory::Buffer).peakCount == 2 &&
+                                   clean.At(RhiResourceCategory::Buffer).peakBytes == 356 &&
+                                   clean.At(RhiResourceCategory::Buffer).totalCreated == 2 &&
+                                   clean.At(RhiResourceCategory::Buffer).totalDestroyed == 2);
+        NOVA_CHECK(context, clean.At(RhiResourceCategory::Texture).peakCount == 3 &&
+                                   clean.At(RhiResourceCategory::Texture).peakBytes == 1024 + 8192 &&
+                                   clean.At(RhiResourceCategory::Texture).totalCreated == 3 &&
+                                   clean.At(RhiResourceCategory::Texture).totalDestroyed == 3);
+        NOVA_CHECK(context, clean.At(RhiResourceCategory::Sampler).peakCount == 2 &&
+                                   clean.At(RhiResourceCategory::Sampler).totalDestroyed == 2);
+        NOVA_CHECK(context, clean.At(RhiResourceCategory::Swapchain).peakCount == 1 &&
+                                   clean.At(RhiResourceCategory::Swapchain).totalDestroyed == 1);
+    }
+
+    // External category (ComputePipeline), DiscardUnpublished, and ResetResourceTablesForNewEpoch.
+    {
+        DeviceDesc desc{};
+        desc.uploadRingBytes = 4096;
+        LedgerProbeDevice probe(allocator.Context(), desc);
+        NOVA_CHECK(context, probe.IsInitialized());
+        probe.AddComputePipeline(2048);
+        probe.AddComputePipeline(4096);
+        const RhiResourceLedgerSnapshot compSnap = probe.QueryResourceLedger();
+        NOVA_CHECK(context, compSnap.At(RhiResourceCategory::ComputePipeline).liveCount == 2 &&
+                                   compSnap.At(RhiResourceCategory::ComputePipeline).liveBytes == 6144 &&
+                                   compSnap.At(RhiResourceCategory::ComputePipeline).peakCount == 2 &&
+                                   compSnap.At(RhiResourceCategory::ComputePipeline).peakBytes == 6144);
+        probe.RemoveComputePipeline(2048);
+        NOVA_CHECK(context, probe.QueryResourceLedger().At(RhiResourceCategory::ComputePipeline).liveCount == 1 &&
+                                   probe.QueryResourceLedger().At(RhiResourceCategory::ComputePipeline).liveBytes ==
+                                           4096);
+
+        BufferDesc bDesc{};
+        bDesc.usage = BufferUsage::Vertex | BufferUsage::CopyDst;
+        bDesc.size = 512;
+        const Result<BufferHandle> tempBuf = probe.CreateBuffer(bDesc);
+        NOVA_CHECK(context, tempBuf.IsOk());
+        probe.DiscardBufferUnpublished(tempBuf.Value());
+        NOVA_CHECK(context, probe.QueryResourceLedger().At(RhiResourceCategory::Buffer).liveCount == 0 &&
+                                   probe.QueryResourceLedger().At(RhiResourceCategory::Buffer).totalCreated == 1 &&
+                                   probe.QueryResourceLedger().At(RhiResourceCategory::Buffer).totalDestroyed == 1);
+
+        // Create a live buffer and reset to a new epoch.
+        const Result<BufferHandle> epochBuf = probe.CreateBuffer(bDesc);
+        NOVA_CHECK(context, epochBuf.IsOk());
+        const u32 oldEpoch = probe.GetEpoch();
+        const u32 newEpoch = LedgerProbeDevice::NextEpochForTest();
+        NOVA_CHECK(context, newEpoch != 0 && newEpoch != oldEpoch);
+        NOVA_CHECK(context, probe.ResetEpochForTest(newEpoch));
+        const RhiResourceLedgerSnapshot postReset = probe.QueryResourceLedger();
+        NOVA_CHECK(context, postReset.deviceEpoch == newEpoch && !postReset.HasLeaks() &&
+                                   postReset.totalLiveCount == 0 && postReset.totalLiveBytes == 0 &&
+                                   postReset.At(RhiResourceCategory::Buffer).totalCreated == 2 &&
+                                   postReset.At(RhiResourceCategory::Buffer).totalDestroyed == 2 &&
+                                   postReset.At(RhiResourceCategory::ComputePipeline).totalCreated == 2 &&
+                                   postReset.At(RhiResourceCategory::ComputePipeline).totalDestroyed == 2);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Gpu10DeferredBackpressureAndForcedFlush(TestContext& context) {
+    TestAllocator allocator;
+    // Standalone DeferredDeletionQueue backpressure, peak depth, and partial/full forced drain.
+    {
+        DeferredDeletionQueue queue;
+        NOVA_CHECK(context, queue.Initialize(allocator.Context(), 4).IsOk());
+        NOVA_CHECK(context, queue.UtilizationPercent() == 0 && !queue.IsBackpressured(75) &&
+                                   queue.PeakDepth() == 0 && queue.ForcedDrainCount() == 0 &&
+                                   queue.EnqueueRejectCount() == 0);
+
+        NOVA_CHECK(context, queue.Enqueue(1, ResourceKind::Buffer, 0x101, 1, SubmissionToken{5, 1}, 512).IsOk());
+        NOVA_CHECK(context, queue.Enqueue(2, ResourceKind::Texture, 0x102, 2, SubmissionToken{5, 1}, 2048).IsOk());
+        NOVA_CHECK(context, queue.Enqueue(3, ResourceKind::ShaderModule, 0x103, 3, SubmissionToken{6, 1}, 128).IsOk());
+        NOVA_CHECK(context, queue.PendingCount() == 3 && queue.PendingBytes() == 2688 &&
+                                   queue.PeakDepth() == 3 && queue.UtilizationPercent() == 75 &&
+                                   queue.IsBackpressured(75) && !queue.IsBackpressured(80));
+        NOVA_CHECK(context, queue.PendingCountForCategory(RhiResourceCategory::Buffer) == 1 &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Buffer) == 512 &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Texture) == 1 &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Texture) == 2048 &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::ShaderModule) == 1 &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::ShaderModule) == 128);
+
+        NOVA_CHECK(context, queue.Enqueue(4, ResourceKind::Buffer, 0x104, 4, SubmissionToken{6, 1}, 256).IsOk());
+        NOVA_CHECK(context, queue.PendingCount() == 4 && queue.PeakDepth() == 4 &&
+                                   queue.UtilizationPercent() == 100 && queue.IsBackpressured(100));
+
+        // Full queue rejects without mutating pending accounting.
+        NOVA_CHECK(context, queue.Enqueue(5, ResourceKind::Buffer, 0x105, 5, SubmissionToken{7, 1}, 64).Code() ==
+                                   ErrorCode::OutOfCapacity);
+        NOVA_CHECK(context, queue.EnqueueRejectCount() == 1 && queue.PendingCount() == 4 &&
+                                   queue.PendingBytes() == 2944);
+
+        // Partial forced drain removes oldest 2 in FIFO order.
+        DeletionProbe probe{};
+        NOVA_CHECK(context, queue.ForceDrainOldest(0, &DeletionCollectCallback, &probe) == 0 &&
+                                   queue.ForcedDrainCount() == 0);
+        NOVA_CHECK(context, queue.ForceDrainOldest(2, &DeletionCollectCallback, &probe) == 2);
+        NOVA_CHECK(context, probe.count == 2 && probe.ids[0] == 1 && probe.ids[1] == 2);
+        NOVA_CHECK(context, queue.PendingCount() == 2 && queue.PendingBytes() == 384 &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Buffer) == 1 &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Buffer) == 256 &&
+                                   queue.PendingCountForCategory(RhiResourceCategory::Texture) == 0 &&
+                                   queue.PendingBytesForCategory(RhiResourceCategory::Texture) == 0 &&
+                                   queue.ForcedDrainCount() == 1 && queue.PeakDepth() == 4);
+
+        // Enqueue after partial drain compacts destroyed records with zero heap allocations.
+        const uint64_t allocBeforeCompact = allocator.Attempts();
+        NOVA_CHECK(context, queue.Enqueue(5, ResourceKind::Buffer, 0x105, 5, SubmissionToken{7, 1}, 64).IsOk());
+        NOVA_CHECK(context, allocator.Attempts() == allocBeforeCompact);
+        NOVA_CHECK(context, queue.PendingCount() == 3 && queue.PendingBytes() == 448);
+
+        // Full forced drain clears remaining records in FIFO order; second call is a no-op.
+        NOVA_CHECK(context, queue.ForceDrain(&DeletionCollectCallback, &probe) == 3);
+        NOVA_CHECK(context, probe.count == 5 && probe.ids[2] == 3 && probe.ids[3] == 4 && probe.ids[4] == 5);
+        NOVA_CHECK(context, queue.PendingCount() == 0 && queue.PendingBytes() == 0 &&
+                                   queue.ForcedDrainCount() == 2 && queue.PeakDepth() == 4);
+        NOVA_CHECK(context, queue.ForceDrain(&DeletionCollectCallback, &probe) == 0 &&
+                                   queue.ForcedDrainCount() == 2);
+    }
+
+    // End-to-end DeviceBase deferred deletion backpressure & forced flush.
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        const Result<SubmissionToken> inFlight = SubmitEmpty(*device, allocator.Context());
+        NOVA_CHECK(context, inFlight.IsOk());
+
+        const size_t capacity = device->GetDeferredDeletionQueue().Capacity();
+        NOVA_CHECK(context, capacity >= 32u);
+        BufferDesc bDesc{};
+        bDesc.usage = BufferUsage::Vertex | BufferUsage::CopyDst;
+        bDesc.size = 64;
+
+        for (size_t i = 0; i < capacity; ++i) {
+            const Result<BufferHandle> h = device->CreateBuffer(bDesc);
+            if (h.IsErr() || device->DestroyBuffer(h.Value()).IsErr()) {
+                NOVA_CHECK(context, false);
+                return;
+            }
+        }
+        NOVA_CHECK(context, device->IsDeferredQueueBackpressured(75) && device->IsDeferredQueueBackpressured(100));
+
+        // One more live buffer cannot enter the full deferred queue.
+        const Result<BufferHandle> overflowBuf = device->CreateBuffer(bDesc);
+        NOVA_CHECK(context, overflowBuf.IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(overflowBuf.Value()).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(context, device->GetDeferredDeletionQueue().EnqueueRejectCount() == 1);
+
+        const RhiResourceLedgerSnapshot saturated = device->QueryResourceLedger();
+        NOVA_CHECK(context, saturated.At(RhiResourceCategory::Buffer).liveCount == 1 &&
+                                   saturated.At(RhiResourceCategory::Buffer).liveBytes == 64 &&
+                                   saturated.At(RhiResourceCategory::Buffer).pendingDeferredCount == capacity &&
+                                   saturated.At(RhiResourceCategory::Buffer).pendingDeferredBytes == capacity * 64u &&
+                                   saturated.peakDeferredQueueDepth == capacity &&
+                                   saturated.forcedDrainCount == 0);
+
+        // Partial forced flush relieves backpressure so overflowBuf can retire.
+        const size_t partialDrained = device->ForceDrainOldestDeferredDeletions(16);
+        NOVA_CHECK(context, partialDrained == 16);
+        NOVA_CHECK(context, device->DestroyBuffer(overflowBuf.Value()).IsOk());
+        const RhiResourceLedgerSnapshot midSnap = device->QueryResourceLedger();
+        NOVA_CHECK(context, midSnap.forcedDrainCount == 1 &&
+                                   midSnap.At(RhiResourceCategory::Buffer).liveCount == 0 &&
+                                   midSnap.At(RhiResourceCategory::Buffer).pendingDeferredCount == capacity - 15u &&
+                                   midSnap.At(RhiResourceCategory::Buffer).totalDestroyed == 16u);
+
+        // Full forced flush drains the rest deterministically.
+        const size_t restDrained = device->ForceDrainDeferredDeletions();
+        NOVA_CHECK(context, restDrained == capacity - 15u);
+        NOVA_CHECK(context, device->ForceDrainDeferredDeletions() == 0);
+        const RhiResourceLedgerSnapshot drained = device->QueryResourceLedger();
+        NOVA_CHECK(context, !drained.HasLeaks() && drained.totalLiveCount == 0 &&
+                                   drained.totalPendingDeferredCount == 0 &&
+                                   drained.totalPendingDeferredBytes == 0 &&
+                                   drained.peakDeferredQueueDepth == capacity &&
+                                   drained.forcedDrainCount == 2 &&
+                                   drained.At(RhiResourceCategory::Buffer).totalCreated == capacity + 1u &&
+                                   drained.At(RhiResourceCategory::Buffer).totalDestroyed == capacity + 1u);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Gpu11DeviceLostDeferredDrainAndLeakAttrib(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+
+        BufferDesc b1Desc{};
+        b1Desc.usage = BufferUsage::Vertex | BufferUsage::CopyDst;
+        b1Desc.size = 128;
+        BufferDesc b2Desc = b1Desc;
+        b2Desc.size = 256;
+        const Result<BufferHandle> retiredBuf = device->CreateBuffer(b1Desc);
+        const Result<BufferHandle> leakedBuf = device->CreateBuffer(b2Desc);
+        const Result<TextureHandle> leakedTex =
+                device->CreateTexture(ColorTextureDesc(64, 64, Format::RGBA8Unorm));
+        NOVA_CHECK(context, retiredBuf.IsOk() && leakedBuf.IsOk() && leakedTex.IsOk());
+
+        const Result<SubmissionToken> token = SubmitEmpty(*device, allocator.Context());
+        NOVA_CHECK(context, token.IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(retiredBuf.Value()).IsOk());
+
+        const RhiResourceLedgerSnapshot preLost = device->QueryResourceLedger();
+        NOVA_CHECK(context, preLost.totalLiveCount == 2 && preLost.totalLiveBytes == 256 + 16384 &&
+                                   preLost.totalPendingDeferredCount == 1 &&
+                                   preLost.totalPendingDeferredBytes == 128 &&
+                                   preLost.forcedDrainCount == 0);
+
+        // Device loss forces immediate drain of pending deferred deletions while retaining
+        // live resource leak attribution for post-mortem diagnostics.
+        device->SimulateDeviceLost(ErrorCode::DeviceLost);
+        const RhiResourceLedgerSnapshot postLost = device->QueryResourceLedger();
+        NOVA_CHECK(context, device->PendingDeferredCount() == 0);
+        NOVA_CHECK(context, postLost.totalPendingDeferredCount == 0 &&
+                                   postLost.totalPendingDeferredBytes == 0 &&
+                                   postLost.peakDeferredQueueDepth == 1 &&
+                                   postLost.forcedDrainCount == 1);
+        NOVA_CHECK(context, postLost.HasLeaks() && postLost.totalLiveCount == 2 &&
+                                   postLost.totalLiveBytes == 256 + 16384 &&
+                                   postLost.At(RhiResourceCategory::Buffer).liveCount == 1 &&
+                                   postLost.At(RhiResourceCategory::Buffer).liveBytes == 256 &&
+                                   postLost.At(RhiResourceCategory::Buffer).totalCreated == 2 &&
+                                   postLost.At(RhiResourceCategory::Buffer).totalDestroyed == 1 &&
+                                   postLost.At(RhiResourceCategory::Texture).liveCount == 1 &&
+                                   postLost.At(RhiResourceCategory::Texture).liveBytes == 16384);
+
+        char summary[512]{};
+        const size_t written = device->FormatLeakSummary(summary, sizeof(summary));
+        NOVA_CHECK(context, written > 0 && written == strlen(summary));
+        NOVA_CHECK(context, strstr(summary, "status=LEAK") != nullptr &&
+                                   strstr(summary, "pending=0") != nullptr &&
+                                   strstr(summary, "forced_drains=1") != nullptr &&
+                                   strstr(summary, "Buffer(live=1,bytes=256") != nullptr &&
+                                   strstr(summary, "Texture(live=1,bytes=16384") != nullptr);
+    }
+
+    // Device loss with empty deferred queue must not spuriously increment forcedDrainCount.
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsOk()) {
+            created.Value()->SimulateDeviceLost(ErrorCode::DeviceLost);
+            const RhiResourceLedgerSnapshot snap = created.Value()->QueryResourceLedger();
+            NOVA_CHECK(context, snap.forcedDrainCount == 0 && !snap.HasLeaks());
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Gpu12LeakSummaryFormattingAndBounds(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+
+        // Null / zero / single-byte edge cases.
+        NOVA_CHECK(context, device->FormatLeakSummary(nullptr, 0) == 0);
+        NOVA_CHECK(context, device->FormatLeakSummary(nullptr, 64) == 0);
+        char tiny[4] = {0x5A, 0x5A, 0x5A, 0x5A};
+        NOVA_CHECK(context, device->FormatLeakSummary(tiny, 0) == 0 && tiny[0] == 0x5A);
+        NOVA_CHECK(context, device->FormatLeakSummary(tiny, 1) == 0 && tiny[0] == '\0' && tiny[1] == 0x5A);
+
+        // Clean report uses zero heap allocations.
+        char cleanBuf[512]{};
+        const uint64_t allocBeforeFormat = allocator.Attempts();
+        const size_t cleanLen = device->FormatLeakSummary(cleanBuf, sizeof(cleanBuf));
+        NOVA_CHECK(context, allocator.Attempts() == allocBeforeFormat);
+        NOVA_CHECK(context, cleanLen > 0 && cleanLen == strlen(cleanBuf) && cleanLen < sizeof(cleanBuf));
+        NOVA_CHECK(context, strstr(cleanBuf, "rhi_ledger epoch=") != nullptr &&
+                                   strstr(cleanBuf, "status=CLEAN") != nullptr &&
+                                   strstr(cleanBuf, "live=0 live_bytes=0 pending=0 pending_bytes=0") != nullptr &&
+                                   strstr(cleanBuf, "status=LEAK") == nullptr &&
+                                   strstr(cleanBuf, " | ") == nullptr);
+
+        // Create mixed live + pending deferred resources for full leak attribution summary.
+        BufferDesc liveBufDesc{};
+        liveBufDesc.usage = BufferUsage::Vertex | BufferUsage::CopyDst;
+        liveBufDesc.size = 512;
+        BufferDesc pendingBufDesc = liveBufDesc;
+        pendingBufDesc.size = 128;
+        const Result<BufferHandle> liveBuf = device->CreateBuffer(liveBufDesc);
+        const Result<BufferHandle> pendingBuf = device->CreateBuffer(pendingBufDesc);
+        const Result<TextureHandle> liveTex =
+                device->CreateTexture(ColorTextureDesc(16, 16, Format::RGBA8Unorm));
+        SamplerDesc sampDesc{};
+        const Result<SamplerHandle> liveSamp = device->CreateSampler(sampDesc);
+        NOVA_CHECK(context, liveBuf.IsOk() && pendingBuf.IsOk() && liveTex.IsOk() && liveSamp.IsOk());
+
+        const Result<SubmissionToken> token = SubmitEmpty(*device, allocator.Context());
+        NOVA_CHECK(context, token.IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(pendingBuf.Value()).IsOk());
+
+        char fullLeak[512]{};
+        const uint64_t allocBeforeLeakFmt = allocator.Attempts();
+        const size_t fullLen = device->FormatLeakSummary(fullLeak, sizeof(fullLeak));
+        NOVA_CHECK(context, allocator.Attempts() == allocBeforeLeakFmt);
+        NOVA_CHECK(context, fullLen > 0 && fullLen == strlen(fullLeak) && fullLen < sizeof(fullLeak));
+        NOVA_CHECK(context, strstr(fullLeak, "status=LEAK") != nullptr &&
+                                   strstr(fullLeak, "live=3 live_bytes=1536 pending=1 pending_bytes=128") != nullptr &&
+                                   strstr(fullLeak, "Buffer(live=1,bytes=512,pending=1,pbytes=128,peak=2,created=2,destroyed=0)") != nullptr &&
+                                   strstr(fullLeak, "Texture(live=1,bytes=1024,pending=0,pbytes=0,peak=1,created=1,destroyed=0)") != nullptr &&
+                                   strstr(fullLeak, "Sampler(live=1,bytes=0,pending=0,pbytes=0,peak=1,created=1,destroyed=0)") != nullptr &&
+                                   strstr(fullLeak, "Swapchain(") == nullptr &&
+                                   strstr(fullLeak, "RenderPipeline(") == nullptr);
+
+        // Bounded truncation safety across small capacities with trailing canary guard.
+        const size_t caps[] = {2, 8, 16, 32, 64, 100};
+        for (size_t c = 0; c < sizeof(caps) / sizeof(caps[0]); ++c) {
+            const size_t cap = caps[c];
+            char guarded[128];
+            memset(guarded, 0x3F, sizeof(guarded));
+            const size_t written = device->FormatLeakSummary(guarded, cap);
+            NOVA_CHECK(context, written == cap - 1u && guarded[written] == '\0' && strlen(guarded) == written);
+            NOVA_CHECK(context, memcmp(guarded, fullLeak, written) == 0);
+            NOVA_CHECK(context, guarded[cap] == 0x3F && guarded[sizeof(guarded) - 1u] == 0x3F);
+        }
+
+        // Destroy remaining 3 live resources while token is still in-flight (queue depth 1 -> 4),
+        // then complete all submissions -> clean zero-leak summary with peak_q=4.
+        NOVA_CHECK(context, device->DestroySampler(liveSamp.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTexture(liveTex.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(liveBuf.Value()).IsOk());
+        device->CompleteAllSubmissions();
+        char postClean[512]{};
+        const size_t postLen = device->FormatLeakSummary(postClean, sizeof(postClean));
+        NOVA_CHECK(context, postLen > 0 && !device->QueryResourceLedger().HasLeaks() &&
+                                   strstr(postClean, "status=CLEAN") != nullptr &&
+                                   strstr(postClean, "live=0 live_bytes=0 pending=0 pending_bytes=0") != nullptr &&
+                                   strstr(postClean, "peak_q=4") != nullptr);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Gpu13SubmissionWrittenTrackingOomSafety(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context(), 16384);
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+
+        // Staging buffer (written) and unwritten buffer (for erase/split tests).
+        BufferDesc stagingDesc{};
+        stagingDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+        stagingDesc.size = 1024;
+        const Result<BufferHandle> stagingBuf = device->CreateBuffer(stagingDesc);
+        const Result<BufferHandle> unwrittenBuf = device->CreateBuffer(stagingDesc);
+        NOVA_CHECK(context, stagingBuf.IsOk() && unwrittenBuf.IsOk());
+        if (stagingBuf.IsErr() || unwrittenBuf.IsErr()) {
+            return;
+        }
+        u8 pixels[1024];
+        memset(pixels, 0x5C, sizeof(pixels));
+        NOVA_CHECK(context, device->WriteBuffer(stagingBuf.Value(), 0, Span<const u8>(pixels, sizeof(pixels))).IsOk());
+
+        TextureDesc texDesc = ColorTextureDesc(16, 16, Format::RGBA8Unorm);
+        texDesc.usage = TextureUsage::CopyDst | TextureUsage::Sampled | TextureUsage::ColorAttachment;
+        const Result<TextureHandle> texA = device->CreateTexture(texDesc);
+        const Result<TextureHandle> texB = device->CreateTexture(texDesc);
+        const Result<TextureHandle> texC = device->CreateTexture(texDesc);
+        const Result<TextureHandle> texSplit = device->CreateTexture(texDesc);
+        const Result<TextureHandle> texPass = device->CreateTexture(texDesc);
+        NOVA_CHECK(context, texA.IsOk() && texB.IsOk() && texC.IsOk() && texSplit.IsOk() && texPass.IsOk());
+        if (texA.IsErr() || texB.IsErr() || texC.IsErr() || texSplit.IsErr() || texPass.IsErr()) {
+            return;
+        }
+        const Result<TextureViewHandle> passView = device->CreateTextureView(texPass.Value(), TextureViewDesc{});
+        NOVA_CHECK(context, passView.IsOk());
+        if (passView.IsErr()) {
+            return;
+        }
+
+        // Verify leak ledger tracks all live resources accurately prior to OOM faults.
+        const RhiResourceLedgerSnapshot ledgerBefore = device->QueryResourceLedger();
+        NOVA_CHECK(context, ledgerBefore.At(RhiResourceCategory::Buffer).liveCount == 2u &&
+                                   ledgerBefore.At(RhiResourceCategory::Buffer).liveBytes == 2048u &&
+                                   ledgerBefore.At(RhiResourceCategory::Texture).liveCount == 5u &&
+                                   ledgerBefore.At(RhiResourceCategory::Texture).liveBytes == 5u * 1024u);
+
+        auto makeCopyDesc = [](BufferHandle src, TextureHandle dst, Origin3D origin, Extent3D extent, u32 bytesPerRow,
+                               u32 rowsPerImage) noexcept {
+            BufferTextureCopy copy{};
+            copy.buffer = src;
+            copy.bufferOffset = 0u;
+            copy.bytesPerRow = bytesPerRow;
+            copy.rowsPerImage = rowsPerImage;
+            copy.texture = dst;
+            copy.mipLevel = 0u;
+            copy.arrayLayer = 0u;
+            copy.origin = origin;
+            copy.extent = extent;
+            return copy;
+        };
+
+        auto encodeFullCopy = [&](BufferHandle src, TextureHandle dst) -> Result<CommandBuffer> {
+            CommandEncoder enc;
+            CommandEncoderDescriptor encDesc{};
+            encDesc.arenaCapacityBytes = 1024;
+            const Result<void> init = enc.Initialize(*device, allocator.Context(), encDesc);
+            if (init.IsErr()) {
+                return Result<CommandBuffer>::Failure(init.GetError());
+            }
+            const Result<void> cp =
+                    enc.CopyBufferToTexture(makeCopyDesc(src, dst, Origin3D{0, 0, 0}, Extent3D{16, 16, 1}, 64, 16));
+            if (cp.IsErr()) {
+                return Result<CommandBuffer>::Failure(cp.GetError());
+            }
+            return enc.Finish();
+        };
+
+        // 1. Single CopyBufferToTexture OOM: Submit must fail with OutOfMemory, never succeed
+        // while leaving IsTextureSubresourceWritten == false, and leak 0 reservation blocks.
+        Result<CommandBuffer> cbTexA = encodeFullCopy(stagingBuf.Value(), texA.Value());
+        NOVA_CHECK(context, cbTexA.IsOk());
+        if (cbTexA.IsErr()) {
+            return;
+        }
+        const uint64_t blocksPreA = allocator.ActiveBlocks();
+        const uint64_t bytesPreA = allocator.ActiveBytes();
+        const u64 tokenPreA = device->LastSubmittedToken().value;
+        allocator.FailNext();
+        const Result<SubmissionToken> oomSubmitA = device->Submit(cbTexA.Value());
+        allocator.AllowAll();
+        NOVA_CHECK(context, oomSubmitA.IsErr() && oomSubmitA.Code() == ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, device->LastSubmittedToken().value == tokenPreA);
+        NOVA_CHECK(context, !device->IsTextureSubresourceWritten(texA.Value(), 0, 0));
+        NOVA_CHECK(context, allocator.ActiveBlocks() == blocksPreA && allocator.ActiveBytes() == bytesPreA);
+
+        // Retry with allocation enabled -> succeeds and marks subresource written.
+        const Result<SubmissionToken> okSubmitA = device->Submit(cbTexA.Value());
+        NOVA_CHECK(context, okSubmitA.IsOk());
+        NOVA_CHECK(context, device->IsTextureSubresourceWritten(texA.Value(), 0, 0));
+
+        // Steady-state re-upload onto an already-covered full subresource requires 0 allocations.
+        allocator.FailAll();
+        const Result<SubmissionToken> steadyReupload = device->Submit(cbTexA.Value());
+        allocator.AllowAll();
+        NOVA_CHECK(context, steadyReupload.IsOk());
+        NOVA_CHECK(context, device->IsTextureSubresourceWritten(texA.Value(), 0, 0));
+
+        // 2. Multi-target rollback: texB reserves then texC OOMs -> texB's empty reservation rolls back.
+        Result<CommandBuffer> cbTwoTex = Result<CommandBuffer>::Failure(Error{});
+        {
+            CommandEncoder enc;
+            CommandEncoderDescriptor encDesc{};
+            encDesc.arenaCapacityBytes = 1024;
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), encDesc).IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToTexture(makeCopyDesc(stagingBuf.Value(), texB.Value(),
+                                                                     Origin3D{0, 0, 0}, Extent3D{16, 16, 1}, 64, 16))
+                                        .IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToTexture(makeCopyDesc(stagingBuf.Value(), texC.Value(),
+                                                                     Origin3D{0, 0, 0}, Extent3D{16, 16, 1}, 64, 16))
+                                        .IsOk());
+            cbTwoTex = enc.Finish();
+        }
+        NOVA_CHECK(context, cbTwoTex.IsOk());
+        if (cbTwoTex.IsOk()) {
+            const uint64_t blocksPreBC = allocator.ActiveBlocks();
+            const uint64_t bytesPreBC = allocator.ActiveBytes();
+            const u64 tokenPreBC = device->LastSubmittedToken().value;
+            // Fail the 2nd allocation (texB succeeds, texC OOMs).
+            allocator.FailOnAttempt(allocator.Attempts() + 2u);
+            const Result<SubmissionToken> oomBC = device->Submit(cbTwoTex.Value());
+            allocator.AllowAll();
+            NOVA_CHECK(context, oomBC.IsErr() && oomBC.Code() == ErrorCode::OutOfMemory);
+            NOVA_CHECK(context, device->LastSubmittedToken().value == tokenPreBC);
+            NOVA_CHECK(context, !device->IsTextureSubresourceWritten(texB.Value(), 0, 0) &&
+                                       !device->IsTextureSubresourceWritten(texC.Value(), 0, 0));
+            NOVA_CHECK(context, allocator.ActiveBlocks() == blocksPreBC && allocator.ActiveBytes() == bytesPreBC);
+
+            NOVA_CHECK(context, device->Submit(cbTwoTex.Value()).IsOk());
+            NOVA_CHECK(context, device->IsTextureSubresourceWritten(texB.Value(), 0, 0) &&
+                                       device->IsTextureSubresourceWritten(texC.Value(), 0, 0));
+        }
+
+        // 3. Multi-region CopyBufferToTexture in a single CB pre-reserves all regions before Publish.
+        Result<CommandBuffer> cbSplitTex = Result<CommandBuffer>::Failure(Error{});
+        {
+            CommandEncoder enc;
+            CommandEncoderDescriptor encDesc{};
+            encDesc.arenaCapacityBytes = 1024;
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), encDesc).IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToTexture(makeCopyDesc(stagingBuf.Value(), texSplit.Value(),
+                                                                     Origin3D{0, 0, 0}, Extent3D{8, 16, 1}, 32, 16))
+                                        .IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToTexture(makeCopyDesc(stagingBuf.Value(), texSplit.Value(),
+                                                                     Origin3D{8, 0, 0}, Extent3D{8, 16, 1}, 32, 16))
+                                        .IsOk());
+            cbSplitTex = enc.Finish();
+        }
+        NOVA_CHECK(context, cbSplitTex.IsOk());
+        if (cbSplitTex.IsOk()) {
+            allocator.FailAll();
+            NOVA_CHECK(context, device->Submit(cbSplitTex.Value()).Code() == ErrorCode::OutOfMemory);
+            allocator.AllowAll();
+            NOVA_CHECK(context, !device->IsTextureSubresourceWritten(texSplit.Value(), 0, 0));
+            NOVA_CHECK(context, device->Submit(cbSplitTex.Value()).IsOk());
+            NOVA_CHECK(context, device->IsTextureSubresourceWritten(texSplit.Value(), 0, 0));
+        }
+
+        // 4. BeginRenderPass Clear+Store pre-reserves writtenRegions before Publish.
+        Result<CommandBuffer> cbPass = Result<CommandBuffer>::Failure(Error{});
+        {
+            CommandEncoder enc;
+            CommandEncoderDescriptor encDesc{};
+            encDesc.arenaCapacityBytes = 1024;
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), encDesc).IsOk());
+            RenderPassColorAttachment colorAtt{};
+            colorAtt.view = passView.Value();
+            colorAtt.loadOp = LoadOp::Clear;
+            colorAtt.storeOp = StoreOp::Store;
+            RenderPassDesc passDesc{};
+            passDesc.colorAttachments = Span<const RenderPassColorAttachment>(&colorAtt, 1);
+            NOVA_CHECK(context, enc.BeginRenderPass(passDesc).IsOk());
+            NOVA_CHECK(context, enc.EndRenderPass().IsOk());
+            cbPass = enc.Finish();
+        }
+        NOVA_CHECK(context, cbPass.IsOk());
+        if (cbPass.IsOk()) {
+            allocator.FailAll();
+            NOVA_CHECK(context, device->Submit(cbPass.Value()).Code() == ErrorCode::OutOfMemory);
+            allocator.AllowAll();
+            NOVA_CHECK(context, !device->IsTextureSubresourceWritten(texPass.Value(), 0, 0));
+            NOVA_CHECK(context, device->Submit(cbPass.Value()).IsOk());
+            NOVA_CHECK(context, device->IsTextureSubresourceWritten(texPass.Value(), 0, 0));
+        }
+
+        // 5. EraseCommittedTextureRegion OOM safety: cutting center hole out of texA needs 4 remainder pieces.
+        Result<CommandBuffer> cbErase = Result<CommandBuffer>::Failure(Error{});
+        {
+            CommandEncoder enc;
+            CommandEncoderDescriptor encDesc{};
+            encDesc.arenaCapacityBytes = 1024;
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), encDesc).IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToTexture(makeCopyDesc(unwrittenBuf.Value(), texA.Value(),
+                                                                     Origin3D{4, 4, 0}, Extent3D{8, 8, 1}, 32, 8))
+                                        .IsOk());
+            cbErase = enc.Finish();
+        }
+        NOVA_CHECK(context, cbErase.IsOk());
+        if (cbErase.IsOk()) {
+            allocator.FailAll();
+            NOVA_CHECK(context, device->Submit(cbErase.Value()).Code() == ErrorCode::OutOfMemory);
+            allocator.AllowAll();
+            NOVA_CHECK(context, device->IsTextureSubresourceWritten(texA.Value(), 0, 0));
+            NOVA_CHECK(context, device->Submit(cbErase.Value()).IsOk());
+            NOVA_CHECK(context, !device->IsTextureRegionWritten(texA.Value(), 0, 0, TextureAspect::Color,
+                                                                Origin3D{4, 4, 0}, Extent3D{8, 8, 1}));
+            NOVA_CHECK(context, device->IsTextureRegionWritten(texA.Value(), 0, 0, TextureAspect::Color,
+                                                               Origin3D{0, 0, 0}, Extent3D{4, 16, 1}));
+            NOVA_CHECK(context, device->IsTextureRegionWritten(texA.Value(), 0, 0, TextureAspect::Color,
+                                                               Origin3D{12, 0, 0}, Extent3D{4, 16, 1}));
+        }
+
+        // 6. CopyBufferToBuffer split + self-copy OOM safety (SubtractBufferValidRange + MergeBufferValidRange).
+        BufferDesc bufDesc{};
+        bufDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+        bufDesc.size = 256;
+        const Result<BufferHandle> splitDst = device->CreateBuffer(bufDesc);
+        NOVA_CHECK(context, splitDst.IsOk());
+        if (splitDst.IsOk()) {
+            NOVA_CHECK(context, device->WriteBuffer(splitDst.Value(), 0, Span<const u8>(pixels, 256)).IsOk());
+            Result<CommandBuffer> cbBufSplit = Result<CommandBuffer>::Failure(Error{});
+            {
+                CommandEncoder enc;
+                CommandEncoderDescriptor encDesc{};
+                encDesc.arenaCapacityBytes = 1024;
+                NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), encDesc).IsOk());
+                NOVA_CHECK(context, enc.CopyBufferToBuffer(unwrittenBuf.Value(), 0, splitDst.Value(), 64, 64).IsOk());
+                cbBufSplit = enc.Finish();
+            }
+            NOVA_CHECK(context, cbBufSplit.IsOk());
+            if (cbBufSplit.IsOk()) {
+                allocator.FailAll();
+                NOVA_CHECK(context, device->Submit(cbBufSplit.Value()).Code() == ErrorCode::OutOfMemory);
+                allocator.AllowAll();
+                NOVA_CHECK(context, device->IsBufferRangeWritten(splitDst.Value(), 0, 256));
+                NOVA_CHECK(context, device->Submit(cbBufSplit.Value()).IsOk());
+                NOVA_CHECK(context, device->IsBufferRangeWritten(splitDst.Value(), 0, 64) &&
+                                           !device->IsBufferRangeWritten(splitDst.Value(), 64, 64) &&
+                                           device->IsBufferRangeWritten(splitDst.Value(), 128, 128));
+            }
+            // Self-copy from fragmented [0, 128) -> [128, 256) with zero scratch heap allocations in PublishSubmission.
+            Result<CommandBuffer> cbSelfCopy = Result<CommandBuffer>::Failure(Error{});
+            {
+                CommandEncoder enc;
+                CommandEncoderDescriptor encDesc{};
+                encDesc.arenaCapacityBytes = 1024;
+                NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), encDesc).IsOk());
+                NOVA_CHECK(context, enc.CopyBufferToBuffer(splitDst.Value(), 0, splitDst.Value(), 128, 128).IsOk());
+                cbSelfCopy = enc.Finish();
+            }
+            NOVA_CHECK(context, cbSelfCopy.IsOk());
+            if (cbSelfCopy.IsOk()) {
+                allocator.FailAll();
+                NOVA_CHECK(context, device->Submit(cbSelfCopy.Value()).Code() == ErrorCode::OutOfMemory);
+                allocator.AllowAll();
+                NOVA_CHECK(context, device->Submit(cbSelfCopy.Value()).IsOk());
+                NOVA_CHECK(context, device->IsBufferRangeWritten(splitDst.Value(), 0, 64) &&
+                                           !device->IsBufferRangeWritten(splitDst.Value(), 64, 64) &&
+                                           device->IsBufferRangeWritten(splitDst.Value(), 128, 64) &&
+                                           !device->IsBufferRangeWritten(splitDst.Value(), 192, 64));
+            }
+            NOVA_CHECK(context, device->DestroyBuffer(splitDst.Value()).IsOk());
+        }
+
+        // Release remaining live resources and confirm clean ledger + zero leaks.
+        NOVA_CHECK(context, device->DestroyTextureView(passView.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTexture(texPass.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTexture(texSplit.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTexture(texC.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTexture(texB.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyTexture(texA.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(unwrittenBuf.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyBuffer(stagingBuf.Value()).IsOk());
+        device->CompleteAllSubmissions();
+        const RhiResourceLedgerSnapshot finalSnap = device->QueryResourceLedger();
+        NOVA_CHECK(context, !finalSnap.HasLeaks() && finalSnap.totalLiveCount == 0u &&
+                                   finalSnap.totalPendingDeferredCount == 0u);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunResourceTests(TestContext& context) {
@@ -835,6 +1661,16 @@ void RunResourceTests(TestContext& context) {
     RunCase(context, "GPU-07 submission tokens and fence handles", Gpu07SubmissionTokensAndFences);
     RunCase(context, "GPU-08 fence-gated deferred deletion three-frame delay and FIFO reclamation",
             Gpu08DeferredDeletion);
+    RunCase(context, "GPU-09 resource ledger lifecycle accounting and peak tracking",
+            Gpu09ResourceLedgerLifecycleAndPeaks);
+    RunCase(context, "GPU-10 deferred deletion backpressure, peak depth and forced flush",
+            Gpu10DeferredBackpressureAndForcedFlush);
+    RunCase(context, "GPU-11 device-lost deferred drain and post-loss leak attribution",
+            Gpu11DeviceLostDeferredDrainAndLeakAttrib);
+    RunCase(context, "GPU-12 leak detection summary formatting bounds and zero-leak report",
+            Gpu12LeakSummaryFormattingAndBounds);
+    RunCase(context, "GPU-13 submission written-region tracking OOM safety and ledger integrity",
+            Gpu13SubmissionWrittenTrackingOomSafety);
 }
 
 } // namespace nova::rhi::test

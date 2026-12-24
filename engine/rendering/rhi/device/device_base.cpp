@@ -129,6 +129,22 @@ std::atomic<u32> g_deviceEpochCounter{0};
     return false;
 }
 
+[[nodiscard]] bool SafeAddSizeLocal(size_t a, size_t b, size_t& out) noexcept {
+    if (a > static_cast<size_t>(-1) - b) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] bool SafeMulSizeLocal(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > static_cast<size_t>(-1) / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
 void MergeBufferValidRange(detail::PodVec<BufferValidRange>& ranges, AllocatorContext allocator, u64 offset, u64 size) noexcept {
     if (size == 0u) {
         return;
@@ -1164,12 +1180,169 @@ void DeviceBase::MarkDeviceLost(ErrorCode reason) noexcept {
     m_lost = true;
     m_lostReason = reason == ErrorCode::Ok ? ErrorCode::DeviceLost : reason;
     OnDeviceLostMarked(m_lostReason);
+    if (m_initialized && m_deferred.PendingCount() > 0u) {
+        (void)ForceDrainDeferredDeletions();
+    }
 }
 
 void DeviceBase::EnqueueAllDeferredForTeardown() noexcept {
     if (m_initialized) {
-        (void)m_deferred.DestroyAll(&DeviceBase::DeferredDestroyThunk, this);
+        (void)ForceDrainDeferredDeletions();
     }
+}
+
+size_t DeviceBase::ForceDrainDeferredDeletions() noexcept {
+    if (!m_initialized) {
+        return 0u;
+    }
+    const size_t drained = m_deferred.ForceDrain(&DeviceBase::DeferredDestroyThunk, this);
+    const u64 queuePeak = m_deferred.PeakDepth();
+    if (queuePeak > m_peakDeferredQueueDepth) {
+        m_peakDeferredQueueDepth = queuePeak;
+    }
+    return drained;
+}
+
+size_t DeviceBase::ForceDrainOldestDeferredDeletions(size_t maxCount) noexcept {
+    if (!m_initialized) {
+        return 0u;
+    }
+    const size_t drained = m_deferred.ForceDrainOldest(maxCount, &DeviceBase::DeferredDestroyThunk, this);
+    const u64 queuePeak = m_deferred.PeakDepth();
+    if (queuePeak > m_peakDeferredQueueDepth) {
+        m_peakDeferredQueueDepth = queuePeak;
+    }
+    return drained;
+}
+
+void DeviceBase::TrackExternalResourceCreated(RhiResourceCategory category, u64 byteSize) noexcept {
+    RecordLedgerCategoryCreate(category, byteSize);
+}
+
+void DeviceBase::TrackExternalResourceDestroyed(RhiResourceCategory category, u64 byteSize) noexcept {
+    RecordLedgerCategoryImmediateDestroy(category, byteSize);
+}
+
+RhiResourceLedgerSnapshot DeviceBase::QueryResourceLedger() const noexcept {
+    RhiResourceLedgerSnapshot snapshot{};
+    snapshot.deviceEpoch = m_epoch;
+    const u64 queuePeak = m_deferred.PeakDepth();
+    snapshot.peakDeferredQueueDepth = queuePeak > m_peakDeferredQueueDepth ? queuePeak : m_peakDeferredQueueDepth;
+    snapshot.forcedDrainCount = m_accumulatedForcedDrains + m_deferred.ForcedDrainCount();
+    for (size_t i = 0; i < kRhiResourceCategoryCount; ++i) {
+        const auto category = static_cast<RhiResourceCategory>(i);
+        RhiResourceCategoryStats& dst = snapshot.categories[i];
+        const LedgerCategoryState& src = m_ledger[i];
+        dst.liveCount = src.liveCount;
+        dst.liveBytes = src.liveBytes;
+        dst.peakCount = src.peakCount;
+        dst.peakBytes = src.peakBytes;
+        dst.totalCreated = src.totalCreated;
+        dst.totalDestroyed = src.totalDestroyed;
+        dst.pendingDeferredCount = m_deferred.PendingCountForCategory(category);
+        dst.pendingDeferredBytes = m_deferred.PendingBytesForCategory(category);
+        snapshot.totalLiveCount += dst.liveCount;
+        snapshot.totalLiveBytes += dst.liveBytes;
+        snapshot.totalPendingDeferredCount += dst.pendingDeferredCount;
+        snapshot.totalPendingDeferredBytes += dst.pendingDeferredBytes;
+    }
+    return snapshot;
+}
+
+size_t DeviceBase::FormatLeakSummary(char* outBuf, size_t cap) const noexcept {
+    return FormatResourceLeakSummary(QueryResourceLedger(), outBuf, cap);
+}
+
+u64 DeviceBase::LookupResourceByteSize(ResourceKind kind, u64 handleRaw) const noexcept {
+    ErrorCode code = ErrorCode::Ok;
+    switch (kind) {
+        case ResourceKind::Buffer: {
+            const BufferRecord* rec = m_buffers.FindDependency(BufferHandle(handleRaw), code);
+            return rec != nullptr ? rec->desc.size : 0u;
+        }
+        case ResourceKind::Texture: {
+            const TextureRecord* rec = m_textures.FindDependency(TextureHandle(handleRaw), code);
+            return rec != nullptr ? rec->byteSize : 0u;
+        }
+        case ResourceKind::ShaderModule: {
+            const ShaderRecord* rec = m_shaders.FindDependency(ShaderModuleHandle(handleRaw), code);
+            return rec != nullptr ? static_cast<u64>(rec->desc.source.Size()) : 0u;
+        }
+        default:
+            return 0u;
+    }
+}
+
+void DeviceBase::RecordLedgerCategoryCreate(RhiResourceCategory category, u64 byteSize) noexcept {
+    const size_t idx = static_cast<size_t>(category);
+    if (idx >= kRhiResourceCategoryCount) {
+        return;
+    }
+    LedgerCategoryState& state = m_ledger[idx];
+    ++state.liveCount;
+    state.liveBytes += byteSize;
+    ++state.totalCreated;
+    if (state.liveCount > state.peakCount) {
+        state.peakCount = state.liveCount;
+    }
+    if (state.liveBytes > state.peakBytes) {
+        state.peakBytes = state.liveBytes;
+    }
+}
+
+void DeviceBase::RecordLedgerCategoryImmediateDestroy(RhiResourceCategory category, u64 byteSize) noexcept {
+    const size_t idx = static_cast<size_t>(category);
+    if (idx >= kRhiResourceCategoryCount) {
+        return;
+    }
+    LedgerCategoryState& state = m_ledger[idx];
+    if (state.liveCount > 0u) {
+        --state.liveCount;
+    }
+    if (state.liveBytes >= byteSize) {
+        state.liveBytes -= byteSize;
+    } else {
+        state.liveBytes = 0u;
+    }
+    ++state.totalDestroyed;
+}
+
+void DeviceBase::RecordLedgerCreate(ResourceKind kind, u64 byteSize) noexcept {
+    RhiResourceCategory category = RhiResourceCategory::Buffer;
+    if (TryResourceKindToCategory(kind, category)) {
+        RecordLedgerCategoryCreate(category, byteSize);
+    }
+}
+
+void DeviceBase::RecordLedgerRetire(ResourceKind kind, u64 byteSize) noexcept {
+    RhiResourceCategory category = RhiResourceCategory::Buffer;
+    if (!TryResourceKindToCategory(kind, category)) {
+        return;
+    }
+    LedgerCategoryState& state = m_ledger[static_cast<size_t>(category)];
+    if (state.liveCount > 0u) {
+        --state.liveCount;
+    }
+    if (state.liveBytes >= byteSize) {
+        state.liveBytes -= byteSize;
+    } else {
+        state.liveBytes = 0u;
+    }
+}
+
+void DeviceBase::RecordLedgerImmediateDestroy(ResourceKind kind, u64 byteSize) noexcept {
+    RhiResourceCategory category = RhiResourceCategory::Buffer;
+    if (TryResourceKindToCategory(kind, category)) {
+        RecordLedgerCategoryImmediateDestroy(category, byteSize);
+    }
+}
+
+void DeviceBase::RecordLedgerDeferredComplete(ResourceKind kind) noexcept {
+    RhiResourceCategory category = RhiResourceCategory::Buffer;
+    if (!TryResourceKindToCategory(kind, category)) {
+        return;
+    }
+    ++m_ledger[static_cast<size_t>(category)].totalDestroyed;
 }
 
 u32 DeviceBase::AllocateNextDeviceEpoch() noexcept { return NextDeviceEpoch(); }
@@ -1320,6 +1493,20 @@ bool DeviceBase::ResetResourceTablesForNewEpoch(u32 newEpoch) noexcept {
     m_retiringKinds = 0;
     m_uploadRing.ResetForNewEpoch(newEpoch);
     ResetPartialExecutionTracking();
+    const u64 queuePeak = m_deferred.PeakDepth();
+    if (queuePeak > m_peakDeferredQueueDepth) {
+        m_peakDeferredQueueDepth = queuePeak;
+    }
+    m_accumulatedForcedDrains += m_deferred.ForcedDrainCount();
+    if (m_deferred.PendingCount() > 0u) {
+        ++m_accumulatedForcedDrains;
+    }
+    for (size_t i = 0; i < kRhiResourceCategoryCount; ++i) {
+        const u64 pending = m_deferred.PendingCountForCategory(static_cast<RhiResourceCategory>(i));
+        m_ledger[i].totalDestroyed += m_ledger[i].liveCount + pending;
+        m_ledger[i].liveCount = 0u;
+        m_ledger[i].liveBytes = 0u;
+    }
     m_deferred.Reset();
     m_lastSubmittedValue = 0;
     m_completedValue = 0;
@@ -1366,8 +1553,13 @@ Result<void> DeviceBase::ValidateDirectBufferWrite(BufferHandle buffer, u64 offs
         return Result<void>::Failure(
                 MakeError(ErrorCode::InvalidArgument, "write range exceeds buffer size"));
     }
-    if (sizeBytes != 0 && !record->writtenRanges.Reserve(record->writtenRanges.Size() + 1u)) {
-        return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "buffer range reservation failed"));
+    if (sizeBytes != 0) {
+        if (!record->writtenRanges.GetAllocator().IsValid()) {
+            record->writtenRanges = detail::PodVec<BufferValidRange>(m_allocator);
+        }
+        if (!record->writtenRanges.Reserve(record->writtenRanges.Size() + 1u)) {
+            return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "buffer range reservation failed"));
+        }
     }
     return Result<void>::Success();
 }
@@ -1485,7 +1677,9 @@ bool DeviceBase::ValidateRenderPipelineLive(RenderPipelineHandle pipeline, Error
 
 void DeviceBase::DeferredDestroyThunk(void* context, const DeletionRecord& record) noexcept {
     if (context != nullptr) {
-        static_cast<DeviceBase*>(context)->OnBackendDestroy(record.kind, record.handleRaw, record.backendObjectId);
+        auto* self = static_cast<DeviceBase*>(context);
+        self->RecordLedgerDeferredComplete(record.kind);
+        self->OnBackendDestroy(record.kind, record.handleRaw, record.backendObjectId);
     }
 }
 
@@ -1517,6 +1711,7 @@ Result<u64> DeviceBase::PublishRawResource(detail::RawResourceTable& table, void
     const u64 backendId = ++m_nextBackendId;
     Result<u64> added = table.Add(record, backendId);
     if (added.IsOk()) {
+        RecordLedgerCreate(kind, LookupResourceByteSize(kind, added.Value()));
         OnBackendCreate(kind, added.Value(), backendId);
     }
     return added;
@@ -1849,6 +2044,7 @@ Result<BindGroupHandle> DeviceBase::CreateBindGroup(const BindGroupDesc& desc) {
         return added;
     }
     UpdateBufferReferences(added.Value(), true);
+    RecordLedgerCreate(ResourceKind::BindGroup, 0u);
     OnBackendCreate(ResourceKind::BindGroup, added.Value().value, backendId);
     return added;
 }
@@ -2156,6 +2352,7 @@ Result<SwapchainHandle> DeviceBase::CreateSwapchain(const SwapchainDesc& desc) {
         DiscardSwapchainImages(record.textures.AsSpan(), record.views.AsSpan());
         return added;
     }
+    RecordLedgerCreate(ResourceKind::Swapchain, 0u);
     OnBackendCreate(ResourceKind::Swapchain, added.Value().value, backendId);
     return added;
 }
@@ -2166,9 +2363,11 @@ Result<SwapchainHandle> DeviceBase::CreateSwapchain(const SwapchainDesc&) {
 #endif
 
 void DeviceBase::DiscardUnpublishedCommon(detail::RawResourceTable& table, u64 handleRaw, ResourceKind kind) noexcept {
+    const u64 byteSize = LookupResourceByteSize(kind, handleRaw);
     ErrorCode code = ErrorCode::Ok;
     u64 backendId = 0u;
     if (table.Remove(handleRaw, code, backendId)) {
+        RecordLedgerImmediateDestroy(kind, byteSize);
         OnBackendDestroy(kind, handleRaw, backendId);
     } else {
         OnDeviceError(code, "discard unpublished resource");
@@ -2188,13 +2387,18 @@ Result<void> DeviceBase::BeginDestroyCommon(ResourceKind kind, u64 handleRaw, bo
         return Result<void>::Failure(
                 MakeError(lookupCode, "destroy target handle is stale, cross-device, or invalid"));
     }
+    const u64 byteSize = LookupResourceByteSize(kind, handleRaw);
     const bool inFlight = m_lastSubmittedToken.IsValid() && m_completedValue < m_lastSubmittedToken.value;
     if (inFlight) {
         const Result<void> enqueued =
-                m_deferred.Enqueue(backendId, kind, handleRaw, backendId, m_lastSubmittedToken);
+                m_deferred.Enqueue(backendId, kind, handleRaw, backendId, m_lastSubmittedToken, byteSize);
         if (enqueued.IsErr()) {
             return Result<void>::Failure(
                     MakeError(enqueued.Code(), "deferred deletion queue full or invalid"));
+        }
+        const u64 queuePeak = m_deferred.PeakDepth();
+        if (queuePeak > m_peakDeferredQueueDepth) {
+            m_peakDeferredQueueDepth = queuePeak;
         }
     }
     // The validated slot is still live and any necessary queue reservation
@@ -2206,8 +2410,10 @@ Result<void> DeviceBase::BeginDestroyCommon(ResourceKind kind, u64 handleRaw, bo
         return Result<void>::Failure(MakeError(removeCode, "destroy target handle became invalid"));
     }
     if (inFlight) {
+        RecordLedgerRetire(kind, byteSize);
         OnBackendRetire(kind, handleRaw, backendId, m_lastSubmittedToken);
     } else {
+        RecordLedgerImmediateDestroy(kind, byteSize);
         OnBackendDestroy(kind, handleRaw, backendId);
     }
     return Result<void>::Success();
@@ -3310,8 +3516,456 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
         }
     }
 
+    if (frameRecovery == nullptr) {
+        const Result<void> reserved = const_cast<DeviceBase*>(this)->ReserveSubmissionTracking(commandBuffer);
+        if (reserved.IsErr()) {
+            return reserved;
+        }
+    }
+
     outCandidateToken.value = m_lastSubmittedValue + 1u;
     outCandidateToken.epoch = m_epoch;
+    return Result<void>::Success();
+}
+
+Result<void> DeviceBase::ReserveSubmissionTracking(const CommandBuffer& commandBuffer) noexcept {
+    struct TrackEntry {
+        ResourceKind kind = ResourceKind::Buffer;
+        u64 handleRaw = 0u;
+        size_t requiredCapacity = 0u;
+        bool modifiedInStream = false;
+        bool reservedFromEmpty = false;
+    };
+
+    constexpr size_t kInlineTrackCapacity = 64u;
+    TrackEntry inlineEntries[kInlineTrackCapacity]{};
+    size_t inlineCount = 0u;
+    detail::PodVec<TrackEntry> extraEntries(m_allocator);
+
+    auto findEntry = [&](ResourceKind kind, u64 handleRaw) noexcept -> TrackEntry* {
+        for (size_t i = 0u; i < inlineCount; ++i) {
+            if (inlineEntries[i].kind == kind && inlineEntries[i].handleRaw == handleRaw) {
+                return &inlineEntries[i];
+            }
+        }
+        for (size_t i = 0u; i < extraEntries.Size(); ++i) {
+            TrackEntry* entry = extraEntries.TryGet(i);
+            if (entry->kind == kind && entry->handleRaw == handleRaw) {
+                return entry;
+            }
+        }
+        return nullptr;
+    };
+
+    auto findOrInsert = [&](ResourceKind kind, u64 handleRaw, size_t initialSize) noexcept -> TrackEntry* {
+        if (TrackEntry* existing = findEntry(kind, handleRaw)) {
+            return existing;
+        }
+        TrackEntry fresh{};
+        fresh.kind = kind;
+        fresh.handleRaw = handleRaw;
+        fresh.requiredCapacity = initialSize;
+        if (inlineCount < kInlineTrackCapacity) {
+            inlineEntries[inlineCount] = fresh;
+            return &inlineEntries[inlineCount++];
+        }
+        if (!extraEntries.Reserve(extraEntries.Size() + 1u) || !extraEntries.TryPushBack(fresh)) {
+            return nullptr;
+        }
+        return extraEntries.TryGet(extraEntries.Size() - 1u);
+    };
+
+    auto isTextureRegionCovered = [](const detail::PodVec<TextureWrittenRegion>& regions, u32 mipLevel, u32 arrayLayer,
+                                     TextureAspect aspect, u32 x0, u32 y0, u32 x1, u32 y1) noexcept -> bool {
+        for (size_t i = 0u; i < regions.Size(); ++i) {
+            const TextureWrittenRegion* r = regions.TryGet(i);
+            if (r->mipLevel == mipLevel && r->arrayLayer == arrayLayer && r->aspect == aspect && r->x0 <= x0 &&
+                r->y0 <= y0 && r->x1 >= x1 && r->y1 >= y1) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto accountViewWrite = [&](TextureViewHandle view, TextureAspect aspect) noexcept -> Result<void> {
+        if (!view.IsValid()) {
+            return Result<void>::Success();
+        }
+        ErrorCode code = ErrorCode::Ok;
+        const TextureViewRecord* viewRec = m_textureViews.Find(view, code);
+        if (viewRec == nullptr) {
+            return Result<void>::Success();
+        }
+        const TextureRecord* texRec = m_textures.Find(viewRec->texture, code);
+        if (texRec == nullptr) {
+            return Result<void>::Success();
+        }
+        TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
+        u32 aspectCount = 0u;
+        if (!ResolveDeviceAspects(texRec->desc.format, aspect, aspects, aspectCount) || aspectCount == 0u) {
+            return Result<void>::Success();
+        }
+        TrackEntry* existing = findEntry(ResourceKind::Texture, viewRec->texture.value);
+        const bool alreadyModified = (existing != nullptr && existing->modifiedInStream);
+        size_t neededAdd = 0u;
+        for (u32 m = 0u; m < viewRec->desc.range.mipLevelCount; ++m) {
+            Extent3D mipExt{};
+            const u32 mip = viewRec->desc.range.baseMipLevel + m;
+            if (ComputeMipExtent(texRec->desc, mip, mipExt).IsErr() || mipExt.width == 0u || mipExt.height == 0u) {
+                continue;
+            }
+            for (u32 l = 0u; l < viewRec->desc.range.layerCount; ++l) {
+                const u32 layer = viewRec->desc.range.baseArrayLayer + l;
+                for (u32 a = 0u; a < aspectCount; ++a) {
+                    if (!alreadyModified &&
+                        isTextureRegionCovered(texRec->writtenRegions, mip, layer, aspects[a], 0u, 0u, mipExt.width,
+                                               mipExt.height)) {
+                        continue;
+                    }
+                    if (!SafeAddSizeLocal(neededAdd, 1u, neededAdd)) {
+                        return Result<void>::Failure(
+                                MakeError(ErrorCode::OutOfMemory, "texture view tracking reservation overflow"));
+                    }
+                }
+            }
+        }
+        if (neededAdd == 0u) {
+            return Result<void>::Success();
+        }
+        TrackEntry* dstEntry =
+                existing != nullptr ? existing
+                                    : findOrInsert(ResourceKind::Texture, viewRec->texture.value,
+                                                   texRec->writtenRegions.Size());
+        if (dstEntry == nullptr) {
+            return Result<void>::Failure(
+                    MakeError(ErrorCode::OutOfMemory, "submission tracking table allocation failed"));
+        }
+        size_t nextCap = 0u;
+        if (!SafeAddSizeLocal(dstEntry->requiredCapacity, neededAdd, nextCap) || nextCap > UINT32_MAX) {
+            return Result<void>::Failure(
+                    MakeError(ErrorCode::OutOfMemory, "texture view tracking reservation overflow"));
+        }
+        dstEntry->requiredCapacity = nextCap;
+        dstEntry->modifiedInStream = true;
+        return Result<void>::Success();
+    };
+
+    // Pass 1: compute upper-bound written-range / written-region capacity for every target.
+    CommandStreamReader reader = commandBuffer.Reader();
+    CommandRecordView rec{};
+    while (reader.Next(rec)) {
+        ErrorCode code = ErrorCode::Ok;
+        if (rec.op == CommandOp::BeginRenderPass) {
+            const CommandBeginRenderPassPayload* payload = rec.TryAs<CommandBeginRenderPassPayload>();
+            if (payload == nullptr) {
+                continue;
+            }
+            for (u32 i = 0u; i < payload->colorCount; ++i) {
+                const RenderPassColorAttachment& att = payload->colorAttachments[i];
+                if (att.loadOp == LoadOp::Clear && att.storeOp == StoreOp::Store) {
+                    const Result<void> r = accountViewWrite(att.view, TextureAspect::Color);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                }
+                if (att.resolveTarget.IsValid()) {
+                    const Result<void> r = accountViewWrite(att.resolveTarget, TextureAspect::Color);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                }
+            }
+            if (payload->hasDepth != 0u) {
+                const bool clearDepth = payload->depthAttachment.depthLoadOp == LoadOp::Clear &&
+                                        payload->depthAttachment.depthStoreOp == StoreOp::Store;
+                const bool clearStencil = payload->depthAttachment.stencilLoadOp == LoadOp::Clear &&
+                                          payload->depthAttachment.stencilStoreOp == StoreOp::Store;
+                if (clearDepth) {
+                    const Result<void> r = accountViewWrite(payload->depthAttachment.view, TextureAspect::Depth);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                }
+                if (clearStencil) {
+                    const Result<void> r = accountViewWrite(payload->depthAttachment.view, TextureAspect::Stencil);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                }
+            }
+        } else if (rec.op == CommandOp::CopyBufferToBuffer) {
+            const CommandCopyBufferToBufferPayload* payload = rec.TryAs<CommandCopyBufferToBufferPayload>();
+            if (payload == nullptr || payload->size == 0u) {
+                continue;
+            }
+            const BufferRecord* srcRec = m_buffers.Find(payload->source, code);
+            const BufferRecord* dstRec = m_buffers.Find(payload->destination, code);
+            if (srcRec == nullptr || dstRec == nullptr) {
+                continue;
+            }
+            const TrackEntry* srcEntry = findEntry(ResourceKind::Buffer, payload->source.value);
+            size_t srcContribution = 0u;
+            if (srcEntry != nullptr && srcEntry->modifiedInStream) {
+                srcContribution = srcEntry->requiredCapacity;
+            } else if (!srcRec->contentsInvalidated && srcRec->writtenRanges.Size() > 0u) {
+                const u64 srcStart = payload->sourceOffset;
+                const u64 srcEnd = srcStart + payload->size;
+                for (size_t ri = 0u; ri < srcRec->writtenRanges.Size(); ++ri) {
+                    const BufferValidRange* r = srcRec->writtenRanges.TryGet(ri);
+                    const u64 rStart = r->offset;
+                    const u64 rEnd = rStart + r->size;
+                    if (rEnd > srcStart && rStart < srcEnd) {
+                        ++srcContribution;
+                    }
+                }
+            }
+            TrackEntry* existingDst = findEntry(ResourceKind::Buffer, payload->destination.value);
+            size_t splitExtra = 0u;
+            if (existingDst != nullptr && existingDst->modifiedInStream) {
+                splitExtra = existingDst->requiredCapacity > 0u ? 1u : 0u;
+            } else {
+                const u64 dstStart = payload->destinationOffset;
+                const u64 dstEnd = dstStart + payload->size;
+                for (size_t ri = 0u; ri < dstRec->writtenRanges.Size(); ++ri) {
+                    const BufferValidRange* r = dstRec->writtenRanges.TryGet(ri);
+                    if (r->offset < dstStart && r->offset + r->size > dstEnd) {
+                        splitExtra = 1u;
+                        break;
+                    }
+                }
+            }
+            const bool fullOverwrite = (payload->destinationOffset == 0u && payload->size == dstRec->desc.size);
+            if (srcContribution == 0u && splitExtra == 0u && existingDst == nullptr && !fullOverwrite) {
+                // Destination still marked modifiedInStream if later copies read from it.
+                TrackEntry* dstEntry =
+                        findOrInsert(ResourceKind::Buffer, payload->destination.value, dstRec->writtenRanges.Size());
+                if (dstEntry == nullptr) {
+                    return Result<void>::Failure(
+                            MakeError(ErrorCode::OutOfMemory, "submission tracking table allocation failed"));
+                }
+                dstEntry->modifiedInStream = true;
+                continue;
+            }
+            TrackEntry* dstEntry =
+                    existingDst != nullptr
+                            ? existingDst
+                            : findOrInsert(ResourceKind::Buffer, payload->destination.value,
+                                           dstRec->writtenRanges.Size());
+            if (dstEntry == nullptr) {
+                return Result<void>::Failure(
+                        MakeError(ErrorCode::OutOfMemory, "submission tracking table allocation failed"));
+            }
+            size_t nextCap = 0u;
+            if (fullOverwrite) {
+                nextCap = srcContribution > dstEntry->requiredCapacity ? srcContribution : dstEntry->requiredCapacity;
+            } else {
+                size_t delta = 0u;
+                if (!SafeAddSizeLocal(splitExtra, srcContribution, delta) ||
+                    !SafeAddSizeLocal(dstEntry->requiredCapacity, delta, nextCap)) {
+                    return Result<void>::Failure(
+                            MakeError(ErrorCode::OutOfMemory, "buffer tracking reservation overflow"));
+                }
+            }
+            if (nextCap > UINT32_MAX) {
+                return Result<void>::Failure(
+                        MakeError(ErrorCode::OutOfMemory, "buffer tracking reservation overflow"));
+            }
+            dstEntry->requiredCapacity = nextCap;
+            dstEntry->modifiedInStream = true;
+        } else if (rec.op == CommandOp::CopyBufferToTexture) {
+            const CommandCopyBufferToTexturePayload* payload = rec.TryAs<CommandCopyBufferToTexturePayload>();
+            if (payload == nullptr || payload->extent.width == 0u || payload->extent.height == 0u ||
+                payload->extent.depth == 0u) {
+                continue;
+            }
+            const BufferRecord* srcBuf = m_buffers.Find(payload->buffer, code);
+            const TextureRecord* dstTex = m_textures.Find(payload->texture, code);
+            if (srcBuf == nullptr || dstTex == nullptr || payload->mipLevel >= dstTex->desc.mipLevels ||
+                payload->arrayLayer >= dstTex->desc.arrayLayers) {
+                continue;
+            }
+            Extent3D mipExtent{};
+            if (ComputeMipExtent(dstTex->desc, payload->mipLevel, mipExtent).IsErr() ||
+                payload->origin.x >= mipExtent.width || payload->origin.y >= mipExtent.height) {
+                continue;
+            }
+            const u32 x0 = payload->origin.x;
+            const u32 y0 = payload->origin.y;
+            const u32 maxW = mipExtent.width - payload->origin.x;
+            const u32 maxH = mipExtent.height - payload->origin.y;
+            const u32 x1 = x0 + (payload->extent.width > maxW ? maxW : payload->extent.width);
+            const u32 y1 = y0 + (payload->extent.height > maxH ? maxH : payload->extent.height);
+            if (x1 <= x0 || y1 <= y0) {
+                continue;
+            }
+            TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
+            u32 aspectCount = 0u;
+            if (!ResolveDeviceAspects(dstTex->desc.format, TextureAspect::All, aspects, aspectCount) ||
+                aspectCount == 0u) {
+                continue;
+            }
+            const TrackEntry* srcEntry = findEntry(ResourceKind::Buffer, payload->buffer.value);
+            const bool srcModified = (srcEntry != nullptr && srcEntry->modifiedInStream);
+            TrackEntry* existingDst = findEntry(ResourceKind::Texture, payload->texture.value);
+            const bool dstModified = (existingDst != nullptr && existingDst->modifiedInStream);
+
+            if (!srcModified) {
+                BufferTextureCopyLayout copyLayout{};
+                const Result<void> layoutRes = ValidateBufferTextureCopyLayout(
+                        dstTex->desc, payload->mipLevel, payload->arrayLayer, payload->origin, payload->extent,
+                        payload->bytesPerRow, payload->rowsPerImage, false, false, copyLayout);
+                const bool srcValid =
+                        !srcBuf->contentsInvalidated && layoutRes.IsOk() &&
+                        (copyLayout.requiredBytes == 0u ||
+                         IsBufferRangeCovered(srcBuf->writtenRanges, payload->bufferOffset, copyLayout.requiredBytes));
+                if (srcValid) {
+                    size_t neededAdd = 0u;
+                    for (u32 a = 0u; a < aspectCount; ++a) {
+                        if (!dstModified &&
+                            isTextureRegionCovered(dstTex->writtenRegions, payload->mipLevel, payload->arrayLayer,
+                                                   aspects[a], x0, y0, x1, y1)) {
+                            continue;
+                        }
+                        ++neededAdd;
+                    }
+                    if (neededAdd == 0u) {
+                        continue;
+                    }
+                    TrackEntry* dstEntry =
+                            existingDst != nullptr
+                                    ? existingDst
+                                    : findOrInsert(ResourceKind::Texture, payload->texture.value,
+                                                   dstTex->writtenRegions.Size());
+                    if (dstEntry == nullptr) {
+                        return Result<void>::Failure(
+                                MakeError(ErrorCode::OutOfMemory, "submission tracking table allocation failed"));
+                    }
+                    size_t nextCap = 0u;
+                    if (!SafeAddSizeLocal(dstEntry->requiredCapacity, neededAdd, nextCap) || nextCap > UINT32_MAX) {
+                        return Result<void>::Failure(
+                                MakeError(ErrorCode::OutOfMemory, "texture tracking reservation overflow"));
+                    }
+                    dstEntry->requiredCapacity = nextCap;
+                    dstEntry->modifiedInStream = true;
+                } else {
+                    const size_t baseCount =
+                            existingDst != nullptr ? existingDst->requiredCapacity : dstTex->writtenRegions.Size();
+                    if (baseCount == 0u) {
+                        continue;
+                    }
+                    TrackEntry* dstEntry =
+                            existingDst != nullptr
+                                    ? existingDst
+                                    : findOrInsert(ResourceKind::Texture, payload->texture.value,
+                                                   dstTex->writtenRegions.Size());
+                    if (dstEntry == nullptr) {
+                        return Result<void>::Failure(
+                                MakeError(ErrorCode::OutOfMemory, "submission tracking table allocation failed"));
+                    }
+                    size_t nextCap = 0u;
+                    if (!SafeMulSizeLocal(dstEntry->requiredCapacity, 4u, nextCap) || nextCap > UINT32_MAX) {
+                        return Result<void>::Failure(
+                                MakeError(ErrorCode::OutOfMemory, "texture erase tracking reservation overflow"));
+                    }
+                    dstEntry->requiredCapacity = nextCap;
+                    dstEntry->modifiedInStream = true;
+                }
+            } else {
+                TrackEntry* dstEntry =
+                        existingDst != nullptr
+                                ? existingDst
+                                : findOrInsert(ResourceKind::Texture, payload->texture.value,
+                                               dstTex->writtenRegions.Size());
+                if (dstEntry == nullptr) {
+                    return Result<void>::Failure(
+                            MakeError(ErrorCode::OutOfMemory, "submission tracking table allocation failed"));
+                }
+                size_t writeCap = 0u;
+                size_t eraseCap = 0u;
+                if (!SafeAddSizeLocal(dstEntry->requiredCapacity, static_cast<size_t>(aspectCount), writeCap) ||
+                    !SafeMulSizeLocal(dstEntry->requiredCapacity, 4u, eraseCap)) {
+                    return Result<void>::Failure(
+                            MakeError(ErrorCode::OutOfMemory, "texture tracking reservation overflow"));
+                }
+                const size_t nextCap = writeCap > eraseCap ? writeCap : eraseCap;
+                if (nextCap > UINT32_MAX) {
+                    return Result<void>::Failure(
+                            MakeError(ErrorCode::OutOfMemory, "texture tracking reservation overflow"));
+                }
+                dstEntry->requiredCapacity = nextCap;
+                dstEntry->modifiedInStream = true;
+            }
+        }
+    }
+
+    // Pass 2: reserve target tracking vectors; roll back any empty reservations on OOM.
+    const size_t totalEntries = inlineCount + extraEntries.Size();
+    auto entryAt = [&](size_t idx) noexcept -> TrackEntry& {
+        return idx < inlineCount ? inlineEntries[idx] : *extraEntries.TryGet(idx - inlineCount);
+    };
+    auto rollbackEmptyReservations = [&](size_t count) noexcept {
+        for (size_t i = 0u; i < count; ++i) {
+            const TrackEntry& entry = entryAt(i);
+            if (!entry.reservedFromEmpty) {
+                continue;
+            }
+            ErrorCode code = ErrorCode::Ok;
+            if (entry.kind == ResourceKind::Buffer) {
+                BufferRecord* bufRec = m_buffers.Find(BufferHandle(entry.handleRaw), code);
+                if (bufRec != nullptr && bufRec->writtenRanges.Size() == 0u) {
+                    bufRec->writtenRanges.Reset();
+                }
+            } else if (entry.kind == ResourceKind::Texture) {
+                TextureRecord* texRec = m_textures.Find(TextureHandle(entry.handleRaw), code);
+                if (texRec != nullptr && texRec->writtenRegions.Size() == 0u) {
+                    texRec->writtenRegions.Reset();
+                }
+            }
+        }
+    };
+
+    for (size_t i = 0u; i < totalEntries; ++i) {
+        TrackEntry& entry = entryAt(i);
+        if (entry.requiredCapacity == 0u) {
+            continue;
+        }
+        ErrorCode code = ErrorCode::Ok;
+        if (entry.kind == ResourceKind::Buffer) {
+            BufferRecord* bufRec = m_buffers.Find(BufferHandle(entry.handleRaw), code);
+            if (bufRec == nullptr) {
+                continue;
+            }
+            if (!bufRec->writtenRanges.GetAllocator().IsValid()) {
+                bufRec->writtenRanges = detail::PodVec<BufferValidRange>(m_allocator);
+            }
+            if (entry.requiredCapacity > bufRec->writtenRanges.Capacity()) {
+                const bool wasEmpty = (bufRec->writtenRanges.Capacity() == 0u && bufRec->writtenRanges.Size() == 0u);
+                if (!bufRec->writtenRanges.Reserve(entry.requiredCapacity)) {
+                    rollbackEmptyReservations(i);
+                    return Result<void>::Failure(
+                            MakeError(ErrorCode::OutOfMemory, "failed to reserve buffer written-range tracking"));
+                }
+                entry.reservedFromEmpty = wasEmpty;
+            }
+        } else if (entry.kind == ResourceKind::Texture) {
+            TextureRecord* texRec = m_textures.Find(TextureHandle(entry.handleRaw), code);
+            if (texRec == nullptr) {
+                continue;
+            }
+            if (!texRec->writtenRegions.GetAllocator().IsValid()) {
+                texRec->writtenRegions = detail::PodVec<TextureWrittenRegion>(m_allocator);
+            }
+            if (entry.requiredCapacity > texRec->writtenRegions.Capacity()) {
+                const bool wasEmpty = (texRec->writtenRegions.Capacity() == 0u && texRec->writtenRegions.Size() == 0u);
+                if (!texRec->writtenRegions.Reserve(entry.requiredCapacity)) {
+                    rollbackEmptyReservations(i);
+                    return Result<void>::Failure(
+                            MakeError(ErrorCode::OutOfMemory, "failed to reserve texture written-region tracking"));
+                }
+                entry.reservedFromEmpty = wasEmpty;
+            }
+        }
+    }
     return Result<void>::Success();
 }
 
@@ -3873,37 +4527,46 @@ SubmissionToken DeviceBase::PublishSubmission(const CommandBuffer& commandBuffer
                 const BufferRecord* srcRec = m_buffers.Find(payload->source, code);
                 BufferRecord* dstRec = m_buffers.Find(payload->destination, code);
                 if (srcRec != nullptr && dstRec != nullptr && payload->size > 0u) {
-                    // Snapshot valid sub-ranges of source within [sourceOffset, sourceOffset + size)
-                    // before mutating dstRec (safe for self-copy where source == destination).
-                    detail::PodVec<BufferValidRange> copiedValid(m_allocator);
                     const u64 srcStart = payload->sourceOffset;
                     const u64 srcEnd = srcStart + payload->size;
+                    const bool srcValidAny = !srcRec->contentsInvalidated && srcRec->writtenRanges.Size() > 0u;
                     const bool srcFullyValid =
                             !srcRec->contentsInvalidated &&
                             IsBufferRangeCovered(srcRec->writtenRanges, srcStart, payload->size);
-                    if (!srcRec->contentsInvalidated && srcRec->writtenRanges.Size() > 0u) {
-                        for (size_t ri = 0u; ri < srcRec->writtenRanges.Size(); ++ri) {
-                            const BufferValidRange* r = srcRec->writtenRanges.TryGet(ri);
-                            const u64 rStart = r->offset;
-                            const u64 rEnd = rStart + r->size;
-                            if (rEnd <= srcStart || rStart >= srcEnd) {
-                                continue;
-                            }
-                            const u64 isectStart = rStart > srcStart ? rStart : srcStart;
-                            const u64 isectEnd = rEnd < srcEnd ? rEnd : srcEnd;
-                            const u64 dstOff = payload->destinationOffset + (isectStart - srcStart);
-                            const u64 dstLen = isectEnd - isectStart;
-                            if (dstLen > 0u && copiedValid.Reserve(copiedValid.Size() + 1u)) {
-                                (void)copiedValid.TryPushBack(BufferValidRange{dstOff, dstLen});
-                            }
-                        }
-                    }
                     // Copying unwritten bytes over destination invalidates previously valid bytes in that span.
+                    // Because self-copies are validated non-overlapping in PrepareSubmission, subtracting the
+                    // destination span and merging disjoint destination intervals preserves [srcStart, srcEnd).
                     SubtractBufferValidRange(dstRec->writtenRanges, m_allocator, payload->destinationOffset,
                                              payload->size);
-                    for (size_t ci = 0u; ci < copiedValid.Size(); ++ci) {
-                        const BufferValidRange* c = copiedValid.TryGet(ci);
-                        RecordCommittedBufferWrite(payload->destination, c->offset, c->size);
+                    if (srcValidAny) {
+                        u64 scanCursor = srcStart;
+                        while (scanCursor < srcEnd) {
+                            bool found = false;
+                            u64 isectStart = 0u;
+                            u64 isectEnd = 0u;
+                            for (size_t ri = 0u; ri < srcRec->writtenRanges.Size(); ++ri) {
+                                const BufferValidRange* r = srcRec->writtenRanges.TryGet(ri);
+                                const u64 rStart = r->offset;
+                                const u64 rEnd = rStart + r->size;
+                                if (rEnd <= scanCursor) {
+                                    continue;
+                                }
+                                if (rStart >= srcEnd) {
+                                    break;
+                                }
+                                isectStart = rStart > scanCursor ? rStart : scanCursor;
+                                isectEnd = rEnd < srcEnd ? rEnd : srcEnd;
+                                found = true;
+                                break;
+                            }
+                            if (!found || isectEnd <= isectStart) {
+                                break;
+                            }
+                            const u64 dstOff = payload->destinationOffset + (isectStart - srcStart);
+                            const u64 dstLen = isectEnd - isectStart;
+                            scanCursor = isectEnd;
+                            RecordCommittedBufferWrite(payload->destination, dstOff, dstLen);
+                        }
                     }
                     if (srcFullyValid && payload->destinationOffset == 0 && payload->size == dstRec->desc.size) {
                         dstRec->contentsInvalidated = false;

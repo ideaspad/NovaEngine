@@ -136,6 +136,13 @@ public:
     [[nodiscard]] size_t PendingDeferredCount() const noexcept { return m_deferred.PendingCount(); }
     [[nodiscard]] size_t DeferredDestroyedCount() const noexcept { return m_deferred.DestroyedCount(); }
     [[nodiscard]] const DeferredDeletionQueue& GetDeferredDeletionQueue() const noexcept { return m_deferred; }
+    [[nodiscard]] RhiResourceLedgerSnapshot QueryResourceLedger() const noexcept;
+    [[nodiscard]] size_t FormatLeakSummary(char* outBuf, size_t cap) const noexcept;
+    [[nodiscard]] size_t ForceDrainDeferredDeletions() noexcept;
+    [[nodiscard]] size_t ForceDrainOldestDeferredDeletions(size_t maxCount) noexcept;
+    [[nodiscard]] bool IsDeferredQueueBackpressured(u32 thresholdPercent = 75u) const noexcept {
+        return m_deferred.IsBackpressured(thresholdPercent);
+    }
     [[nodiscard]] AllocatorContext GetAllocatorContext() const noexcept { return m_allocator; }
     [[nodiscard]] SubmissionToken LastSubmittedToken() const noexcept { return m_lastSubmittedToken; }
     [[nodiscard]] u64 CompletedSubmissionValue() const noexcept { return m_completedValue; }
@@ -175,6 +182,8 @@ protected:
     void MarkDeviceLost(ErrorCode reason) noexcept;
     void SetCompletedSubmissionValue(u64 value) noexcept { m_completedValue = value; }
     void EnqueueAllDeferredForTeardown() noexcept;
+    void TrackExternalResourceCreated(RhiResourceCategory category, u64 byteSize = 0) noexcept;
+    void TrackExternalResourceDestroyed(RhiResourceCategory category, u64 byteSize = 0) noexcept;
     [[nodiscard]] static u32 AllocateNextDeviceEpoch() noexcept;
 
     // Two-phase submission helpers: PrepareSubmission validates the entire stream,
@@ -436,7 +445,29 @@ protected:
     u64 m_activePreflightReservationId = 0;
 
 private:
+    struct LedgerCategoryState {
+        u64 liveCount = 0;
+        u64 liveBytes = 0;
+        u64 peakCount = 0;
+        u64 peakBytes = 0;
+        u64 totalCreated = 0;
+        u64 totalDestroyed = 0;
+    };
+
+    [[nodiscard]] u64 LookupResourceByteSize(ResourceKind kind, u64 handleRaw) const noexcept;
+    void RecordLedgerCategoryCreate(RhiResourceCategory category, u64 byteSize) noexcept;
+    void RecordLedgerCategoryImmediateDestroy(RhiResourceCategory category, u64 byteSize) noexcept;
+    void RecordLedgerCreate(ResourceKind kind, u64 byteSize) noexcept;
+    void RecordLedgerRetire(ResourceKind kind, u64 byteSize) noexcept;
+    void RecordLedgerImmediateDestroy(ResourceKind kind, u64 byteSize) noexcept;
+    void RecordLedgerDeferredComplete(ResourceKind kind) noexcept;
+    [[nodiscard]] Result<void> ReserveSubmissionTracking(const CommandBuffer& commandBuffer) noexcept;
+
     [[nodiscard]] bool InitializeResourceTables() noexcept;
+
+    FixedArray<LedgerCategoryState, kRhiResourceCategoryCount> m_ledger{};
+    u64 m_peakDeferredQueueDepth = 0;
+    u64 m_accumulatedForcedDrains = 0;
 };
 
 } // namespace nova::rhi
