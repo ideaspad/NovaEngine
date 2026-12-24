@@ -18,7 +18,7 @@ public:
     constexpr Span(T* data, size_t size) noexcept
         : m_data(data == nullptr ? nullptr : data), m_size(data == nullptr ? 0 : size) {}
 
-    template <typename U, typename = std::enable_if_t<std::is_convertible_v<U*, T*>>>
+    template <typename U, typename = std::enable_if_t<std::is_convertible_v<U (*)[], T (*)[]>>>
     constexpr Span(Span<U> other) noexcept : m_data(other.Data()), m_size(other.Size()) {}
 
     [[nodiscard]] constexpr T* Data() const noexcept { return m_data; }

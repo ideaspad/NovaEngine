@@ -37,7 +37,7 @@ struct AllocatorContext {
     }
 
     [[nodiscard]] void* AllocateRaw(size_t sizeBytes, size_t alignment) const noexcept {
-        if (allocate == nullptr || instanceId == 0) {
+        if (!IsValid()) {
             return nullptr;
         }
         return allocate(state, sizeBytes, alignment);
@@ -137,12 +137,19 @@ public:
 
     [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        if (ptr == nullptr || !IsValidAlignment(alignment) ||
-            addr < sizeof(AllocationHeader) || (addr & (alignment - 1u)) != 0u) {
+        if (ptr == nullptr || !IsValidAlignment(alignment)) {
             m_invalidDeallocationCount.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        void* headerPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(AllocationHeader));
+        const size_t effectiveAlignment =
+                alignment > alignof(AllocationHeader) ? alignment : alignof(AllocationHeader);
+        if (addr < sizeof(AllocationHeader) ||
+            (addr & (static_cast<uintptr_t>(effectiveAlignment) - 1u)) != 0u) {
+            m_invalidDeallocationCount.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const uintptr_t headerAddr = addr - sizeof(AllocationHeader);
+        void* headerPtr = reinterpret_cast<void*>(headerAddr);
         AllocationHeader header;
         memcpy(&header, headerPtr, sizeof(AllocationHeader));
         if (header.magic != kMagic) {
@@ -153,7 +160,10 @@ public:
             m_crossContextDeallocationCount.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment) {
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(header.baseAllocation);
+        if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment ||
+            header.baseAllocation == nullptr || baseAddr > headerAddr ||
+            (headerAddr - baseAddr) >= effectiveAlignment) {
             m_invalidDeallocationCount.fetch_add(1, std::memory_order_relaxed);
             return false;
         }

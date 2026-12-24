@@ -106,6 +106,10 @@ public:
     [[nodiscard]] AllocatorContext GetAllocator() const noexcept { return m_allocator; }
 
 private:
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
     struct Slot {
         alignas(T) unsigned char storage[sizeof(T)];
         uint32_t generation = 0;
@@ -117,6 +121,9 @@ private:
         uint64_t availableMask = ~UINT64_C(0);
         Slot slots[kSlotsPerPage];
     };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
     static_assert(kSlotsPerPage == 64, "Page::availableMask assumes 64 slots per page");
 
     // During growth there is always a spare entry. Until the table fills,
@@ -219,8 +226,11 @@ inline void PagedPool<T, MaxGeneration>::DestroyAll() noexcept {
         for (uint32_t slotIndex = 0; slotIndex < kSlotsPerPage; ++slotIndex) {
             Slot& slot = page->slots[slotIndex];
             if (slot.occupied) {
-                ObjectAt(slot)->~T();
                 slot.occupied = false;
+                if (m_liveCount != 0) {
+                    --m_liveCount;
+                }
+                ObjectAt(slot)->~T();
             }
         }
         if (m_allocator.IsValid()) {
@@ -265,10 +275,18 @@ inline bool PagedPool<T, MaxGeneration>::AppendPage() noexcept {
         if (newStorage == nullptr) {
             return false;
         }
+        if ((reinterpret_cast<uintptr_t>(newStorage) & (alignof(Entry) - 1)) != 0) {
+            (void)m_allocator.DeallocateRaw(newStorage, bytes, alignof(Entry));
+            return false;
+        }
         newPages = static_cast<Entry*>(newStorage);
     }
     // Keep the old table live until both candidate allocations have succeeded.
     void* pageStorage = m_allocator.AllocateRaw(sizeof(Page), alignof(Page));
+    if (pageStorage != nullptr && (reinterpret_cast<uintptr_t>(pageStorage) & (alignof(Page) - 1)) != 0) {
+        (void)m_allocator.DeallocateRaw(pageStorage, sizeof(Page), alignof(Page));
+        pageStorage = nullptr;
+    }
     if (pageStorage == nullptr &&
         (newPages == nullptr || m_allocator.DeallocateRaw(newPages, bytes, alignof(Entry)))) {
         return false;
@@ -313,6 +331,7 @@ template <typename T, uint32_t MaxGeneration>
 template <typename ConstructFn>
 inline T* PagedPool<T, MaxGeneration>::AcquireImpl(Ticket& outTicket, ConstructFn&& construct) noexcept {
     if (!m_allocator.IsValid()) {
+        outTicket = Ticket{};
         return nullptr;
     }
     for (size_t pageIndex = m_firstAvailablePage; pageIndex < m_pageCount; ++pageIndex) {
@@ -337,6 +356,7 @@ inline T* PagedPool<T, MaxGeneration>::AcquireImpl(Ticket& outTicket, ConstructF
     }
     const size_t oldPageCount = m_pageCount;
     if (!AppendPage()) {
+        outTicket = Ticket{};
         return nullptr;
     }
     Page* page = m_pages[oldPageCount].page;
@@ -401,9 +421,9 @@ inline bool PagedPool<T, MaxGeneration>::Release(const Ticket& ticket) noexcept 
     if (!slot.occupied || slot.generation != static_cast<uint32_t>(ticket.generation)) {
         return false;
     }
-    ObjectAt(slot)->~T();
     slot.occupied = false;
     --m_liveCount;
+    ObjectAt(slot)->~T();
     if (slot.generation >= MaxGeneration) {
         slot.quarantined = true;
         ++m_quarantinedCount;

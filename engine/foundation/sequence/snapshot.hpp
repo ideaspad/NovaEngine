@@ -73,7 +73,7 @@ public:
     }
     Snapshot(Snapshot&& other) noexcept : m_control(other.m_control) { other.m_control = nullptr; }
     Snapshot& operator=(const Snapshot& other) noexcept {
-        if (this != &other) {
+        if (this != &other && m_control != other.m_control) {
             // Retain source before Reset() to prevent self-nested assignment UAF.
             detail::SnapshotControl<T>* nextControl = nullptr;
             if (other.m_control != nullptr && other.m_control->count.TryRetain()) {
@@ -180,12 +180,16 @@ public:
         if (memory == nullptr) {
             return false;
         }
+        if ((reinterpret_cast<uintptr_t>(memory) & (alignment - 1)) != 0) {
+            (void)m_allocator.DeallocateRaw(memory, totalBytes, alignment);
+            return false;
+        }
         detail::SnapshotControl<T>* control = ::new (memory) detail::SnapshotControl<T>(m_allocator);
         control->size = count;
         control->allocationBytes = totalBytes;
         T* elements = control->ElementStorage();
         const T* source = writer.Data();
-        if constexpr (detail::kCanTriviallyRelocate<T>) {
+        if constexpr (detail::kCanTriviallyRelocate<T> && std::is_trivially_copy_constructible_v<T>) {
             if (count != 0) {
                 memcpy(elements, source, elementBytes);
             }

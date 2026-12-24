@@ -35,7 +35,7 @@ public:
     void Reset() noexcept { m_used = 0; }
     [[nodiscard]] size_t Mark() const noexcept { return m_used; }
     [[nodiscard]] bool Rewind(size_t mark) noexcept {
-        if (mark > m_used) {
+        if (m_base == nullptr || mark > m_used) {
             return false;
         }
         m_used = mark;

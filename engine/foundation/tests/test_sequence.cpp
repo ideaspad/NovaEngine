@@ -272,6 +272,102 @@ void ResultErrorOptional(TestContext& context) {
         NOVA_CHECK(context, Counted::live == 1);
     }
     NOVA_CHECK(context, Counted::live == 0);
+
+    // Optional & Result: self-assignment, moved-from state, overloaded operator&, re-entrant Reset, throwing-move traits.
+    {
+        struct AddressOfTrap {
+            int value = 0;
+            int* trapHits = nullptr;
+            explicit AddressOfTrap(int v, int* hits) noexcept : value(v), trapHits(hits) {}
+            AddressOfTrap* operator&() noexcept {
+                if (trapHits != nullptr) {
+                    ++(*trapHits);
+                }
+                return nullptr;
+            }
+            const AddressOfTrap* operator&() const noexcept {
+                if (trapHits != nullptr) {
+                    ++(*trapHits);
+                }
+                return nullptr;
+            }
+        };
+        int trapHits = 0;
+        {
+            Optional<AddressOfTrap> optA(AddressOfTrap(12, &trapHits));
+            NOVA_CHECK(context, optA.HasValue() && optA.Value().value == 12 && optA.TryGet() != nullptr);
+            optA.Emplace(34, &trapHits);
+            NOVA_CHECK(context, optA.Value().value == 34);
+            optA.Reset();
+            NOVA_CHECK(context, !optA.HasValue());
+
+            Result<AddressOfTrap> resA = Result<AddressOfTrap>::Success(AddressOfTrap(56, &trapHits));
+            NOVA_CHECK(context, resA.IsOk() && resA.Value().value == 56 && resA.TryValue() != nullptr);
+            resA = Result<AddressOfTrap>::Failure(Error{ErrorCode::NotFound, "T", "e", 0});
+            NOVA_CHECK(context, resA.IsErr());
+        }
+        NOVA_CHECK(context, trapHits == 0);
+
+        struct ReentrantOptPayload {
+            Optional<ReentrantOptPayload>* owner = nullptr;
+            int* dtorCount = nullptr;
+            bool* sawEmpty = nullptr;
+            ~ReentrantOptPayload() {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    *sawEmpty = !owner->HasValue();
+                    owner->Reset();
+                }
+            }
+        };
+        int optDtors = 0;
+        bool sawEmpty = false;
+        {
+            Optional<ReentrantOptPayload> reOpt;
+            reOpt.Emplace();
+            reOpt.Value().owner = &reOpt;
+            reOpt.Value().dtorCount = &optDtors;
+            reOpt.Value().sawEmpty = &sawEmpty;
+            reOpt.Reset();
+            NOVA_CHECK(context, optDtors == 1 && sawEmpty && !reOpt.HasValue());
+        }
+
+        // Self-copy / self-move / engaged<->disengaged destructor counts.
+        Counted::ResetLive();
+        {
+            Optional<Counted> o;
+            o.Emplace(10);
+            Optional<Counted>& alias = o;
+            o = alias;
+            NOVA_CHECK(context, o.HasValue() && o.Value().value == 10 && Counted::live == 1);
+            o = std::move(alias);
+            NOVA_CHECK(context, o.HasValue() && o.Value().value == 10 && Counted::live == 1);
+            Optional<Counted> emptyOpt;
+            o = emptyOpt;
+            NOVA_CHECK(context, !o.HasValue() && Counted::live == 0);
+            o.Reset();
+            NOVA_CHECK(context, !o.HasValue() && Counted::live == 0);
+
+            Result<Counted> r = Result<Counted>::Success(Counted(20));
+            Result<Counted>& rAlias = r;
+            r = rAlias;
+            NOVA_CHECK(context, r.IsOk() && r.Value().value == 20 && Counted::live == 1);
+            r = std::move(rAlias);
+            NOVA_CHECK(context, r.IsOk() && r.Value().value == 20 && Counted::live == 1);
+        }
+        NOVA_CHECK(context, Counted::live == 0);
+
+        struct ThrowingMoveCopy {
+            int value = 0;
+            explicit ThrowingMoveCopy(int v) noexcept : value(v) {}
+            ThrowingMoveCopy(const ThrowingMoveCopy& o) noexcept(false) : value(o.value) {}
+            ThrowingMoveCopy(ThrowingMoveCopy&& o) noexcept(false) : value(o.value) { o.value = -1; }
+        };
+        static_assert(std::is_nothrow_copy_assignable_v<Optional<int>>);
+        static_assert(!std::is_nothrow_copy_assignable_v<Optional<ThrowingMoveCopy>>);
+        static_assert(std::is_nothrow_copy_assignable_v<Result<int>>);
+        static_assert(!std::is_nothrow_copy_assignable_v<Result<ThrowingMoveCopy>>);
+    }
 }
 
 void ChoiceTaggedUnion(TestContext& context) {
@@ -303,6 +399,44 @@ void ChoiceTaggedUnion(TestContext& context) {
         NOVA_CHECK(context, !countedChoice.HasValue());
     }
     NOVA_CHECK(context, Counted::live == 0);
+
+    // Choice re-entrant Reset, self-copy/self-move, and conditional noexcept traits.
+    {
+        struct ReentrantChoiceItem {
+            Choice<int, ReentrantChoiceItem>* owner = nullptr;
+            int* dtorCount = nullptr;
+            bool* sawEmpty = nullptr;
+            ~ReentrantChoiceItem() {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    *sawEmpty = !owner->HasValue();
+                    owner->Reset();
+                }
+            }
+        };
+        int dtorCount = 0;
+        bool sawEmpty = false;
+        Choice<int, ReentrantChoiceItem> ch;
+        ch.Emplace<1>();
+        ch.TryGet<1>()->owner = &ch;
+        ch.TryGet<1>()->dtorCount = &dtorCount;
+        ch.TryGet<1>()->sawEmpty = &sawEmpty;
+        ch.Reset();
+        NOVA_CHECK(context, dtorCount == 1 && sawEmpty && !ch.HasValue());
+
+        Counted::ResetLive();
+        {
+            auto c = Choice<int, Counted>::Make<1>(Counted(99));
+            auto& cAlias = c;
+            c = cAlias;
+            NOVA_CHECK(context, c.Index() == 1 && c.TryGet<1>()->value == 99 && Counted::live == 1);
+            c = std::move(cAlias);
+            NOVA_CHECK(context, c.Index() == 1 && c.TryGet<1>()->value == 99 && Counted::live == 1);
+        }
+        NOVA_CHECK(context, Counted::live == 0);
+        static_assert(std::is_nothrow_copy_constructible_v<Choice<int, float>>);
+        static_assert(std::is_nothrow_copy_assignable_v<Choice<int, float>>);
+    }
 }
 
 void CallbackInvocationAndRelease(TestContext& context) {
@@ -330,6 +464,22 @@ void CallbackInvocationAndRelease(TestContext& context) {
     NOVA_CHECK(context, state.destroyed == 3);
     Callback<void()> invalid;
     NOVA_CHECK(context, !invalid.IsValid());
+
+    // Self-move assignment is a safe no-op; null function with deleter still cleans up context on Reset.
+    CallbackState selfState;
+    {
+        Callback<int(int, int)> cb(&AddCallback, &selfState, &DestroyCallbackState);
+        Callback<int(int, int)>& alias = cb;
+        cb = std::move(alias);
+        NOVA_CHECK(context, cb.IsValid() && selfState.destroyed == 0 && cb.Invoke(3, 4) == 7);
+    }
+    NOVA_CHECK(context, selfState.destroyed == 1);
+    {
+        Callback<void()> cleanupOnly(nullptr, &selfState, &DestroyCallbackState);
+        NOVA_CHECK(context, !cleanupOnly.IsValid());
+        cleanupOnly.Reset();
+        NOVA_CHECK(context, selfState.destroyed == 2);
+    }
 }
 
 void SpanAndFixedArraySlicing(TestContext& context) {
@@ -363,6 +513,27 @@ void SpanAndFixedArraySlicing(TestContext& context) {
     NOVA_CHECK(context, partial[0] == 9 && partial[1] == 0);
     fixed.Fill(7);
     NOVA_CHECK(context, fixed[0] == 7 && fixed[3] == 7);
+
+    // Span converting constructor must forbid Derived->Base array slicing UB while allowing const qualification.
+    struct SpanBase {
+        int a = 0;
+    };
+    struct SpanDerived : SpanBase {
+        int b = 0;
+    };
+    static_assert(std::is_convertible_v<Span<int>, Span<const int>>);
+    static_assert(!std::is_convertible_v<Span<const int>, Span<int>>);
+    static_assert(!std::is_convertible_v<Span<SpanDerived>, Span<SpanBase>>);
+
+    // Span overflow and null-with-nonzero-size hardening.
+    Span<int> nullWithLen(nullptr, SIZE_MAX);
+    NOVA_CHECK(context, nullWithLen.Data() == nullptr && nullWithLen.Size() == 0 && nullWithLen.IsEmpty());
+    Span<int> untouched = span.First(2);
+    NOVA_CHECK(context, !span.TrySubspan(SIZE_MAX, 1, untouched) && untouched.Size() == 2);
+    NOVA_CHECK(context, !span.TrySubspan(1, SIZE_MAX, untouched) && untouched.Size() == 2);
+    NOVA_CHECK(context, !span.TrySubspan(SIZE_MAX, SIZE_MAX, untouched) && untouched.Size() == 2);
+    NOVA_CHECK(context, span.First(SIZE_MAX).IsEmpty() && span.Last(SIZE_MAX).IsEmpty());
+    NOVA_CHECK(context, span.TryAccess(SIZE_MAX) == nullptr && fixed.TryGet(SIZE_MAX) == nullptr);
 }
 
 void ArrayReserveAppendFailurePreserves(TestContext& context) {
@@ -540,6 +711,118 @@ void SmallVectorInlineHeapTransitionAndRollback(TestContext& context) {
         NOVA_CHECK(context, FragileElement::destroyLogCount == 2);
     }
     NOVA_CHECK(context, FragileElement::live == 0);
+
+    // Immovable trivially-copyable type must NOT be memcpy'd on Reserve when populated, and must make 0 alloc attempts.
+    {
+        struct AssignOnlyTrivial {
+            int value = 0;
+            AssignOnlyTrivial() = default;
+            explicit AssignOnlyTrivial(int v) noexcept : value(v) {}
+            AssignOnlyTrivial(const AssignOnlyTrivial&) = delete;
+            AssignOnlyTrivial(AssignOnlyTrivial&&) = delete;
+            AssignOnlyTrivial& operator=(const AssignOnlyTrivial&) = default;
+            AssignOnlyTrivial& operator=(AssignOnlyTrivial&&) = delete;
+            ~AssignOnlyTrivial() = default;
+        };
+        static_assert(std::is_trivially_copyable_v<AssignOnlyTrivial>);
+        static_assert(!std::is_move_constructible_v<AssignOnlyTrivial> &&
+                      !std::is_copy_constructible_v<AssignOnlyTrivial>);
+
+        TestAllocator immAlloc;
+        SmallVector<AssignOnlyTrivial, 2> imm(immAlloc.Context());
+        NOVA_CHECK(context, imm.TryEmplaceBack(11) && imm.TryEmplaceBack(22));
+        NOVA_CHECK(context, !imm.Reserve(4) && imm.IsInline() && imm.Size() == 2);
+        NOVA_CHECK(context, imm[0].value == 11 && imm[1].value == 22 && immAlloc.Attempts() == 0);
+    }
+
+    // Re-entrant Clear() inside destructor must destroy each element exactly once.
+    {
+        struct ReentrantSvItem {
+            SmallVector<ReentrantSvItem, 2>* owner = nullptr;
+            int* dtorCount = nullptr;
+            ~ReentrantSvItem() {
+                ++(*dtorCount);
+                if (owner != nullptr) {
+                    owner->Clear();
+                }
+            }
+        };
+        int dtorCount = 0;
+        SmallVector<ReentrantSvItem, 2> reSv;
+        NOVA_CHECK(context, reSv.TryEmplaceBack() && reSv.TryEmplaceBack());
+        reSv[0].owner = &reSv;
+        reSv[0].dtorCount = &dtorCount;
+        reSv[1].owner = &reSv;
+        reSv[1].dtorCount = &dtorCount;
+        reSv.Clear();
+        NOVA_CHECK(context, dtorCount == 2 && reSv.IsEmpty());
+    }
+
+    // Reserve overflow, over-aligned T, self-move (inline & heap), moved-from reuse, throwing-move fallback to copy.
+    {
+        struct alignas(64) OverAligned64 {
+            uint64_t v = 0;
+            uint64_t pad[7]{};
+            explicit OverAligned64(uint64_t x = 0) noexcept : v(x) {}
+        };
+        struct ThrowingMove {
+            int value = 0;
+            int* copyCount = nullptr;
+            int* moveCount = nullptr;
+            explicit ThrowingMove(int v, int* copies, int* moves) noexcept
+                : value(v), copyCount(copies), moveCount(moves) {}
+            ThrowingMove(const ThrowingMove& o) noexcept
+                : value(o.value), copyCount(o.copyCount), moveCount(o.moveCount) {
+                if (copyCount != nullptr) {
+                    ++(*copyCount);
+                }
+            }
+            ThrowingMove(ThrowingMove&& o) noexcept(false)
+                : value(o.value), copyCount(o.copyCount), moveCount(o.moveCount) {
+                if (moveCount != nullptr) {
+                    ++(*moveCount);
+                }
+                o.value = -1;
+            }
+        };
+        HeapAllocator heap;
+        {
+            SmallVector<OverAligned64, 2> sv64(heap.Context());
+            NOVA_CHECK(context, (reinterpret_cast<uintptr_t>(sv64.Data()) % 64u) == 0);
+            NOVA_CHECK(context, sv64.TryEmplaceBack(1) && sv64.TryEmplaceBack(2));
+            NOVA_CHECK(context, !sv64.Reserve(SIZE_MAX) && sv64.IsInline() && sv64.Size() == 2);
+            if constexpr (sizeof(size_t) > 4) {
+                NOVA_CHECK(context, !sv64.Reserve(static_cast<size_t>(UINT32_MAX) + 1) && sv64.IsInline());
+            }
+            NOVA_CHECK(context, sv64.Reserve(4) && !sv64.IsInline());
+            NOVA_CHECK(context, (reinterpret_cast<uintptr_t>(sv64.Data()) % 64u) == 0);
+            NOVA_CHECK(context, sv64[0].v == 1 && sv64[1].v == 2);
+
+            SmallVector<OverAligned64, 2>& heapAlias = sv64;
+            sv64 = std::move(heapAlias);
+            NOVA_CHECK(context, !sv64.IsInline() && sv64.Size() == 2 && sv64[1].v == 2);
+
+            SmallVector<OverAligned64, 2> dst(std::move(sv64));
+            NOVA_CHECK(context, sv64.IsInline() && sv64.IsEmpty() && dst.Size() == 2);
+            NOVA_CHECK(context, sv64.TryEmplaceBack(99) && sv64.Size() == 1 && sv64[0].v == 99);
+            SmallVector<OverAligned64, 2>& inlineAlias = sv64;
+            sv64 = std::move(inlineAlias);
+            NOVA_CHECK(context, sv64.IsInline() && sv64.Size() == 1 && sv64[0].v == 99);
+        }
+        NOVA_CHECK(context, heap.ActiveCount() == 0);
+
+        int throwingCopies = 0;
+        int throwingMoves = 0;
+        {
+            SmallVector<ThrowingMove, 2> tsv(heap.Context());
+            NOVA_CHECK(context, tsv.TryEmplaceBack(7, &throwingCopies, &throwingMoves) &&
+                                    tsv.TryEmplaceBack(8, &throwingCopies, &throwingMoves));
+            NOVA_CHECK(context, tsv.Reserve(4));
+            NOVA_CHECK(context, throwingCopies == 2 && throwingMoves == 0);
+            NOVA_CHECK(context, tsv[0].value == 7 && tsv[1].value == 8);
+        }
+        NOVA_CHECK(context, heap.ActiveCount() == 0);
+    }
 }
 
 void QueueLogical5Physical8WrapAndBatch(TestContext& context) {
@@ -646,6 +929,95 @@ void QueueLogical5Physical8WrapAndBatch(TestContext& context) {
         NOVA_CHECK(context, Counted::live == 1);
     }
     NOVA_CHECK(context, Counted::live == 0);
+
+    // Trivially-copyable move-only type must NOT be copied via memcpy in Queue::TryWrite(const T*).
+    {
+        struct TrivialMoveOnly {
+            int value = 0;
+            TrivialMoveOnly() noexcept = default;
+            explicit TrivialMoveOnly(int v) noexcept : value(v) {}
+            TrivialMoveOnly(const TrivialMoveOnly&) = delete;
+            TrivialMoveOnly& operator=(const TrivialMoveOnly&) = delete;
+            TrivialMoveOnly(TrivialMoveOnly&&) noexcept = default;
+            TrivialMoveOnly& operator=(TrivialMoveOnly&&) noexcept = default;
+        };
+        static_assert(std::is_trivially_copyable_v<TrivialMoveOnly>);
+        static_assert(!std::is_copy_constructible_v<TrivialMoveOnly>);
+
+        Queue<TrivialMoveOnly, 4> tmoQ;
+        const TrivialMoveOnly sample(42);
+        NOVA_CHECK(context, !tmoQ.TryWrite(sample) && tmoQ.IsEmpty());
+        NOVA_CHECK(context, !tmoQ.TryWrite(Span<const TrivialMoveOnly>(&sample, 1)) && tmoQ.IsEmpty());
+        NOVA_CHECK(context, tmoQ.TryWrite(TrivialMoveOnly(42)) && tmoQ.Size() == 1);
+        TrivialMoveOnly outItem;
+        NOVA_CHECK(context, tmoQ.TryRead(outItem) && outItem.value == 42 && tmoQ.IsEmpty());
+    }
+
+    // Re-entrant Queue::Clear() inside destructor must destroy each element exactly once.
+    {
+        struct ReentrantQItem {
+            Queue<ReentrantQItem, 4>* owner = nullptr;
+            int* dtorCount = nullptr;
+            ReentrantQItem() noexcept = default;
+            ReentrantQItem(Queue<ReentrantQItem, 4>* q, int* count) noexcept : owner(q), dtorCount(count) {}
+            ReentrantQItem(const ReentrantQItem&) = delete;
+            ReentrantQItem& operator=(const ReentrantQItem&) = delete;
+            ReentrantQItem(ReentrantQItem&& o) noexcept : owner(o.owner), dtorCount(o.dtorCount) {
+                o.owner = nullptr;
+                o.dtorCount = nullptr;
+            }
+            ReentrantQItem& operator=(ReentrantQItem&& o) noexcept {
+                if (this != &o) {
+                    owner = o.owner;
+                    dtorCount = o.dtorCount;
+                    o.owner = nullptr;
+                    o.dtorCount = nullptr;
+                }
+                return *this;
+            }
+            ~ReentrantQItem() {
+                if (dtorCount != nullptr) {
+                    ++(*dtorCount);
+                }
+                if (owner != nullptr) {
+                    Queue<ReentrantQItem, 4>* q = owner;
+                    owner = nullptr;
+                    q->Clear();
+                }
+            }
+        };
+        int dtorCount = 0;
+        Queue<ReentrantQItem, 4> reQ;
+        NOVA_CHECK(context, reQ.TryWrite(ReentrantQItem(&reQ, &dtorCount)));
+        NOVA_CHECK(context, reQ.TryWrite(ReentrantQItem(&reQ, &dtorCount)));
+        reQ.Clear();
+        NOVA_CHECK(context, dtorCount == 2 && reQ.IsEmpty());
+    }
+
+    // Wraparound batch write failure rollback across physical boundary (slots 6, 7, 0 in physical-8 queue).
+    FragileElement::ResetAll();
+    {
+        Queue<FragileElement, 5> fq;
+        FragileElement tmp;
+        for (int i = 0; i < 6; ++i) {
+            NOVA_CHECK(context, fq.TryWrite(FragileElement(100 + i)));
+            NOVA_CHECK(context, fq.TryRead(tmp));
+        }
+        // Now m_head == 6, m_count == 0.
+        const FragileElement batch[3] = {FragileElement(10), FragileElement(20), FragileElement(30)};
+        FragileElement::relocateCalls = 0;
+        FragileElement::failAtCall = 3;
+        FragileElement::destroyLogCount = 0;
+        NOVA_CHECK(context, !fq.TryWrite(batch, 3));
+        NOVA_CHECK(context, fq.IsEmpty() && FragileElement::destroyLogCount == 2 &&
+                                FragileElement::destroyLog[0] == 20 && FragileElement::destroyLog[1] == 10);
+        FragileElement::failAtCall = -1;
+        NOVA_CHECK(context, fq.TryWrite(batch, 3) && fq.Size() == 3);
+        NOVA_CHECK(context, fq.TryRead(tmp) && tmp.value == 10);
+        NOVA_CHECK(context, fq.TryRead(tmp) && tmp.value == 20);
+        NOVA_CHECK(context, fq.TryRead(tmp) && tmp.value == 30 && fq.IsEmpty());
+    }
+    NOVA_CHECK(context, FragileElement::live == 0);
 }
 
 void SnapshotWriterReaderSeparation(TestContext& context) {
@@ -737,6 +1109,59 @@ void SnapshotWriterReaderSeparation(TestContext& context) {
         NOVA_CHECK(context, fragileAllocator.ActiveBlocks() == 0);
     }
     NOVA_CHECK(context, FragileElement::live == 0);
+
+    // Trivially-copyable move-only type must NOT be copied via memcpy in SnapshotPublisher::TryPublish.
+    {
+        struct TrivialMoveOnlySnap {
+            int value = 0;
+            explicit TrivialMoveOnlySnap(int v = 0) noexcept : value(v) {}
+            TrivialMoveOnlySnap(const TrivialMoveOnlySnap&) = delete;
+            TrivialMoveOnlySnap& operator=(const TrivialMoveOnlySnap&) = delete;
+            TrivialMoveOnlySnap(TrivialMoveOnlySnap&&) noexcept = default;
+            TrivialMoveOnlySnap& operator=(TrivialMoveOnlySnap&&) noexcept = default;
+        };
+        static_assert(std::is_trivially_copyable_v<TrivialMoveOnlySnap>);
+        static_assert(!std::is_copy_constructible_v<TrivialMoveOnlySnap>);
+
+        TestAllocator snapAlloc;
+        {
+            Array<TrivialMoveOnlySnap> writer(snapAlloc.Context());
+            NOVA_CHECK(context, writer.Reserve(2) && writer.TryPushBack(TrivialMoveOnlySnap(7)));
+            SnapshotPublisher<TrivialMoveOnlySnap> pub(snapAlloc.Context());
+            NOVA_CHECK(context, !pub.TryPublish(writer) && !pub.HasPublished() && pub.PublishedGeneration() == 0);
+        }
+        NOVA_CHECK(context, snapAlloc.ActiveBlocks() == 0);
+    }
+
+    // Over-aligned Snapshot (> max_align_t), same-control copy assignment, self-copy/self-move, moved-from state.
+    {
+        struct alignas(64) OverAlignedSnap {
+            uint64_t v = 0;
+            uint64_t pad[7]{};
+            explicit OverAlignedSnap(uint64_t x = 0) noexcept : v(x) {}
+        };
+        HeapAllocator heap;
+        {
+            Array<OverAlignedSnap> writer(heap.Context());
+            NOVA_CHECK(context, writer.Reserve(2) && writer.TryEmplaceBack(11) && writer.TryEmplaceBack(22));
+            SnapshotPublisher<OverAlignedSnap> pub(heap.Context());
+            NOVA_CHECK(context, pub.TryPublish(writer));
+            Snapshot<OverAlignedSnap> s1 = pub.Current();
+            NOVA_CHECK(context, s1.IsValid() && s1.Size() == 2 &&
+                                    (reinterpret_cast<uintptr_t>(s1.Data()) % 64u) == 0 && s1.Data()[1].v == 22);
+            Snapshot<OverAlignedSnap> s2 = s1;
+            NOVA_CHECK(context, s1.ReaderCount() == 3);
+            s1 = s2; // same-control copy assignment
+            NOVA_CHECK(context, s1.IsValid() && s1.ReaderCount() == 3);
+            Snapshot<OverAlignedSnap>& sAlias = s1;
+            s1 = sAlias;
+            s1 = std::move(sAlias);
+            NOVA_CHECK(context, s1.IsValid() && s1.ReaderCount() == 3);
+            Snapshot<OverAlignedSnap> s3(std::move(s2));
+            NOVA_CHECK(context, !s2.IsValid() && s2.Size() == 0 && s2.Data() == nullptr && s3.ReaderCount() == 3);
+        }
+        NOVA_CHECK(context, heap.ActiveCount() == 0);
+    }
 }
 
 void SelfNestedAssignmentAndRangeIterators(TestContext& context) {

@@ -94,7 +94,7 @@ public:
             ConstructError(std::move(other.m_storage.error));
         }
     }
-    Result& operator=(const Result& other)
+    Result& operator=(const Result& other) noexcept(std::is_nothrow_copy_constructible_v<T> && kNothrowTransfer)
         requires std::is_copy_constructible_v<T>
     {
         if (this != &other) {
@@ -159,18 +159,18 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept { return m_ok; }
 
     [[nodiscard]] T* TryValue() noexcept {
-        return m_ok ? std::launder(&m_storage.value) : nullptr;
+        return m_ok ? std::launder(__builtin_addressof(m_storage.value)) : nullptr;
     }
     [[nodiscard]] const T* TryValue() const noexcept {
-        return m_ok ? std::launder(&m_storage.value) : nullptr;
+        return m_ok ? std::launder(__builtin_addressof(m_storage.value)) : nullptr;
     }
     [[nodiscard]] T& Value() noexcept {
         assert(m_ok && "Result::Value() called when Result holds an Error");
-        return *std::launder(&m_storage.value);
+        return *std::launder(__builtin_addressof(m_storage.value));
     }
     [[nodiscard]] const T& Value() const noexcept {
         assert(m_ok && "Result::Value() called when Result holds an Error");
-        return *std::launder(&m_storage.value);
+        return *std::launder(__builtin_addressof(m_storage.value));
     }
     [[nodiscard]] const Error& GetError() const noexcept {
         static constexpr Error kOkError{};
@@ -191,10 +191,10 @@ private:
     };
 
     void ConstructValue(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) {
-        ::new (static_cast<void*>(&m_storage.value)) T(value);
+        ::new (static_cast<void*>(__builtin_addressof(m_storage.value))) T(value);
     }
     void ConstructValue(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
-        ::new (static_cast<void*>(&m_storage.value)) T(std::move(value));
+        ::new (static_cast<void*>(__builtin_addressof(m_storage.value))) T(std::move(value));
     }
     void ConstructFromStaged(T& staged) noexcept(kNothrowTransfer) {
         if constexpr (std::is_move_constructible_v<T>) {
@@ -211,7 +211,7 @@ private:
     }
     void DestroyActive() noexcept {
         if (m_ok) {
-            std::launder(&m_storage.value)->~T();
+            std::launder(__builtin_addressof(m_storage.value))->~T();
         } else {
             m_storage.error.~Error();
         }

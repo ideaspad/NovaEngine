@@ -107,6 +107,9 @@ inline typename SlabAllocator::Page* SlabAllocator::CreatePage(size_t classIndex
         return nullptr;
     }
     const size_t chunkSize = ChunkSizeOf(classIndex);
+    if (chunkSize == 0) {
+        return nullptr;
+    }
     size_t metadataBytes = 0;
     if (!AlignUpChecked(sizeof(Page), chunkSize, metadataBytes)) {
         return nullptr;

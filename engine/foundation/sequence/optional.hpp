@@ -51,30 +51,35 @@ public:
     Optional() noexcept = default;
     explicit Optional(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>)
         requires std::is_copy_constructible_v<T>
-        : m_hasValue(true) {
-        ::new (static_cast<void*>(&m_storage.value)) T(value);
+        : m_hasValue(false) {
+        ::new (static_cast<void*>(__builtin_addressof(m_storage.value))) T(value);
+        m_hasValue = true;
     }
     explicit Optional(T&& value) noexcept(detail::kNothrowTransfer<T>)
         requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
-        : m_hasValue(true) {
-        detail::ConstructStaged(static_cast<void*>(&m_storage.value), value);
+        : m_hasValue(false) {
+        detail::ConstructStaged(static_cast<void*>(__builtin_addressof(m_storage.value)), value);
+        m_hasValue = true;
     }
     Optional(const Optional& other) noexcept(std::is_nothrow_copy_constructible_v<T>)
         requires std::is_copy_constructible_v<T>
-        : m_hasValue(other.m_hasValue) {
-        if (m_hasValue) {
-            ::new (static_cast<void*>(&m_storage.value)) T(*other.TryGet());
+        : m_hasValue(false) {
+        if (other.m_hasValue) {
+            ::new (static_cast<void*>(__builtin_addressof(m_storage.value))) T(*other.TryGet());
+            m_hasValue = true;
         }
     }
     Optional(Optional&& other) noexcept(detail::kNothrowTransfer<T>)
         requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
-        : m_hasValue(other.m_hasValue) {
-        if (m_hasValue) {
-            detail::ConstructStaged(static_cast<void*>(&m_storage.value), *other.TryGet());
+        : m_hasValue(false) {
+        if (other.m_hasValue) {
+            detail::ConstructStaged(static_cast<void*>(__builtin_addressof(m_storage.value)), *other.TryGet());
+            m_hasValue = true;
             other.Reset();
         }
     }
-    Optional& operator=(const Optional& other)
+    Optional& operator=(const Optional& other) noexcept(
+        std::is_nothrow_copy_constructible_v<T> && detail::kNothrowTransfer<T>)
         requires std::is_copy_constructible_v<T>
     {
         if (this != &other) {
@@ -82,7 +87,7 @@ public:
                 // Stage copy before Reset() to prevent self-nested assignment UAF.
                 T copy(*other.TryGet());
                 Reset();
-                detail::ConstructStaged(static_cast<void*>(&m_storage.value), copy);
+                detail::ConstructStaged(static_cast<void*>(__builtin_addressof(m_storage.value)), copy);
                 m_hasValue = true;
             } else {
                 Reset();
@@ -99,7 +104,7 @@ public:
                 T moved(detail::TransferSource(*other.TryGet()));
                 other.Reset();
                 Reset();
-                detail::ConstructStaged(static_cast<void*>(&m_storage.value), moved);
+                detail::ConstructStaged(static_cast<void*>(__builtin_addressof(m_storage.value)), moved);
                 m_hasValue = true;
             } else {
                 Reset();
@@ -118,25 +123,25 @@ public:
     [[nodiscard]] bool HasValue() const noexcept { return m_hasValue; }
     [[nodiscard]] explicit operator bool() const noexcept { return m_hasValue; }
 
-    [[nodiscard]] T* TryGet() noexcept { return m_hasValue ? std::launder(&m_storage.value) : nullptr; }
+    [[nodiscard]] T* TryGet() noexcept { return m_hasValue ? std::launder(__builtin_addressof(m_storage.value)) : nullptr; }
     [[nodiscard]] const T* TryGet() const noexcept {
-        return m_hasValue ? std::launder(&m_storage.value) : nullptr;
+        return m_hasValue ? std::launder(__builtin_addressof(m_storage.value)) : nullptr;
     }
     [[nodiscard]] T& Value() noexcept {
         assert(m_hasValue && "Optional::Value() called when Optional is empty");
-        return *std::launder(&m_storage.value);
+        return *std::launder(__builtin_addressof(m_storage.value));
     }
     [[nodiscard]] const T& Value() const noexcept {
         assert(m_hasValue && "Optional::Value() called when Optional is empty");
-        return *std::launder(&m_storage.value);
+        return *std::launder(__builtin_addressof(m_storage.value));
     }
     [[nodiscard]] T& operator*() noexcept { return Value(); }
     [[nodiscard]] const T& operator*() const noexcept { return Value(); }
 
     void Reset() noexcept {
         if (m_hasValue) {
-            std::launder(&m_storage.value)->~T();
             m_hasValue = false;
+            std::launder(__builtin_addressof(m_storage.value))->~T();
         }
     }
 
@@ -149,7 +154,7 @@ public:
             if constexpr (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>) {
                 T staged(std::forward<Args>(args)...);
                 Reset();
-                T* object = detail::ConstructStaged(static_cast<void*>(&m_storage.value), staged);
+                T* object = detail::ConstructStaged(static_cast<void*>(__builtin_addressof(m_storage.value)), staged);
                 m_hasValue = true;
                 return *object;
             } else {
@@ -158,15 +163,16 @@ public:
                 Reset();
             }
         }
-        T* object = ::new (static_cast<void*>(&m_storage.value)) T(std::forward<Args>(args)...);
+        T* object = ::new (static_cast<void*>(__builtin_addressof(m_storage.value))) T(std::forward<Args>(args)...);
         m_hasValue = true;
         return *object;
     }
 
 private:
     template <typename... Args>
-    explicit Optional(InPlaceTag, Args&&... args) : m_hasValue(true) {
-        ::new (static_cast<void*>(&m_storage.value)) T(std::forward<Args>(args)...);
+    explicit Optional(InPlaceTag, Args&&... args) : m_hasValue(false) {
+        ::new (static_cast<void*>(__builtin_addressof(m_storage.value))) T(std::forward<Args>(args)...);
+        m_hasValue = true;
     }
 
     union Storage {
@@ -229,7 +235,7 @@ public:
     static constexpr size_t kEmptyIndex = static_cast<size_t>(-1);
 
     Choice() noexcept = default;
-    Choice(const Choice& other)
+    Choice(const Choice& other) noexcept((std::is_nothrow_copy_constructible_v<Ts> && ...))
         requires(std::is_copy_constructible_v<Ts> && ...)
     {
         CopyFrom(other);
@@ -239,7 +245,8 @@ public:
     {
         MoveFrom(other);
     }
-    Choice& operator=(const Choice& other)
+    Choice& operator=(const Choice& other) noexcept(
+        ((std::is_nothrow_copy_constructible_v<Ts> && detail::kNothrowTransfer<Ts>) && ...))
         requires(std::is_copy_constructible_v<Ts> && ...)
     {
         if (this != &other) {
@@ -312,8 +319,9 @@ public:
 
     void Reset() noexcept {
         if (m_index != kEmptyIndex) {
-            DestroyAt<0>(m_index, m_storage);
+            const size_t activeIndex = m_index;
             m_index = kEmptyIndex;
+            DestroyAt<0>(activeIndex, m_storage);
         }
     }
 

@@ -18,6 +18,10 @@ namespace nova {
 // Small vector with inline storage and heap fallback (ARR-04). Reserve triggers
 // the inline->heap transition; a failed or rolled-back transition destroys only
 // candidate heap elements and leaves the inline value untouched.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 template <typename T, size_t InlineCapacity>
 class SmallVector {
     static_assert(InlineCapacity <= UINT32_MAX, "SmallVector inline capacity must fit in uint32_t");
@@ -74,6 +78,12 @@ public:
         if (newCapacity > UINT32_MAX || !m_allocator.IsValid()) {
             return false;
         }
+        if constexpr (!(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T> ||
+                        !detail::HasPrimaryRelocator<T>::value)) {
+            if (m_size != 0) {
+                return false;
+            }
+        }
         size_t candidateBytes = 0;
         if (!CheckByteSize(newCapacity, sizeof(T), candidateBytes)) {
             return false;
@@ -82,9 +92,14 @@ public:
         if (candidateStorage == nullptr) {
             return false;
         }
+        if ((reinterpret_cast<uintptr_t>(candidateStorage) & (alignof(T) - 1)) != 0) {
+            (void)m_allocator.DeallocateRaw(candidateStorage, candidateBytes, alignof(T));
+            return false;
+        }
         T* candidate = static_cast<T*>(candidateStorage);
         T* oldData = Data();
-        if constexpr (detail::kCanTriviallyRelocate<T>) {
+        if constexpr (detail::kCanTriviallyRelocate<T> &&
+                      (std::is_trivially_move_constructible_v<T> || std::is_trivially_copy_constructible_v<T>)) {
             if (m_size != 0) {
                 memcpy(candidateStorage, oldData, static_cast<size_t>(m_size) * sizeof(T));
             }
@@ -171,11 +186,13 @@ public:
     void Clear() noexcept {
         if constexpr (!detail::kCanSkipDestroy<T>) {
             T* data = Data();
-            for (size_t i = m_size; i > 0; --i) {
-                ArrayRelocator<T>::Destroy(data + (i - 1));
+            while (m_size != 0) {
+                --m_size;
+                ArrayRelocator<T>::Destroy(data + m_size);
             }
+        } else {
+            m_size = 0;
         }
-        m_size = 0;
     }
 
     [[nodiscard]] bool TrySwapRemove(size_t index, SwapRemoveResult& outResult) noexcept {
@@ -269,7 +286,9 @@ private:
         } else {
             m_heapData = nullptr;
             if constexpr (InlineCapacity > 0 && (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)) {
-                if constexpr (detail::kCanTriviallyRelocate<T>) {
+                if constexpr (detail::kCanTriviallyRelocate<T> &&
+                              (std::is_trivially_move_constructible_v<T> ||
+                               std::is_trivially_copy_constructible_v<T>)) {
                     if (other.m_size != 0) {
                         memcpy(m_inlineStorage, other.m_inlineStorage, static_cast<size_t>(other.m_size) * sizeof(T));
                     }
@@ -295,5 +314,8 @@ private:
     uint32_t m_capacity = 0;
     uint32_t m_generation = 0;
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace nova

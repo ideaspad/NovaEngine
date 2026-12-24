@@ -78,7 +78,31 @@ void AllocatorInjectionAndCrossContext(TestContext& context) {
         NOVA_CHECK(context, !magicCtx.DeallocateRaw(forgedPtr, 16, 16));
         NOVA_CHECK(context, !magicCtx.DeallocateRaw(reinterpret_cast<void*>(static_cast<uintptr_t>(1)), 16, 16));
         NOVA_CHECK(context, !magicCtx.DeallocateRaw(static_cast<void*>(zeroedBuffer + 65), 16, 16));
-        NOVA_CHECK(context, magicAlloc.InvalidDeallocationCount() == invalidBefore + 3);
+        // Unaligned low address >= sizeof(header) with alignment=1 must be rejected via effective alignment
+        // before touching header storage.
+        NOVA_CHECK(context, !magicCtx.DeallocateRaw(reinterpret_cast<void*>(static_cast<uintptr_t>(65)), 16, 1));
+        NOVA_CHECK(context, magicAlloc.InvalidDeallocationCount() == invalidBefore + 4);
+        NOVA_CHECK(context, magicAlloc.ActiveCount() == 0);
+
+        // Over-aligned (> max_align_t), zero-size, overflow, and non-power-of-two checks.
+        void* over128 = magicCtx.AllocateRaw(24, 128);
+        void* over4096 = magicCtx.AllocateRaw(16, 4096);
+        void* zeroBytes = magicCtx.AllocateRaw(0, 16);
+        NOVA_CHECK(context, over128 != nullptr && (reinterpret_cast<uintptr_t>(over128) % 128u) == 0);
+        NOVA_CHECK(context, over4096 != nullptr && (reinterpret_cast<uintptr_t>(over4096) % 4096u) == 0);
+        NOVA_CHECK(context, zeroBytes != nullptr && (reinterpret_cast<uintptr_t>(zeroBytes) % 16u) == 0);
+        NOVA_CHECK(context, magicCtx.AllocateRaw(SIZE_MAX, 16) == nullptr);
+        NOVA_CHECK(context, magicCtx.AllocateRaw(16, 6) == nullptr);
+        NOVA_CHECK(context, magicCtx.DeallocateRaw(over128, 24, 128));
+        NOVA_CHECK(context, magicCtx.DeallocateRaw(over4096, 16, 4096));
+        NOVA_CHECK(context, magicCtx.DeallocateRaw(zeroBytes, 0, 16));
+        NOVA_CHECK(context, magicAlloc.ActiveCount() == 0 && magicAlloc.ActiveBytes() == 0);
+
+        // Partial AllocatorContext missing deallocate must not allocate unleakable blocks.
+        AllocatorContext missingDealloc = magicCtx;
+        missingDealloc.deallocate = nullptr;
+        NOVA_CHECK(context, !missingDealloc.IsValid());
+        NOVA_CHECK(context, missingDealloc.AllocateRaw(32, 16) == nullptr);
         NOVA_CHECK(context, magicAlloc.ActiveCount() == 0);
     }
 }
@@ -128,6 +152,18 @@ void CapacityAndAlignmentChecks(TestContext& context) {
     NOVA_CHECK(context, !CheckAlignedByteSize(5, 3, 7, alignedBytes));
     NOVA_CHECK(context, CheckAddSize(10, 20, rounded) && rounded == 30);
     NOVA_CHECK(context, !CheckAddSize(SIZE_MAX, 1, rounded));
+    constexpr size_t kMaxPow2Size = (SIZE_MAX >> 1) + 1;
+    rounded = 123;
+    NOVA_CHECK(context, NextPowerOf2Size(kMaxPow2Size, rounded) && rounded == kMaxPow2Size);
+    rounded = 123;
+    NOVA_CHECK(context, !NextPowerOf2Size(kMaxPow2Size + 1, rounded) && rounded == 123);
+    NOVA_CHECK(context, !NextPowerOf2Size(SIZE_MAX, rounded) && rounded == 123);
+    aligned = 456;
+    NOVA_CHECK(context, AlignUpChecked(SIZE_MAX - 63, 64, aligned) && aligned == SIZE_MAX - 63);
+    aligned = 456;
+    NOVA_CHECK(context, !AlignUpChecked(SIZE_MAX - 62, 64, aligned) && aligned == 456);
+    alignedBytes = 789;
+    NOVA_CHECK(context, !CheckAlignedByteSize(SIZE_MAX - 15, 1, 64, alignedBytes) && alignedBytes == 789);
 }
 
 void LinearArena193ByteExample(TestContext& context) {
@@ -195,7 +231,35 @@ void LinearArena193ByteExample(TestContext& context) {
     NOVA_CHECK(context, !zeroArena.IsValid());
     LinearArena badAlignment(ctx, 256, 3);
     NOVA_CHECK(context, !badAlignment.IsValid());
+    NOVA_CHECK(context, !badAlignment.Rewind(0) && !badAlignment.Rewind(1));
+    LinearArena defaultArena;
+    NOVA_CHECK(context, !defaultArena.IsValid() && !defaultArena.Rewind(0));
     arena.Reset();
+
+    // Self-move, move-out, moved-from Rewind/Allocate rejection, over-aligned base, and SIZE_MAX overflow.
+    {
+        LinearArena overAligned(ctx, 512, 256);
+        NOVA_CHECK(context, overAligned.IsValid() && (reinterpret_cast<uintptr_t>(overAligned.Base()) % 256u) == 0);
+        void* p256 = overAligned.Allocate(32, 256);
+        NOVA_CHECK(context, p256 != nullptr && (reinterpret_cast<uintptr_t>(p256) % 256u) == 0);
+        void* badOut = reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFE));
+        NOVA_CHECK(context, !overAligned.TryAllocate(SIZE_MAX, 1, badOut) && badOut == reinterpret_cast<void*>(static_cast<uintptr_t>(0xCAFE)));
+        NOVA_CHECK(context, !overAligned.TryAllocate(16, 6, badOut) && overAligned.UsedBytes() == 32);
+        const size_t savedMark = overAligned.Mark();
+        NOVA_CHECK(context, overAligned.Rewind(savedMark) && !overAligned.Rewind(savedMark + 1));
+        overAligned.Reset();
+        NOVA_CHECK(context, overAligned.UsedBytes() == 0 && !overAligned.Rewind(savedMark));
+
+        LinearArena& selfRef = overAligned;
+        void* origBase = overAligned.Base();
+        overAligned = std::move(selfRef);
+        NOVA_CHECK(context, overAligned.IsValid() && overAligned.Base() == origBase);
+
+        LinearArena moved(std::move(overAligned));
+        NOVA_CHECK(context, moved.IsValid() && moved.Base() == origBase);
+        NOVA_CHECK(context, !overAligned.IsValid() && overAligned.CapacityBytes() == 0 && overAligned.UsedBytes() == 0);
+        NOVA_CHECK(context, !overAligned.Rewind(0) && overAligned.Allocate(1, 1) == nullptr);
+    }
 }
 
 void PagedPoolGenerationalTickets(TestContext& context) {
@@ -264,6 +328,159 @@ void PagedPoolGenerationalTickets(TestContext& context) {
     }
     NOVA_CHECK(context, Counted::live == 0);
     NOVA_CHECK(context, failing.ActiveBlocks() == 0);
+
+    // Failed Acquire/AcquireWith must clear a previously-valid outTicket (OOM & invalid allocator).
+    {
+        TestAllocator oomAlloc;
+        PagedPool<Counted, 2> pool(oomAlloc.Context());
+        PagedPool<Counted, 2>::Ticket reusable{};
+        NOVA_CHECK(context, pool.AcquireWith(reusable, 1) != nullptr && reusable.IsValid());
+        // Fill page 1 (remaining 63 slots) then fail page 2 expansion.
+        PagedPool<Counted, 2>::Ticket fill[63]{};
+        for (int i = 0; i < 63; ++i) {
+            NOVA_CHECK(context, pool.AcquireWith(fill[i], i + 2) != nullptr);
+        }
+        PagedPool<Counted, 2>::Ticket staleAttempt = reusable;
+        oomAlloc.FailNext();
+        NOVA_CHECK(context, pool.AcquireWith(staleAttempt, 999) == nullptr);
+        NOVA_CHECK(context, !staleAttempt.IsValid() && pool.LiveCount() == 64 && pool.PageCount() == 1);
+        oomAlloc.AllowAll();
+        NOVA_CHECK(context, pool.Resolve(reusable) != nullptr && pool.Resolve(reusable)->value == 1);
+
+        PagedPool<Counted, 2> invalidPool;
+        PagedPool<Counted, 2>::Ticket invalidAttempt = reusable;
+        NOVA_CHECK(context, invalidPool.AcquireWith(invalidAttempt, 7) == nullptr && !invalidAttempt.IsValid());
+    }
+    NOVA_CHECK(context, Counted::live == 0);
+
+    // OOM at page-table growth (page 4 -> 5) both on table alloc and on page alloc after table alloc.
+    {
+        TestAllocator growthAlloc;
+        {
+            PagedPool<int, 2> pool(growthAlloc.Context());
+            PagedPool<int, 2>::Ticket first{};
+            for (int i = 0; i < 256; ++i) {
+                PagedPool<int, 2>::Ticket t{};
+                int* v = pool.AcquireWith(t, i + 1);
+                NOVA_CHECK(context, v != nullptr);
+                if (i == 0) {
+                    first = t;
+                }
+            }
+            NOVA_CHECK(context, pool.PageCount() == 4 && pool.LiveCount() == 256);
+            const uint64_t blocksBefore = growthAlloc.ActiveBlocks();
+            growthAlloc.FailNext(); // Fails new page-table allocation
+            PagedPool<int, 2>::Ticket failed{};
+            NOVA_CHECK(context, pool.AcquireWith(failed, 500) == nullptr && !failed.IsValid());
+            NOVA_CHECK(context, pool.PageCount() == 4 && growthAlloc.ActiveBlocks() == blocksBefore);
+
+            growthAlloc.FailOnAttempt(growthAlloc.Attempts() + 2); // Table succeeds, Page alloc fails -> rollback
+            NOVA_CHECK(context, pool.AcquireWith(failed, 501) == nullptr && !failed.IsValid());
+            NOVA_CHECK(context, pool.PageCount() == 4 && growthAlloc.ActiveBlocks() == blocksBefore);
+            NOVA_CHECK(context, pool.Resolve(first) != nullptr && *pool.Resolve(first) == 1);
+
+            growthAlloc.AllowAll();
+            PagedPool<int, 2>::Ticket page5{};
+            NOVA_CHECK(context, pool.AcquireWith(page5, 257) != nullptr && pool.PageCount() == 5);
+        }
+        NOVA_CHECK(context, growthAlloc.ActiveBlocks() == 0);
+    }
+
+    // Re-entrant destructor calling Resolve/Release on its own ticket must not double-destroy or corrupt LiveCount.
+    {
+        struct ReentrantPoolItem;
+        using ReentrantPool = PagedPool<ReentrantPoolItem, 2>;
+        struct ReentrantPoolItem {
+            ReentrantPool* owner = nullptr;
+            ReentrantPool::Ticket self{};
+            int* dtorCount = nullptr;
+            bool* sawResolveNull = nullptr;
+            bool* sawReleaseFalse = nullptr;
+            ~ReentrantPoolItem() {
+                ++(*dtorCount);
+                if (owner != nullptr && self.IsValid()) {
+                    *sawResolveNull = (owner->Resolve(self) == nullptr);
+                    *sawReleaseFalse = !owner->Release(self);
+                }
+            }
+        };
+        TestAllocator reAlloc;
+        int dtorCount = 0;
+        bool sawResolveNull = false;
+        bool sawReleaseFalse = false;
+        {
+            ReentrantPool pool(reAlloc.Context());
+            ReentrantPool::Ticket tk{};
+            ReentrantPoolItem* item = pool.Acquire(tk);
+            NOVA_CHECK(context, item != nullptr && tk.IsValid());
+            item->owner = &pool;
+            item->self = tk;
+            item->dtorCount = &dtorCount;
+            item->sawResolveNull = &sawResolveNull;
+            item->sawReleaseFalse = &sawReleaseFalse;
+            NOVA_CHECK(context, pool.Release(tk));
+            NOVA_CHECK(context, dtorCount == 1 && sawResolveNull && sawReleaseFalse && pool.LiveCount() == 0);
+        }
+        NOVA_CHECK(context, reAlloc.ActiveBlocks() == 0);
+    }
+
+    // Over-aligned T (> max_align_t) and misaligned allocator rejection.
+    {
+        struct alignas(64) OverAligned64 {
+            uint64_t tag = 0;
+            uint64_t pad[7]{};
+        };
+        struct MisalignedAllocator final : public IAllocator {
+            uint64_t id = NextAllocatorInstanceId();
+            HeapAllocator backing;
+            uint64_t live = 0;
+            uint64_t InstanceId() const noexcept override { return id; }
+            void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+                size_t total = 0;
+                if (!CheckAddSize(sizeBytes, 16, total)) {
+                    return nullptr;
+                }
+                void* p = backing.Allocate(total, alignment > 16 ? alignment : 16);
+                if (p == nullptr) {
+                    return nullptr;
+                }
+                ++live;
+                return static_cast<unsigned char*>(p) + 1;
+            }
+            bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+                if (ptr == nullptr) {
+                    return false;
+                }
+                size_t total = 0;
+                if (!CheckAddSize(sizeBytes, 16, total)) {
+                    return false;
+                }
+                void* orig = static_cast<unsigned char*>(ptr) - 1;
+                const bool ok = backing.Deallocate(orig, total, alignment > 16 ? alignment : 16);
+                if (ok) {
+                    --live;
+                }
+                return ok;
+            }
+        };
+        HeapAllocator heap;
+        {
+            PagedPool<OverAligned64, 1> alignedPool(heap.Context());
+            PagedPool<OverAligned64, 1>::Ticket t{};
+            OverAligned64* obj = alignedPool.Acquire(t);
+            NOVA_CHECK(context, obj != nullptr && (reinterpret_cast<uintptr_t>(obj) % 64u) == 0);
+            NOVA_CHECK(context, alignedPool.Release(t) && alignedPool.QuarantinedSlotCount() == 1);
+        }
+        NOVA_CHECK(context, heap.ActiveCount() == 0);
+
+        MisalignedAllocator misalign;
+        {
+            PagedPool<OverAligned64, 2> badPool(MakeAllocatorContext(misalign));
+            PagedPool<OverAligned64, 2>::Ticket t{};
+            NOVA_CHECK(context, badPool.Acquire(t) == nullptr && !t.IsValid() && badPool.PageCount() == 0);
+        }
+        NOVA_CHECK(context, misalign.live == 0 && misalign.backing.ActiveCount() == 0);
+    }
 }
 
 void PagedPoolCrossPoolIsolation(TestContext& context) {
@@ -469,6 +686,50 @@ void SlabSizeClassesAndWrongFree(TestContext& context) {
         }
         NOVA_CHECK(context, failing.ActiveBlocks() == 0);
     }
+
+    // Cross-slab foreign pointer, interior unaligned, metadata-area, one-past-end, and multi-page OOM checks.
+    {
+        TestAllocator allocA;
+        TestAllocator allocB;
+        {
+            SlabAllocator slabA(allocA.Context());
+            SlabAllocator slabB(allocB.Context());
+            void* a = slabA.Allocate(32);
+            void* b = slabB.Allocate(32);
+            NOVA_CHECK(context, a != nullptr && b != nullptr);
+            // Foreign pointer from another slab must be rejected without touching either slab.
+            NOVA_CHECK(context, !slabA.Deallocate(b, 32));
+            NOVA_CHECK(context, !slabB.Deallocate(a, 32));
+            NOVA_CHECK(context, slabA.ActiveCount() == 1 && slabB.ActiveCount() == 1);
+            // Interior unaligned pointer, metadata pointer before payload, and one-past-end rejected.
+            unsigned char* bytesA = static_cast<unsigned char*>(a);
+            NOVA_CHECK(context, !slabA.Deallocate(bytesA + 1, 32));
+            NOVA_CHECK(context, !slabA.Deallocate(bytesA + 16, 32));
+            NOVA_CHECK(context, !slabA.Deallocate(bytesA - 16, 32));
+            NOVA_CHECK(context, !slabA.Deallocate(bytesA + 32u * SlabAllocator::kChunksPerPage, 32));
+            NOVA_CHECK(context, slabA.ActiveCount() == 1);
+            NOVA_CHECK(context, slabA.Deallocate(a, 32) && !slabA.Deallocate(a, 32));
+            NOVA_CHECK(context, slabB.Deallocate(b, 32) && !slabB.Deallocate(b, 32));
+
+            // Fill 1 page (32 chunks) then inject OOM on 2nd page expansion.
+            void* page1[32]{};
+            for (int i = 0; i < 32; ++i) {
+                page1[i] = slabA.Allocate(32);
+                NOVA_CHECK(context, page1[i] != nullptr);
+            }
+            allocA.FailNext();
+            NOVA_CHECK(context, slabA.Allocate(32) == nullptr);
+            NOVA_CHECK(context, slabA.ActiveCount() == 32 && slabA.ClassPageCount(1) == 1);
+            allocA.AllowAll();
+            void* p33 = slabA.Allocate(32);
+            NOVA_CHECK(context, p33 != nullptr && slabA.ClassPageCount(1) == 2 && slabA.ActiveCount() == 33);
+            for (int i = 0; i < 32; ++i) {
+                NOVA_CHECK(context, slabA.Deallocate(page1[i], 32));
+            }
+            NOVA_CHECK(context, slabA.Deallocate(p33, 32) && slabA.ActiveCount() == 0);
+        }
+        NOVA_CHECK(context, allocA.ActiveBlocks() == 0 && allocB.ActiveBlocks() == 0);
+    }
 }
 
 void UniqueOwnership(TestContext& context) {
@@ -516,6 +777,44 @@ void UniqueOwnership(TestContext& context) {
     }
     NOVA_CHECK(context, Counted::live == 0);
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+
+    // Over-aligned MakeUnique (> max_align_t) and misaligned allocator rejection.
+    {
+        struct alignas(64) OverAlignedUnique {
+            uint64_t v = 0;
+            uint64_t pad[7]{};
+            explicit OverAlignedUnique(uint64_t in) noexcept : v(in) {}
+        };
+        struct MisalignedAlloc final : public IAllocator {
+            uint64_t id = NextAllocatorInstanceId();
+            HeapAllocator backing;
+            uint64_t InstanceId() const noexcept override { return id; }
+            void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+                void* p = backing.Allocate(sizeBytes + 16, alignment > 16 ? alignment : 16);
+                return p != nullptr ? static_cast<unsigned char*>(p) + 1 : nullptr;
+            }
+            bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+                return ptr != nullptr &&
+                       backing.Deallocate(static_cast<unsigned char*>(ptr) - 1, sizeBytes + 16,
+                                          alignment > 16 ? alignment : 16);
+            }
+        };
+        HeapAllocator heap;
+        {
+            Unique<OverAlignedUnique> ok = MakeUnique<OverAlignedUnique>(heap.Context(), UINT64_C(0x1234));
+            NOVA_CHECK(context, static_cast<bool>(ok) && (reinterpret_cast<uintptr_t>(ok.Get()) % 64u) == 0 &&
+                                    ok->v == UINT64_C(0x1234));
+        }
+        NOVA_CHECK(context, heap.ActiveCount() == 0);
+
+        MisalignedAlloc misalign;
+        {
+            Unique<OverAlignedUnique> badU = MakeUnique<OverAlignedUnique>(MakeAllocatorContext(misalign), UINT64_C(1));
+            Shared<OverAlignedUnique> badS = MakeShared<OverAlignedUnique>(MakeAllocatorContext(misalign), UINT64_C(2));
+            NOVA_CHECK(context, !badU && !badS);
+        }
+        NOVA_CHECK(context, misalign.backing.ActiveCount() == 0);
+    }
 }
 
 void SharedFinalReaderAndDoubleRelease(TestContext& context) {
@@ -582,6 +881,18 @@ void SharedFinalReaderAndDoubleRelease(TestContext& context) {
         NOVA_CHECK(context, count.TryRelease() == RefReleaseResult::NotLast && count.Count() == 1);
         NOVA_CHECK(context, count.TryRelease() == RefReleaseResult::DroppedToZero && count.Count() == 0);
     }
+    // Same-control move assignment s1 = std::move(s2) drops refcount 2->1 and empties s2.
+    {
+        Shared<Counted> s1 = MakeShared<Counted>(allocator.Context(), 55);
+        Shared<Counted> s2 = s1;
+        NOVA_CHECK(context, s1.UseCount() == 2 && s2.UseCount() == 2 && Counted::live == 1);
+        s1 = std::move(s2);
+        NOVA_CHECK(context, s1.IsValid() && s1->value == 55 && s1.UseCount() == 1 && !s2.IsValid() &&
+                                Counted::live == 1);
+        s2 = s1;
+        NOVA_CHECK(context, s2.IsValid() && s2.UseCount() == 2);
+    }
+    NOVA_CHECK(context, Counted::live == 0 && allocator.ActiveBlocks() == 0);
 }
 
 void LeaseFrameAndCrossFrame(TestContext& context) {

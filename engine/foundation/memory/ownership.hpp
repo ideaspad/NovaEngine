@@ -101,6 +101,10 @@ template <typename T, typename... Args>
     if (memory == nullptr) {
         return Unique<T>();
     }
+    if ((reinterpret_cast<uintptr_t>(memory) & (alignof(T) - 1)) != 0) {
+        (void)allocator.DeallocateRaw(memory, sizeof(T), alignof(T));
+        return Unique<T>();
+    }
     T* object = ::new (memory) T(std::forward<Args>(args)...);
     Unique<T> result;
     result.m_ptr = object;
@@ -156,6 +160,10 @@ static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>));
 
 namespace detail {
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 template <typename T>
 struct SharedControl {
     SharedCount count;
@@ -169,6 +177,9 @@ struct SharedControl {
     [[nodiscard]] T* Object() noexcept { return std::launder(reinterpret_cast<T*>(storage)); }
     [[nodiscard]] const T* Object() const noexcept { return std::launder(reinterpret_cast<const T*>(storage)); }
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace detail
 
@@ -258,6 +269,10 @@ template <typename T, typename... Args>
     }
     void* memory = allocator.AllocateRaw(sizeof(detail::SharedControl<T>), alignof(detail::SharedControl<T>));
     if (memory == nullptr) {
+        return Shared<T>();
+    }
+    if ((reinterpret_cast<uintptr_t>(memory) & (alignof(detail::SharedControl<T>) - 1)) != 0) {
+        (void)allocator.DeallocateRaw(memory, sizeof(detail::SharedControl<T>), alignof(detail::SharedControl<T>));
         return Shared<T>();
     }
     detail::SharedControl<T>* control = ::new (memory) detail::SharedControl<T>(allocator);

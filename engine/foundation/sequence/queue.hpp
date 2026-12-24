@@ -76,7 +76,7 @@ public:
         if (values == nullptr || count > LogicalCapacity - m_count) {
             return false;
         }
-        if constexpr (detail::kCanTriviallyRelocate<T>) {
+        if constexpr (detail::kCanTriviallyRelocate<T> && std::is_trivially_copy_constructible_v<T>) {
             const uint32_t start = (m_head + m_count) & kMask;
             const uint32_t firstChunk = kPhysicalCapacity - start;
             const uint32_t firstCount = count < firstChunk ? count : firstChunk;
@@ -136,22 +136,27 @@ public:
         }
         T* slot = Slot(m_head);
         detail::TransferAssignElement(&out, *slot);
+        m_head = (m_head + 1) & kMask;
+        --m_count;
         if constexpr (!detail::kCanSkipDestroy<T>) {
             ArrayRelocator<T>::Destroy(slot);
         }
-        m_head = (m_head + 1) & kMask;
-        --m_count;
         return true;
     }
 
     void Clear() noexcept {
         if constexpr (!detail::kCanSkipDestroy<T>) {
-            for (uint32_t i = 0; i < m_count; ++i) {
-                ArrayRelocator<T>::Destroy(Slot((m_head + i) & kMask));
+            const uint32_t head = m_head;
+            const uint32_t count = m_count;
+            m_head = 0;
+            m_count = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                ArrayRelocator<T>::Destroy(Slot((head + i) & kMask));
             }
+        } else {
+            m_head = 0;
+            m_count = 0;
         }
-        m_head = 0;
-        m_count = 0;
     }
 
     [[nodiscard]] uint32_t Size() const noexcept { return m_count; }
