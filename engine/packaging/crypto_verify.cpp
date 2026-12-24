@@ -100,6 +100,7 @@ public:
         m_state[7] = UINT64_C(0x5be0cd19137e2179);
         m_lenLow = 0;
         m_lenHigh = 0;
+        memset(m_buf, 0, sizeof(m_buf));
         m_bufLen = 0;
     }
 
@@ -139,6 +140,9 @@ public:
     }
 
     [[nodiscard]] Digest64 Finalize() noexcept {
+        if (m_bufLen >= 128u) {
+            m_bufLen = 0;
+        }
         m_buf[m_bufLen++] = 0x80u;
         if (m_bufLen > 112u) {
             memset(m_buf + m_bufLen, 0, 128u - m_bufLen);
@@ -154,6 +158,7 @@ public:
         for (size_t i = 0; i < 8; ++i) {
             WriteBe64(out.bytes + i * 8u, m_state[i]);
         }
+        Reset();
         return out;
     }
 
@@ -513,6 +518,18 @@ bool PointUnpackNeg(Gf r[4], const uint8_t p[32]) noexcept {
     return true;
 }
 
+[[nodiscard]] bool IsSmallOrderPoint(const Gf pIn[4]) noexcept {
+    Gf p[4]{};
+    for (int i = 0; i < 4; ++i) {
+        GfSet(p[i], pIn[i]);
+    }
+    // Multiply by cofactor 8 (three doublings). All 8 small-order torsion points map to identity (X = 0, Y = Z).
+    PointAdd(p, p);
+    PointAdd(p, p);
+    PointAdd(p, p);
+    return GfNotEqual(p[0], kGf0) == 0 && GfNotEqual(p[1], p[2]) == 0;
+}
+
 void ReduceModL(uint8_t out[32], const uint8_t hash64[64]) noexcept {
     int64_t x[64]{};
     for (int i = 0; i < 64; ++i) {
@@ -576,9 +593,10 @@ bool Digest32::Equals(const Digest32& other) const noexcept {
 }
 
 bool Digest32::IsZero() const noexcept {
+    const volatile uint8_t* ptr = bytes;
     uint8_t acc = 0;
     for (size_t i = 0; i < kSha256Size; ++i) {
-        acc |= bytes[i];
+        acc |= ptr[i];
     }
     return acc == 0;
 }
@@ -588,9 +606,10 @@ bool PublicKey32::Equals(const PublicKey32& other) const noexcept {
 }
 
 bool PublicKey32::IsZero() const noexcept {
+    const volatile uint8_t* ptr = bytes;
     uint8_t acc = 0;
     for (size_t i = 0; i < kEd25519PublicKeySize; ++i) {
-        acc |= bytes[i];
+        acc |= ptr[i];
     }
     return acc == 0;
 }
@@ -605,6 +624,7 @@ void Sha256Hasher::Reset() noexcept {
     m_state[6] = 0x1f83d9abu;
     m_state[7] = 0x5be0cd19u;
     m_bitCount = 0;
+    memset(m_buffer, 0, sizeof(m_buffer));
     m_bufferLen = 0;
 }
 
@@ -682,6 +702,9 @@ void Sha256Hasher::Update(const void* data, size_t size) noexcept {
 }
 
 Digest32 Sha256Hasher::Finalize() noexcept {
+    if (m_bufferLen >= 64u) {
+        m_bufferLen = 0;
+    }
     m_buffer[m_bufferLen++] = 0x80u;
     if (m_bufferLen > 56u) {
         memset(m_buffer + m_bufferLen, 0, 64u - m_bufferLen);
@@ -696,6 +719,7 @@ Digest32 Sha256Hasher::Finalize() noexcept {
     for (size_t i = 0; i < 8; ++i) {
         WriteBe32(out.bytes + i * 4u, m_state[i]);
     }
+    Reset();
     return out;
 }
 
@@ -712,6 +736,9 @@ Digest64 ComputeSha512(Span<const uint8_t> data) noexcept {
 }
 
 void FormatDigestHex(const Digest32& digest, char outHex[65]) noexcept {
+    if (outHex == nullptr) {
+        return;
+    }
     static constexpr char kHex[] = "0123456789abcdef";
     for (size_t i = 0; i < kSha256Size; ++i) {
         outHex[2 * i] = kHex[(digest.bytes[i] >> 4u) & 0x0fu];
@@ -731,6 +758,7 @@ bool ParseHexBytes(StringView hex, uint8_t* outBytes, size_t expectedByteCount) 
         const int hi = HexNibble(hex[2 * i]);
         const int lo = HexNibble(hex[2 * i + 1]);
         if (hi < 0 || lo < 0) {
+            memset(outBytes, 0, expectedByteCount);
             return false;
         }
         outBytes[i] = static_cast<uint8_t>((hi << 4) | lo);
@@ -745,16 +773,22 @@ bool ConstantTimeEquals(const uint8_t* lhs, const uint8_t* rhs, size_t length) n
     if (lhs == nullptr || rhs == nullptr) {
         return false;
     }
+    const volatile uint8_t* vlhs = lhs;
+    const volatile uint8_t* vrhs = rhs;
     uint8_t diff = 0;
     for (size_t i = 0; i < length; ++i) {
-        diff |= static_cast<uint8_t>(lhs[i] ^ rhs[i]);
+        diff |= static_cast<uint8_t>(vlhs[i] ^ vrhs[i]);
     }
-    return diff == 0;
+    const volatile uint8_t finalDiff = diff;
+    return finalDiff == 0;
 }
 
 namespace {
 
 bool Sha512SinkAdapter(void* sinkCtx, const uint8_t* data, size_t size) noexcept {
+    if (sinkCtx == nullptr) {
+        return false;
+    }
     auto* hasher = static_cast<Sha512Hasher*>(sinkCtx);
     if (size > 0 && data == nullptr) {
         return false;
@@ -783,11 +817,11 @@ bool Ed25519FinishVerify(const Gf negA[4], const Signature64& signature, const D
 bool Ed25519Verify(const PublicKey32& publicKey,
                    Span<const uint8_t> message,
                    const Signature64& signature) noexcept {
-    if (!IsScalarCanonical(signature.bytes + 32)) {
+    if (!IsScalarCanonical(signature.bytes + 32) || !IsCanonicalY(signature.bytes)) {
         return false;
     }
     Gf negA[4]{};
-    if (!PointUnpackNeg(negA, publicKey.bytes)) {
+    if (!PointUnpackNeg(negA, publicKey.bytes) || IsSmallOrderPoint(negA)) {
         return false;
     }
     Sha512Hasher hasher;
@@ -806,11 +840,11 @@ bool Ed25519VerifyFed(const PublicKey32& publicKey,
                       const Signature64& signature,
                       ByteFeedFn feedFn,
                       void* userCtx) noexcept {
-    if (feedFn == nullptr || !IsScalarCanonical(signature.bytes + 32)) {
+    if (feedFn == nullptr || !IsScalarCanonical(signature.bytes + 32) || !IsCanonicalY(signature.bytes)) {
         return false;
     }
     Gf negA[4]{};
-    if (!PointUnpackNeg(negA, publicKey.bytes)) {
+    if (!PointUnpackNeg(negA, publicKey.bytes) || IsSmallOrderPoint(negA)) {
         return false;
     }
     Sha512Hasher hasher;
@@ -857,8 +891,11 @@ ErrorCode ReleaseKeyRing::RegisterKey(uint32_t keyId,
 }
 
 ErrorCode ReleaseKeyRing::RevokeKey(uint32_t keyId) noexcept {
+    if (keyId == 0) {
+        return ErrorCode::NotFound;
+    }
     for (size_t i = 0; i < m_keyCount; ++i) {
-        if (m_keys[i].keyId == keyId) {
+        if (m_keys[i].active && m_keys[i].keyId == keyId) {
             m_keys[i].revoked = true;
             return ErrorCode::Ok;
         }
@@ -883,8 +920,11 @@ ErrorCode ReleaseKeyRing::RevokeContentDigest(const Digest32& contentDigest) noe
 }
 
 bool ReleaseKeyRing::IsKeyRevoked(uint32_t keyId) const noexcept {
+    if (keyId == 0) {
+        return false;
+    }
     for (size_t i = 0; i < m_keyCount; ++i) {
-        if (m_keys[i].keyId == keyId) {
+        if (m_keys[i].active && m_keys[i].keyId == keyId) {
             return m_keys[i].revoked;
         }
     }
@@ -892,6 +932,9 @@ bool ReleaseKeyRing::IsKeyRevoked(uint32_t keyId) const noexcept {
 }
 
 bool ReleaseKeyRing::IsContentRevoked(const Digest32& contentDigest) const noexcept {
+    if (contentDigest.IsZero()) {
+        return false;
+    }
     for (size_t i = 0; i < m_revokedCount; ++i) {
         if (m_revokedDigests[i].Equals(contentDigest)) {
             return true;
@@ -901,6 +944,9 @@ bool ReleaseKeyRing::IsContentRevoked(const Digest32& contentDigest) const noexc
 }
 
 const KeyRingEntry* ReleaseKeyRing::FindKey(uint32_t keyId) const noexcept {
+    if (keyId == 0) {
+        return nullptr;
+    }
     for (size_t i = 0; i < m_keyCount; ++i) {
         if (m_keys[i].keyId == keyId && m_keys[i].active) {
             return &m_keys[i];
@@ -928,6 +974,9 @@ KeyVerifyStatus ReleaseKeyRing::VerifyDetachedFed(uint32_t keyId,
                                                   ByteFeedFn feedFn,
                                                   void* userCtx,
                                                   uint32_t* outMinSecurityVersion) const noexcept {
+    if (outMinSecurityVersion != nullptr) {
+        *outMinSecurityVersion = 0u;
+    }
     const KeyRingEntry* entry = FindKey(keyId);
     if (entry == nullptr) {
         return KeyVerifyStatus::UnknownKey;

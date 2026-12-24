@@ -32,11 +32,24 @@ namespace {
     return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
 }
 
+[[nodiscard]] bool IsValidFeatureProfile(FeatureProfileId profile) noexcept {
+    switch (profile) {
+        case FeatureProfileId::DevDesktop:
+        case FeatureProfileId::Release2DWebStatic:
+        case FeatureProfileId::Release2DWebSource:
+        case FeatureProfileId::Experiment2DSerialized:
+        case FeatureProfileId::Release2DMobile:
+        case FeatureProfileId::OfflineHeadless:
+            return true;
+    }
+    return false;
+}
+
 [[nodiscard]] bool IsValidConsumerPackageId(StringView packageId) noexcept {
     if (packageId.IsEmpty() || packageId.Data() == nullptr || packageId.Size() > 128u) {
         return false;
     }
-    if (!IsAsciiAlphaNum(packageId[0])) {
+    if (!IsAsciiAlphaNum(packageId[0]) || packageId[packageId.Size() - 1u] == '.') {
         return false;
     }
     for (size_t i = 0; i < packageId.Size(); ++i) {
@@ -67,16 +80,21 @@ ReleaseGateResult EvaluateReleaseGate(const TargetReleaseRecord& record) noexcep
     ReleaseGateResult result{};
     uint32_t blocks = kBlockNone;
 
+    // Fail closed on retired/unapproved platforms (e.g. OHOS, MinigameWx, MinigameTt, unknown enum)
+    // and invalid feature profile enum values.
+    if (PlatformTargetToSdkBit(record.target) == kSdkPlatformNone || !IsValidFeatureProfile(record.profile)) {
+        blocks |= kBlockTechnicalFailed;
+    }
     if (record.technicalStatus != TechnicalEvidenceStatus::Verified) {
         blocks |= kBlockTechnicalFailed;
     }
     if (record.physicalDeviceStatus != TechnicalEvidenceStatus::Verified) {
         blocks |= kBlockMissingDeviceEvidence;
     }
-    if (!record.licensesComplete) {
+    if (!record.licensesComplete || record.channelReviewStatus == ChannelReviewStatus::BlockedMissingLicense) {
         blocks |= kBlockMissingLicense;
     }
-    if (!record.signingComplete) {
+    if (!record.signingComplete || record.channelReviewStatus == ChannelReviewStatus::BlockedMissingSigning) {
         blocks |= kBlockMissingSigning;
     }
     if (record.channelReviewStatus != ChannelReviewStatus::Approved) {
@@ -122,7 +140,8 @@ const char* ReleaseVerdictName(ReleaseVerdict verdict) noexcept {
 
 bool ParseSemVer(StringView text, SemVer& outVersion) noexcept {
     outVersion = SemVer{};
-    if (text.IsEmpty() || text.Data() == nullptr || text.ContainsEmbeddedNul()) {
+    // Max canonical "4294967295.4294967295.4294967295" is 32 ASCII bytes.
+    if (text.IsEmpty() || text.Data() == nullptr || text.Size() > 32u || text.ContainsEmbeddedNul()) {
         return false;
     }
     size_t dot1 = text.Size();
@@ -201,7 +220,7 @@ SdkCompatibilityResult NegotiateSdkCompatibility(const SdkCompatibilityPolicy& p
     uint32_t flags = kCompatFlagNone;
 
     // 1. Channel eligibility check first (UnsupportedChannel).
-    if (request.channel == SdkReleaseChannel::Deprecated) {
+    if (request.channel == SdkReleaseChannel::Deprecated || policy.channel == SdkReleaseChannel::Deprecated) {
         flags |= kCompatFlagChannelDeprecated | kCompatFlagUnsupportedChannel;
     }
     const uint32_t reqChannelBit = SdkReleaseChannelBit(request.channel);
@@ -216,9 +235,12 @@ SdkCompatibilityResult NegotiateSdkCompatibility(const SdkCompatibilityPolicy& p
         return result;
     }
 
-    // 2. Version and policy sanity check.
+    // 2. Version and policy sanity check (fail closed on zeroed epochs/versions).
     if (!IsValidSemVer(policy.sdkVersion) || !IsValidSemVer(request.targetSdkVersion) ||
         !IsValidSemVer(policy.minSupportedEngineVersion) || !IsValidSemVer(request.engineVersion) ||
+        policy.abiEpoch == 0u || policy.minSupportedAbiEpoch == 0u ||
+        policy.schemaVersion == 0u || policy.minSupportedSchemaVersion == 0u ||
+        policy.minSupportedRuntimeVersion == 0u ||
         policy.minSupportedAbiEpoch > policy.abiEpoch ||
         policy.minSupportedSchemaVersion > policy.schemaVersion) {
         result.classification = CompatibilityClassification::BreakingUpgrade;
@@ -305,11 +327,13 @@ ConsumerManifestVerificationResult VerifyExternalConsumerManifest(
         RecordConsumerError(result, ConsumerManifestError::UnsupportedChannel, kConsumerErrUnsupportedChannel);
     }
 
-    if (manifest.abiEpoch != requirements.sdkAbiEpoch) {
+    if (requirements.sdkAbiEpoch == 0u || manifest.abiEpoch == 0u || manifest.abiEpoch != requirements.sdkAbiEpoch) {
         RecordConsumerError(result, ConsumerManifestError::AbiEpochMismatch, kConsumerErrAbiEpochMismatch);
     }
 
-    if (requirements.minSupportedSchemaVersion > requirements.maxSupportedSchemaVersion ||
+    if (requirements.minSupportedSchemaVersion == 0u || requirements.maxSupportedSchemaVersion == 0u ||
+        manifest.schemaVersion == 0u ||
+        requirements.minSupportedSchemaVersion > requirements.maxSupportedSchemaVersion ||
         manifest.schemaVersion < requirements.minSupportedSchemaVersion ||
         manifest.schemaVersion > requirements.maxSupportedSchemaVersion) {
         RecordConsumerError(result, ConsumerManifestError::SchemaVersionUnsupported, kConsumerErrSchemaUnsupported);
@@ -319,8 +343,12 @@ ConsumerManifestVerificationResult VerifyExternalConsumerManifest(
     const uint32_t allowedPlatforms = requirements.supportedPlatformMask & kSdkPlatformAllSupportedMask;
     const uint32_t primaryBit = PlatformTargetToSdkBit(manifest.primaryTarget);
     const uint32_t invalidDeclaredBits = manifest.declaredPlatformMask & ~allowedPlatforms;
+    uint32_t unsupportedMask = invalidDeclaredBits;
+    if (primaryBit != kSdkPlatformNone && (primaryBit & allowedPlatforms) == 0u) {
+        unsupportedMask |= primaryBit;
+    }
     if (primaryBit == kSdkPlatformNone || (primaryBit & allowedPlatforms) == 0u || invalidDeclaredBits != 0u) {
-        result.unsupportedPlatformMask = invalidDeclaredBits;
+        result.unsupportedPlatformMask = unsupportedMask;
         RecordConsumerError(
             result, ConsumerManifestError::UnsupportedPlatformRequested, kConsumerErrUnsupportedPlatforms);
     }

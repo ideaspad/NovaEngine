@@ -4,9 +4,153 @@
 
 namespace nova::ext {
 
+namespace {
+
+inline constexpr size_t kMaxExtensionIdBytes = 128u;
+inline constexpr size_t kMaxPrivacyManifestPathBytes = 256u;
+inline constexpr uint32_t kTargetMaskStaticOnlyHosts = kTargetMaskIOS | kTargetMaskWeb;
+
+[[nodiscard]] char AsciiLower(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+}
+
+[[nodiscard]] bool IsAsciiAlphaNum(char ch) noexcept {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+}
+
+[[nodiscard]] bool EqualsAsciiIgnoreCase(StringView lhs, StringView rhs) noexcept {
+    if (lhs.Size() != rhs.Size()) {
+        return false;
+    }
+    if (lhs.IsEmpty()) {
+        return true;
+    }
+    if (lhs.Data() == nullptr || rhs.Data() == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.Size(); ++i) {
+        if (AsciiLower(lhs[i]) != AsciiLower(rhs[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool StartsWithAsciiIgnoreCase(StringView text, const char* prefix) noexcept {
+    if (prefix == nullptr || text.Data() == nullptr) {
+        return false;
+    }
+    const size_t prefixLen = strlen(prefix);
+    if (text.Size() < prefixLen) {
+        return false;
+    }
+    for (size_t i = 0; i < prefixLen; ++i) {
+        if (AsciiLower(text[i]) != AsciiLower(prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool EndsWithAsciiIgnoreCase(StringView text, const char* suffix) noexcept {
+    if (suffix == nullptr || text.Data() == nullptr) {
+        return false;
+    }
+    const size_t suffixLen = strlen(suffix);
+    if (text.Size() < suffixLen) {
+        return false;
+    }
+    const size_t start = text.Size() - suffixLen;
+    for (size_t i = 0; i < suffixLen; ++i) {
+        if (AsciiLower(text[start + i]) != AsciiLower(suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsDynamicExtensionIdentifierOrPath(StringView value) noexcept {
+    if (value.IsEmpty() || value.Data() == nullptr) {
+        return false;
+    }
+    if (StartsWithAsciiIgnoreCase(value, "dlopen:") || StartsWithAsciiIgnoreCase(value, "dynlib:") ||
+        StartsWithAsciiIgnoreCase(value, "dynamic:")) {
+        return true;
+    }
+    return EndsWithAsciiIgnoreCase(value, ".dylib") || EndsWithAsciiIgnoreCase(value, ".so") ||
+           EndsWithAsciiIgnoreCase(value, ".dll") || EndsWithAsciiIgnoreCase(value, ".framework") ||
+           EndsWithAsciiIgnoreCase(value, ".bundle") || EndsWithAsciiIgnoreCase(value, ".wasm") ||
+           EndsWithAsciiIgnoreCase(value, ".node") || EndsWithAsciiIgnoreCase(value, ".exe") ||
+           EndsWithAsciiIgnoreCase(value, ".js") || EndsWithAsciiIgnoreCase(value, ".mjs") ||
+           EndsWithAsciiIgnoreCase(value, ".cjs");
+}
+
+[[nodiscard]] bool IsValidExtensionId(StringView id) noexcept {
+    if (id.IsEmpty() || id.Data() == nullptr || id.Size() > kMaxExtensionIdBytes) {
+        return false;
+    }
+    if (!IsAsciiAlphaNum(id[0]) || id[id.Size() - 1u] == '.') {
+        return false;
+    }
+    for (size_t i = 0; i < id.Size(); ++i) {
+        const char ch = id[i];
+        const bool ok = IsAsciiAlphaNum(ch) || ch == '.' || ch == '_' || ch == '-';
+        if (!ok) {
+            return false;
+        }
+        if (ch == '.' && i + 1u < id.Size() && id[i + 1u] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsSafeRelativeManifestPath(StringView path) noexcept {
+    if (path.IsEmpty() || path.Data() == nullptr || path.Size() > kMaxPrivacyManifestPathBytes) {
+        return false;
+    }
+    if (path[0] == '/' || path[path.Size() - 1u] == '/') {
+        return false;
+    }
+    size_t segStart = 0u;
+    for (size_t i = 0; i <= path.Size(); ++i) {
+        const bool atEnd = (i == path.Size());
+        const char ch = atEnd ? '/' : path[i];
+        if (!atEnd) {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (uch < 0x20u || uch == 0x7fu || ch == '\\' || ch == ':') {
+                return false;
+            }
+        }
+        if (ch == '/') {
+            const size_t segLen = i - segStart;
+            if (segLen == 0u) {
+                return false;
+            }
+            if ((segLen == 1u && path[segStart] == '.') ||
+                (segLen == 2u && path[segStart] == '.' && path[segStart + 1u] == '.')) {
+                return false;
+            }
+            const char lastCh = path[i - 1u];
+            if (lastCh == '.' || lastCh == ' ') {
+                return false;
+            }
+            segStart = i + 1u;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsSingleBitU64(uint64_t value) noexcept {
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+} // namespace
+
 void PlatformExtensionHost::Initialize(uint32_t targetMask, bool allowMock) noexcept {
     ShutdownAll();
-    m_targetMask = targetMask;
+    // Strip retired (Minigame/OHOS) and unknown target bits; a zero effective mask fails closed.
+    m_targetMask = targetMask & kTargetMaskAll;
     m_allowMock = allowMock;
     m_sessionGeneration = 1;
     m_nextRequestId = 1;
@@ -34,10 +178,17 @@ void PlatformExtensionHost::ShutdownAll() noexcept {
         m_descriptors[i - 1] = ExtensionDescriptor{};
     }
     m_extensionCount = 0;
+    for (size_t i = 0; i < kMaxPendingRequests; ++i) {
+        m_requests[i] = PendingRequestSlot{};
+    }
+    m_requestCount = 0;
 }
 
 uint64_t PlatformExtensionHost::AdvanceSession() noexcept {
     ++m_sessionGeneration;
+    if (m_sessionGeneration == 0u) {
+        m_sessionGeneration = 1u;
+    }
     return m_sessionGeneration;
 }
 
@@ -48,6 +199,9 @@ ErrorCode PlatformExtensionHost::RegisterExtension(IPlatformExtension* extension
     if (m_extensionCount >= kMaxPlatformExtensions) {
         return ErrorCode::OutOfCapacity;
     }
+    if (m_targetMask == 0u) {
+        return ErrorCode::UnsupportedPlatform;
+    }
     const ExtensionDescriptor desc = extension->Describe();
     if (desc.id.IsEmpty()) {
         return ErrorCode::InvalidArgument;
@@ -55,15 +209,33 @@ ErrorCode PlatformExtensionHost::RegisterExtension(IPlatformExtension* extension
     if (desc.abiVersion != kPlatformExtensionAbiVersion) {
         return ErrorCode::VersionMismatch;
     }
-    if ((desc.targetMask & m_targetMask) == 0) {
+    // Fail closed on retired/unknown target bits or non-intersecting target mask.
+    if ((desc.targetMask & ~kTargetMaskAll) != 0u || (desc.targetMask & m_targetMask) == 0u) {
         return ErrorCode::UnsupportedPlatform;
+    }
+    // Strict iOS / Web(WASM) static-only policy: fail closed on any dynamic library/module descriptor.
+    if ((m_targetMask & kTargetMaskStaticOnlyHosts) != 0u) {
+        if (IsDynamicExtensionIdentifierOrPath(desc.id) ||
+            (!desc.privacyManifestPath.IsEmpty() && IsDynamicExtensionIdentifierOrPath(desc.privacyManifestPath))) {
+            return ErrorCode::UnsupportedPlatform;
+        }
+    }
+    if (!IsValidExtensionId(desc.id)) {
+        return ErrorCode::InvalidArgument;
+    }
+    if (!desc.privacyManifestPath.IsEmpty() && !IsSafeRelativeManifestPath(desc.privacyManifestPath)) {
+        return ErrorCode::InvalidArgument;
     }
     // Production/release host with allowMock=false MUST reject Mock providers!
     if (desc.isMock && !m_allowMock) {
         return ErrorCode::IncompatibleContent;
     }
+    // iOS App Store release hosts require a validated privacy manifest path for registered extensions.
+    if ((m_targetMask & kTargetMaskIOS) != 0u && !m_allowMock && desc.privacyManifestPath.IsEmpty()) {
+        return ErrorCode::InvalidArgument;
+    }
     for (size_t i = 0; i < m_extensionCount; ++i) {
-        if (m_descriptors[i].id.Equals(desc.id)) {
+        if (m_extensions[i] == extension || EqualsAsciiIgnoreCase(m_descriptors[i].id, desc.id)) {
             return ErrorCode::DuplicateKey;
         }
     }
@@ -111,15 +283,18 @@ bool PlatformExtensionHost::HasMockExtension() const noexcept {
 }
 
 Result<ExtensionRequest> PlatformExtensionHost::BeginRequest(uint64_t capabilityBit, uint32_t timeoutMs) noexcept {
-    if (capabilityBit == 0) {
-        return Result<ExtensionRequest>::Failure(Error{ErrorCode::InvalidArgument, "ext", "empty capability", 0});
+    if (!IsSingleBitU64(capabilityBit)) {
+        return Result<ExtensionRequest>::Failure(Error{ErrorCode::InvalidArgument, "ext", "invalid capability bit", 0});
     }
-    if (!HasCapability(capabilityBit)) {
+    if (m_targetMask == 0u || !HasCapability(capabilityBit)) {
         return Result<ExtensionRequest>::Failure(
             Error{ErrorCode::UnsupportedPlatform, "ext", "no provider registered for capability", 0});
     }
     if (m_requestCount >= kMaxPendingRequests) {
         return Result<ExtensionRequest>::Failure(Error{ErrorCode::OutOfCapacity, "ext", "request table full", 0});
+    }
+    if (m_nextRequestId == 0u) {
+        m_nextRequestId = 1u;
     }
     PendingRequestSlot& slot = m_requests[m_requestCount++];
     slot = PendingRequestSlot{};
@@ -132,9 +307,13 @@ Result<ExtensionRequest> PlatformExtensionHost::BeginRequest(uint64_t capability
 }
 
 ErrorCode PlatformExtensionHost::CancelRequest(uint64_t requestId) noexcept {
+    if (requestId == 0u) {
+        return ErrorCode::NotFound;
+    }
     for (size_t i = 0; i < m_requestCount; ++i) {
         if (m_requests[i].active && m_requests[i].request.requestId == requestId) {
-            if (m_requests[i].completed) {
+            if (m_requests[i].completed || m_requests[i].canceled || m_requests[i].timedOut ||
+                m_requests[i].request.sessionGeneration != m_sessionGeneration) {
                 return ErrorCode::InvalidState;
             }
             m_requests[i].canceled = true;
@@ -145,9 +324,13 @@ ErrorCode PlatformExtensionHost::CancelRequest(uint64_t requestId) noexcept {
 }
 
 ErrorCode PlatformExtensionHost::ExpireRequest(uint64_t requestId) noexcept {
+    if (requestId == 0u) {
+        return ErrorCode::NotFound;
+    }
     for (size_t i = 0; i < m_requestCount; ++i) {
         if (m_requests[i].active && m_requests[i].request.requestId == requestId) {
-            if (m_requests[i].completed) {
+            if (m_requests[i].completed || m_requests[i].canceled || m_requests[i].timedOut ||
+                m_requests[i].request.sessionGeneration != m_sessionGeneration) {
                 return ErrorCode::InvalidState;
             }
             m_requests[i].timedOut = true;
@@ -184,13 +367,16 @@ bool PlatformExtensionHost::RecordAppliedTransaction(uint64_t transactionId) noe
 }
 
 CallbackDispatchStatus PlatformExtensionHost::DeliverCallback(const ExtensionCallbackEnvelope& envelope) noexcept {
-    // 1. Session generation guard: reject callbacks from stale/reset sessions.
-    if (envelope.sessionGeneration != m_sessionGeneration) {
+    // 1. Session generation guard: reject callbacks from stale/reset/zero sessions.
+    if (envelope.sessionGeneration == 0u || envelope.sessionGeneration != m_sessionGeneration) {
         ++m_staleCallbacksRejected;
         return CallbackDispatchStatus::RejectedStaleSession;
     }
 
     // 2. Locate pending request.
+    if (envelope.requestId == 0u) {
+        return CallbackDispatchStatus::UnknownRequest;
+    }
     PendingRequestSlot* target = nullptr;
     for (size_t i = 0; i < m_requestCount; ++i) {
         if (m_requests[i].active && m_requests[i].request.requestId == envelope.requestId) {
@@ -264,6 +450,9 @@ ExtensionDescriptor MockPlatformSdkExtension::Describe() const {
 Result<void> MockPlatformSdkExtension::Init(const ExtensionContext& ctx) {
     if (!ctx.allowMock) {
         return Result<void>::Failure(Error{ErrorCode::IncompatibleContent, "mock_sdk", "mock forbidden", 0});
+    }
+    if ((ctx.targetMask & kTargetMaskAll) == 0u || (ctx.targetMask & ~kTargetMaskAll) != 0u) {
+        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, "mock_sdk", "unsupported target mask", 0});
     }
     m_initialized = true;
     return Result<void>::Success();

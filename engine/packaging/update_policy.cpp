@@ -7,6 +7,10 @@ namespace nova::pkg {
 namespace {
 
 inline constexpr size_t kCanonicalScratchCapacity = 4096;
+inline constexpr size_t kMaxPackageItemPathBytes = 512;
+// Remote ExecutableLogic updates may only carry dynamic script/program representations
+// explicitly permitted by the profile x platform policy (NEVER StaticAotOnly, DataOnly, or NativeDynamicLib).
+inline constexpr uint32_t kRemoteLogicRepMask = kRepSourceScript | kRepSerializedProgram | kRepWasmModule;
 
 class StreamWriter {
 public:
@@ -177,8 +181,26 @@ bool FeedCanonicalManifest(void* userCtx, ByteSinkFn sink, void* sinkCtx) noexce
     return true;
 }
 
+[[nodiscard]] bool EqualsAsciiIgnoreCase(StringView lhs, StringView rhs) noexcept {
+    if (lhs.Size() != rhs.Size()) {
+        return false;
+    }
+    if (lhs.IsEmpty()) {
+        return true;
+    }
+    if (lhs.Data() == nullptr || rhs.Data() == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.Size(); ++i) {
+        if (AsciiLower(lhs[i]) != AsciiLower(rhs[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool IsSafePackageItemPath(StringView path) noexcept {
-    if (path.IsEmpty() || path.Data() == nullptr) {
+    if (path.IsEmpty() || path.Data() == nullptr || path.Size() > kMaxPackageItemPathBytes) {
         return false;
     }
     if (path[0] == '/' || path[path.Size() - 1u] == '/') {
@@ -203,6 +225,11 @@ bool FeedCanonicalManifest(void* userCtx, ByteSinkFn sink, void* sinkCtx) noexce
                 (segLen == 2u && path[segStart] == '.' && path[segStart + 1u] == '.')) {
                 return false;
             }
+            // Reject trailing '.' or ' ' on any segment to close Windows extension-stripping spoofing.
+            const char lastCh = path[i - 1u];
+            if (lastCh == '.' || lastCh == ' ') {
+                return false;
+            }
             segStart = i + 1u;
         }
     }
@@ -210,13 +237,19 @@ bool FeedCanonicalManifest(void* userCtx, ByteSinkFn sink, void* sinkCtx) noexce
 }
 
 [[nodiscard]] bool HasPrefix(Span<const uint8_t> data, const uint8_t* prefix, size_t len) noexcept {
-    if (data.Size() < len) {
+    if (len == 0) {
+        return true;
+    }
+    if (data.Data() == nullptr || prefix == nullptr || data.Size() < len) {
         return false;
     }
     return memcmp(data.Data(), prefix, len) == 0;
 }
 
 [[nodiscard]] bool ContainsToken(Span<const uint8_t> data, const char* token) noexcept {
+    if (token == nullptr || data.Data() == nullptr) {
+        return false;
+    }
     const size_t tokenLen = strlen(token);
     if (tokenLen == 0 || data.Size() < tokenLen) {
         return false;
@@ -231,10 +264,15 @@ bool FeedCanonicalManifest(void* userCtx, ByteSinkFn sink, void* sinkCtx) noexce
 }
 
 [[nodiscard]] bool IsExecutableExtension(StringView path) noexcept {
-    return EndsWithAsciiIgnoreCase(path, ".das") || EndsWithAsciiIgnoreCase(path, ".wasm") ||
-           EndsWithAsciiIgnoreCase(path, ".so") || EndsWithAsciiIgnoreCase(path, ".dll") ||
-           EndsWithAsciiIgnoreCase(path, ".dylib") || EndsWithAsciiIgnoreCase(path, ".exe") ||
-           EndsWithAsciiIgnoreCase(path, ".js") || EndsWithAsciiIgnoreCase(path, ".nvbc");
+    return EndsWithAsciiIgnoreCase(path, ".das") || EndsWithAsciiIgnoreCase(path, ".dasb") ||
+           EndsWithAsciiIgnoreCase(path, ".wasm") || EndsWithAsciiIgnoreCase(path, ".so") ||
+           EndsWithAsciiIgnoreCase(path, ".dll") || EndsWithAsciiIgnoreCase(path, ".dylib") ||
+           EndsWithAsciiIgnoreCase(path, ".framework") || EndsWithAsciiIgnoreCase(path, ".exe") ||
+           EndsWithAsciiIgnoreCase(path, ".js") || EndsWithAsciiIgnoreCase(path, ".mjs") ||
+           EndsWithAsciiIgnoreCase(path, ".cjs") || EndsWithAsciiIgnoreCase(path, ".nvbc") ||
+           EndsWithAsciiIgnoreCase(path, ".nvprog") || EndsWithAsciiIgnoreCase(path, ".bat") ||
+           EndsWithAsciiIgnoreCase(path, ".cmd") || EndsWithAsciiIgnoreCase(path, ".ps1") ||
+           EndsWithAsciiIgnoreCase(path, ".sh") || EndsWithAsciiIgnoreCase(path, ".dex");
 }
 
 } // namespace
@@ -267,11 +305,12 @@ uint32_t DefaultAllowedRepresentations(FeatureProfileId profile, PlatformTarget 
         case FeatureProfileId::OfflineHeadless:
             return kRepDataOnly | kRepStaticAotOnly;
     }
-    return kRepDataOnly;
+    // Fail closed on unknown FeatureProfileId enum values.
+    return 0u;
 }
 
 ExecutableMagicKind DetectExecutableMagic(Span<const uint8_t> payloadBytes) noexcept {
-    if (payloadBytes.IsEmpty()) {
+    if (payloadBytes.IsEmpty() || payloadBytes.Data() == nullptr) {
         return ExecutableMagicKind::None;
     }
     static constexpr uint8_t kPe[2] = {'M', 'Z'};
@@ -279,8 +318,12 @@ ExecutableMagicKind DetectExecutableMagic(Span<const uint8_t> payloadBytes) noex
     static constexpr uint8_t kWasm[4] = {0x00u, 'a', 's', 'm'};
     static constexpr uint8_t kMachOBe32[4] = {0xfeu, 0xedu, 0xfau, 0xceu};
     static constexpr uint8_t kMachOLe32[4] = {0xceu, 0xfau, 0xedu, 0xfeu};
+    static constexpr uint8_t kMachOBe64[4] = {0xfeu, 0xedu, 0xfau, 0xcfu};
     static constexpr uint8_t kMachOLe64[4] = {0xcfu, 0xfau, 0xedu, 0xfeu};
-    static constexpr uint8_t kMachOFat[4] = {0xcau, 0xfeu, 0xbau, 0xbeu};
+    static constexpr uint8_t kMachOFatBe32[4] = {0xcau, 0xfeu, 0xbau, 0xbeu};
+    static constexpr uint8_t kMachOFatLe32[4] = {0xbeu, 0xbau, 0xfeu, 0xcau};
+    static constexpr uint8_t kMachOFatBe64[4] = {0xcau, 0xfeu, 0xbau, 0xbfu};
+    static constexpr uint8_t kMachOFatLe64[4] = {0xbfu, 0xbau, 0xfeu, 0xcau};
     static constexpr uint8_t kShebang[2] = {'#', '!'};
     static constexpr uint8_t kNvbc[4] = {'N', 'V', 'B', 'C'};
     static constexpr uint8_t kDasb[4] = {'D', 'A', 'S', 'B'};
@@ -295,7 +338,9 @@ ExecutableMagicKind DetectExecutableMagic(Span<const uint8_t> payloadBytes) noex
         return ExecutableMagicKind::WasmModule;
     }
     if (HasPrefix(payloadBytes, kMachOBe32, 4) || HasPrefix(payloadBytes, kMachOLe32, 4) ||
-        HasPrefix(payloadBytes, kMachOLe64, 4) || HasPrefix(payloadBytes, kMachOFat, 4)) {
+        HasPrefix(payloadBytes, kMachOBe64, 4) || HasPrefix(payloadBytes, kMachOLe64, 4) ||
+        HasPrefix(payloadBytes, kMachOFatBe32, 4) || HasPrefix(payloadBytes, kMachOFatLe32, 4) ||
+        HasPrefix(payloadBytes, kMachOFatBe64, 4) || HasPrefix(payloadBytes, kMachOFatLe64, 4)) {
         return ExecutableMagicKind::MachOBinary;
     }
     if (HasPrefix(payloadBytes, kShebang, sizeof(kShebang))) {
@@ -317,6 +362,7 @@ bool CanonicalizeManifestForSigning(const UpdateManifest& manifest,
                                     uint8_t* outBuffer,
                                     size_t outCapacity,
                                     size_t& outWritten) noexcept {
+    outWritten = 0;
     if (outBuffer == nullptr || manifest.itemCount > kMaxManifestItems) {
         return false;
     }
@@ -377,11 +423,16 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
     }
 
     // 3. Target, identity, ABI, schema, feature, and runtime compatibility checks.
-    if (!manifest.gameId.Equals(capabilities.gameId)) {
+    // Fail closed on empty or NUL-containing identity strings and zeroed engine ABI versions.
+    if (capabilities.gameId.IsEmpty() || manifest.gameId.IsEmpty() ||
+        capabilities.gameId.ContainsEmbeddedNul() || manifest.gameId.ContainsEmbeddedNul() ||
+        !manifest.gameId.Equals(capabilities.gameId)) {
         report.reason = VerifyRejectionReason::GameIdMismatch;
         return report;
     }
-    if (!manifest.channel.Equals(capabilities.channel)) {
+    if (capabilities.channel.IsEmpty() || manifest.channel.IsEmpty() ||
+        capabilities.channel.ContainsEmbeddedNul() || manifest.channel.ContainsEmbeddedNul() ||
+        !manifest.channel.Equals(capabilities.channel)) {
         report.reason = VerifyRejectionReason::ChannelMismatch;
         return report;
     }
@@ -389,11 +440,14 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
         report.reason = VerifyRejectionReason::PlatformMismatch;
         return report;
     }
-    if (!manifest.abi.Equals(capabilities.abi)) {
+    if (capabilities.abi.IsEmpty() || manifest.abi.IsEmpty() ||
+        capabilities.abi.ContainsEmbeddedNul() || manifest.abi.ContainsEmbeddedNul() ||
+        !manifest.abi.Equals(capabilities.abi)) {
         report.reason = VerifyRejectionReason::AbiMismatch;
         return report;
     }
-    if (manifest.engineAbiVersion != capabilities.engineAbiVersion) {
+    if (capabilities.engineAbiVersion == 0u || manifest.engineAbiVersion == 0u ||
+        manifest.engineAbiVersion != capabilities.engineAbiVersion) {
         report.reason = VerifyRejectionReason::EngineAbiMismatch;
         return report;
     }
@@ -410,11 +464,11 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
         return report;
     }
 
-    // 4. Anti-downgrade: candidate cannot be below active MinSecurityVersion or signing key's floor.
-    const uint32_t requiredFloor = keyMinSecurityVersion > capabilities.minSecurityVersion
-                                       ? keyMinSecurityVersion
-                                       : capabilities.minSecurityVersion;
-    if (manifest.securityVersion < requiredFloor) {
+    // 4. Anti-downgrade: candidate cannot be 0 or below active MinSecurityVersion or signing key's floor.
+    const uint32_t capFloor = capabilities.minSecurityVersion > 1u ? capabilities.minSecurityVersion : 1u;
+    const uint32_t requiredFloor = keyMinSecurityVersion > capFloor ? keyMinSecurityVersion : capFloor;
+    report.effectiveMinSecurityVersion = requiredFloor;
+    if (manifest.securityVersion == 0u || manifest.securityVersion < requiredFloor) {
         report.reason = VerifyRejectionReason::SecurityVersionDowngrade;
         return report;
     }
@@ -428,6 +482,7 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
     }
     const uint32_t policyMask =
         capabilities.allowedRepresentationsMask & DefaultAllowedRepresentations(capabilities.featureProfile, capabilities.platform);
+    const uint32_t allowedRemoteLogicMask = policyMask & kRemoteLogicRepMask;
 
     if (manifest.updateKind == UpdateKind::ExecutableLogic) {
         if (!capabilities.allowRemoteLogicUpdate) {
@@ -435,8 +490,7 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
             return report;
         }
         if (!IsSingleBit(manifest.requiredRepresentationBit) ||
-            manifest.requiredRepresentationBit == kRepDataOnly ||
-            (manifest.requiredRepresentationBit & ~policyMask) != 0u) {
+            (manifest.requiredRepresentationBit & ~allowedRemoteLogicMask) != 0u) {
             report.reason = VerifyRejectionReason::UnsupportedRepresentation;
             return report;
         }
@@ -458,7 +512,7 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
             return report;
         }
         for (size_t j = 0; j < i; ++j) {
-            if (item.path.Equals(manifest.items[j].path)) {
+            if (EqualsAsciiIgnoreCase(item.path, manifest.items[j].path)) {
                 report.reason = VerifyRejectionReason::InvalidArgument;
                 report.failingItemIndex = i;
                 return report;
@@ -472,8 +526,8 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
                 return report;
             }
             if (!IsSingleBit(item.representationBit) ||
-                item.representationBit == kRepDataOnly ||
-                (item.representationBit & ~policyMask) != 0u) {
+                (item.representationBit & ~allowedRemoteLogicMask) != 0u ||
+                item.representationBit != manifest.requiredRepresentationBit) {
                 report.reason = VerifyRejectionReason::UnsupportedRepresentation;
                 report.failingItemIndex = i;
                 return report;
