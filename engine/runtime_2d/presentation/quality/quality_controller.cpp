@@ -1,5 +1,6 @@
 #include "quality_controller.hpp"
 
+#include <limits>
 #include <math.h>
 
 namespace nova::presentation::quality {
@@ -59,7 +60,20 @@ ErrorCode QualityTierController::Configure(const QualityPolicy& policy, QualityT
 
 void QualityTierController::ResetState(QualityTier tier, uint64_t deviceGeneration,
                                        uint64_t policyGeneration) noexcept {
-    m_currentTier = IsValidQualityTier(tier) ? tier : QualityTier::High;
+    QualityTier effectiveTier = IsValidQualityTier(tier) ? tier : QualityTier::High;
+    if (m_configured) {
+        if (m_policy.mode == QualityPolicyMode::LockedTier) {
+            effectiveTier = m_policy.lockedTier;
+        } else {
+            if (IsHigherQuality(effectiveTier, m_policy.userMaxTier)) {
+                effectiveTier = m_policy.userMaxTier;
+            }
+            if (IsHigherQuality(m_policy.userMinTier, effectiveTier)) {
+                effectiveTier = m_policy.userMinTier;
+            }
+        }
+    }
+    m_currentTier = effectiveTier;
     m_deviceGeneration = (deviceGeneration == 0u) ? 1u : deviceGeneration;
     m_policyGeneration = (policyGeneration == 0u) ? 1u : policyGeneration;
     m_currentPlanDigest = 0u;
@@ -101,6 +115,9 @@ double QualityTierController::ComputeExactP95Ms(const double* samples, uint32_t 
     }
     double sorted[kMaxWindowFrames]{};
     for (uint32_t i = 0u; i < count; ++i) {
+        if (!isfinite(samples[i]) || samples[i] < 0.0) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         sorted[i] = samples[i];
     }
     // Insertion sort ascending (zero STL, deterministic).
@@ -119,7 +136,7 @@ double QualityTierController::ComputeExactP95Ms(const double* samples, uint32_t 
     if (idx >= count) {
         idx = count - 1u;
     }
-    return sorted[idx];
+    return (sorted[idx] == 0.0) ? 0.0 : sorted[idx];
 }
 
 QualityTierController::FrameWindowSlot* QualityTierController::FindOpenSubmissionWindow() noexcept {
@@ -132,6 +149,10 @@ QualityTierController::FrameWindowSlot* QualityTierController::FindOpenSubmissio
 }
 
 QualityTierController::FrameWindowSlot* QualityTierController::AllocateWindowSlot(uint64_t startFrameId) noexcept {
+    if (m_policy.windowFrameCount == 0u ||
+        startFrameId > UINT64_MAX - static_cast<uint64_t>(m_policy.windowFrameCount)) {
+        return nullptr;
+    }
     for (size_t i = 0u; i < kMaxInFlightWindows; ++i) {
         if (!m_windows[i].active) {
             FrameWindowSlot& slot = m_windows[i];
@@ -156,6 +177,18 @@ WindowEvaluationResult QualityTierController::ApplyHysteresisDecision(WindowEval
     if (eval.mixedLoad) {
         ++m_mixedLoadWindowsEvaluated;
     }
+
+    // When a cost target is active, a valid window must carry a finite non-negative effective ratio.
+    if (eval.valid && m_policy.hasCostTarget &&
+        (!eval.effectiveRatio.IsAvailable() || !isfinite(eval.effectiveRatio.value) ||
+         eval.effectiveRatio.value < 0.0)) {
+        eval.valid = false;
+        eval.effectiveRatio = nova::diag::MetricValue::Unavailable(nova::diag::UnavailableReason::MissingMetric, 0u);
+        if (eval.invalidReason == WindowInvalidReason::None) {
+            eval.invalidReason = WindowInvalidReason::NonFiniteRatio;
+        }
+    }
+
     if (eval.valid) {
         ++m_validWindowsEvaluated;
     } else {
@@ -181,7 +214,8 @@ WindowEvaluationResult QualityTierController::ApplyHysteresisDecision(WindowEval
     }
 
     // Invalid window resets consecutive streaks and does NOT consume cooldown (quality.md §3.1).
-    if (!eval.valid || !eval.effectiveRatio.IsAvailable() || !isfinite(eval.effectiveRatio.value)) {
+    if (!eval.valid || !eval.effectiveRatio.IsAvailable() || !isfinite(eval.effectiveRatio.value) ||
+        eval.effectiveRatio.value < 0.0) {
         m_highStreak = 0u;
         m_lowStreak = 0u;
         eval.valid = false;
@@ -211,11 +245,13 @@ WindowEvaluationResult QualityTierController::ApplyHysteresisDecision(WindowEval
     const double ratio = eval.effectiveRatio.value;
     // Strict inequalities: exact 1.0 and exact 0.8 BOTH hold and clear streaks!
     if (ratio > m_policy.downgradeRatioThreshold) {
-        ++m_highStreak;
+        if (m_highStreak < UINT32_MAX) {
+            ++m_highStreak;
+        }
         m_lowStreak = 0u;
         if (m_highStreak >= m_policy.downgradeConsecutiveWindows) {
-            if (m_currentTier == m_policy.userMinTier) {
-                // Already at lower bound: prevent downgrade.
+            if (!IsValidQualityTier(m_currentTier) || !IsHigherQuality(m_currentTier, m_policy.userMinTier)) {
+                // Already at or below lower bound: prevent downgrade.
                 eval.action = SwitchAction::Hold;
                 eval.targetTier = m_currentTier;
             } else {
@@ -229,11 +265,13 @@ WindowEvaluationResult QualityTierController::ApplyHysteresisDecision(WindowEval
             eval.action = SwitchAction::Hold;
         }
     } else if (ratio < m_policy.upgradeRatioThreshold) {
-        ++m_lowStreak;
+        if (m_lowStreak < UINT32_MAX) {
+            ++m_lowStreak;
+        }
         m_highStreak = 0u;
         if (m_lowStreak >= m_policy.upgradeConsecutiveWindows) {
-            if (m_currentTier == m_policy.userMaxTier) {
-                // Already at upper bound: prevent upgrade.
+            if (!IsValidQualityTier(m_currentTier) || !IsHigherQuality(m_policy.userMaxTier, m_currentTier)) {
+                // Already at or above upper bound: prevent upgrade.
                 eval.action = SwitchAction::Hold;
                 eval.targetTier = m_currentTier;
             } else {
@@ -265,7 +303,7 @@ WindowEvaluationResult QualityTierController::SettleWindowSlot(FrameWindowSlot& 
     eval.startFrameId = slot.startFrameId;
     eval.endFrameId = slot.endFrameId;
     eval.settledAtFrameId = settledAtFrameId;
-    eval.earliestApplyFrameId = settledAtFrameId + 1u;
+    eval.earliestApplyFrameId = (settledAtFrameId < UINT64_MAX) ? (settledAtFrameId + 1u) : UINT64_MAX;
     eval.mixedLoad = slot.mixedLoad;
 
     const uint32_t expected = m_policy.windowFrameCount;
@@ -280,28 +318,53 @@ WindowEvaluationResult QualityTierController::SettleWindowSlot(FrameWindowSlot& 
         eval.invalidReason = WindowInvalidReason::GpuUnavailable;
     } else {
         const double cpuP95 = ComputeExactP95Ms(slot.cpuMs.Data(), expected);
-        eval.cpuP95Ms = nova::diag::MetricValue::Available(cpuP95, expected);
-
-        if (m_policy.timingMode == TimingPolicyMode::CpuOnly) {
-            eval.gpuP95Ms = nova::diag::MetricValue::Unavailable(nova::diag::UnavailableReason::UnsupportedBackend, 0u);
-            if (m_policy.hasCostTarget && m_policy.cpuTargetMs > 0.0) {
-                const double ratio = cpuP95 / m_policy.cpuTargetMs;
-                eval.effectiveRatio = nova::diag::MetricValue::Available(ratio, expected);
-                eval.valid = isfinite(ratio) != 0;
-            } else {
-                eval.valid = true;
-            }
+        if (!isfinite(cpuP95) || cpuP95 < 0.0) {
+            eval.valid = false;
+            eval.invalidReason = WindowInvalidReason::NonFiniteRatio;
         } else {
-            const double gpuP95 = ComputeExactP95Ms(slot.gpuMs.Data(), expected);
-            eval.gpuP95Ms = nova::diag::MetricValue::Available(gpuP95, expected);
-            if (m_policy.hasCostTarget && m_policy.cpuTargetMs > 0.0 && m_policy.gpuTargetMs > 0.0) {
-                const double cpuRatio = cpuP95 / m_policy.cpuTargetMs;
-                const double gpuRatio = gpuP95 / m_policy.gpuTargetMs;
-                const double maxRatio = (cpuRatio > gpuRatio) ? cpuRatio : gpuRatio;
-                eval.effectiveRatio = nova::diag::MetricValue::Available(maxRatio, expected);
-                eval.valid = isfinite(maxRatio) != 0;
+            eval.cpuP95Ms = nova::diag::MetricValue::Available(cpuP95, expected);
+
+            if (m_policy.timingMode == TimingPolicyMode::CpuOnly) {
+                eval.gpuP95Ms =
+                        nova::diag::MetricValue::Unavailable(nova::diag::UnavailableReason::UnsupportedBackend, 0u);
+                if (m_policy.hasCostTarget && m_policy.cpuTargetMs > 0.0) {
+                    const double ratio = cpuP95 / m_policy.cpuTargetMs;
+                    if (isfinite(ratio) && ratio >= 0.0) {
+                        eval.effectiveRatio = nova::diag::MetricValue::Available(ratio, expected);
+                        eval.valid = true;
+                    } else {
+                        eval.effectiveRatio =
+                                nova::diag::MetricValue::Unavailable(nova::diag::UnavailableReason::MissingMetric, 0u);
+                        eval.valid = false;
+                        eval.invalidReason = WindowInvalidReason::NonFiniteRatio;
+                    }
+                } else {
+                    eval.valid = true;
+                }
             } else {
-                eval.valid = true;
+                const double gpuP95 = ComputeExactP95Ms(slot.gpuMs.Data(), expected);
+                if (!isfinite(gpuP95) || gpuP95 < 0.0) {
+                    eval.valid = false;
+                    eval.invalidReason = WindowInvalidReason::NonFiniteRatio;
+                } else {
+                    eval.gpuP95Ms = nova::diag::MetricValue::Available(gpuP95, expected);
+                    if (m_policy.hasCostTarget && m_policy.cpuTargetMs > 0.0 && m_policy.gpuTargetMs > 0.0) {
+                        const double cpuRatio = cpuP95 / m_policy.cpuTargetMs;
+                        const double gpuRatio = gpuP95 / m_policy.gpuTargetMs;
+                        if (isfinite(cpuRatio) && isfinite(gpuRatio) && cpuRatio >= 0.0 && gpuRatio >= 0.0) {
+                            const double maxRatio = (cpuRatio > gpuRatio) ? cpuRatio : gpuRatio;
+                            eval.effectiveRatio = nova::diag::MetricValue::Available(maxRatio, expected);
+                            eval.valid = true;
+                        } else {
+                            eval.effectiveRatio = nova::diag::MetricValue::Unavailable(
+                                    nova::diag::UnavailableReason::MissingMetric, 0u);
+                            eval.valid = false;
+                            eval.invalidReason = WindowInvalidReason::NonFiniteRatio;
+                        }
+                    } else {
+                        eval.valid = true;
+                    }
+                }
             }
         }
     }
@@ -323,18 +386,22 @@ ErrorCode QualityTierController::SubmitFrameCpu(uint64_t deviceGeneration, uint6
         return ErrorCode::StaleLease;
     }
 
-    // Expire any older closed window waiting on async GPU readbacks past maxAsyncWaitFrames.
+    // Expire any older closed windows waiting on async GPU readbacks past maxAsyncWaitFrames.
     WindowEvaluationResult timedOut{};
-    if (CheckAsyncTimeout(submissionFrameId, timedOut)) {
-        outSettled = timedOut;
-        outDidSettle = true;
+    while (CheckAsyncTimeout(submissionFrameId, timedOut)) {
+        if (!outDidSettle) {
+            outSettled = timedOut;
+            outDidSettle = true;
+        }
     }
 
     FrameWindowSlot* open = FindOpenSubmissionWindow();
     if (open != nullptr && submissionFrameId != open->nextExpectedFrameId) {
         // Non-contiguous frame submission (missing/skipped frame): invalidate partial window, NEVER pad across gap.
-        open->invalid = true;
-        open->invalidReason = WindowInvalidReason::MissingFrame;
+        if (!open->invalid) {
+            open->invalid = true;
+            open->invalidReason = WindowInvalidReason::MissingFrame;
+        }
         const WindowEvaluationResult gapInvalid = SettleWindowSlot(*open, submissionFrameId);
         if (!outDidSettle) {
             outSettled = gapInvalid;
@@ -344,6 +411,9 @@ ErrorCode QualityTierController::SubmitFrameCpu(uint64_t deviceGeneration, uint6
     }
 
     if (open == nullptr) {
+        if (submissionFrameId > UINT64_MAX - static_cast<uint64_t>(m_policy.windowFrameCount)) {
+            return ErrorCode::Overflow;
+        }
         open = AllocateWindowSlot(submissionFrameId);
         if (open == nullptr) {
             return ErrorCode::OutOfCapacity;
@@ -361,8 +431,10 @@ ErrorCode QualityTierController::SubmitFrameCpu(uint64_t deviceGeneration, uint6
     }
 
     if (!cpuPrepareMs.IsAvailable() || !isfinite(cpuPrepareMs.value) || cpuPrepareMs.value < 0.0) {
-        open->invalid = true;
-        open->invalidReason = WindowInvalidReason::MissingCpuSample;
+        if (!open->invalid) {
+            open->invalid = true;
+            open->invalidReason = WindowInvalidReason::MissingCpuSample;
+        }
     } else if (!open->hasCpu[idx]) {
         open->hasCpu[idx] = true;
         open->cpuMs[idx] = cpuPrepareMs.value;
@@ -398,6 +470,9 @@ ErrorCode QualityTierController::CompleteFrameGpu(uint64_t deviceGeneration, uin
     if (m_policy.timingMode == TimingPolicyMode::CpuOnly) {
         return ErrorCode::Ok;
     }
+    if (readbackFrameId < submissionFrameId) {
+        return ErrorCode::InvalidArgument;
+    }
 
     FrameWindowSlot* target = nullptr;
     for (size_t i = 0u; i < kMaxInFlightWindows; ++i) {
@@ -410,6 +485,9 @@ ErrorCode QualityTierController::CompleteFrameGpu(uint64_t deviceGeneration, uin
     if (target == nullptr) {
         return ErrorCode::StaleLease;
     }
+    if (submissionFrameId >= target->nextExpectedFrameId) {
+        return ErrorCode::InvalidArgument;
+    }
 
     if (readbackFrameId > target->maxReadbackFrameId) {
         target->maxReadbackFrameId = readbackFrameId;
@@ -418,20 +496,28 @@ ErrorCode QualityTierController::CompleteFrameGpu(uint64_t deviceGeneration, uin
     // Check async query wait bound measured in subsequent submitted frames.
     if (readbackFrameId > target->endFrameId &&
         (readbackFrameId - target->endFrameId) > static_cast<uint64_t>(m_policy.maxAsyncWaitFrames)) {
-        target->invalid = true;
-        target->invalidReason = WindowInvalidReason::AsyncQueryTimeout;
-        outSettled = SettleWindowSlot(*target, readbackFrameId);
+        if (!target->invalid) {
+            target->invalid = true;
+            target->invalidReason = WindowInvalidReason::AsyncQueryTimeout;
+        }
+        outSettled = SettleWindowSlot(*target, target->maxReadbackFrameId);
         outDidSettle = true;
         return ErrorCode::Ok;
     }
 
     const uint32_t idx = static_cast<uint32_t>(submissionFrameId - target->startFrameId);
     if (!gpuExecuteMs.IsAvailable() || !isfinite(gpuExecuteMs.value) || gpuExecuteMs.value < 0.0) {
-        // Missing GPU timing MUST invalidate the window (NEVER fill 0!).
-        target->invalid = true;
-        target->invalidReason = UnavailableReasonToWindowInvalid(gpuExecuteMs.reason);
+        // Missing or non-finite/negative GPU timing MUST invalidate the window (NEVER fill 0!).
+        if (!target->invalid) {
+            target->invalid = true;
+            target->invalidReason = gpuExecuteMs.IsAvailable()
+                                            ? WindowInvalidReason::NonFiniteRatio
+                                            : UnavailableReasonToWindowInvalid(gpuExecuteMs.reason);
+        }
         if (target->closedForSubmission) {
-            outSettled = SettleWindowSlot(*target, readbackFrameId);
+            const uint64_t settledFrame =
+                    (target->maxReadbackFrameId > target->endFrameId) ? target->maxReadbackFrameId : target->endFrameId;
+            outSettled = SettleWindowSlot(*target, settledFrame);
             outDidSettle = true;
         }
         return ErrorCode::Ok;
@@ -487,8 +573,17 @@ WindowEvaluationResult QualityTierController::EvaluateRatioWindow(double ratio, 
                                                                   bool mixedLoad) noexcept {
     WindowEvaluationResult eval{};
     eval.settledAtFrameId = settledAtFrameId;
-    eval.earliestApplyFrameId = settledAtFrameId + 1u;
+    eval.earliestApplyFrameId = (settledAtFrameId < UINT64_MAX) ? (settledAtFrameId + 1u) : UINT64_MAX;
     eval.mixedLoad = mixedLoad || m_oldInstancesDraining;
+    if (!m_configured) {
+        eval.valid = false;
+        eval.invalidReason = (invalidReason != WindowInvalidReason::None) ? invalidReason
+                                                                          : WindowInvalidReason::PolicyChanged;
+        eval.action = SwitchAction::InvalidReset;
+        eval.currentTier = m_currentTier;
+        eval.targetTier = m_currentTier;
+        return eval;
+    }
     eval.valid = valid && (isfinite(ratio) != 0) && (ratio >= 0.0);
     eval.invalidReason = eval.valid ? WindowInvalidReason::None
                                     : (invalidReason != WindowInvalidReason::None ? invalidReason
@@ -576,6 +671,10 @@ void PresentationQualityReplayDriver::Reset() noexcept {
 }
 
 ErrorCode PresentationQualityReplayDriver::RecordSwitch(const QualitySwitchRecord& record) noexcept {
+    if (!IsValidQualityTier(record.fromTier) || !IsValidQualityTier(record.requestedTier) ||
+        !IsValidQualityTier(record.actualTier)) {
+        return ErrorCode::InvalidArgument;
+    }
     if (m_recordedCount >= kMaxSwitchRecords) {
         ++m_droppedRecords;
         return ErrorCode::OutOfCapacity;
@@ -586,10 +685,15 @@ ErrorCode PresentationQualityReplayDriver::RecordSwitch(const QualitySwitchRecor
 
 ErrorCode PresentationQualityReplayDriver::BeginReplay(Span<const QualitySwitchRecord> recordedTrace,
                                                        uint32_t expectedPolicyVersion) noexcept {
-    if (expectedPolicyVersion == 0u || recordedTrace.Size() > kMaxSwitchRecords) {
+    if (expectedPolicyVersion == 0u || recordedTrace.Size() > kMaxSwitchRecords ||
+        (!recordedTrace.IsEmpty() && recordedTrace.Data() == nullptr)) {
         return ErrorCode::InvalidArgument;
     }
     for (size_t i = 0u; i < recordedTrace.Size(); ++i) {
+        if (!IsValidQualityTier(recordedTrace[i].fromTier) || !IsValidQualityTier(recordedTrace[i].requestedTier) ||
+            !IsValidQualityTier(recordedTrace[i].actualTier)) {
+            return ErrorCode::InvalidArgument;
+        }
         if (recordedTrace[i].policyVersion != expectedPolicyVersion) {
             return ErrorCode::VersionMismatch;
         }
@@ -631,6 +735,9 @@ ErrorCode PresentationQualityReplayDriver::VerifyReplayFrameExecution(uint64_t f
                                                                       uint64_t actualPlanDigest) noexcept {
     if (!m_replaying) {
         return ErrorCode::InvalidState;
+    }
+    if (!IsValidQualityTier(actualTier)) {
+        return ErrorCode::InvalidArgument;
     }
     const ReplayFrameDirective dir = QueryReplayDirectiveForFrame(frameId);
     if (!dir.hasSwitchDirective) {

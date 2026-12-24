@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "graphics2d.hpp"
 #include "sprite_geometry.hpp"

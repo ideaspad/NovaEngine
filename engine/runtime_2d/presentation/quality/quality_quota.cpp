@@ -234,6 +234,15 @@ bool ValidateQualityPolicy(const QualityPolicy& policy, Span<const DependencyGro
         outError = PolicyValidationError{ErrorCode::InvalidArgument, 0u, 0u, "policyVersion must be non-zero"};
         return false;
     }
+    if (policy.mode != QualityPolicyMode::RecordOnly && policy.mode != QualityPolicyMode::LockedTier &&
+        policy.mode != QualityPolicyMode::AdaptiveAuto) {
+        outError = PolicyValidationError{ErrorCode::InvalidArgument, 0u, 0u, "invalid QualityPolicyMode enum"};
+        return false;
+    }
+    if (policy.timingMode != TimingPolicyMode::CpuAndGpu && policy.timingMode != TimingPolicyMode::CpuOnly) {
+        outError = PolicyValidationError{ErrorCode::InvalidArgument, 0u, 0u, "invalid TimingPolicyMode enum"};
+        return false;
+    }
     if (!IsValidQualityTier(policy.userMaxTier) || !IsValidQualityTier(policy.userMinTier) ||
         !IsValidQualityTier(policy.lockedTier)) {
         outError = PolicyValidationError{ErrorCode::InvalidArgument, 0u, 0u, "invalid QualityTier enum"};
@@ -271,6 +280,10 @@ bool ValidateQualityPolicy(const QualityPolicy& policy, Span<const DependencyGro
         outError = PolicyValidationError{ErrorCode::OutOfCapacity, 0u, 0u, "group count exceeds kMaxGroups"};
         return false;
     }
+    if (!groups.IsEmpty() && groups.Data() == nullptr) {
+        outError = PolicyValidationError{ErrorCode::InvalidArgument, 0u, 0u, "null groups span with non-zero size"};
+        return false;
+    }
 
     // Check duplicate keys, duplicate group IDs, unbounded capacity, and required variants.
     for (size_t i = 0u; i < groups.Size(); ++i) {
@@ -278,6 +291,11 @@ bool ValidateQualityPolicy(const QualityPolicy& policy, Span<const DependencyGro
         if (g.stableKey == 0u || g.dependencyGroupId == 0u) {
             outError = PolicyValidationError{ErrorCode::InvalidArgument, g.stableKey, g.dependencyGroupId,
                                              "stableKey and dependencyGroupId must be non-zero"};
+            return false;
+        }
+        if (g.hasActiveOldPool && !IsValidQualityTier(g.currentActiveTier)) {
+            outError = PolicyValidationError{ErrorCode::InvalidArgument, g.stableKey, g.dependencyGroupId,
+                                             "invalid currentActiveTier on active old pool"};
             return false;
         }
         for (size_t j = i + 1u; j < groups.Size(); ++j) {
@@ -354,12 +372,15 @@ QuotaAllocationResult QualityQuotaAllocator::Allocate(const QualityPolicy& polic
         return res;
     }
 
-    // Effective ceiling: LockedTier forces exact lockedTier; otherwise min quality of (userMaxTier, adaptive).
+    // Effective ceiling: LockedTier forces exact lockedTier; otherwise clamp adaptive into [userMaxTier..userMinTier].
     QualityTier effectiveCeiling = policy.userMaxTier;
     if (policy.mode == QualityPolicyMode::LockedTier) {
         effectiveCeiling = policy.lockedTier;
     } else if (policy.mode == QualityPolicyMode::AdaptiveAuto) {
         effectiveCeiling = ClampTierByCeiling(adaptiveRequestedTier, policy.userMaxTier);
+        if (IsHigherQuality(policy.userMinTier, effectiveCeiling)) {
+            effectiveCeiling = policy.userMinTier;
+        }
     }
     res.effectiveCeilingTier = effectiveCeiling;
 
@@ -383,6 +404,12 @@ QuotaAllocationResult QualityQuotaAllocator::Allocate(const QualityPolicy& polic
         const DependencyGroupSpec& g = groups[i];
         if (policy.mode == QualityPolicyMode::LockedTier) {
             const GroupCandidatePlan& p = g.plans[static_cast<size_t>(policy.lockedTier)];
+            if (!p.isNoDrawPlan && !policy.allowGraphicsBackendChangeWithQuality && g.hasActiveOldPool &&
+                p.simBackend != g.currentActiveBackend) {
+                res.status = ErrorCode::IncompatibleContent;
+                res.affectedStableKey = g.stableKey;
+                return res;
+            }
             chosenTiers[i] = policy.lockedTier;
             floorTiers[i] = policy.lockedTier;
             droppedFlags[i] = p.isNoDrawPlan;
@@ -402,6 +429,10 @@ QuotaAllocationResult QualityQuotaAllocator::Allocate(const QualityPolicy& polic
         for (int t = static_cast<int>(policy.userMinTier); t >= static_cast<int>(effectiveCeiling); --t) {
             const auto tier = static_cast<QualityTier>(t);
             const GroupCandidatePlan& p = g.plans[static_cast<size_t>(tier)];
+            if (!policy.allowGraphicsBackendChangeWithQuality && g.hasActiveOldPool &&
+                p.simBackend != g.currentActiveBackend) {
+                continue;
+            }
             if (IsPlanExecutable(p, false)) {
                 chosenTiers[i] = tier;
                 floorTiers[i] = tier;
@@ -415,6 +446,10 @@ QuotaAllocationResult QualityQuotaAllocator::Allocate(const QualityPolicy& polic
             for (int t = static_cast<int>(QualityTier::Minimal); t >= static_cast<int>(QualityTier::High); --t) {
                 const auto tier = static_cast<QualityTier>(t);
                 const GroupCandidatePlan& p = g.plans[static_cast<size_t>(tier)];
+                if (!policy.allowGraphicsBackendChangeWithQuality && g.hasActiveOldPool &&
+                    p.simBackend != g.currentActiveBackend) {
+                    continue;
+                }
                 if (IsPlanExecutable(p, false)) {
                     chosenTiers[i] = tier;
                     floorTiers[i] = tier;
@@ -462,14 +497,36 @@ QuotaAllocationResult QualityQuotaAllocator::Allocate(const QualityPolicy& polic
         }
         // Identify the first group contributing to the exceeded dimension.
         for (size_t i = 0u; i < n; ++i) {
-            if (!droppedFlags[i]) {
+            bool contributes = false;
+            if (droppedFlags[i]) {
+                contributes = groups[i].hasActiveOldPool &&
+                              groups[i].oldPoolOverlapCost.Get(res.firstExceededDimension) > 0u;
+            } else {
                 const GroupCandidatePlan& p = groups[i].plans[static_cast<size_t>(chosenTiers[i])];
-                if (p.exclusiveCost.Get(res.firstExceededDimension) > 0u ||
-                    (groups[i].hasActiveOldPool &&
-                     groups[i].oldPoolOverlapCost.Get(res.firstExceededDimension) > 0u)) {
-                    res.affectedStableKey = groups[i].stableKey;
-                    break;
+                if (p.exclusiveCost.Get(res.firstExceededDimension) > 0u) {
+                    contributes = true;
+                } else if (groups[i].hasActiveOldPool &&
+                           (chosenTiers[i] != groups[i].currentActiveTier ||
+                            p.simBackend != groups[i].currentActiveBackend) &&
+                           groups[i].oldPoolOverlapCost.Get(res.firstExceededDimension) > 0u) {
+                    contributes = true;
+                } else {
+                    const uint32_t refCount =
+                            p.sharedRefCount < GroupCandidatePlan::kMaxSharedRefs
+                                    ? p.sharedRefCount
+                                    : static_cast<uint32_t>(GroupCandidatePlan::kMaxSharedRefs);
+                    for (uint32_t r = 0u; r < refCount; ++r) {
+                        if (p.sharedRefs[r].physicalResourceId != 0u &&
+                            p.sharedRefs[r].cost.Get(res.firstExceededDimension) > 0u) {
+                            contributes = true;
+                            break;
+                        }
+                    }
                 }
+            }
+            if (contributes) {
+                res.affectedStableKey = groups[i].stableKey;
+                break;
             }
         }
         if (res.affectedStableKey == 0u && n > 0u) {
@@ -625,7 +682,8 @@ QuotaAllocationResult QualityQuotaAllocator::Allocate(const QualityPolicy& polic
                 chosenTiers[i] = prevTier;
                 droppedFlags[i] = prevDropped;
                 rejectMasks[i] |= static_cast<uint32_t>(PlanRejectBits::BudgetExceeded);
-                if (g.hasActiveOldPool && candidateTier != g.currentActiveTier) {
+                if (g.hasActiveOldPool &&
+                    (candidateTier != g.currentActiveTier || plan.simBackend != g.currentActiveBackend)) {
                     rejectMasks[i] |= static_cast<uint32_t>(PlanRejectBits::OverlapPeakExceeded);
                 }
             }

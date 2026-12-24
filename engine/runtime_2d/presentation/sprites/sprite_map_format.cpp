@@ -142,7 +142,8 @@ Sha256Digest ComputeSha256(Span<const uint8_t> data) noexcept {
                          0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
 
     const uint8_t* ptr = data.Data();
-    size_t remaining = data.Size();
+    size_t remaining = (ptr != nullptr) ? data.Size() : 0u;
+    const size_t effectiveSize = remaining;
     while (remaining >= 64u) {
         Sha256CompressBlock(state, ptr);
         ptr += 64u;
@@ -155,7 +156,7 @@ Sha256Digest ComputeSha256(Span<const uint8_t> data) noexcept {
     }
     tail[remaining] = 0x80u;
     const size_t padLen = (remaining < 56u) ? 64u : 128u;
-    const uint64_t bitLen = static_cast<uint64_t>(data.Size()) * UINT64_C(8);
+    const uint64_t bitLen = static_cast<uint64_t>(effectiveSize) * UINT64_C(8);
     for (size_t i = 0u; i < 8u; ++i) {
         tail[padLen - 1u - i] = static_cast<uint8_t>((bitLen >> (i * 8u)) & UINT64_C(0xFF));
     }
@@ -297,7 +298,7 @@ Result<Nat2Archive> ParseNat2(Span<const uint8_t> payload, AllocatorContext allo
     if (!allocator.IsValid()) {
         return Result<Nat2Archive>::Failure(MakeFormatError(ErrorCode::InvalidArgument, "invalid allocator", 0u));
     }
-    if (payload.Size() < 20u) {
+    if (payload.Data() == nullptr || payload.Size() < 20u) {
         return Result<Nat2Archive>::Failure(MakeFormatError(ErrorCode::InvalidEncoding, "NAT2 payload truncated", 0u));
     }
     const uint8_t* raw = payload.Data();
@@ -404,9 +405,19 @@ Result<Nat2Archive> ParseNat2(Span<const uint8_t> payload, AllocatorContext allo
         const uint16_t page = ReadU16LE(raw + off + 16u);
         const uint16_t tileReserved = ReadU16LE(raw + off + 18u);
 
-        if (guid == 0u || (i > 0u && guid <= prevGuid)) {
+        if (guid == 0u) {
             return Result<Nat2Archive>::Failure(
-                MakeFormatError(ErrorCode::InvalidEncoding, "NAT2 tile GUID must be non-zero and strictly ascending",
+                MakeFormatError(ErrorCode::InvalidEncoding, "NAT2 tile GUID must be non-zero",
+                                static_cast<uint32_t>(off)));
+        }
+        if (i > 0u && guid == prevGuid) {
+            return Result<Nat2Archive>::Failure(
+                MakeFormatError(ErrorCode::DuplicateKey, "NAT2 duplicate tile GUID",
+                                static_cast<uint32_t>(off)));
+        }
+        if (i > 0u && guid < prevGuid) {
+            return Result<Nat2Archive>::Failure(
+                MakeFormatError(ErrorCode::InvalidEncoding, "NAT2 tile GUID must be strictly ascending",
                                 static_cast<uint32_t>(off)));
         }
         prevGuid = guid;
@@ -474,6 +485,9 @@ Result<Nat2Archive> ParseNat2(Span<const uint8_t> payload, AllocatorContext allo
 Result<Nsm1Map> ParseNsm1(Span<const uint8_t> payload, AllocatorContext allocator) noexcept {
     if (!allocator.IsValid()) {
         return Result<Nsm1Map>::Failure(MakeFormatError(ErrorCode::InvalidArgument, "invalid allocator", 0u));
+    }
+    if (payload.Data() == nullptr || payload.IsEmpty()) {
+        return Result<Nsm1Map>::Failure(MakeFormatError(ErrorCode::InvalidEncoding, "NSM1 payload empty or null", 0u));
     }
     Span<const uint8_t> body = payload;
     if (body.Size() >= 4u && body[0] == 'N' && body[1] == 'B' && body[2] == 'L' && body[3] == '1') {
@@ -599,7 +613,9 @@ Result<Nsm1Map> ParseNsm1(Span<const uint8_t> payload, AllocatorContext allocato
                 MakeFormatError(ErrorCode::InvalidEncoding, "NSM1 slice dimensions must be positive",
                                 static_cast<uint32_t>(off + 20u)));
         }
-        if (!IsFiniteFloat(row.pixelsPerUnit) || !(row.pixelsPerUnit > 0.0f) || !IsFiniteFloat(row.pivotX) ||
+        if (!IsFiniteFloat(row.pixelsPerUnit) || !(row.pixelsPerUnit > 0.0f) ||
+            !IsFiniteFloat(static_cast<float>(row.sliceW) / row.pixelsPerUnit) ||
+            !IsFiniteFloat(static_cast<float>(row.sliceH) / row.pixelsPerUnit) || !IsFiniteFloat(row.pivotX) ||
             !IsFiniteFloat(row.pivotY)) {
             return Result<Nsm1Map>::Failure(
                 MakeFormatError(ErrorCode::InvalidEncoding, "NSM1 non-finite or non-positive ppu/pivot",
@@ -633,6 +649,14 @@ Result<Nsm1Map> ParseNsm1(Span<const uint8_t> payload, AllocatorContext allocato
                 return Result<Nsm1Map>::Failure(
                     MakeFormatError(ErrorCode::InvalidEncoding, "NSM1 crop rect out of slice bounds",
                                     static_cast<uint32_t>(off + 24u)));
+            }
+            const Result<uint32_t> scaledWRes = ComputeScaledAtlasDimension(row.cropW, row.scaleNum, row.scaleDen);
+            if (scaledWRes.IsErr()) {
+                return Result<Nsm1Map>::Failure(scaledWRes.GetError());
+            }
+            const Result<uint32_t> scaledHRes = ComputeScaledAtlasDimension(row.cropH, row.scaleNum, row.scaleDen);
+            if (scaledHRes.IsErr()) {
+                return Result<Nsm1Map>::Failure(scaledHRes.GetError());
             }
 
             if (row.contourVertexCount == 0u && row.contourIndexCount == 0u) {
@@ -767,12 +791,73 @@ Result<BoundSpriteAtlas> BindNsm1WithNat2(const Nsm1Map& map, const Nat2Archive*
     if (!allocator.IsValid()) {
         return Result<BoundSpriteAtlas>::Failure(MakeFormatError(ErrorCode::InvalidArgument, "invalid allocator", 0u));
     }
+    if (!rawNat2Payload.IsEmpty() && rawNat2Payload.Data() == nullptr) {
+        return Result<BoundSpriteAtlas>::Failure(
+            MakeFormatError(ErrorCode::InvalidArgument, "null NAT2 payload span with non-zero size", 0u));
+    }
+    if (map.rows.IsEmpty() || map.rows.Size() > kMaxAtlasTiles) {
+        return Result<BoundSpriteAtlas>::Failure(
+            MakeFormatError(ErrorCode::InvalidArgument, "NSM1 row count out of [1..4096]", 0u));
+    }
+    if (map.rowVertexStarts.Size() != map.rows.Size() || map.rowIndexStarts.Size() != map.rows.Size()) {
+        return Result<BoundSpriteAtlas>::Failure(
+            MakeFormatError(ErrorCode::InvalidArgument, "NSM1 contour start tables do not match row count", 0u));
+    }
 
     bool anyNonTransparent = false;
+    uint64_t prevRowGuid = 0u;
     for (size_t i = 0u; i < map.rows.Size(); ++i) {
-        if (!map.rows[i].IsFullyTransparent()) {
+        const Nsm1SpriteRow& r = map.rows[i];
+        if (r.spriteGuid == 0u || r.sourceTextureGuid == 0u) {
+            return Result<BoundSpriteAtlas>::Failure(
+                MakeFormatError(ErrorCode::InvalidArgument, "NSM1 row GUIDs must be non-zero",
+                                static_cast<uint32_t>(i)));
+        }
+        if (i > 0u && r.spriteGuid <= prevRowGuid) {
+            return Result<BoundSpriteAtlas>::Failure(
+                MakeFormatError(ErrorCode::DuplicateKey, "NSM1 rows must have strictly ascending spriteGuid",
+                                static_cast<uint32_t>(i)));
+        }
+        prevRowGuid = r.spriteGuid;
+        if ((r.flags & ~kNsm1KnownFlagsMask) != 0u || r.sliceW == 0u || r.sliceH == 0u ||
+            !IsFiniteFloat(r.pixelsPerUnit) || !(r.pixelsPerUnit > 0.0f) ||
+            !IsFiniteFloat(static_cast<float>(r.sliceW) / r.pixelsPerUnit) ||
+            !IsFiniteFloat(static_cast<float>(r.sliceH) / r.pixelsPerUnit) || !IsFiniteFloat(r.pivotX) ||
+            !IsFiniteFloat(r.pivotY) || r.scaleNum == 0u || r.scaleDen == 0u ||
+            static_cast<uint32_t>(r.borderLeft) + static_cast<uint32_t>(r.borderRight) > r.sliceW ||
+            static_cast<uint32_t>(r.borderTop) + static_cast<uint32_t>(r.borderBottom) > r.sliceH) {
+            return Result<BoundSpriteAtlas>::Failure(
+                MakeFormatError(ErrorCode::InvalidArgument, "NSM1 row metadata invalid", static_cast<uint32_t>(i)));
+        }
+        if (r.IsFullyTransparent()) {
+            if (r.cropX != 0u || r.cropY != 0u || r.cropW != 0u || r.cropH != 0u || r.IsRotated90CW() ||
+                r.contourVertexCount != 0u || r.contourIndexCount != 0u) {
+                return Result<BoundSpriteAtlas>::Failure(
+                    MakeFormatError(ErrorCode::InvalidArgument, "NSM1 transparent row has non-zero crop/contour",
+                                    static_cast<uint32_t>(i)));
+            }
+        } else {
             anyNonTransparent = true;
-            break;
+            const uint32_t cropEndX = static_cast<uint32_t>(r.cropX) + static_cast<uint32_t>(r.cropW);
+            const uint32_t cropEndY = static_cast<uint32_t>(r.cropY) + static_cast<uint32_t>(r.cropH);
+            if (r.cropW == 0u || r.cropH == 0u || cropEndX > r.sliceW || cropEndY > r.sliceH) {
+                return Result<BoundSpriteAtlas>::Failure(
+                    MakeFormatError(ErrorCode::InvalidArgument, "NSM1 row crop rect out of slice bounds",
+                                    static_cast<uint32_t>(i)));
+            }
+            if (r.contourVertexCount != 0u || r.contourIndexCount != 0u) {
+                const uint32_t vStart = map.rowVertexStarts[i];
+                const uint32_t iStart = map.rowIndexStarts[i];
+                if (r.contourVertexCount < 3u || r.contourIndexCount < 3u || (r.contourIndexCount % 3u) != 0u ||
+                    vStart > map.contourVertices.Size() ||
+                    r.contourVertexCount > map.contourVertices.Size() - vStart ||
+                    iStart > map.contourIndices.Size() ||
+                    r.contourIndexCount > map.contourIndices.Size() - iStart) {
+                    return Result<BoundSpriteAtlas>::Failure(
+                        MakeFormatError(ErrorCode::InvalidArgument, "NSM1 row contour span out of bounds",
+                                        static_cast<uint32_t>(i)));
+                }
+            }
         }
     }
 
@@ -800,6 +885,11 @@ Result<BoundSpriteAtlas> BindNsm1WithNat2(const Nsm1Map& map, const Nat2Archive*
     }
 
     if (!anyNonTransparent) {
+        if (map.header.atlasGuid != 0u || !map.header.nat2Sha256.IsAllZero()) {
+            return Result<BoundSpriteAtlas>::Failure(
+                MakeFormatError(ErrorCode::InvalidArgument,
+                                "all-transparent NSM1 must have zero atlasGuid and zero NAT2 hash", 0u));
+        }
         if (nat2 != nullptr || !rawNat2Payload.IsEmpty()) {
             return Result<BoundSpriteAtlas>::Failure(
                 MakeFormatError(ErrorCode::InvalidArgument, "all-transparent NSM1 must not bind a NAT2 archive", 0u));
@@ -813,9 +903,20 @@ Result<BoundSpriteAtlas> BindNsm1WithNat2(const Nsm1Map& map, const Nat2Archive*
         return Result<BoundSpriteAtlas>(std::move(bound));
     }
 
+    if (map.header.atlasGuid == 0u || map.header.nat2Sha256.IsAllZero()) {
+        return Result<BoundSpriteAtlas>::Failure(
+            MakeFormatError(ErrorCode::MissingDependency,
+                            "non-empty NSM1 requires non-zero atlasGuid and NAT2 hash", 0u));
+    }
     if (nat2 == nullptr || rawNat2Payload.IsEmpty()) {
         return Result<BoundSpriteAtlas>::Failure(
             MakeFormatError(ErrorCode::MissingDependency, "non-empty NSM1 requires NAT2 payload", 0u));
+    }
+    if ((nat2->flags & ~kNat2KnownFlagsMask) != 0u || nat2->pages.IsEmpty() || nat2->pages.Size() > kMaxAtlasPages ||
+        nat2->tiles.IsEmpty() || nat2->tiles.Size() > kMaxAtlasTiles ||
+        nat2->totalBytes != static_cast<uint64_t>(rawNat2Payload.Size())) {
+        return Result<BoundSpriteAtlas>::Failure(
+            MakeFormatError(ErrorCode::InvalidArgument, "NAT2 archive metadata invalid or mismatched", 0u));
     }
 
     const Sha256Digest actualHash = ComputeSha256(rawNat2Payload);
@@ -831,7 +932,14 @@ Result<BoundSpriteAtlas> BindNsm1WithNat2(const Nsm1Map& map, const Nat2Archive*
             MakeFormatError(ErrorCode::OutOfMemory, "BoundSpriteAtlas page allocation failed", 0u));
     }
     for (size_t i = 0u; i < nat2->pages.Size(); ++i) {
-        (void)bound.pages.TryPushBack(nat2->pages[i]);
+        const Nat2PageDesc& pg = nat2->pages[i];
+        if (pg.width < kMinAtlasDimension || pg.width > kMaxAtlasDimension || pg.height < kMinAtlasDimension ||
+            pg.height > kMaxAtlasDimension) {
+            return Result<BoundSpriteAtlas>::Failure(
+                MakeFormatError(ErrorCode::InvalidArgument, "NAT2 page dimensions out of [3..4096]",
+                                static_cast<uint32_t>(i)));
+        }
+        (void)bound.pages.TryPushBack(pg);
     }
 
     // Linear scan pairing of strictly-sorted NSM1 rows and NAT2 tiles (sprite.md §2.2).
@@ -881,7 +989,19 @@ Result<BoundSpriteAtlas> BindNsm1WithNat2(const Nsm1Map& map, const Nat2Archive*
                                 static_cast<uint32_t>(i)));
         }
 
+        if (tile.pageIndex >= nat2->pages.Size()) {
+            return Result<BoundSpriteAtlas>::Failure(
+                MakeFormatError(ErrorCode::InvalidArgument, "NAT2 tile page index out of bounds",
+                                static_cast<uint32_t>(i)));
+        }
         const Nat2PageDesc& pg = nat2->pages[tile.pageIndex];
+        const uint32_t tileEndX = static_cast<uint32_t>(tile.x) + static_cast<uint32_t>(tile.w);
+        const uint32_t tileEndY = static_cast<uint32_t>(tile.y) + static_cast<uint32_t>(tile.h);
+        if (tile.x < 1u || tile.y < 1u || tileEndX + 1u > pg.width || tileEndY + 1u > pg.height) {
+            return Result<BoundSpriteAtlas>::Failure(
+                MakeFormatError(ErrorCode::InvalidArgument, "NAT2 tile out of page safety bounds",
+                                static_cast<uint32_t>(i)));
+        }
         entry.hasPhysicalTile = true;
         entry.pageIndex = tile.pageIndex;
         entry.pageWidth = pg.width;
@@ -907,7 +1027,8 @@ Result<Array<uint8_t>> SerializeNat2(uint32_t flags, Span<const Nat2SerializePag
     if (!allocator.IsValid()) {
         return Result<Array<uint8_t>>::Failure(MakeFormatError(ErrorCode::InvalidArgument, "invalid allocator", 0u));
     }
-    if ((flags & ~kNat2KnownFlagsMask) != 0u || pages.IsEmpty() || pages.Size() > kMaxAtlasPages || tiles.IsEmpty() ||
+    if ((flags & ~kNat2KnownFlagsMask) != 0u || pages.IsEmpty() || pages.Data() == nullptr ||
+        pages.Size() > kMaxAtlasPages || tiles.IsEmpty() || tiles.Data() == nullptr ||
         tiles.Size() > kMaxAtlasTiles) {
         return Result<Array<uint8_t>>::Failure(
             MakeFormatError(ErrorCode::InvalidArgument, "invalid SerializeNat2 parameters", 0u));
@@ -918,7 +1039,7 @@ Result<Array<uint8_t>> SerializeNat2(uint32_t flags, Span<const Nat2SerializePag
     uint64_t totalBytes = pixelOffset;
     for (size_t i = 0u; i < pages.Size(); ++i) {
         const uint64_t pageBytes = static_cast<uint64_t>(pages[i].width) * static_cast<uint64_t>(pages[i].height) * 4u;
-        if (!pages[i].pixels.IsEmpty() && pages[i].pixels.Size() != pageBytes) {
+        if (!pages[i].pixels.IsEmpty() && (pages[i].pixels.Data() == nullptr || pages[i].pixels.Size() != pageBytes)) {
             return Result<Array<uint8_t>>::Failure(
                 MakeFormatError(ErrorCode::InvalidArgument, "SerializeNat2 page pixel byte length mismatch",
                                 static_cast<uint32_t>(i)));
@@ -983,17 +1104,26 @@ Result<Array<uint8_t>> SerializeNsm1(const Nsm1Header& header, Span<const Nsm1Se
     if (!allocator.IsValid()) {
         return Result<Array<uint8_t>>::Failure(MakeFormatError(ErrorCode::InvalidArgument, "invalid allocator", 0u));
     }
-    if (rows.IsEmpty() || rows.Size() > kMaxAtlasTiles) {
+    if (rows.IsEmpty() || rows.Data() == nullptr || rows.Size() > kMaxAtlasTiles) {
         return Result<Array<uint8_t>>::Failure(
             MakeFormatError(ErrorCode::InvalidArgument, "SerializeNsm1 row count out of range", 0u));
     }
 
     uint64_t contourTotalBytes = 0u;
     for (size_t i = 0u; i < rows.Size(); ++i) {
-        const uint64_t vb = static_cast<uint64_t>(rows[i].contourVertices.Size()) * 8u;
-        const uint64_t ib = static_cast<uint64_t>(rows[i].contourIndices.Size()) * 4u;
-        if (!CheckedAddU64(contourTotalBytes, vb, contourTotalBytes) ||
-            !CheckedAddU64(contourTotalBytes, ib, contourTotalBytes)) {
+        if ((!rows[i].contourVertices.IsEmpty() && rows[i].contourVertices.Data() == nullptr) ||
+            (!rows[i].contourIndices.IsEmpty() && rows[i].contourIndices.Data() == nullptr)) {
+            return Result<Array<uint8_t>>::Failure(
+                MakeFormatError(ErrorCode::InvalidArgument, "SerializeNsm1 null contour span",
+                                static_cast<uint32_t>(i)));
+        }
+        uint64_t vb = 0u;
+        uint64_t ib = 0u;
+        if (rows[i].contourVertices.Size() > UINT32_MAX || rows[i].contourIndices.Size() > UINT32_MAX ||
+            !CheckedMulU64(static_cast<uint64_t>(rows[i].contourVertices.Size()), 8u, vb) ||
+            !CheckedMulU64(static_cast<uint64_t>(rows[i].contourIndices.Size()), 4u, ib) ||
+            !CheckedAddU64(contourTotalBytes, vb, contourTotalBytes) ||
+            !CheckedAddU64(contourTotalBytes, ib, contourTotalBytes) || contourTotalBytes > UINT32_MAX) {
             return Result<Array<uint8_t>>::Failure(
                 MakeFormatError(ErrorCode::Overflow, "SerializeNsm1 contour size overflow", static_cast<uint32_t>(i)));
         }
