@@ -4,6 +4,7 @@
 #include "daScript/ast/ast_serializer.h"
 #include "daScript/misc/performance_time.h"
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,6 +15,33 @@ namespace {
 
 using namespace nova::restore_probe;
 using namespace nova::restore_probe::detail;
+
+constexpr uint32_t kMaxRestoredContextStackBytes = 16u * 1024u * 1024u;
+
+struct ScopedContext final {
+    das::Context* ptr = nullptr;
+
+    ScopedContext() noexcept = default;
+    explicit ScopedContext(das::Context* p) noexcept : ptr(p) {}
+    ScopedContext(const ScopedContext&) = delete;
+    ScopedContext& operator=(const ScopedContext&) = delete;
+
+    ~ScopedContext() noexcept {
+        if (ptr) {
+            try {
+                delete ptr;
+            } catch (...) {
+            }
+            ptr = nullptr;
+        }
+    }
+
+    das::Context* release() noexcept {
+        das::Context* out = ptr;
+        ptr = nullptr;
+        return out;
+    }
+};
 
 HostState g_state{};
 bool g_ready = false;
@@ -31,6 +59,26 @@ int32_t g_timingValidateUs = 0;
 int32_t g_timingDeserializeUs = 0;
 int32_t g_timingSimulateUs = 0;
 int32_t g_timingTotalUs = 0;
+
+[[nodiscard]] int32_t ClampTimingUs(int64_t us) noexcept {
+    if (us <= 0) {
+        return 0;
+    }
+    if (us > static_cast<int64_t>(INT32_MAX)) {
+        return INT32_MAX;
+    }
+    return static_cast<int32_t>(us);
+}
+
+void RestartContextSafe(das::Context* ctx) noexcept {
+    if (!ctx) {
+        return;
+    }
+    try {
+        ctx->restart();
+    } catch (...) {
+    }
+}
 
 int32_t EnsureModulesInitialized() noexcept {
     if (g_modulesInit) {
@@ -64,11 +112,18 @@ int32_t EnsureModulesInitialized() noexcept {
 void ReleaseLoadedProgram() noexcept {
     g_fnStep = nullptr;
     g_fnPanic = nullptr;
-    delete g_context;
+    das::Context* oldCtx = g_context;
     g_context = nullptr;
-    g_program.reset();
     g_programLoaded = false;
     g_ready = false;
+    try {
+        delete oldCtx;
+    } catch (...) {
+    }
+    try {
+        g_program.reset();
+    } catch (...) {
+    }
 }
 
 void ShutdownRuntime() noexcept {
@@ -79,22 +134,30 @@ void ShutdownRuntime() noexcept {
             g_modulesInit = false;
         }
     } catch (...) {
+        g_modulesInit = false;
     }
     g_state = HostState{};
     g_events = EventCollector{};
+    g_bindings = HostBindings{};
+    g_timingValidateUs = 0;
+    g_timingDeserializeUs = 0;
+    g_timingSimulateUs = 0;
+    g_timingTotalUs = 0;
 }
 
 } // namespace
 
 NOVA_RESTORE_EXPORT void* nova_alloc(uint32_t sizeBytes) noexcept {
-    if (sizeBytes == 0u || sizeBytes > kMaxEnvelopePayloadBytes + kEnvelopeHeaderSize) {
+    if (!IsValidAllocSize(sizeBytes)) {
         return nullptr;
     }
-    return malloc(sizeBytes);
+    return calloc(1u, static_cast<size_t>(sizeBytes));
 }
 
 NOVA_RESTORE_EXPORT void nova_free(void* ptr) noexcept {
-    free(ptr);
+    if (ptr) {
+        free(ptr);
+    }
 }
 
 NOVA_RESTORE_EXPORT int32_t nova_restore_load(const uint8_t* envelopeBytes,
@@ -104,6 +167,10 @@ NOVA_RESTORE_EXPORT int32_t nova_restore_load(const uint8_t* envelopeBytes,
 
     const int32_t modRc = EnsureModulesInitialized();
     if (modRc != kOk) {
+        g_timingValidateUs = 0;
+        g_timingDeserializeUs = 0;
+        g_timingSimulateUs = 0;
+        g_timingTotalUs = ClampTimingUs(get_time_usec(tStart));
         return modRc;
     }
 
@@ -122,10 +189,10 @@ NOVA_RESTORE_EXPORT int32_t nova_restore_load(const uint8_t* envelopeBytes,
         allowCrossTarget != 0,
         header);
     const uint64_t tValidated = ref_time_ticks();
-    g_timingValidateUs = static_cast<int32_t>(get_time_usec(tStart));
+    g_timingValidateUs = ClampTimingUs(get_time_usec(tStart));
+    g_timingDeserializeUs = 0;
+    g_timingSimulateUs = 0;
     if (envRc != kOk) {
-        g_timingDeserializeUs = 0;
-        g_timingSimulateUs = 0;
         g_timingTotalUs = g_timingValidateUs;
         return envRc;
     }
@@ -153,52 +220,57 @@ NOVA_RESTORE_EXPORT int32_t nova_restore_load(const uint8_t* envelopeBytes,
             }
         }
         const uint64_t tDeserialized = ref_time_ticks();
-        g_timingDeserializeUs = static_cast<int32_t>(get_time_usec(tValidated));
+        g_timingDeserializeUs = ClampTimingUs(get_time_usec(tValidated));
 
         if (!deserOk) {
             g_timingSimulateUs = 0;
-            g_timingTotalUs = static_cast<int32_t>(get_time_usec(tStart));
+            g_timingTotalUs = ClampTimingUs(get_time_usec(tStart));
             return kDeserializeFailed;
         }
 
-        auto* candidateCtx = new das::Context(candidateProgram->getContextStackSize());
+        const uint32_t stackSize = candidateProgram->getContextStackSize();
+        if (stackSize == 0u || stackSize > kMaxRestoredContextStackBytes) {
+            g_timingSimulateUs = 0;
+            g_timingTotalUs = ClampTimingUs(get_time_usec(tStart));
+            return kSimulateFailed;
+        }
+
+        ScopedContext candidateCtx(new das::Context(stackSize));
         SilentTextWriter errLog;
 #if defined(NOVA_RESTORE_FULL_SHELL)
         // Full-library restore shell (C30): uses the official Tutorial 14 entry point
         // das::simulateProgram(...) from src/ast/ast_parse.cpp.
-        const bool simOk = das::simulateProgram(candidateProgram, *candidateCtx, errLog);
+        const bool simOk = das::simulateProgram(candidateProgram, *candidateCtx.ptr, errLog);
 #else
         // Isolated reader shell (C40): calls Program::simulate directly, bypassing the
         // one-line das::simulateProgram wrapper in src/ast/ast_parse.cpp.
-        const bool simOk = candidateProgram->simulate(*candidateCtx, errLog);
+        const bool simOk = candidateProgram->simulate(*candidateCtx.ptr, errLog);
 #endif
-        g_timingSimulateUs = static_cast<int32_t>(get_time_usec(tDeserialized));
+        g_timingSimulateUs = ClampTimingUs(get_time_usec(tDeserialized));
         if (!simOk) {
-            delete candidateCtx;
-            g_timingTotalUs = static_cast<int32_t>(get_time_usec(tStart));
+            g_timingTotalUs = ClampTimingUs(get_time_usec(tStart));
             return kSimulateFailed;
         }
 
-        das::SimFunction* fnStep = candidateCtx->findFunction("step_host_a");
-        das::SimFunction* fnPanic = candidateCtx->findFunction("trigger_panic");
+        das::SimFunction* fnStep = candidateCtx.ptr->findFunction("step_host_a");
+        das::SimFunction* fnPanic = candidateCtx.ptr->findFunction("trigger_panic");
         if (!fnStep || !fnPanic) {
-            delete candidateCtx;
-            g_timingTotalUs = static_cast<int32_t>(get_time_usec(tStart));
+            g_timingTotalUs = ClampTimingUs(get_time_usec(tStart));
             return kMissingFunction;
         }
 
         // Atomic commit: replace previous program only after full validation + deserialize + simulate.
         ReleaseLoadedProgram();
         g_program = candidateProgram;
-        g_context = candidateCtx;
+        g_context = candidateCtx.release();
         g_fnStep = fnStep;
         g_fnPanic = fnPanic;
         g_programLoaded = true;
         g_ready = false;
-        g_timingTotalUs = static_cast<int32_t>(get_time_usec(tStart));
+        g_timingTotalUs = ClampTimingUs(get_time_usec(tStart));
         return kOk;
     } catch (...) {
-        g_timingTotalUs = static_cast<int32_t>(get_time_usec(tStart));
+        g_timingTotalUs = ClampTimingUs(get_time_usec(tStart));
         return kDeserializeFailed;
     }
 }
@@ -222,6 +294,12 @@ NOVA_RESTORE_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
     if (!g_ready || !g_programLoaded || !g_context || !g_fnStep) {
         return kNotReady;
     }
+    if (g_state.tick < 0) {
+        return kNotReady;
+    }
+    if (g_state.tick == INT32_MAX) {
+        return kLimit;
+    }
     if (tick != g_state.tick + 1) {
         return kBadTick;
     }
@@ -241,7 +319,7 @@ NOVA_RESTORE_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
         args[2] = das::cast<int32_t>::from(clicks);
         const vec4f result = g_context->evalWithCatch(g_fnStep, args);
         if (g_context->getException() != nullptr) {
-            g_context->restart();
+            RestartContextSafe(g_context);
             g_state = rollbackState;
             g_events = rollbackEvents;
             g_state.lastError = kScriptPanic;
@@ -249,7 +327,7 @@ NOVA_RESTORE_EXPORT int32_t nova_step(int32_t tick, int32_t clicks) noexcept {
         }
         return das::cast<int32_t>::to(result);
     } catch (...) {
-        g_context->restart();
+        RestartContextSafe(g_context);
         g_state = rollbackState;
         g_events = rollbackEvents;
         g_state.lastError = kScriptPanic;
@@ -262,17 +340,17 @@ NOVA_RESTORE_EXPORT int32_t nova_read(int32_t field) noexcept {
         return kNotReady;
     }
     switch (field) {
-        case 0:
+        case kFieldTick:
             return g_state.tick;
-        case 1:
+        case kFieldScore:
             return g_state.score;
-        case 2:
+        case kFieldX:
             return g_state.x;
-        case 3:
+        case kFieldY:
             return g_state.y;
-        case 4:
+        case kFieldActionSeq:
             return g_state.actionSeq;
-        case 5:
+        case kFieldEvents:
             return g_state.events;
         default:
             return kUnknownField;
@@ -281,19 +359,21 @@ NOVA_RESTORE_EXPORT int32_t nova_read(int32_t field) noexcept {
 
 NOVA_RESTORE_EXPORT int32_t nova_layout_info(int32_t query) noexcept {
     const HostStateLayout layout = ExpectedHostStateLayout();
-    if (query == -1) {
+    if (query == kLayoutQueryStructSize) {
         return static_cast<int32_t>(layout.structSize);
     }
-    if (query == -2) {
+    if (query == kLayoutQueryStructAlign) {
         return static_cast<int32_t>(layout.structAlign);
     }
-    if (query == -3) {
+    if (query == kLayoutQueryPointerSize) {
         return static_cast<int32_t>(layout.pointerSize);
     }
-    if (query == -4) {
+    if (query == kLayoutQueryFieldCount) {
         return static_cast<int32_t>(layout.fieldCount);
     }
-    if (query >= 0 && static_cast<uint32_t>(query) < layout.fieldCount) {
+    if (query >= 0 &&
+        static_cast<uint32_t>(query) < layout.fieldCount &&
+        static_cast<uint32_t>(query) < nova::script_probe::kHostStateFieldCount) {
         return static_cast<int32_t>(layout.fields[query].offset);
     }
     return kUnknownField;
@@ -321,13 +401,13 @@ NOVA_RESTORE_EXPORT int32_t nova_source_read_count() noexcept {
 
 NOVA_RESTORE_EXPORT int32_t nova_restore_timing_us(int32_t stage) noexcept {
     switch (stage) {
-        case 0:
+        case kTimingStageValidate:
             return g_timingValidateUs;
-        case 1:
+        case kTimingStageDeserialize:
             return g_timingDeserializeUs;
-        case 2:
+        case kTimingStageSimulate:
             return g_timingSimulateUs;
-        case 3:
+        case kTimingStageTotal:
             return g_timingTotalUs;
         default:
             return kUnknownField;
@@ -377,7 +457,7 @@ NOVA_RESTORE_EXPORT int32_t nova_inject_panic() noexcept {
         args[0] = das::cast<HostState*>::from(&g_state);
         (void)g_context->evalWithCatch(g_fnPanic, args);
         if (g_context->getException() != nullptr) {
-            g_context->restart();
+            RestartContextSafe(g_context);
             g_state = rollbackState;
             g_events = rollbackEvents;
             g_state.lastError = kScriptPanic;
@@ -385,7 +465,7 @@ NOVA_RESTORE_EXPORT int32_t nova_inject_panic() noexcept {
         }
         return kOk;
     } catch (...) {
-        g_context->restart();
+        RestartContextSafe(g_context);
         g_state = rollbackState;
         g_events = rollbackEvents;
         g_state.lastError = kScriptPanic;

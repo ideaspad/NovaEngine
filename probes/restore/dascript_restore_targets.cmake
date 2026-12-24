@@ -7,8 +7,23 @@
 #   2. nova_das_isolated_reader  : Stripped reader library omitting parser/lexer/compiler frontend
 #                                  and unused builtin modules (for C40 isolated reader shell)
 
-if(NOT DEFINED DASCRIPT_DIR OR NOT EXISTS "${DASCRIPT_DIR}/CMakeLists.txt")
+if(NOT EMSCRIPTEN AND NOT MINGW)
+    message(FATAL_ERROR "dascript_restore_targets.cmake requires Emscripten or MinGW toolchain")
+endif()
+
+get_filename_component(_nova_restore_src_real "${CMAKE_CURRENT_SOURCE_DIR}" REALPATH)
+get_filename_component(_nova_restore_bin_real "${CMAKE_CURRENT_BINARY_DIR}" REALPATH)
+cmake_path(IS_PREFIX _nova_restore_src_real "${_nova_restore_bin_real}" NORMALIZE _nova_restore_in_source)
+cmake_path(IS_PREFIX _nova_restore_bin_real "${_nova_restore_src_real}" NORMALIZE _nova_restore_is_ancestor)
+if(_nova_restore_in_source OR _nova_restore_is_ancestor)
+    message(FATAL_ERROR "Out-of-source build directory required; CMAKE_CURRENT_BINARY_DIR cannot be inside or an ancestor of ${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+if(NOT DEFINED DASCRIPT_DIR OR "${DASCRIPT_DIR}" STREQUAL "" OR NOT IS_DIRECTORY "${DASCRIPT_DIR}" OR NOT EXISTS "${DASCRIPT_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Set -DDASCRIPT_DIR=/path/to/dascript-886801f9")
+endif()
+if(NOT EXISTS "${DASCRIPT_DIR}/include/daScript/daScript.h" OR NOT EXISTS "${DASCRIPT_DIR}/daslib/builtin.das")
+    message(FATAL_ERROR "DASCRIPT_DIR is missing required upstream files (include/daScript/daScript.h or daslib/builtin.das): ${DASCRIPT_DIR}")
 endif()
 
 set(NOVA_DAS_GEN_INC "${CMAKE_CURRENT_BINARY_DIR}/das_gen/include")
@@ -25,17 +40,26 @@ set(NOVA_EMBEDDED_BUILTIN_H "${NOVA_DAS_GEN_INC}/nova_embedded_builtin_das.h")
 if(NOT EXISTS "${NOVA_EMBEDDED_BUILTIN_H}")
     file(READ "${DASCRIPT_DIR}/daslib/builtin.das" _builtin_hex HEX)
     string(LENGTH "${_builtin_hex}" _builtin_hex_len)
+    math(EXPR _builtin_hex_rem "${_builtin_hex_len} % 2")
+    if(_builtin_hex_len EQUAL 0 OR NOT _builtin_hex_rem EQUAL 0)
+        message(FATAL_ERROR "Invalid or empty daslib/builtin.das at ${DASCRIPT_DIR}/daslib/builtin.das")
+    endif()
     math(EXPR _builtin_byte_len "${_builtin_hex_len} / 2")
     string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _builtin_csv "${_builtin_hex}")
-    file(WRITE "${NOVA_EMBEDDED_BUILTIN_H}"
+    set(_builtin_tmp "${NOVA_EMBEDDED_BUILTIN_H}.tmp")
+    file(WRITE "${_builtin_tmp}"
         "#pragma once\n"
         "#include <stdint.h>\n"
         "static const unsigned char kNovaBuiltinDasBytes[] = {${_builtin_csv}0x00};\n"
         "static const uint32_t kNovaBuiltinDasLen = ${_builtin_byte_len}u;\n"
     )
+    file(RENAME "${_builtin_tmp}" "${NOVA_EMBEDDED_BUILTIN_H}")
 endif()
 
 set(NOVA_MINGW_COMPAT_H "${CMAKE_CURRENT_SOURCE_DIR}/../script/mingw_aligned_alloc.hpp")
+if(MINGW AND NOT EXISTS "${NOVA_MINGW_COMPAT_H}")
+    message(FATAL_ERROR "Missing required MinGW compatibility header: ${NOVA_MINGW_COMPAT_H}")
+endif()
 
 set(NOVA_DAS_VENDOR_CXX_FLAGS
     -fno-strict-aliasing
@@ -97,7 +121,7 @@ set(NOVA_URIPARSER_SRCS
 )
 add_library(nova_das_uriparser STATIC ${NOVA_URIPARSER_SRCS})
 target_compile_definitions(nova_das_uriparser PUBLIC URIPARSER_BUILD_CHAR URI_STATIC_BUILD)
-target_include_directories(nova_das_uriparser PUBLIC ${DASCRIPT_DIR}/3rdparty/uriparser/include)
+target_include_directories(nova_das_uriparser PUBLIC "${DASCRIPT_DIR}/3rdparty/uriparser/include")
 target_compile_options(nova_das_uriparser PRIVATE -O2 -w)
 
 # ---------------------------------------------------------------------------
@@ -300,15 +324,21 @@ set_source_files_properties(
 )
 
 function(nova_configure_das_lib target_name fusion_level opt_flag)
+    if(NOT fusion_level MATCHES "^[012]$")
+        message(FATAL_ERROR "Invalid fusion_level '${fusion_level}' for target ${target_name}; expected 0, 1, or 2")
+    endif()
+    if(NOT opt_flag MATCHES "^-O[0123sz]$")
+        message(FATAL_ERROR "Invalid opt_flag '${opt_flag}' for target ${target_name}")
+    endif()
     target_compile_features(${target_name} PUBLIC cxx_std_17)
     target_include_directories(${target_name} PUBLIC
-        ${DASCRIPT_DIR}/include
-        ${DASCRIPT_DIR}/3rdparty/fmt/include
-        ${NOVA_DAS_GEN_INC}
+        "${DASCRIPT_DIR}/include"
+        "${DASCRIPT_DIR}/3rdparty/fmt/include"
+        "${NOVA_DAS_GEN_INC}"
     )
     target_include_directories(${target_name} PRIVATE
-        ${DASCRIPT_DIR}/3rdparty/uriparser/include
-        ${DASCRIPT_DIR}/3rdparty/fast_float/include
+        "${DASCRIPT_DIR}/3rdparty/uriparser/include"
+        "${DASCRIPT_DIR}/3rdparty/fast_float/include"
     )
     target_compile_definitions(${target_name} PUBLIC
         DAS_ENABLE_EXCEPTIONS=1

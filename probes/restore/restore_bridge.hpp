@@ -1,9 +1,14 @@
 #pragma once
 
+#if !defined(__cplusplus)
+#error "restore_bridge.hpp requires C++ compilation"
+#endif
+
 #include "restore_envelope.hpp"
 
 #include <stdint.h>
 
+#ifndef NOVA_RESTORE_EXPORT
 #if defined(__EMSCRIPTEN__)
 #define NOVA_RESTORE_EXPORT extern "C" __attribute__((used, visibility("default")))
 #elif defined(_WIN32)
@@ -11,17 +16,47 @@
 #else
 #define NOVA_RESTORE_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
+#endif
+
+namespace nova::restore_probe {
+
+constexpr uint32_t kRestoreBridgeAbiVersion = 1u;
+
+constexpr int32_t kFieldTick = 0;
+constexpr int32_t kFieldScore = 1;
+constexpr int32_t kFieldX = 2;
+constexpr int32_t kFieldY = 3;
+constexpr int32_t kFieldActionSeq = 4;
+constexpr int32_t kFieldEvents = 5;
+constexpr int32_t kReadableFieldCount = 6;
+
+constexpr int32_t kLayoutQueryStructSize = -1;
+constexpr int32_t kLayoutQueryStructAlign = -2;
+constexpr int32_t kLayoutQueryPointerSize = -3;
+constexpr int32_t kLayoutQueryFieldCount = -4;
+
+constexpr int32_t kTimingStageValidate = 0;
+constexpr int32_t kTimingStageDeserialize = 1;
+constexpr int32_t kTimingStageSimulate = 2;
+constexpr int32_t kTimingStageTotal = 3;
+
+} // namespace nova::restore_probe
 
 // Public C ABI shared by both the full-library restore shell (C30) and the
 // isolated reader shell (C40). Zero daScript or STL types cross this boundary.
+// Single-instance, single-threaded probe contract: all calls are noexcept and
+// return explicit error codes on failure.
 
 // Memory helpers for passing binary envelopes across the WASM/JS boundary.
+// nova_alloc returns nullptr for sizeBytes == 0 or sizeBytes > kMaxEnvelopeTotalBytes.
+// Returned buffer is zero-initialized and owned by the caller until nova_free.
 NOVA_RESTORE_EXPORT void* nova_alloc(uint32_t sizeBytes) noexcept;
 NOVA_RESTORE_EXPORT void nova_free(void* ptr) noexcept;
 
 // REST-01 / REST-02 / REST-03 program restore entry.
 // Validates envelope header, digests, and checksum, deserializes via AstSerializer
 // WITHOUT reading any .das source file, simulates, and binds step_host_a / trigger_panic.
+// Borrows envelopeBytes[0..totalLength) for the duration of the call only.
 // On failure, any previously loaded active program and state remain untouched.
 NOVA_RESTORE_EXPORT int32_t nova_restore_load(const uint8_t* envelopeBytes,
                                               uint32_t totalLength,

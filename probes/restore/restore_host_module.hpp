@@ -2,13 +2,21 @@
 
 // Private bridge header for TASK-001-08 restore writer and readers (C30 / C40).
 // NEVER included by public headers. Contains daScript host module binding only.
+// ADR-0012: third-party daScript headers are permitted inside this private bridge,
+// while project code here uses zero STL containers/strings/algorithms.
 
 #include "restore_envelope.hpp"
 
 #include "daScript/ast/ast_handle.h"
 #include "daScript/daScript.h"
 
+#include <limits.h>
 #include <stdint.h>
+
+static_assert(sizeof(nova::restore_probe::HostState) == 48u);
+static_assert(alignof(nova::restore_probe::HostState) == 8u);
+static_assert(nova::restore_probe::ValidateHostStateLayout(nova::restore_probe::ExpectedHostStateLayout()) ==
+              nova::restore_probe::kOk);
 
 MAKE_TYPE_FACTORY(HostState, nova::restore_probe::HostState);
 
@@ -56,7 +64,9 @@ inline void DefaultScoreEventSink(uint64_t worldKey,
     if (!collector) {
         return;
     }
-    ++collector->count;
+    if (collector->count < INT32_MAX) {
+        ++collector->count;
+    }
     collector->lastTick = tick;
     collector->lastScore = score;
     collector->lastX = x;
@@ -64,7 +74,7 @@ inline void DefaultScoreEventSink(uint64_t worldKey,
     collector->lastEntityHandle = entityHandle;
 }
 
-inline int32_t ValidateBindings(const HostBindings& bindings) noexcept {
+[[nodiscard]] inline int32_t ValidateBindings(const HostBindings& bindings) noexcept {
     if (!bindings.onScoreEvent) {
         return kMissingBinding;
     }
@@ -93,6 +103,18 @@ inline int32_t NovaHostSchemaSalt() {
 }
 
 inline bool g_alterModuleSemanticHash = false;
+
+struct ScopedAlterModuleHash final {
+    bool prev = false;
+    explicit ScopedAlterModuleHash(bool enable) noexcept : prev(g_alterModuleSemanticHash) {
+        g_alterModuleSemanticHash = enable;
+    }
+    ScopedAlterModuleHash(const ScopedAlterModuleHash&) = delete;
+    ScopedAlterModuleHash& operator=(const ScopedAlterModuleHash&) = delete;
+    ~ScopedAlterModuleHash() noexcept {
+        g_alterModuleSemanticHash = prev;
+    }
+};
 
 class Module_NovaHost final : public das::Module {
 public:
