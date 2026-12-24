@@ -89,6 +89,9 @@ void Sha256Block(Sha256State& state, const uint8_t* block) noexcept {
 }
 
 void Sha256Update(Sha256State& state, const uint8_t* data, size_t length) noexcept {
+    if (data == nullptr || length == 0) {
+        return;
+    }
     state.totalBytes += length;
     size_t offset = 0;
     if (state.blockLength != 0) {
@@ -148,6 +151,26 @@ bool IsAlphaNum(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
+char FoldAsciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+bool SamePathFolded(StringView a, StringView b) noexcept {
+    if (a.Size() != b.Size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.Size(); ++i) {
+        if (FoldAsciiLower(a[i]) != FoldAsciiLower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t SaturatePosition(size_t pos) noexcept {
+    return pos > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(pos);
+}
+
 class PackageJsonParser {
 public:
     PackageJsonParser(AllocatorContext allocator, StringView text, BundlePackage& out)
@@ -174,32 +197,41 @@ public:
             }
             SkipWhitespace();
             if (key.View() == StringView("packageFormat")) {
-                if (!ParseUint(m_out.packageFormat)) return Fail("packageFormat must be an integer");
+                if (seenFormat) return FailCode(ErrorCode::DuplicateKey, "duplicate packageFormat field");
+                if (!ParseUint(m_out.packageFormat, ErrorCode::Overflow)) return Fail("packageFormat must be an integer");
                 seenFormat = true;
             } else if (key.View() == StringView("version")) {
-                if (!ParseUint(m_out.version)) return Fail("version must be an integer");
+                if (seenVersion) return FailCode(ErrorCode::DuplicateKey, "duplicate version field");
+                if (!ParseUint(m_out.version, ErrorCode::Overflow)) return Fail("version must be an integer");
                 seenVersion = true;
             } else if (key.View() == StringView("bundleId")) {
+                if (seenBundleId) return FailCode(ErrorCode::DuplicateKey, "duplicate bundleId field");
                 if (!ParseString(m_out.bundleId)) return Fail("bundleId must be a string");
                 seenBundleId = true;
             } else if (key.View() == StringView("gameId")) {
+                if (seenGameId) return FailCode(ErrorCode::DuplicateKey, "duplicate gameId field");
                 if (!ParseString(m_out.gameId)) return Fail("gameId must be a string");
                 seenGameId = true;
             } else if (key.View() == StringView("ruleset")) {
+                if (seenRuleset) return FailCode(ErrorCode::DuplicateKey, "duplicate ruleset field");
                 if (!ParseString(m_out.ruleset)) return Fail("ruleset must be a string");
                 seenRuleset = true;
             } else if (key.View() == StringView("entry")) {
+                if (seenEntry) return FailCode(ErrorCode::DuplicateKey, "duplicate entry field");
                 if (!ParseString(m_out.entry)) return Fail("entry must be a string");
                 seenEntry = true;
             } else if (key.View() == StringView("rules")) {
+                if (seenRules) return FailCode(ErrorCode::DuplicateKey, "duplicate rules field");
                 if (!ParseString(m_out.rules)) return Fail("rules must be a string");
                 seenRules = true;
             } else if (key.View() == StringView("dynamicDependencies")) {
+                if (seenDeps) return FailCode(ErrorCode::DuplicateKey, "duplicate dynamicDependencies field");
                 if (!ParseStringList(m_out.dynamicDependencies, m_out.dynamicDependencyCount,
                                      BundlePackage::kMaxDynamicDependencies))
                     return Fail("invalid dynamicDependencies");
                 seenDeps = true;
             } else if (key.View() == StringView("files")) {
+                if (seenFiles) return FailCode(ErrorCode::DuplicateKey, "duplicate files field");
                 if (!ParseFiles()) return Fail("invalid files array");
                 seenFiles = true;
             } else {
@@ -231,7 +263,16 @@ public:
 
 private:
     Error Fail(const char* message) const noexcept {
-        return PkgError(ErrorCode::InvalidEncoding, message, static_cast<uint32_t>(m_pos));
+        return PkgError(m_errorCode, m_errorDetail != nullptr ? m_errorDetail : message, SaturatePosition(m_pos));
+    }
+    Error FailCode(ErrorCode code, const char* message) const noexcept {
+        return PkgError(code, message, SaturatePosition(m_pos));
+    }
+    void NoteError(ErrorCode code, const char* detail) noexcept {
+        if (m_errorCode == ErrorCode::InvalidEncoding) {
+            m_errorCode = code;
+            m_errorDetail = detail;
+        }
     }
     char Peek() const noexcept { return m_pos < m_text.Size() ? m_text[m_pos] : '\0'; }
     void SkipWhitespace() noexcept {
@@ -246,15 +287,23 @@ private:
         ++m_pos;
         return true;
     }
-    bool ParseUint(uint32_t& out) noexcept {
+    bool ParseUint(uint32_t& out, ErrorCode overflowCode) noexcept {
         if (Peek() < '0' || Peek() > '9') return false;
-        uint64_t value = 0;
-        while (Peek() >= '0' && Peek() <= '9') {
-            value = value * 10u + static_cast<uint64_t>(Peek() - '0');
-            if (value > 0xFFFFFFFFu) return false;
+        const size_t start = m_pos;
+        uint32_t value = 0;
+        while (m_pos < m_text.Size() && m_text[m_pos] >= '0' && m_text[m_pos] <= '9') {
+            const uint32_t digit = static_cast<uint32_t>(m_text[m_pos] - '0');
+            if (value > (0xFFFFFFFFu - digit) / 10u) {
+                NoteError(overflowCode, "integer field overflow");
+                return false;
+            }
+            value = value * 10u + digit;
             ++m_pos;
         }
-        out = static_cast<uint32_t>(value);
+        if (m_pos - start > 1 && m_text[start] == '0') {
+            return false;
+        }
+        out = value;
         return true;
     }
     bool ParseString(String& out) noexcept {
@@ -279,10 +328,14 @@ private:
                     case 't': decoded = '\t'; break;
                     default: return false;
                 }
-                if (!out.TryAppend(StringView(&decoded, 1))) return false;
+                if (!out.TryAppend(StringView(&decoded, 1))) {
+                    NoteError(ErrorCode::OutOfMemory, "package JSON string allocation");
+                    return false;
+                }
             } else if (static_cast<unsigned char>(c) < 0x20) {
                 return false;
             } else if (!out.TryAppend(StringView(&c, 1))) {
+                NoteError(ErrorCode::OutOfMemory, "package JSON string allocation");
                 return false;
             }
         }
@@ -297,10 +350,13 @@ private:
             return true;
         }
         while (true) {
-            if (count >= capacity) return false;
-            String& item = list[count];
-            item = String(m_allocator);
+            if (count >= capacity) {
+                NoteError(ErrorCode::OutOfCapacity, "dynamicDependencies exceeds capacity");
+                return false;
+            }
+            String item(m_allocator);
             if (!ParseString(item)) return false;
+            list[count] = std::move(item);
             ++count;
             SkipWhitespace();
             if (Peek() == ',') {
@@ -325,14 +381,16 @@ private:
             return true;
         }
         while (true) {
-            if (m_out.fileCount >= BundlePackage::kMaxFiles) return false;
+            if (m_out.fileCount >= BundlePackage::kMaxFiles) {
+                NoteError(ErrorCode::OutOfCapacity, "files array exceeds capacity");
+                return false;
+            }
             SkipWhitespace();
             if (!Expect('{')) return false;
             bool hasPath = false;
             bool hasSha = false;
             bool hasSize = false;
-            PackageFileDecl& decl = m_out.files[m_out.fileCount];
-            decl.path = String(m_allocator);
+            PackageFileDecl decl(m_allocator);
             String sha(m_allocator);
             SkipWhitespace();
             if (Peek() == '}') return false;
@@ -344,13 +402,25 @@ private:
                 if (!Expect(':')) return false;
                 SkipWhitespace();
                 if (field.View() == StringView("path")) {
+                    if (hasPath) {
+                        NoteError(ErrorCode::DuplicateKey, "duplicate file path field");
+                        return false;
+                    }
                     if (!ParseString(decl.path)) return false;
                     hasPath = true;
                 } else if (field.View() == StringView("sha256")) {
+                    if (hasSha) {
+                        NoteError(ErrorCode::DuplicateKey, "duplicate file sha256 field");
+                        return false;
+                    }
                     if (!ParseString(sha)) return false;
                     hasSha = true;
                 } else if (field.View() == StringView("size")) {
-                    if (!ParseUint(decl.size)) return false;
+                    if (hasSize) {
+                        NoteError(ErrorCode::DuplicateKey, "duplicate file size field");
+                        return false;
+                    }
+                    if (!ParseUint(decl.size, ErrorCode::SizeOverflow)) return false;
                     hasSize = true;
                 } else {
                     return false;
@@ -372,6 +442,7 @@ private:
             memcpy(decl.sha256, sha.Data(), 64);
             decl.sha256[64] = '\0';
             decl.used = true;
+            m_out.files[m_out.fileCount] = std::move(decl);
             ++m_out.fileCount;
             SkipWhitespace();
             if (Peek() == ',') {
@@ -392,6 +463,8 @@ private:
     StringView m_text;
     size_t m_pos = 0;
     BundlePackage& m_out;
+    ErrorCode m_errorCode = ErrorCode::InvalidEncoding;
+    const char* m_errorDetail = nullptr;
     bool seenFormat = false;
     bool seenVersion = false;
     bool seenBundleId = false;
@@ -417,6 +490,9 @@ Sha256Digest Sha256(Span<const uint8_t> data) noexcept {
 }
 
 String Sha256Hex(AllocatorContext allocator, Span<const uint8_t> data) noexcept {
+    if (!allocator.IsValid()) {
+        return String();
+    }
     const Sha256Digest digest = Sha256(data);
     static const char* alphabet = "0123456789abcdef";
     char hex[65]{};
@@ -442,35 +518,51 @@ bool Sha256HexMatches(Span<const uint8_t> data, StringView expectedHex) noexcept
         hex[i * 2] = alphabet[digest.bytes[i] >> 4];
         hex[i * 2 + 1] = alphabet[digest.bytes[i] & 0x0F];
     }
-    return memcmp(hex, expectedHex.Data(), 64) == 0;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 64; ++i) {
+        diff |= static_cast<uint8_t>(hex[i] ^ expectedHex[i]);
+    }
+    return diff == 0;
 }
 
 Result<void> VirtualFs::RegisterFile(StringView bundle, StringView virtualPath, Span<const uint8_t> bytes) noexcept {
     if (!m_allocator.IsValid()) {
         return PkgError(ErrorCode::InvalidState, "allocator unavailable");
     }
-    if (bundle.IsEmpty() || bundle.Size() > 64 || virtualPath.IsEmpty() || virtualPath.Size() > 160 ||
+    if (bundle.Data() == nullptr || virtualPath.Data() == nullptr ||
+        (bytes.Size() != 0 && bytes.Data() == nullptr) ||
+        bundle.IsEmpty() || bundle.Size() > 64 || virtualPath.IsEmpty() || virtualPath.Size() > 160 ||
         bundle.ContainsEmbeddedNul() || virtualPath.ContainsEmbeddedNul()) {
         return PkgError(ErrorCode::InvalidArgument, "invalid runtime file registration");
     }
-    if (Find(bundle, virtualPath) != nullptr) {
-        return PkgError(ErrorCode::AlreadyExists, "duplicate runtime file");
+    if (bytes.Size() > 0xFFFFFFFFu) {
+        return PkgError(ErrorCode::SizeOverflow, "runtime file exceeds u32 size");
+    }
+    for (uint32_t i = 0; i < m_count; ++i) {
+        const Entry& existing = m_entries[i];
+        if (existing.used && existing.bundle.View() == bundle && SamePathFolded(existing.path.View(), virtualPath)) {
+            return PkgError(ErrorCode::AlreadyExists, "duplicate runtime file");
+        }
     }
     if (m_count >= kMaxFiles) {
         return PkgError(ErrorCode::OutOfCapacity, "runtime file map capacity");
     }
-    Entry& entry = m_entries[m_count];
-    entry.bundle = String(m_allocator);
-    entry.path = String(m_allocator);
-    entry.bytes = Array<uint8_t>(m_allocator);
-    if (!entry.bundle.TryAssign(bundle) || !entry.path.TryAssign(virtualPath) || !entry.bytes.Reserve(bytes.Size())) {
+    // Transactional staging: keep m_entries[m_count] clean on OOM rollback.
+    String bundleCopy(m_allocator);
+    String pathCopy(m_allocator);
+    Array<uint8_t> bytesCopy(m_allocator);
+    if (!bundleCopy.TryAssign(bundle) || !pathCopy.TryAssign(virtualPath) || !bytesCopy.Reserve(bytes.Size())) {
         return PkgError(ErrorCode::OutOfMemory, "runtime file storage");
     }
     for (size_t i = 0; i < bytes.Size(); ++i) {
-        if (!entry.bytes.TryPushBack(bytes[i])) {
+        if (!bytesCopy.TryPushBack(bytes[i])) {
             return PkgError(ErrorCode::OutOfMemory, "runtime file data");
         }
     }
+    Entry& entry = m_entries[m_count];
+    entry.bundle = std::move(bundleCopy);
+    entry.path = std::move(pathCopy);
+    entry.bytes = std::move(bytesCopy);
     entry.used = true;
     ++m_count;
     return Result<void>::Success();
@@ -496,7 +588,7 @@ bool VirtualFs::HasBundle(StringView bundle) const noexcept {
 }
 
 void VirtualFs::Clear() noexcept {
-    for (uint32_t i = 0; i < m_count; ++i) {
+    for (uint32_t i = 0; i < kMaxFiles; ++i) {
         m_entries[i].bundle = String();
         m_entries[i].path = String();
         m_entries[i].bytes = Array<uint8_t>();
@@ -528,21 +620,27 @@ bool BundlePackage::IsDynamicDependency(StringView path) const noexcept {
 }
 
 bool IsSafeIdentifier(StringView text) noexcept {
-    if (text.IsEmpty() || text.Size() > 64 || text.ContainsEmbeddedNul()) {
+    if (text.Data() == nullptr || text.IsEmpty() || text.Size() > 64 || text.ContainsEmbeddedNul()) {
+        return false;
+    }
+    if (text[0] == '.' || text[text.Size() - 1] == '.') {
         return false;
     }
     for (size_t i = 0; i < text.Size(); ++i) {
         const char c = text[i];
+        if (c == '.' && i > 0 && text[i - 1] == '.') {
+            return false;
+        }
         if (IsAlphaNum(c) || c == '.' || c == '_' || c == '-') {
             continue;
         }
         return false;
     }
-    return !(text == StringView(".") || text == StringView(".."));
+    return true;
 }
 
 bool IsSafeVirtualPath(StringView path) noexcept {
-    if (path.Size() <= 6 || path.Size() > 128 || path.ContainsEmbeddedNul() ||
+    if (path.Data() == nullptr || path.Size() <= 6 || path.Size() > 128 || path.ContainsEmbeddedNul() ||
         path.Substr(0, 6) != StringView("res://")) {
         return false;
     }
@@ -557,12 +655,14 @@ bool IsSafeVirtualPath(StringView path) noexcept {
             if (length == 0 || length > 64) {
                 return false;
             }
-            if ((length == 1 && rest[segmentStart] == '.') ||
-                (length == 2 && rest[segmentStart] == '.' && rest[segmentStart + 1] == '.')) {
+            if (rest[segmentStart] == '.' || rest[i - 1] == '.') {
                 return false;
             }
             for (size_t j = segmentStart; j < i; ++j) {
                 const char c = rest[j];
+                if (c == '.' && j > segmentStart && rest[j - 1] == '.') {
+                    return false;
+                }
                 if (!(IsAlphaNum(c) || c == '.' || c == '_' || c == '-')) {
                     return false;
                 }
@@ -576,6 +676,12 @@ bool IsSafeVirtualPath(StringView path) noexcept {
 Result<BundlePackage> ParseBundlePackage(AllocatorContext allocator, StringView json) noexcept {
     if (!allocator.IsValid()) {
         return PkgError(ErrorCode::InvalidState, "allocator unavailable");
+    }
+    if (json.Size() != 0 && json.Data() == nullptr) {
+        return PkgError(ErrorCode::InvalidArgument, "null package JSON buffer");
+    }
+    if (json.ContainsEmbeddedNul()) {
+        return PkgError(ErrorCode::InvalidEncoding, "embedded NUL in package JSON");
     }
     if (!ValidateUtf8(json.Data(), json.Size()).IsValid()) {
         return PkgError(ErrorCode::InvalidEncoding, "invalid UTF-8 in package JSON");
@@ -596,16 +702,25 @@ Result<BundlePackage> ParseBundlePackage(AllocatorContext allocator, StringView 
 }
 
 Result<Span<const uint8_t>> ReadBundleFile(const VirtualFs& fs, StringView bundle, StringView virtualPath) noexcept {
+    if ((bundle.Size() != 0 && bundle.Data() == nullptr) ||
+        (virtualPath.Size() != 0 && virtualPath.Data() == nullptr)) {
+        return PkgError(ErrorCode::InvalidArgument, "null bundle file lookup key");
+    }
     const Array<uint8_t>* bytes = fs.Find(bundle, virtualPath);
     if (bytes == nullptr) {
         return PkgError(ErrorCode::NotFound, "runtime bundle file missing");
     }
-    return Result<Span<const uint8_t>>::Success(
-        Span<const uint8_t>(bytes->Data() != nullptr ? bytes->Data() : nullptr, bytes->Size()));
+    if (bytes->Size() != 0 && bytes->Data() == nullptr) {
+        return PkgError(ErrorCode::InvalidState, "corrupt runtime file buffer");
+    }
+    return Result<Span<const uint8_t>>::Success(Span<const uint8_t>(bytes->Data(), bytes->Size()));
 }
 
 Result<BundlePackage> ValidateBundlePackage(AllocatorContext allocator, const VirtualFs& fs,
                                             StringView bundle) noexcept {
+    if (bundle.Size() != 0 && bundle.Data() == nullptr) {
+        return PkgError(ErrorCode::InvalidArgument, "null bundle name");
+    }
     auto packageBytes = ReadBundleFile(fs, bundle, StringView("package.json"));
     if (!packageBytes) {
         return packageBytes.GetError();
@@ -626,8 +741,17 @@ Result<BundlePackage> ValidateBundlePackage(AllocatorContext allocator, const Vi
     if (!IsSafeVirtualPath(package.entry.View()) || !IsSafeVirtualPath(package.rules.View())) {
         return PkgError(ErrorCode::InvalidArgument, "invalid or traversing bundle entry path");
     }
-    if (package.dynamicDependencyCount == 0) {
-        return PkgError(ErrorCode::MissingDependency, "bundle declares no dynamic dependencies");
+    if (SamePathFolded(package.entry.View(), package.rules.View()) ||
+        SamePathFolded(package.entry.View(), StringView("res://manifest.json")) ||
+        SamePathFolded(package.rules.View(), StringView("res://manifest.json"))) {
+        return PkgError(ErrorCode::InvalidArgument, "colliding bundle entry/rules/manifest paths");
+    }
+    if (package.dynamicDependencyCount == 0 ||
+        package.dynamicDependencyCount > BundlePackage::kMaxDynamicDependencies) {
+        return PkgError(ErrorCode::MissingDependency, "bundle declares invalid dynamic dependencies");
+    }
+    if (package.fileCount > BundlePackage::kMaxFiles) {
+        return PkgError(ErrorCode::OutOfCapacity, "bundle file count exceeds capacity");
     }
     for (uint32_t i = 0; i < package.dynamicDependencyCount; ++i) {
         const StringView dep = package.dynamicDependencies[i].View();
@@ -635,12 +759,13 @@ Result<BundlePackage> ValidateBundlePackage(AllocatorContext allocator, const Vi
             return PkgError(ErrorCode::InvalidArgument, "path traversal in dynamic dependency", i);
         }
         for (uint32_t j = 0; j < i; ++j) {
-            if (package.dynamicDependencies[j].View() == dep) {
+            if (SamePathFolded(package.dynamicDependencies[j].View(), dep)) {
                 return PkgError(ErrorCode::DuplicateKey, "duplicate dynamic dependency", i);
             }
         }
     }
-    // Every file declaration must be a safe canonical res:// path and unique.
+    // Every file declaration must be a safe canonical res:// path, unique (case-folded), and overflow-safe.
+    uint32_t totalDeclaredBytes = 0;
     for (uint32_t i = 0; i < package.fileCount; ++i) {
         const PackageFileDecl& decl = package.files[i];
         if (!decl.used) {
@@ -652,8 +777,12 @@ Result<BundlePackage> ValidateBundlePackage(AllocatorContext allocator, const Vi
         if (!HexLower(StringView(decl.sha256, 64), 64)) {
             return PkgError(ErrorCode::InvalidArgument, "invalid sha256 digest", i);
         }
+        if (decl.size > 0xFFFFFFFFu - totalDeclaredBytes) {
+            return PkgError(ErrorCode::SizeOverflow, "bundle total declared size overflow", i);
+        }
+        totalDeclaredBytes += decl.size;
         for (uint32_t j = 0; j < i; ++j) {
-            if (package.files[j].used && package.files[j].path.View() == decl.path.View()) {
+            if (package.files[j].used && SamePathFolded(package.files[j].path.View(), decl.path.View())) {
                 return PkgError(ErrorCode::DuplicateKey, "duplicate bundle file declaration", i);
             }
         }
@@ -688,8 +817,11 @@ Result<BundlePackage> ValidateBundlePackage(AllocatorContext allocator, const Vi
             }
             return PkgError(ErrorCode::NotFound, "bundle file is missing", i);
         }
-        if (bytes->Size() != decl.size) {
+        if (bytes->Size() != static_cast<size_t>(decl.size)) {
             return PkgError(ErrorCode::IncompatibleContent, "bundle file size mismatch", i);
+        }
+        if (bytes->Size() != 0 && bytes->Data() == nullptr) {
+            return PkgError(ErrorCode::InvalidState, "corrupt runtime file buffer", i);
         }
         const Span<const uint8_t> span(bytes->Data(), bytes->Size());
         if (!Sha256HexMatches(span, StringView(decl.sha256, 64))) {

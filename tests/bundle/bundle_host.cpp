@@ -14,6 +14,51 @@ struct BindContext {
     const VirtualFs* files = nullptr;
     const BundlePackage* package = nullptr;
     StringView bundle;
+    asset::AssetGUID entryGuid = 0;
+};
+
+struct SwitchGuard {
+    bool& active;
+    ~SwitchGuard() noexcept { active = false; }
+};
+
+class FailingAllocator final : public IAllocator {
+public:
+    explicit FailingAllocator(IAllocator& upstream, uint32_t failAfterAllocs) noexcept
+        : m_upstream(upstream), m_failAfter(failAfterAllocs) {}
+
+    void Arm(uint32_t failAfterAllocs) noexcept {
+        m_allocCalls = 0;
+        m_rejectedAllocs = 0;
+        m_failAfter = failAfterAllocs;
+    }
+
+    [[nodiscard]] void* Allocate(size_t size, size_t alignment) noexcept override {
+        if (m_allocCalls >= m_failAfter) {
+            ++m_rejectedAllocs;
+            return nullptr;
+        }
+        ++m_allocCalls;
+        return m_upstream.Allocate(size, alignment);
+    }
+
+    bool Deallocate(void* ptr, size_t size, size_t alignment) noexcept override {
+        return m_upstream.Deallocate(ptr, size, alignment);
+    }
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override {
+        return m_upstream.InstanceId();
+    }
+
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+    [[nodiscard]] uint32_t AllocCalls() const noexcept { return m_allocCalls; }
+    [[nodiscard]] uint32_t RejectedAllocs() const noexcept { return m_rejectedAllocs; }
+
+private:
+    IAllocator& m_upstream;
+    uint32_t m_failAfter = 0;
+    uint32_t m_allocCalls = 0;
+    uint32_t m_rejectedAllocs = 0;
 };
 
 const asset::ReadLease* FindBinding(const Array<asset::ReadLease>& bindings, asset::AssetGUID guid) noexcept {
@@ -25,21 +70,41 @@ const asset::ReadLease* FindBinding(const Array<asset::ReadLease>& bindings, ass
     return nullptr;
 }
 
+const asset::ReadLease* FindBindingByType(const Array<asset::ReadLease>& bindings, asset::AssetType type) noexcept {
+    for (size_t i = 0; i < bindings.Size(); ++i) {
+        if (bindings[i] && bindings[i].Ticket().key.type == type) {
+            return &bindings[i];
+        }
+    }
+    return nullptr;
+}
+
 template <class T>
 Result<asset::ReadLease> BindAsset(asset::AssetManager& assets, const asset::BundleEntry& entry,
                                    Span<const uint8_t> bytes) {
+    if (bytes.Size() > 0xFFFFFFFFu) {
+        return HostError(ErrorCode::SizeOverflow, "bundle asset exceeds u32 size");
+    }
+    if (bytes.Size() != 0 && bytes.Data() == nullptr) {
+        return HostError(ErrorCode::InvalidArgument, "null bundle asset payload");
+    }
     const asset::Content content{1, static_cast<uint32_t>(bytes.Size()), Fnv1a64(bytes.Data(), bytes.Size())};
     auto request = assets.Load<T>(entry.key, content);
     if (!request) {
         return request.GetError();
     }
-    const asset::LoadTicket ticket = request.Value().subscription.ticket;
+    const asset::Subscription subscription = request.Value().subscription;
+    const asset::LoadTicket ticket = subscription.ticket;
     auto completed = assets.Complete(ticket, bytes);
     if (!completed) {
+        (void)assets.Cancel(subscription);
+        (void)assets.RetryPendingReleases();
         return completed.GetError();
     }
     auto published = assets.Publish(ticket);
     if (!published) {
+        (void)assets.Cancel(subscription);
+        (void)assets.RetryPendingReleases();
         return published.GetError();
     }
     return assets.Acquire(request.Value().handle);
@@ -50,9 +115,20 @@ Result<asset::ReadLease> BindEntry(const BindContext& ctx, asset::AssetManager& 
     if (ctx.files == nullptr || ctx.package == nullptr) {
         return HostError(ErrorCode::InvalidState, "invalid binding context");
     }
+    if (entry.dependencyCount > 16u) {
+        return HostError(ErrorCode::InvalidState, "bundle entry dependency count out of bounds");
+    }
+    for (uint32_t d = 0; d < entry.dependencyCount; ++d) {
+        if (FindBinding(bindings, entry.dependencies[d]) == nullptr) {
+            return HostError(ErrorCode::MissingDependency, "bundle asset dependency not yet bound", d);
+        }
+    }
     const Array<uint8_t>* file = ctx.files->Find(ctx.bundle, entry.path);
     if (file == nullptr) {
         return HostError(ErrorCode::NotFound, "bundle binding file missing");
+    }
+    if (file->Size() != 0 && file->Data() == nullptr) {
+        return HostError(ErrorCode::InvalidState, "corrupt runtime file buffer");
     }
     const Span<const uint8_t> bytes(file->Data(), file->Size());
     if (entry.path == ctx.package->entry.View() && entry.key.type == asset::AssetType::Script) {
@@ -62,7 +138,7 @@ Result<asset::ReadLease> BindEntry(const BindContext& ctx, asset::AssetManager& 
         return BindAsset<asset::Script>(assets, entry, bytes);
     }
     if (entry.path == ctx.package->rules.View() && entry.key.type == asset::AssetType::Scene) {
-        if (FindBinding(bindings, 1) == nullptr) {
+        if (ctx.entryGuid == 0 || FindBinding(bindings, ctx.entryGuid) == nullptr) {
             return HostError(ErrorCode::MissingDependency, "rules requires script entry binding");
         }
         if (bytes.Size() <= 4 || memcmp(bytes.Data(), "NSC1", 4) != 0) {
@@ -145,6 +221,9 @@ Result<void> BundleHost::ReadActiveRules(GameRules& out) const noexcept {
 }
 
 Result<void> BundleHost::BuildCandidate(StringView bundle, Unique<Loaded>& out) noexcept {
+    if (!m_allocator.IsValid()) {
+        return HostError(ErrorCode::InvalidState, "host allocator unavailable");
+    }
     auto validated = ValidateBundlePackage(m_allocator, m_files, bundle);
     if (!validated) {
         return validated.GetError();
@@ -167,46 +246,74 @@ Result<void> BundleHost::BuildCandidate(StringView bundle, Unique<Loaded>& out) 
     if (manifest.Value().GameId() != candidate->package.gameId.View()) {
         return HostError(ErrorCode::IncompatibleContent, "engine manifest gameId mismatch");
     }
+    if (manifest.Value().EntryScript() != candidate->package.entry.View() ||
+        manifest.Value().InitialScene() != candidate->package.rules.View()) {
+        return HostError(ErrorCode::IncompatibleContent, "engine manifest entry or scene path mismatch");
+    }
     bool hasEntry = false;
     bool hasRules = false;
+    asset::AssetGUID entryGuid = 0;
     const Span<const asset::BundleEntry> entries = manifest.Value().Entries();
     for (size_t i = 0; i < entries.Size(); ++i) {
         const asset::BundleEntry& entry = entries[i];
         if (entry.path == candidate->package.entry.View() && entry.key.type == asset::AssetType::Script) {
             hasEntry = true;
+            entryGuid = entry.key.guid;
         }
         if (entry.path == candidate->package.rules.View() && entry.key.type == asset::AssetType::Scene) {
             hasRules = true;
         }
     }
-    if (!hasEntry || !hasRules) {
+    if (!hasEntry || !hasRules || entryGuid == 0) {
         return HostError(ErrorCode::MissingDependency, "engine manifest missing entry or rules asset");
     }
     const Span<const uint32_t> closure = manifest.Value().Closure();
     if (closure.Size() != 2) {
         return HostError(ErrorCode::IncompatibleContent, "unexpected engine manifest closure");
     }
+    bool closureHasEntry = false;
+    bool closureHasRules = false;
     for (size_t i = 0; i < closure.Size(); ++i) {
+        if (closure[i] >= entries.Size()) {
+            return HostError(ErrorCode::InvalidState, "closure asset index out of bounds", static_cast<uint32_t>(i));
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (closure[j] == closure[i] || entries[closure[j]].key.guid == entries[closure[i]].key.guid ||
+                entries[closure[j]].path == entries[closure[i]].path) {
+                return HostError(ErrorCode::DuplicateKey, "duplicate entry in engine manifest closure",
+                                 static_cast<uint32_t>(i));
+            }
+        }
         const asset::BundleEntry& entry = entries[closure[i]];
-        if (entry.path != candidate->package.entry.View() && entry.path != candidate->package.rules.View()) {
+        if (entry.path == candidate->package.entry.View() && entry.key.type == asset::AssetType::Script) {
+            closureHasEntry = true;
+        } else if (entry.path == candidate->package.rules.View() && entry.key.type == asset::AssetType::Scene) {
+            closureHasRules = true;
+        } else {
             return HostError(ErrorCode::IncompatibleContent, "closure asset not declared by package");
         }
-        if (m_files.Find(bundle, entry.path) == nullptr) {
+        if (candidate->package.FindFile(entry.path) == nullptr || m_files.Find(bundle, entry.path) == nullptr) {
             return HostError(ErrorCode::MissingDependency, "closure asset file missing");
         }
     }
+    if (!closureHasEntry || !closureHasRules) {
+        return HostError(ErrorCode::MissingDependency, "closure missing required entry or rules asset");
+    }
+    if (m_nextSession == 0 || m_nextSession == UINT64_MAX) {
+        return HostError(ErrorCode::Overflow, "asset domain session counter exhausted");
+    }
     const asset::Domain domain{m_nextSession++, 1u, 1u};
-    Unique<asset::AssetManager> assets = MakeUnique<asset::AssetManager>(m_allocator, m_allocator, domain);
-    if (!assets || !assets->IsValid()) {
+    candidate->assets = MakeUnique<asset::AssetManager>(m_allocator, m_allocator, domain);
+    if (!candidate->assets || !candidate->assets->IsValid()) {
         return HostError(ErrorCode::OutOfMemory, "asset manager allocation");
     }
     if (!candidate->bindings.Reserve(closure.Size())) {
         return HostError(ErrorCode::OutOfMemory, "bundle binding storage");
     }
-    const BindContext bindContext{&m_files, &candidate->package, bundle};
+    const BindContext bindContext{&m_files, &candidate->package, bundle, entryGuid};
     for (size_t i = 0; i < closure.Size(); ++i) {
         const asset::BundleEntry& entry = entries[closure[i]];
-        auto bound = BindEntry(bindContext, *assets, candidate->bindings, entry);
+        auto bound = BindEntry(bindContext, *candidate->assets, candidate->bindings, entry);
         if (!bound) {
             return bound.GetError();
         }
@@ -214,7 +321,6 @@ Result<void> BundleHost::BuildCandidate(StringView bundle, Unique<Loaded>& out) 
             return HostError(ErrorCode::OutOfMemory, "bundle binding list");
         }
     }
-    candidate->assets = std::move(assets);
     auto rulesBytes = ReadBundleFile(m_files, bundle, candidate->package.rules.View());
     if (!rulesBytes) {
         return rulesBytes.GetError();
@@ -229,34 +335,38 @@ Result<void> BundleHost::BuildCandidate(StringView bundle, Unique<Loaded>& out) 
 }
 
 Result<void> BundleHost::ActivateBundle(StringView bundle) noexcept {
+    if (!m_allocator.IsValid()) {
+        return HostError(ErrorCode::InvalidState, "host allocator unavailable");
+    }
     if (m_switching) {
         return HostError(ErrorCode::InvalidState, "reentrant bundle switch");
     }
     m_switching = true;
+    SwitchGuard guard{m_switching};
     Unique<Loaded> candidate;
     auto built = BuildCandidate(bundle, candidate);
     if (!built) {
         ++m_failedSwaps;
-        m_switching = false;
         return built.GetError();
     }
     String name(m_allocator);
     if (!name.TryAssign(bundle)) {
         ++m_failedSwaps;
-        m_switching = false;
         return HostError(ErrorCode::OutOfMemory, "active bundle name storage");
     }
-    m_active = std::move(candidate);
     m_session.Reset();
+    m_active = std::move(candidate);
     m_activeName = std::move(name);
     ++m_successfulSwaps;
-    m_switching = false;
     return Result<void>::Success();
 }
 
 Result<void> BundleHost::StartSession() noexcept {
     if (!m_active) {
         return HostError(ErrorCode::InvalidState, "no active bundle");
+    }
+    if (m_worldGeneration == 0xFFFFFFFFu) {
+        return HostError(ErrorCode::Overflow, "world generation counter exhausted");
     }
     Unique<GameSession> session =
         MakeUnique<GameSession>(m_allocator, m_allocator, m_active->rules, PackWorld(1, ++m_worldGeneration));
@@ -275,6 +385,12 @@ Result<void> BundleHost::CreatePendingUpload(Span<const uint8_t> payload, asset:
     if (!m_active || !m_active->assets) {
         return HostError(ErrorCode::InvalidState, "no active asset mount");
     }
+    if (payload.Size() > 0xFFFFFFFFu) {
+        return HostError(ErrorCode::SizeOverflow, "pending upload exceeds u32 size");
+    }
+    if (payload.Size() != 0 && payload.Data() == nullptr) {
+        return HostError(ErrorCode::InvalidArgument, "null pending upload payload");
+    }
     asset::AssetKey key{};
     key.guid = 0x77;
     key.type = asset::AssetType::Blob;
@@ -291,6 +407,12 @@ Result<void> BundleHost::CompleteLateUpload(asset::LoadTicket ticket, Span<const
     if (!m_active || !m_active->assets) {
         return HostError(ErrorCode::InvalidState, "no active bundle runtime");
     }
+    if (payload.Size() > 0xFFFFFFFFu) {
+        return HostError(ErrorCode::SizeOverflow, "late upload exceeds u32 size");
+    }
+    if (payload.Size() != 0 && payload.Data() == nullptr) {
+        return HostError(ErrorCode::InvalidArgument, "null late upload payload");
+    }
     return m_active->assets->Complete(ticket, payload);
 }
 
@@ -298,12 +420,16 @@ bool BundleHost::ActiveAssetsIntact() const noexcept {
     if (!m_active || !m_active->assets) {
         return false;
     }
-    const asset::ReadLease* rules = m_active->Binding(2);
-    if (rules == nullptr || !m_active->assets->IsCurrent(rules->Ticket())) {
+    const asset::ReadLease* script = FindBindingByType(m_active->bindings, asset::AssetType::Script);
+    const asset::ReadLease* rules = FindBindingByType(m_active->bindings, asset::AssetType::Scene);
+    if (script == nullptr || rules == nullptr ||
+        !m_active->assets->IsCurrent(script->Ticket()) || !m_active->assets->IsCurrent(rules->Ticket())) {
         return false;
     }
-    const Span<const uint8_t> bytes = rules->Bytes();
-    return bytes.Size() > 4 && memcmp(bytes.Data(), "NSC1", 4) == 0;
+    const Span<const uint8_t> scriptBytes = script->Bytes();
+    const Span<const uint8_t> rulesBytes = rules->Bytes();
+    return scriptBytes.Size() > 4 && memcmp(scriptBytes.Data(), "NSR1", 4) == 0 &&
+           rulesBytes.Size() > 4 && memcmp(rulesBytes.Data(), "NSC1", 4) == 0;
 }
 
 bool BundleHost::RenderActive() noexcept {
@@ -439,7 +565,7 @@ HostResult RunCrossScenario(AllocatorContext allocator, VirtualFs& files, Render
                bWin.state.reason == EndReason::TargetReached && bWin.state.score == 30 &&
                bWin.state.zonesCaptured == 3);
         String scriptLossB(allocator);
-        BuildScript(allocator, "L", 39, scriptLossB);
+        BCHECK(BuildScript(allocator, "L", 39, scriptLossB));
         const ScriptOutcome bLoss = RunOutcome(allocator, rulesB, scriptLossB.View(), 4);
         BCHECK(bLoss.ok && bLoss.state.tick == 40 && bLoss.state.outcome == Outcome::Lost &&
                bLoss.state.reason == EndReason::TimerExpired && bLoss.state.score == 0 &&
@@ -468,7 +594,7 @@ HostResult RunCrossScenario(AllocatorContext allocator, VirtualFs& files, Render
         BCHECK(host->ActiveBundle() == StringView("A") && host->ActiveGameId() == StringView("nova.axis_quota"));
         BCHECK(host->StartSession().IsOk());
         String scriptA(allocator);
-        BuildScript(allocator, "RR", 2, scriptA);
+        BCHECK(BuildScript(allocator, "RR", 2, scriptA));
         BCHECK(RunScript(*host->Session(), scriptA.View()).IsOk());
         const GameState& aState = host->Session()->State();
         BCHECK(aState.tick == 4 && aState.score == 2 && aState.x == 36 && aState.y == 48 &&
@@ -500,7 +626,7 @@ HostResult RunCrossScenario(AllocatorContext allocator, VirtualFs& files, Render
         // timer-expiry LOSS branch.
         BCHECK(host->StartSession().IsOk());
         String scriptB(allocator);
-        BuildScript(allocator, "L", 39, scriptB);
+        BCHECK(BuildScript(allocator, "L", 39, scriptB));
         BCHECK(RunScript(*host->Session(), scriptB.View()).IsOk());
         const GameState& bLossState = host->Session()->State();
         BCHECK(bLossState.tick == 40 && bLossState.score == 0 && bLossState.zonesCaptured == 0 &&
@@ -523,7 +649,7 @@ HostResult RunCrossScenario(AllocatorContext allocator, VirtualFs& files, Render
         BCHECK(host->ActiveBundle() == StringView("A") && !host->Session());
         BCHECK(host->StartSession().IsOk());
         String scriptA(allocator);
-        BuildScript(allocator, "RR", 2, scriptA);
+        BCHECK(BuildScript(allocator, "RR", 2, scriptA));
         BCHECK(RunScript(*host->Session(), scriptA.View()).IsOk());
         const GameState& replayed = host->Session()->State();
         BCHECK(replayed.tick == 4 && replayed.score == 2 && replayed.x == 36 && replayed.y == 48 &&
@@ -566,6 +692,176 @@ HostResult RunCrossScenario(AllocatorContext allocator, VirtualFs& files, Render
                host->SuccessfulSwaps(), host->FailedSwaps());
         printf("CROSS-03 PASS same_instance_A_B_A=1 shell_unchanged=1 "
                "late_rejected=1 rollback_interactive=1\n");
+    }
+
+    // ---------------- Hardening checks: corrupt/overflow/dup/OOM rollback ---
+    {
+        HeapAllocator probeHeap;
+        const AllocatorContext pAlloc = probeHeap.Context();
+        // 1. Truncated/corrupt JSON, embedded NUL, duplicate keys, u32 overflow.
+        auto rTrunc = ParseBundlePackage(pAlloc, StringView("{\"packageFormat\":1,\"version\":1"));
+        BCHECK(rTrunc.IsErr() && rTrunc.Code() == ErrorCode::InvalidEncoding);
+        static const char kEmbeddedNul[] = "{\"packageFormat\":1\0}";
+        auto rNul = ParseBundlePackage(pAlloc, StringView(kEmbeddedNul, sizeof(kEmbeddedNul) - 1));
+        BCHECK(rNul.IsErr() && rNul.Code() == ErrorCode::InvalidEncoding);
+        static const char kDupTop[] =
+            "{\"packageFormat\":1,\"packageFormat\":1,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+            "\"ruleset\":\"axis_quota\",\"entry\":\"res://entry.nsr\",\"rules\":\"res://rules.nsc\","
+            "\"dynamicDependencies\":[\"res://entry.nsr\"],\"files\":[]}";
+        auto rDupTop = ParseBundlePackage(pAlloc, StringView(kDupTop));
+        BCHECK(rDupTop.IsErr() && rDupTop.Code() == ErrorCode::DuplicateKey);
+        static const char kDupFileKey[] =
+            "{\"packageFormat\":1,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+            "\"ruleset\":\"axis_quota\",\"entry\":\"res://entry.nsr\",\"rules\":\"res://rules.nsc\","
+            "\"dynamicDependencies\":[\"res://entry.nsr\"],\"files\":[{"
+            "\"path\":\"res://entry.nsr\",\"path\":\"res://entry.nsr\","
+            "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":3}]}";
+        auto rDupFileKey = ParseBundlePackage(pAlloc, StringView(kDupFileKey));
+        BCHECK(rDupFileKey.IsErr() && rDupFileKey.Code() == ErrorCode::DuplicateKey);
+        static const char kSizeOv[] =
+            "{\"packageFormat\":1,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+            "\"ruleset\":\"axis_quota\",\"entry\":\"res://entry.nsr\",\"rules\":\"res://rules.nsc\","
+            "\"dynamicDependencies\":[\"res://entry.nsr\"],\"files\":[{"
+            "\"path\":\"res://entry.nsr\","
+            "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":4294967296}]}";
+        auto rSizeOv = ParseBundlePackage(pAlloc, StringView(kSizeOv));
+        BCHECK(rSizeOv.IsErr() && rSizeOv.Code() == ErrorCode::SizeOverflow);
+        static const char kLeadingZero[] =
+            "{\"packageFormat\":01,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+            "\"ruleset\":\"axis_quota\",\"entry\":\"res://entry.nsr\",\"rules\":\"res://rules.nsc\","
+            "\"dynamicDependencies\":[\"res://entry.nsr\"],\"files\":[]}";
+        auto rLeadZero = ParseBundlePackage(pAlloc, StringView(kLeadingZero));
+        BCHECK(rLeadZero.IsErr() && rLeadZero.Code() == ErrorCode::InvalidEncoding);
+
+        // 2. Total size u32 overflow & case-folded duplicate entries in ValidateBundlePackage.
+        {
+            VirtualFs localFs(pAlloc);
+            static const char kTotalOvPkg[] =
+                "{\"packageFormat\":1,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+                "\"ruleset\":\"axis_quota\",\"entry\":\"res://entry.nsr\",\"rules\":\"res://rules.nsc\","
+                "\"dynamicDependencies\":[\"res://entry.nsr\"],\"files\":["
+                "{\"path\":\"res://manifest.json\","
+                "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":3000000000},"
+                "{\"path\":\"res://entry.nsr\","
+                "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":2000000000}]}";
+            BCHECK(localFs.RegisterFile(StringView("ov"), StringView("package.json"),
+                                        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(kTotalOvPkg),
+                                                            sizeof(kTotalOvPkg) - 1))
+                       .IsOk());
+            auto rTotalOv = ValidateBundlePackage(pAlloc, localFs, StringView("ov"));
+            BCHECK(rTotalOv.IsErr() && rTotalOv.Code() == ErrorCode::SizeOverflow);
+
+            static const char kCaseDupPkg[] =
+                "{\"packageFormat\":1,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+                "\"ruleset\":\"axis_quota\",\"entry\":\"res://entry.nsr\",\"rules\":\"res://rules.nsc\","
+                "\"dynamicDependencies\":[\"res://entry.nsr\"],\"files\":["
+                "{\"path\":\"res://entry.nsr\","
+                "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":3},"
+                "{\"path\":\"res://ENTRY.NSR\","
+                "\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\",\"size\":3}]}";
+            BCHECK(localFs.RegisterFile(StringView("dup"), StringView("package.json"),
+                                        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(kCaseDupPkg),
+                                                            sizeof(kCaseDupPkg) - 1))
+                       .IsOk());
+            auto rCaseDup = ValidateBundlePackage(pAlloc, localFs, StringView("dup"));
+            BCHECK(rCaseDup.IsErr() && rCaseDup.Code() == ErrorCode::DuplicateKey);
+
+            // VirtualFs case-folded duplicate rejection & path/entry/dep guards.
+            BCHECK(!IsSafeVirtualPath(StringView("res://.hidden")) && !IsSafeVirtualPath(StringView("res://a.")) &&
+                   !IsSafeVirtualPath(StringView("res://a..b")) && !IsSafeIdentifier(StringView("a..b")));
+            static const char kCollidePkg[] =
+                "{\"packageFormat\":1,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+                "\"ruleset\":\"axis_quota\",\"entry\":\"res://same.nsr\",\"rules\":\"res://SAME.NSR\","
+                "\"dynamicDependencies\":[\"res://same.nsr\"],\"files\":[]}";
+            BCHECK(localFs.RegisterFile(StringView("col"), StringView("package.json"),
+                                        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(kCollidePkg),
+                                                            sizeof(kCollidePkg) - 1))
+                       .IsOk());
+            auto rCollide = ValidateBundlePackage(pAlloc, localFs, StringView("col"));
+            BCHECK(rCollide.IsErr() && rCollide.Code() == ErrorCode::InvalidArgument);
+
+            static const char kDupDepPkg[] =
+                "{\"packageFormat\":1,\"version\":1,\"bundleId\":\"a\",\"gameId\":\"b\","
+                "\"ruleset\":\"axis_quota\",\"entry\":\"res://entry.nsr\",\"rules\":\"res://rules.nsc\","
+                "\"dynamicDependencies\":[\"res://entry.nsr\",\"res://ENTRY.NSR\"],\"files\":[]}";
+            BCHECK(localFs.RegisterFile(StringView("dupdep"), StringView("package.json"),
+                                        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(kDupDepPkg),
+                                                            sizeof(kDupDepPkg) - 1))
+                       .IsOk());
+            auto rDupDep = ValidateBundlePackage(pAlloc, localFs, StringView("dupdep"));
+            BCHECK(rDupDep.IsErr() && rDupDep.Code() == ErrorCode::DuplicateKey);
+
+            const uint8_t sampleByte = 0x41u;
+            BCHECK(localFs.RegisterFile(StringView("vfs"), StringView("res://a.txt"),
+                                        Span<const uint8_t>(&sampleByte, 1))
+                       .IsOk());
+            auto rVfsDup = localFs.RegisterFile(StringView("vfs"), StringView("res://A.TXT"),
+                                                Span<const uint8_t>(&sampleByte, 1));
+            BCHECK(rVfsDup.IsErr() && rVfsDup.Code() == ErrorCode::AlreadyExists);
+            localFs.Clear();
+        }
+        BCHECK(probeHeap.ActiveCount() == 0 && probeHeap.ActiveBytes() == 0);
+
+        // 3. VirtualFs OOM rollback leaves count unchanged and leaks 0 blocks even before Clear.
+        uint32_t vfsOomHits = 0;
+        for (uint32_t budget = 0; budget < 4; ++budget) {
+            HeapAllocator oomHeap;
+            FailingAllocator failAlloc(oomHeap, budget);
+            {
+                VirtualFs oomFs(failAlloc.Context());
+                static const uint8_t payload[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+                auto reg = oomFs.RegisterFile(StringView("b"), StringView("res://x.bin"),
+                                              Span<const uint8_t>(payload, sizeof(payload)));
+                if (failAlloc.RejectedAllocs() > 0) {
+                    ++vfsOomHits;
+                    BCHECK(reg.IsErr() && reg.Code() == ErrorCode::OutOfMemory);
+                    BCHECK(oomFs.Count() == 0 && oomFs.Find(StringView("b"), StringView("res://x.bin")) == nullptr);
+                    BCHECK(oomHeap.ActiveCount() == 0 && oomHeap.ActiveBytes() == 0);
+                }
+                oomFs.Clear();
+                BCHECK(oomHeap.ActiveCount() == 0 && oomHeap.ActiveBytes() == 0);
+            }
+            BCHECK(oomHeap.ActiveCount() == 0 && oomHeap.ActiveBytes() == 0);
+        }
+        BCHECK(vfsOomHits >= 3);
+
+        // 4. BundleHost::ActivateBundle OOM rollback keeps active bundle A & live session intact with 0 leaks.
+        uint32_t hostOomHits = 0;
+        for (uint32_t failOffset = 0; failOffset < 24; ++failOffset) {
+            HeapAllocator oomHeap;
+            FailingAllocator failAlloc(oomHeap, 100000u);
+            {
+                BundleHost oomHost(failAlloc.Context(), files, RenderAdapter{});
+                BCHECK(oomHost.ActivateBundle(StringView("A")).IsOk());
+                BCHECK(oomHost.StartSession().IsOk());
+                BCHECK(RunScript(*oomHost.Session(), StringView("RR")).IsOk());
+                const uint64_t fpBefore = oomHost.Session()->Fingerprint();
+                const uint32_t okBefore = oomHost.SuccessfulSwaps();
+                const uint32_t failBefore = oomHost.FailedSwaps();
+                const uint64_t blocksBefore = oomHeap.ActiveCount();
+                const uint64_t bytesBefore = oomHeap.ActiveBytes();
+
+                // Arm failing budget directly on oomHost while A is live, then attempt A -> B swap.
+                failAlloc.Arm(failOffset);
+                auto act = oomHost.ActivateBundle(StringView("B"));
+                if (failAlloc.RejectedAllocs() > 0) {
+                    ++hostOomHits;
+                    BCHECK(act.IsErr() && act.Code() == ErrorCode::OutOfMemory);
+                    BCHECK(oomHost.ActiveBundle() == StringView("A") && oomHost.Session() != nullptr &&
+                           oomHost.Session()->Fingerprint() == fpBefore &&
+                           oomHost.SuccessfulSwaps() == okBefore &&
+                           oomHost.FailedSwaps() == failBefore + 1 &&
+                           oomHost.ActiveAssetsIntact());
+                    // Rolled-back candidate must leak zero blocks/bytes relative to before the failed swap.
+                    BCHECK(oomHeap.ActiveCount() == blocksBefore && oomHeap.ActiveBytes() == bytesBefore);
+                } else {
+                    BCHECK(act.IsOk() && oomHost.ActiveBundle() == StringView("B"));
+                }
+            }
+            BCHECK(oomHeap.ActiveCount() == 0 && oomHeap.ActiveBytes() == 0);
+        }
+        BCHECK(hostOomHits > 0);
+        BCHECK(probeHeap.ActiveCount() == 0 && probeHeap.ActiveBytes() == 0);
     }
 
     const bool finalRenderOk = host->RenderActive();
