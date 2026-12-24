@@ -291,7 +291,10 @@ int main() {
 #else
         CHECK(app.Initialize(cfg).IsOk());
 #endif
+        CHECK(app.EnableDevObservation(0u).Code() == ErrorCode::InvalidArgument);
+        CHECK(app.InspectDevSceneJson().Code() == ErrorCode::InvalidState);
         CHECK(app.EnableDevObservation(UINT64_C(0x4400BEEF)).IsOk());
+        CHECK(app.DevFrameProfiler() != nullptr);
 
         // External LocalProbe wired via SetTelemetryCollector(&collector).
         probe::LocalProbe externalProbe;
@@ -360,10 +363,11 @@ int main() {
         reloadCtx.failValidate = false;
         CHECK(app.ExecuteStepBoundaryReload(failOps).IsOk());
 
-        // 4. Verify live TelemetryCollector snapshot values directly.
+        // 4. Verify live TelemetryCollector snapshot values directly (all 5 published subsystems).
         const diag::SubsystemTelemetrySnapshot snap = collector.CaptureSnapshot();
         const RuntimeJobDiagnostics liveJobs = app.QueryJobDiagnostics();
-        CHECK(snap.HasJobs() && snap.HasUi() && snap.HasVfx() && snap.HasScripting());
+        CHECK(snap.HasJobs() && snap.HasUi() && snap.HasVfx() && snap.HasScripting() && snap.HasMemoryResidency());
+        CHECK(snap.sequence > 0u);
         CHECK(snap.jobs.requestedPolicy == liveJobs.configuredPolicy);
         CHECK(snap.jobs.activeWorkers == liveJobs.activeWorkerCount);
         CHECK(snap.jobs.waves == liveJobs.waves && snap.jobs.waves > 0u);
@@ -387,6 +391,38 @@ int main() {
         CHECK(snap.scripting.structuredErrorCount == 1u);
         CHECK(snap.scripting.activeAliasCount == 2u);
 
+        CHECK(snap.memoryResidency.totalActiveBytes > 0u);
+        CHECK(snap.memoryResidency.globalPeakBytes >= snap.memoryResidency.totalActiveBytes);
+        CHECK(snap.memoryResidency.liveAllocCount > 0u);
+        uint64_t histSum = 0u;
+        for (size_t b = 0u; b < diag::MemoryResidencyTelemetry::kSizeHistogramBuckets; ++b) {
+            histSum += snap.memoryResidency.sizeHistogram[b];
+        }
+        CHECK(histSum > 0u);
+
+        // 4b. Verify TelemetryCollector::ExportJson zero-alloc export, truncation guard, and zero-capacity guard.
+        {
+            char fullJson[4096]{};
+            bool truncated = true;
+            const size_t written = collector.ExportJson(fullJson, sizeof(fullJson), &truncated);
+            CHECK(written > 0u && written < sizeof(fullJson) && !truncated && fullJson[written] == '\0');
+            const StringView exported(fullJson, written);
+            CHECK(Contains(exported, "\"jobs\":{"));
+            CHECK(Contains(exported, "\"uiTheme\":{"));
+            CHECK(Contains(exported, "\"vfx\":{"));
+            CHECK(Contains(exported, "\"scripting\":{"));
+            CHECK(Contains(exported, "\"memoryResidency\":{"));
+
+            char tinyBuf[17]{};
+            tinyBuf[16] = 0x5A;
+            bool tinyTrunc = false;
+            const size_t tinyWritten = collector.ExportJson(tinyBuf, 16u, &tinyTrunc);
+            CHECK(tinyTrunc && tinyWritten < 16u && tinyBuf[tinyWritten] == '\0' && tinyBuf[16] == 0x5A);
+
+            bool zeroTrunc = false;
+            CHECK(collector.ExportJson(nullptr, 0u, &zeroTrunc) == 0u);
+        }
+
         // 5. Verify live end-to-end JSON via external ai_probe::LocalProbe::InspectSceneJson().
         auto extJsonRes = externalProbe.InspectSceneJson(
             probe::Request{extSession.sessionId, extSession.worldEpoch, ++reqId});
@@ -397,6 +433,7 @@ int main() {
             CHECK(Contains(js, "\"uiTheme\":{"));
             CHECK(Contains(js, "\"vfx\":{"));
             CHECK(Contains(js, "\"scripting\":{"));
+            CHECK(Contains(js, "\"memoryResidency\":{"));
 
             char expectedClaimed[64]{};
             snprintf(expectedClaimed, sizeof(expectedClaimed), "\"claimed\":\"%" PRIu64 "\"", snap.jobs.claimed);
@@ -422,11 +459,39 @@ int main() {
             CHECK(Contains(js, "\"uiTheme\":{"));
             CHECK(Contains(js, "\"vfx\":{"));
             CHECK(Contains(js, "\"scripting\":{"));
+            CHECK(Contains(js, "\"memoryResidency\":{"));
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
             CHECK(Contains(js, "\"activeThemeId\":\"high_contrast\""));
 #endif
             CHECK(Contains(js, "\"reloadGeneration\":\"1\""));
         }
+
+        // 6b. Verify second reload + binding failure count propagation into ScriptHotReloadTelemetry.
+        host.bindingFailures = 2u;
+        CHECK(app.ExecuteStepBoundaryReload(failOps).IsOk());
+        const diag::SubsystemTelemetrySnapshot snapAfterReload2 = collector.CaptureSnapshot();
+        CHECK(snapAfterReload2.sequence > snap.sequence);
+        CHECK(snapAfterReload2.scripting.reloadGeneration == 2u);
+        CHECK(snapAfterReload2.scripting.structuredErrorCount == 3u);
+        auto devJsonReload2 = app.InspectDevSceneJson();
+        CHECK(devJsonReload2.IsOk());
+        if (devJsonReload2.IsOk()) {
+            const StringView js = devJsonReload2.Value().View();
+            CHECK(Contains(js, "\"reloadGeneration\":\"2\""));
+            CHECK(Contains(js, "\"structuredErrorCount\":3"));
+        }
+
+        // 6c. Verify ClearSubsystem & Reset preserve strictly monotonic sequence and repopulate cleanly.
+        const uint64_t seqBeforeClear = collector.Sequence();
+        collector.ClearSubsystem(diag::SubsystemTelemetryMask::Vfx);
+        CHECK(!collector.HasVfx() && collector.HasJobs() && collector.Sequence() > seqBeforeClear);
+        const uint64_t seqBeforeReset = collector.Sequence();
+        collector.Reset();
+        CHECK(!collector.HasAnySubsystem() && collector.Sequence() == seqBeforeReset);
+        CHECK(app.RenderFrame().IsOk());
+        dev.CompleteAllSubmissions();
+        CHECK(collector.HasJobs() && collector.HasUi() && collector.HasVfx() && collector.HasScripting() &&
+              collector.HasMemoryResidency() && collector.Sequence() > seqBeforeReset);
 
         // 7. Detach collector -> no further updates on stepping/rendering, and built-in probe omits sections.
         const uint64_t seqBeforeDetach = collector.Sequence();
@@ -441,7 +506,7 @@ int main() {
         if (detachedDevJson.IsOk()) {
             const StringView js = detachedDevJson.Value().View();
             CHECK(!Contains(js, "\"jobs\":") && !Contains(js, "\"uiTheme\":") && !Contains(js, "\"vfx\":") &&
-                  !Contains(js, "\"scripting\":"));
+                  !Contains(js, "\"scripting\":") && !Contains(js, "\"memoryResidency\":"));
         }
 
         // Re-attach and verify sequence resumes advancing cleanly.
@@ -450,9 +515,13 @@ int main() {
         dev.CompleteAllSubmissions();
         CHECK(collector.Sequence() > seqBeforeDetach);
 
+        // Disabling dev observation rejects subsequent InspectDevSceneJson cleanly.
         CHECK(externalProbe.Close().IsOk());
         app.DisableDevObservation();
+        CHECK(app.InspectDevSceneJson().Code() == ErrorCode::InvalidState);
         app.Shutdown();
+        app.Shutdown(); // Idempotent repeated shutdown.
+        CHECK(app.DevFrameProfiler() == nullptr);
         devRes.Value().Reset();
     }
 

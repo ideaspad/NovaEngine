@@ -3,6 +3,8 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <limits>
+#include <type_traits>
 
 #include "presentation_telemetry.hpp"
 #include "sequence/error.hpp"
@@ -20,6 +22,8 @@ enum class QualityTier : uint8_t {
     Minimal = 3,
     Count = 4,
 };
+static_assert(sizeof(QualityTier) == 1u);
+static_assert(static_cast<size_t>(QualityTier::Count) == 4u);
 
 [[nodiscard]] constexpr bool IsValidQualityTier(QualityTier tier) noexcept {
     return static_cast<uint8_t>(tier) < static_cast<uint8_t>(QualityTier::Count);
@@ -47,8 +51,13 @@ enum class QualityTier : uint8_t {
 }
 
 // Returns the lower-quality (higher numeric index) tier between requested and ceiling.
+// Out-of-range enum inputs clamp conservatively to Minimal.
 [[nodiscard]] constexpr QualityTier ClampTierByCeiling(QualityTier requested, QualityTier ceiling) noexcept {
-    return (static_cast<uint8_t>(requested) > static_cast<uint8_t>(ceiling)) ? requested : ceiling;
+    const uint8_t reqIdx = IsValidQualityTier(requested) ? static_cast<uint8_t>(requested)
+                                                         : static_cast<uint8_t>(QualityTier::Minimal);
+    const uint8_t ceilIdx = IsValidQualityTier(ceiling) ? static_cast<uint8_t>(ceiling)
+                                                        : static_cast<uint8_t>(QualityTier::Minimal);
+    return static_cast<QualityTier>(reqIdx > ceilIdx ? reqIdx : ceilIdx);
 }
 
 [[nodiscard]] constexpr QualityTier StepTierDown(QualityTier tier) noexcept {
@@ -60,6 +69,9 @@ enum class QualityTier : uint8_t {
 }
 
 [[nodiscard]] constexpr QualityTier StepTierUp(QualityTier tier) noexcept {
+    if (!IsValidQualityTier(tier)) {
+        return QualityTier::Minimal;
+    }
     const uint8_t idx = static_cast<uint8_t>(tier);
     if (idx > 0u) {
         return static_cast<QualityTier>(idx - 1u);
@@ -103,17 +115,23 @@ struct VfxScaledConfig {
 [[nodiscard]] inline VfxScaledConfig EvaluateVfxTierScaling(const VfxTierScalingBase& base, QualityTier tier,
                                                             const VfxTierOverrideSpec& ov = VfxTierOverrideSpec{},
                                                             uint32_t loadBudgetCap = 0u) noexcept {
-    double defaultMaxScale = 1.0;
-    double defaultRateScale = 1.0;
-    double defaultBurstScale = 1.0;
-    bool defaultDisableRibbon = false;
-    switch (tier) {
+    double defaultMaxScale = 0.125;
+    double defaultRateScale = 0.25;
+    double defaultBurstScale = 0.25;
+    bool defaultDisableRibbon = true;
+    const QualityTier safeTier = IsValidQualityTier(tier) ? tier : QualityTier::Minimal;
+    switch (safeTier) {
         case QualityTier::High:
+            defaultMaxScale = 1.0;
+            defaultRateScale = 1.0;
+            defaultBurstScale = 1.0;
+            defaultDisableRibbon = false;
             break;
         case QualityTier::Medium:
             defaultMaxScale = 0.5;
             defaultRateScale = 0.75;
             defaultBurstScale = 0.75;
+            defaultDisableRibbon = false;
             break;
         case QualityTier::Low:
             defaultMaxScale = 0.25;
@@ -122,11 +140,6 @@ struct VfxScaledConfig {
             defaultDisableRibbon = true;
             break;
         case QualityTier::Minimal:
-            defaultMaxScale = 0.125;
-            defaultRateScale = 0.25;
-            defaultBurstScale = 0.25;
-            defaultDisableRibbon = true;
-            break;
         case QualityTier::Count:
             break;
     }
@@ -134,7 +147,7 @@ struct VfxScaledConfig {
     uint32_t effectiveMax = base.maxParticles;
     if (ov.configured && ov.explicitMaxParticles > 0u) {
         effectiveMax = ov.explicitMaxParticles;
-    } else if (tier != QualityTier::High) {
+    } else if (safeTier != QualityTier::High) {
         const double scaled = floor(static_cast<double>(base.maxParticles) * defaultMaxScale);
         effectiveMax = (scaled >= 1.0) ? static_cast<uint32_t>(scaled) : 1u;
     }
@@ -180,9 +193,16 @@ struct VfxScaledConfig {
         effectiveRibbon = false;
     }
 
+    const double scaledRateD = baseRate * rateScale;
+    const double maxFloatD = static_cast<double>(std::numeric_limits<float>::max());
+    float scaledRateF = 0.0f;
+    if (isfinite(scaledRateD) && scaledRateD > 0.0) {
+        scaledRateF = (scaledRateD >= maxFloatD) ? std::numeric_limits<float>::max() : static_cast<float>(scaledRateD);
+    }
+
     VfxScaledConfig out{};
     out.maxParticles = effectiveMax;
-    out.spawnRatePerSec = static_cast<float>(baseRate * rateScale);
+    out.spawnRatePerSec = scaledRateF;
     out.burstCount = effectiveBurst;
     out.burstRemoved = burstRemoved;
     out.ribbonEnabled = effectiveRibbon;
@@ -195,7 +215,12 @@ inline constexpr uint32_t kInstance2DBytes = 48u;
 inline constexpr uint32_t kAnalyticBirthRecordBytes = 64u;
 inline constexpr uint32_t kRgba8BytesPerPixel = 4u;
 
-[[nodiscard]] inline bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+static_assert(kDefaultCpuParticleColumnBytesPerSlot == 44u);
+static_assert(kInstance2DBytes == 48u);
+static_assert(kAnalyticBirthRecordBytes == 64u);
+static_assert(kRgba8BytesPerPixel == 4u);
+
+[[nodiscard]] constexpr bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a == 0u || b == 0u) {
         out = 0u;
         return true;
@@ -207,7 +232,7 @@ inline constexpr uint32_t kRgba8BytesPerPixel = 4u;
     return true;
 }
 
-[[nodiscard]] inline bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+[[nodiscard]] constexpr bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a > UINT64_MAX - b) {
         return false;
     }
@@ -295,6 +320,12 @@ enum class BudgetDimension : uint8_t {
     TargetAttachments = 6,
     Count = 7,
 };
+static_assert(sizeof(BudgetDimension) == 1u);
+static_assert(static_cast<size_t>(BudgetDimension::Count) == 7u);
+
+[[nodiscard]] constexpr bool IsValidBudgetDimension(BudgetDimension dim) noexcept {
+    return static_cast<uint8_t>(dim) < static_cast<uint8_t>(BudgetDimension::Count);
+}
 
 [[nodiscard]] constexpr const char* BudgetDimensionName(BudgetDimension dim) noexcept {
     switch (dim) {
@@ -324,10 +355,12 @@ struct ResourceBudgetVector {
     FixedArray<uint64_t, kDimCount> dims{};
 
     [[nodiscard]] constexpr uint64_t Get(BudgetDimension d) const noexcept {
-        return dims[static_cast<size_t>(d)];
+        return IsValidBudgetDimension(d) ? dims[static_cast<size_t>(d)] : 0u;
     }
     constexpr void Set(BudgetDimension d, uint64_t value) noexcept {
-        dims[static_cast<size_t>(d)] = value;
+        if (IsValidBudgetDimension(d)) {
+            dims[static_cast<size_t>(d)] = value;
+        }
     }
 
     [[nodiscard]] static constexpr ResourceBudgetVector Make(uint64_t cpuResidentBytes, uint64_t gpuTrackedBytes,
@@ -345,7 +378,7 @@ struct ResourceBudgetVector {
         return v;
     }
 
-    [[nodiscard]] bool TryAdd(const ResourceBudgetVector& other, ResourceBudgetVector& out) const noexcept {
+    [[nodiscard]] constexpr bool TryAdd(const ResourceBudgetVector& other, ResourceBudgetVector& out) const noexcept {
         ResourceBudgetVector result{};
         for (size_t i = 0u; i < kDimCount; ++i) {
             if (!CheckedAddU64(dims[i], other.dims[i], result.dims[i])) {
@@ -356,8 +389,8 @@ struct ResourceBudgetVector {
         return true;
     }
 
-    [[nodiscard]] bool FitsWithin(const ResourceBudgetVector& limit, BudgetDimension& outFirstExceeded,
-                                  uint64_t& outRequired, uint64_t& outAvailable) const noexcept {
+    [[nodiscard]] constexpr bool FitsWithin(const ResourceBudgetVector& limit, BudgetDimension& outFirstExceeded,
+                                            uint64_t& outRequired, uint64_t& outAvailable) const noexcept {
         for (size_t i = 0u; i < kDimCount; ++i) {
             if (dims[i] > limit.dims[i]) {
                 outFirstExceeded = static_cast<BudgetDimension>(i);
@@ -369,9 +402,10 @@ struct ResourceBudgetVector {
         return true;
     }
 
-    [[nodiscard]] bool TrySubtractClampedCheck(const ResourceBudgetVector& deduction,
-                                               ResourceBudgetVector& outRemaining, BudgetDimension& outFirstExceeded,
-                                               uint64_t& outRequired, uint64_t& outAvailable) const noexcept {
+    [[nodiscard]] constexpr bool TrySubtractClampedCheck(const ResourceBudgetVector& deduction,
+                                                         ResourceBudgetVector& outRemaining,
+                                                         BudgetDimension& outFirstExceeded, uint64_t& outRequired,
+                                                         uint64_t& outAvailable) const noexcept {
         for (size_t i = 0u; i < kDimCount; ++i) {
             if (deduction.dims[i] > dims[i]) {
                 outFirstExceeded = static_cast<BudgetDimension>(i);
@@ -384,6 +418,9 @@ struct ResourceBudgetVector {
         return true;
     }
 };
+static_assert(std::is_trivially_copyable_v<ResourceBudgetVector>);
+static_assert(std::is_standard_layout_v<ResourceBudgetVector>);
+static_assert(sizeof(ResourceBudgetVector) == ResourceBudgetVector::kDimCount * sizeof(uint64_t));
 
 // Shared physical resource reference deduplicated by (physicalResourceId, generation).
 struct SharedResourceRef {
@@ -431,11 +468,22 @@ enum class QualityPolicyMode : uint8_t {
     LockedTier = 1,
     AdaptiveAuto = 2,
 };
+static_assert(sizeof(QualityPolicyMode) == 1u);
+
+[[nodiscard]] constexpr bool IsValidQualityPolicyMode(QualityPolicyMode mode) noexcept {
+    return mode == QualityPolicyMode::RecordOnly || mode == QualityPolicyMode::LockedTier ||
+           mode == QualityPolicyMode::AdaptiveAuto;
+}
 
 enum class TimingPolicyMode : uint8_t {
     CpuAndGpu = 0,
     CpuOnly = 1,
 };
+static_assert(sizeof(TimingPolicyMode) == 1u);
+
+[[nodiscard]] constexpr bool IsValidTimingPolicyMode(TimingPolicyMode mode) noexcept {
+    return mode == TimingPolicyMode::CpuAndGpu || mode == TimingPolicyMode::CpuOnly;
+}
 
 struct QualityPolicy {
     static constexpr uint32_t kDefaultWindowFrames = 60u;
@@ -496,5 +544,162 @@ struct PolicyValidationError {
 
 [[nodiscard]] bool ValidateQualityPolicy(const QualityPolicy& policy, Span<const DependencyGroupSpec> groups,
                                          PolicyValidationError& outError) noexcept;
+
+[[nodiscard]] constexpr bool IsFiniteDoubleQuality(double v) noexcept {
+    return v >= -std::numeric_limits<double>::max() && v <= std::numeric_limits<double>::max();
+}
+
+[[nodiscard]] constexpr bool IsValidGroupCandidatePlan(const GroupCandidatePlan& plan) noexcept {
+    return IsValidQualityTier(plan.tier) && !plan.unboundedCapacity &&
+           plan.sharedRefCount <= static_cast<uint32_t>(GroupCandidatePlan::kMaxSharedRefs);
+}
+
+[[nodiscard]] constexpr bool IsValidDependencyGroupHeader(const DependencyGroupSpec& group) noexcept {
+    if (group.stableKey == 0u || group.dependencyGroupId == 0u ||
+        group.parentGroupId == group.dependencyGroupId) {
+        return false;
+    }
+    if (group.hasActiveOldPool && !IsValidQualityTier(group.currentActiveTier)) {
+        return false;
+    }
+    for (size_t t = 0u; t < static_cast<size_t>(QualityTier::Count); ++t) {
+        if (group.plans[t].unboundedCapacity ||
+            group.plans[t].sharedRefCount > static_cast<uint32_t>(GroupCandidatePlan::kMaxSharedRefs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] constexpr bool IsValidQualityPolicyHeader(const QualityPolicy& policy) noexcept {
+    if (policy.policyVersion == 0u || !IsValidQualityPolicyMode(policy.mode) ||
+        !IsValidTimingPolicyMode(policy.timingMode)) {
+        return false;
+    }
+    if (!IsValidQualityTier(policy.userMaxTier) || !IsValidQualityTier(policy.userMinTier) ||
+        !IsValidQualityTier(policy.lockedTier)) {
+        return false;
+    }
+    if (static_cast<uint8_t>(policy.userMaxTier) > static_cast<uint8_t>(policy.userMinTier)) {
+        return false;
+    }
+    if (policy.windowFrameCount == 0u || policy.windowFrameCount > QualityPolicy::kMaxWindowFrames) {
+        return false;
+    }
+    if (!IsFiniteDoubleQuality(policy.downgradeRatioThreshold) ||
+        !IsFiniteDoubleQuality(policy.upgradeRatioThreshold) || !(policy.upgradeRatioThreshold > 0.0) ||
+        !(policy.upgradeRatioThreshold < policy.downgradeRatioThreshold)) {
+        return false;
+    }
+    if (policy.downgradeConsecutiveWindows == 0u || policy.upgradeConsecutiveWindows == 0u) {
+        return false;
+    }
+    if (policy.hasCostTarget) {
+        if (!IsFiniteDoubleQuality(policy.cpuTargetMs) || !(policy.cpuTargetMs > 0.0)) {
+            return false;
+        }
+        if (policy.timingMode == TimingPolicyMode::CpuAndGpu &&
+            (!IsFiniteDoubleQuality(policy.gpuTargetMs) || !(policy.gpuTargetMs > 0.0))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Layout & compile-time invariants for quality types.
+static_assert(std::is_trivially_copyable_v<VfxTierScalingBase>);
+static_assert(std::is_standard_layout_v<VfxTierScalingBase>);
+static_assert(std::is_trivially_copyable_v<VfxTierOverrideSpec>);
+static_assert(std::is_standard_layout_v<VfxTierOverrideSpec>);
+static_assert(std::is_trivially_copyable_v<VfxScaledConfig>);
+static_assert(std::is_standard_layout_v<VfxScaledConfig>);
+static_assert(std::is_trivially_copyable_v<SharedResourceRef>);
+static_assert(std::is_standard_layout_v<SharedResourceRef>);
+static_assert(std::is_trivially_copyable_v<GroupCandidatePlan>);
+static_assert(std::is_standard_layout_v<GroupCandidatePlan>);
+static_assert(std::is_trivially_copyable_v<DependencyGroupSpec>);
+static_assert(std::is_standard_layout_v<DependencyGroupSpec>);
+static_assert(std::is_trivially_copyable_v<QualityPolicy>);
+static_assert(std::is_standard_layout_v<QualityPolicy>);
+static_assert(std::is_trivially_copyable_v<PolicyValidationError>);
+static_assert(std::is_standard_layout_v<PolicyValidationError>);
+static_assert(QualityPolicy::kDefaultWindowFrames == 60u && QualityPolicy::kMaxWindowFrames == 60u);
+static_assert(GroupCandidatePlan::kMaxSharedRefs == 4u);
+
+namespace quality_type_invariants {
+
+[[nodiscard]] constexpr bool VerifyQualityTypeInvariants() noexcept {
+    if (!IsValidQualityTier(QualityTier::High) || !IsValidQualityTier(QualityTier::Minimal) ||
+        IsValidQualityTier(QualityTier::Count) || IsValidQualityTier(static_cast<QualityTier>(99u))) {
+        return false;
+    }
+    if (!IsHigherQuality(QualityTier::High, QualityTier::Medium) ||
+        IsHigherQuality(QualityTier::Minimal, QualityTier::Low)) {
+        return false;
+    }
+    if (ClampTierByCeiling(QualityTier::High, QualityTier::Medium) != QualityTier::Medium ||
+        ClampTierByCeiling(QualityTier::Low, QualityTier::Medium) != QualityTier::Low ||
+        ClampTierByCeiling(static_cast<QualityTier>(99u), QualityTier::High) != QualityTier::Minimal) {
+        return false;
+    }
+    if (StepTierDown(QualityTier::High) != QualityTier::Medium ||
+        StepTierDown(QualityTier::Minimal) != QualityTier::Minimal ||
+        StepTierUp(QualityTier::Minimal) != QualityTier::Low || StepTierUp(QualityTier::High) != QualityTier::High ||
+        StepTierUp(QualityTier::Count) != QualityTier::Minimal) {
+        return false;
+    }
+    if (!IsValidBudgetDimension(BudgetDimension::TargetAttachments) ||
+        IsValidBudgetDimension(BudgetDimension::Count)) {
+        return false;
+    }
+    if (!IsValidQualityPolicyMode(QualityPolicyMode::AdaptiveAuto) ||
+        IsValidQualityPolicyMode(static_cast<QualityPolicyMode>(9u))) {
+        return false;
+    }
+    if (!IsValidTimingPolicyMode(TimingPolicyMode::CpuOnly) ||
+        IsValidTimingPolicyMode(static_cast<TimingPolicyMode>(9u))) {
+        return false;
+    }
+
+    uint64_t out = 0u;
+    if (CheckedAddU64(UINT64_MAX, 1u, out) || CheckedMulU64(UINT64_MAX, 2u, out) ||
+        !CheckedMulU64(64u, 128u, out) || out != 8192u) {
+        return false;
+    }
+
+    constexpr ResourceBudgetVector kCap = ResourceBudgetVector::Make(1000u, 500u, 250u, 10u, 20u, 30u, 2u);
+    constexpr ResourceBudgetVector kOverGpu = ResourceBudgetVector::Make(10u, 501u, 10u, 1u, 1u, 1u, 1u);
+    if (kCap.Get(BudgetDimension::Count) != 0u) {
+        return false;
+    }
+    BudgetDimension exceedDim = BudgetDimension::CpuResidentBytes;
+    uint64_t req = 0u;
+    uint64_t avail = 0u;
+    if (kOverGpu.FitsWithin(kCap, exceedDim, req, avail) || exceedDim != BudgetDimension::GpuTrackedBytes ||
+        req != 501u || avail != 500u) {
+        return false;
+    }
+    ResourceBudgetVector rem{};
+    if (!kCap.TrySubtractClampedCheck(ResourceBudgetVector::Make(1000u, 500u, 250u, 10u, 20u, 30u, 2u), rem, exceedDim,
+                                      req, avail) ||
+        rem.Get(BudgetDimension::CpuResidentBytes) != 0u) {
+        return false;
+    }
+
+    if (!IsValidQualityPolicyHeader(QualityPolicy{})) {
+        return false;
+    }
+    QualityPolicy badPolicy{};
+    badPolicy.userMaxTier = QualityTier::Low;
+    badPolicy.userMinTier = QualityTier::High;
+    if (IsValidQualityPolicyHeader(badPolicy)) {
+        return false;
+    }
+    return true;
+}
+
+static_assert(VerifyQualityTypeInvariants());
+
+} // namespace quality_type_invariants
 
 } // namespace nova::presentation::quality

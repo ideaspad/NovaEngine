@@ -111,8 +111,73 @@ bool Exercise(HeapAllocator& heap) noexcept {
     Log("post_font_stable", postStable);
     CHECK(postStable.hits > postFont.hits && postStable.creates == postFont.creates);
     CHECK(postStable.retiredPendingCount == 0u && postStable.reclaims == postStable.invalidations);
+
+    // Invalidate while the just-rendered frame's submission is still in-flight:
+    // views must enter the deferred retirement queue until the GPU fence completes.
+    CHECK(postStable.activeCount > 0u);
+    app.InvalidateExternalTextureViews();
+    const auto inFlightInv = app.ExternalViewStats();
+    Log("in_flight_invalidate", inFlightInv);
+    CHECK(inFlightInv.activeCount == 0u);
+    CHECK(inFlightInv.invalidations >= postStable.invalidations + postStable.activeCount);
+    CHECK(inFlightInv.retiredPendingCount > 0u);
+    CHECK(inFlightInv.reclaims < inFlightInv.invalidations);
+
+    // Repeated invalidation when no views are active must be an idempotent no-op.
+    app.InvalidateExternalTextureViews();
+    const auto repeatInv = app.ExternalViewStats();
+    CHECK(repeatInv.activeCount == 0u);
+    CHECK(repeatInv.invalidations == inFlightInv.invalidations);
+    CHECK(repeatInv.retiredPendingCount == inFlightInv.retiredPendingCount);
+    CHECK(repeatInv.reclaims == inFlightInv.reclaims);
+
+    // Completing the in-flight fence and rendering must drain retired views and allocate fresh ones.
+    dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
+    CHECK(app.RenderFrame().IsOk());
+    const auto afterReclaim = app.ExternalViewStats();
+    Log("after_in_flight_reclaim", afterReclaim);
+    CHECK(afterReclaim.activeCount > 0u);
+    CHECK(afterReclaim.creates > postStable.creates);
+    CHECK(afterReclaim.lastGeneration > postStable.lastGeneration);
+    CHECK(afterReclaim.retiredPendingCount == 0u);
+    CHECK(afterReclaim.reclaims == afterReclaim.invalidations);
+
+    // Second consecutive font completion bump must advance generation again cleanly.
+    dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
+    SimulateFontCompletion();
+    CHECK(app.RenderFrame().IsOk());
+    const auto postFont2 = app.ExternalViewStats();
+    Log("change_font_generation_2", postFont2);
+    CHECK(postFont2.invalidations >= afterReclaim.invalidations + afterReclaim.activeCount);
+    CHECK(postFont2.lastGeneration > afterReclaim.lastGeneration);
+    CHECK(postFont2.activeCount > 0u);
+    dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
+    CHECK(app.RenderFrame().IsOk());
+    const auto postFont2Stable = app.ExternalViewStats();
+    CHECK(postFont2Stable.retiredPendingCount == 0u &&
+          postFont2Stable.reclaims == postFont2Stable.invalidations);
+
+    // Device-lost + RebindDevice must cleanly retire old views and recover rendering with zero leaks.
+    dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
+    app.OnDeviceLost();
+    CHECK(app.IsDeviceLost());
+    CHECK(app.RebindDevice(&dev).IsOk());
+    CHECK(!app.IsDeviceLost());
+    CHECK(app.RenderFrame().IsOk());
+    const auto afterRebind = app.ExternalViewStats();
+    Log("after_rebind", afterRebind);
+    CHECK(afterRebind.activeCount > 0u);
+    dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
+    CHECK(app.RenderFrame().IsOk());
+    const auto afterRebindStable = app.ExternalViewStats();
+    CHECK(afterRebindStable.retiredPendingCount == 0u &&
+          afterRebindStable.reclaims == afterRebindStable.invalidations);
+
     dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
     app.Shutdown();
+    app.Shutdown(); // Idempotent repeated shutdown.
+    const auto afterShutdown = app.ExternalViewStats();
+    CHECK(afterShutdown.activeCount == 0u && afterShutdown.retiredPendingCount == 0u);
     CHECK(invalidated);
     return true;
 }
@@ -121,9 +186,11 @@ bool Exercise(HeapAllocator& heap) noexcept {
 int main() {
     nova::HeapAllocator heap;
     const bool ok = Exercise(heap);
-    printf("heap blocks=%zu bytes=%zu invalid=%zu\n", static_cast<size_t>(heap.ActiveCount()),
-           static_cast<size_t>(heap.ActiveBytes()), static_cast<size_t>(heap.InvalidDeallocationCount()));
-    if (!ok || heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u || heap.InvalidDeallocationCount() != 0u) {
+    printf("heap blocks=%zu bytes=%zu invalid=%zu cross=%zu\n", static_cast<size_t>(heap.ActiveCount()),
+           static_cast<size_t>(heap.ActiveBytes()), static_cast<size_t>(heap.InvalidDeallocationCount()),
+           static_cast<size_t>(heap.CrossContextDeallocationCount()));
+    if (!ok || heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u || heap.InvalidDeallocationCount() != 0u ||
+        heap.CrossContextDeallocationCount() != 0u) {
         return 1;
     }
     printf("PASS external_view_lifetime\n");

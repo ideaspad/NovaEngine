@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 
 #include "sequence/error.hpp"
 #include "sequence/span.hpp"
@@ -18,22 +20,52 @@ enum class TargetFormat : uint8_t {
     D32Float = 4,
     S8Uint = 5,
 };
+static_assert(sizeof(TargetFormat) == 1u);
+
+[[nodiscard]] constexpr bool IsValidTargetFormat(TargetFormat format) noexcept {
+    return static_cast<uint8_t>(format) <= static_cast<uint8_t>(TargetFormat::S8Uint);
+}
+
+[[nodiscard]] constexpr bool IsColorTargetFormat(TargetFormat format) noexcept {
+    return format == TargetFormat::RGBA8Unorm || format == TargetFormat::RGBA8Srgb;
+}
+
+[[nodiscard]] constexpr bool IsDepthStencilFormat(TargetFormat format) noexcept {
+    return format == TargetFormat::D24UnormS8Uint || format == TargetFormat::D32Float ||
+           format == TargetFormat::S8Uint;
+}
 
 enum class TargetColorEncoding : uint8_t {
     Linear = 0,
     Srgb = 1,
 };
+static_assert(sizeof(TargetColorEncoding) == 1u);
+
+[[nodiscard]] constexpr bool IsValidTargetColorEncoding(TargetColorEncoding enc) noexcept {
+    return enc == TargetColorEncoding::Linear || enc == TargetColorEncoding::Srgb;
+}
 
 enum class TargetAlphaMode : uint8_t {
     Premultiplied = 0,
     Straight = 1,
 };
+static_assert(sizeof(TargetAlphaMode) == 1u);
+
+[[nodiscard]] constexpr bool IsValidTargetAlphaMode(TargetAlphaMode mode) noexcept {
+    return mode == TargetAlphaMode::Premultiplied || mode == TargetAlphaMode::Straight;
+}
 
 enum class TargetRetentionPolicy : uint8_t {
     Transient = 0,
     Persistent = 1,
     HistoryDoubleBuffered = 2,
 };
+static_assert(sizeof(TargetRetentionPolicy) == 1u);
+
+[[nodiscard]] constexpr bool IsValidTargetRetentionPolicy(TargetRetentionPolicy policy) noexcept {
+    return policy == TargetRetentionPolicy::Transient || policy == TargetRetentionPolicy::Persistent ||
+           policy == TargetRetentionPolicy::HistoryDoubleBuffered;
+}
 
 // Explicit usage bitmask (target-backends.md §1, §2).
 // Never implicitly inject CopySrc, CopyDst, or Sampled.
@@ -45,6 +77,18 @@ enum class TargetUsageFlags : uint32_t {
     CopySrc = 1u << 3,
     CopyDst = 1u << 4,
 };
+static_assert(sizeof(TargetUsageFlags) == 4u);
+
+inline constexpr uint32_t kValidTargetUsageMask = static_cast<uint32_t>(TargetUsageFlags::ColorAttachment) |
+                                                  static_cast<uint32_t>(TargetUsageFlags::DepthStencilAttachment) |
+                                                  static_cast<uint32_t>(TargetUsageFlags::Sampled) |
+                                                  static_cast<uint32_t>(TargetUsageFlags::CopySrc) |
+                                                  static_cast<uint32_t>(TargetUsageFlags::CopyDst);
+static_assert(kValidTargetUsageMask == 0x1Fu);
+
+[[nodiscard]] constexpr bool IsValidTargetUsageFlags(TargetUsageFlags usage) noexcept {
+    return (static_cast<uint32_t>(usage) & ~kValidTargetUsageMask) == 0u;
+}
 
 [[nodiscard]] constexpr TargetUsageFlags operator|(TargetUsageFlags a, TargetUsageFlags b) noexcept {
     return static_cast<TargetUsageFlags>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
@@ -62,6 +106,16 @@ enum class SubresourceAspect : uint8_t {
     Depth = 1u << 1,
     Stencil = 1u << 2,
 };
+static_assert(sizeof(SubresourceAspect) == 1u);
+
+inline constexpr uint8_t kValidSubresourceAspectMask = static_cast<uint8_t>(SubresourceAspect::Color) |
+                                                       static_cast<uint8_t>(SubresourceAspect::Depth) |
+                                                       static_cast<uint8_t>(SubresourceAspect::Stencil);
+static_assert(kValidSubresourceAspectMask == 0x07u);
+
+[[nodiscard]] constexpr bool IsValidSubresourceAspect(SubresourceAspect aspects) noexcept {
+    return (static_cast<uint8_t>(aspects) & ~kValidSubresourceAspectMask) == 0u;
+}
 
 [[nodiscard]] constexpr SubresourceAspect operator|(SubresourceAspect a, SubresourceAspect b) noexcept {
     return static_cast<SubresourceAspect>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
@@ -83,7 +137,8 @@ struct SubresourceRange {
 
     [[nodiscard]] constexpr bool IsValid() const noexcept {
         return mipCount > 0u && layerCount > 0u && aspects != SubresourceAspect::None &&
-               baseMip <= (UINT32_MAX - mipCount) && baseLayer <= (UINT32_MAX - layerCount);
+               IsValidSubresourceAspect(aspects) && baseMip <= (UINT32_MAX - mipCount) &&
+               baseLayer <= (UINT32_MAX - layerCount);
     }
 
     [[nodiscard]] constexpr bool Overlaps(const SubresourceRange& other) const noexcept {
@@ -241,6 +296,21 @@ enum class LeaseAccessKind : uint8_t {
     ReadCopySrc = 2,
     SnapshotHold = 3,
 };
+static_assert(sizeof(LeaseAccessKind) == 1u);
+
+[[nodiscard]] constexpr bool IsValidLeaseAccessKind(LeaseAccessKind kind) noexcept {
+    return static_cast<uint8_t>(kind) <= static_cast<uint8_t>(LeaseAccessKind::SnapshotHold);
+}
+
+[[nodiscard]] constexpr bool IsValidTargetSampleCount(uint32_t sampleCount) noexcept {
+    return sampleCount == 1u || sampleCount == 2u || sampleCount == 4u || sampleCount == 8u;
+}
+
+[[nodiscard]] constexpr bool IsValidTargetDeviceCapabilities(const TargetDeviceCapabilities& caps) noexcept {
+    return caps.maxTextureDimension2D > 0u && (caps.sampleCountMask & 0x0Fu) != 0u &&
+           caps.readbackRowAlignmentBytes > 0u && caps.readbackOffsetAlignmentBytes > 0u &&
+           caps.maxSingleAllocationBytes > 0u;
+}
 
 // Per-consumer frame lease bound to an exact target identity (camera-target.md §4).
 struct FrameLease {
@@ -300,20 +370,54 @@ struct PremulColorRGBA8 {
     return 0u;
 }
 
-[[nodiscard]] inline Result<uint64_t> CheckedMulU64(uint64_t a, uint64_t b) noexcept {
+[[nodiscard]] constexpr bool TryMulU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a != 0u && b > (UINT64_MAX / a)) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool TryAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > (UINT64_MAX - a)) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] constexpr bool TryAlignUpU64(uint64_t value, uint64_t alignment, uint64_t& out) noexcept {
+    if (alignment == 0u) {
+        return false;
+    }
+    if (alignment == 1u) {
+        out = value;
+        return true;
+    }
+    const uint64_t rem = value % alignment;
+    if (rem == 0u) {
+        out = value;
+        return true;
+    }
+    return TryAddU64(value, alignment - rem, out);
+}
+
+[[nodiscard]] inline Result<uint64_t> CheckedMulU64(uint64_t a, uint64_t b) noexcept {
+    uint64_t prod = 0u;
+    if (!TryMulU64(a, b, prod)) {
         return Result<uint64_t>::Failure(
             Error{ErrorCode::SizeOverflow, StringView("Targets.Math"), StringView("uint64 multiplication overflow"), 0});
     }
-    return Result<uint64_t>::Success(a * b);
+    return Result<uint64_t>::Success(prod);
 }
 
 [[nodiscard]] inline Result<uint64_t> CheckedAddU64(uint64_t a, uint64_t b) noexcept {
-    if (b > (UINT64_MAX - a)) {
+    uint64_t sum = 0u;
+    if (!TryAddU64(a, b, sum)) {
         return Result<uint64_t>::Failure(
             Error{ErrorCode::SizeOverflow, StringView("Targets.Math"), StringView("uint64 addition overflow"), 0});
     }
-    return Result<uint64_t>::Success(a + b);
+    return Result<uint64_t>::Success(sum);
 }
 
 [[nodiscard]] inline Result<uint64_t> CheckedAlignUpU64(uint64_t value, uint64_t alignment) noexcept {
@@ -321,14 +425,12 @@ struct PremulColorRGBA8 {
         return Result<uint64_t>::Failure(
             Error{ErrorCode::InvalidAlignment, StringView("Targets.Math"), StringView("alignment must be non-zero"), 0});
     }
-    if (alignment == 1u) {
-        return Result<uint64_t>::Success(value);
+    uint64_t aligned = 0u;
+    if (!TryAlignUpU64(value, alignment, aligned)) {
+        return Result<uint64_t>::Failure(
+            Error{ErrorCode::SizeOverflow, StringView("Targets.Math"), StringView("uint64 addition overflow"), 0});
     }
-    const uint64_t rem = value % alignment;
-    if (rem == 0u) {
-        return Result<uint64_t>::Success(value);
-    }
-    return CheckedAddU64(value, alignment - rem);
+    return Result<uint64_t>::Success(aligned);
 }
 
 // Computes total byte size of a RenderTextureDesc (color + optional depth-stencil)
@@ -395,20 +497,23 @@ struct PremulColorRGBA8 {
         return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Targets.Desc"),
                                            StringView("Tier-1 RenderTexture requires RGBA8Unorm color format"), 0});
     }
+    if (!IsValidTargetColorEncoding(desc.colorEncoding) || !IsValidTargetAlphaMode(desc.alphaMode) ||
+        !IsValidTargetRetentionPolicy(desc.retention)) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Targets.Desc"),
+                                           StringView("invalid colorEncoding, alphaMode, or retention policy enum"), 0});
+    }
     if (desc.width > caps.maxTextureDimension2D || desc.height > caps.maxTextureDimension2D) {
         return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("Targets.Desc"),
                                            StringView("RenderTexture dimensions exceed device maxTextureDimension2D"), 0});
     }
     // Check sample count bitmask (1, 2, 4, 8 -> mask bit 1, 2, 4, 8).
-    const bool validSampleNum =
-        (desc.sampleCount == 1u || desc.sampleCount == 2u || desc.sampleCount == 4u || desc.sampleCount == 8u);
-    if (!validSampleNum || (caps.sampleCountMask & desc.sampleCount) == 0u) {
+    if (!IsValidTargetSampleCount(desc.sampleCount) || (caps.sampleCountMask & desc.sampleCount) == 0u) {
         return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Targets.Desc"),
                                            StringView("requested sampleCount not supported by device"), 0});
     }
-    if (desc.usage == TargetUsageFlags::None) {
+    if (desc.usage == TargetUsageFlags::None || !IsValidTargetUsageFlags(desc.usage)) {
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Targets.Desc"),
-                                           StringView("RenderTexture usage flags cannot be empty"), 0});
+                                           StringView("RenderTexture usage flags empty or contain unknown bits"), 0});
     }
     if (HasUsage(desc.usage, TargetUsageFlags::ColorAttachment) &&
         (!caps.supportsRgba8RenderAttachment || !caps.supportsRgba8Blendable)) {
@@ -428,9 +533,15 @@ struct PremulColorRGBA8 {
         return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Targets.Desc"),
                                            StringView("device lacks RGBA8 copyDst capability"), 0});
     }
-    if (desc.hasDepthStencil && !caps.supportsDepthStencil) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Targets.Desc"),
-                                           StringView("device lacks depth-stencil attachment capability"), 0});
+    if (desc.hasDepthStencil) {
+        if (!IsDepthStencilFormat(desc.depthStencilFormat)) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Targets.Desc"),
+                                               StringView("invalid depth-stencil format"), 0});
+        }
+        if (!caps.supportsDepthStencil) {
+            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Targets.Desc"),
+                                               StringView("device lacks depth-stencil attachment capability"), 0});
+        }
     }
 
     const Result<uint64_t> bytesRes = ComputeTargetTotalBytesChecked(desc);
@@ -504,7 +615,9 @@ struct PremulColorRGBA8 {
 
 // ---- Premultiplied Alpha Group Compositing (V13 / V16) ----------------------
 
-[[nodiscard]] inline constexpr float Clamp01(float v) noexcept { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+[[nodiscard]] inline constexpr float Clamp01(float v) noexcept {
+    return !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
 
 // Premultiplied Porter-Duff Source-Over: out = src + dst * (1 - src.a).
 [[nodiscard]] inline constexpr PremulColorRGBA BlendPremulOver(PremulColorRGBA dst, PremulColorRGBA src) noexcept {
@@ -571,10 +684,128 @@ struct PremulColorRGBA8 {
 }
 
 // Computes backend-specific native scissor Y for WebGL2/GLES3 vs top-left backends (target-backends.md §4, §7).
+// Clamps to 0 on out-of-bounds logical rect to prevent unsigned underflow.
 [[nodiscard]] inline constexpr uint32_t ComputeWebGL2NativeScissorY(uint32_t targetHeight, uint32_t logicalY,
                                                                     uint32_t logicalHeight,
                                                                     bool isDefaultFramebuffer) noexcept {
-    return isDefaultFramebuffer ? (targetHeight - logicalY - logicalHeight) : logicalY;
+    if (!isDefaultFramebuffer) {
+        return logicalY;
+    }
+    if (logicalY >= targetHeight || logicalHeight > (targetHeight - logicalY)) {
+        return 0u;
+    }
+    return (targetHeight - logicalY) - logicalHeight;
 }
+
+// Layout & compile-time invariants for target types.
+static_assert(std::is_trivially_copyable_v<SubresourceRange>);
+static_assert(std::is_standard_layout_v<SubresourceRange>);
+static_assert(std::is_trivially_copyable_v<PixelSubRect>);
+static_assert(std::is_standard_layout_v<PixelSubRect>);
+static_assert(sizeof(PixelSubRect) == 16u);
+static_assert(std::is_trivially_copyable_v<RenderTextureDesc>);
+static_assert(std::is_standard_layout_v<RenderTextureDesc>);
+static_assert(std::is_trivially_copyable_v<TargetDeviceCapabilities>);
+static_assert(std::is_standard_layout_v<TargetDeviceCapabilities>);
+static_assert(std::is_trivially_copyable_v<LogicalTargetHandle>);
+static_assert(std::is_standard_layout_v<LogicalTargetHandle>);
+static_assert(sizeof(LogicalTargetHandle) == 16u);
+static_assert(std::is_trivially_copyable_v<SubmissionFenceToken>);
+static_assert(std::is_standard_layout_v<SubmissionFenceToken>);
+static_assert(sizeof(SubmissionFenceToken) == 16u);
+static_assert(std::is_trivially_copyable_v<PhysicalAllocationId>);
+static_assert(std::is_standard_layout_v<PhysicalAllocationId>);
+static_assert(sizeof(PhysicalAllocationId) == 8u);
+static_assert(std::is_trivially_copyable_v<TargetVersionIdentity>);
+static_assert(std::is_standard_layout_v<TargetVersionIdentity>);
+static_assert(std::is_trivially_copyable_v<FrameLease>);
+static_assert(std::is_standard_layout_v<FrameLease>);
+static_assert(std::is_trivially_copyable_v<ReadbackFootprint>);
+static_assert(std::is_standard_layout_v<ReadbackFootprint>);
+static_assert(std::is_trivially_copyable_v<PremulColorRGBA>);
+static_assert(std::is_standard_layout_v<PremulColorRGBA>);
+static_assert(sizeof(PremulColorRGBA) == 16u);
+static_assert(std::is_trivially_copyable_v<PremulColorRGBA8>);
+static_assert(std::is_standard_layout_v<PremulColorRGBA8>);
+static_assert(sizeof(PremulColorRGBA8) == 4u);
+
+namespace target_type_invariants {
+
+[[nodiscard]] constexpr bool VerifyTargetTypeInvariants() noexcept {
+    if (!IsValidTargetFormat(TargetFormat::RGBA8Unorm) || IsValidTargetFormat(static_cast<TargetFormat>(99u)) ||
+        !IsColorTargetFormat(TargetFormat::RGBA8Unorm) || IsColorTargetFormat(TargetFormat::D24UnormS8Uint) ||
+        !IsDepthStencilFormat(TargetFormat::D24UnormS8Uint) || IsDepthStencilFormat(TargetFormat::RGBA8Unorm)) {
+        return false;
+    }
+    if (!IsValidTargetUsageFlags(TargetUsageFlags::ColorAttachment | TargetUsageFlags::Sampled) ||
+        IsValidTargetUsageFlags(static_cast<TargetUsageFlags>(1u << 10))) {
+        return false;
+    }
+    if (!IsValidSubresourceAspect(SubresourceAspect::Color | SubresourceAspect::Depth) ||
+        IsValidSubresourceAspect(static_cast<SubresourceAspect>(0x80u))) {
+        return false;
+    }
+    if (!IsValidTargetSampleCount(1u) || !IsValidTargetSampleCount(8u) || IsValidTargetSampleCount(3u) ||
+        IsValidTargetSampleCount(0u)) {
+        return false;
+    }
+    if (!IsValidTargetDeviceCapabilities(TargetDeviceCapabilities{})) {
+        return false;
+    }
+    if (!IsValidLeaseAccessKind(LeaseAccessKind::SnapshotHold) ||
+        IsValidLeaseAccessKind(static_cast<LeaseAccessKind>(9u))) {
+        return false;
+    }
+
+    // SubresourceRange overflow & unknown-aspect rejection.
+    constexpr SubresourceRange kGoodSub{0u, 1u, 0u, 1u, SubresourceAspect::Color};
+    constexpr SubresourceRange kOverflowMip{UINT32_MAX, 2u, 0u, 1u, SubresourceAspect::Color};
+    constexpr SubresourceRange kBadAspect{0u, 1u, 0u, 1u, static_cast<SubresourceAspect>(0x80u)};
+    if (!kGoodSub.IsValid() || kOverflowMip.IsValid() || kBadAspect.IsValid() || kGoodSub.Overlaps(kBadAspect)) {
+        return false;
+    }
+
+    // PixelSubRect overflow-safe containment.
+    constexpr PixelSubRect kOverflowRect{UINT32_MAX, 0u, 2u, 1u};
+    constexpr PixelSubRect kEmptyRect{0u, 0u, 0u, 4u};
+    constexpr PixelSubRect kValidRect{4u, 4u, 8u, 8u};
+    if (kOverflowRect.IsContainedIn(64u, 64u) || kEmptyRect.IsContainedIn(64u, 64u) ||
+        !kValidRect.IsContainedIn(12u, 12u) || kValidRect.IsContainedIn(11u, 12u)) {
+        return false;
+    }
+
+    // Checked U64 arithmetic & alignment overflow guards.
+    uint64_t out = 0u;
+    if (TryMulU64(UINT64_MAX, 2u, out) || TryAddU64(UINT64_MAX, 1u, out) || TryAlignUpU64(16u, 0u, out) ||
+        TryAlignUpU64(UINT64_MAX, 256u, out) || !TryAlignUpU64(257u, 256u, out) || out != 512u) {
+        return false;
+    }
+
+    // NaN/Inf-safe Clamp01 & WebGL2 scissor underflow guard.
+    if (Clamp01(std::numeric_limits<float>::quiet_NaN()) != 0.0f ||
+        Clamp01(-std::numeric_limits<float>::infinity()) != 0.0f ||
+        Clamp01(std::numeric_limits<float>::infinity()) != 1.0f || Clamp01(0.5f) != 0.5f) {
+        return false;
+    }
+    if (ComputeWebGL2NativeScissorY(129u, 3u, 5u, true) != 121u ||
+        ComputeWebGL2NativeScissorY(129u, 3u, 5u, false) != 3u ||
+        ComputeWebGL2NativeScissorY(10u, 8u, 5u, true) != 0u ||
+        ComputeWebGL2NativeScissorY(10u, 12u, 1u, true) != 0u) {
+        return false;
+    }
+
+    // Premul blending sanity check.
+    constexpr PremulColorRGBA kHalf{0.5f, 0.0f, 0.0f, 0.5f};
+    constexpr PremulColorRGBA kTwo = BlendPremulOver(kHalf, kHalf);
+    if (kTwo.a != 0.75f || ApplyGroupOpacityPremul(kTwo, 0.5f).a != 0.375f ||
+        ApplyGroupOpacityPremul(kTwo, std::numeric_limits<float>::quiet_NaN()).a != 0.0f) {
+        return false;
+    }
+    return true;
+}
+
+static_assert(VerifyTargetTypeInvariants());
+
+} // namespace target_type_invariants
 
 } // namespace nova::presentation::targets
