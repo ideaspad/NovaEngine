@@ -3663,6 +3663,14 @@ struct StagedUiHotReloadBatch {
     bool themePrepared = false;
     ui::UiFixedText<64> targetThemeId{};
     Array<ui::UiFixedText<64>> newlyRegisteredThemes{};
+    bool hasActiveThemeReplacement = false;
+    uint64_t stagedActiveThemeGeneration = 0u;
+    ui::UiFixedText<64> activeReplaceThemeId{};
+    Array<ui::UiThemeToken> activeReplaceTokens{};
+    String activeReplaceStylesheet{};
+    bool activeReplaceApplyStylesheet = false;
+    bool activeReplaceIsInlineStylesheet = false;
+    bool activeReplaceVerifyCriticalHitTargets = true;
     bool hasFont = false;
     ui::UiFixedText<64> fontFamily{};
     Array<uint8_t> fontBytes{};
@@ -3679,6 +3687,14 @@ struct StagedUiHotReloadBatch {
         themePrepared = false;
         targetThemeId.Clear();
         newlyRegisteredThemes.Reset();
+        hasActiveThemeReplacement = false;
+        stagedActiveThemeGeneration = 0u;
+        activeReplaceThemeId.Clear();
+        activeReplaceTokens.Reset();
+        activeReplaceStylesheet.Release();
+        activeReplaceApplyStylesheet = false;
+        activeReplaceIsInlineStylesheet = false;
+        activeReplaceVerifyCriticalHitTargets = true;
         hasFont = false;
         fontFamily.Clear();
         fontBytes.Reset();
@@ -4490,6 +4506,58 @@ struct ParsedProjectTheme {
     }
 }
 
+[[nodiscard]] ui::UiThemeDescriptor BuildThemeDescriptorFromParsed(const ParsedProjectTheme& pt) noexcept {
+    ui::UiThemeDescriptor desc{};
+    desc.themeId = pt.themeId.View();
+    desc.tokens = Span<const ui::UiThemeToken>(pt.tokens.Data(), pt.tokens.Size());
+    desc.stylesheetPathOrContent = pt.stylesheet.View();
+    desc.applyStylesheet = pt.applyStylesheet;
+    desc.isInlineStylesheet = pt.isInlineStylesheet;
+    desc.verifyCriticalHitTargets = pt.verifyCriticalHitTargets;
+    return desc;
+}
+
+[[nodiscard]] Result<void> ValidateParsedThemeBasics(const ParsedProjectTheme& pt) noexcept {
+    if (pt.themeId.IsEmpty() || pt.themeId.View().Size() >= 64u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid themeId", 160u));
+    }
+    if (pt.tokens.Size() > 128u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "theme token count exceeds max 128", 160u));
+    }
+    for (size_t i = 0u; i < pt.tokens.Size(); ++i) {
+        for (size_t j = 0u; j < i; ++j) {
+            if (pt.tokens.Data()[j].name.Equals(pt.tokens.Data()[i].name.View())) {
+                return Result<void>::Failure(MakeRuntimeError(ErrorCode::DuplicateKey, "duplicate theme token name", 160u));
+            }
+        }
+    }
+    if (pt.applyStylesheet) {
+        if (pt.stylesheet.View().IsEmpty()) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "empty theme stylesheet", 160u));
+        }
+        if (!pt.isInlineStylesheet && pt.stylesheet.View().Size() >= 128u) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "theme stylesheet path too long", 160u));
+        }
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] bool MakePreflightProbeThemeId(const ui::UiWindowStack& stack, ui::UiFixedText<64>& outProbeId) noexcept {
+    char buf[64]{};
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        const int n = snprintf(buf, sizeof(buf), "__nova_replace_preflight_%u", static_cast<unsigned>(i));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) {
+            return false;
+        }
+        const StringView candidate(buf, static_cast<size_t>(n));
+        if (!stack.HasTheme(candidate)) {
+            outProbeId.Assign(candidate);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeConfigJsonUtf8) noexcept {
@@ -4526,7 +4594,23 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
         }
     }
 
-    // Atomically register all newly parsed themes; unregister them on ANY registration or activation failure (CORE-49 G-01a).
+    // Detect if the batch updates the currently active theme ID in-place (CORE-49 G-01b).
+    const ui::UiFixedText<64> activeThemeId = impl->uiWindowStack.GetThemeState().activeThemeId;
+    size_t activeReplaceIdx = parsedThemes.Size();
+    for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+        if (!activeThemeId.IsEmpty() && parsedThemes.Data()[i].themeId.Equals(activeThemeId.View())) {
+            activeReplaceIdx = i;
+            break;
+        }
+    }
+    if (activeReplaceIdx < parsedThemes.Size()) {
+        const Result<void> basicCheck = ValidateParsedThemeBasics(parsedThemes.Data()[activeReplaceIdx]);
+        if (basicCheck.IsErr()) {
+            return basicCheck;
+        }
+    }
+
+    // Atomically register all newly parsed non-active themes; unregister them on ANY registration or activation failure (CORE-49 G-01a).
     Array<ui::UiFixedText<64>> newlyRegistered(impl->uiAllocator);
     if (!parsedThemes.IsEmpty() && !newlyRegistered.Reserve(parsedThemes.Size())) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "theme batch reserve OOM", 160u));
@@ -4537,21 +4621,40 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
         }
     };
     for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+        if (i == activeReplaceIdx) {
+            continue;
+        }
         const ParsedProjectTheme& pt = parsedThemes.Data()[i];
-        ui::UiThemeDescriptor desc{};
-        desc.themeId = pt.themeId.View();
-        desc.tokens = Span<const ui::UiThemeToken>(pt.tokens.Data(), pt.tokens.Size());
-        desc.stylesheetPathOrContent = pt.stylesheet.View();
-        desc.applyStylesheet = pt.applyStylesheet;
-        desc.isInlineStylesheet = pt.isInlineStylesheet;
-        desc.verifyCriticalHitTargets = pt.verifyCriticalHitTargets;
-
+        const ui::UiThemeDescriptor desc = BuildThemeDescriptorFromParsed(pt);
         const Result<void> regRes = impl->uiWindowStack.RegisterTheme(desc);
         if (regRes.IsErr()) {
             rollbackNewlyRegistered();
             return regRes;
         }
         (void)newlyRegistered.TryPushBack(pt.themeId);
+    }
+
+    const bool inPlaceActiveReplace =
+        (activeReplaceIdx < parsedThemes.Size()) && (!hasDefaultTheme || defaultTheme.Equals(activeThemeId.View()));
+    if (inPlaceActiveReplace) {
+        // Transactional in-place ReplaceTheme on the currently active theme ID:
+        // preserves prior active theme atomically on invalid stylesheet/token/hit-target failure!
+        const ui::UiThemeDescriptor activeDesc = BuildThemeDescriptorFromParsed(parsedThemes.Data()[activeReplaceIdx]);
+        const Result<void> repRes = impl->uiWindowStack.ReplaceTheme(activeDesc);
+        if (repRes.IsErr()) {
+            rollbackNewlyRegistered();
+            impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
+                           repRes.GetError().message, repRes.GetError().code);
+            return repRes;
+        }
+        if (impl->renderer.IsInitialized()) {
+            impl->renderer.InvalidateAllExternalTextureViews();
+        }
+        impl->CancelHudPress();
+        (void)impl->uiWindowStack.Update(0.0);
+        impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Ui"), StringView("rt.theme_applied"),
+                       activeThemeId.View());
+        return Result<void>::Success();
     }
 
     if (hasDefaultTheme) {
@@ -4570,6 +4673,11 @@ Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeCo
             impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
                            comm.GetError().message, comm.GetError().code);
             return comm;
+        }
+        if (activeReplaceIdx < parsedThemes.Size()) {
+            const ui::UiThemeDescriptor oldActiveDesc =
+                BuildThemeDescriptorFromParsed(parsedThemes.Data()[activeReplaceIdx]);
+            (void)impl->uiWindowStack.ReplaceTheme(oldActiveDesc);
         }
         if (impl->renderer.IsInitialized()) {
             impl->renderer.InvalidateAllExternalTextureViews();
@@ -4613,7 +4721,7 @@ namespace {
             return false;
         }
         const uint32_t numFonts = ReadBe32(bytes.Data() + 8u);
-        if (numFonts == 0u || numFonts > 4096u) {
+        if (numFonts == 0u || numFonts > 1024u) {
             return false;
         }
         return bytes.Size() >= 12u + static_cast<size_t>(numFonts) * 4u;
@@ -4625,7 +4733,8 @@ namespace {
             return false;
         }
         const uint32_t declaredLen = ReadBe32(bytes.Data() + 8u);
-        return declaredLen >= minHdr && static_cast<size_t>(declaredLen) <= bytes.Size();
+        const uint16_t numTables = ReadBe16(bytes.Data() + 12u);
+        return numTables > 0u && declaredLen >= minHdr && static_cast<size_t>(declaredLen) <= bytes.Size();
     }
     return false;
 }
@@ -4784,9 +4893,30 @@ Result<uint64_t> BeginRuntimeUiAssetHotReloadBatch(
         effectiveTargetTheme = parsedDefaultTheme;
     }
 
-    // 4. Stage deep copies of font bytes, atlas RGBA8 payloads, and retirement paths into the batch.
+    // 4. Stage deep copies of theme replacement, font bytes, atlas RGBA8 payloads, and retirement paths into the batch.
+    const ui::UiThemeState initialThemeState = impl->uiWindowStack.GetThemeState();
+    const ui::UiFixedText<64> activeThemeId = initialThemeState.activeThemeId;
+    size_t activeReplaceIdx = parsedThemes.Size();
+    for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+        if (!activeThemeId.IsEmpty() && parsedThemes.Data()[i].themeId.Equals(activeThemeId.View())) {
+            activeReplaceIdx = i;
+            break;
+        }
+    }
+    if (activeReplaceIdx < parsedThemes.Size()) {
+        const Result<void> basicCheck = ValidateParsedThemeBasics(parsedThemes.Data()[activeReplaceIdx]);
+        if (basicCheck.IsErr()) {
+            return Result<uint64_t>::Failure(basicCheck.GetError());
+        }
+    }
+    const bool isInPlaceActiveReplace =
+        (activeReplaceIdx < parsedThemes.Size()) &&
+        (effectiveTargetTheme.IsEmpty() || effectiveTargetTheme.Equals(activeThemeId.View()));
+
     StagedUiHotReloadBatch staged{};
     staged.newlyRegisteredThemes = Array<ui::UiFixedText<64>>(impl->uiAllocator);
+    staged.activeReplaceTokens = Array<ui::UiThemeToken>(impl->uiAllocator);
+    staged.activeReplaceStylesheet = String(impl->uiAllocator);
     staged.fontBytes = Array<uint8_t>(impl->uiAllocator);
     staged.atlases = Array<StagedUiHotReloadAtlas>(impl->uiAllocator);
     staged.retireAtlasPaths = Array<ui::UiFixedText<128>>(impl->uiAllocator);
@@ -4804,6 +4934,26 @@ Result<uint64_t> BeginRuntimeUiAssetHotReloadBatch(
 
     if (!parsedThemes.IsEmpty() && !staged.newlyRegisteredThemes.Reserve(parsedThemes.Size())) {
         return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload theme tracking OOM", 169u));
+    }
+    if (activeReplaceIdx < parsedThemes.Size()) {
+        const ParsedProjectTheme& pt = parsedThemes.Data()[activeReplaceIdx];
+        staged.hasActiveThemeReplacement = true;
+        staged.stagedActiveThemeGeneration = initialThemeState.themeGeneration;
+        staged.activeReplaceThemeId = pt.themeId;
+        staged.activeReplaceApplyStylesheet = pt.applyStylesheet;
+        staged.activeReplaceIsInlineStylesheet = pt.isInlineStylesheet;
+        staged.activeReplaceVerifyCriticalHitTargets = pt.verifyCriticalHitTargets;
+        if (!pt.tokens.IsEmpty()) {
+            if (!staged.activeReplaceTokens.Reserve(pt.tokens.Size())) {
+                return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload active theme tokens OOM", 169u));
+            }
+            for (size_t i = 0u; i < pt.tokens.Size(); ++i) {
+                (void)staged.activeReplaceTokens.TryPushBack(pt.tokens.Data()[i]);
+            }
+        }
+        if (pt.applyStylesheet && !staged.activeReplaceStylesheet.TryAssign(pt.stylesheet.View())) {
+            return abortBatch(MakeRuntimeError(ErrorCode::OutOfMemory, "hot-reload active theme stylesheet OOM", 169u));
+        }
     }
     if (hasFontPayload) {
         if (!staged.fontBytes.Reserve(fontBytes.Size())) {
@@ -4852,17 +5002,13 @@ Result<uint64_t> BeginRuntimeUiAssetHotReloadBatch(
         }
     }
 
-    // 5. Register candidate themes and run UiWindowStack::PrepareThemeSwitch (rolls back on ANY error).
+    // 5. Register candidate non-active themes and validate theme switch/in-place replace (rolls back on ANY error).
     for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+        if (i == activeReplaceIdx) {
+            continue;
+        }
         const ParsedProjectTheme& pt = parsedThemes.Data()[i];
-        ui::UiThemeDescriptor desc{};
-        desc.themeId = pt.themeId.View();
-        desc.tokens = Span<const ui::UiThemeToken>(pt.tokens.Data(), pt.tokens.Size());
-        desc.stylesheetPathOrContent = pt.stylesheet.View();
-        desc.applyStylesheet = pt.applyStylesheet;
-        desc.isInlineStylesheet = pt.isInlineStylesheet;
-        desc.verifyCriticalHitTargets = pt.verifyCriticalHitTargets;
-
+        const ui::UiThemeDescriptor desc = BuildThemeDescriptorFromParsed(pt);
         const Result<void> regRes = impl->uiWindowStack.RegisterTheme(desc);
         if (regRes.IsErr()) {
             return abortBatch(regRes.GetError());
@@ -4870,7 +5016,39 @@ Result<uint64_t> BeginRuntimeUiAssetHotReloadBatch(
         (void)staged.newlyRegisteredThemes.TryPushBack(pt.themeId);
     }
 
-    if (!effectiveTargetTheme.IsEmpty()) {
+    if (isInPlaceActiveReplace) {
+        // Preflight in-place active theme replacement via an isolated temporary probe theme so Begin
+        // rejects bad stylesheet/token/hit-target without mutating ANY live DOM or theme state (CORE-49 G-01b).
+        if (initialThemeState.hasPendingSwitch) {
+            return abortBatch(
+                MakeRuntimeError(ErrorCode::InvalidState, "cannot replace active theme while switch is pending", 169u));
+        }
+        ui::UiFixedText<64> probeId{};
+        if (!MakePreflightProbeThemeId(impl->uiWindowStack, probeId)) {
+            return abortBatch(MakeRuntimeError(ErrorCode::OutOfCapacity, "preflight theme ID unavailable", 169u));
+        }
+        ui::UiThemeDescriptor probeDesc{};
+        probeDesc.themeId = probeId.View();
+        probeDesc.tokens =
+            Span<const ui::UiThemeToken>(staged.activeReplaceTokens.Data(), staged.activeReplaceTokens.Size());
+        probeDesc.stylesheetPathOrContent = staged.activeReplaceStylesheet.View();
+        probeDesc.applyStylesheet = staged.activeReplaceApplyStylesheet;
+        probeDesc.isInlineStylesheet = staged.activeReplaceIsInlineStylesheet;
+        probeDesc.verifyCriticalHitTargets = staged.activeReplaceVerifyCriticalHitTargets;
+
+        const Result<void> probeReg = impl->uiWindowStack.RegisterTheme(probeDesc);
+        if (probeReg.IsErr()) {
+            return abortBatch(probeReg.GetError());
+        }
+        const Result<void> probePrep = impl->uiWindowStack.PrepareThemeSwitch(probeId.View());
+        impl->uiWindowStack.RollbackThemeSwitch();
+        (void)impl->uiWindowStack.UnregisterTheme(probeId.View());
+        if (probePrep.IsErr()) {
+            return abortBatch(probePrep.GetError());
+        }
+        staged.themePrepared = false;
+        staged.targetThemeId = activeThemeId;
+    } else if (!effectiveTargetTheme.IsEmpty()) {
         const Result<void> prep = impl->uiWindowStack.PrepareThemeSwitch(effectiveTargetTheme.View());
         if (prep.IsErr()) {
             impl->uiWindowStack.RollbackThemeSwitch();
@@ -4937,7 +5115,43 @@ Result<void> CommitRuntimeUiAssetHotReloadBatch(Runtime2DApp& app, uint64_t batc
         return Result<void>::Failure(err);
     };
 
-    // 1. Apply validated font face & rasterizer (bumping font versions & marking active contexts dirty).
+    auto buildActiveReplaceDesc = [&]() noexcept -> ui::UiThemeDescriptor {
+        ui::UiThemeDescriptor desc{};
+        desc.themeId = batch.activeReplaceThemeId.View();
+        desc.tokens = Span<const ui::UiThemeToken>(batch.activeReplaceTokens.Data(), batch.activeReplaceTokens.Size());
+        desc.stylesheetPathOrContent = batch.activeReplaceStylesheet.View();
+        desc.applyStylesheet = batch.activeReplaceApplyStylesheet;
+        desc.isInlineStylesheet = batch.activeReplaceIsInlineStylesheet;
+        desc.verifyCriticalHitTargets = batch.activeReplaceVerifyCriticalHitTargets;
+        return desc;
+    };
+
+    // 1. Commit theme transition FIRST (before mutating fonts/atlases) so any StaleLease or
+    //    in-place ReplaceTheme rejection preserves prior active theme, fonts, and atlases atomically!
+    if (batch.hasActiveThemeReplacement && !batch.themePrepared) {
+        const ui::UiThemeState curState = impl->uiWindowStack.GetThemeState();
+        if (curState.hasPendingSwitch || curState.themeGeneration != batch.stagedActiveThemeGeneration ||
+            !curState.activeThemeId.Equals(batch.activeReplaceThemeId.View())) {
+            return abortCommit(
+                MakeRuntimeError(ErrorCode::StaleLease, "active theme drifted before hot-reload commit", 169u));
+        }
+        const ui::UiThemeDescriptor replaceDesc = buildActiveReplaceDesc();
+        const Result<void> repRes = impl->uiWindowStack.ReplaceTheme(replaceDesc);
+        if (repRes.IsErr()) {
+            return abortCommit(repRes.GetError());
+        }
+    } else if (batch.themePrepared) {
+        const Result<void> comm = impl->uiWindowStack.CommitThemeSwitch();
+        if (comm.IsErr()) {
+            return abortCommit(comm.GetError());
+        }
+        if (batch.hasActiveThemeReplacement) {
+            const ui::UiThemeDescriptor oldActiveDesc = buildActiveReplaceDesc();
+            (void)impl->uiWindowStack.ReplaceTheme(oldActiveDesc);
+        }
+    }
+
+    // 2. Apply validated font face & rasterizer (bumping font versions & marking active contexts dirty).
     bool fontChanged = false;
     if (batch.hasFont) {
         const Result<void> fontRes = impl->uiSystem.LoadFontFaceFromMemory(
@@ -4955,7 +5169,7 @@ Result<void> CommitRuntimeUiAssetHotReloadBatch(Runtime2DApp& app, uint64_t batc
         impl->uiSystem.InvalidateCodepointAndBumpFonts(static_cast<uint32_t>('A'));
     }
 
-    // 2. Apply staged UI atlases (in-place RmlUi texture cache release + GPU retirement via G-03) and retire old paths.
+    // 3. Apply staged UI atlases (in-place RmlUi texture cache release + GPU retirement via G-03) and retire old paths.
     for (size_t i = 0u; i < batch.atlases.Size(); ++i) {
         const StagedUiHotReloadAtlas& a = batch.atlases.Data()[i];
         const Result<void> texRes =
@@ -4966,14 +5180,6 @@ Result<void> CommitRuntimeUiAssetHotReloadBatch(Runtime2DApp& app, uint64_t batc
     }
     for (size_t i = 0u; i < batch.retireAtlasPaths.Size(); ++i) {
         impl->uiSystem.UnregisterTextureAsset(batch.retireAtlasPaths.Data()[i].View());
-    }
-
-    // 3. Commit staged theme switch in one atomic step.
-    if (batch.themePrepared) {
-        const Result<void> comm = impl->uiWindowStack.CommitThemeSwitch();
-        if (comm.IsErr()) {
-            return abortCommit(comm.GetError());
-        }
     }
 
     if (impl->renderer.IsInitialized()) {
