@@ -64,4 +64,16 @@ struct NearestEntityMatch {
 };
 static_assert(std::is_trivially_copyable_v<NearestEntityMatch>);
 
+// Authoritative world-space 2D bounds resolved from SceneWorld hierarchy + EntityProps/Sprite2D.
+// Exact double extents match QueryEntitiesInRect / QueryEntitiesInRadius / FindNearestEntity bit-for-bit.
+struct SpatialEntityBounds {
+    Vec2 worldPosition{};
+    double minX = 0.0;
+    double minY = 0.0;
+    double maxX = 0.0;
+    double maxY = 0.0;
+    bool hasExtent = false;
+};
+static_assert(std::is_trivially_copyable_v<SpatialEntityBounds>);
+
 } // namespace nova

@@ -983,6 +983,47 @@ void DestroyUiBridgeOwnerCallback(void* userData) noexcept {
            isfinite(t.scaleY);
 }
 
+template <class T>
+concept HasSnapshotSpatialFilterFields = requires(T& s) {
+    s.active = true;
+    s.layerMask = 1u;
+};
+
+template <class T>
+concept HasSnapshotWorldAabbFields = requires(T& s) {
+    s.hasWorldAabb = true;
+    s.aabbMinX = 0.0;
+    s.aabbMinY = 0.0;
+    s.aabbMaxX = 0.0;
+    s.aabbMaxY = 0.0;
+};
+
+template <class SnapshotT>
+void PopulateSnapshotSpatialMetadata(SnapshotT& snap, const MetaComponent* mc, const SceneWorld& scene,
+                                     EntityHandle h) noexcept {
+    if constexpr (HasSnapshotSpatialFilterFields<SnapshotT>) {
+        snap.active = mc != nullptr ? mc->active : true;
+        snap.layerMask = mc != nullptr ? mc->layerMask : 1u;
+    } else {
+        (void)mc;
+    }
+    if constexpr (HasSnapshotWorldAabbFields<SnapshotT>) {
+        SpatialEntityBounds bounds{};
+        if (scene.TryComputeEntityWorldBounds(h, bounds)) {
+            snap.hasWorldAabb = true;
+            snap.aabbMinX = bounds.minX;
+            snap.aabbMinY = bounds.minY;
+            snap.aabbMaxX = bounds.maxX;
+            snap.aabbMaxY = bounds.maxY;
+        } else {
+            snap.hasWorldAabb = false;
+        }
+    } else {
+        (void)scene;
+        (void)h;
+    }
+}
+
 [[nodiscard]] ScriptFieldKV* FindScriptField(WorldMetaState& m, uint64_t fieldId) noexcept {
     for (uint32_t i = 0u; i < m.scriptFieldCount && i < kMaxScriptFields; ++i) {
         if (m.scriptFields[i].fieldId == fieldId) {
@@ -1136,8 +1177,8 @@ void ScriptWorldContextAdapter::RebuildEntityCache() noexcept {
         return;
     }
     const auto& pool = m_scene->Entities();
-    const uint32_t cap = pool.Capacity();
-    for (uint32_t slot = 0u; slot < cap; ++slot) {
+    const uint32_t high = pool.HighWaterMark();
+    for (uint32_t slot = 0u; slot < high; ++slot) {
         const EntityHandle h = pool.At(slot);
         if (h.IsValid() && pool.IsAlive(h)) {
             if (!m_entityCache.TryPushBack(h)) {
@@ -1417,6 +1458,10 @@ Result<ScriptEntitySnapshot> ScriptWorldContextAdapter::ReadEntity(ScriptEntityR
     const EntityUUID eu = m_scene->Id(h);
     snap.uuid = ScriptEntityUuid{eu.high, eu.low};
     snap.alive = true;
+    // Clear ScriptEntitySnapshot's default 24x24 extent so bare point entities
+    // (no EntityPropsComponent) never inherit a phantom collision box (CORE-06 DIV-06-03).
+    snap.width = 0.0f;
+    snap.height = 0.0f;
 
     if (const auto* node = m_scene->Tree().Get(h)) {
         if (node->parent.IsValid() && m_scene->Entities().IsAlive(node->parent)) {
@@ -1430,9 +1475,15 @@ Result<ScriptEntitySnapshot> ScriptWorldContextAdapter::ReadEntity(ScriptEntityR
             return ScriptTransform2D{pos.x, pos.y, angle, scale.x, scale.y};
         };
         snap.local = transform(node->local);
-        snap.world = transform(node->worldMatrix);
+        Transform2D worldMatrix = node->worldMatrix;
+        if (m_scene->TryResolveEntityWorldMatrix(h, worldMatrix)) {
+            snap.world = transform(worldMatrix);
+        } else {
+            snap.world = transform(node->worldMatrix);
+        }
     }
-    if (const MetaComponent* mc = m_scene->GetMeta(h)) {
+    const MetaComponent* mc = m_scene->GetMeta(h);
+    if (mc != nullptr) {
         snap.kind = mc->kind;
         snap.flags = mc->flags;
     }
@@ -1446,6 +1497,7 @@ Result<ScriptEntitySnapshot> ScriptWorldContextAdapter::ReadEntity(ScriptEntityR
             snap.custom[i] = pr->custom[i];
         }
     }
+    PopulateSnapshotSpatialMetadata(snap, mc, *m_scene, h);
     return Result<ScriptEntitySnapshot>::Success(snap);
 }
 

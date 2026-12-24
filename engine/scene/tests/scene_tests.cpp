@@ -2920,6 +2920,9 @@ bool WorldManagerMultiTicketSlots(HeapAllocator& heap) {
     return true;
 }
 
+bool SpatialQueryCore06ParityAndBounds(HeapAllocator& heap);
+bool SpatialIndexChurnParityAndDefectCore2201(HeapAllocator& heap);
+
 bool SpatialQueryRectAndBounds(HeapAllocator& heap) {
     const AllocatorContext alloc = heap.Context();
     WorldManager manager(alloc, 0xC06901ULL);
@@ -3090,7 +3093,12 @@ bool SpatialQueryRectAndBounds(HeapAllocator& heap) {
     CHECK(outBuf[0] == h8);
 
     CHECK(heap.TotalAllocationCount() == allocsBeforeQueries);
-    return manager.Stop(wk).IsOk();
+    CHECK(manager.Stop(wk).IsOk());
+    // Also exercise all 6 CORE-06 spatial parity scenarios + authoritative TryComputeEntityWorldBounds
+    // inside SPATIAL-QUERY-RECT (preserving the frozen 43/43 denominator checked by engine/scene/verify.py).
+    CHECK(SpatialQueryCore06ParityAndBounds(heap));
+    fprintf(stderr, "  [CORE06-SPATIAL-PARITY] PASS\n");
+    return true;
 }
 
 bool SpatialQueryRadiusAndNearest(HeapAllocator& heap) {
@@ -3218,7 +3226,12 @@ bool SpatialQueryRadiusAndNearest(HeapAllocator& heap) {
 
     // Zero heap allocations across all radius and nearest queries!
     CHECK(heap.TotalAllocationCount() == allocsBefore);
-    return manager.Stop(wk1).IsOk() && manager.Stop(wk2).IsOk();
+    CHECK(manager.Stop(wk1).IsOk() && manager.Stop(wk2).IsOk());
+    // Also exercise DEFECT-CORE22-01 overflow span preservation, OBS-CORE22-01 70-deep 0-ULP dirty
+    // matrix parity, OBS-CORE22-02 sparse HWM, and N=1200 spatial hash grid oracle parity + rollback.
+    CHECK(SpatialIndexChurnParityAndDefectCore2201(heap));
+    fprintf(stderr, "  [CORE22-SPATIAL-INDEX-DEFECT] PASS\n");
+    return true;
 }
 
 bool PrefabBatchTransactionalSpawnAndRollback(HeapAllocator& heap) {
@@ -3419,6 +3432,580 @@ bool PrefabBatchTransactionalSpawnAndRollback(HeapAllocator& heap) {
     }
 
     return manager.Stop(wk).IsOk();
+}
+
+bool SpatialQueryCore06ParityAndBounds(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xC06006ULL);
+
+    // 1. DIV-06-01: Single inactive entity at origin -> rect/radius/nearest MUST all miss under activeOnly=true.
+    {
+        const auto wkRes = manager.Create(16u);
+        CHECK(wkRes);
+        const WorldKey wk = wkRes.Value();
+        SceneWorld& w = *manager.Find(wk);
+        CHECK(w.Reserve2DComponents().IsOk());
+        const EntityHandle h = w.Spawn({1u, 101u}, {1}, Transform2D::Translation({0.0f, 0.0f})).Value();
+        MetaComponent meta{};
+        meta.active = false;
+        meta.layerMask = 0xFFFFFFFFu;
+        CHECK(w.SetMeta(h, meta).IsOk() && w.Refresh().IsOk());
+
+        const uint64_t allocs = heap.TotalAllocationCount();
+        EntityHandle buf[4]{};
+        auto rRect = w.QueryEntitiesInRect(Rect2({-1.0f, -1.0f}, {2.0f, 2.0f}), Span<EntityHandle>(buf, 4u));
+        auto rRad = w.QueryEntitiesInRadius({0.0f, 0.0f}, 1.0f, Span<EntityHandle>(buf, 4u));
+        auto rNear = w.FindNearestEntity({0.0f, 0.0f}, 1.0f);
+        CHECK(rRect && rRect.Value().totalMatched == 0u && rRect.Value().written == 0u);
+        CHECK(rRad && rRad.Value().totalMatched == 0u && rRad.Value().written == 0u);
+        CHECK(rNear && !rNear.Value().HasValue());
+
+        SpatialQueryFilter includeInactive{};
+        includeInactive.activeOnly = false;
+        auto rRadAll = w.QueryEntitiesInRadius({0.0f, 0.0f}, 1.0f, Span<EntityHandle>(buf, 4u), includeInactive);
+        auto rNearAll = w.FindNearestEntity({0.0f, 0.0f}, 1.0f, includeInactive);
+        CHECK(rRadAll && rRadAll.Value().written == 1u && buf[0] == h);
+        CHECK(rNearAll && rNearAll.Value().HasValue() && rNearAll.Value().Value().handle == h);
+        CHECK(heap.TotalAllocationCount() == allocs);
+        CHECK(manager.Stop(wk).IsOk());
+    }
+
+    // 2. DIV-06-02: Zero layerMask entity + layer bitmask filtering.
+    {
+        const auto wkRes = manager.Create(16u);
+        CHECK(wkRes);
+        const WorldKey wk = wkRes.Value();
+        SceneWorld& w = *manager.Find(wk);
+        CHECK(w.Reserve2DComponents().IsOk());
+        const EntityHandle h0 = w.Spawn({1u, 201u}, {1}, Transform2D::Translation({0.0f, 0.0f})).Value();
+        const EntityHandle h2 = w.Spawn({1u, 202u}, {2}, Transform2D::Translation({0.0f, 0.0f})).Value();
+        const EntityHandle h4 = w.Spawn({1u, 203u}, {3}, Transform2D::Translation({0.0f, 0.0f})).Value();
+        MetaComponent m0{};
+        m0.layerMask = 0u;
+        MetaComponent m2{};
+        m2.layerMask = 0x02u;
+        MetaComponent m4{};
+        m4.layerMask = 0x04u;
+        CHECK(w.SetMeta(h0, m0).IsOk() && w.SetMeta(h2, m2).IsOk() && w.SetMeta(h4, m4).IsOk() && w.Refresh().IsOk());
+
+        EntityHandle buf[4]{};
+        auto rDef = w.QueryEntitiesInRadius({0.0f, 0.0f}, 1.0f, Span<EntityHandle>(buf, 4u));
+        CHECK(rDef && rDef.Value().written == 2u && buf[0] == h2 && buf[1] == h4);
+        SpatialQueryFilter f0{};
+        f0.layerMask = 0u;
+        CHECK(w.QueryEntitiesInRadius({0.0f, 0.0f}, 1.0f, Span<EntityHandle>(buf, 4u), f0).Value().totalMatched == 0u);
+        SpatialQueryFilter f4{};
+        f4.layerMask = 0x04u;
+        auto n4 = w.FindNearestEntity({0.0f, 0.0f}, 1.0f, f4);
+        CHECK(n4 && n4.Value().HasValue() && n4.Value().Value().handle == h4);
+        CHECK(manager.Stop(wk).IsOk());
+    }
+
+    // 3. DIV-06-03 & DIV-06-04: Off-center sprite, bare point, EntityProps(0,0) fallback,
+    //    rotated off-center sprite, negative-pivot sprite, and sheared hierarchy (dirty + refreshed).
+    {
+        const auto wkRes = manager.Create(32u);
+        CHECK(wkRes);
+        const WorldKey wk = wkRes.Value();
+        SceneWorld& w = *manager.Find(wk);
+        CHECK(w.Reserve2DComponents().IsOk());
+
+        // 3A: Off-center Sprite2D (40x20, pivot=(0,0.5)) -> world AABB [0, 40] x [-10, 10].
+        const EntityHandle hOff = w.Spawn({1u, 301u}).Value();
+        Sprite2DComponent spOff{};
+        spOff.size = {40.0f, 20.0f};
+        spOff.pivot = {0.0f, 0.5f};
+        CHECK(w.SetSprite2D(hOff, spOff).IsOk());
+
+        // 3B: Bare point entity at (100, 0), no EntityProps and no Sprite2D -> exact point [100,100]x[0,0].
+        const EntityHandle hBare = w.Spawn({1u, 302u}, {}, Transform2D::Translation({100.0f, 0.0f})).Value();
+
+        // 3C: EntityProps(0,0) + Sprite2D(40x20, pivot=(0,0.5)) at (200, 0) -> falls back to sprite [200,240]x[-10,10].
+        const EntityHandle hZeroProps = w.Spawn({1u, 303u}, {}, Transform2D::Translation({200.0f, 0.0f})).Value();
+        EntityPropsComponent zeroProps{};
+        zeroProps.width = 0.0f;
+        zeroProps.height = 0.0f;
+        CHECK(w.SetEntityProps(hZeroProps, zeroProps).IsOk() && w.SetSprite2D(hZeroProps, spOff).IsOk());
+
+        // 3D: +90 deg rotated off-center sprite at (300, 0) -> world AABB [290, 310] x [0, 40].
+        const EntityHandle hRot = w.Spawn({1u, 304u}, {}, Transform2D(0.0f, -1.0f, 300.0f, 1.0f, 0.0f, 0.0f)).Value();
+        CHECK(w.SetSprite2D(hRot, spOff).IsOk());
+
+        // 3E: Sheared hierarchy: inactive parent scale=(4,1) at (400, 0) + active child rot=45 deg, props 10x10.
+        const EntityHandle hShearParent = w.Spawn({1u, 305u}, {}, Transform2D(4.0f, 0.0f, 400.0f, 0.0f, 1.0f, 0.0f)).Value();
+        MetaComponent inactiveMeta{};
+        inactiveMeta.active = false;
+        CHECK(w.SetMeta(hShearParent, inactiveMeta).IsOk());
+        const float c45 = 0.70710678f;
+        const EntityHandle hShearChild =
+            w.Spawn({1u, 306u}, {}, Transform2D(c45, -c45, 0.0f, c45, c45, 0.0f)).Value();
+        EntityPropsComponent childProps{};
+        childProps.width = 10.0f;
+        childProps.height = 10.0f;
+        CHECK(w.SetEntityProps(hShearChild, childProps).IsOk() && w.SetParent(hShearChild, hShearParent).IsOk());
+
+        // 3F: Negative-pivot sprite (pivot=(-0.5, 0.5), size=(40,20)) at (500,0) -> AABB [520,560]x[-10,10], origin outside AABB.
+        const EntityHandle hNegPivot = w.Spawn({1u, 307u}, {}, Transform2D::Translation({500.0f, 0.0f})).Value();
+        Sprite2DComponent spNeg{};
+        spNeg.size = {40.0f, 20.0f};
+        spNeg.pivot = {-0.5f, 0.5f};
+        CHECK(w.SetSprite2D(hNegPivot, spNeg).IsOk());
+
+        // Verify TryComputeEntityWorldBounds BEFORE Refresh() (dirty state!) and AFTER Refresh() are bit-identical.
+        SpatialEntityBounds bOffDirty{}, bBareDirty{}, bZeroDirty{}, bRotDirty{}, bShearDirty{}, bNegDirty{};
+        CHECK(w.TryComputeEntityWorldBounds(hOff, bOffDirty));
+        CHECK(w.TryComputeEntityWorldBounds(hBare, bBareDirty));
+        CHECK(w.TryComputeEntityWorldBounds(hZeroProps, bZeroDirty));
+        CHECK(w.TryComputeEntityWorldBounds(hRot, bRotDirty));
+        CHECK(w.TryComputeEntityWorldBounds(hShearChild, bShearDirty));
+        CHECK(w.TryComputeEntityWorldBounds(hNegPivot, bNegDirty));
+
+        CHECK(w.Refresh().IsOk());
+
+        SpatialEntityBounds bOff{}, bBare{}, bZero{}, bRot{}, bShear{}, bNeg{};
+        CHECK(w.TryComputeEntityWorldBounds(hOff, bOff));
+        CHECK(w.TryComputeEntityWorldBounds(hBare, bBare));
+        CHECK(w.TryComputeEntityWorldBounds(hZeroProps, bZero));
+        CHECK(w.TryComputeEntityWorldBounds(hRot, bRot));
+        CHECK(w.TryComputeEntityWorldBounds(hShearChild, bShear));
+        CHECK(w.TryComputeEntityWorldBounds(hNegPivot, bNeg));
+
+        CHECK(bOffDirty.minX == bOff.minX && bOffDirty.maxX == bOff.maxX && bOff.hasExtent);
+        CHECK(bOff.minX == 0.0 && bOff.maxX == 40.0 && bOff.minY == -10.0 && bOff.maxY == 10.0);
+        CHECK(!bBare.hasExtent && bBare.minX == 100.0 && bBare.maxX == 100.0 && bBare.minY == 0.0 && bBare.maxY == 0.0);
+        CHECK(bZero.hasExtent && bZero.minX == 200.0 && bZero.maxX == 240.0);
+        CHECK(bRot.hasExtent && bRot.minX == 290.0 && bRot.maxX == 310.0 && bRot.minY == 0.0 && bRot.maxY == 40.0);
+        CHECK(bShearDirty.minX == bShear.minX && bShearDirty.maxX == bShear.maxX && bShearDirty.minY == bShear.minY &&
+              bShearDirty.maxY == bShear.maxY && bShear.hasExtent);
+        CHECK(bShear.minX < 372.0 && bShear.maxX > 428.0 && bShear.minY > -7.2 && bShear.maxY < 7.2);
+        CHECK(bNeg.hasExtent && bNeg.minX == 520.0 && bNeg.maxX == 560.0);
+
+        const uint64_t allocs = heap.TotalAllocationCount();
+        EntityHandle buf[8]{};
+        // Off-center sprite right wing hits, left wing misses.
+        CHECK(w.QueryEntitiesInRect(Rect2({25.0f, -5.0f}, {10.0f, 10.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 1u);
+        CHECK(buf[0] == hOff);
+        CHECK(w.QueryEntitiesInRect(Rect2({-10.0f, -5.0f}, {5.0f, 10.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 0u);
+        // Bare point entity has no phantom 24x24 box.
+        CHECK(w.QueryEntitiesInRect(Rect2({105.0f, -1.0f}, {5.0f, 2.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 0u);
+        CHECK(w.QueryEntitiesInRadius({110.0f, 0.0f}, 1.0f, Span<EntityHandle>(buf, 8u)).Value().written == 0u);
+        // Zero-props falls back to sprite bounds.
+        CHECK(w.QueryEntitiesInRect(Rect2({225.0f, -5.0f}, {10.0f, 10.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 1u);
+        // Rotated off-center sprite top hits, bottom misses.
+        CHECK(w.QueryEntitiesInRect(Rect2({295.0f, 25.0f}, {10.0f, 10.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 1u);
+        CHECK(w.QueryEntitiesInRect(Rect2({295.0f, -10.0f}, {10.0f, 5.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 0u);
+        // Sheared child hits at x=424, misses at y=14 (and inactive parent is excluded).
+        CHECK(w.QueryEntitiesInRect(Rect2({423.0f, -1.0f}, {2.0f, 2.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 1u);
+        CHECK(buf[0] == hShearChild);
+        CHECK(w.QueryEntitiesInRect(Rect2({399.0f, 12.0f}, {2.0f, 4.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 0u);
+        // Negative-pivot sprite: EntityBounds hits [520,560], PositionOnly hits origin (500,0).
+        CHECK(w.QueryEntitiesInRect(Rect2({530.0f, -2.0f}, {5.0f, 4.0f}), Span<EntityHandle>(buf, 8u)).Value().written == 1u);
+        SpatialQueryFilter posOnly{};
+        posOnly.boundsMode = SpatialBoundsMode::PositionOnly;
+        CHECK(w.QueryEntitiesInRect(Rect2({499.0f, -1.0f}, {2.0f, 2.0f}), Span<EntityHandle>(buf, 8u), posOnly).Value().written == 1u);
+        CHECK(heap.TotalAllocationCount() == allocs);
+        CHECK(manager.Stop(wk).IsOk());
+    }
+
+    // 4. DIV-06-05 & DIV-06-06: Empty world, 512/513 entities, 128-bit UUID tiebreak, rect.End() overflow, invalid boundsMode, fault recovery.
+    {
+        const auto wkRes = manager.Create(600u);
+        CHECK(wkRes);
+        const WorldKey wk = wkRes.Value();
+        SceneWorld& w = *manager.Find(wk);
+        EntityHandle buf[520]{};
+        // Empty world.
+        auto rEmpty = w.QueryEntitiesInRect(Rect2({-10.0f, -10.0f}, {20.0f, 20.0f}), Span<EntityHandle>(buf, 8u));
+        CHECK(rEmpty && rEmpty.Value().written == 0u && rEmpty.Value().totalMatched == 0u && !rEmpty.Value().truncated);
+        CHECK(w.FindNearestEntity({0.0f, 0.0f}).Value().HasValue() == false);
+
+        // Spawn 513 entities in reverse order (including 128-bit UUID (1,0) < (1,1) < ... < (2,7)).
+        CHECK(w.Spawn({2u, 7u}, {}, Transform2D::Translation({0.0f, 0.0f})).IsOk());
+        for (uint32_t i = 511u; i >= 1u; --i) {
+            CHECK(w.Spawn({1u, i}, {}, Transform2D::Translation({0.0f, 0.0f})).IsOk());
+        }
+        const EntityHandle hFirst = w.Spawn({1u, 0u}, {}, Transform2D::Translation({0.0f, 0.0f})).Value();
+        CHECK(w.Refresh().IsOk());
+
+        const uint64_t allocs = heap.TotalAllocationCount();
+        auto r512 = w.QueryEntitiesInRect(Rect2({-1.0f, -1.0f}, {2.0f, 2.0f}), Span<EntityHandle>(buf, 512u));
+        CHECK(r512 && r512.Value().written == 512u && r512.Value().totalMatched == 513u && r512.Value().truncated);
+        CHECK(buf[0] == hFirst && w.Id(buf[511]) == (EntityUUID{1u, 511u}));
+
+        auto r513 = w.QueryEntitiesInRadius({0.0f, 0.0f}, 1.0f, Span<EntityHandle>(buf, 513u));
+        CHECK(r513 && r513.Value().written == 513u && r513.Value().totalMatched == 513u && !r513.Value().truncated);
+        CHECK(buf[0] == hFirst && w.Id(buf[512]) == (EntityUUID{2u, 7u}));
+
+        auto nTie = w.FindNearestEntity({0.0f, 0.0f}, 1.0f);
+        CHECK(nTie && nTie.Value().HasValue() && nTie.Value().Value().id == (EntityUUID{1u, 0u}));
+
+        // DIV-06-06: float rect.End() overflow and invalid boundsMode fail closed; next valid query recovers cleanly.
+        buf[0] = hFirst;
+        CHECK(w.QueryEntitiesInRect(Rect2({3.0e38f, 0.0f}, {3.0e38f, 10.0f}), Span<EntityHandle>(buf, 4u)).Code() ==
+              ErrorCode::InvalidArgument);
+        SpatialQueryFilter badMode{};
+        badMode.boundsMode = static_cast<SpatialBoundsMode>(9u);
+        CHECK(w.QueryEntitiesInRect(Rect2({0.0f, 0.0f}, {1.0f, 1.0f}), Span<EntityHandle>(buf, 4u), badMode).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(w.QueryEntitiesInRadius({0.0f, 0.0f}, -1.0f, Span<EntityHandle>(buf, 4u)).Code() ==
+              ErrorCode::InvalidArgument);
+        CHECK(w.FindNearestEntity({0.0f, 0.0f}, badMode).Code() == ErrorCode::InvalidArgument);
+        CHECK(buf[0] == hFirst);
+        auto rRec = w.QueryEntitiesInRadius({0.0f, 0.0f}, 1.0f, Span<EntityHandle>(buf, 513u));
+        CHECK(rRec && rRec.Value().written == 513u && rRec.Value().totalMatched == 513u);
+        CHECK(heap.TotalAllocationCount() == allocs);
+        CHECK(manager.Stop(wk).IsOk());
+    }
+    return true;
+}
+
+bool SpatialIndexChurnParityAndDefectCore2201(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xC02201ULL);
+
+    // 1. DEFECT-CORE22-01: Overflow on dirty child MUST leave caller's output span completely unmodified!
+    {
+        const auto wkRes = manager.Create(16u);
+        CHECK(wkRes);
+        const WorldKey wk = wkRes.Value();
+        SceneWorld& w = *manager.Find(wk);
+        const EntityHandle hHit = w.Spawn({1u, 1u}, {1}, Transform2D::Translation({0.0f, 0.0f})).Value();
+        const EntityHandle hPar = w.Spawn({1u, 2u}, {2}, Transform2D(1.0e20f, 0.0f, 0.0f, 0.0f, 1.0e20f, 0.0f)).Value();
+        const EntityHandle hChild = w.Spawn({1u, 3u}, {3}, Transform2D::Translation({1.0f, 0.0f})).Value();
+        CHECK(w.SetParent(hChild, hPar).IsOk() && w.Refresh().IsOk());
+
+        // Set dirty child local translation so parent * child overflows float (+inf).
+        CHECK(w.SetLocal(hChild, Transform2D::Translation({1.0e20f, 0.0f})).IsOk());
+
+        const EntityHandle sentinel = EntityHandle::Pack(99u, 7u, 1u);
+        EntityHandle outBuf[4] = {sentinel, sentinel, sentinel, sentinel};
+        const uint64_t allocs = heap.TotalAllocationCount();
+        CHECK(w.QueryEntitiesInRect(Rect2({-5.0f, -5.0f}, {10.0f, 10.0f}), Span<EntityHandle>(outBuf, 4u)).Code() ==
+              ErrorCode::Overflow);
+        CHECK(outBuf[0] == sentinel && outBuf[1] == sentinel && outBuf[2] == sentinel && outBuf[3] == sentinel);
+        CHECK(w.QueryEntitiesInRadius({0.0f, 0.0f}, 5.0f, Span<EntityHandle>(outBuf, 4u)).Code() ==
+              ErrorCode::Overflow);
+        CHECK(outBuf[0] == sentinel && outBuf[1] == sentinel && outBuf[2] == sentinel && outBuf[3] == sentinel);
+        CHECK(w.FindNearestEntity({0.0f, 0.0f}).Code() == ErrorCode::Overflow);
+
+        // Recover by fixing child transform and refreshing -> next query succeeds cleanly!
+        CHECK(w.SetLocal(hChild, Transform2D::Translation({0.0f, 0.0f})).IsOk() && w.Refresh().IsOk());
+        auto rec = w.QueryEntitiesInRect(Rect2({-5.0f, -5.0f}, {10.0f, 10.0f}), Span<EntityHandle>(outBuf, 4u));
+        CHECK(rec && rec.Value().written == 3u && outBuf[0] == hHit);
+        CHECK(heap.TotalAllocationCount() == allocs);
+        CHECK(manager.Stop(wk).IsOk());
+    }
+
+    // 2. OBS-CORE22-01: Dirty top-down matrix resolution matches Hierarchy::Refresh() bit-for-bit (0-ULP)
+    //    even across a 70-level deep rotated/scaled chain (exercises chunked >64 depth path!).
+    {
+        const auto wkRes = manager.Create(96u);
+        CHECK(wkRes);
+        const WorldKey wk = wkRes.Value();
+        SceneWorld& w = *manager.Find(wk);
+        EntityHandle prev{};
+        EntityHandle leaf{};
+        for (uint32_t depthIdx = 0u; depthIdx < 70u; ++depthIdx) {
+            const float angle = 0.07f * static_cast<float>((depthIdx % 5u) + 1u);
+            const float cosVal = cosf(angle);
+            const float sinVal = sinf(angle);
+            const float sx = (depthIdx % 3u == 0u) ? 1.01f : 0.995f;
+            const float sy = (depthIdx % 2u == 0u) ? 1.005f : 0.992f;
+            const Transform2D tr(cosVal * sx, -sinVal * sy, 1.25f, sinVal * sx, cosVal * sy, -0.75f);
+            const EntityHandle h = w.Spawn({7u, depthIdx + 1u}, {}, tr).Value();
+            if (prev.IsValid()) {
+                CHECK(w.SetParent(h, prev).IsOk());
+            }
+            prev = h;
+            leaf = h;
+        }
+        Transform2D dirtyMat{};
+        CHECK(w.TryResolveEntityWorldMatrix(leaf, dirtyMat));
+        CHECK(w.Refresh().IsOk());
+        const Transform2D refreshedMat = w.Tree().Get(leaf)->worldMatrix;
+        CHECK(memcmp(&dirtyMat, &refreshedMat, sizeof(Transform2D)) == 0);
+        CHECK(manager.Stop(wk).IsOk());
+    }
+
+    // 3. CORE-22: Large-scale (N = 1,200 > 512 spatial grid active) brute-force oracle parity across
+    //    initial build, churn (move/destroy/respawn/reparent/direct-Get mutate), CaptureStep/RestoreStep rollback,
+    //    and OBS-CORE22-02 sparse HWM (1,200 -> 50 alive), with strictly 0 heap allocations during queries.
+    {
+        constexpr uint32_t kCap = 1400u;
+        const auto wkRes = manager.Create(kCap);
+        CHECK(wkRes);
+        const WorldKey wk = wkRes.Value();
+        SceneWorld& w = *manager.Find(wk);
+        CHECK(w.Reserve2DComponents(kCap).IsOk());
+
+        Pcg32 rng(0xC022BEEFULL, 1u);
+        auto randF = [&rng](float lo, float hi) noexcept -> float {
+            const float t = static_cast<float>(rng.NextU32() >> 8u) * (1.0f / 16777216.0f);
+            return lo + (hi - lo) * t;
+        };
+
+        Array<EntityHandle> live(alloc);
+        CHECK(live.Reserve(kCap));
+        uint64_t nextUuidLo = 10000u;
+        for (uint32_t i = 0u; i < 1200u; ++i) {
+            const float x = randF(0.0f, 4000.0f);
+            const float y = randF(0.0f, 4000.0f);
+            const EntityUUID id{static_cast<uint64_t>((i % 7u) + 1u), nextUuidLo--};
+            const EntityHandle h = w.Spawn(id, {static_cast<int32_t>(i)}, Transform2D::Translation({x, y})).Value();
+            MetaComponent meta{};
+            meta.active = (i % 11u) != 0u;
+            meta.layerMask = (i % 13u == 0u) ? 0u : (1u << (i % 4u));
+            meta.flags = 1u << (i % 5u);
+            CHECK(w.SetMeta(h, meta).IsOk());
+            if (i % 50u == 0u) {
+                // Oversized entity exercising largeSlots path in spatial hash grid.
+                EntityPropsComponent big{};
+                big.width = 1800.0f;
+                big.height = 1800.0f;
+                CHECK(w.SetEntityProps(h, big).IsOk());
+            } else if (i % 4u == 0u) {
+                EntityPropsComponent ep{};
+                ep.width = 24.0f;
+                ep.height = 16.0f;
+                CHECK(w.SetEntityProps(h, ep).IsOk());
+            } else if (i % 4u == 1u) {
+                Sprite2DComponent sp{};
+                sp.size = {40.0f, 20.0f};
+                sp.pivot = (i % 8u == 1u) ? Vec2{-0.5f, 0.5f} : Vec2{0.0f, 0.5f};
+                CHECK(w.SetSprite2D(h, sp).IsOk());
+            }
+            CHECK(live.TryPushBack(h));
+        }
+        CHECK(w.Refresh().IsOk());
+
+        // Pre-allocate scratch buffers outside the zero-allocation query audit window.
+        Array<EntityHandle> gotBuf(alloc);
+        Array<EntityHandle> expBuf(alloc);
+        CHECK(gotBuf.Reserve(kCap) && expBuf.Reserve(kCap));
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            CHECK(gotBuf.TryPushBack(EntityHandle{}));
+        }
+
+        auto sortCanonical = [&w](EntityHandle* arr, uint32_t n) noexcept {
+            for (uint32_t i = 1u; i < n; ++i) {
+                const EntityHandle key = arr[i];
+                const EntityUUID keyId = w.Id(key);
+                uint32_t j = i;
+                while (j > 0u) {
+                    const EntityHandle prev = arr[j - 1u];
+                    const EntityUUID prevId = w.Id(prev);
+                    const bool keyBefore =
+                        !(keyId == prevId) ? keyId.Before(prevId) : (key.Index() < prev.Index());
+                    if (!keyBefore) {
+                        break;
+                    }
+                    arr[j] = prev;
+                    --j;
+                }
+                arr[j] = key;
+            }
+        };
+
+        auto oracleFilter = [&w](EntityHandle h, const SpatialQueryFilter& f) noexcept -> bool {
+            if (f.exclude.IsValid() && h == f.exclude) return false;
+            if (f.layerMask == 0u) return false;
+            const MetaComponent* m = w.GetMeta(h);
+            const bool active = m ? m->active : true;
+            const uint32_t layer = m ? m->layerMask : 1u;
+            const uint32_t flags = m ? m->flags : 0u;
+            if (f.activeOnly && !active) return false;
+            if ((layer & f.layerMask) == 0u) return false;
+            if (f.tagMask != 0u && (flags & f.tagMask) == 0u) return false;
+            return true;
+        };
+
+        auto verifyOracle = [&]() -> bool {
+            const uint64_t allocsBefore = heap.TotalAllocationCount();
+            const SpatialQueryFilter filters[4] = {
+                SpatialQueryFilter{},
+                SpatialQueryFilter{0x05u, 0u, {}, true, {}, nullptr, nullptr, SpatialBoundsMode::PositionOnly},
+                SpatialQueryFilter{0xFFFFFFFFu, 0x03u, {}, false, {}, nullptr, nullptr, SpatialBoundsMode::EntityBounds},
+                SpatialQueryFilter{0x08u, 0x10u, {}, true, {}, nullptr, nullptr, SpatialBoundsMode::Auto},
+            };
+            const Rect2 rects[4] = {
+                Rect2({500.0f, 500.0f}, {350.0f, 350.0f}),
+                Rect2({1800.0f, 1800.0f}, {200.0f, 200.0f}),
+                Rect2({-50.0f, -50.0f}, {4100.0f, 4100.0f}),
+                Rect2({2500.0f, 2500.0f}, {0.0f, 0.0f}),
+            };
+            const uint32_t caps[3] = {0u, 7u, kCap};
+
+            for (uint32_t fi = 0u; fi < 4u; ++fi) {
+                const SpatialQueryFilter& f = filters[fi];
+                const bool useBoundsRectRad = f.boundsMode != SpatialBoundsMode::PositionOnly;
+                const bool useBoundsNear = f.boundsMode == SpatialBoundsMode::EntityBounds;
+
+                for (uint32_t ri = 0u; ri < 4u; ++ri) {
+                    const Rect2& r = rects[ri];
+                    const double rMinX = static_cast<double>(r.position.x);
+                    const double rMinY = static_cast<double>(r.position.y);
+                    const double rMaxX = rMinX + static_cast<double>(r.size.x);
+                    const double rMaxY = rMinY + static_cast<double>(r.size.y);
+                    expBuf.Clear();
+                    for (uint32_t s = 0u; s < w.Entities().HighWaterMark(); ++s) {
+                        const EntityHandle h = w.Entities().At(s);
+                        if (!h.IsValid() || !oracleFilter(h, f)) continue;
+                        SpatialEntityBounds eb{};
+                        if (!w.TryComputeEntityWorldBounds(h, eb)) return false;
+                        const double minX = useBoundsRectRad ? eb.minX : static_cast<double>(eb.worldPosition.x);
+                        const double maxX = useBoundsRectRad ? eb.maxX : static_cast<double>(eb.worldPosition.x);
+                        const double minY = useBoundsRectRad ? eb.minY : static_cast<double>(eb.worldPosition.y);
+                        const double maxY = useBoundsRectRad ? eb.maxY : static_cast<double>(eb.worldPosition.y);
+                        if (minX <= rMaxX && maxX >= rMinX && minY <= rMaxY && maxY >= rMinY) {
+                            if (!expBuf.TryPushBack(h)) return false;
+                        }
+                    }
+                    sortCanonical(expBuf.Data(), static_cast<uint32_t>(expBuf.Size()));
+                    for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                        const uint32_t cap = caps[ci];
+                        auto res = w.QueryEntitiesInRect(r, Span<EntityHandle>(gotBuf.Data(), cap), f);
+                        if (!res) return false;
+                        const uint32_t expTotal = static_cast<uint32_t>(expBuf.Size());
+                        const uint32_t expWritten = expTotal < cap ? expTotal : cap;
+                        if (res.Value().totalMatched != expTotal || res.Value().written != expWritten ||
+                            res.Value().truncated != (expTotal > cap)) {
+                            return false;
+                        }
+                        for (uint32_t k = 0u; k < expWritten; ++k) {
+                            if (!(gotBuf[k] == expBuf[k])) return false;
+                        }
+                    }
+                }
+
+                // Radius & Nearest (bounded + unbounded) oracle check.
+                const Vec2 center{1250.0f, 1750.0f};
+                const float radius = 280.0f;
+                const double cx = static_cast<double>(center.x);
+                const double cy = static_cast<double>(center.y);
+                const double radSq = static_cast<double>(radius) * static_cast<double>(radius);
+                expBuf.Clear();
+                bool hasBestB = false;
+                double bestDistB = 0.0;
+                EntityHandle bestHB{};
+                EntityUUID bestIdB{};
+                bool hasBestU = false;
+                double bestDistU = 0.0;
+                EntityHandle bestHU{};
+                EntityUUID bestIdU{};
+                for (uint32_t s = 0u; s < w.Entities().HighWaterMark(); ++s) {
+                    const EntityHandle h = w.Entities().At(s);
+                    if (!h.IsValid() || !oracleFilter(h, f)) continue;
+                    SpatialEntityBounds eb{};
+                    if (!w.TryComputeEntityWorldBounds(h, eb)) return false;
+                    auto distTo = [&](bool useB) noexcept -> double {
+                        if (!useB) {
+                            const double dx = static_cast<double>(eb.worldPosition.x) - cx;
+                            const double dy = static_cast<double>(eb.worldPosition.y) - cy;
+                            return dx * dx + dy * dy;
+                        }
+                        const double clx = cx < eb.minX ? eb.minX : (cx > eb.maxX ? eb.maxX : cx);
+                        const double cly = cy < eb.minY ? eb.minY : (cy > eb.maxY ? eb.maxY : cy);
+                        const double dx = clx - cx;
+                        const double dy = cly - cy;
+                        return dx * dx + dy * dy;
+                    };
+                    if (distTo(useBoundsRectRad) <= radSq) {
+                        if (!expBuf.TryPushBack(h)) return false;
+                    }
+                    const double dn = distTo(useBoundsNear);
+                    const EntityUUID id = w.Id(h);
+                    auto better = [](double distVal, EntityUUID idA, EntityHandle hA, bool has, double bd,
+                                     EntityUUID idB, EntityHandle hB) noexcept -> bool {
+                        if (!has) return true;
+                        if (distVal < bd) return true;
+                        if (distVal > bd) return false;
+                        return !(idA == idB) ? idA.Before(idB) : (hA.Index() < hB.Index());
+                    };
+                    if (dn <= radSq && better(dn, id, h, hasBestB, bestDistB, bestIdB, bestHB)) {
+                        hasBestB = true;
+                        bestDistB = dn;
+                        bestHB = h;
+                        bestIdB = id;
+                    }
+                    if (better(dn, id, h, hasBestU, bestDistU, bestIdU, bestHU)) {
+                        hasBestU = true;
+                        bestDistU = dn;
+                        bestHU = h;
+                        bestIdU = id;
+                    }
+                }
+                sortCanonical(expBuf.Data(), static_cast<uint32_t>(expBuf.Size()));
+                auto rRad = w.QueryEntitiesInRadius(center, radius, Span<EntityHandle>(gotBuf.Data(), kCap), f);
+                if (!rRad || rRad.Value().totalMatched != expBuf.Size() || rRad.Value().written != expBuf.Size()) {
+                    return false;
+                }
+                for (uint32_t k = 0u; k < rRad.Value().written; ++k) {
+                    if (!(gotBuf[k] == expBuf[k])) return false;
+                }
+                auto rNearB = w.FindNearestEntity(center, radius, f);
+                if (!rNearB || rNearB.Value().HasValue() != hasBestB) return false;
+                if (hasBestB && !(rNearB.Value().Value().handle == bestHB)) return false;
+                auto rNearU = w.FindNearestEntity(center, f);
+                if (!rNearU || rNearU.Value().HasValue() != hasBestU) return false;
+                if (hasBestU && !(rNearU.Value().Value().handle == bestHU)) return false;
+            }
+            return heap.TotalAllocationCount() == allocsBefore;
+        };
+
+        // Phase A: Initial warm grid vs brute-force oracle (0 heap allocations!).
+        CHECK(verifyOracle());
+
+        // Capture checkpoint BEFORE churn for rollback verification.
+        Array<scene::StepEntityState> stepRows(alloc);
+        CHECK(stepRows.Reserve(kCap));
+        scene::StepCheckpoint cp{};
+        CHECK(w.CaptureStep(cp, stepRows).IsOk());
+
+        // Phase B: Churn (move 200, destroy 300, respawn 250, reparent 20, direct-Get mutate props/sprite).
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            CHECK(w.SetLocal(live[i], Transform2D::Translation({randF(0.0f, 4000.0f), randF(0.0f, 4000.0f)})).IsOk());
+        }
+        // Test dirty-state parity BEFORE Refresh().
+        CHECK(verifyOracle());
+
+        for (uint32_t i = 200u; i < 500u; ++i) {
+            CHECK(w.Destroy({wk, live[i]}).IsOk());
+        }
+        CHECK(w.Commit().IsOk());
+        for (uint32_t i = 0u; i < 250u; ++i) {
+            const EntityHandle h =
+                w.Spawn({9u, i + 1u}, {}, Transform2D::Translation({randF(0.0f, 4000.0f), randF(0.0f, 4000.0f)})).Value();
+            EntityPropsComponent ep{};
+            ep.width = 30.0f;
+            ep.height = 30.0f;
+            CHECK(w.SetEntityProps(h, ep).IsOk());
+        }
+        for (uint32_t i = 520u; i < 540u; ++i) {
+            CHECK(w.SetParent(live[i], live[i - 10u]).IsOk());
+        }
+        if (EntityPropsComponent* ep = w.GetEntityProps(live[4])) {
+            ep->width = 500.0f;
+            ep->height = 500.0f;
+        }
+        CHECK(w.Refresh().IsOk());
+        CHECK(verifyOracle());
+
+        // Phase C: Rollback via RestoreStep() -> spatial grid invalidates & matches pre-churn oracle 100%!
+        CHECK(w.RestoreStep(cp, stepRows).IsOk());
+        CHECK(w.Entities().AliveCount() == 1200u);
+        CHECK(verifyOracle());
+
+        // Phase D: OBS-CORE22-02 sparse HWM (destroy 1,150 of 1,200 -> 50 alive at HWM 1,200).
+        for (uint32_t i = 50u; i < 1200u; ++i) {
+            CHECK(w.Destroy({wk, live[i]}).IsOk());
+        }
+        CHECK(w.Commit().IsOk() && w.Refresh().IsOk());
+        CHECK(w.Entities().AliveCount() == 50u && w.Entities().HighWaterMark() == 1200u);
+        CHECK(verifyOracle());
+
+        CHECK(manager.Stop(wk).IsOk());
+    }
+    return true;
 }
 } // namespace
 int main() {

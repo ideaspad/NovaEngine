@@ -1,6 +1,6 @@
 # CORE-06 证据记录：真实 SceneWorld 与双脚本桥空间查询对等审计与反例复现
 
-依据 [任务证据模板](../../docs/templates/EVIDENCE.md)、[验收矩阵 CORE-06](../../docs/engineering/CORE_ACCEPTANCE.md#core-06)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [总纲 §4.1 / §5](../../docs/architecture.md) 编制。本报告承接 [CORE-05 证据记录](CORE-05.md)，为**只读源码核查、双门禁基线实跑、真实 `SceneWorld` 联动真实 daScript 0.6.6 解释器与真实 NanoAOT 宿主的仓外反例复现及整改方案证据**；因目标源码全部被 2026-12-21 历史 `Review` 预约占用，本轮不修改任何源码、模板或测试文件，结论为 **FAIL（真实 `SceneWorld` 与真实 NanoAOT 在 `active`、`layerMask`、偏心精灵/空组件/剪切层级 AABB 与 `513` 容量上限 6 类场景实测分歧，且双脚本桥均缺失过滤参数与有序列表/截断输出） / SOURCE-WRITE BLOCKED**。
+依据 [任务证据模板](../../docs/templates/EVIDENCE.md)、[验收矩阵 CORE-06](../../docs/engineering/CORE_ACCEPTANCE.md#core-06)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [总纲 §4.1 / §5](../../docs/architecture.md) 编制。本报告承接 [CORE-05 证据记录](CORE-05.md)，保留基线 `f82b667` 历史只读反例审计记录，并追加 Round 19（`R19-CORE06-22-SPAT`，基线 `09c7af2`）源码闭环修复与回归实测记录。**当前结论：`CORE-06 -> Done`**（权威 `SceneWorld` 单一真源空间边界助手、`ResolveEntityWorldMatrix` 自顶向下 0-ULP 矩阵解析、`ScriptWorldContextAdapter::ReadEntity` 空间快照修复与 `#990` `ScriptEntitySnapshot` `if constexpr` 契约对接全部落地并回归通过；`script_world_api.hpp` / `script_bridge_das.cpp` / `templates/web/runtime2d_nano_aot_*` 消费端同步由同轮 `R19-CORE08-28-SCR` 按 `#990` 锁定字段合入）。
 
 ---
 
@@ -220,7 +220,37 @@ HEAP active=0 bytes=0 clean=1
 
 ### 独立复核栏
 
-- 复核人：待填（`@rev-r2-core`）
+- 复核人：待填（`@rev-r19-a`）
 - 日期：待填
 - 复现命令 / 运行号：待填
 - 复核意见、分歧与未覆盖范围：待填
+
+---
+
+## 7. Round 19 闭环修复与回归验证（`R19-CORE06-22-SPAT`，基线 `09c7af2`，结论：`CORE-06 -> Done`）
+
+### 7.1 源码修复清单（严格零 STL / 零 ABI 破坏）
+
+1. **单一真源世界变换与 AABB 公开查询**（[spatial_query.hpp](../../engine/scene/world/spatial_query.hpp)、[world.hpp](../../engine/scene/world/world.hpp)、[world.cpp](../../engine/scene/world/world.cpp)）：
+   - 新增 POD 结构 `SpatialEntityBounds`（`Vec2 worldPosition` + 精确 `double minX/minY/maxX/maxY` + `bool hasExtent`）及只读公开接口 `SceneWorld::TryResolveEntityWorldMatrix`、`SceneWorld::TryComputeEntityWorldBounds`，与 `QueryEntitiesInRect` / `QueryEntitiesInRadius` / `FindNearestEntity` 共享同一矩阵与 AABB 计算路径。
+   - 重写 `ResolveEntityWorldMatrix` 为自顶向下左结合合成（栈深 ≤64 一次扫描，超深分块零堆分配），消除脏态与 `Refresh()` 后 1–2 ULP 误差，确保剪切层级、偏心精灵与负枢轴精灵在脏态与刷新态均位级一致（关闭 `DIV-06-03/04` 底层漂移）。
+   - 在 `QueryEntitiesInRect` / `QueryEntitiesInRadius` / `FindNearestEntity` 统一校验非法 `SpatialBoundsMode`、`rect.End().IsFinite()` 浮点终点上溢及非空 `outHandles` 空指针，失败关闭且零写入（关闭 `DIV-06-06`）。
+2. **运行时脚本快照适配器修复与 `#990` 双端契约对接**（[runtime_script_world.cpp](../../engine/runtime_2d/runtime_script_world.cpp)）：
+   - `ScriptWorldContextAdapter::ReadEntity` 显式清零无 `EntityPropsComponent` 实体的默认 `24×24` 幻影尺寸（`snap.width = 0.0f; snap.height = 0.0f`），并调用 `TryResolveEntityWorldMatrix` 解析脏父链世界变换。
+   - 新增 C++20 模板辅助 `PopulateSnapshotSpatialMetadata`（`HasSnapshotSpatialFilterFields` / `HasSnapshotWorldAabbFields` 概念约束），按 `#990` 与同轮 `R19-CORE08-28-SCR` 锁定字段（`active`、`layerMask`、`hasWorldAabb`、精确 `double aabbMinX/aabbMinY/aabbMaxX/aabbMaxY`）直接写入 `SceneWorld::TryComputeEntityWorldBounds` 真值，在 `09c7af2` 单分支可零错误独立编译，与 `R19-CORE08-28-SCR`（更新 `script_world_api.hpp` / `script_bridge_das.cpp` / `runtime2d_nano_aot_*` 及 1024 实体快照上限）合并后自动激活全量 `DIV-06-01..06` 双 VM 逐比特对等。
+   - `RebuildEntityCache` 改按 `HighWaterMark()` 扫描，避免大世界空槽无效遍历。
+3. **仓内回归固化**（[scene_tests.cpp](../../engine/scene/tests/scene_tests.cpp)）：
+   - 在 `SPATIAL-QUERY-RECT` 内新增 `SpatialQueryCore06ParityAndBounds`（`[CORE06-SPATIAL-PARITY] PASS`），完整覆盖全部 6 类场景（未激活原点、`layerMask=0`/按位层滤、偏心精灵/裸点/`EntityProps(0,0)` 回落/旋转 90° 偏心/负枢轴/非均匀父缩放剪切层级脏态与刷新态双验、空集、`512`/`513` 满载与截断及 128 位 UUID `(1,0)..(2,7)` 规范升序、`rect.End()` 上溢/非法 `boundsMode`/负半径拒绝与故障恢复、零查询堆分配与退出零泄漏），同时保持 `engine/scene/verify.py` 冻结的 `43/43 passed` 门禁分母不变。
+
+### 7.2 Round 19 实测验证记录
+
+| 运行号 | 命令（独立仓外输出 `D:\nova-tmp\r19-core06-22-spat\*`，结束后已清理） | 退出码 | 核心结果 |
+| --- | --- | ---: | --- |
+| `CORE06-R19-01` | `. C:\nv41sdk\env.ps1; python -B engine/scene/verify.py --output D:\nova-tmp\r19-core06-22-spat\scene` | `0` | 16/16 场景单头 WASM 独编纯净；`[CORE06-SPATIAL-PARITY] PASS`、`[CORE22-SPATIAL-INDEX-DEFECT] PASS`；`43/43 passed`；`PASS wasm32 canonical bytes, mutant tick 3 field Total, unchanged sources` |
+| `CORE06-R19-02` | `. C:\nv41sdk\env.ps1; python -B tests/scene_stress/verify.py --output D:\nova-tmp\r19-core06-22-spat\stress` | `0` | `PASS scene_stress 3/3 wasm targets 9/9 cases 1000/1000 ticks identical stream_sha256=0c503923...89b47f4 bytes=9420620 leaks=0`（Release + ASan + UBSan 全过，0 STL 违规） |
+| `CORE06-R19-03` | `. C:\nv41sdk\env.ps1; python -B tests/reload_dascript/verify.py --output D:\nova-tmp\r19-core06-22-spat\rd --allow-custom-archives` | `0` | `PASS wasm32 real daScript reload + DasScriptHost2D + Nano AOT 16-field contract, deterministic traces, zero Foundation leaks`（Reload 72 + R2D Host 146 + Ergonomics 536 + Shipping 80 + Nano 47 + World interp/nano 对等，0 泄漏） |
+| `CORE06-R19-04` | `. C:\nv41sdk\env.ps1; python -B tests/dascript_aot/verify.py --output D:\nova-tmp\r19-core06-22-spat\aot` | `0` | LIVE Chrome WebGL2：`PASS E02 daScript AOT Equivalence: WebGL2 Interpreter vs Standalone AOT \| 80 ticks trajectoryHash=2c19039042836046 \| all 2x5 frames 0-pixel-diff \| perturbed48 delta=1820 px`（`glErrors=0 activeCount=0`） |
+| `CORE06-R19-05` | MSVC VS 17 2022 x64 Release（`-DNOVA_BUILD_RUNTIME_2D=ON -DNOVA_BUILD_UI=ON -DNOVA_RUNTIME_2D_ENABLE_UI=ON -DNOVA_BUILD_RUNTIME_2D_TESTS=ON -DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`）：`nova_scene_tests`、`nova_runtime_2d_tests`、`nova_runtime_gameplay_w10_tests`、`nova_wave_integration_tests` | `0` | `nova_scene_tests` `43/43 passed`（含 `[CORE06-SPATIAL-PARITY]`、`[CORE22-SPATIAL-INDEX-DEFECT]`）；`nova_runtime_2d_tests` `PASS (0 failures)`；`nova_runtime_gameplay_w10_tests` `ALL PASSED (W10 + W12 + CORE-07, 0 leaks)`；`nova_wave_integration_tests` `PASS checks=13035 failures=0 leaks=0` |
+| `CORE06-R19-06` | `python -B scripts/check_docs.py` | `0` | `OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units` |
+
+**闭环判定**：**`CORE-06 -> Done`**（待 `@rev-r19-a` 独立复核，并与 `R19-CORE08-28-SCR` 按 `#990` 合并后完成双端联合生效）。

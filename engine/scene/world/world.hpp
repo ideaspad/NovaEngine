@@ -156,7 +156,8 @@ public:
     SceneWorld(WorldKey key, AllocatorContext alloc, uint32_t capacity = kMaxEntities)
         : m_alloc(alloc), m_capacity(capacity), m_entities(0, key), m_ids(alloc), m_uuidBuckets(alloc),
           m_targetLinks(alloc), m_targetBuckets(alloc), m_attributes(m_entities, alloc), m_meta(m_entities, alloc),
-          m_prevTransforms(m_entities, alloc), m_sprites(m_entities, alloc), m_props(m_entities, alloc) {}
+          m_prevTransforms(m_entities, alloc), m_sprites(m_entities, alloc), m_props(m_entities, alloc),
+          m_spatialGrid(alloc) {}
     [[nodiscard]] Result<void> Initialize();
     [[nodiscard]] Result<void> Reserve2DComponents(uint32_t capacity = 0);
     AllocatorContext Allocator() const noexcept {
@@ -190,12 +191,14 @@ public:
         return m_sprites;
     }
     ComponentPool<Sprite2DComponent>& Sprite2DPool() noexcept {
+        InvalidateSpatialGrid();
         return m_sprites;
     }
     const ComponentPool<EntityPropsComponent>& EntityPropsPool() const noexcept {
         return m_props;
     }
     ComponentPool<EntityPropsComponent>& EntityPropsPool() noexcept {
+        InvalidateSpatialGrid();
         return m_props;
     }
     const MetaComponent* GetMeta(EntityHandle h) const noexcept {
@@ -218,6 +221,7 @@ public:
         return m_sprites.Get(h);
     }
     Sprite2DComponent* GetSprite2D(EntityHandle h) noexcept {
+        InvalidateSpatialGrid();
         return m_sprites.Get(h);
     }
     [[nodiscard]] Result<void> SetSprite2D(EntityHandle h, const Sprite2DComponent& value);
@@ -226,6 +230,7 @@ public:
         return m_props.Get(h);
     }
     EntityPropsComponent* GetEntityProps(EntityHandle h) noexcept {
+        InvalidateSpatialGrid();
         return m_props.Get(h);
     }
     [[nodiscard]] Result<void> SetEntityProps(EntityHandle h, const EntityPropsComponent& value);
@@ -255,6 +260,10 @@ public:
     [[nodiscard]] Result<void> Commit();
     [[nodiscard]] Result<void> DiscardPending();
     [[nodiscard]] Result<SnapshotReader> ReadSnapshot() const;
+    // Single-source-of-truth authoritative world transform and 2D AABB resolution.
+    // Handles dirty parent chains in exact top-down Refresh() order with zero heap allocation.
+    [[nodiscard]] bool TryResolveEntityWorldMatrix(EntityHandle h, Transform2D& outMatrix) const noexcept;
+    [[nodiscard]] bool TryComputeEntityWorldBounds(EntityHandle h, SpatialEntityBounds& outBounds) const noexcept;
     // Zero-allocation deterministic 2D spatial gameplay queries.
     // Results are strictly ordered by canonical EntityUUID (EntityHandle::Index() secondary tiebreak).
     [[nodiscard]] Result<SpatialQueryResult>
@@ -275,6 +284,29 @@ public:
 
 private:
     static constexpr uint32_t kInvalidSlot = UINT32_MAX;
+    static constexpr uint32_t kSpatialGridThreshold = 512u;
+    struct SpatialGrid {
+        explicit SpatialGrid(AllocatorContext alloc) : storage(alloc) {}
+        Array<uint32_t> storage;
+        uint32_t capacity = 0u;
+        uint32_t bucketCount = 0u;
+        uint32_t entryCap = 0u;
+        uint32_t entryCount = 0u;
+        uint32_t largeCount = 0u;
+        uint32_t stamp = 0u;
+        double cellSize = 64.0;
+        double invCellSize = 1.0 / 64.0;
+        bool built = false;
+        bool dirty = true;
+    };
+    void InvalidateSpatialGrid() const noexcept {
+        m_spatialGrid.dirty = true;
+    }
+    [[nodiscard]] uint64_t OccupiedSlotWord(uint32_t wordIdx, uint32_t high) const noexcept;
+    [[nodiscard]] bool EnsureSpatialGridReady() const noexcept;
+    [[nodiscard]] Result<Optional<NearestEntityMatch>>
+    FindNearestEntityImpl(Vec2 origin, bool hasMaxRadius, float maxRadius,
+                          const SpatialQueryFilter& filter) const noexcept;
     struct TargetLink {
         uint32_t prev = kInvalidSlot;
         uint32_t next = kInvalidSlot;
@@ -325,6 +357,7 @@ private:
     Hierarchy m_tree;
     Hierarchy m_candidate;
     DeferredQueue m_queue;
+    mutable SpatialGrid m_spatialGrid;
     // Owner-thread bookkeeping only, outside the simulation state we restore.
     mutable uint64_t m_stepCapture = 0;
     mutable bool m_stepRestorable = false;

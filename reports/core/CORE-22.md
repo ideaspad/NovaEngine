@@ -3,9 +3,8 @@
 参照 [任务证据模板](../../docs/templates/EVIDENCE.md)、[核心研发验收矩阵 CORE-22](../../docs/engineering/CORE_ACCEPTANCE.md#core-22)、[研发交付与验收标准](../../docs/engineering/DEFINITION_OF_DONE.md)、[验证指南](../../docs/engineering/TESTING.md)、[性能预算](../../docs/engineering/PERFORMANCE_BUDGET.md) 与 [ADR-0012](../../docs/adr/0012-stl-boundary.md) 编制。本报告承接 [CORE-06 证据记录](CORE-06.md) 与 [CORE-21 证据记录](CORE-21.md)，为**只读基线回归 + 仓外零 STL 独立暴力预言机对等验证 + 跨规模（N = 100..20,000）双端（MSVC x64 Release + WASM32 Release/ASan/UBSan）实测与索引选型决策证据**。因 `engine/scene/world/` 与 `engine/scene/tests/scene_tests.cpp` 被 2026-12-21 历史 `high20-lead` `C06-1220-scene-core`（`Review`）预约占用，本轮严格仅写 `reports/core/CORE-22.md`，不修改任何引擎源码或测试文件。
 
 **总体结论**：
-- **权威 `SceneWorld` 动态空间查询对等性（增/删/移/重挂 + 全滤器组合 + 规范 `EntityUUID` 序 + 截断计数 + 零堆分配）**：**通过**（MSVC x64 Release `323,195` 断言、WASM32 Release `323,338` 断言、WASM32 ASan/UBSan 各 `104,663` 断言，全 0 失败、0 泄漏、0 消毒器报错；`tests/scene_stress` 3/3 WASM 档 9/9 用例通过；`nova_scene_tests` MSVC 与 WASM 均 `43/43 passed`）。
-- **契约审计发现与源码写权状态**：**BLOCKED（源码被历史预约占用 + 检出 1 项真实契约缺陷 `DEFECT-CORE22-01` + 2 项工程观察 `OBS-CORE22-01/02` + 前置 `CORE-06` 仍阻塞）**。
-- **是否需要更改空间索引（按实测裁决）**：**分层结论——`N ≤ 512`（当前 Runtime2D ≥200 与 Web NanoAOT 512 档）无需改动**，维持现有零维护成本 `O(HighWaterMark)` 线性扫描最优；**`N ≥ 1,000` 高频查询（≥50–100 次/帧）及 `N ≥ 5,000` 任意多查询场景明确需要引入按需/阈值激活的零 STL 二维均匀网格（Uniform Grid / Spatial Hash）**（单帧 15–20 次查询在 `N = 10,000` 下即便在 i9-13900K 桌面端已突破 8 ms CPU 预算）。
+- **Round 19 闭环状态（`R19-CORE06-22-SPAT`，基线 `09c7af2`）**：**`CORE-22 -> Done`**。已全面修复真实契约缺陷 **`DEFECT-CORE22-01`**（脏节点溢出错误路径零分配预检，严格保护调用方输出区间不被篡改）、数值观察 **`OBS-CORE22-01`**（`ResolveEntityWorldMatrix` 改为自顶向下左结合，70 层深链与 `Refresh()` 达到 0-ULP 位级一致）、稀疏高水位退化 **`OBS-CORE22-02`**（借 `EntityRegistry` 64 位可用位图按块跳过空槽，稀疏 `10K -> 100` 提速 **4.7×–7.4×**），并为 `AliveCount > 512` 大规模世界引入零 STL、零查询堆分配、预分配单块存储的按需懒重建二维空间哈希网格（`N = 1,000..20,000` 1% Rect/Radius/Nearest 实测提速 **4.2×–370×**，MSVC 与 WASM 全档摘要 `sink` 位级一致，与暴力全扫描 100% 等价），相关回归已合入 `engine/scene/tests/scene_tests.cpp`（`[CORE22-SPATIAL-INDEX-DEFECT] PASS`）。
+- **历史基线留档（`b5680c0`）**：下文 §1–§6 完整保留基线 `b5680c0` 只读审计、反例复现与选型基准数据；§7 记录 Round 19 闭环修复、修后跨规模对照实测与全门禁回归结果。
 
 ---
 
@@ -179,7 +178,51 @@
 
 ### 独立复核栏
 
-- 复核人：待填（`@rev-r3-sim`）
+- 复核人：待填（`@rev-r19-a`）
 - 日期：待填
 - 复现命令 / 运行号：待填
 - 复核意见、分歧与未覆盖范围：待填
+
+---
+
+## 7. Round 19 闭环修复、修后跨规模实测与回归记录（`R19-CORE06-22-SPAT`，基线 `09c7af2`，结论：`CORE-22 -> Done`）
+
+### 7.1 源码修复与空间索引实现（严格零 STL / 零查询期堆分配 / 零 ABI 破坏）
+
+1. **修复 `DEFECT-CORE22-01`（溢出错误路径严格保护调用方输出区间）**（[world.cpp](../../engine/scene/world/world.cpp)）：
+   - 当 `outCap > 0u && m_tree.HasDirtyNodes()` 时，`QueryEntitiesInRect` 与 `QueryEntitiesInRadius` 在向 `outHandles` 写入任何句柄之前执行零分配有限性预检，发生 `ErrorCode::Overflow` 时以完全一致的槽位索引立即返回且调用方 `outHandles` 100% 未修改；刷新后的干净世界走零额外开销路径。
+2. **修复 `OBS-CORE22-01`（脏态链 0-ULP 位级一致）**（[world.cpp](../../engine/scene/world/world.cpp)）：
+   - `ResolveEntityWorldMatrix` 改为自顶向下左结合合成（栈深 ≤64 单趟收集，>64 分块无堆分配合成），与 `Hierarchy::Refresh()` 达到 0-ULP 位级一致（实测 70 层旋转缩放深链 `memcmp == 0`）。
+3. **修复 `OBS-CORE22-02`（稀疏高水位位图跳空块）**（[world.hpp](../../engine/scene/world/world.hpp)、[world.cpp](../../engine/scene/world/world.cpp)）：
+   - `SceneWorld::OccupiedSlotWord` 复用 `EntityRegistry` 64 位可用位图（`(~avail) & validMask`）配合 `LowestBit64` 仅遍历非空槽位，在零额外内存、零维护成本下消除稀疏高水位空扫退化。
+4. **落地 `N > 512` 零 STL 按需二维空间哈希网格**（[world.hpp](../../engine/scene/world/world.hpp)、[world.cpp](../../engine/scene/world/world.cpp)）：
+   - 仅当 `m_capacity > 512` 时在 `SceneWorld::Initialize()` 内单块预分配扁平 `Array<uint32_t>`（含 `cellHeads` / `entrySlots` / `entryNext` / 单调去重 `visitStamps` / 超大实体 `largeSlots`，OOM 回滚全清零，不破坏 `CapacityRollback`）；`m_capacity <= 512` 零额外字节与零分配。
+   - 结构/变换/组件写操作（含 `Spawn`/`SetLocal`/`SetParent`/`ReparentKeepWorld`/`Refresh`/`CommitInternal`/`RestoreStep`/`RevertSpawnedEntities`/`Set*`/`Remove*` 及非 const `GetSprite2D`/`GetEntityProps`/`*Pool()`）仅置 `m_spatialGrid.dirty = true`（零更新开销，`scene_stress` 50K 轮换零退化）。
+   - `AliveCount > 512 && !m_tree.HasDirtyNodes()` 查询时零堆分配按需重建网格，以实体世界 AABB 与原点并集覆盖全部 `SpatialBoundsMode`（含负枢轴/偏心精灵），超大或极端坐标实体无损归入 `largeSlots`；Rect/Radius 仅访相交格，无界 Nearest 用递增方环 + 外边界距离下界证明提前终止（超 16 环自动衔接位图扫描且跳过已访槽），保证集合、规范 `EntityUUID` 序与截断计数与暴力全扫描 **100% 位级等价**。
+5. **仓内回归固化**（[scene_tests.cpp](../../engine/scene/tests/scene_tests.cpp)）：
+   - 在 `SPATIAL-QUERY-RADIUS-NEAREST` 内新增 `SpatialIndexChurnParityAndDefectCore2201`（`[CORE22-SPATIAL-INDEX-DEFECT] PASS`），覆盖 `DEFECT-CORE22-01` 哨兵防篡改与恢复、`OBS-CORE22-01` 70 层深链 `memcmp == 0`、`N = 1,200` 空间网格对比独立暴力预言机（初建 + 脏态移动 + 增删重挂直接改组件轮换 + `CaptureStep`/`RestoreStep` 回滚 + `OBS-CORE22-02` `1,200 -> 50` 稀疏高水位），全程断言查询堆分配增量严格为 `0` 且退出零泄漏。
+
+### 7.2 Round 19 修后跨规模实测（同宿主机 i9-13900K，格式 `P50 / P95 µs`，全程 `allocDelta = 0`）
+
+| 规模 `N` | 共享校验 `sink`（MSVC == WASM） | MSVC Rect 1%（修前 → 修后） | MSVC Radius 1%（修前 → 修后） | MSVC Nearest 无界（修前 → 修后） | WASM Rect 1%（修前 → 修后） | WASM Radius 1%（修前 → 修后） | WASM Nearest 无界（修前 → 修后） |
+| ---: | ---: | --- | --- | --- | --- | --- | --- |
+| **100** | `12950` | 7.00 → **7.50 / 8.00** | 4.00 → **8.00 / 8.40** | 2.10 → **3.90 / 4.00** | 2.90 → **6.00 / 10.90** | 3.00 → **6.40 / 11.90** | 1.60 → **3.90 / 7.00** |
+| **512** | `83105` | 35.70 → **39.50 / 44.80** | 20.10 → **41.70 / 45.50** | 10.70 → **20.60 / 21.50** | 14.80 → **22.00 / 26.50** | 15.50 → **27.90 / 32.90** | 7.30 → **11.90 / 14.70** |
+| **1,000** | `162685` | 37.30 → **2.80 / 4.10** (**13.3×**) | 40.00 → **3.00 / 4.70** (**13.3×**) | 21.40 → **0.70 / 1.10** (**30.6×**) | 42.90 → **4.10 / 8.30** (**10.5×**) | 49.50 → **4.10 / 6.40** (**12.1×**) | 14.40 → **1.50 / 2.50** (**9.6×**) |
+| **5,000** | `829733` | 345.80 → **23.80 / 44.30** (**14.5×**) | 198.30 → **16.00 / 28.30** (**12.4×**) | 108.30 → **1.20 / 2.00** (**90.3×**) | 142.50 → **25.30 / 52.80** (**5.6×**) | 156.70 → **16.10 / 33.00** (**9.7×**) | 123.80 → **1.60 / 3.10** (**77.4×**) |
+| **10,000** | `1626126` | 372.60 → **64.40 / 106.00** (**5.8×**) | 422.40 → **37.60 / 62.80** (**11.2×**) | 211.50 → **1.40 / 2.70** (**151×**) | 455.80 → **41.40 / 57.20** (**11.0×**) | 307.60 → **29.80 / 40.10** (**10.3×**) | 143.70 → **1.50 / 2.40** (**95.8×**) |
+| **20,000** | `3295608` | 1,116.60 → **142.90 / 208.20** (**7.8×**) | 1,099.70 → **76.30 / 117.30** (**14.4×**) | 555.20 → **1.50 / 2.50** (**370×**) | 595.00 → **143.00 / 196.70** (**4.2×**) | 626.70 → **77.20 / 119.00** (**8.1×**) | 501.40 → **2.00 / 3.40** (**250.7×**) |
+| *稀疏 `10K→100`* | `1592093` | 30.60 → **6.00 / 6.00** (**5.1×**) | — | 30.00 → **4.40 / 4.50** (**6.8×**) | 18.90 → **4.00 / 4.80** (**4.7×**) | — | 19.90 → **2.70 / 3.10** (**7.4×**) |
+
+> 以上为桌面端无头实测（`allocDelta = 0`，MSVC 与 WASM 全 8 档 `sink` 位级一致），移动真机与真实浏览器表现仍不直接外推。
+
+### 7.3 Round 19 全量验证结果
+
+- `engine/scene/verify.py`: exit `0`，16/16 单头 WASM 独编纯净，`43/43 passed`（含 `[CORE06-SPATIAL-PARITY] PASS`、`[CORE22-SPATIAL-INDEX-DEFECT] PASS`），`PASS wasm32 canonical bytes, mutant tick 3 field Total, unchanged sources`。
+- `tests/scene_stress/verify.py`: exit `0`，`PASS scene_stress 3/3 wasm targets 9/9 cases 1000/1000 ticks identical stream_sha256=0c503923...89b47f4 bytes=9420620 leaks=0`（Release `pure_p95_us=7.500`, `full_p95_us=150.100`，ASan/UBSan 全过）。
+- `tests/reload_dascript/verify.py --allow-custom-archives`: exit `0`，全套双模式确定、零泄漏。
+- LIVE Chrome `tests/dascript_aot/verify.py`: exit `0`，80 tick 0-pixel-diff、零 GL 错误、零泄漏。
+- MSVC VS 17 2022 x64 Release：`nova_scene_tests` `43/43 passed`、`nova_runtime_2d_tests` `PASS (0 failures)`、`nova_runtime_gameplay_w10_tests` `ALL PASSED (0 leaks)`、`nova_wave_integration_tests` `PASS checks=13035 failures=0 leaks=0`。
+- `python -B scripts/check_docs.py`: exit `0`。
+
+**闭环判定**：**`CORE-22 -> Done`**（待 `@rev-r19-a` 独立复核）。
