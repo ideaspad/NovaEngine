@@ -220,7 +220,25 @@ public:
     [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
     [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_heap.InstanceId(); }
 
+    void ArmFailAfter(uint32_t successfulAllocsBeforeFail) noexcept {
+        m_failArmed = true;
+        m_failCountdown = successfulAllocsBeforeFail;
+        m_injectedFailures = 0u;
+    }
+
+    void Disarm() noexcept { m_failArmed = false; }
+
+    [[nodiscard]] uint32_t InjectedFailures() const noexcept { return m_injectedFailures; }
+
     [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        if (m_failArmed) {
+            if (m_failCountdown == 0u) {
+                ++m_injectedFailures;
+                (void)m_accounting.OnAllocateFailed(m_domain, static_cast<uint64_t>(sizeBytes), alignment);
+                return nullptr;
+            }
+            --m_failCountdown;
+        }
         void* ptr = m_heap.Allocate(sizeBytes, alignment);
         if (ptr == nullptr) {
             (void)m_accounting.OnAllocateFailed(m_domain, static_cast<uint64_t>(sizeBytes), alignment);
@@ -264,6 +282,9 @@ private:
     MemoryDomainId m_domain = kInvalidMemoryDomain;
     uint64_t m_cyclePeakBytes = 0;
     uint64_t m_globalPeakBytes = 0;
+    bool m_failArmed = false;
+    uint32_t m_failCountdown = 0u;
+    uint32_t m_injectedFailures = 0u;
 };
 
 // Exact lifetime ledger for real DaScriptReloadProgram / daScript Context instances.
@@ -281,8 +302,13 @@ struct ContextLedger {
 
 class TrackedReloadProgram final : public IReloadProgram {
 public:
-    TrackedReloadProgram(AllocatorContext allocator, Unique<IReloadProgram> inner, ContextLedger* ledger) noexcept
-        : m_allocator(allocator), m_inner(static_cast<Unique<IReloadProgram>&&>(inner)), m_ledger(ledger) {
+    TrackedReloadProgram(AllocatorContext allocator, Unique<IReloadProgram> inner, ContextLedger* ledger,
+                         uint64_t* invokeCounter = nullptr, uint64_t* destroyedCounter = nullptr) noexcept
+        : m_allocator(allocator),
+          m_inner(static_cast<Unique<IReloadProgram>&&>(inner)),
+          m_ledger(ledger),
+          m_invokeCounter(invokeCounter),
+          m_destroyedCounter(destroyedCounter) {
         if (m_ledger != nullptr) {
             ++m_ledger->created;
             ++m_ledger->live;
@@ -297,6 +323,9 @@ public:
 
     ~TrackedReloadProgram() override {
         m_inner.Reset();
+        if (m_destroyedCounter != nullptr) {
+            ++(*m_destroyedCounter);
+        }
         if (m_ledger != nullptr) {
             ++m_ledger->destroyed;
             if (m_ledger->live > 0) {
@@ -320,6 +349,9 @@ public:
     Result<void> Bind(ReloadDiagnostic& diagnostic) noexcept override { return m_inner->Bind(diagnostic); }
     Result<int32_t> Invoke(StateInstance& state, const MethodSignature& signature, int32_t argument,
                            ReloadDiagnostic& diagnostic) noexcept override {
+        if (m_invokeCounter != nullptr) {
+            ++(*m_invokeCounter);
+        }
         return m_inner->Invoke(state, signature, argument, diagnostic);
     }
 
@@ -327,13 +359,25 @@ private:
     AllocatorContext m_allocator;
     Unique<IReloadProgram> m_inner;
     ContextLedger* m_ledger = nullptr;
+    uint64_t* m_invokeCounter = nullptr;
+    uint64_t* m_destroyedCounter = nullptr;
 };
 
 class TrackedDaScriptFactory final {
 public:
     TrackedDaScriptFactory(AllocatorContext allocator, ReloadSession& session, Span<const DaScriptSource> sources,
-                           ContextLedger& ledger) noexcept
-        : m_allocator(allocator), m_session(session), m_inner(allocator, session, sources), m_ledger(ledger) {}
+                           ContextLedger& ledger, uint64_t* invokeCounter = nullptr,
+                           uint64_t* destroyedCounter = nullptr, TrackingAllocator* oomTracker = nullptr,
+                           ProgramId oomAfterProgram = 0u, uint32_t oomAfterAllocs = 0u) noexcept
+        : m_allocator(allocator),
+          m_session(session),
+          m_inner(allocator, session, sources),
+          m_ledger(ledger),
+          m_invokeCounter(invokeCounter),
+          m_destroyedCounter(destroyedCounter),
+          m_oomTracker(oomTracker),
+          m_oomAfterProgram(oomAfterProgram),
+          m_oomAfterAllocs(oomAfterAllocs) {}
 
     [[nodiscard]] Result<void> Register(ProgramId program, ReloadDiagnostic& diagnostic) noexcept {
         auto initial = Prepare(this, program, 1u, diagnostic);
@@ -358,11 +402,14 @@ private:
         }
         auto tracked = MakeUnique<TrackedReloadProgram>(
             self->m_allocator, self->m_allocator, static_cast<Unique<IReloadProgram>&&>(prepared.Value()),
-            &self->m_ledger);
+            &self->m_ledger, self->m_invokeCounter, self->m_destroyedCounter);
         if (!tracked) {
             SetDiagnostic(diagnostic, ErrorCode::OutOfMemory, ReloadPhase::Prepare, "tracked wrapper allocation",
                           program);
             return diagnostic.error;
+        }
+        if (self->m_oomTracker != nullptr && self->m_oomAfterProgram == program) {
+            self->m_oomTracker->ArmFailAfter(self->m_oomAfterAllocs);
         }
         auto* raw = tracked.Release();
         return Unique<IReloadProgram>(raw, &TrackedReloadProgram::DestroyAndFree, nullptr);
@@ -372,6 +419,11 @@ private:
     ReloadSession& m_session;
     DaScriptReloadFactory m_inner;
     ContextLedger& m_ledger;
+    uint64_t* m_invokeCounter = nullptr;
+    uint64_t* m_destroyedCounter = nullptr;
+    TrackingAllocator* m_oomTracker = nullptr;
+    ProgramId m_oomAfterProgram = 0u;
+    uint32_t m_oomAfterAllocs = 0u;
 };
 
 struct ScriptFixture {
@@ -617,6 +669,382 @@ bool RunTorture(TrackingAllocator& tracker, ContextLedger& ledger, TortureReport
     CHECK(ledger.live == 0u && ledger.created == 3u && ledger.destroyed == 3u);
     CHECK(tracker.ActiveCount() == 0u && tracker.ActiveBytes() == 0u);
     printf("PASS PRECHECK classdb_parity=3 graph_negatives=2\n");
+
+    // Phase 0b (CORE-26): Explicit same-generation migration, bad field table,
+    // schema version mismatch, interrupted reload (OOM + cancel + drain/tick),
+    // original-script continuation, publish-once retry, only-new-instance active,
+    // and zero duplicate subscriptions / zero leaked resources.
+    ContextLedger c26Ledger{};
+    {
+        constexpr TypeGUID kContractGuid = 7001ULL;
+        constexpr TypeGUID kI32Guid = 257ULL;
+        constexpr TypeGUID kU32Guid = 258ULL;
+        constexpr TypeGUID kBoolGuid = 259ULL;
+        constexpr uint64_t kTombstoneId = 99ULL;
+
+        auto buildContractDb = [&](ClassDB& db, TypeGUID guid, uint32_t schemaVer, SchemaSemVer semVer,
+                                   TypeGUID scoreExact, bool includeBonus, bool includeTombstone) noexcept -> bool {
+            auto tname = db.InternName(StringView("ContractActor"));
+            if (!tname) {
+                return false;
+            }
+            TypeInfo info;
+            info.typeGuid = guid;
+            info.schemaVersion = schemaVer;
+            info.semanticVersion = semVer;
+            info.name = tname.Value();
+            info.size = 32u;
+            info.alignment = 8u;
+            info.properties = Array<PropertyInfo>(allocator);
+            info.methods = Array<MethodInfo>(allocator);
+            info.signals = Array<SignalInfo>(allocator);
+            info.tombstoneFieldIds = Array<uint64_t>(allocator);
+
+            auto addProp = [&](uint64_t id, const char* propName, TypeGUID exactGuid, Variant def) noexcept -> bool {
+                auto pname = db.InternName(StringView(propName));
+                if (!pname) {
+                    return false;
+                }
+                PropertyInfo prop;
+                prop.stableFieldId = id;
+                prop.name = pname.Value();
+                prop.variantType = def.Type();
+                prop.exactTypeGuid = exactGuid;
+                prop.flags = PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Save |
+                             PropertyFlags::Observe;
+                prop.defaultValue = def;
+                return info.properties.Reserve(info.properties.Size() + 1u) && info.properties.TryPushBack(prop);
+            };
+
+            if (includeBonus) {
+                if (!addProp(kFieldBonus, "bonus", kI32Guid, Variant::FromInt64(5))) {
+                    return false;
+                }
+            }
+            if (!addProp(kFieldScore, "score", scoreExact, Variant::FromInt64(0)) ||
+                !addProp(kFieldShield, "shield", kBoolGuid, Variant::FromBool(true))) {
+                return false;
+            }
+            if (includeTombstone) {
+                if (!info.tombstoneFieldIds.Reserve(1u) || !info.tombstoneFieldIds.TryPushBack(kTombstoneId)) {
+                    return false;
+                }
+            }
+            return db.RegisterType(info).IsOk() && db.Freeze().IsOk();
+        };
+
+        ClassDB dbV1(allocator);
+        ClassDB dbBadExact(allocator);
+        ClassDB dbDowngradeSchema(allocator);
+        ClassDB dbDowngradeSemVer(allocator);
+        ClassDB dbWrongGuid(allocator);
+        ClassDB dbV2(allocator);
+        CHECK(buildContractDb(dbV1, kContractGuid, 2u, SchemaSemVer{1u, 2u, 0u}, kI32Guid, false, true));
+        CHECK(buildContractDb(dbBadExact, kContractGuid, 2u, SchemaSemVer{1u, 2u, 0u}, kU32Guid, false, true));
+        CHECK(buildContractDb(dbDowngradeSchema, kContractGuid, 1u, SchemaSemVer{1u, 2u, 0u}, kI32Guid, false, true));
+        CHECK(buildContractDb(dbDowngradeSemVer, kContractGuid, 2u, SchemaSemVer{1u, 1u, 0u}, kI32Guid, false, true));
+        CHECK(buildContractDb(dbWrongGuid, kContractGuid + 1u, 2u, SchemaSemVer{1u, 2u, 0u}, kI32Guid, false, true));
+        CHECK(buildContractDb(dbV2, kContractGuid, 3u, SchemaSemVer{1u, 3u, 0u}, kI32Guid, true, true));
+
+        static constexpr const char kSrcV1[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  define_int_typed(layout, 7ul, 257ul, 0l)\n"
+            "  define_bool_typed(layout, 13ul, 259ul, true)\n"
+            "  define_tombstone(layout, 99ul)\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int {\n"
+            "  let nextScore = read_int(draft, 7ul) + int64(delta) * 10l\n"
+            "  write_int(draft, 7ul, nextScore)\n"
+            "  return int(nextScore)\n"
+            "}\n";
+        static constexpr const char kSrcBadZeroId[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  define_int_typed(layout, 0ul, 257ul, 0l)\n"
+            "  define_bool_typed(layout, 13ul, 259ul, true)\n"
+            "  define_tombstone(layout, 99ul)\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+        static constexpr const char kSrcBadDupId[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  define_int_typed(layout, 7ul, 257ul, 0l)\n"
+            "  define_int_typed(layout, 7ul, 257ul, 1l)\n"
+            "  define_bool_typed(layout, 13ul, 259ul, true)\n"
+            "  define_tombstone(layout, 99ul)\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+        static constexpr const char kSrcBadTombReuse[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  define_int_typed(layout, 7ul, 257ul, 0l)\n"
+            "  define_bool_typed(layout, 13ul, 259ul, true)\n"
+            "  define_int_typed(layout, 99ul, 257ul, 1l)\n"
+            "  define_tombstone(layout, 99ul)\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+        static constexpr const char kSrcBadMissingField[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  define_int_typed(layout, 7ul, 257ul, 0l)\n"
+            "  define_tombstone(layout, 99ul)\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+        static constexpr const char kSrcBadExact[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  define_int_typed(layout, 7ul, 258ul, 0l)\n"
+            "  define_bool_typed(layout, 13ul, 259ul, true)\n"
+            "  define_tombstone(layout, 99ul)\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+        static constexpr const char kSrcBadOverflow[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  for (i in range(1, 66)) {\n"
+            "    define_int(layout, uint64(i), 0l)\n"
+            "  }\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int { return delta }\n";
+        static constexpr const char kSrcV2[] =
+            "options gen2\nrequire nova_reload\n"
+            "[export]\ndef describe(var layout : ReloadLayout) {\n"
+            "  define_int_typed(layout, 4294967303ul, 257ul, 5l)\n"
+            "  define_int_typed(layout, 7ul, 257ul, 0l)\n"
+            "  define_bool_typed(layout, 13ul, 259ul, true)\n"
+            "  define_tombstone(layout, 99ul)\n"
+            "}\n"
+            "[export]\ndef click(var draft : ReloadState; delta : int) : int {\n"
+            "  let score = read_int(draft, 7ul)\n"
+            "  let bonus = read_int(draft, 4294967303ul)\n"
+            "  let nextScore = score + int64(delta) * 20l + bonus\n"
+            "  write_int(draft, 7ul, nextScore)\n"
+            "  write_int(draft, 4294967303ul, bonus + 1l)\n"
+            "  return int(nextScore)\n"
+            "}\n";
+
+        ReloadSession session(allocator);
+        DependencyGraph graph(allocator);
+        const ModuleId rootMod = 1u;
+        CHECK(graph.AddModule(rootMod, kPlayer, "res://c26_player.das", {}, {}, {}, &diag));
+        CHECK(graph.AddModule(2u, kPeer, "res://c26_peer.das", {&rootMod, 1}, {}, {}, &diag));
+        CHECK(graph.Validate(&diag));
+
+        uint64_t v1Invokes = 0u;
+        uint64_t v1Destroyed = 0u;
+        const DaScriptSource initSources[] = {
+            {kPlayer, kContractGuid, StringView("res://c26_v1_p.das"), StringView(kSrcV1), &dbV1},
+            {kPeer, kContractGuid, StringView("res://c26_v1_q.das"), StringView(kSrcV1), &dbV1},
+        };
+        TrackedDaScriptFactory initFactory(allocator, session, {initSources, 2}, c26Ledger, &v1Invokes, &v1Destroyed);
+        CHECK(initFactory.Register(kPlayer, diag));
+        CHECK(initFactory.Register(kPeer, diag));
+        CHECK(c26Ledger.live == 2u && session.ActiveProgramCount() == 2u);
+
+        auto rP = session.CreateInstance(kPlayer, &diag);
+        auto rQ = session.CreateInstance(kPeer, &diag);
+        CHECK(rP && rQ);
+        const InstanceHandle hP = rP.Value();
+        const InstanceHandle hQ = rQ.Value();
+
+        auto rSubP = session.ConnectCallback(kEventPlayer, hP, kDaScriptClick, &diag);
+        auto rSubQ = session.ConnectCallback(kEventPeer, hQ, kDaScriptClick, &diag);
+        CHECK(rSubP && rSubQ);
+        const uint64_t cbPV1 = rSubP.Value();
+        const uint64_t cbQV1 = rSubQ.Value();
+        // Duplicate subscription must be rejected even before reload.
+        CHECK(session.ConnectCallback(kEventPlayer, hP, kDaScriptClick, &diag).Code() == ErrorCode::AlreadyExists);
+        CHECK(session.ActiveCallbackCount() == 2u);
+
+        auto cInitP = session.Call(hP, kDaScriptClick, 2, &diag);
+        auto cInitQ = session.Call(hQ, kDaScriptClick, 1, &diag);
+        CHECK(cInitP && cInitP.Value() == 20 && cInitQ && cInitQ.Value() == 10);
+        CHECK(v1Invokes == 2u && v1Destroyed == 0u);
+
+        auto tryCandidate = [&](const char* pathP, const char* srcP, const ClassDB* dbP, TypeGUID guidP,
+                                const char* pathQ, const char* srcQ, const ClassDB* dbQ, TypeGUID guidQ,
+                                uint64_t* invOut = nullptr, uint64_t* dstOut = nullptr,
+                                TrackingAllocator* oomTrk = nullptr, ProgramId oomProg = 0u,
+                                uint32_t oomAllocs = 0u) noexcept {
+            const DaScriptSource batch[] = {
+                {kPlayer, guidP, StringView(pathP), StringView(srcP), dbP},
+                {kPeer, guidQ, StringView(pathQ), StringView(srcQ), dbQ},
+            };
+            TrackedDaScriptFactory fac(allocator, session, {batch, 2}, c26Ledger, invOut, dstOut, oomTrk, oomProg,
+                                       oomAllocs);
+            return session.PrepareFromClosure(graph, {&rootMod, 1}, fac.Factory(), &diag);
+        };
+
+        // 1) Six bad field tables rejected -> V1 stays active and executes cleanly.
+        uint32_t badTables = 0u;
+        uint64_t badInvokes = 0u;
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_zero.das", kSrcBadZeroId, &dbV1, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::InvalidArgument &&
+              diag.phase == ReloadPhase::Prepare);
+        ++badTables;
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_dup.das", kSrcBadDupId, &dbV1, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::AlreadyExists &&
+              diag.phase == ReloadPhase::Prepare && diag.fieldId == kFieldScore);
+        ++badTables;
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_tomb.das", kSrcBadTombReuse, &dbV1, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::IncompatibleContent &&
+              diag.fieldId == kTombstoneId);
+        ++badTables;
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_miss.das", kSrcBadMissingField, &dbV1, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::IncompatibleContent &&
+              diag.phase == ReloadPhase::Prepare && diag.fieldId == kFieldShield);
+        ++badTables;
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_exact.das", kSrcBadExact, &dbBadExact, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::IncompatibleContent &&
+              diag.phase == ReloadPhase::Migration && diag.fieldId == kFieldScore);
+        ++badTables;
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_ovf.das", kSrcBadOverflow, nullptr, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::OutOfCapacity &&
+              diag.phase == ReloadPhase::Prepare);
+        ++badTables;
+
+        CHECK(badInvokes == 0u && session.PreparedProgramCount() == 0u && c26Ledger.live == 2u &&
+              session.ProgramVersion(kPlayer) == 1u && session.ProgramVersion(kPeer) == 1u &&
+              session.ActiveCallbackCount() == 2u && session.IsCallbackActive(cbPV1) &&
+              session.IsCallbackActive(cbQV1));
+        auto contAfterBad = session.Call(hP, kDaScriptClick, 1, &diag);
+        auto dispAfterBad = session.DispatchCallback(kEventPlayer, 1, &diag);
+        CHECK(contAfterBad && contAfterBad.Value() == 30 && dispAfterBad && dispAfterBad.Value() == 1u &&
+              HasInt(session, hP, kFieldScore, 40) && v1Invokes == 4u);
+
+        // 2) Three schema version / identity mismatches rejected -> V1 executes cleanly.
+        uint32_t verMismatches = 0u;
+        DaScriptEvolutionSummary evol{};
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_ver_down.das", kSrcV1, &dbDowngradeSchema, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::VersionMismatch &&
+              diag.phase == ReloadPhase::Prepare);
+        CHECK(QueryLastReloadEvolutionSummary(session, evol) &&
+              evol.firstBreakingKind == SchemaChangeKind::SchemaVersionDowngraded);
+        ++verMismatches;
+
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_sem_down.das", kSrcV1, &dbDowngradeSemVer, kContractGuid, &badInvokes)
+                  .Code() == ErrorCode::VersionMismatch &&
+              diag.phase == ReloadPhase::Prepare);
+        CHECK(QueryLastReloadEvolutionSummary(session, evol) &&
+              evol.firstBreakingKind == SchemaChangeKind::SemanticVersionDowngraded);
+        ++verMismatches;
+
+        CHECK(tryCandidate("res://c26_v1.das", kSrcV1, &dbV1, kContractGuid,
+                           "res://c26_guid.das", kSrcV1, &dbWrongGuid, kContractGuid + 1u, &badInvokes)
+                  .Code() == ErrorCode::IncompatibleContent &&
+              diag.phase == ReloadPhase::Migration);
+        ++verMismatches;
+
+        CHECK(badInvokes == 0u && session.PreparedProgramCount() == 0u && c26Ledger.live == 2u &&
+              session.ProgramVersion(kPlayer) == 1u && session.ProgramVersion(kPeer) == 1u);
+        auto dispAfterVer = session.DispatchCallback(kEventPeer, 1, &diag);
+        CHECK(dispAfterVer && dispAfterVer.Value() == 1u && HasInt(session, hQ, kFieldScore, 20) && v1Invokes == 5u);
+
+        // 3) Four interrupted reloads rejected -> V1 executes cleanly with zero leaks.
+        uint32_t interrupted = 0u;
+        // 3a: OOM interruption mid-migration after both daScript candidates compiled & 1st instance migrated.
+        auto oomMigRes = tryCandidate("res://c26_v2_oom_p.das", kSrcV2, &dbV2, kContractGuid,
+                                      "res://c26_v2_oom_q.das", kSrcV2, &dbV2, kContractGuid,
+                                      &badInvokes, nullptr, &tracker, kPeer, 2u);
+        tracker.Disarm();
+        CHECK(oomMigRes.Code() == ErrorCode::OutOfMemory && diag.phase == ReloadPhase::Migration &&
+              tracker.InjectedFailures() >= 1u && session.PreparedProgramCount() == 0u && c26Ledger.live == 2u);
+        ++interrupted;
+
+        // 3b: OOM interruption during callback-table staging after ALL instance states migrated.
+        auto oomCbRes = tryCandidate("res://c26_v2_cb_p.das", kSrcV2, &dbV2, kContractGuid,
+                                     "res://c26_v2_cb_q.das", kSrcV2, &dbV2, kContractGuid,
+                                     &badInvokes, nullptr, &tracker, kPeer, 2u);
+        tracker.Disarm();
+        CHECK(oomCbRes.Code() == ErrorCode::OutOfMemory && diag.phase == ReloadPhase::Callback &&
+              tracker.InjectedFailures() >= 1u && session.PreparedProgramCount() == 0u && c26Ledger.live == 2u);
+        ++interrupted;
+
+        // 3c: Interrupted after valid prepare via CancelPrepared.
+        CHECK(tryCandidate("res://c26_v2_c_p.das", kSrcV2, &dbV2, kContractGuid,
+                           "res://c26_v2_c_q.das", kSrcV2, &dbV2, kContractGuid, &badInvokes));
+        CHECK(session.PreparedProgramCount() == 2u && c26Ledger.live == 4u);
+        session.CancelPrepared();
+        CHECK(session.PreparedProgramCount() == 0u && c26Ledger.live == 2u && session.CanceledBatchCount() == 1u);
+        ++interrupted;
+
+        // 3d: Interrupted commit during in-flight CallLease + mid-tick, then canceled.
+        CallLease lease;
+        CHECK(session.BeginCall(hP, lease, &diag));
+        CHECK(tryCandidate("res://c26_v2_d_p.das", kSrcV2, &dbV2, kContractGuid,
+                           "res://c26_v2_d_q.das", kSrcV2, &dbV2, kContractGuid, &badInvokes));
+        CHECK(session.CommitPrepared(1u, &diag).Code() == ErrorCode::InvalidState && diag.phase == ReloadPhase::Drain);
+        lease.End();
+        CHECK(session.BeginTick(&diag));
+        CHECK(session.CommitPrepared(1u, &diag).Code() == ErrorCode::InvalidState && diag.phase == ReloadPhase::Drain);
+        CHECK(session.EndTick(&diag));
+        session.CancelPrepared();
+        CHECK(session.PreparedProgramCount() == 0u && c26Ledger.live == 2u && session.CurrentTick() == 1u);
+        ++interrupted;
+
+        CHECK(badInvokes == 0u && session.ProgramVersion(kPlayer) == 1u && session.ProgramVersion(kPeer) == 1u &&
+              session.ActiveCallbackCount() == 2u && session.IsCallbackActive(cbPV1) &&
+              session.IsCallbackActive(cbQV1));
+        auto contAfterInt = session.Call(hP, kDaScriptClick, 1, &diag);
+        auto dispAfterInt = session.DispatchCallback(kEventPlayer, 1, &diag);
+        CHECK(contAfterInt && contAfterInt.Value() == 50 && dispAfterInt && dispAfterInt.Value() == 1u &&
+              HasInt(session, hP, kFieldScore, 60) && v1Invokes == 7u && v1Destroyed == 0u);
+
+        // 4) Retry with valid same-generation V2 -> publish-once, ONLY new instance active, 0 duplicate subs.
+        uint64_t v2Invokes = 0u;
+        uint64_t v2Destroyed = 0u;
+        CHECK(tryCandidate("res://c26_v2_ok_p.das", kSrcV2, &dbV2, kContractGuid,
+                           "res://c26_v2_ok_q.das", kSrcV2, &dbV2, kContractGuid, &v2Invokes, &v2Destroyed));
+        CHECK(session.PreparedProgramCount() == 2u && c26Ledger.live == 4u);
+        CHECK(session.CommitPrepared(2u, &diag));
+        // Publish-once: second CommitPrepared must fail with NotFound and change nothing.
+        CHECK(session.CommitPrepared(3u, &diag).Code() == ErrorCode::NotFound);
+        CHECK(session.CurrentTick() == 2u && session.PreparedProgramCount() == 0u);
+        CHECK(session.ProgramVersion(kPlayer) == 2u && session.ProgramVersion(kPeer) == 2u);
+        CHECK(c26Ledger.live == 2u && v1Destroyed == 2u && v2Destroyed == 0u);
+        CHECK(session.LastMigrationStats().preservedFields == 4u &&
+              session.LastMigrationStats().addedFields == 2u &&
+              session.LastMigrationStats().droppedFields == 0u);
+        CHECK(HasInt(session, hP, kFieldScore, 60) && HasInt(session, hP, kFieldBonus, 5) &&
+              HasBool(session, hP, kFieldShield, true));
+        CHECK(HasInt(session, hQ, kFieldScore, 20) && HasInt(session, hQ, kFieldBonus, 5) &&
+              HasBool(session, hQ, kFieldShield, true));
+
+        // Zero duplicate subscriptions: old callbacks revoked, exact 2 active, duplicate connect rejected.
+        const uint64_t cbPV2 = session.ActiveCallbackId(kEventPlayer, hP, kDaScriptClick.method);
+        const uint64_t cbQV2 = session.ActiveCallbackId(kEventPeer, hQ, kDaScriptClick.method);
+        CHECK(cbPV2 != 0u && cbPV2 != cbPV1 && !session.IsCallbackActive(cbPV1) && session.IsCallbackActive(cbPV2));
+        CHECK(cbQV2 != 0u && cbQV2 != cbQV1 && !session.IsCallbackActive(cbQV1) && session.IsCallbackActive(cbQV2));
+        CHECK(session.ActiveCallbackCount() == 2u && session.RevokedCallbackCount() == 2u);
+        CHECK(session.ConnectCallback(kEventPlayer, hP, kDaScriptClick, &diag).Code() == ErrorCode::AlreadyExists);
+        CHECK(session.ActiveCallbackCount() == 2u);
+
+        // ONLY new V2 instance executes (v1Invokes stays frozen at 7, v2Invokes increments to 2).
+        const uint64_t v1BeforeV2Run = v1Invokes;
+        auto dV2P = session.DispatchCallback(kEventPlayer, 1, &diag);
+        auto dV2Q = session.DispatchCallback(kEventPeer, 1, &diag);
+        CHECK(dV2P && dV2P.Value() == 1u && HasInt(session, hP, kFieldScore, 85) &&
+              HasInt(session, hP, kFieldBonus, 6));
+        CHECK(dV2Q && dV2Q.Value() == 1u && HasInt(session, hQ, kFieldScore, 45) &&
+              HasInt(session, hQ, kFieldBonus, 6));
+        CHECK(v1Invokes == v1BeforeV2Run && v2Invokes == 2u && badInvokes == 0u);
+
+        CHECK(badTables == 6u && verMismatches == 3u && interrupted == 4u);
+    }
+    CHECK(c26Ledger.live == 0u && c26Ledger.created == c26Ledger.destroyed && c26Ledger.created > 0u);
+    CHECK(tracker.ActiveCount() == 0u && tracker.ActiveBytes() == 0u &&
+          tracker.InvalidDeallocationCount() == 0u && tracker.CrossContextDeallocationCount() == 0u);
+    printf("PASS CORE26_CONTRACT bad_tables=6 ver_mismatch=3 interrupted=4 retry_publish_once=1 only_new_active=1 "
+           "dup_subs=0 leaks=0\n");
 
     // Reset ledger counters for the 50-cycle torture measurement.
     ledger = ContextLedger{};

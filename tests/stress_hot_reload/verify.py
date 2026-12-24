@@ -221,6 +221,7 @@ class Build:
 
         required = [
             "PASS PRECHECK classdb_parity=3 graph_negatives=2",
+            "PASS CORE26_CONTRACT bad_tables=6 ver_mismatch=3 interrupted=4 retry_publish_once=1 only_new_active=1 dup_subs=0 leaks=0",
             "PASS TORTURE_50 cycles=50 commits=150 syntax_rb=50 type_rb=50 sig_rb=26 policy_rb=26 cancel_rb=11 panic_rb=150 drain_rej=50 tick_rej=100",
             "w50_le_w1=1 max_le_w1=1 steady_eq=1 peak_live_ctx=4",
             "end_live_ctx=0 leaked_ctx=0",
