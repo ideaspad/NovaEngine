@@ -2686,6 +2686,1078 @@ void TestHardening_TwoPhaseCommitSinglePublishAndRecovery(TestState& t, Allocato
     }
 }
 
+// ============================================================================
+// R7 Stress Hardening A: Active-emitter destruction lifecycle & Stop/Restart
+// ============================================================================
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void TestHardening_LifecycleAndStopRestart(TestState& t, AllocatorContext alloc) noexcept {
+    const rhi::DeviceCaps caps = rhi::NullDevice::NullCaps();
+    constexpr float kDt = 1.0f / 60.0f;
+
+    // 1. Destroy active multi-emitter instance while particles & ribbons are live:
+    //    no memory leak, handle immediately invalid across all APIs, sibling emitters unaffected,
+    //    slot reuse bumps generation so stale handle cannot touch the recycled slot.
+    {
+        nova::HeapAllocator scopedHeap;
+        const AllocatorContext scopedAlloc = scopedHeap.Context();
+        {
+            EmitterDesc dA = MakeBaseEmitter(UINT64_C(0x10101010A1A1A1A1));
+            dA.emitterId = 8101u;
+            dA.lifetimeMin = 0.5f;
+            dA.lifetimeMax = 0.8f;
+            dA.ribbon.enabled = true;
+            dA.ribbon.pointLifetime = 0.5f;
+
+            EmitterDesc dB0 = MakeBaseEmitter(UINT64_C(0x20202020B2B2B2B2));
+            dB0.emitterId = 8102u;
+            dB0.simulation.maxParticles = 48u;
+            dB0.lifetimeMin = 0.5f;
+            dB0.lifetimeMax = 0.8f;
+            dB0.ribbon.enabled = true;
+            dB0.ribbon.pointLifetime = 0.5f;
+
+            EmitterDesc dB1 = dB0;
+            dB1.emitterId = 8103u;
+            dB1.simulation.seed = UINT64_C(0x21212121B3B3B3B3);
+            dB1.initShape.kind = InitShapeKind::Box;
+            dB1.initShape.halfExtents = Vec2(8.0f, 4.0f);
+
+            EmitterDesc dC = MakeBaseEmitter(UINT64_C(0x30303030C3C3C3C3));
+            dC.emitterId = 8104u;
+            dC.lifetimeMin = 0.5f;
+            dC.lifetimeMax = 0.8f;
+            dC.ribbon.enabled = true;
+            dC.ribbon.pointLifetime = 0.5f;
+
+            const Result<CompiledEmitter> cA = CompileEmitter(dA);
+            const Result<CompiledEmitter> cC = CompileEmitter(dC);
+            VFX_CHECK(t, cA.IsOk() && cC.IsOk());
+
+            EmitterDesc bPair[2] = {dB0, dB1};
+            EffectAssetDesc bAssetDesc{UINT64_C(0x810B), Span<const EmitterDesc>(bPair, 2u)};
+            Result<CompiledEffectAsset> cB = CompileEffectAsset(bAssetDesc, scopedAlloc);
+            VFX_CHECK(t, cB.IsOk());
+
+            VfxSystem sys;
+            VfxSystem ctrlSys;
+            VFX_CHECK(t, sys.Initialize(scopedAlloc, caps, 8u).IsOk());
+            VFX_CHECK(t, ctrlSys.Initialize(alloc, caps, 8u).IsOk());
+            sys.SetActiveWorld(1u);
+            ctrlSys.SetActiveWorld(1u);
+
+            const Result<EffectInstanceHandle> hA = sys.SpawnEmitter(cA.Value(), 1u, Vec3(10.0f, 10.0f, 0.0f));
+            const Result<EffectInstanceHandle> hB = sys.SpawnEffect(cB.Value(), 1u, Vec3(100.0f, 50.0f, 0.0f));
+            const Result<EffectInstanceHandle> hC = sys.SpawnEmitter(cC.Value(), 1u, Vec3(200.0f, 90.0f, 0.0f));
+            VFX_CHECK(t, hA.IsOk() && hB.IsOk() && hC.IsOk());
+
+            const Result<EffectInstanceHandle> ctrlA = ctrlSys.SpawnEmitter(cA.Value(), 1u, Vec3(10.0f, 10.0f, 0.0f));
+            const Result<EffectInstanceHandle> ctrlC = ctrlSys.SpawnEmitter(cC.Value(), 1u, Vec3(200.0f, 90.0f, 0.0f));
+            VFX_CHECK(t, ctrlA.IsOk() && ctrlC.IsOk());
+
+            VfxInstanceOverrides bOv{};
+            bOv.tintColorRGBA = PackRGBA8(255u, 120u, 80u, 255u);
+            bOv.uniformScale = 1.5f;
+            VFX_CHECK(t, sys.SetEffectOverrides(hB.Value(), bOv).IsOk());
+
+            for (uint32_t step = 1u; step <= 6u; ++step) {
+                const float s = static_cast<float>(step);
+                VFX_CHECK(t, sys.SetEffectTransform(hA.Value(), Vec3(10.0f + s * 4.0f, 10.0f + s, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.SetEffectTransform(hB.Value(), Vec3(100.0f + s * 5.0f, 50.0f - s * 2.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.SetEffectTransform(hC.Value(), Vec3(200.0f - s * 3.0f, 90.0f + s * 2.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, ctrlSys.SetEffectTransform(ctrlA.Value(), Vec3(10.0f + s * 4.0f, 10.0f + s, 0.0f)).IsOk());
+                VFX_CHECK(t, ctrlSys.SetEffectTransform(ctrlC.Value(), Vec3(200.0f - s * 3.0f, 90.0f + s * 2.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+                VFX_CHECK(t, ctrlSys.StepFixed(1u, kDt).IsOk());
+            }
+
+            const ParticleBufferSoA* bufB0 = sys.TryGetParticleBuffer(hB.Value(), 0u);
+            const ParticleBufferSoA* bufB1 = sys.TryGetParticleBuffer(hB.Value(), 1u);
+            const RibbonTrailBuffer* trailB0 = sys.TryGetRibbonTrail(hB.Value(), 0u);
+            const RibbonTrailBuffer* trailB1 = sys.TryGetRibbonTrail(hB.Value(), 1u);
+            VFX_CHECK(t, bufB0 != nullptr && bufB0->aliveCount > 0u);
+            VFX_CHECK(t, bufB1 != nullptr && bufB1->aliveCount > 0u);
+            VFX_CHECK(t, trailB0 != nullptr && trailB0->points.Size() >= 2u);
+            VFX_CHECK(t, trailB1 != nullptr && trailB1->points.Size() >= 2u);
+            VFX_CHECK(t, sys.ActiveInstanceCount() == 3u);
+
+            const ParticleBufferSoA* bufABefore = sys.TryGetParticleBuffer(hA.Value(), 0u);
+            const ParticleBufferSoA* bufCBefore = sys.TryGetParticleBuffer(hC.Value(), 0u);
+            const RibbonTrailBuffer* trailABefore = sys.TryGetRibbonTrail(hA.Value(), 0u);
+            const RibbonTrailBuffer* trailCBefore = sys.TryGetRibbonTrail(hC.Value(), 0u);
+            VFX_CHECK(t, bufABefore != nullptr && bufCBefore != nullptr);
+            VFX_CHECK(t, trailABefore != nullptr && trailCBefore != nullptr);
+            const uint64_t fpABufBefore = bufABefore->ComputeFingerprint();
+            const uint64_t fpATrailBefore = trailABefore->ComputeFingerprint();
+            const uint64_t fpCBufBefore = bufCBefore->ComputeFingerprint();
+            const uint64_t fpCTrailBefore = trailCBefore->ComputeFingerprint();
+            const uint32_t aliveABefore = bufABefore->aliveCount;
+            const uint32_t aliveCBefore = bufCBefore->aliveCount;
+
+            const size_t heapBytesBefore = scopedHeap.ActiveBytes();
+            const size_t heapCountBefore = scopedHeap.ActiveCount();
+
+            // Destroy B while both child emitters have active particles and ribbons.
+            VFX_CHECK(t, sys.DestroyEffect(hB.Value()).IsOk());
+            VFX_CHECK(t, sys.ActiveInstanceCount() == 2u);
+            VFX_CHECK(t, scopedHeap.ActiveBytes() < heapBytesBefore);
+            VFX_CHECK(t, scopedHeap.ActiveCount() < heapCountBefore);
+
+            // Destroyed handle is immediately invalid across every query and mutation API.
+            VFX_CHECK(t, !sys.IsAlive(hB.Value()));
+            VFX_CHECK(t, sys.TryGetParticleBuffer(hB.Value(), 0u) == nullptr);
+            VFX_CHECK(t, sys.TryGetParticleBuffer(hB.Value(), 1u) == nullptr);
+            VFX_CHECK(t, sys.TryGetRibbonTrail(hB.Value(), 0u) == nullptr);
+            VFX_CHECK(t, sys.TryGetRibbonTrail(hB.Value(), 1u) == nullptr);
+            VFX_CHECK(t, sys.DestroyEffect(hB.Value()).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.StopEffect(hB.Value(), true).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.SetEffectEmitting(hB.Value(), true).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.SetEffectTransform(hB.Value(), Vec3(1.0f, 2.0f, 0.0f)).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.TriggerEffectBurst(hB.Value(), 2u).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.SetEffectOverrides(hB.Value(), VfxInstanceOverrides{}).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.GetEffectOverrides(hB.Value()).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.QueryInstanceTelemetry(hB.Value()).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.TryGetEmitterWorldBounds(hB.Value(), 0u).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.ReplaceEmitter(hB.Value(), cA.Value()).Code() == ErrorCode::InvalidHandle);
+
+            // Surviving siblings A and C are completely untouched.
+            VFX_CHECK(t, sys.IsAlive(hA.Value()) && sys.IsAlive(hC.Value()));
+            const ParticleBufferSoA* bufAAfter = sys.TryGetParticleBuffer(hA.Value(), 0u);
+            const ParticleBufferSoA* bufCAfter = sys.TryGetParticleBuffer(hC.Value(), 0u);
+            const RibbonTrailBuffer* trailAAfter = sys.TryGetRibbonTrail(hA.Value(), 0u);
+            const RibbonTrailBuffer* trailCAfter = sys.TryGetRibbonTrail(hC.Value(), 0u);
+            VFX_CHECK(t, bufAAfter != nullptr && bufAAfter->aliveCount == aliveABefore &&
+                             bufAAfter->ComputeFingerprint() == fpABufBefore);
+            VFX_CHECK(t, trailAAfter != nullptr && trailAAfter->ComputeFingerprint() == fpATrailBefore);
+            VFX_CHECK(t, bufCAfter != nullptr && bufCAfter->aliveCount == aliveCBefore &&
+                             bufCAfter->ComputeFingerprint() == fpCBufBefore);
+            VFX_CHECK(t, trailCAfter != nullptr && trailCAfter->ComputeFingerprint() == fpCTrailBefore);
+
+            // Continue stepping 6 more ticks: A and C remain bit-identical to the clean control system!
+            for (uint32_t step = 7u; step <= 12u; ++step) {
+                const float s = static_cast<float>(step);
+                VFX_CHECK(t, sys.SetEffectTransform(hA.Value(), Vec3(10.0f + s * 4.0f, 10.0f + s, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.SetEffectTransform(hC.Value(), Vec3(200.0f - s * 3.0f, 90.0f + s * 2.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, ctrlSys.SetEffectTransform(ctrlA.Value(), Vec3(10.0f + s * 4.0f, 10.0f + s, 0.0f)).IsOk());
+                VFX_CHECK(t, ctrlSys.SetEffectTransform(ctrlC.Value(), Vec3(200.0f - s * 3.0f, 90.0f + s * 2.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+                VFX_CHECK(t, ctrlSys.StepFixed(1u, kDt).IsOk());
+            }
+            VFX_CHECK(t, sys.TryGetParticleBuffer(hA.Value(), 0u)->ComputeFingerprint() ==
+                             ctrlSys.TryGetParticleBuffer(ctrlA.Value(), 0u)->ComputeFingerprint());
+            VFX_CHECK(t, sys.TryGetRibbonTrail(hA.Value(), 0u)->ComputeFingerprint() ==
+                             ctrlSys.TryGetRibbonTrail(ctrlA.Value(), 0u)->ComputeFingerprint());
+            VFX_CHECK(t, sys.TryGetParticleBuffer(hC.Value(), 0u)->ComputeFingerprint() ==
+                             ctrlSys.TryGetParticleBuffer(ctrlC.Value(), 0u)->ComputeFingerprint());
+            VFX_CHECK(t, sys.TryGetRibbonTrail(hC.Value(), 0u)->ComputeFingerprint() ==
+                             ctrlSys.TryGetRibbonTrail(ctrlC.Value(), 0u)->ComputeFingerprint());
+
+            // Spawning a new instance reuses B's slot index with a strictly newer generation; stale hB cannot touch it.
+            const Result<EffectInstanceHandle> hD = sys.SpawnEmitter(cA.Value(), 1u, Vec3(300.0f, 300.0f, 0.0f));
+            VFX_CHECK(t, hD.IsOk());
+            VFX_CHECK(t, hD.Value().index == hB.Value().index && hD.Value().generation > hB.Value().generation);
+            VFX_CHECK(t, sys.IsAlive(hD.Value()) && !sys.IsAlive(hB.Value()));
+            VFX_CHECK(t, sys.DestroyEffect(hB.Value()).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.StopEffect(hB.Value(), true).Code() == ErrorCode::InvalidHandle);
+            VFX_CHECK(t, sys.IsAlive(hD.Value()));
+        }
+        // Scoped allocator must reach zero active allocations and zero invalid/cross-context frees.
+        VFX_CHECK(t, scopedHeap.ActiveCount() == 0u && scopedHeap.ActiveBytes() == 0u &&
+                         scopedHeap.InvalidDeallocationCount() == 0u &&
+                         scopedHeap.CrossContextDeallocationCount() == 0u);
+    }
+
+    // 2. Stop / Restart:
+    //    (a) Hard stop (StopEffect(h, true)) clears particles/trails/bounds, pauses cleanly,
+    //        and deterministic re-emission on SetEffectEmitting(h, true) matches across two systems.
+    //    (b) Soft stop (StopEffect(h, false)) drains existing particles/trails to zero without spawning,
+    //        then resumes cleanly.
+    //    (c) Full state reset via StopEffect(h, true) + ReplaceEmitter + SetEffectEmitting
+    //        (and DestroyEffect + SpawnEmitter) replays from tick 0 bit-identically.
+    {
+        EmitterDesc d = MakeBaseEmitter(UINT64_C(0x5709AE57A4700001));
+        d.simulation.maxParticles = 32u;
+        d.spawnRate = 120.0f; // 2/tick at 60 Hz
+        d.burstCount = 1u;
+        d.bursts[0] = BurstEntry{0.0f, 4u, 1u, 0.0f};
+        d.lifetimeMin = 0.08f;
+        d.lifetimeMax = 0.12f;
+        d.ribbon.enabled = true;
+        d.ribbon.pointLifetime = 0.12f;
+        d.ribbon.minVertexDistance = 1.0f;
+        const Result<CompiledEmitter> ce = CompileEmitter(d);
+        VFX_CHECK(t, ce.IsOk());
+
+        // (a) Hard stop + restart parity across two independent systems.
+        VfxSystem s1;
+        VfxSystem s2;
+        VFX_CHECK(t, s1.Initialize(alloc, caps, 8u).IsOk() && s2.Initialize(alloc, caps, 8u).IsOk());
+        s1.SetActiveWorld(1u);
+        s2.SetActiveWorld(1u);
+
+        const Result<EffectInstanceHandle> h1 = s1.SpawnEmitter(ce.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+        const Result<EffectInstanceHandle> h2 = s2.SpawnEmitter(ce.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+        VFX_CHECK(t, h1.IsOk() && h2.IsOk());
+
+        for (uint32_t step = 1u; step <= 5u; ++step) {
+            const Vec3 pos(static_cast<float>(step) * 5.0f, static_cast<float>(step) * 2.0f, 0.0f);
+            VFX_CHECK(t, s1.SetEffectTransform(h1.Value(), pos).IsOk());
+            VFX_CHECK(t, s2.SetEffectTransform(h2.Value(), pos).IsOk());
+            VFX_CHECK(t, s1.StepFixed(1u, kDt).IsOk() && s2.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, s1.ComputeStateFingerprint() == s2.ComputeStateFingerprint());
+        }
+        const ParticleBufferSoA* b1 = s1.TryGetParticleBuffer(h1.Value(), 0u);
+        const RibbonTrailBuffer* r1 = s1.TryGetRibbonTrail(h1.Value(), 0u);
+        VFX_CHECK(t, b1 != nullptr && b1->aliveCount > 0u && r1 != nullptr && r1->points.Size() >= 2u);
+        const uint64_t spawnedBeforeStop = b1->totalSpawned;
+
+        // Hard stop clears active particles, ribbon points, anchor, and bounds.
+        VFX_CHECK(t, s1.StopEffect(h1.Value(), true).IsOk() && s2.StopEffect(h2.Value(), true).IsOk());
+        const Result<VfxInstanceTelemetry> telStopped = s1.QueryInstanceTelemetry(h1.Value());
+        const Result<EmitterBounds2D> boundsStopped = s1.TryGetEmitterWorldBounds(h1.Value(), 0u);
+        VFX_CHECK(t, telStopped.IsOk() && !telStopped.Value().emitting && telStopped.Value().aliveParticles == 0u &&
+                         telStopped.Value().activeTrailPoints == 0u);
+        VFX_CHECK(t, boundsStopped.IsOk() && !boundsStopped.Value().hasGeometry);
+        VFX_CHECK(t, b1->aliveCount == 0u && r1->points.IsEmpty() && !r1->hasLastAnchor);
+
+        // Stepping while stopped produces zero new particles or ribbon points.
+        for (uint32_t step = 0u; step < 4u; ++step) {
+            VFX_CHECK(t, s1.StepFixed(1u, kDt).IsOk() && s2.StepFixed(1u, kDt).IsOk());
+        }
+        VFX_CHECK(t, b1->aliveCount == 0u && b1->totalSpawned == spawnedBeforeStop && r1->points.IsEmpty());
+        VFX_CHECK(t, s1.ComputeStateFingerprint() == s2.ComputeStateFingerprint());
+
+        // Restart emission: re-emits deterministically across both systems.
+        VFX_CHECK(t, s1.SetEffectEmitting(h1.Value(), true).IsOk() && s2.SetEffectEmitting(h2.Value(), true).IsOk());
+        for (uint32_t step = 1u; step <= 6u; ++step) {
+            const Vec3 pos(100.0f + static_cast<float>(step) * 5.0f, 20.0f, 0.0f);
+            VFX_CHECK(t, s1.SetEffectTransform(h1.Value(), pos).IsOk());
+            VFX_CHECK(t, s2.SetEffectTransform(h2.Value(), pos).IsOk());
+            VFX_CHECK(t, s1.StepFixed(1u, kDt).IsOk() && s2.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, s1.ComputeStateFingerprint() == s2.ComputeStateFingerprint());
+        }
+        VFX_CHECK(t, b1->aliveCount > 0u && b1->totalSpawned > spawnedBeforeStop && r1->points.Size() >= 2u);
+
+        // (b) Soft stop (clearParticlesAndTrails = false): existing particles/ribbon drain to 0, then restart works.
+        const uint64_t spawnedBeforeSoftStop = b1->totalSpawned;
+        const uint32_t aliveBeforeSoftStop = b1->aliveCount;
+        const size_t trailBeforeSoftStop = r1->points.Size();
+        VFX_CHECK(t, s1.StopEffect(h1.Value(), false).IsOk());
+        VFX_CHECK(t, b1->aliveCount == aliveBeforeSoftStop && r1->points.Size() == trailBeforeSoftStop);
+        VFX_CHECK(t, s1.StepFixed(16u, kDt).IsOk()); // 16/60 = 0.267s > 0.12s max particle & ribbon lifetime
+        VFX_CHECK(t, b1->aliveCount == 0u && r1->points.IsEmpty() && b1->totalSpawned == spawnedBeforeSoftStop);
+        VFX_CHECK(t, s1.SetEffectEmitting(h1.Value(), true).IsOk());
+        for (uint32_t step = 1u; step <= 3u; ++step) {
+            VFX_CHECK(t, s1.SetEffectTransform(h1.Value(), Vec3(200.0f + static_cast<float>(step) * 4.0f, 0.0f, 0.0f))
+                             .IsOk());
+            VFX_CHECK(t, s1.StepFixed(1u, kDt).IsOk());
+        }
+        VFX_CHECK(t, b1->aliveCount > 0u && b1->totalSpawned > spawnedBeforeSoftStop && r1->points.Size() >= 2u);
+
+        // (c) Full state reset (Stop + ReplaceEmitter + SetEffectEmitting, and Destroy + Spawn) replays bit-identically
+        //     to a fresh emitter from tick 0.
+        VfxSystem replaySys;
+        VFX_CHECK(t, replaySys.Initialize(alloc, caps, 4u).IsOk());
+        replaySys.SetActiveWorld(1u);
+
+        const Result<EffectInstanceHandle> hFresh = replaySys.SpawnEmitter(ce.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+        VFX_CHECK(t, hFresh.IsOk());
+        for (uint32_t step = 1u; step <= 6u; ++step) {
+            VFX_CHECK(t, replaySys.SetEffectTransform(hFresh.Value(), Vec3(static_cast<float>(step) * 6.0f, 3.0f, 0.0f))
+                             .IsOk());
+            VFX_CHECK(t, replaySys.StepFixed(1u, kDt).IsOk());
+        }
+        const ParticleBufferSoA* freshBuf = replaySys.TryGetParticleBuffer(hFresh.Value(), 0u);
+        const RibbonTrailBuffer* freshTrail = replaySys.TryGetRibbonTrail(hFresh.Value(), 0u);
+        VFX_CHECK(t, freshBuf != nullptr && freshTrail != nullptr && freshBuf->aliveCount > 0u);
+        const uint64_t freshBufFp = freshBuf->ComputeFingerprint();
+        const uint64_t freshTrailFp = freshTrail->ComputeFingerprint();
+        const uint64_t freshSpawned = freshBuf->totalSpawned;
+        const uint32_t freshAlive = freshBuf->aliveCount;
+
+        // Reset in-place via StopEffect(true) + ReplaceEmitter + SetEffectEmitting(true) + restore initial transform.
+        VFX_CHECK(t, replaySys.StopEffect(hFresh.Value(), true).IsOk());
+        const Result<EffectInstanceHandle> hReplaced = replaySys.ReplaceEmitter(hFresh.Value(), ce.Value());
+        VFX_CHECK(t, hReplaced.IsOk());
+        VFX_CHECK(t, !replaySys.IsAlive(hFresh.Value()) && replaySys.IsAlive(hReplaced.Value()));
+        VFX_CHECK(t, hReplaced.Value().index == hFresh.Value().index &&
+                         hReplaced.Value().generation > hFresh.Value().generation);
+        const ParticleBufferSoA* repBuf = replaySys.TryGetParticleBuffer(hReplaced.Value(), 0u);
+        const RibbonTrailBuffer* repTrail = replaySys.TryGetRibbonTrail(hReplaced.Value(), 0u);
+        VFX_CHECK(t, repBuf != nullptr && repBuf->aliveCount == 0u && repBuf->totalSpawned == 0u &&
+                         repBuf->droppedSpawns == 0u);
+        VFX_CHECK(t, repTrail != nullptr && repTrail->points.IsEmpty());
+        VFX_CHECK(t, replaySys.SetEffectEmitting(hReplaced.Value(), true).IsOk());
+        VFX_CHECK(t, replaySys.SetEffectTransform(hReplaced.Value(), Vec3(0.0f, 0.0f, 0.0f)).IsOk());
+
+        for (uint32_t step = 1u; step <= 6u; ++step) {
+            VFX_CHECK(t, replaySys
+                             .SetEffectTransform(hReplaced.Value(), Vec3(static_cast<float>(step) * 6.0f, 3.0f, 0.0f))
+                             .IsOk());
+            VFX_CHECK(t, replaySys.StepFixed(1u, kDt).IsOk());
+        }
+        VFX_CHECK(t, repBuf->aliveCount == freshAlive && repBuf->totalSpawned == freshSpawned);
+        VFX_CHECK(t, repBuf->ComputeFingerprint() == freshBufFp);
+        VFX_CHECK(t, repTrail->ComputeFingerprint() == freshTrailFp);
+
+        // Reset via DestroyEffect + SpawnEmitter also replays bit-identically.
+        VFX_CHECK(t, replaySys.DestroyEffect(hReplaced.Value()).IsOk());
+        const Result<EffectInstanceHandle> hRespawned = replaySys.SpawnEmitter(ce.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+        VFX_CHECK(t, hRespawned.IsOk());
+        for (uint32_t step = 1u; step <= 6u; ++step) {
+            VFX_CHECK(t, replaySys
+                             .SetEffectTransform(hRespawned.Value(), Vec3(static_cast<float>(step) * 6.0f, 3.0f, 0.0f))
+                             .IsOk());
+            VFX_CHECK(t, replaySys.StepFixed(1u, kDt).IsOk());
+        }
+        VFX_CHECK(t, replaySys.TryGetParticleBuffer(hRespawned.Value(), 0u)->ComputeFingerprint() == freshBufFp);
+        VFX_CHECK(t, replaySys.TryGetRibbonTrail(hRespawned.Value(), 0u)->ComputeFingerprint() == freshTrailFp);
+
+#if defined(NOVA_VFX2D_EXPECT_DEFECT_STOP_PENDING_BURST) && NOVA_VFX2D_EXPECT_DEFECT_STOP_PENDING_BURST
+        // Defect check (engine/vfx/vfx_system.cpp:1351-1370):
+        // StopEffect(h, true) clears particles/trails/bounds but does NOT clear slot->overrides.pendingBurstCount.
+        // If a burst was queued before StopEffect(h, true) and emission is re-enabled before any step runs,
+        // the stale pre-stop pendingBurstCount fires on the next StepFixed.
+        {
+            EmitterDesc burstOnly = d;
+            burstOnly.spawnRate = 0.0f;
+            burstOnly.burstCount = 0u;
+            burstOnly.ribbon.enabled = false;
+            const Result<CompiledEmitter> cBurstOnly = CompileEmitter(burstOnly);
+            VFX_CHECK(t, cBurstOnly.IsOk());
+            VfxSystem defSys;
+            VFX_CHECK(t, defSys.Initialize(alloc, caps, 4u).IsOk());
+            defSys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> hDef = defSys.SpawnEmitter(cBurstOnly.Value(), 1u);
+            VFX_CHECK(t, hDef.IsOk());
+            VFX_CHECK(t, defSys.TriggerEffectBurst(hDef.Value(), 5u).IsOk());
+            VFX_CHECK(t, defSys.StopEffect(hDef.Value(), true).IsOk());
+            VFX_CHECK(t, defSys.SetEffectEmitting(hDef.Value(), true).IsOk());
+            VFX_CHECK(t, defSys.StepFixed(1u, kDt).IsOk());
+            const ParticleBufferSoA* defBuf = defSys.TryGetParticleBuffer(hDef.Value(), 0u);
+            VFX_CHECK(t, defBuf != nullptr && defBuf->totalSpawned == 0u && defBuf->aliveCount == 0u);
+        }
+#endif
+    }
+}
+
+// ============================================================================
+// R7 Stress Hardening B: Capacity-exact particles & Ribbon/Trail teleport continuity
+// ============================================================================
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void TestHardening_CapacityExactAndTeleportRibbon(TestState& t, AllocatorContext alloc) noexcept {
+    const rhi::DeviceCaps caps = rhi::NullDevice::NullCaps();
+    constexpr float kDt = 1.0f / 60.0f;
+
+    // 1. Capacity-exact particles: spawn exactly maxParticles (0 drops), then +1 (1 drop, no overflow, no realloc).
+    {
+        const uint32_t kCapacities[3] = {1u, 5u, 32u};
+        for (uint32_t ci = 0u; ci < 3u; ++ci) {
+            const uint32_t cap = kCapacities[ci];
+            EmitterDesc d = MakeBaseEmitter(UINT64_C(0xCA9AC17000000000) + static_cast<uint64_t>(cap));
+            d.simulation.maxParticles = cap;
+            d.spawnRate = 0.0f;
+            d.burstCount = 0u;
+            d.lifetimeMin = 0.25f;
+            d.lifetimeMax = 0.25f;
+            d.ribbon.enabled = false;
+            const Result<CompiledEmitter> ce = CompileEmitter(d);
+            VFX_CHECK(t, ce.IsOk());
+
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 4u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(ce.Value(), 1u, Vec3(10.0f, 20.0f, 0.0f));
+            VFX_CHECK(t, h.IsOk());
+
+            const ParticleBufferSoA* buf = sys.TryGetParticleBuffer(h.Value(), 0u);
+            VFX_CHECK(t, buf != nullptr && buf->capacity == cap && buf->aliveCount == 0u);
+            const uint64_t posGen = buf->positions.StorageGeneration();
+            const uint64_t ageGen = buf->ages.StorageGeneration();
+            const uint64_t lifeGen = buf->lifetimes.StorageGeneration();
+
+            // Spawn exact capacity.
+            VFX_CHECK(t, sys.TriggerEffectBurst(h.Value(), cap).IsOk());
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, buf->aliveCount == cap && buf->totalSpawned == cap && buf->droppedSpawns == 0u);
+            VFX_CHECK(t, buf->positions.Size() == cap && buf->ages.Size() == cap && buf->lifetimes.Size() == cap);
+            VFX_CHECK(t, sys.LastStepCost().spawnRequests == cap && sys.LastStepCost().spawnInitialized == cap &&
+                             sys.LastStepCost().spawnDropped == 0u);
+
+            // Spawn exactly 1 more -> must be counted as dropped, zero overflow, zero reallocation.
+            VFX_CHECK(t, sys.TriggerEffectBurst(h.Value(), 1u).IsOk());
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, buf->aliveCount == cap && buf->totalSpawned == cap && buf->droppedSpawns == 1u);
+            VFX_CHECK(t, buf->positions.Size() == cap && buf->positions.StorageGeneration() == posGen &&
+                             buf->ages.StorageGeneration() == ageGen && buf->lifetimes.StorageGeneration() == lifeGen);
+            VFX_CHECK(t, sys.LastStepCost().spawnRequests == 1u && sys.LastStepCost().spawnInitialized == 0u &&
+                             sys.LastStepCost().spawnDropped == 1u);
+            const Result<VfxInstanceTelemetry> tel = sys.QueryInstanceTelemetry(h.Value());
+            VFX_CHECK(t, tel.IsOk() && tel.Value().aliveParticles == cap && tel.Value().totalSpawned == cap &&
+                             tel.Value().droppedSpawns == 1u);
+
+            // Another +1 drop increments droppedSpawns monotonically without overflow.
+            VFX_CHECK(t, sys.TriggerEffectBurst(h.Value(), 1u).IsOk());
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, buf->aliveCount == cap && buf->totalSpawned == cap && buf->droppedSpawns == 2u);
+
+            // For cap == 1, verify full expire -> recycle -> exact refill -> +1 drop cycle.
+            if (cap == 1u) {
+                VFX_CHECK(t, sys.StepFixed(20u, kDt).IsOk()); // 20/60 = 0.333s > 0.25s lifetime
+                VFX_CHECK(t, buf->aliveCount == 0u && buf->totalKilled == 1u && buf->droppedSpawns == 2u);
+                VFX_CHECK(t, sys.TriggerEffectBurst(h.Value(), 1u).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+                VFX_CHECK(t, buf->aliveCount == 1u && buf->totalSpawned == 2u && buf->droppedSpawns == 2u);
+                VFX_CHECK(t, sys.TriggerEffectBurst(h.Value(), 1u).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+                VFX_CHECK(t, buf->aliveCount == 1u && buf->totalSpawned == 2u && buf->droppedSpawns == 3u);
+                VFX_CHECK(t, buf->positions.StorageGeneration() == posGen);
+            }
+        }
+
+        // Exact capacity via steady spawnRate (maxParticles = 5, 1 particle/tick): ticks 1..5 fill, tick 6 drops +1.
+        {
+            EmitterDesc rateDesc = MakeBaseEmitter(UINT64_C(0xCA9AC17000000099));
+            rateDesc.simulation.maxParticles = 5u;
+            rateDesc.spawnRate = 60.0f; // 1 particle per 1/60s tick
+            rateDesc.burstCount = 0u;
+            rateDesc.lifetimeMin = 2.0f;
+            rateDesc.lifetimeMax = 2.0f;
+            rateDesc.ribbon.enabled = false;
+            const Result<CompiledEmitter> cRate = CompileEmitter(rateDesc);
+            VFX_CHECK(t, cRate.IsOk());
+
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 4u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(cRate.Value(), 1u);
+            VFX_CHECK(t, h.IsOk());
+            const ParticleBufferSoA* buf = sys.TryGetParticleBuffer(h.Value(), 0u);
+            VFX_CHECK(t, buf != nullptr);
+            const uint64_t posGen = buf->positions.StorageGeneration();
+
+            for (uint32_t tick = 1u; tick <= 5u; ++tick) {
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+                VFX_CHECK(t, buf->aliveCount == tick && buf->totalSpawned == tick && buf->droppedSpawns == 0u);
+            }
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, buf->aliveCount == 5u && buf->totalSpawned == 5u && buf->droppedSpawns == 1u);
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, buf->aliveCount == 5u && buf->totalSpawned == 5u && buf->droppedSpawns == 2u);
+            VFX_CHECK(t, buf->positions.StorageGeneration() == posGen);
+        }
+
+        // Exact capacity via PrepareFixedStepWithBursts + CommitPreparedStep (6 exact, then +1 dropped).
+        {
+            EmitterDesc twoPhaseDesc = MakeBaseEmitter(UINT64_C(0xCA9AC170000000AA));
+            twoPhaseDesc.simulation.maxParticles = 6u;
+            twoPhaseDesc.spawnRate = 0.0f;
+            twoPhaseDesc.burstCount = 0u;
+            twoPhaseDesc.lifetimeMin = 2.0f;
+            twoPhaseDesc.lifetimeMax = 2.0f;
+            twoPhaseDesc.ribbon.enabled = false;
+            const Result<CompiledEmitter> cTp = CompileEmitter(twoPhaseDesc);
+            VFX_CHECK(t, cTp.IsOk());
+
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 4u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(cTp.Value(), 1u);
+            VFX_CHECK(t, h.IsOk());
+
+            FixedStepBurst bExact{h.Value(), Vec2(0.0f, 0.0f), Vec2(1.0f, 0.0f), 6u, 0xFFFFFFFFu, 1.0f};
+            VFX_CHECK(t, sys.PrepareFixedStepWithBursts(1u, kDt, Span<const FixedStepBurst>(&bExact, 1u)).IsOk());
+            VFX_CHECK(t, sys.CommitPreparedStep());
+            const ParticleBufferSoA* buf = sys.TryGetParticleBuffer(h.Value(), 0u);
+            VFX_CHECK(t, buf != nullptr && buf->aliveCount == 6u && buf->totalSpawned == 6u && buf->droppedSpawns == 0u);
+
+            FixedStepBurst bOneMore{h.Value(), Vec2(0.0f, 0.0f), Vec2(1.0f, 0.0f), 1u, 0xFFFFFFFFu, 1.0f};
+            VFX_CHECK(t, sys.PrepareFixedStepWithBursts(2u, kDt, Span<const FixedStepBurst>(&bOneMore, 1u)).Code() ==
+                             ErrorCode::OutOfCapacity);
+            VFX_CHECK(t, !sys.HasPreparedStep());
+            buf = sys.TryGetParticleBuffer(h.Value(), 0u);
+            VFX_CHECK(t, buf != nullptr && buf->aliveCount == 6u && buf->totalSpawned == 6u && buf->droppedSpawns == 0u);
+
+            // Staged burst via PrepareFixedStep commits cleanly and counts the +1 overflow in droppedSpawns.
+            VFX_CHECK(t, sys.StageEffectBurst(h.Value(), 1u).IsOk());
+            VFX_CHECK(t, sys.PrepareFixedStep(2u, kDt).IsOk() && sys.CommitPreparedStep());
+            buf = sys.TryGetParticleBuffer(h.Value(), 0u);
+            VFX_CHECK(t, buf != nullptr && buf->aliveCount == 6u && buf->totalSpawned == 6u && buf->droppedSpawns == 1u);
+        }
+    }
+
+    // 2. Ribbon/Trail continuity on teleport:
+    //    Verifies engine discontinuity contracts (ClearAllTrails, per-instance StopEffect(true)+resume,
+    //    ShiftOrigin rebasing, hairpin/extreme jump finite-vertex safety, and VfxRateDistanceSim teleport keyframes)
+    //    against BOTH adapter2d::CanvasTrailOutput2D and runtime2d::CanvasTrailOutput2D with direct mesh inspection.
+    {
+        auto checkTrailPointsFiniteAndMaxSeg = [&](const RibbonTrailBuffer* trail, float maxAllowedSeg) noexcept {
+            VFX_CHECK(t, trail != nullptr);
+            if (trail == nullptr) {
+                return;
+            }
+            const Span<const RibbonTrailPoint> pts = trail->points.AsSpan();
+            for (size_t i = 0u; i < pts.Size(); ++i) {
+                VFX_CHECK(t, isfinite(pts[i].position.x) != 0 && isfinite(pts[i].position.y) != 0 &&
+                                 isfinite(pts[i].position.z) != 0 && isfinite(pts[i].width) != 0 &&
+                                 isfinite(pts[i].age) != 0 && isfinite(pts[i].lifetime) != 0);
+                if (i > 0u) {
+                    const float dx = pts[i].position.x - pts[i - 1u].position.x;
+                    const float dy = pts[i].position.y - pts[i - 1u].position.y;
+                    const float segLen = sqrtf(dx * dx + dy * dy);
+                    VFX_CHECK(t, isfinite(segLen) != 0 && segLen <= maxAllowedSeg);
+                }
+            }
+        };
+
+        auto checkExtractedMeshFiniteAndMaxEdge = [&](const render::Graphics2D& gfx, float maxAllowedEdge,
+                                                      bool enforceEdgeLimit) noexcept {
+            const Span<const render::Vertex2D> verts = gfx.MeshVertices();
+            const Span<const uint16_t> idxs = gfx.MeshIndices16();
+            for (size_t i = 0u; i < verts.Size(); ++i) {
+                VFX_CHECK(t, isfinite(verts[i].x) != 0 && isfinite(verts[i].y) != 0 && isfinite(verts[i].u) != 0 &&
+                                 isfinite(verts[i].v) != 0);
+            }
+            VFX_CHECK(t, (idxs.Size() % 3u) == 0u);
+            for (size_t i = 0u; i + 2u < idxs.Size(); i += 3u) {
+                const uint16_t i0 = idxs[i];
+                const uint16_t i1 = idxs[i + 1u];
+                const uint16_t i2 = idxs[i + 2u];
+                VFX_CHECK(t, i0 < verts.Size() && i1 < verts.Size() && i2 < verts.Size());
+                if (enforceEdgeLimit && i0 < verts.Size() && i1 < verts.Size() && i2 < verts.Size()) {
+                    const uint16_t tri[3] = {i0, i1, i2};
+                    for (uint32_t e = 0u; e < 3u; ++e) {
+                        const render::Vertex2D& a = verts[tri[e]];
+                        const render::Vertex2D& b = verts[tri[(e + 1u) % 3u]];
+                        const float dx = b.x - a.x;
+                        const float dy = b.y - a.y;
+                        const float len = sqrtf(dx * dx + dy * dy);
+                        VFX_CHECK(t, isfinite(len) != 0 && len <= maxAllowedEdge);
+                    }
+                }
+            }
+        };
+
+        EmitterDesc trailDesc = MakeBaseEmitter(UINT64_C(0x7E1E904700000001));
+        trailDesc.spawnRate = 0.0f;
+        trailDesc.burstCount = 0u;
+        trailDesc.ribbon.enabled = true;
+        trailDesc.ribbon.maxPoints = 16u;
+        trailDesc.ribbon.pointLifetime = 1.0f;
+        trailDesc.ribbon.minVertexDistance = 1.0f;
+        trailDesc.ribbon.widthStart = 10.0f;
+        trailDesc.ribbon.widthEnd = 10.0f;
+        trailDesc.outputs[0] = OutputConfig{};
+        trailDesc.outputs[0].type = OutputType::CanvasTrail;
+        trailDesc.outputs[0].canvasTarget = CanvasTarget::WorldCanvas;
+        trailDesc.outputs[0].zDepth = 0.2f;
+        trailDesc.outputCount = 1u;
+        const Result<CompiledEmitter> cTrail = CompileEmitter(trailDesc);
+        VFX_CHECK(t, cTrail.IsOk());
+
+        // Set up both adapter2d and runtime2d trail outputs for mesh extraction verification.
+        CanvasTrailOutput2D adapterTrailOut;
+        runtime2d::CanvasTrailOutput2D runtimeTrailOut;
+        runtime2d::VfxOutputResourceSet resSet;
+        render::Graphics2D gfx;
+        VFX_CHECK(t, adapterTrailOut.Initialize(alloc, 32u).IsOk());
+        VFX_CHECK(t, runtimeTrailOut.Initialize(alloc, 32u).IsOk());
+        VFX_CHECK(t, resSet.Initialize(alloc, 1u).IsOk());
+        VFX_CHECK(t, gfx.Initialize(alloc, 64u, 256u, 512u).IsOk());
+
+        auto okTex = [](void*, StringView, OutputType) noexcept {
+            return Result<rhi::TextureHandle>::Success(rhi::TextureHandle{UINT64_C(0x0001000000000001)});
+        };
+        auto okSamp = [](void*, StringView, OutputType) noexcept {
+            return Result<rhi::SamplerHandle>::Success(rhi::SamplerHandle{UINT64_C(0x0001000000000002)});
+        };
+        auto okPipe = [](void*, StringView, OutputType) noexcept {
+            return Result<rhi::RenderPipelineHandle>::Success(rhi::RenderPipelineHandle{UINT64_C(0x0001000000000003)});
+        };
+        runtime2d::VfxOutputFallbackKeys fbKeys{};
+        (void)fbKeys.textureKey.TrySet(StringView("t"));
+        (void)fbKeys.samplerKey.TrySet(StringView("s"));
+        (void)fbKeys.instancedPipelineKey.TrySet(StringView("p1"));
+        (void)fbKeys.meshPipelineKey.TrySet(StringView("p2"));
+        runtime2d::VfxOutputDeviceResolver resolver{nullptr, okTex, okSamp, okPipe};
+        VFX_CHECK(t, resSet.StageRebuild(2u, fbKeys, Span<const runtime2d::VfxOutputBindingSpec>(), resolver).IsOk());
+        VFX_CHECK(t, resSet.CommitRebuildAtFrameBoundary(nullptr).IsOk());
+
+        // (a) World-level teleport discontinuity: ClearAllTrails(worldKey) + SetEffectTransform -> zero stretch, zero NaN.
+        {
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 8u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(cTrail.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+            VFX_CHECK(t, h.IsOk());
+
+            for (uint32_t step = 0u; step < 4u; ++step) {
+                VFX_CHECK(t, sys.SetEffectTransform(h.Value(), Vec3(static_cast<float>(step) * 10.0f, 0.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            }
+            const RibbonTrailBuffer* trail = sys.TryGetRibbonTrail(h.Value(), 0u);
+            VFX_CHECK(t, trail != nullptr && trail->points.Size() == 4u);
+            checkTrailPointsFiniteAndMaxSeg(trail, 10.01f);
+
+            // Teleport 12,806 units away using ClearAllTrails discontinuity contract.
+            sys.ClearAllTrails(1u);
+            VFX_CHECK(t, trail->points.IsEmpty() && !trail->hasLastAnchor);
+            const Result<EmitterBounds2D> clearedBounds = sys.TryGetEmitterWorldBounds(h.Value(), 0u);
+            VFX_CHECK(t, clearedBounds.IsOk() && !clearedBounds.Value().hasGeometry);
+
+            VFX_CHECK(t, sys.SetEffectTransform(h.Value(), Vec3(10000.0f, -8000.0f, 0.0f)).IsOk());
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, trail->points.Size() == 1u);
+
+            // Single post-teleport anchor must NOT emit a stretched or degenerate trail mesh.
+            VFX_CHECK(t, sys.RegisterOutput(&adapterTrailOut).IsOk());
+            gfx.BeginFrame();
+            Canvas2DExtractionContext aCtx{};
+            aCtx.graphics = &gfx;
+            aCtx.fallbackTexture = rhi::TextureHandle{UINT64_C(0x0001000000000001)};
+            aCtx.fallbackSampler = rhi::SamplerHandle{UINT64_C(0x0001000000000002)};
+            aCtx.fallbackMeshPipeline = rhi::RenderPipelineHandle{UINT64_C(0x0001000000000003)};
+            aCtx.enableViewportCulling = false;
+            RenderExtractionContext rex{1u, 1u, 1u, &aCtx};
+            VFX_CHECK(t, sys.Extract(rex).IsOk());
+            VFX_CHECK(t, aCtx.trailMeshesSubmitted == 0u && gfx.MeshVertices().IsEmpty());
+
+            // Advance smoothly after teleport: 3 points at (10000,-8000), (10010,-8000), (10020,-8000).
+            VFX_CHECK(t, sys.SetEffectTransform(h.Value(), Vec3(10010.0f, -8000.0f, 0.0f)).IsOk());
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, sys.SetEffectTransform(h.Value(), Vec3(10020.0f, -8000.0f, 0.0f)).IsOk());
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            VFX_CHECK(t, trail->points.Size() == 3u);
+            checkTrailPointsFiniteAndMaxSeg(trail, 10.01f);
+
+            const Result<EmitterBounds2D> postBounds = sys.TryGetEmitterWorldBounds(h.Value(), 0u);
+            VFX_CHECK(t, postBounds.IsOk() && postBounds.Value().hasGeometry && !postBounds.Value().conservative);
+            VFX_CHECK(t, postBounds.Value().minPoint.x >= 9990.0f && postBounds.Value().maxPoint.x <= 10030.0f &&
+                             postBounds.Value().minPoint.y >= -8010.0f && postBounds.Value().maxPoint.y <= -7990.0f);
+
+            // Verify extracted mesh via adapter2d::CanvasTrailOutput2D.
+            gfx.BeginFrame();
+            aCtx = Canvas2DExtractionContext{};
+            aCtx.graphics = &gfx;
+            aCtx.fallbackTexture = rhi::TextureHandle{UINT64_C(0x0001000000000001)};
+            aCtx.fallbackSampler = rhi::SamplerHandle{UINT64_C(0x0001000000000002)};
+            aCtx.fallbackMeshPipeline = rhi::RenderPipelineHandle{UINT64_C(0x0001000000000003)};
+            aCtx.enableViewportCulling = false;
+            rex.userData = &aCtx;
+            VFX_CHECK(t, sys.Extract(rex).IsOk());
+            VFX_CHECK(t, aCtx.trailMeshesSubmitted == 1u && aCtx.trailVerticesSubmitted == 6u &&
+                             aCtx.trailIndicesSubmitted == 12u);
+            VFX_CHECK(t, isfinite(aCtx.estimatedTrailCoveragePx2) != 0 && aCtx.estimatedTrailCoveragePx2 > 150.0 &&
+                             aCtx.estimatedTrailCoveragePx2 < 250.0);
+            // Max edge in a 10x10 ribbon quad is sqrt(10^2 + 10^2) ~= 14.14; cap at 20.0 proves zero teleport stretch.
+            checkExtractedMeshFiniteAndMaxEdge(gfx, 20.0f, true);
+
+            // Verify extracted mesh via runtime2d::CanvasTrailOutput2D as well.
+            sys.UnregisterOutput(OutputType::CanvasTrail);
+            VFX_CHECK(t, sys.RegisterOutput(&runtimeTrailOut).IsOk());
+            gfx.BeginFrame();
+            runtime2d::VfxCanvasExtractionContext rCtx{};
+            rCtx.graphics = &gfx;
+            rCtx.outputSet = &resSet;
+            rCtx.enableViewportCulling = false;
+            rex.userData = &rCtx;
+            VFX_CHECK(t, sys.Extract(rex).IsOk());
+            VFX_CHECK(t, rCtx.trailMeshesSubmitted == 1u && rCtx.trailVerticesSubmitted == 6u &&
+                             rCtx.trailIndicesSubmitted == 12u);
+            VFX_CHECK(t, isfinite(rCtx.estimatedTrailCoveragePx2) != 0 && rCtx.estimatedTrailCoveragePx2 > 150.0 &&
+                             rCtx.estimatedTrailCoveragePx2 < 250.0);
+            checkExtractedMeshFiniteAndMaxEdge(gfx, 20.0f, true);
+        }
+
+        // (b) Per-instance teleport via StopEffect(hA, true) + SetEffectTransform + SetEffectEmitting(hA, true)
+        //     keeps sibling emitter hB's ribbon trail continuous while breaking hA cleanly.
+        {
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 8u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> hA = sys.SpawnEmitter(cTrail.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+            const Result<EffectInstanceHandle> hB = sys.SpawnEmitter(cTrail.Value(), 1u, Vec3(0.0f, 100.0f, 0.0f));
+            VFX_CHECK(t, hA.IsOk() && hB.IsOk());
+
+            for (uint32_t step = 0u; step < 3u; ++step) {
+                const float x = static_cast<float>(step) * 8.0f;
+                VFX_CHECK(t, sys.SetEffectTransform(hA.Value(), Vec3(x, 0.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.SetEffectTransform(hB.Value(), Vec3(x, 100.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            }
+
+            // Teleport ONLY hA to (6000, 6000).
+            VFX_CHECK(t, sys.StopEffect(hA.Value(), true).IsOk());
+            VFX_CHECK(t, sys.SetEffectTransform(hA.Value(), Vec3(6000.0f, 6000.0f, 0.0f)).IsOk());
+            VFX_CHECK(t, sys.SetEffectEmitting(hA.Value(), true).IsOk());
+
+            for (uint32_t step = 0u; step < 3u; ++step) {
+                const float dx = static_cast<float>(step) * 8.0f;
+                VFX_CHECK(t, sys.SetEffectTransform(hA.Value(), Vec3(6000.0f + dx, 6000.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.SetEffectTransform(hB.Value(), Vec3(24.0f + dx, 100.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            }
+            const RibbonTrailBuffer* trailA = sys.TryGetRibbonTrail(hA.Value(), 0u);
+            const RibbonTrailBuffer* trailB = sys.TryGetRibbonTrail(hB.Value(), 0u);
+            VFX_CHECK(t, trailA != nullptr && trailA->points.Size() == 3u);
+            VFX_CHECK(t, trailB != nullptr && trailB->points.Size() == 6u);
+            checkTrailPointsFiniteAndMaxSeg(trailA, 8.01f);
+            checkTrailPointsFiniteAndMaxSeg(trailB, 8.01f);
+            VFX_CHECK(t, trailA->points.Data()[0].position.x >= 5999.0f &&
+                             trailB->points.Data()[0].position.x <= 1.0f);
+        }
+
+        // (c) Origin-rebasing teleport via ShiftOrigin keeps existing ribbon & new segments strictly bounded.
+        {
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 4u).IsOk());
+            sys.SetActiveWorld(1u);
+            VFX_CHECK(t, sys.RegisterOutput(&adapterTrailOut).IsOk());
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(cTrail.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+            VFX_CHECK(t, h.IsOk());
+            for (uint32_t step = 0u; step < 4u; ++step) {
+                VFX_CHECK(t, sys.SetEffectTransform(h.Value(), Vec3(static_cast<float>(step) * 8.0f, 0.0f, 0.0f)).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            }
+            sys.ShiftOrigin(1u, Vec3(50000.0f, -50000.0f, 0.0f));
+            VFX_CHECK(t, sys.SetEffectTransform(h.Value(), Vec3(50032.0f, -50000.0f, 0.0f)).IsOk());
+            VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            const RibbonTrailBuffer* trail = sys.TryGetRibbonTrail(h.Value(), 0u);
+            VFX_CHECK(t, trail != nullptr && trail->points.Size() == 5u);
+            checkTrailPointsFiniteAndMaxSeg(trail, 8.01f);
+
+            gfx.BeginFrame();
+            Canvas2DExtractionContext aCtx{};
+            aCtx.graphics = &gfx;
+            aCtx.fallbackTexture = rhi::TextureHandle{UINT64_C(0x0001000000000001)};
+            aCtx.fallbackSampler = rhi::SamplerHandle{UINT64_C(0x0001000000000002)};
+            aCtx.fallbackMeshPipeline = rhi::RenderPipelineHandle{UINT64_C(0x0001000000000003)};
+            aCtx.enableViewportCulling = false;
+            RenderExtractionContext rex{1u, 1u, 2u, &aCtx};
+            VFX_CHECK(t, sys.Extract(rex).IsOk());
+            VFX_CHECK(t, aCtx.trailMeshesSubmitted == 1u);
+            checkExtractedMeshFiniteAndMaxEdge(gfx, 20.0f, true);
+        }
+
+        // (d) 180-degree hairpin reversal (pNext - pPrev == 0) produces 100% finite vertices (zero NaN/Inf)
+        //     in BOTH adapter2d::CanvasTrailOutput2D and runtime2d::CanvasTrailOutput2D.
+        {
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 4u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(cTrail.Value(), 1u, Vec3(0.0f, 0.0f, 0.0f));
+            VFX_CHECK(t, h.IsOk());
+            const Vec3 hairpinPts[4] = {
+                Vec3(0.0f, 0.0f, 0.0f),
+                Vec3(10.0f, 0.0f, 0.0f),
+                Vec3(0.0f, 0.0f, 0.0f),
+                Vec3(10.0f, 0.0f, 0.0f),
+            };
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                VFX_CHECK(t, sys.SetEffectTransform(h.Value(), hairpinPts[i]).IsOk());
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            }
+            const RibbonTrailBuffer* trail = sys.TryGetRibbonTrail(h.Value(), 0u);
+            VFX_CHECK(t, trail != nullptr && trail->points.Size() == 4u);
+            checkTrailPointsFiniteAndMaxSeg(trail, 10.01f);
+
+            VFX_CHECK(t, sys.RegisterOutput(&adapterTrailOut).IsOk());
+            gfx.BeginFrame();
+            Canvas2DExtractionContext aCtx{};
+            aCtx.graphics = &gfx;
+            aCtx.fallbackTexture = rhi::TextureHandle{UINT64_C(0x0001000000000001)};
+            aCtx.fallbackSampler = rhi::SamplerHandle{UINT64_C(0x0001000000000002)};
+            aCtx.fallbackMeshPipeline = rhi::RenderPipelineHandle{UINT64_C(0x0001000000000003)};
+            aCtx.enableViewportCulling = false;
+            RenderExtractionContext rex{1u, 1u, 3u, &aCtx};
+            VFX_CHECK(t, sys.Extract(rex).IsOk());
+            VFX_CHECK(t, aCtx.trailMeshesSubmitted == 1u && isfinite(aCtx.estimatedTrailCoveragePx2) != 0);
+            checkExtractedMeshFiniteAndMaxEdge(gfx, 20.0f, true);
+
+            sys.UnregisterOutput(OutputType::CanvasTrail);
+            VFX_CHECK(t, sys.RegisterOutput(&runtimeTrailOut).IsOk());
+            gfx.BeginFrame();
+            runtime2d::VfxCanvasExtractionContext rCtx{};
+            rCtx.graphics = &gfx;
+            rCtx.outputSet = &resSet;
+            rCtx.enableViewportCulling = false;
+            rex.userData = &rCtx;
+            VFX_CHECK(t, sys.Extract(rex).IsOk());
+            VFX_CHECK(t, rCtx.trailMeshesSubmitted == 1u && isfinite(rCtx.estimatedTrailCoveragePx2) != 0);
+            checkExtractedMeshFiniteAndMaxEdge(gfx, 20.0f, true);
+        }
+
+        // (e) VfxRateDistanceSim anchor-curve teleport keyframe & ResetDistanceAnchor:
+        //     zero particles emitted across a 10,000-unit teleport discontinuity, finite positions afterwards.
+        {
+            VfxRateDistConfig rdCfg{};
+            rdCfg.stepHz = 4u; // h = 0.25s
+            rdCfg.capacity = 64u;
+            rdCfg.lifetimeNs = UINT64_C(2000000000); // 2.0s
+            rdCfg.ratePerSec = 0.0;
+            rdCfg.ratePerUnit = 1.0;
+            rdCfg.maxSubstepsPerCall = 4u;
+            rdCfg.maxBacklogSteps = 8u;
+
+            VfxRateDistanceSim sim;
+            VFX_CHECK(t, sim.Initialize(alloc, rdCfg, Vec2(0.0f, 0.0f)).IsOk());
+
+            // Step 1: smooth move (0,0) -> (5,0) emits 5 distance particles in [0, 5].
+            const VfxAnchorKeyframe smooth1[2] = {
+                VfxAnchorKeyframe{0.0, Vec2(0.0f, 0.0f), false},
+                VfxAnchorKeyframe{0.25, Vec2(5.0f, 0.0f), false},
+            };
+            const Result<uint32_t> s1 = sim.AdvanceDt(0.25, Span<const VfxAnchorKeyframe>(smooth1, 2u));
+            VFX_CHECK(t, s1.IsOk() && s1.Value() == 1u && sim.AcceptedBirthCount() == 5u);
+
+            // Step 2: interior teleport keyframe (5,0) -> (10000,0) with teleport=true emits ZERO stretched particles!
+            const VfxAnchorKeyframe tpCurve[3] = {
+                VfxAnchorKeyframe{0.25, Vec2(5.0f, 0.0f), false},
+                VfxAnchorKeyframe{0.40, Vec2(10000.0f, 0.0f), true},
+                VfxAnchorKeyframe{0.50, Vec2(10000.0f, 0.0f), false},
+            };
+            const Result<uint32_t> s2 = sim.AdvanceDt(0.25, Span<const VfxAnchorKeyframe>(tpCurve, 3u));
+            VFX_CHECK(t, s2.IsOk() && s2.Value() == 1u && sim.AcceptedBirthCount() == 5u && sim.DroppedSpawns() == 0u);
+
+            // Step 3: smooth move (10000,0) -> (10004,0) emits exactly 4 particles near 10000..10004.
+            const VfxAnchorKeyframe smooth2[2] = {
+                VfxAnchorKeyframe{0.50, Vec2(10000.0f, 0.0f), false},
+                VfxAnchorKeyframe{0.75, Vec2(10004.0f, 0.0f), false},
+            };
+            const Result<uint32_t> s3 = sim.AdvanceDt(0.25, Span<const VfxAnchorKeyframe>(smooth2, 2u));
+            VFX_CHECK(t, s3.IsOk() && s3.Value() == 1u && sim.AcceptedBirthCount() == 9u);
+            const Span<const VfxRateDistParticle> alive = sim.AliveParticles();
+            VFX_CHECK(t, alive.Size() == 9u);
+            for (size_t i = 0u; i < alive.Size(); ++i) {
+                VFX_CHECK(t, isfinite(alive[i].pos.x) != 0 && isfinite(alive[i].pos.y) != 0);
+                // No particle may exist in the skipped teleport gap (10, 9990).
+                VFX_CHECK(t, alive[i].pos.x <= 6.0f || alive[i].pos.x >= 9999.0f);
+            }
+
+            // Explicit ResetDistanceAnchor to 50000, then smooth move 50000 -> 50003 emits 3 particles near 50000.
+            sim.ResetDistanceAnchor(Vec2(50000.0f, 0.0f));
+            const VfxAnchorKeyframe smooth3[2] = {
+                VfxAnchorKeyframe{0.75, Vec2(50000.0f, 0.0f), false},
+                VfxAnchorKeyframe{1.00, Vec2(50003.0f, 0.0f), false},
+            };
+            const Result<uint32_t> s4 = sim.AdvanceDt(0.25, Span<const VfxAnchorKeyframe>(smooth3, 2u));
+            VFX_CHECK(t, s4.IsOk() && s4.Value() == 1u && sim.AcceptedBirthCount() == 12u);
+            const Span<const VfxRateDistParticle> aliveAfterReset = sim.AliveParticles();
+            for (size_t i = 0u; i < aliveAfterReset.Size(); ++i) {
+                VFX_CHECK(t, isfinite(aliveAfterReset[i].pos.x) != 0 && isfinite(aliveAfterReset[i].pos.y) != 0);
+                VFX_CHECK(t, aliveAfterReset[i].pos.x <= 6.0f ||
+                                 (aliveAfterReset[i].pos.x >= 9999.0f && aliveAfterReset[i].pos.x <= 10005.0f) ||
+                                 aliveAfterReset[i].pos.x >= 49999.0f);
+            }
+
+#if defined(NOVA_VFX2D_EXPECT_DEFECT_RATE_DIST_TERMINAL_TELEPORT) && NOVA_VFX2D_EXPECT_DEFECT_RATE_DIST_TERMINAL_TELEPORT
+            // Defect check (engine/vfx/vfx_cpu_runtime.cpp:189-192):
+            // VfxRateDistanceSim::SampleAnchorAt returns early on `t >= curve[last].localTimeSeconds`
+            // without setting `outTeleported = curve[last].teleport`, so a terminal teleport keyframe
+            // at `stepEndT` emits distance particles across the entire teleport jump!
+            {
+                VfxRateDistanceSim defSim;
+                VFX_CHECK(t, defSim.Initialize(alloc, rdCfg, Vec2(0.0f, 0.0f)).IsOk());
+                const VfxAnchorKeyframe terminalTp[2] = {
+                    VfxAnchorKeyframe{0.0, Vec2(0.0f, 0.0f), false},
+                    VfxAnchorKeyframe{0.25, Vec2(10000.0f, 0.0f), true},
+                };
+                const Result<uint32_t> res = defSim.AdvanceDt(0.25, Span<const VfxAnchorKeyframe>(terminalTp, 2u));
+                VFX_CHECK(t, res.IsOk() && defSim.AcceptedBirthCount() == 0u && defSim.DroppedSpawns() == 0u);
+            }
+#endif
+        }
+    }
+}
+
+// ============================================================================
+// R7 Stress Hardening C: Deterministic seeds across independent systems & runs
+// ============================================================================
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void TestHardening_DeterministicSeeds(TestState& t, AllocatorContext alloc) noexcept {
+    const rhi::DeviceCaps caps = rhi::NullDevice::NullCaps();
+    constexpr float kDt = 1.0f / 60.0f;
+
+    auto makeSeededAsset = [&](uint64_t seed0, uint64_t seed1, uint64_t streamId,
+                               AllocatorContext assetAlloc) noexcept {
+        EmitterDesc pair[2] = {MakeBaseEmitter(seed0), MakeBaseEmitter(seed1)};
+        pair[0].emitterId = 9501u;
+        pair[0].simulation.maxParticles = 14u; // Tight enough to exercise drops + swap-removes
+        pair[0].simulation.streamId = streamId;
+        pair[0].initShape.kind = InitShapeKind::Ring;
+        pair[0].initShape.innerRadius = 3.0f;
+        pair[0].initShape.radius = 9.0f;
+
+        pair[1].emitterId = 9502u;
+        pair[1].simulation.maxParticles = 16u;
+        pair[1].simulation.streamId = streamId;
+        pair[1].initShape.kind = InitShapeKind::Box;
+        pair[1].initShape.halfExtents = Vec2(10.0f, 6.0f);
+        pair[1].ribbon.enabled = true;
+        pair[1].ribbon.pointLifetime = 0.3f;
+
+        EffectAssetDesc desc{UINT64_C(0x9500), Span<const EmitterDesc>(pair, 2u)};
+        return CompileEffectAsset(desc, assetAlloc);
+    };
+
+    // 1. Same seed across two completely independent VfxSystems with separate HeapAllocators:
+    //    state hash, per-emitter buffer/ribbon hashes, and per-particle float bits match at EVERY tick.
+    uint64_t finalHashSameSeed1 = 0u;
+    {
+        nova::HeapAllocator heapA;
+        nova::HeapAllocator heapB;
+        {
+            Result<CompiledEffectAsset> assetA =
+                makeSeededAsset(UINT64_C(0x5EED000011112222), UINT64_C(0x5EED000033334444), 7u, heapA.Context());
+            Result<CompiledEffectAsset> assetB =
+                makeSeededAsset(UINT64_C(0x5EED000011112222), UINT64_C(0x5EED000033334444), 7u, heapB.Context());
+            VFX_CHECK(t, assetA.IsOk() && assetB.IsOk());
+            VFX_CHECK(t, assetA.Value().CompiledHash() == assetB.Value().CompiledHash());
+
+            VfxSystem sysA;
+            VfxSystem sysB;
+            VFX_CHECK(t, sysA.Initialize(heapA.Context(), caps, 8u).IsOk());
+            VFX_CHECK(t, sysB.Initialize(heapB.Context(), caps, 8u).IsOk());
+            sysA.SetActiveWorld(1u);
+            sysB.SetActiveWorld(1u);
+
+            const Result<EffectInstanceHandle> hA = sysA.SpawnEffect(assetA.Value(), 1u, Vec3(12.0f, 24.0f, 0.0f));
+            const Result<EffectInstanceHandle> hB = sysB.SpawnEffect(assetB.Value(), 1u, Vec3(12.0f, 24.0f, 0.0f));
+            VFX_CHECK(t, hA.IsOk() && hB.IsOk());
+
+            for (uint32_t tick = 1u; tick <= 30u; ++tick) {
+                const float f = static_cast<float>(tick);
+                const Vec3 p(12.0f + f * 3.25f, 24.0f - f * 1.5f, 0.0f);
+                VFX_CHECK(t, sysA.SetEffectTransform(hA.Value(), p).IsOk());
+                VFX_CHECK(t, sysB.SetEffectTransform(hB.Value(), p).IsOk());
+                if (tick == 10u) {
+                    VFX_CHECK(t, sysA.TriggerEffectBurst(hA.Value(), 4u).IsOk());
+                    VFX_CHECK(t, sysB.TriggerEffectBurst(hB.Value(), 4u).IsOk());
+                }
+                if (tick == 20u) {
+                    sysA.ShiftOrigin(1u, Vec3(-25.0f, 15.0f, 0.0f));
+                    sysB.ShiftOrigin(1u, Vec3(-25.0f, 15.0f, 0.0f));
+                }
+                VFX_CHECK(t, sysA.StepFixed(1u, kDt).IsOk() && sysB.StepFixed(1u, kDt).IsOk());
+                VFX_CHECK(t, sysA.ComputeStateFingerprint() == sysB.ComputeStateFingerprint());
+            }
+            finalHashSameSeed1 = sysA.ComputeStateFingerprint();
+            VFX_CHECK(t, finalHashSameSeed1 != 0u);
+
+            for (uint32_t e = 0u; e < 2u; ++e) {
+                const ParticleBufferSoA* pA = sysA.TryGetParticleBuffer(hA.Value(), e);
+                const ParticleBufferSoA* pB = sysB.TryGetParticleBuffer(hB.Value(), e);
+                VFX_CHECK(t, pA != nullptr && pB != nullptr && pA->aliveCount > 0u && pA->aliveCount == pB->aliveCount);
+                VFX_CHECK(t, pA->ComputeFingerprint() == pB->ComputeFingerprint());
+                for (uint32_t i = 0u; i < pA->aliveCount; ++i) {
+                    VFX_CHECK(t, CanonicalFloatBits(pA->positions.Data()[i].x) ==
+                                     CanonicalFloatBits(pB->positions.Data()[i].x));
+                    VFX_CHECK(t, CanonicalFloatBits(pA->velocities.Data()[i].y) ==
+                                     CanonicalFloatBits(pB->velocities.Data()[i].y));
+                    VFX_CHECK(t, CanonicalFloatBits(pA->lifetimes.Data()[i]) ==
+                                     CanonicalFloatBits(pB->lifetimes.Data()[i]));
+                }
+                const RibbonTrailBuffer* rA = sysA.TryGetRibbonTrail(hA.Value(), e);
+                const RibbonTrailBuffer* rB = sysB.TryGetRibbonTrail(hB.Value(), e);
+                VFX_CHECK(t, rA != nullptr && rB != nullptr && rA->ComputeFingerprint() == rB->ComputeFingerprint());
+            }
+        }
+        VFX_CHECK(t, heapA.ActiveCount() == 0u && heapA.ActiveBytes() == 0u);
+        VFX_CHECK(t, heapB.ActiveCount() == 0u && heapB.ActiveBytes() == 0u);
+    }
+
+    // 2. Sequential runs across Shutdown + Initialize with identical seed reproduce the exact same final state hash.
+    {
+        Result<CompiledEffectAsset> asset =
+            makeSeededAsset(UINT64_C(0x5EED000011112222), UINT64_C(0x5EED000033334444), 7u, alloc);
+        VFX_CHECK(t, asset.IsOk());
+        VfxSystem sys;
+        uint64_t seqHashes[2] = {0u, 0u};
+        for (uint32_t run = 0u; run < 2u; ++run) {
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 8u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEffect(asset.Value(), 1u, Vec3(12.0f, 24.0f, 0.0f));
+            VFX_CHECK(t, h.IsOk());
+            for (uint32_t tick = 1u; tick <= 30u; ++tick) {
+                const float f = static_cast<float>(tick);
+                const Vec3 p(12.0f + f * 3.25f, 24.0f - f * 1.5f, 0.0f);
+                VFX_CHECK(t, sys.SetEffectTransform(h.Value(), p).IsOk());
+                if (tick == 10u) {
+                    VFX_CHECK(t, sys.TriggerEffectBurst(h.Value(), 4u).IsOk());
+                }
+                if (tick == 20u) {
+                    sys.ShiftOrigin(1u, Vec3(-25.0f, 15.0f, 0.0f));
+                }
+                VFX_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            }
+            seqHashes[run] = sys.ComputeStateFingerprint();
+            sys.Shutdown();
+        }
+        VFX_CHECK(t, seqHashes[0] == finalHashSameSeed1 && seqHashes[1] == finalHashSameSeed1);
+    }
+
+    // 3. Different seeds (including adjacent seed + 1, 0 vs 1) and different streamId produce distinct hashes & buffers.
+    {
+        auto runSingleEmitterSeed = [&](uint64_t seed, uint64_t streamId, uint64_t& outSysHash,
+                                        uint64_t& outBufHash) noexcept {
+            EmitterDesc d = MakeBaseEmitter(seed);
+            d.simulation.streamId = streamId;
+            d.ribbon.enabled = false;
+            const Result<CompiledEmitter> ce = CompileEmitter(d);
+            VFX_CHECK(t, ce.IsOk());
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(alloc, caps, 4u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(ce.Value(), 1u, Vec3(5.0f, 5.0f, 0.0f));
+            VFX_CHECK(t, h.IsOk());
+            VFX_CHECK(t, sys.StepFixed(12u, kDt).IsOk());
+            const ParticleBufferSoA* buf = sys.TryGetParticleBuffer(h.Value(), 0u);
+            VFX_CHECK(t, buf != nullptr && buf->aliveCount > 0u);
+            outSysHash = sys.ComputeStateFingerprint();
+            outBufHash = buf != nullptr ? buf->ComputeFingerprint() : 0u;
+        };
+
+        uint64_t sysSeed0 = 0u, bufSeed0 = 0u;
+        uint64_t sysSeed1 = 0u, bufSeed1 = 0u;
+        uint64_t sysAdjA = 0u, bufAdjA = 0u;
+        uint64_t sysAdjB = 0u, bufAdjB = 0u;
+        uint64_t sysStreamA = 0u, bufStreamA = 0u;
+        uint64_t sysStreamB = 0u, bufStreamB = 0u;
+
+        runSingleEmitterSeed(0u, 1u, sysSeed0, bufSeed0);
+        runSingleEmitterSeed(1u, 1u, sysSeed1, bufSeed1);
+        runSingleEmitterSeed(UINT64_C(0x123456789ABCDEF0), 7u, sysAdjA, bufAdjA);
+        runSingleEmitterSeed(UINT64_C(0x123456789ABCDEF1), 7u, sysAdjB, bufAdjB);
+        runSingleEmitterSeed(UINT64_C(0xCAFEBABE00001234), 1u, sysStreamA, bufStreamA);
+        runSingleEmitterSeed(UINT64_C(0xCAFEBABE00001234), 2u, sysStreamB, bufStreamB);
+
+        VFX_CHECK(t, sysSeed0 != sysSeed1 && bufSeed0 != bufSeed1);
+        VFX_CHECK(t, sysAdjA != sysAdjB && bufAdjA != bufAdjB);
+        VFX_CHECK(t, sysStreamA != sysStreamB && bufStreamA != bufStreamB);
+    }
+
+    // 4. Deterministic channel RNG test vector & seed sensitivity.
+    {
+        const uint32_t kVec[7] = {1u, 0u, 7u, 0u, 0u, 0u, 1u};
+        VFX_CHECK(t, VfxChannelRngWords(kVec) == UINT32_C(0x937b451d));
+        const uint32_t wSameA = VfxChannelRngWord(UINT64_C(0xA5A5A5A5), 42u, 3u, kVfxRngChanVelocity0);
+        const uint32_t wSameB = VfxChannelRngWord(UINT64_C(0xA5A5A5A5), 42u, 3u, kVfxRngChanVelocity0);
+        const uint32_t wDiff = VfxChannelRngWord(UINT64_C(0xA5A5A5A6), 42u, 3u, kVfxRngChanVelocity0);
+        VFX_CHECK(t, wSameA == wSameB && wSameA != wDiff);
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            const float f0 = VfxChannelRngFloat01(UINT64_C(0x13579BDF), 9u, b, kVfxRngChanLifetime);
+            const float f1 = VfxChannelRngFloat01(UINT64_C(0x13579BDF), 9u, b, kVfxRngChanLifetime);
+            VFX_CHECK(t, isfinite(f0) != 0 && f0 >= 0.0f && f0 < 1.0f &&
+                             CanonicalFloatBits(f0) == CanonicalFloatBits(f1));
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2711,6 +3783,9 @@ int main() {
         TestHardening_UnifiedDrawOrderAndCameraClip<runtime2d::CanvasQuadOutput2D, runtime2d::CanvasTrailOutput2D,
                                                   runtime2d::VfxCanvasExtractionContext>(state, alloc);
         TestHardening_TwoPhaseCommitSinglePublishAndRecovery(state, alloc);
+        TestHardening_LifecycleAndStopRestart(state, alloc);
+        TestHardening_CapacityExactAndTeleportRibbon(state, alloc);
+        TestHardening_DeterministicSeeds(state, alloc);
     }
 
     const uint64_t leaks = static_cast<uint64_t>(heap.ActiveCount()) + static_cast<uint64_t>(heap.ActiveBytes()) +

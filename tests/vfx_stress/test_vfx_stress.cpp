@@ -30,6 +30,73 @@ struct TestState {
     return fabsf(a - b) <= eps;
 }
 
+// High-water tracking allocator wrapping HeapAllocator for zero-growth & peak verification (zero STL).
+class HighWaterAllocator final : public IAllocator {
+public:
+    explicit HighWaterAllocator(HeapAllocator& backing) noexcept
+        : m_backing(backing), m_instanceId(NextAllocatorInstanceId()) {}
+
+    ~HighWaterAllocator() override = default;
+    HighWaterAllocator(const HighWaterAllocator&) = delete;
+    HighWaterAllocator& operator=(const HighWaterAllocator&) = delete;
+
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+    [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_instanceId; }
+
+    [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        void* ptr = m_backing.Allocate(sizeBytes, alignment);
+        if (ptr == nullptr) {
+            return nullptr;
+        }
+        m_activeBytes += static_cast<uint64_t>(sizeBytes);
+        ++m_activeCount;
+        ++m_allocCalls;
+        if (m_activeBytes > m_peakActiveBytes) {
+            m_peakActiveBytes = m_activeBytes;
+        }
+        if (m_activeCount > m_peakActiveCount) {
+            m_peakActiveCount = m_activeCount;
+        }
+        return ptr;
+    }
+
+    [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        const bool ok = m_backing.Deallocate(ptr, sizeBytes, alignment);
+        if (ok) {
+            if (m_activeBytes >= static_cast<uint64_t>(sizeBytes)) {
+                m_activeBytes -= static_cast<uint64_t>(sizeBytes);
+            }
+            if (m_activeCount > 0u) {
+                --m_activeCount;
+            }
+            ++m_freeCalls;
+        }
+        return ok;
+    }
+
+    void ResetPeakToCurrent() noexcept {
+        m_peakActiveBytes = m_activeBytes;
+        m_peakActiveCount = m_activeCount;
+    }
+
+    [[nodiscard]] uint64_t ActiveBytes() const noexcept { return m_activeBytes; }
+    [[nodiscard]] uint64_t ActiveCount() const noexcept { return m_activeCount; }
+    [[nodiscard]] uint64_t PeakActiveBytes() const noexcept { return m_peakActiveBytes; }
+    [[nodiscard]] uint64_t PeakActiveCount() const noexcept { return m_peakActiveCount; }
+    [[nodiscard]] uint64_t AllocCalls() const noexcept { return m_allocCalls; }
+    [[nodiscard]] uint64_t FreeCalls() const noexcept { return m_freeCalls; }
+
+private:
+    HeapAllocator& m_backing;
+    uint64_t m_instanceId = 0u;
+    uint64_t m_activeBytes = 0u;
+    uint64_t m_activeCount = 0u;
+    uint64_t m_peakActiveBytes = 0u;
+    uint64_t m_peakActiveCount = 0u;
+    uint64_t m_allocCalls = 0u;
+    uint64_t m_freeCalls = 0u;
+};
+
 [[nodiscard]] EmitterDesc MakeSaturatedEmitterDesc(uint32_t maxParticles, uint64_t seed) noexcept {
     EmitterDesc d;
     d.emitterId = 1001u;
@@ -333,6 +400,432 @@ void TestGroup1_PoolSaturationAndOomGracefulCap(TestState& t, HeapAllocator& hea
         groupHash.MixU64(giantSys.ComputeStateFingerprint());
     }
 
+    // 1G. Long-run zero-growth churn at exact capacity (4,000 ticks + replay determinism).
+    //     Repeated emitter create/destroy/restart/replace churn at exact maxInstances capacity,
+    //     verifying flat active bytes/count, flat pool high-water marks, 0 hot allocs on StepFixed/restart/Extract,
+    //     destroy-while-active safety, step-event dedup wrap-around, and deterministic hash.
+    {
+        auto runLongChurn = [&](uint32_t totalTicks, uint64_t& outHash, bool assertAll) noexcept {
+            HighWaterAllocator hwAlloc(heap);
+            const AllocatorContext hwCtx = hwAlloc.Context();
+            constexpr uint32_t kCap = 16u;
+            constexpr uint32_t kPartCap = 32u;
+            constexpr uint32_t kRibbonCap = 12u;
+            constexpr float kDt = 1.0f / 60.0f;
+
+            EmitterDesc baseDesc = MakeSaturatedEmitterDesc(kPartCap, UINT64_C(0x7700112233445500));
+            baseDesc.spawnRate = 240.0f;
+            baseDesc.burstCount = 2u;
+            baseDesc.bursts[0] = BurstEntry{0.0f, 12u, 4u, 0.05f};
+            baseDesc.bursts[1] = BurstEntry{0.03f, 8u, 3u, 0.08f};
+            baseDesc.lifetimeMin = 0.08f;
+            baseDesc.lifetimeMax = 0.20f;
+            baseDesc.ribbon.enabled = true;
+            baseDesc.ribbon.maxPoints = kRibbonCap;
+            baseDesc.ribbon.pointLifetime = 0.8f;
+            baseDesc.ribbon.minVertexDistance = 0.25f;
+
+            FixedArray<CompiledEmitter, kCap> variants{};
+            for (uint32_t i = 0u; i < kCap; ++i) {
+                EmitterDesc d = baseDesc;
+                d.emitterId = 1700u + i;
+                d.simulation.seed = UINT64_C(0x7700112233445500) + static_cast<uint64_t>(i) * UINT64_C(0x9E3779B97F4A7C15);
+                d.simulation.streamId = 11u + i;
+                const Result<CompiledEmitter> c = CompileEmitter(d);
+                STRESS_CHECK(t, c.IsOk());
+                variants[i] = c.Value();
+            }
+
+            VfxSystem sys;
+            STRESS_CHECK(t, sys.Initialize(hwCtx, caps, kCap).IsOk());
+            sys.SetActiveWorld(1u);
+            const uint64_t baseSysBytes = hwAlloc.ActiveBytes();
+            const uint64_t baseSysCount = hwAlloc.ActiveCount();
+
+            CaptureQuadOutput2D quadOut;
+            CaptureTrailOutput2D trailOut;
+            STRESS_CHECK(t, sys.RegisterOutput(&quadOut).IsOk());
+            STRESS_CHECK(t, sys.RegisterOutput(&trailOut).IsOk());
+
+            FixedArray<EffectInstanceHandle, kCap> handles{};
+            for (uint32_t i = 0u; i < kCap; ++i) {
+                const Result<EffectInstanceHandle> h =
+                    sys.SpawnEmitter(variants[i], 1u, nova::vfx::Vec3{static_cast<float>(i) * 5.0f, 0.0f, 0.0f});
+                STRESS_CHECK(t, h.IsOk());
+                handles[i] = h.Value();
+            }
+            STRESS_CHECK(t, sys.ActiveInstanceCount() == kCap);
+            STRESS_CHECK(t, sys.SpawnEmitter(variants[0], 1u).Code() == ErrorCode::OutOfCapacity);
+
+            // Warm-up phase (120 ticks) + one replace cycle to establish steady-state capacity and high-water plateau.
+            for (uint32_t w = 1u; w <= 120u; ++w) {
+                const uint32_t moveIdx = w % kCap;
+                STRESS_CHECK(t, sys.SetEffectTransform(
+                                    handles[moveIdx],
+                                    nova::vfx::Vec3{static_cast<float>(moveIdx) * 5.0f + static_cast<float>(w) * 1.25f,
+                                                    static_cast<float>(w % 17u), 0.0f})
+                                    .IsOk());
+                STRESS_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+            }
+            Capture2DUserData capData;
+            {
+                capData.Clear();
+                RenderExtractionContext ext{1u, 1u, 0u, &capData};
+                STRESS_CHECK(t, sys.Extract(ext).IsOk());
+            }
+
+            const uint64_t warmActiveBytes = hwAlloc.ActiveBytes();
+            const uint64_t warmActiveCount = hwAlloc.ActiveCount();
+            const size_t warmColBytes = sys.LastStepCost().activeColumnBytes;
+            const size_t warmTrailBytes = sys.LastStepCost().activeTrailBytes;
+            STRESS_CHECK(t, warmActiveBytes > baseSysBytes && warmColBytes > 0u && warmTrailBytes > 0u);
+
+            // Establish high-water ceiling for steady-state + transactional in-place ReplaceEmitter (1 candidate slot).
+            hwAlloc.ResetPeakToCurrent();
+            {
+                const Result<EffectInstanceHandle> rep = sys.ReplaceEmitter(handles[0], variants[1]);
+                STRESS_CHECK(t, rep.IsOk());
+                handles[0] = rep.Value();
+                STRESS_CHECK(t, sys.StepFixed(4u, kDt).IsOk());
+            }
+            const uint64_t warmPeakBytes = hwAlloc.PeakActiveBytes();
+            const uint64_t warmPeakCount = hwAlloc.PeakActiveCount();
+            STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmActiveBytes);
+            STRESS_CHECK(t, hwAlloc.ActiveCount() == warmActiveCount);
+
+            Hasher64 runHash;
+            uint64_t hotStepAllocs = 0u;
+            uint64_t hotStepFrees = 0u;
+            uint64_t hotRestartAllocs = 0u;
+            uint64_t hotExtractAllocs = 0u;
+            uint32_t destroyRespawnCycles = 0u;
+            uint32_t restartCycles = 0u;
+            uint32_t replaceCycles = 0u;
+            uint32_t dedupDuplicates = 0u;
+            uint32_t activeDestroyedCount = 0u;
+
+            for (uint32_t tick = 1u; tick <= totalTicks; ++tick) {
+                const uint32_t moveIdx = tick % kCap;
+                const float mx = static_cast<float>(moveIdx) * 5.0f + static_cast<float>(tick % 256u) * 1.25f;
+                const float my = static_cast<float>((tick * 3u) % 64u) * 0.5f;
+                STRESS_CHECK(t, sys.SetEffectTransform(handles[moveIdx], nova::vfx::Vec3{mx, my, 0.0f}).IsOk());
+
+                const uint64_t a0 = hwAlloc.AllocCalls();
+                const uint64_t f0 = hwAlloc.FreeCalls();
+                STRESS_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+                hotStepAllocs += (hwAlloc.AllocCalls() - a0);
+                hotStepFrees += (hwAlloc.FreeCalls() - f0);
+                if ((tick % 50u) == 0u) {
+                    const VfxStepCostStats& stepCost = sys.LastStepCost();
+                    STRESS_CHECK(t, stepCost.activeColumnBytes == warmColBytes);
+                    STRESS_CHECK(t, stepCost.activeTrailBytes == warmTrailBytes);
+                }
+
+                // Every 5 ticks: zero-alloc stop + restart + manual burst on a rotating active slot.
+                if ((tick % 5u) == 0u) {
+                    const uint32_t r = (tick / 5u) % kCap;
+                    const uint64_t ra0 = hwAlloc.AllocCalls();
+                    const uint64_t rf0 = hwAlloc.FreeCalls();
+                    STRESS_CHECK(t, sys.StopEffect(handles[r], true).IsOk());
+                    const ParticleBufferSoA* rb = sys.TryGetParticleBuffer(handles[r], 0u);
+                    const RibbonTrailBuffer* rt = sys.TryGetRibbonTrail(handles[r], 0u);
+                    STRESS_CHECK(t, rb != nullptr && rb->aliveCount == 0u && rt != nullptr && rt->points.IsEmpty());
+                    STRESS_CHECK(t, sys.SetEffectEmitting(handles[r], true).IsOk());
+                    STRESS_CHECK(t, sys.TriggerEffectBurst(handles[r], 8u).IsOk());
+                    hotRestartAllocs += (hwAlloc.AllocCalls() - ra0) + (hwAlloc.FreeCalls() - rf0);
+                    ++restartCycles;
+                }
+
+                // Every 10 ticks: destroy-while-active under load + capacity-exact refill + step-event dedup churn.
+                if ((tick % 10u) == 0u) {
+                    const uint32_t sA = (tick / 10u) % kCap;
+                    const uint32_t sB = (sA + 5u) % kCap;
+                    const uint32_t surv = (sA + 1u) % kCap;
+                    const EffectInstanceHandle oldA = handles[sA];
+                    const EffectInstanceHandle oldB = handles[sB];
+                    const ParticleBufferSoA* bA = sys.TryGetParticleBuffer(oldA, 0u);
+                    const ParticleBufferSoA* bB = sys.TryGetParticleBuffer(oldB, 0u);
+                    const ParticleBufferSoA* bSurvBefore = sys.TryGetParticleBuffer(handles[surv], 0u);
+                    const uint32_t survAliveBefore = (bSurvBefore != nullptr) ? bSurvBefore->aliveCount : 0u;
+                    const uint64_t survSpawnedBefore = (bSurvBefore != nullptr) ? bSurvBefore->totalSpawned : 0u;
+                    if (bA != nullptr && bA->aliveCount > 0u) {
+                        ++activeDestroyedCount;
+                    }
+                    if (bB != nullptr && bB->aliveCount > 0u) {
+                        ++activeDestroyedCount;
+                    }
+
+                    // At exact capacity, extra spawn must fail without leaking or mutating allocator state.
+                    const uint64_t capBytesBefore = hwAlloc.ActiveBytes();
+                    STRESS_CHECK(t, sys.SpawnEmitter(variants[sA], 1u).Code() == ErrorCode::OutOfCapacity);
+                    STRESS_CHECK(t, hwAlloc.ActiveBytes() == capBytesBefore);
+
+                    // Destroy two active slots while the other 14 stay live.
+                    STRESS_CHECK(t, sys.DestroyEffect(oldA).IsOk());
+                    STRESS_CHECK(t, sys.DestroyEffect(oldB).IsOk());
+                    STRESS_CHECK(t, sys.ActiveInstanceCount() == kCap - 2u);
+                    STRESS_CHECK(t, hwAlloc.ActiveBytes() < warmActiveBytes);
+                    STRESS_CHECK(t, !sys.IsAlive(oldA) && !sys.IsAlive(oldB));
+                    STRESS_CHECK(t, sys.TryGetParticleBuffer(oldA, 0u) == nullptr);
+                    STRESS_CHECK(t, sys.TryGetRibbonTrail(oldB, 0u) == nullptr);
+
+                    // Verify surviving emitter untouched by neighbor destruction.
+                    const ParticleBufferSoA* bSurvAfter = sys.TryGetParticleBuffer(handles[surv], 0u);
+                    STRESS_CHECK(t, bSurvAfter != nullptr && bSurvAfter->aliveCount == survAliveBefore &&
+                                        bSurvAfter->totalSpawned == survSpawnedBefore);
+
+                    if ((tick % 40u) == 0u) {
+                        // Exhaustive stale handle checks + step 1 tick mid-turnover (14/16 active, 0 hot allocs).
+                        STRESS_CHECK(t, sys.DestroyEffect(oldA).Code() == ErrorCode::InvalidHandle);
+                        STRESS_CHECK(t, sys.StopEffect(oldA, true).Code() == ErrorCode::InvalidHandle);
+                        STRESS_CHECK(t, sys.SetEffectTransform(oldB, nova::vfx::Vec3{}).Code() ==
+                                            ErrorCode::InvalidHandle);
+                        STRESS_CHECK(t, sys.TriggerEffectBurst(oldB, 4u).Code() == ErrorCode::InvalidHandle);
+                        STRESS_CHECK(t, sys.ReplaceEmitter(oldA, variants[0]).Code() == ErrorCode::InvalidHandle);
+
+                        const uint64_t ma0 = hwAlloc.AllocCalls();
+                        const uint64_t mf0 = hwAlloc.FreeCalls();
+                        STRESS_CHECK(t, sys.StepFixed(1u, kDt).IsOk());
+                        hotStepAllocs += (hwAlloc.AllocCalls() - ma0);
+                        hotStepFrees += (hwAlloc.FreeCalls() - mf0);
+                        const VfxStepCostStats& midCost = sys.LastStepCost();
+                        STRESS_CHECK(t, midCost.activeColumnBytes == (warmColBytes * (kCap - 2u)) / kCap);
+                        STRESS_CHECK(t, midCost.activeTrailBytes == (warmTrailBytes * (kCap - 2u)) / kCap);
+                    }
+
+                    // Respawn sA via SpawnEmitterOnceForStep (exercises dedup ring wrap-around beyond capacity).
+                    const uint64_t evKey = UINT64_C(0xE10000) + static_cast<uint64_t>(tick);
+                    bool wasDup = true;
+                    const Result<EffectInstanceHandle> newA = sys.SpawnEmitterOnceForStep(
+                        variants[(sA + tick) % kCap], 1u, sys.SimulationTickCount(), evKey, wasDup,
+                        nova::vfx::Vec3{static_cast<float>(sA) * 5.0f, 1.0f, 0.0f});
+                    STRESS_CHECK(t, newA.IsOk() && !wasDup && newA.Value().generation > oldA.generation);
+                    handles[sA] = newA.Value();
+
+                    // Duplicate event key at same tick must deduplicate cleanly without consuming the last free slot.
+                    bool wasDup2 = false;
+                    const Result<EffectInstanceHandle> dupRes = sys.SpawnEmitterOnceForStep(
+                        variants[(sA + tick) % kCap], 1u, sys.SimulationTickCount(), evKey, wasDup2);
+                    STRESS_CHECK(t, dupRes.IsOk() && wasDup2);
+                    if (wasDup2) {
+                        ++dedupDuplicates;
+                    }
+
+                    // Respawn sB to hit exact capacity again.
+                    const Result<EffectInstanceHandle> newB = sys.SpawnEmitter(
+                        variants[(sB + tick) % kCap], 1u, nova::vfx::Vec3{static_cast<float>(sB) * 5.0f, 2.0f, 0.0f});
+                    STRESS_CHECK(t, newB.IsOk() && newB.Value().generation > oldB.generation);
+                    handles[sB] = newB.Value();
+
+                    STRESS_CHECK(t, sys.ActiveInstanceCount() == kCap);
+                    STRESS_CHECK(t, sys.SpawnEmitter(variants[0], 1u).Code() == ErrorCode::OutOfCapacity);
+                    STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmActiveBytes);
+                    STRESS_CHECK(t, hwAlloc.ActiveCount() == warmActiveCount);
+                    ++destroyRespawnCycles;
+                }
+
+                // Every 20 ticks: transactional in-place ReplaceEmitter while active under load.
+                if ((tick % 20u) == 0u) {
+                    const uint32_t repIdx = (tick / 20u) % kCap;
+                    const EffectInstanceHandle oldH = handles[repIdx];
+                    const Result<EffectInstanceHandle> repH =
+                        sys.ReplaceEmitter(oldH, variants[(repIdx + tick / 20u) % kCap]);
+                    STRESS_CHECK(t, repH.IsOk() && repH.Value().generation > oldH.generation && !sys.IsAlive(oldH));
+                    handles[repIdx] = repH.Value();
+                    STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmActiveBytes);
+                    STRESS_CHECK(t, hwAlloc.ActiveCount() == warmActiveCount);
+                    STRESS_CHECK(t, hwAlloc.PeakActiveBytes() == warmPeakBytes);
+                    STRESS_CHECK(t, hwAlloc.PeakActiveCount() == warmPeakCount);
+                    ++replaceCycles;
+                }
+
+                // Every 50 ticks: zero-alloc Extract + high-water / capacity plateau check + hash sample.
+                if ((tick % 50u) == 0u) {
+                    const uint64_t ea0 = hwAlloc.AllocCalls();
+                    const uint64_t ef0 = hwAlloc.FreeCalls();
+                    capData.Clear();
+                    RenderExtractionContext ext{1u, 1u, tick, &capData};
+                    STRESS_CHECK(t, sys.Extract(ext).IsOk());
+                    hotExtractAllocs += (hwAlloc.AllocCalls() - ea0) + (hwAlloc.FreeCalls() - ef0);
+                    STRESS_CHECK(t, capData.particleCount > 0u && capData.trailPointCount > 0u);
+
+                    STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmActiveBytes);
+                    STRESS_CHECK(t, hwAlloc.ActiveCount() == warmActiveCount);
+                    STRESS_CHECK(t, hwAlloc.PeakActiveBytes() == warmPeakBytes);
+                    STRESS_CHECK(t, hwAlloc.PeakActiveCount() == warmPeakCount);
+
+                    const ParticleBufferSoA* checkBuf = sys.TryGetParticleBuffer(handles[tick % kCap], 0u);
+                    const RibbonTrailBuffer* checkTrail = sys.TryGetRibbonTrail(handles[tick % kCap], 0u);
+                    STRESS_CHECK(t, checkBuf != nullptr && checkBuf->positions.Capacity() == kPartCap &&
+                                        checkBuf->aliveCount <= kPartCap);
+                    STRESS_CHECK(t, checkTrail != nullptr && checkTrail->points.Capacity() == kRibbonCap &&
+                                        checkTrail->points.Size() <= kRibbonCap);
+
+                    runHash.MixU32(tick);
+                    runHash.MixU64(sys.ComputeStateFingerprint());
+                }
+            }
+
+            if (assertAll) {
+                STRESS_CHECK(t, hotStepAllocs == 0u && hotStepFrees == 0u);
+                STRESS_CHECK(t, hotRestartAllocs == 0u && hotExtractAllocs == 0u);
+                STRESS_CHECK(t, destroyRespawnCycles == totalTicks / 10u);
+                STRESS_CHECK(t, restartCycles == totalTicks / 5u);
+                STRESS_CHECK(t, replaceCycles == totalTicks / 20u);
+                STRESS_CHECK(t, dedupDuplicates == totalTicks / 10u);
+                STRESS_CHECK(t, activeDestroyedCount > (totalTicks / 10u));
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmActiveBytes);
+                STRESS_CHECK(t, hwAlloc.ActiveCount() == warmActiveCount);
+                STRESS_CHECK(t, hwAlloc.PeakActiveBytes() == warmPeakBytes);
+                STRESS_CHECK(t, hwAlloc.PeakActiveCount() == warmPeakCount);
+            }
+
+            // Destroy all active instances -> exact return to system-base allocation footprint.
+            for (uint32_t i = 0u; i < kCap; ++i) {
+                STRESS_CHECK(t, sys.DestroyEffect(handles[i]).IsOk());
+            }
+            STRESS_CHECK(t, sys.ActiveInstanceCount() == 0u);
+            STRESS_CHECK(t, hwAlloc.ActiveBytes() == baseSysBytes);
+            STRESS_CHECK(t, hwAlloc.ActiveCount() == baseSysCount);
+
+            sys.Shutdown();
+            STRESS_CHECK(t, hwAlloc.ActiveBytes() == 0u && hwAlloc.ActiveCount() == 0u);
+            outHash = runHash.value;
+        };
+
+        // 4,000-tick long-run zero-growth soak + independent 300-tick in-process replay determinism parity.
+        uint64_t longRunHash = 0u;
+        runLongChurn(4000u, longRunHash, true);
+
+        uint64_t replayHashA = 0u;
+        uint64_t replayHashB = 0u;
+        runLongChurn(300u, replayHashA, false);
+        runLongChurn(300u, replayHashB, false);
+        STRESS_CHECK(t, replayHashA == replayHashB);
+
+        groupHash.MixU64(longRunHash);
+        groupHash.MixU64(replayHashA);
+    }
+
+    // 1H. Capacity-exact boundary (maxInstances=1), PrepareSpawn commit/discard, and reverse/alternating pool drain.
+    {
+        HighWaterAllocator hwAlloc(heap);
+        const AllocatorContext hwCtx = hwAlloc.Context();
+        EmitterDesc exactDesc = MakeSaturatedEmitterDesc(16u, UINT64_C(0x1E1E2D2D3C3C4B4B));
+        exactDesc.ribbon.maxPoints = 8u;
+        const Result<CompiledEmitter> compiledExact = CompileEmitter(exactDesc);
+        STRESS_CHECK(t, compiledExact.IsOk());
+
+        // maxInstances == 1 exact boundary + PrepareSpawnEmitter commit/discard + in-place ReplaceEmitter at cap=1.
+        {
+            VfxSystem sys1;
+            STRESS_CHECK(t, sys1.Initialize(hwCtx, caps, 1u).IsOk());
+            sys1.SetActiveWorld(1u);
+            const uint64_t base1Bytes = hwAlloc.ActiveBytes();
+            const uint64_t base1Count = hwAlloc.ActiveCount();
+
+            Result<EffectInstanceHandle> h = sys1.SpawnEmitter(compiledExact.Value(), 1u, nova::vfx::Vec3{1.0f, 2.0f, 0.0f});
+            STRESS_CHECK(t, h.IsOk() && sys1.ActiveInstanceCount() == 1u);
+            STRESS_CHECK(t, sys1.SpawnEmitter(compiledExact.Value(), 1u).Code() == ErrorCode::OutOfCapacity);
+            STRESS_CHECK(t, sys1.PrepareSpawnEmitter(compiledExact.Value(), 1u, nova::vfx::Vec3{}).Code() ==
+                                ErrorCode::OutOfCapacity);
+
+            const uint64_t steady1Bytes = hwAlloc.ActiveBytes();
+            const uint64_t steady1Count = hwAlloc.ActiveCount();
+            hwAlloc.ResetPeakToCurrent();
+            const Result<EffectInstanceHandle> firstRep = sys1.ReplaceEmitter(h.Value(), compiledExact.Value());
+            STRESS_CHECK(t, firstRep.IsOk() && firstRep.Value().generation > h.Value().generation);
+            h = firstRep;
+            const uint64_t peak1Bytes = hwAlloc.PeakActiveBytes();
+            const uint64_t peak1Count = hwAlloc.PeakActiveCount();
+
+            for (uint32_t round = 0u; round < 16u; ++round) {
+                const uint64_t sa0 = hwAlloc.AllocCalls();
+                const uint64_t sf0 = hwAlloc.FreeCalls();
+                STRESS_CHECK(t, sys1.StepFixed(3u, 1.0f / 60.0f).IsOk());
+                STRESS_CHECK(t, hwAlloc.AllocCalls() == sa0 && hwAlloc.FreeCalls() == sf0);
+                const ParticleBufferSoA* pb = sys1.TryGetParticleBuffer(h.Value(), 0u);
+                STRESS_CHECK(t, pb != nullptr && pb->aliveCount == 16u);
+
+                // In-place ReplaceEmitter at maxInstances=1 while active.
+                const uint32_t prevGen = h.Value().generation;
+                const Result<EffectInstanceHandle> rep = sys1.ReplaceEmitter(h.Value(), compiledExact.Value());
+                STRESS_CHECK(t, rep.IsOk() && rep.Value().generation > prevGen);
+                h = rep;
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == steady1Bytes && hwAlloc.ActiveCount() == steady1Count);
+
+                // Destroy -> PrepareSpawn + Discard (must not consume generation or leak) -> PrepareSpawn + Commit.
+                STRESS_CHECK(t, sys1.DestroyEffect(h.Value()).IsOk());
+                STRESS_CHECK(t, sys1.ActiveInstanceCount() == 0u);
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == base1Bytes && hwAlloc.ActiveCount() == base1Count);
+
+                const uint32_t genBeforeDiscard = sys1.NextGeneration();
+                const Result<uint32_t> prepDiscard =
+                    sys1.PrepareSpawnEmitter(compiledExact.Value(), 1u, nova::vfx::Vec3{});
+                STRESS_CHECK(t, prepDiscard.IsOk() && sys1.HasPreparedSpawn());
+                sys1.DiscardPreparedSpawn();
+                STRESS_CHECK(t, !sys1.HasPreparedSpawn() && sys1.NextGeneration() == genBeforeDiscard);
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == base1Bytes && hwAlloc.ActiveCount() == base1Count);
+
+                const Result<uint32_t> prepCommit =
+                    sys1.PrepareSpawnEmitter(compiledExact.Value(), 1u, nova::vfx::Vec3{static_cast<float>(round), 0.0f, 0.0f});
+                STRESS_CHECK(t, prepCommit.IsOk() && sys1.HasPreparedSpawn());
+                const EffectInstanceHandle committed = sys1.CommitPreparedSpawn();
+                STRESS_CHECK(t, committed.IsValid() && !sys1.HasPreparedSpawn() &&
+                                    committed.generation == prepCommit.Value() && sys1.ActiveInstanceCount() == 1u);
+                h = Result<EffectInstanceHandle>::Success(committed);
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == steady1Bytes && hwAlloc.ActiveCount() == steady1Count);
+                STRESS_CHECK(t, hwAlloc.PeakActiveBytes() == peak1Bytes && hwAlloc.PeakActiveCount() == peak1Count);
+            }
+            groupHash.MixU64(sys1.ComputeStateFingerprint());
+            sys1.Shutdown();
+            STRESS_CHECK(t, hwAlloc.ActiveBytes() == 0u && hwAlloc.ActiveCount() == 0u);
+        }
+
+        // Reverse-order & alternating drain-and-refill at maxInstances=8 across 4 rounds.
+        {
+            constexpr uint32_t kN = 8u;
+            VfxSystem sys8;
+            STRESS_CHECK(t, sys8.Initialize(hwCtx, caps, kN).IsOk());
+            sys8.SetActiveWorld(1u);
+            const uint64_t base8Bytes = hwAlloc.ActiveBytes();
+            FixedArray<EffectInstanceHandle, kN> hs{};
+            for (uint32_t i = 0u; i < kN; ++i) {
+                const Result<EffectInstanceHandle> r = sys8.SpawnEmitter(compiledExact.Value(), 1u);
+                STRESS_CHECK(t, r.IsOk());
+                hs[i] = r.Value();
+            }
+            const uint64_t steady8Bytes = hwAlloc.ActiveBytes();
+            const uint64_t steady8Count = hwAlloc.ActiveCount();
+            hwAlloc.ResetPeakToCurrent();
+
+            for (uint32_t round = 0u; round < 4u; ++round) {
+                STRESS_CHECK(t, sys8.StepFixed(5u, 1.0f / 60.0f).IsOk());
+                // Destroy all in reverse order while active.
+                for (uint32_t i = kN; i > 0u; --i) {
+                    const EffectInstanceHandle oldH = hs[i - 1u];
+                    STRESS_CHECK(t, sys8.DestroyEffect(oldH).IsOk());
+                    STRESS_CHECK(t, sys8.ActiveInstanceCount() == i - 1u);
+                }
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == base8Bytes);
+                // Refill all and verify exact capacity + strictly greater generations.
+                for (uint32_t i = 0u; i < kN; ++i) {
+                    const uint32_t prevGen = hs[i].generation;
+                    const Result<EffectInstanceHandle> r = sys8.SpawnEmitter(compiledExact.Value(), 1u);
+                    STRESS_CHECK(t, r.IsOk() && r.Value().generation > prevGen);
+                    hs[i] = r.Value();
+                }
+                STRESS_CHECK(t, sys8.ActiveInstanceCount() == kN);
+                STRESS_CHECK(t, sys8.SpawnEmitter(compiledExact.Value(), 1u).Code() == ErrorCode::OutOfCapacity);
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == steady8Bytes && hwAlloc.ActiveCount() == steady8Count);
+                STRESS_CHECK(t, hwAlloc.PeakActiveBytes() == steady8Bytes && hwAlloc.PeakActiveCount() == steady8Count);
+            }
+            groupHash.MixU64(sys8.ComputeStateFingerprint());
+            sys8.Shutdown();
+            STRESS_CHECK(t, hwAlloc.ActiveBytes() == 0u && hwAlloc.ActiveCount() == 0u);
+        }
+    }
+
     STRESS_CHECK(t, heap.ActiveBytes() == startActiveBytes && heap.ActiveCount() == startActiveCount);
     groupHash.MixU32(oomRejectionsVerified);
     printf("STRESS_G1 inst_cap=16 part_cap=64 dropped=%" PRIu64 " killed=%" PRIu64 " ribbon_evicted=%" PRIu64
@@ -517,6 +1010,206 @@ void TestGroup2_BurstAndSubEmitterCrossTargetDeterminism(TestState& t, HeapAlloc
     STRESS_CHECK(t, formalFpA == formalFpB);
     STRESS_CHECK(t, formalCntA.childrenSpawned == formalCntB.childrenSpawned && formalCntA.childrenSpawned > 20u);
     STRESS_CHECK(t, formalCntA.droppedDepthCap > 0u && formalCntA.droppedStepQuota > 0u && formalCntA.childrenRetired > 0u);
+
+    // 2C. Destroy-while-active under formal death-event cascade load:
+    //     (1) Deferred death-event purge when parent emitter is destroyed before FlushPendingDeathEvents.
+    //     (2) Sustained 600-tick cascade churn with mid-burst mother destruction, zero-growth high-water bound,
+    //         and bit-exact deterministic replay parity.
+    {
+        EmitterDesc mDesc = motherDesc;
+        mDesc.deathSubEmitterKey = 7011u;
+        mDesc.spawnRate = 120.0f;
+        EmitterDesc d1Desc = depth1Desc;
+        d1Desc.deathSubEmitterKey = 7012u;
+        EmitterDesc d2Desc = depth2Desc;
+        d2Desc.deathSubEmitterKey = 7012u;
+
+        const Result<CompiledEmitter> cM = CompileEmitter(mDesc);
+        const Result<CompiledEmitter> cD1 = CompileEmitter(d1Desc);
+        const Result<CompiledEmitter> cD2 = CompileEmitter(d2Desc);
+        STRESS_CHECK(t, cM.IsOk() && cD1.IsOk() && cD2.IsOk());
+
+        // (1) Deferred death-event purge on DestroyEffect while pending events are queued.
+        {
+            VfxSystem deferSys;
+            STRESS_CHECK(t, deferSys.Initialize(alloc, caps, 16u).IsOk());
+            deferSys.SetActiveWorld(1u);
+            STRESS_CHECK(t, deferSys.SetCascadeConfig(CascadeConfig{16u, 2u}).IsOk());
+            STRESS_CHECK(t, deferSys.RegisterDeathSubEmitter(7011u, cD1.Value()).IsOk());
+            STRESS_CHECK(t, deferSys.RegisterDeathSubEmitter(7012u, cD2.Value()).IsOk());
+            deferSys.SetDeferCascadeConsumption(true);
+
+            const Result<EffectInstanceHandle> mA =
+                deferSys.SpawnEmitter(cM.Value(), 1u, nova::vfx::Vec3{10.0f, 20.0f, 0.0f});
+            const Result<EffectInstanceHandle> mB =
+                deferSys.SpawnEmitter(cM.Value(), 1u, nova::vfx::Vec3{90.0f, 20.0f, 0.0f});
+            STRESS_CHECK(t, mA.IsOk() && mB.IsOk());
+
+            bool sawBothPending = false;
+            for (uint32_t s = 0u; s < 30u; ++s) {
+                STRESS_CHECK(t, deferSys.StepFixed(1u, kDt).IsOk());
+                uint32_t cntA = 0u;
+                uint32_t cntB = 0u;
+                const Span<const DeathEventRecord> evs = deferSys.PendingDeathEvents();
+                for (size_t i = 0u; i < evs.Size(); ++i) {
+                    if (evs[i].slotIndex == mA.Value().index && evs[i].instanceGeneration == mA.Value().generation) {
+                        ++cntA;
+                    } else if (evs[i].slotIndex == mB.Value().index &&
+                               evs[i].instanceGeneration == mB.Value().generation) {
+                        ++cntB;
+                    }
+                }
+                if (cntA > 0u && cntB > 0u) {
+                    sawBothPending = true;
+                    break;
+                }
+            }
+            STRESS_CHECK(t, sawBothPending);
+
+            // Destroy mA while its death events sit in the pending queue -> all mA events purged, mB intact!
+            STRESS_CHECK(t, deferSys.DestroyEffect(mA.Value()).IsOk());
+            const Span<const DeathEventRecord> afterPurge = deferSys.PendingDeathEvents();
+            uint32_t remainingA = 0u;
+            uint32_t remainingB = 0u;
+            for (size_t i = 0u; i < afterPurge.Size(); ++i) {
+                if (afterPurge[i].slotIndex == mA.Value().index &&
+                    afterPurge[i].instanceGeneration == mA.Value().generation) {
+                    ++remainingA;
+                } else if (afterPurge[i].slotIndex == mB.Value().index &&
+                           afterPurge[i].instanceGeneration == mB.Value().generation) {
+                    ++remainingB;
+                }
+            }
+            STRESS_CHECK(t, remainingA == 0u && remainingB > 0u);
+            STRESS_CHECK(t, deferSys.GetCascadeCounters().droppedStaleOrWorldSwitch > 0u);
+
+            // Flush remaining events: children spawn cleanly for surviving mB.
+            STRESS_CHECK(t, deferSys.FlushPendingDeathEvents().IsOk());
+            STRESS_CHECK(t, deferSys.PendingDeathEvents().IsEmpty());
+            STRESS_CHECK(t, deferSys.GetCascadeCounters().childrenSpawned > 0u);
+            STRESS_CHECK(t, deferSys.ActiveInstanceCount() >= 2u);
+        }
+
+        // (2) Sustained 600-tick cascade churn with destroy-while-active & zero-growth high-water check.
+        auto runCascadeChurn = [&](uint64_t& outHash) noexcept -> bool {
+            HighWaterAllocator hwAlloc(heap);
+            VfxSystem sys;
+            constexpr uint32_t kPoolCap = 16u;
+            if (sys.Initialize(hwAlloc.Context(), caps, kPoolCap).IsErr()) {
+                return false;
+            }
+            sys.SetActiveWorld(1u);
+            if (sys.SetCascadeConfig(CascadeConfig{6u, 2u}).IsErr()) {
+                return false;
+            }
+            if (sys.RegisterDeathSubEmitter(7011u, cD1.Value()).IsErr()) {
+                return false;
+            }
+            if (sys.RegisterDeathSubEmitter(7012u, cD2.Value()).IsErr()) {
+                return false;
+            }
+            const uint64_t baseBytes = hwAlloc.ActiveBytes();
+            const uint64_t baseCount = hwAlloc.ActiveCount();
+
+            FixedArray<EffectInstanceHandle, 2u> mothers{};
+            for (uint32_t m = 0u; m < 2u; ++m) {
+                const Result<EffectInstanceHandle> mh =
+                    sys.SpawnEmitter(cM.Value(), 1u, nova::vfx::Vec3{50.0f + static_cast<float>(m) * 80.0f, 100.0f, 0.0f});
+                if (mh.IsErr()) {
+                    return false;
+                }
+                mothers[m] = mh.Value();
+            }
+
+            // Compute hard upper bound: at most 2 mothers + (kPoolCap - 2) depth-1/depth-2 children simultaneously.
+            uint64_t warmPeakBytes = 0u;
+            uint64_t warmPeakCount = 0u;
+            Hasher64 ch;
+
+            for (uint32_t step = 1u; step <= 600u; ++step) {
+                for (uint32_t m = 0u; m < 2u; ++m) {
+                    const float mx = 50.0f + static_cast<float>(m) * 80.0f + static_cast<float>(step % 64u) * 1.5f;
+                    if (sys.SetEffectTransform(mothers[m], nova::vfx::Vec3{mx, 100.0f, 0.0f}).IsErr()) {
+                        return false;
+                    }
+                }
+                if (sys.StepFixed(1u, kDt).IsErr()) {
+                    return false;
+                }
+                if (sys.ActiveInstanceCount() > kPoolCap) {
+                    return false;
+                }
+
+                // Every 30 ticks: destroy one active mother mid-cascade and immediately respawn it.
+                if ((step % 30u) == 0u) {
+                    const uint32_t victim = (step / 30u) % 2u;
+                    const EffectInstanceHandle oldM = mothers[victim];
+                    if (sys.DestroyEffect(oldM).IsErr()) {
+                        return false;
+                    }
+                    const Result<EffectInstanceHandle> fresh = sys.SpawnEmitter(
+                        cM.Value(), 1u, nova::vfx::Vec3{50.0f + static_cast<float>(victim) * 80.0f, 100.0f, 0.0f});
+                    if (fresh.IsErr() || fresh.Value().generation <= oldM.generation) {
+                        return false;
+                    }
+                    mothers[victim] = fresh.Value();
+                }
+
+                if (step == 120u) {
+                    // After 120 ticks of saturated cascade churn, pool high-water mark must plateau.
+                    warmPeakBytes = hwAlloc.PeakActiveBytes();
+                    warmPeakCount = hwAlloc.PeakActiveCount();
+                } else if (step > 120u && (step % 60u) == 0u) {
+                    if (hwAlloc.ActiveBytes() > warmPeakBytes || hwAlloc.ActiveCount() > warmPeakCount) {
+                        return false;
+                    }
+                    ch.MixU32(step);
+                    ch.MixU64(sys.ComputeStateFingerprint());
+                }
+            }
+
+            const CascadeCounters& cnt = sys.GetCascadeCounters();
+            if (cnt.childrenSpawned < 100u || cnt.childrenRetired < 80u || cnt.droppedDepthCap == 0u ||
+                cnt.droppedInstancePoolCap == 0u) {
+                return false;
+            }
+            // High-water mark must stay flat from tick 120 to tick 600 (zero unbounded growth).
+            if (hwAlloc.PeakActiveBytes() > warmPeakBytes || hwAlloc.PeakActiveCount() > warmPeakCount) {
+                return false;
+            }
+
+            // Destroy mothers, drain all remaining auto-retiring children, verify exact return to base footprint.
+            for (uint32_t m = 0u; m < 2u; ++m) {
+                if (sys.DestroyEffect(mothers[m]).IsErr()) {
+                    return false;
+                }
+            }
+            if (sys.StepFixed(40u, kDt).IsErr()) {
+                return false;
+            }
+            if (sys.ActiveInstanceCount() != 0u || hwAlloc.ActiveBytes() != baseBytes ||
+                hwAlloc.ActiveCount() != baseCount) {
+                return false;
+            }
+            sys.Shutdown();
+            if (hwAlloc.ActiveBytes() != 0u || hwAlloc.ActiveCount() != 0u) {
+                return false;
+            }
+            outHash = ch.value;
+            return true;
+        };
+
+        uint64_t churnHashA = 0u;
+        uint64_t churnHashB = 0u;
+        STRESS_CHECK(t, runCascadeChurn(churnHashA));
+        STRESS_CHECK(t, runCascadeChurn(churnHashB));
+        STRESS_CHECK(t, churnHashA == churnHashB);
+
+        Hasher64 combine2d;
+        combine2d.MixU64(hash2dA);
+        combine2d.MixU64(churnHashA);
+        hash2dA = combine2d.value;
+    }
 
     STRESS_CHECK(t, heap.ActiveBytes() == startActiveBytes && heap.ActiveCount() == startActiveCount);
     printf("STRESS_G2 d1=%u d2=%u drop_depth=%u drop_step=%u drop_pool=%u retired=%u "
@@ -935,6 +1628,131 @@ void TestGroup3_PauseResumeClockIsolationAndOriginRebase(TestState& t, HeapAlloc
         groupHash.MixU64(sysTp.ComputeStateFingerprint());
     }
 
+    // 3D. Two-phase PrepareFixedStep/CommitPreparedStep 400-cycle zero-alloc soak + destroy-while-prepared guard
+    //     + mid-run active destroy/respawn turnover with flat high-water mark.
+    {
+        HighWaterAllocator hwAlloc(heap);
+        constexpr uint32_t kTpCap = 4u;
+        EmitterDesc tpDesc = MakeSaturatedEmitterDesc(48u, UINT64_C(0x3D3D0001));
+        tpDesc.spawnRate = 90.0f;
+        tpDesc.burstCount = 1u;
+        tpDesc.bursts[0] = BurstEntry{0.0f, 6u, 2u, 0.25f};
+        tpDesc.lifetimeMin = 0.25f;
+        tpDesc.lifetimeMax = 0.50f;
+        tpDesc.ribbon.enabled = true;
+        tpDesc.ribbon.maxPoints = 16u;
+        tpDesc.ribbon.pointLifetime = 0.6f;
+        const Result<CompiledEmitter> compTp = CompileEmitter(tpDesc);
+        STRESS_CHECK(t, compTp.IsOk());
+
+        VfxSystem sysTp;
+        VfxSystem sysRef;
+        STRESS_CHECK(t, sysTp.Initialize(hwAlloc.Context(), caps, kTpCap).IsOk());
+        STRESS_CHECK(t, sysRef.Initialize(alloc, caps, kTpCap).IsOk());
+        sysTp.SetActiveWorld(1u);
+        sysRef.SetActiveWorld(1u);
+
+        FixedArray<EffectInstanceHandle, kTpCap> hTp{};
+        FixedArray<EffectInstanceHandle, kTpCap> hRef{};
+        for (uint32_t i = 0u; i < kTpCap; ++i) {
+            const nova::vfx::Vec3 pos(static_cast<float>(i) * 10.0f, 0.0f, 0.0f);
+            const Result<EffectInstanceHandle> a = sysTp.SpawnEmitter(compTp.Value(), 1u, pos);
+            const Result<EffectInstanceHandle> b = sysRef.SpawnEmitter(compTp.Value(), 1u, pos);
+            STRESS_CHECK(t, a.IsOk() && b.IsOk());
+            hTp[i] = a.Value();
+            hRef[i] = b.Value();
+        }
+
+        // Warm-up two-phase staging buffers (ticks 1..4) including staged transform/override/burst queues.
+        for (uint64_t tick = 1u; tick <= 4u; ++tick) {
+            for (uint32_t i = 0u; i < kTpCap; ++i) {
+                const nova::vfx::Vec3 pos(static_cast<float>(i) * 10.0f + static_cast<float>(tick), 0.0f, 0.0f);
+                VfxInstanceOverrides ov{};
+                ov.emissionRateScale = 1.0f;
+                ov.uniformScale = 1.0f;
+                STRESS_CHECK(t, sysTp.StageEffectTransform(hTp[i], pos).IsOk());
+                STRESS_CHECK(t, sysTp.StageEffectOverrides(hTp[i], ov).IsOk());
+                STRESS_CHECK(t, sysTp.StageEffectBurst(hTp[i], 2u).IsOk());
+                STRESS_CHECK(t, sysRef.SetEffectTransform(hRef[i], pos).IsOk());
+                STRESS_CHECK(t, sysRef.SetEffectOverrides(hRef[i], ov).IsOk());
+                STRESS_CHECK(t, sysRef.TriggerEffectBurst(hRef[i], 2u).IsOk());
+            }
+            STRESS_CHECK(t, sysTp.PrepareFixedStep(tick, kDt).IsOk() && sysTp.CommitPreparedStep());
+            STRESS_CHECK(t, sysRef.StepFixed(1u, kDt).IsOk());
+        }
+        STRESS_CHECK(t, sysTp.ComputeStateFingerprint() == sysRef.ComputeStateFingerprint());
+
+        const uint64_t warmBytes = hwAlloc.ActiveBytes();
+        const uint64_t warmCount = hwAlloc.ActiveCount();
+        hwAlloc.ResetPeakToCurrent();
+
+        // Guard check: while a prepared step is active, Destroy/Stop/Spawn/Replace must reject with InvalidState
+        // without mutating live snapshot or leaking bytes.
+        const uint64_t liveFpBeforePrep = sysTp.ComputeStateFingerprint();
+        STRESS_CHECK(t, sysTp.PrepareFixedStep(5u, kDt).IsOk() && sysTp.HasPreparedStep());
+        STRESS_CHECK(t, sysTp.DestroyEffect(hTp[0]).Code() == ErrorCode::InvalidState);
+        STRESS_CHECK(t, sysTp.StopEffect(hTp[0], true).Code() == ErrorCode::InvalidState);
+        STRESS_CHECK(t, sysTp.SpawnEmitter(compTp.Value(), 1u).Code() == ErrorCode::InvalidState);
+        STRESS_CHECK(t, sysTp.ReplaceEmitter(hTp[0], compTp.Value()).Code() == ErrorCode::InvalidState);
+        STRESS_CHECK(t, sysTp.ComputeStateFingerprint() == liveFpBeforePrep);
+        sysTp.DiscardPreparedStep();
+        STRESS_CHECK(t, !sysTp.HasPreparedStep() && sysTp.ComputeStateFingerprint() == liveFpBeforePrep);
+        STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmBytes && hwAlloc.ActiveCount() == warmCount);
+
+        // 400 consecutive two-phase cycles (with periodic rollback discards) -> 0 hot allocs, 0 frees, bit-exact parity.
+        const uint64_t a0 = hwAlloc.AllocCalls();
+        const uint64_t f0 = hwAlloc.FreeCalls();
+        for (uint64_t tick = 5u; tick <= 404u; ++tick) {
+            const uint32_t idx = static_cast<uint32_t>(tick % kTpCap);
+            const nova::vfx::Vec3 pos(static_cast<float>(idx) * 10.0f + static_cast<float>(tick % 64u), 0.0f, 0.0f);
+            if ((tick % 10u) == 0u) {
+                STRESS_CHECK(t, sysTp.StageEffectTransform(hTp[idx], pos).IsOk());
+                STRESS_CHECK(t, sysTp.PrepareFixedStep(tick, kDt).IsOk());
+                sysTp.DiscardPreparedStep();
+            }
+            STRESS_CHECK(t, sysTp.StageEffectTransform(hTp[idx], pos).IsOk());
+            STRESS_CHECK(t, sysRef.SetEffectTransform(hRef[idx], pos).IsOk());
+            if ((tick % 25u) == 0u) {
+                STRESS_CHECK(t, sysTp.StageEffectBurst(hTp[idx], 4u).IsOk());
+                STRESS_CHECK(t, sysRef.TriggerEffectBurst(hRef[idx], 4u).IsOk());
+            }
+            STRESS_CHECK(t, sysTp.PrepareFixedStep(tick, kDt).IsOk() && sysTp.CommitPreparedStep());
+            STRESS_CHECK(t, sysRef.StepFixed(1u, kDt).IsOk());
+        }
+        STRESS_CHECK(t, hwAlloc.AllocCalls() == a0 && hwAlloc.FreeCalls() == f0);
+        STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmBytes && hwAlloc.ActiveCount() == warmCount);
+        STRESS_CHECK(t, hwAlloc.PeakActiveBytes() == warmBytes && hwAlloc.PeakActiveCount() == warmCount);
+        STRESS_CHECK(t, sysTp.ComputeStateFingerprint() == sysRef.ComputeStateFingerprint());
+
+        // Destroy 2 active emitters post-commit, respawn, re-warm 2 ticks, and run 80 zero-alloc two-phase cycles.
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            STRESS_CHECK(t, sysTp.DestroyEffect(hTp[i]).IsOk());
+            STRESS_CHECK(t, sysRef.DestroyEffect(hRef[i]).IsOk());
+            const Result<EffectInstanceHandle> na = sysTp.SpawnEmitter(compTp.Value(), 1u);
+            const Result<EffectInstanceHandle> nb = sysRef.SpawnEmitter(compTp.Value(), 1u);
+            STRESS_CHECK(t, na.IsOk() && nb.IsOk());
+            hTp[i] = na.Value();
+            hRef[i] = nb.Value();
+        }
+        for (uint64_t tick = 405u; tick <= 406u; ++tick) {
+            STRESS_CHECK(t, sysTp.PrepareFixedStep(tick, kDt).IsOk() && sysTp.CommitPreparedStep());
+            STRESS_CHECK(t, sysRef.StepFixed(1u, kDt).IsOk());
+        }
+        const uint64_t a1 = hwAlloc.AllocCalls();
+        const uint64_t f1 = hwAlloc.FreeCalls();
+        for (uint64_t tick = 407u; tick <= 486u; ++tick) {
+            STRESS_CHECK(t, sysTp.PrepareFixedStep(tick, kDt).IsOk() && sysTp.CommitPreparedStep());
+            STRESS_CHECK(t, sysRef.StepFixed(1u, kDt).IsOk());
+        }
+        STRESS_CHECK(t, hwAlloc.AllocCalls() == a1 && hwAlloc.FreeCalls() == f1);
+        STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmBytes && hwAlloc.ActiveCount() == warmCount);
+        STRESS_CHECK(t, sysTp.ComputeStateFingerprint() == sysRef.ComputeStateFingerprint());
+
+        groupHash.MixU64(sysTp.ComputeStateFingerprint());
+        sysTp.Shutdown();
+        STRESS_CHECK(t, hwAlloc.ActiveBytes() == 0u && hwAlloc.ActiveCount() == 0u);
+    }
+
     groupHash.MixU64(pausedWorldFp);
     groupHash.MixU64(resumedWorldFp);
     groupHash.MixU64(uiActiveFp);
@@ -1048,6 +1866,84 @@ void TestGroup4_Benchmark100KParticlesP95(TestState& t, HeapAllocator& heap) noe
         STRESS_CHECK(t, killed > 50000u);
         STRESS_CHECK(t, spawned - killed == alive);
         finalFp = sys.ComputeStateFingerprint();
+    }
+
+    STRESS_CHECK(t, heap.ActiveBytes() == startActiveBytes && heap.ActiveCount() == startActiveCount);
+
+    // 4B. High-particle-count multi-emitter destroy-while-active & zero-growth soak (4 x 4,096 = 16,384 particles).
+    {
+        HighWaterAllocator hwAlloc(heap);
+        constexpr uint32_t kSlots = 4u;
+        constexpr uint32_t kPerSlot = 4096u;
+        EmitterDesc heavyDesc = benchDesc;
+        heavyDesc.emitterId = 4100u;
+        heavyDesc.simulation.maxParticles = kPerSlot;
+        heavyDesc.spawnRate = 12000.0f;
+        heavyDesc.bursts[0] = BurstEntry{0.0f, kPerSlot, 1u, 0.0f};
+        const Result<CompiledEmitter> compiledHeavy = CompileEmitter(heavyDesc);
+        STRESS_CHECK(t, compiledHeavy.IsOk());
+
+        VfxSystem heavySys;
+        STRESS_CHECK(t, heavySys.Initialize(hwAlloc.Context(), caps, kSlots).IsOk());
+        heavySys.SetActiveWorld(1u);
+        const uint64_t baseBytes = hwAlloc.ActiveBytes();
+
+        FixedArray<EffectInstanceHandle, kSlots> hs{};
+        for (uint32_t i = 0u; i < kSlots; ++i) {
+            const Result<EffectInstanceHandle> h =
+                heavySys.SpawnEmitter(compiledHeavy.Value(), 1u, nova::vfx::Vec3{static_cast<float>(i) * 50.0f, 0.0f, 0.0f});
+            STRESS_CHECK(t, h.IsOk());
+            hs[i] = h.Value();
+        }
+        STRESS_CHECK(t, heavySys.StepFixed(20u, kDt).IsOk());
+        for (uint32_t i = 0u; i < kSlots; ++i) {
+            const ParticleBufferSoA* pb = heavySys.TryGetParticleBuffer(hs[i], 0u);
+            STRESS_CHECK(t, pb != nullptr && pb->aliveCount == kPerSlot);
+        }
+
+        const uint64_t warmBytes = hwAlloc.ActiveBytes();
+        const uint64_t warmCount = hwAlloc.ActiveCount();
+        const size_t warmColBytes = heavySys.LastStepCost().activeColumnBytes;
+        hwAlloc.ResetPeakToCurrent();
+
+        uint64_t stepHotAllocs = 0u;
+        for (uint32_t tick = 1u; tick <= 120u; ++tick) {
+            const uint64_t a0 = hwAlloc.AllocCalls();
+            const uint64_t f0 = hwAlloc.FreeCalls();
+            STRESS_CHECK(t, heavySys.StepFixed(1u, kDt).IsOk());
+            stepHotAllocs += (hwAlloc.AllocCalls() - a0) + (hwAlloc.FreeCalls() - f0);
+
+            if ((tick % 20u) == 0u) {
+                const uint32_t victim = (tick / 20u) % kSlots;
+                const uint32_t neighbor = (victim + 1u) % kSlots;
+                const EffectInstanceHandle oldH = hs[victim];
+                const ParticleBufferSoA* nbBefore = heavySys.TryGetParticleBuffer(hs[neighbor], 0u);
+                const uint32_t nbAlive = (nbBefore != nullptr) ? nbBefore->aliveCount : 0u;
+
+                STRESS_CHECK(t, heavySys.DestroyEffect(oldH).IsOk());
+                STRESS_CHECK(t, heavySys.ActiveInstanceCount() == kSlots - 1u);
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() < warmBytes);
+
+                const ParticleBufferSoA* nbAfter = heavySys.TryGetParticleBuffer(hs[neighbor], 0u);
+                STRESS_CHECK(t, nbAfter != nullptr && nbAfter->aliveCount == nbAlive);
+
+                const Result<EffectInstanceHandle> respawned = heavySys.SpawnEmitter(
+                    compiledHeavy.Value(), 1u, nova::vfx::Vec3{static_cast<float>(victim) * 50.0f, 0.0f, 0.0f});
+                STRESS_CHECK(t, respawned.IsOk() && respawned.Value().generation > oldH.generation);
+                hs[victim] = respawned.Value();
+                STRESS_CHECK(t, heavySys.ActiveInstanceCount() == kSlots);
+                STRESS_CHECK(t, hwAlloc.ActiveBytes() == warmBytes && hwAlloc.ActiveCount() == warmCount);
+                STRESS_CHECK(t, hwAlloc.PeakActiveBytes() == warmBytes && hwAlloc.PeakActiveCount() == warmCount);
+                STRESS_CHECK(t, heavySys.LastStepCost().activeColumnBytes == warmColBytes);
+            }
+        }
+        STRESS_CHECK(t, stepHotAllocs == 0u);
+        for (uint32_t i = 0u; i < kSlots; ++i) {
+            STRESS_CHECK(t, heavySys.DestroyEffect(hs[i]).IsOk());
+        }
+        STRESS_CHECK(t, hwAlloc.ActiveBytes() == baseBytes);
+        heavySys.Shutdown();
+        STRESS_CHECK(t, hwAlloc.ActiveBytes() == 0u && hwAlloc.ActiveCount() == 0u);
     }
 
     STRESS_CHECK(t, heap.ActiveBytes() == startActiveBytes && heap.ActiveCount() == startActiveCount);

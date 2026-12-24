@@ -480,6 +480,21 @@ void RunVariantLayoutAndZeroLeakTests() noexcept {
         CompatVariant malformedV;
         malformedV.SetEntityHandle(UnifiedEntityHandle::FromRaw(UINT64_C(0x0000000000000009)));
         Check(!malformedV.Validate(), "variant detects malformed handle");
+
+        // Malformed EntityRef and invalid CallableRef (methodId==0) fail Validate().
+        CompatVariant malformedRefV;
+        malformedRefV.SetEntityRef(UnifiedEntityRef{world, UnifiedEntityHandle::Null()});
+        Check(!malformedRefV.Validate(), "variant detects partial entity ref");
+        CompatVariant badCallableV;
+        badCallableV.SetCallable(UnifiedCallableRef{UnifiedEntityRef{world, slot0}, 0u, 1u});
+        Check(!badCallableV.Validate(), "variant detects zero methodId callable");
+
+        // Self-move assignment safety on COW String variant.
+        CompatVariant* selfMoveAlias = &v;
+        v = std::move(*selfMoveAlias);
+        Check(v.Type() == CompatVariantType::String && v.StringUseCount() == 1u &&
+                  v.AsStringView() == StringView("nova-entity-handle-cow-payload"),
+              "self move assignment safe");
     }
 
     Check(heap.ActiveCount() == 0u, "zero live allocations");
@@ -492,6 +507,146 @@ void RunVariantLayoutAndZeroLeakTests() noexcept {
     printf("CASE variant_24b_zero_leak OK allocs=%llu\n", static_cast<unsigned long long>(heap.TotalAllocationCount()));
 }
 
+struct CompatUuid128 {
+    uint64_t high = 0u;
+    uint64_t low = 0u;
+    [[nodiscard]] constexpr bool Valid() const noexcept { return high != 0u || low != 0u; }
+    [[nodiscard]] constexpr bool operator==(const CompatUuid128&) const noexcept = default;
+};
+
+[[nodiscard]] inline uint64_t HashKey(const CompatUuid128& id) noexcept {
+    return Mix64(id.high ^ Mix64(id.low + UINT64_C(0x9E3779B97F4A7C15)));
+}
+
+static_assert(sizeof(CompatUuid128) == 16u && alignof(CompatUuid128) == 8u);
+
+void RunGenerationWrapCrossWorldAndUuidTests() noexcept {
+    // 1. 24-bit generation wraparound guards on Pack() and legacy bridges.
+    Check(UnifiedEntityHandle::Pack(0u, 0u, 1u).IsNull(), "pack gen=0 returns null");
+    Check(UnifiedEntityHandle::Pack(0u, UnifiedEntityHandle::kMaxGeneration + 1u, 1u).IsNull(),
+          "pack gen=kMaxGeneration+1 returns null (no wrap to 0)");
+    Check(UnifiedEntityHandle::Pack(0u, 0x01000001u, 1u).IsNull(),
+          "pack gen=0x01000001 returns null (no wrap to 1)");
+    Check(UnifiedEntityHandle::Pack(0u, 0xFFFFFFFFu, 1u).IsNull(), "pack gen=UINT32_MAX returns null");
+    Check(UnifiedEntityHandle::Pack(0u, 1u, 0u).IsNull(), "pack tag=0 returns null");
+
+    const UnifiedEntityHandle maxGenSlot0 =
+            UnifiedEntityHandle::Pack(0u, UnifiedEntityHandle::kMaxGeneration, 7u);
+    const UnifiedEntityHandle prevGenSlot0 =
+            UnifiedEntityHandle::Pack(0u, UnifiedEntityHandle::kMaxGeneration - 1u, 7u);
+    Check(maxGenSlot0.IsValid() && prevGenSlot0.IsValid() && maxGenSlot0 != prevGenSlot0,
+          "maxGen vs maxGen-1 distinct");
+
+    UnifiedEntityHandle outH{};
+    Check(FromLegacyReflection(LegacyReflectionHandle{1u, 0x01000001u}, outH) == CompatStatus::GenerationOverflow &&
+              outH.IsNull(),
+          "legacy refl rejects gen=0x01000001 alias");
+    Check(FromLegacyReflection(LegacyReflectionHandle{1u, UnifiedEntityHandle::kMaxGeneration}, outH, 9u) ==
+                  CompatStatus::Ok &&
+              outH.Generation() == UnifiedEntityHandle::kMaxGeneration && outH.TypeTag() == 9u,
+          "legacy refl accepts exact kMaxGeneration");
+
+    // 2. Cross-world WorldKey boundary and null/malformed EntityRef round-trips across all 3 bridges.
+    Check(PackWorld(0u, 1u) == 0u, "PackWorld slot=0 invalid");
+    Check(PackWorld(1u, 0u) == 0u, "PackWorld gen=0 invalid");
+    Check(PackWorld(1u, kMaxWorldGeneration + 1u) == 0u, "PackWorld gen overflow invalid");
+    const WorldKey wMax = PackWorld(0xFFFFu, kMaxWorldGeneration);
+    Check(wMax == UINT64_MAX, "PackWorld max values fill 64 bits");
+
+    const WorldKey worlds[] = {PackWorld(1u, 1u), PackWorld(1u, 2u), PackWorld(2u, 1u), wMax};
+    const UnifiedEntityHandle sharedLocal = UnifiedEntityHandle::Pack(7u, 5u, 3u);
+    for (size_t i = 0; i < sizeof(worlds) / sizeof(worlds[0]); ++i) {
+        const UnifiedEntityRef ref{worlds[i], sharedLocal};
+        PackedRefView pv{};
+        LegacySceneRef sv{};
+        LegacyReflectionRef rv{};
+        uint8_t tagOut = 0u;
+        UnifiedEntityRef back{};
+        Check(ToPackedRefView(ref, pv) == CompatStatus::Ok && FromPackedRefView(pv, back) == CompatStatus::Ok &&
+                  back == ref,
+              "cross-world packed ref round-trip");
+        Check(ToLegacySceneRef(ref, sv) == CompatStatus::Ok && FromLegacySceneRef(sv, back) == CompatStatus::Ok &&
+                  back == ref,
+              "cross-world scene ref round-trip");
+        Check(ToLegacyReflectionRef(ref, rv, &tagOut) == CompatStatus::Ok && tagOut == 3u &&
+                  FromLegacyReflectionRef(rv, back, tagOut) == CompatStatus::Ok && back == ref,
+              "cross-world legacy refl ref round-trip");
+        for (size_t j = i + 1; j < sizeof(worlds) / sizeof(worlds[0]); ++j) {
+            const UnifiedEntityRef other{worlds[j], sharedLocal};
+            Check(ref != other, "same local handle in distinct worlds must not compare equal");
+        }
+    }
+
+    // Null EntityRef round-trip across all bridges.
+    {
+        const UnifiedEntityRef nullRef{};
+        PackedRefView pv{};
+        LegacySceneRef sv{};
+        LegacyReflectionRef rv{};
+        uint8_t tagOut = 0xFFu;
+        UnifiedEntityRef back{worlds[0], sharedLocal};
+        Check(ToPackedRefView(nullRef, pv) == CompatStatus::Ok && FromPackedRefView(pv, back) == CompatStatus::Ok &&
+                  back.IsNull(),
+              "packed null ref round-trip");
+        Check(ToLegacySceneRef(nullRef, sv) == CompatStatus::Ok && FromLegacySceneRef(sv, back) == CompatStatus::Ok &&
+                  back.IsNull(),
+              "scene null ref round-trip");
+        Check(ToLegacyReflectionRef(nullRef, rv, &tagOut) == CompatStatus::Ok && tagOut == 0u &&
+                  FromLegacyReflectionRef(rv, back) == CompatStatus::Ok && back.IsNull(),
+              "legacy refl null ref round-trip");
+
+        // Partial/malformed rejection on reverse bridges.
+        Check(FromLegacySceneRef(LegacySceneRef{worlds[0], LegacySceneHandle{0u}}, back) ==
+                  CompatStatus::PartialEntityRef,
+              "scene back rejects world-only ref");
+        Check(FromLegacySceneRef(LegacySceneRef{0u, LegacySceneHandle{sharedLocal.raw}}, back) ==
+                  CompatStatus::PartialEntityRef,
+              "scene back rejects local-only ref");
+        Check(FromPackedRefView(PackedRefView{worlds[0], PackedHandleView{0u, 0u}}, back) ==
+                  CompatStatus::PartialEntityRef,
+              "packed back rejects world-only ref");
+        Check(FromLegacyReflectionRef(LegacyReflectionRef{worlds[0], LegacyReflectionHandle{0u, 0u}}, back) ==
+                  CompatStatus::PartialEntityRef,
+              "legacy refl back rejects world-only ref");
+        Check(FromLegacyReflectionRef(LegacyReflectionRef{0u, LegacyReflectionHandle{7u, 5u}}, back) ==
+                  CompatStatus::PartialEntityRef,
+              "legacy refl back rejects local-only ref");
+    }
+
+    // 3. 128-bit UUID wire & FlatHashMap round-trip to UnifiedEntityRef with zero allocator leaks.
+    {
+        HeapAllocator heap;
+        {
+            FlatHashMap<CompatUuid128, UnifiedEntityRef> map(heap.Context());
+            Check(map.Reserve(64u), "compat uuid map reserve");
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                const CompatUuid128 id{Mix64(UINT64_C(0x1000) + i), Mix64(UINT64_C(0x2000) + i * 7u)};
+                Check(id.Valid(), "compat uuid valid");
+                const UnifiedEntityRef target{worlds[i % 4u], UnifiedEntityHandle::Pack(i, (i % 10u) + 1u, 4u)};
+                Check(map.TryInsert(id, target) == FlatHashMap<CompatUuid128, UnifiedEntityRef>::MapStatus::Ok,
+                      "compat uuid insert");
+
+                // 16-byte wire round-trip
+                uint8_t wire[16]{};
+                for (unsigned b = 0; b < 8u; ++b) {
+                    wire[b] = static_cast<uint8_t>((id.low >> (b * 8u)) & 0xFFu);
+                    wire[8u + b] = static_cast<uint8_t>((id.high >> (b * 8u)) & 0xFFu);
+                }
+                CompatUuid128 rebuilt{};
+                for (unsigned b = 0; b < 8u; ++b) {
+                    rebuilt.low |= static_cast<uint64_t>(wire[b]) << (b * 8u);
+                    rebuilt.high |= static_cast<uint64_t>(wire[8u + b]) << (b * 8u);
+                }
+                const UnifiedEntityRef* found = map.Find(rebuilt);
+                Check(found != nullptr && *found == target, "compat uuid wire lookup round-trip");
+            }
+        }
+        Check(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u, "compat uuid map zero leak");
+    }
+
+    printf("CASE gen_wrap_cross_world_uuid OK\n");
+}
+
 } // namespace
 
 } // namespace nova::compat::test
@@ -502,6 +657,7 @@ int main() {
     nova::compat::test::RunLegacyReflectionBridgeTests();
     nova::compat::test::RunEntityRefAndCallableTests();
     nova::compat::test::RunVariantLayoutAndZeroLeakTests();
+    nova::compat::test::RunGenerationWrapCrossWorldAndUuidTests();
     printf("SUMMARY checks=%d failures=%d foundation=%s\n", nova::compat::test::g_checks,
            nova::compat::test::g_failures, nova::FoundationVersionTag());
     return nova::compat::test::g_failures == 0 ? 0 : 1;

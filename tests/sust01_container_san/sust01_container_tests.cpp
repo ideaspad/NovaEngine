@@ -26,6 +26,16 @@ void MoveAssignAlias(T& dst, T& src) noexcept {
     dst = std::move(src);
 }
 
+template <typename T>
+void CopyAssignAlias(T& dst, const T& src) noexcept {
+    dst = src;
+}
+
+template <typename T>
+void SelfSwapAlias(T& a, T& b) noexcept {
+    std::swap(a, b);
+}
+
 AllocLedger g_ledger{};
 
 // ============================================================================
@@ -184,6 +194,88 @@ void TestArrayMoveOnlyDestructiveRollback(TestStats& ctx) {
                           mcoContainerGate.IsClean() && mcoPayloadGate.IsClean());
     g_ledger.Absorb(mcoContainerGate);
     g_ledger.Absorb(mcoPayloadGate);
+
+    // 1C. Array exact-full capacity + OOM on growth from exact-full + self-move / self-swap.
+    MoveOnlyResourcePayload::Reset();
+    AllocationGate exactArrGate;
+    AllocationGate exactPayGate;
+    AllocationGate exactAuxGate;
+    {
+        constexpr int kCap = 4;
+        Array<MoveOnlyResourcePayload> arr(exactArrGate.Context());
+        SUST01_CHECK(ctx, arr.Reserve(kCap) && arr.Capacity() == kCap && arr.StorageGeneration() == 1);
+        uint64_t* origBufs[kCap] = {};
+        for (int i = 0; i < kCap; ++i) {
+            SUST01_CHECK(ctx, arr.TryEmplaceBack(exactPayGate.Context(), (i + 1) * 1000, 3));
+            origBufs[i] = arr.Data()[i].buffer;
+            SUST01_CHECK(ctx, origBufs[i] != nullptr);
+        }
+        SUST01_CHECK(ctx, arr.Size() == kCap && arr.Capacity() == kCap);
+
+        // Exact-full TryPushBack(T&&) must fail cleanly with 0 allocs and leave rvalue untouched.
+        MoveOnlyResourcePayload extra(exactPayGate.Context(), 5000, 3);
+        uint64_t* extraBuf = extra.buffer;
+        const uint64_t attemptsBeforeFull = exactArrGate.Attempts();
+        SUST01_CHECK(ctx, !arr.TryPushBack(std::move(extra)));
+        SUST01_CHECK(ctx, exactArrGate.Attempts() == attemptsBeforeFull && arr.Size() == kCap &&
+                              arr.Capacity() == kCap && extra.VerifyIntact(5000, 3) && extra.buffer == extraBuf);
+
+        // Self-move-assign and self-swap at exact-full preserve state, pointers, generation, and leak count.
+        MoveOnlyResourcePayload* origPtr = arr.Data();
+        MoveAssignAlias(arr, arr);
+        SUST01_CHECK(ctx, arr.Data() == origPtr && arr.Size() == kCap && arr.Capacity() == kCap &&
+                              arr.StorageGeneration() == 1 && MoveOnlyResourcePayload::live == kCap + 1);
+        SelfSwapAlias(arr, arr);
+        SUST01_CHECK(ctx, arr.Data() == origPtr && arr.Size() == kCap && arr.Capacity() == kCap &&
+                              arr.StorageGeneration() == 1 && MoveOnlyResourcePayload::live == kCap + 1);
+        for (int i = 0; i < kCap; ++i) {
+            SUST01_CHECK(ctx, arr.Data()[i].VerifyIntact((i + 1) * 1000, 3) && arr.Data()[i].buffer == origBufs[i]);
+        }
+
+        // OOM on candidate storage allocation when growing from exact-full (kCap -> kCap + 1).
+        exactArrGate.FailNext();
+        SUST01_CHECK(ctx, !arr.Reserve(kCap + 1));
+        exactArrGate.AllowAll();
+        SUST01_CHECK(ctx, arr.Data() == origPtr && arr.Size() == kCap && arr.Capacity() == kCap &&
+                              arr.StorageGeneration() == 1 && exactArrGate.ActiveCount() == 1);
+        for (int i = 0; i < kCap; ++i) {
+            SUST01_CHECK(ctx, arr.Data()[i].VerifyIntact((i + 1) * 1000, 3) && arr.Data()[i].buffer == origBufs[i]);
+        }
+
+        // Exhaustive k-th allocation OOM via auxGate when growing from exact-full (kCap -> kCap + 1).
+        MoveOnlyResourcePayload::auxGate = exactAuxGate.Context();
+        for (int k = 1; k <= kCap; ++k) {
+            MoveOnlyResourcePayload::relocateCalls = 0;
+            MoveOnlyResourcePayload::failAtCall = -1;
+            exactAuxGate.FailAfterSuccesses(k - 1);
+            SUST01_CHECK(ctx, !arr.Reserve(kCap + 1));
+            exactAuxGate.AllowAll();
+            SUST01_CHECK(ctx, arr.Data() == origPtr && arr.Size() == kCap && arr.Capacity() == kCap &&
+                                  arr.StorageGeneration() == 1 && exactArrGate.ActiveCount() == 1 &&
+                                  exactPayGate.ActiveCount() == kCap + 1 && exactAuxGate.ActiveCount() == 0);
+            for (int i = 0; i < kCap; ++i) {
+                SUST01_CHECK(ctx, arr.Data()[i].VerifyIntact((i + 1) * 1000, 3) &&
+                                      arr.Data()[i].buffer == origBufs[i]);
+            }
+        }
+        MoveOnlyResourcePayload::auxGate = AllocatorContext{};
+
+        // Grow to exact kCap + 1 and push the previously rejected 5th item.
+        SUST01_CHECK(ctx, arr.Reserve(kCap + 1) && arr.Data() != origPtr && arr.Capacity() == kCap + 1 &&
+                              arr.StorageGeneration() == 2);
+        SUST01_CHECK(ctx, arr.TryPushBack(std::move(extra)) && arr.Size() == kCap + 1);
+        for (int i = 0; i < kCap; ++i) {
+            SUST01_CHECK(ctx, arr.Data()[i].VerifyIntact((i + 1) * 1000, 3) && arr.Data()[i].buffer == origBufs[i]);
+        }
+        SUST01_CHECK(ctx, arr.Data()[kCap].VerifyIntact(5000, 3) && arr.Data()[kCap].buffer == extraBuf);
+        ctx.MixU64(arr.Capacity());
+    }
+    MoveOnlyResourcePayload::auxGate = AllocatorContext{};
+    SUST01_CHECK(ctx, MoveOnlyResourcePayload::live == 0 && MoveOnlyResourcePayload::corruptions == 0 &&
+                          exactArrGate.IsClean() && exactPayGate.IsClean() && exactAuxGate.IsClean());
+    g_ledger.Absorb(exactArrGate);
+    g_ledger.Absorb(exactPayGate);
+    g_ledger.Absorb(exactAuxGate);
 }
 
 // ============================================================================
@@ -256,6 +348,74 @@ void TestArrayCopyPreferredAllocationGate(TestStats& ctx) {
     SUST01_CHECK(ctx, containerGate.IsClean() && payloadGate.IsClean());
     g_ledger.Absorb(containerGate);
     g_ledger.Absorb(payloadGate);
+
+    // 2B. Array<CopyPreferredResourcePayload> exact-full TryPushBack(const T&),
+    //     growth-from-exact-full OOM (storage + k-th clone), and self-move / self-swap.
+    CopyPreferredResourcePayload::Reset();
+    AllocationGate exactArrGate;
+    AllocationGate exactPayGate;
+    {
+        constexpr int kCap = 4;
+        Array<CopyPreferredResourcePayload> arr(exactArrGate.Context());
+        SUST01_CHECK(ctx, arr.Reserve(kCap) && arr.Capacity() == kCap);
+        uint64_t* origBufs[kCap] = {};
+        for (int i = 0; i < kCap; ++i) {
+            SUST01_CHECK(ctx, arr.TryEmplaceBack(exactPayGate.Context(), (i + 1) * 20, 3));
+            origBufs[i] = arr.Data()[i].buffer;
+        }
+        CopyPreferredResourcePayload extra(exactPayGate.Context(), 100, 3);
+        const uint64_t arrAllocsBefore = exactArrGate.Attempts();
+        const uint64_t payAllocsBefore = exactPayGate.Attempts();
+        SUST01_CHECK(ctx, !arr.TryPushBack(extra));
+        SUST01_CHECK(ctx, exactArrGate.Attempts() == arrAllocsBefore && exactPayGate.Attempts() == payAllocsBefore &&
+                              arr.Size() == kCap && extra.VerifyIntact(100, 3));
+
+        // Self-move and self-swap keep storage, buffers, and 0 destructive moves.
+        CopyPreferredResourcePayload* origPtr = arr.Data();
+        MoveAssignAlias(arr, arr);
+        SelfSwapAlias(arr, arr);
+        SUST01_CHECK(ctx, arr.Data() == origPtr && arr.Size() == kCap && arr.Capacity() == kCap &&
+                              arr.StorageGeneration() == 1 && CopyPreferredResourcePayload::destructiveMoves == 0);
+        for (int i = 0; i < kCap; ++i) {
+            SUST01_CHECK(ctx, arr.Data()[i].VerifyIntact((i + 1) * 20, 3) && arr.Data()[i].buffer == origBufs[i]);
+        }
+
+        // OOM on container storage allocation when growing from exact-full (4 -> 5).
+        exactArrGate.FailNext();
+        SUST01_CHECK(ctx, !arr.Reserve(kCap + 1));
+        exactArrGate.AllowAll();
+        SUST01_CHECK(ctx, arr.Data() == origPtr && arr.Size() == kCap && arr.Capacity() == kCap &&
+                              arr.StorageGeneration() == 1 && CopyPreferredResourcePayload::destructiveMoves == 0);
+
+        // Exhaustive k-th clone OOM on growth from exact-full (4 -> 5).
+        for (int k = 1; k <= kCap; ++k) {
+            exactPayGate.FailAfterSuccesses(k - 1);
+            SUST01_CHECK(ctx, !arr.Reserve(kCap + 1));
+            exactPayGate.AllowAll();
+            SUST01_CHECK(ctx, arr.Data() == origPtr && arr.Size() == kCap && arr.Capacity() == kCap &&
+                                  arr.StorageGeneration() == 1 && exactArrGate.ActiveCount() == 1 &&
+                                  exactPayGate.ActiveCount() == kCap + 1 &&
+                                  CopyPreferredResourcePayload::destructiveMoves == 0);
+            for (int i = 0; i < kCap; ++i) {
+                SUST01_CHECK(ctx, arr.Data()[i].VerifyIntact((i + 1) * 20, 3) &&
+                                      arr.Data()[i].buffer == origBufs[i]);
+            }
+        }
+
+        // Recover, grow 4 -> 5, and append 5th copy cleanly.
+        SUST01_CHECK(ctx, arr.Reserve(kCap + 1) && arr.Capacity() == kCap + 1 && arr.StorageGeneration() == 2);
+        SUST01_CHECK(ctx, arr.TryPushBack(extra) && arr.Size() == kCap + 1 &&
+                              CopyPreferredResourcePayload::destructiveMoves == 0);
+        for (int i = 0; i < kCap; ++i) {
+            SUST01_CHECK(ctx, arr.Data()[i].VerifyIntact((i + 1) * 20, 3));
+        }
+        SUST01_CHECK(ctx, arr.Data()[kCap].VerifyIntact(100, 3) && arr.Data()[kCap].buffer != extra.buffer);
+        ctx.MixU64(arr.Size());
+    }
+    SUST01_CHECK(ctx, CopyPreferredResourcePayload::live == 0 && CopyPreferredResourcePayload::corruptions == 0 &&
+                          exactArrGate.IsClean() && exactPayGate.IsClean());
+    g_ledger.Absorb(exactArrGate);
+    g_ledger.Absorb(exactPayGate);
 }
 
 // ============================================================================
@@ -384,6 +544,123 @@ void TestSmallVectorRollbackMatrix(TestStats& ctx) {
     }
     SUST01_CHECK(ctx, CustomRollbackPayload::live == 0 && customGate.IsClean());
     g_ledger.Absorb(customGate);
+
+    // 3D. SmallVector exact-full inline & heap boundaries, OOM on exact-full growth,
+    //     and self-move / self-swap in both inline and heap states.
+    MoveOnlyResourcePayload::Reset();
+    AllocationGate exactSvGate;
+    AllocationGate exactSvPayGate;
+    {
+        SmallVector<MoveOnlyResourcePayload, 4> sv(exactSvGate.Context());
+        uint64_t* origBufs[6] = {};
+        for (int i = 0; i < 4; ++i) {
+            SUST01_CHECK(ctx, sv.TryEmplaceBack(exactSvPayGate.Context(), (i + 1) * 100, 3));
+            origBufs[i] = sv.Data()[i].buffer;
+        }
+        SUST01_CHECK(ctx, sv.IsInline() && sv.Size() == 4 && sv.Capacity() == 4 && exactSvGate.Attempts() == 0);
+
+        // Exact-full inline TryPushBack(T&&) fails cleanly with 0 allocs and leaves rvalue intact.
+        MoveOnlyResourcePayload fifth(exactSvPayGate.Context(), 500, 3);
+        origBufs[4] = fifth.buffer;
+        SUST01_CHECK(ctx, !sv.TryPushBack(std::move(fifth)));
+        SUST01_CHECK(ctx, sv.IsInline() && sv.Size() == 4 && exactSvGate.Attempts() == 0 &&
+                              fifth.VerifyIntact(500, 3) && fifth.buffer == origBufs[4]);
+
+        // Self-move and self-swap while inline & exact-full preserve inline storage and exact buffers.
+        MoveAssignAlias(sv, sv);
+        SUST01_CHECK(ctx, sv.IsInline() && sv.Size() == 4 && sv.Capacity() == 4 && sv.StorageGeneration() == 0);
+        SelfSwapAlias(sv, sv);
+        SUST01_CHECK(ctx, sv.IsInline() && sv.Size() == 4 && sv.Capacity() == 4 && sv.StorageGeneration() == 0 &&
+                              MoveOnlyResourcePayload::live == 5);
+        for (int i = 0; i < 4; ++i) {
+            SUST01_CHECK(ctx, sv.Data()[i].VerifyIntact((i + 1) * 100, 3) && sv.Data()[i].buffer == origBufs[i]);
+        }
+
+        // OOM on inline->heap storage alloc at exact inline+1 boundary.
+        exactSvGate.FailNext();
+        SUST01_CHECK(ctx, !sv.Reserve(5));
+        exactSvGate.AllowAll();
+        SUST01_CHECK(ctx, sv.IsInline() && sv.Size() == 4 && sv.Capacity() == 4 && sv.StorageGeneration() == 0 &&
+                              exactSvGate.ActiveCount() == 0);
+        for (int i = 0; i < 4; ++i) {
+            SUST01_CHECK(ctx, sv.Data()[i].VerifyIntact((i + 1) * 100, 3) && sv.Data()[i].buffer == origBufs[i]);
+        }
+
+        // Grow inline -> heap (capacity 5) and fill to exact heap full (5/5).
+        SUST01_CHECK(ctx, sv.Reserve(5) && !sv.IsInline() && sv.Capacity() == 5 && sv.StorageGeneration() == 1);
+        SUST01_CHECK(ctx, sv.TryPushBack(std::move(fifth)) && sv.Size() == 5 && sv.Capacity() == 5);
+
+        // Exact-full heap TryPushBack(T&&) fails cleanly with 0 allocs and leaves rvalue intact.
+        MoveOnlyResourcePayload sixth(exactSvPayGate.Context(), 600, 3);
+        origBufs[5] = sixth.buffer;
+        const uint64_t heapAllocsBefore = exactSvGate.Attempts();
+        SUST01_CHECK(ctx, !sv.TryPushBack(std::move(sixth)));
+        SUST01_CHECK(ctx, exactSvGate.Attempts() == heapAllocsBefore && sv.Size() == 5 &&
+                              sixth.VerifyIntact(600, 3) && sixth.buffer == origBufs[5]);
+
+        // Self-move and self-swap while heap & exact-full preserve pointer, generation, and exact buffers.
+        MoveOnlyResourcePayload* heapPtr = sv.Data();
+        MoveAssignAlias(sv, sv);
+        SelfSwapAlias(sv, sv);
+        SUST01_CHECK(ctx, !sv.IsInline() && sv.Data() == heapPtr && sv.Size() == 5 && sv.Capacity() == 5 &&
+                              sv.StorageGeneration() == 1 && exactSvGate.ActiveCount() == 1);
+        for (int i = 0; i < 5; ++i) {
+            SUST01_CHECK(ctx, sv.Data()[i].VerifyIntact((i + 1) * 100, 3) && sv.Data()[i].buffer == origBufs[i]);
+        }
+
+        // OOM on heap->heap storage alloc at exact heap+1 boundary.
+        exactSvGate.FailNext();
+        SUST01_CHECK(ctx, !sv.Reserve(6));
+        exactSvGate.AllowAll();
+        SUST01_CHECK(ctx, !sv.IsInline() && sv.Data() == heapPtr && sv.Size() == 5 && sv.Capacity() == 5 &&
+                              sv.StorageGeneration() == 1 && exactSvGate.ActiveCount() == 1);
+
+        // Grow heap -> heap (capacity 6) and push 6th item cleanly.
+        SUST01_CHECK(ctx, sv.Reserve(6) && sv.Data() != heapPtr && sv.Capacity() == 6 && sv.StorageGeneration() == 2);
+        SUST01_CHECK(ctx, sv.TryPushBack(std::move(sixth)) && sv.Size() == 6);
+        for (int i = 0; i < 6; ++i) {
+            SUST01_CHECK(ctx, sv.Data()[i].VerifyIntact((i + 1) * 100, 3) && sv.Data()[i].buffer == origBufs[i]);
+        }
+        ctx.MixU64(sv.Capacity());
+    }
+    SUST01_CHECK(ctx, MoveOnlyResourcePayload::live == 0 && MoveOnlyResourcePayload::corruptions == 0 &&
+                          exactSvGate.IsClean() && exactSvPayGate.IsClean());
+    g_ledger.Absorb(exactSvGate);
+    g_ledger.Absorb(exactSvPayGate);
+
+    // 3E. SmallVector<CopyPreferredResourcePayload, 3> exact-full heap -> heap k-th OOM rollback.
+    CopyPreferredResourcePayload::Reset();
+    AllocationGate svHeapCopyGate;
+    AllocationGate svHeapPayGate;
+    {
+        SmallVector<CopyPreferredResourcePayload, 3> sv(svHeapCopyGate.Context());
+        SUST01_CHECK(ctx, sv.Reserve(5) && !sv.IsInline() && sv.Capacity() == 5);
+        uint64_t* origBufs[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            SUST01_CHECK(ctx, sv.TryEmplaceBack(svHeapPayGate.Context(), (i + 1) * 13, 2));
+            origBufs[i] = sv.Data()[i].buffer;
+        }
+        CopyPreferredResourcePayload* heapPtr = sv.Data();
+        for (int k = 1; k <= 5; ++k) {
+            svHeapPayGate.FailAfterSuccesses(k - 1);
+            SUST01_CHECK(ctx, !sv.Reserve(6));
+            svHeapPayGate.AllowAll();
+            SUST01_CHECK(ctx, !sv.IsInline() && sv.Data() == heapPtr && sv.Size() == 5 && sv.Capacity() == 5 &&
+                                  sv.StorageGeneration() == 1 && CopyPreferredResourcePayload::destructiveMoves == 0 &&
+                                  svHeapCopyGate.ActiveCount() == 1 && svHeapPayGate.ActiveCount() == 5);
+            for (int i = 0; i < 5; ++i) {
+                SUST01_CHECK(ctx, sv.Data()[i].VerifyIntact((i + 1) * 13, 2) && sv.Data()[i].buffer == origBufs[i]);
+            }
+        }
+        SUST01_CHECK(ctx, sv.Reserve(6) && sv.Capacity() == 6 && sv.StorageGeneration() == 2 &&
+                              CopyPreferredResourcePayload::destructiveMoves == 0);
+        SUST01_CHECK(ctx, sv.TryEmplaceBack(svHeapPayGate.Context(), 78, 2) && sv.Size() == 6);
+        ctx.MixU64(sv.Size());
+    }
+    SUST01_CHECK(ctx, CopyPreferredResourcePayload::live == 0 && CopyPreferredResourcePayload::corruptions == 0 &&
+                          svHeapCopyGate.IsClean() && svHeapPayGate.IsClean());
+    g_ledger.Absorb(svHeapCopyGate);
+    g_ledger.Absorb(svHeapPayGate);
 }
 
 // ============================================================================
@@ -668,6 +945,173 @@ void TestFlatHashMapRollbackAndAliasing(TestStats& ctx) {
                           rvMapGate.IsClean() && rvValGate.IsClean());
     g_ledger.Absorb(rvMapGate);
     g_ledger.Absorb(rvValGate);
+
+    // 4E. FlatHashMap exact-full load boundary (6/8): existing-key no-rehash,
+    //     OOM rollback at k-th alloc on TryInsert & TryInsertOrAssign into full map,
+    //     plus self-move / self-swap on CopyPreferred and MoveOnlyCollideKey maps.
+    CopyPreferredResourcePayload::Reset();
+    AllocationGate fullMapGate;
+    AllocationGate fullValGate;
+    {
+        using FullCopyMap = FlatHashMap<uint64_t, CopyPreferredResourcePayload>;
+        FullCopyMap map(fullMapGate.Context());
+        SUST01_CHECK(ctx, map.Reserve(6) && map.Capacity() == 8 && map.RehashGeneration() == 1);
+        const uint64_t allocsAfterReserve = fullMapGate.Attempts();
+        uint64_t* origBufs[6] = {};
+        for (uint64_t i = 0; i < 6; ++i) {
+            CopyPreferredResourcePayload val(fullValGate.Context(), static_cast<int>((i + 1) * 17), 3);
+            SUST01_CHECK(ctx, map.TryInsert(i + 1, val) == FullCopyMap::MapStatus::Ok);
+            const CopyPreferredResourcePayload* stored = map.Find(i + 1);
+            SUST01_CHECK(ctx, stored != nullptr && stored->VerifyIntact(static_cast<int>((i + 1) * 17), 3));
+            origBufs[i] = stored->buffer;
+        }
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && fullMapGate.Attempts() == allocsAfterReserve &&
+                              CopyPreferredResourcePayload::corruptions == 0);
+
+        // At exact load limit (6/8), duplicate TryInsert & existing-key TryInsertOrAssign do ZERO rehash/allocs.
+        CopyPreferredResourcePayload updated3(fullValGate.Context(), 333, 3);
+        SUST01_CHECK(ctx, map.TryInsert(3, updated3) == FullCopyMap::MapStatus::AlreadyExists);
+        SUST01_CHECK(ctx, fullMapGate.Attempts() == allocsAfterReserve && map.RehashGeneration() == 1 &&
+                              map.Find(3)->VerifyIntact(51, 3));
+        SUST01_CHECK(ctx, map.TryInsertOrAssign(3, updated3) == FullCopyMap::MapStatus::Ok);
+        SUST01_CHECK(ctx, fullMapGate.Attempts() == allocsAfterReserve && map.RehashGeneration() == 1 &&
+                              map.Size() == 6 && map.Capacity() == 8 && map.Find(3)->VerifyIntact(333, 3));
+        origBufs[2] = map.Find(3)->buffer;
+
+        // Self-move and self-swap at exact-full load keep table, generation, and buffer pointers intact.
+        MoveAssignAlias(map, map);
+        SelfSwapAlias(map, map);
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.RehashGeneration() == 1 &&
+                              fullMapGate.ActiveCount() == 1 && CopyPreferredResourcePayload::corruptions == 0);
+        for (uint64_t i = 0; i < 6; ++i) {
+            const int expectedId = (i == 2) ? 333 : static_cast<int>((i + 1) * 17);
+            const CopyPreferredResourcePayload* found = map.Find(i + 1);
+            SUST01_CHECK(ctx, found != nullptr && found->VerifyIntact(expectedId, 3) && found->buffer == origBufs[i]);
+        }
+
+        // TryInsert of 7th key into exact-full map: OOM on new slot table allocation.
+        CopyPreferredResourcePayload seventh(fullValGate.Context(), 777, 3);
+        fullMapGate.FailNext();
+        SUST01_CHECK(ctx, map.TryInsert(7, seventh) == FullCopyMap::MapStatus::OutOfMemory);
+        fullMapGate.AllowAll();
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.RehashGeneration() == 1 &&
+                              map.Find(7) == nullptr && seventh.VerifyIntact(777, 3));
+
+        // TryInsert of 7th key into exact-full map: exhaustive k = 1..6 OOM on payload clone during rehash.
+        for (int k = 1; k <= 6; ++k) {
+            fullValGate.FailAfterSuccesses(k - 1);
+            SUST01_CHECK(ctx, map.TryInsert(7, seventh) == FullCopyMap::MapStatus::OutOfMemory);
+            fullValGate.AllowAll();
+            SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.RehashGeneration() == 1 &&
+                                  map.Find(7) == nullptr && fullMapGate.ActiveCount() == 1 &&
+                                  fullValGate.ActiveCount() == 8 && CopyPreferredResourcePayload::corruptions == 0);
+            for (uint64_t i = 0; i < 6; ++i) {
+                const int expectedId = (i == 2) ? 333 : static_cast<int>((i + 1) * 17);
+                const CopyPreferredResourcePayload* found = map.Find(i + 1);
+                SUST01_CHECK(ctx, found != nullptr && found->VerifyIntact(expectedId, 3) &&
+                                      found->buffer == origBufs[i]);
+            }
+        }
+
+        // TryInsertOrAssign of a new key into exact-full map: OOM at k=3 rolls back cleanly.
+        fullValGate.FailAfterSuccesses(2);
+        SUST01_CHECK(ctx, map.TryInsertOrAssign(8, seventh) == FullCopyMap::MapStatus::OutOfMemory);
+        fullValGate.AllowAll();
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.RehashGeneration() == 1 &&
+                              map.Find(8) == nullptr);
+
+        // Allow all and insert 7th key -> grows 8 -> 16 cleanly with all 7 entries intact.
+        SUST01_CHECK(ctx, map.TryInsert(7, seventh) == FullCopyMap::MapStatus::Ok);
+        SUST01_CHECK(ctx, map.Size() == 7 && map.Capacity() == 16 && map.RehashGeneration() == 2 &&
+                              CopyPreferredResourcePayload::corruptions == 0);
+        for (uint64_t i = 0; i < 6; ++i) {
+            const int expectedId = (i == 2) ? 333 : static_cast<int>((i + 1) * 17);
+            const CopyPreferredResourcePayload* found = map.Find(i + 1);
+            SUST01_CHECK(ctx, found != nullptr && found->VerifyIntact(expectedId, 3));
+        }
+        SUST01_CHECK(ctx, map.Find(7) != nullptr && map.Find(7)->VerifyIntact(777, 3));
+        ctx.MixU64(map.Capacity());
+    }
+    SUST01_CHECK(ctx, CopyPreferredResourcePayload::live == 0 && CopyPreferredResourcePayload::corruptions == 0 &&
+                          fullMapGate.IsClean() && fullValGate.IsClean());
+    g_ledger.Absorb(fullMapGate);
+    g_ledger.Absorb(fullValGate);
+
+    // 4F. Move-only colliding key + move-only value: exact-full TryInsert OOM at 1st (slots) &
+    //     2nd (originIndices) map allocation, plus self-move / self-swap.
+    MoveOnlyCollideKey::Reset();
+    MoveOnlyResourcePayload::Reset();
+    AllocationGate moFullMapGate;
+    AllocationGate moFullKeyGate;
+    AllocationGate moFullValGate;
+    {
+        using MoFullMap = FlatHashMap<MoveOnlyCollideKey, MoveOnlyResourcePayload>;
+        MoFullMap map(moFullMapGate.Context());
+        SUST01_CHECK(ctx, map.Reserve(6) && map.Capacity() == 8);
+        uint64_t* origValBufs[6] = {};
+        for (int i = 0; i < 6; ++i) {
+            MoveOnlyCollideKey k(moFullKeyGate.Context(), static_cast<uint64_t>(i + 1));
+            MoveOnlyResourcePayload v(moFullValGate.Context(), (i + 1) * 50, 3);
+            origValBufs[i] = v.buffer;
+            SUST01_CHECK(ctx, map.TryInsert(std::move(k), std::move(v)) == MoFullMap::MapStatus::Ok);
+        }
+
+        // Self-move and self-swap on move-only colliding map preserve all 6 entries and exact buffers.
+        MoveAssignAlias(map, map);
+        SelfSwapAlias(map, map);
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.RehashGeneration() == 1 &&
+                              moFullMapGate.ActiveCount() == 1);
+        for (int i = 0; i < 6; ++i) {
+            MoveOnlyCollideKey probe;
+            probe.id = static_cast<uint64_t>(i + 1);
+            const MoveOnlyResourcePayload* found = map.Find(probe);
+            SUST01_CHECK(ctx, found != nullptr && found->VerifyIntact((i + 1) * 50, 3) &&
+                                  found->buffer == origValBufs[i]);
+        }
+
+        MoveOnlyCollideKey key7(moFullKeyGate.Context(), 7);
+        MoveOnlyResourcePayload val7(moFullValGate.Context(), 350, 3);
+        uint64_t* key7Buf = key7.tagBuf;
+        uint64_t* val7Buf = val7.buffer;
+
+        // 1st allocation in RehashTo (newSlots) fails during TryInsert into exact-full map.
+        moFullMapGate.FailAfterSuccesses(0);
+        SUST01_CHECK(ctx, map.TryInsert(std::move(key7), std::move(val7)) == MoFullMap::MapStatus::OutOfMemory);
+        moFullMapGate.AllowAll();
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.RehashGeneration() == 1 &&
+                              moFullMapGate.ActiveCount() == 1 && key7.VerifyIntact(7) && key7.tagBuf == key7Buf &&
+                              val7.VerifyIntact(350, 3) && val7.buffer == val7Buf);
+
+        // 2nd allocation in RehashTo (originIndices) fails during TryInsert into exact-full map.
+        moFullMapGate.FailAfterSuccesses(1);
+        SUST01_CHECK(ctx, map.TryInsert(std::move(key7), std::move(val7)) == MoFullMap::MapStatus::OutOfMemory);
+        moFullMapGate.AllowAll();
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.RehashGeneration() == 1 &&
+                              moFullMapGate.ActiveCount() == 1 && key7.VerifyIntact(7) && key7.tagBuf == key7Buf &&
+                              val7.VerifyIntact(350, 3) && val7.buffer == val7Buf);
+
+        // Retry succeeds cleanly, growing 8 -> 16 with all 7 move-only pairs intact.
+        SUST01_CHECK(ctx, map.TryInsert(std::move(key7), std::move(val7)) == MoFullMap::MapStatus::Ok);
+        SUST01_CHECK(ctx, map.Size() == 7 && map.Capacity() == 16 && map.RehashGeneration() == 2);
+        for (int i = 0; i < 6; ++i) {
+            MoveOnlyCollideKey probe;
+            probe.id = static_cast<uint64_t>(i + 1);
+            const MoveOnlyResourcePayload* found = map.Find(probe);
+            SUST01_CHECK(ctx, found != nullptr && found->VerifyIntact((i + 1) * 50, 3) &&
+                                  found->buffer == origValBufs[i]);
+        }
+        MoveOnlyCollideKey probe7;
+        probe7.id = 7;
+        const MoveOnlyResourcePayload* found7 = map.Find(probe7);
+        SUST01_CHECK(ctx, found7 != nullptr && found7->VerifyIntact(350, 3) && found7->buffer == val7Buf);
+        ctx.MixU64(map.Size());
+    }
+    SUST01_CHECK(ctx, MoveOnlyCollideKey::live == 0 && MoveOnlyCollideKey::corruptions == 0 &&
+                          MoveOnlyResourcePayload::live == 0 && MoveOnlyResourcePayload::corruptions == 0 &&
+                          moFullMapGate.IsClean() && moFullKeyGate.IsClean() && moFullValGate.IsClean());
+    g_ledger.Absorb(moFullMapGate);
+    g_ledger.Absorb(moFullKeyGate);
+    g_ledger.Absorb(moFullValGate);
 }
 
 // ============================================================================
@@ -780,6 +1224,181 @@ void TestQueueAndSnapshotKthRollback(TestStats& ctx) {
     SUST01_CHECK(ctx, payloadGate.IsClean() && pubGate.IsClean());
     g_ledger.Absorb(payloadGate);
     g_ledger.Absorb(pubGate);
+
+    // 5D. Queue exact-full capacity + multi-cycle wraparound + wrapped migration to larger Queue.
+    {
+        Queue<uint64_t, 5> ring;
+        static_assert(Queue<uint64_t, 5>::kPhysicalSlots == 8);
+        uint64_t nextWrite = 1;
+        uint64_t nextRead = 1;
+        for (uint32_t i = 0; i < 5; ++i) {
+            SUST01_CHECK(ctx, ring.TryWrite(nextWrite++));
+        }
+        SUST01_CHECK(ctx, ring.IsFull() && ring.Size() == 5);
+        // Exact-full rejection across single, rvalue, raw batch, and Span overloads.
+        const uint64_t rejectVal = 99999;
+        SUST01_CHECK(ctx, !ring.TryWrite(rejectVal));
+        SUST01_CHECK(ctx, !ring.TryWrite(uint64_t{88888}));
+        SUST01_CHECK(ctx, !ring.TryWrite(&rejectVal, 1));
+        SUST01_CHECK(ctx, !ring.TryWrite(Span<const uint64_t>(&rejectVal, 1)));
+        SUST01_CHECK(ctx, ring.Size() == 5 && ring.IsFull());
+
+        // Cross the physical 8-slot wraparound boundary 36 times mixing 2- and 3-item batches.
+        for (int cycle = 0; cycle < 36; ++cycle) {
+            const uint32_t step = (cycle % 2 == 0) ? 2u : 3u;
+            for (uint32_t j = 0; j < step; ++j) {
+                uint64_t got = 0;
+                SUST01_CHECK(ctx, ring.TryRead(got) && got == nextRead++);
+            }
+            SUST01_CHECK(ctx, ring.Size() == 5u - step);
+            uint64_t batch[3] = {0, 0, 0};
+            for (uint32_t j = 0; j < step; ++j) {
+                batch[j] = nextWrite++;
+            }
+            // Reject oversized batch (step + 1) while wrapped without corrupting existing items.
+            uint64_t tooBig[4] = {1, 2, 3, 4};
+            SUST01_CHECK(ctx, !ring.TryWrite(tooBig, step + 1));
+            SUST01_CHECK(ctx, ring.TryWrite(batch, step) && ring.IsFull() && ring.Size() == 5);
+            // Exact-full rejection while wrapped across slot 7 -> 0.
+            SUST01_CHECK(ctx, !ring.TryWrite(rejectVal));
+        }
+
+        // Grow/migrate while wrapped into a larger Queue<uint64_t, 12> and verify strict FIFO order.
+        Queue<uint64_t, 12> grown;
+        while (!ring.IsEmpty()) {
+            uint64_t moved = 0;
+            SUST01_CHECK(ctx, ring.TryRead(moved));
+            SUST01_CHECK(ctx, grown.TryWrite(moved));
+        }
+        SUST01_CHECK(ctx, ring.IsEmpty() && grown.Size() == 5);
+        for (int i = 0; i < 7; ++i) {
+            SUST01_CHECK(ctx, grown.TryWrite(nextWrite++));
+        }
+        SUST01_CHECK(ctx, grown.IsFull() && grown.Size() == 12 && !grown.TryWrite(rejectVal));
+        for (int i = 0; i < 12; ++i) {
+            uint64_t got = 0;
+            SUST01_CHECK(ctx, grown.TryRead(got) && got == nextRead++);
+        }
+        SUST01_CHECK(ctx, grown.IsEmpty() && nextRead == nextWrite);
+
+        // Power-of-two Queue<uint64_t, 4> (logical == physical == 4) multi-wrap stress.
+        Queue<uint64_t, 4> pow2Ring;
+        uint64_t pWrite = 10;
+        uint64_t pRead = 10;
+        for (int i = 0; i < 4; ++i) {
+            SUST01_CHECK(ctx, pow2Ring.TryWrite(pWrite++));
+        }
+        for (int cycle = 0; cycle < 24; ++cycle) {
+            SUST01_CHECK(ctx, pow2Ring.IsFull() && !pow2Ring.TryWrite(uint64_t{777}));
+            uint64_t a = 0;
+            uint64_t b = 0;
+            SUST01_CHECK(ctx, pow2Ring.TryRead(a) && a == pRead++);
+            SUST01_CHECK(ctx, pow2Ring.TryRead(b) && b == pRead++);
+            const uint64_t pair[2] = {pWrite++, pWrite++};
+            SUST01_CHECK(ctx, pow2Ring.TryWrite(pair, 2) && pow2Ring.IsFull());
+        }
+        for (int i = 0; i < 4; ++i) {
+            uint64_t got = 0;
+            SUST01_CHECK(ctx, pow2Ring.TryRead(got) && got == pRead++);
+        }
+        SUST01_CHECK(ctx, pow2Ring.IsEmpty() && pRead == pWrite);
+        ctx.MixU64(nextRead ^ pRead);
+    }
+
+    // 5E. Queue<MoveOnlyResourcePayload, 5> wraparound + exact-full + relocate failure + wrapped migration.
+    MoveOnlyResourcePayload::Reset();
+    AllocationGate qMoGate;
+    {
+        Queue<MoveOnlyResourcePayload, 5> moRing;
+        int nextId = 1;
+        int expectId = 1;
+        for (int i = 0; i < 5; ++i) {
+            MoveOnlyResourcePayload item(qMoGate.Context(), nextId++, 3);
+            SUST01_CHECK(ctx, moRing.TryWrite(std::move(item)));
+        }
+        SUST01_CHECK(ctx, moRing.IsFull() && moRing.Size() == 5 && qMoGate.ActiveCount() == 5);
+
+        // 12 wraparound cycles crossing physical 7 -> 0 with heap-owning move-only payloads.
+        for (int cycle = 0; cycle < 12; ++cycle) {
+            for (int r = 0; r < 3; ++r) {
+                MoveOnlyResourcePayload out;
+                SUST01_CHECK(ctx, moRing.TryRead(out) && out.VerifyIntact(expectId++, 3));
+            }
+            for (int w = 0; w < 3; ++w) {
+                MoveOnlyResourcePayload in(qMoGate.Context(), nextId++, 3);
+                SUST01_CHECK(ctx, moRing.TryWrite(std::move(in)));
+            }
+            SUST01_CHECK(ctx, moRing.IsFull() && qMoGate.ActiveCount() == 5);
+        }
+
+        // Exact-full while wrapped: rvalue MUST stay intact on rejection.
+        MoveOnlyResourcePayload overflowItem(qMoGate.Context(), 9001, 3);
+        uint64_t* overflowBuf = overflowItem.buffer;
+        SUST01_CHECK(ctx, !moRing.TryWrite(std::move(overflowItem)));
+        SUST01_CHECK(ctx, moRing.IsFull() && overflowItem.VerifyIntact(9001, 3) && overflowItem.buffer == overflowBuf);
+
+        // Pop 1 while wrapped, then fail TryWrite(T&&) via ArrayRelocator -> rvalue stays intact, retry succeeds.
+        {
+            MoveOnlyResourcePayload popped;
+            SUST01_CHECK(ctx, moRing.TryRead(popped) && popped.VerifyIntact(expectId++, 3));
+        }
+        MoveOnlyResourcePayload::relocateCalls = 0;
+        MoveOnlyResourcePayload::failAtCall = 1;
+        SUST01_CHECK(ctx, !moRing.TryWrite(std::move(overflowItem)));
+        MoveOnlyResourcePayload::failAtCall = -1;
+        SUST01_CHECK(ctx, moRing.Size() == 4 && overflowItem.VerifyIntact(9001, 3) &&
+                              overflowItem.buffer == overflowBuf);
+        SUST01_CHECK(ctx, moRing.TryWrite(std::move(overflowItem)) && moRing.IsFull());
+
+        // Migrate wrapped move-only ring into larger Queue<MoveOnlyResourcePayload, 8> and verify exact FIFO & buffer.
+        Queue<MoveOnlyResourcePayload, 8> moGrown;
+        while (!moRing.IsEmpty()) {
+            MoveOnlyResourcePayload tmp;
+            SUST01_CHECK(ctx, moRing.TryRead(tmp));
+            SUST01_CHECK(ctx, moGrown.TryWrite(std::move(tmp)));
+        }
+        SUST01_CHECK(ctx, moRing.IsEmpty() && moGrown.Size() == 5);
+        for (int i = 0; i < 4; ++i) {
+            MoveOnlyResourcePayload out;
+            SUST01_CHECK(ctx, moGrown.TryRead(out) && out.VerifyIntact(expectId++, 3));
+        }
+        MoveOnlyResourcePayload lastOut;
+        SUST01_CHECK(ctx, moGrown.TryRead(lastOut) && lastOut.VerifyIntact(9001, 3) && lastOut.buffer == overflowBuf);
+        SUST01_CHECK(ctx, moGrown.IsEmpty());
+
+        // 5F. Self-move / self-copy / self-swap on Optional, Result, and Choice with heap-owning payloads.
+        Optional<MoveOnlyResourcePayload> optMo;
+        optMo.Emplace(qMoGate.Context(), 41, 3);
+        uint64_t* optBuf = optMo.Value().buffer;
+        MoveAssignAlias(optMo, optMo);
+        SelfSwapAlias(optMo, optMo);
+        SUST01_CHECK(ctx, optMo.HasValue() && optMo.Value().VerifyIntact(41, 3) && optMo.Value().buffer == optBuf);
+
+        Result<MoveOnlyResourcePayload> resOk =
+                Result<MoveOnlyResourcePayload>::Success(MoveOnlyResourcePayload(qMoGate.Context(), 42, 3));
+        uint64_t* resBuf = resOk.Value().buffer;
+        MoveAssignAlias(resOk, resOk);
+        SelfSwapAlias(resOk, resOk);
+        SUST01_CHECK(ctx, resOk.IsOk() && resOk.Value().VerifyIntact(42, 3) && resOk.Value().buffer == resBuf);
+
+        Result<MoveOnlyResourcePayload> resErr =
+                Result<MoveOnlyResourcePayload>::Failure(Error{ErrorCode::NotFound, "SUST01", "self_err", 7});
+        MoveAssignAlias(resErr, resErr);
+        SelfSwapAlias(resErr, resErr);
+        SUST01_CHECK(ctx, resErr.IsErr() && resErr.Code() == ErrorCode::NotFound && resErr.GetError().position == 7);
+
+        Choice<int, MoveOnlyResourcePayload> ch =
+                Choice<int, MoveOnlyResourcePayload>::Make<1>(qMoGate.Context(), 43, 3);
+        uint64_t* chBuf = ch.TryGet<1>()->buffer;
+        MoveAssignAlias(ch, ch);
+        SelfSwapAlias(ch, ch);
+        SUST01_CHECK(ctx, ch.Index() == 1 && ch.TryGet<1>() != nullptr && ch.TryGet<1>()->VerifyIntact(43, 3) &&
+                              ch.TryGet<1>()->buffer == chBuf);
+        ctx.MixU64(static_cast<uint64_t>(expectId));
+    }
+    SUST01_CHECK(ctx, MoveOnlyResourcePayload::live == 0 && MoveOnlyResourcePayload::corruptions == 0 &&
+                          qMoGate.IsClean());
+    g_ledger.Absorb(qMoGate);
 }
 
 // ============================================================================
@@ -860,7 +1479,72 @@ void TestStringSelfAliasingAndInternSafety(TestStats& ctx) {
         StringName k6;
         SUST01_CHECK(ctx, growTable.TryIntern(StringView("k6_oom"), k6) && growTable.Count() == 7 &&
                               k6.View() == StringView("k6_oom"));
-        ctx.MixU64(tight.Size());
+
+        // 6B. String exact-full Reserve(N), 1-byte growth, OOM rollback from exact-full,
+        //     embedded-NUL rejection at exact-full, and self-move / self-swap / self-copy.
+        String sExact(gate.Context());
+        SUST01_CHECK(ctx, sExact.Reserve(16) && sExact.Capacity() == 16 && sExact.StorageGeneration() == 1);
+        const uint64_t allocsAtExact = gate.Attempts();
+        SUST01_CHECK(ctx, sExact.TryAssign(StringView("0123456789abcdef")));
+        SUST01_CHECK(ctx, gate.Attempts() == allocsAtExact && sExact.Size() == 16 && sExact.Capacity() == 16 &&
+                              sExact.StorageGeneration() == 1 && sExact.TryCStr() != nullptr &&
+                              sExact.TryCStr()[16] == '\0');
+        const char* exactPtr = sExact.Data();
+
+        // Self-move, self-swap, self-copy, and self-view assign at exact-full: zero reallocs, unchanged state.
+        MoveAssignAlias(sExact, sExact);
+        SelfSwapAlias(sExact, sExact);
+        SUST01_CHECK(ctx, sExact.TryCopyFrom(sExact));
+        SUST01_CHECK(ctx, sExact.TryAssign(sExact.View()));
+        SUST01_CHECK(ctx, sExact.Data() == exactPtr && sExact.Size() == 16 && sExact.Capacity() == 16 &&
+                              sExact.StorageGeneration() == 1 && gate.Attempts() == allocsAtExact &&
+                              sExact.View() == StringView("0123456789abcdef"));
+
+        // Embedded NUL C-string append rejected at exact-full with 0 alloc attempts.
+        const char nulBytes[3] = {'x', '\0', 'y'};
+        SUST01_CHECK(ctx, !sExact.TryAppendCString(StringView(nulBytes, 3)));
+        SUST01_CHECK(ctx, gate.Attempts() == allocsAtExact && sExact.View() == StringView("0123456789abcdef"));
+
+        // Exact-full + 1 byte OOM on TryAppend and TryAssign preserves old pointer, capacity, generation, content.
+        gate.FailNext();
+        SUST01_CHECK(ctx, !sExact.TryAppend(StringView("!")));
+        gate.AllowAll();
+        SUST01_CHECK(ctx, sExact.Data() == exactPtr && sExact.Size() == 16 && sExact.Capacity() == 16 &&
+                              sExact.StorageGeneration() == 1 && sExact.View() == StringView("0123456789abcdef"));
+        gate.FailNext();
+        SUST01_CHECK(ctx, !sExact.TryAssign(StringView("0123456789abcdef!")));
+        gate.AllowAll();
+        SUST01_CHECK(ctx, sExact.Data() == exactPtr && sExact.Size() == 16 && sExact.Capacity() == 16 &&
+                              sExact.StorageGeneration() == 1 && sExact.View() == StringView("0123456789abcdef"));
+
+        // Allow allocation and append 1 byte -> grows cleanly with exact content intact.
+        SUST01_CHECK(ctx, sExact.TryAppend(StringView("!")));
+        SUST01_CHECK(ctx, sExact.Size() == 17 && sExact.Capacity() >= 17 && sExact.StorageGeneration() == 2 &&
+                              sExact.View() == StringView("0123456789abcdef!"));
+
+        // 6C. StringInternTable 1st-alloc OOM (GrowBuckets fails at exact 6/8 threshold).
+        StringInternTable oomBucketTable(gate.Context());
+        StringName oomHandles[6];
+        for (int i = 0; i < 6; ++i) {
+            SUST01_CHECK(ctx, oomBucketTable.TryIntern(StringView(seeds[i]), oomHandles[i]));
+        }
+        SUST01_CHECK(ctx, oomBucketTable.Count() == 6 && oomBucketTable.BucketCount() == 8);
+        const uint32_t oomGen = oomBucketTable.Generation();
+        StringName sentinelKeep = oomHandles[2];
+        gate.FailNext(); // 1st alloc = GrowBuckets(16) fails!
+        SUST01_CHECK(ctx, !oomBucketTable.TryIntern(StringView("k6_bucket_oom"), sentinelKeep));
+        gate.AllowAll();
+        SUST01_CHECK(ctx, sentinelKeep == oomHandles[2] && oomBucketTable.Count() == 6 &&
+                              oomBucketTable.BucketCount() == 8 && oomBucketTable.Generation() == oomGen &&
+                              !oomBucketTable.Find(StringView("k6_bucket_oom")).IsValid());
+        for (int i = 0; i < 6; ++i) {
+            SUST01_CHECK(ctx, oomBucketTable.Find(StringView(seeds[i])) == oomHandles[i]);
+        }
+        StringName k6Retry;
+        SUST01_CHECK(ctx, oomBucketTable.TryIntern(StringView("k6_bucket_oom"), k6Retry) &&
+                              oomBucketTable.Count() == 7 && oomBucketTable.BucketCount() == 16);
+
+        ctx.MixU64(tight.Size() ^ sExact.Size());
     }
     SUST01_CHECK(ctx, gate.IsClean());
     g_ledger.Absorb(gate);
@@ -942,6 +1626,56 @@ void TestAllocatorOwnershipAndCrossContext(TestStats& ctx) {
         SUST01_CHECK(ctx, poolA.GetAllocator().instanceId == gateA.InstanceId());
         PagedPool<uint64_t>::Ticket tk{};
         SUST01_CHECK(ctx, poolA.AcquireWith(tk, 999) != nullptr && gateA.ActiveCount() >= 2);
+
+        // 7B. Self-move / self-swap / self-copy-assign audit across all owning containers & smart pointers.
+        const uint64_t* arrAPtr = arrA.Data();
+        SelfSwapAlias(arrA, arrA);
+        SUST01_CHECK(ctx, arrA.Data() == arrAPtr && arrA.Size() == 2 && arrA.Data()[0] == 222 &&
+                              arrA.Data()[1] == 333 && arrA.GetAllocator().instanceId == gateB.InstanceId());
+
+        // SmallVector inline self-move & self-swap
+        MoveAssignAlias(svA, svA);
+        SelfSwapAlias(svA, svA);
+        SUST01_CHECK(ctx, svA.IsInline() && svA.Size() == 1 && svA.Data()[0] == 42 &&
+                              svA.GetAllocator().instanceId == gateA.InstanceId());
+
+        // SmallVector heap self-move & self-swap
+        SmallVector<uint64_t, 2> svHeap(gateB.Context());
+        SUST01_CHECK(ctx, svHeap.Reserve(4) && svHeap.TryPushBack(71) && svHeap.TryPushBack(72) && !svHeap.IsInline());
+        const uint64_t* svHeapPtr = svHeap.Data();
+        MoveAssignAlias(svHeap, svHeap);
+        SelfSwapAlias(svHeap, svHeap);
+        SUST01_CHECK(ctx, !svHeap.IsInline() && svHeap.Data() == svHeapPtr && svHeap.Size() == 2 &&
+                              svHeap.Data()[0] == 71 && svHeap.Data()[1] == 72 &&
+                              svHeap.GetAllocator().instanceId == gateB.InstanceId());
+
+        // FlatHashMap self-move & self-swap
+        MoveAssignAlias(mapA, mapA);
+        SelfSwapAlias(mapA, mapA);
+        SUST01_CHECK(ctx, mapA.Size() == 1 && mapA.Find(2) != nullptr && *mapA.Find(2) == 20 &&
+                              mapA.GetAllocator().instanceId == gateB.InstanceId());
+
+        // String self-move & self-swap
+        const char* strAPtr = strA.Data();
+        MoveAssignAlias(strA, strA);
+        SelfSwapAlias(strA, strA);
+        SUST01_CHECK(ctx, strA.Data() == strAPtr && strA.View() == StringView("alloc-B-storage") &&
+                              strA.GetAllocator().instanceId == gateB.InstanceId());
+
+        // Unique self-move & self-swap
+        const uint64_t* uAPtr = uA.Get();
+        MoveAssignAlias(uA, uA);
+        SelfSwapAlias(uA, uA);
+        SUST01_CHECK(ctx, uA.Get() == uAPtr && *uA == 666);
+
+        // Shared self-copy, self-move & self-swap
+        const uint64_t* shAPtr = shA.Get();
+        const uint32_t shUseCount = shA.UseCount();
+        CopyAssignAlias(shA, shA);
+        MoveAssignAlias(shA, shA);
+        SelfSwapAlias(shA, shA);
+        SUST01_CHECK(ctx, shA.Get() == shAPtr && shA.UseCount() == shUseCount && *shA == 888);
+
         ctx.MixU64(gateB.CrossDeallocs());
     }
     SUST01_CHECK(ctx, gateA.IsClean(false) && gateB.IsClean(true) && gateB.CrossDeallocs() == 1);
@@ -992,6 +1726,17 @@ void TestIteratorInvalidationAndComponentPool(TestStats& ctx) {
                               sr.movedFrom == 3 && sr.movedTo == 1);
         Span<uint64_t> span3 = arr.AsSpan();
         SUST01_CHECK(ctx, span3.Size() == 3 && span3[1] == 103 && arr.TryGet(3) == nullptr);
+
+        // SmallVector inline exact-full -> heap growth invalidation (StorageGeneration + Span re-acquisition).
+        SmallVector<uint64_t, 3> svInv(gate.Context());
+        SUST01_CHECK(ctx, svInv.TryPushBack(10) && svInv.TryPushBack(20) && svInv.TryPushBack(30));
+        SUST01_CHECK(ctx, svInv.IsInline() && !svInv.TryPushBack(40));
+        const uint64_t svGen0 = svInv.StorageGeneration();
+        const uint64_t* svInlinePtr = svInv.Data();
+        SUST01_CHECK(ctx, svInv.Reserve(4) && !svInv.IsInline() && svInv.StorageGeneration() == svGen0 + 1 &&
+                              svInv.Data() != svInlinePtr && svInv.TryPushBack(40));
+        Span<uint64_t> svSpan = svInv.AsSpan();
+        SUST01_CHECK(ctx, svSpan.Size() == 4 && svSpan[0] == 10 && svSpan[3] == 40);
 
         // 8B. FlatHashMap RehashGeneration invalidation detection
         FlatHashMap<uint64_t, uint64_t> map(gate.Context());
