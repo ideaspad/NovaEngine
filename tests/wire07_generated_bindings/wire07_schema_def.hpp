@@ -58,6 +58,7 @@ struct Wire07SchemaOptions {
     bool duplicatePropertyName = false;
     bool zeroFieldId = false;
     bool transientSaveConflict = false;
+    bool corruptTypeLayout = false;
 };
 
 namespace detail {
@@ -138,8 +139,8 @@ namespace detail {
         return Result<TypeID>::Failure(typeName.GetError());
     }
     hudType.name = typeName.Value();
-    hudType.size = 64u;
-    hudType.alignment = 8u;
+    hudType.size = options.corruptTypeLayout ? 72u : 64u;
+    hudType.alignment = options.corruptTypeLayout ? 16u : 8u;
     hudType.isTriviallyRelocatable = true;
     hudType.properties = Array<PropertyInfo>(allocator);
     hudType.methods = Array<MethodInfo>(allocator);

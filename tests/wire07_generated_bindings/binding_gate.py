@@ -78,7 +78,23 @@ def main(argv=None) -> int:
         candidate_obj = json.loads(staged_schema.read_text(encoding="utf-8"))
         if args.baseline is not None:
             baseline_obj = json.loads(args.baseline.read_text(encoding="utf-8"))
-            compat_errors = check_schema_compatibility(baseline_obj, candidate_obj)
+            compat_errors = list(check_schema_compatibility(baseline_obj, candidate_obj))
+            # CORE-27: enforce type layout (size/alignment/triviallyRelocatable) stability against baseline.
+            cand_types_by_guid = {str(t.get("guid")): t for t in candidate_obj.get("types", [])}
+            for bt in baseline_obj.get("types", []):
+                ct = cand_types_by_guid.get(str(bt.get("guid")))
+                if ct is None:
+                    continue
+                if (
+                    ct.get("size") != bt.get("size")
+                    or ct.get("alignment") != bt.get("alignment")
+                    or ct.get("triviallyRelocatable") != bt.get("triviallyRelocatable")
+                ):
+                    compat_errors.append(
+                        f"type '{bt.get('name')}' layout changed: "
+                        f"size={bt.get('size')} align={bt.get('alignment')} reloc={bt.get('triviallyRelocatable')} -> "
+                        f"size={ct.get('size')} align={ct.get('alignment')} reloc={ct.get('triviallyRelocatable')}"
+                    )
             if compat_errors:
                 sys.stderr.write(f"BINDING_GATE_FIRST_INCOMPATIBLE: {compat_errors[0]}\n")
                 for err in compat_errors:

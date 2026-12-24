@@ -40,6 +40,7 @@ struct Wire07CompatProbeResult {
     bool dropTombstoneRejected = false;
     bool breakMethodSigRejected = false;
     bool staleHeaderMismatchRejected = false;
+    bool layoutMismatchRejected = false;
     bool duplicateNameRegisterRejected = false;
     bool droppedScriptCandidateRejected = false;
     ErrorCode dropRequiredHpError = ErrorCode::Ok;

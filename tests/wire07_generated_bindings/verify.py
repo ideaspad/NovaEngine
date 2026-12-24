@@ -709,6 +709,39 @@ def run_stage1_and_stage2(
         f"binding_gate did not reject duplicate property name: rc={dup_rc} err={dup_err}",
     )
 
+    # Negative 6 (CORE-27): type layout change (size 64->72, align 8->16) rejected by binding_gate.
+    bad_layout_raw = neg_dir / "wrong_layout_schema.json"
+    run_cmd(gen_out, "emit_wrong_layout_schema", ["node", str(wasm_schema_js), "--emit-wrong-layout-schema"], env, stdout_path=bad_layout_raw)
+    layout_rc, _, layout_err = run_cmd(
+        gen_out,
+        "binding_gate_reject_wrong_layout",
+        [
+            python,
+            "-B",
+            str(HERE / "binding_gate.py"),
+            "--input",
+            str(bad_layout_raw),
+            "--baseline",
+            str(baseline_schema),
+            "--out-dir",
+            str(bindings_dir),
+        ],
+        env,
+        expected_rc=None,
+    )
+    require(
+        layout_rc != 0 and "BINDING_GATE_FIRST_INCOMPATIBLE" in layout_err and "layout changed" in layout_err,
+        f"binding_gate did not reject wrong type layout: rc={layout_rc} err={layout_err}",
+    )
+
+    # CORE-27 binding audit self-test (verifies layout/width/missing/optional/error-code detection + clean positive).
+    run_cmd(
+        gen_out,
+        "core27_binding_audit_selftest",
+        [python, "-B", str(HERE / "audit_script_bindings.py"), "--self-test"],
+        env,
+    )
+
     post_hashes = {fname: sha256_file(bindings_dir / fname) for fname in ("engine_c_api.h", "das_bindings.hpp", "DAS_GAME_API.md")}
     require(pre_hashes == post_hashes, "rejected build gate mutated previously generated binding files!")
 
@@ -767,6 +800,8 @@ def run_stage1_and_stage2(
         "bindingGateRejectTombstoneReuseExit": tomb_rc,
         "bindingGateRejectBrokenMethodExit": method_rc,
         "bindingGateRejectDupNameExit": dup_rc,
+        "bindingGateRejectWrongLayoutExit": layout_rc,
+        "core27AuditSelfTest": "PASS",
         "generatePyRejectMalformedExit": gen_neg_rc,
         "oldBindingsUnchangedAfterRejection": True,
         "bindingGeneratorUnitTests": int(m_bg.group(1)),

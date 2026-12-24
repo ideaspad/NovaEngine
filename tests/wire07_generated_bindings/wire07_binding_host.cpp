@@ -390,6 +390,12 @@ bool AuditGeneratedTableAgainstClassDb(const ClassDB& db, TypeID typeId, bool& o
                           "generated TypeBinding header/counts diverged from ClassDB");
         return false;
     }
+    if (rType->size != gType.size || rType->alignment != gType.alignment ||
+        rType->isTriviallyRelocatable != gType.trivially_relocatable) {
+        WriteMismatchDiag(outFirstMismatch, ErrorCode::IncompatibleContent, 0u,
+                          "generated TypeBinding layout (size/alignment/relocatable) diverged from ClassDB");
+        return false;
+    }
 
     bool propsOk = true;
     for (uint32_t i = 0u; i < gType.property_count; ++i) {
@@ -931,6 +937,25 @@ Result<Wire07CompatProbeResult> Wire07BindingHost::ProbeSchemaCompatibilityRejec
         const bool tsRej = RegisterWire07Schema(candTs, m_impl->allocator, {}, optTs).Code() == ErrorCode::InvalidArgument;
 
         out.duplicateNameRegisterRejected = dupRej && zeroRej && tsRej;
+    }
+
+    // 4f. Type layout mismatch (size/alignment drift) rejected pre-activation against compiled das_bindings.hpp.
+    {
+        ClassDB candLayout(m_impl->allocator);
+        Wire07SchemaOptions optLayout{};
+        optLayout.corruptTypeLayout = true;
+        Result<TypeID> regLayout = RegisterWire07Schema(candLayout, m_impl->allocator, {}, optLayout);
+        if (regLayout.IsOk()) {
+            bool pOk = false;
+            bool mOk = false;
+            bool eOk = false;
+            Wire07Diag layoutDiag{};
+            const bool auditOk =
+                AuditGeneratedTableAgainstClassDb(candLayout, regLayout.Value(), pOk, mOk, eOk, &layoutDiag);
+            out.layoutMismatchRejected =
+                !auditOk && layoutDiag.code == ErrorCode::IncompatibleContent &&
+                strstr(layoutDiag.detail, "layout") != nullptr;
+        }
     }
 
     // 5. Try to prepare a real daScript candidate whose schema omits required Save field hp (1002),

@@ -443,7 +443,8 @@ void RunWire07MainSuite(const DasScriptFile& hudLogic, const DasScriptFile& drop
         CHECK("WIRE07-03", cp.dropRequiredHpRejected && cp.dropRequiredScoreRejected && cp.dropSaveFlagRejected &&
                                cp.retypeHpRejected && cp.retypeScoreI32ToU32Rejected && cp.reuseTombstoneRejected &&
                                cp.dropTombstoneRejected && cp.breakMethodSigRejected &&
-                               cp.staleHeaderMismatchRejected && cp.duplicateNameRegisterRejected &&
+                               cp.staleHeaderMismatchRejected && cp.layoutMismatchRejected &&
+                               cp.duplicateNameRegisterRejected &&
                                cp.droppedScriptCandidateRejected && cp.firstMismatchFieldId == UINT64_C(1001) &&
                                cp.dropRequiredHpError == ErrorCode::IncompatibleContent);
         CHECK("WIRE07-03", host.ActiveProgramVersion() == 1u && host.ActiveFieldCount() == 6u);
@@ -475,8 +476,8 @@ void RunWire07MainSuite(const DasScriptFile& hudLogic, const DasScriptFile& drop
                           false, false);
 
         printf("PASS WIRE07-03 compat_drop_hp_rej=1 compat_drop_score_rej=1 compat_save_rej=1 compat_retype_rej=1 "
-               "compat_i32_u32_rej=1 compat_tomb_reuse_rej=1 compat_method_sig_rej=1 stale_hdr_rej=1 dup_reg_rej=1 "
-               "script_drop_rej=1 old_binding_score=%lld old_binding_rating=%lld\n",
+               "compat_i32_u32_rej=1 compat_tomb_reuse_rej=1 compat_method_sig_rej=1 stale_hdr_rej=1 layout_rej=1 "
+               "dup_reg_rej=1 script_drop_rej=1 old_binding_score=%lld old_binding_rating=%lld\n",
                static_cast<long long>(postRejectScore), static_cast<long long>(postRejectRating));
 
         // ---- WIRE07-04: Multi-Step Deterministic Endurance with Deferred Geometry Reclaim ----

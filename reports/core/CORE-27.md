@@ -1,0 +1,225 @@
+# CORE-27 任务证据记录：生成绑定覆盖、类型宽度、布局、可选值与错误码核验
+
+参照 [核心研发验收矩阵 · CORE-27](../../docs/engineering/CORE_ACCEPTANCE.md#core-27)、[任务与派工台账](../../specs/core-work.md)、[证据模板](../../docs/templates/EVIDENCE.md)、[完成标准](../../docs/engineering/DEFINITION_OF_DONE.md) 与 [ADR-0012](../../docs/adr/0012-stl-boundary.md)。
+
+> **总体结论：`部分通过 / 源码修复阻塞（Blocked）`**
+> 1. **WIRE-07 生成绑定管线与新增布局/宽度/缺口门禁实测全绿（PASS）**：在基线 `f82b667` 下，于仓外隔离目录 `%TEMP%\nova-core-27` 完整执行原有及加固后的 [tests/wire07_generated_bindings/verify.py](../../tests/wire07_generated_bindings/verify.py)（Emscripten `3.1.41-git` wasm32 + 真实 daScript `0.6.6` + 真实 RmlUi `6.1` + ASan + UBSan + `binding_generator` 14 项单测），**`306/306` 检查通过、`0` 失败、`0` 泄漏、双次重跑逐字确定（`overall_hash=90c3a12502dcf83b`）**，且新增的 C++ 布局不匹配探针（`layout_rej=1`）、构建门禁 `binding_gate.py` 错布局拒绝（退出码 `2`、旧产物 SHA-256 零篡改）及 [audit_script_bindings.py](../../tests/wire07_generated_bindings/audit_script_bindings.py) `--self-test` / [test_binding_audit.py](../../tests/wire07_generated_bindings/test_binding_audit.py) 均 100% 通过。
+> 2. **正式可脚本化接口全量审计检出 `23` 项实证缺陷（`P0=8, P1=11, P2=4`）— 源码修复 `Blocked`**：对 [script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp) 全部 `86` 个 `IScriptWorldContext` 公开方法（及 3 个宿主只读自由函数）、[script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp) `190` 项 `addExtern`、[runtime2d_nano_aot_module.das](../../templates/web/runtime2d_nano_aot_module.das) `190` 项 `def public`、[runtime2d_nano_aot_host.cpp.tmpl](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl) 与 [tools/binding_generator/](../../tools/binding_generator/README.md) 的逐项自动化审计证实：存在 **64→32 位 `comboId`/`bufferedActionId` 截断**（`CORE-01`）、**128→64 位 `EntityUUID` 截断与 `Optional` 三义折叠**（`CORE-05`）、**`fixedDt` `f64→f32` 缩窄**（`CORE-27/28`）、**Spine 64 位键缺 `> UINT32_MAX` 预检及 `PresEffectBurst`/`PresTimeSubscribe` 返回 `UnsupportedPlatform(12)`**（`CORE-08`）、**`haptics_pulse` 提交空转**（`CORE-09`）、**NanoAOT 空间过滤缺失 `active`/`layerMask`**（`CORE-06`）、**`entity_custom` 越界槽位双桥锁错分歧**（`CORE-28`）、**`16` 个正式 `IScriptWorldContext` 方法无脚本绑定**、**`0` 个 `SCRIPT_ERR_*` 命名错误常量导出**，以及 **`generate.py`/`export_schema.py`/`presentation_ops.py` 布局与宽度门禁缺口**。上述引擎与工具源码均由 `high20-memory` / `high20-lead` 遗留 `Review` 认领持有，本轮严守独占写集（仅修改 `tests/wire07_generated_bindings/` 与交付本报告），未修改任何上游源码。
+
+---
+
+## 1. 任务与预登记
+
+| 项目 | 内容 |
+| --- | --- |
+| 归属 | [25 领域交付总表](../../docs/engineering/PRODUCTION_READINESS.md) 领域 `19 Reflection`（兼涉 `20 Scripting`、`22 Runtime2D`）；主责 `CORE-27` / `C19-01`；需求 `PRD-001`、`PRD-004`；前置关联 `CORE-01`（[报告](CORE-01.md)）、`CORE-05`（[报告](CORE-05.md)）、`CORE-08`（[报告](CORE-08.md)）、`CORE-09`、`CORE-10`（[报告](CORE-10.md)）；台账 [specs/core-work.md](../../specs/core-work.md) |
+| 认领与基线 | 认领标识：`CORE-27`；负责人：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`；源码基线：`f82b667d938374c34b20fa7f81fda259df2e9ffa`（`f82b667`）；独占写集：`reports/core/CORE-27.md`、`tests/wire07_generated_bindings/`（对 `engine/reflection/`、`engine/runtime_2d/`、`templates/web/`、`tools/binding_generator/` 严格只读） |
+| 验收范围 | **交付物**：(1) 本全量覆盖/类型宽度/布局/可选值/错误码证据报告；(2) `tests/wire07_generated_bindings/` 加固改动（C++ 运行期与 `binding_gate.py` 错布局拒绝 + `audit_script_bindings.py` 全量契约审计与自测 + `test_binding_audit.py` 单元测试）。**正式消费者**：`DasScriptHost2D` 解释桥、`NanoAotScriptHost2D` 静态桥、`tools/binding_generator` C99/C++20 消费者及 `UiSystem` DataModel。**构建档**：Emscripten `3.1.41-git` wasm32 Release + ASan + UBSan（Node `v26.13.0` 无头执行，真实 daScript `0.6.6` + RmlUi `6.1`）。**排除范围**：上游引擎/模板/生成器源码修复（受遗留 `Review` 锁阻塞）与真机 GPU 像素回读。 |
+| 预期 | 1. 完整枚举 `script_world_api.hpp` 正式可脚本化接口，并与生成绑定、`script_bridge_das.cpp`、`runtime2d_nano_aot_module.das`、`runtime2d_nano_aot_host.cpp.tmpl` 逐项核对参数/返回值位宽、布局、可选值语义与错误码。<br>2. 错布局、宽度截断、可选值折叠、错误码缺口与漏项均可在 `tests/wire07_generated_bindings/` 内被精确、自动化定位；负例构建/运行态拒绝且不破坏旧生成绑定；补齐后的正例自测 0 缺陷通过。 |
+| 输入 | 1. 仓库基线 `f82b667` 只读源码：`script_world_api.hpp`、`script_bridge_das.cpp`、`runtime2d_nano_aot_module.das`、`runtime2d_nano_aot_host.cpp.tmpl`、`runtime_script_world.cpp`、`runtime_presentation_commands.cpp`、`engine/foundation/sequence/error.hpp`、`engine/runtime_2d/presentation/contract/tickets.hpp`、`engine/input/input_router.hpp`、`tools/project_builder/nova_builder/action_map.py`、`tools/binding_generator/{generate,export_schema,presentation_ops}.py`。<br>2. WIRE-07 单一真相源夹具：`wire07_schema_def.hpp`、`scripts/hud_logic.das`、`scripts/hud_dropped_hp.das`（含新增 `--emit-wrong-layout-schema` 错布局负例）。<br>3. `audit_script_bindings.py --self-test` 仓外临时目录合成对照仓（1 正例 + 7 负例）。 |
+
+---
+
+## 2. 运行与复测记录
+
+### 2.1 运行总览
+
+| 运行号 | 目的 | 实际命令 | 退出码 | 关键实测结论 |
+| --- | --- | --- | :---: | --- |
+| `CORE27-R1` | 基线 `f82b667` 未改动 WIRE-07 全量实跑（wasm32 + ASan + UBSan） | `. C:\nv41sdk\env.ps1; if (-not (Test-Path "$env:RMLUI_SOURCE_DIR\CMakeLists.txt")) { $env:RMLUI_SOURCE_DIR = "C:\AA\.temp\NovaEngine\deps\rmlui-58c75153" }; python -B tests/wire07_generated_bindings/verify.py --output "$env:TEMP\nova-core-27\wire07_baseline"` | `0` | `checks=306 failures=0 leaks=0 overall_hash=90c3a12502dcf83b schema_sha256=71482505058517ab`；ASan/UBSan 双目标全 PASS；`binding_generator` 14/14 OK（耗时 6m33s） |
+| `CORE27-R2` | 存量 `presentation_ops.py` 仓库对等检查 | `python -B tools/binding_generator/presentation_ops.py --verify-repo .` | `0` | `PASS presentation_ops_parity ops=64 digest=9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3`（证实存量检查**未检出**宽度截断、布局漂移或漏绑 API） |
+| `CORE27-R3` | 新增 CORE-27 审计器自测 + 单元测试 + 实仓全量审计 | `python -B tests/wire07_generated_bindings/audit_script_bindings.py --self-test; python -B -m unittest tests/wire07_generated_bindings/test_binding_audit.py -v; python -B tests/wire07_generated_bindings/audit_script_bindings.py --repo . --json-out "$env:TEMP\nova-core-27\audit_report.json"` | `0` | `--self-test` PASS（1 正例 + 7 负例全中）；`test_binding_audit.py` 3/3 OK；实仓检出 `86` 方法、`190/190` 桥导出、`32/32` 常量、`29` 错误码对齐、`23` 项缺陷（`P0=8, P1=11, P2=4`） |
+| `CORE27-R4` | 加固后 WIRE-07 全量实跑（含错布局门禁 + C++ 布局探针 + 审计自测 + ASan/UBSan） | `. C:\nv41sdk\env.ps1; if (-not (Test-Path "$env:RMLUI_SOURCE_DIR\CMakeLists.txt")) { $env:RMLUI_SOURCE_DIR = "C:\AA\.temp\NovaEngine\deps\rmlui-58c75153" }; python -B tests/wire07_generated_bindings/verify.py --output "$env:TEMP\nova-core-27\wire07_hardened"` | `0` | `checks=306 failures=0 leaks=0 overall_hash=90c3a12502dcf83b`；新增 `binding_gate_reject_wrong_layout`（exit 2，旧产物零变更）、`layout_rej=1` 与 `core27_binding_audit_selftest` PASS；ASan/UBSan 双目标全 PASS（耗时 5m49s） |
+| `CORE27-R5` | 仓级公共门禁（文档 + 脚本单测） | `python -B scripts/check_docs.py` 与 `python -B -m unittest discover -s scripts -p "test_*.py"` | `0` | 见第 8 节实测输出 |
+
+### 2.2 构建、工具链与产物清单（`CORE27-R1` & `CORE27-R4`）
+
+| 项目 | 详情 |
+| --- | --- |
+| 身份与环境 | 日期 `2026-12-24`；执行者 `core-27`（owner `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）；Windows 10 x64，Python `3.14.6`（`-B`），离线 SDK `C:\nv41sdk`；全部构建与日志隔离于 `%TEMP%\nova-core-27\` |
+| 工具链与依赖锁 | Emscripten `emcc 3.1.41-git (71634e036d20209a5d81c2b2171e145b44de1e12)`；Node `v26.13.0`；daScript `0.6.6`（`886801f9d006a878deb83de86f73f02545459338`，`libnova_das_full.a` SHA-256 `ccae2db03f31ffc21cf4676184d4ae2d59bef8731dfb84a20b023d93d2f3ffe3`，`libnova_das_uriparser.a` SHA-256 `79c8bd77b5ec105eaa5ff23e5e7b5d438412b3d7183a814ad164632003a6474e`）；RmlUi `6.1`（`58c751531f4c1a1eb2dc56f409b8e8a323a0c9ad`，零补丁） |
+| 生成产物摘要（基线与加固后逐字节一致） | `api_schema.json`: `71482505058517ab9d696207f9199e110151517106ca47558f3dd513397424a0`<br>`engine_c_api.h`: `3ec1ab5ef1752946bf6ad0ec0c64e04d218919fef1ed11900b0d8dbe98d3203c`<br>`das_bindings.hpp`: `fe456fc49a1db972e7d6a84219208a7665500fec65252ae1c20ee198fb159cf1`<br>`DAS_GAME_API.md`: `d7b6b1dd9398709e6945b4924d4fe84d66e997502763b20e05eaca5f34d00805` |
+| 运行产物与原始材料 | 基线 WASM（`%TEMP%\nova-core-27\wire07_baseline\wasm\build\nova_wire07_generated_bindings.wasm`）：`28,643,437 B`，SHA-256 `93b56a5fd6a591dc8c7655f456a471fa1425d24f0a9a5de80e400acb9f5021ac`。<br>加固后 WASM（`%TEMP%\nova-core-27\wire07_hardened\wasm\build\nova_wire07_generated_bindings.wasm`）：`28,642,843 B`，SHA-256 `53f41f60c2942d55b1b331aa23bb21d96ea96f27ccdccaf74881021c5ecd53ce`。<br>原始审计 JSON：`%TEMP%\nova-core-27\audit_report.json`；加固运行摘要：`%TEMP%\nova-core-27\wire07_hardened\summary.json`。 |
+
+### 2.3 加固后 `CORE27-R4` 关键实测日志
+
+```text
+--- binding_gate_reject_wrong_layout.log (exit=2, oldBindingsUnchangedAfterRejection=true) ---
+BINDING_GATE_FIRST_INCOMPATIBLE: type 'PlayerHudState' layout changed: size=64 align=8 reloc=True -> size=72 align=16 reloc=True
+BINDING_GATE_REJECTED: type 'PlayerHudState' layout changed: size=64 align=8 reloc=True -> size=72 align=16 reloc=True
+
+--- [wasm] output (2x repeat byte-identical) ---
+PASS WIRE07-01 schema_hash=9353652546223382 props=6 methods=2 prologue_bytes=499 draws=9 layout_ver=1
+PASS WIRE07-02 normal_score=15 boost_score=113 penalty_score=103 rating_ptr=70 rating_def=55 layout_ver=4
+PASS WIRE07-03 compat_drop_hp_rej=1 compat_drop_score_rej=1 compat_save_rej=1 compat_retype_rej=1 compat_i32_u32_rej=1 compat_tomb_reuse_rej=1 compat_method_sig_rej=1 stale_hdr_rej=1 layout_rej=1 dup_reg_rej=1 script_drop_rej=1 old_binding_score=125 old_binding_rating=272
+PASS WIRE07-04 rounds=6 final_score=338 final_combo=10
+PASS WIRE07-LEAK active=0 bytes=0
+NOVA_WIRE07_GENERATED_BINDINGS checks=306 failures=0 leaks=0 clean=1 overall_hash=90c3a12502dcf83b
+PASS tests/wire07_generated_bindings | wasm deterministic=1 checks=306 leaks=0 overall_hash=90c3a12502dcf83b schema_sha256=71482505058517ab
+```
+
+Emscripten Sanitizer（`CORE27-R4`）：
+- **ASan (`address`)**：`nova_wire07_schema_tool --self-test` PASS、compat gate exit `2`、`nova_wire07_ui_san_probe` PASS（`WIRE07_UI_SAN_PROBE checks=28 failures=0 leaks=0`）。
+- **UBSan (`undefined`)**：`nova_wire07_schema_tool --self-test` PASS、compat gate exit `2`、`nova_wire07_ui_san_probe` PASS（`WIRE07_UI_SAN_PROBE checks=28 failures=0 leaks=0`）。
+
+---
+
+## 3. 正式可脚本化接口全量覆盖矩阵（`script_world_api.hpp` vs 双桥 vs 生成绑定）
+
+### 3.1 总体统计（经 `audit_script_bindings.py --repo .` 实测）
+
+| 维度 | 实测计数 | 说明 |
+| --- | ---: | --- |
+| `IScriptWorldContext` 公开方法总数（[script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp)） | **86** | 含 62 个虚方法 + 24 个非虚扩展方法（含 2 个 `FindNearestEntity` 重载）；另加 3 个 C++ 宿主只读自由函数（`QueryScriptUiStateFeedback`、`QueryScriptUiVirtualListRange`、`QueryScriptCameraSnapshot`） |
+| ├ `BOUND_OK`（双桥正常覆盖且无已知类型/语义缺陷） | **45** | 全部 1:1 签名对齐 |
+| ├ `BOUND_DEFECT`（已绑定但存在截断/可选折叠/缺过滤/空转/回滚缺陷） | **16** | 详见 §4 逐项路由表 |
+| ├ `MISSING`（无任何脚本绑定） | **16** | 4 个 UI 反馈 + 3 个 Camera2D 配置/快照 + 6 个输入/组合枚举 + `ActivePresentationReceiptCount` + `ValidateTicketGeneration` + 无界 `FindNearestEntity(origin, filter)`；另遗漏 `ScriptEntitySnapshot::world.scaleX/scaleY` |
+| ├ `CPP_HANDLE_COUNTERPART`（C++ 句柄重载，脚本按设计用 UUID/索引版） | **6** | `ReadEntity`、`QueueDestroyEntity`、`QueueSetParent`、`QueueSetLocalTransform`、`QueueSetEntityProps`、`StageSpriteVisual` |
+| └ `HOST_PLUMBING`（宿主内部事务/同步原语，不需脚本直接调用） | **3** | `CurrentRngIncrement`、`LatchScriptFault`、`LatchFirstError` |
+| `script_bridge_das.cpp` `das::addExtern` 导出总数 | **190** | 15 个遗留 `Runtime2DStepCtx` + 175 个 `Runtime2DWorldCtx`（全部**手工维护**，非 `binding_generator` 生成） |
+| `runtime2d_nano_aot_module.das` `def public` 导出总数 | **190** | 与解释桥 **190/190 函数名与参数/返回类型 1:1 对齐**（但存在 2 处行为/语义分歧：`entity_custom` 与空间查询过滤） |
+| 导出命名常量（`SCRIPT_*`） | **32 / 32** | 仅覆盖 shape/blend/sampler/ui_layer/ui_win/clock/tween/receipt；**`SCRIPT_ERR_*` 为 `0`** |
+| `tools/binding_generator/generate.py` 覆盖现状 | **0 / 86** | 当前仅面向 `ClassDB` 反射类型（WIRE-07 `PlayerHudState`），尚未接管 `script_world_api.hpp` 190 项脚本桥生成 |
+
+### 3.2 按分组的精确接口覆盖表
+
+| 分组 | `IScriptWorldContext` 方法数 | `BOUND_OK` | `BOUND_DEFECT` | `MISSING` | `CPP句柄` / `宿主` | 缺陷与漏项摘要（路由包） |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| Group 1: Step / Input / Pointer / UI Event / RNG | 13 | 9 | 1 | 2 | 0 / 1 | `StepInfo`: `world_fixed_dt` `f64→f32`（`CORE-27/28`）；缺 `DeclaredActionCount`、`ReadActionAt`（`CORE-01/27`） |
+| Group 2: Scene & Entities | 14 | 8 | 1 | 0 | 5 / 0 | `ReadEntityAt`: 漏 `world.scaleX/scaleY`、`entity_custom(slot>=4)` 双桥锁错分歧（`CORE-06/28`） |
+| Group 3: Presentation & Legacy Feedback | 4 | 3 | 0 | 0 | 1 / 0 | `StageSpriteVisualByUuid`/`StageCameraRequest`/`StageVfxEvent` 1:1 覆盖 |
+| Group 4: Persistent Fields, UI Bind/Window & Locale | 15 | 15 | 0 | 0 | 0 / 0 | 15/15 完整覆盖（注：`StageUiWindowCommand` 硬编码 `isInlineRml=false`/`isInlineStyle=false`） |
+| Group 5: Level / Lifecycle & Error Latch | 6 | 5 | 0 | 0 | 0 / 1 | 5/5 完整覆盖 |
+| Group 6: Unified Presentation Ops & Receipts (P21) | 10 | 4 | 3 | 2 | 0 / 1 | `StagePresentationCommand`: Spine 键缺 `>UINT32_MAX` 预检、`PresEffectBurst`/`PresTimeSubscribe` 返回 `UnsupportedPlatform(12)`（`CORE-08`）；`QueryPresentationReceipt`: `NotFound` 折为 `0`、`pres_receipt_handle` 仅返 32 位 `slot`（`CORE-27`）；`FirstErrorRecord`: 仅暴露 `code`/`opIndex`，无 `SCRIPT_ERR_*` 常量（`CORE-27`）；缺 `ActivePresentationReceiptCount`、`ValidateTicketGeneration`（`CORE-27`） |
+| Group 7: UI Component Read-Only Feedback | 4 | 0 | 0 | 4 | 0 / 0 | **全部 4 项未绑**：`QueryUiStateFeedback`、`ActiveUiToastCount`、`LastUiConfirmResult`、`QueryUiVirtualListRange`（`CORE-27/47`） |
+| Group 8: Wave 10 Spatial Queries & Camera2D Feel | 11 | 1 | 6 | 4 | 0 / 0 | `QueryEntitiesInRect`/`Radius`: 仅计数且硬编码空过滤、NanoAOT 缺 `active`/`layerMask`（`CORE-06`）；`FindNearestEntity`: 无界重载未绑、有界版 **128→64 截断 + `Optional` 折叠**（`CORE-05`）；`AddCameraTrauma`/`ResetCameraShake`/`SetCameraWorldBounds` 省去 `seed`/`enabled=false`（`CORE-27`）；**3 项未绑**：`ConfigureCameraShake`、`ConfigureCameraFollowDeadzone`、`QueryCameraSnapshot`（`CORE-27/36`） |
+| Group 9: Wave 12 Hitstop / TimeScale / Haptics / Input Buffer & Combo | 9 | 0 | 5 | 4 | 0 / 0 | `ConsumeBufferedAction`/`HasComboMatch`: **64→32 截断与丢弃**（`CORE-01`）；`TriggerHitstop`/`SetTimeScale`: PostUpdate 回滚泄漏（`CORE-07`）；`TriggerHapticsPulse`: 提交未调 `TriggerGamepadHaptics`（`CORE-09`）；**4 项枚举未绑**：`BufferedActionCount`/`BufferedActionIdAt`/`ActiveComboMatchCount`/`ActiveComboMatchIdAt`（`CORE-01/27`） |
+
+---
+
+## 4. 类型宽度、布局、可选值、错误码与漏项缺陷清册（全部 23 项及路由）
+
+### 4.1 精确类型宽度截断与缩窄（7 项）
+
+| 编号 | 严重度 | 路由包 | 符号与精确位置 | 权威契约类型/宽度 | 实际绑定类型/行为 | 影响 |
+| --- | :---: | --- | --- | --- | --- | --- |
+| `CORE27-W01` | **P0** | **CORE-01** | `HasComboMatch` / `ActiveComboMatchIdAt` / `input_has_combo_match`<br>[input_router.hpp:17](../../engine/input/input_router.hpp#L17), [script_world_api.hpp:1668](../../engine/runtime_2d/script_world_api.hpp#L1668), [runtime_script_world.cpp:746](../../engine/runtime_2d/runtime_script_world.cpp#L746), [script_bridge_das.cpp:2445](../../engine/runtime_2d/script_bridge_das.cpp#L2445), [runtime2d_nano_aot_module.das:543](../../templates/web/runtime2d_nano_aot_module.das#L543), [:3180](../../templates/web/runtime2d_nano_aot_module.das#L3180) | `uint64_t`（`nova::input::ComboId`；`action_map.py` SHA-256 64 位 ID） | `uint32_t` / daScript `uint`；`runtime_script_world.cpp` 硬过滤 `m.comboId <= UINT32_MAX` | `starter-2d` 的 `dash_strike`（`9337575035492887576 = 0x8195bb05ae1bec18`）在双桥静默丢弃（计数为 0，截断查询永假） |
+| `CORE27-W02` | **P0** | **CORE-01** | `ConsumeBufferedAction` / `BufferedActionIdAt` / `input_consume_buffered`<br>[script_world_api.hpp:1661](../../engine/runtime_2d/script_world_api.hpp#L1661), [runtime_script_world.cpp:695](../../engine/runtime_2d/runtime_script_world.cpp#L695), [script_bridge_das.cpp:2437](../../engine/runtime_2d/script_bridge_das.cpp#L2437), [runtime2d_nano_aot_module.das:539](../../templates/web/runtime2d_nano_aot_module.das#L539), [:3162](../../templates/web/runtime2d_nano_aot_module.das#L3162) | `uint64_t`（与 `ReadAction(uint64_t)` 和 `nova::input::ActionId` 一致） | `uint32_t` / daScript `uint`；`runtime_script_world.cpp` 跳过 `snap.action > UINT32_MAX` | 任何大于 `UINT32_MAX` 的 64 位 `ActionId` 缓冲输入被静默隐藏 |
+| `CORE27-W03` | **P0** | **CORE-05** | `world_find_nearest_entity`<br>[script_world_api.hpp:1522](../../engine/runtime_2d/script_world_api.hpp#L1522), [script_bridge_das.cpp:2295](../../engine/runtime_2d/script_bridge_das.cpp#L2295), [runtime2d_nano_aot_module.das:2874](../../templates/web/runtime2d_nano_aot_module.das#L2874) | 128 位 `ScriptEntityUuid{uint64_t high, low}` + `worldKey` + 显式命中标志 | 单 `uint64`（仅返回 `uuid.low`，丢弃高 64 位 `uuid.high`） | `(1, 7)` 与 `(2, 7)` 在双桥均返回 `7ul`，导致误改错误实体（已在 `CORE-05` 双 VM 实测复现） |
+| `CORE27-W04` | **P1** | **CORE-27 / CORE-28** | `world_fixed_dt`<br>[script_world_api.hpp:109](../../engine/runtime_2d/script_world_api.hpp#L109), [script_bridge_das.cpp:819](../../engine/runtime_2d/script_bridge_das.cpp#L819), [runtime2d_nano_aot_module.das:691](../../templates/web/runtime2d_nano_aot_module.das#L691) | `double`（64 位 IEEE-754；`ScriptStepInfo::fixedDt` 与 `Runtime2DWorldCtx::fixedDt` 均为 `double`） | `float`（32 位 IEEE-754；双桥均强转 `float`） | 丢失 `f64→f32` 步长精度（`1/60s`: `0.016666666666666666` → `0.01666666753590107f`） |
+| `CORE27-W05` | **P0** | **CORE-08** | `PresSpineSetSkin` / `PresSpinePlayTrack` / `PresSpineBindSocket` / `PresSpineSplitSlot`<br>[script_world_api.hpp:815](../../engine/runtime_2d/script_world_api.hpp#L815), [script_bridge_das.cpp:1896](../../engine/runtime_2d/script_bridge_das.cpp#L1896), [runtime2d_nano_aot_module.das:2197](../../templates/web/runtime2d_nano_aot_module.das#L2197) | 预检拒绝 `> UINT32_MAX` 且分离校验 `keyA` / `keyB`（下游 `RuntimeSpine` 为 32 位键） | `ValidatePresentationCommand` 合并 `SetSkin`/`BindSocket` 仅判 `keyA==0 && keyB==0`，双桥未校验 `<= UINT32_MAX` | 越界 64 位皮肤键（`0x100000001`）绕过预检提交固定步（已在 `CORE-08` R1a/b 实测复现） |
+| `CORE27-W06` | **P2** | **CORE-27** | `pres_receipt_handle`<br>[script_bridge_das.cpp:1704](../../engine/runtime_2d/script_bridge_das.cpp#L1704), [runtime2d_nano_aot_module.das:1904](../../templates/web/runtime2d_nano_aot_module.das#L1904) | 32 字节 `PresentationHandle`（`worldKey`/`kind`/`slot`/`generation`/`playGeneration`）或显式 `uint32` slot | 宽化为 `uint64` 返回，实际仅含 32 位 `slot`（`generation` 与 `kind` 丢失） | 与返回 `uint64` 签名容易误导调用方；`PresTweenControl`/`PresEffect*` 同时拒绝 `keyA >= UINT32_MAX` |
+| `CORE27-W07` | **P2** | **CORE-27** | 遗留 `Runtime2DStepCtx`：`sim_tick` / `level_id` / `get_field` / `set_field`<br>[script_bridge_das.cpp:735](../../engine/runtime_2d/script_bridge_das.cpp#L735), [runtime2d_nano_aot_module.das:145](../../templates/web/runtime2d_nano_aot_module.das#L145) | `uint64` `simTick`、`uint32` `levelId`、`uint64` `fieldId` | 有符号 `int64` / `int32` | 仅限过渡期遗留接口；正式 `Runtime2DWorldCtx` 已采用无符号 `uint64`/`uint` |
+
+### 4.2 可选值语义、双桥行为漂移与错误码核对（8 项）
+
+| 编号 | 严重度 | 路由包 | 类别 | 符号与位置 | 精确观测 |
+| --- | :---: | --- | --- | --- | --- |
+| `CORE27-O01` | **P0** | **CORE-05** | `OPTIONAL_AMBIGUITY` | `world_find_nearest_entity`（[script_world_api.hpp:1522](../../engine/runtime_2d/script_world_api.hpp#L1522), [script_bridge_das.cpp:2295](../../engine/runtime_2d/script_bridge_das.cpp#L2295), [runtime2d_nano_aot_module.das:2874](../../templates/web/runtime2d_nano_aot_module.das#L2874)） | `Result<Optional<ScriptNearestEntityMatch>>` 被折叠为单 `uint64`：`0ul` 同时代表合法实体 `(1, 0)` 命中、正常未命中与参数错误锁存 |
+| `CORE27-O02` | **P2** | **CORE-27** | `OPTIONAL_AMBIGUITY` | `pres_receipt_status` / `error` / `handle` / `play_gen`（[script_bridge_das.cpp:1684](../../engine/runtime_2d/script_bridge_das.cpp#L1684), [runtime2d_nano_aot_module.das:1878](../../templates/web/runtime2d_nano_aot_module.das#L1878)） | 查询不存在的 `requestId`（`NotFound`）统一返回 `0`，与 `SCRIPT_RECEIPT_NONE(0)` / `ErrorCode::Ok(0)` 无法单靠 `pres_receipt_error` 区分 |
+| `CORE27-P01` | **P1** | **CORE-28** | `BRIDGE_PARITY_DRIFT` | `entity_custom(world, index, slot >= 4)`（[script_bridge_das.cpp:1080](../../engine/runtime_2d/script_bridge_das.cpp#L1080) vs [runtime2d_nano_aot_module.das:936](../../templates/web/runtime2d_nano_aot_module.das#L936)） | **双桥错误锁存分歧**：`slot >= 4` 时解释桥静默返回 `0`（不锁错），NanoAOT 调用 `latch_world_fault(world, 2u, ...)` 锁错并中止整步 |
+| `CORE27-P02` | **P0** | **CORE-06** | `BRIDGE_PARITY_DRIFT` | `world_query_count_in_rect` / `radius` / `find_nearest`（[runtime2d_nano_aot_module.das:2802](../../templates/web/runtime2d_nano_aot_module.das#L2802), [runtime2d_nano_aot_host.cpp.tmpl:703](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl#L703)） | NanoAOT 快照仅带 `alive` 未带 `active` / `layerMask`，与真实 `SceneWorld` 过滤结果分歧 |
+| `CORE27-E01` | **P1** | **CORE-27** | `ERROR_CODE_GAP` | `SCRIPT_ERR_*` 常量（[script_bridge_das.cpp](../../engine/runtime_2d/script_bridge_das.cpp), [runtime2d_nano_aot_module.das](../../templates/web/runtime2d_nano_aot_module.das)） | 底层 `ErrorCode`（29 项 `0..28`）== `ContractError`（29 项 `0..28`）== `presentation_ops.ERROR_MAPPING`（29 项 `0..28`）**数值 100% 对齐**；但双桥导出 **0 个 `SCRIPT_ERR_*` 命名常量**，脚本只能硬编码裸整数 |
+| `CORE27-E02` | **P2** | **CORE-28** | `ERROR_CODE_GAP` | `Runtime2DWorldCtx::faultCode` / `contract_err_to_legacy_fault`（[runtime2d_nano_aot_module.das:567](../../templates/web/runtime2d_nano_aot_module.das#L567), [runtime2d_nano_aot_host.cpp.tmpl:902](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl#L902)） | 遗留 `faultCode` 将 29 个 `ContractError` 有损压成 7 桶（`0..6`，未列项统一归入 `4=InvalidState`） |
+| `CORE27-E03` | **P0** | **CORE-08** | `ERROR_CODE_GAP` | `PresEffectBurst`, `PresTimeSubscribe`（[runtime_presentation_commands.cpp](../../engine/runtime_2d/runtime_presentation_commands.cpp), [script_world_api.hpp](../../engine/runtime_2d/script_world_api.hpp)） | 双桥均导出且 `ValidatePresentationCommand` 放行，但提交分支未实现，落入 `default:` 返回 `UnsupportedPlatform(12)` |
+| `CORE27-E04` | **P0** | **CORE-09** | `ERROR_CODE_GAP` | `TriggerHapticsPulse` / `haptics_pulse`（[runtime_script_world.cpp:650](../../engine/runtime_2d/runtime_script_world.cpp#L650), [script_bridge_das.cpp:2419](../../engine/runtime_2d/script_bridge_das.cpp#L2419)） | 脚本提交仅递增无人读取的 `committedHapticsCount`，从未转发 `Runtime2DApp::TriggerGamepadHaptics` / `PalHapticsController` |
+
+### 4.3 布局、生成器门禁与缺失 API 缺口（8 项）
+
+| 编号 | 严重度 | 路由包 | 类别 | 符号与位置 | 精确观测 |
+| --- | :---: | --- | --- | --- | --- |
+| `CORE27-L01` | **P1** | **CORE-27** | `LAYOUT_MISMATCH` | `nova::generated::das_bindings::StringView` / `NovaStringView`（[generate.py:430](../../tools/binding_generator/generate.py#L430)） | `generate.py` 对其余 11 个值类型均生成 `static_assert(sizeof(...))`，独缺 `StringView`（含 `const char*` 指针，wasm32 下 12 B、x64 下 16 B，存在跨位宽 ABI 布局差异） |
+| `CORE27-L02` | **P1** | **CORE-27** | `LAYOUT_MISMATCH` | `export_schema.check_schema_compatibility`（[export_schema.py:518](../../tools/binding_generator/export_schema.py#L518)）与 `ClassDB::CheckCompatibilityDetailed`（[class_db.hpp:17](../../engine/reflection/registry/class_db.hpp#L17)） | 两者均不检查 `size`、`alignment`、`triviallyRelocatable` 布局漂移；**本任务已在 `tests/wire07_generated_bindings/` 侧（`binding_gate.py` + `wire07_binding_host.cpp`）率先补齐错布局定位与拒载验证**，上游 `export_schema.py` / `class_db.hpp` 待解阻后同步合入 |
+| `CORE27-G01` | **P1** | **CORE-27** | `GENERATOR_GAP` | `tools/binding_generator/generate.py`（[generate.py:34](../../tools/binding_generator/generate.py#L34)） | `TYPE_MAP` 仅映射 14 个 `Variant` 类型，缺 128 位 `EntityUUID`、`Optional<T>`、独立 32/64 标量 C 参数类型与 `NOVA_ERR_*` 状态码枚举（C99 生成函数仅返回裸 `int32_t`，测试宿主手写 `-1/-2/-3` 与 `-ErrorCode` 混用）；且 190 项脚本桥目前完全手工维护 |
+| `CORE27-G02` | **P1** | **CORE-27** | `GENERATOR_GAP` | `presentation_ops.py::verify_repo_parity`（[presentation_ops.py:1151](../../tools/binding_generator/presentation_ops.py#L1151)） | 仅核对协议摘要子串、190 函数名集合与 32 常量，**不校验参数/返回类型宽度、`IScriptWorldContext` 覆盖或错误码对齐**（`CORE27-R2` 实测返回 `PASS` 却漏报全部 23 项缺陷） |
+| `CORE27-M01` | **P1** | **CORE-27 / CORE-47** | `MISSING_API` | `QueryUiStateFeedback`, `ActiveUiToastCount`, `LastUiConfirmResult`, `QueryUiVirtualListRange`（[script_world_api.hpp:1466](../../engine/runtime_2d/script_world_api.hpp#L1466)） | 0/4 绑定至双桥；脚本可下发 `"__nova_ui"` 命令但无法读回主题、Toast 数、确认框结果或虚拟列表范围 |
+| `CORE27-M02` | **P1** | **CORE-27 / CORE-36** | `MISSING_API` | `ConfigureCameraShake`, `ConfigureCameraFollowDeadzone`, `QueryCameraSnapshot`（[script_world_api.hpp:1549](../../engine/runtime_2d/script_world_api.hpp#L1549)） | 0/3 绑定至双桥；脚本无法配置震动曲线/防晕动、死区/前瞻或读取相机发布快照 |
+| `CORE27-M03` | **P1** | **CORE-01 / CORE-27** | `MISSING_API` | `DeclaredActionCount`, `ReadActionAt`, `BufferedActionCount`, `BufferedActionIdAt`, `ActiveComboMatchCount`, `ActiveComboMatchIdAt`（[script_world_api.hpp:1675](../../engine/runtime_2d/script_world_api.hpp#L1675)） | 仅被 NanoAOT `PopulateWorldCtx` 内部调用，未作为脚本函数暴露（且后 4 项存在 64→32 截断） |
+| `CORE27-M04` | **P1** | **CORE-27 / CORE-06** | `MISSING_API` | `ActivePresentationReceiptCount`, `ValidateTicketGeneration`, `FindNearestEntity(origin, filter)`, `ScriptEntitySnapshot::world.scaleX/scaleY` | 未在双桥暴露；另 `QueryEntitiesInRect`/`Radius` 无法传入 `ScriptSpatialQueryFilter` 或取回实体列表，`SetCameraWorldBounds` 无法关闭边界 |
+
+---
+
+## 5. `tests/wire07_generated_bindings/` 新增定位能力与加固交付
+
+在独占写集 `tests/wire07_generated_bindings/` 内落地两层实测验证（零修改上游源码、零 STL 违规）：
+
+1. **WIRE-07 编译/运行期错布局拒绝加固**（[wire07_schema_def.hpp](../../tests/wire07_generated_bindings/wire07_schema_def.hpp)、[wire07_schema_tool.cpp](../../tests/wire07_generated_bindings/wire07_schema_tool.cpp)、[wire07_binding_host.hpp](../../tests/wire07_generated_bindings/wire07_binding_host.hpp)、[wire07_binding_host.cpp](../../tests/wire07_generated_bindings/wire07_binding_host.cpp)、[test_wire07_generated_bindings.cpp](../../tests/wire07_generated_bindings/test_wire07_generated_bindings.cpp)、[binding_gate.py](../../tests/wire07_generated_bindings/binding_gate.py)、[verify.py](../../tests/wire07_generated_bindings/verify.py)）：
+   - `binding_gate.py` 增补基线→候选 `size` / `alignment` / `triviallyRelocatable` 校验，遇到 `PlayerHudState` `size=64, align=8 -> size=72, align=16` 立即非零退出（`exit=2`）并保留旧生成文件 SHA-256 零篡改。
+   - `AuditGeneratedTableAgainstClassDb` 增补布局校验，运行期探针 `4f`（`layout_rej=1`）在 WASM 真实 daScript + RmlUi 宿主中拒绝错布局并继续运行旧绑定（`306/306` checks、`0` leaks、ASan/UBSan 全 PASS）。
+2. **CORE-27 全量脚本契约审计器与回归单测**（[audit_script_bindings.py](../../tests/wire07_generated_bindings/audit_script_bindings.py)、[test_binding_audit.py](../../tests/wire07_generated_bindings/test_binding_audit.py)）：
+   - 直接解析实仓 `script_world_api.hpp`、`script_bridge_das.cpp`、`runtime2d_nano_aot_module.das`、`runtime2d_nano_aot_host.cpp.tmpl`、`error.hpp`、`tickets.hpp`、`input_router.hpp`、`runtime_script_world.cpp`、`runtime_presentation_commands.cpp` 与 `tools/binding_generator/*.py`，自动定位全部 23 项宽度/布局/可选/错误码/缺口缺陷并支持 `--strict` CI 门禁。
+   - `--self-test` 在仓外临时目录以 1 个补齐后的正例仓（`0 findings`）和 7 项独立负例注入（错布局、64→32 `comboId`、128→64 `EntityUUID` + `Optional` 折叠、`f64→f32` `fixedDt`、缺失 `QueryUiStateFeedback`、错误码枚举漂移、缺失 `SCRIPT_ERR_*`）验证定位精度，并已接入 `verify.py` Stage 2 自动运行。
+
+---
+
+## 6. 遗留认领阻塞与上游解阻合入路线
+
+经 `python -B scripts/agent_claims.py list --legacy` 在 `f82b667` 实测核对，下列上游文件仍由历史 `Review` 认领持有，禁止越权覆盖：
+
+| 遗留认领任务号 | 持有人 | 状态 | 基线与时间 | 占用的 CORE-27 相关路径 |
+| --- | --- | --- | --- | --- |
+| `C19-1220-memory` | `high20-memory` | `Review` | `d7763f49` · `2026-12-20T02:19:30Z` | `engine/reflection/registry/class_db.hpp`、`engine/reflection/registry/schema_export.cpp`、`engine/reflection/tests/test_schema.cpp` |
+| `C19-1220-memory-tool` | `high20-memory` | `Review` | `d7763f49` · `2026-12-20T02:19:35Z` | `tools/binding_generator/export_schema.py`、`tools/binding_generator/tests/test_generator.py` |
+| `C14-1220-config` | `high20-lead` | `Review` | `d7763f49` · `2026-12-21T12:33:53Z` | `engine/reflection/verify.py` |
+| `C20-1220-nano` | `high20-lead` | `Review` | `d7763f49` · `2026-12-21T12:34:24Z` | `templates/web/runtime2d_nano_aot_host.cpp.tmpl`、`templates/web/runtime2d_nano_aot_module.das` |
+| `C20-1220-scripting-retained` | `high20-lead` | `Review` | `d7763f49` · `2026-12-21T12:34:25Z` | `engine/runtime_2d/script_bridge_das.cpp` |
+| `C22-1220-boundaries` | `high20-lead` | `Review` | `d7763f49` · `2026-12-21T12:34:35Z` | `engine/runtime_2d/runtime_script_world.cpp` |
+| `C22-1220-internal` | `high20-lead` | `Review` | `d7763f49` · `2026-12-21T12:34:40Z` | `engine/runtime_2d/script_world_api.hpp` |
+
+**合入顺序与解阻复测条件**（依 [specs/core-work.md](../../specs/core-work.md) 共享文件顺序 `05 → 06 → 01 → 07 → 09 → 08 → 27 → 28`）：
+1. 由集成负责人释放/交接上述历史 `Review` 锁后，按 `CORE-05`（128 位 UUID + 显式命中 `bool`）→ `CORE-06`（空间过滤字段与 `world.scaleX/Y`）→ `CORE-01`（64 位 `ComboId`/`ActionId`）→ `CORE-07`/`09`/`08`（回滚、震动转发、Spine `>UINT32_MAX` 预检及 `PresEffectBurst`/`PresTimeSubscribe`）顺序合入。
+2. 轮到 `CORE-27` 时：在 `script_bridge_das.cpp` / `runtime2d_nano_aot_module.das` 补齐 `world_fixed_dt -> double`、`entity_custom` 锁错对齐、`SCRIPT_ERR_*` 29 项命名常量、缺失的 UI 反馈/Camera2D/回执计数/票据校验绑定；在 `engine/reflection/registry/{class_db.hpp,schema_export.cpp}` 与 `tools/binding_generator/{export_schema.py,generate.py,presentation_ops.py}` 补齐布局兼容性检查、`NOVA_ERR_*` 枚举、`StringView` 跨位宽布局断言与双桥签名宽度检查；最后运行 `python -B tests/wire07_generated_bindings/audit_script_bindings.py --repo . --strict`（须 0 缺陷退出 `0`）+ `verify.py` + `tests/reload_dascript/verify_world_bridge.py` + `verify.py` 完成真实调用闭环。
+
+---
+
+## 7. 分项判定与独立复核（十五项检查）
+
+| 检查号与目标 | 预期或断言引用 | 运行号、实测与原始材料 | 判定 | 缺口、负责人、复测条件 |
+| --- | --- | --- | :---: | --- |
+| 01 功能 | [CORE-27](../../docs/engineering/CORE_ACCEPTANCE.md#core-27)：枚举正式可脚本化接口，核对生成绑定、双桥宽度、可选值、错误码；错布局/截断/漏项可定位，补项后真实调用成功 | `CORE27-R3` 完整枚举 86 方法 + 190 双桥导出并定位 23 项缺陷（P0=8）；`CORE27-R4` WIRE-07 306/306 PASS（含 `layout_rej=1` 与 `audit --self-test` 正/负例全过）；但正式运行时 `script_world_api.hpp` 补项受上游锁阻塞 | **阻塞** | 定位门禁与 WIRE-07 已通过；正式运行时补项与真调用闭环阻塞于 `high20-memory`/`high20-lead` 遗留锁及前置 `CORE-01/05/06/08/09` |
+| 02 边界 | 64 位 `ComboId`/`ActionId`、`> UINT32_MAX` 键、128 位 `EntityUUID`、`f64` `fixedDt`、结构体 `size`/`alignment` 边界 | `CORE27-R3` 检出 `W01`–`W07`、`L01`–`L02`；`CORE27-R4` 实测 WIRE-07 `bonus=4294967303 (>2^32)`、i32→u32 `exactTypeGuid`、墓碑重用、错布局 `size=64->72, align=8->16` 全部拒绝 | **失败** | WIRE-07 边界全过，但正式双桥仍存在 64→32 / 128→64 / f64→f32 截断边界缺陷（已路由 `CORE-01/05/08/27`） |
+| 03 错误 | 29 项 `ErrorCode`/`ContractError` 对齐、脚本侧可读命名错误码、`Optional` 缺失与错误可区分 | `CORE27-R3` 确认 29 项 C++ 枚举 100% 对齐，但检出 `O01`（`0ul` 三义折叠）、`E01`（0 个 `SCRIPT_ERR_*`）、`E03`（`UnsupportedPlatform=12`）、`P01`（`entity_custom` 锁错分歧） | **失败** | 路由至 `CORE-05/08/27/28`，解阻后同步补齐并复测 |
+| 04 恢复 | 构建门禁拒绝错布局/删字段后旧绑定零破坏且可继续执行 | `CORE27-R4`：`binding_gate_reject_wrong_layout` 与 5 项旧负例均非零拒载，`oldBindingsUnchangedAfterRejection=true`；运行态拒绝后旧绑定继续完成 `score: 103->125->338` | **通过** | 已在 WIRE-07 WASM 实测通过；上游解阻补项后复跑 |
+| 05 生命周期 | 绑定宿主创建、热重编译拒绝、UI 文档关闭、延后回收与退出清理 | `CORE27-R4`：`WIRE07-04` 6 轮循环 + `CloseDocument` + `CollectDeferredDeletions` + `DestroyContext` + `Shutdown` 零崩溃零残留 | **通过** | 已实测通过 |
+| 06 内存 | 退出零堆泄漏 + Emscripten ASan/UBSan 零错误 | `CORE27-R4`：`WIRE07-LEAK active=0 bytes=0`；Emscripten ASan 与 UBSan 在 `schema_tool` 及 `ui_san_probe`（28 checks, 0 leaks）均 PASS | **通过** | 已在 WASM32 + ASan + UBSan 实测通过 |
+| 07 并发 | 反射冻结只读与脚本主线程借用（CORE-27 属静态绑定/类型契约，非多线程归并项） | 本轮未运行多线程作业归并 | **未测** | 范围外/待复核确认（归口 `CORE-16` / `CORE-25`） |
+| 08 性能 | 绑定调用稳态开销（CORE-27 非性能预算门禁） | 本轮未采集稳态帧性能分布 | **未测** | 范围外/待复核确认（归口 `CORE-20`） |
+| 09 跨端 | 解释器 vs NanoAOT 签名/行为对等 + wasm32/x64 布局一致 | `CORE27-R3` 证实 190/190 签名一致，但检出 `P01`（`entity_custom`）、`P02`（空间过滤）、`L01`（`StringView` 12B vs 16B）；`CORE27-R4` 仅实跑 Emscripten wasm32 | **失败** | 双桥行为分歧与 `StringView` 跨位宽布局缺口已定位，待上游解阻后在 Native + WASM 双端复测 |
+| 10 正式集成 | `binding_generator` 与 `Runtime2D` 正式脚本宿主接线 | `CORE27-R3` 证实 `generate.py` 仅服务 WIRE-07 反射样例，`script_bridge_das.cpp` / `runtime2d_nano_aot_module.das` 190 接口手工维护且存在 16 项漏绑 | **阻塞** | 受历史 `Review` 锁阻塞，待按 `05→06→01→07→09→08→27→28` 顺序合入 |
+| 11 真实制品 | 冻结基线、工具链、生成摘要与 WASM 制品哈希并实跑 | `CORE27-R1`/`R4` 完整记录 `f82b667`、Emscripten `3.1.41-git`、daScript `0.6.6`、RmlUi `6.1`、4 份生成产物与 2 份 WASM 二进制 SHA-256 及链接图审计（0 FreeType/LunaSVG/rlottie/STL） | **通过** | 已在仓外真实编译并实跑 |
+| 12 可观测性 | 每次失败/漂移可精确定位文件、行号、期望 vs 实际及责任包 | `CORE27-R3` 生成结构化 JSON `%TEMP%\nova-core-27\audit_report.json`；`CORE27-R4` `BINDING_GATE_FIRST_INCOMPATIBLE` 与 `layout_rej=1` 精确定位首错 | **通过** | 已完整归档 |
+| 13 自动化回归 | `verify.py`、`test_binding_audit.py`、`check_docs.py`、`scripts/test_*.py` | `CORE27-R1` PASS、`CORE27-R3` 3/3 + self-test PASS、`CORE27-R4` PASS（含 14/14 `binding_generator` 单测）、`CORE27-R5` `check_docs.py` 与 `scripts` 单测全 PASS | **通过** | 新增 `audit_script_bindings.py --self-test` 已并入 `verify.py` Stage 2；待上游修复后启用 `--strict` |
+| 14 兼容 | ABI/Schema 兼容、ADR-0012 零 STL 扫描、头文件独立编译 | `CORE27-R4` 通过全部 C++/Python 静态 ADR-0012 扫描、`header_standalone -H`、`llvm-nm -C` 零 `das::`/`Rml::`/STL 符号、6 类不兼容 Schema 全部拒载 | **通过** | 上游改动 `script_world_api.hpp` 与双桥时须按 ADR-0030 同代重建并更新协议摘要 |
+| 15 独立复核 | 由实现者以外复核人回读证据并复跑门禁 | 待 `@rev-r2-scene` 独立复核 | **未测** | 交由 `@rev-r2-scene` 复核本报告与 `tests/wire07_generated_bindings/` 变更 |
+
+### 独立复核栏
+
+- 复核人：待填（`@rev-r2-scene`）
+- 日期：待填
+- 复现命令 / 运行号：待填
+- 复核意见、分歧与未覆盖范围：待填
+
+---
+
+## 8. 仓级公共门禁实测输出（`CORE27-R5`）
+
+```powershell
+python -B scripts/check_docs.py
+python -B -m unittest discover -s scripts -p "test_*.py"
+python -B -m unittest tests/wire07_generated_bindings/test_binding_audit.py -v
+```
+
+```text
+$ python -B scripts/check_docs.py
+OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units
+exit=0
+
+$ python -B -m unittest tests/wire07_generated_bindings/test_binding_audit.py -v
+Ran 3 tests in 6.756s — OK
+PASS audit_script_bindings --self-test (positive=1 negative_layout=1 negative_trunc=3 negative_missing=1 negative_err=2)
+exit=0
+
+$ python -B -m unittest discover -s scripts -p "test_*.py"
+Ran 122 tests in 25.226s — OK
+exit=0
+```

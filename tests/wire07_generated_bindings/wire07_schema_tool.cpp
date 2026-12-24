@@ -274,6 +274,11 @@ int main(int argc, char** argv) {
         broken.breakApplyActionSignature = true;
         return EmitSchema(broken);
     }
+    if (argc >= 2 && strcmp(argv[1], "--emit-wrong-layout-schema") == 0) {
+        Wire07SchemaOptions badLayout{};
+        badLayout.corruptTypeLayout = true;
+        return EmitSchema(badLayout);
+    }
     if (argc >= 2 && strcmp(argv[1], "--gate-compat-drop-required") == 0) {
         return GateCompatDropRequired();
     }
