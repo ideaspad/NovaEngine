@@ -32,6 +32,12 @@ struct InputSystemConfig {
     input::AnalogStickConfig analogStickConfig{};
     input::ActionInputBufferConfig inputBufferConfig{};
     uint64_t stepDurationNs = 16666667ULL;
+    // CORE-01 extended project input configuration (per-action calibration, profiles, 64-bit combos).
+    bool hasGlobalAnalogCalibration = false;
+    Span<const RuntimeActionAnalogCalibration> actionAnalogCalibrations{};
+    Span<const RuntimeInputProfileDef> inputProfiles{};
+    Span<const input::ComboPattern> comboPatterns{};
+    StringView initialInputProfile{};
 };
 
 // Unified 2D input controller built directly on nova::input::ActionMap + InputRouter (C14-01).
@@ -99,6 +105,27 @@ public:
                                                uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> SetAnalogStickConfig(const input::AnalogStickConfig& config) noexcept;
     [[nodiscard]] const input::AnalogStickConfig& AnalogStickConfig() const noexcept { return m_analogStickConfig; }
+    [[nodiscard]] bool HasExplicitGlobalAnalogCalibration() const noexcept {
+        return m_hasExplicitGlobalAnalogCalibration;
+    }
+    // Per-action analog stick calibration overrides (CORE-01: per-action > global > binding > engine default).
+    [[nodiscard]] Result<void> SetActionAnalogCalibration(input::ActionId actionId,
+                                                          const input::AnalogStickConfig& config) noexcept;
+    [[nodiscard]] bool ClearActionAnalogCalibration(input::ActionId actionId) noexcept;
+    void ClearAllActionAnalogCalibrations() noexcept;
+    [[nodiscard]] bool HasActionAnalogCalibration(input::ActionId actionId) const noexcept;
+    [[nodiscard]] uint32_t ActionAnalogCalibrationCount() const noexcept { return m_actionAnalogCalibrationCount; }
+    [[nodiscard]] input::AnalogStickConfig EffectiveAnalogStickConfigForAction(
+        input::ActionId actionId) const noexcept;
+    [[nodiscard]] input::AnalogStickResult ShapeAnalogStickForAction(input::ActionId actionId,
+                                                                     Vec2 rawInput) const noexcept;
+    // Atomic fail-closed application of builder-exported extended input config (calibrations, profiles, 64-bit combos).
+    // Any invalid entry rejects cleanly and preserves all previously active calibrations, profiles, and combos.
+    [[nodiscard]] Result<void> ApplyExtendedInputConfig(
+        bool hasGlobalAnalogCalibration, const input::AnalogStickConfig& globalAnalogCalibration,
+        Span<const RuntimeActionAnalogCalibration> actionAnalogCalibrations,
+        Span<const RuntimeInputProfileDef> inputProfiles, Span<const input::ComboPattern> comboPatterns,
+        StringView initialInputProfile = {}) noexcept;
     void SetAnalogStickShapingEnabled(bool enabled) noexcept { m_analogStickShapingEnabled = enabled; }
     [[nodiscard]] bool AnalogStickShapingEnabled() const noexcept { return m_analogStickShapingEnabled; }
     [[nodiscard]] input::AnalogStickResult ShapeAnalogStick(Vec2 rawInput) const noexcept;
@@ -259,12 +286,23 @@ public:
 private:
     static constexpr uint32_t kMaxTrackedKeys = 512u;
     static constexpr uint32_t kMaxTrackedTouches = input::ActionFrame::kMaxTouchPoints;
+    static constexpr uint32_t kMaxActionAnalogCalibrations = input::kMaxActions;
     static constexpr uint64_t kDefaultStepDurationNs = 16666667ULL;
+
+    struct RegisteredProfileName {
+        char data[input::kMaxProfileNameLength]{};
+        uint32_t length = 0u;
+        bool used = false;
+    };
 
     [[nodiscard]] uint64_t ResolveHostUs(uint64_t hostUs) noexcept;
     [[nodiscard]] uint64_t ComputeStepTimestampNs(uint64_t tick) const noexcept;
     [[nodiscard]] uint64_t CurrentBufferTick() const noexcept;
     [[nodiscard]] bool IsGamepadAxis2DBinding(uint32_t code) const noexcept;
+    [[nodiscard]] bool FindGamepadAxis2DAction(uint32_t code, input::ActionId& outActionId) const noexcept;
+    void TrackRegisteredProfileName(StringView name) noexcept;
+    void UntrackRegisteredProfileName(StringView name) noexcept;
+    void ClearRegisteredProfileNames() noexcept;
     void RecordError(Error err) noexcept;
     void CountCancelEdges(const input::ActionFrame* frame) noexcept;
     void ClearTrackedPhysicalState() noexcept;
@@ -275,6 +313,7 @@ private:
     void UpdateTrackedTouch(input::EventKind kind, uint64_t pointerId, Vec2 pos) noexcept;
 
     bool m_initialized = false;
+    AllocatorContext m_allocator{};
     InputMappingPolicy m_mappingPolicy = InputMappingPolicy::LegacyDefaultFallback;
     bool m_modalKeyBarrier = false;
     input::ActionMap m_actionMap;
@@ -301,6 +340,12 @@ private:
     uint64_t m_focusLostCount = 0u;
     uint64_t m_synthesizedCancelEdges = 0u;
     input::AnalogStickConfig m_analogStickConfig{};
+    bool m_hasExplicitGlobalAnalogCalibration = false;
+    RuntimeActionAnalogCalibration m_actionAnalogCalibrations[kMaxActionAnalogCalibrations]{};
+    uint32_t m_actionAnalogCalibrationCount = 0u;
+    RuntimeActionAnalogCalibration m_bindingAnalogCalibrations[kMaxActionAnalogCalibrations]{};
+    uint32_t m_bindingAnalogCalibrationCount = 0u;
+    RegisteredProfileName m_registeredProfileNames[input::kMaxBindingProfiles]{};
     bool m_analogStickShapingEnabled = true;
     input::ActionInputBuffer m_actionBuffer{};
     input::ActionInputBuffer m_actionBufferSnapshot{};

@@ -1,10 +1,142 @@
 #include "input_system_2d.hpp"
 
+#include <string.h>
+
 namespace nova::runtime2d {
 namespace {
 
 [[nodiscard]] Error MakeInputError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("Runtime2D.Input"), StringView(message), position};
+}
+
+[[nodiscard]] bool HasNonDefaultAxisCalibration(const input::Calibration& c) noexcept {
+    return c.inner > 0.0f || c.outer < 1.0f || c.responseGamma > 1.0f || c.deadzone != input::Deadzone::Radial;
+}
+
+[[nodiscard]] bool IsValidBindingCalibration(const input::Calibration& p) noexcept {
+    const float absScale = p.scale < 0.0f ? -p.scale : p.scale;
+    return isfinite(p.inner) && isfinite(p.outer) && isfinite(p.scale) && isfinite(p.press) &&
+           isfinite(p.release) && isfinite(p.responseGamma) && p.inner >= 0.0f && p.inner < p.outer &&
+           p.outer <= 1.0f && p.scale != 0.0f && absScale <= 1024.0f && p.release >= 0.0f &&
+           p.release < p.press && p.press <= 1.0f && p.responseGamma >= 1.0f && p.responseGamma <= 16.0f &&
+           (p.deadzone == input::Deadzone::Radial || p.deadzone == input::Deadzone::Axial);
+}
+
+[[nodiscard]] input::AnalogStickConfig StickConfigFromBindingCalibration(const input::Calibration& p) noexcept {
+    input::AnalogStickConfig cfg{};
+    cfg.innerDeadzone = p.inner;
+    cfg.outerThreshold = p.outer;
+    cfg.axialDeadzone = (p.deadzone == input::Deadzone::Axial) ? p.inner : 0.0f;
+    cfg.responseGamma = p.responseGamma;
+    cfg.axialSnap = false;
+    cfg.clampToUnitCircle = true;
+    return cfg;
+}
+
+[[nodiscard]] bool IsAxis2DAction(Span<const input::ActionDef> actions, input::ActionId actionId) noexcept {
+    for (size_t i = 0u; i < actions.Size(); ++i) {
+        if (actions[i].actionId == actionId) {
+            return actions[i].type == input::ActionValueType::Axis2D;
+        }
+    }
+    return false;
+}
+
+void UpsertActionCalibration(RuntimeActionAnalogCalibration* table, uint32_t& count, uint32_t cap,
+                             input::ActionId actionId, const input::AnalogStickConfig& cfg) noexcept {
+    if (actionId == 0u) {
+        return;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (table[i].actionId == actionId) {
+            table[i].config = cfg;
+            return;
+        }
+    }
+    if (count < cap) {
+        table[count++] = RuntimeActionAnalogCalibration{actionId, cfg};
+    }
+}
+
+// Validates all binding calibrations and neutralizes deadzone/gamma on Gamepad Axis2D bindings
+// so InputSystem2D::FeedGamepadAxis / FeedGamepadStick shapes analog sticks exactly once without
+// double-deadzone attenuation inside InputRouter::Process(). Zero allocations when unnecessary.
+[[nodiscard]] Result<void> NormalizeGamepadAxis2DBindings(
+    AllocatorContext allocator, Span<const input::ActionDef> actions, Span<const input::InputBinding> bindings,
+    Array<input::InputBinding>& outNormalized, RuntimeActionAnalogCalibration* outDerived, uint32_t& outDerivedCount,
+    uint32_t derivedCap) noexcept {
+    outNormalized.Clear();
+    bool needsNormalization = false;
+    for (size_t i = 0u; i < bindings.Size(); ++i) {
+        const input::InputBinding& b = bindings[i];
+        if (!IsValidBindingCalibration(b.calibration)) {
+            return Result<void>::Failure(
+                MakeInputError(ErrorCode::InvalidArgument, "invalid binding calibration", static_cast<uint32_t>(i + 1u)));
+        }
+        if (b.device == input::DeviceKind::Gamepad && b.negativeCode == 0u &&
+            HasNonDefaultAxisCalibration(b.calibration) && IsAxis2DAction(actions, b.actionId)) {
+            needsNormalization = true;
+        }
+    }
+    if (!needsNormalization) {
+        return Result<void>::Success();
+    }
+    outNormalized = Array<input::InputBinding>(allocator);
+    if (!outNormalized.Reserve(bindings.Size())) {
+        return Result<void>::Failure(MakeInputError(ErrorCode::OutOfMemory, "binding normalization reserve", 1u));
+    }
+    for (size_t i = 0u; i < bindings.Size(); ++i) {
+        input::InputBinding copy = bindings[i];
+        if (copy.device == input::DeviceKind::Gamepad && copy.negativeCode == 0u &&
+            HasNonDefaultAxisCalibration(copy.calibration) && IsAxis2DAction(actions, copy.actionId)) {
+            if (outDerived != nullptr) {
+                UpsertActionCalibration(outDerived, outDerivedCount, derivedCap, copy.actionId,
+                                        StickConfigFromBindingCalibration(copy.calibration));
+            }
+            copy.calibration.inner = 0.0f;
+            copy.calibration.outer = 1.0f;
+            copy.calibration.deadzone = input::Deadzone::Radial;
+            copy.calibration.responseGamma = 1.0f;
+        }
+        if (!outNormalized.TryPushBack(copy)) {
+            outNormalized.Reset();
+            return Result<void>::Failure(MakeInputError(ErrorCode::OutOfMemory, "binding normalization copy", 2u));
+        }
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> ValidateComboPatternForMap(const input::ActionMap& actionMap,
+                                                      const input::ComboPattern& pattern, uint32_t index) noexcept {
+    if (pattern.comboId == 0u || pattern.kind > input::ComboKind::Sequence || pattern.stepCount == 0u ||
+        pattern.stepCount > input::kMaxComboSteps || (pattern.requiredModifiers & ~input::kModAll) != 0u) {
+        return Result<void>::Failure(MakeInputError(ErrorCode::InvalidArgument, "invalid combo pattern definition", index));
+    }
+    for (uint32_t s = 0u; s < pattern.stepCount; ++s) {
+        if (pattern.steps[s] == 0u) {
+            return Result<void>::Failure(MakeInputError(ErrorCode::InvalidArgument, "invalid combo step action ID", index));
+        }
+        if (actionMap.ActionIndex(pattern.steps[s]) == UINT32_MAX) {
+            return Result<void>::Failure(MakeInputError(ErrorCode::NotFound, "unknown combo step action ID", index));
+        }
+    }
+    if (pattern.kind == input::ComboKind::Chord) {
+        if (pattern.stepCount < 2u && pattern.requiredModifiers == input::kModNone) {
+            return Result<void>::Failure(
+                MakeInputError(ErrorCode::InvalidArgument, "chord combo requires 2+ actions or modifier", index));
+        }
+        for (uint32_t a = 0u; a < pattern.stepCount; ++a) {
+            for (uint32_t b = 0u; b < a; ++b) {
+                if (pattern.steps[a] == pattern.steps[b]) {
+                    return Result<void>::Failure(
+                        MakeInputError(ErrorCode::InvalidArgument, "duplicate action in chord combo", index));
+                }
+            }
+        }
+    } else if (pattern.stepCount < 2u) {
+        return Result<void>::Failure(MakeInputError(ErrorCode::InvalidArgument, "sequence combo requires 2+ steps", index));
+    }
+    return Result<void>::Success();
 }
 
 void BuildDefaultActionMap(FixedArray<input::ActionDef, 6>& actions,
@@ -79,7 +211,8 @@ uint64_t InputSystem2D::CurrentBufferTick() const noexcept {
     return m_lastCommittedTick;
 }
 
-bool InputSystem2D::IsGamepadAxis2DBinding(uint32_t code) const noexcept {
+bool InputSystem2D::FindGamepadAxis2DAction(uint32_t code, input::ActionId& outActionId) const noexcept {
+    outActionId = 0u;
     if (!m_initialized || code == 0u) {
         return false;
     }
@@ -91,11 +224,54 @@ bool InputSystem2D::IsGamepadAxis2DBinding(uint32_t code) const noexcept {
             const uint32_t actionIdx = m_actionMap.ActionIndex(b.actionId);
             if (actionIdx != UINT32_MAX && actionIdx < actions.Size() &&
                 actions[actionIdx].type == input::ActionValueType::Axis2D) {
+                outActionId = b.actionId;
                 return true;
             }
         }
     }
     return false;
+}
+
+bool InputSystem2D::IsGamepadAxis2DBinding(uint32_t code) const noexcept {
+    input::ActionId actionId = 0u;
+    return FindGamepadAxis2DAction(code, actionId);
+}
+
+void InputSystem2D::TrackRegisteredProfileName(StringView name) noexcept {
+    if (name.IsEmpty() || name.Size() >= input::kMaxProfileNameLength) {
+        return;
+    }
+    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
+        if (m_registeredProfileNames[i].used &&
+            StringView(m_registeredProfileNames[i].data, m_registeredProfileNames[i].length) == name) {
+            return;
+        }
+    }
+    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
+        if (!m_registeredProfileNames[i].used) {
+            memcpy(m_registeredProfileNames[i].data, name.Data(), name.Size());
+            m_registeredProfileNames[i].data[name.Size()] = '\0';
+            m_registeredProfileNames[i].length = static_cast<uint32_t>(name.Size());
+            m_registeredProfileNames[i].used = true;
+            return;
+        }
+    }
+}
+
+void InputSystem2D::UntrackRegisteredProfileName(StringView name) noexcept {
+    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
+        if (m_registeredProfileNames[i].used &&
+            StringView(m_registeredProfileNames[i].data, m_registeredProfileNames[i].length) == name) {
+            m_registeredProfileNames[i] = RegisteredProfileName{};
+            return;
+        }
+    }
+}
+
+void InputSystem2D::ClearRegisteredProfileNames() noexcept {
+    for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
+        m_registeredProfileNames[i] = RegisteredProfileName{};
+    }
 }
 
 void InputSystem2D::RecordError(Error err) noexcept {
@@ -139,11 +315,21 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
         return Result<void>::Failure(err);
     }
 
+    RuntimeActionAnalogCalibration derivedCals[kMaxActionAnalogCalibrations]{};
+    uint32_t derivedCalCount = 0u;
+    Array<input::InputBinding> normalizedBindings{};
     Result<void> mapRes{};
     switch (config.mappingPolicy) {
         case InputMappingPolicy::LegacyDefaultFallback:
             if (hasActions && hasBindings) {
-                mapRes = m_actionMap.Load(config.allocator, config.customActions, config.customBindings);
+                mapRes = NormalizeGamepadAxis2DBindings(config.allocator, config.customActions, config.customBindings,
+                                                        normalizedBindings, derivedCals, derivedCalCount,
+                                                        kMaxActionAnalogCalibrations);
+                if (mapRes.IsOk()) {
+                    const Span<const input::InputBinding> loadBindings =
+                        normalizedBindings.IsEmpty() ? config.customBindings : normalizedBindings.AsSpan();
+                    mapRes = m_actionMap.Load(config.allocator, config.customActions, loadBindings);
+                }
             } else {
                 FixedArray<input::ActionDef, 6> defaultActions{};
                 FixedArray<input::InputBinding, 10> defaultBindings{};
@@ -159,7 +345,14 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
                 RecordError(err);
                 return Result<void>::Failure(err);
             }
-            mapRes = m_actionMap.Load(config.allocator, config.customActions, config.customBindings);
+            mapRes = NormalizeGamepadAxis2DBindings(config.allocator, config.customActions, config.customBindings,
+                                                    normalizedBindings, derivedCals, derivedCalCount,
+                                                    kMaxActionAnalogCalibrations);
+            if (mapRes.IsOk()) {
+                const Span<const input::InputBinding> loadBindings =
+                    normalizedBindings.IsEmpty() ? config.customBindings : normalizedBindings.AsSpan();
+                mapRes = m_actionMap.Load(config.allocator, config.customActions, loadBindings);
+            }
             break;
         case InputMappingPolicy::ExplicitNoBindings:
             if (hasActions || hasBindings) {
@@ -176,6 +369,7 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
             return Result<void>::Failure(err);
         }
     }
+    normalizedBindings.Reset();
     if (mapRes.IsErr()) {
         RecordError(mapRes.GetError());
         m_actionMap.Clear();
@@ -210,6 +404,7 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
         return touch.GetError();
     }
 
+    m_allocator = config.allocator;
     m_consumer = config.routeHooks;
     m_mappingPolicy = config.mappingPolicy;
     m_keyboardDevice = kb.Value();
@@ -221,6 +416,13 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
     m_focusLostCount = 0u;
     m_synthesizedCancelEdges = 0u;
     m_analogStickConfig = config.analogStickConfig;
+    m_hasExplicitGlobalAnalogCalibration = config.hasGlobalAnalogCalibration;
+    m_actionAnalogCalibrationCount = 0u;
+    m_bindingAnalogCalibrationCount = derivedCalCount;
+    for (uint32_t i = 0u; i < derivedCalCount; ++i) {
+        m_bindingAnalogCalibrations[i] = derivedCals[i];
+    }
+    ClearRegisteredProfileNames();
     m_analogStickShapingEnabled = true;
     m_actionBuffer = input::ActionInputBuffer(config.inputBufferConfig);
     m_actionBufferSnapshot = input::ActionInputBuffer(config.inputBufferConfig);
@@ -231,6 +433,21 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
     m_lastCommittedTick = 0u;
     m_lastCommittedTimestampNs = 0u;
     m_initialized = true;
+
+    const bool hasExtended = config.hasGlobalAnalogCalibration || !config.actionAnalogCalibrations.IsEmpty() ||
+                             !config.inputProfiles.IsEmpty() || !config.comboPatterns.IsEmpty() ||
+                             !config.initialInputProfile.IsEmpty();
+    if (hasExtended) {
+        Result<void> extRes = ApplyExtendedInputConfig(
+            config.hasGlobalAnalogCalibration, config.analogStickConfig, config.actionAnalogCalibrations,
+            config.inputProfiles, config.comboPatterns, config.initialInputProfile);
+        if (extRes.IsErr()) {
+            const Error err = extRes.GetError();
+            Shutdown();
+            RecordError(err);
+            return Result<void>::Failure(err);
+        }
+    }
     return Result<void>::Success();
 }
 
@@ -416,7 +633,12 @@ void InputSystem2D::Shutdown() noexcept {
     m_lastPointerLogical = Vec2{};
     ClearTrackedPhysicalState();
     m_lastHostUs = 0u;
+    m_allocator = AllocatorContext{};
     m_analogStickConfig = input::AnalogStickConfig{};
+    m_hasExplicitGlobalAnalogCalibration = false;
+    m_actionAnalogCalibrationCount = 0u;
+    m_bindingAnalogCalibrationCount = 0u;
+    ClearRegisteredProfileNames();
     m_analogStickShapingEnabled = true;
     m_actionBuffer.Clear();
     m_actionBufferSnapshot.Clear();
@@ -699,8 +921,10 @@ Result<void> InputSystem2D::FeedGamepadAxis(input::DeviceId device, uint32_t cod
         return Result<void>::Failure(err);
     }
     Vec2 value(x, y);
-    if (m_analogStickShapingEnabled && IsGamepadAxis2DBinding(code)) {
-        const input::AnalogStickResult shaped = input::ShapeAnalogStick2D(value, m_analogStickConfig);
+    input::ActionId axisActionId = 0u;
+    if (m_analogStickShapingEnabled && FindGamepadAxis2DAction(code, axisActionId)) {
+        const input::AnalogStickConfig effectiveCfg = EffectiveAnalogStickConfigForAction(axisActionId);
+        const input::AnalogStickResult shaped = input::ShapeAnalogStick2D(value, effectiveCfg);
         if (!shaped.valid) {
             const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid gamepad stick shaping input", 17u);
             RecordError(err);
@@ -727,6 +951,307 @@ Result<void> InputSystem2D::SetAnalogStickConfig(const input::AnalogStickConfig&
         return Result<void>::Failure(err);
     }
     m_analogStickConfig = config;
+    m_hasExplicitGlobalAnalogCalibration = true;
+    return Result<void>::Success();
+}
+
+Result<void> InputSystem2D::SetActionAnalogCalibration(input::ActionId actionId,
+                                                       const input::AnalogStickConfig& config) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 37u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (actionId == 0u || !input::IsValidAnalogStickConfig(config)) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid action analog calibration", 37u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (m_actionMap.ActionIndex(actionId) == UINT32_MAX) {
+        const Error err = MakeInputError(ErrorCode::NotFound, "unknown action ID for analog calibration", 37u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    for (uint32_t i = 0u; i < m_actionAnalogCalibrationCount; ++i) {
+        if (m_actionAnalogCalibrations[i].actionId == actionId) {
+            m_actionAnalogCalibrations[i].config = config;
+            return Result<void>::Success();
+        }
+    }
+    if (m_actionAnalogCalibrationCount >= kMaxActionAnalogCalibrations) {
+        const Error err = MakeInputError(ErrorCode::OutOfCapacity, "action analog calibration capacity exceeded", 37u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    m_actionAnalogCalibrations[m_actionAnalogCalibrationCount++] = RuntimeActionAnalogCalibration{actionId, config};
+    return Result<void>::Success();
+}
+
+bool InputSystem2D::ClearActionAnalogCalibration(input::ActionId actionId) noexcept {
+    if (actionId == 0u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < m_actionAnalogCalibrationCount; ++i) {
+        if (m_actionAnalogCalibrations[i].actionId == actionId) {
+            for (uint32_t j = i + 1u; j < m_actionAnalogCalibrationCount; ++j) {
+                m_actionAnalogCalibrations[j - 1u] = m_actionAnalogCalibrations[j];
+            }
+            m_actionAnalogCalibrations[--m_actionAnalogCalibrationCount] = RuntimeActionAnalogCalibration{};
+            return true;
+        }
+    }
+    return false;
+}
+
+void InputSystem2D::ClearAllActionAnalogCalibrations() noexcept {
+    m_actionAnalogCalibrationCount = 0u;
+}
+
+bool InputSystem2D::HasActionAnalogCalibration(input::ActionId actionId) const noexcept {
+    if (actionId == 0u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < m_actionAnalogCalibrationCount; ++i) {
+        if (m_actionAnalogCalibrations[i].actionId == actionId) {
+            return true;
+        }
+    }
+    return false;
+}
+
+input::AnalogStickConfig InputSystem2D::EffectiveAnalogStickConfigForAction(input::ActionId actionId) const noexcept {
+    if (actionId != 0u) {
+        for (uint32_t i = 0u; i < m_actionAnalogCalibrationCount; ++i) {
+            if (m_actionAnalogCalibrations[i].actionId == actionId) {
+                return m_actionAnalogCalibrations[i].config;
+            }
+        }
+    }
+    if (m_hasExplicitGlobalAnalogCalibration) {
+        return m_analogStickConfig;
+    }
+    if (actionId != 0u) {
+        for (uint32_t i = 0u; i < m_bindingAnalogCalibrationCount; ++i) {
+            if (m_bindingAnalogCalibrations[i].actionId == actionId) {
+                return m_bindingAnalogCalibrations[i].config;
+            }
+        }
+    }
+    return m_analogStickConfig;
+}
+
+input::AnalogStickResult InputSystem2D::ShapeAnalogStickForAction(input::ActionId actionId,
+                                                                  Vec2 rawInput) const noexcept {
+    return input::ShapeAnalogStick2D(rawInput, EffectiveAnalogStickConfigForAction(actionId));
+}
+
+Result<void> InputSystem2D::ApplyExtendedInputConfig(
+    bool hasGlobalAnalogCalibration, const input::AnalogStickConfig& globalAnalogCalibration,
+    Span<const RuntimeActionAnalogCalibration> actionAnalogCalibrations,
+    Span<const RuntimeInputProfileDef> inputProfiles, Span<const input::ComboPattern> comboPatterns,
+    StringView initialInputProfile) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 38u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (StepPhase() != input::StepPhase::Idle || IsRebindTransactionActive()) {
+        const Error err = MakeInputError(ErrorCode::InvalidState,
+                                         "cannot apply extended input config during pending step or rebind", 38u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+
+    // 1. Validate global analog calibration.
+    if (hasGlobalAnalogCalibration && !input::IsValidAnalogStickConfig(globalAnalogCalibration)) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid global analog calibration", 39u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+
+    // 2. Validate per-action analog calibrations (null, capacity, action existence, duplicates, bounds).
+    if (!actionAnalogCalibrations.IsEmpty() && actionAnalogCalibrations.Data() == nullptr) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "null action analog calibrations span", 40u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (actionAnalogCalibrations.Size() > kMaxActionAnalogCalibrations) {
+        const Error err = MakeInputError(ErrorCode::OutOfCapacity, "too many action analog calibrations", 40u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    for (size_t i = 0u; i < actionAnalogCalibrations.Size(); ++i) {
+        const RuntimeActionAnalogCalibration& entry = actionAnalogCalibrations[i];
+        const uint32_t pos = static_cast<uint32_t>(i + 1u);
+        if (entry.actionId == 0u || !input::IsValidAnalogStickConfig(entry.config)) {
+            const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid per-action analog calibration", pos);
+            RecordError(err);
+            return Result<void>::Failure(err);
+        }
+        if (m_actionMap.ActionIndex(entry.actionId) == UINT32_MAX) {
+            const Error err = MakeInputError(ErrorCode::NotFound, "unknown action ID in per-action calibration", pos);
+            RecordError(err);
+            return Result<void>::Failure(err);
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (actionAnalogCalibrations[j].actionId == entry.actionId) {
+                const Error err = MakeInputError(ErrorCode::DuplicateKey, "duplicate per-action analog calibration", pos);
+                RecordError(err);
+                return Result<void>::Failure(err);
+            }
+        }
+    }
+
+    // 3. Validate profiles (null, capacity, names, duplicates, full ActionMap pre-validation).
+    if (!inputProfiles.IsEmpty() && inputProfiles.Data() == nullptr) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "null input profiles span", 41u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (inputProfiles.Size() > input::kMaxBindingProfiles) {
+        const Error err = MakeInputError(ErrorCode::OutOfCapacity, "too many input profiles", 41u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (!inputProfiles.IsEmpty() && m_actionMap.Actions().IsEmpty()) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "cannot register profiles on empty action map", 41u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    for (size_t i = 0u; i < inputProfiles.Size(); ++i) {
+        const RuntimeInputProfileDef& prof = inputProfiles[i];
+        const uint32_t pos = static_cast<uint32_t>(i + 1u);
+        if (prof.name.IsEmpty() || prof.name.Size() >= input::kMaxProfileNameLength || prof.name.ContainsEmbeddedNul()) {
+            const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid input profile name", pos);
+            RecordError(err);
+            return Result<void>::Failure(err);
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (inputProfiles[j].name == prof.name) {
+                const Error err = MakeInputError(ErrorCode::DuplicateKey, "duplicate input profile name", pos);
+                RecordError(err);
+                return Result<void>::Failure(err);
+            }
+        }
+        if (prof.bindings.IsEmpty() || prof.bindings.Data() == nullptr) {
+            const Error err = MakeInputError(ErrorCode::InvalidArgument, "empty input profile bindings", pos);
+            RecordError(err);
+            return Result<void>::Failure(err);
+        }
+        for (size_t bIdx = 0u; bIdx < prof.bindings.Size(); ++bIdx) {
+            if (!IsValidBindingCalibration(prof.bindings[bIdx].calibration)) {
+                const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid profile binding calibration", pos);
+                RecordError(err);
+                return Result<void>::Failure(err);
+            }
+        }
+        input::ActionMap validator;
+        Result<void> valid = validator.Load(m_allocator, m_actionMap.Actions(), prof.bindings);
+        if (valid.IsErr()) {
+            RecordError(valid.GetError());
+            return valid;
+        }
+    }
+
+    // Validate initialInputProfile target before mutating any live state.
+    if (!initialInputProfile.IsEmpty()) {
+        bool foundInitial = false;
+        if (!inputProfiles.IsEmpty()) {
+            for (size_t i = 0u; i < inputProfiles.Size(); ++i) {
+                if (inputProfiles[i].name == initialInputProfile) {
+                    foundInitial = true;
+                    break;
+                }
+            }
+        } else {
+            foundInitial = m_router.HasProfile(initialInputProfile);
+        }
+        if (!foundInitial) {
+            const Error err = MakeInputError(ErrorCode::NotFound, "initial input profile not found", 42u);
+            RecordError(err);
+            return Result<void>::Failure(err);
+        }
+    }
+
+    // 4. Validate 64-bit combo patterns (null, capacity, structure, known actions, duplicate IDs).
+    if (!comboPatterns.IsEmpty() && comboPatterns.Data() == nullptr) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "null combo patterns span", 43u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (comboPatterns.Size() > input::kMaxComboPatterns) {
+        const Error err = MakeInputError(ErrorCode::OutOfCapacity, "too many combo patterns", 43u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    for (size_t i = 0u; i < comboPatterns.Size(); ++i) {
+        const uint32_t pos = static_cast<uint32_t>(i + 1u);
+        Result<void> vr = ValidateComboPatternForMap(m_actionMap, comboPatterns[i], pos);
+        if (vr.IsErr()) {
+            RecordError(vr.GetError());
+            return vr;
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (comboPatterns[j].comboId == comboPatterns[i].comboId) {
+                const Error err = MakeInputError(ErrorCode::DuplicateKey, "duplicate combo pattern ID", pos);
+                RecordError(err);
+                return Result<void>::Failure(err);
+            }
+        }
+    }
+
+    // 5. Commit profiles first (the only step that allocates).
+    if (!inputProfiles.IsEmpty()) {
+        for (uint32_t i = 0u; i < input::kMaxBindingProfiles; ++i) {
+            if (m_registeredProfileNames[i].used) {
+                const StringView oldName(m_registeredProfileNames[i].data, m_registeredProfileNames[i].length);
+                (void)m_router.UnregisterProfile(oldName);
+                m_registeredProfileNames[i] = RegisteredProfileName{};
+            }
+        }
+        for (size_t i = 0u; i < inputProfiles.Size(); ++i) {
+            Result<void> regRes = RegisterProfile(inputProfiles[i].name, inputProfiles[i].bindings);
+            if (regRes.IsErr()) {
+                for (size_t k = 0u; k < i; ++k) {
+                    (void)UnregisterProfile(inputProfiles[k].name);
+                }
+                RecordError(regRes.GetError());
+                return regRes;
+            }
+        }
+    }
+
+    // 6. Commit global & per-action analog calibrations (zero-alloc, infallible after validation).
+    if (hasGlobalAnalogCalibration) {
+        m_analogStickConfig = globalAnalogCalibration;
+        m_hasExplicitGlobalAnalogCalibration = true;
+    }
+    m_actionAnalogCalibrationCount = static_cast<uint32_t>(actionAnalogCalibrations.Size());
+    for (uint32_t i = 0u; i < m_actionAnalogCalibrationCount; ++i) {
+        m_actionAnalogCalibrations[i] = actionAnalogCalibrations[i];
+    }
+
+    // 7. Commit 64-bit combo patterns (zero-alloc, infallible after validation).
+    if (!comboPatterns.IsEmpty()) {
+        m_comboMatcher.Clear();
+        m_lastComboMatchCount = 0u;
+        for (size_t i = 0u; i < comboPatterns.Size(); ++i) {
+            Result<void> cr = m_comboMatcher.RegisterPattern(comboPatterns[i]);
+            if (cr.IsErr()) {
+                RecordError(cr.GetError());
+                return cr;
+            }
+        }
+    }
+
+    // 8. Activate initial profile if requested.
+    if (!initialInputProfile.IsEmpty()) {
+        Result<void> swRes = SwitchProfile(initialInputProfile);
+        if (swRes.IsErr()) {
+            RecordError(swRes.GetError());
+            return swRes;
+        }
+    }
     return Result<void>::Success();
 }
 
@@ -741,7 +1266,11 @@ input::AnalogStickResult InputSystem2D::ShapeAnalogStick(Vec2 rawInput,
 
 Result<void> InputSystem2D::FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
                                              uint64_t hostUs) noexcept {
-    return FeedGamepadStick(device, code, rawX, rawY, m_analogStickConfig, hostUs);
+    input::ActionId axisActionId = 0u;
+    const input::AnalogStickConfig effectiveCfg =
+        FindGamepadAxis2DAction(code, axisActionId) ? EffectiveAnalogStickConfigForAction(axisActionId)
+                                                    : m_analogStickConfig;
+    return FeedGamepadStick(device, code, rawX, rawY, effectiveCfg, hostUs);
 }
 
 Result<void> InputSystem2D::FeedGamepadStick(input::DeviceId device, uint32_t code, float rawX, float rawY,
@@ -825,9 +1354,28 @@ Result<void> InputSystem2D::RegisterProfile(StringView name, Span<const input::I
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    Result<void> res = m_router.RegisterProfile(name, bindings);
+    Array<input::InputBinding> normalizedBindings{};
+    RuntimeActionAnalogCalibration derivedCals[kMaxActionAnalogCalibrations]{};
+    uint32_t derivedCalCount = 0u;
+    Result<void> normRes = NormalizeGamepadAxis2DBindings(
+        m_allocator, m_actionMap.Actions(), bindings, normalizedBindings, derivedCals, derivedCalCount,
+        kMaxActionAnalogCalibrations);
+    if (normRes.IsErr()) {
+        RecordError(normRes.GetError());
+        return normRes;
+    }
+    const Span<const input::InputBinding> loadBindings =
+        normalizedBindings.IsEmpty() ? bindings : normalizedBindings.AsSpan();
+    Result<void> res = m_router.RegisterProfile(name, loadBindings);
+    normalizedBindings.Reset();
     if (res.IsErr()) {
         RecordError(res.GetError());
+    } else {
+        TrackRegisteredProfileName(name);
+        for (uint32_t i = 0u; i < derivedCalCount; ++i) {
+            UpsertActionCalibration(m_bindingAnalogCalibrations, m_bindingAnalogCalibrationCount,
+                                    kMaxActionAnalogCalibrations, derivedCals[i].actionId, derivedCals[i].config);
+        }
     }
     return res;
 }
@@ -841,6 +1389,8 @@ Result<void> InputSystem2D::UnregisterProfile(StringView name) noexcept {
     Result<void> res = m_router.UnregisterProfile(name);
     if (res.IsErr()) {
         RecordError(res.GetError());
+    } else {
+        UntrackRegisteredProfileName(name);
     }
     return res;
 }

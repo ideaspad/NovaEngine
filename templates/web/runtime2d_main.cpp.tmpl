@@ -803,6 +803,9 @@ struct HostTextSession {
 
 HostTextSession gTextSession{};
 
+void SetLastError(const char* msg) noexcept;
+void SetLastErrorView(StringView sv) noexcept;
+
 [[nodiscard]] bool DispatchUiKeyPulse(uint32_t keyCode, uint32_t modifiers) noexcept {
     const Result<void> downRes = gApp.FeedKeyWithModifiers(keyCode, true, false, modifiers, gLastInputHostUs);
     if (downRes.IsErr()) {
@@ -905,6 +908,93 @@ void ResetHostPresentationState() noexcept {
     for (size_t i = 0u; i < kMaxHostProjectMaterials; ++i) {
         gHostMaterials[i] = HostRegisteredMaterialRecord{};
     }
+}
+
+// CORE-01 compiled project input config bridge (zero STL, fixed capacity, fail-closed).
+// Shadows cleanly when the generated project input map emits a local projectInputConfig struct.
+struct FallbackProjectInputConfigDef {};
+[[maybe_unused]] constexpr FallbackProjectInputConfigDef projectInputConfig{};
+[[maybe_unused]] RuntimeActionAnalogCalibration gProjectActionCalibrations[input::kMaxActions]{};
+uint32_t gProjectActionCalibrationCount = 0u;
+[[maybe_unused]] RuntimeInputProfileDef gProjectInputProfiles[input::kMaxBindingProfiles]{};
+uint32_t gProjectInputProfileCount = 0u;
+char gActiveInputProfileBuf[input::kMaxProfileNameLength]{};
+
+void ResetCompiledProjectInputState() noexcept {
+    gProjectActionCalibrationCount = 0u;
+    gProjectInputProfileCount = 0u;
+    gActiveInputProfileBuf[0] = '\0';
+}
+
+template <typename T>
+[[nodiscard]] bool BindCompiledProjectInputConfig(ProjectConfig& cfg, const T& compiled) noexcept {
+    ResetCompiledProjectInputState();
+    if constexpr (requires {
+                      compiled.hasGlobalAnalogCalibration;
+                      compiled.globalAnalogCalibration;
+                      compiled.actionAnalogCalibrations;
+                      compiled.profiles;
+                      compiled.combos;
+                  }) {
+        if (compiled.hasGlobalAnalogCalibration &&
+            !input::IsValidAnalogStickConfig(compiled.globalAnalogCalibration)) {
+            SetLastError("input_config: invalid global analogCalibration");
+            return false;
+        }
+        if (compiled.actionAnalogCalibrations.Size() > input::kMaxActions) {
+            SetLastError("input_config: actionAnalogCalibrations exceeds kMaxActions");
+            return false;
+        }
+        for (size_t i = 0u; i < compiled.actionAnalogCalibrations.Size(); ++i) {
+            const auto& src = compiled.actionAnalogCalibrations[i];
+            if (src.actionId == 0u || !input::IsValidAnalogStickConfig(src.config)) {
+                SetLastError("input_config: invalid per-action analogCalibration");
+                return false;
+            }
+            gProjectActionCalibrations[gProjectActionCalibrationCount++] =
+                RuntimeActionAnalogCalibration{src.actionId, src.config};
+        }
+        if (compiled.profiles.Size() > input::kMaxBindingProfiles) {
+            SetLastError("input_config: profiles exceeds kMaxBindingProfiles");
+            return false;
+        }
+        StringView initialProfile{};
+        for (size_t i = 0u; i < compiled.profiles.Size(); ++i) {
+            const auto& src = compiled.profiles[i];
+            if (src.name == nullptr || src.name[0] == '\0' || src.bindings.IsEmpty()) {
+                SetLastError("input_config: invalid input profile");
+                return false;
+            }
+            const StringView profileName(src.name);
+            gProjectInputProfiles[gProjectInputProfileCount++] = RuntimeInputProfileDef{profileName, src.bindings};
+            if (profileName == StringView("default")) {
+                initialProfile = profileName;
+            }
+        }
+        if (initialProfile.IsEmpty() && gProjectInputProfileCount > 0u) {
+            initialProfile = gProjectInputProfiles[0].name;
+        }
+        if (compiled.combos.Size() > input::kMaxComboPatterns) {
+            SetLastError("input_config: combos exceeds kMaxComboPatterns");
+            return false;
+        }
+        for (size_t i = 0u; i < compiled.combos.Size(); ++i) {
+            if (compiled.combos[i].comboId == 0u) {
+                SetLastError("input_config: invalid comboId");
+                return false;
+            }
+        }
+        cfg.hasAnalogCalibration = compiled.hasGlobalAnalogCalibration;
+        cfg.analogCalibration = compiled.globalAnalogCalibration;
+        cfg.actionAnalogCalibrations = {gProjectActionCalibrations, gProjectActionCalibrationCount};
+        cfg.inputProfiles = {gProjectInputProfiles, gProjectInputProfileCount};
+        cfg.comboPatterns = compiled.combos;
+        cfg.initialInputProfile = initialProfile;
+    } else {
+        (void)cfg;
+        (void)compiled;
+    }
+    return true;
 }
 
 [[nodiscard]] bool StoreHostMaterialRecord(const HostRegisteredMaterialRecord& rec) noexcept {
@@ -1336,6 +1426,7 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
     gReadbackRgba.Reset();
     gTextSession.Reset();
     ResetHostPresentationState();
+    ResetCompiledProjectInputState();
     ResetHostChatLogs();
     gBatchStatsJsonBuf[0] = '\0';
     gWorkerDiag = WebWorkerThreadDiagnostics{};
@@ -1801,6 +1892,12 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     cfg.initialProjectTextures = Span<const InitialProjectTexturePng>(textures, textureCount);
     cfg.initialProjectUiFiles = uiFiles.AsSpan();
     {{APPLY_PROJECT_INPUT_MAP}}
+    if (!BindCompiledProjectInputConfig(cfg, projectInputConfig)) {
+        uint64_t l = 0u, p = 0u;
+        bool c = false;
+        ShutdownInternal(l, p, c);
+        return 0;
+    }
     {{APPLY_SCRIPT_LEVEL_ASSETS}}
     // Only package-registration exports are callable here. Frame, input and
     // script entry points remain unpublished until initialization completes.
@@ -2923,6 +3020,42 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_set_suspend_reason(uint32_t reasonBits, int ac
         }
     }
     return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_has_combo_match(uint32_t comboIdHi, uint32_t comboIdLo) {
+    if (!gInitialized) return 0;
+    const InputSystem2D* inp = gApp.Input();
+    if (inp == nullptr) return 0;
+    const input::ComboId comboId = (static_cast<uint64_t>(comboIdHi) << 32u) | static_cast<uint64_t>(comboIdLo);
+    return inp->HasComboMatch(comboId) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_input_profile_count() {
+    if (!gInitialized) return 0u;
+    const InputSystem2D* inp = gApp.Input();
+    return inp != nullptr ? inp->ProfileCount() : 0u;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_input_combo_count() {
+    if (!gInitialized) return 0u;
+    const InputSystem2D* inp = gApp.Input();
+    return inp != nullptr ? inp->ComboPatternCount() : 0u;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* nova_r2d_active_input_profile() {
+    gActiveInputProfileBuf[0] = '\0';
+    if (!gInitialized) return gActiveInputProfileBuf;
+    const InputSystem2D* inp = gApp.Input();
+    if (inp == nullptr) return gActiveInputProfileBuf;
+    const StringView active = inp->ActiveProfile();
+    const size_t copyLen = active.Size() < (sizeof(gActiveInputProfileBuf) - 1u)
+                               ? active.Size()
+                               : (sizeof(gActiveInputProfileBuf) - 1u);
+    if (copyLen > 0u && active.Data() != nullptr) {
+        memcpy(gActiveInputProfileBuf, active.Data(), copyLen);
+    }
+    gActiveInputProfileBuf[copyLen] = '\0';
+    return gActiveInputProfileBuf;
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_r2d_focus_lost() {

@@ -2001,6 +2001,395 @@ bool Core02ComboConsumptionRollbackAndFocusLost(HeapAllocator& heap) noexcept {
     return true;
 }
 
+bool Core01ProjectInputConfigDeadzoneProfilesAnd64BitCombos(HeapAllocator& heap) noexcept {
+    using namespace nova::input;
+    constexpr uint32_t kLeftStick = 201u;
+    constexpr uint32_t kRightStick = 202u;
+    constexpr uint32_t kGamepadSouth = 1u;
+    constexpr uint32_t kGamepadEast = 2u;
+    constexpr uint32_t kGamepadWest = 3u;
+    constexpr uint32_t kGamepadRightShoulder = 6u;
+    constexpr ActionId kActionAim = 7ull;
+    // Exact starter-2d SHA-256 derived 64-bit comboId for "dash_strike" (> UINT32_MAX).
+    constexpr ComboId kDashStrikeComboId = UINT64_C(9337575035492887576);
+    constexpr ComboId kDashStrikeTruncated32 = static_cast<uint32_t>(kDashStrikeComboId & UINT64_C(0xFFFFFFFF));
+    static_assert(kDashStrikeComboId == UINT64_C(0x8195BB05AE1BEC18));
+    static_assert(kDashStrikeComboId > UINT64_C(0xFFFFFFFF));
+
+    // Starter-2D actions plus an extra Axis2D action (aim) without per-action override to prove
+    // per-action > global > binding > engine default precedence.
+    static constexpr ActionDef actions[] = {
+        {1ull, ActionValueType::Axis2D, AggregateMode::SumClamp, 0u, 1u},
+        {2ull, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u, 1u},
+        {3ull, ActionValueType::Button, AggregateMode::MaxMagnitude, 4u, 1u},
+        {4ull, ActionValueType::Pointer, AggregateMode::LastChanged, 0u, 1u},
+        {101ull, ActionValueType::Button, AggregateMode::MaxMagnitude, 2u, 2u},
+        {102ull, ActionValueType::Button, AggregateMode::MaxMagnitude, 2u, 2u},
+        {kActionAim, ActionValueType::Axis2D, AggregateMode::SumClamp, 0u, 1u},
+    };
+
+    static constexpr AnalogStickConfig kGlobalCal = {0.15f, 0.95f, 0.08f, 1.6f, true, true};
+    static constexpr AnalogStickConfig kMoveCal012 = {0.12f, 0.94f, 0.0f, 1.5f, false, true};
+    static constexpr AnalogStickConfig kMoveCal032 = {0.32f, 0.94f, 0.0f, 1.5f, false, true};
+
+    // Exact builder-generated bindings (carrying non-default InputBinding::calibration on Axis2D)
+    // to prove zero double-deadzone attenuation when shaping runs inside InputSystem2D.
+    static constexpr InputBinding defaultBindings012[] = {
+        {3048035510204690382ull, 1ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyD),
+         ControlCode(PhysicalKey::KeyA), ControlCode(PhysicalKey::KeyW), ControlCode(PhysicalKey::KeyS), kNoSlot,
+         {0.12f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {13853736210607509313ull, 1ull, DeviceKind::Gamepad, kLeftStick, 0u, 0u, 0u, kNoSlot,
+         {0.12f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {3373564067967130024ull, 2ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::ShiftLeft)},
+        {1109654334976254823ull, 2ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Space)},
+        {7986922709188098949ull, 3ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyJ)},
+        {7534061950341802492ull, 3ull, DeviceKind::Mouse, ControlCode(PhysicalKey::MouseLeft)},
+        {11437181074823117740ull, 4ull, DeviceKind::Mouse, kMouseHoverAndButtons},
+        {8696938906220074464ull, 101ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Space)},
+        {14733443701892837267ull, 102ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Escape)},
+        {9000000000000000007ull, kActionAim, DeviceKind::Gamepad, kRightStick, 0u, 0u, 0u, kNoSlot,
+         {0.15f, 0.95f, 1.0f, 0.5f, 0.4f, Deadzone::Axial, 1.6f}, kModNone},
+    };
+    static constexpr InputBinding defaultBindings032[] = {
+        {3048035510204690382ull, 1ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyD),
+         ControlCode(PhysicalKey::KeyA), ControlCode(PhysicalKey::KeyW), ControlCode(PhysicalKey::KeyS), kNoSlot,
+         {0.32f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {13853736210607509313ull, 1ull, DeviceKind::Gamepad, kLeftStick, 0u, 0u, 0u, kNoSlot,
+         {0.32f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {3373564067967130024ull, 2ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::ShiftLeft)},
+        {1109654334976254823ull, 2ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Space)},
+        {7986922709188098949ull, 3ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyJ)},
+        {7534061950341802492ull, 3ull, DeviceKind::Mouse, ControlCode(PhysicalKey::MouseLeft)},
+        {11437181074823117740ull, 4ull, DeviceKind::Mouse, kMouseHoverAndButtons},
+        {8696938906220074464ull, 101ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Space)},
+        {14733443701892837267ull, 102ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Escape)},
+        {9000000000000000007ull, kActionAim, DeviceKind::Gamepad, kRightStick, 0u, 0u, 0u, kNoSlot,
+         {0.15f, 0.95f, 1.0f, 0.5f, 0.4f, Deadzone::Axial, 1.6f}, kModNone},
+    };
+    static constexpr InputBinding gamepadBindings012[] = {
+        {3048035510204690382ull, 1ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyD),
+         ControlCode(PhysicalKey::KeyA), ControlCode(PhysicalKey::KeyW), ControlCode(PhysicalKey::KeyS), kNoSlot,
+         {0.12f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {13853736210607509313ull, 1ull, DeviceKind::Gamepad, kLeftStick, 0u, 0u, 0u, kNoSlot,
+         {0.12f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {14112627322208093359ull, 2ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyK)},
+        {3663987470934342184ull, 2ull, DeviceKind::Gamepad, kGamepadEast},
+        {7359893792632479172ull, 2ull, DeviceKind::Gamepad, kGamepadRightShoulder},
+        {16239629846008075024ull, 3ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyL)},
+        {13455669368406444851ull, 3ull, DeviceKind::Gamepad, kGamepadSouth},
+        {15251368284280599292ull, 3ull, DeviceKind::Gamepad, kGamepadWest},
+        {11437181074823117740ull, 4ull, DeviceKind::Mouse, kMouseHoverAndButtons},
+        {18153588996325072525ull, 101ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Enter)},
+        {15074157511696383790ull, 101ull, DeviceKind::Gamepad, kGamepadSouth},
+        {14733443701892837267ull, 102ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Escape)},
+        {458159146376387351ull, 102ull, DeviceKind::Gamepad, kGamepadEast},
+        {9000000000000000007ull, kActionAim, DeviceKind::Gamepad, kRightStick, 0u, 0u, 0u, kNoSlot,
+         {0.15f, 0.95f, 1.0f, 0.5f, 0.4f, Deadzone::Axial, 1.6f}, kModNone},
+    };
+    static constexpr InputBinding gamepadBindings032[] = {
+        {3048035510204690382ull, 1ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyD),
+         ControlCode(PhysicalKey::KeyA), ControlCode(PhysicalKey::KeyW), ControlCode(PhysicalKey::KeyS), kNoSlot,
+         {0.32f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {13853736210607509313ull, 1ull, DeviceKind::Gamepad, kLeftStick, 0u, 0u, 0u, kNoSlot,
+         {0.32f, 0.94f, 1.0f, 0.5f, 0.4f, Deadzone::Radial, 1.5f}, kModNone},
+        {14112627322208093359ull, 2ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyK)},
+        {3663987470934342184ull, 2ull, DeviceKind::Gamepad, kGamepadEast},
+        {7359893792632479172ull, 2ull, DeviceKind::Gamepad, kGamepadRightShoulder},
+        {16239629846008075024ull, 3ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyL)},
+        {13455669368406444851ull, 3ull, DeviceKind::Gamepad, kGamepadSouth},
+        {15251368284280599292ull, 3ull, DeviceKind::Gamepad, kGamepadWest},
+        {11437181074823117740ull, 4ull, DeviceKind::Mouse, kMouseHoverAndButtons},
+        {18153588996325072525ull, 101ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Enter)},
+        {15074157511696383790ull, 101ull, DeviceKind::Gamepad, kGamepadSouth},
+        {14733443701892837267ull, 102ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::Escape)},
+        {458159146376387351ull, 102ull, DeviceKind::Gamepad, kGamepadEast},
+        {9000000000000000007ull, kActionAim, DeviceKind::Gamepad, kRightStick, 0u, 0u, 0u, kNoSlot,
+         {0.15f, 0.95f, 1.0f, 0.5f, 0.4f, Deadzone::Axial, 1.6f}, kModNone},
+    };
+    static constexpr RuntimeActionAnalogCalibration actionCals012[] = {
+        {1ull, kMoveCal012},
+    };
+    static constexpr RuntimeActionAnalogCalibration actionCals032[] = {
+        {1ull, kMoveCal032},
+    };
+    static constexpr RuntimeInputProfileDef profiles012[] = {
+        {StringView("default"), {defaultBindings012, 10u}},
+        {StringView("gamepad"), {gamepadBindings012, 14u}},
+    };
+    static constexpr RuntimeInputProfileDef profiles032[] = {
+        {StringView("default"), {defaultBindings032, 10u}},
+        {StringView("gamepad"), {gamepadBindings032, 14u}},
+    };
+    static constexpr ComboPattern combos[] = {
+        {kDashStrikeComboId, ComboKind::Chord, 2u, {2ull, 3ull}, kModNone, 120000000ull, 180000000ull, false, true, 10},
+    };
+
+    // 1. ProjectConfig carrier contract (same fields wired by Web/Native templates).
+    {
+        ProjectConfig pcfg{};
+        pcfg.hasAnalogCalibration = true;
+        pcfg.analogCalibration = kGlobalCal;
+        pcfg.actionAnalogCalibrations = {actionCals012, 1u};
+        pcfg.inputProfiles = {profiles012, 2u};
+        pcfg.comboPatterns = {combos, 1u};
+        pcfg.initialInputProfile = StringView("default");
+        CHECK(pcfg.hasAnalogCalibration && ApproxEq(pcfg.analogCalibration.innerDeadzone, 0.15f));
+        CHECK(pcfg.actionAnalogCalibrations.Size() == 1u && pcfg.actionAnalogCalibrations[0].actionId == 1ull);
+        CHECK(pcfg.inputProfiles.Size() == 2u && pcfg.inputProfiles[1].name == StringView("gamepad"));
+        CHECK(pcfg.comboPatterns.Size() == 1u && pcfg.comboPatterns[0].comboId == kDashStrikeComboId);
+    }
+
+    // 2. Compare 0.12 vs 0.32 deadzone runtime behavior on identical (0.2, 0.0) analog input,
+    //    per-action > global precedence, profile switching ("default" -> "gamepad"), and 64-bit combo triggering.
+    {
+        InputSystem2D io012;
+        InputSystemConfig cfg012{};
+        cfg012.allocator = heap.Context();
+        cfg012.customActions = {actions, 7u};
+        cfg012.customBindings = {defaultBindings012, 10u};
+        cfg012.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        cfg012.hasGlobalAnalogCalibration = true;
+        cfg012.analogStickConfig = kGlobalCal;
+        cfg012.actionAnalogCalibrations = {actionCals012, 1u};
+        cfg012.inputProfiles = {profiles012, 2u};
+        cfg012.comboPatterns = {combos, 1u};
+        cfg012.initialInputProfile = StringView("default");
+        CHECK(io012.Initialize(cfg012));
+
+        InputSystem2D io032;
+        InputSystemConfig cfg032 = cfg012;
+        cfg032.customBindings = {defaultBindings032, 10u};
+        cfg032.actionAnalogCalibrations = {actionCals032, 1u};
+        cfg032.inputProfiles = {profiles032, 2u};
+        CHECK(io032.Initialize(cfg032));
+
+        // Direct per-action shaping formula check: (0.2, 0.0) under 0.12 -> (0.030473, 0.0) active=true,
+        // under 0.32 -> (0.0, 0.0) active=false, and aim (no override) -> global (0.011842, 0.0) active=true.
+        const AnalogStickResult shaped012 = io012.ShapeAnalogStickForAction(1ull, Vec2(0.2f, 0.0f));
+        const AnalogStickResult shaped032 = io032.ShapeAnalogStickForAction(1ull, Vec2(0.2f, 0.0f));
+        const AnalogStickResult shapedAim = io012.ShapeAnalogStickForAction(kActionAim, Vec2(0.2f, 0.0f));
+        CHECK(shaped012.valid && shaped012.active && ApproxEq(shaped012.value.x, 0.030473f, 0.0002f) &&
+              ApproxEq(shaped012.value.y, 0.0f));
+        CHECK(shaped032.valid && !shaped032.active && ApproxEq(shaped032.value.x, 0.0f) &&
+              ApproxEq(shaped032.value.y, 0.0f));
+        CHECK(shapedAim.valid && shapedAim.active && ApproxEq(shapedAim.value.x, 0.011842f, 0.0002f));
+
+        auto pad012 = io012.ConnectGamepad(100u);
+        auto pad032 = io032.ConnectGamepad(100u);
+        CHECK(pad012 && pad032);
+
+        // Runtime ActionFrame + SimulationInput parity on identical (0.2, 0.0) stick deflection.
+        CHECK(io012.FeedGamepadAxis(pad012.Value(), kLeftStick, 0.2f, 0.0f, 200u));
+        CHECK(io012.FeedGamepadAxis(pad012.Value(), kRightStick, 0.2f, 0.0f, 210u));
+        CHECK(io032.FeedGamepadAxis(pad032.Value(), kLeftStick, 0.2f, 0.0f, 200u));
+        CHECK(io032.FeedGamepadAxis(pad032.Value(), kRightStick, 0.2f, 0.0f, 210u));
+        auto f012 = io012.PumpAndStep(1u);
+        auto f032 = io032.PumpAndStep(1u);
+        CHECK(f012 && f032);
+        const SimulationInput sim012 = io012.BuildSimulationInput(1u, 1.0f / 60.0f);
+        const SimulationInput sim032 = io032.BuildSimulationInput(1u, 1.0f / 60.0f);
+        CHECK(ApproxEq(f012.Value()->Find(1ull)->Value().x, 0.030473f, 0.0005f));
+        CHECK(ApproxEq(sim012.move.x, 0.030473f, 0.0005f) && ApproxEq(sim012.move.y, 0.0f));
+        CHECK(ApproxEq(f032.Value()->Find(1ull)->Value().x, 0.0f) && ApproxEq(sim032.move.x, 0.0f));
+        // Unoverridden aim action uses global calibration (0.011842) identically in both configs!
+        CHECK(ApproxEq(f012.Value()->Find(kActionAim)->Value().x, 0.011842f, 0.0005f));
+        CHECK(ApproxEq(f032.Value()->Find(kActionAim)->Value().x, 0.011842f, 0.0005f));
+
+        // Switch both instances to "gamepad" profile: verify LeftStick still preserves 0.12 vs 0.32
+        // without double-deadzone attenuation, and trigger full 64-bit dash_strike combo via gamepad buttons!
+        CHECK(io012.ActiveProfile() == StringView("default") && io012.ProfileCount() == 2u);
+        CHECK(io012.SwitchProfile(StringView("gamepad")) && io012.ActiveProfile() == StringView("gamepad"));
+        CHECK(io032.SwitchProfile(StringView("gamepad")) && io032.ActiveProfile() == StringView("gamepad"));
+        CHECK(io012.FeedGamepadAxis(pad012.Value(), kLeftStick, 0.0f, 0.0f, 250u));
+        CHECK(io032.FeedGamepadAxis(pad032.Value(), kLeftStick, 0.0f, 0.0f, 250u));
+        CHECK(io012.PumpAndStep(2u) && io032.PumpAndStep(2u));
+        CHECK(io012.FeedGamepadAxis(pad012.Value(), kLeftStick, 0.2f, 0.0f, 300u));
+        CHECK(io032.FeedGamepadAxis(pad032.Value(), kLeftStick, 0.2f, 0.0f, 300u));
+        auto gp012 = io012.PumpAndStep(3u);
+        auto gp032 = io032.PumpAndStep(3u);
+        CHECK(gp012 && gp032);
+        CHECK(ApproxEq(gp012.Value()->Find(1ull)->Value().x, 0.030473f, 0.0005f));
+        CHECK(ApproxEq(gp032.Value()->Find(1ull)->Value().x, 0.0f));
+
+        // Trigger 64-bit dash_strike (dash=East + attack=South) on "gamepad" profile with rollback + retry!
+        CHECK(io012.ComboPatternCount() == 1u && io012.HasComboPattern(kDashStrikeComboId));
+        CHECK(!io012.HasComboPattern(kDashStrikeTruncated32));
+        CHECK(io012.FeedGamepadButton(pad012.Value(), kGamepadEast, true, 400u));
+        CHECK(io012.FeedGamepadButton(pad012.Value(), kGamepadSouth, true, 420u));
+        CHECK(io012.BeginStep(4u) && io012.RollbackStep(4u));
+        CHECK(io012.LastComboMatches().IsEmpty());
+        CHECK(io012.BeginStep(4u) && io012.CommitStep(4u));
+        CHECK(io012.LastComboMatches().Size() == 1u);
+        CHECK(io012.LastComboMatches()[0].comboId == kDashStrikeComboId);
+        CHECK(io012.HasComboMatch(kDashStrikeComboId));
+        CHECK(!io012.HasComboMatch(kDashStrikeTruncated32));
+        CHECK(io012.PumpAndStep(5u) && io012.LastComboMatches().IsEmpty());
+
+        // Clearing per-action override on move falls back to global calibration (0.011842 on (0.2, 0.0)).
+        CHECK(io012.ClearActionAnalogCalibration(1ull) && !io012.HasActionAnalogCalibration(1ull));
+        CHECK(io012.FeedGamepadAxis(pad012.Value(), kLeftStick, 0.0f, 0.0f, 500u) && io012.PumpAndStep(6u));
+        CHECK(io012.FeedGamepadAxis(pad012.Value(), kLeftStick, 0.2f, 0.0f, 550u));
+        auto fellBack = io012.PumpAndStep(7u);
+        CHECK(fellBack && ApproxEq(fellBack.Value()->Find(1ull)->Value().x, 0.011842f, 0.0005f));
+
+        io012.Shutdown();
+        io032.Shutdown();
+    }
+
+    // 3. Binding-derived calibration path (only customBindings passed, no explicit extended config):
+    //    0.12 vs 0.32 still produces exact (0.030473, 0.0) vs (0.0, 0.0) with zero double-deadzone!
+    {
+        InputSystem2D ioBind012;
+        InputSystemConfig c1{};
+        c1.allocator = heap.Context();
+        c1.customActions = {actions, 7u};
+        c1.customBindings = {defaultBindings012, 10u};
+        c1.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        CHECK(ioBind012.Initialize(c1));
+
+        InputSystem2D ioBind032;
+        InputSystemConfig c2 = c1;
+        c2.customBindings = {defaultBindings032, 10u};
+        CHECK(ioBind032.Initialize(c2));
+
+        auto p1 = ioBind012.ConnectGamepad(100u);
+        auto p2 = ioBind032.ConnectGamepad(100u);
+        CHECK(p1 && p2);
+        CHECK(ioBind012.FeedGamepadAxis(p1.Value(), kLeftStick, 0.2f, 0.0f, 200u));
+        CHECK(ioBind032.FeedGamepadAxis(p2.Value(), kLeftStick, 0.2f, 0.0f, 200u));
+        auto fb1 = ioBind012.PumpAndStep(1u);
+        auto fb2 = ioBind032.PumpAndStep(1u);
+        CHECK(fb1 && fb2);
+        CHECK(ApproxEq(fb1.Value()->Find(1ull)->Value().x, 0.030473f, 0.0005f));
+        CHECK(ApproxEq(fb2.Value()->Find(1ull)->Value().x, 0.0f));
+        ioBind012.Shutdown();
+        ioBind032.Shutdown();
+    }
+
+    // 4. Invalid config fail-closed rollback (both during Initialize and live ApplyExtendedInputConfig)
+    //    followed by next valid operation executing cleanly once with 0 leaks.
+    {
+        // 4A. Invalid Initialize configs fail closed and leave !IsInitialized().
+        const AnalogStickConfig badStick{0.90f, 0.50f, 0.0f, 1.0f, false, true};
+        const RuntimeActionAnalogCalibration badActionUnknown[] = {{9999ull, kMoveCal012}};
+        const RuntimeActionAnalogCalibration badActionDup[] = {{1ull, kMoveCal012}, {1ull, kMoveCal032}};
+        const ComboPattern badComboUnknownStep[] = {
+            {kDashStrikeComboId, ComboKind::Chord, 2u, {2ull, 9999ull}, kModNone, 120000000ull, 180000000ull, false,
+             true, 10},
+        };
+        const ComboPattern badComboDup[] = {combos[0], combos[0]};
+        const InputBinding conflictingProfileBindings[] = {
+            {1u, 2ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyK)},
+            {2u, 3ull, DeviceKind::Keyboard, ControlCode(PhysicalKey::KeyK)},
+        };
+        const RuntimeInputProfileDef badProfilesConflict[] = {
+            {StringView("default"), {defaultBindings012, 10u}},
+            {StringView("broken"), {conflictingProfileBindings, 2u}},
+        };
+
+        InputSystem2D badIo;
+        InputSystemConfig badCfg{};
+        badCfg.allocator = heap.Context();
+        badCfg.customActions = {actions, 7u};
+        badCfg.customBindings = {defaultBindings012, 10u};
+        badCfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        badCfg.hasGlobalAnalogCalibration = true;
+        badCfg.analogStickConfig = badStick;
+        CHECK(badIo.Initialize(badCfg).Code() == ErrorCode::InvalidArgument && !badIo.IsInitialized());
+
+        badCfg.analogStickConfig = kGlobalCal;
+        badCfg.actionAnalogCalibrations = {badActionUnknown, 1u};
+        CHECK(badIo.Initialize(badCfg).Code() == ErrorCode::NotFound && !badIo.IsInitialized());
+
+        badCfg.actionAnalogCalibrations = {badActionDup, 2u};
+        CHECK(badIo.Initialize(badCfg).Code() == ErrorCode::DuplicateKey && !badIo.IsInitialized());
+
+        badCfg.actionAnalogCalibrations = {actionCals012, 1u};
+        badCfg.inputProfiles = {badProfilesConflict, 2u};
+        CHECK(badIo.Initialize(badCfg).IsErr() && !badIo.IsInitialized());
+
+        badCfg.inputProfiles = {profiles012, 2u};
+        badCfg.initialInputProfile = StringView("does_not_exist");
+        CHECK(badIo.Initialize(badCfg).Code() == ErrorCode::NotFound && !badIo.IsInitialized());
+
+        badCfg.initialInputProfile = StringView("default");
+        badCfg.comboPatterns = {badComboUnknownStep, 1u};
+        CHECK(badIo.Initialize(badCfg).Code() == ErrorCode::NotFound && !badIo.IsInitialized());
+
+        badCfg.comboPatterns = {badComboDup, 2u};
+        CHECK(badIo.Initialize(badCfg).Code() == ErrorCode::DuplicateKey && !badIo.IsInitialized());
+
+        // 4B. Live rollback on an already-initialized InputSystem2D: bad config updates preserve prior state,
+        //     and the next valid operation succeeds cleanly once.
+        InputSystem2D io;
+        InputSystemConfig goodCfg{};
+        goodCfg.allocator = heap.Context();
+        goodCfg.customActions = {actions, 7u};
+        goodCfg.customBindings = {defaultBindings012, 10u};
+        goodCfg.mappingPolicy = InputMappingPolicy::ExplicitRequired;
+        goodCfg.hasGlobalAnalogCalibration = true;
+        goodCfg.analogStickConfig = kGlobalCal;
+        goodCfg.actionAnalogCalibrations = {actionCals012, 1u};
+        goodCfg.inputProfiles = {profiles012, 2u};
+        goodCfg.comboPatterns = {combos, 1u};
+        goodCfg.initialInputProfile = StringView("default");
+        CHECK(io.Initialize(goodCfg));
+
+        CHECK(io.ApplyExtendedInputConfig(true, badStick, {actionCals032, 1u}, {profiles032, 2u}, {combos, 1u},
+                                          StringView("gamepad"))
+                  .Code() == ErrorCode::InvalidArgument);
+        CHECK(io.ApplyExtendedInputConfig(true, kGlobalCal, {badActionUnknown, 1u}, {profiles032, 2u}, {combos, 1u},
+                                          StringView("gamepad"))
+                  .Code() == ErrorCode::NotFound);
+        CHECK(io.ApplyExtendedInputConfig(true, kGlobalCal, {actionCals032, 1u}, {badProfilesConflict, 2u},
+                                          {combos, 1u}, StringView("default"))
+                  .IsErr());
+        CHECK(io.ApplyExtendedInputConfig(true, kGlobalCal, {actionCals032, 1u}, {profiles032, 2u},
+                                          {badComboUnknownStep, 1u}, StringView("gamepad"))
+                  .Code() == ErrorCode::NotFound);
+        CHECK(io.ApplyExtendedInputConfig(true, kGlobalCal, {actionCals032, 1u}, {profiles032, 2u}, {combos, 1u},
+                                          StringView("missing_profile"))
+                  .Code() == ErrorCode::NotFound);
+        CHECK(io.SwitchProfile(StringView("missing_profile")).Code() == ErrorCode::NotFound);
+        CHECK(io.SetActionAnalogCalibration(1ull, badStick).Code() == ErrorCode::InvalidArgument);
+        CHECK(io.SetActionAnalogCalibration(9999ull, kMoveCal032).Code() == ErrorCode::NotFound);
+
+        // Prior active state must be 100% preserved after all rejections!
+        CHECK(io.ActiveProfile() == StringView("default") && io.ProfileCount() == 2u);
+        CHECK(io.HasComboPattern(kDashStrikeComboId) && io.ComboPatternCount() == 1u);
+        CHECK(ApproxEq(io.EffectiveAnalogStickConfigForAction(1ull).innerDeadzone, 0.12f));
+
+        // Next valid operations: switch to "gamepad", verify 0.12 active, trigger 64-bit dash_strike once,
+        // then atomically apply 0.32 config and verify (0.2, 0.0) becomes (0.0, 0.0).
+        auto pad = io.ConnectGamepad(100u);
+        CHECK(pad);
+        CHECK(io.SwitchProfile(StringView("gamepad")) && io.ActiveProfile() == StringView("gamepad"));
+        CHECK(io.FeedGamepadAxis(pad.Value(), kLeftStick, 0.2f, 0.0f, 200u));
+        CHECK(io.FeedGamepadButton(pad.Value(), kGamepadEast, true, 210u));
+        CHECK(io.FeedGamepadButton(pad.Value(), kGamepadSouth, true, 220u));
+        auto afterRecover = io.PumpAndStep(1u);
+        CHECK(afterRecover);
+        CHECK(ApproxEq(afterRecover.Value()->Find(1ull)->Value().x, 0.030473f, 0.0005f));
+        CHECK(io.HasComboMatch(kDashStrikeComboId) && io.LastComboMatches().Size() == 1u);
+
+        CHECK(io.FeedGamepadButton(pad.Value(), kGamepadEast, false, 300u));
+        CHECK(io.FeedGamepadButton(pad.Value(), kGamepadSouth, false, 310u));
+        CHECK(io.FeedGamepadAxis(pad.Value(), kLeftStick, 0.0f, 0.0f, 320u));
+        CHECK(io.PumpAndStep(2u) && io.LastComboMatches().IsEmpty());
+
+        CHECK(io.ApplyExtendedInputConfig(true, kGlobalCal, {actionCals032, 1u}, {profiles032, 2u}, {combos, 1u},
+                                          StringView("gamepad")));
+        CHECK(ApproxEq(io.EffectiveAnalogStickConfigForAction(1ull).innerDeadzone, 0.32f));
+        CHECK(io.FeedGamepadAxis(pad.Value(), kLeftStick, 0.2f, 0.0f, 400u));
+        auto after032 = io.PumpAndStep(3u);
+        CHECK(after032 && ApproxEq(after032.Value()->Find(1ull)->Value().x, 0.0f));
+
+        io.Shutdown();
+    }
+
+    return true;
+}
+
 } // namespace wave10_input
 } // namespace
 
@@ -2012,7 +2401,8 @@ int main() {
         !wave10_input::InputBufferOneShotAndWorldSwitchClearing(heap) ||
         !wave10_input::ComboChordMatchingAndModalClearing(heap) ||
         !wave10_input::AnalogStickShapingAndSnapshotRouting(heap) ||
-        !wave10_input::Core02ComboConsumptionRollbackAndFocusLost(heap) || heap.ActiveCount() != 0u ||
+        !wave10_input::Core02ComboConsumptionRollbackAndFocusLost(heap) ||
+        !wave10_input::Core01ProjectInputConfigDeadzoneProfilesAnd64BitCombos(heap) || heap.ActiveCount() != 0u ||
         heap.ActiveBytes() != 0u || heap.InvalidDeallocationCount() != 0u) {
         printf("heap blocks=%zu bytes=%zu invalid=%zu\n", static_cast<size_t>(heap.ActiveCount()),
                static_cast<size_t>(heap.ActiveBytes()), static_cast<size_t>(heap.InvalidDeallocationCount()));

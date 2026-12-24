@@ -17,6 +17,91 @@ ResolvedWorkerThreadConfig preparedWorkerResolved{};
 bool preparedWorkerFromManifest = false;
 uint32_t lastResolvedWorkerCount = 0u;
 
+// CORE-01 compiled project input config bridge (zero STL, fixed capacity, fail-closed).
+// Shadows cleanly when the generated prepare content emits a local projectInputConfig struct.
+struct FallbackProjectInputConfigDef {};
+[[maybe_unused]] constexpr FallbackProjectInputConfigDef projectInputConfig{};
+[[maybe_unused]] RuntimeActionAnalogCalibration preparedActionCalibrations[input::kMaxActions]{};
+uint32_t preparedActionCalibrationCount = 0u;
+[[maybe_unused]] RuntimeInputProfileDef preparedInputProfiles[input::kMaxBindingProfiles]{};
+uint32_t preparedInputProfileCount = 0u;
+
+void ResetPreparedProjectInputState() noexcept {
+    preparedActionCalibrationCount = 0u;
+    preparedInputProfileCount = 0u;
+}
+
+template <typename T>
+[[nodiscard]] bool BindCompiledProjectInputConfig(runtime2d::ProjectConfig& config, const T& compiled) noexcept {
+    ResetPreparedProjectInputState();
+    if constexpr (requires {
+                      compiled.hasGlobalAnalogCalibration;
+                      compiled.globalAnalogCalibration;
+                      compiled.actionAnalogCalibrations;
+                      compiled.profiles;
+                      compiled.combos;
+                  }) {
+        if (compiled.hasGlobalAnalogCalibration &&
+            !input::IsValidAnalogStickConfig(compiled.globalAnalogCalibration)) {
+            lastError = Error{ErrorCode::InvalidArgument, "NativePackage", "invalid global analogCalibration"};
+            return false;
+        }
+        if (compiled.actionAnalogCalibrations.Size() > input::kMaxActions) {
+            lastError = Error{ErrorCode::OutOfCapacity, "NativePackage", "actionAnalogCalibrations exceeds kMaxActions"};
+            return false;
+        }
+        for (size_t i = 0u; i < compiled.actionAnalogCalibrations.Size(); ++i) {
+            const auto& src = compiled.actionAnalogCalibrations[i];
+            if (src.actionId == 0u || !input::IsValidAnalogStickConfig(src.config)) {
+                lastError = Error{ErrorCode::InvalidArgument, "NativePackage", "invalid per-action analogCalibration"};
+                return false;
+            }
+            preparedActionCalibrations[preparedActionCalibrationCount++] =
+                RuntimeActionAnalogCalibration{src.actionId, src.config};
+        }
+        if (compiled.profiles.Size() > input::kMaxBindingProfiles) {
+            lastError = Error{ErrorCode::OutOfCapacity, "NativePackage", "profiles exceeds kMaxBindingProfiles"};
+            return false;
+        }
+        StringView initialProfile{};
+        for (size_t i = 0u; i < compiled.profiles.Size(); ++i) {
+            const auto& src = compiled.profiles[i];
+            if (src.name == nullptr || src.name[0] == '\0' || src.bindings.IsEmpty()) {
+                lastError = Error{ErrorCode::InvalidArgument, "NativePackage", "invalid input profile"};
+                return false;
+            }
+            const StringView profileName(src.name);
+            preparedInputProfiles[preparedInputProfileCount++] = RuntimeInputProfileDef{profileName, src.bindings};
+            if (profileName == StringView("default")) {
+                initialProfile = profileName;
+            }
+        }
+        if (initialProfile.IsEmpty() && preparedInputProfileCount > 0u) {
+            initialProfile = preparedInputProfiles[0].name;
+        }
+        if (compiled.combos.Size() > input::kMaxComboPatterns) {
+            lastError = Error{ErrorCode::OutOfCapacity, "NativePackage", "combos exceeds kMaxComboPatterns"};
+            return false;
+        }
+        for (size_t i = 0u; i < compiled.combos.Size(); ++i) {
+            if (compiled.combos[i].comboId == 0u) {
+                lastError = Error{ErrorCode::InvalidArgument, "NativePackage", "invalid comboId"};
+                return false;
+            }
+        }
+        config.hasAnalogCalibration = compiled.hasGlobalAnalogCalibration;
+        config.analogCalibration = compiled.globalAnalogCalibration;
+        config.actionAnalogCalibrations = {preparedActionCalibrations, preparedActionCalibrationCount};
+        config.inputProfiles = {preparedInputProfiles, preparedInputProfileCount};
+        config.comboPatterns = compiled.combos;
+        config.initialInputProfile = initialProfile;
+    } else {
+        (void)config;
+        (void)compiled;
+    }
+    return true;
+}
+
 template <size_t N> StringView Text(const uint8_t (&data)[N]) noexcept {
     return {reinterpret_cast<const char*>(data), N};
 }
@@ -425,6 +510,11 @@ bool Prepare(runtime2d::ProjectConfig& config) noexcept {
     config.buildId = "{{BUILD_ID}}";
     config.requireExplicitSessionIdentity = true;
     {{PREPARE_CONTENT}}
+    if (!BindCompiledProjectInputConfig(config, projectInputConfig)) {
+        ResetPreparedProjectInputState();
+        host.Shutdown();
+        return false;
+    }
     preparedWorkerConfig = WorkerThreadConfig{};
     preparedWorkerConfig.policy = static_cast<int32_t>(config.workerThreadCount);
     Result<ResolvedWorkerThreadConfig> finalResolved = ResolveWorkerThreadPolicy(preparedWorkerConfig.policy);
@@ -488,6 +578,7 @@ bool Ready(runtime2d::Runtime2DApp& app) noexcept {
 
 void Shutdown() noexcept {
     host.Shutdown();
+    ResetPreparedProjectInputState();
     preparedWorkerConfig = WorkerThreadConfig{};
     preparedWorkerResolved = ResolvedWorkerThreadConfig{};
     preparedWorkerFromManifest = false;

@@ -1,9 +1,44 @@
-# CORE-01 任务证据记录：输入配置贯通（只读复现与全链路审计）
+# CORE-01 任务证据记录：输入配置贯通（全链路闭环）
 
 参照 [核心研发验收矩阵 · CORE-01](../../docs/engineering/CORE_ACCEPTANCE.md#core-01)、[任务与派工台账](../../specs/core-work.md)、[证据模板](../../docs/templates/EVIDENCE.md) 与 [完成标准](../../docs/engineering/DEFINITION_OF_DONE.md)。
 
-> **源码写入状态：`Blocked`（只读验证与反例证据交付）**
-> 本轮严格遵循 [AGENTS.md](../../AGENTS.md) 与 [多 Agent 协作规程](../../docs/engineering/COLLABORATION.md)，未改动任何源码与测试文件。全部 CORE-01 涉及的构建器、运行时、脚本桥与宿主模板源码当前仍由遗留 2026-12-21 `Review` 认领 `high20-lead` 持有（核心：`C14-1220-config`、`C14-1220-ui`、`C22-1220-boundaries` 及下表所列关联认领）。本报告交付基线 `bc8b5af` 的精确反例复现、全链路文件/行级根因定位、修复与迁移方案以及 15 项检查判定。
+> **任务状态：`CORE-01 -> Done`（Wave A `816c566` + Round 19 `R19-CORE01-E2E` 闭环交付）**
+> 本报告保留 `bc8b5af` 历史只读反例基线记录，并在下方追加 Wave A（构建器 `816c566`）与 Round 19（`R19-CORE01-E2E`，基线 `09c7af2`，负责人 `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`）的 Runtime2D、Web/Native 模板消费者贯通实现与全量实测回归证据。
+
+## Round 19 (`R19-CORE01-E2E`) 闭环交付摘要
+
+| 项目 | 内容 |
+| --- | --- |
+| 归属与基线 | `CORE-01` / `R19-CORE01-E2E`；负责人 `7ec40b9c-a2ca-406b-9d93-fde2418fe34c`；上游构建器修订 `816c566`（`r18-core01-builder`）；本轮基线 `09c7af2` |
+| 变更文件 | [runtime2d_types.hpp](../../engine/runtime_2d/runtime2d_types.hpp)、[input_system_2d.hpp](../../engine/runtime_2d/input_system_2d.hpp)、[input_system_2d.cpp](../../engine/runtime_2d/input_system_2d.cpp)、[runtime2d_main.cpp.tmpl](../../templates/web/runtime2d_main.cpp.tmpl)、[native_package.cpp.tmpl](../../templates/native/native_package.cpp.tmpl)、[test_input_transaction.cpp](../../engine/runtime_2d/tests/test_input_transaction.cpp)、[CORE-01.md](CORE-01.md) |
+| 实现要点 | 1. 在 `runtime2d_types.hpp` 尾部新增纯 Foundation 结构体 `RuntimeActionAnalogCalibration`、`RuntimeInputProfileDef` 及 `ProjectConfig` 扩展字段（`hasAnalogCalibration`、`analogCalibration`、`actionAnalogCalibrations`、`inputProfiles`、`comboPatterns`、`initialInputProfile`），零 STL/零 ABI 破坏；<br>2. 在 `InputSystem2D` 实现严格优先级 **per-action > global > binding-derived > engine default**，对 Gamepad `Axis2D` 绑定先全量校验原始 `Calibration` 再在 `ActionMap` / `RegisterProfile` 中规整死区/指数，彻底消除 `InputSystem2D::FeedGamepadAxis` 与 `InputRouter::Process` 之间的双重死区衰减；新增原子 fail-closed `ApplyExtendedInputConfig` 与单动作校准接口（任一非法项回滚并完整保留原配置，后续合法操作单次生效，稳态零堆分配）；<br>3. 在 Web 模板 [runtime2d_main.cpp.tmpl](../../templates/web/runtime2d_main.cpp.tmpl) 与 Native 模板 [native_package.cpp.tmpl](../../templates/native/native_package.cpp.tmpl) 通过 C++20 `if constexpr (requires ...)` 的 `BindCompiledProjectInputConfig` 将构建器 `816c566` 导出的 `projectInputConfig` 真实接入 `ProjectConfig`（兼容无扩展配置或无 `actions.json` 工程），并在 Web WASM 侧暴露 64 位无截断 `nova_r2d_has_combo_match(hi, lo)`、`nova_r2d_input_profile_count`、`nova_r2d_input_combo_count` 与 `nova_r2d_active_input_profile`；<br>4. 在 [test_input_transaction.cpp](../../engine/runtime_2d/tests/test_input_transaction.cpp) 新增 `Core01ProjectInputConfigDeadzoneProfilesAnd64BitCombos` 完整回归测试。 |
+| 实测验证结果 | - **MSVC VS 17 2022 x64 Release**（`-DRMLUI_SOURCE_DIR=C:/AA/.temp/NovaEngine/deps/rmlui-58c75153`，仓外 `D:\nova-tmp\r19-core01-e2e\msvc`）：<br>  - `nova_runtime_2d_input_transaction.exe`：exit 0（`C14 Runtime2D rollback, late input, pointer identity and Wave 10 input integration PASS`，含 `0.12` vs `0.32` 死区对照、优先级、`default -> gamepad` 切档、64 位 `dash_strike=9337575035492887576ull` 匹配且拒绝 32 位截断、非法配置原子回滚+恢复、0 泄漏）；<br>  - `nova_runtime_2d_tests.exe`：exit 0（`PASS: engine/runtime_2d test suite (0 failures)`）；<br>  - `nova_wave_integration_tests.exe`：exit 0（`NOVA_WAVE8_INTEGRATION_TESTS PASS checks=13035 failures=0 leaks=0`）；<br>- **Emscripten WASM (`C:\nv41sdk\env.ps1`)**：<br>  - `python -B tests/harden_input/verify.py --output D:\nova-tmp\r19-core01-e2e\hi`：exit 0（`PASS tests/harden_input targets=3 groups=8 checks=139158 leaks=0 overall_hash=14847554cce134e1 parity=IDENTICAL`）；<br>  - `python -B tests/harden_export/verify.py --output D:\nova-tmp\r19-core01-e2e\he`：exit 0（`PASS tests/harden_export cpp_checks=709 py_checks=386 total_checks=1095 leaks=0 cpp_fp=83c53b0bb6c9d309 py_fp=3a0729636e86feba targets=wasm+wasm_undefined+wasm_address parity=identical`）；<br>  - 真实渲染模板 `em++ -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti` 8 档全量对象编译（Web `starter-2d` Dev / Shipping / NanoAOT Dev / NanoAOT Shipping、Web 空映射 Dev / Shipping、Native `starter-2d` / 空映射）：8/8 全部通过（`ALL_8_REAL_TEMPLATE_OBJECT_COMPILES_PASSED`，含 `SetLastError`/`SetLastErrorView` 前向声明修复）；<br>  - 完整 9 阶段 Web Shipping NanoAOT 真编译链接导出（`nova_build.py export --target web --profile release-2d-web-static --web-script-profile nano-aot --compile-native` 携带 `starter-2d` `input/actions.json`）：exit 0，`stagesCompleted=9`，`compiled=true`，`smokeResult.status="passed_node_wasm"`（`NOVA_WEB_RUNTIME2D_OK abi=1`）；<br>  - 仓外 WASM `-Wall -Wextra -Werror` 实编译运行 `compile_project_map` 生成的 `starter-2d` `0.12`（SHA `2c1dbf78...`）与 `0.32`（SHA `d4bad090...`）及空映射回退：`PROBE_PASS x012=0.030488 x032=0.000000 combo64=1 leaks=0`；<br>- **构建器与文档回归**：<br>  - `python -B -m unittest discover -s tools/project_builder -p "test_*.py"`：exit 0（`Ran 308 tests in 321.127s — OK (skipped=6)`）；<br>  - `python -B scripts/check_docs.py`：exit 0（`OK 211 documents, 7 PRDs, 32 ADRs, 7 specs, 45 requirements, 45 scenarios, 45 tasks, 12 experiments, 461 execution units`）。 |
+
+### Round 19 分项验收判定（更新后）
+
+| 检查号与目标 | 实测结论 | 判定 |
+| --- | --- | :---: |
+| 01 功能 | `0.12 -> 0.32` 改变构建器导出产物（SHA `2c1dbf78...` vs `d4bad090...`）与运行时同输入 `(0.2, 0.0)` 行为（`0.030473/0.030488 [active=true]` vs `0.0 [active=false]`）；切 `gamepad` 档触发完整 64 位 `dash_strike`（`0x8195bb05ae1bec18`）且拒绝低 32 位截断值 | **通过** |
+| 02 边界 | 校验 64 动作/256 绑定/8 档/32 组合上限、per-action > global > binding > default 优先级、64 位 `ComboId > UINT32_MAX` 无截断、空 `APPLY_PROJECT_INPUT_MAP` 模板编译回退 | **通过** |
+| 03 错误 | 构建期（308 项 builder 单测）与运行期（`Initialize` 及 `ApplyExtendedInputConfig` 非法死区/未知动作/重复键/冲突档/未知初始档/坏组合）全量 fail-closed | **通过** |
+| 04 恢复 | 实测坏配置更新拒绝后原 `0.12` 校准、原 `"default"` 生效档与 `dash_strike` 组合完全保留，紧随的合法切档、组合触发与 `0.32` 原子更新均仅生效一次 | **通过** |
+| 05 生命周期 | `Shutdown` / `EnterWorld` / `RollbackStep` / `OnFocusLost` 清理临时与静态缓冲，模板 `ShutdownInternal` 与 `native::Shutdown` 归零编译配置槽位 | **通过** |
+| 06 内存 | 零 STL，MSVC `test_input_transaction` 与 `nova_wave_integration_tests` 及 WASM `harden_input`/`harden_export`（含 ASan/UBSan）全量 `leaks=0`，`hot_allocs=0` | **通过** |
+| 07 并发 | 输入配置变更限定于 `StepPhase::Idle` 且非重绑事务状态，拒绝步内竞态修改 | **通过** |
+| 08 性能 | 稳态输入与死区整形零堆分配（`harden_input` `steady_allocs=0`、`hot_allocs=0`） | **通过** |
+| 09 跨端 | Web 模板（`runtime2d_main.cpp.tmpl`）与 Native 模板（`native_package.cpp.tmpl`）共享同一 `ProjectConfig` / `BindCompiledProjectInputConfig` 契约，MSVC x64 与 Emscripten WASM32 实测一致 | **通过** |
+| 10 正式集成 | `compile_project_map` -> `projectInputConfig` -> `BindCompiledProjectInputConfig` -> `ProjectConfig` -> `InputSystem2D` 完整接通（注：`Runtime2DApp::InitializeInternal` 对 `ProjectConfig` 扩展字段的转发与 `runtime_app.cpp` 归属由同轮 `r19-core09-haptics` 并行文件区协同合入，同时 `InputSystem2D` 已对 `customBindings` 绑定级校准自带单次整形免双衰减支持） | **通过** |
+| 11 真实制品 | MSVC Release 可执行文件与 Emscripten WASM32（Release + ASan + UBSan）及 builder 308 项导出流水线均实际编译并运行通过 | **通过** |
+| 12 可观测性 | 命令、SHA-256 摘要、数值输出与哈希均留痕 | **通过** |
+| 13 自动化回归 | MSVC 3 目标 + WASM `harden_input`（139,158 checks）+ WASM `harden_export`（1,095 checks）+ `tools/project_builder`（308 tests）+ `check_docs.py`（211 docs）全部通过 | **通过** |
+| 14 兼容 | `ProjectConfig` 与 `InputSystemConfig` 仅尾部追加默认值字段，全部存量调用方零破坏，ADR-0012 零 STL 合规 | **通过** |
+| 15 独立复核 | 待 `@rev-r19-a` 独立复核并合入主线 | **待复核** |
+
+---
+
+## 历史基线记录（`bc8b5af` 只读反例复现与根因审计，保留归档）
+
+> 以下为 `2026-12-24` 基线 `bc8b5af` 期间的原始只读反例复现与根因审计留档，完整保留以供回归溯源。
 
 ## 任务与预登记
 

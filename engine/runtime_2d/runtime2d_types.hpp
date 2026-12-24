@@ -6,6 +6,7 @@
 #include <foundation.hpp>
 
 #include "action_map.hpp"
+#include "input_router.hpp"
 #include "device/device.hpp"
 #include "device/handles.hpp"
 #include "device/rhi_types.hpp"
@@ -547,6 +548,18 @@ struct RuntimeLevelAsset {
     uint8_t sha256[32]{};
 };
 
+// Per-action analog stick calibration override (CORE-01: precedence per-action > global > engine default).
+struct RuntimeActionAnalogCalibration {
+    input::ActionId actionId = 0u;
+    input::AnalogStickConfig config{};
+};
+
+// Named input binding profile definition supplied by project config / builder output (CORE-01).
+struct RuntimeInputProfileDef {
+    StringView name{};
+    Span<const input::InputBinding> bindings{};
+};
+
 struct ProjectConfig {
     AllocatorContext allocator{};
     rhi::IDevice* device = nullptr;
@@ -678,6 +691,14 @@ struct ProjectConfig {
     // retains synchronous switching. The host must attach an AsyncVFS producer
     // for mapped script switches. Rebuild consumers after this ABI extension.
     Span<const RuntimeLevelAsset> scriptLevelAssets{};
+    // CORE-01 extended input configuration (appended at tail; borrowed until Initialize returns).
+    // Precedence for Axis2D gamepad analog calibration: per-action > global > engine default.
+    bool hasAnalogCalibration = false;
+    input::AnalogStickConfig analogCalibration{};
+    Span<const RuntimeActionAnalogCalibration> actionAnalogCalibrations{};
+    Span<const RuntimeInputProfileDef> inputProfiles{};
+    Span<const input::ComboPattern> comboPatterns{};
+    StringView initialInputProfile{};
 };
 
 // Pure Foundation summary of EngineApp::LastFrameReport() + Runtime2D joint-commit & quarantine state (C22-02 / C04-01).
