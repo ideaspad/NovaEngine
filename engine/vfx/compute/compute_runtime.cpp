@@ -41,6 +41,47 @@ template <typename T>
     return curve.keys[0u].alpha;
 }
 
+[[nodiscard]] ComputeViewportRect2D ResolveViewportForUniforms(const ComputeViewportRect2D& viewport) noexcept {
+    if (!viewport.enabled && (!(viewport.maxX > viewport.minX) || !(viewport.maxY > viewport.minY))) {
+        return ComputeViewportRect2D{};
+    }
+    return viewport;
+}
+
+[[nodiscard]] bool DeathEventOrderLess(const ComputeDeathEvent& a, const ComputeDeathEvent& b) noexcept {
+    if (a.instanceOrder != b.instanceOrder) {
+        return a.instanceOrder < b.instanceOrder;
+    }
+    if (a.parentEmitterId != b.parentEmitterId) {
+        return a.parentEmitterId < b.parentEmitterId;
+    }
+    if (a.parentBirthSeq != b.parentBirthSeq) {
+        return a.parentBirthSeq < b.parentBirthSeq;
+    }
+    return a.triggerOrder < b.triggerOrder;
+}
+
+[[nodiscard]] ComputeCascadeDispatchLimits MakeDefaultCascadeDispatchLimits(
+    const ComputeCascadeLimits& limits) noexcept {
+    ComputeCascadeDispatchLimits dl{};
+    dl.maxDepth = limits.maxDepth == 0u
+                      ? 1u
+                      : (limits.maxDepth > kComputeMaxCascadeLevels ? kComputeMaxCascadeLevels : limits.maxDepth);
+    dl.maxQueueEventsPerLevel =
+        limits.maxQueueEvents == 0u
+            ? 1u
+            : (limits.maxQueueEvents > kMaxPendingDeathEvents ? kMaxPendingDeathEvents : limits.maxQueueEvents);
+    dl.maxFanOutPerLevel = kComputeDefaultMaxCascadeFanOutPerStep;
+    dl.maxTotalFanOutPerStep = kComputeDefaultMaxCascadeFanOutPerStep;
+    dl.workgroupSizeX = kDefaultWorkgroupSize;
+    return dl;
+}
+
+[[nodiscard]] bool IsRateScaleOverrideActive(const ComputeDynamicOverrides& overrides) noexcept {
+    return (overrides.simSpaceFlags & ComputeSimFlag_EmissionRateScaleOverride) != 0u ||
+           overrides.emissionRateScale != 1.0f;
+}
+
 } // namespace
 
 // ============================================================================
@@ -244,6 +285,13 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
     m_lastRoundBarriers = std::move(barLog);
     m_drainCoordinator = std::move(candidateDrain);
     m_cascadeStats = ComputeCascadeStats{};
+    m_cascadeDispatchLimits = MakeDefaultCascadeDispatchLimits(desc.cascadeLimits);
+    m_lastRoundCascadePlan = ComputeCascadeDispatchPlan{};
+    m_lastRoundCascadeSubstep = 0u;
+
+    m_committedConfig = ComputeInstanceConfigSnapshot{};
+    m_stagedConfig = ComputeInstanceConfigSnapshot{};
+    m_hasStagedConfig = false;
 
     m_committedStep = 0u;
     m_advanceSeq = 0u;
@@ -255,14 +303,32 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
     m_initialized = true;
 
     AssignDeviceHandles(DeviceEpochFromGeneration(caps.deviceGeneration));
+
+    Array<ComputeEmitterUniformSnapshot> initEmitterSnaps(allocator);
+    Array<ComputeGroupUniformSnapshot> initGroupSnaps(allocator);
+    const Result<void> snapRes =
+        BuildUniformSnapshots(m_committedConfig, 0u, false, false, initEmitterSnaps, initGroupSnaps);
+    if (snapRes.IsErr()) {
+        Reset();
+        return snapRes;
+    }
+    m_emitterUniformSnapshots = std::move(initEmitterSnaps);
+    m_groupUniformSnapshots = std::move(initGroupSnaps);
     return Result<void>::Success();
 }
 
 void ComputeParticleRuntime::Reset() noexcept {
     m_emitters.Reset();
     m_anchorHistory.Reset();
+    m_emitterUniformSnapshots.Reset();
+    m_groupUniformSnapshots.Reset();
     m_lastRoundDispatches.Reset();
     m_lastRoundBarriers.Reset();
+    m_committedConfig = ComputeInstanceConfigSnapshot{};
+    m_stagedConfig = ComputeInstanceConfigSnapshot{};
+    m_hasStagedConfig = false;
+    m_lastRoundCascadePlan = ComputeCascadeDispatchPlan{};
+    m_lastRoundCascadeSubstep = 0u;
     m_initialized = false;
     m_stepZeroExecuted = false;
     m_deviceState = ComputeRuntimeDeviceState::Uninitialized;
@@ -284,6 +350,112 @@ int32_t ComputeParticleRuntime::FindEmitterIndexById(uint32_t emitterId) const n
         }
     }
     return -1;
+}
+
+ComputeEmitterSimParams ComputeParticleRuntime::BuildEmitterSimParams(uint32_t emitterIndex) const noexcept {
+    const EmitterState& em = m_emitters[emitterIndex];
+    ComputeEmitterSimParams simParams{};
+    simParams.emitterId = em.desc.emitterId;
+    simParams.instanceOrder = emitterIndex;
+    simParams.instanceGeneration = 1u;
+    simParams.playGeneration = m_playGeneration;
+    simParams.cascadeDepth = em.cascadeDepth;
+    simParams.stepDt = m_stepDt;
+    simParams.gravity = em.desc.gravity;
+    simParams.drag = em.desc.drag;
+    simParams.speedLimit = em.desc.speedLimit;
+    simParams.baseSize = em.desc.initialSize;
+    simParams.baseColorRGBA = em.desc.initialColorRGBA;
+    simParams.sizeOverLife = em.desc.sizeOverLife;
+    simParams.colorOverLife = em.desc.colorOverLife;
+    simParams.alphaOverLife = em.desc.alphaOverLife;
+    simParams.emitDeathEvents = (em.deathChildCount > 0u && em.deathChildSpawnCounts[0u] > 0u);
+    simParams.deathChildEmitterId = em.deathChildCount > 0u ? em.deathChildEmitterIds[0u] : 0u;
+    simParams.deathSpawnCount = em.deathChildCount > 0u ? em.deathChildSpawnCounts[0u] : 0u;
+    simParams.deathInheritVelocity = em.deathChildCount > 0u ? em.deathChildInheritVelocities[0u] : 0.0f;
+    return simParams;
+}
+
+Result<void> ComputeParticleRuntime::BuildUniformSnapshots(
+    const ComputeInstanceConfigSnapshot& config, uint64_t substepIndex, bool useCandidateState,
+    bool finalCandidateInA, Array<ComputeEmitterUniformSnapshot>& outEmitterSnapshots,
+    Array<ComputeGroupUniformSnapshot>& outGroupSnapshots) const noexcept {
+    outEmitterSnapshots = Array<ComputeEmitterUniformSnapshot>(m_allocator);
+    outGroupSnapshots = Array<ComputeGroupUniformSnapshot>(m_allocator);
+    if (!outEmitterSnapshots.Reserve(m_emitters.Size()) || !outGroupSnapshots.Reserve(m_groupGraph.groupCount)) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "uniform snapshot array reserve failed", 80u));
+    }
+
+    const ComputeViewportRect2D defaultViewport{};
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        const EmitterState& em = m_emitters[i];
+        const StatePageBuffer& page =
+            useCandidateState ? (finalCandidateInA ? em.candidatePageA : em.candidatePageB) : em.committedPage;
+        const uint32_t aliveCount = page.ReadHeader().aliveCount;
+        const uint32_t wg = IsPowerOfTwoU32(em.desc.workgroupSize) ? em.desc.workgroupSize : kDefaultWorkgroupSize;
+        const uint32_t cap = em.desc.maxParticles > 0u ? em.desc.maxParticles : 1u;
+        const uint32_t blockCount = ComputeWorkgroupCount(cap, wg) > 0u ? ComputeWorkgroupCount(cap, wg) : 1u;
+        const uint32_t spawnCount = useCandidateState ? em.candidateLastSpawnCount : em.committedLastSpawnCount;
+        const bool hasCascade = useCandidateState ? em.candidateHasCascadeLevel : em.committedHasCascadeLevel;
+        const ComputeCascadeLevelDispatchParams& cascadeParams =
+            useCandidateState ? em.candidateCascadeLevelParams : em.committedCascadeLevelParams;
+        const uint32_t trailPts =
+            em.desc.hasTrail ? (useCandidateState ? em.candidateTrail.LivePointCount() : em.committedTrail.LivePointCount())
+                             : 0u;
+        uint32_t simPassFlags = blockCount > 1u ? 8u : 0u;
+        if (EmitterHasFutureEmission(em, substepIndex)) {
+            simPassFlags |= 1u;
+        }
+        if (trailPts > 0u) {
+            simPassFlags |= 2u;
+        }
+
+        ComputeEmitterUniformSnapshot snap{};
+        snap.emitterId = em.desc.emitterId;
+        snap.groupId = em.groupId;
+        snap.substepIndex = substepIndex;
+        snap.configRevision = config.configRevision;
+        snap.hasCascadeLevelParams = hasCascade;
+        if (hasCascade) {
+            snap.cascadeLevelParams = cascadeParams;
+        }
+
+        const ComputeEmitterSimParams simParams = BuildEmitterSimParams(static_cast<uint32_t>(i));
+        const Result<void> simRes = PackComputeSimUniforms(
+            simParams, config.dynamicOverrides, cap, substepIndex, wg, simPassFlags, spawnCount, blockCount,
+            defaultViewport, snap.simUniforms, hasCascade ? &cascadeParams : nullptr);
+        if (simRes.IsErr()) {
+            return simRes;
+        }
+
+        const Result<void> drawRes = PackComputeDrawUniforms(
+            defaultViewport, false, aliveCount, substepIndex, m_stepDt, em.desc.emitterId, m_seed,
+            config.dynamicOverrides, config.stretchBillboard, config.flipbook, snap.drawUniforms);
+        if (drawRes.IsErr()) {
+            return drawRes;
+        }
+
+        (void)outEmitterSnapshots.TryPushBack(snap);
+    }
+
+    for (uint32_t g = 0u; g < m_groupGraph.groupCount; ++g) {
+        const ComputeDependencyGroup& grp = m_groupGraph.groups[g];
+        ComputeGroupUniformSnapshot gSnap{};
+        gSnap.groupId = g;
+        gSnap.memberCount = grp.memberCount;
+        gSnap.substepIndex = substepIndex;
+        gSnap.configRevision = config.configRevision;
+        for (uint32_t m = 0u; m < grp.memberCount && m < kMaxComputeEmittersPerEffect; ++m) {
+            const uint32_t emIdx = grp.memberIndices[m];
+            gSnap.emitterIds[m] = outEmitterSnapshots[emIdx].emitterId;
+            gSnap.simUniforms[m] = outEmitterSnapshots[emIdx].simUniforms;
+            gSnap.drawUniforms[m] = outEmitterSnapshots[emIdx].drawUniforms;
+        }
+        (void)outGroupSnapshots.TryPushBack(gSnap);
+    }
+
+    return Result<void>::Success();
 }
 
 bool ComputeParticleRuntime::EmitterHasFutureEmission(const EmitterState& em, uint64_t currentStep) const noexcept {
@@ -339,6 +511,9 @@ Result<ComputeRoundResult> ComputeParticleRuntime::InitializeStepZero(Vec2 initi
         em.candidatePageB.ClearContents();
         em.candidateTotalDropped = 0u;
         em.candidateRateResidual = 0.0;
+        em.candidateLastSpawnCount = 0u;
+        em.candidateHasCascadeLevel = false;
+        em.candidateCascadeLevelParams = ComputeCascadeLevelDispatchParams{};
         for (uint32_t b = 0u; b < kMaxComputeBurstsPerEmitter; ++b) {
             em.candidateBurstCyclesFired[b] = 0u;
         }
@@ -347,17 +522,24 @@ Result<ComputeRoundResult> ComputeParticleRuntime::InitializeStepZero(Vec2 initi
         }
     }
 
+    const ComputeDynamicOverrides& step0Ov = m_committedConfig.dynamicOverrides;
+    const bool step0RateScaleActive = IsRateScaleOverrideActive(step0Ov);
+
     // Fire exact t == 0.0 bursts on step 0 (effect-asset.md §4: step 0 creates halo and trail source).
     for (size_t i = 0u; i < m_emitters.Size(); ++i) {
         EmitterState& em = m_emitters[i];
+        const bool effectiveLocalSpace =
+            em.desc.localSpace || ((step0Ov.simSpaceFlags & ComputeSimSpace_Local) != 0u);
         Array<ComputeSpawnRequest> spawns(m_allocator);
         for (uint32_t b = 0u; b < em.desc.burstCount; ++b) {
             const ComputeBurstSpec& bs = em.desc.bursts[b];
             if (bs.timeSeconds <= 0.0f && bs.cycles > 0u) {
                 em.candidateBurstCyclesFired[b] = 1u;
-                for (uint32_t k = 0u; k < bs.count; ++k) {
+                const uint32_t spawnCount =
+                    ScaleComputeSpawnCount(bs.count, step0Ov.emissionRateScale, step0RateScaleActive);
+                for (uint32_t k = 0u; k < spawnCount; ++k) {
                     ComputeSpawnRequest req{};
-                    req.position = em.desc.localSpace
+                    req.position = effectiveLocalSpace
                                        ? em.desc.initialPositionOffset
                                        : Vec2(initialAnchor.x + em.desc.initialPositionOffset.x,
                                               initialAnchor.y + em.desc.initialPositionOffset.y);
@@ -380,6 +562,7 @@ Result<ComputeRoundResult> ComputeParticleRuntime::InitializeStepZero(Vec2 initi
             }
         }
 
+        em.candidateLastSpawnCount = static_cast<uint32_t>(spawns.Size());
         if (!spawns.IsEmpty()) {
             uint64_t dropped = 0u;
             const Result<uint32_t> emitRes = KernelNormalEmit(em.candidatePageA, spawns.AsSpan(), 0u, dropped);
@@ -404,6 +587,14 @@ Result<ComputeRoundResult> ComputeParticleRuntime::InitializeStepZero(Vec2 initi
         }
     }
 
+    Array<ComputeEmitterUniformSnapshot> step0EmitterSnaps(m_allocator);
+    Array<ComputeGroupUniformSnapshot> step0GroupSnaps(m_allocator);
+    const Result<void> snapRes =
+        BuildUniformSnapshots(m_committedConfig, 0u, true, true, step0EmitterSnaps, step0GroupSnaps);
+    if (snapRes.IsErr()) {
+        return Result<ComputeRoundResult>::Failure(snapRes.GetError());
+    }
+
     // Commit step 0 candidate pages atomically.
     for (size_t i = 0u; i < m_emitters.Size(); ++i) {
         EmitterState& em = m_emitters[i];
@@ -419,8 +610,16 @@ Result<ComputeRoundResult> ComputeParticleRuntime::InitializeStepZero(Vec2 initi
         }
         em.committedTotalDropped = em.candidateTotalDropped;
         em.committedRateResidual = em.candidateRateResidual;
+        em.committedLastSpawnCount = em.candidateLastSpawnCount;
+        em.committedHasCascadeLevel = false;
+        em.committedCascadeLevelParams = ComputeCascadeLevelDispatchParams{};
         em.committedBurstCyclesFired = em.candidateBurstCyclesFired;
     }
+
+    m_emitterUniformSnapshots = std::move(step0EmitterSnaps);
+    m_groupUniformSnapshots = std::move(step0GroupSnaps);
+    m_lastRoundCascadePlan = ComputeCascadeDispatchPlan{};
+    m_lastRoundCascadeSubstep = 0u;
 
     m_anchorHistory.Clear();
     (void)m_anchorHistory.TryPushBack(ComputeAnchorSample{0u, initialAnchor});
@@ -444,10 +643,13 @@ Result<ComputeRoundResult> ComputeParticleRuntime::InitializeStepZero(Vec2 initi
 
 Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
     uint64_t targetStep, Vec2 prevAnchor, Vec2 curAnchor, bool useCandidateAAsRead, bool recordDiagnostics,
-    Array<ComputeDispatchRecord>& dispatches, Array<ComputeBarrierRecord>& barriers,
-    ComputeCascadeStats& cascadeStats, DrainCompletionCoordinator& drainCoord) noexcept {
+    const ComputeDynamicOverrides& activeOverrides, Array<ComputeDispatchRecord>& dispatches,
+    Array<ComputeBarrierRecord>& barriers, ComputeCascadeStats& cascadeStats,
+    ComputeCascadeDispatchPlan& roundCascadePlan, uint64_t& roundCascadeSubstep,
+    DrainCompletionCoordinator& drainCoord) noexcept {
     const double tPrev = static_cast<double>(targetStep - 1u) * static_cast<double>(m_stepDt);
     const double tCur = static_cast<double>(targetStep) * static_cast<double>(m_stepDt);
+    const bool rateScaleActive = IsRateScaleOverrideActive(activeOverrides);
 
     Array<ComputeDeathEvent> stepDeathEvents(m_allocator);
     (void)stepDeathEvents.Reserve(kMaxPendingDeathEvents);
@@ -459,6 +661,8 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
         StatePageBuffer& writePage = useCandidateAAsRead ? em.candidatePageB : em.candidatePageA;
         const uint32_t wg = em.desc.workgroupSize > 0u ? em.desc.workgroupSize : kDefaultWorkgroupSize;
         const uint32_t prevAlive = readPage.ReadHeader().aliveCount;
+        const bool effectiveLocalSpace =
+            em.desc.localSpace || ((activeOverrides.simSpaceFlags & ComputeSimSpace_Local) != 0u);
 
         if (recordDiagnostics) {
             // Barrier 1: Upload params/curves -> Compute read.
@@ -478,25 +682,7 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
         }
 
         // Pass 1: Aging & Alive Marking.
-        ComputeEmitterSimParams simParams{};
-        simParams.emitterId = em.desc.emitterId;
-        simParams.instanceOrder = static_cast<uint32_t>(i);
-        simParams.instanceGeneration = 1u;
-        simParams.playGeneration = m_playGeneration;
-        simParams.cascadeDepth = em.cascadeDepth;
-        simParams.stepDt = m_stepDt;
-        simParams.gravity = em.desc.gravity;
-        simParams.drag = em.desc.drag;
-        simParams.speedLimit = em.desc.speedLimit;
-        simParams.baseSize = em.desc.initialSize;
-        simParams.baseColorRGBA = em.desc.initialColorRGBA;
-        simParams.sizeOverLife = em.desc.sizeOverLife;
-        simParams.colorOverLife = em.desc.colorOverLife;
-        simParams.alphaOverLife = em.desc.alphaOverLife;
-        simParams.emitDeathEvents = (em.deathChildCount > 0u && em.deathChildSpawnCounts[0u] > 0u);
-        simParams.deathChildEmitterId = em.deathChildCount > 0u ? em.deathChildEmitterIds[0u] : 0u;
-        simParams.deathSpawnCount = em.deathChildCount > 0u ? em.deathChildSpawnCounts[0u] : 0u;
-        simParams.deathInheritVelocity = em.deathChildCount > 0u ? em.deathChildInheritVelocities[0u] : 0.0f;
+        const ComputeEmitterSimParams simParams = BuildEmitterSimParams(static_cast<uint32_t>(i));
 
         const size_t deathEventsBefore = stepDeathEvents.Size();
         Array<uint32_t> aliveBits(m_allocator);
@@ -590,28 +776,35 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
 
         // 4a. Time-rate emission.
         if (em.desc.spawnRate > 0.0f) {
-            const double integral = static_cast<double>(em.desc.spawnRate) * static_cast<double>(m_stepDt);
-            const double accum = em.candidateRateResidual + integral;
-            const uint32_t rateCount = static_cast<uint32_t>(floor(accum));
-            em.candidateRateResidual = accum - static_cast<double>(rateCount);
-            for (uint32_t k = 1u; k <= rateCount; ++k) {
-                const double frac = integral > 1e-12 ? ((static_cast<double>(k) - (accum - integral)) / integral) : 1.0;
-                const float f = static_cast<float>(frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
-                const Vec2 interpAnchor(prevAnchor.x + (curAnchor.x - prevAnchor.x) * f,
-                                        prevAnchor.y + (curAnchor.y - prevAnchor.y) * f);
-                ComputeSpawnRequest req{};
-                req.position = em.desc.localSpace
-                                   ? em.desc.initialPositionOffset
-                                   : Vec2(interpAnchor.x + em.desc.initialPositionOffset.x,
-                                          interpAnchor.y + em.desc.initialPositionOffset.y);
-                req.velocity = em.desc.initialVelocity;
-                req.lifetime = em.desc.lifetimeSeconds;
-                req.expireStepDelta = em.expireStepDelta;
-                req.rotation = em.desc.initialRotation;
-                req.angularVelocity = em.desc.angularVelocity;
-                req.size = em.desc.initialSize;
-                req.colorRGBA = em.desc.initialColorRGBA;
-                (void)PushBackGrowing(normalSpawns, req);
+            const double effectiveRate =
+                rateScaleActive ? (static_cast<double>(em.desc.spawnRate) *
+                                   static_cast<double>(activeOverrides.emissionRateScale))
+                                : static_cast<double>(em.desc.spawnRate);
+            if (effectiveRate > 0.0) {
+                const double integral = effectiveRate * static_cast<double>(m_stepDt);
+                const double accum = em.candidateRateResidual + integral;
+                const uint32_t rateCount = static_cast<uint32_t>(floor(accum));
+                em.candidateRateResidual = accum - static_cast<double>(rateCount);
+                for (uint32_t k = 1u; k <= rateCount; ++k) {
+                    const double frac =
+                        integral > 1e-12 ? ((static_cast<double>(k) - (accum - integral)) / integral) : 1.0;
+                    const float f = static_cast<float>(frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
+                    const Vec2 interpAnchor(prevAnchor.x + (curAnchor.x - prevAnchor.x) * f,
+                                            prevAnchor.y + (curAnchor.y - prevAnchor.y) * f);
+                    ComputeSpawnRequest req{};
+                    req.position = effectiveLocalSpace
+                                       ? em.desc.initialPositionOffset
+                                       : Vec2(interpAnchor.x + em.desc.initialPositionOffset.x,
+                                              interpAnchor.y + em.desc.initialPositionOffset.y);
+                    req.velocity = em.desc.initialVelocity;
+                    req.lifetime = em.desc.lifetimeSeconds;
+                    req.expireStepDelta = em.expireStepDelta;
+                    req.rotation = em.desc.initialRotation;
+                    req.angularVelocity = em.desc.angularVelocity;
+                    req.size = em.desc.initialSize;
+                    req.colorRGBA = em.desc.initialColorRGBA;
+                    (void)PushBackGrowing(normalSpawns, req);
+                }
             }
         }
 
@@ -635,9 +828,11 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
                 const float f = static_cast<float>(frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
                 const Vec2 interpAnchor(prevAnchor.x + (curAnchor.x - prevAnchor.x) * f,
                                         prevAnchor.y + (curAnchor.y - prevAnchor.y) * f);
-                for (uint32_t k = 0u; k < bs.count; ++k) {
+                const uint32_t burstCount =
+                    ScaleComputeSpawnCount(bs.count, activeOverrides.emissionRateScale, rateScaleActive);
+                for (uint32_t k = 0u; k < burstCount; ++k) {
                     ComputeSpawnRequest req{};
-                    req.position = em.desc.localSpace
+                    req.position = effectiveLocalSpace
                                        ? em.desc.initialPositionOffset
                                        : Vec2(interpAnchor.x + em.desc.initialPositionOffset.x,
                                               interpAnchor.y + em.desc.initialPositionOffset.y);
@@ -660,6 +855,7 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
             }
         }
 
+        em.candidateLastSpawnCount = static_cast<uint32_t>(normalSpawns.Size());
         if (!normalSpawns.IsEmpty()) {
             uint64_t dropped = 0u;
             const Result<uint32_t> emitRes = KernelNormalEmit(writePage, normalSpawns.AsSpan(), targetStep, dropped);
@@ -677,38 +873,232 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
     }
 
     // Phase B: Sub-Emitter Cascade (after ALL emitters have compacted & accepted normal emissions).
-    // Processed in deterministic topological order (depth 1 before depth 2) for multi-level cascades.
+    // Plans 2-level death-cascade dispatches via BuildTwoLevelCascadeDispatchPlan in deterministic
+    // topological order (depth 1 before depth 2), safely clamping fan-out without overflowing buffers.
     if (!stepDeathEvents.IsEmpty()) {
+        struct PendingCascadeTarget {
+            uint32_t emitterIdx = 0u;
+            ComputeCascadeLevelInput input{};
+        };
+        FixedArray<PendingCascadeTarget, kMaxComputeEmittersPerEffect> targets{};
+        uint32_t targetCount = 0u;
+
         for (uint32_t ord = 0u; ord < m_groupGraph.emitterCount; ++ord) {
             const uint32_t i = m_groupGraph.topologicalOrder[ord];
-            EmitterState& child = m_emitters[i];
-            if (child.desc.deathParentEmitterId == 0u) {
+            const EmitterState& child = m_emitters[i];
+            if (child.desc.deathParentEmitterId == 0u || child.cascadeDepth == 0u ||
+                child.cascadeDepth > m_cascadeDispatchLimits.maxDepth) {
                 continue;
             }
-            StatePageBuffer& childWritePage = useCandidateAAsRead ? child.candidatePageB : child.candidatePageA;
-            ComputeChildSpawnTemplate tmpl{};
-            tmpl.lifetime = child.desc.lifetimeSeconds;
-            tmpl.expireStepDelta = child.expireStepDelta;
-            tmpl.baseVelocity = child.desc.initialVelocity;
-            tmpl.baseSize = child.desc.initialSize;
-            tmpl.baseColorRGBA = child.desc.initialColorRGBA;
-            tmpl.rotation = child.desc.initialRotation;
-            tmpl.angularVelocity = child.desc.angularVelocity;
-
-            const uint64_t prevPoolDrop = cascadeStats.droppedPoolFull;
-            const Result<uint32_t> casRes = KernelCascadeCollectAndEmit(
-                stepDeathEvents.AsSpan(), child.desc.emitterId, tmpl, m_cascadeLimits, targetStep, m_allocator,
-                childWritePage, cascadeStats);
-            if (casRes.IsErr()) {
-                return Result<void>::Failure(casRes.GetError());
+            uint32_t incomingEvents = 0u;
+            for (size_t e = 0u; e < stepDeathEvents.Size(); ++e) {
+                if (stepDeathEvents[e].childEmitterId == child.desc.emitterId) {
+                    ++incomingEvents;
+                }
             }
-            child.candidateTotalDropped += (cascadeStats.droppedPoolFull - prevPoolDrop);
+            if (incomingEvents == 0u) {
+                continue;
+            }
+            const StatePageBuffer& childWritePage = useCandidateAAsRead ? child.candidatePageB : child.candidatePageA;
+            const uint32_t childAlive = childWritePage.ReadHeader().aliveCount;
+            const uint32_t childRem =
+                child.desc.maxParticles > childAlive ? (child.desc.maxParticles - childAlive) : 0u;
 
-            if (recordDiagnostics && casRes.Value() > 0u) {
-                const uint32_t wg = child.desc.workgroupSize > 0u ? child.desc.workgroupSize : kDefaultWorkgroupSize;
-                (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
-                    ComputeKernelPassKind::CascadeEmit, child.groupId, child.desc.emitterId, wg, 1u, casRes.Value(),
-                    true, targetStep});
+            PendingCascadeTarget t{};
+            t.emitterIdx = i;
+            t.input.cascadeDepth = child.cascadeDepth;
+            t.input.parentEmitterId = child.desc.deathParentEmitterId;
+            t.input.childEmitterId = child.desc.emitterId;
+            t.input.incomingDeathEventCount = incomingEvents;
+            t.input.spawnCountPerDeath = child.desc.deathSpawnCount;
+            t.input.childRemainingCapacity = childRem;
+            t.input.inheritVelocity = child.desc.deathInheritVelocity;
+            targets[targetCount++] = t;
+        }
+
+        if (targetCount > 0u) {
+            FixedArray<bool, kMaxComputeEmittersPerEffect> consumed{};
+            for (uint32_t c = 0u; c < kMaxComputeEmittersPerEffect; ++c) {
+                consumed[c] = false;
+            }
+
+            uint32_t remainingStepFanOut = m_cascadeDispatchLimits.maxTotalFanOutPerStep;
+            ComputeCascadeDispatchPlan stepAggregatePlan{};
+            bool hasStepPlan = false;
+
+            for (uint32_t a = 0u; a < targetCount; ++a) {
+                if (consumed[a]) {
+                    continue;
+                }
+                consumed[a] = true;
+
+                ComputeCascadeLevelInput batchInputs[kComputeMaxCascadeLevels]{};
+                uint32_t batchTargets[kComputeMaxCascadeLevels]{};
+                uint32_t batchCount = 0u;
+                batchInputs[batchCount] = targets[a].input;
+                batchTargets[batchCount] = a;
+                ++batchCount;
+
+                // Pair depth-1 with a depth-2 descendant (or next depth-2 level) in the same 2-level plan.
+                if (targets[a].input.cascadeDepth == 1u) {
+                    int32_t pairedIdx = -1;
+                    for (uint32_t b = a + 1u; b < targetCount; ++b) {
+                        if (!consumed[b] && targets[b].input.cascadeDepth == 2u &&
+                            targets[b].input.parentEmitterId == targets[a].input.childEmitterId) {
+                            pairedIdx = static_cast<int32_t>(b);
+                            break;
+                        }
+                    }
+                    if (pairedIdx < 0) {
+                        for (uint32_t b = a + 1u; b < targetCount; ++b) {
+                            if (!consumed[b] && targets[b].input.cascadeDepth == 2u) {
+                                pairedIdx = static_cast<int32_t>(b);
+                                break;
+                            }
+                        }
+                    }
+                    if (pairedIdx >= 0) {
+                        const uint32_t ub = static_cast<uint32_t>(pairedIdx);
+                        consumed[ub] = true;
+                        batchInputs[batchCount] = targets[ub].input;
+                        batchTargets[batchCount] = ub;
+                        ++batchCount;
+                    }
+                }
+
+                ComputeCascadeDispatchLimits batchLimits = m_cascadeDispatchLimits;
+                batchLimits.maxTotalFanOutPerStep = remainingStepFanOut;
+
+                ComputeCascadeDispatchPlan batchPlan{};
+                const Result<void> planRes = BuildTwoLevelCascadeDispatchPlan(
+                    Span<const ComputeCascadeLevelInput>(batchInputs, batchCount), batchLimits, batchPlan);
+                if (planRes.IsErr()) {
+                    return planRes;
+                }
+
+                uint32_t batchFanOutUsed = 0u;
+                for (uint32_t l = 0u; l < batchPlan.levelCount; ++l) {
+                    batchFanOutUsed += batchPlan.levels[l].fanOutClampedChildren;
+                }
+                remainingStepFanOut =
+                    batchFanOutUsed <= remainingStepFanOut ? (remainingStepFanOut - batchFanOutUsed) : 0u;
+
+                if (!hasStepPlan) {
+                    stepAggregatePlan = batchPlan;
+                    hasStepPlan = true;
+                } else {
+                    stepAggregatePlan.totalAcceptedChildren += batchPlan.totalAcceptedChildren;
+                    stepAggregatePlan.totalDroppedFanOutChildren += batchPlan.totalDroppedFanOutChildren;
+                    stepAggregatePlan.totalDroppedPoolFullChildren += batchPlan.totalDroppedPoolFullChildren;
+                    stepAggregatePlan.totalDispatchGroups += batchPlan.totalDispatchGroups;
+                    stepAggregatePlan.anyLevelClamped =
+                        stepAggregatePlan.anyLevelClamped || batchPlan.anyLevelClamped;
+                }
+
+                for (uint32_t l = 0u; l < batchPlan.levelCount; ++l) {
+                    const ComputeCascadeLevelDispatchParams& lvl = batchPlan.levels[l];
+                    EmitterState& child = m_emitters[targets[batchTargets[l]].emitterIdx];
+                    child.candidateHasCascadeLevel = true;
+                    child.candidateCascadeLevelParams = lvl;
+
+                    StatePageBuffer& childWritePage =
+                        useCandidateAAsRead ? child.candidatePageB : child.candidatePageA;
+                    ComputeChildSpawnTemplate tmpl{};
+                    tmpl.lifetime = child.desc.lifetimeSeconds;
+                    tmpl.expireStepDelta = child.expireStepDelta;
+                    tmpl.baseVelocity = child.desc.initialVelocity;
+                    tmpl.baseSize = child.desc.initialSize;
+                    tmpl.baseColorRGBA = child.desc.initialColorRGBA;
+                    tmpl.rotation = child.desc.initialRotation;
+                    tmpl.angularVelocity = child.desc.angularVelocity;
+
+                    ComputeCascadeLimits effLimits = m_cascadeLimits;
+                    if (m_cascadeDispatchLimits.maxDepth < effLimits.maxDepth) {
+                        effLimits.maxDepth = m_cascadeDispatchLimits.maxDepth;
+                    }
+                    if (m_cascadeDispatchLimits.maxQueueEventsPerLevel < effLimits.maxQueueEvents) {
+                        effLimits.maxQueueEvents = m_cascadeDispatchLimits.maxQueueEventsPerLevel;
+                    }
+
+                    const uint64_t prevPoolDrop = cascadeStats.droppedPoolFull;
+                    Result<uint32_t> casRes = Result<uint32_t>::Success(0u);
+                    if (lvl.droppedFanOutChildren == 0u) {
+                        casRes = KernelCascadeCollectAndEmit(stepDeathEvents.AsSpan(), child.desc.emitterId, tmpl,
+                                                             effLimits, targetStep, m_allocator, childWritePage,
+                                                             cascadeStats);
+                    } else {
+                        // Clamp death event fan-out in canonical order to match lvl.fanOutClampedChildren exactly.
+                        Array<ComputeDeathEvent> boundedEvents(m_allocator);
+                        if (!boundedEvents.Reserve(lvl.boundedDeathEventCount)) {
+                            return Result<void>::Failure(MakeRuntimeError(
+                                ErrorCode::OutOfMemory, "cascade bounded event buffer reserve failed", 21u));
+                        }
+                        for (size_t e = 0u; e < stepDeathEvents.Size(); ++e) {
+                            if (stepDeathEvents[e].childEmitterId == child.desc.emitterId) {
+                                if (!PushBackGrowing(boundedEvents, stepDeathEvents[e])) {
+                                    return Result<void>::Failure(MakeRuntimeError(
+                                        ErrorCode::OutOfMemory, "cascade bounded event push failed", 22u));
+                                }
+                            }
+                        }
+                        for (size_t sIdx = 1u; sIdx < boundedEvents.Size(); ++sIdx) {
+                            const ComputeDeathEvent key = boundedEvents[sIdx];
+                            size_t j = sIdx;
+                            while (j > 0u && DeathEventOrderLess(key, boundedEvents[j - 1u])) {
+                                boundedEvents[j] = boundedEvents[j - 1u];
+                                --j;
+                            }
+                            boundedEvents[j] = key;
+                        }
+                        Array<ComputeDeathEvent> clampedEvents(m_allocator);
+                        if (!clampedEvents.Reserve(lvl.boundedDeathEventCount)) {
+                            return Result<void>::Failure(MakeRuntimeError(
+                                ErrorCode::OutOfMemory, "cascade clamped event reserve failed", 23u));
+                        }
+                        uint32_t fanBudget = lvl.fanOutClampedChildren;
+                        const size_t maxEv = boundedEvents.Size() <= lvl.boundedDeathEventCount
+                                                 ? boundedEvents.Size()
+                                                 : static_cast<size_t>(lvl.boundedDeathEventCount);
+                        for (size_t e = 0u; e < maxEv; ++e) {
+                            ComputeDeathEvent ev = boundedEvents[e];
+                            if (fanBudget == 0u) {
+                                ++cascadeStats.droppedStepQuota;
+                                continue;
+                            }
+                            if (ev.spawnCount > fanBudget) {
+                                ev.spawnCount = fanBudget;
+                                fanBudget = 0u;
+                            } else {
+                                fanBudget -= ev.spawnCount;
+                            }
+                            if (ev.spawnCount > 0u) {
+                                (void)clampedEvents.TryPushBack(ev);
+                            }
+                        }
+                        if (boundedEvents.Size() > maxEv) {
+                            cascadeStats.droppedQueueCap += static_cast<uint64_t>(boundedEvents.Size() - maxEv);
+                        }
+                        if (!clampedEvents.IsEmpty()) {
+                            casRes = KernelCascadeCollectAndEmit(clampedEvents.AsSpan(), child.desc.emitterId, tmpl,
+                                                                 effLimits, targetStep, m_allocator, childWritePage,
+                                                                 cascadeStats);
+                        }
+                    }
+                    if (casRes.IsErr()) {
+                        return Result<void>::Failure(casRes.GetError());
+                    }
+                    child.candidateTotalDropped += (cascadeStats.droppedPoolFull - prevPoolDrop);
+
+                    if (recordDiagnostics && lvl.dispatchGroupsX > 0u && casRes.Value() > 0u) {
+                        (void)PushBackGrowing(dispatches,
+                                              BuildCascadeLevelDispatchRecord(lvl, child.groupId, targetStep));
+                    }
+                }
+            }
+
+            if (hasStepPlan) {
+                roundCascadePlan = stepAggregatePlan;
+                roundCascadeSubstep = targetStep;
             }
         }
     }
@@ -833,13 +1223,19 @@ Result<ComputeRoundResult> ComputeParticleRuntime::AdvanceSubsteps(
         }
         em.candidateTotalDropped = em.committedTotalDropped;
         em.candidateRateResidual = em.committedRateResidual;
+        em.candidateLastSpawnCount = 0u;
+        em.candidateHasCascadeLevel = false;
+        em.candidateCascadeLevelParams = ComputeCascadeLevelDispatchParams{};
         em.candidateBurstCyclesFired = em.committedBurstCyclesFired;
     }
 
     Array<ComputeDispatchRecord> candDispatches(m_allocator);
     Array<ComputeBarrierRecord> candBarriers(m_allocator);
     ComputeCascadeStats candCascade = m_cascadeStats;
+    ComputeCascadeDispatchPlan candCascadePlan{};
+    uint64_t candCascadeSubstep = 0u;
     DrainCompletionCoordinator candDrain = m_drainCoordinator;
+    ComputeInstanceConfigSnapshot candConfig = m_hasStagedConfig ? m_stagedConfig : m_committedConfig;
 
     bool readFromA = true;
     Vec2 prevAnchor = m_lastCommittedAnchor;
@@ -855,9 +1251,10 @@ Result<ComputeRoundResult> ComputeParticleRuntime::AdvanceSubsteps(
         }
 
         const Result<void> stepRes = ExecuteSingleSubstepOnCandidates(
-            targetStep, prevAnchor, curAnchor, readFromA, true, candDispatches, candBarriers, candCascade, candDrain);
+            targetStep, prevAnchor, curAnchor, readFromA, true, candConfig.dynamicOverrides, candDispatches,
+            candBarriers, candCascade, candCascadePlan, candCascadeSubstep, candDrain);
         if (stepRes.IsErr()) {
-            // Failure before submit: committed pages & cursor remain completely intact!
+            // Failure before submit: committed pages, config & cursor remain completely intact!
             return Result<ComputeRoundResult>::Failure(stepRes.GetError());
         }
         readFromA = !readFromA;
@@ -924,15 +1321,27 @@ Result<ComputeRoundResult> ComputeParticleRuntime::AdvanceSubsteps(
             startStep + substepCount});
     }
 
-    // Fault injection: Fail BEFORE submit -> preserve old committed pages and cursor!
+    // Fault injection: Fail BEFORE submit -> preserve old committed pages, config, and cursor!
     if (fault.failBeforeSubmit) {
         return Result<ComputeRoundResult>::Failure(
             MakeRuntimeError(ErrorCode::InvalidState, "injected pre-submit failure (committed state preserved)", 34u));
     }
 
-    // All preflight checks passed: atomically publish the final candidate page (result of last substep)
-    // as the new committed state!
+    // All preflight checks passed: prepare candidate uniform snapshots before mutating committed state!
     const bool finalIsInA = readFromA; // readFromA flipped after each substep, so final written page is in A iff readFromA is true
+    ComputeInstanceConfigSnapshot nextConfig = candConfig;
+    if (m_hasStagedConfig) {
+        nextConfig.configRevision = m_committedConfig.configRevision + 1u;
+    }
+    Array<ComputeEmitterUniformSnapshot> candEmitterSnaps(m_allocator);
+    Array<ComputeGroupUniformSnapshot> candGroupSnaps(m_allocator);
+    const Result<void> snapRes = BuildUniformSnapshots(nextConfig, startStep + static_cast<uint64_t>(substepCount),
+                                                       true, finalIsInA, candEmitterSnaps, candGroupSnaps);
+    if (snapRes.IsErr()) {
+        return Result<ComputeRoundResult>::Failure(snapRes.GetError());
+    }
+
+    // Atomically publish the final candidate page, config, cascade plan & packed uniform snapshots.
     for (size_t i = 0u; i < m_emitters.Size(); ++i) {
         EmitterState& em = m_emitters[i];
         const StatePageBuffer& finalCand = finalIsInA ? em.candidatePageA : em.candidatePageB;
@@ -948,6 +1357,9 @@ Result<ComputeRoundResult> ComputeParticleRuntime::AdvanceSubsteps(
         }
         em.committedTotalDropped = em.candidateTotalDropped;
         em.committedRateResidual = em.candidateRateResidual;
+        em.committedLastSpawnCount = em.candidateLastSpawnCount;
+        em.committedHasCascadeLevel = em.candidateHasCascadeLevel;
+        em.committedCascadeLevelParams = em.candidateCascadeLevelParams;
         em.committedBurstCyclesFired = em.candidateBurstCyclesFired;
     }
 
@@ -968,6 +1380,15 @@ Result<ComputeRoundResult> ComputeParticleRuntime::AdvanceSubsteps(
     ++m_advanceSeq;
     ++m_submitId;
     m_cascadeStats = candCascade;
+    m_lastRoundCascadePlan = candCascadePlan;
+    m_lastRoundCascadeSubstep = candCascadeSubstep;
+    if (m_hasStagedConfig) {
+        m_committedConfig = nextConfig;
+        m_stagedConfig = nextConfig;
+        m_hasStagedConfig = false;
+    }
+    m_emitterUniformSnapshots = std::move(candEmitterSnaps);
+    m_groupUniformSnapshots = std::move(candGroupSnaps);
     m_drainCoordinator = std::move(candDrain);
     m_lastRoundDispatches = std::move(candDispatches);
     m_lastRoundBarriers = std::move(candBarriers);
@@ -1033,6 +1454,9 @@ Result<void> ComputeParticleRuntime::ExtractForViewport(const ComputeViewportReq
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "viewport emitterDraws reserve failed", 52u));
     }
 
+    const ComputeDynamicOverrides& drawOv = m_committedConfig.dynamicOverrides;
+    const ComputeViewportRect2D uniformViewport = ResolveViewportForUniforms(request.viewport);
+
     for (size_t i = 0u; i < m_emitters.Size(); ++i) {
         const EmitterState& em = m_emitters[i];
         const ComputeGroupPlanDecision& dec = m_planReport.groupDecisions[em.groupId];
@@ -1048,12 +1472,28 @@ Result<void> ComputeParticleRuntime::ExtractForViewport(const ComputeViewportReq
             outOutput.Clear();
             return visInit;
         }
+        const bool effectiveLocalSpace =
+            em.desc.localSpace || ((drawOv.simSpaceFlags & ComputeSimSpace_Local) != 0u);
+        const Vec2 effectiveLocalOrigin =
+            ((drawOv.simSpaceFlags & ComputeSimSpace_Local) != 0u) ? drawOv.localSpaceOrigin : m_lastCommittedAnchor;
         const Result<void> visRes = KernelBuildVisibleList(
-            em.committedPage, request.viewport, m_lastCommittedAnchor, em.desc.localSpace, m_committedStep, m_stepDt,
+            em.committedPage, request.viewport, effectiveLocalOrigin, effectiveLocalSpace, m_committedStep, m_stepDt,
             request.sortMode, em.desc.workgroupSize, m_allocator, draw.visibleList);
         if (visRes.IsErr()) {
             outOutput.Clear();
             return visRes;
+        }
+
+        if (i < m_emitterUniformSnapshots.Size()) {
+            draw.simUniforms = m_emitterUniformSnapshots[i].simUniforms;
+        }
+        const Result<void> packDrawRes = PackComputeDrawUniforms(
+            uniformViewport, true, draw.visibleList.visibleCount, m_committedStep, m_stepDt, em.desc.emitterId, m_seed,
+            m_committedConfig.dynamicOverrides, m_committedConfig.stretchBillboard, m_committedConfig.flipbook,
+            draw.drawUniforms);
+        if (packDrawRes.IsErr()) {
+            outOutput.Clear();
+            return packDrawRes;
         }
 
         ComputeOutputCommonKey key{};
@@ -1191,6 +1631,12 @@ Result<void> ComputeParticleRuntime::ReplayWithNewPlayGeneration(uint32_t newPla
         em.candidateTotalDropped = 0u;
         em.committedRateResidual = 0.0;
         em.candidateRateResidual = 0.0;
+        em.committedLastSpawnCount = 0u;
+        em.candidateLastSpawnCount = 0u;
+        em.committedHasCascadeLevel = false;
+        em.candidateHasCascadeLevel = false;
+        em.committedCascadeLevelParams = ComputeCascadeLevelDispatchParams{};
+        em.candidateCascadeLevelParams = ComputeCascadeLevelDispatchParams{};
         for (uint32_t b = 0u; b < kMaxComputeBurstsPerEmitter; ++b) {
             em.committedBurstCyclesFired[b] = 0u;
             em.candidateBurstCyclesFired[b] = 0u;
@@ -1214,9 +1660,21 @@ Result<void> ComputeParticleRuntime::ReplayWithNewPlayGeneration(uint32_t newPla
     m_lastCommittedAnchor = Vec2(0.0f, 0.0f);
     m_anchorHistory.Clear();
     m_cascadeStats = ComputeCascadeStats{};
+    m_lastRoundCascadePlan = ComputeCascadeDispatchPlan{};
+    m_lastRoundCascadeSubstep = 0u;
+    m_stagedConfig = m_committedConfig;
+    m_hasStagedConfig = false;
     m_lastRoundDispatches.Clear();
     m_lastRoundBarriers.Clear();
     m_deviceState = ComputeRuntimeDeviceState::Ready;
+    Array<ComputeEmitterUniformSnapshot> replayEmitterSnaps(m_allocator);
+    Array<ComputeGroupUniformSnapshot> replayGroupSnaps(m_allocator);
+    const Result<void> replaySnapRes =
+        BuildUniformSnapshots(m_committedConfig, 0u, false, false, replayEmitterSnaps, replayGroupSnaps);
+    if (replaySnapRes.IsOk()) {
+        m_emitterUniformSnapshots = std::move(replayEmitterSnaps);
+        m_groupUniformSnapshots = std::move(replayGroupSnaps);
+    }
     return Result<void>::Success();
 }
 
@@ -1289,6 +1747,12 @@ Result<void> ComputeParticleRuntime::TryReuseSlotWithFenceCheck(uint32_t newPlay
         em.candidateTotalDropped = 0u;
         em.committedRateResidual = 0.0;
         em.candidateRateResidual = 0.0;
+        em.committedLastSpawnCount = 0u;
+        em.candidateLastSpawnCount = 0u;
+        em.committedHasCascadeLevel = false;
+        em.candidateHasCascadeLevel = false;
+        em.committedCascadeLevelParams = ComputeCascadeLevelDispatchParams{};
+        em.candidateCascadeLevelParams = ComputeCascadeLevelDispatchParams{};
         for (uint32_t b = 0u; b < kMaxComputeBurstsPerEmitter; ++b) {
             em.committedBurstCyclesFired[b] = 0u;
             em.candidateBurstCyclesFired[b] = 0u;
@@ -1313,9 +1777,21 @@ Result<void> ComputeParticleRuntime::TryReuseSlotWithFenceCheck(uint32_t newPlay
     m_lastCommittedAnchor = Vec2(0.0f, 0.0f);
     m_anchorHistory.Clear();
     m_cascadeStats = ComputeCascadeStats{};
+    m_lastRoundCascadePlan = ComputeCascadeDispatchPlan{};
+    m_lastRoundCascadeSubstep = 0u;
+    m_stagedConfig = m_committedConfig;
+    m_hasStagedConfig = false;
     m_lastRoundDispatches.Clear();
     m_lastRoundBarriers.Clear();
     m_deviceState = ComputeRuntimeDeviceState::Ready;
+    Array<ComputeEmitterUniformSnapshot> replayEmitterSnaps(m_allocator);
+    Array<ComputeGroupUniformSnapshot> replayGroupSnaps(m_allocator);
+    const Result<void> replaySnapRes =
+        BuildUniformSnapshots(m_committedConfig, 0u, false, false, replayEmitterSnaps, replayGroupSnaps);
+    if (replaySnapRes.IsOk()) {
+        m_emitterUniformSnapshots = std::move(replayEmitterSnaps);
+        m_groupUniformSnapshots = std::move(replayGroupSnaps);
+    }
     return Result<void>::Success();
 }
 
@@ -1442,6 +1918,8 @@ Result<void> ComputeParticleRuntime::RebuildAndRecover(const ComputeDeviceCapabi
     Array<ComputeDispatchRecord> replayDispatches(m_allocator);
     Array<ComputeBarrierRecord> replayBarriers(m_allocator);
     ComputeCascadeStats replayCascade{};
+    ComputeCascadeDispatchPlan replayCascadePlan{};
+    uint64_t replayCascadeSubstep = 0u;
     DrainCompletionCoordinator replayDrain = m_drainCoordinator;
     replayDrain.SetSuppressHistoryNotifications(true);
 
@@ -1450,7 +1928,8 @@ Result<void> ComputeParticleRuntime::RebuildAndRecover(const ComputeDeviceCapabi
     for (uint64_t s = 1u; s <= targetStep; ++s) {
         const Vec2 curAnchor = LookupAnchorForStep(s);
         const Result<void> sr = ExecuteSingleSubstepOnCandidates(
-            s, prevAnchor, curAnchor, readFromA, false, replayDispatches, replayBarriers, replayCascade, replayDrain);
+            s, prevAnchor, curAnchor, readFromA, false, m_committedConfig.dynamicOverrides, replayDispatches,
+            replayBarriers, replayCascade, replayCascadePlan, replayCascadeSubstep, replayDrain);
         if (sr.IsErr()) {
             m_deviceState = ComputeRuntimeDeviceState::DeviceLost;
             return sr;
@@ -1476,6 +1955,9 @@ Result<void> ComputeParticleRuntime::RebuildAndRecover(const ComputeDeviceCapabi
         }
         em.committedTotalDropped = em.candidateTotalDropped;
         em.committedRateResidual = em.candidateRateResidual;
+        em.committedLastSpawnCount = em.candidateLastSpawnCount;
+        em.committedHasCascadeLevel = em.candidateHasCascadeLevel;
+        em.committedCascadeLevelParams = em.candidateCascadeLevelParams;
         em.committedBurstCyclesFired = em.candidateBurstCyclesFired;
     }
 
@@ -1489,7 +1971,213 @@ Result<void> ComputeParticleRuntime::RebuildAndRecover(const ComputeDeviceCapabi
     // Keep history notification suppression active only during historical replay; resume normal notification mode
     // while preserving already-dispatched state in m_drainCoordinator.
     m_cascadeStats = replayCascade;
+    m_lastRoundCascadePlan = replayCascadePlan;
+    m_lastRoundCascadeSubstep = replayCascadeSubstep;
+    Array<ComputeEmitterUniformSnapshot> recEmitterSnaps(m_allocator);
+    Array<ComputeGroupUniformSnapshot> recGroupSnaps(m_allocator);
+    const Result<void> recSnapRes =
+        BuildUniformSnapshots(m_committedConfig, targetStep, false, false, recEmitterSnaps, recGroupSnaps);
+    if (recSnapRes.IsOk()) {
+        m_emitterUniformSnapshots = std::move(recEmitterSnaps);
+        m_groupUniformSnapshots = std::move(recGroupSnaps);
+    }
     m_deviceState = ComputeRuntimeDeviceState::Ready;
+    return Result<void>::Success();
+}
+
+// ============================================================================
+// Wave 4 Transactional Instance Config, Packed Uniforms & Cascade Bounds APIs
+// ============================================================================
+
+Result<void> ComputeParticleRuntime::SetInstanceDynamicOverrides(const ComputeDynamicOverrides& overrides) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 81u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "cannot stage dynamic overrides while device lost", 82u));
+    }
+    const Result<void> valid = ValidateComputeDynamicOverrides(overrides);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    if (!m_hasStagedConfig) {
+        m_stagedConfig = m_committedConfig;
+    }
+    m_stagedConfig.dynamicOverrides = overrides;
+    m_hasStagedConfig = true;
+    return Result<void>::Success();
+}
+
+Result<void> ComputeParticleRuntime::SetInstanceStretchBillboard(
+    const ComputeStretchBillboardConfig& config) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 83u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "cannot stage stretch billboard while device lost", 84u));
+    }
+    const Result<void> valid = ValidateComputeStretchBillboard(config);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    if (!m_hasStagedConfig) {
+        m_stagedConfig = m_committedConfig;
+    }
+    m_stagedConfig.stretchBillboard = config;
+    m_hasStagedConfig = true;
+    return Result<void>::Success();
+}
+
+Result<void> ComputeParticleRuntime::SetInstanceFlipbook(const ComputeFlipbookConfig& config) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 85u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "cannot stage flipbook config while device lost", 86u));
+    }
+    const Result<void> valid = ValidateComputeFlipbook(config);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    if (!m_hasStagedConfig) {
+        m_stagedConfig = m_committedConfig;
+    }
+    m_stagedConfig.flipbook = config;
+    m_hasStagedConfig = true;
+    return Result<void>::Success();
+}
+
+Result<void> ComputeParticleRuntime::CommitInstanceConfig() noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 87u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "cannot commit instance config while device lost", 88u));
+    }
+    if (!m_hasStagedConfig) {
+        return Result<void>::Success();
+    }
+
+    const Result<void> ovRes = ValidateComputeDynamicOverrides(m_stagedConfig.dynamicOverrides);
+    if (ovRes.IsErr()) {
+        return ovRes;
+    }
+    const Result<void> stRes = ValidateComputeStretchBillboard(m_stagedConfig.stretchBillboard);
+    if (stRes.IsErr()) {
+        return stRes;
+    }
+    const Result<void> fbRes = ValidateComputeFlipbook(m_stagedConfig.flipbook);
+    if (fbRes.IsErr()) {
+        return fbRes;
+    }
+
+    ComputeInstanceConfigSnapshot nextConfig = m_stagedConfig;
+    nextConfig.configRevision = m_committedConfig.configRevision + 1u;
+
+    Array<ComputeEmitterUniformSnapshot> candEmitterSnaps(m_allocator);
+    Array<ComputeGroupUniformSnapshot> candGroupSnaps(m_allocator);
+    const Result<void> snapRes =
+        BuildUniformSnapshots(nextConfig, m_committedStep, false, false, candEmitterSnaps, candGroupSnaps);
+    if (snapRes.IsErr()) {
+        return snapRes;
+    }
+
+    m_committedConfig = nextConfig;
+    m_stagedConfig = nextConfig;
+    m_hasStagedConfig = false;
+    m_emitterUniformSnapshots = std::move(candEmitterSnaps);
+    m_groupUniformSnapshots = std::move(candGroupSnaps);
+    return Result<void>::Success();
+}
+
+void ComputeParticleRuntime::RollbackInstanceConfig() noexcept {
+    m_stagedConfig = m_committedConfig;
+    m_hasStagedConfig = false;
+}
+
+Result<void> ComputeParticleRuntime::SetCascadeDispatchLimits(const ComputeCascadeDispatchLimits& limits) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 89u));
+    }
+    if (limits.maxDepth == 0u || limits.maxDepth > kComputeMaxCascadeLevels) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::QuotaExceeded, "cascade maxDepth must be in [1, 2]", 90u));
+    }
+    if (limits.maxQueueEventsPerLevel == 0u || limits.maxQueueEventsPerLevel > kMaxPendingDeathEvents) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "cascade maxQueueEventsPerLevel must be in [1, 64]", 91u));
+    }
+    if (!IsPowerOfTwoU32(limits.workgroupSizeX)) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "cascade workgroupSizeX must be power of two", 92u));
+    }
+    m_cascadeDispatchLimits = limits;
+    return Result<void>::Success();
+}
+
+const ComputeEmitterUniformSnapshot* ComputeParticleRuntime::TryGetEmitterUniformSnapshot(
+    uint32_t emitterId) const noexcept {
+    const int32_t idx = FindEmitterIndexById(emitterId);
+    if (idx < 0 || static_cast<size_t>(idx) >= m_emitterUniformSnapshots.Size()) {
+        return nullptr;
+    }
+    return &m_emitterUniformSnapshots[static_cast<size_t>(idx)];
+}
+
+const ComputeGroupUniformSnapshot* ComputeParticleRuntime::TryGetGroupUniformSnapshot(
+    uint32_t groupId) const noexcept {
+    if (groupId >= m_groupUniformSnapshots.Size()) {
+        return nullptr;
+    }
+    return &m_groupUniformSnapshots[groupId];
+}
+
+Result<void> ComputeParticleRuntime::PackGroupDrawUniformsForViewport(
+    uint32_t groupId, const ComputeViewportRequest& request,
+    ComputeGroupUniformSnapshot& outSnapshot) const noexcept {
+    outSnapshot = ComputeGroupUniformSnapshot{};
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 93u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "device lost: refusing viewport uniform packing", 94u));
+    }
+    if (groupId >= m_groupGraph.groupCount) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid emitter groupId", 95u));
+    }
+
+    const ComputeDependencyGroup& grp = m_groupGraph.groups[groupId];
+    const ComputeViewportRect2D uniformViewport = ResolveViewportForUniforms(request.viewport);
+    ComputeGroupUniformSnapshot snap{};
+    snap.groupId = groupId;
+    snap.memberCount = grp.memberCount;
+    snap.substepIndex = m_committedStep;
+    snap.configRevision = m_committedConfig.configRevision;
+
+    for (uint32_t m = 0u; m < grp.memberCount && m < kMaxComputeEmittersPerEffect; ++m) {
+        const uint32_t emIdx = grp.memberIndices[m];
+        const EmitterState& em = m_emitters[emIdx];
+        snap.emitterIds[m] = em.desc.emitterId;
+        if (emIdx < m_emitterUniformSnapshots.Size()) {
+            snap.simUniforms[m] = m_emitterUniformSnapshots[emIdx].simUniforms;
+        }
+        const uint32_t aliveCount = em.committedPage.ReadHeader().aliveCount;
+        const Result<void> drawRes = PackComputeDrawUniforms(
+            uniformViewport, false, aliveCount, m_committedStep, m_stepDt, em.desc.emitterId, m_seed,
+            m_committedConfig.dynamicOverrides, m_committedConfig.stretchBillboard, m_committedConfig.flipbook,
+            snap.drawUniforms[m]);
+        if (drawRes.IsErr()) {
+            return drawRes;
+        }
+    }
+
+    outSnapshot = snap;
     return Result<void>::Success();
 }
 

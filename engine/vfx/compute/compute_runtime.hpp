@@ -103,7 +103,42 @@ struct ComputeViewportRequest {
     uint32_t trailTriangleBudget = 65535u;
 };
 
+struct ComputeInstanceConfigSnapshot {
+    ComputeDynamicOverrides dynamicOverrides{};
+    ComputeStretchBillboardConfig stretchBillboard{};
+    ComputeFlipbookConfig flipbook{};
+    uint64_t configRevision = 0u;
+};
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+
+struct ComputeEmitterUniformSnapshot {
+    ComputeSimUniformsGpu simUniforms{};
+    ComputeDrawUniformsGpu drawUniforms{};
+    uint32_t emitterId = 0u;
+    uint32_t groupId = 0u;
+    uint64_t substepIndex = 0u;
+    uint64_t configRevision = 0u;
+    bool hasCascadeLevelParams = false;
+    ComputeCascadeLevelDispatchParams cascadeLevelParams{};
+};
+
+struct ComputeGroupUniformSnapshot {
+    FixedArray<ComputeSimUniformsGpu, kMaxComputeEmittersPerEffect> simUniforms{};
+    FixedArray<ComputeDrawUniformsGpu, kMaxComputeEmittersPerEffect> drawUniforms{};
+    FixedArray<uint32_t, kMaxComputeEmittersPerEffect> emitterIds{};
+    uint32_t groupId = 0u;
+    uint32_t memberCount = 0u;
+    uint64_t substepIndex = 0u;
+    uint64_t configRevision = 0u;
+};
+
 struct ComputeEmitterViewportDraw {
+    ComputeSimUniformsGpu simUniforms{};
+    ComputeDrawUniformsGpu drawUniforms{};
     uint32_t emitterId = 0u;
     uint32_t groupId = 0u;
     ComputeExecutionPath executionPath = ComputeExecutionPath::None;
@@ -121,6 +156,10 @@ struct ComputeEmitterViewportDraw {
     ComputeEmitterViewportDraw(ComputeEmitterViewportDraw&&) noexcept = default;
     ComputeEmitterViewportDraw& operator=(ComputeEmitterViewportDraw&&) noexcept = default;
 };
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct ComputeViewportOutput {
     uint16_t viewportId = 1u;
@@ -242,6 +281,57 @@ public:
     [[nodiscard]] Result<void> RebuildAndRecover(const ComputeDeviceCapabilities& newCaps,
                                                  bool failLastPipelineRebuild = false) noexcept;
 
+    // Transactional per-instance dynamic override, stretch-billboard, and flipbook atlas configuration.
+    // All SetInstance* APIs validate inputs immediately and stage without mutating committed state.
+    // Staged changes stay invisible to committed snapshots and zero-step AdvanceSubsteps(0) until
+    // CommitInstanceConfig() or a successful AdvanceSubsteps(N > 0); RollbackInstanceConfig() or a
+    // pre-submit step failure leaves committed state and playGeneration completely untouched.
+    [[nodiscard]] Result<void> SetInstanceDynamicOverrides(const ComputeDynamicOverrides& overrides) noexcept;
+    [[nodiscard]] Result<void> SetInstanceStretchBillboard(const ComputeStretchBillboardConfig& config) noexcept;
+    [[nodiscard]] Result<void> SetInstanceFlipbook(const ComputeFlipbookConfig& config) noexcept;
+    [[nodiscard]] Result<void> CommitInstanceConfig() noexcept;
+    void RollbackInstanceConfig() noexcept;
+
+    [[nodiscard]] bool HasStagedInstanceConfig() const noexcept { return m_hasStagedConfig; }
+    [[nodiscard]] uint64_t InstanceConfigRevision() const noexcept { return m_committedConfig.configRevision; }
+    [[nodiscard]] const ComputeInstanceConfigSnapshot& CommittedInstanceConfig() const noexcept {
+        return m_committedConfig;
+    }
+    [[nodiscard]] const ComputeInstanceConfigSnapshot& StagedInstanceConfig() const noexcept {
+        return m_stagedConfig;
+    }
+    [[nodiscard]] const ComputeDynamicOverrides& CommittedDynamicOverrides() const noexcept {
+        return m_committedConfig.dynamicOverrides;
+    }
+    [[nodiscard]] const ComputeStretchBillboardConfig& CommittedStretchBillboard() const noexcept {
+        return m_committedConfig.stretchBillboard;
+    }
+    [[nodiscard]] const ComputeFlipbookConfig& CommittedFlipbook() const noexcept {
+        return m_committedConfig.flipbook;
+    }
+
+    // 2-level death-cascade dispatch bounds configuration and inspection.
+    [[nodiscard]] Result<void> SetCascadeDispatchLimits(const ComputeCascadeDispatchLimits& limits) noexcept;
+    [[nodiscard]] const ComputeCascadeDispatchLimits& CascadeDispatchLimits() const noexcept {
+        return m_cascadeDispatchLimits;
+    }
+    [[nodiscard]] const ComputeCascadeDispatchPlan& LastRoundCascadeDispatchPlan() const noexcept {
+        return m_lastRoundCascadePlan;
+    }
+    [[nodiscard]] uint64_t LastRoundCascadeSubstep() const noexcept { return m_lastRoundCascadeSubstep; }
+
+    // Packed 128B ComputeSimUniformsGpu and 96B ComputeDrawUniformsGpu snapshots per emitter and per group.
+    [[nodiscard]] Span<const ComputeEmitterUniformSnapshot> EmitterUniformSnapshots() const noexcept {
+        return m_emitterUniformSnapshots.AsSpan();
+    }
+    [[nodiscard]] Span<const ComputeGroupUniformSnapshot> GroupUniformSnapshots() const noexcept {
+        return m_groupUniformSnapshots.AsSpan();
+    }
+    [[nodiscard]] const ComputeEmitterUniformSnapshot* TryGetEmitterUniformSnapshot(uint32_t emitterId) const noexcept;
+    [[nodiscard]] const ComputeGroupUniformSnapshot* TryGetGroupUniformSnapshot(uint32_t groupId) const noexcept;
+    [[nodiscard]] Result<void> PackGroupDrawUniformsForViewport(
+        uint32_t groupId, const ComputeViewportRequest& request, ComputeGroupUniformSnapshot& outSnapshot) const noexcept;
+
     // Inspection & verification accessors.
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] ComputeRuntimeDeviceState DeviceState() const noexcept { return m_deviceState; }
@@ -299,6 +389,12 @@ private:
         uint64_t candidateTotalDropped = 0u;
         double committedRateResidual = 0.0;
         double candidateRateResidual = 0.0;
+        uint32_t committedLastSpawnCount = 0u;
+        uint32_t candidateLastSpawnCount = 0u;
+        bool committedHasCascadeLevel = false;
+        bool candidateHasCascadeLevel = false;
+        ComputeCascadeLevelDispatchParams committedCascadeLevelParams{};
+        ComputeCascadeLevelDispatchParams candidateCascadeLevelParams{};
         FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> baseBurstCounts{};
         FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> committedBurstCyclesFired{};
         FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> candidateBurstCyclesFired{};
@@ -313,14 +409,21 @@ private:
 
     [[nodiscard]] Result<void> ExecuteSingleSubstepOnCandidates(
         uint64_t targetStep, Vec2 prevAnchor, Vec2 curAnchor, bool useCandidateAAsRead,
-        bool recordDiagnostics, Array<ComputeDispatchRecord>& dispatches,
-        Array<ComputeBarrierRecord>& barriers, ComputeCascadeStats& cascadeStats,
-        DrainCompletionCoordinator& drainCoord) noexcept;
+        bool recordDiagnostics, const ComputeDynamicOverrides& activeOverrides,
+        Array<ComputeDispatchRecord>& dispatches, Array<ComputeBarrierRecord>& barriers,
+        ComputeCascadeStats& cascadeStats, ComputeCascadeDispatchPlan& roundCascadePlan,
+        uint64_t& roundCascadeSubstep, DrainCompletionCoordinator& drainCoord) noexcept;
+
+    [[nodiscard]] Result<void> BuildUniformSnapshots(
+        const ComputeInstanceConfigSnapshot& config, uint64_t substepIndex, bool useCandidateState,
+        bool finalCandidateInA, Array<ComputeEmitterUniformSnapshot>& outEmitterSnapshots,
+        Array<ComputeGroupUniformSnapshot>& outGroupSnapshots) const noexcept;
 
     [[nodiscard]] bool EmitterHasFutureEmission(const EmitterState& em, uint64_t currentStep) const noexcept;
     [[nodiscard]] Vec2 LookupAnchorForStep(uint64_t stepIndex) const noexcept;
     void AssignDeviceHandles(uint32_t deviceEpoch) noexcept;
     [[nodiscard]] int32_t FindEmitterIndexById(uint32_t emitterId) const noexcept;
+    [[nodiscard]] ComputeEmitterSimParams BuildEmitterSimParams(uint32_t emitterIndex) const noexcept;
 
     AllocatorContext m_allocator{};
     ComputeDeviceCapabilities m_caps{};
@@ -354,7 +457,17 @@ private:
     Array<EmitterState> m_emitters;
     Array<ComputeAnchorSample> m_anchorHistory;
     ComputeCascadeStats m_cascadeStats{};
+    ComputeCascadeDispatchLimits m_cascadeDispatchLimits{};
+    ComputeCascadeDispatchPlan m_lastRoundCascadePlan{};
+    uint64_t m_lastRoundCascadeSubstep = 0u;
     DrainCompletionCoordinator m_drainCoordinator{};
+
+    ComputeInstanceConfigSnapshot m_committedConfig{};
+    ComputeInstanceConfigSnapshot m_stagedConfig{};
+    bool m_hasStagedConfig = false;
+
+    Array<ComputeEmitterUniformSnapshot> m_emitterUniformSnapshots;
+    Array<ComputeGroupUniformSnapshot> m_groupUniformSnapshots;
 
     Array<ComputeDispatchRecord> m_lastRoundDispatches;
     Array<ComputeBarrierRecord> m_lastRoundBarriers;
