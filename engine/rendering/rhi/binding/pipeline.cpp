@@ -220,6 +220,9 @@ NOVA_RHI_PIPE_NOINLINE Result<void> ProgramFailShipping(ErrorCode code, u32 posi
 
 [[nodiscard]] bool ProgramDescMatchesOwned(const PipelineProgramDesc& desc,
                                            const OwnedPipelineProgramDesc& owned) noexcept {
+    if (desc.structSize != static_cast<u32>(sizeof(PipelineProgramDesc))) {
+        return false;
+    }
     if ((desc.inputs.Size() != 0 && desc.inputs.Data() == nullptr) ||
         (desc.uniformRanges.Size() != 0 && desc.uniformRanges.Data() == nullptr) ||
         (desc.uniformBlocks.Size() != 0 && desc.uniformBlocks.Data() == nullptr) ||
@@ -431,6 +434,12 @@ Result<void> CompileVertexLayout(const VertexLayoutDesc& desc, const Limits& lim
         return Result<void>::Failure(
                 NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.VertexLayout", "invalid allocator", 0));
     }
+    if ((desc.buffers.Size() != 0 && desc.buffers.Data() == nullptr) ||
+        (desc.attributes.Size() != 0 && desc.attributes.Data() == nullptr)) {
+        SetPipelineDiagnostic(outDiagnostic, allocator, "non-empty vertex layout span has null data pointer");
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.VertexLayout",
+                                                         "non-empty vertex layout span has null data", 0));
+    }
     if (desc.buffers.Size() > limits.maxVertexBuffers) {
         SetPipelineDiagnostic(outDiagnostic, allocator, "vertex buffer count exceeds maxVertexBuffers");
         return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.VertexLayout", "too many vertex buffers", 1));
@@ -573,6 +582,11 @@ Result<void> ValidateRenderPipelineState(const RenderPipelineDesc& desc, const L
     if (!IsValidSampleCount(desc.sampleCount)) {
         return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "unsupported sample count", 3));
     }
+    if (desc.colorTargets.Size() != 0 && desc.colorTargets.Data() == nullptr) {
+        SetPipelineDiagnostic(outDiagnostic, AllocatorContext{}, "non-empty colorTargets span has null data pointer");
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Pipeline",
+                                                         "non-empty colorTargets span has null data", 4));
+    }
     if (desc.colorTargets.Size() > limits.maxColorAttachments) {
         return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.Pipeline", "color target count exceeds limit", 4));
     }
@@ -658,7 +672,8 @@ Result<void> ValidatePipelineProgramDesc(const PipelineProgramDesc& programDesc,
         (programDesc.uniformRanges.Size() != 0 && programDesc.uniformRanges.Data() == nullptr) ||
         (programDesc.uniformBlocks.Size() != 0 && programDesc.uniformBlocks.Data() == nullptr) ||
         (programDesc.combinedSamplers.Size() != 0 && programDesc.combinedSamplers.Data() == nullptr) ||
-        (programDesc.metalBindings.Size() != 0 && programDesc.metalBindings.Data() == nullptr)) {
+        (programDesc.metalBindings.Size() != 0 && programDesc.metalBindings.Data() == nullptr) ||
+        (pipelineDesc.vertexLayout.attributes.Size() != 0 && pipelineDesc.vertexLayout.attributes.Data() == nullptr)) {
         SetPipelineDiagnostic(outDiagnostic, AllocatorContext{}, "non-empty programDesc span has null data pointer");
         return ProgramFail(ErrorCode::InvalidArgument, "non-empty programDesc span has null data", 3);
     }
@@ -936,6 +951,9 @@ namespace {
                                                            OwnedPipelineStageAlias* dstAliases) noexcept {
     const u32 count = aliasCount < maxAliases ? aliasCount : static_cast<u32>(maxAliases);
     for (u32 a = 0; a < count; ++a) {
+        if (srcAliases[a].name.Size() != 0 && srcAliases[a].name.Data() == nullptr) {
+            return false;
+        }
         dstAliases[a].stage = srcAliases[a].stage;
         dstAliases[a].mayOptimize = srcAliases[a].mayOptimize;
         dstAliases[a].name = String(allocator);
@@ -952,6 +970,13 @@ NOVA_RHI_PIPE_NOINLINE Result<void> CopyPipelineProgramDesc(const PipelineProgra
                                                             OwnedPipelineProgramDesc& out) noexcept {
     if (!allocator.IsValid()) {
         return ProgramFail(ErrorCode::InvalidArgument, "invalid allocator for programDesc copy", 1);
+    }
+    if ((src.inputs.Size() != 0 && src.inputs.Data() == nullptr) ||
+        (src.uniformRanges.Size() != 0 && src.uniformRanges.Data() == nullptr) ||
+        (src.uniformBlocks.Size() != 0 && src.uniformBlocks.Data() == nullptr) ||
+        (src.combinedSamplers.Size() != 0 && src.combinedSamplers.Data() == nullptr) ||
+        (src.metalBindings.Size() != 0 && src.metalBindings.Data() == nullptr)) {
+        return ProgramFail(ErrorCode::InvalidArgument, "non-empty programDesc span has null data", 1);
     }
     OwnedPipelineProgramDesc copy;
     copy.version = src.version;
@@ -1123,6 +1148,9 @@ PipelineKey128 ComputeCanonicalPipelineKey(const RenderPipelineDesc& desc, u32 d
 }
 
 bool RenderPipelineDescMatchesInfo(const RenderPipelineDesc& desc, const RenderPipelineInfo& info) noexcept {
+    if (!desc.layout.IsValid() || !desc.vertexShader.IsValid() || !desc.fragmentShader.IsValid()) {
+        return false;
+    }
     if (desc.layout != info.layout || desc.vertexShader != info.vertexShader ||
         desc.fragmentShader != info.fragmentShader || desc.sampleCount != info.sampleCount) {
         return false;

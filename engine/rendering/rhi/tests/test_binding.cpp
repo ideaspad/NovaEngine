@@ -802,6 +802,917 @@ void Bind05PipelineCache(TestContext& context) {
     NOVA_CHECK(context, allocatorA.ActiveBlocks() == 0 && allocatorB.ActiveBlocks() == 0);
 }
 
+class ForwardingDevice final : public IDevice {
+public:
+    explicit ForwardingDevice(NullDevice* target) noexcept : m_target(target) {}
+
+    void SetTarget(NullDevice* target) noexcept { m_target = target; }
+    void SetEpochOverride(bool enabled, u32 epochValue) noexcept {
+        m_overrideEpoch = enabled;
+        m_epochValue = epochValue;
+    }
+    void SetShaderStageOverride(ShaderModuleHandle shader, ShaderStage stage) noexcept {
+        m_overrideStageShader = shader;
+        m_overrideStage = stage;
+    }
+    void ClearShaderStageOverride() noexcept { m_overrideStageShader = {}; }
+
+    [[nodiscard]] BackendType GetBackendType() const noexcept override { return m_target->GetBackendType(); }
+    [[nodiscard]] ShaderCacheIdentity GetShaderCacheIdentity() const noexcept override {
+        return m_target->GetShaderCacheIdentity();
+    }
+    [[nodiscard]] DeviceTier GetTier() const noexcept override { return m_target->GetTier(); }
+    [[nodiscard]] Feature GetFeatures() const noexcept override { return m_target->GetFeatures(); }
+    [[nodiscard]] const Limits& GetLimits() const noexcept override { return m_target->GetLimits(); }
+    [[nodiscard]] DeviceCaps GetCaps() const noexcept override { return m_target->GetCaps(); }
+    [[nodiscard]] FormatCapabilities GetFormatCapabilities(Format format) const noexcept override {
+        return m_target->GetFormatCapabilities(format);
+    }
+    [[nodiscard]] u32 GetEpoch() const noexcept override {
+        return m_overrideEpoch ? m_epochValue : m_target->GetEpoch();
+    }
+    [[nodiscard]] bool IsLost() const noexcept override { return m_target->IsLost(); }
+    [[nodiscard]] ErrorCode LostReason() const noexcept override { return m_target->LostReason(); }
+
+    [[nodiscard]] Result<BufferHandle> CreateBuffer(const BufferDesc& desc) override {
+        return m_target->CreateBuffer(desc);
+    }
+    [[nodiscard]] Result<TextureHandle> CreateTexture(const TextureDesc& desc) override {
+        return m_target->CreateTexture(desc);
+    }
+    [[nodiscard]] Result<TextureViewHandle> CreateTextureView(TextureHandle texture,
+                                                              const TextureViewDesc& desc) override {
+        return m_target->CreateTextureView(texture, desc);
+    }
+    [[nodiscard]] Result<SamplerHandle> CreateSampler(const SamplerDesc& desc) override {
+        return m_target->CreateSampler(desc);
+    }
+    [[nodiscard]] Result<ShaderModuleHandle> CreateShaderModule(const ShaderModuleDesc& desc) override {
+        return m_target->CreateShaderModule(desc);
+    }
+    [[nodiscard]] Result<BindGroupLayoutHandle> CreateBindGroupLayout(const BindGroupLayoutDesc& desc) override {
+        return m_target->CreateBindGroupLayout(desc);
+    }
+    [[nodiscard]] Result<BindGroupHandle> CreateBindGroup(const BindGroupDesc& desc) override {
+        return m_target->CreateBindGroup(desc);
+    }
+    [[nodiscard]] Result<PipelineLayoutHandle> CreatePipelineLayout(const PipelineLayoutDesc& desc) override {
+        return m_target->CreatePipelineLayout(desc);
+    }
+    [[nodiscard]] Result<RenderPipelineHandle> CreateRenderPipeline(const RenderPipelineDesc& desc) override {
+        return m_target->CreateRenderPipeline(desc);
+    }
+    [[nodiscard]] Result<FenceHandle> CreateFence(u64 initialValue) override {
+        return m_target->CreateFence(initialValue);
+    }
+    [[nodiscard]] Result<SwapchainHandle> CreateSwapchain(const SwapchainDesc& desc) override {
+        return m_target->CreateSwapchain(desc);
+    }
+
+    [[nodiscard]] Result<void> DestroyResource(ResourceKind kind, u64 handleRaw) override {
+        return m_target->DestroyResource(kind, handleRaw);
+    }
+    [[nodiscard]] Result<void> DestroyBuffer(BufferHandle handle) override { return m_target->DestroyBuffer(handle); }
+    [[nodiscard]] Result<void> DestroyTexture(TextureHandle handle) override {
+        return m_target->DestroyTexture(handle);
+    }
+    [[nodiscard]] Result<void> DestroyTextureView(TextureViewHandle handle) override {
+        return m_target->DestroyTextureView(handle);
+    }
+    [[nodiscard]] Result<void> DestroySampler(SamplerHandle handle) override {
+        return m_target->DestroySampler(handle);
+    }
+    [[nodiscard]] Result<void> DestroyShaderModule(ShaderModuleHandle handle) override {
+        return m_target->DestroyShaderModule(handle);
+    }
+    [[nodiscard]] Result<void> DestroyBindGroupLayout(BindGroupLayoutHandle handle) override {
+        return m_target->DestroyBindGroupLayout(handle);
+    }
+    [[nodiscard]] Result<void> DestroyBindGroup(BindGroupHandle handle) override {
+        return m_target->DestroyBindGroup(handle);
+    }
+    [[nodiscard]] Result<void> DestroyPipelineLayout(PipelineLayoutHandle handle) override {
+        return m_target->DestroyPipelineLayout(handle);
+    }
+    [[nodiscard]] Result<void> DestroyRenderPipeline(RenderPipelineHandle handle) override {
+        return m_target->DestroyRenderPipeline(handle);
+    }
+    [[nodiscard]] Result<void> DestroyFence(FenceHandle handle) override { return m_target->DestroyFence(handle); }
+    [[nodiscard]] Result<void> DestroySwapchain(SwapchainHandle handle) override {
+        return m_target->DestroySwapchain(handle);
+    }
+
+    [[nodiscard]] Result<NormalizedBufferDesc> GetBufferDesc(BufferHandle handle) const override {
+        return m_target->GetBufferDesc(handle);
+    }
+    [[nodiscard]] Result<NormalizedTextureDesc> GetTextureDesc(TextureHandle handle) const override {
+        return m_target->GetTextureDesc(handle);
+    }
+    [[nodiscard]] Result<TextureHandle> GetTextureViewTexture(TextureViewHandle view) const override {
+        return m_target->GetTextureViewTexture(view);
+    }
+    [[nodiscard]] Result<NormalizedTextureViewDesc> GetTextureViewDesc(TextureViewHandle view) const override {
+        return m_target->GetTextureViewDesc(view);
+    }
+    [[nodiscard]] Result<ShaderStage> GetShaderStage(ShaderModuleHandle shader) const override {
+        if (m_overrideStageShader.IsValid() && shader == m_overrideStageShader) {
+            return Result<ShaderStage>::Success(m_overrideStage);
+        }
+        return m_target->GetShaderStage(shader);
+    }
+    [[nodiscard]] Result<const RenderPipelineInfo*> GetRenderPipelineInfo(
+            RenderPipelineHandle pipeline) const override {
+        return m_target->GetRenderPipelineInfo(pipeline);
+    }
+    [[nodiscard]] Result<BindGroupLayoutHandle> GetBindGroupLayoutHandle(BindGroupHandle group) const override {
+        return m_target->GetBindGroupLayoutHandle(group);
+    }
+    [[nodiscard]] Result<u32> GetBindGroupGroup(BindGroupHandle group) const override {
+        return m_target->GetBindGroupGroup(group);
+    }
+    [[nodiscard]] Result<const Array<NormalizedBindGroupEntry>*> GetBindGroupEntries(
+            BindGroupHandle group) const override {
+        return m_target->GetBindGroupEntries(group);
+    }
+    [[nodiscard]] Result<u32> GetPipelineLayoutGroupCount(PipelineLayoutHandle layout) const override {
+        return m_target->GetPipelineLayoutGroupCount(layout);
+    }
+    [[nodiscard]] Result<BindGroupLayoutHandle> GetPipelineLayoutGroup(PipelineLayoutHandle layout,
+                                                                       u32 groupIndex) const override {
+        return m_target->GetPipelineLayoutGroup(layout, groupIndex);
+    }
+    [[nodiscard]] Result<u64> GetFenceValue(FenceHandle fence) const override {
+        return m_target->GetFenceValue(fence);
+    }
+
+    [[nodiscard]] Result<void> WriteBuffer(BufferHandle buffer, u64 offset, Span<const u8> data) override {
+        return m_target->WriteBuffer(buffer, offset, data);
+    }
+    [[nodiscard]] Result<SubmissionToken> Submit(const CommandBuffer& commandBuffer) override {
+        return m_target->Submit(commandBuffer);
+    }
+    [[nodiscard]] bool IsComplete(SubmissionToken token) const noexcept override {
+        return m_target->IsComplete(token);
+    }
+    [[nodiscard]] Result<void> WaitIdle() override { return m_target->WaitIdle(); }
+    void Poll() noexcept override { m_target->Poll(); }
+    void CollectGarbage() noexcept override { m_target->CollectGarbage(); }
+
+    [[nodiscard]] Result<SwapchainImage> AcquireNextImage(SwapchainHandle swapchain) override {
+        return m_target->AcquireNextImage(swapchain);
+    }
+    [[nodiscard]] Result<void> Present(SwapchainHandle swapchain, const SwapchainImage& image,
+                                       SubmissionToken token) override {
+        return m_target->Present(swapchain, image, token);
+    }
+    [[nodiscard]] Result<void> ReconfigureSwapchain(SwapchainHandle swapchain, u32 width, u32 height) override {
+        return m_target->ReconfigureSwapchain(swapchain, width, height);
+    }
+
+    [[nodiscard]] UploadRing& GetUploadRing() noexcept override { return m_target->GetUploadRing(); }
+    [[nodiscard]] const UploadRing& GetUploadRing() const noexcept override { return m_target->GetUploadRing(); }
+
+    [[nodiscard]] Result<void> RetireTexture(TextureHandle texture, TextureViewHandle ownedView) override {
+        return m_target->RetireTexture(texture, ownedView);
+    }
+    [[nodiscard]] TextureRetirementStats TextureRetirements() const noexcept override {
+        return m_target->TextureRetirements();
+    }
+    [[nodiscard]] Result<void> RetireOffscreenTexture(TextureHandle texture, TextureViewHandle ownedView) override {
+        return m_target->RetireOffscreenTexture(texture, ownedView);
+    }
+
+private:
+    NullDevice* m_target = nullptr;
+    bool m_overrideEpoch = false;
+    u32 m_epochValue = 0;
+    ShaderModuleHandle m_overrideStageShader{};
+    ShaderStage m_overrideStage = ShaderStage::None;
+};
+
+[[nodiscard]] RenderPipelineDesc MakeSimplePipelineDesc(PipelineLayoutHandle layout, ShaderModuleHandle vs,
+                                                        ShaderModuleHandle fs, const VertexBufferLayout* vb,
+                                                        const VertexAttribute* va,
+                                                        const ColorTargetState* color) noexcept {
+    RenderPipelineDesc desc;
+    desc.layout = layout;
+    desc.vertexShader = vs;
+    desc.fragmentShader = fs;
+    desc.vertexLayout.buffers = Span<const VertexBufferLayout>(vb, 1);
+    desc.vertexLayout.attributes = Span<const VertexAttribute>(va, 1);
+    desc.colorTargets = Span<const ColorTargetState>(color, 1);
+    return desc;
+}
+
+void Bind06PipelineLayoutSwapAndMismatch(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        const Result<ShaderModuleHandle> vs = device->CreateShaderModule(ShaderDesc(ShaderStage::Vertex));
+        const Result<ShaderModuleHandle> fs = device->CreateShaderModule(ShaderDesc(ShaderStage::Fragment));
+        NOVA_CHECK(context, vs.IsOk() && fs.IsOk());
+        if (vs.IsErr() || fs.IsErr()) {
+            return;
+        }
+
+        // Distinct pipeline layouts (empty vs empty, UBO vs texture, 1-group vs 2-group).
+        const Result<PipelineLayoutHandle> layoutEmptyA = CreateEmptyPipelineLayout(*device);
+        const Result<PipelineLayoutHandle> layoutEmptyB = CreateEmptyPipelineLayout(*device);
+
+        BindingLayoutEntry uboEntry;
+        uboEntry.binding = 0;
+        uboEntry.type = BindingType::UniformBuffer;
+        uboEntry.visibility = ShaderStage::Vertex | ShaderStage::Fragment;
+        BindGroupLayoutDesc bgl0UboDesc;
+        bgl0UboDesc.group = 0;
+        bgl0UboDesc.entries = Span<const BindingLayoutEntry>(&uboEntry, 1);
+        const Result<BindGroupLayoutHandle> bgl0Ubo = device->CreateBindGroupLayout(bgl0UboDesc);
+
+        BindingLayoutEntry texEntry;
+        texEntry.binding = 0;
+        texEntry.type = BindingType::SampledTexture;
+        texEntry.visibility = ShaderStage::Fragment;
+        BindGroupLayoutDesc bgl0TexDesc;
+        bgl0TexDesc.group = 0;
+        bgl0TexDesc.entries = Span<const BindingLayoutEntry>(&texEntry, 1);
+        const Result<BindGroupLayoutHandle> bgl0Tex = device->CreateBindGroupLayout(bgl0TexDesc);
+
+        BindingLayoutEntry group1Entry;
+        group1Entry.binding = 0;
+        group1Entry.type = BindingType::Sampler;
+        group1Entry.visibility = ShaderStage::Fragment;
+        BindGroupLayoutDesc bgl1Desc;
+        bgl1Desc.group = 1;
+        bgl1Desc.entries = Span<const BindingLayoutEntry>(&group1Entry, 1);
+        const Result<BindGroupLayoutHandle> bgl1 = device->CreateBindGroupLayout(bgl1Desc);
+
+        NOVA_CHECK(context, layoutEmptyA.IsOk() && layoutEmptyB.IsOk() && bgl0Ubo.IsOk() && bgl0Tex.IsOk() &&
+                                   bgl1.IsOk());
+        if (layoutEmptyA.IsErr() || layoutEmptyB.IsErr() || bgl0Ubo.IsErr() || bgl0Tex.IsErr() || bgl1.IsErr()) {
+            return;
+        }
+        const BindGroupLayoutHandle bglUboArr[1] = {bgl0Ubo.Value()};
+        const BindGroupLayoutHandle bglTexArr[1] = {bgl0Tex.Value()};
+        const BindGroupLayoutHandle bglTwoArr[2] = {bgl0Ubo.Value(), bgl1.Value()};
+        const Result<PipelineLayoutHandle> layoutUbo = CreateEmptyPipelineLayoutFromArray(*device, bglUboArr, 1);
+        const Result<PipelineLayoutHandle> layoutTex = CreateEmptyPipelineLayoutFromArray(*device, bglTexArr, 1);
+        const Result<PipelineLayoutHandle> layoutTwo = CreateEmptyPipelineLayoutFromArray(*device, bglTwoArr, 2);
+        NOVA_CHECK(context, layoutUbo.IsOk() && layoutTex.IsOk() && layoutTwo.IsOk());
+        if (layoutUbo.IsErr() || layoutTex.IsErr() || layoutTwo.IsErr()) {
+            return;
+        }
+
+        VertexBufferLayout vb;
+        vb.slot = 0;
+        vb.stride = 16;
+        VertexAttribute va;
+        va.location = 0;
+        va.bufferSlot = 0;
+        va.format = VertexFormat::Float32x4;
+        va.offset = 0;
+        ColorTargetState color;
+        color.format = Format::RGBA8Unorm;
+
+        // 1. Standalone PipelineLayoutHandle-swap invalidation with identical VS/FS/vertex/state.
+        RenderPipelineDesc descEmptyA =
+                MakeSimplePipelineDesc(layoutEmptyA.Value(), vs.Value(), fs.Value(), &vb, &va, &color);
+        RenderPipelineDesc descEmptyB = descEmptyA;
+        descEmptyB.layout = layoutEmptyB.Value();
+        RenderPipelineDesc descUbo = descEmptyA;
+        descUbo.layout = layoutUbo.Value();
+        RenderPipelineDesc descTex = descEmptyA;
+        descTex.layout = layoutTex.Value();
+        RenderPipelineDesc descTwo = descEmptyA;
+        descTwo.layout = layoutTwo.Value();
+
+        const PipelineKey128 keyEmptyA = PipelineCache::ComputeKey(descEmptyA);
+        const PipelineKey128 keyEmptyB = PipelineCache::ComputeKey(descEmptyB);
+        const PipelineKey128 keyUbo = PipelineCache::ComputeKey(descUbo);
+        const PipelineKey128 keyTex = PipelineCache::ComputeKey(descTex);
+        const PipelineKey128 keyTwo = PipelineCache::ComputeKey(descTwo);
+        NOVA_CHECK(context, keyEmptyA != keyEmptyB && keyEmptyA != keyUbo && keyUbo != keyTex && keyUbo != keyTwo);
+
+        PipelineCache cache;
+        NOVA_CHECK(context, cache.Initialize(allocator.Context(), *device).IsOk());
+        const Result<RenderPipelineHandle> psoEmptyA = cache.GetOrCreate(descEmptyA);
+        const Result<RenderPipelineHandle> psoEmptyB = cache.GetOrCreate(descEmptyB);
+        const Result<RenderPipelineHandle> psoUbo = cache.GetOrCreate(descUbo);
+        const Result<RenderPipelineHandle> psoTex = cache.GetOrCreate(descTex);
+        const Result<RenderPipelineHandle> psoTwo = cache.GetOrCreate(descTwo);
+        NOVA_CHECK(context, psoEmptyA.IsOk() && psoEmptyB.IsOk() && psoUbo.IsOk() && psoTex.IsOk() && psoTwo.IsOk());
+        if (psoEmptyA.IsErr() || psoEmptyB.IsErr() || psoUbo.IsErr() || psoTex.IsErr() || psoTwo.IsErr()) {
+            return;
+        }
+        NOVA_CHECK(context, psoEmptyA.Value() != psoEmptyB.Value() && psoEmptyA.Value() != psoUbo.Value() &&
+                                   psoUbo.Value() != psoTex.Value() && psoUbo.Value() != psoTwo.Value() &&
+                                   psoTex.Value() != psoTwo.Value());
+        NOVA_CHECK(context, cache.Size() == 5 && cache.Misses() == 5 && cache.Hits() == 0 &&
+                                   device->Stats().pipelineCompilations == 5);
+        // Repeat lookups hit their exact corresponding handles.
+        NOVA_CHECK(context, cache.GetOrCreate(descEmptyA).Value() == psoEmptyA.Value());
+        NOVA_CHECK(context, cache.GetOrCreate(descEmptyB).Value() == psoEmptyB.Value());
+        NOVA_CHECK(context, cache.GetOrCreate(descUbo).Value() == psoUbo.Value());
+        NOVA_CHECK(context, cache.GetOrCreate(descTex).Value() == psoTex.Value());
+        NOVA_CHECK(context, cache.GetOrCreate(descTwo).Value() == psoTwo.Value());
+        NOVA_CHECK(context, cache.Hits() == 5 && cache.Misses() == 5 && device->Stats().pipelineCompilations == 5);
+        const Result<const RenderPipelineInfo*> infoUbo = device->GetRenderPipelineInfo(psoUbo.Value());
+        const Result<const RenderPipelineInfo*> infoTex = device->GetRenderPipelineInfo(psoTex.Value());
+        NOVA_CHECK(context, infoUbo.IsOk() && infoUbo.Value()->layout == layoutUbo.Value() &&
+                                   infoTex.IsOk() && infoTex.Value()->layout == layoutTex.Value());
+
+        // 2. Destroy pipeline + PipelineLayoutHandle + recreate at same slot (generation bump).
+        NOVA_CHECK(context, device->DestroyRenderPipeline(psoEmptyA.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroyPipelineLayout(layoutEmptyA.Value()).IsOk());
+        const Result<PipelineLayoutHandle> layoutRecreated = CreateEmptyPipelineLayout(*device);
+        NOVA_CHECK(context, layoutRecreated.IsOk());
+        if (layoutRecreated.IsErr()) {
+            return;
+        }
+        NOVA_CHECK(context, layoutRecreated.Value() != layoutEmptyA.Value());
+        NOVA_CHECK(context, layoutRecreated.Value().Index() == layoutEmptyA.Value().Index() &&
+                                   layoutRecreated.Value().Generation() > layoutEmptyA.Value().Generation());
+        // Querying with retired layout handle evicts stale PSO and fails with InvalidHandle.
+        const Result<RenderPipelineHandle> staleLookup = cache.GetOrCreate(descEmptyA);
+        NOVA_CHECK(context, staleLookup.IsErr() && staleLookup.Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, cache.StaleEvictions() == 1 && cache.Size() == 4);
+        // Querying with recreated layout handle creates a distinct fresh PSO.
+        RenderPipelineDesc descRecreated = descEmptyA;
+        descRecreated.layout = layoutRecreated.Value();
+        const Result<RenderPipelineHandle> psoRecreated = cache.GetOrCreate(descRecreated);
+        NOVA_CHECK(context, psoRecreated.IsOk() && psoRecreated.Value() != psoEmptyA.Value());
+        if (psoRecreated.IsOk()) {
+            const Result<const RenderPipelineInfo*> infoRecreated = device->GetRenderPipelineInfo(psoRecreated.Value());
+            NOVA_CHECK(context, infoRecreated.IsOk() && infoRecreated.Value()->layout == layoutRecreated.Value());
+        }
+
+        // 3. PipelineProgramDesc bind-group layout mismatch and structSize validation.
+        BindingLayoutEntry progBglEntries[3];
+        progBglEntries[0].binding = 0;
+        progBglEntries[0].type = BindingType::UniformBuffer;
+        progBglEntries[0].visibility = ShaderStage::Vertex | ShaderStage::Fragment;
+        progBglEntries[1].binding = 1;
+        progBglEntries[1].type = BindingType::SampledTexture;
+        progBglEntries[1].visibility = ShaderStage::Fragment;
+        progBglEntries[2].binding = 2;
+        progBglEntries[2].type = BindingType::Sampler;
+        progBglEntries[2].visibility = ShaderStage::Fragment;
+        BindGroupLayoutDesc progBglDesc;
+        progBglDesc.group = 0;
+        progBglDesc.entries = Span<const BindingLayoutEntry>(progBglEntries, 3);
+        const Result<BindGroupLayoutHandle> progBglGood = device->CreateBindGroupLayout(progBglDesc);
+
+        BindingLayoutEntry progBglWrongVis[3] = {progBglEntries[0], progBglEntries[1], progBglEntries[2]};
+        progBglWrongVis[0].visibility = ShaderStage::Vertex;
+        BindGroupLayoutDesc progBglWrongVisDesc;
+        progBglWrongVisDesc.group = 0;
+        progBglWrongVisDesc.entries = Span<const BindingLayoutEntry>(progBglWrongVis, 3);
+        const Result<BindGroupLayoutHandle> progBglBadVis = device->CreateBindGroupLayout(progBglWrongVisDesc);
+        NOVA_CHECK(context, progBglGood.IsOk() && progBglBadVis.IsOk());
+        if (progBglGood.IsErr() || progBglBadVis.IsErr()) {
+            return;
+        }
+        const BindGroupLayoutHandle goodArr[1] = {progBglGood.Value()};
+        const BindGroupLayoutHandle badVisArr[1] = {progBglBadVis.Value()};
+        const Result<PipelineLayoutHandle> progLayoutGood = CreateEmptyPipelineLayoutFromArray(*device, goodArr, 1);
+        const Result<PipelineLayoutHandle> progLayoutBadVis = CreateEmptyPipelineLayoutFromArray(*device, badVisArr, 1);
+        NOVA_CHECK(context, progLayoutGood.IsOk() && progLayoutBadVis.IsOk());
+        if (progLayoutGood.IsErr() || progLayoutBadVis.IsErr()) {
+            return;
+        }
+
+        PipelineShaderInputDesc progInput;
+        progInput.location = 0;
+        progInput.scalar = ShaderScalarType::Float32;
+        progInput.components = 4;
+        PipelineUniformBlockMapping progUbo;
+        progUbo.group = 0;
+        progUbo.binding = 0;
+        progUbo.bindingPoint = 0;
+        progUbo.visibility = ShaderStage::Vertex | ShaderStage::Fragment;
+        progUbo.byteSize = 64;
+        progUbo.aliases[0] = PipelineStageAlias{ShaderStage::Vertex, StringView("uFrame"), false};
+        progUbo.aliasCount = 1;
+        PipelineCombinedSamplerMapping progSamp;
+        progSamp.imageGroup = 0;
+        progSamp.imageBinding = 1;
+        progSamp.samplerGroup = 0;
+        progSamp.samplerBinding = 2;
+        progSamp.textureUnit = 0;
+        progSamp.visibility = ShaderStage::Fragment;
+        progSamp.aliases[0] = PipelineStageAlias{ShaderStage::Fragment, StringView("uTex"), false};
+        progSamp.aliasCount = 1;
+        PipelineProgramDesc progDesc;
+        progDesc.inputs = Span<const PipelineShaderInputDesc>(&progInput, 1);
+        progDesc.uniformBlocks = Span<const PipelineUniformBlockMapping>(&progUbo, 1);
+        progDesc.combinedSamplers = Span<const PipelineCombinedSamplerMapping>(&progSamp, 1);
+
+        RenderPipelineDesc descProgGood =
+                MakeSimplePipelineDesc(progLayoutGood.Value(), vs.Value(), fs.Value(), &vb, &va, &color);
+        descProgGood.programDesc = &progDesc;
+        const Result<RenderPipelineHandle> psoProgGood = cache.GetOrCreate(descProgGood);
+        NOVA_CHECK(context, psoProgGood.IsOk());
+        if (psoProgGood.IsOk()) {
+            NOVA_CHECK(context, cache.GetOrCreate(descProgGood).Value() == psoProgGood.Value());
+            const size_t sizeBeforeMismatch = cache.Size();
+            // Swap layout to mismatched binding types (layoutTex) and visibility (progLayoutBadVis).
+            RenderPipelineDesc descProgWrongType = descProgGood;
+            descProgWrongType.layout = layoutTex.Value();
+            NOVA_CHECK(context, cache.GetOrCreate(descProgWrongType).Code() == ErrorCode::InvalidArgument);
+            RenderPipelineDesc descProgWrongVis = descProgGood;
+            descProgWrongVis.layout = progLayoutBadVis.Value();
+            NOVA_CHECK(context, cache.GetOrCreate(descProgWrongVis).Code() == ErrorCode::InvalidArgument);
+            // Corrupted structSize must NOT false-hit the cached valid programDesc pipeline.
+            PipelineProgramDesc badStructSizeProg = progDesc;
+            badStructSizeProg.structSize = 0u;
+            RenderPipelineDesc descBadStructSize = descProgGood;
+            descBadStructSize.programDesc = &badStructSizeProg;
+            NOVA_CHECK(context, cache.GetOrCreate(descBadStructSize).Code() == ErrorCode::InvalidArgument);
+            NOVA_CHECK(context, cache.Size() == sizeBeforeMismatch);
+            NOVA_CHECK(context, cache.GetOrCreate(descProgGood).Value() == psoProgGood.Value());
+        }
+
+        // 4. Shader-stage mismatch rejection (direct + forced collision + corrupted live stage query).
+        const PipelineKey128 stageCollisionKey{UINT64_C(0x57A6E00000000001), UINT64_C(0x57A6E00000000002)};
+        const Result<RenderPipelineHandle> stageValid = cache.GetOrCreateWithForcedKeyForTest(descUbo, stageCollisionKey);
+        NOVA_CHECK(context, stageValid.IsOk());
+        RenderPipelineDesc swappedVs = descUbo;
+        swappedVs.vertexShader = fs.Value();
+        NOVA_CHECK(context, cache.GetOrCreate(swappedVs).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, cache.GetOrCreateWithForcedKeyForTest(swappedVs, stageCollisionKey).Code() ==
+                                   ErrorCode::InvalidArgument);
+        RenderPipelineDesc swappedFs = descUbo;
+        swappedFs.fragmentShader = vs.Value();
+        NOVA_CHECK(context, cache.GetOrCreate(swappedFs).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, cache.GetOrCreateWithForcedKeyForTest(swappedFs, stageCollisionKey).Code() ==
+                                   ErrorCode::InvalidArgument);
+
+        ForwardingDevice stageProxy(device.Get());
+        PipelineCache stageProxyCache;
+        NOVA_CHECK(context, stageProxyCache.Initialize(allocator.Context(), stageProxy).IsOk());
+        const Result<RenderPipelineHandle> proxyPso = stageProxyCache.GetOrCreate(descUbo);
+        NOVA_CHECK(context, proxyPso.IsOk() && stageProxyCache.Size() == 1);
+        // Simulate corrupted shader stage on cached VS -> cache must evict stale entry, not hit.
+        stageProxy.SetShaderStageOverride(vs.Value(), ShaderStage::Fragment);
+        const Result<RenderPipelineHandle> proxyRebuilt = stageProxyCache.GetOrCreate(descUbo);
+        NOVA_CHECK(context, proxyRebuilt.IsOk() && proxyRebuilt.Value() != proxyPso.Value());
+        NOVA_CHECK(context, stageProxyCache.StaleEvictions() == 1 && stageProxyCache.Misses() == 2 &&
+                                   stageProxyCache.Hits() == 0);
+        stageProxy.SetShaderStageOverride(fs.Value(), ShaderStage::Vertex);
+        const Result<RenderPipelineHandle> proxyRebuiltFs = stageProxyCache.GetOrCreate(descUbo);
+        NOVA_CHECK(context, proxyRebuiltFs.IsOk() && proxyRebuiltFs.Value() != proxyRebuilt.Value());
+        NOVA_CHECK(context, stageProxyCache.StaleEvictions() == 2 && stageProxyCache.Misses() == 3 &&
+                                   stageProxyCache.Hits() == 0);
+        stageProxy.ClearShaderStageOverride();
+        stageProxyCache.DestroyAllPipelines();
+
+        // 5. Direct RenderPipelineDescMatchesInfo & CopyPipelineProgramDesc boundary checks.
+        if (psoProgGood.IsOk()) {
+            const Result<const RenderPipelineInfo*> progInfo = device->GetRenderPipelineInfo(psoProgGood.Value());
+            NOVA_CHECK(context, progInfo.IsOk() && progInfo.Value() != nullptr);
+            if (progInfo.IsOk() && progInfo.Value() != nullptr) {
+                NOVA_CHECK(context, RenderPipelineDescMatchesInfo(descProgGood, *progInfo.Value()));
+                RenderPipelineDesc swappedLayoutDesc = descProgGood;
+                swappedLayoutDesc.layout = layoutUbo.Value();
+                NOVA_CHECK(context, !RenderPipelineDescMatchesInfo(swappedLayoutDesc, *progInfo.Value()));
+                RenderPipelineDesc invalidLayoutDesc = descProgGood;
+                invalidLayoutDesc.layout = PipelineLayoutHandle{};
+                NOVA_CHECK(context, !RenderPipelineDescMatchesInfo(invalidLayoutDesc, *progInfo.Value()));
+                PipelineProgramDesc badStructProg = progDesc;
+                badStructProg.structSize = static_cast<u32>(sizeof(PipelineProgramDesc) - 4u);
+                RenderPipelineDesc badStructDesc = descProgGood;
+                badStructDesc.programDesc = &badStructProg;
+                NOVA_CHECK(context, !RenderPipelineDescMatchesInfo(badStructDesc, *progInfo.Value()));
+                const Limits limits;
+                NOVA_CHECK(context, ValidatePipelineProgramDesc(badStructProg, descProgGood, limits).Code() ==
+                                           ErrorCode::InvalidArgument);
+            }
+        }
+        OwnedPipelineProgramDesc ownedCopy;
+        NOVA_CHECK(context, CopyPipelineProgramDesc(progDesc, AllocatorContext{}, ownedCopy).Code() ==
+                                   ErrorCode::InvalidArgument);
+        TestAllocator copyOomAlloc;
+        copyOomAlloc.FailAll();
+        NOVA_CHECK(context, CopyPipelineProgramDesc(progDesc, copyOomAlloc.Context(), ownedCopy).Code() ==
+                                   ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, copyOomAlloc.ActiveBlocks() == 0);
+
+        cache.DestroyAllPipelines();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Bind07PipelineCacheForcedCollisions(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        const Result<ShaderModuleHandle> vs = device->CreateShaderModule(ShaderDesc(ShaderStage::Vertex));
+        const Result<ShaderModuleHandle> fs = device->CreateShaderModule(ShaderDesc(ShaderStage::Fragment));
+        const Result<PipelineLayoutHandle> layoutA = CreateEmptyPipelineLayout(*device);
+        const Result<PipelineLayoutHandle> layoutB = CreateEmptyPipelineLayout(*device);
+        NOVA_CHECK(context, vs.IsOk() && fs.IsOk() && layoutA.IsOk() && layoutB.IsOk());
+        if (vs.IsErr() || fs.IsErr() || layoutA.IsErr() || layoutB.IsErr()) {
+            return;
+        }
+
+        PipelineCache cache;
+        NOVA_CHECK(context, cache.Initialize(allocator.Context(), *device).IsOk());
+        const PipelineKey128 forcedKey{UINT64_C(0xC0111DE000000011), UINT64_C(0xC0111DE000000022)};
+
+        VertexBufferLayout vb16;
+        vb16.slot = 0;
+        vb16.stride = 16;
+        VertexAttribute va0;
+        va0.location = 0;
+        va0.bufferSlot = 0;
+        va0.format = VertexFormat::Float32x4;
+        va0.offset = 0;
+        ColorTargetState colorOpaque;
+        colorOpaque.format = Format::RGBA8Unorm;
+
+        // 1. Forced 128-bit collision on PipelineLayoutHandle swap.
+        RenderPipelineDesc descLayoutA =
+                MakeSimplePipelineDesc(layoutA.Value(), vs.Value(), fs.Value(), &vb16, &va0, &colorOpaque);
+        RenderPipelineDesc descLayoutB = descLayoutA;
+        descLayoutB.layout = layoutB.Value();
+
+        const Result<RenderPipelineHandle> psoLayoutA = cache.GetOrCreateWithForcedKeyForTest(descLayoutA, forcedKey);
+        const Result<RenderPipelineHandle> psoLayoutB = cache.GetOrCreateWithForcedKeyForTest(descLayoutB, forcedKey);
+        NOVA_CHECK(context, psoLayoutA.IsOk() && psoLayoutB.IsOk() && psoLayoutA.Value() != psoLayoutB.Value());
+        NOVA_CHECK(context, cache.HashCollisions() == 1 && cache.Size() == 2 && cache.Misses() == 2);
+        NOVA_CHECK(context, cache.GetOrCreateWithForcedKeyForTest(descLayoutA, forcedKey).Value() == psoLayoutA.Value());
+        NOVA_CHECK(context, cache.GetOrCreateWithForcedKeyForTest(descLayoutB, forcedKey).Value() == psoLayoutB.Value());
+        NOVA_CHECK(context, cache.Hits() == 2);
+
+        // 2. Forced 128-bit collision on BlendState and writeMask variations.
+        ColorTargetState colorAlpha = colorOpaque;
+        colorAlpha.blend.enabled = true;
+        colorAlpha.blend.color = BlendComponent{BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
+        colorAlpha.blend.alpha = BlendComponent{BlendFactor::One, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
+        ColorTargetState colorAdditive = colorAlpha;
+        colorAdditive.blend.color.dstFactor = BlendFactor::One;
+        ColorTargetState colorMask = colorOpaque;
+        colorMask.writeMask = 0x07;
+
+        RenderPipelineDesc descAlpha = descLayoutA;
+        descAlpha.colorTargets = Span<const ColorTargetState>(&colorAlpha, 1);
+        RenderPipelineDesc descAdditive = descLayoutA;
+        descAdditive.colorTargets = Span<const ColorTargetState>(&colorAdditive, 1);
+        RenderPipelineDesc descMask = descLayoutA;
+        descMask.colorTargets = Span<const ColorTargetState>(&colorMask, 1);
+
+        const Result<RenderPipelineHandle> psoAlpha = cache.GetOrCreateWithForcedKeyForTest(descAlpha, forcedKey);
+        const Result<RenderPipelineHandle> psoAdditive = cache.GetOrCreateWithForcedKeyForTest(descAdditive, forcedKey);
+        const Result<RenderPipelineHandle> psoMask = cache.GetOrCreateWithForcedKeyForTest(descMask, forcedKey);
+        NOVA_CHECK(context, psoAlpha.IsOk() && psoAdditive.IsOk() && psoMask.IsOk());
+        NOVA_CHECK(context, psoAlpha.Value() != psoLayoutA.Value() && psoAdditive.Value() != psoAlpha.Value() &&
+                                   psoMask.Value() != psoLayoutA.Value() && psoMask.Value() != psoAlpha.Value());
+        NOVA_CHECK(context, cache.GetOrCreateWithForcedKeyForTest(descAlpha, forcedKey).Value() == psoAlpha.Value());
+        NOVA_CHECK(context,
+                   cache.GetOrCreateWithForcedKeyForTest(descAdditive, forcedKey).Value() == psoAdditive.Value());
+        NOVA_CHECK(context, cache.GetOrCreateWithForcedKeyForTest(descMask, forcedKey).Value() == psoMask.Value());
+
+        // 3. Forced 128-bit collision on VertexLayout (distinct layouts miss; reordered identical layout hits!).
+        VertexBufferLayout vb20 = vb16;
+        vb20.stride = 20;
+        RenderPipelineDesc descStride20 = descLayoutA;
+        descStride20.vertexLayout.buffers = Span<const VertexBufferLayout>(&vb20, 1);
+
+        VertexBufferLayout vbInst = vb16;
+        vbInst.perInstance = true;
+        RenderPipelineDesc descInst = descLayoutA;
+        descInst.vertexLayout.buffers = Span<const VertexBufferLayout>(&vbInst, 1);
+
+        VertexBufferLayout twoBufsA[2];
+        twoBufsA[0] = VertexBufferLayout{0, 16, false};
+        twoBufsA[1] = VertexBufferLayout{1, 12, true};
+        VertexAttribute twoAttrsA[2];
+        twoAttrsA[0] = VertexAttribute{0, 0, VertexFormat::Float32x4, 0};
+        twoAttrsA[1] = VertexAttribute{1, 1, VertexFormat::Float32x3, 0};
+        RenderPipelineDesc descTwoVertsA = descLayoutA;
+        descTwoVertsA.vertexLayout.buffers = Span<const VertexBufferLayout>(twoBufsA, 2);
+        descTwoVertsA.vertexLayout.attributes = Span<const VertexAttribute>(twoAttrsA, 2);
+
+        VertexBufferLayout twoBufsRev[2] = {twoBufsA[1], twoBufsA[0]};
+        VertexAttribute twoAttrsRev[2] = {twoAttrsA[1], twoAttrsA[0]};
+        RenderPipelineDesc descTwoVertsRev = descLayoutA;
+        descTwoVertsRev.vertexLayout.buffers = Span<const VertexBufferLayout>(twoBufsRev, 2);
+        descTwoVertsRev.vertexLayout.attributes = Span<const VertexAttribute>(twoAttrsRev, 2);
+
+        const Result<RenderPipelineHandle> psoStride20 = cache.GetOrCreateWithForcedKeyForTest(descStride20, forcedKey);
+        const Result<RenderPipelineHandle> psoInst = cache.GetOrCreateWithForcedKeyForTest(descInst, forcedKey);
+        const Result<RenderPipelineHandle> psoTwoVerts =
+                cache.GetOrCreateWithForcedKeyForTest(descTwoVertsA, forcedKey);
+        const u64 hitsBeforePermuted = cache.Hits();
+        const u64 missesBeforePermuted = cache.Misses();
+        const Result<RenderPipelineHandle> psoTwoVertsHit =
+                cache.GetOrCreateWithForcedKeyForTest(descTwoVertsRev, forcedKey);
+        NOVA_CHECK(context, psoStride20.IsOk() && psoInst.IsOk() && psoTwoVerts.IsOk() && psoTwoVertsHit.IsOk());
+        NOVA_CHECK(context, psoStride20.Value() != psoLayoutA.Value() && psoInst.Value() != psoStride20.Value() &&
+                                   psoTwoVerts.Value() != psoLayoutA.Value());
+        // Canonical order-independent vertex layout match must HIT the exact same PSO handle.
+        NOVA_CHECK(context, psoTwoVertsHit.Value() == psoTwoVerts.Value() &&
+                                   cache.Hits() == hitsBeforePermuted + 1 &&
+                                   cache.Misses() == missesBeforePermuted);
+
+        // 4. Forced 128-bit collision on DepthStencil, StencilReference, and PrimitiveState.
+        RenderPipelineDesc descDepth = descLayoutA;
+        descDepth.depthStencil.format = Format::D32Float;
+        descDepth.depthStencil.depthWriteEnabled = true;
+        descDepth.depthStencil.depthCompare = CompareOp::Less;
+
+        RenderPipelineDesc descStencil1 = descLayoutA;
+        descStencil1.depthStencil.format = Format::D24UnormS8Uint;
+        descStencil1.depthStencil.stencilEnabled = true;
+        descStencil1.depthStencil.stencilReference = 1u;
+
+        RenderPipelineDesc descStencil2 = descStencil1;
+        descStencil2.depthStencil.stencilReference = 2u;
+
+        RenderPipelineDesc descCullFront = descLayoutA;
+        descCullFront.primitive.cullMode = CullMode::Front;
+
+        const Result<RenderPipelineHandle> psoDepth = cache.GetOrCreateWithForcedKeyForTest(descDepth, forcedKey);
+        const Result<RenderPipelineHandle> psoStencil1 = cache.GetOrCreateWithForcedKeyForTest(descStencil1, forcedKey);
+        const Result<RenderPipelineHandle> psoStencil2 = cache.GetOrCreateWithForcedKeyForTest(descStencil2, forcedKey);
+        const Result<RenderPipelineHandle> psoCullFront =
+                cache.GetOrCreateWithForcedKeyForTest(descCullFront, forcedKey);
+        NOVA_CHECK(context, psoDepth.IsOk() && psoStencil1.IsOk() && psoStencil2.IsOk() && psoCullFront.IsOk());
+        NOVA_CHECK(context, psoDepth.Value() != psoLayoutA.Value() && psoStencil1.Value() != psoDepth.Value() &&
+                                   psoStencil2.Value() != psoStencil1.Value() &&
+                                   psoCullFront.Value() != psoLayoutA.Value());
+
+        // 5. Forced 128-bit collision on PipelineProgramDesc presence, orientation, and mappingDigest.
+        PipelineShaderInputDesc progInput{0, ShaderScalarType::Float32, 4};
+        PipelineProgramDesc progDirect;
+        progDirect.outputOrientation = PipelineOutputOrientation::Direct;
+        progDirect.inputs = Span<const PipelineShaderInputDesc>(&progInput, 1);
+        progDirect.mappingDigest.bytes[0] = 0xAAu;
+
+        PipelineProgramDesc progOffscreen = progDirect;
+        progOffscreen.outputOrientation = PipelineOutputOrientation::OffscreenFbo;
+
+        PipelineProgramDesc progOtherDigest = progDirect;
+        progOtherDigest.mappingDigest.bytes[0] = 0xBBu;
+
+        RenderPipelineDesc descProgDirect = descLayoutA;
+        descProgDirect.programDesc = &progDirect;
+        RenderPipelineDesc descProgOffscreen = descLayoutA;
+        descProgOffscreen.programDesc = &progOffscreen;
+        RenderPipelineDesc descProgOtherDigest = descLayoutA;
+        descProgOtherDigest.programDesc = &progOtherDigest;
+
+        const Result<RenderPipelineHandle> psoProgDirect =
+                cache.GetOrCreateWithForcedKeyForTest(descProgDirect, forcedKey);
+        const Result<RenderPipelineHandle> psoProgOffscreen =
+                cache.GetOrCreateWithForcedKeyForTest(descProgOffscreen, forcedKey);
+        const Result<RenderPipelineHandle> psoProgOtherDigest =
+                cache.GetOrCreateWithForcedKeyForTest(descProgOtherDigest, forcedKey);
+        NOVA_CHECK(context, psoProgDirect.IsOk() && psoProgOffscreen.IsOk() && psoProgOtherDigest.IsOk());
+        NOVA_CHECK(context, psoProgDirect.Value() != psoLayoutA.Value() &&
+                                   psoProgOffscreen.Value() != psoProgDirect.Value() &&
+                                   psoProgOtherDigest.Value() != psoProgDirect.Value());
+        NOVA_CHECK(context, cache.Size() == 15 && cache.Misses() == 15 && cache.HashCollisions() >= 14);
+        NOVA_CHECK(context, cache.GetOrCreateWithForcedKeyForTest(descProgOffscreen, forcedKey).Value() ==
+                                   psoProgOffscreen.Value());
+
+        cache.DestroyAllPipelines();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Bind08PipelineCacheEpochCapacityAndOom(TestContext& context) {
+    TestAllocator deviceAlloc1;
+    TestAllocator deviceAlloc2;
+    TestAllocator deviceAlloc3;
+    TestAllocator cacheAlloc;
+    TestAllocator growthCacheAlloc;
+    TestAllocator oomAlloc;
+    {
+        auto created1 = MakeDevice(deviceAlloc1.Context());
+        auto created2 = MakeDevice(deviceAlloc2.Context());
+        auto created3 = MakeDevice(deviceAlloc3.Context());
+        NOVA_CHECK(context, created1.IsOk() && created2.IsOk() && created3.IsOk());
+        if (created1.IsErr() || created2.IsErr() || created3.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> dev1 = std::move(created1.Value());
+        Unique<NullDevice> dev2 = std::move(created2.Value());
+        Unique<NullDevice> dev3 = std::move(created3.Value());
+        const u32 epoch1 = dev1->GetEpoch();
+        const u32 epoch2 = dev2->GetEpoch();
+        const u32 epoch3 = dev3->GetEpoch();
+        NOVA_CHECK(context, epoch1 != 0 && epoch2 != epoch1 && epoch3 != epoch2 && epoch3 != epoch1);
+
+        VertexBufferLayout vb{0, 16, false};
+        VertexAttribute va{0, 0, VertexFormat::Float32x4, 0};
+        ColorTargetState color;
+        color.format = Format::RGBA8Unorm;
+
+        // 1. In-place epoch reset on the same PipelineCache via ForwardingDevice.
+        ForwardingDevice proxy(dev1.Get());
+
+        // Zero-epoch device rejected by Initialize without leaving partial state.
+        proxy.SetEpochOverride(true, 0u);
+        PipelineCache invalidCache;
+        NOVA_CHECK(context, invalidCache.Initialize(cacheAlloc.Context(), proxy).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, !invalidCache.IsInitialized() && invalidCache.DeviceEpoch() == 0 &&
+                                   invalidCache.Size() == 0);
+        proxy.SetEpochOverride(false, 0u);
+        NOVA_CHECK(context, invalidCache.Initialize(AllocatorContext{}, proxy).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, !invalidCache.IsInitialized());
+
+        // Fresh cache Initialize OOM leaves cache completely clean and uninitialized.
+        oomAlloc.FailAll();
+        NOVA_CHECK(context, invalidCache.Initialize(oomAlloc.Context(), proxy).Code() == ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, !invalidCache.IsInitialized() && invalidCache.DeviceEpoch() == 0 &&
+                                   invalidCache.Size() == 0 && oomAlloc.ActiveBlocks() == 0);
+
+        // Populate cache on epoch1.
+        PipelineCache epochCache;
+        NOVA_CHECK(context, epochCache.Initialize(cacheAlloc.Context(), proxy).IsOk());
+        NOVA_CHECK(context, epochCache.IsInitialized() && epochCache.DeviceEpoch() == epoch1);
+        const Result<ShaderModuleHandle> vs1 = dev1->CreateShaderModule(ShaderDesc(ShaderStage::Vertex));
+        const Result<ShaderModuleHandle> fs1 = dev1->CreateShaderModule(ShaderDesc(ShaderStage::Fragment));
+        const Result<PipelineLayoutHandle> pl1 = CreateEmptyPipelineLayout(*dev1);
+        NOVA_CHECK(context, vs1.IsOk() && fs1.IsOk() && pl1.IsOk());
+        if (vs1.IsErr() || fs1.IsErr() || pl1.IsErr()) {
+            return;
+        }
+        ColorTargetState colorMask1 = color;
+        colorMask1.writeMask = 0x07;
+        ColorTargetState colorMask2 = color;
+        colorMask2.writeMask = 0x03;
+        RenderPipelineDesc d1a = MakeSimplePipelineDesc(pl1.Value(), vs1.Value(), fs1.Value(), &vb, &va, &color);
+        RenderPipelineDesc d1b = MakeSimplePipelineDesc(pl1.Value(), vs1.Value(), fs1.Value(), &vb, &va, &colorMask1);
+        RenderPipelineDesc d1c = MakeSimplePipelineDesc(pl1.Value(), vs1.Value(), fs1.Value(), &vb, &va, &colorMask2);
+        const Result<RenderPipelineHandle> p1a = epochCache.GetOrCreate(d1a);
+        const Result<RenderPipelineHandle> p1b = epochCache.GetOrCreate(d1b);
+        const Result<RenderPipelineHandle> p1c = epochCache.GetOrCreate(d1c);
+        NOVA_CHECK(context, p1a.IsOk() && p1b.IsOk() && p1c.IsOk());
+        NOVA_CHECK(context, epochCache.Size() == 3 && epochCache.Misses() == 3 && epochCache.EpochInvalidations() == 0);
+
+        // Re-Initialize OOM rollback preserves existing initialized cache and entries intact.
+        NOVA_CHECK(context, epochCache.Initialize(oomAlloc.Context(), proxy).Code() == ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, epochCache.IsInitialized() && epochCache.DeviceEpoch() == epoch1 &&
+                                   epochCache.Size() == 3 && epochCache.Misses() == 3);
+        NOVA_CHECK(context, epochCache.GetOrCreate(d1a).Value() == p1a.Value() && epochCache.Hits() == 1);
+
+        // Advance proxy in-place from epoch1 -> epoch2: old 3 entries invalidated automatically.
+        proxy.SetTarget(dev2.Get());
+        const Result<ShaderModuleHandle> vs2 = dev2->CreateShaderModule(ShaderDesc(ShaderStage::Vertex));
+        const Result<ShaderModuleHandle> fs2 = dev2->CreateShaderModule(ShaderDesc(ShaderStage::Fragment));
+        const Result<PipelineLayoutHandle> pl2 = CreateEmptyPipelineLayout(*dev2);
+        NOVA_CHECK(context, vs2.IsOk() && fs2.IsOk() && pl2.IsOk());
+        if (vs2.IsErr() || fs2.IsErr() || pl2.IsErr()) {
+            return;
+        }
+        RenderPipelineDesc d2 = MakeSimplePipelineDesc(pl2.Value(), vs2.Value(), fs2.Value(), &vb, &va, &color);
+        const Result<RenderPipelineHandle> p2 = epochCache.GetOrCreate(d2);
+        NOVA_CHECK(context, p2.IsOk() && p2.Value().DeviceEpoch() == epoch2 && p2.Value() != p1a.Value());
+        NOVA_CHECK(context, epochCache.DeviceEpoch() == epoch2 && epochCache.Size() == 1 &&
+                                   epochCache.EpochInvalidations() == 1 && epochCache.StaleEvictions() == 3);
+
+        // Advance proxy in-place from epoch2 -> epoch3.
+        proxy.SetTarget(dev3.Get());
+        const Result<ShaderModuleHandle> vs3 = dev3->CreateShaderModule(ShaderDesc(ShaderStage::Vertex));
+        const Result<ShaderModuleHandle> fs3 = dev3->CreateShaderModule(ShaderDesc(ShaderStage::Fragment));
+        const Result<PipelineLayoutHandle> pl3 = CreateEmptyPipelineLayout(*dev3);
+        NOVA_CHECK(context, vs3.IsOk() && fs3.IsOk() && pl3.IsOk());
+        if (vs3.IsErr() || fs3.IsErr() || pl3.IsErr()) {
+            return;
+        }
+        RenderPipelineDesc d3 = MakeSimplePipelineDesc(pl3.Value(), vs3.Value(), fs3.Value(), &vb, &va, &color);
+        const Result<RenderPipelineHandle> p3 = epochCache.GetOrCreate(d3);
+        NOVA_CHECK(context, p3.IsOk() && p3.Value().DeviceEpoch() == epoch3 && p3.Value() != p2.Value());
+        NOVA_CHECK(context, epochCache.DeviceEpoch() == epoch3 && epochCache.Size() == 1 &&
+                                   epochCache.EpochInvalidations() == 2 && epochCache.StaleEvictions() == 4);
+
+        // Mid-life drop to invalid epoch 0 clears cache and rejects lookup cleanly.
+        proxy.SetEpochOverride(true, 0u);
+        NOVA_CHECK(context, epochCache.GetOrCreate(d3).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(context, epochCache.Size() == 0 && epochCache.StaleEvictions() == 5);
+        proxy.SetEpochOverride(false, 0u);
+        epochCache.Clear();
+
+        // 2. Bounded capacity exhaustion (maxEntries = 3) + stale-entry reclamation.
+        PipelineCache boundedCache;
+        NOVA_CHECK(context, boundedCache.Initialize(cacheAlloc.Context(), *dev1, 3).IsOk());
+        NOVA_CHECK(context, boundedCache.MaxEntries() == 3 && boundedCache.Size() == 0);
+        ColorTargetState capColors[4];
+        for (u32 i = 0; i < 4; ++i) {
+            capColors[i].format = Format::RGBA8Unorm;
+            capColors[i].writeMask = static_cast<u8>(0x01u + i);
+        }
+        RenderPipelineDesc capDescs[4];
+        for (u32 i = 0; i < 4; ++i) {
+            capDescs[i] = MakeSimplePipelineDesc(pl1.Value(), vs1.Value(), fs1.Value(), &vb, &va, &capColors[i]);
+        }
+        const Result<RenderPipelineHandle> c0 = boundedCache.GetOrCreate(capDescs[0]);
+        const Result<RenderPipelineHandle> c1 = boundedCache.GetOrCreate(capDescs[1]);
+        const Result<RenderPipelineHandle> c2 = boundedCache.GetOrCreate(capDescs[2]);
+        NOVA_CHECK(context, c0.IsOk() && c1.IsOk() && c2.IsOk() && boundedCache.Size() == 3);
+        // Existing entries still hit when cache is at capacity.
+        NOVA_CHECK(context, boundedCache.GetOrCreate(capDescs[0]).Value() == c0.Value() &&
+                                   boundedCache.GetOrCreate(capDescs[1]).Value() == c1.Value() &&
+                                   boundedCache.GetOrCreate(capDescs[2]).Value() == c2.Value());
+        const u64 compilesBeforeFull = dev1->Stats().pipelineCompilations;
+        const u64 liveBeforeFull = dev1->Stats().liveResources;
+        // 4th distinct pipeline rejected with OutOfCapacity without compiling or leaking a PSO.
+        const Result<RenderPipelineHandle> c3Full = boundedCache.GetOrCreate(capDescs[3]);
+        NOVA_CHECK(context, c3Full.IsErr() && c3Full.Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(context, boundedCache.Size() == 3 && boundedCache.Misses() == 3 &&
+                                   dev1->Stats().pipelineCompilations == compilesBeforeFull &&
+                                   dev1->Stats().liveResources == liveBeforeFull);
+        // Destroying c1 externally allows stale reclamation to admit c3 within maxEntries=3.
+        NOVA_CHECK(context, dev1->DestroyRenderPipeline(c1.Value()).IsOk());
+        const Result<RenderPipelineHandle> c3Admitted = boundedCache.GetOrCreate(capDescs[3]);
+        NOVA_CHECK(context, c3Admitted.IsOk() && boundedCache.Size() == 3 && boundedCache.Misses() == 4 &&
+                                   boundedCache.StaleEvictions() == 1);
+        NOVA_CHECK(context, boundedCache.GetOrCreate(capDescs[3]).Value() == c3Admitted.Value());
+        boundedCache.DestroyAllPipelines();
+
+        // 3. Cache growth OOM rollback at initial capacity boundary (32) + in-place stale reclamation under OOM.
+        PipelineCache growthCache;
+        NOVA_CHECK(context, growthCache.Initialize(growthCacheAlloc.Context(), *dev2).IsOk());
+        constexpr size_t kInitialCap = 32;
+        ColorTargetState manyColors[36];
+        RenderPipelineDesc manyDescs[36];
+        RenderPipelineHandle manyHandles[36] = {};
+        for (size_t i = 0; i < 36; ++i) {
+            manyColors[i].format = Format::RGBA8Unorm;
+            manyColors[i].writeMask = static_cast<u8>(i & 0x0Fu);
+            manyDescs[i] = MakeSimplePipelineDesc(pl2.Value(), vs2.Value(), fs2.Value(), &vb, &va, &manyColors[i]);
+            manyDescs[i].primitive.cullMode = static_cast<CullMode>((i >> 4u) % 3u);
+        }
+        for (size_t i = 0; i < kInitialCap; ++i) {
+            const Result<RenderPipelineHandle> h = growthCache.GetOrCreate(manyDescs[i]);
+            NOVA_CHECK(context, h.IsOk());
+            if (h.IsOk()) {
+                manyHandles[i] = h.Value();
+            }
+        }
+        NOVA_CHECK(context, growthCache.Size() == kInitialCap && growthCache.Misses() == kInitialCap);
+
+        // Force OOM on cache allocator at exact growth boundary (32 -> 64).
+        growthCacheAlloc.FailAll();
+        const u64 oomFailsBeforeHits = growthCacheAlloc.Failures();
+        for (size_t i = 0; i < kInitialCap; ++i) {
+            const Result<RenderPipelineHandle> hit = growthCache.GetOrCreate(manyDescs[i]);
+            NOVA_CHECK(context, hit.IsOk() && hit.Value() == manyHandles[i]);
+        }
+        NOVA_CHECK(context, growthCacheAlloc.Failures() == oomFailsBeforeHits);
+
+        const u64 dev2CompilesBeforeOom = dev2->Stats().pipelineCompilations;
+        const u64 dev2LiveBeforeOom = dev2->Stats().liveResources;
+        const Result<RenderPipelineHandle> growthFail = growthCache.GetOrCreate(manyDescs[32]);
+        NOVA_CHECK(context, growthFail.IsErr() && growthFail.Code() == ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, growthCache.Size() == kInitialCap && growthCache.Misses() == kInitialCap &&
+                                   dev2->Stats().pipelineCompilations == dev2CompilesBeforeOom &&
+                                   dev2->Stats().liveResources == dev2LiveBeforeOom);
+
+        // Destroy one cached pipeline externally while cache allocator is STILL OOM:
+        // stale pruning frees a slot in-place so the 33rd pipeline succeeds with zero allocations.
+        NOVA_CHECK(context, dev2->DestroyRenderPipeline(manyHandles[0]).IsOk());
+        const Result<RenderPipelineHandle> reclaimedUnderOom = growthCache.GetOrCreate(manyDescs[32]);
+        NOVA_CHECK(context, reclaimedUnderOom.IsOk() && growthCache.Size() == kInitialCap &&
+                                   growthCache.Misses() == kInitialCap + 1 && growthCache.StaleEvictions() == 1);
+
+        // Re-enable cache allocator: geometric growth admits 34th & 35th pipelines cleanly.
+        growthCacheAlloc.AllowAll();
+        const Result<RenderPipelineHandle> grown33 = growthCache.GetOrCreate(manyDescs[33]);
+        const Result<RenderPipelineHandle> grown34 = growthCache.GetOrCreate(manyDescs[34]);
+        NOVA_CHECK(context, grown33.IsOk() && grown34.IsOk() && growthCache.Size() == kInitialCap + 2);
+        NOVA_CHECK(context, growthCache.GetOrCreate(manyDescs[33]).Value() == grown33.Value() &&
+                                   growthCache.GetOrCreate(manyDescs[34]).Value() == grown34.Value());
+
+        // 4. Device-side OOM during CreateRenderPipeline leaves cache state intact and leak-free.
+        const size_t sizeBeforeDevOom = growthCache.Size();
+        const u64 missesBeforeDevOom = growthCache.Misses();
+        deviceAlloc2.FailAll();
+        const Result<RenderPipelineHandle> devOomRes = growthCache.GetOrCreate(manyDescs[35]);
+        deviceAlloc2.AllowAll();
+        NOVA_CHECK(context, devOomRes.IsErr() && devOomRes.Code() == ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, growthCache.Size() == sizeBeforeDevOom && growthCache.Misses() == missesBeforeDevOom);
+        NOVA_CHECK(context, growthCache.GetOrCreate(manyDescs[34]).Value() == grown34.Value());
+
+        growthCache.DestroyAllPipelines();
+        NOVA_CHECK(context, growthCache.Size() == 0);
+    }
+    NOVA_CHECK(context, deviceAlloc1.ActiveBlocks() == 0 && deviceAlloc2.ActiveBlocks() == 0 &&
+                               deviceAlloc3.ActiveBlocks() == 0 && cacheAlloc.ActiveBlocks() == 0 &&
+                               growthCacheAlloc.ActiveBlocks() == 0 && oomAlloc.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunBindingTests(TestContext& context) {
@@ -811,6 +1722,11 @@ void RunBindingTests(TestContext& context) {
     RunCase(context, "BIND-03 vertex input compilation and stride bounds", Bind03VertexInputCompilation);
     RunCase(context, "BIND-04 blend and depth state validation", Bind04BlendAndDepthState);
     RunCase(context, "BIND-05 pipeline cache reuse and device rebuild invalidation", Bind05PipelineCache);
+    RunCase(context, "BIND-06 pipeline layout handle swap invalidation and bind-group layout mismatch",
+            Bind06PipelineLayoutSwapAndMismatch);
+    RunCase(context, "BIND-07 pipeline cache forced 128-bit hash collisions", Bind07PipelineCacheForcedCollisions);
+    RunCase(context, "BIND-08 pipeline cache epoch reset, capacity exhaustion and OOM rollback",
+            Bind08PipelineCacheEpochCapacityAndOom);
 }
 
 } // namespace nova::rhi::test
