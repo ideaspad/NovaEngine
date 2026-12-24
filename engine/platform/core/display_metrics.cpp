@@ -25,7 +25,7 @@ Result<DisplayMetricsSnapshot> ValidateDisplayMetrics(const DisplayMetricsSnapsh
     if (candidate.logicalWidth == 0u || candidate.logicalHeight == 0u) {
         return FailDisplay(ErrorCode::InvalidArgument, "logical viewport dimensions must be positive");
     }
-    if (!isfinite(candidate.dpiScale) || candidate.dpiScale <= 0.0f) {
+    if (!isfinite(candidate.dpiScale) || candidate.dpiScale <= 0.0f || !isfinite(1.0f / candidate.dpiScale)) {
         return FailDisplay(ErrorCode::InvalidArgument, "dpiScale must be finite and positive");
     }
     if (!IsValidDisplayOrientation(candidate.orientation)) {
@@ -64,6 +64,26 @@ Result<DisplayMetricsSnapshot> ValidateDisplayMetrics(const DisplayMetricsSnapsh
         return FailDisplay(ErrorCode::Overflow, "scaled physical display dimensions overflow");
     }
 
+    const double roundedW = floor(scaledW + 0.5);
+    const double roundedH = floor(scaledH + 0.5);
+    if (!isfinite(roundedW) || !isfinite(roundedH) || roundedW > static_cast<double>(UINT32_MAX) ||
+        roundedH > static_cast<double>(UINT32_MAX)) {
+        return FailDisplay(ErrorCode::Overflow, "derived physical display dimensions overflow");
+    }
+    if (roundedW < 1.0 || roundedH < 1.0) {
+        return FailDisplay(ErrorCode::InvalidArgument, "scaled physical display dimensions collapse below 1 pixel");
+    }
+
+    if (hasPhysW && hasPhysH) {
+        const double tolW = fmax(1.0, static_cast<double>(candidate.dpiScale)) + scaledW * 1e-7;
+        const double tolH = fmax(1.0, static_cast<double>(candidate.dpiScale)) + scaledH * 1e-7;
+        if (fabs(static_cast<double>(candidate.physicalWidth) - scaledW) > tolW ||
+            fabs(static_cast<double>(candidate.physicalHeight) - scaledH) > tolH) {
+            return FailDisplay(ErrorCode::InvalidArgument,
+                               "physical display dimensions inconsistent with logical dimensions and dpiScale");
+        }
+    }
+
     DisplayMetricsSnapshot sanitized = candidate;
     sanitized.safeArea.top = NormalizeZero(top);
     sanitized.safeArea.bottom = NormalizeZero(bottom);
@@ -78,13 +98,8 @@ Result<DisplayMetricsSnapshot> ValidateDisplayMetrics(const DisplayMetricsSnapsh
     }
 
     if (!hasPhysW && !hasPhysH) {
-        const double roundedW = floor(scaledW + 0.5);
-        const double roundedH = floor(scaledH + 0.5);
-        if (roundedW > static_cast<double>(UINT32_MAX) || roundedH > static_cast<double>(UINT32_MAX)) {
-            return FailDisplay(ErrorCode::Overflow, "derived physical display dimensions overflow");
-        }
-        sanitized.physicalWidth = roundedW < 1.0 ? 1u : static_cast<uint32_t>(roundedW);
-        sanitized.physicalHeight = roundedH < 1.0 ? 1u : static_cast<uint32_t>(roundedH);
+        sanitized.physicalWidth = static_cast<uint32_t>(roundedW);
+        sanitized.physicalHeight = static_cast<uint32_t>(roundedH);
     }
 
     return sanitized;

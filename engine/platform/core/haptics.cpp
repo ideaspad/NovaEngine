@@ -67,22 +67,35 @@ Result<uint64_t> PalHapticsController::ConnectGamepad(uint32_t slotIndex, uint64
     GamepadSlotState& slot = m_slots[slotIndex];
     if (slot.connected) {
         if (slot.hostDeviceId == hostDeviceId) {
+            const uint64_t currentGeneration = slot.deviceGeneration;
             slot.hapticsSupported = hapticsSupported;
             if (!hapticsSupported) {
                 CancelSlotInternal(slot, &m_metrics.pulsesCanceledExplicit);
             }
-            return slot.deviceGeneration;
+            return currentGeneration;
         }
-        // Hot-swap on an occupied slot: cleanly disconnect old device before binding new device.
+        // Hot-swap on an occupied slot: transition state before notifying sink so re-entrant
+        // callbacks cannot observe a half-disconnected slot, double-disconnect, or pulse the old device.
         if (slot.deviceGeneration >= UINT64_MAX - 1u) {
             return FailHaptics(ErrorCode::Overflow, "gamepad generation exhausted");
         }
-        CancelSlotInternal(slot, &m_metrics.pulsesCanceledByDisconnect);
-        slot.connected = false;
-        slot.hapticsSupported = false;
-        slot.hostDeviceId = 0u;
-        ++slot.deviceGeneration;
+        const uint64_t oldGeneration = slot.deviceGeneration;
+        const bool hadActive = slot.remainingMs > 0.0 || slot.activeMotors.IsActive();
+        slot.activeMotors = {};
+        slot.remainingMs = 0.0;
+        slot.activeDurationMs = 0u;
+        slot.connected = true;
+        slot.hapticsSupported = hapticsSupported;
+        slot.hostDeviceId = hostDeviceId;
+        slot.deviceGeneration += 2u;
+        const uint64_t newGeneration = slot.deviceGeneration;
         ++m_metrics.disconnectTransitions;
+        ++m_metrics.connectTransitions;
+        if (hadActive) {
+            ++m_metrics.pulsesCanceledByDisconnect;
+            EmitSink(slot.slotIndex, oldGeneration, HapticsMotorState{});
+        }
+        return newGeneration;
     }
     if (slot.deviceGeneration == UINT64_MAX) {
         return FailHaptics(ErrorCode::Overflow, "gamepad generation exhausted");
@@ -109,13 +122,22 @@ Result<uint64_t> PalHapticsController::DisconnectGamepad(uint32_t slotIndex) noe
     if (slot.deviceGeneration == UINT64_MAX) {
         return FailHaptics(ErrorCode::Overflow, "gamepad generation exhausted");
     }
-    CancelSlotInternal(slot, &m_metrics.pulsesCanceledByDisconnect);
+    const uint64_t oldGeneration = slot.deviceGeneration;
+    const bool hadActive = slot.remainingMs > 0.0 || slot.activeMotors.IsActive();
+    slot.activeMotors = {};
+    slot.remainingMs = 0.0;
+    slot.activeDurationMs = 0u;
     slot.connected = false;
     slot.hapticsSupported = false;
     slot.hostDeviceId = 0u;
     ++slot.deviceGeneration;
+    const uint64_t nextGeneration = slot.deviceGeneration;
     ++m_metrics.disconnectTransitions;
-    return slot.deviceGeneration;
+    if (hadActive) {
+        ++m_metrics.pulsesCanceledByDisconnect;
+        EmitSink(slot.slotIndex, oldGeneration, HapticsMotorState{});
+    }
+    return nextGeneration;
 }
 
 Result<void> PalHapticsController::RequestPulse(const HapticsPulseRequest& request) noexcept {
@@ -150,11 +172,16 @@ Result<void> PalHapticsController::RequestPulse(const HapticsPulseRequest& reque
         return FailHaptics(ErrorCode::InvalidState, "haptics muted");
     }
 
-    bool clamped = false;
     float low = request.lowFreqMotor == 0.0f ? 0.0f : request.lowFreqMotor;
     float high = request.highFreqMotor == 0.0f ? 0.0f : request.highFreqMotor;
     uint32_t durationMs = request.durationMs;
 
+    if (durationMs == 0u || (low == 0.0f && high == 0.0f)) {
+        CancelSlotInternal(slot, &m_metrics.pulsesCanceledExplicit);
+        return {};
+    }
+
+    bool clamped = false;
     if (low > 1.0f) {
         low = 1.0f;
         clamped = true;
@@ -169,11 +196,6 @@ Result<void> PalHapticsController::RequestPulse(const HapticsPulseRequest& reque
     }
     if (clamped) {
         ++m_metrics.pulsesClamped;
-    }
-
-    if (durationMs == 0u || (low == 0.0f && high == 0.0f)) {
-        CancelSlotInternal(slot, &m_metrics.pulsesCanceledExplicit);
-        return {};
     }
 
     slot.activeMotors = {low, high};
