@@ -7,9 +7,21 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from nova_builder.action_map import check_input_templates, compile_project_map, project_input_code
+from nova_builder.action_map import (
+    check_input_templates,
+    compile_project_map,
+    project_input_code,
+    validate_analog_calibration,
+    validate_project_map,
+)
+from nova_builder.atlas_tiles import (
+    normalize_atlas_entry,
+    parse_atlas_tiles,
+    validate_flipbook,
+    validate_nine_slice,
+)
 from nova_builder.native_runtime import _content
-from nova_builder.pipeline import PipelineError, _cook_runtime2d_assets
+from nova_builder.pipeline import PipelineError, _cook_runtime2d_assets, _validate_atlas_manifest
 
 
 def button(action_id=2, keys=("ShiftLeft", "Space")):
@@ -204,3 +216,400 @@ class ProjectInputMapTests(unittest.TestCase):
             hashes["map.json"] = hashlib.sha256(deps["map.json"].read_bytes()).hexdigest()
             with self.assertRaisesRegex(PipelineError, "duplicate"):
                 cook()
+
+
+class Wave9InputSchemaTests(unittest.TestCase):
+    def test_valid_profiles_analog_and_combos_compile_and_cook(self):
+        doc = project()
+        doc["contexts"][0]["actions"][0]["analogCalibration"] = {
+            "innerDeadzone": 0.12,
+            "outerThreshold": 0.92,
+            "responseGamma": 1.75,
+            "axialSnap": True,
+        }
+        doc["analogCalibration"] = {
+            "innerDeadzone": 0.15,
+            "outerThreshold": 0.95,
+            "axialDeadzone": 0.08,
+            "responseGamma": 2.0,
+            "axialSnap": True,
+            "clampToUnitCircle": True,
+        }
+        doc["profiles"] = [
+            {
+                "name": "left_handed",
+                "overrides": [
+                    {"actionId": 2, "keys": ["KeyL", "KeyP"]},
+                    {"actionId": 101, "keys": ["KeyL", "Enter"]},
+                ],
+            },
+            {
+                "name": "swapped-buttons.v1",
+                "overrides": [
+                    {"actionId": 2, "keys": ["KeyJ"]},
+                    {"actionId": 3, "keys": ["ShiftLeft"], "mouseButtons": ["MouseRight"]},
+                ],
+            },
+        ]
+        doc["combos"] = [
+            {
+                "name": "super_burst",
+                "kind": "chord",
+                "steps": [2, 3],
+                "requiredModifiers": ["Shift", "Control"],
+                "maxStepGapMs": 80,
+                "maxTotalWindowMs": 120,
+                "priority": 10,
+            },
+            {
+                "name": "mod_single_chord",
+                "kind": "chord",
+                "steps": [3],
+                "requiredModifiers": ["Alt"],
+            },
+            {
+                "comboId": 77,
+                "name": "dash_double_tap",
+                "kind": "sequence",
+                "steps": [2, 2, 3],
+                "maxStepGapMs": 250,
+                "maxTotalWindowMs": 600,
+                "strictOrder": True,
+                "consumeOnTrigger": False,
+                "priority": -5,
+            },
+        ]
+
+        validated = validate_project_map(doc)
+        self.assertEqual(validated["analogCalibration"]["innerDeadzone"], 0.15)
+        self.assertEqual(validated["analogCalibration"]["outerThreshold"], 0.95)
+        self.assertEqual(validated["analogCalibration"]["responseGamma"], 2.0)
+        self.assertTrue(validated["analogCalibration"]["axialSnap"])
+        self.assertEqual(validated["actions"][0]["analogCalibration"]["innerDeadzone"], 0.12)
+        self.assertEqual([p["name"] for p in validated["profiles"]], ["left_handed", "swapped-buttons.v1"])
+        self.assertEqual(validated["combos"][0]["requiredModifiers"], ["Shift", "Ctrl"])
+        self.assertEqual(validated["combos"][2]["comboId"], 77)
+
+        code = compile_project_map(doc, "cfg")
+        for snippet in (
+            "nova::input::AnalogStickConfig projectAnalogCalibration = {0.15f, 0.95f, 0.08f, 2.0f, true, true};",
+            "projectProfileBindings0",
+            "projectProfileBindings1",
+            '"left_handed"',
+            '"swapped-buttons.v1"',
+            "nova::input::ComboPattern projectCombos[]",
+            "nova::input::ComboKind::Chord",
+            "nova::input::ComboKind::Sequence",
+            "nova::input::kModShift | nova::input::kModCtrl",
+            "250000000ull, 600000000ull, true, false, -5",
+        ):
+            self.assertIn(snippet, code)
+
+        # Ensure Stage 04 asset cooking accepts the upgraded Wave 9 action map end-to-end.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            content = root / "content"
+            content.mkdir()
+            payloads = {
+                "play.das": b"options gen2\n[export]\ndef on_step(var ctx : Runtime2DStepCtx) {}\n",
+                "a.rml": b"<rml><body>ok</body></rml>",
+                "a.rcss": b"body { color: #fff; }",
+                "map.json": json.dumps(doc).encode("utf-8"),
+            }
+            deps = {k: root / k for k in payloads}
+            hashes = {k: hashlib.sha256(v).hexdigest() for k, v in payloads.items()}
+            for name, raw in payloads.items():
+                deps[name].write_bytes(raw)
+            config = dict(
+                simulationMode="script-driven",
+                entryScript="play.das",
+                uiRml="a.rml",
+                uiRcss="a.rcss",
+                runtime2d={"actionMapJson": "map.json"},
+            )
+            meta, assets, _, _ = _cook_runtime2d_assets(
+                config, deps, hashes, content, dynamic_script_allowed=True, web_script_profile="interpreter"
+            )
+            self.assertIn("projectCombos", project_input_code(root, assets, meta, "cfg"))
+
+    def test_invalid_profiles_rejected_fail_closed(self):
+        cases = [
+            ("not_list", {"name": "p1"}, "array"),
+            ("too_many", [
+                {"name": f"p{i}", "overrides": [{"actionId": 2, "keys": ["KeyP"]}]} for i in range(9)
+            ], "max 8"),
+            ("bad_name_empty", [{"name": "", "overrides": [{"actionId": 2, "keys": ["KeyP"]}]}], "name"),
+            ("bad_name_injection", [{"name": 'a"}; #error', "overrides": [{"actionId": 2, "keys": ["KeyP"]}]}], "name"),
+            ("bad_name_too_long", [{"name": "a" * 32, "overrides": [{"actionId": 2, "keys": ["KeyP"]}]}], "name"),
+            ("duplicate_profile_name", [
+                {"name": "alt", "overrides": [{"actionId": 2, "keys": ["KeyP"]}]},
+                {"name": "alt", "overrides": [{"actionId": 2, "keys": ["KeyO"]}]},
+            ], "duplicate profile name"),
+            ("empty_overrides", [{"name": "alt", "overrides": []}], "nonempty"),
+            ("unknown_action_id", [{"name": "alt", "overrides": [{"actionId": 999, "keys": ["KeyP"]}]}], "unknown action"),
+            ("bool_action_id", [{"name": "alt", "overrides": [{"actionId": True, "keys": ["KeyP"]}]}], "unknown action"),
+            ("duplicate_action_override", [
+                {"name": "alt", "overrides": [
+                    {"actionId": 2, "keys": ["KeyP"]},
+                    {"actionId": 2, "keys": ["KeyO"]},
+                ]}
+            ], "duplicate override"),
+            ("wrong_field_for_action_type", [
+                {"name": "alt", "overrides": [{"actionId": 2, "touchSlot": 1}]}
+            ], "invalid control fields"),
+            ("duplicate_key_within_override", [
+                {"name": "alt", "overrides": [{"actionId": 2, "keys": ["KeyP", "KeyP"]}]}
+            ], "conflicting control"),
+            ("conflict_with_base_action_in_same_context", [
+                {"name": "alt", "overrides": [{"actionId": 2, "keys": ["KeyA"]}]}
+            ], "conflicting control KeyA in gameplay"),
+            ("conflict_between_two_overrides_in_same_context", [
+                {"name": "alt", "overrides": [
+                    {"actionId": 2, "keys": ["KeyP"]},
+                    {"actionId": 3, "keys": ["KeyP"]},
+                ]}
+            ], "conflicting control KeyP in gameplay"),
+            ("extra_profile_field", [
+                {"name": "alt", "overrides": [{"actionId": 2, "keys": ["KeyP"]}], "extra": 1}
+            ], "exact fields"),
+        ]
+        for label, profiles, pattern in cases:
+            doc = project()
+            doc["profiles"] = profiles
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                compile_project_map(doc, "cfg")
+
+    def test_analog_calibration_bounds_and_aliases(self):
+        # Canonical boundary values and alias normalization.
+        norm = validate_analog_calibration({"inner": 0, "outer": 1})
+        self.assertEqual(norm, {
+            "innerDeadzone": 0.0,
+            "outerThreshold": 1.0,
+            "axialDeadzone": 0.0,
+            "responseGamma": 1.0,
+            "axialSnap": False,
+            "clampToUnitCircle": True,
+        })
+        norm2 = validate_analog_calibration({
+            "innerDeadzone": 0.2,
+            "outerSaturation": 0.9,
+            "responseGamma": 16.0,
+            "axialSnap": True,
+            "axialDeadzone": 0.1,
+            "clampToUnitCircle": False,
+        })
+        self.assertEqual(norm2["outerThreshold"], 0.9)
+        self.assertTrue(norm2["axialSnap"])
+        self.assertFalse(norm2["clampToUnitCircle"])
+
+        invalid_cases = [
+            ("not_dict", []),
+            ("unknown_key", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "bogus": 1}),
+            ("missing_inner", {"outerThreshold": 0.9}),
+            ("duplicate_inner_alias", {"inner": 0.1, "innerDeadzone": 0.1, "outerThreshold": 0.9}),
+            ("missing_outer", {"innerDeadzone": 0.1}),
+            ("duplicate_outer_alias", {"innerDeadzone": 0.1, "outer": 0.9, "outerThreshold": 0.9}),
+            ("inner_negative", {"innerDeadzone": -0.01, "outerThreshold": 0.9}),
+            ("inner_one", {"innerDeadzone": 1.0, "outerThreshold": 1.0}),
+            ("inner_nan", {"innerDeadzone": float("nan"), "outerThreshold": 0.9}),
+            ("inner_bool", {"innerDeadzone": False, "outerThreshold": 0.9}),
+            ("outer_equal_inner", {"innerDeadzone": 0.5, "outerThreshold": 0.5}),
+            ("outer_below_inner", {"innerDeadzone": 0.5, "outerThreshold": 0.4}),
+            ("outer_above_one", {"innerDeadzone": 0.1, "outerThreshold": 1.01}),
+            ("outer_inf", {"innerDeadzone": 0.1, "outerThreshold": float("inf")}),
+            ("gamma_below_one", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "responseGamma": 0.99}),
+            ("gamma_above_max", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "responseGamma": 16.1}),
+            ("gamma_bool", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "responseGamma": True}),
+            ("axial_snap_not_bool", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "axialSnap": 1}),
+            ("axial_deadzone_negative", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "axialDeadzone": -0.05}),
+            ("axial_deadzone_ge_outer", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "axialDeadzone": 0.9}),
+            ("clamp_not_bool", {"innerDeadzone": 0.1, "outerThreshold": 0.9, "clampToUnitCircle": "yes"}),
+        ]
+        for label, raw in invalid_cases:
+            doc = project()
+            doc["analogCalibration"] = raw
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                compile_project_map(doc, "cfg")
+
+        # Per-action analogCalibration rejected on non-axis actions.
+        doc = project()
+        doc["contexts"][0]["actions"][1]["analogCalibration"] = {"innerDeadzone": 0.1, "outerThreshold": 0.9}
+        with self.assertRaisesRegex(ValueError, "invalid fields"):
+            compile_project_map(doc, "cfg")
+
+    def test_invalid_combos_rejected_fail_closed(self):
+        cases = [
+            ("not_list", {}, "array"),
+            ("too_many", [
+                {"name": f"c{i}", "kind": "chord", "steps": [2, 3]} for i in range(33)
+            ], "max 32"),
+            ("missing_identity", [{"kind": "chord", "steps": [2, 3]}], "name or comboId"),
+            ("bad_kind", [{"name": "c", "kind": "hold", "steps": [2, 3]}], "chord.*sequence"),
+            ("unknown_action_in_chord", [{"name": "c", "kind": "chord", "steps": [2, 999]}], "unknown actionId"),
+            ("unknown_action_in_sequence", [{"name": "c", "kind": "sequence", "steps": [2, 888]}], "unknown actionId"),
+            ("empty_steps", [{"name": "c", "kind": "sequence", "steps": []}], "steps"),
+            ("too_many_steps", [{"name": "c", "kind": "sequence", "steps": [2] * 9}], "1..8"),
+            ("single_action_chord_without_mod", [{"name": "c", "kind": "chord", "steps": [2]}], "2 actions or a requiredModifier"),
+            ("duplicate_chord_action", [{"name": "c", "kind": "chord", "steps": [2, 2]}], "duplicate action"),
+            ("single_step_sequence", [{"name": "c", "kind": "sequence", "steps": [2]}], "at least 2 steps"),
+            ("seq_gap_zero", [
+                {"name": "c", "kind": "sequence", "steps": [2, 3], "maxStepGapMs": 0, "maxTotalWindowMs": 500}
+            ], "maxStepGapMs"),
+            ("seq_gap_exceeds_total", [
+                {"name": "c", "kind": "sequence", "steps": [2, 3], "maxStepGapMs": 600, "maxTotalWindowMs": 400}
+            ], "cannot exceed maxTotalWindowMs"),
+            ("seq_total_bool", [
+                {"name": "c", "kind": "sequence", "steps": [2, 3], "maxStepGapMs": 100, "maxTotalWindowMs": True}
+            ], "maxTotalWindowMs"),
+            ("chord_strict_order_disallowed", [
+                {"name": "c", "kind": "chord", "steps": [2, 3], "strictOrder": True}
+            ], "unknown field"),
+            ("unknown_modifier", [
+                {"name": "c", "kind": "chord", "steps": [2], "requiredModifiers": ["Hyper"]}
+            ], "unknown modifier"),
+            ("duplicate_modifier_alias", [
+                {"name": "c", "kind": "chord", "steps": [2], "requiredModifiers": ["Ctrl", "Control"]}
+            ], "duplicate modifier"),
+            ("duplicate_combo_name", [
+                {"name": "dup", "kind": "chord", "steps": [2, 3]},
+                {"name": "dup", "kind": "sequence", "steps": [2, 3]},
+            ], "duplicate combo name"),
+            ("duplicate_combo_id", [
+                {"comboId": 5, "kind": "chord", "steps": [2, 3]},
+                {"comboId": 5, "kind": "sequence", "steps": [2, 3]},
+            ], "duplicate comboId"),
+            ("bad_priority_bool", [
+                {"name": "c", "kind": "chord", "steps": [2, 3], "priority": True}
+            ], "priority"),
+        ]
+        for label, combos, pattern in cases:
+            doc = project()
+            doc["combos"] = combos
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                compile_project_map(doc, "cfg")
+
+
+class AtlasMetadataTests(unittest.TestCase):
+    def test_valid_nineslice_and_flipbook_normalization_and_parse_compat(self):
+        texture = {
+            "textureAssetId": 1001,
+            "path": "sprites/ui_atlas.png",
+            "width": 128,
+            "height": 64,
+            "premultiplied": False,
+            "nineSlice": [8, 8, 8, 8],
+            "flipbook": {"cols": 4, "rows": 2, "fps": 12},
+            "tiles": [
+                {
+                    "index": 10,
+                    "x": 64,
+                    "y": 0,
+                    "w": 64,
+                    "h": 64,
+                    "flipbook": {"cols": 4, "rows": 4, "frameCount": 14, "fps": 24, "loop": False},
+                },
+                {
+                    "index": 2,
+                    "x": 0,
+                    "y": 0,
+                    "w": 32,
+                    "h": 16,
+                    "u0": 0.0,
+                    "v0": 0.0,
+                    "u1": 0.25,
+                    "v1": 0.25,
+                    "nineSlice": [16, 8, 16, 8],
+                },
+            ],
+        }
+        # Existing 5-tuple contract remains 100% preserved and sorted by index.
+        self.assertEqual(parse_atlas_tiles(texture), [(2, 0, 0, 32, 16), (10, 64, 0, 64, 64)])
+
+        norm = normalize_atlas_entry(texture)
+        self.assertEqual(norm["nineSlice"], [8, 8, 8, 8])
+        self.assertEqual(norm["flipbook"], {"cols": 4, "rows": 2, "frameCount": 8, "fps": 12.0, "loop": True})
+        self.assertEqual([t["index"] for t in norm["tiles"]], [2, 10])
+        self.assertEqual(norm["tiles"][0]["nineSlice"], [16, 8, 16, 8])
+        self.assertEqual(norm["tiles"][0]["u1"], 0.25)
+        self.assertNotIn("flipbook", norm["tiles"][0])
+        self.assertEqual(norm["tiles"][1]["flipbook"], {
+            "cols": 4, "rows": 4, "frameCount": 14, "fps": 24.0, "loop": False,
+        })
+        self.assertEqual(norm["tiles"][1]["u0"], 0.5)
+        self.assertEqual(norm["tiles"][1]["u1"], 1.0)
+        self.assertNotIn("nineSlice", norm["tiles"][1])
+
+        # Stage 04 _validate_atlas_manifest accepts texture + tile nineSlice/flipbook metadata.
+        _validate_atlas_manifest(
+            "atlas.json",
+            {"schemaVersion": 1, "textures": [texture]},
+            {"sprites/ui_atlas.png": (128, 64)},
+        )
+
+    def test_invalid_nineslice_margins_fail_closed_with_diagnostics(self):
+        base_tex = {"width": 64, "height": 32}
+        invalid_tile_cases = [
+            ("wrong_type", {"left": 1, "top": 1, "right": 1, "bottom": 1}, r"tiles\[0\]\.nineSlice"),
+            ("short_list", [4, 4, 4], r"tiles\[0\]\.nineSlice"),
+            ("long_list", [4, 4, 4, 4, 0], r"tiles\[0\]\.nineSlice"),
+            ("negative_margin", [-1, 0, 0, 0], r"tiles\[0\]\.nineSlice\[0\] \(left\)"),
+            ("float_margin", [0, 2.0, 0, 0], r"tiles\[0\]\.nineSlice\[1\] \(top\)"),
+            ("bool_margin", [0, 0, True, 0], r"tiles\[0\]\.nineSlice\[2\] \(right\)"),
+            ("horizontal_overflow", [17, 0, 16, 0], r"tiles\[0\]\.nineSlice horizontal margins.*33.*exceed.*32"),
+            ("vertical_overflow", [0, 10, 0, 7], r"tiles\[0\]\.nineSlice vertical margins.*17.*exceed.*16"),
+        ]
+        for label, margins, pattern in invalid_tile_cases:
+            tex = dict(base_tex, tiles=[{"index": 0, "x": 0, "y": 0, "w": 32, "h": 16, "nineSlice": margins}])
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                parse_atlas_tiles(tex)
+
+        # Texture-level nineSlice out-of-bounds also fails closed through _validate_atlas_manifest.
+        bad_manifest = {
+            "schemaVersion": 1,
+            "textures": [{
+                "textureAssetId": 1,
+                "path": "panel.png",
+                "width": 32,
+                "height": 32,
+                "nineSlice": [20, 4, 13, 4],
+            }],
+        }
+        with self.assertRaises(PipelineError) as exc:
+            _validate_atlas_manifest("atlas.json", bad_manifest, {"panel.png": (32, 32)})
+        self.assertEqual(exc.exception.code, "invalid_runtime2d_assets")
+        self.assertIn("textures[0].nineSlice", str(exc.exception))
+
+        # Direct boundary check.
+        self.assertEqual(validate_nine_slice([0, 0, 0, 0], 1, 1), [0, 0, 0, 0])
+        self.assertEqual(validate_nine_slice([1, 0, 0, 1], 1, 1), [1, 0, 0, 1])
+
+    def test_invalid_flipbook_metadata_fails_closed_with_diagnostics(self):
+        base_tex = {"width": 64, "height": 64}
+        invalid_cases = [
+            ("not_dict", [4, 4], r"tiles\[0\]\.flipbook must be an object"),
+            ("unknown_field", {"cols": 2, "rows": 2, "stride": 1}, r"tiles\[0\]\.flipbook.*unknown field"),
+            ("cols_zero", {"cols": 0, "rows": 2}, r"tiles\[0\]\.flipbook\.cols"),
+            ("cols_bool", {"cols": True, "rows": 2}, r"tiles\[0\]\.flipbook\.cols"),
+            ("rows_negative", {"cols": 2, "rows": -1}, r"tiles\[0\]\.flipbook\.rows"),
+            ("frame_count_zero", {"cols": 2, "rows": 2, "frameCount": 0}, r"tiles\[0\]\.flipbook\.frameCount"),
+            ("frame_count_overflow", {"cols": 2, "rows": 3, "frameCount": 7}, r"tiles\[0\]\.flipbook\.frameCount.*\[1, 6\]"),
+            ("frame_count_bool", {"cols": 2, "rows": 2, "frameCount": True}, r"tiles\[0\]\.flipbook\.frameCount"),
+            ("fps_negative", {"cols": 2, "rows": 2, "fps": -0.1}, r"tiles\[0\]\.flipbook\.fps"),
+            ("fps_nan", {"cols": 2, "rows": 2, "fps": float("nan")}, r"tiles\[0\]\.flipbook\.fps"),
+            ("fps_inf", {"cols": 2, "rows": 2, "fps": float("inf")}, r"tiles\[0\]\.flipbook\.fps"),
+            ("fps_bool", {"cols": 2, "rows": 2, "fps": True}, r"tiles\[0\]\.flipbook\.fps"),
+            ("loop_int", {"cols": 2, "rows": 2, "loop": 1}, r"tiles\[0\]\.flipbook\.loop"),
+            ("loop_str", {"cols": 2, "rows": 2, "loop": "true"}, r"tiles\[0\]\.flipbook\.loop"),
+        ]
+        for label, fb, pattern in invalid_cases:
+            tex = dict(base_tex, tiles=[{"index": 0, "x": 0, "y": 0, "w": 64, "h": 64, "flipbook": fb}])
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                parse_atlas_tiles(tex)
+
+        # Direct normalization & unknown tile field fail-closed check.
+        self.assertEqual(
+            validate_flipbook({"cols": 3, "rows": 2, "fps": 0, "loop": False}),
+            {"cols": 3, "rows": 2, "frameCount": 6, "fps": 0.0, "loop": False},
+        )
+        with self.assertRaisesRegex(ValueError, r"tiles\[0\].*unknown field"):
+            parse_atlas_tiles(dict(base_tex, tiles=[{"index": 0, "x": 0, "y": 0, "w": 16, "h": 16, "nine_slice": [1, 1, 1, 1]}]))
