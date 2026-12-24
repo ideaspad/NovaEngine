@@ -10,18 +10,47 @@ and writes an out-of-tree verification report.
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 from decimal import Decimal
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
-import sys
 from typing import Any
 
 
 CONTRACTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = CONTRACTS_DIR.parents[2]
+
+EXPECTED_CONTRACT_JSON_FILES = (
+    "fixtures/catalog_effect_7entry_v1.json",
+    "fixtures/catalog_empty.json",
+    "fixtures/catalog_two_textures_v1.json",
+    "fixtures/effect_four_node_v2.json",
+    "fixtures/effect_group_20_30_v2.json",
+    "fixtures/effect_node_40_trail_v2.json",
+    "fixtures/effect_single_node_v2.json",
+    "fixtures/malformed_inputs.json",
+    "fixtures/nef1_micro_vector_v1.json",
+    "fixtures/retired_animation_fields.json",
+    "fixtures/shader_layouts_and_mismatch.json",
+    "fixtures/spine_gate_v1.json",
+    "specs/capacities_and_budgets.json",
+    "specs/coordinates_and_colorspace.json",
+    "specs/tolerances_and_acceptance.json",
+    "specs/vfx_reference_trajectory.json",
+)
+
+
+def require(condition: bool, label: str) -> None:
+    if not condition:
+        raise AssertionError(f"contract check failed: {label}")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -89,12 +118,12 @@ def build_npac_v1(
         0,
         0,
     )
-    assert len(header) == 32
+    require(len(header) == 32, "npac.header_len_32")
     chunks = [header]
     for rec in records:
         guid_u64 = int(rec["guidHex"], 16)
         payload_sha = bytes.fromhex(rec["payloadSha256"])
-        assert len(payload_sha) == 32
+        require(len(payload_sha) == 32, "npac.payload_sha_len_32")
         row = struct.pack(
             "<QIHHQQIIII32s",
             guid_u64,
@@ -109,7 +138,7 @@ def build_npac_v1(
             rec.get("reserved", 0),
             payload_sha,
         )
-        assert len(row) == 80
+        require(len(row) == 80, "npac.row_len_80")
         chunks.append(row)
     for edge in edges:
         chunks.append(struct.pack("<I", edge))
@@ -221,10 +250,10 @@ def build_nef1_v1(spec: dict[str, Any]) -> bytes:
         off, cnt = sd[key]
         header += struct.pack("<II", off, cnt)
     header += struct.pack("<Q", h["reservedTailU64"])
-    assert len(header) == 144
+    require(len(header) == 144, "nef1.header_len_144")
 
     body = bytearray(header)
-    assert len(body) == sd["G"][0]
+    require(len(body) == sd["G"][0], "nef1.offset_G")
     for g in sec["G"]:
         body += struct.pack(
             "<IHBB4I",
@@ -237,7 +266,7 @@ def build_nef1_v1(spec: dict[str, Any]) -> bytes:
             g["maxParentEvents"],
             g["maxCascadeBirths"],
         )
-    assert len(body) == sd["N"][0]
+    require(len(body) == sd["N"][0], "nef1.offset_N")
     for n in sec["N"]:
         body += struct.pack(
             "<IHBBIIQ6f8I",
@@ -263,10 +292,10 @@ def build_nef1_v1(spec: dict[str, Any]) -> bytes:
             n["outputSpan"][0],
             n["outputSpan"][1],
         )
-    assert len(body) == sd["B"][0]
+    require(len(body) == sd["B"][0], "nef1.offset_B")
     for b in sec["B"]:
         body += struct.pack("<QII", b["timeNs"], b["count"], b["declIndex"])
-    assert len(body) == sd["E"][0]
+    require(len(body) == sd["E"][0], "nef1.offset_E")
     for e in sec["E"]:
         row = struct.pack(
             "<HHI fI".replace(" ", ""),
@@ -279,10 +308,10 @@ def build_nef1_v1(spec: dict[str, Any]) -> bytes:
         if "expectedRowHex" in e:
             assert_eq(row.hex(), e["expectedRowHex"], "NEF1.E[0].hex")
         body += row
-    assert len(body) == sd["K"][0]
+    require(len(body) == sd["K"][0], "nef1.offset_K")
     for u, scale in sec["K"]:
         body += struct.pack("<ff", u, scale)
-    assert len(body) == sd["O"][0]
+    require(len(body) == sd["O"][0], "nef1.offset_O")
     for o in sec["O"]:
         body += struct.pack(
             "<HBBiHHiIIHHI",
@@ -299,7 +328,7 @@ def build_nef1_v1(spec: dict[str, Any]) -> bytes:
             o["paramSource"],
             o["packagedPaths"],
         )
-    assert len(body) == sd["H"][0]
+    require(len(body) == sd["H"][0], "nef1.offset_H")
     for hist in sec["H"]:
         body += struct.pack(
             "<IIQff",
@@ -309,15 +338,15 @@ def build_nef1_v1(spec: dict[str, Any]) -> bytes:
             hist["spacing"],
             hist["width"],
         )
-    assert len(body) == sd["D"][0]
+    require(len(body) == sd["D"][0], "nef1.offset_D")
     for d in sec["D"]:
         body += struct.pack("<QIHH", int(d["guidHex"], 16), d["variant"], d["kind"], d["reserved"])
-    assert len(body) == sd["V"][0]
+    require(len(body) == sd["V"][0], "nef1.offset_V")
     for v in sec["V"]:
         digest = hashlib.sha256(v["testDigestInput"].encode("ascii")).digest()
         body += struct.pack("<HBBI32s", v["outputRow"], v["pathBit"], 0, v["layoutId"], digest)
 
-    assert len(body) == h["bodyTotalBytes"]
+    require(len(body) == h["bodyTotalBytes"], "nef1.body_total_bytes")
     return b"NBL1" + bytes(body)
 
 
@@ -390,7 +419,7 @@ def build_spn1_v1(spec: dict[str, Any]) -> bytes:
     )
     for key in ("skeleton", "atlas", "pageTable", "capacityTable"):
         body += struct.pack("<II", sec[key][0], sec[key][1])
-    assert len(body) == 64
+    require(len(body) == 64, "spn1.header_len_64")
     # Deterministic placeholder skeleton & atlas payloads for pure structural framing test
     body += bytes([0x53]) * sec["skeleton"][1]
     body += bytes([0x41]) * sec["atlas"][1]
@@ -421,7 +450,7 @@ def build_spn1_v1(spec: dict[str, Any]) -> bytes:
         cap["maxPoseIndices"],
         cap["maxMarkersPerLoop"],
     )
-    assert len(body) == h["bodyTotalBytes"]
+    require(len(body) == h["bodyTotalBytes"], "spn1.body_total_bytes")
     return b"NBL1" + bytes(body)
 
 
@@ -748,8 +777,10 @@ def verify_nef1_and_spn1_vectors(out_bins: Path) -> dict[str, str]:
     (out_bins / "nef1_micro_vector_v1.nbl1").write_bytes(nef_bytes)
     digests["generated/nef1_micro_vector_v1.nbl1"] = nef_sha
 
-    # Verify all 4 targeted corruption vectors from effect-cook.md §5
-    for vec in nef_spec["targetedCorruptionVectors"]:
+    # Verify all 4 targeted corruption vectors from effect-cook.md §5 (fail-closed: non-empty)
+    corrupt_vecs = nef_spec["targetedCorruptionVectors"]
+    require(isinstance(corrupt_vecs, list) and len(corrupt_vecs) >= 4, "nef1.corrupt_vectors_nonempty")
+    for vec in corrupt_vecs:
         mut = bytearray(nef_bytes)
         b_off = 4 + int(vec["bodyOffset"])
         if vec["id"] == "outer_digest_mismatch":
@@ -795,7 +826,7 @@ def verify_shader_layouts_and_mismatch() -> None:
     swapped_sha = sha256_bytes(
         canonical_json_bytes({"blocks": [], "metalBindings": [], "pairs": dual["swappedUnitNegative"]["pairs"]})
     )
-    assert swapped_sha != dual_sha, "swapped unit mapping must produce distinct SHA-256"
+    require(swapped_sha != dual_sha, "swapped unit mapping must produce distinct SHA-256")
 
     empty = cfg["canonicalShaderMappingVectors"]["emptyMapping"]
     empty_sha = sha256_bytes(canonical_json_bytes(empty["canonicalMapping"]))
@@ -848,9 +879,9 @@ def verify_malformed_and_retired_fixtures() -> None:
         load_strict_json_text(mf["duplicateJsonKeyRaw"], "duplicate_key")
         raise AssertionError("duplicateJsonKeyRaw should have failed duplicate-key check")
     except ValueError as exc:
-        assert "duplicate JSON key" in str(exc)
+        require("duplicate JSON key" in str(exc), "duplicate_key.error_message")
 
-    # Validate semantic rejections in effectRejections
+    # Validate semantic rejections in effectRejections (fail-closed: every entry must be verified)
     def _validate_effect(doc: dict[str, Any]) -> tuple[bool, str]:
         if int(doc["assetGuid"], 16) == 0:
             return False, "/assetGuid"
@@ -877,48 +908,98 @@ def verify_malformed_and_retired_fixtures() -> None:
                 seen.add(cur)
         return True, "ok"
 
-    for case in mf["effectRejections"]:
+    cat7_guids = {
+        rec["guidHex"].lower()
+        for rec in load_strict_json(CONTRACTS_DIR / "fixtures/catalog_effect_7entry_v1.json")["records"]
+    }
+    effect_rejections = mf["effectRejections"]
+    require(isinstance(effect_rejections, list) and len(effect_rejections) > 0, "malformed.effectRejections_nonempty")
+    seen_effect_ids: set[str] = set()
+    for case in effect_rejections:
+        cid = case["id"]
+        require(cid not in seen_effect_ids, f"malformed.effectRejections.duplicate_id.{cid}")
+        seen_effect_ids.add(cid)
         if "rawJsonSnippet" in case:
             try:
-                load_strict_json_text(case["rawJsonSnippet"], case["id"])
-                raise AssertionError(f"{case['id']} should have rejected non-finite token")
+                load_strict_json_text(case["rawJsonSnippet"], cid)
+                raise AssertionError(f"{cid} should have rejected non-finite token")
             except ValueError:
                 continue
-        if "payload" not in case:
+        if "payload" in case:
+            ok, loc = _validate_effect(case["payload"])
+            assert_eq(ok, False, f"malformed_effect.{cid}.rejected")
+            if "expectedFieldPath" in case:
+                assert_eq(loc, case["expectedFieldPath"], f"malformed_effect.{cid}.field")
             continue
-        ok, loc = _validate_effect(case["payload"])
-        assert_eq(ok, False, f"malformed_effect.{case['id']}.rejected")
-        if "expectedFieldPath" in case:
-            assert_eq(loc, case["expectedFieldPath"], f"malformed_effect.{case['id']}.field")
+        if cid == "unregistered_final_texture_guid":
+            offending = str(case["offendingGuid"]).lower()
+            require(len(offending) == 16 and offending not in cat7_guids, f"malformed_effect.{cid}.unregistered")
+            assert_eq(case["expectedFieldPath"], "/emitters/3/outputs/0/texture", f"malformed_effect.{cid}.path")
+            assert_eq(case["mustPreserveActiveCatalogAndNextFrame"], True, f"malformed_effect.{cid}.preserve")
+            continue
+        raise AssertionError(f"unhandled effectRejection fixture case: {cid}")
 
-    # Malformed NPAC catalog vectors
+    # Malformed NPAC catalog vectors (fail-closed: every vector must be verified)
     two_cfg = load_strict_json(CONTRACTS_DIR / "fixtures/catalog_two_textures_v1.json")
     base_recs = [{**r, "payloadSha256": r["expectedPayloadSha256"]} for r in two_cfg["records"]]
-    for vec in mf["malformedCatalogVectors"]:
+    malformed_cat = mf["malformedCatalogVectors"]
+    require(isinstance(malformed_cat, list) and len(malformed_cat) > 0, "malformed.catalogVectors_nonempty")
+    seen_cat_ids: set[str] = set()
+    for vec in malformed_cat:
+        vid = vec["id"]
+        require(vid not in seen_cat_ids, f"malformed.catalogVectors.duplicate_id.{vid}")
+        seen_cat_ids.add(vid)
         if "headerHex" in vec:
             ok, reason = validate_npac_v1(bytes.fromhex(vec["headerHex"]))
-            assert_eq((ok, reason), (False, vec["expectedRejection"]), f"malformed_cat.{vec['id']}")
-        elif vec["id"] == "payload_range_overlap_offset_11":
+            assert_eq((ok, reason), (False, vec["expectedRejection"]), f"malformed_cat.{vid}")
+        elif vid == "payload_range_overlap_offset_11":
             recs = [dict(r) for r in base_recs]
             recs[1]["payloadOffset"] = 11
             ok, reason = validate_npac_v1(build_npac_v1(recs, [], [0, 1]), total_payload_bytes=24)
             assert_eq((ok, reason), (False, "payload_range_conflict"), "malformed_cat.overlap_11")
-        elif vec["id"] == "duplicate_record_guid":
+        elif vid == "duplicate_record_guid":
             recs = [dict(r) for r in base_recs]
             recs[1]["guidHex"] = recs[0]["guidHex"]
             ok, reason = validate_npac_v1(build_npac_v1(recs, [], [0, 1]), total_payload_bytes=24)
             assert_eq((ok, reason), (False, "duplicate_or_unsorted_key"), "malformed_cat.dup_guid")
-        elif vec["id"] == "two_record_dependency_cycle":
+        elif vid == "two_record_dependency_cycle":
             recs = [dict(r) for r in base_recs]
             recs[0]["edgeStart"], recs[0]["edgeCount"] = 0, 1
             recs[1]["edgeStart"], recs[1]["edgeCount"] = 1, 1
             ok, reason = validate_npac_v1(build_npac_v1(recs, [1, 0], [0]), total_payload_bytes=24)
             assert_eq((ok, reason), (False, "dependency_cycle_with_both_guids"), "malformed_cat.cycle")
+        elif vid == "truncated_nbl1_body_1_byte":
+            trunc_bytes = bytes.fromhex(vec["payloadHex"])
+            assert_eq(trunc_bytes[:4], b"NBL1", f"malformed_cat.{vid}.envelope")
+            assert_eq(len(trunc_bytes), 5, f"malformed_cat.{vid}.len")
+            ok_nef, _ = validate_nef1_v1(trunc_bytes, sha256_bytes(trunc_bytes))
+            ok_spn, _ = validate_spn1_v1(trunc_bytes)
+            assert_eq(ok_nef, False, f"malformed_cat.{vid}.nef1_rejected")
+            assert_eq(ok_spn, False, f"malformed_cat.{vid}.spn1_rejected")
+        elif vid == "missing_catalog_file":
+            assert_eq(vec["expectedRejection"], "missing_catalog_at_startup", f"malformed_cat.{vid}.contract")
+        else:
+            raise AssertionError(f"unhandled malformedCatalogVector fixture: {vid}")
+
+    # Protocol rejection vectors structural verification
+    proto_vecs = mf.get("protocolRejectionVectors")
+    require(isinstance(proto_vecs, list) and len(proto_vecs) >= 4, "malformed.protocolRejectionVectors_nonempty")
+    seen_proto_ids: set[str] = set()
+    for pvec in proto_vecs:
+        pid = pvec["id"]
+        require(pid not in seen_proto_ids, f"malformed.protocolRejectionVectors.duplicate_id.{pid}")
+        seen_proto_ids.add(pid)
+        require(
+            bool(pvec.get("expectedError") or pvec.get("expectedFirstError")),
+            f"malformed.protocolRejectionVectors.{pid}.missing_expected_error",
+        )
 
     # Retired ADR-0020 animation fields
     ret = load_strict_json(CONTRACTS_DIR / "fixtures/retired_animation_fields.json")
+    retired_cases = ret["retiredProjectConfigCases"]
+    require(isinstance(retired_cases, list) and len(retired_cases) > 0, "retired.cases_nonempty")
     retired_names = ("animJson", "animClip", "animation")
-    for case in ret["retiredProjectConfigCases"]:
+    for case in retired_cases:
         cfg = case["projectConfig"]
         r2d = cfg.get("runtime2d") if isinstance(cfg.get("runtime2d"), dict) else {}
         found = None
@@ -951,9 +1032,15 @@ def verify_vfx_reference_trajectory() -> None:
     assert_eq(f"0x{h_val:08x}", rng["expectedHashHex"], "vfx_rng.hash_hex")
     assert_close(xi_val, rng["expectedXiNumerator"] / rng["expectedXiDenominator"], 1e-12, "vfx_rng.xi")
 
-    # 2. Full step-by-step simulation 0..92
+    # 2. Full step-by-step simulation 0..92 (fail-closed: unique & all checkpoints visited)
     sim = FourNodeReferenceSim(eff4)
-    cp_by_step = {cp["step"]: cp for cp in traj["checkpoints"]}
+    cp_by_step: dict[int, dict[str, Any]] = {}
+    for cp in traj["checkpoints"]:
+        step_k = int(cp["step"])
+        require(step_k not in cp_by_step, f"vfx_traj.duplicate_checkpoint_step_{step_k}")
+        cp_by_step[step_k] = cp
+    require(len(cp_by_step) > 0, "vfx_traj.checkpoints_nonempty")
+    visited_steps: set[int] = set()
     snap_at_33_single: dict[str, Any] | None = None
     snap_at_32_before_redraw: dict[str, Any] | None = None
 
@@ -967,6 +1054,7 @@ def verify_vfx_reference_trajectory() -> None:
             snap_at_33_single = sim.snapshot()
         if k not in cp_by_step:
             continue
+        visited_steps.add(k)
         cp = cp_by_step[k]
         # Node 10 checks
         n10_exp = cp["node10"]
@@ -1020,6 +1108,8 @@ def verify_vfx_reference_trajectory() -> None:
             assert_eq({str(e): sim.accepted[e] for e in (10, 20, 30, 40)}, cp["finalAcceptedByNode"], "step92.accepted")
             assert_eq({str(e): sim.dropped[e] for e in (10, 20, 30, 40)}, cp["finalDroppedByNode"], "step92.dropped")
 
+    assert_eq(visited_steps, set(cp_by_step.keys()), "vfx_traj.all_checkpoints_visited")
+
     # 3. 4-substep batch equivalence (29 -> 33) and drain cross (89 -> 93)
     sim_batch = FourNodeReferenceSim(eff4)
     sim_batch.advance_steps(30)  # step 0..29 (30 steps => step_num == 29)
@@ -1047,7 +1137,7 @@ def verify_vfx_reference_trajectory() -> None:
         t = delta * h_aw
         assert_close(t, s["ageSec"], 1e-12, f"analytic_wrap.age_{delta}")
         if not s["alive"]:
-            assert t >= life_aw
+            require(t >= life_aw, f"analytic_wrap.expired_{delta}")
             continue
         u = min(1.0, max(0.0, t / life_aw))
         # Velocity offset X: V(u) = 4*u => J(u) = 2*u^2 => L*J(u) = 4*u^2 = t^2
@@ -1310,15 +1400,37 @@ def verify_coordinates_colorspace_and_acceptance() -> None:
     assert_eq(ids, [f"V{i:02d}" for i in range(18)], "acceptance.v00_v17_complete")
 
 
+def validate_out_of_tree(out_dir: Path) -> None:
+    root_norm = os.path.normcase(str(REPO_ROOT.resolve()))
+    out_norm = os.path.normcase(str(out_dir.resolve()))
+    try:
+        common = os.path.commonpath([root_norm, out_norm])
+    except ValueError:
+        return
+    if common == root_norm:
+        raise ValueError(f"--output must be out-of-tree (outside {REPO_ROOT}), got {out_dir}")
+
+
+def verify_expected_contract_files_present() -> None:
+    missing = [rel for rel in EXPECTED_CONTRACT_JSON_FILES if not (CONTRACTS_DIR / rel).is_file()]
+    if missing:
+        raise AssertionError(f"missing frozen contract files: {', '.join(missing)}")
+
+
 def collect_contract_file_digests() -> dict[str, str]:
     digests: dict[str, str] = {}
+    bytecode_leaks: list[str] = []
     for p in sorted(CONTRACTS_DIR.rglob("*")):
-        if not p.is_file():
+        if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo"):
+            bytecode_leaks.append(p.relative_to(CONTRACTS_DIR).as_posix())
             continue
-        if "__pycache__" in p.parts:
+        if not p.is_file():
             continue
         rel = p.relative_to(CONTRACTS_DIR).as_posix()
         digests[rel] = sha256_bytes(p.read_bytes())
+    if bytecode_leaks:
+        raise AssertionError(f"in-tree Python bytecode pollution under contracts dir: {', '.join(bytecode_leaks)}")
+    require(len(digests) >= len(EXPECTED_CONTRACT_JSON_FILES), "contracts.file_count_nonempty")
     return digests
 
 
@@ -1329,48 +1441,55 @@ def main() -> int:
 
     out_dir = Path(args.output).resolve()
     try:
-        out_dir.relative_to(CONTRACTS_DIR.parents[2])
-        raise SystemExit(f"ERROR: --output must be out-of-tree, got {out_dir}")
-    except ValueError:
-        pass
+        validate_out_of_tree(out_dir)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     out_bins = out_dir / "generated_bins"
     out_bins.mkdir(parents=True, exist_ok=True)
-
-    gen_digests: dict[str, str] = {}
-    gen_digests.update(verify_catalog_fixtures(out_bins))
-    gen_digests.update(verify_nef1_and_spn1_vectors(out_bins))
-    verify_shader_layouts_and_mismatch()
-    verify_malformed_and_retired_fixtures()
-    verify_vfx_reference_trajectory()
-    verify_coordinates_colorspace_and_acceptance()
-
-    file_digests = collect_contract_file_digests()
-    bundle_digest = sha256_bytes(canonical_json_bytes(file_digests))
-
-    report = {
-        "schemaVersion": 1,
-        "status": "PASS",
-        "contractsRoot": "tests/presentation/contracts",
-        "fileCount": len(file_digests),
-        "contractBundleSha256": bundle_digest,
-        "fileSha256": file_digests,
-        "generatedBinaryVectorSha256": dict(sorted(gen_digests.items())),
-    }
     report_path = out_dir / "p00_contracts_report.json"
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if report_path.exists():
+        report_path.unlink()
 
-    print("P00 Presentation Contracts Self-Check: PASS")
-    print(f"Contract Bundle SHA-256: {bundle_digest}")
-    print("\nFrozen Contract Files (tests/presentation/contracts/):")
-    for rel, digest in file_digests.items():
-        print(f"  {digest}  tests/presentation/contracts/{rel}")
-    print("\nVerified Canonical Binary Vectors (out-of-tree generated_bins):")
-    for rel, digest in sorted(gen_digests.items()):
-        print(f"  {digest}  {rel}")
-    print(f"\nReport written to: {report_path}")
-    return 0
+    try:
+        verify_expected_contract_files_present()
+        gen_digests: dict[str, str] = {}
+        gen_digests.update(verify_catalog_fixtures(out_bins))
+        gen_digests.update(verify_nef1_and_spn1_vectors(out_bins))
+        verify_shader_layouts_and_mismatch()
+        verify_malformed_and_retired_fixtures()
+        verify_vfx_reference_trajectory()
+        verify_coordinates_colorspace_and_acceptance()
+
+        file_digests = collect_contract_file_digests()
+        bundle_digest = sha256_bytes(canonical_json_bytes(file_digests))
+
+        report = {
+            "schemaVersion": 1,
+            "status": "PASS",
+            "contractsRoot": "tests/presentation/contracts",
+            "fileCount": len(file_digests),
+            "contractBundleSha256": bundle_digest,
+            "fileSha256": file_digests,
+            "generatedBinaryVectorSha256": dict(sorted(gen_digests.items())),
+        }
+        report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+        print("P00 Presentation Contracts Self-Check: PASS")
+        print(f"Contract Bundle SHA-256: {bundle_digest}")
+        print("\nFrozen Contract Files (tests/presentation/contracts/):")
+        for rel, digest in file_digests.items():
+            print(f"  {digest}  tests/presentation/contracts/{rel}")
+        print("\nVerified Canonical Binary Vectors (out-of-tree generated_bins):")
+        for rel, digest in sorted(gen_digests.items()):
+            print(f"  {digest}  {rel}")
+        print(f"\nReport written to: {report_path}")
+        return 0
+    except Exception as exc:
+        print(f"FAIL: P00 Presentation Contracts Self-Check failed: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

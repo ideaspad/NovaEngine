@@ -8,6 +8,10 @@ and validates engine/vfx/analytic/shaders/ Slang sources & P08 fragment manifest
 
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -16,7 +20,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -30,11 +33,87 @@ WASM_LINK_FLAGS = [
     "-sALLOW_MEMORY_GROWTH=1",
 ]
 
-FORBIDDEN_STL_RE = re.compile(
-    r"#\s*include\s*<(vector|string|string_view|map|unordered_map|set|unordered_set|"
-    r"list|deque|queue|stack|memory|functional|algorithm|iterator|sstream|iostream|fstream|"
-    r"optional|variant|any|span|array|tuple|regex)>"
+FORBIDDEN_STL_INCLUDE_RE = re.compile(
+    r'^\s*#\s*include\s*[<"]\s*('
+    r"vector|string|string_view|map|unordered_map|set|unordered_set|"
+    r"list|forward_list|deque|queue|stack|flat_map|flat_set|"
+    r"memory|functional|algorithm|iterator|numeric|ranges|"
+    r"sstream|iostream|fstream|ostream|istream|streambuf|ios|iosfwd|iomanip|strstream|"
+    r"optional|variant|any|expected|span|mdspan|array|tuple|regex|bitset|valarray|"
+    r"format|print|filesystem|chrono|random|thread|jthread|future|shared_mutex|"
+    r"exception|stdexcept|typeinfo|source_location|stacktrace"
+    r')\s*[>"]'
 )
+
+FORBIDDEN_STL_TOKEN_RE = re.compile(
+    r"\busing\s+namespace\s+std\b|"
+    r"\bstd\s*::\s*("
+    r"vector|string|wstring|u8string|u16string|u32string|string_view|"
+    r"map|multimap|unordered_map|unordered_multimap|set|multiset|unordered_set|unordered_multiset|"
+    r"list|forward_list|deque|queue|priority_queue|stack|"
+    r"unique_ptr|shared_ptr|weak_ptr|make_unique|make_shared|allocator|"
+    r"function|bind|optional|variant|any|expected|span|array|tuple|pair|regex|"
+    r"cout|cerr|clog|cin|stringstream|ostringstream|istringstream|ifstream|ofstream|fstream|"
+    r"sort|stable_sort|find|find_if|transform|accumulate|for_each|copy|fill|"
+    r"exception|runtime_error|logic_error|out_of_range|invalid_argument|bad_alloc"
+    r")\b"
+)
+
+CPP_STRIP_RE = re.compile(
+    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
+    re.DOTALL,
+)
+
+
+def strip_cpp_comments_and_strings(text: str) -> str:
+    def _preserve_newlines(match: re.Match[str]) -> str:
+        return "\n" * match.group(0).count("\n")
+
+    return CPP_STRIP_RE.sub(_preserve_newlines, text)
+
+
+def validate_out_of_tree(out: Path) -> None:
+    root_norm = os.path.normcase(str(ROOT.resolve()))
+    out_norm = os.path.normcase(str(out.resolve()))
+    try:
+        common = os.path.commonpath([root_norm, out_norm])
+    except ValueError:
+        return
+    if common == root_norm:
+        raise ValueError(f"--output must be strictly out-of-tree (outside {ROOT}), got {out}")
+
+
+def check_no_in_tree_pycache() -> None:
+    leaks: list[str] = []
+    for p in sorted(HERE.rglob("*")):
+        if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo"):
+            leaks.append(str(p.relative_to(ROOT)).replace("\\", "/"))
+    if leaks:
+        raise RuntimeError(f"in-tree Python bytecode pollution detected under {HERE}: {', '.join(leaks)}")
+
+
+def load_strict_json(path: Path) -> dict:
+    if not path.is_file():
+        raise RuntimeError(f"required JSON file missing: {path}")
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise RuntimeError(f"{path}: UTF-8 BOM is forbidden")
+
+    def _reject_dup(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out_obj: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out_obj:
+                raise RuntimeError(f"{path}: duplicate JSON key '{k}'")
+            out_obj[k] = v
+        return out_obj
+
+    def _reject_non_finite(token: str) -> object:
+        raise RuntimeError(f"{path}: non-finite numeric constant '{token}'")
+
+    parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_dup, parse_constant=_reject_non_finite)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"{path}: top-level JSON value must be an object")
+    return parsed
 
 
 def _discover_dotnet_emscripten():
@@ -67,6 +146,7 @@ def prepare_env(out: Path) -> dict[str, str]:
     tc_candidates = []
     if env.get("NOVA_TOOLCHAIN_ROOT"):
         tc_candidates.append(Path(env["NOVA_TOOLCHAIN_ROOT"]))
+    tc_candidates.append(Path(r"C:\nv41sdk"))
     tc_candidates.append(Path.home() / ".nova_toolchains")
 
     for tc in tc_candidates:
@@ -86,8 +166,11 @@ def prepare_env(out: Path) -> dict[str, str]:
                 extra_paths.append(str(cand))
         if not env.get("EM_CONFIG") and (tc / "emsdk/.emscripten").is_file():
             env["EM_CONFIG"] = str(tc / "emsdk/.emscripten")
-        if not env.get("EM_CACHE") and (tc / "emsdk/cache").is_dir():
-            env["EM_CACHE"] = str(tc / "emsdk/cache")
+        if not env.get("EM_CACHE"):
+            for cache_sub in ("emsdk/install/emscripten/cache", "emsdk/cache"):
+                if (tc / cache_sub).is_dir():
+                    env["EM_CACHE"] = str(tc / cache_sub)
+                    break
 
     for slang_dir in (Path(r"C:\nv41slang\bin"), Path(r"C:\nv41slang\vk\Bin")):
         if slang_dir.is_dir():
@@ -134,33 +217,62 @@ def run_checked(cmd: list[str], env: dict[str, str], cwd: Path | None = None) ->
 
 
 def check_adr0012_zero_stl() -> list[str]:
-    checked = []
-    targets = [
-        *sorted((ROOT / "engine/vfx/analytic").glob("*.hpp")),
-        *sorted((ROOT / "engine/vfx/analytic").glob("*.cpp")),
+    analytic_dir = ROOT / "engine/vfx/analytic"
+    if not analytic_dir.is_dir():
+        raise RuntimeError(f"missing P17 analytic directory: {analytic_dir}")
+    analytic_files = sorted(p for p in analytic_dir.rglob("*") if p.is_file() and p.suffix in (".hpp", ".cpp", ".h"))
+    if not analytic_files:
+        raise RuntimeError(f"no C++ files discovered under {analytic_dir}")
+
+    required_files = [
         ROOT / "engine/runtime_2d/vfx_canvas_output.hpp",
         ROOT / "engine/runtime_2d/vfx_canvas_output.cpp",
+        ROOT / "engine/vfx/vfx_cpu_runtime.hpp",
+        ROOT / "engine/vfx/vfx_cpu_runtime.cpp",
+        ROOT / "engine/vfx/vfx_plan.hpp",
+        ROOT / "engine/vfx/vfx_plan.cpp",
+        ROOT / "engine/vfx/data/nef1_format.hpp",
+        ROOT / "engine/vfx/data/nef1_reader.cpp",
         HERE / "test_p17_analytic.cpp",
     ]
+    missing = [str(p.relative_to(ROOT)).replace("\\", "/") for p in required_files if not p.is_file()]
+    if missing:
+        raise RuntimeError(f"ADR-0012 scan missing required files: {', '.join(missing)}")
+
+    targets = [*analytic_files, *required_files]
+    checked: list[str] = []
+    violations: list[str] = []
     for path in targets:
+        rel = str(path.relative_to(ROOT)).replace("\\", "/")
         text = path.read_text(encoding="utf-8")
-        m = FORBIDDEN_STL_RE.search(text)
-        if m:
-            raise RuntimeError(f"ADR-0012 STL violation in {path}: {m.group(0)}")
-        checked.append(str(path.relative_to(ROOT)).replace("\\", "/"))
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            m_inc = FORBIDDEN_STL_INCLUDE_RE.search(line)
+            if m_inc:
+                violations.append(f"{rel}:{lineno}: forbidden STL include `{m_inc.group(0).strip()}`")
+        stripped = strip_cpp_comments_and_strings(text)
+        for lineno, line in enumerate(stripped.splitlines(), start=1):
+            for m_tok in FORBIDDEN_STL_TOKEN_RE.finditer(line):
+                violations.append(f"{rel}:{lineno}: forbidden STL token `{m_tok.group(0).strip()}`")
+        checked.append(rel)
+
+    if violations:
+        raise RuntimeError("ADR-0012 zero-STL violations detected:\n  " + "\n  ".join(violations))
     return checked
 
 
 def validate_analytic_shaders(env: dict[str, str], out: Path) -> dict:
     shader_dir = ROOT / "engine/vfx/analytic/shaders"
     manifest_path = shader_dir / "analytic_shader_passes.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("fragmentVersion") != 1 or not manifest.get("graphicsPasses"):
+    manifest = load_strict_json(manifest_path)
+    graphics_passes = manifest.get("graphicsPasses")
+    if manifest.get("fragmentVersion") != 1 or not isinstance(graphics_passes, list) or not graphics_passes:
         raise RuntimeError("invalid analytic_shader_passes.json fragmentVersion or empty graphicsPasses")
 
-    seen_materials = set()
-    for p in manifest["graphicsPasses"]:
+    seen_materials: set[str] = set()
+    for p in graphics_passes:
         mat_id = p["materialId"]
+        if mat_id in seen_materials:
+            raise RuntimeError(f"duplicate materialId in analytic_shader_passes.json: {mat_id}")
         seen_materials.add(mat_id)
         vl = p["state"]["vertexLayout"]
         if vl["buffers"] != [[0, 20, False], [1, 64, True]]:
@@ -181,25 +293,25 @@ def validate_analytic_shaders(env: dict[str, str], out: Path) -> dict:
         "VfxAnalytic.MeshAlpha",
     }
     if not expected_mats.issubset(seen_materials):
-        raise RuntimeError(f"missing analytic shader passes: {expected_mats - seen_materials}")
+        raise RuntimeError(f"missing analytic shader passes: {sorted(expected_mats - seen_materials)}")
 
-    # Validate directly via P08 fragment entrypoint (engine/runtime_2d/shaders/compile_shaders.py)
+    # Fail-closed: validate directly via P08 fragment entrypoint (engine/runtime_2d/shaders/compile_shaders.py)
     p08_script = ROOT / "engine/runtime_2d/shaders/compile_shaders.py"
-    p08_fragment_status = "p08_compile_shaders_missing"
-    if p08_script.is_file():
-        run_checked(
-            [sys.executable, "-B", str(p08_script), "--validate-manifests", "--fragment", str(manifest_path)],
-            env=env,
-            cwd=ROOT,
-        )
-        p08_fragment_status = "validated_via_p08_fragment_entry"
+    if not p08_script.is_file():
+        raise RuntimeError(f"required P08 shader manifest validator missing: {p08_script}")
+    run_checked(
+        [sys.executable, "-B", str(p08_script), "--validate-manifests", "--fragment", str(manifest_path)],
+        env=env,
+        cwd=ROOT,
+    )
+    p08_fragment_status = "validated_via_p08_fragment_entry"
 
     # Compile & validate Slang shaders -> SPIR-V 1.3 (spirv-val vulkan1.1) -> GLSL ES 3.00 (spirv-cross)
     slangc = shutil.which("slangc", path=env.get("PATH", ""))
     spirv_val = shutil.which("spirv-val", path=env.get("PATH", ""))
     spirv_cross = shutil.which("spirv-cross", path=env.get("PATH", ""))
     slang_status = "slangc_not_found_skipped"
-    es300_checked = []
+    es300_checked: list[str] = []
     if slangc:
         spv_dir = out / "spv"
         spv_dir.mkdir(parents=True, exist_ok=True)
@@ -210,11 +322,14 @@ def validate_analytic_shaders(env: dict[str, str], out: Path) -> dict:
             ("particle_analytic_mesh.slang", "vertexMain", "vertex"),
             ("particle_analytic_mesh.slang", "fragmentMain", "fragment"),
         ):
+            src_slang = shader_dir / fname
+            if not src_slang.is_file():
+                raise RuntimeError(f"missing Slang shader source: {src_slang}")
             spv_out = spv_dir / f"{Path(fname).stem}_{entry}.spv"
             run_checked(
                 [
                     slangc,
-                    str(shader_dir / fname),
+                    str(src_slang),
                     "-target",
                     "spirv",
                     "-profile",
@@ -245,12 +360,18 @@ def validate_analytic_shaders(env: dict[str, str], out: Path) -> dict:
 
     return {
         "manifest": str(manifest_path.relative_to(ROOT)).replace("\\", "/"),
-        "passCount": len(manifest["graphicsPasses"]),
+        "passCount": len(graphics_passes),
         "materials": sorted(seen_materials),
         "p08FragmentValidation": p08_fragment_status,
         "slangCompile": slang_status,
         "es300Stages": es300_checked,
     }
+
+
+def _require_source(path: Path) -> Path:
+    if not path.is_file():
+        raise RuntimeError(f"required C++ source file missing: {path}")
+    return path
 
 
 def build_and_run_cpp(env: dict[str, str], out: Path) -> dict:
@@ -270,7 +391,6 @@ def build_and_run_cpp(env: dict[str, str], out: Path) -> dict:
     inc_analytic = [*inc_vfx, "-I" + str(ROOT / "engine/vfx/analytic")]
     inc_scene = [*inc_foundation, "-I" + str(ROOT / "engine/scene")]
     inc_cam = [*inc_foundation, "-I" + str(ROOT / "engine/camera/2d")]
-    inc_rcore = [*inc_rhi, "-I" + str(ROOT / "engine/rendering")]
     inc_r2d = [
         *inc_rhi,
         "-I" + str(ROOT / "engine/scene"),
@@ -280,53 +400,72 @@ def build_and_run_cpp(env: dict[str, str], out: Path) -> dict:
     ]
     inc_all = [*inc_analytic, *inc_r2d, "-I" + str(ROOT / "engine/runtime_2d")]
 
-    sources: list[tuple[Path, list[str]]] = []
+    engine_sources: list[tuple[Path, list[str]]] = []
     # Foundation sources
-    for p in sorted((ROOT / "engine/foundation").rglob("*.cpp")):
-        if "tests" in p.parts:
-            continue
-        sources.append((p, inc_foundation))
+    foundation_srcs = [p for p in sorted((ROOT / "engine/foundation").rglob("*.cpp")) if "tests" not in p.parts]
+    if not foundation_srcs:
+        raise RuntimeError("no foundation C++ sources discovered")
+    for p in foundation_srcs:
+        engine_sources.append((p, inc_foundation))
     # RHI core + null backend sources
     rhi_root = ROOT / "engine/rendering/rhi"
-    for p in sorted(rhi_root.rglob("*.cpp")):
-        if "tests" in p.parts:
-            continue
-        if "backends" in p.parts and "null" not in p.parts:
-            continue
-        if "compute" in p.parts:
-            continue
-        sources.append((p, inc_rhi))
+    rhi_srcs = [
+        p
+        for p in sorted(rhi_root.rglob("*.cpp"))
+        if "tests" not in p.parts and not ("backends" in p.parts and "null" not in p.parts) and "compute" not in p.parts
+    ]
+    if not rhi_srcs:
+        raise RuntimeError("no RHI C++ sources discovered")
+    for p in rhi_srcs:
+        engine_sources.append((p, inc_rhi))
     # Scene + Camera2D + Renderer2D (needed by vfx_canvas_output.cpp)
     for p in sorted((ROOT / "engine/scene").rglob("*.cpp")):
         if "tests" in p.parts or "presentation" in p.parts:
             continue
-        sources.append((p, inc_scene))
+        engine_sources.append((p, inc_scene))
     for p in sorted((ROOT / "engine/camera/2d").rglob("*.cpp")):
         if "tests" in p.parts:
             continue
-        sources.append((p, inc_cam))
+        engine_sources.append((p, inc_cam))
     for name in ("canvas_composer.cpp", "graphics2d.cpp"):
-        p = ROOT / "engine/rendering/renderer_2d" / name
-        if p.is_file():
-            sources.append((p, inc_r2d))
-    # VFX core + P17 analytic + vfx_canvas_output + P17 test
-    for name in ("particle_buffer.cpp", "emitter.cpp", "vfx_system.cpp"):
-        sources.append((ROOT / "engine/vfx" / name, inc_vfx))
-    for p in sorted((ROOT / "engine/vfx/analytic").glob("*.cpp")):
-        sources.append((p, inc_analytic))
-    sources.append((ROOT / "engine/runtime_2d/vfx_canvas_output.cpp", inc_all))
-    sources.append((HERE / "test_p17_analytic.cpp", inc_all))
+        engine_sources.append((_require_source(ROOT / "engine/rendering/renderer_2d" / name), inc_r2d))
 
-    p17_sources = {
-        *(ROOT / "engine/vfx/analytic").glob("*.cpp"),
+    # VFX core (including vfx_cpu_runtime.cpp + vfx_plan.cpp + data/nef1_reader.cpp so
+    # vfx_canvas_output.cpp -> nova::vfx::VfxChannelRngWord always resolves cleanly)
+    vfx_core_rel = (
+        "particle_buffer.cpp",
+        "emitter.cpp",
+        "vfx_system.cpp",
+        "data/nef1_reader.cpp",
+        "vfx_plan.cpp",
+        "vfx_cpu_runtime.cpp",
+    )
+    for rel in vfx_core_rel:
+        engine_sources.append((_require_source(ROOT / "engine/vfx" / rel), inc_vfx))
+
+    analytic_srcs = sorted((ROOT / "engine/vfx/analytic").glob("*.cpp"))
+    if not analytic_srcs:
+        raise RuntimeError("no P17 analytic C++ sources discovered")
+    for p in analytic_srcs:
+        engine_sources.append((p, inc_analytic))
+    engine_sources.append((_require_source(ROOT / "engine/runtime_2d/vfx_canvas_output.cpp"), inc_all))
+
+    test_src = _require_source(HERE / "test_p17_analytic.cpp")
+    sources: list[tuple[Path, list[str]]] = [*engine_sources, (test_src, inc_all)]
+
+    p17_always_rebuild = {
+        *analytic_srcs,
+        ROOT / "engine/vfx/vfx_cpu_runtime.cpp",
+        ROOT / "engine/vfx/vfx_plan.cpp",
+        ROOT / "engine/vfx/data/nef1_reader.cpp",
         ROOT / "engine/runtime_2d/vfx_canvas_output.cpp",
-        HERE / "test_p17_analytic.cpp",
+        test_src,
     }
 
     def compile_one(item: tuple[int, Path, list[str]]) -> Path:
         idx, src, incs = item
         obj = obj_dir / f"{idx:03d}_{src.stem}.o"
-        if obj.is_file() and src not in p17_sources and obj.stat().st_mtime >= src.stat().st_mtime:
+        if obj.is_file() and src not in p17_always_rebuild and obj.stat().st_mtime >= src.stat().st_mtime:
             return obj
         cmd = [emxx, *FLAGS, *incs, "-c", str(src), "-o", str(obj)]
         run_checked(cmd, env=env)
@@ -337,21 +476,57 @@ def build_and_run_cpp(env: dict[str, str], out: Path) -> dict:
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         objs = list(pool.map(compile_one, indexed))
 
+    engine_objs = objs[:-1]
     exe_js = out / "test_p17_analytic.js"
     run_checked([emxx, *WASM_LINK_FLAGS, *[str(o) for o in objs], "-o", str(exe_js)], env=env)
     run_res = run_checked([node, str(exe_js)], env=env)
+    stdout_text = run_res.stdout.strip()
+    if "PASS: P17 analytic GPU particle tests passed" not in stdout_text or "activeBytes=0" not in stdout_text:
+        raise RuntimeError(f"P17 test executable exited 0 without expected PASS/zero-leak marker:\n{stdout_text}")
 
-    # Standalone header compile check (CPP_STYLE §7) for all P17 public headers
+    # Explicit non-GC link + runtime probe verifying vfx_canvas_output::EvaluateVfxFlipbook ->
+    # nova::vfx::VfxChannelRngWord (engine/vfx/vfx_cpu_runtime.cpp) resolves and matches spec vector.
+    link_probe_src = out / "p17_vfx_link_probe.cpp"
+    link_probe_src.write_text(
+        '#include "vfx_canvas_output.hpp"\n'
+        '#include "vfx_cpu_runtime.hpp"\n'
+        "int main() {\n"
+        "    if (nova::vfx::VfxChannelRngWord(1u, 7u, 0u, 1u) != 0x937b451du) return 1;\n"
+        "    nova::runtime2d::VfxFlipbookParams fb{};\n"
+        "    fb.cols = 4u;\n"
+        "    fb.rows = 2u;\n"
+        "    fb.frameCount = 8u;\n"
+        "    fb.startFrame = 0u;\n"
+        "    fb.fps = 10.0f;\n"
+        "    fb.useFps = true;\n"
+        "    fb.loop = true;\n"
+        "    fb.randomStart = true;\n"
+        "    const auto ev = nova::runtime2d::EvaluateVfxFlipbook(fb, 0.25f, 0.5f, 1u, 7u, 0u);\n"
+        "    return (ev.active && ev.cellIndex < 8u) ? 0 : 2;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    link_probe_obj = obj_dir / "p17_vfx_link_probe.o"
+    link_probe_js = out / "p17_vfx_link_probe.js"
+    run_checked([emxx, *FLAGS, *inc_all, "-c", str(link_probe_src), "-o", str(link_probe_obj)], env=env)
+    run_checked(
+        [emxx, *WASM_LINK_FLAGS, *[str(o) for o in engine_objs], str(link_probe_obj), "-o", str(link_probe_js)],
+        env=env,
+    )
+    run_checked([node, str(link_probe_js)], env=env)
+
+    # Standalone header compile check (CPP_STYLE §7) for all P17 public headers + vfx_canvas_output + vfx_cpu_runtime
     hdr_dir = out / "hdr_check"
     hdr_dir.mkdir(parents=True, exist_ok=True)
-    standalone_headers = [
-        ("analytic/analytic_types.hpp", inc_analytic),
-        ("analytic/analytic_curve_table.hpp", inc_analytic),
-        ("analytic/analytic_eval.hpp", inc_analytic),
-        ("analytic/analytic_birth_page.hpp", inc_analytic),
-        ("analytic/analytic_runtime.hpp", inc_analytic),
-        ("vfx_canvas_output.hpp", inc_all),
+    analytic_hdrs = sorted((ROOT / "engine/vfx/analytic").glob("*.hpp"))
+    if not analytic_hdrs:
+        raise RuntimeError("no P17 analytic headers found for standalone compile check")
+    standalone_headers: list[tuple[str, list[str]]] = [
+        (f"analytic/{h.name}", inc_analytic) for h in analytic_hdrs
     ]
+    standalone_headers.append(("vfx_canvas_output.hpp", inc_all))
+    standalone_headers.append(("vfx_cpu_runtime.hpp", inc_vfx))
+
     def check_header(item: tuple[int, str, list[str]]) -> str:
         idx, hdr, incs = item
         src = hdr_dir / f"hdr_{idx}.cpp"
@@ -366,9 +541,11 @@ def build_and_run_cpp(env: dict[str, str], out: Path) -> dict:
         "compiler": emxx,
         "node": node,
         "objectCount": len(objs),
+        "compiledVfxCoreSources": [f"engine/vfx/{rel}" for rel in vfx_core_rel],
+        "vfxChannelRngLinkProbe": "PASS",
         "standaloneHeadersChecked": checked_hdrs,
         "executable": str(exe_js),
-        "stdout": run_res.stdout.strip(),
+        "stdout": stdout_text,
     }
 
 
@@ -379,25 +556,39 @@ def main() -> int:
     args = parser.parse_args()
 
     out = args.output.resolve()
+    try:
+        validate_out_of_tree(out)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     out.mkdir(parents=True, exist_ok=True)
-    env = prepare_env(out)
-
-    stl_checked = check_adr0012_zero_stl()
-    shader_info = validate_analytic_shaders(env, out)
-    cpp_info = build_and_run_cpp(env, out)
-
-    summary = {
-        "package": "P17",
-        "status": "PASS",
-        "adr0012CheckedFiles": stl_checked,
-        "shaders": shader_info,
-        "cppTest": cpp_info,
-    }
     summary_path = out / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(cpp_info["stdout"])
-    print(f"Summary written to: {summary_path}")
-    return 0
+    if summary_path.exists():
+        summary_path.unlink()
+
+    try:
+        check_no_in_tree_pycache()
+        env = prepare_env(out)
+        stl_checked = check_adr0012_zero_stl()
+        shader_info = validate_analytic_shaders(env, out)
+        cpp_info = build_and_run_cpp(env, out)
+        check_no_in_tree_pycache()
+
+        summary = {
+            "package": "P17",
+            "status": "PASS",
+            "adr0012CheckedFiles": stl_checked,
+            "shaders": shader_info,
+            "cppTest": cpp_info,
+        }
+        summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(cpp_info["stdout"])
+        print(f"Summary written to: {summary_path}")
+        return 0
+    except Exception as exc:
+        print(f"FAIL: P17 verification failed: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
