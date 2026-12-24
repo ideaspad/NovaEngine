@@ -56,7 +56,16 @@ _UI_DIAG_CODES: frozenset[str] = frozenset({
     "missing_ui_rcss",
     "invalid_ui_rcss",
     "unbalanced_rcss_braces",
+    "missing_ui_themes_json",
+    "malformed_ui_themes_json",
+    "invalid_ui_themes_schema",
+    "invalid_ui_theme_id",
+    "duplicate_ui_theme_id",
+    "invalid_ui_theme_token",
 })
+_UI_THEME_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_UI_HEX_COLOR_RE = re.compile(r"^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
+_UI_THEME_TOKEN_KINDS: frozenset[str] = frozenset({"color", "spacing", "spacingPx", "fontScale", "font_scale"})
 
 # NEF1 / Schema-2 protocol constants (mirroring engine/vfx/data/nef1_format.hpp)
 _HEX16_LOWER_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -1361,13 +1370,14 @@ def classify_watch_domain(rel_path: str) -> str:
     if norm == "nova.project.json":
         return "manifest"
     head = norm.split("/", 1)[0].lower()
-    if head == "scripts" or norm.lower().endswith(".das"):
+    lower = norm.lower()
+    if head == "scripts" or lower.endswith(".das"):
         return "script"
-    if head == "ui" or norm.lower().endswith((".rml", ".rcss")):
+    if head == "ui" or lower.endswith((".rml", ".rcss")) or lower.rsplit("/", 1)[-1] == "themes.json":
         return "ui"
-    if head == "locales" or norm.lower().endswith(".csv"):
+    if head == "locales" or lower.endswith(".csv"):
         return "locales"
-    if head == "vfx" or norm.lower().endswith(".effect.json"):
+    if head == "vfx" or lower.endswith(".effect.json"):
         return "vfx"
     return "paths"
 
@@ -1527,8 +1537,339 @@ def _check_rcss_braces(rel: str, text: str) -> list[dict[str, Any]]:
     return []
 
 
-def _validate_ui_domain(root: Path, project_cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """Validate project UI .rml and .rcss files incrementally."""
+def _is_valid_ui_theme_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(_UI_THEME_ID_RE.fullmatch(value)) and ".." not in value
+
+
+def validate_ui_themes_json(rel: str, raw_bytes: bytes) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Validate ui/themes.json structure, theme IDs, and token fields (matching Runtime2D C++ parser)."""
+    diags: list[dict[str, Any]] = []
+    summary: dict[str, Any] = {
+        "file": rel,
+        "ok": False,
+        "defaultTheme": None,
+        "themeIds": [],
+        "tokenCount": 0,
+    }
+
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="ui",
+            code="malformed_ui_themes_json",
+            file=rel,
+            line=1,
+            message=f"UI themes JSON '{rel}' is not valid UTF-8: {exc}",
+        ))
+        return diags, summary
+
+    try:
+        doc = json.loads(
+            raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except json.JSONDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="ui",
+            code="malformed_ui_themes_json",
+            file=rel,
+            line=exc.lineno,
+            column=exc.colno,
+            message=f"Malformed UI themes JSON: {exc.msg}",
+        ))
+        return diags, summary
+    except ValueError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="ui",
+            code="malformed_ui_themes_json",
+            file=rel,
+            line=1,
+            message=f"Invalid UI themes JSON: {exc}",
+        ))
+        return diags, summary
+
+    if not isinstance(doc, dict):
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="ui",
+            code="invalid_ui_themes_schema",
+            file=rel,
+            line=1,
+            message="UI themes JSON root must be an object",
+        ))
+        return diags, summary
+
+    if "schemaVersion" in doc:
+        sv = doc["schemaVersion"]
+        if not _is_int_strict(sv) or sv != 1:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_themes_schema",
+                file=rel,
+                line=_find_json_key_line(raw_text, "schemaVersion") or 1,
+                message=f"schemaVersion must be integer 1, got {sv!r}",
+            ))
+
+    default_theme = doc.get("defaultTheme")
+    has_default_theme = "defaultTheme" in doc
+    if has_default_theme:
+        if not _is_valid_ui_theme_id(default_theme):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_theme_id",
+                file=rel,
+                line=_find_json_key_line(raw_text, "defaultTheme") or 1,
+                message=f"defaultTheme must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ without '..', got {default_theme!r}",
+            ))
+        else:
+            summary["defaultTheme"] = default_theme
+
+    themes = doc.get("themes")
+    if not isinstance(themes, list) or not themes:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="ui",
+            code="invalid_ui_themes_schema",
+            file=rel,
+            line=_find_json_key_line(raw_text, "themes") or 1,
+            message="'themes' must be a non-empty array of theme objects",
+        ))
+        return diags, summary
+
+    seen_theme_ids: set[str] = set()
+    valid_theme_ids: list[str] = []
+    total_tokens = 0
+
+    for idx, theme_obj in enumerate(themes):
+        tpath = f"/themes/{idx}"
+        if not isinstance(theme_obj, dict):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_themes_schema",
+                file=rel,
+                line=_find_json_key_line(raw_text, "themes") or 1,
+                message=f"{tpath} must be a JSON object",
+            ))
+            continue
+
+        raw_id = theme_obj.get("id", theme_obj.get("themeId"))
+        if not _is_valid_ui_theme_id(raw_id):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_theme_id",
+                file=rel,
+                line=_find_json_key_line(raw_text, "id") or 1,
+                message=f"{tpath}.id must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ without '..', got {raw_id!r}",
+            ))
+            theme_label = f"themes[{idx}]"
+        else:
+            theme_label = raw_id
+            if raw_id in seen_theme_ids:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="ui",
+                    code="duplicate_ui_theme_id",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, raw_id) or 1,
+                    message=f"Duplicate UI theme id '{raw_id}' at {tpath}",
+                ))
+            else:
+                seen_theme_ids.add(raw_id)
+                valid_theme_ids.append(raw_id)
+
+        for bool_field in ("verifyCriticalHitTargets", "applyStylesheet", "isInlineStylesheet"):
+            if bool_field in theme_obj and not isinstance(theme_obj[bool_field], bool):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="ui",
+                    code="invalid_ui_themes_schema",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, bool_field) or 1,
+                    message=f"Theme '{theme_label}' field '{bool_field}' must be a boolean",
+                ))
+        if "stylesheet" in theme_obj and not isinstance(theme_obj["stylesheet"], str):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_themes_schema",
+                file=rel,
+                line=_find_json_key_line(raw_text, "stylesheet") or 1,
+                message=f"Theme '{theme_label}' field 'stylesheet' must be a string",
+            ))
+
+        tokens = theme_obj.get("tokens")
+        if tokens is None:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_theme_token",
+                file=rel,
+                line=_find_json_key_line(raw_text, theme_label) or 1,
+                message=f"Theme '{theme_label}' is missing required 'tokens' array",
+            ))
+            continue
+        if not isinstance(tokens, list):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_theme_token",
+                file=rel,
+                line=_find_json_key_line(raw_text, "tokens") or 1,
+                message=f"Theme '{theme_label}' field 'tokens' must be an array",
+            ))
+            continue
+
+        seen_tok_names: set[str] = set()
+        for tidx, tok in enumerate(tokens):
+            tok_path = f"{tpath}/tokens/{tidx}"
+            if not isinstance(tok, dict):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="ui",
+                    code="invalid_ui_theme_token",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "tokens") or 1,
+                    message=f"{tok_path} in theme '{theme_label}' must be an object",
+                ))
+                continue
+
+            tname = tok.get("name")
+            if not isinstance(tname, str) or not tname.strip() or len(tname.encode("utf-8")) >= 64:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="ui",
+                    code="invalid_ui_theme_token",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "name") or 1,
+                    message=f"{tok_path}.name in theme '{theme_label}' must be a non-empty string (<64 UTF-8 bytes)",
+                ))
+                continue
+            if tname in seen_tok_names:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="ui",
+                    code="invalid_ui_theme_token",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, tname) or 1,
+                    message=f"Duplicate token name '{tname}' in theme '{theme_label}'",
+                ))
+                continue
+            seen_tok_names.add(tname)
+
+            raw_kind = tok.get("kind", tok.get("type"))
+            has_val = "value" in tok
+            val = tok.get("value")
+            has_rgb = all(ch in tok for ch in ("r", "g", "b"))
+            if raw_kind is None:
+                kind = "color" if (isinstance(val, str) or has_rgb) else "spacing"
+            elif isinstance(raw_kind, str) and raw_kind in _UI_THEME_TOKEN_KINDS:
+                kind = raw_kind
+            else:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="ui",
+                    code="invalid_ui_theme_token",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, tname) or 1,
+                    message=(
+                        f"Token '{tname}' in theme '{theme_label}' has unsupported kind {raw_kind!r} "
+                        f"(expected one of {sorted(_UI_THEME_TOKEN_KINDS)})"
+                    ),
+                ))
+                continue
+
+            if kind == "color":
+                if has_val and isinstance(val, str):
+                    if not _UI_HEX_COLOR_RE.fullmatch(val):
+                        diags.append(_make_diagnostic(
+                            severity="error",
+                            category="ui",
+                            code="invalid_ui_theme_token",
+                            file=rel,
+                            line=_find_json_key_line(raw_text, tname) or 1,
+                            message=(
+                                f"Color token '{tname}' in theme '{theme_label}' must be #RRGGBB or #RRGGBBAA, "
+                                f"got {val!r}"
+                            ),
+                        ))
+                        continue
+                elif has_rgb:
+                    chan_vals = [tok["r"], tok["g"], tok["b"], tok.get("a", 255)]
+                    if not all(_is_finite_number(c) and 0.0 <= float(c) <= 255.0 for c in chan_vals):
+                        diags.append(_make_diagnostic(
+                            severity="error",
+                            category="ui",
+                            code="invalid_ui_theme_token",
+                            file=rel,
+                            line=_find_json_key_line(raw_text, tname) or 1,
+                            message=f"Color token '{tname}' in theme '{theme_label}' RGBA channels must be in 0..255",
+                        ))
+                        continue
+                else:
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="ui",
+                        code="invalid_ui_theme_token",
+                        file=rel,
+                        line=_find_json_key_line(raw_text, tname) or 1,
+                        message=f"Color token '{tname}' in theme '{theme_label}' requires hex 'value' or r/g/b fields",
+                    ))
+                    continue
+            elif kind in ("spacing", "spacingPx"):
+                if not (has_val and _is_finite_number(val)):
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="ui",
+                        code="invalid_ui_theme_token",
+                        file=rel,
+                        line=_find_json_key_line(raw_text, tname) or 1,
+                        message=f"Spacing token '{tname}' in theme '{theme_label}' requires a finite numeric 'value'",
+                    ))
+                    continue
+            elif kind in ("fontScale", "font_scale"):
+                if not (has_val and _is_finite_number(val) and float(val) > 0.0):
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="ui",
+                        code="invalid_ui_theme_token",
+                        file=rel,
+                        line=_find_json_key_line(raw_text, tname) or 1,
+                        message=f"Font scale token '{tname}' in theme '{theme_label}' requires a positive numeric 'value'",
+                    ))
+                    continue
+            total_tokens += 1
+
+    if has_default_theme and _is_valid_ui_theme_id(default_theme) and valid_theme_ids:
+        if default_theme not in seen_theme_ids:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="ui",
+                code="invalid_ui_theme_id",
+                file=rel,
+                line=_find_json_key_line(raw_text, "defaultTheme") or 1,
+                message=(
+                    f"defaultTheme '{default_theme}' is not declared in themes[] "
+                    f"(available: {', '.join(valid_theme_ids)})"
+                ),
+            ))
+
+    summary["themeIds"] = valid_theme_ids
+    summary["tokenCount"] = total_tokens
+    summary["ok"] = not any(d["severity"] == "error" for d in diags)
+    return diags, summary
+
+
+def _validate_ui_domain(root: Path, project_cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Validate project UI .rml, .rcss, and ui/themes.json files incrementally."""
     diags: list[dict[str, Any]] = []
     req_files = [
         p for p in project_cfg.get("requiredProjectFiles", [])
@@ -1607,7 +1948,63 @@ def _validate_ui_domain(root: Path, project_cfg: dict[str, Any]) -> list[dict[st
             diags.append(_make_diagnostic(severity="error", category="ui", code="invalid_ui_rcss", file=rel, line=1, message=f"UI RCSS stylesheet '{rel}' must not be empty"))
         else:
             diags.extend(_check_rcss_braces(rel, text))
-    return diags
+
+    # Validate ui/themes.json (explicitly declared or present in ui/themes.json).
+    explicit_theme_files: list[str] = []
+    ui_cfg = project_cfg.get("ui") if isinstance(project_cfg.get("ui"), dict) else {}
+    r2d_cfg = project_cfg.get("runtime2d") if isinstance(project_cfg.get("runtime2d"), dict) else {}
+    for cand in (ui_cfg.get("themesJson"), r2d_cfg.get("uiThemesJson"), project_cfg.get("uiThemesJson")):
+        if isinstance(cand, str) and cand.strip():
+            norm = cand.strip().replace("\\", "/")
+            if norm not in explicit_theme_files:
+                explicit_theme_files.append(norm)
+
+    theme_files: list[tuple[str, bool]] = [(rel, True) for rel in explicit_theme_files]
+    default_themes_disk = root / "ui" / "themes.json"
+    if (
+        default_themes_disk.is_file()
+        and not default_themes_disk.is_symlink()
+        and "ui/themes.json" not in explicit_theme_files
+    ):
+        theme_files.append(("ui/themes.json", False))
+
+    theme_summaries: list[dict[str, Any]] = []
+    for rel, required in theme_files:
+        try:
+            disk = safe_join(root, rel, label="ui themes json")
+        except PathTraversalError as exc:
+            diags.append(_make_diagnostic(
+                severity="error", category="ui", code="invalid_ui_themes_schema",
+                file=rel, line=1, message=str(exc),
+            ))
+            theme_summaries.append({"file": rel, "ok": False, "defaultTheme": None, "themeIds": [], "tokenCount": 0})
+            continue
+        if not disk.is_file() or disk.is_symlink():
+            if required:
+                diags.append(_make_diagnostic(
+                    severity="error", category="ui", code="missing_ui_themes_json",
+                    file=rel, line=1, message=f"Missing UI themes JSON '{rel}'",
+                ))
+                theme_summaries.append({"file": rel, "ok": False, "defaultTheme": None, "themeIds": [], "tokenCount": 0})
+            continue
+        t_diags, t_sum = validate_ui_themes_json(rel, disk.read_bytes())
+        diags.extend(t_diags)
+        theme_summaries.append(t_sum)
+
+    all_theme_ids: list[str] = []
+    for ts in theme_summaries:
+        for tid in ts["themeIds"]:
+            if tid not in all_theme_ids:
+                all_theme_ids.append(tid)
+    ui_themes_summary: dict[str, Any] = {
+        "present": len(theme_summaries) > 0,
+        "ok": all(ts["ok"] for ts in theme_summaries),
+        "files": [ts["file"] for ts in theme_summaries],
+        "defaultTheme": next((ts["defaultTheme"] for ts in theme_summaries if ts["defaultTheme"]), None),
+        "themeIds": all_theme_ids,
+        "tokenCount": sum(int(ts["tokenCount"]) for ts in theme_summaries),
+    }
+    return diags, ui_themes_summary
 
 
 def _validate_script_domain(
@@ -1779,37 +2176,186 @@ def _validate_locales_domain(root: Path, project_cfg: dict[str, Any]) -> list[di
     return diags
 
 
+def _vfx_diagnostics_from_effect(eff: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert a single VFX preflight effect report into structured watch diagnostics."""
+    diags: list[dict[str, Any]] = []
+    rel = str(eff.get("path", "vfx"))
+    for err in eff.get("errors", []):
+        diag = _make_diagnostic(
+            severity="error",
+            category="vfx",
+            code=str(err.get("code", "vfx_error")),
+            file=rel,
+            line=err.get("line") or 1,
+            column=err.get("column"),
+            message=str(err.get("message", "VFX preflight error")),
+        )
+        if "emitterId" in err:
+            diag["emitterId"] = err["emitterId"]
+        if "fieldPath" in err:
+            diag["fieldPath"] = err["fieldPath"]
+        if "idChain" in err:
+            diag["idChain"] = list(err["idChain"])
+        diags.append(diag)
+    for warn in eff.get("warnings", []):
+        diag = _make_diagnostic(
+            severity="warning",
+            category="vfx",
+            code=str(warn.get("code", "vfx_warning")),
+            file=rel,
+            line=1,
+            message=str(warn.get("message", "VFX preflight warning")),
+        )
+        if "emitterId" in warn:
+            diag["emitterId"] = warn["emitterId"]
+        if "fieldPath" in warn:
+            diag["fieldPath"] = warn["fieldPath"]
+        diags.append(diag)
+    return diags
+
+
 def _validate_vfx_domain(
     root: Path,
     *,
     effect_compiler: Path | None,
     env: dict[str, str],
-) -> list[dict[str, Any]]:
-    """Validate all project VFX effects incrementally using run_vfx_preflight."""
-    diags: list[dict[str, Any]] = []
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Validate all project VFX effects using run_vfx_preflight and return diagnostics + report."""
     pf = run_vfx_preflight(root, effect_compiler=effect_compiler, env=env)
+    diags: list[dict[str, Any]] = []
     for eff in pf["effects"]:
-        rel = str(eff.get("path", "vfx"))
-        for err in eff.get("errors", []):
-            diags.append(_make_diagnostic(
-                severity="error",
-                category="vfx",
-                code=str(err.get("code", "vfx_error")),
-                file=rel,
-                line=err.get("line") or 1,
-                column=err.get("column"),
-                message=str(err.get("message", "VFX preflight error")),
-            ))
-        for warn in eff.get("warnings", []):
-            diags.append(_make_diagnostic(
-                severity="warning",
-                category="vfx",
-                code=str(warn.get("code", "vfx_warning")),
-                file=rel,
-                line=1,
-                message=str(warn.get("message", "VFX preflight warning")),
-            ))
-    return diags
+        diags.extend(_vfx_diagnostics_from_effect(eff))
+    return diags, pf
+
+
+def _is_vfx_effect_candidate(rel: str) -> bool:
+    norm = rel.replace("\\", "/").lstrip("./").lower()
+    return norm.endswith(".effect.json") or (norm.startswith("vfx/") and norm.endswith(".json"))
+
+
+def _summarize_vfx_preflight_cache(
+    effect_reports: dict[str, dict[str, Any]],
+    *,
+    analyzer: str,
+    tier: int,
+    tier_name: str,
+    targeted: list[str],
+) -> dict[str, Any]:
+    """Build a structured per-tick VFX preflight summary (emitters, budgets, cycle diagnostics)."""
+    effects_summary: list[dict[str, Any]] = []
+    total_emitters = 0
+    total_groups = 0
+    total_outputs = 0
+    total_edges = 0
+    total_slots = 0
+    total_hist = 0
+    total_pevents = 0
+    total_cascade = 0
+    total_cpu_b = 0
+    total_ana_b = 0
+    total_cmp_b = 0
+    total_errors = 0
+    total_warnings = 0
+    passed_count = 0
+    cycle_errors_all: list[dict[str, Any]] = []
+
+    for rel in sorted(effect_reports):
+        eff = effect_reports[rel]
+        ok = bool(eff.get("ok", False))
+        errs = list(eff.get("errors", []))
+        warns = list(eff.get("warnings", []))
+        total_errors += len(errs)
+        total_warnings += len(warns)
+        if ok:
+            passed_count += 1
+            total_emitters += int(eff.get("emitterCount", 0))
+            total_groups += int(eff.get("groupCount", 0))
+            total_outputs += int(eff.get("outputCount", 0))
+            total_edges += int(eff.get("deathEdgeCount", 0))
+            t = eff.get("totals", {})
+            total_slots += int(t.get("maxLiveSlots", 0))
+            total_hist += int(t.get("maxHistoryPoints", 0))
+            total_pevents += int(t.get("maxParentEventsPerStep", 0))
+            total_cascade += int(t.get("maxCascadeBirthRequestsPerStep", 0))
+            mem = eff.get("estimatedPeakMemoryBytes", {})
+            total_cpu_b += int(mem.get("cpu", 0))
+            total_ana_b += int(mem.get("analytic", 0))
+            total_cmp_b += int(mem.get("compute", 0))
+
+        eff_cycles: list[dict[str, Any]] = []
+        for err in errs:
+            code = str(err.get("code", ""))
+            if code in ("dependency_cycle", "self_reference", "cascade_depth_exceeded"):
+                cyc_item: dict[str, Any] = {
+                    "path": rel,
+                    "code": code,
+                    "emitterId": int(err.get("emitterId", 0)),
+                    "fieldPath": str(err.get("fieldPath", "/")),
+                    "message": str(err.get("message", "")),
+                }
+                if "idChain" in err and isinstance(err["idChain"], list):
+                    cyc_item["idChain"] = list(err["idChain"])
+                eff_cycles.append(cyc_item)
+                cycle_errors_all.append(cyc_item)
+
+        t_eff = eff.get("totals", {})
+        mem_eff = eff.get("estimatedPeakMemoryBytes", {})
+        effects_summary.append({
+            "path": rel,
+            "schema": int(eff.get("schema", 2)),
+            "ok": ok,
+            "analyzer": str(eff.get("analyzer", analyzer)),
+            "emitterCount": int(eff.get("emitterCount", 0)),
+            "groupCount": int(eff.get("groupCount", 0)),
+            "outputCount": int(eff.get("outputCount", 0)),
+            "deathEdgeCount": int(eff.get("deathEdgeCount", 0)),
+            "maxCascadeDepth": int(eff.get("maxCascadeDepth", 0)),
+            "maxLiveSlots": int(t_eff.get("maxLiveSlots", 0)),
+            "maxHistoryPoints": int(t_eff.get("maxHistoryPoints", 0)),
+            "estimatedPeakMemoryBytes": {
+                "cpu": int(mem_eff.get("cpu", 0)),
+                "analytic": int(mem_eff.get("analytic", 0)),
+                "compute": int(mem_eff.get("compute", 0)),
+            },
+            "errorCount": len(errs),
+            "warningCount": len(warns),
+            "cycleErrors": eff_cycles,
+            "errors": errs,
+            "warnings": warns,
+        })
+
+    effect_count = len(effects_summary)
+    failed_count = effect_count - passed_count
+    return {
+        "ok": failed_count == 0,
+        "analyzer": analyzer,
+        "tier": tier,
+        "tierName": tier_name,
+        "targeted": sorted(targeted),
+        "effectCount": effect_count,
+        "passedCount": passed_count,
+        "failedCount": failed_count,
+        "errorCount": total_errors,
+        "warningCount": total_warnings,
+        "cycleCount": len(cycle_errors_all),
+        "cycleErrors": cycle_errors_all,
+        "totals": {
+            "emitterCount": total_emitters,
+            "groupCount": total_groups,
+            "outputCount": total_outputs,
+            "deathEdgeCount": total_edges,
+            "maxLiveSlots": total_slots,
+            "maxHistoryPoints": total_hist,
+            "maxParentEventsPerStep": total_pevents,
+            "maxCascadeBirthRequestsPerStep": total_cascade,
+            "estimatedPeakMemoryBytes": {
+                "cpu": total_cpu_b,
+                "analytic": total_ana_b,
+                "compute": total_cmp_b,
+            },
+        },
+        "effects": effects_summary,
+    }
 
 
 class DevWatchSession:
@@ -1833,6 +2379,18 @@ class DevWatchSession:
         self.cycle: int = 0
         self.snapshot: dict[str, FileFingerprint] = {}
         self._domain_diags: dict[str, list[dict[str, Any]]] = {d: [] for d in WATCH_DOMAINS}
+        self._vfx_effect_reports: dict[str, dict[str, Any]] = {}
+        self._vfx_analyzer: str = "python_fallback"
+        self._vfx_tier: int = 0
+        self._vfx_tier_name: str = _NEF1_TIER_NAMES[0]
+        self._ui_themes_summary: dict[str, Any] = {
+            "present": False,
+            "ok": True,
+            "files": [],
+            "defaultTheme": None,
+            "themeIds": [],
+            "tokenCount": 0,
+        }
 
     def _load_cfg_if_valid(self) -> dict[str, Any] | None:
         cfg_path = self.project_dir / "nova.project.json"
@@ -1848,7 +2406,52 @@ class DevWatchSession:
         except (OSError, ValueError):
             return None
 
-    def _run_full_validation(self) -> None:
+    def _rebuild_vfx_diags_from_cache(self) -> None:
+        diags: list[dict[str, Any]] = []
+        for rel in sorted(self._vfx_effect_reports):
+            diags.extend(_vfx_diagnostics_from_effect(self._vfx_effect_reports[rel]))
+        self._domain_diags["vfx"] = diags
+
+    def _run_full_vfx_preflight(self) -> list[str]:
+        vfx_diags, pf = _validate_vfx_domain(
+            self.project_dir,
+            effect_compiler=self.effect_compiler,
+            env=self.env,
+        )
+        self._vfx_effect_reports = {str(eff.get("path", "")): eff for eff in pf["effects"]}
+        self._vfx_analyzer = str(pf.get("analyzer", "python_fallback"))
+        self._vfx_tier = int(pf.get("tier", 0))
+        self._vfx_tier_name = str(pf.get("tierName", _NEF1_TIER_NAMES[0]))
+        self._domain_diags["vfx"] = vfx_diags
+        return sorted(self._vfx_effect_reports.keys())
+
+    def _run_targeted_vfx_preflight(self, diff: SnapshotDiff) -> list[str]:
+        """Run targeted vfx-preflight only on added/modified VFX effect files."""
+        removed_vfx = [rel for rel in diff.removed if _is_vfx_effect_candidate(rel)]
+        changed_vfx = sorted({rel for rel in (diff.added + diff.modified) if _is_vfx_effect_candidate(rel)})
+
+        for rel in removed_vfx:
+            self._vfx_effect_reports.pop(rel, None)
+
+        targeted: list[str] = []
+        for rel in changed_vfx:
+            pf = run_vfx_preflight(
+                self.project_dir,
+                effect_path=Path(rel),
+                tier=self._vfx_tier,
+                effect_compiler=self.effect_compiler,
+                env=self.env,
+            )
+            self._vfx_analyzer = str(pf.get("analyzer", self._vfx_analyzer))
+            for eff in pf["effects"]:
+                self._vfx_effect_reports[str(eff.get("path", rel))] = eff
+                targeted.append(str(eff.get("path", rel)))
+
+        # If a non-effect file under vfx/ changed without matching candidate, preserve existing cache cleanly.
+        self._rebuild_vfx_diags_from_cache()
+        return sorted(set(targeted))
+
+    def _run_full_validation(self) -> list[str]:
         res = run_project_check(
             self.project_dir,
             runner=self.runner,
@@ -1866,19 +2469,29 @@ class DevWatchSession:
             elif cat in buckets and cat != "vfx":
                 buckets[cat].append(diag)
 
-        # Run dedicated UI brace/extra-file check & VFX preflight (catches Schema-2 cycles/budgets).
+        # Run dedicated UI (RML/RCSS/themes.json) check & VFX preflight (catches Schema-2 cycles/budgets).
         cfg = self._load_cfg_if_valid()
+        targeted_vfx: list[str] = []
         if cfg is not None:
-            buckets["ui"] = _validate_ui_domain(self.project_dir, cfg)
-            buckets["vfx"] = _validate_vfx_domain(
-                self.project_dir,
-                effect_compiler=self.effect_compiler,
-                env=self.env,
-            )
+            ui_diags, ui_themes = _validate_ui_domain(self.project_dir, cfg)
+            buckets["ui"] = ui_diags
+            self._ui_themes_summary = ui_themes
+            self._domain_diags = buckets
+            targeted_vfx = self._run_full_vfx_preflight()
         else:
             # Preserve any VFX diagnostics from run_project_check when manifest itself is invalid.
+            self._ui_themes_summary = {
+                "present": False,
+                "ok": True,
+                "files": [],
+                "defaultTheme": None,
+                "themeIds": [],
+                "tokenCount": 0,
+            }
+            self._vfx_effect_reports = {}
             buckets["vfx"] = [d for d in res["diagnostics"] if d.get("category") == "vfx"]
-        self._domain_diags = buckets
+            self._domain_diags = buckets
+        return targeted_vfx
 
     def _build_event(
         self,
@@ -1889,6 +2502,7 @@ class DevWatchSession:
         skipped_domains: list[str],
         incremental: bool,
         elapsed_ms: float,
+        targeted_vfx: list[str],
     ) -> dict[str, Any]:
         all_diags: list[dict[str, Any]] = []
         checks: dict[str, dict[str, Any]] = {}
@@ -1901,6 +2515,14 @@ class DevWatchSession:
         total_err = sum(c["errors"] for c in checks.values())
         total_warn = sum(c["warnings"] for c in checks.values())
         ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        changed_domains = [d for d in WATCH_DOMAINS if d in diff.domains]
+        vfx_summary = _summarize_vfx_preflight_cache(
+            self._vfx_effect_reports,
+            analyzer=self._vfx_analyzer,
+            tier=self._vfx_tier,
+            tier_name=self._vfx_tier_name,
+            targeted=targeted_vfx,
+        )
         return {
             "schemaVersion": 1,
             "event": event_kind,
@@ -1912,9 +2534,12 @@ class DevWatchSession:
             "elapsedMs": round(elapsed_ms, 2),
             "trackedFiles": len(self.snapshot),
             "changes": diff.to_dict(),
+            "changedDomains": changed_domains,
             "validatedDomains": validated_domains,
             "skippedDomains": skipped_domains,
             "checks": checks,
+            "uiThemes": dict(self._ui_themes_summary),
+            "vfxPreflight": vfx_summary,
             "errorCount": total_err,
             "warningCount": total_warn,
             "diagnostics": all_diags,
@@ -1928,7 +2553,7 @@ class DevWatchSession:
         if self.cycle == 0:
             self.cycle = 1
             self.snapshot = next_snapshot
-            self._run_full_validation()
+            targeted_vfx = self._run_full_validation()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             initial_diff = SnapshotDiff(added=(), modified=(), removed=(), domains=WATCH_DOMAINS)
             return self._build_event(
@@ -1938,6 +2563,7 @@ class DevWatchSession:
                 skipped_domains=[],
                 incremental=False,
                 elapsed_ms=elapsed_ms,
+                targeted_vfx=targeted_vfx,
             )
 
         diff = diff_snapshots(self.snapshot, next_snapshot)
@@ -1951,7 +2577,7 @@ class DevWatchSession:
         # If manifest changed, or manifest is currently invalid, do a full check.
         cfg = self._load_cfg_if_valid()
         if "manifest" in changed_set or cfg is None:
-            self._run_full_validation()
+            targeted_vfx = self._run_full_validation()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return self._build_event(
                 event_kind="change_check",
@@ -1960,6 +2586,7 @@ class DevWatchSession:
                 skipped_domains=[],
                 incremental=False,
                 elapsed_ms=elapsed_ms,
+                targeted_vfx=targeted_vfx,
             )
 
         # Incremental domain re-validation for only impacted domains.
@@ -1967,6 +2594,7 @@ class DevWatchSession:
         if "paths" in to_validate:
             to_validate.add("vfx")  # Atlas/PNG edits can affect Schema-1 VFX texture bindings.
 
+        targeted_vfx = []
         if "paths" in to_validate:
             full_chk = run_project_check(
                 self.project_dir,
@@ -1978,15 +2606,16 @@ class DevWatchSession:
         if "script" in to_validate:
             self._domain_diags["script"] = _validate_script_domain(self.project_dir, cfg, runner=self.runner)
         if "ui" in to_validate:
-            self._domain_diags["ui"] = _validate_ui_domain(self.project_dir, cfg)
+            ui_diags, ui_themes = _validate_ui_domain(self.project_dir, cfg)
+            self._domain_diags["ui"] = ui_diags
+            self._ui_themes_summary = ui_themes
         if "locales" in to_validate:
             self._domain_diags["locales"] = _validate_locales_domain(self.project_dir, cfg)
         if "vfx" in to_validate:
-            self._domain_diags["vfx"] = _validate_vfx_domain(
-                self.project_dir,
-                effect_compiler=self.effect_compiler,
-                env=self.env,
-            )
+            if "paths" in to_validate:
+                targeted_vfx = self._run_full_vfx_preflight()
+            else:
+                targeted_vfx = self._run_targeted_vfx_preflight(diff)
 
         validated_list = [d for d in WATCH_DOMAINS if d in to_validate]
         skipped_list = [d for d in WATCH_DOMAINS if d not in to_validate]
@@ -1998,6 +2627,7 @@ class DevWatchSession:
             skipped_domains=skipped_list,
             incremental=True,
             elapsed_ms=elapsed_ms,
+            targeted_vfx=targeted_vfx,
         )
 
 
@@ -2019,6 +2649,7 @@ def format_watch_event(event: dict[str, Any]) -> str:
         if ch["removed"]:
             parts.append(f"-{len(ch['removed'])} removed ({', '.join(ch['removed'])})")
         lines.append(f"  Changes: {'; '.join(parts)}")
+        lines.append(f"  Changed domains: {', '.join(event.get('changedDomains', ch['domains'])) or 'none'}")
         lines.append(f"  Validated: {', '.join(event['validatedDomains'])} (skipped: {', '.join(event['skippedDomains']) or 'none'})")
     else:
         lines.append(f"  Project: {event['project']} ({event['trackedFiles']} tracked files)")
@@ -2029,6 +2660,32 @@ def format_watch_event(event: dict[str, Any]) -> str:
         badge = "OK" if info["ok"] else f"ERR:{info['errors']}"
         status_bits.append(f"{dom}={badge}")
     lines.append("  Domains: " + " | ".join(status_bits))
+
+    ui_themes = event.get("uiThemes")
+    if isinstance(ui_themes, dict) and ui_themes.get("present"):
+        t_badge = "PASS" if ui_themes.get("ok") else "FAIL"
+        t_ids = ", ".join(ui_themes.get("themeIds", [])) or "none"
+        lines.append(
+            f"  UI themes: {t_badge} (default={ui_themes.get('defaultTheme') or 'none'}, "
+            f"themes=[{t_ids}], tokens={ui_themes.get('tokenCount', 0)})"
+        )
+
+    vfx_pf = event.get("vfxPreflight")
+    if isinstance(vfx_pf, dict) and (vfx_pf.get("effectCount", 0) > 0 or vfx_pf.get("targeted")):
+        v_badge = "PASS" if vfx_pf.get("ok") else "FAIL"
+        tot = vfx_pf.get("totals", {})
+        mem = tot.get("estimatedPeakMemoryBytes", {})
+        targeted_str = ", ".join(vfx_pf.get("targeted", []))
+        detail = (
+            f"{vfx_pf.get('passedCount', 0)}/{vfx_pf.get('effectCount', 0)} effects, "
+            f"emitters={tot.get('emitterCount', 0)}, slots={tot.get('maxLiveSlots', 0)}, "
+            f"cpuBytes={mem.get('cpu', 0)}"
+        )
+        if vfx_pf.get("cycleCount", 0) > 0:
+            detail += f", cycles={vfx_pf['cycleCount']}"
+        if targeted_str:
+            detail += f"; targeted={targeted_str}"
+        lines.append(f"  VFX preflight: {v_badge} ({detail})")
 
     for diag in event["diagnostics"]:
         loc = diag["file"]

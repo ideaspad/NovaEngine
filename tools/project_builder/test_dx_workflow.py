@@ -20,8 +20,10 @@ from nova_builder.dev_watch import (
     analyze_schema2_effect_python,
     capture_project_snapshot,
     diff_snapshots,
+    format_watch_event,
     run_dev_watch,
     run_vfx_preflight,
+    validate_ui_themes_json,
 )
 from nova_builder.doctor import format_doctor_report, run_doctor
 from nova_builder.manifest import validate_manifest
@@ -795,7 +797,261 @@ class DevWatchIncrementalTests(unittest.TestCase):
             self.assertEqual(events[0]["event"], "initial_check")
             self.assertEqual(events[1]["event"], "change_check")
             self.assertEqual(events[1]["changes"]["modified"], ["scripts/main.das"])
+            self.assertEqual(events[1]["changedDomains"], ["script"])
+            self.assertIsInstance(events[1]["elapsedMs"], (int, float))
+            self.assertGreaterEqual(events[1]["elapsedMs"], 0.0)
+            self.assertIn("vfxPreflight", events[1])
             self.assertTrue(events[1]["incremental"])
+
+    def test_dev_watch_incremental_ui_themes_json_valid_and_invalid_mutations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-watch-themes-") as tmp:
+            proj = self._scaffold(Path(tmp))
+            themes_path = proj / "ui/themes.json"
+            self.assertTrue(themes_path.is_file())
+            orig_themes_text = themes_path.read_text(encoding="utf-8")
+
+            session = DevWatchSession(proj)
+            ev1 = session.step()
+            assert ev1 is not None
+            self.assertTrue(ev1["ok"])
+            self.assertEqual(ev1["changedDomains"], ["manifest", "paths", "script", "ui", "locales", "vfx"])
+            self.assertIsInstance(ev1["elapsedMs"], (int, float))
+            self.assertTrue(ev1["uiThemes"]["present"])
+            self.assertTrue(ev1["uiThemes"]["ok"])
+            self.assertEqual(ev1["uiThemes"]["defaultTheme"], "nova-dark")
+            self.assertIn("nova-dark", ev1["uiThemes"]["themeIds"])
+            self.assertGreater(ev1["uiThemes"]["tokenCount"], 0)
+            human1 = format_watch_event(ev1)
+            self.assertIn("UI themes: PASS", human1)
+            self.assertIn("VFX preflight: PASS", human1)
+
+            # 1. Valid mutation: add a new theme with valid color/spacing/fontScale tokens.
+            themes_doc = json.loads(orig_themes_text)
+            themes_doc["themes"].append({
+                "id": "sunset-v2",
+                "verifyCriticalHitTargets": True,
+                "tokens": [
+                    {"name": "color.panel.bg", "kind": "color", "value": "#2A1B2EFF"},
+                    {"name": "spacing.panel", "kind": "spacing", "value": 16},
+                    {"name": "font.scale.body", "kind": "fontScale", "value": 1.1},
+                ],
+            })
+            themes_doc["defaultTheme"] = "sunset-v2"
+            themes_path.write_text(json.dumps(themes_doc, indent=2) + "\n", encoding="utf-8")
+
+            ev2 = session.step()
+            assert ev2 is not None
+            self.assertTrue(ev2["ok"], ev2["diagnostics"])
+            self.assertTrue(ev2["incremental"])
+            self.assertEqual(ev2["changes"]["modified"], ["ui/themes.json"])
+            self.assertEqual(ev2["changedDomains"], ["ui"])
+            self.assertEqual(ev2["validatedDomains"], ["ui"])
+            self.assertEqual(ev2["uiThemes"]["defaultTheme"], "sunset-v2")
+            self.assertIn("sunset-v2", ev2["uiThemes"]["themeIds"])
+            self.assertEqual(ev2["vfxPreflight"]["targeted"], [])
+            human2 = format_watch_event(ev2)
+            self.assertIn("Changed domains: ui", human2)
+            self.assertIn("sunset-v2", human2)
+
+            # 2. Invalid theme ID, unknown defaultTheme, duplicate theme ID, bad color hex & bad fontScale.
+            bad_doc = {
+                "schemaVersion": 1,
+                "defaultTheme": "missing-theme",
+                "themes": [
+                    {
+                        "id": "../bad-id",
+                        "tokens": [
+                            {"name": "color.accent", "kind": "color", "value": "not-a-hex"},
+                            {"name": "font.scale.body", "kind": "fontScale", "value": -0.5},
+                            {"name": "spacing.gap", "kind": "unknownKind", "value": 4},
+                        ],
+                    },
+                    {
+                        "id": "dup_theme",
+                        "tokens": [{"name": "color.accent", "kind": "color", "value": "#112233FF"}],
+                    },
+                    {
+                        "id": "dup_theme",
+                        "tokens": [{"name": "color.accent", "kind": "color", "value": "#112233FF"}],
+                    },
+                ],
+            }
+            themes_path.write_text(json.dumps(bad_doc, indent=2) + "\n", encoding="utf-8")
+            ev3 = session.step()
+            assert ev3 is not None
+            self.assertFalse(ev3["ok"])
+            self.assertTrue(ev3["incremental"])
+            self.assertEqual(ev3["changedDomains"], ["ui"])
+            self.assertEqual(ev3["validatedDomains"], ["ui"])
+            self.assertFalse(ev3["uiThemes"]["ok"])
+            codes = {d["code"] for d in ev3["diagnostics"] if d["file"] == "ui/themes.json"}
+            self.assertIn("invalid_ui_theme_id", codes)
+            self.assertIn("duplicate_ui_theme_id", codes)
+            self.assertIn("invalid_ui_theme_token", codes)
+            self.assertIn("UI themes: FAIL", format_watch_event(ev3))
+
+            # 3. Malformed JSON syntax in ui/themes.json reports exact line & column.
+            themes_path.write_text('{\n  "schemaVersion": 1,\n  broken_json\n}\n', encoding="utf-8")
+            ev4 = session.step()
+            assert ev4 is not None
+            self.assertFalse(ev4["ok"])
+            self.assertEqual(ev4["changedDomains"], ["ui"])
+            mal = [d for d in ev4["diagnostics"] if d["code"] == "malformed_ui_themes_json"]
+            self.assertEqual(len(mal), 1)
+            self.assertEqual(mal[0]["file"], "ui/themes.json")
+            self.assertEqual(mal[0]["line"], 3)
+            self.assertIsNotNone(mal[0]["column"])
+
+            # 4. Restore valid ui/themes.json -> incremental pass.
+            themes_path.write_text(orig_themes_text, encoding="utf-8")
+            ev5 = session.step()
+            assert ev5 is not None
+            self.assertTrue(ev5["ok"])
+            self.assertTrue(ev5["uiThemes"]["ok"])
+            self.assertEqual(ev5["changedDomains"], ["ui"])
+
+            # Direct helper sanity check for RGBA numeric color tokens.
+            rgba_diags, rgba_sum = validate_ui_themes_json(
+                "ui/themes.json",
+                json.dumps({
+                    "schemaVersion": 1,
+                    "defaultTheme": "rgba_ok",
+                    "themes": [{
+                        "id": "rgba_ok",
+                        "tokens": [{"name": "color.bg", "kind": "color", "r": 12, "g": 34, "b": 56, "a": 255}],
+                    }],
+                }).encode("utf-8"),
+            )
+            self.assertEqual(rgba_diags, [])
+            self.assertTrue(rgba_sum["ok"])
+
+    def test_dev_watch_targeted_vfx_preflight_valid_and_cycle_mutations(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-watch-vfx-pf-") as tmp:
+            proj = self._scaffold(Path(tmp))
+            spark_path = proj / "vfx/spark_burst.effect.json"
+            orig_spark = spark_path.read_text(encoding="utf-8")
+
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                session = DevWatchSession(proj)
+                ev1 = session.step()
+                assert ev1 is not None
+                self.assertTrue(ev1["ok"])
+                self.assertEqual(ev1["vfxPreflight"]["effectCount"], 1)
+                self.assertEqual(ev1["vfxPreflight"]["passedCount"], 1)
+                self.assertEqual(ev1["vfxPreflight"]["cycleCount"], 0)
+                self.assertEqual(ev1["vfxPreflight"]["targeted"], ["vfx/spark_burst.effect.json"])
+                self.assertGreater(ev1["vfxPreflight"]["totals"]["emitterCount"], 0)
+                self.assertGreater(ev1["vfxPreflight"]["totals"]["maxLiveSlots"], 0)
+
+                # 1. Add a second valid Schema-2 effect -> ONLY the new effect is targeted!
+                trail_path = proj / "vfx/comet_trail.effect.json"
+                trail_doc = {
+                    "schema": 2,
+                    "assetGuid": "ab00000000000088",
+                    "clock": "visual",
+                    "stepHz": 60,
+                    "mode": "auto",
+                    "recovery": "continuous",
+                    "emitters": [{
+                        "emitterId": 5,
+                        "space": "world",
+                        "maxParticles": 40,
+                        "bursts": [{"time": 0.0, "count": 20}],
+                        "lifetime": 0.6,
+                        "outputs": [{
+                            "kind": "quad",
+                            "order": 0,
+                            "material": "ab00000000000105",
+                            "texture": "ab00000000000205",
+                        }],
+                    }],
+                }
+                trail_path.write_text(json.dumps(trail_doc, indent=2) + "\n", encoding="utf-8")
+                ev2 = session.step()
+                assert ev2 is not None
+                self.assertTrue(ev2["ok"], ev2["diagnostics"])
+                self.assertTrue(ev2["incremental"])
+                self.assertEqual(ev2["changedDomains"], ["vfx"])
+                self.assertEqual(ev2["validatedDomains"], ["vfx"])
+                self.assertEqual(ev2["vfxPreflight"]["targeted"], ["vfx/comet_trail.effect.json"])
+                self.assertEqual(ev2["vfxPreflight"]["effectCount"], 2)
+                self.assertEqual(ev2["vfxPreflight"]["passedCount"], 2)
+                self.assertGreater(ev2["vfxPreflight"]["totals"]["maxLiveSlots"], ev1["vfxPreflight"]["totals"]["maxLiveSlots"])
+                human2 = format_watch_event(ev2)
+                self.assertIn("VFX preflight: PASS", human2)
+                self.assertIn("targeted=vfx/comet_trail.effect.json", human2)
+
+                # 2. Mutate vfx/spark_burst.effect.json to introduce a 2-node onDeath cycle.
+                # Verify targeted preflight runs ONLY on vfx/spark_burst.effect.json and reports structured cycle diagnostics.
+                cyclic_doc = {
+                    "schema": 2,
+                    "assetGuid": "ab00000000000011",
+                    "clock": "visual",
+                    "stepHz": 60,
+                    "mode": "auto",
+                    "recovery": "continuous",
+                    "emitters": [
+                        {
+                            "emitterId": 100,
+                            "space": "world",
+                            "maxParticles": 16,
+                            "onDeath": {"source": 200, "count": 1},
+                            "lifetime": 0.5,
+                            "outputs": [{
+                                "kind": "quad",
+                                "order": 0,
+                                "material": "ab00000000000101",
+                                "texture": "ab00000000000201",
+                            }],
+                        },
+                        {
+                            "emitterId": 200,
+                            "space": "world",
+                            "maxParticles": 16,
+                            "onDeath": {"source": 100, "count": 1},
+                            "lifetime": 0.5,
+                            "outputs": [{
+                                "kind": "quad",
+                                "order": 0,
+                                "material": "ab00000000000101",
+                                "texture": "ab00000000000201",
+                            }],
+                        },
+                    ],
+                }
+                spark_path.write_text(json.dumps(cyclic_doc, indent=2) + "\n", encoding="utf-8")
+                ev3 = session.step()
+                assert ev3 is not None
+                self.assertFalse(ev3["ok"])
+                self.assertTrue(ev3["incremental"])
+                self.assertEqual(ev3["changedDomains"], ["vfx"])
+                self.assertEqual(ev3["vfxPreflight"]["targeted"], ["vfx/spark_burst.effect.json"])
+                self.assertFalse(ev3["vfxPreflight"]["ok"])
+                self.assertEqual(ev3["vfxPreflight"]["passedCount"], 1)
+                self.assertEqual(ev3["vfxPreflight"]["failedCount"], 1)
+                self.assertEqual(ev3["vfxPreflight"]["cycleCount"], 1)
+                cyc = ev3["vfxPreflight"]["cycleErrors"][0]
+                self.assertEqual(cyc["path"], "vfx/spark_burst.effect.json")
+                self.assertEqual(cyc["code"], "dependency_cycle")
+                self.assertEqual(set(cyc["idChain"]), {100, 200})
+                # Confirm flat diagnostic also carries idChain + emitterId + fieldPath.
+                diag_cyc = [d for d in ev3["diagnostics"] if d["code"] == "dependency_cycle"][0]
+                self.assertEqual(set(diag_cyc["idChain"]), {100, 200})
+                self.assertIn("fieldPath", diag_cyc)
+                human3 = format_watch_event(ev3)
+                self.assertIn("VFX preflight: FAIL", human3)
+                self.assertIn("cycles=1", human3)
+                self.assertIn("targeted=vfx/spark_burst.effect.json", human3)
+
+                # 3. Restore vfx/spark_burst.effect.json -> passes cleanly and cycleCount resets to 0.
+                spark_path.write_text(orig_spark, encoding="utf-8")
+                ev4 = session.step()
+                assert ev4 is not None
+                self.assertTrue(ev4["ok"])
+                self.assertEqual(ev4["vfxPreflight"]["targeted"], ["vfx/spark_burst.effect.json"])
+                self.assertEqual(ev4["vfxPreflight"]["cycleCount"], 0)
+                self.assertEqual(ev4["vfxPreflight"]["passedCount"], 2)
+                self.assertEqual(ev4["vfxPreflight"]["failedCount"], 0)
 
 
 class VfxPreflightCliTests(unittest.TestCase):
