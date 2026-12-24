@@ -156,6 +156,122 @@ void TestIdentityAndHandles() noexcept {
     const FactKey fk1{1u, wA, 10u, 1u, 0u, 0u, 1u, 0u, 0u};
     const FactKey fk2{1u, wA, 10u, 1u, 0u, 1u, 1u, 0u, 0u};
     CHECK(fk1.IsValid() && fk1.Before(fk2) && !fk2.Before(fk1));
+    CHECK(!fk1.Before(fk1));
+    CHECK(!FactKey{}.IsValid());
+    // Verify tie-break precedence across all 9 FactKey fields:
+    // (session, world, tick, phase, producerOrder, sourceKey, ordinal, channel, subIndex)
+    const FactKey fkBase{2u, wA, 10u, 100u, 5u, 1u, 3u, 4u, 7u};
+    FactKey fkHigher = fkBase; fkHigher.session = 3u; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.world = wB; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.tick = 11u; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.phase = 4u; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.producerOrder = 6u; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.sourceKey = 101u; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.ordinal = 2u; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.channel = 5u; CHECK(fkBase.Before(fkHigher));
+    fkHigher = fkBase; fkHigher.subIndex = 8u; CHECK(fkBase.Before(fkHigher));
+
+    // Round 7 invariants: primitives (atomic ParseSha256Hex, -0.0 canonicalization, UTF-8 bounds)
+    {
+        Sha256Digest sentinel{};
+        for (size_t i = 0u; i < kSha256Bytes; ++i) {
+            sentinel.bytes[i] = static_cast<uint8_t>(0xA0u + i);
+        }
+        Sha256Digest target = sentinel;
+        // Bad char at final byte must NOT partially overwrite target (R7 atomic ParseSha256Hex).
+        const char badTailHex[65] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeG";
+        CHECK(!ParseSha256Hex(badTailHex, 64u, target));
+        CHECK(target == sentinel);
+        CHECK(!ParseSha256Hex(nullptr, 64u, target) && target == sentinel);
+        CHECK(!ParseSha256Hex("0123", 4u, target) && target == sentinel);
+
+        // -0.0f / -0.0 canonicalization and IEEE-754 finite checks
+        const float negZeroF = BitsToF32(0x80000000u);
+        const double negZeroD = BitsToF64(UINT64_C(0x8000000000000000));
+        CHECK(F32ToBits(CanonicalizeF32(negZeroF)) == 0u);
+        CHECK(F64ToBits(CanonicalizeF64(negZeroD)) == 0u);
+        uint8_t f32Wire[4]{};
+        uint8_t f64Wire[8]{};
+        WriteLeF32(f32Wire, negZeroF);
+        WriteLeF64(f64Wire, negZeroD);
+        CHECK(ReadLe32(f32Wire) == 0u && ReadLe64(f64Wire) == 0u);
+        CHECK(!IsFiniteF32(BitsToF32(0x7FC00000u)) && !IsFiniteF32(BitsToF32(0x7F800000u)) &&
+              !IsFiniteF32(BitsToF32(0xFF800000u)));
+        CHECK(!IsFiniteF64(BitsToF64(UINT64_C(0x7FF8000000000000))) &&
+              !IsFiniteF64(BitsToF64(UINT64_C(0x7FF0000000000000))));
+
+        // UTF-8 validator: valid ASCII + 2/3/4-byte vs overlongs, surrogates, >U+10FFFF, truncated
+        const uint8_t utf8Valid[] = {'A', 0xC3u, 0xA9u, 0xE4u, 0xB8u, 0xADu, 0xF0u, 0x9Fu, 0x98u, 0x80u};
+        CHECK(IsValidUtf8(utf8Valid, sizeof(utf8Valid)));
+        CHECK(IsValidUtf8(nullptr, 0u));
+        CHECK(!IsValidUtf8(nullptr, 1u));
+        const uint8_t utf8Overlong2[2] = {0xC0u, 0xAFu};
+        const uint8_t utf8Overlong3[3] = {0xE0u, 0x80u, 0xAFu};
+        const uint8_t utf8Surrogate[3] = {0xEDu, 0xA0u, 0x80u};
+        const uint8_t utf8AboveMax[4] = {0xF4u, 0x90u, 0x80u, 0x80u};
+        const uint8_t utf8Truncated[2] = {0xE4u, 0xB8u};
+        CHECK(!IsValidUtf8(utf8Overlong2, sizeof(utf8Overlong2)));
+        CHECK(!IsValidUtf8(utf8Overlong3, sizeof(utf8Overlong3)));
+        CHECK(!IsValidUtf8(utf8Surrogate, sizeof(utf8Surrogate)));
+        CHECK(!IsValidUtf8(utf8AboveMax, sizeof(utf8AboveMax)));
+        CHECK(!IsValidUtf8(utf8Truncated, sizeof(utf8Truncated)));
+    }
+
+    // Round 7 invariants: identity (ComputeLocalSubstepPlan overflow purity, ComputeStepDivMod bounds,
+    // AssetKey reserved, PresentationHandle/DeviceAdvanceKey invalidation, DerivePrefabEntityUuid non-zero)
+    {
+        // Step-counter overflow must set overflow=true and leave executedSteps/newRemainderNs/steps cleanly 0!
+        const SubstepPlanResult ovLast = ComputeLocalSubstepPlan(0u, 2u * uNs, uNs, 4u, UINT64_MAX, 8u);
+        CHECK(ovLast.overflow && ovLast.executedSteps == 0u && ovLast.newRemainderNs == 0u &&
+              ovLast.firstStep == 0u && ovLast.lastStep == 0u);
+        const SubstepPlanResult ovSpan = ComputeLocalSubstepPlan(0u, 3u * uNs, uNs, 4u, UINT64_MAX - 1u, 8u);
+        CHECK(ovSpan.overflow && ovSpan.executedSteps == 0u && ovSpan.newRemainderNs == 0u &&
+              ovSpan.firstStep == 0u && ovSpan.lastStep == 0u);
+        // Zero duration or maxSubsteps -> overflow
+        CHECK(ComputeLocalSubstepPlan(0u, uNs, 0u, 4u, 0u, 8u).overflow);
+        CHECK(ComputeLocalSubstepPlan(0u, uNs, uNs, 0u, 0u, 8u).overflow);
+        // prevRemainderNs + scaledDeltaNs u64 overflow
+        CHECK(ComputeLocalSubstepPlan(UINT64_MAX, 1u, uNs, 4u, 0u, 8u).overflow);
+        // Backlog cap exceeded
+        const SubstepPlanResult bl = ComputeLocalSubstepPlan(0u, 10u * uNs, uNs, 2u, 5u, 4u);
+        CHECK(bl.backlogExceeded && !bl.overflow && bl.pendingBacklogSteps == 8u && bl.executedSteps == 0u);
+        // Zero due steps preserves remainder cleanly
+        const SubstepPlanResult zeroDue = ComputeLocalSubstepPlan(100u, 200u, uNs, 4u, 9u, 8u);
+        CHECK(!zeroDue.overflow && !zeroDue.backlogExceeded && zeroDue.executedSteps == 0u &&
+              zeroDue.newRemainderNs == 300u && zeroDue.firstStep == 0u && zeroDue.lastStep == 0u);
+
+        // ComputeStepDivMod overflow & exact multiple boundaries
+        CHECK(ComputeStepDivMod(UINT64_MAX, 2u).overflow);
+        const StepDivModResult dmExact = ComputeStepDivMod(kNsPerSecond, 60u);
+        CHECK(!dmExact.overflow && dmExact.quotient == 60u && dmExact.remainder == 0u &&
+              dmExact.expiryStepDelta == 60u);
+
+        // DerivePrefabEntityUuid never emits null sentinel even on all-zero inputs
+        const EntityUUID zeroDerived = DerivePrefabEntityUuid(0u, 0u, AssetGUID{0u}, nullptr, 0u, EntityUUID{0u, 0u});
+        CHECK(zeroDerived.IsValid());
+
+        // AssetKey reserved guard & strict ordering
+        const AssetKey ak1{gRed, 0u, 0u};
+        const AssetKey ak2{gRed, 1u, 0u};
+        const AssetKey akBadRes{gRed, 0u, 1u};
+        CHECK(ak1.IsValid() && ak2.IsValid() && !akBadRes.IsValid());
+        CHECK(ak1.Before(ak2) && !ak2.Before(ak1) && !ak1.Before(ak1));
+
+        // PresentationHandle reserved/slot/kind invariants
+        PresentationHandle phBad = ph; phBad.reserved = 1u; CHECK(!phBad.IsValid());
+        phBad = ph; phBad.slot = UINT32_MAX; CHECK(!phBad.IsValid());
+        phBad = ph; phBad.kind = ObjectKind::Invalid; CHECK(!phBad.IsValid());
+        phBad = ph; phBad.playGeneration = 0u; CHECK(phBad.IsValid() && !phBad.MatchesPlay(0u));
+
+        // DeviceAdvanceKey invariants
+        DeviceAdvanceKey dak{1u, wA, 0u, 1u, 1u, 0u, 5u, 10u};
+        CHECK(dak.IsValid());
+        DeviceAdvanceKey dakBad = dak; dakBad.firstStep = 11u; CHECK(!dakBad.IsValid());
+        dakBad = dak; dakBad.deviceGeneration = 0u; CHECK(!dakBad.IsValid());
+        dakBad = dak; dakBad.instanceSlot = UINT32_MAX; CHECK(!dakBad.IsValid());
+        dakBad = dak; dakBad.instanceGeneration = 0u; CHECK(!dakBad.IsValid());
+        dakBad = dak; dakBad.playGeneration = 0u; CHECK(!dakBad.IsValid());
+    }
 }
 
 // ============================================================================
@@ -194,7 +310,53 @@ void TestTicketsReceiptsAndLatch() noexcept {
     CHECK(t.IsValid());
     CHECK(t.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::Ok);
 
+    // Round 7 AsyncTicket::IsValid() invariants: unknown flags, invalid domain, targeted zero gen,
+    // requiresDeviceGen with deviceGen==0, non-zero reserved, and untargeted slot valid with gen==0.
+    {
+        AsyncTicket bad = t;
+        bad.flags = static_cast<uint8_t>(AsyncTicket::kFlagRequiresDeviceGen | 0x04u);
+        CHECK(!bad.IsValid() && bad.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::InvalidHandle);
+
+        bad = t;
+        bad.domain = static_cast<RequestDomain>(5u);
+        CHECK(!bad.IsValid() && bad.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::InvalidHandle);
+
+        bad = t;
+        bad.targetGeneration = 0u; // targetSlot != UINT32_MAX requires non-zero generation
+        CHECK(!bad.IsValid() && bad.ValidateAgainst(live, 7u, 0u, 42u) == ContractError::InvalidHandle);
+
+        bad = t;
+        bad.deviceGeneration = 0u; // kFlagRequiresDeviceGen requires deviceGeneration != 0
+        CHECK(!bad.IsValid() && bad.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::InvalidHandle);
+
+        bad = t;
+        bad.reserved = 1u;
+        CHECK(!bad.IsValid() && bad.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::InvalidHandle);
+
+        // Untargeted ticket (targetSlot == UINT32_MAX, targetGeneration == 0) is valid
+        AsyncTicket untargeted = t;
+        untargeted.targetSlot = UINT32_MAX;
+        untargeted.targetGeneration = 0u;
+        untargeted.flags = 0u;
+        untargeted.deviceGeneration = 0u;
+        CHECK(untargeted.IsValid());
+        CHECK(untargeted.ValidateAgainst(live, UINT32_MAX, 0u, 42u) == ContractError::Ok);
+        // Untargeted ticket validated against a concrete expected target slot -> StaleLease
+        CHECK(untargeted.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::StaleLease);
+
+        // Non-zero deviceGeneration is checked even when kFlagRequiresDeviceGen is clear
+        AsyncTicket devImplicit = t;
+        devImplicit.flags = 0u;
+        devImplicit.deviceGeneration = 299u;
+        CHECK(devImplicit.IsValid());
+        CHECK(devImplicit.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::DeviceLost);
+    }
+
     // Stale/mismatch rejections
+    ExecutionContextIdentity otherSession = live;
+    otherSession.session = 11u;
+    CHECK(t.ValidateAgainst(otherSession, 7u, 3u, 42u) == ContractError::CrossContext);
+
     ExecutionContextIdentity otherWorld = live;
     otherWorld.world = wB;
     CHECK(t.ValidateAgainst(otherWorld, 7u, 3u, 42u) == ContractError::CrossContext);
@@ -216,7 +378,7 @@ void TestTicketsReceiptsAndLatch() noexcept {
     t.flags |= AsyncTicket::kFlagCanceled;
     CHECK(t.ValidateAgainst(live, 7u, 3u, 42u) == ContractError::Canceled);
 
-    // Receipt consistency: staged/pending/failed MUST NOT expose a live handle
+    // Receipt consistency: staged/pending/failed/canceled/stale MUST NOT expose a live handle
     const PresentationHandle liveHandle{10u, wA, 7u, 3u, 1u, ObjectKind::EffectInstance, 0u};
     CommandReceipt rStaged{};
     rStaged.requestId = r1;
@@ -224,9 +386,58 @@ void TestTicketsReceiptsAndLatch() noexcept {
     rStaged.world = wA;
     rStaged.programVersion = 5u;
     rStaged.status = ReceiptStatus::Staged;
-    CHECK(rStaged.IsConsistent() && !rStaged.HasLiveResultHandle());
+    CHECK(rStaged.IsConsistent() && !rStaged.HasLiveResultHandle() && !rStaged.IsTerminal());
     rStaged.resultHandle = liveHandle;
     CHECK(!rStaged.IsConsistent()); // Forbidden: staged ticket leaking live handle!
+
+    // Round 7 CommandReceipt::IsConsistent() invariants: reserved, enum bounds, cross-context handle, Failed/Ready errors
+    {
+        CommandReceipt rCheck = rStaged;
+        rCheck.resultHandle = PresentationHandle{};
+        rCheck.status = ReceiptStatus::PendingResources;
+        CHECK(rCheck.IsConsistent() && !rCheck.IsTerminal());
+        rCheck.resultHandle = liveHandle;
+        CHECK(!rCheck.IsConsistent());
+
+        rCheck.resultHandle = PresentationHandle{};
+        rCheck.status = ReceiptStatus::Failed;
+        rCheck.errorCode = ContractError::Ok;
+        CHECK(!rCheck.IsConsistent()); // Failed requires non-Ok errorCode
+        rCheck.errorCode = ContractError::OutOfCapacity;
+        CHECK(rCheck.IsConsistent() && rCheck.IsTerminal() && !rCheck.HasLiveResultHandle());
+        rCheck.resultHandle = liveHandle;
+        CHECK(!rCheck.IsConsistent()); // Failed must not expose live handle
+
+        rCheck.resultHandle = PresentationHandle{};
+        rCheck.errorCode = ContractError::Ok;
+        rCheck.status = ReceiptStatus::Canceled;
+        CHECK(rCheck.IsConsistent() && rCheck.IsTerminal());
+        rCheck.resultHandle = liveHandle;
+        CHECK(!rCheck.IsConsistent());
+
+        rCheck.resultHandle = PresentationHandle{};
+        rCheck.status = ReceiptStatus::Stale;
+        CHECK(rCheck.IsConsistent() && rCheck.IsTerminal());
+        rCheck.resultHandle = liveHandle;
+        CHECK(!rCheck.IsConsistent());
+
+        // Non-zero reserved, out-of-range status, out-of-range domain
+        CommandReceipt rBadMeta = rStaged;
+        rBadMeta.resultHandle = PresentationHandle{};
+        rBadMeta.reserved = 1u;
+        CHECK(!rBadMeta.IsConsistent());
+        rBadMeta.reserved = 0u;
+        rBadMeta.status = static_cast<ReceiptStatus>(8u);
+        CHECK(!rBadMeta.IsConsistent());
+        rBadMeta.status = ReceiptStatus::Staged;
+        rBadMeta.domain = static_cast<RequestDomain>(5u);
+        CHECK(!rBadMeta.IsConsistent());
+
+        // None status with non-zero requestId or live handle is inconsistent
+        CommandReceipt rBadNone{};
+        rBadNone.requestId = 1u;
+        CHECK(!rBadNone.IsConsistent());
+    }
 
     CommandReceipt rReady{};
     rReady.requestId = r1;
@@ -237,8 +448,29 @@ void TestTicketsReceiptsAndLatch() noexcept {
     rReady.resultHandle = liveHandle;
     CHECK(rReady.IsConsistent() && rReady.HasLiveResultHandle() && rReady.IsTerminal());
 
-    // First-error latch never overwrites the first error with a later overflow
+    // Ready/Published with non-Ok errorCode or cross-session / cross-world resultHandle MUST fail IsConsistent()!
+    {
+        CommandReceipt rBadErr = rReady;
+        rBadErr.errorCode = ContractError::InvalidState;
+        CHECK(!rBadErr.IsConsistent());
+
+        CommandReceipt rCrossWorld = rReady;
+        rCrossWorld.resultHandle.world = wB;
+        CHECK(!rCrossWorld.IsConsistent());
+
+        CommandReceipt rCrossSession = rReady;
+        rCrossSession.resultHandle.session = 11u;
+        CHECK(!rCrossSession.IsConsistent());
+
+        CommandReceipt rPub = rReady;
+        rPub.status = ReceiptStatus::Published;
+        CHECK(rPub.IsConsistent() && rPub.HasLiveResultHandle() && rPub.IsTerminal());
+    }
+
+    // First-error latch never overwrites the first error with a later overflow; ignores Ok; Reset clears
     FirstErrorLatch latch{};
+    CHECK(!latch.HasError());
+    CHECK(!latch.TryLatch(FirstError::Make(ContractError::Ok, ErrorStage::BatchEncode)));
     CHECK(!latch.HasError());
     const FirstError e1 = FirstError::Make(ContractError::InvalidArgument, ErrorStage::BatchEncode, 1u, 0u, 80u);
     const FirstError e2 = FirstError::Make(ContractError::OutOfCapacity, ErrorStage::BatchEncode, 65u, 64u, 2600u, 0u,
@@ -247,6 +479,9 @@ void TestTicketsReceiptsAndLatch() noexcept {
     CHECK(!latch.TryLatch(e2));
     CHECK(latch.First() == e1);
     CHECK(latch.First().opIndex == 1u);
+    latch.Reset();
+    CHECK(!latch.HasError() && latch.First().IsOk());
+    CHECK(latch.TryLatch(e2) && latch.First() == e2);
 }
 
 // ============================================================================
@@ -1131,6 +1366,175 @@ void TestCommandTableAndQuotas() noexcept {
         WriteLe32(pts + 12u, 0x7FC00000u);
         CHECK(!ValidateParamSlice(slice, pts, sizeof(pts), err));
         CHECK(err.code == ContractError::InvalidArgument && err.recordIndex == 1u);
+
+        // Round 7 ValidateParamSlice invariants:
+        // (a) elementCount==0 with nullptr and non-zero offset within paramSize must return true without UB
+        ParamSliceHeader emptySlice{ParamScalarType::Float32, 0u, 4u, 0u, 4u, 16u, 0u};
+        CHECK(ValidateParamSlice(emptySlice, nullptr, 32u, err));
+        // (b) elementCount > 0 with nullptr fails InvalidArgument
+        ParamSliceHeader nullDataSlice{ParamScalarType::Float32, 0u, 4u, 1u, 4u, 0u, 4u};
+        CHECK(!ValidateParamSlice(nullDataSlice, nullptr, 4u, err) && err.code == ContractError::InvalidArgument);
+        // (c) non-zero flags, wrong elementWidth, stride < width, byteLength mismatch -> InvalidEncoding
+        ParamSliceHeader badFlags = slice; badFlags.flags = 1u;
+        CHECK(!ValidateParamSlice(badFlags, pts, sizeof(pts), err) && err.code == ContractError::InvalidEncoding);
+        ParamSliceHeader badWidth = slice; badWidth.elementWidth = 4u;
+        CHECK(!ValidateParamSlice(badWidth, pts, sizeof(pts), err) && err.code == ContractError::InvalidEncoding);
+        ParamSliceHeader shortStride = slice; shortStride.strideBytes = 4u;
+        CHECK(!ValidateParamSlice(shortStride, pts, sizeof(pts), err) && err.code == ContractError::InvalidEncoding);
+        ParamSliceHeader paddedLen{ParamScalarType::Uint32, 0u, 4u, 2u, 4u, 0u, 12u};
+        CHECK(!ValidateParamSlice(paddedLen, pts, sizeof(pts), err) && err.code == ContractError::InvalidEncoding);
+
+        // (d) BoolU8 / Float64 / AssetGuid / EntityUuid / RgbaF32 / Affine2DF32 / Utf8Bytes validation
+        uint8_t bools[2] = {0u, 1u};
+        CHECK(ValidateParamSlice(ParamSliceHeader{ParamScalarType::BoolU8, 0u, 1u, 2u, 1u, 0u, 2u}, bools, 2u, err));
+        bools[1] = 2u;
+        CHECK(!ValidateParamSlice(ParamSliceHeader{ParamScalarType::BoolU8, 0u, 1u, 2u, 1u, 0u, 2u}, bools, 2u, err) &&
+              err.code == ContractError::InvalidArgument && err.recordIndex == 1u);
+
+        uint8_t f64Buf[8]{};
+        WriteLe64(f64Buf, UINT64_C(0x7FF0000000000000)); // +Inf
+        CHECK(!ValidateParamSlice(ParamSliceHeader{ParamScalarType::Float64, 0u, 8u, 1u, 8u, 0u, 8u}, f64Buf, 8u, err) &&
+              err.code == ContractError::InvalidArgument);
+
+        uint8_t zeroGuidBuf[8]{};
+        CHECK(!ValidateParamSlice(ParamSliceHeader{ParamScalarType::AssetGuid, 0u, 8u, 1u, 8u, 0u, 8u}, zeroGuidBuf, 8u,
+                                  err) &&
+              err.code == ContractError::InvalidArgument);
+
+        uint8_t zeroUuidBuf[16]{};
+        CHECK(!ValidateParamSlice(ParamSliceHeader{ParamScalarType::EntityUuid, 0u, 16u, 1u, 16u, 0u, 16u}, zeroUuidBuf,
+                                  16u, err) &&
+              err.code == ContractError::InvalidArgument);
+
+        uint8_t rgbaBuf[16]{};
+        WriteLeF32(rgbaBuf + 0u, 1.0f); WriteLeF32(rgbaBuf + 4u, 0.5f);
+        WriteLeF32(rgbaBuf + 8u, 0.25f); WriteLe32(rgbaBuf + 12u, 0xFF800000u); // -Inf alpha
+        CHECK(!ValidateParamSlice(ParamSliceHeader{ParamScalarType::RgbaF32, 0u, 16u, 1u, 16u, 0u, 16u}, rgbaBuf, 16u,
+                                  err) &&
+              err.code == ContractError::InvalidArgument);
+
+        uint8_t affineBuf[24]{};
+        WriteLeF32(affineBuf + 0u, 1.0f); WriteLeF32(affineBuf + 16u, 1.0f);
+        CHECK(ValidateParamSlice(ParamSliceHeader{ParamScalarType::Affine2DF32, 0u, 24u, 1u, 24u, 0u, 24u}, affineBuf,
+                                 24u, err));
+        WriteLe32(affineBuf + 20u, 0x7FC00000u); // NaN ty
+        CHECK(!ValidateParamSlice(ParamSliceHeader{ParamScalarType::Affine2DF32, 0u, 24u, 1u, 24u, 0u, 24u}, affineBuf,
+                                  24u, err) &&
+              err.code == ContractError::InvalidArgument);
+
+        const uint8_t okUtf8[4] = {'o', 'k', 0xC3u, 0xA9u};
+        const uint8_t badUtf8[3] = {0xEDu, 0xA0u, 0x80u}; // surrogate
+        CHECK(ValidateParamSlice(ParamSliceHeader{ParamScalarType::Utf8Bytes, 0u, 1u, 4u, 1u, 0u, 4u}, okUtf8, 4u, err));
+        CHECK(!ValidateParamSlice(ParamSliceHeader{ParamScalarType::Utf8Bytes, 0u, 1u, 3u, 1u, 0u, 3u}, badUtf8, 3u,
+                                  err) &&
+              err.code == ContractError::InvalidEncoding);
+    }
+
+    // 7g. Round 7 CommandBatchWriter & ValidateCommandBatchWire invariants:
+    //     invalid expectedCtx, non-zero rec.flags, non-creator BatchLocalRef, domain mismatch,
+    //     ctor BufferTooSmall, requestId==0, LatchFault immutability.
+    {
+        // Ctor BufferTooSmall on nullptr or <80B buffer
+        CommandBatchWriter nullWriter(nullptr, 1024u, initHdr);
+        CHECK(nullWriter.HasError() && nullWriter.First().code == ContractError::BufferTooSmall);
+        uint8_t shortBuf[40]{};
+        CommandBatchWriter shortWriter(shortBuf, sizeof(shortBuf), initHdr);
+        CHECK(shortWriter.HasError() && shortWriter.First().code == ContractError::BufferTooSmall &&
+              shortWriter.First().requiredCapacity == kCommandBatchHeaderBytes &&
+              shortWriter.First().availableCapacity == 40u);
+
+        // Non-creator op referenced via BatchLocalRef must be rejected at BOTH writer and wire decoder!
+        CommandBatchWriter ncWriter(buf, sizeof(buf), initHdr);
+        CHECK(ncWriter.AppendCommand(CommandOpCode::SceneSetActive, TargetTag::Global, UINT32_MAX, 1u, nullptr, 0u));
+        CHECK(!ncWriter.AppendCommand(CommandOpCode::ComponentSetEnabled, TargetTag::BatchLocalRef, 0u, 2u, nullptr,
+                                      0u));
+        CHECK(ncWriter.First().code == ContractError::InvalidHandle && ncWriter.First().opIndex == 2u);
+
+        // Domain-disallowed op rejected (SceneSpawnEntity is FixedStep-only, rejected in UiIndependent)
+        CommandBatchHeader uiHdr = initHdr;
+        uiHdr.domain = RequestDomain::UiIndependent;
+        CommandBatchWriter domWriter(buf, sizeof(buf), uiHdr);
+        CHECK(!domWriter.AppendCommand(CommandOpCode::SceneSpawnEntity, TargetTag::Global, UINT32_MAX, 1u, nullptr,
+                                       0u));
+        CHECK(domWriter.First().code == ContractError::InvalidState);
+
+        // Unknown opCode, requestId==0, null paramData with paramBytes>0, paramBytes < minParamBytes
+        CommandBatchWriter wErr1(buf, sizeof(buf), initHdr);
+        CHECK(!wErr1.AppendCommand(static_cast<CommandOpCode>(0x7777u), TargetTag::Global, UINT32_MAX, 1u, nullptr,
+                                   0u));
+        CHECK(wErr1.First().code == ContractError::IncompatibleContent);
+
+        CommandBatchWriter wErr2(buf, sizeof(buf), initHdr);
+        CHECK(!wErr2.AppendCommand(CommandOpCode::SceneSpawnEntity, TargetTag::Global, UINT32_MAX, 0u, nullptr, 0u));
+        CHECK(wErr2.First().code == ContractError::InvalidArgument);
+
+        CommandBatchWriter wErr3(buf, sizeof(buf), initHdr);
+        CHECK(!wErr3.AppendCommand(CommandOpCode::VfxPlay, TargetTag::Global, UINT32_MAX, 1u, nullptr, 4u));
+        CHECK(wErr3.First().code == ContractError::InvalidArgument);
+
+        // LatchFault freezes writer and blocks subsequent valid commands without overwriting First()
+        CommandBatchWriter wLatch(buf, sizeof(buf), initHdr);
+        const FirstError customFault = FirstError::Make(ContractError::SingularMatrix, ErrorStage::BatchEncode, 1u);
+        CHECK(wLatch.LatchFault(customFault));
+        CHECK(!wLatch.AppendCommand(CommandOpCode::SceneSpawnEntity, TargetTag::Global, UINT32_MAX, 1u, nullptr, 0u));
+        CHECK(wLatch.First() == customFault && wLatch.RecordCount() == 0u);
+
+        // Build clean 2-op wire batch to test wire-level Round 7 rejections
+        CommandBatchWriter cleanW(buf, sizeof(buf), initHdr);
+        CHECK(cleanW.AppendCommand(CommandOpCode::SceneSetActive, TargetTag::Global, UINT32_MAX, 1u, nullptr, 0u));
+        CHECK(cleanW.AppendCommand(CommandOpCode::SceneSetVisible, TargetTag::Global, UINT32_MAX, 2u, nullptr, 0u));
+        const size_t cleanSize = cleanW.BytesWritten();
+        CommandBatchHeader outHdr{};
+        BatchQuotaCounters outCounters{};
+        FirstError err{};
+        CHECK(ValidateCommandBatchWire(buf, cleanSize, ctx, outHdr, outCounters, err));
+
+        // Round 7: invalid expectedCtx (session=0 / programVersion=0 / reserved!=0) -> CrossContext!
+        ExecutionContextIdentity badCtx = ctx;
+        badCtx.session = 0u;
+        CHECK(!ValidateCommandBatchWire(buf, cleanSize, badCtx, outHdr, outCounters, err) &&
+              err.code == ContractError::CrossContext);
+        badCtx = ctx;
+        badCtx.programVersion = 0u;
+        CHECK(!ValidateCommandBatchWire(buf, cleanSize, badCtx, outHdr, outCounters, err) &&
+              err.code == ContractError::CrossContext);
+        badCtx = ctx;
+        badCtx.reserved = 1u;
+        CHECK(!ValidateCommandBatchWire(buf, cleanSize, badCtx, outHdr, outCounters, err) &&
+              err.code == ContractError::CrossContext);
+
+        // Round 7: non-zero rec.flags (offset 80 + 9) -> InvalidEncoding!
+        uint8_t mutWire[256]{};
+        memcpy(mutWire, buf, cleanSize);
+        mutWire[kCommandBatchHeaderBytes + 9u] = 0x01u;
+        CHECK(!ValidateCommandBatchWire(mutWire, cleanSize, ctx, outHdr, outCounters, err) &&
+              err.code == ContractError::InvalidEncoding && err.opIndex == 1u);
+
+        // Non-creator BatchLocalRef crafted on wire (op 1 referencing non-creator op 0) -> InvalidHandle!
+        memcpy(mutWire, buf, cleanSize);
+        const size_t op1Off = kCommandBatchHeaderBytes + kCommandRecordHeaderBytes;
+        mutWire[op1Off + 8u] = static_cast<uint8_t>(TargetTag::BatchLocalRef);
+        WriteLe32(mutWire + op1Off + 24u, 0u);
+        CHECK(!ValidateCommandBatchWire(mutWire, cleanSize, ctx, outHdr, outCounters, err) &&
+              err.code == ContractError::InvalidHandle && err.opIndex == 2u);
+
+        // Non-zero header flags -> InvalidEncoding!
+        memcpy(mutWire, buf, cleanSize);
+        mutWire[25u] = 1u;
+        CHECK(!ValidateCommandBatchWire(mutWire, cleanSize, ctx, outHdr, outCounters, err) &&
+              err.code == ContractError::InvalidEncoding);
+
+        // Mismatched programVersion -> VersionMismatch!
+        memcpy(mutWire, buf, cleanSize);
+        WriteLe32(mutWire + 28u, ctx.programVersion + 1u);
+        CHECK(!ValidateCommandBatchWire(mutWire, cleanSize, ctx, outHdr, outCounters, err) &&
+              err.code == ContractError::VersionMismatch);
+
+        // Disallowed AssetAsync batch domain -> InvalidArgument!
+        memcpy(mutWire, buf, cleanSize);
+        mutWire[24u] = static_cast<uint8_t>(RequestDomain::AssetAsync);
+        CHECK(!ValidateCommandBatchWire(mutWire, cleanSize, ctx, outHdr, outCounters, err) &&
+              err.code == ContractError::InvalidArgument);
     }
 }
 

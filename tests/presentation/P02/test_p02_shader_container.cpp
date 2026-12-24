@@ -1701,6 +1701,660 @@ void TestT05VerifierAuditRegressions() noexcept {
     printf("P02-T05 PASS verifier_audit_regressions leaks=%" PRIu64 "\n", heap.ActiveCount());
 }
 
+// ---------------------------------------------------------------------------
+// T06: NVSH v1 / v2 Binary Container Truncation, Corruption, Alignment & Inspector Bounds
+// ---------------------------------------------------------------------------
+void PutLe16(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+}
+
+void PutLe32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xffu);
+}
+
+void PutLe64(uint8_t* p, uint64_t v) noexcept {
+    PutLe32(p, static_cast<uint32_t>(v & 0xffffffffu));
+    PutLe32(p + 4u, static_cast<uint32_t>((v >> 32u) & 0xffffffffu));
+}
+
+[[nodiscard]] uint32_t GetLe32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+void RecomputeNvshBundleSha256(Array<uint8_t>& buf) noexcept {
+    if (buf.Size() < kShaderBundleHeaderSize) {
+        return;
+    }
+    constexpr size_t kChecksumOff = 56u;
+    Sha256Hasher h;
+    h.Update(buf.Data(), kChecksumOff);
+    const uint8_t zeros[kSha256Size]{};
+    h.Update(zeros, kSha256Size);
+    if (buf.Size() > kChecksumOff + kSha256Size) {
+        h.Update(buf.Data() + kChecksumOff + kSha256Size, buf.Size() - (kChecksumOff + kSha256Size));
+    }
+    const Digest32 d = h.Finalize();
+    memcpy(buf.Data() + kChecksumOff, d.bytes, kSha256Size);
+}
+
+void AppendZeroBytes(Array<uint8_t>& buf, size_t n) noexcept {
+    (void)buf.Reserve(buf.Size() + n);
+    for (size_t i = 0u; i < n; ++i) {
+        (void)buf.TryPushBack(0u);
+    }
+}
+
+void AppendRawBytes(Array<uint8_t>& buf, const void* src, size_t n) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(src);
+    (void)buf.Reserve(buf.Size() + n);
+    for (size_t i = 0u; i < n; ++i) {
+        (void)buf.TryPushBack(p[i]);
+    }
+}
+
+// Builds a minimal valid iPhoneOS arm64 MTLB binary containing the named functions.
+struct MtlbFuncSpec {
+    StringView name;
+    uint8_t type; // 0=vertex, 1=fragment, 2=compute
+};
+
+void BuildMinimalMtlb(AllocatorContext alloc,
+                      uint32_t minIos,
+                      uint32_t msl,
+                      Span<const MtlbFuncSpec> funcs,
+                      Array<uint8_t>& out,
+                      uint8_t platformByte = 0x82u) noexcept {
+    out.Clear();
+    Array<uint8_t> table(alloc);
+    for (size_t i = 0u; i < funcs.Size(); ++i) {
+        const StringView nm = funcs[i].name;
+        // Record: u32 totalBytes + NAME(6+len+1) + TYPE(6+1) + VERS(6+8) + ENDT(4)
+        const uint16_t namePayload = static_cast<uint16_t>(nm.Size() + 1u);
+        const uint32_t recBytes = 4u + (6u + namePayload) + (6u + 1u) + (6u + 8u) + 4u;
+        const size_t start = table.Size();
+        AppendZeroBytes(table, recBytes);
+        uint8_t* r = table.Data() + start;
+        PutLe32(r + 0u, recBytes);
+        size_t c = 4u;
+        memcpy(r + c, "NAME", 4u);
+        PutLe16(r + c + 4u, namePayload);
+        memcpy(r + c + 6u, nm.Data(), nm.Size());
+        r[c + 6u + nm.Size()] = 0u;
+        c += 6u + namePayload;
+
+        memcpy(r + c, "TYPE", 4u);
+        PutLe16(r + c + 4u, 1u);
+        r[c + 6u] = funcs[i].type;
+        c += 7u;
+
+        memcpy(r + c, "VERS", 4u);
+        PutLe16(r + c + 4u, 8u);
+        PutLe16(r + c + 6u, 2u); // AIR major
+        PutLe16(r + c + 8u, 4u); // AIR minor
+        PutLe16(r + c + 10u, static_cast<uint16_t>(msl >> 16u));
+        PutLe16(r + c + 12u, static_cast<uint16_t>((msl >> 8u) & 0xffu));
+        c += 14u;
+
+        memcpy(r + c, "ENDT", 4u);
+    }
+
+    const uint64_t funcStart = 88u;
+    const uint64_t funcLen = table.Size();
+    const uint64_t modStart = funcStart + 4u + funcLen;
+    const uint64_t modLen = 8u;
+    const uint64_t totalSize = modStart + modLen;
+
+    AppendZeroBytes(out, static_cast<size_t>(totalSize));
+    uint8_t* p = out.Data();
+    memcpy(p + 0u, "MTLB", 4u);
+    PutLe16(p + 4u, 1u);
+    p[10u] = 0u;
+    p[11u] = platformByte; // 0x82 = 64-bit iPhoneOS
+    PutLe16(p + 12u, static_cast<uint16_t>(minIos >> 16u));
+    p[14u] = static_cast<uint8_t>((minIos >> 8u) & 0xffu);
+    p[15u] = static_cast<uint8_t>(minIos & 0xffu);
+    PutLe64(p + 16u, totalSize);
+    PutLe64(p + 24u, funcStart);
+    PutLe64(p + 32u, funcLen);
+    PutLe64(p + 72u, modStart);
+    PutLe64(p + 80u, modLen);
+
+    PutLe32(p + funcStart, static_cast<uint32_t>(funcs.Size()));
+    if (!table.IsEmpty()) {
+        memcpy(p + funcStart + 4u, table.Data(), table.Size());
+    }
+    memcpy(p + modStart, "BC\xC0\xDE\x01\x02\x03\x04", 8u);
+}
+
+struct NvshV2StageRowSpec {
+    Digest32 key{};
+    Digest32 layoutSha{};
+    Digest32 reflSha{};
+    rhi::ShaderStage stage = rhi::ShaderStage::Vertex;
+    ShaderSurfaceKind surfaceKind = ShaderSurfaceKind::Direct;
+    uint32_t libraryIndex = 0u;
+    StringView entryPoint{};
+    Span<const MetalBindingRemap> bindings{};
+};
+
+void BuildMinimalNvshV2(AllocatorContext alloc,
+                        uint32_t minIos,
+                        uint32_t msl,
+                        Span<const NvshV2StageRowSpec> stageSpecs,
+                        Span<const uint8_t> mtlbPayload,
+                        Array<uint8_t>& outBytes) noexcept {
+    outBytes.Clear();
+    const uint32_t stageCount = static_cast<uint32_t>(stageSpecs.Size());
+    const uint32_t libCount = 1u;
+    uint32_t mapCount = 0u;
+    uint32_t namesLen = 0u;
+    for (uint32_t i = 0u; i < stageCount; ++i) {
+        mapCount += static_cast<uint32_t>(stageSpecs[i].bindings.Size());
+        namesLen += static_cast<uint32_t>(stageSpecs[i].entryPoint.Size());
+    }
+
+    const uint32_t stageOff = kShaderBundleHeaderSize; // 88
+    const uint32_t libOff = stageOff + 128u * stageCount;
+    const uint32_t mapOff = libOff + 48u * libCount;
+    const uint32_t namesOff = mapOff + 20u * mapCount;
+    const uint32_t namesEnd = namesOff + namesLen;
+    const uint32_t payloadOff = (namesEnd + 7u) & ~7u;
+    const uint32_t totalSize = payloadOff + static_cast<uint32_t>(mtlbPayload.Size());
+
+    AppendZeroBytes(outBytes, totalSize);
+    uint8_t* dst = outBytes.Data();
+    PutLe32(dst + 0u, kShaderBundleMagic);
+    PutLe16(dst + 4u, kMetalBundleVersion);
+    PutLe16(dst + 6u, 0u);
+    PutLe32(dst + 8u, kShaderBundleHeaderSize);
+    dst[12u] = static_cast<uint8_t>(rhi::BackendType::Metal);
+    dst[13u] = 1u;
+    dst[14u] = 1u;
+    dst[15u] = 0u;
+    PutLe32(dst + 16u, totalSize);
+    PutLe32(dst + 20u, stageCount);
+    PutLe32(dst + 24u, stageOff);
+    PutLe32(dst + 28u, libCount);
+    PutLe32(dst + 32u, libOff);
+    PutLe32(dst + 36u, mapCount);
+    PutLe32(dst + 40u, mapOff);
+    PutLe32(dst + 44u, namesOff);
+    PutLe32(dst + 48u, namesLen);
+    PutLe32(dst + 52u, payloadOff);
+
+    uint32_t nextName = namesOff;
+    uint32_t nextMap = 0u;
+    for (uint32_t i = 0u; i < stageCount; ++i) {
+        const NvshV2StageRowSpec& st = stageSpecs[i];
+        uint8_t* row = dst + stageOff + i * 128u;
+        memcpy(row + 0u, st.key.bytes, kSha256Size);
+        memcpy(row + 32u, st.layoutSha.bytes, kSha256Size);
+        memcpy(row + 64u, st.reflSha.bytes, kSha256Size);
+        row[96u] = static_cast<uint8_t>(st.stage);
+        row[97u] = static_cast<uint8_t>(st.surfaceKind);
+        PutLe16(row + 98u, 0u);
+        PutLe32(row + 100u, st.libraryIndex);
+        PutLe32(row + 104u, nextName);
+        PutLe32(row + 108u, static_cast<uint32_t>(st.entryPoint.Size()));
+        PutLe32(row + 112u, nextMap);
+        PutLe32(row + 116u, static_cast<uint32_t>(st.bindings.Size()));
+        PutLe64(row + 120u, 0u);
+
+        memcpy(dst + nextName, st.entryPoint.Data(), st.entryPoint.Size());
+        nextName += static_cast<uint32_t>(st.entryPoint.Size());
+
+        for (size_t b = 0u; b < st.bindings.Size(); ++b) {
+            uint8_t* m = dst + mapOff + (nextMap + static_cast<uint32_t>(b)) * 20u;
+            PutLe32(m + 0u, st.bindings[b].group);
+            PutLe32(m + 4u, st.bindings[b].binding);
+            PutLe32(m + 8u, st.bindings[b].element);
+            PutLe32(m + 12u, st.bindings[b].kind);
+            PutLe32(m + 16u, st.bindings[b].index);
+        }
+        nextMap += static_cast<uint32_t>(st.bindings.Size());
+    }
+
+    const Digest32 libSha = ComputeSha256(mtlbPayload);
+    uint8_t* lib = dst + libOff;
+    memcpy(lib + 0u, libSha.bytes, kSha256Size);
+    PutLe32(lib + 32u, payloadOff);
+    PutLe32(lib + 36u, static_cast<uint32_t>(mtlbPayload.Size()));
+    PutLe32(lib + 40u, minIos);
+    PutLe32(lib + 44u, msl);
+
+    memcpy(dst + payloadOff, mtlbPayload.Data(), mtlbPayload.Size());
+    RecomputeNvshBundleSha256(outBytes);
+    (void)alloc;
+}
+
+void TestT06NvshV1V2BoundsAndCorruption() noexcept {
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    {
+        // =====================================================================
+        // Part A: NVSH v1 (Vulkan SPIR-V 1.3 & WebGL2 ESSL) truncation,
+        //         corruption, 4-byte alignment, remap bounds & atomic load.
+        // =====================================================================
+        Array<uint8_t> spvVs(alloc), spvFs(alloc);
+        MakeMinimalSpirv13(spvVs, 12u);
+        MakeMinimalSpirv13(spvFs, 14u);
+
+        const Digest32 dLayout = ComputeSha256("layout-v1", 9u);
+        const Digest32 dRefl = ComputeSha256("refl-v1", 7u);
+
+        ShaderVariantInput vkVars[2]{};
+        vkVars[0].shaderId = "p02.t06.vs";
+        vkVars[0].variantKey = "0000000000000000000000000000000000000000000000000000000000000001";
+        vkVars[0].entryPoint = "vertexMain";
+        vkVars[0].stage = rhi::ShaderStage::Vertex;
+        vkVars[0].targetBackend = rhi::BackendType::Vulkan;
+        vkVars[0].payloadFormat = ShaderPayloadFormat::Spirv13;
+        vkVars[0].surfaceKind = ShaderSurfaceKind::Direct;
+        vkVars[0].compiled = true;
+        vkVars[0].vertexAttributeCount = 3u;
+        vkVars[0].layoutSha256 = dLayout;
+        vkVars[0].reflectionSha256 = dRefl;
+        vkVars[0].payload = spvVs.AsSpan();
+
+        vkVars[1] = vkVars[0];
+        vkVars[1].shaderId = "p02.t06.fs";
+        vkVars[1].variantKey = "0000000000000000000000000000000000000000000000000000000000000002";
+        vkVars[1].entryPoint = "fragmentMain";
+        vkVars[1].stage = rhi::ShaderStage::Fragment;
+        vkVars[1].vertexAttributeCount = 0u;
+        vkVars[1].payload = spvFs.AsSpan();
+
+        Array<uint8_t> vkBytes(alloc);
+        CHECK(SerializeShaderBundle(alloc, rhi::BackendType::Vulkan, Span<const ShaderVariantInput>(vkVars, 2u), vkBytes).IsOk());
+
+        // Baseline valid load + zero-alloc inspector parity + 4-byte SPIR-V alignment guarantee
+        BundleLoadOptions vkOpts{};
+        vkOpts.expectedBackend = rhi::BackendType::Vulkan;
+        ShaderArtifactBundle vkBundle;
+        CHECK(vkBundle.LoadFromBytes(alloc, vkBytes.AsSpan(), vkOpts).IsOk());
+        CHECK(vkBundle.Version() == kShaderBundleVersion && vkBundle.VariantCount() == 2u);
+        for (size_t i = 0u; i < vkBundle.VariantCount(); ++i) {
+            const ShaderVariantArtifact* art = vkBundle.Entry(i);
+            CHECK(art != nullptr && (reinterpret_cast<uintptr_t>(art->payload.Data()) % 4u) == 0u);
+        }
+
+        const ShaderPackageSummary vkSum = InspectShaderPackageSummary(vkBytes.AsSpan());
+        CHECK(vkSum.IsValid() && vkSum.formatVersion == 1u && vkSum.bundleBackend == rhi::BackendType::Vulkan);
+        CHECK(vkSum.variantCount == 2u && vkSum.compiledVariantCount == 2u && vkSum.uncompiledVariantCount == 0u);
+        CHECK(vkSum.HasStage(rhi::ShaderStage::Vertex) && vkSum.HasStage(rhi::ShaderStage::Fragment));
+        CHECK(vkSum.HasPayloadFormat(ShaderPayloadFormatMask::Spirv13));
+        CHECK(vkSum.bundleSha256.Equals(vkBundle.BundleSha256()));
+        CHECK(vkSum.entryPointCount == 2u && vkSum.totalPayloadBytes == 40u);
+
+        // 1. Empty & header/body truncation sweep across both loader and zero-alloc inspector
+        {
+            const ShaderPackageSummary emptySum = InspectShaderPackageSummary(Span<const uint8_t>{});
+            CHECK(!emptySum.IsValid() && emptySum.integrity == ShaderPackageIntegrityStatus::EmptyInput &&
+                  emptySum.variantCount == 0u && emptySum.entryPointCount == 0u);
+            ShaderArtifactBundle tmp;
+            CHECK(tmp.LoadFromBytes(alloc, Span<const uint8_t>{}, vkOpts).IsErr());
+
+            const size_t truncLens[] = {1u, 4u, 7u, 8u, 55u, 87u, 88u, 160u, vkBytes.Size() - 1u};
+            for (size_t k = 0u; k < sizeof(truncLens) / sizeof(truncLens[0]); ++k) {
+                const Span<const uint8_t> slice(vkBytes.Data(), truncLens[k]);
+                CHECK(tmp.LoadFromBytes(alloc, slice, vkOpts).IsErr());
+                const ShaderPackageSummary s = InspectShaderPackageSummary(slice);
+                CHECK(!s.IsValid() && s.entryPointCount == 0u && s.totalBindingCount == 0u);
+                if (truncLens[k] < kShaderBundleHeaderSize) {
+                    CHECK(s.integrity == ShaderPackageIntegrityStatus::TruncatedHeader);
+                } else {
+                    CHECK(s.integrity == ShaderPackageIntegrityStatus::SizeMismatch);
+                }
+            }
+        }
+
+        // Helper to clone vkBytes for targeted single-fault mutation tests
+        auto cloneBytes = [&](const Array<uint8_t>& src) noexcept {
+            Array<uint8_t> copy(alloc);
+            AppendRawBytes(copy, src.Data(), src.Size());
+            return copy;
+        };
+
+        // 2. Header corruption: bad magic, bad version, non-zero header flags, wrong headerSize,
+        //    bad reserved backend bytes, exceeds limits, entryTableOffset < 88, bad checksum.
+        {
+            ShaderArtifactBundle tmp;
+            Array<uint8_t> bad = cloneBytes(vkBytes);
+            PutLe32(bad.Data() + 0u, 0xDEADBEEFu);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::InvalidMagic);
+
+            bad = cloneBytes(vkBytes);
+            PutLe16(bad.Data() + 4u, 3u);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::UnsupportedVersion);
+
+            bad = cloneBytes(vkBytes);
+            PutLe16(bad.Data() + 6u, 1u); // non-zero reserved flags
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::UnsupportedVersion);
+
+            bad = cloneBytes(vkBytes);
+            PutLe32(bad.Data() + 8u, 84u);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::InvalidHeaderSize);
+
+            bad = cloneBytes(vkBytes);
+            bad.Data()[56u] ^= 0x01u; // flip bundle SHA-256 bit
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::ChecksumMismatch);
+
+            bad = cloneBytes(vkBytes);
+            PutLe32(bad.Data() + 20u, kMaxBundleVariants + 1u);
+            RecomputeNvshBundleSha256(bad);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::ExceedsLimits);
+
+            bad = cloneBytes(vkBytes);
+            PutLe32(bad.Data() + 24u, 80u); // entryTableOffset < 88
+            RecomputeNvshBundleSha256(bad);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::TableOutOfBounds);
+
+            bad = cloneBytes(vkBytes);
+            bad.Data()[13u] = 1u; // non-zero reserved header byte in v1
+            RecomputeNvshBundleSha256(bad);
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::InvalidBackend);
+        }
+
+        // 3. NVSH v1 4-byte alignment violation on SPIR-V payload -> ErrorCode::InvalidAlignment!
+        {
+            Array<uint8_t> unaligned = cloneBytes(vkBytes);
+            // Append 4 trailing bytes so shifted payload (+1) remains strictly within file bounds.
+            AppendZeroBytes(unaligned, 4u);
+            const uint32_t newTotal = static_cast<uint32_t>(unaligned.Size());
+            PutLe32(unaligned.Data() + 16u, newTotal);
+            const uint32_t entry0Off = GetLe32(unaligned.Data() + 24u);
+            const uint32_t origPayOff = GetLe32(unaligned.Data() + entry0Off + 44u);
+            const uint32_t origPaySize = GetLe32(unaligned.Data() + entry0Off + 48u);
+            // Copy SPIR-V payload to origPayOff + 1 (misaligned by 1 byte!)
+            memmove(unaligned.Data() + origPayOff + 1u, unaligned.Data() + origPayOff, origPaySize);
+            PutLe32(unaligned.Data() + entry0Off + 44u, origPayOff + 1u);
+            RecomputeNvshBundleSha256(unaligned);
+
+            ShaderArtifactBundle tmp;
+            const Result<void> alignRes = tmp.LoadFromBytes(alloc, unaligned.AsSpan(), vkOpts);
+            CHECK(alignRes.IsErr() && alignRes.Code() == ErrorCode::InvalidAlignment);
+            const ShaderPackageSummary alignSum = InspectShaderPackageSummary(unaligned.AsSpan());
+            CHECK(!alignSum.IsValid() && alignSum.integrity == ShaderPackageIntegrityStatus::InvalidPayloadRange &&
+                  alignSum.failedIndex == 1u);
+        }
+
+        // 4. NVSH v1 payload bounds OOB, embedded NUL in string ref, payload SHA mismatch,
+        //    corrupted SPIR-V magic/version, and atomic load preservation on existing bundle!
+        {
+            ShaderArtifactBundle tmp;
+            // Payload offset < payloadRegionOffset
+            Array<uint8_t> bad = cloneBytes(vkBytes);
+            const uint32_t entry0Off = GetLe32(bad.Data() + 24u);
+            const uint32_t payRegion = GetLe32(bad.Data() + 52u);
+            PutLe32(bad.Data() + entry0Off + 44u, payRegion - 4u);
+            RecomputeNvshBundleSha256(bad);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::InvalidPayloadRange);
+
+            // Integer wraparound in payloadOffset + payloadSize
+            bad = cloneBytes(vkBytes);
+            PutLe32(bad.Data() + entry0Off + 44u, UINT32_MAX - 4u);
+            PutLe32(bad.Data() + entry0Off + 48u, 16u);
+            RecomputeNvshBundleSha256(bad);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::InvalidPayloadRange);
+
+            // Embedded NUL inside shaderId string table slice
+            bad = cloneBytes(vkBytes);
+            const uint32_t strOff = GetLe32(bad.Data() + 44u);
+            const uint32_t idRel = GetLe32(bad.Data() + entry0Off + 0u);
+            bad.Data()[strOff + idRel + 2u] = 0u;
+            RecomputeNvshBundleSha256(bad);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::InvalidStringRef);
+
+            // Payload body bit-flip with recomputed bundle SHA -> entry payloadSha256 mismatch!
+            bad = cloneBytes(vkBytes);
+            const uint32_t p0Off = GetLe32(bad.Data() + entry0Off + 44u);
+            bad.Data()[p0Off + 12u] ^= 0x01u;
+            RecomputeNvshBundleSha256(bad);
+            CHECK(tmp.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(bad.AsSpan()).integrity == ShaderPackageIntegrityStatus::ChecksumMismatch);
+
+            // Atomic load invariant: failed LoadFromBytes on already-loaded vkBundle MUST leave vkBundle intact!
+            const Digest32 beforeSha = vkBundle.BundleSha256();
+            CHECK(vkBundle.LoadFromBytes(alloc, bad.AsSpan(), vkOpts).IsErr());
+            CHECK(vkBundle.IsLoaded() && vkBundle.VariantCount() == 2u && vkBundle.BundleSha256().Equals(beforeSha));
+            CHECK(vkBundle.FindVariant(vkVars[0].variantKey, rhi::BackendType::Vulkan) != nullptr);
+        }
+
+        // 5. NVSH v1 WebGL2 remap corruption & duplicate variantKey detection
+        {
+            const char* kGlsl = "#version 300 es\nprecision mediump float;out vec4 o;void main(){o=vec4(1.0);}\n";
+            const Span<const uint8_t> glslSpan(reinterpret_cast<const uint8_t*>(kGlsl), strlen(kGlsl));
+            const UniformBlockRemap dupUbos[2] = {{1u, 0u, 0u, "UboA"}, {1u, 1u, 0u, "UboB"}}; // duplicate block index 0
+            ShaderVariantInput badRemapVar{};
+            badRemapVar.shaderId = "p02.t06.gl";
+            badRemapVar.variantKey = "0000000000000000000000000000000000000000000000000000000000000010";
+            badRemapVar.entryPoint = "main";
+            badRemapVar.stage = rhi::ShaderStage::Fragment;
+            badRemapVar.targetBackend = rhi::BackendType::WebGL2;
+            badRemapVar.payloadFormat = ShaderPayloadFormat::GlslEs300;
+            badRemapVar.compiled = true;
+            badRemapVar.uniformBlockCount = 2u;
+            badRemapVar.uniformBlocks = Span<const UniformBlockRemap>(dupUbos, 2u);
+            badRemapVar.layoutSha256 = dLayout;
+            badRemapVar.reflectionSha256 = dRefl;
+            badRemapVar.payload = glslSpan;
+
+            Array<uint8_t> dupRemapBytes(alloc);
+            CHECK(SerializeShaderBundle(alloc, rhi::BackendType::WebGL2, Span<const ShaderVariantInput>(&badRemapVar, 1u),
+                                        dupRemapBytes).IsOk());
+            BundleLoadOptions glOpts{};
+            glOpts.expectedBackend = rhi::BackendType::WebGL2;
+            ShaderArtifactBundle tmp;
+            CHECK(tmp.LoadFromBytes(alloc, dupRemapBytes.AsSpan(), glOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(dupRemapBytes.AsSpan()).integrity ==
+                  ShaderPackageIntegrityStatus::InvalidRemapTable);
+
+            // Duplicate variantKey in same bundle -> ErrorCode::DuplicateKey
+            ShaderVariantInput dupKeys[2] = {vkVars[0], vkVars[0]};
+            Array<uint8_t> dupKeyBytes(alloc);
+            CHECK(SerializeShaderBundle(alloc, rhi::BackendType::Vulkan, Span<const ShaderVariantInput>(dupKeys, 2u),
+                                        dupKeyBytes).IsOk());
+            const Result<void> dupRes = tmp.LoadFromBytes(alloc, dupKeyBytes.AsSpan(), vkOpts);
+            CHECK(dupRes.IsErr() && dupRes.Code() == ErrorCode::DuplicateKey);
+            CHECK(InspectShaderPackageSummary(dupKeyBytes.AsSpan()).integrity ==
+                  ShaderPackageIntegrityStatus::InvalidEntry);
+        }
+
+        // =====================================================================
+        // Part B: NVSH v2 (iOS Metal MTLB) valid load, padding/alignment bounds,
+        //         truncation, MTLB entry/type/platform/MSL corruption & parity.
+        // =====================================================================
+        {
+            constexpr uint32_t kIos15 = 0x000F0000u;
+            constexpr uint32_t kMsl24 = 0x00020400u;
+            const MtlbFuncSpec mtlFuncs[2] = {{"vs_main", 0u}, {"cs_main", 2u}};
+            Array<uint8_t> mtlb(alloc);
+            BuildMinimalMtlb(alloc, kIos15, kMsl24, Span<const MtlbFuncSpec>(mtlFuncs, 2u), mtlb);
+
+            const MetalBindingRemap vsBind[1] = {{1u, 0u, 0u, 1u, 2u}}; // Vertex buffer starts at slot 2
+            const MetalBindingRemap csBind[1] = {{2u, 0u, 0u, 1u, 0u}}; // Compute buffer starts at slot 0
+
+            NvshV2StageRowSpec v2Stages[2]{};
+            v2Stages[0].key.bytes[0] = 0x10u; // strictly ascending keys
+            v2Stages[0].layoutSha = dLayout;
+            v2Stages[0].reflSha = dRefl;
+            v2Stages[0].stage = rhi::ShaderStage::Vertex;
+            v2Stages[0].surfaceKind = ShaderSurfaceKind::Direct;
+            v2Stages[0].libraryIndex = 0u;
+            v2Stages[0].entryPoint = "vs_main"; // len=7, +7=14 -> forces 2 bytes of zero padding to 8B align!
+            v2Stages[0].bindings = Span<const MetalBindingRemap>(vsBind, 1u);
+
+            v2Stages[1].key.bytes[0] = 0x20u;
+            v2Stages[1].layoutSha = dLayout;
+            v2Stages[1].reflSha = dRefl;
+            v2Stages[1].stage = rhi::ShaderStage::Compute;
+            v2Stages[1].surfaceKind = ShaderSurfaceKind::Direct;
+            v2Stages[1].libraryIndex = 0u;
+            v2Stages[1].entryPoint = "cs_main";
+            v2Stages[1].bindings = Span<const MetalBindingRemap>(csBind, 1u);
+
+            Array<uint8_t> v2Bytes(alloc);
+            BuildMinimalNvshV2(alloc, kIos15, kMsl24, Span<const NvshV2StageRowSpec>(v2Stages, 2u), mtlb.AsSpan(),
+                               v2Bytes);
+
+            BundleLoadOptions mtlOpts{};
+            mtlOpts.expectedBackend = rhi::BackendType::Metal;
+            mtlOpts.metalMinIosVersion = kIos15;
+            mtlOpts.metalMslVersion = kMsl24;
+
+            ShaderArtifactBundle mtlBundle;
+            CHECK(mtlBundle.LoadFromBytes(alloc, v2Bytes.AsSpan(), mtlOpts).IsOk());
+            CHECK(mtlBundle.Version() == kMetalBundleVersion && mtlBundle.MetalLibraryCount() == 1u &&
+                  mtlBundle.VariantCount() == 2u);
+
+            const ShaderPackageSummary v2Sum = InspectShaderPackageSummary(v2Bytes.AsSpan());
+            CHECK(v2Sum.IsValid() && v2Sum.formatVersion == kMetalBundleVersion &&
+                  v2Sum.bundleBackend == rhi::BackendType::Metal);
+            CHECK(v2Sum.variantCount == 2u && v2Sum.metalLibraryCount == 1u && v2Sum.metalBindingCount == 2u);
+            CHECK(v2Sum.metalMinIosVersion == kIos15 && v2Sum.metalMslVersion == kMsl24);
+            CHECK(v2Sum.HasStage(rhi::ShaderStage::Vertex) && v2Sum.HasStage(rhi::ShaderStage::Compute));
+            CHECK(v2Sum.HasPayloadFormat(ShaderPayloadFormatMask::MetalLibrary));
+            CHECK(v2Sum.bundleSha256.Equals(mtlBundle.BundleSha256()));
+
+            ShaderArtifactBundle tmp;
+            // 1. NVSH v2 truncation (tail -1 byte and header 87 bytes)
+            CHECK(tmp.LoadFromBytes(alloc, Span<const uint8_t>(v2Bytes.Data(), v2Bytes.Size() - 1u), mtlOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(Span<const uint8_t>(v2Bytes.Data(), v2Bytes.Size() - 1u)).integrity ==
+                  ShaderPackageIntegrityStatus::SizeMismatch);
+            CHECK(tmp.LoadFromBytes(alloc, Span<const uint8_t>(v2Bytes.Data(), 87u), mtlOpts).IsErr());
+            CHECK(InspectShaderPackageSummary(Span<const uint8_t>(v2Bytes.Data(), 87u)).integrity ==
+                  ShaderPackageIntegrityStatus::TruncatedHeader);
+
+            // 2. Non-zero padding byte between namesEnd and 8-byte-aligned payloadOffset!
+            {
+                Array<uint8_t> badPad = cloneBytes(v2Bytes);
+                const uint32_t namesOff = GetLe32(badPad.Data() + 44u);
+                const uint32_t namesLen = GetLe32(badPad.Data() + 48u);
+                const uint32_t payloadOff = GetLe32(badPad.Data() + 52u);
+                CHECK(payloadOff > namesOff + namesLen); // non-empty 8B alignment pad exists
+                badPad.Data()[namesOff + namesLen] = 0xAAu;
+                RecomputeNvshBundleSha256(badPad);
+                CHECK(tmp.LoadFromBytes(alloc, badPad.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(badPad.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::TableOutOfBounds);
+            }
+
+            // 3. Trailing byte after Metal library (declared totalSize matches file, but cursor != size)
+            {
+                Array<uint8_t> trailing = cloneBytes(v2Bytes);
+                AppendZeroBytes(trailing, 1u);
+                PutLe32(trailing.Data() + 16u, static_cast<uint32_t>(trailing.Size()));
+                RecomputeNvshBundleSha256(trailing);
+                CHECK(tmp.LoadFromBytes(alloc, trailing.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(trailing.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::SizeMismatch);
+            }
+
+            // 4. Corrupted Metal library SHA-256 checksum
+            {
+                Array<uint8_t> badLibSha = cloneBytes(v2Bytes);
+                const uint32_t libOff = GetLe32(badLibSha.Data() + 32u);
+                badLibSha.Data()[libOff] ^= 0x80u;
+                RecomputeNvshBundleSha256(badLibSha);
+                CHECK(tmp.LoadFromBytes(alloc, badLibSha.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(badLibSha.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::ChecksumMismatch);
+            }
+
+            // 5. Non-zero reserved field in Metal stage row (row+98)
+            {
+                Array<uint8_t> badRes = cloneBytes(v2Bytes);
+                PutLe16(badRes.Data() + kShaderBundleHeaderSize + 98u, 1u);
+                RecomputeNvshBundleSha256(badRes);
+                CHECK(tmp.LoadFromBytes(alloc, badRes.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(badRes.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::InvalidEntry);
+            }
+
+            // 6. Illegal vertex Metal binding slot (buffer slot 0 collides with vertex stream 0/1)
+            {
+                Array<uint8_t> badBind = cloneBytes(v2Bytes);
+                const uint32_t mapOff = GetLe32(badBind.Data() + 40u);
+                PutLe32(badBind.Data() + mapOff + 16u, 0u); // vertex buffer must start at 2
+                RecomputeNvshBundleSha256(badBind);
+                CHECK(tmp.LoadFromBytes(alloc, badBind.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(badBind.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::InvalidRemapTable);
+            }
+
+            // 7. Simulator MTLB platform byte (0x87 instead of iPhoneOS 0x82) rejected!
+            {
+                Array<uint8_t> simMtlb(alloc);
+                BuildMinimalMtlb(alloc, kIos15, kMsl24, Span<const MtlbFuncSpec>(mtlFuncs, 2u), simMtlb, 0x87u);
+                Array<uint8_t> simV2(alloc);
+                BuildMinimalNvshV2(alloc, kIos15, kMsl24, Span<const NvshV2StageRowSpec>(v2Stages, 2u), simMtlb.AsSpan(),
+                                   simV2);
+                CHECK(tmp.LoadFromBytes(alloc, simV2.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(simV2.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::InvalidMetalLibrary);
+            }
+
+            // 8. MTLB stage TYPE mismatch (vs_main marked as fragment type=1) rejected!
+            {
+                const MtlbFuncSpec wrongTypeFuncs[2] = {{"vs_main", 1u}, {"cs_main", 2u}};
+                Array<uint8_t> wtMtlb(alloc);
+                BuildMinimalMtlb(alloc, kIos15, kMsl24, Span<const MtlbFuncSpec>(wrongTypeFuncs, 2u), wtMtlb);
+                Array<uint8_t> wtV2(alloc);
+                BuildMinimalNvshV2(alloc, kIos15, kMsl24, Span<const NvshV2StageRowSpec>(v2Stages, 2u), wtMtlb.AsSpan(),
+                                   wtV2);
+                CHECK(tmp.LoadFromBytes(alloc, wtV2.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(wtV2.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::InvalidMetalLibrary);
+            }
+
+            // 9. Duplicate function name inside MTLB rejected!
+            {
+                const MtlbFuncSpec dupFuncs[2] = {{"vs_main", 0u}, {"vs_main", 0u}};
+                Array<uint8_t> dupMtlb(alloc);
+                BuildMinimalMtlb(alloc, kIos15, kMsl24, Span<const MtlbFuncSpec>(dupFuncs, 2u), dupMtlb);
+                Array<uint8_t> dupV2(alloc);
+                BuildMinimalNvshV2(alloc, kIos15, kMsl24, Span<const NvshV2StageRowSpec>(&v2Stages[0], 1u),
+                                   dupMtlb.AsSpan(), dupV2);
+                CHECK(tmp.LoadFromBytes(alloc, dupV2.AsSpan(), mtlOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(dupV2.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::InvalidMetalLibrary);
+            }
+
+            // 10. Compute stage with MSL < 2.4 (MSL 2.3 = 0x00020300) rejected!
+            {
+                constexpr uint32_t kMsl23 = 0x00020300u;
+                Array<uint8_t> oldMtlb(alloc);
+                BuildMinimalMtlb(alloc, kIos15, kMsl23, Span<const MtlbFuncSpec>(mtlFuncs, 2u), oldMtlb);
+                Array<uint8_t> oldV2(alloc);
+                BuildMinimalNvshV2(alloc, kIos15, kMsl23, Span<const NvshV2StageRowSpec>(v2Stages, 2u), oldMtlb.AsSpan(),
+                                   oldV2);
+                BundleLoadOptions oldOpts = mtlOpts;
+                oldOpts.metalMslVersion = kMsl23;
+                CHECK(tmp.LoadFromBytes(alloc, oldV2.AsSpan(), oldOpts).IsErr());
+                CHECK(InspectShaderPackageSummary(oldV2.AsSpan()).integrity ==
+                      ShaderPackageIntegrityStatus::InvalidMetalLibrary);
+            }
+        }
+    }
+    CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+    printf("P02-T06 PASS nvsh_v1_v2_bounds_alignment_corruption leaks=%" PRIu64 "\n", heap.ActiveCount());
+}
+
 } // namespace
 
 int main() {
@@ -1709,6 +2363,7 @@ int main() {
     TestT03UnifiedComputeAndPairing();
     TestT04MismatchAndRejectionVectors();
     TestT05VerifierAuditRegressions();
+    TestT06NvshV1V2BoundsAndCorruption();
     printf("P02 SUMMARY checks=%" PRIu64 " failures=%" PRIu64 "\n", g_ctx.checks, g_ctx.failures);
     return g_ctx.failures == 0u ? 0 : 1;
 }
