@@ -5,6 +5,7 @@
 
 #include <input.hpp>
 #include <runner.hpp>
+#include <snapshot/snapshot.hpp>
 #include <tick/timeline.hpp>
 #include <world/world.hpp>
 
@@ -18,6 +19,8 @@
 
 namespace nova::runtime_stress {
 namespace {
+
+uint64_t g_checksPassed = 0;
 
 constexpr uint64_t kSessionId = UINT64_C(0x57E55020261215);
 constexpr unsigned kDeferredCap = 32;
@@ -131,6 +134,7 @@ Unique<IPlugin> OwnTracked(TrackedAllocator& alloc, Args&&... args) {
             fprintf(stderr, "FAIL [%s:%d] %s\n", __FILE__, __LINE__, msg);                                             \
             return false;                                                                                              \
         }                                                                                                              \
+        ++g_checksPassed;                                                                                              \
     } while (0)
 
 struct StressStats {
@@ -140,6 +144,7 @@ struct StressStats {
     uint64_t eventCycles = 0;
     uint64_t eventOverflowsRejected = 0;
     uint64_t lifecycleCycles = 0;
+    uint64_t reinitCycles = 0;
     uint64_t midBuildFailuresRecovered = 0;
     uint64_t cancelUnwindsRecovered = 0;
     uint64_t unloadGuardsVerified = 0;
@@ -147,6 +152,10 @@ struct StressStats {
     uint64_t oomFaultsRecovered = 0;
     uint64_t refcountSnapshotsVerified = 0;
     uint64_t failStopRecovered = 0;
+    uint64_t sealRollbacksVerified = 0;
+    uint64_t deferredShutdownsVerified = 0;
+    uint64_t timescaleChecksVerified = 0;
+    uint64_t stepCheckpointsVerified = 0;
     uint64_t clockChecksVerified = 0;
     uint64_t inputChecksVerified = 0;
 };
@@ -797,6 +806,146 @@ bool RunPluginLifecycleStress(TrackedAllocator& pluginAlloc, TrackedAllocator& w
         ++stats.refcountSnapshotsVerified;
     }
 
+    // 2F. Repeated same-instance EngineApp Initialize -> Run -> Shutdown -> Re-Initialize churn.
+    // Exercises monotonic token epochs, stale token rejection across generations, clean tick/clock/hitstop/
+    // FrameTimingRing resets, interleaved mid-build failures & cancel unwinds, draining guards, and 0 leaks.
+    {
+        const uint64_t pluginActiveBefore = pluginAlloc.ActiveCount();
+        pal::HeadlessHost host;
+        pal::PlatformHostServices services = host.Services();
+        services.memory = &pluginAlloc;
+
+        EngineConfig cfg{};
+        cfg.fixedDeltaSeconds = 0.01;
+        cfg.maxFrameDelta = 0.25;
+        cfg.maxSubSteps = 4;
+        cfg.headless = true;
+        cfg.workers = 0;
+
+        Unique<EngineApp> app = MakeUnique<EngineApp>(pluginAlloc.Context(), cfg);
+        CHECK_TRUE(static_cast<bool>(app) && app->Inject(services).IsOk(), "Create & Inject persistent EngineApp");
+
+        PluginFaultMode faultA = PluginFaultMode::None;
+        PluginFaultMode faultB = PluginFaultMode::None;
+        const StringView depCounter[1] = {"EventCounter"};
+        const StringView depA[2] = {"EventCounter", "PluginA"};
+
+        Unique<IPlugin> counterOwn = OwnTracked<headless::EventCounterPlugin>(pluginAlloc, pulseEvent);
+        auto* counterPtr = static_cast<headless::EventCounterPlugin*>(counterOwn.Get());
+        Unique<IPlugin> plugAOwn = OwnTracked<FaultablePlugin<ProbeServiceA>>(
+            pluginAlloc, "PluginA", Span<const StringView>(depCounter, 1), pulseEvent, pluginAlloc, telemetry, &faultA,
+            10u);
+        Unique<IPlugin> plugBOwn = OwnTracked<FaultablePlugin<ProbeServiceB>>(
+            pluginAlloc, "PluginB", Span<const StringView>(depA, 2), pulseEvent, pluginAlloc, telemetry, &faultB, 20u);
+
+        CHECK_TRUE(app->AddPlugin(std::move(plugBOwn)).IsOk(), "Reinit AddPlugin B");
+        CHECK_TRUE(app->AddPlugin(std::move(plugAOwn)).IsOk(), "Reinit AddPlugin A");
+        CHECK_TRUE(app->AddPlugin(std::move(counterOwn)).IsOk(), "Reinit AddPlugin EventCounter");
+
+        uint64_t prevToken = app->Token();
+        constexpr unsigned kReinitGenerations = 64u;
+        for (unsigned gen = 0; gen < kReinitGenerations; ++gen) {
+            if ((gen % 4u) == 1u) {
+                telemetry.ResetLog();
+                faultA = PluginFaultMode::FailAfterRegister;
+                Result<void> f = app->Initialize();
+                CHECK_TRUE(!f && f.Code() == ErrorCode::InternalError && app->Stopped() && !app->Published(),
+                           "Reinit mid-build faultA leaves same app Idle");
+                CHECK_TRUE(app->Services() == 0 && app->Effects() == 0 && telemetry.livePayloadBuffers == 0,
+                           "Reinit faultA zero residue");
+                faultA = PluginFaultMode::None;
+                ++stats.midBuildFailuresRecovered;
+            } else if ((gen % 4u) == 3u) {
+                telemetry.ResetLog();
+                faultB = PluginFaultMode::CancelStartup;
+                Result<void> f = app->Initialize();
+                CHECK_TRUE(!f && f.Code() == ErrorCode::Canceled && app->Stopped() && !app->Published(),
+                           "Reinit CancelStartup leaves same app Idle");
+                CHECK_TRUE(telemetry.disposeCount == 2 && telemetry.disposeLog[0] == 20u &&
+                               telemetry.disposeLog[1] == 10u && telemetry.livePayloadBuffers == 0,
+                           "Reinit CancelStartup LIFO unwind");
+                faultB = PluginFaultMode::None;
+                ++stats.cancelUnwindsRecovered;
+            }
+
+            telemetry.ResetLog();
+            const unsigned shutdownsBefore = counterPtr->shutdowns;
+            Result<void> initRes = app->Initialize();
+            CHECK_TRUE(initRes.IsOk() && app->Published() && !app->Stopped(), "Same-app re-Initialize succeeded");
+            const uint64_t genToken = app->Token();
+            CHECK_TRUE(genToken > prevToken, "EngineApp::Token must strictly increase across reinit generations");
+            if (prevToken != 0u) {
+                CHECK_TRUE(!app->TryEnter(prevToken), "Stale token from previous generation must be rejected");
+            }
+            CHECK_TRUE(app->CurrentTick() == 0u && app->CommittedTick() == 0u && app->PendingBacklogTicks() == 0u,
+                       "Tick and backlog counters reset to 0 on re-Initialize");
+            CHECK_TRUE(app->Services() == 3u && telemetry.livePayloadBuffers == 2 &&
+                           app->Registry().Find<headless::EventCounterPlugin>() == nullptr,
+                       "Services published and locked on re-Initialize");
+            CHECK_TRUE(fabs(app->TimeScale() - 1.0) <= 1e-12 && !app->IsHitstopActive() &&
+                           app->FrameTiming() != nullptr && app->FrameTiming()->Count() == 0u,
+                       "TimeScale, hitstop, and FrameTimingRing reset cleanly on re-Initialize");
+
+            Result<void> dupInit = app->Initialize();
+            CHECK_TRUE(!dupInit && dupInit.Code() == ErrorCode::InvalidState && app->Published() &&
+                           app->Token() == genToken,
+                       "Duplicate Initialize while Live rejected fail-closed");
+
+            const uint32_t ticksToRun = 1u + (gen % 4u);
+            const unsigned evBefore = counterPtr->events;
+            const uint32_t stageBefore = telemetry.stageCalls;
+            app->Emit(pulseEvent);
+            CHECK_TRUE(app->StepFixedTicks(ticksToRun).IsOk(), "Reinit StepFixedTicks");
+            CHECK_TRUE(app->CurrentTick() == ticksToRun && app->CommittedTick() == ticksToRun,
+                       "Reinit tick counters match steps");
+            CHECK_TRUE(counterPtr->events == evBefore + 1u && telemetry.stageCalls == stageBefore + ticksToRun * 2u,
+                       "Reinit events & stage systems fired");
+            CHECK_TRUE(app->SetTimeScale(0.5 + 0.25 * static_cast<double>(gen % 4u)).IsOk(),
+                       "Reinit SetTimeScale before shutdown");
+            CHECK_TRUE(app->TriggerHitstop(0.05, HitstopPolicy::Replace).IsOk() && app->IsHitstopActive(),
+                       "Reinit TriggerHitstop before shutdown");
+            CHECK_TRUE(app->Tick(0.01).IsOk() && app->LastFrameReport().wasHitstop &&
+                           app->FrameTiming()->Count() >= 2u,
+                       "Reinit hitstop frame recorded in FrameTimingRing");
+
+            if ((gen & 1u) == 0u) {
+                CHECK_TRUE(app->TryEnter(genToken) && app->TryEnter(genToken), "Reinit draining TryEnter x2");
+                app->Shutdown();
+                CHECK_TRUE(!app->Stopped() && !app->Published() && !app->TryEnter(genToken),
+                           "Reinit draining defers unload and closes gate");
+                CHECK_TRUE(counterPtr->shutdowns == shutdownsBefore, "Reinit plugin not unloaded while draining");
+                app->Leave();
+                app->Shutdown();
+                CHECK_TRUE(!app->Stopped(), "Reinit still draining with 1 borrower");
+                app->Leave();
+                app->Shutdown();
+                ++stats.unloadGuardsVerified;
+            } else {
+                app->Shutdown();
+            }
+
+            CHECK_TRUE(app->Stopped() && !app->Published(), "Reinit Shutdown reached Idle");
+            CHECK_TRUE(counterPtr->shutdowns == shutdownsBefore + 1u && app->Services() == 0u && app->Effects() == 0u,
+                       "Reinit Shutdown unwound all services and effects");
+            CHECK_TRUE(telemetry.livePayloadBuffers == 0 && telemetry.disposeCount == 2u &&
+                           telemetry.disposeLog[0] == 20u && telemetry.disposeLog[1] == 10u,
+                       "Reinit Shutdown LIFO cleanup verified");
+            CHECK_TRUE(app->CurrentTick() == ticksToRun && app->CommittedTick() == ticksToRun,
+                       "Post-shutdown tick preserved for diagnostics before next re-Initialize");
+            CHECK_TRUE(!app->StepFixedTicks(1).IsOk() && !app->Tick(0.01).IsOk(),
+                       "StepFixedTicks/Tick rejected while Idle between reinit generations");
+
+            prevToken = genToken;
+            ++stats.reinitCycles;
+        }
+
+        app.Reset();
+        CHECK_TRUE(telemetry.livePluginInstances == 0 && telemetry.livePayloadBuffers == 0,
+                   "Zero live plugin instances/payloads after 64 same-app reinit cycles");
+        CHECK_TRUE(pluginAlloc.ActiveCount() == pluginActiveBefore,
+                   "Zero plugin allocator growth after 64 same-app reinit cycles");
+    }
+
     return true;
 }
 
@@ -1046,6 +1195,298 @@ bool RunFixedStepFailStopAndInputStress(TrackedAllocator& pluginAlloc, TrackedAl
     return true;
 }
 
+class SealAndShutdownPlugin final : public IPlugin {
+public:
+    SealAndShutdownPlugin(EngineApp* app, uint64_t* sealFailTick, uint64_t* shutdownAtCommitTick)
+        : m_app(app), m_sealFailTick(sealFailTick), m_shutdownAtCommitTick(shutdownAtCommitTick) {}
+
+    StringView Name() const override {
+        return "SealAndShutdown";
+    }
+
+    Result<void> Build(PluginContext& ctx) override {
+        Result<void> r = ctx.RegisterStageSystem(Stage::FixedUpdate, "seal_fixed", {OnFixed, this});
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::Update, "seal_update", {OnUpdate, this});
+        }
+        if (r) {
+            r = ctx.RegisterFixedStepCommit({OnCommit, this}, {OnRollback, this}, {OnSeal, this});
+        }
+        return r;
+    }
+
+    uint64_t committedHash = UINT64_C(14695981039346656037);
+    uint64_t candidateHash = UINT64_C(14695981039346656037);
+    uint32_t commits = 0;
+    uint32_t rollbacks = 0;
+    uint32_t sealCalls = 0;
+    uint64_t lastRollbackTick = 0;
+    ErrorCode lastRollbackCode = ErrorCode::Ok;
+    FrameTimeView lastFrameTime{};
+
+private:
+    static uint64_t Mix(uint64_t h, uint64_t v) noexcept {
+        h ^= v;
+        return h * UINT64_C(1099511628211);
+    }
+    static void OnFixed(void* p, float) {
+        auto& self = *static_cast<SealAndShutdownPlugin*>(p);
+        self.candidateHash = Mix(self.committedHash, self.m_app->CurrentTick() * UINT64_C(0x9E3779B97F4A7C15));
+    }
+    static Result<void> OnSeal(void* p, uint64_t attemptTick) {
+        auto& self = *static_cast<SealAndShutdownPlugin*>(p);
+        ++self.sealCalls;
+        if (!self.m_app->InCommitBoundary()) {
+            return Error{ErrorCode::InvalidState, "Stress", "onSeal outside commit boundary"};
+        }
+        if (self.m_sealFailTick && *self.m_sealFailTick == attemptTick) {
+            return Error{ErrorCode::VersionMismatch, "Stress", "injected seal refusal"};
+        }
+        return {};
+    }
+    static void OnCommit(void* p, uint64_t tick) {
+        auto& self = *static_cast<SealAndShutdownPlugin*>(p);
+        self.committedHash = self.candidateHash;
+        ++self.commits;
+        if (self.m_shutdownAtCommitTick && *self.m_shutdownAtCommitTick == tick) {
+            self.m_app->Shutdown();
+        }
+    }
+    static void OnRollback(void* p, uint64_t committedTick, Stage, Error err) {
+        auto& self = *static_cast<SealAndShutdownPlugin*>(p);
+        self.candidateHash = self.committedHash;
+        self.lastRollbackTick = committedTick;
+        self.lastRollbackCode = err.code;
+        ++self.rollbacks;
+    }
+    static void OnUpdate(void* p, float) {
+        auto& self = *static_cast<SealAndShutdownPlugin*>(p);
+        self.lastFrameTime = self.m_app->CurrentFrameTime();
+    }
+
+    EngineApp* m_app = nullptr;
+    uint64_t* m_sealFailTick = nullptr;
+    uint64_t* m_shutdownAtCommitTick = nullptr;
+};
+
+bool RunSealHitstopAndCheckpointStress(TrackedAllocator& pluginAlloc, TrackedAllocator& worldAlloc,
+                                       StressStats& stats) {
+    // 3B. onSeal rejection + retry, deferred Shutdown inside onCommit, TimeScale/Hitstop policies & FrameTimingRing.
+    {
+        pal::HeadlessHost host;
+        pal::PlatformHostServices services = host.Services();
+        services.memory = &pluginAlloc;
+
+        EngineConfig cfg{};
+        cfg.fixedDeltaSeconds = 0.01;
+        cfg.maxFrameDelta = 0.25;
+        cfg.maxSubSteps = 4;
+        cfg.headless = true;
+
+        auto runRef = [&](uint64_t& outHash) -> bool {
+            Unique<EngineApp> app = MakeUnique<EngineApp>(pluginAlloc.Context(), cfg);
+            CHECK_TRUE(static_cast<bool>(app) && app->Inject(services).IsOk(), "Seal ref app");
+            uint64_t noFail = 0;
+            uint64_t noShut = 0;
+            Unique<IPlugin> p = OwnTracked<SealAndShutdownPlugin>(pluginAlloc, app.Get(), &noFail, &noShut);
+            auto* plug = static_cast<SealAndShutdownPlugin*>(p.Get());
+            CHECK_TRUE(app->AddPlugin(std::move(p)).IsOk() && app->Initialize().IsOk(), "Seal ref init");
+            CHECK_TRUE(app->Tick(0.03).IsOk() && app->CommittedTick() == 3u && plug->commits == 3u,
+                       "Seal ref 3 ticks");
+            outHash = plug->committedHash;
+            app->Shutdown();
+            return true;
+        };
+
+        uint64_t refHash = 0;
+        CHECK_TRUE(runRef(refHash), "Seal reference run");
+
+        for (uint64_t failTick = 1u; failTick <= 3u; ++failTick) {
+            Unique<EngineApp> app = MakeUnique<EngineApp>(pluginAlloc.Context(), cfg);
+            CHECK_TRUE(static_cast<bool>(app) && app->Inject(services).IsOk(), "Seal fail app");
+            uint64_t sealFail = failTick;
+            uint64_t shutAt = 3u;
+            Unique<IPlugin> p = OwnTracked<SealAndShutdownPlugin>(pluginAlloc, app.Get(), &sealFail, &shutAt);
+            auto* plug = static_cast<SealAndShutdownPlugin*>(p.Get());
+            CHECK_TRUE(app->AddPlugin(std::move(p)).IsOk() && app->Initialize().IsOk(), "Seal fail init");
+
+            Result<void> failed = app->Tick(0.03);
+            CHECK_TRUE(!failed && failed.Code() == ErrorCode::VersionMismatch, "onSeal refusal returned VersionMismatch");
+            CHECK_TRUE(app->LastFrameReport().sealRejected && app->LastFrameReport().failedAttemptTick == failTick,
+                       "FrameReport marked sealRejected");
+            CHECK_TRUE(app->CurrentTick() == failTick - 1u && app->CommittedTick() == failTick - 1u,
+                       "onSeal refusal kept committed prefix unchanged");
+            CHECK_TRUE(plug->rollbacks == 1u && plug->lastRollbackTick == failTick - 1u &&
+                           plug->lastRollbackCode == ErrorCode::VersionMismatch,
+                       "onRollback invoked cleanly after onSeal refusal");
+            ++stats.sealRollbacksVerified;
+
+            sealFail = 0u;
+            Result<void> rec = app->Tick(0.0);
+            CHECK_TRUE(!rec && rec.Code() == ErrorCode::Canceled,
+                       "Deferred Shutdown inside onCommit returns Canceled after committing tick 3");
+            CHECK_TRUE(app->CommittedTick() == 3u && plug->commits == 3u && plug->committedHash == refHash,
+                       "Deferred Shutdown preserved tick 3 commit and exact hash");
+            CHECK_TRUE(!app->Published(), "App no longer Published after deferred Shutdown");
+            app->Shutdown();
+            CHECK_TRUE(app->Stopped(), "Final Shutdown completes cleanly after deferred Shutdown");
+            ++stats.deferredShutdownsVerified;
+        }
+
+        Unique<EngineApp> app = MakeUnique<EngineApp>(pluginAlloc.Context(), cfg);
+        CHECK_TRUE(static_cast<bool>(app) && app->Inject(services).IsOk(), "TimeScale app");
+        uint64_t noFail = 0;
+        uint64_t noShut = 0;
+        Unique<IPlugin> p = OwnTracked<SealAndShutdownPlugin>(pluginAlloc, app.Get(), &noFail, &noShut);
+        auto* plug = static_cast<SealAndShutdownPlugin*>(p.Get());
+        CHECK_TRUE(app->AddPlugin(std::move(p)).IsOk() && app->Initialize().IsOk(), "TimeScale init");
+
+        const double kNan = static_cast<double>(NAN);
+        const double kInf = static_cast<double>(INFINITY);
+        CHECK_TRUE(!app->SetTimeScale(kNan).IsOk() && !app->SetTimeScale(kInf).IsOk() &&
+                       !app->SetTimeScale(-0.1).IsOk() && !app->SetTimeScale(4.1).IsOk() &&
+                       fabs(app->TimeScale() - 1.0) <= 1e-12,
+                   "SetTimeScale rejects NaN/Inf/out-of-range fail-closed");
+        CHECK_TRUE(!app->SetMaxHitstopSeconds(0.0).IsOk() && !app->SetMaxHitstopSeconds(kNan).IsOk() &&
+                       !app->SetMaxHitstopSeconds(61.0).IsOk(),
+                   "SetMaxHitstopSeconds rejects non-positive/NaN/>60 fail-closed");
+        CHECK_TRUE(!app->TriggerHitstop(kNan).IsOk() && !app->TriggerHitstop(kInf).IsOk() &&
+                       !app->TriggerHitstop(-0.01).IsOk() &&
+                       !app->TriggerHitstop(0.01, static_cast<HitstopPolicy>(99)).IsOk() && !app->IsHitstopActive(),
+                   "TriggerHitstop rejects NaN/Inf/negative/invalid-policy fail-closed");
+        CHECK_TRUE(!app->Tick(kNan).IsOk() && !app->Tick(kInf).IsOk(), "EngineApp::Tick rejects NaN/Inf delta");
+
+        CHECK_TRUE(app->SetMaxHitstopSeconds(0.04).IsOk(), "SetMaxHitstopSeconds(0.04)");
+        CHECK_TRUE(app->TriggerHitstop(0.02, HitstopPolicy::ExtendMax).IsOk(), "Hitstop ExtendMax 0.02");
+        CHECK_TRUE(app->TriggerHitstop(0.01, HitstopPolicy::ExtendMax).IsOk() &&
+                       fabs(app->HitstopRemainingSeconds() - 0.02) <= 1e-6,
+                   "ExtendMax keeps larger remaining");
+        CHECK_TRUE(app->TriggerHitstop(0.03, HitstopPolicy::AccumulateClamped).IsOk() &&
+                       fabs(app->HitstopRemainingSeconds() - 0.04) <= 1e-6,
+                   "AccumulateClamped caps at maxHitstopSeconds");
+        CHECK_TRUE(app->TriggerHitstop(0.02, HitstopPolicy::Replace).IsOk() &&
+                       fabs(app->HitstopRemainingSeconds() - 0.02) <= 1e-6,
+                   "Replace sets exact duration");
+
+        CHECK_TRUE(app->Tick(0.01).IsOk() && app->CurrentTick() == 0u && app->LastFrameReport().wasHitstop &&
+                       fabsf(plug->lastFrameTime.visualDt) <= 1e-6f &&
+                       fabsf(plug->lastFrameTime.uiUnscaledDt - 0.01f) <= 1e-5f,
+                   "During hitstop gameplay freezes while uiUnscaledDt flows");
+        CHECK_TRUE(app->Tick(0.01).IsOk() && app->CurrentTick() == 0u && app->LastFrameReport().wasHitstop &&
+                       !app->IsHitstopActive(),
+                   "Expiring hitstop frame clears freeze without catch-up burst");
+        CHECK_TRUE(app->Tick(0.01).IsOk() && app->CurrentTick() == 1u && !app->LastFrameReport().wasHitstop,
+                   "Post-hitstop frame resumes normal stepping");
+
+        CHECK_TRUE(app->SetTimeScale(0.5).IsOk(), "SetTimeScale(0.5)");
+        CHECK_TRUE(app->Tick(0.01).IsOk() && app->CurrentTick() == 1u &&
+                       fabsf(app->InterpolationAlpha() - 0.5f) <= 1e-4f,
+                   "0.5x timeScale half-step");
+        CHECK_TRUE(app->Tick(0.01).IsOk() && app->CurrentTick() == 2u, "0.5x timeScale completes step");
+        CHECK_TRUE(app->SetTimeScale(2.0).IsOk(), "SetTimeScale(2.0)");
+        CHECK_TRUE(app->Tick(0.01).IsOk() && app->CurrentTick() == 4u, "2.0x timeScale runs 2 steps");
+
+        for (unsigned i = 0; i < 125u; ++i) {
+            CHECK_TRUE(app->Tick(0.001).IsOk(), "FrameTimingRing wraparound tick");
+        }
+        const FrameTimingSummary summary = app->FrameTimingStats(FrameTimingMetric::Total);
+        CHECK_TRUE(summary.sampleCount == FrameTimingRing::kCapacity && summary.p50Us <= summary.p95Us &&
+                       summary.p95Us <= summary.p99Us && summary.p99Us <= summary.maxUs &&
+                       app->FrameTiming()->TotalRecorded() >= 130u && app->FrameTiming()->HitstopFrameCount() == 0u,
+                   "FrameTimingRing wraparound and percentile monotonicity");
+        app->ResetFrameTiming();
+        CHECK_TRUE(app->FrameTiming()->IsEmpty() && app->FrameTimingStats().sampleCount == 0u,
+                   "ResetFrameTiming clears ring");
+        ++stats.timescaleChecksVerified;
+
+        app->Shutdown();
+    }
+
+    // 3C. SceneWorld CaptureStep / RestoreStep transactional rollback, single-use guard & WorldManager::Replace.
+    {
+        WorldManager mgr(worldAlloc.Context(), kSessionId, UINT64_C(0x100000001));
+        Result<WorldKey> created = mgr.Create(64u);
+        CHECK_TRUE(created.IsOk(), "Create world for CaptureStep/RestoreStep");
+        const WorldKey wk = created.Value();
+        SceneWorld* w = mgr.Find(wk);
+        CHECK_TRUE(w != nullptr && w->Reserve2DComponents(64u).IsOk(), "Reserve2DComponents for checkpoint");
+
+        Result<EntityHandle> root = w->Spawn({700, 1}, {10, {}}, Transform2D::Translation({3.0f, 4.0f}));
+        Result<EntityHandle> child = w->Spawn({700, 2}, {25, {700, 1}}, Transform2D::Translation({1.0f, -2.0f}));
+        CHECK_TRUE(root.IsOk() && child.IsOk() && w->SetParent(child.Value(), root.Value()).IsOk(),
+                   "Spawn checkpoint hierarchy");
+        MetaComponent meta{};
+        meta.kind = 9u;
+        meta.flags = 0x5u;
+        Sprite2DComponent spr{};
+        spr.textureAssetId = 777u;
+        EntityPropsComponent props{};
+        props.hp = 120;
+        CHECK_TRUE(w->SetMeta(child.Value(), meta).IsOk() && w->SetSprite2D(child.Value(), spr).IsOk() &&
+                       w->SetEntityProps(child.Value(), props).IsOk() && w->Refresh().IsOk() &&
+                       w->CapturePrevTransforms().IsOk(),
+                   "Populate 2D pools & refresh before CaptureStep");
+
+        Result<scene::Bytes> beforeCanon = scene::Canonical(*w, worldAlloc.Context());
+        CHECK_TRUE(beforeCanon.IsOk(), "Canonical before CaptureStep");
+
+        Array<scene::StepEntityState> scratch(worldAlloc.Context());
+        CHECK_TRUE(scratch.Reserve(64u), "Reserve step checkpoint scratch");
+        scene::StepCheckpoint cp{};
+        CHECK_TRUE(w->CaptureStep(cp, scratch).IsOk(), "SceneWorld::CaptureStep");
+        const scene::StepCheckpoint aliasCopy = cp;
+
+        CHECK_TRUE(w->Destroy({wk, child.Value()}).IsOk(), "Queue pending destroy");
+        scene::StepCheckpoint rejectedCp{};
+        CHECK_TRUE(!w->CaptureStep(rejectedCp, scratch).IsOk(), "CaptureStep rejects world with pending commands");
+
+        CHECK_TRUE(w->Commit().IsOk(), "Commit destructive mutation");
+        Result<EntityHandle> extra = w->Spawn({700, 99}, {999, {}}, Transform2D::Translation({50.0f, 60.0f}));
+        CHECK_TRUE(extra.IsOk() && w->SetLocal(root.Value(), Transform2D::Translation({-99.0f, 88.0f})).IsOk(),
+                   "Mutate post-checkpoint world");
+
+        CHECK_TRUE(w->RestoreStep(cp, scratch).IsOk(), "SceneWorld::RestoreStep");
+        Result<scene::Bytes> afterCanon = scene::Canonical(*w, worldAlloc.Context());
+        CHECK_TRUE(afterCanon.IsOk(), "Canonical after RestoreStep");
+        Result<Optional<scene::Difference>> diff =
+            scene::Compare(beforeCanon.Value().AsSpan(), afterCanon.Value().AsSpan());
+        CHECK_TRUE(diff.IsOk() && !diff.Value().HasValue(), "RestoreStep canonical state byte-identical");
+        CHECK_TRUE(w->Entities().AliveCount() == 2u && w->Entities().IsAlive(child.Value()) &&
+                       !w->Entities().IsAlive(extra.Value()),
+                   "RestoreStep restored exact alive/dead entity set");
+        CHECK_TRUE(w->GetMeta(child.Value()) != nullptr && w->GetMeta(child.Value())->kind == 9u &&
+                       w->GetSprite2D(child.Value()) != nullptr && w->GetSprite2D(child.Value())->textureAssetId == 777u &&
+                       w->GetEntityProps(child.Value()) != nullptr && w->GetEntityProps(child.Value())->hp == 120,
+                   "RestoreStep restored 2D component pools");
+
+        scene::StepCheckpoint aliasMut = aliasCopy;
+        CHECK_TRUE(!w->RestoreStep(cp, scratch).IsOk() && !w->RestoreStep(aliasMut, scratch).IsOk(),
+                   "RestoreStep single-use consumption blocks replay and alias copies");
+
+        Result<WorldKey> nextKey = mgr.NextReplacementKey(wk);
+        CHECK_TRUE(nextKey.IsOk() && nextKey.Value() != wk, "NextReplacementKey");
+        Unique<SceneWorld> badCand = MakeUnique<SceneWorld>(worldAlloc.Context(), wk, worldAlloc.Context(), 64u);
+        CHECK_TRUE(static_cast<bool>(badCand) && badCand->Initialize().IsOk(), "Init mismatched replacement");
+        CHECK_TRUE(!mgr.Replace(wk, badCand).IsOk() && mgr.Find(wk) == w,
+                   "Replace rejects wrong candidate WorldKey without dropping current world");
+        badCand.Reset();
+
+        Unique<SceneWorld> goodCand =
+            MakeUnique<SceneWorld>(worldAlloc.Context(), nextKey.Value(), worldAlloc.Context(), 64u);
+        CHECK_TRUE(static_cast<bool>(goodCand) && goodCand->Initialize().IsOk() &&
+                       goodCand->Spawn({701, 1}, {55, {}}).IsOk(),
+                   "Init valid replacement candidate");
+        Result<WorldKey> replaced = mgr.Replace(wk, goodCand);
+        CHECK_TRUE(replaced.IsOk() && replaced.Value() == nextKey.Value() && mgr.Find(wk) == nullptr &&
+                       mgr.Find(replaced.Value()) != nullptr && mgr.Find(replaced.Value())->Entities().AliveCount() == 1u,
+                   "WorldManager::Replace atomically swaps world and invalidates old key");
+        CHECK_TRUE(mgr.Stop(replaced.Value()).IsOk(), "Stop replaced world");
+        ++stats.stepCheckpointsVerified;
+    }
+
+    return true;
+}
+
 } // namespace
 } // namespace nova::runtime_stress
 
@@ -1076,6 +1517,9 @@ int main() {
         return 1;
     }
     if (!RunFixedStepFailStopAndInputStress(pluginAlloc, inputAlloc, stats)) {
+        return 1;
+    }
+    if (!RunSealHitstopAndCheckpointStress(pluginAlloc, worldAlloc, stats)) {
         return 1;
     }
 
@@ -1120,9 +1564,11 @@ int main() {
     }
 
     printf("FUZZ03_PASS deferred_cycles=%llu deferred_committed=%llu deferred_overflows=%llu "
-           "event_cycles=%llu event_overflows=%llu lifecycle_cycles=%llu mid_build_recovered=%llu "
-           "cancel_recovered=%llu unload_guards=%llu graph_faults=%llu oom_recovered=%llu "
-           "refcount_snaps=%llu failstop_recovered=%llu clock_checks=%llu input_checks=%llu "
+           "event_cycles=%llu event_overflows=%llu lifecycle_cycles=%llu reinit_cycles=%llu "
+           "mid_build_recovered=%llu cancel_recovered=%llu unload_guards=%llu graph_faults=%llu "
+           "oom_recovered=%llu refcount_snaps=%llu failstop_recovered=%llu seal_rollbacks=%llu "
+           "deferred_shutdowns=%llu timescale_checks=%llu step_checkpoints=%llu clock_checks=%llu "
+           "input_checks=%llu checks=%llu "
            "world_allocs=%llu world_frees=%llu plugin_allocs=%llu plugin_frees=%llu "
            "input_allocs=%llu input_frees=%llu "
            "peak_active_bytes=%llu active_bytes=%llu reserved_bytes=%llu failures_recorded=%llu\n",
@@ -1132,6 +1578,7 @@ int main() {
            static_cast<unsigned long long>(stats.eventCycles),
            static_cast<unsigned long long>(stats.eventOverflowsRejected),
            static_cast<unsigned long long>(stats.lifecycleCycles),
+           static_cast<unsigned long long>(stats.reinitCycles),
            static_cast<unsigned long long>(stats.midBuildFailuresRecovered),
            static_cast<unsigned long long>(stats.cancelUnwindsRecovered),
            static_cast<unsigned long long>(stats.unloadGuardsVerified),
@@ -1139,8 +1586,13 @@ int main() {
            static_cast<unsigned long long>(stats.oomFaultsRecovered),
            static_cast<unsigned long long>(stats.refcountSnapshotsVerified),
            static_cast<unsigned long long>(stats.failStopRecovered),
+           static_cast<unsigned long long>(stats.sealRollbacksVerified),
+           static_cast<unsigned long long>(stats.deferredShutdownsVerified),
+           static_cast<unsigned long long>(stats.timescaleChecksVerified),
+           static_cast<unsigned long long>(stats.stepCheckpointsVerified),
            static_cast<unsigned long long>(stats.clockChecksVerified),
            static_cast<unsigned long long>(stats.inputChecksVerified),
+           static_cast<unsigned long long>(g_checksPassed),
            static_cast<unsigned long long>(worldAlloc.TotalAllocs()),
            static_cast<unsigned long long>(worldAlloc.TotalFrees()),
            static_cast<unsigned long long>(pluginAlloc.TotalAllocs()),

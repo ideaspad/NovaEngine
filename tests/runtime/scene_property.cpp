@@ -2,6 +2,7 @@
 // and delta-debugging (ddmin) sequence minimizer for NovaEngine Scene Runtime.
 // Strict ADR-0012 no-STL compliance.
 
+#include <prefab/prefab.hpp>
 #include <snapshot/snapshot.hpp>
 #include <world/world.hpp>
 
@@ -46,7 +47,10 @@ enum class OpKind : uint8_t {
     CrossWorldProbe = 13,
     RecycleWorld = 14,
     SnapshotCheck = 15,
+    JsonRestoreRoundtrip = 16,
+    PrefabFuzz = 17,
 };
+constexpr unsigned kOpKindCount = 18;
 
 struct FuzzOp {
     OpKind kind = OpKind::Spawn;
@@ -58,7 +62,7 @@ struct FuzzOp {
 
 struct OpCounters {
     uint64_t total = 0;
-    uint64_t byKind[16]{};
+    uint64_t byKind[kOpKindCount]{};
     uint64_t cyclesRejected = 0;
     uint64_t singularRejected = 0;
     uint64_t staleRejected = 0;
@@ -69,6 +73,11 @@ struct OpCounters {
     uint64_t cascadeDestroyed = 0;
     uint64_t snapshotsVerified = 0;
     uint64_t factoryFailuresRejected = 0;
+    uint64_t malformedSnapshotsRejected = 0;
+    uint64_t snapshotRestoresVerified = 0;
+    uint64_t prefabsInstantiated = 0;
+    uint64_t prefabRollbacksVerified = 0;
+    uint64_t subtreeKeepWorldVerified = 0;
 };
 
 struct OracleEntity {
@@ -291,7 +300,12 @@ public:
         mix(m_counters.worldRecycles);
         mix(m_counters.cascadeDestroyed);
         mix(m_counters.snapshotsVerified);
-        for (unsigned k = 0; k < 16; ++k) {
+        mix(m_counters.malformedSnapshotsRejected);
+        mix(m_counters.snapshotRestoresVerified);
+        mix(m_counters.prefabsInstantiated);
+        mix(m_counters.prefabRollbacksVerified);
+        mix(m_counters.subtreeKeepWorldVerified);
+        for (unsigned k = 0; k < kOpKindCount; ++k) {
             mix(m_counters.byKind[k]);
         }
         for (unsigned s = 0; s < kTrackedWorlds; ++s) {
@@ -320,7 +334,7 @@ public:
         }
         const unsigned ws = op.worldSlot % kTrackedWorlds;
         ++m_counters.total;
-        ++m_counters.byKind[static_cast<unsigned>(op.kind) & 15u];
+        ++m_counters.byKind[static_cast<unsigned>(op.kind) % kOpKindCount];
 
         switch (op.kind) {
         case OpKind::Spawn:
@@ -371,11 +385,18 @@ public:
         case OpKind::SnapshotCheck:
             DoSnapshotCheck(ws, step, fail);
             break;
+        case OpKind::JsonRestoreRoundtrip:
+            DoJsonRestoreRoundtrip(ws, op, step, fail);
+            break;
+        case OpKind::PrefabFuzz:
+            DoPrefabFuzz(ws, op, step, fail);
+            break;
         }
 
         if (!fail.failed && m_slots[ws].key != 0) {
             const bool checkMatrices = (step % 16u == 0u) || op.kind == OpKind::ReparentKeepWorld ||
-                                       op.kind == OpKind::Commit || op.kind == OpKind::SetLocal;
+                                       op.kind == OpKind::Commit || op.kind == OpKind::SetLocal ||
+                                       op.kind == OpKind::JsonRestoreRoundtrip || op.kind == OpKind::PrefabFuzz;
             VerifyWorldInvariants(ws, step, checkMatrices, fail);
         }
         if (!fail.failed && m_injectFault) {
@@ -877,7 +898,27 @@ private:
         }
         const EntityHandle parent = (op.b % 4u == 0u) ? EntityHandle{} : slot.oracle.PickAlive(op.b);
         const bool wouldCycle = parent.IsValid() && slot.oracle.IsAncestorOrSelf(child, parent);
-        const Transform2D expectedWorld = slot.oracle.ComputeWorldMatrix(child);
+
+        // Capture expected world matrices for child AND every alive descendant in its subtree.
+        struct SubtreeExpect {
+            EntityHandle handle{};
+            Transform2D world{};
+        };
+        Array<SubtreeExpect> subtree(m_alloc.Context());
+        if (!subtree.Reserve(16u)) {
+            SetFailure(fail, step, "subtree expectation reserve failed");
+            return;
+        }
+        for (unsigned i = 0; i < kMaxEntities; ++i) {
+            const OracleEntity& e = slot.oracle.entities[i];
+            if (e.alive && slot.oracle.IsAncestorOrSelf(child, e.handle)) {
+                if (subtree.Size() == subtree.Capacity() && !subtree.Reserve(subtree.Capacity() * 2u)) {
+                    SetFailure(fail, step, "subtree expectation grow failed");
+                    return;
+                }
+                (void)subtree.TryPushBack({e.handle, slot.oracle.ComputeWorldMatrix(e.handle)});
+            }
+        }
 
         Result<void> res = world->ReparentKeepWorld(child, parent);
         if (wouldCycle) {
@@ -902,9 +943,15 @@ private:
             SetFailure(fail, step, "child missing from hierarchy after ReparentKeepWorld");
             return;
         }
-        if (!ApproxTransform(hc->worldMatrix, expectedWorld, 1e-2f)) {
-            SetFailure(fail, step, "ReparentKeepWorld did not preserve world transform");
-            return;
+        for (size_t i = 0; i < subtree.Size(); ++i) {
+            const HierarchyComponent* shc = world->Tree().Get(subtree.Data()[i].handle);
+            if (!shc || !ApproxTransform(shc->worldMatrix, subtree.Data()[i].world, 1e-2f)) {
+                SetFailure(fail, step, "ReparentKeepWorld did not preserve full subtree world transform");
+                return;
+            }
+        }
+        if (subtree.Size() > 1u) {
+            ++m_counters.subtreeKeepWorldVerified;
         }
         slot.oracle.entities[child.Index()].parent = parent;
         slot.oracle.entities[child.Index()].local = hc->local;
@@ -922,21 +969,27 @@ private:
             slot.oracle.IsAncestorOrSelf(child, parent) || slot.oracle.entities[child.Index()].parent == parent) {
             return;
         }
-        const Transform2D savedParentLocal = slot.oracle.entities[parent.Index()].local;
+        // Optionally corrupt an ancestor of `parent` instead of `parent` itself to test chain singularity.
+        EntityHandle singularTarget = parent;
+        const EntityHandle grandParent = slot.oracle.entities[parent.Index()].parent;
+        if (grandParent.IsValid() && (op.param & 1) != 0) {
+            singularTarget = grandParent;
+        }
+        const Transform2D savedTargetLocal = slot.oracle.entities[singularTarget.Index()].local;
         const EntityHandle savedChildParent = slot.oracle.entities[child.Index()].parent;
         const Transform2D savedChildLocal = slot.oracle.entities[child.Index()].local;
 
-        Result<void> setZero = world->SetLocal(parent, Transform2D::Scaling({0.0f, 0.0f}));
+        Result<void> setZero = world->SetLocal(singularTarget, Transform2D::Scaling({0.0f, 0.0f}));
         if (!setZero) {
             SetFailure(fail, step, "SetLocal singular setup failed");
             return;
         }
         Result<void> rep = world->ReparentKeepWorld(child, parent);
-        // Always restore parent's invertible local transform so subsequent ops stay well-conditioned.
-        (void)world->SetLocal(parent, savedParentLocal);
+        // Always restore invertible local transform so subsequent ops stay well-conditioned.
+        (void)world->SetLocal(singularTarget, savedTargetLocal);
 
         if (rep || rep.Code() != ErrorCode::SingularMatrix) {
-            SetFailure(fail, step, "ReparentKeepWorld did not reject singular parent with SingularMatrix");
+            SetFailure(fail, step, "ReparentKeepWorld did not reject singular parent/ancestor with SingularMatrix");
             return;
         }
         const HierarchyComponent* hc = world->Tree().Get(child);
@@ -1152,6 +1205,368 @@ private:
         ++m_counters.snapshotsVerified;
     }
 
+    void DoJsonRestoreRoundtrip(unsigned ws, const FuzzOp& op, uint32_t step, FailureInfo& fail) {
+        WorldSlot& slot = m_slots[ws];
+        if (slot.key == 0) {
+            return;
+        }
+        SceneWorld* world = m_manager.Find(slot.key);
+        if (!world) {
+            return;
+        }
+        Result<scene::Bytes> beforeCanon = scene::Canonical(*world, m_alloc.Context());
+        if (!beforeCanon) {
+            SetFailure(fail, step, "Canonical failed before JsonRestoreRoundtrip");
+            return;
+        }
+        Result<String> encoded = scene::Encode(*world, m_alloc.Context());
+        if (!encoded) {
+            SetFailure(fail, step, "scene::Encode failed in JsonRestoreRoundtrip");
+            return;
+        }
+
+        // 1) Inject a randomized malformed JSON snapshot and verify fail-closed rollback leaves live world intact.
+        String badJson(m_alloc.Context());
+        StringView badView{};
+        char nulBuf[32]{};
+        const unsigned variant = op.a % 7u;
+        if (variant == 0u) {
+            const size_t cut = encoded.Value().Size() / 2u;
+            badView = encoded.Value().View().Substr(0, cut);
+        } else if (variant == 1u) {
+            (void)badJson.TryAssign("{\"schema\":99,\"entities\":[]}");
+            badView = badJson.View();
+        } else if (variant == 2u) {
+            (void)badJson.TryAssign(encoded.Value().View());
+            (void)badJson.TryAppend(" trailing");
+            badView = badJson.View();
+        } else if (variant == 3u) {
+            memcpy(nulBuf, "{\"schema\":1,\"entities\":[]}", 26);
+            nulBuf[12] = '\0';
+            badView = StringView(nulBuf, 26);
+        } else if (variant == 4u) {
+            static const char kBadUtf8[] = {'{', '"', 's', 'c', 'h', 'e', 'm', 'a', '"', ':', '1',
+                                            static_cast<char>(0xFF), static_cast<char>(0xFE), '}'};
+            badView = StringView(kBadUtf8, sizeof(kBadUtf8));
+        } else if (variant == 5u) {
+            (void)badJson.TryAssign(
+                "{\"schema\":1,\"entities\":[{\"uuid\":\"00000000-0000-0000-0000-000000000001\","
+                "\"parent\":\"00000000-0000-0000-0000-000000000001\",\"target\":null,"
+                "\"score\":1,\"local\":[1,0,0,0,1,0]}]}");
+            badView = badJson.View();
+        } else {
+            (void)badJson.TryAssign(
+                "{\"schema\":1,\"entities\":[{\"uuid\":\"00000000-0000-0000-0000-000000000001\","
+                "\"parent\":\"00000000-0000-0000-0000-000000000099\",\"target\":null,"
+                "\"score\":1,\"local\":[1,0,0,0,1,0]}]}");
+            badView = badJson.View();
+        }
+        Result<WorldKey> badRestore = m_manager.Restore(slot.key, badView);
+        if (badRestore) {
+            SetFailure(fail, step, "WorldManager::Restore accepted malformed JSON snapshot");
+            return;
+        }
+        if (m_manager.Find(slot.key) != world) {
+            SetFailure(fail, step, "Failed WorldManager::Restore altered live world slot");
+            return;
+        }
+        Result<scene::Bytes> afterFailCanon = scene::Canonical(*world, m_alloc.Context());
+        if (!afterFailCanon) {
+            SetFailure(fail, step, "Canonical failed after rejected Restore");
+            return;
+        }
+        Result<Optional<scene::Difference>> failDiff =
+            scene::Compare(beforeCanon.Value().AsSpan(), afterFailCanon.Value().AsSpan());
+        if (!failDiff || failDiff.Value().HasValue()) {
+            SetFailure(fail, step, "Failed WorldManager::Restore mutated live world state");
+            return;
+        }
+        ++m_counters.malformedSnapshotsRejected;
+
+        // 2) If world has no pending commands, perform a live valid Restore and verify canonical equality + oracle sync.
+        if (!world->Pending().IsEmpty()) {
+            return;
+        }
+        struct SavedExtra {
+            EntityUUID uuid{};
+            ExtraComponent comp{};
+        };
+        Array<SavedExtra> savedExtras(m_alloc.Context());
+        if (slot.oracle.extraCount > 0u) {
+            if (!savedExtras.Reserve(slot.oracle.extraCount)) {
+                SetFailure(fail, step, "savedExtras reserve failed");
+                return;
+            }
+            for (unsigned i = 0; i < kMaxEntities; ++i) {
+                if (slot.oracle.entities[i].alive && slot.oracle.entities[i].hasExtra) {
+                    (void)savedExtras.TryPushBack({slot.oracle.entities[i].uuid, slot.oracle.entities[i].extra});
+                }
+            }
+        }
+        const WorldKey oldKey = slot.key;
+        const EntityHandle sampleAlive = slot.oracle.PickAlive(0);
+        const unsigned remainingExtra = slot.oracle.extraCount;
+        slot.extraPool.Reset();
+        slot.oracle.expectedUnbinds += remainingExtra;
+        if (slot.unbindCallbacks != slot.oracle.expectedUnbinds) {
+            SetFailure(fail, step, "ComponentPool unbind mismatch before live Restore");
+            return;
+        }
+
+        Result<WorldKey> restoredKey = m_manager.Restore(oldKey, encoded.Value().View());
+        if (!restoredKey || restoredKey.Value() == oldKey || m_manager.Find(oldKey) != nullptr) {
+            SetFailure(fail, step, "Valid WorldManager::Restore failed or kept old WorldKey");
+            return;
+        }
+        SceneWorld* restored = m_manager.Find(restoredKey.Value());
+        if (!restored) {
+            SetFailure(fail, step, "WorldManager::Find failed for newly restored WorldKey");
+            return;
+        }
+        Result<scene::Bytes> afterCanon = scene::Canonical(*restored, m_alloc.Context());
+        if (!afterCanon) {
+            SetFailure(fail, step, "Canonical failed after valid Restore");
+            return;
+        }
+        Result<Optional<scene::Difference>> cmp =
+            scene::Compare(beforeCanon.Value().AsSpan(), afterCanon.Value().AsSpan());
+        if (!cmp || cmp.Value().HasValue()) {
+            SetFailure(fail, step, "Valid JSON Encode+Restore altered canonical world bytes");
+            return;
+        }
+
+        slot.key = restoredKey.Value();
+        slot.destroyCallbacks = 0;
+        slot.unbindCallbacks = 0;
+        restored->onDestroy = Callback<void(EntityUUID)>{&OnWorldDestroy, &slot};
+        slot.extraPool = MakeUnique<ComponentPool<ExtraComponent>>(
+            m_alloc.Context(), restored->Entities(), m_alloc.Context(),
+            ComponentPool<ExtraComponent>::Unbind{&OnExtraUnbind, &slot});
+        if (!slot.extraPool || !slot.extraPool->Reserve(kMaxEntities)) {
+            SetFailure(fail, step, "ComponentPool re-create failed after Restore");
+            return;
+        }
+        slot.oracle.Reset(slot.key);
+        for (unsigned i = 0; i < kMaxEntities; ++i) {
+            const EntityHandle h = restored->Entities().At(i);
+            if (!h.IsValid()) {
+                continue;
+            }
+            const HierarchyComponent* hc = restored->Tree().Get(h);
+            const Attributes* attr = restored->Data(h);
+            if (!hc || !attr) {
+                SetFailure(fail, step, "Restored entity missing hierarchy or attributes");
+                return;
+            }
+            OracleEntity& oe = slot.oracle.entities[h.Index()];
+            oe.alive = true;
+            oe.pendingDestroy = false;
+            oe.handle = h;
+            oe.uuid = restored->Id(h);
+            oe.score = attr->score;
+            oe.target = attr->target;
+            oe.parent = hc->parent;
+            oe.local = hc->local;
+            ++slot.oracle.aliveCount;
+        }
+        for (size_t i = 0; i < savedExtras.Size(); ++i) {
+            const EntityHandle h = restored->Resolve(savedExtras.Data()[i].uuid);
+            if (!h.IsValid() || !slot.extraPool->Add(h, savedExtras.Data()[i].comp)) {
+                SetFailure(fail, step, "Failed to re-attach ExtraComponent after Restore");
+                return;
+            }
+            slot.oracle.entities[h.Index()].hasExtra = true;
+            slot.oracle.entities[h.Index()].extra = savedExtras.Data()[i].comp;
+            ++slot.oracle.extraCount;
+        }
+        PushRetired({oldKey, sampleAlive}, true);
+        ++m_counters.snapshotRestoresVerified;
+    }
+
+    void DoPrefabFuzz(unsigned ws, const FuzzOp& op, uint32_t step, FailureInfo& fail) {
+        if (!EnsureWorld(ws, step, fail)) {
+            return;
+        }
+        WorldSlot& slot = m_slots[ws];
+        SceneWorld* world = m_manager.Find(slot.key);
+        if (!world || !world->Pending().IsEmpty() || slot.oracle.aliveCount + 4u > kMaxLivePerWorld) {
+            return;
+        }
+
+        scene::PrefabLibrary library(m_alloc.Context());
+        // Leaf prefab (id = 200)
+        scene::PrefabAsset leafAsset(m_alloc.Context(), 200u, 1u);
+        scene::PrefabNode leafNode(m_alloc.Context());
+        leafNode.nodeId = 1u;
+        (void)leafNode.name.TryAssign("leaf");
+        (void)leafNode.tag.TryAssign("fuzz_leaf");
+        leafNode.local = MakeInvertibleTransform(op.param ^ 0x55);
+        leafNode.score = (op.param % 17);
+        (void)leafNode.SetField(101u, scene::PrefabValue::FromInt64(op.param));
+        if (!leafAsset.AddNode(std::move(leafNode)) || !library.Register(std::move(leafAsset))) {
+            SetFailure(fail, step, "PrefabFuzz register leaf prefab failed");
+            return;
+        }
+        // Root prefab (id = 100) containing root + child referencing root and nesting leaf prefab 200
+        scene::PrefabAsset rootAsset(m_alloc.Context(), 100u, 1u);
+        scene::PrefabNode rNode(m_alloc.Context());
+        rNode.nodeId = 1u;
+        (void)rNode.name.TryAssign("root");
+        rNode.local = MakeInvertibleTransform(op.param);
+        rNode.score = 3;
+        (void)rNode.SetField(100u, scene::PrefabValue::FromBool((op.param & 1) != 0));
+        scene::PrefabNode cNode(m_alloc.Context());
+        cNode.nodeId = 2u;
+        cNode.parentNodeId = 1u;
+        cNode.targetNodeId = 1u;
+        cNode.nestedPrefabId = 200u;
+        (void)cNode.name.TryAssign("child");
+        cNode.local = MakeInvertibleTransform(op.param + 7);
+        cNode.score = 5;
+        if (!rootAsset.AddNode(std::move(rNode)) || !rootAsset.AddNode(std::move(cNode)) ||
+            !library.Register(std::move(rootAsset))) {
+            SetFailure(fail, step, "PrefabFuzz register root prefab failed");
+            return;
+        }
+
+        // 1) Inject malformed prefab / override and assert atomic rollback (zero mutations, zero onDestroy).
+        const uint32_t aliveBefore = world->Entities().AliveCount();
+        const uint64_t destroysBefore = slot.destroyCallbacks;
+        Result<scene::Bytes> beforeCanon = scene::Canonical(*world, m_alloc.Context());
+        if (!beforeCanon) {
+            SetFailure(fail, step, "Canonical before PrefabFuzz fault failed");
+            return;
+        }
+        scene::PrefabReport report(m_alloc.Context());
+        const unsigned faultKind = op.a % 4u;
+        if (faultKind == 0u) {
+            scene::PrefabInstantiateOptions opts{};
+            opts.instanceId = m_nextPrefabInstance + 1u;
+            Result<scene::PrefabInstance> bad = scene::InstantiatePrefab(*world, library, 9999u, opts, &report);
+            if (bad || report.conflicts.IsEmpty()) {
+                SetFailure(fail, step, "Missing prefabId was not rejected");
+                return;
+            }
+        } else if (faultKind == 1u) {
+            auto badOv = scene::PrefabOverride::MakeScore(m_alloc.Context(), "root/missing_node", 42);
+            if (!badOv) {
+                SetFailure(fail, step, "MakeScore OOM");
+                return;
+            }
+            scene::PrefabOverride ovs[1]{};
+            ovs[0] = std::move(badOv.Value());
+            scene::PrefabInstantiateOptions opts{};
+            opts.instanceId = m_nextPrefabInstance + 1u;
+            opts.overrides = Span<const scene::PrefabOverride>(ovs, 1u);
+            Result<scene::PrefabInstance> bad = scene::InstantiatePrefab(*world, library, 100u, opts, &report);
+            if (bad || report.conflicts.IsEmpty()) {
+                SetFailure(fail, step, "Missing override node path was not rejected");
+                return;
+            }
+        } else if (faultKind == 2u) {
+            auto badOv = scene::PrefabOverride::MakeField(m_alloc.Context(), "root", 100u,
+                                                          scene::PrefabValue::FromInt64(999));
+            if (!badOv) {
+                SetFailure(fail, step, "MakeField OOM");
+                return;
+            }
+            scene::PrefabOverride ovs[1]{};
+            ovs[0] = std::move(badOv.Value());
+            scene::PrefabInstantiateOptions opts{};
+            opts.instanceId = m_nextPrefabInstance + 1u;
+            opts.overrides = Span<const scene::PrefabOverride>(ovs, 1u);
+            Result<scene::PrefabInstance> bad = scene::InstantiatePrefab(*world, library, 100u, opts, &report);
+            if (bad || report.conflicts.IsEmpty()) {
+                SetFailure(fail, step, "Type-mismatched field override was not rejected");
+                return;
+            }
+        } else {
+            scene::PrefabBatchSpawnItem dupBatch[2]{};
+            dupBatch[0].prefabId = 100u;
+            dupBatch[0].instanceId = m_nextPrefabInstance + 1u;
+            dupBatch[0].uuidSalt = UINT64_C(0xF02B0000) + ws;
+            dupBatch[1] = dupBatch[0];
+            Result<Array<scene::PrefabInstance>> bad =
+                scene::SpawnPrefabBatch(*world, library, Span<const scene::PrefabBatchSpawnItem>(dupBatch, 2u), &report);
+            if (bad || report.conflicts.IsEmpty()) {
+                SetFailure(fail, step, "Duplicate UUID SpawnPrefabBatch was not rejected");
+                return;
+            }
+        }
+        Result<scene::Bytes> afterFaultCanon = scene::Canonical(*world, m_alloc.Context());
+        if (!afterFaultCanon) {
+            SetFailure(fail, step, "Canonical after PrefabFuzz fault failed");
+            return;
+        }
+        Result<Optional<scene::Difference>> faultDiff =
+            scene::Compare(beforeCanon.Value().AsSpan(), afterFaultCanon.Value().AsSpan());
+        if (world->Entities().AliveCount() != aliveBefore || slot.destroyCallbacks != destroysBefore || !faultDiff ||
+            faultDiff.Value().HasValue()) {
+            SetFailure(fail, step, "Failed Prefab instantiation did not roll back atomically");
+            return;
+        }
+        ++m_counters.prefabRollbacksVerified;
+
+        // 2) Instantiate valid nested prefab with overrides into live world and sync oracle.
+        auto scoreOv = scene::PrefabOverride::MakeScore(m_alloc.Context(), "root/child", (op.param % 50) + 10);
+        if (!scoreOv) {
+            SetFailure(fail, step, "Valid MakeScore OOM");
+            return;
+        }
+        scene::PrefabOverride ovs[1]{};
+        ovs[0] = std::move(scoreOv.Value());
+        scene::PrefabInstantiateOptions opts{};
+        opts.instanceId = ++m_nextPrefabInstance;
+        opts.uuidSalt = UINT64_C(0xF02B0000) + ws;
+        if (slot.oracle.aliveCount > 0u && (op.b & 1u) != 0u) {
+            opts.parentHandle = slot.oracle.PickAlive(op.b);
+        }
+        opts.rootTransform.Emplace(MakeInvertibleTransform(op.param + 3));
+        opts.overrides = Span<const scene::PrefabOverride>(ovs, 1u);
+
+        report.Clear();
+        Result<scene::PrefabInstance> inst = scene::InstantiatePrefab(*world, library, 100u, opts, &report);
+        if (!inst || inst.Value().SpawnedCount() != 3u) {
+            SetFailure(fail, step, "Valid nested InstantiatePrefab failed");
+            return;
+        }
+        const scene::InstantiatedNode* rootNode = inst.Value().FindByPath("root");
+        const scene::InstantiatedNode* childNode = inst.Value().FindByPath("root/child");
+        const scene::InstantiatedNode* leafInst = inst.Value().FindByPath("root/child/leaf");
+        if (!rootNode || !childNode || !leafInst || childNode->targetUuid != rootNode->uuid ||
+            childNode->score != (op.param % 50) + 10) {
+            SetFailure(fail, step, "Instantiated prefab node remapping or override mismatch");
+            return;
+        }
+        const Span<const scene::InstantiatedNode> nodes = inst.Value().Nodes();
+        for (size_t i = 0; i < nodes.Size(); ++i) {
+            const scene::InstantiatedNode& n = nodes[i];
+            const HierarchyComponent* hc = world->Tree().Get(n.handle);
+            const Attributes* attr = world->Data(n.handle);
+            if (!hc || !attr || hc->parent != n.parentHandle || world->Id(n.handle) != n.uuid) {
+                SetFailure(fail, step, "Instantiated prefab node inconsistent with live SceneWorld");
+                return;
+            }
+            OracleEntity& oe = slot.oracle.entities[n.handle.Index()];
+            if (oe.alive) {
+                SetFailure(fail, step, "InstantiatePrefab collided with live oracle slot");
+                return;
+            }
+            oe.alive = true;
+            oe.pendingDestroy = false;
+            oe.handle = n.handle;
+            oe.uuid = n.uuid;
+            oe.score = attr->score;
+            oe.target = attr->target;
+            oe.parent = hc->parent;
+            oe.local = hc->local;
+            oe.hasExtra = false;
+            oe.extra = {};
+            ++slot.oracle.aliveCount;
+        }
+        ++m_counters.prefabsInstantiated;
+    }
+
     void VerifyWorldInvariants(unsigned ws, uint32_t step, bool checkMatrices, FailureInfo& fail) {
         WorldSlot& slot = m_slots[ws];
         SceneWorld* world = m_manager.Find(slot.key);
@@ -1302,6 +1717,7 @@ private:
     unsigned m_retiredCount = 0;
     unsigned m_retiredCursor = 0;
     uint64_t m_nextUuid = 0;
+    uint64_t m_nextPrefabInstance = 0;
     OpCounters m_counters;
     bool m_injectFault = false;
 };
@@ -1310,38 +1726,42 @@ FuzzOp GenerateOp(Pcg32& rng) {
     uint32_t pick = 0;
     (void)rng.NextBound(100, pick);
     OpKind kind = OpKind::Spawn;
-    if (pick < 20) {
+    if (pick < 19) {
         kind = OpKind::Spawn;
-    } else if (pick < 28) {
+    } else if (pick < 27) {
         kind = OpKind::QueueDestroy;
-    } else if (pick < 33) {
+    } else if (pick < 32) {
         kind = OpKind::DuplicateDestroy;
-    } else if (pick < 40) {
+    } else if (pick < 39) {
         kind = OpKind::Commit;
-    } else if (pick < 50) {
+    } else if (pick < 49) {
         kind = OpKind::AddExtra;
-    } else if (pick < 57) {
+    } else if (pick < 56) {
         kind = OpKind::RemoveExtra;
-    } else if (pick < 62) {
+    } else if (pick < 61) {
         kind = OpKind::BorrowMutateExtra;
-    } else if (pick < 69) {
+    } else if (pick < 68) {
         kind = OpKind::SetLocal;
-    } else if (pick < 79) {
+    } else if (pick < 77) {
         kind = OpKind::SetParent;
-    } else if (pick < 84) {
+    } else if (pick < 82) {
         kind = OpKind::InjectCycle;
-    } else if (pick < 89) {
+    } else if (pick < 87) {
         kind = OpKind::ReparentKeepWorld;
-    } else if (pick < 92) {
+    } else if (pick < 90) {
         kind = OpKind::ReparentSingular;
-    } else if (pick < 95) {
+    } else if (pick < 93) {
         kind = OpKind::ProbeStale;
-    } else if (pick < 97) {
+    } else if (pick < 95) {
         kind = OpKind::CrossWorldProbe;
-    } else if (pick < 98) {
+    } else if (pick < 96) {
         kind = OpKind::RecycleWorld;
-    } else {
+    } else if (pick < 98) {
         kind = OpKind::SnapshotCheck;
+    } else if (pick < 99) {
+        kind = OpKind::JsonRestoreRoundtrip;
+    } else {
+        kind = OpKind::PrefabFuzz;
     }
     FuzzOp op;
     op.kind = kind;
@@ -1648,6 +2068,405 @@ bool RunNegativeBoundaryChecks() {
             return false;
         }
     }
+
+    // 6. Deep subtree ReparentKeepWorld with non-uniform scale + shear + singular ancestor rollback + invalid handles.
+    {
+        WorldManager mgr(alloc.Context(), kSessionId, kHighWorldGenStart);
+        WorldKey wk = mgr.Create(32u).Value();
+        SceneWorld* w = mgr.Find(wk);
+        EntityHandle rootA = w->Spawn({60, 1}, {1, {}}, Transform2D(1.5f, 0.25f, 3.0f, -0.5f, 2.0f, -4.0f)).Value();
+        EntityHandle midA = w->Spawn({60, 2}, {2, {}}, Transform2D(0.5f, -0.75f, 2.0f, 1.0f, 1.25f, 5.0f)).Value();
+        EntityHandle leafA = w->Spawn({60, 3}, {3, {}}, Transform2D(2.0f, 0.0f, -1.5f, 0.25f, 0.5f, 3.5f)).Value();
+        EntityHandle tipA = w->Spawn({60, 4}, {4, {}}, Transform2D(0.0f, -1.0f, 7.0f, 1.0f, 0.0f, -2.0f)).Value();
+        EntityHandle rootB = w->Spawn({60, 5}, {5, {}}, Transform2D(0.75f, 0.5f, -6.0f, -0.25f, 1.5f, 8.0f)).Value();
+        EntityHandle midB = w->Spawn({60, 6}, {6, {}}, Transform2D(-1.25f, 0.5f, 4.0f, 0.5f, 1.0f, -3.0f)).Value();
+        if (!w->SetParent(midA, rootA) || !w->SetParent(leafA, midA) || !w->SetParent(tipA, leafA) ||
+            !w->SetParent(midB, rootB) || !w->Refresh()) {
+            fprintf(stderr, "FAIL boundary: keepWorld subtree setup\n");
+            return false;
+        }
+        const Transform2D expMid = w->Tree().Get(midA)->worldMatrix;
+        const Transform2D expLeaf = w->Tree().Get(leafA)->worldMatrix;
+        const Transform2D expTip = w->Tree().Get(tipA)->worldMatrix;
+        const EntityHandle targets[3] = {midB, EntityHandle{}, rootA};
+        for (EntityHandle dst : targets) {
+            if (!w->ReparentKeepWorld(midA, dst) || !w->Refresh()) {
+                fprintf(stderr, "FAIL boundary: keepWorld subtree hop\n");
+                return false;
+            }
+            if (!ApproxTransform(w->Tree().Get(midA)->worldMatrix, expMid, 1e-3f) ||
+                !ApproxTransform(w->Tree().Get(leafA)->worldMatrix, expLeaf, 1e-3f) ||
+                !ApproxTransform(w->Tree().Get(tipA)->worldMatrix, expTip, 1e-3f)) {
+                fprintf(stderr, "FAIL boundary: keepWorld subtree world matrix drift\n");
+                return false;
+            }
+        }
+        // Singular grandparent (rootB) while direct parent (midB) stays invertible -> must reject & rollback.
+        const Transform2D savedMidLocal = w->Tree().Get(midA)->local;
+        if (!w->SetLocal(rootB, Transform2D::Scaling({0.0f, 0.0f}))) {
+            return false;
+        }
+        Result<void> singRes = w->ReparentKeepWorld(midA, midB);
+        if (singRes || singRes.Code() != ErrorCode::SingularMatrix || w->Tree().Get(midA)->parent != rootA ||
+            !ApproxTransform(w->Tree().Get(midA)->local, savedMidLocal, 1e-5f)) {
+            fprintf(stderr, "FAIL boundary: singular ancestor ReparentKeepWorld did not rollback\n");
+            return false;
+        }
+        // Invalid/stale handle rejections.
+        EntityHandle stale = tipA;
+        if (!w->Destroy({wk, stale}) || !w->Commit()) {
+            return false;
+        }
+        if (w->ReparentKeepWorld(stale, rootA).Code() != ErrorCode::InvalidHandle ||
+            w->ReparentKeepWorld(midA, stale).Code() != ErrorCode::InvalidHandle) {
+            fprintf(stderr, "FAIL boundary: ReparentKeepWorld accepted stale handle\n");
+            return false;
+        }
+        if (!mgr.Stop(wk)) {
+            return false;
+        }
+    }
+
+    // 7. Comprehensive malformed JSON snapshot rollback suite (WorldManager::Restore).
+    {
+        WorldManager mgr(alloc.Context(), kSessionId, kHighWorldGenStart);
+        WorldKey wk = mgr.Create(2u).Value();
+        SceneWorld* w = mgr.Find(wk);
+        EntityHandle a = w->Spawn({70, 1}, {11, {}}, Transform2D::Translation({1.0f, 2.0f})).Value();
+        EntityHandle b = w->Spawn({70, 2}, {22, {70, 1}}, Transform2D::Translation({3.0f, 4.0f})).Value();
+        if (!w->SetParent(b, a) || !w->Refresh()) {
+            return false;
+        }
+        Result<WorldTicket> ticket = mgr.BeginWorldRequest(wk, 1u);
+        Result<scene::Bytes> beforeCanon = scene::Canonical(*w, alloc.Context());
+        Result<String> validJson = scene::Encode(*w, alloc.Context());
+        if (!ticket || !beforeCanon || !validJson) {
+            return false;
+        }
+
+        struct BadCase {
+            const char* json;
+            size_t len;
+            ErrorCode expected;
+        };
+        static const char kEmbeddedNul[] = "{\"schema\":1,\0\"entities\":[]}";
+        static const char kBadUtf8[] = {'{', '"', 's', 'c', 'h', 'e', 'm', 'a', '"', ':', '1',
+                                        static_cast<char>(0xFF), static_cast<char>(0xFE), '}'};
+        const BadCase cases[] = {
+            {"", 0, ErrorCode::InvalidEncoding},
+            {"{\"schema\":1,\"entities\":[", 24, ErrorCode::InvalidEncoding},
+            {"{\"schema\":2,\"entities\":[]}", 26, ErrorCode::VersionMismatch},
+            {"{\"schema\":0,\"entities\":[]}", 26, ErrorCode::VersionMismatch},
+            {"{\"schema\":1,\"entities\":[]} junk", 31, ErrorCode::InvalidEncoding},
+            {kEmbeddedNul, sizeof(kEmbeddedNul) - 1, ErrorCode::InvalidEncoding},
+            {kBadUtf8, sizeof(kBadUtf8), ErrorCode::InvalidEncoding},
+            // Duplicate UUID
+            {"{\"schema\":1,\"entities\":["
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"parent\":null,\"target\":null,\"score\":1,\"local\":[1,0,0,0,1,0]},"
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"parent\":null,\"target\":null,\"score\":2,\"local\":[1,0,0,0,1,0]}]}",
+             0, ErrorCode::DuplicateKey},
+            // Missing parent UUID
+            {"{\"schema\":1,\"entities\":["
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"parent\":\"00000000-0000-0000-0000-000000000099\","
+             "\"target\":null,\"score\":1,\"local\":[1,0,0,0,1,0]}]}",
+             0, ErrorCode::MissingDependency},
+            // Missing target UUID
+            {"{\"schema\":1,\"entities\":["
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"parent\":null,"
+             "\"target\":\"00000000-0000-0000-0000-000000000099\",\"score\":1,\"local\":[1,0,0,0,1,0]}]}",
+             0, ErrorCode::MissingDependency},
+            // 2-node parent cycle
+            {"{\"schema\":1,\"entities\":["
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"parent\":\"00000000-0000-0000-0000-000000000002\","
+             "\"target\":null,\"score\":1,\"local\":[1,0,0,0,1,0]},"
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000002\",\"parent\":\"00000000-0000-0000-0000-000000000001\","
+             "\"target\":null,\"score\":2,\"local\":[1,0,0,0,1,0]}]}",
+             0, ErrorCode::CyclicDependency},
+            // Over capacity (world capacity is 2, JSON has 3 entities)
+            {"{\"schema\":1,\"entities\":["
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000001\",\"parent\":null,\"target\":null,\"score\":1,\"local\":[1,0,0,0,1,0]},"
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000002\",\"parent\":null,\"target\":null,\"score\":2,\"local\":[1,0,0,0,1,0]},"
+             "{\"uuid\":\"00000000-0000-0000-0000-000000000003\",\"parent\":null,\"target\":null,\"score\":3,\"local\":[1,0,0,0,1,0]}]}",
+             0, ErrorCode::OutOfCapacity},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            const StringView view = cases[i].len ? StringView(cases[i].json, cases[i].len) : StringView(cases[i].json);
+            Result<WorldKey> r = mgr.Restore(wk, view);
+            if (r || r.Code() != cases[i].expected) {
+                fprintf(stderr, "FAIL boundary: malformed JSON case %u returned code %u\n",
+                        static_cast<unsigned>(i), static_cast<unsigned>(r.Code()));
+                return false;
+            }
+            Result<scene::Bytes> afterCanon = scene::Canonical(*w, alloc.Context());
+            Result<Optional<scene::Difference>> cmp =
+                afterCanon ? scene::Compare(beforeCanon.Value().AsSpan(), afterCanon.Value().AsSpan())
+                           : Result<Optional<scene::Difference>>(Error{ErrorCode::InternalError, "Fuzz", "canon"});
+            if (mgr.Find(wk) != w || !mgr.ValidateWorldTicket(ticket.Value()) || !cmp || cmp.Value().HasValue()) {
+                fprintf(stderr, "FAIL boundary: malformed JSON case %u corrupted live world or ticket\n",
+                        static_cast<unsigned>(i));
+                return false;
+            }
+        }
+        // Restore blocked while an internal component pool borrow is active (CanRetire() == false).
+        {
+            if (!w->Reserve2DComponents(2u)) {
+                return false;
+            }
+            auto borrow = w->MetaPool().Borrow();
+            if (mgr.Restore(wk, validJson.Value().View()).Code() != ErrorCode::InvalidState) {
+                fprintf(stderr, "FAIL boundary: Restore allowed during active component pool borrow\n");
+                return false;
+            }
+        }
+        // DiscardPending clears pending destroy marks cleanly without retiring entity.
+        if (!w->Destroy({wk, b}) || !w->Entities().Pending(b) || !w->DiscardPending() || w->Entities().Pending(b)) {
+            fprintf(stderr, "FAIL boundary: DiscardPending failed to clear pending destroy\n");
+            return false;
+        }
+        // Valid Restore succeeds, bumps WorldKey, invalidates old ticket, preserves canonical bytes.
+        Result<WorldKey> restored = mgr.Restore(wk, validJson.Value().View());
+        if (!restored || restored.Value() == wk || mgr.Find(wk) != nullptr ||
+            mgr.ValidateWorldTicket(ticket.Value()).IsOk()) {
+            fprintf(stderr, "FAIL boundary: valid Restore did not replace world cleanly\n");
+            return false;
+        }
+        Result<scene::Bytes> afterValid = scene::Canonical(*mgr.Find(restored.Value()), alloc.Context());
+        Result<Optional<scene::Difference>> diffValid =
+            afterValid ? scene::Compare(beforeCanon.Value().AsSpan(), afterValid.Value().AsSpan())
+                       : Result<Optional<scene::Difference>>(Error{ErrorCode::InternalError, "Fuzz", "canon"});
+        if (!diffValid || diffValid.Value().HasValue() || !mgr.Stop(restored.Value())) {
+            fprintf(stderr, "FAIL boundary: valid Restore canonical mismatch\n");
+            return false;
+        }
+    }
+
+    // 8. Binary Canonical & Replay wire malformed rejection + single-field diff detection.
+    {
+        WorldManager mgr(alloc.Context(), kSessionId, kHighWorldGenStart);
+        WorldKey wk = mgr.Create(8u).Value();
+        SceneWorld* w = mgr.Find(wk);
+        EntityHandle a = w->Spawn({80, 1}, {10, {}}, Transform2D::Translation({1.0f, 0.0f})).Value();
+        EntityHandle b = w->Spawn({80, 2}, {20, {}}, Transform2D::Translation({2.0f, 0.0f})).Value();
+        if (!w->SetParent(b, a) || !w->Refresh()) {
+            return false;
+        }
+        Result<scene::Bytes> canonA = scene::Canonical(*w, alloc.Context());
+        if (!canonA || canonA.Value().Size() < 13u * scene::kCanonicalRecordBytes) {
+            return false;
+        }
+        // Truncated canonical bytes rejected.
+        if (scene::Compare(canonA.Value().AsSpan().First(canonA.Value().Size() - 1u), canonA.Value().AsSpan()).Code() !=
+            ErrorCode::InvalidEncoding) {
+            fprintf(stderr, "FAIL boundary: truncated canonical bytes accepted\n");
+            return false;
+        }
+        // Corrupt float field with -0.0f (0x80000000) and NaN (0x7FC00000) -> both rejected.
+        scene::Bytes badFloat(alloc.Context());
+        if (!badFloat.Reserve(canonA.Value().Size())) {
+            return false;
+        }
+        for (size_t i = 0; i < canonA.Value().Size(); ++i) {
+            (void)badFloat.TryPushBack(canonA.Value().Data()[i]);
+        }
+        // Locate first Field::M00 record (tag == static_cast<uint8_t>(Field::M00)).
+        size_t m00Off = 0;
+        for (size_t off = 0; off + scene::kCanonicalRecordBytes <= badFloat.Size(); off += scene::kCanonicalRecordBytes) {
+            if (badFloat.Data()[off] == static_cast<uint8_t>(scene::Field::M00)) {
+                m00Off = off;
+                break;
+            }
+        }
+        if (m00Off == 0) {
+            return false;
+        }
+        const uint32_t badBits[2] = {0x80000000u, 0x7FC00000u};
+        for (uint32_t bits : badBits) {
+            for (unsigned k = 0; k < 4u; ++k) {
+                badFloat.Data()[m00Off + 3u + k] = static_cast<uint8_t>((bits >> (k * 8u)) & 0xFFu);
+            }
+            if (scene::Compare(canonA.Value().AsSpan(), badFloat.AsSpan()).Code() != ErrorCode::InvalidEncoding) {
+                fprintf(stderr, "FAIL boundary: non-canonical float bits accepted in Canonical Compare\n");
+                return false;
+            }
+        }
+        // Mutate score and verify exact Field::Score difference detection.
+        if (!w->SetLocal(b, Transform2D::Translation({9.0f, 0.0f})) || !w->Refresh()) {
+            return false;
+        }
+        Result<scene::Bytes> canonB = scene::Canonical(*w, alloc.Context());
+        Result<Optional<scene::Difference>> diff =
+            canonB ? scene::Compare(canonA.Value().AsSpan(), canonB.Value().AsSpan())
+                   : Result<Optional<scene::Difference>>(Error{ErrorCode::InternalError, "Fuzz", "canonB"});
+        if (!diff || !diff.Value().HasValue() || diff.Value().Value().field != scene::Field::M02) {
+            fprintf(stderr, "FAIL boundary: Canonical Compare missed M02 transform mutation\n");
+            return false;
+        }
+        // Replay wire malformed rejection (version mismatch & truncated payload).
+        ReplayHeader hdr{};
+        hdr.seed = 12345u;
+        InputLog log(hdr);
+        if (!log.Record({1u, 1u, 1u, 7}) || !log.Record({2u, 1u, 2u, 9})) {
+            return false;
+        }
+        Result<scene::Bytes> wire = scene::RecordReplay(log, alloc.Context());
+        if (!wire) {
+            return false;
+        }
+        ReplayHeader wrongHdr = hdr;
+        wrongHdr.seed = 99999u;
+        if (scene::LoadReplay(wire.Value().AsSpan(), wrongHdr).Code() != ErrorCode::VersionMismatch ||
+            scene::LoadReplay(wire.Value().AsSpan().First(wire.Value().Size() - 4u), hdr).Code() !=
+                ErrorCode::InvalidEncoding) {
+            fprintf(stderr, "FAIL boundary: malformed replay wire accepted\n");
+            return false;
+        }
+        if (!mgr.Stop(wk)) {
+            return false;
+        }
+    }
+
+    // 9. Prefab SwitchScene preservation/switch, SpawnPrefabBatch capacity rollback & NPF1 cooked field roundtrip.
+    {
+        WorldManager mgr(alloc.Context(), kSessionId, kHighWorldGenStart);
+        WorldKey wk = mgr.Create(6u).Value();
+        SceneWorld* w = mgr.Find(wk);
+        scene::PrefabLibrary lib(alloc.Context());
+
+        scene::PrefabAsset sub(alloc.Context(), 502u, 1u);
+        scene::PrefabNode sn(alloc.Context());
+        sn.nodeId = 1u;
+        (void)sn.name.TryAssign("sub");
+        sn.score = 15;
+        auto strVal = scene::PrefabValue::FromString(alloc.Context(), "alpha");
+        if (!strVal || !sn.SetField(200u, std::move(strVal.Value())) || !sub.AddNode(std::move(sn)) ||
+            !lib.Register(std::move(sub))) {
+            return false;
+        }
+        scene::PrefabAsset top(alloc.Context(), 501u, 1u);
+        scene::PrefabNode tn(alloc.Context());
+        tn.nodeId = 1u;
+        (void)tn.name.TryAssign("top");
+        tn.nestedPrefabId = 502u;
+        tn.score = 7;
+        if (!top.AddNode(std::move(tn)) || !lib.Register(std::move(top))) {
+            return false;
+        }
+
+        // Initial SwitchScene with 2 instances (= 4 entities in capacity 6 world).
+        scene::SceneAsset sceneA(alloc.Context(), 1u);
+        scene::ScenePrefabEntry e1(alloc.Context());
+        e1.prefabId = 501u;
+        e1.instanceId = 1u;
+        scene::ScenePrefabEntry e2(alloc.Context());
+        e2.prefabId = 501u;
+        e2.instanceId = 2u;
+        if (!sceneA.AddEntry(std::move(e1)) || !sceneA.AddEntry(std::move(e2))) {
+            return false;
+        }
+        scene::PrefabReport rep(alloc.Context());
+        Result<scene::SceneInstance> instA = scene::SwitchScene(*w, lib, sceneA, &rep);
+        if (!instA || instA.Value().TotalSpawned() != 4u || w->Entities().AliveCount() != 4u) {
+            fprintf(stderr, "FAIL boundary: SwitchScene A failed\n");
+            return false;
+        }
+        Result<scene::Bytes> canonA = scene::Canonical(*w, alloc.Context());
+        if (!canonA) {
+            return false;
+        }
+
+        // Invalid SwitchScene (references missing prefab 999) MUST preserve old scene untouched!
+        scene::SceneAsset badScene(alloc.Context(), 2u);
+        scene::ScenePrefabEntry badE(alloc.Context());
+        badE.prefabId = 999u;
+        badE.instanceId = 10u;
+        if (!badScene.AddEntry(std::move(badE))) {
+            return false;
+        }
+        rep.Clear();
+        Result<scene::SceneInstance> badSwitch = scene::SwitchScene(*w, lib, badScene, &rep);
+        Result<scene::Bytes> afterBadSwitch = scene::Canonical(*w, alloc.Context());
+        Result<Optional<scene::Difference>> switchDiff =
+            afterBadSwitch ? scene::Compare(canonA.Value().AsSpan(), afterBadSwitch.Value().AsSpan())
+                           : Result<Optional<scene::Difference>>(Error{ErrorCode::InternalError, "Fuzz", "sw"});
+        if (badSwitch || !rep.oldScenePreserved || !switchDiff || switchDiff.Value().HasValue()) {
+            fprintf(stderr, "FAIL boundary: failed SwitchScene did not preserve old scene\n");
+            return false;
+        }
+
+        // SpawnPrefabBatch exceeding remaining capacity (4 live + 4 requested > 6 cap) MUST rollback atomically.
+        scene::PrefabBatchSpawnItem overBatch[2]{};
+        overBatch[0].prefabId = 501u;
+        overBatch[0].instanceId = 20u;
+        overBatch[1].prefabId = 501u;
+        overBatch[1].instanceId = 21u;
+        rep.Clear();
+        Result<Array<scene::PrefabInstance>> overRes =
+            scene::SpawnPrefabBatch(*w, lib, Span<const scene::PrefabBatchSpawnItem>(overBatch, 2u), &rep);
+        if (overRes || w->Entities().AliveCount() != 4u) {
+            fprintf(stderr, "FAIL boundary: over-capacity SpawnPrefabBatch did not rollback\n");
+            return false;
+        }
+
+        // UnloadSceneWorld clears cleanly.
+        if (!scene::UnloadSceneWorld(*w) || w->Entities().AliveCount() != 0u) {
+            fprintf(stderr, "FAIL boundary: UnloadSceneWorld failed\n");
+            return false;
+        }
+
+        // Cooked NPF1 binary field table encode/decode roundtrip + malformed rejection.
+        Array<scene::PrefabField> fields(alloc.Context());
+        if (!fields.Reserve(4u)) {
+            return false;
+        }
+        scene::PrefabField f1{};
+        f1.stableFieldId = 1u;
+        f1.value = scene::PrefabValue::FromBool(true);
+        scene::PrefabField f2{};
+        f2.stableFieldId = 2u;
+        f2.value = scene::PrefabValue::FromInt64(-123456789LL);
+        scene::PrefabField f3{};
+        f3.stableFieldId = 3u;
+        auto fv3 = scene::PrefabValue::FromFloat64(3.25);
+        scene::PrefabField f4{};
+        f4.stableFieldId = 4u;
+        auto fv4 = scene::PrefabValue::FromString(alloc.Context(), "nova_prefab");
+        if (!fv3 || !fv4) {
+            return false;
+        }
+        f3.value = std::move(fv3.Value());
+        f4.value = std::move(fv4.Value());
+        (void)fields.TryPushBack(std::move(f1));
+        (void)fields.TryPushBack(std::move(f2));
+        (void)fields.TryPushBack(std::move(f3));
+        (void)fields.TryPushBack(std::move(f4));
+
+        Result<Array<uint8_t>> npf = scene::EncodeCookedPrefabFields(501u, 1u, fields.AsSpan(), alloc.Context());
+        if (!npf) {
+            fprintf(stderr, "FAIL boundary: EncodeCookedPrefabFields failed\n");
+            return false;
+        }
+        Result<scene::CookedPrefabTable> decoded =
+            scene::DecodeCookedPrefabFields(npf.Value().AsSpan(), alloc.Context());
+        if (!decoded || decoded.Value().basePrefabId != 501u || decoded.Value().fields.Size() != 4u ||
+            !decoded.Value().fields.Data()[3].value.Equals(fields.Data()[3].value)) {
+            fprintf(stderr, "FAIL boundary: DecodeCookedPrefabFields roundtrip mismatch\n");
+            return false;
+        }
+        // Truncated & corrupted magic NPF1 rejected fail-closed.
+        if (scene::DecodeCookedPrefabFields(npf.Value().AsSpan().First(10u), alloc.Context()).IsOk()) {
+            fprintf(stderr, "FAIL boundary: truncated NPF1 accepted\n");
+            return false;
+        }
+        npf.Value().Data()[0] ^= 0xFFu;
+        if (scene::DecodeCookedPrefabFields(npf.Value().AsSpan(), alloc.Context()).IsOk()) {
+            fprintf(stderr, "FAIL boundary: bad-magic NPF1 accepted\n");
+            return false;
+        }
+        if (!mgr.Stop(wk)) {
+            return false;
+        }
+    }
+
     if (alloc.ActiveCount() != 0 || alloc.ActiveBytes() != 0) {
         fprintf(stderr, "FAIL boundary: allocator leak\n");
         return false;
@@ -1684,7 +2503,7 @@ bool ReadOpsFromStdin(Array<FuzzOp>& ops) {
                 }
             }
             FuzzOp op;
-            op.kind = static_cast<OpKind>(kind & 15u);
+            op.kind = static_cast<OpKind>(kind % kOpKindCount);
             op.worldSlot = static_cast<uint8_t>(ws & 3u);
             op.a = static_cast<uint16_t>(a & 0xFFFFu);
             op.b = static_cast<uint16_t>(b & 0xFFFFu);
@@ -1815,9 +2634,10 @@ int main(int argc, char** argv) {
 
     printf("FUZZ02_PASS seed=0x%016llx stream=%llu ops=%llu fingerprint=%016llx "
            "spawns=%llu destroys=%llu commits=%llu add_extra=%llu rem_extra=%llu borrow_mut=%llu "
-           "set_parent=%llu cycles_rej=%llu reparent_kw=%llu singular_rej=%llu stale_rej=%llu "
+           "set_parent=%llu cycles_rej=%llu reparent_kw=%llu subtree_kw=%llu singular_rej=%llu stale_rej=%llu "
            "cross_world_rej=%llu dup_destroy_merged=%llu queue_full_rej=%llu recycles=%llu "
-           "cascades=%llu snapshots=%llu factory_fail_rej=%llu allocs=%llu frees=%llu\n",
+           "cascades=%llu snapshots=%llu malformed_snaps_rej=%llu snap_restores=%llu "
+           "prefabs_ok=%llu prefab_rollbacks=%llu factory_fail_rej=%llu allocs=%llu frees=%llu\n",
            static_cast<unsigned long long>(seed), static_cast<unsigned long long>(stream),
            static_cast<unsigned long long>(counters.total), static_cast<unsigned long long>(fp),
            static_cast<unsigned long long>(counters.byKind[static_cast<unsigned>(OpKind::Spawn)]),
@@ -1829,6 +2649,7 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(counters.byKind[static_cast<unsigned>(OpKind::SetParent)]),
            static_cast<unsigned long long>(counters.cyclesRejected),
            static_cast<unsigned long long>(counters.byKind[static_cast<unsigned>(OpKind::ReparentKeepWorld)]),
+           static_cast<unsigned long long>(counters.subtreeKeepWorldVerified),
            static_cast<unsigned long long>(counters.singularRejected),
            static_cast<unsigned long long>(counters.staleRejected),
            static_cast<unsigned long long>(counters.crossWorldRejected),
@@ -1837,6 +2658,10 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(counters.worldRecycles),
            static_cast<unsigned long long>(counters.cascadeDestroyed),
            static_cast<unsigned long long>(counters.snapshotsVerified),
+           static_cast<unsigned long long>(counters.malformedSnapshotsRejected),
+           static_cast<unsigned long long>(counters.snapshotRestoresVerified),
+           static_cast<unsigned long long>(counters.prefabsInstantiated),
+           static_cast<unsigned long long>(counters.prefabRollbacksVerified),
            static_cast<unsigned long long>(counters.factoryFailuresRejected),
            static_cast<unsigned long long>(allocs), static_cast<unsigned long long>(frees));
     return 0;
