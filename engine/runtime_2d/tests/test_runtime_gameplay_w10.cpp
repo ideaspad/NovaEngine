@@ -13,10 +13,12 @@
 
 #include <float.h>
 #include <math.h>
+#include <new>
 #include <stdio.h>
 #include <string.h>
 
 #include "backends/null/null_device.hpp"
+#include "kernel.hpp"
 #include "memory/allocator.hpp"
 #include "runtime_app.hpp"
 #include "script_world_api.hpp"
@@ -110,6 +112,14 @@ struct GameplayW10ScriptHost final : IScriptHost2D {
         InvalidPixelSnapNegative,
         InvalidFollowNegativeDeadzone,
         ResetConfiguresBoundsAndPixelSnap,
+        SetTimeScaleAndHitstop,
+        SetTimeScaleAndHitstopThenScriptFail,
+        InvalidTimeScaleNaN,
+        InvalidTimeScaleNegative,
+        InvalidTimeScaleOverMax,
+        InvalidHitstopNaN,
+        InvalidHitstopNegative,
+        InvalidHitstopOverMax,
     };
 
     Mode mode = Mode::Idle;
@@ -118,6 +128,8 @@ struct GameplayW10ScriptHost final : IScriptHost2D {
     float targetZoom = 1.0f;
     Vec2 targetPos{};
     float pixelSnapPpu = 16.0f;
+    float reqTimeScale = 0.5f;
+    float reqHitstopSec = 0.100f;
     ScriptCameraSnapshot inStepObservedCam{};
     IScriptWorldContext* escapedCtxForUnboundTest = nullptr;
 
@@ -567,6 +579,46 @@ struct GameplayW10ScriptHost final : IScriptHost2D {
 
             case Mode::ResetConfiguresBoundsAndPixelSnap:
                 return Result<void>::Success();
+
+            case Mode::SetTimeScaleAndHitstop: {
+                Result<void> r = world.SetTimeScale(reqTimeScale);
+                if (r.IsOk()) {
+                    r = world.TriggerHitstop(reqHitstopSec);
+                }
+                return r;
+            }
+
+            case Mode::SetTimeScaleAndHitstopThenScriptFail: {
+                Result<void> r = world.SetTimeScale(reqTimeScale);
+                if (r.IsOk()) {
+                    r = world.TriggerHitstop(reqHitstopSec);
+                }
+                if (r.IsErr()) {
+                    return r;
+                }
+                return Result<void>::Failure(Error{ErrorCode::InternalError, StringView("CORE07.Test"),
+                                                   StringView("script step aborted before FixedSimulate"), 7u});
+            }
+
+            case Mode::InvalidTimeScaleNaN:
+                (void)world.SetTimeScale(MakeQuietNaN());
+                return Result<void>::Success();
+
+            case Mode::InvalidTimeScaleNegative:
+                return world.SetTimeScale(-0.25f);
+
+            case Mode::InvalidTimeScaleOverMax:
+                return world.SetTimeScale(4.5f);
+
+            case Mode::InvalidHitstopNaN:
+                (void)world.TriggerHitstop(MakeQuietNaN());
+                return Result<void>::Success();
+
+            case Mode::InvalidHitstopNegative:
+                return world.TriggerHitstop(-0.05f);
+
+            case Mode::InvalidHitstopOverMax:
+                return world.TriggerHitstop(4.5f);
         }
         return Result<void>::Success();
     }
@@ -1432,6 +1484,267 @@ bool RunRuntimeWave12Tests(HeapAllocator& heap) noexcept {
     return true;
 }
 
+struct Core07KernelHarness {
+    EngineApp* app = nullptr;
+    bool failPostUpdate = false;
+    bool hasPending = false;
+    double pendingScale = 0.5;
+    double pendingHitstop = 0.100;
+    uint32_t commitCount = 0u;
+    uint32_t rollbackCount = 0u;
+};
+
+struct Core07DeferredTimePlugin final : IPlugin {
+    Core07KernelHarness* h = nullptr;
+    explicit Core07DeferredTimePlugin(Core07KernelHarness* harness) noexcept : h(harness) {}
+    StringView Name() const override { return StringView("Core07.DeferredTime"); }
+
+    Result<void> Build(PluginContext& ctx) override {
+        Result<void> r = ctx.RegisterFixedSystem(
+            FixedPhase::Decision, StringView("Core07.StageTime"),
+            {[](void* raw, float) {
+                 auto* x = static_cast<Core07KernelHarness*>(raw);
+                 x->hasPending = true;
+             },
+             h});
+        if (r.IsOk()) {
+            r = ctx.RegisterStageSystem(
+                Stage::PostUpdate, StringView("Core07.FaultPostUpdate"),
+                {[](void* raw, float) {
+                     auto* x = static_cast<Core07KernelHarness*>(raw);
+                     if (x->failPostUpdate) {
+                         x->failPostUpdate = false;
+                         x->app->AbortFrame(Error{ErrorCode::InternalError, StringView("Core07.Kernel"),
+                                                  StringView("injected StagePostUpdate abort"), 7u});
+                     }
+                 },
+                 h});
+        }
+        if (r.IsOk()) {
+            r = ctx.RegisterFixedStepCommit(
+                {[](void* raw, uint64_t) {
+                     auto* x = static_cast<Core07KernelHarness*>(raw);
+                     ++x->commitCount;
+                     if (x->hasPending) {
+                         (void)x->app->SetTimeScale(x->pendingScale);
+                         (void)x->app->TriggerHitstop(x->pendingHitstop);
+                         x->hasPending = false;
+                     }
+                 },
+                 h},
+                {[](void* raw, uint64_t, Stage, Error) {
+                     auto* x = static_cast<Core07KernelHarness*>(raw);
+                     ++x->rollbackCount;
+                     x->hasPending = false;
+                 },
+                 h});
+        }
+        return r;
+    }
+};
+
+bool RunCore07TimeControlRegressionTests(HeapAllocator& heap) noexcept {
+    // ------------------------------------------------------------------------
+    // 1. Direct Kernel EngineApp deferred-onCommit rollback & single-apply contract
+    //    (verifies C04-01 commit boundary used by Wave 13 e420c34 FeelInput commit).
+    // ------------------------------------------------------------------------
+    {
+        pal::HeadlessHost palHost;
+        pal::PlatformHostServices hs = palHost.Services();
+        hs.memory = &heap;
+
+        EngineApp kernelApp{};
+        Core07KernelHarness h{};
+        h.app = &kernelApp;
+        OK(kernelApp.Inject(hs));
+        void* mem = heap.Allocate(sizeof(Core07DeferredTimePlugin), alignof(Core07DeferredTimePlugin));
+        CHECK(mem != nullptr);
+        auto* pluginObj = ::new (mem) Core07DeferredTimePlugin(&h);
+        Unique<IPlugin> plugin(
+            pluginObj,
+            [](IPlugin* p, void* ctx) noexcept {
+                auto* typed = static_cast<Core07DeferredTimePlugin*>(p);
+                typed->~Core07DeferredTimePlugin();
+                (void)static_cast<HeapAllocator*>(ctx)->Deallocate(typed, sizeof(Core07DeferredTimePlugin),
+                                                                   alignof(Core07DeferredTimePlugin));
+            },
+            &heap);
+        OK(kernelApp.AddPlugin(std::move(plugin)));
+        OK(kernelApp.Initialize());
+
+        // Non-default initial time state: timeScale=0.75, active hitstop=0.040s.
+        OK(kernelApp.SetTimeScale(0.75));
+        OK(kernelApp.TriggerHitstop(0.040));
+        const uint64_t triggersBefore = kernelApp.TimeScaleController().HitstopTriggerCount();
+
+        // PostUpdate abort rolls back tick and leaves non-default time state completely untouched.
+        h.failPostUpdate = true;
+        const Result<void> failStep = kernelApp.StepFixedTicks(1u);
+        CHECK(failStep.IsErr());
+        CHECK(kernelApp.CurrentTick() == 0u && kernelApp.CommittedTick() == 0u);
+        CHECK(h.commitCount == 0u && h.rollbackCount == 1u);
+        CHECK(fabs(kernelApp.TimeScale() - 0.75) < 1e-9);
+        CHECK(kernelApp.IsHitstopActive() && fabs(kernelApp.HitstopRemainingSeconds() - 0.040) < 1e-6);
+        CHECK(kernelApp.TimeScaleController().HitstopTriggerCount() == triggersBefore);
+
+        // Clearing fault and retrying applies SetTimeScale(0.5) + TriggerHitstop(0.100) EXACTLY ONCE.
+        OK(kernelApp.StepFixedTicks(1u));
+        CHECK(kernelApp.CurrentTick() == 1u && kernelApp.CommittedTick() == 1u);
+        CHECK(h.commitCount == 1u && h.rollbackCount == 1u);
+        CHECK(fabs(kernelApp.TimeScale() - 0.5) < 1e-9);
+        CHECK(kernelApp.IsHitstopActive() && fabs(kernelApp.HitstopRemainingSeconds() - 0.100) < 1e-6);
+        CHECK(kernelApp.TimeScaleController().HitstopTriggerCount() == triggersBefore + 1u);
+
+        kernelApp.Shutdown();
+        CHECK(kernelApp.Stopped());
+    }
+    CHECK(heap.ActiveCount() == 0u);
+    CHECK(heap.ActiveBytes() == 0u);
+
+    // ------------------------------------------------------------------------
+    // 2. Runtime2D script-path SetTimeScale + TriggerHitstop valid path,
+    //    fail-closed validation, pre-FixedSimulate rollback (non-default state),
+    //    and realtime multi-substep halt + UI clock contract.
+    //    Note: On baseline bc8b5af, StagePostUpdate rollback of script time ops
+    //    fails because runtime_script_world.cpp mutates kernel->m_timeScale in
+    //    FixedSimulate (see reports/core/CORE-07.md and staged Wave 13 e420c34).
+    // ------------------------------------------------------------------------
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    desc.uploadRingBytes = 4u * 1024u * 1024u;
+    auto devRes = rhi::NullDevice::Create(heap.Context(), desc);
+    CHECK(devRes.IsOk());
+    auto& dev = *devRes.Value();
+
+    {
+        GameplayW10ScriptHost host{};
+        VisibilityFaultCtx visFault{};
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = &dev;
+        cfg.scriptHost = &host;
+        cfg.gameId = StringView("core07_time_control_test");
+        cfg.buildId = StringView("core07-time-1");
+        cfg.sessionId = 70070u;
+        cfg.initialSceneName = StringView("stage_01");
+        cfg.initialLocale = StringView("en-US");
+        cfg.width = 640u;
+        cfg.height = 384u;
+        cfg.enableUi = false;
+        cfg.headless = false;
+        cfg.workerThreadCount = 0u;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.inputMappingPolicy = RuntimeInputMappingPolicy::ExplicitNoBindings;
+        cfg.visibilityJobHookContext = &visFault;
+        cfg.visibilityJobHook = &VisibilityFaultHook;
+
+        OK(app.Initialize(cfg));
+        auto drain = [&]() noexcept { dev.CompleteAllSubmissions(); };
+
+        // 2a. Non-default initial time state: timeScale=0.75, active hitstop=0.040s.
+        OK(app.SetGameplayTimeScale(0.75));
+        OK(app.TriggerGameplayHitstop(0.040));
+        const uint64_t stepsBeforeInvalid = app.CommittedStepCount();
+        const uint64_t rolledBeforeInvalid = app.RolledBackStepCount();
+
+        // Fail-closed script argument validation (including ErrorLatch on ignored NaN).
+        const GameplayW10ScriptHost::Mode invalidTimeModes[6] = {
+            GameplayW10ScriptHost::Mode::InvalidTimeScaleNaN,
+            GameplayW10ScriptHost::Mode::InvalidTimeScaleNegative,
+            GameplayW10ScriptHost::Mode::InvalidTimeScaleOverMax,
+            GameplayW10ScriptHost::Mode::InvalidHitstopNaN,
+            GameplayW10ScriptHost::Mode::InvalidHitstopNegative,
+            GameplayW10ScriptHost::Mode::InvalidHitstopOverMax,
+        };
+        for (size_t i = 0u; i < 6u; ++i) {
+            host.mode = invalidTimeModes[i];
+            const Result<void> badRes = app.StepFixedTicks(1u);
+            drain();
+            CHECK(badRes.IsErr() && badRes.Code() == ErrorCode::InvalidArgument);
+            CHECK(app.CommittedStepCount() == stepsBeforeInvalid);
+            CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+            CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+        }
+        CHECK(app.RolledBackStepCount() == rolledBeforeInvalid + 6u);
+
+        // 2b. Pre-FixedSimulate script-stage rollback preserves non-default (0.75, 0.040s).
+        host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstopThenScriptFail;
+        host.reqTimeScale = 0.5f;
+        host.reqHitstopSec = 0.100f;
+        CHECK(app.StepFixedTicks(1u).IsErr());
+        drain();
+        CHECK(app.CommittedStepCount() == stepsBeforeInvalid);
+        CHECK(app.RolledBackStepCount() == rolledBeforeInvalid + 7u);
+        CHECK(fabs(app.GameplayTimeScale() - 0.75) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.040) < 1e-4);
+
+        // 2c. Clean StepFixedTicks(1) applies script SetTimeScale(0.5) + TriggerHitstop(0.125f) cleanly.
+        //     (0.125f is exact in binary float32 so 2 * 0.0625s hits exact zero ticks.)
+        host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstop;
+        host.reqTimeScale = 0.5f;
+        host.reqHitstopSec = 0.125f;
+        OK(app.StepFixedTicks(1u));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsBeforeInvalid + 1u);
+        CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.125) < 1e-6);
+
+        // UI clock advances while hitstop freezes gameplay; zero catch-up burst on expiry; then 0.5x slow-mo.
+        const uint64_t stepsFrozen = app.CommittedStepCount();
+        OK(app.AdvanceFrame(0.0625));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsFrozen);
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, 0.0625f, 1e-4f));
+        CHECK(NearF(app.CurrentClockState().visualDt, 0.0f, 1e-6f));
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.0625) < 1e-5);
+
+        OK(app.AdvanceFrame(0.0625));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsFrozen);
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, 0.0625f, 1e-4f));
+        CHECK(!app.IsGameplayHitstopActive());
+
+        OK(app.AdvanceFrame(1.0 / 60.0));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsFrozen);
+        CHECK(NearF(app.InterpolationAlpha(), 0.5f, 1e-3f));
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, static_cast<float>(1.0 / 60.0), 1e-4f));
+
+        OK(app.AdvanceFrame(1.0 / 60.0));
+        drain();
+        CHECK(app.CommittedStepCount() == stepsFrozen + 1u);
+        CHECK(NearF(app.InterpolationAlpha(), 0.0f, 1e-3f));
+
+        // 2d. Realtime-driven multi-substep AdvanceFrame(0.05) (3 candidate substeps):
+        //     step 1 requests SetTimeScale(0.5) + TriggerHitstop(0.100f) -> halts remaining substeps cleanly!
+        OK(app.SetGameplayTimeScale(1.0));
+        app.ClearGameplayHitstop();
+        const uint64_t multiStartSteps = app.CommittedStepCount();
+        host.mode = GameplayW10ScriptHost::Mode::SetTimeScaleAndHitstop;
+        host.reqTimeScale = 0.5f;
+        host.reqHitstopSec = 0.100f;
+        OK(app.AdvanceFrame(0.05));
+        drain();
+        CHECK(app.CommittedStepCount() == multiStartSteps + 1u);
+        CHECK(app.LastFrameReport().committedSteps == 1u);
+        CHECK(app.IsGameplayHitstopActive() && fabs(app.GameplayHitstopRemainingSeconds() - 0.100) < 1e-4);
+        CHECK(fabs(app.GameplayTimeScale() - 0.5) < 1e-6);
+        CHECK(NearF(app.CurrentClockState().uiUnscaledDt, 0.05f, 1e-4f));
+        CHECK(NearF(app.CurrentClockState().visualDt, 0.0f, 1e-6f));
+
+        app.Shutdown();
+        CHECK(!app.IsInitialized());
+    }
+
+    devRes.Value().Reset();
+    CHECK(heap.ActiveCount() == 0u);
+    CHECK(heap.ActiveBytes() == 0u);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1444,12 +1757,16 @@ int main() {
         fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED (W12)\n");
         return 1;
     }
+    if (!RunCore07TimeControlRegressionTests(heap)) {
+        fprintf(stderr, "nova_runtime_gameplay_w10_tests: FAILED (CORE-07)\n");
+        return 1;
+    }
     if (heap.ActiveCount() != 0u || heap.ActiveBytes() != 0u) {
         fprintf(stderr, "nova_runtime_gameplay_w10_tests: MEMORY LEAK (allocs=%llu bytes=%llu)\n",
                 static_cast<unsigned long long>(heap.ActiveCount()),
                 static_cast<unsigned long long>(heap.ActiveBytes()));
         return 1;
     }
-    printf("nova_runtime_gameplay_w10_tests: ALL PASSED (W10 + W12, 0 leaks)\n");
+    printf("nova_runtime_gameplay_w10_tests: ALL PASSED (W10 + W12 + CORE-07, 0 leaks)\n");
     return 0;
 }
