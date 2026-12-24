@@ -6,11 +6,13 @@ sys.dont_write_bytecode = True
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import runpy
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -65,9 +67,228 @@ REQUIRED_RMLUI_CACHE = {
 }
 
 
+_REPARSE_LINK_TAGS = frozenset((
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+))
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise RuntimeError(str(msg))
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            pass
+    os_isjunction = getattr(os.path, "isjunction", None)
+    if callable(os_isjunction):
+        try:
+            if os_isjunction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0) in _REPARSE_LINK_TAGS:
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_fs_or_drive_root(path: Path) -> bool:
+    if path == path.parent or not path.name:
+        return True
+    if path.anchor and path == Path(path.anchor):
+        return True
+    return len(path.parts) <= 1
+
+
+def validate_output_dir(
+    raw_output: Path | str,
+    repo_root: Path,
+    *,
+    extra_forbidden: tuple[Path, ...] = (),
+) -> Path:
+    text = os.fspath(raw_output)
+    if not isinstance(text, str) or not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+
+    non_drive_parts = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive_parts):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == ".":
+                continue
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {cur}")
+            try:
+                cur_st = os.lstat(cur)
+            except FileNotFoundError:
+                cur_st = None
+            except NotADirectoryError as exc:
+                raise ValueError(f"--output traverses a non-directory path component: {cur}") from exc
+            if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
+                raise ValueError(f"--output exists or traverses a non-directory path: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if _is_fs_or_drive_root(abs_path):
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    except NotADirectoryError as exc:
+        raise ValueError(f"--output traverses a non-directory path: {abs_path}") from exc
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve(strict=False)
+    if _is_fs_or_drive_root(resolved):
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    try:
+        st_res = os.lstat(resolved)
+    except FileNotFoundError:
+        st_res = None
+    except NotADirectoryError as exc:
+        raise ValueError(f"--output resolves through a non-directory path: {resolved}") from exc
+    if st_res is not None and not stat.S_ISDIR(st_res.st_mode):
+        raise ValueError(f"--output resolves to a non-directory: {resolved}")
+
+    forbidden: list[Path] = [repo_root, repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        forbidden.extend((repo_root.parent, repo_root.parent.resolve()))
+    for extra in extra_forbidden:
+        forbidden.extend((extra, extra.resolve()))
+    for root in forbidden:
+        for path_item in (abs_path, resolved):
+            if path_item.is_relative_to(root):
+                raise ValueError(f"--output must be outside forbidden root ({root}): {path_item}")
+            if root.is_relative_to(path_item):
+                raise ValueError(f"--output must not be an ancestor of forbidden root ({root}): {path_item}")
+
+    return resolved
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if "\x00" in key:
+            raise ValueError("NUL byte not allowed in JSON key")
+        if key in obj:
+            raise ValueError(f"duplicate JSON key not allowed: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number not allowed: {token!r}")
+    return value
+
+
+def strict_json_loads(raw: str | bytes | bytearray):
+    if isinstance(raw, (bytes, bytearray)):
+        if b"\x00" in raw:
+            raise ValueError("NUL byte not allowed in JSON input")
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("JSON payload is not valid UTF-8") from exc
+    elif isinstance(raw, str):
+        if "\x00" in raw:
+            raise ValueError("NUL byte not allowed in JSON input")
+        text = raw
+    else:
+        raise TypeError("JSON input must be str, bytes, or bytearray")
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_unique_json_object,
+        parse_float=_strict_json_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent: int | None = 2, sort_keys: bool = False, ensure_ascii: bool = True) -> str:
+    return json.dumps(obj, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=False)
+
+
+def _validate_timeout(timeout: int | float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
+def _validate_cmd(cmd: list[str] | tuple[str, ...]) -> list[str]:
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, (list, tuple)) or not cmd:
+        raise ValueError("subprocess command must be a non-empty sequence of strings")
+    validated: list[str] = []
+    for idx, item in enumerate(cmd):
+        text = os.fspath(item) if isinstance(item, (str, os.PathLike)) else None
+        if not isinstance(text, str) or "\x00" in text:
+            raise ValueError(f"invalid subprocess command argument at index {idx}: {item!r}")
+        if idx == 0 and not text.strip():
+            raise ValueError("subprocess executable must be non-empty")
+        validated.append(text)
+    return validated
+
+
+def _child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
+    return merged
 
 
 def sha256_file(path: Path) -> str:
@@ -177,17 +398,19 @@ def resolve_cmd(args: list[str], env: dict[str, str]) -> list[str]:
 
 
 def run_cmd(log_dir: Path, name: str, args: list[str], env: dict[str, str], cwd: Path | None = None,
-            timeout: int = 1200) -> str:
-    cmd = resolve_cmd(args, env)
+            timeout: int | float = 1200) -> str:
+    valid_timeout = _validate_timeout(timeout)
+    cmd = _validate_cmd(resolve_cmd(args, env))
     print(f"[{log_dir.name}] {name}", flush=True)
     log_path = log_dir / f"{name}.log"
     proc = subprocess.run(
         cmd,
         cwd=cwd or log_dir,
-        env=env,
+        env=_child_env(env),
+        shell=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=timeout,
+        timeout=valid_timeout,
     )
     log_path.write_bytes(proc.stdout)
     text = proc.stdout.decode(encoding="utf-8", errors="replace").replace("\r", "").strip()
@@ -271,7 +494,7 @@ def verify_target(target: str, out_dir: Path, tc_root: Path, rmlui_dir: Path, en
         ],
         env,
     )
-    db = json.loads((vendor_dir / "compile_commands.json").read_text(encoding="utf-8"))
+    db = strict_json_loads((vendor_dir / "compile_commands.json").read_text(encoding="utf-8"))
     recipe = next(row["command"] for row in db if row["file"].endswith("interp_bridge.cpp"))
     vendor_flags = []
     for item in re.findall(r'(?:[^\s"]+|"[^"]*")+', recipe):
@@ -334,7 +557,7 @@ def verify_target(target: str, out_dir: Path, tc_root: Path, rmlui_dir: Path, en
 
     # 6. Audit RmlUi CMakeCache pruning, compile_commands isolation, link map, and symbol purity!
     audit_cmake_cache(build_dir / "CMakeCache.txt")
-    cc_db = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+    cc_db = strict_json_loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
     for row in cc_db:
         fname = Path(row["file"]).name
         if fname in ("e2e_script_host.cpp", "test_e2e_script_ui.cpp"):
@@ -405,12 +628,12 @@ def verify_target(target: str, out_dir: Path, tc_root: Path, rmlui_dir: Path, en
         [
             "node",
             "-e",
-            f"const m=new WebAssembly.Module(require('fs').readFileSync({json.dumps(str(binary_artifact))}));"
+            f"const m=new WebAssembly.Module(require('fs').readFileSync({strict_json_dumps(str(binary_artifact), indent=None)}));"
             "console.log(JSON.stringify(WebAssembly.Module.imports(m)))",
         ],
         env,
     )
-    require(bool(json.loads(imports)), f"{target}: empty wasm imports")
+    require(bool(strict_json_loads(imports)), f"{target}: empty wasm imports")
 
     return {
         "compiler": comp_ver.splitlines()[0],
@@ -435,21 +658,21 @@ def main(argv=None) -> int:
                         default=os.getenv("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TC)
     args = parser.parse_args(argv)
 
-    out_dir = args.output.resolve()
     rmlui_dir = args.rmlui_dir.resolve()
     tc_root = args.toolchain_root.resolve()
     das_dir, cache = args.dascript_dir.resolve(), args.das_cache.resolve()
 
     try:
-        require(not any(out_dir.is_relative_to(p) for p in (REPO_ROOT, das_dir, rmlui_dir)),
-                f"output dir must be outside project and vendor checkouts: {out_dir}")
+        out_dir = validate_output_dir(args.output, REPO_ROOT, extra_forbidden=(das_dir, rmlui_dir))
         preflight(das_dir, cache, rmlui_dir, tc_root)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         parser.error(str(error))
     if args.preflight_only:
         print(f"PASS preflight wasm daScript={das_dir} cache={cache} RmlUi={rmlui_dir} toolchain={tc_root}")
         return 0
     out_dir.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out_dir) or not out_dir.is_dir():
+        parser.error(f"--output must be a real directory: {out_dir}")
     env = build_env(out_dir, tc_root)
 
     # Verify locked vendor checkouts are clean and at expected commits.
@@ -485,7 +708,9 @@ def main(argv=None) -> int:
         "overallHash": targets["wasm"]["overallHash"],
         "targets": targets,
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out_dir / "summary.json").write_text(
+        strict_json_dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     print(
         f"PASS tests/e2e_script_ui | wasm deterministic=1 checks={summary['checks']} "
         f"leaks={summary['leaks']} overall_hash={summary['overallHash']}",

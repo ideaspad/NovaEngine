@@ -1,15 +1,20 @@
 """End-to-end verification suite for TASK-005-10 (PKG-01..04, EXPORT-01..08, REL-01..04)."""
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
-import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -50,9 +55,221 @@ def export_flags(target: str, backend: str) -> tuple[str, ...]:
     return ()
 
 
+_REPARSE_LINK_TAGS = frozenset((
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+))
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
 def require(cond: bool, detail: str) -> None:
     if not cond:
         raise RuntimeError(detail)
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            pass
+    os_isjunction = getattr(os.path, "isjunction", None)
+    if callable(os_isjunction):
+        try:
+            if os_isjunction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0) in _REPARSE_LINK_TAGS:
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_fs_or_drive_root(path: Path) -> bool:
+    if path == path.parent or not path.name:
+        return True
+    if path.anchor and path == Path(path.anchor):
+        return True
+    return len(path.parts) <= 1
+
+
+def validate_output_dir(raw_output: Path | str, repo_root: Path) -> Path:
+    text = os.fspath(raw_output)
+    if not isinstance(text, str) or not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+
+    non_drive_parts = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive_parts):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == ".":
+                continue
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {cur}")
+            try:
+                cur_st = os.lstat(cur)
+            except FileNotFoundError:
+                cur_st = None
+            except NotADirectoryError as exc:
+                raise ValueError(f"--output traverses a non-directory path component: {cur}") from exc
+            if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
+                raise ValueError(f"--output exists or traverses a non-directory path: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if _is_fs_or_drive_root(abs_path):
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    except NotADirectoryError as exc:
+        raise ValueError(f"--output traverses a non-directory path: {abs_path}") from exc
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve(strict=False)
+    if _is_fs_or_drive_root(resolved):
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    try:
+        st_res = os.lstat(resolved)
+    except FileNotFoundError:
+        st_res = None
+    except NotADirectoryError as exc:
+        raise ValueError(f"--output resolves through a non-directory path: {resolved}") from exc
+    if st_res is not None and not stat.S_ISDIR(st_res.st_mode):
+        raise ValueError(f"--output resolves to a non-directory: {resolved}")
+
+    forbidden: list[Path] = [repo_root, repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        forbidden.extend((repo_root.parent, repo_root.parent.resolve()))
+    for root in forbidden:
+        for path_item in (abs_path, resolved):
+            if path_item.is_relative_to(root):
+                raise ValueError(f"--output must be outside repository root ({root}): {path_item}")
+            if root.is_relative_to(path_item):
+                raise ValueError(f"--output must not be an ancestor of repository root ({root}): {path_item}")
+
+    return resolved
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if "\x00" in key:
+            raise ValueError("NUL byte not allowed in JSON key")
+        if key in obj:
+            raise ValueError(f"duplicate JSON key not allowed: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number not allowed: {token!r}")
+    return value
+
+
+def strict_json_loads(raw: str | bytes | bytearray):
+    if isinstance(raw, (bytes, bytearray)):
+        if b"\x00" in raw:
+            raise ValueError("NUL byte not allowed in JSON input")
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("JSON payload is not valid UTF-8") from exc
+    elif isinstance(raw, str):
+        if "\x00" in raw:
+            raise ValueError("NUL byte not allowed in JSON input")
+        text = raw
+    else:
+        raise TypeError("JSON input must be str, bytes, or bytearray")
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_unique_json_object,
+        parse_float=_strict_json_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent: int | None = 2, sort_keys: bool = False, ensure_ascii: bool = True) -> str:
+    return json.dumps(obj, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=False)
+
+
+def _validate_timeout(timeout: int | float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
+def _validate_cmd(cmd: list[str] | tuple[str, ...]) -> list[str]:
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, (list, tuple)) or not cmd:
+        raise ValueError("subprocess command must be a non-empty sequence of strings")
+    validated: list[str] = []
+    for idx, item in enumerate(cmd):
+        text = os.fspath(item) if isinstance(item, (str, os.PathLike)) else None
+        if not isinstance(text, str) or "\x00" in text:
+            raise ValueError(f"invalid subprocess command argument at index {idx}: {item!r}")
+        if idx == 0 and not text.strip():
+            raise ValueError("subprocess executable must be non-empty")
+        validated.append(text)
+    return validated
+
+
+def _child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
+    return merged
 
 
 def extract_symbol_lines(nm_output: str) -> list[str]:
@@ -108,7 +325,9 @@ def write_sample_project(project_dir: Path, overrides: dict | None = None) -> Pa
     }
     if overrides:
         cfg.update(overrides)
-    (project_dir / "nova.project.json").write_text(json.dumps(cfg, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    (project_dir / "nova.project.json").write_text(
+        strict_json_dumps(cfg, indent=2, sort_keys=True), encoding="utf-8", newline="\n"
+    )
     return project_dir
 
 
@@ -137,16 +356,17 @@ def _parse_semver_tuple(text: str) -> tuple[int, int, int] | None:
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    out = parser.parse_args().output.resolve()
-    repo_root = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
-    require(
-        not out.is_relative_to(repo_root) and not repo_root.is_relative_to(out),
-        "use an out-of-tree output directory",
-    )
+    args = parser.parse_args(argv)
+    try:
+        out = validate_output_dir(args.output, ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out) or not out.is_dir():
+        parser.error(f"--output must be a real directory: {out}")
     logs_dir = out / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -204,18 +424,28 @@ def main() -> None:
     require(shutil.which("node", path=full_path) is not None, "Missing 'node' on PATH (Node.js >= 20 required)")
     require(shutil.which("em++", path=full_path) is not None, "Missing 'em++' on PATH / NOVA_TOOLCHAIN_ROOT / dotnet Emscripten pack")
 
-    def run(name: str, *args, cwd: Path | None = None, expect_fail: bool = False) -> tuple[int, str]:
+    def run(
+        name: str,
+        *args,
+        cwd: Path | None = None,
+        expect_fail: bool = False,
+        timeout: int | float | None = None,
+    ) -> tuple[int, str]:
         cmd = [str(a) for a in args]
         cmd[0] = shutil.which(cmd[0], path=full_path) or cmd[0]
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
+        argv_cmd = _validate_cmd(cmd)
+        valid_timeout = _validate_timeout(
+            timeout if timeout is not None else (900 if ("--compile-native" in argv_cmd or "unittest" in argv_cmd) else 300)
+        )
         res = subprocess.run(
-            cmd,
+            argv_cmd,
             cwd=str(cwd or out),
-            env=env,
+            env=_child_env(env),
             shell=False,
             stdin=subprocess.DEVNULL,
-            timeout=900 if ("--compile-native" in cmd or "unittest" in cmd) else 300,
+            timeout=valid_timeout,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
@@ -317,7 +547,7 @@ def main() -> None:
             direct_links = (bdir / "links.txt").read_text(encoding="utf-8").strip()
             require(direct_links == "nova_foundation", f"{abi} nova_packaging direct links != nova_foundation: {direct_links}")
 
-            cmds = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
+            cmds = strict_json_loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
             own = [c for c in cmds if any(Path(c["file"]).resolve().is_relative_to(d) for d in (MODULE, HERE))]
             require(len(own) == 7, f"expected 7 own TUs in {abi}, got {len(own)}")
             for item in own:
@@ -395,7 +625,7 @@ def main() -> None:
             )
             js = "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));console.log(JSON.stringify(WebAssembly.Module.imports(m)))"
             _, wimp_raw = run(f"imports_{abi}_{target}", "node", "-e", js, exe.with_suffix(".wasm"))
-            wimp = json.loads(wimp_raw)
+            wimp = strict_json_loads(wimp_raw)
             allowed_wasm = {
                 "exit", "__assert_fail", "__handle_stack_overflow", "emscripten_memcpy_big",
                 "emscripten_memcpy_js", "_emscripten_memcpy_js",
@@ -422,7 +652,7 @@ def main() -> None:
     sample_proj = write_sample_project(out / "sample_project")
     signing_key = out / "local_signing_key.json"
     secret_seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-    signing_key.write_text(json.dumps({"keyId": 1, "seedHex": secret_seed}), encoding="utf-8")
+    signing_key.write_text(strict_json_dumps({"keyId": 1, "seedHex": secret_seed}, indent=None), encoding="utf-8")
 
     # Export all configured targets!
     exported_manifests: list[Path] = []
@@ -444,12 +674,12 @@ def main() -> None:
             "--signing-key", signing_key,
             "--stage-logs-dir", stage_log_dir,
         )
-        exp_json = json.loads(exp_out)
+        exp_json = strict_json_loads(exp_out)
         require(exp_json["ok"] and exp_json["stagesCompleted"] == 9, f"export {target} did not complete 9 stages")
         manifest_path = tdir / "build-manifest.json"
         exported_manifests.append(manifest_path)
         exported_dirs[label] = tdir
-        manifest = json.loads(manifest_path.read_bytes())
+        manifest = strict_json_loads(manifest_path.read_bytes())
         build_ids[label] = manifest["buildId"]
         require(manifest["target"] == target and manifest["profile"] == profile
                 and manifest["capabilityTable"]["gpuBackend"] == backend,
@@ -459,7 +689,7 @@ def main() -> None:
 
         # Validate every exported manifest via CLI
         _, val_out = run(f"validate_{label}", sys.executable, "-B", CLI, "validate", "--manifest", manifest_path, "--strict-licenses")
-        val_json = json.loads(val_out)
+        val_json = strict_json_loads(val_out)
         require(val_json["ok"] and val_json["signatureVerified"], f"validate {target} failed: {val_json}")
 
         # Verify .build_stages is kept out of release dir & secret seed NEVER leaked into stage logs or manifest!
@@ -480,7 +710,7 @@ def main() -> None:
             "--project", sample_proj, "--target", target, "--profile", profile, *flags,
             "--out", prior, expect_fail=True,
         )
-        info = json.loads(error)
+        info = strict_json_loads(error)
         require(rc == 2 and info["stage"] == "01_validate_config" and info["code"] == code,
                 f"Unexpected graphics rejection for {target}/{backend}: {error}")
         require(before == {p.relative_to(prior): p.read_bytes() for p in prior.rglob("*") if p.is_file()},
@@ -498,7 +728,7 @@ def main() -> None:
             "--project", sample_proj, "--target", retired_target, "--profile", "release-2d-web-static",
             "--out", sentinel_dir, expect_fail=True,
         )
-        ret_json = json.loads(ret_out)
+        ret_json = strict_json_loads(ret_out)
         require(rc == 2 and not ret_json.get("ok") and ret_json.get("code") == "retired_target_adr0020",
                 f"ADR-0020 expected retired_target_adr0020 for {retired_target}: rc={rc} out={ret_out}")
         require(sentinel_file.read_text(encoding="utf-8") == "preserve-existing-dir\n",
@@ -511,7 +741,7 @@ def main() -> None:
             "--project", sample_proj, "--target", "web", "--profile", retired_profile,
             "--out", out / "neg_retired" / retired_profile, expect_fail=True,
         )
-        ret_json = json.loads(ret_out)
+        ret_json = strict_json_loads(ret_out)
         require(rc == 2 and not ret_json.get("ok") and ret_json.get("code") == "retired_profile_adr0020",
                 f"ADR-0020 expected retired_profile_adr0020 for {retired_profile}: rc={rc} out={ret_out}")
 
@@ -524,7 +754,7 @@ def main() -> None:
 
     # EXPORT-02: Web static profile refuses dynamic script loading & agrees with manifest
     web_dir = exported_dirs["web"]
-    web_manifest = json.loads((web_dir / "build-manifest.json").read_text(encoding="utf-8"))
+    web_manifest = strict_json_loads((web_dir / "build-manifest.json").read_text(encoding="utf-8"))
     require(bool(re.fullmatch(r"[0-9a-f]{64}", web_manifest.get("apiSchemaSha256", ""))),
             f"C19-01 missing/invalid apiSchemaSha256 in web manifest: {web_manifest.get('apiSchemaSha256')}")
     require(web_manifest["apiSchemaSha256"] != web_manifest["schemaHash"],
@@ -542,17 +772,17 @@ def main() -> None:
 
     # C22-01 negative CLI check: missing simulationMode & default-sandbox rejected without touching output
     no_sim_proj = write_sample_project(out / "neg_no_sim")
-    no_sim_cfg = json.loads((no_sim_proj / "nova.project.json").read_text(encoding="utf-8"))
+    no_sim_cfg = strict_json_loads((no_sim_proj / "nova.project.json").read_text(encoding="utf-8"))
     no_sim_cfg.pop("simulationMode", None)
-    (no_sim_proj / "nova.project.json").write_text(json.dumps(no_sim_cfg, indent=2), encoding="utf-8")
+    (no_sim_proj / "nova.project.json").write_text(strict_json_dumps(no_sim_cfg, indent=2), encoding="utf-8")
     _, neg_no_sim_out = run("c22_neg_missing_sim_mode", sys.executable, "-B", CLI, "export",
                             "--project", no_sim_proj, "--target", "web", "--profile", "release-2d-web-static",
                             "--web-script-profile", "nano-aot", "--out", out / "neg_no_sim_out", expect_fail=True)
     require("missing_simulation_mode" in neg_no_sim_out, f"C22-01 missing simulationMode mismatch: {neg_no_sim_out}")
 
     # EXPORT-04: macOS & iOS Metal + AOT capability matrix & missing Apple signing/Xcode gap
-    ios_manifest = json.loads((exported_dirs["ios"] / "build-manifest.json").read_text(encoding="utf-8"))
-    macos_manifest = json.loads((exported_dirs["macos"] / "build-manifest.json").read_text(encoding="utf-8"))
+    ios_manifest = strict_json_loads((exported_dirs["ios"] / "build-manifest.json").read_text(encoding="utf-8"))
+    macos_manifest = strict_json_loads((exported_dirs["macos"] / "build-manifest.json").read_text(encoding="utf-8"))
     require(ios_manifest["appleCapabilities"]["strictlyNoJit"] and not ios_manifest["appleCapabilities"]["jitAllowed"],
             "EXPORT-04 iOS must strictly forbid JIT")
     require(ios_manifest["appleCapabilities"]["gpuBackend"] == "Metal" and macos_manifest["appleCapabilities"]["gpuBackend"] == "Metal",
@@ -584,7 +814,7 @@ def main() -> None:
     # EXPORT-08: Only templates with real shader bytes may advertise a prewarm manifest.
     for label in ("windows", "ios", "macos"):
         folder = exported_dirs[label]
-        require("prewarmManifest" not in json.loads((folder / "build-manifest.json").read_bytes())
+        require("prewarmManifest" not in strict_json_loads((folder / "build-manifest.json").read_bytes())
                 and not list(folder.rglob("*.nvsh")) and not list(folder.rglob("pso_prewarm.json")),
                 f"Unexpected shader placeholder for {label}")
     if str(BUILDER) not in sys.path:
@@ -596,7 +826,7 @@ def main() -> None:
         pw_path = exported_dirs[label] / "shaders" / t_name / expected_backend / "pso_prewarm.json"
         require(pw_path.is_file(), f"EXPORT-08 missing v2 prewarm manifest: {pw_path}")
         require(not (exported_dirs[label] / "pso_prewarm.json").exists(), f"EXPORT-08 legacy root pso_prewarm.json leaked for {t_name}")
-        pkg_manifest = json.loads((exported_dirs[label] / "build-manifest.json").read_text(encoding="utf-8"))
+        pkg_manifest = strict_json_loads((exported_dirs[label] / "build-manifest.json").read_text(encoding="utf-8"))
         pw = validate_pso_prewarm_v2(
             pw_path.read_bytes(),
             expected_target=t_name,
@@ -663,9 +893,9 @@ def main() -> None:
         shutil.rmtree(leak_copy)
     shutil.copytree(exported_dirs["web"], leak_copy)
     lm_path = leak_copy / "build-manifest.json"
-    lm = json.loads(lm_path.read_text(encoding="utf-8"))
+    lm = strict_json_loads(lm_path.read_text(encoding="utf-8"))
     lm["linkMapSymbols"].append("nova::debug_draw::DrawLine2D")
-    lm_path.write_text(json.dumps(lm, indent=2, sort_keys=True), encoding="utf-8")
+    lm_path.write_text(strict_json_dumps(lm, indent=2, sort_keys=True), encoding="utf-8")
     _, neg_leak_out = run("pkg03_neg_dev_leak", sys.executable, "-B", CLI, "validate", "--manifest", lm_path, expect_fail=True)
     require("DEV_TOOL_LEAK" in neg_leak_out, f"PKG-03 dev-tool leakage gate mismatch: {neg_leak_out}")
 
@@ -680,7 +910,7 @@ def main() -> None:
         "--web-script-profile", "nano-aot", "--out", repro_b)
     _, diff_out = run("pkg04_diff_build", sys.executable, "-B", CLI, "diff-build",
                       "--base", repro_a / "build-manifest.json", "--new", repro_b / "build-manifest.json")
-    diff_json = json.loads(diff_out)
+    diff_json = strict_json_loads(diff_out)
     require(diff_json["identical"], f"PKG-04 reproducibility diff failed: {diff_json}")
 
     # REL-04 release readiness checklist across all configured targets + missing-license negative target
@@ -694,7 +924,7 @@ def main() -> None:
     checklist_path = out / "release-checklist.json"
     run("rel04_checklist", sys.executable, "-B", CLI, "checklist",
         "--manifests", *exported_manifests, no_lic_out / "build-manifest.json", "--out", checklist_path)
-    checklist = json.loads(checklist_path.read_text(encoding="utf-8"))
+    checklist = strict_json_loads(checklist_path.read_text(encoding="utf-8"))
     require(checklist["approvedCount"] == 0, f"REL-04 unapproved targets must never have approvedCount>0: {checklist}")
     require(checklist["blockedCount"] >= 1, f"REL-04 missing-license target must be blocked: {checklist}")
 
@@ -714,7 +944,9 @@ def main() -> None:
         },
         "toolchainVersions": {"em++": emxx_ver.splitlines()[0], "node": node_ver},
     }
-    (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    (out / "summary.json").write_text(
+        strict_json_dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n"
+    )
     print(
         f"PASS TASK-005-10 headers={len(headers)} targets={len(summary['exportedTargets'])} templates={len(ALL_EXPORT_TARGETS)} "
         f"wasm=deterministic repro_sha={diff_json['baseNormalizedSha256'][:16]} "

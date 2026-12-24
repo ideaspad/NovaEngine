@@ -2,29 +2,249 @@
 """DEVICE-01..04 WebGL2 draw/readback + independent Node/WASM replay."""
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import gzip
 import hashlib
 import http.server
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
 
-sys.dont_write_bytecode = True
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 from nova_device_performance import TIERS, evaluate, functional_result, reference_trace, first_difference
 DEFAULT_OUT = Path("C:/AA/.temp/NovaEngine/TASK-004-05/device-webgl2-replay-v1")
 DEFAULT_TC = Path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain")
 CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+MAX_RESULT_BODY_BYTES = 16 * 1024 * 1024
+CHROME_WAIT_TIMEOUT_S = 150.0
+CHROME_EXIT_TIMEOUT_S = 60.0
+_REPARSE_LINK_TAGS = frozenset((
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+))
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            pass
+    os_isjunction = getattr(os.path, "isjunction", None)
+    if callable(os_isjunction):
+        try:
+            if os_isjunction(path):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_reparse_tag", 0) in _REPARSE_LINK_TAGS:
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _is_fs_or_drive_root(path: Path) -> bool:
+    if path == path.parent or not path.name:
+        return True
+    if path.anchor and path == Path(path.anchor):
+        return True
+    return len(path.parts) <= 1
+
+
+def validate_output_dir(raw_output: Path | str, repo_root: Path, *, must_be_empty: bool = True) -> Path:
+    text = os.fspath(raw_output)
+    if not isinstance(text, str) or not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+
+    non_drive_parts = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive_parts):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == ".":
+                continue
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {cur}")
+            try:
+                cur_st = os.lstat(cur)
+            except FileNotFoundError:
+                cur_st = None
+            except NotADirectoryError as exc:
+                raise ValueError(f"--output traverses a non-directory path component: {cur}") from exc
+            if cur_st is not None and not stat.S_ISDIR(cur_st.st_mode):
+                raise ValueError(f"--output exists or traverses a non-directory path: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if _is_fs_or_drive_root(abs_path):
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    except NotADirectoryError as exc:
+        raise ValueError(f"--output traverses a non-directory path: {abs_path}") from exc
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve(strict=False)
+    if _is_fs_or_drive_root(resolved):
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    try:
+        st_res = os.lstat(resolved)
+    except FileNotFoundError:
+        st_res = None
+    except NotADirectoryError as exc:
+        raise ValueError(f"--output resolves through a non-directory path: {resolved}") from exc
+    if st_res is not None and not stat.S_ISDIR(st_res.st_mode):
+        raise ValueError(f"--output resolves to a non-directory: {resolved}")
+
+    forbidden: list[Path] = [repo_root, repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        forbidden.extend((repo_root.parent, repo_root.parent.resolve()))
+    for root in forbidden:
+        for path_item in (abs_path, resolved):
+            if path_item.is_relative_to(root):
+                raise ValueError(f"--output must be outside repository root ({root}): {path_item}")
+            if root.is_relative_to(path_item):
+                raise ValueError(f"--output must not be an ancestor of repository root ({root}): {path_item}")
+
+    if must_be_empty and resolved.exists() and any(resolved.iterdir()):
+        raise ValueError("choose an empty --output directory to preserve prior results")
+
+    return resolved
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if "\x00" in key:
+            raise ValueError("NUL byte not allowed in JSON key")
+        if key in obj:
+            raise ValueError(f"duplicate JSON key not allowed: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number not allowed: {token!r}")
+    return value
+
+
+def strict_json_loads(raw: str | bytes | bytearray):
+    if isinstance(raw, (bytes, bytearray)):
+        if b"\x00" in raw:
+            raise ValueError("NUL byte not allowed in JSON input")
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("JSON payload is not valid UTF-8") from exc
+    elif isinstance(raw, str):
+        if "\x00" in raw:
+            raise ValueError("NUL byte not allowed in JSON input")
+        text = raw
+    else:
+        raise TypeError("JSON input must be str, bytes, or bytearray")
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_unique_json_object,
+        parse_float=_strict_json_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent: int | None = 2, sort_keys: bool = False, ensure_ascii: bool = True) -> str:
+    return json.dumps(obj, indent=indent, sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=False)
+
+
+def _validate_timeout(timeout: int | float) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
+def _validate_cmd(cmd: list[str] | tuple[str, ...]) -> list[str]:
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, (list, tuple)) or not cmd:
+        raise ValueError("subprocess command must be a non-empty sequence of strings")
+    validated: list[str] = []
+    for idx, item in enumerate(cmd):
+        text = os.fspath(item) if isinstance(item, (str, os.PathLike)) else None
+        if not isinstance(text, str) or "\x00" in text:
+            raise ValueError(f"invalid subprocess command argument at index {idx}: {item!r}")
+        if idx == 0 and not text.strip():
+            raise ValueError("subprocess executable must be non-empty")
+        validated.append(text)
+    return validated
+
+
+def _child_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(os.environ if env is None else env)
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
+    return merged
 
 BANNED_STL = re.compile(
     r"#\s*include\s*<(?:vector|string|string_view|map|unordered_map|set|unordered_set|"
@@ -120,33 +340,66 @@ HARNESS_HTML = """<!doctype html>
 })();
 </script>
 </body></html>
-""".replace("__TIERS__", json.dumps(TIERS))
+""".replace("__TIERS__", strict_json_dumps(TIERS, indent=None))
 
 
 class ResultServer:
     def __init__(self, directory: Path):
-        self.directory = directory
+        self.directory = directory.resolve()
         self.result = None
         self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._stopped = False
         parent = self
 
         class Handler(http.server.SimpleHTTPRequestHandler):
             def __init__(self, *a, **kw):
-                super().__init__(*a, directory=str(directory), **kw)
+                super().__init__(*a, directory=str(parent.directory), **kw)
             def log_message(self, fmt, *a):
                 pass
             def do_POST(self):
-                if self.path == "/result":
-                    length = int(self.headers.get("Content-Length", "0"))
-                    parent.result = json.loads(self.rfile.read(length).decode("utf-8"))
-                    self.send_response(200)
+                route = self.path.split("?", 1)[0]
+                if route != "/result":
+                    self.send_response(404)
                     self.end_headers()
-                    parent.event.set()
                     return
-                self.send_response(404)
+                raw_len = self.headers.get("Content-Length", "")
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                if length < 0:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                if length > MAX_RESULT_BODY_BYTES:
+                    self.send_response(413)
+                    self.end_headers()
+                    return
+                body = self.rfile.read(length)
+                if len(body) != length or b"\x00" in body:
+                    parsed = {"ok": False, "error": "truncated or binary-corrupt JSON result"}
+                    status = 400
+                else:
+                    try:
+                        parsed = strict_json_loads(body)
+                        if not isinstance(parsed, dict):
+                            raise ValueError("expected JSON object")
+                        status = 200
+                    except (ValueError, TypeError) as exc:
+                        parsed = {"ok": False, "error": f"invalid JSON result: {exc}"}
+                        status = 400
+                with parent._lock:
+                    if not parent.event.is_set():
+                        parent.result = parsed
+                        parent.event.set()
+                self.send_response(status)
                 self.end_headers()
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
@@ -154,18 +407,41 @@ class ResultServer:
         self.thread.start()
 
     def stop(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+        try:
+            self.httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            self.httpd.server_close()
+        except Exception:
+            pass
+        if self.thread.is_alive():
+            self.thread.join(timeout=5.0)
 
 
 def sha256(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def run(cmd: list[str], env: dict[str, str], log: Path, timeout: int = 240) -> tuple[int, str]:
-    p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+def run(cmd: list[str], env: dict[str, str], log: Path, timeout: int | float = 240) -> tuple[int, str]:
+    valid_timeout = _validate_timeout(timeout)
+    argv_cmd = _validate_cmd(cmd)
+    if os.name == "nt" and argv_cmd[0].lower().endswith((".bat", ".cmd")):
+        argv_cmd = _validate_cmd(["cmd.exe", "/c", *argv_cmd])
+    p = subprocess.run(
+        argv_cmd,
+        env=_child_env(env),
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=valid_timeout,
+    )
     txt = p.stdout.decode("utf-8", errors="replace")
-    log.write_text(f"$ {' '.join(cmd)}\nexit={p.returncode}\n\n{txt}", encoding="utf-8")
+    log.write_text(f"$ {' '.join(argv_cmd)}\nexit={p.returncode}\n\n{txt}", encoding="utf-8")
     return p.returncode, txt
 
 
@@ -175,9 +451,15 @@ def query_nvidia_smi() -> dict:
         return {"available": False}
     try:
         p = subprocess.run(
-            [smi, "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=10,
+            _validate_cmd([
+                smi, "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ]),
+            env=_child_env(),
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=_validate_timeout(10),
         )
         if p.returncode == 0 and p.stdout.strip():
             parts = [x.strip() for x in p.stdout.strip().splitlines()[0].split(",")]
@@ -194,21 +476,22 @@ def query_nvidia_smi() -> dict:
     return {"available": False}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--require-performance", action="store_true",
                         help="Exit 2 if the lab checks pass but product performance remains blocked")
     parser.add_argument("--swiftshader", action="store_true",
                         help="Use software WebGL2 for functional checks only")
-    args = parser.parse_args()
-    out = args.output.resolve()
-    if out.is_relative_to(ROOT):
-        parser.error("--output must be outside the repository")
-    if out.exists() and any(out.iterdir()):
-        parser.error("choose an empty --output directory to preserve prior results")
+    args = parser.parse_args(argv)
+    try:
+        out = validate_output_dir(args.output, ROOT, must_be_empty=True)
+    except ValueError as exc:
+        parser.error(str(exc))
     logs = out / "logs"
     logs.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out) or not out.is_dir():
+        parser.error(f"--output must be a real directory: {out}")
 
     tc = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", str(DEFAULT_TC)))
     env = dict(os.environ, TEMP=str(out), TMP=str(out), TMPDIR=str(out),
@@ -244,7 +527,7 @@ def main() -> int:
             {"id": "MOBILE-WEB-BROWSER-PENDING", "reason": "outside the desktop test"},
         ],
     }
-    (out / "device_matrix.json").write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
+    (out / "device_matrix.json").write_text(strict_json_dumps(matrix, indent=2) + "\n", encoding="utf-8")
     rec(True, f"DEVICE-01 frozen matrix executed={len(matrix['executed_samples'])} pending={len(matrix['pending_physical_devices'])}")
 
     # 3. Build WebGL2 WASM & measure sizes
@@ -288,24 +571,54 @@ def main() -> int:
     server = ResultServer(serve)
     server.start()
     profile = out / "chrome-profile"
-    cmd = [
-        str(CHROME), "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--no-first-run",
+    chrome_exe = Path(os.environ.get("NOVA_CHROME", str(CHROME)))
+    cmd = _validate_cmd([
+        str(chrome_exe), "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist", "--no-first-run",
         *(["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if args.swiftshader else []),
         "--no-default-browser-check", "--disable-background-networking", f"--user-data-dir={profile}",
         f"http://127.0.0.1:{server.port}/index.html",
-    ]
+    ])
+    proc = None
     try:
         with (logs / "chrome_out.log").open("wb") as fout, (logs / "chrome_err.log").open("wb") as ferr:
-            proc = subprocess.Popen(cmd, stdout=fout, stderr=ferr)
-            server.event.wait(150)
+            proc = subprocess.Popen(
+                cmd,
+                env=_child_env(env),
+                shell=False,
+                stdout=fout,
+                stderr=ferr,
+            )
+            server.event.wait(_validate_timeout(CHROME_WAIT_TIMEOUT_S))
             if server.result is not None:
-                (out / "browser.json").write_text(json.dumps(server.result, indent=2) + "\n", encoding="utf-8")
+                (out / "browser.json").write_text(strict_json_dumps(server.result, indent=2) + "\n", encoding="utf-8")
+    finally:
+        if proc is not None:
             if proc.poll() is None:
                 # This is our own isolated Chrome instance. Track the parent by its
                 # process handle so a slow system utility cannot lose the result.
                 proc.terminate()
-            proc.wait(timeout=60)
-    finally:
+            try:
+                proc.wait(timeout=_validate_timeout(CHROME_EXIT_TIMEOUT_S))
+            except subprocess.TimeoutExpired:
+                if os.name == "nt":
+                    try:
+                        subprocess.run(
+                            _validate_cmd(["taskkill", "/PID", str(proc.pid), "/T", "/F"]),
+                            env=_child_env(env),
+                            shell=False,
+                            capture_output=True,
+                            timeout=_validate_timeout(20),
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=_validate_timeout(10))
+                except subprocess.TimeoutExpired:
+                    pass
         server.stop()
 
     gpu_after = {"available": False} if args.swiftshader else query_nvidia_smi()
@@ -342,7 +655,7 @@ def main() -> int:
         "passed": sum(1 for c in checks if c["ok"]),
         "failed": sum(1 for c in checks if not c["ok"]),
     }
-    (out / "device_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (out / "device_report.json").write_text(strict_json_dumps(report, indent=2) + "\n", encoding="utf-8")
     return functional_result(report, args.require_performance)
 
 
