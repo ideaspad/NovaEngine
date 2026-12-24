@@ -1,5 +1,7 @@
 # NovaEngine
 
+**当前研发优先级 · 2026-12-24**　[核心研发派工台账](specs/core-work.md) · [逐项验收](docs/engineering/CORE_ACCEPTANCE.md)。先完善核心功能、基础设施和正式调用路径。其他 Agent 从台账的首轮调度开始，核对最新提交再认领。独立游戏与商业发布准备后置。
+
 **未发布期**　按 [ADR-0030](docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](docs/vfx.md) · [粒子实施拆解](specs/vfx-plan.md) · [专项验收](docs/engineering/VFX_ACCEPTANCE.md)。
 
 **2026-12-20 运行链整改**　[实施与交接](specs/maturity-work.md) · [提交与恢复](docs/rfc/0019-runtime-transactions.md) · [设备缓存身份](specs/c08-cache-identity.md) · [25 个领域复核](reports/maturity-audit.md)。本批基于 `d7763f4`。RHI、脚本桥与运行时结构已变更，宿主、工具、脚本制品与测试需同版重建。

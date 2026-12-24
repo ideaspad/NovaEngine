@@ -1,5 +1,7 @@
 # 实施安排与里程碑
 
+**当前实施顺序 · 2026-12-24**　[核心研发派工台账](core-work.md) · [逐项验收](../docs/engineering/CORE_ACCEPTANCE.md)。先修正调用路径与事务，按依赖并行推进基础设施、场景与运行时、图形与表现、UI 与文字，最后做同版工程复核。独立游戏与商业发布准备后置。
+
 **未发布期**　按 [ADR-0030](../docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](../docs/vfx.md) · [粒子实施拆解](vfx-plan.md) · [专项验收](../docs/engineering/VFX_ACCEPTANCE.md)。
 
 **二维表现**　[五阶段实施计划](presentation-plan.md)从数据与时间开始，依次接通角色、技能、正式工程与增强档。按[台账](presentation-work.md)推进，P23 先交兼容路径，P24 再接通过验证的 Compute 路径，P25 同版复核。

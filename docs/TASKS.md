@@ -1,5 +1,7 @@
 # 统一交付任务索引
 
+**当前派工入口 · 2026-12-24**　[核心研发派工台账](../specs/core-work.md) · [逐项验收](engineering/CORE_ACCEPTANCE.md)。先做 01–07 的正确性与 10 的并行审查，08、09 复核新接入的能力。先读台账的首轮调度，逐路径登记。后续按前置关系领取。
+
 **未发布期**　按 [ADR-0030](adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](vfx.md) · [粒子实施拆解](../specs/vfx-plan.md) · [专项验收](engineering/VFX_ACCEPTANCE.md)。
 
 **2026-12-20 运行链整改**　[实施与交接](../specs/maturity-work.md) · [提交与恢复](rfc/0019-runtime-transactions.md) · [设备缓存身份](../specs/c08-cache-identity.md) · [25 个领域复核](../reports/maturity-audit.md)。本批基于 `d7763f4`。RHI、脚本桥与运行时结构已变更，宿主、工具、脚本制品与测试需同版重建。
