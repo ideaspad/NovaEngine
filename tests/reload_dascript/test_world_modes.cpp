@@ -7,6 +7,7 @@
 #include "world_fixture.hpp"
 #endif
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -186,6 +187,117 @@ bool ExerciseWorld(AllocatorContext alloc) {
     REQUIRE(host.ImportState(Span<const ScriptFieldKV>(rejected, 1u)).IsOk());
     REQUIRE(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk());
     REQUIRE(count == 1u && exported[0].fieldId == 1u && exported[0].value == 99);
+
+    // Wave 11: Spatial queries & Camera2D feel controls parity + fail-closed rejection.
+    world.entityCount = 5u;
+    // Entity 0: at (0, 0), 20x20, uuid (1, 100) — inside rect [-10, -10, 35, 35] & radius 25
+    world.entities[0] = ScriptEntitySnapshot{};
+    world.entities[0].uuid = ScriptEntityUuid{1u, 100u};
+    world.entities[0].world = ScriptTransform2D{0.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[0].local = world.entities[0].world;
+    world.entities[0].width = 20.0f;
+    world.entities[0].height = 20.0f;
+    world.entities[0].alive = true;
+    // Entity 1: at (20, 0), 10x10, uuid (1, 200) — distance 20 from (0,0), equidistant with Entity 2
+    world.entities[1] = ScriptEntitySnapshot{};
+    world.entities[1].uuid = ScriptEntityUuid{1u, 200u};
+    world.entities[1].world = ScriptTransform2D{20.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[1].local = world.entities[1].world;
+    world.entities[1].width = 10.0f;
+    world.entities[1].height = 10.0f;
+    world.entities[1].alive = true;
+    // Entity 2: at (-20, 0), 10x10, uuid (1, 150) — smaller UUID than 200 at same dist=20 from origin (tie-break test!)
+    // Also AABB [-25,-5]..[-15,5] does NOT overlap rect [-10,-10,35,35], DOES overlap radius 25 from (0,0).
+    world.entities[2] = ScriptEntitySnapshot{};
+    world.entities[2].uuid = ScriptEntityUuid{1u, 150u};
+    world.entities[2].world = ScriptTransform2D{-20.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[2].local = world.entities[2].world;
+    world.entities[2].width = 10.0f;
+    world.entities[2].height = 10.0f;
+    world.entities[2].alive = true;
+    // Entity 3: at (40, 0), 20x20, uuid (1, 300) — AABB [30,-10]..[50,10] overlaps rect [-10,-10,35,35] via bounds,
+    // and closest point to (0,0) is (30,0) -> outside radius 25.
+    world.entities[3] = ScriptEntitySnapshot{};
+    world.entities[3].uuid = ScriptEntityUuid{1u, 300u};
+    world.entities[3].world = ScriptTransform2D{40.0f, 0.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[3].local = world.entities[3].world;
+    world.entities[3].width = 20.0f;
+    world.entities[3].height = 20.0f;
+    world.entities[3].alive = true;
+    // Entity 4: dead entity at (5, 5), uuid (1, 50) — must be skipped by all spatial queries!
+    world.entities[4] = ScriptEntitySnapshot{};
+    world.entities[4].uuid = ScriptEntityUuid{1u, 50u};
+    world.entities[4].world = ScriptTransform2D{5.0f, 5.0f, 0.0f, 1.0f, 1.0f};
+    world.entities[4].local = world.entities[4].world;
+    world.entities[4].width = 10.0f;
+    world.entities[4].height = 10.0f;
+    world.entities[4].alive = false;
+
+    world.actionCount = 1u;
+    world.actions[0] = ScriptActionState{1u, 0.0f, 0.0f, false, false, false, false};
+    world.uiEventCount = 0u;
+
+    // Tick 100: positive parity across all 7 Wave 11 gameplay APIs.
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 100u;
+    REQUIRE(host.StepWorld(world).IsOk());
+    REQUIRE(!world.latch.hasError);
+    // Expected: rect [-10,-10,35,35] matches Entity 0, 1, 3 (count=3).
+    // Radius 25 around (0,0) matches Entity 0, 1, 2 (count=3).
+    // Nearest to (0,0) within 50 is Entity 0 (uuidLo=100).
+    // Nearest to (0, 20) within 30: dist to Entity 1 (20,0) = sqrt(800), Entity 2 (-20,0) = sqrt(800), Entity 0 (0,0) = 20 -> 100.
+    // Nearest to (0, 100) within 105: Entity 1 (20,0) dist^2=10400, Entity 2 (-20,0) dist^2=10400, Entity 0 (0,0) dist^2=10000 -> 100.
+    // Nearest to (0, 0) excluding nothing vs (0, 30) with maxRadius=50 -> Entity 0 (dist 30).
+    // Nearest to (0, 0) vs (0, 10): wait, script tests exact tie-break between (20,0) uuid=200 and (-20,0) uuid=150 at (0, 20)
+    // Wait: let's move Entity 0 away or query from (0, 20) with Entity 0 at (0, -100)? No, query from (0, 0) for Entity 0,
+    // and query from (0, 25) -> Entity 0 dist^2=625, Entity 1 dist^2=1025, Entity 2 dist^2=1025.
+    // To tie-break Entity 1 (20,0, uuid 200) and Entity 2 (-20,0, uuid 150) cleanly, query from (0, 100)? Entity 0 is closer.
+    // Let's check what tick 100 binds in field 1 & uiBindI32 and camera telemetry:
+    REQUIRE(world.cameraTraumaCount == 1u && fabs(world.lastCameraTrauma - 0.35f) < 1e-5f);
+    REQUIRE(world.cameraBoundsCount == 1u && world.lastCameraBoundsEnabled &&
+            fabs(world.lastCameraBounds.position.x - (-100.0f)) < 1e-5f &&
+            fabs(world.lastCameraBounds.position.y - (-50.0f)) < 1e-5f &&
+            fabs(world.lastCameraBounds.size.x - 400.0f) < 1e-5f &&
+            fabs(world.lastCameraBounds.size.y - 300.0f) < 1e-5f);
+    REQUIRE(world.cameraPixelSnapCount == 1u && world.lastCameraPixelSnapEnabled &&
+            fabs(world.lastCameraPixelsPerUnit - 16.0f) < 1e-5f);
+    REQUIRE(world.cameraResetShakeCount == 1u);
+    printf("WORLD w11_tick100 packed=%d trauma=%.2f ppu=%.1f reset=%u\n",
+           world.lastUiBindI32, world.lastCameraTrauma, world.lastCameraPixelsPerUnit, world.cameraResetShakeCount);
+
+    // Tick 101: canonical UUID tie-break (Entity 1 at (20,0) uuid=200 vs Entity 2 at (-20,0) uuid=150 -> 150) + pixel snap disable (0.0f).
+    world.entities[0].alive = false; // deactivate Entity 0 so (0,0) is equidistant from Entity 1 & Entity 2!
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 101u;
+    REQUIRE(host.StepWorld(world).IsOk());
+    REQUIRE(!world.latch.hasError);
+    REQUIRE(world.lastUiBindI32 == 150);
+    REQUIRE(world.cameraPixelSnapCount == 1u && !world.lastCameraPixelSnapEnabled &&
+            world.lastCameraPixelsPerUnit == 0.0f);
+    printf("WORLD w11_tick101 tiebreak=%d snap_enabled=%d\n",
+           world.lastUiBindI32, world.lastCameraPixelSnapEnabled ? 1 : 0);
+
+    // Ticks 102..113: fail-closed rejection on NaN, negative, and inverted bounds across all bindings.
+    for (uint32_t tick = 102u; tick <= 113u; ++tick) {
+        world.ResetStepTelemetry();
+        world.stepInfo.simTick = tick;
+        world.actions[0].x = NAN;
+        world.actions[0].y = -1.0f;
+        const Result<void> badRes = host.StepWorld(world);
+        REQUIRE(badRes.IsErr() && badRes.Code() == ErrorCode::InvalidArgument);
+        REQUIRE(world.latch.hasError);
+        REQUIRE(world.cameraTraumaCount == 0u && world.cameraBoundsCount == 0u &&
+                world.cameraPixelSnapCount == 0u && world.cameraResetShakeCount == 0u);
+    }
+
+    // Tick 114: clean recovery after all 12 fail-closed rejections.
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 114u;
+    world.actions[0].x = 0.0f;
+    world.actions[0].y = 0.0f;
+    REQUIRE(host.StepWorld(world).IsOk());
+    REQUIRE(!world.latch.hasError && world.cameraTraumaCount == 1u && world.lastUiBindI32 == 114);
+    printf("PASS WORLD w11_gameplay_parity rejected=12 recovered=1\n");
     return true;
 }
 } // namespace

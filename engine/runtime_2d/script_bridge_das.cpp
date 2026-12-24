@@ -2247,6 +2247,140 @@ bool PresScopeRetireFn(ScriptWorldBridgeCtx& ctx, uint64_t scopeId, uint32_t sco
     return SubmitPresBool(ctx, c);
 }
 
+// --- Wave 11: Spatial 2D Queries & Camera2D Feel Controls (Wave 10 IScriptWorldContext parity) ---
+uint32_t WorldQueryCountInRectFn(ScriptWorldBridgeCtx& ctx, float minX, float minY, float maxX, float maxY) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    const float w = maxX - minX;
+    const float h = maxY - minY;
+    const Rect2 rect(Vec2(minX, minY), Vec2(w, h));
+    if (!isfinite(minX) || !isfinite(minY) || !isfinite(maxX) || !isfinite(maxY) || maxX < minX || maxY < minY ||
+        !rect.IsFinite()) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
+        return 0u;
+    }
+    const Result<ScriptSpatialQueryResult> res =
+        ctx.world->QueryEntitiesInRect(rect, Span<ScriptEntityRef>{}, ScriptSpatialQueryFilter{});
+    if (res.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                              nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
+        return 0u;
+    }
+    return res.Value().totalMatched;
+}
+
+uint32_t WorldQueryCountInRadiusFn(ScriptWorldBridgeCtx& ctx, float cx, float cy, float radius) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(cx) || !isfinite(cy) || !ValidateNonNegativeFinite(radius)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
+        return 0u;
+    }
+    const Result<ScriptSpatialQueryResult> res =
+        ctx.world->QueryEntitiesInRadius(Vec2(cx, cy), radius, Span<ScriptEntityRef>{}, ScriptSpatialQueryFilter{});
+    if (res.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                              nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
+        return 0u;
+    }
+    return res.Value().totalMatched;
+}
+
+uint64_t WorldFindNearestEntityFn(ScriptWorldBridgeCtx& ctx, float cx, float cy, float maxRadius) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(cx) || !isfinite(cy) || !ValidateNonNegativeFinite(maxRadius)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 55u);
+        return 0u;
+    }
+    const Result<Optional<ScriptNearestEntityMatch>> res =
+        ctx.world->FindNearestEntity(Vec2(cx, cy), maxRadius, ScriptSpatialQueryFilter{});
+    if (res.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                              nova::presentation::contract::ErrorStage::FixedStepPreflight, nextOp, 55u);
+        return 0u;
+    }
+    if (!res.Value().HasValue()) {
+        return 0u;
+    }
+    return res.Value().Value().uuid.low;
+}
+
+bool CameraAddTraumaFn(ScriptWorldBridgeCtx& ctx, float amount) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!ValidateNonNegativeFinite(amount)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 7u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->AddCameraTrauma(amount));
+}
+
+bool CameraSetWorldBoundsFn(ScriptWorldBridgeCtx& ctx, float minX, float minY, float maxX, float maxY) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    const float w = maxX - minX;
+    const float h = maxY - minY;
+    const Rect2 bounds(Vec2(minX, minY), Vec2(w, h));
+    if (!isfinite(minX) || !isfinite(minY) || !isfinite(maxX) || !isfinite(maxY) || maxX < minX || maxY < minY ||
+        !bounds.IsFinite()) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 7u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->SetCameraWorldBounds(bounds, true));
+}
+
+bool CameraSetPixelSnapFn(ScriptWorldBridgeCtx& ctx, float pixelsPerUnit) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!ValidateNonNegativeFinite(pixelsPerUnit)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 7u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->SetCameraPixelSnap(pixelsPerUnit > 0.0f, pixelsPerUnit));
+}
+
+bool CameraResetShakeFn(ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->ResetCameraShake());
+}
+
 class Module_NovaRuntime2D final : public das::Module {
 public:
     Module_NovaRuntime2D() : das::Module("nova_runtime2d") {
@@ -2498,6 +2632,15 @@ public:
         das::addExtern<DAS_BIND_FUN(PresGeometryStopSamplingFn)>(*this, lib, "pres_geometry_stop_sampling", mod, "PresGeometryStopSamplingFn");
         das::addExtern<DAS_BIND_FUN(PresTargetReleaseFn)>(*this, lib, "pres_target_release", mod, "PresTargetReleaseFn");
         das::addExtern<DAS_BIND_FUN(PresScopeRetireFn)>(*this, lib, "pres_scope_retire", mod, "PresScopeRetireFn");
+
+        // Wave 11: Spatial 2D Queries & Camera2D Feel Controls (1:1 with Wave 10 IScriptWorldContext).
+        das::addExtern<DAS_BIND_FUN(WorldQueryCountInRectFn)>(*this, lib, "world_query_count_in_rect", mod, "WorldQueryCountInRectFn");
+        das::addExtern<DAS_BIND_FUN(WorldQueryCountInRadiusFn)>(*this, lib, "world_query_count_in_radius", mod, "WorldQueryCountInRadiusFn");
+        das::addExtern<DAS_BIND_FUN(WorldFindNearestEntityFn)>(*this, lib, "world_find_nearest_entity", mod, "WorldFindNearestEntityFn");
+        das::addExtern<DAS_BIND_FUN(CameraAddTraumaFn)>(*this, lib, "camera_add_trauma", mod, "CameraAddTraumaFn");
+        das::addExtern<DAS_BIND_FUN(CameraSetWorldBoundsFn)>(*this, lib, "camera_set_world_bounds", mod, "CameraSetWorldBoundsFn");
+        das::addExtern<DAS_BIND_FUN(CameraSetPixelSnapFn)>(*this, lib, "camera_set_pixel_snap", mod, "CameraSetPixelSnapFn");
+        das::addExtern<DAS_BIND_FUN(CameraResetShakeFn)>(*this, lib, "camera_reset_shake", mod, "CameraResetShakeFn");
     }
 };
 

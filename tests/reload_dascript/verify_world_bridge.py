@@ -107,6 +107,11 @@ def check_dual_mode_api_parity() -> dict:
                   "stage_locale_switch", "request_level_switch"):
         require(token in fixture_txt, f"p0_hud_world_rules.das missing {token}")
 
+    # Verify Wave 11 spatial query & camera feel bindings exist in BOTH Interpreter and NanoAOT.
+    for w11_fn in ("world_query_count_in_rect", "world_query_count_in_radius", "world_find_nearest_entity",
+                   "camera_add_trauma", "camera_set_world_bounds", "camera_set_pixel_snap", "camera_reset_shake"):
+        require(w11_fn in interp_fns and w11_fn in nano_fns, f"Wave 11 gameplay API missing: {w11_fn}")
+
     # Both backends can agree on a value while writing to the wrong RML field.
     hud = (FIXTURES / "default_hud.rml").read_text(encoding="utf-8")
     fields = set(re.findall(r"{{\s*(\w+)\s*}}", hud))
@@ -258,6 +263,8 @@ struct WorldEntitySnapshot {
     int64_t custom1 = 0;
     int64_t custom2 = 0;
     int64_t custom3 = 0;
+    float aabbHalfX = 0.0f;
+    float aabbHalfY = 0.0f;
 };
 
 struct WorldSpawnCmd {
@@ -291,6 +298,7 @@ struct WorldSpriteCmd {
 struct WorldCameraCmd {
     float x = 0, y = 0, zoom = 1, rotation = 0;
     int32_t setPosition = 0, setZoom = 0, setRotation = 0, snapImmediate = 0;
+    int32_t feelKind = 0;
 };
 struct WorldVfxCmd {
     uint64_t effectAssetId = 0, attachHigh = 0, attachLow = 0;
@@ -611,6 +619,33 @@ struct StandaloneContext : InvocationState {
             w.uiBinds[0] = {0u, "hud", "count", static_cast<int32_t>(w.uiEventCount), 0.0f, 0, ""};
             w.uiBindCount = 1u;
             RecordOp(w, 10u, 0u);
+        } else if (w.simTick == 8u) {
+            // Mode 8: Wave 11 Camera2D feel replay + entity aabbHalf population verification.
+            if (w.entityCount == 0u || w.entities[0].aabbHalfX < 11.9f || w.entities[0].aabbHalfY < 11.9f) {
+                w.errorLatched = 1;
+                w.faultCode = 4u;
+                w.faultMessage = "entity aabbHalf not populated";
+                return;
+            }
+            w.cameras[0] = {0.4f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 1};
+            w.cameras[1] = {-50.0f, -25.0f, 250.0f, 175.0f, 0, 0, 0, 0, 2};
+            w.cameras[2] = {32.0f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 3};
+            w.cameras[3] = {0.0f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 4};
+            w.cameraCount = 4u;
+            RecordOp(w, 7u, 0u);
+            RecordOp(w, 7u, 1u);
+            RecordOp(w, 7u, 2u);
+            RecordOp(w, 7u, 3u);
+        } else if (w.simTick == 9u) {
+            // Mode 9: Forged negative trauma must fail closed during host replay.
+            w.cameras[0] = {-0.5f, 0.0f, 1.0f, 0.0f, 0, 0, 0, 0, 1};
+            w.cameraCount = 1u;
+            RecordOp(w, 7u, 0u);
+        } else if (w.simTick == 10u) {
+            // Mode 10: Forged inverted world bounds must fail closed during host replay.
+            w.cameras[0] = {100.0f, 0.0f, 50.0f, 100.0f, 0, 0, 0, 0, 2};
+            w.cameraCount = 1u;
+            RecordOp(w, 7u, 0u);
         }
     }
 };

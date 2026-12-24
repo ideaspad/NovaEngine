@@ -10,6 +10,7 @@
 #include "daScript/nano_print.h"
 #include "nova_project_rules.das.h"
 
+#include <math.h>
 #include <new>
 #include <setjmp.h>
 #include <stddef.h>
@@ -70,6 +71,17 @@ concept HasP21ExtendedReceiptFields = requires(TWorldCtx& w) {
     w.receiptErrorCodes;
     w.receiptResultHandles;
     w.receiptPlayGens;
+};
+
+template <typename TEntity>
+concept HasEntityAabbHalfFields = requires(TEntity& e) {
+    e.aabbHalfX;
+    e.aabbHalfY;
+};
+
+template <typename TCameraCmd>
+concept HasCameraFeelKind = requires(const TCameraCmd& c) {
+    c.feelKind;
 };
 
 template <typename TArr>
@@ -676,6 +688,23 @@ struct NanoAotScriptHostImpl {
                 wctx.entities[eOut].custom1 = e.custom[1];
                 wctx.entities[eOut].custom2 = e.custom[2];
                 wctx.entities[eOut].custom3 = e.custom[3];
+                if constexpr (HasEntityAabbHalfFields<decltype(wctx.entities[eOut])>) {
+                    float hx = 0.0f;
+                    float hy = 0.0f;
+                    if (isfinite(e.width) && isfinite(e.height) && e.width > 0.0f && e.height > 0.0f &&
+                        isfinite(e.world.rotation) && isfinite(e.world.scaleX) && isfinite(e.world.scaleY)) {
+                        const double lx = 0.5 * static_cast<double>(e.width);
+                        const double ly = 0.5 * static_cast<double>(e.height);
+                        const double c = cos(static_cast<double>(e.world.rotation));
+                        const double s = sin(static_cast<double>(e.world.rotation));
+                        const double sx = static_cast<double>(e.world.scaleX);
+                        const double sy = static_cast<double>(e.world.scaleY);
+                        hx = static_cast<float>(fabs(c * sx) * lx + fabs(-s * sy) * ly);
+                        hy = static_cast<float>(fabs(s * sx) * lx + fabs(c * sy) * ly);
+                    }
+                    wctx.entities[eOut].aabbHalfX = hx;
+                    wctx.entities[eOut].aabbHalfY = hy;
+                }
                 ++eOut;
             }
         }
@@ -987,12 +1016,54 @@ struct NanoAotScriptHostImpl {
                     res = world.StageSpriteVisualByUuid(ScriptEntityUuid{c.uuidHigh, c.uuidLow}, desc);
                     break;
                 }
-                case 7u: { // StageCameraRequest
+                case 7u: { // StageCameraRequest + Wave 11 Camera2D Feel Controls
                     if (idx >= wctx.cameraCount || idx >= cameraCap) {
                         res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid camera op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.cameras[idx];
+                    if constexpr (HasCameraFeelKind<decltype(c)>) {
+                        if (c.feelKind == 1) {
+                            if (!ValidateNonNegativeFinite(c.x)) {
+                                res = Result<void>::Failure(
+                                    MakeAotScriptError(ErrorCode::InvalidArgument, "invalid camera trauma", opOrdinal));
+                                break;
+                            }
+                            res = world.AddCameraTrauma(c.x);
+                            break;
+                        }
+                        if (c.feelKind == 2) {
+                            const float w = c.zoom - c.x;
+                            const float h = c.rotation - c.y;
+                            const Rect2 bounds(Vec2(c.x, c.y), Vec2(w, h));
+                            if (!isfinite(c.x) || !isfinite(c.y) || !isfinite(c.zoom) || !isfinite(c.rotation) ||
+                                c.zoom < c.x || c.rotation < c.y || !bounds.IsFinite()) {
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "invalid camera world bounds", opOrdinal));
+                                break;
+                            }
+                            res = world.SetCameraWorldBounds(bounds, true);
+                            break;
+                        }
+                        if (c.feelKind == 3) {
+                            if (!ValidateNonNegativeFinite(c.x)) {
+                                res = Result<void>::Failure(MakeAotScriptError(
+                                    ErrorCode::InvalidArgument, "invalid camera pixel snap", opOrdinal));
+                                break;
+                            }
+                            res = world.SetCameraPixelSnap(c.x > 0.0f, c.x);
+                            break;
+                        }
+                        if (c.feelKind == 4) {
+                            res = world.ResetCameraShake();
+                            break;
+                        }
+                        if (c.feelKind != 0) {
+                            res = Result<void>::Failure(MakeAotScriptError(
+                                ErrorCode::InvalidArgument, "invalid camera feel op kind", opOrdinal));
+                            break;
+                        }
+                    }
                     ScriptCameraRequest req{};
                     req.x = c.x;
                     req.y = c.y;

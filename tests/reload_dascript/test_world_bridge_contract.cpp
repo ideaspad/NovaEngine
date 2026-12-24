@@ -211,6 +211,8 @@ bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
         world.entities[i].kind = (i == 0u) ? 1u : 2u;
         world.entities[i].local = ScriptTransform2D{static_cast<float>(i) * 2.0f, -1.0f, 0.5f, 1.0f, 1.0f};
         world.entities[i].world = world.entities[i].local;
+        world.entities[i].width = 24.0f;
+        world.entities[i].height = 24.0f;
         world.entities[i].hp = 100;
         world.entities[i].alive = true;
     }
@@ -364,6 +366,32 @@ bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
     world.uiEventCount = 0u;
     world.localizedTitle = StringView("Launch");
     memcpy(world.localeTag, "en-US", sizeof("en-US"));
+
+    // Wave 11: Camera2D feel replay & fail-closed forged-op rejection under Release + ASan/UBSan.
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 8u;
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(!world.ErrorLatch().hasError);
+    CHECK(world.cameraTraumaCount == 1u && fabs(world.lastCameraTrauma - 0.4f) < 1e-5f);
+    CHECK(world.cameraBoundsCount == 1u && world.lastCameraBoundsEnabled &&
+          fabs(world.lastCameraBounds.position.x - (-50.0f)) < 1e-5f &&
+          fabs(world.lastCameraBounds.size.x - 300.0f) < 1e-5f &&
+          fabs(world.lastCameraBounds.size.y - 200.0f) < 1e-5f);
+    CHECK(world.cameraPixelSnapCount == 1u && world.lastCameraPixelSnapEnabled &&
+          fabs(world.lastCameraPixelsPerUnit - 32.0f) < 1e-5f);
+    CHECK(world.cameraResetShakeCount == 1u);
+
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 9u;
+    CHECK(host.StepWorld(world).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.ErrorLatch().hasError && world.cameraTraumaCount == 0u);
+
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 10u;
+    CHECK(host.StepWorld(world).Code() == ErrorCode::InvalidArgument);
+    CHECK(world.ErrorLatch().hasError && world.cameraBoundsCount == 0u);
+
+    world.ResetStepTelemetry();
     world.stepInfo.phase = ScriptCallPhase::ResetCandidate;
     CHECK(host.ResetWorld(world).IsOk());
     CHECK(host.ExportState(Span<ScriptFieldKV>(snapshot, kMaxScriptFields), snapshotCount).IsOk());

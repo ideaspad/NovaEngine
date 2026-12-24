@@ -436,6 +436,57 @@ class Build:
     if (pres_receipt_id_at(world, 0u) != 0ul) {
         panic("stale receipt after drain")
     }
+    let w11Tick = world_sim_tick(world)
+    if (w11Tick == 100ul) {
+        let rc = world_query_count_in_rect(world, -10.0f, -10.0f, 35.0f, 35.0f)
+        let rad = world_query_count_in_radius(world, 0.0f, 0.0f, 25.0f)
+        let nearHit = world_find_nearest_entity(world, 0.0f, 0.0f, 50.0f)
+        let nearMiss = world_find_nearest_entity(world, 500.0f, 500.0f, 10.0f)
+        if (rc != 3u || rad != 3u || nearHit != 100ul || nearMiss != 0ul) {
+            panic("w11 spatial query mismatch")
+        }
+        if (!camera_add_trauma(world, 0.35f) ||
+            !camera_set_world_bounds(world, -100.0f, -50.0f, 300.0f, 250.0f) ||
+            !camera_set_pixel_snap(world, 16.0f) ||
+            !camera_reset_shake(world)) {
+            panic("w11 camera feel rejected")
+        }
+        let packed = int(rc) * 10000 + int(rad) * 1000 + int(nearHit) + int(nearMiss)
+        stage_ui_bind_i32(world, "hud", "score_text", packed)
+        return
+    }
+    if (w11Tick == 101ul) {
+        let tieId = world_find_nearest_entity(world, 0.0f, 0.0f, 25.0f)
+        if (!camera_set_pixel_snap(world, 0.0f)) {
+            panic("w11 disable pixel snap failed")
+        }
+        stage_ui_bind_i32(world, "hud", "score_text", int(tieId))
+        return
+    }
+    if (w11Tick >= 102ul && w11Tick <= 113ul) {
+        let nanVal = read_action_x(world, 1ul)
+        let negVal = read_action_y(world, 1ul)
+        if (w11Tick == 102ul) { world_query_count_in_rect(world, 10.0f, 0.0f, 5.0f, 10.0f) }
+        elif (w11Tick == 103ul) { world_query_count_in_rect(world, nanVal, 0.0f, 10.0f, 10.0f) }
+        elif (w11Tick == 104ul) { world_query_count_in_radius(world, 0.0f, 0.0f, negVal) }
+        elif (w11Tick == 105ul) { world_query_count_in_radius(world, 0.0f, 0.0f, nanVal) }
+        elif (w11Tick == 106ul) { world_find_nearest_entity(world, 0.0f, 0.0f, negVal) }
+        elif (w11Tick == 107ul) { world_find_nearest_entity(world, 0.0f, nanVal, 10.0f) }
+        elif (w11Tick == 108ul) { camera_add_trauma(world, negVal) }
+        elif (w11Tick == 109ul) { camera_add_trauma(world, nanVal) }
+        elif (w11Tick == 110ul) { camera_set_world_bounds(world, 0.0f, 20.0f, 10.0f, 10.0f) }
+        elif (w11Tick == 111ul) { camera_set_world_bounds(world, 0.0f, 0.0f, nanVal, 10.0f) }
+        elif (w11Tick == 112ul) { camera_set_pixel_snap(world, negVal) }
+        elif (w11Tick == 113ul) { camera_set_pixel_snap(world, nanVal) }
+        // Attempt a follow-up op after invalid call: must be blocked by first-error latch!
+        camera_reset_shake(world)
+        return
+    }
+    if (w11Tick == 114ul) {
+        camera_add_trauma(world, 0.25f)
+        stage_ui_bind_i32(world, "hud", "score_text", 114)
+        return
+    }
 """,
         }
         for entry, guard in guards.items():
@@ -493,9 +544,10 @@ class Build:
         trace = self.run(label + "_run", "node", exe)
         check(trace == self.run(label + "_repeat", "node", exe), f"{mode} world replay diverged")
         check("PASS WORLD receipts reset sparse mixed compacted empty" in trace, f"{mode} missing receipt checks")
+        check("PASS WORLD w11_gameplay_parity rejected=12 recovered=1" in trace, f"{mode} missing Wave 11 gameplay parity checks")
         check("PASS WORLD reload_rejected_continue=1 active=0 bytes=0" in trace, f"{mode} replay incomplete")
-        ticks = [line for line in trace.splitlines() if line.startswith("WORLD tick=")]
-        check(len(ticks) == 2, f"{mode} missing tick trace")
+        ticks = [line for line in trace.splitlines() if line.startswith("WORLD tick=") or line.startswith("WORLD w11_")]
+        check(len(ticks) == 4, f"{mode} missing tick trace: {ticks}")
         return ticks
 
     def audit(self, output, r2d_results, nano_results):

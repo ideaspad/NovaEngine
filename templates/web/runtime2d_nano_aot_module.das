@@ -240,6 +240,8 @@ struct WorldEntitySnapshot {
     custom1 : int64
     custom2 : int64
     custom3 : int64
+    aabbHalfX : float
+    aabbHalfY : float
 }
 
 struct WorldSpawnCmd {
@@ -295,6 +297,8 @@ struct WorldPropsCmd {
     custom1 : int64
     custom2 : int64
     custom3 : int64
+    aabbHalfX : float
+    aabbHalfY : float
 }
 
 struct WorldSpriteCmd {
@@ -327,6 +331,7 @@ struct WorldCameraCmd {
     setZoom : int
     setRotation : int
     snapImmediate : int
+    feelKind : int // 0=StageCameraRequest, 1=AddTrauma, 2=SetWorldBounds, 3=SetPixelSnap, 4=ResetShake
 }
 
 struct WorldVfxCmd {
@@ -503,7 +508,7 @@ struct Runtime2DWorldCtx {
     sprites : WorldSpriteCmd[512]
     spriteCount : uint
 
-    cameras : WorldCameraCmd[32]
+    cameras : WorldCameraCmd[64]
     cameraCount : uint
 
     vfxEvents : WorldVfxCmd[64]
@@ -1215,9 +1220,9 @@ def public stage_camera_request(var world : Runtime2DWorldCtx; x : float; y : fl
         latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 2049u, 2048u, "total op capacity exceeded")
         return false
     }
-    if (world.cameraCount >= 32u) {
+    if (world.cameraCount >= 64u) {
         world.cmdOverflow = 1
-        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 33u, 32u, "camera command capacity exceeded")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 65u, 64u, "camera command capacity exceeded")
         return false
     }
     let idx = world.cameraCount
@@ -1230,6 +1235,7 @@ def public stage_camera_request(var world : Runtime2DWorldCtx; x : float; y : fl
     world.cameras[i].setZoom = setZoom ? 1 : 0
     world.cameras[i].setRotation = setRot ? 1 : 0
     world.cameras[i].snapImmediate = snapImmediate ? 1 : 0
+    world.cameras[i].feelKind = 0
     world.cameraCount = idx + 1u
     return record_world_op(world, 7u, idx)
 }
@@ -2776,4 +2782,255 @@ def public pres_scope_retire(var world : Runtime2DWorldCtx; scopeId : uint64; sc
     c.keyA = scopeId
     c.u32A = scopeGen
     return append_pres_cmd(world, c, false) != 0u
+}
+
+// ============================================================================
+// Wave 11: Spatial 2D Queries & Camera2D Feel Controls (1:1 Interpreter Parity)
+// ============================================================================
+
+def public world_query_count_in_rect(var world : Runtime2DWorldCtx; minX : float; minY : float; maxX : float; maxY : float) : uint {
+    if (world.errorLatched != 0) {
+        return 0u
+    }
+    if (!is_finite_f32(minX) || !is_finite_f32(minY) || !is_finite_f32(maxX) || !is_finite_f32(maxY) ||
+        maxX < minX || maxY < minY || !is_finite_f32(maxX - minX) || !is_finite_f32(maxY - minY) ||
+        !is_finite_f32(minX + (maxX - minX)) || !is_finite_f32(minY + (maxY - minY))) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid spatial query rect")
+        return 0u
+    }
+    let rectMinX = double(minX)
+    let rectMinY = double(minY)
+    let rectMaxX = rectMinX + double(maxX - minX)
+    let rectMaxY = rectMinY + double(maxY - minY)
+    let n = world.entityCount < 512u ? int(world.entityCount) : 512
+    var matched = 0u
+    for (i in range(n)) {
+        if (world.entities[i].alive == 0) {
+            continue
+        }
+        let wx = double(world.entities[i].worldX)
+        let wy = double(world.entities[i].worldY)
+        let hx = double(world.entities[i].aabbHalfX)
+        let hy = double(world.entities[i].aabbHalfY)
+        let boxMinX = wx - hx
+        let boxMaxX = wx + hx
+        let boxMinY = wy - hy
+        let boxMaxY = wy + hy
+        if (boxMinX <= rectMaxX && boxMaxX >= rectMinX && boxMinY <= rectMaxY && boxMaxY >= rectMinY) {
+            matched = matched + 1u
+        }
+    }
+    return matched
+}
+
+def public world_query_count_in_radius(var world : Runtime2DWorldCtx; cx : float; cy : float; radius : float) : uint {
+    if (world.errorLatched != 0) {
+        return 0u
+    }
+    if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(radius)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid spatial query radius")
+        return 0u
+    }
+    let centerX = double(cx)
+    let centerY = double(cy)
+    let radiusD = double(radius)
+    let radiusSq = radiusD * radiusD
+    let n = world.entityCount < 512u ? int(world.entityCount) : 512
+    var matched = 0u
+    for (i in range(n)) {
+        if (world.entities[i].alive == 0) {
+            continue
+        }
+        let wx = double(world.entities[i].worldX)
+        let wy = double(world.entities[i].worldY)
+        let hx = double(world.entities[i].aabbHalfX)
+        let hy = double(world.entities[i].aabbHalfY)
+        let boxMinX = wx - hx
+        let boxMaxX = wx + hx
+        let boxMinY = wy - hy
+        let boxMaxY = wy + hy
+        let clampedX = centerX < boxMinX ? boxMinX : (centerX > boxMaxX ? boxMaxX : centerX)
+        let clampedY = centerY < boxMinY ? boxMinY : (centerY > boxMaxY ? boxMaxY : centerY)
+        let dx = centerX - clampedX
+        let dy = centerY - clampedY
+        if (dx * dx + dy * dy <= radiusSq) {
+            matched = matched + 1u
+        }
+    }
+    return matched
+}
+
+def public world_find_nearest_entity(var world : Runtime2DWorldCtx; cx : float; cy : float; maxRadius : float) : uint64 {
+    if (world.errorLatched != 0) {
+        return 0ul
+    }
+    if (!is_finite_f32(cx) || !is_finite_f32(cy) || !is_nonneg_finite(maxRadius)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 0u, 55ul, 0u, 0u, "invalid nearest entity query")
+        return 0ul
+    }
+    let ox = double(cx)
+    let oy = double(cy)
+    let maxRadiusD = double(maxRadius)
+    let maxRadiusSq = maxRadiusD * maxRadiusD
+    let n = world.entityCount < 512u ? int(world.entityCount) : 512
+    var hasBest = false
+    var bestDistSq = 0.0lf
+    var bestHi = 0ul
+    var bestLo = 0ul
+    for (i in range(n)) {
+        if (world.entities[i].alive == 0) {
+            continue
+        }
+        let dx = double(world.entities[i].worldX) - ox
+        let dy = double(world.entities[i].worldY) - oy
+        let distSq = dx * dx + dy * dy
+        if (!(distSq <= maxRadiusSq)) {
+            continue
+        }
+        let hi = world.entities[i].uuidHigh
+        let lo = world.entities[i].uuidLow
+        if (hasBest) {
+            if (distSq > bestDistSq) {
+                continue
+            }
+            if (distSq == bestDistSq && !(hi < bestHi || (hi == bestHi && lo < bestLo))) {
+                continue
+            }
+        }
+        hasBest = true
+        bestDistSq = distSq
+        bestHi = hi
+        bestLo = lo
+    }
+    return hasBest ? bestLo : 0ul
+}
+
+def public camera_add_trauma(var world : Runtime2DWorldCtx; amount : float) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_nonneg_finite(amount)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 7ul, 0u, 0u, "invalid camera trauma")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 65u, 64u, "camera command capacity exceeded")
+        return false
+    }
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = amount
+    world.cameras[i].y = 0.0f
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 1
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public camera_set_world_bounds(var world : Runtime2DWorldCtx; minX : float; minY : float; maxX : float; maxY : float) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_finite_f32(minX) || !is_finite_f32(minY) || !is_finite_f32(maxX) || !is_finite_f32(maxY) ||
+        maxX < minX || maxY < minY || !is_finite_f32(maxX - minX) || !is_finite_f32(maxY - minY) ||
+        !is_finite_f32(minX + (maxX - minX)) || !is_finite_f32(minY + (maxY - minY))) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 7ul, 0u, 0u, "invalid camera world bounds")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 65u, 64u, "camera command capacity exceeded")
+        return false
+    }
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = minX
+    world.cameras[i].y = minY
+    world.cameras[i].zoom = maxX
+    world.cameras[i].rotation = maxY
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 2
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public camera_set_pixel_snap(var world : Runtime2DWorldCtx; pixelsPerUnit : float) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_nonneg_finite(pixelsPerUnit)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 7ul, 0u, 0u, "invalid camera pixel snap")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 65u, 64u, "camera command capacity exceeded")
+        return false
+    }
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = pixelsPerUnit
+    world.cameras[i].y = 0.0f
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 3
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
+}
+
+def public camera_reset_shake(var world : Runtime2DWorldCtx) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 65u, 64u, "camera command capacity exceeded")
+        return false
+    }
+    let idx = world.cameraCount
+    let i = int(idx)
+    world.cameras[i].x = 0.0f
+    world.cameras[i].y = 0.0f
+    world.cameras[i].zoom = 1.0f
+    world.cameras[i].rotation = 0.0f
+    world.cameras[i].setPosition = 0
+    world.cameras[i].setZoom = 0
+    world.cameras[i].setRotation = 0
+    world.cameras[i].snapImmediate = 0
+    world.cameras[i].feelKind = 4
+    world.cameraCount = idx + 1u
+    return record_world_op(world, 7u, idx)
 }

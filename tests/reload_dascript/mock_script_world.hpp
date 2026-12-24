@@ -1,6 +1,7 @@
 #pragma once
 
 #include "script_world_api.hpp"
+#include <math.h>
 #include <string.h>
 
 namespace nova::runtime2d::test {
@@ -15,6 +16,15 @@ struct MockWorldField {
 
 class MockScriptWorldContext final : public IScriptWorldContext {
 public:
+    MockScriptWorldContext() noexcept {
+        BindGameplayProvider();
+    }
+    ~MockScriptWorldContext() override {
+        ClearGameplayQueries();
+    }
+    MockScriptWorldContext(const MockScriptWorldContext&) = delete;
+    MockScriptWorldContext& operator=(const MockScriptWorldContext&) = delete;
+
     // A small ordered feed for dual-host tests. Reset candidates cannot see the live world's receipts.
     PresentationReceiptSummary activeReceipts[3]{};
     uint64_t ackedIds[3]{};
@@ -120,6 +130,22 @@ public:
     uint32_t rngSteps = 0u;
     bool rejectNextSpawn = false;
 
+    // Wave 10/11 spatial query & camera feel telemetry
+    uint32_t spatialRectQueryCount = 0u;
+    uint32_t spatialRadiusQueryCount = 0u;
+    uint32_t spatialNearestQueryCount = 0u;
+    uint32_t cameraTraumaCount = 0u;
+    float lastCameraTrauma = 0.0f;
+    float totalCameraTrauma = 0.0f;
+    uint32_t cameraBoundsCount = 0u;
+    Rect2 lastCameraBounds{};
+    bool lastCameraBoundsEnabled = false;
+    uint32_t cameraPixelSnapCount = 0u;
+    bool lastCameraPixelSnapEnabled = false;
+    float lastCameraPixelsPerUnit = 0.0f;
+    uint32_t cameraResetShakeCount = 0u;
+    uint32_t lastCameraResetSeed = 0u;
+
     void ResetStepTelemetry() noexcept {
         latch = ScriptErrorLatch{};
         pendingLifecycle = false;
@@ -142,6 +168,20 @@ public:
         pauseCount = 0u;
         rngSteps = 0u;
         rejectNextSpawn = false;
+        spatialRectQueryCount = 0u;
+        spatialRadiusQueryCount = 0u;
+        spatialNearestQueryCount = 0u;
+        cameraTraumaCount = 0u;
+        lastCameraTrauma = 0.0f;
+        totalCameraTrauma = 0.0f;
+        cameraBoundsCount = 0u;
+        lastCameraBounds = Rect2{};
+        lastCameraBoundsEnabled = false;
+        cameraPixelSnapCount = 0u;
+        lastCameraPixelSnapEnabled = false;
+        lastCameraPixelsPerUnit = 0.0f;
+        cameraResetShakeCount = 0u;
+        lastCameraResetSeed = 0u;
     }
 
     ScriptStepInfo StepInfo() const noexcept override { return stepInfo; }
@@ -468,6 +508,242 @@ public:
             latch.hasError = true;
             latch.firstError = error;
         }
+    }
+
+private:
+    static void ComputeEntityAabb(const ScriptEntitySnapshot& e, bool useBounds,
+                                  double& outMinX, double& outMinY, double& outMaxX, double& outMaxY) noexcept {
+        const double wx = static_cast<double>(e.world.x);
+        const double wy = static_cast<double>(e.world.y);
+        double hx = 0.0;
+        double hy = 0.0;
+        if (useBounds && isfinite(e.width) && isfinite(e.height) && e.width > 0.0f && e.height > 0.0f &&
+            isfinite(e.world.rotation) && isfinite(e.world.scaleX) && isfinite(e.world.scaleY)) {
+            const double lx = 0.5 * static_cast<double>(e.width);
+            const double ly = 0.5 * static_cast<double>(e.height);
+            const double c = cos(static_cast<double>(e.world.rotation));
+            const double s = sin(static_cast<double>(e.world.rotation));
+            const double sx = static_cast<double>(e.world.scaleX);
+            const double sy = static_cast<double>(e.world.scaleY);
+            hx = fabs(c * sx) * lx + fabs(-s * sy) * ly;
+            hy = fabs(s * sx) * lx + fabs(c * sy) * ly;
+        }
+        outMinX = wx - hx;
+        outMaxX = wx + hx;
+        outMinY = wy - hy;
+        outMaxY = wy + hy;
+    }
+
+    static bool PassesMockFilter(const ScriptEntitySnapshot& e, const ScriptSpatialQueryFilter& filter) noexcept {
+        if (filter.layerMask == 0u) {
+            return false;
+        }
+        if (filter.activeOnly && !e.alive) {
+            return false;
+        }
+        if (filter.filterKind && e.kind != filter.requiredKind) {
+            return false;
+        }
+        if (filter.tagMask != 0u && (e.flags & filter.tagMask) == 0u) {
+            return false;
+        }
+        if (filter.excludeUuid.IsValid() && e.uuid == filter.excludeUuid) {
+            return false;
+        }
+        if (filter.excludeRef.IsValid() && e.ref == filter.excludeRef) {
+            return false;
+        }
+        return true;
+    }
+
+    static Result<ScriptSpatialQueryResult> MockQueryRect(void* userData, const Rect2& rect,
+                                                          Span<ScriptEntityRef> outRefs,
+                                                          const ScriptSpatialQueryFilter& filter) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!rect.IsFinite() || rect.size.x < 0.0f || rect.size.y < 0.0f) {
+            return Result<ScriptSpatialQueryResult>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid query rect"), 55u});
+        }
+        ++self->spatialRectQueryCount;
+        const double rectMinX = static_cast<double>(rect.position.x);
+        const double rectMinY = static_cast<double>(rect.position.y);
+        const double rectMaxX = rectMinX + static_cast<double>(rect.size.x);
+        const double rectMaxY = rectMinY + static_cast<double>(rect.size.y);
+        const bool useBounds = filter.boundsMode != ScriptSpatialBoundsMode::PositionOnly;
+        ScriptSpatialQueryResult res{};
+        for (uint32_t i = 0u; i < self->entityCount; ++i) {
+            const ScriptEntitySnapshot& e = self->entities[i];
+            if (!PassesMockFilter(e, filter)) {
+                continue;
+            }
+            double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+            ComputeEntityAabb(e, useBounds, minX, minY, maxX, maxY);
+            if (minX > rectMaxX || maxX < rectMinX || minY > rectMaxY || maxY < rectMinY) {
+                continue;
+            }
+            if (res.written < outRefs.Size()) {
+                outRefs[res.written++] = e.ref;
+            }
+            ++res.totalMatched;
+        }
+        res.truncated = res.totalMatched > outRefs.Size();
+        return Result<ScriptSpatialQueryResult>::Success(res);
+    }
+
+    static Result<ScriptSpatialQueryResult> MockQueryRadius(void* userData, Vec2 center, float radius,
+                                                            Span<ScriptEntityRef> outRefs,
+                                                            const ScriptSpatialQueryFilter& filter) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!center.IsFinite() || !isfinite(radius) || radius < 0.0f) {
+            return Result<ScriptSpatialQueryResult>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid query radius"), 55u});
+        }
+        ++self->spatialRadiusQueryCount;
+        const double cx = static_cast<double>(center.x);
+        const double cy = static_cast<double>(center.y);
+        const double rSq = static_cast<double>(radius) * static_cast<double>(radius);
+        const bool useBounds = filter.boundsMode != ScriptSpatialBoundsMode::PositionOnly;
+        ScriptSpatialQueryResult res{};
+        for (uint32_t i = 0u; i < self->entityCount; ++i) {
+            const ScriptEntitySnapshot& e = self->entities[i];
+            if (!PassesMockFilter(e, filter)) {
+                continue;
+            }
+            double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+            ComputeEntityAabb(e, useBounds, minX, minY, maxX, maxY);
+            const double clampedX = cx < minX ? minX : (cx > maxX ? maxX : cx);
+            const double clampedY = cy < minY ? minY : (cy > maxY ? maxY : cy);
+            const double dx = cx - clampedX;
+            const double dy = cy - clampedY;
+            if (!(dx * dx + dy * dy <= rSq)) {
+                continue;
+            }
+            if (res.written < outRefs.Size()) {
+                outRefs[res.written++] = e.ref;
+            }
+            ++res.totalMatched;
+        }
+        res.truncated = res.totalMatched > outRefs.Size();
+        return Result<ScriptSpatialQueryResult>::Success(res);
+    }
+
+    static Result<Optional<ScriptNearestEntityMatch>> MockFindNearest(
+        void* userData, Vec2 origin, bool hasMaxRadius, float maxRadius,
+        const ScriptSpatialQueryFilter& filter) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!origin.IsFinite() || (hasMaxRadius && (!isfinite(maxRadius) || maxRadius < 0.0f))) {
+            return Result<Optional<ScriptNearestEntityMatch>>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid nearest query"), 55u});
+        }
+        ++self->spatialNearestQueryCount;
+        const double ox = static_cast<double>(origin.x);
+        const double oy = static_cast<double>(origin.y);
+        const double maxRSq = hasMaxRadius ? (static_cast<double>(maxRadius) * static_cast<double>(maxRadius)) : 0.0;
+        const bool useBounds = filter.boundsMode == ScriptSpatialBoundsMode::EntityBounds;
+        bool hasBest = false;
+        double bestDistSq = 0.0;
+        ScriptNearestEntityMatch best{};
+        for (uint32_t i = 0u; i < self->entityCount; ++i) {
+            const ScriptEntitySnapshot& e = self->entities[i];
+            if (!PassesMockFilter(e, filter)) {
+                continue;
+            }
+            double distSq = 0.0;
+            if (useBounds) {
+                double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+                ComputeEntityAabb(e, true, minX, minY, maxX, maxY);
+                const double clampedX = ox < minX ? minX : (ox > maxX ? maxX : ox);
+                const double clampedY = oy < minY ? minY : (oy > maxY ? maxY : oy);
+                const double dx = ox - clampedX;
+                const double dy = oy - clampedY;
+                distSq = dx * dx + dy * dy;
+            } else {
+                const double dx = static_cast<double>(e.world.x) - ox;
+                const double dy = static_cast<double>(e.world.y) - oy;
+                distSq = dx * dx + dy * dy;
+            }
+            if (hasMaxRadius && !(distSq <= maxRSq)) {
+                continue;
+            }
+            if (hasBest) {
+                if (distSq > bestDistSq) {
+                    continue;
+                }
+                if (distSq == bestDistSq && !e.uuid.Before(best.uuid)) {
+                    continue;
+                }
+            }
+            hasBest = true;
+            bestDistSq = distSq;
+            best.ref = e.ref;
+            best.uuid = e.uuid;
+            best.worldPosition = Vec2(e.world.x, e.world.y);
+            best.distanceSquared = static_cast<float>(distSq);
+        }
+        if (!hasBest) {
+            return Result<Optional<ScriptNearestEntityMatch>>::Success(Optional<ScriptNearestEntityMatch>{});
+        }
+        return Result<Optional<ScriptNearestEntityMatch>>::Success(Optional<ScriptNearestEntityMatch>(best));
+    }
+
+    static Result<void> MockAddCameraTrauma(void* userData, float traumaDelta, uint32_t) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!isfinite(traumaDelta) || traumaDelta < 0.0f) {
+            const Error err{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid camera trauma"), 56u};
+            self->LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        ++self->cameraTraumaCount;
+        self->lastCameraTrauma = traumaDelta;
+        self->totalCameraTrauma += traumaDelta;
+        return Result<void>::Success();
+    }
+
+    static Result<void> MockSetCameraWorldBounds(void* userData, const Rect2& bounds, bool enabled) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!bounds.IsFinite() || bounds.size.x < 0.0f || bounds.size.y < 0.0f) {
+            const Error err{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid camera bounds"), 56u};
+            self->LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        ++self->cameraBoundsCount;
+        self->lastCameraBounds = bounds;
+        self->lastCameraBoundsEnabled = enabled;
+        return Result<void>::Success();
+    }
+
+    static Result<void> MockSetCameraPixelSnap(void* userData, bool enabled, float pixelsPerUnit) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        if (!isfinite(pixelsPerUnit) || pixelsPerUnit < 0.0f) {
+            const Error err{ErrorCode::InvalidArgument, StringView("MockWorld"), StringView("invalid pixel snap"), 56u};
+            self->LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        ++self->cameraPixelSnapCount;
+        self->lastCameraPixelSnapEnabled = enabled;
+        self->lastCameraPixelsPerUnit = pixelsPerUnit;
+        return Result<void>::Success();
+    }
+
+    static Result<void> MockResetCameraShake(void* userData, uint32_t seed) noexcept {
+        auto* self = static_cast<MockScriptWorldContext*>(userData);
+        ++self->cameraResetShakeCount;
+        self->totalCameraTrauma = 0.0f;
+        self->lastCameraResetSeed = seed;
+        return Result<void>::Success();
+    }
+
+    void BindGameplayProvider() noexcept {
+        GameplayProvider gp{};
+        gp.userData = this;
+        gp.queryEntitiesInRect = &MockQueryRect;
+        gp.queryEntitiesInRadius = &MockQueryRadius;
+        gp.findNearestEntity = &MockFindNearest;
+        gp.addCameraTrauma = &MockAddCameraTrauma;
+        gp.setCameraWorldBounds = &MockSetCameraWorldBounds;
+        gp.setCameraPixelSnap = &MockSetCameraPixelSnap;
+        gp.resetCameraShake = &MockResetCameraShake;
+        SetGameplayProvider(gp);
     }
 };
 
