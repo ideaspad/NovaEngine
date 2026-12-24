@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include "binding/pipeline.hpp"
 #include "device/device.hpp"
 #include "memory/allocator.hpp"
@@ -57,6 +59,11 @@ struct PipelineLeaseValidator {
 
 using PipelineNowUsFn = double (*)() noexcept;
 
+enum class PipelineLookupKind : rhi::u8 {
+    Runtime = 0,
+    Prewarm = 1,
+};
+
 struct PipelineAcquireResult {
     rhi::RenderPipelineHandle handle{};
     rhi::PipelineKey128 key{};
@@ -79,6 +86,31 @@ struct PipelineCacheStats {
     double totalFirstDrawUs = 0.0;
 };
 
+// Zero-allocation hitch & warm-hit telemetry counters.
+// Cleared on Initialize() or explicitly via ResetTelemetry() without evicting cached PSOs.
+struct PipelineCacheTelemetry {
+    rhi::u64 totalLookups = 0;
+    rhi::u64 cacheHits = 0;
+    rhi::u64 prewarmHits = 0;
+    rhi::u64 prewarmCompiles = 0;
+    rhi::u64 coldRuntimeCompiles = 0;
+    rhi::u64 deviceGenerationInvalidations = 0;
+    rhi::u64 evictions = 0;
+    double maxSingleCompileUs = 0.0;
+    double maxColdRuntimeCompileUs = 0.0;
+
+    [[nodiscard]] constexpr bool HasRuntimeHitch() const noexcept {
+        return coldRuntimeCompiles > 0u;
+    }
+
+    [[nodiscard]] constexpr double HitRate() const noexcept {
+        return totalLookups == 0u ? 0.0 : static_cast<double>(cacheHits) / static_cast<double>(totalLookups);
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<PipelineCacheTelemetry>,
+              "PipelineCacheTelemetry must stay zero-alloc and trivially copyable");
+
 // Consolidated single-entry full PSO cache keyed by domain + G02 canonical pipeline key.
 // NEVER relies on 128-bit hash alone: every hash match verifies full canonical descriptor
 // equality (RenderPipelineDescMatchesInfo), device epoch, indirect dependency liveness
@@ -95,10 +127,19 @@ public:
     [[nodiscard]] Result<rhi::RenderPipelineHandle> GetOrCreate(ShaderDomain domain,
                                                                 const rhi::RenderPipelineDesc& desc) noexcept;
 
-    [[nodiscard]] Result<PipelineAcquireResult> GetOrCreateEx(ShaderDomain domain,
-                                                              const rhi::RenderPipelineDesc& desc,
-                                                              PipelineLeaseTag lease = {},
-                                                              PipelineNowUsFn nowUs = nullptr) noexcept;
+    [[nodiscard]] Result<PipelineAcquireResult> GetOrCreateEx(
+            ShaderDomain domain,
+            const rhi::RenderPipelineDesc& desc,
+            PipelineLeaseTag lease = {},
+            PipelineNowUsFn nowUs = nullptr,
+            PipelineLookupKind lookupKind = PipelineLookupKind::Runtime) noexcept;
+
+    // Prewarm a pipeline ahead of runtime rendering; marks the cached entry as prewarmed
+    // so subsequent runtime hits record prewarmHits and avoid coldRuntimeCompiles hitches.
+    [[nodiscard]] Result<PipelineAcquireResult> Prewarm(ShaderDomain domain,
+                                                        const rhi::RenderPipelineDesc& desc,
+                                                        PipelineLeaseTag lease = {},
+                                                        PipelineNowUsFn nowUs = nullptr) noexcept;
 
     // Telemetry for separating prewarmed PSO creation from first bind and actual first draw.
     void RecordPipelineBound(rhi::RenderPipelineHandle handle, rhi::u64 frameIndex) noexcept;
@@ -117,6 +158,8 @@ public:
     [[nodiscard]] rhi::u32 DeviceEpoch() const noexcept { return m_epoch; }
     [[nodiscard]] bool IsInitialized() const noexcept { return m_device != nullptr; }
     [[nodiscard]] PipelineCacheStats Stats() const noexcept;
+    [[nodiscard]] PipelineCacheTelemetry Telemetry() const noexcept { return m_telemetry; }
+    void ResetTelemetry() noexcept { m_telemetry = PipelineCacheTelemetry{}; }
 
     // Delegates directly to rhi::ComputeCanonicalPipelineKey (single canonical key across RHI + RenderCore).
     [[nodiscard]] static rhi::PipelineKey128 ComputeKey(ShaderDomain domain,
@@ -129,7 +172,8 @@ public:
             const rhi::RenderPipelineDesc& desc,
             rhi::PipelineKey128 forcedKey,
             PipelineLeaseTag lease = {},
-            PipelineNowUsFn nowUs = nullptr) noexcept;
+            PipelineNowUsFn nowUs = nullptr,
+            PipelineLookupKind lookupKind = PipelineLookupKind::Runtime) noexcept;
 #endif
 
 private:
@@ -142,6 +186,7 @@ private:
         rhi::ShaderModuleHandle fragmentShader{};
         rhi::Digest256 mappingDigest{};
         bool hasMappingDigest = false;
+        bool prewarmed = false;
         bool boundRecorded = false;
         bool firstDrawRecorded = false;
         rhi::u64 firstBoundFrame = 0;
@@ -155,7 +200,8 @@ private:
             const rhi::RenderPipelineDesc& desc,
             const rhi::PipelineKey128* forcedKey,
             PipelineLeaseTag lease,
-            PipelineNowUsFn nowUs) noexcept;
+            PipelineNowUsFn nowUs,
+            PipelineLookupKind lookupKind) noexcept;
 
     [[nodiscard]] bool VerifyDependenciesLive(const rhi::RenderPipelineInfo& info,
                                               rhi::u32 currentEpoch) const noexcept;
@@ -176,6 +222,7 @@ private:
     rhi::u64 m_firstDrawnCount = 0;
     double m_totalCreateUs = 0.0;
     double m_totalFirstDrawUs = 0.0;
+    PipelineCacheTelemetry m_telemetry{};
 };
 
 } // namespace nova::render

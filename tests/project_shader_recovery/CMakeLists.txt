@@ -27,3 +27,11 @@ target_compile_definitions(nova_render_core PRIVATE NOVA_C08_PSO_PROBE=1)
 target_link_libraries(c08_project_shader PRIVATE nova_runtime_2d nova_rhi_d3d12 user32)
 nova_apply_own_target_options(c08_project_shader)
 
+add_executable(c08_shader_diag_tests
+    test_shader_diagnostics.cpp
+    "${ROOT}/engine/rendering/core/pipeline_cache.cpp"
+)
+target_include_directories(c08_shader_diag_tests PRIVATE "${ROOT}/engine/rendering")
+target_link_libraries(c08_shader_diag_tests PRIVATE nova_shader_runtime nova_rhi nova_foundation)
+nova_apply_own_target_options(c08_shader_diag_tests)
+

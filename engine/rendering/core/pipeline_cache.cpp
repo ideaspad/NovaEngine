@@ -59,6 +59,7 @@ Result<void> PipelineCache::Initialize(AllocatorContext allocator, rhi::IDevice&
     m_firstDrawnCount = 0;
     m_totalCreateUs = 0.0;
     m_totalFirstDrawUs = 0.0;
+    m_telemetry = PipelineCacheTelemetry{};
     return Result<void>::Success();
 }
 
@@ -135,7 +136,8 @@ rhi::u64 PipelineCache::CountDistinctPrograms() const noexcept {
 
 Result<rhi::RenderPipelineHandle> PipelineCache::GetOrCreate(ShaderDomain domain,
                                                              const rhi::RenderPipelineDesc& desc) noexcept {
-    const Result<PipelineAcquireResult> res = GetOrCreateInternal(domain, desc, nullptr, PipelineLeaseTag{}, nullptr);
+    const Result<PipelineAcquireResult> res =
+            GetOrCreateInternal(domain, desc, nullptr, PipelineLeaseTag{}, nullptr, PipelineLookupKind::Runtime);
     if (res.IsErr()) {
         return Result<rhi::RenderPipelineHandle>::Failure(res.GetError());
     }
@@ -145,14 +147,23 @@ Result<rhi::RenderPipelineHandle> PipelineCache::GetOrCreate(ShaderDomain domain
 Result<PipelineAcquireResult> PipelineCache::GetOrCreateEx(ShaderDomain domain,
                                                            const rhi::RenderPipelineDesc& desc,
                                                            PipelineLeaseTag lease,
-                                                           PipelineNowUsFn nowUs) noexcept {
+                                                           PipelineNowUsFn nowUs,
+                                                           PipelineLookupKind lookupKind) noexcept {
 #if defined(NOVA_C08_PSO_PROBE) && !defined(NOVA_SHIPPING)
-    const auto result = GetOrCreateInternal(domain, desc, nullptr, lease, nowUs ? nowUs : ProjectProbeNowUs);
+    const auto result =
+            GetOrCreateInternal(domain, desc, nullptr, lease, nowUs ? nowUs : ProjectProbeNowUs, lookupKind);
     ObserveProjectPso(*this, domain, desc, lease, result);
     return result;
 #else
-    return GetOrCreateInternal(domain, desc, nullptr, lease, nowUs);
+    return GetOrCreateInternal(domain, desc, nullptr, lease, nowUs, lookupKind);
 #endif
+}
+
+Result<PipelineAcquireResult> PipelineCache::Prewarm(ShaderDomain domain,
+                                                     const rhi::RenderPipelineDesc& desc,
+                                                     PipelineLeaseTag lease,
+                                                     PipelineNowUsFn nowUs) noexcept {
+    return GetOrCreateEx(domain, desc, lease, nowUs, PipelineLookupKind::Prewarm);
 }
 
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
@@ -161,8 +172,9 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateWithForcedKeyForTest(
         const rhi::RenderPipelineDesc& desc,
         rhi::PipelineKey128 forcedKey,
         PipelineLeaseTag lease,
-        PipelineNowUsFn nowUs) noexcept {
-    return GetOrCreateInternal(domain, desc, &forcedKey, lease, nowUs);
+        PipelineNowUsFn nowUs,
+        PipelineLookupKind lookupKind) noexcept {
+    return GetOrCreateInternal(domain, desc, &forcedKey, lease, nowUs, lookupKind);
 }
 #endif
 
@@ -171,7 +183,8 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
         const rhi::RenderPipelineDesc& desc,
         const rhi::PipelineKey128* forcedKey,
         PipelineLeaseTag lease,
-        PipelineNowUsFn nowUs) noexcept {
+        PipelineNowUsFn nowUs,
+        PipelineLookupKind lookupKind) noexcept {
     if (m_device == nullptr || !m_allocator.IsValid()) {
         return Result<PipelineAcquireResult>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.PipelineCache", "pipeline cache not initialized", 0));
     }
@@ -186,9 +199,12 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
 
     const rhi::u32 currentEpoch = m_device->GetEpoch();
     if (currentEpoch != m_epoch) {
+        const size_t evictedCount = m_entries.Size();
         m_entries.Clear();
         m_epoch = currentEpoch;
         ++m_epochInvalidations;
+        ++m_telemetry.deviceGenerationInvalidations;
+        m_telemetry.evictions += static_cast<rhi::u64>(evictedCount);
     }
 
     // Reject expired package leases BEFORE consulting or inserting into the cache.
@@ -196,6 +212,8 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
         ++m_leaseRejections;
         return Result<PipelineAcquireResult>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.PipelineCache", "package lease expired", 1));
     }
+
+    ++m_telemetry.totalLookups;
 
     const rhi::PipelineKey128 key = forcedKey != nullptr ? *forcedKey : ComputeKey(domain, desc);
 
@@ -217,6 +235,7 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
             (void)m_entries.TrySwapRemove(i, removed);
             ++m_leaseRejections;
             ++m_staleEvictions;
+            ++m_telemetry.evictions;
             continue;
         }
         // Check device epoch & live RenderPipelineInfo + indirect dependencies.
@@ -228,6 +247,7 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
             SwapRemoveResult removed{};
             (void)m_entries.TrySwapRemove(i, removed);
             ++m_staleEvictions;
+            ++m_telemetry.evictions;
             continue;
         }
         // Full canonical descriptor equality check (handles same-hash different layout & same-program different blend!).
@@ -242,6 +262,10 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
             continue;
         }
         ++m_hits;
+        ++m_telemetry.cacheHits;
+        if (entry->prewarmed) {
+            ++m_telemetry.prewarmHits;
+        }
         PipelineAcquireResult hit{};
         hit.handle = entry->handle;
         hit.key = key;
@@ -273,11 +297,23 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
         entry.hasMappingDigest = true;
         entry.mappingDigest = desc.programDesc->mappingDigest;
     }
+    entry.prewarmed = (lookupKind == PipelineLookupKind::Prewarm);
     entry.createUs = elapsedUs;
     (void)m_entries.TryPushBack(entry);
 
     ++m_misses;
     m_totalCreateUs += elapsedUs;
+    if (elapsedUs > m_telemetry.maxSingleCompileUs) {
+        m_telemetry.maxSingleCompileUs = elapsedUs;
+    }
+    if (lookupKind == PipelineLookupKind::Prewarm) {
+        ++m_telemetry.prewarmCompiles;
+    } else {
+        ++m_telemetry.coldRuntimeCompiles;
+        if (elapsedUs > m_telemetry.maxColdRuntimeCompileUs) {
+            m_telemetry.maxColdRuntimeCompileUs = elapsedUs;
+        }
+    }
 
     PipelineAcquireResult out{};
     out.handle = created.Value();
@@ -346,6 +382,7 @@ size_t PipelineCache::InvalidateLease(PipelineLeaseTag lease, bool destroyHandle
             (void)m_entries.TrySwapRemove(i, removed);
             ++evicted;
             ++m_staleEvictions;
+            ++m_telemetry.evictions;
         } else {
             ++i;
         }
