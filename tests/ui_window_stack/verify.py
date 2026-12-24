@@ -16,13 +16,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -117,6 +121,132 @@ def require(cond: bool, detail: str) -> None:
         raise RuntimeError(detail)
 
 
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"output dir must be out-of-repo ({root}): {resolved}")
+
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent: int = 2, ensure_ascii: bool = True) -> str:
+    return json.dumps(
+        obj,
+        indent=indent,
+        sort_keys=True,
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+    )
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(cmd: list[str]) -> list[str]:
+    if not cmd or not isinstance(cmd[0], str) or not cmd[0] or "\x00" in cmd[0]:
+        raise ValueError(f"invalid subprocess executable: {cmd[0] if cmd else None!r}")
+    for item in cmd[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess command argument: {item!r}")
+    return cmd
+
+
 def seed_isolated_em_cache(em_cache: Path, toolchain_root: Path) -> None:
     """Seed our isolated EM_CACHE from prebuilt toolchain sysroot libs to avoid slow cold rebuilds & lock contention."""
     marker = em_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a"
@@ -199,12 +329,16 @@ def run_cmd(
     cwd: Path | None = None,
     timeout: int = 360,
 ) -> str:
-    cmd = [*resolve_tool(str(args[0]), env), *[str(a) for a in args[1:]]]
+    cmd = _validate_cmd([*resolve_tool(str(args[0]), env), *[str(a) for a in args[1:]]])
+    valid_timeout = _validate_timeout(timeout)
+    run_env = dict(env)
+    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(
         cmd,
         cwd=cwd or out_dir,
-        env=env,
-        timeout=timeout,
+        env=run_env,
+        shell=False,
+        timeout=valid_timeout,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
@@ -257,12 +391,16 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    out_dir = args.output.resolve()
+    try:
+        out_dir = validate_output_dir(args.output, REPO_ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     rmlui_dir = args.rmlui_dir.resolve()
     toolchain_root = args.toolchain_root.resolve()
-    require(not out_dir.is_relative_to(REPO_ROOT), f"output dir must be out-of-repo: {out_dir}")
     require((rmlui_dir / "CMakeLists.txt").is_file(), f"missing locked RmlUi dir: {rmlui_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out_dir):
+        parser.error(f"--output must not be a symlink or NTFS junction: {out_dir}")
 
     env = build_toolchain_env(out_dir, toolchain_root)
 
@@ -381,14 +519,18 @@ def main() -> int:
             timeout=1800,
         )
 
-        # Audit CMakeCache, link map, and RmlUi static library for zero FreeType / SVG / Lottie.
+        # Audit CMakeCache, compile_commands, link map, and RmlUi static library for zero FreeType / SVG / Lottie.
         audit_cmake_cache(build_dir / "CMakeCache.txt")
+        compile_db_path = build_dir / "compile_commands.json"
+        require(compile_db_path.is_file(), f"missing compile_commands.json: {compile_db_path}")
+        compile_db = strict_json_loads(compile_db_path.read_text(encoding="utf-8"))
+        require(isinstance(compile_db, list) and len(compile_db) > 0, f"{target_name}: empty compile_commands.json")
         map_path = build_dir / "nova_ui_window_stack_tests.map"
         require(map_path.is_file(), f"missing link map: {map_path}")
         map_text = map_path.read_text(encoding="utf-8", errors="replace")
         audit_forbidden_symbols(map_text, f"{target_name}:nova_ui_window_stack_tests.map")
 
-        rml_libs = list(build_dir.rglob("librmlui*.a"))
+        rml_libs = sorted(build_dir.rglob("librmlui*.a"))
         require(bool(rml_libs), f"{target_name}: could not locate librmlui*.a")
         nm_text = run_cmd(out_dir, f"{target_name}_rmlui_nm", ["emnm", "--defined-only", str(rml_libs[0])], env)
         audit_forbidden_symbols(nm_text, f"{target_name}:{rml_libs[0].name}")
@@ -426,7 +568,12 @@ def main() -> int:
         for kv in pm.group(1).split():
             if "=" in kv:
                 k, v = kv.split("=", 1)
-                perf_metrics[k] = float(v) if "." in v else int(v)
+                if "." in v:
+                    num = float(v)
+                    require(math.isfinite(num), f"{target_name}: non-finite perf metric {k}={v!r}")
+                    perf_metrics[k] = num
+                else:
+                    perf_metrics[k] = int(v)
         require(
             perf_metrics.get("stack_bytes") == 65536,
             f"{target_name}: expected default 64 KiB WASM stack (65536), got {perf_metrics.get('stack_bytes')}",
@@ -463,7 +610,9 @@ def main() -> int:
         require(outputs[other] == base_out, f"Cross-profile output/fingerprint mismatch: wasm vs {other}")
     report["crossTargetParity"] = True
 
-    (out_dir / "verify_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_text = strict_json_dumps(report, ensure_ascii=False) + "\n"
+    strict_json_loads(report_text)
+    (out_dir / "verify_report.json").write_text(report_text, encoding="utf-8", newline="\n")
     base_sum = parsed_summaries["wasm"]
     print(
         f"ALL CHECKS PASSED: targets=3(wasm,wasm_asan,wasm_ubsan) suites={base_sum['suites']} "

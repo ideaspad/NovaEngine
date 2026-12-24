@@ -13,14 +13,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -39,6 +43,132 @@ def wrap_command(command):
     values = [str(item) for item in command]
     if os.name == "nt" and values and values[0].lower().endswith((".bat", ".cmd")):
         return ["cmd", "/c", *values]
+    return values
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"--output must be outside the GameEngine repository ({root}): {resolved}")
+
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent: int = 2, ensure_ascii: bool = True) -> str:
+    return json.dumps(
+        obj,
+        indent=indent,
+        sort_keys=True,
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+    )
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(values: list[str]) -> list[str]:
+    if not values or not isinstance(values[0], str) or not values[0] or "\x00" in values[0]:
+        raise ValueError(f"invalid subprocess executable: {values[0] if values else None!r}")
+    for item in values[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess command argument: {item!r}")
     return values
 
 
@@ -267,19 +397,23 @@ class Runner:
         timeout: int = 600,
         env: dict[str, str] | None = None,
     ):
-        values = wrap_command(cmd)
+        values = _validate_cmd(wrap_command(cmd))
+        valid_timeout = _validate_timeout(timeout)
+        run_env = dict(env if env is not None else self.default_env)
+        run_env["PYTHONDONTWRITEBYTECODE"] = "1"
         readable = subprocess.list2cmdline(values) if os.name == "nt" else " ".join(shlex.quote(v) for v in values)
         print(f"RUN  {name}: {readable}", flush=True)
         try:
             comp = subprocess.run(
                 values,
                 cwd=str(cwd) if cwd is not None else None,
-                env=env if env is not None else self.default_env,
+                env=run_env,
+                shell=False,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout,
+                timeout=valid_timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.fail(f"{name}: execution failed: {exc}")
@@ -621,10 +755,13 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args(argv)
-    out = args.output.resolve()
-    if out.is_relative_to(REPO_ROOT):
-        parser.error("Output directory must be outside the GameEngine repository")
+    try:
+        out = validate_output_dir(args.output, REPO_ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out):
+        parser.error(f"--output must not be a symlink or NTFS junction: {out}")
 
     release_env, san_env = build_emscripten_envs(out)
     runner = Runner(out, release_env)
@@ -721,7 +858,9 @@ def main(argv=None) -> int:
         "result": "PASS" if not runner.failures else "FAIL",
     }
     summary_path = out / "verification_summary.json"
-    summary_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
+    summary_text = strict_json_dumps(report) + "\n"
+    strict_json_loads(summary_text)
+    summary_path.write_text(summary_text, encoding="utf-8", newline="\n")
     print("----")
     print(f"Summary: {summary_path}")
     print(f"RESULT {report['result']}")

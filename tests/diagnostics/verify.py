@@ -2,11 +2,16 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
+import sys
+
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -19,6 +24,132 @@ PROFILES = ("DEBUG", "DEVELOPMENT", "SHIPPING")
 def require(value, detail):
     if not value:
         raise RuntimeError(str(detail))
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"--output must be an out-of-tree directory outside {root}: {resolved}")
+
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent: int = 2, ensure_ascii: bool = True) -> str:
+    return json.dumps(
+        obj,
+        indent=indent,
+        sort_keys=True,
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+    )
+
+
+def _validate_timeout(timeout):
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(cmd):
+    if not cmd or not isinstance(cmd[0], str) or not cmd[0] or "\x00" in cmd[0]:
+        raise ValueError(f"invalid subprocess executable: {cmd[0] if cmd else None!r}")
+    for item in cmd[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess command argument: {item!r}")
+    return cmd
 
 
 def extract_symbol_lines(nm_output):
@@ -38,10 +169,14 @@ def extract_symbol_lines(nm_output):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    out = parser.parse_args().output.resolve()
-    repo = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
-    require(not out.is_relative_to(repo) and not repo.is_relative_to(out), "use an out-of-tree directory")
+    args = parser.parse_args()
+    try:
+        out = validate_output_dir(args.output, ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out):
+        parser.error(f"--output must not be a symlink or NTFS junction: {out}")
 
     env = dict(os.environ)
     existing_path = env.get("PATH", "")
@@ -116,12 +251,24 @@ def main():
         if dn_py.is_file() and not env.get("EMSDK_PYTHON"):
             env["EMSDK_PYTHON"] = str(dn_py)
 
-    def run(name, *args):
+    def run(name, *args, timeout=600):
         cmd = list(map(str, args))
         cmd[0] = shutil.which(cmd[0], path=full_path) or cmd[0]
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
-        result = subprocess.run(cmd, cwd=out, env=env, timeout=600, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        cmd = _validate_cmd(cmd)
+        valid_timeout = _validate_timeout(timeout)
+        run_env = dict(env)
+        run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        result = subprocess.run(
+            cmd,
+            cwd=out,
+            env=run_env,
+            shell=False,
+            timeout=valid_timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
         (out / (name + ".log")).write_bytes(result.stdout)
         data = result.stdout.decode(errors="replace").replace("\r", "").strip()
         if result.returncode:
@@ -242,7 +389,18 @@ def main():
                 neg_cmd = [shutil.which(compiler, path=full_path) or compiler, *FLAGS, neg_flag, *include, "-fsyntax-only", str(neg_tc)]
                 if neg_cmd[0].lower().endswith((".bat", ".cmd")):
                     neg_cmd = ["cmd", "/c", *neg_cmd]
-                neg_res = subprocess.run(neg_cmd, cwd=out, env=env, timeout=120, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                neg_cmd = _validate_cmd(neg_cmd)
+                neg_env = dict(env)
+                neg_env["PYTHONDONTWRITEBYTECODE"] = "1"
+                neg_res = subprocess.run(
+                    neg_cmd,
+                    cwd=out,
+                    env=neg_env,
+                    shell=False,
+                    timeout=_validate_timeout(120),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
                 neg_out = neg_res.stdout.decode(errors="replace")
                 require(
                     neg_res.returncode != 0 and neg_token in neg_out,
@@ -356,14 +514,16 @@ def main():
             ]
             with ThreadPoolExecutor(max_workers=3) as pool:
                 list(pool.map(lambda item: run(item[0], *item[1]), link_jobs))
-            (build / "compile_commands.json").write_text(json.dumps(compile_cmds, indent=2), encoding="utf-8")
+            (build / "compile_commands.json").write_text(
+                strict_json_dumps(compile_cmds) + "\n", encoding="utf-8", newline="\n"
+            )
 
         # Strict link boundary: nova_diagnostics links ONLY nova_foundation.
         direct_links = (build / "links.txt").read_text(encoding="utf-8").strip()
         require(direct_links == "nova_foundation", f"unexpected nova_diagnostics direct links: {direct_links}")
 
         # Verify compile flags on all own translation units.
-        commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
+        commands = strict_json_loads((build / "compile_commands.json").read_text(encoding="utf-8"))
         own = [
             item
             for item in commands
@@ -433,16 +593,18 @@ def main():
 
             # Shipping object symbol check: ZERO DebugDraw / ScopedCpuZone symbols in Shipping objects!
             if profile == "SHIPPING":
-                obj_candidates = list((build / "tests").rglob(f"*{target}*.o")) + list(
-                    (build / "tests").rglob("*.cpp.o")
+                obj_candidates = sorted(
+                    set((build / "tests").rglob(f"*{target}*.o"))
+                    | set((build / "tests").rglob("*.cpp.o"))
                 )
+                require(bool(obj_candidates), f"Shipping {label} missing compiled test object files for symbol check")
                 for obj in obj_candidates:
                     obj_syms_raw = run(f"{label}_{obj.stem}_symbols", "llvm-nm", "-C", obj)
                     obj_syms = extract_symbol_lines(obj_syms_raw)
-                    bad_dd_obj = [s for s in obj_syms if re.search(r"DebugDraw", s, re.I)]
-                    bad_sc_obj = [s for s in obj_syms if re.search(r"ScopedCpuZone", s, re.I)]
-                    bad_wc_obj = [s for s in obj_syms if re.search(r"WebDevConsole", s, re.I)]
-                    bad_tc_obj = [
+                    bad_dd_obj = sorted(s for s in obj_syms if re.search(r"DebugDraw", s, re.I))
+                    bad_sc_obj = sorted(s for s in obj_syms if re.search(r"ScopedCpuZone", s, re.I))
+                    bad_wc_obj = sorted(s for s in obj_syms if re.search(r"WebDevConsole", s, re.I))
+                    bad_tc_obj = sorted(
                         s
                         for s in obj_syms
                         if re.search(
@@ -454,7 +616,7 @@ def main():
                             s,
                             re.I,
                         )
-                    ]
+                    )
                     require(not bad_dd_obj, f"Shipping {obj} leaked DebugDraw symbols: {bad_dd_obj}")
                     require(not bad_sc_obj, f"Shipping {obj} leaked ScopedCpuZone symbols: {bad_sc_obj}")
                     require(not bad_wc_obj, f"Shipping {obj} leaked WebDevConsole symbols: {bad_wc_obj}")
@@ -465,7 +627,7 @@ def main():
                 "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
                 "console.log(JSON.stringify(WebAssembly.Module.imports(m)))"
             )
-            imports = json.loads(run(label + "_imports", "node", "-e", script, exe.with_suffix(".wasm")))
+            imports = strict_json_loads(run(label + "_imports", "node", "-e", script, exe.with_suffix(".wasm")))
             allowed_wasm = {
                 "exit",
                 "__handle_stack_overflow",
@@ -520,27 +682,28 @@ def main():
                     bench_summary[tag] = text
 
     # Identical deterministic simulation workload checksum across Debug/Development ON/OFF & Shipping on WASM.
-    require(len(bench_checksums) == 1, f"bench workload checksum mismatch across modes: {bench_checksums}")
+    sorted_checksums = sorted(bench_checksums)
+    require(len(sorted_checksums) == 1, f"bench workload checksum mismatch across modes: {sorted_checksums}")
+    workload_checksum = sorted_checksums[0]
 
     summary_path = out / "summary.json"
-    summary_path.write_text(
-        json.dumps(
-            {
-                "headers_checked": len(headers),
-                "profiles": list(PROFILES),
-                "bench_workload_checksum": next(iter(bench_checksums)),
-                "deterministic_results": det_results,
-                "bench_summary": bench_summary,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    summary_text = strict_json_dumps(
+        {
+            "headers_checked": len(headers),
+            "profiles": list(PROFILES),
+            "bench_workload_checksum": workload_checksum,
+            "deterministic_results": det_results,
+            "bench_summary": bench_summary,
+        }
+    ) + "\n"
+    strict_json_loads(summary_text)
+    summary_path.write_text(summary_text, encoding="utf-8", newline="\n")
     print(
         f"PASS headers={len(headers)} profiles={len(PROFILES)} wasm deterministic outputs, "
-        f"shipping 0 DebugDraw symbols, wasm imports clean, bench_checksum={next(iter(bench_checksums))}"
+        f"shipping 0 DebugDraw symbols, wasm imports clean, bench_checksum={workload_checksum}"
     )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

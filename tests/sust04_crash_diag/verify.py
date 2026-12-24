@@ -12,10 +12,12 @@ Run from GameEngine root with Python 3.11+:
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -103,6 +105,138 @@ ALLOWED_WASM_IMPORTS_PURE = {
 def require(cond: bool, detail: str) -> None:
     if not cond:
         raise RuntimeError(str(detail))
+
+
+def _is_reparse_point(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def validate_output_dir(raw_output: Path, repo_root: Path) -> Path:
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("--output contains NUL or control characters")
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    probe = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+    if probe.parts:
+        anchor_str = probe.anchor
+        cur = Path(anchor_str) if anchor_str else Path()
+        for part in probe.parts[1:] if anchor_str else probe.parts:
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink/junction: {cur}")
+
+    abs_path = Path(os.path.abspath(text))
+    if abs_path == abs_path.parent or not abs_path.name:
+        raise ValueError(f"--output must not be a drive or filesystem root: {abs_path}")
+
+    anchor = Path(abs_path.anchor) if abs_path.anchor else None
+    for ancestor in (abs_path, *abs_path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink/junction: {ancestor}")
+
+    try:
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {abs_path}")
+
+    resolved = abs_path.resolve()
+    if resolved == resolved.parent or not resolved.name:
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+
+    roots = [repo_root.resolve()]
+    if (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            raise ValueError(f"Output directory must be outside GameEngine repository ({root}): {resolved}")
+
+    return resolved
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str):
+    def _reject_constant(token: str):
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent: int = 2, ensure_ascii: bool = True) -> str:
+    return json.dumps(
+        obj,
+        indent=indent,
+        sort_keys=True,
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+    )
+
+
+def _validate_timeout(timeout: int | float) -> int | float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return timeout
+
+
+def _validate_cmd(cmd: list[str]) -> list[str]:
+    if not cmd or not isinstance(cmd[0], str) or not cmd[0] or "\x00" in cmd[0]:
+        raise ValueError(f"invalid subprocess executable: {cmd[0] if cmd else None!r}")
+    for item in cmd[1:]:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"invalid subprocess command argument: {item!r}")
+    return cmd
+
+
+def _parse_finite_float(raw: str, label: str) -> float:
+    val = float(raw)
+    require(math.isfinite(val), f"Non-finite float for {label}: {raw!r}")
+    return val
 
 
 def extract_symbol_lines(nm_output: str) -> list[str]:
@@ -250,19 +384,23 @@ def build_env(out_root: Path) -> dict:
 
 def invoke(out_root: Path, log_dir: Path, *args, cwd: Path | None = None, check: bool = True, timeout: int = 300):
     env = build_env(out_root)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     exe = shutil.which(str(args[0]), path=env.get("PATH")) or str(args[0])
     cmd = [exe, *[str(a) for a in args[1:]]]
     if cmd[0].lower().endswith((".bat", ".cmd")):
         cmd = ["cmd", "/c", *cmd]
+    cmd = _validate_cmd(cmd)
+    valid_timeout = _validate_timeout(timeout)
     t0 = time.monotonic()
     res = subprocess.run(
         cmd,
         cwd=cwd or log_dir,
         env=env,
+        shell=False,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        timeout=valid_timeout,
     )
     elapsed = time.monotonic() - t0
     with (log_dir / "commands.log").open("a", encoding="utf-8") as log:
@@ -506,7 +644,9 @@ def run_sanitizer_selfcheck(out: Path) -> dict:
     }
     print(f"[SAN-CHECK] {target} leak (LSan): LIVE (defect_exit={run_leak.returncode})", flush=True)
 
-    (out / "sanitizer_selfcheck.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    (out / "sanitizer_selfcheck.json").write_text(
+        strict_json_dumps(results) + "\n", encoding="utf-8", newline="\n"
+    )
     return results
 
 
@@ -613,7 +753,9 @@ def build_profile_direct(out: Path, build_dir: Path, diag_mode: str, sanitizer: 
         link_cmd.extend(["-o", build_dir / f"{target}.js"])
         invoke(out, build_dir, *link_cmd)
 
-    (build_dir / "compile_commands.json").write_text(json.dumps(compile_db, indent=2) + "\n", encoding="utf-8")
+    (build_dir / "compile_commands.json").write_text(
+        strict_json_dumps(compile_db) + "\n", encoding="utf-8", newline="\n"
+    )
     return time.monotonic() - t0
 
 
@@ -662,7 +804,7 @@ def build_profile(out: Path, name: str, *, diag_mode: str, sanitizer: str = "") 
     ]
     if sanitizer:
         expected_flags.append(f"-fsanitize={sanitizer}")
-    commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+    commands = strict_json_loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
     own_count = 0
     for item in commands:
         src_path = Path(item["file"]).resolve()
@@ -709,11 +851,11 @@ def build_profile(out: Path, name: str, *, diag_mode: str, sanitizer: str = "") 
 
         if diag_mode == "SHIPPING":
             obj_dir = build_dir / "CMakeFiles" / f"{target}.dir"
-            for obj in obj_dir.rglob("*.o"):
+            for obj in sorted(obj_dir.rglob("*.o")):
                 obj_nm, _ = invoke(out, build_dir, "llvm-nm", "-C", obj)
                 obj_syms = extract_symbol_lines(obj_nm.stdout)
-                bad_dd = [s for s in obj_syms if re.search(r"DebugDraw", s, re.I)]
-                bad_sc = [s for s in obj_syms if re.search(r"ScopedCpuZone", s, re.I)]
+                bad_dd = sorted(s for s in obj_syms if re.search(r"DebugDraw", s, re.I))
+                bad_sc = sorted(s for s in obj_syms if re.search(r"ScopedCpuZone", s, re.I))
                 shipping_debugdraw_syms += len(bad_dd)
                 shipping_scopedcpu_syms += len(bad_sc)
                 require(not bad_dd, f"Shipping {name} {obj} leaked DebugDraw symbols: {bad_dd}")
@@ -726,7 +868,7 @@ def build_profile(out: Path, name: str, *, diag_mode: str, sanitizer: str = "") 
                 "console.log(JSON.stringify(WebAssembly.Module.imports(m)))"
             )
             imp_r, _ = invoke(out, build_dir, "node", "-e", script, wasm_file)
-            imports = json.loads(imp_r.stdout)
+            imports = strict_json_loads(imp_r.stdout)
             require(
                 all(item["name"] in ALLOWED_WASM_IMPORTS_PURE for item in imports),
                 f"{name}/{target} unexpected wasm imports: {imports}",
@@ -829,7 +971,7 @@ def run_bench_suite(out: Path, run_dir: Path, build_info: dict) -> dict:
             f"Shipping bench macro purity failed: {summary}",
         )
 
-    for mname, mkv in modes.items():
+    for mname, mkv in sorted(modes.items()):
         print(
             f"[BENCH] {build_info['name']}/{mname}: p50={mkv['p50_us']}us p95={mkv['p95_us']}us "
             f"p99={mkv['p99_us']}us mean={mkv['mean_us']}us max={mkv['max_us']}us "
@@ -1064,9 +1206,13 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
 
-    out = args.output.resolve()
-    require(not out.is_relative_to(REPO_ROOT), f"Output directory must be outside GameEngine repository: {out}")
+    try:
+        out = validate_output_dir(args.output, REPO_ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out):
+        parser.error(f"--output must not be a symlink or NTFS junction: {out}")
 
     # 1. Static zero-STL audit + standalone header compile + tool versions.
     stl_audit = run_stl_audit()
@@ -1109,8 +1255,8 @@ def main() -> int:
     for pname, info in builds.items():
         session_results[pname] = run_session_suite(out, run_dir, info)
 
-    dev_digests = {session_results[k]["digest"] for k in ("wasm_dev", "wasm_dev_ubsan", "wasm_dev_asan")}
-    ship_digests = {session_results["wasm_ship"]["digest"]}
+    dev_digests = sorted({session_results[k]["digest"] for k in ("wasm_dev", "wasm_dev_ubsan", "wasm_dev_asan")})
+    ship_digests = sorted({session_results["wasm_ship"]["digest"]})
     require(len(dev_digests) == 1, f"Dev session cross-config digest mismatch: {dev_digests}")
     require(len(ship_digests) == 1, f"Ship session digest missing: {ship_digests}")
 
@@ -1122,7 +1268,8 @@ def main() -> int:
         bench_results[pname] = bres
         for mkv in bres["modes"].values():
             bench_checksums.add(mkv["checksum"])
-    require(len(bench_checksums) == 1, f"Bench workload checksum mismatch across modes: {bench_checksums}")
+    sorted_bench_checksums = sorted(bench_checksums)
+    require(len(sorted_bench_checksums) == 1, f"Bench workload checksum mismatch across modes: {sorted_bench_checksums}")
 
     # Compute exact Dev vs Shipping overhead deltas (microseconds + binary sizes).
     overhead_comparison = {}
@@ -1131,14 +1278,18 @@ def main() -> int:
         dev_off = bench_results[dev_key]["modes"]["dev_diag_off"]
         ship_out = bench_results[ship_key]["modes"]["shipping_compiled_out"]
         ship_ret = bench_results[ship_key]["modes"]["shipping_retained_diag"]
+        dev_on_p95 = _parse_finite_float(dev_on["p95_us"], f"{dev_key}/dev_diag_on.p95_us")
+        dev_off_p95 = _parse_finite_float(dev_off["p95_us"], f"{dev_key}/dev_diag_off.p95_us")
+        ship_out_p95 = _parse_finite_float(ship_out["p95_us"], f"{ship_key}/shipping_compiled_out.p95_us")
+        ship_ret_p95 = _parse_finite_float(ship_ret["p95_us"], f"{ship_key}/shipping_retained_diag.p95_us")
         overhead_comparison[platform] = {
-            "dev_on_p95_us": float(dev_on["p95_us"]),
-            "dev_off_p95_us": float(dev_off["p95_us"]),
-            "ship_compiled_out_p95_us": float(ship_out["p95_us"]),
-            "ship_retained_diag_p95_us": float(ship_ret["p95_us"]),
-            "delta_dev_on_minus_dev_off_p95_us": round(float(dev_on["p95_us"]) - float(dev_off["p95_us"]), 3),
-            "delta_dev_on_minus_ship_compiled_out_p95_us": round(float(dev_on["p95_us"]) - float(ship_out["p95_us"]), 3),
-            "delta_ship_retained_minus_ship_compiled_out_p95_us": round(float(ship_ret["p95_us"]) - float(ship_out["p95_us"]), 3),
+            "dev_on_p95_us": dev_on_p95,
+            "dev_off_p95_us": dev_off_p95,
+            "ship_compiled_out_p95_us": ship_out_p95,
+            "ship_retained_diag_p95_us": ship_ret_p95,
+            "delta_dev_on_minus_dev_off_p95_us": round(dev_on_p95 - dev_off_p95, 3),
+            "delta_dev_on_minus_ship_compiled_out_p95_us": round(dev_on_p95 - ship_out_p95, 3),
+            "delta_ship_retained_minus_ship_compiled_out_p95_us": round(ship_ret_p95 - ship_out_p95, 3),
             "dev_self_bytes": int(dev_on["diag_self_bytes"]),
             "ship_self_bytes": int(ship_out["diag_self_bytes"]),
             "dev_bench_binary_bytes": builds[dev_key]["binary_sizes"]["nova_sust04_bench"],
@@ -1172,19 +1323,21 @@ def main() -> int:
             for k, v in builds.items()
         },
         "session_parity": {
-            "dev_digest": next(iter(dev_digests)),
-            "ship_digest": next(iter(ship_digests)),
+            "dev_digest": dev_digests[0],
+            "ship_digest": ship_digests[0],
             "profiles": session_results,
         },
-        "bench_workload_checksum": next(iter(bench_checksums)),
+        "bench_workload_checksum": sorted_bench_checksums[0],
         "overhead_comparison": overhead_comparison,
         "bench_profiles": bench_results,
         "cross_process_scenarios": crash_proc_results,
     }
-    (out / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    summary_text = strict_json_dumps(report) + "\n"
+    strict_json_loads(summary_text)
+    (out / "summary.json").write_text(summary_text, encoding="utf-8", newline="\n")
     print(
-        f"PASS sust04_crash_diag profiles={len(builds)} dev_digest={next(iter(dev_digests))} "
-        f"ship_digest={next(iter(ship_digests))} bench_checksum={next(iter(bench_checksums))} "
+        f"PASS sust04_crash_diag profiles={len(builds)} dev_digest={dev_digests[0]} "
+        f"ship_digest={ship_digests[0]} bench_checksum={sorted_bench_checksums[0]} "
         f"shipping_debugdraw_syms=0 cross_process_all_4_profiles=PASS",
         flush=True,
     )
