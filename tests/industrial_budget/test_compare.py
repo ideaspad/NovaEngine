@@ -79,3 +79,74 @@ class CompareTests(unittest.TestCase):
             for value in (-1, False, True, "1", None, math.nan, math.inf, -math.inf):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     analyze(sample(**{key: value}))
+
+    def test_deterministic_comparison_digest(self):
+        first = analyze(sample(100, 110, 110, 0.1))
+        self.assertRegex(first["comparison_sha256"], r"\A[0-9a-f]{64}\Z")
+        reordered = {
+            "tolerance": 0.10,
+            "limit": 110.0,
+            "current": {"metric": "startup", "unit": "ms", "workload": "20K",
+                        "tier": "A", "device": "phone-a", "value": 110.0},
+            "baseline": {"value": 100.0, "device": "phone-a", "tier": "A",
+                         "workload": "20K", "unit": "ms", "metric": "startup"},
+        }
+        second = analyze(reordered)
+        self.assertEqual(first["comparison_sha256"], second["comparison_sha256"])
+        changed = analyze(sample(100, 109, 110, 0.1))
+        self.assertNotEqual(first["comparison_sha256"], changed["comparison_sha256"])
+
+    def test_rejects_non_dict_negative_zero_and_unsafe_labels(self):
+        for bad in (None, [], "compare", 42):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad)
+        for key in ("baseline", "current", "limit", "tolerance"):
+            with self.subTest(neg_zero=key), self.assertRaises(ValueError):
+                analyze(sample(**{key: -0.0}))
+        for bad_label in ("phone\x00a", "phone\na", "phone\ra", "phone\x1ba", " phone-a", "phone-a "):
+            with self.subTest(label=bad_label), self.assertRaises(ValueError):
+                data = sample()
+                data["baseline"]["device"] = bad_label
+                data["current"]["device"] = bad_label
+                analyze(data)
+
+    def test_rejects_dishonest_extrapolation_and_direction_override(self):
+        for target in ("root", "baseline", "current"):
+            with self.subTest(direction_target=target), self.assertRaises(ValueError):
+                data = sample()
+                if target == "root":
+                    data["direction"] = "higher_is_better"
+                else:
+                    data[target]["direction"] = "higher_is_better"
+                analyze(data)
+        for flag_name in ("extrapolated", "mock", "simulated", "waived", "override_passed",
+                          "target_hardware_verified", "physical_mobile_verified", "physical_wechat_verified"):
+            for bad_val in (True, "false", 1):
+                with self.subTest(flag=flag_name, val=bad_val), self.assertRaises(ValueError):
+                    data = sample()
+                    data[flag_name] = bad_val
+                    analyze(data)
+            with self.subTest(flag=flag_name, side="current"), self.assertRaises(ValueError):
+                data = sample()
+                data["current"][flag_name] = True
+                analyze(data)
+        # Explicit false does not claim extrapolation or waivers.
+        clean = sample()
+        clean["extrapolated"] = False
+        self.assertIs(analyze(clean)["passed"], True)
+        # Mismatched or mock/simulated provenance is rejected.
+        with self.assertRaises(ValueError):
+            data = sample()
+            data["baseline"]["source"] = "desktop"
+            data["current"]["source"] = "mobile"
+            analyze(data)
+        for forbidden in ("mock", "simulated", "synthetic", "extrapolated"):
+            with self.subTest(forbidden_source=forbidden), self.assertRaises(ValueError):
+                data = sample()
+                data["baseline"]["source"] = forbidden
+                data["current"]["source"] = forbidden
+                analyze(data)
+
+    def test_overflowing_ratio_fails_closed(self):
+        with self.assertRaises(ValueError):
+            analyze(sample(1e-300, 1e300, 1e300, 1e300))

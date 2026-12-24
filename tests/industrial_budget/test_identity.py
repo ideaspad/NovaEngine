@@ -58,3 +58,53 @@ class IdentityTests(unittest.TestCase):
             for value in values:
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                     analyze({"records": [record(**{field: value})]})
+
+    def test_deterministic_identity_and_records_digests(self):
+        rows_a = [
+            record(artifact_sha256="AB09" * 16, value=1),
+            record(session="s2", value=1.25),
+            record(metric="resident", unit="bytes", value=512),
+        ]
+        rows_b = [
+            record(metric="resident", unit="bytes", value=512.0),
+            record(session="s2", value=1.25, artifact_sha256="ab09" * 16),
+            record(value=1.0),
+        ]
+        res_a = analyze({"records": rows_a})
+        res_b = analyze({"records": rows_b})
+        self.assertRegex(res_a["identity_sha256"], r"\A[0-9a-f]{64}\Z")
+        self.assertRegex(res_a["records_sha256"], r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(res_a["identity_sha256"], res_b["identity_sha256"])
+        self.assertEqual(res_a["records_sha256"], res_b["records_sha256"])
+        # Changing a value changes records_sha256 but keeps identity_sha256.
+        res_c = analyze({"records": [record(value=2), *rows_a[1:]]})
+        self.assertEqual(res_a["identity_sha256"], res_c["identity_sha256"])
+        self.assertNotEqual(res_a["records_sha256"], res_c["records_sha256"])
+        # Changing a frozen field changes both digests.
+        res_d = analyze({"records": [record(build="r2", value=1)]})
+        self.assertNotEqual(res_a["identity_sha256"], res_d["identity_sha256"])
+        self.assertNotEqual(res_a["records_sha256"], res_d["records_sha256"])
+
+    def test_rejects_non_dict_negative_zero_and_unsafe_labels(self):
+        for bad in (None, [], "identity", 0):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                analyze(bad)
+        with self.assertRaises(ValueError):
+            analyze({"records": [record(value=-0.0)]})
+        for field in ("device", "tier", "build", "workload", "session", "metric", "unit"):
+            for bad_label in ("val\x00x", "val\nx", "val\rx", " val", "val "):
+                with self.subTest(field=field, bad_label=bad_label), self.assertRaises(ValueError):
+                    analyze({"records": [record(**{field: bad_label})]})
+
+    def test_rejects_dishonest_flags_and_provenance_drift(self):
+        for flag_name in ("extrapolated", "mock", "simulated", "target_hardware_verified",
+                          "physical_mobile_verified", "physical_wechat_verified"):
+            with self.subTest(root_flag=flag_name), self.assertRaises(ValueError):
+                analyze({"records": [record()], flag_name: True})
+            with self.subTest(row_flag=flag_name), self.assertRaises(ValueError):
+                analyze({"records": [record(**{flag_name: True})]})
+        with self.assertRaises(ValueError):
+            analyze({"records": [record(source="desktop"), record(session="s2", source="mobile")]})
+        for forbidden in ("mock", "simulated", "synthetic", "extrapolated"):
+            with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
+                analyze({"records": [record(source=forbidden)]})
