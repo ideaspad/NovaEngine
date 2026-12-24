@@ -2,7 +2,7 @@
 
 - **汇总日期**：2026-12-24
 - **起始基线**：`bc8b5af`（合并自 `ad91a17`）
-- **本轮收口提交**：`3219a9f`（Round 1–7 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、54 组未占用源码与工具链深度修复/加固、11 组强化回归套件；**18 Done / 32 Blocked**）
+- **本轮收口提交**：`c1ebefc`（Round 1–8 累计 50 份独立复核证据报告 `reports/core/CORE-01.md`～`CORE-50.md`、69 组未占用源码与工具链深度修复/加固、23 组强化回归套件，并完成 `4a04ae4` 主线整仓联合验证 4/4 组全过；**18 Done / 32 Blocked**）
 - **协作登记负责人**：`7ec40b9c-a2ca-406b-9d93-fde2418fe34c`（严格遵守 [AGENTS.md](../../AGENTS.md) 与 [COLLABORATION.md](../../docs/engineering/COLLABORATION.md)，未冒用 2026-12-21 `high20-*` 持有人解锁、未改写任何历史受占文件）
 - **诚实成熟度边界**：25 个核心领域正式评级保持 **25/25 L3（0 L4 / 0 L5）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false` / `certifiedShaping = false`**；macOS / Xcode 27 / iOS Metal & Safari、物理 Android NDK/Mali/Immortalis、移动端浏览器实测、第 2 款外部游戏、盲测与商业签名发布均维持未测/阻塞，不外推。
 
@@ -157,3 +157,22 @@
 2. `engine/diagnostics/telemetry.cpp:228, 1055-1113`（锁：`C23-1220-diagnostics`）：`CpuProfiler::BeginScope` 未判空直接 `memchr`；`TelemetryCollector` 多写者 seqlock 并发产生偶数代次及 64 次重试后无保护回读。
 3. `engine/vfx/vfx_cpu_runtime.cpp:189-192`（锁：`C18-1220-vfx`）：`VfxRateDistanceSim::SampleAnchorAt` 在末尾瞬移关键帧提前返回漏设 `outTeleported = curve[last].teleport`（已在 `tests/vfx2d/test_vfx2d.cpp` 以 `NOVA_VFX2D_EXPECT_DEFECT_RATE_DIST_TERMINAL_TELEPORT` 留档）。
 4. `engine/vfx/vfx_system.cpp:1351-1370`（锁：`C18-1220-vfx`）：`VfxSystem::StopEffect(h, true)` 未清空 `slot->overrides.pendingBurstCount`，重启后误放旧突发粒子（已以 `NOVA_VFX2D_EXPECT_DEFECT_STOP_PENDING_BURST` 留档）。
+
+---
+
+## 七、Round 8 未占用模块深度加固与主线联合验证收口（`4a04ae4..c1ebefc`，15/15 + 主线联合验证全过）
+
+### 7.1 合并后主线 `4a04ae4` 整仓联合构建与回归（`r8-main-verify`，4/4 组全过，0 失败 0 泄漏）
+- **G1 MSVC x64 Release（6/6 目标联合构建）**：`nova_runtime_2d_tests`（35 套件全过、3 项 `requires=dascript` 诚实跳过）、`nova_runtime_ui_components_tests`（0 泄漏）、`nova_runtime_gameplay_w10_tests`（W10+W12+CORE-07 0 泄漏）、`nova_wave_integration_tests`（12,940 项 0 泄漏）、`nova_runtime_2d_purity_probe`（exit 0）、`nova_foundation_tests`（64 组 / 8,901 项）。
+- **G2 RHI 双端对等**：`engine/rendering/rhi/verify.py` PASS（MSVC+WASM 逐位一致：RHI 56 组 6,807 项 + RenderCore 15 组 809 项，40+7 单头独编与纯度探针通过）。
+- **G3 Reflection 双端对等**：`engine/reflection/verify.py` PASS（MSVC+WASM 逐位一致：Reflection 26 组 1,217 项 + Extension 12 组 768 项，C99 clang+emcc 6/6，生成器 18/18）。
+- **G4 全仓工具链与脚本**：`tools/project_builder`（290 过 / 6 宿主跳过）、`tools/shader_compiler`（72 过 / 16 缺外置 SDK 跳过）、`tools/asset_baker/test_baker.py`（35/35）、`scripts`（122/122）、`check_docs.py`（211 文档 0 错误）、`test_check_public_headers.py`（6/6）。
+
+### 7.2 Round 8 15 组独立复核通过合入主线（77 文件，`+16,697 / -1,540` 行）
+- **A 组（`rev-r8-a` 5/5 PASS）**：`b566b51`（`presentation_catalog.hpp` 移动源清零 + `purity_probe`）、`dcdfab6`（PAL `haptics`/`display_metrics` 回调重入与物理尺寸一致性）、`95b3161`（Reflection `ClassDB` 冻结/别名/OOM 回滚 28/1,645）、`e60bc74`（Presentation `component_slots` ABA/僵尸回收/OOM 回滚）、`20f572e`（C99 `mock_c99_lang` 与 C21 协商测试矩阵，复核中修复 64 位对齐 UB）。
+- **B 组（`rev-r8-b` 5/5 PASS）**：`817ebfa`（Windows DX12 壳层接线与 `win32_*` 5/5）、`10625ca`（daScript `standalone_cpp.py` 与 E02/VM 测试）、`e30fece`（Presentation `sprite_geometry`/`sprite_types`/`quality_types`/`target_types` 与 `shipping_probe` 0 Dev 符号）、`f55ebfb`（RHI/RenderCore 公共头契约与纯度探针）、`594937e`（Headless `main.cpp`、`ai_probe/detail.hpp`、Shader CLI）。
+- **C 组（`rev-r8-c` 5/5 PASS）**：`a2f21db`（`nova_qa.py`/`work_plan.py`/`test_project_builder.py` 302 项）、`f23edc0`（治理脚本 `board`/`domain_readiness`/`nova_vendor_lock`，联合 `scripts` 150/150）、`8702558`（`harden_{math,strings,containers,handles}` 合计扩容 +394,974 项）、`b1e8973`（`harden_{input,kernel,reflection,rhi_null}` 合计扩容 +680 项）、`c1ebefc`（`soak_2d_lifecycle`/`stress_multiworld`/`stress_unicode_i18n`/`ui_window_stack` 合计扩容 +11,114 项）。
+
+### 7.3 Round 8 暴露的新缺陷（未占用项立即排入 Round 9 修复）
+- **未占用可直接修复**：`engine/foundation/sequence/array.hpp`（3 处缺陷：`:225-228` 未对齐 `Reserve`、`:294-301` 重入 `Clear` 双析构、`:229` 不可移动平凡拷贝 `memcpy`）；`engine/rendering/rhi/commands/command_stream.cpp` vs `webgl2_test_main.cpp`（Round 6 `CaseGl21` 零裁切/负视口 3/943 分歧）；`engine/asset/texture_hydrator.hpp`（`Rebuild`/`ReleaseDevice` 提前销毁外部视图或旧租约仍活跃的纹理）；`engine/scene/presentation/instance_pool.cpp`（`:394,:489,:313,:419,:437,:455` 与缺 `Reset/Shutdown`）。
+- **已查明受锁或待查状态**：`engine/runtime_2d/presentation/sprites/sprite_geometry.cpp`、`engine/extension/nova_extension.c`、`tools/qa_cli/qa_core/{runner,session}.py`、`tests/presentation/P04/verify.py:114`（将在 Round 9 逐文件核查写权后修复全部未占用项）。
