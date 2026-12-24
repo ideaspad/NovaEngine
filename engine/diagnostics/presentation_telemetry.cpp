@@ -6,6 +6,26 @@
 namespace nova::diag {
 namespace {
 
+inline void SaturatingIncU64(uint64_t& counter) noexcept {
+    if (counter < UINT64_MAX) {
+        ++counter;
+    }
+}
+
+inline void SaturatingIncU32(uint32_t& counter) noexcept {
+    if (counter < UINT32_MAX) {
+        ++counter;
+    }
+}
+
+[[nodiscard]] inline uint64_t SaturatingAddU64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+[[nodiscard]] inline uint32_t SaturatingAddU32(uint32_t a, uint32_t b) noexcept {
+    return (a > UINT32_MAX - b) ? UINT32_MAX : (a + b);
+}
+
 void CopyBoundedName(char (&dst)[32], StringView src) noexcept {
     memset(dst, 0, sizeof(dst));
     const size_t n = src.Size() < (sizeof(dst) - 1u) ? src.Size() : (sizeof(dst) - 1u);
@@ -20,6 +40,27 @@ void CopyBoundedName(char (&dst)[32], StringView src) noexcept {
         return false;
     }
     return isfinite(metric.value) != 0 && metric.value >= 0.0;
+}
+
+[[nodiscard]] MetricValue SanitizeNonNegativeMetric(const MetricValue& metric) noexcept {
+    if (!metric.IsAvailable()) {
+        const UnavailableReason reason =
+                (metric.reason == UnavailableReason::None) ? UnavailableReason::MissingMetric : metric.reason;
+        return MetricValue::Unavailable(reason, metric.sampleCount);
+    }
+    if (!IsValidMetricDuration(metric)) {
+        return MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
+    }
+    const double normalized = (metric.value == 0.0) ? 0.0 : metric.value;
+    return MetricValue::Available(normalized, metric.sampleCount);
+}
+
+[[nodiscard]] constexpr uint32_t ValidVfxRejectMask() noexcept {
+    uint32_t mask = 0u;
+    for (size_t r = 1u; r < VfxPathTracker::kRejectReasonCount; ++r) {
+        mask |= VfxRejectBit(static_cast<VfxRejectReason>(r));
+    }
+    return mask;
 }
 
 [[nodiscard]] UnavailableReason StatusToUnavailableReason(GpuSampleStatus status) noexcept {
@@ -95,7 +136,14 @@ ErrorCode OverdrawAreaEstimator::RegisterTarget(uint32_t targetId, uint32_t widt
     if (m_targetCount >= kMaxTrackedTargets) {
         return ErrorCode::OutOfCapacity;
     }
-    TargetOverdrawSummary& slot = m_targets[m_targetCount++];
+    // Insert in deterministic ascending targetId order.
+    size_t insertIdx = m_targetCount;
+    while (insertIdx > 0u && m_targets[insertIdx - 1u].targetId > targetId) {
+        m_targets[insertIdx] = m_targets[insertIdx - 1u];
+        --insertIdx;
+    }
+    ++m_targetCount;
+    TargetOverdrawSummary& slot = m_targets[insertIdx];
     slot = TargetOverdrawSummary{};
     slot.targetId = targetId;
     slot.widthPx = widthPx;
@@ -107,16 +155,16 @@ ErrorCode OverdrawAreaEstimator::RegisterTarget(uint32_t targetId, uint32_t widt
 ErrorCode OverdrawAreaEstimator::AccumulateQuad(uint32_t targetId, const Rect2& quadBoundsPx) noexcept {
     TargetOverdrawSummary* target = FindTargetMutable(targetId);
     if (target == nullptr) {
-        ++m_totalUnestimableCount;
+        SaturatingIncU64(m_totalUnestimableCount);
         return ErrorCode::NotFound;
     }
     if (!quadBoundsPx.IsFinite() || quadBoundsPx.size.x < 0.0f || quadBoundsPx.size.y < 0.0f) {
-        ++target->unestimableCount;
-        ++m_totalUnestimableCount;
+        SaturatingIncU64(target->unestimableCount);
+        SaturatingIncU64(m_totalUnestimableCount);
         return ErrorCode::InvalidArgument;
     }
     if (quadBoundsPx.size.x == 0.0f || quadBoundsPx.size.y == 0.0f) {
-        ++target->culledQuadCount;
+        SaturatingIncU64(target->culledQuadCount);
         return ErrorCode::Ok;
     }
 
@@ -133,28 +181,35 @@ ErrorCode OverdrawAreaEstimator::AccumulateQuad(uint32_t targetId, const Rect2& 
     const double clippedMaxY = maxY < targetH ? maxY : targetH;
 
     if (clippedMaxX <= clippedMinX || clippedMaxY <= clippedMinY) {
-        ++target->culledQuadCount;
+        SaturatingIncU64(target->culledQuadCount);
         return ErrorCode::Ok;
     }
 
     const double area = (clippedMaxX - clippedMinX) * (clippedMaxY - clippedMinY);
     if (!isfinite(area) || area < 0.0) {
-        ++target->unestimableCount;
-        ++m_totalUnestimableCount;
+        SaturatingIncU64(target->unestimableCount);
+        SaturatingIncU64(m_totalUnestimableCount);
         return ErrorCode::Overflow;
     }
 
-    target->clippedAreaPx += area;
-    ++target->quadCount;
+    const double nextArea = target->clippedAreaPx + area;
+    if (!isfinite(nextArea)) {
+        SaturatingIncU64(target->unestimableCount);
+        SaturatingIncU64(m_totalUnestimableCount);
+        return ErrorCode::Overflow;
+    }
+
+    target->clippedAreaPx = nextArea;
+    SaturatingIncU64(target->quadCount);
     return ErrorCode::Ok;
 }
 
 void OverdrawAreaEstimator::RecordUnestimable(uint32_t targetId) noexcept {
     TargetOverdrawSummary* target = FindTargetMutable(targetId);
     if (target != nullptr) {
-        ++target->unestimableCount;
+        SaturatingIncU64(target->unestimableCount);
     }
-    ++m_totalUnestimableCount;
+    SaturatingIncU64(m_totalUnestimableCount);
 }
 
 // -----------------------------------------------------------------------------
@@ -185,7 +240,7 @@ void PresentationBatchBreakTracker::RecordBatchBreak(uint32_t batchIndex, uint32
     if (idx >= kReasonCount) {
         return;
     }
-    ++m_histogram[idx];
+    SaturatingIncU32(m_histogram[idx]);
 
     if (primaryReason == PresentationBreakReason::FirstBatch) {
         if (!m_firstBatchRecord.hasBreak) {
@@ -262,17 +317,7 @@ void PresentationBatchBreakTracker::SetStageTiming(PresentationStageKind stage,
     if (slot == nullptr) {
         return;
     }
-    if (!durationMs.IsAvailable()) {
-        *slot = MetricValue::Unavailable(
-                durationMs.reason == UnavailableReason::None ? UnavailableReason::MissingMetric : durationMs.reason,
-                durationMs.sampleCount);
-        return;
-    }
-    if (!IsValidMetricDuration(durationMs)) {
-        *slot = MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
-        return;
-    }
-    *slot = durationMs;
+    *slot = SanitizeNonNegativeMetric(durationMs);
 }
 
 void PresentationBatchBreakTracker::MarkStageUnavailable(PresentationStageKind stage,
@@ -297,7 +342,7 @@ uint32_t PresentationBatchBreakTracker::TotalBreaksExcludingFirst() const noexce
         if (reason == PresentationBreakReason::None || reason == PresentationBreakReason::FirstBatch) {
             continue;
         }
-        total += m_histogram[i];
+        total = SaturatingAddU32(total, m_histogram[i]);
     }
     return total;
 }
@@ -336,7 +381,14 @@ ErrorCode VfxPathTracker::RecordGroup(const VfxGroupDiagnostics& record) noexcep
         if (m_groupCount >= kMaxGroups) {
             return ErrorCode::OutOfCapacity;
         }
-        slotIdx = m_groupCount++;
+        // Insert in deterministic ascending dependencyGroupId order.
+        size_t insertIdx = m_groupCount;
+        while (insertIdx > 0u && m_groups[insertIdx - 1u].dependencyGroupId > record.dependencyGroupId) {
+            m_groups[insertIdx] = m_groups[insertIdx - 1u];
+            --insertIdx;
+        }
+        ++m_groupCount;
+        slotIdx = insertIdx;
     }
 
     VfxGroupDiagnostics normalized = record;
@@ -347,7 +399,7 @@ ErrorCode VfxPathTracker::RecordGroup(const VfxGroupDiagnostics& record) noexcep
         }
     }
 
-    uint32_t effectiveMask = normalized.rejectReasonMask;
+    uint32_t effectiveMask = normalized.rejectReasonMask & ValidVfxRejectMask();
     if (normalized.primaryRejectReason != VfxRejectReason::None &&
         static_cast<size_t>(normalized.primaryRejectReason) < kRejectReasonCount) {
         effectiveMask |= VfxRejectBit(normalized.primaryRejectReason);
@@ -357,11 +409,11 @@ ErrorCode VfxPathTracker::RecordGroup(const VfxGroupDiagnostics& record) noexcep
     for (size_t r = 1u; r < kRejectReasonCount; ++r) {
         const auto reason = static_cast<VfxRejectReason>(r);
         if ((effectiveMask & VfxRejectBit(reason)) != 0u) {
-            ++m_rejectionHistogram[r];
+            SaturatingIncU64(m_rejectionHistogram[r]);
         }
     }
     if (normalized.candidateRejected || effectiveMask != 0u) {
-        ++m_totalRejectedCandidates;
+        SaturatingIncU64(m_totalRejectedCandidates);
     }
 
     m_groups[slotIdx] = normalized;
@@ -439,7 +491,7 @@ bool VfxPathTracker::AreAllActiveGroupsOnGpu() const noexcept {
 uint64_t VfxPathTracker::TotalSlotsScanned() const noexcept {
     uint64_t sum = 0u;
     for (size_t i = 0u; i < m_groupCount; ++i) {
-        sum += m_groups[i].slotsScanned;
+        sum = SaturatingAddU64(sum, m_groups[i].slotsScanned);
     }
     return sum;
 }
@@ -447,7 +499,7 @@ uint64_t VfxPathTracker::TotalSlotsScanned() const noexcept {
 uint64_t VfxPathTracker::TotalSpawnDropped() const noexcept {
     uint64_t sum = 0u;
     for (size_t i = 0u; i < m_groupCount; ++i) {
-        sum += m_groups[i].spawnDropped;
+        sum = SaturatingAddU64(sum, m_groups[i].spawnDropped);
     }
     return sum;
 }
@@ -455,7 +507,7 @@ uint64_t VfxPathTracker::TotalSpawnDropped() const noexcept {
 uint64_t VfxPathTracker::TotalBirthUploadBytes() const noexcept {
     uint64_t sum = 0u;
     for (size_t i = 0u; i < m_groupCount; ++i) {
-        sum += m_groups[i].birthUploadBytes;
+        sum = SaturatingAddU64(sum, m_groups[i].birthUploadBytes);
     }
     return sum;
 }
@@ -463,7 +515,7 @@ uint64_t VfxPathTracker::TotalBirthUploadBytes() const noexcept {
 uint64_t VfxPathTracker::TotalParamUploadBytes() const noexcept {
     uint64_t sum = 0u;
     for (size_t i = 0u; i < m_groupCount; ++i) {
-        sum += m_groups[i].paramUploadBytes;
+        sum = SaturatingAddU64(sum, m_groups[i].paramUploadBytes);
     }
     return sum;
 }
@@ -471,7 +523,7 @@ uint64_t VfxPathTracker::TotalParamUploadBytes() const noexcept {
 uint64_t VfxPathTracker::TotalResidentStateBytes() const noexcept {
     uint64_t sum = 0u;
     for (size_t i = 0u; i < m_groupCount; ++i) {
-        sum += m_groups[i].residentStateBytes;
+        sum = SaturatingAddU64(sum, m_groups[i].residentStateBytes);
     }
     return sum;
 }
@@ -479,7 +531,7 @@ uint64_t VfxPathTracker::TotalResidentStateBytes() const noexcept {
 uint64_t VfxPathTracker::TotalEmptyDrawInstances() const noexcept {
     uint64_t sum = 0u;
     for (size_t i = 0u; i < m_groupCount; ++i) {
-        sum += m_groups[i].emptyDrawInstances;
+        sum = SaturatingAddU64(sum, m_groups[i].emptyDrawInstances);
     }
     return sum;
 }
@@ -504,10 +556,32 @@ void GenerationGuardedGpuTimer::Reset(uint64_t initialDeviceGeneration) noexcept
 }
 
 void GenerationGuardedGpuTimer::OnDeviceGenerationChanged(uint64_t newDeviceGeneration, uint64_t atFrameId) noexcept {
+    size_t activeIndices[kMaxPendingQueries]{};
+    size_t activeCount = 0u;
     for (size_t i = 0u; i < kMaxPendingQueries; ++i) {
-        if (!m_pending[i].active) {
-            continue;
+        if (m_pending[i].active) {
+            activeIndices[activeCount++] = i;
         }
+    }
+    // Drain in deterministic (submissionFrameId, queryId) ascending order independent of slot churn.
+    for (size_t i = 1u; i < activeCount; ++i) {
+        const size_t keyIdx = activeIndices[i];
+        const PendingQuery& key = m_pending[keyIdx];
+        size_t j = i;
+        while (j > 0u) {
+            const PendingQuery& prev = m_pending[activeIndices[j - 1u]];
+            if (prev.submissionFrameId < key.submissionFrameId ||
+                (prev.submissionFrameId == key.submissionFrameId && prev.queryId <= key.queryId)) {
+                break;
+            }
+            activeIndices[j] = activeIndices[j - 1u];
+            --j;
+        }
+        activeIndices[j] = keyIdx;
+    }
+
+    for (size_t k = 0u; k < activeCount; ++k) {
+        const size_t i = activeIndices[k];
         PresentationGpuSample sample{};
         memcpy(sample.passName, m_pending[i].passName, sizeof(sample.passName));
         sample.deviceGeneration = m_pending[i].deviceGeneration;
@@ -521,19 +595,24 @@ void GenerationGuardedGpuTimer::OnDeviceGenerationChanged(uint64_t newDeviceGene
         sample.status = GpuSampleStatus::DeviceLost;
         sample.durationMs = MetricValue::Unavailable(UnavailableReason::DeviceLost, 0u);
         (void)m_completed.Push(sample);
-        ++m_deviceLostCount;
+        SaturatingIncU64(m_deviceLostCount);
         m_pending[i] = PendingQuery{};
         --m_pendingCount;
     }
-    m_currentDeviceGeneration = (newDeviceGeneration == 0u) ? (m_currentDeviceGeneration + 1u) : newDeviceGeneration;
+    if (newDeviceGeneration != 0u) {
+        m_currentDeviceGeneration = newDeviceGeneration;
+    } else if (m_currentDeviceGeneration < UINT64_MAX) {
+        ++m_currentDeviceGeneration;
+    }
 }
 
 ErrorCode GenerationGuardedGpuTimer::SubmitQuery(const GpuTimingSubmission& sub) noexcept {
-    if (sub.passName.IsEmpty() || sub.queueIndex >= kMaxQueues || sub.deviceGeneration == 0u) {
+    if (sub.passName.Data() == nullptr || sub.passName.IsEmpty() || sub.queueIndex >= kMaxQueues ||
+        sub.deviceGeneration == 0u) {
         return ErrorCode::InvalidArgument;
     }
     if (sub.deviceGeneration != m_currentDeviceGeneration) {
-        ++m_staleGenerationRejects;
+        SaturatingIncU64(m_staleGenerationRejects);
         return ErrorCode::StaleLease;
     }
     size_t freeIdx = kMaxPendingQueries;
@@ -547,7 +626,7 @@ ErrorCode GenerationGuardedGpuTimer::SubmitQuery(const GpuTimingSubmission& sub)
         }
     }
     if (freeIdx == kMaxPendingQueries) {
-        ++m_droppedQueueFull;
+        SaturatingIncU64(m_droppedQueueFull);
         return ErrorCode::OutOfCapacity;
     }
     PendingQuery& pq = m_pending[freeIdx];
@@ -565,7 +644,7 @@ ErrorCode GenerationGuardedGpuTimer::CompleteReadback(const GpuTimingReadback& r
                                                       PresentationGpuSample& outSample) noexcept {
     outSample = PresentationGpuSample{};
     if (rb.deviceGeneration != m_currentDeviceGeneration) {
-        ++m_staleGenerationRejects;
+        SaturatingIncU64(m_staleGenerationRejects);
         outSample.deviceGeneration = rb.deviceGeneration;
         outSample.queryId = rb.queryId;
         outSample.readbackFrameId = rb.readbackFrameId;
@@ -602,19 +681,19 @@ ErrorCode GenerationGuardedGpuTimer::CompleteReadback(const GpuTimingReadback& r
     if (!rb.timestampSupported) {
         outSample.status = GpuSampleStatus::UnsupportedBackend;
         outSample.durationMs = MetricValue::Unavailable(UnavailableReason::UnsupportedBackend, 0u);
-        ++m_unsupportedCount;
+        SaturatingIncU64(m_unsupportedCount);
     } else if (rb.deviceLost) {
         outSample.status = GpuSampleStatus::DeviceLost;
         outSample.durationMs = MetricValue::Unavailable(UnavailableReason::DeviceLost, 0u);
-        ++m_deviceLostCount;
+        SaturatingIncU64(m_deviceLostCount);
     } else if (rb.disjoint) {
         outSample.status = GpuSampleStatus::GpuDisjoint;
         outSample.durationMs = MetricValue::Unavailable(UnavailableReason::GpuDisjoint, 0u);
-        ++m_disjointCount;
+        SaturatingIncU64(m_disjointCount);
     } else if (!isfinite(rb.timestampPeriodNs) || !(rb.timestampPeriodNs > 0.0) || rb.tickWrapMask == 0u) {
         outSample.status = GpuSampleStatus::InvalidPeriod;
         outSample.durationMs = MetricValue::Unavailable(UnavailableReason::UnsupportedBackend, 0u);
-        ++m_unsupportedCount;
+        SaturatingIncU64(m_unsupportedCount);
     } else {
         const uint64_t deltaTicks = (rb.endTicks - rb.startTicks) & rb.tickWrapMask;
         const double durationNs = static_cast<double>(deltaTicks) * rb.timestampPeriodNs;
@@ -622,10 +701,10 @@ ErrorCode GenerationGuardedGpuTimer::CompleteReadback(const GpuTimingReadback& r
         if (!isfinite(durationMs) || durationMs < 0.0) {
             outSample.status = GpuSampleStatus::GpuDisjoint;
             outSample.durationMs = MetricValue::Unavailable(UnavailableReason::GpuDisjoint, 0u);
-            ++m_disjointCount;
+            SaturatingIncU64(m_disjointCount);
         } else {
             outSample.status = GpuSampleStatus::Available;
-            outSample.durationMs = MetricValue::Available(durationMs, 1u);
+            outSample.durationMs = MetricValue::Available((durationMs == 0.0) ? 0.0 : durationMs, 1u);
         }
     }
 
@@ -635,29 +714,52 @@ ErrorCode GenerationGuardedGpuTimer::CompleteReadback(const GpuTimingReadback& r
 
 uint32_t GenerationGuardedGpuTimer::ExpireTimedOut(uint64_t currentSubmissionFrameId,
                                                    uint32_t maxAsyncWaitFrames) noexcept {
-    uint32_t expired = 0u;
+    size_t expiredIndices[kMaxPendingQueries]{};
+    size_t expiredCount = 0u;
     for (size_t i = 0u; i < kMaxPendingQueries; ++i) {
         if (!m_pending[i].active) {
             continue;
         }
         if (currentSubmissionFrameId > m_pending[i].submissionFrameId &&
             (currentSubmissionFrameId - m_pending[i].submissionFrameId) > static_cast<uint64_t>(maxAsyncWaitFrames)) {
-            PresentationGpuSample sample{};
-            memcpy(sample.passName, m_pending[i].passName, sizeof(sample.passName));
-            sample.deviceGeneration = m_pending[i].deviceGeneration;
-            sample.queryId = m_pending[i].queryId;
-            sample.queueIndex = m_pending[i].queueIndex;
-            sample.submissionFrameId = m_pending[i].submissionFrameId;
-            sample.readbackFrameId = currentSubmissionFrameId;
-            sample.readbackLatencyFrames = currentSubmissionFrameId - m_pending[i].submissionFrameId;
-            sample.status = GpuSampleStatus::Timeout;
-            sample.durationMs = MetricValue::Unavailable(UnavailableReason::Dropped, 0u);
-            (void)m_completed.Push(sample);
-            ++m_timeoutCount;
-            ++expired;
-            m_pending[i] = PendingQuery{};
-            --m_pendingCount;
+            expiredIndices[expiredCount++] = i;
         }
+    }
+    // Emit timeouts in deterministic (submissionFrameId, queryId) ascending order.
+    for (size_t i = 1u; i < expiredCount; ++i) {
+        const size_t keyIdx = expiredIndices[i];
+        const PendingQuery& key = m_pending[keyIdx];
+        size_t j = i;
+        while (j > 0u) {
+            const PendingQuery& prev = m_pending[expiredIndices[j - 1u]];
+            if (prev.submissionFrameId < key.submissionFrameId ||
+                (prev.submissionFrameId == key.submissionFrameId && prev.queryId <= key.queryId)) {
+                break;
+            }
+            expiredIndices[j] = expiredIndices[j - 1u];
+            --j;
+        }
+        expiredIndices[j] = keyIdx;
+    }
+
+    uint32_t expired = 0u;
+    for (size_t k = 0u; k < expiredCount; ++k) {
+        const size_t i = expiredIndices[k];
+        PresentationGpuSample sample{};
+        memcpy(sample.passName, m_pending[i].passName, sizeof(sample.passName));
+        sample.deviceGeneration = m_pending[i].deviceGeneration;
+        sample.queryId = m_pending[i].queryId;
+        sample.queueIndex = m_pending[i].queueIndex;
+        sample.submissionFrameId = m_pending[i].submissionFrameId;
+        sample.readbackFrameId = currentSubmissionFrameId;
+        sample.readbackLatencyFrames = currentSubmissionFrameId - m_pending[i].submissionFrameId;
+        sample.status = GpuSampleStatus::Timeout;
+        sample.durationMs = MetricValue::Unavailable(UnavailableReason::Dropped, 0u);
+        (void)m_completed.Push(sample);
+        SaturatingIncU64(m_timeoutCount);
+        ++expired;
+        m_pending[i] = PendingQuery{};
+        --m_pendingCount;
     }
     return expired;
 }
@@ -680,15 +782,26 @@ FrameGpuSummary GenerationGuardedGpuTimer::QueryFrameSummary(uint64_t submission
             s->submissionFrameId != submissionFrameId || s->queueIndex >= kMaxQueues) {
             continue;
         }
-        ++summary.sampleCount;
+        SaturatingIncU32(summary.sampleCount);
         const uint32_t q = s->queueIndex;
         queueHasSample[q] = true;
-        if (!s->durationMs.IsAvailable()) {
-            queueInvalid[q] = true;
-            queueInvalidReason[q] = StatusToUnavailableReason(s->status);
+        if (!IsValidMetricDuration(s->durationMs)) {
+            if (!queueInvalid[q]) {
+                queueInvalid[q] = true;
+                queueInvalidReason[q] =
+                        s->durationMs.IsAvailable() ? UnavailableReason::MissingMetric : StatusToUnavailableReason(s->status);
+            }
         } else {
-            queueSumMs[q] += s->durationMs.value;
-            ++queueCount[q];
+            const double nextSum = queueSumMs[q] + s->durationMs.value;
+            if (!isfinite(nextSum)) {
+                if (!queueInvalid[q]) {
+                    queueInvalid[q] = true;
+                    queueInvalidReason[q] = UnavailableReason::GpuDisjoint;
+                }
+            } else {
+                queueSumMs[q] = nextSum;
+                SaturatingIncU64(queueCount[q]);
+            }
         }
     }
 
@@ -702,7 +815,8 @@ FrameGpuSummary GenerationGuardedGpuTimer::QueryFrameSummary(uint64_t submission
         if (queueInvalid[q]) {
             summary.perQueueDurationMs[q] = MetricValue::Unavailable(queueInvalidReason[q], queueCount[q]);
         } else {
-            summary.perQueueDurationMs[q] = MetricValue::Available(queueSumMs[q], queueCount[q]);
+            summary.perQueueDurationMs[q] =
+                    MetricValue::Available((queueSumMs[q] == 0.0) ? 0.0 : queueSumMs[q], queueCount[q]);
         }
     }
 
@@ -747,8 +861,11 @@ void PresentationTelemetryRecorder::Reset() noexcept {
 }
 
 ErrorCode PresentationTelemetryRecorder::SetMode(TelemetryMode mode) noexcept {
+    if (!IsValidTelemetryMode(mode)) {
+        return ErrorCode::InvalidArgument;
+    }
     if (!IsTelemetryModeAllowedInCurrentBuild(mode)) {
-        ++m_rejectedModeViolations;
+        SaturatingIncU64(m_rejectedModeViolations);
         m_mode = TelemetryMode::Shipping;
         return ErrorCode::UnsupportedPlatform;
     }
@@ -758,39 +875,39 @@ ErrorCode PresentationTelemetryRecorder::SetMode(TelemetryMode mode) noexcept {
 
 ErrorCode PresentationTelemetryRecorder::RecordFrame(const PresentationFrameTelemetry& sample) noexcept {
     if (!m_observationEnabled) {
-        ++m_suppressedByObservationOff;
+        SaturatingIncU64(m_suppressedByObservationOff);
         return ErrorCode::Ok;
     }
 
     PresentationFrameTelemetry sanitized = sample;
     sanitized.mode = m_mode;
 
-    // Enforce strict timing non-zero-filling invariant: invalid available durations become Unavailable.
-    if (sanitized.cpuPrepareMs.IsAvailable() && !IsValidMetricDuration(sanitized.cpuPrepareMs)) {
-        sanitized.cpuPrepareMs = MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
-    }
-    if (sanitized.cpuQueueWaitMs.IsAvailable() && !IsValidMetricDuration(sanitized.cpuQueueWaitMs)) {
-        sanitized.cpuQueueWaitMs = MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
-    }
-    if (sanitized.gpuExecuteMs.IsAvailable() && !IsValidMetricDuration(sanitized.gpuExecuteMs)) {
-        sanitized.gpuExecuteMs = MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
-    }
-    if (sanitized.presentIntervalMs.IsAvailable() && !IsValidMetricDuration(sanitized.presentIntervalMs)) {
-        sanitized.presentIntervalMs = MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
+    // Enforce strict timing & ratio non-zero-filling invariant: invalid available values become Unavailable.
+    sanitized.cpuPrepareMs = SanitizeNonNegativeMetric(sanitized.cpuPrepareMs);
+    sanitized.cpuQueueWaitMs = SanitizeNonNegativeMetric(sanitized.cpuQueueWaitMs);
+    sanitized.gpuExecuteMs = SanitizeNonNegativeMetric(sanitized.gpuExecuteMs);
+    sanitized.presentIntervalMs = SanitizeNonNegativeMetric(sanitized.presentIntervalMs);
+    sanitized.overdrawRatio = SanitizeNonNegativeMetric(sanitized.overdrawRatio);
+
+    if (!isfinite(sanitized.clippedQuadAreaPx) || sanitized.clippedQuadAreaPx < 0.0) {
+        sanitized.clippedQuadAreaPx = 0.0;
+    } else if (sanitized.clippedQuadAreaPx == 0.0) {
+        sanitized.clippedQuadAreaPx = 0.0;
     }
 
+#if NOVA_DIAG_IS_SHIPPING
+    // Shipping retains low-cost bounded counters only; heavy capture/readback paths compile out completely.
+    sanitized.mode = TelemetryMode::Shipping;
+    sanitized.readbackStallMs = MetricValue::Unavailable(UnavailableReason::UnsupportedBackend, 0u);
+#else
     const TelemetryModeCapabilities caps = Capabilities();
-    if (!caps.allowTestReadback) {
+    if (!caps.allowTestReadback || m_mode == TelemetryMode::Shipping) {
         // Test readback stall is strictly restricted to DevelopmentCorrectness.
         sanitized.readbackStallMs = MetricValue::Unavailable(UnavailableReason::UnsupportedBackend, 0u);
-    } else if (sanitized.readbackStallMs.IsAvailable() && !IsValidMetricDuration(sanitized.readbackStallMs)) {
-        sanitized.readbackStallMs = MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
+    } else {
+        sanitized.readbackStallMs = SanitizeNonNegativeMetric(sanitized.readbackStallMs);
     }
-
-    if (m_mode == TelemetryMode::Shipping) {
-        // Shipping retains low-cost bounded counters only; heavy capture/readback fields stay unavailable.
-        sanitized.readbackStallMs = MetricValue::Unavailable(UnavailableReason::UnsupportedBackend, 0u);
-    }
+#endif
 
     if (!m_ring.Push(sanitized)) {
         return ErrorCode::OutOfCapacity;

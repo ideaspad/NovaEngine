@@ -10,6 +10,25 @@
 namespace nova::diag {
 namespace {
 
+inline void SaturatingIncU64(uint64_t& counter) noexcept {
+    if (counter < UINT64_MAX) {
+        ++counter;
+    }
+}
+
+[[nodiscard]] inline bool CheckedAddU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > UINT64_MAX - b) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] inline bool IsFiniteCenterAndExtent(Vec2 center, float extent) noexcept {
+    return center.IsFinite() && IsFiniteFloat(extent) && extent >= 0.0f && IsFiniteFloat(center.x + extent) &&
+           IsFiniteFloat(center.x - extent) && IsFiniteFloat(center.y + extent) && IsFiniteFloat(center.y - extent);
+}
+
 template <typename T>
 bool AllocateBuffer(const AllocatorContext& allocator, uint32_t count, T*& outPtr, size_t& outBytes) noexcept {
     outPtr = nullptr;
@@ -107,10 +126,20 @@ ErrorCode DebugDrawCollector::Initialize(AllocatorContext allocator, const Debug
         return ErrorCode::OutOfMemory;
     }
 
+    uint64_t totalBytes = 0u;
+    if (!CheckedAddU64(static_cast<uint64_t>(bLines2D), static_cast<uint64_t>(bRects2D), totalBytes) ||
+        !CheckedAddU64(totalBytes, static_cast<uint64_t>(bCircles2D), totalBytes) ||
+        !CheckedAddU64(totalBytes, static_cast<uint64_t>(bMarkers2D), totalBytes)) {
+        m_allocator = allocator;
+        m_budget = budget;
+        Shutdown();
+        return ErrorCode::Overflow;
+    }
+
     m_allocator = allocator;
     m_memoryRegistry = memoryRegistry;
     m_budget = budget;
-    m_allocatedBytes = static_cast<uint64_t>(bLines2D) + bRects2D + bCircles2D + bMarkers2D;
+    m_allocatedBytes = totalBytes;
     if (m_memoryRegistry != nullptr && m_allocatedBytes > 0) {
         const ErrorCode ec = m_memoryRegistry->RecordAlloc(MemoryTag::Diagnostics, m_allocatedBytes);
         if (ec != ErrorCode::Ok) {
@@ -137,6 +166,7 @@ void DebugDrawCollector::Shutdown() noexcept {
     ReleaseBuffer(m_allocator, m_rects2D, m_budget.maxRects2D);
     ReleaseBuffer(m_allocator, m_circles2D, m_budget.maxCircles2D);
     ReleaseBuffer(m_allocator, m_markers2D, m_budget.maxMarkers2D);
+    m_budget = DebugDrawBudget{};
     m_lines2DCount = 0;
     m_rects2DCount = 0;
     m_circles2DCount = 0;
@@ -193,11 +223,11 @@ void DebugDrawCollector::ClearAll() noexcept {
 DebugDraw2D DebugDrawCollector::Draw2D() noexcept { return DebugDraw2D(this); }
 
 void DebugDrawCollector::RecordDrop() noexcept {
-    ++m_frameDroppedPrimitives;
-    ++m_totalDroppedPrimitives;
+    SaturatingIncU64(m_frameDroppedPrimitives);
+    SaturatingIncU64(m_totalDroppedPrimitives);
     if (!m_frameBudgetExceeded) {
         m_frameBudgetExceeded = true;
-        ++m_totalBudgetExceededEvents;
+        SaturatingIncU64(m_totalBudgetExceededEvents);
     }
 }
 
@@ -205,11 +235,16 @@ bool DebugDrawCollector::PushLine2D(const DebugLine2D& line) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
+    if (!line.a.IsFinite() || !line.b.IsFinite()) {
+        return false;
+    }
     if (m_lines2DCount >= m_budget.maxLines2D) {
         RecordDrop();
         return false;
     }
-    m_lines2D[m_lines2DCount++] = line;
+    DebugLine2D sanitized = line;
+    sanitized.remainingSec = SanitizeDurationSec(line.remainingSec);
+    m_lines2D[m_lines2DCount++] = sanitized;
     return true;
 }
 
@@ -217,11 +252,16 @@ bool DebugDrawCollector::PushRect2D(const DebugRect2D& rect) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
+    if (!rect.rect.IsFinite() || rect.rect.size.x < 0.0f || rect.rect.size.y < 0.0f) {
+        return false;
+    }
     if (m_rects2DCount >= m_budget.maxRects2D) {
         RecordDrop();
         return false;
     }
-    m_rects2D[m_rects2DCount++] = rect;
+    DebugRect2D sanitized = rect;
+    sanitized.remainingSec = SanitizeDurationSec(rect.remainingSec);
+    m_rects2D[m_rects2DCount++] = sanitized;
     return true;
 }
 
@@ -229,11 +269,17 @@ bool DebugDrawCollector::PushCircle2D(const DebugCircle2D& circle) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
+    if (!IsFiniteCenterAndExtent(circle.center, circle.radius)) {
+        return false;
+    }
     if (m_circles2DCount >= m_budget.maxCircles2D) {
         RecordDrop();
         return false;
     }
-    m_circles2D[m_circles2DCount++] = circle;
+    DebugCircle2D sanitized = circle;
+    sanitized.segments = sanitized.segments < 3u ? 3u : sanitized.segments;
+    sanitized.remainingSec = SanitizeDurationSec(circle.remainingSec);
+    m_circles2D[m_circles2DCount++] = sanitized;
     return true;
 }
 
@@ -241,11 +287,16 @@ bool DebugDrawCollector::PushMarker2D(const DebugMarker2D& marker) noexcept {
     if (!m_initialized || !m_enabled) {
         return false;
     }
+    if (!IsFiniteCenterAndExtent(marker.center, marker.halfExtent)) {
+        return false;
+    }
     if (m_markers2DCount >= m_budget.maxMarkers2D) {
         RecordDrop();
         return false;
     }
-    m_markers2D[m_markers2DCount++] = marker;
+    DebugMarker2D sanitized = marker;
+    sanitized.remainingSec = SanitizeDurationSec(marker.remainingSec);
+    m_markers2D[m_markers2DCount++] = sanitized;
     return true;
 }
 
@@ -266,7 +317,7 @@ DebugDrawFrameStats DebugDrawCollector::Stats() const noexcept {
 
 bool DebugDraw2D::Line(Vec2 a, Vec2 b, ColorRGBA8 color, DebugDrawSpace space, uint64_t worldKey, uint32_t layer,
                        float durationSec) noexcept {
-    if (m_collector == nullptr) {
+    if (m_collector == nullptr || !a.IsFinite() || !b.IsFinite()) {
         return false;
     }
     DebugLine2D item{};
@@ -282,7 +333,7 @@ bool DebugDraw2D::Line(Vec2 a, Vec2 b, ColorRGBA8 color, DebugDrawSpace space, u
 
 bool DebugDraw2D::Rect(Rect2 rect, ColorRGBA8 color, bool filled, DebugDrawSpace space, uint64_t worldKey,
                        uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr) {
+    if (m_collector == nullptr || !rect.IsFinite() || rect.size.x < 0.0f || rect.size.y < 0.0f) {
         return false;
     }
     DebugRect2D item{};
@@ -298,13 +349,13 @@ bool DebugDraw2D::Rect(Rect2 rect, ColorRGBA8 color, bool filled, DebugDrawSpace
 
 bool DebugDraw2D::Circle(Vec2 center, float radius, ColorRGBA8 color, uint32_t segments, DebugDrawSpace space,
                          uint64_t worldKey, uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || !isfinite(radius) || radius < 0.0f) {
+    if (m_collector == nullptr || !IsFiniteCenterAndExtent(center, radius)) {
         return false;
     }
     DebugCircle2D item{};
     item.center = center;
     item.radius = radius;
-    item.segments = segments < 3 ? 3 : segments;
+    item.segments = segments < 3u ? 3u : segments;
     item.color = color;
     item.space = space;
     item.layer = layer;
@@ -315,7 +366,7 @@ bool DebugDraw2D::Circle(Vec2 center, float radius, ColorRGBA8 color, uint32_t s
 
 bool DebugDraw2D::WireframeMarker(Vec2 center, float halfExtent, ColorRGBA8 color, DebugDrawSpace space,
                                   uint64_t worldKey, uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || !isfinite(halfExtent) || halfExtent < 0.0f) {
+    if (m_collector == nullptr || !IsFiniteCenterAndExtent(center, halfExtent)) {
         return false;
     }
     DebugMarker2D item{};
@@ -331,17 +382,22 @@ bool DebugDraw2D::WireframeMarker(Vec2 center, float halfExtent, ColorRGBA8 colo
 
 bool DebugDraw2D::Polyline(Span<const Vec2> points, ColorRGBA8 color, bool closed, DebugDrawSpace space,
                            uint64_t worldKey, uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || points.Data() == nullptr || points.Size() < 2) {
+    if (m_collector == nullptr || points.Data() == nullptr || points.Size() < 2u) {
         return false;
     }
+    for (size_t i = 0u; i < points.Size(); ++i) {
+        if (!points[i].IsFinite()) {
+            return false;
+        }
+    }
     bool allOk = true;
-    for (size_t i = 0; i + 1 < points.Size(); ++i) {
-        if (!Line(points[i], points[i + 1], color, space, worldKey, layer, durationSec)) {
+    for (size_t i = 0u; i + 1u < points.Size(); ++i) {
+        if (!Line(points[i], points[i + 1u], color, space, worldKey, layer, durationSec)) {
             allOk = false;
         }
     }
-    if (closed && points.Size() >= 3) {
-        if (!Line(points[points.Size() - 1], points[0], color, space, worldKey, layer, durationSec)) {
+    if (closed && points.Size() >= 3u) {
+        if (!Line(points[points.Size() - 1u], points[0], color, space, worldKey, layer, durationSec)) {
             allOk = false;
         }
     }
@@ -350,22 +406,44 @@ bool DebugDraw2D::Polyline(Span<const Vec2> points, ColorRGBA8 color, bool close
 
 bool DebugDraw2D::Grid(Rect2 bounds, float cellSize, ColorRGBA8 color, DebugDrawSpace space, uint64_t worldKey,
                        uint32_t layer, float durationSec) noexcept {
-    if (m_collector == nullptr || bounds.IsEmpty() || !isfinite(cellSize) || !(cellSize > 0.0f) ||
-        !isfinite(bounds.position.x) || !isfinite(bounds.position.y) || !isfinite(bounds.size.x) ||
-        !isfinite(bounds.size.y)) {
+    if (m_collector == nullptr || bounds.IsEmpty() || !bounds.IsFinite() || !IsFiniteFloat(cellSize) ||
+        !(cellSize > 0.0f)) {
         return false;
     }
     bool allOk = true;
     const Vec2 end = bounds.End();
-    const uint32_t maxSteps = 4096;
-    uint32_t steps = 0;
-    for (float x = bounds.position.x; x <= end.x + 1e-4f && steps < maxSteps; x += cellSize, ++steps) {
+    const double startX = static_cast<double>(bounds.position.x);
+    const double startY = static_cast<double>(bounds.position.y);
+    const double endX = static_cast<double>(end.x);
+    const double endY = static_cast<double>(end.y);
+    const double step = static_cast<double>(cellSize);
+    const double eps = 1e-4;
+    const uint32_t maxSteps = 4096u;
+
+    for (uint32_t steps = 0u; steps < maxSteps; ++steps) {
+        const double xD = startX + static_cast<double>(steps) * step;
+        if (!(xD <= endX + eps)) {
+            break;
+        }
+        const float x = static_cast<float>(xD);
+        if (!IsFiniteFloat(x)) {
+            allOk = false;
+            break;
+        }
         if (!Line(Vec2(x, bounds.position.y), Vec2(x, end.y), color, space, worldKey, layer, durationSec)) {
             allOk = false;
         }
     }
-    steps = 0;
-    for (float y = bounds.position.y; y <= end.y + 1e-4f && steps < maxSteps; y += cellSize, ++steps) {
+    for (uint32_t steps = 0u; steps < maxSteps; ++steps) {
+        const double yD = startY + static_cast<double>(steps) * step;
+        if (!(yD <= endY + eps)) {
+            break;
+        }
+        const float y = static_cast<float>(yD);
+        if (!IsFiniteFloat(y)) {
+            allOk = false;
+            break;
+        }
         if (!Line(Vec2(bounds.position.x, y), Vec2(end.x, y), color, space, worldKey, layer, durationSec)) {
             allOk = false;
         }

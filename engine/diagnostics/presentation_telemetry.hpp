@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <limits>
 
 #include "diag_profile.hpp"
 #include "math/rect2.hpp"
@@ -47,12 +48,16 @@ struct TelemetryModeCapabilities {
     bool allowLowCostCounters = true;
 };
 
+[[nodiscard]] constexpr bool IsValidTelemetryMode(TelemetryMode mode) noexcept {
+    return mode == TelemetryMode::DevelopmentCorrectness || mode == TelemetryMode::DevelopmentCost ||
+           mode == TelemetryMode::Shipping;
+}
+
 [[nodiscard]] constexpr bool IsTelemetryModeAllowedInCurrentBuild(TelemetryMode mode) noexcept {
 #if NOVA_DIAG_IS_SHIPPING
     return mode == TelemetryMode::Shipping;
 #else
-    (void)mode;
-    return true;
+    return IsValidTelemetryMode(mode);
 #endif
 }
 
@@ -61,7 +66,7 @@ struct TelemetryModeCapabilities {
     (void)requested;
     return TelemetryMode::Shipping;
 #else
-    return requested;
+    return IsValidTelemetryMode(requested) ? requested : TelemetryMode::DevelopmentCost;
 #endif
 }
 
@@ -107,11 +112,19 @@ struct TargetOverdrawSummary {
         if (!active || widthPx == 0u || heightPx == 0u) {
             return MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
         }
-        const double targetAreaPx = static_cast<double>(widthPx) * static_cast<double>(heightPx);
-        if (!(targetAreaPx > 0.0)) {
+        const double maxFinite = std::numeric_limits<double>::max();
+        if (!(clippedAreaPx >= 0.0) || !(clippedAreaPx <= maxFinite)) {
             return MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
         }
-        return MetricValue::Available(clippedAreaPx / targetAreaPx, quadCount);
+        const double targetAreaPx = static_cast<double>(widthPx) * static_cast<double>(heightPx);
+        if (!(targetAreaPx > 0.0) || !(targetAreaPx <= maxFinite)) {
+            return MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
+        }
+        const double ratio = clippedAreaPx / targetAreaPx;
+        if (!(ratio >= 0.0) || !(ratio <= maxFinite)) {
+            return MetricValue::Unavailable(UnavailableReason::MissingMetric, 0u);
+        }
+        return MetricValue::Available((ratio == 0.0) ? 0.0 : ratio, quadCount);
     }
 };
 
@@ -138,6 +151,9 @@ public:
 
     [[nodiscard]] const TargetOverdrawSummary* FindTarget(uint32_t targetId) const noexcept;
     [[nodiscard]] size_t TargetCount() const noexcept { return m_targetCount; }
+    [[nodiscard]] const TargetOverdrawSummary* TargetAt(size_t index) const noexcept {
+        return index < m_targetCount ? &m_targets[index] : nullptr;
+    }
     [[nodiscard]] uint64_t TotalUnestimableCount() const noexcept { return m_totalUnestimableCount; }
 
 private:
