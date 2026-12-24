@@ -39,6 +39,9 @@ add_executable(nova_p24_enhanced_assembly_tests
     "${NOVA_ROOT}/engine/vfx/particle_buffer.cpp"
     "${NOVA_ROOT}/engine/vfx/emitter.cpp"
     "${NOVA_ROOT}/engine/vfx/vfx_system.cpp"
+    "${NOVA_ROOT}/engine/vfx/vfx_cpu_runtime.cpp"
+    "${NOVA_ROOT}/engine/vfx/vfx_plan.cpp"
+    "${NOVA_ROOT}/engine/vfx/data/nef1_reader.cpp"
 )
 target_compile_definitions(nova_p24_enhanced_assembly_tests PRIVATE
     NOVA_VFX_SEPARATE_DATA_LOADER_TU=1
@@ -89,6 +92,9 @@ if(NOVA_BUILD_P24_D3D12_HW)
         "${NOVA_ROOT}/engine/vfx/particle_buffer.cpp"
         "${NOVA_ROOT}/engine/vfx/emitter.cpp"
         "${NOVA_ROOT}/engine/vfx/vfx_system.cpp"
+        "${NOVA_ROOT}/engine/vfx/vfx_cpu_runtime.cpp"
+        "${NOVA_ROOT}/engine/vfx/vfx_plan.cpp"
+        "${NOVA_ROOT}/engine/vfx/data/nef1_reader.cpp"
     )
     target_compile_definitions(nova_p24_d3d12_compute_draw_tests PRIVATE
         NOVA_VFX_SEPARATE_DATA_LOADER_TU=1

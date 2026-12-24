@@ -406,25 +406,6 @@ def compile_slang_dxil(
     return hashlib.sha256(raw).hexdigest()
 
 
-def _write_cmake_wrapper(wrapper_dir: Path, repo_root: Path) -> Path:
-    wrapper_dir.mkdir(parents=True, exist_ok=True)
-    p18_src = (repo_root / "tests/presentation/P18").as_posix()
-    platform_core_src = (repo_root / "engine/platform/core").as_posix()
-    cmake_text = (
-        "cmake_minimum_required(VERSION 3.22)\n"
-        "project(NovaPresentationP18D3D12HwWrapper LANGUAGES C CXX)\n"
-        "if(MSVC)\n"
-        '    string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")\n'
-        "endif()\n"
-        f'add_subdirectory("{p18_src}" "${{CMAKE_BINARY_DIR}}/p18_sub")\n'
-        "if(NOT TARGET nova_platform_core)\n"
-        f'    add_subdirectory("{platform_core_src}" "${{CMAKE_BINARY_DIR}}/platform_core_build")\n'
-        "endif()\n"
-    )
-    (wrapper_dir / "CMakeLists.txt").write_text(cmake_text, encoding="utf-8")
-    return wrapper_dir
-
-
 def _parse_kv_line(lines: list[str], prefix: str) -> dict[str, str]:
     for line in lines:
         if line.startswith(prefix):
@@ -601,12 +582,12 @@ def main() -> int:
     if build_dir.exists() and not args.no_clean:
         shutil.rmtree(build_dir)
 
-    wrapper_src = _write_cmake_wrapper(out_dir / "_cmake_wrap", REPO_ROOT)
+    p18_src = REPO_ROOT / "tests/presentation/P18"
     cfg = _run_checked(
         [
             "cmake",
             "-S",
-            str(wrapper_src),
+            str(p18_src),
             "-B",
             str(build_dir),
             "-G",

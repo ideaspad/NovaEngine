@@ -73,6 +73,9 @@ option(NOVA_P18_USE_AGILITY_SDK "Export Agility SDK 1.614.1 symbols when D3D12Co
 if(NOVA_BUILD_P18_D3D12_HW)
     set(NOVA_TARGET "windows" CACHE STRING "" FORCE)
     set(NOVA_BACKEND "D3D12" CACHE STRING "" FORCE)
+    if(NOT TARGET nova_platform_core)
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/platform/core" "${CMAKE_BINARY_DIR}/platform_core_build")
+    endif()
     add_subdirectory("${NOVA_REPO_ROOT}/engine/rendering/rhi/backends/d3d12" "${CMAKE_BINARY_DIR}/d3d12_build")
     add_subdirectory("${NOVA_REPO_ROOT}/shells/windows_dx12" "${CMAKE_BINARY_DIR}/win_dx12_shell_build")
 
