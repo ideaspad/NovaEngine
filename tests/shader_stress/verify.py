@@ -3,20 +3,23 @@
 Runs end-to-end against the real installed Slang + Vulkan SDK (spirv-val, spirv-cross,
 glslangValidator) without mocks and without modifying tools/shader_compiler/.
 """
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import random
 import re
 import shutil
-import sys
+import stat
 from tempfile import TemporaryDirectory, mkdtemp
 import time
-
-sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER_DIR = ROOT / "tools/shader_compiler"
@@ -45,12 +48,175 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def _is_root_path(path: Path) -> bool:
+    return path == path.parent or (bool(path.anchor) and path == Path(path.anchor)) or len(path.parts) <= 1
+
+
+def _reject_reparse_ancestors(path: Path) -> None:
+    anchor = Path(path.anchor) if path.anchor else None
+    for ancestor in (path, *path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if _is_root_path(ancestor):
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {ancestor}")
+
+
+def validate_output_dir(raw_output, repo_root: Path = ROOT) -> Path:
+    if not isinstance(raw_output, (str, Path)):
+        raise ValueError("--output must be a path string or Path")
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError("--output contains NUL, control, or surrogate characters")
+    if text.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+        raise ValueError(f"--output must not use device path prefix: {raw_output}")
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    if raw_path.is_absolute():
+        cur = Path(raw_path.anchor)
+        walk_parts = raw_path.parts[1:] if raw_path.anchor else raw_path.parts
+    elif os.name == "nt" and not raw_path.drive and raw_path.root:
+        cur = Path(Path.cwd().anchor)
+        walk_parts = raw_path.parts[1:]
+    else:
+        cwd = Path.cwd()
+        _reject_reparse_ancestors(cwd)
+        cur = cwd
+        walk_parts = raw_path.parts
+
+    for part in walk_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            if not _is_root_path(cur) and _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {cur}")
+        else:
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {cur}")
+            try:
+                st_cur = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                st_cur = None
+            if st_cur is not None and not stat.S_ISDIR(st_cur.st_mode):
+                raise ValueError(f"--output path or ancestor exists and is not a directory: {cur}")
+
+    normalized = Path(os.path.abspath(text))
+    if _is_root_path(normalized):
+        raise ValueError(f"--output must not be a drive or filesystem root: {normalized}")
+    _reject_reparse_ancestors(normalized)
+    try:
+        st = os.lstat(normalized)
+    except (FileNotFoundError, NotADirectoryError):
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {normalized}")
+
+    resolved = normalized.resolve()
+    if _is_root_path(resolved):
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+    roots = [repo_root.resolve()]
+    if repo_root.parent != repo_root and (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        for candidate in (normalized, resolved):
+            if candidate.is_relative_to(root) or root.is_relative_to(candidate):
+                raise ValueError(f"--output must be outside the repository ({root}): {candidate}")
+    return resolved
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _strict_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float not allowed: {token!r}")
+    return value
+
+
+def strict_json_loads(raw):
+    if isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+        if data.startswith(b"\xef\xbb\xbf"):
+            raise ValueError("UTF-8 BOM is not allowed in JSON")
+        if b"\x00" in data:
+            raise ValueError("NUL byte is not allowed in JSON")
+        text = data.decode("utf-8", errors="strict")
+    elif isinstance(raw, str):
+        if raw.startswith("\ufeff"):
+            raise ValueError("UTF-8 BOM is not allowed in JSON")
+        if "\x00" in raw:
+            raise ValueError("NUL byte is not allowed in JSON")
+        text = raw
+    else:
+        raise TypeError("JSON input must be str or bytes")
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_strict_json_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent=2) -> str:
+    return json.dumps(obj, indent=indent, allow_nan=False)
+
+
 def tree(folder):
-    return {
-        path.relative_to(folder).as_posix(): digest(path.read_bytes())
-        for path in sorted(folder.rglob("*"))
-        if path.is_file()
-    }
+    root = Path(folder)
+    entries = {}
+    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+        check(not _is_reparse_point(path), f"symlink or junction not allowed in tree: {path}")
+        if path.is_file():
+            entries[path.relative_to(root).as_posix()] = digest(path.read_bytes())
+    return entries
 
 
 def expect_failure(errors, name, invoke, *, code=None, allowed_codes=None, position=None, contains=()):
@@ -212,7 +378,7 @@ def verify_cross_target_reflection(tools, products, scratch_dir):
         mod_dir.mkdir(parents=True, exist_ok=True)
         (mod_dir / "module.spv").write_bytes(product.spirv)
         tools.run("spirv-val", ["--target-env", "vulkan1.1", "module.spv"], mod_dir, req["source"])
-        raw = json.loads(tools.run("spirv-cross", ["module.spv", "--reflect"], mod_dir, req["source"]))
+        raw = strict_json_loads(tools.run("spirv-cross", ["module.spv", "--reflect"], mod_dir, req["source"]))
 
         entries = [(ep["name"], ep["mode"]) for ep in raw["entryPoints"]]
         check(entries == [(req["entry"], STAGES[stage])], f"{req['shaderId']}: entry/stage mismatch {entries}")
@@ -815,7 +981,7 @@ def run_negative_suite(compiler, tools, alt_root, parity_glsl_vert_product):
 def verify_tamper_resistance(source_pkg, tamper_dir):
     """Copy a published package and verify every single artifact/index tamper is rejected."""
     shutil.copytree(source_pkg, tamper_dir)
-    index = json.loads((tamper_dir / INDEX).read_bytes())
+    index = strict_json_loads((tamper_dir / INDEX).read_bytes())
     shader_id = "parity_slang"
     variant_key = sorted(index["variants"][shader_id])[0]
     record = index["variants"][shader_id][variant_key]
@@ -835,7 +1001,7 @@ def verify_tamper_resistance(source_pkg, tamper_dir):
 
     index_path = tamper_dir / INDEX
     orig_index = index_path.read_bytes()
-    mutated = json.loads(orig_index)
+    mutated = strict_json_loads(orig_index)
     mutated["variants"][shader_id][variant_key]["spirvSha256"] = "f" * 64
     index_path.write_bytes(canonical(mutated))
     expect_failure(
@@ -857,11 +1023,12 @@ def verify_tamper_resistance(source_pkg, tamper_dir):
 
 def exercise(output):
     t0 = time.perf_counter()
-    output = output.resolve()
-    check(not output.is_relative_to(ROOT), "choose an output directory outside GameEngine")
+    output = validate_output_dir(output, ROOT)
     output.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(output):
+        raise ValueError(f"--output must not be a symlink or NTFS junction: {output}")
     run = Path(mkdtemp(prefix="run-", dir=output))
-    os.environ.update(TEMP=str(run), TMP=str(run), TMPDIR=str(run))
+    os.environ.update(TEMP=str(run), TMP=str(run), TMPDIR=str(run), PYTHONDONTWRITEBYTECODE="1")
 
     tools = Toolchain()
     requests = build_stress_requests()
@@ -1044,8 +1211,12 @@ def exercise(output):
         },
         "refusals": all_refusals,
     }
-    (run / "report.json").write_bytes(canonical(report))
-    (output / "latest.json").write_bytes(canonical({"directory": run.name, "report": report}))
+    report_bytes = canonical(report)
+    strict_json_loads(report_bytes)
+    (run / "report.json").write_bytes(report_bytes)
+    latest_bytes = canonical({"directory": run.name, "report": report})
+    strict_json_loads(latest_bytes)
+    (output / "latest.json").write_bytes(latest_bytes)
     print(
         f"PASS shader_stress in {total_sec}s: {len(prod_a)} modules ({refl_stats['esModules']} ES 300, "
         f"{refl_stats['linkedPairs']} linked pairs), 2x cold builds (canonical vs shuffled+alt_root) SHA-256 identical, "
@@ -1058,4 +1229,9 @@ def exercise(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    exercise(parser.parse_args().output)
+    parsed_args = parser.parse_args()
+    try:
+        validated_output = validate_output_dir(parsed_args.output, ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
+    exercise(validated_output)

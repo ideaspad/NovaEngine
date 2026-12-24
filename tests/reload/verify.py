@@ -9,14 +9,19 @@ All artifacts stay under --output (default C:/AA/.temp/NovaEngine/TASK-005-03/re
 """
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -49,6 +54,191 @@ def wrap_command(command):
     if os.name == "nt" and values and values[0].lower().endswith((".bat", ".cmd")):
         return ["cmd", "/c", *values]
     return values
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            if is_junction():
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def _is_root_path(path: Path) -> bool:
+    return path == path.parent or (bool(path.anchor) and path == Path(path.anchor)) or len(path.parts) <= 1
+
+
+def _reject_reparse_ancestors(path: Path) -> None:
+    anchor = Path(path.anchor) if path.anchor else None
+    for ancestor in (path, *path.parents):
+        if anchor is not None and ancestor == anchor:
+            break
+        if _is_root_path(ancestor):
+            break
+        if sys.platform == "darwin" and str(ancestor) in ("/var", "/tmp", "/etc"):
+            continue
+        if _is_reparse_point(ancestor):
+            raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {ancestor}")
+
+
+def validate_output_dir(raw_output: Path | str, repo_root: Path = ROOT) -> Path:
+    if not isinstance(raw_output, (str, Path)):
+        raise ValueError("--output must be a path string or Path")
+    text = str(raw_output)
+    if not text or not text.strip():
+        raise ValueError("--output must be a non-empty path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError("--output contains NUL, control, or surrogate characters")
+    if text.startswith(("\\\\?\\", "\\\\.\\", "//?/", "//./")):
+        raise ValueError(f"--output must not use device path prefix: {raw_output}")
+    raw_path = Path(text)
+    if raw_path.drive and not raw_path.root:
+        raise ValueError(f"--output must not be a drive-relative path: {raw_output}")
+    non_drive = raw_path.parts[1:] if raw_path.drive else raw_path.parts
+    if any(":" in part for part in non_drive):
+        raise ValueError(f"--output contains invalid colon or alternate data stream: {raw_output}")
+
+    if raw_path.is_absolute():
+        cur = Path(raw_path.anchor)
+        walk_parts = raw_path.parts[1:] if raw_path.anchor else raw_path.parts
+    elif os.name == "nt" and not raw_path.drive and raw_path.root:
+        cur = Path(Path.cwd().anchor)
+        walk_parts = raw_path.parts[1:]
+    else:
+        cwd = Path.cwd()
+        _reject_reparse_ancestors(cwd)
+        cur = cwd
+        walk_parts = raw_path.parts
+
+    for part in walk_parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            if not _is_root_path(cur) and _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {cur}")
+        else:
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+                continue
+            if _is_reparse_point(cur):
+                raise ValueError(f"--output must not be or traverse a symlink or NTFS junction: {cur}")
+            try:
+                st_cur = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                st_cur = None
+            if st_cur is not None and not stat.S_ISDIR(st_cur.st_mode):
+                raise ValueError(f"--output path or ancestor exists and is not a directory: {cur}")
+
+    normalized = Path(os.path.abspath(text))
+    if _is_root_path(normalized):
+        raise ValueError(f"--output must not be a drive or filesystem root: {normalized}")
+    _reject_reparse_ancestors(normalized)
+    try:
+        st = os.lstat(normalized)
+    except (FileNotFoundError, NotADirectoryError):
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"--output exists and is not a directory: {normalized}")
+
+    resolved = normalized.resolve()
+    if _is_root_path(resolved):
+        raise ValueError(f"--output resolves to a drive or filesystem root: {resolved}")
+    roots = [repo_root.resolve()]
+    if repo_root.parent != repo_root and (repo_root.parent / ".git").exists():
+        roots.append(repo_root.parent.resolve())
+    for root in roots:
+        for candidate in (normalized, resolved):
+            if candidate.is_relative_to(root) or root.is_relative_to(candidate):
+                raise ValueError(f"--output must be outside the repository ({root}): {candidate}")
+    return resolved
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _strict_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float not allowed: {token!r}")
+    return value
+
+
+def strict_json_loads(raw):
+    if isinstance(raw, (bytes, bytearray)):
+        data = bytes(raw)
+        if data.startswith(b"\xef\xbb\xbf"):
+            raise ValueError("UTF-8 BOM is not allowed in JSON")
+        if b"\x00" in data:
+            raise ValueError("NUL byte is not allowed in JSON")
+        text = data.decode("utf-8", errors="strict")
+    elif isinstance(raw, str):
+        if raw.startswith("\ufeff"):
+            raise ValueError("UTF-8 BOM is not allowed in JSON")
+        if "\x00" in raw:
+            raise ValueError("NUL byte is not allowed in JSON")
+        text = raw
+    else:
+        raise TypeError("JSON input must be str or bytes")
+    return json.loads(
+        text,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_strict_json_float,
+    )
+
+
+def strict_json_dumps(obj, *, indent=2) -> str:
+    return json.dumps(obj, indent=indent, allow_nan=False)
+
+
+def _validate_timeout(timeout) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"subprocess timeout must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
+def _validate_cmd(cmd) -> list[str]:
+    if isinstance(cmd, (str, bytes, bytearray)) or not isinstance(cmd, (list, tuple)) or not cmd:
+        raise ValueError("subprocess command must be a non-empty sequence of strings")
+    values = [str(item) for item in cmd]
+    if not values[0].strip() or "\x00" in values[0]:
+        raise ValueError(f"invalid subprocess executable: {values[0]!r}")
+    for item in values[1:]:
+        if "\x00" in item:
+            raise ValueError(f"invalid subprocess argument containing NUL: {item!r}")
+    return values
+
+
+def _child_env(env) -> dict[str, str]:
+    child = dict(os.environ if env is None else env)
+    child["PYTHONDONTWRITEBYTECODE"] = "1"
+    return child
 
 
 def which_tool(name, env):
@@ -142,10 +332,19 @@ def build_env(out):
 
 
 def run_logged(logs_dir, name, command, cwd, env, timeout=300):
-    values = wrap_command(command)
+    values = _validate_cmd(wrap_command(command))
+    valid_timeout = _validate_timeout(timeout)
+    run_env = _child_env(env)
     readable = subprocess.list2cmdline(values) if os.name == "nt" else " ".join(values)
     try:
-        completed = subprocess.run(values, cwd=str(cwd), env=env, capture_output=True, timeout=timeout)
+        completed = subprocess.run(
+            values,
+            cwd=str(cwd),
+            env=run_env,
+            shell=False,
+            capture_output=True,
+            timeout=valid_timeout,
+        )
         stdout = completed.stdout.decode("utf-8", "replace")
         stderr = completed.stderr.decode("utf-8", "replace")
         code = completed.returncode
@@ -283,7 +482,7 @@ def build_direct_empp(logs_dir, build, env):
         if code != 0:
             return False, f"link {target}: {(stderr + stdout)[-1200:]}"
 
-    (build / "compile_commands.json").write_text(json.dumps(compile_db, indent=2) + "\n", encoding="utf-8", newline="\n")
+    (build / "compile_commands.json").write_text(strict_json_dumps(compile_db, indent=2) + "\n", encoding="utf-8", newline="\n")
     return True, ""
 
 
@@ -292,12 +491,17 @@ def main():
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--skip-repo-checks", action="store_true")
     args = parser.parse_args()
-    out = args.output.resolve()
-    if out.is_relative_to(ROOT):
-        parser.error("--output must be outside the repository")
+    try:
+        out = validate_output_dir(args.output, ROOT)
+    except ValueError as exc:
+        parser.error(str(exc))
     out.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_point(out):
+        parser.error(f"--output must not be a symlink or NTFS junction: {out}")
     for name in ("wasm", "header_probes", "logs", "outputs"):
         target = out / name
+        if _is_reparse_point(target):
+            parser.error(f"output subdirectory must not be a symlink or NTFS junction: {target}")
         if target.exists():
             shutil.rmtree(target)
     logs_dir = out / "logs"
@@ -305,7 +509,7 @@ def main():
     (out / "outputs").mkdir(parents=True, exist_ok=True)
     env = build_env(out)
     before = snapshot_sources()
-    (out / "sources_before.json").write_text(json.dumps(before, indent=2), encoding="utf-8", newline="\n")
+    (out / "sources_before.json").write_text(strict_json_dumps(before, indent=2), encoding="utf-8", newline="\n")
 
     checks = []
     failures = []
@@ -449,7 +653,7 @@ def main():
 
         commands_path = build / "compile_commands.json"
         if commands_path.is_file():
-            commands = json.loads(commands_path.read_text(encoding="utf-8"))
+            commands = strict_json_loads(commands_path.read_text(encoding="utf-8"))
             own_sources = {}
             for item in commands:
                 source = Path(item["file"]).resolve()
@@ -492,7 +696,7 @@ def main():
                    f"wasm link map {target} only foundation+reflection+script_reload ({libs})")
             if extra or forbidden is not None:
                 failures.append(f"{target} unexpected Nova libraries: {extra}")
-        (out / "outputs" / "wasm_link_maps.json").write_text(json.dumps(link_maps, indent=2) + "\n",
+        (out / "outputs" / "wasm_link_maps.json").write_text(strict_json_dumps(link_maps, indent=2) + "\n",
                                                             encoding="utf-8")
 
         normalised[abi] = {}
@@ -519,12 +723,12 @@ def main():
                 [node, "-e", WASM_IMPORTS_SCRIPT, wasm_path], out, env)
             modules = []
             try:
-                imports = json.loads(imports_out)
+                imports = strict_json_loads(imports_out)
                 modules = sorted(set(item.get("module", "") for item in imports))
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, TypeError):
                 modules = []
             (out / "outputs" / f"{abi}_{target}.wasm_imports.json").write_text(
-                json.dumps(modules) + "\n", encoding="utf-8")
+                strict_json_dumps(modules, indent=None) + "\n", encoding="utf-8")
             allowed_modules = {"env", "wasi_snapshot_preview1"}
             record(imports_code == 0 and bool(modules) and set(modules) <= allowed_modules,
                    f"{abi} {target} wasm imports restricted to env/wasi ({modules})")
@@ -601,8 +805,9 @@ def main():
             "engine/scripting/scripting.hpp ScriptGroup is single-group/state-block based and was read for contract alignment; nova_script_reload links only foundation+reflection and does not modify existing scripting sources.",
         ],
     }
-    (out / "verification_summary.json").write_text(json.dumps(summary, indent=2) + "\n",
-                                                   encoding="utf-8", newline="\n")
+    summary_text = strict_json_dumps(summary, indent=2) + "\n"
+    strict_json_loads(summary_text)
+    (out / "verification_summary.json").write_text(summary_text, encoding="utf-8", newline="\n")
     print("----")
     print(f"checks={summary['checks_passed']}/{summary['checks_total']} failures={len(failures)}")
     print(f"summary={out / 'verification_summary.json'}")
