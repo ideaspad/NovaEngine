@@ -1,6 +1,7 @@
 #include "detail.hpp"
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 #include <stdio.h>
+#include <string.h>
 
 namespace nova::probe::detail {
 using namespace script;
@@ -10,61 +11,80 @@ namespace {
 struct Parser {
     StringView src;
     size_t pos = 0;
-    static bool Word(char c) {
+    static bool Word(char c) noexcept {
         return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
     }
-    void Space() {
-        while (pos < src.Size() && strchr(" \t\r\n", src[pos])) {
+    static bool IsSpace(char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    }
+    void Space() noexcept {
+        if (src.Data() == nullptr) {
+            return;
+        }
+        while (pos < src.Size() && IsSpace(src[pos])) {
             ++pos;
         }
     }
-    bool Take(StringView s) {
+    bool Take(StringView s) noexcept {
+        if (s.Size() == 0 || s.Data() == nullptr || (src.Size() > 0 && src.Data() == nullptr)) {
+            return false;
+        }
         Space();
+        if (pos > src.Size() || src.Size() - pos < s.Size()) {
+            return false;
+        }
         if (!StringView(src.Data() + pos, src.Size() - pos).StartsWith(s)) {
             return false;
         }
-        size_t end = pos + s.Size();
+        const size_t end = pos + s.Size();
         if (Word(s[s.Size() - 1]) && end < src.Size() && Word(src[end])) {
             return false;
         }
         pos = end;
         return true;
     }
-    bool Number(int& result, int max) {
+    bool Number(int& result, int max) noexcept {
+        if (max < 0 || (src.Size() > 0 && src.Data() == nullptr)) {
+            return false;
+        }
         Space();
-        size_t first = pos;
-        int value = 0;
+        const size_t first = pos;
+        int64_t value = 0;
         while (pos < src.Size() && src[pos] >= '0' && src[pos] <= '9') {
-            value = value * 10 + src[pos] - '0';
-            if (value > max || (pos > first && src[first] == '0')) {
+            value = value * 10 + static_cast<int64_t>(src[pos] - '0');
+            if (value > static_cast<int64_t>(max) || (pos > first && src[first] == '0')) {
                 return false;
             }
             ++pos;
         }
-        result = value;
-        return pos > first;
+        if (pos == first) {
+            return false;
+        }
+        result = static_cast<int>(value);
+        return true;
     }
-    bool End() {
+    bool End() noexcept {
         Space();
         return pos == src.Size();
     }
-    bool LineBreak() {
-        size_t first = pos;
+    bool LineBreak() noexcept {
+        const size_t first = pos;
         Space();
-        return pos > first && memchr(src.Data() + first, '\n', pos - first);
+        return pos > first && src.Data() != nullptr && memchr(src.Data() + first, '\n', pos - first) != nullptr;
     }
-    bool Script(int& factor) {
+    bool Script(int& factor) noexcept {
         const char* prefix[] = {"options", "gen2", "require", "nova_host", "[", "export",     "]", "def",  "hit", "(",
                                 "var",     "host", ":",       "HostState", ";", "delta",      ":", "int",  ")",   ":",
                                 "int",     "{",    "let",     "score",     "=", "read_field", "(", "host", ",",   "7",
                                 ")",       "+",    "delta",   "*"};
         for (auto token : prefix) {
-            bool directive = StringView(token) == "gen2" || StringView(token) == "nova_host";
+            const bool directive = StringView(token) == "gen2" || StringView(token) == "nova_host";
             if (!Take(token) || (directive && !LineBreak())) {
                 return false;
             }
         }
-        if (!Number(factor, 999) || !LineBreak()) {
+        int parsedFactor = 0;
+        if (!Number(parsedFactor, 999) || !LineBreak()) {
             return false;
         }
         const char* tail[] = {"write_field", "(", "host", ",", "7", ",", "score", ")", "return", "score", "}"};
@@ -73,23 +93,36 @@ struct Parser {
                 return false;
             }
         }
-        return End();
+        if (!End()) {
+            return false;
+        }
+        factor = parsedFactor;
+        return true;
     }
-    bool Ui(Patch& patch) {
+    bool Ui(bool& outBindScore) noexcept {
         if (!Take("<rml><body><span id=\"score\">")) {
             return false;
         }
+        bool bindScore = false;
         if (Take("{{score}}")) {
-            patch.bindScore = true;
+            bindScore = true;
         } else if (Take("0")) {
-            patch.bindScore = false;
+            bindScore = false;
         } else {
             return false;
         }
-        return Take("</span><button id=\"hit\">Hit</button></body></rml>") && End();
+        if (!Take("</span><button id=\"hit\">Hit</button></body></rml>") || !End()) {
+            return false;
+        }
+        outBindScore = bindScore;
+        return true;
     }
-    void Location(Diagnostic& d) {
-        for (size_t i = 0; i < pos; ++i) {
+    void Location(Diagnostic& d) const noexcept {
+        if (src.Data() == nullptr) {
+            return;
+        }
+        const size_t limit = pos < src.Size() ? pos : src.Size();
+        for (size_t i = 0; i < limit; ++i) {
             if (src[i] == '\n') {
                 ++d.line;
                 d.column = 1;
@@ -105,11 +138,11 @@ struct RuleContext final : ScriptContext {
         : ScriptContext(a, version, key), factor(n) {}
     Result<int32_t> Invoke(HostState host, ScriptStateBlock& state, int32_t delta,
                            ScriptDiagnostic&) noexcept override {
-        int field = state.Index(7);
-        if (field < 0 || host.owner.world != world || !host.Resolve()) {
+        const int field = state.Index(7);
+        if (field < 0 || field >= static_cast<int>(script::kFields) || host.owner.world != world || !host.Resolve()) {
             return script::Fail(ErrorCode::InvalidHandle, "score owner");
         }
-        int64_t value = int64_t(delta) * factor + state.fields[field].value;
+        const int64_t value = int64_t(delta) * factor + state.fields[field].value;
         if (value > INT32_MAX || value < INT32_MIN) {
             return script::Fail(ErrorCode::Overflow, "score");
         }
@@ -128,6 +161,10 @@ struct RuleLanguage final : IScriptLanguage {
     }
     Result<ScriptContext*> Prepare(const ScriptAsset& a, uint64_t version, WorldKey key,
                                    ScriptDiagnostic&) noexcept override {
+        if (a.source.Data() == nullptr || a.source.Size() == 0 || a.source.Size() > kMaxBytes ||
+            memchr(a.source.Data(), 0, a.source.Size()) != nullptr) {
+            return script::Fail(ErrorCode::InvalidEncoding, "invalid score rule source");
+        }
         int factor = 0;
         if (!Parser{a.source}.Script(factor)) {
             return script::Fail(ErrorCode::CompileFailed, "expected int score rule");
@@ -139,7 +176,10 @@ struct RuleLanguage final : IScriptLanguage {
         return ctx;
     }
 };
-void Digest(uint64_t& digest, StringView bytes) {
+void Digest(uint64_t& digest, StringView bytes) noexcept {
+    if (bytes.Data() == nullptr) {
+        return;
+    }
     for (size_t i = 0; i < bytes.Size(); ++i) {
         digest = (digest ^ uint8_t(bytes[i])) * 1099511628211ull;
     }
@@ -157,7 +197,7 @@ ScriptAsset Asset(IScriptLanguage& lang, StringView source) {
 
 CompileCheckReport Validate(Span<const FileUpdate> files, Patch& patch, IScriptLanguage& lang, WorldKey key) {
     CompileCheckReport report;
-    if (!files.Size() || files.Size() > kMaxFiles) {
+    if (files.Data() == nullptr || !files.Size() || files.Size() > kMaxFiles) {
         report.diagnostics[0] = {"<batch>", 1, 1, ErrorCode::QuotaExceeded, "expected 1..4 patch files"};
         report.count = 1;
         return report;
@@ -178,7 +218,10 @@ CompileCheckReport Validate(Span<const FileUpdate> files, Patch& patch, IScriptL
         } else if (!source.Size() || source.Size() > kMaxBytes) {
             reason = "expected 1..4096 bytes";
             code = ErrorCode::QuotaExceeded;
-        } else if (memchr(source.Data(), 0, source.Size())) {
+        } else if (source.Data() == nullptr) {
+            reason = "null source buffer";
+            code = ErrorCode::InvalidArgument;
+        } else if (memchr(source.Data(), 0, source.Size()) != nullptr) {
             reason = "embedded NUL";
             code = ErrorCode::InvalidEncoding;
         } else if (path == "res://patch/game.das") {
@@ -191,31 +234,44 @@ CompileCheckReport Validate(Span<const FileUpdate> files, Patch& patch, IScriptL
                 if (compiled) {
                     delete compiled.Value();
                     memcpy(patch.source, source.Data(), source.Size());
-                    patch.source[source.Size()] = 0;
+                    patch.source[source.Size()] = '\0';
                     patch.script = true;
                     ok = true;
                 } else {
                     parser.pos = 0;
                     d.line = diagnostic.error.position ? diagnostic.error.position : 1;
                     d.column = diagnostic.column ? diagnostic.column : 1;
-                    if (*diagnostic.detail) {
+                    diagnostic.detail[sizeof(diagnostic.detail) - 1] = '\0';
+                    if (diagnostic.detail[0] != '\0') {
                         snprintf(d.message, sizeof d.message, "%s", diagnostic.detail);
                     }
                 }
             }
         } else if (path == "res://patch/hud.rml") {
-            ok = parser.Ui(patch);
+            bool bindScore = patch.bindScore;
+            ok = parser.Ui(bindScore);
+            if (ok) {
+                patch.bindScore = bindScore;
+            }
             reason = "expected score span and hit button";
             code = ErrorCode::CompileFailed;
         } else if (path == "res://patch/hud.rcss") {
+            int left = patch.left;
             ok = parser.Take("#hit") && parser.Take("{") && parser.Take("left") && parser.Take(":") &&
-                 parser.Number(patch.left, 999) && parser.Take("px") && parser.Take(";") && parser.Take("}") &&
+                 parser.Number(left, 999) && parser.Take("px") && parser.Take(";") && parser.Take("}") &&
                  parser.End();
+            if (ok) {
+                patch.left = left;
+            }
             reason = "expected #hit left in pixels";
             code = ErrorCode::CompileFailed;
         } else if (path == "res://patch/game.json") {
-            ok = parser.Take("{") && parser.Take("\"delta\"") && parser.Take(":") && parser.Number(patch.delta, 100) &&
+            int delta = patch.delta;
+            ok = parser.Take("{") && parser.Take("\"delta\"") && parser.Take(":") && parser.Number(delta, 100) &&
                  parser.Take("}") && parser.End();
+            if (ok) {
+                patch.delta = delta;
+            }
             reason = "expected delta integer in [0,100]";
             code = ErrorCode::CompileFailed;
         }
@@ -226,10 +282,13 @@ CompileCheckReport Validate(Span<const FileUpdate> files, Patch& patch, IScriptL
         }
         parser.Location(d);
         d.code = code;
-        size_t n = path.Size() < sizeof(d.file) - 1 ? path.Size() : sizeof(d.file) - 1;
-        if (n) {
+        const size_t n = (path.Data() != nullptr)
+                             ? (path.Size() < sizeof(d.file) - 1 ? path.Size() : sizeof(d.file) - 1)
+                             : 0u;
+        if (n > 0) {
             memcpy(d.file, path.Data(), n);
         }
+        d.file[n] = '\0';
         if (!*d.message) {
             snprintf(d.message, sizeof d.message, "%s", reason);
         }

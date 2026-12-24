@@ -1,5 +1,6 @@
 #include "png_decoder_2d.hpp"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <utility>
@@ -7,9 +8,30 @@
 namespace nova::runtime2d::detail {
 namespace {
 
-inline constexpr uint32_t kMaxPngDimension = 4096u;
-inline constexpr size_t kMaxPngFileBytes = 32u * 1024u * 1024u;
-inline constexpr size_t kMaxInflatedBytes = 64u * 1024u * 1024u;
+inline constexpr uint32_t kMaxPngChunkLength = 0x7FFFFFFFu;
+// RFC 1951 theoretical maximum DEFLATE expansion ratio (258 bytes per 2-bit match = 1032:1).
+inline constexpr uint64_t kMaxDeflateExpansionRatio = 1032ull;
+
+[[nodiscard]] bool CheckedAddSize(size_t a, size_t b, size_t& out) noexcept {
+    if (b > SIZE_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] bool CheckedMulSize(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > SIZE_MAX / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] bool IsAsciiLetter(uint8_t c) noexcept {
+    return (c >= static_cast<uint8_t>('A') && c <= static_cast<uint8_t>('Z')) ||
+           (c >= static_cast<uint8_t>('a') && c <= static_cast<uint8_t>('z'));
+}
 
 [[nodiscard]] bool ResizeBytes(Array<uint8_t>& arr, size_t newSize) noexcept {
     if (newSize <= arr.Size()) {
@@ -29,18 +51,30 @@ inline constexpr size_t kMaxInflatedBytes = 64u * 1024u * 1024u;
     return true;
 }
 
-[[nodiscard]] bool AppendBytes(Array<uint8_t>& arr, const uint8_t* src, size_t n) noexcept {
+[[nodiscard]] bool AppendBytes(Array<uint8_t>& arr, const uint8_t* src, size_t n, size_t maxBytes) noexcept {
     if (n == 0u) {
         return true;
     }
+    if (src == nullptr || arr.Size() > maxBytes || n > maxBytes - arr.Size()) {
+        return false;
+    }
     const size_t needed = arr.Size() + n;
     if (needed > arr.Capacity()) {
-        size_t nextCap = arr.Capacity() > 0u ? arr.Capacity() * 2u : 1024u;
+        size_t nextCap = arr.Capacity() > 0u ? arr.Capacity() : 1024u;
         while (nextCap < needed) {
+            if (nextCap > maxBytes / 2u) {
+                nextCap = maxBytes;
+                break;
+            }
             nextCap *= 2u;
         }
+        if (nextCap > maxBytes) {
+            nextCap = maxBytes;
+        }
         if (!arr.Reserve(nextCap)) {
-            return false;
+            if (nextCap <= needed || !arr.Reserve(needed)) {
+                return false;
+            }
         }
     }
     for (size_t i = 0u; i < n; ++i) {
@@ -49,6 +83,30 @@ inline constexpr size_t kMaxInflatedBytes = 64u * 1024u * 1024u;
         }
     }
     return true;
+}
+
+[[nodiscard]] bool EnsureOutCapacity(Array<uint8_t>& out, size_t needed, size_t maxExpected) noexcept {
+    if (needed > maxExpected) {
+        return false;
+    }
+    if (needed <= out.Capacity()) {
+        return true;
+    }
+    size_t nextCap = out.Capacity() > 0u ? out.Capacity() : 256u;
+    while (nextCap < needed) {
+        if (nextCap > maxExpected / 2u) {
+            nextCap = maxExpected;
+            break;
+        }
+        nextCap *= 2u;
+    }
+    if (nextCap > maxExpected) {
+        nextCap = maxExpected;
+    }
+    if (out.Reserve(nextCap)) {
+        return true;
+    }
+    return nextCap > needed ? out.Reserve(needed) : false;
 }
 
 [[nodiscard]] Error MakePngError(ErrorCode code, const char* msg, uint32_t pos = 0u) noexcept {
@@ -98,15 +156,18 @@ struct BitReader {
     const uint8_t* data = nullptr;
     size_t size = 0u;
     size_t bytePos = 0u;
-    uint32_t bitBuf = 0u;
+    uint64_t bitBuf = 0u;
     uint32_t bitCount = 0u;
 
     [[nodiscard]] bool EnsureBits(uint32_t n) noexcept {
+        if (n > 24u) {
+            return false;
+        }
         while (bitCount < n) {
             if (bytePos >= size) {
                 return false;
             }
-            bitBuf |= static_cast<uint32_t>(data[bytePos++]) << bitCount;
+            bitBuf |= static_cast<uint64_t>(data[bytePos++]) << bitCount;
             bitCount += 8u;
         }
         return true;
@@ -120,7 +181,7 @@ struct BitReader {
         if (!EnsureBits(n)) {
             return false;
         }
-        out = bitBuf & ((1u << n) - 1u);
+        out = static_cast<uint32_t>(bitBuf & ((uint64_t{1u} << n) - 1u));
         bitBuf >>= n;
         bitCount -= n;
         return true;
@@ -153,8 +214,9 @@ struct HuffmanTable {
     uint16_t symbol[kMaxSymbols]{};
     uint32_t maxLen = 0u;
 
-    [[nodiscard]] bool Build(const uint8_t* lengths, uint32_t numSymbols) noexcept {
-        if (numSymbols == 0u || numSymbols > kMaxSymbols) {
+    [[nodiscard]] bool Build(const uint8_t* lengths, uint32_t numSymbols, bool allowEmpty = false,
+                             bool allowSingle = false) noexcept {
+        if (lengths == nullptr || numSymbols == 0u || numSymbols > kMaxSymbols) {
             return false;
         }
         memset(count, 0, sizeof(count));
@@ -168,8 +230,9 @@ struct HuffmanTable {
                 maxLen = lengths[i];
             }
         }
-        if (count[0] == numSymbols) {
-            return true; // All zero-length table (valid for unused distance tree in some encoders)
+        const uint32_t nonZero = numSymbols - static_cast<uint32_t>(count[0]);
+        if (nonZero == 0u) {
+            return allowEmpty;
         }
         int32_t left = 1;
         for (uint32_t len = 1u; len <= kMaxBits; ++len) {
@@ -177,6 +240,12 @@ struct HuffmanTable {
             left -= static_cast<int32_t>(count[len]);
             if (left < 0) {
                 return false; // Over-subscribed tree
+            }
+        }
+        if (left > 0) {
+            // Incomplete tree: RFC 1951 permits a single-symbol code (length 1) only for litLen/dist.
+            if (!(allowSingle && nonZero == 1u && maxLen == 1u)) {
+                return false;
             }
         }
         uint16_t offsets[kMaxBits + 1u]{};
@@ -223,15 +292,15 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
     for (uint32_t i = 144u; i <= 255u; ++i) llLens[i] = 9u;
     for (uint32_t i = 256u; i <= 279u; ++i) llLens[i] = 7u;
     for (uint32_t i = 280u; i <= 287u; ++i) llLens[i] = 8u;
-    (void)litLen.Build(llLens, 288u);
+    (void)litLen.Build(llLens, 288u, false, false);
 
     uint8_t dLens[32]{};
     for (uint32_t i = 0u; i < 32u; ++i) dLens[i] = 5u;
-    (void)dist.Build(dLens, 32u);
+    (void)dist.Build(dLens, 32u, false, false);
 }
 
 [[nodiscard]] bool DecodeHuffmanBlock(BitReader& br, const HuffmanTable& litLen, const HuffmanTable& dist,
-                                      Array<uint8_t>& out, size_t maxExpected) noexcept {
+                                      Array<uint8_t>& out, size_t maxExpected, ErrorCode& outErr) noexcept {
     static constexpr uint16_t kLenBase[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
                                               31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
     static constexpr uint8_t kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
@@ -242,6 +311,7 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
     static constexpr uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
                                                6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
+    outErr = ErrorCode::InvalidEncoding;
     for (;;) {
         uint32_t sym = 0u;
         if (!litLen.Decode(br, sym)) {
@@ -251,7 +321,9 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
             if (out.Size() >= maxExpected) {
                 return false;
             }
-            if (!out.TryPushBack(static_cast<uint8_t>(sym))) {
+            if (!EnsureOutCapacity(out, out.Size() + 1u, maxExpected) ||
+                !out.TryPushBack(static_cast<uint8_t>(sym))) {
+                outErr = ErrorCode::OutOfMemory;
                 return false;
             }
         } else if (sym == 256u) {
@@ -282,9 +354,14 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
             if (matchLen > maxExpected - out.Size()) {
                 return false;
             }
+            if (!EnsureOutCapacity(out, out.Size() + matchLen, maxExpected)) {
+                outErr = ErrorCode::OutOfMemory;
+                return false;
+            }
             for (uint32_t i = 0u; i < matchLen; ++i) {
                 const uint8_t b = out.Data()[out.Size() - distance];
                 if (!out.TryPushBack(b)) {
+                    outErr = ErrorCode::OutOfMemory;
                     return false;
                 }
             }
@@ -294,10 +371,10 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
 
 [[nodiscard]] Result<Array<uint8_t>> InflateZlib(AllocatorContext alloc, Span<const uint8_t> zlibBytes,
                                                  size_t expectedSize) noexcept {
-    if (zlibBytes.Size() < 6u) {
+    if (zlibBytes.Data() == nullptr || zlibBytes.Size() < 6u) {
         return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "zlib stream too short", 10u));
     }
-    if (expectedSize == 0u || expectedSize > kMaxInflatedBytes) {
+    if (expectedSize == 0u || expectedSize > kMaxPngInflatedBytes) {
         return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::OutOfCapacity, "inflated size out of range", 11u));
     }
 
@@ -313,14 +390,33 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
         return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::UnsupportedPlatform, "preset zlib dict unsupported", 14u));
     }
 
+    const size_t deflateBytes = zlibBytes.Size() - 6u;
+    if (deflateBytes == 0u ||
+        static_cast<uint64_t>(expectedSize) > static_cast<uint64_t>(deflateBytes) * kMaxDeflateExpansionRatio) {
+        return Result<Array<uint8_t>>::Failure(
+            MakePngError(ErrorCode::InvalidEncoding, "zlib stream cannot reach declared inflated size", 15u));
+    }
+
+    // Progressive bounded reservation prevents huge upfront allocations on truncated/corrupt streams.
+    size_t initialCap = deflateBytes <= (kMaxPngInflatedBytes / 4u) ? (deflateBytes * 4u) : kMaxPngInflatedBytes;
+    if (initialCap < 256u) {
+        initialCap = 256u;
+    }
+    if (initialCap > 262144u) {
+        initialCap = 262144u;
+    }
+    if (initialCap > expectedSize) {
+        initialCap = expectedSize;
+    }
+
     Array<uint8_t> out(alloc);
-    if (!out.Reserve(expectedSize)) {
+    if (!out.Reserve(initialCap)) {
         return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::OutOfMemory, "inflate buffer OOM", 15u));
     }
 
     BitReader br{};
     br.data = zlibBytes.Data() + 2u;
-    br.size = zlibBytes.Size() - 6u; // Reserve trailing 4-byte Adler-32
+    br.size = deflateBytes; // Reserve trailing 4-byte Adler-32
 
     bool bfinal = false;
     while (!bfinal) {
@@ -344,18 +440,25 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
             if (len > expectedSize - out.Size()) {
                 return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "stored block exceeds output", 19u));
             }
+            if (len > 0u && !EnsureOutCapacity(out, out.Size() + len, expectedSize)) {
+                return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::OutOfMemory, "stored block OOM", 20u));
+            }
             for (uint16_t i = 0u; i < len; ++i) {
                 uint32_t b = 0u;
-                if (!br.ReadBits(8u, b) || !out.TryPushBack(static_cast<uint8_t>(b))) {
+                if (!br.ReadBits(8u, b)) {
                     return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "truncated stored payload", 20u));
+                }
+                if (!out.TryPushBack(static_cast<uint8_t>(b))) {
+                    return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::OutOfMemory, "stored payload OOM", 20u));
                 }
             }
         } else if (btype == 1u) {
             HuffmanTable litLen{};
             HuffmanTable dist{};
             BuildFixedTables(litLen, dist);
-            if (!DecodeHuffmanBlock(br, litLen, dist, out, expectedSize)) {
-                return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "fixed Huffman decode failed", 21u));
+            ErrorCode huffErr = ErrorCode::InvalidEncoding;
+            if (!DecodeHuffmanBlock(br, litLen, dist, out, expectedSize, huffErr)) {
+                return Result<Array<uint8_t>>::Failure(MakePngError(huffErr, "fixed Huffman decode failed", 21u));
             }
         } else if (btype == 2u) {
             uint32_t hlit = 0u;
@@ -382,7 +485,7 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
                 codeLenLens[kCodeLenOrder[i]] = static_cast<uint8_t>(v);
             }
             HuffmanTable clTable{};
-            if (!clTable.Build(codeLenLens, 19u)) {
+            if (!clTable.Build(codeLenLens, 19u, false, false)) {
                 return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "invalid code-length Huffman tree", 25u));
             }
 
@@ -438,17 +541,27 @@ void BuildFixedTables(HuffmanTable& litLen, HuffmanTable& dist) noexcept {
                 }
             }
 
+            if (allLens[256] == 0u) {
+                return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "dynamic litLen tree missing EOB", 34u));
+            }
             HuffmanTable litLen{};
             HuffmanTable dist{};
-            if (!litLen.Build(allLens, hlit) || !dist.Build(allLens + hlit, hdist)) {
+            if (!litLen.Build(allLens, hlit, false, true) || !dist.Build(allLens + hlit, hdist, true, true)) {
                 return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "invalid dynamic Huffman trees", 34u));
             }
-            if (!DecodeHuffmanBlock(br, litLen, dist, out, expectedSize)) {
-                return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "dynamic Huffman decode failed", 35u));
+            ErrorCode huffErr = ErrorCode::InvalidEncoding;
+            if (!DecodeHuffmanBlock(br, litLen, dist, out, expectedSize, huffErr)) {
+                return Result<Array<uint8_t>>::Failure(MakePngError(huffErr, "dynamic Huffman decode failed", 35u));
             }
         } else {
             return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidEncoding, "reserved DEFLATE block type 3", 36u));
         }
+    }
+
+    br.AlignToByte();
+    if (br.bytePos != br.size || br.bitCount != 0u) {
+        return Result<Array<uint8_t>>::Failure(
+            MakePngError(ErrorCode::InvalidEncoding, "trailing bytes in zlib stream", 39u));
     }
 
     if (out.Size() != expectedSize) {
@@ -723,11 +836,19 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
         return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidArgument, "invalid allocator", 40u));
     }
     static constexpr uint8_t kPngSig[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
-    if (pngBytes.Size() < 8u + 12u + 13u + 12u || memcmp(pngBytes.Data(), kPngSig, 8u) != 0) {
+    if (pngBytes.Data() == nullptr || pngBytes.Size() < 8u + 12u + 13u + 12u ||
+        memcmp(pngBytes.Data(), kPngSig, 8u) != 0) {
         return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "invalid PNG signature", 41u));
+    }
+    if (pngBytes.Size() > kMaxPngFileBytes) {
+        return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "PNG buffer exceeds 32 MiB limit", 41u));
     }
 
     bool seenIhdr = false;
+    bool seenPlte = false;
+    bool seenTrns = false;
+    bool seenIdat = false;
+    bool endedIdatRun = false;
     bool seenIend = false;
     uint32_t width = 0u;
     uint32_t height = 0u;
@@ -746,8 +867,13 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
         const uint32_t chunkLen = ReadBE32(pngBytes.Data() + pos);
         const uint8_t* chunkType = pngBytes.Data() + pos + 4u;
         pos += 8u;
-        if (chunkLen > pngBytes.Size() - pos || pngBytes.Size() - pos - chunkLen < 4u) {
+        if (chunkLen > kMaxPngChunkLength || chunkLen > pngBytes.Size() - pos ||
+            pngBytes.Size() - pos - chunkLen < 4u) {
             return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "truncated PNG chunk payload", 43u));
+        }
+        if (!IsAsciiLetter(chunkType[0]) || !IsAsciiLetter(chunkType[1]) || !IsAsciiLetter(chunkType[2]) ||
+            !IsAsciiLetter(chunkType[3])) {
+            return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "invalid PNG chunk type", 43u));
         }
         const uint8_t* chunkData = pngBytes.Data() + pos;
         const uint32_t storedCrc = ReadBE32(chunkData + chunkLen);
@@ -779,48 +905,89 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
             continue;
         }
 
+        if (memcmp(chunkType, "IHDR", 4u) == 0) {
+            return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "duplicate IHDR chunk", 45u));
+        }
+
+        if (memcmp(chunkType, "IDAT", 4u) == 0) {
+            if (endedIdatRun) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "non-consecutive IDAT chunk", 50u));
+            }
+            seenIdat = true;
+            if (chunkLen > kMaxPngFileBytes - idatStream.Size()) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "IDAT stream too large", 50u));
+            }
+            if (!AppendBytes(idatStream, chunkData, chunkLen, kMaxPngFileBytes)) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfMemory, "IDAT concat OOM", 51u));
+            }
+            continue;
+        }
+
+        if (seenIdat) {
+            endedIdatRun = true;
+        }
+
         if (memcmp(chunkType, "PLTE", 4u) == 0) {
+            if (seenPlte || seenIdat || colorType == 0u || colorType == 4u) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "unexpected PLTE chunk", 48u));
+            }
             if (chunkLen == 0u || (chunkLen % 3u) != 0u || chunkLen > 256u * 3u) {
                 return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "malformed PLTE chunk", 48u));
             }
+            const uint32_t entries = chunkLen / 3u;
+            if (colorType == 3u && entries > (1u << bitDepth)) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "PLTE exceeds bit-depth capacity", 48u));
+            }
             memcpy(pt.palette, chunkData, chunkLen);
-            pt.paletteCount = chunkLen / 3u;
+            pt.paletteCount = entries;
+            seenPlte = true;
         } else if (memcmp(chunkType, "tRNS", 4u) == 0) {
+            if (seenTrns || seenIdat || colorType == 4u || colorType == 6u) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "unexpected tRNS chunk", 49u));
+            }
             if (colorType == 3u) {
-                if (chunkLen > 256u) {
+                if (!seenPlte || chunkLen > pt.paletteCount || chunkLen > 256u) {
                     return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "malformed indexed tRNS", 49u));
                 }
-                memcpy(pt.trnsAlpha, chunkData, chunkLen);
+                if (chunkLen > 0u) {
+                    memcpy(pt.trnsAlpha, chunkData, chunkLen);
+                }
                 pt.trnsCount = chunkLen;
-            } else if (colorType == 0u && chunkLen == 2u) {
+            } else if (colorType == 0u) {
+                if (chunkLen != 2u) {
+                    return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "malformed grayscale tRNS", 49u));
+                }
                 pt.hasColorKey = true;
                 pt.keyR = ReadBE16(chunkData);
-            } else if (colorType == 2u && chunkLen == 6u) {
+            } else if (colorType == 2u) {
+                if (chunkLen != 6u) {
+                    return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "malformed RGB tRNS", 49u));
+                }
                 pt.hasColorKey = true;
                 pt.keyR = ReadBE16(chunkData + 0u);
                 pt.keyG = ReadBE16(chunkData + 2u);
                 pt.keyB = ReadBE16(chunkData + 4u);
             }
-        } else if (memcmp(chunkType, "IDAT", 4u) == 0) {
-            if (idatStream.Size() + chunkLen > kMaxPngFileBytes) {
-                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "IDAT stream too large", 50u));
-            }
-            if (!AppendBytes(idatStream, chunkData, chunkLen)) {
-                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfMemory, "IDAT concat OOM", 51u));
-            }
+            seenTrns = true;
         } else if (memcmp(chunkType, "IEND", 4u) == 0) {
             if (chunkLen != 0u) {
                 return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "non-empty IEND chunk", 52u));
             }
+            if (pos != pngBytes.Size()) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "trailing data after IEND", 52u));
+            }
             seenIend = true;
             break;
+        } else if ((chunkType[0] & 0x20u) == 0u) {
+            return Result<DecodedImageRGBA8>::Failure(
+                MakePngError(ErrorCode::IncompatibleContent, "unsupported critical PNG chunk", 52u));
         }
     }
 
     if (!seenIhdr || !seenIend || idatStream.IsEmpty()) {
         return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "incomplete PNG (missing IEND or IDAT)", 53u));
     }
-    if (colorType == 3u && pt.paletteCount == 0u) {
+    if (colorType == 3u && !seenPlte) {
         return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "indexed PNG missing PLTE", 54u));
     }
 
@@ -831,7 +998,11 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
 
     size_t expectedInflated = 0u;
     if (interlace == 0u) {
-        expectedInflated = (ScanlineBytes(width, colorType, bitDepth) + 1u) * static_cast<size_t>(height);
+        size_t rowPlusFilter = 0u;
+        if (!CheckedAddSize(ScanlineBytes(width, colorType, bitDepth), 1u, rowPlusFilter) ||
+            !CheckedMulSize(rowPlusFilter, static_cast<size_t>(height), expectedInflated)) {
+            return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "inflated size overflow", 54u));
+        }
     } else {
         for (uint32_t pass = 0u; pass < 7u; ++pass) {
             if (width <= kAdam7XStart[pass] || height <= kAdam7YStart[pass]) {
@@ -839,8 +1010,24 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
             }
             const uint32_t pw = (width - kAdam7XStart[pass] + kAdam7XStep[pass] - 1u) / kAdam7XStep[pass];
             const uint32_t ph = (height - kAdam7YStart[pass] + kAdam7YStep[pass] - 1u) / kAdam7YStep[pass];
-            expectedInflated += (ScanlineBytes(pw, colorType, bitDepth) + 1u) * static_cast<size_t>(ph);
+            size_t rowPlusFilter = 0u;
+            size_t passBytes = 0u;
+            if (!CheckedAddSize(ScanlineBytes(pw, colorType, bitDepth), 1u, rowPlusFilter) ||
+                !CheckedMulSize(rowPlusFilter, static_cast<size_t>(ph), passBytes) ||
+                !CheckedAddSize(expectedInflated, passBytes, expectedInflated)) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "Adam7 inflated size overflow", 54u));
+            }
         }
+    }
+    if (expectedInflated == 0u || expectedInflated > kMaxPngInflatedBytes) {
+        return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "inflated size out of range", 54u));
+    }
+
+    size_t totalPixels = 0u;
+    size_t totalRgbaBytes = 0u;
+    if (!CheckedMulSize(static_cast<size_t>(width), static_cast<size_t>(height), totalPixels) ||
+        !CheckedMulSize(totalPixels, 4u, totalRgbaBytes)) {
+        return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "RGBA8 size overflow", 55u));
     }
 
     Result<Array<uint8_t>> inflated = InflateZlib(alloc, idatStream.AsSpan(), expectedInflated);
@@ -851,7 +1038,6 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
     DecodedImageRGBA8 img(alloc);
     img.width = width;
     img.height = height;
-    const size_t totalRgbaBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     if (!ResizeBytes(img.rgba, totalRgbaBytes)) {
         return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfMemory, "RGBA8 output OOM", 55u));
     }
@@ -861,8 +1047,12 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
 
     if (interlace == 0u) {
         const size_t rowBytes = ScanlineBytes(width, colorType, bitDepth);
+        size_t rawBytes = 0u;
+        if (!CheckedMulSize(rowBytes, static_cast<size_t>(height), rawBytes)) {
+            return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "unfilter buffer overflow", 56u));
+        }
         Array<uint8_t> raw(alloc);
-        if (!ResizeBytes(raw, rowBytes * static_cast<size_t>(height))) {
+        if (!ResizeBytes(raw, rawBytes)) {
             return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfMemory, "unfilter buffer OOM", 56u));
         }
         if (!UnfilterPass(inflated.Value().Data(), width, height, bpp, rowBytes, raw.Data())) {
@@ -885,9 +1075,16 @@ Result<DecodedImageRGBA8> DecodePngRGBA8(AllocatorContext alloc, Span<const uint
             const uint32_t ph = (height - kAdam7YStart[pass] + kAdam7YStep[pass] - 1u) / kAdam7YStep[pass];
             const size_t rowBytes = ScanlineBytes(pw, colorType, bitDepth);
             const size_t passFilteredBytes = (rowBytes + 1u) * static_cast<size_t>(ph);
+            if (offset > inflated.Value().Size() || passFilteredBytes > inflated.Value().Size() - offset) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::InvalidEncoding, "Adam7 stream bounds exceeded", 59u));
+            }
+            size_t rawBytes = 0u;
+            if (!CheckedMulSize(rowBytes, static_cast<size_t>(ph), rawBytes)) {
+                return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfCapacity, "Adam7 unfilter overflow", 59u));
+            }
 
             Array<uint8_t> raw(alloc);
-            if (!ResizeBytes(raw, rowBytes * static_cast<size_t>(ph))) {
+            if (!ResizeBytes(raw, rawBytes)) {
                 return Result<DecodedImageRGBA8>::Failure(MakePngError(ErrorCode::OutOfMemory, "Adam7 unfilter OOM", 59u));
             }
             if (!UnfilterPass(inflated.Value().Data() + offset, pw, ph, bpp, rowBytes, raw.Data())) {
