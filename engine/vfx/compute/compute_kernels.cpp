@@ -873,4 +873,532 @@ Result<void> PreflightComputeIndirectDraw(const ComputeIndirectDrawDescriptor& d
     return Result<void>::Success();
 }
 
+// ============================================================================
+// Wave 3 GPU Compute Shader Feature Parity: Validation, Packing & Reference Math
+// ============================================================================
+
+Result<void> ValidateComputeDynamicOverrides(const ComputeDynamicOverrides& overrides) noexcept {
+    if ((overrides.simSpaceFlags & ~static_cast<uint32_t>(ComputeSimFlag_AllKnown)) != 0u) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "unknown bits in ComputeDynamicOverrides::simSpaceFlags", 90u));
+    }
+    if (isfinite(overrides.uniformScale) == 0 || !(overrides.uniformScale > 0.0f)) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "uniformScale must be finite and > 0", 91u));
+    }
+    if (isfinite(overrides.emissionRateScale) == 0 || overrides.emissionRateScale < 0.0f) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "emissionRateScale must be finite and >= 0", 92u));
+    }
+    if (isfinite(overrides.localSpaceOrigin.x) == 0 || isfinite(overrides.localSpaceOrigin.y) == 0) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "localSpaceOrigin must be finite", 93u));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> ValidateComputeStretchBillboard(const ComputeStretchBillboardConfig& config) noexcept {
+    if (!config.enabled) {
+        return Result<void>::Success();
+    }
+    if (isfinite(config.lengthScale) == 0 || config.lengthScale < 0.0f) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "stretch lengthScale must be finite and >= 0", 94u));
+    }
+    if (isfinite(config.speedScale) == 0 || config.speedScale < 0.0f) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "stretch speedScale must be finite and >= 0", 95u));
+    }
+    if (isfinite(config.maxStretch) == 0 || config.maxStretch < 0.0f) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "stretch maxStretch must be finite and >= 0", 96u));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> ValidateComputeFlipbook(const ComputeFlipbookConfig& config) noexcept {
+    if (config.cols == 0u || config.rows == 0u) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "flipbook cols and rows must be > 0", 97u));
+    }
+    const uint32_t totalCells = static_cast<uint32_t>(config.cols) * static_cast<uint32_t>(config.rows);
+    if (config.frameCount == 0u || static_cast<uint32_t>(config.frameCount) > totalCells) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "flipbook frameCount out of atlas range", 98u));
+    }
+    if (static_cast<uint32_t>(config.startFrame) >= totalCells) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "flipbook startFrame out of atlas range", 99u));
+    }
+    if (isfinite(config.fps) == 0 || config.fps < 0.0f) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "flipbook fps must be finite and >= 0", 100u));
+    }
+    return Result<void>::Success();
+}
+
+uint32_t ScaleComputeSpawnCount(uint32_t baseCount, float emissionRateScale, bool rateScaleEnabled) noexcept {
+    if (!rateScaleEnabled || baseCount == 0u) {
+        return baseCount;
+    }
+    if (isfinite(emissionRateScale) == 0 || !(emissionRateScale > 0.0f)) {
+        return 0u;
+    }
+    if (emissionRateScale >= 1.0f) {
+        return baseCount;
+    }
+    const float scaled = floorf(static_cast<float>(baseCount) * emissionRateScale + 1e-5f);
+    if (!(scaled > 0.0f)) {
+        return 0u;
+    }
+    const uint32_t asU32 = static_cast<uint32_t>(scaled);
+    return asU32 <= baseCount ? asU32 : baseCount;
+}
+
+uint32_t ModulateComputeColorRGBA8(uint32_t baseRGBA, uint32_t tintRGBA) noexcept {
+    const float br = static_cast<float>(baseRGBA & 0xFFu) / 255.0f;
+    const float bg = static_cast<float>((baseRGBA >> 8u) & 0xFFu) / 255.0f;
+    const float bb = static_cast<float>((baseRGBA >> 16u) & 0xFFu) / 255.0f;
+    const float ba = static_cast<float>((baseRGBA >> 24u) & 0xFFu) / 255.0f;
+
+    const float tr = static_cast<float>(tintRGBA & 0xFFu) / 255.0f;
+    const float tg = static_cast<float>((tintRGBA >> 8u) & 0xFFu) / 255.0f;
+    const float tb = static_cast<float>((tintRGBA >> 16u) & 0xFFu) / 255.0f;
+    const float ta = static_cast<float>((tintRGBA >> 24u) & 0xFFu) / 255.0f;
+
+    auto toByte = [](float v) noexcept -> uint32_t {
+        const float scaled = Clamp01(v) * 255.0f + 0.5f;
+        if (scaled >= 255.0f) {
+            return 255u;
+        }
+        return scaled > 0.0f ? static_cast<uint32_t>(scaled) : 0u;
+    };
+
+    return toByte(br * tr) | (toByte(bg * tg) << 8u) | (toByte(bb * tb) << 16u) | (toByte(ba * ta) << 24u);
+}
+
+Result<void> PackComputeSimUniforms(
+    const ComputeEmitterSimParams& params, const ComputeDynamicOverrides& overrides, uint32_t capacity,
+    uint64_t substepIndex, uint32_t workgroupSize, uint32_t flags, uint32_t spawnRequestCount, uint32_t blockCount,
+    const ComputeViewportRect2D& viewport, ComputeSimUniformsGpu& outUniforms,
+    const ComputeCascadeLevelDispatchParams* cascadeLevel) noexcept {
+    if (capacity == 0u || !IsPowerOfTwoU32(workgroupSize)) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "capacity must be > 0 and workgroupSize power of two", 101u));
+    }
+    if (isfinite(params.stepDt) == 0 || params.stepDt < 0.0f || isfinite(params.drag) == 0 || params.drag < 0.0f ||
+        isfinite(params.speedLimit) == 0 || params.speedLimit < 0.0f || isfinite(params.gravity.x) == 0 ||
+        isfinite(params.gravity.y) == 0) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "invalid ComputeEmitterSimParams for uniform packing", 102u));
+    }
+    const Result<void> ovValid = ValidateComputeDynamicOverrides(overrides);
+    if (ovValid.IsErr()) {
+        return ovValid;
+    }
+
+    if (cascadeLevel != nullptr) {
+        if (cascadeLevel->cascadeDepth == 0u || cascadeLevel->cascadeDepth > kComputeMaxCascadeLevels) {
+            return Result<void>::Failure(
+                MakeKernelError(ErrorCode::QuotaExceeded, "cascadeLevel depth must be in [1, 2]", 103u));
+        }
+        if (cascadeLevel->childEmitterId == 0u || isfinite(cascadeLevel->inheritVelocity) == 0) {
+            return Result<void>::Failure(
+                MakeKernelError(ErrorCode::InvalidArgument, "invalid cascadeLevel emitter or inheritVelocity", 104u));
+        }
+    }
+
+    ComputeSimUniformsGpu u{};
+    u.capacity = capacity;
+    u.substepLow = static_cast<uint32_t>(substepIndex & 0xFFFFFFFFu);
+    u.substepHigh = static_cast<uint32_t>((substepIndex >> 32u) & 0xFFFFFFFFu);
+    u.workgroupSize = workgroupSize;
+    u.stepDt = params.stepDt;
+    u.drag = params.drag;
+    u.speedLimit = params.speedLimit;
+    u.flags = flags;
+    u.gravityX = params.gravity.x;
+    u.gravityY = params.gravity.y;
+    u.viewportMinX = viewport.minX;
+    u.viewportMinY = viewport.minY;
+    u.viewportMaxX = viewport.maxX;
+    u.viewportMaxY = viewport.maxY;
+    u.emitterId = params.emitterId;
+    u.playGeneration = params.playGeneration;
+    u.spawnRequestCount = spawnRequestCount;
+    u.blockCount = blockCount > 0u ? blockCount : 1u;
+    u.pad1 = 0u;
+    u.pad2 = 0u;
+
+    uint32_t simFlags = overrides.simSpaceFlags;
+    if (overrides.tintColorRGBA != 0xFFFFFFFFu) {
+        simFlags |= ComputeSimFlag_TintOverride;
+    }
+    if (overrides.uniformScale != 1.0f) {
+        simFlags |= ComputeSimFlag_UniformScaleOverride;
+    }
+    if (overrides.emissionRateScale != 1.0f) {
+        simFlags |= ComputeSimFlag_EmissionRateScaleOverride;
+    }
+    u.tintColorRGBA = overrides.tintColorRGBA;
+    u.uniformScale = overrides.uniformScale;
+    u.emissionRateScale = overrides.emissionRateScale;
+    u.localSpaceOriginX = overrides.localSpaceOrigin.x;
+    u.localSpaceOriginY = overrides.localSpaceOrigin.y;
+
+    if (cascadeLevel != nullptr) {
+        simFlags |= ComputeSimFlag_CascadeEnabled;
+        u.cascadeDepth = cascadeLevel->cascadeDepth;
+        u.cascadeMaxDepth = kComputeMaxCascadeLevels;
+        u.cascadeSpawnCount = cascadeLevel->spawnCountPerDeath;
+        u.cascadeMaxFanOut =
+            cascadeLevel->effectiveFanOutCap > 0u ? cascadeLevel->effectiveFanOutCap : kComputeDefaultMaxCascadeFanOutPerStep;
+        u.cascadeChildEmitterId = cascadeLevel->childEmitterId;
+        u.cascadeInheritVel = cascadeLevel->inheritVelocity;
+        u.spawnRequestCount = cascadeLevel->boundedDeathEventCount;
+    } else {
+        u.cascadeDepth = params.cascadeDepth;
+        u.cascadeMaxDepth = kComputeMaxCascadeLevels;
+        u.cascadeSpawnCount = params.deathSpawnCount;
+        u.cascadeMaxFanOut = kComputeDefaultMaxCascadeFanOutPerStep;
+        u.cascadeChildEmitterId = params.deathChildEmitterId;
+        u.cascadeInheritVel = params.deathInheritVelocity;
+        if (params.emitDeathEvents && params.deathChildEmitterId != 0u && params.deathSpawnCount > 0u) {
+            simFlags |= ComputeSimFlag_CascadeEnabled;
+        }
+    }
+    u.simSpaceFlags = simFlags;
+
+    outUniforms = u;
+    return Result<void>::Success();
+}
+
+Result<void> PackComputeDrawUniforms(
+    const ComputeViewportRect2D& viewport, bool useVisibleIndices, uint32_t visibleCountOverride, uint64_t substepIndex,
+    float stepDt, uint32_t emitterId, uint64_t instanceSeed, const ComputeDynamicOverrides& overrides,
+    const ComputeStretchBillboardConfig& stretch, const ComputeFlipbookConfig& flipbook,
+    ComputeDrawUniformsGpu& outUniforms) noexcept {
+    if (isfinite(viewport.minX) == 0 || isfinite(viewport.minY) == 0 || isfinite(viewport.maxX) == 0 ||
+        isfinite(viewport.maxY) == 0 || isfinite(stepDt) == 0 || stepDt < 0.0f) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "invalid viewport or stepDt for ComputeDrawUniforms", 105u));
+    }
+    const float vpW = viewport.maxX - viewport.minX;
+    const float vpH = viewport.maxY - viewport.minY;
+    if (!(vpW > 0.0f) || !(vpH > 0.0f)) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "viewport width and height must be > 0", 106u));
+    }
+
+    const Result<void> ovValid = ValidateComputeDynamicOverrides(overrides);
+    if (ovValid.IsErr()) {
+        return ovValid;
+    }
+    const Result<void> stretchValid = ValidateComputeStretchBillboard(stretch);
+    if (stretchValid.IsErr()) {
+        return stretchValid;
+    }
+    const Result<void> fbValid = ValidateComputeFlipbook(flipbook);
+    if (fbValid.IsErr()) {
+        return fbValid;
+    }
+
+    ComputeDrawUniformsGpu u{};
+    u.viewportOriginX = viewport.minX;
+    u.viewportOriginY = viewport.minY;
+    u.viewportSizeX = vpW;
+    u.viewportSizeY = vpH;
+    u.useVisibleIndices = useVisibleIndices ? 1u : 0u;
+    u.visibleCountOverride = visibleCountOverride;
+    u.substepLow = static_cast<uint32_t>(substepIndex & 0xFFFFFFFFu);
+
+    uint32_t drawFlags = ComputeDrawFeature_None;
+    if (overrides.tintColorRGBA != 0xFFFFFFFFu || (overrides.simSpaceFlags & ComputeSimFlag_TintOverride) != 0u) {
+        drawFlags |= ComputeDrawFeature_TintOverride;
+    }
+    if (overrides.uniformScale != 1.0f || (overrides.simSpaceFlags & ComputeSimFlag_UniformScaleOverride) != 0u) {
+        drawFlags |= ComputeDrawFeature_UniformScale;
+    }
+    if ((overrides.simSpaceFlags & ComputeSimSpace_Local) != 0u) {
+        drawFlags |= ComputeDrawFeature_LocalSpace;
+    }
+
+    u.tintColorRGBA = overrides.tintColorRGBA;
+    u.uniformScale = overrides.uniformScale;
+    u.emissionRateScale = overrides.emissionRateScale;
+    u.simSpaceFlags = overrides.simSpaceFlags;
+    u.localSpaceOriginX = overrides.localSpaceOrigin.x;
+    u.localSpaceOriginY = overrides.localSpaceOrigin.y;
+
+    if (stretch.enabled) {
+        drawFlags |= ComputeDrawFeature_VelocityStretch;
+        u.stretchLengthScale = stretch.lengthScale;
+        u.stretchSpeedScale = stretch.speedScale;
+        u.stretchMaxStretch = stretch.maxStretch;
+    } else {
+        u.stretchLengthScale = 1.0f;
+        u.stretchSpeedScale = 0.0f;
+        u.stretchMaxStretch = 0.0f;
+    }
+
+    const bool fbActive = (flipbook.cols > 1u || flipbook.rows > 1u);
+    u.flipbookColsRows = static_cast<uint32_t>(flipbook.cols) | (static_cast<uint32_t>(flipbook.rows) << 16u);
+    u.flipbookFramesStart =
+        static_cast<uint32_t>(flipbook.frameCount) | (static_cast<uint32_t>(flipbook.startFrame) << 16u);
+    u.flipbookFps = flipbook.fps;
+    u.stepDt = stepDt;
+    if (fbActive) {
+        drawFlags |= ComputeDrawFeature_Flipbook;
+        if (flipbook.loop) {
+            drawFlags |= ComputeDrawFeature_FlipbookLoop;
+        }
+        if (flipbook.fps > 0.0f) {
+            drawFlags |= ComputeDrawFeature_FlipbookUseFps;
+        }
+        if (flipbook.randomStartFrame) {
+            drawFlags |= ComputeDrawFeature_FlipbookRandomStart;
+        }
+    }
+
+    u.drawFeatureFlags = drawFlags;
+    u.emitterId = emitterId;
+    u.instanceSeedLow = static_cast<uint32_t>(instanceSeed & 0xFFFFFFFFu);
+    u.instanceSeedHigh = static_cast<uint32_t>((instanceSeed >> 32u) & 0xFFFFFFFFu);
+
+    outUniforms = u;
+    return Result<void>::Success();
+}
+
+Result<void> BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput> levelInputs,
+                                              const ComputeCascadeDispatchLimits& limits,
+                                              ComputeCascadeDispatchPlan& outPlan) noexcept {
+    outPlan = ComputeCascadeDispatchPlan{};
+    if (limits.maxDepth == 0u || limits.maxDepth > kComputeMaxCascadeLevels) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::QuotaExceeded, "cascade maxDepth must be in [1, 2]", 110u));
+    }
+    if (!IsPowerOfTwoU32(limits.workgroupSizeX)) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "cascade workgroupSizeX must be power of two", 111u));
+    }
+    if (limits.maxQueueEventsPerLevel == 0u || limits.maxQueueEventsPerLevel > kMaxPendingDeathEvents) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::InvalidArgument, "cascade maxQueueEventsPerLevel must be in [1, 64]", 112u));
+    }
+    if (levelInputs.Size() > kComputeMaxCascadeLevels) {
+        return Result<void>::Failure(
+            MakeKernelError(ErrorCode::QuotaExceeded, "cascade dispatch supports at most 2 levels", 113u));
+    }
+
+    uint8_t prevDepth = 0u;
+    uint32_t remainingTotalFanOut = limits.maxTotalFanOutPerStep;
+
+    for (size_t i = 0u; i < levelInputs.Size(); ++i) {
+        const ComputeCascadeLevelInput& in = levelInputs[i];
+        if (in.cascadeDepth == 0u) {
+            return Result<void>::Failure(
+                MakeKernelError(ErrorCode::InvalidArgument, "cascade level depth must be >= 1", 114u));
+        }
+        if (in.cascadeDepth > limits.maxDepth) {
+            return Result<void>::Failure(
+                MakeKernelError(ErrorCode::QuotaExceeded, "cascade level depth exceeds maxDepth (2-level cap)", 115u));
+        }
+        if (in.cascadeDepth <= prevDepth) {
+            return Result<void>::Failure(
+                MakeKernelError(ErrorCode::InvalidArgument, "cascade levels must be strictly increasing (1 then 2)", 116u));
+        }
+        if (in.parentEmitterId == 0u || in.childEmitterId == 0u || in.parentEmitterId == in.childEmitterId) {
+            return Result<void>::Failure(
+                MakeKernelError(ErrorCode::InvalidArgument, "invalid parent/child emitter ids in cascade level", 117u));
+        }
+        if (isfinite(in.inheritVelocity) == 0) {
+            return Result<void>::Failure(
+                MakeKernelError(ErrorCode::InvalidArgument, "cascade inheritVelocity must be finite", 118u));
+        }
+        prevDepth = in.cascadeDepth;
+
+        const uint32_t boundedEvents =
+            in.incomingDeathEventCount <= limits.maxQueueEventsPerLevel ? in.incomingDeathEventCount
+                                                                        : limits.maxQueueEventsPerLevel;
+        const uint32_t droppedEvents = in.incomingDeathEventCount - boundedEvents;
+
+        uint64_t rawRequested = 0u;
+        if (!CheckMulU64(static_cast<uint64_t>(boundedEvents), static_cast<uint64_t>(in.spawnCountPerDeath),
+                         rawRequested)) {
+            rawRequested = UINT64_MAX;
+        }
+
+        const uint32_t effectiveFanOutCap =
+            limits.maxFanOutPerLevel <= remainingTotalFanOut ? limits.maxFanOutPerLevel : remainingTotalFanOut;
+        const uint32_t fanOutClamped =
+            rawRequested <= static_cast<uint64_t>(effectiveFanOutCap) ? static_cast<uint32_t>(rawRequested)
+                                                                      : effectiveFanOutCap;
+        const uint64_t droppedFanOut =
+            rawRequested > static_cast<uint64_t>(fanOutClamped) ? (rawRequested - static_cast<uint64_t>(fanOutClamped)) : 0u;
+
+        const uint32_t accepted =
+            fanOutClamped <= in.childRemainingCapacity ? fanOutClamped : in.childRemainingCapacity;
+        const uint32_t droppedPool = fanOutClamped - accepted;
+        const uint32_t groupsX = ComputeWorkgroupCount(accepted, limits.workgroupSizeX);
+
+        ComputeCascadeLevelDispatchParams lvl{};
+        lvl.cascadeDepth = in.cascadeDepth;
+        lvl.parentEmitterId = in.parentEmitterId;
+        lvl.childEmitterId = in.childEmitterId;
+        lvl.boundedDeathEventCount = boundedEvents;
+        lvl.spawnCountPerDeath = in.spawnCountPerDeath;
+        lvl.effectiveFanOutCap = effectiveFanOutCap;
+        lvl.childRemainingCapacity = in.childRemainingCapacity;
+        lvl.workgroupSizeX = limits.workgroupSizeX;
+        lvl.inheritVelocity = in.inheritVelocity;
+        lvl.rawRequestedChildren = rawRequested;
+        lvl.fanOutClampedChildren = fanOutClamped;
+        lvl.acceptedChildren = accepted;
+        lvl.droppedQueueEvents = droppedEvents;
+        lvl.droppedFanOutChildren = droppedFanOut;
+        lvl.droppedPoolFullChildren = droppedPool;
+        lvl.dispatchGroupsX = groupsX;
+        lvl.clamped = (droppedEvents > 0u || droppedFanOut > 0u || droppedPool > 0u);
+
+        outPlan.levels[i] = lvl;
+        outPlan.levelCount = static_cast<uint32_t>(i + 1u);
+        outPlan.totalAcceptedChildren += accepted;
+        outPlan.totalDroppedFanOutChildren += droppedFanOut;
+        outPlan.totalDroppedPoolFullChildren += droppedPool;
+        outPlan.totalDispatchGroups += groupsX;
+        if (lvl.clamped) {
+            outPlan.anyLevelClamped = true;
+        }
+
+        remainingTotalFanOut = (fanOutClamped <= remainingTotalFanOut) ? (remainingTotalFanOut - fanOutClamped) : 0u;
+    }
+
+    return Result<void>::Success();
+}
+
+ComputeDispatchRecord BuildCascadeLevelDispatchRecord(const ComputeCascadeLevelDispatchParams& level,
+                                                      uint32_t groupId, uint64_t substepIndex) noexcept {
+    ComputeDispatchRecord rec{};
+    rec.passKind = ComputeKernelPassKind::CascadeEmit;
+    rec.groupId = groupId;
+    rec.emitterId = level.childEmitterId;
+    rec.workgroupSizeX = level.workgroupSizeX;
+    rec.dispatchGroupsX = level.dispatchGroupsX;
+    rec.activeItems = level.acceptedChildren;
+    rec.outsideRenderPass = true;
+    rec.substepIndex = substepIndex;
+    return rec;
+}
+
+ComputeStretchEvalResult EvaluateComputeStretchBillboard(
+    Vec2 baseSize, Vec2 velocity, float fallbackRotationRad, float uniformScale,
+    const ComputeStretchBillboardConfig& config) noexcept {
+    ComputeStretchEvalResult res{};
+    const float safeScale = (isfinite(uniformScale) != 0 && uniformScale > 0.0f) ? uniformScale : 1.0f;
+    res.effectiveSize = Vec2(baseSize.x * safeScale, baseSize.y * safeScale);
+
+    if (!config.enabled) {
+        res.stretchFactor = 1.0f;
+        res.axisCos = cosf(fallbackRotationRad);
+        res.axisSin = sinf(fallbackRotationRad);
+        res.velocityAligned = false;
+        return res;
+    }
+
+    const float speedSq = velocity.x * velocity.x + velocity.y * velocity.y;
+    const float speed = (isfinite(speedSq) != 0 && speedSq > 0.0f) ? sqrtf(speedSq) : 0.0f;
+    float stretch = config.lengthScale + speed * config.speedScale;
+    if (config.maxStretch > 0.0f && stretch > config.maxStretch) {
+        stretch = config.maxStretch;
+    }
+    if (!(stretch > 0.0f)) {
+        stretch = 0.0f;
+    }
+
+    res.stretchFactor = stretch;
+    res.effectiveSize.x *= stretch;
+    if (speed > 1e-5f) {
+        res.axisCos = velocity.x / speed;
+        res.axisSin = velocity.y / speed;
+        res.velocityAligned = true;
+    } else {
+        res.axisCos = cosf(fallbackRotationRad);
+        res.axisSin = sinf(fallbackRotationRad);
+        res.velocityAligned = false;
+    }
+    return res;
+}
+
+ComputeFlipbookEvalResult EvaluateComputeFlipbook(const ComputeFlipbookConfig& config, float ageSec,
+                                                  float normalizedAge, uint64_t instanceSeed,
+                                                  uint32_t emitterId, uint64_t birthSeq) noexcept {
+    ComputeFlipbookEvalResult out{};
+    if (config.cols == 0u || config.rows == 0u || (config.cols == 1u && config.rows == 1u)) {
+        return out;
+    }
+
+    const uint32_t cols = config.cols;
+    const uint32_t rows = config.rows;
+    const uint32_t totalCells = cols * rows;
+    const uint32_t effStart =
+        static_cast<uint32_t>(config.startFrame) < totalCells ? static_cast<uint32_t>(config.startFrame)
+                                                              : (totalCells - 1u);
+    const uint32_t maxAvail = totalCells - effStart;
+    uint32_t effFrames =
+        (config.frameCount == 0u || static_cast<uint32_t>(config.frameCount) > maxAvail)
+            ? maxAvail
+            : static_cast<uint32_t>(config.frameCount);
+    if (effFrames == 0u) {
+        effFrames = 1u;
+    }
+
+    uint32_t rndOffset = 0u;
+    if (config.randomStartFrame) {
+        const uint32_t h =
+            ComputeChannelRandomU32(instanceSeed, static_cast<uint64_t>(emitterId), birthSeq,
+                                    kComputeRngChannelFlipbookStart);
+        rndOffset = h % effFrames;
+    }
+
+    uint32_t rawFrame = 0u;
+    if (config.fps > 0.0f && isfinite(config.fps) != 0) {
+        const float safeAge = (isfinite(ageSec) != 0 && ageSec > 0.0f) ? ageSec : 0.0f;
+        const float rawF = floorf(safeAge * config.fps);
+        rawFrame = rawF > 0.0f ? static_cast<uint32_t>(rawF) : 0u;
+    } else {
+        const float clampedU = Clamp01(normalizedAge);
+        const uint32_t idx = static_cast<uint32_t>(floorf(clampedU * static_cast<float>(effFrames)));
+        rawFrame = idx < effFrames ? idx : (effFrames - 1u);
+    }
+
+    const uint32_t combined = rndOffset + rawFrame;
+    const uint32_t localFrame =
+        config.loop ? (combined % effFrames) : (combined < effFrames ? combined : (effFrames - 1u));
+    const uint32_t cell = effStart + localFrame;
+    const uint32_t col = cell % cols;
+    const uint32_t row = cell / cols;
+
+    const float invCols = 1.0f / static_cast<float>(cols);
+    const float invRows = 1.0f / static_cast<float>(rows);
+
+    out.active = true;
+    out.frameIndex = localFrame;
+    out.cellIndex = cell;
+    out.col = col;
+    out.row = row;
+    out.uvMin = Vec2(static_cast<float>(col) * invCols, static_cast<float>(row) * invRows);
+    out.uvMax = Vec2(static_cast<float>(col + 1u) * invCols, static_cast<float>(row + 1u) * invRows);
+    return out;
+}
+
+Vec2 ApplyComputeFlipbookUv(const ComputeFlipbookEvalResult& eval, Vec2 cornerUv) noexcept {
+    if (!eval.active) {
+        return cornerUv;
+    }
+    const float u = Clamp01(cornerUv.x);
+    const float v = Clamp01(cornerUv.y);
+    return Vec2(eval.uvMin.x + (eval.uvMax.x - eval.uvMin.x) * u,
+                eval.uvMin.y + (eval.uvMax.y - eval.uvMin.y) * v);
+}
+
 } // namespace nova::vfx::compute

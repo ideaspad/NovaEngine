@@ -816,6 +816,409 @@ void TestMultiEmitterTrailAndStaleSlotReuseGuards(AllocatorContext alloc) noexce
     }
 }
 
+// ============================================================================
+// Suite 6: Wave 3 Dynamic Override Uniform Packing & Validation
+// ============================================================================
+void TestDynamicOverrideUniformPackingAndValidation() noexcept {
+    // 6a. Exact std140/cbuffer ABI sizes & legacy offset preservation.
+    CHECK(sizeof(ComputeSimUniformsGpu) == 128u);
+    CHECK(alignof(ComputeSimUniformsGpu) == 16u);
+    CHECK(sizeof(ComputeDrawUniformsGpu) == 96u);
+    CHECK(alignof(ComputeDrawUniformsGpu) == 16u);
+
+    // 6b. Default overrides pack neutrally without enabling override flag bits.
+    ComputeEmitterSimParams simParams{};
+    simParams.emitterId = 42u;
+    simParams.playGeneration = 3u;
+    simParams.stepDt = 1.0f / 120.0f;
+    simParams.gravity = Vec2(0.0f, 9.8f);
+    simParams.drag = 0.25f;
+    simParams.speedLimit = 200.0f;
+
+    ComputeViewportRect2D vp{};
+    vp.enabled = true;
+    vp.minX = 10.0f;
+    vp.minY = 20.0f;
+    vp.maxX = 650.0f;
+    vp.maxY = 500.0f;
+
+    ComputeDynamicOverrides defOv{};
+    CHECK(defOv.IsDefault());
+    CHECK(ValidateComputeDynamicOverrides(defOv).IsOk());
+
+    ComputeSimUniformsGpu simU{};
+    CHECK(PackComputeSimUniforms(simParams, defOv, 128u, UINT64_C(0x0000000200000007), 64u, 4u, 12u, 2u, vp, simU)
+              .IsOk());
+    CHECK(simU.capacity == 128u);
+    CHECK(simU.substepLow == 7u && simU.substepHigh == 2u);
+    CHECK(simU.workgroupSize == 64u && simU.flags == 4u && simU.spawnRequestCount == 12u && simU.blockCount == 2u);
+    CHECK(simU.tintColorRGBA == 0xFFFFFFFFu);
+    CHECK(NearF32(simU.uniformScale, 1.0f));
+    CHECK(NearF32(simU.emissionRateScale, 1.0f));
+    CHECK(simU.simSpaceFlags == ComputeSimSpace_World);
+
+    // 6c. Non-default overrides set exact bits in both SimUniforms and DrawUniforms.
+    ComputeDynamicOverrides activeOv{};
+    activeOv.tintColorRGBA = 0x804080FFu; // R=255, G=128, B=64, A=128
+    activeOv.uniformScale = 2.5f;
+    activeOv.emissionRateScale = 0.5f;
+    activeOv.simSpaceFlags = ComputeSimSpace_Local;
+    activeOv.localSpaceOrigin = Vec2(100.0f, -50.0f);
+    CHECK(!activeOv.IsDefault());
+    CHECK(ValidateComputeDynamicOverrides(activeOv).IsOk());
+
+    CHECK(PackComputeSimUniforms(simParams, activeOv, 64u, 15u, 64u, 0u, 10u, 1u, vp, simU).IsOk());
+    CHECK(simU.tintColorRGBA == 0x804080FFu);
+    CHECK(NearF32(simU.uniformScale, 2.5f));
+    CHECK(NearF32(simU.emissionRateScale, 0.5f));
+    CHECK((simU.simSpaceFlags & ComputeSimSpace_Local) != 0u);
+    CHECK((simU.simSpaceFlags & ComputeSimFlag_TintOverride) != 0u);
+    CHECK((simU.simSpaceFlags & ComputeSimFlag_UniformScaleOverride) != 0u);
+    CHECK((simU.simSpaceFlags & ComputeSimFlag_EmissionRateScaleOverride) != 0u);
+    CHECK(NearF32(simU.localSpaceOriginX, 100.0f) && NearF32(simU.localSpaceOriginY, -50.0f));
+
+    ComputeDrawUniformsGpu drawU{};
+    CHECK(PackComputeDrawUniforms(vp, true, 32u, 15u, 1.0f / 120.0f, 42u, UINT64_C(0x1122334455667788), activeOv,
+                                  ComputeStretchBillboardConfig{}, ComputeFlipbookConfig{}, drawU)
+              .IsOk());
+    CHECK(NearF32(drawU.viewportOriginX, 10.0f) && NearF32(drawU.viewportOriginY, 20.0f));
+    CHECK(NearF32(drawU.viewportSizeX, 640.0f) && NearF32(drawU.viewportSizeY, 480.0f));
+    CHECK(drawU.useVisibleIndices == 1u && drawU.visibleCountOverride == 32u && drawU.substepLow == 15u);
+    CHECK(drawU.tintColorRGBA == 0x804080FFu);
+    CHECK(NearF32(drawU.uniformScale, 2.5f));
+    CHECK(NearF32(drawU.emissionRateScale, 0.5f));
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_TintOverride) != 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_UniformScale) != 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_LocalSpace) != 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_VelocityStretch) == 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_Flipbook) == 0u);
+    CHECK(NearF32(drawU.localSpaceOriginX, 100.0f) && NearF32(drawU.localSpaceOriginY, -50.0f));
+    CHECK(drawU.instanceSeedLow == 0x55667788u && drawU.instanceSeedHigh == 0x11223344u);
+
+    // 6d. Spawn scaling & RGBA8 tint modulation parity helpers.
+    CHECK(ScaleComputeSpawnCount(10u, 0.5f, true) == 5u);
+    CHECK(ScaleComputeSpawnCount(10u, 0.0f, true) == 0u);
+    CHECK(ScaleComputeSpawnCount(10u, 2.0f, true) == 10u); // Clamped to buffer request count (no GPU OOB)
+    CHECK(ScaleComputeSpawnCount(10u, 0.0f, false) == 10u);
+    // Modulate (200, 100, 50, 255) by (255, 128, 0, 128) -> (200, 50, 0, 128).
+    const uint32_t modColor = ModulateComputeColorRGBA8(0xFF3264C8u, 0x800080FFu);
+    CHECK((modColor & 0xFFu) == 200u);
+    CHECK(((modColor >> 8u) & 0xFFu) == 50u);
+    CHECK(((modColor >> 16u) & 0xFFu) == 0u);
+    CHECK(((modColor >> 24u) & 0xFFu) == 128u);
+
+    // 6e. Invalid override validation rejections (NaN, <=0 uniformScale, <0 rateScale, unknown simSpaceFlags).
+    const float nanVal = nanf("");
+    {
+        ComputeDynamicOverrides bad = defOv;
+        bad.uniformScale = 0.0f;
+        CHECK(ValidateComputeDynamicOverrides(bad).Code() == ErrorCode::InvalidArgument);
+        bad.uniformScale = -1.0f;
+        CHECK(ValidateComputeDynamicOverrides(bad).Code() == ErrorCode::InvalidArgument);
+        bad.uniformScale = nanVal;
+        CHECK(ValidateComputeDynamicOverrides(bad).Code() == ErrorCode::InvalidArgument);
+    }
+    {
+        ComputeDynamicOverrides bad = defOv;
+        bad.emissionRateScale = -0.1f;
+        CHECK(ValidateComputeDynamicOverrides(bad).Code() == ErrorCode::InvalidArgument);
+        bad.emissionRateScale = nanVal;
+        CHECK(ValidateComputeDynamicOverrides(bad).Code() == ErrorCode::InvalidArgument);
+    }
+    {
+        ComputeDynamicOverrides bad = defOv;
+        bad.simSpaceFlags = 0x8000u;
+        CHECK(ValidateComputeDynamicOverrides(bad).Code() == ErrorCode::InvalidArgument);
+    }
+    {
+        ComputeDynamicOverrides bad = defOv;
+        bad.localSpaceOrigin.x = nanVal;
+        CHECK(ValidateComputeDynamicOverrides(bad).Code() == ErrorCode::InvalidArgument);
+    }
+    // Zero-area viewport rejected cleanly by PackComputeDrawUniforms.
+    {
+        ComputeViewportRect2D badVp = vp;
+        badVp.maxX = badVp.minX;
+        CHECK(PackComputeDrawUniforms(badVp, false, 0u, 0u, 1.0f / 60.0f, 1u, 1u, defOv,
+                                      ComputeStretchBillboardConfig{}, ComputeFlipbookConfig{}, drawU)
+                  .Code() == ErrorCode::InvalidArgument);
+    }
+}
+
+// ============================================================================
+// Suite 7: Wave 3 Stretch Billboard & Flipbook Atlas Math / Edge Clamping
+// ============================================================================
+void TestStretchBillboardAndFlipbookParity() noexcept {
+    // 7a. Stretch billboard: velocity alignment, maxStretch clamp, uniformScale, and zero-speed fallback.
+    ComputeStretchBillboardConfig stretch{};
+    stretch.enabled = true;
+    stretch.lengthScale = 1.5f;
+    stretch.speedScale = 0.1f;
+    stretch.maxStretch = 4.0f;
+    CHECK(ValidateComputeStretchBillboard(stretch).IsOk());
+
+    // Speed = |(30, 40)| = 50 -> raw stretch = 1.5 + 5.0 = 6.5 -> clamped to maxStretch = 4.0.
+    // Base size (4, 2) * uniformScale 2.0 = (8, 4) -> stretched size = (32, 4), axis = (0.6, 0.8).
+    const ComputeStretchEvalResult fast =
+        EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(30.0f, 40.0f), 1.23f, 2.0f, stretch);
+    CHECK(fast.velocityAligned);
+    CHECK(NearF32(fast.stretchFactor, 4.0f));
+    CHECK(NearF32(fast.effectiveSize.x, 32.0f) && NearF32(fast.effectiveSize.y, 4.0f));
+    CHECK(NearF32(fast.axisCos, 0.6f) && NearF32(fast.axisSin, 0.8f));
+
+    // Unclamped moderate velocity: speed = |(10, 0)| = 10 -> stretch = 1.5 + 1.0 = 2.5 < maxStretch 4.0.
+    const ComputeStretchEvalResult med =
+        EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(10.0f, 0.0f), 0.5f, 1.0f, stretch);
+    CHECK(med.velocityAligned);
+    CHECK(NearF32(med.stretchFactor, 2.5f));
+    CHECK(NearF32(med.effectiveSize.x, 10.0f) && NearF32(med.effectiveSize.y, 2.0f));
+    CHECK(NearF32(med.axisCos, 1.0f) && NearF32(med.axisSin, 0.0f));
+
+    // Zero-speed & sub-epsilon safe fallback: keeps particle fallbackRotationRad without NaN/div0!
+    const float fallbackAngle = 0.75f;
+    const ComputeStretchEvalResult zeroVel =
+        EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(0.0f, 0.0f), fallbackAngle, 1.0f, stretch);
+    CHECK(!zeroVel.velocityAligned);
+    CHECK(NearF32(zeroVel.stretchFactor, 1.5f));
+    CHECK(NearF32(zeroVel.effectiveSize.x, 6.0f) && NearF32(zeroVel.effectiveSize.y, 2.0f));
+    CHECK(NearF32(zeroVel.axisCos, cosf(fallbackAngle)) && NearF32(zeroVel.axisSin, sinf(fallbackAngle)));
+
+    const ComputeStretchEvalResult tinyVel =
+        EvaluateComputeStretchBillboard(Vec2(4.0f, 2.0f), Vec2(1e-7f, -1e-7f), fallbackAngle, 1.0f, stretch);
+    CHECK(!tinyVel.velocityAligned);
+    CHECK(isfinite(tinyVel.axisCos) != 0 && isfinite(tinyVel.axisSin) != 0);
+    CHECK(NearF32(tinyVel.axisCos, cosf(fallbackAngle)) && NearF32(tinyVel.axisSin, sinf(fallbackAngle)));
+
+    // Invalid stretch configs rejected.
+    {
+        ComputeStretchBillboardConfig bad = stretch;
+        bad.lengthScale = -0.5f;
+        CHECK(ValidateComputeStretchBillboard(bad).Code() == ErrorCode::InvalidArgument);
+        bad = stretch;
+        bad.speedScale = -1.0f;
+        CHECK(ValidateComputeStretchBillboard(bad).Code() == ErrorCode::InvalidArgument);
+        bad = stretch;
+        bad.maxStretch = nanf("");
+        CHECK(ValidateComputeStretchBillboard(bad).Code() == ErrorCode::InvalidArgument);
+    }
+
+    // 7b. Flipbook atlas UV stepping: age-normalized mode, FPS loop vs clamp, startFrame, randomStart, UV clamping.
+    ComputeFlipbookConfig fbAge{};
+    fbAge.cols = 4u;
+    fbAge.rows = 2u;
+    fbAge.frameCount = 6u;
+    fbAge.startFrame = 1u; // Cells 1..6 out of 8 (col=1..3 row=0, col=0..2 row=1)
+    fbAge.fps = 0.0f;      // Age-normalized mode
+    fbAge.loop = false;
+    CHECK(ValidateComputeFlipbook(fbAge).IsOk());
+
+    // u=0.0 -> localFrame=0 -> cell=1 -> (col=1, row=0) -> u:[0.25, 0.50], v:[0.0, 0.5].
+    const ComputeFlipbookEvalResult f0 = EvaluateComputeFlipbook(fbAge, 0.0f, 0.0f, 1u, 7u, 0u);
+    CHECK(f0.active && f0.frameIndex == 0u && f0.cellIndex == 1u && f0.col == 1u && f0.row == 0u);
+    CHECK(NearF32(f0.uvMin.x, 0.25f) && NearF32(f0.uvMin.y, 0.0f));
+    CHECK(NearF32(f0.uvMax.x, 0.50f) && NearF32(f0.uvMax.y, 0.5f));
+
+    // u=0.5 -> floor(0.5 * 6) = 3 -> cell=4 -> (col=0, row=1) -> u:[0.0, 0.25], v:[0.5, 1.0].
+    const ComputeFlipbookEvalResult fMid = EvaluateComputeFlipbook(fbAge, 0.5f, 0.5f, 1u, 7u, 0u);
+    CHECK(fMid.active && fMid.frameIndex == 3u && fMid.cellIndex == 4u && fMid.col == 0u && fMid.row == 1u);
+    CHECK(NearF32(fMid.uvMin.x, 0.0f) && NearF32(fMid.uvMin.y, 0.5f));
+    CHECK(NearF32(fMid.uvMax.x, 0.25f) && NearF32(fMid.uvMax.y, 1.0f));
+
+    // u=1.0 and u=1.5 clamp safely to last frame (localFrame=5, cell=6, col=2, row=1).
+    const ComputeFlipbookEvalResult fEnd = EvaluateComputeFlipbook(fbAge, 1.5f, 1.5f, 1u, 7u, 0u);
+    CHECK(fEnd.active && fEnd.frameIndex == 5u && fEnd.cellIndex == 6u && fEnd.col == 2u && fEnd.row == 1u);
+
+    // Out-of-range corner UV is clamped cleanly to cell bounds.
+    const Vec2 uvClampLo = ApplyComputeFlipbookUv(fMid, Vec2(-0.5f, -1.0f));
+    const Vec2 uvClampHi = ApplyComputeFlipbookUv(fMid, Vec2(2.0f, 3.0f));
+    CHECK(NearF32(uvClampLo.x, 0.0f) && NearF32(uvClampLo.y, 0.5f));
+    CHECK(NearF32(uvClampHi.x, 0.25f) && NearF32(uvClampHi.y, 1.0f));
+
+    // FPS mode with loop=true vs loop=false: 10 fps, 4 frames, age=0.55s -> rawFrame=5.
+    ComputeFlipbookConfig fbFps{};
+    fbFps.cols = 2u;
+    fbFps.rows = 2u;
+    fbFps.frameCount = 4u;
+    fbFps.fps = 10.0f;
+    fbFps.loop = true;
+    const ComputeFlipbookEvalResult fLoop = EvaluateComputeFlipbook(fbFps, 0.55f, 0.0f, 1u, 7u, 0u);
+    CHECK(fLoop.active && fLoop.frameIndex == 1u && fLoop.col == 1u && fLoop.row == 0u);
+
+    fbFps.loop = false;
+    const ComputeFlipbookEvalResult fClamp = EvaluateComputeFlipbook(fbFps, 0.55f, 0.0f, 1u, 7u, 0u);
+    CHECK(fClamp.active && fClamp.frameIndex == 3u && fClamp.col == 1u && fClamp.row == 1u);
+
+    // Deterministic random start frame via RNG channel 17.
+    fbFps.loop = true;
+    fbFps.randomStartFrame = true;
+    const uint32_t expectedRnd = ComputeChannelRandomU32(99u, 7u, 5u, kComputeRngChannelFlipbookStart) % 4u;
+    const ComputeFlipbookEvalResult fRnd = EvaluateComputeFlipbook(fbFps, 0.0f, 0.0f, 99u, 7u, 5u);
+    CHECK(fRnd.active && fRnd.frameIndex == expectedRnd);
+
+    // PackComputeDrawUniforms packs stretch + flipbook bits & packed cols/rows/frames/start cleanly.
+    ComputeViewportRect2D vp{};
+    vp.enabled = true;
+    vp.minX = 0.0f;
+    vp.minY = 0.0f;
+    vp.maxX = 128.0f;
+    vp.maxY = 128.0f;
+    ComputeDrawUniformsGpu drawU{};
+    CHECK(PackComputeDrawUniforms(vp, false, 0u, 10u, 1.0f / 60.0f, 7u, 99u, ComputeDynamicOverrides{}, stretch,
+                                  fbFps, drawU)
+              .IsOk());
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_VelocityStretch) != 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_Flipbook) != 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_FlipbookLoop) != 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_FlipbookUseFps) != 0u);
+    CHECK((drawU.drawFeatureFlags & ComputeDrawFeature_FlipbookRandomStart) != 0u);
+    CHECK(NearF32(drawU.stretchLengthScale, 1.5f));
+    CHECK(NearF32(drawU.stretchSpeedScale, 0.1f));
+    CHECK(NearF32(drawU.stretchMaxStretch, 4.0f));
+    CHECK(NearF32(drawU.flipbookFps, 10.0f));
+    CHECK((drawU.flipbookColsRows & 0xFFFFu) == 2u && ((drawU.flipbookColsRows >> 16u) & 0xFFFFu) == 2u);
+    CHECK((drawU.flipbookFramesStart & 0xFFFFu) == 4u && ((drawU.flipbookFramesStart >> 16u) & 0xFFFFu) == 0u);
+
+    // Invalid flipbook configs rejected.
+    {
+        ComputeFlipbookConfig bad{};
+        bad.cols = 0u;
+        CHECK(ValidateComputeFlipbook(bad).Code() == ErrorCode::InvalidArgument);
+        bad = ComputeFlipbookConfig{2u, 2u, 5u, 0u, 0.0f, true, false};
+        CHECK(ValidateComputeFlipbook(bad).Code() == ErrorCode::InvalidArgument);
+        bad = ComputeFlipbookConfig{2u, 2u, 4u, 4u, 0.0f, true, false};
+        CHECK(ValidateComputeFlipbook(bad).Code() == ErrorCode::InvalidArgument);
+        bad = ComputeFlipbookConfig{2u, 2u, 4u, 0u, -1.0f, true, false};
+        CHECK(ValidateComputeFlipbook(bad).Code() == ErrorCode::InvalidArgument);
+    }
+}
+
+// ============================================================================
+// Suite 8: Wave 3 2-Level Death-Cascade Dispatch Parameters & Fan-Out Clamping
+// ============================================================================
+void TestTwoLevelCascadeDispatchBounds() noexcept {
+    // 8a. Valid 2-level cascade (Level 1 + Level 2) with queue cap, shared fan-out cap, and child capacity cap.
+    ComputeCascadeLevelInput inputs[2]{};
+    // Level 1: 80 incoming deaths -> clamped to queue cap 64; 64 * 3 = 192 requested -> clamped to per-level cap 120;
+    //          child capacity 100 -> 100 accepted, 20 pool-dropped, dispatchGroupsX = ceil(100/64) = 2.
+    inputs[0u].cascadeDepth = 1u;
+    inputs[0u].parentEmitterId = 100u;
+    inputs[0u].childEmitterId = 200u;
+    inputs[0u].incomingDeathEventCount = 80u;
+    inputs[0u].spawnCountPerDeath = 3u;
+    inputs[0u].childRemainingCapacity = 100u;
+    inputs[0u].inheritVelocity = 0.5f;
+
+    // Level 2: 40 incoming deaths -> 40 * 4 = 160 requested -> remaining total fan-out is (150 - 120) = 30!
+    //          clamped to 30, child capacity 64 -> 30 accepted, 130 fan-out dropped, dispatchGroupsX = ceil(30/64) = 1.
+    inputs[1u].cascadeDepth = 2u;
+    inputs[1u].parentEmitterId = 200u;
+    inputs[1u].childEmitterId = 300u;
+    inputs[1u].incomingDeathEventCount = 40u;
+    inputs[1u].spawnCountPerDeath = 4u;
+    inputs[1u].childRemainingCapacity = 64u;
+    inputs[1u].inheritVelocity = 1.0f;
+
+    ComputeCascadeDispatchLimits limits{};
+    limits.maxDepth = 2u;
+    limits.maxQueueEventsPerLevel = 64u;
+    limits.maxFanOutPerLevel = 120u;
+    limits.maxTotalFanOutPerStep = 150u;
+    limits.workgroupSizeX = 64u;
+
+    ComputeCascadeDispatchPlan plan{};
+    CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(inputs, 2u), limits, plan).IsOk());
+    CHECK(plan.levelCount == 2u);
+    CHECK(plan.anyLevelClamped);
+
+    const ComputeCascadeLevelDispatchParams& l1 = plan.levels[0u];
+    CHECK(l1.cascadeDepth == 1u && l1.boundedDeathEventCount == 64u && l1.droppedQueueEvents == 16u);
+    CHECK(l1.rawRequestedChildren == 192u && l1.fanOutClampedChildren == 120u && l1.droppedFanOutChildren == 72u);
+    CHECK(l1.acceptedChildren == 100u && l1.droppedPoolFullChildren == 20u && l1.dispatchGroupsX == 2u && l1.clamped);
+
+    const ComputeCascadeLevelDispatchParams& l2 = plan.levels[1u];
+    CHECK(l2.cascadeDepth == 2u && l2.boundedDeathEventCount == 40u && l2.droppedQueueEvents == 0u);
+    CHECK(l2.effectiveFanOutCap == 30u && l2.rawRequestedChildren == 160u && l2.fanOutClampedChildren == 30u);
+    CHECK(l2.droppedFanOutChildren == 130u && l2.acceptedChildren == 30u && l2.droppedPoolFullChildren == 0u);
+    CHECK(l2.dispatchGroupsX == 1u && l2.clamped);
+
+    CHECK(plan.totalAcceptedChildren == 130u);
+    CHECK(plan.totalDroppedFanOutChildren == 202u);
+    CHECK(plan.totalDroppedPoolFullChildren == 20u);
+    CHECK(plan.totalDispatchGroups == 3u);
+
+    // Pack Level 2 into ComputeSimUniformsGpu + ComputeDispatchRecord.
+    ComputeEmitterSimParams simP{};
+    simP.emitterId = 300u;
+    simP.playGeneration = 1u;
+    ComputeSimUniformsGpu cascadeSimU{};
+    CHECK(PackComputeSimUniforms(simP, ComputeDynamicOverrides{}, 64u, 20u, 64u, 8u, 0u, 1u, ComputeViewportRect2D{},
+                                 cascadeSimU, &l2)
+              .IsOk());
+    CHECK((cascadeSimU.simSpaceFlags & ComputeSimFlag_CascadeEnabled) != 0u);
+    CHECK(cascadeSimU.cascadeDepth == 2u && cascadeSimU.cascadeMaxDepth == 2u);
+    CHECK(cascadeSimU.cascadeSpawnCount == 4u && cascadeSimU.cascadeMaxFanOut == 30u);
+    CHECK(cascadeSimU.cascadeChildEmitterId == 300u && cascadeSimU.spawnRequestCount == 40u);
+    CHECK(NearF32(cascadeSimU.cascadeInheritVel, 1.0f));
+
+    const ComputeDispatchRecord rec2 = BuildCascadeLevelDispatchRecord(l2, 1u, 20u);
+    CHECK(rec2.passKind == ComputeKernelPassKind::CascadeEmit);
+    CHECK(rec2.emitterId == 300u && rec2.dispatchGroupsX == 1u && rec2.activeItems == 30u && rec2.outsideRenderPass);
+
+    // 8b. Overflow-safe huge spawnCountPerDeath clamps cleanly without u32 wraparound.
+    {
+        ComputeCascadeLevelInput huge[1]{};
+        huge[0u].cascadeDepth = 1u;
+        huge[0u].parentEmitterId = 10u;
+        huge[0u].childEmitterId = 20u;
+        huge[0u].incomingDeathEventCount = 64u;
+        huge[0u].spawnCountPerDeath = 0x40000000u;
+        huge[0u].childRemainingCapacity = 1000u;
+
+        ComputeCascadeDispatchPlan hugePlan{};
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(huge, 1u), limits, hugePlan)
+                  .IsOk());
+        CHECK(hugePlan.levels[0u].fanOutClampedChildren == 120u);
+        CHECK(hugePlan.levels[0u].acceptedChildren == 120u);
+        CHECK(hugePlan.levels[0u].clamped);
+    }
+
+    // 8c. Rejections: depth > 2, >2 levels, depth 0, non-monotonic order, self-parent, bad limits.
+    {
+        ComputeCascadeLevelInput badDepth[1]{};
+        badDepth[0u] = inputs[0u];
+        badDepth[0u].cascadeDepth = 3u;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(badDepth, 1u), limits, plan)
+                  .Code() == ErrorCode::QuotaExceeded);
+
+        badDepth[0u].cascadeDepth = 0u;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(badDepth, 1u), limits, plan)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        ComputeCascadeLevelInput threeLevels[3]{inputs[0u], inputs[1u], inputs[1u]};
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(threeLevels, 3u), limits, plan)
+                  .Code() == ErrorCode::QuotaExceeded);
+
+        ComputeCascadeLevelInput reversed[2]{inputs[1u], inputs[0u]};
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(reversed, 2u), limits, plan)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        ComputeCascadeLevelInput selfParent[1]{inputs[0u]};
+        selfParent[0u].childEmitterId = selfParent[0u].parentEmitterId;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(selfParent, 1u), limits, plan)
+                  .Code() == ErrorCode::InvalidArgument);
+
+        ComputeCascadeDispatchLimits badLim = limits;
+        badLim.maxDepth = 3u;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(inputs, 1u), badLim, plan)
+                  .Code() == ErrorCode::QuotaExceeded);
+
+        badLim = limits;
+        badLim.workgroupSizeX = 48u;
+        CHECK(BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput>(inputs, 1u), badLim, plan)
+                  .Code() == ErrorCode::InvalidArgument);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -828,6 +1231,9 @@ int main() {
         TestBudgetSaturationAndForceGpuFailClosed(alloc);
         TestFourBackendCapabilityParityMatrix();
         TestMultiEmitterTrailAndStaleSlotReuseGuards(alloc);
+        TestDynamicOverrideUniformPackingAndValidation();
+        TestStretchBillboardAndFlipbookParity();
+        TestTwoLevelCascadeDispatchBounds();
     }
     CHECK(heap.ActiveBytes() == 0u);
 
@@ -835,6 +1241,6 @@ int main() {
         printf("C18 VFX COMPUTE PLAN TESTS FAILED: %d failure(s) out of %d checks\n", gFailures, gChecks);
         return 1;
     }
-    printf("C18 VFX COMPUTE PLAN TESTS PASSED (5/5 suites, %d checks, 0 failures, 0 leaks)\n", gChecks);
+    printf("C18 VFX COMPUTE PLAN TESTS PASSED (8/8 suites, %d checks, 0 failures, 0 leaks)\n", gChecks);
     return 0;
 }

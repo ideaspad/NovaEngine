@@ -325,4 +325,282 @@ struct ComputeIndirectDrawDescriptor {
                                                         const ComputeDeviceCapabilities& caps,
                                                         uint64_t expectedLayoutDigest) noexcept;
 
+// ============================================================================
+// Wave 3 GPU Compute Shader Feature Parity Descriptors & Uniform Packing
+//   - Per-instance dynamic overrides (tintColorRGBA, uniformScale, emissionRateScale, simSpaceFlags)
+//   - Velocity-aligned stretch billboard & flipbook atlas UV stepping
+//   - 2-level death-cascade dispatch parameters & fan-out clamping
+// ============================================================================
+
+inline constexpr uint32_t kComputeSimUniformsBytes = 128u;
+inline constexpr uint32_t kComputeDrawUniformsBytes = 96u;
+inline constexpr uint32_t kComputeMaxCascadeLevels = kMaxCascadeDepth; // 2
+inline constexpr uint32_t kComputeDefaultMaxCascadeFanOutPerStep = 256u;
+inline constexpr uint32_t kComputeRngChannelFlipbookStart = 17u;
+
+enum ComputeSimSpaceFlags : uint32_t {
+    ComputeSimSpace_World = 0u,
+    ComputeSimSpace_Local = 1u << 0u,
+    ComputeSimFlag_TintOverride = 1u << 1u,
+    ComputeSimFlag_UniformScaleOverride = 1u << 2u,
+    ComputeSimFlag_EmissionRateScaleOverride = 1u << 3u,
+    ComputeSimFlag_CascadeEnabled = 1u << 4u,
+    ComputeSimFlag_AllKnown = (1u << 5u) - 1u,
+};
+
+enum ComputeDrawFeatureFlags : uint32_t {
+    ComputeDrawFeature_None = 0u,
+    ComputeDrawFeature_TintOverride = 1u << 0u,
+    ComputeDrawFeature_UniformScale = 1u << 1u,
+    ComputeDrawFeature_VelocityStretch = 1u << 2u,
+    ComputeDrawFeature_Flipbook = 1u << 3u,
+    ComputeDrawFeature_FlipbookLoop = 1u << 4u,
+    ComputeDrawFeature_FlipbookUseFps = 1u << 5u,
+    ComputeDrawFeature_FlipbookRandomStart = 1u << 6u,
+    ComputeDrawFeature_LocalSpace = 1u << 7u,
+    ComputeDrawFeature_AllKnown = (1u << 8u) - 1u,
+};
+
+// Per-instance dynamic overrides matching CPU (VfxCpuRuntimeOverrides) and Analytic semantics.
+struct ComputeDynamicOverrides {
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float uniformScale = 1.0f;
+    float emissionRateScale = 1.0f;
+    uint32_t simSpaceFlags = ComputeSimSpace_World;
+    Vec2 localSpaceOrigin{0.0f, 0.0f};
+
+    [[nodiscard]] constexpr bool IsDefault() const noexcept {
+        return tintColorRGBA == 0xFFFFFFFFu && uniformScale == 1.0f && emissionRateScale == 1.0f &&
+               simSpaceFlags == ComputeSimSpace_World && localSpaceOrigin.x == 0.0f && localSpaceOrigin.y == 0.0f;
+    }
+};
+
+// Velocity-aligned stretched billboard configuration for Compute draw shader.
+struct ComputeStretchBillboardConfig {
+    bool enabled = false;
+    float lengthScale = 1.0f; // Base length multiplier along velocity axis (>= 0)
+    float speedScale = 0.0f;  // Extra length multiplier per unit speed (>= 0)
+    float maxStretch = 0.0f;  // Optional upper cap on stretch factor (0 = unclamped)
+};
+
+// Flipbook / texture atlas UV stepping configuration for Compute draw shader.
+struct ComputeFlipbookConfig {
+    uint16_t cols = 1u;
+    uint16_t rows = 1u;
+    uint16_t frameCount = 1u;
+    uint16_t startFrame = 0u;
+    float fps = 0.0f;              // 0 = normalized age over life; >0 = FPS mode
+    bool loop = true;              // true = wrap modulo frameCount; false = clamp to last frame
+    bool randomStartFrame = false; // Deterministic per-particle offset via RNG channel 17
+};
+
+// Exact 128-byte std140/cbuffer struct matching SimUniforms in particle_compute_kernels.slang.
+// Bytes 0..79 preserve the legacy P19/P24 layout bit-for-bit.
+struct alignas(16) ComputeSimUniformsGpu {
+    uint32_t capacity = 0u;
+    uint32_t substepLow = 0u;
+    uint32_t substepHigh = 0u;
+    uint32_t workgroupSize = kDefaultWorkgroupSize;
+    float stepDt = 1.0f / 120.0f;
+    float drag = 0.0f;
+    float speedLimit = 0.0f;
+    uint32_t flags = 0u;
+    float gravityX = 0.0f;
+    float gravityY = 0.0f;
+    float viewportMinX = 0.0f;
+    float viewportMinY = 0.0f;
+    float viewportMaxX = 0.0f;
+    float viewportMaxY = 0.0f;
+    uint32_t emitterId = 0u;
+    uint32_t playGeneration = 0u;
+    uint32_t spawnRequestCount = 0u;
+    uint32_t blockCount = 1u;
+    uint32_t pad1 = 0u;
+    uint32_t pad2 = 0u;
+    // Wave 3 Dynamic Override & 2-Level Cascade Extension (offsets 80..127)
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float uniformScale = 1.0f;
+    float emissionRateScale = 1.0f;
+    uint32_t simSpaceFlags = ComputeSimSpace_World;
+    uint32_t cascadeDepth = 0u;
+    uint32_t cascadeMaxDepth = kComputeMaxCascadeLevels;
+    uint32_t cascadeSpawnCount = 0u;
+    uint32_t cascadeMaxFanOut = kComputeDefaultMaxCascadeFanOutPerStep;
+    uint32_t cascadeChildEmitterId = 0u;
+    float cascadeInheritVel = 0.0f;
+    float localSpaceOriginX = 0.0f;
+    float localSpaceOriginY = 0.0f;
+};
+static_assert(sizeof(ComputeSimUniformsGpu) == kComputeSimUniformsBytes, "ComputeSimUniformsGpu must be 128 B");
+static_assert(alignof(ComputeSimUniformsGpu) == 16u, "ComputeSimUniformsGpu must be 16-byte aligned");
+static_assert(offsetof(ComputeSimUniformsGpu, tintColorRGBA) == 80u);
+static_assert(offsetof(ComputeSimUniformsGpu, uniformScale) == 84u);
+static_assert(offsetof(ComputeSimUniformsGpu, emissionRateScale) == 88u);
+static_assert(offsetof(ComputeSimUniformsGpu, simSpaceFlags) == 92u);
+static_assert(offsetof(ComputeSimUniformsGpu, cascadeDepth) == 96u);
+static_assert(offsetof(ComputeSimUniformsGpu, cascadeMaxDepth) == 100u);
+static_assert(offsetof(ComputeSimUniformsGpu, cascadeSpawnCount) == 104u);
+static_assert(offsetof(ComputeSimUniformsGpu, cascadeMaxFanOut) == 108u);
+static_assert(offsetof(ComputeSimUniformsGpu, cascadeChildEmitterId) == 112u);
+static_assert(offsetof(ComputeSimUniformsGpu, cascadeInheritVel) == 116u);
+static_assert(offsetof(ComputeSimUniformsGpu, localSpaceOriginX) == 120u);
+static_assert(offsetof(ComputeSimUniformsGpu, localSpaceOriginY) == 124u);
+
+// Exact 96-byte std140/cbuffer struct matching ComputeDrawUniforms in particle_compute_draw.slang.
+// Bytes 0..31 preserve the legacy P19/P24 DrawUniformsGpu layout bit-for-bit.
+struct alignas(16) ComputeDrawUniformsGpu {
+    float viewportOriginX = 0.0f;
+    float viewportOriginY = 0.0f;
+    float viewportSizeX = 64.0f;
+    float viewportSizeY = 64.0f;
+    uint32_t useVisibleIndices = 0u;
+    uint32_t visibleCountOverride = 0u;
+    uint32_t drawFeatureFlags = ComputeDrawFeature_None;
+    uint32_t substepLow = 0u;
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float uniformScale = 1.0f;
+    float emissionRateScale = 1.0f;
+    uint32_t simSpaceFlags = ComputeSimSpace_World;
+    float localSpaceOriginX = 0.0f;
+    float localSpaceOriginY = 0.0f;
+    float stretchLengthScale = 1.0f;
+    float stretchSpeedScale = 0.0f;
+    float stretchMaxStretch = 0.0f;
+    float flipbookFps = 0.0f;
+    float stepDt = 1.0f / 120.0f;
+    uint32_t flipbookColsRows = 0x00010001u;
+    uint32_t flipbookFramesStart = 1u;
+    uint32_t emitterId = 0u;
+    uint32_t instanceSeedLow = 0u;
+    uint32_t instanceSeedHigh = 0u;
+};
+static_assert(sizeof(ComputeDrawUniformsGpu) == kComputeDrawUniformsBytes, "ComputeDrawUniformsGpu must be 96 B");
+static_assert(alignof(ComputeDrawUniformsGpu) == 16u, "ComputeDrawUniformsGpu must be 16-byte aligned");
+static_assert(offsetof(ComputeDrawUniformsGpu, drawFeatureFlags) == 24u);
+static_assert(offsetof(ComputeDrawUniformsGpu, substepLow) == 28u);
+static_assert(offsetof(ComputeDrawUniformsGpu, tintColorRGBA) == 32u);
+static_assert(offsetof(ComputeDrawUniformsGpu, uniformScale) == 36u);
+static_assert(offsetof(ComputeDrawUniformsGpu, emissionRateScale) == 40u);
+static_assert(offsetof(ComputeDrawUniformsGpu, simSpaceFlags) == 44u);
+static_assert(offsetof(ComputeDrawUniformsGpu, localSpaceOriginX) == 48u);
+static_assert(offsetof(ComputeDrawUniformsGpu, stretchLengthScale) == 56u);
+static_assert(offsetof(ComputeDrawUniformsGpu, stretchSpeedScale) == 60u);
+static_assert(offsetof(ComputeDrawUniformsGpu, stretchMaxStretch) == 64u);
+static_assert(offsetof(ComputeDrawUniformsGpu, flipbookFps) == 68u);
+static_assert(offsetof(ComputeDrawUniformsGpu, stepDt) == 72u);
+static_assert(offsetof(ComputeDrawUniformsGpu, flipbookColsRows) == 76u);
+static_assert(offsetof(ComputeDrawUniformsGpu, flipbookFramesStart) == 80u);
+static_assert(offsetof(ComputeDrawUniformsGpu, emitterId) == 84u);
+static_assert(offsetof(ComputeDrawUniformsGpu, instanceSeedLow) == 88u);
+static_assert(offsetof(ComputeDrawUniformsGpu, instanceSeedHigh) == 92u);
+
+// 2-level death-cascade dispatch configuration & resolved per-level parameters.
+struct ComputeCascadeLevelInput {
+    uint8_t cascadeDepth = 1u; // 1 (root -> child) or 2 (child -> grandchild)
+    uint32_t parentEmitterId = 0u;
+    uint32_t childEmitterId = 0u;
+    uint32_t incomingDeathEventCount = 0u;
+    uint32_t spawnCountPerDeath = 0u;
+    uint32_t childRemainingCapacity = 0u;
+    float inheritVelocity = 0.0f;
+};
+
+struct ComputeCascadeDispatchLimits {
+    uint8_t maxDepth = kComputeMaxCascadeLevels;
+    uint32_t maxQueueEventsPerLevel = kMaxPendingDeathEvents;
+    uint32_t maxFanOutPerLevel = kComputeDefaultMaxCascadeFanOutPerStep;
+    uint32_t maxTotalFanOutPerStep = kComputeDefaultMaxCascadeFanOutPerStep;
+    uint32_t workgroupSizeX = kDefaultWorkgroupSize;
+};
+
+struct ComputeCascadeLevelDispatchParams {
+    uint8_t cascadeDepth = 1u;
+    uint32_t parentEmitterId = 0u;
+    uint32_t childEmitterId = 0u;
+    uint32_t boundedDeathEventCount = 0u;
+    uint32_t spawnCountPerDeath = 0u;
+    uint32_t effectiveFanOutCap = 0u;
+    uint32_t childRemainingCapacity = 0u;
+    uint32_t workgroupSizeX = kDefaultWorkgroupSize;
+    float inheritVelocity = 0.0f;
+
+    uint64_t rawRequestedChildren = 0u;
+    uint32_t fanOutClampedChildren = 0u;
+    uint32_t acceptedChildren = 0u;
+    uint32_t droppedQueueEvents = 0u;
+    uint64_t droppedFanOutChildren = 0u;
+    uint32_t droppedPoolFullChildren = 0u;
+    uint32_t dispatchGroupsX = 0u;
+    bool clamped = false;
+};
+
+struct ComputeCascadeDispatchPlan {
+    FixedArray<ComputeCascadeLevelDispatchParams, kComputeMaxCascadeLevels> levels{};
+    uint32_t levelCount = 0u;
+    uint32_t totalAcceptedChildren = 0u;
+    uint64_t totalDroppedFanOutChildren = 0u;
+    uint32_t totalDroppedPoolFullChildren = 0u;
+    uint32_t totalDispatchGroups = 0u;
+    bool anyLevelClamped = false;
+};
+
+// CPU reference evaluation results matching particle_compute_draw.slang math bit-consistently.
+struct ComputeStretchEvalResult {
+    Vec2 effectiveSize{0.0f, 0.0f};
+    float axisCos = 1.0f;
+    float axisSin = 0.0f;
+    float stretchFactor = 1.0f;
+    bool velocityAligned = false;
+};
+
+struct ComputeFlipbookEvalResult {
+    bool active = false;
+    uint32_t frameIndex = 0u;
+    uint32_t cellIndex = 0u;
+    uint32_t col = 0u;
+    uint32_t row = 0u;
+    Vec2 uvMin{0.0f, 0.0f};
+    Vec2 uvMax{1.0f, 1.0f};
+};
+
+// Validation & uniform packing helpers.
+[[nodiscard]] Result<void> ValidateComputeDynamicOverrides(const ComputeDynamicOverrides& overrides) noexcept;
+[[nodiscard]] Result<void> ValidateComputeStretchBillboard(const ComputeStretchBillboardConfig& config) noexcept;
+[[nodiscard]] Result<void> ValidateComputeFlipbook(const ComputeFlipbookConfig& config) noexcept;
+
+[[nodiscard]] uint32_t ScaleComputeSpawnCount(uint32_t baseCount, float emissionRateScale,
+                                              bool rateScaleEnabled) noexcept;
+[[nodiscard]] uint32_t ModulateComputeColorRGBA8(uint32_t baseRGBA, uint32_t tintRGBA) noexcept;
+
+[[nodiscard]] Result<void> PackComputeSimUniforms(
+    const ComputeEmitterSimParams& params, const ComputeDynamicOverrides& overrides, uint32_t capacity,
+    uint64_t substepIndex, uint32_t workgroupSize, uint32_t flags, uint32_t spawnRequestCount, uint32_t blockCount,
+    const ComputeViewportRect2D& viewport, ComputeSimUniformsGpu& outUniforms,
+    const ComputeCascadeLevelDispatchParams* cascadeLevel = nullptr) noexcept;
+
+[[nodiscard]] Result<void> PackComputeDrawUniforms(
+    const ComputeViewportRect2D& viewport, bool useVisibleIndices, uint32_t visibleCountOverride, uint64_t substepIndex,
+    float stepDt, uint32_t emitterId, uint64_t instanceSeed, const ComputeDynamicOverrides& overrides,
+    const ComputeStretchBillboardConfig& stretch, const ComputeFlipbookConfig& flipbook,
+    ComputeDrawUniformsGpu& outUniforms) noexcept;
+
+// Builds a bounded 2-level death-cascade dispatch plan enforcing depth <= 2, queue cap, and fan-out caps.
+[[nodiscard]] Result<void> BuildTwoLevelCascadeDispatchPlan(Span<const ComputeCascadeLevelInput> levelInputs,
+                                                            const ComputeCascadeDispatchLimits& limits,
+                                                            ComputeCascadeDispatchPlan& outPlan) noexcept;
+
+[[nodiscard]] ComputeDispatchRecord BuildCascadeLevelDispatchRecord(const ComputeCascadeLevelDispatchParams& level,
+                                                                    uint32_t groupId, uint64_t substepIndex) noexcept;
+
+// Reference math evaluators matching particle_compute_draw.slang.
+[[nodiscard]] ComputeStretchEvalResult EvaluateComputeStretchBillboard(
+    Vec2 baseSize, Vec2 velocity, float fallbackRotationRad, float uniformScale,
+    const ComputeStretchBillboardConfig& config) noexcept;
+
+[[nodiscard]] ComputeFlipbookEvalResult EvaluateComputeFlipbook(const ComputeFlipbookConfig& config, float ageSec,
+                                                                float normalizedAge, uint64_t instanceSeed,
+                                                                uint32_t emitterId, uint64_t birthSeq) noexcept;
+
+[[nodiscard]] Vec2 ApplyComputeFlipbookUv(const ComputeFlipbookEvalResult& eval, Vec2 cornerUv) noexcept;
+
 } // namespace nova::vfx::compute

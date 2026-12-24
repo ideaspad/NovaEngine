@@ -4,7 +4,7 @@
 // Excluded on WebGL2 / Android GLES3.
 //
 // Explicit unified binding contract (Vulkan set=0 bindings 0..9 / D3D12 space0):
-//   binding 0 / b0 : ConstantBuffer<SimUniforms>                  uSim            (80 B)
+//   binding 0 / b0 : ConstantBuffer<SimUniforms>                  uSim            (128 B; first 80 B P19/P24 ABI)
 //   binding 1 / t0 : ByteAddressBuffer                            bReadPage       (RO StatePageBuffer)
 //   binding 2 / u0 : RWByteAddressBuffer                          bWritePage      (RW StatePageBuffer)
 //   binding 3 / u1 : RWStructuredBuffer<uint>                     bAliveFlags     (cap * 4 B)
@@ -15,7 +15,17 @@
 //   binding 8 / u6 : RWStructuredBuffer<DrainSummaryGpu>          bDrainSummary   (40 B)
 //   binding 9 / t1 : ByteAddressBuffer                            bSpawnRequests  (reqCount * 64 B)
 
+static const uint kComputeSimSpaceLocal = 1u << 0u;
+static const uint kComputeSimFlagTintOverride = 1u << 1u;
+static const uint kComputeSimFlagScaleOverride = 1u << 2u;
+static const uint kComputeSimFlagRateScaleOverride = 1u << 3u;
+static const uint kComputeSimFlagCascadeEnabled = 1u << 4u;
+static const uint kComputeMaxCascadeDepth = 2u;
+static const uint kComputeMaxCascadeEventsPerStep = 64u;
+static const uint kComputeDefaultMaxCascadeFanOut = 256u;
+
 struct SimUniforms {
+    // --- Legacy 80 B P19/P24 prefix (offsets 0..79, preserved bit-for-bit) ---
     uint capacity;
     uint substepLow;
     uint substepHigh;
@@ -33,6 +43,20 @@ struct SimUniforms {
     uint blockCount; // 0 or 1 = single-wg (total at bBlockSums[0]); >1 = multi-wg (total at bBlockSums[blockCount])
     uint pad1;
     uint pad2;
+
+    // --- Wave 3 Dynamic Override & 2-Level Cascade Extension (offsets 80..127, 48 B -> 128 B total) ---
+    // Zero-default safe: legacy callers uploading 80 B into a zeroed 256 B CBV see 0 here and keep P19/P24 behavior.
+    uint tintColorRGBA;         // 80: packed linear RGBA8 (R in LSB), active when simSpaceFlags & TintOverride
+    float uniformScale;         // 84: positive uniform size multiplier, active when simSpaceFlags & ScaleOverride
+    float emissionRateScale;    // 88: non-negative spawn rate multiplier, active when simSpaceFlags & RateScaleOverride
+    uint simSpaceFlags;         // 92: bitmask of kComputeSimSpace* / kComputeSimFlag*
+    uint cascadeDepth;          // 96: target child cascade depth (1 or 2)
+    uint cascadeMaxDepth;       // 100: depth cap (clamped <= 2; 0 defaults to 2)
+    uint cascadeSpawnCount;     // 104: child spawns per dying parent event
+    uint cascadeMaxFanOut;      // 108: per-step child fan-out cap (0 defaults to 256)
+    uint cascadeChildEmitterId; // 112: target child emitter identifier
+    float cascadeInheritVel;    // 116: parent velocity inheritance factor
+    float2 localSpaceOrigin;    // 120..127: anchor offset when LocalSpace is enabled
 };
 
 struct DrawIndexedIndirectArgsGpu {
@@ -328,6 +352,14 @@ void cs_normal_emit(uint3 tid : SV_DispatchThreadID) {
 
     uint remaining = (cap > surviving) ? (cap - surviving) : 0u;
     uint reqCount = uSim.spawnRequestCount;
+    if ((uSim.simSpaceFlags & kComputeSimFlagRateScaleOverride) != 0u) {
+        if (!(uSim.emissionRateScale > 0.0f)) {
+            reqCount = 0u;
+        } else if (uSim.emissionRateScale < 1.0f) {
+            float scaled = floor(float(reqCount) * uSim.emissionRateScale + 1e-5f);
+            reqCount = min(reqCount, uint(max(scaled, 0.0f)));
+        }
+    }
     uint toAccept = min(reqCount, remaining);
     uint dropped = reqCount - toAccept;
 
@@ -358,6 +390,95 @@ void cs_normal_emit(uint3 tid : SV_DispatchThreadID) {
         uint newDropHi = prevDropHi + (newDropLo < prevDropLo ? 1u : 0u);
 
         bWritePage.Store(0u, surviving + toAccept);
+        bWritePage.Store(8u, newSeqLo);
+        bWritePage.Store(12u, newSeqHi);
+        bWritePage.Store(16u, newDropLo);
+        bWritePage.Store(20u, newDropHi);
+        bWritePage.Store(24u, uSim.substepLow);
+        bWritePage.Store(28u, uSim.substepHigh);
+    }
+}
+
+// Pass 5: Bounded 2-level death-cascade emission appended to child StatePageBuffer (age 0, stepped on next substep).
+// bSpawnRequests stores ordered 64-byte frozen parent death-cascade records:
+//   [0..7]   parentLastAlivePos (f32x2)
+//   [8..15]  parentLastAliveVel (f32x2)
+//   [16..23] childLifetime (f32) + childExpireStepDelta (u32)
+//   [24..31] childRotation (f32) + childAngularVel (f32)
+//   [32..39] childSize (f32x2)
+//   [40..43] childColorRGBA (u32)
+//   [44..51] childBaseVelocity (f32x2)
+//   [52..55] childInheritVelocity (f32; negative -> fallback to uSim.cascadeInheritVel)
+//   [56..63] parentBirthSeq (u32x2)
+// Strictly enforces 2-level depth cap (cascadeDepth in [1, min(cascadeMaxDepth, 2)]),
+// bounded death queue cap (<= 64 events), and per-step fan-out cap (cascadeMaxFanOut) without u32 overflow.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_cascade_emit(uint3 tid : SV_DispatchThreadID) {
+    uint k = tid.x;
+    uint maxDepth = (uSim.cascadeMaxDepth > 0u) ? min(uSim.cascadeMaxDepth, kComputeMaxCascadeDepth)
+                                                : kComputeMaxCascadeDepth;
+    if ((uSim.simSpaceFlags & kComputeSimFlagCascadeEnabled) == 0u ||
+        uSim.cascadeDepth == 0u ||
+        uSim.cascadeDepth > maxDepth ||
+        uSim.cascadeSpawnCount == 0u) {
+        return;
+    }
+
+    bool multiWgSafe = (uSim.flags & 8u) != 0u;
+    uint totalIdx = (uSim.blockCount > 1u) ? min(uSim.blockCount, 64u) : 0u;
+    uint cap = multiWgSafe ? uSim.capacity : bWritePage.Load(4u);
+    uint existingAlive = multiWgSafe ? min(bBlockSums[totalIdx], cap) : bWritePage.Load(0u);
+    uint baseSeqLo = multiWgSafe ? bReadPage.Load(8u) : bWritePage.Load(8u);
+    uint baseSeqHi = multiWgSafe ? bReadPage.Load(12u) : bWritePage.Load(12u);
+    uint prevDropLo = multiWgSafe ? 0u : bWritePage.Load(16u);
+    uint prevDropHi = multiWgSafe ? 0u : bWritePage.Load(20u);
+
+    uint maxFanOut = (uSim.cascadeMaxFanOut > 0u) ? uSim.cascadeMaxFanOut : kComputeDefaultMaxCascadeFanOut;
+    uint boundedEvents = min(uSim.spawnRequestCount, kComputeMaxCascadeEventsPerStep);
+    uint spawnPerEvent = min(uSim.cascadeSpawnCount, maxFanOut);
+    uint fanOutClamped = (spawnPerEvent > 0u && boundedEvents > (maxFanOut / spawnPerEvent))
+                             ? maxFanOut
+                             : (boundedEvents * spawnPerEvent);
+
+    uint remaining = (cap > existingAlive) ? (cap - existingAlive) : 0u;
+    uint toAccept = min(fanOutClamped, remaining);
+    uint dropped = fanOutClamped - toAccept;
+
+    if (k < toAccept) {
+        uint parentIdx = k / spawnPerEvent;
+        uint dst = existingAlive + k;
+        uint reqOff = parentIdx * 64u;
+
+        uint seqLo = baseSeqLo + k;
+        uint seqHi = baseSeqHi + (seqLo < baseSeqLo ? 1u : 0u);
+
+        float2 parentPos = asfloat(bSpawnRequests.Load2(reqOff + 0u));
+        float2 parentVel = asfloat(bSpawnRequests.Load2(reqOff + 8u));
+        float2 baseVel = asfloat(bSpawnRequests.Load2(reqOff + 44u));
+        float recInherit = asfloat(bSpawnRequests.Load(reqOff + 52u));
+        float inheritFactor = (recInherit >= 0.0f) ? recInherit : uSim.cascadeInheritVel;
+        float2 childVel = baseVel + parentVel * inheritFactor;
+
+        bWritePage.Store2(PosOffset(cap, dst), asuint(parentPos));
+        bWritePage.Store2(VelOffset(cap, dst), asuint(childVel));
+        bWritePage.Store2(LifeExpOffset(cap, dst), bSpawnRequests.Load2(reqOff + 16u));
+        bWritePage.Store2(BirthSeqOffset(cap, dst), uint2(seqLo, seqHi));
+        bWritePage.Store2(RotAngOffset(cap, dst), bSpawnRequests.Load2(reqOff + 24u));
+        bWritePage.Store2(SizeOffset(cap, dst), bSpawnRequests.Load2(reqOff + 32u));
+        bWritePage.Store(ColorOffset(cap, dst), bSpawnRequests.Load(reqOff + 40u));
+        bWritePage.Store2(BirthStepOffset(cap, dst), uint2(uSim.substepLow, uSim.substepHigh));
+    }
+
+    AllMemoryBarrierWithGroupSync();
+
+    if (k == 0u) {
+        uint newSeqLo = baseSeqLo + toAccept;
+        uint newSeqHi = baseSeqHi + (newSeqLo < baseSeqLo ? 1u : 0u);
+        uint newDropLo = prevDropLo + dropped;
+        uint newDropHi = prevDropHi + (newDropLo < prevDropLo ? 1u : 0u);
+
+        bWritePage.Store(0u, existingAlive + toAccept);
         bWritePage.Store(8u, newSeqLo);
         bWritePage.Store(12u, newSeqHi);
         bWritePage.Store(16u, newDropLo);
