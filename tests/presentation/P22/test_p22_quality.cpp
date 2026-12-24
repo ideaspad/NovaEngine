@@ -1,6 +1,10 @@
+#include <limits>
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <type_traits>
 
 #include "hash/hash.hpp"
 #include "math/pcg32.hpp"
@@ -15,13 +19,84 @@ using namespace nova;
 using namespace nova::diag;
 using namespace nova::presentation::quality;
 
-int g_checks = 0;
-int g_failures = 0;
+// -----------------------------------------------------------------------------
+// Compile-time ABI, Layout, Enum & Shipping Purity Invariants (ADR-0012)
+// -----------------------------------------------------------------------------
+static_assert(sizeof(QualityTier) == 1u && std::is_same_v<std::underlying_type_t<QualityTier>, uint8_t> &&
+              static_cast<size_t>(QualityTier::Count) == 4u);
+static_assert(sizeof(BudgetDimension) == 1u && std::is_same_v<std::underlying_type_t<BudgetDimension>, uint8_t> &&
+              static_cast<size_t>(BudgetDimension::Count) == 7u);
+static_assert(sizeof(QualityPolicyMode) == 1u && std::is_same_v<std::underlying_type_t<QualityPolicyMode>, uint8_t>);
+static_assert(sizeof(TimingPolicyMode) == 1u && std::is_same_v<std::underlying_type_t<TimingPolicyMode>, uint8_t>);
+static_assert(sizeof(PlanRejectBits) == 4u && std::is_same_v<std::underlying_type_t<PlanRejectBits>, uint32_t> &&
+              kKnownPlanRejectBitsMask == 0xFFu);
+static_assert(sizeof(WindowInvalidReason) == 1u &&
+              std::is_same_v<std::underlying_type_t<WindowInvalidReason>, uint8_t>);
+static_assert(sizeof(SwitchAction) == 1u && std::is_same_v<std::underlying_type_t<SwitchAction>, uint8_t>);
+static_assert(sizeof(SwitchReason) == 1u && std::is_same_v<std::underlying_type_t<SwitchReason>, uint8_t>);
+static_assert(sizeof(ReplayComparisonStatus) == 1u &&
+              std::is_same_v<std::underlying_type_t<ReplayComparisonStatus>, uint8_t>);
+static_assert(sizeof(TelemetryMode) == 1u && std::is_same_v<std::underlying_type_t<TelemetryMode>, uint8_t>);
+static_assert(sizeof(PresentationBreakReason) == 1u &&
+              std::is_same_v<std::underlying_type_t<PresentationBreakReason>, uint8_t>);
+static_assert(sizeof(PresentationStageKind) == 1u &&
+              std::is_same_v<std::underlying_type_t<PresentationStageKind>, uint8_t>);
+static_assert(sizeof(VfxExecRequestMode) == 1u && std::is_same_v<std::underlying_type_t<VfxExecRequestMode>, uint8_t>);
+static_assert(sizeof(VfxExecPath) == 1u && std::is_same_v<std::underlying_type_t<VfxExecPath>, uint8_t>);
+static_assert(sizeof(VfxRejectReason) == 1u && std::is_same_v<std::underlying_type_t<VfxRejectReason>, uint8_t>);
+static_assert(sizeof(GpuSampleStatus) == 1u && std::is_same_v<std::underlying_type_t<GpuSampleStatus>, uint8_t>);
+
+static_assert(std::is_trivially_copyable_v<ResourceBudgetVector> && std::is_standard_layout_v<ResourceBudgetVector> &&
+              sizeof(ResourceBudgetVector) == 56u);
+static_assert(std::is_trivially_copyable_v<VfxTierScalingBase> && std::is_standard_layout_v<VfxTierScalingBase>);
+static_assert(std::is_trivially_copyable_v<VfxTierOverrideSpec> && std::is_standard_layout_v<VfxTierOverrideSpec>);
+static_assert(std::is_trivially_copyable_v<VfxScaledConfig> && std::is_standard_layout_v<VfxScaledConfig>);
+static_assert(std::is_trivially_copyable_v<GroupAllocationOutcome> &&
+              std::is_standard_layout_v<GroupAllocationOutcome>);
+static_assert(std::is_trivially_copyable_v<QuotaAllocationResult> && std::is_standard_layout_v<QuotaAllocationResult>);
+static_assert(std::is_trivially_copyable_v<WindowEvaluationResult> &&
+              std::is_standard_layout_v<WindowEvaluationResult>);
+static_assert(std::is_trivially_copyable_v<QualitySwitchRecord> && std::is_standard_layout_v<QualitySwitchRecord>);
+static_assert(std::is_trivially_copyable_v<FirstReplayDifference> && std::is_standard_layout_v<FirstReplayDifference>);
+static_assert(std::is_trivially_copyable_v<ReplayFrameDirective> && std::is_standard_layout_v<ReplayFrameDirective>);
+static_assert(std::is_trivially_copyable_v<TargetOverdrawSummary> && std::is_standard_layout_v<TargetOverdrawSummary>);
+static_assert(std::is_trivially_copyable_v<PresentationObservationCounters> &&
+              std::is_standard_layout_v<PresentationObservationCounters>);
+static_assert(std::is_trivially_copyable_v<FirstBreakRecord> && std::is_standard_layout_v<FirstBreakRecord>);
+static_assert(std::is_trivially_copyable_v<PresentationStageTimings> &&
+              std::is_standard_layout_v<PresentationStageTimings>);
+static_assert(std::is_trivially_copyable_v<VfxGroupDiagnostics> && std::is_standard_layout_v<VfxGroupDiagnostics>);
+static_assert(std::is_trivially_copyable_v<GpuTimingSubmission> && std::is_standard_layout_v<GpuTimingSubmission>);
+static_assert(std::is_trivially_copyable_v<GpuTimingReadback> && std::is_standard_layout_v<GpuTimingReadback>);
+static_assert(std::is_trivially_copyable_v<PresentationGpuSample> && std::is_standard_layout_v<PresentationGpuSample>);
+static_assert(std::is_trivially_copyable_v<FrameGpuSummary> && std::is_standard_layout_v<FrameGpuSummary>);
+static_assert(std::is_trivially_copyable_v<PresentationFrameTelemetry> &&
+              std::is_standard_layout_v<PresentationFrameTelemetry>);
+
+#if NOVA_DIAG_IS_SHIPPING
+static_assert(!IsTelemetryModeAllowedInCurrentBuild(TelemetryMode::DevelopmentCorrectness));
+static_assert(!IsTelemetryModeAllowedInCurrentBuild(TelemetryMode::DevelopmentCost));
+static_assert(IsTelemetryModeAllowedInCurrentBuild(TelemetryMode::Shipping));
+static_assert(EffectiveTelemetryMode(TelemetryMode::DevelopmentCorrectness) == TelemetryMode::Shipping);
+static_assert(EffectiveTelemetryMode(TelemetryMode::DevelopmentCost) == TelemetryMode::Shipping);
+static_assert(!CapabilitiesForTelemetryMode(TelemetryMode::DevelopmentCorrectness).allowFaultInjection);
+static_assert(!CapabilitiesForTelemetryMode(TelemetryMode::DevelopmentCorrectness).allowTestReadback);
+static_assert(!CapabilitiesForTelemetryMode(TelemetryMode::DevelopmentCorrectness).allowCapabilityMasking);
+static_assert(!CapabilitiesForTelemetryMode(TelemetryMode::DevelopmentCorrectness).allowHeavyTrace);
+static_assert(CapabilitiesForTelemetryMode(TelemetryMode::Shipping).allowLowCostCounters);
+#endif
+
+uint64_t g_checks = 0u;
+uint64_t g_failures = 0u;
 
 void Check(bool condition, const char* label) noexcept {
-    ++g_checks;
+    if (g_checks < UINT64_MAX) {
+        ++g_checks;
+    }
     if (!condition) {
-        ++g_failures;
+        if (g_failures < UINT64_MAX) {
+            ++g_failures;
+        }
         printf("FAIL: %s\n", label);
     }
 }
@@ -1219,6 +1294,239 @@ void TestTelemetryModesReplayAndHeadlessFingerprint() {
           "P22-T10 disabling observation or switching to Shipping does NOT alter gameplay fingerprint or fixed-tier plan");
 }
 
+// -----------------------------------------------------------------------------
+// 11. Hardened Boundary, Negative, Overflow & Shipping-Purity Checks
+// -----------------------------------------------------------------------------
+void TestHardenedBoundaryNegativeAndShippingPurity() {
+    const double kNaN = std::numeric_limits<double>::quiet_NaN();
+    const double kInf = std::numeric_limits<double>::infinity();
+    const float kFNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kFInf = std::numeric_limits<float>::infinity();
+
+    // 11a. VFX tier scaling negative / NaN / Inf / zero-cap / out-of-range enum clamping.
+    {
+        const VfxTierScalingBase zeroBase{0u, -5.0f, 0u, true};
+        const VfxScaledConfig zRes = EvaluateVfxTierScaling(zeroBase, QualityTier::Count);
+        Check(zRes.maxParticles == 1u && ApproxEqual(zRes.spawnRatePerSec, 0.0) && zRes.burstCount == 0u &&
+                  zRes.burstRemoved && !zRes.ribbonEnabled,
+              "P22-T11 zero/negative base & out-of-range tier clamp safely to Minimal");
+
+        VfxTierOverrideSpec badOv{};
+        badOv.configured = true;
+        badOv.hasRateScale = true;
+        badOv.rateScale = kFNaN;
+        badOv.hasBurstScale = true;
+        badOv.burstScale = -2.0f;
+        const VfxScaledConfig badOvRes = EvaluateVfxTierScaling(VfxTierScalingBase{64u, 20.0f, 8u, true},
+                                                                QualityTier::High, badOv, 0u);
+        Check(ApproxEqual(badOvRes.spawnRatePerSec, 0.0) && badOvRes.burstCount == 0u && badOvRes.burstRemoved,
+              "P22-T11 NaN rateScale and negative burstScale sanitize to 0");
+
+        VfxTierOverrideSpec hugeOv{};
+        hugeOv.configured = true;
+        hugeOv.hasRateScale = true;
+        hugeOv.rateScale = std::numeric_limits<float>::max();
+        const VfxScaledConfig hugeRes =
+            EvaluateVfxTierScaling(VfxTierScalingBase{64u, std::numeric_limits<float>::max(), 4u, true},
+                                   QualityTier::High, hugeOv, 0u);
+        Check(isfinite(hugeRes.spawnRatePerSec) && hugeRes.spawnRatePerSec == std::numeric_limits<float>::max(),
+              "P22-T11 overflow rate clamps to finite float max");
+    }
+
+    // 11b. Capacity estimator overflow & zero-viewport boundary checks.
+    {
+        Check(EstimateTierTransitionPeakBytes(UINT64_MAX, 1u).Code() == ErrorCode::SizeOverflow,
+              "P22-T11 EstimateTierTransitionPeakBytes detects uint64 overflow");
+        const Result<uint64_t> zeroVp = EstimateInstanceUploadBytes(1024u, 0u, false);
+        Check(zeroVp.IsOk() && zeroVp.Value() == 0u, "P22-T11 zero viewport upload == 0");
+        Check(EstimateInstanceUploadBytes(UINT32_MAX, UINT32_MAX, false, UINT32_MAX).Code() == ErrorCode::SizeOverflow,
+              "P22-T11 EstimateInstanceUploadBytes multi-view overflow returns SizeOverflow");
+        Check(EstimateRenderTargetBytes(UINT32_MAX, UINT32_MAX, 4u, 1u, 1u).Code() == ErrorCode::SizeOverflow,
+              "P22-T11 EstimateRenderTargetBytes overflow returns SizeOverflow");
+    }
+
+    // 11c. QuantizeCoverageBucket NaN/Inf/out-of-range bounds.
+    {
+        Check(QuantizeCoverageBucket(kFNaN, true) == 16u, "P22-T11 NaN coverage conservatively maps to bucket 16");
+        Check(QuantizeCoverageBucket(kFInf, true) == 16u, "P22-T11 +Inf coverage conservatively maps to bucket 16");
+        Check(QuantizeCoverageBucket(-kFInf, true) == 16u, "P22-T11 -Inf coverage conservatively maps to bucket 16");
+        Check(QuantizeCoverageBucket(-0.5f, true) == 0u, "P22-T11 negative coverage clamps to bucket 0");
+        Check(QuantizeCoverageBucket(0.0f, true) == 0u, "P22-T11 zero coverage maps to bucket 0");
+        Check(QuantizeCoverageBucket(2.5f, true) == 16u, "P22-T11 >1 coverage clamps to bucket 16");
+    }
+
+    // 11d. QuotaAllocator capacity/policy/in-flight negative bounds.
+    {
+        QualityQuotaAllocator allocator;
+        QualityPolicy policy = MakeDefaultAutoPolicy();
+        PolicyValidationError valErr{};
+
+        QualityPolicy badVer = policy;
+        badVer.policyVersion = 0u;
+        Check(!ValidateQualityPolicy(badVer, Span<const DependencyGroupSpec>{}, valErr),
+              "P22-T11 policyVersion==0 rejected");
+
+        QualityPolicy badTierOrder = policy;
+        badTierOrder.userMaxTier = QualityTier::Low;
+        badTierOrder.userMinTier = QualityTier::High;
+        Check(!ValidateQualityPolicy(badTierOrder, Span<const DependencyGroupSpec>{}, valErr),
+              "P22-T11 inverted userMaxTier/userMinTier rejected");
+
+        QualityPolicy badThresh = policy;
+        badThresh.upgradeRatioThreshold = 1.0;
+        badThresh.downgradeRatioThreshold = 1.0;
+        Check(!ValidateQualityPolicy(badThresh, Span<const DependencyGroupSpec>{}, valErr),
+              "P22-T11 upgradeRatioThreshold >= downgradeRatioThreshold rejected");
+
+        QualityPolicy badWindow = policy;
+        badWindow.windowFrameCount = QualityPolicy::kMaxWindowFrames + 1u;
+        Check(!ValidateQualityPolicy(badWindow, Span<const DependencyGroupSpec>{}, valErr),
+              "P22-T11 windowFrameCount > 60 rejected");
+
+        DependencyGroupSpec selfParent[1] = {MakeGroupSpec(7001u, 10u, true, 100u, 1024u, 512u, 256u, 128u)};
+        selfParent[0].parentGroupId = 10u;
+        Check(!ValidateQualityPolicy(policy, Span<const DependencyGroupSpec>(selfParent, 1u), valErr),
+              "P22-T11 self-parent dependency group rejected");
+
+        static DependencyGroupSpec tooManyGroups[QualityQuotaAllocator::kMaxGroups + 1u]{};
+        for (size_t i = 0u; i < QualityQuotaAllocator::kMaxGroups + 1u; ++i) {
+            tooManyGroups[i] =
+                MakeGroupSpec(8000u + static_cast<uint64_t>(i), static_cast<uint32_t>(i + 1u), false, 1u, 64u, 64u, 64u,
+                              64u);
+        }
+        const QuotaAllocationResult capRes = allocator.Allocate(
+            policy, QualityTier::High, ResourceBudgetVector{},
+            Span<const DependencyGroupSpec>(tooManyGroups, QualityQuotaAllocator::kMaxGroups + 1u));
+        Check(capRes.status == ErrorCode::OutOfCapacity, "P22-T11 65 groups exceeds kMaxGroups with OutOfCapacity");
+
+        DependencyGroupSpec oneGroup[1] = {MakeGroupSpec(7002u, 1u, true, 100u, 512u, 512u, 512u, 512u)};
+        policy.globalHardCap = ResourceBudgetVector::Make(2048u, 2048u, 2048u, 512u, 2048u, 2048u, 4u);
+        const ResourceBudgetVector hugeInFlight = ResourceBudgetVector::Make(3000u, 0u, 0u, 0u, 0u, 0u, 0u);
+        const QuotaAllocationResult inflightFail = allocator.Allocate(
+            policy, QualityTier::High, hugeInFlight, Span<const DependencyGroupSpec>(oneGroup, 1u));
+        Check(inflightFail.status == ErrorCode::QuotaExceeded &&
+                  inflightFail.firstExceededDimension == BudgetDimension::CpuResidentBytes,
+              "P22-T11 in-flight cost exceeding globalHardCap fails immediately with QuotaExceeded");
+    }
+
+    // 11e. QualityTierController unconfigured, non-finite ratio, policy-generation stale, and P95 null guards.
+    {
+        QualityTierController uncfg;
+        WindowEvaluationResult dummy{};
+        bool didSettle = false;
+        Check(!uncfg.IsConfigured(), "P22-T11 default QualityTierController is unconfigured");
+        Check(uncfg.SubmitFrameCpu(1u, 1u, 1u, MetricValue::Available(1.0), dummy, didSettle) != ErrorCode::Ok,
+              "P22-T11 unconfigured SubmitFrameCpu fails closed");
+        Check(uncfg.CompleteFrameGpu(1u, 1u, 1u, 1u, MetricValue::Available(1.0), dummy, didSettle) != ErrorCode::Ok,
+              "P22-T11 unconfigured CompleteFrameGpu fails closed");
+        Check(uncfg.ConfirmSwitchApplied(1u, 1u) != ErrorCode::Ok,
+              "P22-T11 ConfirmSwitchApplied without pending switch fails closed");
+        Check(ApproxEqual(QualityTierController::ComputeExactP95Ms(nullptr, 0u), 0.0),
+              "P22-T11 ComputeExactP95Ms(nullptr, 0) safe without dereference");
+
+        QualityPolicy policy = MakeDefaultAutoPolicy();
+        Check(uncfg.Configure(policy, QualityTier::High, 1u, 1u) == ErrorCode::Ok, "P22-T11 configure controller");
+        const WindowEvaluationResult nanEval = uncfg.EvaluateRatioWindow(kNaN, true, WindowInvalidReason::None, 60u);
+        Check(!nanEval.valid && nanEval.invalidReason == WindowInvalidReason::NonFiniteRatio &&
+                  nanEval.action == SwitchAction::InvalidReset,
+              "P22-T11 NaN ratio treated as NonFiniteRatio InvalidReset");
+        const WindowEvaluationResult infEval = uncfg.EvaluateRatioWindow(kInf, true, WindowInvalidReason::None, 120u);
+        Check(!infEval.valid && infEval.invalidReason == WindowInvalidReason::NonFiniteRatio,
+              "P22-T11 +Inf ratio treated as NonFiniteRatio");
+        const WindowEvaluationResult negEval = uncfg.EvaluateRatioWindow(-0.5, true, WindowInvalidReason::None, 180u);
+        Check(!negEval.valid && negEval.invalidReason == WindowInvalidReason::NonFiniteRatio,
+              "P22-T11 negative ratio treated as invalid");
+
+        uncfg.OnPolicyGenerationChanged(2u);
+        Check(uncfg.SubmitFrameCpu(1u, 1u, 181u, MetricValue::Available(1.0), dummy, didSettle) ==
+                  ErrorCode::StaleLease,
+              "P22-T11 stale policyGeneration rejected with StaleLease");
+    }
+
+    // 11f. ReplayDriver capacity overflow (129th record) & out-of-bounds access.
+    {
+        static PresentationQualityReplayDriver drv;
+        drv.Reset();
+        QualitySwitchRecord rec{};
+        rec.policyVersion = 1u;
+        rec.accepted = true;
+        rec.status = ErrorCode::Ok;
+        for (size_t i = 0u; i < PresentationQualityReplayDriver::kMaxSwitchRecords; ++i) {
+            rec.effectiveFrameId = static_cast<uint64_t>(i + 1u);
+            Check(drv.RecordSwitch(rec) == ErrorCode::Ok, "P22-T11 ReplayDriver accepts within 128 capacity");
+        }
+        rec.effectiveFrameId = 999u;
+        Check(drv.RecordSwitch(rec) == ErrorCode::OutOfCapacity && drv.DroppedRecordCount() == 1u &&
+                  drv.RemainingRecordCapacity() == 0u && drv.RecordedAt(999u) == nullptr,
+              "P22-T11 ReplayDriver rejects 129th record with OutOfCapacity and bounds-checks RecordedAt");
+    }
+
+    // 11g. OverdrawAreaEstimator, VfxPathTracker, GpuTimer & TelemetryRecorder boundary/negative checks.
+    {
+        OverdrawAreaEstimator est;
+        for (uint32_t id = 1u; id <= static_cast<uint32_t>(OverdrawAreaEstimator::kMaxTrackedTargets); ++id) {
+            Check(est.RegisterTarget(id, 64u, 64u) == ErrorCode::Ok, "P22-T11 register target within capacity 8");
+        }
+        Check(est.RegisterTarget(99u, 64u, 64u) == ErrorCode::OutOfCapacity,
+              "P22-T11 9th overdraw target rejected with OutOfCapacity");
+        Check(est.AccumulateQuad(99u, Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, 10.0f))) != ErrorCode::Ok,
+              "P22-T11 unknown targetId AccumulateQuad rejected");
+        Check(est.AccumulateQuad(1u, Rect2(Vec2(0.0f, 0.0f), Vec2(-4.0f, 10.0f))) == ErrorCode::InvalidArgument,
+              "P22-T11 negative-width quad rejected");
+
+        VfxPathTracker vfx;
+        for (uint32_t g = 1u; g <= static_cast<uint32_t>(VfxPathTracker::kMaxGroups); ++g) {
+            VfxGroupDiagnostics d{};
+            d.dependencyGroupId = g;
+            d.actualPath = VfxExecPath::Cpu;
+            d.visibleParticles = 20u;
+            d.directDrawCapacity = 10u; // smaller than visibleParticles -> must not underflow emptyDrawInstances
+            Check(vfx.RecordGroup(d) == ErrorCode::Ok, "P22-T11 VfxPathTracker accepts within 64 capacity");
+        }
+        VfxGroupDiagnostics extra{};
+        extra.dependencyGroupId = 999u;
+        Check(vfx.RecordGroup(extra) == ErrorCode::OutOfCapacity && vfx.TotalEmptyDrawInstances() == 0u &&
+                  vfx.GroupAt(999u) == nullptr && vfx.FindGroup(999u) == nullptr,
+              "P22-T11 VfxPathTracker rejects 65th group and avoids emptyDrawInstances underflow");
+
+        static GenerationGuardedGpuTimer timer;
+        timer.Reset(1u);
+        Check(timer.SubmitQuery(GpuTimingSubmission{1u, 1u, 1u, GenerationGuardedGpuTimer::kMaxQueues, "BadQ"}) ==
+                  ErrorCode::InvalidArgument,
+              "P22-T11 GPU timer rejects queueIndex >= kMaxQueues");
+        Check(timer.SubmitQuery(GpuTimingSubmission{1u, 1u, 7u, 0u, "BadPeriod"}) == ErrorCode::Ok,
+              "P22-T11 submit query for invalid period test");
+        PresentationGpuSample badPeriodSample{};
+        Check(timer.CompleteReadback(
+                  GpuTimingReadback{1u, 7u, 2u, 10u, 20u, 0.0, UINT64_MAX, true, false, false}, badPeriodSample) ==
+                  ErrorCode::Ok,
+              "P22-T11 invalid period readback completes cleanly");
+        Check(!badPeriodSample.durationMs.IsAvailable() && badPeriodSample.status == GpuSampleStatus::InvalidPeriod,
+              "P22-T11 zero timestampPeriodNs marks Unavailable(InvalidPeriod) never 0");
+
+        static PresentationTelemetryRecorder rec(TelemetryMode::Shipping, RingOverflowPolicy::OverwriteOldest);
+        rec.Reset();
+#if NOVA_DIAG_IS_SHIPPING
+        Check(rec.SetMode(TelemetryMode::DevelopmentCost) == ErrorCode::UnsupportedPlatform &&
+                  rec.RejectedModeViolations() == 1u,
+              "P22-T11 Shipping build also rejects switching to DevelopmentCost");
+#endif
+        rec.SetObservationEnabled(false);
+        PresentationFrameTelemetry sup{};
+        sup.submissionFrameId = 1u;
+        Check(rec.RecordFrame(sup) == ErrorCode::Ok && rec.RecordedCount() == 0u &&
+                  rec.SuppressedByObservationOffCount() == 1u,
+              "P22-T11 disabled observation suppresses frame recording cleanly");
+        rec.SetObservationEnabled(true);
+        for (uint32_t i = 0u; i < PresentationTelemetryRecorder::kFrameRingCapacity + 4u; ++i) {
+            sup.submissionFrameId = i + 1u;
+            Check(rec.RecordFrame(sup) == ErrorCode::Ok, "P22-T11 OverwriteOldest always returns Ok");
+        }
+        Check(rec.RecordedCount() == PresentationTelemetryRecorder::kFrameRingCapacity && rec.OverwrittenCount() == 4u,
+              "P22-T11 OverwriteOldest tracks exact overwrite count (4)");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1235,8 +1543,10 @@ int main() {
     TestVfxPathAndRejectionCounters();
     TestGenerationGuardedGpuTimer();
     TestTelemetryModesReplayAndHeadlessFingerprint();
+    TestHardenedBoundaryNegativeAndShippingPurity();
 
-    printf("P22 Summary: %d/%d checks passed, %d failures (profile=%s)\n", g_checks - g_failures, g_checks, g_failures,
-           BuildProfileName(CurrentBuildProfile()));
-    return (g_failures == 0) ? 0 : 1;
+    printf("P22 Summary: %llu/%llu checks passed, %llu failures (profile=%s)\n",
+           static_cast<unsigned long long>(g_checks - g_failures), static_cast<unsigned long long>(g_checks),
+           static_cast<unsigned long long>(g_failures), BuildProfileName(CurrentBuildProfile()));
+    return (g_failures == 0u) ? 0 : 1;
 }

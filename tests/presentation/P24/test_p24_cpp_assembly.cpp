@@ -2,8 +2,10 @@
 // Verifies P19 (Compute routing + CanvasComputeOutput2D) + P16/P03 (Spine bridge enabled/disabled gate)
 // together under both NOVA_ENABLE_SPINE=1 (enhanced) and NOVA_ENABLE_SPINE=0 (common-subset).
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <type_traits>
 
 #include "memory/allocator.hpp"
 #include "presentation_assembly.hpp"
@@ -18,16 +20,107 @@ using namespace nova;
 using namespace nova::vfx;
 using namespace nova::vfx::compute;
 
-int gFailures = 0;
-int gChecks = 0;
+// -----------------------------------------------------------------------------
+// Compile-time ABI, Layout, Enum & Wire-Constant Invariants (ADR-0012)
+// -----------------------------------------------------------------------------
+namespace pres = nova::runtime2d::presentation;
+
+static_assert(sizeof(pres::PresentationAssetKind) == 2u &&
+              std::is_same_v<std::underlying_type_t<pres::PresentationAssetKind>, uint16_t>);
+static_assert(sizeof(pres::EffectExecutionMode) == 1u &&
+              std::is_same_v<std::underlying_type_t<pres::EffectExecutionMode>, uint8_t>);
+static_assert(sizeof(pres::EffectResolvedPlan) == 1u &&
+              std::is_same_v<std::underlying_type_t<pres::EffectResolvedPlan>, uint8_t>);
+static_assert(sizeof(pres::EnhancedComputeDrawMode) == 1u &&
+              std::is_same_v<std::underlying_type_t<pres::EnhancedComputeDrawMode>, uint8_t>);
+static_assert(sizeof(pres::EnhancedRoutingRejectReason) == 1u &&
+              std::is_same_v<std::underlying_type_t<pres::EnhancedRoutingRejectReason>, uint8_t>);
+static_assert(sizeof(pres::PresentationQualityTier) == 1u &&
+              std::is_same_v<std::underlying_type_t<pres::PresentationQualityTier>, uint8_t>);
+static_assert(sizeof(pres::DivergenceStage) == 1u &&
+              std::is_same_v<std::underlying_type_t<pres::DivergenceStage>, uint8_t>);
+static_assert(sizeof(pres::StagedCommandKind) == 1u &&
+              std::is_same_v<std::underlying_type_t<pres::StagedCommandKind>, uint8_t>);
+
+static_assert(pres::kNpacMagic == 0x4341504Eu && pres::kNpacMajorV1 == 1u && pres::kNpacMinorV1 == 0u);
+static_assert(pres::kNpacHeaderBytes == 32u && pres::kNpacRecordBytes == 80u);
+static_assert(pres::kMaxEnhancedRoutingGroups == 16u && pres::kV17MaxTotalEncodedOps == 2048u);
+
+static_assert(std::is_trivially_copyable_v<pres::AssetGuid64> && std::is_standard_layout_v<pres::AssetGuid64> &&
+              sizeof(pres::AssetGuid64) == 8u && !pres::AssetGuid64{}.IsValid());
+static_assert(pres::AssetGuid64::FromHiLo(0x12345678u, 0x9ABCDEF0u).High() == 0x12345678u &&
+              pres::AssetGuid64::FromHiLo(0x12345678u, 0x9ABCDEF0u).Low() == 0x9ABCDEF0u);
+static_assert(std::is_trivially_copyable_v<pres::PresentationProfileConfig> &&
+              std::is_standard_layout_v<pres::PresentationProfileConfig>);
+static_assert(std::is_trivially_copyable_v<pres::NpacRecordInfo> && std::is_standard_layout_v<pres::NpacRecordInfo>);
+static_assert(std::is_trivially_copyable_v<pres::StagedPresentationCommand> &&
+              std::is_standard_layout_v<pres::StagedPresentationCommand>);
+static_assert(std::is_trivially_copyable_v<pres::ConfirmedFactRecord> &&
+              std::is_standard_layout_v<pres::ConfirmedFactRecord>);
+static_assert(std::is_trivially_copyable_v<pres::BatchCommitReceipt> &&
+              std::is_standard_layout_v<pres::BatchCommitReceipt>);
+static_assert(std::is_trivially_copyable_v<pres::FirstDivergenceReport> &&
+              std::is_standard_layout_v<pres::FirstDivergenceReport>);
+static_assert(std::is_trivially_copyable_v<pres::EnhancedRoutingCapabilities> &&
+              std::is_standard_layout_v<pres::EnhancedRoutingCapabilities>);
+static_assert(std::is_trivially_copyable_v<pres::EnhancedGroupRoutingInput> &&
+              std::is_standard_layout_v<pres::EnhancedGroupRoutingInput>);
+static_assert(std::is_trivially_copyable_v<pres::EnhancedGroupRoutingDecision> &&
+              std::is_standard_layout_v<pres::EnhancedGroupRoutingDecision>);
+static_assert(std::is_trivially_copyable_v<pres::EnhancedEffectRoutingReport> &&
+              std::is_standard_layout_v<pres::EnhancedEffectRoutingReport>);
+static_assert(std::is_trivially_copyable_v<pres::QualityTierEffectBudget> &&
+              std::is_standard_layout_v<pres::QualityTierEffectBudget>);
+static_assert(std::is_trivially_copyable_v<pres::ComputeDrawConsumptionEvidence> &&
+              std::is_standard_layout_v<pres::ComputeDrawConsumptionEvidence>);
+static_assert(std::is_trivially_copyable_v<ComputeDeviceCapabilities> &&
+              std::is_standard_layout_v<ComputeDeviceCapabilities>);
+static_assert(std::is_trivially_copyable_v<ComputeEmitterPlanInput> &&
+              std::is_standard_layout_v<ComputeEmitterPlanInput>);
+static_assert(std::is_trivially_copyable_v<ComputeOutputCommonKey> &&
+              std::is_standard_layout_v<ComputeOutputCommonKey>);
+static_assert(std::is_trivially_copyable_v<StatePageLayout> && std::is_standard_layout_v<StatePageLayout>);
+static_assert(!std::is_copy_constructible_v<pres::PresentationAssemblySession> &&
+              !std::is_copy_assignable_v<pres::PresentationAssemblySession>);
+
+uint64_t gFailures = 0u;
+uint64_t gChecks = 0u;
 
 void CheckImpl(bool cond, const char* expr, int line) noexcept {
-    ++gChecks;
+    if (gChecks < UINT64_MAX) {
+        ++gChecks;
+    }
     if (!cond) {
         printf("[P24-CPP FAIL] line %d: %s\n", line, expr);
-        ++gFailures;
+        if (gFailures < UINT64_MAX) {
+            ++gFailures;
+        }
     }
 }
+
+struct FailingAllocator {
+    HeapAllocator* backing = nullptr;
+    uint64_t remainingSuccesses = 0u;
+    uint64_t instanceId = 0u;
+
+    static void* Alloc(void* state, size_t sizeBytes, size_t alignment) noexcept {
+        FailingAllocator* self = static_cast<FailingAllocator*>(state);
+        if (self->remainingSuccesses == 0u) {
+            return nullptr;
+        }
+        --self->remainingSuccesses;
+        return self->backing->Allocate(sizeBytes, alignment);
+    }
+
+    static bool Free(void* state, void* ptr, size_t sizeBytes, size_t alignment) noexcept {
+        FailingAllocator* self = static_cast<FailingAllocator*>(state);
+        return self->backing->Deallocate(ptr, sizeBytes, alignment);
+    }
+
+    [[nodiscard]] AllocatorContext Context() noexcept {
+        return AllocatorContext{this, &Alloc, &Free, instanceId};
+    }
+};
 
 #define P24_CHECK(expr) CheckImpl((expr), #expr, __LINE__)
 
@@ -532,6 +625,193 @@ void TestPresentationAssemblyEnhancedRouting(AllocatorContext alloc) noexcept {
     enhSession.Shutdown();
 }
 
+void TestComputeDrawEvidenceAndBoundaries() noexcept {
+    using namespace nova::runtime2d::presentation;
+
+    // 1. Valid ComputeDirect & ComputeIndirect evidence pass; anti-spoofing cases fail closed.
+    ComputeDrawConsumptionEvidence ev{};
+    ev.declaredBackend = rhi::BackendType::D3D12;
+    ev.actualBackend = rhi::BackendType::D3D12;
+    ev.claimedPlan = EffectResolvedPlan::ComputeGpu;
+    ev.actualPlan = EffectResolvedPlan::ComputeGpu;
+    ev.drawMode = EnhancedComputeDrawMode::SingleIndexedIndirect;
+    ev.computeDispatchCount = 4u;
+    ev.indirectDrawCount = 1u;
+    ev.storageBarrierVerified = true;
+    ev.drawConsumesWrittenStatePage = true;
+    ev.indirectArgsVerified = true;
+    ev.cpuSyncReadbackDriven = false;
+    ev.renderedPixelHash = UINT64_C(0x123456789ABCDEF0);
+    ev.deviceGeneration = 1u;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(ev).IsOk());
+
+    ComputeDrawConsumptionEvidence directEv = ev;
+    directEv.drawMode = EnhancedComputeDrawMode::DirectInstanced;
+    directEv.indirectDrawCount = 0u;
+    directEv.directDrawCount = 1u;
+    directEv.indirectArgsVerified = false;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(directEv).IsOk());
+
+    // CPU fallback masquerading as ComputeGpu -> rejected!
+    ComputeDrawConsumptionEvidence cpuSpoof = ev;
+    cpuSpoof.actualPlan = EffectResolvedPlan::CpuReference;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(cpuSpoof).IsErr());
+
+    // AnalyticGpu masquerading as ComputeGpu -> rejected!
+    ComputeDrawConsumptionEvidence analyticSpoof = ev;
+    analyticSpoof.actualPlan = EffectResolvedPlan::AnalyticGpu;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(analyticSpoof).IsErr());
+
+    // Missing barrier / disconnected draw / CPU sync readback / zero dispatch / unverified indirect -> rejected!
+    ComputeDrawConsumptionEvidence noBarrier = ev;
+    noBarrier.storageBarrierVerified = false;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(noBarrier).IsErr());
+
+    ComputeDrawConsumptionEvidence disconn = ev;
+    disconn.drawConsumesWrittenStatePage = false;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(disconn).IsErr());
+
+    ComputeDrawConsumptionEvidence syncRead = ev;
+    syncRead.cpuSyncReadbackDriven = true;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(syncRead).IsErr());
+
+    ComputeDrawConsumptionEvidence zeroDispatch = ev;
+    zeroDispatch.computeDispatchCount = 0u;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(zeroDispatch).IsErr());
+
+    ComputeDrawConsumptionEvidence unverifiedIndirect = ev;
+    unverifiedIndirect.indirectArgsVerified = false;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(unverifiedIndirect).IsErr());
+
+    // Silent backend switch (Vulkan -> WebGL2/GLES3 ESSL) & WebGL2 Compute claim -> rejected!
+    ComputeDrawConsumptionEvidence vkToEssl = ev;
+    vkToEssl.declaredBackend = rhi::BackendType::Vulkan;
+    vkToEssl.actualBackend = rhi::BackendType::WebGL2;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(vkToEssl).IsErr());
+
+    ComputeDrawConsumptionEvidence webCompute = ev;
+    webCompute.declaredBackend = rhi::BackendType::WebGL2;
+    webCompute.actualBackend = rhi::BackendType::WebGL2;
+    P24_CHECK(ValidateComputeDrawConsumptionEvidence(webCompute).IsErr());
+
+    // 2. Op-table capacity boundary & overflow guards (2048 OK, 2049 & uint32 overflow rejected).
+    const Result<uint32_t> opExact = ValidateEncodedOpTableCapacity(1024u, 256u, 64u, 704u);
+    P24_CHECK(opExact.IsOk() && opExact.Value() == 2048u);
+    P24_CHECK(ValidateEncodedOpTableCapacity(1024u, 256u, 64u, 705u).Code() == ErrorCode::OutOfCapacity);
+    P24_CHECK(ValidateEncodedOpTableCapacity(UINT32_MAX, 1u, 0u, 0u).Code() == ErrorCode::OutOfCapacity);
+    P24_CHECK(ValidateEncodedOpTableCapacity(2049u, 0u, 0u, 0u).Code() == ErrorCode::OutOfCapacity);
+
+    // 3. QualityTierEffectBudget negative & critical-visibility floor checks.
+    P24_CHECK(ComputeQualityTierEffectBudget(PresentationQualityTier::High, 0u, 4u, true,
+                                             EffectResolvedPlan::ComputeGpu)
+                  .IsErr());
+    P24_CHECK(ComputeQualityTierEffectBudget(PresentationQualityTier::High, 64u, 4u, true,
+                                             EffectResolvedPlan::Rejected)
+                  .IsErr());
+    const Result<QualityTierEffectBudget> minCrit = ComputeQualityTierEffectBudget(
+        PresentationQualityTier::Minimal, 1u, 1u, true, EffectResolvedPlan::CpuReference);
+    P24_CHECK(minCrit.IsOk() && minCrit.Value().scaledMaxParticles >= 1u);
+
+    // 4. SHA-256 hex parser, retired ADR-0020 field check, and 7-stage divergence comparator.
+    LayoutDigest32 parsed{};
+    P24_CHECK(ParseSha256Hex(StringView("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), parsed));
+    P24_CHECK(!ParseSha256Hex(StringView("0123"), parsed));
+    P24_CHECK(!ParseSha256Hex(StringView("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), parsed));
+    P24_CHECK(CheckNoRetiredAnimationFields(StringView("{\"projectName\":\"clean\"}")).IsOk());
+    P24_CHECK(CheckNoRetiredAnimationFields(StringView("{\"animJson\":\"legacy\"}")).Code() ==
+              ErrorCode::IncompatibleContent);
+
+    FixedArray<uint64_t, 7> expDigests{1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    FixedArray<uint64_t, 7> actDigests{1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    P24_CHECK(!CompareStageDigests(expDigests, actDigests).HasDivergence());
+    actDigests[3] = 999u;
+    const FirstDivergenceReport div = CompareStageDigests(expDigests, actDigests);
+    P24_CHECK(div.HasDivergence() && div.stage == DivergenceStage::OrderedSegments && div.expectedDigest == 4u &&
+              div.actualDigest == 999u);
+}
+
+void TestOomRollbackAndShippingPurity(AllocatorContext alloc) noexcept {
+    using namespace nova::runtime2d::presentation;
+
+    // 1. CanvasComputeOutput2D OOM during Initialize fails cleanly with 0 leaks.
+    {
+        HeapAllocator localHeap;
+        FailingAllocator oom{&localHeap, 0u, NextAllocatorInstanceId()};
+        runtime2d::CanvasComputeOutput2D out;
+        P24_CHECK(out.Initialize(oom.Context(), 4u).IsErr());
+        P24_CHECK(localHeap.ActiveBytes() == 0u && localHeap.ActiveCount() == 0u);
+    }
+
+    // 2. PresentationAssemblySession empty-catalog Shipping purity, zero-GUID rejection & atomic batch rollback.
+    {
+        PresentationProfileConfig shipCfg{};
+        shipCfg.explicitEmptyCatalog = true;
+        shipCfg.enableCompute = false;
+        shipCfg.enableSpine = false;
+        shipCfg.shippingProfile = true;
+
+        PresentationAssemblySession session;
+        P24_CHECK(session.Initialize(alloc, shipCfg).IsOk());
+        P24_CHECK(session.MountExplicitEmptyCatalog().IsOk());
+        P24_CHECK(session.IsExplicitEmptyCatalog() && !session.HasResidentExtensionPools() &&
+                  session.ResidentExtensionPoolCount() == 0u);
+        P24_CHECK(session.LookupRootByGuidHiLo(0u, 0u).Code() == ErrorCode::InvalidArgument);
+
+        // Atomic CommitFixedStepBatch rollback on invalid command preserves HeadlessLogicFingerprint().
+        const uint64_t fpBefore = session.HeadlessLogicFingerprint();
+        StagedPresentationCommand badCmds[2]{};
+        badCmds[0].kind = StagedCommandKind::Scene;
+        badCmds[0].targetWorldKey = 1u;
+        badCmds[0].payloadHash32 = 42u;
+        badCmds[1].kind = StagedCommandKind::Scene;
+        badCmds[1].targetWorldKey = 1u;
+        badCmds[1].requiresDeclaredAsset = true;
+        badCmds[1].assetGuid = AssetGuid64{UINT64_C(0x1111)}; // Undeclared in empty catalog -> must reject batch!
+        const Result<BatchCommitReceipt> badBatch =
+            session.CommitFixedStepBatch(1u, 1u, 1u, Span<const StagedPresentationCommand>(badCmds, 2u), false);
+        P24_CHECK(badBatch.IsErr());
+        P24_CHECK(session.HeadlessLogicFingerprint() == fpBefore);
+        P24_CHECK(session.TotalFactsCommitted() == 0u);
+
+        // Display pool full never alters HeadlessLogicFingerprint().
+        const Result<BatchCommitReceipt> okNormal =
+            session.CommitFixedStepBatch(1u, 1u, 1u, Span<const StagedPresentationCommand>(badCmds, 1u), false);
+        P24_CHECK(okNormal.IsOk() && session.TotalFactsCommitted() == 1u);
+        const uint64_t fpNormal = session.HeadlessLogicFingerprint();
+        session.Shutdown();
+
+        PresentationAssemblySession sessionFull;
+        P24_CHECK(sessionFull.Initialize(alloc, shipCfg).IsOk());
+        P24_CHECK(sessionFull.MountExplicitEmptyCatalog().IsOk());
+        const Result<BatchCommitReceipt> okFull =
+            sessionFull.CommitFixedStepBatch(1u, 1u, 1u, Span<const StagedPresentationCommand>(badCmds, 1u), true);
+        P24_CHECK(okFull.IsOk() && sessionFull.HeadlessLogicFingerprint() == fpNormal);
+        sessionFull.Shutdown();
+    }
+
+    // 3. OOM during PresentationAssemblySession CommitFixedStepBatch fails closed with 0 leaks.
+    {
+        HeapAllocator localHeap;
+        FailingAllocator oom{&localHeap, 0u, NextAllocatorInstanceId()};
+        PresentationProfileConfig cfg{};
+        cfg.explicitEmptyCatalog = true;
+        PresentationAssemblySession session;
+        if (session.Initialize(oom.Context(), cfg).IsOk() && session.MountExplicitEmptyCatalog().IsOk()) {
+            const uint64_t fpBefore = session.HeadlessLogicFingerprint();
+            StagedPresentationCommand cmd{};
+            cmd.kind = StagedCommandKind::Scene;
+            cmd.targetWorldKey = 1u;
+            cmd.payloadHash32 = 7u;
+            const Result<BatchCommitReceipt> res =
+                session.CommitFixedStepBatch(1u, 1u, 1u, Span<const StagedPresentationCommand>(&cmd, 1u), false);
+            P24_CHECK(res.IsErr());
+            P24_CHECK(session.HeadlessLogicFingerprint() == fpBefore);
+            session.Shutdown();
+        }
+        P24_CHECK(localHeap.ActiveBytes() == 0u && localHeap.ActiveCount() == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -541,6 +821,8 @@ int main() {
         TestCanvasComputeOutputAntiSpoofing(heap.Context());
         TestSpineAdmissionAndGate(heap.Context());
         TestPresentationAssemblyEnhancedRouting(heap.Context());
+        TestComputeDrawEvidenceAndBoundaries();
+        TestOomRollbackAndShippingPurity(heap.Context());
     }
     P24_CHECK(heap.ActiveBytes() == 0u);
     P24_CHECK(heap.ActiveCount() == 0u);
@@ -553,10 +835,12 @@ int main() {
     const char* modeLabel = "COMMON-SUBSET (NOVA_ENABLE_SPINE=OFF, zero-Spine gate)";
 #endif
 
-    if (gFailures != 0) {
-        printf("[P24-CPP FAIL] %s: %d failure(s) out of %d checks\n", modeLabel, gFailures, gChecks);
+    if (gFailures != 0u) {
+        printf("[P24-CPP FAIL] %s: %llu failure(s) out of %llu checks\n", modeLabel,
+               static_cast<unsigned long long>(gFailures), static_cast<unsigned long long>(gChecks));
         return 1;
     }
-    printf("[P24-CPP PASS] %s: %d/%d checks passed, 0 leaks\n", modeLabel, gChecks, gChecks);
+    printf("[P24-CPP PASS] %s: %llu/%llu checks passed, 0 leaks\n", modeLabel,
+           static_cast<unsigned long long>(gChecks), static_cast<unsigned long long>(gChecks));
     return 0;
 }

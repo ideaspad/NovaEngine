@@ -1,17 +1,22 @@
 """Canonical P24 test fixtures for V01, V12, V17, Spine+RmlUi+Compute, and Shipping profiles."""
 from __future__ import annotations
 
-import copy
+import sys
+
+sys.dont_write_bytecode = True
+
 import hashlib
-import json
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 from .enhanced_routing import (
     DependencyGroupSpec,
     DeviceCapabilitySnapshot,
     EffectRoutingSpec,
     FallbackAssetDecl,
+    HEX64_RE,
     SimMode,
+    strict_json_dumps,
 )
 
 
@@ -23,15 +28,27 @@ SPINE_PAGE2_GUID = "0000000000000022"
 
 
 def canonical_sha256(obj: Any) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw = strict_json_dumps(obj, indent=None, ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _require_non_empty_str(name: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{name} must be a non-empty string without NUL characters")
+    return value
+
+
+def _require_hex64(name: str, value: Any) -> str:
+    if not isinstance(value, str) or not HEX64_RE.fullmatch(value):
+        raise ValueError(f"{name} must be a 64-character lowercase hex digest")
+    return value
 
 
 # ---------------------------------------------------------------------------
 # Platform / Device Capability Presets (VFX_ACCEPTANCE §5, ADR-0028)
 # ---------------------------------------------------------------------------
 
-DEVICE_PRESETS: dict[str, DeviceCapabilitySnapshot] = {
+DEVICE_PRESETS: Mapping[str, DeviceCapabilitySnapshot] = MappingProxyType({
     "WebGL2Desktop": DeviceCapabilitySnapshot(
         platform="web",
         backend="WebGL2",
@@ -192,7 +209,7 @@ DEVICE_PRESETS: dict[str, DeviceCapabilitySnapshot] = {
         has_spine_bridge=False,
         has_gpu_timestamp_query=False,
     ),
-}
+})
 
 
 def make_four_node_effect(
@@ -211,6 +228,10 @@ def make_four_node_effect(
     - Group G20_30: emitters 20 (smoke) + 30 (death-velocity sparks, history/cascade dependent)
     - Group G40: emitter 40 (trail, history-dependent)
     """
+    if not isinstance(mode, SimMode):
+        raise TypeError("mode must be a SimMode")
+    if fallback_asset is not None and not isinstance(fallback_asset, FallbackAssetDecl):
+        raise TypeError("fallback_asset must be a FallbackAssetDecl or None")
     return EffectRoutingSpec(
         asset_guid=FOUR_NODE_ASSET_GUID,
         requested_mode=mode,
@@ -290,6 +311,11 @@ def make_common_subset_manifest(
     source_revision: str = "7a737b2cc6a06e6b2f9a20aa33ccbf18d2ce3c23",
     gameplay_fingerprint: str = "a" * 64,
 ) -> dict[str, Any]:
+    _require_non_empty_str("target", target)
+    _require_non_empty_str("backend", backend)
+    _require_non_empty_str("profile", profile)
+    _require_non_empty_str("source_revision", source_revision)
+    _require_hex64("gameplay_fingerprint", gameplay_fingerprint)
     artifacts = [
         {"path": "content/bootstrap.pak", "role": "logic_content", "sha256": "1" * 64, "sizeBytes": 1024},
         {"path": "content/catalog.npac", "role": "logic_content", "sha256": "2" * 64, "sizeBytes": 4096},
@@ -385,6 +411,11 @@ def make_enhanced_manifest(
     source_revision: str = "7a737b2cc6a06e6b2f9a20aa33ccbf18d2ce3c23",
     gameplay_fingerprint: str = "a" * 64,
 ) -> dict[str, Any]:
+    _require_non_empty_str("target", target)
+    _require_non_empty_str("backend", backend)
+    _require_non_empty_str("profile", profile)
+    _require_non_empty_str("source_revision", source_revision)
+    _require_hex64("gameplay_fingerprint", gameplay_fingerprint)
     artifacts = [
         {"path": "content/bootstrap.pak", "role": "logic_content", "sha256": "1" * 64, "sizeBytes": 1024},
         {"path": "content/catalog.npac", "role": "logic_content", "sha256": "2" * 64, "sizeBytes": 8192},
@@ -531,6 +562,10 @@ def make_valid_v01_compute_evidence(
     selected_path: str = "ComputeIndirect",
     step: int = 32,
 ) -> dict[str, Any]:
+    _require_non_empty_str("backend", backend)
+    _require_non_empty_str("selected_path", selected_path)
+    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+        raise ValueError("step must be a non-negative integer")
     return {
         "case": "V01",
         "build": "Development",

@@ -18,11 +18,15 @@ Strictly enforces:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import sys
+
+sys.dont_write_bytecode = True
+
+from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
-from pathlib import Path
+import math
 import re
 from typing import Any
 
@@ -30,6 +34,64 @@ from typing import Any
 HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SPINE_LOCKED_MAJOR_MINOR = (4, 2)
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key not allowed: {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str) -> Any:
+    """Strictly parse JSON, rejecting NUL bytes, duplicate keys, NaN/Infinity, and non-finite floats."""
+    if not isinstance(text, str):
+        raise ValueError("JSON input must be a string")
+    if "\x00" in text:
+        raise ValueError("NUL character not allowed in JSON")
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    def _strict_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON number not allowed: {token}")
+        return val
+
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_strict_float,
+    )
+
+
+def strict_json_dumps(obj: Any, *, indent: int | None = None, ensure_ascii: bool = True) -> str:
+    """Deterministically serialize JSON with sorted keys and strict NaN/Infinity rejection."""
+    separators = (",", ":") if indent is None else None
+    return json.dumps(
+        obj,
+        indent=indent,
+        sort_keys=True,
+        separators=separators,
+        ensure_ascii=ensure_ascii,
+        allow_nan=False,
+    )
+
+
+def _sorted_unique(items: list[str]) -> list[str]:
+    return sorted(dict.fromkeys(items))
 
 
 class SimMode(str, Enum):
@@ -266,11 +328,17 @@ def evaluate_enhanced_routing(
     - When Auto or CpuOnly cannot satisfy a group natively, it may switch ONLY to an explicitly
       declared fallback asset with `allow_switch=True`; otherwise fails cleanly.
     """
-    if not HEX16_RE.fullmatch(spec.asset_guid) or spec.asset_guid == "0000000000000000":
+    if not isinstance(spec, EffectRoutingSpec):
+        raise TypeError("spec must be an EffectRoutingSpec")
+    if not isinstance(caps, DeviceCapabilitySnapshot):
+        raise TypeError("caps must be a DeviceCapabilitySnapshot")
+    if not isinstance(spec.requested_mode, SimMode):
+        raise TypeError("spec.requested_mode must be a SimMode")
+    if not isinstance(spec.asset_guid, str) or not HEX16_RE.fullmatch(spec.asset_guid) or spec.asset_guid == "0000000000000000":
         return EffectRoutingDecision(
             accepted=False,
-            asset_guid=spec.asset_guid,
-            active_asset_guid=spec.asset_guid,
+            asset_guid=str(spec.asset_guid),
+            active_asset_guid=str(spec.asset_guid),
             requested_mode=spec.requested_mode,
             diagnostic=DiagnosticCode.INVALID_CONFIG,
             error_code="InvalidArgument",
@@ -279,7 +347,7 @@ def evaluate_enhanced_routing(
             preserve_previous_instance=True,
             group_decisions=(),
         )
-    if not spec.groups:
+    if not isinstance(spec.groups, tuple) or not spec.groups:
         return EffectRoutingDecision(
             accepted=False,
             asset_guid=spec.asset_guid,
@@ -292,6 +360,46 @@ def evaluate_enhanced_routing(
             preserve_previous_instance=True,
             group_decisions=(),
         )
+    seen_group_ids: set[str] = set()
+    seen_emitters: set[int] = set()
+    for group in spec.groups:
+        if (
+            not isinstance(group, DependencyGroupSpec)
+            or not isinstance(group.group_id, str)
+            or not group.group_id.strip()
+            or group.group_id in seen_group_ids
+            or not isinstance(group.emitter_ids, tuple)
+            or not group.emitter_ids
+            or not all(_is_strict_int(eid) and eid > 0 for eid in group.emitter_ids)
+        ):
+            return EffectRoutingDecision(
+                accepted=False,
+                asset_guid=spec.asset_guid,
+                active_asset_guid=spec.asset_guid,
+                requested_mode=spec.requested_mode,
+                diagnostic=DiagnosticCode.INVALID_CONFIG,
+                error_code="InvalidArgument",
+                reason="dependency groups must have unique non-empty group_id and positive integer emitter_ids",
+                used_fallback_asset=False,
+                preserve_previous_instance=True,
+                group_decisions=(),
+            )
+        seen_group_ids.add(group.group_id)
+        for eid in group.emitter_ids:
+            if eid in seen_emitters:
+                return EffectRoutingDecision(
+                    accepted=False,
+                    asset_guid=spec.asset_guid,
+                    active_asset_guid=spec.asset_guid,
+                    requested_mode=spec.requested_mode,
+                    diagnostic=DiagnosticCode.INVALID_CONFIG,
+                    error_code="InvalidArgument",
+                    reason=f"duplicate emitter_id {eid} across dependency groups",
+                    used_fallback_asset=False,
+                    preserve_previous_instance=True,
+                    group_decisions=(),
+                )
+            seen_emitters.add(eid)
     if caps.device_lost:
         return EffectRoutingDecision(
             accepted=False,
@@ -437,7 +545,7 @@ def evaluate_enhanced_routing(
                 )
             )
 
-    dedup_missing = tuple(dict.fromkeys(missing_all))
+    dedup_missing = tuple(sorted(set(missing_all)))
 
     if not any_failed_required:
         diag = DiagnosticCode.FALLBACK_TO_CPU if any_cpu_fallback else DiagnosticCode.OK
@@ -457,17 +565,37 @@ def evaluate_enhanced_routing(
 
     # Whole-instance failure handling: check explicit fallback asset ONLY if declared and compatible!
     fb = spec.fallback_asset
-    if fb is not None and fb.allow_switch and HEX16_RE.fullmatch(fb.asset_guid) and fb.asset_guid != "0000000000000000":
+    if (
+        isinstance(fb, FallbackAssetDecl)
+        and fb.allow_switch
+        and isinstance(fb.asset_guid, str)
+        and HEX16_RE.fullmatch(fb.asset_guid)
+        and fb.asset_guid != "0000000000000000"
+    ):
         fb_compatible = False
         fb_path = ExecutionPath.REJECTED
+        analytic_ready = (
+            caps.backend not in ("None", "Null")
+            and caps.has_vertex_texture_fetch
+            and caps.has_integer_vertex_attrib
+            and caps.analytic_pipeline_verified
+        )
+        compute_ready = (
+            caps.backend in COMPUTE_ELIGIBLE_BACKENDS
+            and caps.has_compute_shader
+            and caps.has_storage_buffer
+            and caps.has_compute_vertex_storage_read
+            and caps.has_async_completion_receipt
+            and caps.compute_pipeline_verified
+        )
         if spec.requested_mode == SimMode.CPU_ONLY and fb.supports_cpu:
             fb_compatible = True
             fb_path = ExecutionPath.CPU_SOA
         elif spec.requested_mode == SimMode.AUTO:
-            if fb.supports_analytic_gpu and caps.has_vertex_texture_fetch and caps.has_integer_vertex_attrib and caps.analytic_pipeline_verified:
+            if fb.supports_analytic_gpu and analytic_ready:
                 fb_compatible = True
                 fb_path = ExecutionPath.ANALYTIC_GPU
-            elif fb.supports_compute and caps.backend in COMPUTE_ELIGIBLE_BACKENDS and caps.has_compute_shader and caps.has_storage_buffer and caps.has_compute_vertex_storage_read and caps.has_async_completion_receipt and caps.compute_pipeline_verified:
+            elif fb.supports_compute and compute_ready:
                 fb_compatible = True
                 fb_path = ExecutionPath.COMPUTE_INDIRECT if caps.has_draw_indexed_indirect else ExecutionPath.COMPUTE_DIRECT
             elif fb.supports_cpu:
@@ -475,10 +603,10 @@ def evaluate_enhanced_routing(
                 fb_path = ExecutionPath.CPU_SOA
         elif spec.requested_mode == SimMode.FORCE_GPU:
             # ForceGpu only accepts an explicit fallback asset if the fallback ALSO runs on GPU!
-            if fb.supports_analytic_gpu and caps.has_vertex_texture_fetch and caps.has_integer_vertex_attrib and caps.analytic_pipeline_verified:
+            if fb.supports_analytic_gpu and analytic_ready:
                 fb_compatible = True
                 fb_path = ExecutionPath.ANALYTIC_GPU
-            elif fb.supports_compute and caps.backend in COMPUTE_ELIGIBLE_BACKENDS and caps.has_compute_shader and caps.has_storage_buffer and caps.has_compute_vertex_storage_read and caps.has_async_completion_receipt and caps.compute_pipeline_verified:
+            elif fb.supports_compute and compute_ready:
                 fb_compatible = True
                 fb_path = ExecutionPath.COMPUTE_INDIRECT if caps.has_draw_indexed_indirect else ExecutionPath.COMPUTE_DIRECT
 
@@ -566,17 +694,25 @@ def validate_v01_compute_evidence(record: dict[str, Any]) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
 
+    if not isinstance(record, dict):
+        return {
+            "ok": False,
+            "status": "FAIL",
+            "errors": ["EVIDENCE_SCHEMA: record must be an object"],
+            "warnings": [],
+        }
+
     claimed = record.get("claimedPath")
     selected = record.get("selectedPath")
     declared_backend = record.get("declaredBackend")
     actual_backend = record.get("actualBackend")
     group = record.get("group")
 
-    if not isinstance(group, list) or not group:
-        errors.append("EVIDENCE_SCHEMA: group must be a non-empty list of emitter IDs")
+    if not isinstance(group, list) or not group or not all(_is_strict_int(eid) and eid > 0 for eid in group):
+        errors.append("EVIDENCE_SCHEMA: group must be a non-empty list of positive integer emitter IDs")
     if not isinstance(claimed, str) or not isinstance(selected, str):
         errors.append("EVIDENCE_SCHEMA: claimedPath and selectedPath must be strings")
-        return {"ok": False, "status": "FAIL", "errors": errors, "warnings": warnings}
+        return {"ok": False, "status": "FAIL", "errors": _sorted_unique(errors), "warnings": _sorted_unique(warnings)}
 
     # Anti-silent-backend-switch (ADR-0028: Android Vulkan must never silently fall back to GLES3)
     if declared_backend == "Vulkan" and actual_backend == "GLES3":
@@ -610,7 +746,7 @@ def validate_v01_compute_evidence(record: dict[str, Any]) -> dict[str, Any]:
                 "MISSING_COMPUTE_CAPTURE: Compute claim requires actual command capture (feature bits alone are insufficient)"
             )
         else:
-            if not isinstance(capture.get("computeDispatchCount"), int) or capture["computeDispatchCount"] <= 0:
+            if not _is_strict_int(capture.get("computeDispatchCount")) or capture["computeDispatchCount"] <= 0:
                 errors.append("COMPUTE_NO_DISPATCH: computeDispatchCount must be > 0")
             if capture.get("storageBarrierVerified") is not True:
                 errors.append("COMPUTE_MISSING_BARRIER: storage write->read barrier not verified")
@@ -621,7 +757,7 @@ def validate_v01_compute_evidence(record: dict[str, Any]) -> dict[str, Any]:
             if claimed == "ComputeIndirect" or selected == "ComputeIndirect":
                 if capture.get("indirectArgsVerified") is not True:
                     errors.append("COMPUTE_INDIRECT_UNVERIFIED: ComputeIndirect requires verified DrawIndexedIndirect args")
-                if not isinstance(capture.get("indirectDrawCount"), int) or capture["indirectDrawCount"] <= 0:
+                if not _is_strict_int(capture.get("indirectDrawCount")) or capture["indirectDrawCount"] <= 0:
                     errors.append("COMPUTE_INDIRECT_NO_DRAW: indirectDrawCount must be > 0")
 
         # Require non-null run/generation correlation and readback/state proof in Development correctness mode
@@ -639,31 +775,38 @@ def validate_v01_compute_evidence(record: dict[str, Any]) -> dict[str, Any]:
     observed = record.get("observed")
     if isinstance(observed, dict):
         step = observed.get("step")
-        if step in V01_REFERENCE_CHECKPOINTS:
+        if _is_strict_int(step) and step in V01_REFERENCE_CHECKPOINTS:
             ref = V01_REFERENCE_CHECKPOINTS[step]
-            tol = float(record.get("floatTolerance", 1e-4))
-            for key, expected_val in ref.items():
-                if key not in observed:
-                    continue
-                actual_val = observed[key]
-                if isinstance(expected_val, float):
-                    if not isinstance(actual_val, (int, float)) or abs(float(actual_val) - expected_val) > tol:
+            raw_tol = record.get("floatTolerance", 1e-4)
+            if not _is_finite_number(raw_tol) or float(raw_tol) < 0.0:
+                errors.append(f"EVIDENCE_SCHEMA: floatTolerance must be a finite non-negative number, got {raw_tol!r}")
+            else:
+                tol = float(raw_tol)
+                for key in sorted(ref.keys()):
+                    expected_val = ref[key]
+                    if key not in observed:
+                        continue
+                    actual_val = observed[key]
+                    if isinstance(expected_val, float):
+                        if not _is_finite_number(actual_val) or abs(float(actual_val) - expected_val) > tol:
+                            errors.append(
+                                f"V01_NUMERIC_MISMATCH: step {step} {key} expected {expected_val} (+/-{tol}), got {actual_val}"
+                            )
+                    elif actual_val != expected_val:
                         errors.append(
-                            f"V01_NUMERIC_MISMATCH: step {step} {key} expected {expected_val} (+/-{tol}), got {actual_val}"
+                            f"V01_DISCRETE_MISMATCH: step {step} {key} expected {expected_val!r}, got {actual_val!r}"
                         )
-                elif actual_val != expected_val:
-                    errors.append(
-                        f"V01_DISCRETE_MISMATCH: step {step} {key} expected {expected_val!r}, got {actual_val!r}"
-                    )
 
     if record.get("status") == "PASS" and errors:
         errors.append("INVALID_PASS_CLAIM: status='PASS' contradicts validation failures")
 
+    sorted_errors = _sorted_unique(errors)
+    sorted_warnings = _sorted_unique(warnings)
     return {
-        "ok": len(errors) == 0,
-        "status": "PASS" if not errors else "FAIL",
-        "errors": errors,
-        "warnings": warnings,
+        "ok": len(sorted_errors) == 0,
+        "status": "PASS" if not sorted_errors else "FAIL",
+        "errors": sorted_errors,
+        "warnings": sorted_warnings,
     }
 
 
@@ -693,6 +836,31 @@ def evaluate_v12_quality_windows(
     - Invalid window (None / missing GPU sample) resets consecutive streaks and does NOT consume cooldown.
     - Canonical V12 9-window input [1.1, 1.1, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7] switches ONLY at windows 2 and 9!
     """
+    if not isinstance(ratios, (list, tuple)):
+        raise TypeError("ratios must be a sequence of finite floats or None")
+    if not (
+        _is_strict_int(initial_tier)
+        and _is_strict_int(min_tier)
+        and _is_strict_int(max_tier)
+        and min_tier <= initial_tier <= max_tier
+    ):
+        raise ValueError("tier bounds must satisfy min_tier <= initial_tier <= max_tier")
+    if not (
+        _is_strict_int(down_consecutive)
+        and _is_strict_int(up_consecutive)
+        and _is_strict_int(cooldown_windows)
+        and down_consecutive >= 1
+        and up_consecutive >= 1
+        and cooldown_windows >= 0
+    ):
+        raise ValueError("consecutive/cooldown window counts must be positive/non-negative ints")
+    if not (
+        _is_finite_number(down_threshold)
+        and _is_finite_number(up_threshold)
+        and 0.0 < float(up_threshold) < float(down_threshold)
+    ):
+        raise ValueError("thresholds must be finite with 0 < up_threshold < down_threshold")
+
     tier = initial_tier
     high_streak = 0
     low_streak = 0
@@ -701,21 +869,22 @@ def evaluate_v12_quality_windows(
     window_log: list[dict[str, Any]] = []
 
     for idx, ratio in enumerate(ratios, start=1):
-        if ratio is None:
+        if ratio is None or not _is_finite_number(ratio) or float(ratio) < 0.0:
             high_streak = 0
             low_streak = 0
             window_log.append({"window": idx, "ratio": None, "valid": False, "tier": tier, "switched": False})
             continue
+        ratio_val = float(ratio)
 
         if cooldown > 0:
             cooldown -= 1
             high_streak = 0
             low_streak = 0
-            window_log.append({"window": idx, "ratio": ratio, "valid": True, "tier": tier, "switched": False, "cooldownRemaining": cooldown})
+            window_log.append({"window": idx, "ratio": ratio_val, "valid": True, "tier": tier, "switched": False, "cooldownRemaining": cooldown})
             continue
 
         switched = False
-        if ratio > down_threshold:
+        if ratio_val > down_threshold:
             high_streak += 1
             low_streak = 0
             if high_streak >= down_consecutive and tier > min_tier:
@@ -725,7 +894,7 @@ def evaluate_v12_quality_windows(
                 cooldown = cooldown_windows
                 switched = True
                 switches.append({"window": idx, "fromTier": prev, "toTier": tier, "direction": "downgrade"})
-        elif ratio < up_threshold:
+        elif ratio_val < up_threshold:
             low_streak += 1
             high_streak = 0
             if low_streak >= up_consecutive and tier < max_tier:
@@ -739,13 +908,15 @@ def evaluate_v12_quality_windows(
             high_streak = 0
             low_streak = 0
 
-        window_log.append({"window": idx, "ratio": ratio, "valid": True, "tier": tier, "switched": switched})
+        window_log.append({"window": idx, "ratio": ratio_val, "valid": True, "tier": tier, "switched": switched})
 
     return {"finalTier": tier, "switches": switches, "windows": window_log}
 
 
 def validate_v12_telemetry_sample(sample: dict[str, Any]) -> list[str]:
     """Validate V12 telemetry sample: missing GPU timing must NEVER be reported as 0."""
+    if not isinstance(sample, dict):
+        return ["V12_SAMPLE_SCHEMA: sample must be an object"]
     errors: list[str] = []
     gpu_state = sample.get("gpuTimingState")
     gpu_ms = sample.get("gpuDurationMs")
@@ -755,7 +926,7 @@ def validate_v12_telemetry_sample(sample: dict[str, Any]) -> list[str]:
                 f"V12_MISSING_GPU_ZERO_FILL: gpuTimingState is 'Unavailable' but gpuDurationMs={gpu_ms!r} (must be null, never 0)"
             )
     elif gpu_state == "Available":
-        if not isinstance(gpu_ms, (int, float)) or gpu_ms < 0.0:
+        if not _is_finite_number(gpu_ms) or float(gpu_ms) < 0.0:
             errors.append(f"V12_INVALID_GPU_TIMING: Available gpuDurationMs must be finite >= 0, got {gpu_ms!r}")
     else:
         errors.append(f"V12_UNKNOWN_GPU_STATE: gpuTimingState must be 'Available' or 'Unavailable', got {gpu_state!r}")
@@ -764,7 +935,7 @@ def validate_v12_telemetry_sample(sample: dict[str, Any]) -> list[str]:
         errors.append("V12_OVERLAP_SUMMED: concurrent queue intervals must not be summed as GPU frame time")
     if sample.get("cpuSubmitMasqueradedAsGpu") is True:
         errors.append("V12_CPU_AS_GPU: CPU submit time must never masquerade as GPU duration")
-    return errors
+    return _sorted_unique(errors)
 
 
 # ---------------------------------------------------------------------------
@@ -822,22 +993,30 @@ def audit_shipping_artifacts(
     """Audit a Shipping build's linker map / nm symbol table, compile defines, and manifest."""
     errors: list[str] = []
 
+    if not isinstance(profile, str) or not profile or "\x00" in profile:
+        return {"ok": False, "errors": ["SHIPPING_SCHEMA: profile must be a non-empty string"]}
+    if not isinstance(symbol_text, str):
+        return {"ok": False, "errors": ["SHIPPING_SCHEMA: symbol_text must be a string"]}
+
     is_shipping = profile.startswith("release-") or profile == "headless"
     if not is_shipping:
         return {"ok": True, "errors": [], "checkedRules": ["non-shipping-skipped"]}
 
     # 1. Compile-time macro stripping checks (docs/diagnostics.md §1)
     if compile_defines is not None:
-        if compile_defines.get("NOVA_DIAG_PROFILE_MODE") != "SHIPPING":
-            errors.append(
-                f"SHIPPING_MACRO_MISMATCH: NOVA_DIAG_PROFILE_MODE must be 'SHIPPING', got {compile_defines.get('NOVA_DIAG_PROFILE_MODE')!r}"
-            )
-        if compile_defines.get("NOVA_SHIPPING") not in (1, True, "1", "ON"):
-            errors.append(f"SHIPPING_MACRO_MISMATCH: NOVA_SHIPPING must be enabled, got {compile_defines.get('NOVA_SHIPPING')!r}")
-        if compile_defines.get("NOVA_DIAG_ENABLE_DEBUG_DRAW") not in (0, False, "0", "OFF"):
-            errors.append("SHIPPING_MACRO_MISMATCH: NOVA_DIAG_ENABLE_DEBUG_DRAW must be 0 in Shipping")
-        if compile_defines.get("NOVA_DIAG_ENABLE_HEAVY_TRACE") not in (0, False, "0", "OFF"):
-            errors.append("SHIPPING_MACRO_MISMATCH: NOVA_DIAG_ENABLE_HEAVY_TRACE must be 0 in Shipping")
+        if not isinstance(compile_defines, dict):
+            errors.append("SHIPPING_SCHEMA: compile_defines must be an object")
+        else:
+            if compile_defines.get("NOVA_DIAG_PROFILE_MODE") != "SHIPPING":
+                errors.append(
+                    f"SHIPPING_MACRO_MISMATCH: NOVA_DIAG_PROFILE_MODE must be 'SHIPPING', got {compile_defines.get('NOVA_DIAG_PROFILE_MODE')!r}"
+                )
+            if compile_defines.get("NOVA_SHIPPING") not in (1, True, "1", "ON"):
+                errors.append(f"SHIPPING_MACRO_MISMATCH: NOVA_SHIPPING must be enabled, got {compile_defines.get('NOVA_SHIPPING')!r}")
+            if compile_defines.get("NOVA_DIAG_ENABLE_DEBUG_DRAW") not in (0, False, "0", "OFF"):
+                errors.append("SHIPPING_MACRO_MISMATCH: NOVA_DIAG_ENABLE_DEBUG_DRAW must be 0 in Shipping")
+            if compile_defines.get("NOVA_DIAG_ENABLE_HEAVY_TRACE") not in (0, False, "0", "OFF"):
+                errors.append("SHIPPING_MACRO_MISMATCH: NOVA_DIAG_ENABLE_HEAVY_TRACE must be 0 in Shipping")
 
     # 2. Symbol / linker map stripping checks
     for pattern, code, desc in SHIPPING_FORBIDDEN_SYMBOL_PATTERNS:
@@ -865,20 +1044,27 @@ def audit_shipping_artifacts(
 
     # 4. Manifest-level Shipping checks
     if manifest is not None:
-        dev_mods = {"debug_draw", "ai_probe", "validation_layer", "mock_platform_sdk"}
-        for mod in manifest.get("enabledModules", []):
-            if mod in dev_mods:
-                errors.append(f"SHIPPING_MANIFEST_DEV_MOD: dev-only module '{mod}' enabled in '{profile}'")
-        caps = manifest.get("capabilityTable", {})
-        for flag in ("hasDebugDraw", "hasAiProbe", "hasValidationLayer", "hasMockPlatformSdk"):
-            if caps.get(flag) is True:
-                errors.append(f"SHIPPING_MANIFEST_DEV_CAP: capabilityTable.{flag}=true in '{profile}'")
-        if not spine_enabled and any(m in ("spine_extension", "spine_2d") for m in manifest.get("enabledModules", [])):
-            errors.append("UNREQUESTED_SPINE_MODULE: Spine module listed in common-subset manifest with spineEnabled=false")
-        if not compute_enabled and any(m in ("vfx_2d_compute", "rhi_compute") for m in manifest.get("enabledModules", [])):
-            errors.append("UNREQUESTED_COMPUTE_MODULE: Compute module listed in common-subset manifest with computeEnabled=false")
+        if not isinstance(manifest, dict):
+            errors.append("SHIPPING_SCHEMA: manifest must be an object")
+        else:
+            dev_mods = {"debug_draw", "ai_probe", "validation_layer", "mock_platform_sdk"}
+            mods = manifest.get("enabledModules", [])
+            if isinstance(mods, list):
+                for mod in sorted(str(m) for m in mods):
+                    if mod in dev_mods:
+                        errors.append(f"SHIPPING_MANIFEST_DEV_MOD: dev-only module '{mod}' enabled in '{profile}'")
+            caps = manifest.get("capabilityTable", {})
+            if isinstance(caps, dict):
+                for flag in ("hasDebugDraw", "hasAiProbe", "hasValidationLayer", "hasMockPlatformSdk"):
+                    if caps.get(flag) is True:
+                        errors.append(f"SHIPPING_MANIFEST_DEV_CAP: capabilityTable.{flag}=true in '{profile}'")
+            if not spine_enabled and isinstance(mods, list) and any(m in ("spine_extension", "spine_2d") for m in mods):
+                errors.append("UNREQUESTED_SPINE_MODULE: Spine module listed in common-subset manifest with spineEnabled=false")
+            if not compute_enabled and isinstance(mods, list) and any(m in ("vfx_2d_compute", "rhi_compute") for m in mods):
+                errors.append("UNREQUESTED_COMPUTE_MODULE: Compute module listed in common-subset manifest with computeEnabled=false")
 
-    return {"ok": len(errors) == 0, "errors": errors}
+    sorted_errors = _sorted_unique(errors)
+    return {"ok": len(sorted_errors) == 0, "errors": sorted_errors}
 
 
 # ---------------------------------------------------------------------------
@@ -886,7 +1072,7 @@ def audit_shipping_artifacts(
 # ---------------------------------------------------------------------------
 
 def _canonical_sha256(obj: Any) -> str:
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw = strict_json_dumps(obj, indent=None, ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -919,7 +1105,12 @@ def validate_enhanced_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "errors": errors, "warnings": warnings}
 
     backend = caps.get("gpuBackend")
-    enabled_modules = set(manifest.get("enabledModules", []))
+    raw_modules = manifest.get("enabledModules", [])
+    if not isinstance(raw_modules, list) or not all(isinstance(m, str) and bool(m) for m in raw_modules):
+        errors.append("MANIFEST_SCHEMA: enabledModules must be a list of non-empty strings")
+        enabled_modules: set[str] = set()
+    else:
+        enabled_modules = set(raw_modules)
 
     # 1. RmlUi mutual exclusion & presence
     has_rmlui_full = "ui_rmlui" in enabled_modules
@@ -985,11 +1176,11 @@ def validate_enhanced_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                             pipe_keys.add(pkey)
                         wg = pipe.get("workgroupSize")
                         if (not isinstance(wg, list) or len(wg) != 3
-                                or not all(isinstance(v, int) and v >= 1 for v in wg)
+                                or not all(_is_strict_int(v) and v >= 1 for v in wg)
                                 or (wg[0] * wg[1] * wg[2]) > 1024):
                             errors.append(f"COMPUTE_WORKGROUP_INVALID: pipeline '{pkey}' requires [x,y,z]>=1 with x*y*z<=1024")
                         shm = pipe.get("sharedMemoryBytes", 0)
-                        if not isinstance(shm, int) or shm < 0 or shm > 65536:
+                        if not _is_strict_int(shm) or shm < 0 or shm > 65536:
                             errors.append(f"COMPUTE_SHARED_MEM_INVALID: pipeline '{pkey}' sharedMemoryBytes must be 0..65536")
                         req_caps = pipe.get("requiredCapabilities", [])
                         if not isinstance(req_caps, list) or "Compute" not in req_caps:
@@ -1028,7 +1219,7 @@ def validate_enhanced_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                         kernel_ids.add(kid)
                     wg = kern.get("workgroupSize")
                     if (not isinstance(wg, list) or len(wg) != 3
-                            or not all(isinstance(v, int) and v > 0 for v in wg)):
+                            or not all(_is_strict_int(v) and v > 0 for v in wg)):
                         errors.append(f"COMPUTE_WORKGROUP_INVALID: kernel '{kid}' requires positive [x,y,z] workgroupSize")
                     if not isinstance(kern.get("reflectionSha256"), str) or not HEX64_RE.fullmatch(kern["reflectionSha256"]):
                         errors.append(f"COMPUTE_REFLECTION_SHA: kernel '{kid}' missing valid 64-hex reflectionSha256")
@@ -1099,7 +1290,7 @@ def validate_enhanced_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                     else:
                         seen_page_guids.add(pguid)
             cap_table = asset.get("capacityTable")
-            if not isinstance(cap_table, list) or len(cap_table) != 8 or not all(isinstance(v, int) and v >= 0 for v in cap_table):
+            if not isinstance(cap_table, list) or len(cap_table) != 8 or not all(_is_strict_int(v) and v >= 0 for v in cap_table):
                 errors.append(f"SPINE_CAPACITY_TABLE: asset '{guid}' requires 8 non-negative u32 entries")
 
         # Combined Spine + RmlUi branch check (specs/presentation-work.md附加前置)
@@ -1150,10 +1341,16 @@ def validate_enhanced_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
             )
 
     # 5. Shipping profile checks
-    if profile.startswith("release-") or profile == "headless":
+    if isinstance(profile, str) and (profile.startswith("release-") or profile == "headless"):
+        link_syms = manifest.get("linkMapSymbols", [])
+        if not isinstance(link_syms, list) or not all(isinstance(s, str) for s in link_syms):
+            errors.append("MANIFEST_SCHEMA: linkMapSymbols must be a list of strings")
+            symbol_text = ""
+        else:
+            symbol_text = "\n".join(link_syms)
         ship_res = audit_shipping_artifacts(
             profile=profile,
-            symbol_text="\n".join(str(s) for s in manifest.get("linkMapSymbols", [])),
+            symbol_text=symbol_text,
             compile_defines=manifest.get("compileDefines"),
             manifest=manifest,
             spine_enabled=spine_enabled,
@@ -1162,7 +1359,9 @@ def validate_enhanced_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         )
         errors.extend(ship_res["errors"])
 
-    return {"ok": len(errors) == 0, "errors": errors, "warnings": warnings}
+    sorted_errors = _sorted_unique(errors)
+    sorted_warnings = _sorted_unique(warnings)
+    return {"ok": len(sorted_errors) == 0, "errors": sorted_errors, "warnings": sorted_warnings}
 
 
 # ---------------------------------------------------------------------------
@@ -1187,6 +1386,13 @@ def compare_reexport_profiles(
     """
     errors: list[str] = []
 
+    if not isinstance(common_manifest, dict) or not isinstance(enhanced_manifest, dict):
+        return {
+            "ok": False,
+            "errors": ["REEXPORT_SCHEMA: common_manifest and enhanced_manifest must both be objects"],
+            "summary": {},
+        }
+
     c_res = validate_enhanced_manifest(common_manifest)
     e_res = validate_enhanced_manifest(enhanced_manifest)
     for err in c_res["errors"]:
@@ -1202,7 +1408,7 @@ def compare_reexport_profiles(
     for field_name in ("sourceRevision", "projectName", "gameplayFingerprint"):
         c_val = common_manifest.get(field_name)
         e_val = enhanced_manifest.get(field_name)
-        if not c_val or not e_val:
+        if not isinstance(c_val, str) or not c_val or not isinstance(e_val, str) or not e_val:
             errors.append(f"REEXPORT_MISSING_FIELD: {field_name} must be non-empty in both manifests")
         elif c_val != e_val:
             errors.append(
@@ -1216,19 +1422,24 @@ def compare_reexport_profiles(
     # Deterministic double-build checks (V00)
     def _strip_volatile(m: dict[str, Any]) -> dict[str, Any]:
         volatile = {"timestampUtc", "buildDir", "durationMs", "stageTimingsMs", "signature"}
-        return {k: v for k, v in m.items() if k not in volatile}
+        return {k: v for k, v in sorted(m.items()) if k not in volatile}
 
     if common_repro_manifest is not None:
-        if _canonical_sha256(_strip_volatile(common_manifest)) != _canonical_sha256(_strip_volatile(common_repro_manifest)):
+        if not isinstance(common_repro_manifest, dict):
+            errors.append("REEXPORT_SCHEMA: common_repro_manifest must be an object")
+        elif _canonical_sha256(_strip_volatile(common_manifest)) != _canonical_sha256(_strip_volatile(common_repro_manifest)):
             errors.append("REEXPORT_COMMON_NONDETERMINISTIC: clean double-build of common-subset diverged")
 
     if enhanced_repro_manifest is not None:
-        if _canonical_sha256(_strip_volatile(enhanced_manifest)) != _canonical_sha256(_strip_volatile(enhanced_repro_manifest)):
+        if not isinstance(enhanced_repro_manifest, dict):
+            errors.append("REEXPORT_SCHEMA: enhanced_repro_manifest must be an object")
+        elif _canonical_sha256(_strip_volatile(enhanced_manifest)) != _canonical_sha256(_strip_volatile(enhanced_repro_manifest)):
             errors.append("REEXPORT_ENHANCED_NONDETERMINISTIC: clean double-build of enhanced profile diverged")
 
+    sorted_errors = _sorted_unique(errors)
     return {
-        "ok": len(errors) == 0,
-        "errors": errors,
+        "ok": len(sorted_errors) == 0,
+        "errors": sorted_errors,
         "summary": {
             "sourceRevision": common_manifest.get("sourceRevision"),
             "gameplayFingerprint": common_manifest.get("gameplayFingerprint"),
