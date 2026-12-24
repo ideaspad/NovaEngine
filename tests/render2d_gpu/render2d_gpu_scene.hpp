@@ -26,7 +26,30 @@ inline constexpr uint32_t kImageBytes = kWidth * kHeight * 4u;
 inline constexpr uint32_t kCaptureCount = 3u; // 0=mixed, 1=same_tex_1k, 2=restored
 
 inline uint8_t gImages[kCaptureCount][kImageBytes]{};
+inline uint8_t gParityRefImage[kImageBytes]{};
+inline uint64_t gParityRefHash = 0u;
+inline bool gHasParityRef = false;
 inline HeapAllocator gHeap;
+
+inline uint64_t ComputeImageFnv1a64(const uint8_t* data, size_t bytes) noexcept {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0u; i < bytes; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+inline bool CheckDeviceCleanTagged(rhi::DeviceBase& device, const char* tag) noexcept {
+    const size_t live = device.LiveBufferCount() + device.LiveTextureCount() + device.LiveTextureViewCount() +
+                        device.LiveSamplerCount() + device.LiveShaderCount() + device.LiveBindGroupCount() +
+                        device.LiveBindGroupLayoutCount() + device.LivePipelineLayoutCount() +
+                        device.LiveRenderPipelineCount() + device.LiveFenceCount() + device.LiveSwapchainCount();
+    const size_t pending = device.PendingDeferredCount();
+    printf("r10_device_clean tag=%s live=%llu pending=%llu\n", tag, static_cast<unsigned long long>(live),
+           static_cast<unsigned long long>(pending));
+    return live == 0u && pending == 0u;
+}
 
 struct GpuInstance2D {
     float x = 0.0f;
@@ -84,7 +107,8 @@ inline bool CheckHeapClean() noexcept {
     printf("leaks=%llu bytes=%llu invalid=%llu\n", static_cast<unsigned long long>(gHeap.ActiveCount()),
            static_cast<unsigned long long>(gHeap.ActiveBytes()),
            static_cast<unsigned long long>(gHeap.InvalidDeallocationCount()));
-    return gHeap.ActiveCount() == 0u && gHeap.ActiveBytes() == 0u && gHeap.InvalidDeallocationCount() == 0u;
+    return gHeap.ActiveCount() == 0u && gHeap.ActiveBytes() == 0u && gHeap.InvalidDeallocationCount() == 0u &&
+           gHeap.CrossContextDeallocationCount() == 0u;
 }
 
 template <class T>
@@ -473,6 +497,7 @@ inline Result<void> EmitGlyphRun(render::Graphics2D& graphics, ui::DynamicGlyphA
 enum class CaptureMode : uint8_t {
     MixedScene = 0,
     SameTexture1K = 1,
+    MultiFrameQuadParity = 2,
 };
 
 struct GpuFrameResources {
@@ -629,8 +654,10 @@ struct GpuFrameResources {
 };
 
 template <class Device>
-inline Result<void> RenderCapture(Device& device, AllocatorContext alloc, CaptureMode mode, uint32_t slotIndex,
-                                  Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>)) noexcept {
+inline Result<void> RenderCaptureToBuffer(Device& device, AllocatorContext alloc, CaptureMode mode, uint32_t slotIndex,
+                                          Span<uint8_t> outPixels, bool emitCaptureLine,
+                                          Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>),
+                                          bool (*checkGlClean)(Device&, const char*) = nullptr) noexcept {
     GpuFrameResources res(device);
     // WebGL2Device CopyBufferToTexture uploads top-row-first (storedTopRowFirst=true, row 0 = v=0.0).
     const bool bottomLeft = false;
@@ -1089,6 +1116,42 @@ inline Result<void> RenderCapture(Device& device, AllocatorContext alloc, Captur
                                           render::PackRGBA8(cr, cg, 240u, 255u), opts);
             }
         }
+    } else if (step.IsOk() && mode == CaptureMode::MultiFrameQuadParity) {
+        // Deterministic multi-atlas + alpha + rotated + scissor-clipped 64-quad scene (2 instanced draws, != 1000).
+        step = composer.ActivateCanvas(graphics, 1u);
+        render::DrawSubmitOptions opts{};
+        opts.pipeline = res.quadPipeline;
+        opts.sampler = res.nearestSampler;
+        opts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
+        opts.sortingLayer = 0;
+        opts.zIndex = 0;
+
+        for (uint32_t i = 0u; i < 32u && step.IsOk(); ++i) {
+            const rhi::TextureHandle tex = (i & 1u) == 0u ? res.atlasATex : res.atlasBTex;
+            const Rect2 uv = (i & 1u) == 0u ? Rect2{Vec2(0.0f, 0.0f), Vec2(0.5f, 0.5f)}
+                                            : Rect2{Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)};
+            const float x = 16.0f + static_cast<float>((i % 8u) * 28u);
+            const float y = 16.0f + static_cast<float>((i / 8u) * 28u);
+            const float rot = (i % 4u == 3u) ? 0.30f : 0.0f;
+            const uint8_t alpha = (i % 3u == 2u) ? 180u : 255u;
+            step = graphics.DrawImage(tex, uv, Rect2{Vec2(x, y), Vec2(24.0f, 24.0f)}, rot, 0.5f,
+                                      render::PackRGBA8(255u, 255u, 255u, alpha), opts);
+        }
+        if (step.IsOk()) {
+            step = graphics.PushClipRect(rhi::Rect2D{32, 136, 192u, 96u});
+        }
+        for (uint32_t i = 0u; i < 32u && step.IsOk(); ++i) {
+            const rhi::TextureHandle tex = (i & 1u) == 0u ? res.atlasBTex : res.atlasATex;
+            const Rect2 uv = (i & 1u) == 0u ? Rect2{Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)}
+                                            : Rect2{Vec2(0.5f, 0.0f), Vec2(0.5f, 0.5f)};
+            const float x = 16.0f + static_cast<float>((i % 8u) * 28u);
+            const float y = 128.0f + static_cast<float>((i / 8u) * 28u);
+            step = graphics.DrawImage(tex, uv, Rect2{Vec2(x, y), Vec2(24.0f, 24.0f)}, 0.0f, 0.3f,
+                                      render::PackRGBA8(240u, 220u, 255u, 220u), opts);
+        }
+        if (step.IsOk()) {
+            step = graphics.PopClipRect();
+        }
     }
 
     // Compile batches via real Batcher2D
@@ -1391,10 +1454,15 @@ inline Result<void> RenderCapture(Device& device, AllocatorContext alloc, Captur
     }
 
     if (step.IsOk()) {
-        step = readback(device, res.colorTex, Span<uint8_t>(gImages[slotIndex], kImageBytes));
+        step = readback(device, res.colorTex, outPixels);
     }
 
-    if (step.IsOk()) {
+    if (step.IsOk() && checkGlClean != nullptr && !checkGlClean(device, "post_readback")) {
+        step = Result<void>::Failure(Error{ErrorCode::InternalError, StringView("Render2DGpu"),
+                                           StringView("GL error after readback"), slotIndex});
+    }
+
+    if (step.IsOk() && emitCaptureLine) {
         const render::BatchStats& bs = batcher.Stats();
         printf("gpu_capture slot=%u mode=%s items=%u batches=%u gpuDraws=%u instDraws=%u meshDraws=%u "
                "indexedDraws=%u uploadedVerts=%u instances=%u verts=%u indices=%u glyphDirty=%u glyphCount=%u vfxFp=%016" PRIx64
@@ -1406,6 +1474,10 @@ inline Result<void> RenderCapture(Device& device, AllocatorContext alloc, Captur
     }
 
     const Result<void> released = res.Release();
+    if (released.IsOk() && checkGlClean != nullptr && !checkGlClean(device, "post_release")) {
+        return Result<void>::Failure(Error{ErrorCode::InternalError, StringView("Render2DGpu"),
+                                           StringView("GL error after resource release"), slotIndex});
+    }
     if (step.IsErr()) {
         return step;
     }
@@ -1413,24 +1485,99 @@ inline Result<void> RenderCapture(Device& device, AllocatorContext alloc, Captur
 }
 
 template <class Device>
+inline Result<void> RenderCapture(Device& device, AllocatorContext alloc, CaptureMode mode, uint32_t slotIndex,
+                                  Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>),
+                                  bool (*checkGlClean)(Device&, const char*) = nullptr) noexcept {
+    return RenderCaptureToBuffer(device, alloc, mode, slotIndex, Span<uint8_t>(gImages[slotIndex], kImageBytes), true,
+                                 readback, checkGlClean);
+}
+
+template <class Device>
+inline bool RunMultiFrameParitySuite(Device& device,
+                                     Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>),
+                                     bool recovery,
+                                     bool (*checkGlClean)(Device&, const char*) = nullptr) noexcept {
+    const uint32_t frames = recovery ? 2u : 3u;
+    uint8_t scratch[kImageBytes]{};
+    uint64_t lastHash = 0u;
+
+    for (uint32_t f = 0u; f < frames; ++f) {
+        memset(scratch, 0, sizeof(scratch));
+        if (!CheckResult(RenderCaptureToBuffer(device, gHeap.Context(), CaptureMode::MultiFrameQuadParity,
+                                               100u + f, Span<uint8_t>(scratch, sizeof(scratch)), false,
+                                               readback, checkGlClean),
+                         recovery ? "r10_parity_restored" : "r10_parity_initial")) {
+            return false;
+        }
+        if (!CheckDeviceCleanTagged(device, recovery ? "parity_restored" : "parity_initial")) {
+            return false;
+        }
+        if (checkGlClean != nullptr && !checkGlClean(device, recovery ? "parity_restored" : "parity_initial")) {
+            return false;
+        }
+
+        const uint64_t h = ComputeImageFnv1a64(scratch, sizeof(scratch));
+        // Verify clear background & hardware scissor clipping outside clip rect (x=4,y=4 and x=20,y=144).
+        const uint8_t* bgPx = &scratch[(4u * kWidth + 4u) * 4u];
+        const uint8_t* clipOutLeft = &scratch[(144u * kWidth + 20u) * 4u];
+        if (bgPx[0] != 20u || bgPx[1] != 28u || bgPx[2] != 41u || bgPx[3] != 255u ||
+            clipOutLeft[0] != 20u || clipOutLeft[1] != 28u || clipOutLeft[2] != 41u || clipOutLeft[3] != 255u) {
+            printf("r10_parity_pixel_fail frame=%u recovery=%d\n", f, recovery ? 1 : 0);
+            return false;
+        }
+
+        if (!recovery && f == 0u) {
+            memcpy(gParityRefImage, scratch, sizeof(scratch));
+            gParityRefHash = h;
+            gHasParityRef = true;
+        } else {
+            if (!gHasParityRef || h != gParityRefHash || memcmp(gParityRefImage, scratch, sizeof(scratch)) != 0) {
+                printf("r10_parity_mismatch frame=%u recovery=%d got=%016" PRIx64 " ref=%016" PRIx64 "\n",
+                       f, recovery ? 1 : 0, h, gParityRefHash);
+                return false;
+            }
+        }
+        lastHash = h;
+    }
+
+    printf("r10_multiframe_parity recovery=%d frames=%u hash=%016" PRIx64 " ok=1\n",
+           recovery ? 1 : 0, frames, lastHash);
+    return true;
+}
+
+template <class Device>
 inline bool RunGpuSuite(Device& device, Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>),
-                        bool recovery) noexcept {
+                        bool recovery,
+                        bool (*checkGlClean)(Device&, const char*) = nullptr) noexcept {
     if (!recovery) {
-        if (!CheckResult(RenderCapture(device, gHeap.Context(), CaptureMode::MixedScene, 0u, readback), "mixed") ||
+        if (!CheckResult(RenderCapture(device, gHeap.Context(), CaptureMode::MixedScene, 0u, readback, checkGlClean),
+                         "mixed") ||
             !CheckDeviceClean(device)) {
             return false;
         }
-        if (!CheckResult(RenderCapture(device, gHeap.Context(), CaptureMode::SameTexture1K, 1u, readback), "same_tex_1k") ||
+        if (!CheckResult(RenderCapture(device, gHeap.Context(), CaptureMode::SameTexture1K, 1u, readback, checkGlClean),
+                         "same_tex_1k") ||
             !CheckDeviceClean(device)) {
+            return false;
+        }
+        if (!RunMultiFrameParitySuite(device, readback, false, checkGlClean)) {
             return false;
         }
         return true;
     }
-    if (!CheckResult(RenderCapture(device, gHeap.Context(), CaptureMode::MixedScene, 2u, readback), "restored") ||
+    if (!CheckResult(RenderCapture(device, gHeap.Context(), CaptureMode::MixedScene, 2u, readback, checkGlClean),
+                     "restored") ||
         !CheckDeviceClean(device)) {
         return false;
     }
-    return memcmp(gImages[0], gImages[2], kImageBytes) == 0;
+    if (!RunMultiFrameParitySuite(device, readback, true, checkGlClean)) {
+        return false;
+    }
+    const uint64_t h0 = ComputeImageFnv1a64(gImages[0], kImageBytes);
+    const uint64_t h2 = ComputeImageFnv1a64(gImages[2], kImageBytes);
+    const bool same = (h0 == h2) && (memcmp(gImages[0], gImages[2], kImageBytes) == 0);
+    printf("r10_recovery_hash mixed=%016" PRIx64 " restored=%016" PRIx64 " match=%d\n", h0, h2, same ? 1 : 0);
+    return same;
 }
 
 } // namespace nova::render2d_gpu

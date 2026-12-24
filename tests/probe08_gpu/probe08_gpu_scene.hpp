@@ -65,11 +65,23 @@ inline bool CheckDeviceClean(rhi::DeviceBase& device) noexcept {
     return live == 0u && pending == 0u;
 }
 
+inline bool CheckDeviceCleanTagged(rhi::DeviceBase& device, const char* tag) noexcept {
+    const size_t live = device.LiveBufferCount() + device.LiveTextureCount() + device.LiveTextureViewCount() +
+                        device.LiveSamplerCount() + device.LiveShaderCount() + device.LiveBindGroupCount() +
+                        device.LiveBindGroupLayoutCount() + device.LivePipelineLayoutCount() +
+                        device.LiveRenderPipelineCount() + device.LiveFenceCount() + device.LiveSwapchainCount();
+    const size_t pending = device.PendingDeferredCount();
+    printf("r10_probe08_device_clean tag=%s live=%llu pending=%llu\n", tag, static_cast<unsigned long long>(live),
+           static_cast<unsigned long long>(pending));
+    return live == 0u && pending == 0u;
+}
+
 inline bool CheckHeapClean() noexcept {
     printf("leaks=%llu bytes=%llu invalid=%llu\n", static_cast<unsigned long long>(gHeap.ActiveCount()),
            static_cast<unsigned long long>(gHeap.ActiveBytes()),
            static_cast<unsigned long long>(gHeap.InvalidDeallocationCount()));
-    return gHeap.ActiveCount() == 0u && gHeap.ActiveBytes() == 0u && gHeap.InvalidDeallocationCount() == 0u;
+    return gHeap.ActiveCount() == 0u && gHeap.ActiveBytes() == 0u && gHeap.InvalidDeallocationCount() == 0u &&
+           gHeap.CrossContextDeallocationCount() == 0u;
 }
 
 // Minimal self-contained SHA-256 for zero-STL PNG digest emission & cross-check with Python qa_cli.
@@ -297,6 +309,16 @@ struct RmlUiPresentation final : probe::Presentation {
         if (initialized) {
             (void)uiSys.DestroyContext(ctx);
             uiSys.Shutdown();
+            ctx = ui::UiContextHandle{};
+            doc = ui::UiDocumentHandle{};
+            scoreEl = ui::UiElementHandle{};
+            hitEl = ui::UiElementHandle{};
+            lastScore = -1;
+            lastLeft = -1;
+            lastBindScore = true;
+            lastLayoutVersion = 0u;
+            lastScoreRect = ui::UiRectI{16, 16, 40, 28};
+            lastHitRect = ui::UiRectI{24, 184, 120, 44};
             initialized = false;
         }
     }
@@ -389,15 +411,18 @@ struct HardwareGpuCaptureSource final : probe::GpuCaptureSource {
     probe::GpuCaptureRequest activeReq{};
     uint8_t readbackRgba[kImageBytes]{};
 
-    // Fault-injection hooks exclusively for the 4 PROBE-08 negative proofs:
+    // Fault-injection hooks exclusively for the PROBE-08 negative proofs:
     bool forceUnsupportedReadback = false;
     bool spoofSoftwareSourceOnQuery = false;
     bool spoofSoftwareOnPoll = false;
     bool returnEmptyRgbaOnPoll = false;
+    bool returnTruncatedRgbaOnPoll = false;
+    bool forcePendingForeverOnPoll = false;
     uint64_t tamperSessionIdDelta = 0u;
     uint64_t tamperWorldEpochDelta = 0u;
     uint64_t tamperDeviceEpochDelta = 0u;
     uint64_t tamperTickDelta = 0u;
+    uint64_t tamperInputSeqDelta = 0u;
     uint64_t tamperDomVersionDelta = 0u;
     uint64_t tamperFrameIdDelta = 0u;
 
@@ -485,6 +510,15 @@ struct HardwareGpuCaptureSource final : probe::GpuCaptureSource {
         (void)device.DestroyBuffer(vertexBuf);
         (void)device.DestroyTextureView(colorView);
         (void)device.DestroyTexture(colorTex);
+        pipeline = rhi::RenderPipelineHandle{};
+        pipeLayout = rhi::PipelineLayoutHandle{};
+        fragShader = rhi::ShaderModuleHandle{};
+        vertShader = rhi::ShaderModuleHandle{};
+        vertexBuf = rhi::BufferHandle{};
+        colorView = rhi::TextureViewHandle{};
+        colorTex = rhi::TextureHandle{};
+        activeTaskId = 0u;
+        readyToReturn = false;
         (void)device.WaitIdle();
         device.Poll();
         resourcesReady = false;
@@ -495,10 +529,13 @@ struct HardwareGpuCaptureSource final : probe::GpuCaptureSource {
         spoofSoftwareSourceOnQuery = false;
         spoofSoftwareOnPoll = false;
         returnEmptyRgbaOnPoll = false;
+        returnTruncatedRgbaOnPoll = false;
+        forcePendingForeverOnPoll = false;
         tamperSessionIdDelta = 0u;
         tamperWorldEpochDelta = 0u;
         tamperDeviceEpochDelta = 0u;
         tamperTickDelta = 0u;
+        tamperInputSeqDelta = 0u;
         tamperDomVersionDelta = 0u;
         tamperFrameIdDelta = 0u;
     }
@@ -646,6 +683,9 @@ struct HardwareGpuCaptureSource final : probe::GpuCaptureSource {
         if (taskId != activeTaskId) {
             return Error{ErrorCode::InvalidHandle, "Probe08Gpu", "ticket mismatch"};
         }
+        if (forcePendingForeverOnPoll) {
+            return Error{ErrorCode::InvalidState, "Probe08Gpu", "gpu readback pending"};
+        }
         if (!readyToReturn) {
             readyToReturn = true;
             return Error{ErrorCode::InvalidState, "Probe08Gpu", "gpu readback pending"};
@@ -657,12 +697,18 @@ struct HardwareGpuCaptureSource final : probe::GpuCaptureSource {
         px.deviceEpoch = deviceEpoch - tamperDeviceEpochDelta;
         px.width = kWidth;
         px.height = kHeight;
-        px.rgba = returnEmptyRgbaOnPoll ? Span<const uint8_t>{} : Span<const uint8_t>(readbackRgba, sizeof(readbackRgba));
+        if (returnEmptyRgbaOnPoll) {
+            px.rgba = Span<const uint8_t>{};
+        } else if (returnTruncatedRgbaOnPoll) {
+            px.rgba = Span<const uint8_t>(readbackRgba, sizeof(readbackRgba) / 2u);
+        } else {
+            px.rgba = Span<const uint8_t>(readbackRgba, sizeof(readbackRgba));
+        }
         px.source = spoofSoftwareOnPoll ? probe::CaptureSource::SoftwareOffscreen : sourceKind;
         px.gpuReadback = !spoofSoftwareOnPoll;
         px.sessionId = activeReq.sessionId + tamperSessionIdDelta;
         px.worldEpoch = activeReq.worldEpoch + tamperWorldEpochDelta;
-        px.inputSeq = activeReq.inputSeq;
+        px.inputSeq = activeReq.inputSeq + tamperInputSeqDelta;
         px.domVersion = activeReq.domVersion + tamperDomVersionDelta;
         px.stagingBytes = sizeof(readbackRgba);
         return px;
@@ -694,8 +740,16 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
                                probe::CaptureSource sourceKind,
                                const char* adapterName,
                                String& outReportJson,
-                               probe::ClockNsFn clockFn = nullptr) noexcept {
+                               probe::ClockNsFn clockFn = nullptr,
+                               bool (*checkGlClean)(DeviceT&, const char*) = nullptr) noexcept {
     AllocatorContext alloc = gHeap.Context();
+    auto assertGl = [&](const char* stage) noexcept -> bool {
+        if (checkGlClean != nullptr && !checkGlClean(device, stage)) {
+            printf("FAIL gl_clean stage=%s\n", stage);
+            return false;
+        }
+        return true;
+    };
     constexpr uint64_t kSessionId = 90801ull;
     constexpr uint64_t kBundleDigest = 0x50524f42453038ull;
     constexpr char kRulePlus10[] =
@@ -726,7 +780,7 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
         return false;
     }
 
-    bool allOk = true;
+    bool allOk = assertGl("post_init_resources");
     uint64_t negSoftwareErr = 0u;
     uint64_t negSoftwareSpoofPollErr = 0u;
     uint64_t negSoftwareOnlyErr = 0u;
@@ -741,6 +795,22 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
     uint64_t negMismatchTickErr = 0u;
     uint64_t negDuplicateFrameErr = 0u;
     bool newEpochFrame1Accepted = false;
+    // Round 10 expanded negative / boundary / parity / resource-lifecycle checks:
+    uint64_t negZeroWidthErr = 0u;
+    uint64_t negOversizedWidthErr = 0u;
+    uint64_t negNarrowWidthErr = 0u;
+    uint64_t negZeroDeviceEpochErr = 0u;
+    uint64_t negBusyInFlightErr = 0u;
+    uint64_t negWrongTicketErr = 0u;
+    uint64_t negTamperedFrameIdErr = 0u;
+    uint64_t negTamperedInputSeqErr = 0u;
+    uint64_t negTruncatedRgbaErr = 0u;
+    uint64_t negPollTimeoutCancelErr = 0u;
+    uint64_t negPresentedZeroErr = 0u;
+    bool multiFrameParity3x = false;
+    bool lifecycleCycle1Clean = false;
+    bool lifecycleCycle2Parity = false;
+    bool observationStatsOk = false;
 
     RecordedCapture cap0(alloc), cap1(alloc), cap2(alloc);
     uint64_t positiveSessionId = kSessionId;
@@ -817,7 +887,8 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
                 if (!domOk || !costOk || cap0.frame.stateHash == 0u || cap0.frame.source != sourceKind ||
                     !cap0.frame.gpuReadback || cap0.frame.frameId != 1u || cap0.frame.tick != 0u ||
                     cap0.frame.inputSeq != 0u || cap0.frame.domVersion == 0u || cap0.frame.sessionId != kSessionId ||
-                    cap0.frame.worldEpoch != positiveWorldEpoch || cap0.frame.deviceEpoch != positiveDeviceEpoch) {
+                    cap0.frame.worldEpoch != positiveWorldEpoch || cap0.frame.deviceEpoch != positiveDeviceEpoch ||
+                    !assertGl("post_cap0")) {
                     printf("FAIL cap0 correlation invariants domOk=%d costOk=%d\n", int(domOk), int(costOk));
                     allOk = false;
                 }
@@ -880,7 +951,7 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
                     cap1.scoreRect.width != expectedScoreRect1.width || cap1.hitRect.width != expectedHitRect1.width ||
                     cap1.frame.source != sourceKind || !cap1.frame.gpuReadback || cap1.frame.frameId != 2u ||
                     cap1.frame.tick != 1u || cap1.frame.inputSeq != 4u || cap1.frame.domVersion != expectedDomV1 ||
-                    cap1.frame.domVersion <= cap0.frame.domVersion) {
+                    cap1.frame.domVersion <= cap0.frame.domVersion || !assertGl("post_cap1")) {
                     printf("FAIL cap1 correlation invariants tick=%llu seq=%llu dom=%llu domOk=%d costOk=%d\n",
                            static_cast<unsigned long long>(cap1.frame.tick),
                            static_cast<unsigned long long>(cap1.frame.inputSeq),
@@ -939,7 +1010,7 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
                     cap2.frame.inputSeq != 6u || cap2.frame.domVersion <= cap1.frame.domVersion ||
                     strcmp(cap0.pngSha256, cap1.pngSha256) == 0 ||
                     strcmp(cap1.pngSha256, cap2.pngSha256) == 0 ||
-                    strcmp(cap0.pngSha256, cap2.pngSha256) == 0) {
+                    strcmp(cap0.pngSha256, cap2.pngSha256) == 0 || !assertGl("post_cap2")) {
                     printf("FAIL cap2 correlation or distinct PNG SHA-256 domOk=%d costOk=%d\n", int(domOk), int(costOk));
                     allOk = false;
                 }
@@ -1126,10 +1197,296 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
             auto cRec = sRec ? probe.CompleteGpuFrame(tRec) : Result<probe::Frame>(sRec.GetError());
             newEpochFrame1Accepted = cRec.IsOk() && cRec.Value().deviceEpoch == positiveDeviceEpoch + 2u &&
                                      cRec.Value().frameId == 1u;
-            if (!newEpochFrame1Accepted) {
+            if (!newEpochFrame1Accepted || !assertGl("post_neg4")) {
                 printf("FAIL neg4f new-epoch frame 1 recovery\n");
                 allOk = false;
             }
+        }
+
+        // ---- Negative 5 (Round 10): Width bounds, zero epoch, busy overlap, wrong ticket, tampered frameId/inputSeq,
+        //      truncated RGBA, readback poll-timeout cancellation, and presentedFrameId=0 rejection ----
+        if (allOk) {
+            gpuSrc.ResetFaults();
+            // 5a. Width bounds: 0, > kMaxCaptureDimension, and narrower than kWidth.
+            auto r5a0 = probe.CaptureFrameGpu(nextReq(), 0u);
+            negZeroWidthErr = static_cast<uint64_t>(r5a0.IsErr() ? r5a0.Code() : ErrorCode::Ok);
+            auto r5a1 = probe.CaptureFrameGpu(nextReq(), probe::kMaxCaptureDimension + 1u);
+            negOversizedWidthErr = static_cast<uint64_t>(r5a1.IsErr() ? r5a1.Code() : ErrorCode::Ok);
+            auto r5a2 = probe.CaptureFrameGpu(nextReq(), 128u);
+            negNarrowWidthErr = static_cast<uint64_t>(r5a2.IsErr() ? r5a2.Code() : ErrorCode::Ok);
+            if (r5a0.Code() != ErrorCode::InvalidArgument || r5a1.Code() != ErrorCode::InvalidArgument ||
+                r5a2.Code() != ErrorCode::InvalidArgument || gpuSrc.activeTaskId != 0u) {
+                printf("FAIL neg5a width bounds zero=%llu over=%llu narrow=%llu\n",
+                       static_cast<unsigned long long>(negZeroWidthErr),
+                       static_cast<unsigned long long>(negOversizedWidthErr),
+                       static_cast<unsigned long long>(negNarrowWidthErr));
+                allOk = false;
+            }
+
+            // 5b. Zero device epoch rejected fail-closed with DeviceLost.
+            const uint64_t savedEpoch = gpuSrc.deviceEpoch;
+            gpuSrc.deviceEpoch = 0u;
+            auto r5b = probe.CaptureFrameGpu(nextReq(), kWidth);
+            negZeroDeviceEpochErr = static_cast<uint64_t>(r5b.IsErr() ? r5b.Code() : ErrorCode::Ok);
+            gpuSrc.deviceEpoch = savedEpoch;
+            if (r5b.Code() != ErrorCode::DeviceLost || gpuSrc.activeTaskId != 0u) {
+                printf("FAIL neg5b zero deviceEpoch code=%llu\n", static_cast<unsigned long long>(negZeroDeviceEpochErr));
+                allOk = false;
+            }
+
+            // 5c. Overlapping busy CaptureFrameGpu + wrong ticket CompleteGpuFrame must not corrupt active capture.
+            const auto t5c = nextReq();
+            auto s5c = probe.CaptureFrameGpu(t5c, kWidth);
+            auto rBusy = s5c ? probe.CaptureFrameGpu(nextReq(), kWidth) : Result<uint64_t>(s5c.GetError());
+            negBusyInFlightErr = static_cast<uint64_t>(rBusy.IsErr() ? rBusy.Code() : ErrorCode::Ok);
+            const probe::Request bogusTicket{kSessionId, probe.Info().worldEpoch, t5c.requestId + 9999u};
+            auto rWrong = probe.CompleteGpuFrame(bogusTicket);
+            negWrongTicketErr = static_cast<uint64_t>(rWrong.IsErr() ? rWrong.Code() : ErrorCode::Ok);
+            (void)probe.CompleteGpuFrame(t5c);
+            auto c5c = s5c ? probe.CompleteGpuFrame(t5c) : Result<probe::Frame>(s5c.GetError());
+            if (!s5c || rBusy.Code() != ErrorCode::InvalidState || rWrong.Code() != ErrorCode::InvalidHandle || !c5c) {
+                printf("FAIL neg5c busy/wrong-ticket busy=%llu wrong=%llu complete=%d\n",
+                       static_cast<unsigned long long>(negBusyInFlightErr),
+                       static_cast<unsigned long long>(negWrongTicketErr), int(c5c.IsOk()));
+                allOk = false;
+            }
+
+            // 5d. Tampered frameId on poll -> VersionMismatch.
+            gpuSrc.ResetFaults();
+            gpuSrc.tamperFrameIdDelta = 1u;
+            const auto t5d = nextReq();
+            auto s5d = probe.CaptureFrameGpu(t5d, kWidth);
+            (void)probe.CompleteGpuFrame(t5d);
+            auto c5d = s5d ? probe.CompleteGpuFrame(t5d) : Result<probe::Frame>(s5d.GetError());
+            negTamperedFrameIdErr = static_cast<uint64_t>(c5d.IsErr() ? c5d.Code() : ErrorCode::Ok);
+            gpuSrc.ResetFaults();
+            if (c5d.Code() != ErrorCode::VersionMismatch) {
+                printf("FAIL neg5d tampered frameId code=%llu\n", static_cast<unsigned long long>(negTamperedFrameIdErr));
+                allOk = false;
+            }
+
+            // 5e. Tampered inputSeq on poll -> VersionMismatch.
+            gpuSrc.tamperInputSeqDelta = 1u;
+            const auto t5e = nextReq();
+            auto s5e = probe.CaptureFrameGpu(t5e, kWidth);
+            (void)probe.CompleteGpuFrame(t5e);
+            auto c5e = s5e ? probe.CompleteGpuFrame(t5e) : Result<probe::Frame>(s5e.GetError());
+            negTamperedInputSeqErr = static_cast<uint64_t>(c5e.IsErr() ? c5e.Code() : ErrorCode::Ok);
+            gpuSrc.ResetFaults();
+            if (c5e.Code() != ErrorCode::VersionMismatch) {
+                printf("FAIL neg5e tampered inputSeq code=%llu\n", static_cast<unsigned long long>(negTamperedInputSeqErr));
+                allOk = false;
+            }
+
+            // 5f. Truncated RGBA buffer on poll -> InvalidArgument.
+            gpuSrc.returnTruncatedRgbaOnPoll = true;
+            const auto t5f = nextReq();
+            auto s5f = probe.CaptureFrameGpu(t5f, kWidth);
+            (void)probe.CompleteGpuFrame(t5f);
+            auto c5f = s5f ? probe.CompleteGpuFrame(t5f) : Result<probe::Frame>(s5f.GetError());
+            negTruncatedRgbaErr = static_cast<uint64_t>(c5f.IsErr() ? c5f.Code() : ErrorCode::Ok);
+            gpuSrc.ResetFaults();
+            if (c5f.Code() != ErrorCode::InvalidArgument) {
+                printf("FAIL neg5f truncated RGBA code=%llu\n", static_cast<unsigned long long>(negTruncatedRgbaErr));
+                allOk = false;
+            }
+
+            // 5g. Readback poll-timeout expiration (> kMaxReadbackPolls) -> Canceled + automatic CancelGpuCapture.
+            gpuSrc.forcePendingForeverOnPoll = true;
+            const auto t5g = nextReq();
+            auto s5g = probe.CaptureFrameGpu(t5g, kWidth);
+            Result<probe::Frame> c5g = s5g ? Result<probe::Frame>(Error{ErrorCode::InvalidState})
+                                           : Result<probe::Frame>(s5g.GetError());
+            for (unsigned p = 0u; s5g && p <= probe::kMaxReadbackPolls; ++p) {
+                c5g = probe.CompleteGpuFrame(t5g);
+                if (c5g.IsOk() || c5g.Code() != ErrorCode::InvalidState) {
+                    break;
+                }
+            }
+            negPollTimeoutCancelErr = static_cast<uint64_t>(c5g.IsErr() ? c5g.Code() : ErrorCode::Ok);
+            gpuSrc.ResetFaults();
+            if (c5g.Code() != ErrorCode::Canceled || gpuSrc.activeTaskId != 0u) {
+                printf("FAIL neg5g poll timeout cancel code=%llu active=%llu\n",
+                       static_cast<unsigned long long>(negPollTimeoutCancelErr),
+                       static_cast<unsigned long long>(gpuSrc.activeTaskId));
+                allOk = false;
+            }
+
+            // 5h. CapturePresentedFrameGpu with presentedFrameId=0 rejected with InvalidState.
+            auto r5h = probe.CapturePresentedFrameGpu(nextReq(), kWidth, 0u);
+            negPresentedZeroErr = static_cast<uint64_t>(r5h.IsErr() ? r5h.Code() : ErrorCode::Ok);
+            if (r5h.Code() != ErrorCode::InvalidState) {
+                printf("FAIL neg5h presentedFrameId=0 code=%llu\n", static_cast<unsigned long long>(negPresentedZeroErr));
+                allOk = false;
+            }
+
+            // Verify probe ObservationStats accounting after positive + negative + canceled captures.
+            const probe::ObservationStats st = probe.Stats();
+            observationStatsOk = (st.inFlightCaptures == 0u) && (st.completedCaptures >= 5u) &&
+                                 (st.canceledCaptures >= 1u) && (st.failedCaptures >= 10u) &&
+                                 (st.peakObservationBytes >= 2u * kImageBytes);
+            if (!observationStatsOk || !assertGl("post_neg5")) {
+                printf("FAIL neg5 observation stats inFlight=%u completed=%llu canceled=%llu failed=%llu\n",
+                       st.inFlightCaptures, static_cast<unsigned long long>(st.completedCaptures),
+                       static_cast<unsigned long long>(st.canceledCaptures),
+                       static_cast<unsigned long long>(st.failedCaptures));
+                allOk = false;
+            }
+        }
+    }
+
+    // ---- Round 10 Deterministic Multi-Frame Parity Replay (3 live WebGL2 GPU frames vs cap0/cap1/cap2) ----
+    if (allOk) {
+        gpuSrc.ResetFaults();
+        gpuSrc.deviceEpoch = positiveDeviceEpoch + 10u;
+        gpuSrc.submittedFrameId = 0u;
+        probe::LocalProbe replayProbe;
+        probe::Config rcfg{kSessionId + 100u, kBundleDigest};
+        rcfg.profile = probe::BuildProfile::Development;
+        rcfg.local = true;
+        rcfg.dom = &dom;
+        rcfg.pixels = nullptr;
+        rcfg.gpuCapture = &gpuSrc;
+        rcfg.buildId = "probe08-webgl2-v1";
+        rcfg.clockNs = clockFn;
+        uint64_t rSeq = 0u;
+        auto nextR = [&]() -> probe::Request { return {kSessionId + 100u, replayProbe.Info().worldEpoch, ++rSeq}; };
+        auto captureNow = [&](probe::Frame& outFrame) -> bool {
+            const auto t = nextR();
+            auto s = replayProbe.CaptureFrameGpu(t, kWidth);
+            Result<probe::Frame> d = s ? replayProbe.CompleteGpuFrame(t) : Result<probe::Frame>(s.GetError());
+            if (d.IsErr() && d.Code() == ErrorCode::InvalidState) {
+                d = replayProbe.CompleteGpuFrame(t);
+            }
+            if (!d) {
+                return false;
+            }
+            outFrame = static_cast<probe::Frame&&>(d.Value());
+            return true;
+        };
+
+        bool rOk = replayProbe.Open(alloc, rcfg, 42u).IsOk();
+        if (rOk) {
+            probe::FileUpdate f10{"res://patch/game.das", kRulePlus10};
+            const auto rq = nextR();
+            auto st = replayProbe.HotReload(rq, replayProbe.Info().bundleDigest, {&f10, 1u});
+            auto cm = st ? replayProbe.CommitBoundary(rq) : st;
+            rOk = cm.IsOk() && cm.Value().committed;
+        }
+        probe::Frame rf0{0u, 0u, 0u, 0u, Array<uint8_t>(alloc)};
+        probe::Frame rf1{0u, 0u, 0u, 0u, Array<uint8_t>(alloc)};
+        probe::Frame rf2{0u, 0u, 0u, 0u, Array<uint8_t>(alloc)};
+        char sha0[65]{}, sha1[65]{}, sha2[65]{};
+        if (rOk) {
+            rOk = captureNow(rf0) && assertGl("post_parity0");
+        }
+        if (rOk) {
+            Sha256::DigestHex({rf0.png.Data(), rf0.png.Size()}, sha0);
+            const probe::Injection click1{1u, probe::Action::Click, dom.lastHitRect.CenterX(), dom.lastHitRect.CenterY()};
+            auto i1 = replayProbe.InjectInput(nextR(), {&click1, 1u});
+            auto s1 = replayProbe.StepHeadless(nextR(), 1u);
+            auto sn1 = replayProbe.InspectSceneJson(nextR());
+            rOk = i1.IsOk() && s1.ok && sn1.IsOk();
+            if (rOk) {
+                const auto t1 = nextR();
+                auto sub1 = replayProbe.CaptureFrameGpu(t1, kWidth);
+                Result<probe::Frame> d1 = sub1 ? replayProbe.CompleteGpuFrame(t1) : Result<probe::Frame>(sub1.GetError());
+                auto extra = replayProbe.StepHeadless(nextR(), 1u);
+                if (extra.ok && d1.IsErr() && d1.Code() == ErrorCode::InvalidState) {
+                    d1 = replayProbe.CompleteGpuFrame(t1);
+                }
+                if (d1.IsOk()) {
+                    rf1 = static_cast<probe::Frame&&>(d1.Value());
+                    Sha256::DigestHex({rf1.png.Data(), rf1.png.Size()}, sha1);
+                    rOk = assertGl("post_parity1");
+                } else {
+                    rOk = false;
+                }
+            }
+        }
+        if (rOk) {
+            probe::FileUpdate f20{"res://patch/game.das", kRulePlus20};
+            const auto rq2 = nextR();
+            auto st2 = replayProbe.HotReload(rq2, replayProbe.Info().bundleDigest, {&f20, 1u});
+            auto cm2 = st2 ? replayProbe.CommitBoundary(rq2) : st2;
+            const probe::Injection click2{3u, probe::Action::Click, dom.lastHitRect.CenterX(), dom.lastHitRect.CenterY()};
+            auto i2 = replayProbe.InjectInput(nextR(), {&click2, 1u});
+            auto s2 = replayProbe.StepHeadless(nextR(), 1u);
+            auto sn2 = replayProbe.InspectSceneJson(nextR());
+            rOk = cm2.IsOk() && cm2.Value().committed && i2.IsOk() && s2.ok && sn2.IsOk() && captureNow(rf2) &&
+                  assertGl("post_parity2");
+            if (rOk) {
+                Sha256::DigestHex({rf2.png.Data(), rf2.png.Size()}, sha2);
+            }
+        }
+        const probe::ObservationStats rst = replayProbe.Stats();
+        multiFrameParity3x = rOk && rst.inFlightCaptures == 0u && rst.completedCaptures == 3u &&
+                             rst.canceledCaptures == 0u && rst.failedCaptures == 0u &&
+                             rf0.stateHash == cap0.frame.stateHash && rf1.stateHash == cap1.frame.stateHash &&
+                             rf2.stateHash == cap2.frame.stateHash &&
+                             strcmp(sha0, cap0.pngSha256) == 0 && strcmp(sha1, cap1.pngSha256) == 0 &&
+                             strcmp(sha2, cap2.pngSha256) == 0;
+        if (!multiFrameParity3x) {
+            printf("FAIL multiFrameParity3x rOk=%d\n", int(rOk));
+            allOk = false;
+        }
+    }
+
+    // ---- Round 10 Zero-Leak Resource Teardown -> Re-Init -> Parity Capture -> Final Teardown Cycle ----
+    gpuSrc.DestroyResources();
+    dom.Shutdown();
+    (void)device.WaitIdle();
+    device.Poll();
+    lifecycleCycle1Clean = CheckDeviceCleanTagged(device, "cycle1_teardown") && assertGl("cycle1_teardown");
+    if (!lifecycleCycle1Clean) {
+        printf("FAIL lifecycleCycle1Clean\n");
+        allOk = false;
+    }
+
+    if (allOk) {
+        bool reinitOk = dom.Init(alloc, &device) && gpuSrc.InitResources() && assertGl("cycle2_init");
+        if (reinitOk) {
+            gpuSrc.ResetFaults();
+            gpuSrc.deviceEpoch = positiveDeviceEpoch + 20u;
+            gpuSrc.submittedFrameId = 0u;
+            probe::LocalProbe cycProbe;
+            probe::Config ccfg{kSessionId + 200u, kBundleDigest};
+            ccfg.profile = probe::BuildProfile::Development;
+            ccfg.local = true;
+            ccfg.dom = &dom;
+            ccfg.pixels = nullptr;
+            ccfg.gpuCapture = &gpuSrc;
+            ccfg.buildId = "probe08-webgl2-v1";
+            ccfg.clockNs = clockFn;
+            reinitOk = cycProbe.Open(alloc, ccfg, 42u).IsOk();
+            if (reinitOk) {
+                const probe::Request rq{kSessionId + 200u, cycProbe.Info().worldEpoch, 1u};
+                probe::FileUpdate f10{"res://patch/game.das", kRulePlus10};
+                auto st = cycProbe.HotReload(rq, cycProbe.Info().bundleDigest, {&f10, 1u});
+                auto cm = st ? cycProbe.CommitBoundary(rq) : st;
+                const probe::Request tc{kSessionId + 200u, cycProbe.Info().worldEpoch, 2u};
+                auto s = (cm && cm.Value().committed) ? cycProbe.CaptureFrameGpu(tc, kWidth)
+                                                      : Result<uint64_t>(Error{ErrorCode::InternalError});
+                Result<probe::Frame> d = s ? cycProbe.CompleteGpuFrame(tc) : Result<probe::Frame>(s.GetError());
+                if (d.IsErr() && d.Code() == ErrorCode::InvalidState) {
+                    d = cycProbe.CompleteGpuFrame(tc);
+                }
+                if (d.IsOk()) {
+                    char cycSha[65]{};
+                    Sha256::DigestHex({d.Value().png.Data(), d.Value().png.Size()}, cycSha);
+                    lifecycleCycle2Parity = (strcmp(cycSha, cap0.pngSha256) == 0) &&
+                                            (d.Value().stateHash == cap0.frame.stateHash) &&
+                                            assertGl("cycle2_capture");
+                }
+            }
+        }
+        gpuSrc.DestroyResources();
+        dom.Shutdown();
+        (void)device.WaitIdle();
+        device.Poll();
+        if (!lifecycleCycle2Parity || !assertGl("cycle2_teardown")) {
+            printf("FAIL lifecycleCycle2Parity\n");
+            allOk = false;
         }
     }
 
@@ -1288,6 +1645,36 @@ inline bool RunProbe08GpuSuite(DeviceT& device,
     j.U64(negDuplicateFrameErr);
     j.Raw(",\"newEpochFrame1Accepted\":");
     j.Bool(newEpochFrame1Accepted);
+    j.Raw("},\"r10Hardening\":{\"zeroWidthCode\":");
+    j.U64(negZeroWidthErr);
+    j.Raw(",\"oversizedWidthCode\":");
+    j.U64(negOversizedWidthErr);
+    j.Raw(",\"narrowWidthCode\":");
+    j.U64(negNarrowWidthErr);
+    j.Raw(",\"zeroDeviceEpochCode\":");
+    j.U64(negZeroDeviceEpochErr);
+    j.Raw(",\"busyInFlightCode\":");
+    j.U64(negBusyInFlightErr);
+    j.Raw(",\"wrongTicketCode\":");
+    j.U64(negWrongTicketErr);
+    j.Raw(",\"tamperedFrameIdCode\":");
+    j.U64(negTamperedFrameIdErr);
+    j.Raw(",\"tamperedInputSeqCode\":");
+    j.U64(negTamperedInputSeqErr);
+    j.Raw(",\"truncatedRgbaCode\":");
+    j.U64(negTruncatedRgbaErr);
+    j.Raw(",\"pollTimeoutCancelCode\":");
+    j.U64(negPollTimeoutCancelErr);
+    j.Raw(",\"presentedZeroCode\":");
+    j.U64(negPresentedZeroErr);
+    j.Raw(",\"multiFrameParity3x\":");
+    j.Bool(multiFrameParity3x);
+    j.Raw(",\"lifecycleCycle1Clean\":");
+    j.Bool(lifecycleCycle1Clean);
+    j.Raw(",\"lifecycleCycle2Parity\":");
+    j.Bool(lifecycleCycle2Parity);
+    j.Raw(",\"observationStatsOk\":");
+    j.Bool(observationStatsOk);
     j.Raw("}}");
 
     gpuSrc.DestroyResources();

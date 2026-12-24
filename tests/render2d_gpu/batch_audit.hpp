@@ -212,60 +212,84 @@ struct NullBatchFixture {
                makeBuf(rhi::BufferUsage::Index, 65536u, meshIdx32Buf);
     }
 
-    void Destroy() noexcept {
+    [[nodiscard]] bool DestroyAndVerifyClean() noexcept {
         if (!device.Get()) {
-            return;
+            return true;
         }
         if (meshIdx32Buf.IsValid()) {
             (void)device->DestroyBuffer(meshIdx32Buf);
+            meshIdx32Buf = rhi::BufferHandle{};
         }
         if (meshIdx16Buf.IsValid()) {
             (void)device->DestroyBuffer(meshIdx16Buf);
+            meshIdx16Buf = rhi::BufferHandle{};
         }
         if (meshVertBuf.IsValid()) {
             (void)device->DestroyBuffer(meshVertBuf);
+            meshVertBuf = rhi::BufferHandle{};
         }
         if (instanceBuf.IsValid()) {
             (void)device->DestroyBuffer(instanceBuf);
+            instanceBuf = rhi::BufferHandle{};
         }
         for (uint32_t i = 0; i < 12u; ++i) {
             if (atlases[i].IsValid()) {
                 (void)device->DestroyTexture(atlases[i]);
+                atlases[i] = rhi::TextureHandle{};
             }
         }
         if (samplerB.IsValid()) {
             (void)device->DestroySampler(samplerB);
+            samplerB = rhi::SamplerHandle{};
         }
         if (samplerA.IsValid()) {
             (void)device->DestroySampler(samplerA);
+            samplerA = rhi::SamplerHandle{};
         }
         if (meshPipeline.IsValid()) {
             (void)device->DestroyRenderPipeline(meshPipeline);
+            meshPipeline = rhi::RenderPipelineHandle{};
         }
         if (instPipelineB.IsValid()) {
             (void)device->DestroyRenderPipeline(instPipelineB);
+            instPipelineB = rhi::RenderPipelineHandle{};
         }
         if (instPipelineA.IsValid()) {
             (void)device->DestroyRenderPipeline(instPipelineA);
+            instPipelineA = rhi::RenderPipelineHandle{};
         }
         if (pipeLayout.IsValid()) {
             (void)device->DestroyPipelineLayout(pipeLayout);
+            pipeLayout = rhi::PipelineLayoutHandle{};
         }
         if (fs.IsValid()) {
             (void)device->DestroyShaderModule(fs);
+            fs = rhi::ShaderModuleHandle{};
         }
         if (vs.IsValid()) {
             (void)device->DestroyShaderModule(vs);
+            vs = rhi::ShaderModuleHandle{};
         }
         if (colorView.IsValid()) {
             (void)device->DestroyTextureView(colorView);
+            colorView = rhi::TextureViewHandle{};
         }
         if (colorTex.IsValid()) {
             (void)device->DestroyTexture(colorTex);
+            colorTex = rhi::TextureHandle{};
         }
         (void)device->WaitIdle();
+        device->Poll();
+        const size_t live = device->LiveBufferCount() + device->LiveTextureCount() + device->LiveTextureViewCount() +
+                            device->LiveSamplerCount() + device->LiveShaderCount() + device->LiveBindGroupCount() +
+                            device->LiveBindGroupLayoutCount() + device->LivePipelineLayoutCount() +
+                            device->LiveRenderPipelineCount() + device->LiveFenceCount() + device->LiveSwapchainCount();
+        const size_t pending = device->PendingDeferredCount();
         device.Reset();
+        return live == 0u && pending == 0u;
     }
+
+    void Destroy() noexcept { (void)DestroyAndVerifyClean(); }
 };
 
 inline void PrintBatchReport(const BatchCaseReport& r) noexcept {
@@ -405,9 +429,9 @@ inline bool ExecuteSpriteBatchCase(AllocatorContext alloc, const char* name, uin
     out.canvasBreaks = stats.BreakCount(render::BatchBreakReason::CanvasOrViewport);
     out.orderHash = batcher.LastOrderHash();
 
-    fx.Destroy();
+    const bool cleanDev = fx.DestroyAndVerifyClean();
     PrintBatchReport(out);
-    return countsOk;
+    return countsOk && cleanDev;
 }
 
 inline bool ExecuteBreakAttributionMatrix(AllocatorContext alloc, BatchCaseReport& out) noexcept {
@@ -572,9 +596,9 @@ inline bool ExecuteBreakAttributionMatrix(AllocatorContext alloc, BatchCaseRepor
                        (out.clipBreaks == 1u) && (out.layoutBreaks == 1u) && (out.groupBreaks == 1u) &&
                        (out.texSlotsFull == 1u) && (out.canvasBreaks == 1u);
 
-    fx.Destroy();
+    const bool cleanDev = fx.DestroyAndVerifyClean();
     PrintBatchReport(out);
-    return exact;
+    return exact && cleanDev;
 }
 
 inline bool ExecuteG09ContractAudit(AllocatorContext alloc) noexcept {
@@ -701,8 +725,524 @@ inline bool ExecuteG09ContractAudit(AllocatorContext alloc) noexcept {
         }
     }
     (void)render::DestroyBlendPipelines2D(dev, blends);
-    fx.Destroy();
-    return ok;
+    const bool cleanDev = fx.DestroyAndVerifyClean();
+    return ok && cleanDev;
+}
+
+inline bool ExecuteR10BatchHardeningAudit(AllocatorContext alloc) noexcept {
+    uint32_t totalChecks = 0u;
+    uint32_t passedChecks = 0u;
+    auto check = [&](bool cond, const char* label) noexcept {
+        ++totalChecks;
+        if (cond) {
+            ++passedChecks;
+        } else {
+            printf("r10_batch_audit_fail check=%s\n", label);
+        }
+    };
+
+    // 1. SelectTextureSlotVariant & ApplyTextureVariantSelection boundary / underflow checks.
+    {
+        const uint32_t pubAll[4] = {1u, 2u, 4u, 8u};
+        const uint32_t pubBad[3] = {0u, 3u, 16u};
+        render::TextureVariantSelection sel{};
+
+        // Reserved == max and reserved > max must not underflow and must fail cleanly.
+        check(render::SelectTextureSlotVariant(8u, 8u, Span<const uint32_t>(pubAll, 4u), sel).Code() ==
+                      ErrorCode::UnsupportedPlatform &&
+                  sel.selectedK == 0u && sel.availableSlots == 0u,
+              "variant_reserved_eq_max");
+        check(render::SelectTextureSlotVariant(4u, 10u, Span<const uint32_t>(pubAll, 4u), sel).Code() ==
+                      ErrorCode::UnsupportedPlatform &&
+                  sel.selectedK == 0u && sel.availableSlots == 0u,
+              "variant_reserved_gt_max");
+        // Empty published span & unsupported variant list must fail cleanly.
+        check(render::SelectTextureSlotVariant(8u, 0u, Span<const uint32_t>{}, sel).Code() ==
+                      ErrorCode::UnsupportedPlatform &&
+                  sel.selectedK == 0u,
+              "variant_empty_published");
+        check(render::SelectTextureSlotVariant(8u, 0u, Span<const uint32_t>(pubBad, 3u), sel).Code() ==
+                      ErrorCode::UnsupportedPlatform &&
+                  sel.selectedK == 0u,
+              "variant_invalid_values");
+        // Exact boundary fits: K=8 (8-0) and K=1 (4-3).
+        check(render::SelectTextureSlotVariant(8u, 0u, Span<const uint32_t>(pubAll, 4u), sel).IsOk() &&
+                  sel.selectedK == 8u && sel.availableSlots == 8u,
+              "variant_exact_k8");
+        check(render::SelectTextureSlotVariant(4u, 3u, Span<const uint32_t>(pubAll, 4u), sel).IsOk() &&
+                  sel.selectedK == 1u && sel.availableSlots == 1u,
+              "variant_exact_k1");
+
+        // ApplyTextureVariantSelection rejects out-of-range selectedK.
+        render::BatcherConfig bcfg{};
+        render::TextureVariantSelection badSel{};
+        badSel.selectedK = 0u;
+        check(render::ApplyTextureVariantSelection(bcfg, badSel).Code() == ErrorCode::InvalidArgument,
+              "apply_variant_zero");
+        badSel.selectedK = render::kMaxTextureSlotsPerBatch + 1u;
+        check(render::ApplyTextureVariantSelection(bcfg, badSel).Code() == ErrorCode::InvalidArgument,
+              "apply_variant_over_max");
+    }
+
+    NullBatchFixture fx;
+    if (!fx.Create(alloc, 64u * 1024u, 64u * 1024u)) {
+        fx.Destroy();
+        return false;
+    }
+
+    render::Graphics2D g;
+    render::Batcher2D b;
+    const bool initOk = g.Initialize(alloc, 128u, 256u, 512u).IsOk() && b.Initialize(alloc, 128u, 256u, 512u).IsOk();
+    check(initOk, "r10_fixture_init");
+    if (!initOk) {
+        (void)fx.DestroyAndVerifyClean();
+        return false;
+    }
+
+    g.SetDefaultPipelines(fx.instPipelineA, fx.meshPipeline);
+    g.SetDefaultSampler(fx.samplerA);
+    g.SetWhiteTexture(fx.atlases[0]);
+
+    const Rect2 uv{Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)};
+    const Rect2 dst{Vec2(8.0f, 8.0f), Vec2(16.0f, 16.0f)};
+    const uint32_t white = render::PackRGBA8(255u, 255u, 255u, 255u);
+
+    // 2. Uninitialized Batcher2D + invalid BatcherConfig bounds + empty frame compile.
+    {
+        render::Batcher2D uninitBatcher;
+        render::BatcherConfig cfg{};
+        check(uninitBatcher.Compile(g, cfg).Code() == ErrorCode::InvalidState, "uninit_batcher_compile");
+
+        g.BeginFrame();
+        check(b.Compile(g, cfg).IsOk() && b.Batches().IsEmpty() && b.Stats().submittedItems == 0u &&
+                  b.Stats().drawCalls == 0u,
+              "empty_frame_compile");
+
+        check(g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white).IsOk(), "seed_single_item");
+
+        render::BatcherConfig badCfg = cfg;
+        badCfg.maxTextureSlots = 0u;
+        check(b.Compile(g, badCfg).Code() == ErrorCode::InvalidArgument && b.Batches().IsEmpty(),
+              "cfg_zero_tex_slots");
+
+        badCfg = cfg;
+        badCfg.maxTextureSlots = render::kMaxTextureSlotsPerBatch + 1u;
+        check(b.Compile(g, badCfg).Code() == ErrorCode::InvalidArgument && b.Batches().IsEmpty(),
+              "cfg_over_max_tex_slots");
+
+        badCfg = cfg;
+        badCfg.uploadChunkBytes = 0u;
+        check(b.Compile(g, badCfg).Code() == ErrorCode::InvalidArgument && b.Batches().IsEmpty(),
+              "cfg_zero_chunk_bytes");
+
+        badCfg = cfg;
+        badCfg.uploadChunkBytes = static_cast<uint32_t>(sizeof(render::Instance2D) - 1u);
+        check(b.Compile(g, badCfg).Code() == ErrorCode::InvalidArgument && b.Batches().IsEmpty(),
+              "cfg_sub_instance_chunk_bytes");
+    }
+
+    // 3. Graphics2D state-stack underflow & overflow bounds (clip, transform, opacity).
+    {
+        g.BeginFrame();
+        check(g.PopClipRect().Code() == ErrorCode::InvalidState && g.ClipStackDepth() == 0u, "clip_pop_underflow");
+        check(g.PopTransform().Code() == ErrorCode::InvalidState && g.TransformStackDepth() == 1u,
+              "transform_pop_underflow");
+        check(g.PopOpacity().Code() == ErrorCode::InvalidState && g.OpacityStackDepth() == 1u,
+              "opacity_pop_underflow");
+
+        bool clipFillOk = true;
+        for (size_t i = 0u; i < render::Graphics2D::kMaxStackDepth; ++i) {
+            if (g.PushClipRect(rhi::Rect2D{0, 0, 256u, 256u}).IsErr()) {
+                clipFillOk = false;
+                break;
+            }
+        }
+        check(clipFillOk && g.ClipStackDepth() == render::Graphics2D::kMaxStackDepth, "clip_stack_fill_64");
+        check(g.PushClipRect(rhi::Rect2D{0, 0, 256u, 256u}).Code() == ErrorCode::OutOfCapacity &&
+                  g.ClipStackDepth() == render::Graphics2D::kMaxStackDepth,
+              "clip_stack_overflow_65");
+        bool clipUnwindOk = true;
+        for (size_t i = 0u; i < render::Graphics2D::kMaxStackDepth; ++i) {
+            if (g.PopClipRect().IsErr()) {
+                clipUnwindOk = false;
+                break;
+            }
+        }
+        check(clipUnwindOk && g.ClipStackDepth() == 0u && !g.HasActiveClip(), "clip_stack_unwind");
+
+        bool txFillOk = true;
+        for (size_t i = 1u; i < render::Graphics2D::kMaxStackDepth; ++i) {
+            if (g.PushTransform(Mat3::Identity()).IsErr() || g.PushOpacity(0.95f).IsErr()) {
+                txFillOk = false;
+                break;
+            }
+        }
+        check(txFillOk && g.TransformStackDepth() == render::Graphics2D::kMaxStackDepth &&
+                  g.OpacityStackDepth() == render::Graphics2D::kMaxStackDepth,
+              "tx_opacity_stack_fill_64");
+        check(g.PushTransform(Mat3::Identity()).Code() == ErrorCode::OutOfCapacity &&
+                  g.PushOpacity(0.5f).Code() == ErrorCode::OutOfCapacity &&
+                  g.TransformStackDepth() == render::Graphics2D::kMaxStackDepth &&
+                  g.OpacityStackDepth() == render::Graphics2D::kMaxStackDepth,
+              "tx_opacity_stack_overflow_65");
+        bool txUnwindOk = true;
+        for (size_t i = 1u; i < render::Graphics2D::kMaxStackDepth; ++i) {
+            if (g.PopTransform().IsErr() || g.PopOpacity().IsErr()) {
+                txUnwindOk = false;
+                break;
+            }
+        }
+        check(txUnwindOk && g.TransformStackDepth() == 1u && g.OpacityStackDepth() == 1u, "tx_opacity_unwind");
+    }
+
+    // 4. Graphics2DFrameLimits & atomic multi-segment rollback on overflow.
+    {
+        g.BeginFrame();
+        render::Graphics2DFrameLimits lim{};
+        lim.maxItems = 3u;
+        lim.maxInstances = 3u;
+        g.SetFrameLimits(lim);
+
+        check(g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white).IsOk() &&
+                  g.DrawImage(fx.atlases[1], uv, dst, 0.0f, 0.5f, white).IsOk() &&
+                  g.Items().Size() == 2u && g.Instances().Size() == 2u,
+              "frame_limit_prefix_2");
+
+        render::Instance2D segInst{};
+        segInst.x = 24.0f;
+        segInst.y = 24.0f;
+        segInst.sx = 12.0f;
+        segInst.sy = 12.0f;
+        segInst.colorRGBA = white;
+        segInst.u1 = 1.0f;
+        segInst.v1 = 1.0f;
+
+        render::MultiSegmentEntry2D segs[2]{};
+        segs[0].kind = render::Draw2DKind::InstancedQuad48B;
+        segs[0].texture = fx.atlases[0];
+        segs[0].instances = Span<const render::Instance2D>(&segInst, 1u);
+        segs[1].kind = render::Draw2DKind::InstancedQuad48B;
+        segs[1].texture = fx.atlases[1];
+        segs[1].instances = Span<const render::Instance2D>(&segInst, 1u);
+
+        const auto atomicRes = g.SubmitSegmentsAtomic(Span<const render::MultiSegmentEntry2D>(segs, 2u));
+        check(atomicRes.Code() == ErrorCode::OutOfCapacity && g.Items().Size() == 2u && g.Instances().Size() == 2u,
+              "atomic_segment_overflow_rollback");
+
+        g.SetFrameLimits(render::Graphics2DFrameLimits{});
+        const auto atomicRetry = g.SubmitSegmentsAtomic(Span<const render::MultiSegmentEntry2D>(segs, 2u));
+        check(atomicRetry.IsOk() && atomicRetry.Value() == 2u && g.Items().Size() == 4u && g.Instances().Size() == 4u,
+              "atomic_segment_retry_after_limit_clear");
+    }
+
+    // 5. Malformed / OOB Mesh2DData bounds rejection with zero corruption of prior items.
+    {
+        g.BeginFrame();
+        check(g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white).IsOk(), "mesh_neg_seed");
+
+        const render::Vertex2D triVerts[3] = {
+            {0.0f, 0.0f, white, 0.0f, 0.0f},
+            {16.0f, 0.0f, white, 1.0f, 0.0f},
+            {0.0f, 16.0f, white, 0.0f, 1.0f},
+        };
+        const uint16_t oobIdx[3] = {0u, 1u, 99u};
+        const uint16_t okIdx[3] = {0u, 1u, 2u};
+
+        render::Mesh2DData badMesh{};
+        badMesh.vertices = Span<const render::Vertex2D>(triVerts, 3u);
+        badMesh.indices16 = Span<const uint16_t>(oobIdx, 3u);
+        badMesh.indexFormat = rhi::IndexFormat::Uint16;
+        badMesh.texture = fx.atlases[0];
+        badMesh.sampler = fx.samplerA;
+        badMesh.pipeline = fx.meshPipeline;
+        check(g.DrawMesh(badMesh).Code() == ErrorCode::InvalidArgument && g.Items().Size() == 1u &&
+                  g.MeshPayloads().IsEmpty(),
+              "mesh_oob_index_rejected");
+
+        badMesh.indices16 = Span<const uint16_t>(okIdx, 3u);
+        badMesh.indexOffset = 2u;
+        badMesh.indexCount = 3u; // 2 + 3 > 3 -> slice out of bounds
+        check(g.DrawMesh(badMesh).Code() == ErrorCode::InvalidArgument && g.Items().Size() == 1u &&
+                  g.MeshPayloads().IsEmpty(),
+              "mesh_oob_index_slice_rejected");
+
+        badMesh.indexOffset = 0u;
+        badMesh.indexCount = 0u;
+        badMesh.indices16 = Span<const uint16_t>{};
+        check(g.DrawMesh(badMesh).Code() == ErrorCode::InvalidArgument && g.Items().Size() == 1u &&
+                  g.MeshPayloads().IsEmpty(),
+              "mesh_empty_indices_rejected");
+
+        badMesh.vertices = Span<const render::Vertex2D>{};
+        badMesh.indices16 = Span<const uint16_t>(okIdx, 3u);
+        check(g.DrawMesh(badMesh).Code() == ErrorCode::InvalidArgument && g.Items().Size() == 1u &&
+                  g.MeshPayloads().IsEmpty(),
+              "mesh_empty_verts_rejected");
+
+        badMesh.vertices = Span<const render::Vertex2D>(triVerts, 3u);
+        badMesh.zDepth = __builtin_nanf("");
+        check(g.DrawMesh(badMesh).Code() == ErrorCode::InvalidArgument && g.Items().Size() == 1u &&
+                  g.MeshPayloads().IsEmpty(),
+              "mesh_nan_zdepth_rejected");
+    }
+
+    // 6. Tight UploadRing chunk overflow splitting (480B = 10 instances/chunk -> 25 sprites = 3 chunks/3 draws).
+    {
+        g.BeginFrame();
+        for (uint32_t i = 0u; i < 25u; ++i) {
+            (void)g.DrawImage(fx.atlases[i % 4u], uv, dst, 0.0f, 0.5f, white);
+        }
+        render::BatcherConfig tightCfg{};
+        tightCfg.maxTextureSlots = 4u;
+        tightCfg.uploadChunkBytes = static_cast<uint32_t>(10u * sizeof(render::Instance2D));
+        const bool compiled = b.Compile(g, tightCfg).IsOk();
+        render::BatchSubmitConfig scfg{};
+        scfg.device = fx.device.Get();
+        scfg.colorTarget = fx.colorView;
+        scfg.targetExtent = fx.extent;
+        scfg.instanceGpuBuffer = fx.instanceBuf;
+        scfg.meshVertexGpuBuffer = fx.meshVertBuf;
+        scfg.meshIndex16GpuBuffer = fx.meshIdx16Buf;
+        scfg.meshIndex32GpuBuffer = fx.meshIdx32Buf;
+        scfg.uploadChunkBytes = tightCfg.uploadChunkBytes;
+        scfg.allowStallReclaim = true;
+        scfg.completeFinalSubmission = true;
+        const auto sub = compiled ? b.SubmitToDevice(g, scfg)
+                                  : Result<render::BatchSubmitResult>(Error{ErrorCode::InternalError});
+        const render::BatchStats& st = b.Stats();
+        const render::BatchBreakStats& bs = b.BreakStats();
+        check(compiled && sub.IsOk() && st.submittedItems == 25u && st.batchCount == 3u && st.uploadChunkCount == 3u &&
+                  sub.Value().drawCallsEncoded == 3u && st.BreakCount(render::BatchBreakReason::FirstBatch) == 1u &&
+                  st.BreakCount(render::BatchBreakReason::UploadChunk) == 2u && bs.breaksByCapacity == 2u &&
+                  bs.TotalBreaks() + 1u == bs.totalBatches,
+              "tight_upload_chunk_split_25");
+    }
+
+    // 7. Mesh vertex/index per-batch capacity splitting (max 6 verts / 6 indices -> 3 tris split cleanly).
+    {
+        g.BeginFrame();
+        const render::Vertex2D triVerts[3] = {
+            {10.0f, 10.0f, white, 0.0f, 0.0f},
+            {20.0f, 10.0f, white, 1.0f, 0.0f},
+            {10.0f, 20.0f, white, 0.0f, 1.0f},
+        };
+        const uint16_t triIdx[3] = {0u, 1u, 2u};
+        render::Mesh2DData mesh{};
+        mesh.vertices = Span<const render::Vertex2D>(triVerts, 3u);
+        mesh.indices16 = Span<const uint16_t>(triIdx, 3u);
+        mesh.indexFormat = rhi::IndexFormat::Uint16;
+        mesh.texture = fx.atlases[0];
+        mesh.sampler = fx.samplerA;
+        mesh.pipeline = fx.meshPipeline;
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            (void)g.DrawMesh(mesh);
+        }
+        render::BatcherConfig mcfg{};
+        mcfg.maxTextureSlots = 4u;
+        mcfg.maxMeshVerticesPerBatch = 6u;
+        mcfg.maxMeshIndicesPerBatch = 6u;
+        mcfg.uploadChunkBytes = 64u * 1024u;
+        const bool compiled = b.Compile(g, mcfg).IsOk();
+        bool idxBoundsOk = compiled && b.Batches().Size() == 2u && b.MergedVertices().Size() == 9u &&
+                           b.MergedIndices16().Size() == 9u &&
+                           b.Stats().BreakCount(render::BatchBreakReason::IndexCapacity) == 1u;
+        for (size_t bi = 0u; bi < b.Batches().Size() && idxBoundsOk; ++bi) {
+            const render::DrawBatch2D& db = b.Batches()[bi];
+            for (uint32_t k = 0u; k < db.elementCount; ++k) {
+                if (b.MergedIndices16()[db.firstElement + k] >= db.vertexCount) {
+                    idxBoundsOk = false;
+                    break;
+                }
+            }
+        }
+        check(idxBoundsOk, "mesh_capacity_split_bounds");
+    }
+
+    // 8. Undersized GPU buffer overflow & custom maxSampledTexturesPerPass cap rejection (zero draw calls).
+    {
+        rhi::BufferDesc tinyBd{};
+        tinyBd.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        tinyBd.memory = rhi::MemoryType::CPUToGPU;
+        tinyBd.size = sizeof(render::Instance2D); // Fits only 1 instance!
+        auto tinyBufRes = fx.device->CreateBuffer(tinyBd);
+        check(tinyBufRes.IsOk(), "create_tiny_inst_buf");
+        if (tinyBufRes.IsOk()) {
+            const rhi::BufferHandle tinyBuf = tinyBufRes.Value();
+            g.BeginFrame();
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                (void)g.DrawImage(fx.atlases[i], uv, dst, 0.0f, 0.5f, white);
+            }
+            render::BatcherConfig cfg{};
+            cfg.maxTextureSlots = 4u;
+            cfg.uploadChunkBytes = 64u * 1024u;
+            const bool compiled = b.Compile(g, cfg).IsOk();
+
+            render::BatchSubmitConfig scfg{};
+            scfg.device = fx.device.Get();
+            scfg.colorTarget = fx.colorView;
+            scfg.targetExtent = fx.extent;
+            scfg.instanceGpuBuffer = tinyBuf;
+            scfg.meshVertexGpuBuffer = fx.meshVertBuf;
+            scfg.meshIndex16GpuBuffer = fx.meshIdx16Buf;
+            scfg.meshIndex32GpuBuffer = fx.meshIdx32Buf;
+            scfg.uploadChunkBytes = 64u * 1024u;
+            const uint64_t drawsBefore = fx.device->Stats().drawCalls;
+            check(compiled && b.Prepare(g, scfg).IsErr() && b.Uploads().IsEmpty() &&
+                      b.SubmitToDevice(g, scfg).IsErr() && fx.device->Stats().drawCalls == drawsBefore,
+                  "undersized_gpu_buf_zero_submit");
+
+            // Custom maxSampledTexturesPerPass = 3 rejects 4 distinct textures with OutOfCapacity & zero submit.
+            scfg.instanceGpuBuffer = fx.instanceBuf;
+            scfg.maxSampledTexturesPerPass = 3u;
+            check(b.Prepare(g, scfg).Code() == ErrorCode::OutOfCapacity && b.Uploads().IsEmpty() &&
+                      b.SubmitToDevice(g, scfg).Code() == ErrorCode::OutOfCapacity &&
+                      fx.device->Stats().drawCalls == drawsBefore,
+                  "custom_tex_cap_3_rejects_4");
+
+            (void)fx.device->DestroyBuffer(tinyBuf);
+            (void)fx.device->WaitIdle();
+            fx.device->Poll();
+        }
+    }
+
+    // 9. Exhaustive 6-mode BlendMode2D + nested/disjoint clip + rapid ping-pong state-switch audit.
+    {
+        g.BeginFrame();
+        render::DrawSubmitOptions opt{};
+        opt.pipeline = fx.instPipelineA;
+        opt.sampler = fx.samplerA;
+        for (uint8_t bm = 0u; bm < static_cast<uint8_t>(render::kBlendMode2DCount); ++bm) {
+            opt.blendMode = bm;
+            (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, opt);
+        }
+        render::BatcherConfig cfg{};
+        cfg.maxTextureSlots = 4u;
+        cfg.uploadChunkBytes = 64u * 1024u;
+        const bool compiled = b.Compile(g, cfg).IsOk();
+        const render::BatchBreakStats projected = render::SummarizeBatchBreakStats(b.Stats());
+        check(compiled && b.Batches().Size() == render::kBlendMode2DCount &&
+                  b.Stats().BreakCount(render::BatchBreakReason::Blend) == render::kBlendMode2DCount - 1u &&
+                  b.BreakStats().breaksByBlend == projected.breaksByBlend &&
+                  b.BreakStats().totalBatches == projected.totalBatches &&
+                  b.BreakStats().TotalBreaks() + 1u == b.BreakStats().totalBatches,
+              "all_6_blend_modes_state_switch");
+
+        // Nested clip intersection + disjoint empty clip + deduplication.
+        g.BeginFrame();
+        check(g.PushClipRect(rhi::Rect2D{0, 0, 100u, 100u}).IsOk(), "clip_push_outer");
+        const uint32_t outerId = g.CurrentClipStateId();
+        (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, opt);
+        check(g.PushClipRect(rhi::Rect2D{50, 50, 100u, 100u}).IsOk(), "clip_push_inner");
+        const render::ClipState2D innerCs = g.CurrentClipState();
+        check(!innerCs.empty && innerCs.rect.x == 50 && innerCs.rect.y == 50 && innerCs.rect.width == 50u &&
+                  innerCs.rect.height == 50u,
+              "clip_nested_intersection");
+        (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, opt);
+        check(g.PushClipRect(rhi::Rect2D{200, 200, 10u, 10u}).IsOk() && g.CurrentClipState().empty,
+              "clip_disjoint_empty");
+        check(g.PopClipRect().IsOk() && g.PopClipRect().IsOk() && g.CurrentClipStateId() == outerId,
+              "clip_pop_restore_outer");
+        (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, opt);
+        check(g.PopClipRect().IsOk() && !g.HasActiveClip(), "clip_pop_empty");
+        check(b.Compile(g, cfg).IsOk() && b.Batches().Size() == 3u &&
+                  b.Stats().BreakCount(render::BatchBreakReason::Clip) == 2u,
+              "clip_ping_pong_breaks");
+
+        // Rapid A-B-A-B pipeline ping-pong must strictly preserve painter order (4 batches, 3 pipeline breaks).
+        g.BeginFrame();
+        render::DrawSubmitOptions optA = opt;
+        optA.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
+        optA.pipeline = fx.instPipelineA;
+        render::DrawSubmitOptions optB = optA;
+        optB.pipeline = fx.instPipelineB;
+        (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, optA);
+        (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, optB);
+        (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, optA);
+        (void)g.DrawImage(fx.atlases[0], uv, dst, 0.0f, 0.5f, white, optB);
+        check(b.Compile(g, cfg).IsOk() && b.Batches().Size() == 4u &&
+                  b.Stats().BreakCount(render::BatchBreakReason::Pipeline) == 3u &&
+                  b.BreakStats().breaksByPipeline == 3u,
+              "pipeline_abab_painter_order");
+    }
+
+    // 10. Multi-frame deterministic batcher parity across 4 consecutive frames on same fixture.
+    {
+        uint64_t refOrderHash = 0u;
+        uint32_t refBatches = 0u;
+        uint32_t refDraws = 0u;
+        uint32_t refInstBytes = 0u;
+        uint8_t refInstSnap[16u * sizeof(render::Instance2D)]{};
+        bool parityOk = true;
+
+        for (uint32_t frame = 0u; frame < 4u; ++frame) {
+            g.BeginFrame();
+            g.SetActiveCanvas(1u, render::kWorldCanvasDefaultOrder, 0u, 1u);
+            render::DrawSubmitOptions o{};
+            o.pipeline = fx.instPipelineA;
+            o.sampler = fx.samplerA;
+            for (uint32_t i = 0u; i < 12u; ++i) {
+                o.blendMode = static_cast<uint8_t>((i / 4u) % 3u);
+                if (g.DrawImage(fx.atlases[i % 4u], uv,
+                                Rect2{Vec2(static_cast<float>(i * 10u), 12.0f), Vec2(16.0f, 16.0f)}, 0.0f, 0.5f,
+                                render::PackRGBA8(255u, static_cast<uint8_t>(i * 20u), 128u, 255u), o)
+                        .IsErr()) {
+                    parityOk = false;
+                }
+            }
+            if (g.PushClipRect(rhi::Rect2D{16, 16, 128u, 64u}).IsErr() ||
+                g.DrawImage(fx.atlases[0], uv, dst, 0.25f, 0.2f, white, o).IsErr() ||
+                g.PopClipRect().IsErr()) {
+                parityOk = false;
+            }
+            render::BatcherConfig cfg{};
+            cfg.maxTextureSlots = 4u;
+            cfg.uploadChunkBytes = 64u * 1024u;
+            if (b.Compile(g, cfg).IsErr()) {
+                parityOk = false;
+                break;
+            }
+            render::BatchSubmitConfig scfg{};
+            scfg.device = fx.device.Get();
+            scfg.colorTarget = fx.colorView;
+            scfg.targetExtent = fx.extent;
+            scfg.instanceGpuBuffer = fx.instanceBuf;
+            scfg.meshVertexGpuBuffer = fx.meshVertBuf;
+            scfg.meshIndex16GpuBuffer = fx.meshIdx16Buf;
+            scfg.meshIndex32GpuBuffer = fx.meshIdx32Buf;
+            scfg.uploadChunkBytes = 64u * 1024u;
+            scfg.allowStallReclaim = true;
+            scfg.completeFinalSubmission = true;
+            const auto sub = b.SubmitToDevice(g, scfg);
+            if (sub.IsErr()) {
+                parityOk = false;
+                break;
+            }
+            const uint32_t instBytes = static_cast<uint32_t>(b.UploadInstances().Size() * sizeof(render::Instance2D));
+            if (instBytes > sizeof(refInstSnap)) {
+                parityOk = false;
+                break;
+            }
+            if (frame == 0u) {
+                refOrderHash = b.LastOrderHash();
+                refBatches = b.Stats().batchCount;
+                refDraws = sub.Value().drawCallsEncoded;
+                refInstBytes = instBytes;
+                memcpy(refInstSnap, b.UploadInstances().Data(), instBytes);
+            } else {
+                if (b.LastOrderHash() != refOrderHash || b.Stats().batchCount != refBatches ||
+                    sub.Value().drawCallsEncoded != refDraws || instBytes != refInstBytes ||
+                    memcmp(refInstSnap, b.UploadInstances().Data(), instBytes) != 0) {
+                    parityOk = false;
+                }
+            }
+        }
+        check(parityOk && refOrderHash != 0u && refBatches == 4u && refDraws == 4u, "multiframe_batcher_parity_4x");
+    }
+
+    const bool cleanDev = fx.DestroyAndVerifyClean();
+    check(cleanDev, "r10_null_device_zero_leak");
+    printf("r10_batch_audit checks=%u passed=%u\n", totalChecks, passedChecks);
+    return totalChecks == passedChecks && cleanDev;
 }
 
 inline bool RunSpecialABatchAudit(HeapAllocator& heap) noexcept {
@@ -754,8 +1294,12 @@ inline bool RunSpecialABatchAudit(HeapAllocator& heap) noexcept {
     // 4. Exhaustive single-cause break attribution matrix
     ok = ok && ExecuteBreakAttributionMatrix(alloc, r);
 
+    // 5. Round 10 bounds / overflow / state-switch / multi-frame parity / zero-leak audit
+    ok = ok && ExecuteR10BatchHardeningAudit(alloc);
+
     const bool cleanHeap = (heap.ActiveCount() == 0u) && (heap.ActiveBytes() == 0u) &&
-                           (heap.InvalidDeallocationCount() == 0u);
+                           (heap.InvalidDeallocationCount() == 0u) &&
+                           (heap.CrossContextDeallocationCount() == 0u);
     printf("special_a_audit ok=%d leaks=%llu bytes=%llu invalid=%llu\n", ok && cleanHeap ? 1 : 0,
            static_cast<unsigned long long>(heap.ActiveCount()),
            static_cast<unsigned long long>(heap.ActiveBytes()),
